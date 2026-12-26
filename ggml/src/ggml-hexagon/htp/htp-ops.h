@@ -39,6 +39,11 @@ enum htp_data_type {
     HTP_TYPE_MXFP4  = 39,
     HTP_TYPE_Q1_0   = 41,
     HTP_TYPE_Q2_0   = 42,
+    HTP_TYPE_IQ2_NL     = 43,
+    HTP_TYPE_IQ3_NL     = 44,
+    HTP_TYPE_IQ2_NL_G16 = 45,
+    HTP_TYPE_IQ3_NL_G16 = 46,
+    HTP_TYPE_IQ5_NL_G16 = 47,
 
     HTP_TYPE_INVALID
 };
@@ -223,9 +228,8 @@ enum htp_op_flags {
 
 // Wire ABI version for host/skel pairing. Bump whenever *anything* about the
 // host<->skel wire contract changes (IDL methods, opcodes, descriptors, etc.).
-// Version 7: Stage-2 HTP_OP_MOE_MAP_SLOTS + HTP_STATUS_MOE_MISS + HTP_TYPE_I16
-// + miss_node_idx in htp_opbatch_rsp (OPS3).
-#define HTP_IFACE_ABI_VERSION 7
+// Version 8: add HTP_TYPE_IQ2_NL_G16 (45), HTP_TYPE_IQ3_NL_G16 (46), HTP_TYPE_IQ5_NL_G16 (47).
+#define HTP_IFACE_ABI_VERSION 8
 
 // stop() returns this when compute/queue teardown succeeded but one or more DSP
 // mappings could not be unmapped; the context is kept for a close() retry.

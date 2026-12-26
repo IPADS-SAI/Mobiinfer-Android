@@ -226,8 +226,19 @@ object BenchmarkRunner {
         val draftName = model.draftFileName ?: return null
         val draftFile = File(ModelStorage.modelDirFor(context, model), draftName)
         if (!draftFile.isFile || draftFile.length() <= 0L) return null
-        val lower = draftName.lowercase()
+        return classifySpeculativeLabel(draftName)
+    }
+
+    /**
+     * Classifies a draft GGUF path/filename into its user-visible speculative
+     * decoding label. More specific names (`dflashspine`, `dspine`) must be
+     * checked before `dflash` so `DFlashSpine` is not shadowed by `"dflash"`.
+     */
+    internal fun classifySpeculativeLabel(draftFileName: String): String {
+        val lower = draftFileName.lowercase()
         return when {
+            lower.contains("dflashspine") -> "DFlashSpine"
+            lower.contains("dspine") -> "DSpine2"
             lower.contains("dflash") -> "DFlash2"
             lower.contains("dspark") -> "DSpark"
             else -> "Draft"

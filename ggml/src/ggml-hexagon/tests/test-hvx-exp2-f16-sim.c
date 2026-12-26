@@ -47,10 +47,34 @@ static __attribute__((noinline)) void hvx_sigmoid_f16_batch(
     hvx_sigmoid_f16_aa((uint8_t *) dst, (const uint8_t *) src, n_elems);
 }
 
+static __attribute__((noinline)) void hvx_exp2_f16_le0_batch(
+        __fp16 * restrict dst, const __fp16 * restrict src, uint32_t n_vecs) {
+    const HVX_Vector * restrict in  = (const HVX_Vector *) src;
+    HVX_Vector * restrict       out = (HVX_Vector *) dst;
+    #pragma clang loop unroll(disable)
+    for (uint32_t i = 0; i < n_vecs; ++i) {
+        out[i] = hvx_vec_exp2_f16_le0(in[i]);
+    }
+}
+
+static __attribute__((noinline)) void hvx_exp2_f16_le0_x2_batch(
+        __fp16 * restrict dst, const __fp16 * restrict src, uint32_t n_pairs) {
+    const HVX_Vector * restrict in  = (const HVX_Vector *) src;
+    HVX_Vector * restrict       out = (HVX_Vector *) dst;
+    #pragma clang loop unroll(disable)
+    for (uint32_t i = 0; i < n_pairs; ++i) {
+        HVX_VectorPair p = hvx_vec_exp2_f16_le0_x2(in[2 * i], in[2 * i + 1]);
+        out[2 * i + 0] = Q6_V_lo_W(p);
+        out[2 * i + 1] = Q6_V_hi_W(p);
+    }
+}
+
 typedef void (*exp2_batch_fn)(__fp16 * restrict, const __fp16 * restrict, uint32_t);
-static volatile exp2_batch_fn g_fn_1x  = hvx_exp2_f16_batch;
-static volatile exp2_batch_fn g_fn_4x  = hvx_exp2_f16_batch_4x;
-static volatile exp2_batch_fn g_fn_sig = hvx_sigmoid_f16_batch;
+static volatile exp2_batch_fn g_fn_1x     = hvx_exp2_f16_batch;
+static volatile exp2_batch_fn g_fn_4x     = hvx_exp2_f16_batch_4x;
+static volatile exp2_batch_fn g_fn_sig    = hvx_sigmoid_f16_batch;
+static volatile exp2_batch_fn g_fn_le0    = hvx_exp2_f16_le0_batch;
+static volatile exp2_batch_fn g_fn_le0_x2 = hvx_exp2_f16_le0_x2_batch;
 
 // Sweep all normal fp16 values in [-24.0, +14.0] plus edge cases (-65504, -30, -0.0, +0.0).
 // 39,172 finite inputs fit in 613 vectors -> 640 covers the full range without truncation.
@@ -59,6 +83,14 @@ static __fp16 g_in[MAX_VECS * 64]   __attribute__((aligned(128)));
 static __fp16 g_out1[MAX_VECS * 64] __attribute__((aligned(128)));
 static __fp16 g_out4[MAX_VECS * 64] __attribute__((aligned(128)));
 static __fp16 g_sig[MAX_VECS * 64]  __attribute__((aligned(128)));
+
+// Exhaustive 65,536-pattern (1,024 vectors = 512 pairs) buffers for hvx_vec_exp2_f16_le0_x2.
+#define ALL_F16_VECS  1024u
+#define ALL_F16_ELEMS (ALL_F16_VECS * 64u)
+static __fp16 g_all_in[ALL_F16_ELEMS]  __attribute__((aligned(128)));
+static __fp16 g_mix_in[ALL_F16_ELEMS]  __attribute__((aligned(128)));
+static __fp16 g_all_ref[ALL_F16_ELEMS] __attribute__((aligned(128)));
+static __fp16 g_all_x2[ALL_F16_ELEMS]  __attribute__((aligned(128)));
 
 static uint16_t f16_bits(const __fp16 * p) {
     uint16_t u;
@@ -72,7 +104,7 @@ static void store_f16_bits(__fp16 * p, uint16_t u) {
 
 static int verify_outputs(const char * label, const __fp16 * out, uint32_t n_elems) {
     double max_rel = 0.0;
-    const double limit = __HVX_ARCH__ >= 79 && strcmp(label, "fa_le0") == 0 ? 0.001 : 0.01;
+    const double limit = strcmp(label, "fa_le0") == 0 ? 0.001 : 0.01;
     uint16_t worst_in = 0, worst_got = 0;
     double worst_ref = 0.0;
     int fails = 0;
@@ -123,6 +155,134 @@ static int verify_outputs(const char * label, const __fp16 * out, uint32_t n_ele
 
     printf("  %-10s | n=%5u | max_rel=%.4f%% (worst x=0x%04x got=0x%04x ref=%.6f) | fails=%d\n",
            label, (unsigned) n_elems, max_rel * 100.0, worst_in, worst_got, worst_ref, fails);
+    return fails;
+}
+
+static int check_le0_x2_pairing(const char * label, const __fp16 * in) {
+    g_fn_le0(g_all_ref, in, ALL_F16_VECS);
+    g_fn_le0_x2(g_all_x2, in, ALL_F16_VECS / 2u);
+
+    int bit_fails = 0;
+    if (memcmp(g_all_x2, g_all_ref, sizeof(g_all_x2)) != 0) {
+        for (uint32_t i = 0; i < ALL_F16_ELEMS; ++i) {
+            const uint16_t got_bits = f16_bits(&g_all_x2[i]);
+            const uint16_t ref_bits = f16_bits(&g_all_ref[i]);
+            if (got_bits != ref_bits) {
+                if (bit_fails < 4) {
+                    printf("FAIL [%s]: lane=%u (x=0x%04x) x2=0x%04x != x1=0x%04x\n",
+                           label, (unsigned) i, f16_bits(&in[i]), got_bits, ref_bits);
+                }
+                bit_fails++;
+            }
+        }
+        if (bit_fails == 0) {
+            bit_fails = 1;
+        }
+    }
+    printf("  %-12s | pairs=%3u (n=%5u) | bit_exact_fails=%d\n",
+           label, (unsigned) (ALL_F16_VECS / 2u), (unsigned) ALL_F16_ELEMS, bit_fails);
+    return bit_fails;
+}
+
+static int verify_exp2_le0_x2_all(void) {
+    for (uint32_t u = 0; u < ALL_F16_ELEMS; ++u) {
+        store_f16_bits(&g_all_in[u], (uint16_t) u);
+    }
+    // Mixed/asymmetric pairing (v[2k], v[1023-2k]) forces x0 and x1 to simultaneously
+    // hit different segments and edge cases (+0.0h/-0.0h, -15.0h, +-Inf, NaN, subnormals, >0).
+    for (uint32_t k = 0; k < ALL_F16_VECS / 2u; ++k) {
+        const uint32_t idx0 = 2u * k;
+        const uint32_t idx1 = (ALL_F16_VECS - 1u) - 2u * k;
+        memcpy(&g_mix_in[(2u * k + 0u) * 64u], &g_all_in[idx0 * 64u], 128u);
+        memcpy(&g_mix_in[(2u * k + 1u) * 64u], &g_all_in[idx1 * 64u], 128u);
+    }
+
+    int fails = 0;
+    // Normal order (v[2k], v[2k+1]): g_all_x2[u] now holds x2 output for FP16 bit pattern u.
+    fails += check_le0_x2_pairing("le0_x2_seq", g_all_in);
+
+    double max_rel = 0.0;
+    uint16_t worst_in = 0, worst_got = 0;
+    double worst_ref = 0.0;
+    uint32_t n_m14_0 = 0;
+    int acc_fails = 0;
+
+    for (uint32_t u = 0; u < ALL_F16_ELEMS; ++u) {
+        const uint16_t got_bits = f16_bits(&g_all_x2[u]);
+        const float xf  = (float) g_all_in[u];
+        const float got = (float) g_all_x2[u];
+
+        if (u == 0x0000u || u == 0x8000u) {
+            if (got_bits != 0x3c00u) {
+                if (acc_fails < 4) {
+                    printf("FAIL [le0_x2_zero]: x=0x%04x got=0x%04x (expected 0x3c00)\n",
+                           (unsigned) u, got_bits);
+                }
+                acc_fails++;
+            }
+        }
+        if ((u & 0x7c00u) == 0x7c00u || (u >= 0xcb80u && u <= 0xfbffu) || (u >= 0x4b80u && u <= 0x7bffu)) {
+            if (got_bits != 0x0000u) {
+                if (acc_fails < 4) {
+                    printf("FAIL [le0_x2_clamp]: x=0x%04x got=0x%04x (expected 0x0000)\n",
+                           (unsigned) u, got_bits);
+                }
+                acc_fails++;
+            }
+        } else if ((u >= 0x8000u && u <= 0xcb00u) || u == 0x0000u) {
+            n_m14_0++;
+            const float ref = exp2f(xf);
+            if (isnan(got) || isinf(got)) {
+                if (acc_fails < 4) {
+                    printf("FAIL [le0_x2_acc]: non-finite at x=0x%04x got=0x%04x\n",
+                           (unsigned) u, got_bits);
+                }
+                acc_fails++;
+            } else {
+                const double rel = fabs((double) got - (double) ref) / (double) ref;
+                if (rel > max_rel) {
+                    max_rel   = rel;
+                    worst_in  = (uint16_t) u;
+                    worst_got = got_bits;
+                    worst_ref = (double) ref;
+                }
+                if (rel >= 0.001) {
+                    if (acc_fails < 4) {
+                        printf("FAIL [le0_x2_acc]: x=%.6f (0x%04x) got=%.6f (0x%04x) ref=%.6f rel=%.4f%%\n",
+                               (double) xf, (unsigned) u, (double) got, got_bits, (double) ref, rel * 100.0);
+                    }
+                    acc_fails++;
+                }
+            }
+        } else if (u > 0xcb00u && u < 0xcb80u) {
+            const float ref = exp2f(xf);
+            if (isnan(got) || isinf(got) || got < 0.0f || fabs((double) got - (double) ref) > 0x1p-14) {
+                if (acc_fails < 4) {
+                    printf("FAIL [le0_x2_tail]: x=0x%04x got=%g ref=%g\n",
+                           (unsigned) u, (double) got, (double) ref);
+                }
+                acc_fails++;
+            }
+        } else if (u > 0x0000u && u < 0x4b80u) {
+            const uint16_t neg_bits = f16_bits(&g_all_x2[u | 0x8000u]);
+            if (got_bits != neg_bits) {
+                if (acc_fails < 4) {
+                    printf("FAIL [le0_x2_pos]: x=0x%04x got=0x%04x != neg=0x%04x\n",
+                           (unsigned) u, got_bits, neg_bits);
+                }
+                acc_fails++;
+            }
+        }
+    }
+    if (max_rel >= 0.001) {
+        acc_fails++;
+    }
+    printf("  %-12s | n[-14,0]=%5u | max_rel=%.4f%% (worst x=0x%04x got=0x%04x ref=%.6f) | fails=%d\n",
+           "le0_x2_all", (unsigned) n_m14_0, max_rel * 100.0, worst_in, worst_got, worst_ref, acc_fails);
+    fails += acc_fails;
+
+    // Mixed/asymmetric order (v[2k], v[1023-2k]) covering all 65,536 patterns.
+    fails += check_le0_x2_pairing("le0_x2_mix", g_mix_in);
     return fails;
 }
 
@@ -244,6 +404,7 @@ int main(void) {
     printf("  %-10s | n=%5u | le0_fails=%d gen_fails=%d\n",
            "nonfinite", (unsigned) n_spec, spec_le0_fails, spec_gen_fails);
     fails += spec_le0_fails + spec_gen_fails;
+    fails += verify_exp2_le0_x2_all();
 
     if (fails == 0) {
         printf("test-hvx-exp2-f16-sim (arch=v%d): PASS\n", __HVX_ARCH__);

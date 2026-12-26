@@ -58,6 +58,20 @@ class ChatAdapter(
         // Throttle streaming Markdown re-parses to ~15 FPS so high-rate token
         // emission doesn't burn main-thread CPU during co-resident workloads.
         private const val STREAM_RENDER_INTERVAL_MS = 66L
+
+        internal fun resolveChipsetLabel(
+            soc: String,
+            backendDescription: String = "",
+            isMediaTek: Boolean = false,
+        ): String? {
+            val trimmed = soc.trim()
+            val arch = HexagonArch.resolve(backendDescription, trimmed)
+            return when {
+                arch != null -> HexagonArch.displayName(trimmed).ifBlank { "Hexagon ${arch.skelTag}" }
+                isMediaTek -> trimmed.ifBlank { "MediaTek" }
+                else -> null
+            }
+        }
         // Decoded results are cached by path: ListAdapter rebinds every time the
         // list is submitted, and re-decoding a 1-2 MB PNG on the main thread on
         // each pass would stutter while the next image streams in.
@@ -88,6 +102,7 @@ class ChatAdapter(
     private var onDownloadResume: (() -> Unit)? = null
     private var onImageClick: ((String) -> Unit)? = null
     private var onImageLongClick: ((String) -> Unit)? = null
+    private var onCopyResponse: ((String) -> Unit)? = null
     private var onImageErrorClick: ((String) -> Unit)? = null
     private var onImageReseed: ((Long) -> Unit)? = null
 
@@ -153,6 +168,10 @@ class ChatAdapter(
     /** Save a generated picture to the gallery. */
     fun setOnImageLongClick(listener: (String) -> Unit) {
         onImageLongClick = listener
+    }
+
+    fun setOnCopyResponse(listener: (String) -> Unit) {
+        onCopyResponse = listener
     }
 
     /** Copy a generation error somewhere the user can paste it. */
@@ -491,15 +510,11 @@ class ChatAdapter(
         private val ivWelcomeIcon: ImageView = itemView.findViewById(R.id.iv_welcome_icon)
 
         private fun bindChipset(isImageMode: Boolean) {
-            val soc = LlamaEngine.deviceSocModel
-            val chip = when (soc.take(6).uppercase()) {
-                "SM8550" -> "Snapdragon 8 Gen 2"
-                "SM8650" -> "Snapdragon 8 Gen 3"
-                "SM8750" -> "Snapdragon 8 Elite"
-                "SM8850" -> "Snapdragon 8 Elite Gen 5"
-                "SM8975" -> soc
-                else -> if (LlamaEngine.isMediaTekDevice()) soc.ifBlank { "MediaTek" } else null
-            }
+            val chip = resolveChipsetLabel(
+                soc = LlamaEngine.deviceSocModel,
+                backendDescription = LlamaEngine.getActiveBackendDescription(),
+                isMediaTek = LlamaEngine.isMediaTekDevice(),
+            )
             if (isImageMode || chip == null) {
                 tvChipset.visibility = View.GONE
                 return
@@ -862,6 +877,7 @@ class ChatAdapter(
         private val tvStatus: TextView = itemView.findViewById(R.id.tv_ai_status)
         private val tvMetrics: TextView = itemView.findViewById(R.id.tv_ai_metrics)
         private val layoutActions: View = itemView.findViewById(R.id.layout_ai_actions)
+        private val btnCopyResponse: MaterialButton = itemView.findViewById(R.id.btn_copy_response)
         private val btnCopyCode: MaterialButton = itemView.findViewById(R.id.btn_copy_code)
         private val btnStop: MaterialButton = itemView.findViewById(R.id.btn_stop_generating)
         private val layoutThinking: View = itemView.findViewById(R.id.layout_thinking)
@@ -870,10 +886,17 @@ class ChatAdapter(
         private val tvThinkingLabel: TextView = itemView.findViewById(R.id.tv_thinking_label)
         private val tvThinkingText: TextView = itemView.findViewById(R.id.tv_thinking_text)
         private val dividerThinking: View = itemView.findViewById(R.id.divider_thinking)
+        private val layoutToolActivity: View = itemView.findViewById(R.id.layout_tool_activity)
+        private val layoutToolActivityHeader: View = itemView.findViewById(R.id.layout_tool_activity_header)
+        private val tvToolActivityArrow: TextView = itemView.findViewById(R.id.tv_tool_activity_arrow)
+        private val tvToolActivityLabel: TextView = itemView.findViewById(R.id.tv_tool_activity_label)
+        private val tvToolActivityDetails: TextView = itemView.findViewById(R.id.tv_tool_activity_details)
 
         private val prefillStatus: View = itemView.findViewById(R.id.layout_prefill_status)
         private val tvPrefillStatus: TextView = itemView.findViewById(R.id.tv_prefill_status)
         private var thinkingExpanded = false
+        private var toolActivityExpanded = false
+        private var boundToolMessageId: Long = -1L
         private var streamingMinWidth = 0
         private var lastRenderedDisplay: String? = null
         private var lastRenderedWithTables = false
@@ -903,9 +926,7 @@ class ChatAdapter(
                 lastRenderedThinking = null
                 lastCodeBlockSource = null
                 lastExtractedCodeBlocks = emptyList()
-                layoutActions.visibility = View.GONE
-                btnCopyCode.visibility = View.GONE
-                btnCopyCode.setOnClickListener(null)
+                clearCopyActions()
                 return
             }
             tvAiModel.text = modelNameOrNull(itemView).orEmpty()
@@ -919,6 +940,28 @@ class ChatAdapter(
                 tvStatus.visibility = View.VISIBLE
             } else {
                 tvStatus.visibility = View.GONE
+            }
+            if (boundToolMessageId != item.id) {
+                boundToolMessageId = item.id
+                toolActivityExpanded = false
+            }
+            if (!item.toolSummary.isNullOrBlank()) {
+                layoutToolActivity.visibility = View.VISIBLE
+                tvToolActivityLabel.text = item.toolSummary
+                val detailsText = item.toolDetails.orEmpty()
+                val hasDetails = detailsText.isNotBlank()
+                tvToolActivityDetails.text = detailsText
+                tvToolActivityDetails.visibility = if (hasDetails && toolActivityExpanded) View.VISIBLE else View.GONE
+                tvToolActivityArrow.text = if (hasDetails && toolActivityExpanded) "▾" else "▸"
+                layoutToolActivityHeader.setOnClickListener {
+                    if (!hasDetails) return@setOnClickListener
+                    toolActivityExpanded = !toolActivityExpanded
+                    tvToolActivityDetails.visibility = if (toolActivityExpanded) View.VISIBLE else View.GONE
+                    tvToolActivityArrow.text = if (toolActivityExpanded) "▾" else "▸"
+                }
+            } else {
+                layoutToolActivity.visibility = View.GONE
+                tvToolActivityDetails.visibility = View.GONE
             }
             if (!item.isGenerating) {
                 streamingMinWidth = 0
@@ -983,9 +1026,7 @@ class ChatAdapter(
             lastRenderedThinkingWithTables = false
             lastCodeBlockSource = null
             lastExtractedCodeBlocks = emptyList()
-            layoutActions.visibility = View.GONE
-            btnCopyCode.visibility = View.GONE
-            btnCopyCode.setOnClickListener(null)
+            clearCopyActions()
             tvText.text = ""
             tvText.visibility = View.VISIBLE
             prefillStatus.visibility = View.VISIBLE
@@ -1019,6 +1060,7 @@ class ChatAdapter(
         }
 
         fun onRecycled() {
+            clearCopyActions()
             if (lastRenderedWithTables) {
                 unscheduleTableRows(tvText)
             }
@@ -1138,18 +1180,27 @@ class ChatAdapter(
                 clearPendingTail()
                 tvText.visibility = View.GONE
             }
-            updateCodeCopyAction(normalizedDisplayForCopy, isGenerating)
+            updateCopyActions(normalizedDisplayForCopy, isGenerating)
         }
 
-        private fun updateCodeCopyAction(normalizedDisplay: String?, isGenerating: Boolean) {
+        private fun clearCopyActions() {
+            layoutActions.visibility = View.GONE
+            btnCopyResponse.setOnClickListener(null)
+            btnCopyCode.visibility = View.GONE
+            btnCopyCode.setOnClickListener(null)
+        }
+
+        private fun updateCopyActions(normalizedDisplay: String?, isGenerating: Boolean) {
             // Keep the action row hidden while streaming so token updates never
             // cause RecyclerView height jitter or re-layout mid-generation.
-            if (isGenerating || normalizedDisplay.isNullOrEmpty()) {
-                layoutActions.visibility = View.GONE
-                btnCopyCode.visibility = View.GONE
-                btnCopyCode.setOnClickListener(null)
+            if (isGenerating || normalizedDisplay.isNullOrBlank()) {
+                clearCopyActions()
                 return
             }
+            // Markwon table rows are replacement spans. Copy the underlying
+            // response Markdown so cells survive and hidden thinking stays out.
+            layoutActions.visibility = View.VISIBLE
+            btnCopyResponse.setOnClickListener { onCopyResponse?.invoke(normalizedDisplay) }
             val blocks = if (normalizedDisplay == lastCodeBlockSource) {
                 lastExtractedCodeBlocks
             } else {
@@ -1159,7 +1210,6 @@ class ChatAdapter(
                 }
             }
             if (blocks.isEmpty()) {
-                layoutActions.visibility = View.GONE
                 btnCopyCode.visibility = View.GONE
                 btnCopyCode.setOnClickListener(null)
                 return
@@ -1171,7 +1221,6 @@ class ChatAdapter(
                 ctx.getString(R.string.copy_code_count, blocks.size)
             }
             btnCopyCode.visibility = View.VISIBLE
-            layoutActions.visibility = View.VISIBLE
             btnCopyCode.setOnClickListener {
                 if (blocks.size == 1) {
                     copyCodeBlock(ctx, blocks[0])

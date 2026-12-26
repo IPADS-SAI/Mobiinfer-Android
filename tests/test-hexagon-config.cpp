@@ -386,6 +386,44 @@ void test_size_and_queue_parsing_guards() {
     }
 }
 
+void test_fault_injection_env_parsing() {
+    // Default (unset) and explicit "0" stay completely dormant with 0 warnings/overrides.
+    {
+        EnvMap empty;
+        const auto c_def = ggml_hexagon_config_parse(81, make_lookup(empty), false);
+        CHECK(c_def.test_inject_error_once == 0u, "unset TEST_INJECT_ERROR_ONCE defaults to 0");
+        CHECK(c_def.warnings.empty(), "unset TEST_INJECT_ERROR_ONCE emits 0 warnings");
+
+        EnvMap zero = {{ "GGML_HEXAGON_TEST_INJECT_ERROR_ONCE", "0" }};
+        const auto c_zero = ggml_hexagon_config_parse(81, make_lookup(zero), false);
+        CHECK(c_zero.test_inject_error_once == 0u, "TEST_INJECT_ERROR_ONCE=0 stays dormant");
+        CHECK(c_zero.warnings.empty(), "TEST_INJECT_ERROR_ONCE=0 emits 0 warnings");
+        CHECK(c_zero.non_default_overrides.empty(), "TEST_INJECT_ERROR_ONCE=0 records 0 overrides");
+    }
+
+    // Valid non-fatal HTP_STATUS error codes (2..15 excluding HTP_STATUS_MOE_MISS=6).
+    for (uint32_t code : { 2u, 3u, 4u, 5u, 7u, 15u }) {
+        EnvMap env = {{ "GGML_HEXAGON_TEST_INJECT_ERROR_ONCE", " " + std::to_string(code) + " " }};
+        const auto cfg = ggml_hexagon_config_parse(81, make_lookup(env), false);
+        CHECK(cfg.test_inject_error_once == code,
+              "TEST_INJECT_ERROR_ONCE=%u parsed (got %u)", code, cfg.test_inject_error_once);
+        CHECK(cfg.warnings.empty(), "valid TEST_INJECT_ERROR_ONCE=%u emits 0 warnings", code);
+        CHECK(ggml_hexagon_config_format_summary(cfg).find("GGML_HEXAGON_TEST_INJECT_ERROR_ONCE=" + std::to_string(code)) != std::string::npos,
+              "valid TEST_INJECT_ERROR_ONCE=%u recorded in overrides summary", code);
+    }
+
+    // Invalid values (HTP_STATUS_OK=1, HTP_STATUS_MOE_MISS=6, negative, >15, ERANGE overflow,
+    // whitespace-only, non-integer) stay dormant + warn.
+    for (const char * bad : { "1", "6", "-1", "16", "999", "999999999999999999999999999", "   ", "abc", "5x", "0x5" }) {
+        EnvMap env = {{ "GGML_HEXAGON_TEST_INJECT_ERROR_ONCE", bad }};
+        const auto cfg = ggml_hexagon_config_parse(81, make_lookup(env), false);
+        CHECK(cfg.test_inject_error_once == 0u,
+              "invalid TEST_INJECT_ERROR_ONCE='%s' stays dormant (got %u)", bad, cfg.test_inject_error_once);
+        CHECK(has_warning_substr(cfg.warnings, "GGML_HEXAGON_TEST_INJECT_ERROR_ONCE"),
+              "invalid TEST_INJECT_ERROR_ONCE='%s' emits warning", bad);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -396,6 +434,7 @@ int main() {
     test_devices_and_profile_parsing();
     test_inline_resolvers_match_config();
     test_size_and_queue_parsing_guards();
+    test_fault_injection_env_parsing();
 
     if (g_fail > 0) {
         std::fprintf(stderr, "FAILED: test-hexagon-config (%d passed, %d failed)\n", g_pass, g_fail);

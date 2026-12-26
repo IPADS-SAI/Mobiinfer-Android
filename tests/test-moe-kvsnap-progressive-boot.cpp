@@ -308,6 +308,8 @@ static void test_kvsnap_sha256_and_fingerprint() {
     diff_check([](auto & f) { f.kv_type_k = "q8_0"; }, "kv_type_k");
     diff_check([](auto & f) { f.kv_type_v = "q8_0"; }, "kv_type_v");
     diff_check([](auto & f) { f.kv_paged = true; }, "kv_paged");
+    diff_check([](auto & f) { f.attn_rot_k = 256; }, "attn_rot_k");
+    diff_check([](auto & f) { f.attn_rot_v = 64; }, "attn_rot_v");
     diff_check([](auto & f) { f.system_prompt += " "; }, "system_prompt");
     diff_check([](auto & f) { f.chat_template_hash = mobiinfer::kvsnap_sha256_hex("tmpl-v2"); }, "chat_template_hash");
 
@@ -635,9 +637,7 @@ static void test_hybrid_gdn_kvsnap_e2e_parity() {
     // 4. IDLE_EVICT after SLOT_RESTORE must auto-restore cleanly with exact parity
     CHECK(esc.slot_erase());
     REQUIRE(esc.slot_restore(entry.snap_path, rest_toks, rest_bytes), "second SLOT_RESTORE failed");
-    llama_context * ctx = esc.srv.get_llama_context();
-    REQUIRE(ctx != nullptr, "get_llama_context returned null");
-    const size_t evicted_bytes = llama_context_kv_flash_offload(ctx, /*idle_full_evict=*/true);
+    const size_t evicted_bytes = esc.srv.kv_flash_offload(/*idle_full_evict=*/true);
     CHECK(evicted_bytes > 0);
     const auto post_evict = esc.complete(full_prompt, 12, /*cache_prompt=*/true);
     REQUIRE(post_evict.ok, "post-IDLE_EVICT completion failed");

@@ -1,9 +1,9 @@
-# imagegen — thin text-to-image wrapper over the sdcpp-hexagon fork of
-# stable-diffusion.cpp (MOSS-Image on Qualcomm Hexagon / HTP).
+# imagegen — thin text-to-image wrapper over upstream stable-diffusion.cpp
+# plus patches/sdcpp (MOSS-Image on Qualcomm Hexagon / HTP).
 #
 # This is a STANDALONE CMake project, deliberately separate from the top-level
-# llama.cpp-omni build tree. sdcpp-hexagon vendors its own (patched) ggml with
-# the ggml-hexagon backend, whose CMake targets (ggml, ggml-base, ggml-cpu,
+# llama.cpp-omni build tree. stable-diffusion.cpp uses its own (patched) ggml
+# with the ggml-hexagon backend, whose CMake targets (ggml, ggml-base, ggml-cpu,
 # ggml-hexagon, ...) collide with llama.cpp-omni's. Building here with its own
 # source/binary dir keeps the two ggml copies isolated; the resulting
 # libimagegen.so is loaded next to the llama one at runtime.
@@ -12,7 +12,7 @@
 #   cmake -S tools/imagegen -B <build> \
 #         -DCMAKE_TOOLCHAIN_FILE=<ndk>/android.toolchain.cmake \
 #         -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 \
-#         -DSDCPP_SOURCE_DIR=<repo>/vendor/sdcpp-hexagon \
+#         [-DSDCPP_SOURCE_DIR=<verified prepared src dir>] \
 #         -DHEXAGON_SDK_ROOT=... -DHEXAGON_TOOLS_ROOT=...
 #
 cmake_minimum_required(VERSION 3.16)
@@ -27,17 +27,63 @@ if(ANDROID AND (ANDROID_ABI STREQUAL "arm64-v8a" OR ANDROID_ABI STREQUAL "x86_64
     add_link_options(-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384)
 endif()
 
-if(NOT SDCPP_SOURCE_DIR)
-    get_filename_component(SDCPP_SOURCE_DIR
-        "${CMAKE_CURRENT_SOURCE_DIR}/../../vendor/sdcpp-hexagon" ABSOLUTE)
+set(IMAGEGEN_REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../..")
+get_filename_component(IMAGEGEN_REPO_ROOT "${IMAGEGEN_REPO_ROOT}" ABSOLUTE)
+set(IMAGEGEN_SOURCE_CACHE_DIR "${CMAKE_BINARY_DIR}/imagegen-source"
+    CACHE PATH "Output cache directory for prepare-sdcpp")
+
+# Re-run preparation on incremental builds when the pinned inputs change.
+set(_patch_dir "${IMAGEGEN_REPO_ROOT}/patches/sdcpp")
+set(_prepare "${CMAKE_CURRENT_SOURCE_DIR}/prepare-sdcpp")
+file(GLOB _patches CONFIGURE_DEPENDS "${_patch_dir}/*.patch")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${_prepare}" "${_patch_dir}/source.lock" "${_patch_dir}/series" ${_patches})
+
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+if(SDCPP_SOURCE_DIR)
+    get_filename_component(_requested_src "${SDCPP_SOURCE_DIR}" REALPATH)
+    get_filename_component(_export_dir "${_requested_src}" DIRECTORY)
+    if(NOT _requested_src STREQUAL "${_export_dir}/src")
+        message(FATAL_ERROR "SDCPP_SOURCE_DIR must point to a prepared export's src directory")
+    endif()
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_export_dir}/READY")
+    set(_prepare_args --verify-export "${_export_dir}")
+else()
+    set(_prepare_args --out-dir "${IMAGEGEN_SOURCE_CACHE_DIR}")
 endif()
+
+execute_process(
+    COMMAND "${Python3_EXECUTABLE}" "${_prepare}" --repo-root "${IMAGEGEN_REPO_ROOT}"
+            ${_prepare_args} --format env
+    RESULT_VARIABLE _sdcpp_prep_rc
+    OUTPUT_VARIABLE _sdcpp_prep_out
+    ERROR_VARIABLE  _sdcpp_prep_err
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+)
+if(NOT _sdcpp_prep_rc EQUAL 0)
+    message(FATAL_ERROR
+        "prepare-sdcpp failed (exit ${_sdcpp_prep_rc}):\n${_sdcpp_prep_err}")
+endif()
+string(REPLACE "\n" ";" _sdcpp_prep_lines "${_sdcpp_prep_out}")
+foreach(_line IN LISTS _sdcpp_prep_lines)
+    if(_line MATCHES "^(SDCPP_SOURCE_DIR|SDCPP_SOURCE_KEY|SDCPP_SOURCE_TREE|SDCPP_COMMIT|SDCPP_GGML_COMMIT)=(.*)$")
+        set("${CMAKE_MATCH_1}" "${CMAKE_MATCH_2}")
+    endif()
+endforeach()
+
 if(NOT EXISTS "${SDCPP_SOURCE_DIR}/CMakeLists.txt")
     message(FATAL_ERROR
-        "sdcpp-hexagon not found at ${SDCPP_SOURCE_DIR}. "
-        "Vendor it under vendor/sdcpp-hexagon (git submodule), "
-        "or pass -DSDCPP_SOURCE_DIR=<path>.")
+        "Prepared stable-diffusion.cpp tree not found at ${SDCPP_SOURCE_DIR}. "
+        "Initialize third_party/stable-diffusion.cpp (and its ggml submodule) "
+        "or pass -DSDCPP_SOURCE_DIR=<verified-path>.")
 endif()
-message(STATUS "imagegen: using sdcpp-hexagon at ${SDCPP_SOURCE_DIR}")
+if(NOT EXISTS "${SDCPP_SOURCE_DIR}/ggml/CMakeLists.txt")
+    message(FATAL_ERROR
+        "Image ggml source tree not found at ${SDCPP_SOURCE_DIR}/ggml.")
+endif()
+message(STATUS "imagegen: using stable-diffusion.cpp source at ${SDCPP_SOURCE_DIR} "
+               "(key=${SDCPP_SOURCE_KEY} tree=${SDCPP_SOURCE_TREE} "
+               "sd=${SDCPP_COMMIT} ggml=${SDCPP_GGML_COMMIT})")
 
 # Build stable-diffusion.cpp (and its own ggml + ggml-hexagon) as a shared
 # library so the wrapper can link against it while both ggml copies stay in
@@ -51,14 +97,33 @@ set(SD_WEBM                   OFF CACHE BOOL "" FORCE)
 set(SD_GGML_SOURCE_DIR "${SDCPP_SOURCE_DIR}/ggml" CACHE PATH "" FORCE)
 
 # Hexagon backend (HTP/NPU). Requires HEXAGON_SDK_ROOT/HEXAGON_TOOLS_ROOT in
-# the environment; the skels (v73/v75/v79/v81) are built by ExternalProject.
+# the environment; the skels (v73/v75/v79/v81/v85) are built by ExternalProject.
 if(ANDROID)
     set(GGML_HEXAGON ON CACHE BOOL "" FORCE)
     set(GGML_HEXAGON_HTP_BUILD_TYPE Release CACHE STRING "" FORCE)
     set(GGML_HEXAGON_HTP_DEBUG OFF CACHE BOOL "" FORCE)
+    if(ANDROID_ABI STREQUAL "arm64-v8a")
+        # Avoid bare armv8-a fallback for CPU text-encoder / VAE ops on Android arm64.
+        # armv8.2-a+dotprod+fp16 is supported on all Snapdragon HTP devices (v73+/SD855+)
+        # without requiring i8mm, while keeping standalone builds fully offline-reproducible.
+        # Runtime execution is guarded by imagegen_check_cpu_support() (getauxval AT_HWCAP)
+        # in imagegen_init_v2() and ImageEngine. Callers targeting legacy ARMv8.0 CPUs may
+        # explicitly opt out via -DGGML_CPU_ARM_ARCH="" or -DGGML_CPU_ARM_ARCH=armv8-a.
+        set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
+        set(GGML_LLAMAFILE ON CACHE BOOL "" FORCE)
+        if(NOT DEFINED GGML_CPU_ARM_ARCH)
+            set(GGML_CPU_ARM_ARCH "armv8.2-a+dotprod+fp16" CACHE STRING "" FORCE)
+        endif()
+    endif()
 endif()
 
-add_subdirectory(${SDCPP_SOURCE_DIR} ${CMAKE_BINARY_DIR}/sdcpp EXCLUDE_FROM_ALL)
+# Prevent stable-diffusion.cpp's CMakeLists.txt from running `git rev-parse`
+# and walking up into the enclosing Mobiinfer-Android repository.
+set(_prev_git_ceiling "$ENV{GIT_CEILING_DIRECTORIES}")
+get_filename_component(_sdcpp_parent_dir "${SDCPP_SOURCE_DIR}" DIRECTORY)
+set(ENV{GIT_CEILING_DIRECTORIES} "${SDCPP_SOURCE_DIR}:${_sdcpp_parent_dir}")
+add_subdirectory("${SDCPP_SOURCE_DIR}" "${CMAKE_BINARY_DIR}/sdcpp" EXCLUDE_FROM_ALL)
+set(ENV{GIT_CEILING_DIRECTORIES} "${_prev_git_ceiling}")
 
 set(IMAGEGEN_SOURCES imagegen.cpp imagegen.h)
 
@@ -73,13 +138,19 @@ endif()
 
 add_library(imagegen SHARED ${IMAGEGEN_SOURCES})
 target_include_directories(imagegen PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}
-    ${SDCPP_SOURCE_DIR}/include
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${SDCPP_SOURCE_DIR}/include"
     # src/ holds the internal headers (core/util.h): the progress callback is
     # shared by weight loading and denoising, and only the internal flag can
     # tell them apart.
-    ${SDCPP_SOURCE_DIR}/src
-    ${SDCPP_SOURCE_DIR}/thirdparty)
+    "${SDCPP_SOURCE_DIR}/src"
+    "${SDCPP_SOURCE_DIR}/thirdparty")
+target_compile_definitions(imagegen PRIVATE
+    IMAGEGEN_CPU_ARM_ARCH="${GGML_CPU_ARM_ARCH}"
+    IMAGEGEN_SDCPP_SOURCE_KEY="${SDCPP_SOURCE_KEY}"
+    IMAGEGEN_SDCPP_SOURCE_TREE="${SDCPP_SOURCE_TREE}"
+    IMAGEGEN_SDCPP_COMMIT="${SDCPP_COMMIT}"
+    IMAGEGEN_SDCPP_GGML_COMMIT="${SDCPP_GGML_COMMIT}")
 target_link_libraries(imagegen PRIVATE stable-diffusion)
 
 if(ANDROID)
@@ -89,3 +160,19 @@ endif()
 set_target_properties(imagegen PROPERTIES
     CXX_VISIBILITY_PRESET hidden
     VISIBILITY_INLINES_HIDDEN ON)
+
+if(ANDROID)
+    add_executable(test-imagegen-conv EXCLUDE_FROM_ALL test_imagegen_conv.cpp)
+    target_link_libraries(test-imagegen-conv PRIVATE ggml ggml-hexagon log)
+endif()
+
+if(NOT ANDROID AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test_wan_vae_conv2d.cpp" AND TARGET ggml)
+    add_executable(test-wan-vae-conv2d EXCLUDE_FROM_ALL test_wan_vae_conv2d.cpp)
+    target_compile_definitions(test-wan-vae-conv2d PRIVATE GGML_MAX_NAME=160)
+    target_include_directories(test-wan-vae-conv2d PRIVATE
+        "${SDCPP_SOURCE_DIR}/include"
+        "${SDCPP_SOURCE_DIR}/src"
+        "${SDCPP_SOURCE_DIR}/src/core"
+        "${SDCPP_SOURCE_DIR}/thirdparty")
+    target_link_libraries(test-wan-vae-conv2d PRIVATE stable-diffusion ggml)
+endif()

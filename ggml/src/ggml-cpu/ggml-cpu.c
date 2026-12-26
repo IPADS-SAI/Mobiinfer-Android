@@ -40,6 +40,11 @@
 
 #ifdef GGML_USE_OPENMP
 #include <omp.h>
+#if defined(__ANDROID__)
+#include "ggml-openmp-policy.h"
+#include <dlfcn.h>
+#include <pthread.h>
+#endif
 #endif
 
 #if defined(__ARM_FEATURE_SVE) || defined(__ARM_FEATURE_MATMUL_INT8)
@@ -231,6 +236,36 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
         .from_float               = quantize_row_q2_0,
         .vec_dot                  = ggml_vec_dot_q2_0_q8_0,
         .vec_dot_type             = GGML_TYPE_Q8_0,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_IQ2_NL] = {
+        .from_float               = quantize_row_iq2_nl,
+        .vec_dot                  = ggml_vec_dot_iq2_nl_q8_0,
+        .vec_dot_type             = GGML_TYPE_Q8_0,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_IQ3_NL] = {
+        .from_float               = quantize_row_iq3_nl,
+        .vec_dot                  = ggml_vec_dot_iq3_nl_q8_0,
+        .vec_dot_type             = GGML_TYPE_Q8_0,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_IQ2_NL_G16] = {
+        .from_float               = quantize_row_iq2_nl_g16,
+        .vec_dot                  = ggml_vec_dot_iq2_nl_g16_f16,
+        .vec_dot_type             = GGML_TYPE_F16,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_IQ3_NL_G16] = {
+        .from_float               = quantize_row_iq3_nl_g16,
+        .vec_dot                  = ggml_vec_dot_iq3_nl_g16_f16,
+        .vec_dot_type             = GGML_TYPE_F16,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_IQ5_NL_G16] = {
+        .from_float               = quantize_row_iq5_nl_g16,
+        .vec_dot                  = ggml_vec_dot_iq5_nl_g16_f16,
+        .vec_dot_type             = GGML_TYPE_F16,
         .nrows                    = 1,
     },
     [GGML_TYPE_Q4_0] = {
@@ -2806,6 +2841,41 @@ static void ggml_threadpool_resume_locked(struct ggml_threadpool * threadpool) {
 }
 #endif
 
+#if defined(GGML_USE_OPENMP) && defined(__ANDROID__)
+typedef void (*ggml_kmp_set_blocktime_fn)(int);
+typedef int  (*ggml_kmp_get_blocktime_fn)(void);
+
+static pthread_once_t            ggml_openmp_kmp_once   = PTHREAD_ONCE_INIT;
+static ggml_kmp_set_blocktime_fn ggml_openmp_kmp_set_fn = NULL;
+static ggml_kmp_get_blocktime_fn ggml_openmp_kmp_get_fn = NULL;
+
+static void ggml_openmp_resolve_kmp_once(void) {
+    ggml_openmp_kmp_set_fn = (ggml_kmp_set_blocktime_fn) dlsym(RTLD_DEFAULT, "kmp_set_blocktime");
+    ggml_openmp_kmp_get_fn = (ggml_kmp_get_blocktime_fn) dlsym(RTLD_DEFAULT, "kmp_get_blocktime");
+}
+
+// Set once by ggml_cpu_init under the global init lock. Android uses
+// KMP_BLOCKTIME=0 as the idle default. A positive user override wins.
+static bool ggml_openmp_fixed_blocktime = false;
+
+static int ggml_openmp_enter_graph(uint32_t poll) {
+    if (ggml_openmp_fixed_blocktime || ggml_openmp_wait_is_passive(getenv("OMP_WAIT_POLICY"))) {
+        return -1;
+    }
+    pthread_once(&ggml_openmp_kmp_once, ggml_openmp_resolve_kmp_once);
+    if (!ggml_openmp_kmp_set_fn || !ggml_openmp_kmp_get_fn) {
+        return -1;
+    }
+    const int prev = ggml_openmp_kmp_get_fn();
+    const int target = ggml_openmp_poll_to_blocktime_ms(poll);
+    if (prev < 0 || prev == target) {
+        return -1;
+    }
+    ggml_openmp_kmp_set_fn(target);
+    return prev;
+}
+#endif
+
 void ggml_threadpool_pause(struct ggml_threadpool * threadpool) {
 #ifndef GGML_USE_OPENMP
     ggml_mutex_lock(&threadpool->mutex);
@@ -3416,6 +3486,11 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
 
 #ifdef GGML_USE_OPENMP
     if (n_threads > 1) {
+#if defined(__ANDROID__)
+        // Limit the override to this attached graph. A later disposable
+        // graph on the same thread must inherit the caller's original policy.
+        const int saved_blocktime = disposable_threadpool ? -1 : ggml_openmp_enter_graph(threadpool->poll);
+#endif
         #pragma omp parallel num_threads(n_threads)
         {
             #pragma omp single
@@ -3434,6 +3509,11 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
             }
             ggml_graph_compute_thread(&threadpool->workers[ith]);
         }
+#if defined(__ANDROID__)
+        if (saved_blocktime >= 0) {
+            ggml_openmp_kmp_set_fn(saved_blocktime);
+        }
+#endif
     } else {
         atomic_store_explicit(&threadpool->n_graph, 1, memory_order_relaxed);
         ggml_graph_compute_thread(&threadpool->workers[0]);
@@ -3889,11 +3969,19 @@ void ggml_cpu_init(void) {
             //    setenv("OMP_WAIT_POLICY", "active", 0)
             //}
 
-            if (!getenv("KMP_BLOCKTIME")) {
+            const char * blocktime = getenv("KMP_BLOCKTIME");
+#if defined(__ANDROID__)
+            ggml_openmp_fixed_blocktime = blocktime && *blocktime && strcmp(blocktime, "0") != 0;
+#endif
+            if (!blocktime) {
                 // set the time to wait before sleeping a thread
                 // this is less aggressive than setting the wait policy to active, but should achieve similar results in most cases
 #ifdef _WIN32
                 _putenv_s("KMP_BLOCKTIME", "200"); // 200ms
+#elif defined(__ANDROID__)
+                // Bound idle OpenMP tail spin on battery-powered Android devices while
+                // keeping workers hot across intra-graph barriers (~20-100 us apart).
+                setenv("KMP_BLOCKTIME", "20", 0); // 20ms
 #else
                 setenv("KMP_BLOCKTIME", "200", 0); // 200ms
 #endif

@@ -38,7 +38,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -393,11 +395,14 @@ struct server_harness {
 };
 
 struct completion_outcome {
-    llama_tokens tokens;
-    int32_t      n_prompt_tokens_cache = 0;
-    int32_t      n_decoded             = 0;
-    int32_t      n_drafted             = 0;
-    int32_t      n_drafted_accepted    = 0;
+    llama_tokens            tokens;
+    int32_t                 n_prompt_tokens_cache = 0;
+    int32_t                 n_decoded             = 0;
+    int32_t                 n_drafted             = 0;
+    int32_t                 n_drafted_accepted    = 0;
+    double                  prompt_restore_ms     = 0.0;
+    result_mobi_diagnostics mobi_diag;
+    nlohmann::ordered_json  oaicompat_json;
 };
 
 completion_outcome run_completion(
@@ -405,7 +410,9 @@ completion_outcome run_completion(
         const std::vector<llama_token> & prompt_tokens,
         int n_predict,
         bool cache_prompt,
-        bool mark_input_mtmd = false) {
+        bool mark_input_mtmd = false,
+        bool return_progress = false,
+        task_response_type res_type = TASK_RESPONSE_TYPE_NONE) {
     auto rd = ctx_server.get_response_reader();
     server_task task(SERVER_TASK_TYPE_COMPLETION);
     task.id                     = rd.get_new_id();
@@ -414,6 +421,8 @@ completion_outcome run_completion(
     task.params.cache_prompt        = cache_prompt;
     task.params.stream              = false;
     task.params.return_tokens       = true;
+    task.params.return_progress     = return_progress;
+    task.params.res_type            = res_type;
     task.params.sampling.ignore_eos = true;
     task.params.sampling.logit_bias.push_back({ 2, -INFINITY }); // EOS token id = 2 in populate_vocab()
     task.params.sampling.temp       = 0.0f;
@@ -428,12 +437,19 @@ completion_outcome run_completion(
     auto * cmpl = dynamic_cast<server_task_result_cmpl_final *>(res.get());
     REQUIRE(cmpl != nullptr, "unexpected response type");
     REQUIRE(cmpl->n_decoded == n_predict, "unexpected n_decoded count");
+    nlohmann::ordered_json oai_json;
+    if (res_type != TASK_RESPONSE_TYPE_NONE) {
+        oai_json = cmpl->to_json();
+    }
     return {
         cmpl->tokens,
         cmpl->n_prompt_tokens_cache,
         cmpl->n_decoded,
         cmpl->timings.draft_n,
         cmpl->timings.draft_n_accepted,
+        cmpl->timings.prompt_restore_ms,
+        cmpl->mobi_diag,
+        std::move(oai_json),
     };
 }
 
@@ -917,6 +933,664 @@ int main() {
 
             std::printf("[Scenario 8] PASS: DFlash/DSpark draft sidecar upgrade, full ctx_dft restore (%zu B), & draft-model mismatch rejection\n",
                         dft_state_bytes_after_hit);
+        }
+
+        // ── Scenario 9: Per-request prefill & KV-reuse diagnostics (Issue #536) ─
+        // Verifies structured result_mobi_diagnostics, opt-in OAICompat JSON gating,
+        // repeated-prompt RAM hit (eval_tokens=1), disk snapshot HIT/SKIP/CORRUPT,
+        // context-overflow diagnostics, and kv_diag_log_cb forwarding.
+        {
+            const std::string diag_snap_dir = (tmp.path / "kv_snapshots_diag").string();
+
+            // 9A: Standard Transformer KV (tiny Llama): exact 100% repeat RAM hit (eval=1),
+            //     disk snapshot HIT + opt-in mobi_diagnostics JSON gating, skip_below_min_tokens,
+            //     skip_disabled, corrupt-file invalidation, and overflow recording.
+            {
+                server_harness diag_srv;
+                REQUIRE(diag_srv.start({
+                    "llama-server", "-m", draft_gguf,
+                    "-c", "512", "--parallel", "1",
+                    "-b", "128", "-ub", "128", "-fa", "on",
+                    "--no-warmup", "-ngl", "0", "-t", "1",
+                }), "Scenario 9A server start failed");
+
+                std::mutex log_mtx;
+                std::vector<std::string> diag_logs;
+                diag_srv.ctx.set_kv_diag_log_cb([&](const char * line) {
+                    if (line && line[0] != '\0') {
+                        std::lock_guard<std::mutex> lk(log_mtx);
+                        diag_logs.emplace_back(line);
+                    }
+                });
+                diag_srv.ctx.configure_kv_snapshot_store(
+                    diag_snap_dir,
+                    /*enabled=*/true,
+                    /*max_bytes=*/64ull * 1024ull * 1024ull,
+                    /*max_entries=*/8u,
+                    /*min_tokens=*/64u);
+
+                // Cold long prompt (return_progress=false -> mobi_diagnostics omitted from OAICompat JSON)
+                const auto r_cold = run_completion(
+                    diag_srv.ctx, doc_prefix, 4, /*cache_prompt=*/true,
+                    /*mark_input_mtmd=*/false, /*return_progress=*/false, TASK_RESPONSE_TYPE_OAI_CHAT);
+                sync_server_idle(diag_srv.ctx);
+                CHECK_MSG(!r_cold.oaicompat_json.contains("mobi_diagnostics"),
+                          "Scenario 9A: standard OAICompat response must omit mobi_diagnostics without opt-in");
+                CHECK_MSG(r_cold.mobi_diag.present, "Scenario 9A: cold diag present");
+                CHECK_MSG(r_cold.mobi_diag.prompt_tokens_total == (int32_t) doc_prefix.size(),
+                          "Scenario 9A: cold prompt_tokens_total");
+                CHECK_MSG(r_cold.mobi_diag.cached_tokens == 0 && r_cold.mobi_diag.eval_tokens == (int32_t) doc_prefix.size(),
+                          "Scenario 9A: cold cached=0 eval=96");
+                CHECK_MSG(r_cold.mobi_diag.prefix_cache_source == "none", "Scenario 9A: cold prefix_cache_source=none");
+                CHECK_MSG(r_cold.mobi_diag.kv_snap_restore_status == "skip_no_entries",
+                          "Scenario 9A: empty store reports skip_no_entries (got " + r_cold.mobi_diag.kv_snap_restore_status + ")");
+                CHECK_MSG(r_cold.mobi_diag.kv_snap_save_status == "saved",
+                          "Scenario 9A: cold long prompt reports save_status=saved (got " + r_cold.mobi_diag.kv_snap_save_status + ")");
+                CHECK_MSG(r_cold.mobi_diag.kv_snap_enabled && r_cold.mobi_diag.kv_snap_propagated,
+                          "Scenario 9A: snapshot store enabled and propagated");
+                CHECK_MSG(r_cold.mobi_diag.kv_capacity_tokens == 512 && r_cold.mobi_diag.kv_used_tokens >= (int32_t) doc_prefix.size(),
+                          "Scenario 9A: kv_used/kv_capacity populated");
+                CHECK_MSG(r_cold.mobi_diag.ttft_ms > 0.0 && r_cold.mobi_diag.prefill_ms > 0.0,
+                          "Scenario 9A: ttft_ms and prefill_ms positive");
+
+                // Exact 100% repeated prompt in live RAM slot -> cached=95, eval=1, prefix_src=ram_slot!
+                const auto r_repeat = run_completion(
+                    diag_srv.ctx, doc_prefix, 4, /*cache_prompt=*/true,
+                    /*mark_input_mtmd=*/false, /*return_progress=*/true, TASK_RESPONSE_TYPE_OAI_CHAT);
+                sync_server_idle(diag_srv.ctx);
+                CHECK_MSG(r_repeat.oaicompat_json.contains("mobi_diagnostics"),
+                          "Scenario 9A: opt-in return_progress=true must emit mobi_diagnostics in OAICompat JSON");
+                CHECK_MSG(r_repeat.mobi_diag.cached_tokens == (int32_t) doc_prefix.size() - 1,
+                          "Scenario 9A: 100% repeat RAM hit must cache N-1 tokens");
+                CHECK_MSG(r_repeat.mobi_diag.eval_tokens == 1,
+                          "Scenario 9A: 100% repeat RAM hit must evaluate 1 logits token");
+                CHECK_MSG(r_repeat.mobi_diag.prefix_cache_source == "ram_slot",
+                          "Scenario 9A: 100% repeat prefix_cache_source=ram_slot");
+                CHECK_MSG(r_repeat.mobi_diag.slot_kv_reused && !r_repeat.mobi_diag.slot_reset_forced,
+                          "Scenario 9A: 100% repeat reused slot KV without reset");
+                CHECK_MSG(r_repeat.mobi_diag.kv_snap_restore_status == "skip_ram_covered",
+                          "Scenario 9A: RAM-covered repeat reports skip_ram_covered (got " + r_repeat.mobi_diag.kv_snap_restore_status + ")");
+                CHECK_MSG(r_repeat.oaicompat_json.at("mobi_diagnostics").at("eval_tokens") == 1,
+                          "Scenario 9A: serialized mobi_diagnostics.eval_tokens == 1");
+
+                // Short prompt (< min_tokens=64) -> skip_below_min_tokens
+                const auto r_short = run_completion(
+                    diag_srv.ctx, other_turn, 2, /*cache_prompt=*/false,
+                    /*mark_input_mtmd=*/false, /*return_progress=*/true, TASK_RESPONSE_TYPE_OAI_CHAT);
+                sync_server_idle(diag_srv.ctx);
+                CHECK_MSG(r_short.mobi_diag.kv_snap_restore_status == "skip_below_min_tokens",
+                          "Scenario 9A: short prompt reports restore=skip_below_min_tokens");
+                CHECK_MSG(r_short.mobi_diag.kv_snap_save_status == "skip_below_min_tokens",
+                          "Scenario 9A: short prompt reports save=skip_below_min_tokens");
+                CHECK_MSG(r_short.mobi_diag.slot_reset_forced && r_short.mobi_diag.slot_reset_reason == "cache_prompt_false",
+                          "Scenario 9A: cache_prompt=false miss reports slot_reset_forced(cache_prompt_false)");
+
+                // Reopened long prompt -> disk snapshot HIT + timings.prompt_restore_ms > 0
+                const auto r_disk = run_completion(
+                    diag_srv.ctx, doc_plus_q2, 4, /*cache_prompt=*/false,
+                    /*mark_input_mtmd=*/false, /*return_progress=*/true, TASK_RESPONSE_TYPE_OAI_CHAT);
+                sync_server_idle(diag_srv.ctx);
+                CHECK_MSG(r_disk.mobi_diag.prefix_cache_source == "disk_snapshot",
+                          "Scenario 9A: disk hit reports prefix_cache_source=disk_snapshot");
+                CHECK_MSG(r_disk.mobi_diag.kv_snap_restore_status == "hit",
+                          "Scenario 9A: disk hit reports kv_snap_restore_status=hit");
+                CHECK_MSG(r_disk.mobi_diag.kv_snap_restored_tokens == (int32_t) doc_prefix.size(),
+                          "Scenario 9A: disk hit restored_tokens == 96");
+                CHECK_MSG(r_disk.mobi_diag.snapshot_restore_ms > 0.0 && r_disk.prompt_restore_ms > 0.0,
+                          "Scenario 9A: disk hit sets positive snapshot_restore_ms and timings.prompt_restore_ms");
+                CHECK_MSG(r_disk.oaicompat_json.at("timings").contains("prompt_restore_ms"),
+                          "Scenario 9A: serialized timings contains prompt_restore_ms on disk hit");
+                CHECK_MSG(r_disk.mobi_diag.kv_snap_store_hits == 1u,
+                          "Scenario 9A: cumulative store_hits == 1");
+                const auto last_d = diag_srv.ctx.get_last_request_diagnostics();
+                CHECK_MSG(last_d.present && last_d.kv_snap_restore_status == "hit" &&
+                          last_d.cached_tokens == (int32_t) doc_prefix.size(),
+                          "Scenario 9A: get_last_request_diagnostics() matches last turn");
+
+                // Fault injection: corrupt the saved snap_*.bin file -> failed_invalidated + restore_corrupt_cleared!
+                int corrupted_files = 0;
+                for (const auto & item : std::filesystem::directory_iterator(diag_snap_dir)) {
+                    const std::string fn = item.path().filename().string();
+                    if (fn.rfind("snap_", 0) == 0 &&
+                        fn.size() > 9u && fn.compare(fn.size() - 4u, 4u, ".bin") == 0 &&
+                        !(fn.size() > 13u && fn.compare(fn.size() - 8u, 8u, ".dft.bin") == 0)) {
+                        std::ofstream ofs(item.path(), std::ios::binary | std::ios::trunc);
+                        const char junk[16] = "CORRUPT_KV_SNAP";
+                        ofs.write(junk, sizeof(junk));
+                        ++corrupted_files;
+                    }
+                }
+                REQUIRE(corrupted_files == 1, "Scenario 9A: expected 1 snapshot .bin file to corrupt");
+
+                const auto r_corrupt = run_completion(
+                    diag_srv.ctx, doc_plus_q2, 4, /*cache_prompt=*/false,
+                    /*mark_input_mtmd=*/false, /*return_progress=*/true, TASK_RESPONSE_TYPE_OAI_CHAT);
+                sync_server_idle(diag_srv.ctx);
+                CHECK_MSG(r_corrupt.mobi_diag.kv_snap_restore_status == "failed_invalidated",
+                          "Scenario 9A: corrupt snapshot reports failed_invalidated (got " + r_corrupt.mobi_diag.kv_snap_restore_status + ")");
+                CHECK_MSG(r_corrupt.mobi_diag.kv_snap_invalidation == "restore_corrupt_cleared",
+                          "Scenario 9A: corrupt snapshot reports invalidation=restore_corrupt_cleared (got " + r_corrupt.mobi_diag.kv_snap_invalidation + ")");
+                CHECK_MSG(r_corrupt.mobi_diag.kv_snap_store_corrupt >= 1u,
+                          "Scenario 9A: corrupt snapshot increments store_corrupt");
+                CHECK_MSG(r_corrupt.mobi_diag.slot_reset_forced && r_corrupt.mobi_diag.slot_reset_reason == "restore_failed",
+                          "Scenario 9A: corrupt snapshot records slot_reset_reason=restore_failed");
+                CHECK_MSG(r_corrupt.tokens == r_disk.tokens,
+                          "Scenario 9A: cold prefill fallback after corrupt snapshot stays bit-exact");
+
+                // Disabled snapshot store -> skip_disabled
+                diag_srv.ctx.set_kv_snapshot_enabled(false);
+                const auto r_dis = run_completion(diag_srv.ctx, doc_prefix, 2, /*cache_prompt=*/false);
+                sync_server_idle(diag_srv.ctx);
+                CHECK_MSG(r_dis.mobi_diag.kv_snap_restore_status == "skip_disabled" &&
+                          r_dis.mobi_diag.kv_snap_save_status == "skip_disabled" &&
+                          !r_dis.mobi_diag.kv_snap_enabled,
+                          "Scenario 9A: disabled snapshot reports skip_disabled");
+
+                // B2 regression: evicted KV backing buffers (pos_min == -1 && is_evicted)
+                // on a cached slot must report slot_reset_forced=true + kv_evicted_no_snapshot
+                // (never misclassified as prefix_mismatch).
+                {
+                    llama_context * ctx_tgt = diag_srv.ctx.get_llama_context();
+                    REQUIRE(ctx_tgt != nullptr, "Scenario 9A: get_llama_context non-null");
+                    const size_t released = llama_memory_release_buffers(llama_get_memory(ctx_tgt));
+                    CHECK_MSG(released > 0u && llama_memory_is_evicted(llama_get_memory(ctx_tgt)),
+                              "Scenario 9A: llama_memory_release_buffers evicted KV buffers");
+                    const auto r_evict = run_completion(diag_srv.ctx, doc_prefix, 2, /*cache_prompt=*/true);
+                    sync_server_idle(diag_srv.ctx);
+                    CHECK_MSG(r_evict.mobi_diag.cached_tokens == 0 &&
+                              r_evict.mobi_diag.slot_reset_forced &&
+                              r_evict.mobi_diag.slot_reset_reason == "kv_evicted_no_snapshot",
+                              "Scenario 9A: evicted slot reset reports kv_evicted_no_snapshot (got forced=" +
+                              std::to_string(r_evict.mobi_diag.slot_reset_forced) + " reason=" +
+                              r_evict.mobi_diag.slot_reset_reason + ")");
+                }
+
+                // B1 regression: clear_last_request_diagnostics() clears Turn N-1 state so a
+                // subsequent pre-slot failure never leaks prior turn counts; cancelling a
+                // streaming task records the cancelled turn instead of Turn N-1.
+                {
+                    CHECK_MSG(diag_srv.ctx.get_last_request_diagnostics().present,
+                              "Scenario 9A: last diag present before clear");
+                    diag_srv.ctx.clear_last_request_diagnostics();
+                    const auto cleared = diag_srv.ctx.get_last_request_diagnostics();
+                    CHECK_MSG(!cleared.present && cleared.eval_tokens == 0 && cleared.cached_tokens == 0,
+                              "Scenario 9A: clear_last_request_diagnostics() wipes Turn N-1 state");
+
+                    auto rd = diag_srv.ctx.get_response_reader();
+                    server_task cancel_task(SERVER_TASK_TYPE_COMPLETION);
+                    cancel_task.id = rd.get_new_id();
+                    cancel_task.id_slot = 0;
+                    cancel_task.params.n_predict = 256;
+                    cancel_task.params.cache_prompt = false;
+                    cancel_task.params.stream = true;
+                    cancel_task.params.sampling.ignore_eos = true;
+                    cancel_task.params.sampling.temp = 0.0f;
+                    cancel_task.tokens.insert(other_turn);
+                    rd.post_task(std::move(cancel_task));
+                    auto first_chunk = rd.next([]() { return false; });
+                    REQUIRE(first_chunk != nullptr && !first_chunk->is_error(),
+                            "Scenario 9A: streaming task produced initial token before cancel");
+                    rd.stop();
+                    sync_server_idle(diag_srv.ctx);
+                    const auto cancel_diag = diag_srv.ctx.get_last_request_diagnostics();
+                    CHECK_MSG(cancel_diag.present &&
+                              cancel_diag.prompt_tokens_total == (int32_t) other_turn.size(),
+                              "Scenario 9A: cancelled turn records its own prompt_tokens_total (got " +
+                              std::to_string(cancel_diag.prompt_tokens_total) + ")");
+                }
+
+                // Context overflow (> 512 tokens) -> error response + exceed_context_error recorded
+                {
+                    auto rd = diag_srv.ctx.get_response_reader();
+                    server_task ov_task(SERVER_TASK_TYPE_COMPLETION);
+                    ov_task.id = rd.get_new_id();
+                    ov_task.id_slot = 0;
+                    ov_task.params.n_predict = 4;
+                    ov_task.params.cache_prompt = false;
+                    ov_task.params.stream = false;
+                    ov_task.tokens.insert(make_prompt(600, 999));
+                    rd.post_task(std::move(ov_task));
+                    auto ov_res = rd.next([]() { return false; });
+                    REQUIRE(ov_res != nullptr && ov_res->is_error(), "Scenario 9A: overflow prompt must error");
+                    sync_server_idle(diag_srv.ctx);
+                    const auto ov_diag = diag_srv.ctx.get_last_request_diagnostics();
+                    CHECK_MSG(ov_diag.present && ov_diag.kv_overflow == "exceed_context_error",
+                              "Scenario 9A: overflow recorded in get_last_request_diagnostics()");
+                    CHECK_MSG(ov_diag.prompt_tokens_total == 600 && ov_diag.kv_capacity_tokens == 512,
+                              "Scenario 9A: overflow prompt_tokens_total=600, kv_capacity_tokens=512");
+                }
+
+                // Verify kv_diag_log_cb captured SAVED, HIT restored, and RESTORE FAILED
+                {
+                    std::lock_guard<std::mutex> lk(log_mtx);
+                    bool saw_saved = false, saw_hit = false, saw_failed = false;
+                    for (const auto & l : diag_logs) {
+                        if (l.find("[kv-snapshot] SAVED ") != std::string::npos) saw_saved = true;
+                        if (l.find("[kv-snapshot] HIT restored ") != std::string::npos) saw_hit = true;
+                        if (l.find("[kv-snapshot] RESTORE FAILED ") != std::string::npos) saw_failed = true;
+                    }
+                    CHECK_MSG(saw_saved && saw_hit && saw_failed,
+                              "Scenario 9A: kv_diag_log_cb received SAVED, HIT restored, and RESTORE FAILED lines");
+                }
+
+                diag_srv.stop();
+            }
+
+            // 9B: Qwen4 hybrid exact-length reopened prompt -> skip_strict_prefix
+            {
+                const std::string hybrid_diag_dir = (tmp.path / "kv_snapshots_diag_hybrid").string();
+                server_harness hyb_srv;
+                REQUIRE(hyb_srv.start({
+                    "llama-server", "-m", qwen4_gguf,
+                    "-c", "512", "--parallel", "1",
+                    "-b", "128", "-ub", "128", "-fa", "on",
+                    "--no-warmup", "-ngl", "0", "-t", "1",
+                }), "Scenario 9B server start failed");
+                hyb_srv.ctx.configure_kv_snapshot_store(
+                    hybrid_diag_dir, true, 64ull * 1024ull * 1024ull, 8u, 64u);
+
+                (void) run_completion(hyb_srv.ctx, doc_prefix, 4, /*cache_prompt=*/false);
+                sync_server_idle(hyb_srv.ctx);
+                const auto r_exact = run_completion(hyb_srv.ctx, doc_prefix, 4, /*cache_prompt=*/false);
+                sync_server_idle(hyb_srv.ctx);
+                CHECK_MSG(r_exact.mobi_diag.kv_snap_restore_status == "skip_strict_prefix",
+                          "Scenario 9B: Qwen4 hybrid exact-length repeat reports skip_strict_prefix (got " +
+                          r_exact.mobi_diag.kv_snap_restore_status + ")");
+                hyb_srv.stop();
+            }
+
+            std::printf("[Scenario 9] PASS: per-request mobi_diagnostics, RAM hit eval=1, disk HIT/SKIP/CORRUPT, overflow & log callback\n");
+        }
+
+        // ── Scenario 10: DSpine2 (`draft-dspine`) + Paged Q8_0 Hadamard-rotated KV ─
+        // Verifies:
+        //   1. `SLOT_SAVE` with stateless `draft-dspine` does NOT write a bogus `.dft` file,
+        //      and `SLOT_RESTORE` succeeds cleanly while resetting DSpine's per-sequence state.
+        //   2. `kv_snapshot_store` HIT with 1-token suffix (after an unrelated conversation of
+        //      equal/longer length polluted `seq_states[0]`) resets DSpine cleanly, activates
+        //      `draft-dspine` (`n_drafted > 0`), and produces 100% bit-exact greedy continuation.
+        //   3. Toggling `LLAMA_ATTN_ROT_DISABLE=1` against a store populated under `=0`
+        //      rejects the rotated Q8_0 snapshot cleanly (0 hits, bit-exact cold prefill).
+        {
+            struct scoped_env_10 {
+                std::string k;
+                bool had = false;
+                std::string prev;
+                scoped_env_10(const char * key, const char * val) : k(key) {
+                    if (const char * old = std::getenv(key)) { had = true; prev = old; }
+                    if (val) setenv(key, val, 1); else unsetenv(key);
+                }
+                ~scoped_env_10() {
+                    if (had) setenv(k.c_str(), prev.c_str(), 1); else unsetenv(k.c_str());
+                }
+            };
+
+            // Build a small 4-layer Qwen4 Hybrid model with head_dim = 64 (triggers Hadamard Q8_0 rotation)
+            // and a matching 2-layer stateless DSpine2 draft model (gdn_modes = {0, 0}).
+            const std::string qwen4_rot_gguf = (tmp.path / "tiny-qwen4-rot64.gguf").string();
+            const std::string dspine_gguf    = (tmp.path / "tiny-dspine-rot64.gguf").string();
+            {
+                gguf_context_ptr gguf(gguf_init_empty());
+                llama_model_saver ms(LLM_ARCH_QWEN4EXP, gguf.get());
+                const uint32_t n_layer = 4, n_embd = 128, n_head = 2, n_head_kv = 2, n_hd = 64, n_ff = 64;
+                ms.add_kv(LLM_KV_GENERAL_ARCHITECTURE,         llm_arch_name(LLM_ARCH_QWEN4EXP));
+                ms.add_kv(LLM_KV_CONTEXT_LENGTH,               uint32_t(512));
+                ms.add_kv(LLM_KV_EMBEDDING_LENGTH,             n_embd);
+                ms.add_kv(LLM_KV_BLOCK_COUNT,                  n_layer);
+                ms.add_kv(LLM_KV_FEED_FORWARD_LENGTH,          n_ff);
+                ms.add_kv(LLM_KV_FULL_ATTENTION_INTERVAL,      uint32_t(4));
+                ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT,         n_head);
+                ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV,      n_head_kv);
+                ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH,         n_hd);
+                ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH,       n_hd);
+                ms.add_kv(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,  1e-5f);
+                ms.add_kv(LLM_KV_ROPE_DIMENSION_COUNT,         n_hd);
+                ms.add_kv(LLM_KV_ROPE_DIMENSION_SECTIONS,      std::vector<uint32_t>({16, 16, 16, 16}));
+                populate_vocab(gguf.get(), ms);
+                ms.add_kv(LLM_KV_HYPER_CONNECTION_COUNT,       uint32_t(2));
+                ms.add_kv(LLM_KV_HYPER_CONNECTION_LOW_RANK,    uint32_t(4));
+                ms.add_kv(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT, uint32_t(2));
+                ms.add_kv(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH, uint32_t(64));
+                ms.add_kv(LLM_KV_ATTENTION_INDEXER_TOP_K,      uint32_t(8));
+                ms.add_kv(LLM_KV_ATTENTION_COMPRESS_RATIOS,    std::vector<uint32_t>({0, 0, 0, 4}));
+                ms.add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH,        n_ff);
+                ms.add_kv(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, n_ff);
+                ms.add_kv(LLM_KV_EXPERT_COUNT,                      uint32_t(2));
+                ms.add_kv(LLM_KV_EXPERT_USED_COUNT,                 uint32_t(1));
+                ms.add_kv(LLM_KV_SSM_CONV_KERNEL,    uint32_t(4));
+                ms.add_kv(LLM_KV_SSM_STATE_SIZE,     uint32_t(16));
+                ms.add_kv(LLM_KV_SSM_TIME_STEP_RANK, uint32_t(4));
+                ms.add_kv(LLM_KV_SSM_INNER_SIZE,     uint32_t(64));
+                ms.add_kv(LLM_KV_SSM_GROUP_COUNT,    uint32_t(2));
+                llama_model_ptr m = init_cpu_model(gguf.get(), 9101);
+                REQUIRE(m != nullptr, "Scenario 10: synthetic Qwen4 rot64 model init failed");
+                llama_model_save_to_file(m.get(), qwen4_rot_gguf.c_str());
+            }
+            {
+                constexpr int32_t n_layer = 2, H = 128, n_ff = 64, n_head = 2, n_head_kv = 2, n_hd = 64, B = 5;
+                constexpr int32_t n_vocab = 128, n_sl = 64;
+                gguf_context_ptr g(gguf_init_empty());
+                llama_model_saver ms(LLM_ARCH_DSPINE, g.get());
+                gguf_set_val_str(g.get(), "general.architecture", "dspine");
+                gguf_set_val_str(g.get(), "general.name", "tiny-dspine-rot64");
+                gguf_set_val_u32(g.get(), "dspine.context_length", 512);
+                gguf_set_val_u32(g.get(), "dspine.embedding_length", H);
+                gguf_set_val_u32(g.get(), "dspine.block_count", n_layer);
+                gguf_set_val_u32(g.get(), "dspine.feed_forward_length", n_ff);
+                gguf_set_val_u32(g.get(), "dspine.attention.head_count", n_head);
+                gguf_set_val_u32(g.get(), "dspine.attention.head_count_kv", n_head_kv);
+                gguf_set_val_u32(g.get(), "dspine.attention.key_length", n_hd);
+                gguf_set_val_u32(g.get(), "dspine.attention.value_length", n_hd);
+                gguf_set_val_u32(g.get(), "dspine.rope.dimension_count", n_hd);
+                gguf_set_val_f32(g.get(), "dspine.rope.freq_base", 10000000.0f);
+                gguf_set_val_f32(g.get(), "dspine.attention.layer_norm_rms_epsilon", 1e-5f);
+                gguf_set_val_u32(g.get(), "dspine.block_size", B + 1);
+                gguf_set_val_u32(g.get(), "dspine.conv_kernel_size", 2);
+                gguf_set_val_u32(g.get(), "dspine.conv_group_size", 4);
+                gguf_set_val_u32(g.get(), "dspine.bridge.hops", 0);
+                gguf_set_val_u32(g.get(), "dspine.tail.steps", 0);
+                gguf_set_val_u32(g.get(), "dspine.aux_fusion_rank", 16);
+                gguf_set_val_u32(g.get(), "dspine.ctx_slot_rank", 16);
+                gguf_set_val_u32(g.get(), "dspine.k_sel", 128);
+                gguf_set_val_u32(g.get(), "dspine.w_loc", 64);
+                const int32_t tgt_lids[5] = { 0, 1, 2, 0, 1 };
+                const int32_t qsa_lids[2] = { 3, 3 };
+                const int32_t gdn_lids[2] = { 1, 2 };
+                const int32_t gdn_modes[2] = { 0, 0 };
+                gguf_set_arr_data(g.get(), "dspine.target_layers", GGUF_TYPE_INT32, tgt_lids, 5);
+                gguf_set_arr_data(g.get(), "dspine.qsa_target_layers", GGUF_TYPE_INT32, qsa_lids, 2);
+                gguf_set_arr_data(g.get(), "dspine.gdn_target_layers", GGUF_TYPE_INT32, gdn_lids, 2);
+                gguf_set_arr_data(g.get(), "dspine.gdn_modes", GGUF_TYPE_INT32, gdn_modes, 2);
+                populate_vocab(g.get(), ms);
+
+                ggml_init_params gip = { 32u * 1024u * 1024u, nullptr, /*no_alloc=*/ true };
+                ggml_context * gctx = ggml_init(gip);
+                REQUIRE(gctx != nullptr, "Scenario 10: ggml_init failed");
+                std::vector<std::vector<uint8_t>> storage;
+                std::mt19937 gen(9202);
+                auto add_f32 = [&](const char * name, std::initializer_list<int64_t> dims, float val_or_std, bool constant) {
+                    int64_t ne[4] = {1, 1, 1, 1};
+                    int nd = 0;
+                    for (int64_t d : dims) ne[nd++] = d;
+                    ggml_tensor * t = ggml_new_tensor(gctx, GGML_TYPE_F32, nd, ne);
+                    ggml_set_name(t, name);
+                    storage.emplace_back(ggml_nbytes(t));
+                    float * p = reinterpret_cast<float *>(storage.back().data());
+                    const int64_t n = ggml_nelements(t);
+                    if (constant) {
+                        std::fill(p, p + n, val_or_std);
+                    } else {
+                        std::normal_distribution<float> dis(0.0f, val_or_std);
+                        for (int64_t i = 0; i < n; ++i) p[i] = dis(gen);
+                    }
+                    t->data = p;
+                    gguf_add_tensor(g.get(), t);
+                };
+                auto add_i32 = [&](const char * name, const std::vector<int32_t> & vals) {
+                    ggml_tensor * t = ggml_new_tensor_1d(gctx, GGML_TYPE_I32, (int64_t) vals.size());
+                    ggml_set_name(t, name);
+                    storage.emplace_back(ggml_nbytes(t));
+                    std::memcpy(storage.back().data(), vals.data(), ggml_nbytes(t));
+                    t->data = storage.back().data();
+                    gguf_add_tensor(g.get(), t);
+                };
+                std::vector<int32_t> sl_ids(n_sl);
+                for (int32_t i = 0; i < n_sl; ++i) sl_ids[i] = 3 + ((i * 2) % (n_vocab - 3));
+                add_i32("dspine_shortlist.ids", sl_ids);
+                add_f32("output.weight",               { H, n_sl },     0.08f, false);
+                add_f32("aux_fusion_norm.weight",      { H, 5 },        1.0f,  true);
+                add_f32("aux_fusion_down.weight",      { 5 * H, 16 },   0.04f, false);
+                add_f32("aux_fusion_up.weight",        { 16, H },       0.04f, false);
+                add_f32("mtp_slot0_enorm.weight",      { H },           1.0f,  true);
+                add_f32("mtp_slot0_hnorm.weight",      { H },           1.0f,  true);
+                add_f32("mtp_slot0_eh_proj.weight",    { 2 * H, H },    0.04f, false);
+                add_f32("mtp_slot0_gate",              { H },           0.5f,  true);
+                add_f32("slot_init_enorm.weight",      { H },           1.0f,  true);
+                add_f32("slot_init_hnorm.weight",      { H },           1.0f,  true);
+                add_f32("slot_init_down.weight",       { 2 * H, (B - 1) * 16 }, 0.04f, false);
+                add_f32("slot_init_up.weight",         { 16, H, B - 1 },        0.04f, false);
+                add_f32("slot_init_embed",             { H, B - 1 },    0.1f,  false);
+                add_f32("fc.weight",                   { 6 * H, H },    0.04f, false);
+                add_f32("enc.output_norm.weight",      { H },           1.0f,  true);
+                add_f32("layer_fusion_weights",        { 6, n_layer },  0.2f,  false);
+                add_f32("output_norm.weight",          { H },           1.0f,  true);
+                const int64_t conv_proj = 2 * 2 * (H / 4);
+                for (int i = 0; i < n_layer; ++i) {
+                    const std::string p = "blk." + std::to_string(i) + ".";
+                    add_f32((p + "attn_norm.weight").c_str(),       { H },               1.0f,  true);
+                    add_f32((p + "ffn_norm.weight").c_str(),        { H },               1.0f,  true);
+                    add_f32((p + "ctx_inject_proj.weight").c_str(), { H, H },            0.04f, false);
+                    add_f32((p + "ctx_inject_gate").c_str(),        { H },               0.25f, true);
+                    add_f32((p + "attn_conv_base").c_str(),         { H, 2, 2 },         0.2f,  false);
+                    add_f32((p + "attn_conv_proj.weight").c_str(),  { H, conv_proj },    0.04f, false);
+                    add_f32((p + "ffn_conv_base").c_str(),          { H, 2, 2 },         0.2f,  false);
+                    add_f32((p + "ffn_conv_proj.weight").c_str(),   { H, conv_proj },    0.04f, false);
+                    add_f32((p + "attn_q.weight").c_str(),          { H, n_head * n_hd * 2 }, 0.04f, false);
+                    add_f32((p + "attn_k.weight").c_str(),          { H, n_head_kv * n_hd },  0.04f, false);
+                    add_f32((p + "attn_v.weight").c_str(),          { H, n_head_kv * n_hd },  0.04f, false);
+                    add_f32((p + "attn_output.weight").c_str(),     { n_head * n_hd, H },     0.04f, false);
+                    add_f32((p + "attn_q_norm.weight").c_str(),     { n_hd },            1.0f,  true);
+                    add_f32((p + "attn_k_norm.weight").c_str(),     { n_hd },            1.0f,  true);
+                    add_f32((p + "attn_sinks.weight").c_str(),      { n_head },         -1.5f,  true);
+                    add_f32((p + "qsa_q_scale").c_str(),            { n_hd, n_head },    1.0f,  true);
+                    add_f32((p + "qsa_oadapt_down.weight").c_str(), { H, 256 },          0.04f, false);
+                    add_f32((p + "qsa_oadapt_up.weight").c_str(),   { 256, H },          0.04f, false);
+                    add_f32((p + "ffn_gate.weight").c_str(),        { H, n_ff },         0.04f, false);
+                    add_f32((p + "ffn_up.weight").c_str(),          { H, n_ff },         0.04f, false);
+                    add_f32((p + "ffn_down.weight").c_str(),        { n_ff, H },         0.04f, false);
+                }
+                REQUIRE(gguf_write_to_file(g.get(), dspine_gguf.c_str(), false), "Scenario 10: write dspine gguf failed");
+                ggml_free(gctx);
+            }
+
+            const std::string dspine_snap_dir = (tmp.path / "kv_snapshots_dspine").string();
+            const std::string slot_save_dir   = (tmp.path / "slot_saves_dspine").string();
+            std::filesystem::create_directories(slot_save_dir);
+            const std::vector<llama_token> suffix_1tok = { 42 }; // 1-token suffix tests stale gdn_bnd ring leakage!
+            const auto doc_plus_1tok = concat_tokens(doc_prefix, suffix_1tok);
+            llama_tokens ref_dspine_1tok;
+
+            // 10A: Reference uninterrupted greedy continuation under LLAMA_ATTN_ROT_DISABLE=0 + paged Q8_0 KV + draft-dspine
+            {
+                scoped_env_10 env_rot("LLAMA_ATTN_ROT_DISABLE", "0");
+                server_harness ref_srv;
+                REQUIRE(ref_srv.start({
+                    "llama-server", "-m", qwen4_rot_gguf,
+                    "-c", "512", "--parallel", "1",
+                    "-ctk", "q8_0", "-ctv", "q8_0", "--kv-paged",
+                    "-b", "128", "-ub", "128", "-fa", "on",
+                    "--no-warmup", "-ngl", "0", "-t", "1",
+                }), "Scenario 10A ref server start failed");
+                int32_t rk = 0, rv = 0;
+                llama_kv_attn_rot_dims(ref_srv.ctx.get_llama_context(), &rk, &rv);
+                CHECK_MSG(rk == 64 && rv == 64, "Scenario 10A: Hadamard rotation active (64, 64)");
+                ref_dspine_1tok = run_completion(ref_srv.ctx, doc_plus_1tok, 8, /*cache_prompt=*/false).tokens;
+                ref_srv.stop();
+            }
+
+            // 10B: DSpine + paged Q8_0 + Hadamard rot=0:
+            //  - SLOT_SAVE must NOT write a bogus `.dft` file
+            //  - Pollute slot with unrelated doc2 (longer than doc_prefix) so DSpine seq_states[0] is dirty
+            //  - SLOT_RESTORE + 1-token suffix -> bit-exact greedy + active drafting
+            //  - kv_snapshot_store HIT + 1-token suffix -> bit-exact greedy + active drafting
+            {
+                scoped_env_10 env_rot("LLAMA_ATTN_ROT_DISABLE", "0");
+                server_harness ds_srv;
+                REQUIRE(ds_srv.start({
+                    "llama-server", "-m", qwen4_rot_gguf,
+                    "--spec-type", "draft-dspine",
+                    "--spec-draft-model", dspine_gguf,
+                    "--spec-draft-n-max", "4", "--spec-draft-n-min", "0", "--spec-draft-p-min", "0.0",
+                    "-c", "512", "--parallel", "1",
+                    "-ctk", "q8_0", "-ctv", "q8_0", "--kv-paged",
+                    "--slot-save-path", slot_save_dir,
+                    "-b", "128", "-ub", "128", "-fa", "on",
+                    "--no-warmup", "-ngl", "0", "-t", "1",
+                }), "Scenario 10B dspine server start failed");
+                ds_srv.ctx.configure_kv_snapshot_store(dspine_snap_dir, true, 64ull * 1024ull * 1024ull, 8u, 64u);
+
+                // Cold prefill doc_prefix (saves into kv_snapshot_store too; n_predict=1 leaves exact doc_prefix in slot KV)
+                (void) run_completion(ds_srv.ctx, doc_prefix, 1, /*cache_prompt=*/true);
+                sync_server_idle(ds_srv.ctx);
+                CHECK_MSG(ds_srv.ctx.get_kv_snapshot_stats().entry_count == 1u,
+                          "Scenario 10B: DSpine cold prefill saved target snapshot cleanly");
+
+                // Explicit SLOT_SAVE: must NOT write a bogus `.dft` sidecar for stateless DSpine!
+                const std::string slot_file = (std::filesystem::path(slot_save_dir) / "dspine_prefix.bin").string();
+                {
+                    auto rd = ds_srv.ctx.get_response_reader();
+                    server_task st(SERVER_TASK_TYPE_SLOT_SAVE);
+                    st.id = rd.get_new_id();
+                    st.slot_action.id_slot = 0;
+                    st.slot_action.filename = "dspine_prefix.bin";
+                    st.slot_action.filepath = slot_file;
+                    rd.post_task(std::move(st));
+                    auto res = rd.next([]() { return false; });
+                    REQUIRE(res != nullptr && !res->is_error(), "Scenario 10B: SLOT_SAVE failed");
+                }
+                CHECK_MSG(std::filesystem::is_regular_file(slot_file),
+                          "Scenario 10B: SLOT_SAVE created target snapshot file");
+                CHECK_MSG(!std::filesystem::exists(slot_file + ".dft"),
+                          "Scenario 10B: SLOT_SAVE must NOT create bogus .dft sidecar for stateless draft-dspine");
+
+                // Pollute slot 0 & DSpine seq_states[0] with an unrelated longer document
+                (void) run_completion(ds_srv.ctx, doc2_prefix, 4, /*cache_prompt=*/false);
+                sync_server_idle(ds_srv.ctx);
+
+                // Explicit SLOT_RESTORE + 1-token suffix -> bit-exact greedy + active DSpine drafting
+                {
+                    auto rd = ds_srv.ctx.get_response_reader();
+                    server_task rt(SERVER_TASK_TYPE_SLOT_RESTORE);
+                    rt.id = rd.get_new_id();
+                    rt.slot_action.id_slot = 0;
+                    rt.slot_action.filename = "dspine_prefix.bin";
+                    rt.slot_action.filepath = slot_file;
+                    rd.post_task(std::move(rt));
+                    auto res = rd.next([]() { return false; });
+                    REQUIRE(res != nullptr && !res->is_error(), "Scenario 10B: SLOT_RESTORE failed");
+                }
+                const auto r_slot_rest = run_completion(ds_srv.ctx, doc_plus_1tok, 8, /*cache_prompt=*/true);
+                sync_server_idle(ds_srv.ctx);
+                CHECK_MSG(r_slot_rest.n_prompt_tokens_cache == (int32_t) doc_prefix.size(),
+                          "Scenario 10B: SLOT_RESTORE skipped full doc_prefix");
+                CHECK_MSG(r_slot_rest.n_drafted > 0,
+                          "Scenario 10B: draft-dspine drafted after SLOT_RESTORE + 1-tok suffix");
+                CHECK_MSG(r_slot_rest.tokens == ref_dspine_1tok,
+                          "Scenario 10B: SLOT_RESTORE + draft-dspine 1-tok suffix matches reference bit-exact");
+
+                // Pollute slot again, then trigger automatic kv_snapshot_store HIT with cache_prompt=false + 1-tok suffix
+                (void) run_completion(ds_srv.ctx, doc2_prefix, 4, /*cache_prompt=*/false);
+                sync_server_idle(ds_srv.ctx);
+                const auto r_snap_hit = run_completion(ds_srv.ctx, doc_plus_1tok, 8, /*cache_prompt=*/false);
+                sync_server_idle(ds_srv.ctx);
+                CHECK_MSG(r_snap_hit.mobi_diag.kv_snap_restore_status == "hit",
+                          "Scenario 10B: kv_snapshot_store HIT for draft-dspine (got " + r_snap_hit.mobi_diag.kv_snap_restore_status + ")");
+                CHECK_MSG(r_snap_hit.n_prompt_tokens_cache == (int32_t) doc_prefix.size(),
+                          "Scenario 10B: kv_snapshot_store HIT skipped full doc_prefix");
+                CHECK_MSG(r_snap_hit.n_drafted > 0,
+                          "Scenario 10B: draft-dspine drafted after kv_snapshot_store HIT + 1-tok suffix");
+                CHECK_MSG(r_snap_hit.tokens == ref_dspine_1tok,
+                          "Scenario 10B: kv_snapshot_store HIT + draft-dspine 1-tok suffix matches reference bit-exact");
+
+                ds_srv.stop();
+            }
+
+            // 10C: Restart with LLAMA_ATTN_ROT_DISABLE=1 against the rotated snapshot store -> MUST MISS cleanly!
+            {
+                scoped_env_10 env_norot("LLAMA_ATTN_ROT_DISABLE", "1");
+                server_harness norot_srv;
+                REQUIRE(norot_srv.start({
+                    "llama-server", "-m", qwen4_rot_gguf,
+                    "--spec-type", "draft-dspine",
+                    "--spec-draft-model", dspine_gguf,
+                    "--spec-draft-n-max", "4", "--spec-draft-n-min", "0", "--spec-draft-p-min", "0.0",
+                    "-c", "512", "--parallel", "1",
+                    "-ctk", "q8_0", "-ctv", "q8_0", "--kv-paged",
+                    "-b", "128", "-ub", "128", "-fa", "on",
+                    "--no-warmup", "-ngl", "0", "-t", "1",
+                }), "Scenario 10C unrotated dspine server start failed");
+                norot_srv.ctx.configure_kv_snapshot_store(dspine_snap_dir, true, 64ull * 1024ull * 1024ull, 8u, 64u);
+
+                const auto r_miss = run_completion(norot_srv.ctx, doc_plus_1tok, 8, /*cache_prompt=*/false);
+                sync_server_idle(norot_srv.ctx);
+                CHECK_MSG(norot_srv.ctx.get_kv_snapshot_stats().hits == 0u,
+                          "Scenario 10C: LLAMA_ATTN_ROT_DISABLE=1 must NOT hit rotated Q8_0 snapshot");
+                CHECK_MSG(r_miss.n_prompt_tokens_cache == 0,
+                          "Scenario 10C: unrotated server must cold-prefill cleanly on rotation mismatch");
+                norot_srv.stop();
+            }
+
+            // 10D: P0-1 ASan+UBSan regression: LLAMA_KV_PAGED=1 page growth across 256-cell boundary
+            //      (250 -> 265 tokens, with k_sel=128 holding dspine_qsa_n_kv constant at bucket 249!)
+            //      AND IDLE_EVICT buffer release/reallocate while draft-dspine reuses its graph cache.
+            //      Before P0-1 fix, DSpine's cached graph dereferenced freed target KV buffers (UAF).
+            {
+                scoped_env_10 env_rot("LLAMA_ATTN_ROT_DISABLE", "0");
+                const auto p_250 = make_prompt(250, 71);
+                const auto p_250_ref_ext = concat_tokens(p_250, make_prompt(16, 72));
+                llama_tokens ref_266_tokens;
+                {
+                    server_harness ref_pg;
+                    REQUIRE(ref_pg.start({
+                        "llama-server", "-m", qwen4_rot_gguf,
+                        "-c", "512", "--parallel", "1",
+                        "-ctk", "q8_0", "-ctv", "q8_0", "--kv-paged",
+                        "-b", "128", "-ub", "128", "-fa", "on",
+                        "--no-warmup", "-ngl", "0", "-t", "1",
+                    }), "Scenario 10D ref server start failed");
+                    ref_266_tokens = run_completion(ref_pg.ctx, p_250_ref_ext, 8, /*cache_prompt=*/false).tokens;
+                    ref_pg.stop();
+                }
+
+                server_harness pg_srv;
+                REQUIRE(pg_srv.start({
+                    "llama-server", "-m", qwen4_rot_gguf,
+                    "--spec-type", "draft-dspine",
+                    "--spec-draft-model", dspine_gguf,
+                    "--spec-draft-n-max", "4", "--spec-draft-n-min", "0", "--spec-draft-p-min", "0.0",
+                    "-c", "512", "--parallel", "1",
+                    "-ctk", "q8_0", "-ctv", "q8_0", "--kv-paged",
+                    "-b", "128", "-ub", "128", "-fa", "on",
+                    "--no-warmup", "-ngl", "0", "-t", "1",
+                }), "Scenario 10D paged dspine server start failed");
+
+                // Step 1: 250 tokens fit inside page 1 (256 cells). Decode 4 tokens (250..253) so DSpine
+                //         builds and caches its graph pointing at page-1 storage_groups[g].buf (k_sel=128).
+                const auto r_pg1 = run_completion(pg_srv.ctx, p_250, 4, /*cache_prompt=*/true);
+                sync_server_idle(pg_srv.ctx);
+                CHECK_MSG(r_pg1.n_drafted > 0, "Scenario 10D: DSpine drafted within page 1 (250 cells)");
+
+                // Step 2: Continue same conversation across the 256-cell boundary (250 -> 266 tokens -> page 2!).
+                //         resize_storage() frees page-1 buffers while k_sel=128 keeps qsa_n_kv_cap constant!
+                //         DSpine MUST rebuild its graph against page-2 buffers with zero UAF and bit-exact tokens.
+                const auto r_pg2 = run_completion(pg_srv.ctx, p_250_ref_ext, 8, /*cache_prompt=*/true);
+                sync_server_idle(pg_srv.ctx);
+                CHECK_MSG(r_pg2.n_drafted > 0, "Scenario 10D: DSpine drafted cleanly across 256->512 page growth");
+                CHECK_MSG(r_pg2.tokens == ref_266_tokens,
+                          "Scenario 10D: DSpine across paged KV growth produced bit-exact greedy tokens");
+
+                // Step 3: Trigger IDLE_EVICT buffer release & reallocation on target memory, then run
+                //         two DSpine turns (with ON_DEVICE speculative checkpoint save/restore) to verify
+                //         zero stale target-KV/GDN pointer reuse AND zero llama_io_write_device UAF.
+                llama_context * tgt_ctx = pg_srv.ctx.get_llama_context();
+                REQUIRE(tgt_ctx != nullptr, "Scenario 10D: get_llama_context non-null");
+                const size_t freed = llama_memory_release_buffers(llama_get_memory(tgt_ctx));
+                CHECK_MSG(freed > 0u && llama_memory_is_evicted(llama_get_memory(tgt_ctx)),
+                          "Scenario 10D: target memory buffers evicted cleanly");
+                const auto r_post_evict = run_completion(pg_srv.ctx, p_250_ref_ext, 8, /*cache_prompt=*/false);
+                sync_server_idle(pg_srv.ctx);
+                CHECK_MSG(r_post_evict.n_drafted > 0, "Scenario 10D: DSpine drafted cleanly after IDLE_EVICT reload");
+                CHECK_MSG(r_post_evict.tokens == ref_266_tokens,
+                          "Scenario 10D: DSpine after IDLE_EVICT reload produced bit-exact greedy tokens");
+                const auto r_post_evict2 = run_completion(pg_srv.ctx, p_250_ref_ext, 8, /*cache_prompt=*/false);
+                sync_server_idle(pg_srv.ctx);
+                CHECK_MSG(r_post_evict2.tokens == ref_266_tokens,
+                          "Scenario 10D: second DSpine turn after IDLE_EVICT reload stays bit-exact");
+
+                pg_srv.stop();
+            }
+
+            std::printf("[Scenario 10] PASS: draft-dspine + paged Q8_0 Hadamard KV SLOT_SAVE/RESTORE & kv_snapshot_store parity + rotation mismatch guard + P0-1 paged-growth/evict ASan guard\n");
         }
     } catch (const std::exception & e) {
         std::fprintf(stderr, "UNCAUGHT EXCEPTION: %s\n", e.what());

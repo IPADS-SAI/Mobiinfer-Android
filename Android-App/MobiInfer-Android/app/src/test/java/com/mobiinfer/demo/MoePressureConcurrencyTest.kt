@@ -1,5 +1,6 @@
 package com.mobiinfer.demo
 
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.CyclicBarrier
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -25,6 +26,37 @@ class MoePressureConcurrencyTest {
         } finally {
             executor.shutdownNow()
             assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS))
+        }
+    }
+
+    @Test
+    fun offerPausedAcrossHandoffCannotOverwriteCurrentRequest() {
+        // Pause after the sender reads its epoch. Force the newer critical event
+        // to reach the queue before the older background callback resumes.
+        val clockEntered = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        val q = MoePressureQueue {
+            if (clockEntered.count > 0) {
+                clockEntered.countDown()
+                assertTrue(resume.await(5, TimeUnit.SECONDS))
+            }
+            1L
+        }
+        val sender = Executors.newSingleThreadExecutor()
+        try {
+            q.beginEpoch()
+            val paused = sender.submit { q.offer(MoePressureReason.UI_HIDDEN) }
+            assertTrue(clockEntered.await(5, TimeUnit.SECONDS))
+            val current = q.beginEpoch()
+            val urgent = q.offer(MoePressureReason.RUNNING_CRITICAL)
+            resume.countDown()
+            paused.get(5, TimeUnit.SECONDS)
+            assertEquals(urgent, q.takeIfCurrent(current))
+            assertEquals(1L, q.snapshot().staleDropped)
+            assertNull(q.peekPending())
+        } finally {
+            resume.countDown()
+            sender.shutdownNow()
         }
     }
 

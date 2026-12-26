@@ -1,9 +1,12 @@
 pluginManagement {
     repositories {
-        // China mirrors first (Aliyun) to avoid SSL peer reset on direct mavenCentral/google.
-        maven { url = uri("https://maven.aliyun.com/repository/google") }
-        maven { url = uri("https://maven.aliyun.com/repository/public") }
-        maven { url = uri("https://maven.aliyun.com/repository/gradle-plugin") }
+        if (!System.getenv("CI").equals("true", ignoreCase = true)) {
+            // China mirrors first (Aliyun) for local dev to avoid SSL peer reset on direct mavenCentral/google.
+            // Skip on CI (e.g. GitHub Actions overseas runners) where Aliyun 502s abort Gradle without fallback.
+            maven { url = uri("https://maven.aliyun.com/repository/google") }
+            maven { url = uri("https://maven.aliyun.com/repository/public") }
+            maven { url = uri("https://maven.aliyun.com/repository/gradle-plugin") }
+        }
         google {
             content {
                 includeGroupByRegex("com\\.android.*")
@@ -21,9 +24,11 @@ plugins {
 dependencyResolutionManagement {
     repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
     repositories {
-        // China mirrors first; original sources kept as fallback.
-        maven { url = uri("https://maven.aliyun.com/repository/google") }
-        maven { url = uri("https://maven.aliyun.com/repository/public") }
+        if (!System.getenv("CI").equals("true", ignoreCase = true)) {
+            // China mirrors first for local dev; skip on CI to avoid overseas 502 failures.
+            maven { url = uri("https://maven.aliyun.com/repository/google") }
+            maven { url = uri("https://maven.aliyun.com/repository/public") }
+        }
         google()
         mavenCentral()
     }

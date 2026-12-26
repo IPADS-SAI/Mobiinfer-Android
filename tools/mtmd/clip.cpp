@@ -1636,6 +1636,22 @@ struct clip_model_loader {
                 if (hparams.image_max_pixels < hparams.image_min_pixels) {
                     throw std::runtime_error(string_format("%s: image_max_pixels (%d) is less than image_min_pixels (%d)\n", __func__, hparams.image_max_pixels, hparams.image_min_pixels));
                 }
+                if (hparams.default_image_min_pixels <= 0 && hparams.image_min_pixels > 0) {
+                    hparams.default_image_min_pixels = hparams.image_min_pixels;
+                }
+                if (hparams.default_image_max_pixels <= 0 && hparams.image_max_pixels > 0) {
+                    hparams.default_image_max_pixels = hparams.image_max_pixels;
+                }
+                if (is_vision && hparams.image_max_pixels > 0 && hparams.warmup_image_size > 0) {
+                    const int64_t warmup_px = (int64_t) hparams.warmup_image_size * hparams.warmup_image_size;
+                    if (warmup_px > hparams.image_max_pixels) {
+                        const int cur_merge = hparams.n_merge == 0 ? 1 : hparams.n_merge;
+                        const int align = std::max(1, hparams.patch_size * cur_merge);
+                        int capped_side = static_cast<int>(std::sqrt(static_cast<double>(hparams.image_max_pixels)));
+                        capped_side = std::max(align, (capped_side / align) * align);
+                        hparams.warmup_image_size = capped_side;
+                    }
+                }
             }
 
             LOG_INF("%s: projector:          %s\n", __func__, proj_type.c_str());
@@ -2862,6 +2878,7 @@ struct clip_model_loader {
         // whether the clip_ctx.backend supports flash attention
         bool fattn = true;
         ggml_tensor * fattn_op = nullptr; // for debugging
+        bool reserved = false;
 
         std::vector<support_info_op> ops;
     };
@@ -2909,13 +2926,19 @@ struct clip_model_loader {
                 LOG_WRN("%s: please report this on github as an issue\n", __func__);
                 LOG_WRN("%s: *****************************************************************\n", __func__);
                 ctx_clip.flash_attn_type = CLIP_FLASH_ATTN_TYPE_DISABLED;
-                reserve_compute_meta(ctx_clip, batch);
+                info = reserve_compute_meta(ctx_clip, batch);
             }
         } else {
             info = reserve_compute_meta(ctx_clip, batch);
             if (!info.fattn && ctx_clip.flash_attn_type == CLIP_FLASH_ATTN_TYPE_ENABLED) {
                 LOG_WRN("%s: flash attention is not supported by the current backend; falling back to CPU (performance will be degraded)\n", __func__);
             }
+        }
+
+        if (!info.reserved) {
+            ctx_clip.is_allocated = false;
+            LOG_ERR("%s: failed to reserve compute buffers during warmup\n", __func__);
+            return;
         }
 
         ctx_clip.is_allocated = true; // mark buffers as allocated
@@ -2953,10 +2976,14 @@ struct clip_model_loader {
 
     // only initialize backend buffers, but do not allocate them yet
     static support_info_graph reserve_compute_meta(clip_ctx & ctx_clip, const clip_image_f32_batch & batch) {
+        ggml_backend_sched_reset(ctx_clip.sched.get());
         ctx_clip.buf_compute_meta.resize(ctx_clip.max_nodes * ggml_tensor_overhead() + ggml_graph_overhead());
 
         ggml_cgraph * gf = clip_image_build_graph(&ctx_clip, batch);
-        ggml_backend_sched_reserve(ctx_clip.sched.get(), gf);
+        const bool reserved = ggml_backend_sched_reserve(ctx_clip.sched.get(), gf);
+        if (!reserved) {
+            LOG_ERR("%s: failed to reserve compute graph buffers\n", __func__);
+        }
 
         ctx_clip.mem_compute.clear();
         for (size_t i = 0; i < ctx_clip.backend_ptrs.size(); ++i) {
@@ -2979,6 +3006,7 @@ struct clip_model_loader {
         support_info_graph res {
             /*.fattn    = */ true,
             /*.fattn_op = */ nullptr,
+            /*.reserved = */ reserved,
             /*.ops      = */ {},
         };
 
@@ -3556,12 +3584,19 @@ bool clip_image_batch_encode(clip_ctx * ctx, const int n_threads, const clip_ima
     // if buffers are not allocated, we need to do a warmup run to allocate them
     if (!ctx->is_allocated) {
         clip_model_loader::warmup(*ctx, *imgs_c_ptr);
+        if (!ctx->is_allocated) {
+            LOG_ERR("%s: failed to allocate compute buffers during warmup\n", __func__);
+            return false;
+        }
     }
 
     // build the inference graph
     ggml_backend_sched_reset(ctx->sched.get());
     ggml_cgraph * gf = clip_image_build_graph(ctx, imgs);
-    ggml_backend_sched_alloc_graph(ctx->sched.get(), gf);
+    if (!ggml_backend_sched_alloc_graph(ctx->sched.get(), gf)) {
+        LOG_ERR("%s: failed to allocate compute graph\n", __func__);
+        return false;
+    }
 
     // set inputs
     const auto & model   = ctx->model;
@@ -4625,6 +4660,58 @@ const clip_hparams * clip_get_hparams(const struct clip_ctx * ctx) {
 
 void clip_set_image_max_slice_nums(struct clip_ctx * ctx, int n) {
     ctx->model.hparams.custom_image_max_slice_nums = n;
+}
+
+void clip_set_image_token_limits(struct clip_ctx * ctx, int min_tokens, int max_tokens) {
+    if (!ctx) {
+        return;
+    }
+    auto & hparams = ctx->model.hparams;
+    hparams.custom_image_min_tokens = min_tokens;
+    hparams.custom_image_max_tokens = max_tokens;
+    if (hparams.image_min_pixels <= 0 || hparams.image_max_pixels <= 0) {
+        return;
+    }
+    const int cur_merge = hparams.n_merge == 0 ? 1 : hparams.n_merge;
+    const int64_t patch_area =
+        (int64_t) hparams.patch_size * hparams.patch_size * cur_merge * cur_merge;
+    if (patch_area <= 0) {
+        return;
+    }
+    const int32_t base_min = hparams.default_image_min_pixels > 0
+        ? hparams.default_image_min_pixels
+        : hparams.image_min_pixels;
+    const int32_t base_max = hparams.default_image_max_pixels > 0
+        ? hparams.default_image_max_pixels
+        : hparams.image_max_pixels;
+    const int32_t max_safe_pixels = std::numeric_limits<int32_t>::max();
+    int32_t next_max = max_tokens > 0
+        ? (int32_t) std::min<int64_t>((int64_t) max_tokens * patch_area, max_safe_pixels)
+        : base_max;
+    int32_t next_min = min_tokens > 0
+        ? (int32_t) std::min<int64_t>((int64_t) min_tokens * patch_area, max_safe_pixels)
+        : base_min;
+    if (next_min > next_max) {
+        next_min = next_max;
+    }
+    hparams.image_min_pixels = next_min;
+    hparams.image_max_pixels = next_max;
+    if (hparams.warmup_image_size > 0) {
+        const int align = std::max(1, hparams.patch_size * cur_merge);
+        int next_side = static_cast<int>(std::sqrt(static_cast<double>(next_max)));
+        next_side = std::max(align, (next_side / align) * align);
+        if (next_side > hparams.warmup_image_size) {
+            hparams.warmup_image_size = next_side;
+            ctx->is_allocated = false;
+        }
+    }
+    LOG_INF("%s: updated image_pixels=%d..%d (tokens=%d..%d, patch_area=%lld)\n",
+            __func__,
+            hparams.image_min_pixels,
+            hparams.image_max_pixels,
+            min_tokens,
+            max_tokens,
+            (long long) patch_area);
 }
 
 std::map<ggml_backend_dev_t, size_t> clip_get_mem_usage(const struct clip_ctx * ctx) {

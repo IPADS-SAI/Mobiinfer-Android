@@ -21,16 +21,21 @@ MobiInfer-Android supports **two** ways to run MoE models on Hexagon HTP:
 
 Hexagon HTP LES packing (`--compact-q3k`) supports **both uniform and per-layer mixed-precision** MoE GGUFs (such as `GSQ-RCO-Q3_K`):
 
-| Routed Expert Type | Packed Layout (`--compact-q3k`) | Disk Inflation vs Raw GGUF | Notes |
+| Routed Expert Type | Packed Layout (`--compact-q3k` / default) | Disk Inflation vs Raw GGUF | Notes |
 |---|---|---:|---|
-| **`Q3_K`** | `hexagon-tiled-q3k-compact-v1` | **`1.000×`** (zero bloat!) | Saves ~14% disk & HTP0 RAM vs legacy `hexagon-tiled-v1` (`1.164×`). Requires `ne[0] % 256 == 0`. |
+| **`IQ4_NL`** | `hexagon-tiled-v1` (`576 B` / `32×32` tile) | **`1.000×`** (zero bloat!) | Native HMX + HVX `vlut16` (`4.50 bpw`, `QK=32`). Requires `ne[0] % 32 == 0`. |
+| **`IQ5_NL_G16`** | `hexagon-tiled-v1` (`1408 B` / `32×64` tile) | **`1.000×`** (zero bloat!) | Native HMX + HVX `vlut16` (`5.50 bpw`, `QK=16`, UE5M3 scale). Zero-K-quant replacement for `Q5_K`/`Q6_K`. Requires `ne[0] % 64 == 0`. |
+| **`IQ3_NL_G16`** | `hexagon-tiled-v1` (`896 B` / `32×64` tile) | **`1.000×`** (zero bloat!) | Native HMX + HVX `vlut16` (`3.50 bpw`, `QK=16`, UE5M3 scale). Recommended 3.5-bit PTQ format (`tools/moe/ptq/`). Requires `ne[0] % 64 == 0`. |
+| **`IQ2_NL_G16`** | `hexagon-tiled-v1` (`640 B` / `32×64` tile) | **`1.000×`** (zero bloat!) | Native HMX + HVX `vlut16` (`2.50 bpw`, `QK=16`, UE5M3 scale). Recommended 2.5-bit PTQ format (`tools/moe/ptq/`). Requires `ne[0] % 64 == 0`. |
+| **`IQ3_NL` / `IQ2_NL`** | `hexagon-tiled-v1` (`896 B` / `640 B` per `32×64` tile) | **`1.000×`** (zero bloat!) | Group-32 FP16-scale `vlut16` variants (`3.50` / `2.50 bpw`). Requires `ne[0] % 64 == 0`. |
+| **`Q3_K`** | `hexagon-tiled-q3k-compact-v1` (`--compact-q3k`) | **`1.000×`** (zero bloat!) | Saves ~14% disk & HTP0 RAM vs legacy `hexagon-tiled-v1` (`1.164×`). Requires `ne[0] % 256 == 0`. |
 | **`Q2_0`** | `hexagon-tiled-v1` (native `HTP_TYPE_Q2_0`) | **`1.000×`** | Used in GSQ-RCO-Q3_K (`blk.0/1/37`). Requires `ne[0] % 64 == 0`. |
 | **`Q2_K`** | `hexagon-tiled-v1` | **`1.000×`** | Native HMX + HVX kernels. |
 | **`Q4_0` / `Q8_0`** | `hexagon-tiled-v1` | **`1.000×`** | Native HMX + HVX kernels. |
 | **`Q4_K`** | `hexagon-tiled-v1` | `1.111×` | Native HMX + HVX kernels. |
 | **`Q5_K`** | `hexagon-tiled-v1` | `1.091×` | Native HMX + HVX kernels. |
 | **`Q6_K`** | `hexagon-tiled-v1` | `1.067×` | Native HMX + HVX kernels. |
-| **`IQ*` (`IQ2_S`, `IQ3_S`, `IQ4_XS`, ...)** | Not supported for LES packing | — | Use scalar/K-quant builds (e.g., `GSQ-RCO-Q3_K` instead of `GSQ-RCO-IQ3_S`). |
+| **Multi-codebook desktop `IQ*` (`IQ2_S`, `IQ2_XS`, `IQ2_XXS`, `IQ3_S`, `IQ3_XXS`, `IQ4_XS`, `IQ1_S`, `IQ1_M`)** | Not supported for LES packing | — | Use NPU-native `vlut16` formats (`IQ4_NL`, `IQ5_NL_G16`, `IQ3_NL_G16`, `IQ2_NL_G16`) or scalar/K-quant builds (e.g., `GSQ-RCO-Q3_K` instead of `GSQ-RCO-IQ3_S`). |
 
 > **Per-expert integrity**: `pack_hexagon.py` writes per-expert IEEE CRC32 checksums (`hexagon_conversion.expert_checksums`) and per-file SHA-256 hashes into `manifest.json`. The Android runtime verifies CRC32 on every loaded expert before executing DSP kernels.
 
@@ -220,13 +225,14 @@ For **full-resident 1-split identity mode** (when `W == n_expert`, e.g., `MiniCP
 |---|---|
 | `backend cannot allocate compact Q3_K expert tensor` | Your Android DSP skeleton (`libggml-htp-v*.so`) is older than the packer. Rebuild `libggml-htp-v*.so` from the same repository revision. |
 | `compact Q3_K experts require a checksum index` | `manifest.json` is missing `hexagon_conversion.expert_checksums`. Re-pack using the current `tools/moe/pack_hexagon.py --compact-q3k`. |
-| `routed expert tensors use unsupported Hexagon pack quant type(s)` | Model uses `IQ*` routed expert quantizations. Use a K-quant / scalar build (e.g., `Q2_K`, `Q3_K`, `Q4_K`, `Q4_0`, `GSQ-RCO-Q3_K`). |
+| `routed expert tensors use unsupported Hexagon pack quant type(s)` | Model uses unsupported desktop multi-codebook `IQ*` routed expert quantizations (`IQ2_S`, `IQ3_S`, `IQ4_XS`, `IQ1_*`, etc.). Use NPU-native `vlut16` builds (`IQ4_NL`, `IQ3_NL_G16`, `IQ2_NL_G16`, `IQ5_NL_G16`) or K-quant/scalar builds (`Q2_K`, `Q3_K`, `Q4_K`, `Q4_0`, `GSQ-RCO-Q3_K`). |
 | `split.count > 1` error | Pass `--extra-ple-gguf <ngram.gguf>` for Qwen4/GSQ-RCO PLE shards, or merge shards first with `llama-gguf-split --merge`. |
 
 ---
 
 ## See Also
 
-- [`docs/gguf-imatrix-quantization-guide.md`](gguf-imatrix-quantization-guide.md) — Multi-domain MoE `imatrix` calibration and mobile-tuned layered quantization recipes (`Qwen4-35B-A3B`, `MiniCPM5-15B-A2.5B`).
+- [`docs/gguf-imatrix-quantization-guide.md`](gguf-imatrix-quantization-guide.md) — Multi-domain MoE `imatrix` calibration, Pure-NPU Zero-K-Quant (`IQ4_NL` / `IQ{2,3,5}_NL_G16`) recipes, and mobile-tuned layered quantization (`Qwen4-35B-A3B`, `MiniCPM5-15B-A2.5B`).
+- [`tools/moe/ptq/README.md`](../tools/moe/ptq/README.md) — Hexagon NPU second-order PTQ calibration toolset (`hessian_dump`, `SwiGLU-AWQ + MoE-Reg GPTQ`, `Exact-CD`, fused CuPy NVRTC kernels).
 - [`docs/draft-quant-drift-alignment-guide.md`](draft-quant-drift-alignment-guide.md) — Aligning `DFlash2` / `DSpark` speculative drafts to quantized target GGUFs.
 - [`docs/residual-projection-extraction-guide.md`](residual-projection-extraction-guide.md) — Extracting zero-reload runtime residual projection adapters (`--residual-proj`).

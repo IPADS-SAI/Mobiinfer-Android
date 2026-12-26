@@ -1,6 +1,7 @@
 #include "llama-kv-snapshot-store.h"
 
 #include "llama-context.h"
+#include "llama-ext.h"
 #include "llama-impl.h"
 #include "llama-model.h"
 
@@ -338,6 +339,11 @@ llama_kv_snapshot_context_spec llama_kv_snapshot_store::make_spec(
         h.update_f32_bits(cparams.yarn_attn_factor);
         h.update_f32_bits(cparams.yarn_beta_fast);
         h.update_f32_bits(cparams.yarn_beta_slow);
+        int32_t rot_k = 0;
+        int32_t rot_v = 0;
+        llama_kv_attn_rot_dims(ctx, &rot_k, &rot_v);
+        h.update_u32((uint32_t) rot_k);
+        h.update_u32((uint32_t) rot_v);
     }
 
     spec.model_fingerprint = h.finish_hex();

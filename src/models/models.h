@@ -1999,6 +1999,7 @@ struct llama_model_qwen4exp : public llama_model_base {
         const llama_model & model;
         llama_model_config  mcfg = llama_model_config::from_env();
         bool                capture_qsa_topk = false;
+        uint32_t            layer_inp_tail_rows = 0;
     };
 
     struct graph_mtp : public graph {

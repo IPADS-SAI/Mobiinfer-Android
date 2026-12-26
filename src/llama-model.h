@@ -672,6 +672,7 @@ struct llama_model {
     struct ggml_tensor * dflash_selector_prev   = nullptr;
     struct ggml_tensor * dflash_selector_next   = nullptr;
     struct ggml_tensor * dflash_selector_hidden = nullptr;
+    struct ggml_tensor * dflash_selector_decay  = nullptr;
     struct ggml_tensor * dflash_shortlist_ids   = nullptr;
 
     // dspine2 model-level tensors & routing metadata
@@ -720,6 +721,18 @@ struct llama_model {
         struct ggml_tensor * tail_pfx_v            = nullptr;
         struct ggml_tensor * tail_pfx_o            = nullptr;
         struct ggml_tensor * shortlist_ids         = nullptr;
+
+        // Optional MiniTail-GRU reranker (ALL CPU host RAM — 0 MiB HTP0 ION)
+        struct ggml_tensor * minitail_h_proj       = nullptr; // [n_embd, d_mt]
+        struct ggml_tensor * minitail_emb_proj     = nullptr; // [n_embd, d_mt]
+        struct ggml_tensor * minitail_in_norm      = nullptr; // [d_mt] F32
+        struct ggml_tensor * minitail_gru_ih_w     = nullptr; // [d_mt, 3*d_mt]
+        struct ggml_tensor * minitail_gru_ih_b     = nullptr; // [3*d_mt] F32
+        struct ggml_tensor * minitail_gru_hh_w     = nullptr; // [d_mt, 3*d_mt]
+        struct ggml_tensor * minitail_gru_hh_b     = nullptr; // [3*d_mt] F32
+        struct ggml_tensor * minitail_out_norm     = nullptr; // [d_mt] F32
+        struct ggml_tensor * minitail_out_proj     = nullptr; // [d_mt, n_embd]
+        struct ggml_tensor * minitail_alpha        = nullptr; // [1] F32
 
         std::vector<int32_t> qsa_target_layers;
         std::vector<int32_t> gdn_target_layers;

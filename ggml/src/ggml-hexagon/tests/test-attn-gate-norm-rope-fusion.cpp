@@ -171,6 +171,11 @@ static std::vector<htp_opnode> run_batch(const ggml_hexagon_session * sess, ggml
                     batch.erase(batch.begin() + rm_idx);
                     flags.erase(flags.begin() + rm_idx);
                 }
+                if (batch.size() >= 2 &&
+                    htp_fusion_try_fuse_hadamard_glu_sigmoid(sess, batch.data(), (unsigned int) batch.size(), flags.data(), rm_idx)) {
+                    batch.erase(batch.begin() + rm_idx);
+                    flags.erase(flags.begin() + rm_idx);
+                }
             }
             continue;
         }
@@ -181,6 +186,11 @@ static std::vector<htp_opnode> run_batch(const ggml_hexagon_session * sess, ggml
         if (opt_opfusion && batch.back().opcode == HTP_OP_GLU_SIGMOID && batch.size() >= 2) {
             unsigned int rm_idx = 0;
             if (htp_fusion_try_fuse_cont_glu_sigmoid(sess, batch.data(), (unsigned int) batch.size(), flags.data(), rm_idx)) {
+                batch.erase(batch.begin() + rm_idx);
+                flags.erase(flags.begin() + rm_idx);
+            }
+            if (batch.size() >= 2 &&
+                htp_fusion_try_fuse_hadamard_glu_sigmoid(sess, batch.data(), (unsigned int) batch.size(), flags.data(), rm_idx)) {
                 batch.erase(batch.begin() + rm_idx);
                 flags.erase(flags.begin() + rm_idx);
             }
@@ -726,9 +736,462 @@ static void test_part_bc_fusions() {
     std::printf("Part B & C host tests: OK\n");
 }
 
+// ---------------------------------------------------------------------------
+// Part D tests: ROPE + POST_SCALE + HADAMARD (+ PERMUTE_F16 / SET_ROWS),
+//               HADAMARD + CPY(F16), and HADAMARD + CONT + GLU_SIGMOID
+// ---------------------------------------------------------------------------
+static ggml_tensor * make_hadamard_node(ggml_context * ctx, ggml_tensor * cur, ggml_tensor * rot) {
+    const int64_t n = rot->ne[0];
+    ggml_tensor * res = ggml_reshape_2d(ctx, cur, n, ggml_nelements(cur) / n);
+    res = ggml_mul_mat(ctx, rot, res);
+    ggml_mul_mat_set_hint(res, GGML_HINT_SRC0_IS_HADAMARD);
+    return ggml_reshape_4d(ctx, res, cur->ne[0], cur->ne[1], cur->ne[2], cur->ne[3]);
+}
+
+static void test_part_d_hadamard_fusions() {
+    ggml_hexagon_session sess;
+    const int64_t D = 256, H = 16, H_kv = 2, T = 7, KV_ROWS = 64;
+
+    // D1: Positive — RMS_NORM_MUL + ROPE + MUL(qsa_q_scale [D, H]) + HADAMARD(256) -> 1 op
+    {
+        test_arena a;
+        ggml_tensor * q_full  = ggml_new_tensor_2d(a.ctx, GGML_TYPE_F32, 2 * D * H, T);
+        ggml_tensor * q_raw   = ggml_view_3d(a.ctx, q_full, D, H, T, sizeof(float) * 2 * D, sizeof(float) * 2 * D * H, 0);
+        ggml_tensor * gamma   = ggml_new_tensor_1d(a.ctx, GGML_TYPE_F32, D);
+        ggml_tensor * pos     = ggml_new_tensor_1d(a.ctx, GGML_TYPE_I32, T);
+        ggml_tensor * q_scale = ggml_new_tensor_2d(a.ctx, GGML_TYPE_F32, D, H);
+        ggml_tensor * rot_k   = ggml_new_tensor_2d(a.ctx, GGML_TYPE_F32, 256, 256);
+
+        ggml_tensor * q = ggml_mul(a.ctx, ggml_rms_norm(a.ctx, q_raw, 1e-6f), gamma);
+        q = ggml_rope_ext(a.ctx, q, pos, nullptr, 64, GGML_ROPE_TYPE_NEOX, 32768,
+                          1000000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+        q = ggml_mul(a.ctx, q, q_scale);
+        q = make_hadamard_node(a.ctx, q, rot_k);
+
+        ggml_cgraph * gf = ggml_new_graph(a.ctx);
+        ggml_build_forward_expand(gf, q);
+        a.assign_graph(gf);
+
+        auto ops = run_batch(&sess, gf);
+        CHECK(ops.size() == 1, "D1: expected 1 fused op (5->1), got %zu", ops.size());
+        if (ops.size() == 1) {
+            const auto * kp = ops[0].kparams<htp_rope_kernel_params>();
+            const uint32_t want = HTP_ROPE_FUSE_RMS_NORM_MUL | HTP_ROPE_FUSE_POST_SCALE | HTP_ROPE_FUSE_HADAMARD;
+            CHECK(ops[0].opcode == HTP_OP_ROPE && kp->fuse_flags == want, "D1: flags=0x%x want 0x%x", kp->fuse_flags, want);
+            CHECK(kp->hadamard_n == 256u && kp->post_scale_slot == 3 && ops[0].inputs[3] == q_scale, "D1: params mismatch");
+        }
+    }
+
+    // D2: Positive — RMS_NORM_MUL + ROPE + HADAMARD(256) + PERMUTE(0,2,1,3) + CPY(F16) -> 1 op
+    {
+        test_arena a;
+        ggml_tensor * k_raw  = ggml_new_tensor_3d(a.ctx, GGML_TYPE_F32, D, H_kv, T);
+        ggml_tensor * gamma  = ggml_new_tensor_1d(a.ctx, GGML_TYPE_F32, D);
+        ggml_tensor * pos    = ggml_new_tensor_1d(a.ctx, GGML_TYPE_I32, T);
+        ggml_tensor * rot_k  = ggml_new_tensor_2d(a.ctx, GGML_TYPE_F32, 256, 256);
+
+        ggml_tensor * k = ggml_mul(a.ctx, ggml_rms_norm(a.ctx, k_raw, 1e-6f), gamma);
+        k = ggml_rope_ext(a.ctx, k, pos, nullptr, 64, GGML_ROPE_TYPE_NEOX, 32768,
+                          1000000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+        k = make_hadamard_node(a.ctx, k, rot_k);
+        ggml_tensor * k_f16 = ggml_cast(a.ctx, ggml_permute(a.ctx, k, 0, 2, 1, 3), GGML_TYPE_F16);
+
+        ggml_cgraph * gf = ggml_new_graph(a.ctx);
+        ggml_build_forward_expand(gf, k_f16);
+        a.assign_graph(gf);
+
+        auto ops = run_batch(&sess, gf);
+        CHECK(ops.size() == 1, "D2: expected 1 fused op (5->1), got %zu", ops.size());
+        if (ops.size() == 1) {
+            const auto * kp = ops[0].kparams<htp_rope_kernel_params>();
+            const uint32_t want = HTP_ROPE_FUSE_RMS_NORM_MUL | HTP_ROPE_FUSE_HADAMARD | HTP_ROPE_FUSE_PERMUTE_F16;
+            CHECK(ops[0].opcode == HTP_OP_ROPE && kp->fuse_flags == want && kp->hadamard_n == 256u,
+                  "D2: flags=0x%x had=%u", kp->fuse_flags, kp->hadamard_n);
+            CHECK(ops[0].outputs[0] == k_f16 && ops[0].outputs[0]->type == GGML_TYPE_F16, "D2: output mismatch");
+        }
+    }
+
+    // D3: Positive — RMS_NORM_MUL + ROPE + HADAMARD(256) + SET_ROWS(Q8_0) -> 1 op (Qwen4 target K)
+    {
+        test_arena a;
+        ggml_tensor * k_raw   = ggml_new_tensor_3d(a.ctx, GGML_TYPE_F32, D, H_kv, T);
+        ggml_tensor * gamma   = ggml_new_tensor_1d(a.ctx, GGML_TYPE_F32, D);
+        ggml_tensor * pos     = ggml_new_tensor_1d(a.ctx, GGML_TYPE_I32, T);
+        ggml_tensor * rot_k   = ggml_new_tensor_2d(a.ctx, GGML_TYPE_F32, 256, 256);
+        ggml_tensor * k_idxs  = ggml_new_tensor_1d(a.ctx, GGML_TYPE_I64, T);
+        ggml_tensor * cache_k = ggml_new_tensor_2d(a.ctx, GGML_TYPE_Q8_0, D * H_kv, KV_ROWS);
+
+        ggml_tensor * k = ggml_mul(a.ctx, ggml_rms_norm(a.ctx, k_raw, 1e-6f), gamma);
+        k = ggml_rope_ext(a.ctx, k, pos, nullptr, 64, GGML_ROPE_TYPE_NEOX, 32768,
+                          1000000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+        k = make_hadamard_node(a.ctx, k, rot_k);
+        ggml_tensor * k_set = ggml_set_rows(a.ctx, cache_k, ggml_reshape_2d(a.ctx, k, D * H_kv, T), k_idxs);
+
+        ggml_cgraph * gf = ggml_new_graph(a.ctx);
+        ggml_build_forward_expand(gf, k_set);
+        a.assign_graph(gf);
+
+        auto ops = run_batch(&sess, gf);
+        CHECK(ops.size() == 1, "D3: expected 1 fused op (5->1), got %zu", ops.size());
+        if (ops.size() == 1) {
+            const auto * kp = ops[0].kparams<htp_rope_kernel_params>();
+            const uint32_t want = HTP_ROPE_FUSE_RMS_NORM_MUL | HTP_ROPE_FUSE_HADAMARD | HTP_ROPE_FUSE_SET_ROWS;
+            CHECK(ops[0].opcode == HTP_OP_ROPE && kp->fuse_flags == want && kp->hadamard_n == 256u,
+                  "D3: flags=0x%x had=%u", kp->fuse_flags, kp->hadamard_n);
+        }
+    }
+
+    // D4: Positive — HADAMARD(64) + PERMUTE(0,2,1,3) + CPY(F16) -> 1 op (DSpine V_blk)
+    {
+        test_arena a;
+        ggml_tensor * v_raw = ggml_new_tensor_3d(a.ctx, GGML_TYPE_F32, D, H_kv, T);
+        ggml_tensor * rot_v = ggml_new_tensor_2d(a.ctx, GGML_TYPE_F32, 64, 64);
+        ggml_tensor * v_rot = make_hadamard_node(a.ctx, v_raw, rot_v);
+        ggml_tensor * v_f16 = ggml_cast(a.ctx, ggml_permute(a.ctx, v_rot, 0, 2, 1, 3), GGML_TYPE_F16);
+
+        ggml_cgraph * gf = ggml_new_graph(a.ctx);
+        ggml_build_forward_expand(gf, v_f16);
+        a.assign_graph(gf);
+
+        auto ops = run_batch(&sess, gf);
+        CHECK(ops.size() == 1, "D4: expected 1 fused op (2->1), got %zu", ops.size());
+        if (ops.size() == 1) {
+            const auto * kp = ops[0].kparams<htp_copy_kernel_params>();
+            CHECK(ops[0].opcode == HTP_OP_CPY && kp->u.convert.hadamard_n == 64u,
+                  "D4: opc=%d had=%u", (int) ops[0].opcode, kp->u.convert.hadamard_n);
+        }
+    }
+
+    // D5: Positive — HADAMARD(64) + CONT(gate_view) + SIGMOID + MUL -> 1 op (DSpine & Qwen4 O)
+    {
+        test_arena a;
+        ggml_tensor * q_full    = ggml_new_tensor_2d(a.ctx, GGML_TYPE_F32, 2 * D * H, T);
+        ggml_tensor * o_raw     = ggml_new_tensor_2d(a.ctx, GGML_TYPE_F32, D * H, T);
+        ggml_tensor * rot_v     = ggml_new_tensor_2d(a.ctx, GGML_TYPE_F32, 64, 64);
+        ggml_tensor * o_rot     = make_hadamard_node(a.ctx, o_raw, rot_v);
+        ggml_tensor * gate_view = ggml_view_3d(a.ctx, q_full, D, H, T,
+                                               sizeof(float) * 2 * D, sizeof(float) * 2 * D * H, sizeof(float) * D);
+        ggml_tensor * gate      = ggml_cont_2d(a.ctx, gate_view, D * H, T);
+        ggml_tensor * out       = ggml_mul(a.ctx, o_rot, ggml_sigmoid(a.ctx, gate));
+
+        ggml_cgraph * gf = ggml_new_graph(a.ctx);
+        ggml_build_forward_expand(gf, out);
+        a.assign_graph(gf);
+
+        auto ops = run_batch(&sess, gf);
+        CHECK(ops.size() == 1, "D5: expected 1 fused op (4->1), got %zu", ops.size());
+        if (ops.size() == 1) {
+            const auto * kp = ops[0].kparams<htp_glu_kernel_params>();
+            CHECK(ops[0].opcode == HTP_OP_GLU_SIGMOID && kp->src1_hadamard_n == 64u,
+                  "D5: opc=%d had=%u", (int) ops[0].opcode, kp->src1_hadamard_n);
+            CHECK(ops[0].inputs[1]->data == o_raw->data, "D5: src1 must point directly to o_raw");
+        }
+    }
+
+    // D6: Negative — multi-use HADAMARD must NOT fuse into CPY(F16)
+    {
+        test_arena a;
+        ggml_tensor * v_raw = ggml_new_tensor_3d(a.ctx, GGML_TYPE_F32, D, H_kv, T);
+        ggml_tensor * rot_v = ggml_new_tensor_2d(a.ctx, GGML_TYPE_F32, 64, 64);
+        ggml_tensor * v_rot = make_hadamard_node(a.ctx, v_raw, rot_v);
+        ggml_tensor * v_f16 = ggml_cast(a.ctx, ggml_permute(a.ctx, v_rot, 0, 2, 1, 3), GGML_TYPE_F16);
+        ggml_tensor * v_dup = ggml_add(a.ctx, v_rot, v_rot);
+
+        ggml_cgraph * gf = ggml_new_graph(a.ctx);
+        ggml_build_forward_expand(gf, v_f16);
+        ggml_build_forward_expand(gf, v_dup);
+        a.assign_graph(gf);
+
+        auto ops = run_batch(&sess, gf);
+        CHECK(ops.size() == 3, "D6: multi-use HADAMARD must NOT fuse (got %zu ops)", ops.size());
+    }
+
+    // D7: Positive — direct same-shape HADAMARD(64) -> CPY(F16) reuses had_in directly (zero dummy)
+    {
+        test_arena a;
+        ggml_tensor * x     = ggml_new_tensor_2d(a.ctx, GGML_TYPE_F32, 64, 16);
+        ggml_tensor * rot   = ggml_new_tensor_2d(a.ctx, GGML_TYPE_F32, 64, 64);
+        ggml_tensor * h_out = ggml_mul_mat(a.ctx, rot, x);
+        ggml_mul_mat_set_hint(h_out, GGML_HINT_SRC0_IS_HADAMARD);
+        ggml_tensor * y_f16 = ggml_cast(a.ctx, h_out, GGML_TYPE_F16);
+
+        ggml_cgraph * gf = ggml_new_graph(a.ctx);
+        ggml_build_forward_expand(gf, y_f16);
+        a.assign_graph(gf);
+
+        auto ops = run_batch(&sess, gf);
+        CHECK(ops.size() == 1, "D7: direct HADAMARD->CPY(F16) expected 1 op, got %zu", ops.size());
+        if (ops.size() == 1) {
+            const auto * kp = ops[0].kparams<htp_copy_kernel_params>();
+            CHECK(ops[0].opcode == HTP_OP_CPY && kp->u.convert.hadamard_n == 64u, "D7: had=%u", kp->u.convert.hadamard_n);
+            CHECK(ops[0].inputs[0] == x && ops[0].dummy.empty(), "D7: direct reuse must avoid dummy tensor");
+        }
+    }
+
+    // D8: Negative — fuse_hadamard_cpy_f16 rejects unaligned nb[1], ne[0] % had_n != 0, and view_offs != 0
+    {
+        // D8a: non-had_n-aligned nb[1] view (had_n=64 -> 256B, nb[1]=96*4=384B, valid CPY stride >= 256B)
+        {
+            test_arena a;
+            ggml_tensor * x     = ggml_new_tensor_2d(a.ctx, GGML_TYPE_F32, 64, 16);
+            ggml_tensor * rot   = ggml_new_tensor_2d(a.ctx, GGML_TYPE_F32, 64, 64);
+            ggml_tensor * h_out = ggml_mul_mat(a.ctx, rot, x);
+            ggml_mul_mat_set_hint(h_out, GGML_HINT_SRC0_IS_HADAMARD);
+            ggml_tensor * v_bad = ggml_view_2d(a.ctx, h_out, 64, 16, 96 * sizeof(float), 0);
+            ggml_tensor * y_f16 = ggml_cast(a.ctx, v_bad, GGML_TYPE_F16);
+
+            ggml_cgraph * gf = ggml_new_graph(a.ctx);
+            ggml_build_forward_expand(gf, y_f16);
+            a.assign_graph(gf);
+
+            auto ops = run_batch(&sess, gf);
+            CHECK(ops.size() == 2 && ops[0].opcode == HTP_OP_HADAMARD && ops[1].opcode == HTP_OP_CPY,
+                  "D8a: unaligned nb[1] view must NOT fuse (got %zu ops)", ops.size());
+        }
+        // D8b: ne[0] % had_n != 0 (had_n=64, reshaped ne[0]=32)
+        {
+            test_arena a;
+            ggml_tensor * x     = ggml_new_tensor_2d(a.ctx, GGML_TYPE_F32, 64, 16);
+            ggml_tensor * rot   = ggml_new_tensor_2d(a.ctx, GGML_TYPE_F32, 64, 64);
+            ggml_tensor * h_out = ggml_mul_mat(a.ctx, rot, x);
+            ggml_mul_mat_set_hint(h_out, GGML_HINT_SRC0_IS_HADAMARD);
+            ggml_tensor * r_bad = ggml_reshape_2d(a.ctx, h_out, 32, 32);
+            ggml_tensor * y_f16 = ggml_cast(a.ctx, r_bad, GGML_TYPE_F16);
+
+            ggml_cgraph * gf = ggml_new_graph(a.ctx);
+            ggml_build_forward_expand(gf, y_f16);
+            a.assign_graph(gf);
+
+            auto ops = run_batch(&sess, gf);
+            CHECK(ops.size() == 2, "D8b: ne[0] %% had_n != 0 must NOT fuse (got %zu ops)", ops.size());
+        }
+        // D8c: view_offs != 0
+        {
+            test_arena a;
+            ggml_tensor * x     = ggml_new_tensor_2d(a.ctx, GGML_TYPE_F32, 64, 16);
+            ggml_tensor * rot   = ggml_new_tensor_2d(a.ctx, GGML_TYPE_F32, 64, 64);
+            ggml_tensor * h_out = ggml_mul_mat(a.ctx, rot, x);
+            ggml_mul_mat_set_hint(h_out, GGML_HINT_SRC0_IS_HADAMARD);
+            ggml_tensor * v_off = ggml_view_2d(a.ctx, h_out, 64, 8, 64 * sizeof(float), 64 * sizeof(float));
+            ggml_tensor * y_f16 = ggml_cast(a.ctx, v_off, GGML_TYPE_F16);
+
+            ggml_cgraph * gf = ggml_new_graph(a.ctx);
+            ggml_build_forward_expand(gf, y_f16);
+            a.assign_graph(gf);
+
+            auto ops = run_batch(&sess, gf);
+            CHECK(ops.size() == 2, "D8c: view_offs != 0 must NOT fuse (got %zu ops)", ops.size());
+        }
+    }
+
+    // D9: Negative — fuse_rope_post_scale guards: broadcast [D, 1], mutual exclusion w/ PERMUTE_F16 & SET_ROWS, multi-use ROPE
+    {
+        // D9a: broadcast [D, 1] scale must NOT fuse into POST_SCALE (requires [D, H])
+        {
+            test_arena a;
+            ggml_tensor * q_raw   = ggml_new_tensor_3d(a.ctx, GGML_TYPE_F32, D, H, T);
+            ggml_tensor * pos     = ggml_new_tensor_1d(a.ctx, GGML_TYPE_I32, T);
+            ggml_tensor * scale1d = ggml_new_tensor_2d(a.ctx, GGML_TYPE_F32, D, 1);
+            ggml_tensor * q       = ggml_rope_ext(a.ctx, q_raw, pos, nullptr, 64, GGML_ROPE_TYPE_NEOX, 32768,
+                                                  1000000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+            ggml_tensor * q_mul   = ggml_mul(a.ctx, q, scale1d);
+
+            ggml_cgraph * gf = ggml_new_graph(a.ctx);
+            ggml_build_forward_expand(gf, q_mul);
+            a.assign_graph(gf);
+
+            auto ops = run_batch(&sess, gf);
+            CHECK(ops.size() == 2, "D9a: broadcast [D,1] scale must NOT fuse POST_SCALE (got %zu ops)", ops.size());
+        }
+        // D9b: POST_SCALE + PERMUTE_F16 mutual exclusion (POST_SCALE fuses, CPY stays separate)
+        {
+            test_arena a;
+            ggml_tensor * k_raw   = ggml_new_tensor_3d(a.ctx, GGML_TYPE_F32, D, H_kv, T);
+            ggml_tensor * pos     = ggml_new_tensor_1d(a.ctx, GGML_TYPE_I32, T);
+            ggml_tensor * k_scale = ggml_new_tensor_2d(a.ctx, GGML_TYPE_F32, D, H_kv);
+            ggml_tensor * k       = ggml_rope_ext(a.ctx, k_raw, pos, nullptr, 64, GGML_ROPE_TYPE_NEOX, 32768,
+                                                  1000000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+            k = ggml_mul(a.ctx, k, k_scale);
+            ggml_tensor * k_f16 = ggml_cast(a.ctx, ggml_permute(a.ctx, k, 0, 2, 1, 3), GGML_TYPE_F16);
+
+            ggml_cgraph * gf = ggml_new_graph(a.ctx);
+            ggml_build_forward_expand(gf, k_f16);
+            a.assign_graph(gf);
+
+            auto ops = run_batch(&sess, gf);
+            CHECK(ops.size() == 2, "D9b: POST_SCALE+PERMUTE_F16 must not co-fuse (got %zu ops)", ops.size());
+            if (ops.size() == 2) {
+                const auto * kp = ops[0].kparams<htp_rope_kernel_params>();
+                CHECK((kp->fuse_flags & HTP_ROPE_FUSE_POST_SCALE) != 0u &&
+                      (kp->fuse_flags & HTP_ROPE_FUSE_PERMUTE_F16) == 0u, "D9b: flags=0x%x", kp->fuse_flags);
+            }
+        }
+        // D9c: POST_SCALE + SET_ROWS mutual exclusion (POST_SCALE fuses, SET_ROWS stays separate)
+        {
+            test_arena a;
+            ggml_tensor * k_raw   = ggml_new_tensor_3d(a.ctx, GGML_TYPE_F32, D, H_kv, T);
+            ggml_tensor * pos     = ggml_new_tensor_1d(a.ctx, GGML_TYPE_I32, T);
+            ggml_tensor * k_scale = ggml_new_tensor_2d(a.ctx, GGML_TYPE_F32, D, H_kv);
+            ggml_tensor * k_idxs  = ggml_new_tensor_1d(a.ctx, GGML_TYPE_I64, T);
+            ggml_tensor * cache_k = ggml_new_tensor_2d(a.ctx, GGML_TYPE_Q8_0, D * H_kv, KV_ROWS);
+            ggml_tensor * k       = ggml_rope_ext(a.ctx, k_raw, pos, nullptr, 64, GGML_ROPE_TYPE_NEOX, 32768,
+                                                  1000000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+            k = ggml_mul(a.ctx, k, k_scale);
+            ggml_tensor * k_set = ggml_set_rows(a.ctx, cache_k, ggml_reshape_2d(a.ctx, k, D * H_kv, T), k_idxs);
+
+            ggml_cgraph * gf = ggml_new_graph(a.ctx);
+            ggml_build_forward_expand(gf, k_set);
+            a.assign_graph(gf);
+
+            auto ops = run_batch(&sess, gf);
+            CHECK(ops.size() == 2, "D9c: POST_SCALE+SET_ROWS must not co-fuse (got %zu ops)", ops.size());
+        }
+        // D9d: multi-use ROPE must NOT fuse POST_SCALE
+        {
+            test_arena a;
+            ggml_tensor * q_raw   = ggml_new_tensor_3d(a.ctx, GGML_TYPE_F32, D, H, T);
+            ggml_tensor * pos     = ggml_new_tensor_1d(a.ctx, GGML_TYPE_I32, T);
+            ggml_tensor * q_scale = ggml_new_tensor_2d(a.ctx, GGML_TYPE_F32, D, H);
+            ggml_tensor * q       = ggml_rope_ext(a.ctx, q_raw, pos, nullptr, 64, GGML_ROPE_TYPE_NEOX, 32768,
+                                                  1000000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+            ggml_tensor * q_mul   = ggml_mul(a.ctx, q, q_scale);
+            ggml_tensor * q_dup   = ggml_add(a.ctx, q, q);
+
+            ggml_cgraph * gf = ggml_new_graph(a.ctx);
+            ggml_build_forward_expand(gf, q_mul);
+            ggml_build_forward_expand(gf, q_dup);
+            a.assign_graph(gf);
+
+            auto ops = run_batch(&sess, gf);
+            CHECK(ops.size() == 3, "D9d: multi-use ROPE must NOT fuse POST_SCALE (got %zu ops)", ops.size());
+        }
+    }
+
+    // D10: Negative — fuse_rope_hadamard guards: cross-head had_n > D, multi-use/OUTPUT intermediate
+    {
+        // D10a: cross-head had_n=256 > D=128 must NOT fuse
+        {
+            test_arena a;
+            ggml_tensor * k_raw = ggml_new_tensor_3d(a.ctx, GGML_TYPE_F32, 128, 2, T);
+            ggml_tensor * pos   = ggml_new_tensor_1d(a.ctx, GGML_TYPE_I32, T);
+            ggml_tensor * rot   = ggml_new_tensor_2d(a.ctx, GGML_TYPE_F32, 256, 256);
+            ggml_tensor * k     = ggml_rope_ext(a.ctx, k_raw, pos, nullptr, 64, GGML_ROPE_TYPE_NEOX, 32768,
+                                                1000000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+            ggml_tensor * k_h   = make_hadamard_node(a.ctx, k, rot);
+
+            ggml_cgraph * gf = ggml_new_graph(a.ctx);
+            ggml_build_forward_expand(gf, k_h);
+            a.assign_graph(gf);
+
+            auto ops = run_batch(&sess, gf);
+            CHECK(ops.size() == 2, "D10a: cross-head had_n=256 > D=128 must NOT fuse (got %zu ops)", ops.size());
+        }
+        // D10b: OUTPUT-flagged ROPE intermediate must NOT fuse HADAMARD
+        {
+            test_arena a;
+            ggml_tensor * k_raw = ggml_new_tensor_3d(a.ctx, GGML_TYPE_F32, D, H_kv, T);
+            ggml_tensor * pos   = ggml_new_tensor_1d(a.ctx, GGML_TYPE_I32, T);
+            ggml_tensor * rot   = ggml_new_tensor_2d(a.ctx, GGML_TYPE_F32, 256, 256);
+            ggml_tensor * k     = ggml_rope_ext(a.ctx, k_raw, pos, nullptr, 64, GGML_ROPE_TYPE_NEOX, 32768,
+                                                1000000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+            ggml_set_output(k);
+            ggml_tensor * k_h   = make_hadamard_node(a.ctx, k, rot);
+
+            ggml_cgraph * gf = ggml_new_graph(a.ctx);
+            ggml_build_forward_expand(gf, k_h);
+            a.assign_graph(gf);
+
+            auto ops = run_batch(&sess, gf);
+            CHECK(ops.size() == 2, "D10b: OUTPUT-flagged ROPE must NOT fuse HADAMARD (got %zu ops)", ops.size());
+        }
+        // D10c: multi-use RESHAPE intermediate must NOT fuse HADAMARD
+        {
+            test_arena a;
+            ggml_tensor * k_raw = ggml_new_tensor_3d(a.ctx, GGML_TYPE_F32, D, H_kv, T);
+            ggml_tensor * pos   = ggml_new_tensor_1d(a.ctx, GGML_TYPE_I32, T);
+            ggml_tensor * rot   = ggml_new_tensor_2d(a.ctx, GGML_TYPE_F32, 256, 256);
+            ggml_tensor * k     = ggml_rope_ext(a.ctx, k_raw, pos, nullptr, 64, GGML_ROPE_TYPE_NEOX, 32768,
+                                                1000000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+            ggml_tensor * k_r   = ggml_reshape_2d(a.ctx, k, 256, H_kv * T);
+            ggml_tensor * k_h   = ggml_mul_mat(a.ctx, rot, k_r);
+            ggml_mul_mat_set_hint(k_h, GGML_HINT_SRC0_IS_HADAMARD);
+            ggml_tensor * k_dup = ggml_add(a.ctx, k_r, k_r);
+
+            ggml_cgraph * gf = ggml_new_graph(a.ctx);
+            ggml_build_forward_expand(gf, k_h);
+            ggml_build_forward_expand(gf, k_dup);
+            a.assign_graph(gf);
+
+            auto ops = run_batch(&sess, gf);
+            CHECK(ops.size() == 3, "D10c: multi-use RESHAPE must NOT fuse HADAMARD (got %zu ops)", ops.size());
+        }
+    }
+
+    // D11: Negative — hadamard_glu_sigmoid guards: multi-use HADAMARD and D % had_n != 0
+    {
+        // D11a: multi-use HADAMARD must NOT fuse into GLU_SIGMOID
+        {
+            test_arena a;
+            ggml_tensor * q_full    = ggml_new_tensor_2d(a.ctx, GGML_TYPE_F32, 2 * D * H, T);
+            ggml_tensor * o_raw     = ggml_new_tensor_2d(a.ctx, GGML_TYPE_F32, D * H, T);
+            ggml_tensor * rot_v     = ggml_new_tensor_2d(a.ctx, GGML_TYPE_F32, 64, 64);
+            ggml_tensor * o_rot     = make_hadamard_node(a.ctx, o_raw, rot_v);
+            ggml_tensor * gate_view = ggml_view_3d(a.ctx, q_full, D, H, T,
+                                                   sizeof(float) * 2 * D, sizeof(float) * 2 * D * H, sizeof(float) * D);
+            ggml_tensor * gate      = ggml_cont_2d(a.ctx, gate_view, D * H, T);
+            ggml_tensor * out       = ggml_mul(a.ctx, o_rot, ggml_sigmoid(a.ctx, gate));
+            ggml_tensor * o_dup     = ggml_add(a.ctx, o_rot, o_rot);
+
+            ggml_cgraph * gf = ggml_new_graph(a.ctx);
+            ggml_build_forward_expand(gf, out);
+            ggml_build_forward_expand(gf, o_dup);
+            a.assign_graph(gf);
+
+            auto ops = run_batch(&sess, gf);
+            bool has_had_glu = false;
+            for (const auto & op : ops) {
+                if (op.opcode == HTP_OP_GLU_SIGMOID && op.kparams<htp_glu_kernel_params>()->src1_hadamard_n != 0u) {
+                    has_had_glu = true;
+                }
+            }
+            CHECK(!has_had_glu, "D11a: multi-use HADAMARD must NOT fuse into GLU_SIGMOID");
+        }
+        // D11b: D % had_n != 0 (D=128, had_n=256) must NOT fuse HADAMARD into collapsed CONT+GLU_SIGMOID
+        {
+            test_arena a;
+            const int64_t D2 = 128, H2 = 4;
+            ggml_tensor * q_full    = ggml_new_tensor_2d(a.ctx, GGML_TYPE_F32, 2 * D2 * H2, T);
+            ggml_tensor * o_raw     = ggml_new_tensor_2d(a.ctx, GGML_TYPE_F32, D2 * H2, T);
+            ggml_tensor * rot_v     = ggml_new_tensor_2d(a.ctx, GGML_TYPE_F32, 256, 256);
+            ggml_tensor * o_rot     = make_hadamard_node(a.ctx, o_raw, rot_v);
+            ggml_tensor * gate_view = ggml_view_3d(a.ctx, q_full, D2, H2, T,
+                                                   sizeof(float) * 2 * D2, sizeof(float) * 2 * D2 * H2, sizeof(float) * D2);
+            ggml_tensor * gate      = ggml_cont_2d(a.ctx, gate_view, D2 * H2, T);
+            ggml_tensor * out       = ggml_mul(a.ctx, o_rot, ggml_sigmoid(a.ctx, gate));
+
+            ggml_cgraph * gf = ggml_new_graph(a.ctx);
+            ggml_build_forward_expand(gf, out);
+            a.assign_graph(gf);
+
+            auto ops = run_batch(&sess, gf);
+            bool has_bad_glu = false;
+            for (const auto & op : ops) {
+                if (op.opcode == HTP_OP_GLU_SIGMOID && op.kparams<htp_glu_kernel_params>()->src1_hadamard_n != 0u &&
+                    (op.inputs[1]->ne[0] % (int64_t) op.kparams<htp_glu_kernel_params>()->src1_hadamard_n) != 0) {
+                    has_bad_glu = true;
+                }
+            }
+            CHECK(!has_bad_glu && ops.size() == 2, "D11b: D=128 %% had_n=256 != 0 must NOT fuse (got %zu ops)", ops.size());
+        }
+    }
+
+    std::printf("Part D Hadamard/post-scale host tests: OK\n");
+}
+
 int main() {
     test_part_a_fusions();
     test_part_bc_fusions();
+    test_part_d_hadamard_fusions();
     if (g_failures == 0) {
         std::printf("PASS: test-attn-gate-norm-rope-fusion (all positive & negative guards verified)\n");
         return 0;

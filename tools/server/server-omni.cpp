@@ -9,8 +9,10 @@
 #include "server-listener.h"
 #include "sampling.h"
 #include "session.h"
+#include "omni_ws_sync.h"
 #include "ws_handler.h"
 
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <queue>
@@ -82,10 +84,22 @@ static bool ensure_omni_model_paths_from_llm(common_params & params) {
 }
 
 struct omni_server_state {
-    omni_context * octx = nullptr;    // WS backend uses this as shared_octx
-    std::mutex octx_mutex;            // protects omni_context lifecycle + prefill/decode entry
-    SessionManager session_mgr;       // WS backend session management
+    std::shared_ptr<omni_context> octx; // WS backend uses this as shared_octx
+    std::mutex octx_mutex;              // protects omni_context lifecycle + prefill/decode/reuse
+    SessionManager session_mgr;         // WS backend session management
 };
+
+// Call with octx_mutex held. The legacy HTTP routes share the same model
+// and queues as /backend, including between consecutive WS decode calls.
+static bool reject_legacy_request(const omni_server_state & state, httplib::Response & res) {
+    if (!state.session_mgr.has_live_session()) {
+        return false;
+    }
+    json conflict = format_error_response("a WebSocket session owns the omni context", "conflict_error");
+    conflict["code"] = 409;
+    res_error(res, conflict);
+    return true;
+}
 
 int main(int argc, char ** argv) {
     common_params params;
@@ -167,41 +181,46 @@ int main(int argc, char ** argv) {
 
         // Keep legacy HTTP aligned with /backend: the LLM path (-m) anchors the
         // fixed MiniCPM-o sub-model layout; request model_dir is ignored.
-        if (!ensure_omni_model_paths_from_llm(params)) {
-            res_error(res, format_error_response("LLM model path (-m) is required to derive omni model paths"));
-            return;
-        }
-
-        if (!check_file("LLM",    params.model.path) ||
-            !check_file("vision", params.vpm_model)  ||
-            !check_file("audio",  params.apm_model)  ||
-            (use_tts && !check_file("tts", params.tts_model))) {
-            return;
-        }
-
         {
             std::lock_guard<std::mutex> lock(state.octx_mutex);
-            if (state.octx) {
-                omni_free(state.octx);
-                state.octx = nullptr;
+            if (reject_legacy_request(state, res)) return;
+
+            if (!ensure_omni_model_paths_from_llm(params)) {
+                res_error(res, format_error_response("LLM model path (-m) is required to derive omni model paths"));
+                return;
             }
-        }
 
-        omni_context * octx = omni_init(&params, media_type, use_tts, params.tts_bin_dir, tts_gpu_layers,
-                                         token2wav_device, duplex_mode,
-                                         /*existing_model=*/nullptr, /*existing_ctx=*/nullptr, output_dir);
-        if (!octx) {
-            res_error(res, format_error_response("omni_init failed"));
-            return;
-        }
+            if (!check_file("LLM",    params.model.path) ||
+                !check_file("vision", params.vpm_model)  ||
+                !check_file("audio",  params.apm_model)  ||
+                (use_tts && !check_file("tts", params.tts_model))) {
+                return;
+            }
 
-        // voice clone / assistant prompt
-        if (data.contains("voice_clone_prompt")) octx->omni_voice_clone_prompt = data["voice_clone_prompt"];
-        if (data.contains("assistant_prompt")) octx->omni_assistant_prompt = data["assistant_prompt"];
+            if (state.octx) {
+                omni_clear_audio_output_cb(state.octx.get());
+                state.octx.reset();
+            }
 
-        {
-            std::lock_guard<std::mutex> lock(state.octx_mutex);
-            state.octx = octx;
+            omni_context * raw_octx = omni_init(&params, media_type, use_tts, params.tts_bin_dir, tts_gpu_layers,
+                                                token2wav_device, duplex_mode,
+                                                /*existing_model=*/nullptr, /*existing_ctx=*/nullptr, output_dir);
+            if (!raw_octx) {
+                res_error(res, format_error_response("omni_init failed"));
+                return;
+            }
+
+            auto octx = wrap_omni_context(raw_octx);
+
+            // voice clone / assistant prompt
+            if (data.contains("voice_clone_prompt") && data["voice_clone_prompt"].is_string()) {
+                octx->omni_voice_clone_prompt = data["voice_clone_prompt"].get<std::string>();
+            }
+            if (data.contains("assistant_prompt") && data["assistant_prompt"].is_string()) {
+                octx->omni_assistant_prompt = data["assistant_prompt"].get<std::string>();
+            }
+
+            state.octx = std::move(octx);
         }
 
         res_ok(res, {{"success", true}});
@@ -220,14 +239,6 @@ int main(int argc, char ** argv) {
             return;
         }
 
-        {
-            std::lock_guard<std::mutex> lock(state.octx_mutex);
-            if (state.octx == nullptr) {
-                res_error(res, format_error_response("omni context not initialized. call /v1/stream/omni_init first"));
-                return;
-            }
-        }
-
         std::string audio_path = data.at("audio_path_prefix");
         std::string img_path   = data.value("img_path_prefix", "");
         std::string text       = data.value("text", "");
@@ -237,7 +248,12 @@ int main(int argc, char ** argv) {
         bool ok = false;
         {
             std::lock_guard<std::mutex> lock(state.octx_mutex);
-            ok = stream_prefill(state.octx, audio_path, img_path, cnt, max_slice_nums, text);
+            if (reject_legacy_request(state, res)) return;
+            if (!state.octx) {
+                res_error(res, format_error_response("omni context not initialized. call /v1/stream/omni_init first"));
+                return;
+            }
+            ok = stream_prefill(state.octx.get(), audio_path, img_path, cnt, max_slice_nums, text);
         }
 
         if (!ok) {
@@ -252,32 +268,25 @@ int main(int argc, char ** argv) {
     svr.Post("/v1/stream/decode", [&](const httplib::Request & req, httplib::Response & res) {
         json data = json::parse(req.body);
 
-        {
-            std::lock_guard<std::mutex> lock(state.octx_mutex);
-            if (state.octx == nullptr) {
-                res_error(res, format_error_response("omni context not initialized. call /v1/stream/omni_init first"));
-                return;
-            }
-        }
-
         std::string debug_dir = data.value("debug_dir", "./");
         bool stream = data.value("stream", true);
         int round_idx = data.value("round_idx", -1);
-
-        // length_penalty
-        if (data.contains("length_penalty") && data.at("length_penalty").is_number()) {
-            float lp = data.at("length_penalty").get<float>();
-            std::lock_guard<std::mutex> lock(state.octx_mutex);
-            if (state.octx != nullptr) {
-                state.octx->length_penalty = lp;
-            }
-        }
+        const bool has_length_penalty = data.contains("length_penalty") && data.at("length_penalty").is_number();
+        const float lp = has_length_penalty ? data.at("length_penalty").get<float>() : 1.0f;
 
         if (!stream) {
             bool ok = false;
             {
                 std::lock_guard<std::mutex> lock(state.octx_mutex);
-                ok = stream_decode(state.octx, debug_dir, round_idx);
+                if (reject_legacy_request(state, res)) return;
+                if (!state.octx) {
+                    res_error(res, format_error_response("omni context not initialized. call /v1/stream/omni_init first"));
+                    return;
+                }
+                if (has_length_penalty) {
+                    state.octx->length_penalty = lp;
+                }
+                ok = stream_decode(state.octx.get(), debug_dir, round_idx);
             }
             if (!ok) {
                 res_error(res, format_error_response("stream_decode failed"));
@@ -287,35 +296,67 @@ int main(int argc, char ** argv) {
             return;
         }
 
-        // SSE streaming
+        std::weak_ptr<omni_context> requested;
+        {
+            std::lock_guard<std::mutex> lock(state.octx_mutex);
+            if (reject_legacy_request(state, res)) return;
+            if (!state.octx) {
+                res_error(res, format_error_response("omni context not initialized. call /v1/stream/omni_init first"));
+                return;
+            }
+            requested = state.octx;
+        }
+
+        // A queued provider must never decode against a replacement model.
         res.set_chunked_content_provider("text/event-stream",
-            [&state, debug_dir, round_idx](size_t, httplib::DataSink & sink) -> bool {
-                // reset state
-                {
-                    std::lock_guard<std::mutex> lock(state.octx->text_mtx);
-                    state.octx->text_queue.clear();
-                    state.octx->text_done_flag = false;
-                    state.octx->text_streaming = true;
+            [&state, requested, has_length_penalty, lp, debug_dir, round_idx](size_t, httplib::DataSink & sink) -> bool {
+                std::lock_guard<std::mutex> op_lock(state.octx_mutex);
+                auto octx = requested.lock();
+                if (!octx || state.octx != octx || state.session_mgr.has_live_session()) {
+                    return false;
+                }
+                if (has_length_penalty) {
+                    octx->length_penalty = lp;
                 }
 
-                // start decode in background thread
-                std::thread worker([&](std::string dd, int ri) {
-                    std::lock_guard<std::mutex> lock(state.octx_mutex);
-                    (void) stream_decode(state.octx, dd, ri);
+                octx->break_event.store(false);
+                {
+                    std::lock_guard<std::mutex> lock(octx->text_mtx);
+                    octx->text_queue.clear();
+                    octx->text_done_flag = false;
+                    octx->text_streaming = true;
+                }
+
+                std::thread worker([octx](std::string dd, int ri) {
+                    OmniTextDoneGuard done_guard(octx->text_mtx, octx->text_cv, octx->text_done_flag);
+                    try {
+                        (void) stream_decode(octx.get(), dd, ri);
+                    } catch (const std::exception & e) {
+                        LOG_ERR("SSE stream_decode threw: %s\n", e.what());
+                    } catch (...) {
+                        LOG_ERR("SSE stream_decode threw unknown exception\n");
+                    }
                 }, debug_dir, round_idx);
 
-                // poll text queue
-                while (true) {
-                    std::unique_lock<std::mutex> lk(state.octx->text_mtx);
-                    state.octx->text_cv.wait_for(lk, std::chrono::milliseconds(200), [&]{
-                        return !state.octx->text_queue.empty() || state.octx->text_done_flag;
-                    });
+                struct WorkerJoiner {
+                    std::thread & t;
+                    std::shared_ptr<omni_context> ctx_ref;
+                    ~WorkerJoiner() {
+                        if (t.joinable()) {
+                            ctx_ref->break_event.store(true);
+                            t.join();
+                        }
+                    }
+                } joiner{worker, octx};
 
-                    while (!state.octx->text_queue.empty()) {
-                        std::string frag = std::move(state.octx->text_queue.front());
-                        state.octx->text_queue.pop_front();
-                        lk.unlock();
-
+                // poll text queue (also checks sink.is_writable() on idle timeouts)
+                const bool stream_ok = pump_omni_text_stream(
+                    octx->text_mtx,
+                    octx->text_cv,
+                    octx->text_queue,
+                    octx->text_done_flag,
+                    octx->break_event,
+                    [&](const std::string & frag) -> bool {
                         json ev;
                         if (frag == "__IS_LISTEN__") {
                             ev = {{"content", ""}, {"stop", false}, {"is_listen", true}, {"end_of_turn", true}};
@@ -324,15 +365,13 @@ int main(int argc, char ** argv) {
                         } else {
                             ev = {{"content", frag}, {"stop", false}, {"is_listen", false}, {"end_of_turn", false}};
                         }
+                        return server_sent_event(sink, ev);
+                    },
+                    [&]() -> bool { return sink.is_writable(); });
 
-                        if (!server_sent_event(sink, ev)) {
-                            if (worker.joinable()) worker.join();
-                            return false;
-                        }
-                        lk.lock();
-                    }
-
-                    if (state.octx->text_done_flag) break;
+                if (!stream_ok) {
+                    if (worker.joinable()) worker.join();
+                    return false;
                 }
 
                 if (worker.joinable()) worker.join();
@@ -355,7 +394,8 @@ int main(int argc, char ** argv) {
 
         {
             std::lock_guard<std::mutex> lock(state.octx_mutex);
-            if (state.octx == nullptr) {
+            if (reject_legacy_request(state, res)) return;
+            if (!state.octx) {
                 res_error(res, format_error_response("omni context not initialized"));
                 return;
             }
@@ -380,32 +420,18 @@ int main(int argc, char ** argv) {
         std::string session_id = req.path_params.at("session_id");
         LOG_INF("Close session requested: %s\n", session_id.c_str());
 
-        auto * session = state.session_mgr.get(session_id);
-        if (!session || session->state != SessionState::ACTIVE) {
+        // Let the WS handler join its workers, detach audio and recycle the
+        // shared context. A new session cannot start until that is complete.
+        if (!state.session_mgr.request_stop(session_id)) {
             res_error(res, format_error_response("session not found", "not_found"));
             res.status = 404;
             return;
         }
-
-        state.session_mgr.request_transport_close(session_id);
-
-        // close is a completion primitive: do not return until inference
-        // threads are stopped and the shared omni_context is safe to reuse.
-        {
-            std::lock_guard<std::mutex> octx_lock(state.octx_mutex);
-            auto * closing = state.session_mgr.get(session_id);
-            if (closing && closing->octx) {
-                closing->octx->break_event = true;
-                {
-                    std::lock_guard<std::mutex> lk(closing->octx->text_mtx);
-                    closing->octx->text_queue.clear();
-                    closing->octx->text_done_flag = true;
-                }
-                closing->octx->text_cv.notify_all();
-                omni_prepare_for_reuse(closing->octx);
-            }
-
-            state.session_mgr.close(session_id);
+        if (!state.session_mgr.wait_closed(session_id, std::chrono::seconds(30))) {
+            json timeout = format_error_response("session is still closing", "unavailable_error");
+            timeout["code"] = 503;
+            res_error(res, timeout);
+            return;
         }
 
         json resp;
@@ -422,11 +448,12 @@ int main(int argc, char ** argv) {
     }
 
     // cleanup
+    state.session_mgr.shutdown();
     {
         std::lock_guard<std::mutex> lock(state.octx_mutex);
         if (state.octx) {
-            omni_free(state.octx);
-            state.octx = nullptr;
+            omni_clear_audio_output_cb(state.octx.get());
+            state.octx.reset();
         }
     }
     llama_backend_free();

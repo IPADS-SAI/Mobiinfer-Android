@@ -45,6 +45,21 @@ extern "C" {
 #define HTP_MM_WEIGHT_TILE_K_Q2_0             64
 #define HTP_MM_WEIGHT_TILE_SIZE_Q2_0          HTP_TENSOR_TILE_SIZE_Q2_0
 #define HTP_MM_WEIGHT_ALIGNED_TILE_SIZE_Q2_0  640
+#define HTP_MM_WEIGHT_TILE_K_IQ2_NL           64
+#define HTP_MM_WEIGHT_TILE_SIZE_IQ2_NL        HTP_TENSOR_TILE_SIZE_IQ2_NL
+#define HTP_MM_WEIGHT_ALIGNED_TILE_SIZE_IQ2_NL 640
+#define HTP_MM_WEIGHT_TILE_K_IQ3_NL               64
+#define HTP_MM_WEIGHT_TILE_SIZE_IQ3_NL            HTP_TENSOR_TILE_SIZE_IQ3_NL
+#define HTP_MM_WEIGHT_ALIGNED_TILE_SIZE_IQ3_NL    896
+#define HTP_MM_WEIGHT_TILE_K_IQ2_NL_G16           64
+#define HTP_MM_WEIGHT_TILE_SIZE_IQ2_NL_G16        HTP_TENSOR_TILE_SIZE_IQ2_NL_G16
+#define HTP_MM_WEIGHT_ALIGNED_TILE_SIZE_IQ2_NL_G16 640
+#define HTP_MM_WEIGHT_TILE_K_IQ3_NL_G16           64
+#define HTP_MM_WEIGHT_TILE_SIZE_IQ3_NL_G16        HTP_TENSOR_TILE_SIZE_IQ3_NL_G16
+#define HTP_MM_WEIGHT_ALIGNED_TILE_SIZE_IQ3_NL_G16 896
+#define HTP_MM_WEIGHT_TILE_K_IQ5_NL_G16           64
+#define HTP_MM_WEIGHT_TILE_SIZE_IQ5_NL_G16        HTP_TENSOR_TILE_SIZE_IQ5_NL_G16
+#define HTP_MM_WEIGHT_ALIGNED_TILE_SIZE_IQ5_NL_G16 1408
 
 // --- Activation Tiled Block Sizes (including padding) ---
 #define HTP_MM_ACT_BLOCK_K               128
@@ -67,7 +82,7 @@ struct htp_q8_1_s16_sb256 {
 };
 
 // Compact scalar-broadcast Q8_0/Q8_1 activation block (128 k-elements = 4 x 32-k blocks = 256 B).
-// Used by Q4_0, Q4_1/Q4_K, Q5_K, and Q6_K HVX kernels with vrmpy(Vub, Rb), replacing 4608-5120 B
+// Used by Q3_K, Q4_0, IQ4_NL, Q4_1/Q4_K, Q5_K, Q6_K, Q8_0, and IQ3_XXS HVX kernels with vrmpy(Vub, Rb), replacing 4608-5120 B
 // replicated HVX vector blocks with 256 B (192 B active = 3 x 64B cache lines per 128-k block).
 // Cuts K=2048 activations from 72-80 KiB/row to 4 KiB/row (3 KiB active/row; 6 spec-verify rows
 // touch 18 KiB <= 32 KiB L1D) and eliminates 32-40 HVX activation vmem loads per 32-k tile.
@@ -101,6 +116,7 @@ struct htp_q8_compact_b128 {
 #define HTP_MM_VARIANT_FFN_SWIGLU_SGATE 6 // MUL_MAT_NX:  src0..3 + src4=gate_inp_w -> dst0=ffn, dst1=sigmoid(gate_inp_w@act)
 #define HTP_MM_VARIANT_SLAB_NX_COLOCATED 7 // MUL_MAT_ID_SLAB_NX (K=2..8): src0=w0_a, src1=act, src2=ids, src3..3+K-2=peers_a; op_params[4..4+K-1]=int32 byte offset w_b[c]-w_a[c] within shared chunk buffer
 #define HTP_MM_VARIANT_SWIGLU_MMID_COLOCATED 8 // MUL_MAT_ID_SLAB_N (K=8): src0=w0, src1=gate, src2=ids, src3..9=w1..w7; op_params[4..5]=int64 byte offset (up-gate) within shared buffer (same shape/type/strides); op_params[6]=DSP-local VTCM-pin flag for up
+#define HTP_MM_VARIANT_GELU             9 // MUL_MAT / MUL_MAT_ADD (HMX 2D): dst = gelu(w @ act [+ bias])
 
 static inline void htp_mm_pack_i64_params(int32_t params[HTP_OP_MAX_PARAMS], uint32_t base_idx, int64_t val) {
     const uint64_t u = (uint64_t) val;
@@ -321,6 +337,10 @@ static inline size_t htp_mm_q8_1_tiled_row_size(uint32_t ne) {
 // weight types that consume L1D-cached compact struct htp_q8_compact_b128 via scalar-broadcast vrmpy(Vub, Rb)
 static inline bool htp_mm_weight_uses_compact_q8(int weight_type) {
     return weight_type == HTP_TYPE_Q3_K || weight_type == HTP_TYPE_Q4_0 ||
+           weight_type == HTP_TYPE_IQ2_NL || weight_type == HTP_TYPE_IQ3_NL ||
+           weight_type == HTP_TYPE_IQ2_NL_G16 || weight_type == HTP_TYPE_IQ3_NL_G16 ||
+           weight_type == HTP_TYPE_IQ5_NL_G16 ||
+           weight_type == HTP_TYPE_IQ4_NL ||
            weight_type == HTP_TYPE_Q4_1 || weight_type == HTP_TYPE_Q4_K ||
            weight_type == HTP_TYPE_Q5_K || weight_type == HTP_TYPE_Q6_K ||
            weight_type == HTP_TYPE_Q8_0 || weight_type == HTP_TYPE_IQ3_XXS;
