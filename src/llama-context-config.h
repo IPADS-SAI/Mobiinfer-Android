@@ -155,7 +155,7 @@ enum class llama_kv_offload_force_mode : uint8_t {
 // Consolidated runtime configuration parsed once in llama_context's constructor
 // from process environment variables (replacing scattered getenv() calls).
 struct llama_context_runtime_config {
-    static constexpr int32_t  k_default_graph_cache_cap            = 8;
+    static constexpr int32_t  k_default_graph_cache_cap            = 12;
     static constexpr uint32_t k_default_kv_offload_qsa_min_tokens  = 16384u;
     static constexpr size_t   k_default_kv_offload_min_bytes       = 32ULL * 1024ULL * 1024ULL;
     static constexpr uint32_t k_default_kv_offload_min_tokens      = 2048u;
