@@ -63,6 +63,7 @@ static float rng_f32(float lo, float hi) {
 #define MAX_KVH 8u
 #define MAX_D   256u
 #define MAX_S   1024u
+#define MAX_MASK_S 9216u
 
 static uint8_t * g_ddr_spad;
 static float   * g_q_f32;
@@ -111,6 +112,10 @@ static void run_parity_case(
         int mask_mode, // 0=none, 1=causal, 2=sparse(2 active blocks), 3=all-masked
         float max_bias, float softcap, bool use_sinks, bool emit_stats,
         bool expect_amp_1x, uint32_t expect_max_wq_calls) {
+    if (S > MAX_MASK_S || (size_t) nkv * S * MAX(DK, DV) > (size_t) MAX_KVH * MAX_S * MAX_D) {
+        CHECK(false, "%s: too large for FA test buffers", label);
+        return;
+    }
     const uint32_t G = nh / nkv;
     for (size_t i = 0; i < (size_t) M * nh * DK; ++i) {
         float v = rng_f32(-0.6f, 0.6f);
@@ -132,6 +137,12 @@ static void run_parity_case(
             for (int j = 0; j < 32; ++j) vb[b].qs[j] = (int8_t)((int) rng_f32(-30.0f, 30.0f));
         }
     }
+    if (mask_mode == 4 || mask_mode == 5) {
+        // All valid logits are zero. The focus key is the only nonzero V.
+        memset(g_k_f16, 0, (size_t) nkv * S * DK * sizeof(*g_k_f16));
+        memset(g_v_f16, 0, (size_t) nkv * S * DV * sizeof(*g_v_f16));
+        g_v_f16[(mask_mode == 5 ? 64u : 0u) * DV] = (__fp16) 1.0f;
+    }
     const union { uint16_t u; __fp16 h; } ninf = { .u = 0xfc00u };
     if (mask_mode != 0) {
         for (uint32_t r = 0; r < M; ++r) {
@@ -145,6 +156,11 @@ static void run_parity_case(
                     } else {
                         g_mask_f16[(size_t) r * S + c] = ninf.h;
                     }
+                } else if (mask_mode == 4 || mask_mode == 5) {
+                    const bool active = mask_mode == 4
+                        ? (c == 0u || (c >= 8192u && c % 64u == 1u))
+                        : (c == 0u || c == 64u || (c >= 8256u && c % 64u == 1u));
+                    g_mask_f16[(size_t) r * S + c] = active ? (__fp16) 0.0f : ninf.h;
                 } else if (mask_mode == 2) {
                     bool act = ((c >= 64u && c < 128u) || (c + 64u >= S));
                     g_mask_f16[(size_t) r * S + c] = act ? (__fp16) 0.0f : ninf.h;
@@ -272,7 +288,7 @@ static void run_parity_case(
     float max_err = 0.0f;
     float max_abs = 0.0f;
     float max_stat_err = 0.0f;
-    static float scores[MAX_S];
+    static float scores[MAX_MASK_S];
     static float acc[MAX_D];
     for (uint32_t m = 0; m < M; ++m) {
         for (uint32_t h = 0; h < nh; ++h) {
@@ -412,7 +428,7 @@ int main(void) {
     g_v_f16     = (__fp16 *)  memalign(128, hex_round_up((size_t) MAX_KVH * MAX_S * MAX_D * 2, 128));
     g_k_q8      = (uint8_t *) memalign(128, hex_round_up((size_t) MAX_KVH * MAX_S * (MAX_D/32u) * sizeof(block_q8_0), 128));
     g_v_q8      = (uint8_t *) memalign(128, hex_round_up((size_t) MAX_KVH * MAX_S * (MAX_D/32u) * sizeof(block_q8_0), 128));
-    g_mask_f16  = (__fp16 *)  memalign(128, hex_round_up((size_t) MAX_M * MAX_S * 2, 128));
+    g_mask_f16  = (__fp16 *)  memalign(128, hex_round_up((size_t) MAX_M * MAX_MASK_S * 2, 128));
     g_sinks_f32 = (float *)   memalign(128, hex_round_up((size_t) MAX_NH * 4, 128));
     g_dst_f32   = (float *)   memalign(128, hex_round_up((size_t) MAX_M * MAX_NH * MAX_D * 4, 128));
     g_dst_f16   = (__fp16 *)  memalign(128, hex_round_up((size_t) MAX_M * MAX_NH * MAX_D * 2, 128));
@@ -424,6 +440,11 @@ int main(void) {
     run_parity_case(vtcm_base, vtcm_budget, n_hvx, "32/4 D128 F16 S=64 M=1",     32, 4, 128, 128,  64, 1, false, false, false, 1, 0.0f,  0.0f, false, false, false, 1);
     run_parity_case(vtcm_base, vtcm_budget, n_hvx, "32/4 D128 F16 S=128 M=1",    32, 4, 128, 128, 128, 1, false, false, false, 1, 0.0f,  0.0f, false, false, false, 1);
     run_parity_case(vtcm_base, vtcm_budget, n_hvx, "16/2 D128 F16 S=128 M=1",    16, 2, 128, 128, 128, 1, false, false, false, 1, 0.0f,  0.0f, false, false, false, 1);
+
+    // M * G > 8 forces the row path. All queries use block 0 with different masks.
+    const uint32_t saved_rng = g_rng;
+    run_parity_case(vtcm_base, vtcm_budget, n_hvx, "mask same slot new row",    8, 2, 64, 64, 4, 4, false, false, false, 1, 0.0f, 0.0f, false, false, false, 1);
+    g_rng = saved_rng;
 
     // Core GQA shapes: Split-K eliminates 2x-4x KV bandwidth amplification (amp == 1.00x)
     // Note: nkv=2 uses S=512 (W=16 >= 2*n_hvx on all arches v73/v75/v79/v81); nkv=4 uses S=256 (W=16).
@@ -453,6 +474,16 @@ int main(void) {
     run_parity_case(vtcm_base, vtcm_budget, n_hvx, "16/2 sinks+qsa S=512 M=1",   16, 2, 128, 128, 512, 1, false, false, false, 1, 0.0f,  0.0f, true,  true,  true,  2);
     run_parity_case(vtcm_base, vtcm_budget, n_hvx, "32/4 sparse   S=512 M=1",    32, 4, 128, 128, 512, 1, false, false, false, 2, 0.0f,  0.0f, false, false, false, 1);
     run_parity_case(vtcm_base, vtcm_budget, n_hvx, "16/2 allmask  S=512 M=1",    16, 2, 128, 128, 512, 1, false, false, false, 3, 0.0f,  0.0f, true,  true,  false, 1);
+
+    // Consecutive active blocks with equal physical indices modulo 128.
+    // Correct output at d=0 is 1/2, 1/3, 1/16 and 1/17 respectively.
+    run_parity_case(vtcm_base, vtcm_budget, n_hvx, "mask collision initial",  4, 1, 64, 64, 8256, 1, false, false, false, 4, 0, 0, false, false, false, 1);
+    run_parity_case(vtcm_base, vtcm_budget, n_hvx, "mask collision piped",    4, 1, 64, 64, 8320, 1, false, false, false, 5, 0, 0, false, false, false, 1);
+    run_parity_case(vtcm_base, vtcm_budget, n_hvx, "mask collision split-k",  4, 1, 64, 64, 9152, 1, false, false, false, 4, 0, 0, false, false, false, 2);
+
+    // 17 active blocks give worker 0 at least three steps on every arch.
+    // The third prefetch can otherwise overwrite step 1 while processing step 0.
+    run_parity_case(vtcm_base, vtcm_budget, n_hvx, "mask split-k piped",      2, 1, 64, 64, 9216, 1, false, false, false, 5, 0, 0, false, false, false, 2);
 
     if (g_failures == 0) {
         printf("\ntest-fa-hvx-splitk-sim (v%d): ALL PASS!\n", __HVX_ARCH__);

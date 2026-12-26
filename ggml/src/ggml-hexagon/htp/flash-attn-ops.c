@@ -1942,10 +1942,19 @@ static __attribute__((noinline)) void fa_hvx_dot_4q_rx64_d128(
 
         const HVX_VectorPair p0123 = Q6_W_vshuff_VVR(a23, a01, 8);
 
+#if __HVX_ARCH__ == 79
+        // Only v79 spills a Q vector on each key with the forward head order
+        // in Hexagon Clang 21.0.04. Keep the existing schedule elsewhere.
+        m3 = Q6_Wqf32_vmpy_VhfVhf(k1, q3_1);
+        m2 = Q6_Wqf32_vmpy_VhfVhf(k1, q2_1);
+        m1 = Q6_Wqf32_vmpy_VhfVhf(k1, q1_1);
+        m0 = Q6_Wqf32_vmpy_VhfVhf(k1, q0_1);
+#else
         m0 = Q6_Wqf32_vmpy_VhfVhf(k1, q0_1);
         m1 = Q6_Wqf32_vmpy_VhfVhf(k1, q1_1);
         m2 = Q6_Wqf32_vmpy_VhfVhf(k1, q2_1);
         m3 = Q6_Wqf32_vmpy_VhfVhf(k1, q3_1);
+#endif
         scr[j - 1u] = HVX_OP_ADD_F32(Q6_V_lo_W(p0123), Q6_V_hi_W(p0123));
 
         r0_lo = Q6_Vqf32_vadd_Vqf32Vqf32(r0_lo, Q6_V_lo_W(m0));
@@ -2832,7 +2841,8 @@ static void flash_attn_ext_f16_kvgroup_thread(const htp_thread_t * th, unsigned 
             if (mask) {
                 const dma_addr_t m_src = mask->data + (dma_addr_t) ic_start * sizeof(__fp16);
                 if (M == 1u) {
-                    dma_cache_dm_push(dma_q, m_cache, ib, m_src, current_block_size * 2u, current_block_size * 2u, current_block_size * 2u, 1);
+                    // Index by active order. Sparse physical blocks can alias one cache line while both are in flight.
+                    dma_cache_dm_push(dma_q, m_cache, b_begin + step, m_src, current_block_size * 2u, current_block_size * 2u, current_block_size * 2u, 1);
                 } else {
                     uint8_t * m_dst = spad_m + (size_t) (step & 1u) * M * factx->size_m_block;
                     dma_queue_push(dma_q, dma_make_data(m_dst, m_src), factx->size_m_block, mask->nb[1], current_block_size * sizeof(__fp16), M);
@@ -2890,7 +2900,7 @@ static void flash_attn_ext_f16_kvgroup_thread(const htp_thread_t * th, unsigned 
                 if (mask) {
                     const dma_addr_t m_src = mask->data + (dma_addr_t) next_ic_start * sizeof(__fp16);
                     if (M == 1u) {
-                        dma_cache_dm_push(dma_q, m_cache, next_ib, m_src, next_block_size * 2u, next_block_size * 2u, next_block_size * 2u, 1);
+                        dma_cache_dm_push(dma_q, m_cache, b_begin + step + 2u, m_src, next_block_size * 2u, next_block_size * 2u, next_block_size * 2u, 1);
                     } else {
                         dma_queue_push(dma_q, dma_make_data(m_base_blk, m_src), factx->size_m_block, mask->nb[1], next_block_size * sizeof(__fp16), M);
                     }
@@ -3190,7 +3200,8 @@ static void flash_attn_ext_f16_thread(const htp_thread_t * th, unsigned int nth,
             // Mask
             if (mask) {
                 const dma_addr_t m_src = mp_base + (dma_addr_t) ic_start * sizeof(__fp16);
-                dma_cache_dm_push(dma_q, m_cache, ib, m_src, current_block_size * 2, current_block_size * 2, current_block_size * 2, 1);
+                // Index by active order. Sparse physical blocks can alias one cache line while both are in flight.
+                dma_cache_dm_push(dma_q, m_cache, step, m_src, current_block_size * 2, current_block_size * 2, current_block_size * 2, 1);
             }
 
             // V
@@ -3253,7 +3264,7 @@ static void flash_attn_ext_f16_thread(const htp_thread_t * th, unsigned int nth,
 
                 if (mask) {
                     const dma_addr_t m_src = mp_base + (dma_addr_t) next_ic_start * sizeof(__fp16);
-                    dma_cache_dm_push(dma_q, m_cache, next_ib, m_src, next_block_size * 2, next_block_size * 2, next_block_size * 2, 1);
+                    dma_cache_dm_push(dma_q, m_cache, step + 2u, m_src, next_block_size * 2, next_block_size * 2, next_block_size * 2, 1);
                 }
             }
 

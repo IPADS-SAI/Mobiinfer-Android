@@ -93,7 +93,7 @@ void work_queue_run(work_queue_t q, work_queue_func_t fn, void * d, unsigned int
 void hmx_queue_push(hmx_queue_t q, hmx_queue_desc_t d);
 void hmx_queue_pop(hmx_queue_t q);
 typedef struct { uint8_t * base; size_t slot; uint32_t sz; uint32_t idx; } dma_cache_fa;
-typedef struct { uint8_t * base; size_t slot; uint32_t sz; uint32_t tags[128]; } dma_cache_dm;
+typedef struct { uint8_t * base; size_t slot; uint32_t sz; dma_addr_t tags[128]; } dma_cache_dm;
 static inline void dma_cache_fa_init(dma_cache_fa * c, uint8_t * b, size_t s, uint32_t n) { c->base = b; c->slot = s; c->sz = n; c->idx = 0; }
 static inline void dma_cache_fa_push(dma_queue * q, dma_cache_fa * c, dma_addr_t src, size_t ds, size_t ss, size_t w, size_t h) {
     uint8_t * dst = c->base + (c->idx % c->sz) * c->slot;
@@ -102,13 +102,14 @@ static inline void dma_cache_fa_push(dma_queue * q, dma_cache_fa * c, dma_addr_t
 }
 static inline void dma_cache_dm_init(dma_cache_dm * c, uint8_t * b, size_t s, uint32_t n) {
     c->base = b; c->slot = s; c->sz = n;
-    for (uint32_t i = 0; i < 128u; ++i) c->tags[i] = 0xFFFFFFFFu;
+    for (uint32_t i = 0; i < 128u; ++i) c->tags[i] = 0;
 }
 static inline void dma_cache_dm_push(dma_queue * q, dma_cache_dm * c, uint32_t k, dma_addr_t src, size_t ds, size_t ss, size_t w, size_t h) {
     const uint32_t slot = k % c->sz;
     uint8_t * dst = c->base + (size_t) slot * c->slot;
-    if (c->tags[slot] != k) {
-        c->tags[slot] = k;
+    // Match dma-queue.h: a slot is a hit only for the same source address.
+    if (c->tags[slot] != src) {
+        c->tags[slot] = src;
         dma_queue_push(q, dma_make_data(dst, src), ds, ss, w, h);
     } else {
         q->r[q->t & 255u] = dma_make_data(dst, src);
@@ -151,7 +152,11 @@ for ARCH in $ARCHS; do
         -o "$BIN"
 
     echo ">>> [$ARCH] Running Split-K HVX FA simulator parity suite <<<"
-    "$HBIN/hexagon-sim" -m"$ARCH" "$BIN"
+    "$HBIN/hexagon-sim" -m"$ARCH" "$BIN" 2>&1 | tee "$BIN.log"
+    if ! grep -Fq "test-fa-hvx-splitk-sim ($ARCH): ALL PASS!" "$BIN.log" || grep -Fq "FAIL [" "$BIN.log"; then
+        echo "ERROR: [$ARCH] failed or incomplete HVX FA suite" >&2
+        exit 1
+    fi
 
     echo ">>> [$ARCH] Auditing HVX vector spills & XQF32 hazards <<<"
     "$HBIN/hexagon-llvm-objdump" -d "$BIN" | python3 -c "
