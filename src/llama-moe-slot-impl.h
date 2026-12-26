@@ -2039,9 +2039,20 @@ struct llama_moe_slot_runtime::impl {
     int  effective_pf_delta_bank(size_t il) const;
     void maybe_activate_pf_delta_single_bank();
     void record_step_error(int layer, const std::string & msg);
+    void record_step_error_cstr(int layer, const char * msg) noexcept;
     void clear_step_error();
     bool has_step_error() const;
     std::string step_error_message();
+    bool layer_supports_negative_slot_id(int layer, bool partial_scatter) const noexcept;
+    void fill_i32_ids_noexcept(ggml_tensor * tensor, int32_t value) const noexcept;
+    void write_error_slot_ids(int layer, ggml_tensor * tensor, bool partial_scatter) const noexcept;
+    void rollback_deferred_layer_locked(int layer) noexcept;
+    void rollback_deferred_layer(int layer) noexcept;
+    void rollback_unmanaged_pending_locked(
+            int layer, layer_state & state,
+            const std::vector<pending_install> & pending,
+            bool window_mode) noexcept;
+    void discard_layer_transient_state(int layer) noexcept;
     void prealloc_pf_delta_pool_async();
     void join_pf_delta_prealloc(bool cancel);
     bool resolve_pf_delta_slot_locked(
@@ -2340,8 +2351,11 @@ struct llama_moe_slot_runtime::impl {
     struct safe_slot_ids_guard {
         impl * owner = nullptr;
         ggml_tensor * dst = nullptr;
+        int layer = -1;
+        bool partial_scatter = false;
         bool committed = false;
-        safe_slot_ids_guard(impl * o, ggml_tensor * d) : owner(o), dst(d) {}
+        safe_slot_ids_guard(impl * o, ggml_tensor * d, int l = -1, bool ps = false)
+            : owner(o), dst(d), layer(l), partial_scatter(ps) {}
         ~safe_slot_ids_guard();
         void commit(const std::vector<int32_t> & ids);
     };

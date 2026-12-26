@@ -32,7 +32,7 @@
 | 窗口、池、分块与计数器 | 区分 `llama_moe_window_bytes`、`llama_moe_pool_bytes`、`llama_moe_pressure_full_bytes` 和已映射字节。保留两种 mapped bytes 查询名。`llama_moe_chunk_resident_chunks` 不支持时可返回 −1。比较 `llama_moe_total_unique` 和 `llama_moe_total_miss` 的同区间增量 |
 | `llama_set_n_expert_used`、`llama_n_expert_used` | 每个 token 选择的专家数为 0 时使用模型元数据。检查负值归零、上限裁剪和运行中变更 |
 
-[实验头](../src/llama-ext.h)与安装头分开核验。同名函数已在公开头声明时按公开接口处理。改动多模态库时检查 [mtmd](../tools/mtmd/mtmd.h) 和 [Omni](../tools/omni/omni.h) 的实际安装及链接。Hexagon 后端还支持[按名字查找扩展](../ggml/src/ggml-hexagon/ggml-hexagon.cpp)（主处理器和 DSP 间要验证协议版本、消息大小、未知版本拒绝及错误回传）。Vulkan 后端同样通过[按名字查找扩展](../ggml/src/ggml-vulkan/ggml-vulkan.cpp)导出 `ggml_backend_synchronize_checked`，并将驱动异常、同步失败与预分配超限收敛在 C-ABI 边界内转为 `GGML_STATUS_FAILED`（`VK_ERROR_DEVICE_LOST` 后粘滞快败，避免继续等待阻塞或触发进程中止）。
+[实验头](../src/llama-ext.h)与安装头分开核验。同名函数已在公开头声明时按公开接口处理。改动多模态库时检查 [mtmd](../tools/mtmd/mtmd.h) 和 [Omni](../tools/omni/omni.h) 的实际安装及链接。Hexagon 后端还支持[按名字查找扩展](../ggml/src/ggml-hexagon/ggml-hexagon.cpp)（包括 `ggml_backend_synchronize_checked` 与对称的多副本事件同步扩展 `ggml_backend_event_synchronize_checked`）。主处理器和 DSP 间要验证协议版本、消息大小、64 位防溢出边界、未知版本拒绝及错误回传（DSP 异常/映射/VTCM 失败经 `htp_opbatch_rsp` 显式回传错误码，不直接 `abort()`；MoE 纯 C custom-op 回调在返回纯 C 调度前捕获 C++ 异常、锁存 step error、安全屏蔽槽位并回滚未提交槽位映射）。 Vulkan 后端同样通过[按名字查找扩展](../ggml/src/ggml-vulkan/ggml-vulkan.cpp)导出 `ggml_backend_synchronize_checked`，并将驱动异常、同步失败与预分配超限收敛在 C-ABI 边界内转为 `GGML_STATUS_FAILED`（`VK_ERROR_DEVICE_LOST` 后粘滞快败，避免继续等待阻塞或触发进程中止）。
 
 ### 产品入口
 
@@ -40,6 +40,7 @@
 - **独立服务**。[Omni](../tools/server/server-omni.cpp) 覆盖 `GET /health`、`POST /v1/stream/` 下的 `omni_init`、`prefill`、`decode`、`update_session_config`、`POST /sessions/:session_id/close` 和 `/backend` WebSocket。[TTS](../tools/server/server-voxcpm2.cpp) 覆盖 `GET /health`、`GET /v1/audio/speech/models`、`POST /v1/voxcpm2/init`、`POST /v1/audio/speech` 及其 `/stream` 后缀。检查字段类型、默认值、内容类型、事件顺序、结束标记、断连和错误码。服务能力按各自可执行文件声明。
 - **Android**。[聊天引擎](../Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/LlamaEngine.kt)、图像和语音引擎通过应用内部 JNI 调用原生层。允许同步调整两端，保留用户可见的加载、流式生成、取消、失败恢复、卸载和模型切换语义。检查进入后台时的聊天取消和分屏时的资源策略。脚本模拟无法覆盖这些生命周期事件。
   - **逐请求 Prefill 与 KV 复用诊断（向后兼容增量契约）**：参见[Prefill 与 KV 复用诊断参考](prefill-kv-reuse-diagnostics.md)。保持 UI `Prefill tok/s` 口径（`eval_tokens × 1000 / prefill_ms`）与原有 `[kv-snapshot] HIT restored ...` / `SAVED ...` / `configured:` 日志前缀不变；嵌入式 `/v1/chat/completions` 仅在显式 opt-in（`mobi_progress` / `return_progress` / `stream_options.include_usage`）时在最终响应附加 `mobi_diagnostics`（及恢复耗时 `> 0` 时的 `timings.prompt_restore_ms`）；Android 内部新增只读 JNI `nativeReadLastRequestDiagnostics()`（覆盖 Legacy MoE JNI 与 Dense Direct-JNI）与 `[request]` / `[kv-snapshot]` 结构化运行日志。
+  - **崩溃报告防伪来源头（脱敏契约）**：[CrashReportStore](../Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/CrashReportStore.kt) 报告头与待上传持久化记录附带严格脱敏的 `Build Commit`（12 位小写十六进制或 `unknown`）与 `APK Signing Cert (SHA-256)`（16 位无冒号小写十六进制短摘要；配置 `-PofficialSigningCertSha256` 时标注 `official`/`unofficial`，不携带任何隐私或本地路径字段）。
 
 ## 2. 配置和能力如何披露
 

@@ -101,9 +101,32 @@ int main(void) {
         check(!htp_opbatch_rsp_magic_ok(HTP_OPBATCH_ABI_MAGIC ^ (UINT32_C(1) << bit)),
               "mismatched response magic");
     }
+
+    // Overflow-safe opbatch descriptor block size checks (DION-38 / ARCH-04).
+    {
+        uint64_t req = 0;
+        check(htp_opbatch_mem_size_ok(0, 0, 0, 0, 4, 0, &req) == 1 && req == 0,
+              "empty opbatch accepted");
+        // Exact required size: 2*32 + 3*56 + 4*(232+48) + 4*10*8 = 64+168+1120+320 = 1672
+        check(htp_opbatch_mem_size_ok(1672, 2, 3, 4, 4, 10, &req) == 1 && req == 1672,
+              "exact opbatch block size accepted");
+        check(htp_opbatch_mem_size_ok(1671, 2, 3, 4, 4, 10, &req) == 0 && req == 1672,
+              "1-byte short opbatch block rejected");
+        // Classic 32-bit wrap-around: 32 * 0x08000001 == 32 (mod 2^32), actual = 4 GiB + 32.
+        check(htp_opbatch_mem_size_ok(64, 0x08000001u, 0, 0, 1, 0, &req) == 0 &&
+              req == (uint64_t) sizeof(struct htp_buf_desc) * 0x08000001ULL,
+              "32-bit n_bufs multiplication wrap rejected");
+        // Trace multiplication overflow: 8 * 0x20000001 * 8 wraps 32-bit to 64 bytes.
+        check(htp_opbatch_mem_size_ok(128, 0, 0, 0, 8, 0x20000001u, &req) == 0 &&
+              req == 8ULL * 0x20000001ULL * 8ULL,
+              "32-bit trace size wrap rejected");
+        // Sum wrap-around across all regions.
+        check(htp_opbatch_mem_size_ok(UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, 4, UINT32_MAX, &req) == 0,
+              "all-max counts rejected");
+    }
     if (failures) {
         return 1;
     }
-    puts("wire ABI v8: layouts, enum values and 1066 response checks passed");
+    puts("wire ABI v8: layouts, enum values, response guards, and opbatch overflow checks passed");
     return 0;
 }

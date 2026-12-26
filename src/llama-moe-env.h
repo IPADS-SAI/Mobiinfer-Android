@@ -79,6 +79,7 @@ bool    live_test_fail_bind();
 bool    live_test_fail_chunk_map();
 bool    live_test_fail_k8_map();
 bool    live_test_fail_pool_unmap();
+bool    live_test_fail_defer_alloc();
 bool    live_test_force_chunk_shortage();
 bool    live_test_no_tick_grow();
 int     live_test_unmap_passes();

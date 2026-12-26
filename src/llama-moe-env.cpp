@@ -268,6 +268,10 @@ bool live_test_fail_pool_unmap() {
     return flag("LLAMA_MOE_TEST_FAIL_POOL_UNMAP", false);
 }
 
+bool live_test_fail_defer_alloc() {
+    return flag("LLAMA_MOE_TEST_FAIL_DEFER_ALLOC", false);
+}
+
 bool live_test_force_chunk_shortage() {
     return flag("LLAMA_MOE_TEST_FORCE_CHUNK_SHORTAGE", false);
 }

@@ -20,7 +20,9 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <deque>
 #include <thread>
+#include <utility>
 
 namespace {
 
@@ -534,6 +536,388 @@ void test_e2e_pipelined_unread_drain_sequence() {
           (unsigned long long) rsp);
 }
 
+// Simulated HTP session state for exercising ggml_hexagon_run_event_sync_wait()
+// directly on the host without SDK/FastRPC stubs.
+struct sim_event_session {
+    bool     dsp_fatal        = false;
+    bool     has_error        = false;
+    uint32_t last_error       = GGML_HEXAGON_HTP_STATUS_OK;
+    uint64_t req_seq          = 0;
+    uint64_t rsp_seq          = 0;
+    bool     has_buffered_ops = false;
+    uint64_t recovery_gen     = 0;
+    uint32_t fence_val        = 0;
+    uint32_t fence_status     = 0;
+    int      flush_calls      = 0;
+    int      timeout_calls    = 0;
+    int      fence_err_calls  = 0;
+    int      sleep_calls      = 0;
+    int      yield_calls      = 0;
+    uint64_t max_cap_seen     = 0;
+    uint64_t fake_now_ms      = 0;
+    uint64_t clock_step_ms    = 25;
+
+    struct queued_rsp {
+        uint64_t seq;
+        uint32_t status;    // HTP_STATUS_*
+        int      read_err;  // 0 = packet delivered, else FastRPC read err
+        uint32_t write_fence_seq;    // optional: simulate DSP writing fence when executed
+        uint32_t write_fence_status;
+    };
+    std::deque<queued_rsp> responses;
+
+    ggml_hexagon_event_sync_result run_sync(
+            bool use_batch_seq,
+            uint64_t target_batch_seq,
+            uint32_t fence_seq,
+            uint64_t event_recovery_gen,
+            const ggml_hexagon_wait_policy & policy,
+            bool want_spin = true,
+            uint64_t bump_recovery_gen_on_poll = 0) {
+        uint64_t poll_idx = 0;
+        return ggml_hexagon_run_event_sync_wait(
+            use_batch_seq,
+            target_batch_seq,
+            fence_seq,
+            policy,
+            [this]() { return dsp_fatal; },
+            [this]() { return has_error || dsp_fatal; },
+            [this, event_recovery_gen]() { return recovery_gen != event_recovery_gen; },
+            [this]() { return req_seq; },
+            [this]() { return rsp_seq; },
+            [this](uint32_t & seq_out, uint32_t & status_out) {
+                seq_out    = fence_val;
+                status_out = fence_status;
+            },
+            [want_spin]() { return want_spin; },
+            [this](uint64_t target) {
+                ++flush_calls;
+                if (req_seq < target && has_buffered_ops) {
+                    ++req_seq;
+                    has_buffered_ops = false;
+                }
+            },
+            [this, &poll_idx, bump_recovery_gen_on_poll](uint64_t cap, bool blocking) -> int {
+                if (cap > max_cap_seen) {
+                    max_cap_seen = cap;
+                }
+                ++poll_idx;
+                if (bump_recovery_gen_on_poll > 0 && poll_idx == bump_recovery_gen_on_poll) {
+                    ++recovery_gen;
+                    return static_cast<int>(GGML_HEXAGON_AEE_EWOULDBLOCK);
+                }
+                if (rsp_seq >= cap) {
+                    return static_cast<int>(GGML_HEXAGON_AEE_EWOULDBLOCK);
+                }
+                if (responses.empty()) {
+                    return static_cast<int>(blocking ? GGML_HEXAGON_AEE_EEXPIRED_DSP
+                                                     : GGML_HEXAGON_AEE_EWOULDBLOCK);
+                }
+                const auto pkt = responses.front();
+                responses.pop_front();
+                if (pkt.read_err != 0) {
+                    if (!ggml_hexagon_is_retryable_read_err(pkt.read_err)) {
+                        dsp_fatal = true;
+                        has_error = true;
+                    }
+                    return pkt.read_err;
+                }
+                if (pkt.write_fence_seq != 0) {
+                    fence_status = pkt.write_fence_status;
+                    fence_val    = pkt.write_fence_seq;
+                }
+                if (pkt.status > GGML_HEXAGON_HTP_STATUS_OK) {
+                    has_error  = true;
+                    last_error = pkt.status;
+                }
+                rsp_seq = pkt.seq;
+                return 0;
+            },
+            [this](uint32_t status) {
+                ++fence_err_calls;
+                has_error  = true;
+                last_error = status;
+            },
+            [this]() {
+                ++timeout_calls;
+                dsp_fatal  = true;
+                has_error  = true;
+                last_error = 4u; // HTP_STATUS_INTERNAL_ERR
+            },
+            [this](bool use_blocking_sleep) {
+                if (use_blocking_sleep) {
+                    ++sleep_calls;
+                } else {
+                    ++yield_calls;
+                }
+            },
+            [this]() -> uint64_t {
+                const uint64_t cur = fake_now_ms;
+                fake_now_ms += clock_step_ms;
+                return cur;
+            });
+    }
+};
+
+void test_dual_session_event_sync_unchanged_fence_with_error_response() {
+    // Reproduces the dual-HTP bug reported in PR #581 review:
+    //   - Two HTP sessions -> event_record(HTP0) uses an actual fence (use_batch_seq=false)
+    //     and tracks the signal's batch (batch 2, buffered behind in-flight batch 1).
+    //   - Same host thread calls event_synchronize() with no further work.
+    //   - DSP finishes batch 1 OK, then rejects batch 2 BEFORE HTP_OP_FENCE executes:
+    //     fence remains completely unchanged (0 < 0x1001), while an error response
+    //     (HTP_STATUS_VTCM_TOO_SMALL = 5) is queued on dspqueue.
+    //   - Wait loop MUST flush batch 2, advance response handling up to batch 2,
+    //     and return RECOVERABLE_ERROR immediately (NOT a fatal 30 s timeout).
+    ggml_hexagon_wait_policy policy{};
+    policy.spin_escalate_ms  = 50;
+    policy.wait_timeout_ms   = 30000;
+    policy.spin_check_stride = 2;
+
+    sim_event_session s{};
+    s.req_seq          = 1;    // batch 1 already in flight
+    s.rsp_seq          = 0;
+    s.has_buffered_ops = true; // batch 2 holds HTP_OP_FENCE signal
+    s.fence_val        = 0;    // fence stays unchanged!
+    s.fence_status     = 0;
+    // Batch 1 succeeds; batch 2 fails pre-fence without writing fence_val.
+    s.responses.push_back({ 1, GGML_HEXAGON_HTP_STATUS_OK, 0, 0, 0 });
+    s.responses.push_back({ 2, 5u /* HTP_STATUS_VTCM_TOO_SMALL */, 0, 0, 0 });
+    // Batch 3 response must NEVER be touched (we only advance up to signal batch 2).
+    s.responses.push_back({ 3, GGML_HEXAGON_HTP_STATUS_OK, 0, 0, 0 });
+
+    const auto res = s.run_sync(
+        /*use_batch_seq=*/false,
+        /*target_batch_seq=*/2,
+        /*fence_seq=*/0x1001u,
+        /*event_recovery_gen=*/0,
+        policy);
+
+    CHECK(res.status == ggml_hexagon_event_sync_status::RECOVERABLE_ERROR,
+          "dual-session unchanged fence + error rsp must return RECOVERABLE_ERROR (got %d)",
+          (int) res.status);
+    CHECK(!s.dsp_fatal && !res.timed_out && s.timeout_calls == 0,
+          "recoverable pre-fence DSP rejection must NOT escalate to fatal 30 s timeout");
+    CHECK(s.has_error && s.last_error == 5u,
+          "surfaced exact recoverable HTP_STATUS_VTCM_TOO_SMALL (got %u)", (unsigned) s.last_error);
+    CHECK(s.flush_calls == 1 && s.req_seq == 2,
+          "flushed signal batch 2 before waiting");
+    CHECK(s.rsp_seq == 2 && res.responses_read == 2 && s.responses.size() == 1,
+          "advanced responses exactly up to signal batch 2 without reading past it");
+    CHECK(s.fence_val == 0 && s.fence_status == 0,
+          "confirmed fence remained genuinely unchanged (not post-execution override)");
+
+    // Anti-regression proof: with untracked signal batch (target_batch_seq == 0,
+    // reproducing the pre-fix fence-only poll), the exact same queued error response
+    // stays unread until wait_timeout_ms escalates it into a fatal timeout.
+    {
+        ggml_hexagon_wait_policy short_policy = policy;
+        short_policy.wait_timeout_ms          = 300;
+        sim_event_session untracked{};
+        untracked.req_seq          = 2;
+        untracked.rsp_seq          = 0;
+        untracked.fence_val        = 0;
+        untracked.fence_status     = 0;
+        untracked.clock_step_ms    = 50;
+        untracked.responses.push_back({ 1, GGML_HEXAGON_HTP_STATUS_OK, 0, 0, 0 });
+        untracked.responses.push_back({ 2, 5u /* HTP_STATUS_VTCM_TOO_SMALL */, 0, 0, 0 });
+
+        const auto bad = untracked.run_sync(
+            /*use_batch_seq=*/false,
+            /*target_batch_seq=*/0,
+            /*fence_seq=*/0x1001u,
+            /*event_recovery_gen=*/0,
+            short_policy);
+        CHECK(bad.status == ggml_hexagon_event_sync_status::FATAL_ERROR &&
+                  bad.timed_out && untracked.dsp_fatal && bad.responses_read == 0,
+              "untracked fence wait proves pre-fix failure mode (error stays unread until fatal timeout)");
+    }
+}
+
+void test_dual_session_event_sync_real_missing_response_timeout() {
+    // Real missing-response hang in dual-session fence mode:
+    //   - Fence stays unchanged (0 < 0x2001) AND dspqueue never produces any response.
+    //   - Must escalate from noblock spin to blocking read and terminate with
+    //     FATAL_ERROR + timed_out == true after wait_timeout_ms.
+    ggml_hexagon_wait_policy policy{};
+    policy.spin_escalate_ms  = 50;
+    policy.wait_timeout_ms   = 300;
+    policy.spin_check_stride = 2;
+
+    sim_event_session s{};
+    s.req_seq          = 0;
+    s.rsp_seq          = 0;
+    s.has_buffered_ops = true; // batch 1 contains HTP_OP_FENCE signal
+    s.clock_step_ms    = 50;
+
+    const auto res = s.run_sync(
+        /*use_batch_seq=*/false,
+        /*target_batch_seq=*/1,
+        /*fence_seq=*/0x2001u,
+        /*event_recovery_gen=*/0,
+        policy);
+
+    CHECK(res.status == ggml_hexagon_event_sync_status::FATAL_ERROR,
+          "real missing-response hang must terminate with FATAL_ERROR");
+    CHECK(res.timed_out && s.timeout_calls == 1 && s.dsp_fatal,
+          "missing-response timeout marks session fatal once");
+    CHECK(res.noblock_polls > 0 && res.blocking_polls >= 1,
+          "missing-response wait escalated from noblock (%llu) to blocking (%llu)",
+          (unsigned long long) res.noblock_polls, (unsigned long long) res.blocking_polls);
+    CHECK(res.responses_read == 0 && s.fence_val == 0,
+          "no phantom responses or fence writes on silent hang");
+}
+
+void test_single_session_event_sync_control() {
+    // Single-session control (use_batch_seq == true, opt_ndev == 1 && mdev.count == 1):
+    //   1. Healthy batch completion -> OK, zero fence polls, never reads past target_batch_seq.
+    //   2. Recoverable DSP error response -> RECOVERABLE_ERROR, not fatal, no timeout.
+    //   3. Real missing-response hang -> FATAL_ERROR + timed_out.
+    ggml_hexagon_wait_policy policy{};
+    policy.spin_escalate_ms  = 50;
+    policy.wait_timeout_ms   = 300;
+    policy.spin_check_stride = 2;
+
+    // Control 1: Healthy completion (req_seq already ahead at 2; event targets batch 1).
+    {
+        sim_event_session s{};
+        s.req_seq = 2;
+        s.rsp_seq = 0;
+        s.responses.push_back({ 1, GGML_HEXAGON_HTP_STATUS_OK, 0, 0, 0 });
+        s.responses.push_back({ 2, GGML_HEXAGON_HTP_STATUS_OK, 0, 0, 0 });
+
+        const auto res = s.run_sync(
+            /*use_batch_seq=*/true,
+            /*target_batch_seq=*/1,
+            /*fence_seq=*/0,
+            /*event_recovery_gen=*/0,
+            policy);
+        CHECK(res.status == ggml_hexagon_event_sync_status::OK,
+              "single-session healthy control -> OK");
+        CHECK(res.fence_polls == 0 && res.responses_read == 1 && s.rsp_seq == 1 && s.responses.size() == 1,
+              "single-session control polled 0 fences and stopped at target batch 1");
+    }
+
+    // Control 2: Recoverable DSP error response.
+    {
+        sim_event_session s{};
+        s.req_seq          = 0;
+        s.rsp_seq          = 0;
+        s.has_buffered_ops = true;
+        s.responses.push_back({ 1, 3u /* HTP_STATUS_INVAL_PARAMS */, 0, 0, 0 });
+
+        const auto res = s.run_sync(
+            /*use_batch_seq=*/true,
+            /*target_batch_seq=*/1,
+            /*fence_seq=*/0,
+            /*event_recovery_gen=*/0,
+            policy);
+        CHECK(res.status == ggml_hexagon_event_sync_status::RECOVERABLE_ERROR,
+              "single-session error control -> RECOVERABLE_ERROR");
+        CHECK(!s.dsp_fatal && !res.timed_out && s.last_error == 3u && res.fence_polls == 0,
+              "single-session error control stayed non-fatal without touching fence");
+    }
+
+    // Control 3: Real missing-response timeout.
+    {
+        sim_event_session s{};
+        s.req_seq          = 0;
+        s.rsp_seq          = 0;
+        s.has_buffered_ops = true;
+        s.clock_step_ms    = 50;
+
+        const auto res = s.run_sync(
+            /*use_batch_seq=*/true,
+            /*target_batch_seq=*/1,
+            /*fence_seq=*/0,
+            /*event_recovery_gen=*/0,
+            policy);
+        CHECK(res.status == ggml_hexagon_event_sync_status::FATAL_ERROR,
+              "single-session timeout control -> FATAL_ERROR");
+        CHECK(res.timed_out && s.timeout_calls == 1 && s.dsp_fatal && res.fence_polls == 0,
+              "single-session timeout control marked fatal with 0 fence polls");
+    }
+}
+
+void test_dual_session_event_sync_edge_cases() {
+    ggml_hexagon_wait_policy policy{};
+    policy.spin_escalate_ms  = 50;
+    policy.wait_timeout_ms   = 300;
+    policy.spin_check_stride = 2;
+
+    // Edge 1: Earlier batch 1 failed with queued error response BEFORE batch 2 wrote
+    // a healthy fence -> ready-response drain catches batch 1's error immediately.
+    {
+        sim_event_session s{};
+        s.req_seq      = 2;
+        s.rsp_seq      = 0;
+        s.fence_val    = 0x3001u;
+        s.fence_status = GGML_HEXAGON_HTP_STATUS_OK;
+        s.responses.push_back({ 1, 5u /* HTP_STATUS_VTCM_TOO_SMALL */, 0, 0, 0 });
+        s.responses.push_back({ 2, GGML_HEXAGON_HTP_STATUS_OK, 0, 0, 0 });
+
+        const auto res = s.run_sync(false, 2, 0x3001u, 0, policy);
+        CHECK(res.status == ggml_hexagon_event_sync_status::RECOVERABLE_ERROR,
+              "earlier queued batch error must not be masked by healthy later fence");
+        CHECK(!s.dsp_fatal && s.last_error == 5u && s.rsp_seq == 1,
+              "drained batch 1 error response and stopped before reading batch 2");
+    }
+
+    // Edge 2: Healthy dual-session fence updates before response packet arrives -> OK immediately.
+    {
+        sim_event_session s{};
+        s.req_seq      = 2;
+        s.rsp_seq      = 0;
+        s.fence_val    = 0x3002u;
+        s.fence_status = GGML_HEXAGON_HTP_STATUS_OK;
+        // No response queued yet (EWOULDBLOCK on non-blocking peek).
+        const auto res = s.run_sync(false, 1, 0x3002u, 0, policy);
+        CHECK(res.status == ggml_hexagon_event_sync_status::OK,
+              "healthy dual-session fence fast-path returns OK without blocking");
+        CHECK(res.blocking_polls == 0 && s.max_cap_seen == 1,
+              "healthy fence fast-path did 0 blocking polls and capped peek at target batch 1");
+    }
+
+    // Edge 3: Fence itself carries DSP error status -> RECOVERABLE_ERROR.
+    {
+        sim_event_session s{};
+        s.req_seq      = 1;
+        s.rsp_seq      = 0;
+        s.fence_val    = 0x3003u;
+        s.fence_status = 4u /* HTP_STATUS_INTERNAL_ERR */;
+        const auto res = s.run_sync(false, 1, 0x3003u, 0, policy);
+        CHECK(res.status == ggml_hexagon_event_sync_status::RECOVERABLE_ERROR,
+              "fence error status -> RECOVERABLE_ERROR");
+        CHECK(!s.dsp_fatal && s.fence_err_calls == 1 && res.fence_status == 4u && s.last_error == 4u,
+              "fence error status latched via on_fence_error_fn");
+    }
+
+    // Edge 4: Stale recovery_gen changed mid-wait -> RECOVERY_GEN_CHANGED.
+    {
+        sim_event_session s{};
+        s.req_seq = 1;
+        s.rsp_seq = 0;
+        const auto res = s.run_sync(false, 1, 0x3004u, 0, policy, true, /*bump_recovery_gen_on_poll=*/1);
+        CHECK(res.status == ggml_hexagon_event_sync_status::RECOVERY_GEN_CHANGED,
+              "stale event recovery_gen change -> RECOVERY_GEN_CHANGED");
+        CHECK(!s.dsp_fatal && !res.timed_out,
+              "recovery_gen change exits cleanly without fatal or timeout");
+    }
+
+    // Edge 5: Fatal FastRPC read error (0x8000040d) surfaces immediately without 30 s wait.
+    {
+        sim_event_session s{};
+        s.req_seq = 1;
+        s.rsp_seq = 0;
+        s.responses.push_back({ 1, 0, static_cast<int>(GGML_HEXAGON_AEE_EBADSTATE), 0, 0 });
+        const auto res = s.run_sync(false, 1, 0x3005u, 0, policy);
+        CHECK(res.status == ggml_hexagon_event_sync_status::FATAL_ERROR,
+              "fatal FastRPC read error during fence wait -> FATAL_ERROR");
+        CHECK(s.dsp_fatal && !res.timed_out && s.timeout_calls == 0,
+              "fatal FastRPC read error exited immediately without timing out");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -552,6 +936,10 @@ int main() {
     test_session_error_recovery_state_machine();
     test_e2e_nonfatal_context_reload_transition();
     test_e2e_pipelined_unread_drain_sequence();
+    test_dual_session_event_sync_unchanged_fence_with_error_response();
+    test_dual_session_event_sync_real_missing_response_timeout();
+    test_single_session_event_sync_control();
+    test_dual_session_event_sync_edge_cases();
     std::printf("test-hexagon-wait: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
