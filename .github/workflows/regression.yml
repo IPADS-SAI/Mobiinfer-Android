@@ -188,12 +188,12 @@ jobs:
       # A build-script edit should still reuse unchanged plugins and dependencies.
       # Gradle resolves new coordinates online and checks its own task cache keys.
       - name: Cache Gradle wrapper, plugins and dependencies
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: |
             ~/.gradle/wrapper/dists
             ~/.gradle/caches
-          key: gradle-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Android-App/MobiInfer-Android/gradle/wrapper/gradle-wrapper.properties') }}-${{ hashFiles('Android-App/MobiInfer-Android/**/*.gradle*', 'Android-App/MobiInfer-Android/gradle/*.toml', 'Android-App/MobiInfer-Android/**/gradle.properties') }}
+          key: gradle-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Android-App/MobiInfer-Android/gradle/wrapper/gradle-wrapper.properties') }}-${{ hashFiles('Android-App/MobiInfer-Android/**/*.gradle*', 'Android-App/MobiInfer-Android/gradle/*.toml', 'Android-App/MobiInfer-Android/gradle.properties', 'Android-App/MobiInfer-Android/gradle/*.properties') }}
           restore-keys: |
             gradle-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Android-App/MobiInfer-Android/gradle/wrapper/gradle-wrapper.properties') }}-
       # Runner-owned SDK directories cannot be safely overwritten by cache extraction.
@@ -224,7 +224,7 @@ jobs:
       - name: Cache missing Android packages
         if: steps.sdk.outputs.paths != ''
         id: android-toolchain-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ${{ steps.sdk.outputs.paths }}
           key: android-sdk-${{ runner.os }}-${{ runner.arch }}-${{ steps.sdk.outputs.packages }}
