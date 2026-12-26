@@ -15,7 +15,7 @@
     },
     {
       "name": "20-ggml-hexagon.patch",
-      "sha256": "372abd5f74b0f02b2f4cb162aa9ed2c02e8fbe9eed7f0428fcaa5177e3e9fe36"
+      "sha256": "64011a2670852a17478e12efdbc3552a8ff752300409689030c60c84af238147"
     },
     {
       "name": "30-sd-runtime.patch",
