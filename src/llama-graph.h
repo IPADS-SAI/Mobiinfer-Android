@@ -714,6 +714,7 @@ struct llm_graph_params {
     // DSpine2 step topology parameters (participate in graph reuse)
     bool    dspine_active        = false;
     int32_t dspine_n_seq         = 1;
+    int32_t dspine_n_prop_active = 0;
     bool    dspine_valid_prev    = false;
     int32_t dspine_qsa_n_kv      = 0;
     int32_t dspine_tail_steps    = 0;
@@ -863,6 +864,7 @@ struct llm_graph_params {
             embeddings_layer_inp_tail_rows == other.embeddings_layer_inp_tail_rows &&
             dspine_active == other.dspine_active &&
             dspine_n_seq == other.dspine_n_seq &&
+            dspine_n_prop_active == other.dspine_n_prop_active &&
             dspine_valid_prev == other.dspine_valid_prev &&
             dspine_qsa_n_kv == other.dspine_qsa_n_kv &&
             dspine_tail_steps == other.dspine_tail_steps &&

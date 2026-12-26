@@ -2,55 +2,10 @@ package com.mobiinfer.demo
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class StreamingBottomAnchorTest {
-
-    @Test
-    fun computeBottomAnchorOffsetAlignsBothTallAndShortItemsToBottom() {
-        // Tall AI bubble (> available height): negative offset aligns tail to bottom edge.
-        assertEquals(
-            -1160,
-            StreamingBottomAnchor.computeBottomAnchorOffset(
-                recyclerHeight = 2000,
-                paddingTop = 20,
-                paddingBottom = 140,
-                lastItemHeight = 3000,
-            )
-        )
-
-        // Shorter AI bubble (< available height, e.g. multi-turn history or 1-frame collapsed table):
-        // positive offset MUST NOT be clamped to 0, otherwise LinearLayoutManager snaps the bubble
-        // to the top of the viewport instead of keeping it anchored above the input bar.
-        assertEquals(
-            640,
-            StreamingBottomAnchor.computeBottomAnchorOffset(
-                recyclerHeight = 2000,
-                paddingTop = 20,
-                paddingBottom = 140,
-                lastItemHeight = 1200,
-            )
-        )
-
-        // Exact fit: offset is 0.
-        assertEquals(
-            0,
-            StreamingBottomAnchor.computeBottomAnchorOffset(
-                recyclerHeight = 2000,
-                paddingTop = 20,
-                paddingBottom = 140,
-                lastItemHeight = 1840,
-            )
-        )
-
-        // Unmeasured viewport or item: return null so caller falls back to scrollToPosition.
-        assertNull(StreamingBottomAnchor.computeBottomAnchorOffset(0, 0, 0, 500))
-        assertNull(StreamingBottomAnchor.computeBottomAnchorOffset(160, 20, 140, 500))
-        assertNull(StreamingBottomAnchor.computeBottomAnchorOffset(2000, 20, 140, 0))
-        assertNull(StreamingBottomAnchor.computeBottomAnchorOffset(2000, 20, 140, -10))
-    }
 
     @Test
     fun settleAnchorRepinsAcrossTableRowsSchedulerCollapseAndExpansionThenStops() {

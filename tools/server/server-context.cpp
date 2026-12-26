@@ -2,6 +2,8 @@
 #include "server-context.h"
 #include "server-chat.h"
 #include "server-common.h"
+#include "server-prompt-progress.h"
+#include "src/llama-decode-progress.h"
 #include "src/llama-kv-snapshot-store.h"
 #include <optional>
 #include <cstdlib>
@@ -3244,7 +3246,8 @@ private:
         return true;
     }
 
-    void send_partial_response(server_slot & slot, const completion_token_output & tkn, bool is_progress) {
+    void send_partial_response(server_slot & slot, const completion_token_output & tkn, bool is_progress,
+                               int32_t prompt_processed = -1) {
         auto res = std::make_unique<server_task_result_cmpl_partial>();
 
         res->id    = slot.task->id;
@@ -3254,7 +3257,7 @@ private:
             res->is_progress        = true;
             res->progress.total     = slot.task->n_tokens();
             res->progress.cache     = slot.n_prompt_tokens_cache;
-            res->progress.processed = slot.prompt.tokens.size();
+            res->progress.processed = prompt_processed >= 0 ? prompt_processed : (int32_t) slot.prompt.tokens.size();
             res->progress.time_ms   = (ggml_time_us() - slot.t_start_process_prompt) / 1000;
         } else {
             res->content = tkn.text_to_send;
@@ -3282,6 +3285,51 @@ private:
         }
 
         queue_results.send(std::move(res));
+    }
+
+    int32_t decode_batch_with_prompt_progress(const llama_batch & batch_view) {
+        // Long contexts can lower the actual microbatch size below the
+        // configured llama_n_ubatch(). Let decode report its real boundaries.
+        if (batch_view.n_tokens != batch.n_tokens || batch_view.n_tokens <= 1 ||
+                batch_view.n_seq_id[0] != 1) {
+            return llama_decode(ctx_tgt, batch_view);
+        }
+
+        const llama_seq_id id = batch_view.seq_id[0][0];
+        auto * slot = get_slot_by_id(id);
+        if (!slot || !slot->task ||
+                (slot->state != SLOT_STATE_PROCESSING_PROMPT && slot->state != SLOT_STATE_DONE_PROMPT) ||
+                slot->task->type != SERVER_TASK_TYPE_COMPLETION ||
+                !slot->task->params.stream || !slot->task->params.return_progress) {
+            return llama_decode(ctx_tgt, batch_view);
+        }
+
+        // Only translate microbatch row counts when this whole batch belongs
+        // to one prompt. Mixed batches keep their normal per-slot updates.
+        for (int32_t i = 1; i < batch_view.n_tokens; ++i) {
+            if (batch_view.n_seq_id[i] != 1 || batch_view.seq_id[i][0] != id) {
+                return llama_decode(ctx_tgt, batch_view);
+            }
+        }
+
+        const int32_t before = (int32_t) slot->prompt.tokens.size() - batch_view.n_tokens;
+        if (before < slot->n_prompt_tokens_cache) {
+            return llama_decode(ctx_tgt, batch_view);
+        }
+
+        struct progress_data {
+            server_context_impl * server;
+            server_slot * slot;
+            server_prompt_progress progress;
+        } progress{this, slot, {before, batch_view.n_tokens, ggml_time_us()}};
+
+        return llama_decode_with_progress(ctx_tgt, batch_view, [](int32_t processed, void * data) {
+            auto & p = *static_cast<progress_data *>(data);
+            const int32_t count = p.progress.intermediate(processed, ggml_time_us());
+            if (count >= 0) {
+                p.server->send_partial_response(*p.slot, {}, true, count);
+            }
+        }, &progress);
     }
 
     void send_final_response(server_slot & slot) {
@@ -5903,7 +5951,7 @@ private:
                 }
             }
             const int ret = armed_tree_this_decode || tree_verify_slot == nullptr
-                ? llama_decode(ctx_tgt, batch_view)
+                ? decode_batch_with_prompt_progress(batch_view)
                 : -1;
             if (profile_target) {
                 // Diagnostic synchronization makes this inclusive of completed

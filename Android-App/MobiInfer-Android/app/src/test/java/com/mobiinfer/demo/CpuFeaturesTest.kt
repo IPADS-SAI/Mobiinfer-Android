@@ -104,4 +104,44 @@ class CpuFeaturesTest {
             match!!.groupValues[1],
         )
     }
+
+    @Test
+    fun preloadGgmlCpuVariantLoadsOptimisedOrFallsBackCleanly() {
+        val loadedLibs = mutableListOf<String>()
+        val ok = CpuFeatures.preloadGgmlCpuVariant("v86", loadLibrary = { loadedLibs += it })
+        assertEquals("v86", ok)
+        assertEquals(listOf("ggml-cpu-v86"), loadedLibs)
+
+        loadedLibs.clear()
+        val none = CpuFeatures.preloadGgmlCpuVariant(null, loadLibrary = { loadedLibs += it })
+        assertNull(none)
+        assertTrue(loadedLibs.isEmpty())
+
+        var warned = false
+        val missing = CpuFeatures.preloadGgmlCpuVariant(
+            variant = "v86",
+            loadLibrary = { throw UnsatisfiedLinkError("missing libggml-cpu-v86.so") },
+            onWarn = { _, _ -> warned = true },
+        )
+        assertNull(missing)
+        assertTrue(warned)
+    }
+
+    @Test
+    fun ttsEnginePreloadsGgmlCpuBeforeLoadingMobiinfer() {
+        val ttsFile = listOf(
+            File("src/main/java/com/mobiinfer/demo/TtsEngine.kt"),
+            File("app/src/main/java/com/mobiinfer/demo/TtsEngine.kt"),
+        ).firstOrNull { it.isFile }
+            ?: error("Unable to locate TtsEngine.kt from ${File(".").absolutePath}")
+        val src = ttsFile.readText()
+        val preloadIdx = src.indexOf("CpuFeatures.preloadBestGgmlCpu()")
+        val loadIdx = src.indexOf("""System.loadLibrary("mobiinfer")""")
+        assertTrue("TtsEngine must call CpuFeatures.preloadBestGgmlCpu()", preloadIdx >= 0)
+        assertTrue("TtsEngine must load mobiinfer", loadIdx >= 0)
+        assertTrue(
+            "TtsEngine must preload ggml-cpu BEFORE System.loadLibrary(\"mobiinfer\")",
+            preloadIdx < loadIdx,
+        )
+    }
 }

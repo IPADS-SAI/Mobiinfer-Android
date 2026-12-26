@@ -35,6 +35,27 @@ class ServerFirstChatBridgeTest {
     }
 
     @Test
+    fun prefillSafetyFloorCanRetryButBackendAllocationFailuresCannot() {
+        val allocation = """{"code":503,"type":"moe_prefill_allocation_error","layer":0,"group":0,"required_slots":159}"""
+        val floor = allocation.dropLast(1) + ""","available_mib":1051,"reserve_mib":1024,"chunk_mib":44}"""
+        fun recoverable(body: String, code: Int = 503) = ServerFirstChatBridge.isRecoverableClientError(
+            LocalServerChatClient.LocalServerHttpException(code, body),
+        )
+
+        // The error can arrive in the HTTP response body or in an SSE error event.
+        assertTrue(recoverable("""{"error":$floor}"""))
+        assertTrue(recoverable(floor))
+        assertTrue(recoverable(floor.replace("1051", "895")))
+        assertFalse(recoverable(floor.replace("1051", "1068")))
+        assertFalse(recoverable(floor.replace("159", "0")))
+        assertFalse(recoverable(floor.replace("reserve_mib", "other")))
+        assertFalse(recoverable(floor.replace("moe_prefill_allocation_error", "unavailable_error")))
+        assertFalse(recoverable(floor, 500))
+        assertFalse(recoverable(allocation))
+        assertFalse(recoverable("not JSON"))
+    }
+
+    @Test
     fun shouldUseServerFirstEnforcesAllRoutingAndFallbackGuards() {
         // Happy path: NPU MoE, silent/exposed loopback bound, token present, text-only.
         assertTrue(

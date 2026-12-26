@@ -59,6 +59,11 @@ enum class ModelTierLabelKey(val resName: String) {
     IQ3_PURE_NPU("model_tier_iq3_pure_npu"),
     IQ4_PURE_NPU("model_tier_iq4_pure_npu"),
     IQ5_PURE_NPU("model_tier_iq5_pure_npu"),
+    Q2K_RETIRED("model_tier_q2k_retired"),
+    Q3K_RETIRED("model_tier_q3k_retired"),
+    Q40_RETIRED("model_tier_q40_retired"),
+    GSQ_RCO_RETIRED("model_tier_gsq_rco_retired"),
+    Q4K_RETIRED("model_tier_q4k_retired"),
     Q2K_FAST("model_tier_q2k_fast"),
     Q3K_FAST("model_tier_q3k_fast"),
     Q3K_BALANCED("model_tier_q3k_balanced"),
@@ -120,6 +125,11 @@ object ModelTextCatalog {
         ModelTierLabelKey.IQ3_PURE_NPU -> R.string.model_tier_iq3_pure_npu
         ModelTierLabelKey.IQ4_PURE_NPU -> R.string.model_tier_iq4_pure_npu
         ModelTierLabelKey.IQ5_PURE_NPU -> R.string.model_tier_iq5_pure_npu
+        ModelTierLabelKey.Q2K_RETIRED -> R.string.model_tier_q2k_retired
+        ModelTierLabelKey.Q3K_RETIRED -> R.string.model_tier_q3k_retired
+        ModelTierLabelKey.Q40_RETIRED -> R.string.model_tier_q40_retired
+        ModelTierLabelKey.GSQ_RCO_RETIRED -> R.string.model_tier_gsq_rco_retired
+        ModelTierLabelKey.Q4K_RETIRED -> R.string.model_tier_q4k_retired
         ModelTierLabelKey.Q2K_FAST -> R.string.model_tier_q2k_fast
         ModelTierLabelKey.Q3K_FAST -> R.string.model_tier_q3k_fast
         ModelTierLabelKey.Q3K_BALANCED -> R.string.model_tier_q3k_balanced

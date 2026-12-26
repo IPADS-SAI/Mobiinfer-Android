@@ -19,8 +19,10 @@
 #include "../src/llama-context.h"
 #include "../src/llama-ext.h"
 #include "../src/llama-model-saver.h"
+#include "../tools/server/server-prompt-progress.h"
 
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -193,7 +195,8 @@ static llama_context_ptr make_ctx(llama_model * model, eval_delay_state & delay_
     return llama_context_ptr(llama_init_from_model(model, cp));
 }
 
-static int run_decode(llama_context * ctx, int n_tokens, int pos0, bool all_logits, eval_delay_state & delay_st, int delay_ms) {
+static int run_decode(llama_context * ctx, int n_tokens, int pos0, bool all_logits, eval_delay_state & delay_st, int delay_ms,
+                      llama_decode_progress_callback progress = nullptr, void * data = nullptr) {
     delay_st.delay_ms = delay_ms;
     delay_st.fired    = false;
 
@@ -207,10 +210,49 @@ static int run_decode(llama_context * ctx, int n_tokens, int pos0, bool all_logi
     }
     batch.n_tokens = n_tokens;
 
-    const int rc = llama_decode(ctx, batch);
+    const int rc = progress ? llama_decode_with_progress(ctx, batch, progress, data) : llama_decode(ctx, batch);
     llama_batch_free(batch);
     delay_st.delay_ms = 0;
     return rc;
+}
+
+static void test_decode_progress(llama_model * model) {
+    eval_delay_state delay{};
+    auto plain = make_ctx(model, delay);
+    auto reporting = make_ctx(model, delay);
+    CHECK(plain && reporting, "create contexts for microbatch progress");
+    if (!plain || !reporting) return;
+
+    std::vector<int32_t> rows;
+    auto collect = [](int32_t n, void * data) {
+        static_cast<std::vector<int32_t> *>(data)->push_back(n);
+    };
+    llama_batch empty = llama_batch_init(1, 0, 1);
+    empty.n_tokens = 0;
+    CHECK(llama_decode_with_progress(reporting.get(), empty, collect, &rows) != 0, "reject empty batch");
+    llama_batch_free(empty);
+    CHECK(rows.empty(), "failed decode must not report progress");
+    CHECK(run_decode(plain.get(), 63, 0, false, delay, 0) == 0, "baseline decode");
+    llama_synchronize(plain.get());
+    CHECK(run_decode(reporting.get(), 63, 0, false, delay, 0, collect, &rows) == 0, "progress decode");
+    llama_synchronize(reporting.get());
+    CHECK(rows == std::vector<int32_t>({32, 63}), "expected cumulative counts after both microbatches");
+    CHECK(llama_perf_context(reporting.get()).n_p_eval == 63, "progress changed prompt accounting");
+    const auto * expected = llama_get_logits_ith(plain.get(), -1);
+    const auto * actual = llama_get_logits_ith(reporting.get(), -1);
+    CHECK(expected && actual, "expected final logits");
+    if (expected && actual) {
+        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+        for (int i = 0; i < n_vocab; ++i) {
+            CHECK(std::fabs(expected[i] - actual[i]) < 1e-5f, "progress changed logit %d", i);
+        }
+    }
+
+    server_prompt_progress progress{128, 63, 1000};
+    CHECK(progress.intermediate(16, 250999) == -1, "throttle early progress");
+    CHECK(progress.intermediate(32, 251000) == 160, "include tokens already in the prompt");
+    CHECK(progress.intermediate(48, 251001) == -1, "throttle subsequent progress");
+    CHECK(progress.intermediate(63, 501000) == -1, "leave final count to normal slot update");
 }
 
 static void test_output_reserve_mid_decode(llama_model * model) {
@@ -367,6 +409,7 @@ int main() {
     CHECK(model != nullptr, "init synthetic tiny LLaMA model");
 
     if (model) {
+        test_decode_progress(model.get());
         test_output_reserve_mid_decode(model.get());
         test_sched_reserve_mid_decode(model.get());
         test_elastic_compute_grow_and_shrink_mid_decode(model.get());

@@ -71,6 +71,11 @@ internal class MemoryPressureController(
         internal const val BG_IDLE_KV_MIN_CONTEXT_SIZE = 16_384
         private val KV_PAGED_ACTIVE_REGEX = Regex(""""kv_paged_active"\s*:\s*(true|false)""")
         private val CONTEXT_SIZE_REGEX = Regex(""""context_size"\s*:\s*(\d+)""")
+        private val ACTIVE_DRAFT_FAMILY_REGEX = Regex(""""active_draft_family"\s*:\s*"([a-z0-9-]+)"""")
+
+        internal fun parseActiveDraftFamily(statsJson: String?): String? =
+            statsJson?.let { ACTIVE_DRAFT_FAMILY_REGEX.find(it)?.groupValues?.get(1) }
+
 
         /**
          * Extracts the authoritative native `kv_paged_active` flag from the JSON

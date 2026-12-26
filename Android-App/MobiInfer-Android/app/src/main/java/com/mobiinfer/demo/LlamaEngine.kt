@@ -361,7 +361,8 @@ class LlamaEngine private constructor(
         // Preferences delegating facade (backed by ModelPrefsStore).
         fun getMaxMemoryBudgetMb(context: Context): Int = ModelPrefsStore.getMaxMemoryBudgetMb(context)
         fun getMemoryBudgetMb(context: Context): Int = ModelPrefsStore.getMemoryBudgetMb(context)
-        fun getEffectiveMemoryBudgetMb(context: Context): Int = ModelPrefsStore.getEffectiveMemoryBudgetMb(context)
+        fun getEffectiveMemoryBudgetMb(context: Context): Int =
+            ModelPrefsStore.getEffectiveMemoryBudgetMb(context, getSelectedModel(context))
         fun setMemoryBudgetMb(context: Context, value: Int) = ModelPrefsStore.setMemoryBudgetMb(context, value)
 
         fun getMaxContextSize(context: Context): Int =
@@ -371,7 +372,8 @@ class LlamaEngine private constructor(
         fun setContextSize(context: Context, value: Int) =
             ModelPrefsStore.setContextSize(context, getActiveBackend(), value, isLowVmemDevice())
 
-        fun isElasticResizeEnabled(context: Context): Boolean = ModelPrefsStore.isElasticResizeEnabled(context)
+        fun isElasticResizeEnabled(context: Context): Boolean =
+            ModelPrefsStore.isElasticResizeEnabled(context, getSelectedModel(context))
         fun setElasticResizeEnabled(context: Context, enabled: Boolean) = ModelPrefsStore.setElasticResizeEnabled(context, enabled)
 
         fun isForegroundDmaPacingEnabled(context: Context): Boolean = ModelPrefsStore.isForegroundDmaPacingEnabled(context)
@@ -614,6 +616,8 @@ class LlamaEngine private constructor(
     private var loadedMemoryBudgetMb = 0
     @Volatile
     private var loadedKvPaged = false
+    @Volatile
+    private var loadedDraftFamily: String? = null
     @Volatile
     private var loadedContextSize = 0
     @Volatile
@@ -1085,17 +1089,7 @@ class LlamaEngine private constructor(
                 _state.value = LlamaState.Initializing
                 Log.i(TAG, "Loading native library...")
                 Log.i(TAG, CpuFeatures.summary())
-
-                val variant = CpuFeatures.bestGgmlCpuVariant()
-                if (variant != null) {
-                    try {
-                        Log.i(TAG, "Pre-loading optimised ggml-cpu ($variant)")
-                        System.loadLibrary("ggml-cpu-$variant")
-                        Log.i(TAG, "Optimised ggml-cpu ($variant) loaded successfully")
-                    } catch (e: UnsatisfiedLinkError) {
-                        Log.w(TAG, "Optimised ggml-cpu-$variant not available, using baseline", e)
-                    }
-                }
+                CpuFeatures.preloadBestGgmlCpu()
 
                 System.loadLibrary("mobiinfer")
                 runCatchingNonCancellation { nativeSetCacheDir(context.cacheDir.absolutePath) }
@@ -1274,8 +1268,10 @@ class LlamaEngine private constructor(
                         "${modelInfo.displayName} vision weights are missing or unreadable"
                     }
                 }
-                val elasticEnabled = isElasticResizeEnabled(context)
-                val effectiveBudgetMb = getEffectiveMemoryBudgetMb(context)
+                // The caller may still be loading the previous selection.
+                // Size the actual bundle resolved from pathToModel.
+                val elasticEnabled = ModelPrefsStore.isElasticResizeEnabled(context, modelInfo)
+                val effectiveBudgetMb = ModelPrefsStore.getEffectiveMemoryBudgetMb(context, modelInfo)
                 val requestedContextSize = getContextSize(context)
                 RuntimeLogBuffer.log(
                     "model",
@@ -1377,6 +1373,7 @@ class LlamaEngine private constructor(
                     )
                 }
                 loadedKvPaged = authoritativeKvPaged
+                loadedDraftFamily = MemoryPressureController.parseActiveDraftFamily(statsJson)
                 val actualBackend = runCatchingNonCancellation { RuntimeBackend.fromNativeCode(nativeGetActiveBackend()) }
                     .getOrDefault(getActiveBackend())
                 val rawActualDesc = runCatchingNonCancellation { nativeGetBackendDescription() }
@@ -1446,6 +1443,7 @@ class LlamaEngine private constructor(
                 loadedRequestedContextSize = 0
                 loadedMemoryBudgetMb = 0
                 loadedKvPaged = false
+                loadedDraftFamily = null
                 _mmprojLoaded = false
                 loadedModelIsMoe = false
                 loadedDenseUsingEmbeddedServer = false
@@ -2447,6 +2445,7 @@ class LlamaEngine private constructor(
         loadedElasticResize = false
         loadedMemoryBudgetMb = 0
         loadedKvPaged = false
+        loadedDraftFamily = null
         loadedContextSize = 0
         loadedRequestedContextSize = 0
     }
@@ -3070,6 +3069,9 @@ class LlamaEngine private constructor(
     val currentLoadedContextSize: Int
         get() = loadedContextSize
 
+    internal fun activeDraftFamilyFor(modelId: String): String? =
+        loadedDraftFamily.takeIf { loadedModelId == modelId }
+
     fun getLoadedContextSize(): Int? = loadedContextSize.takeIf { it > 0 }
     fun getLoadedRequestedContextSize(): Int? = loadedRequestedContextSize.takeIf { it > 0 }
     fun getLoadedElasticResize(): Boolean? = if (loadedMemoryBudgetMb > 0) loadedElasticResize else null
@@ -3104,9 +3106,9 @@ class LlamaEngine private constructor(
                     loadedContextSize = getLoadedContextSize(),
                     desiredContextSize = getContextSize(context),
                     loadedElasticResize = getLoadedElasticResize(),
-                    desiredElasticResize = isElasticResizeEnabled(context),
+                    desiredElasticResize = ModelPrefsStore.isElasticResizeEnabled(context, model),
                     loadedMemoryBudgetMb = getLoadedMemoryBudgetMb(),
-                    desiredMemoryBudgetMb = getEffectiveMemoryBudgetMb(context),
+                    desiredMemoryBudgetMb = ModelPrefsStore.getEffectiveMemoryBudgetMb(context, model),
                     loadedRequestedContextSize = getLoadedRequestedContextSize(),
                 )
                 if (isReady && loadedModelId == model.id && !reloadPending && !configStale) return@withContext
@@ -3688,6 +3690,7 @@ class LlamaEngine private constructor(
                         loadedElasticResize = false
                         loadedMemoryBudgetMb = 0
                         loadedKvPaged = false
+                        loadedDraftFamily = null
                         loadedContextSize = 0
                         loadedRequestedContextSize = 0
                         _readyForSystemPrompt = false

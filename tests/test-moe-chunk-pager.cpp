@@ -29,6 +29,7 @@
 //      prefetch 区 slot 80..87 落在 chunk 7（77..87）、touch/alloc/free/预算/
 //      有界 token 循环均正常；全窗填满后不再增长/回收
 #include "../src/llama-moe-chunk-pager.h"
+#include "../src/llama-moe-shared-pf-pool.h"
 
 #include <climits>
 #include <cstdint>
@@ -2256,6 +2257,71 @@ int main() {
         CHECK(chunk_pager::resolve_repay_budget(132, 132, 130, 2u * chunk_b, chunk_b) == 132);
         // Never shrinks below prev_budget if resident + need_chunks < prev_budget.
         CHECK(chunk_pager::resolve_repay_budget(110, 132, 103, 2u * chunk_b, chunk_b) == 110);
+    }
+
+    SECTION("a long media graph can consume prefill headroom after the first loan");
+    {
+        // Qwen4, W=92, base=3, one growth chunk per layer. At 82K
+        // history the 272-row graph needed ~208 MiB even though only
+        // (272 - 256) rows contributed to the upfront elastic loan.
+        constexpr int64_t chunk_kb = 23 * 1728;
+        constexpr int64_t floor_kb = 1024 * 1024;
+        const int32_t chunks = pf_delta_missing_chunks(9, 23, 272, 8, 0, 0);
+        CHECK(chunks == 9);
+        const int64_t bank_kb = chunks * chunk_kb;
+        int64_t available = 1051 * 1024;
+        const auto reclaim_chunks = [&]() {
+            const size_t deficit = pf_delta_reclaim_bytes(available, floor_kb, bank_kb);
+            return (int64_t) ((deficit + chunk_kb * 1024 - 1) / (chunk_kb * 1024));
+        };
+        CHECK(reclaim_chunks() == 9);
+        available += reclaim_chunks() * chunk_kb;
+        CHECK(pf_delta_prealloc_mem_allows(available, floor_kb, bank_kb));
+        available += chunk_kb - 208 * 1024;
+        CHECK(!pf_delta_prealloc_mem_allows(available, floor_kb, bank_kb));
+        CHECK(reclaim_chunks() == 4);
+        available += reclaim_chunks() * chunk_kb;
+        CHECK(pf_delta_prealloc_mem_allows(available, floor_kb, bank_kb));
+        CHECK(reclaim_chunks() == 0);
+    }
+
+    SECTION("prefill headroom can only evict unprotected growth chunks");
+    {
+        auto config = cfg(40, 100, 25);
+        config.base_chunks = 3;
+        chunk_pager pager(config);
+        for (int32_t layer = 0; layer < 40; ++layer) {
+            pager.apply_alloc(layer, 3, 1);
+            pager.set_protected(layer, 3, layer < 32);
+        }
+        constexpr int64_t chunk_kb = 44 * 1024;
+        constexpr int64_t floor_kb = 1024 * 1024;
+        int64_t available = 1051 * 1024;
+        const auto reclaim = [&](int32_t missing) {
+            const size_t target = pf_delta_reclaim_bytes(available, floor_kb, missing * chunk_kb);
+            size_t freed = 0;
+            while (freed < target) {
+                pager.set_budget(pager.resident_chunks() - 1);
+                const auto action = pager.next(2);
+                if (action.k != chunk_pager::kind::free) {
+                    break;
+                }
+                CHECK(action.chunk == 3 && action.layer >= 32);
+                pager.apply_free(action.layer, action.chunk, 2);
+                freed += chunk_kb * 1024;
+                available += chunk_kb;
+            }
+            pager.set_budget(pager.resident_chunks());
+            return freed;
+        };
+        CHECK(reclaim(7) == 7 * chunk_kb * 1024);
+        CHECK(pf_delta_prealloc_mem_allows(available, floor_kb, 7 * chunk_kb));
+        CHECK(reclaim(7) == 0);
+        CHECK(reclaim(9) == chunk_kb * 1024); // only one more safe chunk
+        CHECK(!pf_delta_prealloc_mem_allows(available, floor_kb, 9 * chunk_kb));
+        CHECK(reclaim(9) == 0);
+        CHECK(pager.resident_chunks() == 40 * 3 + 32);
+        CHECK(pager.budget() == pager.resident_chunks());
     }
 
     std::fprintf(stderr, "MOE-CHUNK-PAGER %s (%d failure(s))\n",
