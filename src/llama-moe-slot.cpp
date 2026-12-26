@@ -416,13 +416,22 @@ llama_moe_slot_runtime::impl::impl(const llama_model & model) :
             if (sample_exp_bytes == 0) sample_exp_bytes = layer_expert_bytes(layers[(size_t) il]);
             if (decode_split_layer_enabled(il, probe_rows)) ++n_ds_active;
         }
-        int32_t phys_avg_slots = 0;
-        if (chunk_paging && pager && pager->n_layers() > 0) {
-            phys_avg_slots = (int32_t) (((int64_t) pager->budget() * (int64_t) pager->slots_per_chunk()) /
-                                        (int64_t) pager->n_layers());
-        } else if (n_ds_enabled > 0) {
-            phys_avg_slots = (int32_t) (sum_window_slots / (int64_t) n_ds_enabled);
-        }
+        uint32_t res_num = 0;
+        uint32_t res_den = 0;
+        compute_partial_residency(res_num, res_den);
+        llama_moe::stage2_residency_input res_in{};
+        res_in.chunk_paging          = chunk_paging && pager != nullptr;
+        res_in.pager_budget_chunks   = pager ? pager->budget() : 0;
+        res_in.pager_resident_chunks = pager ? pager->resident_chunks() : 0;
+        res_in.pager_slots_per_chunk = pager ? pager->slots_per_chunk() : 0;
+        res_in.pager_n_layers        = pager ? pager->n_layers() : 0;
+        res_in.sum_window_slots      = sum_window_slots;
+        res_in.n_enabled_layers      = n_ds_enabled;
+        res_in.partial_res_num       = res_num;
+        res_in.partial_res_den       = res_den;
+        res_in.n_expert              = n_expert;
+        const int32_t phys_avg_slots = llama_moe::resolve_stage2_phys_avg_slots(res_in);
+
         llama_moe::stage2_policy_input s2_in{};
         s2_in.explicit_stage2     = env.dsp_slot_map_stage2_explicit;
         s2_in.env_stage2          = env.dsp_slot_map_stage2;
@@ -430,6 +439,9 @@ llama_moe_slot_runtime::impl::impl(const llama_model & model) :
         s2_in.env_streak          = env.dsp_slot_map_stage2_streak;
         s2_in.explicit_warm       = env.dsp_slot_map_stage2_warm_promote_explicit;
         s2_in.env_warm            = env.dsp_slot_map_stage2_warm_promote;
+        // Keep automatic Stage-2 selection OFF by default; explicit
+        // LLAMA_MOE_DSP_SLOT_MAP_STAGE2=1 opts into the hardened Stage-2 path.
+        s2_in.allow_auto          = false;
         s2_in.n_expert            = n_expert;
         s2_in.phys_avg_slots      = phys_avg_slots;
         s2_in.decode_split_layers = n_ds_active;
@@ -2668,8 +2680,7 @@ bool llama_moe_slot_runtime::arm_l0_lut(
     auto & st = pimpl->layers[(size_t) l0];
     if (!st.enabled || st.slab_released ||
         st.dsp_fastpath_ready.load(std::memory_order_acquire) ||
-        st.stage2_hot.load(std::memory_order_acquire) ||
-        (pimpl->env.dsp_slot_map_stage2 && pimpl->env.dsp_slot_map_stage2_streak == 0)) {
+        pimpl->layer_stage2_bypasses_lookahead(st, n_tokens)) {
         return false;
     }
     // Keep L0 LUT prefetch OFF at high decode windows (W >= 192 or L0 residency >= 85%)
@@ -3406,6 +3417,7 @@ bool llama_moe_slot_runtime::begin_graph_step(uint64_t epoch, int n_rows) {
     }
     pimpl->clear_step_error();
     pimpl->active_step_epoch = epoch;
+    pimpl->active_step_n_rows.store(n_rows, std::memory_order_release);
     if (pimpl->full_resident_identity_active.load(std::memory_order_acquire)) {
         pimpl->prepare_pf_delta_for_graph(/*is_prefill=*/false);
         return false;
@@ -5780,8 +5792,7 @@ void llama_moe_slot_runtime::impl::process_lookahead_predictions_core(
         if (skip_shrunk_prefetch ||
             (target >= 0 && (size_t) target < layers.size() &&
              (layers[(size_t) target].dsp_fastpath_ready.load(std::memory_order_acquire) ||
-              layers[(size_t) target].stage2_hot.load(std::memory_order_acquire) ||
-              (env.dsp_slot_map_stage2 && env.dsp_slot_map_stage2_streak == 0)))) {
+              layer_stage2_bypasses_lookahead(layers[(size_t) target], rows)))) {
             // Keep pred_hint updated above; skip speculative UFS prefetch I/O while shrunk
             // or when the target layer is served by the DSP slot fast-path (Stage-1/Stage-2).
         } else if (refresh_far || refresh_near) {

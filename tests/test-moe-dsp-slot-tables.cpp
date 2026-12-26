@@ -72,19 +72,57 @@ static void test_second_device_oom_fail_closed_cleanup() {
 static void test_stage2_auto_policy() {
     using namespace llama_moe;
 
-    // 1. 16 GB Qwen4 chunk-paging (phys_avg=192/256 = 75%, 0 decode_split) -> auto ON, streak=0, max_rows=1
+    // 0. Default policy (allow_auto=false) keeps automatic Stage-2 OFF even on 16G 75%
     {
         stage2_policy_input in{};
         in.n_expert       = 256;
         in.phys_avg_slots = 192;
         const auto r = resolve_stage2_policy(in);
-        CHECK(r.enabled && r.auto_selected && r.streak == 0 && !r.warm_promote && r.max_rows == 1,
-              "16G 75% auto-enables Stage-2 for single-row decode (streak=0, max_rows=1)");
+        CHECK(!r.enabled && !r.auto_selected && r.max_rows == 0,
+              "default allow_auto=false keeps automatic Stage-2 OFF even at 75% residency");
     }
 
-    // 2. 12 GB / 16G+mmproj (phys_avg=144/256 = 56.3% < 65%) -> auto OFF (preserves lookahead overlap)
+    // 1. With allow_auto=true: 16 GB Qwen4 (phys_avg=192/256 = 75%, 0 decode_split, single HTP)
     {
         stage2_policy_input in{};
+        in.allow_auto                 = true;
+        in.backend_supports_custom_op = true;
+        in.htp_buft_groups            = 1;
+        in.n_expert                   = 256;
+        in.phys_avg_slots             = 192;
+        const auto r = resolve_stage2_policy(in);
+        CHECK(r.enabled && r.auto_selected && r.streak == 0 && !r.warm_promote && r.max_rows == 1,
+              "allow_auto 16G 75% enables single-row Stage-2 (streak=0, max_rows=1)");
+    }
+
+    // 2. Dual-HTP (htp_buft_groups=2 or backend_supports_custom_op=false) rejects auto Stage-2
+    {
+        stage2_policy_input in{};
+        in.allow_auto                 = true;
+        in.backend_supports_custom_op = false;
+        in.htp_buft_groups            = 1;
+        in.n_expert                   = 256;
+        in.phys_avg_slots             = 192;
+        const auto r = resolve_stage2_policy(in);
+        CHECK(!r.enabled && !r.auto_selected,
+              "backend rejecting GGML_OP_CUSTOM blocks auto Stage-2");
+    }
+    {
+        stage2_policy_input in{};
+        in.allow_auto                 = true;
+        in.backend_supports_custom_op = true;
+        in.htp_buft_groups            = 2;
+        in.n_expert                   = 256;
+        in.phys_avg_slots             = 192;
+        const auto r = resolve_stage2_policy(in);
+        CHECK(!r.enabled && !r.auto_selected,
+              "multi-HTP (htp_buft_groups=2) blocks auto Stage-2");
+    }
+
+    // 3. 12 GB / 16G+mmproj (phys_avg=144/256 = 56.3% < 65%) -> auto OFF even with allow_auto=true
+    {
+        stage2_policy_input in{};
+        in.allow_auto     = true;
         in.n_expert       = 256;
         in.phys_avg_slots = 144;
         const auto r = resolve_stage2_policy(in);
@@ -92,18 +130,10 @@ static void test_stage2_auto_policy() {
               "12G 56% keeps Stage-2 auto OFF to preserve lookahead overlap");
     }
 
-    // 3. Low residency (< 50%) -> auto OFF
+    // 4. DECODE_SPLIT active -> auto OFF even at >= 65%
     {
         stage2_policy_input in{};
-        in.n_expert       = 256;
-        in.phys_avg_slots = 96;
-        const auto r = resolve_stage2_policy(in);
-        CHECK(!r.enabled && !r.auto_selected, "low residency (<50%) keeps Stage-2 auto OFF");
-    }
-
-    // 4. DECODE_SPLIT active -> auto OFF even at >= 50% (never competes with Phase A/B overlap)
-    {
-        stage2_policy_input in{};
+        in.allow_auto          = true;
         in.n_expert            = 256;
         in.phys_avg_slots      = 192;
         in.decode_split_layers = 40;
@@ -114,15 +144,17 @@ static void test_stage2_auto_policy() {
     // 5. Full-resident (>= n_expert) -> auto OFF (Stage-1 / FRID owns full resident)
     {
         stage2_policy_input in{};
+        in.allow_auto     = true;
         in.n_expert       = 256;
         in.phys_avg_slots = 256;
         const auto r = resolve_stage2_policy(in);
         CHECK(!r.enabled && !r.auto_selected, "full-resident keeps Stage-2 auto OFF");
     }
 
-    // 6. Explicit kill-switch (=0) overrides 16G 75%
+    // 6. Explicit kill-switch (=0) overrides allow_auto=true on 16G 75%
     {
         stage2_policy_input in{};
+        in.allow_auto      = true;
         in.explicit_stage2 = true;
         in.env_stage2      = false;
         in.n_expert        = 256;
@@ -131,9 +163,10 @@ static void test_stage2_auto_policy() {
         CHECK(!r.enabled && !r.auto_selected, "explicit STAGE2=0 kill-switch overrides auto");
     }
 
-    // 7. Explicit =1 + custom streak overrides low residency
+    // 7. Explicit =1 + custom streak honored regardless of allow_auto=false or low residency
     {
         stage2_policy_input in{};
+        in.allow_auto      = false;
         in.explicit_stage2 = true;
         in.env_stage2      = true;
         in.explicit_streak = true;
@@ -142,26 +175,89 @@ static void test_stage2_auto_policy() {
         in.phys_avg_slots  = 64;
         const auto r = resolve_stage2_policy(in);
         CHECK(r.enabled && !r.auto_selected && r.streak == 4 && r.max_rows == 0,
-              "explicit STAGE2=1 + streak=4 honored regardless of residency (full max_rows=0)");
+              "explicit STAGE2=1 + streak=4 honored regardless of allow_auto or residency");
     }
 
-    // 8. Explicit streak overrides auto streak on 16G 75%
+    // 8. Explicit streak overrides auto streak when allow_auto=true on 16G 75%
     {
         stage2_policy_input in{};
+        in.allow_auto      = true;
         in.explicit_streak = true;
         in.env_streak      = 3;
         in.n_expert        = 256;
         in.phys_avg_slots  = 192;
         const auto r = resolve_stage2_policy(in);
-        CHECK(r.enabled && r.auto_selected && r.streak == 3,
-              "explicit streak honored alongside auto Stage-2");
+        CHECK(r.enabled && r.auto_selected && r.streak == 3 && r.max_rows == 1,
+              "explicit streak honored alongside allow_auto Stage-2");
     }
+}
+
+static void test_stage2_residency_and_lookahead_bypass() {
+    using namespace llama_moe;
+
+    // 1. pager_budget_chunks == 0 means unlimited (full window), NOT 0 slots
+    {
+        stage2_residency_input in{};
+        in.chunk_paging          = true;
+        in.pager_budget_chunks   = 0;
+        in.pager_resident_chunks = 160; // 4 chunks * 40 layers
+        in.pager_slots_per_chunk = 60;
+        in.pager_n_layers        = 40;
+        in.sum_window_slots      = 40 * 240;
+        in.n_enabled_layers      = 40;
+        in.partial_res_num       = 40u * 240u;
+        in.partial_res_den       = 40u * 256u;
+        in.n_expert              = 256;
+        CHECK(resolve_stage2_phys_avg_slots(in) == 240,
+              "pager budget==0 resolves to full backed window (240), not 0");
+    }
+
+    // 2. Post-shrink residency divergence: configured budget=128 (192 avg) but shrunk to 80 chunks (120 avg)
+    {
+        stage2_residency_input in{};
+        in.chunk_paging          = true;
+        in.pager_budget_chunks   = 128;
+        in.pager_resident_chunks = 80;
+        in.pager_slots_per_chunk = 60;
+        in.pager_n_layers        = 40;
+        in.sum_window_slots      = 40 * 240;
+        in.n_enabled_layers      = 40;
+        in.partial_res_num       = 40u * 120u;
+        in.partial_res_den       = 40u * 256u;
+        in.n_expert              = 256;
+        const int32_t avg = resolve_stage2_phys_avg_slots(in);
+        CHECK(avg == 120, "shrunk residency caps configured budget (192 -> 120)");
+
+        stage2_policy_input pol{};
+        pol.allow_auto     = true;
+        pol.n_expert       = 256;
+        pol.phys_avg_slots = avg;
+        CHECK(!resolve_stage2_policy(pol).enabled,
+              "shrunk residency (120/256=46.9%) keeps auto Stage-2 OFF");
+    }
+
+    // 3. Multi-row lookahead I/O bypass respects effective_max_rows
+    CHECK(stage2_bypasses_lookahead(true, true, false, 0, 1, 1) == true,
+          "streak=0 single-row step bypasses lookahead I/O");
+    CHECK(stage2_bypasses_lookahead(true, true, false, 0, 1, 6) == false,
+          "streak=0 multi-row step (6 > max_rows=1) MUST NOT bypass lookahead I/O");
+    CHECK(stage2_bypasses_lookahead(true, true, true, 2, 1, 6) == false,
+          "hot layer on multi-row step (6 > max_rows=1) MUST NOT bypass lookahead I/O");
+    CHECK(stage2_bypasses_lookahead(true, true, true, 2, 6, 6) == true,
+          "hot layer on multi-row step (6 <= max_rows=6) bypasses lookahead I/O");
+    CHECK(stage2_bypasses_lookahead(true, false, true, 0, 6, 1) == false,
+          "no allocated Stage-2 tables (e.g. dual-HTP disabled) MUST NOT bypass lookahead");
+    CHECK(stage2_bypasses_lookahead(false, true, true, 0, 6, 1) == false,
+          "Stage-2 disabled MUST NOT bypass lookahead");
+    CHECK(stage2_bypasses_lookahead(true, true, true, 0, 6, 0) == false,
+          "invalid step_n_rows<=0 MUST NOT bypass lookahead");
 }
 
 int main() {
     test_single_and_multi_htp_grouping();
     test_second_device_oom_fail_closed_cleanup();
     test_stage2_auto_policy();
+    test_stage2_residency_and_lookahead_bypass();
     std::printf("test-moe-dsp-slot-tables: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
