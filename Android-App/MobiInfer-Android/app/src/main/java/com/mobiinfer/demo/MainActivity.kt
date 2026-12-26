@@ -457,7 +457,11 @@ class MainActivity : AppCompatActivity() {
             onCollapseAppBar = ::collapseAppBar,
             onEnableInput = ::enableInput,
             onShowLoading = { show -> showLoading(show) },
-            onSyncSelectedModelUi = ::syncSelectedModelUi,
+            onToolbarModelSelected = {
+                syncSelectedModelUi()
+                // Switching back to the resident model emits no new ModelReady.
+                restorePendingConversationIfReady()
+            },
             onUpdateUIForModelType = ::updateUIForModelType,
             onShowDownloadPrompt = ::showDownloadPrompt,
             onRemoveMessage = ::removeMessage,
@@ -719,8 +723,7 @@ class MainActivity : AppCompatActivity() {
                     !isBusy() &&
                     !isLoadingConversation
                 ) {
-                    val restoring = isActivityResumed &&
-                        restorePendingConversationIfReady(LlamaEngine.getSelectedModel(applicationContext).id)
+                    val restoring = isActivityResumed && restorePendingConversationIfReady()
                     if (!restoring && !etInput.isEnabled) {
                         enableInput(true)
                     }
@@ -907,14 +910,15 @@ class MainActivity : AppCompatActivity() {
             // Cancellation can return before a native turn finishes writing its state.
             // Keep the reset pending until the resident model is ready again.
             val state = if (::engine.isInitialized) engine.state.value else null
-            pendingRestore = state is LlamaState.PrefillingImage ||
+            pendingRestore = state is LlamaState.ModelReady ||
+                state is LlamaState.PrefillingImage ||
                 state is LlamaState.ProcessingUserPrompt ||
                 state is LlamaState.Generating ||
                 state is LlamaState.ProcessingSystemPrompt
-            when {
-                pendingRestore -> enableInput(false)
-                state is LlamaState.ModelReady -> clearEngineContext()
-                !isBusy() -> enableInput(true)
+            if (pendingRestore && state !is LlamaState.ModelReady) {
+                enableInput(false)
+            } else if (!restorePendingConversationIfReady() && !isBusy()) {
+                enableInput(true)
             }
             conversationLoadJob = lifecycleScope.launch {
                 val list = withContext(ConversationStore.ioDispatcher) {
@@ -923,7 +927,7 @@ class MainActivity : AppCompatActivity() {
                 if (loadToken != conversationLoadToken || isDestroyed || isFinishing) return@launch
                 conversationDrawerController.submitList(list, currentConversationId)
                 // A short-lived busy state may be conflated by the state observer.
-                restorePendingConversationIfReady(selectedModel.id)
+                restorePendingConversationIfReady()
             }
             return
         }
@@ -966,7 +970,7 @@ class MainActivity : AppCompatActivity() {
             conversationDrawerController.submitList(list, currentConversationId)
 
             pendingRestore = restoreContext
-            if (!restorePendingConversationIfReady(selectedModel.id) && !isBusy()) {
+            if (!restorePendingConversationIfReady() && !isBusy()) {
                 enableInput(true)
             }
         }
@@ -982,12 +986,12 @@ class MainActivity : AppCompatActivity() {
 
     private fun persistDuringStreaming() = conversationDrawerController.persistDuringStreaming()
 
-    private fun restorePendingConversationIfReady(selectedModelId: String): Boolean {
+    private fun restorePendingConversationIfReady(): Boolean {
         if (!pendingRestore || !::engine.isInitialized ||
             !MainActivityLifecycleGuard.shouldRunObserverContextSync(
                 engineIsReady = engine.isReady,
                 engineLoadedModelId = loadedModelId,
-                selectedModelId = selectedModelId,
+                selectedModelId = LlamaEngine.getSelectedModel(applicationContext).id,
                 isInlineModelLoad = isInlineModelLoadActive(),
                 isQuietReload = isQuietReloadActive(),
                 isDefaultModelLoad = isDefaultModelLoadActive(),
@@ -2062,7 +2066,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
         if (!prepareChatAfterSettingsLoad()) {
-            restorePendingConversationIfReady(selectedOnResume.id)
+            restorePendingConversationIfReady()
         }
     }
 

@@ -4,6 +4,7 @@ import android.os.SystemClock
 import android.view.inspector.WindowInspector
 import android.widget.Button
 import android.widget.EditText
+import android.widget.ListPopupWindow
 import androidx.lifecycle.Lifecycle
 import androidx.recyclerview.widget.RecyclerView
 import androidx.test.core.app.ActivityScenario
@@ -44,11 +45,32 @@ class ConversationInlineSendTest {
     @Test
     fun freshDraftClearsLateImageAfterCancelledPrefill() = checkEmptySwitch(fresh = true)
 
+    @Test
+    fun returningToResidentModelAfterChatSwitchResetsItsContext() =
+        checkEmptySwitch(fresh = false, switchModel = true)
+
+    @Test
+    fun returningToResidentModelInNewDraftResetsItsContext() =
+        checkEmptySwitch(fresh = true, switchModel = true)
+
+    private fun MainActivity.selectFromToolbar(id: String) {
+        val models = ModelInfo.availableModelsFor(LlamaEngine.getActiveBackend())
+        assertTrue(findViewById<android.view.View>(R.id.btn_model_select).performClick())
+        val popup = ChatModelSessionCoordinator::class.java.getDeclaredField("activeModelSelectorPopup")
+            .apply { isAccessible = true }.get(modelSessionCoordinator) as ListPopupWindow
+        assertTrue(popup.performItemClick(models.indexOfFirst { it.id == id }))
+        assertEquals(id, LlamaEngine.getSelectedModel(app).id)
+    }
+
     // The model must be staged in the isolated install. Pause the inline send
     // after replay, with real A history but no active inference on the engine.
-    private fun checkEmptySwitch(fresh: Boolean) = withChats { scenario ->
+    private fun checkEmptySwitch(fresh: Boolean, switchModel: Boolean = false) = withChats { scenario ->
         val model = LlamaEngine.getSelectedModel(app)
         assumeTrue(LlamaEngine.modelsExist(app, model))
+        val other = ModelInfo.availableModelsFor(LlamaEngine.getActiveBackend()).firstOrNull {
+            it.id != model.id && !it.isImage && !it.isTts
+        }
+        assumeTrue(!switchModel || other != null)
         val engine = LlamaEngine.getInstance(app)
         val bridge = LlamaEngine::class.java.getDeclaredField("serverFirstBridge")
             .apply { isAccessible = true }.get(engine) as ServerFirstChatBridge
@@ -75,7 +97,10 @@ class ConversationInlineSendTest {
             runBlocking { withTimeout(120_000) { restored.await() } }
             assertTrue(bridge.hasCommittedTurns())
             scenario.onActivity { activity ->
-                if (fresh) {
+                if (switchModel) {
+                    activity.selectFromToolbar(requireNotNull(other).id)
+                    activity.call("openConversation", cancelled, !fresh, fresh)
+                } else if (fresh) {
                     // Simulate the native completion during one main-loop iteration.
                     // StateFlow observers may see only ModelReady.
                     @Suppress("UNCHECKED_CAST")
@@ -95,6 +120,13 @@ class ConversationInlineSendTest {
                 }
             }
             scenario.awaitChat(cancelled)
+            if (switchModel) {
+                scenario.await("conversation drawer") {
+                    (field("conversationLoadJob").get(it) as? Job)?.isActive != true
+                }
+                assertTrue(bridge.hasCommittedTurns())
+                scenario.onActivity { it.selectFromToolbar(model.id) }
+            }
             scenario.await("empty history reset") {
                 (field("conversationLoadJob").get(it) as? Job)?.isActive != true &&
                     field("contextRefreshJob").get(it) == null && engine.isReady &&
@@ -103,6 +135,7 @@ class ConversationInlineSendTest {
             assertFalse(bridge.hasCommittedTurns())
             assertFalse(bridge.hasPendingImages())
         } finally {
+            if (switchModel) LlamaEngine.setSelectedModel(app, model.id)
             scenario.onActivity { it.call("openConversation", b, false, false) }
             scenario.awaitChat(b)
             drainWrites()

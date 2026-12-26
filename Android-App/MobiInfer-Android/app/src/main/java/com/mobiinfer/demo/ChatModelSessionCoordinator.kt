@@ -64,7 +64,7 @@ internal class ChatModelSessionCoordinator(
     private val onCollapseAppBar: () -> Unit,
     private val onEnableInput: (Boolean) -> Unit,
     private val onShowLoading: (Boolean) -> Unit,
-    private val onSyncSelectedModelUi: () -> Unit,
+    private val onToolbarModelSelected: () -> Unit,
     private val onUpdateUIForModelType: () -> Unit,
     private val onShowDownloadPrompt: (ModelInfo) -> Unit,
     private val onRemoveMessage: (Long) -> Unit,
@@ -233,7 +233,7 @@ internal class ChatModelSessionCoordinator(
                 activity.lifecycleScope.launch { engineProvider().stopLocalApi() }
             }
             LlamaEngine.setSelectedModel(activity, model.id)
-            onSyncSelectedModelUi()
+            onToolbarModelSelected()
             onUpdateUIForModelType()
             if (!LlamaEngine.modelsExist(activity, model)) {
                 Toast.makeText(activity, R.string.model_not_downloaded_hint, Toast.LENGTH_SHORT).show()
@@ -303,7 +303,9 @@ internal class ChatModelSessionCoordinator(
                 "system prompt out of date (applied=$lastSystemPromptHadImageTool): reloading"
             )
         }
-        return MainActivityLifecycleGuard.shouldReuseLoadedModel(
+        // A lazy model switch can leave the previous conversation resident
+        // until the selected model matches again. This also gates media sends.
+        return !isPendingRestore() && MainActivityLifecycleGuard.shouldReuseLoadedModel(
             activityModelReady = isModelReady(),
             engineInitialized = engineInitialized,
             engineIsReady = engine != null && engine.isReady,
