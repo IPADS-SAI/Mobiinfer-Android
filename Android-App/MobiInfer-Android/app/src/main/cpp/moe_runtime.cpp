@@ -910,7 +910,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
         }
     }
     if (use_v75_dual_htp_defaults) {
-        nlohmann::json defaults = {{"cache_slots", 96}, {"dspark", true},
+        nlohmann::json defaults = {{"dspark", true},
             {"draft", mobiinfer::kQwen4V75DflashDraft}, {"draft_n_base", 2}, {"draft_n_max", 3},
             {"ubatch", 4}, {"bank", 32}, {"draft_p_min", 0.4}, {"spec_io_adaptive", false}};
         if (has_runtime_config) {
@@ -1465,6 +1465,10 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     }
     probe.phase_reuse = phase_reuse && !dynamic_window && !chunk_paging_on && arch_supports_elastic;
     probe.chunk_paging = chunk_paging_on;
+    // Leave the automatic v75 window eligible for vision memory replanning.
+    if (use_v75_dual_htp_defaults && benchmark_cache_slots == -1) {
+        probe.fixed_cache_cap = 96;
+    }
     probe.shared_pf_dec_pool = shared_pf_dec_pool_on;
     probe.low_ram_slimming = !low_vmem && memory_budget_mb <= kLowRamSlimmingMaxBudgetMb;
 

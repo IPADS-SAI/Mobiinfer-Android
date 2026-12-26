@@ -71,6 +71,7 @@ struct MoeMemoryProbe {
     bool ddtree_enabled = false;         // Tree-verify speculative decoding (disables linear deferred-commit GDN)
     int requested_bank = 0;              // Optional explicit prefill bank slot count override (0 = default 256)
     int requested_ubatch = 0;            // Optional explicit ubatch override (0 = auto)
+    int fixed_cache_cap = 0;             // Optional non-paged profile ceiling, excluding prefetch
 
     int attention_layers() const {
         if (n_attention_layers >= 0) {
@@ -968,6 +969,11 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
             if (aligned - pf >= min_slots) {
                 tw = aligned;
             }
+        }
+        // A device profile may lower the automatic cache size. It must not
+        // raise a smaller budget or invalidate a paged window's geometry.
+        if (!probe.chunk_paging && probe.fixed_cache_cap >= min_slots && tw - pf > probe.fixed_cache_cap) {
+            tw = probe.fixed_cache_cap + pf;
         }
         out_total_w = tw;
         out_prefetch = pf;
