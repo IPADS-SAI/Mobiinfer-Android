@@ -756,6 +756,67 @@ int main() {
             srv.stop();
         }
 
+        auto check_slot_pair = [&](server_context & ctx, const std::string & store, bool require_draft) {
+            // A stale draft can have exactly the same length as the restored target.
+            // Use normal slot saves for two independent prompts, then swap the draft.
+            const auto file_a = tmp.path / "prompt-a.bin";
+            const auto file_b = tmp.path / "prompt-b.bin";
+            auto slot_action = [&](server_task_type type, const std::filesystem::path & path, bool reject = false) {
+                auto rd = ctx.get_response_reader();
+                server_task task(type);
+                task.id = rd.get_new_id();
+                task.slot_action.id_slot = 0;
+                task.slot_action.filename = path.filename().string();
+                task.slot_action.filepath = path.string();
+                rd.post_task(std::move(task));
+                auto result = rd.next([]() { return false; });
+                if (reject) {
+                    auto * err = dynamic_cast<server_task_result_error *>(result.get());
+                    CHECK_MSG(err && err->err_type == ERROR_TYPE_INVALID_REQUEST,
+                              "slot restore: expected an invalid slot file error");
+                    return;
+                }
+                REQUIRE(result && !result->is_error(), "slot restore: slot action failed");
+                auto * saved = dynamic_cast<server_task_result_slot_save_load *>(result.get());
+                REQUIRE(saved && saved->n_tokens == doc_prefix.size(), "slot restore: unexpected slot size");
+            };
+            ctx.configure_kv_snapshot_store(store, false, 0, 0, 0);
+            (void) run_completion(ctx, doc_prefix, 1, /*cache_prompt=*/true);
+            sync_server_idle(ctx);
+            slot_action(SERVER_TASK_TYPE_SLOT_SAVE, file_a);
+            (void) run_completion(ctx, doc3_prefix, 1, /*cache_prompt=*/true);
+            sync_server_idle(ctx);
+            slot_action(SERVER_TASK_TYPE_SLOT_SAVE, file_b);
+            auto * dft_ctx = ctx.get_draft_context();
+            REQUIRE(dft_ctx, "slot restore: missing draft context");
+            const auto draft_pos = [&]() {
+                return llama_memory_seq_pos_max(llama_get_memory(dft_ctx), 0);
+            };
+            slot_action(SERVER_TASK_TYPE_SLOT_RESTORE, file_a);
+            REQUIRE(draft_pos() == (llama_pos) doc_prefix.size() - 1, "slot restore: paired draft did not load");
+            std::filesystem::copy_file(file_b.string() + ".dft", file_a.string() + ".dft",
+                                       std::filesystem::copy_options::overwrite_existing);
+            slot_action(SERVER_TASK_TYPE_SLOT_RESTORE, file_a, /*reject=*/true);
+            CHECK_MSG(llama_memory_seq_pos_max(llama_get_memory(ctx.get_llama_context()), 0) == -1,
+                      "slot restore: an incomplete pair must clear the target");
+            CHECK_MSG(draft_pos() == -1, "slot restore: stale equal-length draft must be discarded");
+            const auto after_stale = run_completion(ctx, doc_plus_q2, kPredict, /*cache_prompt=*/true);
+            sync_server_idle(ctx);
+            CHECK_MSG(after_stale.n_prompt_tokens_cache == 0,
+                      "slot restore: replay must start at the beginning after rejection");
+            CHECK_MSG(after_stale.tokens == ref_q2_tokens, "slot restore: continuation differs after stale draft");
+            CHECK_MSG(after_stale.n_drafted > 0, "slot restore: draft should rebuild after stale sidecar");
+            CHECK_MSG(llama_memory_seq_pos_min(llama_get_memory(dft_ctx), 0) == 0,
+                      "slot restore: the draft must cover the entire prefix after continuation");
+
+            // A legacy target-only save is still usable with an optional draft.
+            std::filesystem::remove(file_a.string() + ".dft");
+            slot_action(SERVER_TASK_TYPE_SLOT_RESTORE, file_a, require_draft);
+            CHECK_MSG(draft_pos() == -1, "slot restore: previous draft leaked after missing sidecar");
+            slot_action(SERVER_TASK_TYPE_SLOT_RESTORE, file_b);
+            CHECK_MSG(draft_pos() == (llama_pos) doc3_prefix.size() - 1, "slot restore: valid pair retry failed");
+        };
+
         // ── Scenario 4: Speculative decoding (ctx_dft attached) ──────────────
         {
             server_harness spec_srv;
@@ -801,6 +862,8 @@ int main() {
             CHECK_MSG(r_spec_hit2.n_drafted > 0, "speculative server must draft on doc2 restore");
             CHECK_MSG(r_spec_hit2.tokens == ref_doc2_q2_tokens,
                       "speculative doc2 restore must match reference greedy tokens");
+
+            check_slot_pair(spec_srv.ctx, snap_dir, /*require_draft=*/false);
 
             std::printf("[Scenario 4] PASS: speculative ctx_dft clear/resync on snapshot restore (drafted=%d/%d, bit-exact)\n",
                         r_spec_hit.n_drafted, r_spec_hit2.n_drafted);
@@ -903,6 +966,7 @@ int main() {
                 CHECK_MSG(dft_state_bytes_after_hit >= cold_dft_bytes,
                           "Scenario 8B: restored ctx_dft bytes (" + std::to_string(dft_state_bytes_after_hit) +
                           ") must cover full prefix (>= cold " + std::to_string(cold_dft_bytes) + ")");
+                check_slot_pair(df_srv.ctx, dflash_snap_dir, /*require_draft=*/true);
                 df_srv.stop();
             }
 

@@ -248,7 +248,25 @@ void server_context_impl::process_single_task(server_task && task) {
                 tokens.resize(slot->n_ctx);
                 size_t token_count = 0;
                 size_t nread = llama_state_seq_load_file(ctx_tgt, filepath.c_str(), slot->id, tokens.data(), tokens.size(), &token_count);
-                if (nread == 0) {
+                bool invalid_draft = false;
+                if (nread > 0 && ctx_dft && !dft_is_dspine && llama_get_memory(ctx_dft.get()) != nullptr) {
+                    const std::string dft_path = filepath + ".dft";
+                    std::error_code dft_ec;
+                    if (std::filesystem::is_regular_file(dft_path, dft_ec)) {
+                        llama_tokens dft_tokens(slot->n_ctx);
+                        size_t dft_token_count = 0;
+                        const size_t dft_nread = llama_state_seq_load_file(
+                                ctx_dft.get(), dft_path.c_str(), slot->id,
+                                dft_tokens.data(), dft_tokens.size(), &dft_token_count);
+                        // The target and draft are separate files. An interrupted save can
+                        // leave a valid draft for a different prompt of the same length.
+                        invalid_draft = dft_nread == 0 || dft_token_count != token_count ||
+                            !std::equal(tokens.begin(), tokens.begin() + token_count, dft_tokens.begin());
+                    } else {
+                        invalid_draft = token_count > 0 && draft_requires_kv_snapshot(token_count);
+                    }
+                }
+                if (nread == 0 || invalid_draft) {
                     common_context_seq_rm(ctx_tgt, slot->id, -1, -1);
                     if (ctx_dft) {
                         common_context_seq_rm(ctx_dft.get(), slot->id, -1, -1);
@@ -261,22 +279,11 @@ void server_context_impl::process_single_task(server_task && task) {
                     slot->spec_ckpt.clear();
                     slot->prompt_cacheable           = false;
                     slot->kv_snapshot_prefix_pending = false;
-                    send_error(task, "Unable to restore slot, no available space in KV cache or invalid slot save file", ERROR_TYPE_INVALID_REQUEST);
+                    send_error(task, invalid_draft
+                            ? "Unable to restore slot: missing or mismatched draft state"
+                            : "Unable to restore slot, no available space in KV cache or invalid slot save file",
+                            ERROR_TYPE_INVALID_REQUEST);
                     break;
-                }
-                if (ctx_dft && !dft_is_dspine && llama_get_memory(ctx_dft.get()) != nullptr) {
-                    const std::string dft_path = filepath + ".dft";
-                    std::error_code dft_ec;
-                    if (std::filesystem::is_regular_file(dft_path, dft_ec)) {
-                        llama_tokens dft_tokens(slot->n_ctx);
-                        size_t dft_token_count = 0;
-                        const size_t dft_nread = llama_state_seq_load_file(
-                                ctx_dft.get(), dft_path.c_str(), slot->id,
-                                dft_tokens.data(), dft_tokens.size(), &dft_token_count);
-                        if (dft_nread == 0 || dft_token_count != token_count) {
-                            common_context_seq_rm(ctx_dft.get(), slot->id, -1, -1);
-                        }
-                    }
                 }
                 if (spec) {
                     common_speculative_begin(spec.get(), slot->id, {});
