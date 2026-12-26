@@ -115,9 +115,11 @@ jobs:
             -DGGML_OPENMP=OFF -DGGML_NATIVE=OFF -DGGML_CCACHE=OFF \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-          cmake --build build/imagegen-host --parallel 4 --target imagegen
+          cmake --build build/imagegen-host --parallel 4 --target imagegen test-mmap-resilience-propagation
           ldd -r build/imagegen-host/libimagegen.so
           python3 -c 'import ctypes, sys; ctypes.CDLL(sys.argv[1])' build/imagegen-host/libimagegen.so
+          LD_LIBRARY_PATH="build/imagegen-host/bin:build/imagegen-host:${LD_LIBRARY_PATH:-}" \
+            ./build/imagegen-host/test-mmap-resilience-propagation
 
       - name: Show ccache statistics
         if: always()

@@ -78,6 +78,172 @@ inline bool is_high_vmem_hexagon_arch(const std::string & arch) {
     return parse_hexagon_arch_version(arch) >= 81;
 }
 
+inline bool is_tight_vmem_hexagon_arch(const std::string & arch) {
+    const int ver = parse_hexagon_arch_version(arch);
+    return ver > 0 && ver < 79;
+}
+
+// Derives sdcpp's default params_backend spec from the runtime backend spec
+// (case-insensitive key/value parsing):
+//   - te=HTP*        -> "diffusion=disk,te=disk,vae=<HTP0|cpu>"
+//   - diffusion=HTP* -> "diffusion=disk,te=cpu,vae=<HTP0|cpu>" (e.g. te=CPU fallback)
+//   - otherwise      -> "" (defer to sdcpp auto-fit)
+// VAE params stay on HTP0 when VAE runs on HTP/default/auto (preserving #546's
+// direct HTP0 VAE weight load), and fall back to cpu when VAE is explicitly non-HTP.
+inline std::string derive_default_params_backend(const std::string & backend) {
+    if (backend.empty()) {
+        return {};
+    }
+    auto trim_lower = [](const std::string & s, size_t b, size_t e) {
+        while (b < e && std::isspace(static_cast<unsigned char>(s[b]))) ++b;
+        while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1]))) --e;
+        std::string out = s.substr(b, e - b);
+        for (char & c : out) {
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        }
+        return out;
+    };
+
+    std::string default_val;
+    std::string te_val;
+    std::string diffusion_val;
+    std::string vae_val;
+
+    size_t pos = 0;
+    while (pos <= backend.size()) {
+        const size_t comma = backend.find(',', pos);
+        const size_t end = (comma == std::string::npos) ? backend.size() : comma;
+        const size_t eq = backend.find('=', pos);
+        if (eq != std::string::npos && eq < end) {
+            const std::string key = trim_lower(backend, pos, eq);
+            const std::string val = trim_lower(backend, eq + 1, end);
+            if (key == "all" || key == "default" || key == "*") {
+                default_val = val;
+            } else if (key == "te" || key == "clip" || key == "text" || key == "textencoder") {
+                te_val = val;
+            } else if (key == "diffusion" || key == "model" || key == "unet" || key == "dit") {
+                diffusion_val = val;
+            } else if (key == "vae" || key == "firststage" || key == "autoencoder" || key == "tae") {
+                vae_val = val;
+            }
+        } else {
+            const std::string val = trim_lower(backend, pos, end);
+            if (!val.empty()) {
+                default_val = val;
+            }
+        }
+        if (comma == std::string::npos) {
+            break;
+        }
+        pos = comma + 1;
+    }
+
+    const std::string & eff_te = te_val.empty() ? default_val : te_val;
+    const std::string & eff_diffusion = diffusion_val.empty() ? default_val : diffusion_val;
+    const std::string & eff_vae = vae_val.empty() ? default_val : vae_val;
+
+    const bool te_is_htp = eff_te.rfind("htp", 0) == 0;
+    const bool diffusion_is_htp = eff_diffusion.rfind("htp", 0) == 0;
+    const bool vae_on_htp = eff_vae.empty() || eff_vae == "default" || eff_vae == "auto" ||
+                            eff_vae.rfind("htp", 0) == 0;
+    const char * vae_param = vae_on_htp ? "HTP0" : "cpu";
+
+    if (te_is_htp) {
+        return std::string("diffusion=disk,te=disk,vae=") + vae_param;
+    }
+    if (diffusion_is_htp) {
+        return std::string("diffusion=disk,te=cpu,vae=") + vae_param;
+    }
+    return {};
+}
+
+struct GenerationFinalizeResult {
+    bool        ok = false;
+    std::string error;
+    std::string failing_module;
+};
+
+// Extract the explicit module tag ("te", "dit", "vae", "unknown") from a
+// finalize_generation_outcome() error string (e.g. "generate_image failed (module=dit, ...)").
+// Returns empty string if absent or malformed.
+inline std::string extract_failing_module(const std::string & error_msg) {
+    const std::string prefix = "module=";
+    size_t pos = error_msg.find(prefix);
+    while (pos != std::string::npos) {
+        const bool boundary_ok = (pos == 0) ||
+            (!std::isalnum(static_cast<unsigned char>(error_msg[pos - 1])) &&
+             error_msg[pos - 1] != '_');
+        if (boundary_ok) {
+            size_t start = pos + prefix.size();
+            size_t end   = start;
+            while (end < error_msg.size() &&
+                   (std::isalnum(static_cast<unsigned char>(error_msg[end])) ||
+                    error_msg[end] == '_' || error_msg[end] == '-')) {
+                ++end;
+            }
+            if (end > start) {
+                std::string mod = error_msg.substr(start, end - start);
+                for (char & c : mod) {
+                    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                }
+                return mod;
+            }
+        }
+        pos = error_msg.find(prefix, pos + 1);
+    }
+    return {};
+}
+
+// Finalizes a generate_image() call:
+//   - On failure or empty result, NEVER announces STAGE_DECODING (announcing
+//     decoding after an encoding failure falsely marks sampling/decoding as
+//     reached and suppresses te=CPU fallback), embeds the directly attributed
+//     failing module (`module=te|dit|vae|unknown`) so callers never have to
+//     infer the failing module from previews, and reports "cancelled" or a
+//     structured failure summary.
+//   - On success, invokes announce_decoding() once so non-tiled VAE decodes
+//     still record a decoding phase boundary.
+template <typename AnnounceDecodingFn>
+inline GenerationFinalizeResult finalize_generation_outcome(
+        bool                 generated,
+        bool                 has_result,
+        bool                 cancel_requested,
+        const std::string &  captured_error,
+        int                  step_calls,
+        int                  preview_calls,
+        AnnounceDecodingFn && announce_decoding,
+        const std::string &  failing_module = "unknown") {
+    GenerationFinalizeResult out;
+    if (!generated || !has_result) {
+        out.ok = false;
+        if (cancel_requested) {
+            out.error = "cancelled";
+            return out;
+        }
+        std::string norm_mod = failing_module.empty() ? std::string("unknown") : failing_module;
+        for (char & c : norm_mod) {
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        }
+        out.failing_module = norm_mod;
+        out.error = "generate_image failed (module=" + norm_mod +
+                    ", steps seen=" + std::to_string(step_calls) +
+                    ", previews=" + std::to_string(preview_calls);
+        if (!captured_error.empty()) {
+            out.error += ", ";
+            if (captured_error.size() > 240) {
+                out.error.append(captured_error, 0, 240);
+            } else {
+                out.error += captured_error;
+            }
+        }
+        out.error += ")";
+        return out;
+    }
+    announce_decoding();
+    out.ok = true;
+    return out;
+}
+
 // Parse explicit boolean override strings:
 //   "1" / "true" / "on"  (case-insensitive, trimmed) -> 1
 //   "0" / "false" / "off" (case-insensitive, trimmed) -> 0
@@ -177,6 +343,8 @@ struct ImagegenHexagonEnvPolicy {
     std::string mbuf;
     std::string oppoll;
     int64_t     mbuf_dyn_bytes = 0;
+    int32_t     capacity_margin_mb = 64;
+    int32_t     te_cut_stride = 24;
     bool        mbuf_overridden = false;
     bool        oppoll_overridden = false;
 };
@@ -231,6 +399,18 @@ inline ImagegenHexagonEnvPolicy resolve_imagegen_hexagon_env(
         // Keep OPPOLL=0 for imagegen (long DiT/VAE graph ops do not benefit
         // from LLM busy-polling and avoid unnecessary CPU/thermal contention).
         out.oppoll = "0";
+    }
+
+    // Tight 32-bit SMMU windows (v73/v75, arch < 79) need larger budget margin
+    // and finer 8-layer TE segmentation (~1.13 GiB/seg) to leave room for
+    // compute/scratch buffers and avoid fastrpc_mmap -EINVAL. High-tier archs
+    // (v79/v81/v85) keep 64 MiB margin and 24-layer preferred stride unchanged.
+    if (is_tight_vmem_hexagon_arch(hexagon_arch)) {
+        out.capacity_margin_mb = 192;
+        out.te_cut_stride = out.mbuf_overridden ? 24 : 8;
+    } else {
+        out.capacity_margin_mb = 64;
+        out.te_cut_stride = 24;
     }
     return out;
 }

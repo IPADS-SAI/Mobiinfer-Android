@@ -1170,6 +1170,12 @@ endif()
 llama_test(test-htp-repack-partial)
 set_tests_properties(test-htp-repack-partial PROPERTIES TIMEOUT 60)
 
+add_executable(test-image-policy ../tools/imagegen/test_image_policy.cpp)
+target_include_directories(test-image-policy PRIVATE ${PROJECT_SOURCE_DIR}/tools/imagegen)
+target_compile_features(test-image-policy PRIVATE cxx_std_17)
+llama_test(test-image-policy)
+set_tests_properties(test-image-policy PROPERTIES TIMEOUT 30)
+
 # -----------------------------------------------------------------------------
 # Single source of truth for MobiInfer offline host CI CTest labels:
 #   - mobi-l0   : run by `scripts/run-regression-suite.sh --tier L0` and Core CI `host`
@@ -1199,6 +1205,7 @@ set(MOBI_L0_CTESTS
     test-htp-prof-contract
     test-htp-repack-partial
     test-htp-slab-table
+    test-image-policy
     test-jni-c-abi-guard
     test-jni-utf8
     test-kv-cells

@@ -54,6 +54,9 @@ thread_local imagegen_stage_t tls_stage = IMAGEGEN_STAGE_LOADING;
 // Set at the first preview of the sampling pass, so nothing before it can be
 // mistaken for denoising.
 thread_local bool tls_sampling_seen = false;
+// Set when the caller's step callback asks to cancel the active draw so
+// cancellation is reported distinctly from native backend errors.
+thread_local bool tls_cancel_requested = false;
 // Set only while imagegen_init() builds the context; the step callback uses it
 // to forward weight-loading progress through imagegen_params::on_load_step.
 thread_local const imagegen_params * tls_load_params = nullptr;
@@ -83,6 +86,7 @@ void announce_stage(imagegen_stage_t stage) {
     const imagegen_gen_params * p = tls_params;
     if (p != nullptr && p->on_step != nullptr) {
         if (!p->on_step(0, static_cast<int>(stage), 0, 0, 0.0, p->on_step_user_data)) {
+            tls_cancel_requested = true;
             if (g_active_ctx != nullptr && g_active_ctx->sd != nullptr) {
                 sd_cancel_generation(g_active_ctx->sd, SD_CANCEL_ALL);
             }
@@ -124,6 +128,42 @@ void imagegen_trace(const char * fmt, ...) {
     cb(msg, data);
 }
 
+bool is_high_signal_htp_failure(const std::string & line) {
+    return line.find("fastrpc_mmap") != std::string::npos ||
+           line.find("buffer mapping failed") != std::string::npos ||
+           line.find("MMAP-FAILED") != std::string::npos ||
+           line.find("graph-compute failed") != std::string::npos ||
+           line.find("GGML_STATUS_ALLOC_FAILED") != std::string::npos ||
+           line.find("session tainted") != std::string::npos ||
+           line.find("fatal DSP error") != std::string::npos ||
+           line.find("synchronize failed") != std::string::npos;
+}
+
+std::string sanitize_error_snippet(const char * text, size_t max_len) {
+    std::string out;
+    if (text == nullptr) {
+        return out;
+    }
+    out.reserve(std::min<size_t>(std::strlen(text), max_len));
+    bool prev_space = true;
+    for (const char * p = text; *p != '\0' && out.size() < max_len; ++p) {
+        unsigned char ch = static_cast<unsigned char>(*p);
+        if (ch == '\n' || ch == '\r' || ch == '\t' || ch == ' ') {
+            if (!prev_space) {
+                out.push_back(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push_back(static_cast<char>(ch));
+            prev_space = false;
+        }
+    }
+    while (!out.empty() && out.back() == ' ') {
+        out.pop_back();
+    }
+    return out;
+}
+
 // sdcpp drops every LOG_* line unless a log callback is installed
 // (sd_log_dispatch returns early on a null callback), so without this the
 // phase boundaries and memory accounting only exist in the source. Forwarded
@@ -135,6 +175,18 @@ void sdcpp_log_bridge(sd_log_level_t level, const char * text, void * /*data*/) 
     c_abi_guard::c_abi_catch_all_void([&]() {
         if (text == nullptr) {
             return;
+        }
+        // Capture the first/most-specific SD_LOG_ERROR during an active draw even
+        // when no trace hook is installed so imagegen_generate() can report root
+        // causes (such as fastrpc_mmap / buffer mapping failed) to callers.
+        if (g_active_ctx != nullptr && level == SD_LOG_ERROR) {
+            const std::string snippet = sanitize_error_snippet(text, 220);
+            if (!snippet.empty()) {
+                if (tls_last_failure.empty() ||
+                    (is_high_signal_htp_failure(snippet) && !is_high_signal_htp_failure(tls_last_failure))) {
+                    tls_last_failure = snippet;
+                }
+            }
         }
         imagegen_trace_cb cb   = nullptr;
         void *            data = nullptr;
@@ -266,12 +318,17 @@ void step_cb(int step, int steps, float /*secs*/, void * /*data*/) {
                 return;
             }
             const bool decoding = sd_progress_get_stage() == SD_PROGRESS_STAGE_DECODING;
+            const bool in_dit   = sd_exec_module_get_current() == SD_EXEC_MODULE_DIT;
             // The decode announces itself here, on its first tile, because the line
             // below the generate_image() call runs only after the whole decode is
             // done - announcing there made the phase look 11 ms long and dumped all of
-            // its real cost into denoising.
+            // its real cost into denoising. Similarly, announce SAMPLING as soon as
+            // DiT execution reports progress rather than waiting for the first preview.
             if (decoding) {
                 announce_stage(IMAGEGEN_STAGE_DECODING);
+            } else if (in_dit && !tls_sampling_seen) {
+                tls_sampling_seen = true;
+                announce_stage(IMAGEGEN_STAGE_SAMPLING);
             }
             // The real weight load happens in imagegen_init() and is forwarded through
             // on_load_step, so it never reaches this point. By the time a draw runs,
@@ -301,6 +358,7 @@ void step_cb(int step, int steps, float /*secs*/, void * /*data*/) {
                 tls_last_step_us = t;
             }
             if (!p->on_step(pass, stage, step, steps, elapsed, p->on_step_user_data)) {
+                tls_cancel_requested = true;
                 if (g_active_ctx != nullptr && g_active_ctx->sd != nullptr) {
                     sd_cancel_generation(g_active_ctx->sd, SD_CANCEL_ALL);
                 }
@@ -775,55 +833,26 @@ IMAGEGEN_API struct imagegen_ctx * imagegen_init_v2(const struct imagegen_params
                 sp.backend = params->backend;
             }
             sp.enable_mmap                  = params->enable_mmap;
-            // The TE's params must live on the same device it computes on. With
-            // te=HTP0 and te's params on the CPU, every segment stages a second copy
-            // into the DSP and the first one alone overflows the mapping window
-            // (measured: 3842 MB needed vs 3489 MB available). Naming HTP0 for te's
-            // params makes stage_tensors_to_compute_backend a no-op for the encoder.
-            // Setting params_backend disables sdcpp's auto-fit entirely, so the DiT and
-            // VAE choices auto-fit used to make are spelled out as well.
+            // The TE's params must live on the same device it computes on when te=HTP*,
+            // and stream from disk (ResidencyMode::Disk) so completed TE segments are
+            // directly evictable instead of piling up in tight 32-bit HTP windows.
+            // SDBackendManager::params_backend() maps "disk" to runtime_backend(module)
+            // (HTP0), so stage_tensors_to_compute_backend remains a no-op with zero
+            // host staging copy.
             //
-            // The DiT streams from the model file (diffusion=disk) rather than staying
-            // resident in RAM. Measured on a 16 GB device with the FP16 DiT (10.16 GB
-            // against a 4 GiB DSP): RAM-resident runs re-uploaded a whole segment every
-            // step and evicted 472 times, 8374 ms/step; streaming evicts once and takes
-            // 4309 ms/step. Holding those weights resident leaves them competing with
-            // the page cache, so each re-upload re-faults them from storage. A model
-            // that does fit the DSP entirely is not slowed down by this (Q4: 558 ms
-            // resident vs 574 ms streaming, within noise).
-            //
-            // The VAE decode weights live on HTP0 as well when VAE runs on HTP. With
-            // vae=cpu they were preloaded into a host buffer and staged into a second
-            // device buffer at decode; loading straight into HTP0 avoids the extra
-            // host copy/staging step and the step-1 preload join stall.
-            //
-            // Only derived when the caller actually asked for the encoder on the NPU:
-            // naming HTP0 unconditionally would break every CPU/Vulkan caller and any
-            // build without the Hexagon backend, since a params spec that names an
-            // absent device fails context creation. Callers that say nothing keep
-            // sdcpp's auto-fit.
+            // The VAE decode weights live on HTP0 when VAE runs on HTP (default/auto/HTP*),
+            // avoiding the extra host copy/staging step (#546), or on CPU when VAE is
+            // explicitly non-HTP. When te falls back to CPU while diffusion still targets
+            // HTP* (e.g. "diffusion=HTP0,te=CPU,vae=HTP0"), keep diffusion=disk streaming
+            // on HTP0 and place te params on CPU so CPU TE retains fast mmap storage.
             std::string derived_params_backend;
             if (params->params_backend != nullptr && params->params_backend[0] != '\0') {
                 sp.params_backend = params->params_backend;
-            } else if (params->backend != nullptr &&
-                       std::string(params->backend).find("te=HTP") != std::string::npos) {
-                // Keep the caller's VAE device when it explicitly asked for a
-                // non-HTP VAE (for example vae=cpu): naming HTP0 for its params would
-                // mismatch that compute backend. An explicit HTP device or the default
-                // placement can use HTP0 directly.
-                SDBackendAssignment assignment;
-                std::string error;
-                std::string vae_backend;
-                if (sd_parse_backend_assignment(params->backend, &assignment, &error)) {
-                    vae_backend = assignment.get(SDBackendModule::VAE);
+            } else if (params->backend != nullptr) {
+                derived_params_backend = imagegen_policy::derive_default_params_backend(params->backend);
+                if (!derived_params_backend.empty()) {
+                    sp.params_backend = derived_params_backend.c_str();
                 }
-                for (char & c : vae_backend) {
-                    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-                }
-                const bool vae_on_htp = vae_backend.empty() || vae_backend == "default" || vae_backend == "auto" ||
-                                        vae_backend.rfind("htp", 0) == 0;
-                derived_params_backend = std::string("diffusion=disk,te=HTP0,vae=") + (vae_on_htp ? "HTP0" : "cpu");
-                sp.params_backend      = derived_params_backend.c_str();
             }
             // Direct conv is on by default here. sdcpp's probe only accepts it on Vulkan,
             // MUSA and CUDA/ROCm, so on HTP it would never be chosen on its own; the
@@ -997,6 +1026,7 @@ IMAGEGEN_API bool imagegen_generate(imagegen_ctx * ctx,
                 imagegen_ctx *              prev_ctx;
                 imagegen_stage_t            prev_stage;
                 bool                        prev_sampling_seen;
+                bool                        prev_cancel_requested;
                 int64_t                     prev_last_step_us;
                 bool                        completed = false;
                 GenTlsGuard(const imagegen_gen_params * p, imagegen_ctx * c)
@@ -1004,46 +1034,57 @@ IMAGEGEN_API bool imagegen_generate(imagegen_ctx * ctx,
                       prev_ctx(g_active_ctx),
                       prev_stage(tls_stage),
                       prev_sampling_seen(tls_sampling_seen),
+                      prev_cancel_requested(tls_cancel_requested),
                       prev_last_step_us(tls_last_step_us) {
-                    tls_stage         = IMAGEGEN_STAGE_ENCODING;
-                    tls_sampling_seen = false;
-                    tls_params        = p;
-                    tls_last_step_us  = now_us();
-                    g_active_ctx      = c;
+                    tls_stage            = IMAGEGEN_STAGE_ENCODING;
+                    tls_sampling_seen    = false;
+                    tls_cancel_requested = false;
+                    tls_params           = p;
+                    tls_last_step_us     = now_us();
+                    g_active_ctx         = c;
                 }
                 ~GenTlsGuard() {
-                    tls_params        = prev_params;
-                    g_active_ctx      = prev_ctx;
-                    tls_sampling_seen = prev_sampling_seen;
-                    tls_last_step_us  = prev_last_step_us;
-                    tls_stage         = completed ? IMAGEGEN_STAGE_DONE : prev_stage;
+                    tls_params           = prev_params;
+                    g_active_ctx         = prev_ctx;
+                    tls_sampling_seen    = prev_sampling_seen;
+                    tls_cancel_requested = prev_cancel_requested;
+                    tls_last_step_us     = prev_last_step_us;
+                    tls_stage            = completed ? IMAGEGEN_STAGE_DONE : prev_stage;
                 }
             } gen_tls_guard(params, ctx);
 
             // Text encoding happens inside generate_image() before the first preview;
             // the tiled VAE decode happens inside it after the last one. The wrapper
-            // announces ENCODING now, SAMPLING on the first preview, DECODING after
-            // the call returns, so every step number lands in the right phase.
+            // announces ENCODING now, SAMPLING on the first preview, and DECODING only
+            // after a successful generate_image() return (never on failure, otherwise
+            // an encoding failure would falsely report STAGE_DECODING and suppress
+            // te=CPU fallback).
             announce_stage(IMAGEGEN_STAGE_ENCODING);
+            sd_exec_module_reset_failure();
             sd_image_generation_result_t * raw_result = nullptr;
             const bool generated = generate_image(ctx->sd, &gp, &raw_result);
             std::unique_ptr<sd_image_generation_result_t, decltype(&free_sd_image_generation_result)>
                 result_guard(raw_result, &free_sd_image_generation_result);
-            announce_stage(IMAGEGEN_STAGE_DECODING);
-            gen_tls_guard.completed = true;
-            if (!generated || raw_result == nullptr || raw_result->count <= 0) {
-                char detail[256];
-                char tail[200] = "";
-                if (!tls_last_failure.empty()) {
-                    std::snprintf(tail, sizeof(tail), ", %s", tls_last_failure.c_str());
-                }
-                std::snprintf(detail, sizeof(detail),
-                              "generate_image failed (steps seen=%d, previews=%d%s)",
-                              g_step_calls.load(), g_preview_calls.load(), tail);
-                tls_last_failure.assign(detail);
+            const bool has_result = (raw_result != nullptr && raw_result->count > 0);
+            const std::string failing_module =
+                (!generated || !has_result)
+                    ? std::string(sd_exec_module_name(sd_exec_module_get_last_failure()))
+                    : std::string();
+            const auto finalized = imagegen_policy::finalize_generation_outcome(
+                generated,
+                has_result,
+                tls_cancel_requested,
+                tls_last_failure,
+                g_step_calls.load(),
+                g_preview_calls.load(),
+                []() { announce_stage(IMAGEGEN_STAGE_DECODING); },
+                failing_module);
+            if (!finalized.ok) {
+                tls_last_failure = finalized.error;
                 if (err != nullptr) { *err = tls_last_failure.c_str(); }
                 return false;
             }
+            gen_tls_guard.completed = true;
 
             bool ok = false;
             const sd_image_t & img = raw_result->items[0].image;
