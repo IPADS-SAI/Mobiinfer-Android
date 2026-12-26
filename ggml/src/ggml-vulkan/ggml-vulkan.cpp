@@ -3202,10 +3202,11 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
         result.block_rows /= 2;
     }
 
-    // With head sizes above 128, 16 rows per workgroup spill registers on Qualcomm and run about
-    // 40x slower (upstream llama.cpp #30829).
-    if (device->vendor_id == VK_VENDOR_ID_QUALCOMM && (hsk > 128 || hsv > 128)) {
-        result.block_rows = std::min(result.block_rows, 8u);
+    // On 64-wide Adreno, 16 rows corrupt scalar FA at D=128 and KV >= 1024.
+    // Even 8 rows can lose the device for D=72 (D_split=2) and D=256.
+    // Keep the same subgroup layout and cap only the number of rows in a tile.
+    if (device->vendor_id == VK_VENDOR_ID_QUALCOMM) {
+        result.block_rows = ggml_vk_adreno_fa_rows(result.block_rows, result.subgroup_size, hsk, hsv);
     }
 
     // On AMD RDNA, for small head sizes and big batch size the shader uses few registers, so too many subgroups get scheduled
@@ -15554,11 +15555,11 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
             auto bytes = ggml_nbytes(cgraph->nodes[i]->src[0]);
             uint64_t work_bytes = bytes;
             if (is_qcom && cgraph->nodes[i]->src[1] != nullptr) {
-                // Scale submission budget by prompt batch size on Qualcomm Adreno so long prefill
-                // batches flush frequently enough to stay below the Android KGSL GPU hang/TDR limit
-                // without adding extra submits during decode (ne11 == 1).
-                const uint64_t n_cols = (uint64_t)std::max<int64_t>(1, cgraph->nodes[i]->src[1]->ne[1]);
-                work_bytes = bytes * std::max<uint64_t>(1, n_cols / 8u);
+                // Submit long prompts more frequently on Adreno. A single token
+                // selecting multiple experts still has the decode budget.
+                const auto * node = cgraph->nodes[i];
+                work_bytes = bytes * ggml_vk_adreno_matmul_work_scale(
+                    node->op == GGML_OP_MUL_MAT_ID, node->src[1]->ne[1], node->src[1]->ne[2]);
             }
             mul_mat_bytes += work_bytes;
             total_mul_mat_bytes += bytes;
