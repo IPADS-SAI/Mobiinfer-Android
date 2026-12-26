@@ -5984,10 +5984,7 @@ static bool ggml_backend_hexagon_cpy_tensor_async(ggml_backend_t backend_src, gg
     if (sess_src->phys_idx != sess_dst->phys_idx)
         return ggml_hexagon_cpy_tensor_async_phys(backend_src, backend_dst, src, dst);
 
-    static const int virtual_copy_mode = [] {
-        const char * value = std::getenv("GGML_HEXAGON_SYNC_VIRTUAL_COPY");
-        return value ? std::atoi(value) : 0;
-    }();
+    static const int virtual_copy_mode = ggml_hexagon_cfg_resolve_virtual_copy_mode();
     if (virtual_copy_mode == 1) {
         // Use the scheduler's synchronized host copy across virtual sessions.
         return false;
@@ -6182,9 +6179,8 @@ static void ggml_backend_hexagon_event_record(ggml_backend_t backend, ggml_backe
     hex_event->recovery_gen = sess->recovery_gen.load(std::memory_order_acquire);
 
     static const bool virtual_event_seq = [] {
-        const char * enabled = std::getenv("GGML_HEXAGON_VIRTUAL_EVENT_SEQ");
         const auto & devices = g_hexagon_config.devices;
-        return enabled && std::strcmp(enabled, "1") == 0 && !devices.empty() &&
+        return ggml_hexagon_cfg_resolve_virtual_event_seq() && !devices.empty() &&
             std::all_of(devices.begin(), devices.end(), [&](const auto & device) {
                 return device.physical_idx == devices.front().physical_idx && device.mdev_group.empty();
             });

@@ -147,6 +147,23 @@ static inline const char * ggml_hexagon_cfg_lookup_raw(
     return lookup ? lookup(name) : std::getenv(name);
 }
 
+static inline int ggml_hexagon_cfg_resolve_virtual_copy_mode(
+        const ggml_hexagon_env_lookup_fn & lookup = nullptr) {
+    const char * raw = ggml_hexagon_cfg_lookup_raw("GGML_HEXAGON_SYNC_VIRTUAL_COPY", lookup);
+    if (!raw) {
+        return 0;
+    }
+    char * end = nullptr;
+    const long value = std::strtol(raw, &end, 10);
+    return end != raw && *end == '\0' && value >= 1 && value <= 2 ? (int) value : 0;
+}
+
+static inline bool ggml_hexagon_cfg_resolve_virtual_event_seq(
+        const ggml_hexagon_env_lookup_fn & lookup = nullptr) {
+    const char * raw = ggml_hexagon_cfg_lookup_raw("GGML_HEXAGON_VIRTUAL_EVENT_SEQ", lookup);
+    return raw && std::strcmp(raw, "1") == 0;
+}
+
 static inline int ggml_hexagon_cfg_resolve_mm_dense_hvx_max_rows(
         int fallback,
         const ggml_hexagon_env_lookup_fn & lookup = nullptr) {
