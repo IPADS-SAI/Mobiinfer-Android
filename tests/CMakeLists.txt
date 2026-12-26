@@ -275,6 +275,8 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     set_tests_properties(test-spec-adaptive-ngram PROPERTIES TIMEOUT 60)
     llama_build_and_test(test-spec-io-adaptive.cpp)
     set_tests_properties(test-spec-io-adaptive PROPERTIES TIMEOUT 60)
+    llama_build_and_test(test-spec-draft-batch-chunking.cpp)
+    set_tests_properties(test-spec-draft-batch-chunking PROPERTIES TIMEOUT 60)
     llama_build_and_test(test-sampling-248k-fast.cpp)
     llama_build_and_test(test-greedy-argmax-gating.cpp)
     target_include_directories(test-greedy-argmax-gating PRIVATE
@@ -1309,6 +1311,7 @@ set(MOBI_L0_CTESTS
     test-server-thermal-guard
     test-spec-adaptive-ngram
     test-spec-ddtree
+    test-spec-draft-batch-chunking
     test-spec-io-adaptive
     test-spec-runtime-config
     test-vulkan-pipeline

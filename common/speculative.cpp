@@ -201,10 +201,113 @@ int32_t common_speculative_draft_safe_ctx(const llama_context * ctx_dft) {
     return std::max<int32_t>(0, limit);
 }
 
+// Maximum tokens per llama_decode(ctx_dft, ...) call.
+// Respects both llama_n_batch(ctx_dft) and llama_n_ubatch(ctx_dft) so neither
+// GGML_ASSERT(n_tokens_all <= cparams.n_batch) nor the non-causal n_ubatch check can fire.
+int32_t common_speculative_draft_max_chunk(const llama_context * ctx_dft) {
+    if (ctx_dft == nullptr) {
+        return 0;
+    }
+    const uint32_t n_batch = llama_n_batch(ctx_dft);
+    if (n_batch == 0) {
+        return 0;
+    }
+    const uint32_t n_ubatch = llama_n_ubatch(ctx_dft);
+    const uint32_t cap = (n_ubatch > 0 && n_ubatch < n_batch) ? n_ubatch : n_batch;
+    return (cap > (uint32_t) std::numeric_limits<int32_t>::max())
+        ? std::numeric_limits<int32_t>::max()
+        : (int32_t) cap;
+}
+
+bool common_speculative_rope_uses_4d_pos(enum llama_rope_type rope_type) {
+    return rope_type == LLAMA_ROPE_TYPE_MROPE || rope_type == LLAMA_ROPE_TYPE_IMROPE;
+}
+
+void common_speculative_repack_4d_pos_chunk(
+        const llama_pos * src_pos, int32_t total_tokens,
+        int32_t offset, int32_t n_chunk, llama_pos * dst_pos) {
+    if (src_pos == nullptr || dst_pos == nullptr || total_tokens <= 0 || offset < 0 || n_chunk <= 0 ||
+        offset > total_tokens - n_chunk) {
+        return;
+    }
+    for (int32_t axis = 0; axis < 4; ++axis) {
+        std::memcpy(
+                dst_pos + (size_t) axis * (size_t) n_chunk,
+                src_pos + (size_t) axis * (size_t) total_tokens + (size_t) offset,
+                (size_t) n_chunk * sizeof(llama_pos));
+    }
+}
+
+// Decode `batch_in` on `ctx_dft` in chunks of at most `common_speculative_draft_max_chunk(ctx_dft)` tokens.
+// Returns 0 on success, or the first non-zero error code returned by `llama_decode()` (or -1 on invalid args).
+int common_speculative_decode_batch_chunked(llama_context * ctx_dft, const llama_batch & batch_in) {
+    if (batch_in.n_tokens <= 0) {
+        return 0;
+    }
+    if (ctx_dft == nullptr) {
+        return -1;
+    }
+
+    const int32_t max_chunk = common_speculative_draft_max_chunk(ctx_dft);
+    if (max_chunk <= 0) {
+        LOG_ERR("%s: invalid draft batch capacity (n_batch=%u, n_ubatch=%u)\n",
+                __func__, llama_n_batch(ctx_dft), llama_n_ubatch(ctx_dft));
+        return -1;
+    }
+
+    if (batch_in.n_tokens <= max_chunk) {
+        return llama_decode(ctx_dft, batch_in);
+    }
+
+    const llama_model * model_dft = llama_get_model(ctx_dft);
+    const bool has_embd     = (batch_in.embd != nullptr);
+    const bool is_embd_only = has_embd && (batch_in.token == nullptr);
+    const int32_t n_embd_inp = (has_embd && model_dft != nullptr) ? llama_model_n_embd_inp(model_dft) : 0;
+    if (has_embd && n_embd_inp <= 0) {
+        LOG_ERR("%s: cannot chunk embedding batch with invalid draft n_embd_inp=%d\n",
+                __func__, n_embd_inp);
+        return -1;
+    }
+    const llama_rope_type rope_type = model_dft != nullptr ? llama_model_rope_type(model_dft) : LLAMA_ROPE_TYPE_NONE;
+    const bool is_mrope_embd = is_embd_only && batch_in.pos != nullptr &&
+        common_speculative_rope_uses_4d_pos(rope_type);
+    std::vector<llama_pos> mrope_pos;
+    if (is_mrope_embd) {
+        mrope_pos.resize((size_t) 4 * (size_t) max_chunk);
+    }
+
+    for (int32_t offset = 0; offset < batch_in.n_tokens; offset += max_chunk) {
+        const int32_t n_chunk = std::min(max_chunk, batch_in.n_tokens - offset);
+        llama_pos * chunk_pos = batch_in.pos ? (batch_in.pos + offset) : nullptr;
+        if (is_mrope_embd) {
+            common_speculative_repack_4d_pos_chunk(
+                    batch_in.pos, batch_in.n_tokens, offset, n_chunk, mrope_pos.data());
+            chunk_pos = mrope_pos.data();
+        }
+
+        llama_batch chunk = {
+            /* .n_tokens = */ n_chunk,
+            /* .token    = */ batch_in.token    ? (batch_in.token    + offset) : nullptr,
+            /* .embd     = */ has_embd          ? (batch_in.embd     + (size_t) offset * (size_t) n_embd_inp) : nullptr,
+            /* .pos      = */ chunk_pos,
+            /* .n_seq_id = */ batch_in.n_seq_id ? (batch_in.n_seq_id + offset) : nullptr,
+            /* .seq_id   = */ batch_in.seq_id   ? (batch_in.seq_id   + offset) : nullptr,
+            /* .logits   = */ batch_in.logits   ? (batch_in.logits   + offset) : nullptr,
+        };
+        const int ret = llama_decode(ctx_dft, chunk);
+        if (ret != 0) {
+            return ret;
+        }
+    }
+
+    return 0;
+}
+
 struct common_speculative_impl_draft_simple : public common_speculative_impl {
     common_params_speculative_draft params;
 
     llama_batch batch;
+    int32_t     batch_cap = 0;
 
     std::vector<common_sampler_ptr> smpls;
     std::vector<bool> ctx_guard_suspended;
@@ -235,7 +338,8 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
                 ctx_dft ? "yes" : "no",
                 common_speculative_get_devices_str(this->params.devices).c_str());
 
-        batch = llama_batch_init(llama_n_batch(ctx_dft), 0, 1);
+        batch_cap = (int32_t) llama_n_batch(ctx_dft);
+        batch = llama_batch_init(batch_cap, 0, 1);
 
         // TODO: optimize or pass from outside?
         // {
@@ -379,10 +483,25 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
                 }
                 return true;
             }
-            // Mixed token batch: filter out suspended sequences while preserving all active seq_ids per token.
-            llama_batch filtered = llama_batch_init(batch_in.n_tokens, 0, max_seq_per_tok);
+            // Mixed token batch: filter out suspended sequences while preserving all active seq_ids per token,
+            // flushing in chunks of at most max_chunk tokens so ctx_dft never exceeds n_batch/n_ubatch.
+            const int32_t max_chunk = common_speculative_draft_max_chunk(ctx_dft);
+            if (max_chunk <= 0) {
+                LOG_WRN("%s: invalid draft batch capacity (n_batch=%u, n_ubatch=%u); suspending active draft seqs\n",
+                        __func__, llama_n_batch(ctx_dft), llama_n_ubatch(ctx_dft));
+                for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                    if (active_seqs[seq_id]) {
+                        ctx_guard_suspended[seq_id] = true;
+                        llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
+                    }
+                }
+                return true;
+            }
+            const int32_t filtered_cap = std::min(batch_in.n_tokens, max_chunk);
+            llama_batch filtered = llama_batch_init(filtered_cap, 0, max_seq_per_tok);
             std::vector<llama_seq_id> keep_seqs;
             keep_seqs.reserve((size_t) max_seq_per_tok);
+            int ret = 0;
             for (int32_t k = 0; k < batch_in.n_tokens; ++k) {
                 keep_seqs.clear();
                 const int32_t ns = batch_in.n_seq_id ? batch_in.n_seq_id[k] : 1;
@@ -398,8 +517,17 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
                 const llama_pos pos = batch_in.pos ? batch_in.pos[k] : (llama_pos) k;
                 const bool want_logits = batch_in.logits ? (batch_in.logits[k] != 0) : false;
                 common_batch_add(filtered, batch_in.token[k], pos, keep_seqs, want_logits);
+                if (filtered.n_tokens == filtered_cap) {
+                    ret = llama_decode(ctx_dft, filtered);
+                    common_batch_clear(filtered);
+                    if (ret != 0) {
+                        break;
+                    }
+                }
             }
-            const int ret = filtered.n_tokens > 0 ? llama_decode(ctx_dft, filtered) : 0;
+            if (ret == 0 && filtered.n_tokens > 0) {
+                ret = llama_decode(ctx_dft, filtered);
+            }
             llama_batch_free(filtered);
             if (ret != 0) {
                 LOG_WRN("%s: filtered draft batch decode failed (ret=%d); suspending active draft seqs\n", __func__, ret);
@@ -413,7 +541,7 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
             return true;
         }
 
-        const int ret = llama_decode(ctx_dft, batch_in);
+        const int ret = common_speculative_decode_batch_chunked(ctx_dft, batch_in);
 
         if (ret != 0) {
             LOG_WRN("%s: failed to decode draft batch, ret = %d; suspending draft for lossless target fallback\n", __func__, ret);
@@ -441,6 +569,7 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
             draft_probs.resize(n_seq);
         }
 
+        const int32_t max_draft_batch = std::min(batch_cap, common_speculative_draft_max_chunk(ctx_dft));
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
             ngram_last_step[seq_id] = 0;
@@ -473,6 +602,13 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
                     ngram_last_step[seq_id] = 1;
                     continue;
                 }
+            }
+
+            if (batch.n_tokens >= max_draft_batch) {
+                LOG_WRN("%s: draft batch capacity (%d) reached; skipping neural draft for seq %d\n",
+                        __func__, max_draft_batch, (int) seq_id);
+                dp.result->clear();
+                continue;
             }
 
             n_drafting++;
@@ -664,6 +800,7 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
 struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
     common_params_speculative_draft params;
     llama_batch batch;
+    int32_t     batch_cap = 0;
 
     std::vector<common_sampler_ptr> smpls;
 
@@ -713,6 +850,7 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
         n_embd_enc = (int32_t) target_layer_ids_n * n_embd_tgt;
 
         const int32_t n_b = (int32_t) llama_n_batch(ctx_dft);
+        batch_cap = n_b;
         batch = llama_batch_init(/*n_tokens=*/ n_b, /*embd=*/ n_embd_dec, /*n_seq_max=*/ 1);
         // llama_batch_init allocates only one of token/embd; eagle3 decoder needs both.
         // TODO: fix, how to call without malloc
@@ -828,6 +966,10 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
         // llama_encode() requires the full encoder batch to fit in n_ubatch.
         // Allow batch > ubatch: eagle3's per-token encoder can be chunked safely.
         const int32_t n_ubatch_dft = (int32_t) llama_n_ubatch(ctx_dft);
+        if (n_ubatch_dft <= 0) {
+            LOG_ERR("%s: invalid draft n_ubatch=%d\n", __func__, n_ubatch_dft);
+            return false;
+        }
         for (int32_t i = 0; i < n_tokens; i += n_ubatch_dft) {
             const int32_t n_chunk = std::min(n_ubatch_dft, n_tokens - i);
 
@@ -870,7 +1012,29 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
         //       deferred boundary, completed by the next process() or draft() call.
         //   (c) refresh deferred state — stash this ubatch's full g_embd into verify_g,
         //       update pending_g_last / pending_pos_last to the last row.
+        const int32_t max_chunk = std::min(batch_cap, common_speculative_draft_max_chunk(ctx_dft));
+        if (max_chunk <= 0) {
+            LOG_ERR("%s: invalid draft batch capacity (n_batch=%u, n_ubatch=%u)\n",
+                    __func__, llama_n_batch(ctx_dft), llama_n_ubatch(ctx_dft));
+            return false;
+        }
+
         common_batch_clear(batch);
+
+        auto flush_decode = [&]() -> bool {
+            if (batch.n_tokens <= 0) {
+                return true;
+            }
+            const int32_t rc = llama_decode(ctx_dft, batch);
+            if (rc != 0) {
+                LOG_ERR("%s: llama_decode(ctx_dft) failed rc=%d (n_tokens=%d, first_pos=%d)\n",
+                        __func__, rc, (int) batch.n_tokens, (int) batch.pos[0]);
+                common_batch_clear(batch);
+                return false;
+            }
+            common_batch_clear(batch);
+            return true;
+        };
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             const int32_t beg = i_batch_beg[seq_id];
@@ -888,6 +1052,9 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
             if (pending_pos >= 0 && pending_pos + 1 == batch_in.pos[beg]) {
                 const llama_pos dft_pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
                 if (pending_pos > dft_pos_max) {
+                    if (batch.n_tokens >= max_chunk && !flush_decode()) {
+                        return false;
+                    }
                     common_batch_add(batch, batch_in.token[beg], pending_pos, { seq_id }, /*logits=*/ false);
                     std::memcpy(batch.embd + (size_t) (batch.n_tokens - 1) * n_embd_dec,
                                 pending_g_last[seq_id].data(), row_bytes);
@@ -895,12 +1062,26 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
             }
 
             for (int32_t k = beg; k < end; ++k) {
+                if (batch.n_tokens >= max_chunk && !flush_decode()) {
+                    return false;
+                }
                 common_batch_add(batch, batch_in.token[k + 1], batch_in.pos[k], { seq_id }, /*logits=*/ false);
                 std::memcpy(batch.embd + (size_t) (batch.n_tokens - 1) * n_embd_dec,
                             g_embd + (size_t) k * n_embd_dec, row_bytes);
             }
+        }
 
-            // refresh deferred state
+        if (!flush_decode()) {
+            return false;
+        }
+
+        // refresh deferred state only after all decoder chunks succeed
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            const int32_t beg = i_batch_beg[seq_id];
+            const int32_t end = i_batch_end[seq_id];
+            if (beg < 0 || end < 0) {
+                continue;
+            }
             const int32_t n_rows = end - beg + 1;
             verify_pos_first[seq_id] = batch_in.pos[beg];
             pending_pos_last[seq_id] = batch_in.pos[end];
@@ -908,15 +1089,6 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
             verify_g[seq_id].resize((size_t) n_rows * n_embd_dec, 0.0f);
             std::memcpy(verify_g[seq_id].data(),       g_embd + (size_t) beg * n_embd_dec, row_bytes * n_rows);
             std::memcpy(pending_g_last[seq_id].data(), g_embd + (size_t) end * n_embd_dec, row_bytes);
-        }
-
-        if (batch.n_tokens > 0) {
-            const int32_t rc = llama_decode(ctx_dft, batch);
-            if (rc != 0) {
-                LOG_ERR("%s: llama_decode(ctx_dft) failed rc=%d (n_tokens=%d, ubatch_pos[0]=%d)\n",
-                        __func__, rc, (int) batch.n_tokens, (int) batch_in.pos[0]);
-                return false;
-            }
         }
 
         return true;
@@ -937,6 +1109,7 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
         // pos pending_pos_last. dp.id_last is target's freshest sample (= corrected
         // token after verify, or first generated token after prefill), matching the
         // EAGLE3 input convention (token[P+1], g_embd[P]) at pos P.
+        const int32_t max_draft_batch = std::min(batch_cap, common_speculative_draft_max_chunk(ctx_dft));
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
 
@@ -944,6 +1117,12 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
                 continue;
             }
             if (pending_pos_last[seq_id] < 0) {
+                continue;
+            }
+            if (batch.n_tokens >= max_draft_batch) {
+                LOG_WRN("%s: draft batch capacity (%d) reached; skipping eagle3 draft for seq %d\n",
+                        __func__, max_draft_batch, (int) seq_id);
+                dp.result->clear();
                 continue;
             }
 
