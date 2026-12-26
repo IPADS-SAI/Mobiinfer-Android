@@ -387,22 +387,32 @@ void test_sd_config_full_isolation_and_validation() {
         check_eq_size("bad.warnings_count", cfg.warnings.size(), 9);
     }
 
-    // 5. Sub-512M SD_HEXAGON_VMEM is rejected (kMinVmemBytes guard); valid v81 DMA64=0 honored.
-    {
-        const std::unordered_map<std::string, std::string> env = {
+    // 5. Sub-512M SD_HEXAGON_VMEM is rejected (kMinVmemBytes guard); valid v81 and v85 DMA64=0 honored.
+    for (int arch : { 81, 85 }) {
+        const std::unordered_map<std::string, std::string> env_def = {};
+        const ggml_hexagon_sd_runtime_overrides none{};
+        const auto cfg_def = ggml_hexagon_sd_resolve_config(arch, none, make_lookup(env_def));
+        check_eq_bool("v81plus.dma64_default_on", cfg_def.dma64, true);
+
+        const std::unordered_map<std::string, std::string> env_off = {
             {"SD_HEXAGON_VMEM", "128M"},
             {"SD_HEXAGON_DMA64", "0"},
         };
-        const ggml_hexagon_sd_runtime_overrides none{};
-        const auto cfg = ggml_hexagon_sd_resolve_config(81, none, make_lookup(env));
-        check_eq_size("minvmem.kept", cfg.vmem, mib(3200));
-        check_eq_bool("v81.dma64_off", cfg.dma64, false);
-        check_eq_size("minvmem.warnings", cfg.warnings.size(), 1);
+        const auto cfg_off = ggml_hexagon_sd_resolve_config(arch, none, make_lookup(env_off));
+        check_eq_size("minvmem.kept", cfg_off.vmem, mib(3200));
+        check_eq_bool("v81plus.dma64_off", cfg_off.dma64, false);
+        check_eq_size("minvmem.warnings", cfg_off.warnings.size(), 1);
     }
 }
 
 void test_moss_fusion_arch_gate() {
     check_eq_size("moss.min_arch", static_cast<size_t>(kGgmlHexagonMossFusionMinArch), 79);
+
+    // SD_MOSS_QKV_EPI_FUSED parsing: unset / non-"0" enables; "0" disables (0 fusion hits).
+    check_eq_bool("moss.epi_env.null", ggml_hexagon_sd_parse_moss_qkv_epi_fused(nullptr), true);
+    check_eq_bool("moss.epi_env.empty", ggml_hexagon_sd_parse_moss_qkv_epi_fused(""), true);
+    check_eq_bool("moss.epi_env.one", ggml_hexagon_sd_parse_moss_qkv_epi_fused("1"), true);
+    check_eq_bool("moss.epi_env.zero", ggml_hexagon_sd_parse_moss_qkv_epi_fused("0"), false);
 
     // Pre-v79 architectures lack native HVX FP32 arithmetic and must stay disabled.
     for (int arch : { -1, 0, 68, 73, 75, 78 }) {
@@ -416,13 +426,39 @@ void test_moss_fusion_arch_gate() {
         check_eq_bool("moss.v79plus.enabled", ggml_hexagon_sd_supports_moss_fusions(arch), true);
         check_eq_bool("moss.qk_norm.v79plus.enabled",
                       ggml_hexagon_sd_supports_moss_qk_norm_fusion(arch, true, true, true), true);
-        // 5th gate (MUL_MAT_QK_NORM / SD_MOSS_QKV_EPI_FUSED) must also honor env, single-device, and opfusion flags.
+        // 5th gate (MUL_MAT_QK_NORM / SD_MOSS_QKV_EPI_FUSED=0) must also honor env, single-device, and opfusion flags.
         check_eq_bool("moss.qk_norm.env_off",
-                      ggml_hexagon_sd_supports_moss_qk_norm_fusion(arch, false, true, true), false);
+                      ggml_hexagon_sd_supports_moss_qk_norm_fusion(
+                          arch, ggml_hexagon_sd_parse_moss_qkv_epi_fused("0"), true, true),
+                      false);
         check_eq_bool("moss.qk_norm.multi_dev_off",
                       ggml_hexagon_sd_supports_moss_qk_norm_fusion(arch, true, false, true), false);
         check_eq_bool("moss.qk_norm.flag_off",
                       ggml_hexagon_sd_supports_moss_qk_norm_fusion(arch, true, true, false), false);
+    }
+}
+
+void test_moss_qk_norm_dma64_gating() {
+    // Exhaustive matrix over arch x dma64 x (w_q_extended, w_k_extended):
+    //   - both-low (0,0), only-Q-high (1,0), only-K-high (0,1), both-high (1,1)
+    //   - DMA64-off fallback (dma64=false): always safe across all archs
+    //   - <= v79 with DMA64-on: safe only when both w_q and w_k are 32-bit
+    //   - v81 and v85 with DMA64-on: safe for all 4 combinations (40-bit 2D DMA)
+    const int archs[] = { 73, 75, 79, 81, 85 };
+    for (int arch : archs) {
+        for (int dma64_i = 0; dma64_i <= 1; ++dma64_i) {
+            const bool dma64 = (dma64_i != 0);
+            for (int wq_i = 0; wq_i <= 1; ++wq_i) {
+                for (int wk_i = 0; wk_i <= 1; ++wk_i) {
+                    const bool wq_ext = (wq_i != 0);
+                    const bool wk_ext = (wk_i != 0);
+                    const bool expected = !dma64 || arch > 79 || (!wq_ext && !wk_ext);
+                    const bool actual = ggml_hexagon_sd_qk_norm_weights_dma64_safe(
+                        arch, dma64, wq_ext, wk_ext);
+                    check_eq_bool("moss.qk_norm.dma64_safe", actual, expected);
+                }
+            }
+        }
     }
 }
 
@@ -435,6 +471,7 @@ int main() {
     test_malformed_inputs_fallback();
     test_sd_config_full_isolation_and_validation();
     test_moss_fusion_arch_gate();
+    test_moss_qk_norm_dma64_gating();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "test-memory-policy: %d failure(s)\n", g_failures);

@@ -1,0 +1,177 @@
+diff --git a/ggml/src/ggml-hexagon/ggml-hexagon-sd-config.h b/ggml/src/ggml-hexagon/ggml-hexagon-sd-config.h
+index c202d6d..e5f2609 100644
+--- a/ggml/src/ggml-hexagon/ggml-hexagon-sd-config.h
++++ b/ggml/src/ggml-hexagon/ggml-hexagon-sd-config.h
+@@ -423,16 +423,32 @@ inline ggml_hexagon_sd_resolved_config ggml_hexagon_sd_resolve_config(
+ // MOSS_GATE_RESIDUAL, MOSS_GATE_RMS_MODULATE, GLU_SITU, and MUL_MAT_QK_NORM)
+ // rely on native HVX FP32 ops introduced in Hexagon v79
+ // (Q6_Vsf_vadd/vmpy_VsfVsf). All elementwise MOSS ops stream through 2D DMA
+-// (40-bit DMA64 safe on v81/v85); MUL_MAT_QK_NORM additionally guards its
+-// 32-bit epilogue operands via DMA64 extended-buffer checks. Keep v73/v75 off.
++// (40-bit DMA64 safe on v81/v85); MUL_MAT_QK_NORM stages w_q/w_k via 40-bit
++// 2D DMA on v81/v85 and guards its remaining 32-bit epilogue operands (plus
++// extended w_q/w_k on <= v79) via DMA64 extended-buffer checks. Keep v73/v75 off.
+ static constexpr int kGgmlHexagonMossFusionMinArch = 79;
+ 
+ inline bool ggml_hexagon_sd_supports_moss_fusions(int arch) {
+     return arch >= kGgmlHexagonMossFusionMinArch;
+ }
+ 
++inline bool ggml_hexagon_sd_parse_moss_qkv_epi_fused(const char * env) {
++    return !env || std::strcmp(env, "0") != 0;
++}
++
+ inline bool ggml_hexagon_sd_supports_moss_qk_norm_fusion(
+         int arch, bool env_enabled, bool single_device, bool fusion_flag_enabled) {
+     return env_enabled && ggml_hexagon_sd_supports_moss_fusions(arch) &&
+            single_device && fusion_flag_enabled;
+ }
++
++// On v81+ (arch > 79), MUL_MAT_QK_NORM stages w_q and w_k into VTCM via 40-bit
++// 2D DMA descriptors, so extended DMA64 w_q/w_k buffers are safe. On <= v79,
++// 2D DMA is 32-bit only and any extended w_q or w_k must fall back.
++inline bool ggml_hexagon_sd_qk_norm_weights_dma64_safe(
++        int arch, bool dma64, bool w_q_extended, bool w_k_extended) {
++    if (!dma64 || arch > 79) {
++        return true;
++    }
++    return !w_q_extended && !w_k_extended;
++}
+diff --git a/ggml/src/ggml-hexagon/ggml-hexagon.cpp b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+index b5429bd..5cf696a 100644
+--- a/ggml/src/ggml-hexagon/ggml-hexagon.cpp
++++ b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+@@ -13394,10 +13394,8 @@ struct htp_qk_norm_chain {
+ };
+ 
+ static bool ggml_hexagon_qk_norm_fusion_enabled(const ggml_hexagon_session * sess) {
+-    static const bool env_fused = [] {
+-        const char * env = getenv("SD_MOSS_QKV_EPI_FUSED");
+-        return !env || strcmp(env, "0") != 0;
+-    }();
++    static const bool env_fused = ggml_hexagon_sd_parse_moss_qkv_epi_fused(
++        getenv("SD_MOSS_QKV_EPI_FUSED"));
+     return ggml_hexagon_sd_supports_moss_qk_norm_fusion(
+         opt_arch,
+         env_fused,
+@@ -14026,13 +14024,15 @@ static bool ggml_hexagon_qk_norm_alloc_safe(const struct ggml_hexagon_session *
+     for (const ggml_tensor * t : { c.qkv, c.act, c.weight, c.q_mul, c.k_mul, c.w_q, c.w_k }) {
+         if (!t->data) return false;
+     }
+-    // Only c.weight is fetched via 40-bit DMA; all epilogue operands and
+-    // outputs are dereferenced via 32-bit pointers on the DSP.
++    // c.weight is always fetched via DMA, and on v81+ (opt_arch > 79) c.w_q
++    // and c.w_k are staged into VTCM via 40-bit 2D DMA too; all other epilogue
++    // operands and outputs are dereferenced via 32-bit pointers on the DSP.
+     if (opt_dma64) {
+         auto ext = [sess](const ggml_tensor * t) {
+             return t && htp_session_tensor_is_extended(sess, t);
+         };
+-        if (ext(c.qkv) || ext(c.act) || ext(c.w_q) || ext(c.w_k) ||
++        if (ext(c.qkv) || ext(c.act) ||
++            !ggml_hexagon_sd_qk_norm_weights_dma64_safe(opt_arch, opt_dma64, ext(c.w_q), ext(c.w_k)) ||
+             (c.v_direct && ext(c.v_cast)) ||
+             (c.rope ? (ext(c.pe_compact) || ext(c.q_rope) || ext(c.k_rope))
+                     : (ext(c.q_mul) || ext(c.k_mul)))) {
+@@ -14933,11 +14933,12 @@ static void ggml_hexagon_graph_collect_qk_norm_alloc_deps(
+         htp_qk_norm_chain chain;
+         struct htp_mm_kernel_params kparams;
+         if (!ggml_hexagon_match_qk_norm_chain(gf, i, chain)) continue;
+-        // Skip allocator pinning when DMA64 extended norm weights will force
++        // On <= v79, extended norm weights cannot use 40-bit 2D DMA and force
+         // ggml_hexagon_qk_norm_alloc_safe() to fall back at compute time.
+-        if (opt_dma64 &&
+-            (htp_session_tensor_is_extended(sess, chain.w_q) ||
+-             htp_session_tensor_is_extended(sess, chain.w_k))) {
++        if (!ggml_hexagon_sd_qk_norm_weights_dma64_safe(
++                opt_arch, opt_dma64,
++                htp_session_tensor_is_extended(sess, chain.w_q),
++                htp_session_tensor_is_extended(sess, chain.w_k))) {
+             continue;
+         }
+         htp_qk_norm_chain fused;
+diff --git a/ggml/src/ggml-hexagon/htp/matmul-ops.c b/ggml/src/ggml-hexagon/htp/matmul-ops.c
+index 882bbef..9ca3927 100644
+--- a/ggml/src/ggml-hexagon/htp/matmul-ops.c
++++ b/ggml/src/ggml-hexagon/htp/matmul-ops.c
+@@ -2761,8 +2761,8 @@ struct hmx_mm_2d_epi {
+     uint32_t     eps_bits;
+     float       *dst_q;
+     float       *dst_k;
+-    const float *w_q;
+-    const float *w_k;
++    dma_addr_t   w_q;
++    dma_addr_t   w_k;
+     __fp16      *dst_v;
+     int          m_total;
+     const float *pe_compact;
+@@ -3249,13 +3249,19 @@ static int hmx_mm_2d_f32(struct htp_context *ctx,
+     if (!hex_is_aligned(dst, VLEN) || (act_dma_addr & (VLEN - 1)) != 0) { return -1; }
+     if (epi) {
+         const int hd = epi->head_dim;
++        const size_t w_bytes = hd > 0 ? (size_t) hd * sizeof(float) : 0;
+         if (epi->dim <= 0 || hd <= 0 || epi->dim % hd != 0 ||
+             hd % VLEN_FP32 != 0 || hd > HVX_RMS_NORM_MUL_NARROW_MAX_VECS * VLEN_FP32 ||
+             n != 3 * epi->dim || n_chunk <= 0 || epi->dim % n_chunk != 0 || n_chunk % hd != 0 ||
+             src2_addr != 0 || src2_bytes != 0 || dst_cols < n ||
+             !epi->w_q || !epi->w_k ||
+-            ((uintptr_t) epi->w_q & (sizeof(float) - 1)) != 0 ||
+-            ((uintptr_t) epi->w_k & (sizeof(float) - 1)) != 0) {
++            (epi->w_q & (sizeof(float) - 1)) != 0 ||
++            (epi->w_k & (sizeof(float) - 1)) != 0
++#if __HVX_ARCH__ > 79
++            || ((epi->w_q | epi->w_k) >> 40) != 0
++            || (((epi->w_q + w_bytes - 1) | (epi->w_k + w_bytes - 1)) >> 40) != 0
++#endif
++           ) {
+             return -1;
+         }
+         if (epi->rope) {
+@@ -3349,9 +3355,9 @@ static int hmx_mm_2d_f32(struct htp_context *ctx,
+         dma_queue_pop(weight_dma);
+     } else if (epi) {
+         const size_t w_bytes = (size_t) epi->head_dim * sizeof(float);
+-        dma_queue_push(weight_dma, dma_make_data(vtcm_bias, (dma_addr_t) epi->w_q),
++        dma_queue_push(weight_dma, dma_make_data(vtcm_bias, epi->w_q),
+                        hex_align_up(w_bytes, 128), 0, w_bytes, 1);
+-        dma_queue_push(weight_dma, dma_make_data(vtcm_bias + epi->head_dim, (dma_addr_t) epi->w_k),
++        dma_queue_push(weight_dma, dma_make_data(vtcm_bias + epi->head_dim, epi->w_k),
+                        hex_align_up(w_bytes, 128), 0, w_bytes, 1);
+         dma_queue_pop(weight_dma);
+         dma_queue_pop(weight_dma);
+@@ -4671,11 +4677,24 @@ static int hmx_mm_op_matmul_qk_norm(struct htp_ops_context * octx, const struct
+     }
+     if (htp_tensor_is_extended(act) || htp_tensor_is_extended(dst) ||
+         htp_tensor_is_extended(dst_q) || htp_tensor_is_extended(dst_k) ||
++#if __HVX_ARCH__ <= 79
+         htp_tensor_is_extended(w_q) || htp_tensor_is_extended(w_k) ||
++#endif
+         (rope && htp_tensor_is_extended(pe_compact)) ||
+         (v_f16 && htp_tensor_is_extended(dst_v))) {
+         return HTP_STATUS_NO_SUPPORT;
+     }
++    const size_t w_bytes = (size_t) head_dim * sizeof(float);
++    if ((w_q->data & (sizeof(float) - 1)) != 0 ||
++        (w_k->data & (sizeof(float) - 1)) != 0) {
++        return HTP_STATUS_INVAL_PARAMS;
++    }
++#if __HVX_ARCH__ > 79
++    if (((w_q->data | w_k->data) >> 40) != 0 ||
++        (((w_q->data + w_bytes - 1) | (w_k->data + w_bytes - 1)) >> 40) != 0) {
++        return HTP_STATUS_INVAL_PARAMS;
++    }
++#endif
+ 
+     struct hmx_mm_2d_epi epi = {
+         .dim        = dim,
+@@ -4683,8 +4702,8 @@ static int hmx_mm_op_matmul_qk_norm(struct htp_ops_context * octx, const struct
+         .eps_bits   = kparams->epi_eps_bits,
+         .dst_q      = (float *) (uintptr_t) dst_q->data,
+         .dst_k      = rope ? NULL : (float *) (uintptr_t) dst_k->data,
+-        .w_q        = (const float *) (uintptr_t) w_q->data,
+-        .w_k        = (const float *) (uintptr_t) w_k->data,
++        .w_q        = (dma_addr_t) w_q->data,
++        .w_k        = (dma_addr_t) w_k->data,
+         .dst_v      = v_f16 ? (__fp16 *) (uintptr_t) dst_v->data : NULL,
+         .m_total    = m_total,
+         .pe_compact = rope ? (const float *) (uintptr_t) pe_compact->data : NULL,
