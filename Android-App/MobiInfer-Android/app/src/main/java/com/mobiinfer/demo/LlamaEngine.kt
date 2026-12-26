@@ -63,6 +63,12 @@ class LlamaEngine private constructor(
     private val nativeLibDir: String
 ) : MoeMemoryPressure.Owner {
 
+    internal enum class VideoFramePrefillPath {
+        DIRECT_RGB,
+        REENCODE_RGB_TO_JPEG,
+        ENCODED_BYTES,
+    }
+
     companion object {
         private val TAG = LlamaEngine::class.java.simpleName
 
@@ -92,6 +98,28 @@ class LlamaEngine private constructor(
         internal const val MAX_URI_READ_BYTES = 32 * 1024 * 1024 // 32 MiB cap for content:// image reads
         internal const val CLEANUP_TIMEOUT_MS = 10_000L
         private const val MAX_RECENT_REQUEST_DIAG_LINES = 32 // 16 turns x ([request] + [kv-snapshot])
+
+        /**
+         * True when the active singleton [LlamaEngine] currently has vision
+         * loaded and routes frames directly through native `prefillImageRgb`
+         * (dense non-embedded-server path), avoiding JPEG round-trips on video.
+         */
+        internal fun prefersDirectRgbImagePrefillCurrent(): Boolean {
+            val eng = instance ?: return false
+            return eng.isVisionSupported && eng.prefersDirectRgbImagePrefill()
+        }
+
+        internal fun resolveVideoFramePrefillPath(
+            frame: ByteArray,
+            directRgbAllowed: Boolean,
+        ): VideoFramePrefillPath {
+            val rawRgb = VideoFrameExtractor.decodeRawRgbFrame(frame)
+            return when {
+                rawRgb != null && directRgbAllowed -> VideoFramePrefillPath.DIRECT_RGB
+                rawRgb != null -> VideoFramePrefillPath.REENCODE_RGB_TO_JPEG
+                else -> VideoFramePrefillPath.ENCODED_BYTES
+            }
+        }
 
         /**
          * Reads up to [maxBytes] from [input] in fixed chunks without allocating
@@ -2146,8 +2174,19 @@ class LlamaEngine private constructor(
                     Log.i(TAG, "Temporarily forcing image_max_slice_nums=1 for video frames")
                     setImageMaxSliceNumsNative(1)
                 }
+                val directRgbAllowed = prefersDirectRgbImagePrefill()
                 for ((idx, frame) in frames.withIndex()) {
-                    val rc = prefillImage(frame, frame.size)
+                    val rawRgb = VideoFrameExtractor.decodeRawRgbFrame(frame)
+                    val rc = if (rawRgb != null) {
+                        if (directRgbAllowed) {
+                            prefillImageRgb(rawRgb.rgbBytes, rawRgb.width, rawRgb.height)
+                        } else {
+                            val jpegBytes = VideoFrameExtractor.encodeRawRgbToJpeg(rawRgb)
+                            prefillImage(jpegBytes, jpegBytes.size)
+                        }
+                    } else {
+                        prefillImage(frame, frame.size)
+                    }
                     if (rc != 0) {
                         throw RuntimeException(
                             "Failed to prefill video frame ${idx + 1}/${frames.size} (code: $rc)"
