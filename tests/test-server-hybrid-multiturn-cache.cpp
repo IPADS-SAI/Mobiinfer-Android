@@ -1039,6 +1039,92 @@ int main() {
             srv.stop();
         }
 
+        {
+            const llama_tokens prompt = make_prompt(96, 703);
+            server_harness srv;
+            REQUIRE(srv.start({
+                "llama-server", "-m", llama_gguf, "--spec-draft-model", llama_gguf,
+                "--spec-draft-n-max", "4", "--spec-draft-n-min", "0", "--spec-draft-p-min", "0.0",
+                "-c", "512", "--parallel", "1", "-b", "128", "-ub", "128", "-fa", "on",
+                "--no-warmup", "-ngl", "0", "-t", "1",
+            }), "RAM prompt restore server start failed");
+            (void) run_completion(srv.ctx, prompt, 1, true, -1);
+            sync_server_idle(srv.ctx);
+            srv.stop();
+
+            auto * main = srv.ctx.get_llama_context();
+            auto * draft = srv.ctx.get_draft_context();
+            REQUIRE(main && draft, "missing paired contexts");
+            auto capture = [](llama_context * ctx) {
+                const size_t size = llama_state_seq_get_size(ctx, 0);
+                REQUIRE(size > 1, "invalid state size");
+                std::vector<uint8_t> bytes(size);
+                REQUIRE(llama_state_seq_get_data(ctx, bytes.data(), size, 0) == size, "state write failed");
+                return bytes;
+            };
+            server_prompt valid{server_tokens(prompt, false), {capture(main), capture(draft)}, {}};
+            const server_tokens request(prompt, false);
+            {
+                const size_t m = valid.data.main.size();
+                const size_t d = valid.data.drft.size();
+                server_prompt_cache cache(64, 1024);
+                server_prompt prefix;
+                prefix.tokens.insert(llama_tokens(prompt.begin(), prompt.begin() + 40));
+                CHECK(!cache.save(server_prompt{}, main, draft, 0, m, d));
+                CHECK(cache.states.empty());
+                REQUIRE(llama_memory_seq_rm(llama_get_memory(main), 0, 40, -1), "could not shorten target");
+                REQUIRE(llama_memory_seq_rm(llama_get_memory(draft), 0, 40, -1), "could not shorten draft");
+                REQUIRE(cache.save(prefix, main, draft, 0, m, d), "shorter RAM prefix");
+                const auto saved_main = capture(main);
+                const auto saved_draft = capture(draft);
+                REQUIRE(llama_state_seq_set_data(main, valid.data.main.data(), m, 0) == m, "reset target");
+                REQUIRE(llama_state_seq_set_data(draft, valid.data.drft.data(), d, 0) == d, "reset draft");
+
+                CHECK(!cache.save(valid, main, draft, 0, m - 1, d));
+                CHECK(!cache.save(valid, main, draft, 0, m, d - 1));
+                CHECK(!cache.save(valid, main, draft, 0, 0, d));
+                CHECK(!cache.save(valid, main, draft, 0, m, 0));
+                REQUIRE(cache.states.size() == 1, "failed writes lost a shorter prefix");
+                CHECK(cache.states.front().tokens.size() == 40);
+                CHECK(cache.states.front().data.main == saved_main);
+                CHECK(cache.states.front().data.drft == saved_draft);
+                REQUIRE(cache.save(valid, main, draft, 0, m + 64, d + 64), "RAM prompt save retry");
+                REQUIRE(cache.states.size() == 1, "shorter prefix was not superseded");
+                CHECK(cache.states.front().data.main == valid.data.main);
+                CHECK(cache.states.front().data.drft == valid.data.drft);
+            }
+            using ram_load = server_prompt_cache::load_result;
+            for (int failure = 0; failure < 4; ++failure) {
+                server_prompt_cache cache(64, 1024);
+                auto bad = valid.clone();
+                if (failure == 0) bad.data.main.pop_back();
+                if (failure == 1) bad.data.drft.pop_back();
+                if (failure == 2) bad.data.main.clear();
+                if (failure == 3) bad.data.drft.clear();
+                cache.states.emplace_back(std::move(bad));
+                server_prompt current;
+                const auto what = "RAM prompt failure " + std::to_string(failure);
+                CHECK_MSG(cache.load(current, request, main, draft, 0) == ram_load::failed,
+                          what + " was accepted");
+                CHECK_MSG(cache.states.empty(), what + " left an unusable cache entry");
+                CHECK_MSG(current.tokens.size() == 0, what + " published unverified tokens");
+
+                // Simulate the slot's cold fallback. The next valid entry for the
+                // same prefix must be selectable even after a failed draft read.
+                llama_memory_clear(llama_get_memory(main), true);
+                llama_memory_clear(llama_get_memory(draft), true);
+                cache.states.emplace_back(valid.clone());
+                server_prompt retry;
+                CHECK_MSG(cache.load(retry, request, main, draft, 0) == ram_load::restored,
+                          what + " blocked a retry");
+                CHECK_MSG(retry.tokens.size() == prompt.size() && cache.states.empty(), what + " left a bad prefix");
+                CHECK_MSG(llama_memory_seq_pos_max(llama_get_memory(main), 0) == (llama_pos) prompt.size() - 1,
+                          what + " retry lost target state");
+                CHECK_MSG(llama_memory_seq_pos_max(llama_get_memory(draft), 0) == (llama_pos) prompt.size() - 1,
+                          what + " retry lost draft state");
+            }
+        }
+
         // ── Scenario 10: server_prompt_cache respects cache_prompt=false ────
         // Even when --cache-ram > 0 is explicitly enabled, a slot whose last
         // task passed cache_prompt=false MUST NOT be serialized into
@@ -1053,7 +1139,7 @@ int main() {
                 "llama-server", "-m", llama_gguf,
                 "-c", "512", "--parallel", "1",
                 "-b", "128", "-ub", "128", "-fa", "on",
-                "--cache-ram", "64",
+                "--cache-ram", "64", "--slot-prompt-similarity", "0",
                 "--no-warmup", "-ngl", "0", "-t", "1",
             }), "scenario 10 server start failed");
 
@@ -1081,6 +1167,15 @@ int main() {
             CHECK_MSG(r_cached_hit.n_prompt_tokens_cache > 0,
                       "Scenario 10 control: cache_prompt=true slot must save & reload from prompt_cache, got cached=" +
                       std::to_string(r_cached_hit.n_prompt_tokens_cache));
+
+            CHECK_MSG(srv.ctx.get_last_request_diagnostics().prefix_cache_source == "ram_prompt_cache",
+                      "recovered prompt should report its RAM cache entry");
+            const auto live = run_completion(srv.ctx, prompt_a, 2, true, -1, -1);
+            sync_server_idle(srv.ctx);
+            CHECK_MSG(live.n_prompt_tokens_cache > 0 && live.tokens == r_cached_hit.tokens,
+                      "a lookup miss must preserve live slot KV");
+            CHECK_MSG(srv.ctx.get_last_request_diagnostics().prefix_cache_source == "ram_slot",
+                      "a lookup that kept the current slot is not a RAM cache restore");
 
             // 4. Request with cache_prompt=false must NOT load from prompt_cache either.
             const auto r_nocache_load = run_completion(srv.ctx, prompt_b, 2, /*cache_prompt=*/false, -1, /*id_slot=*/-1);

@@ -751,9 +751,14 @@ struct server_prompt_cache {
 
     size_t n_tokens() const;
 
-    server_prompt * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft);
+    bool save(const server_prompt & prompt, llama_context * ctx_main, llama_context * ctx_drft,
+              int32_t id_slot, size_t size_main, size_t size_drft);
 
-    bool load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx_main, llama_context * ctx_drft, int32_t id_slot);
+    enum class load_result { miss, restored, failed };
+
+    // A miss keeps the live slot. A failed read requires clearing both contexts.
+    load_result load(server_prompt & prompt, const server_tokens & tokens_new,
+                     llama_context * ctx_main, llama_context * ctx_drft, int32_t id_slot);
 
     void update();
 };
