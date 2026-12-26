@@ -14,6 +14,10 @@
     <string name="agent_tools_web_search_title">網頁搜尋（Web Search）</string>
     <string name="agent_tools_web_search_desc">僅向已設定搜尋服務傳送精簡關鍵字，絕不上傳對話紀錄。</string>
     <string name="agent_tools_search_provider_label">搜尋服務供應商</string>
+    <string name="agent_tools_search_provider_exa">Exa（免費）</string>
+    <string name="agent_tools_search_provider_parallel">Parallel（免費）</string>
+    <string name="agent_tools_search_provider_tinyfish">TinyFish（免費）</string>
+    <string name="agent_tools_search_provider_deepseek">DeepSeek 網頁搜尋</string>
     <string name="agent_tools_search_provider_brave">Brave Search</string>
     <string name="agent_tools_search_provider_tavily">Tavily</string>
     <string name="agent_tools_search_provider_searxng">SearXNG</string>

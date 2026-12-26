@@ -81,14 +81,43 @@ class AgentToolsPrefsStoreTest {
 
         assertFalse(cfg.webFetchEnabled)
         assertFalse(cfg.webSearchEnabled)
-        assertEquals(WebSearchProviderType.BRAVE, cfg.webSearchProvider)
-        assertEquals(WebSearchProviderType.BRAVE.defaultEndpointUrl, cfg.webSearchEndpoint)
+        assertEquals(WebSearchProviderType.EXA, cfg.webSearchProvider)
+        assertEquals(WebSearchProviderType.EXA.defaultEndpointUrl, cfg.webSearchEndpoint)
         assertEquals("", cfg.webSearchApiKey)
         assertEquals(CustomJsonHttpMethod.GET, cfg.webSearchCustomMethod)
         assertTrue(cfg.mcpServers.isEmpty())
         assertFalse(cfg.hasAnyEnabledTool)
         assertEquals(0, cfg.enabledFeatureCount)
         assertEquals("", cfg.capabilityFingerprint())
+    }
+
+    @Test
+    fun freeAndDeepSeekProviderTypesParseAndExposeKeyRequirements() {
+        assertEquals(WebSearchProviderType.EXA, AgentToolsPrefsStore.parseProviderType(null))
+        assertEquals(WebSearchProviderType.EXA, AgentToolsPrefsStore.parseProviderType(""))
+        assertEquals(WebSearchProviderType.EXA, AgentToolsPrefsStore.parseProviderType("unknown-provider"))
+        assertEquals(WebSearchProviderType.EXA, AgentToolsPrefsStore.parseProviderType("exa"))
+        assertEquals(WebSearchProviderType.PARALLEL, AgentToolsPrefsStore.parseProviderType("parallel"))
+        assertEquals(WebSearchProviderType.TINYFISH, AgentToolsPrefsStore.parseProviderType("tinyfish"))
+        assertEquals(WebSearchProviderType.DEEPSEEK, AgentToolsPrefsStore.parseProviderType("deepseek"))
+        assertEquals(WebSearchProviderType.DEEPSEEK, AgentToolsPrefsStore.parseProviderType("DEEPSEEK_WEBSEARCH"))
+
+        assertEquals("https://mcp.exa.ai/mcp", WebSearchProviderType.EXA.defaultEndpointUrl)
+        assertEquals("https://search.parallel.ai/mcp", WebSearchProviderType.PARALLEL.defaultEndpointUrl)
+        assertEquals("https://agent.tinyfish.ai/mcp", WebSearchProviderType.TINYFISH.defaultEndpointUrl)
+        assertEquals("https://api.deepseek.com/v1/tools/search", WebSearchProviderType.DEEPSEEK.defaultEndpointUrl)
+
+        assertFalse(WebSearchProviderType.EXA.requiresApiKey)
+        assertFalse(WebSearchProviderType.PARALLEL.requiresApiKey)
+        assertFalse(WebSearchProviderType.TINYFISH.requiresApiKey)
+        assertTrue(WebSearchProviderType.DEEPSEEK.requiresApiKey)
+        assertTrue(WebSearchProviderType.BRAVE.requiresApiKey)
+        assertTrue(WebSearchProviderType.TAVILY.requiresApiKey)
+
+        assertFalse(WebSearchProviderType.EXA.supportsApiKey)
+        assertFalse(WebSearchProviderType.PARALLEL.supportsApiKey)
+        assertFalse(WebSearchProviderType.TINYFISH.supportsApiKey)
+        assertTrue(WebSearchProviderType.DEEPSEEK.supportsApiKey)
     }
 
     @Test
