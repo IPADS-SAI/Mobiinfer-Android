@@ -432,6 +432,18 @@ struct llama_context_runtime_config {
         return out;
     }
 
+    // Dynamic per-step test hooks (intentionally read live on every call so
+    // pressure-ladder tests can mutate simulated clock / MemAvailable mid-lifetime).
+    static bool try_read_test_now_ms(int64_t & out_ms, const env_lookup_fn & lookup = default_lookup) {
+        return llama_ctx_env::try_parse_int64_exact(
+            lookup ? lookup("LLAMA_MOE_TEST_NOW_MS") : nullptr, out_ms);
+    }
+
+    static bool try_read_test_memavail_kb(int64_t & out_kb, const env_lookup_fn & lookup = default_lookup) {
+        return llama_ctx_env::try_parse_int64_exact(
+            lookup ? lookup("LLAMA_MOE_TEST_MEMAVAIL_KB") : nullptr, out_kb);
+    }
+
 private:
     static const char * default_lookup(const char * name) {
         return std::getenv(name);

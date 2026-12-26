@@ -56,7 +56,7 @@ Runs two categories of fast, deterministic checks (pure Python, zero external de
      mallopt() without active enclosing `#if` (`__ANDROID_API__ >= 26` / non-Android)
      or local `dlsym("mallopt")`
    - No new this->synchronize() / synchronize() inside llama_context::process_ubatch
-     (src/llama-context.cpp)
+     (src/llama-context*.cpp)
    - No new unchecked ggml_backend_sched_reserve() calls and no ggml_backend_sched_reserve()
      added without ggml_backend_sched_reset() in the surrounding context
    - No new 32-bit `int nb = ... / qk` (or `QK*`) quant loop index in ggml/src/ggml-quants.c
@@ -3448,7 +3448,7 @@ def run_diff_ratchet(
                 )
 
         # 4. No new this->synchronize() / synchronize() inside llama_context::process_ubatch
-        if path == "src/llama-context.cpp" and CONTEXT_SYNC_CALL_RE.search(code):
+        if path.startswith("src/llama-context") and path.endswith(".cpp") and CONTEXT_SYNC_CALL_RE.search(code):
             enclosing = _enclosing_llama_context_method(flines, dl.line_no)
             if enclosing == "process_ubatch":
                 violations.append(
