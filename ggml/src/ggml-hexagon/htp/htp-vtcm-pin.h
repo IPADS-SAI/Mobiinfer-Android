@@ -75,6 +75,7 @@ struct htp_vtcm_pin_bank {
 static inline bool htp_vtcm_pin_op_whitelisted(uint32_t opcode) {
     switch (opcode) {
         case HTP_OP_MUL_MAT:
+        case HTP_OP_MUL_MAT_ADD:
         case HTP_OP_MUL_MAT_NX:
         case HTP_OP_MUL_MAT_ID:
         case HTP_OP_MUL_MAT_ID_CHUNKS:
@@ -116,6 +117,7 @@ static inline size_t htp_vtcm_pin_op_vtcm_need(const struct htp_op_desc * op) {
     }
     switch (op->opcode) {
         case HTP_OP_MUL_MAT:
+        case HTP_OP_MUL_MAT_ADD:
         case HTP_OP_MUL_MAT_NX:
         case HTP_OP_MUL_MAT_ID:
         case HTP_OP_MUL_MAT_ID_CHUNKS:
@@ -132,13 +134,16 @@ static inline size_t htp_vtcm_pin_op_vtcm_need(const struct htp_op_desc * op) {
         case HTP_OP_ADD:
         case HTP_OP_MUL:
         case HTP_OP_SUB: {
-            // Allow plain binary ops and WEIGHTED_SUM_SHEXP (whose exact conservative VTCM
-            // floor is exported in kp->vtcm_size and whose dynamic batch_toks fits octx->ctx->vtcm_size).
+            // Allow plain binary ops plus fused ADD variants whose exact VTCM footprint is
+            // exported in kp->vtcm_size and validated against octx->ctx->vtcm_size
+            // (WEIGHTED_SUM_SHEXP, RESIDUAL_PROJ, DFLASH2_CONV, DFLASH2_CONV_ADD).
             // Other dynamic-layout fused binary variants conservatively decline pinning.
             const bool allow_variant = (op->params[15] == HTP_BINARY_VARIANT_NONE) ||
                                        (op->opcode == HTP_OP_ADD &&
                                         (op->params[15] == HTP_BINARY_VARIANT_WEIGHTED_SUM_SHEXP ||
-                                         op->params[15] == HTP_BINARY_VARIANT_RESIDUAL_PROJ));
+                                         op->params[15] == HTP_BINARY_VARIANT_RESIDUAL_PROJ ||
+                                         op->params[15] == HTP_BINARY_VARIANT_DFLASH2_CONV ||
+                                         op->params[15] == HTP_BINARY_VARIANT_DFLASH2_CONV_ADD));
             if (!allow_variant) {
                 return SIZE_MAX;
             }

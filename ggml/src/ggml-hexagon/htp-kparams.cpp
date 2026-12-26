@@ -927,16 +927,18 @@ static bool htp_kparams_solve_hmx_mm(
             m_id_rows = hex_round_up(std::max(m_per_expert, 32), 32);
         }
         size_t solve_vtcm_budget = vtcm_budget;
-        // On >8 MiB VTCM devices (e.g. 12 MiB v85), large-K (>= 8192) narrow-M
-        // pipelined dense HMX ops suffer oversized A0 prologue chunks (and for
-        // N=256 Q2_K, n_chunk == N collapses the double-buffered pipeline to 1
-        // serial chunk, while 6 MiB still yields n_chunk=128 = 2 chunks / 50%
-        // prologue). Capping to 3.5 MiB for narrow-N (<= 512) keeps 4 chunks in
-        // flight (n_chunk=64) while 6 MiB handles wider-N up to 16384.
+        // On >8 MiB VTCM devices (e.g. 12 MiB v85), narrow-M (<= 32) pipelined
+        // dense HMX ops with K >= 2048 suffer oversized A0 prologue chunks and
+        // starve VTCM pinning headroom when n_chunk expands to fill all 12 MiB
+        // (e.g. ffn_down K=6144 gets n_chunk=352..384 < 512 so nc0 shrink never
+        // triggers, and N=256 K=8192 Q2_K collapses to 1 serial chunk). Capping
+        // to 3.5 MiB for narrow-N (<= 512) at K >= 8192 keeps 4 chunks in flight
+        // (n_chunk=64), while 6 MiB caps K >= 2048 wider-N up to 16384 (leaving
+        // wide lm_head N > 16384 uncapped at full 12 MiB steady-state throughput).
         if (!is_matmul_id && pipeline && m_for_solver <= 32 &&
-                ne00_padded >= 8192 && ne01_padded <= 16384 &&
+                ne00_padded >= 2048 && ne01_padded <= 16384 &&
                 vtcm_budget > 8u * 1024u * 1024u) {
-            solve_vtcm_budget = (ne01_padded <= 512)
+            solve_vtcm_budget = (ne00_padded >= 8192 && ne01_padded <= 512)
                 ? (3u * 1024u * 1024u + 512u * 1024u)
                 : (6u * 1024u * 1024u);
         }
@@ -1018,10 +1020,14 @@ static void htp_kparams_solve_hvx_mm(
     kparams->n_hmx     = 0;
     kparams->n_hvx     = n_hvx;
 
-    GGML_UNUSED(ne02);
-    GGML_UNUSED(ne03);
-
-    const int src1_nrows = ne11 * ne12 * ne13;
+    const int src1_nrows     = ne11 * ne12 * ne13;
+    // Per-weight-slice activation rows: for 1:1 batched 3D/4D matmuls (ne02 == ne12,
+    // e.g. slot_init_up [512, 2048, 6] x [512, 1, 6]), each weight slice is only
+    // multiplied against ne11 rows (1-row matvec), so use rows_per_slice rather than
+    // flattened src1_nrows to decide whether deep weight prefetch is needed.
+    const int rows_per_slice = (ne02 > 0 && ne03 > 0 && ne12 >= ne02 && ne13 >= ne03)
+                             ? (ne11 * (ne12 / ne02) * (ne13 / ne03))
+                             : src1_nrows;
 
     if (is_tiled) {
         kparams->tile_size         = htp_tensor_get_tile_size(wtype);
@@ -1062,7 +1068,7 @@ static void htp_kparams_solve_hvx_mm(
                                       ? HTP_MM_KERNEL_HVX_QUANT_BLOCK : HTP_MM_KERNEL_HVX_QUANT_ROW;
 
                 struct htp_mm_hvx_vtcm_layout L;
-                uint32_t max_prefetch    = (src1_nrows > HTP_MM_HMX_MIN_NROWS) ? 2 : htp_hvx_max_prefetch_for_vtcm(vtcm_budget);
+                uint32_t max_prefetch    = (rows_per_slice > HTP_MM_HMX_MIN_NROWS) ? 2 : htp_hvx_max_prefetch_for_vtcm(vtcm_budget);
                 uint32_t best_n_prefetch = 2;
                 for (uint32_t d = max_prefetch; d >= 2; d /= 2) {
                     htp_mm_hvx_vtcm_layout_build(
@@ -1483,11 +1489,14 @@ bool htp_kparams_solve_mmnx(
     }
 
     {
-        const int    act_nrows     = ne11 * ne12 * ne13;
-        const size_t act_row_size  = htp_mm_tiled_act_row_size(wtype, ne10);
-        const size_t src0_row_size = src0->nb[1];
+        const int    act_nrows      = ne11 * ne12 * ne13;
+        const int    rows_per_slice = (ne02 > 0 && ne03 > 0 && ne12 >= ne02 && ne13 >= ne03)
+                                    ? (ne11 * (ne12 / ne02) * (ne13 / ne03))
+                                    : act_nrows;
+        const size_t act_row_size   = htp_mm_tiled_act_row_size(wtype, ne10);
+        const size_t src0_row_size  = src0->nb[1];
 
-        const uint32_t max_prefetch = (act_nrows > HTP_MM_HMX_MIN_NROWS) ? 2 : htp_hvx_max_prefetch_for_vtcm(vtcm_budget);
+        const uint32_t max_prefetch = (rows_per_slice > HTP_MM_HMX_MIN_NROWS) ? 2 : htp_hvx_max_prefetch_for_vtcm(vtcm_budget);
         uint32_t best_n_prefetch = 2;
         for (uint32_t d = max_prefetch; d >= 2; d /= 2) {
             struct htp_mm_hvx_vtcm_layout L;
