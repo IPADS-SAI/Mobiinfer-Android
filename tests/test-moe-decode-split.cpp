@@ -123,11 +123,17 @@ static void test_auto_policy_matrix() {
     check(should_enable(make(mode::on, 192, kQ4KBytes, 1)),         "Q4_K W=192 rows=1 explicit ON");
     check(should_enable(make(mode::on, 96, kQ4KBytes, 2)),          "Q4_K W=96 rows=2 explicit ON");
 
-    // Q2_K high-hit tiers MUST stay OFF in auto mode (0 extra FastRPC).
+    // Q2_K high-hit tiers MUST stay OFF in auto mode for small batches (n_rows < 6).
     check(!should_enable(make(mode::auto_mode, 256, kQ2KBytes)), "Q2_K W=256 auto OFF");
     check(!should_enable(make(mode::auto_mode, 192, kQ2KBytes)), "Q2_K W=192 auto OFF");
     check(!should_enable(make(mode::auto_mode, 160, kQ2KBytes)), "Q2_K W=160 auto OFF");
     check(!should_enable(make(mode::auto_mode, 128, kQ2KBytes)), "Q2_K W=128 auto OFF");
+    // Q2_K wide speculative verify (n_rows >= 6, e.g. B=8 DFlash-2): ON for W/E <= 65%, OFF for W >= 192.
+    check(should_enable(make(mode::auto_mode, 120, kQ2KBytes, 6)),  "Q2_K W=120 rows=6 auto ON");
+    check(should_enable(make(mode::auto_mode, 128, kQ2KBytes, 8)),  "Q2_K W=128 rows=8 auto ON");
+    check(should_enable(make(mode::auto_mode, 160, kQ2KBytes, 8)),  "Q2_K W=160 rows=8 auto ON");
+    check(!should_enable(make(mode::auto_mode, 192, kQ2KBytes, 8)), "Q2_K W=192 rows=8 auto OFF");
+    check(!should_enable(make(mode::auto_mode, 256, kQ2KBytes, 8)), "Q2_K W=256 rows=8 auto OFF");
     // Q2_K tight windows (<= 40%): ON.
     check(should_enable(make(mode::auto_mode, 96, kQ2KBytes)),   "Q2_K W=96 auto ON");
     check(should_enable(make(mode::auto_mode, 64, kQ2KBytes)),   "Q2_K W=64 auto ON");

@@ -77,8 +77,9 @@ struct policy_input {
 // regimes benefit from Hit-DSP || Miss-UFS overlap starting at n_rows == 1
 // (e.g. +6.4% on standalone Q3_K W=56 1-token decode and +5.5% on speculative verify),
 // while higher-residency Q4_K windows (50% < W/E <= 75%) activate at n_rows >= 2.
-static constexpr int32_t kAutoMinRows        = 1;
-static constexpr int32_t kAutoHighHitMinRows = 2;
+static constexpr int32_t kAutoMinRows           = 1;
+static constexpr int32_t kAutoHighHitMinRows    = 2;
+static constexpr int32_t kAutoSpecVerifyMinRows = 6;
 
 // Auto-enable criteria:
 //   - Always OFF when window is absent, all-resident (W >= E), released, shared-decode, or baseless-direct.
@@ -87,8 +88,10 @@ static constexpr int32_t kAutoHighHitMinRows = 2;
 //       * Large expert tiers (>= 1.5 MiB/expert, e.g. Q4_K / Q4_0 / Q8_0):
 //           ON at W/E <= 50% for n_rows >= 1, and up to W/E <= 75% for n_rows >= 2.
 //       * Medium expert tiers (>= 1.15 MiB/expert, e.g. Q3_K): ON when W/E <= 50%.
+//       * Wide speculative verify (n_rows >= 6, e.g. B=8 DFlash-2): ON when W/E <= 65%
+//           (14-18 unique experts/layer makes >=1 miss probable even on Q2_K W=120..160).
 //       * Tight windows on any quant (e.g. Q2_K W=32 / W=64 / W=96): ON when W/E <= 40%.
-//   - Strictly OFF on high-hit Q2_K W=192 (75%) / W=160 (62.5%) / W=128 (50%) so they pay 0 extra FastRPC.
+//   - Strictly OFF on high-hit Q2_K W=192 (75%) and on small batches (n_rows < 6) for W >= 128.
 inline bool should_enable(const policy_input & in) {
     if (!in.window_mode || in.slab_released || in.shared_decode || in.direct_buft) {
         return false;
@@ -119,6 +122,9 @@ inline bool should_enable(const policy_input & in) {
         return true;
     }
     if (in.expert_bytes >= kMediumExpertBytes && w * 2 <= e) {
+        return true;
+    }
+    if (in.n_rows >= kAutoSpecVerifyMinRows && w * 100 <= e * 65) {
         return true;
     }
     if (w * 100 <= e * 40) {

@@ -829,4 +829,44 @@ inline std::string normalize_dense_backend_code(std::string_view code) {
     return "cpu";
 }
 
+
+// Partial-resident (W/E <= 65%) single-HTP Qwen4 decode with lookahead active:
+// keep Stage-2 OFF so 100% of layers retain Hit-DSP || Miss-UFS DECODE_SPLIT
+// overlap and active lookahead prefetch, with always-on subexpert split & chunk steal.
+inline bool should_default_decode_split_io_overlap(
+        bool is_qwen4,
+        int n_htp,
+        int cache_slots,
+        int n_expert,
+        int prefetch_slots) {
+    if (!is_qwen4 || n_htp != 1 || cache_slots <= 0 || prefetch_slots <= 0) {
+        return false;
+    }
+    if (n_expert > 0) {
+        if (cache_slots + prefetch_slots >= n_expert) {
+            return false;
+        }
+        return (int64_t) cache_slots * 100 <= (int64_t) n_expert * 65;
+    }
+    return true;
+}
+
+// High-residency (65% < W/E < 100%, e.g. 24 GB phones) single-HTP Qwen4 decode:
+// enable hybrid adaptive Stage-2 DSP slot-map (streak=2, warm_promote=0) +
+// always-on subexpert split & chunk work-steal.
+inline bool should_default_hybrid_stage2_overlap(
+        bool is_qwen4,
+        int n_htp,
+        int cache_slots,
+        int n_expert,
+        int prefetch_slots) {
+    if (!is_qwen4 || n_htp != 1 || cache_slots <= 0 || prefetch_slots <= 0 || n_expert <= 0) {
+        return false;
+    }
+    if (cache_slots + prefetch_slots >= n_expert) {
+        return false;
+    }
+    return (int64_t) cache_slots * 100 > (int64_t) n_expert * 65;
+}
+
 } // namespace mobiinfer

@@ -2217,6 +2217,19 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     env.set_bool("GGML_HEXAGON_MOE_HMX_PIPELINE", cfg_moe_hmx_pipeline != 0);
     env.set_bool("LLAMA_Q4_DFLASH_SEL_CPU", cfg_dflash_sel_cpu != 0);
     env.set("LLAMA_MOE_PREFETCH_MAX_ROWS", "8");
+    if (mobiinfer::should_default_decode_split_io_overlap(
+            qwen4, n_htp, impl->cache_slots, probe.n_expert, prefetch)) {
+        env.set_if_unset("LLAMA_MOE_DSP_SLOT_MAP_STAGE2", "0");
+        env.set_if_unset("LLAMA_MOE_IO_SUBEXPERT_SPLIT", "2");
+        env.set_if_unset("LLAMA_MOE_IO_CHUNK_STEAL", "2");
+    } else if (mobiinfer::should_default_hybrid_stage2_overlap(
+            qwen4, n_htp, impl->cache_slots, probe.n_expert, prefetch)) {
+        env.set_if_unset("LLAMA_MOE_DSP_SLOT_MAP_STAGE2", "1");
+        env.set_if_unset("LLAMA_MOE_DSP_STAGE2_STREAK", "2");
+        env.set_if_unset("LLAMA_MOE_DSP_STAGE2_WARM_PROMOTE", "0");
+        env.set_if_unset("LLAMA_MOE_IO_SUBEXPERT_SPLIT", "2");
+        env.set_if_unset("LLAMA_MOE_IO_CHUNK_STEAL", "2");
+    }
     env.set("LLAMA_MOE_PREFILL_SORT_READS", "1");
     env.set("MB_MEDIA_EMBD_BATCH", "1");
     env.set("LLAMA_DSPARK_MEDIA_FEATURES", "1");
