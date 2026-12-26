@@ -9,6 +9,7 @@
 #include "android_prop_bridge.h"
 #include "src/llama-thread-affinity.h"
 #include "moe_memory.h"
+#include "moe_qwen3_static.h"
 #include "moe_config.h"
 #include "logging.h"
 #include "server-common.h"
@@ -344,7 +345,8 @@ static_assert(mobiinfer::kSamplingRandomSeed == LLAMA_DEFAULT_SEED,
 
 static std::string probe_experts_bundle(const std::string & experts_dir,
                                         MoeMemoryProbe & probe,
-                                        int & min_quant_group_layers) {
+                                        int & min_quant_group_layers,
+                                        nlohmann::json & qwen3_entries) {
     std::string arch;
     min_quant_group_layers = 0;
     std::error_code ec;
@@ -357,7 +359,7 @@ static std::string probe_experts_bundle(const std::string & experts_dir,
         std::ifstream mf(root / "manifest.json");
         if (mf) {
             try {
-                const auto j = nlohmann::json::parse(mf);
+                auto j = nlohmann::json::parse(mf);
                 if (j.contains("model") && j["model"].is_object()) {
                     const auto & m = j["model"];
                     if (m.contains("arch") && m["arch"].is_string()) {
@@ -386,6 +388,9 @@ static std::string probe_experts_bundle(const std::string & experts_dir,
                         const std::string qtype = item.value("quant_type", std::string());
                         if (layer < 0 || bpe <= 0 || qtype.empty()) continue;
                         group_layers[{fam, bpe, qtype}].insert(layer);
+                    }
+                    if (arch == "qwen3moe" && j.value("backend_layout", "") == "hexagon-tiled-v1") {
+                        qwen3_entries = std::move(j["entries"]);
                     }
                     if (!group_layers.empty()) {
                         int min_cnt = INT32_MAX;
@@ -1284,7 +1289,8 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
         }
     }
     int min_quant_group_layers = 0;
-    const std::string expert_arch = probe_experts_bundle(experts, probe, min_quant_group_layers);
+    nlohmann::json qwen3_entries;
+    const std::string expert_arch = probe_experts_bundle(experts, probe, min_quant_group_layers, qwen3_entries);
     const bool is_minicpm5 = (model_filename == "minicpm5-les-hexagon.gguf") ||
                              (expert_arch == "minicpm5_moe");
     const int requested_ctx = cfg_ctx_size > 0 ? cfg_ctx_size : (context_size > 0 ? context_size : kDefaultContextSize);
@@ -1369,7 +1375,20 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     }
     // Resolve the physical budget before choosing KV, draft, batch and slot
     // geometry. A paged session can instead grow into its virtual ceiling.
-    if (dynamic_window && !chunk_paging_on) {
+    const bool static_qwen3 = expert_arch == "qwen3moe" && !low_vmem;
+    if (static_qwen3) {
+        const auto pack = reg ? reinterpret_cast<mobiinfer::pack_expert_fn>(
+            ggml_backend_reg_get_proc_address(reg, "ggml_backend_pack_moe_expert")) : nullptr;
+        probe.layout = mobiinfer::qwen3_static_layout(probe, qwen3_entries, htp0, htp1, pack);
+        const int64_t available_mib = mobiinfer::read_proc_mem_available_mb();
+        const int startup_mb = mobiinfer::qwen3_static_budget_mb(memory_budget_mb, available_mib, phys_bytes);
+        LOGi("MoE runtime: static Qwen3 requested=%dMB available=%lldMiB budget=%dMB groups=%zu",
+             memory_budget_mb, (long long) available_mib, startup_mb, probe.layout.groups.size());
+        if (startup_mb < kLowRamSlimmingMinMb) {
+            throw std::runtime_error("Out of memory: too little free RAM for the static Qwen3 expert window");
+        }
+        memory_budget_mb = startup_mb;
+    } else if (dynamic_window && !chunk_paging_on) {
         const int64_t available_mib = mobiinfer::read_proc_mem_available_mb();
         const int startup_mb = moe_nonpaged_startup_budget_mb(memory_budget_mb, available_mib, phys_bytes);
         LOGi("MoE runtime: nonpaged elastic startup requested=%dMB available=%lldMiB ram_gb=%.1f budget=%dMB",
@@ -2191,6 +2210,10 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
              "(W=%d, min_group_layers=%d, 0 extra RAM)",
              cfg_prefill_banks, expert_arch.empty() ? "qwen4" : expert_arch.c_str(),
              impl->cache_slots + prefetch, min_quant_group_layers);
+    }
+    if (static_qwen3 && !mobiinfer::qwen3_static_fits(
+            probe, plan, impl->cache_slots + prefetch, benchmark_bank, cfg_prefill_banks)) {
+        throw std::runtime_error("Out of memory: static Qwen3 weights, KV and expert window exceed budget");
     }
     impl->custom_prefill_banks_override = config_had_prefill_banks;
     impl->prefill_banks = cfg_prefill_banks;
