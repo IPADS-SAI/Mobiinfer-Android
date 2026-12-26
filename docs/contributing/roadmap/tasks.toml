@@ -194,22 +194,22 @@ note_zh = "交付无泄漏训练的 IQ4_NL DFlashSpine 草稿权重（不使用 
 
 [[tasks]]
 id = "T-018"
-title = "Optimize 32K-256K streaming KV cold reads, incremental prefill, and .kvsnap persistence UX"
-title_zh = "优化 32K-256K 流式 KV 冷读取、增量 Prefill 与 .kvsnap 秒级持久化体验"
+title = "Optimize 32K–256K streaming KV reads, incremental prefill and session snapshot recovery"
+title_zh = "优化 32K–256K 流式 KV 读取、增量预填充和会话前缀恢复"
 difficulty = "hard"
 domain = "model"
-note = "Build on QSA LRU and dirty write-back (UFS WriteBooster-aligned) to cut cold-read stalls, accelerate incremental prefill, and deliver fast .kvsnap save/restore on 16 GB phones."
-note_zh = "在 QSA LRU 与脏页写回（对齐 UFS WriteBooster）基础上降低冷读取开销、加速增量 Prefill，并在 16 GB 手机上实现 .kvsnap 秒级保存与恢复。"
+note = "Measure the longest text prefix that fits the snapshot budget on 16 GB phones. Verify a restore hit after process restart, recovery over budget and cold-start latency. Aim for saves and restores in seconds."
+note_zh = "在 16 GB 手机上测出快照预算可容纳的最长纯文本前缀。验证进程重启后的实际恢复命中、超限后的恢复行为和冷启动首字延迟，目标是秒级保存与恢复。"
 
 [[tasks]]
 id = "T-019"
-title = "Implement Native HMX FP16 operator acceleration for on-device ImageGen"
-title_zh = "实现端侧 ImageGen 的 Native HMX FP16 算子加速"
+title = "Evaluate FP8 loading fallback and DiT operator fusion for ImageGen"
+title_zh = "评估端侧文生图的 FP8 加载回退保护和 DiT 算子融合"
 difficulty = "hard"
 domain = "ggml"
 issue = 618
-note = "Accelerate ImageGen diffusion operators with Native HMX FP16 kernels on Hexagon HTP to sharply reduce 512x512-1024x1024 generation latency without grey-image regressions."
-note_zh = "基于 Hexagon HTP Native HMX FP16 算子加速端侧文生图扩散计算，大幅降低 512x512-1024x1024 生成耗时并避免灰图回归。"
+note = "Check for unexpected CPU fallback when loading FP8 weights. Test precision-independent DiT fusions separately against the shipping backend. Compare fixed-seed quality, grey or white outputs, peak memory and end-to-end latency at 512x512 and 1024x1024."
+note_zh = "检查加载 FP8 权重时是否意外回退到 CPU。单独对照通用 DiT 融合与现有后端，在 512×512 和 1024×1024 下比较同种子画质、灰白图、峰值内存及整张出图耗时。"
 
 [[tasks]]
 id = "T-020"
