@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -1598,6 +1599,201 @@ static void test_ngram_window_per_draft_family() {
     }
 }
 
+void test_deterministic_mode_ignores_wall_clock_and_moe_cache_jitter() {
+    // Regression test for VLM/text greedy determinism across repeats:
+    // Repeated identical greedy/seeded requests see wildly different wall-clock latency
+    // (cold HTP graph compile vs warm cache, thermal throttling) and MoE slot-cache
+    // hit rates (cold r1 vs warm r2/r3). With obs.deterministic = true (default AUTO mode),
+    // plan_k() must produce the exact same step-by-step verify depth k across all repeats
+    // while using a deterministic static residency prior (window_width / n_expert) so low-W
+    // MoE never falsely triggers high_hit_bypass and high-W / dense retains full k_max.
+    common_speculative_io_adaptive_config cfg{};
+    const int32_t acc_pattern[] = { 1, 2, 0, 1, 2, 1, 0, 1, 2, 1, 0, 1 };
+
+    auto run_repeat = [&](int32_t W, int32_t n_expert, int32_t caller_k,
+                          float miss1, float t_miss, float t_base, float hit_hint,
+                          float step0_spike_ms, common_speculative_io_adaptive_state & out_st) {
+        out_st.reset();
+        std::vector<int32_t> ks;
+        for (int step = 0; step < 30; ++step) {
+            const int32_t k = out_st.plan_k(cfg, caller_k, W, /*max_rows=*/8);
+            ks.push_back(k);
+            const int32_t a = std::min(k, acc_pattern[step % 12]);
+            auto obs = make_step_obs(k, a, miss1, t_miss, t_base, hit_hint, W, 8);
+            if (step == 0) {
+                obs.step_ms += step0_spike_ms;
+                obs.draft_ms = 90.0f;
+            }
+            obs.n_kv          = 293 + step * 2;
+            obs.n_expert      = n_expert;
+            obs.deterministic = true;
+            out_st.observe(cfg, obs, caller_k);
+        }
+        CHECK(out_st.obs_comp_cnt[0] == 0u && out_st.obs_comp_cnt[3] == 0u && out_st.obs_comp_cnt[4] == 0u);
+        CHECK(out_st.t_draft_cnt == 0u);
+        return ks;
+    };
+
+    // 1. Low-residency MoE (W=48/256 and W=64/256, p_geo ~ 0.50-0.60, caller_k=6):
+    //    - 3 repeats with extreme latency/miss jitter produce bit-identical k trajectories.
+    //    - high_hit_bypass MUST NOT trigger (n_high_hit_keeps == 0).
+    //    - Steady-state k stays conservatively bounded (<= 2, no inflation to k=5..6).
+    for (int32_t W : { 48, 64 }) {
+        common_speculative_io_adaptive_state s1{}, s2{}, s3{};
+        const auto r1 = run_repeat(W, 256, 6, /*miss1=*/65.0f, /*t_miss=*/0.75f, /*t_base=*/115.0f, /*hit=*/0.74f, /*spike=*/240.0f, s1);
+        const auto r2 = run_repeat(W, 256, 6, /*miss1=*/20.0f, /*t_miss=*/0.18f, /*t_base=*/82.0f,  /*hit=*/0.95f, /*spike=*/0.0f,   s2);
+        const auto r3 = run_repeat(W, 256, 6, /*miss1=*/6.0f,  /*t_miss=*/0.12f, /*t_base=*/140.0f, /*hit=*/0.98f, /*spike=*/90.0f,  s3);
+        CHECK_MSG(r1 == r2, "Deterministic repeat r1 and r2 must produce identical k trajectories for W=" + std::to_string(W));
+        CHECK_MSG(r2 == r3, "Deterministic repeat r2 and r3 must produce identical k trajectories for W=" + std::to_string(W));
+        CHECK_MSG(s1.stats.n_high_hit_keeps == 0u,
+                  "Low-residency det_mode (W=" + std::to_string(W) + "/256) must NOT trigger high_hit_bypass");
+        CHECK_MSG(s1.miss1_ema > 30.0f && s1.miss_rate_ema > 0.10f,
+                  "Low-residency det_mode must apply deterministic static miss prior");
+        CHECK_MSG(r1.back() <= 2,
+                  "Low-residency det_mode (W=" + std::to_string(W) + "/256, p_geo~0.55) must keep k conservatively bounded (<=2), got k=" +
+                  std::to_string(r1.back()));
+    }
+
+    // 2. High-residency MoE (W=192/256, W=256/256) and non-MoE (n_expert=0):
+    //    With healthy acceptance (p_geo >= 0.72), det_mode holds full k_max=6.
+    for (int tc = 0; tc < 3; ++tc) {
+        const int32_t W        = (tc == 0) ? 192 : ((tc == 1) ? 256 : 0);
+        const int32_t n_expert = (tc < 2)  ? 256 : 0;
+        common_speculative_io_adaptive_state st{};
+        st.reset();
+        int32_t k_last = 0;
+        for (int step = 0; step < 20; ++step) {
+            const int32_t k = st.plan_k(cfg, /*caller=*/6, W, /*max_rows=*/8);
+            auto obs = make_step_obs(k, std::min<int32_t>(k, (step % 3 == 0) ? 4 : 5),
+                                     /*miss1=*/18.0f, /*t_miss=*/0.40f, /*t_base=*/90.0f, /*hit=*/0.88f, W, 8);
+            obs.n_expert      = n_expert;
+            obs.window_ratio  = (n_expert > 0) ? (static_cast<float>(W) / static_cast<float>(n_expert)) : -1.0f;
+            obs.deterministic = true;
+            st.observe(cfg, obs, 6);
+            k_last = k;
+        }
+        CHECK_MSG(k_last == 6, "High-residency/non-MoE det_mode must allow full k_max=6, got k=" + std::to_string(k_last));
+        CHECK_MSG(st.stats.n_high_hit_keeps > 0u,
+                  "High-residency/non-MoE det_mode with healthy p_geo must engage high_hit_bypass");
+    }
+
+    // 3. Hard physical window_max_rows - 1 safety cap must remain enforced in deterministic mode.
+    {
+        common_speculative_io_adaptive_state st{};
+        st.reset();
+        CHECK(st.plan_k(cfg, /*caller=*/6, /*W=*/32, /*max_rows=*/4) == 3);
+        auto obs = make_step_obs(3, 2, 40.0f, 0.7f, 90.0f, 0.80f, 32, 4);
+        obs.n_expert      = 256;
+        obs.deterministic = true;
+        st.observe(cfg, obs, 6);
+        CHECK(st.plan_k(cfg, /*caller=*/6, /*W=*/32, /*max_rows=*/4) <= 3);
+    }
+
+    // 4. Long-context (n_kv >= 4096) low-acceptance contraction still works deterministically.
+    {
+        common_speculative_io_adaptive_state st{};
+        st.reset();
+        int32_t k_last = 4;
+        for (int step = 0; step < 20; ++step) {
+            const int32_t k = st.plan_k(cfg, /*caller=*/4, /*W=*/64, /*max_rows=*/8);
+            common_speculative_io_adaptive_observation obs{};
+            obs.k_verified      = k;
+            obs.n_accepted      = 0;
+            obs.window_width    = 64;
+            obs.window_max_rows = 8;
+            obs.n_expert        = 256;
+            obs.n_kv            = 8192;
+            obs.deterministic   = true;
+            st.observe(cfg, obs, 4);
+            k_last = k;
+        }
+        CHECK_MSG(k_last <= 1, "Long-ctx zero-acceptance must still contract deterministically, got k=" + std::to_string(k_last));
+    }
+
+    // 5. Explicit LLAMA_SPEC_DEPTH_MODE=io overrides obs.deterministic so telemetry A/B remains reachable.
+    {
+        common_speculative_io_adaptive_config io_explicit{};
+        io_explicit.depth_mode          = COMMON_SPEC_DEPTH_MODE_IO;
+        io_explicit.depth_mode_explicit = true;
+        common_speculative_io_adaptive_state st{};
+        st.reset();
+        auto obs = make_step_obs(3, 1, 25.0f, 0.60f, 80.0f, 0.88f, 64, 8);
+        obs.n_expert      = 256;
+        obs.deterministic = true;
+        st.observe(io_explicit, obs, 4);
+        CHECK(st.miss1_ema > 0.0f);
+        CHECK(st.obs_comp_cnt[3] == 1u);
+    }
+
+    // 6. DSpine2 deterministic static residency gate: low-W engages AUTO cutoff, high-W / non-MoE bypasses.
+    {
+        common_speculative_dspine_conf_config ccfg{}; // AUTO, low_residency_ratio=0.55
+        common_speculative_dspine_conf_gate_state gate{};
+        CHECK(gate.set_deterministic_residency(ccfg, 0.0f));
+        CHECK(gate.should_apply(ccfg));
+        CHECK(gate.set_deterministic_residency(ccfg, 48.0f / 256.0f));
+        CHECK(gate.should_apply(ccfg));
+        CHECK(gate.set_deterministic_residency(ccfg, 64.0f / 256.0f));
+        CHECK(gate.should_apply(ccfg));
+        CHECK(!gate.set_deterministic_residency(ccfg, 192.0f / 256.0f));
+        CHECK(!gate.should_apply(ccfg));
+        CHECK(!gate.set_deterministic_residency(ccfg, -1.0f));
+        CHECK(!gate.should_apply(ccfg));
+    }
+}
+
+void test_cold_step0_compute_outlier_does_not_trigger_blackout() {
+    // Interactive mode (obs.deterministic = false): even when MoE miss rate is moderate
+    // (mr = 0.15 <= 0.35), a one-time cold step-0 HTP graph-compile compute/draft spike
+    // must NOT poison obs_comp_ms_ema[k] or t_draft_ms_ema and trigger false k=0 blackouts.
+    common_speculative_io_adaptive_config cfg{};
+    common_speculative_io_adaptive_state  st{};
+    st.reset();
+
+    const int32_t acc_seq[] = { 2, 2, 1, 2, 3, 2, 1, 2 };
+    int32_t zero_steps = 0;
+    for (int step = 0; step < 24; ++step) {
+        const int32_t k = st.plan_k(cfg, /*caller=*/4, /*W=*/160, /*max_rows=*/8);
+        if (k == 0) {
+            ++zero_steps;
+        }
+        common_speculative_io_adaptive_observation obs{};
+        obs.k_verified      = k;
+        obs.n_accepted      = std::min(k, acc_seq[step % 8]);
+        obs.window_width    = 160;
+        obs.window_max_rows = 8;
+        obs.n_expert        = 256;
+        obs.n_kv            = 320 + step * 2;
+        obs.d_unique        = 400;
+        obs.d_miss          = (step == 0) ? 60 : 12; // mr=0.15 <= 0.35 on step 0!
+        obs.d_io_ms         = static_cast<float>(obs.d_miss) * 0.35f;
+        if (step == 0) {
+            // Cold HTP decode + draft graph compilation outlier on step 0
+            obs.draft_ms = 85.0f;
+            obs.step_ms  = 360.0f + obs.d_io_ms;
+        } else {
+            obs.draft_ms = 9.0f;
+            obs.step_ms  = 75.0f * (1.0f + 0.05f * static_cast<float>(k)) + obs.draft_ms + obs.d_io_ms;
+        }
+        st.observe(cfg, obs, 4);
+        if (step == 0) {
+            CHECK_MSG(st.obs_comp_cnt[4] == 0u,
+                      "Step-0 cold HTP compute outlier must not anchor obs_comp_ms_ema[4]");
+            CHECK_MSG(st.t_draft_cnt == 0u,
+                      "Step-0 cold HTP draft outlier must not anchor t_draft_ms_ema");
+        }
+    }
+    CHECK_MSG(zero_steps == 0,
+              "Cold step-0 compute outlier must not cause k=0 blackouts in interactive mode, got " +
+              std::to_string(zero_steps));
+    CHECK_MSG(st.t_draft_cnt > 0u && st.t_draft_ms_ema < 15.0f,
+              "Warm t_draft_ms_ema should reflect ~9ms (not step-0 85ms), got " +
+              std::to_string(st.t_draft_ms_ema));
+    CHECK_MSG(st.obs_comp_ms_ema[4] < 130.0f,
+              "Warm obs_comp_ms_ema[4] should reflect ~100ms (not step-0 360ms), got " +
+              std::to_string(st.obs_comp_ms_ema[4]));
+}
+
 } // namespace
 
 int main() {
@@ -1632,6 +1828,8 @@ int main() {
     test_dspine_conf_hit_rate_gate_cold_start_warmup();
     test_dspine_ngram_io_adapt_shield_and_k0_rescue();
     test_dflash_pruned_pos_prob_and_observe_acceptance_only();
+    test_deterministic_mode_ignores_wall_clock_and_moe_cache_jitter();
+    test_cold_step0_compute_outlier_does_not_trigger_blackout();
 
     std::printf("test-spec-io-adaptive: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

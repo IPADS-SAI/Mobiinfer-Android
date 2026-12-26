@@ -762,20 +762,35 @@ static void test_single_point_android_env_helpers_and_isolation() {
     {
         mobiinfer::ScopedEnvGuard guard;
         guard.unset("MOBIINFER_HTP_SESSIONS");
+        guard.unset("MOBIINFER_TIGHT_VMEM");
+        guard.unset("MOBIINFER_LOW_VMEM");
+        guard.unset("LLAMA_MOE_DEFAULT_LAYER_WINDOWS");
         guard.unset("LLAMA_MOE_PIN_NON_PRIME");
         guard.unset("LLAMA_Q4_TRACE");
         CHECK(mobiinfer::android_env_get_int_bounded("MOBIINFER_HTP_SESSIONS", 0, 1, 2) == 0, "unset sessions -> 0");
+        CHECK(mobiinfer::android_env_leading_nonzero("MOBIINFER_TIGHT_VMEM") == -1, "unset tight_vmem -> -1");
+        CHECK(mobiinfer::android_env_leading_nonzero("MOBIINFER_LOW_VMEM") == -1, "unset low_vmem -> -1");
+        CHECK(!mobiinfer::android_env_leading_one("LLAMA_MOE_DEFAULT_LAYER_WINDOWS"), "unset default_layer_windows -> false");
         CHECK(mobiinfer::android_env_flag_default_true("LLAMA_MOE_PIN_NON_PRIME"), "unset pin_non_prime -> true");
         CHECK(!mobiinfer::android_env_is_one("LLAMA_Q4_TRACE"), "unset q4_trace -> false");
 
         guard.set("MOBIINFER_HTP_SESSIONS", "2");
+        guard.set("MOBIINFER_TIGHT_VMEM", "1");
+        guard.set("MOBIINFER_LOW_VMEM", "0");
+        guard.set("LLAMA_MOE_DEFAULT_LAYER_WINDOWS", "1");
         guard.set("LLAMA_MOE_PIN_NON_PRIME", "0");
         guard.set("LLAMA_Q4_TRACE", "1");
         CHECK(mobiinfer::android_env_get_int_bounded("MOBIINFER_HTP_SESSIONS", 0, 1, 2) == 2, "live sessions=2 reflected");
+        CHECK(mobiinfer::android_env_leading_nonzero("MOBIINFER_TIGHT_VMEM") == 1, "live tight_vmem=1 reflected");
+        CHECK(mobiinfer::android_env_leading_nonzero("MOBIINFER_LOW_VMEM") == 0, "live low_vmem=0 reflected");
+        CHECK(mobiinfer::android_env_leading_one("LLAMA_MOE_DEFAULT_LAYER_WINDOWS"), "live default_layer_windows=1 reflected");
         CHECK(!mobiinfer::android_env_flag_default_true("LLAMA_MOE_PIN_NON_PRIME"), "live pin_non_prime=0 reflected");
         CHECK(mobiinfer::android_env_is_one("LLAMA_Q4_TRACE"), "live q4_trace=1 reflected");
     }
     CHECK(mobiinfer::android_env_get_int_bounded("MOBIINFER_HTP_SESSIONS", 0, 1, 2) == 0, "restored after guard exit");
+    CHECK(mobiinfer::android_env_leading_nonzero("MOBIINFER_TIGHT_VMEM") == -1, "tight_vmem restored");
+    CHECK(mobiinfer::android_env_leading_nonzero("MOBIINFER_LOW_VMEM") == -1, "low_vmem restored");
+    CHECK(!mobiinfer::android_env_leading_one("LLAMA_MOE_DEFAULT_LAYER_WINDOWS"), "default_layer_windows restored");
     CHECK(mobiinfer::android_env_flag_default_true("LLAMA_MOE_PIN_NON_PRIME"), "pin_non_prime restored");
     CHECK(!mobiinfer::android_env_is_one("LLAMA_Q4_TRACE"), "q4_trace restored");
 }

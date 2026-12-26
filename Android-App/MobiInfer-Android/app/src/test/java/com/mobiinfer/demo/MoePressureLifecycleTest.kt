@@ -417,11 +417,11 @@ class MoePressureSessionHandoffTest {
             oldGate.countDown()
             if (oldCtrl != null && !oldShutdown) {
                 oldShutdown = true
-                runCatching { oldCtrl?.shutdown() }
+                runCatchingNonCancellation { oldCtrl?.shutdown() }
             }
             if (newCtrl != null && !newShutdown) {
                 newShutdown = true
-                runCatching { newCtrl?.shutdown() }
+                runCatchingNonCancellation { newCtrl?.shutdown() }
             }
             oldScope.cancel()
             newScope.cancel()

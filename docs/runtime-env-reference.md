@@ -189,7 +189,7 @@ All Tier B variables default to `OFF` or `auto` and are intended for engineering
 | `LLAMA_MOE_DECODE_SPLIT_DEFER_LOOKAHEAD` | `src/llama-moe-env.cpp:522` |
 | `LLAMA_MOE_DECODE_SPLIT_OVERLAP` | `src/llama-moe-env.cpp:494` |
 | `LLAMA_MOE_DECODE_SPLIT_PROFILE` | `src/llama-moe-env.cpp:523` |
-| `LLAMA_MOE_DEFAULT_LAYER_WINDOWS` | `Android-App/MobiInfer-Android/app/src/main/cpp/moe_runtime.cpp:1827` |
+| `LLAMA_MOE_DEFAULT_LAYER_WINDOWS` | `Android-App/MobiInfer-Android/app/src/main/cpp/moe_runtime.cpp:1751` (Android-layer debug override) |
 | `LLAMA_MOE_DROP_CACHED_EXPERT_PAGES` | `src/llama-moe-env.cpp:484` |
 | `LLAMA_MOE_DSP_SLOT_FASTPATH` | `src/llama-moe-env.cpp:485` |
 | `LLAMA_MOE_DSP_SLOT_MAP_STAGE2` | `src/llama-moe-env.cpp:487` |
@@ -450,9 +450,9 @@ All Tier B variables default to `OFF` or `auto` and are intended for engineering
 | `LLAMA_THERMAL_GUARD_POLL_MS` | `tools/server/server-runtime-config.h:160` |
 | `LLAMA_TRACE` | `src/llama-model-loader.cpp:554`, `common/speculative.cpp:4735`, `tools/server/server-runtime-config.h:106` |
 | `MB_MEDIA_EMBD_BATCH` | `tools/server/server-runtime-config.h:118` |
-| `MOBIINFER_HTP_SESSIONS` | `Android-App/MobiInfer-Android/app/src/main/cpp/llama_jni.cpp:184` |
-| `MOBIINFER_LOW_VMEM` | `Android-App/MobiInfer-Android/app/src/main/cpp/llama_jni.cpp:425` |
-| `MOBIINFER_TIGHT_VMEM` | `Android-App/MobiInfer-Android/app/src/main/cpp/llama_jni.cpp:409` |
+| `MOBIINFER_HTP_SESSIONS` | `Android-App/MobiInfer-Android/app/src/main/cpp/llama_jni.cpp:66` (Android JNI A/B override) |
+| `MOBIINFER_LOW_VMEM` | `Android-App/MobiInfer-Android/app/src/main/cpp/llama_jni.cpp:181` (Android JNI A/B override) |
+| `MOBIINFER_TIGHT_VMEM` | `Android-App/MobiInfer-Android/app/src/main/cpp/llama_jni.cpp:165` (Android JNI A/B override) |
 
 ### Upstream / Standard Platform Environment Variables (10)
 

@@ -254,7 +254,7 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
         if (this->params.n_max < 1) {
             io_adapt_cfg.enabled = false;
         }
-        io.init(n_seq);
+        io.init(n_seq, n_tgt_expert);
 
         conf_cfg = common_speculative_dspine_conf_apply_env(common_speculative_dspine_conf_config{});
         conf_gate_state.resize(n_seq);
@@ -579,13 +579,17 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
             llama_moe_io_telemetry io_snap{};
             const bool moe_io_available = llama_moe_get_io_telemetry(ctx_tgt, &io_snap);
             const bool use_io_adapt     = io_adapt_cfg.enabled && moe_io_available && n_seq == 1;
+            const bool det_spec         = common_speculative_io_tracker::is_deterministic_active(
+                    io_adapt_cfg, dp.deterministic);
             const float window_ratio    = (moe_io_available && n_tgt_expert > 0 && io_snap.window_width >= 0)
                     ? (float) io_snap.window_width / (float) n_tgt_expert
                     : -1.0f;
 
             if (use_io_adapt) {
-                io.settle_zero_step(io_adapt_cfg, io_snap, sid);
-                if (io.state[sid].has_io_sample) {
+                io.settle_zero_step(io_adapt_cfg, io_snap, sid, dp.deterministic);
+                if (det_spec) {
+                    conf_gate_state[sid].set_deterministic_residency(conf_cfg, window_ratio);
+                } else if (io.state[sid].has_io_sample) {
                     const uint32_t n_upd = (uint32_t) std::min<uint64_t>(
                             io.state[sid].stats.n_updates,
                             (uint64_t) std::numeric_limits<uint32_t>::max());
@@ -593,11 +597,16 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
                             conf_cfg, 1.0f - io.state[sid].miss_rate_ema, n_upd, window_ratio);
                 }
             } else {
-                io.step_active[sid]      = 0;
-                io.zero_step_active[sid] = 0;
+                io.step_active[sid]        = 0;
+                io.zero_step_active[sid]   = 0;
+                io.step_deterministic[sid] = 0;
                 if (moe_io_available) {
-                    conf_gate_state[sid].observe_telemetry_counters(
-                            conf_cfg, io_snap.total_unique, io_snap.total_miss, window_ratio);
+                    if (det_spec) {
+                        conf_gate_state[sid].set_deterministic_residency(conf_cfg, window_ratio);
+                    } else {
+                        conf_gate_state[sid].observe_telemetry_counters(
+                                conf_cfg, io_snap.total_unique, io_snap.total_miss, window_ratio);
+                    }
                 } else {
                     conf_gate_state[sid].on_no_telemetry();
                 }
@@ -627,22 +636,23 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
             }
 
             if (use_io_adapt) {
-                const int64_t now_us = ggml_time_us();
+                const int64_t now_us = det_spec ? 0 : ggml_time_us();
                 int32_t caller_cap = 0;
                 const common_speculative_step_plan plan = common_speculative_plan_step_io_adaptive(
                         adapt_cfg, io_adapt_cfg, io.state[sid],
                         n_draft, dp.p_min,
                         io_snap.window_width, io_snap.window_max_rows,
                         &caller_cap);
-                io.step_start_us[sid]    = now_us;
-                io.step_snap[sid]        = io_snap;
-                io.step_caller_cap[sid]  = caller_cap;
-                io.last_verified[sid]    = 0;
-                io.step_draft_ms[sid]    = 0.0f;
-                io.step_n_kv[sid]        = std::max<int32_t>(0, (int32_t) dp.n_past);
-                n_draft                  = std::min(plan.n_max, num_proposals);
-                io.step_k_planned[sid]   = n_draft;
-                io.step_pruned_prob[sid] = -1.0f;
+                io.step_start_us[sid]      = now_us;
+                io.step_snap[sid]          = io_snap;
+                io.step_caller_cap[sid]    = caller_cap;
+                io.last_verified[sid]      = 0;
+                io.step_draft_ms[sid]      = 0.0f;
+                io.step_n_kv[sid]          = std::max<int32_t>(0, (int32_t) dp.n_past);
+                io.step_deterministic[sid] = det_spec ? 1 : 0;
+                n_draft                    = std::min(plan.n_max, num_proposals);
+                io.step_k_planned[sid]     = n_draft;
+                io.step_pruned_prob[sid]   = -1.0f;
                 if (n_draft <= 0) {
                     io.step_active[sid]      = 0;
                     io.zero_step_active[sid] = 1;
