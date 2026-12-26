@@ -516,6 +516,30 @@ int ok = (int) std::strtol(s, &end, 10);
             )
             self.assertEqual(guards.check_env_parser_no_atoi(root), [])
 
+    def test_env_parser_no_atoi_covers_split_moe_and_config_modules(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_clean_repo(root)
+            split_targets = (
+                "Android-App/MobiInfer-Android/app/src/main/cpp/moe_runtime_session.cpp",
+                "Android-App/MobiInfer-Android/app/src/main/cpp/moe_probe.cpp",
+                "Android-App/MobiInfer-Android/app/src/main/cpp/android_prop_bridge.h",
+                "Android-App/MobiInfer-Android/app/src/main/cpp/android_prop_registry.h",
+                "src/llama-context-config.h",
+                "src/llama-kv-config.h",
+                "src/llama-model-config.h",
+                "tools/server/server-runtime-config.h",
+                "common/common-runtime-config.h",
+            )
+            for rel in split_targets:
+                _write(root, rel, "int bad = std::atoi(raw);\n")
+            hits = guards.check_env_parser_no_atoi(root)
+            self.assertTrue(all(h.rule == "env_parser_no_atoi" for h in hits))
+            self.assertEqual(
+                {h.location for h in hits},
+                {f"{rel}:1" for rel in split_targets},
+            )
+
     def test_kotlin_suspend_run_catching_blocks_coro_allows_sync_and_helper(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -1817,6 +1841,197 @@ jbyte * raw = env->GetByteArrayElements(arr, nullptr);
                 self._run_diff(root, jni_rel, trivial_jni, 3, ["    return 42;"]),
                 [],
             )
+
+    def test_diff_g5_hexagon_split_tu_vtable_and_cpp_member_exclusions(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 1. Split Hexagon TUs enforce G5 on C-ABI vtable functions (including host_buffer & free).
+            bad_cases = (
+                (
+                    "ggml/src/ggml-hexagon/ggml-hexagon-buffer.cpp",
+                    "static ggml_backend_buffer_t ggml_backend_hexagon_buffer_type_alloc_buffer(\n"
+                    "    ggml_backend_buffer_type_t buft, size_t size) {\n"
+                    "    std::vector<int> scratch(4);\n"
+                    "    return nullptr;\n"
+                    "}\n",
+                    3,
+                    "    std::vector<int> scratch(4);",
+                ),
+                (
+                    "ggml/src/ggml-hexagon/ggml-hexagon-buffer.cpp",
+                    "static ggml_backend_buffer_t ggml_backend_hexagon_host_buffer_type_alloc_buffer(\n"
+                    "    ggml_backend_buffer_type_t buft, size_t size) {\n"
+                    "    auto * p = new int(1);\n"
+                    "    return nullptr;\n"
+                    "}\n",
+                    3,
+                    "    auto * p = new int(1);",
+                ),
+                (
+                    "ggml/src/ggml-hexagon/ggml-hexagon-graph.cpp",
+                    "ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, ggml_cgraph * graph) {\n"
+                    "    std::string tag = \"graph\";\n"
+                    "    return GGML_STATUS_SUCCESS;\n"
+                    "}\n",
+                    2,
+                    '    std::string tag = "graph";',
+                ),
+                (
+                    "ggml/src/ggml-hexagon/ggml-hexagon-procs.cpp",
+                    "void * ggml_backend_hexagon_get_proc_address(ggml_backend_reg_t reg, const char * name) {\n"
+                    "    std::string key(name);\n"
+                    "    return nullptr;\n"
+                    "}\n",
+                    2,
+                    "    std::string key(name);",
+                ),
+                (
+                    "ggml/src/ggml-hexagon/ggml-hexagon.cpp",
+                    "static void ggml_backend_hexagon_free(ggml_backend_t backend) {\n"
+                    "    std::string msg = \"free\";\n"
+                    "}\n",
+                    2,
+                    '    std::string msg = "free";',
+                ),
+            )
+            for rel, body, line_no, added_line in bad_cases:
+                with self.subTest(rel=rel, line=added_line):
+                    hits = self._run_diff(root, rel, body, line_no, [added_line])
+                    self.assertEqual([h.rule for h in hits], ["diff_c_abi_exception_containment"])
+
+            # 2. Properly contained vtable callbacks in split TUs pass cleanly.
+            good_graph = (
+                "ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, ggml_cgraph * graph) {\n"
+                "    try {\n"
+                "        std::string tag = \"graph\";\n"
+                "        return GGML_STATUS_SUCCESS;\n"
+                "    } catch (...) {\n"
+                "        return GGML_STATUS_FAILED;\n"
+                "    }\n"
+                "}\n"
+            )
+            self.assertEqual(
+                self._run_diff(
+                    root,
+                    "ggml/src/ggml-hexagon/ggml-hexagon-graph.cpp",
+                    good_graph,
+                    3,
+                    ['        std::string tag = "graph";'],
+                ),
+                [],
+            )
+
+            # 3. C++ member ctors/dtors/methods and inline struct ctors must NOT be falsely flagged.
+            cpp_members = (
+                "struct ggml_backend_hexagon_buffer_type_context {\n"
+                "    ggml_backend_hexagon_buffer_type_context(const std::string & name) {\n"
+                "        std::string copy = name;\n"
+                "    }\n"
+                "    explicit ggml_backend_hexagon_buffer_type_context(int dev_id) {\n"
+                "        std::string tag = std::to_string(dev_id);\n"
+                "    }\n"
+                "    inline ggml_backend_hexagon_buffer_type_context(int dev_id, bool host) {\n"
+                "        std::vector<int> flags(2);\n"
+                "    }\n"
+                "    constexpr ggml_backend_hexagon_buffer_type_context(size_t n) {\n"
+                "        std::vector<int> scratch(n);\n"
+                "    }\n"
+                "    explicit inline ggml_backend_hexagon_buffer_type_context(const char * label) {\n"
+                "        std::string s(label);\n"
+                "    }\n"
+                "    virtual ~ggml_backend_hexagon_buffer_type_context() {\n"
+                "        std::string cleanup = \"ok\";\n"
+                "    }\n"
+                "};\n"
+                "ggml_backend_hexagon_device_context::ggml_backend_hexagon_device_context(int dev_id) {\n"
+                "    buffer_type.context = new ggml_backend_hexagon_buffer_type_context(\"htp\");\n"
+                "}\n"
+                "ggml_backend_hexagon_device_context::~ggml_backend_hexagon_device_context() {\n"
+                "    std::string done = \"dtor\";\n"
+                "}\n"
+                "void ggml_backend_hexagon_device_context::ggml_backend_hexagon_buffer_helper() {\n"
+                "    std::vector<int> scratch(2);\n"
+                "}\n"
+            )
+            self.assertEqual(
+                self._run_diff(
+                    root,
+                    "ggml/src/ggml-hexagon/ggml-hexagon-buffer.cpp",
+                    cpp_members,
+                    1,
+                    cpp_members.splitlines(),
+                ),
+                [],
+            )
+
+            # 4. Split imagegen TU export check works and ignores C++ scoped member definitions.
+            bad_ig_split = (
+                "int imagegen_generate(struct imagegen_ctx * ctx) {\n"
+                "    std::vector<int> buf(4);\n"
+                "    return 0;\n"
+                "}\n"
+            )
+            hits_ig = self._run_diff(
+                root,
+                "tools/imagegen/imagegen-runtime.cpp",
+                bad_ig_split,
+                2,
+                ["    std::vector<int> buf(4);"],
+            )
+            self.assertEqual([h.rule for h in hits_ig], ["diff_c_abi_exception_containment"])
+
+            cpp_ig_member = (
+                "int ImageGenRunner::imagegen_generate(struct imagegen_ctx * ctx) {\n"
+                "    std::vector<int> buf(4);\n"
+                "    return 0;\n"
+                "}\n"
+            )
+            self.assertEqual(
+                self._run_diff(
+                    root,
+                    "tools/imagegen/imagegen-runtime.cpp",
+                    cpp_ig_member,
+                    2,
+                    ["    std::vector<int> buf(4);"],
+                ),
+                [],
+            )
+
+    def test_split_tu_diff_ratchet_coverage(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Verify split TUs across all modularized subsystems retain abort/setenv/getenv/G10 coverage.
+            for rel in (
+                "src/llama-kv-cache-seq.cpp",
+                "src/llama-moe-slot-decode.cpp",
+                "tools/server/server-context-slot.cpp",
+                "tools/server/server-route-registry.cpp",
+                "ggml/src/ggml-hexagon/htp-fusion-moe.cpp",
+                "ggml/src/ggml-hexagon/htp-kparams-attn.cpp",
+                "Android-App/MobiInfer-Android/app/src/main/cpp/jni_dense_chat.cpp",
+                "Android-App/MobiInfer-Android/app/src/main/cpp/moe_runtime_session.cpp",
+            ):
+                with self.subTest(rel=rel):
+                    hits_abort = self._run_diff(root, rel, 'GGML_ABORT("boom");\n', 1, ['GGML_ABORT("boom");'])
+                    self.assertEqual([h.rule for h in hits_abort], ["diff_no_new_abort"])
+                    hits_env = self._run_diff(
+                        root,
+                        rel,
+                        'const char * v = std::getenv("MOBI_TEST");\n',
+                        1,
+                        ['const char * v = std::getenv("MOBI_TEST");'],
+                    )
+                    self.assertEqual([h.rule for h in hits_env], ["diff_no_raw_getenv"])
+
+            # Split common/arg-*.cpp retains atoi & getenv coverage.
+            hits_arg = self._run_diff(
+                root,
+                "common/arg-model.cpp",
+                'int x = std::atoi(std::getenv("K"));\n',
+                1,
+                ['int x = std::atoi(std::getenv("K"));'],
+            )
+            self.assertEqual({h.rule for h in hits_arg}, {"diff_no_new_atoi", "diff_no_raw_getenv"})
 
     def test_cli_main_passes_on_clean_repo(self) -> None:
         with tempfile.TemporaryDirectory() as td:

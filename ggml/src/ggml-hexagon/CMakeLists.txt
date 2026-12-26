@@ -73,6 +73,11 @@ endif()
 set(TARGET_NAME ggml-hexagon)
 ggml_add_backend_library(${TARGET_NAME}
     ggml-hexagon.cpp
+    ggml-hexagon-buffer.cpp
+    ggml-hexagon-session.cpp
+    ggml-hexagon-graph.cpp
+    ggml-hexagon-procs.cpp
+    ggml-hexagon-internal.h
     ggml-hexagon-config.cpp
     ggml-hexagon-config.h
     ggml-hexagon-graph-cache.h

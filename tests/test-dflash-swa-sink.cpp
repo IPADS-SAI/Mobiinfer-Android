@@ -931,6 +931,12 @@ static void test_shift_split_ubatch_and_checkpoint_helpers() {
                 CHECK(llama_memory_seq_rm(mem, 0, 128, 144));
                 llama_memory_seq_add(mem, 0, 144, -1, -16);
                 CHECK(llama_memory_seq_pos_max(mem, 0) == 143);
+                if (!supported) {
+                    std::vector<uint8_t> saved(llama_state_seq_get_size(ctx, 0));
+                    CHECK(!saved.empty());
+                    CHECK(llama_state_seq_get_data(ctx, saved.data(), saved.size(), 0) == 0);
+                    CHECK(llama_memory_seq_pos_max(mem, 0) == 143);
+                }
                 const int rc = decode_pos_list(ctx, { 144 }, 0);
                 CHECK(supported ? rc == 0 : rc < -1);
                 CHECK(llama_memory_seq_pos_max(mem, 0) == (supported ? 144 : 143));

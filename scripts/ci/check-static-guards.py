@@ -16,7 +16,10 @@ Runs two categories of fast, deterministic checks (pure Python, zero external de
    - imagegen ABI freeze: tools/imagegen/test_image_policy.cpp enforces static_assert
      and offsetof layout checks for imagegen_gen_params
    - Env parsers: zero std::atoi/atol/atoll (and unqualified atoi/atol/atoll) in
-     src/llama-moe-env.{h,cpp}, android_env_guard.h, and moe_runtime.cpp
+     src/llama-moe-env.{h,cpp}, src/llama-{context,kv,model}-config.h,
+     tools/server/server-runtime-config.h, common/common-runtime-config.h,
+     android_env_guard.h, android_prop_{bridge,registry}.h, moe_runtime*.cpp,
+     and moe_probe.cpp
    - Kotlin coroutine safety (`app/src/main/java/**/*.kt`): zero bare runCatching
      calls inside suspend functions or coroutine blocks (use runCatchingNonCancellation)
    - Sampling defaults parity: exact constant match across C++ `moe_config.h` and
@@ -107,8 +110,17 @@ INTERNAL_EXTERNAL_FUN_RE = re.compile(
 ENV_PARSER_NO_ATOI_FILES = (
     "src/llama-moe-env.cpp",
     "src/llama-moe-env.h",
+    "src/llama-context-config.h",
+    "src/llama-kv-config.h",
+    "src/llama-model-config.h",
+    "tools/server/server-runtime-config.h",
+    "common/common-runtime-config.h",
     "Android-App/MobiInfer-Android/app/src/main/cpp/android_env_guard.h",
+    "Android-App/MobiInfer-Android/app/src/main/cpp/android_prop_bridge.h",
+    "Android-App/MobiInfer-Android/app/src/main/cpp/android_prop_registry.h",
     "Android-App/MobiInfer-Android/app/src/main/cpp/moe_runtime.cpp",
+    "Android-App/MobiInfer-Android/app/src/main/cpp/moe_runtime_session.cpp",
+    "Android-App/MobiInfer-Android/app/src/main/cpp/moe_probe.cpp",
 )
 ATOI_CALL_RE = re.compile(r"(?<![A-Za-z0-9_.>])(?:std::|::)?ato(?:i|l|ll)\s*\(")
 
@@ -424,8 +436,12 @@ IMAGEGEN_EXPORT_DEF_RE = re.compile(
     r"\bimagegen_(?:set_trace_callback|init\w*|free|generate|model_version)\s*\("
 )
 HEXAGON_VTABLE_DEF_RE = re.compile(
-    r"\bggml_backend_hexagon_(?:buffer|dev|reg|graph|cpy|set|get|event|synchronize|reset|supports|offload|init)\w*\s*\("
+    r"\bggml_backend_hexagon_(?:buffer|host_buffer|dev|reg|graph|cpy|set|get|event|synchronize|reset|supports|offload|init|name|free)\w*\s*\("
 )
+_CPP_CTOR_ONLY_PREFIX_RE = re.compile(
+    r"^(?:(?:explicit|inline|constexpr|virtual)(?:\s+|$))*(?:~)?$"
+)
+_CPP_SCOPE_QUALIFIED_DEF_RE = re.compile(r"::\s*~?$")
 MAP_CUSTOM_CALL_RE = re.compile(r"\bggml_map_custom[123](?:_inplace)?\s*\(")
 CPP_THROWING_CONSTRUCT_RE = re.compile(
     r"\bthrow\b"
@@ -2864,6 +2880,30 @@ def _patch_section_context(flines: Sequence[str], line_no: int) -> Tuple[str, Li
     return target_path, raw_recon, stripped_recon
 
 
+def _is_hexagon_vtable_def_line(code: str) -> bool:
+    """Return True if `code` begins a Hexagon C-ABI vtable function definition.
+
+    Requires an explicit return type before the function name and rejects C++
+    class member definitions (`ClassName::fn(` / `ClassName::~ClassName(`),
+    inline struct/class constructors/destructors, control-flow statements,
+    typedef/using declarations, and assignment expressions.
+    """
+    m = HEXAGON_VTABLE_DEF_RE.search(code)
+    if not m:
+        return False
+    stripped = code.strip()
+    if stripped.startswith(("return ", "if ", "while ", "for ", "switch ", "typedef ", "using ")):
+        return False
+    prefix = code[: m.start()].strip()
+    if not prefix or _CPP_CTOR_ONLY_PREFIX_RE.match(prefix):
+        return False
+    if _CPP_SCOPE_QUALIFIED_DEF_RE.search(prefix):
+        return False
+    if "=" in prefix or "(" in prefix or ")" in prefix:
+        return False
+    return bool(re.match(r'^(?:(?:static|inline|extern\s+"[^"]*")\s+)*[A-Za-z_:]', prefix))
+
+
 def _find_boundary_functions(
     path: str, stripped_flines: Sequence[str]
 ) -> List[Tuple[int, int, str, List[str]]]:
@@ -2885,14 +2925,24 @@ def _find_boundary_functions(
             # Ignore `#define IMAGEGEN_API ...` (already skipped above) and bare typedef/using
             if not re.match(r"^\s*(?:typedef|using)\b", code):
                 is_boundary = True
-        elif path == "tools/imagegen/imagegen.cpp" and IMAGEGEN_EXPORT_DEF_RE.search(code):
-            if not stripped.startswith(("return ", "if ", "while ", "for ")):
-                is_boundary = True
-        elif path == "ggml/src/ggml-hexagon/ggml-hexagon.cpp" and HEXAGON_VTABLE_DEF_RE.search(code):
-            if re.match(r"^\s*(?:static\s+|extern\s+\"C\"\s+)?[A-Za-z_]", code) and not stripped.startswith(
-                ("return ", "if ", "while ", "for ")
+        elif (
+            path.startswith("tools/imagegen/imagegen")
+            and path.endswith(".cpp")
+            and IMAGEGEN_EXPORT_DEF_RE.search(code)
+        ):
+            m_ig = IMAGEGEN_EXPORT_DEF_RE.search(code)
+            ig_prefix = code[: m_ig.start()].strip() if m_ig else ""
+            if (
+                not stripped.startswith(("return ", "if ", "while ", "for "))
+                and not _CPP_SCOPE_QUALIFIED_DEF_RE.search(ig_prefix)
             ):
                 is_boundary = True
+        elif (
+            path.startswith("ggml/src/ggml-hexagon/ggml-hexagon")
+            and path.endswith(".cpp")
+            and _is_hexagon_vtable_def_line(code)
+        ):
+            is_boundary = True
 
         if not is_boundary:
             i += 1

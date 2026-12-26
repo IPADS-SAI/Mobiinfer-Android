@@ -172,7 +172,11 @@ void server_context_impl::process_single_task(server_task && task) {
 
                 const llama_tokens & tokens = slot->prompt.tokens.get_tokens();
                 const size_t nwrite = llama_state_seq_save_file(ctx_tgt, filepath.c_str(), slot->id, tokens.data(), token_count);
-                if (nwrite > 0 && ctx_dft) {
+                if (nwrite == 0) {
+                    send_error(task, "Unable to save slot: failed to write the sequence state", ERROR_TYPE_SERVER);
+                    break;
+                }
+                if (ctx_dft) {
                     const std::string dft_path = filepath + ".dft";
                     const bool dft_has_mem = !dft_is_dspine && llama_get_memory(ctx_dft.get()) != nullptr;
                     if (dft_has_mem) {

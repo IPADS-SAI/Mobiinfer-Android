@@ -24,6 +24,8 @@ class llama_io_write_dummy : public llama_io_write_i {
 public:
     llama_io_write_dummy(bool skip_tensors) : skip_tensors(skip_tensors) {}
 
+    bool is_counting() const override { return true; }
+
     void write(const void * /* src */, size_t size) override {
         size_written += size;
     }
@@ -957,6 +959,18 @@ size_t llama_context::state_seq_save_file(llama_seq_id seq_id, const char * file
     return res;
 }
 
+void llama_context::apply_state_shifts(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    // The serialized format stores final positions, not pending RoPE deltas.
+    // Size queries must not execute a graph or consume queued operations.
+    if (io.is_counting() || !memory->state_needs_shift(seq_id, flags)) {
+        return;
+    }
+    const auto status = memory_update_status(false);
+    if (status != LLAMA_MEMORY_STATUS_SUCCESS || !sync_backends_no_perf() || memory->state_needs_shift(seq_id, flags)) {
+        throw std::runtime_error("failed to apply pending K-shift before saving state");
+    }
+}
+
 size_t llama_context::state_write_data(llama_io_write_i & io) {
     LLAMA_LOG_DEBUG("%s: writing state\n", __func__);
 
@@ -977,6 +991,7 @@ size_t llama_context::state_write_data(llama_io_write_i & io) {
             throw std::runtime_error("failed to flush deferred GDN state before state_write");
         }
         LLAMA_LOG_DEBUG("%s: - writing memory module\n", __func__);
+        apply_state_shifts(io, -1, LLAMA_STATE_SEQ_FLAGS_NONE);
         memory->state_write(io);
     }
 
@@ -1026,6 +1041,7 @@ size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id s
         if (!flush_pending_gdn_commit(/*sync_after=*/ true)) {
             throw std::runtime_error("failed to flush deferred GDN state before state_seq_write");
         }
+        apply_state_shifts(io, seq_id, flags);
         memory->state_write(io, seq_id, flags);
     }
 

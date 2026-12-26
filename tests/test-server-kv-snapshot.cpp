@@ -1435,6 +1435,23 @@ int main() {
                 CHECK_MSG(ds_srv.ctx.get_kv_snapshot_stats().entry_count == 1u,
                           "Scenario 10B: DSpine cold prefill saved target snapshot cleanly");
 
+                // The directory can disappear between configuring the slot and saving it.
+                // Report the failed write to the caller and keep the live prefix retryable.
+                {
+                    auto rd = ds_srv.ctx.get_response_reader();
+                    server_task st(SERVER_TASK_TYPE_SLOT_SAVE);
+                    st.id = rd.get_new_id();
+                    st.slot_action.id_slot = 0;
+                    st.slot_action.filename = "failed.bin";
+                    st.slot_action.filepath = (std::filesystem::path(slot_save_dir) / "missing" / "failed.bin").string();
+                    rd.post_task(std::move(st));
+                    auto res = rd.next([]() { return false; });
+                    REQUIRE(res != nullptr, "Scenario 10B: no SLOT_SAVE result");
+                    auto * err = dynamic_cast<server_task_result_error *>(res.get());
+                    CHECK_MSG(err && err->err_type == ERROR_TYPE_SERVER,
+                              "Scenario 10B: failed SLOT_SAVE must return a server error");
+                }
+
                 // Explicit SLOT_SAVE: must NOT write a bogus `.dft` sidecar for stateless DSpine!
                 const std::string slot_file = (std::filesystem::path(slot_save_dir) / "dspine_prefix.bin").string();
                 {

@@ -60,13 +60,18 @@ add_library(llama
             llama-moe-chunk-pager.h
             llama-moe-slot.cpp
             llama-moe-slot.h
+            llama-moe-slot-detail.h
             llama-moe-slot-impl.h
             llama-moe-slot-io.cpp
+            llama-moe-slot-io-wave.cpp
             llama-moe-slot-arena.cpp
+            llama-moe-slot-arena-resize.cpp
             llama-moe-slot-pool.cpp
+            llama-moe-slot-pool-pager.cpp
             llama-moe-slot-pf-delta.cpp
             llama-moe-slot-pressure.cpp
             llama-moe-slot-prefill.cpp
+            llama-moe-slot-cache.cpp
             llama-moe-slot-dsp.cpp
             llama-moe-slot-prefetch.cpp
             llama-moe-slot-process.cpp

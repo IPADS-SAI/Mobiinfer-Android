@@ -8,8 +8,26 @@
 #include <stdexcept>
 #include <vector>
 
+bool llama_kv_cache::state_needs_shift(llama_seq_id seq_id, llama_state_seq_flags /*flags*/) const {
+    for (const auto & cells : v_cells) {
+        if (!cells.get_has_shift() || cells.get_used() == 0) {
+            continue;
+        }
+
+        // The per-stream flag can outlive a removed or cancelled shift. A
+        // different sequence can also have a pending shift in the same stream.
+        const uint32_t end = cells.used_max_p1();
+        for (uint32_t i = cells.used_min(); i < end; ++i) {
+            if (!cells.is_empty(i) && (seq_id == -1 || cells.seq_has(i, seq_id)) && cells.get_shift(i) != 0) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
-    GGML_UNUSED(flags);
+    const bool count_after_shift = io.is_counting() && flash_streaming && state_needs_shift(seq_id, flags);
 
     io.write(&n_stream, sizeof(n_stream));
 
@@ -65,7 +83,7 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
                 cr.strm = sc_info.ssrc[i - 1];
             }
         }
-        state_write_data(io, cr);
+        state_write_data(io, cr, count_after_shift);
     }
 }
 
@@ -233,14 +251,16 @@ void llama_kv_cache::state_write_meta(llama_io_write_i & io, const cell_ranges_t
     }
 }
 
-void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t & cr) const {
+void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t & cr, bool count_after_shift) const {
     const uint32_t v_trans_u32 = v_trans ? 1u : 0u;
     const uint32_t n_layer     = (uint32_t) layers.size();
 
     io.write(&v_trans_u32, sizeof(v_trans_u32));
     io.write(&n_layer, sizeof(n_layer));
 
-    if (flash_streaming && flash_streamer && !v_trans) {
+    // A pending shift migrates streamed KV back to RAM before the real write.
+    // Count the resulting tensor layout too: ON_DEVICE keeps those bytes off the wire.
+    if (flash_streaming && flash_streamer && !v_trans && !count_after_shift) {
         uint32_t max_cell_end = 0;
         for (const auto & range : cr.data) {
             max_cell_end = std::max(max_cell_end, range.second);
