@@ -352,7 +352,7 @@ int main(int argc, char ** argv) {
                     res_error(res, format_error_response("Invalid reference_audio WAV data"));
                     return;
                 }
-                if (!voxcpm2_validate_reference_audio_size(ref_pcm, ref_sr, rt->sample_rate(), res)) {
+                if (!voxcpm2_validate_reference_audio_size(ref_pcm, ref_sr, rt->reference_sample_rate(), res)) {
                     return;
                 }
                 gen_params.reference_sample_rate = ref_sr;
@@ -455,7 +455,8 @@ int main(int argc, char ** argv) {
 
         int sr = rt->sample_rate();
 
-        if (has_clone && !voxcpm2_validate_reference_audio_size(ref_pcm, gen_params.reference_sample_rate, sr, res)) {
+        if (has_clone && !voxcpm2_validate_reference_audio_size(
+                ref_pcm, gen_params.reference_sample_rate, rt->reference_sample_rate(), res)) {
             return;
         }
 

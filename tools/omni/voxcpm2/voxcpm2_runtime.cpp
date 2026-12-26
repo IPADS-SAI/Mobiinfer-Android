@@ -1496,8 +1496,8 @@ std::vector<float> VoxCPM2Runtime::encode_reference_audio(const std::vector<floa
         return {};
     }
 
-    const int          actual_sample_rate = sample_rate > 0 ? sample_rate : audio_vae.config.sample_rate;
-    std::vector<float> audio = resample_mono_linear(reference_wav, actual_sample_rate, audio_vae.config.sample_rate);
+    const int          actual_sample_rate = sample_rate > 0 ? sample_rate : reference_sample_rate();
+    std::vector<float> audio = resample_mono_linear(reference_wav, actual_sample_rate, reference_sample_rate());
     if (audio.empty()) {
         fail("reference_audio exceeds the maximum supported resampled size");
         return {};

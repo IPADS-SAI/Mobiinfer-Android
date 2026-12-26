@@ -8,11 +8,9 @@
 #include "voxcpm2_llm.h"
 #include "voxcpm2_localenc.h"
 
-#include <algorithm>
 #include <cstdint>
 #include <cstddef>
 #include <functional>
-#include <limits>
 #include <memory>
 #include <random>
 #include <string>
@@ -30,14 +28,8 @@ constexpr size_t VOXCPM2_MAX_REFERENCE_AUDIO_SAMPLES  = 16'000'000;
 constexpr int    VOXCPM2_MAX_REFERENCE_AUDIO_SECONDS  = 300;
 
 inline bool voxcpm2_reference_audio_duration_within_limit(size_t sample_count, int sample_rate) {
-    if (sample_rate <= 0) {
-        return false;
-    }
-    const size_t rate = static_cast<size_t>(sample_rate);
-    if (rate > std::numeric_limits<size_t>::max() / static_cast<size_t>(VOXCPM2_MAX_REFERENCE_AUDIO_SECONDS)) {
-        return false;
-    }
-    return sample_count <= rate * static_cast<size_t>(VOXCPM2_MAX_REFERENCE_AUDIO_SECONDS);
+    return sample_rate > 0 &&
+           sample_count <= static_cast<uint64_t>(sample_rate) * VOXCPM2_MAX_REFERENCE_AUDIO_SECONDS;
 }
 
 inline bool voxcpm2_resampled_sample_count(size_t input_samples,
@@ -52,18 +44,16 @@ inline bool voxcpm2_resampled_sample_count(size_t input_samples,
         return input_samples <= VOXCPM2_MAX_REFERENCE_AUDIO_SAMPLES;
     }
 
-    const size_t target = static_cast<size_t>(target_rate);
-    if (input_samples > std::numeric_limits<size_t>::max() / target) {
-        return false;
-    }
-    const size_t numerator = input_samples * target;
-    const size_t rounding  = static_cast<size_t>(source_rate - 1);
-    if (numerator > std::numeric_limits<size_t>::max() - rounding) {
+    // Bound the result before multiplying. Even a short clip at 48 kHz can
+    // exceed a 32-bit size_t in the intermediate product.
+    const uint64_t source = static_cast<uint64_t>(source_rate);
+    const uint64_t target = static_cast<uint64_t>(target_rate);
+    if (input_samples > VOXCPM2_MAX_REFERENCE_AUDIO_SAMPLES * source / target) {
         return false;
     }
 
-    output_samples = std::max<size_t>(1, (numerator + rounding) / static_cast<size_t>(source_rate));
-    return output_samples <= VOXCPM2_MAX_REFERENCE_AUDIO_SAMPLES;
+    output_samples = static_cast<size_t>((input_samples * target + source - 1) / source);
+    return true;
 }
 
 struct VoxCPM2GenerateParams {
@@ -250,6 +240,8 @@ struct VoxCPM2Runtime {
     int feat_dim() const { return loc_enc.config.feat_dim; }
 
     int patch_size() const { return loc_enc.config.patch_size; }
+
+    int reference_sample_rate() const { return audio_vae.config.sample_rate; }
 
     int sample_rate() const { return audio_vae.config.output_sample_rate(); }
 
