@@ -12,9 +12,35 @@
 #include <fstream>
 #include <limits>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace mobiinfer {
+
+inline constexpr int64_t kQwen4V75DualHtpRamBytes = 14LL * 1024 * 1024 * 1024;
+inline constexpr char kQwen4V75DflashDraft[] = "Qwen4-35B-A3B-Dflash2-Q4_0.gguf";
+
+inline bool use_qwen4_v75_dual_htp(int arch, int64_t ram_bytes) {
+    return arch == 75 && ram_bytes >= kQwen4V75DualHtpRamBytes;
+}
+
+inline bool use_qwen4_v75_dual_htp_defaults(std::string_view model, int budget_mb, int ctx,
+                                          const nlohmann::json & config) {
+    constexpr std::string_view bundle = "/qwen4-35b-a3b-q2k/models/qwen4-les-hexagon.gguf";
+    if (model.size() < bundle.size() || model.substr(model.size() - bundle.size()) != bundle ||
+        budget_mb < 12000 || ctx > 8192) {
+        return false;
+    }
+    // The tested layout is applied as a set when the caller uses layout defaults.
+    for (const char * key : {"cache_slots", "prefetch", "bank", "ubatch", "batch", "dspark", "draft",
+                             "draft_n_base", "draft_n_max", "draft_p_min", "speculative_type",
+                             "vision_htp", "eager_mmproj", "spec_io_adaptive"}) {
+        if (config.contains(key)) {
+            return false;
+        }
+    }
+    return true;
+}
 
 // Rounding FP32 recurrent state to FP16 can change the next greedy token
 // when a conversation resumes after an idle eviction.

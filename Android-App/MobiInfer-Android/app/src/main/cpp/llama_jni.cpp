@@ -101,6 +101,7 @@ static std::string join(const std::vector<T> &values, const std::string &delim) 
 // >= v81 and legacy/unknown architectures stay at 1). Overridable with
 // MOBIINFER_HTP_SESSIONS.
 static int g_htp_sessions = 2;
+static bool g_qwen4_v75_dual_htp_registered = false;
 static std::atomic<int> g_probed_fastrpc_arch{0};
 
 // Minimal copies of the Hexagon SDK fastrpc structs (remote.h) needed to issue
@@ -178,21 +179,25 @@ static int probe_fastrpc_hexagon_arch(void * lib) {
     return mobiinfer::decode_fastrpc_arch_ver(cap.capability);
 }
 
-static int detect_htp_sessions(std::string & soc_out) {
-    soc_out = mobiinfer::android_prop_get("ro.soc.model");
-
+static int htp_session_override() {
     if (const int override_n = mobiinfer::android_env_get_int_bounded("MOBIINFER_HTP_SESSIONS", 0, 1, 2);
             override_n >= 1 && override_n <= 2) {
         return override_n;
     }
 
+    // Allow measuring virtual CDSP sessions without wrap.<pkg>.
+    const int sessions = mobiinfer::android_prop_get_int("debug.mobiinfer.htp_sessions", 0);
+    return sessions >= 1 && sessions <= 3 ? sessions : 0;
+}
+
+static int detect_htp_sessions(const std::string & soc) {
     int probed_arch = 0;
 
     // Conservative default when FastRPC domain enumeration is unavailable:
     // resolve HTP architecture (probed DSP arch first, SoC token fallback) and
     // enable two sessions only on dual-CDSP v79; >= v81 and legacy/unknown stay at one.
     auto fallback = [&]() -> int {
-        const int arch = mobiinfer::detect_hexagon_htp_arch_version(probed_arch, soc_out);
+        const int arch = mobiinfer::detect_hexagon_htp_arch_version(probed_arch, soc);
         return mobiinfer::default_htp_sessions_for_arch(arch);
     };
 
@@ -300,6 +305,10 @@ static void unload_native_state();
 namespace mobiinfer {
 int htp_session_count() {
     return g_htp_sessions;
+}
+
+bool qwen4_v75_dual_htp_registered() {
+    return g_qwen4_v75_dual_htp_registered;
 }
 
 int hexagon_htp_arch() {
@@ -868,17 +877,17 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
         // initialization. Two sessions on dual-CDSP v79; one on single-CDSP
         // >= v81 and legacy/unknown architectures. Dense models still
         // explicitly select only HTP0.
-        std::string soc_model;
+        const std::string soc_model = mobiinfer::android_prop_get("ro.soc.model");
+        const int session_override = htp_session_override();
         if (g_allow_htp) {
             if (htp_probe_file) {
                 std::fputs("htp-probe detect-sessions begin\n", htp_probe_file);
             }
-            g_htp_sessions = detect_htp_sessions(soc_model);
+            g_htp_sessions = session_override > 0 ? session_override : detect_htp_sessions(soc_model);
             if (htp_probe_file) {
                 std::fprintf(htp_probe_file, "htp-probe detect-sessions done sessions=%d\n", g_htp_sessions);
             }
         } else {
-            soc_model = mobiinfer::android_prop_get("ro.soc.model");
             g_probed_fastrpc_arch.store(0, std::memory_order_release);
             g_htp_sessions = 0;
             LOGi("HTP disabled (chipset policy or crash-guard fallback); using Vulkan GPU / CPU");
@@ -887,10 +896,18 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
             std::lock_guard<std::mutex> lock(g_last_error_mutex);
             g_soc_model = soc_model;
         }
-        setenv("GGML_HEXAGON_DEVICES", g_htp_sessions > 1 ? "2" : "1", 1);
         const int detected_arch = mobiinfer::detect_hexagon_htp_arch_version(
                 g_probed_fastrpc_arch.load(std::memory_order_acquire), soc_model);
-        LOGi("HTP sessions: %d (arch=v%d, ro.soc.model=%s)", g_htp_sessions, detected_arch, soc_model.c_str());
+        const long pages = sysconf(_SC_PHYS_PAGES);
+        const long page_size = sysconf(_SC_PAGESIZE);
+        const int64_t phys_bytes = pages > 0 && page_size > 0 ? (int64_t) pages * page_size : 0;
+        g_qwen4_v75_dual_htp_registered = g_allow_htp && session_override == 0 &&
+            mobiinfer::use_qwen4_v75_dual_htp(detected_arch, phys_bytes);
+        // Reserve HTP1 in the registry. The MoE loader selects it for the Qwen4 bundle.
+        const int registered_sessions = g_qwen4_v75_dual_htp_registered ? 2 : g_htp_sessions;
+        const std::string htp_devices = std::to_string(std::max(1, registered_sessions));
+        setenv("GGML_HEXAGON_DEVICES", htp_devices.c_str(), 1);
+        LOGi("HTP sessions: %d (arch=v%d, ro.soc.model=%s)", registered_sessions, detected_arch, soc_model.c_str());
         // On heterogeneous big.LITTLE Android SoCs (e.g. SM8250, SM8850, SM8850P),
         // libomp can abort in __kmp_aux_affinity_initialize on the first CPU graph
         // even during Hexagon inference. Disable topology discovery by default on
@@ -947,6 +964,10 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
         const std::string app_files_dir = mobiinfer::pressure_controller().get_files_dir();
         const char * kAppFilesDir = app_files_dir.c_str();
         mobiinfer::android_bridge_props_to_env(mobiinfer::kJniInitDirectPropBridges);
+        if (g_qwen4_v75_dual_htp_registered) {
+            setenv("GGML_HEXAGON_SYNC_VIRTUAL_COPY", "2", 0);
+            setenv("GGML_HEXAGON_VIRTUAL_EVENT_SEQ", "1", 0);
+        }
         const auto q4_target_sync = android_bridge_prop_to_env("debug.mobiinfer.q4_target_sync_scope", "LLAMA_Q4_TARGET_SYNC_SCOPE");
         const bool q4_target_sync_on =
             (q4_target_sync == "0" || q4_target_sync == "1" || q4_target_sync == "2" || q4_target_sync == "3") &&
@@ -1063,11 +1084,6 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
             if (!mbuf_prop.empty()) {
                 setenv("GGML_HEXAGON_MBUF", mbuf_prop.c_str(), 1);
             } else {
-                const long pages = sysconf(_SC_PHYS_PAGES);
-                const long page_size = sysconf(_SC_PAGESIZE);
-                const int64_t phys_bytes = (pages > 0 && page_size > 0)
-                    ? (int64_t) pages * (int64_t) page_size
-                    : 0;
                 // On 12 GB+ devices, raise opt_mbuf_static to 1536M so a 1M Q8_0 streaming KV
                 // staging layer (~1,088 MiB) fits in a single Hexagon static buffer plan, and
                 // opt_mbuf_dyn=512M matches ggml-hexagon's native default for long-context compute.

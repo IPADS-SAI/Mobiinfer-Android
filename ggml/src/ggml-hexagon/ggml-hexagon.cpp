@@ -5562,6 +5562,25 @@ static bool ggml_backend_hexagon_cpy_tensor_async(ggml_backend_t backend_src, gg
     if (sess_src->phys_idx != sess_dst->phys_idx)
         return ggml_hexagon_cpy_tensor_async_phys(backend_src, backend_dst, src, dst);
 
+    static const int virtual_copy_mode = [] {
+        const char * value = std::getenv("GGML_HEXAGON_SYNC_VIRTUAL_COPY");
+        return value ? std::atoi(value) : 0;
+    }();
+    if (virtual_copy_mode == 1) {
+        // Use the scheduler's synchronized host copy across virtual sessions.
+        return false;
+    }
+    if (virtual_copy_mode == 2) {
+        // Copy on the producer before the consumer flushes its dependency.
+        sess_src->mmap_tensor(src);
+        auto * dst_buf = sess_dst->mmap_tensor(dst);
+        if (!sess_src->clone_buffer(dst_buf)) {
+            return false;
+        }
+        sess_src->enqueue_cpy(src, dst);
+        sess_dst->add_peer(sess_src);
+        return true;
+    }
     return ggml_hexagon_cpy_tensor_async_virt(backend_src, backend_dst, src, dst);
 }
 
@@ -5674,12 +5693,20 @@ static void ggml_backend_hexagon_event_record(ggml_backend_t backend, ggml_backe
 
     hex_event->sess = sess;
 
-    // Single-HTP FIFO fast-path: when only one physical HTP session exists,
+    static const bool virtual_event_seq = [] {
+        const char * enabled = std::getenv("GGML_HEXAGON_VIRTUAL_EVENT_SEQ");
+        const auto & devices = g_hexagon_config.devices;
+        return enabled && std::strcmp(enabled, "1") == 0 && !devices.empty() &&
+            std::all_of(devices.begin(), devices.end(), [&](const auto & device) {
+                return device.physical_idx == devices.front().physical_idx && device.mdev_group.empty();
+            });
+    }();
+    // Single-HTP FIFO fast-path: when only one physical HTP device is used,
     // event_wait() on the same device is a no-op and host-side event_synchronize()
     // only needs the opbatch sequence number. Skipping HTP_OP_FENCE eliminates
     // 40+ redundant DSP dcache dirty-range flushes and fence descriptors per step
     // across CPU<->HTP MoE splits.
-    if (opt_ndev == 1 && sess->mdev.count == 1) {
+    if ((opt_ndev == 1 || virtual_event_seq) && sess->mdev.count == 1) {
         const uint64_t req_seq = sess->batch_req_seq.load(std::memory_order_acquire);
         const bool has_pending = sess->op_batch && sess->op_batch->n_ops > 0;
         hex_event->use_batch_seq = true;

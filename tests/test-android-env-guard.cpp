@@ -138,6 +138,24 @@ static void test_hexagon_htp_arch_detection() {
     CHECK(default_htp_sessions_for_arch(HexagonHtpArch::V73) == 1, "v73 defaults to 1 session");
     CHECK(default_htp_sessions_for_arch(HexagonHtpArch::UNKNOWN) == 1, "unknown defaults to 1 session");
 
+    constexpr int64_t ram_16g = 15LL * 1024 * 1024 * 1024;
+    using mobiinfer::use_qwen4_v75_dual_htp;
+    CHECK(use_qwen4_v75_dual_htp(75, ram_16g), "v75 with sufficient RAM reserves HTP1 for Qwen4");
+    CHECK(!use_qwen4_v75_dual_htp(75, 12LL << 30), "12 GB devices keep their HTP topology");
+    CHECK(!use_qwen4_v75_dual_htp(73, ram_16g), "v73 keeps its HTP topology");
+    CHECK(!use_qwen4_v75_dual_htp(79, ram_16g), "v79 keeps its HTP topology");
+    CHECK(!use_qwen4_v75_dual_htp(0, ram_16g), "unknown architecture keeps its HTP topology");
+    const char * qwen4 = "/files/models/qwen4-35b-a3b-q2k/models/qwen4-les-hexagon.gguf";
+    using mobiinfer::use_qwen4_v75_dual_htp_defaults;
+    CHECK(use_qwen4_v75_dual_htp_defaults(qwen4, 12000, 8192, {{"temperature", 0.6}}),
+          "Qwen4 Q2_K keeps the layout with a sampling override");
+    CHECK(!use_qwen4_v75_dual_htp_defaults(qwen4, 10000, 8192, {}), "smaller memory budget keeps existing defaults");
+    CHECK(!use_qwen4_v75_dual_htp_defaults(qwen4, 12000, 16384, {}), "larger context keeps existing defaults");
+    CHECK(!use_qwen4_v75_dual_htp_defaults(qwen4, 12000, 8192, {{"dspark", false}}),
+          "explicit draft setting keeps existing layout defaults");
+    CHECK(!use_qwen4_v75_dual_htp_defaults("/files/models/qwen4-q3/models/qwen4-les-hexagon.gguf", 12000, 8192, {}),
+          "a different quantization bundle keeps existing defaults");
+
     // 6. v81 16 GB elastic Q2_K prefetch profile gating.
     CHECK(use_v81_16g_q2k_prefetch_profile(true, true, true, 11200, 4096, 81),
           "v81 16G Q2_K 11200/4096 enables prefetch=8 profile");

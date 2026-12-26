@@ -36,6 +36,8 @@ inline constexpr PropEnvMapping kJniInitDirectPropBridges[] = {
     { "debug.mobiinfer.gallocr_fusion_layout",   "GGML_GALLOCR_FUSION_LAYOUT" },
     { "debug.mobiinfer.gallocr_ssm_conv",        "GGML_GALLOCR_FUSION_SSM_CONV" },
     { "debug.mobiinfer.hex_opfusion",            "GGML_HEXAGON_OPFUSION" },
+    { "debug.mobiinfer.hex_sync_virtual_copy",   "GGML_HEXAGON_SYNC_VIRTUAL_COPY" },
+    { "debug.mobiinfer.hex_virtual_event_seq",   "GGML_HEXAGON_VIRTUAL_EVENT_SEQ" },
     { "debug.mobiinfer.hex_fuse_qsa_expand_add", "GGML_HEXAGON_FUSE_QSA_EXPAND_ADD" },
     { "debug.mobiinfer.hex_4row",                "GGML_HEXAGON_4ROW" },
     { "debug.mobiinfer.hmx_smallm_pipe",         "GGML_HEXAGON_HMX_SMALLM_PIPELINE" },
