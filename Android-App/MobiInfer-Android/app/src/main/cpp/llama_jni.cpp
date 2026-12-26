@@ -1679,6 +1679,17 @@ try {
 }
 }
 
+static bool is_htp_dense_vlm_arch(const char * architecture) {
+    if (!architecture || architecture[0] == '\0') {
+        return false;
+    }
+    return std::strcmp(architecture, "qwen3vl")  == 0 ||
+           std::strcmp(architecture, "qwen35")   == 0 ||
+           std::strcmp(architecture, "qwen2vl")  == 0 ||
+           std::strcmp(architecture, "minicpmv") == 0 ||
+           std::strcmp(architecture, "internvl") == 0;
+}
+
 extern "C"
 JNIEXPORT jint JNICALL
 Java_com_mobiinfer_demo_LlamaEngine_loadMmproj(JNIEnv *env, jobject,
@@ -1726,7 +1737,8 @@ try {
     const bool tight_vmem = (active_backend == RuntimeBackend::NPU_HEXAGON) && tight_htp_vmem();
     mobiinfer::ScopedEnvGuard mtmd_env_guard;
     if (active_backend == RuntimeBackend::NPU_HEXAGON) {
-        mparams.use_gpu = (std::string(architecture) == "qwen3vl") && !tight_vmem;
+        const bool htp0_available = (ggml_backend_dev_by_name("HTP0") != nullptr);
+        mparams.use_gpu = is_htp_dense_vlm_arch(architecture) && !tight_vmem && htp0_available;
         mtmd_env_guard.set_or_unset("MTMD_BACKEND_DEVICE", mparams.use_gpu, "HTP0");
     } else if (active_backend == RuntimeBackend::GPU_VULKAN) {
         ggml_backend_dev_t vk0 = find_vulkan_gpu_device();
@@ -1770,8 +1782,11 @@ try {
     }
 
     g_ctx_vision = mtmd_init_from_file(mmproj_path, g_model, mparams);
-    if (!g_ctx_vision && mparams.use_gpu && active_backend == RuntimeBackend::GPU_VULKAN) {
-        LOGw("%s: Vulkan vision init failed; retrying mmproj on CPU", __func__);
+    if (!g_ctx_vision && mparams.use_gpu &&
+        (active_backend == RuntimeBackend::GPU_VULKAN ||
+         active_backend == RuntimeBackend::NPU_HEXAGON)) {
+        LOGw("%s: %s vision init failed; retrying mmproj on CPU",
+             __func__, runtime_backend_code(active_backend));
         mparams.use_gpu = false;
         mtmd_env_guard.unset("MTMD_BACKEND_DEVICE");
         g_ctx_vision = mtmd_init_from_file(mmproj_path, g_model, mparams);
