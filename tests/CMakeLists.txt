@@ -1112,6 +1112,7 @@ set(MOBI_L0_CTESTS
     test-dspine-attn-rot
     test-dspine-clsm-dflash
     test-dspine-minitail-cache
+    test-dspine-multiseq
     test-gdn-deferred-commit
     test-gdn-ring-fp16snap
     test-hexagon-config
@@ -1206,6 +1207,8 @@ set(MOBI_L0_CTESTS
     test-server-kv-snapshot
     test-server-media-embd-batch
     test-server-moe-prefill-error
+    test-server-mtmd-safety
+    test-server-omni-safety
     test-server-paged-kv
     test-server-runtime-config
     test-server-thermal-guard
