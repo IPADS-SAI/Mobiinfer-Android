@@ -55,7 +55,6 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.onCompletion
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -328,10 +327,7 @@ class MainActivity : AppCompatActivity() {
         ImageStackLifecycleCoordinator(
             activity = this,
             isImageJobActive = ::isImageJobActive,
-            currentGenerationToken = {
-                if (imageToolCoordinatorDelegate.isInitialized()) imageToolCoordinator.currentGenerationToken else 0L
-            },
-            createLoadProgressUi = { statusMessageId -> imageToolCoordinator.createImageProgressUi(statusMessageId) },
+            createLoadProgressUi = { id, isCurrent -> imageToolCoordinator.createImageProgressUi(id, isCurrent = isCurrent) },
             updateAiStatus = ::updateAiStatus,
             showInsufficientStorageDialog = { modelName, decision ->
                 ChatDialogs.showInsufficientStorageDialog(this, modelName, decision)
@@ -354,6 +350,7 @@ class MainActivity : AppCompatActivity() {
             chatAdapter = chatAdapter,
             nextMessageId = { messageIdCounter++ },
             currentConversationId = { currentConversationId },
+            currentConversationLoadToken = { conversationLoadToken },
             isEngineInitialized = { ::engine.isInitialized },
             engineProvider = { engine },
             isModelReady = { isModelReady },
@@ -2743,7 +2740,11 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun loadModelThenSend(modelId: String? = null) {
+    internal fun loadModelThenSend(
+        modelId: String? = null,
+        loadWeights: suspend (String, String?) -> Unit = { path, mmproj -> engine.loadModel(path, mmproj) },
+        preparePrompt: suspend () -> Unit = ::applyChatSystemPrompt,
+    ): Job? {
         val pendingText = pendingPrompt
         val pendingDoc = pendingDocument
         val imageModel = modelId?.let { ModelInfo.findModelFor(it, LlamaEngine.getActiveBackend()) }
@@ -2754,7 +2755,7 @@ class MainActivity : AppCompatActivity() {
             pendingPrompt = null
             pendingDocument = null
             imageToolCoordinator.beginImageGeneration(pendingText, request, imageModel)
-            return
+            return null
         }
         val pendingImage = if (chatMediaCoordinatorDelegate.isInitialized()) {
             chatMediaCoordinator.pendingImageSubmission
@@ -2766,8 +2767,8 @@ class MainActivity : AppCompatActivity() {
         } else {
             null
         }
-        if (pendingText == null && pendingImage == null && pendingVideo == null) return
-        if (isInlineModelLoad) return
+        if (pendingText == null && pendingImage == null && pendingVideo == null) return null
+        if (isInlineModelLoad) return null
         val hadPendingRestore = pendingRestore
         pendingRestore = false
         cancelBottomSettleAnchor()
@@ -2880,9 +2881,9 @@ class MainActivity : AppCompatActivity() {
                     isModelReady = false
                 }
                 val mmprojArg = mmprojFile?.takeIf { it.exists() }?.absolutePath
-                engine.loadModel(ggufFile.absolutePath, mmprojArg)
+                loadWeights(ggufFile.absolutePath, mmprojArg)
                 coroutineContext.ensureActive()
-                applyChatSystemPrompt()
+                preparePrompt()
 
                 // The lazy (re)load starts from an empty context. Replay the
                 // saved turns so follow-up messages keep the conversation
@@ -2980,6 +2981,7 @@ class MainActivity : AppCompatActivity() {
         }
         inlineSendJob = job
         job.start()
+        return job
     }
 
     private suspend fun restoreHistoryForCurrentConversation() {
@@ -3601,6 +3603,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         detachInlineSend()
+        if (imageToolCoordinatorDelegate.isInitialized()) imageToolCoordinator.detachHost()
         cancelBottomSettleAnchor()
         cancelActiveImagePrefill()
         clearStagedImage()
