@@ -264,7 +264,7 @@ std::string kvsnap_sha256_file(const std::string & path, uint64_t * out_size) {
 
 std::string KvSnapFingerprint::compute_key() const {
     Sha256 h;
-    h.update_field("kvsnap-v2");
+    h.update_field("kvsnap-v3");
     h.update_field(model_path);
     h.update_u64_le(model_size);
     h.update_u64_le(static_cast<uint64_t>(model_mtime_ns));
@@ -276,6 +276,8 @@ std::string KvSnapFingerprint::compute_key() const {
     h.update_field(kv_type_k);
     h.update_field(kv_type_v);
     h.update_u64_le(kv_paged ? 1u : 0u);
+    h.update_u64_le(static_cast<uint64_t>(static_cast<uint32_t>(attn_rot_k)));
+    h.update_u64_le(static_cast<uint64_t>(static_cast<uint32_t>(attn_rot_v)));
     h.update_field(system_prompt);
     h.update_field(chat_template_hash);
     return h.final_hex();

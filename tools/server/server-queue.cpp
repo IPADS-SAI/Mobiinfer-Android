@@ -3,6 +3,7 @@
 
 #include "log.h"
 
+#include <algorithm>
 #include <chrono>
 
 #define QUE_INF(fmt, ...) LOG_INF("que  %12.*s: " fmt, 12, __func__, __VA_ARGS__)
@@ -119,6 +120,7 @@ void server_queue::wait_until_no_sleep() {
 void server_queue::terminate() {
     std::unique_lock<std::mutex> lock(mutex_tasks);
     running = false;
+    terminated = true;
     condition_tasks.notify_all();
 }
 
@@ -155,8 +157,14 @@ bool server_queue::wait_interruptible(int64_t duration_ms) {
 }
 
 void server_queue::start_loop(int64_t idle_sleep_ms) {
-    running = true;
-    time_last_task = ggml_time_ms();
+    {
+        std::unique_lock<std::mutex> lock(mutex_tasks);
+        if (terminated) {
+            return;
+        }
+        running = true;
+        time_last_task = ggml_time_ms();
+    }
 
     constexpr auto max_wait_time = std::chrono::seconds(1);
     auto should_sleep = [&]() -> bool {
@@ -320,10 +328,20 @@ server_task_result_ptr server_response::recv(const std::unordered_set<int> & id_
     // should never reach here
 }
 
-server_task_result_ptr server_response::recv_with_timeout(const std::unordered_set<int> & id_tasks, int timeout) {
-    while (true) {
-        std::unique_lock<std::mutex> lock(mutex_results);
+server_task_result_ptr server_response::recv_with_timeout(
+        const std::unordered_set<int> & id_tasks,
+        int timeout,
+        const uint64_t * expected_wakeup_gen) {
+    return recv_until(id_tasks, std::chrono::steady_clock::now() + std::chrono::seconds(timeout), expected_wakeup_gen);
+}
 
+server_task_result_ptr server_response::recv_until(
+        const std::unordered_set<int> & id_tasks,
+        std::chrono::steady_clock::time_point deadline,
+        const uint64_t * expected_wakeup_gen) {
+    std::unique_lock<std::mutex> lock(mutex_results);
+    const uint64_t gen_before = expected_wakeup_gen ? *expected_wakeup_gen : wakeup_gen;
+    while (true) {
         for (int i = 0; i < (int) queue_results.size(); i++) {
             if (id_tasks.find(queue_results[i]->id) != id_tasks.end()) {
                 server_task_result_ptr res = std::move(queue_results[i]);
@@ -332,12 +350,16 @@ server_task_result_ptr server_response::recv_with_timeout(const std::unordered_s
             }
         }
 
-        std::cv_status cr_res = condition_results.wait_for(lock, std::chrono::seconds(timeout));
+        if (wakeup_gen != gen_before) {
+            return nullptr;
+        }
+
+        std::cv_status cr_res = condition_results.wait_until(lock, deadline);
         if (!running) {
             RES_DBG("%s : queue result stop\n", __func__);
             std::terminate(); // we cannot return here since the caller is HTTP code
         }
-        if (cr_res == std::cv_status::timeout) {
+        if (cr_res == std::cv_status::timeout || wakeup_gen != gen_before) {
             return nullptr;
         }
     }
@@ -363,6 +385,17 @@ void server_response::send(server_task_result_ptr && result) {
             return;
         }
     }
+}
+
+uint64_t server_response::get_wakeup_gen() {
+    std::unique_lock<std::mutex> lock(mutex_results);
+    return wakeup_gen;
+}
+
+void server_response::wakeup() {
+    std::unique_lock<std::mutex> lock(mutex_results);
+    ++wakeup_gen;
+    condition_results.notify_all();
 }
 
 void server_response::terminate() {
@@ -407,18 +440,29 @@ bool server_response_reader::has_next() const {
     return !cancelled && received_count < id_tasks.size();
 }
 
-// return nullptr if should_stop() is true before receiving a result
-// note: if one error is received, it will stop further processing and return error result
-server_task_result_ptr server_response_reader::next(const std::function<bool()> & should_stop) {
+server_task_result_ptr server_response_reader::next(const std::function<bool()> & should_stop, int max_wait_seconds) {
+    using clock = std::chrono::steady_clock;
+    const auto deadline = max_wait_seconds > 0 ? clock::now() + std::chrono::seconds(max_wait_seconds) : clock::time_point::max();
+    const auto poll = std::chrono::seconds(polling_interval_seconds);
     while (true) {
-        server_task_result_ptr result = queue_results.recv_with_timeout(id_tasks, polling_interval_seconds);
+        const uint64_t gen = queue_results.get_wakeup_gen();
+        if (should_stop && should_stop()) {
+            return nullptr;
+        }
+        // A wakeup can interrupt a poll early. Only wait for the remaining part
+        // of the original request deadline, even after repeated wakeups.
+        const auto poll_end = std::min(deadline, clock::now() + poll);
+        server_task_result_ptr result = queue_results.recv_until(id_tasks, poll_end, &gen);
         if (result == nullptr) {
-            // timeout, check stop condition
-            if (should_stop()) {
+            // timeout or explicit wakeup, check stop condition
+            if (should_stop && should_stop()) {
                 const int64_t time_elapsed_ms = ggml_time_ms() - time_start_ms;
                 if (time_elapsed_ms > 30000) {
                     SRV_WRN("%s", "request cancelled after 30s, potentially a client-side timeout; please check your client's code\n");
                 }
+                return nullptr;
+            }
+            if (clock::now() >= deadline) {
                 return nullptr;
             }
         } else {

@@ -204,13 +204,16 @@ struct common_speculative_adaptive_state {
 static constexpr int32_t COMMON_SPEC_ADAPTIVE_LEN_MAX_CAP = 32;
 
 struct common_speculative_adaptive_len_config {
-    bool     enabled        = false; // default OFF (enable via LLAMA_SPEC_ADAPTIVE_LEN=1)
-    int32_t  min_draft      = 2;     // minimum draft tokens k when candidates exist (m = k+1 >= 3)
-    int32_t  max_draft      = 0;     // optional ceiling <= caller n_max (0 = follow caller n_max)
-    float    p_surv_min     = 0.08f; // hard cumulative survival probability floor for positions > min_draft
-    float    row_cost_ratio = 0.10f; // marginal per-row verify cost ratio alpha = c_row / T_0
-    float    temp           = 1.0f;  // optional calibration exponent (1.0 = identity)
-    uint32_t allowed_k_mask = 0;     // optional bitmask of allowed draft counts k (bit k => m=k+1); 0 = all
+    bool     enabled               = false; // default OFF (enable via LLAMA_SPEC_PRUNE_MODE or LLAMA_SPEC_ADAPTIVE_LEN=1)
+    int32_t  min_draft             = 2;     // minimum draft tokens k when candidates exist (m = k+1 >= 3)
+    int32_t  max_draft             = 0;     // optional ceiling <= caller n_max (0 = follow caller n_max)
+    float    p_surv_min            = 0.08f; // hard cumulative survival probability floor for positions > min_draft
+    float    row_cost_ratio        = 0.10f; // marginal per-row verify cost ratio alpha = c_row / T_0
+    float    temp                  = 1.0f;  // optional calibration exponent (1.0 = identity)
+    uint32_t allowed_k_mask        = 0;     // optional bitmask of allowed draft counts k (bit k => m=k+1); 0 = all
+    float    bypass_p_geo          = 0.0f;  // LLAMA_SPEC_PRUNE_BYPASS_P_GEO (0 = disabled)
+    bool     row_cost_explicit     = false; // true when row_cost_ratio was explicitly configured via env
+    bool     couple_outer_row_cost = false; // true in unified auto/utility mode to couple row_cost with Outer io_adapt
 
     int32_t effective_max_draft(int32_t caller_n_max) const {
         if (caller_n_max <= 0) {
@@ -289,28 +292,69 @@ inline bool common_speculative_adaptive_parse_buckets_env(const char * val, uint
     return true;
 }
 
-// Overlay optional LLAMA_SPEC_ADAPTIVE_LEN* environment variables onto a base config.
+// Overlay optional unified LLAMA_SPEC_PRUNE_* and legacy LLAMA_SPEC_ADAPTIVE_LEN* environment
+// variables onto a base config. Precedence: new unified > legacy alias > default.
 template <typename Lookup>
 inline common_speculative_adaptive_len_config common_speculative_adaptive_len_apply_lookup(
         common_speculative_adaptive_len_config cfg, const Lookup & lookup) {
-    if (const char * v = lookup("LLAMA_SPEC_ADAPTIVE_LEN"); v != nullptr && *v != '\0') {
-        cfg.enabled = common_runtime_config::parse_bool_env(v, cfg.enabled);
+    bool mode_applied = false;
+    if (const char * pm = lookup("LLAMA_SPEC_PRUNE_MODE"); pm != nullptr && *pm != '\0') {
+        if (std::strcmp(pm, "auto") == 0 || std::strcmp(pm, "AUTO") == 0 ||
+            std::strcmp(pm, "utility") == 0 || std::strcmp(pm, "UTILITY") == 0 ||
+            std::strcmp(pm, "util") == 0 || std::strcmp(pm, "UTIL") == 0) {
+            cfg.enabled               = true;
+            cfg.couple_outer_row_cost = true;
+            mode_applied              = true;
+        } else if (std::strcmp(pm, "1") == 0 || std::strcmp(pm, "on") == 0 || std::strcmp(pm, "ON") == 0 ||
+                   std::strcmp(pm, "true") == 0 || std::strcmp(pm, "TRUE") == 0 ||
+                   std::strcmp(pm, "force") == 0 || std::strcmp(pm, "FORCE") == 0 ||
+                   std::strcmp(pm, "always") == 0 || std::strcmp(pm, "ALWAYS") == 0 ||
+                   std::strcmp(pm, "threshold") == 0 || std::strcmp(pm, "THRESHOLD") == 0) {
+            cfg.enabled               = true;
+            cfg.couple_outer_row_cost = false;
+            mode_applied              = true;
+        } else if (std::strcmp(pm, "0") == 0 || std::strcmp(pm, "off") == 0 || std::strcmp(pm, "OFF") == 0 ||
+                   std::strcmp(pm, "false") == 0 || std::strcmp(pm, "FALSE") == 0 ||
+                   std::strcmp(pm, "never") == 0 || std::strcmp(pm, "NEVER") == 0) {
+            cfg.enabled               = false;
+            cfg.couple_outer_row_cost = false;
+            mode_applied              = true;
+        }
+    }
+    if (!mode_applied) {
+        if (const char * v = lookup("LLAMA_SPEC_ADAPTIVE_LEN"); v != nullptr && *v != '\0') {
+            cfg.enabled = common_runtime_config::parse_bool_env(v, cfg.enabled);
+        }
     }
     int32_t iv = 0;
-    if (common_runtime_config::parse_i32_env(lookup("LLAMA_SPEC_ADAPTIVE_LEN_MIN"), iv) && iv >= 1) {
+    if (common_runtime_config::parse_i32_env(lookup("LLAMA_SPEC_PRUNE_MIN_KEEP"), iv) && iv >= 1) {
+        cfg.min_draft = std::clamp<int32_t>(iv, 1, COMMON_SPEC_ADAPTIVE_LEN_MAX_CAP);
+    } else if (common_runtime_config::parse_i32_env(lookup("LLAMA_SPEC_ADAPTIVE_LEN_MIN"), iv) && iv >= 1) {
         cfg.min_draft = std::clamp<int32_t>(iv, 1, COMMON_SPEC_ADAPTIVE_LEN_MAX_CAP);
     }
     if (common_runtime_config::parse_i32_env(lookup("LLAMA_SPEC_ADAPTIVE_LEN_MAX"), iv) && iv >= 0) {
         cfg.max_draft = std::min<int32_t>(iv, COMMON_SPEC_ADAPTIVE_LEN_MAX_CAP);
     }
     float fv = 0.0f;
-    if (common_runtime_config::parse_f32_env(lookup("LLAMA_SPEC_ADAPTIVE_LEN_P_MIN"), fv) &&
+    if (common_runtime_config::parse_f32_env(lookup("LLAMA_SPEC_PRUNE_MIN_CUM"), fv) &&
+        fv >= 0.0f && fv <= 1.0f) {
+        cfg.p_surv_min = fv;
+    } else if (common_runtime_config::parse_f32_env(lookup("LLAMA_SPEC_ADAPTIVE_LEN_P_MIN"), fv) &&
         fv >= 0.0f && fv <= 1.0f) {
         cfg.p_surv_min = fv;
     }
-    if (common_runtime_config::parse_f32_env(lookup("LLAMA_SPEC_ADAPTIVE_LEN_ROW_COST"), fv) &&
+    if (common_runtime_config::parse_f32_env(lookup("LLAMA_SPEC_PRUNE_ROW_COST"), fv) &&
         fv >= 0.0f && fv <= 2.0f) {
-        cfg.row_cost_ratio = fv;
+        cfg.row_cost_ratio    = fv;
+        cfg.row_cost_explicit = true;
+    } else if (common_runtime_config::parse_f32_env(lookup("LLAMA_SPEC_ADAPTIVE_LEN_ROW_COST"), fv) &&
+        fv >= 0.0f && fv <= 2.0f) {
+        cfg.row_cost_ratio    = fv;
+        cfg.row_cost_explicit = true;
+    }
+    if (common_runtime_config::parse_f32_env(lookup("LLAMA_SPEC_PRUNE_BYPASS_P_GEO"), fv) &&
+        fv >= 0.0f && fv <= 1.0f) {
+        cfg.bypass_p_geo = fv;
     }
     if (common_runtime_config::parse_f32_env(lookup("LLAMA_SPEC_ADAPTIVE_LEN_TEMP"), fv) &&
         fv > 1e-3f && fv <= 10.0f) {
@@ -335,6 +379,7 @@ struct common_speculative_adaptive_len_decision {
     float   eal_full         = 1.0f;
     float   utility_selected = 1.0f;
     float   cum_surv_at_k    = 1.0f;
+    float   pruned_pos_prob  = -1.0f;
     bool    truncated        = false;
     bool    fallback_invalid = false;
 };
@@ -404,7 +449,8 @@ inline common_speculative_adaptive_len_decision common_speculative_adaptive_len_
         const float * probs,
         int32_t n_probs,
         int32_t caller_n_max,
-        bool probs_are_cumulative = false) {
+        bool probs_are_cumulative = false,
+        float obs_p_geo = -1.0f) {
     common_speculative_adaptive_len_decision dec{};
     if (n_probs <= 0 || caller_n_max <= 0) {
         return dec;
@@ -414,6 +460,12 @@ inline common_speculative_adaptive_len_decision common_speculative_adaptive_len_
     dec.k_input = k_cap;
 
     if (!cfg.enabled) {
+        dec.k_selected = k_cap;
+        return dec;
+    }
+
+    if (std::isfinite(cfg.bypass_p_geo) && cfg.bypass_p_geo > 0.0f &&
+        std::isfinite(obs_p_geo) && obs_p_geo >= cfg.bypass_p_geo) {
         dec.k_selected = k_cap;
         return dec;
     }
@@ -518,6 +570,16 @@ inline common_speculative_adaptive_len_decision common_speculative_adaptive_len_
     dec.utility_selected = best_util;
     dec.cum_surv_at_k    = surv[best_k - 1];
     dec.truncated        = (best_k < k_cap);
+    if (dec.truncated && best_k >= 0 && best_k < k_cap) {
+        if (probs_are_cumulative) {
+            const float prev_s = (best_k > 0) ? surv[best_k - 1] : 1.0f;
+            dec.pruned_pos_prob = (prev_s > 1e-6f)
+                ? std::clamp(surv[best_k] / prev_s, 0.0f, 1.0f)
+                : 0.0f;
+        } else {
+            dec.pruned_pos_prob = std::clamp(probs[best_k], 0.0f, 1.0f);
+        }
+    }
     return dec;
 }
 
@@ -542,68 +604,138 @@ inline common_speculative_adaptive_len_decision common_speculative_adaptive_len_
 //     (trials = min(n_acc + 1, k_ver)).
 //   - T_step(k) = T_base * (1 + c_row * k + I[k>0] * c_draft)
 //               + miss1_ema * (k + 1)^miss_exp * t_miss_ema
-//   - High-hit-rate bypass: when hit_rate >= high_hit_bypass (default 0.94) and
-//     io_frac <= high_hit_max_io_frac (default 0.15), keeps full k = k_eff_max
-//     for zero regression in DRAM-resident regimes (e.g., W >= 128).
+//   - High-hit-rate bypass: when hit_rate >= high_hit_bypass (default 0.94),
+//     io_frac <= high_hit_max_io_frac (default 0.10), and p_geo >= high_hit_min_p_geo
+//     (default 0.72), keeps full k = k_eff_max for zero regression in DRAM-resident
+//     high-acceptance regimes.
 //
 // Key invariants:
 //   - 100% mathematically lossless: only adjusts draft depth k; never prunes
 //     experts or alters target verification / sampling.
 //   - Zero heap allocations, < 1 us per step, no-op when MoE telemetry is absent.
-//   - Controlled via LLAMA_SPEC_IO_ADAPTIVE (default ON = 1; set 0 for A/B OFF).
+//   - Controlled via unified LLAMA_SPEC_DEPTH_* (legacy alias LLAMA_SPEC_IO_ADAPTIVE*).
 
 static constexpr int32_t COMMON_SPEC_IO_ADAPTIVE_MAX_K = 16;
 
+enum common_speculative_depth_mode {
+    COMMON_SPEC_DEPTH_MODE_AUTO   = 0, // Default: IO-adaptive when MoE telemetry available, legacy fallback otherwise
+    COMMON_SPEC_DEPTH_MODE_IO     = 1, // Force IO-adaptive enabled
+    COMMON_SPEC_DEPTH_MODE_LEGACY = 2, // Disable IO-adaptive; use legacy streak controller
+    COMMON_SPEC_DEPTH_MODE_OFF    = 3, // Disable both IO-adaptive and legacy depth controllers
+};
+
+inline bool common_speculative_depth_parse_mode_env(
+        const char * val, common_speculative_depth_mode & mode_out) {
+    if (val == nullptr || *val == '\0') {
+        return false;
+    }
+    if (std::strcmp(val, "auto") == 0 || std::strcmp(val, "AUTO") == 0) {
+        mode_out = COMMON_SPEC_DEPTH_MODE_AUTO;
+        return true;
+    }
+    if (std::strcmp(val, "io") == 0 || std::strcmp(val, "IO") == 0 ||
+        std::strcmp(val, "1") == 0 || std::strcmp(val, "on") == 0 || std::strcmp(val, "ON") == 0 ||
+        std::strcmp(val, "true") == 0 || std::strcmp(val, "TRUE") == 0) {
+        mode_out = COMMON_SPEC_DEPTH_MODE_IO;
+        return true;
+    }
+    if (std::strcmp(val, "legacy") == 0 || std::strcmp(val, "LEGACY") == 0) {
+        mode_out = COMMON_SPEC_DEPTH_MODE_LEGACY;
+        return true;
+    }
+    if (std::strcmp(val, "off") == 0 || std::strcmp(val, "OFF") == 0 ||
+        std::strcmp(val, "0") == 0 || std::strcmp(val, "false") == 0 || std::strcmp(val, "FALSE") == 0) {
+        mode_out = COMMON_SPEC_DEPTH_MODE_OFF;
+        return true;
+    }
+    return false;
+}
+
 struct common_speculative_io_adaptive_config {
-    bool    enabled              = true;   // LLAMA_SPEC_IO_ADAPTIVE (default ON for MoE decode)
-    bool    win_cap_enabled      = true;   // LLAMA_SPEC_IO_ADAPTIVE_WIN_CAP (hard cap <= window_max_rows-1)
-    int32_t win_cap_max_window   = 112;    // only engage window-cap throttling when W < 112 (4-6 GB low-RAM guard)
-    int32_t min_draft            = 1;      // LLAMA_SPEC_IO_ADAPTIVE_MIN (floor when window_max_rows >= 2)
-    float   hysteresis           = 0.04f;  // LLAMA_SPEC_IO_ADAPTIVE_HYST (min relative TPS gain to contract k)
+    common_speculative_depth_mode depth_mode = COMMON_SPEC_DEPTH_MODE_AUTO; // LLAMA_SPEC_DEPTH_MODE (auto|io|legacy|off)
+    bool    depth_mode_explicit  = false;  // true iff LLAMA_SPEC_DEPTH_MODE was explicitly parsed
+    bool    enabled              = true;   // LLAMA_SPEC_DEPTH_MODE / LLAMA_SPEC_IO_ADAPTIVE (default ON for MoE decode)
+    bool    win_cap_enabled      = true;   // LLAMA_SPEC_DEPTH_WIN_CAP / LLAMA_SPEC_IO_ADAPTIVE_WIN_CAP (hard cap <= window_max_rows-1)
+    int32_t min_draft            = 1;      // LLAMA_SPEC_DEPTH_MIN / LLAMA_SPEC_IO_ADAPTIVE_MIN (floor when window_max_rows >= 2)
+    float   hysteresis           = 0.04f;  // LLAMA_SPEC_DEPTH_HYST / LLAMA_SPEC_IO_ADAPTIVE_HYST (min relative TPS gain to contract k)
     float   expand_hysteresis    = 0.02f;  // min relative TPS gain to expand k (asymmetric recovery)
     float   jump_gain_thresh     = 0.15f;  // relative TPS gain above which k jumps directly (skips 1-step ramp)
-    int32_t cooldown_steps       = 2;      // minimum steps between non-urgent k adjustments
+    int32_t cooldown_steps       = 2;      // LLAMA_SPEC_DEPTH_COOLDOWN / LLAMA_SPEC_IO_ADAPTIVE_COOLDOWN
     int32_t min_warmup_steps     = 4;      // minimum observations before adjusting k (avoids cold step-0/1 churn)
     int32_t min_urgent_contr_steps = 6;    // minimum observations before allowing multi-step urgent contraction
-    float   high_hit_bypass      = 0.94f;  // LLAMA_SPEC_IO_ADAPTIVE_HIGH_HIT (keep full k when hit_rate >= this)
-    float   high_hit_max_io_frac = 0.15f;  // and I/O wait fraction <= this
-    float   high_hit_min_p_geo   = 0.55f;  // min acceptance p_geo() required for high-hit shortcut
+    float   high_hit_bypass      = 0.94f;  // LLAMA_SPEC_DEPTH_HIGH_HIT / LLAMA_SPEC_IO_ADAPTIVE_HIGH_HIT
+    float   high_hit_max_io_frac = 0.10f;  // max I/O wait fraction allowed for high-hit shortcut
+    float   high_hit_min_p_geo   = 0.72f;  // min acceptance p_geo() (~AL >= 3.5) required for high-hit shortcut
     float   p_min_low_p_geo      = 0.45f;  // engage adapt_cfg.p_min_low confidence pruning when p_geo() < this
     float   zero_bypass_max_p_geo = 0.25f; // auto-allow k=0 bypass when p_geo() drops below this
-    int32_t zero_bypass_min_n_kv  = 4096;  // auto-allow k=0 bypass at long context (n_kv >= this)
-    float   miss_exp             = 0.85f;  // LLAMA_SPEC_IO_ADAPTIVE_MISS_EXP (misses(m) ~ miss1 * m^gamma)
+    int32_t zero_bypass_min_n_kv  = 4096;  // LLAMA_SPEC_DEPTH_LONG_CTX_KV (auto-allow k=0 bypass & long-ctx c_row scaling)
+    float   miss_exp             = 0.85f;  // LLAMA_SPEC_DEPTH_MISS_EXP / LLAMA_SPEC_IO_ADAPTIVE_MISS_EXP (misses(m) ~ miss1 * m^gamma)
     float   row_compute_frac     = 0.05f;  // marginal HTP compute cost per extra verify row relative to T_base
     float   draft_overhead_frac  = 0.12f;  // fallback draft forward-pass cost relative to T_base when t_draft_ms absent
     float   ema_alpha            = 0.25f;  // EWMA smoothing for timing / I/O counters
     int32_t zero_probe_interval  = 16;     // probe k=1 after this many skipped k=0 steps (when k=0 allowed)
 };
 
+// Overlay optional unified LLAMA_SPEC_DEPTH_* and legacy LLAMA_SPEC_IO_ADAPTIVE* environment
+// variables onto a base config. Precedence: new unified > legacy alias > default.
 template <typename Lookup>
 inline common_speculative_io_adaptive_config common_speculative_io_adaptive_apply_lookup(
         common_speculative_io_adaptive_config cfg, const Lookup & lookup) {
-    if (const char * v = lookup("LLAMA_SPEC_IO_ADAPTIVE"); v != nullptr && *v != '\0') {
-        cfg.enabled = common_runtime_config::parse_bool_env(v, cfg.enabled);
+    common_speculative_depth_mode parsed_mode = cfg.depth_mode;
+    if (common_speculative_depth_parse_mode_env(lookup("LLAMA_SPEC_DEPTH_MODE"), parsed_mode)) {
+        cfg.depth_mode          = parsed_mode;
+        cfg.depth_mode_explicit = true;
+        cfg.enabled             = (parsed_mode == COMMON_SPEC_DEPTH_MODE_AUTO ||
+                                   parsed_mode == COMMON_SPEC_DEPTH_MODE_IO);
+    } else if (const char * v = lookup("LLAMA_SPEC_IO_ADAPTIVE"); v != nullptr && *v != '\0') {
+        cfg.enabled    = common_runtime_config::parse_bool_env(v, cfg.enabled);
+        cfg.depth_mode = cfg.enabled ? COMMON_SPEC_DEPTH_MODE_IO : COMMON_SPEC_DEPTH_MODE_OFF;
     }
-    if (const char * v = lookup("LLAMA_SPEC_IO_ADAPTIVE_WIN_CAP"); v != nullptr && *v != '\0') {
+
+    if (const char * v = lookup("LLAMA_SPEC_DEPTH_WIN_CAP"); v != nullptr && *v != '\0') {
         cfg.win_cap_enabled = common_runtime_config::parse_bool_env(v, cfg.win_cap_enabled);
+    } else if (const char * lv = lookup("LLAMA_SPEC_IO_ADAPTIVE_WIN_CAP"); lv != nullptr && *lv != '\0') {
+        cfg.win_cap_enabled = common_runtime_config::parse_bool_env(lv, cfg.win_cap_enabled);
     }
+
     int32_t iv = 0;
-    if (common_runtime_config::parse_i32_env(lookup("LLAMA_SPEC_IO_ADAPTIVE_MIN"), iv) && iv >= 0) {
+    if (common_runtime_config::parse_i32_env(lookup("LLAMA_SPEC_DEPTH_MIN"), iv) && iv >= 0) {
+        cfg.min_draft = std::clamp<int32_t>(iv, 0, COMMON_SPEC_IO_ADAPTIVE_MAX_K);
+    } else if (common_runtime_config::parse_i32_env(lookup("LLAMA_SPEC_IO_ADAPTIVE_MIN"), iv) && iv >= 0) {
         cfg.min_draft = std::clamp<int32_t>(iv, 0, COMMON_SPEC_IO_ADAPTIVE_MAX_K);
     }
-    if (common_runtime_config::parse_i32_env(lookup("LLAMA_SPEC_IO_ADAPTIVE_COOLDOWN"), iv) && iv >= 0) {
+
+    if (common_runtime_config::parse_i32_env(lookup("LLAMA_SPEC_DEPTH_LONG_CTX_KV"), iv) && iv >= 0) {
+        cfg.zero_bypass_min_n_kv = std::min<int32_t>(iv, 1 << 24);
+    }
+
+    if (common_runtime_config::parse_i32_env(lookup("LLAMA_SPEC_DEPTH_COOLDOWN"), iv) && iv >= 0) {
+        cfg.cooldown_steps = std::clamp<int32_t>(iv, 0, 32);
+    } else if (common_runtime_config::parse_i32_env(lookup("LLAMA_SPEC_IO_ADAPTIVE_COOLDOWN"), iv) && iv >= 0) {
         cfg.cooldown_steps = std::clamp<int32_t>(iv, 0, 32);
     }
+
     float fv = 0.0f;
-    if (common_runtime_config::parse_f32_env(lookup("LLAMA_SPEC_IO_ADAPTIVE_HYST"), fv) &&
+    if (common_runtime_config::parse_f32_env(lookup("LLAMA_SPEC_DEPTH_HYST"), fv) &&
+        fv >= 0.0f && fv <= 0.50f) {
+        cfg.hysteresis = fv;
+    } else if (common_runtime_config::parse_f32_env(lookup("LLAMA_SPEC_IO_ADAPTIVE_HYST"), fv) &&
         fv >= 0.0f && fv <= 0.50f) {
         cfg.hysteresis = fv;
     }
-    if (common_runtime_config::parse_f32_env(lookup("LLAMA_SPEC_IO_ADAPTIVE_HIGH_HIT"), fv) &&
+
+    if (common_runtime_config::parse_f32_env(lookup("LLAMA_SPEC_DEPTH_HIGH_HIT"), fv) &&
+        fv >= 0.50f && fv <= 1.0f) {
+        cfg.high_hit_bypass = fv;
+    } else if (common_runtime_config::parse_f32_env(lookup("LLAMA_SPEC_IO_ADAPTIVE_HIGH_HIT"), fv) &&
         fv >= 0.50f && fv <= 1.0f) {
         cfg.high_hit_bypass = fv;
     }
-    if (common_runtime_config::parse_f32_env(lookup("LLAMA_SPEC_IO_ADAPTIVE_MISS_EXP"), fv) &&
+
+    if (common_runtime_config::parse_f32_env(lookup("LLAMA_SPEC_DEPTH_MISS_EXP"), fv) &&
+        fv >= 0.20f && fv <= 1.50f) {
+        cfg.miss_exp = fv;
+    } else if (common_runtime_config::parse_f32_env(lookup("LLAMA_SPEC_IO_ADAPTIVE_MISS_EXP"), fv) &&
         fv >= 0.20f && fv <= 1.50f) {
         cfg.miss_exp = fv;
     }
@@ -626,6 +758,8 @@ struct common_speculative_io_adaptive_observation {
     int32_t window_max_rows = 0;     // decode window row capacity limit (0 if no window)
     float   draft_ms        = 0.0f;  // measured draft forward+sample latency (ms; 0 if unavailable / k==0)
     int32_t n_kv            = 0;     // current target KV context length in tokens (0 if unknown)
+    int32_t k_planned       = -1;    // planned depth before inner confidence pruning (-1/<=0 => same as k_verified)
+    float   pruned_pos_prob = -1.0f; // optional draft prob at first pruned slot j=k_verified in [0,1] (-1 => unknown)
 };
 
 struct common_speculative_io_adaptive_stats {
@@ -660,10 +794,11 @@ struct common_speculative_io_adaptive_state {
     int32_t zero_probe_fails = 0;      // consecutive 0-accept k=1 probes while k_cur == 0 (backoff to full zero_probe_interval)
 
     // Online acceptance probability estimators
-    float   acc_succ_ema     = 0.65f;
-    float   acc_trials_ema   = 1.00f;
-    float   p_pos_num[COMMON_SPEC_IO_ADAPTIVE_MAX_K] = {};
-    float   p_pos_den[COMMON_SPEC_IO_ADAPTIVE_MAX_K] = {};
+    float    acc_succ_ema     = 0.65f;
+    float    acc_trials_ema   = 1.00f;
+    uint32_t acc_samples      = 0;     // count of k_verified > 0 acceptance updates (both single-seq and multi-seq)
+    float    p_pos_num[COMMON_SPEC_IO_ADAPTIVE_MAX_K] = {};
+    float    p_pos_den[COMMON_SPEC_IO_ADAPTIVE_MAX_K] = {};
 
     // Online MoE I/O & compute latency estimators
     bool    has_io_sample    = false;
@@ -693,6 +828,7 @@ struct common_speculative_io_adaptive_state {
         zero_probe_fails = 0;
         acc_succ_ema    = 0.65f;
         acc_trials_ema  = 1.00f;
+        acc_samples     = 0;
         for (int32_t i = 0; i < COMMON_SPEC_IO_ADAPTIVE_MAX_K; ++i) {
             p_pos_num[i] = 0.0f;
             p_pos_den[i] = 0.0f;
@@ -722,11 +858,8 @@ struct common_speculative_io_adaptive_state {
         if (!cfg.win_cap_enabled || window_width <= 0 || window_max_rows <= 0) {
             return cap;
         }
-        // Only engage window-cap throttling for low-memory windows (W < 112);
-        // mid/high windows (W >= 112) keep full caller n_max (e.g. tok=7 / n_max=6).
-        if (cfg.win_cap_max_window > 0 && window_width >= cfg.win_cap_max_window) {
-            return cap;
-        }
+        // Hard physical invariant: exceeding window_max_rows drops the entire verify batch
+        // to cold bank mode regardless of window_width.
         const int32_t k_win = std::max<int32_t>(0, window_max_rows - 1);
         return std::min<int32_t>(cap, k_win);
     }
@@ -876,9 +1009,6 @@ struct common_speculative_io_adaptive_state {
     bool compute_inflation_detected(
             const common_speculative_io_adaptive_config & cfg,
             int32_t k_eff_max) const {
-        if (cfg.zero_bypass_min_n_kv > 0 && last_n_kv >= cfg.zero_bypass_min_n_kv) {
-            return true;
-        }
         if (t_draft_cnt > 0 && t_base_ema >= 5.0f &&
             t_draft_ms_ema > t_base_ema * std::max(0.20f, cfg.draft_overhead_frac * 1.5f)) {
             return true;
@@ -888,9 +1018,21 @@ struct common_speculative_io_adaptive_state {
                 return true;
             }
         }
+        float fit_v0 = 0.0f;
+        float fit_slope = 0.0f;
+        if (fit_verify_linear_model(cfg, fit_v0, fit_slope) && fit_v0 >= 5.0f) {
+            // Once empirical multi-k compute measurements exist, trust the measured per-row
+            // verify slope instead of assuming dense O(N) inflation (e.g. sparse QSA caps
+            // attention at 2048 tokens so 8K-16K contexts have ~6%/row verify cost, whereas
+            // dense 16K attention has >= 15-22%/row).
+            return (fit_slope / fit_v0) >= 0.12f;
+        }
+        if (cfg.zero_bypass_min_n_kv > 0 && last_n_kv >= cfg.zero_bypass_min_n_kv) {
+            return true;
+        }
         if (k_eff_max > 0 && obs_comp_cnt[k_eff_max] > 0 && t_base_ema >= 5.0f) {
             const float nom_comp = t_base_ema * (1.0f
-                    + cfg.row_compute_frac * static_cast<float>(k_eff_max)
+                    + prior_row_compute_frac(cfg) * static_cast<float>(k_eff_max)
                     + cfg.draft_overhead_frac);
             if (obs_comp_ms_ema[k_eff_max] > nom_comp * 1.25f) {
                 return true;
@@ -920,7 +1062,8 @@ struct common_speculative_io_adaptive_state {
         const float eff_zero_p_geo = (d_frac < 0.12f)
                 ? std::min(cfg.zero_bypass_max_p_geo, std::max(0.12f, prior_row_compute_frac(cfg) + d_frac))
                 : cfg.zero_bypass_max_p_geo;
-        if (compute_inflation_detected(cfg, k_eff_max) ||
+        const bool at_long_ctx = (cfg.zero_bypass_min_n_kv > 0 && last_n_kv >= cfg.zero_bypass_min_n_kv);
+        if (at_long_ctx || compute_inflation_detected(cfg, k_eff_max) ||
             (stats.n_updates >= 2 && p_geo() < eff_zero_p_geo)) {
             return 0;
         }
@@ -1015,6 +1158,75 @@ struct common_speculative_io_adaptive_state {
         return k_out;
     }
 
+    // Lightweight acceptance-only update (used both internally by observe() and directly
+    // for multi-seq / non-MoE sequences so per-seq p_geo EMA remains live for bypass_p_geo).
+    void observe_acceptance_only(
+            int32_t k_verified,
+            int32_t n_accepted,
+            int32_t k_planned = -1,
+            float   pruned_pos_prob = -1.0f) {
+        const int32_t kv = std::clamp<int32_t>(k_verified, 0, COMMON_SPEC_IO_ADAPTIVE_MAX_K);
+        if (kv <= 0) {
+            return;
+        }
+        const int32_t na         = std::clamp<int32_t>(n_accepted, 0, kv);
+        const int32_t kp         = (k_planned > 0) ? std::clamp<int32_t>(k_planned, 0, COMMON_SPEC_IO_ADAPTIVE_MAX_K) : kv;
+        const bool    was_pruned = (kp > kv);
+        const int32_t trials     = std::min<int32_t>(na + 1, kv);
+        if (k_cur == 0) {
+            if (na == 0) {
+                ++zero_probe_fails;
+            } else {
+                zero_probe_fails = 0;
+            }
+        }
+        // If inner confidence pruning truncated k_planned -> kv and all kv verified tokens were
+        // accepted (na == kv), record a soft boundary observation at slot kv using the draft's
+        // cutoff probability (or conservative 0.20 fallback). This prevents survivor bias where
+        // p_pos[kv..] and p_geo() only see easy high-confidence steps that were not pruned.
+        const bool add_pruned_boundary = was_pruned && (na == kv) && (kv < COMMON_SPEC_IO_ADAPTIVE_MAX_K);
+        const float p_cut = (std::isfinite(pruned_pos_prob) &&
+                             pruned_pos_prob >= 0.0f && pruned_pos_prob <= 1.0f)
+                ? pruned_pos_prob
+                : 0.20f;
+        const float eff_trials = static_cast<float>(trials) + (add_pruned_boundary ? 1.0f : 0.0f);
+        const float eff_succ   = static_cast<float>(na)     + (add_pruned_boundary ? p_cut : 0.0f);
+
+        // When probing k=1 after a k=0 bypass streak, many tokens elapsed since the last
+        // acceptance sample, so decay stale acceptance history faster for prompt recovery.
+        // When actively drafting (k_cur != 0), use constant-ESS per-trial exponential decay
+        // (0.92^trials -> ~12.5 effective trials regardless of k) so k=1 prose does not
+        // suffer 5x higher p_geo variance than k=5 and oscillate into k=0 blackouts.
+        const float acc_decay = (k_cur == 0)
+                ? 0.65f
+                : std::pow(0.92f, eff_trials);
+        acc_succ_ema   = acc_decay * acc_succ_ema   + eff_succ;
+        acc_trials_ema = acc_decay * acc_trials_ema + eff_trials;
+        ++acc_samples;
+
+        const float pg_now = p_geo();
+        // Decay tested and pruned-tail positions quickly (~8 steps); decay unreached outer
+        // positions slowly unless p_geo surged or we are probing from k=0.
+        const float untested_decay = (k_cur == 0) ? 0.65f : ((pg_now >= 0.72f) ? 0.75f : 0.96f);
+        const int32_t decay_limit = was_pruned ? kp : kv;
+        for (int32_t j = 0; j < COMMON_SPEC_IO_ADAPTIVE_MAX_K; ++j) {
+            const float d = (j < decay_limit) ? 0.88f : untested_decay;
+            p_pos_num[j] *= d;
+            p_pos_den[j] *= d;
+        }
+        const int32_t n_tested = std::min<int32_t>(na + 1, kv);
+        for (int32_t j = 0; j < n_tested; ++j) {
+            if (j < na) {
+                p_pos_num[j] += 1.0f;
+            }
+            p_pos_den[j] += 1.0f;
+        }
+        if (add_pruned_boundary) {
+            p_pos_num[kv] += p_cut;
+            p_pos_den[kv] += 1.0f;
+        }
+    }
+
     void observe(
             const common_speculative_io_adaptive_config & cfg,
             const common_speculative_io_adaptive_observation & obs,
@@ -1034,44 +1246,9 @@ struct common_speculative_io_adaptive_state {
 
         // 1. Update acceptance estimators (censored-geometric + per-position conditional survival).
         const int32_t kv = std::clamp<int32_t>(obs.k_verified, 0, COMMON_SPEC_IO_ADAPTIVE_MAX_K);
+        const bool was_pruned = (obs.k_planned > 0 && kv > 0 && kv < obs.k_planned);
         if (kv > 0) {
-            const int32_t na     = std::clamp<int32_t>(obs.n_accepted, 0, kv);
-            const int32_t trials = std::min<int32_t>(na + 1, kv);
-            if (k_cur == 0) {
-                if (na == 0) {
-                    ++zero_probe_fails;
-                } else {
-                    zero_probe_fails = 0;
-                }
-            }
-            // When probing k=1 after a k=0 bypass streak, many tokens elapsed since the last
-            // acceptance sample, so decay stale acceptance history faster for prompt recovery.
-            // When actively drafting (k_cur > 0), use constant-ESS per-trial exponential decay
-            // (0.92^trials -> ~12.5 effective trials regardless of k) so k=1 prose does not
-            // suffer 5x higher p_geo variance than k=5 and oscillate into k=0 blackouts.
-            const float acc_decay = (k_cur == 0)
-                    ? 0.65f
-                    : std::pow(0.92f, static_cast<float>(trials));
-            acc_succ_ema   = acc_decay * acc_succ_ema   + static_cast<float>(na);
-            acc_trials_ema = acc_decay * acc_trials_ema + static_cast<float>(trials);
-
-            const float pg_now = p_geo();
-            // Decay tested positions quickly (~8 steps); decay untested tail positions slowly so
-            // steady prose remembers low tail survival without thrashing, unless p_geo surged
-            // (prose -> code transition) or we are probing from k=0.
-            const float untested_decay = (k_cur == 0) ? 0.65f : ((pg_now >= 0.72f) ? 0.75f : 0.96f);
-            for (int32_t j = 0; j < COMMON_SPEC_IO_ADAPTIVE_MAX_K; ++j) {
-                const float d = (j < kv) ? 0.88f : untested_decay;
-                p_pos_num[j] *= d;
-                p_pos_den[j] *= d;
-            }
-            const int32_t n_tested = std::min<int32_t>(na + 1, kv);
-            for (int32_t j = 0; j < n_tested; ++j) {
-                if (j < na) {
-                    p_pos_num[j] += 1.0f;
-                }
-                p_pos_den[j] += 1.0f;
-            }
+            observe_acceptance_only(kv, obs.n_accepted, obs.k_planned, obs.pruned_pos_prob);
         }
 
         // 2. Update MoE I/O & compute latency EWMAs.
@@ -1108,7 +1285,8 @@ struct common_speculative_io_adaptive_state {
                     t_miss_ema = reanchor ? tm : ((1.0f - alpha) * t_miss_ema + alpha * tm);
                 }
                 if (valid_draft_ms) {
-                    if (t_draft_cnt == 0 || reanchor) {
+                    const bool draft_reanchor = (t_draft_cnt <= 2u && obs.draft_ms < 0.5f * t_draft_ms_ema);
+                    if (t_draft_cnt == 0 || reanchor || draft_reanchor) {
                         t_draft_ms_ema = obs.draft_ms;
                     } else {
                         t_draft_ms_ema = (1.0f - alpha) * t_draft_ms_ema + alpha * obs.draft_ms;
@@ -1140,8 +1318,11 @@ struct common_speculative_io_adaptive_state {
                         io_frac_ema = (1.0f - alpha) * io_frac_ema + alpha * io_f;
                         t_base_ema  = (1.0f - alpha) * t_base_ema  + alpha * tb;
                     }
-                    if (t_comp_raw >= 5.0f && kv >= 0 && kv <= COMMON_SPEC_IO_ADAPTIVE_MAX_K) {
-                        if (obs_comp_cnt[kv] == 0) {
+                    // Do not poison obs_comp_ms_ema[kv] when inner pruning truncated k_planned -> kv,
+                    // because step_ms paid full k_planned draft latency rather than kv draft latency.
+                    if (!was_pruned && t_comp_raw >= 5.0f && kv >= 0 && kv <= COMMON_SPEC_IO_ADAPTIVE_MAX_K) {
+                        const bool comp_reanchor = (obs_comp_cnt[kv] <= 2u && t_comp_obs < 0.6f * obs_comp_ms_ema[kv]);
+                        if (obs_comp_cnt[kv] == 0 || comp_reanchor) {
                             obs_comp_ms_ema[kv] = t_comp_obs;
                         } else {
                             obs_comp_ms_ema[kv] = (1.0f - alpha) * obs_comp_ms_ema[kv] + alpha * t_comp_obs;
@@ -1180,10 +1361,9 @@ struct common_speculative_io_adaptive_state {
         const bool comp_inflated = compute_inflation_detected(cfg, k_eff_max);
         int32_t k_best = k_cur;
         bool high_hit_bypass = false;
-        const bool mid_high_win_keep =
-            obs.window_width >= 120 && hit_rate >= 0.85f && io_frac_ema <= 0.35f;
         if (healthy_acc && !comp_inflated &&
-            ((hit_rate >= cfg.high_hit_bypass && io_frac_ema <= cfg.high_hit_max_io_frac) || mid_high_win_keep)) {
+            hit_rate >= cfg.high_hit_bypass &&
+            io_frac_ema <= cfg.high_hit_max_io_frac) {
             k_best = k_eff_max;
             high_hit_bypass = true;
             ++stats.n_high_hit_keeps;
@@ -1295,4 +1475,481 @@ inline common_speculative_step_plan common_speculative_plan_step_io_adaptive(
         plan.p_min_ext  = 0.0f;
     }
     return plan;
+}
+
+// -----------------------------------------------------------------------------
+// Per-Step Draft Confidence Cutoff for CLSM-DFlash (draft-dspine)
+// -----------------------------------------------------------------------------
+//
+// Given per-slot top-1 probabilities p_0..p_{K-1} (normalized over the selector's
+// top-k candidates) and an IO-adaptive ceiling n_cap, truncates the draft chain at
+// the first slot i >= min_keep where p_i < p_min_tok OR prod_{j<=i} p_j < p_min_cum.
+//
+// Hit-rate / residency-aware auto gate:
+//   - At high MoE expert cache hit rates (e.g. W=192, hit >= 94-97%) or on
+//     full-resident / non-MoE models (UFS miss penalty == 0), truncating proposals
+//     wastes draft latency while saving negligible I/O, hurting decode t/s.
+//   - At low MoE expert cache hit rates (e.g. W=96, hit <= 91%), pruning uncertain
+//     tail rows avoids expensive UFS demand misses and improves decode t/s.
+//   - In AUTO mode (default), a Schmitt-trigger hysteresis gate engages conf-cutoff
+//     when hit_rate <= hit_gate_enable (0.91) and bypasses when hit_rate >=
+//     hit_gate_disable (0.94), holding state across (0.91, 0.94) to prevent chatter.
+//   - Explicit LLAMA_DSPINE_CONF_CUTOFF=on/1 or off/0 overrides always win.
+//
+// Key invariants:
+//   - 100% mathematically lossless: only shortens the verify batch on uncertain steps.
+//   - Always keeps at least min(lim, max(1, min_keep)) tokens so high-confidence runs
+//     propose up to full n_cap while uncertain prose trims rejected tail rows.
+//   - Non-finite or out-of-range probabilities fall back safely to full lim.
+// Derive effective inner prune marginal row-cost ratio coupled cleanly to Outer io_adapt's
+// prior_row_compute_frac() when in auto/utility mode (unless explicitly overridden via env).
+inline float common_speculative_coupled_row_cost_ratio(
+        float explicit_row_cost,
+        bool  row_cost_explicit,
+        const common_speculative_io_adaptive_config & io_cfg,
+        const common_speculative_io_adaptive_state  & io_state,
+        int32_t n_kv_hint = 0) {
+    if (row_cost_explicit && std::isfinite(explicit_row_cost) && explicit_row_cost >= 0.0f) {
+        return std::min(explicit_row_cost, 2.0f);
+    }
+    return std::clamp(io_state.prior_row_compute_frac(io_cfg, n_kv_hint), 0.0f, 2.0f);
+}
+
+enum common_speculative_dspine_conf_mode {
+    COMMON_SPEC_DSPINE_CONF_MODE_AUTO      = 0, // Hit-rate / residency-gated automatic conf-cutoff (default)
+    COMMON_SPEC_DSPINE_CONF_MODE_FORCE_ON  = 1, // Always apply conf-cutoff regardless of MoE hit rate
+    COMMON_SPEC_DSPINE_CONF_MODE_FORCE_OFF = 2, // Always bypass conf-cutoff truncation
+    COMMON_SPEC_DSPINE_CONF_MODE_UTILITY   = 3, // Utility-maximizing U(k)=EAL(k)/(1+alpha*k) coupled to outer row-cost
+};
+
+inline const char * common_speculative_dspine_conf_mode_name(common_speculative_dspine_conf_mode mode) {
+    switch (mode) {
+        case COMMON_SPEC_DSPINE_CONF_MODE_AUTO:      return "auto";
+        case COMMON_SPEC_DSPINE_CONF_MODE_FORCE_ON:  return "on";
+        case COMMON_SPEC_DSPINE_CONF_MODE_FORCE_OFF: return "off";
+        case COMMON_SPEC_DSPINE_CONF_MODE_UTILITY:   return "utility";
+        default:                                     return "auto";
+    }
+}
+
+struct common_speculative_dspine_conf_config {
+    common_speculative_dspine_conf_mode mode = COMMON_SPEC_DSPINE_CONF_MODE_AUTO; // LLAMA_SPEC_PRUNE_MODE / LLAMA_DSPINE_CONF_CUTOFF
+    float    p_min_tok                    = 0.25f; // LLAMA_SPEC_PRUNE_MIN_P / LLAMA_DSPINE_CONF_MIN_P           (0 = disabled)
+    float    p_min_cum                    = 0.15f; // LLAMA_SPEC_PRUNE_MIN_CUM / LLAMA_DSPINE_CONF_MIN_CUM       (0 = disabled)
+    int32_t  min_keep                     = 2;     // LLAMA_SPEC_PRUNE_MIN_KEEP / LLAMA_DSPINE_CONF_MIN_KEEP     (>= 1)
+    float    bypass_p_geo                 = 0.78f; // LLAMA_SPEC_PRUNE_BYPASS_P_GEO / LLAMA_DSPINE_CONF_BYPASS_P_GEO (0 = never bypass)
+    float    row_cost_ratio               = -1.0f; // LLAMA_SPEC_PRUNE_ROW_COST (< 0 = auto-couple with outer prior_row_compute_frac)
+    bool     row_cost_explicit            = false; // true iff LLAMA_SPEC_PRUNE_ROW_COST was explicitly configured
+    float    hit_gate_disable             = 0.94f; // LLAMA_DSPINE_CONF_HIT_DISABLE         (auto: hit_rate >= this bypasses cutoff)
+    float    hit_gate_enable              = 0.91f; // LLAMA_DSPINE_CONF_HIT_ENABLE          (auto: hit_rate <= this engages cutoff)
+    uint32_t hit_gate_min_updates         = 6;     // LLAMA_DSPINE_CONF_HIT_MIN_UPDATES     (auto: warmup updates before enabling on high-residency)
+    float    hit_gate_low_residency_ratio = 0.55f; // LLAMA_DSPINE_CONF_LOW_RESIDENCY_RATIO (auto: window_ratio < this skips warmup)
+
+    void effective_hit_gate_thresholds(float & enable_out, float & disable_out) const {
+        const float hi = std::isfinite(hit_gate_disable)
+                ? std::min(1.0f, std::max(0.0f, hit_gate_disable))
+                : 0.94f;
+        const float lo_raw = std::isfinite(hit_gate_enable)
+                ? std::min(1.0f, std::max(0.0f, hit_gate_enable))
+                : 0.91f;
+        disable_out = hi;
+        enable_out  = std::min(hi, lo_raw);
+    }
+
+    uint32_t effective_hit_gate_min_updates() const {
+        return std::min<uint32_t>(hit_gate_min_updates, 64u);
+    }
+
+    float effective_low_residency_ratio() const {
+        return std::isfinite(hit_gate_low_residency_ratio)
+                ? std::min(1.0f, std::max(0.0f, hit_gate_low_residency_ratio))
+                : 0.55f;
+    }
+};
+
+struct common_speculative_dspine_conf_gate_state {
+    bool     active             = false; // Schmitt-trigger latch: true = engaged, false = bypassed
+    bool     has_hit_sample     = false;
+    float    last_hit_rate      = -1.0f;
+
+    // Fallback delta-counter EWMA used when io_adapt is disabled or multi-seq (n_seq > 1)
+    bool     has_telem_baseline = false;
+    int64_t  prev_total_unique  = 0;
+    int64_t  prev_total_miss    = 0;
+    float    hit_rate_ema       = -1.0f;
+    uint32_t telem_updates      = 0;
+
+    void reset() {
+        active             = false;
+        has_hit_sample     = false;
+        last_hit_rate      = -1.0f;
+        has_telem_baseline = false;
+        prev_total_unique  = 0;
+        prev_total_miss    = 0;
+        hit_rate_ema       = -1.0f;
+        telem_updates      = 0;
+    }
+
+    // Called when llama_moe_get_io_telemetry() returns false (non-MoE or full-resident MoE).
+    // Expert UFS miss penalty is zero, so AUTO mode bypasses conf-cutoff cleanly.
+    void on_no_telemetry() {
+        reset();
+    }
+
+    // Update hysteresis latch from an observed MoE expert cache hit rate in [0, 1].
+    // On high-residency MoE windows (window_ratio >= low_residency_ratio) or when
+    // residency is unknown (window_ratio < 0), require n_updates >= hit_gate_min_updates
+    // before transitioning active false -> true so cold-start step-1..5 misses do not
+    // prematurely latch conf-cutoff on DRAM-resident prompts. Low-residency UFS-bound
+    // runs (0 <= window_ratio < low_residency_ratio) may engage immediately.
+    // Disengaging active true -> false on hit_rate >= hi_thr is always allowed immediately.
+    // Returns whether AUTO conf-cutoff is currently engaged (true) or bypassed (false).
+    bool update_hit_rate(
+            const common_speculative_dspine_conf_config & cfg,
+            float    hit_rate,
+            uint32_t n_updates    = std::numeric_limits<uint32_t>::max(),
+            float    window_ratio = -1.0f) {
+        if (!std::isfinite(hit_rate) || hit_rate < -1e-4f || hit_rate > 1.0f + 1e-4f) {
+            return active;
+        }
+        const float hr = std::min(1.0f, std::max(0.0f, hit_rate));
+        float lo_thr = 0.91f;
+        float hi_thr = 0.94f;
+        cfg.effective_hit_gate_thresholds(lo_thr, hi_thr);
+
+        has_hit_sample = true;
+        last_hit_rate  = hr;
+
+        if (hr >= hi_thr) {
+            active = false;
+        } else if (hr <= lo_thr) {
+            const float    low_res_thr      = cfg.effective_low_residency_ratio();
+            const uint32_t min_upd          = cfg.effective_hit_gate_min_updates();
+            const bool     is_low_residency = std::isfinite(window_ratio) &&
+                    window_ratio >= 0.0f && window_ratio < low_res_thr;
+            if (is_low_residency || n_updates >= min_upd) {
+                active = true;
+            }
+        }
+        return active;
+    }
+
+    // Standalone counter-based hit-rate tracker when io_adapt is disabled or n_seq > 1.
+    // Applies the same cold step-0 burst skip (mr > 35%) and alpha=0.25 EWMA as io_adapt.
+    bool observe_telemetry_counters(
+            const common_speculative_dspine_conf_config & cfg,
+            int64_t total_unique,
+            int64_t total_miss,
+            float   window_ratio = -1.0f) {
+        if (total_unique < 0 || total_miss < 0) {
+            return active;
+        }
+        if (!has_telem_baseline ||
+            total_unique < prev_total_unique ||
+            total_miss < prev_total_miss) {
+            has_telem_baseline = true;
+            prev_total_unique  = total_unique;
+            prev_total_miss    = total_miss;
+            return active;
+        }
+        const int64_t d_uniq = total_unique - prev_total_unique;
+        const int64_t d_miss = total_miss - prev_total_miss;
+        prev_total_unique = total_unique;
+        prev_total_miss   = total_miss;
+
+        if (d_uniq < 8 || d_miss < 0) {
+            return active;
+        }
+        const float mr = std::min(1.0f, std::max(0.0f,
+                static_cast<float>(d_miss) / static_cast<float>(d_uniq)));
+        const float hr = 1.0f - mr;
+        const bool skip_cold_step0 = (telem_updates == 0 && mr > 0.35f);
+        ++telem_updates;
+        if (skip_cold_step0) {
+            return active;
+        }
+        constexpr float kAlpha = 0.25f;
+        if (hit_rate_ema < 0.0f) {
+            hit_rate_ema = hr;
+        } else {
+            hit_rate_ema = (1.0f - kAlpha) * hit_rate_ema + kAlpha * hr;
+        }
+        return update_hit_rate(cfg, hit_rate_ema, telem_updates, window_ratio);
+    }
+
+    // Final gate decision combining explicit mode overrides with the AUTO hit-rate latch.
+    bool should_apply(const common_speculative_dspine_conf_config & cfg) const {
+        if (cfg.mode == COMMON_SPEC_DSPINE_CONF_MODE_FORCE_ON ||
+            cfg.mode == COMMON_SPEC_DSPINE_CONF_MODE_UTILITY) {
+            return true;
+        }
+        if (cfg.mode == COMMON_SPEC_DSPINE_CONF_MODE_FORCE_OFF) {
+            return false;
+        }
+        return active;
+    }
+};
+
+struct common_speculative_dspine_conf_stats {
+    uint64_t n_calls      = 0;
+    uint64_t n_truncated  = 0;
+    uint64_t n_hit_bypass = 0;
+    uint64_t sum_k_in     = 0;
+    uint64_t sum_k_out    = 0;
+
+    void record(int32_t k_in, int32_t k_out, bool hit_bypassed = false) {
+        if (k_in <= 0) {
+            return;
+        }
+        ++n_calls;
+        if (hit_bypassed) {
+            ++n_hit_bypass;
+        }
+        if (k_out < k_in) {
+            ++n_truncated;
+        }
+        sum_k_in  += static_cast<uint64_t>(k_in);
+        sum_k_out += static_cast<uint64_t>(std::max<int32_t>(0, k_out));
+    }
+
+    double avg_k_in() const {
+        return n_calls > 0 ? static_cast<double>(sum_k_in) / static_cast<double>(n_calls) : 0.0;
+    }
+
+    double avg_k_out() const {
+        return n_calls > 0 ? static_cast<double>(sum_k_out) / static_cast<double>(n_calls) : 0.0;
+    }
+
+    double rows_saved_ratio() const {
+        if (sum_k_in == 0) {
+            return 0.0;
+        }
+        return static_cast<double>(sum_k_in - sum_k_out) / static_cast<double>(sum_k_in);
+    }
+};
+
+inline bool common_speculative_dspine_conf_parse_mode_env(
+        const char * val, common_speculative_dspine_conf_mode & mode_out) {
+    if (val == nullptr || *val == '\0') {
+        return false;
+    }
+    if (std::strcmp(val, "auto") == 0 || std::strcmp(val, "AUTO") == 0) {
+        mode_out = COMMON_SPEC_DSPINE_CONF_MODE_AUTO;
+        return true;
+    }
+    if (std::strcmp(val, "utility") == 0 || std::strcmp(val, "UTILITY") == 0 ||
+        std::strcmp(val, "util") == 0 || std::strcmp(val, "UTIL") == 0) {
+        mode_out = COMMON_SPEC_DSPINE_CONF_MODE_UTILITY;
+        return true;
+    }
+    if (std::strcmp(val, "1") == 0 || std::strcmp(val, "on") == 0 || std::strcmp(val, "ON") == 0 ||
+        std::strcmp(val, "true") == 0 || std::strcmp(val, "TRUE") == 0 ||
+        std::strcmp(val, "force") == 0 || std::strcmp(val, "FORCE") == 0 ||
+        std::strcmp(val, "always") == 0 || std::strcmp(val, "ALWAYS") == 0 ||
+        std::strcmp(val, "threshold") == 0 || std::strcmp(val, "THRESHOLD") == 0) {
+        mode_out = COMMON_SPEC_DSPINE_CONF_MODE_FORCE_ON;
+        return true;
+    }
+    if (std::strcmp(val, "0") == 0 || std::strcmp(val, "off") == 0 || std::strcmp(val, "OFF") == 0 ||
+        std::strcmp(val, "false") == 0 || std::strcmp(val, "FALSE") == 0 ||
+        std::strcmp(val, "never") == 0 || std::strcmp(val, "NEVER") == 0) {
+        mode_out = COMMON_SPEC_DSPINE_CONF_MODE_FORCE_OFF;
+        return true;
+    }
+    return false;
+}
+
+// Overlay optional unified LLAMA_SPEC_PRUNE_* and legacy LLAMA_DSPINE_CONF_* environment
+// variables onto a base config. Precedence: new unified > legacy alias > default.
+template <typename Lookup>
+inline common_speculative_dspine_conf_config common_speculative_dspine_conf_apply_lookup(
+        common_speculative_dspine_conf_config cfg, const Lookup & lookup) {
+    common_speculative_dspine_conf_mode parsed_mode = cfg.mode;
+    if (common_speculative_dspine_conf_parse_mode_env(lookup("LLAMA_SPEC_PRUNE_MODE"), parsed_mode)) {
+        cfg.mode = parsed_mode;
+    } else if (common_speculative_dspine_conf_parse_mode_env(lookup("LLAMA_DSPINE_CONF_CUTOFF"), parsed_mode)) {
+        cfg.mode = parsed_mode;
+    }
+    float fv = 0.0f;
+    if (common_runtime_config::parse_f32_env(lookup("LLAMA_SPEC_PRUNE_MIN_P"), fv) &&
+        fv >= 0.0f && fv <= 1.0f) {
+        cfg.p_min_tok = fv;
+    } else if (common_runtime_config::parse_f32_env(lookup("LLAMA_DSPINE_CONF_MIN_P"), fv) &&
+        fv >= 0.0f && fv <= 1.0f) {
+        cfg.p_min_tok = fv;
+    }
+    if (common_runtime_config::parse_f32_env(lookup("LLAMA_SPEC_PRUNE_MIN_CUM"), fv) &&
+        fv >= 0.0f && fv <= 1.0f) {
+        cfg.p_min_cum = fv;
+    } else if (common_runtime_config::parse_f32_env(lookup("LLAMA_DSPINE_CONF_MIN_CUM"), fv) &&
+        fv >= 0.0f && fv <= 1.0f) {
+        cfg.p_min_cum = fv;
+    }
+    int32_t iv = 0;
+    if (common_runtime_config::parse_i32_env(lookup("LLAMA_SPEC_PRUNE_MIN_KEEP"), iv) && iv >= 1) {
+        cfg.min_keep = std::min<int32_t>(iv, COMMON_SPEC_ADAPTIVE_LEN_MAX_CAP);
+    } else if (common_runtime_config::parse_i32_env(lookup("LLAMA_DSPINE_CONF_MIN_KEEP"), iv) && iv >= 1) {
+        cfg.min_keep = std::min<int32_t>(iv, COMMON_SPEC_ADAPTIVE_LEN_MAX_CAP);
+    }
+    if (common_runtime_config::parse_f32_env(lookup("LLAMA_SPEC_PRUNE_ROW_COST"), fv) &&
+        fv >= 0.0f && fv <= 2.0f) {
+        cfg.row_cost_ratio    = fv;
+        cfg.row_cost_explicit = true;
+    }
+    if (common_runtime_config::parse_f32_env(lookup("LLAMA_SPEC_PRUNE_BYPASS_P_GEO"), fv) &&
+        fv >= 0.0f && fv <= 1.0f) {
+        cfg.bypass_p_geo = fv;
+    } else if (common_runtime_config::parse_f32_env(lookup("LLAMA_DSPINE_CONF_BYPASS_P_GEO"), fv) &&
+        fv >= 0.0f && fv <= 1.0f) {
+        cfg.bypass_p_geo = fv;
+    }
+    bool set_hi = false;
+    bool set_lo = false;
+    if (common_runtime_config::parse_f32_env(lookup("LLAMA_DSPINE_CONF_HIT_DISABLE"), fv) &&
+        fv >= 0.0f && fv <= 1.0f) {
+        cfg.hit_gate_disable = fv;
+        set_hi = true;
+    }
+    if (common_runtime_config::parse_f32_env(lookup("LLAMA_DSPINE_CONF_HIT_ENABLE"), fv) &&
+        fv >= 0.0f && fv <= 1.0f) {
+        cfg.hit_gate_enable = fv;
+        set_lo = true;
+    }
+    if (cfg.hit_gate_enable > cfg.hit_gate_disable) {
+        if (set_lo && !set_hi) {
+            cfg.hit_gate_disable = cfg.hit_gate_enable;
+        } else {
+            cfg.hit_gate_enable = cfg.hit_gate_disable;
+        }
+    }
+    if (common_runtime_config::parse_i32_env(lookup("LLAMA_DSPINE_CONF_HIT_MIN_UPDATES"), iv) && iv >= 0) {
+        cfg.hit_gate_min_updates = static_cast<uint32_t>(std::min<int32_t>(iv, 64));
+    }
+    if (common_runtime_config::parse_f32_env(lookup("LLAMA_DSPINE_CONF_LOW_RESIDENCY_RATIO"), fv) &&
+        fv >= 0.0f && fv <= 1.0f) {
+        cfg.hit_gate_low_residency_ratio = fv;
+    }
+    return cfg;
+}
+
+inline common_speculative_dspine_conf_config common_speculative_dspine_conf_apply_env(
+        common_speculative_dspine_conf_config cfg) {
+    return common_speculative_dspine_conf_apply_lookup(cfg, common_runtime_config::raw_env);
+}
+
+// Resolve effective draft-dspine n_max from CLI/server params, draft model proposal count,
+// and target rolling-snapshot capacity (P0-6).
+inline int32_t common_speculative_dspine_resolve_n_max(
+        int32_t  params_n_max,
+        bool     n_max_explicit,
+        int32_t  num_proposals,
+        uint32_t tgt_n_rs = 0) {
+    int32_t n_max = params_n_max;
+    if (!n_max_explicit || n_max <= 0) {
+        n_max = std::min<int32_t>(num_proposals, 6);
+    } else if (n_max > num_proposals) {
+        n_max = num_proposals;
+    }
+    if (tgt_n_rs > 0 && n_max > static_cast<int32_t>(tgt_n_rs)) {
+        n_max = static_cast<int32_t>(tgt_n_rs);
+    }
+    return std::max<int32_t>(0, n_max);
+}
+
+// True iff draft-dspine::process_rows() must reset per-sequence GDN boundary ring state
+// (fresh prompt at pos 0 or non-monotonic jump from .kvsnap restore / prefix switch, P0-5).
+inline bool common_speculative_dspine_should_reset_seq(
+        int32_t batch_first_pos,
+        int32_t last_pos) {
+    return batch_first_pos == 0 || (last_pos >= 0 && batch_first_pos != last_pos + 1);
+}
+
+inline int32_t common_speculative_dspine_conf_truncate(
+        const common_speculative_dspine_conf_config & cfg,
+        const float * probs,
+        int32_t n_out,
+        int32_t n_cap,
+        float   obs_p_geo = -1.0f,
+        const common_speculative_dspine_conf_gate_state * hit_gate = nullptr,
+        float   coupled_row_cost = -1.0f) {
+    const int32_t lim = std::min<int32_t>(n_out, n_cap);
+    if (lim <= 0) {
+        return 0;
+    }
+    if (cfg.mode == COMMON_SPEC_DSPINE_CONF_MODE_FORCE_OFF) {
+        return lim;
+    }
+    if (hit_gate != nullptr && !hit_gate->should_apply(cfg)) {
+        return lim;
+    }
+    if (std::isfinite(cfg.bypass_p_geo) && cfg.bypass_p_geo > 0.0f &&
+        std::isfinite(obs_p_geo) && obs_p_geo >= cfg.bypass_p_geo) {
+        return lim;
+    }
+    const float p_tok_thr = (std::isfinite(cfg.p_min_tok) && cfg.p_min_tok > 0.0f) ? cfg.p_min_tok : 0.0f;
+    const float p_cum_thr = (std::isfinite(cfg.p_min_cum) && cfg.p_min_cum > 0.0f) ? cfg.p_min_cum : 0.0f;
+    const bool use_utility = (cfg.mode == COMMON_SPEC_DSPINE_CONF_MODE_UTILITY) ||
+                             (cfg.row_cost_explicit && std::isfinite(cfg.row_cost_ratio) && cfg.row_cost_ratio > 0.0f) ||
+                             (cfg.mode == COMMON_SPEC_DSPINE_CONF_MODE_AUTO &&
+                              std::isfinite(coupled_row_cost) && coupled_row_cost > 0.0f);
+    if (probs == nullptr || (!use_utility && p_tok_thr <= 0.0f && p_cum_thr <= 0.0f)) {
+        return lim;
+    }
+
+    const int32_t keep_floor = std::min<int32_t>(lim, std::max<int32_t>(1, cfg.min_keep));
+    const int32_t lim_clamped = std::min<int32_t>(lim, COMMON_SPEC_ADAPTIVE_LEN_MAX_CAP);
+    float surv[COMMON_SPEC_ADAPTIVE_LEN_MAX_CAP];
+    float cum_p = 1.0f;
+    int32_t k_elig = lim;
+    for (int32_t i = 0; i < lim; ++i) {
+        const float raw = probs[i];
+        if (!std::isfinite(raw) || raw < -1e-4f || raw > 1.0f + 1e-4f) {
+            return lim;
+        }
+        const float p = std::min(1.0f, std::max(0.0f, raw));
+        cum_p *= p;
+        if (i < lim_clamped) {
+            surv[i] = cum_p;
+        }
+        if (i >= keep_floor) {
+            if ((p_tok_thr > 0.0f && p < p_tok_thr) ||
+                (p_cum_thr > 0.0f && cum_p < p_cum_thr)) {
+                k_elig = i;
+                break;
+            }
+        }
+    }
+
+    if (!use_utility || k_elig <= keep_floor) {
+        return k_elig;
+    }
+
+    float alpha = 0.0f;
+    if (cfg.row_cost_explicit && std::isfinite(cfg.row_cost_ratio) && cfg.row_cost_ratio >= 0.0f) {
+        alpha = std::min(cfg.row_cost_ratio, 2.0f);
+    } else if (std::isfinite(coupled_row_cost) && coupled_row_cost >= 0.0f) {
+        alpha = std::min(coupled_row_cost, 2.0f);
+    } else if (cfg.mode == COMMON_SPEC_DSPINE_CONF_MODE_UTILITY) {
+        alpha = 0.10f;
+    }
+    if (alpha <= 0.0f) {
+        return k_elig;
+    }
+
+    const int32_t k_scan_max = std::min<int32_t>(k_elig, lim_clamped);
+    int32_t best_k    = keep_floor;
+    float   best_util = -1.0f;
+    float   eal_run   = 1.0f;
+    for (int32_t k = 1; k <= k_scan_max; ++k) {
+        eal_run += surv[k - 1];
+        if (k < keep_floor) {
+            continue;
+        }
+        const float util = eal_run / (1.0f + alpha * static_cast<float>(k));
+        if (best_util < 0.0f || util > best_util + 1e-6f) {
+            best_util = util;
+            best_k    = k;
+        }
+    }
+    return best_k;
 }

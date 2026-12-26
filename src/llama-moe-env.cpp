@@ -58,31 +58,52 @@ bool parse_flag_raw(const char * v, bool default_val) {
     return true;
 }
 
-int parse_int_clamped_atoi(const char * v, int default_val, int min_val, int max_val) {
-    if (!v || !*v) {
-        return default_val;
+bool try_parse_int(const char * raw, int & out) {
+    if (!raw || !*raw) {
+        return false;
     }
-    const int n = std::atoi(v);
-    return std::max(min_val, std::min(n, max_val));
+    errno = 0;
+    char * end = nullptr;
+    const long v = std::strtol(raw, &end, 10);
+    if (errno == ERANGE || end == raw || *end != '\0' || v < (long) INT_MIN || v > (long) INT_MAX) {
+        return false;
+    }
+    out = (int) v;
+    return true;
 }
 
 int parse_int_clamped_strtol(const char * raw, int default_val, int min_val, int max_val) {
+    int v = 0;
+    if (!try_parse_int(raw, v)) {
+        return default_val;
+    }
+    if (v < min_val) {
+        return min_val;
+    }
+    if (v > max_val) {
+        return max_val;
+    }
+    return v;
+}
+
+int64_t parse_int64_clamped_strtoll(const char * raw, int64_t default_val, int64_t min_val, int64_t max_val) {
     if (!raw || !*raw) {
         return default_val;
     }
     errno = 0;
     char * end = nullptr;
-    const long v = std::strtol(raw, &end, 10);
-    if (errno == ERANGE || end == raw || *end != '\0') {
+    const long long v = std::strtoll(raw, &end, 10);
+    if (errno == ERANGE || end == raw || *end != '\0' || v < (long long) INT64_MIN || v > (long long) INT64_MAX) {
         return default_val;
     }
-    if (v < (long) min_val) {
+    const int64_t n = (int64_t) v;
+    if (n < min_val) {
         return min_val;
     }
-    if (v > (long) max_val) {
+    if (n > max_val) {
         return max_val;
     }
-    return (int) v;
+    return n;
 }
 
 } // namespace
@@ -144,7 +165,7 @@ bool parse_strict_bool(const char * name, const std::string & raw, bool default_
 }
 
 int int_clamped(const char * name, int default_val, int min_val, int max_val) {
-    return parse_int_clamped_atoi(raw_env(name), default_val, min_val, max_val);
+    return parse_int_clamped_strtol(raw_env(name), default_val, min_val, max_val);
 }
 
 int32_t parse_strict_int32(const std::string & raw, int32_t default_val,
@@ -256,12 +277,7 @@ bool live_test_no_tick_grow() {
 }
 
 int live_test_unmap_passes() {
-    const char * v = raw_env("LLAMA_MOE_TEST_UNMAP_PASSES");
-    if (!v || !*v) {
-        return 1;
-    }
-    const int n = std::atoi(v);
-    return n > 1 ? n : 1;
+    return parse_int_clamped_strtol(raw_env("LLAMA_MOE_TEST_UNMAP_PASSES"), 1, 1, INT_MAX);
 }
 
 bool live_test_unmap_fail_enabled() {
@@ -337,7 +353,7 @@ llama_moe_env_config llama_moe_env_config::from_lookup(
         return parse_flag_raw(get_raw(name), default_val);
     };
     auto get_int_clamped = [&](const char * name, int default_val, int min_val, int max_val) -> int {
-        return parse_int_clamped_atoi(get_raw(name), default_val, min_val, max_val);
+        return parse_int_clamped_strtol(get_raw(name), default_val, min_val, max_val);
     };
     auto get_bool_prop_or_env = [&](const char * prop_name, const char * env_name, bool default_val) -> bool {
         const std::string p = get_prop(prop_name);
@@ -361,9 +377,8 @@ llama_moe_env_config llama_moe_env_config::from_lookup(
     cfg.htp_packed_dir        = get_str("LLAMA_MOE_HTP_PACKED_DIR");
     cfg.expert_order          = (get_str("LLAMA_MOE_EXPERT_ORDER") != "0");
     {
-        const char * s = get_raw("LLAMA_MOE_IO_THREADS");
-        const int v = s ? std::atoi(s) : 0;
-        cfg.io_threads = (v > 0 && v <= 64) ? v : 4;
+        int v = 0;
+        cfg.io_threads = (try_parse_int(get_raw("LLAMA_MOE_IO_THREADS"), v) && v > 0 && v <= 64) ? v : 4;
     }
     cfg.io_pool = get_flag("LLAMA_MOE_IO_POOL", true);
     {
@@ -408,9 +423,12 @@ llama_moe_env_config llama_moe_env_config::from_lookup(
     cfg.expert_io_budget_raw  = get_str("LLAMA_MOE_EXPERT_IO_BUDGET");
     cfg.lookahead_prefetch_raw = get_str("LLAMA_MOE_LOOKAHEAD_PREFETCH");
     cfg.lookahead_prefetch    = get_flag("LLAMA_MOE_LOOKAHEAD_PREFETCH", false);
-    if (const char * d = get_raw("LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH")) {
-        cfg.lookahead_depth_present = true;
-        cfg.lookahead_depth         = std::atoi(d);
+    {
+        int v = 0;
+        if (try_parse_int(get_raw("LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH"), v)) {
+            cfg.lookahead_depth_present = true;
+            cfg.lookahead_depth         = v;
+        }
     }
     cfg.lookahead_horizon = get_int_clamped("LLAMA_MOE_LOOKAHEAD_HORIZON", 2, 1, 8);
     cfg.lookahead_adaptive = get_bool_prop_or_env(
@@ -419,27 +437,34 @@ llama_moe_env_config llama_moe_env_config::from_lookup(
             "debug.mobiinfer.moe_lookahead_adaptive_window", "LLAMA_MOE_LOOKAHEAD_ADAPTIVE_WINDOW", 4, 2, 32);
     cfg.lookahead_adaptive_min_residency = get_int_prop_or_env(
             "debug.mobiinfer.moe_lookahead_adaptive_min_residency", "LLAMA_MOE_LOOKAHEAD_ADAPTIVE_MIN_RESIDENCY", 60, 0, 100);
-    if (const char * rs = get_raw("LLAMA_MOE_PREFETCH_READ")) {
-        cfg.prefetch_read = std::atoi(rs);
+    {
+        int v = 0;
+        if (try_parse_int(get_raw("LLAMA_MOE_PREFETCH_READ"), v)) {
+            cfg.prefetch_read = v;
+        }
     }
     {
-        const char * q = get_raw("LLAMA_MOE_PREFETCH_QUEUE");
-        const int v = q ? std::atoi(q) : 0;
-        cfg.prefetch_queue = (v > 0 && v <= 64) ? v : 4;
+        int v = 0;
+        cfg.prefetch_queue = (try_parse_int(get_raw("LLAMA_MOE_PREFETCH_QUEUE"), v) && v > 0 && v <= 64) ? v : 4;
     }
     {
-        const char * w = get_raw("LLAMA_MOE_PREFETCH_WORKERS");
-        const int vw = w ? std::atoi(w) : 0;
-        cfg.prefetch_workers = (vw > 0 && vw <= 64) ? vw : 0;
+        int vw = 0;
+        cfg.prefetch_workers = (try_parse_int(get_raw("LLAMA_MOE_PREFETCH_WORKERS"), vw) && vw > 0 && vw <= 64) ? vw : 0;
     }
     cfg.prefetch_max_rows = get_int_clamped("LLAMA_MOE_PREFETCH_MAX_ROWS", 1, INT_MIN, INT_MAX);
     cfg.prefetch_unified  = get_flag("LLAMA_MOE_PREFETCH_UNIFIED", true);
-    if (const char * ms = get_raw("LLAMA_MOE_MATMUL_SPLIT")) {
-        cfg.matmul_split = std::atoi(ms);
+    {
+        int v = 0;
+        if (try_parse_int(get_raw("LLAMA_MOE_MATMUL_SPLIT"), v)) {
+            cfg.matmul_split = v;
+        }
     }
-    if (const char * og = get_raw("LLAMA_MOE_OWNERSHIP_GROUP"); og && *og) {
-        cfg.ownership_group_present = true;
-        cfg.ownership_group = (int32_t) std::atoi(og);
+    {
+        int v = 0;
+        if (try_parse_int(get_raw("LLAMA_MOE_OWNERSHIP_GROUP"), v)) {
+            cfg.ownership_group_present = true;
+            cfg.ownership_group         = (int32_t) v;
+        }
     }
     cfg.park_window  = get_flag("LLAMA_MOE_PARK_WINDOW", true);
     cfg.prewarm_path = get_str("LLAMA_MOE_PREWARM");
@@ -452,23 +477,16 @@ llama_moe_env_config llama_moe_env_config::from_lookup(
     cfg.merge_prefetch         = get_int_clamped("LLAMA_MOE_MERGE_PREFETCH", 0, 0, 2);
     cfg.merge_max_experts      = get_int_clamped("LLAMA_MOE_MERGE_MAX_EXPERTS", 4, 1, 64);
     {
-        const char * v = get_raw("LLAMA_MOE_MERGE_SCRATCH_MB");
-        const long mb = v ? std::atol(v) : 16;
-        cfg.merge_scratch_bytes = (size_t) std::max(1L, std::min(mb, 256L)) * 1024u * 1024u;
+        const int mb = parse_int_clamped_strtol(get_raw("LLAMA_MOE_MERGE_SCRATCH_MB"), 16, 1, 256);
+        cfg.merge_scratch_bytes = (size_t) mb * 1024u * 1024u;
     }
     cfg.fadvise_random           = get_flag("LLAMA_MOE_FADVISE_RANDOM", false);
     cfg.drop_cached_expert_pages = get_flag("LLAMA_MOE_DROP_CACHED_EXPERT_PAGES", false);
     cfg.dsp_slot_fastpath        = get_flag("LLAMA_MOE_DSP_SLOT_FASTPATH", true);
     cfg.dsp_slot_map_stage2      = get_bool_prop_or_env(
             "debug.mobiinfer.moe_dsp_slot_map_stage2", "LLAMA_MOE_DSP_SLOT_MAP_STAGE2", false);
-    {
-        const std::string p = get_prop("debug.mobiinfer.moe_dsp_stage2_streak");
-        if (!p.empty()) {
-            cfg.dsp_slot_map_stage2_streak = parse_int_clamped_strtol(p.c_str(), 6, 0, 32);
-        } else {
-            cfg.dsp_slot_map_stage2_streak = get_int_clamped("LLAMA_MOE_DSP_STAGE2_STREAK", 6, 0, 32);
-        }
-    }
+    cfg.dsp_slot_map_stage2_streak = get_int_prop_or_env(
+            "debug.mobiinfer.moe_dsp_stage2_streak", "LLAMA_MOE_DSP_STAGE2_STREAK", 6, 0, 32);
     cfg.dsp_slot_map_stage2_warm_promote = get_bool_prop_or_env(
             "debug.mobiinfer.moe_dsp_stage2_warm_promote", "LLAMA_MOE_DSP_STAGE2_WARM_PROMOTE", false);
     {
@@ -524,17 +542,21 @@ llama_moe_env_config llama_moe_env_config::from_lookup(
     cfg.prefill_max_run_experts = get_int_clamped("LLAMA_MOE_PREFILL_MAX_RUN_EXP", 8, 1, 64);
     cfg.prefill_max_run_mb      = get_int_clamped("LLAMA_MOE_PREFILL_MAX_RUN_MB", 8, 1, 64);
     cfg.prefill_zero_copy  = get_flag("LLAMA_MOE_PREFILL_ZERO_COPY", false);
-    if (const char * wr = get_raw("LLAMA_MOE_PREFILL_WARM_ROWS")) {
-        cfg.prefill_warm_rows_present = true;
-        cfg.prefill_warm_rows_val     = std::max(0, std::min(1024, std::atoi(wr)));
+    {
+        int parsed = 0;
+        if (try_parse_int(get_raw("LLAMA_MOE_PREFILL_WARM_ROWS"), parsed)) {
+            cfg.prefill_warm_rows_present = true;
+            cfg.prefill_warm_rows_val     = std::max(0, std::min(1024, parsed));
+        }
     }
     cfg.prefill_warm_rank_first = get_flag("LLAMA_MOE_PREFILL_WARM_RANK_FIRST", false);
-    if (const char * wt = get_raw("LLAMA_MOE_PREFILL_WARM_THREADS"); wt && *wt) {
-        cfg.prefill_warm_threads = std::atoi(wt);
+    {
+        int v = 0;
+        if (try_parse_int(get_raw("LLAMA_MOE_PREFILL_WARM_THREADS"), v)) {
+            cfg.prefill_warm_threads = v;
+        }
     }
-    if (const char * wp = get_raw("LLAMA_MOE_PREFILL_WARM_PACE_US"); wp && *wp) {
-        cfg.prefill_warm_pace_us = std::max(0, std::atoi(wp));
-    }
+    cfg.prefill_warm_pace_us = get_int_clamped("LLAMA_MOE_PREFILL_WARM_PACE_US", 0, 0, INT_MAX);
 
     // 3. Paging, Pool & Pressure
     cfg.chunk_paging_raw        = get_str("LLAMA_MOE_CHUNK_PAGING");
@@ -562,12 +584,8 @@ llama_moe_env_config llama_moe_env_config::from_lookup(
     cfg.chunk_pool_trim_present = get_present("LLAMA_MOE_CHUNK_POOL_TRIM");
     cfg.chunk_pool_trim         = get_flag("LLAMA_MOE_CHUNK_POOL_TRIM", false);
     cfg.chunk_pool_floor_raw    = get_str("LLAMA_MOE_CHUNK_POOL_FLOOR");
-    cfg.chunk_pool_release_compact_plan    = get_flag("LLAMA_MOE_CHUNK_POOL_RELEASE_COMPACT_PLAN", false);
-    cfg.chunk_pool_release_compact_budget  = get_int_clamped("LLAMA_MOE_CHUNK_POOL_RELEASE_COMPACT_BUDGET", 4, 0, INT_MAX);
-    {
-        const char * v = get_raw("LLAMA_MOE_CHUNK_POOL_RELEASE_COMPACT_HOT_AGE");
-        cfg.chunk_pool_release_compact_hot_age = (v && *v) ? std::max<int64_t>(1, std::atoll(v)) : 64;
-    }
+    cfg.chunk_pool_release_compact_hot_age = parse_int64_clamped_strtoll(
+            get_raw("LLAMA_MOE_CHUNK_POOL_RELEASE_COMPACT_HOT_AGE"), 64, 1, INT64_MAX);
     cfg.chunk_pool_debug = get_flag("LLAMA_MOE_CHUNK_POOL_DEBUG", false);
     cfg.chunk_pool_churn = get_flag("LLAMA_MOE_CHUNK_POOL_CHURN", true);
     cfg.global_pool_present = get_present("LLAMA_MOE_GLOBAL_POOL");
@@ -606,31 +624,27 @@ llama_moe_env_config llama_moe_env_config::from_lookup(
     cfg.fixedva_strict           = get_flag("LLAMA_MOE_FIXEDVA_STRICT", false);
     cfg.slab_experiment_present  = get_present("LLAMA_MOE_SLAB_EXPERIMENT");
     cfg.slab_experiment          = get_flag("LLAMA_MOE_SLAB_EXPERIMENT", false);
-    if (const char * fw = get_raw("LLAMA_MOE_SLAB_FALLBACK_W"); fw && *fw) {
-        cfg.slab_fallback_w = (int32_t) std::atoi(fw);
+    {
+        int v = 0;
+        if (try_parse_int(get_raw("LLAMA_MOE_SLAB_FALLBACK_W"), v)) {
+            cfg.slab_fallback_w = (int32_t) v;
+        }
     }
-    cfg.slab_pool_present    = get_present("LLAMA_MOE_SLAB_POOL");
-    cfg.slab_pool            = get_flag("LLAMA_MOE_SLAB_POOL", false);
-    cfg.slab_profile_present = get_present("LLAMA_MOE_SLAB_PROFILE");
-    cfg.slab_profile         = get_str("LLAMA_MOE_SLAB_PROFILE");
-    if (const char * pv = get_raw("LLAMA_MOE_SLAB_POOL_PRELOW_MB"); pv && *pv) {
-        cfg.slab_pool_prelow_mb = std::max(0, std::atoi(pv));
-    }
-    if (const char * rv = get_raw("LLAMA_MOE_SLAB_RESTORE_STEP_MB"); rv && *rv) {
-        cfg.slab_restore_step_mb = std::max(0, std::atoi(rv));
-    }
-    if (const char * gv = get_raw("LLAMA_MOE_SLAB_RESTORE_GAP_MS"); gv && *gv) {
-        cfg.slab_restore_gap_ms = std::max(0, std::atoi(gv));
-    }
-    if (const char * dv = get_raw("LLAMA_MOE_SLAB_RESTORE_DELAY_MS"); dv && *dv) {
-        cfg.slab_restore_delay_ms = std::max(0, std::atoi(dv));
-    }
-    if (const char * tv = get_raw("LLAMA_MOE_SLAB_POOL_TRIM_MB"); tv && *tv) {
-        cfg.slab_pool_trim_mb = std::max(0, std::atoi(tv));
-    }
+    cfg.slab_pool_present     = get_present("LLAMA_MOE_SLAB_POOL");
+    cfg.slab_pool             = get_flag("LLAMA_MOE_SLAB_POOL", false);
+    cfg.slab_profile_present  = get_present("LLAMA_MOE_SLAB_PROFILE");
+    cfg.slab_profile          = get_str("LLAMA_MOE_SLAB_PROFILE");
+    cfg.slab_pool_prelow_mb   = get_int_clamped("LLAMA_MOE_SLAB_POOL_PRELOW_MB", -1, 0, INT_MAX);
+    cfg.slab_restore_step_mb  = get_int_clamped("LLAMA_MOE_SLAB_RESTORE_STEP_MB", -1, 0, INT_MAX);
+    cfg.slab_restore_gap_ms   = get_int_clamped("LLAMA_MOE_SLAB_RESTORE_GAP_MS", -1, 0, INT_MAX);
+    cfg.slab_restore_delay_ms = get_int_clamped("LLAMA_MOE_SLAB_RESTORE_DELAY_MS", -1, 0, INT_MAX);
+    cfg.slab_pool_trim_mb     = get_int_clamped("LLAMA_MOE_SLAB_POOL_TRIM_MB", -1, 0, INT_MAX);
     cfg.slab_pool_prealloc_present = get_present("LLAMA_MOE_SLAB_POOL_PREALLOC");
-    if (const char * pp = get_raw("LLAMA_MOE_SLAB_POOL_PREALLOC"); pp && *pp) {
-        cfg.slab_pool_prealloc = std::atoi(pp);
+    {
+        int v = 0;
+        if (try_parse_int(get_raw("LLAMA_MOE_SLAB_POOL_PREALLOC"), v)) {
+            cfg.slab_pool_prealloc = v;
+        }
     }
     cfg.slab_pool_budget_mb_present = get_present("LLAMA_MOE_SLAB_POOL_BUDGET_MB");
     cfg.slab_pool_budget_mb_raw     = get_str("LLAMA_MOE_SLAB_POOL_BUDGET_MB");
@@ -676,17 +690,15 @@ llama_moe_env_config llama_moe_env_config::from_lookup(
     } else {
         cfg.read_mode = 0;
     }
-    if (const char * d = get_raw("LLAMA_MOE_READ_DELAY_US")) {
-        cfg.read_delay_us = std::atoi(d);
+    {
+        int v = 0;
+        if (try_parse_int(get_raw("LLAMA_MOE_READ_DELAY_US"), v)) {
+            cfg.read_delay_us = v;
+        }
     }
     cfg.test_busy              = get_flag("LLAMA_MOE_TEST_BUSY", false);
     cfg.test_live_trim         = get_flag("LLAMA_MOE_TEST_LIVE_TRIM", false);
     cfg.test_fail_pool_publish = get_int_clamped("LLAMA_MOE_TEST_FAIL_POOL_PUBLISH", 0, 0, INT_MAX);
-    if (const char * m = get_raw("LLAMA_MOE_TEST_RECLAIM_MODE")) {
-        cfg.test_reclaim_mode_present = true;
-        cfg.test_reclaim_mode         = m;
-    }
-    cfg.test_classes_path = get_str("LLAMA_MOE_TEST_CLASSES");
 
     return cfg;
 }
@@ -840,11 +852,9 @@ std::string llama_moe_env_config::format_summary() const {
 // ── Conditional strict validating accessors ──────────────────────────────────
 
 int llama_moe_env_config::k8_backings() const {
-    const int k = !k8_backings_raw.empty() ? std::atoi(k8_backings_raw.c_str()) : 8;
-    if (k < 2 || k > 8) {
-        throw std::runtime_error("LLAMA_MOE_K8_BACKINGS must be in [2,8]");
-    }
-    return k;
+    return llama_moe::env::parse_strict_int32(
+        k8_backings_raw, 8, 2, 8,
+        "LLAMA_MOE_K8_BACKINGS must be in [2,8]");
 }
 
 int llama_moe_env_config::k8_extended_backings() const {
@@ -1038,8 +1048,10 @@ std::set<int32_t> llama_moe_env_config::fixedva_layers() const {
     const std::string & s = fixedva_layers_raw;
     const bool list = s.find(',') != std::string::npos || s.find('-') != std::string::npos;
     if (!list) {
-        const int n = std::atoi(s.c_str());
-        for (int i = 0; i < n; ++i) out.insert(i);
+        int n = 0;
+        if (llama_moe::env::try_parse_int(s.c_str(), n) && n > 0) {
+            for (int i = 0; i < n; ++i) out.insert(i);
+        }
         return out;
     }
     size_t pos = 0;
@@ -1049,11 +1061,17 @@ std::set<int32_t> llama_moe_env_config::fixedva_layers() const {
         if (!tok.empty()) {
             const size_t dash = tok.find('-');
             if (dash != std::string::npos && dash > 0 && dash + 1 < tok.size()) {
-                const int a = std::atoi(tok.substr(0, dash).c_str());
-                const int b = std::atoi(tok.substr(dash + 1).c_str());
-                for (int i = std::min(a, b); i <= std::max(a, b); ++i) out.insert(i);
+                int a = 0;
+                int b = 0;
+                if (llama_moe::env::try_parse_int(tok.substr(0, dash).c_str(), a) &&
+                    llama_moe::env::try_parse_int(tok.substr(dash + 1).c_str(), b)) {
+                    for (int i = std::min(a, b); i <= std::max(a, b); ++i) out.insert(i);
+                }
             } else {
-                out.insert(std::atoi(tok.c_str()));
+                int v = 0;
+                if (llama_moe::env::try_parse_int(tok.c_str(), v)) {
+                    out.insert(v);
+                }
             }
         }
         if (comma == std::string::npos) break;

@@ -17,14 +17,15 @@ struct server_context_impl; // private implementation
 class llama_kv_snapshot_store;
 
 struct server_kv_snapshot_stats {
-    uint64_t total_bytes = 0;
-    uint64_t max_bytes   = 0;
-    size_t   entry_count = 0;
-    size_t   max_entries = 0;
-    uint64_t hits        = 0;
-    uint64_t misses      = 0;
-    uint64_t saves       = 0;
-    uint64_t evictions   = 0;
+    uint64_t total_bytes     = 0;
+    uint64_t max_bytes       = 0;
+    size_t   entry_count     = 0;
+    size_t   max_entries     = 0;
+    uint64_t hits            = 0;
+    uint64_t misses          = 0;
+    uint64_t saves           = 0;
+    uint64_t evictions       = 0;
+    uint64_t corrupt_removed = 0;
 };
 
 struct server_context_meta {
@@ -70,6 +71,7 @@ struct server_context_meta {
 struct server_deferred_mmproj_config {
     std::string path;
     bool        use_gpu          = true;
+    bool        warmup           = true;
     bool        allow_image      = true;
     bool        allow_audio      = false;
     int         image_min_tokens = -1;
@@ -125,9 +127,20 @@ struct server_context {
     // wake an idle worker loop iteration so update_slots() runs on the owner thread
     void wakeup();
 
+    // wake all waiting response readers so stopping HTTP handlers can check should_stop() immediately
+    void wakeup_responses();
+
     // get the underlaying llama_context, can return nullptr if sleeping
-    // not thread-safe, should only be used from the main thread
+    // not thread-safe, should only be used from the main/owner thread (never invoke
+    // mutating operations such as llama_context_kv_flash_offload() concurrently while
+    // start_loop() is running on another thread; use kv_flash_offload() instead)
     llama_context * get_llama_context() const;
+
+    // queue a KV flash offload operation onto the sole start_loop() owner thread.
+    // when idle_full_evict is true, defers until all slots are idle (including any
+    // pending cancel tasks), drains pending idle trims, and returns bytes freed
+    // (or 0 if stopped/terminated or nothing was evicted).
+    size_t kv_flash_offload(bool idle_full_evict, const std::function<bool()> & should_stop = {});
 
     // get the underlying draft llama_context (if speculative draft is attached), or nullptr
     // not thread-safe, should only be used from the main thread
@@ -144,28 +157,46 @@ struct server_context {
     // must be set before load_model() is called
     void on_sleeping_changed(std::function<void(bool)> callback);
 
+    // Set before start_loop(). Limits only optional prompt history snapshots,
+    // leaving the active KV state and speculative rollback buffers untouched.
+    using checkpoint_budget_cb_t = std::function<size_t()>;
+    void set_checkpoint_budget_cb(checkpoint_budget_cb_t cb);
+
     // Per-instance decode-owner MoE pressure callback, consumed on the worker
-    // thread at the top of update_slots(). Pass nullptr to unregister.
-    using moe_pressure_owner_cb_t = void (*)(llama_context * ctx);
+    // thread at the top of update_slots(). `all_slots_idle` reports whether
+    // every server slot is currently idle (no active or draining request).
+    // Pass nullptr to unregister.
+    using moe_pressure_owner_cb_t = void (*)(llama_context * ctx, bool all_slots_idle);
     void set_moe_pressure_owner_cb(moe_pressure_owner_cb_t cb);
 
     // Configure disk-backed LRU session KV snapshot persistence for long prompts.
     void configure_kv_snapshot_store(
             const std::string & snapshot_dir,
             bool                enabled,
-            uint64_t            max_bytes   = 2560ULL * 1024ULL * 1024ULL,
-            size_t              max_entries = 8,
-            uint32_t            min_tokens  = 4096);
+            uint64_t            max_bytes   = k_llama_kv_snapshot_default_max_bytes,
+            size_t              max_entries = k_llama_kv_snapshot_default_max_entries,
+            uint32_t            min_tokens  = k_llama_kv_snapshot_default_min_tokens);
 
     // Attach an externally owned, thread-safe llama_kv_snapshot_store + live enable flag.
     void set_kv_snapshot_store(
             std::shared_ptr<llama_kv_snapshot_store> store,
             std::shared_ptr<std::atomic<bool>>       enabled_flag,
-            uint32_t                                 min_tokens = 4096);
+            uint32_t                                 min_tokens = k_llama_kv_snapshot_default_min_tokens);
 
     void set_kv_snapshot_enabled(bool enabled);
     server_kv_snapshot_stats get_kv_snapshot_stats() const;
     void clear_kv_snapshots();
+
+    // Optional lightweight log sink for cold-boundary `[kv-snapshot]` events so
+    // embedded runtimes (e.g. Android) can mirror them into logcat without
+    // forwarding noisy per-batch common_log traffic. Pass nullptr to clear.
+    using kv_diag_log_cb_t = std::function<void(const char * line)>;
+    void set_kv_diag_log_cb(kv_diag_log_cb_t cb);
+
+    // Thread-safe snapshot of the most recently completed (or context-overflow
+    // rejected) request's structured prefill & KV reuse diagnostics.
+    result_mobi_diagnostics get_last_request_diagnostics() const;
+    void clear_last_request_diagnostics();
 };
 
 

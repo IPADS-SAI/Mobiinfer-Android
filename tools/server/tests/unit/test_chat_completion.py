@@ -508,7 +508,7 @@ def test_return_progress(n_batch, batch_count, reuse_cache):
     server.n_slots = 1
     server.start()
     def make_cmpl_request():
-        return server.make_stream_request("POST", "/chat/completions", data={
+        return server.make_stream_request("POST", "/v1/chat/completions", data={
             "max_tokens": 10,
             "messages": [
                 {"role": "user", "content": "This is a test" * 10},

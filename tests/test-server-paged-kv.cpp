@@ -609,7 +609,7 @@ static void test_server_context_idle_evict_resume_and_recovery() {
         (void) run_completion_ex(ctx_server, 1, s1_turn1, 4);
         sync_server_idle(ctx_server);
 
-        const size_t freed_a = llama_context_kv_flash_offload(lctx, /*idle_full_evict=*/true);
+        const size_t freed_a = ctx_server.kv_flash_offload(/*idle_full_evict=*/true);
         assert(freed_a > 0);
         assert(llama_memory_is_evicted(llama_get_memory(lctx)));
         assert(llama_memory_seq_pos_min(llama_get_memory(lctx), 0) == -1);
@@ -633,7 +633,7 @@ static void test_server_context_idle_evict_resume_and_recovery() {
         printf("  PASS 4A: IDLE_EVICT multi-turn auto-restore preserved both slots & exact tokens\n");
 
         // --- Case 4B: Deleted backing file -> graceful cache reset & full re-prefill (0 crash) ---
-        assert(llama_context_kv_flash_offload(lctx, /*idle_full_evict=*/true) > 0);
+        assert(ctx_server.kv_flash_offload(/*idle_full_evict=*/true) > 0);
         assert(llama_memory_is_evicted(llama_get_memory(lctx)));
         const std::string idle_file_del = find_idle_offload_file(offload_dir);
         assert(!idle_file_del.empty());
@@ -654,7 +654,7 @@ static void test_server_context_idle_evict_resume_and_recovery() {
         printf("  PASS 4B: Missing IDLE_EVICT backing file degraded gracefully to clean re-prefill\n");
 
         // --- Case 4C: Truncated/corrupted backing file -> graceful reset & full re-prefill ---
-        assert(llama_context_kv_flash_offload(lctx, /*idle_full_evict=*/true) > 0);
+        assert(ctx_server.kv_flash_offload(/*idle_full_evict=*/true) > 0);
         const std::string idle_file_corrupt = find_idle_offload_file(offload_dir);
         assert(!idle_file_corrupt.empty());
         struct stat st_c{};
@@ -672,7 +672,7 @@ static void test_server_context_idle_evict_resume_and_recovery() {
         // --- Case 4D: Multi-slot SLOT_ERASE preserves sibling; last-slot SLOT_ERASE drops snapshot lazily ---
         (void) run_completion_ex(ctx_server, 1, s1_turn1, 4);
         sync_server_idle(ctx_server);
-        assert(llama_context_kv_flash_offload(lctx, /*idle_full_evict=*/true) > 0);
+        assert(ctx_server.kv_flash_offload(/*idle_full_evict=*/true) > 0);
         assert(llama_memory_is_evicted(llama_get_memory(lctx)));
 
         // Erase slot 0 while slot 1 has cache -> must restore first and keep slot 1 intact!
@@ -683,7 +683,7 @@ static void test_server_context_idle_evict_resume_and_recovery() {
         assert(llama_memory_seq_pos_max(llama_get_memory(lctx), 1) >= (llama_pos) s1_turn1.size());
 
         // Now only slot 1 has cache -> IDLE_EVICT -> erase slot 1 -> drops snapshot WITHOUT reallocating!
-        assert(llama_context_kv_flash_offload(lctx, /*idle_full_evict=*/true) > 0);
+        assert(ctx_server.kv_flash_offload(/*idle_full_evict=*/true) > 0);
         assert(llama_memory_is_evicted(llama_get_memory(lctx)));
         assert(run_slot_erase(ctx_server, 1) >= s1_turn1.size());
         sync_server_idle(ctx_server);

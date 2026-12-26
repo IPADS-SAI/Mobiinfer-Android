@@ -26,6 +26,7 @@ object ModelPrefsStore {
     const val KEY_DEFAULT_MODEL_APPLIED = "default_model_applied_id"
     const val KEY_IMAGE_MAX_SLICE = "image_max_slice_nums"
     const val KEY_IMAGE_SCALE_FACTOR = "image_scale_factor"
+    const val KEY_VISION_RESOLUTION_MAX_TOKENS = "vision_resolution_max_tokens"
     // Persisted SharedPreferences keys intentionally keep their legacy "minicpm47_*"
     // prefix so upgrading users never lose their saved memory budget setting.
     const val KEY_MEMORY_BUDGET_MB = "minicpm47_memory_budget_v3_mb"
@@ -38,6 +39,7 @@ object ModelPrefsStore {
     // clobbering a later manual opt-in.
     const val KEY_XIAOMI_ELASTIC_DEFAULT_MIGRATED = "xiaomi_elastic_default_v1_migrated"
     const val KEY_XIAOMI_NPU_MMAP_NOTICE_SHOWN = "xiaomi_npu_mmap_notice_shown"
+    const val KEY_LEGACY_SNAPDRAGON_NOTICE_SHOWN = "legacy_snapdragon_compat_notice_shown"
     const val KEY_DMA_PACING = "htp_dma_pacing_foreground_enabled"
     const val KEY_KV_SNAPSHOT_ENABLED = "kv_snapshot_enabled"
     const val KEY_MODEL_SWITCHED = "model_switched"
@@ -47,6 +49,8 @@ object ModelPrefsStore {
     const val KEY_RESIDUAL_ADAPTER_ENABLED_PREFIX = "residual_adapter_enabled_"
     const val KEY_LOCAL_API_PORT = "local_api_port"
     const val KEY_LOCAL_API_LAN_ENABLED = "local_api_lan_enabled"
+    const val KEY_IMAGE_API_PORT = "image_api_port"
+    const val KEY_IMAGE_API_LAN_ENABLED = "image_api_lan_enabled"
 
     // Text-to-image generation defaults. Kept in prefs (not per-model) so a
     // MOSS fp16 <-> q4 switch keeps the user's size/step choices; the step
@@ -106,7 +110,7 @@ object ModelPrefsStore {
     const val DEFAULT_IMAGE_GEN_STEPS = 8
     const val DEFAULT_IMAGE_GEN_CFG = 1.0f
     const val RANDOM_IMAGE_SEED = -1L
-    const val IMAGE_SEED_MAX = 9999L
+    const val IMAGE_SEED_MAX = 0xffffffffL
 
     const val MIN_IMAGE_SLICE = 1
     const val MAX_IMAGE_SLICE = 9
@@ -114,10 +118,12 @@ object ModelPrefsStore {
     const val MIN_IMAGE_SCALE_FACTOR = 0.1f
     const val MAX_IMAGE_SCALE_FACTOR = 1.0f
     const val DEFAULT_IMAGE_SCALE_FACTOR = 0.5f
+    const val DEFAULT_VISION_RESOLUTION_MAX_TOKENS = VisionResolutionPreset.DEFAULT_MAX_TOKENS
 
     const val MIN_LOCAL_API_PORT = 1024
     const val MAX_LOCAL_API_PORT = 65535
     const val DEFAULT_LOCAL_API_PORT = 8080
+    const val DEFAULT_IMAGE_API_PORT = 8081
     const val LOCAL_API_BIND_LOOPBACK = "127.0.0.1"
     const val LOCAL_API_BIND_LAN = "0.0.0.0"
 
@@ -164,6 +170,45 @@ object ModelPrefsStore {
         brand: String = Build.BRAND.orEmpty(),
     ): Boolean = !isXiaomiDevice(manufacturer, brand)
 
+    enum class LegacySnapdragonChip(val socCode: String) {
+        SD_8_GEN_1("SM8450"),
+        SD_8_PLUS_GEN_1("SM8475"),
+        SD_8_GEN_2("SM8550"),
+        SD_8S_GEN_3("SM8635"),
+        SD_8_GEN_3("SM8650"),
+    }
+
+    internal fun currentSocModel(): String =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) Build.SOC_MODEL.orEmpty() else ""
+
+    internal fun detectLegacySnapdragonChip(
+        socModel: String = currentSocModel(),
+    ): LegacySnapdragonChip? = when (HexagonArch.matchBaseSocToken(socModel)) {
+        "SM8650" -> LegacySnapdragonChip.SD_8_GEN_3
+        "SM8635" -> LegacySnapdragonChip.SD_8S_GEN_3
+        "SM8550" -> LegacySnapdragonChip.SD_8_GEN_2
+        "SM8475" -> LegacySnapdragonChip.SD_8_PLUS_GEN_1
+        "SM8450" -> LegacySnapdragonChip.SD_8_GEN_1
+        else -> null
+    }
+
+    fun shouldShowLegacySnapdragonNotice(context: Context): Boolean =
+        shouldShowLegacySnapdragonNotice(prefs(context))
+
+    internal fun shouldShowLegacySnapdragonNotice(
+        preferences: SharedPreferences,
+        socModel: String = currentSocModel(),
+    ): Boolean =
+        detectLegacySnapdragonChip(socModel) != null &&
+            !preferences.getBoolean(KEY_LEGACY_SNAPDRAGON_NOTICE_SHOWN, false)
+
+    fun markLegacySnapdragonNoticeShown(context: Context) =
+        markLegacySnapdragonNoticeShown(prefs(context))
+
+    internal fun markLegacySnapdragonNoticeShown(preferences: SharedPreferences) {
+        preferences.edit().putBoolean(KEY_LEGACY_SNAPDRAGON_NOTICE_SHOWN, true).apply()
+    }
+
     fun shouldShowXiaomiNpuMmapNotice(context: Context): Boolean =
         shouldShowXiaomiNpuMmapNotice(prefs(context))
 
@@ -205,20 +250,29 @@ object ModelPrefsStore {
             val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
             val info = ActivityManager.MemoryInfo()
             am.getMemoryInfo(info)
-            seedDeviceDefaults(prefs, Build.SOC_MODEL, info.totalMem, manufacturer, brand)
+            seedDeviceDefaults(
+                prefs = prefs,
+                soc = Build.SOC_MODEL,
+                totalBytes = info.totalMem,
+                manufacturer = manufacturer,
+                brand = brand,
+                backendDescription = LlamaEngine.getActiveBackendDescription(),
+            )
         }
         migrateXiaomiElasticDefaultIfNeeded(prefs, manufacturer, brand)
     }
 
-    // Match the native 16 GB tier. Android reports usable RAM after hardware reservations.
+    // Match the native 16 GB Hexagon v81 tier. Android reports usable RAM after hardware reservations.
     internal fun seedDeviceDefaults(
         prefs: SharedPreferences,
         soc: String,
         totalBytes: Long,
         manufacturer: String = Build.MANUFACTURER.orEmpty(),
         brand: String = Build.BRAND.orEmpty(),
+        backendDescription: String = "",
     ) {
-        if (prefs.all.isNotEmpty() || !soc.startsWith("SM8850", ignoreCase = true) ||
+        val arch = HexagonArch.resolve(backendDescription, soc)
+        if (prefs.all.isNotEmpty() || arch != HexagonArch.V81 ||
             totalBytes < 14L * 1024 * 1024 * 1024
         ) return
         prefs.edit()
@@ -313,16 +367,17 @@ object ModelPrefsStore {
         return computeMaxMemoryBudgetMb(info.totalMem)
     }
 
-    fun getEffectiveMemoryBudgetMb(context: Context): Int =
-        getEffectiveMemoryBudgetMb(prefs(context), getMaxMemoryBudgetMb(context))
+    fun getEffectiveMemoryBudgetMb(context: Context, model: ModelInfo): Int =
+        getEffectiveMemoryBudgetMb(prefs(context), getMaxMemoryBudgetMb(context), model = model)
 
     internal fun getEffectiveMemoryBudgetMb(
         preferences: SharedPreferences,
         maxMb: Int,
         manufacturer: String = Build.MANUFACTURER.orEmpty(),
         brand: String = Build.BRAND.orEmpty(),
+        model: ModelInfo? = null,
     ): Int =
-        if (isElasticResizeEnabled(preferences, manufacturer, brand)) {
+        if (isElasticResizeEnabled(preferences, manufacturer, brand, model)) {
             alignMaxMemoryBudgetMb(maxMb)
         } else {
             getMemoryBudgetMb(preferences, maxMb)
@@ -458,15 +513,19 @@ object ModelPrefsStore {
         editor.apply()
     }
 
-    fun isElasticResizeEnabled(context: Context): Boolean =
-        isElasticResizeEnabled(prefs(context))
+    // Without a model this reads the saved switch, including while the
+    // switch is hidden. Selecting a fixed-window model must not overwrite it.
+    fun isElasticResizeEnabled(context: Context, model: ModelInfo? = null): Boolean =
+        isElasticResizeEnabled(prefs(context), model = model)
 
     internal fun isElasticResizeEnabled(
         preferences: SharedPreferences,
         manufacturer: String = Build.MANUFACTURER.orEmpty(),
         brand: String = Build.BRAND.orEmpty(),
+        model: ModelInfo? = null,
     ): Boolean =
-        preferences.getBoolean(KEY_ELASTIC_RESIZE, defaultElasticResizeEnabled(manufacturer, brand))
+        model?.hasFixedExpertWindow != true &&
+            preferences.getBoolean(KEY_ELASTIC_RESIZE, defaultElasticResizeEnabled(manufacturer, brand))
 
     fun setElasticResizeEnabled(context: Context, enabled: Boolean) =
         setElasticResizeEnabled(prefs(context), enabled)
@@ -654,6 +713,37 @@ object ModelPrefsStore {
         val clamped = factor.coerceIn(MIN_IMAGE_SCALE_FACTOR, MAX_IMAGE_SCALE_FACTOR)
         val stepped = (clamped * 10).roundToInt() / 10f
         preferences.edit().putFloat(KEY_IMAGE_SCALE_FACTOR, stepped).apply()
+    }
+
+    fun getVisionResolutionPreset(context: Context): VisionResolutionPreset =
+        getVisionResolutionPreset(prefs(context))
+
+    internal fun getVisionResolutionPreset(preferences: SharedPreferences): VisionResolutionPreset {
+        if (!preferences.contains(KEY_VISION_RESOLUTION_MAX_TOKENS)) {
+            return VisionResolutionPreset.DEFAULT
+        }
+        val stored = try {
+            preferences.getInt(KEY_VISION_RESOLUTION_MAX_TOKENS, DEFAULT_VISION_RESOLUTION_MAX_TOKENS)
+        } catch (_: ClassCastException) {
+            DEFAULT_VISION_RESOLUTION_MAX_TOKENS
+        }
+        return VisionResolutionPreset.fromMaxTokens(stored)
+    }
+
+    /**
+     * Persists the user's Vision Resolution preset (`256 / 512 / 1024`).
+     * Never marks [KEY_RUNTIME_RELOAD] because token-limit updates apply live
+     * to both deferred and already-loaded `mmproj` contexts without reloading.
+     */
+    fun setVisionResolutionPreset(context: Context, preset: VisionResolutionPreset): VisionResolutionPreset =
+        setVisionResolutionPreset(prefs(context), preset)
+
+    internal fun setVisionResolutionPreset(
+        preferences: SharedPreferences,
+        preset: VisionResolutionPreset,
+    ): VisionResolutionPreset {
+        preferences.edit().putInt(KEY_VISION_RESOLUTION_MAX_TOKENS, preset.maxTokens).apply()
+        return preset
     }
 
     fun getEnableThinking(context: Context): Boolean =
@@ -1033,4 +1123,107 @@ object ModelPrefsStore {
 
     fun localApiBindHost(lanEnabled: Boolean): String =
         if (lanEnabled) LOCAL_API_BIND_LAN else LOCAL_API_BIND_LOOPBACK
+
+    enum class ImageApiPortValidation {
+        VALID,
+        INVALID_RANGE,
+        COLLIDES_WITH_LLM,
+    }
+
+    data class ImageApiPortCheck(
+        val port: Int?,
+        val status: ImageApiPortValidation,
+    )
+
+    fun isValidImageApiPort(port: Int, llmApiPort: Int = -1): Boolean =
+        isValidLocalApiPort(port) && (llmApiPort <= 0 || port != llmApiPort)
+
+    /**
+     * Checks whether [candidateLlmPort] collides with the Image Local API port
+     * (either the currently running Image API port or the configured port).
+     * Returns the conflicting port number, or null if there is no collision.
+     */
+    fun llmPortConflictsWithImageApi(
+        candidateLlmPort: Int,
+        configuredImagePort: Int,
+        runningImagePort: Int = 0,
+    ): Int? {
+        if (runningImagePort > 0 && candidateLlmPort == runningImagePort) {
+            return runningImagePort
+        }
+        if (configuredImagePort > 0 && candidateLlmPort == configuredImagePort) {
+            return configuredImagePort
+        }
+        return null
+    }
+
+    /**
+     * Parses and validates a user-entered Image Local API port string.
+     *
+     * Blank input defaults to [DEFAULT_IMAGE_API_PORT] (8081) unless that port
+     * collides with [llmApiPort], in which case [ImageApiPortValidation.COLLIDES_WITH_LLM]
+     * is reported so the caller never silently binds over the LLM API server.
+     */
+    fun validateImageApiPort(raw: String, llmApiPort: Int = -1): ImageApiPortCheck {
+        val trimmed = raw.trim()
+        val parsed = if (trimmed.isEmpty()) {
+            DEFAULT_IMAGE_API_PORT
+        } else {
+            trimmed.toIntOrNull()
+                ?: return ImageApiPortCheck(null, ImageApiPortValidation.INVALID_RANGE)
+        }
+        if (!isValidLocalApiPort(parsed)) {
+            return ImageApiPortCheck(null, ImageApiPortValidation.INVALID_RANGE)
+        }
+        if (llmApiPort > 0 && parsed == llmApiPort) {
+            return ImageApiPortCheck(null, ImageApiPortValidation.COLLIDES_WITH_LLM)
+        }
+        return ImageApiPortCheck(parsed, ImageApiPortValidation.VALID)
+    }
+
+    fun getImageApiPort(context: Context): Int = getImageApiPort(prefs(context))
+
+    internal fun getImageApiPort(preferences: SharedPreferences): Int {
+        val llmPort = getLocalApiPort(preferences)
+        val hasStored = preferences.contains(KEY_IMAGE_API_PORT)
+        val stored = preferences.getInt(KEY_IMAGE_API_PORT, DEFAULT_IMAGE_API_PORT)
+        if (hasStored && isValidImageApiPort(stored, llmPort)) {
+            return stored
+        }
+        val candidate = if (isValidLocalApiPort(stored) && stored != llmPort) {
+            stored
+        } else {
+            DEFAULT_IMAGE_API_PORT
+        }
+        if (candidate != llmPort) return candidate
+        return if (llmPort < MAX_LOCAL_API_PORT) llmPort + 1 else MIN_LOCAL_API_PORT
+    }
+
+    fun setImageApiPort(context: Context, port: Int, activeLlmPort: Int = -1): Boolean =
+        setImageApiPort(prefs(context), port, activeLlmPort)
+
+    internal fun setImageApiPort(
+        preferences: SharedPreferences,
+        port: Int,
+        activeLlmPort: Int = -1,
+    ): Boolean {
+        val configuredLlmPort = getLocalApiPort(preferences)
+        if (!isValidImageApiPort(port, configuredLlmPort)) return false
+        if (activeLlmPort > 0 && port == activeLlmPort) return false
+        preferences.edit().putInt(KEY_IMAGE_API_PORT, port).apply()
+        return true
+    }
+
+    /** Opt-in LAN binding for the Image Local API server. Strictly defaults to false (127.0.0.1 only). */
+    fun isImageApiLanEnabled(context: Context): Boolean = isImageApiLanEnabled(prefs(context))
+
+    internal fun isImageApiLanEnabled(preferences: SharedPreferences): Boolean =
+        preferences.getBoolean(KEY_IMAGE_API_LAN_ENABLED, false)
+
+    fun setImageApiLanEnabled(context: Context, enabled: Boolean) =
+        setImageApiLanEnabled(prefs(context), enabled)
+
+    internal fun setImageApiLanEnabled(preferences: SharedPreferences, enabled: Boolean) {
+        preferences.edit().putBoolean(KEY_IMAGE_API_LAN_ENABLED, enabled).apply()
+    }
 }

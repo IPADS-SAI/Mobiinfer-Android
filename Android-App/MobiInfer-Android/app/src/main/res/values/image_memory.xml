@@ -1,0 +1,5 @@
+<resources>
+    <string name="image_chat_release_failed">Not enough memory. Could not unload the chat model, so image generation has stopped. Please restart the app and try again.</string>
+    <string name="image_llm_busy_conflict">Chat model is actively generating; please wait until it finishes before generating an image.</string>
+    <string name="chat_image_busy_conflict">Image generation is still finishing on the NPU; please retry shortly.</string>
+</resources>

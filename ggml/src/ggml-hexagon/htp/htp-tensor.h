@@ -22,6 +22,8 @@
 #define HTP_TENSOR_TILE_SIZE_F16    2048
 #define HTP_TENSOR_TILE_SIZE_Q4_0   576
 #define HTP_TENSOR_TILE_SIZE_Q4_1   640
+#define HTP_TENSOR_TILE_SIZE_Q5_0   704
+#define HTP_TENSOR_TILE_SIZE_Q5_1   768
 #define HTP_TENSOR_TILE_SIZE_Q8_0   1088
 #define HTP_TENSOR_TILE_SIZE_IQ4_NL 576
 #define HTP_TENSOR_TILE_SIZE_MXFP4  544
@@ -35,6 +37,16 @@
 #define HTP_TENSOR_TILE_SIZE_Q1_0   576
 #define HTP_TENSOR_TILE_K_Q2_0      64
 #define HTP_TENSOR_TILE_SIZE_Q2_0   576
+#define HTP_TENSOR_TILE_K_IQ2_NL    64
+#define HTP_TENSOR_TILE_SIZE_IQ2_NL 640
+#define HTP_TENSOR_TILE_K_IQ3_NL        64
+#define HTP_TENSOR_TILE_SIZE_IQ3_NL     896
+#define HTP_TENSOR_TILE_K_IQ2_NL_G16    64
+#define HTP_TENSOR_TILE_SIZE_IQ2_NL_G16 640
+#define HTP_TENSOR_TILE_K_IQ3_NL_G16    64
+#define HTP_TENSOR_TILE_SIZE_IQ3_NL_G16 896
+#define HTP_TENSOR_TILE_K_IQ5_NL_G16    64
+#define HTP_TENSOR_TILE_SIZE_IQ5_NL_G16 1408
 
 // Tiled weight tensor layouts (Q4_0, Q8_0, IQ4_NL, MXFP4, Q1_0, Q2_0, K-quants):
 // See docs/backend/snapdragon/developer.md ("Tiled Weight Formats").
@@ -150,6 +162,8 @@ static inline uint32_t htp_tensor_get_tile_size(int type) {
         case HTP_TYPE_IQ3_XXS: return HTP_TENSOR_TILE_SIZE_IQ3_XXS;
         case HTP_TYPE_IQ4_NL:  return HTP_TENSOR_TILE_SIZE_IQ4_NL;
         case HTP_TYPE_Q4_1:   return HTP_TENSOR_TILE_SIZE_Q4_1;
+        case HTP_TYPE_Q5_0:   return HTP_TENSOR_TILE_SIZE_Q5_0;
+        case HTP_TYPE_Q5_1:   return HTP_TENSOR_TILE_SIZE_Q5_1;
         case HTP_TYPE_Q4_K:   return HTP_TENSOR_TILE_SIZE_Q4_K;
         case HTP_TYPE_Q8_0:   return HTP_TENSOR_TILE_SIZE_Q8_0;
         case HTP_TYPE_Q5_K:   return HTP_TENSOR_TILE_SIZE_Q5_K;
@@ -158,6 +172,11 @@ static inline uint32_t htp_tensor_get_tile_size(int type) {
         case HTP_TYPE_Q2_K:   return HTP_TENSOR_TILE_SIZE_Q2_K;
         case HTP_TYPE_Q1_0:   return HTP_TENSOR_TILE_SIZE_Q1_0;
         case HTP_TYPE_Q2_0:   return HTP_TENSOR_TILE_SIZE_Q2_0;
+        case HTP_TYPE_IQ2_NL:     return HTP_TENSOR_TILE_SIZE_IQ2_NL;
+        case HTP_TYPE_IQ3_NL:     return HTP_TENSOR_TILE_SIZE_IQ3_NL;
+        case HTP_TYPE_IQ2_NL_G16: return HTP_TENSOR_TILE_SIZE_IQ2_NL_G16;
+        case HTP_TYPE_IQ3_NL_G16: return HTP_TENSOR_TILE_SIZE_IQ3_NL_G16;
+        case HTP_TYPE_IQ5_NL_G16: return HTP_TENSOR_TILE_SIZE_IQ5_NL_G16;
         case HTP_TYPE_MXFP4:  return HTP_TENSOR_TILE_SIZE_MXFP4;
         case HTP_TYPE_F16:    return HTP_TENSOR_TILE_SIZE_F16;
         default:              return 0;
@@ -166,9 +185,14 @@ static inline uint32_t htp_tensor_get_tile_size(int type) {
 
 static inline uint32_t htp_tensor_get_tile_k(int type) {
     switch (type) {
-        case HTP_TYPE_Q1_0: return HTP_TENSOR_TILE_K_Q1_0;
-        case HTP_TYPE_Q2_0: return HTP_TENSOR_TILE_K_Q2_0;
-        default:            return 32;
+        case HTP_TYPE_Q1_0:   return HTP_TENSOR_TILE_K_Q1_0;
+        case HTP_TYPE_Q2_0:   return HTP_TENSOR_TILE_K_Q2_0;
+        case HTP_TYPE_IQ2_NL:     return HTP_TENSOR_TILE_K_IQ2_NL;
+        case HTP_TYPE_IQ3_NL:     return HTP_TENSOR_TILE_K_IQ3_NL;
+        case HTP_TYPE_IQ2_NL_G16: return HTP_TENSOR_TILE_K_IQ2_NL_G16;
+        case HTP_TYPE_IQ3_NL_G16: return HTP_TENSOR_TILE_K_IQ3_NL_G16;
+        case HTP_TYPE_IQ5_NL_G16: return HTP_TENSOR_TILE_K_IQ5_NL_G16;
+        default:              return 32;
     }
 }
 
@@ -189,9 +213,16 @@ static inline uint32_t htp_tensor_get_row_size(int type, uint32_t ne00) {
         case HTP_TYPE_Q4_0:
         case HTP_TYPE_IQ4_NL: return (ne00 / 32) * 18;
         case HTP_TYPE_Q4_1:   return (ne00 / 32) * 20;
+        case HTP_TYPE_Q5_0:   return (ne00 / 32) * 22;
+        case HTP_TYPE_Q5_1:   return (ne00 / 32) * 24;
         case HTP_TYPE_MXFP4:  return (ne00 / 32) * 17;
         case HTP_TYPE_Q2_K:   return (ne00 / 256) * 84;
         case HTP_TYPE_Q2_0:   return (ne00 / 64) * 18;
+        case HTP_TYPE_IQ2_NL:     return (ne00 / 32) * 10;
+        case HTP_TYPE_IQ3_NL:     return (ne00 / 32) * 14;
+        case HTP_TYPE_IQ2_NL_G16: return (ne00 / 16) * 5;
+        case HTP_TYPE_IQ3_NL_G16: return (ne00 / 16) * 7;
+        case HTP_TYPE_IQ5_NL_G16: return (ne00 / 16) * 11;
         case HTP_TYPE_Q3_K:   return (ne00 / 256) * 110;
         case HTP_TYPE_Q4_K:   return (ne00 / 256) * 144;
         case HTP_TYPE_Q5_K:   return (ne00 / 256) * 176;

@@ -51,7 +51,11 @@ sealed class ChatMessage {
         val waitingForImage: Boolean = false,
         // Display-only status line (e.g. "generating image: …"). It is never
         // part of the text sent back to the model.
-        val status: String? = null
+        val status: String? = null,
+        // Subtle collapsible tool-call chip shown only when optional v0.6 agent
+        // tools executed during this turn. Null when all tools are off.
+        val toolSummary: String? = null,
+        val toolDetails: String? = null
     ) : ChatMessage()
 
     /**

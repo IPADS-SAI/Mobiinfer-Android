@@ -1,0 +1,475 @@
+diff --git a/ggml/src/ggml-hexagon/htp/htp-ctx.h b/ggml/src/ggml-hexagon/htp/htp-ctx.h
+index 9a72fd0..d069650 100644
+--- a/ggml/src/ggml-hexagon/htp/htp-ctx.h
++++ b/ggml/src/ggml-hexagon/htp/htp-ctx.h
+@@ -4,6 +4,7 @@
+ #include "dma-queue.h"
+ #include "hmx-queue.h"
+ #include "htp-ops.h"
++#include "htp-mmap.h"
+ #include "hex-profile.h"
+ #include "work-queue.h"
+ #include "hex-fastdiv.h"
+@@ -18,17 +19,8 @@
+ #define HTP_MAX_NTHREADS 10
+ #endif
+ 
+-#define HTP_MAX_MMAPS        64
+ #define HTP_MAX_DIRTY_RANGES 64
+ 
+-// Memory mapping
+-struct htp_mmap {
+-    uint64_t size;
+-    uint64_t base;
+-    uint32_t fd;
+-    uint32_t flags;
+-};
+-
+ struct htp_dirty_range {
+     uint32_t start;
+     uint32_t end;
+@@ -86,6 +78,7 @@ struct htp_context {
+     dspqueue_t             dsp_queue;
+ 
+     struct htp_mmap        mmap[HTP_MAX_MMAPS];
++    qurt_mutex_t           mmap_mutex;
+     dma_queue_t            dma[HTP_MAX_NTHREADS];
+     struct htp_thread_trace trace[HTP_MAX_NTHREADS + 1];
+     work_queue_t           work_queue;
+diff --git a/ggml/src/ggml-hexagon/htp/htp-mmap.h b/ggml/src/ggml-hexagon/htp/htp-mmap.h
+new file mode 100644
+index 0000000..6d94db9
+--- /dev/null
++++ b/ggml/src/ggml-hexagon/htp/htp-mmap.h
+@@ -0,0 +1,140 @@
++#ifndef HTP_MMAP_H
++#define HTP_MMAP_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#define HTP_MAX_MMAPS 64
++
++#if defined(__cplusplus)
++static_assert(HTP_MAX_MMAPS <= 64, "m_reuse 64-bit bitmask requires HTP_MAX_MMAPS <= 64");
++#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
++_Static_assert(HTP_MAX_MMAPS <= 64, "m_reuse 64-bit bitmask requires HTP_MAX_MMAPS <= 64");
++#endif
++
++// Memory mapping slot tracked per DSP session.
++struct htp_mmap {
++    uint64_t size;
++    uint64_t base;
++    uint32_t fd;
++    uint32_t flags;
++};
++
++typedef uint64_t (*htp_mmap_map_fn)(void * user, uint32_t fd, uint64_t size, uint32_t flags);
++typedef void (*htp_mmap_munmap_fn)(void * user, uint64_t va, uint64_t size, uint32_t flags, uint32_t fd);
++
++enum htp_mmap_table_status {
++    HTP_MMAP_TABLE_OK       = 0,
++    HTP_MMAP_TABLE_EFAILED  = -1,
++    HTP_MMAP_TABLE_ENOMEM   = -2,
++};
++
++static inline void htp_mmap_table_drop_slot(struct htp_mmap * m,
++                                            htp_mmap_munmap_fn unmap_fn,
++                                            void * user) {
++    if (m->size != 0) {
++        if (unmap_fn != NULL) {
++            unmap_fn(user, m->base, m->size, m->flags, m->fd);
++        }
++        m->size  = 0;
++        m->base  = 0;
++        m->fd    = UINT32_MAX;
++        m->flags = 0;
++    }
++}
++
++// Look up an existing mapping for (fd, size, flags). Uses a 64-bit m_reuse mask
++// so slots 32..63 are tracked identically to 0..31. If a recycled fd is still
++// present with a mismatched size or flags, drops the stale mapping so callers
++// remap with the exact current view size.
++static inline bool htp_mmap_table_reuse_buf(struct htp_mmap * table,
++                                            uint32_t max_slots,
++                                            uint64_t * m_reuse,
++                                            uint32_t fd,
++                                            uint64_t size,
++                                            uint32_t flags,
++                                            uint64_t * out_base,
++                                            htp_mmap_munmap_fn unmap_fn,
++                                            void * user) {
++    *out_base = 0;
++    const uint32_t limit = max_slots <= 64u ? max_slots : 64u;
++    for (uint32_t i = 0; i < limit; i++) {
++        struct htp_mmap * m = table + i;
++        if (m->size != 0 && m->fd == fd) {
++            if (m->size == size && m->flags == flags) {
++                *out_base = m->base;
++                *m_reuse |= (UINT64_C(1) << i);
++                return true;
++            }
++            htp_mmap_table_drop_slot(m, unmap_fn, user);
++        }
++    }
++    return false;
++}
++
++static inline void htp_mmap_table_evict_unused_32bit(struct htp_mmap * table,
++                                                     uint32_t max_slots,
++                                                     uint64_t m_reuse,
++                                                     uint32_t extended_flag,
++                                                     htp_mmap_munmap_fn unmap_fn,
++                                                     void * user) {
++    const uint32_t limit = max_slots <= 64u ? max_slots : 64u;
++    for (uint32_t i = 0; i < limit; i++) {
++        const bool used = (m_reuse & (UINT64_C(1) << i)) != 0;
++        if (!used && table[i].size != 0 && !(table[i].flags & extended_flag)) {
++            htp_mmap_table_drop_slot(table + i, unmap_fn, user);
++        }
++    }
++}
++
++// Unmap a specific fd, or all active mappings when fd == UINT32_MAX.
++static inline void htp_mmap_table_munmap_fd(struct htp_mmap * table,
++                                            uint32_t max_slots,
++                                            uint32_t fd,
++                                            htp_mmap_munmap_fn unmap_fn,
++                                            void * user) {
++    for (uint32_t i = 0; i < max_slots; i++) {
++        struct htp_mmap * m = table + i;
++        if (m->size != 0 && (fd == UINT32_MAX || m->fd == fd)) {
++            htp_mmap_table_drop_slot(m, unmap_fn, user);
++        }
++    }
++}
++
++static inline int htp_mmap_table_iface_mmap(struct htp_mmap * table,
++                                            uint32_t max_slots,
++                                            uint32_t fd,
++                                            uint64_t size,
++                                            htp_mmap_map_fn map_fn,
++                                            htp_mmap_munmap_fn unmap_fn,
++                                            void * user) {
++    for (uint32_t i = 0; i < max_slots; i++) {
++        struct htp_mmap * m = table + i;
++        if (m->size != 0 && m->fd == fd) {
++            if (m->size == size && m->flags == 0) {
++                return HTP_MMAP_TABLE_OK;
++            }
++            htp_mmap_table_drop_slot(m, unmap_fn, user);
++        }
++    }
++
++    for (uint32_t i = 0; i < max_slots; i++) {
++        struct htp_mmap * m = table + i;
++        if (m->size == 0) {
++            const uint64_t va = map_fn(user, fd, size, 0);
++            if (va == 0) {
++                return HTP_MMAP_TABLE_EFAILED;
++            }
++            m->base  = va;
++            m->fd    = fd;
++            m->size  = size;
++            m->flags = 0;
++            return HTP_MMAP_TABLE_OK;
++        }
++    }
++
++    return HTP_MMAP_TABLE_ENOMEM;
++}
++
++#endif /* HTP_MMAP_H */
+diff --git a/ggml/src/ggml-hexagon/htp/main.c b/ggml/src/ggml-hexagon/htp/main.c
+index faf9b86..430a1b9 100644
+--- a/ggml/src/ggml-hexagon/htp/main.c
++++ b/ggml/src/ggml-hexagon/htp/main.c
+@@ -188,6 +188,27 @@ AEEResult htp_iface_profiler(remote_handle64 handle, uint32_t mode, const htp_if
+     return AEE_SUCCESS;
+ }
+ 
++static uint64_t htp_mmap_cb(void * user, uint32_t fd, uint64_t size, uint32_t flags) {
++    (void) user;
++    FARF(HIGH, "mmap : fd %u size %llu", fd, (unsigned long long) size);
++    uint64_t va = htp_mmap(fd, size, flags);
++    if (va == 0) {
++        FARF(ERROR, "mmap failed : fd %u size %llu", fd, (unsigned long long) size);
++    }
++    return va;
++}
++
++static void htp_munmap_cb(void * user, uint64_t va, uint64_t size, uint32_t flags, uint32_t fd) {
++    (void) user;
++    FARF(ALWAYS, "unmap : fd %u base 0x%llx size %llu", fd, (unsigned long long) va, (unsigned long long) size);
++    htp_munmap(va, size, flags);
++}
++
++static inline void drop_mmap(struct htp_context *ctx, struct htp_mmap *m) {
++    (void) ctx;
++    htp_mmap_table_drop_slot(m, htp_munmap_cb, NULL);
++}
++
+ AEEResult htp_iface_close(remote_handle64 handle) {
+     struct htp_handle * h = (struct htp_handle *) handle;
+     if (!h) {
+@@ -202,15 +223,10 @@ AEEResult htp_iface_close(remote_handle64 handle) {
+         }
+ 
+         // release the mmaps (if any)
+-        for (uint32_t i=0; i<HTP_MAX_MMAPS; i++) {
+-            if (ctx->mmap[i].size) {
+-                htp_munmap(ctx->mmap[i].base, ctx->mmap[i].size, ctx->mmap[i].flags);
+-                ctx->mmap[i].size = 0;
+-                ctx->mmap[i].base = 0;
+-                ctx->mmap[i].fd   = -1;
+-                ctx->mmap[i].flags = 0;
+-            }
+-        }
++        qurt_mutex_lock(&ctx->mmap_mutex);
++        htp_mmap_table_munmap_fd(ctx->mmap, HTP_MAX_MMAPS, UINT32_MAX, htp_munmap_cb, NULL);
++        qurt_mutex_unlock(&ctx->mmap_mutex);
++        qurt_mutex_destroy(&ctx->mmap_mutex);
+ 
+         if (ctx->profiler) {
+             qurt_pmu_enable(1);
+@@ -236,34 +252,16 @@ AEEResult htp_iface_mmap(remote_handle64 handle, uint32_t fd, uint64_t size) {
+     }
+     struct htp_context * ctx = h->ctx;
+ 
+-    // See if we already have this mapping
+-    for (uint32_t i=0; i<HTP_MAX_MMAPS; i++) {
+-        struct htp_mmap *m = &ctx->mmap[i];
+-        if (m->fd == fd) {
+-            return AEE_SUCCESS;
+-        }
+-    }
++    qurt_mutex_lock(&ctx->mmap_mutex);
++    const int rc = htp_mmap_table_iface_mmap(ctx->mmap, HTP_MAX_MMAPS, fd, size, htp_mmap_cb, htp_munmap_cb, NULL);
++    qurt_mutex_unlock(&ctx->mmap_mutex);
+ 
+-    // Add new mapping
+-    for (uint32_t i=0; i<HTP_MAX_MMAPS; i++) {
+-        struct htp_mmap *m = &ctx->mmap[i];
+-        if (!m->size) {
+-            FARF(HIGH, "mmap : fd %u size %llu", fd, (unsigned long long) size);
+-            uint64_t va = htp_mmap(fd, size, 0);
+-            if (va == 0) {
+-                FARF(ERROR, "mmap failed : fd %u size %llu", fd, (unsigned long long) size);
+-                return AEE_EFAILED;
+-            }
+-
+-            m->base   = va;
+-            m->fd     = fd;
+-            m->size   = size;
+-            m->flags  = 0;
+-
+-            return AEE_SUCCESS;
+-        }
++    if (rc == HTP_MMAP_TABLE_OK) {
++        return AEE_SUCCESS;
++    }
++    if (rc == HTP_MMAP_TABLE_EFAILED) {
++        return AEE_EFAILED;
+     }
+-
+     return AEE_ENOMEMORY;
+ }
+ 
+@@ -274,17 +272,9 @@ AEEResult htp_iface_munmap(remote_handle64 handle, uint32 fd) {
+     }
+     struct htp_context * ctx = h->ctx;
+ 
+-    for (uint32_t i=0; i<HTP_MAX_MMAPS; i++) {
+-        struct htp_mmap *m = &ctx->mmap[i];
+-        if (fd < 0 || m->fd == fd) {
+-            FARF(HIGH, "unmmap : base 0x%llx fd %u size %llu", (unsigned long long) m->base, m->fd, (unsigned long long) m->size);
+-            htp_munmap(m->base, m->size, m->flags);
+-            m->size   = 0;
+-            m->base   = NULL;
+-            m->fd     = -1;
+-            m->flags  = 0;
+-        }
+-    }
++    qurt_mutex_lock(&ctx->mmap_mutex);
++    htp_mmap_table_munmap_fd(ctx->mmap, HTP_MAX_MMAPS, fd, htp_munmap_cb, NULL);
++    qurt_mutex_unlock(&ctx->mmap_mutex);
+ 
+     return AEE_SUCCESS;
+ }
+@@ -560,6 +550,7 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
+     h->ctx = (struct htp_context *) block;
+     struct htp_context * ctx = h->ctx;
+     ctx->footprint = footprint;
++    qurt_mutex_init(&ctx->mmap_mutex);
+ 
+     ctx->thread_id   = fastrpc_tid;
+     ctx->thread_prio = main_prio;
+@@ -758,6 +749,11 @@ AEEResult htp_iface_stop(remote_handle64 handle) {
+         ctx->ddr_spad_size = 0;
+     }
+ 
++    qurt_mutex_lock(&ctx->mmap_mutex);
++    htp_mmap_table_munmap_fd(ctx->mmap, HTP_MAX_MMAPS, UINT32_MAX, htp_munmap_cb, NULL);
++    qurt_mutex_unlock(&ctx->mmap_mutex);
++    qurt_mutex_destroy(&ctx->mmap_mutex);
++
+     free(ctx);
+     h->ctx = NULL;
+ 
+@@ -1087,30 +1083,10 @@ static int execute_op(struct htp_ops_context * octx) {
+     return HTP_STATUS_NO_SUPPORT;
+ }
+ 
+-static inline bool reuse_buf(struct htp_context *ctx, uint32_t *m_reuse, struct htp_buf_desc *b) {
+-    b->base = NULL;
+-
+-    for (uint32_t i=0; i<HTP_MAX_MMAPS; i++) {
+-        struct htp_mmap *m = ctx->mmap + i;
+-        if (m->size && m->fd == b->fd && m->flags == b->flags) {
+-            b->base   = m->base;
+-            *m_reuse |= (1 << i);
+-            return true;
+-        }
+-    }
+-
+-    return false;
+-}
+-
+-static inline void drop_mmap(struct htp_context *ctx, struct htp_mmap *m) {
+-    if (m->size) {
+-        FARF(ALWAYS, "unmap : fd %u base 0x%llx size %llu", m->fd, (unsigned long long) m->base, (unsigned long long) m->size);
+-        htp_munmap(m->base, m->size, m->flags);
+-        m->size = 0;
+-        m->base = 0;
+-        m->fd   = -1;
+-        m->flags = 0;
+-    }
++static inline bool reuse_buf(struct htp_context *ctx, uint64_t *m_reuse, struct htp_buf_desc *b) {
++    return htp_mmap_table_reuse_buf(ctx->mmap, HTP_MAX_MMAPS, m_reuse,
++                                    b->fd, b->size, b->flags, &b->base,
++                                    htp_munmap_cb, NULL);
+ }
+ 
+ static inline bool mmap_buf(struct htp_context *ctx, struct htp_buf_desc *b) {
+@@ -1141,7 +1117,9 @@ static inline bool mmap_buf(struct htp_context *ctx, struct htp_buf_desc *b) {
+ }
+ 
+ static void prep_op_bufs(struct htp_context *ctx, struct htp_buf_desc *bufs, uint32_t n_bufs) {
+-    uint32_t m_reuse = 0; // mmap reuse mask (index from ctx->mmap array)
++    qurt_mutex_lock(&ctx->mmap_mutex);
++
++    uint64_t m_reuse = 0; // 64-bit mmap reuse mask (index from ctx->mmap[0..63])
+     uint32_t b_reuse = 0; // buf reuse count
+ 
+     uint64_t m_vmem  = 0; // mapped vmem
+@@ -1158,7 +1136,10 @@ static void prep_op_bufs(struct htp_context *ctx, struct htp_buf_desc *bufs, uin
+         FARF(HIGH, "prep-buf #%u : pass0 fd %u base 0x%llx size %llu flags 0x%x", i, b->fd, (unsigned long long) b->base, (unsigned long long) b->size, b->flags);
+     }
+ 
+-    if (b_reuse == n_bufs) return; // all bufs reuse existing mappings
++    if (b_reuse == n_bufs) {
++        qurt_mutex_unlock(&ctx->mmap_mutex);
++        return; // all bufs reuse existing mappings
++    }
+ 
+     // See how much vmem we have mmaped right now
+     for (uint32_t i=0; i<HTP_MAX_MMAPS; i++) {
+@@ -1171,13 +1152,8 @@ static void prep_op_bufs(struct htp_context *ctx, struct htp_buf_desc *bufs, uin
+             (size_t) m_vmem, (size_t) e_vmem, (size_t) ctx->max_vmem, n_bufs, b_reuse);
+ 
+     if ((m_vmem + e_vmem) > ctx->max_vmem) {
+-        // Drop unused mappings
+-        for (uint32_t i=0; i < HTP_MAX_MMAPS; i++) {
+-            bool used = m_reuse & (1<<i);
+-            if (!used && !(ctx->mmap[i].flags & HTP_BUF_EXTENDED)) {
+-                drop_mmap(ctx, ctx->mmap + i);
+-            }
+-        }
++        // Drop unused 32-bit mappings (preserving all reused slots across 0..63)
++        htp_mmap_table_evict_unused_32bit(ctx->mmap, HTP_MAX_MMAPS, m_reuse, HTP_BUF_EXTENDED, htp_munmap_cb, NULL);
+     }
+ 
+     // Create missing mappings (pass 1)
+@@ -1207,11 +1183,14 @@ static void prep_op_bufs(struct htp_context *ctx, struct htp_buf_desc *bufs, uin
+             }
+             if (!mmap_buf(ctx, b)) {
+                 FARF(ERROR, "prep-bufs : mmap failed after defragmentation (fd %u size %llu)", b->fd, (unsigned long long) b->size);
++                qurt_mutex_unlock(&ctx->mmap_mutex);
+                 abort();
+             }
+             FARF(HIGH, "prep-buf #%u : pass2 fd %u base 0x%llx size %llu flags 0x%x", i, b->fd, (unsigned long long) b->base, (unsigned long long) b->size, b->flags);
+         }
+     }
++
++    qurt_mutex_unlock(&ctx->mmap_mutex);
+ }
+ 
+ static void prep_tensor(struct htp_context *ctx, struct htp_buf_desc *bufs, struct htp_tensor *tens, uint32_t idx, struct htp_tensor *t) {
+diff --git a/src/core/ggml_runner.cpp b/src/core/ggml_runner.cpp
+index 1b274f8..f4e5c95 100644
+--- a/src/core/ggml_runner.cpp
++++ b/src/core/ggml_runner.cpp
+@@ -1341,6 +1341,20 @@ std::optional<Tensor<float>> GGMLRunner::execute_graph(ggml_cgraph* graph, int n
+         auto measurement = segmented ? measure(segment_graph, segment.compute_buffer_size) : full_measurement;
+         const int64_t t_seg_measure_end = PROFILE_SEGMENTS_NOW();
+         const int64_t t_seg_prep_start = PROFILE_SEGMENTS_NOW();
++        auto workspace_may_reallocate = [&](const ComputeWorkspace::Measurement& m) {
++            if (m.scheduler != (workspace_.scheduler() != nullptr)) {
++                return true;
++            }
++            return std::any_of(m.buffers.begin(), m.buffers.end(),
++                               [&](const sd::BackendBufferSize& size) {
++                                   return size.bytes > workspace_.bytes(size.backend);
++                               });
++        };
++        if (workspace_may_reallocate(measurement)) {
++            // Drain any deferred async cut-cache copies reading from the
++            // previous segment's compute buffer before workspace reallocation.
++            cut_cache_.fence();
++        }
+         if (!workspace_.prepare(measurement)) {
+             last_compute_status_ = GGML_STATUS_ALLOC_FAILED;
+             return fail_segment("workspace preparation");
+@@ -1353,6 +1367,7 @@ std::optional<Tensor<float>> GGMLRunner::execute_graph(ggml_cgraph* graph, int n
+             if (fits(requests, weights.params(index))) {
+                 return true;
+             }
++            cut_cache_.fence();
+             if (workspace_.release_excess(measurement)) {
+                 sync_runtime_residency();
+                 requests = memory_requests(measurement.buffers, new_cache_bytes);
+@@ -1381,6 +1396,9 @@ std::optional<Tensor<float>> GGMLRunner::execute_graph(ggml_cgraph* graph, int n
+         if (!workspace_.measurement_matches(segment_graph, measurement)) {
+             measurement = measure(segment_graph, segment.compute_buffer_size);
+         }
++        if (workspace_may_reallocate(measurement)) {
++            cut_cache_.fence();
++        }
+         if (!workspace_.prepare(measurement)) {
+             last_compute_status_ = GGML_STATUS_ALLOC_FAILED;
+             return fail_segment("workspace preparation");
+diff --git a/src/model_manager.cpp b/src/model_manager.cpp
+index ba8d7e2..486937e 100644
+--- a/src/model_manager.cpp
++++ b/src/model_manager.cpp
+@@ -1585,7 +1585,17 @@ void ModelManager::free_params_storage_block(ParamsStorageBlock& block, bool all
+             if (state == nullptr || state->tensor == nullptr) {
+                 continue;
+             }
+-            if (state->residency_mode != ResidencyMode::Disk ||
++            // Hexagon shared weight buffers retain live DSP VA mappings,
++            // background mmap_preload entries, and tensor_extra allocations
++            // that are torn down in ggml_backend_buffer_free() (which already
++            // recycles underlying ION blocks safely through rpcmem_pool).
++            bool hexagon_buffer = false;
++#ifdef GGML_USE_HEXAGON
++            hexagon_buffer = state->params_backend != nullptr &&
++                             ggml_backend_is_hexagon(state->params_backend);
++#endif
++            if (hexagon_buffer ||
++                state->residency_mode != ResidencyMode::Disk ||
+                 state->compute_backend != state->params_backend ||
+                 state->split_buffer_type != nullptr ||
+                 state->tensor->view_src != nullptr ||

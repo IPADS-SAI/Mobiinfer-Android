@@ -39,15 +39,4 @@ public final class MarkdownRenderer {
                 .usePlugin(syntaxPlugin(context))
                 .build();
     }
-
-    /**
-     * Lightweight renderer for live token streaming (omits TablePlugin so
-     * Markwon's async TableRowSpan/TableRowsScheduler never causes 15 FPS
-     * collapse/expand layout twitching while rows are still arriving).
-     */
-    public static Markwon createStreaming(Context context) {
-        return Markwon.builder(context)
-                .usePlugin(syntaxPlugin(context))
-                .build();
-    }
 }

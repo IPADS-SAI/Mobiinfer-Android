@@ -1659,6 +1659,11 @@ static void ggml_cuda_op_mul_mat_cublas(
 
     const bool use_fp16 =
         src0->type != GGML_TYPE_NVFP4 &&
+        src0->type != GGML_TYPE_IQ2_NL &&
+        src0->type != GGML_TYPE_IQ3_NL &&
+        src0->type != GGML_TYPE_IQ2_NL_G16 &&
+        src0->type != GGML_TYPE_IQ3_NL_G16 &&
+        src0->type != GGML_TYPE_IQ5_NL_G16 &&
         (src0->type == GGML_TYPE_F16 || ggml_is_quantized(src0->type)) &&
         ggml_is_contiguous(src0) &&
         row_diff == src0->ne[1] &&
@@ -2521,7 +2526,8 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
                                    ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) &&
                                    src0->view_src;
 
-    bool use_mul_mat_vec_q = ggml_is_quantized(src0->type) && !bad_padding_clear && src1->type == GGML_TYPE_F32 &&
+    bool use_mul_mat_vec_q = ggml_is_quantized(src0->type) && (src0->ne[0] % QK8_1 == 0) &&
+                             !bad_padding_clear && src1->type == GGML_TYPE_F32 &&
                              dst->type == GGML_TYPE_F32 && src1->ne[1] <= MMVQ_MAX_BATCH_SIZE;
 
     // fusion is not universally faster on Pascal
@@ -2585,7 +2591,7 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
             use_mul_mat_q           = use_mul_mat_q             && ggml_cuda_should_use_mmq(src0->type, cc, src1->ne[1], /*n_experts=*/0);
             use_mul_mat_f           = use_mul_mat_f             && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, src1->ne[1], /*mul_mat_id=*/false);
             use_mul_mat_vec_f       = use_mul_mat_vec_f         && ggml_cuda_should_use_mmvf(src0->type, cc, src0->ne, src0->nb, src1->ne[1]);
-            use_mul_mat_vec_q       = use_mul_mat_vec_q         && ggml_cuda_should_use_mmvq(src0->type, cc, src1->ne[1]);
+            use_mul_mat_vec_q       = use_mul_mat_vec_q         && (src0->ne[0] % QK8_1 == 0) && ggml_cuda_should_use_mmvq(src0->type, cc, src1->ne[1]);
             any_gpus_with_slow_fp16 = any_gpus_with_slow_fp16   || !fast_fp16_hardware_available(cc);
         }
     } else {
@@ -2594,7 +2600,7 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         use_mul_mat_q           = use_mul_mat_q             && ggml_cuda_should_use_mmq(src0->type, cc, src1->ne[1], /*n_experts=*/0);
         use_mul_mat_f           = use_mul_mat_f             && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, src1->ne[1], /*mul_mat_id=*/false);
         use_mul_mat_vec_f       = use_mul_mat_vec_f         && ggml_cuda_should_use_mmvf(src0->type, cc, src0->ne, src0->nb, src1->ne[1]);
-        use_mul_mat_vec_q       = use_mul_mat_vec_q         && ggml_cuda_should_use_mmvq(src0->type, cc, src1->ne[1]);
+        use_mul_mat_vec_q       = use_mul_mat_vec_q         && (src0->ne[0] % QK8_1 == 0) && ggml_cuda_should_use_mmvq(src0->type, cc, src1->ne[1]);
         any_gpus_with_slow_fp16 = any_gpus_with_slow_fp16   || !fast_fp16_hardware_available(cc);
     }
 
@@ -2661,7 +2667,7 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         if (ne2 <= MMVQ_MAX_BATCH_SIZE) {
             if (ggml_is_quantized(src0->type)) {
                 const int mmvq_mmid_max = get_mmvq_mmid_max_batch(src0->type, cc);
-                if (ne2 <= mmvq_mmid_max) {
+                if (ne2 <= mmvq_mmid_max && (src0->ne[0] % QK8_1 == 0)) {
                     ggml_cuda_mul_mat_vec_q(ctx, src0, src1, ids, dst);
                     return;
                 }
@@ -3289,7 +3295,7 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
         if (node->op == GGML_OP_MUL_MAT_ID) {
             const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
             const int mmvq_mmid_max = get_mmvq_mmid_max_batch(node->src[0]->type, cc);
-            if (!ggml_is_quantized(node->src[0]->type) || node->ne[2] > mmvq_mmid_max) {
+            if (!ggml_is_quantized(node->src[0]->type) || (node->src[0]->ne[0] % QK8_1 != 0) || node->ne[2] > mmvq_mmid_max) {
                 // under these conditions, the mul_mat_id operation will need to synchronize the stream, so we cannot use CUDA graphs
                 // TODO: figure out a way to enable for larger batch sizes, without hurting performance
                 // ref: https://github.com/ggml-org/llama.cpp/pull/18958
@@ -3298,6 +3304,17 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
                 GGML_LOG_DEBUG("%s: disabling CUDA graphs due to unsupported node type\n", __func__);
 #endif
             }
+        }
+
+        // Dynamic tree-verify ops mutate tree_parent in op_params in-place across reused
+        // graphs sharing the same cgraph->uid, and pass tree_parent by value as kernel args.
+        // Skip CUDA graph capture so reused tree graphs never replay stale parent topologies.
+        if ((node->op == GGML_OP_SSM_CONV        && ggml_get_op_params_i32(node, 0) > 0) ||
+            (node->op == GGML_OP_GATED_DELTA_NET && ggml_get_op_params_i32(node, 3) > 0)) {
+            use_cuda_graph = false;
+#ifndef NDEBUG
+            GGML_LOG_DEBUG("%s: disabling CUDA graphs due to dynamic tree-verify op_params\n", __func__);
+#endif
         }
 
         if (!use_cuda_graph) {
@@ -5199,7 +5216,12 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     case GGML_TYPE_IQ2_XXS:
                     case GGML_TYPE_IQ3_S:
                     case GGML_TYPE_IQ3_XXS:
+                    case GGML_TYPE_IQ2_NL:
+                    case GGML_TYPE_IQ3_NL:
+                    case GGML_TYPE_IQ2_NL_G16:
+                    case GGML_TYPE_IQ3_NL_G16:
                     case GGML_TYPE_IQ4_NL:
+                    case GGML_TYPE_IQ5_NL_G16:
                     case GGML_TYPE_IQ4_XS:
                     case GGML_TYPE_BF16:
                         return true;
@@ -5222,6 +5244,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     case GGML_TYPE_Q5_0:
                     case GGML_TYPE_Q5_1:
                     case GGML_TYPE_Q8_0:
+                    case GGML_TYPE_IQ4_NL:
+                    case GGML_TYPE_IQ2_NL_G16:
+                    case GGML_TYPE_IQ3_NL_G16:
+                    case GGML_TYPE_IQ5_NL_G16:
                         return true;
                     default:
                         return false;
@@ -5377,8 +5403,18 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             }
         }
         case GGML_OP_SSM_CONV: {
-            // assumes d_inner % threads == 0; tree-verify mode (op_params[0] != 0) falls back to CPU
-            return ggml_get_op_params_i32(op, 0) == 0 && op->src[0]->ne[1] % 128 == 0;
+            // assumes d_inner % threads == 0; tree-verify mode supports n_tree_nodes <= 8, n_seqs == 1, nc in {3,4,5,9,15}
+            const int32_t n_tree_nodes = ggml_get_op_params_i32(op, 0);
+            if (n_tree_nodes < 0) {
+                return false;
+            }
+            if (n_tree_nodes > 0) {
+                const int64_t nc = op->src[1]->ne[0];
+                const bool nc_ok = (nc == 3 || nc == 4 || nc == 5 || nc == 9 || nc == 15);
+                return nc_ok && n_tree_nodes <= 8 && op->ne[1] == n_tree_nodes && op->ne[2] == 1 &&
+                       op->src[0]->ne[1] % 128 == 0;
+            }
+            return op->src[0]->ne[1] % 128 == 0;
         }
         case GGML_OP_CONT:
             return true;

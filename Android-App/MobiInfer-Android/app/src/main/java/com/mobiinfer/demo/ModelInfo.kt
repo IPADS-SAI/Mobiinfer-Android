@@ -29,6 +29,14 @@ enum class RuntimeBackend {
  * usable by the mobile Vulkan GPU or ARM CPU backend instead of HTP-tiled
  * expert packs.
  */
+data class ExtraFileSource(
+    val msRepo: String? = null,
+    val hfRepo: String? = null,
+    val msBranch: String = "master",
+    val hfBranch: String = "main",
+    val remotePath: String,
+)
+
 data class StandardWeightVariant(
     val msRepo: String,
     val hfRepo: String? = null,
@@ -195,6 +203,11 @@ data class ModelInfo(
      */
     val extraFileBytes: Map<String, Long> = emptyMap(),
     /**
+     * Optional per-file remote repo/path overrides for [extraFiles] when an
+     * image model pulls its text encoder or VAE from separate upstream repos.
+     */
+    val extraFileSources: Map<String, ExtraFileSource> = emptyMap(),
+    /**
      * Default denoising step count for a text-to-image checkpoint, tied to how
      * the diffusion transformer was trained (8 for the turbo build, 4 for the
      * distilled build). Null keeps the app-wide default.
@@ -328,6 +341,11 @@ data class ModelInfo(
     val isImage: Boolean
         get() = id.startsWith("sd-") || id.contains("stable-diffusion")
 
+    // qwen3moe has no elastic window. The native loader backs the selected
+    // width in full, so the automatic elastic ceiling cannot be used here.
+    val hasFixedExpertWindow: Boolean
+        get() = id == "qwen3-30b-a3b"
+
     /** Only the MiniCPM-V 4.7 bundle has the multi-frame video path. */
     val supportsVideo: Boolean
         get() = id == "minicpm-v-4_7"
@@ -339,11 +357,7 @@ data class ModelInfo(
      * (~20 KiB/tok F16, ~10.6 KiB/tok Q8_0), making 16K–32K viable on mobile RAM.
      */
     val isHybridGdn: Boolean
-        get() = id == "qwen4-35b-a3b-q2k" ||
-            id == "qwen4-35b-a3b" ||
-            id == "qwen4-35b-a3b-q40" ||
-            id == "qwen4-35b-a3b-gsq-rco-q3k" ||
-            id == "qwen4-35b-a3b-q4k" ||
+        get() = id.startsWith("qwen4-35b-a3b") ||
             id == "qwen35-35b-a3b" ||
             id == "qwen35-35b-a3b-q2k" ||
             id == "qwen35-35b-a3b-q3km" ||
@@ -356,11 +370,7 @@ data class ModelInfo(
      * on-demand paged KV (~4–8 MiB startup) + Q8_0 KV compression.
      */
     val supportsUltraLongContext: Boolean
-        get() = id == "qwen4-35b-a3b-q2k" ||
-            id == "qwen4-35b-a3b" ||
-            id == "qwen4-35b-a3b-q40" ||
-            id == "qwen4-35b-a3b-gsq-rco-q3k" ||
-            id == "qwen4-35b-a3b-q4k" ||
+        get() = id.startsWith("qwen4-35b-a3b") ||
             id == "qwen35-35b-a3b" ||
             id == "qwen35-35b-a3b-q2k" ||
             id == "qwen35-35b-a3b-q3km" ||
@@ -381,11 +391,7 @@ data class ModelInfo(
      * Qwen3-VL-4B-Instruct's template does not expose this switch.
      */
     val supportsThinking: Boolean
-        get() = id == "qwen4-35b-a3b-q2k" ||
-            id == "qwen4-35b-a3b" ||
-            id == "qwen4-35b-a3b-q40" ||
-            id == "qwen4-35b-a3b-gsq-rco-q3k" ||
-            id == "qwen4-35b-a3b-q4k" ||
+        get() = id.startsWith("qwen4-35b-a3b") ||
             id == "qwen35-35b-a3b" ||
             id == "qwen35-35b-a3b-q2k" ||
             id == "qwen35-35b-a3b-q3km" ||
@@ -395,10 +401,8 @@ data class ModelInfo(
             id == "qwen3-30b-a3b" ||
             id == "minicpm-v-4_7"
 
-    fun getDescription(context: Context): String {
-        val resId = context.resources.getIdentifier(descriptionResName, "string", context.packageName)
-        return if (resId != 0) context.getString(resId) else descriptionResName
-    }
+    fun getDescription(context: Context): String =
+        ModelTextCatalog.resolveDescription(context, descriptionResName)
 
     /** Path segment to request on HF/MS for the gguf, falling back to local name. */
     val ggufRemotePath: String
@@ -464,27 +468,28 @@ data class ModelInfo(
         // Sage-A1.5, Qwen3-30B-A3B). The upstream demo's other variants
         // (V-4, V-4.6, MiniCPM5-1B/2B, VoxCPM2) are intentionally omitted.
         val AVAILABLE_MODELS = listOf(
-            // Qwen4-35B-A3B (Q2_K + imatrix experts, Fast-LES-Q4_0 dense, DFlash2
-            // P2_CROWN_F1M2_70_30 Q4_0 draft; rescues Fast-LES-v6 HumanEval +12.81 pp,
-            // WT2 PPL 12.74 -> 9.09, zh_qa +30.7%). Default selection for new
-            // Snapdragon installs (~25.0 GB).
+            // Qwen4-35B-A3B Pure-NPU IQ2_NL_G16 (zero-K-quant Hexagon-native dense
+            // backbone + 40-layer IQ2_NL_G16 experts + DFlash2 Q4_0 draft + padded
+            // Q8_0 vision projector, ~24.3 GB / 22.59 GiB). Default selection for
+            // fresh Snapdragon installs; pairs with standard un-tiled Q2_K GGUF on
+            // non-Snapdragon Vulkan GPU / CPU devices.
             ModelInfo(
-                id = "qwen4-35b-a3b-q2k",
-                displayName = "Qwen4-35B-A3B (Q2_K, NPU)",
-                descriptionResName = "model_desc_qwen4_q2k",
+                id = "qwen4-35b-a3b-iq2-nl-g16",
+                displayName = "Qwen4-35B-A3B (Pure-NPU IQ2, NPU)",
+                descriptionResName = "model_desc_qwen4_iq2_nl_g16",
                 ggufFileName = "models/qwen4-les-hexagon.gguf",
                 mmprojFileName = "models/mmproj-Qwen4-35B-A3B-Q8_0-pad4320.gguf",
                 mmprojSha256 = "9fefdcf7665ecb98cb390596b375f3f4ecd32a2da25eabaa3aad08a261ecc50e",
                 mmprojOptionalForInference = true,
-                quant = "Q2_K",
-                msRepo = "fengerhu1/Qwen4-35B-A3B-gguf-hexagon-q2k",
+                quant = "IQ2_NL_G16",
+                msRepo = "fengerhu1/Qwen4-35B-A3B-gguf-hexagon-iq2-nl-g16",
                 bundleManifestFile = "SHA256SUMS",
-                draftFileName = "models/Qwen4-35B-A3B-Dflash2-Q4_0.gguf",
-                draftSha256 = "ba43e1c6c960162b23119a2f2d05908bac73a9893eaf15af233469685d2a7fe3",
-                totalBytes = 25_504_863_028L,
+                draftFileName = "models/Qwen4-35B-A3B-DFlashSpine-IQ2.gguf",
+                draftSha256 = "6386972c63de1128ae39216c575173987913d30f9c00b3d8dc57cbda285d5b5e",
+                totalBytes = 24_247_988_197L,
                 expertsDirectory = "experts-htp-tiled",
                 expertsLayerCount = 40,
-                expertsManifestSha256 = "e41abfb3c50fdf45eb394b52417fcfcd7144756aed28b46634fc9f25aed06bea",
+                expertsManifestSha256 = "d2e12b9fcd24dcad716c278fc46546409b5bf9f489a416c05658b2b9fd816e8e",
                 imageMinTokens = 64,
                 imageMaxTokens = 1024,
                 defaultImageScaleFactor = 1.0f,
@@ -499,80 +504,99 @@ data class ModelInfo(
                     descriptionResName = "model_desc_qwen4_q2k_std",
                 )
             ),
-            // Qwen4-35B-A3B Q3_K Compact v2 tier (Q4_K_M dense + Q4_0 PLE + imatrix Q3_K
-            // compact experts: WT2 PPL 11.23 → 7.90, HumanEval +1.22 pp). Keeps the legacy
-            // `qwen4-35b-a3b` id so users with an earlier non-compact Q3_K or Q8_0 DFlash2
-            // download stay runnable, can delete it cleanly, or tap Update to fetch the
-            // upgraded dense backbone and on-policy m2v15-q3k-selQ8-Q4_0 draft (-127.5 MiB
-            // RAM, +16..46% decode speed on SM8975).
+            // Qwen4-35B-A3B Pure-NPU Mix23 (28x IQ2_NL_G16 + 12 sensitive layers
+            // IQ3_NL_G16 + Hexagon-native dense + DFlashSpine v2 IQ2 draft + padded Q8_0
+            // vision projector, ~25.5 GB / 23.71 GiB). Downloads from the verified
+            // live ModelScope repo slug `...-iq2-iq3-mix12`.
             ModelInfo(
-                id = "qwen4-35b-a3b",
-                displayName = "Qwen4-35B-A3B (Q3_K Compact, NPU)",
-                descriptionResName = "model_desc_qwen4",
+                id = "qwen4-35b-a3b-mix23",
+                displayName = "Qwen4-35B-A3B (Pure-NPU Mix23 · IQ2+IQ3, NPU)",
+                descriptionResName = "model_desc_qwen4_mix23",
                 ggufFileName = "models/qwen4-les-hexagon.gguf",
                 mmprojFileName = "models/mmproj-Qwen4-35B-A3B-Q8_0-pad4320.gguf",
                 mmprojSha256 = "9fefdcf7665ecb98cb390596b375f3f4ecd32a2da25eabaa3aad08a261ecc50e",
                 mmprojOptionalForInference = true,
-                quant = "Q3_K",
-                msRepo = "fengerhu1/Qwen4-35B-A3B-gguf-hexagon-q3k-compact",
+                quant = "IQ2_IQ3_MIX23",
+                msRepo = "fengerhu1/Qwen4-35B-A3B-gguf-hexagon-iq2-iq3-mix12",
                 bundleManifestFile = "SHA256SUMS",
-                draftFileName = "models/Qwen4-35B-A3B-Dflash2-Q4_0.gguf",
-                draftSha256 = "ba43e1c6c960162b23119a2f2d05908bac73a9893eaf15af233469685d2a7fe3",
-                draftOptionalForInference = true,
-                totalBytes = 28_936_224_386L,
+                draftFileName = "models/Qwen4-35B-A3B-DFlashSpine-IQ2.gguf",
+                draftSha256 = "6386972c63de1128ae39216c575173987913d30f9c00b3d8dc57cbda285d5b5e",
+                totalBytes = 25_455_944_230L,
                 expertsDirectory = "experts-htp-tiled",
                 expertsLayerCount = 40,
-                expertsManifestSha256 = "2e1c1fdb8d4669b89460f1fede0e4452d573143ac3cad8787d589a41f522dffc",
+                expertsManifestSha256 = "23a68b9c83b6b0c3de21540a21bc24cfaaa8d9adf20c43840e778afa93d6bb89",
                 imageMinTokens = 64,
                 imageMaxTokens = 1024,
                 defaultImageScaleFactor = 1.0f
             ),
-            // Qwen4-35B-A3B Q4_0 tier (40-layer Q4_0 Hexagon experts + DFlash2 Q4_0
-            // draft + optional padded Q8_0 vision projector, ~33.2 GB; saturates
-            // LPDDR5X bandwidth on 16 GB+ Snapdragon devices).
+            // Qwen4-35B-A3B Pure-NPU IQ3_NL_G16 (zero-K-quant Hexagon-native dense
+            // backbone + 40-layer IQ3_NL_G16 experts + DFlashSpine v2 IQ4 draft + padded
+            // Q8_0 vision projector, ~28.3 GB / 26.33 GiB).
             ModelInfo(
-                id = "qwen4-35b-a3b-q40",
-                displayName = "Qwen4-35B-A3B (Q4_0, NPU)",
-                descriptionResName = "model_desc_qwen4_q40",
+                id = "qwen4-35b-a3b-iq3-nl-g16",
+                displayName = "Qwen4-35B-A3B (Pure-NPU IQ3, NPU)",
+                descriptionResName = "model_desc_qwen4_iq3_nl_g16",
                 ggufFileName = "models/qwen4-les-hexagon.gguf",
                 mmprojFileName = "models/mmproj-Qwen4-35B-A3B-Q8_0-pad4320.gguf",
                 mmprojSha256 = "9fefdcf7665ecb98cb390596b375f3f4ecd32a2da25eabaa3aad08a261ecc50e",
                 mmprojOptionalForInference = true,
-                quant = "Q4_0",
-                msRepo = "fengerhu1/Qwen4-35B-A3B-gguf-hexagon-q4_0",
+                quant = "IQ3_NL_G16",
+                msRepo = "fengerhu1/Qwen4-35B-A3B-gguf-hexagon-iq3-nl-g16",
                 bundleManifestFile = "SHA256SUMS",
-                draftFileName = "models/Qwen4-35B-A3B-Dflash2-Q4_0.gguf",
-                draftSha256 = "ba43e1c6c960162b23119a2f2d05908bac73a9893eaf15af233469685d2a7fe3",
-                draftOptionalForInference = true,
-                totalBytes = 33_245_277_855L,
+                draftFileName = "models/Qwen4-35B-A3B-DFlashSpine-IQ4.gguf",
+                draftSha256 = "29afa1cea5cc12c3fec1b07140e00b5852dcb348ea8445282fce45d1e99e8467",
+                totalBytes = 28_274_519_707L,
                 expertsDirectory = "experts-htp-tiled",
                 expertsLayerCount = 40,
-                expertsManifestSha256 = "47746d3dfb6cf06179ffa17b0ab7e513164d628fa35c6396ade571c8780ee937",
+                expertsManifestSha256 = "89177bad60ff3da5a56e70e2fc9432ac894175dd16023f760a1ef1ada00071c4",
                 imageMinTokens = 64,
                 imageMaxTokens = 1024,
                 defaultImageScaleFactor = 1.0f
             ),
-            // Qwen4-35B-A3B GSQ-RCO Q3_K tier (Q8_0 dense backbone + 40-layer mixed-precision
-            // compact Hexagon experts + DFlash2 Q4_0 draft + optional padded Q8_0 vision
-            // projector, ~29.0 GB; near-BF16 accuracy in a Q3_K-class footprint).
+            // Qwen4-35B-A3B Pure-NPU IQ4_NL (zero-K-quant Hexagon-native dense
+            // backbone + 40-layer IQ4_NL experts + DFlashSpine v2 IQ4 draft + padded
+            // Q8_0 vision projector, ~32.3 GB / 30.08 GiB; recommended for 16 GB+ RAM).
             ModelInfo(
-                id = "qwen4-35b-a3b-gsq-rco-q3k",
-                displayName = "Qwen4-35B-A3B (Max IQ · GSQ-RCO, NPU)",
-                descriptionResName = "model_desc_qwen4_gsq_rco_q3k",
+                id = "qwen4-35b-a3b-iq4-nl",
+                displayName = "Qwen4-35B-A3B (Pure-NPU IQ4, NPU)",
+                descriptionResName = "model_desc_qwen4_iq4_nl",
                 ggufFileName = "models/qwen4-les-hexagon.gguf",
                 mmprojFileName = "models/mmproj-Qwen4-35B-A3B-Q8_0-pad4320.gguf",
                 mmprojSha256 = "9fefdcf7665ecb98cb390596b375f3f4ecd32a2da25eabaa3aad08a261ecc50e",
                 mmprojOptionalForInference = true,
-                quant = "Q3_K",
-                msRepo = "fengerhu1/Qwen4-35B-A3B-gguf-hexagon-gsq-rco-q3k",
+                quant = "IQ4_NL",
+                msRepo = "fengerhu1/Qwen4-35B-A3B-gguf-hexagon-iq4-nl",
                 bundleManifestFile = "SHA256SUMS",
-                draftFileName = "models/Qwen4-35B-A3B-Dflash2-Q4_0.gguf",
-                draftSha256 = "af903ee0acf1c1673d1f928731584bf2018fa9aca910553307224fddc520a99f",
-                draftOptionalForInference = true,
-                totalBytes = 28_986_894_129L,
+                draftFileName = "models/Qwen4-35B-A3B-DFlashSpine-IQ4.gguf",
+                draftSha256 = "29afa1cea5cc12c3fec1b07140e00b5852dcb348ea8445282fce45d1e99e8467",
+                totalBytes = 32_301_046_653L,
                 expertsDirectory = "experts-htp-tiled",
                 expertsLayerCount = 40,
-                expertsManifestSha256 = "87f21ea81a30d8ddf9c0798882c480d25fcb5c6b9a85956e83ffb9faa2731be7",
+                expertsManifestSha256 = "0cfd2a0307293c9ce229b96b3e660671fe216d64039bb14c916062e76efd4ff2",
+                imageMinTokens = 64,
+                imageMaxTokens = 1024,
+                defaultImageScaleFactor = 1.0f
+            ),
+            // Qwen4-35B-A3B Pure-NPU IQ5_NL_G16 flagship (IQ5_NL_G16 PLE dense
+            // backbone + 40-layer IQ5_NL_G16 experts + DFlashSpine v2 IQ4 draft + padded
+            // Q8_0 vision projector, ~38.9 GB / 36.22 GiB; recommended for 16 GB+ RAM).
+            ModelInfo(
+                id = "qwen4-35b-a3b-iq5-nl-g16",
+                displayName = "Qwen4-35B-A3B (Pure-NPU IQ5, NPU)",
+                descriptionResName = "model_desc_qwen4_iq5_nl_g16",
+                ggufFileName = "models/qwen4-les-hexagon.gguf",
+                mmprojFileName = "models/mmproj-Qwen4-35B-A3B-Q8_0-pad4320.gguf",
+                mmprojSha256 = "9fefdcf7665ecb98cb390596b375f3f4ecd32a2da25eabaa3aad08a261ecc50e",
+                mmprojOptionalForInference = true,
+                quant = "IQ5_NL_G16",
+                msRepo = "fengerhu1/Qwen4-35B-A3B-gguf-hexagon-iq5-nl-g16",
+                bundleManifestFile = "SHA256SUMS",
+                draftFileName = "models/Qwen4-35B-A3B-DFlashSpine-IQ4.gguf",
+                draftSha256 = "29afa1cea5cc12c3fec1b07140e00b5852dcb348ea8445282fce45d1e99e8467",
+                totalBytes = 38_888_282_046L,
+                expertsDirectory = "experts-htp-tiled",
+                expertsLayerCount = 40,
+                expertsManifestSha256 = "70aa258c6791a1d30e99a11470bb6354d761160fa0b8f38f86622546d6914d9e",
                 imageMinTokens = 64,
                 imageMaxTokens = 1024,
                 defaultImageScaleFactor = 1.0f
@@ -792,7 +816,7 @@ data class ModelInfo(
                 totalBytes = 3_333_461_920L
             ),
             // MOSS-Image text-to-image, fp16 4-step distill (best quality).
-            // Runs on the Hexagon NPU via the sdcpp-hexagon fork (libimagegen).
+            // Runs on the Hexagon NPU via stable-diffusion.cpp (libimagegen).
             // ggufFileName is the DiT; extraFiles carry the text encoder, VAE
             // and tokenizer, which are stored once per app and shared with the
             // q4 variant below.
@@ -837,6 +861,72 @@ data class ModelInfo(
                     "flux2-vae.safetensors" to 336_211_292L,
                     "tokenizer.json" to 19_989_325L
                 )
+            ),
+            // Krea 2 Turbo Q4_K_M (8-step distilled text-to-image, #366).
+            // Built into upstream stable-diffusion.cpp (VERSION_KREA2). Uses
+            // Qwen3-VL-4B (built-in tokenizer, no external tokenizer.json) and
+            // Wan 2.1 VAE, shared with Krea 2 Raw below.
+            ModelInfo(
+                id = "sd-krea2-turbo-q4",
+                displayName = "Krea 2 Turbo Q4 (8-step)",
+                descriptionResName = "model_desc_krea2_turbo_q4",
+                ggufFileName = "Krea-2-Turbo-Q4_K_M.gguf",
+                ggufRemoteName = "TURBO/Krea-2-Turbo-Q4_K_M.gguf",
+                hfRepo = "realrebelai/KREA-2_GGUFs",
+                extraFiles = listOf(
+                    "Qwen3VL-4B-Instruct-Q4_K_M.gguf",
+                    "wan_2.1_vae.safetensors"
+                ),
+                ggufBytes = 7_216_993_376L,
+                defaultSteps = 8,
+                defaultCfg = 1.0f,
+                extraFileBytes = mapOf(
+                    "Qwen3VL-4B-Instruct-Q4_K_M.gguf" to 2_497_281_664L,
+                    "wan_2.1_vae.safetensors" to 253_815_318L
+                ),
+                extraFileSources = mapOf(
+                    "Qwen3VL-4B-Instruct-Q4_K_M.gguf" to ExtraFileSource(
+                        msRepo = "Qwen/Qwen3-VL-4B-Instruct-GGUF",
+                        hfRepo = "Qwen/Qwen3-VL-4B-Instruct-GGUF",
+                        remotePath = "Qwen3VL-4B-Instruct-Q4_K_M.gguf"
+                    ),
+                    "wan_2.1_vae.safetensors" to ExtraFileSource(
+                        hfRepo = "Comfy-Org/Wan_2.1_ComfyUI_repackaged",
+                        remotePath = "split_files/vae/wan_2.1_vae.safetensors"
+                    )
+                )
+            ),
+            // Krea 2 Raw Q4_K_M (28-step higher quality, #366). Shares the
+            // Qwen3-VL-4B text encoder and Wan 2.1 VAE with Krea 2 Turbo.
+            ModelInfo(
+                id = "sd-krea2-raw-q4",
+                displayName = "Krea 2 Raw Q4 (28-step)",
+                descriptionResName = "model_desc_krea2_raw_q4",
+                ggufFileName = "Krea-2-Base-Q4_K_M.gguf",
+                ggufRemoteName = "BASE/Krea-2-Base-Q4_K_M.gguf",
+                hfRepo = "realrebelai/KREA-2_GGUFs",
+                extraFiles = listOf(
+                    "Qwen3VL-4B-Instruct-Q4_K_M.gguf",
+                    "wan_2.1_vae.safetensors"
+                ),
+                ggufBytes = 7_259_460_832L,
+                defaultSteps = 28,
+                defaultCfg = 4.0f,
+                extraFileBytes = mapOf(
+                    "Qwen3VL-4B-Instruct-Q4_K_M.gguf" to 2_497_281_664L,
+                    "wan_2.1_vae.safetensors" to 253_815_318L
+                ),
+                extraFileSources = mapOf(
+                    "Qwen3VL-4B-Instruct-Q4_K_M.gguf" to ExtraFileSource(
+                        msRepo = "Qwen/Qwen3-VL-4B-Instruct-GGUF",
+                        hfRepo = "Qwen/Qwen3-VL-4B-Instruct-GGUF",
+                        remotePath = "Qwen3VL-4B-Instruct-Q4_K_M.gguf"
+                    ),
+                    "wan_2.1_vae.safetensors" to ExtraFileSource(
+                        hfRepo = "Comfy-Org/Wan_2.1_ComfyUI_repackaged",
+                        remotePath = "split_files/vae/wan_2.1_vae.safetensors"
+                    )
+                )
             )
         )
 
@@ -846,6 +936,91 @@ data class ModelInfo(
          * never downloadable, and deletable from Model Manager.
          */
         val RETIRED_MODELS: List<ModelInfo> = listOf(
+            ModelInfo(
+                id = "qwen4-35b-a3b-q2k",
+                displayName = "Qwen4-35B-A3B (Q2_K, NPU)",
+                descriptionResName = "model_desc_qwen4_q2k_retired",
+                ggufFileName = "models/qwen4-les-hexagon.gguf",
+                mmprojFileName = "models/mmproj-Qwen4-35B-A3B-Q8_0-pad4320.gguf",
+                mmprojOptionalForInference = true,
+                quant = "Q2_K",
+                bundleManifestFile = "SHA256SUMS",
+                draftFileName = "models/Qwen4-35B-A3B-Dflash2-Q4_0.gguf",
+                draftOptionalForInference = true,
+                totalBytes = 25_504_863_028L,
+                expertsDirectory = "experts-htp-tiled",
+                expertsLayerCount = 40,
+                imageMinTokens = 64,
+                imageMaxTokens = 1024,
+                defaultImageScaleFactor = 1.0f,
+                standardVariant = StandardWeightVariant(
+                    msRepo = "",
+                    ggufFileName = "Qwen4-35B-A3B-Q2_K.gguf",
+                    ggufBytes = 23_787_228_384L,
+                    totalBytes = 23_787_228_384L,
+                    displayNameGpu = "Qwen4-35B-A3B (Q2_K, GPU)",
+                    displayNameCpu = "Qwen4-35B-A3B (Q2_K, CPU)",
+                    descriptionResName = "model_desc_qwen4_q2k_retired",
+                ),
+                retired = true
+            ),
+            ModelInfo(
+                id = "qwen4-35b-a3b",
+                displayName = "Qwen4-35B-A3B (Q3_K Compact, NPU)",
+                descriptionResName = "model_desc_qwen4_q3k_retired",
+                ggufFileName = "models/qwen4-les-hexagon.gguf",
+                mmprojFileName = "models/mmproj-Qwen4-35B-A3B-Q8_0-pad4320.gguf",
+                mmprojOptionalForInference = true,
+                quant = "Q3_K",
+                bundleManifestFile = "SHA256SUMS",
+                draftFileName = "models/Qwen4-35B-A3B-Dflash2-Q4_0.gguf",
+                draftOptionalForInference = true,
+                totalBytes = 28_936_224_386L,
+                expertsDirectory = "experts-htp-tiled",
+                expertsLayerCount = 40,
+                imageMinTokens = 64,
+                imageMaxTokens = 1024,
+                defaultImageScaleFactor = 1.0f,
+                retired = true
+            ),
+            ModelInfo(
+                id = "qwen4-35b-a3b-q40",
+                displayName = "Qwen4-35B-A3B (Q4_0, NPU)",
+                descriptionResName = "model_desc_qwen4_q40_retired",
+                ggufFileName = "models/qwen4-les-hexagon.gguf",
+                mmprojFileName = "models/mmproj-Qwen4-35B-A3B-Q8_0-pad4320.gguf",
+                mmprojOptionalForInference = true,
+                quant = "Q4_0",
+                bundleManifestFile = "SHA256SUMS",
+                draftFileName = "models/Qwen4-35B-A3B-Dflash2-Q4_0.gguf",
+                draftOptionalForInference = true,
+                totalBytes = 33_245_277_855L,
+                expertsDirectory = "experts-htp-tiled",
+                expertsLayerCount = 40,
+                imageMinTokens = 64,
+                imageMaxTokens = 1024,
+                defaultImageScaleFactor = 1.0f,
+                retired = true
+            ),
+            ModelInfo(
+                id = "qwen4-35b-a3b-gsq-rco-q3k",
+                displayName = "Qwen4-35B-A3B (Max IQ · GSQ-RCO, NPU)",
+                descriptionResName = "model_desc_qwen4_gsq_rco_q3k_retired",
+                ggufFileName = "models/qwen4-les-hexagon.gguf",
+                mmprojFileName = "models/mmproj-Qwen4-35B-A3B-Q8_0-pad4320.gguf",
+                mmprojOptionalForInference = true,
+                quant = "Q3_K",
+                bundleManifestFile = "SHA256SUMS",
+                draftFileName = "models/Qwen4-35B-A3B-Dflash2-Q4_0.gguf",
+                draftOptionalForInference = true,
+                totalBytes = 28_986_894_129L,
+                expertsDirectory = "experts-htp-tiled",
+                expertsLayerCount = 40,
+                imageMinTokens = 64,
+                imageMaxTokens = 1024,
+                defaultImageScaleFactor = 1.0f,
+                retired = true
+            ),
             ModelInfo(
                 id = "qwen4-35b-a3b-q4k",
                 displayName = "Qwen4-35B-A3B (Q4_K, NPU)",
@@ -868,8 +1043,8 @@ data class ModelInfo(
         /** All active + retired catalog entries. */
         val ALL_KNOWN_MODELS: List<ModelInfo> = AVAILABLE_MODELS + RETIRED_MODELS
 
-        // The default selection is Qwen4-35B-A3B Q2_K (first in AVAILABLE_MODELS).
-        val DEFAULT_MODEL = AVAILABLE_MODELS.firstOrNull { it.id == "qwen4-35b-a3b-q2k" }
+        // The default selection is Qwen4-35B-A3B Pure-NPU IQ2 (first in AVAILABLE_MODELS).
+        val DEFAULT_MODEL = AVAILABLE_MODELS.firstOrNull { it.id == "qwen4-35b-a3b-iq2-nl-g16" }
             ?: AVAILABLE_MODELS.first()
 
         /**

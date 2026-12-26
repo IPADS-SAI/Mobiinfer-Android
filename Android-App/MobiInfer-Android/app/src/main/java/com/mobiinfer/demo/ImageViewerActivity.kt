@@ -66,7 +66,7 @@ class ImageViewerActivity : AppCompatActivity() {
             // Decode at full size off the main thread; a 1024px PNG is a few
             // MB of pixels and would otherwise jank the open animation.
             val bitmap = withContext(Dispatchers.IO) {
-                runCatching { BitmapFactory.decodeFile(path) }.getOrNull()
+                runCatchingNonCancellation { BitmapFactory.decodeFile(path) }.getOrNull()
             }
             if (bitmap == null) {
                 Log.w(TAG, "Cannot decode $path")

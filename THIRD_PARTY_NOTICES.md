@@ -38,19 +38,35 @@ are reproduced in full in [licenses/LICENSE-llamacpp](licenses/LICENSE-llamacpp)
 | nlohmann/json | MIT | [licenses/LICENSE-jsonhpp](licenses/LICENSE-jsonhpp) |
 | libcurl | curl (MIT-like) | [licenses/LICENSE-curl](licenses/LICENSE-curl) |
 | linenoise | BSD-2-Clause | [licenses/LICENSE-linenoise](licenses/LICENSE-linenoise) |
-| SDCPP / ggml vendored tree | MIT and see below | [vendor/sdcpp-hexagon/LICENSE](vendor/sdcpp-hexagon/LICENSE) |
+| stable-diffusion.cpp / image ggml (submodule + patches) | MIT and see below | [third_party/stable-diffusion.cpp/LICENSE](third_party/stable-diffusion.cpp/LICENSE) |
 
-### Vendored SDCPP tree
+### Image-engine submodule (`third_party/stable-diffusion.cpp`)
 
-`vendor/sdcpp-hexagon/` bundles additional components with their own terms.
-Consult the `LICENSE` / `COPYING` / `LICENSE.md` file inside each bundled
-directory before redistribution:
+`third_party/stable-diffusion.cpp/` pins upstream `leejet/stable-diffusion.cpp`
+(which in turn pins `leejet/ggml` under its `ggml/` gitlink) and is patched at
+build time from [`patches/sdcpp/`](patches/sdcpp/) into an isolated build copy.
+Initialize both levels with:
 
-- `vendor/sdcpp-hexagon/ggml/LICENSE` — MIT
-- `vendor/sdcpp-hexagon/ggml/src/ggml-cuda/sageattention/LICENSE`
-- `vendor/sdcpp-hexagon/thirdparty/oniguruma/COPYING` — BSD-2-Clause
-- `vendor/sdcpp-hexagon/thirdparty/utf8proc/LICENSE.md` — MIT and Unicode data licenses
-- `vendor/sdcpp-hexagon/thirdparty/LICENSE.darts_clone.txt` — BSD-3-Clause
+```bash
+git submodule sync -- third_party/stable-diffusion.cpp
+git submodule update --init --checkout -- third_party/stable-diffusion.cpp
+git -C third_party/stable-diffusion.cpp submodule sync -- ggml
+git -C third_party/stable-diffusion.cpp submodule update --init --checkout -- ggml
+```
+
+The submodule tree bundles additional components with their own terms. Consult
+the `LICENSE` / `COPYING` / `LICENSE.md` file inside each directory before
+redistribution:
+
+- `third_party/stable-diffusion.cpp/ggml/LICENSE` — MIT
+- `third_party/stable-diffusion.cpp/ggml/src/ggml-cuda/sageattention/LICENSE`
+- `third_party/stable-diffusion.cpp/thirdparty/oniguruma/COPYING` — BSD-2-Clause
+- `third_party/stable-diffusion.cpp/thirdparty/utf8proc/LICENSE.md` — MIT and Unicode data licenses
+- `third_party/stable-diffusion.cpp/thirdparty/LICENSE.darts_clone.txt` — BSD-3-Clause
+
+Offline source bundles must include the verified prepared `src/` tree (output
+of `tools/imagegen/prepare-sdcpp`), its `READY` metadata, and these license
+texts.
 
 ## Python tooling
 

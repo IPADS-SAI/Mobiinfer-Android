@@ -2,6 +2,8 @@
 
 This directory is the single source of truth for evaluating MobiInfer across active performance, accuracy, coexistence, and memory dimensions. **Speed and accuracy share the same underlying public datasets**: `bench/speed/` runs fixed top-5 slices (`en/` for paper evaluation, `zh/` for Chinese app evaluation), while `bench/accuracy/` runs the full/large splits plus objective quantization and long-context stress suites.
 
+[Qwen4 multi-turn regression](qwen4-multiturn/README.md) checks Chinese chat follow-ups, recall and per-turn timings against a running server.
+
 ## Active Benchmark Matrix
 
 | # | Dimension | Entrypoint | Datasets & What It Measures |
@@ -11,6 +13,7 @@ This directory is the single source of truth for evaluating MobiInfer across act
 | **3** | **Multimodal VLM E2E** | [`speed/run_speed_bench.py`](speed/README.md) (`multimodal`) | Single- and multi-image vision encode + prefill TTFT and decode throughput via OpenAI `image_url` |
 | **4** | **Foreground App Coexistence** | [`coexistence/run_mobiinfer.py`](coexistence/README.md) | Paired A/B contention under 5 synthetic foreground workloads (browser, social feed, video, heavy 3D game, camera); see [runtime contract](../docs/mobiinfer-runtime-contract.md) |
 | **5** | **Memory Pressure & Cold-UFS KV** | [`kv_first_pressure_bench.py`](README_kv_first_pressure.md) & [`qwen4_kv_ufs_bench.cpp`](README_kv_first_pressure.md) | Elastic memory pressure ladder (KV trim → Full-Attention KV flash offload → MoE slot shrink) and 16K–128K cold-UFS prefetch microbenchmarks |
+| **6** | **Text-to-Image (T2I) E2E** | [`t2i/run_t2i_bench.py`](t2i/README.md) | Multi-resolution T2I (`256x256` & `1024x1024`) E2E wall time, stage breakdown (load / TE / DiT `ms/step` / VAE), `ΔMemAvailable`, thermal, PNG/JPEG variance & SHA-256 verification, 0 SSR / 0 crash gate |
 
 ## Future Work (Deferred)
 
@@ -31,6 +34,9 @@ python3 -B -m unittest -v bench/accuracy/test_accuracy_bench.py
 
 python3 -B bench/speed/run_speed_bench.py self-test
 python3 -B -m unittest -v bench/speed/test_speed_bench.py
+
+python3 -B bench/t2i/run_t2i_bench.py --self-test
+python3 -B -m unittest -v bench/t2i/test_t2i_bench.py
 
 python3 -B bench/kv_first_pressure_bench.py self-test
 python3 -B -m unittest -v bench/test_kv_first_pressure_bench.py

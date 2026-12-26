@@ -115,6 +115,15 @@ MTMD_API void mtmd_free(mtmd_context * ctx);
 // live-update MiniCPM-V slice cap; next image encode picks it up. 1 = overview only
 MTMD_API void mtmd_set_image_max_slice_nums(mtmd_context * ctx, int n);
 
+// live-update dynamic image token limits (min/max tokens, <=0 restores projector default).
+// Persisted across mtmd_vision_reload() and applied immediately to the active clip_ctx.
+MTMD_API void mtmd_set_image_token_limits(mtmd_context * ctx, int min_tokens, int max_tokens);
+
+// Upper bound on input image pixels consumed by the active vision encoder
+// (e.g. image_max_tokens * patch_area for dynamic-res encoders, or
+// max_slice_nums * image_size^2 for tiled encoders). Returns 0 if unknown.
+MTMD_API int64_t mtmd_get_image_max_pixels(const mtmd_context * ctx);
+
 // Drop the CLIP (vision/audio encoder) weights while keeping the rest of the context --
 // tokenizer, media marker, slice templates and per-projection metadata -- alive.
 //

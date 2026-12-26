@@ -17,6 +17,45 @@ import java.util.concurrent.Executors
 class ServerFirstChatBridgeTest {
 
     @Test
+    fun prefillAllocationDetailsRequireTheTypedFailureAndValidCounts() {
+        val body = """{"code":503,"type":"moe_prefill_allocation_error","layer":0,"group":1,"required_slots":108}"""
+        fun parse(raw: String, status: Int = 503) = ServerFirstChatBridge.parsePrefillAllocationError(
+            LocalServerChatClient.LocalServerHttpException(status, raw),
+        )
+        val expected = ServerFirstChatBridge.Companion.PrefillAllocationError(0, 1, 108)
+        assertEquals(expected, parse(body))
+        val memory = body.dropLast(1) + ""","available_mib":1043,"reserve_mib":1024,"chunk_mib":56}"""
+        assertEquals(expected.copy(availableMiB = 1043, reserveMiB = 1024, chunkMiB = 56), parse(memory))
+        assertEquals(expected, parse("""{"error":$body}"""))
+        assertNull(parse(body, 500))
+        assertNull(parse(body.replace("moe_prefill_allocation_error", "unavailable_error")))
+        assertNull(parse(body.replace("108", "0")))
+        assertNull(parse(body.replace("108", "99999999999")))
+        assertNull(parse("bad json"))
+    }
+
+    @Test
+    fun prefillSafetyFloorCanRetryButBackendAllocationFailuresCannot() {
+        val allocation = """{"code":503,"type":"moe_prefill_allocation_error","layer":0,"group":0,"required_slots":159}"""
+        val floor = allocation.dropLast(1) + ""","available_mib":1051,"reserve_mib":1024,"chunk_mib":44}"""
+        fun recoverable(body: String, code: Int = 503) = ServerFirstChatBridge.isRecoverableClientError(
+            LocalServerChatClient.LocalServerHttpException(code, body),
+        )
+
+        // The error can arrive in the HTTP response body or in an SSE error event.
+        assertTrue(recoverable("""{"error":$floor}"""))
+        assertTrue(recoverable(floor))
+        assertTrue(recoverable(floor.replace("1051", "895")))
+        assertFalse(recoverable(floor.replace("1051", "1068")))
+        assertFalse(recoverable(floor.replace("159", "0")))
+        assertFalse(recoverable(floor.replace("reserve_mib", "other")))
+        assertFalse(recoverable(floor.replace("moe_prefill_allocation_error", "unavailable_error")))
+        assertFalse(recoverable(floor, 500))
+        assertFalse(recoverable(allocation))
+        assertFalse(recoverable("not JSON"))
+    }
+
+    @Test
     fun shouldUseServerFirstEnforcesAllRoutingAndFallbackGuards() {
         // Happy path: NPU MoE, silent/exposed loopback bound, token present, text-only.
         assertTrue(
@@ -147,6 +186,216 @@ class ServerFirstChatBridgeTest {
                 visionLoadedOnServer = false,
             )
         )
+
+        // Pending native video prefill must route through native JNI even when
+        // Server-First, visionLoadedOnServer, and hasDeferredVisionOnServer are enabled,
+        // so prefilled video frames are never silently dropped.
+        assertFalse(
+            ServerFirstChatBridge.shouldUseServerFirst(
+                flagEnabled = true,
+                isHexagonNpuMoe = true,
+                loopbackPort = 8080,
+                internalToken = "tok-01",
+                hasBenchmarkRuntimeOverride = false,
+                hasPendingOrHistoryImages = false,
+                visionLoadedOnServer = true,
+                hasDeferredVisionOnServer = true,
+                hasPendingVideoPrefill = true,
+            )
+        )
+        assertTrue(
+            ServerFirstChatBridge.shouldUseServerFirst(
+                flagEnabled = true,
+                isHexagonNpuMoe = true,
+                loopbackPort = 8080,
+                internalToken = "tok-01",
+                hasBenchmarkRuntimeOverride = false,
+                hasPendingOrHistoryImages = false,
+                visionLoadedOnServer = true,
+                hasDeferredVisionOnServer = true,
+                hasPendingVideoPrefill = false,
+            )
+        )
+    }
+
+    @Test
+    fun denseServerFirstOptInGateDefaultsToDirectJniAndRespectsFallbackGuards() {
+        // Default: denseServerFirstEnabled is strictly false.
+        assertFalse(LlamaEngine.denseServerFirstEnabled)
+
+        // Dense model with denseServerFirstEnabled=false stays on Direct JNI even if
+        // native mounted an embedded server (e.g. via debug property).
+        assertFalse(
+            ServerFirstChatBridge.shouldUseServerFirst(
+                flagEnabled = true,
+                isHexagonNpuMoe = false,
+                loopbackPort = 8080,
+                internalToken = "tok-dense",
+                hasBenchmarkRuntimeOverride = false,
+                hasPendingOrHistoryImages = false,
+                visionLoadedOnServer = false,
+                denseServerFirstEnabled = false,
+                isDenseUsingEmbeddedServer = true,
+            )
+        )
+
+        // Debug-property opt-in path (debug.mobiinfer.dense_server_first=1): C++ mounts
+        // MoeRuntime (isDenseUsingEmbeddedServer=true) even when Kotlin's default flag is
+        // false; LlamaEngine forwards denseServerFirstEnabled = flag || isDenseUsingEmbeddedServer
+        // so in-app chat routes through Server-First while serverFirstChatEnabled stays the kill-switch.
+        val propOptInEnabled = LlamaEngine.denseServerFirstEnabled || true
+        assertTrue(
+            ServerFirstChatBridge.shouldUseServerFirst(
+                flagEnabled = true,
+                isHexagonNpuMoe = false,
+                loopbackPort = 43210,
+                internalToken = "tok-dense",
+                hasBenchmarkRuntimeOverride = false,
+                hasPendingOrHistoryImages = false,
+                visionLoadedOnServer = false,
+                denseServerFirstEnabled = propOptInEnabled,
+                isDenseUsingEmbeddedServer = true,
+            )
+        )
+
+        // Flag ON without embedded server mounted -> still falls back to Direct JNI.
+        assertFalse(
+            ServerFirstChatBridge.shouldUseServerFirst(
+                flagEnabled = true,
+                isHexagonNpuMoe = false,
+                loopbackPort = 8080,
+                internalToken = "tok-dense",
+                hasBenchmarkRuntimeOverride = false,
+                hasPendingOrHistoryImages = false,
+                visionLoadedOnServer = false,
+                denseServerFirstEnabled = true,
+                isDenseUsingEmbeddedServer = false,
+            )
+        )
+
+        // Flag ON + embedded server mounted -> routes Dense chat through Server-First.
+        assertTrue(
+            ServerFirstChatBridge.shouldUseServerFirst(
+                flagEnabled = true,
+                isHexagonNpuMoe = false,
+                loopbackPort = 43210,
+                internalToken = "tok-dense",
+                hasBenchmarkRuntimeOverride = false,
+                hasPendingOrHistoryImages = false,
+                visionLoadedOnServer = false,
+                denseServerFirstEnabled = true,
+                isDenseUsingEmbeddedServer = true,
+            )
+        )
+
+        // Dense Server-First with deferred mmproj supports image turns cleanly.
+        assertTrue(
+            ServerFirstChatBridge.shouldUseServerFirst(
+                flagEnabled = true,
+                isHexagonNpuMoe = false,
+                loopbackPort = 43210,
+                internalToken = "tok-dense",
+                hasBenchmarkRuntimeOverride = false,
+                hasPendingOrHistoryImages = true,
+                visionLoadedOnServer = false,
+                hasDeferredVisionOnServer = true,
+                denseServerFirstEnabled = true,
+                isDenseUsingEmbeddedServer = true,
+            )
+        )
+
+        // Dense Server-First still honors global kill-switch, video prefill, and benchmark fallback.
+        assertFalse(
+            ServerFirstChatBridge.shouldUseServerFirst(
+                flagEnabled = false,
+                isHexagonNpuMoe = false,
+                loopbackPort = 43210,
+                internalToken = "tok-dense",
+                hasBenchmarkRuntimeOverride = false,
+                hasPendingOrHistoryImages = false,
+                visionLoadedOnServer = false,
+                denseServerFirstEnabled = true,
+                isDenseUsingEmbeddedServer = true,
+            )
+        )
+        assertFalse(
+            ServerFirstChatBridge.shouldUseServerFirst(
+                flagEnabled = true,
+                isHexagonNpuMoe = false,
+                loopbackPort = 43210,
+                internalToken = "tok-dense",
+                hasBenchmarkRuntimeOverride = false,
+                hasPendingOrHistoryImages = false,
+                visionLoadedOnServer = true,
+                hasDeferredVisionOnServer = true,
+                hasPendingVideoPrefill = true,
+                denseServerFirstEnabled = true,
+                isDenseUsingEmbeddedServer = true,
+            )
+        )
+        assertFalse(
+            ServerFirstChatBridge.shouldUseServerFirst(
+                flagEnabled = true,
+                isHexagonNpuMoe = false,
+                loopbackPort = 43210,
+                internalToken = "tok-dense",
+                hasBenchmarkRuntimeOverride = true,
+                hasPendingOrHistoryImages = false,
+                visionLoadedOnServer = false,
+                denseServerFirstEnabled = true,
+                isDenseUsingEmbeddedServer = true,
+            )
+        )
+    }
+
+    @Test
+    fun samplingOptionsMatchCppSingleSourceDefaultsAcrossTemperatureGrid() {
+        // Greedy temperatures (0.0, negative, -0.0, sub-0.05 snapping to 0.0) -> exact greedy tuple.
+        for (raw in listOf(0.0f, -0.0f, -0.5f, 0.04f)) {
+            val opts = ServerFirstChatBridge.buildSamplingOptions(raw)
+            assertEquals("temp=$raw", 0.0f, opts.temperature!!, 1e-6f)
+            assertEquals("temp=$raw topK", ServerFirstChatBridge.SAMPLING_GREEDY_TOP_K, opts.topK)
+            assertEquals("temp=$raw topP", ServerFirstChatBridge.SAMPLING_GREEDY_TOP_P, opts.topP!!, 1e-6f)
+            assertEquals(
+                "temp=$raw repeatPenalty",
+                ServerFirstChatBridge.SAMPLING_GREEDY_REPEAT_PENALTY,
+                opts.repeatPenalty!!,
+                1e-6f,
+            )
+            assertEquals("temp=$raw seed", ServerFirstChatBridge.SAMPLING_DEFAULT_SEED, opts.seed)
+        }
+
+        // Non-finite temperatures fall back to default 0.6 interactive tuple.
+        for (raw in listOf(Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY)) {
+            val opts = ServerFirstChatBridge.buildSamplingOptions(raw)
+            assertEquals("temp=$raw", SamplingTemperature.DEFAULT, opts.temperature!!, 1e-6f)
+            assertEquals("temp=$raw topK", ServerFirstChatBridge.SAMPLING_INTERACTIVE_TOP_K, opts.topK)
+            assertEquals("temp=$raw topP", ServerFirstChatBridge.SAMPLING_INTERACTIVE_TOP_P, opts.topP!!, 1e-6f)
+            assertEquals(
+                "temp=$raw repeatPenalty",
+                ServerFirstChatBridge.SAMPLING_INTERACTIVE_REPEAT_PENALTY,
+                opts.repeatPenalty!!,
+                1e-6f,
+            )
+            assertEquals("temp=$raw seed", ServerFirstChatBridge.SAMPLING_DEFAULT_SEED, opts.seed)
+        }
+
+        // Interactive temperatures snap onto the 0.1 grid clamped to [0.1, 1.5].
+        val expectedGrid = listOf(
+            0.06f to 0.1f,
+            0.64f to 0.6f,
+            0.66f to 0.7f,
+            1.5f to 1.5f,
+            2.4f to 1.5f,
+        )
+        for ((raw, expectedTemp) in expectedGrid) {
+            val opts = ServerFirstChatBridge.buildSamplingOptions(raw)
+            assertEquals("temp=$raw", expectedTemp, opts.temperature!!, 1e-6f)
+            assertEquals(40, opts.topK)
+            assertEquals(0.95f, opts.topP!!, 1e-6f)
+            assertEquals(1.1f, opts.repeatPenalty!!, 1e-6f)
+            assertEquals(42L, opts.seed)
+        }
     }
 
     @Test
@@ -291,6 +540,7 @@ class ServerFirstChatBridgeTest {
         val completed = LocalServerChatClient.StreamEvent.Completed(
             finishReason = "length",
             timings = LocalServerChatClient.ServerTimings(
+                cacheN = 2048,
                 promptN = 512,
                 promptMs = 250.0,
                 predictedN = 64,
@@ -300,6 +550,8 @@ class ServerFirstChatBridgeTest {
         )
         val metrics = ServerFirstChatBridge.toPerformanceMetrics(completed)
         assertEquals(512, metrics.prefillTokens)
+        assertEquals(2048, metrics.cachedTokens)
+        assertEquals(2560, metrics.promptTokensTotal)
         assertEquals(2048.0, metrics.prefillRate!!, 1e-3)
         assertEquals(64, metrics.decodeTokens)
         assertEquals(32.0, metrics.decodeRate!!, 1e-3)

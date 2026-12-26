@@ -26,6 +26,11 @@ enum llama_swa_type {
     LLAMA_SWA_TYPE_SYMMETRIC = 3,
 };
 
+enum llama_dspine_minitail_type {
+    LLAMA_DSPINE_MINITAIL_TYPE_NONE = 0,
+    LLAMA_DSPINE_MINITAIL_TYPE_GRU  = 1,
+};
+
 // M-RoPE: which input position slot feeds each RoPE section
 enum llama_rope_section_order {
     LLAMA_ROPE_SECTION_ORDER_UNSPECIFIED = -1,
@@ -211,7 +216,9 @@ struct llama_hparams {
     uint32_t dflash_selector_rank    = 0;
     uint32_t dflash_selector_top_k   = 0;
 
-    // dspine2 draft model hyperparameters
+    // dspine2 / clsm-dflash draft model hyperparameters
+    uint32_t dspine_bridge_hops            = UINT32_MAX; // UINT32_MAX = auto-detect from tensors
+    uint32_t dspine_tail_steps             = UINT32_MAX; // UINT32_MAX = auto-detect from tensors
     uint32_t dspine_aux_fusion_rank        = 512;
     uint32_t dspine_ctx_slot_rank          = 512;
     uint32_t dspine_qsp_core_k             = 8192;
@@ -226,6 +233,9 @@ struct llama_hparams {
     uint32_t dspine_pass1_topk_cand        = 1024;
     uint32_t dspine_k_sel                  = 2048;
     uint32_t dspine_w_loc                  = 512;
+    llama_dspine_minitail_type dspine_minitail_type  = LLAMA_DSPINE_MINITAIL_TYPE_NONE;
+    uint32_t                   dspine_minitail_dim   = 0;
+    uint32_t                   dspine_minitail_top_k = 0;
 
     // llama4 smallthinker
     uint32_t n_moe_layer_step        = 0;

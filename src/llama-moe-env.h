@@ -49,7 +49,8 @@ bool flag(const char * name, bool default_val);
 // Unset / empty -> default_val; anything other than "0" or "1" throws std::runtime_error.
 bool parse_strict_bool(const char * name, const std::string & raw, bool default_val);
 
-// Clamped integer parser (std::atoi semantics with [min_val, max_val] clamp).
+// Clamped integer parser (checked std::strtol with [min_val, max_val] clamp;
+// returns default_val on unset, empty, non-integer, trailing garbage, or overflow).
 int int_clamped(const char * name, int default_val, int min_val, int max_val);
 
 // Strict integer parser on a pre-captured raw string using std::strtol with full consumption
@@ -205,8 +206,6 @@ struct llama_moe_env_config {
     bool        chunk_pool_trim_present  = false;  // LLAMA_MOE_CHUNK_POOL_TRIM
     bool        chunk_pool_trim          = false;
     std::string chunk_pool_floor_raw;              // LLAMA_MOE_CHUNK_POOL_FLOOR
-    bool        chunk_pool_release_compact_plan    = false; // LLAMA_MOE_CHUNK_POOL_RELEASE_COMPACT_PLAN
-    int         chunk_pool_release_compact_budget  = 4;     // LLAMA_MOE_CHUNK_POOL_RELEASE_COMPACT_BUDGET
     int64_t     chunk_pool_release_compact_hot_age = 64;    // LLAMA_MOE_CHUNK_POOL_RELEASE_COMPACT_HOT_AGE
     bool        chunk_pool_debug         = false;  // LLAMA_MOE_CHUNK_POOL_DEBUG
     bool        chunk_pool_churn         = true;   // LLAMA_MOE_CHUNK_POOL_CHURN
@@ -280,9 +279,6 @@ struct llama_moe_env_config {
     bool        test_busy                = false;  // LLAMA_MOE_TEST_BUSY
     bool        test_live_trim           = false;  // LLAMA_MOE_TEST_LIVE_TRIM
     int32_t     test_fail_pool_publish   = 0;      // LLAMA_MOE_TEST_FAIL_POOL_PUBLISH
-    bool        test_reclaim_mode_present = false; // LLAMA_MOE_TEST_RECLAIM_MODE
-    std::string test_reclaim_mode;
-    std::string test_classes_path;                 // LLAMA_MOE_TEST_CLASSES
 
     using lookup_fn      = std::function<const char *(const char *)>;
     using prop_lookup_fn = std::function<std::string(const char *)>;

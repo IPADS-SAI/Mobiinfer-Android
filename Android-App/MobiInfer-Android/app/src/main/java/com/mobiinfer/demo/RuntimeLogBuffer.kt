@@ -105,6 +105,14 @@ object RuntimeLogBuffer {
     const val LOGCAT_MAX_BYTES = 128 * 1024
     const val LOGCAT_TIMEOUT_MS = 2_000L
 
+    private val legacyParserError = Regex("""Failed to parse input at pos [0-9]+:""")
+
+    // Legacy exceptions appended arbitrary multiline output. No later line boundary is trusted.
+    internal fun redactParserTail(input: String): String {
+        val marker = legacyParserError.find(input) ?: return input
+        return input.substring(0, marker.range.last) + " [REDACTED]"
+    }
+
     private val AUTH_HEADER_REGEX = Regex(
         """(?i)(Authorization\s*:\s*(?:Bearer|Basic|Token)\s+)([^\s,"';\r\n]+)"""
     )
@@ -147,7 +155,7 @@ object RuntimeLogBuffer {
      */
     fun redactSensitive(input: String): String {
         if (input.isEmpty()) return input
-        var out = AUTH_HEADER_REGEX.replace(input) { "${it.groupValues[1]}[REDACTED]" }
+        var out = AUTH_HEADER_REGEX.replace(redactParserTail(input)) { "${it.groupValues[1]}[REDACTED]" }
         out = STANDALONE_BEARER_REGEX.replace(out) { "${it.groupValues[1]}[REDACTED]" }
         out = API_KEY_HEADER_REGEX.replace(out) { "${it.groupValues[1]}[REDACTED]" }
         out = API_KEY_PARAM_REGEX.replace(out) { "${it.groupValues[1]}[REDACTED]" }
@@ -279,7 +287,9 @@ object RuntimeLogBuffer {
     }
 
     internal fun filterAndRedactLogcatLines(lines: Sequence<String>, maxLines: Int): List<String> {
+        // Stop before filtering or taking the tail could discard the marker alone.
         val all = lines
+            .takeWhile { !legacyParserError.containsMatchIn(it) }
             .map { it.trimEnd('\r') }
             .filter { it.isNotBlank() && !it.startsWith("--------- beginning of") }
             .toList()

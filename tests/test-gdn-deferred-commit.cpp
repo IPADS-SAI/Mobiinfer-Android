@@ -15,6 +15,7 @@
 #include "llama.h"
 #include "speculative-ddtree.h"
 
+#include "../ggml/src/ggml-backend-impl.h"
 #include "../src/llama-arch.h"
 #include "../src/llama-context.h"
 #include "../src/llama-kv-cache.h"
@@ -329,6 +330,64 @@ void test_deferred_commit_exact_parity() {
     const std::vector<llama_token> verify_toks = { 11, 22, 33, 44, 55, 66 };
     const std::vector<llama_token> next_verify = { 15, 25, 35, 45, 55, 65 };
     const std::vector<llama_token> probe_single = { 77 };
+
+    // Inject a late rejection on the dedicated commit scheduler only. It
+    // discovers the checked wait lazily, after the main scheduler was created.
+    {
+        ScopedEnv env_def("LLAMA_GDN_DEFERRED_COMMIT", "1");
+        struct replay_probe {
+            decltype(ggml_backend_i::graph_compute) compute;
+            bool submitted = false;
+            bool rejected = false;
+        } probe{};
+        ggml_backend_device device{};
+        ggml_backend_reg registry{};
+        auto ctx = make_ctx(model.get(), /*paged_kv=*/ true);
+        // The synthetic model explicitly lists CPU first. Hook its replay backend,
+        // leaving the shared device and registry intact.
+        auto sched = ctx->get_sched();
+        auto cpu = ggml_backend_sched_get_backend(sched, 0);
+        auto original = cpu->device;
+        device = *original;
+        registry = *device.reg;
+        registry.context = &probe;
+        registry.iface.get_proc_address = [](ggml_backend_reg_t, const char * name) -> void * {
+            if (std::strcmp(name, "ggml_backend_synchronize_checked") != 0) {
+                return nullptr;
+            }
+            const ggml_backend_synchronize_checked_t wait = [](ggml_backend_t backend) {
+                ggml_backend_synchronize(backend);
+                auto & state = *static_cast<replay_probe *>(backend->device->reg->context);
+                state.rejected = state.submitted;
+                return !state.rejected;
+            };
+            return reinterpret_cast<void *>(wait);
+        };
+        device.reg = &registry;
+        cpu->device = &device;
+
+        decode_and_get_logits(ctx.get(), prompt, 0);
+        decode_and_get_logits(ctx.get(), verify_toks, (llama_pos) prompt.size());
+        auto * hybrid = dynamic_cast<llama_memory_hybrid *>(ctx->get_memory());
+        REQUIRE(hybrid && hybrid->get_mem_recr()->has_pending_gdn_commit(), "expected pending replay");
+        auto * recurrent = hybrid->get_mem_recr();
+        const auto pending = recurrent->get_pending_gdn_commit_tokens();
+
+        probe.compute = cpu->iface.graph_compute;
+        cpu->iface.graph_compute = [](ggml_backend_t backend, ggml_cgraph * graph) {
+            auto & state = *static_cast<replay_probe *>(backend->device->reg->context);
+            const auto status = state.compute(backend, graph);
+            state.submitted = status == GGML_STATUS_SUCCESS;
+            return status;
+        };
+        const bool committed = ctx->flush_pending_gdn_commit();
+        cpu->iface.graph_compute = probe.compute;
+        cpu->device = original;
+        CHECK(probe.submitted, "commit graph submission must succeed before rejection");
+        CHECK(probe.rejected && !committed, "late backend rejection must fail the GDN commit");
+        CHECK(recurrent->has_pending_gdn_commit() && recurrent->get_pending_gdn_commit_tokens() == pending,
+              "failed replay must not acknowledge pending tokens");
+    }
 
     for (int rb = 0; rb <= 5; ++rb) {
         llama_memory_clear(ctx_ref->get_memory(), true);

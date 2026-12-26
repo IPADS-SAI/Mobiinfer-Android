@@ -26,6 +26,7 @@ typedef uint16_t __fp16;
 #include "flash-attn-ops.h"
 #include "argsort-ops.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -860,6 +861,61 @@ static void test_qsa_block_topk_lossless_parity() {
     set_env_var("LLAMA_QSA_BLOCK_TOPK", nullptr);
 }
 
+// The selected set must start at the first tied cell, regardless of the
+// returned order. Check small, large and sparse K with four independent rows.
+static void test_qsa_cpu_cutoff_ties() {
+    ggml_backend_ptr cpu(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr));
+    CHECK(cpu != nullptr, "CPU backend missing");
+    if (!cpu) return;
+
+    for (const int k : { 11, 67, 515, 1024 }) {
+        const int n = k == 67 ? 4096 : 1024;
+        ggml_context_ptr ctx(ggml_init({ 1024 * 1024, nullptr, false }));
+        ggml_tensor * scores = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, n, 4);
+        float * data = ggml_get_data_f32(scores);
+        for (int i = 0; i < n; ++i) {
+            data[i] = -float(i / 4);
+            data[n + i] = i == n - 1 ? 1.0f : -INFINITY;
+            data[2*n + i] = float((i * 37) % 19);
+            data[3*n + i] = i % 31 == 0 ? NAN : float(i / 4);
+        }
+        for (const bool blocks : { false, true }) {
+            ggml_tensor * picks = ggml_top_k(ctx.get(), scores, k);
+            picks->op_params[0] = GGML_TOP_K_CPU_PREFER_LOW_INDEX | (blocks ? GGML_TOP_K_CPU_SORT_SELECTED : 0);
+            ggml_tensor * order = nullptr;
+            ggml_cgraph * graph = ggml_new_graph(ctx.get());
+            ggml_build_forward_expand(graph, picks);
+            if (blocks) {
+                order = ggml_argsort(ctx.get(), scores, GGML_SORT_ORDER_DESC);
+                order->op_params[1] = GGML_ARGSORT_CPU_STABLE;
+                ggml_build_forward_expand(graph, order);
+            }
+            CHECK(ggml_backend_graph_compute(cpu.get(), graph) == GGML_STATUS_SUCCESS, "top-k failed");
+            const int32_t * ids = static_cast<const int32_t *>(picks->data);
+            for (int row = 0; row < 4; ++row) {
+                std::vector<int32_t> selected(ids + row * k, ids + (row + 1) * k);
+                std::vector<int32_t> expected(n);
+                for (int i = 0; i < n; ++i) expected[i] = i;
+                std::stable_sort(expected.begin(), expected.end(), [&](int a, int b) {
+                    const float x = data[row*n + a];
+                    const float y = data[row*n + b];
+                    return (std::isnan(x) ? -INFINITY : x) > (std::isnan(y) ? -INFINITY : y);
+                });
+                if (blocks) {
+                    const auto * sorted_ids = static_cast<const int32_t *>(order->data);
+                    CHECK(std::equal(expected.begin(), expected.end(), sorted_ids + row*n), "argsort row=%d", row);
+                }
+                expected.resize(k);
+                if (!blocks) {
+                    std::sort(selected.begin(), selected.end());
+                    std::sort(expected.begin(), expected.end());
+                }
+                CHECK(selected == expected, "row=%d k=%d blocks=%d", row, k, blocks);
+            }
+        }
+    }
+}
+
 int main() {
     llama_backend_init();
 
@@ -867,6 +923,7 @@ int main() {
     test_qwen4_40l_1m_compute_scratch_bounds();
     test_qsa_compact_vs_monolithic_parity();
     test_htp_1m_solver_contracts();
+    test_qsa_cpu_cutoff_ties();
     test_qsa_block_topk_lossless_parity();
 
     llama_backend_free();

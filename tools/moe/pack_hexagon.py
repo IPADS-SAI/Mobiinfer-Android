@@ -30,9 +30,42 @@ QUANT_TYPES = {
     "Q4_K": 12,
     "Q5_K": 13,
     "Q6_K": 14,
+    "IQ4_NL": 20,
     "Q1_0": 41,
     "Q2_0": 42,
+    "IQ2_NL": 43,
+    "IQ3_NL": 44,
+    "IQ2_NL_G16": 45,
+    "IQ3_NL_G16": 46,
+    "IQ5_NL_G16": 47,
 }
+
+# Tiled weight inner-dimension alignment for formats whose Hexagon 32xK tile has K > 32.
+TILE_K_ALIGN = {
+    "IQ2_NL": 64,
+    "IQ3_NL": 64,
+    "IQ2_NL_G16": 64,
+    "IQ3_NL_G16": 64,
+    "IQ5_NL_G16": 64,
+}
+
+
+def _basename_source_path(value: str) -> str:
+    """Strip directory prefixes from POSIX or Windows paths so local build paths stay out of manifests."""
+    return value.replace("\\", "/").rsplit("/", 1)[-1]
+
+
+def sanitize_manifest_source_paths(manifest: dict) -> dict:
+    """Rewrite source.model_files and entries[*].source_shard to basenames in-place."""
+    source_meta = manifest.get("source")
+    if isinstance(source_meta, dict) and isinstance(source_meta.get("model_files"), list):
+        source_meta["model_files"] = [
+            _basename_source_path(str(p)) for p in source_meta["model_files"]
+        ]
+    for entry in manifest.get("entries", []):
+        if isinstance(entry, dict) and entry.get("source_shard"):
+            entry["source_shard"] = _basename_source_path(str(entry["source_shard"]))
+    return manifest
 
 
 def relative_file(directory: Path, name: str) -> Path:
@@ -57,6 +90,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                         help="number of parallel layer-packing workers (default: min(8, cpu_count))")
     parser.add_argument("--expert-order", type=Path,
                         help="optional dpsk-pack-order-v1 JSON; orders[layer] is position -> logical")
+    parser.add_argument("--basename-source", action="store_true",
+                        help="store only basenames in manifest source.model_files and entries[*].source_shard "
+                             "(avoids leaking local host directory paths in published bundles)")
     args = parser.parse_args(argv)
     if args.workers <= 0:
         raise ValueError("--workers must be >= 1")
@@ -84,7 +120,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if qtype not in QUANT_TYPES or len(shape) != 3 or shape[0] <= 0 or shape[1] <= 0 or shape[2] != count:
             raise ValueError(f"unsupported expert type/shape: {entry['tensor_name']}")
         block, block_bytes = GGML_QUANT_SIZES[GGMLQuantizationType(QUANT_TYPES[qtype])]
-        min_k_align = 256 if (args.compact_q3k and qtype == "Q3_K") else max(32, block)
+        min_k_align = 256 if (args.compact_q3k and qtype == "Q3_K") else max(32, block, TILE_K_ALIGN.get(qtype, 32))
         if shape[0] % min_k_align != 0:
             raise ValueError(
                 f"unsupported expert inner dimension {shape[0]} (must be multiple of {min_k_align}): "
@@ -184,6 +220,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"packed {name}: {packed_bytes} bytes (stride={packed_stride}), sha256={fsha}", flush=True)
 
     result = copy.deepcopy(manifest)
+    if args.basename_source:
+        sanitize_manifest_source_paths(result)
     result["backend_layout"] = "hexagon-tiled-q3k-compact-v1" if args.compact_q3k else "hexagon-tiled-v1"
     # Keep raw shape/type/stride metadata: the runtime computes backend strides separately.
     backend_digest = hashlib.sha256()

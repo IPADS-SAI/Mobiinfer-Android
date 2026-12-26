@@ -102,6 +102,9 @@ def main(argv: list[str] | None = None) -> int:
 
     # 1) KV：逐个搬运
     #    - `general.architecture`：writer 构造函数已写，跳过避免重复
+    #    - `general.alignment`：必须走 writer.add_custom_alignment(...) 同步更新
+    #      writer.data_alignment，否则 header 声明例如 4096 对齐而张量仍按默认 32 B
+    #      填充，导致 GGUFReader 回读时 data_offset 错位（ValueError: cannot reshape）
     #    - `GGUF.*`：reader 暴露的伪字段（version / tensor_count / kv_count），
     #      不是真的 KV，拷贝会写出重复项
     split_keys = {"split.no", "split.count", "split.tensors.count"}
@@ -111,6 +114,10 @@ def main(argv: list[str] | None = None) -> int:
         if name == "general.architecture" or name.startswith("GGUF."):
             continue
         if drop_split and name in split_keys:
+            continue
+        if name == "general.alignment":
+            writer.add_custom_alignment(int(field.contents()))
+            n_kv += 1
             continue
         vtype = field.types[0]
         sub_type = field.types[-1] if vtype == GGUFValueType.ARRAY else None

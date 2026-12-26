@@ -2,6 +2,7 @@
 #include "clip-impl.h"
 #include "mtmd.h"
 #include "mtmd-audio.h"
+#include "mtmd-encode-util.h"
 #include "mtmd-image.h"
 #include "debug/mtmd-debug.h"
 
@@ -22,6 +23,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <climits>
+#include <mutex>
 #include <vector>
 
 // represents raw image data, layout is RGBRGBRGB...
@@ -209,6 +211,7 @@ struct mtmd_context {
 
     std::unique_ptr<mtmd_audio_preprocessor> audio_preproc;
     std::unique_ptr<mtmd_image_preprocessor> image_preproc;
+    mutable std::recursive_mutex preproc_mtx;
 
     // TODO @ngxson : add timings
 
@@ -715,13 +718,18 @@ void mtmd_free(mtmd_context * ctx) {
 }
 
 bool mtmd_vision_loaded(const mtmd_context * ctx) {
-    return ctx != nullptr && ctx->ctx_v != nullptr;
+    if (!ctx) {
+        return false;
+    }
+    std::lock_guard<std::recursive_mutex> lock(ctx->preproc_mtx);
+    return ctx->ctx_v != nullptr;
 }
 
 bool mtmd_vision_unload(mtmd_context * ctx) {
     if (!ctx) {
         return false;
     }
+    std::lock_guard<std::recursive_mutex> lock(ctx->preproc_mtx);
     if (!ctx->ctx_v && !ctx->ctx_a) {
         return false;
     }
@@ -747,6 +755,7 @@ bool mtmd_vision_reload(mtmd_context * ctx) {
     if (!ctx) {
         return false;
     }
+    std::lock_guard<std::recursive_mutex> lock(ctx->preproc_mtx);
     if (ctx->ctx_v) {
         return true;
     }
@@ -767,6 +776,7 @@ void mtmd_set_image_max_slice_nums(mtmd_context * ctx, int n) {
     if (!ctx) {
         return;
     }
+    std::lock_guard<std::recursive_mutex> lock(ctx->preproc_mtx);
     // Remember it even while the encoder is unloaded, so mtmd_vision_reload() re-applies it.
     // clip_context_params.image_max_slice_nums is only read by clip_init(), so without this
     // the setting would silently revert to the init-time value after an unload/reload cycle.
@@ -775,6 +785,105 @@ void mtmd_set_image_max_slice_nums(mtmd_context * ctx, int n) {
         return;
     }
     clip_set_image_max_slice_nums(ctx->ctx_v, n);
+}
+
+void mtmd_set_image_token_limits(mtmd_context * ctx, int min_tokens, int max_tokens) {
+    if (!ctx) {
+        return;
+    }
+    std::lock_guard<std::recursive_mutex> lock(ctx->preproc_mtx);
+    ctx->ms_load_params.image_min_tokens = min_tokens;
+    ctx->ms_load_params.image_max_tokens = max_tokens;
+    if (!ctx->ctx_v) {
+        return;
+    }
+    clip_set_image_token_limits(ctx->ctx_v, min_tokens, max_tokens);
+}
+
+int64_t mtmd_get_image_max_pixels(const mtmd_context * ctx) {
+    if (!ctx) {
+        return 0;
+    }
+    std::lock_guard<std::recursive_mutex> lock(ctx->preproc_mtx);
+    if (!ctx->ctx_v) {
+        return 0;
+    }
+    const auto * hp = clip_get_hparams(ctx->ctx_v);
+    if (!hp) {
+        return 0;
+    }
+
+    // Dispatch explicitly by vision projector family so multi-tile / AnyRes /
+    // OCR models (e.g. LFM2, InternVL, Llama 4, pinpoints LLaVA-UHD, Idefics3,
+    // Step3VL, DeepSeek-OCR) are never under-sampled by an overview-only
+    // image_max_pixels or single-tile image_size^2 fallback.
+    switch (clip_get_projector_type(ctx->ctx_v)) {
+        // Dynamic single-image token-budget encoders (mtmd_image_preprocessor_dyn_size)
+        case PROJECTOR_TYPE_QWEN2VL:
+        case PROJECTOR_TYPE_QWEN25VL:
+        case PROJECTOR_TYPE_QWEN3VL:
+        case PROJECTOR_TYPE_MIMOVL:
+        case PROJECTOR_TYPE_PIXTRAL:
+        case PROJECTOR_TYPE_PHI4:
+        case PROJECTOR_TYPE_KIMIVL:
+        case PROJECTOR_TYPE_KIMIK25:
+        case PROJECTOR_TYPE_DOTS_OCR:
+        case PROJECTOR_TYPE_GLM4V:
+        case PROJECTOR_TYPE_PADDLEOCR:
+        case PROJECTOR_TYPE_GEMMA4V:
+        case PROJECTOR_TYPE_HUNYUANVL:
+        case PROJECTOR_TYPE_YOUTUVL:
+            return hp->image_max_pixels > 0 ? static_cast<int64_t>(hp->image_max_pixels) : 0;
+
+        // Longest-edge single-image encoder (mtmd_image_preprocessor_longest_edge)
+        case PROJECTOR_TYPE_LIGHTONOCR:
+            return hp->image_longest_edge > 0
+                ? static_cast<int64_t>(hp->image_longest_edge) * static_cast<int64_t>(hp->image_longest_edge)
+                : 0;
+
+        // Fixed single-tile encoders (mtmd_image_preprocessor_fixed_size)
+        case PROJECTOR_TYPE_GEMMA3:
+        case PROJECTOR_TYPE_GEMMA3NV:
+        case PROJECTOR_TYPE_YASA2:
+        case PROJECTOR_TYPE_NEMOTRON_V2_VL:
+            return hp->image_size > 0
+                ? static_cast<int64_t>(hp->image_size) * static_cast<int64_t>(hp->image_size)
+                : 0;
+
+        // Fixed single-tile ONLY when no AnyRes pinpoint candidates are present
+        case PROJECTOR_TYPE_MLP:
+        case PROJECTOR_TYPE_MLP_NORM:
+        case PROJECTOR_TYPE_LDP:
+        case PROJECTOR_TYPE_LDPV2:
+        case PROJECTOR_TYPE_COGVLM:
+        case PROJECTOR_TYPE_JANUS_PRO:
+        case PROJECTOR_TYPE_GLM_EDGE:
+            if (!hp->image_res_candidates.empty() || hp->image_size <= 0) {
+                return 0;
+            }
+            return static_cast<int64_t>(hp->image_size) * static_cast<int64_t>(hp->image_size);
+
+        // MiniCPM-V tiled encoders: total budget = max_slice_nums * image_size^2
+        case PROJECTOR_TYPE_MINICPMV:
+        case PROJECTOR_TYPE_MINICPMV4_6:
+        case PROJECTOR_TYPE_MINICPMV4_7:
+            if (hp->image_size <= 0) {
+                return 0;
+            }
+            {
+                const int64_t tile_pixels =
+                    static_cast<int64_t>(hp->image_size) * static_cast<int64_t>(hp->image_size);
+                const int slices = hp->custom_image_max_slice_nums > 0
+                    ? hp->custom_image_max_slice_nums
+                    : (hp->max_slice_nums > 0 ? hp->max_slice_nums : 9);
+                return tile_pixels * static_cast<int64_t>(slices);
+            }
+
+        // Multi-tile / complex cropping encoders (LFM2, InternVL, Llama 4,
+        // Idefics3, Step3VL, DeepSeek-OCR, unknown): keep full-res decode.
+        default:
+            return 0;
+    }
 }
 
 struct mtmd_tokenizer {
@@ -813,6 +922,10 @@ struct mtmd_tokenizer {
 
     int32_t tokenize(mtmd_input_chunks * output) {
         cur.entries.clear();
+        std::unique_lock<std::recursive_mutex> media_lock;
+        if (!bitmaps.empty()) {
+            media_lock = std::unique_lock<std::recursive_mutex>(ctx->preproc_mtx);
+        }
         std::vector<std::string> parts = split_text(input_text, ctx->media_marker);
         size_t i_bm = 0; // index of the current bitmap
         for (auto & part : parts) {
@@ -901,11 +1014,12 @@ struct mtmd_tokenizer {
     }
 
     int32_t add_media(const mtmd_bitmap * bitmap) {
+        std::lock_guard<std::recursive_mutex> lock(ctx->preproc_mtx);
         if (!bitmap->is_audio) {
             // handle image
 
-            if (!ctx->ctx_v) {
-                LOG_ERR("%s: error: model does not support vision input\n", __func__);
+            if (!ctx->ctx_v || ctx->image_preproc == nullptr) {
+                LOG_ERR("%s: error: model does not support vision input or vision encoder is unloaded\n", __func__);
                 return 2;
             }
 
@@ -916,7 +1030,6 @@ struct mtmd_tokenizer {
             // sanity check
             GGML_ASSERT(bitmap->nx > 0 && bitmap->ny > 0);
             GGML_ASSERT(bitmap->data.size() == (size_t)bitmap->nx * bitmap->ny * 3);
-            GGML_ASSERT(ctx->image_preproc != nullptr);
 
             // convert mtmd_bitmap to clip_image_u8
             clip_image_u8_ptr img_u8(clip_image_u8_init());
@@ -1109,8 +1222,8 @@ struct mtmd_tokenizer {
         } else {
             // handle audio
 
-            if (!ctx->ctx_a) {
-                LOG_ERR("%s: error: model does not support audio input\n", __func__);
+            if (!ctx->ctx_a || ctx->audio_preproc == nullptr) {
+                LOG_ERR("%s: error: model does not support audio input or audio encoder is unloaded\n", __func__);
                 return 2;
             }
 
@@ -1124,7 +1237,6 @@ struct mtmd_tokenizer {
             }
 
             // sanity check
-            GGML_ASSERT(ctx->audio_preproc != nullptr);
             GGML_ASSERT(bitmap->data.size() > sizeof(float));
             GGML_ASSERT(bitmap->data.size() % sizeof(float) == 0);
 
@@ -1255,6 +1367,7 @@ int32_t mtmd_tokenize(mtmd_context * ctx,
 }
 
 int64_t mtmd_get_vision_encode_time_us(const mtmd_context * ctx) {
+    std::lock_guard<std::recursive_mutex> lock(ctx->preproc_mtx);
     return ctx->vision_encode_time_us;
 }
 
@@ -1263,18 +1376,30 @@ int32_t mtmd_encode_chunk(mtmd_context * ctx, const mtmd_input_chunk * chunk) {
         LOG_WRN("mtmd_encode_chunk has no effect for text chunks\n");
         return 0;
     } else if (chunk->type == MTMD_INPUT_CHUNK_TYPE_IMAGE) {
+        std::lock_guard<std::recursive_mutex> lock(ctx->preproc_mtx);
         if (!ctx->ctx_v) {
             LOG_ERR("%s: model does not support vision input\n", __func__);
             return 1;
         }
         return mtmd_encode(ctx, chunk->tokens_image.get());
     } else if (chunk->type == MTMD_INPUT_CHUNK_TYPE_AUDIO) {
+        std::lock_guard<std::recursive_mutex> lock(ctx->preproc_mtx);
         if (!ctx->ctx_a) {
             LOG_ERR("%s: model does not support audio input\n", __func__);
             return 1;
         }
         int n_mmproj_embd = ctx->n_embd_text;
-        ctx->image_embd_v.resize(chunk->tokens_audio->n_tokens * n_mmproj_embd);
+        if (n_mmproj_embd <= 0) {
+            LOG_ERR("%s: invalid audio embedding dimension %d\n", __func__, n_mmproj_embd);
+            return 1;
+        }
+        const size_t n_audio_tokens = static_cast<size_t>(chunk->tokens_audio->n_tokens);
+        const size_t embd = static_cast<size_t>(n_mmproj_embd);
+        if (n_audio_tokens > std::numeric_limits<size_t>::max() / embd) {
+            LOG_ERR("%s: audio embedding buffer size overflow\n", __func__);
+            return 1;
+        }
+        ctx->image_embd_v.resize(n_audio_tokens * embd);
         bool ok = clip_image_batch_encode(
             ctx->ctx_a,
             ctx->n_threads,
@@ -1288,6 +1413,11 @@ int32_t mtmd_encode_chunk(mtmd_context * ctx, const mtmd_input_chunk * chunk) {
 }
 
 int32_t mtmd_encode(mtmd_context * ctx, const mtmd_image_tokens * image_tokens) {
+    if (!ctx || !image_tokens) {
+        LOG_ERR("%s: null context or image_tokens\n", __func__);
+        return 1;
+    }
+    std::lock_guard<std::recursive_mutex> lock(ctx->preproc_mtx);
     clip_ctx * ctx_clip = ctx->ctx_v;
     if (!ctx_clip) {
         LOG_ERR("%s: this API does not support non-vision input, please use mtmd_encode_chunk instead\n", __func__);
@@ -1299,46 +1429,72 @@ int32_t mtmd_encode(mtmd_context * ctx, const mtmd_image_tokens * image_tokens) 
         int64_t start = ggml_time_us();
         ~encode_timer() { elapsed += ggml_time_us() - start; }
     } timer{ctx->vision_encode_time_us};
-    int n_mmproj_embd = clip_n_mmproj_embd(ctx_clip);
-    ctx->image_embd_v.resize(image_tokens->n_tokens() * n_mmproj_embd);
-    bool ok = false;
 
-    if (clip_is_llava(ctx_clip)
+    const int n_mmproj_embd = clip_n_mmproj_embd(ctx_clip);
+    if (n_mmproj_embd <= 0) {
+        LOG_ERR("%s: invalid mmproj embedding dimension %d\n", __func__, n_mmproj_embd);
+        return 1;
+    }
+    const size_t total_tokens = static_cast<size_t>(image_tokens->n_tokens());
+    const size_t embd = static_cast<size_t>(n_mmproj_embd);
+    if (total_tokens == 0u || total_tokens > std::numeric_limits<size_t>::max() / embd) {
+        LOG_ERR("%s: invalid vision token count %zu for embd %zu\n", __func__, total_tokens, embd);
+        return 1;
+    }
+    const size_t total_floats = total_tokens * embd;
+    ctx->image_embd_v.resize(total_floats);
+
+    const auto & entries = image_tokens->batch_f32.entries;
+    if (entries.empty()) {
+        LOG_ERR("%s: image_tokens contains zero batch entries\n", __func__);
+        return 1;
+    }
+
+    bool ok = false;
+    const bool sequential_mode =
+        clip_is_llava(ctx_clip)
         || proj_type == PROJECTOR_TYPE_MINICPMV
         || proj_type == PROJECTOR_TYPE_GLM_EDGE
-        || proj_type == PROJECTOR_TYPE_INTERNVL) {
-        // TODO @ngxson : llava does not support batched encoding ; this should be fixed inside clip_image_batch_encode()
-        const auto & entries = image_tokens->batch_f32.entries;
-        for (size_t i = 0; i < entries.size(); i++) {
-            int n_tokens_per_image = clip_n_output_tokens(ctx_clip, entries[i].get());
-            ok = clip_image_encode(
-                ctx_clip,
-                ctx->n_threads,
-                entries[i].get(),
-                ctx->image_embd_v.data() + i*n_mmproj_embd*n_tokens_per_image);
+        || proj_type == PROJECTOR_TYPE_INTERNVL
+        || entries.size() > 1u;
+
+    if (sequential_mode) {
+        // Sequential per-slice encoding with cumulative offset tracking and
+        // bounds checking: slices can have different token counts (e.g.
+        // overview vs tiles), and any slice failure aborts immediately.
+        std::string err;
+        ok = mtmd_encode_slices_sequential(
+            entries.size(),
+            n_mmproj_embd,
+            ctx->image_embd_v.data(),
+            ctx->image_embd_v.size(),
+            [&](size_t i) -> int {
+                return entries[i] ? clip_n_output_tokens(ctx_clip, entries[i].get()) : 0;
+            },
+            [&](size_t i, float * dst) -> bool {
+                return entries[i] && clip_image_encode(ctx_clip, ctx->n_threads, entries[i].get(), dst);
+            },
+            &err);
+        if (!ok) {
+            LOG_ERR("%s: %s\n", __func__, err.c_str());
         }
     } else {
-        const auto & entries = image_tokens->batch_f32.entries;
-        if (entries.size() > 1) {
-            // clip_image_batch_encode() 只支持 batch = 1（见 clip.cpp 里直接 `return false`），
-            // 且各条目的尺寸可以不同（概览 vs 切片），所以多条时逐条编码再按序拼接。
-            // 诊断用：把切片合并成单 chunk 后就会走到这里。
-            ok = true;
-            for (size_t i = 0; i < entries.size(); i++) {
-                const int n_tokens_per_image = clip_n_output_tokens(ctx_clip, entries[i].get());
-                ok = ok && clip_image_encode(
-                    ctx_clip,
-                    ctx->n_threads,
-                    entries[i].get(),
-                    ctx->image_embd_v.data() + i*n_mmproj_embd*n_tokens_per_image);
-            }
-        } else {
-            ok = clip_image_batch_encode(
-                ctx_clip,
-                ctx->n_threads,
-                &image_tokens->batch_f32,
-                ctx->image_embd_v.data());
+        if (!entries[0]) {
+            LOG_ERR("%s: null batch entry 0\n", __func__);
+            return 1;
         }
+        const int n_tokens_entry = clip_n_output_tokens(ctx_clip, entries[0].get());
+        if (n_tokens_entry <= 0 ||
+            static_cast<size_t>(n_tokens_entry) > total_tokens) {
+            LOG_ERR("%s: single-entry token count %d exceeds allocated %zu\n",
+                    __func__, n_tokens_entry, total_tokens);
+            return 1;
+        }
+        ok = clip_image_batch_encode(
+            ctx_clip,
+            ctx->n_threads,
+            &image_tokens->batch_f32,
+            ctx->image_embd_v.data());
     }
 
     return ok ? 0 : 1;
@@ -1349,6 +1505,7 @@ float * mtmd_get_output_embd(mtmd_context * ctx) {
 }
 
 bool mtmd_decode_use_non_causal(const mtmd_context * ctx, const mtmd_input_chunk * chunk) {
+    std::lock_guard<std::recursive_mutex> lock(ctx->preproc_mtx);
     auto proj_type = ctx->proj_type_v();
     if (chunk && chunk->type == MTMD_INPUT_CHUNK_TYPE_AUDIO) {
         proj_type = ctx->proj_type_a();
@@ -1363,6 +1520,7 @@ bool mtmd_decode_use_non_causal(const mtmd_context * ctx, const mtmd_input_chunk
 }
 
 bool mtmd_decode_use_mrope(const mtmd_context * ctx) {
+    std::lock_guard<std::recursive_mutex> lock(ctx->preproc_mtx);
     return ctx->pos_type == MTMD_POS_TYPE_MROPE;
 }
 
@@ -1377,6 +1535,7 @@ bool mtmd_support_audio(const mtmd_context * ctx) {
 }
 
 int mtmd_get_audio_sample_rate(const mtmd_context * ctx) {
+    std::lock_guard<std::recursive_mutex> lock(ctx->preproc_mtx);
     if (!ctx->ctx_a) {
         return -1;
     }
@@ -1774,6 +1933,7 @@ static void mtmd_debug_encode_impl(mtmd_context * ctx, clip_ctx * ctx_clip, clip
 }
 
 void mtmd_debug_encode_image(mtmd_context * ctx, const std::vector<std::vector<float>> & image) {
+    std::lock_guard<std::recursive_mutex> lock(ctx->preproc_mtx);
     if (!ctx->ctx_v) {
         LOG_ERR("%s: model does not support vision input\n", __func__);
         return;
@@ -1790,6 +1950,7 @@ void mtmd_debug_encode_image(mtmd_context * ctx, const std::vector<std::vector<f
 }
 
 void mtmd_debug_encode_audio(mtmd_context * ctx, const std::vector<float> & input) {
+    std::lock_guard<std::recursive_mutex> lock(ctx->preproc_mtx);
     if (!ctx->ctx_a) {
         LOG_ERR("%s: model does not support audio input\n", __func__);
         return;
@@ -1809,7 +1970,8 @@ void mtmd_debug_encode_audio(mtmd_context * ctx, const std::vector<float> & inpu
 }
 
 void mtmd_debug_preprocess_image(mtmd_context * ctx, const std::vector<uint8_t> & rgb_values, int nx, int ny) {
-    if (!ctx->ctx_v) {
+    std::lock_guard<std::recursive_mutex> lock(ctx->preproc_mtx);
+    if (!ctx->ctx_v || ctx->image_preproc == nullptr) {
         LOG_ERR("%s: model does not support vision input\n", __func__);
         return;
     }
@@ -1818,7 +1980,6 @@ void mtmd_debug_preprocess_image(mtmd_context * ctx, const std::vector<uint8_t> 
     img_u8.ny = ny;
     img_u8.buf = rgb_values;
     clip_image_f32_batch batch_f32;
-    GGML_ASSERT(ctx->image_preproc != nullptr);
     bool ok = ctx->image_preproc->preprocess(img_u8, batch_f32);
     if (!ok) {
         LOG_ERR("%s: failed to preprocess image\n", __func__);
@@ -1832,7 +1993,8 @@ void mtmd_debug_preprocess_image(mtmd_context * ctx, const std::vector<uint8_t> 
 }
 
 void mtmd_debug_preprocess_audio(mtmd_context * ctx, const std::vector<float> & samples) {
-    if (!ctx->ctx_a) {
+    std::lock_guard<std::recursive_mutex> lock(ctx->preproc_mtx);
+    if (!ctx->ctx_a || ctx->audio_preproc == nullptr) {
         LOG_ERR("%s: model does not support audio input\n", __func__);
         return;
     }

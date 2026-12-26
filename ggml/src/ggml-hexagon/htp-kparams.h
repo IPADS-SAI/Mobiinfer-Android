@@ -218,6 +218,15 @@ bool htp_kparams_solve_get_rows_transpose(
     struct htp_get_rows_kernel_params * kparams
 );
 
+bool htp_kparams_solve_get_rows_head_split_f16(
+    const struct ggml_hexagon_session * sess,
+    const struct ggml_tensor * src0,
+    const struct ggml_tensor * src1,
+    const struct ggml_tensor * src_tail,
+    const struct ggml_tensor * dst,
+    struct htp_get_rows_kernel_params * kparams
+);
+
 // Refresh dynamic DDTree tree_parent[] fields inside cached HTP opnodes
 // (HTP_OP_GATED_DELTA_NET / HTP_OP_SSM_CONV) from their live ggml_tensor op_params
 // on a split graph_cache hit. Returns false if any tree_parent metadata is malformed.
