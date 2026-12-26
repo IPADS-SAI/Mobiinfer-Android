@@ -58,6 +58,7 @@ inline constexpr int64_t kWan3dTile384ComputeBufBytes   = 1152LL * kMiB;
 // untiled 2.80 GiB flux2-vae while blocking multi-chunk VMEM overflows.
 inline constexpr int64_t kVmemBatchSafetyHeadroomBytes  = 256LL * kMiB;
 inline constexpr int64_t kMinValidVmemOverrideBytes     = 512LL * kMiB;
+inline constexpr int64_t kMinMbufFieldBytes             = 16LL * kMiB;
 
 inline constexpr int     kTileSizeMedium            = 576;
 inline constexpr int     kTileSizeCompact           = 384;
@@ -266,14 +267,49 @@ inline int64_t parse_size_token_bytes(const std::string & token) {
     return static_cast<int64_t>(scaled);
 }
 
-// Extract the first field (opt_mbuf_dyn) from GGML_HEXAGON_MBUF="dyn,static,total".
-inline int64_t parse_mbuf_dyn_bytes(const std::string & mbuf_spec) {
-    if (mbuf_spec.empty()) {
-        return 0;
+// Extract a field from GGML_HEXAGON_MBUF="dyn,static,total" using the same
+// 16 MiB minimum accepted by ggml-hexagon's parse_mbuf_size().
+inline int64_t parse_mbuf_field_bytes(const std::string & mbuf_spec, size_t field_index) {
+    size_t begin = 0;
+    for (size_t index = 0; index <= field_index; ++index) {
+        if (begin > mbuf_spec.size()) {
+            return 0;
+        }
+        const size_t comma = mbuf_spec.find(',', begin);
+        const size_t end = (comma == std::string::npos) ? mbuf_spec.size() : comma;
+        if (index == field_index) {
+            const int64_t parsed = parse_size_token_bytes(mbuf_spec.substr(begin, end - begin));
+            return parsed >= kMinMbufFieldBytes ? parsed : 0;
+        }
+        if (comma == std::string::npos) {
+            return 0;
+        }
+        begin = comma + 1;
     }
-    const size_t comma = mbuf_spec.find(',');
-    const std::string first = (comma == std::string::npos) ? mbuf_spec : mbuf_spec.substr(0, comma);
-    return parse_size_token_bytes(first);
+    return 0;
+}
+
+inline int64_t parse_mbuf_dyn_bytes(const std::string & mbuf_spec) {
+    return parse_mbuf_field_bytes(mbuf_spec, 0);
+}
+
+inline int64_t parse_mbuf_total_bytes(const std::string & mbuf_spec) {
+    return parse_mbuf_field_bytes(mbuf_spec, 2);
+}
+
+inline int64_t clamp_mbuf_dyn_bytes(
+        int64_t requested_dyn_bytes,
+        int64_t fallback_dyn_bytes,
+        int64_t total_bytes,
+        int64_t vmem_bytes) {
+    int64_t effective = requested_dyn_bytes > 0 ? requested_dyn_bytes : fallback_dyn_bytes;
+    if (total_bytes > 0) {
+        effective = std::min(effective, total_bytes);
+    }
+    if (vmem_bytes > 0) {
+        effective = std::min(effective, vmem_bytes);
+    }
+    return effective;
 }
 
 struct ImagegenHexagonEnvPolicy {
@@ -355,9 +391,10 @@ inline ImagegenHexagonEnvPolicy resolve_imagegen_hexagon_env(
         out.mbuf_dyn_bytes = default_arch_mbuf_dyn_bytes(hexagon_arch);
     }
 
-    if (out.vmem_bytes > 0 && out.mbuf_dyn_bytes > out.vmem_bytes) {
-        out.mbuf_dyn_bytes = out.vmem_bytes;
-    }
+    const int64_t requested_dyn = out.mbuf_overridden ? parse_mbuf_dyn_bytes(out.mbuf) : 0;
+    const int64_t requested_total = out.mbuf_overridden ? parse_mbuf_total_bytes(out.mbuf) : 0;
+    out.mbuf_dyn_bytes = clamp_mbuf_dyn_bytes(
+        requested_dyn, out.mbuf_dyn_bytes, requested_total, out.vmem_bytes);
 
     if (!prop_oppoll_override.empty()) {
         out.oppoll = prop_oppoll_override;

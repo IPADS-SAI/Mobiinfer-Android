@@ -36,9 +36,11 @@ using GraphComputeFn = enum ggml_status (*)(ggml_backend_t, struct ggml_cgraph *
 struct FaultInjector {
     GraphComputeFn orig_graph_compute = nullptr;
     int64_t fail_above_w              = 0;
+    int64_t fail_above_area           = 0;
     ggml_status fail_status           = GGML_STATUS_ALLOC_FAILED;
     int calls                         = 0;
     std::vector<int64_t> seen_latent_w;
+    std::vector<int64_t> seen_latent_h;
 };
 
 FaultInjector g_inj;
@@ -46,15 +48,21 @@ FaultInjector g_inj;
 enum ggml_status hooked_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
     g_inj.calls++;
     int64_t latent_w = -1;
+    int64_t latent_h = -1;
     for (int i = 0; i < ggml_graph_n_nodes(cgraph); ++i) {
         ggml_tensor * n = ggml_graph_node(cgraph, i);
         if (n != nullptr && n->src[0] != nullptr && n->src[0]->ne[0] > 0) {
             latent_w = n->src[0]->ne[0];
+            latent_h = n->src[0]->ne[1];
             break;
         }
     }
     g_inj.seen_latent_w.push_back(latent_w);
-    if (g_inj.fail_status != GGML_STATUS_SUCCESS && latent_w > g_inj.fail_above_w) {
+    g_inj.seen_latent_h.push_back(latent_h);
+    const bool over_limit = g_inj.fail_above_area > 0
+                                ? latent_w > 0 && latent_h > 0 && latent_w * latent_h > g_inj.fail_above_area
+                                : latent_w > g_inj.fail_above_w;
+    if (g_inj.fail_status != GGML_STATUS_SUCCESS && over_limit) {
         return g_inj.fail_status;
     }
     return g_inj.orig_graph_compute(backend, cgraph);
@@ -111,20 +119,31 @@ sd::Tensor<float> make_constant_latent(int64_t lw, int64_t lh, float val) {
     return t;
 }
 
-sd_tiling_params_t make_tiling(bool enabled, int tile_px, float overlap) {
+sd_tiling_params_t make_tiling_shape(bool enabled, int tile_w_px, int tile_h_px, float overlap) {
     sd_tiling_params_t tp{};
     tp.enabled        = enabled;
-    tp.tile_size_w    = tile_px;
-    tp.tile_size_h    = tile_px;
+    tp.tile_size_w    = tile_w_px;
+    tp.tile_size_h    = tile_h_px;
     tp.target_overlap = overlap;
     return tp;
+}
+
+sd_tiling_params_t make_tiling(bool enabled, int tile_px, float overlap) {
+    return make_tiling_shape(enabled, tile_px, tile_px, overlap);
 }
 
 void reset_injector(int64_t fail_above_w, ggml_status fail_status) {
     g_inj.fail_above_w = fail_above_w;
     g_inj.fail_status  = fail_status;
+    g_inj.fail_above_area = 0;
     g_inj.calls        = 0;
     g_inj.seen_latent_w.clear();
+    g_inj.seen_latent_h.clear();
+}
+
+void reset_injector_area(int64_t fail_above_area, ggml_status fail_status) {
+    reset_injector(/*fail_above_w=*/0, fail_status);
+    g_inj.fail_above_area = fail_above_area;
 }
 
 }  // namespace
@@ -183,6 +202,22 @@ int main() {
             CHECK(g_inj.seen_latent_w[i] <= 32);
         }
         CHECK(std::fabs(out.data()[0] - 0.42f) < 1e-4f);
+    }
+
+    // Case 2b: A rectangular 128x384px diagnostic tile (16x48 latent) must
+    // retry with 128x256px (16x32 latent). A square 256x256 fallback would
+    // increase the failed tile area and must never be selected.
+    {
+        reset_injector_area(/*fail_above_area=*/600, GGML_STATUS_ALLOC_FAILED);
+        auto z   = make_constant_latent(128, 128, 0.37f);
+        auto out = vae.decode(/*n_threads=*/2, z, make_tiling_shape(true, 128, 384, 0.25f));
+        CHECK(!out.empty());
+        CHECK(g_inj.seen_latent_w.front() == 16 && g_inj.seen_latent_h.front() == 48);
+        CHECK(g_inj.seen_latent_w.size() > 1);
+        CHECK(g_inj.seen_latent_w[1] == 16 && g_inj.seen_latent_h[1] == 32);
+        CHECK(g_inj.seen_latent_w[1] * g_inj.seen_latent_h[1] <
+              g_inj.seen_latent_w.front() * g_inj.seen_latent_h.front());
+        CHECK(std::fabs(out.data()[0] - 0.37f) < 1e-4f);
     }
 
     // Case 3: Already <= 256px (32x32 latent) hitting GGML_STATUS_ALLOC_FAILED ->

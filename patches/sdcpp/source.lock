@@ -5,7 +5,7 @@
   "base_tree": "602498e78d1b02dc6cbaf634ed1fe3e4acf9b819",
   "compat_patch_count": 5,
   "compat_tree": "55d525b7ef347ac7d739548d36bcb9c8cf25e659",
-  "source_tree": "bc0fcaa3b2af773dcf2ab7f4f2dca4fd3d1ff793",
+  "source_tree": "9557efd22c899fecf23831b49c328f9f77f0b9e1",
   "series_file": "series",
   "series_sha256": "5e586e4db29a91dd32253659d72b036477f26bb80dc3d5f2474672f2c765c662",
   "patches": [
@@ -79,7 +79,7 @@
     },
     {
       "name": "102-hexagon-vmem-graceful-fail-and-vae-kind.patch",
-      "sha256": "40e4179a6a53a10d66a149749ce92baa2d4a18df63a069bf07665b5f4f563882"
+      "sha256": "189c8a3a70f2ff7f4e514d1438c98761708f042fda03ba58ef7e2d8f823154ed"
     },
     {
       "name": "103-hexagon-submit-recovery.patch",

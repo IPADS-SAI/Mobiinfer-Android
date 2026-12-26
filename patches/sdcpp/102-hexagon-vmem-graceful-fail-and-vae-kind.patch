@@ -582,22 +582,33 @@ index 3439b02..9a38f1e 100644
              if (!silent) {
                  LOG_VERBOSE("VAE decode tile size: %dx%d pixels (%dx%d latent)",
                              tile_size_w * scale_factor, tile_size_h * scale_factor, tile_size_w, tile_size_h);
-@@ -403,6 +463,64 @@ public:
+@@ -403,6 +463,77 @@ public:
                                                    tiling_params);
          }
  
 +        // Single-shot recovery on allocation / backend VMEM overflow: preserve
 +        // already-denoised latents in RAM by retrying once with conservative
-+        // 256px / 0.25 spatial tiling (only when it strictly shrinks the tile).
++        // 256px / 0.25 spatial tiling. For a rectangular diagnostic tile,
++        // shrink each axis to at most 256px before checking area, so 128x384
++        // becomes 128x256 instead of growing to 256x256.
 +        if (output.empty() &&
 +            last_compute_status() == GGML_STATUS_ALLOC_FAILED &&
 +            input.dim() >= 2) {
 +            const int scale_factor = get_scale_factor();
 +            if (scale_factor > 0) {
++                int fallback_tile_w_px = 256;
++                int fallback_tile_h_px = 256;
++                if (tiling_params.enabled && attempted_tile_w > 0 && attempted_tile_h > 0) {
++                    const int64_t attempted_w_px = static_cast<int64_t>(attempted_tile_w) * scale_factor;
++                    const int64_t attempted_h_px = static_cast<int64_t>(attempted_tile_h) * scale_factor;
++                    fallback_tile_w_px = static_cast<int>(std::min<int64_t>(256, attempted_w_px));
++                    fallback_tile_h_px = static_cast<int>(std::min<int64_t>(256, attempted_h_px));
++                }
++
 +                sd_tiling_params_t fallback_tiling = tiling_params;
 +                fallback_tiling.enabled            = true;
-+                fallback_tiling.tile_size_w        = 256;
-+                fallback_tiling.tile_size_h        = 256;
++                fallback_tiling.tile_size_w        = fallback_tile_w_px;
++                fallback_tiling.tile_size_h        = fallback_tile_h_px;
 +                fallback_tiling.rel_size_w         = 0.0f;
 +                fallback_tiling.rel_size_h         = 0.0f;
 +                fallback_tiling.target_overlap     = 0.25f;
@@ -607,9 +618,11 @@ index 3439b02..9a38f1e 100644
 +                int fb_tile_w    = 0;
 +                int fb_tile_h    = 0;
 +                if (get_tile_sizes(fb_tile_w, fb_tile_h, fb_overlap, fallback_tiling, input.shape()[0], input.shape()[1])) {
-+                    const int64_t prev_w = tiling_params.enabled ? attempted_tile_w : input.shape()[0];
-+                    const int64_t prev_h = tiling_params.enabled ? attempted_tile_h : input.shape()[1];
-+                    if (fb_tile_w < prev_w || fb_tile_h < prev_h) {
++                    const int64_t prev_area = tiling_params.enabled
++                                                 ? static_cast<int64_t>(attempted_tile_w) * attempted_tile_h
++                                                 : input.shape()[0] * input.shape()[1];
++                    const int64_t fallback_area = static_cast<int64_t>(fb_tile_w) * fb_tile_h;
++                    if (fallback_area > 0 && fallback_area < prev_area) {
 +                        const int64_t W = input.shape()[0] * scale_factor;
 +                        const int64_t H = input.shape()[1] * scale_factor;
 +                        LOG_WARN("%s decode hit GGML_STATUS_ALLOC_FAILED (%s); retrying once with "

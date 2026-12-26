@@ -249,6 +249,17 @@ void test_malformed_inputs_fallback() {
         check_eq_str("clamp2.source", r.source, "env:SD_HEXAGON_MBUF+fallback");
         check_eq_size("clamp2.warnings", r.warnings.size(), 1);
     }
+    {
+        // Diagnostic v81 override must match JNI policy accounting: 3072M dyn
+        // with a 512M total cap resolves to 512M before the vmem ceiling.
+        const auto r = ggml_hexagon_resolve_memory_policy(81, "3072M,512M,512M", nullptr);
+        check_eq_size("clamp3.dyn", r.mbuf_dyn, mib(512));
+        check_eq_size("clamp3.static", r.mbuf_static, mib(512));
+        check_eq_size("clamp3.total", r.mbuf_total, mib(512));
+        check_eq_size("clamp3.reported", r.reported_total, mib(512));
+        check_eq_str("clamp3.source", r.source, "param_override+fallback");
+        check_eq_size("clamp3.warnings", r.warnings.size(), 1);
+    }
 }
 
 void test_sd_config_full_isolation_and_validation() {

@@ -272,9 +272,11 @@ static void test_size_token_parsing() {
     // MBUF dyn extraction with unitless (MiB), fractional, explicit bytes, & two-letter units
     CHECK(parse_mbuf_dyn_bytes("1536,1536,5120") == 1536LL * kMiB);
     CHECK(parse_mbuf_dyn_bytes("512M,1024M,4G") == 512LL * kMiB);
-    CHECK(parse_mbuf_dyn_bytes("1024B,1536,5120") == 1024LL);
+    CHECK(parse_mbuf_dyn_bytes("1024B,1536,5120") == 0);
     CHECK(parse_mbuf_dyn_bytes("1.5GB,1536MB,5GB") == 1536LL * kMiB);
     CHECK(parse_mbuf_dyn_bytes("512MB,1024MB,4GB") == 512LL * kMiB);
+    CHECK(parse_mbuf_total_bytes("3072M,512M,512M") == 512LL * kMiB);
+    CHECK(parse_mbuf_total_bytes("3072M,512M") == 0);
 }
 
 static void test_mbuf_and_oppoll_policy() {
@@ -348,6 +350,13 @@ static void test_mbuf_and_oppoll_policy() {
         auto d = resolve_vae_tiling_policy(1024, 1024, 7LL * kGiB, p.mbuf_dyn_bytes, "", "", 0, 0.0f);
         CHECK(d.enabled);
         CHECK(d.tile_size == 576);
+    }
+    // The backend clamps dyn to the explicit total field before applying vmem.
+    // Keep JNI policy accounting identical for the diagnostic v81 override.
+    {
+        auto p = resolve_imagegen_hexagon_env(16LL * kGiB, "v81", "3072M,512M,512M", "");
+        CHECK(p.vmem_bytes == 3200LL * kMiB);
+        CHECK(p.mbuf_dyn_bytes == 512LL * kMiB);
     }
 }
 
