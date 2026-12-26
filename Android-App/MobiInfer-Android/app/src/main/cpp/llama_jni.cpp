@@ -906,7 +906,7 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
         // Reserve HTP1 in the registry. The MoE loader selects it for the Qwen4 bundle.
         const int registered_sessions = g_qwen4_v75_dual_htp_registered ? 2 : g_htp_sessions;
         const std::string htp_devices = std::to_string(std::max(1, registered_sessions));
-        setenv("GGML_HEXAGON_DEVICES", htp_devices.c_str(), 1);
+        mobiinfer::android_set_or_unset_env("GGML_HEXAGON_DEVICES", true, htp_devices.c_str());
         LOGi("HTP sessions: %d (arch=v%d, ro.soc.model=%s)", registered_sessions, detected_arch, soc_model.c_str());
         // On heterogeneous big.LITTLE Android SoCs (e.g. SM8250, SM8850, SM8850P),
         // libomp can abort in __kmp_aux_affinity_initialize on the first CPU graph
@@ -965,7 +965,9 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
         const char * kAppFilesDir = app_files_dir.c_str();
         mobiinfer::android_bridge_props_to_env(mobiinfer::kJniInitDirectPropBridges);
         if (g_qwen4_v75_dual_htp_registered) {
+            // ci-allow-env: the first cross-session copy reads this process default after JNI init.
             setenv("GGML_HEXAGON_SYNC_VIRTUAL_COPY", "2", 0);
+            // ci-allow-env: the first event record reads this process default after JNI init.
             setenv("GGML_HEXAGON_VIRTUAL_EVENT_SEQ", "1", 0);
         }
         const auto q4_target_sync = android_bridge_prop_to_env("debug.mobiinfer.q4_target_sync_scope", "LLAMA_Q4_TARGET_SYNC_SCOPE");
