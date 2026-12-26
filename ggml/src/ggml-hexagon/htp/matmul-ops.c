@@ -3354,6 +3354,14 @@ static int hvx_mm_init_tiled_vec_dot(struct htp_mm_context * mmctx, enum htp_dat
             mmctx->vec_dot_32x4   = enable_32x4 ? tiled_vec_dot_q8_0_32x4 : NULL;
             mmctx->use_32x4_for_3 = false;
             return 0;
+        case HTP_TYPE_Q5_0:
+            mmctx->type           = "q5_0_tiled-f32";
+            mmctx->vec_dot_32x1   = tiled_vec_dot_q5_0_32x1;
+            mmctx->vec_dot_32x2   = tiled_vec_dot_q5_0_32x2;
+            mmctx->vec_dot_32x4   = enable_32x4 ? tiled_vec_dot_q5_0_32x4 : NULL;
+            mmctx->use_32x4_for_3 = enable_32x4;
+            return 0;
+        case HTP_TYPE_Q5_1:
         case HTP_TYPE_Q5_K:
             mmctx->type           = "q5_k_tiled-f32";
             mmctx->vec_dot_32x1   = tiled_vec_dot_q5_k_32x1;
@@ -3788,6 +3796,9 @@ static int hvx_mm_matmul(struct htp_ops_context * octx) {
         case HTP_MM_KERNEL_HVX_QUANT_BLOCK:
         case HTP_MM_KERNEL_HVX_QUANT_ROW:
         default: {
+            if (src0->type != HTP_TYPE_F16 && act->type != HTP_TYPE_F32) {
+                return HTP_STATUS_NO_SUPPORT;
+            }
             if (hvx_mm_init_tiled_vec_dot(mmctx, src0->type) != 0) {
                 return HTP_STATUS_NO_SUPPORT;
             }
@@ -4598,6 +4609,8 @@ static inline tiled_dequant_task_fn_t hmx_get_dequant_worker_fn(int weight_type,
         case HTP_TYPE_Q4_K:   return dequantize_tiled_weight_to_fp16_task_q4_1;
         case HTP_TYPE_MXFP4:  return dequantize_tiled_weight_to_fp16_task_mxfp4;
         case HTP_TYPE_Q8_0:   return dequantize_tiled_weight_to_fp16_task_q8_0;
+        case HTP_TYPE_Q5_0:   return dequantize_tiled_weight_to_fp16_task_q5_0;
+        case HTP_TYPE_Q5_1:
         case HTP_TYPE_Q5_K:   return dequantize_tiled_weight_to_fp16_task_q5_k;
         case HTP_TYPE_Q6_K:   return dequantize_tiled_weight_to_fp16_task_q6_k;
         case HTP_TYPE_Q3_K:    return dequantize_tiled_weight_to_fp16_task_q3_k;

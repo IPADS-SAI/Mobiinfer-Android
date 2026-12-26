@@ -317,7 +317,8 @@ next_nc:
 // weight types whose tiles carry a per-block offset (x = d * q + m): the activations need block sums (q8_1)
 // (Q2_K: per-16 k sums, q8_1_s16)
 static inline bool htp_mm_weight_has_offset(int weight_type) {
-    return weight_type == HTP_TYPE_Q4_1 || weight_type == HTP_TYPE_Q4_K || weight_type == HTP_TYPE_Q5_K ||
+    return weight_type == HTP_TYPE_Q4_1 || weight_type == HTP_TYPE_Q4_K ||
+           weight_type == HTP_TYPE_Q5_1 || weight_type == HTP_TYPE_Q5_K ||
            weight_type == HTP_TYPE_Q2_K || weight_type == HTP_TYPE_Q2_0;
 }
 
@@ -342,6 +343,7 @@ static inline bool htp_mm_weight_uses_compact_q8(int weight_type) {
            weight_type == HTP_TYPE_IQ5_NL_G16 ||
            weight_type == HTP_TYPE_IQ4_NL ||
            weight_type == HTP_TYPE_Q4_1 || weight_type == HTP_TYPE_Q4_K ||
+           weight_type == HTP_TYPE_Q5_0 || weight_type == HTP_TYPE_Q5_1 ||
            weight_type == HTP_TYPE_Q5_K || weight_type == HTP_TYPE_Q6_K ||
            weight_type == HTP_TYPE_Q8_0 || weight_type == HTP_TYPE_IQ3_XXS;
 }
