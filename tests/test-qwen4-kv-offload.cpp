@@ -2144,12 +2144,26 @@ static void test_zero_fdatasync_and_block_dedup() {
             check(streamer.get_stats().pwrite_syscalls == expected_full_pwrites,
                   "partial decode appends stay dirty in RAM with 0 additional pwrites");
 
-            // (c) Partial-block invalidation (simulating speculative decode rollback of [67..69))
-            //     must preserve live dirty tokens [64..67) with 0 extra pwrites!
-            streamer.invalidate_tokens(0, 67, 2);
+            // (c) Coarse bounding-box invalidation (simulating seq_rm_cells / seq_keep bounding box
+            //     [rm_min_cell, rm_max_cell] enclosing interleaved live cells on a dirty tail block!)
+            //     must NOT drop dirty tb unflushed or zero enclosed live cells, with 0 extra pwrites!
+            streamer.invalidate_tokens(0, 65, 3); // partial bounding box enclosing live cell 66
+            streamer.invalidate_tokens_all_layers(64, blk_toks); // full-block coarse bounding box enclosing live [64..69)
             check(streamer.get_stats().pwrite_syscalls == expected_full_pwrites,
-                  "partial-block invalidate_tokens preserves dirty prefix with 0 extra pwrites");
-            do_write(0, 67, 2, 77); // rewrite [67..69) with new epoch
+                  "coarse bounding-box invalidate_tokens* preserves dirty tail block with 0 extra pwrites");
+            {
+                auto gv_bbox = streamer.gather_qsa_blocks(0, nullptr, 0, 4, 64, 5, 0);
+                bool ok_bbox = (gv_bbox.n_tokens == 5);
+                for (uint32_t i = 0; ok_bbox && i < 5; ++i) {
+                    if (!verify_row(gv_bbox.k_data + (size_t) i * k_row,
+                                    gv_bbox.v_data + (size_t) i * v_row,
+                                    k_row, v_row, 0, 64u + i, expected_epoch[64u + i])) {
+                        ok_bbox = false;
+                    }
+                }
+                check(ok_bbox, "interleaved live cells inside coarse [rm_min, rm_max] bounding box survive dirty invalidate_tokens* bit-exact");
+            }
+            do_write(0, 67, 2, 77); // overwrite dead cells [67..69) with new epoch (live [64..67) preserved!)
 
             // (d) B2 QSA gather reads dirty tail block [64..69) straight from RAM (0 preads, bit-exact)
             streamer.reset_stats();
@@ -2178,7 +2192,8 @@ static void test_zero_fdatasync_and_block_dedup() {
             }
             check(ok_dirty_b1, "B1 dense acquire_layer reads unflushed dirty tail block bit-exact");
 
-            // (f) Explicit flush_dirty_tail_blocks() persists dirty tail block in 1 pwrite
+            // (f) Explicit flush_dirty_tail_blocks() persists dirty tail block in 1 pwrite,
+            //     and subsequent disk reload (after clean invalidate_tokens drops RAM tb) stays bit-exact!
             streamer.reset_stats();
             streamer.flush_dirty_tail_blocks();
             check(streamer.get_stats().pwrite_syscalls == 1,
@@ -2186,6 +2201,19 @@ static void test_zero_fdatasync_and_block_dedup() {
             streamer.flush_dirty_tail_blocks();
             check(streamer.get_stats().pwrite_syscalls == 1,
                   "second flush_dirty_tail_blocks() is a 0-pwrite no-op");
+            // Now tb is clean -> invalidate_tokens drops RAM tb, forcing true disk readback of flushed block!
+            streamer.invalidate_tokens(0, 64, blk_toks);
+            streamer.invalidate_slots();
+            auto dv_flushed = streamer.acquire_layer(0, 69);
+            bool ok_flushed_disk = (dv_flushed.n_tokens == 69);
+            for (uint32_t t = 0; ok_flushed_disk && t < 69; ++t) {
+                if (!verify_row(dv_flushed.k_data + (size_t) t * k_row,
+                                dv_flushed.v_data + (size_t) t * v_row,
+                                k_row, v_row, 0, t, expected_epoch[t])) {
+                    ok_flushed_disk = false;
+                }
+            }
+            check(ok_flushed_disk, "disk readback after flush_dirty_tail_blocks() is 100% bit-exact");
 
             // (g) Unaligned 13-token prefix + 1024-token prefill coalescing (zero boundary double-write!)
             streamer.reset_backing_storage();

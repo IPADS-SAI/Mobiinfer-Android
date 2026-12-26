@@ -1803,15 +1803,12 @@ static void test_qsa_lru_sizing_restore_and_dirty_wb_e2e(const std::string & tmp
         setenv("LLAMA_KV_STREAMING", "1", 1);
         setenv("LLAMA_QWEN4_KV_QSA_CACHE_MB", "4", 1);
 
-        llama_context_ptr ctx_ref(llama_init_from_model(model.get(), cparams));
         llama_context_ptr ctx_pin(llama_init_from_model(model.get(), cparams));
         unsetenv("LLAMA_KV_STREAMING");
         unsetenv("LLAMA_KV_OFFLOAD_DIR");
         unsetenv("LLAMA_QWEN4_KV_QSA_CACHE_MB");
 
-        // Disable streaming on ctx_ref (was created with LLAMA_KV_STREAMING=1 above; create fresh ref cleanly)
-        ctx_ref.reset();
-        ctx_ref.reset(llama_init_from_model(model.get(), cparams));
+        llama_context_ptr ctx_ref(llama_init_from_model(model.get(), cparams));
         check(ctx_ref && ctx_pin, "Test 16B pinned & ref contexts init ok");
 
         auto * hmem_pin = dynamic_cast<llama_memory_hybrid_idx *>(ctx_pin->get_memory());

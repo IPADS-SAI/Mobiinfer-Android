@@ -516,26 +516,16 @@ struct llama_qwen4_kv_streamer::impl {
         if (tb.blk_idx == UINT64_MAX || tb.blk_idx < b_first || tb.blk_idx > b_last) {
             return;
         }
-        const uint64_t blk_tok0 = tb.blk_idx * B;
-        const uint64_t blk_tok1 = std::min<uint64_t>(blk_tok0 + B, (uint64_t) cfg_.n_ctx_max);
-        if (!tb.dirty || (pos_start <= blk_tok0 && end_pos >= blk_tok1)) {
-            // Clean block or entire block invalidated -> safe to drop immediately with 0 I/O.
+        if (!tb.dirty) {
+            // Clean cached tail block is already backed on disk -> safe to drop from RAM cache.
             tb.blk_idx = UINT64_MAX;
-            tb.dirty   = false;
-        } else if (tb.buf.data() != nullptr && tb.buf.cap >= cache_block_bytes_) {
-            // Partial overlap with a dirty tail block (e.g. speculative decode seq_rm rollback):
-            // preserve live prefix tokens in RAM without forcing an extra flush/RMW, and zero
-            // only the invalidated token slice inside tb.buf.
-            const uint64_t seg_lo = std::max<uint64_t>(pos_start, blk_tok0) - blk_tok0;
-            const uint64_t seg_hi = std::min<uint64_t>(end_pos,   blk_tok1) - blk_tok0;
-            if (seg_hi > seg_lo) {
-                const size_t cnt = (size_t) (seg_hi - seg_lo);
-                std::memset(tb.buf.data() + (size_t) (seg_lo * cfg_.k_row_bytes),
-                            0, cnt * cfg_.k_row_bytes);
-                std::memset(tb.buf.data() + block_k_bytes_ + (size_t) (seg_lo * cfg_.v_row_bytes),
-                            0, cnt * cfg_.v_row_bytes);
-            }
         }
+        // When tb.dirty == true, tb.buf is the sole authoritative copy of unflushed tokens in this
+        // block. Callers like seq_rm_cells / seq_keep pass a coarse [rm_min_cell, rm_max_cell]
+        // bounding box that may enclose live cells of another sequence or non-monotonic hole-reused
+        // cells of the same sequence, so we must NOT drop dirty tb unflushed or memset slices to 0
+        // (dead cells are masked by attention and overwritten on reuse; reset_backing_storage()
+        // still clears tb unconditionally).
     }
 
     void invalidate_tokens(uint32_t fa_idx, uint32_t pos_start, uint32_t n_tokens) {
@@ -1871,6 +1861,7 @@ struct llama_qwen4_kv_streamer::impl {
             if (tb.dirty && tb.blk_idx != UINT64_MAX && tb.blk_idx != blk) {
                 flush_tail_block_locked(fa_idx, tb);
             }
+            tb.blk_idx = UINT64_MAX;
             tb.buf.ensure_capacity(block_stride_bytes_);
             const bool need_rmw = (blk < tb.high_water_blk) && (sub > 0 || cnt < B);
             if (need_rmw) {
