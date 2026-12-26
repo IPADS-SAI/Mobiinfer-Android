@@ -9,7 +9,7 @@
 //      while keeping Tier-3 MoE expert slots untouched.
 //   5. Qwen3.5 dense (LLM_ARCH_QWEN35) Q8_0 + Paged KV + native Tier-2 IDLE_EVICT round-trip.
 //   6. Qwen3.5 dense (LLM_ARCH_QWEN35) speculative prefill K_eff=1 + strict_snapshots + deferred
-//      conv-state copies + early build_qkvz z ordering + linear verify rollback parity (depths 1..5).
+//      conv-state copies + early build_qkvz z ordering + linear verify rollback parity (depths 1..6).
 
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
@@ -31,6 +31,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <random>
 #include <string>
 #include <unistd.h>
@@ -182,10 +183,14 @@ static std::vector<float> decode_and_get_logits(
 
 static float max_abs_diff(const std::vector<float> & a, const std::vector<float> & b) {
     if (a.size() != b.size() || a.empty()) {
-        return 1e9f;
+        return std::numeric_limits<float>::infinity();
     }
     float mx = 0.0f;
     for (size_t i = 0; i < a.size(); ++i) {
+        // std::max(mx, NaN) would silently keep the previous finite maximum.
+        if (!std::isfinite(a[i]) || !std::isfinite(b[i])) {
+            return std::numeric_limits<float>::infinity();
+        }
         mx = std::max(mx, std::fabs(a[i] - b[i]));
     }
     return mx;
@@ -795,7 +800,8 @@ static void test_qwen35_dense_spec_prefill_conv_and_rollback() {
         (void) decode_and_get_logits(ctx_spec.get(), model.get(), prompt, 0);
         trace.reset();
         const auto spec_ver = decode_and_get_logits(ctx_spec.get(), model.get(), verify_toks, 24);
-        CHECK(!spec_ver.empty(), "verify batch T=6 decode succeeded (keep=%d)", keep);
+        CHECK(!spec_ver.empty() && std::all_of(spec_ver.begin(), spec_ver.end(), [](float x) { return std::isfinite(x); }),
+              "verify batch T=6 produced finite logits (keep=%d)", keep);
         if (keep == 1) {
             CHECK(trace.gdn_k_params.size() == 3u, "verify T=6 ran 3 GDN ops");
             for (size_t i = 0; i < trace.gdn_k_params.size(); ++i) {
@@ -817,6 +823,55 @@ static void test_qwen35_dense_spec_prefill_conv_and_rollback() {
         const float d = max_abs_diff(ref_after, spec_after);
         CHECK(d < 1e-5f, "verify rollback keep=%d logits parity max_diff=%g", keep, d);
     }
+
+    // 5D. Exercise both sides of K=7 and the 16-token conv-tail staging threshold
+    // in one sequence. Start the first single-slot prefill from rollback plane 6.
+    auto * mem_spec = llama_get_memory(ctx_spec.get());
+    llama_memory_clear(llama_get_memory(ctx_ref.get()), true);
+    llama_memory_clear(mem_spec, true);
+    llama_pos pos = 0;
+    for (int t : { 7, 8, 15, 16 }) {
+        const std::vector<llama_token> tokens(prompt.begin(), prompt.begin() + t);
+        trace.reset();
+        const auto got = decode_and_get_logits(ctx_spec.get(), model.get(), tokens, pos);
+        const int slots = t == 7 ? 7 : 1;
+        CHECK(trace.gdn_k_params == std::vector<int32_t>(3, slots),
+              "T=%d expected three GDN layers with K_eff=%d", t, slots);
+        CHECK(trace.idx_l0_conv_cpys.size() == (size_t) slots,
+              "T=%d expected %d conv copies, got %zu", t, slots, trace.idx_l0_conv_cpys.size());
+        if (t == 7 || t == 16) {
+            CHECK(trace.idx_l0_conv_silu >= 0 && std::all_of(trace.idx_l0_conv_cpys.begin(),
+                      trace.idx_l0_conv_cpys.end(), [&](int i) { return i > trace.idx_l0_conv_silu; }),
+                  "T=%d conv copies must follow SiLU", t);
+        }
+
+        // Split the reference at T=16 to compare the staged tail with two short conv updates.
+        const int split = t == 16 ? 8 : 0;
+        if (split) {
+            const std::vector<llama_token> first(tokens.begin(), tokens.begin() + split);
+            CHECK(!decode_and_get_logits(ctx_ref.get(), model.get(), first, pos).empty(),
+                  "T=%d reference first chunk failed", t);
+        }
+        const std::vector<llama_token> last(tokens.begin() + split, tokens.end());
+        const auto ref = decode_and_get_logits(ctx_ref.get(), model.get(), last, pos + split);
+        const float d = max_abs_diff(ref, got);
+        CHECK(d < 1e-5f, "T=%d boundary logits parity max_diff=%g", t, d);
+        if (t == 7) {
+            CHECK(llama_memory_seq_rm(mem_spec, 0, 1, -1), "T=K must allow rollback by all 6 draft tokens");
+            llama_memory_clear(llama_get_memory(ctx_ref.get()), true);
+            CHECK(!decode_and_get_logits(ctx_ref.get(), model.get(), { tokens.front() }, 0).empty(),
+                  "reference replay of retained token failed");
+            pos = 1;
+        } else {
+            pos += t;
+            CHECK(!llama_memory_seq_rm(mem_spec, 0, pos - 1, -1),
+                  "T=%d must refuse rollback into stale snapshots", t);
+        }
+        CHECK(llama_memory_seq_pos_max(mem_spec, 0) == pos - 1, "T=%d unexpected tail after rollback request", t);
+    }
+    const auto ref_next = decode_and_get_logits(ctx_ref.get(), model.get(), { follow_tok }, pos);
+    const auto got_next = decode_and_get_logits(ctx_spec.get(), model.get(), { follow_tok }, pos);
+    CHECK(max_abs_diff(ref_next, got_next) < 1e-5f, "decode after T=16 must preserve the staged conv tail");
 
     unsetenv("LLAMA_Q4_GDN_FP16_SNAP");
 }
