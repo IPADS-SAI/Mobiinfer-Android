@@ -990,7 +990,7 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
         using mobiinfer::android_bridge_prop_to_env;
         using mobiinfer::android_set_or_unset_env;
         const std::string app_files_dir = mobiinfer::pressure_controller().get_files_dir();
-        const char * kAppFilesDir = app_files_dir.c_str();
+        const char * kAppFilesDir = app_files_dir.empty() ? nullptr : app_files_dir.c_str();
         mobiinfer::android_bridge_props_to_env(mobiinfer::kJniInitDirectPropBridges);
         const auto q4_target_sync = android_bridge_prop_to_env("debug.mobiinfer.q4_target_sync_scope", "LLAMA_Q4_TARGET_SYNC_SCOPE");
         const bool q4_target_sync_on =
@@ -1009,7 +1009,9 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
         if (!q4_dsp_profile_prop.empty()) {
             android_set_or_unset_env("GGML_HEXAGON_PROFILE", true, q4_dsp_profile_prop.c_str());
         }
-        const std::string q4_ops_path = app_files_dir + "/q4-ops.tsv";
+        const std::string q4_ops_path = app_files_dir.empty()
+            ? std::string()
+            : app_files_dir + "/q4-ops.tsv";
         android_set_or_unset_env("LLAMA_Q4_DSP_PROFILE_PATH", q4_dsp_profile_prop == "1",
                                  q4_ops_path.c_str());
         const std::string q4_probe       = android_bridge_prop_to_env("debug.mobiinfer.q4_probe",       "LLAMA_Q4_PROBE");
@@ -3920,14 +3922,26 @@ Java_com_mobiinfer_demo_LlamaEngine_nativeSetCacheDir(
                 auto & ctrl = mobiinfer::pressure_controller();
                 const std::string cache_path = dir.str();
                 ctrl.set_cache_dir(cache_path);
-                const std::filesystem::path parent = std::filesystem::path(cache_path).parent_path();
-                if (!parent.empty()) {
-                    ctrl.set_files_dir_if_unset((parent / "files").string());
-                }
                 LOGi("kv-offload: app cache dir registered: %s", dir.c_str());
             }
         },
         [](const char * msg) { LOGe("nativeSetCacheDir threw: %s", msg); });
+}
+
+extern "C"
+JNIEXPORT void JNICALL
+Java_com_mobiinfer_demo_LlamaEngineKt_nativeSetFilesDir(
+        JNIEnv * env, jclass /*unused*/, jstring files_dir) {
+    jni_guard::jni_catch_all_void(
+        [&]() {
+            if (!files_dir) return;
+            ScopedJniUtfChars dir(env, files_dir);
+            if (dir && dir.c_str()[0] != '\0') {
+                mobiinfer::pressure_controller().set_files_dir(dir.str());
+                LOGi("app files dir registered from Context.filesDir: %s", dir.c_str());
+            }
+        },
+        [](const char * msg) { LOGe("nativeSetFilesDir threw: %s", msg); });
 }
 
 extern "C"
@@ -3944,12 +3958,6 @@ Java_com_mobiinfer_demo_LlamaEngine_nativeConfigureKvSnapshots(
                 ScopedJniUtfChars dir(env, jsnapshot_dir);
                 if (dir && dir.c_str()[0] != '\0') {
                     dir_str = dir.str();
-                }
-            }
-            if (!dir_str.empty()) {
-                const std::filesystem::path parent = std::filesystem::path(dir_str).parent_path();
-                if (!parent.empty()) {
-                    mobiinfer::pressure_controller().set_files_dir(parent.string());
                 }
             }
             const uint64_t clamped_max_bytes = (max_bytes > 0)

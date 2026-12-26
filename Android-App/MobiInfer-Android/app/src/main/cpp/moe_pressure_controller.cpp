@@ -81,17 +81,9 @@ void PressureControllerState::set_files_dir(const std::string & dir) {
     files_dir_ = dir;
 }
 
-void PressureControllerState::set_files_dir_if_unset(const std::string & dir) {
-    if (dir.empty()) return;
-    std::lock_guard<std::mutex> lock(dirs_mtx_);
-    if (files_dir_.empty()) {
-        files_dir_ = dir;
-    }
-}
-
 std::string PressureControllerState::get_files_dir() const {
     std::lock_guard<std::mutex> lock(dirs_mtx_);
-    return !files_dir_.empty() ? files_dir_ : std::string(kDefaultFallbackAppFilesDir);
+    return files_dir_;
 }
 
 std::string PressureControllerState::resolve_sysprompt_kvsnap_dir() const {

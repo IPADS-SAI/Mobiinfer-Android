@@ -6,6 +6,10 @@ plugins {
     alias(libs.plugins.android.application)
 }
 
+private val MOBI_NDK_VERSION = "27.0.12077973"
+private val MOBI_CMAKE_VERSION = "4.1.2"
+private val MOBI_HEXAGON_TOOLS_RELATIVE = "tools/HEXAGON_Tools"
+
 // Cap native CMake/Ninja concurrency according to host RAM so 14-16 GiB
 // workstations do not OOM when clang++/ld.lld run in parallel.
 // Override with -PnativeBuildJobs=N or CMAKE_BUILD_PARALLEL_LEVEL=N.
@@ -70,6 +74,16 @@ val hexagonSdkRoot = System.getenv("HEXAGON_SDK_ROOT")?.trim()?.takeIf { it.isNo
     }
 }
 
+// Resolve once for app CMake, both DSP builds and their cache keys.
+private val hexagonToolsRoot: String? = hexagonSdkRoot?.let { sdk ->
+    System.getenv("HEXAGON_TOOLS_ROOT")?.trim()?.takeIf { it.isNotEmpty() }
+        ?: File(sdk, MOBI_HEXAGON_TOOLS_RELATIVE)
+            .listFiles { dir -> dir.isDirectory }
+            ?.maxByOrNull { it.name }
+            ?.absolutePath
+        ?: error("Set HEXAGON_TOOLS_ROOT to the Hexagon tools directory")
+}
+
 // Resolve short Git commit SHA for crash-report provenance headers (strictly
 // hex or "unknown"; safe when building outside a git checkout).
 val buildGitCommit: String = run {
@@ -107,7 +121,7 @@ android {
             minorApiLevel = 1
         }
     }
-    ndkVersion = "27.0.12077973"
+    ndkVersion = MOBI_NDK_VERSION
 
     defaultConfig {
         // `namespace` stays as the Kotlin package (it only names the generated R
@@ -184,8 +198,7 @@ android {
                     arguments += "-DGGML_HEXAGON=OFF"
                     logger.lifecycle("HEXAGON_SDK_ROOT unset, building without Hexagon and image generation")
                 } else {
-                    val hexagonTools = System.getenv("HEXAGON_TOOLS_ROOT")
-                        ?: "$hexagonSdkRoot/tools/HEXAGON_Tools/19.0.07"
+                    val hexagonTools = checkNotNull(hexagonToolsRoot)
                     arguments += "-DGGML_HEXAGON=ON"
                     arguments += "-DPREBUILT_LIB_DIR=toolv19_v79"
                     arguments += "-DHEXAGON_SDK_ROOT=$hexagonSdkRoot"
@@ -236,7 +249,7 @@ android {
                         ?: file("../local.properties").takeIf { it.exists() }?.readLines()
                             ?.firstOrNull { it.startsWith("sdk.dir=") }?.substringAfter("=")
                     val vkLib = androidSdkRoot?.let { root ->
-                        File("$root/ndk/27.0.12077973/toolchains/llvm/prebuilt")
+                        File("$root/ndk/$MOBI_NDK_VERSION/toolchains/llvm/prebuilt")
                             .listFiles { f -> f.isDirectory }
                             ?.map { hostDir ->
                                 File(hostDir, "sysroot/usr/lib/aarch64-linux-android/24/libvulkan.so")
@@ -319,7 +332,7 @@ android {
     externalNativeBuild {
         cmake {
             path = file("src/main/cpp/CMakeLists.txt")
-            version = "4.1.2"
+            version = MOBI_CMAKE_VERSION
         }
     }
     buildFeatures {
@@ -428,8 +441,8 @@ tasks.register("buildGgmlCpu_v86") {
     outputs.file(destSo)
 
     doLast {
-        val cmake = "$sdkRoot/cmake/4.1.2/bin/cmake"
-        val toolchain = "$sdkRoot/ndk/27.0.12077973/build/cmake/android.toolchain.cmake"
+        val cmake = "$sdkRoot/cmake/$MOBI_CMAKE_VERSION/bin/cmake"
+        val toolchain = "$sdkRoot/ndk/$MOBI_NDK_VERSION/build/cmake/android.toolchain.cmake"
         val bd = File(project.layout.buildDirectory.asFile.get(), "v86-cmake/arm64-v8a")
         bd.mkdirs()
 
@@ -518,12 +531,7 @@ tasks.register("buildHtpSkels") {
     description = "Build libggml-htp-v*.so DSP skels and stage them in jniLibs"
 
     val hexagonSdk = hexagonSdkRoot ?: return@register
-    val hexagonTools = System.getenv("HEXAGON_TOOLS_ROOT")
-        ?: File(hexagonSdk, "tools/HEXAGON_Tools")
-            .listFiles { file -> file.isDirectory }
-            ?.maxByOrNull { it.name }
-            ?.absolutePath
-        ?: error("Set HEXAGON_TOOLS_ROOT to the Hexagon tools directory")
+    val hexagonTools = checkNotNull(hexagonToolsRoot)
 
     val htpSrc = file("../../../ggml/src/ggml-hexagon/htp").canonicalFile
     val destDir = file("src/main/jniLibs/arm64-v8a")
@@ -538,7 +546,7 @@ tasks.register("buildHtpSkels") {
     outputs.files(outputsList)
 
     doLast {
-        val cmake = "$sdkRoot/cmake/4.1.2/bin/cmake"
+        val cmake = "$sdkRoot/cmake/$MOBI_CMAKE_VERSION/bin/cmake"
         destDir.mkdirs()
         // Only this task's own family is pruned. libggml-htp-img-v*.so belongs
         // to buildImageGen (vendored ggml, different op set) and must survive a
@@ -637,13 +645,13 @@ val imageGenBuildKey: String = run {
     feed("abi", "arm64-v8a")
     feed("platform", "android-29")
     feed("flexiblePageSizes", "true")
-    feed("ndk", "27.0.12077973")
-    feed("cmake", "4.1.2")
+    feed("ndk", MOBI_NDK_VERSION)
+    feed("cmake", MOBI_CMAKE_VERSION)
     feed("cpuArmArch", imageGenCpuArmArch)
     feed("llamafile", "ON")
     feed("skels", imageGenSkels.joinToString(","))
-    feed("hexagonSdk", System.getenv("HEXAGON_SDK_ROOT")?.let { runCatching { File(it).canonicalPath }.getOrNull() ?: it } ?: "UNSET")
-    feed("hexagonTools", System.getenv("HEXAGON_TOOLS_ROOT")?.let { runCatching { File(it).canonicalPath }.getOrNull() ?: it } ?: "DEFAULT")
+    feed("hexagonSdk", hexagonSdkRoot?.let { runCatching { File(it).canonicalPath }.getOrNull() ?: it } ?: "UNSET")
+    feed("hexagonTools", hexagonToolsRoot?.let { runCatching { File(it).canonicalPath }.getOrNull() ?: it } ?: "UNSET")
     feedFile("source.lock", imageGenLockFile)
     if (imageGenPatchesDir.isDirectory) {
         imageGenPatchesDir.listFiles { f -> f.isFile && (f.name == "series" || f.name.endsWith(".patch")) }
@@ -811,7 +819,7 @@ val buildImageGen = tasks.register("buildImageGen") {
     val imageGenTargets = listOf("imagegen") + imageGenSkels.map { "htp-$it" }
     inputs.property("imageGenBuildKey", imageGenBuildKey)
     inputs.property("imageGenTargets", imageGenTargets)
-    inputs.property("ndkToolchain", "$sdkRoot/ndk/27.0.12077973")
+    inputs.property("ndkToolchain", "$sdkRoot/ndk/$MOBI_NDK_VERSION")
     inputs.property("flexiblePageSizes", true)
     if (imageGenSrcDir.isDirectory) inputs.dir(imageGenSrcDir)
     if (imageGenJniFile.isFile) inputs.file(imageGenJniFile)
@@ -849,11 +857,10 @@ val buildImageGen = tasks.register("buildImageGen") {
 
                 val hexagonSdk = hexagonSdkRoot
                     ?: error("Set HEXAGON_SDK_ROOT to the Hexagon SDK installation directory")
-                val hexagonTools = System.getenv("HEXAGON_TOOLS_ROOT")
-                    ?: "$hexagonSdk/tools/HEXAGON_Tools/21.0.04"
+                val hexagonTools = checkNotNull(hexagonToolsRoot)
 
-                val cmake = "$sdkRoot/cmake/4.1.2/bin/cmake"
-                val toolchain = "$sdkRoot/ndk/27.0.12077973/build/cmake/android.toolchain.cmake"
+                val cmake = "$sdkRoot/cmake/$MOBI_CMAKE_VERSION/bin/cmake"
+                val toolchain = "$sdkRoot/ndk/$MOBI_NDK_VERSION/build/cmake/android.toolchain.cmake"
                 val bd = File(project.layout.buildDirectory.asFile.get(), "imagegen-cmake/$imageGenBuildKey/arm64-v8a")
                 check(bd.mkdirs() || bd.isDirectory) {
                     "buildImageGen: failed to create build dir ${bd.absolutePath}"
@@ -1060,7 +1067,7 @@ val verifyReleaseImageGenBundle = tasks.register("verifyReleaseImageGenBundle") 
 // Both GGML CPU backends need OpenMP even when image generation is skipped.
 val stageOpenMP = tasks.register("stageOpenMP") {
     group = "native"
-    val prebuilt = file("$sdkRoot/ndk/${android.ndkVersion}/toolchains/llvm/prebuilt")
+    val prebuilt = file("$sdkRoot/ndk/$MOBI_NDK_VERSION/toolchains/llvm/prebuilt")
     val runtime = fileTree(prebuilt) { include("*/lib/clang/*/lib/linux/aarch64/libomp.so") }
     val destSo = file("src/main/jniLibs/arm64-v8a/libomp.so")
     inputs.files(runtime)

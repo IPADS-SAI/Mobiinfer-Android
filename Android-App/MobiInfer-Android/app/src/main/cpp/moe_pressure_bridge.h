@@ -19,7 +19,6 @@
 namespace mobiinfer {
 
 inline constexpr int32_t kPressureBgIdleKvOffloadSentinel = -1;
-inline constexpr const char * kDefaultFallbackAppFilesDir = "/data/user/0/com.mobiinfer.demo/files";
 
 // Single source of truth for populating MoeWindowStats from a live llama_context
 // and llama_pressure_stats snapshot (shared by llama_jni.cpp and moe_runtime.cpp).
@@ -183,12 +182,13 @@ public:
     }
 
     // App storage directories shared with MoeRuntime and KV offload / snapshot stores.
+    // files_dir_ is injected by Context.filesDir. An unset value is intentional
+    // and keeps diagnostics fail-closed instead of guessing an Android package path.
     void set_cache_dir(const std::string & dir);
     std::string get_cache_dir() const;
     void apply_kv_offload_dir(llama_context * ctx) const;
 
     void set_files_dir(const std::string & dir);
-    void set_files_dir_if_unset(const std::string & dir);
     std::string get_files_dir() const;
 
     // Resolves the system-prompt `.kvsnap` directory (LLAMA_KVSNAP_DIR env or `<cache_dir>/kvsnap`).
