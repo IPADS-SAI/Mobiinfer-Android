@@ -994,6 +994,40 @@ static void test_local_api_status_auth_and_mobi_progress() {
     }
 }
 
+static void test_greedy_spec_io_policy() {
+    using namespace mobiinfer;
+    constexpr const char * key = "LLAMA_SPEC_IO_ADAPTIVE";
+    ScopedEnvGuard outer;
+    outer.unset(key);
+    outer.unset("LLAMA_SPEC_IO_ADAPTIVE_MIN");
+    const auto greedy = parse_runtime_sampling_override({{"temperature", 0.0}});
+    {
+        ScopedEnvGuard runtime;
+        apply_greedy_spec_io_default(runtime, greedy);
+        CHECK(env_equals(key, "0"), "explicit greedy avoids timing-dependent draft depth");
+    }
+    CHECK(env_equals(key, nullptr), "greedy policy does not leak into the next session");
+    {
+        ScopedEnvGuard runtime;
+        apply_greedy_spec_io_default(runtime, {});
+        CHECK(env_equals(key, nullptr), "live chat retains adaptive default");
+        apply_greedy_spec_io_default(runtime, parse_runtime_sampling_override({{"temp", 0.6}}));
+        CHECK(env_equals(key, nullptr), "non-greedy runtime retains adaptive default");
+        runtime.set("LLAMA_SPEC_IO_ADAPTIVE_MIN", "2");
+        apply_greedy_spec_io_default(runtime, greedy);
+        CHECK(env_equals(key, nullptr), "configured adaptive floor keeps the adaptive default");
+        runtime.set("LLAMA_SPEC_IO_ADAPTIVE_MIN", "");
+        apply_greedy_spec_io_default(runtime, greedy);
+        CHECK(env_equals(key, "0"), "empty floor does not select an adaptive policy");
+    }
+    for (const char * value : {"0", "1"}) {
+        ScopedEnvGuard runtime;
+        runtime.set(key, value);
+        apply_greedy_spec_io_default(runtime, greedy);
+        CHECK(env_equals(key, value), "honor explicit adaptive policy");
+    }
+}
+
 static void test_sampling_temperature_policy_and_runtime_override() {
     // 1. UI sanitization: NaN / +/-Inf -> 0.6, clamping [0.0, 1.5], 0.1 grid snapping, -0.0 -> +0.0.
     CHECK(std::fabs(mobiinfer::sanitize_ui_sampling_temperature(0.6f) - 0.6f) < 1e-6f, "default 0.6 preserved");
@@ -1720,6 +1754,7 @@ int main() {
     test_single_point_android_env_helpers_and_isolation();
     test_local_api_status_auth_and_mobi_progress();
     test_local_api_telemetry_ring_timings_and_reset();
+    test_greedy_spec_io_policy();
     test_sampling_temperature_policy_and_runtime_override();
     test_pf_probation_default_gating();
     test_android_cache_ram_mib_policy();
