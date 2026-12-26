@@ -103,11 +103,14 @@ class llama_io_read_host : public llama_io_read_i {
 public:
     llama_io_read_host(const uint8_t * p, size_t len) : ptr(p), buf_size(len) {}
 
-    ~llama_io_read_host() {
-        // flush the reads
+    // The caller flushes on success or before a backing buffer resize.
+    // A failed restore can release tensors while unwinding. Discard its
+    // remaining queued reads instead of writing to them in the destructor.
+    void flush() override {
         for (const auto & rinfo : rinfos) {
             ggml_backend_tensor_set(rinfo.tensor, rinfo.ptr, rinfo.offset, rinfo.size);
         }
+        rinfos.clear();
     }
 
     void read(void * dst, size_t size) override {
@@ -125,7 +128,7 @@ public:
             throw std::runtime_error("unexpectedly reached end of buffer");
         }
 
-        // save for later during destruction
+        // Defer the copy until flush().
         rinfos.push_back({tensor, ptr, size, offset});
 
         ptr += size;
@@ -674,7 +677,9 @@ size_t llama_context::state_get_data(uint8_t * dst, size_t size) {
 size_t llama_context::state_set_data(const uint8_t * src, size_t size) {
     llama_io_read_host io(src, size);
     try {
-        return state_read_data(io);
+        const size_t n = state_read_data(io);
+        io.flush();
+        return n;
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: error loading state: %s\n", __func__, err.what());
         return 0;
@@ -747,7 +752,9 @@ size_t llama_context::state_seq_set_data(llama_seq_id seq_id, const uint8_t * sr
         llama_seq_id seq_id_read;
         io->read(&seq_id_read, sizeof(seq_id_read));
 
-        return state_seq_read_data(*io, seq_id, flags);
+        const size_t n = state_seq_read_data(*io, seq_id, flags);
+        io->flush();
+        return n;
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: error loading state: %s\n", __func__, err.what());
         return 0;

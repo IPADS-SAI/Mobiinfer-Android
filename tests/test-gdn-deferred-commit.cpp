@@ -18,7 +18,10 @@
 #include "../ggml/src/ggml-backend-impl.h"
 #include "../src/llama-arch.h"
 #include "../src/llama-context.h"
+#include "../src/llama-io.h"
 #include "../src/llama-kv-cache.h"
+#include "../src/llama-kv-cache-iswa.h"
+#include "../src/llama-memory-hybrid-iswa.h"
 #include "../src/llama-memory-hybrid-idx.h"
 #include "../src/llama-memory-recurrent.h"
 #include "../src/llama-model-saver.h"
@@ -378,6 +381,97 @@ void test_ple_and_sampling_outputs() {
     }
 }
 
+void test_interrupted_hybrid_read() {
+    // In an ordinary hybrid partial checkpoint the recurrent state comes
+    // first. An iSWA hybrid also restores the sliding window on a partial read.
+    struct byte_counter : llama_io_write_i {
+        size_t bytes = 0;
+        void write(const void *, size_t n) override { bytes += n; }
+        void write_tensor(ggml_tensor *, size_t, size_t n) override { bytes += n; }
+        size_t n_bytes() override { return bytes; }
+    };
+    for (bool swa : { false, true }) {
+        gguf_context_ptr gguf(gguf_init_empty());
+        llama_model_saver ms(LLM_ARCH_LFM2, gguf.get());
+        ms.add_kv(LLM_KV_GENERAL_ARCHITECTURE, llm_arch_name(LLM_ARCH_LFM2));
+        populate_tiny_vocab(gguf.get(), ms);
+        ms.add_kv(LLM_KV_CONTEXT_LENGTH, 1024u);
+        ms.add_kv(LLM_KV_EMBEDDING_LENGTH, 128u);
+        ms.add_kv(LLM_KV_BLOCK_COUNT, 2u);
+        ms.add_kv(LLM_KV_FEED_FORWARD_LENGTH, 256u);
+        ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT, 4u);
+        ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV, std::vector<uint32_t>{0, 2});
+        ms.add_kv(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, 1e-5f);
+        ms.add_kv(LLM_KV_SHORTCONV_L_CACHE, 3u);
+        if (swa) {
+            ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW, 768u);
+        }
+        auto mp = llama_model_default_params();
+        mp.progress_callback = silent_progress;
+        mp.n_gpu_layers = 0;
+        size_t seed = 521;
+        llama_model_ptr model(llama_model_init_from_user(gguf.get(), set_tensor_data_det, &seed, mp));
+        REQUIRE(model != nullptr, "synthetic LFM2 model");
+
+        auto params = llama_context_default_params();
+        params.n_ctx = 1024;
+        params.n_batch = 768;
+        params.n_ubatch = 128;
+        params.n_threads = params.n_threads_batch = 2;
+        params.n_seq_max = 2;
+        params.kv_unified = true;
+        params.kv_paged_explicit = params.kv_paged = true;
+        params.kv_page_size = 256;
+        params.kv_paged_init_pages = 1;
+        llama_context_ptr ctx(llama_init_from_model(model.get(), params));
+        REQUIRE(ctx != nullptr, "synthetic LFM2 context");
+        auto * mem = llama_get_memory(ctx.get());
+        auto * plain = dynamic_cast<llama_memory_hybrid *>(mem);
+        auto * window = dynamic_cast<llama_memory_hybrid_iswa *>(mem);
+        REQUIRE(swa ? window != nullptr : plain != nullptr, "hybrid memory type");
+        auto * recurrent = swa ? window->get_mem_recr() : plain->get_mem_recr();
+        auto * attention = swa ? window->get_mem_attn()->get_swa() : plain->get_mem_attn();
+        auto save = [&](llama_seq_id id, llama_state_seq_flags flags) {
+            std::vector<uint8_t> data(llama_state_seq_get_size_ext(ctx.get(), id, flags));
+            REQUIRE(!data.empty(), "save size");
+            REQUIRE(llama_state_seq_get_data_ext(ctx.get(), data.data(), data.size(), id, flags) == data.size(), "save state");
+            return data;
+        };
+        for (bool partial : { false, true }) {
+            const auto flags = partial ? LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY : LLAMA_STATE_SEQ_FLAGS_NONE;
+            llama_memory_clear(mem, true);
+            decode_and_get_logits(ctx.get(), std::vector<llama_token>(600, 9), 0);
+            auto replacement = save(0, flags);
+            byte_counter counter;
+            recurrent->state_write(counter, 0, flags);
+            REQUIRE(replacement.size() > counter.bytes && counter.bytes > 0, "recurrent state present");
+
+            llama_memory_clear(mem, true);
+            decode_and_get_logits(ctx.get(), { 1, 3, 5, 7 }, 0);
+            llama_memory_seq_cp(mem, 0, 1, -1, -1);
+            const auto peer = save(1, 0);
+            const auto old = save(0, 0);
+
+            // Simulate an interrupted read just before the recurrent count.
+            const auto n = llama_state_seq_set_data_ext(ctx.get(), replacement.data(),
+                    replacement.size() - counter.bytes, 0, flags);
+            CHECK(n == 0, "interrupted restore fails");
+            if (partial && !swa) {
+                CHECK(save(0, 0) == old, "early partial failure preserves unchanged sequence");
+            } else {
+                CHECK(attention->seq_pos_max(0) == -1, "drop partially restored attention");
+                CHECK(recurrent->seq_pos_max(0) == -1, "drop stale recurrent state");
+            }
+            CHECK(save(1, 0) == peer, "preserve other sequence");
+            REQUIRE(llama_state_seq_set_data_ext(ctx.get(), replacement.data(), replacement.size(), 0, flags)
+                    == replacement.size(), "a complete retry succeeds");
+            CHECK(save(0, flags) == replacement, "retry restores the requested components");
+            CHECK(save(1, 0) == peer, "retry preserves the peer");
+        }
+    }
+}
+
+
 void test_runtime_boundaries() {
     auto model = make_synthetic_qwen4_model(/*n_layer=*/ 8, /*n_ctx_train=*/ 512, /*seed=*/ 20261216, /*with_ple=*/ true);
     auto ctx = make_ctx(model.get(), /*paged_kv=*/ true);
@@ -686,6 +780,7 @@ void test_deferred_commit_exact_parity() {
 int main() {
     ggml_backend_load_all();
     test_ple_and_sampling_outputs();
+    test_interrupted_hybrid_read();
     test_runtime_boundaries();
     test_deferred_commit_exact_parity();
     std::printf("test-gdn-deferred-commit: %d passed, %d failed\n", g_pass, g_fail);
