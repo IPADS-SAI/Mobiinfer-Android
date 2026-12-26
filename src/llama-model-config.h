@@ -14,6 +14,7 @@
 //   4. Concise deterministic [model-cfg] summary (empty when all fields are at
 //      their defaults, so default runs emit zero extra log noise).
 
+#include "ggml-backend.h"
 #include "llama-context-config.h"
 
 #include <cstdint>
@@ -36,8 +37,9 @@ struct llama_model_config {
     int32_t dflash_swa_sink         = -1;    // LLAMA_DFLASH_SWA_SINK (-1 = unset/invalid; >=0 = override SWA sink)
 
     // ── Qwen4 / Hyper-Connections / PLE / QSA ────────────────────────────────
-    bool q4_hc_fused        = true;  // LLAMA_Q4_HC_FUSED (false iff exact "0")
-    int  q4_hc_group_norm   = 2;     // LLAMA_Q4_HC_GROUP_NORM (explicit "1"->1, "2"->2, other->0; unset->q4_hc_fused?2:0)
+    bool q4_hc_fused          = true;  // LLAMA_Q4_HC_FUSED (false iff exact "0")
+    bool q4_hc_fused_explicit = false; // true when LLAMA_Q4_HC_FUSED is explicitly set
+    int  q4_hc_group_norm     = 2;     // LLAMA_Q4_HC_GROUP_NORM (explicit "1"->1, "2"->2, other->0; unset->q4_hc_fused?2:0)
     int  qwen4_ple_hoist    = 1;     // LLAMA_QWEN4_PLE_HOIST (0=off, 1=auto <=256 rows, 2=always)
     bool qwen4_ple_prefetch = true;  // LLAMA_QWEN4_PLE_PREFETCH (false iff starts with '0')
     bool qsa_block_topk     = true;  // LLAMA_QSA_BLOCK_TOPK (false iff starts with '0')
@@ -66,6 +68,26 @@ struct llama_model_config {
 
     bool should_hoist_ple(int64_t ple_rows_total) const {
         return (qwen4_ple_hoist == 2) || (qwen4_ple_hoist == 1 && ple_rows_total <= 256);
+    }
+
+    // GGML_OP_DSV4_HC_PRE / GGML_OP_DSV4_HC_POST are implemented only on CPU and Hexagon HTP.
+    // Note: ggml-hexagon reports GGML_BACKEND_DEVICE_TYPE_GPU with device name "HTP*".
+    static bool device_supports_q4_hc_fused(enum ggml_backend_dev_type dev_type, const char * dev_name) {
+        if (dev_type == GGML_BACKEND_DEVICE_TYPE_CPU) {
+            return true;
+        }
+        return (dev_type == GGML_BACKEND_DEVICE_TYPE_GPU || dev_type == GGML_BACKEND_DEVICE_TYPE_ACCEL) &&
+               dev_name != nullptr && std::strncmp(dev_name, "HTP", 3) == 0;
+    }
+
+    bool should_use_q4_hc_fused(enum ggml_backend_dev_type dev_type, const char * dev_name) const {
+        if (!q4_hc_fused) {
+            return false;
+        }
+        if (q4_hc_fused_explicit) {
+            return true;
+        }
+        return device_supports_q4_hc_fused(dev_type, dev_name);
     }
 
     // ── Single-variable zero-overhead helpers (no std::function, 1 getenv) ───
@@ -157,7 +179,8 @@ private:
         }
 
         // Qwen4 / Hyper-Connections / PLE / QSA
-        if (const char * v = get("LLAMA_Q4_HC_FUSED")) {
+        if (const char * v = get("LLAMA_Q4_HC_FUSED"); v && *v) {
+            cfg.q4_hc_fused_explicit = true;
             cfg.q4_hc_fused = (std::strcmp(v, "0") != 0);
         }
         if (const char * v = get("LLAMA_Q4_HC_GROUP_NORM")) {
@@ -233,6 +256,8 @@ public:
         }
         if (!q4_hc_fused) {
             append("q4_hc_fused=0");
+        } else if (q4_hc_fused_explicit) {
+            append("q4_hc_fused=1");
         }
         if (q4_hc_group_norm != (q4_hc_fused ? 2 : 0)) {
             append("q4_hc_group_norm=" + std::to_string(q4_hc_group_norm));
