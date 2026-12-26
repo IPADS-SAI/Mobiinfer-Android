@@ -507,6 +507,74 @@ static void test_stage2_donor_steal_and_prewarm_invalidation() {
     // 3. P1-3: clearing dirty before scan preserves a concurrent dirty mark.
     donor.sync_locked(/*simulate_concurrent_mutation_after_clear=*/true);
     CHECK(donor.dirty.load(), "dirty mark arriving during/after scan must not be lost");
+
+    // 4. A4 contract: single chunk release invalidates Stage-1 only (if active),
+    //    preserves stage2_hot (zero dsp_fastpath_gen bump when Stage-1 was inactive),
+    //    and marks Stage-2 table dirty so evicted slots map to -1 on next sync.
+    {
+        std::atomic<bool> s1_ready{false};
+        std::atomic<bool> s2_hot{true};
+        std::atomic<uint64_t> gen{5};
+        donor.expert_to_slot[42] = 23;
+        donor.expert_to_slot[99] = 15;
+        donor.sync_locked();
+        CHECK(!donor.dirty.load(), "pre-release table clean");
+
+        // Evict chunk containing slot 23 (expert 42), keeping slot 15 (expert 99) backed.
+        const bool s1_changed = s1_ready.exchange(false, std::memory_order_acq_rel);
+        if (s1_changed) {
+            gen.fetch_add(1, std::memory_order_release);
+        }
+        donor.expert_to_slot[42] = -1;
+        donor.mark_dirty();
+
+        CHECK(s2_hot.load(), "single chunk release must preserve stage2_hot");
+        CHECK(gen.load() == 5, "single chunk release must not bump dsp_fastpath_gen when Stage-1 was off");
+        CHECK(donor.dirty.load(), "single chunk release must mark stage2 table dirty");
+        donor.sync_locked();
+        CHECK(donor.dsp_table[42] == HTP_MOE_SLOT_MISS && donor.dsp_table[99] == 15,
+              "synced table must map evicted expert 42 to -1 while keeping resident expert 99");
+    }
+
+    // 5. C1 single-thread ggml_graph_compute(threadpool=NULL, n_threads=1) fast path
+    //    with GGML_OP_CUSTOM (exact MAP_CUSTOM1 split topology).
+    {
+        ggml_init_params gp = { 4 * 1024 * 1024, nullptr, false };
+        ggml_context * ctx = ggml_init(gp);
+        CHECK(ctx != nullptr, "ggml_init failed");
+        ggml_tensor * in_t = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 8);
+        int32_t * in_p = (int32_t *) in_t->data;
+        for (int i = 0; i < 8; ++i) in_p[i] = i + 10;
+
+        int cb_calls = 0;
+        auto custom_cb = [](ggml_tensor * dst, int ith, int nth, void * ud) {
+            CHECK(ith == 0 && nth == 1, "single-thread fast path must pass ith=0 nth=1");
+            int * calls = (int *) ud;
+            (*calls)++;
+            const int32_t * s = (const int32_t *) dst->src[0]->data;
+            int32_t * d = (int32_t *) dst->data;
+            for (int i = 0; i < 8; ++i) d[i] = s[i] * 2;
+        };
+        ggml_tensor * args[1] = { in_t };
+        ggml_tensor * out_t = ggml_custom_4d(ctx, GGML_TYPE_I32, 8, 1, 1, 1, args, 1, custom_cb, 1, &cb_calls);
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, out_t);
+
+        struct ggml_cplan cplan = ggml_graph_plan(gf, 4, nullptr);
+        CHECK(cplan.n_threads == 1 && cplan.threadpool == nullptr,
+              "1-task custom op must clamp to n_threads=1 with null threadpool");
+        std::vector<uint8_t> work(cplan.work_size);
+        cplan.work_data = work.empty() ? nullptr : work.data();
+
+        CHECK(ggml_graph_compute(gf, &cplan) == GGML_STATUS_SUCCESS,
+              "single-thread ggml_graph_compute fast path failed");
+        CHECK(cb_calls == 1, "custom op must run exactly once");
+        const int32_t * out_p = (const int32_t *) out_t->data;
+        for (int i = 0; i < 8; ++i) {
+            CHECK(out_p[i] == (i + 10) * 2, "single-thread custom output mismatch at %d", i);
+        }
+        ggml_free(ctx);
+    }
 }
 
 static void test_q3k_compact_3d_inplace_repack_roundtrip(int64_t ne0, int64_t ne1, int64_t ne2) {

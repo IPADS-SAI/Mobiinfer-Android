@@ -1,4 +1,4 @@
-# llama.cpp-omni 社区任务清单 -- 唯一真相源
+# MobiInfer-Android 社区任务清单 -- 唯一真相源
 #
 # 这个文件是公开 issue 正文的唯一来源。公开 issue 是生成物，不要直接编辑 issue 正文。
 # 规范见同目录 README.md。改动后必须跑：
@@ -167,3 +167,97 @@ title = "Better operator-level inference acceleration"
 title_zh = "更优的算子级别的推理加速"
 difficulty = "expert"
 domain = "ggml"
+
+
+# ===========================================================================
+# MobiInfer-Android Roadmap Tasks (v0.6.x -> v0.7.x -> v0.8+)
+# ===========================================================================
+
+[[tasks]]
+id = "T-016"
+title = "Add an isolated :probe process and unified device capability profile"
+title_zh = "实现独立 :probe 进程探测与统一设备能力档案"
+difficulty = "hard"
+domain = "ggml"
+issue = 632
+note = "Run FastRPC, HTP, Vulkan, and NPU checks in an isolated Android :probe process with timeouts, Binder-death detection, and negative caching to drive unified backend selection and risk warnings."
+note_zh = "在独立 Android :probe 进程中执行 FastRPC / HTP / Vulkan / NPU 能力探测（含超时、Binder 死亡检测与负缓存），统一驱动后端选择与风险提示。"
+
+[[tasks]]
+id = "T-017"
+title = "Deploy Pure-NPU Qwen3.5-35B-A3B DFlashSpine (IQ4_NL) speculative decoding on mobile"
+title_zh = "落地 Qwen3.5-35B-A3B Pure-NPU (IQ4_NL) DFlashSpine 手机端投机解码"
+difficulty = "hard"
+domain = "model"
+note = "Deliver zero-leakage trained IQ4_NL DFlashSpine draft weights (no Q4_0) and verify 1K-16K long-context speculative speedup and greedy SHA-256 parity on real Snapdragon HTP devices."
+note_zh = "交付无泄漏训练的 IQ4_NL DFlashSpine 草稿权重（不使用 Q4_0），并在真机 Snapdragon HTP 上验证 1K-16K 长上下文加速比与贪婪输出 SHA-256 一致性。"
+
+[[tasks]]
+id = "T-018"
+title = "Optimize 32K–256K streaming KV reads, incremental prefill and session snapshot recovery"
+title_zh = "优化 32K–256K 流式 KV 读取、增量预填充和会话前缀恢复"
+difficulty = "hard"
+domain = "model"
+note = "Measure the longest text prefix that fits the snapshot budget on 16 GB phones. Verify a restore hit after process restart, recovery over budget and cold-start latency. Aim for saves and restores in seconds."
+note_zh = "在 16 GB 手机上测出快照预算可容纳的最长纯文本前缀。验证进程重启后的实际恢复命中、超限后的恢复行为和冷启动首字延迟，目标是秒级保存与恢复。"
+
+[[tasks]]
+id = "T-019"
+title = "Evaluate FP8 loading fallback and DiT operator fusion for ImageGen"
+title_zh = "评估端侧文生图的 FP8 加载回退保护和 DiT 算子融合"
+difficulty = "hard"
+domain = "ggml"
+issue = 618
+note = "Check for unexpected CPU fallback when loading FP8 weights. Test precision-independent DiT fusions separately against the shipping backend. Compare fixed-seed quality, grey or white outputs, peak memory and end-to-end latency at 512x512 and 1024x1024."
+note_zh = "检查加载 FP8 权重时是否意外回退到 CPU。单独对照通用 DiT 融合与现有后端，在 512×512 和 1024×1024 下比较同种子画质、灰白图、峰值内存及整张出图耗时。"
+
+[[tasks]]
+id = "T-020"
+title = "Prototype on-device lightweight Video Generation (DiT-Video) with tiled spatio-temporal attention and 3D VAE tiling"
+title_zh = "探索并实现端侧轻量视频生成（DiT-Video + 分块时空注意力 + 3D VAE Tiling）"
+difficulty = "expert"
+domain = "vision"
+kind = "research"
+note = "Path is open-ended: design an RFC first with maintainers combining NPU quantization, tiled spatio-temporal attention, elastic weight paging, and adaptive 3D VAE tiling for flagship phones."
+note_zh = "路径尚未确定，认领前请先与维护者讨论方案：结合 NPU 量化、分块时空注意力、弹性权重分页与自适应 3D VAE Tiling，在旗舰手机跑通离线视频生成。"
+
+[[tasks]]
+id = "T-021"
+title = "Enable mobile full-duplex real-time audio/video streaming inference with bounded sliding-window memory and barge-in"
+title_zh = "实现移动端全双工实时音视频流式推理（受限滑窗内存与低延迟打断）"
+difficulty = "expert"
+domain = "duplex"
+note = "Path is open-ended: discuss architecture with maintainers first. Coordinate pipelined audio/vision/LLM/TTS scheduling, low-latency barge-in, and bounded sliding-window memory on mobile RAM budgets."
+note_zh = "路径尚未确定，动手前请先与维护者对齐设计。需协同音频/视觉/LLM/TTS 并行流水线调度、低延迟打断/抢话及移动端受限内存下的稳定滑窗上下文。"
+
+[[tasks]]
+id = "T-022"
+title = "Add MediaTek Dimensity Vulkan/CPU guardrails and explore Dimensity NPU (APU / NeuroPilot) backend support"
+title_zh = "完善联发科天玑 Vulkan/CPU 稳跑护栏并探索天玑 NPU（APU / NeuroPilot）后端支持"
+difficulty = "expert"
+domain = "ggml"
+issue = 643
+kind = "research"
+note = "Start by stabilizing Dimensity GGUF tiers, Vulkan/CPU defaults, and OOM guards; then prototype a NeuroPilot/APU ggml backend for Pure-NPU MoE offload. Discuss the backend RFC with maintainers first."
+note_zh = "先明确天玑标准 GGUF 档位、Vulkan/CPU 稳跑与防 OOM 护栏，再探索并原型验证 NeuroPilot/APU ggml 后端以承载 Pure-NPU MoE 加速。动手前请先与维护者讨论方案。"
+
+[[tasks]]
+id = "T-023"
+title = "Fix Huawei Kirin Vulkan VLM/LLM stability issues and explore Kirin NPU acceleration"
+title_zh = "修复华为麒麟 Vulkan 视觉/大模型推理稳定性并探索麒麟 NPU 加速路线"
+difficulty = "expert"
+domain = "ggml"
+issue = 464
+kind = "research"
+note = "First root-cause Kirin Vulkan vision/LLM crashes and C-ABI exception containment; then evaluate Kirin NPU (CANN / NPU delegate) feasibility on Android/HarmonyOS with maintainers."
+note_zh = "先根治麒麟 Vulkan 视觉/大模型崩溃与 C-ABI 异常隔离问题，再与维护者共同评估 Android/HarmonyOS 下麒麟 NPU（CANN / NPU Delegate）加速可行性。"
+
+[[tasks]]
+id = "T-024"
+title = "Explore Apple Silicon (iOS / iPadOS / macOS) Metal + ANE backend for portable MoE and DFlashSpine"
+title_zh = "探索苹果 Apple Silicon（iOS / iPadOS / macOS）Metal + ANE 后端以支持可移植 MoE 与 DFlashSpine"
+difficulty = "expert"
+domain = "ggml"
+kind = "research"
+note = "Keep the core C++ MoE, streaming-KV, and DFlashSpine engine OS-agnostic, and investigate Metal + Apple Neural Engine (ANE) execution under unified memory. Please share a design note before coding."
+note_zh = "保持核心 C++ MoE / 流式 KV / DFlashSpine 引擎的跨平台无 Android 耦合特性，调研统一内存架构下 Metal + Apple Neural Engine (ANE) 执行方案。编码前请先提交设计说明讨论。"

@@ -81,17 +81,16 @@ def find_existing_issue(repo: str, title: str) -> dict | None:
 
 
 def main() -> int:
+    render = load_render_module()
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument("--repo", default="tc-mb/llama.cpp-omni")
+    parser.add_argument("--repo", default=render.DEFAULT_REPO)
     parser.add_argument("--apply", action="store_true",
                         help="actually write to GitHub (default is a dry run)")
     parser.add_argument("--pin", action="store_true",
                         help="pin the issue after creating or updating it")
     args = parser.parse_args()
-
-    render = load_render_module()
 
     try:
         tasks_doc = render.load_toml(render.TASKS_FILE)

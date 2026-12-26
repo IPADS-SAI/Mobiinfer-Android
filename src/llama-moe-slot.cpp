@@ -2,6 +2,7 @@
 // stats/logging, public API forwarding, map_custom callbacks, and process().
 
 #include "llama-moe-slot-impl.h"
+#include "llama-moe-dsp-slot-plan.h"
 #include "llama-moe-prefill-io.h"
 #include "llama-moe-prefill-error.h"
 #include "llama-moe-lookahead-momentum.h"
@@ -402,19 +403,69 @@ llama_moe_slot_runtime::impl::impl(const llama_model & model) :
                 (int) n_expert, (int) lookahead.refresh);
     }
     init_shared_pf_routes();
-    init_dsp_slot_tables();
-    try_preload_full_resident_identity();
     {
         int n_ds_active = 0;
         int n_ds_enabled = 0;
+        int64_t sum_window_slots = 0;
         size_t sample_exp_bytes = 0;
         const int probe_rows = std::max(1, (int) window_max_rows);
         for (int il = 0; il < (int) layers.size(); ++il) {
             if (!layers[(size_t) il].enabled) continue;
             ++n_ds_enabled;
+            sum_window_slots += layers[(size_t) il].window_width;
             if (sample_exp_bytes == 0) sample_exp_bytes = layer_expert_bytes(layers[(size_t) il]);
             if (decode_split_layer_enabled(il, probe_rows)) ++n_ds_active;
         }
+        uint32_t res_num = 0;
+        uint32_t res_den = 0;
+        compute_partial_residency(res_num, res_den);
+        llama_moe::stage2_residency_input res_in{};
+        res_in.chunk_paging          = chunk_paging && pager != nullptr;
+        res_in.pager_budget_chunks   = pager ? pager->budget() : 0;
+        res_in.pager_resident_chunks = pager ? pager->resident_chunks() : 0;
+        res_in.pager_slots_per_chunk = pager ? pager->slots_per_chunk() : 0;
+        res_in.pager_n_layers        = pager ? pager->n_layers() : 0;
+        res_in.sum_window_slots      = sum_window_slots;
+        res_in.n_enabled_layers      = n_ds_enabled;
+        res_in.partial_res_num       = res_num;
+        res_in.partial_res_den       = res_den;
+        res_in.n_expert              = n_expert;
+        const int32_t phys_avg_slots = llama_moe::resolve_stage2_phys_avg_slots(res_in);
+
+        llama_moe::stage2_policy_input s2_in{};
+        s2_in.explicit_stage2     = env.dsp_slot_map_stage2_explicit;
+        s2_in.env_stage2          = env.dsp_slot_map_stage2;
+        s2_in.explicit_streak     = env.dsp_slot_map_stage2_streak_explicit;
+        s2_in.env_streak          = env.dsp_slot_map_stage2_streak;
+        s2_in.explicit_warm       = env.dsp_slot_map_stage2_warm_promote_explicit;
+        s2_in.env_warm            = env.dsp_slot_map_stage2_warm_promote;
+        // Keep automatic Stage-2 selection OFF by default; explicit
+        // LLAMA_MOE_DSP_SLOT_MAP_STAGE2=1 opts into the hardened Stage-2 path.
+        s2_in.allow_auto          = false;
+        s2_in.n_expert            = n_expert;
+        s2_in.phys_avg_slots      = phys_avg_slots;
+        s2_in.decode_split_layers = n_ds_active;
+        s2_in.shared_decode       = (shared_decode_cache != nullptr);
+        s2_in.direct_buft         = (direct_buft != nullptr);
+        s2_in.matmul_split        = matmul_split;
+        const auto s2_res = llama_moe::resolve_stage2_policy(s2_in);
+        env.dsp_slot_map_stage2              = s2_res.enabled;
+        env.dsp_slot_map_stage2_streak       = s2_res.streak;
+        env.dsp_slot_map_stage2_warm_promote = s2_res.warm_promote;
+        stage2_auto_max_rows                 = s2_res.max_rows;
+        if (s2_res.auto_selected || s2_in.explicit_stage2) {
+            moe_log("dsp-slot-stage2: policy=%s enabled=%d phys_avg=%d/%d (%.1f%%) streak=%d max_rows=%d warm_promote=%d decode_split_layers=%d",
+                    s2_res.auto_selected ? "auto" : "explicit",
+                    s2_res.enabled ? 1 : 0,
+                    (int) phys_avg_slots, (int) n_expert,
+                    n_expert > 0 ? (100.0 * (double) phys_avg_slots / (double) n_expert) : 0.0,
+                    (int) s2_res.streak,
+                    (int) s2_res.max_rows,
+                    s2_res.warm_promote ? 1 : 0,
+                    n_ds_active);
+        }
+        init_dsp_slot_tables();
+        try_preload_full_resident_identity();
         moe_log("decode-split: mode=%s active_layers=%d/%d W=%d min_rows=%d expert_bytes=%.2fMiB",
                 llama_moe::decode_split::mode_name(env.decode_split_overlap),
                 n_ds_active, n_ds_enabled, (int) decode_window,
@@ -2629,8 +2680,7 @@ bool llama_moe_slot_runtime::arm_l0_lut(
     auto & st = pimpl->layers[(size_t) l0];
     if (!st.enabled || st.slab_released ||
         st.dsp_fastpath_ready.load(std::memory_order_acquire) ||
-        st.stage2_hot.load(std::memory_order_acquire) ||
-        (pimpl->env.dsp_slot_map_stage2 && pimpl->env.dsp_slot_map_stage2_streak == 0)) {
+        pimpl->layer_stage2_bypasses_lookahead(st, n_tokens)) {
         return false;
     }
     // Keep L0 LUT prefetch OFF at high decode windows (W >= 192 or L0 residency >= 85%)
@@ -3367,6 +3417,7 @@ bool llama_moe_slot_runtime::begin_graph_step(uint64_t epoch, int n_rows) {
     }
     pimpl->clear_step_error();
     pimpl->active_step_epoch = epoch;
+    pimpl->active_step_n_rows.store(n_rows, std::memory_order_release);
     if (pimpl->full_resident_identity_active.load(std::memory_order_acquire)) {
         pimpl->prepare_pf_delta_for_graph(/*is_prefill=*/false, 0);
         return false;
@@ -5741,8 +5792,7 @@ void llama_moe_slot_runtime::impl::process_lookahead_predictions_core(
         if (skip_shrunk_prefetch ||
             (target >= 0 && (size_t) target < layers.size() &&
              (layers[(size_t) target].dsp_fastpath_ready.load(std::memory_order_acquire) ||
-              layers[(size_t) target].stage2_hot.load(std::memory_order_acquire) ||
-              (env.dsp_slot_map_stage2 && env.dsp_slot_map_stage2_streak == 0)))) {
+              layer_stage2_bypasses_lookahead(layers[(size_t) target], rows)))) {
             // Keep pred_hint updated above; skip speculative UFS prefetch I/O while shrunk
             // or when the target layer is served by the DSP slot fast-path (Stage-1/Stage-2).
         } else if (refresh_far || refresh_near) {

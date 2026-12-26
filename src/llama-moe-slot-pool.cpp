@@ -2235,6 +2235,9 @@ bool llama_moe_slot_runtime::impl::borrow_cold_slot(size_t il, int group, int & 
         invalidate_dsp_fastpath_layer(st);
     }
     mark_stage2_table_dirty(st);
+    if (stage2_step_active && st.stage2_slot_table) {
+        sync_stage2_slot_table_locked(st);
+    }
     prewarm_placed.erase(std::remove_if(prewarm_placed.begin(), prewarm_placed.end(),
             [&](const prewarm_place & v) { return v.layer == donor && v.slot == victim; }), prewarm_placed.end());
     if (chunk_paging_trace) moe_log("chunk-slot-steal from=%d to=%zu expert=%d physical=%d offset=%d",
@@ -2471,8 +2474,9 @@ size_t llama_moe_slot_runtime::impl::k8_release_pool_chunk(size_t il, int32_t ch
     }
     st.k8_missing |= (uint8_t) (1u << chunk);
     st.dec_warmed_wide.store(false, std::memory_order_release);
-    invalidate_dsp_fastpath_layer(st);
+    invalidate_dsp_stage1_preserve_stage2_layer(st);
     pool_clear_chunk_slots(st, il, chunk);
+    mark_stage2_table_dirty(st);
     chunk_pool_ledger.owner[il][(size_t) chunk] = -1;
     auto * shared = st.shared_chunks[(size_t) chunk];
     if (shared) {
@@ -2733,7 +2737,7 @@ size_t llama_moe_slot_runtime::impl::k8_release_chunk(size_t il, int32_t chunk) 
     }
     st.k8_missing |= (uint8_t) (1u << chunk);
     st.dec_warmed_wide.store(false, std::memory_order_release);
-    invalidate_dsp_fastpath_layer(st);
+    invalidate_dsp_stage1_preserve_stage2_layer(st);
     if (st.manager) {
         st.manager->set_slot_backed_range(chunk * per, hi, false);
     }
@@ -2747,6 +2751,7 @@ size_t llama_moe_slot_runtime::impl::k8_release_chunk(size_t il, int32_t chunk) 
         st.slot_to_expert[(size_t) s] = kSlotFree;
         st.slot_age[(size_t) s] = 0;
     }
+    mark_stage2_table_dirty(st);
     prewarm_placed.erase(std::remove_if(prewarm_placed.begin(), prewarm_placed.end(),
             [&](const prewarm_place & v) { return v.layer == (int32_t) il && v.slot / per == chunk; }),
             prewarm_placed.end());

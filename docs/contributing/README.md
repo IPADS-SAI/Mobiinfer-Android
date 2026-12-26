@@ -1,23 +1,8 @@
-# Contributing to llama.cpp-omni
+# Contributing to MobiInfer-Android
 
-Thanks for your interest. This page is the entry point for new contributors.
-
-> This page intentionally contains **no task details**. Everything here is a live
-> link, so it stays accurate even if it is not updated for months. Task content
-> lives in GitHub issues, which are always current.
-
----
-
-## What this project is
-
-`llama.cpp-omni` is a C++ inference engine for omni-modal models (vision, audio,
-text, speech) built on top of [llama.cpp](https://github.com/ggml-org/llama.cpp).
-It splits a model into separate GGUF modules: a vision encoder, an audio encoder,
-the language model, and a text-to-speech head. It is best known for full-duplex
-streaming, where audio input and output run at the same time.
-
-If you are new to the code, start with the [README](../../README.md) and build it
-once locally before picking up a task.
+MobiInfer-Android runs language and multimodal models on Android devices.
+Start with the [README](../../README.md) and the [contribution guidelines](../../CONTRIBUTING.md).
+Check the [task list](roadmap/tasks.toml) and related issues before starting work.
 
 ---
 
@@ -25,34 +10,34 @@ once locally before picking up a task.
 
 **Find a task**
 
-- [Community task list](https://github.com/tc-mb/llama.cpp-omni/issues?q=is%3Aissue+is%3Aopen+label%3Aroadmap)
+- [Community task list](https://github.com/IPADS-SAI/Mobiinfer-Android/issues?q=is%3Aissue+is%3Aopen+label%3Aroadmap)
   - the roadmap, grouped by difficulty. **Start here.**
-- [Good first issues](https://github.com/tc-mb/llama.cpp-omni/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22)
+- [Good first issues](https://github.com/IPADS-SAI/Mobiinfer-Android/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22)
   - small and newcomer-safe
-- [Help wanted](https://github.com/tc-mb/llama.cpp-omni/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22)
+- [Help wanted](https://github.com/IPADS-SAI/Mobiinfer-Android/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22)
   - we would like a hand with these
-- [Open research areas](https://github.com/tc-mb/llama.cpp-omni/issues?q=is%3Aissue+is%3Aopen+label%3A%22research+%F0%9F%94%AC%22)
+- [Open research areas](https://github.com/IPADS-SAI/Mobiinfer-Android/issues?q=is%3Aissue+is%3Aopen+label%3A%22research+%F0%9F%94%AC%22)
   - problems where we do not have an answer yet
 
 **Or browse by area**
 
 | Area | What it covers | Issues |
 |------|----------------|--------|
-| Vision | Vision encoder, image slicing, preprocessing | [vision](https://github.com/tc-mb/llama.cpp-omni/issues?q=is%3Aissue+is%3Aopen+label%3Avision) |
-| Audio | Audio encoder, streaming audio input | [audio](https://github.com/tc-mb/llama.cpp-omni/issues?q=is%3Aissue+is%3Aopen+label%3Aaudio) |
-| TTS | Speech synthesis, voice cloning, prompt cache | [tts](https://github.com/tc-mb/llama.cpp-omni/issues?q=is%3Aissue+is%3Aopen+label%3Atts) |
-| Full-duplex | Scheduling, interruption, context management | [duplex](https://github.com/tc-mb/llama.cpp-omni/issues?q=is%3Aissue+is%3Aopen+label%3Aduplex) |
-| Server | HTTP API, streaming endpoints | [server](https://github.com/tc-mb/llama.cpp-omni/issues?q=is%3Aissue+is%3Aopen+label%3Aserver) |
-| Model | Architectures, new module support | [model](https://github.com/tc-mb/llama.cpp-omni/issues?q=is%3Aissue+is%3Aopen+label%3Amodel) |
-| Backends | ggml operators and hardware paths | [ggml](https://github.com/tc-mb/llama.cpp-omni/issues?q=is%3Aissue+is%3Aopen+label%3Aggml) |
-| Conversion | Model conversion and quantization | [conversion](https://github.com/tc-mb/llama.cpp-omni/issues?q=is%3Aissue+is%3Aopen+label%3Aconversion) |
+| Vision | Vision encoder, image slicing, preprocessing | [vision](https://github.com/IPADS-SAI/Mobiinfer-Android/issues?q=is%3Aissue+is%3Aopen+label%3Avision) |
+| Audio | Audio encoder, streaming audio input | [audio](https://github.com/IPADS-SAI/Mobiinfer-Android/issues?q=is%3Aissue+is%3Aopen+label%3Aaudio) |
+| TTS | Speech synthesis, voice cloning, prompt cache | [tts](https://github.com/IPADS-SAI/Mobiinfer-Android/issues?q=is%3Aissue+is%3Aopen+label%3Atts) |
+| Full-duplex | Scheduling, interruption, context management | [duplex](https://github.com/IPADS-SAI/Mobiinfer-Android/issues?q=is%3Aissue+is%3Aopen+label%3Aduplex) |
+| Server | HTTP API, streaming endpoints | [server](https://github.com/IPADS-SAI/Mobiinfer-Android/issues?q=is%3Aissue+is%3Aopen+label%3Aserver) |
+| Model | Architectures, new module support | [model](https://github.com/IPADS-SAI/Mobiinfer-Android/issues?q=is%3Aissue+is%3Aopen+label%3Amodel) |
+| Backends | ggml operators and hardware paths | [ggml](https://github.com/IPADS-SAI/Mobiinfer-Android/issues?q=is%3Aissue+is%3Aopen+label%3Aggml) |
+| Conversion | Model conversion and quantization | [conversion](https://github.com/IPADS-SAI/Mobiinfer-Android/issues?q=is%3Aissue+is%3Aopen+label%3Aconversion) |
 
 **Or by difficulty**
 
-[easy](https://github.com/tc-mb/llama.cpp-omni/issues?q=is%3Aissue+is%3Aopen+label%3A%22difficulty%3A+easy%22) -
-[medium](https://github.com/tc-mb/llama.cpp-omni/issues?q=is%3Aissue+is%3Aopen+label%3A%22difficulty%3A+medium%22) -
-[hard](https://github.com/tc-mb/llama.cpp-omni/issues?q=is%3Aissue+is%3Aopen+label%3A%22difficulty%3A+hard%22) -
-[expert](https://github.com/tc-mb/llama.cpp-omni/issues?q=is%3Aissue+is%3Aopen+label%3A%22difficulty%3A+expert%22)
+[easy](https://github.com/IPADS-SAI/Mobiinfer-Android/issues?q=is%3Aissue+is%3Aopen+label%3A%22difficulty%3A+easy%22) -
+[medium](https://github.com/IPADS-SAI/Mobiinfer-Android/issues?q=is%3Aissue+is%3Aopen+label%3A%22difficulty%3A+medium%22) -
+[hard](https://github.com/IPADS-SAI/Mobiinfer-Android/issues?q=is%3Aissue+is%3Aopen+label%3A%22difficulty%3A+hard%22) -
+[expert](https://github.com/IPADS-SAI/Mobiinfer-Android/issues?q=is%3Aissue+is%3Aopen+label%3A%22difficulty%3A+expert%22)
 
 ---
 
@@ -74,18 +59,9 @@ parked. If you are stuck, say so and we will help break it down.
 
 ## Where to talk
 
-We keep a simple split: **chat is for talking, GitHub is for deciding.**
-
-| Where | Use it for |
-|-------|-----------|
-| **GitHub issues** | Claiming tasks, design discussion, decisions. **This is the only place that counts.** |
-| [**Discord**](https://discord.com/invite/eYBZhN9SG) | Real-time chat, quick questions, getting unstuck. This is the project's own server. |
-
-Chat is fast, but it is not searchable forever and newcomers cannot find it.
-**If a decision happens in chat, write the conclusion back into the issue.**
-A decision that only lives in chat is lost.
-
-Please write in English in issues and on Discord, so everyone can follow.
+Use [GitHub issues](https://github.com/IPADS-SAI/Mobiinfer-Android/issues)
+to claim tasks, discuss designs and record decisions. If a discussion starts
+elsewhere, summarize the outcome in the related issue.
 
 ---
 

@@ -844,6 +844,131 @@ static void test_stage2_compiled_replay() {
     }
 }
 
+static void test_stage2_suffix_compaction() {
+    std::printf("\n--- test 15: Stage-2 compiled suffix slice compaction ---\n");
+
+    struct mock_buf {
+        int      fd   = 0;
+        uint64_t base = 0;
+    };
+    struct mock_tens {
+        uint64_t data = 0;
+        uint16_t bi   = 0;
+        uint16_t ti   = 0;
+    };
+    struct mock_op {
+        uint32_t opcode    = 0;
+        int32_t  params[4] = {};
+        uint16_t src[4]    = { 0xFFFFu, 0xFFFFu, 0xFFFFu, 0xFFFFu };
+        uint16_t dst[2]    = { 0xFFFFu, 0xFFFFu };
+    };
+    struct mock_batch {
+        std::vector<mock_buf>  h_bufs;
+        std::vector<mock_tens> h_tens;
+        std::vector<mock_op>   h_ops;
+    };
+    struct mock_slice {
+        uint32_t               start_op = 0;
+        std::vector<mock_buf>  h_bufs;
+        std::vector<mock_tens> h_tens;
+        std::vector<mock_op>   h_ops;
+    };
+
+    // Build a 3-layer batch with 6 buffers and 9 tensors:
+    //   Layer 0 (ops 0,1): bufs {0, 1}, tens {0, 1, 2}
+    //   Layer 1 (ops 2,3): bufs {0, 2, 3}, tens {0, 3, 4, 5}  (op 2 = MOE_MAP_SLOTS, op 3 = MUL_MAT_ID)
+    //   Layer 2 (ops 4,5): bufs {0, 4, 5}, tens {0, 6, 7, 8}  (buf 0 is shared compute buffer)
+    mock_batch cb;
+    for (int i = 0; i < 6; ++i) {
+        cb.h_bufs.push_back({ 100 + i, (uint64_t) (0x1000 * (i + 1)) });
+    }
+    cb.h_tens = {
+        { 0x00, 0, 0 }, // shared compute
+        { 0x10, 1, 1 }, { 0x20, 1, 2 }, // layer 0 only
+        { 0x30, 2, 3 }, { 0x40, 3, 4 }, { 0x50, 0, 5 }, // layer 1
+        { 0x60, 4, 6 }, { 0x70, 5, 7 }, { 0x80, 0, 8 }, // layer 2
+    };
+    cb.h_ops = {
+        { 4,  { 0, 1, 0, 0 },  { 1, 0, 0xFFFFu, 0xFFFFu }, { 2, 0xFFFFu } },
+        { 89, { 0, 2, 64, 8 }, { 2, 0, 0xFFFFu, 0xFFFFu }, { 0, 0xFFFFu } },
+        { 89, { 1, 5, 64, 8 }, { 3, 0, 0xFFFFu, 0xFFFFu }, { 5, 0xFFFFu } },
+        { 84, { 1, 6, 77, 8 }, { 4, 0, 5, 0xFFFFu },       { 0, 0xFFFFu } },
+        { 89, { 2, 9, 64, 8 }, { 6, 0, 0xFFFFu, 0xFFFFu }, { 8, 0xFFFFu } },
+        { 84, { 2, 10, 99, 8 },{ 7, 0, 8, 0xFFFFu },       { 0, 0xFFFFu } },
+    };
+
+    // 15a. Resume at start_op=3 (after miss at op 2): drops layer 0 bufs {1} and op 2's buf {2}!
+    {
+        mock_slice sl;
+        const bool ok = ggml_hexagon_compact_compiled_slice(cb, 3, sl);
+        expect(ok, true, "suffix compaction at start_op=3 succeeds");
+        expect_size(sl.h_ops.size(), 3, "3 remaining ops [3..5]");
+        // Active tens: {0, 4, 5, 6, 7, 8} -> 6 tensors (dropped 1,2,3)
+        expect_size(sl.h_tens.size(), 6, "compacted to 6 active tensors");
+        // Active bufs: {0, 3, 4, 5} -> 4 buffers (dropped 1,2) in ascending fd order
+        expect_size(sl.h_bufs.size(), 4, "compacted to 4 active buffers");
+        expect(sl.h_bufs[0].fd == 100 && sl.h_bufs[1].fd == 103 &&
+               sl.h_bufs[2].fd == 104 && sl.h_bufs[3].fd == 105,
+               true, "compacted buffers preserve ascending order");
+        // Verify every remapped op resolves to the exact original tensor data & buffer fd!
+        for (size_t k = 0; k < sl.h_ops.size(); ++k) {
+            const auto & orig_op = cb.h_ops[3 + k];
+            const auto & new_op  = sl.h_ops[k];
+            expect(new_op.opcode == orig_op.opcode && new_op.params[1] == orig_op.params[1] &&
+                   new_op.params[2] == orig_op.params[2],
+                   true, "op opcode & params preserved verbatim");
+            for (int s = 0; s < 4; ++s) {
+                if (orig_op.src[s] == 0xFFFFu) {
+                    expect(new_op.src[s] == 0xFFFFu, true, "unused src stays 0xFFFF");
+                } else {
+                    const auto & ot = cb.h_tens[orig_op.src[s]];
+                    const auto & nt = sl.h_tens[new_op.src[s]];
+                    expect(nt.ti == new_op.src[s], true, "remapped tensor.ti matches index");
+                    expect(nt.data == ot.data && sl.h_bufs[nt.bi].fd == cb.h_bufs[ot.bi].fd,
+                           true, "remapped src resolves to identical data & buffer fd");
+                }
+            }
+            for (int d = 0; d < 2; ++d) {
+                if (orig_op.dst[d] == 0xFFFFu) {
+                    expect(new_op.dst[d] == 0xFFFFu, true, "unused dst stays 0xFFFF");
+                } else {
+                    const auto & ot = cb.h_tens[orig_op.dst[d]];
+                    const auto & nt = sl.h_tens[new_op.dst[d]];
+                    expect(nt.ti == new_op.dst[d], true, "remapped dst tensor.ti matches index");
+                    expect(nt.data == ot.data && sl.h_bufs[nt.bi].fd == cb.h_bufs[ot.bi].fd,
+                           true, "remapped dst resolves to identical data & buffer fd");
+                }
+            }
+        }
+    }
+
+    // 15b. Late-layer resume at start_op=5: drops to 1 op, 3 tensors, 2 buffers!
+    {
+        mock_slice sl;
+        const bool ok = ggml_hexagon_compact_compiled_slice(cb, 5, sl);
+        expect(ok, true, "suffix compaction at start_op=5 succeeds");
+        expect_size(sl.h_ops.size(), 1, "1 remaining op [5]");
+        expect_size(sl.h_tens.size(), 3, "3 active tensors {0,7,8}");
+        expect_size(sl.h_bufs.size(), 2, "2 active buffers {0,5}");
+        expect(sl.h_bufs[0].fd == 100 && sl.h_bufs[1].fd == 105, true, "late slice keeps only shared+L2 bufs");
+    }
+
+    // 15c. Fail-closed on start_op==0, start_op>=n_ops, or OOB tensor/buffer index.
+    {
+        mock_slice sl;
+        expect(ggml_hexagon_compact_compiled_slice(cb, 0, sl), false, "start_op=0 rejected");
+        expect(ggml_hexagon_compact_compiled_slice(cb, 6, sl), false, "start_op==n_ops rejected");
+
+        mock_batch bad_ti = cb;
+        bad_ti.h_ops[5].src[0] = 99;
+        expect(ggml_hexagon_compact_compiled_slice(bad_ti, 5, sl), false, "OOB src tensor fails closed");
+
+        mock_batch bad_bi = cb;
+        bad_bi.h_tens[7].bi = 99;
+        expect(ggml_hexagon_compact_compiled_slice(bad_bi, 5, sl), false, "OOB buffer index fails closed");
+    }
+}
+
 int main() {
     test_capacity_one_legacy_parity();
     test_capacity_two_lru();
@@ -859,6 +984,7 @@ int main() {
     test_sequential_o1_cursor_and_put_mut();
     test_seq_flag_ring();
     test_stage2_compiled_replay();
+    test_stage2_suffix_compaction();
 
     if (g_failures != 0) {
         std::printf("\n%d FAILURE(S)\n", g_failures);

@@ -56,6 +56,12 @@ set(TARGET llama-common)
 add_library(${TARGET}
     arg.cpp
     arg.h
+    arg-internal.h
+    arg-model.cpp
+    arg-presets.cpp
+    arg-sampling.cpp
+    arg-server.cpp
+    arg-speculative.cpp
     base64.hpp
     chat-auto-parser-generator.cpp
     chat-auto-parser-helpers.cpp

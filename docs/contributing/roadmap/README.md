@@ -1,9 +1,12 @@
 # 社区任务清单（Community Roadmap）
 
-这份文档规定**如何维护 llama.cpp-omni 的公开任务清单**。它不是给人随便看看的说明，
-而是一份**可执行规范**：任何人、任何 AI agent、在任何机器上，照这里的步骤做，结果都一致。
+本文说明如何维护 MobiInfer-Android 的公开任务清单。渲染、同步和标签工具默认使用
+`IPADS-SAI/Mobiinfer-Android`。发布前请核对预览中的仓库和任务链接。
+如需操作其他仓库，每次运行脚本都应显式传入 `--repo OWNER/NAME`。
 
 公开的清单以一条置顶 GitHub issue 的形式呈现，社区同学在该 issue 下声明接任务。
+
+> **项目路线图总览**：关于 MobiInfer-Android 从 `v0.6.x → v0.7.x → v0.8+` 的三阶段技术演进与跨芯片规划（中英双语），请参阅 [ROADMAP.md](./ROADMAP.md)。
 
 ---
 
@@ -361,7 +364,7 @@ python3 scripts/roadmap/sync-issue.py --apply
 
 1. **`roadmap` 标签必须已存在。** 否则 issue 不会被 `close-issue.yml` 豁免，
    会在 44 天后被 stale bot 自动关闭。
-2. 需要有 `tc-mb/llama.cpp-omni` 的写权限。
+2. 需要有 `IPADS-SAI/Mobiinfer-Android` 的写权限。
 3. `gh auth status` 显示已登录。
 
 ---

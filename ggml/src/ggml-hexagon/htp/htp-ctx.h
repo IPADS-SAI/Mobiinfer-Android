@@ -27,9 +27,6 @@
 #ifndef HTP_MAX_MMAPS
 #define HTP_MAX_MMAPS        512
 #endif
-#ifndef HTP_MAX_DIRTY_RANGES
-#define HTP_MAX_DIRTY_RANGES 64
-#endif
 
 // Memory mapping
 struct htp_mmap {
@@ -155,8 +152,11 @@ struct htp_context {
     atomic_bool            vtcm_valid;
     atomic_bool            vtcm_needs_release;
 
-    uint64_t               max_vmem;
-    struct htp_dirty_range dirty_ranges[HTP_MAX_DIRTY_RANGES];
+    uint64_t                      max_vmem;
+    struct htp_dirty_range        dirty_ranges[HTP_MAX_DIRTY_RANGES];
+    uint32_t                      n_dirty_ranges;
+    struct htp_dirty_range        dcache_ov_ranges[HTP_MAX_DIRTY_RANGES];
+    struct htp_l2flush_multi_task dcache_flush_task;
 
     // Persistent DDR scratchpad for MUL_MAT_ID mappings
     void *                 ddr_spad_base;

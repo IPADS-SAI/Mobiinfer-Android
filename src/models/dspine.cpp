@@ -3407,12 +3407,12 @@ llama_model_dspine::graph::graph(const llama_model & model, const llm_graph_para
     ggml_tensor * lm_head_p1   = model.output != nullptr ? model.output : lm_head_full;
     ggml_tensor * sl_ids       = ds.shortlist_ids;
 
-    // Target CLSM memory pools (live mode)
+    // Target CLSM memory pools (live mode: supports both hybrid-idx Qwen4Exp and hybrid Qwen35MoE)
     const llama_kv_cache         * tgt_kv   = nullptr;
     const llama_memory_recurrent * tgt_recr = nullptr;
     if (!use_ext) {
-        auto * mem_hyb = dynamic_cast<const llama_memory_hybrid_idx *>(cparams.ctx_other->get_memory());
-        GGML_ASSERT(mem_hyb != nullptr && "DSpine2 live CLSM requires hybrid-idx target memory (Qwen4Exp)");
+        auto * mem_hyb = dynamic_cast<const llama_memory_hybrid *>(cparams.ctx_other->get_memory());
+        GGML_ASSERT(mem_hyb != nullptr && "DSpine2 live CLSM requires hybrid target memory (Qwen4Exp / Qwen35MoE)");
         tgt_kv   = mem_hyb->get_mem_attn();
         tgt_recr = mem_hyb->get_mem_recr();
         GGML_ASSERT(tgt_kv != nullptr && tgt_recr != nullptr);
@@ -6019,8 +6019,9 @@ int32_t llama_context::dspine_draft_step(
         }
         cparams.ctx_other->synchronize();
 
-        auto * mem_hyb = dynamic_cast<const llama_memory_hybrid_idx *>(cparams.ctx_other->get_memory());
+        auto * mem_hyb = dynamic_cast<const llama_memory_hybrid *>(cparams.ctx_other->get_memory());
         GGML_ASSERT(mem_hyb != nullptr);
+        const bool has_hybrid_idx = (dynamic_cast<const llama_memory_hybrid_idx *>(mem_hyb) != nullptr);
         const auto * tgt_kv   = mem_hyb->get_mem_attn();
         const auto * tgt_recr = mem_hyb->get_mem_recr();
         if (tgt_kv->is_flash_streaming()) {
@@ -6074,17 +6075,16 @@ int32_t llama_context::dspine_draft_step(
         } else {
             std::vector<int32_t> cells;
             tgt_kv->get_seq_cells(inp->seq_id, cells);
-            const int32_t k_sel = (int32_t) model.hparams.dspine_k_sel;
-            if ((int32_t) cells.size() > k_sel) {
-                // Keep initial sink tokens + most recent local window when explicit sparse indices are not supplied
-                const int32_t w_loc = std::min<int32_t>((int32_t) model.hparams.dspine_w_loc, k_sel);
-                const int32_t n_pre = k_sel - w_loc;
-                std::vector<int32_t> trimmed;
-                trimmed.reserve(k_sel);
-                trimmed.insert(trimmed.end(), cells.begin(), cells.begin() + n_pre);
-                trimmed.insert(trimmed.end(), cells.end() - w_loc, cells.end());
-                cells.swap(trimmed);
-            }
+            const int32_t k_sel = st.env_cfg.k_sel_ovr > 0
+                    ? st.env_cfg.k_sel_ovr
+                    : (int32_t) model.hparams.dspine_k_sel;
+            const int32_t w_loc = llama_dspine_env_config::resolve_fallback_w_loc(
+                    k_sel,
+                    (int32_t) model.hparams.dspine_w_loc,
+                    st.env_cfg.fallback_wloc,
+                    has_hybrid_idx);
+            llama_dspine_env_config::select_fallback_kv_cells(
+                    cells, k_sel, w_loc, st.env_cfg.fallback_mode);
             for (int32_t & c_idx : cells) {
                 GGML_ASSERT(c_idx >= 0 && (uint32_t) c_idx < st.tgt_kv_alloc);
                 c_idx += kv_stream_off;
@@ -6141,8 +6141,11 @@ int32_t llama_context::dspine_draft_step(
                 return cap;
             }
         }
-        if (n_kv <= 2048) {
-            return 2048;
+        static constexpr int32_t k_large_buckets[] = { 2048, 4096, 8192, 16384 };
+        for (int32_t bk : k_large_buckets) {
+            if (n_kv <= bk) {
+                return bk;
+            }
         }
         return n_kv;
     };
@@ -6436,10 +6439,11 @@ int32_t llama_context::dspine_draft_batch(
     }
     cparams.ctx_other->synchronize();
 
-    auto * mem_hyb = dynamic_cast<const llama_memory_hybrid_idx *>(cparams.ctx_other->get_memory());
+    auto * mem_hyb = dynamic_cast<const llama_memory_hybrid *>(cparams.ctx_other->get_memory());
     if (mem_hyb == nullptr) {
         return run_serial_fallback();
     }
+    const bool has_hybrid_idx = (dynamic_cast<const llama_memory_hybrid_idx *>(mem_hyb) != nullptr);
     const auto * tgt_kv   = mem_hyb->get_mem_attn();
     const auto * tgt_recr = mem_hyb->get_mem_recr();
     if (tgt_kv == nullptr || tgt_recr == nullptr) {
@@ -6532,16 +6536,16 @@ int32_t llama_context::dspine_draft_batch(
         } else {
             std::vector<int32_t> cells;
             tgt_kv->get_seq_cells(src.seq_id, cells);
-            const int32_t k_sel = (int32_t) model.hparams.dspine_k_sel;
-            if ((int32_t) cells.size() > k_sel) {
-                const int32_t w_loc = std::min<int32_t>((int32_t) model.hparams.dspine_w_loc, k_sel);
-                const int32_t n_pre = k_sel - w_loc;
-                std::vector<int32_t> trimmed;
-                trimmed.reserve(k_sel);
-                trimmed.insert(trimmed.end(), cells.begin(), cells.begin() + n_pre);
-                trimmed.insert(trimmed.end(), cells.end() - w_loc, cells.end());
-                cells.swap(trimmed);
-            }
+            const int32_t k_sel = st.env_cfg.k_sel_ovr > 0
+                    ? st.env_cfg.k_sel_ovr
+                    : (int32_t) model.hparams.dspine_k_sel;
+            const int32_t w_loc = llama_dspine_env_config::resolve_fallback_w_loc(
+                    k_sel,
+                    (int32_t) model.hparams.dspine_w_loc,
+                    st.env_cfg.fallback_wloc,
+                    has_hybrid_idx);
+            llama_dspine_env_config::select_fallback_kv_cells(
+                    cells, k_sel, w_loc, st.env_cfg.fallback_mode);
             for (int32_t & c_idx : cells) {
                 GGML_ASSERT(c_idx >= 0 && (uint32_t) c_idx < kv_alloc);
                 c_idx += dst.kv_stream_off;
@@ -6675,7 +6679,7 @@ int32_t llama_context::dspine_draft_batch(
         if (n_kv <= 0 || !st.env_cfg.qsa_bucket) {
             return n_kv;
         }
-        static constexpr int32_t k_buckets[] = { 57, 121, 249, 505, 1017, 2048 };
+        static constexpr int32_t k_buckets[] = { 57, 121, 249, 505, 1017, 2048, 4096, 8192, 16384 };
         for (int32_t bk : k_buckets) {
             if (n_kv <= bk) {
                 return bk;
@@ -6969,7 +6973,7 @@ bool llama_dspine_warmup(struct llama_context * ctx_dft) {
 
     // Pre-stage QSA Hadamard rotation matrices if target uses quantized KV with attn_rot enabled
     // (0 bytes when disabled).
-    if (auto * mem_hyb = dynamic_cast<const llama_memory_hybrid_idx *>(cp.ctx_other->get_memory())) {
+    if (auto * mem_hyb = dynamic_cast<const llama_memory_hybrid *>(cp.ctx_other->get_memory())) {
         if (const auto * tgt_kv = mem_hyb->get_mem_attn()) {
             ctx_dft->dspine_ensure_qsa_rot_tensors(tgt_kv);
         }

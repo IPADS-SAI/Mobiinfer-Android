@@ -184,8 +184,19 @@ llama_model_qwen35moe::graph::graph(const llama_model & model, const llm_graph_p
 
     // MTP/NextN layers are loaded as extra decoder blocks but not executed in the main pass.
     const int n_transformer_layers = n_layer - (int) hparams.nextn_predict_layers;
+    const uint32_t tail_cap = params.embeddings_layer_inp_tail_rows;
     for (int il = 0; il < n_transformer_layers; ++il) {
-        res->t_layer_inp[il] = inpL;
+        if (!params.embeddings_layer_inp_skip &&
+            (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
+            ggml_tensor * cap = inpL;
+            if (tail_cap > 0 && n_tokens > (int64_t) tail_cap && inpL->ne[0] == n_embd && inpL->ne[1] == n_tokens) {
+                const size_t row0 = (size_t) (n_tokens - (int64_t) tail_cap);
+                cap = ggml_cont(ctx0, ggml_view_2d(ctx0, inpL, n_embd, (int64_t) tail_cap, inpL->nb[1], row0 * inpL->nb[1]));
+            }
+            res->t_layer_inp[il] = cap;
+            cb(res->t_layer_inp[il], "layer_inp", il);
+            ggml_build_forward_expand(gf, res->t_layer_inp[il]);
+        }
 
         ggml_tensor * inpSA = inpL;
 
