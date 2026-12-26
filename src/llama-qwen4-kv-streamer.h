@@ -168,6 +168,7 @@ public:
         uint64_t qsa_cache_bytes     = 0; // live RAM bytes currently occupied by QSA hot-block LRU cache
         uint64_t qsa_cache_evictions = 0;
         uint64_t fdatasync_calls     = 0; // buffered->O_DIRECT flush barriers (0 on pure aligned O_DIRECT path)
+        uint64_t pwrite_syscalls     = 0; // total pwrite() syscalls issued to backing file
     };
 
     explicit llama_qwen4_kv_streamer(const config & cfg);
@@ -222,6 +223,8 @@ public:
     layer_view acquire_layer(uint32_t fa_idx, uint32_t n_tokens);
 
     // Mode 2 (QSA Block-Sparse On-Demand Gather): gather selected blocks + optional tail.
+    // allow_lru_insert: pass false for bulk prefill sweeps (u >= 32) so prefill does not thrash
+    // the hot-block LRU while still serving hits; pass true for decode / speculative verify (B <= 16).
     layer_view gather_qsa_blocks(
             uint32_t         fa_idx,
             const uint32_t * block_ids,
@@ -229,7 +232,11 @@ public:
             uint32_t         compress_ratio,
             uint32_t         tail_start,
             uint32_t         tail_tokens,
-            uint32_t         slot_id = 0);
+            uint32_t         slot_id = 0,
+            bool             allow_lru_insert = true);
+
+    // Flush any dirty per-layer write-back tail blocks to backing storage.
+    void  flush_dirty_tail_blocks();
 
     stats get_stats() const;
     void  reset_stats();

@@ -1672,6 +1672,308 @@ static void test_upfront_auto_streaming_1m_and_b2_prefill(const std::string & tm
     check(count_files_in_dir(tmp_dir) == 0, "Test 15 zero leaked backing files");
 }
 
+// ---------------------------------------------------------------------------
+// Test 16: Paged-KV Default QSA Cache Sizing (Q8_0 >= 64 MiB, F16 96-128 MiB),
+//          Pressure-Release -> Recovery LRU Restore (incl. streaming_pinned &
+//          explicit env=0 stay 0), B2 Prefill vs B<=16 LRU Gate, and Dirty
+//          Write-Back Restore + Stats Aggregation
+// ---------------------------------------------------------------------------
+static gguf_context_ptr build_qwen4_fullscale_kv_gguf(uint32_t n_ctx) {
+    // 40-layer Qwen4 geometry (10 Full-Attn layers, n_head_kv=2, head_dim=256, indexer_top_k=2048,
+    // compress_ratio=4) with tiny FFN/GDN/vocab so host model init stays fast (<50 ms) while KV
+    // row sizes match real Qwen4-35B-A3B byte-for-byte (Q8_0: 544+544 B/tok; F16: 1024+1024 B/tok)!
+    gguf_context_ptr ret(gguf_init_empty());
+    llama_model_saver ms(LLM_ARCH_QWEN4EXP, ret.get());
+
+    const uint32_t n_layer     = 40;
+    const uint32_t n_vocab     = 64;
+    const uint32_t n_embd      = 512;
+    const uint32_t n_head      = 2;
+    const uint32_t n_head_kv   = 2;
+    const uint32_t n_embd_head = 256; // 2 * 256 = 512 KV elems -> 544 B Q8_0 / 1024 B F16!
+    const uint32_t n_ff        = 64;
+
+    ms.add_kv(LLM_KV_GENERAL_ARCHITECTURE,         llm_arch_name(LLM_ARCH_QWEN4EXP));
+    ms.add_kv(LLM_KV_VOCAB_SIZE,                   n_vocab);
+    ms.add_kv(LLM_KV_CONTEXT_LENGTH,               n_ctx);
+    ms.add_kv(LLM_KV_EMBEDDING_LENGTH,             n_embd);
+    ms.add_kv(LLM_KV_BLOCK_COUNT,                  n_layer);
+    ms.add_kv(LLM_KV_FEED_FORWARD_LENGTH,          n_ff);
+    ms.add_kv(LLM_KV_FULL_ATTENTION_INTERVAL,      uint32_t(4)); // 10 FA + 30 GDN
+    ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT,         n_head);
+    ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV,      n_head_kv);
+    ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH,         n_embd_head);
+    ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH,       n_embd_head);
+    ms.add_kv(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,  1e-5f);
+    ms.add_kv(LLM_KV_ROPE_DIMENSION_COUNT,         n_embd_head);
+    ms.add_kv(LLM_KV_ROPE_DIMENSION_SECTIONS,      std::vector<uint32_t>({64, 64, 64, 64}));
+    ms.add_kv(LLM_KV_TOKENIZER_MODEL,              "no_vocab");
+
+    ms.add_kv(LLM_KV_HYPER_CONNECTION_COUNT,       uint32_t(4));
+    ms.add_kv(LLM_KV_HYPER_CONNECTION_LOW_RANK,    uint32_t(8));
+    ms.add_kv(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT, uint32_t(1));
+    ms.add_kv(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH, uint32_t(128));
+    ms.add_kv(LLM_KV_ATTENTION_INDEXER_TOP_K,      uint32_t(2048));
+    std::vector<uint32_t> comp_ratios(n_layer, 0);
+    for (uint32_t il = 0; il < n_layer; ++il) {
+        if ((il + 1) % 4 == 0) {
+            comp_ratios[il] = 4;
+        }
+    }
+    ms.add_kv(LLM_KV_ATTENTION_COMPRESS_RATIOS, comp_ratios);
+
+    ms.add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH,        n_ff);
+    ms.add_kv(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, n_ff);
+    ms.add_kv(LLM_KV_EXPERT_COUNT,                      uint32_t(2));
+    ms.add_kv(LLM_KV_EXPERT_USED_COUNT,                 uint32_t(1));
+
+    ms.add_kv(LLM_KV_SSM_CONV_KERNEL,    uint32_t(4));
+    ms.add_kv(LLM_KV_SSM_STATE_SIZE,     uint32_t(16));
+    ms.add_kv(LLM_KV_SSM_TIME_STEP_RANK, uint32_t(4));
+    ms.add_kv(LLM_KV_SSM_INNER_SIZE,     uint32_t(64));
+    ms.add_kv(LLM_KV_SSM_GROUP_COUNT,    uint32_t(2));
+
+    return ret;
+}
+
+static void test_qsa_lru_sizing_restore_and_dirty_wb_e2e(const std::string & tmp_dir) {
+    std::printf("\n=== Test 16: Paged-KV Default QSA Sizing, Pressure-Release Restore & Dirty WB E2E ===\n");
+    reset_pressure_env();
+
+    // 16A: Paged-KV 64K default QSA cache size (init_pages=1 -> 2.66 MiB allocated, MUST NOT collapse to 680 KiB!)
+    {
+        auto gguf_64k = build_qwen4_fullscale_kv_gguf(65536);
+        auto model_64k = init_cpu_model(gguf_64k.get(), 1616);
+        check(model_64k != nullptr, "Test 16A 40L Qwen4-geometry 64K model init ok");
+
+        // Q8_0 paged 64K (1 initial page = 256 cells -> 2.66 MiB backend before streaming)
+        auto cp_q8 = make_qwen4_cparams(65536, GGML_TYPE_Q8_0, /*paged=*/true, /*page_size=*/256);
+        cp_q8.kv_paged_init_pages = 1;
+        llama_context_ptr ctx_q8(llama_init_from_model(model_64k.get(), cp_q8));
+        check(ctx_q8 != nullptr, "Test 16A Q8_0 paged 64K ctx init ok");
+        llama_context_set_kv_offload_dir(ctx_q8.get(), tmp_dir.c_str());
+        check(llama_context_kv_flash_offload(ctx_q8.get(), false) > 0, "Test 16A Q8_0 streaming enabled");
+        auto * hmem_q8 = dynamic_cast<llama_memory_hybrid_idx *>(ctx_q8->get_memory());
+        llama_kv_cache * kv_q8 = hmem_q8 ? hmem_q8->get_mem_attn() : nullptr;
+        check(kv_q8 != nullptr, "Test 16A Q8_0 attn_kv valid");
+        if (kv_q8) {
+            const size_t cap_q8 = kv_q8->flash_streaming_qsa_cache_capacity_bytes();
+            std::printf("  [16A Q8_0 64K paged init=1] qsa_cache_cap = %.2f MiB (old buggy value was 0.66 MiB)\n",
+                        cap_q8 / (1024.0 * 1024.0));
+            check(cap_q8 >= 64ull * 1024ull * 1024ull && cap_q8 <= 96ull * 1024ull * 1024ull,
+                  "Test 16A Q8_0 paged 64K default QSA cache is in [64 MiB, 96 MiB] (never 680 KiB!)");
+        }
+
+        // F16 paged 64K (1 initial page) -> must size up to [96 MiB, 128 MiB] to prevent 64 MiB Belady thrashing!
+        auto cp_f16 = make_qwen4_cparams(65536, GGML_TYPE_F16, /*paged=*/true, /*page_size=*/256);
+        cp_f16.kv_paged_init_pages = 1;
+        llama_context_ptr ctx_f16(llama_init_from_model(model_64k.get(), cp_f16));
+        check(ctx_f16 != nullptr, "Test 16A F16 paged 64K ctx init ok");
+        llama_context_set_kv_offload_dir(ctx_f16.get(), tmp_dir.c_str());
+        check(llama_context_kv_flash_offload(ctx_f16.get(), false) > 0, "Test 16A F16 streaming enabled");
+        auto * hmem_f16 = dynamic_cast<llama_memory_hybrid_idx *>(ctx_f16->get_memory());
+        llama_kv_cache * kv_f16 = hmem_f16 ? hmem_f16->get_mem_attn() : nullptr;
+        check(kv_f16 != nullptr, "Test 16A F16 attn_kv valid");
+        if (kv_f16) {
+            const size_t cap_f16 = kv_f16->flash_streaming_qsa_cache_capacity_bytes();
+            std::printf("  [16A F16  64K paged init=1] qsa_cache_cap = %.2f MiB (solves 64 MiB Belady thrashing)\n",
+                        cap_f16 / (1024.0 * 1024.0));
+            check(cap_f16 >= 96ull * 1024ull * 1024ull && cap_f16 <= 128ull * 1024ull * 1024ull,
+                  "Test 16A F16 paged 64K default QSA cache is in [96 MiB, 128 MiB]");
+        }
+    }
+
+    // 16B: Pressure-release -> RAM recovery restores QSA LRU (including streaming_pinned==true),
+    //      while explicit LLAMA_QWEN4_KV_QSA_CACHE_MB=0 stays 0!
+    //      Also verifies B2 bulk prefill (u>=32) skips LRU insert while B=8 verify warms LRU,
+    //      and dirty write-back disable_flash_streaming() + stats aggregation are 100% bit-exact!
+    {
+        auto gguf = build_qwen4_gguf(/*n_layer=*/16, /*n_ctx=*/512);
+        auto model = init_cpu_model(gguf.get(), 1617);
+        check(model != nullptr, "Test 16B model init ok");
+
+        auto cparams = make_qwen4_cparams(512, GGML_TYPE_Q8_0, /*paged=*/true, /*page_size=*/64);
+        cparams.n_threads = 1;
+        cparams.n_threads_batch = 1;
+
+        // Case 1: streaming_pinned == true (LLAMA_KV_STREAMING=1) + QSA cache = 4 MiB
+        reset_pressure_env();
+        setenv("LLAMA_KV_OFFLOAD_DIR", tmp_dir.c_str(), 1);
+        setenv("LLAMA_KV_OFFLOAD_QSA_MIN_TOKENS", "24", 1);
+        setenv("LLAMA_KV_STREAMING", "1", 1);
+        setenv("LLAMA_QWEN4_KV_QSA_CACHE_MB", "4", 1);
+
+        llama_context_ptr ctx_pin(llama_init_from_model(model.get(), cparams));
+        unsetenv("LLAMA_KV_STREAMING");
+        unsetenv("LLAMA_KV_OFFLOAD_DIR");
+        unsetenv("LLAMA_QWEN4_KV_QSA_CACHE_MB");
+
+        llama_context_ptr ctx_ref(llama_init_from_model(model.get(), cparams));
+        check(ctx_ref && ctx_pin, "Test 16B pinned & ref contexts init ok");
+
+        auto * hmem_pin = dynamic_cast<llama_memory_hybrid_idx *>(ctx_pin->get_memory());
+        llama_kv_cache * kv_pin = hmem_pin ? hmem_pin->get_mem_attn() : nullptr;
+        check(kv_pin && kv_pin->is_flash_streaming(), "Test 16B streaming_pinned active upfront");
+        const size_t cap_orig = kv_pin ? kv_pin->flash_streaming_qsa_cache_capacity_bytes() : 0;
+        check(cap_orig == 4ull * 1024ull * 1024ull, "Test 16B initial QSA cache capacity == 4 MiB");
+
+        // Bulk prefill chunk 1 (40 toks) + chunk 2 (48 toks > 16 -> B2 bulk prefill MUST skip LRU insert!)
+        std::vector<llama_token> p1(40), p2(48);
+        for (size_t i = 0; i < p1.size(); ++i) p1[i] = (llama_token) ((i * 13 + 3) % 126 + 1);
+        for (size_t i = 0; i < p2.size(); ++i) p2[i] = (llama_token) (((40 + i) * 13 + 3) % 126 + 1);
+        (void) decode_tokens_and_get_last_logits(ctx_ref.get(), model.get(), p1, 0);
+        (void) decode_tokens_and_get_last_logits(ctx_pin.get(), model.get(), p1, 0);
+        auto lref_pf = decode_tokens_and_get_last_logits(ctx_ref.get(), model.get(), p2, 40);
+        auto lpin_pf = decode_tokens_and_get_last_logits(ctx_pin.get(), model.get(), p2, 40);
+        {
+            float dm = 0.0f; double dr = 0.0;
+            compare_logits(lref_pf, lpin_pf, dm, dr);
+            check(dm == 0.0f, "Test 16B B2 bulk prefill logits 0.000e+00 bit-exact");
+        }
+        check(kv_pin->flash_streaming_qsa_cache_bytes() == 0,
+              "Test 16B B2 bulk prefill (u=48 > 16) bypassed LRU insertion (0 cached bytes)");
+
+        // B=8 verify batch (n_tokens=8 <= 16 -> MUST warm LRU immediately!)
+        std::vector<llama_token> b8(8);
+        for (size_t i = 0; i < 8; ++i) b8[i] = (llama_token) ((i * 11 + 5) % 126 + 1);
+        auto lref_b8 = decode_tokens_and_get_last_logits(ctx_ref.get(), model.get(), b8, 88);
+        auto lpin_b8 = decode_tokens_and_get_last_logits(ctx_pin.get(), model.get(), b8, 88);
+        {
+            float dm = 0.0f; double dr = 0.0;
+            compare_logits(lref_b8, lpin_b8, dm, dr);
+            check(dm == 0.0f, "Test 16B B=8 verify batch logits 0.000e+00 bit-exact");
+        }
+        check(kv_pin->flash_streaming_qsa_cache_bytes() > 0,
+              "Test 16B B=8 verify batch (u=8 <= 16) warmed QSA LRU cache immediately");
+
+        // Pressure spike -> releases QSA LRU capacity to 0
+        setenv("LLAMA_MOE_TEST_MEMAVAIL_KB", "400000", 1); // 390 MiB < low_mb=1000
+        setenv("LLAMA_MOE_TEST_NOW_MS", "1000", 1);
+        check(llama_moe_pressure_step(ctx_pin.get(), 1000, 2200, 400, 500) > 0,
+              "Test 16B pressure spike freed QSA LRU cache");
+        check(kv_pin->flash_streaming_qsa_cache_capacity_bytes() == 0 &&
+              kv_pin->flash_streaming_qsa_cache_bytes() == 0,
+              "Test 16B pressure spike set QSA LRU capacity and live bytes to 0");
+
+        // Partial RAM recovery: avail_kb >= reserve_kb (2600 MiB) but < reserve_kb + 4 MiB -> NOT restored yet!
+        setenv("LLAMA_MOE_TEST_MEMAVAIL_KB", "2663424", 1); // 2601 MiB < 2604 MiB
+        setenv("LLAMA_MOE_TEST_NOW_MS", "2000", 1);
+        (void) llama_moe_pressure_step(ctx_pin.get(), 1000, 2200, 400, 500);
+        check(kv_pin->flash_streaming_qsa_cache_capacity_bytes() == 0,
+              "Test 16B QSA LRU stays 0 when headroom < reserve_kb + qsa_default_kb");
+
+        // Full headroom recovery (2610 MiB >= 2604 MiB) -> restores QSA LRU even though streaming_pinned == true!
+        setenv("LLAMA_MOE_TEST_MEMAVAIL_KB", "2672640", 1); // 2610 MiB >= 2604 MiB
+        setenv("LLAMA_MOE_TEST_NOW_MS", "3000", 1);
+        (void) llama_moe_pressure_step(ctx_pin.get(), 1000, 2200, 400, 500);
+        check(llama_context_get_pressure_stats(ctx_pin.get()).kv_offload_mode == LLAMA_KV_OFFLOAD_MODE_STREAMING,
+              "Test 16B streaming_pinned stayed in STREAMING mode");
+        check(kv_pin->flash_streaming_qsa_cache_capacity_bytes() == cap_orig,
+              "Test 16B RAM recovery restored QSA LRU capacity to 4 MiB even with streaming_pinned == true!");
+
+        // Next decode steps re-warm QSA LRU + leave dirty tail blocks, and remain 0.000e+00 bit-exact!
+        auto [rt, rl] = greedy_continue(ctx_ref.get(), model.get(), argmax_token(lref_b8), 96, 5);
+        auto [pt, pl] = greedy_continue(ctx_pin.get(), model.get(), argmax_token(lpin_b8), 96, 5);
+        {
+            float dm = 0.0f; double dr = 0.0;
+            compare_logits(rl, pl, dm, dr);
+            check(dm == 0.0f && pt == rt, "Test 16B post-QSA-restore decode logits 0.000e+00 bit-exact");
+        }
+        check(kv_pin->flash_streaming_qsa_cache_bytes() > 0,
+              "Test 16B QSA LRU re-populated after Step R2 restore");
+
+        // Check pwrite_syscalls & fdatasync_calls stats aggregation before & after disable_flash_streaming()!
+        const auto sst_before = kv_pin->flash_streaming_stats();
+        check(sst_before.pwrite_syscalls > 0 && sst_before.fdatasync_calls == 0,
+              "Test 16B flash_streaming_stats reports pwrite_syscalls > 0 and fdatasync_calls == 0");
+
+        // disable_flash_streaming() with unflushed dirty tail blocks (101 tokens % 8 == 5!) MUST be 0.000e+00 bit-exact!
+        check(llama_context_kv_flash_restore(ctx_pin.get()), "Test 16B disable_flash_streaming succeeded");
+        const auto sst_after = kv_pin->flash_streaming_stats();
+        check(sst_after.pwrite_syscalls >= sst_before.pwrite_syscalls &&
+              sst_after.fdatasync_calls == sst_before.fdatasync_calls,
+              "Test 16B teardown_flash_streamer_files preserved pwrite_syscalls & fdatasync_calls in accum_stream_stats");
+
+        auto [rt2, rl2] = greedy_continue(ctx_ref.get(), model.get(), rt.back(), 101, 4);
+        auto [pt2, pl2] = greedy_continue(ctx_pin.get(), model.get(), pt.back(), 101, 4);
+        {
+            float dm = 0.0f; double dr = 0.0;
+            compare_logits(rl2, pl2, dm, dr);
+            check(dm == 0.0f && pt2 == rt2,
+                  "Test 16B post-disable_flash_streaming() after dirty tail blocks is 0.000e+00 bit-exact");
+        }
+
+        // Case 2: streaming_pinned == false where full resident KV restore cannot yet fit
+        //         (avail_kb < reserve_kb + need_kv_kb), while avail_kb >= reserve_kb + qsa_default_kb:
+        //         QSA LRU MUST still restore even though full KV remains in STREAMING mode!
+        reset_pressure_env();
+        setenv("LLAMA_KV_OFFLOAD_MIN_BYTES", "1024", 1);
+        setenv("LLAMA_KV_OFFLOAD_QSA_MIN_TOKENS", "24", 1);
+        setenv("LLAMA_QWEN4_KV_QSA_CACHE_MB", "1", 1); // 1 MiB QSA cap
+        {
+            // 4 FA layers * 4096 * (256 + 256) B = 8 MiB full KV -> streaming saves ~2 MiB (> 1 MiB QSA cap!)
+            auto cp_np = make_qwen4_cparams(4096, GGML_TYPE_F16, /*paged=*/false);
+            cp_np.n_threads = 1;
+            cp_np.n_threads_batch = 1;
+            llama_context_ptr ctx_unpin(llama_init_from_model(model.get(), cp_np));
+            llama_context_set_kv_offload_dir(ctx_unpin.get(), tmp_dir.c_str());
+            (void) decode_tokens_and_get_last_logits(ctx_unpin.get(), model.get(), p1, 0);
+            const size_t off_bytes = llama_context_kv_flash_offload(ctx_unpin.get(), false);
+            check(off_bytes > 1ull * 1024ull * 1024ull, "Test 16B Case 2 unpinned streaming saved > 1 MiB");
+            auto * hmem_unpin = dynamic_cast<llama_memory_hybrid_idx *>(ctx_unpin->get_memory());
+            llama_kv_cache * kv_unpin = hmem_unpin ? hmem_unpin->get_mem_attn() : nullptr;
+            check(kv_unpin && kv_unpin->flash_streaming_qsa_cache_capacity_bytes() == 1ull * 1024ull * 1024ull,
+                  "Test 16B Case 2 initial QSA cap == 1 MiB");
+
+            // Pressure spike releases QSA cache to 0
+            setenv("LLAMA_MOE_TEST_MEMAVAIL_KB", "400000", 1);
+            setenv("LLAMA_MOE_TEST_NOW_MS", "1000", 1);
+            (void) llama_moe_pressure_step(ctx_unpin.get(), 1000, 2200, 400, 0);
+            check(kv_unpin->flash_streaming_qsa_cache_capacity_bytes() == 0,
+                  "Test 16B Case 2 pressure released QSA cap to 0");
+
+            // Give headroom = reserve_kb (2600 MiB) + 1024 KiB (1 MiB):
+            //   - Enough for QSA LRU (1 MiB <= 1 MiB headroom)
+            //   - NOT enough for full KV resident restore (off_bytes ~2 MiB > 1 MiB headroom), even with cooldown=0!
+            setenv("LLAMA_MOE_TEST_MEMAVAIL_KB", "2663424", 1); // 2601 MiB == reserve(2600) + 1 MiB
+            setenv("LLAMA_MOE_TEST_NOW_MS", "2000", 1);
+            (void) llama_moe_pressure_step(ctx_unpin.get(), 1000, 2200, 400, 0);
+            check(llama_context_get_pressure_stats(ctx_unpin.get()).kv_offload_mode == LLAMA_KV_OFFLOAD_MODE_STREAMING,
+                  "Test 16B Case 2 remains in STREAMING because full KV restore cannot yet fit");
+            check(kv_unpin->flash_streaming_qsa_cache_capacity_bytes() == 1ull * 1024ull * 1024ull,
+                  "Test 16B Case 2 restored QSA LRU capacity to 1 MiB even when full KV cannot yet fit!");
+        }
+
+        // Case 3: Explicit LLAMA_QWEN4_KV_QSA_CACHE_MB=0 MUST stay 0 across pressure -> recovery!
+        reset_pressure_env();
+        setenv("LLAMA_KV_OFFLOAD_DIR", tmp_dir.c_str(), 1);
+        setenv("LLAMA_KV_STREAMING", "1", 1);
+        setenv("LLAMA_QWEN4_KV_QSA_CACHE_MB", "0", 1);
+        llama_context_ptr ctx_env0(llama_init_from_model(model.get(), cparams));
+        unsetenv("LLAMA_KV_STREAMING");
+        unsetenv("LLAMA_KV_OFFLOAD_DIR");
+        unsetenv("LLAMA_QWEN4_KV_QSA_CACHE_MB");
+
+        auto * hmem_env0 = dynamic_cast<llama_memory_hybrid_idx *>(ctx_env0->get_memory());
+        llama_kv_cache * kv_env0 = hmem_env0 ? hmem_env0->get_mem_attn() : nullptr;
+        check(kv_env0 && kv_env0->is_flash_streaming(), "Test 16B env=0 streaming active");
+        check(kv_env0->flash_streaming_qsa_cache_capacity_bytes() == 0, "Test 16B env=0 initial cap == 0");
+
+        setenv("LLAMA_MOE_TEST_MEMAVAIL_KB", "400000", 1);
+        setenv("LLAMA_MOE_TEST_NOW_MS", "1000", 1);
+        (void) llama_moe_pressure_step(ctx_env0.get(), 1000, 2200, 400, 500);
+        setenv("LLAMA_MOE_TEST_MEMAVAIL_KB", "8000000", 1);
+        setenv("LLAMA_MOE_TEST_NOW_MS", "2000", 1);
+        (void) llama_moe_pressure_step(ctx_env0.get(), 1000, 2200, 400, 500);
+        check(kv_env0->flash_streaming_qsa_cache_capacity_bytes() == 0 &&
+              kv_env0->flash_streaming_qsa_cache_bytes() == 0,
+              "Test 16B explicit LLAMA_QWEN4_KV_QSA_CACHE_MB=0 stays strictly 0 after pressure -> recovery");
+    }
+
+    reset_pressure_env();
+    check(count_files_in_dir(tmp_dir) == 0, "Test 16 zero leaked backing files");
+}
+
 int main() {
     llama_backend_init();
     llama_log_set([](ggml_log_level level, const char * text, void *) {
@@ -1701,6 +2003,7 @@ int main() {
         test_idle_evict_ensure_resident_and_failure_recovery(tmp_dir);
         test_b2_qsa_hot_block_cache_e2e_and_pressure_release(tmp_dir);
         test_upfront_auto_streaming_1m_and_b2_prefill(tmp_dir);
+        test_qsa_lru_sizing_restore_and_dirty_wb_e2e(tmp_dir);
     } catch (const std::exception & e) {
         std::fprintf(stderr, "UNHANDLED EXCEPTION: %s\n", e.what());
         ++g_fail;
