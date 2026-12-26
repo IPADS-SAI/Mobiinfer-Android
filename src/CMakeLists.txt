@@ -16,6 +16,12 @@ add_library(llama
             llama-batch.cpp
             llama-chat.cpp
             llama-context.cpp
+            llama-context-internal.h
+            llama-context-graph.cpp
+            llama-context-output.cpp
+            llama-context-state.cpp
+            llama-context-moe.cpp
+            llama-context-api.cpp
             llama-cparams.cpp
             llama-grammar.cpp
             llama-graph.cpp
