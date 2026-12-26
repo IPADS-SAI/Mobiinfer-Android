@@ -23,6 +23,19 @@ inline constexpr int64_t kGiB                = 1024LL * 1024LL * 1024LL;
 inline constexpr int64_t kRamTier12GbBytes   = 11000000000LL;
 inline constexpr int64_t kRamTier16GbBytes   = 14000000000LL;
 
+// High-VMEM (>= v81) >= 16 GB MBUF total policy:
+//   - Policy floor stays at the proven 6144 MiB baseline when MemAvailable is
+//     unknown or under HyperOS/Android multitasking pressure (this is a policy
+//     floor, not a guaranteed OS reserve below 6144 MiB).
+//   - Optional expansion above 6144 MiB scales up in 256 MiB steps to 8192 MiB
+//     only when MemAvailable exceeds the 2.5 GiB expansion reserve target,
+//     unlocking full zero-eviction residency for Krea 2 Turbo Q4 at 512x512
+//     (7.65 GiB) and 6.99 GiB (26/28 main blocks, -82% eviction) at 1024x1024.
+inline constexpr int64_t kHighVmem16GbBaseTotalMiB   = 6144LL;
+inline constexpr int64_t kHighVmem16GbMaxTotalMiB    = 8192LL;
+inline constexpr int64_t kHighVmem16GbOsReserveBytes = 2560LL * kMiB;
+inline constexpr int64_t kHighVmem16GbTotalStepMiB   = 256LL;
+
 // Measured conv2dhmx VAE decode compute buffers at 1024x1024 (and tile sizes):
 //   Untiled 1024x1024: ~2.75 GiB compute buffer -> 8.28 s (4.12x vs 49-tile)
 //   576px, overlap=0.25 (2x2 = 4 tiles):  ~892 MiB -> 10.32 s (3.31x)
@@ -188,10 +201,22 @@ inline int64_t default_arch_mbuf_dyn_bytes(const std::string & hexagon_arch) {
     return (ver > 0 && ver < 79) ? (256LL * kMiB) : (512LL * kMiB);
 }
 
+inline int64_t resolve_high_vmem_16gb_total_mib(int64_t mem_avail_bytes) {
+    if (mem_avail_bytes <= kHighVmem16GbOsReserveBytes) {
+        return kHighVmem16GbBaseTotalMiB;
+    }
+    const int64_t headroom_mib = (mem_avail_bytes - kHighVmem16GbOsReserveBytes) / kMiB;
+    const int64_t quantized =
+        (headroom_mib / kHighVmem16GbTotalStepMiB) * kHighVmem16GbTotalStepMiB;
+    return std::clamp(quantized, kHighVmem16GbBaseTotalMiB, kHighVmem16GbMaxTotalMiB);
+}
+
 // Scoped MBUF & OPPOLL policy for libimagegen.so:
 // - Passes effective MBUF directly through imagegen_init_with_mbuf() (PR #445
 //   sd_set_hexagon_mbuf), never mutating process-global GGML_HEXAGON_MBUF.
-// - On v81/v85 >= 16 GB: "3072M,1536M,6144M" (unlocks untiled 2.75 GiB VAE).
+// - On v81/v85 >= 16 GB: "3072M,1536M,<6144..8192>M" with a 6144M policy floor
+//   and optional expansion above 6144M gated by a 2.5 GiB MemAvailable target
+//   (defaults to 6144M when mem_avail_bytes <= 0 or under multitasking pressure).
 // - On v81/v85 12 GB:    "1536M,1536M,5120M" (supports 576px 4-tile VAE).
 // - On v73/v75/v79:      "" (defers to PR #445's arch-generation defaults while
 //   reporting the matching arch dyn cap for adaptive VAE tiling).
@@ -200,7 +225,8 @@ inline ImagegenHexagonEnvPolicy resolve_imagegen_hexagon_env(
         int64_t phys_ram_bytes,
         const std::string & hexagon_arch,
         const std::string & prop_mbuf_override,
-        const std::string & prop_oppoll_override) {
+        const std::string & prop_oppoll_override,
+        int64_t mem_avail_bytes = 0) {
     ImagegenHexagonEnvPolicy out;
     if (!prop_mbuf_override.empty()) {
         out.mbuf = prop_mbuf_override;
@@ -209,7 +235,8 @@ inline ImagegenHexagonEnvPolicy resolve_imagegen_hexagon_env(
         out.mbuf_dyn_bytes = parsed_dyn > 0 ? parsed_dyn : default_arch_mbuf_dyn_bytes(hexagon_arch);
     } else if (is_high_vmem_hexagon_arch(hexagon_arch)) {
         if (phys_ram_bytes >= kRamTier16GbBytes) {
-            out.mbuf = "3072M,1536M,6144M";
+            const int64_t total_mib = resolve_high_vmem_16gb_total_mib(mem_avail_bytes);
+            out.mbuf = "3072M,1536M," + std::to_string(total_mib) + "M";
             out.mbuf_dyn_bytes = 3072LL * kMiB;
         } else if (phys_ram_bytes >= kRamTier12GbBytes) {
             out.mbuf = "1536M,1536M,5120M";

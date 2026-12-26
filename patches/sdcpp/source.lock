@@ -5,9 +5,9 @@
   "base_tree": "602498e78d1b02dc6cbaf634ed1fe3e4acf9b819",
   "compat_patch_count": 5,
   "compat_tree": "55d525b7ef347ac7d739548d36bcb9c8cf25e659",
-  "source_tree": "fb60f63aee7cb95f3cdf6ea72c7c0ab14461933d",
+  "source_tree": "08ba79e3cc130925ddd8b7d5a2fe7b934cf452b4",
   "series_file": "series",
-  "series_sha256": "e26e163808b9df684d62b36394ed5d4f92f100025f2a68f95702502fa34f4710",
+  "series_sha256": "ec028bf11e4dbc21e0bbbaa14d1ce8e56d33b0b7f7d6a6d98b288465b1e24441",
   "patches": [
     {
       "name": "10-ggml-core.patch",
@@ -76,6 +76,10 @@
     {
       "name": "101-hexagon-unsupported-revision.patch",
       "sha256": "4b7ca726728eb4d20e96b749e3b67d16caefd73f21e154ece95ec183dbdbd4a5"
+    },
+    {
+      "name": "102-krea2-prelude-cut-and-graph-cache.patch",
+      "sha256": "cea1eee7a5ac504b06d1f5fc5cb53ae5bf6d8e8810f641fc508770b2ad2b918b"
     }
   ],
   "features": {

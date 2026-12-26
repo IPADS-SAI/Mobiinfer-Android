@@ -29,3 +29,12 @@ fi
     -o "$TMP/test-memory-policy"
 
 "$TMP/test-memory-policy"
+
+if [[ -f "$REPO_ROOT/tools/imagegen/test_sd_graph_cache.cpp" && \
+      -f "$SDCPP_SOURCE_DIR/ggml/src/ggml-hexagon/ggml-hexagon-sd-graph-cache.h" ]]; then
+    "$CXX" -std=c++17 -O2 -Wall -Wextra -Werror \
+        -I "$SDCPP_SOURCE_DIR/ggml/src/ggml-hexagon" \
+        "$REPO_ROOT/tools/imagegen/test_sd_graph_cache.cpp" \
+        -o "$TMP/test-sd-graph-cache"
+    "$TMP/test-sd-graph-cache"
+fi

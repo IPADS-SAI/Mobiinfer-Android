@@ -416,7 +416,8 @@ static AndroidImagegenRuntimeSelection resolve_android_imagegen_runtime(
     AndroidImagegenRuntimeSelection sel;
     const auto init_props = mobiinfer::read_android_imagegen_init_props();
     sel.policy = imagegen_policy::resolve_imagegen_hexagon_env(
-            totalPhysicalRamBytes(), hexagon_arch, prop_mbuf, init_props.oppoll_raw);
+            totalPhysicalRamBytes(), hexagon_arch, prop_mbuf, init_props.oppoll_raw,
+            memAvailableBytes());
     sel.oppoll = parse_oppoll_override(sel.policy.oppoll);
 
     sel.profile     = parse_profile_override(init_props.profile_raw);
@@ -557,9 +558,10 @@ static jboolean init_imagegen_locked(
 
     const bool first_backend_init = !g_backend_env_latched.load(std::memory_order_acquire);
     if (first_backend_init) {
-        crit("imagegen runtime config: arch=%s ram=%lldMB MBUF=%s(%s) oppoll=%d(%s) profile=%d batch_stats=%d",
+        crit("imagegen runtime config: arch=%s ram=%lldMB avail=%lldMB MBUF=%s(%s) oppoll=%d(%s) profile=%d batch_stats=%d",
              arch.empty() ? "auto" : arch.c_str(),
              static_cast<long long>(totalPhysicalRamBytes() / imagegen_policy::kMiB),
+             static_cast<long long>(memAvailableBytes() / imagegen_policy::kMiB),
              effective_mbuf.empty() ? "arch-default" : effective_mbuf.c_str(),
              rt_sel.policy.mbuf_overridden ? "override" : "auto",
              rt_sel.oppoll, rt_sel.policy.oppoll_overridden ? "override" : "auto",
