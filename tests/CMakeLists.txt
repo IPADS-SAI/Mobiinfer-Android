@@ -1244,6 +1244,8 @@ set(MOBI_L0_CTESTS
     test-spec-runtime-config
     test-vulkan-pipeline
     test-vulkan-uma
+    test-vulkan-uma-async
+    test-vulkan-uma-transfer
 )
 
 # Non-bug sanitizer-environment exclusions (all covered by non-ASAN `mobi-l0` host job):
