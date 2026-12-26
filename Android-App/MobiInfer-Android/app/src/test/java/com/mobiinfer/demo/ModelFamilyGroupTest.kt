@@ -199,11 +199,37 @@ class ModelFamilyGroupTest {
             ModelFamilyGroup.resolveActiveTier(qwen4Merged, null, "other-model", bothReady).id
         )
 
+        // When ONLY a retired tier is READY (no active tier downloaded/selected/pinned), focus it.
+        val retiredOnlyReady = mapOf(
+            "qwen4-35b-a3b" to ModelRowUi(state = ModelRowState.READY),
+        )
+        assertEquals(
+            "qwen4-35b-a3b",
+            ModelFamilyGroup.resolveActiveTier(qwen4Merged, null, "other-model", retiredOnlyReady).id
+        )
+
         // When the currently selected model is an installed retired tier, focus it inside the Qwen4 card.
         assertEquals(
             "qwen4-35b-a3b",
             ModelFamilyGroup.resolveActiveTier(qwen4Merged, null, "qwen4-35b-a3b", bothReady).id
         )
+
+        // GPU/CPU standardVariant Qwen4 resolves active tier chip label to Q2K_FAST (not IQ2_PURE_NPU)
+        // when paired with an installed retired Q2_K standardVariant.
+        for (backend in listOf(RuntimeBackend.GPU_VULKAN, RuntimeBackend.CPU)) {
+            val nonNpuModels = ModelInfo.availableModelsFor(
+                backend = backend,
+                includeInstalledRetired = { true },
+            ).filter { !it.isImage }
+            val qwen4Std = ModelFamilyGroup.group(nonNpuModels).first { it.familyId == "qwen4-35b-a3b" }
+            assertEquals(2, qwen4Std.tiers.size)
+            val activeStd = qwen4Std.tiers[0]
+            val retiredStd = qwen4Std.tiers[1]
+            assertFalse(activeStd.retired)
+            assertTrue(retiredStd.retired)
+            assertEquals("model_tier_q2k_fast", ModelFamilyGroup.tierLabelResNameFor(activeStd))
+            assertEquals("model_tier_q2k_retired", ModelFamilyGroup.tierLabelResNameFor(retiredStd))
+        }
 
         // Unmapped future retired models still stay isolated under retired:<id>.
         val unmappedRetired = ModelInfo.RETIRED_MODELS.first().copy(

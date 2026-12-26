@@ -148,8 +148,15 @@ data class ModelFamilyGroup(
          * Strongly-typed tier chip label key for [model], or null for models
          * that do not belong to a registered multi-tier family.
          */
-        fun tierLabelKeyFor(model: ModelInfo): ModelTierLabelKey? =
-            familyMetaFor(model)?.tierLabelKey
+        fun tierLabelKeyFor(model: ModelInfo): ModelTierLabelKey? {
+            if (!model.retired &&
+                model.id == "qwen4-35b-a3b-iq2-nl-g16" &&
+                model.descriptionResName == "model_desc_qwen4_q2k_std"
+            ) {
+                return ModelTierLabelKey.Q2K_FAST
+            }
+            return familyMetaFor(model)?.tierLabelKey
+        }
 
         /**
          * String resource name for the tier chip label of [model], or null for
@@ -244,12 +251,9 @@ data class ModelFamilyGroup(
 
         /** Resolves the localized tier chip label for [model] via compile-time [ModelTextCatalog]. */
         fun resolveTierLabel(context: Context, model: ModelInfo): String {
-            if (!model.retired && model.id == "qwen4-35b-a3b-iq2-nl-g16" && model.quant == "Q2_K") {
-                return ModelTextCatalog.resolveTierLabel(context, ModelTierLabelKey.Q2K_FAST)
-            }
-            val meta = familyMetaFor(model)
-            if (meta != null) {
-                return ModelTextCatalog.resolveTierLabel(context, meta.tierLabelKey)
+            val key = tierLabelKeyFor(model)
+            if (key != null) {
+                return ModelTextCatalog.resolveTierLabel(context, key)
             }
             return model.quant.ifEmpty { model.displayName }
         }

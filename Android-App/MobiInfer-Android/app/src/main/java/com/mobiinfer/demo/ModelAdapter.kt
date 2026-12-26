@@ -598,7 +598,7 @@ class ModelAdapter(
                         val clickedState = states[tier.id]?.state ?: ModelRowState.NOT_DOWNLOADED
                         userPinnedTierByFamily[group.familyId] = tier.id
                         val isInstalled = clickedState == ModelRowState.READY ||
-                            clickedState == ModelRowState.UPDATE_AVAILABLE
+                            (!tier.retired && clickedState == ModelRowState.UPDATE_AVAILABLE)
                         if (isInstalled && tier.id != currentSelectedId) {
                             val oldFamilyIdx = familyIndexOf(currentSelectedId)
                             currentSelectedId = tier.id
