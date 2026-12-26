@@ -5,6 +5,7 @@
 #include "moe_kvsnap.h"
 #include "moe_pressure_bridge.h"
 #include "android_env_guard.h"
+#include "android_openmp.h"
 #include "android_prop_bridge.h"
 #include "src/llama-thread-affinity.h"
 #include "moe_memory.h"
@@ -41,6 +42,7 @@
 #include <unistd.h>
 
 #ifdef __ANDROID__
+#include <dlfcn.h>
 #include <pthread.h>
 #include <sched.h>
 #endif
@@ -735,14 +737,16 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
             select_cpu_dense();
         }
 
-        const int parsed_cpu_poll = mobiinfer::android_prop_get_int(
-            "debug.mobiinfer.cpu_poll", 0, /*allow_zero=*/true);
-        const uint32_t cpu_poll = static_cast<uint32_t>(std::clamp(parsed_cpu_poll, 0, 100));
-        p.cpuparams.n_threads = p.cpuparams_batch.n_threads = 4;
-        p.cpuparams.poll = p.cpuparams_batch.poll = cpu_poll;
+        const auto cpu_pol = mobiinfer::android_resolve_dense_cpu_thread_policy(
+            impl->backend_code,
+            mobiinfer::android_prop_get("debug.mobiinfer.cpu_poll"));
+        p.cpuparams.n_threads = p.cpuparams_batch.n_threads = cpu_pol.n_threads;
+        p.cpuparams.poll = p.cpuparams_batch.poll = cpu_pol.poll;
 #ifdef __ANDROID__
-        apply_non_prime_cpumask(p.cpuparams);
-        apply_non_prime_cpumask(p.cpuparams_batch);
+        if (cpu_pol.pin_non_prime) {
+            apply_non_prime_cpumask(p.cpuparams);
+            apply_non_prime_cpumask(p.cpuparams_batch);
+        }
 #endif
         const int eff_max_tokens = impl->image_max_tokens > 0 ? impl->image_max_tokens : 64;
         const int eff_min_tokens = impl->image_min_tokens > 0
@@ -2667,7 +2671,19 @@ bool MoeRuntime::start() {
     impl->worker = std::thread([this] {
 #ifdef __ANDROID__
         pthread_setname_np(pthread_self(), "mobiinfer-infer");
-        if (pin_non_prime_enabled()) {
+        // Resolve on the worker after any Vulkan/HTP fallback. The embedded
+        // server has no attached ggml threadpool, so cpuparams.poll alone
+        // cannot set libomp's per-thread wait policy.
+        const auto cpu_policy = mobiinfer::android_resolve_dense_cpu_thread_policy(
+            impl->backend_code, mobiinfer::android_prop_get("debug.mobiinfer.cpu_poll"));
+        const int blocktime_ms = mobiinfer::android_worker_blocktime_ms(
+            cpu_policy, !mobiinfer::android_prop_get("debug.mobiinfer.kmp_blocktime").empty(),
+            mobiinfer::android_env_get("OMP_WAIT_POLICY"));
+        const mobiinfer::ScopedOpenmpBlocktime worker_blocktime(
+            blocktime_ms > 0, blocktime_ms, 0,
+            reinterpret_cast<mobiinfer::ScopedOpenmpBlocktime::SetFn>(dlsym(RTLD_DEFAULT, "kmp_set_blocktime")),
+            reinterpret_cast<mobiinfer::ScopedOpenmpBlocktime::GetFn>(dlsym(RTLD_DEFAULT, "kmp_get_blocktime")));
+        if (cpu_policy.pin_non_prime && pin_non_prime_enabled()) {
             const auto & topo = get_non_prime_topology();
             if (topo.non_prime_count >= 4) {
                 cpu_set_t allowed;

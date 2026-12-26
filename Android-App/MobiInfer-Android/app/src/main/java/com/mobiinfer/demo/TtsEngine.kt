@@ -74,6 +74,7 @@ class TtsEngine private constructor(
                 check(_state.value is TtsState.Uninitialized)
                 _state.value = TtsState.Initializing
                 Log.i(TAG, "Loading native library for TTS...")
+                CpuFeatures.preloadBestGgmlCpu()
                 System.loadLibrary("mobiinfer") // omni_jni is compiled into the same shared lib
                 Log.i(TAG, "TTS native library loaded")
                 // Don't auto-init; wait for loadModel to be called

@@ -34,6 +34,10 @@ object CpuFeatures {
     val hasAsimdHp: Boolean get() = "asimdhp" in features
     val hasFp16: Boolean get() = hasFphp && hasAsimdHp
 
+    @Volatile
+    private var ggmlCpuPreloaded = false
+    private val ggmlCpuPreloadLock = Any()
+
     /**
      * Returns the best available ggml-cpu library name for the current CPU.
      * The returned string can be passed to [System.load] after prepending
@@ -42,6 +46,48 @@ object CpuFeatures {
     fun bestGgmlCpuVariant(): String? {
         if (hasI8mm && hasBf16) return "v86"
         return null
+    }
+
+    /**
+     * Thread-safely preloads the best optimised `libggml-cpu-<variant>.so` once
+     * per process BEFORE any caller invokes `System.loadLibrary("mobiinfer")`.
+     * Because both `libggml-cpu-v86.so` and baseline `libggml-cpu.so` share
+     * SONAME `libggml-cpu.so`, preloading the optimised variant first ensures
+     * Android's dynamic linker satisfies `libmobiinfer.so`'s `DT_NEEDED` with
+     * the `i8mm+bf16` build regardless of whether [LlamaEngine] or [TtsEngine]
+     * initializes first.
+     */
+    fun preloadBestGgmlCpu(): String? = synchronized(ggmlCpuPreloadLock) {
+        val variant = bestGgmlCpuVariant() ?: return null
+        if (ggmlCpuPreloaded) return variant
+        val loaded = preloadGgmlCpuVariant(
+            variant = variant,
+            loadLibrary = { libName -> System.loadLibrary(libName) },
+            onInfo = { msg -> Log.i(TAG, msg) },
+            onWarn = { msg, err -> Log.w(TAG, msg, err) },
+        )
+        if (loaded != null) {
+            ggmlCpuPreloaded = true
+        }
+        loaded
+    }
+
+    internal fun preloadGgmlCpuVariant(
+        variant: String?,
+        loadLibrary: (String) -> Unit,
+        onInfo: (String) -> Unit = {},
+        onWarn: (String, Throwable) -> Unit = { _, _ -> },
+    ): String? {
+        if (variant == null) return null
+        return try {
+            onInfo("Pre-loading optimised ggml-cpu ($variant)")
+            loadLibrary("ggml-cpu-$variant")
+            onInfo("Optimised ggml-cpu ($variant) loaded successfully")
+            variant
+        } catch (e: UnsatisfiedLinkError) {
+            onWarn("Optimised ggml-cpu-$variant not available, using baseline", e)
+            null
+        }
     }
 
     /**
