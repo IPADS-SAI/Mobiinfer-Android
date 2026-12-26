@@ -4953,6 +4953,7 @@ size_t llama_kv_cache::enable_flash_streaming(const std::string & backing_path) 
         flash_streamer              = std::move(new_streamer);
         flash_backing_path          = backing_path;
         qsa_cache_default_bytes     = default_qsa_bytes;
+        qsa_window_limit_bytes      = SIZE_MAX;
         qsa_cache_env_disabled      = qsa_env_disabled;
         qsa_cache_pressure_released = false;
         flash_streaming.store(true, std::memory_order_release);
@@ -5119,6 +5120,40 @@ bool llama_kv_cache::disable_flash_streaming() {
     return true;
 }
 
+size_t llama_kv_cache::unified_bytes(size_t * evictable_qsa) const {
+    size_t bytes = total_size();
+    size_t hot = 0;
+    if (is_flash_streaming()) {
+        std::lock_guard<std::mutex> lk(flash_streamer_mu);
+        if (flash_streamer) {
+            hot = flash_streamer->qsa_cache_bytes();
+            bytes += flash_streamer->staging_ram_bytes() + hot;
+        }
+    }
+    if (evictable_qsa) {
+        *evictable_qsa = hot;
+    }
+    return bytes;
+}
+
+size_t llama_kv_cache::set_unified_qsa_limit(size_t available) {
+    if (!is_flash_streaming()) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lk(flash_streamer_mu);
+    if (!flash_streamer || qsa_cache_env_disabled) {
+        return 0;
+    }
+    // A local window constraint can disappear on the next microbatch.
+    // A system pressure release must wait for its own high watermark.
+    qsa_window_limit_bytes = available;
+    const size_t limit = qsa_cache_pressure_released ? 0 : std::min(available, qsa_cache_default_bytes);
+    if (limit != flash_streamer->qsa_cache_capacity_bytes()) {
+        flash_streamer->set_qsa_cache_bytes(limit);
+    }
+    return limit;
+}
+
 size_t llama_kv_cache::flash_streaming_host_bytes() const {
     std::lock_guard<std::mutex> lk(flash_streamer_mu);
     return (flash_streaming.load(std::memory_order_acquire) && flash_streamer)
@@ -5164,9 +5199,8 @@ size_t llama_kv_cache::release_flash_qsa_cache() {
         return 0;
     }
     const size_t freed    = flash_streamer->qsa_cache_bytes();
-    const size_t prev_cap = flash_streamer->qsa_cache_capacity_bytes();
     flash_streamer->set_qsa_cache_bytes(0);
-    if (!qsa_cache_env_disabled && prev_cap > 0) {
+    if (!qsa_cache_env_disabled && qsa_cache_default_bytes > 0) {
         qsa_cache_pressure_released = true;
     }
     const uint32_t alloc_cells = get_alloc_size();
@@ -5182,11 +5216,12 @@ size_t llama_kv_cache::restore_flash_qsa_cache() {
         qsa_cache_env_disabled || !qsa_cache_pressure_released || qsa_cache_default_bytes == 0) {
         return 0;
     }
-    flash_streamer->set_qsa_cache_bytes(qsa_cache_default_bytes);
+    const size_t restored = std::min(qsa_cache_default_bytes, qsa_window_limit_bytes);
+    flash_streamer->set_qsa_cache_bytes(restored);
     qsa_cache_pressure_released = false;
     LLAMA_LOG_INFO("%s: restored Flash KV QSA hot-block LRU cache capacity to %.2f MiB\n",
-                   __func__, qsa_cache_default_bytes / (1024.0 * 1024.0));
-    return qsa_cache_default_bytes;
+                   __func__, restored / (1024.0 * 1024.0));
+    return restored;
 }
 
 llama_qwen4_kv_streamer::stats llama_kv_cache::flash_streaming_stats() const {

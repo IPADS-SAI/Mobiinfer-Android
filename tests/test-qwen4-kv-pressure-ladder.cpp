@@ -1094,6 +1094,7 @@ static void test_streaming_trim_with_physical_pool(const std::string & tmp_dir) 
         throw std::runtime_error("expected a paged attention cache for Flash KV trim");
     }
     kv->physical_pool = &owner;
+    check(kv->unified_bytes() == sum_memory_breakdown(kv), "resident window has no host streaming charge");
     llama_context_set_kv_offload_dir(ctx.get(), tmp_dir.c_str());
     decode_tokens_and_get_last_logits(ctx.get(), model.get(), { 1, 2, 3, 4 }, 0);
     if (!llama_context_kv_flash_offload(ctx.get(), false) || !kv->is_flash_streaming()) {
@@ -1101,6 +1102,8 @@ static void test_streaming_trim_with_physical_pool(const std::string & tmp_dir) 
     }
 
     const size_t initial = sum_memory_breakdown(kv);
+    check(kv->unified_bytes() == initial + kv->flash_streaming_host_bytes() && kv->unified_bytes() > initial,
+          "unified window covers backend KV and host staging");
     check(kv->reserve(1024), "Flash KV staging reserve succeeded");
     const size_t grown = sum_memory_breakdown(kv);
     const size_t freed = kv->trim();
@@ -1937,6 +1940,21 @@ static void test_qsa_lru_sizing_restore_and_dirty_wb_e2e(const std::string & tmp
         check(kv_pin->flash_streaming_qsa_cache_bytes() > 0,
               "Test 16B B=8 verify batch (u=8 <= 16) warmed QSA LRU cache immediately");
 
+        check(kv_pin->unified_bytes() == sum_memory_breakdown(kv_pin) + kv_pin->flash_streaming_host_bytes(),
+              "unified window includes the live QSA entries exactly once");
+        size_t evictable = 0;
+        const size_t live_cost = kv_pin->unified_bytes(&evictable);
+        check(evictable == kv_pin->flash_streaming_qsa_cache_bytes() && evictable > 0,
+              "unified window distinguishes hot blocks from mandatory staging");
+        check(kv_pin->set_unified_qsa_limit(evictable / 2) == evictable / 2 &&
+              kv_pin->flash_streaming_qsa_cache_bytes() <= evictable / 2,
+              "window contraction evicts excess QSA blocks");
+        check(kv_pin->unified_bytes() - kv_pin->flash_streaming_qsa_cache_bytes() == live_cost - evictable,
+              "contracting the LRU leaves staging and backend charges unchanged");
+        check(kv_pin->set_unified_qsa_limit(SIZE_MAX) == cap_orig &&
+              kv_pin->flash_streaming_qsa_cache_restore_bytes() == 0,
+              "temporary window limits do not request system pressure recovery");
+
         // Pressure spike -> releases QSA LRU capacity to 0
         setenv("LLAMA_MOE_TEST_MEMAVAIL_KB", "400000", 1); // 390 MiB < low_mb=1000
         setenv("LLAMA_MOE_TEST_NOW_MS", "1000", 1);
@@ -1945,6 +1963,8 @@ static void test_qsa_lru_sizing_restore_and_dirty_wb_e2e(const std::string & tmp
         check(kv_pin->flash_streaming_qsa_cache_capacity_bytes() == 0 &&
               kv_pin->flash_streaming_qsa_cache_bytes() == 0,
               "Test 16B pressure spike set QSA LRU capacity and live bytes to 0");
+        check(kv_pin->set_unified_qsa_limit(SIZE_MAX) == 0,
+              "a larger window cannot cancel system pressure");
 
         // Partial RAM recovery: avail_kb >= reserve_kb (2600 MiB) but < reserve_kb + 4 MiB -> NOT restored yet!
         setenv("LLAMA_MOE_TEST_MEMAVAIL_KB", "2663424", 1); // 2601 MiB < 2604 MiB
@@ -1972,6 +1992,16 @@ static void test_qsa_lru_sizing_restore_and_dirty_wb_e2e(const std::string & tmp
         }
         check(kv_pin->flash_streaming_qsa_cache_bytes() > 0,
               "Test 16B QSA LRU re-populated after Step R2 restore");
+        check(kv_pin->set_unified_qsa_limit(0) == 0 && kv_pin->flash_streaming_qsa_cache_bytes() == 0,
+              "a tight window can reclaim the whole cache");
+        kv_pin->release_flash_qsa_cache();
+        check(kv_pin->set_unified_qsa_limit(cap_orig / 2) == 0,
+              "pressure remains binding even when the local limit was zero");
+        check(kv_pin->restore_flash_qsa_cache() == cap_orig / 2 &&
+              kv_pin->flash_streaming_qsa_cache_capacity_bytes() == cap_orig / 2,
+              "system recovery respects the last published window limit");
+        check(kv_pin->set_unified_qsa_limit(SIZE_MAX) == cap_orig,
+              "a later graph can repay the rest of the QSA allowance");
 
         // Check pwrite_syscalls & fdatasync_calls stats aggregation before & after disable_flash_streaming()!
         const auto sst_before = kv_pin->flash_streaming_stats();

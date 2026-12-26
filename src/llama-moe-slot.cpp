@@ -2920,7 +2920,10 @@ size_t llama_moe_slot_runtime::release_unused_frames(size_t target) {
 bool llama_moe_slot_runtime::unified_window_step(size_t headroom, const llama_ubatch & ubatch,
         const llama_kv_cache_context * attn) {
     auto & s = *pimpl;
-    const size_t kv = s.unified_attn->unified_bytes() + s.unified_idx->unified_bytes();
+    size_t hot = 0;
+    const size_t attn_bytes = s.unified_attn->unified_bytes(&hot);
+    // Price mandatory KV first. The QSA LRU is optional and can grow during gather.
+    const size_t kv = attn_bytes - hot + s.unified_idx->unified_bytes();
     const size_t fixed = kv + s.prefill_bank_bytes;
     if (s.chunk_paging) {
         // Use the native Ready pager. Its free transaction checks pins and
@@ -3080,18 +3083,21 @@ bool llama_moe_slot_runtime::unified_window_step(size_t headroom, const llama_ub
         }
         const size_t after = demand + s.chunk_paging_mapped_bytes;
         if (after > s.window_budget) return false;
+        const size_t committed = non_bank + s.chunk_paging_mapped_bytes;
+        const auto plan = llama_unified::plan_banks(s.window_budget, committed, primary_needed);
+        const size_t qsa = s.unified_attn->set_unified_qsa_limit(plan.qsa_room(reserve, pf && bank_loans));
         {
             std::lock_guard<std::mutex> lock(s.pf_delta_alloc_mtx);
             s.window_banks = llama_unified::plan_banks(
-                    s.window_budget, non_bank + s.chunk_paging_mapped_bytes, primary_needed);
+                    s.window_budget, committed + qsa, primary_needed);
             if (pf && bank_loans && !s.window_banks.overlap()) {
                 s.pf_delta_single_bank_requested.store(true, std::memory_order_release);
             }
         }
         if (pf || before != s.pager->resident_chunks() || !s.engram.steps) {
-            moe_log("unified-pager cap=%zu kv=%zu bank=%zu engram=%zu reserve=%zu used=%zu avail=%lld chunks=%d->%d",
-                    s.window_budget, kv, s.prefill_bank_bytes, s.engram.charge, reserve, after,
-                    (long long) avail_kb, before, s.pager->resident_chunks());
+            moe_log("unified-pager cap=%zu kv=%zu bank=%zu engram=%zu reserve=%zu used=%zu avail=%lld chunks=%d->%d qsa_limit=%zu",
+                    s.window_budget, kv + qsa, s.prefill_bank_bytes, s.engram.charge, reserve, after + qsa,
+                    (long long) avail_kb, before, s.pager->resident_chunks(), qsa);
         }
         return true;
     }

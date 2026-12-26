@@ -147,7 +147,10 @@ public:
     bool   reserve(uint32_t min_cells) override;
 
     llama_moe_slot_runtime * physical_pool = nullptr;
-    size_t unified_bytes() const { return total_size(); }
+    // At a synchronized graph boundary, report both the live KV charge and
+    // its evictable subset. total_size() remains a backend-only metric.
+    size_t unified_bytes(size_t * evictable_qsa = nullptr) const;
+    size_t set_unified_qsa_limit(size_t available);
     void set_sync_cb(sync_cb_t cb) override;
 
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
@@ -472,6 +475,7 @@ private:
     uint32_t                                 stream_k_row_bytes = 0;
     uint32_t                                 stream_v_row_bytes = 0;
     size_t                                   qsa_cache_default_bytes     = 0;
+    size_t                                   qsa_window_limit_bytes      = SIZE_MAX;
     bool                                     qsa_cache_env_disabled      = false;
     bool                                     qsa_cache_pressure_released = false;
     std::atomic<size_t>                      stream_saved_bytes{ 0 };

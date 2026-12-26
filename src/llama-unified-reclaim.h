@@ -52,6 +52,13 @@ struct bank_window {
         return primary && primary <= capacity / 2;
     }
 
+    size_t qsa_room(size_t charged, bool two_banks) const {
+        // A late asynchronous top-up can fill both banks after this check.
+        // Protect the primary and every existing mapping in either mode.
+        const size_t target = two_banks && overlap() ? primary * 2 : primary;
+        return capacity - std::min(capacity, std::max(charged, target));
+    }
+
     bool drop_optional(size_t charged, size_t available, size_t floor) const {
         return charged > primary && (charged > capacity || available < floor);
     }

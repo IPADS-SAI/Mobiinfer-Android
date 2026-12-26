@@ -384,6 +384,14 @@ int main() {
         const auto exact = llama_unified::plan_banks(19 * unit, unit, 9 * unit);
         CHECK(exact.overlap() && exact.allows(17 * unit, unit, true), "exact two-bank boundary");
         CHECK(!exact.allows(18 * unit, 1, true), "late async chunk would exceed the cap");
+        CHECK(exact.qsa_room(9 * unit, true) == 0, "reserve the second bank before allowing a cache fill");
+        CHECK(exact.qsa_room(9 * unit, false) == 9 * unit, "unused space can hold QSA in single-bank mode");
+        CHECK(exact.qsa_room(11 * unit, false) == 7 * unit, "existing bank mappings take priority");
+        CHECK(exact.qsa_room(19 * unit, true) == 0, "an overcommitted bank cannot underflow the allowance");
+        CHECK(tight.qsa_room(8 * unit, true) == tight.capacity - 9 * unit,
+              "reserve the missing primary chunk, even when overlap is disabled");
+        CHECK(llama_unified::plan_banks(300, 100, 0).qsa_room(0, false) == 200,
+              "decode can spend the remaining budget on hot blocks");
         CHECK(!exact.drop_optional(18 * unit, 4096, 4096), "retain both banks at exact floor");
         CHECK(exact.drop_optional(18 * unit, 4095, 4096), "release overlap under physical pressure");
         CHECK(!exact.drop_optional(9 * unit, 4095, 4096), "primary-only needs expert reclaim");
