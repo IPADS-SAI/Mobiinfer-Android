@@ -30,9 +30,9 @@ def _make_clean_repo(root: Path) -> None:
         root,
         "Android-App/MobiInfer-Android/app/build.gradle.kts",
         """
-private const val MOBI_NDK_VERSION = "27.0.12077973"
-private const val MOBI_CMAKE_VERSION = "4.1.2"
-private const val MOBI_HEXAGON_TOOLS_RELATIVE = "tools/HEXAGON_Tools/19.0.07"
+private val MOBI_NDK_VERSION = "26.1.1234567"
+private val MOBI_CMAKE_VERSION = "3.31.9"
+private val MOBI_HEXAGON_TOOLS_RELATIVE = "tools/HEXAGON_Tools"
 val hexagonToolsRoot = System.getenv("HEXAGON_TOOLS_ROOT")
 android {
     ndkVersion = MOBI_NDK_VERSION
@@ -733,19 +733,19 @@ class SyncStateAfterInterface {
             _make_clean_repo(root)
             self.assertEqual(guards.check_no_mutable_static_and_gradle_ssot(root), [])
 
-            _write(
-                root,
-                "Android-App/MobiInfer-Android/app/build.gradle.kts",
-                """
-private const val MOBI_NDK_VERSION = "27.0.12077973"
-private const val MOBI_CMAKE_VERSION = "4.1.2"
-val hexagonToolsRoot = System.getenv("HEXAGON_TOOLS_ROOT")
-val duplicateHexagonToolsRoot = System.getenv("HEXAGON_TOOLS_ROOT")
-android { ndkVersion = MOBI_NDK_VERSION }
-""",
-            )
-            hits = guards.check_no_mutable_static_and_gradle_ssot(root)
-            self.assertTrue(any(h.rule == "gradle_toolchain_ssot" for h in hits))
+            gradle = root / "Android-App/MobiInfer-Android/app/build.gradle.kts"
+            clean = gradle.read_text(encoding="utf-8")
+            for regression in (
+                clean + 'val other = System.getenv("HEXAGON_TOOLS_ROOT")\n',
+                clean + 'val path = "$sdk/ndk/26.1.1234567"\n',
+                clean + 'val path = "$sdk/cmake/3.31.9/bin/cmake"\n',
+                clean.replace("tools/HEXAGON_Tools", "tools/HEXAGON_Tools/20.0.01"),
+            ):
+                with self.subTest(gradle=regression):
+                    gradle.write_text(regression, encoding="utf-8")
+                    hits = guards.check_no_mutable_static_and_gradle_ssot(root)
+                    self.assertEqual([h.rule for h in hits], ["gradle_toolchain_ssot"])
+            gradle.write_text(clean, encoding="utf-8")
 
             _write(root, "tools/server/server.cpp", "httplib::Server server;\n")
             hits = guards.check_no_mutable_static_and_gradle_ssot(root)
@@ -895,16 +895,32 @@ class DiffRatchetTests(unittest.TestCase):
             )
             self.assertIn("diff_no_static_getenv", [h.rule for h in hits_getenv])
 
-            self.assertEqual(
-                self._run_diff(
-                    root,
-                    rel,
-                    "static thread_local std::vector<int> cache;\n",
-                    1,
-                    ["static thread_local std::vector<int> cache;"],
-                ),
-                [],
-            )
+            for line in (
+                "static thread_local std::vector<int> cache;",
+                "thread_local static std::map<int, int> cache;",
+                "const static std::vector<int> limits = {1, 2};",
+                "static std::vector<int> const limits = {1, 2};",
+                "static std::map<llama_seq_id, uint32_t> build_seq_to_output_row(const llama_ubatch & ubatch, uint32_t row_offset) {",
+                "static std::vector<uint32_t> llama_memory_hybrid_idx_ns(const llama_kv_cache::slot_info_vec_t & sinfos) {",
+                "static void init_quantize_state_counters(quantize_state_impl & qs, std::vector<tensor_metadata> & metadata) {",
+                "static std::vector<std::string> split_csv(const std::string & s) {",
+                "static std::vector<ggml_backend_buffer_t> part_leaf_buffers(const moe_window_arena::part & p);",
+                "static std::vector<int> ids();",
+                "static std::vector<int> ids(int count);",
+            ):
+                with self.subTest(line=line):
+                    self.assertEqual(self._run_diff(root, rel, line + "\n", 1, [line]), [])
+
+            for line in (
+                "static std::vector<int> slots(8);",
+                "static std::vector<int> slots(8, 0);",
+                "static std::map<int, std::vector<int>> cache{};",
+                "static std::vector<const char *> labels = make_labels();",
+                "void update() { static std::vector<int> cache; }",
+            ):
+                with self.subTest(line=line):
+                    hits = self._run_diff(root, rel, line + "\n", 1, [line])
+                    self.assertEqual([h.rule for h in hits], ["diff_no_mutable_static_container"])
 
             # android_env_guard.h itself is exempt
             guard_hdr = "Android-App/MobiInfer-Android/app/src/main/cpp/android_env_guard.h"

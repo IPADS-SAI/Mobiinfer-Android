@@ -403,7 +403,10 @@ QUANT_INT32_NB_RE = re.compile(
 YAML_RUN_KEY_RE = re.compile(r"^(\s*)(?:-\s+)?run\s*:(.*)$")
 YAML_BLOCK_SCALAR_RE = re.compile(r"^[|>][-+]?\d*(?:\s+#.*)?$")
 YAML_OR_TRUE_SWALLOW_RE = re.compile(r"\|\|\s*true\s+(?![#;|&)\n])[^\s#;|&)]")
-STATIC_CONTAINER_RE = re.compile(r"\b(?:std::)?(?:vector|map)\s*<")
+STATIC_CONTAINER_RE = re.compile(
+    r"\b(?P<specifiers>(?:(?:static|inline|volatile|thread_local|const|constexpr|constinit)\s+)+)"
+    r"(?:std::)?(?:vector|map)\s*<[^;{}()]+>\s*(?:volatile\s+)?[A-Za-z_]\w*\s*"
+)
 STATIC_GETENV_RE = re.compile(r"(?<![A-Za-z0-9_.>])(?:std::|::)?getenv\s*\(")
 ANDROID_DATA_PATH_RE = re.compile(r"/data/(?:user/0|data)/")
 
@@ -2383,44 +2386,19 @@ def check_no_mutable_static_and_gradle_ssot(repo_root: Path) -> List[Violation]:
                     "HEXAGON_TOOLS_ROOT must have exactly one environment lookup",
                 )
             )
-        if not re.search(r"\bprivate\s+(?:const\s+)?val\s+MOBI_NDK_VERSION\s*=\s*[\"'][^\"']+[\"']", text):
-            violations.append(
-                Violation("gradle_toolchain_ssot", rel, "missing single MOBI_NDK_VERSION declaration")
-            )
-        if not re.search(r"\bprivate\s+(?:const\s+)?val\s+MOBI_CMAKE_VERSION\s*=\s*[\"'][^\"']+[\"']", text):
-            violations.append(
-                Violation("gradle_toolchain_ssot", rel, "missing single MOBI_CMAKE_VERSION declaration")
-            )
-        if not re.search(
-            r"\bprivate\s+(?:const\s+)?val\s+MOBI_HEXAGON_TOOLS_RELATIVE\s*=\s*[\"'][^\"']+[\"']",
-            text,
+        # Read the selected versions from Gradle so an upgrade only edits one file.
+        for name, value_pattern in (
+            ("MOBI_NDK_VERSION", r"\d+(?:\.\d+)+"),
+            ("MOBI_CMAKE_VERSION", r"\d+(?:\.\d+)+"),
+            ("MOBI_HEXAGON_TOOLS_RELATIVE", r"tools/HEXAGON_Tools"),
         ):
-            violations.append(
-                Violation(
-                    "gradle_toolchain_ssot",
-                    rel,
-                    "missing single MOBI_HEXAGON_TOOLS_RELATIVE declaration",
+            values = re.findall(
+                rf'\bprivate\s+(?:const\s+)?val\s+{name}\s*=\s*"({value_pattern})"', text
+            )
+            if len(values) != 1 or len(re.findall(rf"(?<![\w.]){re.escape(values[0])}(?![\w.])", text)) != 1:
+                violations.append(
+                    Violation("gradle_toolchain_ssot", rel, f"{name} must have exactly one literal source")
                 )
-            )
-        ndk_literals = re.findall(r"(?<![A-Za-z0-9])27\.0\.12077973(?![A-Za-z0-9])", text)
-        cmake_literals = re.findall(r"(?<![A-Za-z0-9])4\.1\.2(?![A-Za-z0-9])", text)
-        if len(ndk_literals) != 1:
-            violations.append(
-                Violation("gradle_toolchain_ssot", rel, "NDK version must have exactly one literal source")
-            )
-        if len(cmake_literals) != 1:
-            violations.append(
-                Violation("gradle_toolchain_ssot", rel, "CMake version must have exactly one literal source")
-            )
-        tools_literals = re.findall(r"(?<![A-Za-z0-9])tools/HEXAGON_Tools/19\.0\.07(?![A-Za-z0-9])", text)
-        if len(tools_literals) != 1:
-            violations.append(
-                Violation(
-                    "gradle_toolchain_ssot",
-                    rel,
-                    "Hexagon tools path must have exactly one literal source",
-                )
-            )
         if not re.search(r"\bndkVersion\s*=\s*MOBI_NDK_VERSION\b", text):
             violations.append(
                 Violation("gradle_toolchain_ssot", rel, "android.ndkVersion must consume MOBI_NDK_VERSION")
@@ -3144,6 +3122,24 @@ def _check_diff_c_abi_exception_containment(
     return violations
 
 
+def _has_mutable_static_container(code: str) -> bool:
+    """Match the declared object, excluding function return and parameter types."""
+    if "static" not in code:
+        return False
+    for match in STATIC_CONTAINER_RE.finditer(code):
+        specifiers = set(match["specifiers"].split())
+        if "static" not in specifiers or specifiers.intersection({"thread_local", "const", "constexpr"}):
+            continue
+        tail = code[match.end():]
+        if not tail or tail.startswith((";", "=", "{", "[", ",")):
+            return True
+        # Parentheses can also introduce a function signature. Require an
+        # expression such as slots(8) or slots(buf.size()) for direct initialization.
+        if re.match(r"\(\s*(?:[\d'\"{+-]|\w+\s*[.(])", tail):
+            return True
+    return False
+
+
 def run_diff_ratchet(
     repo_root: Path,
     added_lines: Sequence[DiffLine],
@@ -3348,20 +3344,15 @@ def run_diff_ratchet(
         # G10: new process-wide mutable containers and static getenv() values make
         # runtime configuration sticky and unsafe across co-resident sessions.
         if not in_tests and (path.startswith("src/") or path.startswith("tools/server/")):
-            container_match = STATIC_CONTAINER_RE.search(code)
-            if container_match:
-                static_match = re.search(r"\bstatic\b", code[: container_match.start()])
-                if static_match:
-                    qualifiers = code[static_match.start() : container_match.start()]
-                    if not re.search(r"\b(?:thread_local|const|constexpr)\b", qualifiers):
-                        violations.append(
-                            Violation(
-                                "diff_no_mutable_static_container",
-                                loc,
-                                "new mutable static std::vector/std::map is forbidden in runtime paths "
-                                "(use instance state or thread_local storage)",
-                            )
-                        )
+            if _has_mutable_static_container(code):
+                violations.append(
+                    Violation(
+                        "diff_no_mutable_static_container",
+                        loc,
+                        "new mutable static std::vector/std::map is forbidden in runtime paths "
+                        "(use instance state or thread_local storage)",
+                    )
+                )
             getenv_match = STATIC_GETENV_RE.search(code)
             static_match = re.search(r"\bstatic\b", code)
             if getenv_match and static_match and static_match.start() < getenv_match.start():
