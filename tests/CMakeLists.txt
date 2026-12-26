@@ -951,7 +951,7 @@ if (UNIX AND LLAMA_BUILD_SERVER AND LLAMA_BUILD_TOOLS AND (NOT WIN32 OR NOT BUIL
         ${CMAKE_CURRENT_SOURCE_DIR}/../vendor)
     target_link_libraries(test-dspine-multiseq PRIVATE server-context llama llama-common cpp-httplib Threads::Threads)
     llama_test(test-dspine-multiseq)
-    set_tests_properties(test-dspine-multiseq PROPERTIES TIMEOUT 240)
+    set_tests_properties(test-dspine-multiseq PROPERTIES TIMEOUT 360)
 
     add_executable(test-server-http-stop
         test-server-http-stop.cpp

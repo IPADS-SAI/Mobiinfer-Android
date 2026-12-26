@@ -272,7 +272,6 @@ struct llama_dspine_step_state {
     std::vector<batch_seq_entry> batch_seqs;
     std::vector<float>           batch_anc_embd_host; // [n_seq * n_embd]
     std::vector<float>           batch_anc_rms_host;  // [n_seq]
-    bool                         batch_all_gdn = false;
 };
 
 // "memory" as in abstract memory for the context
