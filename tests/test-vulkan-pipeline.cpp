@@ -5,6 +5,16 @@
 #include <string>
 #include <thread>
 
+static_assert(!ggml_vk_adreno_coopmat_fits(64, 64, 16, 64), "Adreno 850 first FP16 shape");
+static_assert(!ggml_vk_adreno_coopmat_fits(64, 32, 16, 64), "64 rows exceed the small tile");
+static_assert(!ggml_vk_adreno_coopmat_fits(64, 16, 16, 64), "narrower N still has 64 rows");
+static_assert( ggml_vk_adreno_coopmat_fits(16, 16, 16, 64), "compatible subgroup shape");
+static_assert( ggml_vk_adreno_coopmat_fits(8, 16, 16, 8), "small subgroup");
+static_assert(!ggml_vk_adreno_coopmat_fits(16, 16, 16, 8), "invalid store stride");
+static_assert(!ggml_vk_adreno_coopmat_fits(16, 24, 16, 64), "partial column tile");
+static_assert(!ggml_vk_adreno_coopmat_fits(16, 16, 32, 64), "partial K tile");
+static_assert(!ggml_vk_adreno_coopmat_fits(0, 16, 16, 64), "empty matrix");
+
 static_assert(ggml_vk_adreno_matmul_work_scale(false, 128, 1) == 16, "dense prompt");
 static_assert(ggml_vk_adreno_matmul_work_scale(true, 1, 128) == 16, "broadcast MoE prompt");
 static_assert(ggml_vk_adreno_matmul_work_scale(true, 8, 128) == 16, "expanded MoE prompt");
