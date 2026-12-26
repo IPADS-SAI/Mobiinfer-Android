@@ -224,7 +224,11 @@ static std::string format_kernel_params(const htp_opnode & node) {
         const char * path = "unknown";
         int32_t type = kparams->kernel_type;
         if (type == HTP_FA_KERNEL_HMX) {
-            path = kparams->u.hmx.pipeline ? "hmx-pipe" : "hmx-seq";
+            if ((kparams->flags & HTP_FA_FLAG_QSA_GATHER) != 0) {
+                path = kparams->u.hmx.pipeline ? "hmx-pipe+qsa-gather" : "hmx-seq+qsa-gather";
+            } else {
+                path = kparams->u.hmx.pipeline ? "hmx-pipe" : "hmx-seq";
+            }
         } else if (type == HTP_FA_KERNEL_HVX) {
             path = "hvx";
         }

@@ -1967,7 +1967,8 @@ void htp_fusion_tag_graph(struct ggml_cgraph * graph) {
     }
 
     for (int i = 0; i < graph->n_nodes; i++) {
-        ggml_hexagon_tensor_clear_flags(graph->nodes[i], HTP_TENSOR_FUSEABLE | HTP_TENSOR_HOST_PINNABLE);
+        ggml_hexagon_tensor_clear_flags(graph->nodes[i],
+            HTP_TENSOR_FUSEABLE | HTP_TENSOR_HOST_PINNABLE | HTP_TENSOR_HOST_DUAL_FA_ONLY);
     }
 
     for (int i = 0; i < graph->n_nodes; i++) {
@@ -2107,6 +2108,28 @@ void htp_fusion_tag_graph(struct ggml_cgraph * graph) {
                     ggml_hexagon_tensor_set_flags(const_cast<ggml_tensor *>(add_t),    HTP_TENSOR_FUSEABLE);
                     ggml_hexagon_tensor_set_flags(const_cast<ggml_tensor *>(sc01_t),   HTP_TENSOR_FUSEABLE);
                     ggml_hexagon_tensor_set_flags(const_cast<ggml_tensor *>(tanh_t),   HTP_TENSOR_FUSEABLE);
+
+                    // Tag K/V head-split outputs consumed exclusively by this Dual-FA pair
+                    // (o_sk_fa + o_kv_fa, use_count == 2) with a host-only marker so
+                    // htp_fusion_try_fuse_fa_qsa_gather can fold them ONLY after FA_QSA_STATS succeeds.
+                    const ggml_tensor * o_sk_fa = sqr_sk_t->src[0];
+                    if (o_sk_fa && o_sk_fa->op == GGML_OP_FLASH_ATTN_EXT) {
+                        const ggml_tensor * kv_k = o_kv_fa->src[1];
+                        const ggml_tensor * kv_v = o_kv_fa->src[2];
+                        auto tag_dual_fa_kv = [&](const ggml_tensor * kv, const ggml_tensor * sk_kv) {
+                            if (!kv || kv != sk_kv || kv->view_src != nullptr ||
+                                (kv->op != GGML_OP_CONCAT && kv->op != GGML_OP_CPY) ||
+                                has_view_consumer.count(kv) != 0) {
+                                return;
+                            }
+                            const int exp_uses = (kv->op == GGML_OP_CPY && kv->src[1] == kv) ? 3 : 2;
+                            if (node_uses_eq(kv, exp_uses)) {
+                                ggml_hexagon_tensor_set_flags(const_cast<ggml_tensor *>(kv), HTP_TENSOR_HOST_DUAL_FA_ONLY);
+                            }
+                        };
+                        tag_dual_fa_kv(kv_k, o_sk_fa->src[1]);
+                        tag_dual_fa_kv(kv_v, o_sk_fa->src[2]);
+                    }
                 }
             }
         }
@@ -2295,13 +2318,16 @@ void htp_fusion_tag_graph(struct ggml_cgraph * graph) {
                                     const int c_exp_uses = (c->src[1] == c) ? 2 : 1;
                                     if (c->view_src == nullptr &&
                                         (c->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
-                                        ggml_node_get_use_count(graph, m) == c_exp_uses) {
-                                        const int cat_end = std::min(graph->n_nodes, m + 16);
+                                        ggml_node_get_use_count(graph, m) == c_exp_uses &&
+                                        !has_view_consumer.count(c)) {
+                                        const int cat_end = std::min(graph->n_nodes, m + 32);
                                         for (int p = m + 1; p < cat_end; ++p) {
-                                            const ggml_tensor * cat = graph->nodes[p];
-                                            if (cat->op == GGML_OP_CONCAT && cat->src[0] == c &&
-                                                cat->type == c->type &&
-                                                ggml_get_op_params_i32(cat, 0) == 1) {
+                                            const ggml_tensor * cons = graph->nodes[p];
+                                            if ((cons->op == GGML_OP_CONCAT && cons->src[0] == c &&
+                                                 cons->type == c->type &&
+                                                 ggml_get_op_params_i32(cons, 0) == 1) ||
+                                                (cons->op == GGML_OP_FLASH_ATTN_EXT &&
+                                                 (cons->src[1] == c || cons->src[2] == c))) {
                                                 ggml_hexagon_tensor_set_flags(c, HTP_TENSOR_FUSEABLE);
                                                 break;
                                             }
@@ -8859,6 +8885,228 @@ bool htp_fusion_try_fuse_fa_qsa_stats(
     }
 
     n_ops = 1u;
+    return true;
+}
+
+// Fused Direct Indirect QSA KV Gather 3->1:
+//   ops[0]: HTP_OP_GET_ROWS (HEAD_SPLIT_{Q8_0,F16}[+CONCAT], src0->type == dst->type) -> K_cat
+//   ops[1]: HTP_OP_GET_ROWS (HEAD_SPLIT_{Q8_0,F16}[+CONCAT], same cells & tail flag) -> V_cat
+//   ops[2]: HTP_OP_FLASH_ATTN_EXT (HMX, optional HTP_FA_FLAG_QSA_STATS) consuming (Q, K_cat, V_cat, mask[, sinks])
+// Collapses into 1 HTP_OP_FLASH_ATTN_EXT (flags |= HTP_FA_FLAG_QSA_GATHER) reading
+// k_raw/v_raw directly via cells (+ optional k_blk/v_blk tail) with zero K_cat/V_cat DDR round-trip.
+bool htp_fusion_try_fuse_fa_qsa_gather(
+        const struct ggml_hexagon_session * sess,
+        struct htp_opnode * ops,
+        unsigned int & n_ops,
+        const uint32_t * op_flags,
+        bool after_qsa_stats) {
+    if (!opt_opfusion || !htp_fusion_enabled(HTP_FUSE_FA_QSA_GATHER)) return false;
+    if (htp_session_mdev_count(sess) > 1) return false;
+    if (n_ops != 3u) return false;
+
+    for (unsigned int i = 0u; i < 3u; ++i) {
+        if (op_flags && (op_flags[i] & HTP_OPFLAGS_Q4_DSP_BOUNDARY) != 0u) return false;
+    }
+
+    const htp_opnode & op_k  = ops[0];
+    const htp_opnode & op_v  = ops[1];
+    htp_opnode &       op_fa = ops[2];
+
+    if (op_k.opcode != HTP_OP_GET_ROWS || op_v.opcode != HTP_OP_GET_ROWS ||
+        op_fa.opcode != HTP_OP_FLASH_ATTN_EXT) {
+        return false;
+    }
+    if (op_k.outputs.size() != 1u || op_v.outputs.size() != 1u || op_fa.outputs.empty()) {
+        return false;
+    }
+
+    const auto * kp_k  = op_k.kparams<htp_get_rows_kernel_params>();
+    const auto * kp_v  = op_v.kparams<htp_get_rows_kernel_params>();
+    const auto * kp_fa = op_fa.kparams<htp_fa_kernel_params>();
+
+    auto is_raw_head_split = [](const htp_get_rows_kernel_params * kp, const htp_opnode & op) -> bool {
+        if (kp->kernel_type != HTP_GET_ROWS_KERNEL_HEAD_SPLIT_Q8_0 &&
+            kp->kernel_type != HTP_GET_ROWS_KERNEL_HEAD_SPLIT_F16) {
+            return false;
+        }
+        const bool has_tail = (kp->flags & HTP_GET_ROWS_FLAG_HEAD_SPLIT_CONCAT) != 0u;
+        if (op.inputs.size() != (has_tail ? 3u : 2u)) return false;
+        const ggml_tensor * s0 = op.inputs[0];
+        const ggml_tensor * d0 = op.outputs[0];
+        if (!s0 || !d0 || s0->type != d0->type) return false;
+        if (s0->type != GGML_TYPE_Q8_0 && s0->type != GGML_TYPE_F16) return false;
+        return true;
+    };
+
+    if (!is_raw_head_split(kp_k, op_k) || !is_raw_head_split(kp_v, op_v)) {
+        return false;
+    }
+
+    const bool has_tail_k = (kp_k->flags & HTP_GET_ROWS_FLAG_HEAD_SPLIT_CONCAT) != 0u;
+    const bool has_tail_v = (kp_v->flags & HTP_GET_ROWS_FLAG_HEAD_SPLIT_CONCAT) != 0u;
+    if (has_tail_k != has_tail_v) return false;
+
+    const ggml_tensor * k_raw = op_k.inputs[0];
+    const ggml_tensor * cells = op_k.inputs[1];
+    const ggml_tensor * k_blk = has_tail_k ? op_k.inputs[2] : nullptr;
+    const ggml_tensor * v_raw = op_v.inputs[0];
+    const ggml_tensor * v_blk = has_tail_v ? op_v.inputs[2] : nullptr;
+    const ggml_tensor * k_cat = op_k.outputs[0];
+    const ggml_tensor * v_cat = op_v.outputs[0];
+
+    if (!k_raw || !v_raw || !cells || op_v.inputs[1] != cells) return false;
+    if (has_tail_k && (!k_blk || !v_blk || k_blk->ne[1] != v_blk->ne[1])) return false;
+
+    if (op_fa.inputs.size() < 4u || op_fa.inputs[1] != k_cat || op_fa.inputs[2] != v_cat) {
+        return false;
+    }
+
+    auto kv_can_elide = [after_qsa_stats](const ggml_tensor * t) -> bool {
+        if (!t) return false;
+        if (ggml_hexagon_tensor_is_fuseable(t)) return true;
+        return after_qsa_stats && ggml_hexagon_tensor_is_dual_fa_only(t);
+    };
+    if (!kv_can_elide(k_cat) || !kv_can_elide(v_cat)) return false;
+
+    if (kp_fa->kernel_type != HTP_FA_KERNEL_HMX ||
+        (kp_fa->flags & HTP_FA_FLAG_QSA_GATHER) != 0u ||
+        kp_fa->u.hmx.mask_broadcast == 0 ||
+        kp_fa->max_bias != 0.0f || kp_fa->logit_softcap != 0.0f) {
+        return false;
+    }
+
+    const ggml_tensor * q     = op_fa.inputs[0];
+    const ggml_tensor * mask  = op_fa.inputs[3];
+    const ggml_tensor * sinks = (op_fa.inputs.size() >= 5u) ? op_fa.inputs[4] : nullptr;
+    const ggml_tensor * dst0  = op_fa.outputs[0];
+    const ggml_tensor * dst1  = (op_fa.outputs.size() >= 2u) ? op_fa.outputs[1] : nullptr;
+    if (!q || !mask || !dst0) return false;
+    if (q->ne[3] != 1 || q->ne[1] <= 0 || q->ne[1] > 16) return false;
+
+    const uint32_t DK         = (uint32_t) q->ne[0];
+    const uint32_t DV         = (uint32_t) v_cat->ne[0];
+    const uint32_t n_kv_heads = (uint32_t) k_cat->ne[2];
+    const uint32_t N_pre      = (uint32_t) cells->ne[0];
+    const uint32_t B_tail     = has_tail_k ? (uint32_t) k_blk->ne[1] : 0u;
+    const uint32_t nek1       = N_pre + B_tail;
+
+    if (DK == 0u || DV == 0u || n_kv_heads == 0u || kp_fa->G == 0u ||
+        (uint32_t) q->ne[2] != kp_fa->G * n_kv_heads ||
+        (uint32_t) k_cat->ne[0] != DK || (uint32_t) k_cat->ne[1] != nek1 ||
+        (uint32_t) v_cat->ne[1] != nek1 || (uint32_t) v_cat->ne[2] != n_kv_heads ||
+        N_pre == 0u || N_pre > 4096u || nek1 > 4128u ||
+        mask->type != GGML_TYPE_F16 || mask->nb[0] != sizeof(uint16_t) ||
+        (uint32_t) mask->ne[0] < nek1 || mask->ne[1] < q->ne[1] ||
+        k_raw->ne[0] != (int64_t) DK * n_kv_heads || v_raw->ne[0] != (int64_t) DV * n_kv_heads ||
+        k_raw->ne[1] <= 0 || k_raw->ne[1] >= (int64_t) 0x80000000u || k_raw->ne[1] != v_raw->ne[1] ||
+        k_raw->ne[2] != 1 || k_raw->ne[3] != 1 || v_raw->ne[2] != 1 || v_raw->ne[3] != 1 ||
+        ggml_hexagon_tensor_is_tiled(k_raw) || ggml_hexagon_tensor_is_tiled(v_raw)) {
+        return false;
+    }
+
+    constexpr size_t k_dma_2d_max = 0xFFFFu; // conservative v73+ 2D DMA stride/row-size ceiling
+    const size_t size_k_row        = ggml_row_size(k_raw->type, DK);
+    const size_t size_v_row        = ggml_row_size(v_raw->type, DV);
+    const uint32_t DK_pad          = hex_round_up(DK, 32u);
+    const uint32_t DV_pad          = hex_round_up(DV, 32u);
+    const size_t size_k_row_padded = hex_round_up((size_t) DK_pad * sizeof(uint16_t), 128u);
+    const size_t size_v_row_padded = hex_round_up((size_t) DV_pad * sizeof(uint16_t), 128u);
+    if (size_k_row == 0u || size_v_row == 0u ||
+        k_raw->nb[1] < (size_t) n_kv_heads * size_k_row ||
+        v_raw->nb[1] < (size_t) n_kv_heads * size_v_row ||
+        (size_k_row | k_raw->nb[1] | size_k_row_padded) > k_dma_2d_max ||
+        (size_v_row | v_raw->nb[1] | size_v_row_padded) > k_dma_2d_max) {
+        return false;
+    }
+    if (has_tail_k &&
+        (k_blk->type != k_raw->type || v_blk->type != v_raw->type ||
+         k_blk->ne[0] != DK || k_blk->ne[2] != n_kv_heads || k_blk->ne[3] != 1 ||
+         v_blk->ne[0] != DV || v_blk->ne[2] != n_kv_heads || v_blk->ne[3] != 1 ||
+         k_blk->nb[1] < size_k_row || v_blk->nb[1] < size_v_row ||
+         k_blk->nb[1] > k_dma_2d_max || v_blk->nb[1] > k_dma_2d_max)) {
+        return false;
+    }
+
+    // Ensure multi-chunk QSA gather has pipeline enabled (single-chunk nek1 <= Bc needs only [0] buffers).
+    htp_fa_kernel_params new_kp = *kp_fa;
+    const size_t vtcm_budget    = htp_session_vtcm_size(sess);
+    if (new_kp.Bc == 0u) {
+        return false;
+    }
+    const uint32_t worst_chunks = (nek1 + new_kp.Bc - 1u) / new_kp.Bc;
+    if (worst_chunks == 0u || worst_chunks > 64u) {
+        return false;
+    }
+    if (nek1 > new_kp.Bc && new_kp.u.hmx.pipeline == 0) {
+        if (new_kp.n_hvx < 2u) return false;
+        const size_t pipe_vtcm = hmx_fa_compute_vtcm_usage(
+            new_kp.G, DK_pad, DV_pad, new_kp.Br, new_kp.Bc, new_kp.n_hvx,
+            true, q->type == GGML_TYPE_F32, true, sinks != nullptr, (uint32_t) q->ne[2]);
+        if (pipe_vtcm > vtcm_budget) return false;
+        new_kp.u.hmx.pipeline = 1;
+        new_kp.vtcm_size      = (uint32_t) pipe_vtcm;
+    }
+
+    // Verify scratch (cells + raw mask + active_cols) fits inside k_tile_bytes * (pipeline ? 2 : 1)
+    // and worst-case compacted mask chunks fit inside VTCM mask buffer or conservative DDR spad tail.
+    struct hmx_fa_vtcm_layout L;
+    hmx_fa_vtcm_layout_build(&L, new_kp.G, DK_pad, DV_pad, new_kp.Br, new_kp.Bc, new_kp.n_hvx,
+                             new_kp.u.hmx.pipeline != 0, q->type == GGML_TYPE_F32, true,
+                             sinks != nullptr, (uint32_t) q->ne[2]);
+    if (L.total_bytes > vtcm_budget) return false;
+
+    const size_t idx_elem_size    = (cells->type == GGML_TYPE_I64) ? sizeof(uint64_t) : sizeof(uint32_t);
+    const size_t cells_bytes      = (size_t) N_pre * idx_elem_size;
+    const size_t cells_al         = hex_round_up(cells_bytes, 128u);
+    const size_t mask_row_bytes   = (size_t) nek1 * sizeof(uint16_t);
+    const size_t mask_src_stride  = hex_round_up(mask_row_bytes, 128u);
+    const size_t cols_bytes       = hex_round_up((size_t) nek1 * sizeof(uint16_t), 128u);
+    const size_t scan_scratch     = L.k_tile_bytes * (new_kp.u.hmx.pipeline ? 2u : 1u);
+    const size_t chunk_mask_bytes = (size_t) q->ne[1] * L.mask_buf_row_stride * sizeof(uint16_t);
+    const size_t vtcm_mask_total  = L.m_buf_slot_bytes * HMX_FA_DMA_CACHE_SIZE;
+    // Conservative DDR spad tail floor (HTP_DDR_SPAD_SIZE=512 KiB minus hmx_fa_ddr_spad ~85 KiB).
+    constexpr size_t k_ddr_mask_budget_floor = 256u * 1024u;
+    if (chunk_mask_bytes == 0u) return false;
+    const uint32_t vtcm_max_chunks = (uint32_t) (vtcm_mask_total / chunk_mask_bytes);
+    const uint32_t ddr_max_chunks  = (uint32_t) (k_ddr_mask_budget_floor / chunk_mask_bytes);
+    const uint32_t max_chunks      = (std::min)(64u, (std::max)(vtcm_max_chunks, ddr_max_chunks));
+    if (cells_bytes > k_dma_2d_max ||
+        mask_src_stride > k_dma_2d_max ||
+        (q->ne[1] > 1 && (mask->nb[1] < mask_row_bytes || mask->nb[1] > k_dma_2d_max)) ||
+        cells_al + (size_t) q->ne[1] * mask_src_stride + cols_bytes > scan_scratch ||
+        worst_chunks > max_chunks) {
+        return false;
+    }
+
+    // Ensure outputs do not overlap newly wired raw/cell/tail inputs.
+    const ggml_tensor * new_ins[] = { k_raw, v_raw, cells, k_blk, v_blk };
+    for (const ggml_tensor * in : new_ins) {
+        if (!in) continue;
+        if (htp_tensors_overlap(dst0, in)) return false;
+        if (dst1 && htp_tensors_overlap(dst1, in)) return false;
+    }
+
+    new_kp.flags |= HTP_FA_FLAG_QSA_GATHER;
+    op_fa.set_kparams(new_kp);
+    const size_t need_inputs = has_tail_k ? 8u : 6u;
+    while (op_fa.inputs.size() < need_inputs) {
+        op_fa.inputs.push_back(nullptr);
+    }
+    op_fa.inputs[1] = k_raw;
+    op_fa.inputs[2] = v_raw;
+    op_fa.inputs[5] = cells;
+    if (has_tail_k) {
+        op_fa.inputs[6] = k_blk;
+        op_fa.inputs[7] = v_blk;
+    }
+
+    if (op_k.node) op_fa.fused.push_back(op_k.node);
+    for (const auto * f : op_k.fused) op_fa.fused.push_back(f);
+    if (op_v.node) op_fa.fused.push_back(op_v.node);
+    for (const auto * f : op_v.fused) op_fa.fused.push_back(f);
+
+    ops[0] = std::move(op_fa);
+    n_ops  = 1u;
     return true;
 }
 
