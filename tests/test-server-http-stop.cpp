@@ -314,6 +314,28 @@ void test_recv_with_timeout_handles_wakeup_before_wait() {
     CHECK(elapsed_ms < 500);
 }
 
+void test_reader_idle_timeout_keeps_waiting_task() {
+    server_queue tasks;
+    server_response results;
+    server_response_reader reader(tasks, results, /*polling_interval_seconds=*/10);
+    server_task task(SERVER_TASK_TYPE_COMPLETION);
+    const int task_id = reader.get_new_id();
+    task.id = task_id;
+    reader.post_task(std::move(task));
+
+    const auto start = std::chrono::steady_clock::now();
+    CHECK(reader.next([] { return false; }, /*max_wait_seconds=*/1) == nullptr);
+    const auto wait = std::chrono::steady_clock::now() - start;
+    CHECK(wait >= std::chrono::milliseconds(900) && wait < std::chrono::seconds(5));
+    CHECK(reader.has_next());
+
+    auto result = std::make_unique<server_task_result_error>();
+    result->id = task_id;
+    results.send(std::move(result));
+    const auto next = reader.next([] { return false; }, /*max_wait_seconds=*/1);
+    CHECK(next && next->id == task_id && next->is_error());
+}
+
 } // namespace
 
 int main() {
@@ -322,6 +344,7 @@ int main() {
     test_stop_and_wakeup_unblock_streaming_reader_and_cancel_task();
     test_stop_unblocks_stalled_slow_reader_stream();
     test_recv_with_timeout_handles_wakeup_before_wait();
+    test_reader_idle_timeout_keeps_waiting_task();
 
     std::printf("test-server-http-stop: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;

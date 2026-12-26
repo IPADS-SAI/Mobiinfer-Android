@@ -3,6 +3,7 @@
 
 #include "log.h"
 
+#include <algorithm>
 #include <chrono>
 
 #define QUE_INF(fmt, ...) LOG_INF("que  %12.*s: " fmt, 12, __func__, __VA_ARGS__)
@@ -433,15 +434,15 @@ bool server_response_reader::has_next() const {
     return !cancelled && received_count < id_tasks.size();
 }
 
-// return nullptr if should_stop() is true before receiving a result
-// note: if one error is received, it will stop further processing and return error result
-server_task_result_ptr server_response_reader::next(const std::function<bool()> & should_stop) {
+server_task_result_ptr server_response_reader::next(const std::function<bool()> & should_stop, int max_wait_seconds) {
+    const int64_t deadline_ms = max_wait_seconds > 0 ? ggml_time_ms() + 1000LL * max_wait_seconds : 0;
+    const int poll_seconds = max_wait_seconds > 0 ? std::min(polling_interval_seconds, max_wait_seconds) : polling_interval_seconds;
     while (true) {
         const uint64_t gen = queue_results.get_wakeup_gen();
         if (should_stop && should_stop()) {
             return nullptr;
         }
-        server_task_result_ptr result = queue_results.recv_with_timeout(id_tasks, polling_interval_seconds, &gen);
+        server_task_result_ptr result = queue_results.recv_with_timeout(id_tasks, poll_seconds, &gen);
         if (result == nullptr) {
             // timeout or explicit wakeup, check stop condition
             if (should_stop && should_stop()) {
@@ -449,6 +450,9 @@ server_task_result_ptr server_response_reader::next(const std::function<bool()> 
                 if (time_elapsed_ms > 30000) {
                     SRV_WRN("%s", "request cancelled after 30s, potentially a client-side timeout; please check your client's code\n");
                 }
+                return nullptr;
+            }
+            if (deadline_ms > 0 && ggml_time_ms() >= deadline_ms) {
                 return nullptr;
             }
         } else {
