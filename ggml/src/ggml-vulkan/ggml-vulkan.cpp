@@ -14599,7 +14599,7 @@ static void ggml_backend_vk_set_tensor_2d_async(ggml_backend_t backend, ggml_ten
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
     GGML_ASSERT((tensor->buffer->buft == ggml_backend_vk_get_default_buffer_type(backend) || tensor->buffer->buft == ggml_backend_vk_host_buffer_type()) && "unsupported buffer type");
 
-    if (size == 0) {
+    if (size == 0 || n_copies == 0) {
         return;
     }
 
@@ -14611,20 +14611,32 @@ static void ggml_backend_vk_set_tensor_2d_async(ggml_backend_t backend, ggml_ten
 
     auto dst_offset = vk_tensor_offset(tensor) + tensor->view_offs + offset;
 
-    if (ggml_vk_uma_can_direct_write(
-            ctx->device->uma,
-            buf->ptr != nullptr,
-            buf->memory_property_flags,
-            vk::MemoryPropertyFlags(vk::MemoryPropertyFlagBits::eHostVisible),
-            vk::MemoryPropertyFlags(vk::MemoryPropertyFlagBits::eHostCoherent))) {
-        const bool gpu_busy = !ctx->compute_ctx.expired() || !ctx->transfer_ctx.expired() || ctx->submit_pending;
+    const bool can_direct_write = ggml_vk_uma_can_direct_write(
+        ctx->device->uma,
+        buf->ptr != nullptr,
+        buf->memory_property_flags,
+        vk::MemoryPropertyFlags(vk::MemoryPropertyFlagBits::eHostVisible),
+        vk::MemoryPropertyFlags(vk::MemoryPropertyFlagBits::eHostCoherent));
+    if (can_direct_write) {
+        const ggml_vk_uma_queue_state queue_state {
+            /* .has_pending_compute        = */ !ctx->compute_ctx.expired(),
+            /* .has_pending_transfer       = */ !ctx->transfer_ctx.expired(),
+            /* .submit_pending             = */ ctx->submit_pending,
+            /* .has_unwaited_transfer      = */ ctx->device->async_use_transfer_queue &&
+                                                ctx->transfer_semaphore_last_submitted < ctx->transfer_semaphore.value,
+            /* .almost_ready_fence_pending = */ ctx->almost_ready_fence_pending,
+        };
         vk_buffer pinned_buf = nullptr;
         size_t pinned_offset = 0;
-        if (gpu_busy) {
+        if (ggml_vk_uma_is_context_busy(queue_state)) {
             ggml_vk_host_get(ctx->device, data, pinned_buf, pinned_offset);
         }
-        if (pinned_buf == nullptr) {
-            if (gpu_busy) {
+        const auto action = ggml_vk_uma_plan_async_transfer(can_direct_write, queue_state, pinned_buf != nullptr);
+        if (action != ggml_vk_uma_async_transfer_action::FALLBACK_QUEUE) {
+            if (action == ggml_vk_uma_async_transfer_action::SYNC_THEN_DIRECT) {
+                if (queue_state.has_unwaited_transfer) {
+                    ctx->submit_pending = true;
+                }
                 ggml_vk_synchronize(ctx);
             }
             if (size == stride_tensor && size == stride_data) {
@@ -14695,7 +14707,7 @@ static void ggml_backend_vk_get_tensor_2d_async(ggml_backend_t backend, const gg
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
     GGML_ASSERT((tensor->buffer->buft == ggml_backend_vk_get_default_buffer_type(backend) || tensor->buffer->buft == ggml_backend_vk_host_buffer_type()) && "unsupported buffer type");
 
-    if (size == 0) {
+    if (size == 0 || n_copies == 0) {
         return;
     }
 
@@ -14705,22 +14717,34 @@ static void ggml_backend_vk_get_tensor_2d_async(ggml_backend_t backend, const gg
 
     auto src_offset = vk_tensor_offset(tensor) + tensor->view_offs + offset;
 
-    if (ggml_vk_uma_can_direct_read(
-            ctx->device->uma,
-            buf->ptr != nullptr,
-            buf->memory_property_flags,
-            size * n_copies,
-            vk::MemoryPropertyFlags(vk::MemoryPropertyFlagBits::eHostVisible),
-            vk::MemoryPropertyFlags(vk::MemoryPropertyFlagBits::eHostCoherent),
-            vk::MemoryPropertyFlags(vk::MemoryPropertyFlagBits::eHostCached))) {
-        const bool gpu_busy = !ctx->compute_ctx.expired() || !ctx->transfer_ctx.expired() || ctx->submit_pending;
+    const bool can_direct_read = ggml_vk_uma_can_direct_read(
+        ctx->device->uma,
+        buf->ptr != nullptr,
+        buf->memory_property_flags,
+        size * n_copies,
+        vk::MemoryPropertyFlags(vk::MemoryPropertyFlagBits::eHostVisible),
+        vk::MemoryPropertyFlags(vk::MemoryPropertyFlagBits::eHostCoherent),
+        vk::MemoryPropertyFlags(vk::MemoryPropertyFlagBits::eHostCached));
+    if (can_direct_read) {
+        const ggml_vk_uma_queue_state queue_state {
+            /* .has_pending_compute        = */ !ctx->compute_ctx.expired(),
+            /* .has_pending_transfer       = */ !ctx->transfer_ctx.expired(),
+            /* .submit_pending             = */ ctx->submit_pending,
+            /* .has_unwaited_transfer      = */ ctx->device->async_use_transfer_queue &&
+                                                ctx->transfer_semaphore_last_submitted < ctx->transfer_semaphore.value,
+            /* .almost_ready_fence_pending = */ ctx->almost_ready_fence_pending,
+        };
         vk_buffer pinned_buf = nullptr;
         size_t pinned_offset = 0;
-        if (gpu_busy) {
+        if (ggml_vk_uma_is_context_busy(queue_state)) {
             ggml_vk_host_get(ctx->device, data, pinned_buf, pinned_offset);
         }
-        if (pinned_buf == nullptr) {
-            if (gpu_busy) {
+        const auto action = ggml_vk_uma_plan_async_transfer(can_direct_read, queue_state, pinned_buf != nullptr);
+        if (action != ggml_vk_uma_async_transfer_action::FALLBACK_QUEUE) {
+            if (action == ggml_vk_uma_async_transfer_action::SYNC_THEN_DIRECT) {
+                if (queue_state.has_unwaited_transfer) {
+                    ctx->submit_pending = true;
+                }
                 ggml_vk_synchronize(ctx);
             }
             if (size == stride_tensor && size == stride_data) {

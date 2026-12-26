@@ -450,6 +450,7 @@ llama_test(test-vulkan-pipeline)
 set_tests_properties(test-vulkan-pipeline PROPERTIES TIMEOUT 30)
 
 add_executable(test-vulkan-uma test-vulkan-uma.cpp)
+target_compile_features(test-vulkan-uma PRIVATE cxx_std_17)
 llama_test(test-vulkan-uma)
 set_tests_properties(test-vulkan-uma PROPERTIES TIMEOUT 30)
 
@@ -1230,6 +1231,7 @@ set(MOBI_L0_CTESTS
     test-spec-io-adaptive
     test-spec-runtime-config
     test-vulkan-pipeline
+    test-vulkan-uma
 )
 
 # Non-bug sanitizer-environment exclusions (all covered by non-ASAN `mobi-l0` host job):
