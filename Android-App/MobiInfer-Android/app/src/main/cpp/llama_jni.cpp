@@ -220,6 +220,7 @@ static int detect_htp_sessions(std::string & soc_out) {
 static std::mutex  g_last_error_mutex;
 static std::string g_last_error;
 static std::string g_last_log_error;
+static std::string g_last_backend_log_error;
 static std::string g_soc_model;
 
 static int query_hexagon_arch();
@@ -228,6 +229,7 @@ static void clear_last_error() {
     std::lock_guard<std::mutex> lock(g_last_error_mutex);
     g_last_error.clear();
     g_last_log_error.clear();
+    g_last_backend_log_error.clear();
 }
 
 static void set_last_error(const std::string & msg) {
@@ -237,14 +239,17 @@ static void set_last_error(const std::string & msg) {
 
 static std::string format_last_error() {
     std::string primary;
+    std::string backend_err;
     std::string log_err;
     std::string soc;
     {
         std::lock_guard<std::mutex> lock(g_last_error_mutex);
-        primary = g_last_error;
-        log_err = g_last_log_error;
-        soc     = g_soc_model;
+        primary     = g_last_error;
+        backend_err = g_last_backend_log_error;
+        log_err     = g_last_log_error;
+        soc         = g_soc_model;
     }
+    const std::string & effective_log = !backend_err.empty() ? backend_err : log_err;
     const int arch = query_hexagon_arch();
     std::ostringstream oss;
     oss << "[soc=" << (soc.empty() ? "unknown" : soc)
@@ -252,11 +257,11 @@ static std::string format_last_error() {
         << ", htp=" << g_htp_sessions << "] ";
     if (!primary.empty()) {
         oss << primary;
-        if (!log_err.empty() && primary.find(log_err) == std::string::npos) {
-            oss << " | " << log_err;
+        if (!effective_log.empty() && primary.find(effective_log) == std::string::npos) {
+            oss << " | " << effective_log;
         }
-    } else if (!log_err.empty()) {
-        oss << log_err;
+    } else if (!effective_log.empty()) {
+        oss << effective_log;
     } else {
         return {};
     }
@@ -838,7 +843,13 @@ static void llama_jni_log_callback(enum ggml_log_level level, const char * text,
         }
         if (!line.empty()) {
             jni_utf8::truncate_utf8(line, 256);
+            const bool is_backend_root =
+                line.find("ggml_vulkan:") != std::string::npos ||
+                line.find("ggml-hex:") != std::string::npos;
             std::lock_guard<std::mutex> lock(g_last_error_mutex);
+            if (is_backend_root && g_last_backend_log_error.empty()) {
+                g_last_backend_log_error = line;
+            }
             g_last_log_error = std::move(line);
         }
     }
@@ -2566,6 +2577,7 @@ static int decode_tokens_in_batches(
 }
 
 static int apply_system_prompt(JNIEnv *env, jstring jsystem_prompt, bool keep_state) {
+    clear_last_error();
     if (g_moe_runtime) {
         ScopedJniUtfChars text(env, jsystem_prompt);
         if (!text) {
@@ -2909,6 +2921,7 @@ Java_com_mobiinfer_demo_LlamaEngine_prefillImage(
     return jni_guard::jni_catch_all_or_throw(
         env,
         [&]() -> jint {
+            clear_last_error();
             if (!env || !jimage_data) {
                 LOGe("prefillImage: null env or image byte array");
                 return 2;
@@ -3111,6 +3124,7 @@ Java_com_mobiinfer_demo_LlamaEngine_processUserPrompt(
         jint n_predict
 ) {
 try {
+    clear_last_error();
     g_context_truncated = false;
     reset_dense_diagnostics();
     if (g_moe_runtime) {
