@@ -5,6 +5,8 @@
 
 公开的清单以一条置顶 GitHub issue 的形式呈现，社区同学在该 issue 下声明接任务。
 
+> **项目路线图总览**：关于 MobiInfer-Android 从 `v0.6.x → v0.7.x → v0.8+` 的三阶段技术演进与跨芯片规划（中英双语），请参阅 [ROADMAP.md](./ROADMAP.md)。
+
 ---
 
 ## 0. 一句话总览
