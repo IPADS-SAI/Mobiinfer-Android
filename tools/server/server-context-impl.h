@@ -343,6 +343,7 @@ private:
     common_context_seq_rm_type ctx_dft_seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
 
     common_speculative_ptr spec;
+    int32_t next_draft_slot = 0; // first slot in the next round of verification row allocation
 
     // Optional disk-backed LRU session KV snapshot store for long-document / long-chat prefill skip.
     // Guarded by kv_snapshot_mtx so live reconfiguration from host/JNI threads never races
