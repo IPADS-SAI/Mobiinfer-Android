@@ -980,28 +980,36 @@ class MainActivity : AppCompatActivity() {
             try {
                 prev?.join()
                 if (!engine.isReady) return@launch
+                val allowExternalAgentTools = canAdvertiseExternalAgentTools()
                 val turns = ConversationStore.toHistoryTurns(
                     withContext(ConversationStore.ioDispatcher) {
                         ConversationStore.load(applicationContext, id)
                     }
                 )
                 val toolEnabled = LlamaEngine.isImageToolEnabled(applicationContext)
-                if (agentToolsCoordinator.isAnyToolEnabled()) {
+                if (allowExternalAgentTools && agentToolsCoordinator.isAnyToolEnabled()) {
                     agentToolsCoordinator.syncAndDiscoverEnabledMcpServers()
                 }
-                val toolSchemas = agentToolsCoordinator.composeToolSchemasJson(toolEnabled)
+                val toolSchemas = agentToolsCoordinator.composeToolSchemasJson(
+                    toolEnabled,
+                    allowExternalAgentTools,
+                )
                 if (turns.isEmpty()) {
                     val applied = engine.appliedSystemPrompt
-                    val expected = expectedChatSystemPrompt()
+                    val expected = expectedChatSystemPrompt(allowExternalAgentTools)
                     if (applied != null && applied != expected) {
-                        engine.resetContextWithSystemPrompt(chatSystemPrompt(), toolEnabled, toolSchemas)
+                        engine.resetContextWithSystemPrompt(
+                            chatSystemPrompt(allowExternalAgentTools),
+                            toolEnabled,
+                            toolSchemas,
+                        )
                         CriticalLog.log("chat", "empty restore refreshed stale system prompt")
                     }
                     return@launch
                 }
                 engine.resetAndRestoreConversation(
                     turns = turns,
-                    systemPrompt = chatSystemPrompt(),
+                    systemPrompt = chatSystemPrompt(allowExternalAgentTools),
                     toolEnabled = toolEnabled,
                     toolSchemasOverride = toolSchemas,
                 )
@@ -1061,12 +1069,20 @@ class MainActivity : AppCompatActivity() {
             try {
                 prev?.join()
                 if (!engine.isReady) return@launch
+                val allowExternalAgentTools = canAdvertiseExternalAgentTools()
                 val toolEnabled = LlamaEngine.isImageToolEnabled(applicationContext)
-                if (agentToolsCoordinator.isAnyToolEnabled()) {
+                if (allowExternalAgentTools && agentToolsCoordinator.isAnyToolEnabled()) {
                     agentToolsCoordinator.syncAndDiscoverEnabledMcpServers()
                 }
-                val toolSchemas = agentToolsCoordinator.composeToolSchemasJson(toolEnabled)
-                engine.resetContextWithSystemPrompt(chatSystemPrompt(), toolEnabled, toolSchemas)
+                val toolSchemas = agentToolsCoordinator.composeToolSchemasJson(
+                    toolEnabled,
+                    allowExternalAgentTools,
+                )
+                engine.resetContextWithSystemPrompt(
+                    chatSystemPrompt(allowExternalAgentTools),
+                    toolEnabled,
+                    toolSchemas,
+                )
                 CriticalLog.log("chat", "context cleared and system prompt re-applied")
             } catch (e: CancellationException) {
                 throw e
@@ -1261,26 +1277,36 @@ class MainActivity : AppCompatActivity() {
      * do not know about tools get them as text in the prompt instead.
      */
     private suspend fun applyChatSystemPrompt() {
+        val allowExternalAgentTools = canAdvertiseExternalAgentTools()
         val toolEnabled = LlamaEngine.isImageToolEnabled(applicationContext)
-        if (agentToolsCoordinator.isAnyToolEnabled()) {
+        if (allowExternalAgentTools && agentToolsCoordinator.isAnyToolEnabled()) {
             agentToolsCoordinator.syncAndDiscoverEnabledMcpServers()
         }
         val template = engine.chatTemplate()
         val templateKnowsTools = SystemPrompts.templateSupportsTools(template)
-        val composedSchemas = agentToolsCoordinator.composeToolSchemasJson(toolEnabled)
+        val composedSchemas = agentToolsCoordinator.composeToolSchemasJson(
+            toolEnabled,
+            allowExternalAgentTools,
+        )
         engine.setToolSchemas(
             if (templateKnowsTools) composedSchemas else null
         )
         DebugLogBridge.dump(
             "system-prompt",
             "templateKnowsTools=$templateKnowsTools toolEnabled=$toolEnabled " +
-                "agentTools=${agentToolsCoordinator.isAnyToolEnabled()}\n--- template (head) ---\n" +
+                "agentTools=${agentToolsCoordinator.isAnyToolEnabled()} " +
+                "agentToolsAdvertised=$allowExternalAgentTools\n--- template (head) ---\n" +
                 template?.take(600)
         )
-        engine.setSystemPrompt(chatSystemPrompt())
+        engine.setSystemPrompt(chatSystemPrompt(allowExternalAgentTools))
     }
 
-    private fun expectedChatSystemPrompt(): String {
+    private fun canAdvertiseExternalAgentTools(): Boolean =
+        ::engine.isInitialized && engine.isReady && engine.supportsStructuredAgentToolFollowUp()
+
+    private fun expectedChatSystemPrompt(
+        allowExternalAgentTools: Boolean = canAdvertiseExternalAgentTools(),
+    ): String {
         val ctx = applicationContext
         val language = LocaleManager.currentLanguage(ctx)
         val base = SystemPrompts.chatSystemMessage(
@@ -1291,16 +1317,18 @@ class MainActivity : AppCompatActivity() {
             defaultSteps = LlamaEngine.getImageGenSteps(ctx),
             defaultCfg = LlamaEngine.getImageGenCfg(ctx)
         )
-        return agentToolsCoordinator.composeSystemPrompt(base, language)
+        return agentToolsCoordinator.composeSystemPrompt(base, language, allowExternalAgentTools)
     }
 
-    private fun chatSystemPrompt(): String {
+    private fun chatSystemPrompt(
+        allowExternalAgentTools: Boolean = canAdvertiseExternalAgentTools(),
+    ): String {
         val ctx = applicationContext
         val locale = LocaleManager.currentLanguage(ctx).tag
         val toolEnabled = LlamaEngine.isImageToolEnabled(ctx)
         lastSystemPromptHadImageTool = toolEnabled
-        lastAgentToolsPromptFingerprint = agentToolsCoordinator.promptFingerprint()
-        val prompt = expectedChatSystemPrompt()
+        lastAgentToolsPromptFingerprint = agentToolsCoordinator.promptFingerprint(allowExternalAgentTools)
+        val prompt = expectedChatSystemPrompt(allowExternalAgentTools)
         // The system prompt is the model's only source of truth about the
         // image tool; "it did not call the tool" is almost always this text
         // not having reached it, so keep a copy in the debug log.
@@ -1312,8 +1340,9 @@ class MainActivity : AppCompatActivity() {
             "chat",
             "system prompt built: locale=$locale toolEnabled=$toolEnabled " +
                 "agentTools=${agentToolsCoordinator.isAnyToolEnabled()} " +
+                "agentToolsAdvertised=$allowExternalAgentTools " +
                 "hasToolSection=${prompt.contains(ImageTool.NAME)} " +
-                "toolsJson=${agentToolsCoordinator.composeToolSchemasJson(toolEnabled) != null} " +
+                "toolsJson=${agentToolsCoordinator.composeToolSchemasJson(toolEnabled, allowExternalAgentTools) != null} " +
                 "chars=${prompt.length}"
         )
         return prompt
@@ -2000,8 +2029,9 @@ class MainActivity : AppCompatActivity() {
         )
         val appliedTool = lastSystemPromptHadImageTool
         val appliedAgentFingerprint = lastAgentToolsPromptFingerprint
+        val allowExternalAgentTools = canAdvertiseExternalAgentTools()
         val agentPromptStale = appliedAgentFingerprint != null &&
-            appliedAgentFingerprint != agentToolsCoordinator.promptFingerprint()
+            appliedAgentFingerprint != agentToolsCoordinator.promptFingerprint(allowExternalAgentTools)
         val promptStaleForTool = includeToolPromptCheck && (
             (appliedTool != null && appliedTool != LlamaEngine.isImageToolEnabled(applicationContext)) ||
                 agentPromptStale
@@ -2535,11 +2565,19 @@ class MainActivity : AppCompatActivity() {
                     if (engine.appliedSystemPrompt != expected) {
                         try {
                             val toolEnabled = LlamaEngine.isImageToolEnabled(applicationContext)
-                            if (agentToolsCoordinator.isAnyToolEnabled()) {
+                            val allowExternalAgentTools = canAdvertiseExternalAgentTools()
+                            if (allowExternalAgentTools && agentToolsCoordinator.isAnyToolEnabled()) {
                                 agentToolsCoordinator.syncAndDiscoverEnabledMcpServers()
                             }
-                            val toolSchemas = agentToolsCoordinator.composeToolSchemasJson(toolEnabled)
-                            engine.resetContextWithSystemPrompt(chatSystemPrompt(), toolEnabled, toolSchemas)
+                            val toolSchemas = agentToolsCoordinator.composeToolSchemasJson(
+                                toolEnabled,
+                                allowExternalAgentTools,
+                            )
+                            engine.resetContextWithSystemPrompt(
+                                chatSystemPrompt(allowExternalAgentTools),
+                                toolEnabled,
+                                toolSchemas,
+                            )
                         } catch (e: CancellationException) {
                             throw e
                         } catch (e: Exception) {
@@ -2608,7 +2646,10 @@ class MainActivity : AppCompatActivity() {
                 if (imageCall == null && agentToolsCoordinator.isAnyToolEnabled() &&
                     AgentToolsProtocol.parseAgentToolCalls(response.toString()).isNotEmpty()
                 ) {
-                    runAgentToolsFollowUpLoop(aiMsgId, userMsg, response.toString())
+                    val finalVisible = runAgentToolsFollowUpLoop(aiMsgId, userMsg, response.toString())
+                    if (AssistantReply.parse(finalVisible).answer.isBlank()) {
+                        excludeUserFromHistory = true
+                    }
                 }
             } catch (e: CancellationException) {
                 status = getString(R.string.reply_stopped)
@@ -2617,7 +2658,8 @@ class MainActivity : AppCompatActivity() {
                 throw e
             } catch (e: Exception) {
                 status = formatStreamErrorMessage(e)
-                excludeUserFromHistory = response.isEmpty() || ServerFirstChatBridge.isContextOverflowError(e)
+                val visible = (messages.firstOrNull { it.id == aiMsgId } as? ChatMessage.AiMessage)?.text.orEmpty()
+                excludeUserFromHistory = ServerFirstChatBridge.shouldExcludeUserFromFailedTurn(visible, e)
                 if (generationJob === selfJob) {
                     Toast.makeText(this@MainActivity, status, Toast.LENGTH_LONG).show()
                 }
@@ -2659,80 +2701,110 @@ class MainActivity : AppCompatActivity() {
         aiMsgId: Long,
         rawUserMessage: String,
         initialModelOutput: String,
-    ) {
-        withContext(Dispatchers.Main) {
-            enableInput(false)
-            chatAdapter.setActiveAiMessage(aiMsgId)
-            val idx = messages.indexOfFirst { it.id == aiMsgId }
-            if (idx >= 0) {
-                val cur = messages[idx] as? ChatMessage.AiMessage
-                if (cur != null) {
-                    messages[idx] = cur.copy(
-                        text = AgentToolsProtocol.stripToolCalls(initialModelOutput),
-                        isGenerating = true,
+    ): String {
+        val toolTurnGeneration = engine.currentHistoryGeneration()
+        var latestVisibleText = AgentToolsProtocol.stripToolCalls(initialModelOutput)
+        if (activeReplyMessageId == aiMsgId) {
+            setAiText(aiMsgId, latestVisibleText)
+        }
+
+        try {
+            if (!engine.supportsStructuredAgentToolFollowUp()) {
+                throw UnsupportedOperationException(
+                    "Agent tool follow-up requires Server-First. " +
+                        "The current JNI backend cannot render role:tool or enforce tool_choice=none."
+                )
+            }
+            val outcome = agentToolsCoordinator.runToolLoop(
+                rawUserMessage = rawUserMessage,
+                initialModelOutput = initialModelOutput,
+                onStatusUpdate = { statusLabel ->
+                    withContext(Dispatchers.Main) {
+                        if (activeReplyMessageId == aiMsgId) {
+                            updateAiStatus(aiMsgId, statusLabel)
+                        }
+                    }
+                },
+                onTraceUpdated = { summary, details ->
+                    withContext(Dispatchers.Main) {
+                        if (activeReplyMessageId == aiMsgId) {
+                            updateAiToolActivity(aiMsgId, summary, details)
+                        }
+                    }
+                },
+                runFollowUpTurn = { followUp ->
+                    withContext(Dispatchers.Main) {
+                        if (activeReplyMessageId == aiMsgId) {
+                            updateAiStatus(aiMsgId, null)
+                        }
+                    }
+                    if (!engine.isReady) {
+                        null
+                    } else {
+                        val toolEntries = followUp.results.mapIndexed { idx, result ->
+                            ServerFirstChatBridge.ToolResultEntry(
+                                callId = result.callId,
+                                toolName = result.toolName,
+                                argumentsJson = followUp.requests.getOrNull(idx)?.argumentsJson ?: "{}",
+                                content = result.content,
+                                isError = result.isError,
+                            )
+                        }
+                        val roundRaw = StringBuilder()
+                        var followUpError: Throwable? = null
+                        engine.sendToolResultTurn(
+                            toolResults = toolEntries,
+                            forceFinalSynthesis = followUp.forceFinalSynthesis,
+                        )
+                            .catch { err ->
+                                if (err is CancellationException) throw err
+                                followUpError = err
+                                withContext(Dispatchers.Main) {
+                                    if (activeReplyMessageId == aiMsgId) {
+                                        Toast.makeText(
+                                            this@MainActivity,
+                                            formatStreamErrorMessage(err),
+                                            Toast.LENGTH_LONG,
+                                        ).show()
+                                    }
+                                }
+                            }
+                            .collect { token ->
+                                roundRaw.append(token)
+                                val visible = AgentToolsProtocol.stripToolCalls(roundRaw.toString())
+                                latestVisibleText = visible
+                                withContext(Dispatchers.Main) {
+                                    if (activeReplyMessageId == aiMsgId) {
+                                        setAiText(aiMsgId, visible)
+                                        persistDuringStreaming()
+                                    }
+                                }
+                            }
+                        if (followUpError != null) null else roundRaw.toString()
+                    }
+                },
+            )
+            if (outcome is AgentToolsEngine.LoopOutcome.Completed) {
+                latestVisibleText = AgentToolsProtocol.stripToolCalls(outcome.finalRawOutput)
+                if (activeReplyMessageId == aiMsgId) {
+                    setAiText(aiMsgId, latestVisibleText)
+                }
+            }
+        } finally {
+            // Reconcile only the owning turn's history generation so a detached
+            // conversation switch can never alter the newly active chat's history.
+            withContext(NonCancellable) {
+                runCatchingNonCancellation {
+                    engine.finalizeToolLoopTurn(
+                        finalAssistantText = latestVisibleText,
+                        expectedGeneration = toolTurnGeneration,
                     )
-                    chatAdapter.submitList(messages.toList()) { followStreamingIfAtBottom() }
+                }.onFailure { err ->
+                    Log.w(TAG, "Failed to reconcile engine history after tool loop", err)
                 }
             }
         }
-
-        val outcome = agentToolsCoordinator.runToolLoop(
-            rawUserMessage = rawUserMessage,
-            initialModelOutput = initialModelOutput,
-            onStatusUpdate = { statusLabel ->
-                withContext(Dispatchers.Main) {
-                    updateAiStatus(aiMsgId, statusLabel)
-                }
-            },
-            onTraceUpdated = { summary, details ->
-                withContext(Dispatchers.Main) {
-                    updateAiToolActivity(aiMsgId, summary, details)
-                }
-            },
-            runFollowUpModelTurn = { followUpPrompt ->
-                withContext(Dispatchers.Main) {
-                    updateAiStatus(aiMsgId, null)
-                }
-                if (!engine.isReady) {
-                    null
-                } else {
-                    val roundRaw = StringBuilder()
-                    var followUpError: Throwable? = null
-                    engine.sendUserPrompt(followUpPrompt)
-                        .catch { err ->
-                            if (err is CancellationException) throw err
-                            followUpError = err
-                            withContext(Dispatchers.Main) {
-                                Toast.makeText(
-                                    this@MainActivity,
-                                    formatStreamErrorMessage(err),
-                                    Toast.LENGTH_LONG,
-                                ).show()
-                            }
-                        }
-                        .collect { token ->
-                            roundRaw.append(token)
-                            val visible = AgentToolsProtocol.stripToolCalls(roundRaw.toString())
-                            withContext(Dispatchers.Main) {
-                                val idx = messages.indexOfFirst { it.id == aiMsgId }
-                                if (idx >= 0) {
-                                    val cur = messages[idx] as? ChatMessage.AiMessage
-                                    if (cur != null) {
-                                        messages[idx] = cur.copy(text = visible, isGenerating = true)
-                                    }
-                                }
-                                chatAdapter.updateStreamingText(aiMsgId, visible)
-                                followStreamingIfAtBottom()
-                            }
-                            persistDuringStreaming()
-                        }
-                    if (followUpError != null) null else roundRaw.toString()
-                }
-            },
-        )
-        if (outcome is AgentToolsEngine.LoopOutcome.Completed) {
-            setAiText(aiMsgId, AgentToolsProtocol.stripToolCalls(outcome.finalRawOutput))
-        }
+        return latestVisibleText
     }
 
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
@@ -2811,8 +2883,9 @@ class MainActivity : AppCompatActivity() {
             val appliedAgentFingerprint = lastAgentToolsPromptFingerprint
             val imageToolChanged = appliedTool != null &&
                 appliedTool != LlamaEngine.isImageToolEnabled(applicationContext)
+            val allowExternalAgentTools = canAdvertiseExternalAgentTools()
             val agentToolsChanged = appliedAgentFingerprint != null &&
-                appliedAgentFingerprint != agentToolsCoordinator.promptFingerprint()
+                appliedAgentFingerprint != agentToolsCoordinator.promptFingerprint(allowExternalAgentTools)
             if (imageToolChanged || agentToolsChanged) {
                 lifecycleScope.launch {
                     runCatchingNonCancellation { engine.unloadModel() }

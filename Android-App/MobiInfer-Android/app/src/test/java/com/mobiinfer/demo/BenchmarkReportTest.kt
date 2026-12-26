@@ -325,4 +325,99 @@ class BenchmarkReportTest {
         assertEquals("EAGLE3", label("""{"active_draft_family":"draft-eagle3"}"""))
         assertEquals("Draft", label("""{"active_draft_family":"draft-simple"}"""))
     }
+
+    @Test
+    fun benchmarkTransientThinkingOverrideAlignsServerFirstAndNativeAndRestoresCleanly() = runBlocking {
+        // Reproduces ARCH-08 #1: user has persisted enable_thinking = true, runs in-app
+        // benchmark over Server-First; request MUST serialize enable_thinking=false while
+        // running, and MUST restore persisted thinking (and clear transient override so
+        // future pref changes apply) on completion, cancellation, and failure.
+        for (mode in listOf("ok", "cancel", "fail")) {
+            var persistedThinking = true
+            var nativeThinking = true
+            val thinkingState = ServerFirstChatBridge.ThinkingModeState()
+            val bridge = ServerFirstChatBridge()
+            val capturedServerRequests = mutableListOf<String>()
+
+            val engine = object : BenchmarkRunner.BenchmarkEngine {
+                override val isModelLoaded: Boolean = true
+                override val currentLoadedContextSize: Int = 8192
+
+                override suspend fun clearContext() {
+                    bridge.reset(clearSystemPrompt = true, clearToolSchemas = false)
+                }
+
+                override suspend fun setEnableThinkingTransient(enable: Boolean) {
+                    nativeThinking = thinkingState.setTransient(enable)
+                }
+
+                override suspend fun restoreEnableThinking(savedThinking: Boolean) {
+                    nativeThinking = thinkingState.clearTransient(persistedThinking)
+                }
+
+                override suspend fun resetPerformanceStats() = Unit
+
+                override fun sendUserPrompt(message: String, predictLength: Int): Flow<String> = flow {
+                    val effective = thinkingState.effective(persistedThinking)
+                    assertEquals("Server-First and native thinking must match during benchmark", nativeThinking, effective)
+                    val (req, userMsg) = bridge.buildTurnRequest(
+                        modelId = "qwen4-35b-a3b-q2k",
+                        userText = message,
+                        maxTokens = predictLength,
+                        enableThinking = effective,
+                        temperature = 0.6f,
+                    )
+                    capturedServerRequests += LocalServerChatClient.serializeChatRequest(req)
+                    emit("tok1")
+                    if (mode == "cancel") throw CancellationException("User cancelled")
+                    if (mode == "fail") throw IllegalStateException("Decode failed")
+                    bridge.commitTurn(userMsg, "tok1")
+                }
+
+                override suspend fun readPerformanceStatsSnapshot(): LlamaEngine.NativePerformanceStats =
+                    LlamaEngine.NativePerformanceStats(200.0, 220, 1000.0, 64)
+
+                override fun markSettingsChatSetupPending() = Unit
+            }
+
+            var clockNs = 1_000_000_000L
+            val meta = BenchmarkRunner.RunMetadata(
+                modelName = "Qwen4",
+                modelId = "qwen4",
+                backendLabel = "HTP",
+                deviceLabel = "TestDevice",
+                fallbackContextSize = 8192,
+                memoryBudgetMb = 10200,
+                savedThinking = persistedThinking,
+                speculativeLabel = null,
+                nanoTime = { clockNs += 100_000_000L; clockNs },
+            )
+
+            try {
+                BenchmarkRunner.runWithEngine(engine, meta)
+                assertEquals("ok", mode)
+            } catch (_: CancellationException) {
+                assertEquals("cancel", mode)
+            } catch (_: IllegalStateException) {
+                assertEquals("fail", mode)
+            }
+
+            // During benchmark, persisted pref remained true while Server-First payload sent false.
+            assertTrue("Persisted preference must never be mutated by benchmark", persistedThinking)
+            assertEquals(1, capturedServerRequests.size)
+            val parsedReq = LocalServerChatClient.MinimalJson.parse(capturedServerRequests.single()) as Map<*, *>
+            val kwargs = parsedReq["chat_template_kwargs"] as Map<*, *>
+            assertEquals("mode=$mode must send enable_thinking=false on Server-First", false, kwargs["enable_thinking"])
+
+            // After benchmark exits (regardless of outcome), transient override is cleared and
+            // both paths follow persisted preferences again.
+            assertFalse("mode=$mode must clear transient override on exit", thinkingState.hasTransientOverride())
+            assertTrue("mode=$mode must restore native thinking to persisted true", nativeThinking)
+            assertTrue("mode=$mode must restore effective thinking to persisted true", thinkingState.effective(persistedThinking))
+
+            // Changing persisted pref afterward is not shadowed by any lingering override.
+            persistedThinking = false
+            assertFalse(thinkingState.effective(persistedThinking))
+        }
+    }
 }

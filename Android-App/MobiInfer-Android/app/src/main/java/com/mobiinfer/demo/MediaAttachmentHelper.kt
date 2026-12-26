@@ -27,6 +27,8 @@ internal data class PreparedImage(
     val rawRgbBytes: ByteArray? = null,
     val rawRgbWidth: Int = 0,
     val rawRgbHeight: Int = 0,
+    /** Original bounded encoded payload retained for history replay after direct-RGB prefill. */
+    val replayableBytes: ByteArray? = null,
 ) {
     val hasRawRgb: Boolean
         get() = rawRgbBytes != null &&
@@ -885,6 +887,7 @@ internal object MediaAttachmentHelper {
             rawRgbBytes = rawRgbBytes,
             rawRgbWidth = rawRgbWidth,
             rawRgbHeight = rawRgbHeight,
+            replayableBytes = rawRgbBytes?.let { rawBytes },
         )
     }
 
