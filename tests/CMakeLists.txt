@@ -273,6 +273,11 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-spec-io-adaptive.cpp)
     set_tests_properties(test-spec-io-adaptive PROPERTIES TIMEOUT 60)
     llama_build_and_test(test-sampling-248k-fast.cpp)
+    llama_build_and_test(test-greedy-argmax-gating.cpp)
+    target_include_directories(test-greedy-argmax-gating PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src
+        ${CMAKE_CURRENT_SOURCE_DIR}/../tools/server)
+    set_tests_properties(test-greedy-argmax-gating PROPERTIES TIMEOUT 60)
     set_tests_properties(test-sampling-248k-fast PROPERTIES TIMEOUT 60)
     llama_build_and_test(test-residual-proj.cpp)
     target_include_directories(test-residual-proj PRIVATE

@@ -136,6 +136,14 @@ LLAMA_API uint32_t llama_get_embeddings_layer_inp_row_offset(const struct llama_
 // without freeing the pre-allocated output buffers (used for lossless SWA-masked prompt prefixes).
 LLAMA_API void llama_set_embeddings_layer_inp_skip(struct llama_context * ctx, bool skip);
 
+    // Opt-in per-batch device-side greedy argmax: when enabled for the next decode,
+    // appends ggml_argmax(t_logits) on device and skips full-vocab D2H logits copy.
+    // Callers must only enable this when every active output slot in the batch is
+    // strictly pure greedy (no sampling temp/penalties, no grammar, no reasoning
+    // budget, no logprobs/n_probs). Defaults to false.
+    LLAMA_API void llama_set_greedy_argmax(struct llama_context * ctx, bool enable);
+    LLAMA_API bool llama_get_greedy_argmax(const struct llama_context * ctx);
+
 // True iff every layer of the model uses standard sliding-window attention (n_swa > 0).
 LLAMA_API bool llama_model_is_all_swa(const struct llama_model * model);
 
