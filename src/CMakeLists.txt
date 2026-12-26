@@ -23,6 +23,11 @@ add_library(llama
             llama-impl.cpp
             llama-io.cpp
             llama-kv-cache.cpp
+            llama-kv-cache-internal.h
+            llama-kv-cache-seq.cpp
+            llama-kv-cache-graph.cpp
+            llama-kv-cache-state.cpp
+            llama-kv-cache-stream.cpp
             llama-kv-cache-iswa.cpp
             llama-kv-cache-dsa.cpp
             llama-kv-snapshot-store.cpp
