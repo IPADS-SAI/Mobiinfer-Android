@@ -255,6 +255,7 @@ static void reset_pressure_env() {
     unsetenv("LLAMA_KV_FIRST_PRESSURE");
     unsetenv("LLAMA_KV_OFFLOAD_DIR");
     unsetenv("LLAMA_KV_OFFLOAD_MIN_BYTES");
+    unsetenv("LLAMA_KV_OFFLOAD_BLOCK_TOKENS");
     unsetenv("LLAMA_KV_OFFLOAD_MIN_MB");
     unsetenv("LLAMA_KV_OFFLOAD_MIN_TOKENS");
     unsetenv("LLAMA_KV_OFFLOAD_QSA_MIN_TOKENS");
@@ -961,7 +962,11 @@ static gguf_context_ptr build_llama_gguf(uint32_t n_layer = 4, uint32_t n_ctx = 
     return ret;
 }
 
-static void test_streaming_interior_hole_reuse(const std::string & tmp_dir) {
+enum class streamed_edit { reuse, rollback, keep };
+
+static void test_streaming_interior_hole_reuse(const std::string & tmp_dir, streamed_edit edit) {
+    const bool rollback = edit == streamed_edit::rollback;
+    const bool keep     = edit == streamed_edit::keep;
     std::printf("\n=== Test 9: Interior seq_rm Hole Reuse Under Active Streaming ===\n");
     reset_pressure_env();
 
@@ -970,6 +975,10 @@ static void test_streaming_interior_hole_reuse(const std::string & tmp_dir) {
 
     llama_context_params cparams = llama_context_default_params();
     cparams.n_ctx = 256;
+    if (keep) {
+        cparams.n_seq_max = 2;
+        cparams.kv_unified = true;
+    }
     cparams.n_batch = 128;
     cparams.n_ubatch = 64;
     cparams.n_threads = 2;
@@ -978,12 +987,22 @@ static void test_streaming_interior_hole_reuse(const std::string & tmp_dir) {
     cparams.type_v = GGML_TYPE_F16;
     cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
 
+    if (rollback) {
+        setenv("LLAMA_KV_OFFLOAD_BLOCK_TOKENS", "8", 1);
+    }
     llama_context_ptr ctx_ref(llama_init_from_model(model.get(), cparams));
     llama_context_ptr ctx(llama_init_from_model(model.get(), cparams));
+    if (rollback) {
+        unsetenv("LLAMA_KV_OFFLOAD_BLOCK_TOKENS");
+    }
+    check(ctx_ref && ctx, "Test 9 reference and streaming contexts initialized");
+    if (!ctx_ref || !ctx) {
+        return;
+    }
     llama_context_set_kv_offload_dir(ctx.get(), tmp_dir.c_str());
 
-    // Prefill 40 tokens
-    std::vector<llama_token> prompt(40);
+    const int n_prompt = keep ? 47 : (rollback ? 43 : 40);
+    std::vector<llama_token> prompt(n_prompt);
     for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = (llama_token) ((i * 11 + 2) % 126 + 1);
     auto lref0 = decode_tokens_and_get_last_logits(ctx_ref.get(), model.get(), prompt, 0);
     auto lgot0 = decode_tokens_and_get_last_logits(ctx.get(), model.get(), prompt, 0);
@@ -1000,22 +1019,58 @@ static void test_streaming_interior_hole_reuse(const std::string & tmp_dir) {
     check(saved > 0, "Test 9 active streaming enabled on 6-layer attention model");
     check(!llama_memory_can_shift(llama_get_memory(ctx.get())), "Test 9 P0-3 get_can_shift() == false during active streaming");
 
-    // Create interior hole [8, 16) in BOTH reference and streaming contexts!
+    if (keep) {
+        // Dropping seq 0 frees [0,16) and [43,47) around the rows shared with seq 1.
+        // Both ranges are in the same dirty block as the retained rows.
+        for (auto * mem : {llama_get_memory(ctx_ref.get()), llama_get_memory(ctx.get())}) {
+            llama_memory_seq_cp(mem, 0, 1, 16, 43);
+            llama_memory_seq_keep(mem, 1);
+            check(llama_memory_seq_pos_min(mem, 1) == 16 && llama_memory_seq_pos_max(mem, 1) == 42,
+                  "Test 9 seq_keep preserved the shared interval");
+        }
+        auto read_kept = [](llama_context * c) {
+            std::vector<uint8_t> bytes(llama_state_seq_get_size(c, 1));
+            check(!bytes.empty() && llama_state_seq_get_data(c, bytes.data(), bytes.size(), 1) == bytes.size(),
+                  "Test 9 serialized retained KV");
+            return bytes;
+        };
+        const auto expected = read_kept(ctx_ref.get());
+        check(read_kept(ctx.get()) == expected, "Test 9 seq_keep retained live KV in the dirty block");
+        check(llama_context_kv_flash_restore(ctx.get()), "Test 9 restore after seq_keep");
+        check(read_kept(ctx.get()) == expected, "Test 9 retained KV matches after restore");
+        return;
+    }
+
+    // Create an interior hole in both the reference and streaming contexts.
     check(llama_memory_seq_rm(llama_get_memory(ctx_ref.get()), 0, 8, 16), "Test 9 ref interior seq_rm [8,16) ok");
     check(llama_memory_seq_rm(llama_get_memory(ctx.get()),     0, 8, 16), "Test 9 streaming interior seq_rm [8,16) ok");
 
-    // Decode 12 new tokens at pos [40..51]: first 8 reuse interior hole cells [8..15], next 4 extend [40..43]
-    auto [ref_toks, ref_logits] = greedy_continue(ctx_ref.get(), model.get(), argmax_token(lref0), 40, 12);
-    auto [got_toks, got_logits] = greedy_continue(ctx.get(),     model.get(), argmax_token(lgot0), 40, 12);
+    // Eight tokens reuse cells [8,16), then four extend the original prefix.
+    auto [ref_toks, ref_logits] = greedy_continue(ctx_ref.get(), model.get(), argmax_token(lref0), n_prompt, 12);
+    auto [got_toks, got_logits] = greedy_continue(ctx.get(),     model.get(), argmax_token(lgot0), n_prompt, 12);
     compare_logits(ref_logits, got_logits, dmax, drms);
     std::printf("  [HoleReuse] 12 decode steps (8 hole-reused + 4 extended): max_diff=%.3e\n", dmax);
     check(dmax == 0.0f && got_toks == ref_toks, "Test 9 interior hole reuse streaming logits 0.000e+00");
 
+    int next_pos = n_prompt + 12;
+    if (rollback) {
+        // Positions [43,55) now occupy disjoint cells [8,16) and [43,47).
+        // The dirty block at [40,48) still contains live KV rows [40,43).
+        check(llama_memory_seq_rm(llama_get_memory(ctx_ref.get()), 0, n_prompt, -1), "Test 9 ref rollback");
+        check(llama_memory_seq_rm(llama_get_memory(ctx.get()),     0, n_prompt, -1), "Test 9 streaming rollback");
+        auto ref = decode_tokens_and_get_last_logits(ctx_ref.get(), model.get(), {37}, n_prompt);
+        auto got = decode_tokens_and_get_last_logits(ctx.get(),     model.get(), {37}, n_prompt);
+        compare_logits(ref, got, dmax, drms);
+        std::printf("  [HoleReuseRollback] streaming max_diff=%.9e rms=%.9e\n", dmax, drms);
+        check(dmax == 0.0f, "Test 9 streaming rollback preserved live cells");
+        next_pos = n_prompt + 1;
+    }
+
     // Restore back to RAM and decode 4 more tokens to verify writeback persistence on hole cells
     check(llama_context_kv_flash_restore(ctx.get()), "Test 9 restore back to RAM ok");
     check(llama_memory_can_shift(llama_get_memory(ctx.get())), "Test 9 P0-3 get_can_shift() == true after restore");
-    auto [ref2, rl2] = greedy_continue(ctx_ref.get(), model.get(), ref_toks.back(), 52, 4);
-    auto [got2, gl2] = greedy_continue(ctx.get(),     model.get(), got_toks.back(), 52, 4);
+    auto [ref2, rl2] = greedy_continue(ctx_ref.get(), model.get(), ref_toks.back(), next_pos, 4);
+    auto [got2, gl2] = greedy_continue(ctx.get(),     model.get(), got_toks.back(), next_pos, 4);
     compare_logits(rl2, gl2, dmax, drms);
     check(dmax == 0.0f && got2 == ref2, "Test 9 post-restore decode after hole reuse 0.000e+00");
 }
@@ -1996,7 +2051,9 @@ int main() {
         test_repeated_pressure_oscillation(tmp_dir);
         test_streaming_speculative_verify_rollback(tmp_dir);
         test_idle_evict_seq_rm_invalidation(tmp_dir);
-        test_streaming_interior_hole_reuse(tmp_dir);
+        test_streaming_interior_hole_reuse(tmp_dir, streamed_edit::reuse);
+        test_streaming_interior_hole_reuse(tmp_dir, streamed_edit::rollback);
+        test_streaming_interior_hole_reuse(tmp_dir, streamed_edit::keep);
         test_cascade_streaming_to_idle_evict(tmp_dir);
         test_concurrent_stats_polling_stress(tmp_dir);
         test_chunked_flash_streaming_transfer_lossless(tmp_dir);
