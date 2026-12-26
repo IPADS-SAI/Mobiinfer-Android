@@ -526,7 +526,8 @@ llama_moe_env_config llama_moe_env_config::from_lookup(
     cfg.decode_split_defer_lookahead = get_flag("LLAMA_MOE_DECODE_SPLIT_DEFER_LOOKAHEAD", true);
     cfg.decode_split_profile         = get_flag("LLAMA_MOE_DECODE_SPLIT_PROFILE", false);
     cfg.prefill_adaptive_io = get_flag("LLAMA_MOE_PREFILL_ADAPTIVE_IO", true);
-    cfg.prefill_delta_prealloc = get_flag("LLAMA_MOE_PREFILL_DELTA_PREALLOC", true);
+    cfg.prefill_delta_prealloc    = get_flag("LLAMA_MOE_PREFILL_DELTA_PREALLOC", true);
+    cfg.prefill_delta_interleaved = get_flag("LLAMA_MOE_PREFILL_DELTA_INTERLEAVED", false);
     if (const char * ar = get_raw("LLAMA_MOE_PREFILL_PREFETCH_ALL_ROWS"); ar && *ar) {
         char * end = nullptr;
         const long parsed = std::strtol(ar, &end, 10);

@@ -784,6 +784,55 @@ static void test_phase_b_demand_gate_concurrency_and_unwind() {
     EXPECT_TRUE(woke_false.load());
 }
 
+static void test_high_precision_pf_retention_and_severe_cold_wake() {
+    llama_moe::adaptive_lookahead_controller ctrl;
+    llama_moe::adaptive_lookahead_config cfg;
+    ctrl.configure(4, cfg);
+
+    // 12 of the 49 non-resident experts are prefetched, even though
+    // prefetch contributes only 1.2% of all hits.
+    for (int step = 0; step < 8; ++step) {
+        const auto dec = ctrl.observe_decode_step(make_sample(1000, 37, 16, 12, /*res_slots=*/192, 256));
+        EXPECT_TRUE(!dec.changed);
+        EXPECT_EQ(ctrl.effective_depth(), 4);
+    }
+
+    // At 97.5% self-hit, six saved reads still rescue 24% of misses.
+    // Keep the saved-miss gate from dev even at this high residency.
+    for (int step = 0; step < 4; ++step) {
+        const auto dec = ctrl.observe_decode_step(make_sample(1000, 19, 10, 6, 192, 256));
+        EXPECT_TRUE(!dec.changed);
+    }
+
+    // A negligible number of saved reads permits a transition to zero.
+    llama_moe::adaptive_lookahead_decision dec{};
+    for (int step = 0; step < 4; ++step) {
+        dec = ctrl.observe_decode_step(make_sample(1000, 1, 1, 1, 192, 256));
+    }
+    EXPECT_TRUE(dec.changed);
+    EXPECT_EQ(dec.prev_depth, 4);
+    EXPECT_EQ(dec.new_depth, 0);
+    EXPECT_EQ(ctrl.effective_depth(), 0);
+
+    // Wait out up_cooldown (2 steps) in warm state
+    ctrl.observe_decode_step(make_sample(1000, 20, 0, 0, 192, 256));
+    ctrl.observe_decode_step(make_sample(1000, 20, 0, 0, 192, 256));
+    EXPECT_EQ(ctrl.effective_depth(), 0);
+
+    // 1-step moderate outlier (18% miss < 22% severe threshold) stays at 0
+    dec = ctrl.observe_decode_step(make_sample(1000, 180, 0, 0, 192, 256));
+    EXPECT_TRUE(!dec.changed);
+    EXPECT_EQ(ctrl.effective_depth(), 0);
+    ctrl.observe_decode_step(make_sample(1000, 20, 0, 0, 192, 256));
+
+    // Severe domain-switch cold storm (24% miss >= 22%): wakes 0 -> 4 in 1 step!
+    dec = ctrl.observe_decode_step(make_sample(1000, 240, 0, 0, 192, 256));
+    EXPECT_TRUE(dec.changed);
+    EXPECT_EQ(dec.prev_depth, 0);
+    EXPECT_EQ(dec.new_depth, 4);
+    EXPECT_EQ(ctrl.effective_depth(), 4);
+}
+
 int main() {
     test_cold_stays_deep();
     test_warm_high_residency_steps_16_to_4_to_0();
@@ -801,6 +850,7 @@ int main() {
     test_non_tight_w128_no_oscillation_and_median_pack_bytes();
     test_configure_initial_residency_and_zero_pub_guard();
     test_phase_b_demand_gate_concurrency_and_unwind();
+    test_high_precision_pf_retention_and_severe_cold_wake();
 
     if (g_failures == 0) {
         std::printf("ALL test-moe-adaptive-prefetch checks PASSED\n");

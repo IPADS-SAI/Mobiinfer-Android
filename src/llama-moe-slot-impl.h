@@ -1214,9 +1214,10 @@ struct llama_moe_slot_runtime::impl {
     std::unordered_map<ggml_tensor *, ggml_tensor *> pf_route_tables;
 
     struct pf_delta_group {
-        int32_t                    pool_gid      = -1; // matching chunk_pool_groups index (-1 if no pool)
-        int32_t                    base_target   = 0;  // one bank with only non-evictable Decode chunks
-        ggml_backend_buffer_type_t buft          = nullptr;
+        int32_t                    pool_gid        = -1; // matching chunk_pool_groups index (-1 if no pool)
+        int32_t                    base_target     = 0;  // one bank with only non-evictable Decode chunks
+        int32_t                    prealloc_target = 0;  // last resolved per-bank prealloc target
+        ggml_backend_buffer_type_t buft            = nullptr;
         size_t                     expert_stride = 0;
         std::array<ggml_type, 4>   fam_types{};
         std::array<size_t, 4>      fam_bytes{};
@@ -2024,8 +2025,9 @@ struct llama_moe_slot_runtime::impl {
     void release_pf_delta_pool();
     void teardown_shared_pf_routes();
     bool publish_pf_route_to_decode(layer_state & st, size_t il, int32_t logical_slot, int32_t dec_slot);
-    std::vector<int32_t> compute_pf_delta_target_chunks(bool base_only = false) const;
-    void prepare_pf_delta_for_graph(bool is_prefill);
+    std::vector<int32_t> compute_pf_delta_target_chunks(bool base_only = false, int n_banks = 1, int32_t n_rows = 0) const;
+    int64_t effective_pf_delta_shrink_low_kb() const;
+    void prepare_pf_delta_for_graph(bool is_prefill, int32_t n_rows = 0);
     bool ensure_pf_delta_one_chunk(int32_t dgid, int bank_id, int32_t target_chunks,
                                    int64_t safety_floor_kb, bool allow_borrow,
                                    const std::atomic<bool> * cancel_flag = nullptr,

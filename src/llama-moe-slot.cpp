@@ -3368,11 +3368,11 @@ bool llama_moe_slot_runtime::begin_graph_step(uint64_t epoch, int n_rows) {
     pimpl->clear_step_error();
     pimpl->active_step_epoch = epoch;
     if (pimpl->full_resident_identity_active.load(std::memory_order_acquire)) {
-        pimpl->prepare_pf_delta_for_graph(/*is_prefill=*/false);
+        pimpl->prepare_pf_delta_for_graph(/*is_prefill=*/false, 0);
         return false;
     }
     const bool phase_window = pimpl->decode_window > 0 && n_rows <= pimpl->window_max_rows;
-    pimpl->prepare_pf_delta_for_graph(/*is_prefill=*/!phase_window);
+    pimpl->prepare_pf_delta_for_graph(/*is_prefill=*/!phase_window, n_rows);
     return begin_stage2_step(n_rows);
 }
 
