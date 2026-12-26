@@ -1448,16 +1448,17 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     this->ml = &ml; // to be used by create_tensor() and load_arch_tensors()
 
-    // Keep large host-only lookup tables file-backed (demand-paged CPU_Mapped mmap) when using
-    // non-mmap accelerators (e.g. Hexagon HTP):
-    //  - Qwen4 PLE embedding table (when mobile MoE expert bank is active)
-    //  - DSpine2/CLSM-DFlash host-CPU Markov selector codebooks (~129 MiB Q8_0 for R256):
-    //    only touched token rows fault into reclaimable page cache with 0 MiB ION/DMA-BUF.
+    // Keep the large CPU PLE table file-backed when using the mobile expert bank.
+    // HTP tensors still use allocated device buffers and are copied from the mapping.
+    // NOTE: Do NOT demand-page DSpine2/CLSM-DFlash Markov selector codebooks
+    // (selector_predecessor/selector_successor): each draft step reads 6*(1+top_k) = 198
+    // random rows across 248K vocab. Under MADV_RANDOM file-backed mmap on 16 GiB mobile
+    // devices (W=192 + PLE prefills), kswapd continuously evicts clean file pages and
+    // forces 30-80 synchronous 4 KiB UFS major faults/step (+4..12.6 ms in sel-walk).
+    // Keeping them in plain CPU heap via select_plain_cpu_buft() still uses 0 MiB ION/DMA-BUF
+    // (~68.2 MiB plain anon RAM for IQ4_NL) while holding sel-walk at ~0.04 ms steady-state.
     const bool demand_page_ple = arch == LLM_ARCH_QWEN4EXP && hparams.ple_n_heads && moe_slot_bank_enabled();
-    const bool demand_page_dspine_sel = arch == LLM_ARCH_DSPINE &&
-        (hparams.dflash_selector_rank > 0 || ml.get_tensor_meta("selector_hidden.weight") != nullptr);
-    const bool demand_page_host_tables = demand_page_ple || demand_page_dspine_sel;
-    if (ml.use_mmap && params.load_mode == LLAMA_LOAD_MODE_AUTO && !demand_page_host_tables) {
+    if (ml.use_mmap && params.load_mode == LLAMA_LOAD_MODE_AUTO && !demand_page_ple) {
         for (const auto & dev : devices) {
             ggml_backend_dev_props props;
             ggml_backend_dev_get_props(dev.dev, &props);
@@ -1740,7 +1741,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     // On early return these locks must be released before the loader drops its mappings.
     llama_mlocks mlock_mmaps;
-    ml.init_mappings(!demand_page_host_tables, use_mlock ? &mlock_mmaps : nullptr);
+    ml.init_mappings(!demand_page_ple, use_mlock ? &mlock_mmaps : nullptr);
     pimpl->mappings.reserve(ml.mappings.size());
 
     // create the backend buffers
@@ -1930,16 +1931,13 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
 #if defined(__linux__)
-    // Random row-lookup host tables (Qwen4 PLE, DSpine2/CLSM-DFlash Markov selector codebooks):
-    // sequential kernel readahead would pull unrelated pages into RAM on every token lookup.
-    auto advise_random_mmap_tensor = [&](const ggml_tensor * t, const char * label) {
-        if (!ml.use_mmap || !t || !t->data) {
-            return;
-        }
-        const uintptr_t data = reinterpret_cast<uintptr_t>(t->data);
+    // Each PLE head reads one hash-selected row. Sequential readahead pulls
+    // unrelated pages into RAM for a table much larger than the page cache.
+    if (demand_page_ple && ml.use_mmap && per_layer_tok_embd && per_layer_tok_embd->data) {
+        const uintptr_t data = reinterpret_cast<uintptr_t>(per_layer_tok_embd->data);
         for (const auto & mapping : ml.mappings) {
             const uintptr_t base = reinterpret_cast<uintptr_t>(mapping->addr());
-            const size_t bytes = ggml_nbytes(t);
+            const size_t bytes = ggml_nbytes(per_layer_tok_embd);
             if (data >= base && data - base < mapping->size() && bytes <= mapping->size() - (data - base)) {
                 const long page_size = sysconf(_SC_PAGESIZE);
                 if (page_size <= 0) {
@@ -1947,18 +1945,11 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 }
                 const uintptr_t page = data - data % (uintptr_t) page_size;
                 if (madvise(reinterpret_cast<void *>(page), bytes + (data - page), MADV_RANDOM) != 0) {
-                    LLAMA_LOG_WARN("%s: %s random access advice failed: %s\n", __func__, label, strerror(errno));
+                    LLAMA_LOG_WARN("%s: PLE random access advice failed: %s\n", __func__, strerror(errno));
                 }
                 break;
             }
         }
-    };
-    if (demand_page_ple) {
-        advise_random_mmap_tensor(per_layer_tok_embd, "PLE");
-    }
-    if (demand_page_dspine_sel) {
-        advise_random_mmap_tensor(dflash_selector_prev, "DSpine selector_prev");
-        advise_random_mmap_tensor(dflash_selector_next, "DSpine selector_next");
     }
 #endif
 
@@ -2010,7 +2001,7 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
     } else if (tn.tensor == LLM_TENSOR_DFLASH_SELECTOR_PREV || tn.tensor == LLM_TENSOR_DFLASH_SELECTOR_NEXT || tn.tensor == LLM_TENSOR_DFLASH_SELECTOR_DECAY) {
         if (arch == LLM_ARCH_DSPINE) {
             // CLSM-DFlash Markov selector walk runs strictly on host CPU (never on DSP):
-            // keep on plain CPU / demand-paged CPU_Mapped (0 MiB HTP0-HOST ION/DMA-BUF).
+            // keep on plain CPU heap buffer (0 MiB HTP0-HOST ION/DMA-BUF, immune to file-cache reclaim).
             select_plain_cpu_buft();
         } else if (llama_model_config::dflash_sel_cpu_from_env()) {
             buft_list_out = &pimpl->cpu_buft_list;

@@ -65,6 +65,28 @@ instrumentation case and fail the explicit device gate. From the repo root:
 bash scripts/run-regression-suite.sh --tier L2 --vision-only --serial "$ANDROID_SERIAL" --out-dir build/vision-test
 ```
 
+The recovery case uses the FAST vision preset and a 16,384-token context,
+capped at the selected model's device limit (4,096 for MiniCPM-V 4.7).
+It checks unreadable media, a mixed valid/invalid pair and a request exceeding
+the context limit. Each rejection must return the expected 400 error type
+and leave the same server usable. The test also checks the order of four
+different image colors after recovery and restores its settings on exit.
+
+```sh
+bash scripts/run-regression-suite.sh --tier L2 --vision-recovery-only --serial "$ANDROID_SERIAL" --out-dir build/vision-recovery
+```
+
+The separate long-context case needs a device that supports a 262144-token
+context for this bundle. It selects the 256-token vision preset and sends a
+deterministic history of about 82K tokens, followed by four images, a new image
+on the same prefix and a short text request. It checks prompt lengths and
+the order of the four colors, then restores the context and resolution
+settings on exit. Allow several minutes for the first prefill.
+
+```sh
+bash scripts/run-regression-suite.sh --tier L2 --vision-long-only --serial "$ANDROID_SERIAL" --out-dir build/vision-long
+```
+
 For #583, use a dedicated test install with an installed Hexagon MoE model
 selected and MOSS-Image Q4 installed. Start in a fresh process with both
 local services stopped and loopback ports 19583 and 19584 free. The test

@@ -701,6 +701,26 @@ static void run_case(
                 label, (double) max_cond_diff, (double) max_score_diff, (double) max_score_rel);
     }
 
+    // 2b. Causal active-slot shrinking parity: all 3 buckets {1->1, 2->2, 4->6} must match B=7 bit-for-bit.
+    if (sel_qtype == GGML_TYPE_IQ4_NL && use_prefix_recurrent && env_sel_topk_ovr <= 0) {
+        const struct { int32_t req; int32_t bucket; } cases[] = {
+            { 1, 1 }, { 2, 2 }, { 4, 6 },
+        };
+        for (const auto & tc : cases) {
+            std::vector<llama_token> sh_toks((size_t) tc.req, -1);
+            CHECK(llama_dspine_draft_step(ctx_dft, &inp, sh_toks.data(), tc.req) == tc.req);
+            CHECK(ctx_dft->dspine_step().n_prop_active == tc.bucket);
+            CHECK((int32_t) ctx_dft->dspine_step().sel_cand.size() == eff_topk * tc.bucket);
+            size_t sh_n_probs = 0;
+            const float * sh_probs = llama_dspine_get_last_probs(ctx_dft, &sh_n_probs);
+            CHECK(sh_probs != nullptr && (int32_t) sh_n_probs == tc.req);
+            for (int32_t pos = 0; pos < tc.req; ++pos) {
+                CHECK(sh_toks[pos] == s_toks[pos]);
+                CHECK(std::fabs(sh_probs[pos] - ref_probs[pos]) < 1e-4f);
+            }
+        }
+    }
+
     // Verify early selector walk truncation (max_out = 4) matches prefix of full 7-slot walk
     if (n_layer <= 3) {
         std::vector<llama_token> s_toks4(4, -1);
@@ -901,6 +921,30 @@ static void test_speculative_dspine_init_and_lifecycle() {
         }
         common_speculative_free(spec_par);
         llama_batch_free(pb);
+    }
+
+    // Verify non-mmap DSpine2 load (AUTO fallback when accelerator lacks mmap_support)
+    // keeps Markov selector and shortlist tables in resident plain CPU heap buffers
+    // (0 MiB ION/DMA-BUF and immune to MADV_RANDOM file-cache reclaim).
+    {
+        llama_model_params mp_nommap = llama_model_default_params();
+        mp_nommap.n_gpu_layers = 0;
+        mp_nommap.use_mmap     = false;
+        mp_nommap.load_mode    = LLAMA_LOAD_MODE_NONE;
+        llama_model * model_dft_nommap = llama_model_load_from_file(dft_path.c_str(), mp_nommap);
+        CHECK(model_dft_nommap != nullptr);
+        const ggml_tensor * host_tables[] = {
+            model_dft_nommap->dflash_selector_prev,
+            model_dft_nommap->dflash_selector_next,
+            model_dft_nommap->dspine.shortlist_ids,
+        };
+        for (const ggml_tensor * t : host_tables) {
+            CHECK(t != nullptr && t->buffer != nullptr && t->data != nullptr);
+            CHECK(ggml_backend_buffer_is_host(t->buffer));
+            CHECK(ggml_backend_buffer_get_type(t->buffer) == ggml_backend_cpu_buffer_type());
+            CHECK(std::strcmp(ggml_backend_buffer_name(t->buffer), "CPU_Mapped") != 0);
+        }
+        llama_model_free(model_dft_nommap);
     }
 
     unsetenv("LLAMA_DSPINE_QSA_TOPK_TAP");

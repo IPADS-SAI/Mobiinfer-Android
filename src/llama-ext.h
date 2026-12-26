@@ -356,6 +356,22 @@ LLAMA_API int32_t llama_dspine_draft_step(
         llama_token                   * out_tokens,
         int32_t                         max_out);
 
+// Run one batched multi-sequence DSpine2 draft step across n_seqs active sequences in a single
+// ggml graph pass (reading draft weights once across all sequences).
+// For each b in [0, n_seqs), writes up to max_out_per_seq[b] tokens into out_tokens[b], stores the
+// count written into out_counts[b], and optionally writes per-slot top-1 selector probabilities
+// into out_probs[b] (if out_probs != nullptr && out_probs[b] != nullptr).
+// When n_seqs == 1, routes directly to llama_dspine_draft_step() with zero overhead.
+// Returns n_seqs on success, or < 0 on fatal error.
+LLAMA_API int32_t llama_dspine_draft_batch(
+        struct llama_context          * ctx_dft,
+        int32_t                         n_seqs,
+        const llama_dspine_step_input * inps,
+        llama_token                  ** out_tokens,
+        const int32_t                 * max_out_per_seq,
+        int32_t                       * out_counts,
+        float                        ** out_probs);
+
 // Debug parity readback (valid after llama_dspine_draft_step with inp->capture_debug = true)
 LLAMA_API const float * llama_dspine_get_debug_h_raw    (const struct llama_context * ctx_dft, size_t * out_n);
 LLAMA_API const float * llama_dspine_get_debug_p1_logits(const struct llama_context * ctx_dft, size_t * out_n);

@@ -2,6 +2,8 @@
 #include "server-context.h"
 #include "server-chat.h"
 #include "server-common.h"
+#include "server-prompt-progress.h"
+#include "src/llama-decode-progress.h"
 #include "src/llama-kv-snapshot-store.h"
 #include <optional>
 #include <cstdlib>
@@ -36,6 +38,8 @@
 #include <memory>
 #include <filesystem>
 #include <fstream>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 // fix problem with std::min and std::max
@@ -3242,7 +3246,8 @@ private:
         return true;
     }
 
-    void send_partial_response(server_slot & slot, const completion_token_output & tkn, bool is_progress) {
+    void send_partial_response(server_slot & slot, const completion_token_output & tkn, bool is_progress,
+                               int32_t prompt_processed = -1) {
         auto res = std::make_unique<server_task_result_cmpl_partial>();
 
         res->id    = slot.task->id;
@@ -3252,7 +3257,7 @@ private:
             res->is_progress        = true;
             res->progress.total     = slot.task->n_tokens();
             res->progress.cache     = slot.n_prompt_tokens_cache;
-            res->progress.processed = slot.prompt.tokens.size();
+            res->progress.processed = prompt_processed >= 0 ? prompt_processed : (int32_t) slot.prompt.tokens.size();
             res->progress.time_ms   = (ggml_time_us() - slot.t_start_process_prompt) / 1000;
         } else {
             res->content = tkn.text_to_send;
@@ -3280,6 +3285,51 @@ private:
         }
 
         queue_results.send(std::move(res));
+    }
+
+    int32_t decode_batch_with_prompt_progress(const llama_batch & batch_view) {
+        // Long contexts can lower the actual microbatch size below the
+        // configured llama_n_ubatch(). Let decode report its real boundaries.
+        if (batch_view.n_tokens != batch.n_tokens || batch_view.n_tokens <= 1 ||
+                batch_view.n_seq_id[0] != 1) {
+            return llama_decode(ctx_tgt, batch_view);
+        }
+
+        const llama_seq_id id = batch_view.seq_id[0][0];
+        auto * slot = get_slot_by_id(id);
+        if (!slot || !slot->task ||
+                (slot->state != SLOT_STATE_PROCESSING_PROMPT && slot->state != SLOT_STATE_DONE_PROMPT) ||
+                slot->task->type != SERVER_TASK_TYPE_COMPLETION ||
+                !slot->task->params.stream || !slot->task->params.return_progress) {
+            return llama_decode(ctx_tgt, batch_view);
+        }
+
+        // Only translate microbatch row counts when this whole batch belongs
+        // to one prompt. Mixed batches keep their normal per-slot updates.
+        for (int32_t i = 1; i < batch_view.n_tokens; ++i) {
+            if (batch_view.n_seq_id[i] != 1 || batch_view.seq_id[i][0] != id) {
+                return llama_decode(ctx_tgt, batch_view);
+            }
+        }
+
+        const int32_t before = (int32_t) slot->prompt.tokens.size() - batch_view.n_tokens;
+        if (before < slot->n_prompt_tokens_cache) {
+            return llama_decode(ctx_tgt, batch_view);
+        }
+
+        struct progress_data {
+            server_context_impl * server;
+            server_slot * slot;
+            server_prompt_progress progress;
+        } progress{this, slot, {before, batch_view.n_tokens, ggml_time_us()}};
+
+        return llama_decode_with_progress(ctx_tgt, batch_view, [](int32_t processed, void * data) {
+            auto & p = *static_cast<progress_data *>(data);
+            const int32_t count = p.progress.intermediate(processed, ggml_time_us());
+            if (count >= 0) {
+                p.server->send_partial_response(*p.slot, {}, true, count);
+            }
+        }, &progress);
     }
 
     void send_final_response(server_slot & slot) {
@@ -5901,7 +5951,7 @@ private:
                 }
             }
             const int ret = armed_tree_this_decode || tree_verify_slot == nullptr
-                ? llama_decode(ctx_tgt, batch_view)
+                ? decode_batch_with_prompt_progress(batch_view)
                 : -1;
             if (profile_target) {
                 // Diagnostic synchronization makes this inclusive of completed
@@ -6066,35 +6116,80 @@ private:
             //        }
             //    }
             //}
-            // When this decode is a pure single-slot speculative verify batch and the speculative
-            // implementation supports deferred processing (DFlash / DSpark non-A4), defer
-            // common_speculative_process() until after sample_and_accept_n() so we only encode and
-            // inject the accepted prefix rows (and skip completely on checkpoint rollback).
+            // When this decode contains speculative verify slot(s) and the speculative
+            // implementation supports deferred processing (DFlash / DSpark non-A4 / DSpine), defer
+            // common_speculative_process_rows() for each verifying slot until after
+            // sample_and_accept_n() so we only encode and inject the accepted prefix rows (never
+            // rejected draft rows, and never on checkpoint rollback). In mixed multi-slot batches,
+            // any non-speculative rows (e.g. concurrent prefill or non-speculating decode slots)
+            // are processed immediately via their exact source row indices.
+            auto process_spec_subbatch = [&](const std::vector<int32_t> & src_rows) -> bool {
+                if (src_rows.empty()) {
+                    return true;
+                }
+                const size_t n_rows = src_rows.size();
+                std::vector<llama_token>    sub_tokens(n_rows);
+                std::vector<llama_pos>      sub_pos(n_rows);
+                std::vector<int32_t>        sub_n_seq_id(n_rows);
+                std::vector<llama_seq_id *> sub_seq_id(n_rows);
+                std::vector<int8_t>         sub_logits(n_rows);
+                for (size_t idx = 0; idx < n_rows; ++idx) {
+                    const int32_t r = src_rows[idx];
+                    sub_tokens[idx]   = batch_view.token  ? batch_view.token[r]  : 0;
+                    sub_pos[idx]      = batch_view.pos    ? batch_view.pos[r]    : 0;
+                    sub_n_seq_id[idx] = batch_view.n_seq_id[r];
+                    sub_seq_id[idx]   = batch_view.seq_id[r];
+                    sub_logits[idx]   = batch_view.logits ? batch_view.logits[r] : 0;
+                }
+                llama_batch sub_batch = {
+                    /* .n_tokens = */ (int32_t) n_rows,
+                    /* .token    = */ batch_view.token  ? sub_tokens.data() : nullptr,
+                    /* .embd     = */ nullptr,
+                    /* .pos      = */ batch_view.pos    ? sub_pos.data()    : nullptr,
+                    /* .n_seq_id = */ sub_n_seq_id.data(),
+                    /* .seq_id   = */ sub_seq_id.data(),
+                    /* .logits   = */ batch_view.logits ? sub_logits.data() : nullptr,
+                };
+                return common_speculative_process_rows(spec.get(), sub_batch, src_rows.data());
+            };
+
             server_slot * deferred_spec_slot = nullptr;
+            std::unordered_map<llama_seq_id, std::vector<int32_t>> deferred_rows_by_seq;
+            std::unordered_set<llama_seq_id> deferred_spec_seqs;
             if (tree_verify_slot != nullptr && i == 0 && n_tokens == batch.n_tokens) {
                 // Branching tree batches have duplicate positions across siblings; ALWAYS defer
                 // common_speculative_process_rows() until after tree verification selects vr.path_nodes.
                 deferred_spec_slot = tree_verify_slot;
             } else if (spec && common_speculative_can_defer_process(spec.get()) &&
+                !spec_prefill_skip_full && !dflash_swa_skip_partial &&
                 i == 0 && n_tokens == batch.n_tokens &&
                 batch_view.token != nullptr && batch_view.embd == nullptr) {
-                int n_spec_slots = 0;
-                int n_other_active = 0;
-                for (auto & s : slots) {
-                    if (s.state == SLOT_STATE_GENERATING && s.can_speculate() && !s.spec_draft.empty()) {
-                        deferred_spec_slot = &s;
-                        ++n_spec_slots;
-                    } else if (s.state != SLOT_STATE_IDLE) {
-                        ++n_other_active;
+                bool all_single_seq = true;
+                for (int32_t k = 0; k < batch_view.n_tokens; ++k) {
+                    if (batch_view.n_seq_id[k] != 1 || batch_view.seq_id[k] == nullptr) {
+                        all_single_seq = false;
+                        break;
+                    }
+                    deferred_rows_by_seq[batch_view.seq_id[k][0]].push_back(k);
+                }
+                if (all_single_seq) {
+                    for (auto & s : slots) {
+                        if (s.state == SLOT_STATE_GENERATING && s.can_speculate() && !s.spec_draft.empty()) {
+                            auto it = deferred_rows_by_seq.find(s.id);
+                            if (it != deferred_rows_by_seq.end() &&
+                                it->second.size() == s.spec_draft.size() + 1 &&
+                                it->second == s.spec_i_batch) {
+                                deferred_spec_seqs.insert(s.id);
+                            }
+                        }
                     }
                 }
-                if (n_spec_slots != 1 || n_other_active != 0 ||
-                    batch_view.n_tokens != (int32_t) (deferred_spec_slot->spec_draft.size() + 1)) {
-                    deferred_spec_slot = nullptr;
-                } else {
-                    for (int32_t k = 0; k < batch_view.n_tokens; ++k) {
-                        if (batch_view.n_seq_id[k] != 1 || batch_view.seq_id[k][0] != deferred_spec_slot->id) {
-                            deferred_spec_slot = nullptr;
+                // Pure single-slot verify fast path: zero sub-batch allocation/copy overhead.
+                if (deferred_spec_seqs.size() == 1 && deferred_rows_by_seq.size() == 1) {
+                    for (auto & s : slots) {
+                        if (deferred_spec_seqs.count(s.id)) {
+                            deferred_spec_slot = &s;
+                            deferred_spec_seqs.clear();
                             break;
                         }
                     }
@@ -6103,7 +6198,19 @@ private:
 
             if (deferred_spec_slot == nullptr && !spec_prefill_skip_full) {
                 bool spec_ok = true;
-                if (dflash_swa_skip_partial) {
+                if (!deferred_spec_seqs.empty()) {
+                    std::vector<int32_t> non_spec_rows;
+                    non_spec_rows.reserve((size_t) batch_view.n_tokens);
+                    for (int32_t k = 0; k < batch_view.n_tokens; ++k) {
+                        const llama_seq_id sid = batch_view.seq_id[k][0];
+                        if (deferred_spec_seqs.count(sid) == 0) {
+                            non_spec_rows.push_back(k);
+                        }
+                    }
+                    if (!non_spec_rows.empty()) {
+                        spec_ok = process_spec_subbatch(non_spec_rows);
+                    }
+                } else if (dflash_swa_skip_partial) {
                     std::vector<int32_t> src_rows;
                     std::vector<llama_token> sub_tokens;
                     std::vector<llama_pos> sub_pos;
@@ -6505,7 +6612,7 @@ private:
                         llama_moe_spec_feedback(slot.ctx_tgt, (int32_t) (accepted.size() - 1));
                     }
 
-                    // Deferred DFlash/DSpark process(): encode & inject only the accepted prefix
+                    // Deferred DFlash/DSpark/DSpine process(): encode & inject only the accepted prefix
                     // rows [0 .. accepted.size() - 1] (never rejected rows, never on checkpoint rollback).
                     if (deferred_spec_slot == &slot) {
                         llama_batch batch_acc = batch_view;
@@ -6516,6 +6623,19 @@ private:
                             slot.release();
                             slot.prompt_clear(false);
                             continue;
+                        }
+                    } else if (deferred_spec_seqs.count(slot.id)) {
+                        const auto & slot_rows = deferred_rows_by_seq[slot.id];
+                        const size_t n_acc = std::min(accepted.size(), slot_rows.size());
+                        if (n_acc > 0) {
+                            std::vector<int32_t> acc_src_rows(slot_rows.begin(), slot_rows.begin() + (ptrdiff_t) n_acc);
+                            if (!process_spec_subbatch(acc_src_rows)) {
+                                SRV_ERR("%s", "failed to process multi-slot deferred speculative accepted batch; aborting slot\n");
+                                send_error(slot, "failed to process speculative draft batch", ERROR_TYPE_SERVER);
+                                slot.release();
+                                slot.prompt_clear(false);
+                                continue;
+                            }
                         }
                     }
 

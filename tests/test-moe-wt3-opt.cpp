@@ -915,6 +915,17 @@ static void test_select_preferred_draft_policy() {
     assert(classify_draft_spec_kind("draft-mtp", "", "custom.gguf") == DraftSpecKind::MTP);
     assert(classify_draft_spec_kind("", "", "custom.gguf") == DraftSpecKind::UNKNOWN);
 
+    using mobiinfer::active_draft_family;
+    assert(active_draft_family(false, true, 6, "draft-dspark", ds_q4).empty());
+    assert(active_draft_family(true, false, 6, "draft-dspark", ds_q4).empty());
+    assert(active_draft_family(true, true, 0, "draft-dspark", ds_q4).empty());
+    assert(active_draft_family(true, true, 6, "", ds_q4).empty());
+    assert(active_draft_family(true, true, 6, "draft-dspark", ds_q4) == "draft-dspark");
+    assert(active_draft_family(true, true, 6, "draft-mtp", "") == "draft-mtp");
+    assert(active_draft_family(true, true, 6, "draft-dspine", dspine_iq2) == "draft-dflashspine");
+    assert(active_draft_family(true, true, 6, "draft-dspine", "DFlashSpine/DSpine2-b8.gguf") == "draft-dspine");
+    assert(active_draft_family(true, true, 6, "draft-dflash", dspine_iq2) == "draft-dflash");
+
     std::printf("[PASS] test_select_preferred_draft_policy (deterministic DSpine > DSpark > DFlash, Q4_0 > Q8_0)\n");
 }
 

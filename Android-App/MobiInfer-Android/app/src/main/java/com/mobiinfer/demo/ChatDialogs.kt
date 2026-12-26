@@ -86,36 +86,17 @@ internal object ChatDialogs {
 
     fun showDeleteConversationDialog(
         activity: AppCompatActivity,
-        meta: ConversationMeta,
-        isCurrentConversation: () -> Boolean,
-        prepareDetachCurrent: () -> Long,
-        onDeletedCurrent: (deleteToken: Long, nextConversationId: String?) -> Unit,
-        onDeletedOther: () -> Unit,
+        count: Int,
+        onConfirmed: () -> Unit,
     ) {
         if (activity.isDestroyed || activity.isFinishing) return
         AlertDialog.Builder(activity)
             .setTitle(R.string.delete_conversation_title)
-            .setMessage(R.string.delete_conversation_confirm)
-            .setPositiveButton(R.string.delete) { _, _ ->
-                val appCtx = activity.applicationContext
-                val deletingCurrent = isCurrentConversation()
-                val deleteToken = if (deletingCurrent) prepareDetachCurrent() else -1L
-                activity.lifecycleScope.launch {
-                    val (deleted, nextId) = withContext(ConversationStore.ioDispatcher + NonCancellable) {
-                        val success = runCatchingNonCancellation { ConversationStore.delete(appCtx, meta.id) }.isSuccess
-                        val remaining = if (deletingCurrent) ConversationStore.list(appCtx) else emptyList()
-                        val next = remaining.firstOrNull { it.id == meta.id } ?: remaining.firstOrNull()
-                        success to next?.id
-                    }
-                    if (activity.isDestroyed || activity.isFinishing) return@launch
-                    if (!deleted) Toast.makeText(activity, R.string.conversation_storage_error, Toast.LENGTH_LONG).show()
-                    if (deletingCurrent) {
-                        onDeletedCurrent(deleteToken, nextId)
-                    } else {
-                        onDeletedOther()
-                    }
-                }
-            }
+            .setMessage(
+                if (count == 1) activity.getString(R.string.delete_conversation_confirm)
+                else activity.getString(R.string.delete_conversations_confirm, count)
+            )
+            .setPositiveButton(R.string.delete) { _, _ -> onConfirmed() }
             .setNegativeButton(R.string.cancel, null)
             .show()
     }
