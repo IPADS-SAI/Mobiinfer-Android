@@ -261,7 +261,7 @@ size_t llama_kv_cache::enable_flash_streaming(const std::string & backing_path) 
     cfg.n_slots            = 2;
     // Cap initial host staging to <= 16K tokens (~34 MiB for 2 Q8_0 slots); Mode B2 QSA gather
     // chunks to <= 16K so host staging never bloats to 2.13 GiB at 1M, while dense B1 grows on demand.
-    cfg.staging_cap_tokens = std::min<uint32_t>(alloc_cells, 16384u);
+    cfg.staging_cap_tokens = std::min(alloc_cells, kMaxQsaGatherTokens);
     cfg.backing_path       = backing_path;
     cfg.unlink_on_open     = true;
     cfg.unlink_on_close    = true;
@@ -406,6 +406,7 @@ size_t llama_kv_cache::enable_flash_streaming(const std::string & backing_path) 
         flash_streamer              = std::move(new_streamer);
         flash_backing_path          = backing_path;
         qsa_cache_default_bytes     = default_qsa_bytes;
+        qsa_window_limit_bytes      = SIZE_MAX;
         qsa_cache_env_disabled      = qsa_env_disabled;
         qsa_cache_pressure_released = false;
         stream_backend_saved        = old_backend - new_backend;
@@ -571,6 +572,78 @@ bool llama_kv_cache::disable_flash_streaming() {
     return true;
 }
 
+uint32_t llama_kv_cache::unified_staging_tokens(uint32_t live, uint32_t qsa_min) {
+    // B1 reads the entire history. B2 splits even a large union into bounded reads.
+    return live > qsa_min ? std::min(live, kMaxQsaGatherTokens) : live;
+}
+
+size_t llama_kv_cache::unified_bytes(size_t * evictable_qsa, uint32_t staging_tokens) const {
+    size_t bytes = total_size();
+    size_t hot = 0;
+    if (is_flash_streaming()) {
+        std::lock_guard<std::mutex> lk(flash_streamer_mu);
+        if (flash_streamer) {
+            hot = flash_streamer->qsa_cache_bytes();
+            bytes += flash_streamer->staging_ram_bytes() + hot;
+            if (staging_tokens > flash_streamer->staging_capacity_tokens()) {
+                bytes += flash_streamer->staging_growth_peak_bytes(staging_tokens);
+            }
+        }
+    }
+    if (evictable_qsa) {
+        *evictable_qsa = hot;
+    }
+    return bytes;
+}
+
+bool llama_kv_cache::reserve_unified_staging(uint32_t staging_tokens) {
+    if (staging_tokens == 0 || !is_flash_streaming()) {
+        return true;
+    }
+    try {
+        std::lock_guard<std::mutex> lk(flash_streamer_mu);
+        if (flash_streamer && staging_tokens > flash_streamer->staging_capacity_tokens()) {
+            flash_streamer->ensure_staging_capacity(staging_tokens);
+        }
+        return true;
+    } catch (const std::exception & e) {
+        LLAMA_LOG_ERROR("%s: cannot reserve staging for %u tokens: %s\n", __func__, staging_tokens, e.what());
+        return false;
+    }
+}
+
+size_t llama_kv_cache::set_unified_qsa_limit(size_t available) {
+    if (!is_flash_streaming()) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lk(flash_streamer_mu);
+    if (!flash_streamer) {
+        return 0;
+    }
+    // A local window constraint can disappear on the next microbatch.
+    // A system pressure release must wait for its own high watermark.
+    qsa_window_limit_bytes = available;
+    if (qsa_cache_env_disabled) {
+        return 0;
+    }
+    const size_t limit = qsa_cache_pressure_released ? 0 : std::min(available, qsa_cache_default_bytes);
+    if (limit != flash_streamer->qsa_cache_capacity_bytes()) {
+        flash_streamer->set_qsa_cache_bytes(limit);
+    }
+    return limit;
+}
+
+bool llama_kv_cache::full_kv_fits_unified_window() const {
+    std::lock_guard<std::mutex> lk(flash_streamer_mu);
+    if (!flash_streamer || qsa_window_limit_bytes == SIZE_MAX) {
+        return true;
+    }
+    // Full KV replaces both host slots and the LRU. The published room
+    // already includes all LRU bytes, so count only the slots as credit.
+    const size_t host = flash_streamer->staging_ram_bytes();
+    return stream_backend_saved <= host || stream_backend_saved - host <= qsa_window_limit_bytes;
+}
+
 llama_kv_cache::stream_usage llama_kv_cache::flash_streaming_usage() const {
     std::lock_guard<std::mutex> lk(flash_streamer_mu);
     if (!flash_streaming.load(std::memory_order_acquire) || !flash_streamer) {
@@ -643,21 +716,23 @@ size_t llama_kv_cache::release_flash_qsa_cache() {
         return 0;
     }
     const size_t freed    = flash_streamer->qsa_cache_bytes();
-    const size_t prev_cap = flash_streamer->qsa_cache_capacity_bytes();
     flash_streamer->set_qsa_cache_bytes(0);
-    if (!qsa_cache_env_disabled && prev_cap > 0) {
+    if (!qsa_cache_env_disabled && qsa_cache_default_bytes > 0) {
         qsa_cache_pressure_released = true;
     }
     return freed;
 }
 
-size_t llama_kv_cache::restore_flash_qsa_cache() {
+size_t llama_kv_cache::restore_flash_qsa_cache(bool require_window) {
     std::unique_lock<std::mutex> lk(flash_streamer_mu);
+    if (require_window && qsa_window_limit_bytes == SIZE_MAX) {
+        return 0;
+    }
     if (!flash_streaming.load(std::memory_order_acquire) || !flash_streamer ||
         qsa_cache_env_disabled || !qsa_cache_pressure_released || qsa_cache_default_bytes == 0) {
         return 0;
     }
-    const size_t restored = qsa_cache_default_bytes;
+    const size_t restored = std::min(qsa_cache_default_bytes, qsa_window_limit_bytes);
     flash_streamer->set_qsa_cache_bytes(restored);
     qsa_cache_pressure_released = false;
     lk.unlock(); // A log callback may query pressure stats.
@@ -808,6 +883,14 @@ void llama_kv_cache::stream_begin_ubatch(
 
     // Kick async prefetch of the first B1 Full-Attn layer while the preceding 3 GDN+MoE layers run!
     if (first_b1 >= 0 && n_live_before > 0) {
+        // A graph missing its expected indexer must not silently allocate an
+        // unpriced full-history buffer after banks and experts were admitted.
+        if (physical_pool && n_live_before > flash_streamer->staging_capacity_tokens()) {
+            LLAMA_LOG_ERROR("%s: dense read of %u tokens exceeds admitted staging capacity %u\n",
+                    __func__, n_live_before, flash_streamer->staging_capacity_tokens());
+            stream_io_error = true;
+            return;
+        }
         try {
             flash_streamer->prefetch_layer_async((uint32_t) first_b1, n_live_before);
         } catch (const std::exception & e) {
@@ -1024,7 +1107,6 @@ bool llama_kv_cache::stream_on_qsa_topk(int32_t il, ggml_tensor * top_k) {
     };
 
     try {
-        constexpr uint32_t kMaxQsaGatherTokens = 16384u;
         bool rem_is_tail = !rem_cells.empty();
         if (rem_is_tail) {
             for (size_t j = 1; j < rem_cells.size(); ++j) {

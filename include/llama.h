@@ -1108,6 +1108,15 @@ extern "C" {
             struct llama_context * ctx,
               struct llama_batch   batch);
 
+    // Call once at a request boundary, including prompt-only and cached
+    // requests. This resets accounting only, never the active KV contents.
+    LLAMA_API void llama_unified_begin_prompt(struct llama_context * ctx);
+
+    // Single-sequence schedulers know the phase even for a singleton prompt
+    // or a multi-token speculative verification. Does not affect graph routing.
+    LLAMA_API int32_t llama_decode_with_phase(
+            struct llama_context * ctx, struct llama_batch batch, bool is_prompt);
+
     // Set the number of threads used for decoding
     // n_threads is the number of threads used for generation (single token)
     // n_threads_batch is the number of threads used for prompt and batch processing (multiple tokens)
@@ -1156,6 +1165,10 @@ extern "C" {
         int32_t chunk_mib;
     };
     LLAMA_API struct llama_moe_prefill_error llama_get_moe_prefill_error(const struct llama_context * ctx);
+
+    // Bytes the unified pager still needed to reclaim when it denied the most
+    // recent decode. Zero for successful calls and unrelated failures.
+    LLAMA_API size_t llama_get_unified_window_shortfall(const struct llama_context * ctx);
 
     // Dynamic decode-window arena (LLAMA_MOE_DYNAMIC_WINDOW=1).
     // Width is in slots per layer; 0 means bank-only (the arena's DMA-BUF is freed).

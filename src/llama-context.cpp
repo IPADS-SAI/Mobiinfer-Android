@@ -9,6 +9,7 @@
 #include "llama-kv-cache.h"
 #include "llama-memory.h"
 #include "llama-memory-hybrid.h"
+#include "llama-memory-hybrid-idx.h"
 #include "llama-mmap.h"
 #include "llama-moe-slot.h"
 #include "llama-moe-prefill-error.h"
@@ -70,6 +71,10 @@ llama_context::llama_context(
     LLAMA_LOG_INFO("%s: constructing llama_context\n", __func__);
 
     runtime_cfg = llama_context_runtime_config::from_env();
+    // Draft contexts share the process environment but own no target expert pool.
+    if (params.ctx_type == LLAMA_CONTEXT_TYPE_MTP || model.arch == LLM_ARCH_DFLASH || model.arch == LLM_ARCH_DSPINE) {
+        runtime_cfg.unified_window_mib = 0;
+    }
     if (const std::string overrides = runtime_cfg.format_overrides(); !overrides.empty()) {
         LLAMA_LOG_INFO("[ctx-cfg] %s\n", overrides.c_str());
     }
@@ -567,9 +572,19 @@ llama_context::llama_context(
         }
     }
 
+    if (runtime_cfg.unified_window_mib) {
+        auto * hybrid = dynamic_cast<llama_memory_hybrid_idx *>(memory.get());
+        if (!moe_slots || !hybrid || cparams.n_seq_max != 1 || model.arch != LLM_ARCH_QWEN4EXP) {
+            throw std::runtime_error("unified window requires single-sequence hybrid attention and expert slots");
+        }
+        moe_slots->unified_window_init(hybrid->get_mem_attn(), hybrid->get_mem_idx(),
+                size_t(runtime_cfg.unified_window_mib) << 20, runtime_cfg.physical_verify);
+    }
     // Overlap Cold Chunk 0 ION delta-bank allocation + FastRPC mapping with post-load
     // startup / tokenization (safe after sched_reserve(); released on Decode Step 1).
-    if (moe_slots) {
+    // The unified window first needs to price KV and the resident experts.
+    // Its first-layer prefetch still starts async preallocation after that.
+    if (moe_slots && !runtime_cfg.unified_window_mib) {
         moe_slots->prealloc_pf_delta_pool_async();
     }
 }
@@ -2581,7 +2596,14 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     const uint32_t stream_n_live_before = kv_streaming_now ? stream_kv->get_used_cells_max_p1() : 0;
 
     if (mctx) {
-        if (cparams.pipeline_parallel) {
+        // A multi-ubatch prompt can change KV backing at every apply().
+        // Settle the preceding graph without flushing the decode perf counters.
+        if (runtime_cfg.unified_window_mib) {
+            if (!sync_backends_no_perf()) {
+                ret = GGML_STATUS_FAILED;
+                return nullptr;
+            }
+        } else if (cparams.pipeline_parallel) {
             ggml_backend_sched_synchronize(sched.get());
             if (moe_slots) {
                 settle_moe_steps(true);
@@ -2633,6 +2655,21 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             shrink_elastic_compute("decode/short", /*restore_chunks=*/true);
         }
     }
+
+    // Price each microbatch after KV apply and elastic compute transfers.
+    // A short tail may have just returned several chunks to the Ready pager.
+    // Do this before testing the graph layout or priming the first layer.
+    const auto admit_window = [&]() {
+        if (!mctx || !runtime_cfg.unified_window_mib) return true;
+        const auto * hybrid = static_cast<const llama_memory_hybrid_idx_context *>(mctx);
+        const auto stage = llama_kv_cache::unified_staging_tokens(
+                stream_n_live_before, runtime_cfg.kv_offload_qsa_min_tokens);
+        if (moe_slots->unified_window_step(size_t(runtime_cfg.unified_headroom_mib) << 20,
+                                           ubatch, hybrid->get_attn(), stage, last_unified_window_shortfall)) return true;
+        ret = GGML_STATUS_FAILED;
+        return false;
+    };
+    if (!admit_window()) return nullptr;
 
     // Single unified layout-epoch guard: catches any scheduler reallocation, KV/RS
     // buffer resize/eviction, MoE window change, Flash KV mode switch, or elastic
@@ -2818,6 +2855,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             // Dropped chunk mappings can invalidate views captured during
             // build_graph. Retain the scheduler arena and rebuild the views.
             graph_cache_invalidate();
+            // Reclaim may also have changed the required prefill bank size.
+            // Reprice the same rows without reapplying the memory context.
+            if (!admit_window()) return nullptr;
         }
 
         const llama_graph_layout_epoch post_epoch = current_layout_epoch();
@@ -2838,6 +2878,12 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     // set the input data for the input tensors
     {
+        if (mctx) {
+            mctx->commit_apply();
+            if (runtime_cfg.unified_window_mib) {
+                moe_slots->engram_finish_admission(true);
+            }
+        }
         // Early-kick Layer 0 MoE prefill prefetch before PLE/input upload & Layer 0 attention
         // (covers graph-cache hits; cache misses already kicked before sched_alloc_graph when adaptive).
         // At >=192 tokens (192*8 = 1536 activations across 256 experts -> >99% coverage),
@@ -3508,12 +3554,20 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
     return false; // all sequences use backend sampling
 }
 
+void llama_context::unified_begin_prompt() {
+    if (runtime_cfg.unified_window_mib) {
+        moe_slots->engram_begin_turn();
+    }
+}
+
 int llama_context::decode(const llama_batch & batch_inp) {
     return decode(batch_inp, nullptr, nullptr);
 }
 
-int llama_context::decode(const llama_batch & batch_inp, llama_decode_progress_callback callback, void * data) {
+int llama_context::decode(const llama_batch & batch_inp, llama_decode_progress_callback callback, void * data, int prompt_phase) {
+    const bool prompt = prompt_phase < 0 ? batch_inp.n_tokens > 1 : prompt_phase != 0;
     last_moe_prefill_error = {};
+    last_unified_window_shortfall = 0;
     // MTP hook batches carry both token (next-token id) and embd (h_pre_norm row),
     // so accept either present rather than requiring exactly one.
     GGML_ASSERT(batch_inp.token || batch_inp.embd);
@@ -3551,9 +3605,16 @@ int llama_context::decode(const llama_batch & batch_inp, llama_decode_progress_c
         }
     } aux_guard{this};
 
+    if (runtime_cfg.unified_window_mib) {
+        synchronize();
+        moe_slots->engram_barrier(prompt, false);
+    }
     const int ret = decode_run(batch_inp, armed_tree, callback, data);
     if (ret == 0) {
         aux_guard.ok = true;
+        if (runtime_cfg.unified_window_mib && !prompt) {
+            moe_slots->engram_barrier(false, true);
+        }
         decode_tick_paging();
     }
     return ret;
@@ -3878,9 +3939,39 @@ int llama_context::decode_run_ubatches(llama_memory_context_i * mctx, const deco
                 moe_slots->set_prefill_warm_enabled(want_warm);
             }
         }
-        const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx, status);
+        const auto revert_unsubmitted = [&]() {
+            if (!mctx->revert_apply()) {
+                return false;
+            }
+            if (moe_slots) {
+                moe_slots->reset_prefill_turn_tokens();
+                if (runtime_cfg.unified_window_mib) {
+                    moe_slots->engram_finish_admission(false);
+                }
+            }
+            // Preparation queued the whole batch. Keep accounting for earlier
+            // ubatches, but not for rejected rows or the unsubmitted suffix.
+            n_queued_tokens -= std::min<int64_t>(n_queued_tokens, n_tokens_all - n_tokens_prev);
+            if (!n_queued_tokens) {
+                t_compute_start_us = 0;
+            }
+            return true;
+        };
+        const llm_graph_result * res = nullptr;
+        try {
+            res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx, status);
+        } catch (const std::bad_alloc &) {
+            if (!revert_unsubmitted()) throw;
+            return -2;
+        } catch (...) {
+            if (!revert_unsubmitted()) throw;
+            return -3;
+        }
 
         if (!res) {
+            if (revert_unsubmitted()) {
+                return status == GGML_STATUS_ALLOC_FAILED ? -2 : status == GGML_STATUS_ABORTED ? 2 : -3;
+            }
             return decode_rollback_ubatch(ubatch, status);
         }
 
@@ -7481,6 +7572,14 @@ size_t llama_context::kv_flash_offload(bool idle_full_evict, bool already_synced
         cur_mode = kv_pressure.mode;
     }
 
+    const size_t shared_before = moe_slots && runtime_cfg.unified_window_mib ? moe_slots->shared_kv_bytes() : 0;
+    auto physical_saved = [&](size_t logical) {
+        if (!shared_before) return logical;
+        const size_t remaining = moe_slots->shared_kv_bytes();
+        const size_t detached = shared_before - std::min(shared_before, remaining);
+        const size_t released = moe_slots->release_unused_frames();
+        return logical + released - std::min(logical + released, detached);
+    };
     if (idle_full_evict) {
         if (cur_mode == LLAMA_KV_OFFLOAD_MODE_IDLE_EVICT || memory->is_evicted()) {
             return 0;
@@ -7536,7 +7635,7 @@ size_t llama_context::kv_flash_offload(bool idle_full_evict, bool already_synced
                        __func__, live_before / (1024.0 * 1024.0),
                        total_offloaded / (1024.0 * 1024.0),
                        written / (1024.0 * 1024.0), compact_recr ? 1 : 0, path.c_str());
-        return live_before;
+        return physical_saved(live_before);
     }
 
     // Active inference mode: activate 2-slot double-buffered Flash KV streamer on Full-Attn KV cache
@@ -7560,7 +7659,7 @@ size_t llama_context::kv_flash_offload(bool idle_full_evict, bool already_synced
     }
     graph_cache_invalidate();
     last_layout_epoch = current_layout_epoch();
-    return saved;
+    return physical_saved(saved);
 }
 
 bool llama_context::kv_flash_restore(bool already_synced) {
@@ -7846,6 +7945,9 @@ int64_t llama_context::moe_pressure_step(int32_t low_mb, int32_t high_mb, int32_
         size_t tier1_kv_freed = 0;
         if (memory && !memory->is_evicted()) {
             tier1_kv_freed = memory->trim();
+            if (moe_slots && runtime_cfg.unified_window_mib) {
+                tier1_kv_freed += moe_slots->release_unused_frames();
+            }
         }
         const size_t tier1_freed = tier1_compute_freed + tier1_kv_freed;
         if (tier1_freed > 0) {
@@ -7978,6 +8080,7 @@ int64_t llama_context::moe_pressure_step(int32_t low_mb, int32_t high_mb, int32_
         };
 
         // Step R1: Restore MoE expert slots FIRST (largest decode tok/s recovery)
+        const int64_t reserve_kb = restore_high_mb * 1024;
         const bool moe_shrunk_before = is_tier3_moe_shrunk();
         if (has_tier3) {
             ensure_synced();
@@ -7998,8 +8101,13 @@ int64_t llama_context::moe_pressure_step(int32_t low_mb, int32_t high_mb, int32_
                 return finish(moe_rc);
             }
             if (moe_shrunk_before || is_tier3_moe_shrunk()) {
-                // MoE is still below full capacity (e.g., waiting for cooldown): do NOT restore KV ahead of MoE!
+                // A shared pager may stay below its nominal maximum while KV
+                // owns borrowed frames. Permit only the LRU space left after
+                // pricing experts at the last synchronized graph boundary.
                 reset_kv_restore_timer();
+                if (can_restore_qsa_cache(avail_kb - reserve_kb)) {
+                    get_attn_kv_cache()->restore_flash_qsa_cache(/*require_window=*/true);
+                }
                 return finish(0);
             }
         }
@@ -8014,7 +8122,6 @@ int64_t llama_context::moe_pressure_step(int32_t low_mb, int32_t high_mb, int32_
         }
         const bool streaming_pinned =
             (mode_cur == LLAMA_KV_OFFLOAD_MODE_STREAMING) && should_auto_enable_kv_streaming();
-        const int64_t reserve_kb = restore_high_mb * 1024;
         // Restore pressure-released QSA hot-block LRU capacity whenever streaming is active and
         // headroom covers the default QSA cache budget (including when streaming_pinned == true
         // and even when full resident KV restore cannot yet fit).
@@ -8023,6 +8130,10 @@ int64_t llama_context::moe_pressure_step(int32_t low_mb, int32_t high_mb, int32_
         }
         if (mode_cur != LLAMA_KV_OFFLOAD_MODE_NONE && !streaming_pinned) {
             const auto * attn_kv = mode_cur == LLAMA_KV_OFFLOAD_MODE_STREAMING ? get_attn_kv_cache() : nullptr;
+            if (attn_kv && !attn_kv->full_kv_fits_unified_window()) {
+                reset_kv_restore_timer();
+                return finish(0);
+            }
             const size_t peak_bytes = attn_kv ? attn_kv->flash_streaming_restore_peak_bytes() : live_offloaded;
             const int64_t need_kv_kb = (int64_t) ((peak_bytes + 1023) / 1024);
             if (avail_kb < reserve_kb + need_kv_kb) {
@@ -8086,6 +8197,10 @@ uint64_t llama_context::moe_layer_cache_digest(int32_t layer) const {
 
 llama_moe_prefill_error llama_get_moe_prefill_error(const llama_context * ctx) {
     return ctx ? ctx->last_moe_prefill_error : llama_moe_prefill_error{};
+}
+
+size_t llama_get_unified_window_shortfall(const llama_context * ctx) {
+    return ctx ? ctx->last_unified_window_shortfall : 0;
 }
 
 int32_t llama_moe_window_width(const llama_context * ctx) {
@@ -8965,6 +9080,18 @@ int32_t llama_encode(
         LLAMA_LOG_ERROR("%s: failed to encode, ret = %d\n", __func__, ret);
     }
 
+    return ret;
+}
+
+void llama_unified_begin_prompt(llama_context * ctx) {
+    ctx->unified_begin_prompt();
+}
+
+int32_t llama_decode_with_phase(llama_context * ctx, llama_batch batch, bool is_prompt) {
+    const int ret = ctx->decode(batch, nullptr, nullptr, is_prompt ? 1 : 0);
+    if (ret != 0 && ret != 1) {
+        LLAMA_LOG_ERROR("%s: failed to decode, ret = %d\n", __func__, ret);
+    }
     return ret;
 }
 

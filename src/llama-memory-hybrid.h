@@ -139,6 +139,7 @@ public:
     // llama_memory_hybrid_context
     //
 
+    llama_kv_cache_context * get_attn() { return static_cast<llama_kv_cache_context *>(ctx_attn.get()); }
     const llama_kv_cache_context * get_attn() const;
     const llama_memory_recurrent_context * get_recr() const;
 

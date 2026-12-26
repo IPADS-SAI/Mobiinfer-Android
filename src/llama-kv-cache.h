@@ -1,6 +1,7 @@
 #pragma once
 
 #include "llama-batch.h"
+#include "llama-physical-frame.h"
 #include "llama-graph.h"
 #include "llama-kv-cells.h"
 #include "llama-kv-config.h"
@@ -98,6 +99,20 @@ public:
 
     using slot_info_vec_t = std::vector<slot_info>;
 
+    // With no sliding window, find_slot() returns only empty cells. Keep the
+    // small amount of metadata an append replaces, never the backing buffers.
+    struct append_state {
+        std::vector<uint32_t> heads;
+        std::vector<uint32_t> tree_cells;
+        llama_seq_id tree_seq_id;
+        llama_pos    tree_anchor;
+        uint32_t     reserved, allocated;
+    };
+    bool can_revert_append() const { return swa_type == LLAMA_SWA_TYPE_NONE; }
+    append_state save_append_state() const;
+    void revert_append(const slot_info & sinfo, append_state && before);
+    void release_append_growth(uint32_t old_pages);
+
     // TODO: refactor the memory instances to not depend on `llama_model`
     //       instead pass all necessary info (e.g. hparams, dev layers, arch, etc.) directly
     //       likely through `struct llama_memory_params`
@@ -145,6 +160,14 @@ public:
     size_t trim() override;
     bool   reserve(uint32_t min_cells) override;
 
+    llama_moe_slot_runtime * physical_pool = nullptr;
+    // Include transient slab growth for the next read when planning a graph.
+    // total_size() remains a backend-only metric.
+    static uint32_t unified_staging_tokens(uint32_t live, uint32_t qsa_min);
+    size_t unified_bytes(size_t * evictable_qsa = nullptr, uint32_t staging_tokens = 0) const;
+    bool   reserve_unified_staging(uint32_t staging_tokens);
+    size_t set_unified_qsa_limit(size_t available);
+    bool   full_kv_fits_unified_window() const;
     void set_sync_cb(sync_cb_t cb) override;
 
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
@@ -209,7 +232,7 @@ public:
     size_t flash_streaming_qsa_cache_restore_bytes() const;
     uint32_t flash_streaming_staging_cap_tokens() const;
     size_t release_flash_qsa_cache();
-    size_t restore_flash_qsa_cache();
+    size_t restore_flash_qsa_cache(bool require_window = false);
     llama_qwen4_kv_streamer::stats flash_streaming_stats(stream_usage * usage = nullptr) const;
 
     bool has_layer_id(int32_t il) const { return map_layer_ids.find(il) != map_layer_ids.end(); }
@@ -378,7 +401,7 @@ private:
         ggml_backend_buffer_type_t buft = nullptr;
         std::vector<uint32_t>      layer_indices; // indices into `layers`
         ggml_context_ptr           ctx;
-        ggml_backend_buffer_ptr    buf;
+        llama_physical::storage    buf;
     };
 
     ggml_type type_k_cfg = GGML_TYPE_F16;
@@ -476,6 +499,8 @@ private:
     uint32_t                                 stream_k_row_bytes = 0;
     uint32_t                                 stream_v_row_bytes = 0;
     size_t                                   qsa_cache_default_bytes     = 0;
+    static constexpr uint32_t                kMaxQsaGatherTokens         = 16384u;
+    size_t                                   qsa_window_limit_bytes      = SIZE_MAX;
     bool                                     qsa_cache_env_disabled      = false;
     bool                                     qsa_cache_pressure_released = false;
     size_t                                   stream_backend_saved = 0; // guarded by flash_streamer_mu
@@ -629,6 +654,7 @@ public:
     //
 
     uint32_t get_n_kv() const;
+    void limit_n_kv(uint32_t limit) { if (limit < get_n_kv()) n_kv = (int32_t) limit; }
     llama_kv_cache * get_kv() const { return kv; }
     const llama_kv_cache::slot_info & get_current_sinfo() const { return sinfos[i_cur]; }
     void get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const {

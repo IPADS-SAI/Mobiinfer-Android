@@ -2,6 +2,10 @@
 // and llama_graph_layout_epoch (unified graph-cache invalidation epoch).
 
 #include "llama-context-config.h"
+#include "llama-physical-frame.h"
+#include "llama-engram.h"
+#include <random>
+#include "llama-unified-reclaim.h"
 
 #include <cmath>
 #include <cstdint>
@@ -109,6 +113,7 @@ void test_runtime_config_defaults() {
     CHECK(cfg.kv_streaming == -1, "default kv_streaming auto");
     CHECK(!cfg.kv_offload_all_arch, "default kv_offload_all_arch");
     CHECK(cfg.kv_offload_idle_compact == true, "default kv_offload_idle_compact");
+    CHECK(!cfg.unified_window_mib && !cfg.unified_headroom_mib && !cfg.physical_verify, "shared window defaults off");
     CHECK(cfg.kv_first_pressure == true, "default kv_first_pressure");
     CHECK(cfg.kv_offload_force_mode == llama_kv_offload_force_mode::none, "default force_mode none");
     CHECK(cfg.kv_offload_min_bytes == 32ULL * 1024ULL * 1024ULL, "default min_bytes 32 MiB");
@@ -141,6 +146,9 @@ void test_runtime_config_overrides_and_clamping() {
             {"LLAMA_KV_STREAMING",             "on"},
             {"LLAMA_KV_OFFLOAD_ALL_ARCH",      "yes"},
             {"LLAMA_KV_OFFLOAD_IDLE_COMPACT",  "0"},
+            {"LLAMA_UNIFIED_WINDOW_MIB", "8192"},
+            {"LLAMA_UNIFIED_HEADROOM_MIB", "4096"},
+            {"LLAMA_UNIFIED_VERIFY", "1"},
             {"LLAMA_KV_FIRST_PRESSURE",        "false"},
             {"LLAMA_KV_OFFLOAD_FORCE_MODE",    "idle"},
             {"LLAMA_KV_OFFLOAD_MIN_BYTES",     "4096"},
@@ -166,6 +174,7 @@ void test_runtime_config_overrides_and_clamping() {
         CHECK(cfg.kv_streaming == 1, "override kv_streaming=on");
         CHECK(cfg.kv_offload_all_arch, "override kv_offload_all_arch");
         CHECK(!cfg.kv_offload_idle_compact, "override kv_offload_idle_compact=0");
+        CHECK(cfg.unified_window_mib == 8192 && cfg.unified_headroom_mib == 4096 && cfg.physical_verify, "window overrides");
         CHECK(!cfg.kv_first_pressure, "override kv_first_pressure=false");
         CHECK(cfg.kv_offload_force_mode == llama_kv_offload_force_mode::idle, "override force_mode=idle");
         CHECK(cfg.kv_offload_min_bytes == 4096u, "MIN_BYTES beats MIN_MB");
@@ -270,9 +279,227 @@ void test_layout_epoch_transitions() {
     }
 }
 
+// Deterministic lifetime stress with an independent byte ownership oracle.
+void test_frame_churn() {
+    constexpr size_t unit = 64;
+    constexpr size_t units = 64;
+    auto f = std::make_shared<llama_physical::frame>();
+    f->capacity = units * unit;
+    ggml_backend_buffer_ptr buf(ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), f->capacity));
+    f->buf = buf.get();
+    auto * base = static_cast<uint8_t *>(ggml_backend_buffer_get_base(f->buf));
+    std::vector<llama_physical::storage> slots(16);
+    std::vector<uint8_t> expected(f->capacity, 0);
+    memset(base, 0, f->capacity);
+    std::mt19937 rng(731);
+    bool ok = true;
+    for (int i = 0; i < 50000 && ok; ++i) {
+        const size_t id = rng() % slots.size();
+        auto & current = slots[id];
+        if (current.part) {
+            current.clear();
+            memset(expected.data() + current.part->offset, 0, current.part->bytes);
+            current.reset();
+        } else {
+            const size_t bytes = (1 + rng() % 12) * unit;
+            current.part = llama_physical::frame::reserve(f, bytes);
+            if (current.part) {
+                const size_t offset = current.part->offset;
+                if (offset > f->capacity - bytes || offset % unit) {
+                    ok = false;
+                    break;
+                }
+                for (size_t k = offset; k < offset + bytes; ++k) {
+                    ok &= expected[k] == 0;
+                    expected[k] = uint8_t(id + 1);
+                }
+                memset(base + offset, int(id + 1), bytes);
+            }
+        }
+        size_t live = 0;
+        for (const auto & slot : slots) if (slot.part) live += slot.part->bytes;
+        ok &= f->live() == live && f->end() <= f->capacity;
+        ok &= memcmp(expected.data(), base, f->capacity) == 0;
+    }
+    CHECK(ok, "randomized leases preserve ownership and neighboring bytes");
+    slots.clear();
+    CHECK(!f->live() && !f->end(), "all aliases retired after churn");
+    ggml_backend_buffer_t staging = f->buf;
+    {
+        llama_physical::staged_return rollback(f.get(), staging);
+    }
+    CHECK(!staging && f->buf == buf.get(), "refused publication keeps the original owner");
+    staging = f->buf;
+    {
+        llama_physical::staged_return commit(f.get(), staging);
+        commit.publish();
+    }
+    CHECK(staging == buf.get() && !f->buf, "only publication transfers ownership");
+    f->buf = staging;
+    // A CPU buffer has no Hexagon unmap procedure. The test owns it.
+    CHECK(!f->release() && !f->buf && !f->release(), "failed unmap gets no credit and is not retried");
+}
+
+void test_engram_pages() {
+    llama_engram_resource e;
+    e.page = 4096;
+    e.prefix = 4090;
+    e.stride = e.width = 16;
+    e.rows = 16384;
+    e.touched.resize(2);
+    e.record({0, 0, 1, -1, 16384});
+    CHECK(e.charge == 8192, "cross-page row counts each page once");
+    e.finish_admission(true);
+    const auto committed = e.touched;
+    e.indices = {0, 1, 16128, 16128};
+    e.record(e.indices);
+    CHECK(e.charge == 4 * e.page, "row crossing the bitmap word boundary");
+    e.record(e.indices);
+    CHECK(e.charge == 4 * e.page, "reprice the same ubatch without double charging it");
+    e.finish_admission(false);
+    CHECK(e.charge == 2 * e.page && e.touched == committed && e.indices.empty(),
+          "a denied ubatch must keep only previously admitted Engram pages");
+    e.record({16128});
+    e.finish_admission(true);
+    e.finish_admission(false);
+    CHECK(e.charge == 4 * e.page, "a later failure must not undo a committed retry");
+    e.in_prefill = true;
+    e.begin_turn();
+    CHECK(!e.in_prefill && !e.charge && !e.steps, "prompt-only requests start fresh without decode");
+    e.record({1});
+    CHECK(e.charge == e.page, "new turn forgets old demand");
+}
+
 } // namespace
 
 int main() {
+    {
+        bool quarantined = false;
+        std::atomic<size_t> retained{0};
+        std::atomic<bool> blocked{false};
+        llama_unified::quarantine_bank(quarantined, 64, retained, blocked);
+        llama_unified::quarantine_bank(quarantined, 64, retained, blocked);
+        CHECK(blocked && quarantined && retained == 64, "quarantine one mapping only once");
+        CHECK(llama_unified::bank_charge(128, 128, 256) == 256, "two native banks");
+        CHECK(llama_unified::bank_charge(128, 64, 192) == 256, "partial primary plus secondary");
+        CHECK(llama_unified::bank_charge(128, 0, 0) == 128, "single bank fallback");
+
+        // A 40-layer Qwen4 run can start with 8 chunks per bank, then
+        // require 9 after reclaiming Decode chunks. Count late allocations.
+        constexpr size_t unit = 40697856;
+        using llama_unified::pager_shortfall;
+        // At the 120-chunk floor the primary grows from 8 to 9 chunks.
+        // Subtract the common cap from both sides to fit 32-bit size_t.
+        const size_t debt = 2419986432u;
+        const size_t freed = (160 - 120) * unit;
+        const size_t over = debt - freed - 8 * unit;
+        CHECK(pager_shortfall(over, 0, 9, unit, 0, freed) == 832770048u,
+              "partial release must report the ninth primary chunk on the first denial");
+        CHECK(pager_shortfall(over, 0, 8, unit, 0, freed) == debt - freed,
+              "unchanged primary keeps the original logical remainder");
+        CHECK(pager_shortfall(100, 130, 9, 5, 80, 20) == 60,
+              "physical debt dominates without charging for logical bank growth");
+        CHECK(pager_shortfall(100, 130, 9, 5, 30, 20) == 15,
+              "repriced logical debt dominates the remaining physical debt");
+        CHECK(pager_shortfall(100, 130, 9, 5, 30, 0) == 30, "zero release preserves physical debt");
+        CHECK(!pager_shortfall(100, 145, 9, 5, 10, 20), "covered debts do not underflow");
+        CHECK(pager_shortfall(SIZE_MAX, 0, 1, 1, 0, 1) == SIZE_MAX, "committed sum cannot wrap");
+        CHECK(pager_shortfall(0, 0, 2, SIZE_MAX, 0, 1) == SIZE_MAX, "bank size cannot wrap");
+
+        const size_t other = 137 * unit + 40108032 + 3538944;
+        const auto tight = llama_unified::plan_banks(size_t(6000) << 20, other, 9 * unit);
+        CHECK(tight.allows(8 * unit, unit, false), "ninth primary chunk fits after shrink");
+        CHECK(!tight.overlap(), "two full banks exceed the post-shrink cap");
+        CHECK(!tight.allows(9 * unit, unit, true), "do not start a partial secondary bank");
+        CHECK(!tight.allows(16 * unit, unit, false), "sync allocation respects the same cap");
+        const auto exact = llama_unified::plan_banks(19 * unit, unit, 9 * unit);
+        CHECK(exact.overlap() && exact.allows(17 * unit, unit, true), "exact two-bank boundary");
+        CHECK(!exact.allows(18 * unit, 1, true), "late async chunk would exceed the cap");
+        CHECK(exact.qsa_room(9 * unit, true) == 0, "reserve the second bank before allowing a cache fill");
+        CHECK(exact.qsa_room(9 * unit, false) == 9 * unit, "unused space can hold QSA in single-bank mode");
+        CHECK(exact.qsa_room(11 * unit, false) == 7 * unit, "existing bank mappings take priority");
+        CHECK(exact.qsa_room(19 * unit, true) == 0, "an overcommitted bank cannot underflow the allowance");
+        CHECK(tight.qsa_room(8 * unit, true) == tight.capacity - 9 * unit,
+              "reserve the missing primary chunk, even when overlap is disabled");
+        CHECK(llama_unified::plan_banks(300, 100, 0).qsa_room(0, false) == 200,
+              "decode can spend the remaining budget on hot blocks");
+        CHECK(!exact.drop_optional(18 * unit, 4096, 4096), "retain both banks at exact floor");
+        CHECK(exact.drop_optional(18 * unit, 4095, 4096), "release overlap under physical pressure");
+        CHECK(!exact.drop_optional(9 * unit, 4095, 4096), "primary-only needs expert reclaim");
+        const auto base = llama_unified::plan_banks(size_t(5400) << 20,
+                                                  120 * unit + 43646976 + (4u << 20), 9 * unit);
+        CHECK(base.drop_optional(18 * unit, SIZE_MAX, 0) && base.allows(0, 9 * unit, false),
+              "base pager can still proceed by shedding only the optional bank");
+        CHECK(!llama_unified::plan_banks(5, 6, 1).allows(0, 1, false), "no space left");
+        CHECK(!llama_unified::plan_banks(SIZE_MAX, 0, SIZE_MAX).overlap(), "no size wraparound");
+        CHECK(!exact.allows(SIZE_MAX, 1, false), "already over budget");
+    }
+    test_frame_churn();
+    test_engram_pages();
+    {
+        using llama_physical::frame;
+        auto f = std::make_shared<frame>();
+        llama_physical::frame * pending = nullptr;
+        {
+            llama_physical::transfer_scope scope(pending, *f);
+            CHECK(pending == f.get(), "handoff scoped to pager operation");
+        }
+        CHECK(!pending, "failed handoff cannot retain dangling owner");
+        f->capacity = 1024;
+        f->row_bytes = 64;
+        f->tags.assign(16, 42);
+        CHECK(!frame::reserve(f, 0) && !frame::reserve(f, 1025), "invalid allocation");
+        auto first = frame::reserve(f, 256);
+        auto second = frame::reserve(f, 512);
+        CHECK(first && second && second->offset == 256 && f->live() == 768, "packed slices");
+        CHECK(f->tags.size() == 4 && f->tags.back() == 42, "only overlapped rows retired");
+        first.reset();
+        CHECK(!frame::reserve(f, 512), "fragmented free space");
+        first = frame::reserve(f, 128);
+        CHECK(first && first->offset == 0 && f->end() == 768, "reuse hole");
+        second.reset();
+        CHECK(f->end() == 128 && f->tags.size() == 4, "no stale rows after shrink");
+        first.reset();
+        CHECK(!f->live() && !f->end(), "returnable frame");
+
+        ggml_backend_buffer_ptr parent(ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), f->capacity));
+        f->buf = parent.get();
+        ggml_backend_buffer_clear(f->buf, 0x53);
+        auto prefix = frame::reserve(f, 256);
+        llama_physical::storage mid;
+        mid.part = frame::reserve(f, 512);
+        CHECK(!mid.owned_bytes() && !f->release() && f->buf == parent.get(), "live shared mapping is not reclaimable");
+        mid.clear();
+        const auto * ptr = static_cast<const uint8_t *>(ggml_backend_buffer_get_base(f->buf));
+        bool valid = true;
+        for (size_t i = 0; i < f->capacity; ++i) {
+            valid &= ptr[i] == (i >= 256 && i < 768 ? 0 : 0x53);
+        }
+        CHECK(valid, "KV clear preserves adjacent KV and Engram");
+        f->buf = nullptr; // test owns CPU buffer, no DSP mapping
+        mid.reset();
+        prefix.reset();
+        CHECK(!f->release() && !f->live(), "no credit on empty frame");
+        mid.owned = std::move(parent);
+        CHECK(mid.owned_bytes() == f->capacity, "standalone storage counts exactly once");
+    }
+    using llama_unified::window_ceiling;
+    CHECK(window_ceiling(0, 160) == 160, "uncapped Ready pager permits the full window");
+    CHECK(window_ceiling(128, 160) == 128, "keep a lower resident cap");
+    CHECK(window_ceiling(160, 160) == 160, "explicit full ceiling");
+    CHECK(window_ceiling(192, 160) == 160, "never exceed the full geometry");
+    CHECK(window_ceiling(0, 0) <= 0, "missing geometry is invalid");
+    CHECK(window_ceiling(-1, 160) <= 0, "invalid budget is not the full-window sentinel");
+
+    using llama_unified::pager_deficit;
+    using llama_unified::pager_repay;
+    CHECK(pager_deficit(420, 400, 25, 55) == 30, "overlapping system and pool debt");
+    CHECK(pager_deficit(420, 400, 60, 55) == 20, "logical budget alone");
+    CHECK(!pager_deficit(400, 400, 55, 55), "boundary is affordable");
+    CHECK(!pager_repay(381, 400, 100, 50, 10), "preserve one spare chunk");
+    CHECK(!pager_repay(380, 400, 69, 50, 10), "respect system headroom");
+    CHECK(pager_repay(380, 400, 70, 50, 10), "repay one on high watermark");
+    CHECK(!pager_repay(401, 400, 70, 50, 10), "no wrap at low watermark");
     test_env_parsers();
     test_runtime_config_defaults();
     test_runtime_config_overrides_and_clamping();

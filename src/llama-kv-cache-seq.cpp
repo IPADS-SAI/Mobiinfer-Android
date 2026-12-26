@@ -1,4 +1,5 @@
 #include "llama-kv-cache.h"
+#include "llama-moe-slot.h"
 #include "llama-kv-cache-internal.h"
 
 #include "llama-impl.h"
@@ -835,6 +836,44 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
     assert(res.s1 >= res.s0);
 
     return res;
+}
+
+llama_kv_cache::append_state llama_kv_cache::save_append_state() const {
+    assert(can_revert_append());
+    return {v_heads, last_tree_cells, last_tree_seq_id, last_tree_anchor, n_pages_reserved, n_pages_alloc};
+}
+
+void llama_kv_cache::revert_append(const slot_info & sinfo, append_state && before) {
+    assert(can_revert_append());
+    // A failed paged allocation can leave one (or both) caches untouched.
+    // A position range is not precise enough for media with repeated positions.
+    for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
+        auto & cells = v_cells[sinfo.strm[s]];
+        for (const auto i : sinfo.idxs[s]) {
+            if (!cells.is_empty(i)) {
+                cells.rm(i);
+            }
+        }
+    }
+    v_heads          = std::move(before.heads);
+    last_tree_cells  = std::move(before.tree_cells);
+    last_tree_seq_id = before.tree_seq_id;
+    last_tree_anchor = before.tree_anchor;
+    n_pages_reserved = before.reserved;
+}
+
+// The first ubatch can grow storage for the whole batch. Only return that
+// growth, preserving explicit reservations and all pre-existing spare pages.
+void llama_kv_cache::release_append_growth(uint32_t old_pages) {
+    if (!paged_enabled || n_pages_alloc <= old_pages || old_pages < n_pages_min) {
+        return;
+    }
+    if (!resize_storage(old_pages)) {
+        LLAMA_LOG_WARN("%s: retaining %u KV pages after rejected growth to avoid losing live cells\n",
+                __func__, n_pages_alloc);
+    } else if (physical_pool) {
+        physical_pool->release_unused_frames();
+    }
 }
 
 void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch) {

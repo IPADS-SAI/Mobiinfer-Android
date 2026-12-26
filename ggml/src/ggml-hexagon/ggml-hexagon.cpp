@@ -8278,6 +8278,31 @@ static bool ggml_backend_hexagon_test_inject_error_once(uint32_t htp_status) {
 }
 #endif // defined(GGML_HEXAGON_ENABLE_TEST_PROCS)
 
+// Caller must retire all tensor views and fence all producers first.
+// Same device, session and device allocation family only. Do not scrub: consumers must initialize
+// their entire readable range before publishing a new tensor.
+static bool ggml_backend_hexagon_handoff(ggml_backend_buffer_t buf, ggml_backend_buffer_type_t dst) {
+    if (!buf || !dst || !ggml_backend_buffer_is_hexagon(buf) ||
+        dst->iface.alloc_buffer != ggml_backend_hexagon_buffer_type_alloc_buffer ||
+        buf->buft->device != dst->device) return false;
+    auto * dev = static_cast<ggml_backend_hexagon_buffer_type_context *>(dst->context)->dev_ctx;
+    if ((dst != &dev->buffer_type && dst != &dev->alloc_only_buffer_type) ||
+        (buf->buft != &dev->buffer_type && buf->buft != &dev->alloc_only_buffer_type)) return false;
+    auto * sb = static_cast<ggml_hexagon_shared_buffer *>(buf->context);
+    ggml_hexagon_elastic_map rec;
+    auto session = dev->acquire_session_borrow();
+    if (!sb || !sb->sess || sb->sess != session.get() || !sb->mapped || sb->fixed_va || sb->pinned || sb->use_32bit_mapping ||
+        sb->dsp_munmap_failed || sb->mem.use_count() != 1 || sb->sess->is_dsp_fatal() ||
+        !sb->sess->is_queue_quiesced(nullptr, nullptr) ||
+        !elastic_map_lookup(sb->fd(), buf, &rec) || !rec.dsp_confirmed || rec.direct_hap ||
+        rec.size != sb->size()) return false;
+    ggml_hexagon_slab_meta_purge_buffer(buf);
+    buf->buft = dst;
+    buf->usage = GGML_BACKEND_BUFFER_USAGE_ANY;
+    g_hexagon_buffer_gen.fetch_add(1, std::memory_order_release);
+    return true;
+}
+
 static void * ggml_backend_hexagon_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
     if (strcmp(name, "ggml_backend_synchronize_checked") == 0) {
@@ -8352,6 +8377,9 @@ static void * ggml_backend_hexagon_get_proc_address(ggml_backend_reg_t reg, cons
     }
     if (strcmp(name, "ggml_backend_fixedva_unmap_buffer") == 0) {
         return (void *) ggml_backend_hexagon_fixedva_unmap_buffer;
+    }
+    if (strcmp(name, "ggml_backend_hexagon_handoff") == 0) {
+        return (void *) ggml_backend_hexagon_handoff;
     }
     if (strcmp(name, "ggml_backend_extended_unmap_buffer") == 0) {
         return (void *) ggml_backend_hexagon_extended_unmap_buffer;

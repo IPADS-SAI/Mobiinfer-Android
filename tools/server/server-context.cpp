@@ -3288,12 +3288,17 @@ private:
         queue_results.send(std::move(res));
     }
 
-    int32_t decode_batch_with_prompt_progress(const llama_batch & batch_view) {
+    int32_t decode_batch_with_prompt_progress(const llama_batch & batch_view, bool prompt) {
+        const auto decode_without_progress = [&]() {
+            return slots.size() == 1
+                ? llama_decode_with_phase(ctx_tgt, batch_view, prompt)
+                : llama_decode(ctx_tgt, batch_view);
+        };
         // Long contexts can lower the actual microbatch size below the
         // configured llama_n_ubatch(). Let decode report its real boundaries.
-        if (batch_view.n_tokens != batch.n_tokens || batch_view.n_tokens <= 1 ||
+        if ((slots.size() == 1 && !prompt) || batch_view.n_tokens != batch.n_tokens || batch_view.n_tokens <= 1 ||
                 batch_view.n_seq_id[0] != 1) {
-            return llama_decode(ctx_tgt, batch_view);
+            return decode_without_progress();
         }
 
         const llama_seq_id id = batch_view.seq_id[0][0];
@@ -3302,20 +3307,20 @@ private:
                 (slot->state != SLOT_STATE_PROCESSING_PROMPT && slot->state != SLOT_STATE_DONE_PROMPT) ||
                 slot->task->type != SERVER_TASK_TYPE_COMPLETION ||
                 !slot->task->params.stream || !slot->task->params.return_progress) {
-            return llama_decode(ctx_tgt, batch_view);
+            return decode_without_progress();
         }
 
         // Only translate microbatch row counts when this whole batch belongs
         // to one prompt. Mixed batches keep their normal per-slot updates.
         for (int32_t i = 1; i < batch_view.n_tokens; ++i) {
             if (batch_view.n_seq_id[i] != 1 || batch_view.seq_id[i][0] != id) {
-                return llama_decode(ctx_tgt, batch_view);
+                return decode_without_progress();
             }
         }
 
         const int32_t before = (int32_t) slot->prompt.tokens.size() - batch_view.n_tokens;
         if (before < slot->n_prompt_tokens_cache) {
-            return llama_decode(ctx_tgt, batch_view);
+            return decode_without_progress();
         }
 
         struct progress_data {
@@ -5337,6 +5342,7 @@ private:
 
                         slot.n_prompt_tokens_cache = n_past;
                         slot.n_prompt_tokens_processed = 0;
+                        if (slots.size() == 1) llama_unified_begin_prompt(ctx_tgt);
 
                         if (n_past == 0 && slot.diag_slot_reset_reason == "none") {
                             if (had_kv_evicted_prior) {
@@ -5981,7 +5987,7 @@ private:
                 }
             }
             const int ret = armed_tree_this_decode || tree_verify_slot == nullptr
-                ? decode_batch_with_prompt_progress(batch_view)
+                ? decode_batch_with_prompt_progress(batch_view, generating.empty())
                 : -1;
             if (profile_target) {
                 // Diagnostic synchronization makes this inclusive of completed
@@ -6063,6 +6069,9 @@ private:
                                         failure.available_mib, failure.reserve_mib, failure.chunk_mib);
                             }
                             err += "Free memory or shorten the prompt, then retry.";
+                        } else if (const auto shortfall = llama_get_unified_window_shortfall(ctx_tgt)) {
+                            err_type = ERROR_TYPE_UNAVAILABLE;
+                            err = format_unified_window_failure(shortfall);
                         } else {
                             err = format_decode_failure(ret, n_tokens, batch_is_embd, has_spec_verify);
                         }

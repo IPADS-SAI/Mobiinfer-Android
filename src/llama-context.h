@@ -453,6 +453,7 @@ struct llama_context {
     int32_t moe_prefill_warm_rows() const;
     void set_moe_prefill_final(bool value);
     llama_moe_prefill_error last_moe_prefill_error{};
+    size_t last_unified_window_shortfall = 0;
     int32_t moe_window_width() const;
     uint64_t moe_window_generation() const;
     size_t moe_window_bytes() const;
@@ -516,8 +517,9 @@ struct llama_context {
                        ggml_status & ret);
 
     int encode(const llama_batch & batch_inp);
+    void unified_begin_prompt();
     int decode(const llama_batch & batch_inp);
-    int decode(const llama_batch & batch_inp, llama_decode_progress_callback callback, void * data);
+    int decode(const llama_batch & batch_inp, llama_decode_progress_callback callback, void * data, int prompt_phase = -1);
     bool set_tree_verify(const int8_t * parent_idx, int32_t n_nodes);
 
     //

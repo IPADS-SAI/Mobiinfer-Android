@@ -286,7 +286,7 @@ int64_t execute_global_pressure_low(Impl & self,
         self.was_window = false;
         self.chunk_paging_mapped_bytes = 0;
         moe_log("chunk-paging: switched to shared bank, prior mapped=%zu", mapped);
-        return (int64_t) (mapped - std::min(mapped, self.paging_quarantined_bytes));
+        return (int64_t) (mapped - std::min(mapped, self.paging_quarantined_bytes.load()));
     }
     self.chunk_pool_target = self.chunk_pool_alive;
     self.sync_pool_group_targets_to_alive();
@@ -1819,6 +1819,9 @@ int64_t llama_moe_slot_runtime::impl::pressure_step(int32_t low_mb, int32_t high
             pressure_high_since_us = 0;
         }
         if (gate == llama_moe::pressure_gate::restore) {
+            // Shared frames also occupy the physical ceiling. Only the
+            // synchronized window step can price KV, bank and row slack.
+            if (physical_mode) return 0;
             return execute_paging_restore(*this, plan, high_mb, need_mb, avail_kb, now,
                     cooldown_ms, gate_state);
         }

@@ -2440,6 +2440,16 @@ static void test_pf_delta_interleaved_dual_bank_and_effective_floor() {
           "explicit shrink_low_kb is strictly honored");
     CHECK(llama_moe::pf_delta_effective_shrink_low_kb(true, 950 * kMiB_KB, 1100 * kMiB_KB) == 950 * kMiB_KB,
           "explicit 12GB 950 MiB shrink_low_kb is strictly honored");
+    // An unset watermark and an explicit zero both inherit the startup reserve.
+    // Adding a mandatory 40 MiB mapping should fit at 1000 MiB and fall short by
+    // 84 MiB at 900 MiB, regardless of which spelling the launcher used.
+    for (const bool zero : {false, true}) {
+        const int64_t effective = llama_moe::pf_delta_effective_shrink_low_kb(
+                zero, zero ? 0 : 1536 * kMiB_KB, 1200 * kMiB_KB);
+        const int64_t required = llama_moe::pf_delta_sync_hard_floor_kb(0, effective) + 40 * kMiB_KB;
+        CHECK(required <= 1000 * kMiB_KB, "one mandatory mapping fits above the effective floor");
+        CHECK(required - 900 * kMiB_KB == 84 * kMiB_KB, "shortfall includes the same effective floor");
+    }
 
     // 2. Bounded dual-bank target derived from actual per-layer prefill targets
     //    (replaces fixed 2-chunk cap across Q4_0, Q2_K, and 12 GB profiles):
@@ -2601,6 +2611,23 @@ static void test_pf_delta_interleaved_dual_bank_and_effective_floor() {
 }
 
 int main() {
+    {
+        std::mutex mu;
+        llama_moe::slot_manager mgr(mu, 8, 4, 4, false);
+        auto a = mgr.acquire(0, {1, 0});
+        auto b = mgr.acquire(1, {1, 0});
+        CHECK(!mgr.range_releasable(0, 4), "loading slots prevent loans");
+        CHECK(a.owner && b.owner && mgr.complete(a.request) && mgr.complete(b.request), "loan setup");
+        const int i = a.request.slot, j = b.request.slot;
+        CHECK(mgr.loan_cost(i, i+1) < mgr.loan_cost(j, j+1), "older owner costs less");
+        mgr.mark_loan(i, i+1);
+        mgr.set_slot_backed_range(i, i+1, false);
+        mgr.set_slot_backed_range(i, i+1, true);
+        CHECK(mgr.loan_cost(i, i+1) == 0, "return does not publish overwritten data");
+        auto c = mgr.acquire(0, {2, 0}, llama_moe::slot_manager::origin::demand);
+        CHECK(c.owner && mgr.complete(c.request) && mgr.reinstalled == 1 && mgr.demand_reinstalled == 1,
+              "new generation demand refill counted once");
+    }
     test_zero_evict_router_and_multi_chunk_pp3072();
     test_slot_manager_acquire_free_no_evict();
     test_delta_ledger_2bank_and_reclaim();
@@ -2625,6 +2652,15 @@ int main() {
     test_tail_prefill_warm_policy_and_32bit_vmem_defaults();
     test_pf_delta_prefill_headroom();
     test_pf_delta_sync_low_mem_floor_and_single_bank_collapse();
+    using llama_moe::pf_delta_may_lend;
+    CHECK(!pf_delta_may_lend(-1, 100, 150, 40, 0), "unknown availability");
+    CHECK(!pf_delta_may_lend(99, 100, 150, 40, 0), "hard pressure needs actual release");
+    CHECK(pf_delta_may_lend(100, 100, 150, 40, 0), "reuse without growing");
+    CHECK(!pf_delta_may_lend(160, 100, 150, 40, 30), "account for existing preallocation");
+    CHECK(pf_delta_may_lend(159, 100, 150, 40, 30), "short of the optional bank");
+    CHECK(!pf_delta_may_lend(130, 100, 150, 40, 40), "already backed");
+    CHECK(pf_delta_may_lend(130, 100, 150, 40, 40, true), "mandatory drain invalidates preallocation");
+    CHECK(!pf_delta_may_lend(99, 100, 150, 40, 40, true), "hard pressure wins over reuse");
     test_pf_delta_quiesced_pregraph_lifecycle_and_midgraph_safety();
     test_p1_1_multi_htp_sync_and_unmap_gate();
     test_p1_2_and_p1_3_baseless_direct_and_stream_cancel();
