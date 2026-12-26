@@ -3269,6 +3269,24 @@ struct ggml_hexagon_opbatch {
         return true;
     }
 
+    bool try_fuse_fa_qsa_gather(bool after_qsa_stats) {
+        if (n_ops < 3u || n_tens + 5u > n_tens_max) return false;
+        uint32_t flags_buf[3];
+        const unsigned int start = n_ops - 3u;
+        for (unsigned int i = 0; i < 3u; ++i) {
+            flags_buf[i] = h_ops[start + i].flags;
+        }
+        unsigned int sub_n = 3u;
+        if (!htp_fusion_try_fuse_fa_qsa_gather(sess, &ops[start], sub_n, flags_buf, after_qsa_stats)) {
+            return false;
+        }
+        n_ops = start + sub_n;
+        sync_op_desc(n_ops - 1);
+        HEX_VERBOSE("ggml-hex: %s fused fa-qsa-gather %s (N=%zu, #%u)\n",
+                    sess->c_name(), ops[n_ops - 1].name().c_str(), ops[n_ops - 1].fused.size() + 1, n_ops - 1);
+        return true;
+    }
+
     bool try_fuse_clsm_gate() {
         if (n_ops < 5u || n_tens + 2u > n_tens_max) return false;
         uint32_t flags_buf[5];
@@ -4260,9 +4278,13 @@ void ggml_hexagon_session::enqueue_op(const htp_opnode & node) {
         op_batch->try_fuse_qsa_lightning_indexer();
     } else if (opt_opfusion && pending->opcode == HTP_OP_DIV) {
         op_batch->try_fuse_moe_router();
+    } else if (opt_opfusion && pending->opcode == HTP_OP_FLASH_ATTN_EXT) {
+        op_batch->try_fuse_fa_qsa_gather(/*after_qsa_stats=*/false);
     } else if (opt_opfusion && pending->opcode == HTP_OP_CONCAT) {
         if (!op_batch->try_fuse_topk_concat()) {
-            op_batch->try_fuse_fa_qsa_stats();
+            if (op_batch->try_fuse_fa_qsa_stats()) {
+                op_batch->try_fuse_fa_qsa_gather(/*after_qsa_stats=*/true);
+            }
         }
     } else if (opt_opfusion && pending->opcode == HTP_OP_GLU_SIGMOID) {
         op_batch->try_fuse_cont_glu_sigmoid();
@@ -6381,7 +6403,8 @@ static bool ggml_backend_hexagon_cpy_tensor_async(ggml_backend_t backend_src, gg
         return false;
     }
 
-    dst->extra = (void *) (uintptr_t) (ggml_hexagon_tensor_get_flags(src) & ~HTP_TENSOR_FUSEABLE);
+    dst->extra = (void *) (uintptr_t) (ggml_hexagon_tensor_get_flags(src) &
+        ~(HTP_TENSOR_FUSEABLE | HTP_TENSOR_HOST_DUAL_FA_ONLY | HTP_TENSOR_HOST_PINNABLE));
 
     try {
         if (sess_src == sess_dst) {
