@@ -49,11 +49,15 @@
 
 ## 3. 参数数学边界与架构默认档位推导
 
-### 权重分组和文本编码预算
+### 权重分组、文本编码预算与旧代平台映射韧性
 
 - `95-hexagon-weight-budget.patch` 将静态权重分组限制传入直接分配缓冲区的 `ModelManager`。分组按动态、静态两种上限中更小的值执行，计算缓冲区的上限不变。单张量必须连续存放，超过分组目标时单独分配并记录大小。例如 MOSS 的词嵌入需要 606.25 MiB。下文分块数量为估算值。
-- 应用的 `SD_TE_CUT_STRIDE=24` 是首选值。Qwen3.5-9B Q4 的 24 层分段约需 3403 MiB。Hexagon 上报总容量小于 3584 MiB 时，每段最多取 12 层，保留调用方设置的更小值。该检查也适用于通过 `SD_HEXAGON_MBUF` 调低预算的设备。
-- 原有 `imagegen_params` 的布局不变。原生调用方可通过 `imagegen_init_v2(params, moe, runtime_cfg)` 显式传参（原有 `imagegen_init_with_mbuf()` 保留作兼容转发）。更改已注册后端的配置需要重启进程。
+- `101-hexagon-mmap-resilience.patch` 在此基础上补齐四项闭环保护：
+  1. **文本编码器磁盘流式驻留与分级切分**：当 `te=HTP*` 时，`tools/imagegen/imagegen.cpp` 将默认 `params_backend` 设为 `diffusion=disk,te=disk,vae=HTP0`（VAE 显式非 HTP 时保持 `vae=cpu`；`ResidencyMode::Disk` 仍直接映射至 `runtime_backend=HTP0`，零 CPU 中转拷贝，且前段编码权重立即可驱逐）；`ggml_hexagon_clamp_te_cut_stride()` 在有效预算 `<= 2688 MiB`（`v73=2304 MiB` / `v75=2560 MiB`）时将每段上限收紧至 **8 层**（约 `1.13 GiB/段`），`< 3584 MiB` 维持 **12 层**，`>= 3584 MiB`（`v79`/`v81+`）保持首选 `24` 层。`image_policy.h` 对 `arch < 79` 默认下发 `capacity_margin_mb = 192` 与 `te_cut_stride = 8`（高代际保持 `64 MiB` / `24` 零回归）。
+  2. **外挂 DSP 64-bit `m_reuse` 位图修复**：同步主仓库 `htp-opbuf-mask.h`，修复外挂 `sdcpp` DSP 侧 `htp/main.c` 中 32-bit `m_reuse` 移位 UB（`HTP_MAX_MMAPS = 64` 下第 32–63 槽无法标记复用），避免 128 MiB 细粒度分块触及 >31 个映射槽位时错误回收仍在使用的权重映射。
+  3. **每会话映射账本、异常安全回退与毒化会话重置**：`ggml-hexagon-mmap-ledger.h` 记录会话活跃/峰值映射块数与字节数，在 `fastrpc_mmap` 失败时输出结构化诊断并标记会话毒化；`ggml_backend_hexagon_graph_compute()` 在 C 边界内捕获异常、清空未提交 `op_batch` 并仅排空已提交批次（不调用 `flush_async`，也不触发 `GGML_ABORT`），向上返回 `GGML_STATUS_ALLOC_FAILED`。当毒化会话的全部后端/缓冲/事件句柄释放归零后，`ggml_backend_hexagon_device_context` 自动销毁并重置该毒化 FastRPC 会话，确保下次重建拿到干净上下文。
+  4. **单次自动 `te=CPU` 兜底重试**：当 HTP 文本编码阶段（采样前）在极端内核碎片下发生映射/分配失败时（主要面向 `arch < 79` 紧窗口设备），`ImageEngine` 保持 `isGenerating` 连续占位并自动销毁毒化上下文，将后端从 `diffusion=HTP0,te=HTP0,vae=HTP0` 重写为 `diffusion=HTP0,te=CPU,vae=HTP0`（`params_backend` 同步切为 `diffusion=disk,te=cpu,vae=HTP0`），保留 DiT 与 VAE 在 NPU 上加速，仅对文本编码做**单次** CPU 回退重试（绝不循环重试，且后续生图直接复用该健康上下文；用户取消或采样/解码阶段错误绝不触发回退）。
+- 原有 `imagegen_params` 与 `imagegen_runtime_config_v1` 的 C ABI 布局保持完全不变。原生调用方可通过 `imagegen_init_v2(params, moe, runtime_cfg)` 显式传参（原有 `imagegen_init_with_mbuf()` 保留作兼容转发）。更改已注册后端的配置需要重启进程。
 
 ### 3.1 `mbuf_static` 的双边夹逼约束（`arch < 79`）
 在 32-bit 紧窗口架构下，单个静态权重缓冲区的上限 `mbuf_static` 同时受到两个方向的硬约束：
@@ -127,7 +131,7 @@
                                      | C API: imagegen_init_v2(&params, moe, &rt_cfg)
                                      v
 +-------------------------------------------------------------------------+
-| 外挂补丁增量层 (patches/sdcpp/90, 95, 96)                                |
+| 外挂补丁增量层 (patches/sdcpp/90, 95, 96, 101)                          |
 |                                                                         |
 |  [A] 公共 C API 透传与版本化配置                                          |
 |      imagegen_init_v2() -> sd_set_hexagon_mbuf() / sd_set_runtime_options()|
