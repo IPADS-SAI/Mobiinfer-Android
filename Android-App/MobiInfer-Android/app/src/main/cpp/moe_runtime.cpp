@@ -1420,6 +1420,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     if (static_qwen3) {
         const auto pack = reg ? reinterpret_cast<mobiinfer::pack_expert_fn>(
             ggml_backend_reg_get_proc_address(reg, "ggml_backend_pack_moe_expert")) : nullptr;
+        const ggml_backend_dev_t htp1 = n_htp > 1 ? htp_devices[1] : nullptr;
         probe.layout = mobiinfer::qwen3_static_layout(probe, qwen3_entries, htp0, htp1, pack);
         const int64_t released_ms = last_moe_release_ms.load(std::memory_order_relaxed);
         int64_t available_mib = mobiinfer::read_proc_mem_available_mb();
