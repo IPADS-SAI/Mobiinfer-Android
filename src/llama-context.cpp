@@ -687,8 +687,12 @@ llama_memory_t llama_context::get_memory() const {
 }
 
 bool llama_context::memory_update(bool optimize) {
+    return memory_update_status(optimize) == LLAMA_MEMORY_STATUS_SUCCESS;
+}
+
+llama_memory_status llama_context::memory_update_status(bool optimize) {
     if (!memory) {
-        return false;
+        return LLAMA_MEMORY_STATUS_NO_UPDATE;
     }
 
     {
@@ -700,14 +704,13 @@ bool llama_context::memory_update(bool optimize) {
                 } break;
             case LLAMA_MEMORY_STATUS_NO_UPDATE:
                 {
-                    // no updates need to be performed
-                    return false;
+                    return LLAMA_MEMORY_STATUS_NO_UPDATE;
                 }
             case LLAMA_MEMORY_STATUS_FAILED_PREPARE:
             case LLAMA_MEMORY_STATUS_FAILED_COMPUTE:
                 {
                     LLAMA_LOG_ERROR("%s: failed to prepare memory update\n", __func__);
-                    return false;
+                    return mctx->get_status();
                 }
         }
 
@@ -718,6 +721,7 @@ bool llama_context::memory_update(bool optimize) {
 
         if (!mctx->apply()) {
             LLAMA_LOG_ERROR("%s: failed to apply memory update\n", __func__);
+            return LLAMA_MEMORY_STATUS_FAILED_COMPUTE;
         }
     }
 
@@ -742,7 +746,7 @@ bool llama_context::memory_update(bool optimize) {
         }
     }
 
-    return true;
+    return LLAMA_MEMORY_STATUS_SUCCESS;
 }
 
 enum llama_pooling_type llama_context::pooling_type() const {
@@ -2050,8 +2054,10 @@ int llama_context::decode_prepare_memory(const llama_batch & batch_inp, uint32_t
 
     bool did_optimize = false;
 
-    // handle any pending shifts/copies
-    memory_update(false);
+    // Do not consume tokens with stale K data after a failed shift.
+    if (llama_memory_status_is_fail(memory_update_status(false))) {
+        return -2;
+    }
 
     const uint32_t est_n_kv = estimate_upcoming_n_kv(batch_inp, n_tokens_all);
     const uint32_t eff_n_ubatch = effective_ubatch_for_n_kv(est_n_kv);
@@ -2082,7 +2088,11 @@ int llama_context::decode_prepare_memory(const llama_batch & batch_inp, uint32_t
                     if (!did_optimize) {
                         did_optimize = true;
 
-                        if (memory_update(true)) {
+                        const auto status = memory_update_status(true);
+                        if (llama_memory_status_is_fail(status)) {
+                            return -2;
+                        }
+                        if (status == LLAMA_MEMORY_STATUS_SUCCESS) {
                             LLAMA_LOG_DEBUG("decode: retrying batch size %d after cache optimization\n", balloc->get_n_tokens());
 
                             continue;

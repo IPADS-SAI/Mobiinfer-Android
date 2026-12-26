@@ -7,6 +7,7 @@
 #include "llama-model-config.h"
 #include "llama-decode-progress.h"
 #include "llama-graph.h"
+#include "llama-memory.h"
 #include "llama-adapter.h"
 #include "llama-impl.h"
 #include "llama-moe-step.h"
@@ -952,6 +953,7 @@ private:
 
     llama_graph_layout_epoch current_layout_epoch() const;
     void graph_cache_init(size_t max_nodes);
+    llama_memory_status memory_update_status(bool optimize);
     void graph_cache_invalidate();
     void graph_cache_clear();
     void graph_cache_activate(int idx);
