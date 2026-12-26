@@ -9005,8 +9005,13 @@ bool htp_fusion_try_fuse_fa_qsa_gather(
     }
 
     constexpr size_t k_dma_2d_max = 0xFFFFu; // conservative v73+ 2D DMA stride/row-size ceiling
-    const size_t size_k_row        = ggml_row_size(k_raw->type, DK);
-    const size_t size_v_row        = ggml_row_size(v_raw->type, DV);
+    auto qsa_kv_row_size = [](ggml_type t, uint32_t dim) -> size_t {
+        if (t == GGML_TYPE_F16)  return (size_t) dim * sizeof(uint16_t);
+        if (t == GGML_TYPE_Q8_0) return (dim % 32u == 0u) ? ((size_t) (dim / 32u) * 34u) : 0u;
+        return 0u;
+    };
+    const size_t size_k_row        = qsa_kv_row_size(k_raw->type, DK);
+    const size_t size_v_row        = qsa_kv_row_size(v_raw->type, DV);
     const uint32_t DK_pad          = hex_round_up(DK, 32u);
     const uint32_t DV_pad          = hex_round_up(DV, 32u);
     const size_t size_k_row_padded = hex_round_up((size_t) DK_pad * sizeof(uint16_t), 128u);
