@@ -96,24 +96,60 @@ data class ModelFamilyGroup(
             ),
         )
 
+        private val RETIRED_FAMILY_META_BY_MODEL_ID: Map<String, FamilyMeta> = mapOf(
+            // Retired legacy K-quant Qwen4 tiers fold back into the Qwen4-35B-A3B card
+            // only when local weights are still present on disk.
+            "qwen4-35b-a3b-q2k" to FamilyMeta(
+                familyId = "qwen4-35b-a3b",
+                familyTitle = "Qwen4-35B-A3B",
+                tierLabelKey = ModelTierLabelKey.Q2K_RETIRED,
+            ),
+            "qwen4-35b-a3b" to FamilyMeta(
+                familyId = "qwen4-35b-a3b",
+                familyTitle = "Qwen4-35B-A3B",
+                tierLabelKey = ModelTierLabelKey.Q3K_RETIRED,
+            ),
+            "qwen4-35b-a3b-q40" to FamilyMeta(
+                familyId = "qwen4-35b-a3b",
+                familyTitle = "Qwen4-35B-A3B",
+                tierLabelKey = ModelTierLabelKey.Q40_RETIRED,
+            ),
+            "qwen4-35b-a3b-gsq-rco-q3k" to FamilyMeta(
+                familyId = "qwen4-35b-a3b",
+                familyTitle = "Qwen4-35B-A3B",
+                tierLabelKey = ModelTierLabelKey.GSQ_RCO_RETIRED,
+            ),
+            "qwen4-35b-a3b-q4k" to FamilyMeta(
+                familyId = "qwen4-35b-a3b",
+                familyTitle = "Qwen4-35B-A3B",
+                tierLabelKey = ModelTierLabelKey.Q4K_RETIRED,
+            ),
+        )
+
+        private fun familyMetaFor(model: ModelInfo): FamilyMeta? =
+            if (model.retired) {
+                RETIRED_FAMILY_META_BY_MODEL_ID[model.id]
+            } else {
+                FAMILY_META_BY_MODEL_ID[model.id]
+            }
+
         /**
-         * Stable family key for [model]. Retired entries always receive a
-         * dedicated `"retired:<id>"` key so they never merge into active family
-         * chips.
+         * Stable family key for [model]. Retired entries that belong to a known
+         * family (e.g. legacy K-quant Qwen4 tiers still on disk) merge into that
+         * family's card; unmapped retired models stay isolated under `"retired:<id>"`.
          */
         fun familyIdFor(model: ModelInfo): String {
+            familyMetaFor(model)?.let { return it.familyId }
             if (model.retired) return "retired:${model.id}"
-            return FAMILY_META_BY_MODEL_ID[model.id]?.familyId ?: model.id
+            return model.id
         }
 
         /**
          * Strongly-typed tier chip label key for [model], or null for models
          * that do not belong to a registered multi-tier family.
          */
-        fun tierLabelKeyFor(model: ModelInfo): ModelTierLabelKey? {
-            if (model.retired) return null
-            return FAMILY_META_BY_MODEL_ID[model.id]?.tierLabelKey
-        }
+        fun tierLabelKeyFor(model: ModelInfo): ModelTierLabelKey? =
+            familyMetaFor(model)?.tierLabelKey
 
         /**
          * String resource name for the tier chip label of [model], or null for
@@ -125,12 +161,11 @@ data class ModelFamilyGroup(
         /**
          * Groups [models] in first-appearance order into [ModelFamilyGroup] cards.
          *
-         * When a family contains multiple tiers (e.g. 4 Qwen4 tiers on NPU), the
-         * card gets the clean family title plus a compact accelerator badge
-         * (`NPU` / `GPU` / `CPU`). When only a single tier is present (single-tier
-         * models, retired entries, image models, or non-Snapdragon backends where
-         * only one standard GGUF tier exists), the card keeps `tier.displayName`
-         * with `backendBadge = null` and no chip bar.
+         * When a family contains multiple tiers (e.g. 5 Qwen4 tiers on NPU, plus
+         * any locally installed legacy tiers), the card gets the clean family
+         * title plus a compact accelerator badge (`NPU` / `GPU` / `CPU`). When
+         * only a single tier is present, the card keeps `tier.displayName` with
+         * `backendBadge = null` and no chip bar.
          */
         fun group(models: List<ModelInfo>): List<ModelFamilyGroup> {
             if (models.isEmpty()) return emptyList()
@@ -142,7 +177,7 @@ data class ModelFamilyGroup(
             return buckets.map { (familyId, tiers) ->
                 if (tiers.size > 1) {
                     val first = tiers.first()
-                    val title = FAMILY_META_BY_MODEL_ID[first.id]?.familyTitle ?: first.displayName
+                    val title = familyMetaFor(first)?.familyTitle ?: first.displayName
                     ModelFamilyGroup(
                         familyId = familyId,
                         title = title,
@@ -209,20 +244,22 @@ data class ModelFamilyGroup(
 
         /** Resolves the localized tier chip label for [model] via compile-time [ModelTextCatalog]. */
         fun resolveTierLabel(context: Context, model: ModelInfo): String {
-            val meta = FAMILY_META_BY_MODEL_ID[model.id]
-            if (meta != null && !model.retired) {
+            if (!model.retired && model.id == "qwen4-35b-a3b-iq2-nl-g16" && model.quant == "Q2_K") {
+                return ModelTextCatalog.resolveTierLabel(context, ModelTierLabelKey.Q2K_FAST)
+            }
+            val meta = familyMetaFor(model)
+            if (meta != null) {
                 return ModelTextCatalog.resolveTierLabel(context, meta.tierLabelKey)
             }
             return model.quant.ifEmpty { model.displayName }
         }
 
         /**
-         * Formats a human-friendly localized model name (e.g. `"Qwen4-35B-A3B (满血高智)"`)
+         * Formats a human-friendly localized model name (e.g. `"Qwen4-35B-A3B (IQ3 推荐)"`)
          * for status toasts when a model belongs to a multi-tier family.
          */
         fun localizedDisplayName(context: Context, model: ModelInfo): String {
-            val meta = FAMILY_META_BY_MODEL_ID[model.id]
-            if (meta == null || model.retired) return model.displayName
+            val meta = familyMetaFor(model) ?: return model.displayName
             val tierLabel = resolveTierLabel(context, model)
             return "${meta.familyTitle} ($tierLabel)"
         }
