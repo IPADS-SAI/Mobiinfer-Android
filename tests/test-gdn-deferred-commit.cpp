@@ -312,7 +312,16 @@ void test_ple_and_sampling_outputs() {
     }
 
     auto reference = make_ctx(model.get());
-    const auto expected = argmax_tok(decode_and_get_logits(reference.get(), { tokens[0], tokens[1] }, 0));
+    const auto first = argmax_tok(decode_and_get_logits(reference.get(), { tokens[0] }, 0));
+    // Synthetic weights depend on the standard library. Find a pair that
+    // actually distinguishes the requested rows on this build.
+    int expected = first;
+    for (uint32_t i = 0; i < kSynthVocabSize && expected == first; ++i) {
+        tokens[1] = (7 + i) % kSynthVocabSize;
+        llama_memory_clear(llama_get_memory(reference.get()), true);
+        expected = argmax_tok(decode_and_get_logits(reference.get(), { tokens[0], tokens[1] }, 0));
+    }
+    REQUIRE(first != expected, "fixture distinguishes the two sampling rows");
     llama_sampler_ptr chain(llama_sampler_chain_init(llama_sampler_chain_default_params()));
     llama_sampler_chain_add(chain.get(), llama_sampler_init_greedy());
     auto ctx = make_ctx(model.get());
@@ -327,9 +336,6 @@ void test_ple_and_sampling_outputs() {
     CHECK(llama_get_sampled_token_ith(ctx.get(), -1) == expected, "greedy sample agrees with last-token logits");
     CHECK(llama_get_sampled_token_ith(ctx.get(), 0) == LLAMA_TOKEN_NULL, "skip unrequested first row");
 
-    llama_memory_clear(llama_get_memory(reference.get()), true);
-    const auto first = argmax_tok(decode_and_get_logits(reference.get(), { tokens[0] }, 0));
-    REQUIRE(first != expected, "fixture distinguishes the two sampling rows");
     auto check_rows = [&](int8_t a, int8_t b, bool implicit = false) {
         llama_memory_clear(llama_get_memory(ctx.get()), true);
         outputs[0] = a;
