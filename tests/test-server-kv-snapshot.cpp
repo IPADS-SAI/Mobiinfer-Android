@@ -790,13 +790,13 @@ int main() {
             (void) run_completion(ctx, doc3_prefix, 1, /*cache_prompt=*/true);
             sync_server_idle(ctx);
             slot_action(SERVER_TASK_TYPE_SLOT_SAVE, file_b);
+            auto contents = [](const std::filesystem::path & file) {
+                std::ifstream input(file, std::ios::binary);
+                return std::string(std::istreambuf_iterator<char>(input), {});
+            };
             if (require_draft) {
                 // Fail the draft's atomic write while overwriting A with B.
                 // Both original files must remain usable, even if the target fit.
-                auto contents = [](const std::filesystem::path & file) {
-                    std::ifstream input(file, std::ios::binary);
-                    return std::string(std::istreambuf_iterator<char>(input), {});
-                };
                 const auto old_target = contents(file_a);
                 const auto old_draft = contents(file_a.string() + ".dft");
                 REQUIRE(!old_target.empty() && !old_draft.empty(), "missing original pair");
@@ -881,9 +881,24 @@ int main() {
             slot_action(SERVER_TASK_TYPE_SLOT_SAVE, gen_file, false, doc_prefix.size(), &plain.ctx);
             const auto separate = tmp.path / "separate.bin";
             const auto neighbor = separate.string() + ".dft";
+            slot_action(SERVER_TASK_TYPE_SLOT_SAVE, separate, false, doc_prefix.size(), &plain.ctx);
+            const auto original = contents(separate);
             std::ofstream(neighbor) << "unrelated";
             slot_action(SERVER_TASK_TYPE_SLOT_SAVE, separate, /*reject=*/true, 0, &plain.ctx);
-            CHECK_MSG(std::filesystem::file_size(neighbor) == 9, "target-only save changed an unrelated file");
+            CHECK_MSG(contents(neighbor) == "unrelated", "target-only save changed an unrelated file");
+            CHECK_MSG(contents(separate) == original, "failed save changed the original target");
+
+            // Both names are legal target filenames, even with matching token counts.
+            (void) run_completion(plain.ctx, doc3_prefix, 1, /*cache_prompt=*/true);
+            sync_server_idle(plain.ctx);
+            slot_action(SERVER_TASK_TYPE_SLOT_SAVE, neighbor, false, doc3_prefix.size(), &plain.ctx);
+            const auto independent = contents(neighbor);
+            REQUIRE(!independent.empty() && independent != original, "missing independent target");
+            slot_action(SERVER_TASK_TYPE_SLOT_SAVE, separate, /*reject=*/true, 0, &plain.ctx);
+            CHECK_MSG(contents(separate) == original, "overwrite replaced the original beside an independent target");
+            CHECK_MSG(contents(neighbor) == independent, "overwrite removed an independent slot file");
+            std::filesystem::remove(separate);
+            std::filesystem::remove(neighbor);
             plain.stop();
             CHECK_MSG(!std::filesystem::exists(gen_file.string() + ".dft"), "target-only overwrite retained a stale draft");
             slot_action(SERVER_TASK_TYPE_SLOT_RESTORE, gen_file, require_draft);

@@ -3,6 +3,7 @@
 #include "log.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdlib>
 #include <exception>
@@ -10,6 +11,35 @@
 #include <fstream>
 #include <memory>
 #include <utility>
+
+// An older target-only client could save an independent slot using a .dft
+// suffix. Before retiring a companion, compare the two sequence file headers
+// and their complete prompts without allocating storage for the full prefix.
+static bool slot_files_share_prompt(const std::string & target, const std::string & draft) {
+    std::ifstream a(target, std::ios::binary);
+    std::ifstream b(draft, std::ios::binary);
+    auto read_equal = [&](auto & x, auto & y, size_t count) {
+        const auto bytes = static_cast<std::streamsize>(count * sizeof(x[0]));
+        return a.read(reinterpret_cast<char *>(x.data()), bytes) &&
+               b.read(reinterpret_cast<char *>(y.data()), bytes) &&
+               std::equal(x.begin(), x.begin() + count, y.begin());
+    };
+    std::array<uint32_t, 3> header_a, header_b;
+    if (!read_equal(header_a, header_b, header_a.size()) ||
+        header_a[0] != LLAMA_STATE_SEQ_MAGIC || header_a[1] != LLAMA_STATE_SEQ_VERSION) {
+        return false;
+    }
+    std::array<llama_token, 256> tokens_a, tokens_b;
+    size_t remaining = header_a[2];
+    while (remaining) {
+        const size_t n = std::min(remaining, tokens_a.size());
+        if (!read_equal(tokens_a, tokens_b, n)) {
+            return false;
+        }
+        remaining -= n;
+    }
+    return a.peek() != std::char_traits<char>::eof() && b.peek() != std::char_traits<char>::eof();
+}
 
 // The sequence writer publishes a single file by rename. When a draft is
 // involved, keep the original target and draft recoverable until both writes
@@ -34,17 +64,9 @@ static size_t save_slot_files(const server_slot & slot, const std::string & path
     if (had_draft && !fs::is_regular_file(status)) {
         return 0;
     }
-    if (had_draft && !slot.ctx_dft) {
-        // A target-only server may overwrite a previously paired slot. Do not
-        // remove an unrelated neighbor just because its name ends in ".dft".
-        auto is_sequence = [](const std::string & file) {
-            uint32_t magic = 0;
-            std::ifstream in(file, std::ios::binary);
-            return in.read(reinterpret_cast<char *>(&magic), sizeof(magic)) && magic == LLAMA_STATE_SEQ_MAGIC;
-        };
-        if (!is_sequence(path) || !is_sequence(draft)) {
-            return 0;
-        }
+    if (had_draft && !slot.ctx_dft &&
+        (!fs::is_regular_file(path, ec) || !slot_files_share_prompt(path, draft))) {
+        return 0;
     }
 
     const auto dir = fs::path(path).parent_path() / (".slot-save-" + std::to_string(ggml_time_us()));
