@@ -421,6 +421,14 @@ int main() {
         mid.owned = std::move(parent);
         CHECK(mid.owned_bytes() == f->capacity, "standalone storage counts exactly once");
     }
+    using llama_unified::window_ceiling;
+    CHECK(window_ceiling(0, 160) == 160, "uncapped Ready pager permits the full window");
+    CHECK(window_ceiling(128, 160) == 128, "keep a lower resident cap");
+    CHECK(window_ceiling(160, 160) == 160, "explicit full ceiling");
+    CHECK(window_ceiling(192, 160) == 160, "never exceed the full geometry");
+    CHECK(window_ceiling(0, 0) <= 0, "missing geometry is invalid");
+    CHECK(window_ceiling(-1, 160) <= 0, "invalid budget is not the full-window sentinel");
+
     using llama_unified::pager_deficit;
     using llama_unified::pager_repay;
     CHECK(pager_deficit(420, 400, 25, 55) == 30, "overlapping system and pool debt");

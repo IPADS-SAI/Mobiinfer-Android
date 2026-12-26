@@ -2780,17 +2780,19 @@ size_t llama_moe_slot_runtime::pool_bytes() const {
 
 void llama_moe_slot_runtime::unified_window_init(llama_kv_cache * attn, llama_kv_cache * idx, size_t cap, bool verify) {
     auto & s = *pimpl;
+    const int32_t ceiling = llama_unified::window_ceiling(
+            s.chunk_paging_budget_chunks, s.chunk_paging_full_budget_chunks);
     if (!attn || !idx || !attn->is_paged() || !idx->is_paged() || !s.dynamic_window ||
         s.decode_window <= 0 || !s.window_bytes || !s.chunk_paging || !s.pager ||
         s.chunk_paging_pool_chunks_eff || !s.chunk_paging_chunk_bytes || !s.pf_delta_pool_active ||
-        s.pf_delta_groups.size() != 1 || !s.slot_manager_enabled() || s.chunk_paging_budget_chunks <= 0) {
+        s.pf_delta_groups.size() != 1 || !s.slot_manager_enabled() || ceiling <= 0) {
         throw std::runtime_error("unified window requires paged KV and one shared Ready prefill group");
     }
     s.engram.init(s.model.per_layer_tok_embd);
     s.physical_mode = true;
     s.physical_verify = verify;
     s.window_unit = s.chunk_paging_chunk_bytes;
-    s.window_ceiling = s.chunk_paging_budget_chunks;
+    s.window_ceiling = ceiling;
     s.window_budget = cap;
     s.unified_attn = attn;
     s.unified_idx = idx;

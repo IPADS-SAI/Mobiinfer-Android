@@ -7,6 +7,12 @@
 
 namespace llama_unified {
 
+// A zero Ready pager budget means all chunks are eligible. An explicit
+// smaller budget, including one from a low-memory boot, remains binding.
+inline int32_t window_ceiling(int32_t budget, int32_t full) {
+    return budget == 0 ? full : std::min(budget, full);
+}
+
 // At graph boundaries preserve one chunk of slack before repaying a
 // released page. Always allow immediate shrink. Never grow mid-Verify.
 inline size_t pager_deficit(size_t used, size_t cap, size_t available, size_t floor) {
