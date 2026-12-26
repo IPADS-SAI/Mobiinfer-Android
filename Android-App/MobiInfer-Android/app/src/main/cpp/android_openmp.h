@@ -43,9 +43,9 @@ inline AndroidKmpBlocktimeInitPolicy android_resolve_kmp_blocktime_init_policy(
 inline AndroidKmpBlocktimeInitPolicy android_apply_kmp_blocktime_init_value(
         const std::string & prop_value) {
     const auto pol = android_resolve_kmp_blocktime_init_policy(prop_value);
-    ::setenv("KMP_BLOCKTIME", pol.blocktime_env.c_str(), 1);
+    android_set_or_unset_env("KMP_BLOCKTIME", true, pol.blocktime_env.c_str());
     if (pol.set_passive_wait_policy) {
-        ::setenv("OMP_WAIT_POLICY", "PASSIVE", 1);
+        android_set_or_unset_env("OMP_WAIT_POLICY", true, "PASSIVE");
     }
     return pol;
 }
