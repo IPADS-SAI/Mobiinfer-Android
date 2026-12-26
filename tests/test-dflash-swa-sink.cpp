@@ -135,12 +135,13 @@ static std::vector<ggml_backend_dev_t> cpu_only_devices() {
     return devs;
 }
 
-// Synthetic all-SWA Gemma3 model for real llama_kv_cache_iswa / llama_decode testing.
+// Synthetic Gemma3 model, all-SWA unless a mixed pattern is requested.
 static llama_model_ptr make_synthetic_all_swa_model(
         uint32_t n_ctx_train,
         uint32_t n_swa,
         uint32_t n_swa_sink,
-        size_t   seed = 1337) {
+        size_t   seed = 1337,
+        uint32_t pattern = 0) {
     gguf_context_ptr gguf_ctx(gguf_init_empty());
     llama_model_saver ms(LLM_ARCH_GEMMA3, gguf_ctx.get());
 
@@ -163,7 +164,7 @@ static llama_model_ptr make_synthetic_all_swa_model(
     ms.add_kv(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,   1e-5f);
     ms.add_kv(LLM_KV_ROPE_FREQ_BASE,                10000.0f);
     ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW,      n_swa);
-    ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, uint32_t(0)); // 0 => all layers are SWA
+    ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, pattern);
     if (n_swa_sink > 0) {
         ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_SINK, n_swa_sink);
     }
@@ -896,9 +897,9 @@ static void test_shift_split_ubatch_and_checkpoint_helpers() {
     std::printf("[Test 5] get_can_shift, split-chunk-0 multi-ubatch, and checkpoint usability...\n");
 
     // 5a. llama_memory_can_shift() == false whenever n_swa_sink > 0 (even with swa_full = true!)
-    {
-        auto model_sink = make_synthetic_all_swa_model(4096, 2048, 128);
-        auto model_base = make_synthetic_all_swa_model(4096, 2048, 0);
+    for (uint32_t pattern : { 2u, 0u }) {
+        auto model_sink = make_synthetic_all_swa_model(4096, 2048, 128, 1337, pattern);
+        auto model_base = make_synthetic_all_swa_model(4096, 2048,   0, 1337, pattern);
 
         for (bool swa_full : { false, true }) {
             llama_context_params cp = llama_context_default_params();
@@ -918,6 +919,28 @@ static void test_shift_split_ubatch_and_checkpoint_helpers() {
             CHECK(!llama_memory_can_shift(llama_get_memory(ctx_sink.get())));
             // Non-sink baseline is shiftable when swa_full = true (kv_base->size == kv_swa->size)
             CHECK(llama_memory_can_shift(llama_get_memory(ctx_base.get())) == swa_full);
+
+            // The public seq_add API queues shifts even if the caller missed can_shift().
+            auto shift = [](llama_context * ctx, bool supported) {
+                auto * mem = llama_get_memory(ctx);
+                std::vector<llama_pos> pos(160);
+                for (int i = 0; i < 160; ++i) {
+                    pos[i] = i;
+                }
+                CHECK(decode_pos_list(ctx, pos, 0) == 0);
+                CHECK(llama_memory_seq_rm(mem, 0, 128, 144));
+                llama_memory_seq_add(mem, 0, 144, -1, -16);
+                CHECK(llama_memory_seq_pos_max(mem, 0) == 143);
+                const int rc = decode_pos_list(ctx, { 144 }, 0);
+                CHECK(supported ? rc == 0 : rc < -1);
+                CHECK(llama_memory_seq_pos_max(mem, 0) == (supported ? 144 : 143));
+                llama_memory_clear(mem, true);
+                CHECK(decode_pos_list(ctx, { 0 }, 0) == 0);
+            };
+            shift(ctx_sink.get(), false);
+            if (swa_full) {
+                shift(ctx_base.get(), true);
+            }
         }
     }
 
