@@ -1,5 +1,6 @@
 
 #include "server-context.h"
+#include "server-greedy-argmax.h"
 #include "server-chat.h"
 #include "server-common.h"
 #include "server-prompt-progress.h"
@@ -5929,6 +5930,35 @@ private:
             } layer_inp_guard{ ctx_tgt, spec_prefill_skip_full };
             if (spec_prefill_skip_full) {
                 llama_set_embeddings_layer_inp_skip(ctx_tgt, true);
+            }
+            const bool greedy_argmax_batch_ok = server_batch_greedy_argmax_eligible(
+                runtime_cfg.q4_greedy_argmax && !runtime_cfg.q4_rs_rows_probe &&
+                    !common_speculative_need_target_logits(spec.get()),
+                batch_is_embd,
+                batch_view,
+                [&](llama_seq_id seq_id) -> bool {
+                    for (const auto & slot : slots) {
+                        if (slot.id == seq_id) {
+                            return slot.state != SLOT_STATE_IDLE &&
+                                   slot.task != nullptr &&
+                                   slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
+                                   slot.task->params.sampling.n_probs == 0 &&
+                                   common_sampler_is_greedy_argmax_eligible(slot.smpl.get());
+                        }
+                    }
+                    return false;
+                });
+            struct greedy_argmax_guard {
+                llama_context * ctx;
+                bool active;
+                ~greedy_argmax_guard() {
+                    if (active) {
+                        llama_set_greedy_argmax(ctx, false);
+                    }
+                }
+            } greedy_guard{ ctx_tgt, greedy_argmax_batch_ok };
+            if (greedy_argmax_batch_ok) {
+                llama_set_greedy_argmax(ctx_tgt, true);
             }
             const bool profile_target = runtime_cfg.profile_target;
             const bool q4_trace = q4trace::enabled();

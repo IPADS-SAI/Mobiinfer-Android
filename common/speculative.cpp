@@ -242,6 +242,8 @@ struct common_speculative_impl {
     // true if this implementation requires the target context to extract pre-norm embeddings
     virtual bool need_embd_pre_norm() const { return false; }
 
+    virtual bool need_target_logits() const { return false; }
+
     // optional implementation-specific extra statistics line (e.g. adaptive-len / ngram pre-match)
     virtual void print_extra_stats() const {}
 
@@ -3562,6 +3564,11 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         return false;
     }
 
+    bool need_target_logits() const override {
+        // The next draft reads the margins from this verify batch.
+        return a4_armed && (a4_guard_tau() > 0.0f || a4_guard_log() || rt_cfg.spec_margin_dbg);
+    }
+
     bool can_defer_process() const override {
         if (a4_armed) {
             return false;
@@ -5963,6 +5970,11 @@ bool common_speculative_can_defer_process(const common_speculative * spec) {
         }
     }
     return true;
+}
+
+bool common_speculative_need_target_logits(const common_speculative * spec) {
+    return spec && std::any_of(spec->impls.begin(), spec->impls.end(),
+                               [](const auto & impl) { return impl->need_target_logits(); });
 }
 
 bool common_speculative_need_embd(common_speculative * spec) {
