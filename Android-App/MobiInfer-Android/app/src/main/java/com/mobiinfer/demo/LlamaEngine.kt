@@ -951,6 +951,7 @@ class LlamaEngine private constructor(
     private external fun processUserPrompt(userPrompt: String, predictLength: Int): Int
     private external fun generateNextToken(): String?
     private external fun prefillImage(imageData: ByteArray, imageSize: Int): Int
+    private external fun prefillImageRgb(rgbData: ByteArray, width: Int, height: Int): Int
     private external fun restoreHistory(
         roles: Array<String>,
         texts: Array<String>,
@@ -1900,7 +1901,15 @@ class LlamaEngine private constructor(
             consumePendingPressure()
         }
 
-    suspend fun prefillImage(imageData: ByteArray) =
+    internal fun prefersDirectRgbImagePrefill(): Boolean =
+        !loadedModelIsMoe && !loadedDenseUsingEmbeddedServer
+
+    suspend fun prefillImage(
+        imageData: ByteArray,
+        rawRgbBytes: ByteArray? = null,
+        rawRgbWidth: Int = 0,
+        rawRgbHeight: Int = 0,
+    ) =
         withDualStackLlmLease(
             isTargetMoe = loadedModelIsMoe,
             exposingExternalApi = localApiUserExposed,
@@ -1911,9 +1920,6 @@ class LlamaEngine private constructor(
                     "Cannot prefill image in ${_state.value.javaClass.simpleName}!"
                 }
 
-                Log.i(TAG, "Prefilling image...")
-                _state.value = LlamaState.PrefillingImage
-                serverFirstBridge.addPendingImage(imageData)
                 val skipNativePrefill = ServerFirstChatBridge.shouldUseServerFirst(
                     flagEnabled = serverFirstChatEnabled,
                     isHexagonNpuMoe = loadedModelIsMoe && getLoadedBackend()?.isHexagonNpu == true,
@@ -1927,16 +1933,42 @@ class LlamaEngine private constructor(
                     denseServerFirstEnabled = denseServerFirstEnabled || loadedDenseUsingEmbeddedServer,
                     isDenseUsingEmbeddedServer = loadedDenseUsingEmbeddedServer,
                 )
-                if (!skipNativePrefill) {
-                    if (loadedModelIsMoe || loadedDenseUsingEmbeddedServer) {
-                        pendingNativeImages.add(imageData)
-                    }
-                    val result = prefillImage(imageData, imageData.size)
+                val useDirectRgb = !skipNativePrefill &&
+                    !loadedModelIsMoe &&
+                    !loadedDenseUsingEmbeddedServer &&
+                    rawRgbBytes != null &&
+                    rawRgbWidth > 0 &&
+                    rawRgbHeight > 0 &&
+                    rawRgbBytes.size.toLong() == rawRgbWidth.toLong() * rawRgbHeight.toLong() * 3L
+
+                if (!useDirectRgb) {
+                    require(imageData.isNotEmpty()) { "Encoded image bytes required for non-direct prefill path" }
+                }
+
+                Log.i(TAG, "Prefilling image...")
+                _state.value = LlamaState.PrefillingImage
+
+                if (useDirectRgb) {
+                    val result = prefillImageRgb(rawRgbBytes!!, rawRgbWidth, rawRgbHeight)
                     if (result != 0) {
                         serverFirstBridge.clearPendingImages()
                         pendingNativeImages.clear()
                         _state.value = LlamaState.ModelReady
-                        throw RuntimeException("Failed to prefill image (code: $result)")
+                        throw RuntimeException("Failed to prefill RGB image (code: $result)")
+                    }
+                } else {
+                    serverFirstBridge.addPendingImage(imageData)
+                    if (!skipNativePrefill) {
+                        if (loadedModelIsMoe || loadedDenseUsingEmbeddedServer) {
+                            pendingNativeImages.add(imageData)
+                        }
+                        val result = prefillImage(imageData, imageData.size)
+                        if (result != 0) {
+                            serverFirstBridge.clearPendingImages()
+                            pendingNativeImages.clear()
+                            _state.value = LlamaState.ModelReady
+                            throw RuntimeException("Failed to prefill image (code: $result)")
+                        }
                     }
                 }
                 Log.i(TAG, "Image prefilled!")
