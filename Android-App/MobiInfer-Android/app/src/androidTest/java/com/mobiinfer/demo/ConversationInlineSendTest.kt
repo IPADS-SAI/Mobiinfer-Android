@@ -1,9 +1,11 @@
 package com.mobiinfer.demo
 
 import android.os.SystemClock
+import android.view.View
 import android.view.inspector.WindowInspector
 import android.widget.Button
 import android.widget.EditText
+import android.widget.ListPopupWindow
 import androidx.lifecycle.Lifecycle
 import androidx.recyclerview.widget.RecyclerView
 import androidx.test.core.app.ActivityScenario
@@ -13,6 +15,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -36,6 +39,125 @@ class ConversationInlineSendTest {
     private val a = ConversationStore.newDraftId()
     private val b = ConversationStore.newDraftId()
     private val kept = (1L..4L).map { ChatMessage.UserMessage(it, "B $it") }
+
+    @Test
+    fun switchingToOnlyExcludedMessagesClearsResidentContext() = checkChatSwitch(Destination.EXCLUDED)
+
+    @Test
+    fun freshDraftClearsLateImageAfterCancelledPrefill() = checkChatSwitch(Destination.DRAFT)
+
+    @Test
+    fun returningToResidentModelAfterChatSwitchResetsItsContext() =
+        checkChatSwitch(Destination.EXCLUDED, switchModel = true)
+
+    @Test
+    fun returningToResidentModelInNewDraftResetsItsContext() =
+        checkChatSwitch(Destination.DRAFT, switchModel = true)
+
+    @Test
+    fun returningToResidentModelRestoresTheNewChatsTurns() =
+        checkChatSwitch(Destination.SAVED, switchModel = true)
+
+    private enum class Destination { DRAFT, EXCLUDED, SAVED }
+
+    private fun MainActivity.selectFromToolbar(id: String) {
+        val models = ModelInfo.availableModelsFor(LlamaEngine.getActiveBackend())
+        assertTrue(findViewById<View>(R.id.btn_model_select).performClick())
+        val popup = ChatModelSessionCoordinator::class.java.getDeclaredField("activeModelSelectorPopup")
+            .apply { isAccessible = true }.get(modelSessionCoordinator) as ListPopupWindow
+        assertTrue(popup.performItemClick(models.indexOfFirst { it.id == id }))
+        assertEquals(id, LlamaEngine.getSelectedModel(app).id)
+    }
+
+    // The model must be staged in the isolated install. Pause the inline send
+    // after replay, with real A history but no active inference on the engine.
+    private fun checkChatSwitch(destination: Destination, switchModel: Boolean = false) = withChats { scenario ->
+        val fresh = destination == Destination.DRAFT
+        val model = LlamaEngine.getSelectedModel(app)
+        assumeTrue(LlamaEngine.modelsExist(app, model))
+        val other = ModelInfo.availableModelsFor(LlamaEngine.getActiveBackend()).firstOrNull {
+            it.id != model.id && !it.isImage && !it.isTts
+        }
+        assumeTrue(!switchModel || other != null)
+        val engine = LlamaEngine.getInstance(app)
+        val bridge = LlamaEngine::class.java.getDeclaredField("serverFirstBridge")
+            .apply { isAccessible = true }.get(engine) as ServerFirstChatBridge
+        val restored = CompletableDeferred<Unit>()
+        val destinationId = ConversationStore.newDraftId()
+        try {
+            if (destination == Destination.SAVED) {
+                val turns = listOf(ChatMessage.UserMessage(1L, "Other chat"), ChatMessage.AiMessage(2L, "Noted"))
+                ConversationStore.save(app, destinationId, turns)
+            } else if (destination == Destination.EXCLUDED) {
+                val excluded = ChatMessage.UserMessage(1L, "Never sent", excludeFromHistory = true)
+                ConversationStore.save(app, destinationId, listOf(excluded))
+                val loaded = ConversationStore.load(app, destinationId)
+                assertEquals(listOf(excluded), loaded)
+                assertTrue(ConversationStore.toHistoryTurns(loaded).isEmpty())
+            }
+            scenario.onActivity { activity ->
+                activity.modelSessionCoordinator.pendingPrompt = "Next turn"
+                activity.modelSessionCoordinator.loadModelThenSend(
+                    replayHistory = { turns ->
+                        engine.restoreConversation(turns)
+                        restored.complete(Unit)
+                        awaitCancellation()
+                    },
+                )
+            }
+            runBlocking { withTimeout(120_000) { restored.await() } }
+            assertTrue(bridge.hasCommittedTurns())
+            scenario.onActivity { activity ->
+                if (switchModel) {
+                    activity.selectFromToolbar(requireNotNull(other).id)
+                    activity.call("openConversation", destinationId, !fresh, fresh)
+                } else if (fresh) {
+                    // Simulate the native completion during one main-loop iteration.
+                    // StateFlow observers may see only ModelReady.
+                    @Suppress("UNCHECKED_CAST")
+                    val state = LlamaEngine::class.java.getDeclaredField("_state")
+                        .apply { isAccessible = true }.get(engine) as MutableStateFlow<LlamaState>
+                    assertTrue(engine.isReady)
+                    state.value = LlamaState.PrefillingImage
+                    try {
+                        activity.call("openConversation", destinationId, false, true)
+                        bridge.addPendingImage(byteArrayOf(1, 2, 3))
+                    } finally {
+                        state.value = LlamaState.ModelReady
+                    }
+                } else {
+                    bridge.addPendingImage(byteArrayOf(1, 2, 3))
+                    activity.call("openConversation", destinationId, true, false)
+                }
+            }
+            scenario.awaitChat(destinationId)
+            if (switchModel) {
+                scenario.await("conversation drawer") {
+                    (field("conversationLoadJob").get(it) as? Job)?.isActive != true
+                }
+                assertTrue(bridge.hasCommittedTurns())
+                scenario.onActivity { it.selectFromToolbar(model.id) }
+            }
+            scenario.await("destination history sync") {
+                (field("conversationLoadJob").get(it) as? Job)?.isActive != true &&
+                    field("contextRefreshJob").get(it) == null && engine.isReady &&
+                    (field("etInput").get(it) as EditText).isEnabled
+            }
+            if (destination == Destination.SAVED) {
+                val replayed = bridge.snapshotTextTurnsForNativeSync().filterNot { it.first == "system" }
+                assertEquals(listOf("user" to "Other chat", "assistant" to "Noted"), replayed)
+            } else {
+                assertFalse(bridge.hasCommittedTurns())
+            }
+            assertFalse(bridge.hasPendingImages())
+        } finally {
+            if (switchModel) LlamaEngine.setSelectedModel(app, model.id)
+            scenario.onActivity { it.call("openConversation", b, false, false) }
+            scenario.awaitChat(b)
+            drainWrites()
+            if (!fresh) ConversationStore.delete(app, destinationId)
+        }
+    }
 
     @Test
     fun backgroundCheckpointDoesNotReplayPendingTurn() = checkHistoryReplay(checkpoint = true)
