@@ -17,11 +17,13 @@
 #include "ggml-backend.h"
 #include "llama-context-config.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <string>
+#include <vector>
 
 struct llama_model_config {
     using lookup_fn = std::function<const char *(const char *)>;
@@ -317,6 +319,69 @@ struct llama_dspine_env_config {
     ggml_type core_type_ovr    = GGML_TYPE_COUNT; // LLAMA_DSPINE_CORE_TYPE=f16|q8_0|q4_0
     bool      emb_on_dev       = true;            // LLAMA_DSPINE_EMB_ON_DEV
     bool      profile_sel      = false;           // LLAMA_DSPINE_PROFILE_SEL
+    int32_t   k_sel_ovr        = 0;               // LLAMA_DSPINE_K_SEL (<= 0 = model default)
+    int32_t   fallback_mode    = 0;               // LLAMA_DSPINE_FALLBACK_MODE (0=sink+local, 1=sink+stride+local)
+    int32_t   fallback_wloc    = 0;               // LLAMA_DSPINE_FALLBACK_WLOC (<= 0 = default: half-k_sel without hybrid-idx, else model w_loc)
+
+    // Default local-window size when explicit sparse QSA indices are absent:
+    // - Explicit LLAMA_DSPINE_FALLBACK_WLOC (> 0) always wins.
+    // - Targets with llama_memory_hybrid_idx (Qwen4Exp) preserve model.hparams.dspine_w_loc.
+    // - Targets without llama_memory_hybrid_idx (e.g. Qwen3.5MoE hybrid attention + GDN)
+    //   default to balanced sink+local (1024 sink + 1024 local at k_sel=2048).
+    static int32_t resolve_fallback_w_loc(
+            int32_t k_sel,
+            int32_t model_w_loc,
+            int32_t env_fallback_wloc,
+            bool    has_hybrid_idx) {
+        if (k_sel <= 0) {
+            return 0;
+        }
+        int32_t w_loc_raw = 0;
+        if (env_fallback_wloc > 0) {
+            w_loc_raw = env_fallback_wloc;
+        } else if (has_hybrid_idx) {
+            w_loc_raw = model_w_loc;
+        } else {
+            w_loc_raw = (k_sel + 1) / 2;
+        }
+        return std::min<int32_t>(std::max<int32_t>(0, w_loc_raw), k_sel);
+    }
+
+    // Trim target KV cell indices when explicit sparse QSA indices are not supplied.
+    // - k_sel <= 0 or cells.size() <= k_sel: no-op (retains all cells intact).
+    // - fallback_mode == 1 and k_sel > w_loc + 64: sink(64) + uniformly strided middle + local(w_loc).
+    // - otherwise (mode 0, default): sink/prefix(k_sel - w_loc) + local(w_loc).
+    static void select_fallback_kv_cells(
+            std::vector<int32_t> & cells,
+            int32_t                k_sel,
+            int32_t                w_loc_raw,
+            int32_t                fallback_mode) {
+        if (k_sel <= 0 || (int64_t) cells.size() <= (int64_t) k_sel) {
+            return;
+        }
+        const int32_t w_loc = std::min<int32_t>(std::max<int32_t>(0, w_loc_raw), k_sel);
+        std::vector<int32_t> trimmed;
+        trimmed.reserve((size_t) k_sel);
+        constexpr int32_t k_stride_sink = 64;
+        if (fallback_mode == 1 && k_sel > w_loc + k_stride_sink) {
+            const int32_t n_sink   = k_stride_sink;
+            const int32_t n_stride = k_sel - n_sink - w_loc;
+            const int64_t mid_lo   = n_sink;
+            const int64_t mid_hi   = (int64_t) cells.size() - w_loc;
+            const int64_t mid_len  = mid_hi - mid_lo;
+            trimmed.insert(trimmed.end(), cells.begin(), cells.begin() + n_sink);
+            for (int32_t i = 0; i < n_stride; ++i) {
+                const size_t idx = (size_t) (mid_lo + ((int64_t) i * mid_len) / (int64_t) n_stride);
+                trimmed.push_back(cells[idx]);
+            }
+            trimmed.insert(trimmed.end(), cells.end() - w_loc, cells.end());
+        } else {
+            const int32_t n_pre = k_sel - w_loc;
+            trimmed.insert(trimmed.end(), cells.begin(), cells.begin() + n_pre);
+            trimmed.insert(trimmed.end(), cells.end() - w_loc, cells.end());
+        }
+        cells.swap(trimmed);
+    }
 
     // Tri-state override for batched multi-seq execution (read live so tests can toggle
     // serial vs batched execution on a single draft context):
@@ -375,6 +440,9 @@ private:
         cfg.qsa_fa_ovr      = parse_opt_int("LLAMA_DSPINE_QSA_FA",      -1);
         cfg.qsa_bucket      = parse_opt_int("LLAMA_DSPINE_QSA_BUCKET",   1) != 0;
         cfg.profile_sel     = parse_opt_int("LLAMA_DSPINE_PROFILE_SEL",  0) != 0;
+        cfg.k_sel_ovr       = parse_opt_int("LLAMA_DSPINE_K_SEL",        0);
+        cfg.fallback_mode   = parse_opt_int("LLAMA_DSPINE_FALLBACK_MODE", 0);
+        cfg.fallback_wloc   = parse_opt_int("LLAMA_DSPINE_FALLBACK_WLOC", 0);
 
         if (const char * env_e = lookup("LLAMA_DSPINE_EMB_ON_DEV")) {
             if (std::strcmp(env_e, "0") == 0 || std::strcmp(env_e, "off") == 0) {

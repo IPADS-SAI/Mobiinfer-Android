@@ -107,6 +107,12 @@ llama_context::llama_context(
                        __func__,
                        runtime_cfg.qwen4_rs_set ? runtime_cfg.qwen4_rs_raw.c_str() : "(unset)",
                        cparams.n_rs_seq);
+    } else if (model.arch == LLM_ARCH_QWEN35MOE && params.ctx_type != LLAMA_CONTEXT_TYPE_MTP && runtime_cfg.qwen4_rs_set) {
+        cparams.n_rs_seq = runtime_cfg.qwen4_rs;
+        LLAMA_LOG_INFO("%s: Qwen3.5MoE RS switch: LLAMA_QWEN4_RS=%s -> n_rs_seq=%u\n",
+                       __func__,
+                       runtime_cfg.qwen4_rs_raw.c_str(),
+                       cparams.n_rs_seq);
     }
 
     if (cparams.n_rs_seq > 0 && !llm_arch_supports_rs_rollback(model.arch)) {
