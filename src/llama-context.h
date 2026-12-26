@@ -4,6 +4,7 @@
 #include "llama-ext.h"
 #include "llama-cparams.h"
 #include "llama-context-config.h"
+#include "llama-decode-progress.h"
 #include "llama-graph.h"
 #include "llama-adapter.h"
 #include "llama-impl.h"
@@ -51,6 +52,7 @@ struct llama_dflash_a4_state {
 // Mutable per-step state of DSpine2 draft execution, owned by the draft context.
 struct llama_dspine_step_state {
     bool         active        = false;
+    int32_t      n_seq         = 1;
     bool         valid_prev    = false;
     int32_t      anc_tok       = 0;
     int32_t      anc_pos       = 0;
@@ -64,6 +66,7 @@ struct llama_dspine_step_state {
     bool         use_host_embd = false;
     bool         use_ext_clsm  = false;
     bool         capture_debug = false;
+    int32_t      n_prop_active = 0;
     int32_t      qsa_n_kv      = 0;
     int32_t      qsa_n_kv_cap  = 0;
     bool         has_gdn_state = false;
@@ -72,9 +75,10 @@ struct llama_dspine_step_state {
     int32_t      qsa_fa_mode   = 1;
     int32_t      qsa_rot_k_n   = 0;
     int32_t      qsa_rot_v_n   = 0;
-    uint64_t     tgt_kv_gen    = 0;
-    uint64_t     tgt_recr_gen  = 0;
-    uint32_t     tgt_kv_alloc  = 0;
+    uint64_t     tgt_kv_gen      = 0;
+    uint64_t     tgt_recr_gen    = 0;
+    uint32_t     tgt_kv_alloc    = 0;
+    uint32_t     tgt_kv_n_stream = 0;
 
     // Persistent QSA Hadamard rotation matrices staged once on draft layer-0 backend
     // (0 bytes when target KV cache has attn_rot_k == false && attn_rot_v == false)
@@ -249,6 +253,27 @@ struct llama_dspine_step_state {
     std::vector<float>   out_probs;
     std::vector<float>   debug_h_raw;
     std::vector<float>   debug_p1_logits;
+
+    // Batched multi-sequence staging state (only populated when n_seq > 1; zero footprint for n_seq == 1)
+    struct batch_seq_entry {
+        bool          valid_prev       = false;
+        int32_t       anc_tok          = 0;
+        int32_t       anc_pos          = 0;
+        llama_seq_id  seq_id           = 0;
+        int32_t       qsa_n_kv         = 0;
+        int32_t       kv_stream_off    = 0;
+        bool          has_gdn_state    = false;
+        int32_t       gdn_cell         = -1;
+        int32_t       gdn_bnd_valid[3] = { 0, 0, 0 };
+        const float * h_prev           = nullptr;
+        const float * aux_prev         = nullptr;
+        const float * gdn_bnd_34       = nullptr;
+        const float * gdn_bnd_38       = nullptr;
+        std::array<std::vector<int32_t>, 5> qsa_sel_slots;
+    };
+    std::vector<batch_seq_entry> batch_seqs;
+    std::vector<float>           batch_anc_embd_host; // [n_seq * n_embd]
+    std::vector<float>           batch_anc_rms_host;  // [n_seq]
 };
 
 // "memory" as in abstract memory for the context
@@ -398,6 +423,13 @@ struct llama_context {
     bool    dspine_ensure_tok_embd_dev(const llama_model * model_tgt);
     bool    dspine_ensure_qsa_rot_tensors(const class llama_kv_cache * tgt_kv);
     int32_t dspine_draft_step(const llama_dspine_step_input * inp, llama_token * out_tokens, int32_t max_out);
+    int32_t dspine_draft_batch(
+            int32_t                         n_seqs,
+            const llama_dspine_step_input * inps,
+            llama_token                  ** out_tokens,
+            const int32_t                 * max_out_per_seq,
+            int32_t                       * out_counts,
+            float                        ** out_probs);
 
     // DFlash2 direct host chain selector
     int32_t dflash_selector_decode_chain(
@@ -496,7 +528,8 @@ struct llama_context {
 
     int encode(const llama_batch & batch_inp);
     void unified_begin_prompt();
-    int decode(const llama_batch & batch_inp, int prompt_phase = -1);
+    int decode(const llama_batch & batch_inp);
+    int decode(const llama_batch & batch_inp, llama_decode_progress_callback callback, void * data, int prompt_phase = -1);
     bool set_tree_verify(const int8_t * parent_idx, int32_t n_nodes);
 
     //
@@ -608,8 +641,10 @@ private:
     int  decode_apply_tree_verify(const decode_tree_verify & armed, const llama_batch & batch_inp);
     int  decode_prepare_input(const llama_batch & batch_inp, const decode_tree_verify & armed, decode_batch_info & info);
     int  decode_prepare_memory(const llama_batch & batch_inp, uint32_t n_tokens_all, std::unique_ptr<llama_memory_context_i> & mctx);
-    int  decode_run(const llama_batch & batch_inp, const decode_tree_verify & armed);
-    int  decode_run_ubatches(llama_memory_context_i * mctx, const decode_batch_info & info);
+    int  decode_run(const llama_batch & batch_inp, const decode_tree_verify & armed,
+                    llama_decode_progress_callback callback, void * data);
+    int  decode_run_ubatches(llama_memory_context_i * mctx, const decode_batch_info & info,
+                             llama_decode_progress_callback callback, void * data);
     int  decode_rollback_ubatch(const llama_ubatch & ubatch, ggml_status status);
     int  decode_extract_outputs(const llm_graph_result * res, const llama_ubatch & ubatch,
                                 int64_t n_outputs_prev, int64_t n_tokens_prev,

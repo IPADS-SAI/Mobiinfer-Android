@@ -62,11 +62,25 @@ class MoePressureQueueTest {
         assertNull(q.snapshot().pending)
         assertEquals(1L, q.snapshot().clearedDuringLifecycle)
 
-        // A request stamped with the old epoch must never execute.
+        // A consumer from the previous epoch cannot take the new owner’s event.
         q.offer(MoePressureReason.RUNNING_LOW)
         assertNull(q.takeIfCurrent(epoch - 1))
         assertEquals(1L, q.snapshot().staleDropped)
-        assertNull(q.takeIfCurrent(epoch)) // stale take also cleared the slot
+        assertEquals(MoePressureReason.RUNNING_LOW, q.takeIfCurrent(epoch)?.reason)
+    }
+
+    @Test
+    fun staleRetryCannotDisplaceNewOwnersCriticalRequest() {
+        val q = queue()
+        val first = q.beginEpoch()
+        q.offer(MoePressureReason.RUNNING_LOW)
+        val retry = q.takeIfCurrent(first)!!
+        val second = q.beginEpoch()
+        val urgent = q.offer(MoePressureReason.ON_LOW_MEMORY)
+        q.requeue(retry)
+        assertEquals(urgent, q.takeIfCurrent(second))
+        assertEquals(1L, q.snapshot().staleDropped)
+        assertEquals(0L, q.snapshot().requeued)
     }
 
     @Test

@@ -46,7 +46,7 @@ internal inline fun imageNativeInitWithCpuGate(
     loadLibrary: () -> Unit,
     nativeCpuUnsupportedReason: () -> String?,
     configureRuntime: () -> Unit,
-): ImageState.Error? = imageNativeInitError(unavailable) {
+): ImageState = imageNativeInitError(unavailable) {
     preLoadCpuUnsupportedReason()?.let { reason ->
         throw UnsupportedOperationException(reason)
     }
@@ -55,7 +55,7 @@ internal inline fun imageNativeInitWithCpuGate(
         throw UnsupportedOperationException(reason)
     }
     configureRuntime()
-}
+} ?: ImageState.Initialized
 
 /** Every input to native initialization belongs to the shared engine, not its last caller. */
 internal data class ImageModelSession(
@@ -91,6 +91,8 @@ internal data class ImageModelSession(
 sealed class ImageState {
     object Uninitialized : ImageState()
     object Initializing : ImageState()
+    /** Native runtime is idle. No diffusion model has been loaded yet. */
+    object Initialized : ImageState()
     object LoadingModel : ImageState()
     object Ready : ImageState()
     object Generating : ImageState()
@@ -434,7 +436,7 @@ class ImageEngine private constructor(
         } else {
             val appCtx = requireNotNull(context)
             imageScope.launch {
-                val error = imageNativeInitWithCpuGate(
+                val result = imageNativeInitWithCpuGate(
                     unavailable = { appCtx.getString(R.string.imagegen_native_unavailable) },
                     preLoadCpuUnsupportedReason = {
                         check(_state.value is ImageState.Uninitialized)
@@ -471,9 +473,12 @@ class ImageEngine private constructor(
                         Log.i(TAG, "Imagegen native library loaded")
                     },
                 )
-                if (error != null) {
-                    Log.e(TAG, "Failed to load native library", error.exception)
-                    _state.value = error
+                // A busy chat can reject the first draw after dlopen. Publish
+                // idle before waking awaitInitialized(), even if loadModel()
+                // never runs, so the next request can acquire either stack.
+                _state.value = result
+                if (result is ImageState.Error) {
+                    Log.e(TAG, "Failed to load native library", result.exception)
                 }
             }.also { job ->
                 job.invokeOnCompletion { cause ->

@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <utility>
 #include <vector>
 
@@ -400,6 +401,36 @@ inline int32_t pf_delta_prealloc_deficit(int32_t current_chunks, int32_t target_
         return 0;
     }
     return target_chunks - std::max<int32_t>(0, current_chunks);
+}
+
+// Only the first delta bank is mandatory. At a quiescent prefill boundary,
+// both banks can contribute because their chunks are reusable on collapse.
+// A small batch can route at most n_rows * top_k distinct experts per layer.
+inline int32_t pf_delta_missing_chunks(
+        int32_t base_target, int32_t chunk_slots, int32_t n_rows, int32_t top_k,
+        int32_t bank0, int32_t bank1) {
+    if (base_target <= 0 || chunk_slots <= 0 || n_rows <= 0 || top_k <= 0) {
+        return 0;
+    }
+    const int64_t max_selected = int64_t(n_rows) * top_k;
+    const int32_t target = int32_t(std::min<int64_t>(
+        base_target, (max_selected + chunk_slots - 1) / chunk_slots));
+    return pf_delta_prealloc_deficit(bank1, pf_delta_prealloc_deficit(bank0, target));
+}
+
+// Reserve the hard floor plus the *missing* backing for one bank. A failed
+// MemAvailable probe must never cause an eviction. Zero means no release
+// (release_window_slabs(0) has the different meaning "release one slab").
+inline size_t pf_delta_reclaim_bytes(int64_t avail_kb, int64_t hard_floor_kb, int64_t missing_kb) {
+    if (avail_kb <= 0 || hard_floor_kb <= 0 || missing_kb <= 0 ||
+            missing_kb > std::numeric_limits<int64_t>::max() - hard_floor_kb) {
+        return 0;
+    }
+    const int64_t deficit = hard_floor_kb + missing_kb - avail_kb;
+    if (deficit <= 0 || uint64_t(deficit) > std::numeric_limits<size_t>::max() / 1024) {
+        return 0;
+    }
+    return size_t(deficit) * 1024;
 }
 
 // Conservative MemAvailable guard for speculative async delta-chunk preallocation.

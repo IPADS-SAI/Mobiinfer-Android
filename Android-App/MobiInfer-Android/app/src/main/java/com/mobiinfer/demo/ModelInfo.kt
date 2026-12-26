@@ -341,6 +341,11 @@ data class ModelInfo(
     val isImage: Boolean
         get() = id.startsWith("sd-") || id.contains("stable-diffusion")
 
+    // qwen3moe has no elastic window. The native loader backs the selected
+    // width in full, so the automatic elastic ceiling cannot be used here.
+    val hasFixedExpertWindow: Boolean
+        get() = id == "qwen3-30b-a3b"
+
     /** Only the MiniCPM-V 4.7 bundle has the multi-frame video path. */
     val supportsVideo: Boolean
         get() = id == "minicpm-v-4_7"
@@ -479,9 +484,9 @@ data class ModelInfo(
                 quant = "IQ2_NL_G16",
                 msRepo = "fengerhu1/Qwen4-35B-A3B-gguf-hexagon-iq2-nl-g16",
                 bundleManifestFile = "SHA256SUMS",
-                draftFileName = "models/Qwen4-35B-A3B-Dflash2-Q4_0.gguf",
-                draftSha256 = "ba43e1c6c960162b23119a2f2d05908bac73a9893eaf15af233469685d2a7fe3",
-                totalBytes = 24_258_404_331L,
+                draftFileName = "models/Qwen4-35B-A3B-DFlashSpine-IQ2.gguf",
+                draftSha256 = "6386972c63de1128ae39216c575173987913d30f9c00b3d8dc57cbda285d5b5e",
+                totalBytes = 24_247_988_197L,
                 expertsDirectory = "experts-htp-tiled",
                 expertsLayerCount = 40,
                 expertsManifestSha256 = "d2e12b9fcd24dcad716c278fc46546409b5bf9f489a416c05658b2b9fd816e8e",
@@ -500,8 +505,8 @@ data class ModelInfo(
                 )
             ),
             // Qwen4-35B-A3B Pure-NPU Mix23 (28x IQ2_NL_G16 + 12 sensitive layers
-            // IQ3_NL_G16 + Hexagon-native dense + DFlash2 Q4_0 draft + padded Q8_0
-            // vision projector, ~25.5 GB / 23.72 GiB). Downloads from the verified
+            // IQ3_NL_G16 + Hexagon-native dense + DFlashSpine v2 IQ2 draft + padded Q8_0
+            // vision projector, ~25.5 GB / 23.71 GiB). Downloads from the verified
             // live ModelScope repo slug `...-iq2-iq3-mix12`.
             ModelInfo(
                 id = "qwen4-35b-a3b-mix23",
@@ -514,9 +519,9 @@ data class ModelInfo(
                 quant = "IQ2_IQ3_MIX23",
                 msRepo = "fengerhu1/Qwen4-35B-A3B-gguf-hexagon-iq2-iq3-mix12",
                 bundleManifestFile = "SHA256SUMS",
-                draftFileName = "models/Qwen4-35B-A3B-Dflash2-Q4_0.gguf",
-                draftSha256 = "ba43e1c6c960162b23119a2f2d05908bac73a9893eaf15af233469685d2a7fe3",
-                totalBytes = 25_466_360_364L,
+                draftFileName = "models/Qwen4-35B-A3B-DFlashSpine-IQ2.gguf",
+                draftSha256 = "6386972c63de1128ae39216c575173987913d30f9c00b3d8dc57cbda285d5b5e",
+                totalBytes = 25_455_944_230L,
                 expertsDirectory = "experts-htp-tiled",
                 expertsLayerCount = 40,
                 expertsManifestSha256 = "23a68b9c83b6b0c3de21540a21bc24cfaaa8d9adf20c43840e778afa93d6bb89",
@@ -525,8 +530,8 @@ data class ModelInfo(
                 defaultImageScaleFactor = 1.0f
             ),
             // Qwen4-35B-A3B Pure-NPU IQ3_NL_G16 (zero-K-quant Hexagon-native dense
-            // backbone + 40-layer IQ3_NL_G16 experts + DFlash2 Q4_0 draft + padded
-            // Q8_0 vision projector, ~28.3 GB / 26.34 GiB).
+            // backbone + 40-layer IQ3_NL_G16 experts + DFlashSpine v2 IQ4 draft + padded
+            // Q8_0 vision projector, ~28.3 GB / 26.33 GiB).
             ModelInfo(
                 id = "qwen4-35b-a3b-iq3-nl-g16",
                 displayName = "Qwen4-35B-A3B (Pure-NPU IQ3, NPU)",
@@ -538,9 +543,9 @@ data class ModelInfo(
                 quant = "IQ3_NL_G16",
                 msRepo = "fengerhu1/Qwen4-35B-A3B-gguf-hexagon-iq3-nl-g16",
                 bundleManifestFile = "SHA256SUMS",
-                draftFileName = "models/Qwen4-35B-A3B-Dflash2-Q4_0.gguf",
-                draftSha256 = "ba43e1c6c960162b23119a2f2d05908bac73a9893eaf15af233469685d2a7fe3",
-                totalBytes = 28_284_935_841L,
+                draftFileName = "models/Qwen4-35B-A3B-DFlashSpine-IQ4.gguf",
+                draftSha256 = "29afa1cea5cc12c3fec1b07140e00b5852dcb348ea8445282fce45d1e99e8467",
+                totalBytes = 28_274_519_707L,
                 expertsDirectory = "experts-htp-tiled",
                 expertsLayerCount = 40,
                 expertsManifestSha256 = "89177bad60ff3da5a56e70e2fc9432ac894175dd16023f760a1ef1ada00071c4",
@@ -549,8 +554,8 @@ data class ModelInfo(
                 defaultImageScaleFactor = 1.0f
             ),
             // Qwen4-35B-A3B Pure-NPU IQ4_NL (zero-K-quant Hexagon-native dense
-            // backbone + 40-layer IQ4_NL experts + DFlash2 Q4_0 draft + padded
-            // Q8_0 vision projector, ~32.3 GB / 30.09 GiB; recommended for 16 GB+ RAM).
+            // backbone + 40-layer IQ4_NL experts + DFlashSpine v2 IQ4 draft + padded
+            // Q8_0 vision projector, ~32.3 GB / 30.08 GiB; recommended for 16 GB+ RAM).
             ModelInfo(
                 id = "qwen4-35b-a3b-iq4-nl",
                 displayName = "Qwen4-35B-A3B (Pure-NPU IQ4, NPU)",
@@ -562,9 +567,9 @@ data class ModelInfo(
                 quant = "IQ4_NL",
                 msRepo = "fengerhu1/Qwen4-35B-A3B-gguf-hexagon-iq4-nl",
                 bundleManifestFile = "SHA256SUMS",
-                draftFileName = "models/Qwen4-35B-A3B-Dflash2-Q4_0.gguf",
-                draftSha256 = "ba43e1c6c960162b23119a2f2d05908bac73a9893eaf15af233469685d2a7fe3",
-                totalBytes = 32_311_462_787L,
+                draftFileName = "models/Qwen4-35B-A3B-DFlashSpine-IQ4.gguf",
+                draftSha256 = "29afa1cea5cc12c3fec1b07140e00b5852dcb348ea8445282fce45d1e99e8467",
+                totalBytes = 32_301_046_653L,
                 expertsDirectory = "experts-htp-tiled",
                 expertsLayerCount = 40,
                 expertsManifestSha256 = "0cfd2a0307293c9ce229b96b3e660671fe216d64039bb14c916062e76efd4ff2",
@@ -573,8 +578,8 @@ data class ModelInfo(
                 defaultImageScaleFactor = 1.0f
             ),
             // Qwen4-35B-A3B Pure-NPU IQ5_NL_G16 flagship (IQ5_NL_G16 PLE dense
-            // backbone + 40-layer IQ5_NL_G16 experts + DFlash2 Q4_0 draft + padded
-            // Q8_0 vision projector, ~38.9 GB / 36.23 GiB; recommended for 16 GB+ RAM).
+            // backbone + 40-layer IQ5_NL_G16 experts + DFlashSpine v2 IQ4 draft + padded
+            // Q8_0 vision projector, ~38.9 GB / 36.22 GiB; recommended for 16 GB+ RAM).
             ModelInfo(
                 id = "qwen4-35b-a3b-iq5-nl-g16",
                 displayName = "Qwen4-35B-A3B (Pure-NPU IQ5, NPU)",
@@ -586,9 +591,9 @@ data class ModelInfo(
                 quant = "IQ5_NL_G16",
                 msRepo = "fengerhu1/Qwen4-35B-A3B-gguf-hexagon-iq5-nl-g16",
                 bundleManifestFile = "SHA256SUMS",
-                draftFileName = "models/Qwen4-35B-A3B-Dflash2-Q4_0.gguf",
-                draftSha256 = "ba43e1c6c960162b23119a2f2d05908bac73a9893eaf15af233469685d2a7fe3",
-                totalBytes = 38_898_698_180L,
+                draftFileName = "models/Qwen4-35B-A3B-DFlashSpine-IQ4.gguf",
+                draftSha256 = "29afa1cea5cc12c3fec1b07140e00b5852dcb348ea8445282fce45d1e99e8467",
+                totalBytes = 38_888_282_046L,
                 expertsDirectory = "experts-htp-tiled",
                 expertsLayerCount = 40,
                 expertsManifestSha256 = "70aa258c6791a1d30e99a11470bb6354d761160fa0b8f38f86622546d6914d9e",

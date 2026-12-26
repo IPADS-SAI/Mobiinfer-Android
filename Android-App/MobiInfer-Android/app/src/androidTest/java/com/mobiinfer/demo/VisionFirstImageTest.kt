@@ -34,8 +34,7 @@ import java.lang.reflect.Method
  * The device case requires:
  *  - Hexagon NPU backend and installed vision MoE bundle (main + experts + mmproj);
  *  - deferred projector preload (runtime.json absent, or eager_mmproj=false) and
- *    no runtime.json cache_slots/prefetch override, so submit() must apply the
- *    vision memory plan;
+ *    no runtime.json cache_slots/prefetch override for the JNI memory plan;
  *  - public app APIs only, plus read-only inspection of the existing native
  *    observability methods through reflection (no production file is changed).
  *
@@ -184,14 +183,13 @@ class VisionFirstImageTest {
         )
     }
 
-    /**
-     * Device scenario: deferred mmproj, text turn -> first image -> text turn.
-     * Asserts one necessary vision reload/budget reduction on the first image,
-     * a real red-image answer, preserved follow-up text generation, and a
-     * pressure request completed by the rebound new runtime worker.
-     */
     @Test
-    fun firstImageReloadsVisionRuntimeOnceAndRebindsPressure() = runBlocking {
+    fun firstImageReloadsVisionRuntimeOnceAndRebindsPressure() = exerciseFirstImage(serverFirst = false)
+
+    @Test
+    fun serverFirstLoadsProjectorAndKeepsPressureResponsive() = exerciseFirstImage(serverFirst = true)
+
+    private fun exerciseFirstImage(serverFirst: Boolean) = runVisionChatCase(serverFirst) {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val engine = LlamaEngine.getInstance(context)
         awaitEngine(engine)
@@ -251,6 +249,7 @@ class VisionFirstImageTest {
                 colorWords.any { imageOutput.contains(it, ignoreCase = true) },
             )
 
+            assertVisionChatRoute(engine, serverFirst)
             val statsAfterImage = readMoeStats(engine)
             Log.i(TAG, "T0027 stats after first image: $statsAfterImage")
             assertTrue("Vision reload must leave the MoE runtime ready", statsAfterImage.ready)
@@ -262,7 +261,10 @@ class VisionFirstImageTest {
                 "Vision reload must not grow the decode window, before=${statsBeforeImage.width} after=${statsAfterImage.width}",
                 statsAfterImage.width <= statsBeforeImage.width,
             )
-            if (statsBeforeImage.width > 8) {
+            // Legacy JNI rebuilds the runtime with a smaller vision budget.
+            // The server loads the projector in place and can keep all slots
+            // when it has enough headroom.
+            if (!serverFirst && statsBeforeImage.width > 8) {
                 assertTrue(
                     "Vision budget must reduce the decode window below the deferred baseline " +
                         "(before=${statsBeforeImage.width}, after=${statsAfterImage.width}, " +
@@ -288,6 +290,7 @@ class VisionFirstImageTest {
             Log.i(TAG, "T0027 text-after-image output=${followUpText.take(120)}")
             assertTrue("Post-image text output must not be empty", followUpText.isNotBlank())
             assertTrue("Post-image text generation must still answer 2+2=4, got: $followUpText", followUpText.contains("4"))
+            assertVisionChatRoute(engine, serverFirst)
             val statsAfterText = readMoeStats(engine)
             Log.i(TAG, "T0027 stats after follow-up text: $statsAfterText")
             assertTrue("MoE runtime must stay ready after post-image text", statsAfterText.ready)

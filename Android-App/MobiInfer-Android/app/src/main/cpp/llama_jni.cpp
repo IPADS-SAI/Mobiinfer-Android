@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "android_env_guard.h"
+#include "android_openmp.h"
 #include "android_prop_bridge.h"
 #include "hexagon_arch.h"
 #include "logging.h"
@@ -490,6 +491,25 @@ static bool             g_allow_htp = true;
 static RuntimeBackend   g_active_backend = RuntimeBackend::CPU;
 static std::string      g_backend_description = "CPU";
 
+using kmp_set_blocktime_fn = void (*)(int);
+using kmp_get_blocktime_fn = int (*)();
+static kmp_set_blocktime_fn g_kmp_set_blocktime = nullptr;
+static kmp_get_blocktime_fn g_kmp_get_blocktime = nullptr;
+static int                  g_kmp_blocktime_default_ms = 0;
+static bool                 g_kmp_blocktime_explicit_override = false;
+
+static mobiinfer::ScopedOpenmpBlocktime make_cpu_openmp_blocktime_guard() {
+    const bool active = (g_active_backend == RuntimeBackend::CPU) &&
+                        mobiinfer::android_openmp_can_spin(g_kmp_blocktime_explicit_override,
+                                mobiinfer::android_env_get("OMP_WAIT_POLICY"));
+    return mobiinfer::ScopedOpenmpBlocktime(
+        active,
+        mobiinfer::kAndroidCpuActiveKmpBlocktimeMs,
+        g_kmp_blocktime_default_ms,
+        g_kmp_set_blocktime,
+        g_kmp_get_blocktime);
+}
+
 static const char * runtime_backend_code(RuntimeBackend b) {
     switch (b) {
         case RuntimeBackend::NPU_HEXAGON: return "NPU_HEXAGON";
@@ -910,21 +930,24 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
         const std::string kmp_affinity = mobiinfer::android_apply_kmp_affinity_init_value(
                 mobiinfer::android_prop_get("debug.mobiinfer.kmp_affinity"));
         LOGi("OpenMP affinity: KMP_AFFINITY=%s", kmp_affinity.c_str());
-        // Default OpenMP worker blocktime to 0 ms (passive wait) before libomp initializes.
-        // ggml-cpu otherwise defaults KMP_BLOCKTIME=200 ms, which makes 3 OpenMP worker threads
-        // busy-spin continuously across HTP+MoE decode (~1.6 CPU cores wasted), starving the
-        // MoE pread I/O pool and raising SoC thermals during co-resident workloads.
-        const std::string kmp_bt = mobiinfer::android_prop_get("debug.mobiinfer.kmp_blocktime");
-        const char * kmp_val = !kmp_bt.empty() ? kmp_bt.c_str() : "0";
-        setenv("KMP_BLOCKTIME", kmp_val, 1);
-        if (std::strcmp(kmp_val, "0") == 0) {
-            setenv("OMP_WAIT_POLICY", "PASSIVE", 1);
+        // Default to sleeping workers for co-resident backends. Dense CPU
+        // inference opts into a short spin inside its compute scope. Keep
+        // explicit wait policies intact, including a requested zero.
+        const auto kmp_pol = mobiinfer::android_apply_kmp_blocktime_init_value(
+                mobiinfer::android_prop_get("debug.mobiinfer.kmp_blocktime"));
+        g_kmp_blocktime_default_ms = kmp_pol.blocktime_ms;
+        g_kmp_blocktime_explicit_override = kmp_pol.explicit_override;
+        g_kmp_set_blocktime = reinterpret_cast<kmp_set_blocktime_fn>(
+                dlsym(RTLD_DEFAULT, "kmp_set_blocktime"));
+        g_kmp_get_blocktime = reinterpret_cast<kmp_get_blocktime_fn>(
+                dlsym(RTLD_DEFAULT, "kmp_get_blocktime"));
+        if (g_kmp_set_blocktime) {
+            g_kmp_set_blocktime(kmp_pol.blocktime_ms);
         }
-        using kmp_set_blocktime_fn = void (*)(int);
-        if (auto fn = reinterpret_cast<kmp_set_blocktime_fn>(dlsym(RTLD_DEFAULT, "kmp_set_blocktime"))) {
-            fn(mobiinfer::android_prop_parse_int(kmp_val, 0, /*allow_zero=*/true));
-        }
-        LOGi("OpenMP wait: KMP_BLOCKTIME=%s", kmp_val);
+        LOGi("OpenMP wait: KMP_BLOCKTIME=%s passive=%d override=%d",
+             kmp_pol.blocktime_env.c_str(),
+             kmp_pol.set_passive_wait_policy ? 1 : 0,
+             kmp_pol.explicit_override ? 1 : 0);
         // Default to polling via the dedicated nonblocking DSP queue API.
         // Read before backend registration, which caches this setting once.
         // adb shell setprop debug.mobiinfer.htp_poll 0 disables polling; restart the App.
@@ -2548,6 +2571,7 @@ static int apply_system_prompt(JNIEnv *env, jstring jsystem_prompt, bool keep_st
              __func__, (void *) g_context, (void *) g_chat_templates.get());
         return 3;
     }
+    const auto omp_bt_guard = make_cpu_openmp_blocktime_guard();
     ScopedJniUtfChars system_prompt_utf(env, jsystem_prompt);
     if (!system_prompt_utf) {
         return 1;
@@ -2823,6 +2847,7 @@ Java_com_mobiinfer_demo_LlamaEngine_prefillImage(
                 LOGe("prefillImage: context not initialised!");
                 return 1;
             }
+            const auto omp_bt_guard = make_cpu_openmp_blocktime_guard();
 
             auto *bitmap = mtmd_helper_bitmap_init_from_buf(
                 g_ctx_vision,
@@ -3019,6 +3044,7 @@ try {
         env->ThrowNew(env->FindClass("java/lang/IllegalStateException"), "Model is not ready; reload before sending a prompt");
         return 1;
     }
+    const auto omp_bt_guard = make_cpu_openmp_blocktime_guard();
     const float desired_temp = g_sampling_temperature.load(std::memory_order_acquire);
     if (desired_temp != g_sampler_applied_temp) {
         common_sampler * updated = new_sampler(desired_temp);
@@ -3190,6 +3216,7 @@ static int generic_restore_prefill_image(const std::vector<uint8_t> & image) {
     if (!g_ctx_vision || image.empty()) {
         return 0;
     }
+    const auto omp_bt_guard = make_cpu_openmp_blocktime_guard();
 
     auto * bitmap = mtmd_helper_bitmap_init_from_buf(
         g_ctx_vision, image.data(), image.size());
@@ -3231,6 +3258,7 @@ static int generic_restore_eval_text(const std::string & formatted) {
     if (formatted.empty()) {
         return 0;
     }
+    const auto omp_bt_guard = make_cpu_openmp_blocktime_guard();
     if (g_ctx_vision) {
         mtmd_input_text text;
         text.text          = formatted.c_str();
@@ -3665,6 +3693,7 @@ Java_com_mobiinfer_demo_LlamaEngine_generateNextToken(
                      (void *) g_context, (void *) g_model, (void *) g_sampler);
                 return nullptr;
             }
+            const auto omp_bt_guard = make_cpu_openmp_blocktime_guard();
             if (current_position >= stop_generation_position) {
                 return nullptr;
             }

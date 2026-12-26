@@ -915,6 +915,17 @@ static void test_select_preferred_draft_policy() {
     assert(classify_draft_spec_kind("draft-mtp", "", "custom.gguf") == DraftSpecKind::MTP);
     assert(classify_draft_spec_kind("", "", "custom.gguf") == DraftSpecKind::UNKNOWN);
 
+    using mobiinfer::active_draft_family;
+    assert(active_draft_family(false, true, 6, "draft-dspark", ds_q4).empty());
+    assert(active_draft_family(true, false, 6, "draft-dspark", ds_q4).empty());
+    assert(active_draft_family(true, true, 0, "draft-dspark", ds_q4).empty());
+    assert(active_draft_family(true, true, 6, "", ds_q4).empty());
+    assert(active_draft_family(true, true, 6, "draft-dspark", ds_q4) == "draft-dspark");
+    assert(active_draft_family(true, true, 6, "draft-mtp", "") == "draft-mtp");
+    assert(active_draft_family(true, true, 6, "draft-dspine", dspine_iq2) == "draft-dflashspine");
+    assert(active_draft_family(true, true, 6, "draft-dspine", "DFlashSpine/DSpine2-b8.gguf") == "draft-dspine");
+    assert(active_draft_family(true, true, 6, "draft-dflash", dspine_iq2) == "draft-dflash");
+
     std::printf("[PASS] test_select_preferred_draft_policy (deterministic DSpine > DSpark > DFlash, Q4_0 > Q8_0)\n");
 }
 
@@ -1100,6 +1111,12 @@ static void test_adaptive_speculative_controller() {
         constexpr int64_t kGiB = 1024LL * 1024LL * 1024LL;
         const auto wm16 = resolve_default_chunk_watermarks(15LL * kGiB, /*kv_streaming=*/false);
         assert(wm16.shrink_low_mb == 1200 && wm16.grow_high_mb == 1550 && wm16.shrink_low_mb < wm16.grow_high_mb);
+        assert(prompt_checkpoint_budget_bytes(-1, 950) == SIZE_MAX);
+        assert(prompt_checkpoint_budget_bytes(619, 950) == 0);
+        assert(prompt_checkpoint_budget_bytes(950, 950) == 0);
+        assert(prompt_checkpoint_budget_bytes(951, 950) == 1024 * 1024);
+        assert(prompt_checkpoint_budget_bytes(1051, 1024) == 27 * 1024 * 1024);
+        assert(prompt_checkpoint_budget_bytes(INT64_MAX, 950) == SIZE_MAX);
         const auto q3k16 = resolve_default_chunk_watermarks(15LL * kGiB, false, true);
         assert(q3k16.shrink_low_mb == 1600 && q3k16.grow_high_mb == 1950);
         assert(resolve_default_chunk_watermarks(15LL * kGiB, true, true).grow_high_mb == 2400);

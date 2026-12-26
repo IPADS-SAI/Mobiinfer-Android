@@ -284,6 +284,9 @@ public:
     int32_t       get_attn_rot_v_n() const;
     const float * get_attn_rot_hadamard(int64_t n_rot) const;
     uint32_t      get_kv_alloc_size() const { return get_alloc_size(); }
+    uint32_t      get_seq_stream(llama_seq_id seq_id) const {
+        return (seq_id >= 0 && (size_t) seq_id < seq_to_stream.size()) ? seq_to_stream[seq_id] : 0u;
+    }
     void          get_seq_cells(llama_seq_id seq_id, std::vector<int32_t> & out_cells) const;
 
     // store k_cur and v_cur in the cache based on the provided head location

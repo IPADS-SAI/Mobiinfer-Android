@@ -303,6 +303,34 @@ static ggml_tensor * hc_stream_mean(ggml_context * ctx, ggml_tensor * x) {
     return ggml_scale(ctx, acc, 1.0f / (float) hc);
 }
 
+// GGML_OP_DSV4_HC_PRE / GGML_OP_DSV4_HC_POST are implemented only in ggml-cpu and ggml-hexagon.
+// On non-HTP GPU/accelerator backends (CUDA, Vulkan, Metal, etc.), auto-disable fused HC ops
+// unless explicitly overridden via LLAMA_Q4_HC_FUSED=1, avoiding CPU-fallback graph splits.
+static bool q4_layer_supports_hc_fused(
+        const llama_model        & model,
+        int                        il,
+        const llama_model_config & mcfg,
+        const ggml_tensor        * fallback_tensor = nullptr) {
+    if (!mcfg.q4_hc_fused) {
+        return false;
+    }
+    if (mcfg.q4_hc_fused_explicit) {
+        return true;
+    }
+    ggml_backend_dev_t dev = (il >= 0 && il < (int) model.hparams.n_layer)
+        ? model.dev_layer(il)
+        : model.dev_output();
+    if (dev == nullptr && fallback_tensor != nullptr && fallback_tensor->buffer != nullptr) {
+        if (ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(fallback_tensor->buffer)) {
+            dev = ggml_backend_buft_get_device(buft);
+        }
+    }
+    if (dev == nullptr) {
+        return true;
+    }
+    return mcfg.should_use_q4_hc_fused(ggml_backend_dev_type(dev), ggml_backend_dev_name(dev));
+}
+
 // Hyper-connections keep hc parallel residual streams [n_embd, hc, T] in place of layer norms.
 // Returns the mixed [n_embd, T] stream; `inject` gets the [hc, T] scatter weights.
 ggml_tensor * llama_model_qwen4exp::graph::build_hc_mix(
@@ -321,7 +349,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_mix(
     // grouped RMSNorm: reduce over one stream, then scale all streams with the [hc_dim] gamma
     // the converter folded each gamma to (1 + w)
     ggml_tensor * xn = ggml_rms_norm(ctx0, x, hparams.f_norm_rms_eps);
-    const bool hc_fused     = mcfg.q4_hc_fused;
+    const bool hc_fused     = q4_layer_supports_hc_fused(model, il, mcfg, w_norm);
     const int  hc_norm_mode = mcfg.q4_hc_group_norm;
     if (hc_norm_mode) {
         ggml_format_name(xn, "hc_group_rms-%d%s", il, hc_norm_mode == 1 ? "/q4_nf" : "");
@@ -393,7 +421,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
         int           il) {
     const int64_t hc = hparams.dsv4_hc_mult;
     const int64_t nt = residual->ne[2];
-    const bool hc_fused = mcfg.q4_hc_fused;
+    const ggml_tensor * fallback_w = (il >= 0 && (size_t) il < model.layers.size())
+        ? model.layers[il].hc_ffn_norm
+        : nullptr;
+    const bool hc_fused = q4_layer_supports_hc_fused(model, il, mcfg, fallback_w);
 
     // 2*sigmoid centres the scatter weights on 1, so a zero injection is a plain residual add
     ggml_tensor * w = ggml_sigmoid(ctx0, ggml_scale(ctx0, inject, 1.0f / (float) hc));

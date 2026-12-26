@@ -56,7 +56,7 @@ class VlmMmprojAndTokensTest {
 
         // Populate a pre-upgrade Qwen4 install (GGUF + draft + 40 experts, NO mmproj).
         File(modelsDir, "qwen4-les-hexagon.gguf").writeBytes(byteArrayOf(1, 2, 3))
-        File(modelsDir, "Qwen4-35B-A3B-Dflash2-Q4_0.gguf").writeBytes(byteArrayOf(4, 5, 6))
+        File(modelsDir, "Qwen4-35B-A3B-DFlashSpine-IQ2.gguf").writeBytes(byteArrayOf(4, 5, 6))
         File(expertsDir, "manifest.json").writeText("{}")
         for (i in 0 until qwen4.expertsLayerCount) {
             File(expertsDir, "layer_%03d.bin".format(i)).writeBytes(byteArrayOf(7))

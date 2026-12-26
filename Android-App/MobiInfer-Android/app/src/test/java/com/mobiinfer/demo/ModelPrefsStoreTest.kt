@@ -470,6 +470,25 @@ class ModelPrefsStoreTest {
     }
 
     @Test
+    fun qwen3UsesTheManualBudgetWithoutChangingElasticPreferenceForOtherModels() {
+        val prefs = FakeSharedPreferences()
+        val fixed = ModelInfo.AVAILABLE_MODELS.single { it.id == "qwen3-30b-a3b" }
+        val elastic = ModelInfo.AVAILABLE_MODELS.single { it.id == "qwen4-35b-a3b-iq2-nl-g16" }
+        ModelPrefsStore.setElasticResizeEnabled(prefs, true)
+        ModelPrefsStore.setMemoryBudgetMb(prefs, maxMb = 12600, value = 7800)
+
+        assertFalse(ModelPrefsStore.isElasticResizeEnabled(prefs, model = fixed))
+        assertEquals(7800, ModelPrefsStore.getEffectiveMemoryBudgetMb(prefs, 12600, model = fixed))
+        assertTrue(ModelPrefsStore.isElasticResizeEnabled(prefs))
+        assertTrue(ModelPrefsStore.isElasticResizeEnabled(prefs, model = elastic))
+        assertEquals(12600, ModelPrefsStore.getEffectiveMemoryBudgetMb(prefs, 12600, model = elastic))
+
+        ModelPrefsStore.setElasticResizeEnabled(prefs, false)
+        assertEquals(7800, ModelPrefsStore.getEffectiveMemoryBudgetMb(prefs, 12600, model = elastic))
+        assertEquals(7800, ModelPrefsStore.getEffectiveMemoryBudgetMb(prefs, 12600, model = fixed))
+    }
+
+    @Test
     fun effectiveMemoryBudgetUsesAutoElasticCeilingWhenEnabledAndPreservesManualCap() {
         // Auto-elastic ceiling matches computeMaxMemoryBudgetMb across RAM tiers.
         val gib = 1024L * 1024L * 1024L

@@ -5,9 +5,11 @@
 #include "moe_kvsnap.h"
 #include "moe_pressure_bridge.h"
 #include "android_env_guard.h"
+#include "android_openmp.h"
 #include "android_prop_bridge.h"
 #include "src/llama-thread-affinity.h"
 #include "moe_memory.h"
+#include "moe_qwen3_static.h"
 #include "moe_config.h"
 #include "logging.h"
 #include "server-common.h"
@@ -41,9 +43,12 @@
 #include <unistd.h>
 
 #ifdef __ANDROID__
+#include <dlfcn.h>
 #include <pthread.h>
 #include <sched.h>
 #endif
+
+static std::atomic<int64_t> last_moe_release_ms{0};
 
 static int64_t probe_gguf_resident_dense_bytes(const std::string & model_path, bool has_external_experts) {
     if (model_path.empty()) {
@@ -342,7 +347,8 @@ static_assert(mobiinfer::kSamplingRandomSeed == LLAMA_DEFAULT_SEED,
 
 static std::string probe_experts_bundle(const std::string & experts_dir,
                                         MoeMemoryProbe & probe,
-                                        int & min_quant_group_layers) {
+                                        int & min_quant_group_layers,
+                                        nlohmann::json & qwen3_entries) {
     std::string arch;
     min_quant_group_layers = 0;
     std::error_code ec;
@@ -355,7 +361,7 @@ static std::string probe_experts_bundle(const std::string & experts_dir,
         std::ifstream mf(root / "manifest.json");
         if (mf) {
             try {
-                const auto j = nlohmann::json::parse(mf);
+                auto j = nlohmann::json::parse(mf);
                 if (j.contains("model") && j["model"].is_object()) {
                     const auto & m = j["model"];
                     if (m.contains("arch") && m["arch"].is_string()) {
@@ -384,6 +390,9 @@ static std::string probe_experts_bundle(const std::string & experts_dir,
                         const std::string qtype = item.value("quant_type", std::string());
                         if (layer < 0 || bpe <= 0 || qtype.empty()) continue;
                         group_layers[{fam, bpe, qtype}].insert(layer);
+                    }
+                    if (arch == "qwen3moe" && j.value("backend_layout", "") == "hexagon-tiled-v1") {
+                        qwen3_entries = std::move(j["entries"]);
                     }
                     if (!group_layers.empty()) {
                         int min_cnt = INT32_MAX;
@@ -735,14 +744,16 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
             select_cpu_dense();
         }
 
-        const int parsed_cpu_poll = mobiinfer::android_prop_get_int(
-            "debug.mobiinfer.cpu_poll", 0, /*allow_zero=*/true);
-        const uint32_t cpu_poll = static_cast<uint32_t>(std::clamp(parsed_cpu_poll, 0, 100));
-        p.cpuparams.n_threads = p.cpuparams_batch.n_threads = 4;
-        p.cpuparams.poll = p.cpuparams_batch.poll = cpu_poll;
+        const auto cpu_pol = mobiinfer::android_resolve_dense_cpu_thread_policy(
+            impl->backend_code,
+            mobiinfer::android_prop_get("debug.mobiinfer.cpu_poll"));
+        p.cpuparams.n_threads = p.cpuparams_batch.n_threads = cpu_pol.n_threads;
+        p.cpuparams.poll = p.cpuparams_batch.poll = cpu_pol.poll;
 #ifdef __ANDROID__
-        apply_non_prime_cpumask(p.cpuparams);
-        apply_non_prime_cpumask(p.cpuparams_batch);
+        if (cpu_pol.pin_non_prime) {
+            apply_non_prime_cpumask(p.cpuparams);
+            apply_non_prime_cpumask(p.cpuparams_batch);
+        }
 #endif
         const int eff_max_tokens = impl->image_max_tokens > 0 ? impl->image_max_tokens : 64;
         const int eff_min_tokens = impl->image_min_tokens > 0
@@ -1280,7 +1291,8 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
         }
     }
     int min_quant_group_layers = 0;
-    const std::string expert_arch = probe_experts_bundle(experts, probe, min_quant_group_layers);
+    nlohmann::json qwen3_entries;
+    const std::string expert_arch = probe_experts_bundle(experts, probe, min_quant_group_layers, qwen3_entries);
     const bool is_minicpm5 = (model_filename == "minicpm5-les-hexagon.gguf") ||
                              (expert_arch == "minicpm5_moe");
     const int requested_ctx = cfg_ctx_size > 0 ? cfg_ctx_size : (context_size > 0 ? context_size : kDefaultContextSize);
@@ -1365,7 +1377,31 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     }
     // Resolve the physical budget before choosing KV, draft, batch and slot
     // geometry. A paged session can instead grow into its virtual ceiling.
-    if (dynamic_window && !chunk_paging_on) {
+    const bool static_qwen3 = expert_arch == "qwen3moe" && !low_vmem;
+    if (static_qwen3) {
+        const auto pack = reg ? reinterpret_cast<mobiinfer::pack_expert_fn>(
+            ggml_backend_reg_get_proc_address(reg, "ggml_backend_pack_moe_expert")) : nullptr;
+        probe.layout = mobiinfer::qwen3_static_layout(probe, qwen3_entries, htp0, htp1, pack);
+        const int64_t released_ms = last_moe_release_ms.load(std::memory_order_relaxed);
+        int64_t available_mib = mobiinfer::read_proc_mem_available_mb();
+        int startup_mb = mobiinfer::qwen3_static_budget_mb(memory_budget_mb, available_mib, phys_bytes);
+        int polls = 0;
+        while (released_ms > 0 && available_mib >= 0) {
+            const int wait_ms = mobiinfer::qwen3_release_poll_ms(
+                    ggml_time_ms() - released_ms, memory_budget_mb, startup_mb);
+            if (wait_ms == 0) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(wait_ms));
+            available_mib = mobiinfer::read_proc_mem_available_mb();
+            startup_mb = mobiinfer::qwen3_static_budget_mb(memory_budget_mb, available_mib, phys_bytes);
+            ++polls;
+        }
+        LOGi("MoE runtime: static Qwen3 requested=%dMB available=%lldMiB budget=%dMB groups=%zu polls=%d",
+             memory_budget_mb, (long long) available_mib, startup_mb, probe.layout.groups.size(), polls);
+        if (startup_mb < kLowRamSlimmingMinMb) {
+            throw std::runtime_error("Out of memory: too little free RAM for the static Qwen3 expert window");
+        }
+        memory_budget_mb = startup_mb;
+    } else if (dynamic_window && !chunk_paging_on) {
         const int64_t available_mib = mobiinfer::read_proc_mem_available_mb();
         const int startup_mb = moe_nonpaged_startup_budget_mb(memory_budget_mb, available_mib, phys_bytes);
         LOGi("MoE runtime: nonpaged elastic startup requested=%dMB available=%lldMiB ram_gb=%.1f budget=%dMB",
@@ -2188,6 +2224,10 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
              cfg_prefill_banks, expert_arch.empty() ? "qwen4" : expert_arch.c_str(),
              impl->cache_slots + prefetch, min_quant_group_layers);
     }
+    if (static_qwen3 && !mobiinfer::qwen3_static_fits(
+            probe, plan, impl->cache_slots + prefetch, benchmark_bank, cfg_prefill_banks)) {
+        throw std::runtime_error("Out of memory: static Qwen3 weights, KV and expert window exceed budget");
+    }
     impl->custom_prefill_banks_override = config_had_prefill_banks;
     impl->prefill_banks = cfg_prefill_banks;
     env.set_int("LLAMA_MOE_PREFILL_BANKS", cfg_prefill_banks);
@@ -2244,7 +2284,9 @@ MoeRuntime::~MoeRuntime() {
     if (impl->server) {
         impl->server->set_moe_pressure_owner_cb(nullptr);
     }
+    const bool released_moe = impl->is_moe && impl->server != nullptr;
     impl->reset_server_safely();
+    if (released_moe) last_moe_release_ms.store(ggml_time_ms(), std::memory_order_relaxed);
     impl->env_guard.restore();
 }
 
@@ -2420,6 +2462,16 @@ bool MoeRuntime::start() {
         ++attempts;
         const auto attempt_tp = steady_clock::now();
         impl->server = std::make_unique<server_context>();
+        if (!impl->params.moe_experts.empty() && impl->params.n_ctx_checkpoints > 0) {
+            const auto & probe = impl->memory_probe;
+            const auto wm = mobiinfer::resolve_default_chunk_watermarks(probe.phys_ram_bytes, probe.kv_streaming);
+            const int32_t reserve = impl->chunk_paging_active
+                ? mobiinfer::android_env_get_int_bounded("LLAMA_MOE_CHUNK_SHRINK_LOW_MB", wm.shrink_low_mb, 1, 65536)
+                : wm.shrink_low_mb;
+            impl->server->set_checkpoint_budget_cb([reserve]() {
+                return mobiinfer::prompt_checkpoint_budget_bytes(mobiinfer::read_proc_mem_available_mb(), reserve);
+            });
+        }
         impl->server->set_kv_diag_log_cb([](const char * line) {
             if (line && line[0] != '\0') {
                 LOGi("%s", line);
@@ -2605,6 +2657,12 @@ bool MoeRuntime::start() {
                  impl->vision_path.c_str());
         }
     }
+    // Capture this once on the server owner thread, after all load retries.
+    const auto & speculation = impl->params.speculative;
+    impl->active_draft_family = mobiinfer::active_draft_family(
+        impl->dspark, impl->server->get_draft_context() != nullptr, speculation.draft.n_max,
+        speculation.types.empty() ? "" : common_speculative_type_to_str(speculation.types.front()),
+        speculation.draft.mparams.path);
     llama_context * loaded_ctx = impl->server->get_llama_context();
     auto & pressure = mobiinfer::pressure_controller();
     pressure.apply_kv_offload_dir(loaded_ctx);
@@ -2650,14 +2708,26 @@ bool MoeRuntime::start() {
         summary.cache_slots   = impl->cache_slots;
         summary.prefetch      = impl->prefetch;
         summary.ubatch        = impl->params.n_ubatch;
-        summary.draft_n_max   = impl->dspark ? impl->params.speculative.draft.n_max : 0;
+        summary.draft_n_max   = impl->active_draft_family.empty() ? 0 : speculation.draft.n_max;
         summary.guarded_envs  = impl->env_guard.size();
         LOGi("%s", mobiinfer::format_android_effective_config(summary).c_str());
     }
     impl->worker = std::thread([this] {
 #ifdef __ANDROID__
         pthread_setname_np(pthread_self(), "mobiinfer-infer");
-        if (pin_non_prime_enabled()) {
+        // Resolve on the worker after any Vulkan/HTP fallback. The embedded
+        // server has no attached ggml threadpool, so cpuparams.poll alone
+        // cannot set libomp's per-thread wait policy.
+        const auto cpu_policy = mobiinfer::android_resolve_dense_cpu_thread_policy(
+            impl->backend_code, mobiinfer::android_prop_get("debug.mobiinfer.cpu_poll"));
+        const int blocktime_ms = mobiinfer::android_worker_blocktime_ms(
+            cpu_policy, !mobiinfer::android_prop_get("debug.mobiinfer.kmp_blocktime").empty(),
+            mobiinfer::android_env_get("OMP_WAIT_POLICY"));
+        const mobiinfer::ScopedOpenmpBlocktime worker_blocktime(
+            blocktime_ms > 0, blocktime_ms, 0,
+            reinterpret_cast<mobiinfer::ScopedOpenmpBlocktime::SetFn>(dlsym(RTLD_DEFAULT, "kmp_set_blocktime")),
+            reinterpret_cast<mobiinfer::ScopedOpenmpBlocktime::GetFn>(dlsym(RTLD_DEFAULT, "kmp_get_blocktime")));
+        if (cpu_policy.pin_non_prime && pin_non_prime_enabled()) {
             const auto & topo = get_non_prime_topology();
             if (topo.non_prime_count >= 4) {
                 cpu_set_t allowed;
@@ -3359,6 +3429,7 @@ MoeWindowStats MoeRuntime::moeWindowStats() const {
     } else {
         stats = mobiinfer::populate_moe_window_stats(nullptr, {});
     }
+    stats.active_draft_family = impl->active_draft_family;
     if (stats.context_size <= 0 && impl->params.n_ctx > 0) {
         stats.context_size = impl->params.n_ctx;
     }

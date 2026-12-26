@@ -490,6 +490,13 @@ object ConversationStore {
     @Synchronized
     fun delete(context: Context, id: String) {
         if (!isValidConversationId(id)) return
+        if (deleteAll(context, setOf(id)).isNotEmpty()) throw IOException("Cannot delete conversation")
+    }
+
+    /** Removes the selected conversations and returns the IDs that could not be deleted. */
+    @Synchronized
+    fun deleteAll(context: Context, ids: Set<String>): Set<String> {
+        if (ids.isEmpty()) return emptySet()
         val index = editableIndex(context)
         // Remove the directory FIRST. The index is only a cache and saveIndex()
         // adopts any directory it does not know about, so saving before the
@@ -497,13 +504,16 @@ object ConversationStore {
         // was immediately re-adopted and the conversation the user just deleted
         // reappeared in the drawer.
         val base = writableRoot(context)
-        if (!deleteDirectory(base, id)) throw IOException("Cannot delete conversation")
-        index.conversations.removeAll { it.id == id }
-        if (index.currentId == id) index.currentId = index.conversations.firstOrNull()?.id
+        val failed = ids.filterTo(mutableSetOf()) { !deleteDirectory(base, it) }
+        index.conversations.removeAll { it.id in ids && it.id !in failed }
+        if (index.currentId in ids && index.currentId !in failed) {
+            index.currentId = index.conversations.firstOrNull()?.id
+        }
         // The directory is already gone. A failed index write must not revive
         // the old entry. Reparse against disk on the next read in that case.
         cachedIndex = null
         saveIndex(context, index)
+        return failed
     }
 
     fun load(context: Context, id: String): MutableList<ChatMessage> =
@@ -594,6 +604,47 @@ object ConversationStore {
         }
     }
 
+    /**
+     * Adds a completed draw from a detached Activity to the latest saved messages.
+     * The original conversation must still exist, and the selected chat stays as it was.
+     */
+    @Synchronized
+    internal fun appendDetachedImageResult(
+        context: Context,
+        id: String,
+        result: ChatMessage.ImageResult,
+    ) {
+        val pngPath = result.pngPath ?: return
+        val base = root(context) ?: return
+        val file = storedMessages(base, id) ?: return
+        val messages = JSONArray(file.readText())
+        val ids = HashSet<Long>(messages.length())
+        for (i in 0 until messages.length()) {
+            val message = messages.getJSONObject(i)
+            if (message.optString("type") == "image" && message.optString("pngPath") == pngPath) return
+            ids.add(message.getLong("id"))
+        }
+
+        // The unsaved placeholder ID may have been handed out again after recreation.
+        messages.put(imageResultJson(result.copy(id = availableMessageId(result.id, ids))))
+        replaceFile(base, file, messages.toString())
+    }
+
+    internal fun availableMessageId(preferred: Long, used: Set<Long>): Long {
+        if (preferred !in used) return preferred
+        val highest = used.max()
+        return if (highest < Long.MAX_VALUE) highest + 1 else (1L..Long.MAX_VALUE).first { it !in used }
+    }
+
+    private fun imageResultJson(result: ChatMessage.ImageResult): JSONObject = JSONObject().apply {
+        put("type", "image")
+        put("id", result.id)
+        put("prompt", result.prompt)
+        put("pngPath", result.pngPath)
+        result.paramsText?.let { put("params", it) }
+        result.elapsedMs?.let { put("elapsedMs", it) }
+    }
+
     /** Persists the conversation (UI-only cards are skipped) and rolls the title forward. */
     @Synchronized
     fun save(context: Context, id: String, messages: List<ChatMessage>) {
@@ -644,16 +695,7 @@ object ConversationStore {
                     // Only persist finished results; an in-flight generation has
                     // no file yet and would come back as a blank frame.
                     if (!m.isGenerating && m.pngPath != null) {
-                        arr.put(
-                            JSONObject().apply {
-                                put("type", "image")
-                                put("id", m.id)
-                                put("prompt", m.prompt)
-                                put("pngPath", m.pngPath)
-                                m.paramsText?.let { put("params", it) }
-                                m.elapsedMs?.let { put("elapsedMs", it) }
-                            }
-                        )
+                        arr.put(imageResultJson(m))
                     }
                 }
                 else -> Unit

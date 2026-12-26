@@ -22,6 +22,7 @@
 #include "../src/llama-context.h"
 #include "../src/llama-ext.h"
 #include "../src/llama-model.h"
+#include "speculative.h"
 #include "speculative-adaptive.h"
 
 #include <algorithm>
@@ -141,13 +142,14 @@ static void write_mini_target_gguf(
         int32_t H,
         uint32_t seed,
         ggml_type tok_embd_qtype = GGML_TYPE_F32,
-        ggml_type output_qtype = GGML_TYPE_COUNT) {
+        ggml_type output_qtype = GGML_TYPE_COUNT,
+        int32_t n_layer = 1) {
     gguf_builder b;
     gguf_set_val_str(b.ctx, "general.architecture", "llama");
     gguf_set_val_str(b.ctx, "general.name", "mini-target");
     gguf_set_val_u32(b.ctx, "llama.context_length", 64);
     gguf_set_val_u32(b.ctx, "llama.embedding_length", H);
-    gguf_set_val_u32(b.ctx, "llama.block_count", 1);
+    gguf_set_val_u32(b.ctx, "llama.block_count", (uint32_t) n_layer);
     gguf_set_val_u32(b.ctx, "llama.feed_forward_length", 256);
     gguf_set_val_u32(b.ctx, "llama.attention.head_count", 8);
     gguf_set_val_u32(b.ctx, "llama.attention.head_count_kv", 2);
@@ -166,15 +168,18 @@ static void write_mini_target_gguf(
         b.add_quant_2d("output.weight", H, n_vocab, output_qtype, out_w);
     }
     b.add_f32("output_norm.weight", { H }, std::vector<float>(H, 1.0f));
-    b.add_f32("blk.0.attn_norm.weight", { H }, std::vector<float>(H, 1.0f));
-    b.add_f32("blk.0.ffn_norm.weight", { H }, std::vector<float>(H, 1.0f));
-    b.add_f32("blk.0.attn_q.weight", { H, H }, std::vector<float>((size_t) H * H, 0.0f));
-    b.add_f32("blk.0.attn_k.weight", { H, H / 4 }, std::vector<float>((size_t) H * (H / 4), 0.0f));
-    b.add_f32("blk.0.attn_v.weight", { H, H / 4 }, std::vector<float>((size_t) H * (H / 4), 0.0f));
-    b.add_f32("blk.0.attn_output.weight", { H, H }, std::vector<float>((size_t) H * H, 0.0f));
-    b.add_f32("blk.0.ffn_gate.weight", { H, 256 }, std::vector<float>((size_t) H * 256, 0.0f));
-    b.add_f32("blk.0.ffn_up.weight", { H, 256 }, std::vector<float>((size_t) H * 256, 0.0f));
-    b.add_f32("blk.0.ffn_down.weight", { 256, H }, std::vector<float>((size_t) 256 * H, 0.0f));
+    for (int32_t il = 0; il < n_layer; ++il) {
+        const std::string p = "blk." + std::to_string(il) + ".";
+        b.add_f32((p + "attn_norm.weight").c_str(),   { H }, std::vector<float>(H, 1.0f));
+        b.add_f32((p + "ffn_norm.weight").c_str(),    { H }, std::vector<float>(H, 1.0f));
+        b.add_f32((p + "attn_q.weight").c_str(),      { H, H }, std::vector<float>((size_t) H * H, 0.0f));
+        b.add_f32((p + "attn_k.weight").c_str(),      { H, H / 4 }, std::vector<float>((size_t) H * (H / 4), 0.0f));
+        b.add_f32((p + "attn_v.weight").c_str(),      { H, H / 4 }, std::vector<float>((size_t) H * (H / 4), 0.0f));
+        b.add_f32((p + "attn_output.weight").c_str(), { H, H }, std::vector<float>((size_t) H * H, 0.0f));
+        b.add_f32((p + "ffn_gate.weight").c_str(),    { H, 256 }, std::vector<float>((size_t) H * 256, 0.0f));
+        b.add_f32((p + "ffn_up.weight").c_str(),      { H, 256 }, std::vector<float>((size_t) H * 256, 0.0f));
+        b.add_f32((p + "ffn_down.weight").c_str(),    { 256, H }, std::vector<float>((size_t) 256 * H, 0.0f));
+    }
     b.write(path);
 }
 
@@ -206,7 +211,8 @@ static void write_clsm_dflash_gguf(
         bool use_dotted_topk_key = false,
         bool omit_topk_key = false,
         const std::vector<float> * decay_logits = nullptr,
-        const minitail_test_cfg * mt_cfg = nullptr) {
+        const minitail_test_cfg * mt_cfg = nullptr,
+        const int32_t * custom_tgt_lids = nullptr) {
     constexpr int32_t H = 2048;
     constexpr int32_t n_ff = 256; // small FFN for fast host test
     constexpr int32_t n_head = 16;
@@ -252,7 +258,8 @@ static void write_clsm_dflash_gguf(
     gguf_set_val_u32(b.ctx, "dspine.k_sel", 2048);
     gguf_set_val_u32(b.ctx, "dspine.w_loc", 512);
 
-    const int32_t tgt_lids[5] = { 20, 24, 28, 32, 36 };
+    const int32_t default_tgt_lids[5] = { 20, 24, 28, 32, 36 };
+    const int32_t * tgt_lids = custom_tgt_lids ? custom_tgt_lids : default_tgt_lids;
     gguf_set_arr_data(b.ctx, "dspine.target_layers", GGUF_TYPE_INT32, tgt_lids, 5);
     gguf_set_arr_data(b.ctx, "dspine.qsa_target_layers", GGUF_TYPE_INT32, qsa_layers.data(), n_layer);
     gguf_set_arr_data(b.ctx, "dspine.gdn_target_layers", GGUF_TYPE_INT32, gdn_layers.data(), n_layer);
@@ -694,6 +701,26 @@ static void run_case(
                 label, (double) max_cond_diff, (double) max_score_diff, (double) max_score_rel);
     }
 
+    // 2b. Causal active-slot shrinking parity: all 3 buckets {1->1, 2->2, 4->6} must match B=7 bit-for-bit.
+    if (sel_qtype == GGML_TYPE_IQ4_NL && use_prefix_recurrent && env_sel_topk_ovr <= 0) {
+        const struct { int32_t req; int32_t bucket; } cases[] = {
+            { 1, 1 }, { 2, 2 }, { 4, 6 },
+        };
+        for (const auto & tc : cases) {
+            std::vector<llama_token> sh_toks((size_t) tc.req, -1);
+            CHECK(llama_dspine_draft_step(ctx_dft, &inp, sh_toks.data(), tc.req) == tc.req);
+            CHECK(ctx_dft->dspine_step().n_prop_active == tc.bucket);
+            CHECK((int32_t) ctx_dft->dspine_step().sel_cand.size() == eff_topk * tc.bucket);
+            size_t sh_n_probs = 0;
+            const float * sh_probs = llama_dspine_get_last_probs(ctx_dft, &sh_n_probs);
+            CHECK(sh_probs != nullptr && (int32_t) sh_n_probs == tc.req);
+            for (int32_t pos = 0; pos < tc.req; ++pos) {
+                CHECK(sh_toks[pos] == s_toks[pos]);
+                CHECK(std::fabs(sh_probs[pos] - ref_probs[pos]) < 1e-4f);
+            }
+        }
+    }
+
     // Verify early selector walk truncation (max_out = 4) matches prefix of full 7-slot walk
     if (n_layer <= 3) {
         std::vector<llama_token> s_toks4(4, -1);
@@ -730,6 +757,519 @@ static void run_case(
     llama_model_free(model_tgt);
     std::remove(tgt_path.c_str());
     std::remove(dft_path.c_str());
+}
+
+static void test_speculative_dspine_init_and_lifecycle() {
+    constexpr int32_t H       = 2048;
+    constexpr int32_t n_vocab = 256;
+    constexpr int32_t n_sl    = 64;
+    std::vector<int32_t> sl_ids(n_sl);
+    for (int32_t i = 0; i < n_sl; ++i) {
+        sl_ids[i] = i * 3 + 1;
+    }
+
+    const std::string tgt_path = make_tmp_path("spec_init_tgt");
+    const std::string dft_path = make_tmp_path("spec_init_dft");
+    // 2-layer synthetic target + 2-layer DSpine2 GGUF with in-range layer ids
+    write_mini_target_gguf(tgt_path, n_vocab, H, 901, GGML_TYPE_F32, GGML_TYPE_F32, /*n_layer=*/ 2);
+    const int32_t custom_tgt_lids[5] = { 0, 0, 0, 1, 1 };
+    write_clsm_dflash_gguf(dft_path, /*n_layer=*/ 2, { 0, 1 }, { 0, 1 }, { 0, 0 },
+            n_vocab, n_sl, sl_ids, /*sel_rank=*/ 64, /*sel_topk=*/ 16, GGML_TYPE_F32,
+            918, /*use_dotted_topk_key=*/ true, /*omit_topk_key=*/ false,
+            nullptr, nullptr, custom_tgt_lids);
+
+    llama_model_params mp = llama_model_default_params();
+    mp.n_gpu_layers = 0;
+    llama_model * model_tgt = llama_model_load_from_file(tgt_path.c_str(), mp);
+    llama_model * model_dft = llama_model_load_from_file(dft_path.c_str(), mp);
+    CHECK(model_tgt != nullptr && model_dft != nullptr);
+    CHECK(llama_model_is_dspine(model_dft));
+
+    llama_context_params ct_p = llama_context_default_params();
+    ct_p.n_ctx = 64; ct_p.n_batch = 16; ct_p.n_ubatch = 16; ct_p.n_seq_max = 2;
+    ct_p.n_threads = 2; ct_p.n_threads_batch = 2;
+    llama_context * ctx_tgt = llama_init_from_model(model_tgt, ct_p);
+
+    llama_context_params cd_p = llama_context_default_params();
+    cd_p.n_ctx = 64; cd_p.n_batch = 16; cd_p.n_ubatch = 16; cd_p.n_seq_max = 2;
+    cd_p.n_threads = 2; cd_p.n_threads_batch = 2;
+    cd_p.ctx_other = ctx_tgt;
+    llama_context * ctx_dft = llama_init_from_model(model_dft, cd_p);
+    CHECK(ctx_tgt != nullptr && ctx_dft != nullptr);
+
+    // P2-1: LLAMA_DSPINE_QSA_TOPK_TAP parsed via common_runtime_config::parse_bool_env (supports "false"/"off"/"0")
+    setenv("LLAMA_DSPINE_QSA_TOPK_TAP", "false", 1);
+
+    // P0-2: Auto-enabling draft-dspine clears ALL mutually exclusive draft impl flags
+    //       (preventing dual-impl construction crash when Android App or CLI passes DSpine GGUF).
+    const std::vector<std::vector<common_speculative_type>> mismatched_sets = {
+        { COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH },
+        { COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK },
+        { COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH,
+          COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3, COMMON_SPECULATIVE_TYPE_DRAFT_MTP },
+        { COMMON_SPECULATIVE_TYPE_DRAFT_DSPINE, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH },
+    };
+    for (const auto & types : mismatched_sets) {
+        common_params_speculative sp{};
+        sp.types               = types;
+        sp.draft.ctx_tgt       = ctx_tgt;
+        sp.draft.ctx_dft       = ctx_dft;
+        sp.draft.mparams.path  = dft_path;
+        sp.draft.n_max         = 3;
+        sp.draft.n_max_explicit = false;
+        common_speculative * spec = common_speculative_init(sp, /*n_seq=*/ 1);
+        CHECK(spec != nullptr);
+        CHECK(common_speculative_can_defer_process(spec));
+        common_speculative_free(spec);
+    }
+
+    // P0-6: Pure n_max resolution invariants + real init/process lifecycle
+    CHECK(common_speculative_dspine_resolve_n_max(/*params=*/ 3, /*explicit=*/ false, /*proposals=*/ 7, /*rs=*/ 0) == 6);
+    CHECK(common_speculative_dspine_resolve_n_max(/*params=*/ 3, /*explicit=*/ false, /*proposals=*/ 4, /*rs=*/ 0) == 4);
+    CHECK(common_speculative_dspine_resolve_n_max(/*params=*/ 3, /*explicit=*/ true,  /*proposals=*/ 7, /*rs=*/ 0) == 3);
+    CHECK(common_speculative_dspine_resolve_n_max(/*params=*/ 0, /*explicit=*/ true,  /*proposals=*/ 7, /*rs=*/ 0) == 6);
+    CHECK(common_speculative_dspine_resolve_n_max(/*params=*/ 9, /*explicit=*/ true,  /*proposals=*/ 7, /*rs=*/ 0) == 7);
+    CHECK(common_speculative_dspine_resolve_n_max(/*params=*/ 6, /*explicit=*/ true,  /*proposals=*/ 7, /*rs=*/ 4) == 4);
+
+    // P0-5: Pure non-monotonic sequence reset invariants
+    CHECK( common_speculative_dspine_should_reset_seq(/*first=*/ 0, /*last=*/ -1));
+    CHECK( common_speculative_dspine_should_reset_seq(/*first=*/ 0, /*last=*/ 5));
+    CHECK(!common_speculative_dspine_should_reset_seq(/*first=*/ 6, /*last=*/ 5));  // contiguous next token
+    CHECK( common_speculative_dspine_should_reset_seq(/*first=*/ 10, /*last=*/ 5)); // forward .kvsnap jump
+    CHECK( common_speculative_dspine_should_reset_seq(/*first=*/ 2, /*last=*/ 5));  // backward prefix switch
+    CHECK( common_speculative_dspine_should_reset_seq(/*first=*/ 5, /*last=*/ 5));  // duplicate pos rollback
+    CHECK(!common_speculative_dspine_should_reset_seq(/*first=*/ 10, /*last=*/ -1)); // first batch after reset
+
+    // Real common_speculative_init + begin + process_rows lifecycle (P0-5, P0-6, P1-6)
+    {
+        llama_batch pb = llama_batch_init(8, 0, 2);
+        for (int i = 0; i < 3; ++i) {
+            pb.token[i]     = (llama_token) (10 + i);
+            pb.pos[i]       = i;
+            pb.n_seq_id[i]  = 1;
+            pb.seq_id[i][0] = 0;
+            pb.logits[i]    = (i == 2) ? 1 : 0;
+        }
+        pb.n_tokens = 3;
+
+        common_params_speculative sp_auto{};
+        sp_auto.types                = { COMMON_SPECULATIVE_TYPE_DRAFT_DSPINE };
+        sp_auto.draft.ctx_tgt        = ctx_tgt;
+        sp_auto.draft.ctx_dft        = ctx_dft;
+        sp_auto.draft.mparams.path   = dft_path;
+        sp_auto.draft.n_max          = 3;
+        sp_auto.draft.n_max_explicit = false;
+        common_speculative * spec_auto = common_speculative_init(sp_auto, /*n_seq=*/ 1);
+        CHECK(spec_auto != nullptr);
+
+        CHECK(llama_decode(ctx_tgt, pb) == 0);
+        CHECK(common_speculative_process(spec_auto, pb));
+        llama_tokens prompt_toks = { 10, 11, 12 };
+        common_speculative_begin(spec_auto, 0, prompt_toks);
+
+        // P0-5: Explicit empty prompt begin(seq, {}) + non-monotonic pos jumps (.kvsnap restore & prefix switch)
+        common_speculative_begin(spec_auto, 0, {});
+        // Populate target KV up to pos 9 without feeding spec (simulates .kvsnap checkpoint restore)
+        llama_batch fill_b = llama_batch_init(8, 0, 2);
+        for (int i = 0; i < 7; ++i) {
+            fill_b.token[i]     = (llama_token) (13 + i);
+            fill_b.pos[i]       = 3 + i;
+            fill_b.n_seq_id[i]  = 1;
+            fill_b.seq_id[i][0] = 0;
+            fill_b.logits[i]    = 0;
+        }
+        fill_b.n_tokens = 7;
+        CHECK(llama_decode(ctx_tgt, fill_b) == 0);
+        llama_batch_free(fill_b);
+
+        llama_batch jb = llama_batch_init(4, 0, 2);
+        jb.token[0]     = 25;
+        jb.pos[0]       = 10; // non-monotonic forward jump for spec_auto (last_pos=-1 after begin({}, then 10)
+        jb.n_seq_id[0]  = 1;
+        jb.seq_id[0][0] = 0;
+        jb.logits[0]    = 1;
+        jb.n_tokens     = 1;
+        CHECK(llama_decode(ctx_tgt, jb) == 0);
+        CHECK(common_speculative_process(spec_auto, jb));
+        // Backward jump (multi-turn prefix switch: pos 10 -> pos 1)
+        llama_memory_seq_rm(llama_get_memory(ctx_tgt), 0, 1, -1);
+        jb.token[0] = 26;
+        jb.pos[0]   = 1;
+        CHECK(llama_decode(ctx_tgt, jb) == 0);
+        CHECK(common_speculative_process(spec_auto, jb));
+        llama_batch_free(jb);
+        common_speculative_free(spec_auto);
+
+        // P1-6: Multi-seq (n_seq=2) init + per-seq process/begin lifecycle
+        common_params_speculative sp_par{};
+        sp_par.types                = { COMMON_SPECULATIVE_TYPE_DRAFT_DSPINE };
+        sp_par.draft.ctx_tgt        = ctx_tgt;
+        sp_par.draft.ctx_dft        = ctx_dft;
+        sp_par.draft.mparams.path   = dft_path;
+        sp_par.draft.n_max          = 4;
+        sp_par.draft.n_max_explicit = true;
+        common_speculative * spec_par = common_speculative_init(sp_par, /*n_seq=*/ 2);
+        CHECK(spec_par != nullptr);
+        llama_memory_seq_rm(llama_get_memory(ctx_tgt), -1, -1, -1);
+        for (int32_t s = 0; s < 2; ++s) {
+            for (int i = 0; i < 3; ++i) {
+                pb.seq_id[i][0] = s;
+            }
+            CHECK(llama_decode(ctx_tgt, pb) == 0);
+            CHECK(common_speculative_process(spec_par, pb));
+            common_speculative_begin(spec_par, s, prompt_toks);
+        }
+        common_speculative_free(spec_par);
+        llama_batch_free(pb);
+    }
+
+    // Verify non-mmap DSpine2 load (AUTO fallback when accelerator lacks mmap_support)
+    // keeps Markov selector and shortlist tables in resident plain CPU heap buffers
+    // (0 MiB ION/DMA-BUF and immune to MADV_RANDOM file-cache reclaim).
+    {
+        llama_model_params mp_nommap = llama_model_default_params();
+        mp_nommap.n_gpu_layers = 0;
+        mp_nommap.use_mmap     = false;
+        mp_nommap.load_mode    = LLAMA_LOAD_MODE_NONE;
+        llama_model * model_dft_nommap = llama_model_load_from_file(dft_path.c_str(), mp_nommap);
+        CHECK(model_dft_nommap != nullptr);
+        const ggml_tensor * host_tables[] = {
+            model_dft_nommap->dflash_selector_prev,
+            model_dft_nommap->dflash_selector_next,
+            model_dft_nommap->dspine.shortlist_ids,
+        };
+        for (const ggml_tensor * t : host_tables) {
+            CHECK(t != nullptr && t->buffer != nullptr && t->data != nullptr);
+            CHECK(ggml_backend_buffer_is_host(t->buffer));
+            CHECK(ggml_backend_buffer_get_type(t->buffer) == ggml_backend_cpu_buffer_type());
+            CHECK(std::strcmp(ggml_backend_buffer_name(t->buffer), "CPU_Mapped") != 0);
+        }
+        llama_model_free(model_dft_nommap);
+    }
+
+    unsetenv("LLAMA_DSPINE_QSA_TOPK_TAP");
+
+    llama_free(ctx_dft);
+    llama_free(ctx_tgt);
+    llama_model_free(model_dft);
+    llama_model_free(model_tgt);
+    std::remove(tgt_path.c_str());
+    std::remove(dft_path.c_str());
+    std::printf("PASS test_speculative_dspine_init_and_lifecycle\n");
+    std::fflush(stdout);
+}
+
+static void test_pure_qsa_null_buffer_set_input() {
+    constexpr int32_t H       = 2048;
+    constexpr int32_t n_vocab = 256;
+    constexpr int32_t n_sl    = 64;
+    constexpr int32_t K_pre   = 4;
+    std::vector<int32_t> sl_ids(n_sl);
+    for (int32_t i = 0; i < n_sl; ++i) {
+        sl_ids[i] = i * 3 + 1;
+    }
+
+    const std::string tgt_path = make_tmp_path("pure_qsa_nullbuf_tgt");
+    const std::string dft_path = make_tmp_path("pure_qsa_nullbuf_dft");
+    write_mini_target_gguf(tgt_path, n_vocab, H, 931, GGML_TYPE_F32, GGML_TYPE_F32, /*n_layer=*/ 2);
+    const int32_t custom_tgt_lids[5] = { 0, 0, 0, 1, 1 };
+    // Pure-QSA DSpine2 model: all gdn_modes == 0 -> t_gdn_bnd and t_gdn_s_ext[0..1] are created as
+    // graph inputs but never referenced by any graph node, so gallocr leaves ->buffer == nullptr.
+    write_clsm_dflash_gguf(dft_path, /*n_layer=*/ 2, { 0, 1 }, { -1, -1 }, { 0, 0 },
+            n_vocab, n_sl, sl_ids, /*sel_rank=*/ 64, /*sel_topk=*/ 16, GGML_TYPE_F32,
+            932, /*use_dotted_topk_key=*/ true, /*omit_topk_key=*/ false,
+            nullptr, nullptr, custom_tgt_lids);
+
+    llama_model_params mp = llama_model_default_params();
+    mp.n_gpu_layers = 0;
+    llama_model * model_tgt = llama_model_load_from_file(tgt_path.c_str(), mp);
+    llama_model * model_dft = llama_model_load_from_file(dft_path.c_str(), mp);
+    CHECK(model_tgt != nullptr && model_dft != nullptr);
+
+    std::mt19937 gen(933);
+    auto rvec = [&](int64_t n, float stdv = 0.15f) {
+        std::normal_distribution<float> d(0.0f, stdv);
+        std::vector<float> v((size_t) n);
+        for (float & x : v) x = d(gen);
+        return v;
+    };
+    auto h_prev   = rvec(H);
+    auto aux_prev = rvec(5 * H);
+    auto bnd34    = rvec(3 * H);
+    auto bnd38    = rvec(3 * H);
+    auto gdn34    = rvec(32LL * 128 * 128, 0.05f);
+    auto gdn38    = rvec(32LL * 128 * 128, 0.05f);
+    std::vector<std::vector<float>> qk(2), qv(2);
+    for (int i = 0; i < 2; ++i) {
+        qk[i] = rvec((int64_t) K_pre * 2 * 256, 0.15f);
+        qv[i] = rvec((int64_t) K_pre * 2 * 256, 0.15f);
+    }
+
+    // Exercise both qsa_fa_mode == 1 (creates both t_qsa_mask and t_qsa_mask_f16; pure-QSA only
+    // attaches t_qsa_mask_f16 so t_qsa_mask->buffer == nullptr!) and qsa_fa_mode == 0 (F32 mask).
+    for (int fa_mode : { 1, 0 }) {
+        setenv("LLAMA_DSPINE_QSA_FA", fa_mode == 1 ? "1" : "0", 1);
+
+        llama_context_params ct_p = llama_context_default_params();
+        ct_p.n_ctx = 64; ct_p.n_batch = 16; ct_p.n_ubatch = 16; ct_p.n_threads = 2; ct_p.n_threads_batch = 2;
+        llama_context * ctx_tgt = llama_init_from_model(model_tgt, ct_p);
+
+        llama_context_params cd_p = llama_context_default_params();
+        cd_p.n_ctx = 64; cd_p.n_batch = 16; cd_p.n_ubatch = 16; cd_p.n_threads = 2; cd_p.n_threads_batch = 2;
+        cd_p.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        cd_p.ctx_other = ctx_tgt;
+        llama_context * ctx_dft = llama_init_from_model(model_dft, cd_p);
+        CHECK(ctx_tgt != nullptr && ctx_dft != nullptr);
+
+        llama_dspine_step_input inp = {};
+        inp.anc_tok = 17;
+        inp.anc_pos = 16;
+        inp.seq_id  = 0;
+        inp.valid_prev = true;
+        inp.h_prev = h_prev.data();
+        inp.aux_prev = aux_prev.data();
+        inp.gdn_bnd_34 = bnd34.data();
+        inp.gdn_bnd_38 = bnd38.data();
+        inp.gdn_bnd_valid[0] = inp.gdn_bnd_valid[1] = inp.gdn_bnd_valid[2] = 1;
+        inp.use_ext_clsm = true;
+        inp.qsa_n_kv = K_pre;
+        for (int i = 0; i < 2; ++i) {
+            inp.qsa_k_ext[i] = qk[i].data();
+            inp.qsa_v_ext[i] = qv[i].data();
+        }
+        // Supply non-null gdn_s_ext -> has_gdn=true creates t_gdn_s_ext[0..1] with ->buffer == nullptr.
+        inp.gdn_s_ext[0] = gdn34.data();
+        inp.gdn_s_ext[1] = gdn38.data();
+
+        std::vector<llama_token> toks(7, -1);
+        // Call 1: fresh graph build; Call 2: cached graph reuse (can_reuse == true).
+        CHECK(llama_dspine_draft_step(ctx_dft, &inp, toks.data(), 7) == 7);
+        size_t n_p = 0;
+        const float * p = llama_dspine_get_last_probs(ctx_dft, &n_p);
+        CHECK(p != nullptr && n_p == 7);
+        for (size_t i = 0; i < 7; ++i) {
+            CHECK(std::isfinite(p[i]) && p[i] >= 0.0f && p[i] <= 1.0f);
+        }
+
+        inp.anc_pos = 17;
+        CHECK(llama_dspine_draft_step(ctx_dft, &inp, toks.data(), 7) == 7);
+
+        // Also exercise valid_prev=false (zero-fill branch for t_gdn_s_ext) with null ->buffer.
+        inp.valid_prev = false;
+        inp.anc_pos = 18;
+        CHECK(llama_dspine_draft_step(ctx_dft, &inp, toks.data(), 7) == 7);
+
+        llama_free(ctx_dft);
+        llama_free(ctx_tgt);
+    }
+    unsetenv("LLAMA_DSPINE_QSA_FA");
+
+    llama_model_free(model_dft);
+    llama_model_free(model_tgt);
+    std::remove(tgt_path.c_str());
+    std::remove(dft_path.c_str());
+    std::printf("[PASS] pure_qsa_null_buffer_set_input: fa_mode=1 & fa_mode=0 with null t_qsa_mask/t_gdn_s_ext/t_gdn_bnd buffers\n");
+    std::fflush(stdout);
+}
+
+static void test_speculative_dspine_ngram_prematch() {
+    constexpr int32_t H       = 2048;
+    constexpr int32_t n_vocab = 256;
+    constexpr int32_t n_sl    = 64;
+    constexpr int32_t K_pre   = 4;
+    std::vector<int32_t> sl_ids(n_sl);
+    for (int32_t i = 0; i < n_sl; ++i) {
+        sl_ids[i] = i * 3 + 1;
+    }
+
+    const std::string tgt_path = make_tmp_path("spec_ngram_tgt");
+    const std::string dft_path = make_tmp_path("spec_ngram_dft");
+    write_mini_target_gguf(tgt_path, n_vocab, H, 941, GGML_TYPE_F32, GGML_TYPE_F32, /*n_layer=*/ 2);
+    const int32_t custom_tgt_lids[5] = { 0, 0, 0, 1, 1 };
+    write_clsm_dflash_gguf(dft_path, /*n_layer=*/ 2, { 0, 1 }, { 0, 1 }, { 0, 0 },
+            n_vocab, n_sl, sl_ids, /*sel_rank=*/ 64, /*sel_topk=*/ 16, GGML_TYPE_F32,
+            942, /*use_dotted_topk_key=*/ true, /*omit_topk_key=*/ false,
+            nullptr, nullptr, custom_tgt_lids);
+
+    llama_model_params mp = llama_model_default_params();
+    mp.n_gpu_layers = 0;
+    llama_model * model_tgt = llama_model_load_from_file(tgt_path.c_str(), mp);
+    llama_model * model_dft = llama_model_load_from_file(dft_path.c_str(), mp);
+    CHECK(model_tgt != nullptr && model_dft != nullptr);
+
+    llama_context_params ct_p = llama_context_default_params();
+    ct_p.n_ctx = 64; ct_p.n_batch = 32; ct_p.n_ubatch = 32; ct_p.n_seq_max = 1;
+    ct_p.n_threads = 2; ct_p.n_threads_batch = 2;
+    llama_context * ctx_tgt = llama_init_from_model(model_tgt, ct_p);
+
+    llama_context_params cd_p = llama_context_default_params();
+    cd_p.n_ctx = 64; cd_p.n_batch = 32; cd_p.n_ubatch = 32; cd_p.n_seq_max = 1;
+    cd_p.n_threads = 2; cd_p.n_threads_batch = 2;
+    cd_p.ctx_other = ctx_tgt;
+    llama_context * ctx_dft = llama_init_from_model(model_dft, cd_p);
+    CHECK(ctx_tgt != nullptr && ctx_dft != nullptr);
+
+    setenv("LLAMA_DSPINE_QSA_TOPK_TAP", "0", 1);
+    setenv("LLAMA_SPEC_NGRAM_PREMATCH", "1", 1);
+    setenv("LLAMA_SPEC_NGRAM_MIN", "4", 1);
+    setenv("LLAMA_SPEC_NGRAM_MIN_DRAFT", "2", 1);
+    setenv("LLAMA_SPEC_NGRAM_COOLDOWN", "2", 1);
+    setenv("LLAMA_SPEC_NGRAM_UNIQUE", "1", 1);
+
+    common_params_speculative sp{};
+    sp.types                = { COMMON_SPECULATIVE_TYPE_DRAFT_DSPINE };
+    sp.draft.ctx_tgt        = ctx_tgt;
+    sp.draft.ctx_dft        = ctx_dft;
+    sp.draft.mparams.path   = dft_path;
+    sp.draft.n_max          = 4;
+    sp.draft.n_max_explicit = true;
+
+    common_speculative * spec = common_speculative_init(sp, /*n_seq=*/ 1);
+    CHECK(spec != nullptr);
+
+    // Unambiguous prompt containing repeating 4-gram [10, 11, 12, 13] -> [14, 15, 16, 17].
+    const llama_tokens prompt = {
+        10, 11, 12, 13, 14, 15, 16, 17,
+        50, 51, 52, 53,
+        10, 11, 12
+    };
+    llama_batch pb = llama_batch_init(32, 0, 1);
+    for (size_t i = 0; i < prompt.size(); ++i) {
+        pb.token[i]     = prompt[i];
+        pb.pos[i]       = (llama_pos) i;
+        pb.n_seq_id[i]  = 1;
+        pb.seq_id[i][0] = 0;
+        pb.logits[i]    = (i + 1 == prompt.size()) ? 1 : 0;
+    }
+    pb.n_tokens = (int32_t) prompt.size();
+    CHECK(llama_decode(ctx_tgt, pb) == 0);
+    CHECK(common_speculative_process(spec, pb));
+    common_speculative_begin(spec, 0, prompt);
+
+    // Step 1: N-gram pre-match MUST hit and skip llama_dspine_draft_step completely
+    // (calling live llama_dspine_draft_step on this non-hybrid mini target would assert).
+    llama_tokens draft_out;
+    {
+        auto & dp   = common_speculative_get_draft_params(spec, 0);
+        dp.drafting = true;
+        dp.n_max    = 4;
+        dp.n_past   = (llama_pos) prompt.size();
+        dp.id_last  = 13;
+        dp.prompt   = &prompt;
+        dp.result   = &draft_out;
+        common_speculative_draft(spec);
+    }
+    CHECK(draft_out == (llama_tokens{ 14, 15, 16, 17 }));
+
+    // Verify batch runs on target and process() still updates draft-dspine GDN boundary ring state.
+    common_speculative_set_verified(spec, 0, (uint16_t) draft_out.size());
+    llama_batch vb = llama_batch_init(16, 0, 1);
+    const llama_tokens verify_toks = { 13, 14, 15, 16, 17 };
+    for (size_t i = 0; i < verify_toks.size(); ++i) {
+        vb.token[i]     = verify_toks[i];
+        vb.pos[i]       = (llama_pos) (prompt.size() + i);
+        vb.n_seq_id[i]  = 1;
+        vb.seq_id[i][0] = 0;
+        vb.logits[i]    = 1;
+    }
+    vb.n_tokens = (int32_t) verify_toks.size();
+    CHECK(llama_decode(ctx_tgt, vb) == 0);
+    CHECK(common_speculative_process(spec, vb));
+    common_speculative_accept(spec, 0, 4);
+
+    // Step 2: 0-accept rejection sets cooldown, then begin(0, prompt) resets cooldown cleanly
+    // so the exact same suffix hits immediately on the fresh request.
+    {
+        draft_out.clear();
+        auto & dp   = common_speculative_get_draft_params(spec, 0);
+        dp.drafting = true;
+        dp.n_max    = 3;
+        dp.n_past   = (llama_pos) prompt.size();
+        dp.id_last  = 13;
+        dp.prompt   = &prompt;
+        dp.result   = &draft_out;
+        common_speculative_draft(spec);
+    }
+    CHECK(draft_out == (llama_tokens{ 14, 15, 16 }));
+    common_speculative_set_verified(spec, 0, 3);
+    common_speculative_accept(spec, 0, 0); // 0-accept -> cooldown + reject_sig
+
+    // Fresh request via begin() clears cooldown & reject_ring -> immediate N-gram hit again.
+    common_speculative_begin(spec, 0, prompt);
+    {
+        draft_out.clear();
+        auto & dp   = common_speculative_get_draft_params(spec, 0);
+        dp.drafting = true;
+        dp.n_max    = 2;
+        dp.n_past   = (llama_pos) prompt.size();
+        dp.id_last  = 13;
+        dp.prompt   = &prompt;
+        dp.result   = &draft_out;
+        common_speculative_draft(spec);
+    }
+    CHECK(draft_out == (llama_tokens{ 14, 15 }));
+    // Empty verify (n_verified = 0) clears pending ngram state safely.
+    common_speculative_set_verified(spec, 0, 0);
+    common_speculative_accept(spec, 0, 0);
+
+    // Subsequent neural llama_dspine_draft_step on ctx_dft resumes cleanly after N-gram steps.
+    {
+        std::mt19937 gen(943);
+        auto rvec = [&](int64_t n, float stdv = 0.15f) {
+            std::normal_distribution<float> d(0.0f, stdv);
+            std::vector<float> v((size_t) n);
+            for (float & x : v) x = d(gen);
+            return v;
+        };
+        auto h_prev   = rvec(H);
+        auto aux_prev = rvec(5 * H);
+        auto bnd34    = rvec(3 * H);
+        auto bnd38    = rvec(3 * H);
+        std::vector<std::vector<float>> qk(2), qv(2);
+        for (int i = 0; i < 2; ++i) {
+            qk[i] = rvec((int64_t) K_pre * 2 * 256, 0.15f);
+            qv[i] = rvec((int64_t) K_pre * 2 * 256, 0.15f);
+        }
+        llama_dspine_step_input inp = {};
+        inp.anc_tok = 17;
+        inp.anc_pos = (llama_pos) (prompt.size() + verify_toks.size());
+        inp.seq_id  = 0;
+        inp.valid_prev = true;
+        inp.h_prev = h_prev.data();
+        inp.aux_prev = aux_prev.data();
+        inp.gdn_bnd_34 = bnd34.data();
+        inp.gdn_bnd_38 = bnd38.data();
+        inp.gdn_bnd_valid[0] = inp.gdn_bnd_valid[1] = inp.gdn_bnd_valid[2] = 1;
+        inp.use_ext_clsm = true;
+        inp.qsa_n_kv = K_pre;
+        for (int i = 0; i < 2; ++i) {
+            inp.qsa_k_ext[i] = qk[i].data();
+            inp.qsa_v_ext[i] = qv[i].data();
+        }
+        std::vector<llama_token> neural_out(7, -1);
+        CHECK(llama_dspine_draft_step(ctx_dft, &inp, neural_out.data(), 7) == 7);
+    }
+
+    common_speculative_print_stats(spec);
+    common_speculative_free(spec);
+    llama_batch_free(vb);
+    llama_batch_free(pb);
+
+    unsetenv("LLAMA_DSPINE_QSA_TOPK_TAP");
+    unsetenv("LLAMA_SPEC_NGRAM_PREMATCH");
+    unsetenv("LLAMA_SPEC_NGRAM_MIN");
+    unsetenv("LLAMA_SPEC_NGRAM_MIN_DRAFT");
+    unsetenv("LLAMA_SPEC_NGRAM_COOLDOWN");
+    unsetenv("LLAMA_SPEC_NGRAM_UNIQUE");
+
+    llama_free(ctx_dft);
+    llama_free(ctx_tgt);
+    llama_model_free(model_dft);
+    llama_model_free(model_tgt);
+    std::remove(tgt_path.c_str());
+    std::remove(dft_path.c_str());
+    std::printf("[PASS] speculative_dspine_ngram_prematch: hit skips neural draft, process_rows preserves state, cooldown/reset & neural resume ok\n");
+    std::fflush(stdout);
 }
 
 static void test_conf_adaptive_truncation() {
@@ -1226,7 +1766,6 @@ static void run_minitail_case(
     std::remove(tgt_path.c_str());
     std::remove(dft_path.c_str());
 }
-
 } // namespace
 
 int main() {
@@ -1245,6 +1784,9 @@ int main() {
     }
 
     test_conf_adaptive_truncation();
+    test_speculative_dspine_init_and_lifecycle();
+    test_pure_qsa_null_buffer_set_input();
+    test_speculative_dspine_ngram_prematch();
 
     run_case("5L_F32_sel",  5, { 23, 27, 31, 35, 39 }, { -1, -1, 34, 34, 38 }, { 0, 0, 1, 2, 2 }, GGML_TYPE_F32,  101);
     run_case("4L_Q8_0_sel", 4, { 23, 31, 35, 39 },     { -1, 34, 34, 38 },     { 0, 1, 2, 2 },    GGML_TYPE_Q8_0, 202);

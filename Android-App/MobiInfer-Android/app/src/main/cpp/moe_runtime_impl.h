@@ -162,6 +162,8 @@ struct MoeRuntime::Impl {
     std::string backend_code = "hexagon";
     std::atomic<bool> vision_htp{true};
     bool dspark = true;
+    // Filled once after all load retries and before starting the server worker.
+    std::string active_draft_family;
     bool cache_prompt = false;
     int64_t request_start = 0;
     int64_t first_token = 0;

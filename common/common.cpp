@@ -2109,6 +2109,47 @@ void common_prompt_checkpoint::update_pos(
     this->pos_max  = pos_max;
 }
 
+static size_t write_checkpoint_data(
+        llama_context * ctx, llama_seq_id seq_id, llama_state_seq_flags flags,
+        std::vector<uint8_t> & data, size_t bytes) {
+    data.resize(bytes);
+    return llama_state_seq_get_data_ext(ctx, data.data(), bytes, seq_id, flags);
+}
+
+bool common_prompt_checkpoint::try_save_prompt(
+        llama_context * tgt, llama_context * dft, llama_seq_id seq_id, size_t max_bytes) {
+    if (!tgt || !max_bytes) {
+        return false;
+    }
+    constexpr auto flags = LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY;
+    const bool trace = q4trace::ckpt_enabled();
+    const int64_t t0 = trace ? ggml_time_us() : 0;
+    const size_t target = llama_state_seq_get_size_ext(tgt, seq_id, flags);
+    if (!target || target > max_bytes || target > data_tgt.max_size()) {
+        return false;
+    }
+    const size_t draft = dft ? llama_state_seq_get_size_ext(dft, seq_id, flags) : 0;
+    if (dft && (!draft || draft > max_bytes - target || draft > data_dft.max_size())) {
+        return false;
+    }
+
+    // Publish neither half on a short write. The caller can replay the prompt.
+    std::vector<uint8_t> next_tgt, next_dft;
+    if (write_checkpoint_data(tgt, seq_id, flags, next_tgt, target) != target) {
+        return false;
+    }
+    if (trace) {
+        q4trace::ckpt_update(target, ggml_time_us() - t0, (int) llama_n_rs_seq(tgt));
+    }
+    if (dft && write_checkpoint_data(dft, seq_id, flags, next_dft, draft) != draft) {
+        return false;
+    }
+    data_tgt.swap(next_tgt);
+    data_dft.swap(next_dft);
+    has_dft = dft != nullptr;
+    return true;
+}
+
 void common_prompt_checkpoint::update_tgt(
         llama_context * ctx,
         llama_seq_id seq_id,
@@ -2121,9 +2162,7 @@ void common_prompt_checkpoint::update_tgt(
     const int64_t t0 = trace ? ggml_time_us() : 0;
     const size_t ckpt_size = llama_state_seq_get_size_ext(ctx, seq_id, flags);
 
-    data_tgt.resize(ckpt_size);
-
-    const size_t n = llama_state_seq_get_data_ext(ctx, data_tgt.data(), ckpt_size, seq_id, flags);
+    const size_t n = write_checkpoint_data(ctx, seq_id, flags, data_tgt, ckpt_size);
     if (n != ckpt_size) {
         GGML_ABORT("checkpoint size mismatch: expected %zu, got %zu\n", ckpt_size, n);
     }
@@ -2142,9 +2181,7 @@ void common_prompt_checkpoint::update_dft(
 
     const size_t ckpt_size = llama_state_seq_get_size_ext(ctx, seq_id, flags);
 
-    data_dft.resize(ckpt_size);
-
-    const size_t n = llama_state_seq_get_data_ext(ctx, data_dft.data(), ckpt_size, seq_id, flags);
+    const size_t n = write_checkpoint_data(ctx, seq_id, flags, data_dft, ckpt_size);
     if (n != ckpt_size) {
         GGML_ABORT("checkpoint size mismatch: expected %zu, got %zu\n", ckpt_size, n);
     }
