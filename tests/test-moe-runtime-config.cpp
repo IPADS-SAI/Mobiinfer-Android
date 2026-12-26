@@ -280,6 +280,7 @@ void test_overrides_and_clamping() {
 
 void test_prop_precedence() {
     const kv_map env = {
+        {"LLAMA_MOE_O_DIRECT", "auto"},
         {"LLAMA_MOE_IO_SUBEXPERT_SPLIT", "0"},
         {"LLAMA_MOE_IO_CHUNK_STEAL", "0"},
         {"LLAMA_MOE_LOOKAHEAD_ADAPTIVE", "1"},
@@ -293,6 +294,7 @@ void test_prop_precedence() {
         {"Q4_IO_APK_SHA", "env-sha"},
     };
     const kv_map props = {
+        {"debug.mobiinfer.moe_o_direct", "0"},
         {"debug.mobiinfer.moe_io_subexpert_split", "2"},
         {"debug.mobiinfer.moe_io_chunk_steal", "2"},
         {"debug.mobiinfer.moe_lookahead_adaptive", "false"},
@@ -306,6 +308,9 @@ void test_prop_precedence() {
         {"debug.mobiinfer.apk_sha", "prop-sha"},
     };
     const auto cfg = parse_from_maps(env, props);
+    CHECK(cfg.o_direct_mode == 0);
+    CHECK(!cfg.o_direct_auto_warn);
+    CHECK(parse_from_maps(env).o_direct_auto_warn);
     CHECK(cfg.io_subexpert_split == 2);
     CHECK(cfg.io_chunk_steal == 2);
     CHECK(cfg.lookahead_adaptive == false);

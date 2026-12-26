@@ -417,7 +417,8 @@ bool is_htp_dense_vlm_arch(const char * architecture) {
 JniInitBridgeResult apply_jni_init_env_and_props(
         const std::string & app_files_dir,
         int64_t phys_bytes,
-        int64_t ram_tier_12gb_bytes) {
+        int64_t ram_tier_12gb_bytes,
+        bool v75_defaults) {
     JniInitBridgeResult out{};
     const char * kAppFilesDir = app_files_dir.empty() ? nullptr : app_files_dir.c_str();
 
@@ -449,6 +450,7 @@ JniInitBridgeResult apply_jni_init_env_and_props(
 
     // Direct (prop -> env) bridges declared centrally in android_prop_registry.h.
     android_bridge_props_to_env(kJniInitDirectPropBridges);
+    apply_android_virtual_htp_props(v75_defaults, android_prop_get);
 
     const auto q4_target_sync =
         android_bridge_prop_to_env(prop_keys::kQ4TargetSyncScope, "LLAMA_Q4_TARGET_SYNC_SCOPE");

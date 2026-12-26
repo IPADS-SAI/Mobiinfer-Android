@@ -71,6 +71,7 @@ struct MoeMemoryProbe {
     bool ddtree_enabled = false;         // Tree-verify speculative decoding (disables linear deferred-commit GDN)
     int requested_bank = 0;              // Optional explicit prefill bank slot count override (0 = default 256)
     int requested_ubatch = 0;            // Optional explicit ubatch override (0 = auto)
+    int fixed_cache_cap = 0;             // Optional non-paged profile ceiling, excluding prefetch
 
     int attention_layers() const {
         if (n_attention_layers >= 0) {
@@ -87,6 +88,14 @@ struct MoeMemoryProbe {
         return is_hybrid_gdn ? std::max(1, n / 4) : n;
     }
 };
+
+// Keep initial planning and deferred vision replanning on the geometry
+// that the runtime will actually submit. A manual cache size stays explicit.
+inline void moe_apply_qwen4_v75_layout(MoeMemoryProbe & probe, int bank, int ubatch, bool automatic_cache) {
+    probe.requested_bank = bank;
+    probe.requested_ubatch = ubatch;
+    probe.fixed_cache_cap = automatic_cache ? 96 : 0;
+}
 
 // Auto-enable native Hexagon Q8_0 target KV quantization at >= 8K context (8K-1M),
 // and at >= 4K for MiniCPM5 (28 full-attention layers with no GDN, where 4K-8K F16 KV
@@ -971,6 +980,11 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
             if (aligned - pf >= min_slots) {
                 tw = aligned;
             }
+        }
+        // A device profile may lower the automatic cache size. It must not
+        // raise a smaller budget or invalidate a paged window's geometry.
+        if (!probe.chunk_paging && probe.fixed_cache_cap >= min_slots && tw - pf > probe.fixed_cache_cap) {
+            tw = probe.fixed_cache_cap + pf;
         }
         out_total_w = tw;
         out_prefetch = pf;

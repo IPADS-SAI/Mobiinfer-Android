@@ -509,6 +509,13 @@ set_tests_properties(test-moe-live-union PROPERTIES TIMEOUT 30)
 # graph on HTP and on CPU and compares, and counts the backend's own "fused <NAME>" log lines.
 # See exps/op-bench-20261120/FUSION_TEST.md for the run protocol.
 if (GGML_HEXAGON)
+    add_executable(test-hexagon-virtual-copy test-hexagon-virtual-copy.cpp)
+    target_link_libraries(test-hexagon-virtual-copy PRIVATE ggml)
+    target_compile_features(test-hexagon-virtual-copy PRIVATE cxx_std_17)
+    if (LLAMA_TESTS_INSTALL)
+        install(TARGETS test-hexagon-virtual-copy RUNTIME)
+    endif()
+
     add_executable(test-hexagon-fusion test-hexagon-fusion.cpp)
     target_link_libraries(test-hexagon-fusion PRIVATE ggml)
     if (LLAMA_TESTS_INSTALL)

@@ -231,5 +231,6 @@ PressureControllerState & pressure_controller();
 int  htp_session_count();
 int  hexagon_htp_arch();
 bool low_vmem_required();
+bool qwen4_v75_dual_htp_registered();
 
 } // namespace mobiinfer

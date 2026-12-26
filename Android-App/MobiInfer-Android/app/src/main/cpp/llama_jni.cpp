@@ -58,16 +58,10 @@ using mobiinfer::runtime_backend_code;
 // >= v81 and legacy/unknown architectures stay at 1). Overridable with
 // MOBIINFER_HTP_SESSIONS.
 static int g_htp_sessions = 2;
+static bool g_qwen4_v75_dual_htp_registered = false;
 static std::atomic<int> g_probed_fastrpc_arch{0};
 
-static int detect_htp_sessions(std::string & soc_out) {
-    soc_out = mobiinfer::android_prop_get("ro.soc.model");
-
-    if (const int override_n = mobiinfer::android_env_get_int_bounded("MOBIINFER_HTP_SESSIONS", 0, 1, 2);
-            override_n >= 1 && override_n <= 2) {
-        return override_n;
-    }
-
+static int detect_htp_sessions(const std::string & soc) {
     int probed_arch = 0;
     const int fastrpc_sessions = mobiinfer::probe_fastrpc_nsp_domains(probed_arch);
     if (probed_arch > 0) {
@@ -80,7 +74,7 @@ static int detect_htp_sessions(std::string & soc_out) {
     // Conservative default when FastRPC domain enumeration is unavailable:
     // resolve HTP architecture (probed DSP arch first, SoC token fallback) and
     // enable two sessions only on dual-CDSP v79; >= v81 and legacy/unknown stay at one.
-    const int arch = mobiinfer::detect_hexagon_htp_arch_version(probed_arch, soc_out);
+    const int arch = mobiinfer::detect_hexagon_htp_arch_version(probed_arch, soc);
     return mobiinfer::default_htp_sessions_for_arch(arch);
 }
 
@@ -125,6 +119,10 @@ static void unload_native_state();
 namespace mobiinfer {
 int htp_session_count() {
     return g_htp_sessions;
+}
+
+bool qwen4_v75_dual_htp_registered() {
+    return g_qwen4_v75_dual_htp_registered;
 }
 
 int hexagon_htp_arch() {
@@ -483,13 +481,13 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
         // initialization. Two sessions on dual-CDSP v79; one on single-CDSP
         // >= v81 and legacy/unknown architectures. Dense models still
         // explicitly select only HTP0.
-        std::string soc_model;
+        const std::string soc_model = mobiinfer::android_prop_get("ro.soc.model");
+        const int session_override = mobiinfer::read_android_htp_session_override(mobiinfer::android_prop_get);
         if (g_allow_htp) {
             mobiinfer::htp_probe_log_detect_sessions_begin();
-            g_htp_sessions = detect_htp_sessions(soc_model);
+            g_htp_sessions = session_override > 0 ? session_override : detect_htp_sessions(soc_model);
             mobiinfer::htp_probe_log_detect_sessions_done(g_htp_sessions);
         } else {
-            soc_model = mobiinfer::android_prop_get("ro.soc.model");
             g_probed_fastrpc_arch.store(0, std::memory_order_release);
             g_htp_sessions = 0;
             LOGi("HTP disabled (chipset policy or crash-guard fallback); using Vulkan GPU / CPU");
@@ -498,10 +496,16 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
             std::lock_guard<std::mutex> lock(g_last_error_mutex);
             g_soc_model = soc_model;
         }
-        mobiinfer::android_set_or_unset_env("GGML_HEXAGON_DEVICES", true, g_htp_sessions > 1 ? "2" : "1");
         const int detected_arch = mobiinfer::detect_hexagon_htp_arch_version(
                 g_probed_fastrpc_arch.load(std::memory_order_acquire), soc_model);
-        LOGi("HTP sessions: %d (arch=v%d, ro.soc.model=%s)", g_htp_sessions, detected_arch, soc_model.c_str());
+        const int64_t phys_bytes = mobiinfer::read_total_physical_ram_bytes();
+        g_qwen4_v75_dual_htp_registered = g_allow_htp && !session_override &&
+            mobiinfer::use_qwen4_v75_dual_htp(detected_arch, phys_bytes);
+        // Reserve HTP1 in the registry. Only the eligible MoE runtime selects it.
+        const int registered_sessions = g_qwen4_v75_dual_htp_registered ? 2 : g_htp_sessions;
+        const std::string htp_devices = std::to_string(std::max(1, registered_sessions));
+        mobiinfer::android_set_or_unset_env("GGML_HEXAGON_DEVICES", true, htp_devices.c_str());
+        LOGi("HTP sessions: %d (arch=v%d, ro.soc.model=%s)", registered_sessions, detected_arch, soc_model.c_str());
         // On heterogeneous big.LITTLE Android SoCs (e.g. SM8250, SM8850, SM8850P),
         // libomp can abort in __kmp_aux_affinity_initialize on the first CPU graph
         // even during Hexagon inference. Disable topology discovery by default on
@@ -531,8 +535,7 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
 
         const auto init_bridge = mobiinfer::apply_jni_init_env_and_props(
                 mobiinfer::pressure_controller().get_files_dir(),
-                mobiinfer::read_total_physical_ram_bytes(),
-                kRamTier12GbBytes);
+                phys_bytes, kRamTier12GbBytes, g_qwen4_v75_dual_htp_registered);
         g_dma_pace_prop_override.store(init_bridge.dma_pace_pinned, std::memory_order_release);
         if (init_bridge.htp_profile) {
             // Keep detailed DSP records in common_log's runtime.log instead of

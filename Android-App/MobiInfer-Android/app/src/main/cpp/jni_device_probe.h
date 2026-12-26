@@ -83,6 +83,7 @@ struct JniInitBridgeResult {
 JniInitBridgeResult apply_jni_init_env_and_props(
         const std::string & app_files_dir,
         int64_t phys_bytes,
-        int64_t ram_tier_12gb_bytes);
+        int64_t ram_tier_12gb_bytes,
+        bool v75_defaults);
 
 } // namespace mobiinfer

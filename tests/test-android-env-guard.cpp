@@ -72,6 +72,44 @@ static void test_qwen4_target_sync_default() {
     CHECK(env_equals(scope, "2"), "honor explicit target sync override");
 }
 
+static void test_virtual_htp_init_overrides() {
+    constexpr const char * sessions = "MOBIINFER_HTP_SESSIONS";
+    constexpr const char * copy = "GGML_HEXAGON_SYNC_VIRTUAL_COPY";
+    constexpr const char * event = "GGML_HEXAGON_VIRTUAL_EVENT_SEQ";
+    mobiinfer::ScopedEnvGuard guard;
+    guard.unset(sessions);
+    guard.unset(copy);
+    guard.unset(event);
+    std::unordered_map<std::string, std::string> props;
+    const auto get = [&](const char * key) { return props[key]; };
+    CHECK(mobiinfer::read_android_htp_session_override(get) == 0, "no override keeps FastRPC detection");
+    for (const char * raw : {"0", "4", "-1", "2x"}) {
+        props["debug.mobiinfer.htp_sessions"] = raw;
+        CHECK(mobiinfer::read_android_htp_session_override(get) == 0, "ignore invalid HTP sessions %s", raw);
+    }
+    props["debug.mobiinfer.htp_sessions"] = "1";
+    CHECK(mobiinfer::read_android_htp_session_override(get) == 1, "force HTP0 without automatic HTP1");
+    guard.set(sessions, "2");
+    CHECK(mobiinfer::read_android_htp_session_override(get) == 2, "launcher session count wins");
+
+    mobiinfer::apply_android_virtual_htp_props(false, get);
+    CHECK(env_equals(copy, nullptr) && env_equals(event, nullptr), "no virtual defaults outside the profile");
+    mobiinfer::apply_android_virtual_htp_props(true, get);
+    CHECK(env_equals(copy, "2") && env_equals(event, "1"), "v75 enables producer copy and sequence events");
+    guard.set(copy, "1");
+    guard.set(event, "0");
+    for (const auto & bridge : mobiinfer::kJniInitDirectPropBridges) {
+        guard.track(bridge.env);
+    }
+    mobiinfer::android_bridge_props_to_env(mobiinfer::kJniInitDirectPropBridges, get);
+    mobiinfer::apply_android_virtual_htp_props(true, get);
+    CHECK(env_equals(copy, "1") && env_equals(event, "0"), "absent properties preserve explicit launcher settings");
+    props["debug.mobiinfer.hex_sync_virtual_copy"] = "0";
+    props["debug.mobiinfer.hex_virtual_event_seq"] = "1";
+    mobiinfer::apply_android_virtual_htp_props(false, get);
+    CHECK(env_equals(copy, "0") && env_equals(event, "1"), "explicit debug switches work outside the profile");
+}
+
 static void test_hexagon_htp_arch_detection() {
     using mobiinfer::HexagonHtpArch;
     using mobiinfer::decode_fastrpc_arch_ver;
@@ -138,6 +176,45 @@ static void test_hexagon_htp_arch_detection() {
     CHECK(default_htp_sessions_for_arch(HexagonHtpArch::V75) == 1, "v75 defaults to 1 session");
     CHECK(default_htp_sessions_for_arch(HexagonHtpArch::V73) == 1, "v73 defaults to 1 session");
     CHECK(default_htp_sessions_for_arch(HexagonHtpArch::UNKNOWN) == 1, "unknown defaults to 1 session");
+
+    constexpr int64_t ram_16g = 15LL * 1024 * 1024 * 1024;
+    using mobiinfer::use_qwen4_v75_dual_htp;
+    CHECK(use_qwen4_v75_dual_htp(75, ram_16g), "v75 with sufficient RAM reserves HTP1 for Qwen4");
+    CHECK(!use_qwen4_v75_dual_htp(75, 12LL << 30), "12 GB devices keep their HTP topology");
+    CHECK(!use_qwen4_v75_dual_htp(73, ram_16g), "v73 keeps its HTP topology");
+    CHECK(!use_qwen4_v75_dual_htp(79, ram_16g), "v79 keeps its HTP topology");
+    CHECK(!use_qwen4_v75_dual_htp(0, ram_16g), "unknown architecture keeps its HTP topology");
+    const char * qwen4 = "/files/models/qwen4-35b-a3b-q2k/models/qwen4-les-hexagon.gguf";
+    using mobiinfer::use_qwen4_v75_dual_htp_defaults;
+    CHECK(use_qwen4_v75_dual_htp_defaults(qwen4, 12000, 8192, {{"temperature", 0.6}}),
+          "Qwen4 Q2_K keeps the layout with a sampling override");
+    CHECK(!use_qwen4_v75_dual_htp_defaults(qwen4, 10000, 8192, {}), "smaller memory budget keeps existing defaults");
+    CHECK(!use_qwen4_v75_dual_htp_defaults(qwen4, 12000, 16384, {}), "larger context keeps existing defaults");
+    CHECK(!use_qwen4_v75_dual_htp_defaults(qwen4, 12000, 8192, {{"dspark", false}}),
+          "explicit draft setting keeps existing layout defaults");
+    CHECK(!use_qwen4_v75_dual_htp_defaults("/files/models/qwen4-q3/models/qwen4-les-hexagon.gguf", 12000, 8192, {}),
+          "a different quantization bundle keeps existing defaults");
+
+    CHECK(use_qwen4_v75_dual_htp(75, 14LL << 30) &&
+          !use_qwen4_v75_dual_htp(75, (14LL << 30) - 1), "v75 uses the inclusive physical RAM boundary");
+    CHECK(!use_qwen4_v75_dual_htp_defaults(qwen4, 11999, 8192, {}) &&
+          !use_qwen4_v75_dual_htp_defaults(qwen4, 12000, 8193, {}), "both layout limits must be satisfied");
+    CHECK(!use_qwen4_v75_dual_htp_defaults(
+              "/files/models/qwen4-35b-a3b-iq2-nl-g16/models/qwen4-les-hexagon.gguf", 12000, 8192, {}),
+          "current IQ2 catalog entry shares a basename but must keep its own policy");
+    for (const char * key : {"cache_slots", "prefetch", "bank", "ubatch", "batch", "dspark", "draft",
+                             "draft_n_base", "draft_n_max", "draft_p_min", "speculative_type", "vision_htp",
+                             "eager_mmproj", "spec_io_adaptive"}) {
+        CHECK(!use_qwen4_v75_dual_htp_defaults(qwen4, 12000, 8192, {{key, 0}}),
+              "an explicit %s disables automatic layout even when zero", key);
+    }
+
+    CHECK(!use_qwen4_v75_dual_htp_defaults(qwen4, 12000, 8192, {{"moe_slot_bank", 64}}),
+          "legacy bank override must not be shadowed by an automatically injected bank");
+    CHECK(!use_qwen4_v75_dual_htp_defaults(qwen4, 12000, 8192, {{"chunk_paging", true}}),
+          "explicit paging must not be disabled by an automatic two-session split");
+    CHECK(use_qwen4_v75_dual_htp_defaults(qwen4, 12000, 8192, {{"chunk_paging", false}}),
+          "an explicitly non-paged configuration still supports a two-session split");
 
     // 6. v81 16 GB elastic Q2_K prefetch profile gating.
     CHECK(use_v81_16g_q2k_prefetch_profile(true, true, true, 11200, 4096, 81),
@@ -1704,6 +1781,7 @@ static void test_unified_prop_registry_snapshots() {
 
 int main() {
     test_qwen4_target_sync_default();
+    test_virtual_htp_init_overrides();
     test_hexagon_htp_arch_detection();
     test_idle_snapshot_precision();
     test_set_and_restore_absent_env();

@@ -389,7 +389,9 @@ llama_moe_env_config llama_moe_env_config::from_lookup(
     }
     cfg.io_pool = get_flag("LLAMA_MOE_IO_POOL", true);
     {
-        const char * v = get_raw("LLAMA_MOE_O_DIRECT");
+        // Let Android experiments compare buffered expert reads on the same APK.
+        const std::string prop = get_prop("debug.mobiinfer.moe_o_direct");
+        const char * v = prop.empty() ? get_raw("LLAMA_MOE_O_DIRECT") : prop.c_str();
         if (!v || !*v) {
             cfg.o_direct_mode = 1;
         } else if (is_false_token(v)) {

@@ -125,6 +125,45 @@ static void test_16g_verified_profiles() {
               "Qwen4 Q2_K 16G OOB within decimal 10.2 GB");
     }
 
+    // The v75 dual-session preset is an automatic upper bound. Simulate
+    // deferred vision reserving enough space to require a smaller bank.
+    {
+        auto probe = make_qwen4_q2k(12000, 16, /*elastic=*/false);
+        probe.context_size = 8192;
+        probe.draft_n_max = 3;
+        moe_apply_qwen4_v75_layout(probe, 32, 4, /*automatic_cache=*/false);
+        const auto uncapped = moe_plan_memory(probe);
+        moe_apply_qwen4_v75_layout(probe, 32, 4, /*automatic_cache=*/true);
+        const auto initial = moe_plan_memory(probe);
+        CHECK(initial.bank == 32 && initial.ubatch == 4 && uncapped.bank == 32 && uncapped.ubatch == 4,
+              "v75 memory planning uses the submitted bank and ubatch geometry");
+        CHECK(uncapped.cache_slots > 96 && initial.cache_slots == 96,
+              "v75 automatic cap initial=%d uncapped=%d", initial.cache_slots, uncapped.cache_slots);
+        CHECK(initial.total_slots == initial.cache_slots + initial.prefetch,
+              "v75 prefetch must be accounted for separately");
+        probe.eager_mmproj = true;
+        probe.mmproj_bytes = 6 * kGiB;
+        const auto vision = moe_plan_memory(probe);
+        probe.fixed_cache_cap = 0;
+        const auto baseline = moe_plan_memory(probe);
+        CHECK(baseline.cache_slots < 96 && vision.cache_slots == baseline.cache_slots,
+              "vision plan must shrink below the cap, baseline=%d actual=%d",
+              baseline.cache_slots, vision.cache_slots);
+        CHECK(vision.estimated_bytes <= 12000LL * kDecMB,
+              "v75 vision plan must fit its budget");
+    }
+
+    {
+        auto probe = make_qwen4_q2k(12000, 16, /*elastic=*/true);
+        const auto baseline = moe_plan_memory(probe);
+        probe.fixed_cache_cap = 96;
+        const auto paged = moe_plan_memory(probe);
+        CHECK(probe.chunk_paging && baseline.cache_slots > 96 &&
+              paged.cache_slots == baseline.cache_slots && paged.prefetch == baseline.prefetch &&
+              paged.total_slots == baseline.total_slots && paged.estimated_bytes == baseline.estimated_bytes,
+              "a non-paged cache cap must not alter paged window geometry");
+    }
+
     // Qwen4 Q2_K elastic: unlocks u1024/b1024/pb2 with elastic compute buffer (256-tok
     // permanent reserve + temporary chunk borrow on >256-tok bursts) ->
     // decimal 10.2 GB yields W=172 (156+16), K=4x43, 2 base + 2 growth (3.39 GiB reclaimable)

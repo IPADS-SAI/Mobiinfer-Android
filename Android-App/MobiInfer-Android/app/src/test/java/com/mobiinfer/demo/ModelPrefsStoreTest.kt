@@ -137,6 +137,37 @@ class ModelPrefsStoreTest {
     }
 
     @Test
+    fun legacyQwen4V75UsesTheSavedBudgetAndContext() {
+        val id = "qwen4-35b-a3b-q2k"
+        val model = requireNotNull(ModelInfo.findModelFor(id, RuntimeBackend.NPU_HEXAGON, includeRetired = true))
+        assertEquals(id, model.effectiveDirName)
+        assertEquals("models/qwen4-les-hexagon.gguf", model.ggufFileName)
+        assertEquals("models/Qwen4-35B-A3B-Dflash2-Q4_0.gguf", model.draftFileName)
+        assertTrue(model.draftOptionalForInference)
+
+        val prefs = FakeSharedPreferences()
+        // JNI can reserve HTP1 at 14 GiB. The slider still reserves 3,072 MB
+        // for the system and exposes only complete 100 MB steps.
+        assertEquals(11900, ModelPrefsStore.computeMaxMemoryBudgetMb(14L shl 30))
+        val ram = 15_072_000_000L
+        assertEquals(11900, ModelPrefsStore.computeMaxMemoryBudgetMb(ram - 1))
+        val maxMb = ModelPrefsStore.computeMaxMemoryBudgetMb(ram)
+        assertEquals(12000, maxMb)
+        val maxCtx = ModelPrefsStore.modelMaxContextSize(model)
+        ModelPrefsStore.seedDeviceDefaults(prefs, "SM8650", ram, "Xiaomi", "Xiaomi")
+        fun budget() = ModelPrefsStore.getEffectiveMemoryBudgetMb(prefs, maxMb, "Xiaomi", "Xiaomi", model)
+        assertFalse(ModelPrefsStore.isElasticResizeEnabled(prefs, "Xiaomi", "Xiaomi", model))
+        assertEquals(10200, budget())
+        assertEquals(16384, ModelPrefsStore.getContextSize(prefs, maxCtx))
+
+        ModelPrefsStore.setMemoryBudgetMb(prefs, maxMb, 12000)
+        ModelPrefsStore.setContextSize(prefs, maxCtx, 8192)
+        assertEquals(12000, budget())
+        assertEquals(8192, ModelPrefsStore.getContextSize(prefs, maxCtx))
+        assertTrue(prefs.getBoolean(ModelPrefsStore.KEY_RUNTIME_RELOAD, false))
+    }
+
+    @Test
     fun xiaomiFamilyDevicesDefaultElasticResizeOffAndMigrateOnce() {
         for ((mfr, brand) in listOf(
             "Xiaomi" to "Xiaomi",

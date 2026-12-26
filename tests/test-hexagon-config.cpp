@@ -360,6 +360,28 @@ void test_inline_resolvers_match_config() {
     }
 }
 
+void test_virtual_session_overrides() {
+    EnvMap env;
+    const auto lookup = make_lookup(env);
+    CHECK(ggml_hexagon_cfg_resolve_virtual_copy_mode(lookup) == 0, "unset virtual copy uses the default");
+    CHECK(!ggml_hexagon_cfg_resolve_virtual_event_seq(lookup), "unset virtual event sequence disables it");
+
+    env["GGML_HEXAGON_SYNC_VIRTUAL_COPY"] = "1";
+    CHECK(ggml_hexagon_cfg_resolve_virtual_copy_mode(lookup) == 1, "virtual copy mode 1 uses the host");
+    env["GGML_HEXAGON_SYNC_VIRTUAL_COPY"] = "2";
+    CHECK(ggml_hexagon_cfg_resolve_virtual_copy_mode(lookup) == 2, "virtual copy mode 2 uses the producer");
+    for (const char * invalid : { "", "3", "2junk", "999999999999999999999" }) {
+        env["GGML_HEXAGON_SYNC_VIRTUAL_COPY"] = invalid;
+        CHECK(ggml_hexagon_cfg_resolve_virtual_copy_mode(lookup) == 0,
+              "invalid virtual copy mode '%s' uses the default", invalid);
+    }
+
+    env["GGML_HEXAGON_VIRTUAL_EVENT_SEQ"] = "1";
+    CHECK(ggml_hexagon_cfg_resolve_virtual_event_seq(lookup), "virtual event sequence opt-in");
+    env["GGML_HEXAGON_VIRTUAL_EVENT_SEQ"] = "2";
+    CHECK(!ggml_hexagon_cfg_resolve_virtual_event_seq(lookup), "unrecognized virtual event sequence value");
+}
+
 void test_size_and_queue_parsing_guards() {
     // Non-finite, negative, and overflowing size strings must return 0 safely.
     for (const char * bad_sz : { "", "nan", "NaN", "inf", "INF", "-inf", "infM", "-1", "-4M", "abc", "1e300G", "1e400" }) {
@@ -450,6 +472,7 @@ int main() {
     test_invalid_clamping_and_deprecation();
     test_devices_and_profile_parsing();
     test_inline_resolvers_match_config();
+    test_virtual_session_overrides();
     test_size_and_queue_parsing_guards();
     test_fault_injection_env_parsing();
 

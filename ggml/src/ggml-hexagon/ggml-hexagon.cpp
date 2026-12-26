@@ -3588,6 +3588,11 @@ void ggml_hexagon_session::flush_peers() {
     }
     for (auto * peer : vpeers) {
         peer->flush_sync();
+        // An event on this session can be the only completion check for a
+        // producer-side copy. Preserve the producer's sticky failure here.
+        if (peer->has_error()) {
+            set_nonfatal_error(peer->last_error.load(std::memory_order_acquire));
+        }
     }
 
     for (auto * peer : ppeers) {
@@ -6356,6 +6361,29 @@ static bool ggml_hexagon_cpy_tensor_async_virt(ggml_backend_t backend_src, ggml_
     auto sess_src = static_cast<ggml_hexagon_session *>(backend_src->context);
     auto sess_dst = static_cast<ggml_hexagon_session *>(backend_dst->context);
 
+    static const int virtual_copy_mode = ggml_hexagon_cfg_resolve_virtual_copy_mode();
+    if (virtual_copy_mode == 1) {
+        // Use the scheduler's synchronized host copy across virtual sessions.
+        return false;
+    }
+    if (virtual_copy_mode == 2) {
+        // The producer writes directly into the destination buffer. Finish
+        // earlier reads and writes on the destination before scheduling it.
+        // Otherwise flush_peers() can run the overwrite before the old work.
+        sess_dst->flush_sync_if_needed();
+        if (sess_dst->has_error() || sess_src->has_error()) {
+            return false;
+        }
+        sess_src->mmap_tensor(src);
+        auto * dst_buf = sess_dst->mmap_tensor(dst);
+        if (!sess_src->clone_buffer(dst_buf)) {
+            return false;
+        }
+        sess_src->enqueue_cpy(src, dst);
+        sess_dst->add_peer(sess_src);
+        return true;
+    }
+
     auto sbuf_src = sess_src->mmap_tensor(src);
     sess_dst->mmap_tensor(dst);
 
@@ -6628,12 +6656,25 @@ static void ggml_backend_hexagon_event_record(ggml_backend_t backend, ggml_backe
         hex_event->sess         = sess;
         hex_event->recovery_gen = sess->recovery_gen.load(std::memory_order_acquire);
 
-        // Single-HTP FIFO fast-path: when only one physical HTP session exists,
+        static const bool virtual_event_seq = [] {
+            const auto & devices = g_hexagon_config.devices;
+            return ggml_hexagon_cfg_resolve_virtual_event_seq() && !devices.empty() &&
+                std::all_of(devices.begin(), devices.end(), [&](const auto & device) {
+                    return device.physical_idx == devices.front().physical_idx && device.mdev_group.empty();
+                });
+        }();
+        // Single-HTP FIFO fast-path: when only one physical HTP device is used,
         // event_wait() on the same device is a no-op and host-side event_synchronize()
         // only needs the opbatch sequence number. Skipping HTP_OP_FENCE eliminates
         // 40+ redundant DSP dcache dirty-range flushes and fence descriptors per step
         // across CPU<->HTP MoE splits.
-        if (opt_ndev == 1 && sess->mdev.count == 1) {
+        if ((opt_ndev == 1 || virtual_event_seq) && sess->mdev.count == 1) {
+            // A producer-side copy is not counted in the destination's batch
+            // sequence. Resolve peers before taking a local completion snapshot,
+            // including when the destination has no queued operations of its own.
+            if (opt_ndev > 1) {
+                sess->flush_peers();
+            }
             const uint64_t req_seq = sess->batch_req_seq.load(std::memory_order_acquire);
             const bool has_pending = sess->op_batch && sess->op_batch->n_ops > 0;
             hex_event->use_batch_seq = true;

@@ -27,6 +27,9 @@ inline constexpr const char * kDenseServerFirst     = "debug.mobiinfer.dense_ser
 inline constexpr const char * kKmpAffinity          = "debug.mobiinfer.kmp_affinity";
 inline constexpr const char * kKmpBlocktime         = "debug.mobiinfer.kmp_blocktime";
 inline constexpr const char * kCpuPoll              = "debug.mobiinfer.cpu_poll";
+inline constexpr const char * kHtpSessions          = "debug.mobiinfer.htp_sessions";
+inline constexpr const char * kHexSyncVirtualCopy   = "debug.mobiinfer.hex_sync_virtual_copy";
+inline constexpr const char * kHexVirtualEventSeq   = "debug.mobiinfer.hex_virtual_event_seq";
 inline constexpr const char * kHtpPoll              = "debug.mobiinfer.htp_poll";
 inline constexpr const char * kHtpProfile           = "debug.mobiinfer.htp_profile";
 inline constexpr const char * kHexagonMbuf          = "debug.mobiinfer.hexagon_mbuf";
@@ -476,6 +479,29 @@ inline std::string read_android_cpu_poll_prop() {
 inline uint32_t read_android_cpu_poll_clamped() {
     const int parsed = android_prop_get_int(prop_keys::kCpuPoll, 0, /*allow_zero=*/true);
     return static_cast<uint32_t>(std::clamp(parsed, 0, 100));
+}
+
+// A launcher-supplied session count takes precedence over a debug property.
+template <typename PropReader>
+inline int read_android_htp_session_override(PropReader && reader) {
+    const int env = android_env_get_int_bounded("MOBIINFER_HTP_SESSIONS", 0, 1, 2);
+    return env ? env : android_prop_read_int_bounded(prop_keys::kHtpSessions, 0, 1, 3, false, reader);
+}
+
+// These switches are read lazily once by the backend. Unlike direct bridges,
+// an absent debug property must preserve an explicit launcher setting.
+template <typename PropReader>
+inline void apply_android_virtual_htp_props(bool v75_defaults, PropReader && reader) {
+    const auto apply = [&](const char * prop, const char * env, const char * fallback) {
+        const std::string val = reader(prop);
+        if (!val.empty()) {
+            android_bridge_prop_value_to_env(env, val);
+        } else if (v75_defaults && !android_env_get(env)) {
+            android_set_or_unset_env(env, true, fallback);
+        }
+    };
+    apply(prop_keys::kHexSyncVirtualCopy, "GGML_HEXAGON_SYNC_VIRTUAL_COPY", "2");
+    apply(prop_keys::kHexVirtualEventSeq, "GGML_HEXAGON_VIRTUAL_EVENT_SEQ", "1");
 }
 
 inline bool read_android_htp_poll_enabled() {

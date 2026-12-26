@@ -845,6 +845,19 @@ void test_dual_session_event_sync_edge_cases() {
     policy.wait_timeout_ms   = 300;
     policy.spin_check_stride = 2;
 
+    // An idle virtual destination has no local batch. Its checked event
+    // must still report a producer error already propagated by flush_peers().
+    {
+        sim_event_session s{};
+        CHECK(s.run_sync(true, 0, 0, 0, policy).status == ggml_hexagon_event_sync_status::OK,
+              "an idle destination without dependencies is complete");
+        s.has_error = true;
+        const auto res = s.run_sync(true, 0, 0, 0, policy);
+        CHECK(res.status == ggml_hexagon_event_sync_status::RECOVERABLE_ERROR &&
+              !res.timed_out && s.flush_calls == 0 && res.responses_read == 0,
+              "a zero batch sequence cannot mask an earlier virtual-copy failure");
+    }
+
     // Edge 1: Earlier batch 1 failed with queued error response BEFORE batch 2 wrote
     // a healthy fence -> ready-response drain catches batch 1's error immediately.
     {

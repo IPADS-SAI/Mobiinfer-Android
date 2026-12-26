@@ -417,6 +417,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     int io_threads = 8;
     int benchmark_cache_slots = -1;
     int cfg_draft_n_max = -1;
+    int cfg_draft_n_base = 0;
     float cfg_draft_p_min = -1.0f;
     bool has_cfg_spec_ddtree = false;
     bool cfg_spec_ddtree = false;
@@ -508,7 +509,37 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     if (!runtime_json_err.empty()) {
         LOGw("MoE runtime: ignoring invalid runtime.json (%s)", runtime_json_err.c_str());
     }
-    if (has_runtime_config) {
+    bool use_v75_dual_htp_defaults = false;
+    if (mobiinfer::qwen4_v75_dual_htp_registered() && !experts.empty()) {
+        const int config_ctx = config.is_object() ? config.value("ctx_size", 0) : 0;
+        const int ctx = config_ctx > 0 ? config_ctx : (context_size > 0 ? context_size : kDefaultContextSize);
+        if (mobiinfer::use_qwen4_v75_dual_htp_defaults(model, memory_budget_mb, ctx, config)) {
+            const std::string draft = dir + "/" + mobiinfer::kQwen4V75DflashDraft;
+            ggml_backend_dev_t htp1 = ggml_backend_dev_by_name("HTP1");
+            struct stat draft_stat{};
+            if (htp1 && stat(draft.c_str(), &draft_stat) == 0 && S_ISREG(draft_stat.st_mode) &&
+                draft_stat.st_size > 0 && access(draft.c_str(), R_OK) == 0) {
+                try {
+                    if (ggml_backend_t backend = ggml_backend_dev_init(htp1, nullptr)) {
+                        ggml_backend_free(backend);
+                        use_v75_dual_htp_defaults = true;
+                    }
+                } catch (const std::exception & e) {
+                    LOGw("Qwen4 Hexagon v75: HTP1 unavailable (%s)", e.what());
+                }
+            }
+        }
+    }
+    if (use_v75_dual_htp_defaults) {
+        nlohmann::json defaults = {{"dspark", true},
+            {"draft", mobiinfer::kQwen4V75DflashDraft}, {"draft_n_base", 2}, {"draft_n_max", 3},
+            {"ubatch", 4}, {"bank", 32}, {"draft_p_min", 0.4}, {"spec_io_adaptive", false}};
+        if (has_runtime_config) {
+            defaults.update(config);
+        }
+        config = std::move(defaults);
+    }
+    if (has_runtime_config || use_v75_dual_htp_defaults) {
         impl->runtime_sampling_override = mobiinfer::parse_runtime_sampling_override(config);
         impl->vision_htp.store(
             config.value("vision_htp", impl->vision_htp.load(std::memory_order_acquire)),
@@ -520,6 +551,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
         draft_path_cfg = config.value("draft", std::string());
         spec_override_cfg = config.value("speculative_type", std::string());
         cfg_draft_n_max = config.value("draft_n_max", cfg_draft_n_max);
+        cfg_draft_n_base = config.value("draft_n_base", cfg_draft_n_base);
         if (config.contains("draft_p_min")) {
             cfg_draft_p_min = config.value("draft_p_min", -1.0f);
         }
@@ -960,17 +992,24 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
         env.unset("LLAMA_MOE_OWNERSHIP_GROUP");
         env.unset("LLAMA_MOE_SLAB_EXPERIMENT");
     }
-    const int requested_htp = mobiinfer::htp_session_count();
+    const int requested_htp = use_v75_dual_htp_defaults ? 2 : mobiinfer::htp_session_count();
     ggml_backend_dev_t htp0 = ggml_backend_dev_by_name("HTP0");
-    ggml_backend_dev_t htp1 = requested_htp > 1 ? ggml_backend_dev_by_name("HTP1") : nullptr;
     if (!htp0) {
         throw std::runtime_error("MoE runtime requires HTP0, but Hexagon backend did not expose HTP0");
     }
-    int n_htp = requested_htp;
-    if (n_htp > 1 && !htp1) {
-        LOGw("MiniCPM47 runtime: requested %d HTP sessions but HTP1 is unavailable; falling back to single HTP0", n_htp);
-        n_htp = 1;
+    std::vector<ggml_backend_dev_t> htp_devices{htp0};
+    for (int index = 1; index < requested_htp; ++index) {
+        const std::string name = "HTP" + std::to_string(index);
+        ggml_backend_dev_t device = ggml_backend_dev_by_name(name.c_str());
+        if (!device) {
+            LOGw("MoE runtime: requested %d HTP sessions but %s is unavailable; using %d sessions",
+                 requested_htp, name.c_str(), index);
+            break;
+        }
+        htp_devices.push_back(device);
     }
+    const int n_htp = static_cast<int>(htp_devices.size());
+    htp_devices.push_back(nullptr);
     // Chunk paging requires all three expert tensor families to share one HTP buffer
     // type; dual-HTP layer splitting (e.g. SM8750 HTP0+HTP1) splits layers across two
     // buffer types, so force LLAMA_MOE_CHUNK_PAGING=0 (blocking llama-moe-slot's
@@ -999,6 +1038,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     if (static_qwen3) {
         const auto pack = reg ? reinterpret_cast<mobiinfer::pack_expert_fn>(
             ggml_backend_reg_get_proc_address(reg, "ggml_backend_pack_moe_expert")) : nullptr;
+        const ggml_backend_dev_t htp1 = n_htp > 1 ? htp_devices[1] : nullptr;
         probe.layout = mobiinfer::qwen3_static_layout(probe, qwen3_entries, htp0, htp1, pack);
         const int64_t released_ms = last_moe_release_ms.load(std::memory_order_relaxed);
         int64_t available_mib = mobiinfer::read_proc_mem_available_mb();
@@ -1043,6 +1083,10 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     }
     probe.phase_reuse = phase_reuse && !dynamic_window && !chunk_paging_on && arch_supports_elastic;
     probe.chunk_paging = chunk_paging_on;
+    // Leave the automatic v75 window eligible for vision memory replanning.
+    if (use_v75_dual_htp_defaults) {
+        moe_apply_qwen4_v75_layout(probe, cfg_bank, cfg_ubatch, benchmark_cache_slots == -1);
+    }
     probe.shared_pf_dec_pool = shared_pf_dec_pool_on;
     probe.low_ram_slimming = !low_vmem && memory_budget_mb <= kLowRamSlimmingMaxBudgetMb;
 
@@ -1150,8 +1194,10 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
                                     mobiinfer::default_adaptive_draft_enabled(dft_in, gsq_v81);
             if (cfg_draft_n_max > 0) {
                 resolved_n_max = cfg_draft_n_max;
-                resolved_n_base = cfg_draft_n_max;
-                resolved_adaptive = false;
+                resolved_n_base = cfg_draft_n_base > 0
+                    ? std::min(cfg_draft_n_base, resolved_n_max)
+                    : resolved_n_max;
+                resolved_adaptive = use_v75_dual_htp_defaults && !adapt_disabled;
             } else if (auto_adapt || adapt_forced) {
                 resolved_n_base = mobiinfer::default_adaptive_draft_n_base(dft_in, memory_budget_mb);
                 resolved_n_max = mobiinfer::default_adaptive_draft_n_max_cap(dft_in, memory_budget_mb);
@@ -1357,10 +1403,10 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     }
     p.n_parallel = 1;
     p.n_gpu_layers = 99;
-    p.devices = {htp0, htp1, nullptr};
+    p.devices = htp_devices;
     if (n_htp > 1) {
         p.split_mode = LLAMA_SPLIT_MODE_LAYER;
-        p.tensor_split[0] = p.tensor_split[1] = 1.0f;
+        std::fill_n(p.tensor_split, n_htp, 1.0f);
     }
     p.fit_params = false;
     p.warmup = false;
@@ -1787,6 +1833,11 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     env.set_int("LLAMA_MOE_WINDOW_MAX_ROWS", chunk_paging_on ? verify_rows : 8);
     env.set_bool("LLAMA_MOE_EXPERT_READY", impl->ready != 0);
     env.set_bool("LLAMA_MOE_PREFETCH_REFRESH", impl->refresh != 0);
+    if (use_v75_dual_htp_defaults) {
+        LOGi("Qwen4 Hexagon v75 defaults: htp=%d cache=%d draft_n_base=%d draft_n_max=%d adaptive=%d ubatch=%u bank=%d ctx=%u",
+             n_htp, impl->cache_slots, resolved_n_base, resolved_n_max, resolved_adaptive ? 1 : 0,
+             p.n_ubatch, p.moe_slot_bank, p.n_ctx);
+    }
     LOGi("MoE runtime: expert configuration: cache=%d prefetch=%d io_threads=%d dynamic_window=%d baseless=%d chunk_paging=%d",
          impl->cache_slots, prefetch, io_threads, dynamic_window ? 1 : 0,
          baseless_pool_on ? 1 : 0, chunk_paging_on ? 1 : 0);
