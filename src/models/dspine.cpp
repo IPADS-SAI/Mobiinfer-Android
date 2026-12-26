@@ -3684,8 +3684,47 @@ llama_model_dspine::graph::graph(const llama_model & model, const llm_graph_para
             ggml_tensor * q_in  = q_steer ? ggml_add(ctx0, hn_conv, q_steer) : hn_conv;
             ggml_tensor * kv_in = q_steer ? ggml_add(ctx0, hn_conv, ggml_scale(ctx0, q_steer, 0.5f)) : hn_conv;
 
+            const int32_t gmode = ds.gdn_modes[li];
+
             // 2A. Batched QSA Reader
             ggml_tensor * Q_full = ggml_mul_mat(ctx0, layer.wq, q_in); // [n_head * 2 * n_hd, M]
+            ggml_tensor * K_lin  = ggml_mul_mat(ctx0, layer.wk, kv_in); // [n_head_kv * n_hd, M]
+            ggml_tensor * V_lin  = ggml_mul_mat(ctx0, layer.wv, kv_in); // [n_head_kv * n_hd, M]
+
+            // Hoist GDN hn_conv projections so shared-input fan-out matmuls coalesce into
+            // contiguous MUL_MAT_NX groups (up to HTP_OP_MAX_OUTPUTS = 4) and keep
+            // RMS_NORM_MUL + GLU_SIGMOID and GDN_GATE_PREP + SIGMOID(b_lin) adjacent.
+            ggml_tensor * z_lin = nullptr;
+            ggml_tensor * lat_h = nullptr;
+            ggml_tensor * a_lin = nullptr;
+            ggml_tensor * b_lin = nullptr;
+            if (gmode > 0) {
+                z_lin = ggml_mul_mat(ctx0, dl.gdn_in_proj_z, hn_conv); // [4096, M]
+                if (dl.clsm_h_down != nullptr) {
+                    lat_h = ggml_mul_mat(ctx0, dl.clsm_h_down, hn_conv); // [128, M]
+                }
+                if (gmode != 1) {
+                    a_lin = ggml_mul_mat(ctx0, dl.gdn_in_proj_a, hn_conv); // [32, M]
+                    b_lin = ggml_mul_mat(ctx0, dl.gdn_in_proj_b, hn_conv); // [32, M]
+                }
+            }
+
+            ggml_build_forward_expand(gf, Q_full);
+            ggml_build_forward_expand(gf, K_lin);
+            ggml_build_forward_expand(gf, V_lin);
+            if (z_lin != nullptr) {
+                ggml_build_forward_expand(gf, z_lin);
+            }
+            if (lat_h != nullptr) {
+                ggml_build_forward_expand(gf, lat_h);
+            }
+            if (a_lin != nullptr) {
+                ggml_build_forward_expand(gf, a_lin);
+            }
+            if (b_lin != nullptr) {
+                ggml_build_forward_expand(gf, b_lin);
+            }
+
             ggml_tensor * Q_raw  = ggml_view_3d(ctx0, Q_full, n_hd, n_head, M,
                     ggml_element_size(Q_full) * n_hd * 2,
                     ggml_element_size(Q_full) * n_hd * 2 * n_head, 0);
@@ -3700,12 +3739,12 @@ llama_model_dspine::graph::graph(const llama_model & model, const llm_graph_para
                     ext_factor, attn_factor, beta_fast, beta_slow);
             Q = ggml_mul(ctx0, Q, dl.qsa_q_scale); // [n_hd, n_head, M]
 
-            ggml_tensor * K_blk = ggml_reshape_3d(ctx0, ggml_mul_mat(ctx0, layer.wk, kv_in), n_hd, n_head_kv, M);
+            ggml_tensor * K_blk = ggml_reshape_3d(ctx0, K_lin, n_hd, n_head_kv, M);
             K_blk = build_rms_norm_w(ctx0, K_blk, layer.attn_k_norm, eps);
             K_blk = ggml_rope_ext(ctx0, K_blk, inp->t_pos, nullptr,
                     n_rot, GGML_ROPE_TYPE_NEOX, n_ctx_orig, freq_base, freq_scale,
                     ext_factor, attn_factor, beta_fast, beta_slow);
-            ggml_tensor * V_blk = ggml_reshape_3d(ctx0, ggml_mul_mat(ctx0, layer.wv, kv_in), n_hd, n_head_kv, M);
+            ggml_tensor * V_blk = ggml_reshape_3d(ctx0, V_lin, n_hd, n_head_kv, M);
 
             if (t_qsa_rot_k != nullptr) {
                 Q     = llama_mul_mat_hadamard(ctx0, Q,     t_qsa_rot_k);
@@ -3765,7 +3804,6 @@ llama_model_dspine::graph::graph(const llama_model & model, const llm_graph_para
             ggml_tensor * V_p   = ggml_permute(ctx0, V_all, 0, 2, 1, 3); // [n_hd, n_tot_kv, n_head_kv, N]
 
             const float   kq_scale  = 1.0f / std::sqrt((float) n_hd);
-            const int32_t gmode     = ds.gdn_modes[li];
             ggml_tensor * O_flat    = nullptr;
             ggml_tensor * qsa_stats = nullptr;
 
@@ -3851,8 +3889,7 @@ llama_model_dspine::graph::graph(const llama_model & model, const llm_graph_para
                         ggml_reshape_3d(ctx0, q_cat, 2048, 3 + B, N))); // [3 + B, 2048, N]
                 ggml_tensor * q_conv   = ggml_silu(ctx0, ggml_ssm_conv(ctx0, q_sx, dl.gdn_conv_q)); // [2048, B, N]
 
-                ggml_tensor * z     = ggml_reshape_4d(ctx0, ggml_mul_mat(ctx0, dl.gdn_in_proj_z, hn_conv), 128, 32, B, N);
-                ggml_tensor * lat_h = dl.clsm_h_down != nullptr ? ggml_mul_mat(ctx0, dl.clsm_h_down, hn_conv) : nullptr;
+                ggml_tensor * z     = ggml_reshape_4d(ctx0, z_lin, 128, 32, B, N);
                 ggml_tensor * gdn_o = nullptr;
 
                 if (gmode == 1) {
@@ -3866,6 +3903,10 @@ llama_model_dspine::graph::graph(const llama_model & model, const llm_graph_para
                             ? q_in_cat
                             : ggml_reshape_2d(ctx0, ggml_concat(ctx0, bnd_x, ggml_reshape_3d(ctx0, hn_conv, H, B, N), 1), H, (3 + B) * N);
                     ggml_tensor * kv_cat    = ggml_mul_mat(ctx0, dl.gdn_kv_proj, kv_in_cat); // [6144, (3 + B) * N]
+                    if (q_in == hn_conv) {
+                        ggml_build_forward_expand(gf, q_cat);
+                        ggml_build_forward_expand(gf, kv_cat);
+                    }
                     ggml_tensor * kv_sx     = ggml_cont(ctx0, ggml_transpose(ctx0,
                             ggml_reshape_3d(ctx0, kv_cat, 6144, 3 + B, N))); // [3 + B, 6144, N]
                     ggml_tensor * kv_c      = ggml_silu(ctx0, ggml_ssm_conv(ctx0, kv_sx, dl.gdn_conv_kv)); // [6144, B, N]
@@ -3877,11 +3918,17 @@ llama_model_dspine::graph::graph(const llama_model & model, const llm_graph_para
                     ggml_tensor * v_4d  = ggml_view_4d(ctx0, kv_c, 128, 32, B, N,
                             128 * sizeof(float), nb1_kv, nb2_kv, 2048 * sizeof(float));
 
-                    ggml_tensor * a_lin = ggml_mul_mat(ctx0, dl.gdn_in_proj_a, hn_conv); // [32, M]
-                    ggml_tensor * b_lin = ggml_mul_mat(ctx0, dl.gdn_in_proj_b, hn_conv); // [32, M]
                     ggml_tensor * g_val = ggml_mul(ctx0, ggml_softplus(ctx0, ggml_add(ctx0, a_lin, dl.gdn_dt_bias)), dl.gdn_a); // [32, M]
                     ggml_tensor * g_4d  = ggml_reshape_4d(ctx0, g_val, 1, 32, B, N);
                     ggml_tensor * b_4d  = ggml_reshape_4d(ctx0, ggml_sigmoid(ctx0, b_lin), 1, 32, B, N);
+
+                    ggml_build_forward_expand(gf, q_conv);
+                    ggml_build_forward_expand(gf, kv_c);
+                    ggml_build_forward_expand(gf, a_lin);
+                    ggml_build_forward_expand(gf, b_lin);
+                    ggml_build_forward_expand(gf, g_4d);
+                    ggml_build_forward_expand(gf, b_4d);
+                    ggml_build_forward_expand(gf, s0);
 
                     ggml_tensor * q_l2    = ggml_l2_norm(ctx0, ggml_reshape_4d(ctx0, q_conv, 128, 16, B, N), eps);
                     ggml_tensor * k_l2    = ggml_l2_norm(ctx0, k_4d, eps);
@@ -3922,8 +3969,8 @@ llama_model_dspine::graph::graph(const llama_model & model, const llm_graph_para
                 ggml_tensor * hq_n  = build_rms_norm_w(ctx0, h_snd, dl.bridge_read_norm,  eps); // [H, 6 * N]
                 ggml_tensor * hn_7  = build_rms_norm_w(ctx0, h,     dl.bridge_state_norm, eps); // [H, 7 * N]
 
-                ggml_tensor * v_act = ggml_mul(ctx0,
-                        ggml_silu(ctx0, ggml_mul_mat(ctx0, dl.bridge_read_gate, hq_n)),
+                ggml_tensor * v_act = ggml_swiglu_split(ctx0,
+                        ggml_mul_mat(ctx0, dl.bridge_read_gate, hq_n),
                         ggml_mul_mat(ctx0, dl.bridge_read_down, hq_n)); // [trans_rank, 6 * N]
                 ggml_tensor * r_sc  = ggml_view_1d(ctx0, ds.bridge_read_res_scale, 1, (size_t) hop * sizeof(float));
                 ggml_tensor * h_q   = ggml_add(ctx0, hq_n, ggml_mul(ctx0, ggml_mul_mat(ctx0, dl.bridge_read_up, v_act), r_sc)); // [H, 6 * N]
@@ -3980,8 +4027,8 @@ llama_model_dspine::graph::graph(const llama_model & model, const llm_graph_para
             ggml_tensor * mk      = ggml_mul_mat(ctx0, layer.dflash_ffn_conv_proj, hn);
             ggml_tensor * mlp_in  = build_dspine_conv2_batched(*this, hn, mk, layer.dflash_ffn_conv_base, 0, B, N);
 
-            ggml_tensor * mlp_act = ggml_mul(ctx0,
-                    ggml_silu(ctx0, ggml_mul_mat(ctx0, layer.ffn_gate, mlp_in)),
+            ggml_tensor * mlp_act = ggml_swiglu_split(ctx0,
+                    ggml_mul_mat(ctx0, layer.ffn_gate, mlp_in),
                     ggml_mul_mat(ctx0, layer.ffn_up, mlp_in));
             ggml_tensor * mo      = ggml_mul_mat(ctx0, layer.ffn_down, mlp_act);
             ggml_tensor * mo_fin  = build_dspine_conv2_batched(*this, mo, mk, layer.dflash_ffn_conv_base, 1, B, N);
@@ -3997,8 +4044,8 @@ llama_model_dspine::graph::graph(const llama_model & model, const llm_graph_para
                 ggml_tensor * h_snd = ggml_cont_2d(ctx0, ggml_view_3d(ctx0, h_3d, H, S_snd, N,
                         h_3d->nb[1], h_3d->nb[2], 0), H, M_snd); // [H, 6 * N]
                 ggml_tensor * hq_n  = build_rms_norm_w(ctx0, h_snd, dl.bridge_read_norm, eps);
-                ggml_tensor * v_act = ggml_mul(ctx0,
-                        ggml_silu(ctx0, ggml_mul_mat(ctx0, dl.bridge_read_gate, hq_n)),
+                ggml_tensor * v_act = ggml_swiglu_split(ctx0,
+                        ggml_mul_mat(ctx0, dl.bridge_read_gate, hq_n),
                         ggml_mul_mat(ctx0, dl.bridge_read_down, hq_n));
                 ggml_tensor * r_sc  = ggml_view_1d(ctx0, ds.bridge_read_res_scale, 1, (size_t) li * sizeof(float));
                 ggml_tensor * h_q   = ggml_add(ctx0, hq_n, ggml_mul(ctx0, ggml_mul_mat(ctx0, dl.bridge_read_up, v_act), r_sc));
@@ -4110,6 +4157,16 @@ llama_model_dspine::graph::graph(const llama_model & model, const llm_graph_para
 
         if (tail_steps == 0) {
             if (use_selector || use_minitail) {
+                if (use_selector) {
+                    // Hoist sel_gate adjacent to p1_logits (shared input h_raw) BEFORE TOP_K + GET_ROWS
+                    // so HTP fuses {lm_head_p1, dflash_selector_hidden} into a 2-weight MUL_MAT_NX.
+                    ggml_build_forward_expand(gf, p1_logits);
+                    ggml_tensor * sel_gate = ggml_mul_mat(ctx0, model.dflash_selector_hidden, h_raw); // F32 [rank, M]
+                    ggml_set_output(sel_gate);
+                    res->t_dspine_sel_gate = sel_gate;
+                    ggml_build_forward_expand(gf, sel_gate);
+                }
+
                 const int64_t raw_top_k = params.dspine_sel_topk > 0
                         ? (int64_t) params.dspine_sel_topk
                         : (use_minitail
@@ -4127,12 +4184,6 @@ llama_model_dspine::graph::graph(const llama_model & model, const llm_graph_para
                 ggml_build_forward_expand(gf, sel_cand);
                 ggml_build_forward_expand(gf, sel_unary);
 
-                if (use_selector) {
-                    ggml_tensor * sel_gate = ggml_mul_mat(ctx0, model.dflash_selector_hidden, h_raw); // F32 [rank, M]
-                    ggml_set_output(sel_gate);
-                    res->t_dspine_sel_gate = sel_gate;
-                    ggml_build_forward_expand(gf, sel_gate);
-                }
                 if (use_minitail && res->t_dspine_h_raw == nullptr) {
                     ggml_set_output(h_raw);
                     res->t_dspine_h_raw = h_raw;
@@ -4257,8 +4308,8 @@ llama_model_dspine::graph::graph(const llama_model & model, const llm_graph_para
                 tcat = ggml_concat(ctx0, hn_s, en_s, 0); // [2*H, N]
             }
 
-            ggml_tensor * sw_act = ggml_mul(ctx0,
-                    ggml_silu(ctx0, ggml_mul_mat(ctx0, ds.tail_gate_proj, tcat)),
+            ggml_tensor * sw_act = ggml_swiglu_split(ctx0,
+                    ggml_mul_mat(ctx0, ds.tail_gate_proj, tcat),
                     ggml_mul_mat(ctx0, ds.tail_up_proj, tcat));
             ggml_tensor * sw_del = ggml_mul_mat(ctx0, ds.tail_down_proj, sw_act); // [H, N]
 
@@ -4577,8 +4628,52 @@ llama_model_dspine::graph::graph(const llama_model & model, const llm_graph_para
         ggml_tensor * q_in  = q_steer ? ggml_add(ctx0, hn_conv, q_steer) : hn_conv;
         ggml_tensor * kv_in = q_steer ? ggml_add(ctx0, hn_conv, ggml_scale(ctx0, q_steer, 0.5f)) : hn_conv;
 
+        const int32_t gmode = ds.gdn_modes[li];
+
         // 2A. QSA Reader (Target QSA KV prefix + causal 7-slot block + sink + output gate + QO adapter)
         ggml_tensor * Q_full = ggml_mul_mat(ctx0, layer.wq, q_in); // [n_head * 2 * n_hd, B]
+        ggml_tensor * K_lin  = ggml_mul_mat(ctx0, layer.wk, kv_in); // [n_head_kv * n_hd, B]
+        ggml_tensor * V_lin  = ggml_mul_mat(ctx0, layer.wv, kv_in); // [n_head_kv * n_hd, B]
+
+        // Hoist GDN hn_conv projections so shared-input fan-out matmuls coalesce into
+        // contiguous MUL_MAT_NX groups (up to HTP_OP_MAX_OUTPUTS = 4):
+        //   Group 1: {wq, wk, wv[, gdn_in_proj_z]} when q_in == kv_in == hn_conv
+        //            (or {wk, wv} on kv_in + {gdn_in_proj_z[, clsm_h_down, a_lin, b_lin]} on hn_conv)
+        //   Group 2: {[clsm_h_down,] gdn_in_proj_a, gdn_in_proj_b} on GDN gmode==2 layers.
+        // Expanding z_lin and {a_lin, b_lin} up front also keeps RMS_NORM_MUL + GLU_SIGMOID
+        // adjacent (for HTP_FUSE_RMS_NORM_MUL_SIGMOID) and GDN_GATE_PREP + SIGMOID(b_lin)
+        // adjacent (for HTP_FUSE_GDN_GATE_PREP -> GDN_GATE_BETA).
+        ggml_tensor * z_lin = nullptr;
+        ggml_tensor * lat_h = nullptr;
+        ggml_tensor * a_lin = nullptr;
+        ggml_tensor * b_lin = nullptr;
+        if (gmode > 0) {
+            z_lin = ggml_mul_mat(ctx0, dl.gdn_in_proj_z, hn_conv); // [4096, B]
+            if (dl.clsm_h_down != nullptr) {
+                lat_h = ggml_mul_mat(ctx0, dl.clsm_h_down, hn_conv); // [128, B]
+            }
+            if (gmode != 1) {
+                a_lin = ggml_mul_mat(ctx0, dl.gdn_in_proj_a, hn_conv); // [32, B]
+                b_lin = ggml_mul_mat(ctx0, dl.gdn_in_proj_b, hn_conv); // [32, B]
+            }
+        }
+
+        ggml_build_forward_expand(gf, Q_full);
+        ggml_build_forward_expand(gf, K_lin);
+        ggml_build_forward_expand(gf, V_lin);
+        if (z_lin != nullptr) {
+            ggml_build_forward_expand(gf, z_lin);
+        }
+        if (lat_h != nullptr) {
+            ggml_build_forward_expand(gf, lat_h);
+        }
+        if (a_lin != nullptr) {
+            ggml_build_forward_expand(gf, a_lin);
+        }
+        if (b_lin != nullptr) {
+            ggml_build_forward_expand(gf, b_lin);
+        }
+
         ggml_tensor * Q_raw  = ggml_view_3d(ctx0, Q_full, n_hd, n_head, B,
                 ggml_element_size(Q_full) * n_hd * 2,
                 ggml_element_size(Q_full) * n_hd * 2 * n_head, 0);
@@ -4593,12 +4688,12 @@ llama_model_dspine::graph::graph(const llama_model & model, const llm_graph_para
                 ext_factor, attn_factor, beta_fast, beta_slow);
         Q = ggml_mul(ctx0, Q, dl.qsa_q_scale); // [n_hd, n_head, B]
 
-        ggml_tensor * K_blk = ggml_reshape_3d(ctx0, ggml_mul_mat(ctx0, layer.wk, kv_in), n_hd, n_head_kv, B);
+        ggml_tensor * K_blk = ggml_reshape_3d(ctx0, K_lin, n_hd, n_head_kv, B);
         K_blk = build_rms_norm_w(ctx0, K_blk, layer.attn_k_norm, eps);
         K_blk = ggml_rope_ext(ctx0, K_blk, inp->t_pos, nullptr,
                 n_rot, GGML_ROPE_TYPE_NEOX, n_ctx_orig, freq_base, freq_scale,
                 ext_factor, attn_factor, beta_fast, beta_slow);
-        ggml_tensor * V_blk = ggml_reshape_3d(ctx0, ggml_mul_mat(ctx0, layer.wv, kv_in), n_hd, n_head_kv, B);
+        ggml_tensor * V_blk = ggml_reshape_3d(ctx0, V_lin, n_hd, n_head_kv, B);
 
         // When target KV cache uses Hadamard rotation (e.g. quantized Q8_0/Q4_0 KV), K_pre/V_pre
         // fetched from tgt_kv->get_{k,v}_raw() are already stored as H_k*K_pre / H_v*V_pre.
@@ -4662,7 +4757,6 @@ llama_model_dspine::graph::graph(const llama_model & model, const llm_graph_para
         ggml_tensor * Q_p = ggml_permute(ctx0, Q, 0, 2, 1, 3); // [n_hd, B, n_head]
 
         const float   kq_scale  = 1.0f / std::sqrt((float) n_hd); // 0.0625
-        const int32_t gmode     = ds.gdn_modes[li];
         ggml_tensor * O_flat    = nullptr;
         ggml_tensor * qsa_stats = nullptr;
 
@@ -4795,8 +4889,7 @@ llama_model_dspine::graph::graph(const llama_model & model, const llm_graph_para
             ggml_tensor * q_sx     = ggml_reshape_3d(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, q_cat)), 3 + B, 2048, 1);
             ggml_tensor * q_conv   = ggml_silu(ctx0, ggml_ssm_conv(ctx0, q_sx, dl.gdn_conv_q)); // [2048, B, 1]
 
-            ggml_tensor * z      = ggml_reshape_4d(ctx0, ggml_mul_mat(ctx0, dl.gdn_in_proj_z, hn_conv), 128, 32, B, 1);
-            ggml_tensor * lat_h  = dl.clsm_h_down != nullptr ? ggml_mul_mat(ctx0, dl.clsm_h_down, hn_conv) : nullptr;
+            ggml_tensor * z      = ggml_reshape_4d(ctx0, z_lin, 128, 32, B, 1);
             ggml_tensor * gdn_o  = nullptr;
 
             if (gmode == 1) {
@@ -4854,15 +4947,16 @@ llama_model_dspine::graph::graph(const llama_model & model, const llm_graph_para
                 ggml_tensor * v_4d  = ggml_view_4d(ctx0, kv_c, 128, 32, B, 1,
                         128 * sizeof(float), nb1_kv, nb1_kv * (size_t) B, 2048 * sizeof(float));
 
-                ggml_tensor * a_lin = ggml_mul_mat(ctx0, dl.gdn_in_proj_a, hn_conv); // [32, 7]
-                ggml_tensor * b_lin = ggml_mul_mat(ctx0, dl.gdn_in_proj_b, hn_conv); // [32, 7]
-                ggml_tensor * g_val = ggml_mul(ctx0, ggml_softplus(ctx0, ggml_add(ctx0, a_lin, dl.gdn_dt_bias)), dl.gdn_a); // [32, 7]
+                ggml_tensor * g_val = ggml_mul(ctx0, ggml_softplus(ctx0, ggml_add(ctx0, a_lin, dl.gdn_dt_bias)), dl.gdn_a); // [32, B]
                 ggml_tensor * g_4d  = ggml_reshape_4d(ctx0, g_val, 1, 32, B, 1);
                 ggml_tensor * b_4d  = ggml_reshape_4d(ctx0, ggml_sigmoid(ctx0, b_lin), 1, 32, B, 1);
 
-                // Keep both L2_NORM ops immediately adjacent to GATED_DELTA_NET so HTP_FUSE_L2_NORM_GDN fuses them.
+                // Keep both L2_NORM ops immediately adjacent to GATED_DELTA_NET so HTP_FUSE_L2_NORM_GDN fuses them,
+                // and expand a_lin/b_lin before g_4d so GDN_GATE_PREP + SIGMOID(b_lin) stay adjacent for GDN_GATE_BETA.
                 ggml_build_forward_expand(gf, q_conv);
                 ggml_build_forward_expand(gf, kv_c);
+                ggml_build_forward_expand(gf, a_lin);
+                ggml_build_forward_expand(gf, b_lin);
                 ggml_build_forward_expand(gf, g_4d);
                 ggml_build_forward_expand(gf, b_4d);
                 if (!htp_gdn_direct) {
@@ -4925,8 +5019,8 @@ llama_model_dspine::graph::graph(const llama_model & model, const llm_graph_para
             ggml_tensor * hq_n   = build_rms_norm_w(ctx0, h_snd, dl.bridge_read_norm, eps);        // [H, 6]
             ggml_tensor * hn_7   = build_rms_norm_w(ctx0, h,     dl.bridge_state_norm, eps);       // [H, 7]
 
-            ggml_tensor * v_act  = ggml_mul(ctx0,
-                    ggml_silu(ctx0, ggml_mul_mat(ctx0, dl.bridge_read_gate, hq_n)),
+            ggml_tensor * v_act  = ggml_swiglu_split(ctx0,
+                    ggml_mul_mat(ctx0, dl.bridge_read_gate, hq_n),
                     ggml_mul_mat(ctx0, dl.bridge_read_down, hq_n)); // [384, 6]
             ggml_tensor * r_sc   = ggml_view_1d(ctx0, ds.bridge_read_res_scale, 1, (size_t) hop * sizeof(float));
             ggml_tensor * h_q    = ggml_add(ctx0, hq_n, ggml_mul(ctx0, ggml_mul_mat(ctx0, dl.bridge_read_up, v_act), r_sc)); // [H, 6]
@@ -4983,8 +5077,8 @@ llama_model_dspine::graph::graph(const llama_model & model, const llm_graph_para
         ggml_tensor * mk      = ggml_mul_mat(ctx0, layer.dflash_ffn_conv_proj, hn);
         ggml_tensor * mlp_in  = build_dspine_conv2(*this, hn, mk, layer.dflash_ffn_conv_base, 0);
 
-        ggml_tensor * mlp_act = ggml_mul(ctx0,
-                ggml_silu(ctx0, ggml_mul_mat(ctx0, layer.ffn_gate, mlp_in)),
+        ggml_tensor * mlp_act = ggml_swiglu_split(ctx0,
+                ggml_mul_mat(ctx0, layer.ffn_gate, mlp_in),
                 ggml_mul_mat(ctx0, layer.ffn_up, mlp_in));
         ggml_tensor * mo      = ggml_mul_mat(ctx0, layer.ffn_down, mlp_act);
         ggml_tensor * mo_fin  = build_dspine_conv2(*this, mo, mk, layer.dflash_ffn_conv_base, 1);
@@ -4997,8 +5091,8 @@ llama_model_dspine::graph::graph(const llama_model & model, const llm_graph_para
             // 2D. Inter-Layer QSP-Bridge Hop (L0->L1 .. L3->L4)
             ggml_tensor * h_snd  = ggml_cont(ctx0, ggml_view_2d(ctx0, h, H, S_snd, h->nb[1], 0)); // [H, 6]
             ggml_tensor * hq_n   = build_rms_norm_w(ctx0, h_snd, dl.bridge_read_norm, eps);        // [H, 6]
-            ggml_tensor * v_act  = ggml_mul(ctx0,
-                    ggml_silu(ctx0, ggml_mul_mat(ctx0, dl.bridge_read_gate, hq_n)),
+            ggml_tensor * v_act  = ggml_swiglu_split(ctx0,
+                    ggml_mul_mat(ctx0, dl.bridge_read_gate, hq_n),
                     ggml_mul_mat(ctx0, dl.bridge_read_down, hq_n)); // [384, 6]
             ggml_tensor * r_sc   = ggml_view_1d(ctx0, ds.bridge_read_res_scale, 1, (size_t) li * sizeof(float));
             ggml_tensor * h_q    = ggml_add(ctx0, hq_n, ggml_mul(ctx0, ggml_mul_mat(ctx0, dl.bridge_read_up, v_act), r_sc)); // [H, 6]
@@ -5119,6 +5213,17 @@ llama_model_dspine::graph::graph(const llama_model & model, const llm_graph_para
             // CLSM-DFlash direct host reranker (Markov Selector / MiniTail-GRU / Hybrid):
             // keep only TOP_K + GET_ROWS(unary) (+ optional selector_hidden) on the draft device
             // (zero HTP->CPU graph split), and run the 7-step walk directly on host CPU.
+            if (use_selector) {
+                // Hoist sel_gate adjacent to p1_logits (shared input h_raw) BEFORE TOP_K + GET_ROWS
+                // so HTP fuses {lm_head_p1, dflash_selector_hidden} into a 2-weight MUL_MAT_NX
+                // while keeping TOP_K + GET_ROWS strictly adjacent for HTP_FUSE_TOP_K_VALUES.
+                ggml_build_forward_expand(gf, p1_logits);
+                ggml_tensor * sel_gate = ggml_mul_mat(ctx0, model.dflash_selector_hidden, h_raw); // F32 [rank, B]
+                ggml_set_output(sel_gate);
+                res->t_dspine_sel_gate = sel_gate;
+                ggml_build_forward_expand(gf, sel_gate);
+            }
+
             const int64_t raw_top_k = params.dspine_sel_topk > 0
                     ? (int64_t) params.dspine_sel_topk
                     : (use_minitail
@@ -5136,12 +5241,6 @@ llama_model_dspine::graph::graph(const llama_model & model, const llm_graph_para
             ggml_build_forward_expand(gf, sel_cand);
             ggml_build_forward_expand(gf, sel_unary);
 
-            if (use_selector) {
-                ggml_tensor * sel_gate = ggml_mul_mat(ctx0, model.dflash_selector_hidden, h_raw); // F32 [rank, B]
-                ggml_set_output(sel_gate);
-                res->t_dspine_sel_gate = sel_gate;
-                ggml_build_forward_expand(gf, sel_gate);
-            }
             if (use_minitail && res->t_dspine_h_raw == nullptr) {
                 ggml_set_output(h_raw);
                 res->t_dspine_h_raw = h_raw;
@@ -5262,8 +5361,8 @@ llama_model_dspine::graph::graph(const llama_model & model, const llm_graph_para
             tcat = ggml_concat(ctx0, hn_s, en_s, 0); // [2*H, 1]
         }
 
-        ggml_tensor * sw_act = ggml_mul(ctx0,
-                ggml_silu(ctx0, ggml_mul_mat(ctx0, ds.tail_gate_proj, tcat)),
+        ggml_tensor * sw_act = ggml_swiglu_split(ctx0,
+                ggml_mul_mat(ctx0, ds.tail_gate_proj, tcat),
                 ggml_mul_mat(ctx0, ds.tail_up_proj, tcat));
         ggml_tensor * sw_del = ggml_mul_mat(ctx0, ds.tail_down_proj, sw_act); // [H, 1]
 
