@@ -285,6 +285,63 @@ llama_context_ptr make_ctx(llama_model * model, bool paged_kv = false) {
     return ctx;
 }
 
+void test_runtime_boundaries() {
+    auto model = make_synthetic_qwen4_model(/*n_layer=*/ 8, /*n_ctx_train=*/ 512, /*seed=*/ 20261216, /*with_ple=*/ true);
+    auto ctx = make_ctx(model.get(), /*paged_kv=*/ true);
+
+    llama_token token = 1;
+    llama_seq_id seq_id = 0;
+    llama_seq_id * valid_seq_rows[] = { &seq_id };
+
+    // A single sequence row remains valid when n_seq_id is omitted.
+    llama_batch missing_n_seq_id = {
+        1, &token, nullptr, nullptr, nullptr, valid_seq_rows, nullptr,
+    };
+    CHECK(llama_decode(ctx.get(), missing_n_seq_id) == 0,
+          "decode accepts a valid single sequence row without n_seq_id");
+
+    // A non-zero sequence count never permits a null row, through either public entry point.
+    int32_t n_seq_id[] = { 1 };
+    llama_seq_id * null_seq_rows[] = { nullptr };
+    llama_batch null_seq_row = {
+        1, &token, nullptr, nullptr, n_seq_id, null_seq_rows, nullptr,
+    };
+    CHECK(llama_decode(ctx.get(), null_seq_row) == -1,
+          "decode rejects a null sequence row");
+    CHECK(llama_encode(ctx.get(), null_seq_row) == -1,
+          "encode rejects a null sequence row");
+
+    llama_memory_clear(ctx->get_memory(), true);
+    const std::vector<llama_token> prompt = { 1, 7, 13 };
+    REQUIRE(!decode_and_get_logits(ctx.get(), prompt, 0).empty(), "runtime boundary prompt decoded");
+
+    auto * hybrid = dynamic_cast<llama_memory_hybrid *>(ctx->get_memory());
+    REQUIRE(hybrid != nullptr, "expected hybrid memory");
+    auto * recurrent = hybrid->get_mem_recr();
+    REQUIRE(recurrent != nullptr, "expected recurrent memory");
+
+    constexpr llama_state_seq_flags flags = LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY;
+    const size_t state_size = llama_state_seq_get_size_ext(ctx.get(), 0, flags);
+    REQUIRE(state_size > sizeof(uint32_t) * 3, "recurrent sequence state has a cell count");
+    std::vector<uint8_t> state(state_size);
+    REQUIRE(llama_state_seq_get_data_ext(ctx.get(), state.data(), state.size(), 0, flags) == state_size,
+            "recurrent sequence state saved");
+
+    const llama_pos original_pos = llama_memory_seq_pos_max(ctx->get_memory(), 0);
+    const size_t cell_count_offset = sizeof(uint32_t) * 2;
+    auto check_rejected_count = [&](uint32_t cell_count, const char * description) {
+        std::vector<uint8_t> corrupted = state;
+        std::memcpy(corrupted.data() + cell_count_offset, &cell_count, sizeof(cell_count));
+        CHECK(llama_state_seq_set_data_ext(ctx.get(), corrupted.data(), corrupted.size(), 0, flags) == 0,
+              description);
+        CHECK(llama_memory_seq_pos_max(ctx->get_memory(), 0) == original_pos,
+              "rejected recurrent state preserves the existing sequence");
+    };
+
+    check_rejected_count(recurrent->size + 1, "state with one cell beyond the cache is rejected");
+    check_rejected_count(UINT32_MAX, "state with an oversized cell count is rejected");
+}
+
 void test_deferred_commit_exact_parity() {
     auto model = make_synthetic_qwen4_model(/*n_layer=*/ 8, /*n_ctx_train=*/ 512, /*seed=*/ 20261215, /*with_ple=*/ true);
 
@@ -475,6 +532,7 @@ void test_deferred_commit_exact_parity() {
 
 int main() {
     ggml_backend_load_all();
+    test_runtime_boundaries();
     test_deferred_commit_exact_parity();
     std::printf("test-gdn-deferred-commit: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

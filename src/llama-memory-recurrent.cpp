@@ -1290,8 +1290,16 @@ void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq
 }
 
 void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    state_read_rejected_without_mutation_ = false;
+
     uint32_t cell_count;
     io.read(&cell_count, sizeof(cell_count));
+
+    if (seq_id != -1 && cell_count > size) {
+        state_read_rejected_without_mutation_ = true;
+        LLAMA_LOG_ERROR("%s: not enough cells in kv cache\n", __func__);
+        throw std::runtime_error("failed to restore kv cache");
+    }
 
     bool res = true;
 
@@ -1524,6 +1532,11 @@ void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::
 bool llama_memory_recurrent::state_read_meta(llama_io_read_i & io, uint32_t cell_count, llama_seq_id dest_seq_id) {
     if (dest_seq_id != -1) {
         // single sequence
+        if (cell_count > size) {
+            LLAMA_LOG_ERROR("%s: not enough cells in kv cache\n", __func__);
+            return false;
+        }
+
         seq_rm(dest_seq_id, -1, -1);
 
         if (cell_count == 0) {
