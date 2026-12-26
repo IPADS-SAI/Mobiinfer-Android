@@ -138,9 +138,9 @@ struct scoped_wave_units {
 // Each caller owns a pool; prefetch never competes with main-path jobs here.
 class moe_io_pool {
     std::mutex call_mutex, mutex;
-    std::condition_variable go, done;
+    std::condition_variable go, done, idle;
     std::vector<std::thread> threads;
-    std::function<void()> job;
+    std::vector<std::function<void()>> jobs;
     uint64_t generation = 0;
     int active = 0, remaining = 0;
     int max_threads_cap = 0;
@@ -150,7 +150,6 @@ class moe_io_pool {
     int io_nice_cfg = 0;
     bool quit = false;
     bool unavailable = false;
-    bool async_inflight = false;
 
     void stop() {
         { std::lock_guard<std::mutex> lock(mutex); quit = true; }
@@ -173,7 +172,7 @@ class moe_io_pool {
                         if (quit) return;
                         seen = generation;
                         if (id >= active) continue;
-                        auto fn = job;
+                        auto fn = std::move(jobs[(size_t) id]);
                         lock.unlock();
                         fn();
                         lock.lock();
@@ -195,51 +194,44 @@ public:
     ~moe_io_pool() { stop(); }
     bool pool_enabled() const { return enabled_cfg; }
     bool run(int count, const std::function<void()> & fn) {
+        if (!start(count, fn)) return false;
+        wait();
+        return true;
+    }
+    // Pair each successful start with one wait. A decode abort can join the
+    // generation on a different thread, so no mutex stays locked across calls.
+    bool start(int count, const std::function<void()> & fn) {
         if (!pool_enabled()) return false;
         std::lock_guard<std::mutex> caller(call_mutex);
         if (unavailable || !ensure_threads()) return false;
         const int n = std::min(count, (int) threads.size());
         if (n <= 0) return false;
-        std::unique_lock<std::mutex> lock(mutex);
-        active = remaining = n;
-        job = fn;
-        ++generation;
-        go.notify_all();
-        done.wait(lock, [&]() { return remaining == 0; });
-        job = nullptr;
-        return true;
-    }
-    // Non-blocking launch paired with wait() — single caller only (holds call_mutex until wait()).
-    bool start(int count, const std::function<void()> & fn) {
-        if (!pool_enabled()) return false;
-        call_mutex.lock();
-        if (unavailable || !ensure_threads()) {
-            call_mutex.unlock();
-            return false;
-        }
-        const int n = std::min(count, (int) threads.size());
-        if (n <= 0) {
-            call_mutex.unlock();
-            return false;
-        }
         {
             std::unique_lock<std::mutex> lock(mutex);
+            // Only one submitter can wait here. The previous generation belongs
+            // to its caller until wait() consumes it, even after the last worker exits.
+            idle.wait(lock, [&]() { return jobs.empty(); });
+            // Prepare independent callbacks before publishing the generation. Only the
+            // caller can see allocation/copy failures. Workers take their job by move.
+            jobs.reserve((size_t) n);
+            try {
+                for (int i = 0; i < n; ++i) jobs.emplace_back(fn);
+            } catch (...) {
+                jobs.clear();
+                throw;
+            }
             active = remaining = n;
-            job = fn;
             ++generation;
-            async_inflight = true;
         }
         go.notify_all();
         return true;
     }
     void wait() {
-        {
-            std::unique_lock<std::mutex> lock(mutex);
-            done.wait(lock, [&]() { return remaining == 0; });
-            job = nullptr;
-            async_inflight = false;
-        }
-        call_mutex.unlock();
+        std::unique_lock<std::mutex> lock(mutex);
+        done.wait(lock, [&]() { return remaining == 0; });
+        jobs.clear();
+        lock.unlock();
+        idle.notify_one();
     }
 };
 
