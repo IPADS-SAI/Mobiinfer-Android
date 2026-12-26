@@ -922,7 +922,8 @@ bool common_sampler_is_greedy_argmax_eligible(const struct common_sampler * gsmp
            gsmpl->fast_greedy &&
            gsmpl->grmr == nullptr &&
            gsmpl->rbudget == nullptr &&
-           gsmpl->params.n_probs == 0;
+           gsmpl->params.n_probs == 0 &&
+           !q4_rs_rows_probe_enabled();
 }
 
 llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first) {

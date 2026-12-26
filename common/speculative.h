@@ -115,6 +115,9 @@ void common_speculative_ddtree_record_branch_win(common_speculative * spec);
 // after target verify sampling so only the accepted prefix rows are encoded/injected.
 bool common_speculative_can_defer_process(const common_speculative * spec);
 
+// true if any implementation consumes full target logits after sampling
+bool common_speculative_need_target_logits(const common_speculative * spec);
+
 // true if any implementation requires target post-norm embeddings to be extracted
 bool common_speculative_need_embd(common_speculative * spec);
 

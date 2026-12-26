@@ -1226,6 +1226,10 @@ enum llama_pooling_type llama_context::pooling_type() const {
 }
 
 float * llama_context::get_logits() {
+    // An argmax-only decode leaves the previous batch's host logits untouched.
+    if (greedy_argmax.valid) {
+        return nullptr;
+    }
     output_reorder();
 
     return logits.data;
@@ -1261,6 +1265,9 @@ int64_t llama_context::output_resolve_row(int32_t i) const {
 }
 
 float * llama_context::get_logits_ith(int32_t i) {
+    if (greedy_argmax.valid) {
+        return nullptr;
+    }
     output_reorder();
 
     try {
@@ -1553,6 +1560,9 @@ size_t llama_context::get_sampled_candidates_count(int32_t idx) {
 }
 
 size_t llama_context::get_sampled_logits_count(int32_t idx) {
+    if (greedy_argmax.valid) {
+        return 0;
+    }
     output_reorder();
 
     if (dspark_sl.valid) {
@@ -3133,7 +3143,6 @@ int llama_context::encode(const llama_batch & batch_inp) {
     dflash_sel.valid = false;
     dspark_sl.valid  = false;
     greedy_argmax.valid = false;
-    greedy_argmax.async_pending = false;
 
     // MTP hook batches carry both token (next-token id) and embd (h_pre_norm row),
     // so accept either present rather than requiring exactly one.
@@ -3479,7 +3488,6 @@ int llama_context::decode(const llama_batch & batch_inp) {
     dflash_sel.valid = false;
     dspark_sl.valid  = false;
     greedy_argmax.valid = false;
-    greedy_argmax.async_pending = false;
 
     if (batch_inp.n_tokens == 0) {
         LLAMA_LOG_ERROR("decode: n_tokens == 0\n");
@@ -3495,6 +3503,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
                 ctx->aux_decode_abort();
                 ctx->dflash_sel.valid = false;
                 ctx->dspark_sl.valid  = false;
+                ctx->greedy_argmax.valid = false;
             }
         }
     } aux_guard{this};
@@ -3952,10 +3961,14 @@ int llama_context::decode_extract_logits(const llm_graph_result * res, const lla
             return -1;
         }
         if (!greedy_argmax.valid) {
+            // The caller may have skipped the previous decode's asynchronous readback.
+            // Each ubatch in this decode writes a disjoint slice of the same allocation.
+            if (greedy_argmax.async_pending) {
+                synchronize();
+            }
             greedy_argmax.tokens.assign((size_t) n_outputs_all, LLAMA_TOKEN_NULL);
-        } else if ((int64_t) greedy_argmax.tokens.size() < n_outputs_all) {
-            greedy_argmax.tokens.resize((size_t) n_outputs_all, LLAMA_TOKEN_NULL);
         }
+        GGML_ASSERT((int64_t) greedy_argmax.tokens.size() == n_outputs_all);
         GGML_ASSERT(n_outputs_prev + n_outputs <= n_outputs_all);
         ggml_backend_tensor_get_async(
                 backend_arg, t_argmax,
@@ -5166,7 +5179,8 @@ void llama_context::output_reorder() {
         return;
     }
 
-    if (dspark_sl.valid && dspark_sl.async_pending) {
+    if ((dspark_sl.valid && dspark_sl.async_pending) ||
+        (greedy_argmax.valid && greedy_argmax.async_pending)) {
         synchronize();
     }
 
@@ -5177,7 +5191,7 @@ void llama_context::output_reorder() {
         const uint64_t i0 = output_swaps[s].i0;
         const uint64_t i1 = output_swaps[s].i1;
 
-        if (logits.size > 0) {
+        if (logits.size > 0 && !greedy_argmax.valid) {
             for (uint64_t k = 0; k < n_vocab; k++) {
                 std::swap(logits.data[i0*n_vocab + k], logits.data[i1*n_vocab + k]);
             }
