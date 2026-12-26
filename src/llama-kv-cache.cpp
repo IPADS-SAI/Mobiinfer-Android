@@ -3503,6 +3503,7 @@ size_t llama_kv_cache::reclaim_trailing_pages(uint32_t min_free_pages_to_shrink)
     // A sublease shrinking leaves the parent DMA buffer mapped. Only
     // standalone allocations and confirmed whole-frame drops count here.
     auto exclusive = [&]() {
+        if (flash_streaming) return stream_backend_bytes();
         size_t n = 0;
         for (const auto & g : storage_groups) n += g.buf.owned_bytes();
         return n;

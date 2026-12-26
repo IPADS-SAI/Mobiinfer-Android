@@ -39,6 +39,7 @@
 #include "../src/llama-kv-cache.h"
 #include "../src/llama-memory-hybrid-idx.h"
 #include "../src/llama-model-saver.h"
+#include "../src/llama-moe-slot.h"
 
 #include <algorithm>
 #include <atomic>
@@ -1020,6 +1021,41 @@ static void test_streaming_interior_hole_reuse(const std::string & tmp_dir) {
     check(dmax == 0.0f && got2 == ref2, "Test 9 post-restore decode after hole reuse 0.000e+00");
 }
 
+static void test_streaming_trim_with_physical_pool(const std::string & tmp_dir) {
+    reset_pressure_env();
+    auto gguf_ctx = build_llama_gguf(/*n_layer=*/6, /*n_ctx=*/1024);
+    auto model = init_cpu_model(gguf_ctx.get(), 910);
+    if (!model) {
+        throw std::runtime_error("failed to create Flash KV trim model");
+    }
+
+    // Use a real owner with no borrowed frames on CPU. The streaming K/V
+    // buffers are exclusive even when a physical pool is attached.
+    llama_moe_slot_runtime owner(*model);
+    auto cparams = make_qwen4_cparams(1024, GGML_TYPE_F16, /*paged=*/true, /*page_size=*/256);
+    llama_context_ptr ctx(llama_init_from_model(model.get(), cparams));
+    auto * kv = ctx ? dynamic_cast<llama_kv_cache *>(ctx->get_memory()) : nullptr;
+    if (!kv || !kv->is_paged()) {
+        throw std::runtime_error("expected a paged attention cache for Flash KV trim");
+    }
+    kv->physical_pool = &owner;
+    llama_context_set_kv_offload_dir(ctx.get(), tmp_dir.c_str());
+    decode_tokens_and_get_last_logits(ctx.get(), model.get(), { 1, 2, 3, 4 }, 0);
+    if (!llama_context_kv_flash_offload(ctx.get(), false) || !kv->is_flash_streaming()) {
+        throw std::runtime_error("failed to activate Flash KV streaming for trim");
+    }
+
+    const size_t initial = sum_memory_breakdown(kv);
+    check(kv->reserve(1024), "Flash KV staging reserve succeeded");
+    const size_t grown = sum_memory_breakdown(kv);
+    const size_t freed = kv->trim();
+    const size_t remaining = sum_memory_breakdown(kv);
+    check(grown > initial && remaining == initial, "Flash KV staging grew and shrank to its original size");
+    check(freed > 0 && grown > remaining && freed == grown - remaining,
+          "Tier 1 credits the exact streaming K/V bytes released with a physical pool");
+    check(kv->trim() == 0, "repeated trim cannot credit the same streaming buffers twice");
+}
+
 // ---------------------------------------------------------------------------
 // Test 10: Cascade STREAMING -> IDLE_EVICT + Live Growth Tracking (P1-2) + Auto-Restore
 // ---------------------------------------------------------------------------
@@ -1695,6 +1731,7 @@ int main() {
         test_streaming_speculative_verify_rollback(tmp_dir);
         test_idle_evict_seq_rm_invalidation(tmp_dir);
         test_streaming_interior_hole_reuse(tmp_dir);
+        test_streaming_trim_with_physical_pool(tmp_dir);
         test_cascade_streaming_to_idle_evict(tmp_dir);
         test_concurrent_stats_polling_stress(tmp_dir);
         test_chunked_flash_streaming_transfer_lossless(tmp_dir);
