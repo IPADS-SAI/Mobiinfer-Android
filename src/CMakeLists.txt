@@ -63,6 +63,11 @@ add_library(llama
             llama-moe-slot-prefill.cpp
             llama-moe-slot-dsp.cpp
             llama-moe-slot-prefetch.cpp
+            llama-moe-slot-process.cpp
+            llama-moe-slot-decode.cpp
+            llama-moe-slot-prefill-exec.cpp
+            llama-moe-slot-lookahead.cpp
+            llama-moe-slot-step.cpp
             llama-model-loader.cpp
             llama-model-saver.cpp
             llama-model.cpp
