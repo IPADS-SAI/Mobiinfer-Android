@@ -587,7 +587,7 @@ class ModelManagerActivity : AppCompatActivity() {
             modelLoaded = engine.isModelLoaded,
             contextSizeTokens = LlamaEngine.getContextSize(appCtx),
             maxContextSizeTokens = LlamaEngine.getMaxContextSize(appCtx),
-            speculativeMode = BenchmarkRunner.resolveSpeculativeLabel(appCtx, activeModel),
+            speculativeMode = BenchmarkRunner.resolveSpeculativeLabel(engine.activeDraftFamilyFor(activeModel.id)),
             elasticResizeEnabled = LlamaEngine.isElasticResizeEnabled(appCtx),
             kvSnapshotEnabled = LlamaEngine.isKvSnapshotEnabled(appCtx),
             kvSnapshotEntryCount = kvStats.entryCount,

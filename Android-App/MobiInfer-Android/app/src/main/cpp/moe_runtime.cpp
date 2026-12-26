@@ -2619,6 +2619,12 @@ bool MoeRuntime::start() {
                  impl->vision_path.c_str());
         }
     }
+    // Capture this once on the server owner thread, after all load retries.
+    const auto & speculation = impl->params.speculative;
+    impl->active_draft_family = mobiinfer::active_draft_family(
+        impl->dspark, impl->server->get_draft_context() != nullptr, speculation.draft.n_max,
+        speculation.types.empty() ? "" : common_speculative_type_to_str(speculation.types.front()),
+        speculation.draft.mparams.path);
     llama_context * loaded_ctx = impl->server->get_llama_context();
     auto & pressure = mobiinfer::pressure_controller();
     pressure.apply_kv_offload_dir(loaded_ctx);
@@ -2664,7 +2670,7 @@ bool MoeRuntime::start() {
         summary.cache_slots   = impl->cache_slots;
         summary.prefetch      = impl->prefetch;
         summary.ubatch        = impl->params.n_ubatch;
-        summary.draft_n_max   = impl->dspark ? impl->params.speculative.draft.n_max : 0;
+        summary.draft_n_max   = impl->active_draft_family.empty() ? 0 : speculation.draft.n_max;
         summary.guarded_envs  = impl->env_guard.size();
         LOGi("%s", mobiinfer::format_android_effective_config(summary).c_str());
     }
@@ -3385,6 +3391,7 @@ MoeWindowStats MoeRuntime::moeWindowStats() const {
     } else {
         stats = mobiinfer::populate_moe_window_stats(nullptr, {});
     }
+    stats.active_draft_family = impl->active_draft_family;
     if (stats.context_size <= 0 && impl->params.n_ctx > 0) {
         stats.context_size = impl->params.n_ctx;
     }

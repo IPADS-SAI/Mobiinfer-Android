@@ -615,6 +615,8 @@ class LlamaEngine private constructor(
     @Volatile
     private var loadedKvPaged = false
     @Volatile
+    private var loadedDraftFamily: String? = null
+    @Volatile
     private var loadedContextSize = 0
     @Volatile
     private var loadedRequestedContextSize = 0
@@ -1366,6 +1368,7 @@ class LlamaEngine private constructor(
                     )
                 }
                 loadedKvPaged = authoritativeKvPaged
+                loadedDraftFamily = MemoryPressureController.parseActiveDraftFamily(statsJson)
                 val actualBackend = runCatchingNonCancellation { RuntimeBackend.fromNativeCode(nativeGetActiveBackend()) }
                     .getOrDefault(getActiveBackend())
                 val rawActualDesc = runCatchingNonCancellation { nativeGetBackendDescription() }
@@ -1435,6 +1438,7 @@ class LlamaEngine private constructor(
                 loadedRequestedContextSize = 0
                 loadedMemoryBudgetMb = 0
                 loadedKvPaged = false
+                loadedDraftFamily = null
                 _mmprojLoaded = false
                 loadedModelIsMoe = false
                 loadedDenseUsingEmbeddedServer = false
@@ -2405,6 +2409,7 @@ class LlamaEngine private constructor(
         loadedElasticResize = false
         loadedMemoryBudgetMb = 0
         loadedKvPaged = false
+        loadedDraftFamily = null
         loadedContextSize = 0
         loadedRequestedContextSize = 0
     }
@@ -3028,6 +3033,9 @@ class LlamaEngine private constructor(
     val currentLoadedContextSize: Int
         get() = loadedContextSize
 
+    internal fun activeDraftFamilyFor(modelId: String): String? =
+        loadedDraftFamily.takeIf { loadedModelId == modelId }
+
     fun getLoadedContextSize(): Int? = loadedContextSize.takeIf { it > 0 }
     fun getLoadedRequestedContextSize(): Int? = loadedRequestedContextSize.takeIf { it > 0 }
     fun getLoadedElasticResize(): Boolean? = if (loadedMemoryBudgetMb > 0) loadedElasticResize else null
@@ -3646,6 +3654,7 @@ class LlamaEngine private constructor(
                         loadedElasticResize = false
                         loadedMemoryBudgetMb = 0
                         loadedKvPaged = false
+                        loadedDraftFamily = null
                         loadedContextSize = 0
                         loadedRequestedContextSize = 0
                         _readyForSystemPrompt = false
