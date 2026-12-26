@@ -41,6 +41,7 @@ llama_qwen4_kv_streamer::llama_qwen4_kv_streamer(const config & cfg) {
 llama_qwen4_kv_streamer::~llama_qwen4_kv_streamer() = default;
 
 size_t              llama_qwen4_kv_streamer::staging_ram_bytes()       const { return 0; }
+size_t              llama_qwen4_kv_streamer::staging_growth_peak_bytes(uint32_t) const { return 0; }
 size_t              llama_qwen4_kv_streamer::full_resident_ram_bytes() const { return 0; }
 size_t              llama_qwen4_kv_streamer::saved_ram_bytes()         const { return 0; }
 const std::string & llama_qwen4_kv_streamer::backing_path()            const { static const std::string empty; return empty; }
@@ -451,7 +452,37 @@ struct llama_qwen4_kv_streamer::impl {
 
     size_t staging_ram_bytes() const {
         std::lock_guard<std::mutex> lk(mu_);
-        return (size_t) cfg_.n_slots * (staging_k_slab_bytes_ + staging_v_slab_bytes_ + staging_idx_slab_bytes_);
+        // Failed shrink_to() keeps the old allocation. A failed growth can
+        // also leave only some of the slots resized.
+        size_t bytes = 0;
+        for (const auto & s : slots_) {
+            bytes += s.k_buf.cap + s.v_buf.cap + s.idx_buf.cap;
+        }
+        return bytes;
+    }
+
+    size_t staging_growth_peak_bytes(uint32_t required_tokens) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (required_tokens <= staging_cap_tokens_.load(std::memory_order_acquire)) {
+            return 0;
+        }
+        size_t new_k = 0, new_v = 0, new_idx = 0;
+        compute_staging_slabs(required_tokens, new_k, new_v, new_idx);
+        // Mirror ensure_staging_capacity(). Each resize_zero() allocates
+        // the new buffer before releasing its predecessor.
+        size_t growth = 0, peak = 0;
+        const auto account = [&](size_t old_cap, size_t new_size) {
+            if (new_size > old_cap) {
+                peak = std::max(peak, growth + new_size);
+                growth += new_size - old_cap;
+            }
+        };
+        for (const auto & s : slots_) {
+            account(s.k_buf.cap, new_k);
+            account(s.v_buf.cap, new_v);
+            account(s.idx_buf.cap, new_idx);
+        }
+        return peak;
     }
 
     size_t full_resident_ram_bytes() const {
@@ -2589,6 +2620,9 @@ llama_qwen4_kv_streamer::llama_qwen4_kv_streamer(const config & cfg)
 llama_qwen4_kv_streamer::~llama_qwen4_kv_streamer() = default;
 
 size_t              llama_qwen4_kv_streamer::staging_ram_bytes()       const { return impl_->staging_ram_bytes(); }
+size_t              llama_qwen4_kv_streamer::staging_growth_peak_bytes(uint32_t tokens) const {
+    return impl_->staging_growth_peak_bytes(tokens);
+}
 size_t              llama_qwen4_kv_streamer::full_resident_ram_bytes() const { return impl_->full_resident_ram_bytes(); }
 size_t              llama_qwen4_kv_streamer::saved_ram_bytes()         const { return impl_->saved_ram_bytes(); }
 const std::string & llama_qwen4_kv_streamer::backing_path()            const { return impl_->cfg_.backing_path; }

@@ -7461,7 +7461,7 @@ size_t llama_context::kv_flash_offload(bool idle_full_evict, bool already_synced
     if (!already_synced) {
         sync_backends_no_perf();
     }
-    const size_t live_prev_offloaded = sync_live_kv_offload_state();
+    (void) sync_live_kv_offload_state();
 
     const std::string dir = resolve_kv_offload_dir();
     const uint64_t seq    = g_kv_offload_file_seq.fetch_add(1, std::memory_order_relaxed);
@@ -7478,8 +7478,12 @@ size_t llama_context::kv_flash_offload(bool idle_full_evict, bool already_synced
             return 0;
         }
         llama_kv_cache * attn_kv = get_attn_kv_cache();
-        const size_t live_before = kv_memory_live_bytes(memory.get()) +
-                (attn_kv ? attn_kv->flash_streaming_host_bytes() : 0);
+        const auto usage = attn_kv ? attn_kv->flash_streaming_usage() : llama_kv_cache::stream_usage{};
+        const size_t backend_before = kv_memory_live_bytes(memory.get());
+        // Idle frees the current streaming footprint. The equivalent resident
+        // state excludes temporary host buffers, even when net savings hit zero.
+        const size_t live_before = backend_before + usage.host;
+        const size_t total_offloaded = backend_before + usage.backend_saved;
         if (live_before == 0) {
             return 0;
         }
@@ -7504,7 +7508,6 @@ size_t llama_context::kv_flash_offload(bool idle_full_evict, bool already_synced
             return 0;
         }
         std::string old_idle_path;
-        const size_t total_offloaded = live_prev_offloaded + live_before;
         {
             std::lock_guard<std::mutex> lk(pressure_stats_mu);
             if (!kv_pressure.idle_file_path.empty() && kv_pressure.idle_file_path != path) {
@@ -7701,10 +7704,12 @@ llama_pressure_stats llama_context::get_pressure_stats() const {
 
     const llama_kv_cache * attn_kv = get_attn_kv_cache();
     if (attn_kv) {
+        llama_kv_cache::stream_usage usage;
+        const auto sst = attn_kv->flash_streaming_stats(
+                mode_snap == LLAMA_KV_OFFLOAD_MODE_STREAMING ? &usage : nullptr);
         if (mode_snap == LLAMA_KV_OFFLOAD_MODE_STREAMING) {
             if (attn_kv->is_flash_streaming()) {
-                // Always report live post-growth savings while streaming is active.
-                st.kv_offloaded_bytes = attn_kv->flash_streaming_saved_bytes();
+                st.kv_offloaded_bytes = usage.saved();
             } else {
                 st.kv_offload_mode    = LLAMA_KV_OFFLOAD_MODE_NONE;
                 st.kv_offloaded_bytes = 0;
@@ -7713,7 +7718,6 @@ llama_pressure_stats llama_context::get_pressure_stats() const {
                 }
             }
         }
-        const auto sst = attn_kv->flash_streaming_stats();
         st.streamer_prefetch_io_us    = sst.prefetch_io_us;
         st.streamer_acquire_stall_us  = sst.acquire_stall_us;
         st.streamer_qsa_gather_us     = sst.qsa_gather_us;
@@ -8010,8 +8014,9 @@ int64_t llama_context::moe_pressure_step(int32_t low_mb, int32_t high_mb, int32_
             get_attn_kv_cache()->restore_flash_qsa_cache();
         }
         if (mode_cur != LLAMA_KV_OFFLOAD_MODE_NONE && !streaming_pinned) {
-            const size_t restore_bytes = live_offloaded;
-            const int64_t need_kv_kb = (int64_t) ((restore_bytes + 1023) / 1024);
+            const auto * attn_kv = mode_cur == LLAMA_KV_OFFLOAD_MODE_STREAMING ? get_attn_kv_cache() : nullptr;
+            const size_t peak_bytes = attn_kv ? attn_kv->flash_streaming_restore_peak_bytes() : live_offloaded;
+            const int64_t need_kv_kb = (int64_t) ((peak_bytes + 1023) / 1024);
             if (avail_kb < reserve_kb + need_kv_kb) {
                 reset_kv_restore_timer();
                 return finish(0);
@@ -8042,7 +8047,7 @@ int64_t llama_context::moe_pressure_step(int32_t low_mb, int32_t high_mb, int32_
                 }
             }
             if (restored) {
-                return finish(-(int64_t) restore_bytes);
+                return finish(-(int64_t) live_offloaded);
             }
             return finish(0);
         }
