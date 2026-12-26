@@ -368,10 +368,10 @@
 <string name="model_delete">Löschen</string>
 <string name="model_paused_progress">Pausiert · %1$d%%</string>
 <string name="model_ready_state">Heruntergeladen</string>
-<string name="model_retired_ready_state">Veraltet · Durch Q4_0 ersetzen</string>
+<string name="model_retired_ready_state">Veraltet · Zu Pure-NPU wechseln</string>
 <string name="model_retired_incomplete_state">Veraltet · Unvollständige Dateien (löschen, um Speicher freizugeben)</string>
 <string name="model_retired_incomplete_toast">Dieses veraltete Modell hat unvollständige lokale Dateien. Tippe auf Löschen, um Speicher freizugeben.</string>
-<string name="model_retired_download_disabled">Diese Modellstufe ist eingestellt und kann nicht mehr heruntergeladen werden. Nutze Q4_0 oder lösche alte Dateien, um Speicher freizugeben.</string>
+<string name="model_retired_download_disabled">Diese Modellstufe ist eingestellt und kann nicht mehr heruntergeladen werden. Wechsle zu Pure-NPU oder lösche alte Dateien, um Speicher freizugeben.</string>
 <string name="model_update_available_state">Alte Gewichte bereit (aktualisieren oder löschen)</string>
 <string name="model_update_confirm">Aktualisieren</string>
 <string name="model_not_downloaded_hint">Dieses Modell ist noch nicht heruntergeladen; beim Senden wirst du zum Download aufgefordert</string>
@@ -396,7 +396,7 @@
 <string name="model_desc_minicpm5_q3k">MiniCPM5-15B-A2.5B leichtgewichtiges On-Device-MoE (dichter Q4_K-Backbone + imatrix Q3_K Compact 27-schichtige Hexagon-Experten + DSpark-Q4_0-Entwurf, ~7,1 GB; passt auf Geräte mit 8–16 GB RAM)</string>
 <string name="model_desc_minicpm5_q40">MiniCPM5-15B-A2.5B Q4_0 hochpräzises On-Device-MoE (dichter Q4_K-Backbone + imatrix Q4_0 27-schichtige Hexagon-Experten + DSpark-Q4_0-Entwurf, ~8,9 GB; vollständig resident auf 12 GB+ oder mit elastischem Cache auf 8 GB+ RAM)</string>
 <string name="model_desc_minicpm5_q4km_std">MiniCPM5-15B-A2.5B Q4_K_M Standard-Single-File-GGUF (~9,1 GB, für Vulkan-GPU-/CPU-mmap-Inferenz ohne Snapdragon)</string>
-<string name="model_desc_qwen4_q4k_retired">Veraltet (durch Q4_0 ersetzt): vorhandene lokale Gewichte laufen weiterhin, oder tippe auf Löschen, um ~34,7 GB Speicher freizugeben.</string>
+<string name="model_desc_qwen4_q4k_retired">Veraltet (durch Pure-NPU IQ4 / IQ5 ersetzt): vorhandene lokale Gewichte laufen weiterhin, oder tippe auf Löschen, um ~34,7 GB Speicher freizugeben.</string>
 <string name="model_desc_qwen4_q2k">Qwen4-35B-A3B Q2_K schnell/kompakt (dichtes Fast-LES-Q4_0 + imatrix Q2_K 40-schichtige Experten + DFlash2-Q4_0-Entwurf, ~25,0 GB)</string>
 <string name="model_desc_qwen4_q2k_std">Qwen4-35B-A3B Q2_K Standard-Single-File-GGUF (~23,8 GB, für Vulkan-GPU-/CPU-mmap-Inferenz ohne Snapdragon)</string>
 <string name="model_desc_qwen35_35b_q2k">Qwen3.5 35B-A3B speichersparsames On-Device-MoE (Q2_K imatrix); lädt Hauptmodell, Vision-Projektor, DSpark-Entwurf und 41 Expertenschichten herunter</string>
