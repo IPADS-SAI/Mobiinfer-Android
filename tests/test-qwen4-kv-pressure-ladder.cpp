@@ -795,6 +795,194 @@ static void test_repeated_pressure_oscillation(const std::string & tmp_dir) {
     check(leftover == 0, "Test 6 zero leaked temp files after 10 oscillation cycles");
 }
 
+// Fail during or just after real hybrid apply, before any graph can write
+// new KV or recurrent state. Exercise decode's own error path.
+struct llama_context_test_access {
+    struct reject_after_apply final : llama_memory_hybrid_idx_context {
+        using llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context;
+
+        bool applied = false;
+        bool throw_after_apply = false;
+        uint32_t attn_pages = 0;
+        uint32_t idx_pages  = 0;
+        bool apply() override {
+            applied = llama_memory_hybrid_idx_context::apply();
+            attn_pages = get_attn()->get_kv()->get_n_pages_alloc();
+            idx_pages  = get_idx()->get_kv()->get_n_pages_alloc();
+            if (throw_after_apply) throw std::bad_alloc{};
+            return false;
+        }
+    };
+
+    static std::pair<uint32_t, uint32_t> reject_before_submit(llama_context * ctx, const llama_batch & batch,
+                                                             bool fail_idx_growth = false, bool throw_after_apply = false) {
+        ctx->synchronize();
+        const auto before = llama_perf_context(ctx);
+        llama_context::decode_batch_info info{};
+        llama_memory_context_ptr prepared;
+        if (ctx->decode_prepare_input(batch, {}, info) != 0 ||
+            ctx->decode_prepare_memory(batch, info.n_tokens_all, prepared) != 0) {
+            throw std::runtime_error("could not prepare rejection test batch");
+        }
+        auto & step = dynamic_cast<llama_memory_hybrid_idx_context &>(*prepared);
+        auto & mem = dynamic_cast<llama_memory_hybrid_idx &>(*ctx->get_memory());
+        llama_kv_cache::slot_info_vec_t attn, idx;
+        std::vector<llama_ubatch> ubatches;
+        do {
+            attn.push_back(step.get_attn()->get_current_sinfo());
+            idx.push_back(step.get_idx()->get_current_sinfo());
+            ubatches.push_back(step.get_ubatch());
+        } while (step.next());
+        if (fail_idx_growth) {
+            // Only the lookahead is out of range. The first ubatch's real slots
+            // remain valid for apply and rollback. No allocator failure needed.
+            if (idx.size() < 2) throw std::runtime_error("expected a second ubatch for IDX lookahead");
+            idx.back().idxs.at(0).back() = mem.get_mem_idx()->get_size();
+        }
+        reject_after_apply rejected(&mem, std::move(attn), std::move(idx), std::move(ubatches));
+        rejected.throw_after_apply = throw_after_apply;
+        int rc = 0;
+        try {
+            rc = ctx->decode_run_ubatches(&rejected, info, nullptr, nullptr);
+        } catch (const std::bad_alloc &) {
+            check(false, "Test 7 pre-submit allocation failure must not escape");
+        }
+        ctx->synchronize();
+        const auto after = llama_perf_context(ctx);
+        check(after.n_eval == before.n_eval && after.n_p_eval == before.n_p_eval,
+              "Test 7 rejected tokens are not evaluated tokens");
+        if (throw_after_apply) {
+            check(rejected.applied && rc == -2, "Test 7 allocation failure preserves the allocation error");
+        } else if (fail_idx_growth) {
+            check(!rejected.applied && rc == -3, "Test 7 IDX capacity failure rejects hybrid apply");
+        } else {
+            check(rejected.applied && rc == -3, "Test 7 rejected after a successful hybrid apply");
+        }
+        return {rejected.attn_pages, rejected.idx_pages};
+    }
+};
+
+static void test_presubmit_rejection(llama_model * model, const llama_context_params & params,
+                                    const std::vector<llama_token> & prompt, const std::string & tmp_dir) {
+    for (int rows : {1, 16}) {
+        for (bool partial : {false, true}) {
+            llama_context_ptr ref(llama_init_from_model(model, params));
+            llama_context_ptr ctx(llama_init_from_model(model, params));
+            llama_context_set_kv_offload_dir(ctx.get(), tmp_dir.c_str());
+            llama_pos pos = (llama_pos) prompt.size();
+            for (auto * c : {ref.get(), ctx.get()}) {
+                decode_tokens_and_get_last_logits(c, model, prompt, 0);
+            }
+            check(llama_context_kv_flash_offload(ctx.get(), false) > 0, "Test 7 rejection under streaming");
+            if (partial) {
+                for (auto * c : {ref.get(), ctx.get()}) {
+                    decode_tokens_and_get_last_logits(c, model, {11, 22, 33, 44}, pos);
+                    check(llama_memory_seq_rm(llama_get_memory(c), 0, pos + 2, -1), "Test 7 select earlier snapshot");
+                }
+                pos += 2;
+            }
+            auto & mem = dynamic_cast<llama_memory_hybrid_idx &>(*ctx->get_memory());
+            const auto old_rs = mem.get_mem_recr()->rs_idx.at(0);
+            llama_batch batch = llama_batch_init(rows, 0, 1);
+            for (int i = 0; i < rows; ++i) {
+                common_batch_add(batch, 55 + i, pos + i, {0}, i + 1 == rows);
+            }
+            llama_context_test_access::reject_before_submit(ctx.get(), batch, false, rows == 16 && partial);
+            const auto attn = mem.get_mem_attn()->seq_pos_max(0);
+            const auto idx  = mem.get_mem_idx()->seq_pos_max(0);
+            const auto recr = mem.get_mem_recr()->seq_pos_max(0);
+            check(attn == pos - 1 && idx == pos - 1 && recr == pos - 1, "Test 7 rejected rows leave all three positions intact");
+            check(mem.get_mem_recr()->rs_idx.at(0) == old_rs, "Test 7 rejected rows preserve the selected snapshot");
+            check(mem.get_qsa_identity_prefix_cells(0) <= (uint32_t) pos, "Test 7 QSA prefix excludes rejected rows");
+
+            const int retry = llama_decode(ctx.get(), batch);
+            const int control = llama_decode(ref.get(), batch);
+            llama_batch_free(batch);
+            std::printf("  [Pre-submit] rows=%d partial=%d expected=%d attn=%d idx=%d recr=%d retry=%d\n",
+                        rows, (int) partial, pos - 1, attn, idx, recr, retry);
+            check(control == 0 && retry == 0, "Test 7 retry at original position succeeds");
+            if (control == 0 && retry == 0) {
+                const size_t bytes = llama_vocab_n_tokens(llama_model_get_vocab(model)) * sizeof(float);
+                check(std::memcmp(llama_get_logits_ith(ctx.get(), -1), llama_get_logits_ith(ref.get(), -1), bytes) == 0,
+                      "Test 7 retry logits are bit-exact against an uninterrupted decode");
+            }
+        }
+    }
+}
+
+static void test_presubmit_page_growth(llama_model * model, const llama_context_params & params,
+                                       const std::vector<llama_token> & prompt) {
+    const char * pin = std::getenv("LLAMA_Q4_PIN_KV_WIDTH");
+    const bool had_pin = pin != nullptr;
+    const std::string old_pin = pin ? pin : "";
+    setenv("LLAMA_Q4_PIN_KV_WIDTH", "1", 1);
+    for (bool fail_idx : {false, true}) {
+        llama_context_ptr ref(llama_init_from_model(model, params));
+        llama_context_ptr ctx(llama_init_from_model(model, params));
+        const llama_pos pos = (llama_pos) prompt.size();
+        for (auto * c : {ref.get(), ctx.get()}) {
+            decode_tokens_and_get_last_logits(c, model, prompt, 0);
+        }
+        auto & mem = dynamic_cast<llama_memory_hybrid_idx &>(*ctx->get_memory());
+        auto * attn = mem.get_mem_attn();
+        auto * idx  = mem.get_mem_idx();
+        for (auto * kv : {attn, idx}) {
+            check(kv->get_page_size() == 256 && kv->get_n_pages_max() == 2 && kv->get_n_pages_alloc() == 1,
+                  "Test 7 paged RAM starts with one of two 256-cell pages");
+        }
+        const auto old_prefix = mem.get_qsa_identity_prefix_cells(0);
+        const auto old_bytes = attn->unified_bytes() + idx->unified_bytes();
+        // With 32 committed tokens, the first 64-row ubatch only reaches
+        // position 95. The last row of the lookahead requires page two.
+        const int rows = (int) attn->get_page_size() + 1 - pos;
+        llama_batch wide = llama_batch_init(rows, 0, 1);
+        for (int i = 0; i < rows; ++i) {
+            common_batch_add(wide, 55, pos + i, {0}, i + 1 == rows);
+        }
+        const auto [attn_pages, idx_pages] = llama_context_test_access::reject_before_submit(ctx.get(), wide, fail_idx);
+        llama_batch_free(wide);
+        std::printf("  [Pre-submit growth] fail_idx=%d pages=%u/%u -> %u/%u\n",
+                    (int) fail_idx, attn_pages, idx_pages, attn->get_n_pages_alloc(), idx->get_n_pages_alloc());
+        check(attn_pages == 2 && idx_pages == (fail_idx ? 1u : 2u), "Test 7 reached the intended KV growth boundary");
+        check(attn->get_n_pages_alloc() == 1 && idx->get_n_pages_alloc() == 1 &&
+              attn->unified_bytes() + idx->unified_bytes() == old_bytes, "Test 7 rejection releases extra KV backing");
+        check(attn->seq_pos_max(0) == pos - 1 && idx->seq_pos_max(0) == pos - 1 &&
+              mem.get_mem_recr()->seq_pos_max(0) == pos - 1 && mem.get_qsa_identity_prefix_cells(0) == old_prefix,
+              "Test 7 paged rejection preserves the committed prefix");
+        // A pinned-width graph asserts on inconsistent capacities. Report the
+        // above failure without aborting the rest of the suite on a regression.
+        const bool aligned = attn->get_alloc_size() == idx->get_alloc_size();
+        check(aligned, "Test 7 pinned attention and indexer capacities match before retry");
+        if (!aligned) continue;
+        const auto retry = decode_tokens_and_get_last_logits(ctx.get(), model, {55}, pos);
+        const auto control = decode_tokens_and_get_last_logits(ref.get(), model, {55}, pos);
+        check(std::memcmp(retry.data(), control.data(), control.size() * sizeof(float)) == 0,
+              "Test 7 short retry after rejected growth is bit-exact");
+
+        // A backend can retain one extra page if a shrink fails. Reproduce each
+        // layout without forcing a real allocation failure. Both full graph
+        // reservation and a pinned decode must expose only the common padding.
+        auto * larger = fail_idx ? attn : idx;
+        auto * smaller = fail_idx ? idx : attn;
+        check(larger->reserve(257) && larger->get_alloc_size() == 512 && smaller->get_alloc_size() == 256,
+              "Test 7 created unequal capacities");
+        {
+            auto full = mem.init_full();
+            const auto & graph = dynamic_cast<const llama_memory_hybrid_idx_context &>(*full);
+            const auto n_attn = graph.get_attn()->get_n_kv();
+            const auto n_idx  = graph.get_idx()->get_n_kv();
+            check(n_attn == 256 && n_idx == 256, "Test 7 reservation uses the common backed width");
+            if (n_attn != n_idx) continue;
+        }
+        const auto next = decode_tokens_and_get_last_logits(ctx.get(), model, {56}, pos + 1);
+        const auto expected = decode_tokens_and_get_last_logits(ref.get(), model, {56}, pos + 1);
+        check(std::memcmp(next.data(), expected.data(), expected.size() * sizeof(float)) == 0,
+              "Test 7 decode with unequal spare capacity is bit-exact");
+    }
+    if (had_pin) setenv("LLAMA_Q4_PIN_KV_WIDTH", old_pin.c_str(), 1);
+    else unsetenv("LLAMA_Q4_PIN_KV_WIDTH");
+}
+
 // ---------------------------------------------------------------------------
 // Test 7: Active Streaming (B1+B2) Speculative Multi-Row Verify (n_tokens=2..6)
 //         + Partial Rejection seq_rm Rollback + K-Shift Guard (0.000e+00)
@@ -879,6 +1067,8 @@ static void test_streaming_speculative_verify_rollback(const std::string & tmp_d
           "Test 7 exercised B2 QSA path across multi-row speculative verify + post-rollback 1-tok decode");
 
     check(llama_context_kv_flash_restore(ctx.get()), "Test 7 restore back to RAM ok");
+    test_presubmit_rejection(model.get(), cparams, prompt, tmp_dir);
+    test_presubmit_page_growth(model.get(), cparams, prompt);
 }
 
 // ---------------------------------------------------------------------------

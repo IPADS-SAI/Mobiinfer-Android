@@ -1171,7 +1171,11 @@ llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(llama_memory_hy
     ns_ubatch(mem->get_mem_idx() == nullptr ?
         std::vector<uint32_t>() : std::vector<uint32_t>{ mem->get_mem_idx()->get_n_stream() }),
     ctx_idx(mem->get_mem_idx() == nullptr ? nullptr :
-        new llama_kv_cache_context(mem->get_mem_idx())) {}
+        new llama_kv_cache_context(mem->get_mem_idx())) {
+    if (ctx_idx) {
+        align_kv_width();
+    }
+}
 
 llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(
         llama_memory_hybrid_idx * mem,
@@ -1205,8 +1209,38 @@ bool llama_memory_hybrid_idx_context::next() {
     return llama_memory_hybrid_context::next();
 }
 
+// A pinned minimum (or a full graph reservation) can round the two widths
+// differently if one paged cache retained capacity after a failed allocation.
+// Only narrow padding; never hide a live slot.
+bool llama_memory_hybrid_idx_context::align_kv_width() {
+    auto * attn = get_attn();
+    auto * idx  = static_cast<llama_kv_cache_context *>(ctx_idx.get());
+    if (attn->get_n_kv() == idx->get_n_kv()) {
+        return true;
+    }
+    const uint32_t common = std::min(attn->get_n_kv(), idx->get_n_kv());
+    if (!is_full_ctx && common < mem->get_used_cells_max_p1()) {
+        return false;
+    }
+    attn->limit_n_kv(common);
+    idx->limit_n_kv(common);
+    return true;
+}
+
 bool llama_memory_hybrid_idx_context::apply() {
     step_plans.clear();
+
+    if (!is_full_ctx && mem && ctx_idx &&
+        mem->get_mem_attn()->can_revert_append() && mem->get_mem_idx()->can_revert_append()) {
+        // Mark the attempt before copying metadata. If one of the copies
+        // runs out of memory, no slot has changed and there is nothing to undo.
+        auto & before = before_apply.emplace();
+        before.attn      = mem->get_mem_attn()->save_append_state();
+        before.idx       = mem->get_mem_idx()->save_append_state();
+        before.recurrent = mem->get_mem_recr()->save_slot_state();
+        before.prefix    = mem->qsa_id_prefix;
+        before.captured  = true;
+    }
 
     bool res = llama_memory_hybrid_context::apply();
 
@@ -1215,6 +1249,9 @@ bool llama_memory_hybrid_idx_context::apply() {
     }
 
     if (res && mem && ctx_idx) {
+        if (!align_kv_width()) {
+            return false;
+        }
         mem->sync_blk_cache_capacity();
         if (!is_full_ctx) {
             const auto & sinfo_idx  = get_idx()->get_current_sinfo();
@@ -1228,6 +1265,42 @@ bool llama_memory_hybrid_idx_context::apply() {
     }
 
     return res;
+}
+
+void llama_memory_hybrid_idx_context::commit_apply() {
+    before_apply.reset();
+}
+
+bool llama_memory_hybrid_idx_context::revert_apply() {
+    if (!before_apply) {
+        return false;
+    }
+    if (!before_apply->captured) {
+        before_apply.reset();
+        return true;
+    }
+    // No graph ran. Removing the range via seq_rm would ask for an RS
+    // snapshot from a graph that never produced one. Rewind just the slots.
+    auto & before = *before_apply;
+    const auto attn_pages = before.attn.allocated;
+    const auto idx_pages  = before.idx.allocated;
+    mem->get_mem_attn()->revert_append(get_attn()->get_current_sinfo(), std::move(before.attn));
+    mem->get_mem_idx()->revert_append(get_idx()->get_current_sinfo(), std::move(before.idx));
+    mem->get_mem_recr()->restore_slot_state(std::move(before.recurrent));
+    mem->qsa_id_prefix = before.prefix;
+    // Keep invalidated pooled blocks invalid. The retry will rebuild them.
+    step_plans.clear();
+    before_apply.reset();
+
+    // Shrink only after restoring both logical views. A failed resize can
+    // keep extra pages in one cache, so the graph must use their common width.
+    if (mem->get_mem_attn()->get_n_pages_alloc() > attn_pages ||
+        mem->get_mem_idx()->get_n_pages_alloc() > idx_pages) {
+        mem->get_mem_attn()->release_append_growth(attn_pages);
+        mem->get_mem_idx()->release_append_growth(idx_pages);
+        mem->sync_blk_cache_capacity();
+    }
+    return true;
 }
 
 uint64_t llama_memory_hybrid_idx_context::get_storage_gen() const {

@@ -66,6 +66,12 @@ struct llama_memory_context_i {
     // return false on failure
     virtual bool apply() = 0;
 
+    // Up to input upload, an applied ubatch has only reserved logical slots.
+    // Caches that can undo those changes may preserve a prefix on admission
+    // failure. Once committed, failures must use the normal compute rollback.
+    virtual void commit_apply() {}
+    virtual bool revert_apply() { return false; }
+
     // get the current ubatch
     virtual const llama_ubatch & get_ubatch() const = 0;
 

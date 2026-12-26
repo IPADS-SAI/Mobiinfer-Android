@@ -99,6 +99,20 @@ public:
 
     using slot_info_vec_t = std::vector<slot_info>;
 
+    // With no sliding window, find_slot() returns only empty cells. Keep the
+    // small amount of metadata an append replaces, never the backing buffers.
+    struct append_state {
+        std::vector<uint32_t> heads;
+        std::vector<uint32_t> tree_cells;
+        llama_seq_id tree_seq_id;
+        llama_pos    tree_anchor;
+        uint32_t     reserved, allocated;
+    };
+    bool can_revert_append() const { return swa_type == LLAMA_SWA_TYPE_NONE; }
+    append_state save_append_state() const;
+    void revert_append(const slot_info & sinfo, append_state && before);
+    void release_append_growth(uint32_t old_pages);
+
     // TODO: refactor the memory instances to not depend on `llama_model`
     //       instead pass all necessary info (e.g. hparams, dev layers, arch, etc.) directly
     //       likely through `struct llama_memory_params`
@@ -640,6 +654,7 @@ public:
     //
 
     uint32_t get_n_kv() const;
+    void limit_n_kv(uint32_t limit) { if (limit < get_n_kv()) n_kv = (int32_t) limit; }
     llama_kv_cache * get_kv() const { return kv; }
     const llama_kv_cache::slot_info & get_current_sinfo() const { return sinfos[i_cur]; }
     void get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const {

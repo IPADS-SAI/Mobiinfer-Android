@@ -349,8 +349,20 @@ void test_engram_pages() {
     e.touched.resize(2);
     e.record({0, 0, 1, -1, 16384});
     CHECK(e.charge == 8192, "cross-page row counts each page once");
-    e.record({16128});
+    e.finish_admission(true);
+    const auto committed = e.touched;
+    e.indices = {0, 1, 16128, 16128};
+    e.record(e.indices);
     CHECK(e.charge == 4 * e.page, "row crossing the bitmap word boundary");
+    e.record(e.indices);
+    CHECK(e.charge == 4 * e.page, "reprice the same ubatch without double charging it");
+    e.finish_admission(false);
+    CHECK(e.charge == 2 * e.page && e.touched == committed && e.indices.empty(),
+          "a denied ubatch must keep only previously admitted Engram pages");
+    e.record({16128});
+    e.finish_admission(true);
+    e.finish_admission(false);
+    CHECK(e.charge == 4 * e.page, "a later failure must not undo a committed retry");
     e.in_prefill = true;
     e.begin_turn();
     CHECK(!e.in_prefill && !e.charge && !e.steps, "prompt-only requests start fresh without decode");

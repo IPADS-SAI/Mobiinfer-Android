@@ -4,6 +4,7 @@
 
 #include <map>
 #include <memory>
+#include <optional>
 #include <unordered_map>
 #include <vector>
 
@@ -204,6 +205,8 @@ private:
     std::map<uint32_t, blk_ratio_state>  blk_states;
     std::vector<uint32_t>                blk_ratios;
 
+    friend class llama_memory_hybrid_idx_context;
+
     struct qsa_identity_prefix_state {
         llama_seq_id seq_id  = -1;
         uint32_t     n_cells = 0;
@@ -250,6 +253,8 @@ public:
     bool next()  override;
     bool apply() override;
     uint64_t get_storage_gen() const override;
+    void commit_apply() override;
+    bool revert_apply() override;
     void on_compute_success() override;
 
     //
@@ -316,6 +321,7 @@ private:
     };
 
     void prepare_qsa_step_plans();
+    bool align_kv_width();
 
     llama_memory_hybrid_idx * mem = nullptr;
     bool is_full_ctx = false;
@@ -326,6 +332,14 @@ private:
 
     // null unless the model has an indexer and this is a batch or full context
     const llama_memory_context_ptr ctx_idx;
+
+    struct applied_state {
+        llama_kv_cache::append_state attn, idx;
+        llama_memory_recurrent::slot_state recurrent;
+        llama_memory_hybrid_idx::qsa_identity_prefix_state prefix;
+        bool captured = false;
+    };
+    std::optional<applied_state> before_apply;
 
     // mirrors the base class's ubatch cursor, which is private there
     size_t i_cur = 0;

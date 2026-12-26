@@ -3123,6 +3123,10 @@ bool llama_moe_slot_runtime::unified_window_step(size_t headroom, const llama_ub
     return false;
 }
 
+void llama_moe_slot_runtime::engram_finish_admission(bool accepted) {
+    pimpl->engram.finish_admission(accepted);
+}
+
 void llama_moe_slot_runtime::engram_begin_turn() {
     pimpl->engram.begin_turn();
 }

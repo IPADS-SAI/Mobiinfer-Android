@@ -2870,6 +2870,12 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     // set the input data for the input tensors
     {
+        if (mctx) {
+            mctx->commit_apply();
+            if (runtime_cfg.unified_window_mib) {
+                moe_slots->engram_finish_admission(true);
+            }
+        }
         // Early-kick Layer 0 MoE prefill prefetch before PLE/input upload & Layer 0 attention
         // (covers graph-cache hits; cache misses already kicked before sched_alloc_graph when adaptive).
         // At >=192 tokens (192*8 = 1536 activations across 256 experts -> >99% coverage),
@@ -3925,9 +3931,39 @@ int llama_context::decode_run_ubatches(llama_memory_context_i * mctx, const deco
                 moe_slots->set_prefill_warm_enabled(want_warm);
             }
         }
-        const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx, status);
+        const auto revert_unsubmitted = [&]() {
+            if (!mctx->revert_apply()) {
+                return false;
+            }
+            if (moe_slots) {
+                moe_slots->reset_prefill_turn_tokens();
+                if (runtime_cfg.unified_window_mib) {
+                    moe_slots->engram_finish_admission(false);
+                }
+            }
+            // Preparation queued the whole batch. Keep accounting for earlier
+            // ubatches, but not for rejected rows or the unsubmitted suffix.
+            n_queued_tokens -= std::min<int64_t>(n_queued_tokens, n_tokens_all - n_tokens_prev);
+            if (!n_queued_tokens) {
+                t_compute_start_us = 0;
+            }
+            return true;
+        };
+        const llm_graph_result * res = nullptr;
+        try {
+            res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx, status);
+        } catch (const std::bad_alloc &) {
+            if (!revert_unsubmitted()) throw;
+            return -2;
+        } catch (...) {
+            if (!revert_unsubmitted()) throw;
+            return -3;
+        }
 
         if (!res) {
+            if (revert_unsubmitted()) {
+                return status == GGML_STATUS_ALLOC_FAILED ? -2 : status == GGML_STATUS_ABORTED ? 2 : -3;
+            }
             return decode_rollback_ubatch(ubatch, status);
         }
 

@@ -168,6 +168,18 @@ public:
 
     std::vector<mem_cell> cells;
 
+    // Everything find_slot mutates. No tensor data or recurrent planes are
+    // touched until the graph receives its inputs.
+    struct slot_state {
+        std::vector<mem_cell> cells;
+        uint32_t used, head, n;
+        int32_t rs_z;
+        bool pending;
+        uint32_t total_tokens, commit_tokens;
+    };
+    slot_state save_slot_state() const;
+    void restore_slot_state(slot_state && state);
+
     // per layer
     std::vector<ggml_tensor *> r_l;
     std::vector<ggml_tensor *> s_l;

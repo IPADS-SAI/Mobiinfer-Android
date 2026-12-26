@@ -26,6 +26,9 @@ struct llama_engram_resource {
     bool in_prefill = false;
     size_t page = 0, stride = 0, width = 0, rows = 0, prefix = 0;
     std::vector<uint64_t> touched;
+    // Only pages first seen by this ubatch. Repricing before a second graph
+    // allocation must not double-charge them or forget the original additions.
+    std::vector<size_t> pending_pages;
     std::vector<int32_t> prev, indices;
 
     void init(const ggml_tensor * table) {
@@ -56,7 +59,19 @@ struct llama_engram_resource {
 
     void start() {
         std::fill(touched.begin(), touched.end(), 0);
+        pending_pages.clear();
         charge = steps = 0;
+    }
+
+    void finish_admission(bool accepted) {
+        if (!accepted) {
+            for (const size_t p : pending_pages) {
+                touched[p / 64] &= ~(uint64_t(1) << (p % 64));
+                charge -= page;
+            }
+            indices.clear();
+        }
+        pending_pages.clear();
     }
 
     void record(const std::vector<int32_t> & idx) {
@@ -66,8 +81,11 @@ struct llama_engram_resource {
             for (size_t p = start / page; p <= (start + width - 1) / page; ++p) {
                 auto & word = touched[p / 64];
                 const uint64_t mask = uint64_t(1) << (p % 64);
-                if (!(word & mask)) charge += page;
-                word |= mask;
+                if (!(word & mask)) {
+                    pending_pages.push_back(p);
+                    charge += page;
+                    word |= mask;
+                }
             }
         }
     }
