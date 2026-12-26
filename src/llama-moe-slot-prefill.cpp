@@ -1433,13 +1433,15 @@ struct shared_pf_installer {
         // Background speculative lookahead (`async_locking == true`, e.g. widened pf_k=16
         // in dual-bank prefill) has ~40-50% false-positive predictions; letting it evict
         // warm Decode LRU residents pollutes Decode Step 1 (+50% misses, -8.8% d4096 tok/s).
-        tail_refresh = !async_locking && is_first_wave && (delta_cursor_start == 0) && allow_cold_fill &&
-                       (state.manager != nullptr) && !has_pins && !rt.verify_slot_enabled() &&
-                       llama_moe::config::should_prefill_warm_allow_evict(
-                           state.dec_warmed_once.load(std::memory_order_acquire),
-                           rt.prefill_warm_enabled.load(std::memory_order_acquire),
-                           turn_tokens,
-                           rt.prefill_warm_rows());
+        const bool warm_policy_allows = llama_moe::config::should_prefill_warm_allow_evict(
+            state.dec_warmed_once.load(std::memory_order_acquire),
+            rt.prefill_warm_enabled.load(std::memory_order_acquire),
+            turn_tokens,
+            rt.prefill_warm_rows());
+        tail_refresh = llama_moe::pf_shared_allow_tail_refresh(
+            async_locking, is_first_wave, delta_cursor_start, allow_cold_fill,
+            state.manager != nullptr, has_pins, rt.verify_slot_enabled(),
+            warm_policy_allows);
         std::vector<std::pair<int32_t, int32_t>> pending_pairs;
         pending_pairs.reserve(pending.size());
         for (const auto & item : pending) {
