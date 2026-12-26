@@ -60,7 +60,7 @@ static bool test_conv(ggml_backend_t backend, ggml_type type) {
 }
 
 int main() {
-    setenv("GGML_HEXAGON_CONV2D", "1", 1);
+    setenv("SD_HEXAGON_CONV2D", "1", 1);
     auto reg = ggml_backend_hexagon_reg();
     if (!reg || !ggml_backend_reg_dev_count(reg)) {
         std::fprintf(stderr, "No Hexagon device available\n");

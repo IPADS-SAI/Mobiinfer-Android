@@ -22,7 +22,9 @@
     <color name="settings_canvas">#FF121216</color>
     <color name="settings_card_surface">#FF1B1C23</color>
     <color name="settings_card_selected_surface">#FF232033</color>
+    <color name="settings_card_ready_surface">#FF16231C</color>
     <color name="settings_card_stroke">#FF2B2D3A</color>
+    <color name="settings_card_ready_stroke">#FF2B5B3F</color>
     <color name="settings_divider">#FF262834</color>
     <color name="settings_pill_bg">#FF252733</color>
     <color name="settings_chip_stroke">#FF343747</color>
@@ -38,8 +40,12 @@
     <color name="settings_uncensored_on_text">#FFE9E1FF</color>
     <color name="settings_running_bg">#FF193022</color>
     <color name="settings_running_text">#FF79D79A</color>
+    <color name="settings_ready_badge_stroke">#FF2E6345</color>
+    <color name="settings_ready_chip_active_bg">#FF1E3C2B</color>
+    <color name="settings_ready_chip_active_stroke">#FF5AC581</color>
     <color name="settings_warning_surface">#FF2A2216</color>
     <color name="settings_warning_stroke">#FF524024</color>
+    <color name="settings_retired_chip_active_stroke">#FFF3C575</color>
     <color name="settings_dot_inactive">#FF5B5E70</color>
     <color name="settings_backend_badge_bg">#FF272241</color>
     <color name="settings_backend_badge_text">#FFD8CEFF</color>

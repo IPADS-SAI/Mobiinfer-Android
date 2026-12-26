@@ -44,4 +44,19 @@ class ImageEngineArchTest {
         assertEquals("v73", ImageEngine.resolveHexagonArch("SM8550").first)
         assertEquals("v75", ImageEngine.resolveHexagonArch("SM8650").first)
     }
+
+    @Test
+    fun socMatchingUsesTokenBoundaries() {
+        // Variant suffixes are accepted, but longer numeric tokens must not false-match.
+        assertEquals("v79", ImageEngine.resolveHexagonArch("SM8750-AB", defaultSkels).first)
+        assertEquals("v73", ImageEngine.resolveHexagonArch("SM8550P").first)
+        assertNull(ImageEngine.resolveHexagonArch("SM86500").first)
+        assertNull(ImageEngine.resolveHexagonArch("XSM8750", defaultSkels).first)
+    }
+
+    @Test
+    fun defaultBackendMatchesAllHtp0Contract() {
+        assertEquals("diffusion=HTP0,te=HTP0,vae=HTP0", ImageEngine.DEFAULT_BACKEND)
+        assertEquals(ImageEngine.DEFAULT_BACKEND, ImageModelSession("m", "/m").backend)
+    }
 }

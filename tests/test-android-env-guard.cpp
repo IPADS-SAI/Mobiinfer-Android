@@ -1,4 +1,5 @@
 #include "android_env_guard.h"
+#include "android_openmp.h"
 #include "android_prop_bridge.h"
 #include "local_api_status.h"
 #include "local_api_telemetry.h"
@@ -1160,18 +1161,20 @@ static void test_local_api_telemetry_ring_timings_and_reset() {
         CHECK(!t.present, "timings not set on token chunk");
 
         CHECK(mobiinfer::extract_timings_from_json_payload(
-            R"({"id":"cmpl-1","timings":{"prompt_n":128,"predicted_n":64,"prompt_per_second":312.45,"predicted_per_second":64.92}})", t),
+            R"({"id":"cmpl-1","timings":{"cache_n":256,"prompt_n":128,"prompt_ms":410.5,"predicted_n":64,"predicted_ms":985.8,"prompt_per_second":312.45,"predicted_per_second":64.92}})", t),
             "non-stream JSON timings extracted");
-        CHECK(t.present && t.prompt_tokens == 128 && t.gen_tokens == 64, "non-stream token counts");
+        CHECK(t.present && t.cached_tokens == 256 && t.prompt_tokens == 128 && t.gen_tokens == 64, "non-stream token counts");
+        CHECK(std::fabs(t.prompt_ms - 410.5) < 1e-6 && std::fabs(t.decode_ms - 985.8) < 1e-6, "non-stream wall-clock ms");
         CHECK(std::fabs(t.prefill_tps - 312.45) < 1e-6 && std::fabs(t.decode_tps - 64.92) < 1e-6, "non-stream rates");
 
         mobiinfer::LocalApiTimings sse_t;
         const std::string sse_chunk =
-            "data: {\"choices\":[],\"timings\":{\"prompt_n\":512,\"predicted_n\":200,"
-            "\"prompt_per_second\":410.0,\"predicted_per_second\":72.34}}\n\n"
+            "data: {\"choices\":[],\"timings\":{\"cache_n\":4095,\"prompt_n\":1,\"prompt_ms\":220.0,\"predicted_n\":200,"
+            "\"predicted_ms\":2764.7,\"prompt_per_second\":4.55,\"predicted_per_second\":72.34}}\n\n"
             "data: [DONE]\n\n";
         CHECK(mobiinfer::extract_timings_from_json_payload(sse_chunk, sse_t), "SSE final chunk timings extracted");
-        CHECK(sse_t.present && sse_t.prompt_tokens == 512 && sse_t.gen_tokens == 200, "SSE token counts");
+        CHECK(sse_t.present && sse_t.cached_tokens == 4095 && sse_t.prompt_tokens == 1 && sse_t.gen_tokens == 200, "SSE token counts");
+        CHECK(std::fabs(sse_t.prompt_ms - 220.0) < 1e-6 && std::fabs(sse_t.decode_ms - 2764.7) < 1e-6, "SSE wall-clock ms");
         CHECK(std::fabs(sse_t.decode_tps - 72.34) < 1e-6, "SSE decode_tps");
     }
 
@@ -1195,6 +1198,7 @@ static void test_local_api_telemetry_ring_timings_and_reset() {
             rec.status_code = 200;
             rec.duration_ms = 500 + i;
             if (i != 18) {
+                rec.cached_tokens = 200 + i;
                 rec.prompt_tokens = 100 + i;
                 rec.gen_tokens = 50 + i;
                 rec.prefill_tps = 300.0 + i;
@@ -1225,8 +1229,10 @@ static void test_local_api_telemetry_ring_timings_and_reset() {
         const auto & recent = parsed.at("recent");
         CHECK(recent.size() == mobiinfer::LocalApiTelemetry::kMaxRecentRecords, "ring buffer capped at 16 entries");
         CHECK(recent.at(0).at("path") == "/v1/models", "ring newest-first index 0 is #18");
-        CHECK(recent.at(1).at("path") == "/v1/chat/completions" && recent.at(1).at("gen_tokens") == 67,
-            "ring newest-first index 1 is #17");
+        CHECK(recent.at(1).at("path") == "/v1/chat/completions" &&
+              recent.at(1).at("cached_tokens") == 217 &&
+              recent.at(1).at("gen_tokens") == 67,
+            "ring newest-first index 1 is #17 with cached_tokens");
         CHECK(recent.at(15).at("duration_ms") == 503, "oldest retained entry is #3 after 19 total");
     }
 
@@ -1344,6 +1350,261 @@ static void test_kmp_affinity_init_policy() {
           "KMP_AFFINITY is unset after literal unset override");
 }
 
+static void test_dense_server_first_flag_policy() {
+    // Default off when neither Kotlin flag nor debug property opts in.
+    CHECK(!mobiinfer::resolve_dense_server_first_enabled(false, ""),
+          "dense_server_first defaults to false");
+    // Kotlin opt-in enables when property is unset.
+    CHECK(mobiinfer::resolve_dense_server_first_enabled(true, ""),
+          "dense_server_first honors Kotlin opt-in when property unset");
+    // Truthy debug property overrides Kotlin false.
+    CHECK(mobiinfer::resolve_dense_server_first_enabled(false, "1"),
+          "debug.mobiinfer.dense_server_first=1 enables dense server-first");
+    CHECK(mobiinfer::resolve_dense_server_first_enabled(false, "true"),
+          "debug.mobiinfer.dense_server_first=true enables dense server-first");
+    // Explicit falsy debug property overrides Kotlin true.
+    CHECK(!mobiinfer::resolve_dense_server_first_enabled(true, "0"),
+          "debug.mobiinfer.dense_server_first=0 forces dense server-first off");
+    CHECK(!mobiinfer::resolve_dense_server_first_enabled(true, "false"),
+          "debug.mobiinfer.dense_server_first=false forces dense server-first off");
+    CHECK(!mobiinfer::resolve_dense_server_first_enabled(true, "off"),
+          "debug.mobiinfer.dense_server_first=off forces dense server-first off");
+}
+
+static void test_normalize_dense_backend_code() {
+    CHECK(mobiinfer::normalize_dense_backend_code("NPU_HEXAGON") == "hexagon",
+          "NPU_HEXAGON normalizes to hexagon");
+    CHECK(mobiinfer::normalize_dense_backend_code("npu_hexagon") == "hexagon",
+          "npu_hexagon normalizes to hexagon");
+    CHECK(mobiinfer::normalize_dense_backend_code("Npu_Hexagon") == "hexagon",
+          "Npu_Hexagon normalizes to hexagon");
+    CHECK(mobiinfer::normalize_dense_backend_code("hexagon") == "hexagon",
+          "hexagon normalizes to hexagon");
+    CHECK(mobiinfer::normalize_dense_backend_code("HEXAGON") == "hexagon",
+          "HEXAGON normalizes to hexagon");
+    CHECK(mobiinfer::normalize_dense_backend_code(" hexagon ") == "hexagon",
+          "whitespace-padded hexagon normalizes to hexagon");
+    CHECK(mobiinfer::normalize_dense_backend_code("NPU_HEXAGON\n") == "hexagon",
+          "newline-padded NPU_HEXAGON normalizes to hexagon");
+    CHECK(mobiinfer::normalize_dense_backend_code("htp") == "hexagon",
+          "htp normalizes to hexagon");
+    CHECK(mobiinfer::normalize_dense_backend_code("HTP") == "hexagon",
+          "HTP normalizes to hexagon");
+    CHECK(mobiinfer::normalize_dense_backend_code("GPU_VULKAN") == "vulkan",
+          "GPU_VULKAN normalizes to vulkan");
+    CHECK(mobiinfer::normalize_dense_backend_code("gpu_vulkan") == "vulkan",
+          "gpu_vulkan normalizes to vulkan");
+    CHECK(mobiinfer::normalize_dense_backend_code("vulkan") == "vulkan",
+          "vulkan normalizes to vulkan");
+    CHECK(mobiinfer::normalize_dense_backend_code("VULKAN") == "vulkan",
+          "VULKAN normalizes to vulkan");
+    CHECK(mobiinfer::normalize_dense_backend_code(" vulkan\t") == "vulkan",
+          "tab-padded vulkan normalizes to vulkan");
+    CHECK(mobiinfer::normalize_dense_backend_code("CPU") == "cpu",
+          "CPU normalizes to cpu");
+    CHECK(mobiinfer::normalize_dense_backend_code("cpu") == "cpu",
+          "cpu normalizes to cpu");
+    CHECK(mobiinfer::normalize_dense_backend_code("") == "cpu",
+          "empty backend code normalizes to cpu");
+    CHECK(mobiinfer::normalize_dense_backend_code("   ") == "cpu",
+          "whitespace-only backend code normalizes to cpu");
+    CHECK(mobiinfer::normalize_dense_backend_code("\x80\xff") == "cpu",
+          "high-bit bytes normalize safely to cpu");
+    CHECK(mobiinfer::normalize_dense_backend_code("unknown") == "cpu",
+          "unknown backend code normalizes to cpu");
+}
+
+static void test_adsp_search_path_merge() {
+    // Empty existing path gets prepend_dir first + default fallbacks.
+    const std::string m1 = mobiinfer::android_merge_search_path("/app/lib/arm64", "");
+    CHECK(m1 == "/app/lib/arm64;/vendor/lib/rfsa/adsp;/system/lib/rfsa/adsp;/system/vendor/lib/rfsa/adsp",
+          "fresh ADSP merge places app dir first followed by defaults");
+
+    // Re-merging with the same dir is idempotent (no duplicates).
+    const std::string m2 = mobiinfer::android_merge_search_path("/app/lib/arm64", m1);
+    CHECK(m2 == m1, "idempotent ADSP merge produces identical string");
+
+    // Merging preserves custom vendor/OEM dirs while moving prepend_dir to front.
+    const std::string m3 = mobiinfer::android_merge_search_path(
+        "/app/lib/arm64", "/custom/dsp;/vendor/lib/rfsa/adsp;/app/lib/arm64;; ");
+    CHECK(m3 == "/app/lib/arm64;/custom/dsp;/vendor/lib/rfsa/adsp;/system/lib/rfsa/adsp;/system/vendor/lib/rfsa/adsp",
+          "merge deduplicates and keeps custom dir");
+
+    // Process env roundtrip via ScopedEnvGuard does not leak, and repeated calls
+    // with the same prepend_dir are strictly idempotent (no environ mutation).
+    {
+        mobiinfer::ScopedEnvGuard guard;
+        guard.set("ADSP_LIBRARY_PATH", "/oem/adsp;/vendor/lib/rfsa/adsp");
+        const std::string merged = mobiinfer::android_ensure_adsp_library_path("/data/app/lib64");
+        CHECK(merged.rfind("/data/app/lib64;/oem/adsp;/vendor/lib/rfsa/adsp", 0) == 0,
+              "android_ensure_adsp_library_path prepends and preserves existing");
+        CHECK(env_equals("ADSP_LIBRARY_PATH", merged.c_str()),
+              "ADSP_LIBRARY_PATH updated in process env");
+
+        const char * ptr_before = std::getenv("ADSP_LIBRARY_PATH");
+        const std::string merged_again = mobiinfer::android_ensure_adsp_library_path("/data/app/lib64");
+        const char * ptr_after = std::getenv("ADSP_LIBRARY_PATH");
+        CHECK(merged_again == merged,
+              "repeated android_ensure_adsp_library_path returns identical string");
+        CHECK(ptr_before != nullptr && ptr_after == ptr_before,
+              "repeated android_ensure_adsp_library_path skips setenv when unchanged");
+    }
+}
+
+static int g_mock_kmp_bt = 0;
+static std::vector<int> g_mock_kmp_bt_log;
+static void mock_kmp_set_bt(int ms) {
+    g_mock_kmp_bt = ms;
+    g_mock_kmp_bt_log.push_back(ms);
+}
+static int mock_kmp_get_bt() {
+    return g_mock_kmp_bt;
+}
+
+static void test_openmp_blocktime_and_dense_cpu_policy() {
+    // 1. Process-init KMP_BLOCKTIME policy:
+    //    Default (unset) sets KMP_BLOCKTIME=0 WITHOUT OMP_WAIT_POLICY=PASSIVE so
+    //    pure-CPU compute scopes and poll>0 threadpools can engage bounded spinning.
+    {
+        mobiinfer::ScopedEnvGuard guard;
+        guard.unset("KMP_BLOCKTIME");
+        guard.unset("OMP_WAIT_POLICY");
+        const auto pol = mobiinfer::android_apply_kmp_blocktime_init_value("");
+        CHECK(pol.blocktime_env == "0" && pol.blocktime_ms == 0, "default KMP_BLOCKTIME is 0");
+        CHECK(!pol.set_passive_wait_policy, "default init does not lock OMP_WAIT_POLICY=PASSIVE");
+        CHECK(!pol.explicit_override, "default init is not marked explicit override");
+        CHECK(env_equals("KMP_BLOCKTIME", "0"), "KMP_BLOCKTIME=0 set in env");
+        CHECK(env_equals("OMP_WAIT_POLICY", nullptr), "OMP_WAIT_POLICY left unset by default");
+    }
+    // Explicit "0" override keeps legacy strict PASSIVE mode.
+    {
+        mobiinfer::ScopedEnvGuard guard;
+        guard.unset("KMP_BLOCKTIME");
+        guard.unset("OMP_WAIT_POLICY");
+        const auto pol = mobiinfer::android_apply_kmp_blocktime_init_value("0");
+        CHECK(pol.explicit_override && pol.blocktime_ms == 0 && pol.set_passive_wait_policy,
+              "explicit 0 override enables strict PASSIVE mode");
+        CHECK(env_equals("KMP_BLOCKTIME", "0"), "KMP_BLOCKTIME=0 set");
+        CHECK(env_equals("OMP_WAIT_POLICY", "PASSIVE"), "OMP_WAIT_POLICY=PASSIVE set on explicit 0");
+    }
+    // Explicit positive override sets custom blocktime without PASSIVE.
+    {
+        mobiinfer::ScopedEnvGuard guard;
+        guard.unset("KMP_BLOCKTIME");
+        guard.unset("OMP_WAIT_POLICY");
+        const auto pol = mobiinfer::android_apply_kmp_blocktime_init_value("50");
+        CHECK(pol.explicit_override && pol.blocktime_ms == 50 && !pol.set_passive_wait_policy,
+              "explicit 50 override keeps non-passive mode");
+        CHECK(env_equals("KMP_BLOCKTIME", "50"), "KMP_BLOCKTIME=50 set");
+        CHECK(env_equals("OMP_WAIT_POLICY", nullptr), "OMP_WAIT_POLICY stays unset for 50");
+    }
+
+    // 2. Dense embedded-server CPU threadpool policy:
+    //    Pure CPU gets poll=3 and NEVER pins off Prime cores; HTP/Vulkan stay poll=0 + non-prime.
+    {
+        const auto cpu_pol = mobiinfer::android_resolve_dense_cpu_thread_policy("cpu", "");
+        CHECK(cpu_pol.n_threads == 4 && cpu_pol.poll == 3 && !cpu_pol.pin_non_prime,
+              "dense CPU defaults to poll=3 and allows Prime cores");
+
+        const auto htp_pol = mobiinfer::android_resolve_dense_cpu_thread_policy("hexagon", "");
+        CHECK(htp_pol.n_threads == 4 && htp_pol.poll == 0 && htp_pol.pin_non_prime,
+              "dense Hexagon keeps poll=0 and non-prime pinning");
+
+        const auto vk_pol = mobiinfer::android_resolve_dense_cpu_thread_policy("vulkan", "");
+        CHECK(vk_pol.n_threads == 4 && vk_pol.poll == 0 && vk_pol.pin_non_prime,
+              "dense Vulkan keeps poll=0 and non-prime pinning");
+
+        const auto cpu_override = mobiinfer::android_resolve_dense_cpu_thread_policy("cpu", "0");
+        CHECK(cpu_override.poll == 0 && !cpu_override.pin_non_prime,
+              "explicit debug.mobiinfer.cpu_poll=0 overrides CPU poll");
+
+        using mobiinfer::android_worker_blocktime_ms;
+        using mobiinfer::kAndroidCpuActiveKmpBlocktimeMs;
+        CHECK(android_worker_blocktime_ms(cpu_pol, false, nullptr) == 1,
+              "the embedded CPU worker uses a one millisecond wait");
+        CHECK(android_worker_blocktime_ms(cpu_override, false, nullptr) == 0,
+              "explicit cpu_poll=0 disables the embedded worker override");
+        CHECK(android_worker_blocktime_ms(cpu_pol, true, nullptr) == 0,
+              "an explicit process blocktime is preserved");
+        CHECK(android_worker_blocktime_ms(cpu_pol, false, "  pASsIVe\t") == 0 &&
+              !mobiinfer::android_openmp_can_spin(false, "PASSIVE"),
+              "passive policy disables the worker and legacy guards");
+        CHECK(android_worker_blocktime_ms(cpu_pol, false, nullptr) == kAndroidCpuActiveKmpBlocktimeMs &&
+              kAndroidCpuActiveKmpBlocktimeMs == 1,
+              "dense worker and JNI share a 1 ms default spin limit");
+        CHECK(android_worker_blocktime_ms(cpu_pol, false, "ACTIVE") == 1 &&
+              !ggml_openmp_wait_is_passive("passive-extra"),
+              "only a complete passive value disables the wait");
+        CHECK(android_worker_blocktime_ms(htp_pol, false, nullptr) == 0 &&
+              android_worker_blocktime_ms(vk_pol, false, nullptr) == 0 &&
+              android_worker_blocktime_ms(mobiinfer::android_resolve_dense_cpu_thread_policy(
+                  "hexagon", "50"), false, nullptr) == 0,
+              "co-resident workers do not opt in, even with a positive poll override");
+        CHECK(ggml_openmp_poll_to_blocktime_ms(0) == 0 &&
+              ggml_openmp_poll_to_blocktime_ms(1) == 1 &&
+              ggml_openmp_poll_to_blocktime_ms(50) == 20 &&
+              ggml_openmp_poll_to_blocktime_ms(UINT32_MAX) == 40,
+              "attached and embedded workers share a bounded poll conversion");
+
+        const auto clamped_hi = mobiinfer::android_resolve_dense_cpu_thread_policy("cpu", "250");
+        CHECK(clamped_hi.poll == 100, "cpu_poll clamped to 100");
+    }
+
+    // 3. RAII ScopedOpenmpBlocktime: active raises to 20ms and restores 0ms on exit / unwind;
+    //    inactive (HTP/Vulkan or explicit override) is a strict no-op.
+    g_mock_kmp_bt = 0;
+    g_mock_kmp_bt_log.clear();
+    {
+        mobiinfer::ScopedOpenmpBlocktime inactive(
+            /*active=*/false, mobiinfer::kAndroidCpuActiveKmpBlocktimeMs, 0,
+            mock_kmp_set_bt, mock_kmp_get_bt);
+        CHECK(!inactive.engaged() && g_mock_kmp_bt == 0 && g_mock_kmp_bt_log.empty(),
+              "inactive ScopedOpenmpBlocktime does not touch blocktime");
+    }
+    {
+        mobiinfer::ScopedOpenmpBlocktime active(
+            /*active=*/true, mobiinfer::kAndroidCpuActiveKmpBlocktimeMs, 0,
+            mock_kmp_set_bt, mock_kmp_get_bt);
+        CHECK(active.engaged() && g_mock_kmp_bt == mobiinfer::kAndroidCpuActiveKmpBlocktimeMs,
+              "active ScopedOpenmpBlocktime raises blocktime to 20ms");
+        // Nested guard sees blocktime is already 20ms and avoids redundant setter calls.
+        mobiinfer::ScopedOpenmpBlocktime nested(
+            /*active=*/true, mobiinfer::kAndroidCpuActiveKmpBlocktimeMs, 0,
+            mock_kmp_set_bt, mock_kmp_get_bt);
+        CHECK(!nested.engaged(), "nested ScopedOpenmpBlocktime is a no-op when already active");
+    }
+    CHECK(g_mock_kmp_bt == 0, "ScopedOpenmpBlocktime restores 0ms idle blocktime on exit");
+    CHECK(g_mock_kmp_bt_log.size() == 2 &&
+          g_mock_kmp_bt_log[0] == mobiinfer::kAndroidCpuActiveKmpBlocktimeMs &&
+          g_mock_kmp_bt_log[1] == 0,
+          "ScopedOpenmpBlocktime makes exactly one raise + one restore call");
+
+    // The server worker can inherit an existing per-thread override even
+    // when there is no Android system property or attached ggml threadpool.
+    g_mock_kmp_bt = 7;
+    g_mock_kmp_bt_log.clear();
+    {
+        mobiinfer::ScopedOpenmpBlocktime worker(true, 1, 0, mock_kmp_set_bt, mock_kmp_get_bt);
+        CHECK(!worker.engaged() && g_mock_kmp_bt == 7, "preserve inherited worker blocktime");
+    }
+    CHECK(g_mock_kmp_bt_log.empty(), "an inherited override needs no setter or restore");
+
+    // Exception unwind also restores 0ms cleanly.
+    g_mock_kmp_bt = 0;
+    bool caught = false;
+    try {
+        mobiinfer::ScopedOpenmpBlocktime active(
+            /*active=*/true, mobiinfer::kAndroidCpuActiveKmpBlocktimeMs, 0,
+            mock_kmp_set_bt, mock_kmp_get_bt);
+        CHECK(g_mock_kmp_bt == mobiinfer::kAndroidCpuActiveKmpBlocktimeMs,
+              "active inside throwing scope");
+        throw std::runtime_error("simulated decode error");
+    } catch (const std::runtime_error &) {
+        caught = true;
+    }
+    CHECK(caught && g_mock_kmp_bt == 0, "ScopedOpenmpBlocktime restores 0ms on exception unwind");
+}
+
 int main() {
     test_qwen4_target_sync_default();
     test_hexagon_htp_arch_detection();
@@ -1366,6 +1627,10 @@ int main() {
     test_pf_probation_default_gating();
     test_android_cache_ram_mib_policy();
     test_kmp_affinity_init_policy();
+    test_dense_server_first_flag_policy();
+    test_normalize_dense_backend_code();
+    test_adsp_search_path_merge();
+    test_openmp_blocktime_and_dense_cpu_policy();
 
     std::printf("test-android-env-guard: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

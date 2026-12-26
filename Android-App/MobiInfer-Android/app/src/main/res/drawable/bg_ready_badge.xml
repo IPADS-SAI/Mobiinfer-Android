@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shape xmlns:android="http://schemas.android.com/apk/res/android"
+    android:shape="rectangle">
+    <solid android:color="@color/settings_running_bg" />
+    <stroke
+        android:width="0.75dp"
+        android:color="@color/settings_ready_badge_stroke" />
+    <corners android:radius="10dp" />
+</shape>

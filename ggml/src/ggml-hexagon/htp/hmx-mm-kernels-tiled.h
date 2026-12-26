@@ -2306,9 +2306,6 @@ static __attribute__((noinline)) void transfer_output_chunk_fp16_to_fp32_col_chu
     const size_t limit_c_aligned = n_full_tiles * HTP_MM_HMX_TILE_N_COLS;
     const size_t tile_vstride    = HTP_MM_HMX_TILE_N_ELMS / 64;
 
-    const HVX_Vector v_neg10 = hvx_vec_splat_f32(-10.0f);
-    const HVX_Vector v_zero  = Q6_V_vzero();
-
     for (size_t r = 0; r < n_rows; r += 2) {
         const size_t r_idx0 = start_row + r;
         const size_t r0     = r_idx0 / HTP_MM_HMX_TILE_N_ROWS;
@@ -2347,12 +2344,12 @@ static __attribute__((noinline)) void transfer_output_chunk_fp16_to_fp32_col_chu
                         v1b = hvx_vec_add_f32_f32(v1b, hvx_vmemu(src2_row1 + c_b));
                     }
                 }
-                HVX_Vector s0, s1, s2, s3;
-                hvx_vec_gelu_sig_f32x4(v0a, v0b, v1a, v1b, &s0, &s1, &s2, &s3);
-                hvx_vmemu(output_row0 + c_a) = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VsfVsf(v0a, v_neg10), Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v0a, s0)), v_zero);
-                hvx_vmemu(output_row0 + c_b) = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VsfVsf(v0b, v_neg10), Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v0b, s1)), v_zero);
-                hvx_vmemu(output_row1 + c_a) = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VsfVsf(v1a, v_neg10), Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v1a, s2)), v_zero);
-                hvx_vmemu(output_row1 + c_b) = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VsfVsf(v1b, v_neg10), Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v1b, s3)), v_zero);
+                HVX_Vector o0, o1, o2, o3;
+                hvx_vec_gelu_f32x4(v0a, v0b, v1a, v1b, &o0, &o1, &o2, &o3);
+                hvx_vmemu(output_row0 + c_a) = o0;
+                hvx_vmemu(output_row0 + c_b) = o1;
+                hvx_vmemu(output_row1 + c_a) = o2;
+                hvx_vmemu(output_row1 + c_b) = o3;
             }
             if (c0 < n_full_tiles) {
                 const size_t c = c0 * HTP_MM_HMX_TILE_N_COLS;
@@ -2388,12 +2385,12 @@ static __attribute__((noinline)) void transfer_output_chunk_fp16_to_fp32_col_chu
                     v2 = hvx_vec_add_f32_f32(v2, hvx_vmemu(src2_row0 + c_2));
                     v3 = hvx_vec_add_f32_f32(v3, hvx_vmemu(src2_row0 + c_3));
                 }
-                HVX_Vector s0, s1, s2, s3;
-                hvx_vec_gelu_sig_f32x4(v0, v1, v2, v3, &s0, &s1, &s2, &s3);
-                hvx_vmemu(output_row0 + c_0) = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VsfVsf(v0, v_neg10), Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v0, s0)), v_zero);
-                hvx_vmemu(output_row0 + c_1) = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VsfVsf(v1, v_neg10), Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v1, s1)), v_zero);
-                hvx_vmemu(output_row0 + c_2) = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VsfVsf(v2, v_neg10), Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v2, s2)), v_zero);
-                hvx_vmemu(output_row0 + c_3) = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VsfVsf(v3, v_neg10), Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v3, s3)), v_zero);
+                HVX_Vector o0, o1, o2, o3;
+                hvx_vec_gelu_f32x4(v0, v1, v2, v3, &o0, &o1, &o2, &o3);
+                hvx_vmemu(output_row0 + c_0) = o0;
+                hvx_vmemu(output_row0 + c_1) = o1;
+                hvx_vmemu(output_row0 + c_2) = o2;
+                hvx_vmemu(output_row0 + c_3) = o3;
             }
             for (; c0 < n_full_tiles; ++c0) {
                 const size_t c = c0 * HTP_MM_HMX_TILE_N_COLS;
@@ -3948,21 +3945,23 @@ static __attribute__((noinline)) void hvx_hmx_tiles_swiglu_f16_span(
     }
 }
 
-// Compute SwiGLU directly from HMX FP16 output tiles (gate, up) and store FP32 rows to dst.
+// Compute SwiGLU directly from HMX FP16 output tiles (gate, up) over a column sub-range
+// [c_first .. c_first + c_len) of a total_n_cols-wide tile grid and store FP32 rows to dst.
 // Used by HTP_MM_VARIANT_NX_SWIGLU when down_w is not fused.
-static __attribute__((noinline)) void hvx_hmx_tiles_swiglu_to_f32_chunk(
+static __attribute__((noinline)) void hvx_hmx_tiles_swiglu_to_f32_col_chunk(
         float * restrict dst,
         const __fp16 * restrict vtcm_gate,
         const __fp16 * restrict vtcm_up,
         uint32_t start_row,
         uint32_t n_rows,
-        uint32_t n_cols,
+        uint32_t c_len,
+        uint32_t total_n_cols,
         uint32_t dst_stride,
         uint32_t dst_cols) {
-    const size_t n_c_tiles       = n_cols / HTP_MM_HMX_TILE_N_COLS;
+    const size_t n_c_tiles       = total_n_cols / HTP_MM_HMX_TILE_N_COLS;
     const size_t tile_row_stride = n_c_tiles * HTP_MM_HMX_TILE_N_ELMS;
     const size_t tile_vstride    = HTP_MM_HMX_TILE_N_ELMS / 64;
-    const size_t limit_c         = hex_smin((size_t) n_cols, (size_t) dst_cols);
+    const size_t limit_c         = hex_smin((size_t) c_len, (size_t) dst_cols);
     const size_t n_full_tiles    = limit_c / HTP_MM_HMX_TILE_N_COLS;
     const size_t limit_c_aligned = n_full_tiles * HTP_MM_HMX_TILE_N_COLS;
     const HVX_Vector v_zero      = Q6_V_vzero();
@@ -3978,19 +3977,30 @@ static __attribute__((noinline)) void hvx_hmx_tiles_swiglu_to_f32_chunk(
         float * restrict out0 = dst + r * dst_stride;
         float * restrict out1 = has_r1 ? (out0 + dst_stride) : NULL;
 
-        #pragma clang loop unroll(disable)
-        for (size_t c0 = 0; c0 < n_full_tiles; ++c0) {
-            const HVX_VectorPair vg = hvx_vec_f16_to_f32_shuff(*g_ptr);
-            const HVX_VectorPair vu = hvx_vec_f16_to_f32_shuff(*u_ptr);
-            g_ptr += tile_vstride;
-            u_ptr += tile_vstride;
-            HVX_Vector o0, o1;
-            hvx_vec_swiglu_f32_x2_exact(Q6_V_lo_W(vg), Q6_V_lo_W(vu),
-                                        has_r1 ? Q6_V_hi_W(vg) : v_zero,
-                                        has_r1 ? Q6_V_hi_W(vu) : v_zero, &o0, &o1);
-            hvx_vmemu(out0 + c0 * HTP_MM_HMX_TILE_N_COLS) = o0;
-            if (has_r1) {
+        if (has_r1) {
+            #pragma clang loop unroll(disable)
+            for (size_t c0 = 0; c0 < n_full_tiles; ++c0) {
+                const HVX_VectorPair vg = hvx_vec_f16_to_f32_shuff(*g_ptr);
+                const HVX_VectorPair vu = hvx_vec_f16_to_f32_shuff(*u_ptr);
+                g_ptr += tile_vstride;
+                u_ptr += tile_vstride;
+                HVX_Vector o0, o1;
+                hvx_vec_swiglu_f32_x2_exact(Q6_V_lo_W(vg), Q6_V_lo_W(vu),
+                                            Q6_V_hi_W(vg), Q6_V_hi_W(vu), &o0, &o1);
+                hvx_vmemu(out0 + c0 * HTP_MM_HMX_TILE_N_COLS) = o0;
                 hvx_vmemu(out1 + c0 * HTP_MM_HMX_TILE_N_COLS) = o1;
+            }
+        } else {
+            #pragma clang loop unroll(disable)
+            for (size_t c0 = 0; c0 < n_full_tiles; ++c0) {
+                const HVX_VectorPair vg = hvx_vec_f16_to_f32_shuff(*g_ptr);
+                const HVX_VectorPair vu = hvx_vec_f16_to_f32_shuff(*u_ptr);
+                g_ptr += tile_vstride;
+                u_ptr += tile_vstride;
+                HVX_Vector o0, o1;
+                hvx_vec_swiglu_f32_x2_exact(Q6_V_lo_W(vg), Q6_V_lo_W(vu),
+                                            v_zero, v_zero, &o0, &o1);
+                hvx_vmemu(out0 + c0 * HTP_MM_HMX_TILE_N_COLS) = o0;
             }
         }
 
@@ -4008,6 +4018,19 @@ static __attribute__((noinline)) void hvx_hmx_tiles_swiglu_to_f32_chunk(
             }
         }
     }
+}
+
+static inline void hvx_hmx_tiles_swiglu_to_f32_chunk(
+        float * restrict dst,
+        const __fp16 * restrict vtcm_gate,
+        const __fp16 * restrict vtcm_up,
+        uint32_t start_row,
+        uint32_t n_rows,
+        uint32_t n_cols,
+        uint32_t dst_stride,
+        uint32_t dst_cols) {
+    hvx_hmx_tiles_swiglu_to_f32_col_chunk(
+        dst, vtcm_gate, vtcm_up, start_row, n_rows, n_cols, n_cols, dst_stride, dst_cols);
 }
 
 static __attribute__((noinline)) void transfer_activation_row_pair_fp32_swiglu_tail(

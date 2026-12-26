@@ -302,6 +302,33 @@ static void bench_3_nx_swiglu_and_swiglu_mm(void) {
     }
     CHECK(max_nx_err < 1.5e-5f, "NX_SWIGLU max_err=%.2e", max_nx_err);
 
+    // Multi-thread column-split NX_SWIGLU parity (0-ULP bit-exact vs single-thread full chunk)
+    {
+        static float g_ddr_col[6u * 512u] __attribute__((aligned(128)));
+        const uint32_t split_tasks[] = { 2u, 3u, 6u, 8u };
+        const uint32_t n_blocks = 512u / HTP_MM_HMX_TILE_N_COLS;
+        for (uint32_t si = 0; si < sizeof(split_tasks) / sizeof(split_tasks[0]); ++si) {
+            const uint32_t nt   = split_tasks[si];
+            const uint32_t base = n_blocks / nt;
+            const uint32_t rem  = n_blocks % nt;
+            memset(g_ddr_col, 0x5A, sizeof(g_ddr_col));
+            for (uint32_t ti = 0; ti < nt; ++ti) {
+                const uint32_t b0      = (ti < rem) ? ti * (base + 1u) : rem * (base + 1u) + (ti - rem) * base;
+                const uint32_t b_cnt   = base + (ti < rem ? 1u : 0u);
+                if (b_cnt == 0u) continue;
+                const uint32_t c_first = b0 * HTP_MM_HMX_TILE_N_COLS;
+                const uint32_t c_len   = b_cnt * HTP_MM_HMX_TILE_N_COLS;
+                hvx_hmx_tiles_swiglu_to_f32_col_chunk(
+                    g_ddr_col + c_first,
+                    g_vtcm_gate + (size_t) b0 * HTP_MM_HMX_TILE_N_ELMS,
+                    g_vtcm_up   + (size_t) b0 * HTP_MM_HMX_TILE_N_ELMS,
+                    0u, m, c_len, 512u, 512u, 512u - c_first);
+            }
+            CHECK(memcmp(g_ddr_col, g_ddr_nxsw, sizeof(g_ddr_col)) == 0,
+                  "NX_SWIGLU col_split nt=%u 0-ULP bit-exact vs full chunk", (unsigned) nt);
+        }
+    }
+
     // SWIGLU_MM (F32 gate+up -> HMX FP16 tiles) parity vs unfused
     memset(g_out_ref, 0, sizeof(g_out_ref));
     memset(g_out_fus, 0, sizeof(g_out_fus));

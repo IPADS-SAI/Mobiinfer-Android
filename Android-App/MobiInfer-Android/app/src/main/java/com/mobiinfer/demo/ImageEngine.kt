@@ -33,6 +33,30 @@ internal inline fun imageNativeInitError(unavailable: () -> String, initNative: 
         ImageState.Error(e)
     }
 
+/**
+ * Runs ImageGen native initialization behind a two-stage ARM64 CPU capability gate:
+ * 1. Pre-`dlopen` check against `/proc/cpuinfo` so unsupported CPUs fail cleanly
+ *    before `System.loadLibrary("imagegen")` is even attempted.
+ * 2. Authoritative post-`dlopen` kernel `getauxval(AT_HWCAP)` check inside
+ *    baseline-compiled `libimagegen.so` before runtime setup or `sdcpp` init.
+ */
+internal inline fun imageNativeInitWithCpuGate(
+    unavailable: () -> String,
+    preLoadCpuUnsupportedReason: () -> String?,
+    loadLibrary: () -> Unit,
+    nativeCpuUnsupportedReason: () -> String?,
+    configureRuntime: () -> Unit,
+): ImageState = imageNativeInitError(unavailable) {
+    preLoadCpuUnsupportedReason()?.let { reason ->
+        throw UnsupportedOperationException(reason)
+    }
+    loadLibrary()
+    nativeCpuUnsupportedReason()?.let { reason ->
+        throw UnsupportedOperationException(reason)
+    }
+    configureRuntime()
+} ?: ImageState.Initialized
+
 /** Every input to native initialization belongs to the shared engine, not its last caller. */
 internal data class ImageModelSession(
     val modelId: String,
@@ -41,7 +65,7 @@ internal data class ImageModelSession(
     val vaePath: String? = null,
     val tokenizerPath: String? = null,
     val nThreads: Int = 0,
-    val backend: String = "diffusion=HTP0,te=HTP0,vae=HTP0",
+    val backend: String = ImageEngine.DEFAULT_BACKEND,
     val connectorsPath: String? = null,
     val moeManifestPath: String? = null,
     val moeMode: Int = ImageEngine.MOE_MODE_OFF,
@@ -67,6 +91,8 @@ internal data class ImageModelSession(
 sealed class ImageState {
     object Uninitialized : ImageState()
     object Initializing : ImageState()
+    /** Native runtime is idle. No diffusion model has been loaded yet. */
+    object Initialized : ImageState()
     object LoadingModel : ImageState()
     object Ready : ImageState()
     object Generating : ImageState()
@@ -105,6 +131,8 @@ class ImageEngine private constructor(
         const val MOE_MODE_OFF = 0
         const val MOE_MODE_AUTO = 1
         const val MOE_MODE_REQUIRED = 2
+
+        const val DEFAULT_BACKEND = "diffusion=HTP0,te=HTP0,vae=HTP0"
 
         private val VALID_MOE_BACKENDS = setOf("", "cpu", "auto", "htp", "htp0")
 
@@ -313,7 +341,8 @@ class ImageEngine private constructor(
     @Volatile
     private var hexagonArchReason: String = ""
 
-    private external fun nativeSetenv(key: String, value: String)
+    private external fun nativeCheckCpuSupport(): String?
+    private external fun nativeConfigureRuntime(filesDir: String, adspLibDir: String)
     private external fun nativeInit(
         diffusionModelPath: String, llmPath: String, vaePath: String,
         tokenizerPath: String, nThreads: Int, backend: String, hexagonArch: String
@@ -407,55 +436,49 @@ class ImageEngine private constructor(
         } else {
             val appCtx = requireNotNull(context)
             imageScope.launch {
-                val error = imageNativeInitError({ appCtx.getString(R.string.imagegen_native_unavailable) }) {
-                    check(_state.value is ImageState.Uninitialized)
-                    _state.value = ImageState.Initializing
-                    // Load first: nativeSetenv lives in libimagegen.so. Loading the
-                    // .so does NOT start the backend; the HTP stack is only brought
-                    // up at new_sd_ctx() time. GGML_HEXAGON_HOSTBUF=1, OPPOLL, and
-                    // PROFILE are scoped to imagegen's one-time backend init inside
-                    // image_jni.cpp (via ScopedEnvGuard under g_env_scope_mutex),
-                    // and arch/MBUF are passed via explicit APIs so LlamaEngine's
-                    // process-global environment is never raced or polluted.
-                    Log.i(TAG, "Loading native library for image generation...")
-                    System.loadLibrary("imagegen")
-                    val (hexArch, archReason) = hexagonArchForDevice()
-                    resolvedHexagonArch = hexArch
-                    hexagonArchReason = archReason
-                    // Configure imagegen-specific SD_* / CONV2D / ADSP search flags
-                    // at most once per process to avoid repeated runtime setenv().
-                    synchronized(nativeEnvLock) {
-                        if (!nativeEnvConfigured) {
-                            // Headroom on the device budget: the residency planner keeps this
-                            // much headroom for scratch the graph does not declare. sdcpp's
-                            // generic default is 512 MB, which on a 4 GiB DSP is more than
-                            // a whole DiT segment - the Q4 weights (12 x 294 MB + 45 MB
-                            // runtime) stop fitting and one segment is re-uploaded every
-                            // sampling step. Measured on v81: 512 MB -> ~2000 ms/step with
-                            // wstart ~600 ms, 64 MB -> ~520 ms/step with wstart 0.1 ms
-                            // (all segments resident). v73/v75/v79 DSPs are smaller, so
-                            // they get the tighter value too; it is a headroom, not a
-                            // reservation, and a failed allocation still surfaces as an
-                            // error rather than a crash.
-                            nativeSetenv("SD_CAPACITY_MARGIN_MB", "64")
-                            nativeSetenv("GGML_HEXAGON_CONV2D", "1")
-                            nativeSetenv("SD_TE_CUT_STRIDE", "24")
-                            nativeSetenv("SD_HEXAGON_PARALLEL_LOAD", "1")
-                            // The [seg] log line reports wstart (weight upload) against
-                            // sched (DSP work); its counters only accumulate when this is
-                            // set, otherwise the line prints zeros.
-                            nativeSetenv("SD_PROFILE_SEGMENTS", "1")
-                            nativeSetenv("ADSP_LIBRARY_PATH",
-                                "${appCtx.applicationInfo.nativeLibraryDir};/vendor/lib/rfsa/adsp;/system/lib/rfsa/adsp;/system/vendor/lib/rfsa/adsp")
-                            nativeEnvConfigured = true
+                val result = imageNativeInitWithCpuGate(
+                    unavailable = { appCtx.getString(R.string.imagegen_native_unavailable) },
+                    preLoadCpuUnsupportedReason = {
+                        check(_state.value is ImageState.Uninitialized)
+                        _state.value = ImageState.Initializing
+                        CpuFeatures.imageGenCpuUnsupportedReason()
+                    },
+                    loadLibrary = {
+                        // Load first: nativeCheckCpuSupport and nativeConfigureRuntime live
+                        // in libimagegen.so (itself compiled as baseline armv8-a). All Hexagon
+                        // and sdcpp runtime knobs (hostbuf, conv2d, parallel load, capacity
+                        // margin, TE cut stride, segment profiling, mbuf) are passed explicitly
+                        // via imagegen_init_v2() without mutating process-global GGML_HEXAGON_*
+                        // environment variables.
+                        Log.i(TAG, "Loading native library for image generation...")
+                        System.loadLibrary("imagegen")
+                    },
+                    nativeCpuUnsupportedReason = { nativeCheckCpuSupport() },
+                    configureRuntime = {
+                        val (hexArch, archReason) = hexagonArchForDevice()
+                        resolvedHexagonArch = hexArch
+                        hexagonArchReason = archReason
+                        // Configure runtime log path and idempotently merge ADSP_LIBRARY_PATH
+                        // once per process without touching GGML_HEXAGON_* env vars.
+                        synchronized(nativeEnvLock) {
+                            if (!nativeEnvConfigured) {
+                                nativeConfigureRuntime(
+                                    appCtx.filesDir.absolutePath,
+                                    appCtx.applicationInfo.nativeLibraryDir,
+                                )
+                                nativeEnvConfigured = true
+                            }
                         }
-                    }
-                    nativeSetProgressListener(bridge)
-                    Log.i(TAG, "Imagegen native library loaded")
-                }
-                if (error != null) {
-                    Log.e(TAG, "Failed to load native library", error.exception)
-                    _state.value = error
+                        nativeSetProgressListener(bridge)
+                        Log.i(TAG, "Imagegen native library loaded")
+                    },
+                )
+                // A busy chat can reject the first draw after dlopen. Publish
+                // idle before waking awaitInitialized(), even if loadModel()
+                // never runs, so the next request can acquire either stack.
+                _state.value = result
+                if (result is ImageState.Error) {
+                    Log.e(TAG, "Failed to load native library", result.exception)
                 }
             }.also { job ->
                 job.invokeOnCompletion { cause ->
@@ -568,7 +591,7 @@ class ImageEngine private constructor(
     /** Integer-only cross-runtime arena bytes reported by the external MoE executor (0 when off). */
     suspend fun moeReportedBytes(): Long = withContext(imageDispatcher) {
         if (isLoaded && !destroyed) {
-            runCatching { nativeMoeReportedBytes() }.getOrDefault(0L)
+            runCatchingNonCancellation { nativeMoeReportedBytes() }.getOrDefault(0L)
         } else {
             0L
         }
@@ -648,7 +671,7 @@ class ImageEngine private constructor(
             }
             loadedSession = this@loadOnImageThread
             isLoaded = true
-            modelVersion = runCatching { nativeModelVersion() }.getOrDefault("Unknown")
+            modelVersion = runCatchingNonCancellation { nativeModelVersion() }.getOrDefault("Unknown")
             CriticalLog.log("imagegen", "new_sd_ctx done: $modelVersion")
             _state.value = ImageState.Ready
             Log.i(TAG, "Imagegen ready ($modelVersion)")

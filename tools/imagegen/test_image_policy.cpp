@@ -50,6 +50,43 @@ static_assert(sizeof(imagegen_gen_params) == 88,
               "imagegen_gen_params LP64 ABI size changed; update ABI tests if intentionally extended");
 #endif
 
+// C ABI layout freeze for imagegen_runtime_config_v1: append-only so older
+// callers passing a smaller struct_bytes remain binary-compatible.
+static_assert(std::is_standard_layout_v<imagegen_runtime_config_v1>,
+              "imagegen_runtime_config_v1 must remain standard-layout for C ABI");
+static_assert(std::is_trivially_copyable_v<imagegen_runtime_config_v1>,
+              "imagegen_runtime_config_v1 must remain trivially copyable for C ABI");
+static_assert(offsetof(imagegen_runtime_config_v1, abi_version) == 0,
+              "imagegen_runtime_config_v1.abi_version must stay at offset 0");
+static_assert(offsetof(imagegen_runtime_config_v1, struct_bytes) == 4,
+              "imagegen_runtime_config_v1.struct_bytes must stay at offset 4");
+static_assert(offsetof(imagegen_runtime_config_v1, hexagon_mbuf) > offsetof(imagegen_runtime_config_v1, struct_bytes));
+static_assert(offsetof(imagegen_runtime_config_v1, hexagon_hostbuf) > offsetof(imagegen_runtime_config_v1, hexagon_mbuf));
+static_assert(offsetof(imagegen_runtime_config_v1, hexagon_conv2d) > offsetof(imagegen_runtime_config_v1, hexagon_hostbuf));
+static_assert(offsetof(imagegen_runtime_config_v1, hexagon_parallel_load) > offsetof(imagegen_runtime_config_v1, hexagon_conv2d));
+static_assert(offsetof(imagegen_runtime_config_v1, capacity_margin_mb) > offsetof(imagegen_runtime_config_v1, hexagon_parallel_load));
+static_assert(offsetof(imagegen_runtime_config_v1, te_cut_stride) > offsetof(imagegen_runtime_config_v1, capacity_margin_mb));
+static_assert(offsetof(imagegen_runtime_config_v1, profile_segments) > offsetof(imagegen_runtime_config_v1, te_cut_stride));
+static_assert(offsetof(imagegen_runtime_config_v1, hexagon_oppoll) > offsetof(imagegen_runtime_config_v1, profile_segments));
+static_assert(offsetof(imagegen_runtime_config_v1, hexagon_profile) > offsetof(imagegen_runtime_config_v1, hexagon_oppoll));
+static_assert(offsetof(imagegen_runtime_config_v1, hexagon_batch_stats) > offsetof(imagegen_runtime_config_v1, hexagon_profile));
+#if defined(__LP64__)
+static_assert(offsetof(imagegen_runtime_config_v1, abi_version) == 0);
+static_assert(offsetof(imagegen_runtime_config_v1, struct_bytes) == 4);
+static_assert(offsetof(imagegen_runtime_config_v1, hexagon_mbuf) == 8);
+static_assert(offsetof(imagegen_runtime_config_v1, hexagon_hostbuf) == 16);
+static_assert(offsetof(imagegen_runtime_config_v1, hexagon_conv2d) == 20);
+static_assert(offsetof(imagegen_runtime_config_v1, hexagon_parallel_load) == 24);
+static_assert(offsetof(imagegen_runtime_config_v1, capacity_margin_mb) == 28);
+static_assert(offsetof(imagegen_runtime_config_v1, te_cut_stride) == 32);
+static_assert(offsetof(imagegen_runtime_config_v1, profile_segments) == 36);
+static_assert(offsetof(imagegen_runtime_config_v1, hexagon_oppoll) == 40);
+static_assert(offsetof(imagegen_runtime_config_v1, hexagon_profile) == 44);
+static_assert(offsetof(imagegen_runtime_config_v1, hexagon_batch_stats) == 48);
+static_assert(sizeof(imagegen_runtime_config_v1) == 56,
+              "imagegen_runtime_config_v1 LP64 ABI size changed; update ABI tests if intentionally extended");
+#endif
+
 using namespace imagegen_policy;
 
 // Unconditional assertion macro: never elided under -DNDEBUG.
@@ -294,12 +331,151 @@ static void test_scoped_env_restoration() {
     CHECK(!mobiinfer::android_env_is_set("SD_CUT_STRIDE"));
 }
 
+static void test_runtime_config_init_defaults() {
+    imagegen_runtime_config_v1 cfg;
+    imagegen_runtime_config_v1_init(&cfg);
+    CHECK(cfg.abi_version == IMAGEGEN_RUNTIME_CONFIG_ABI_VERSION);
+    CHECK(cfg.struct_bytes == sizeof(imagegen_runtime_config_v1));
+    CHECK(cfg.hexagon_mbuf == nullptr);
+    CHECK(cfg.hexagon_hostbuf == -1);
+    CHECK(cfg.hexagon_conv2d == -1);
+    CHECK(cfg.hexagon_parallel_load == -1);
+    CHECK(cfg.capacity_margin_mb == 0);
+    CHECK(cfg.te_cut_stride == 0);
+    CHECK(cfg.profile_segments == -1);
+    CHECK(cfg.hexagon_oppoll == -1);
+    CHECK(cfg.hexagon_profile == -1);
+    CHECK(cfg.hexagon_batch_stats == -1);
+}
+
+static void test_arm64_cpu_capability_gate() {
+    const uint64_t hwcap_v82_dotprod_fp16 =
+        kArm64HwcapCrc32 | kArm64HwcapAtomics | kArm64HwcapAsimdrdm |
+        kArm64HwcapAsimddp | kArm64HwcapFphp | kArm64HwcapAsimdhp;
+
+    // 1. Baseline opt-out ("", "armv8-a", "armv8.0-a") allows legacy ARMv8.0 CPUs with zero optional HWCAP bits.
+    {
+        const auto zero_cpu = arm64_cpu_features_from_hwcap(0, 0);
+        std::string reason = "sentinel";
+        CHECK(check_arm64_cpu_compatibility("", zero_cpu, &reason));
+        CHECK(reason.empty());
+        CHECK(check_arm64_cpu_compatibility("armv8-a", zero_cpu, &reason));
+        CHECK(reason.empty());
+        CHECK(check_arm64_cpu_compatibility("armv8.0-a", zero_cpu, &reason));
+        CHECK(reason.empty());
+    }
+
+    // 2. Supported branch: armv8.2-a+dotprod+fp16 on Snapdragon HTP-class ARMv8.2+ CPU passes.
+    {
+        const auto supported_cpu = arm64_cpu_features_from_hwcap(hwcap_v82_dotprod_fp16, 0);
+        CHECK(supported_cpu.crc32 && supported_cpu.atomics && supported_cpu.asimdrdm);
+        CHECK(supported_cpu.dotprod && supported_cpu.has_fp16());
+        std::string reason = "sentinel";
+        CHECK(check_arm64_cpu_compatibility("armv8.2-a+dotprod+fp16", supported_cpu, &reason));
+        CHECK(reason.empty());
+        // Case-insensitive and whitespace-tolerant parsing.
+        CHECK(check_arm64_cpu_compatibility(" ARMv8.2-A+DOTPROD+FP16 ", supported_cpu, &reason));
+        CHECK(reason.empty());
+    }
+
+    // 3. Unsupported branch: legacy ARMv8.0 CPU (e.g. Cortex-A53 / SD820) rejected cleanly before SIGILL.
+    {
+        const auto legacy_v80 = arm64_cpu_features_from_hwcap(kArm64HwcapCrc32, 0);
+        std::string reason;
+        CHECK(!check_arm64_cpu_compatibility("armv8.2-a+dotprod+fp16", legacy_v80, &reason));
+        CHECK(reason.find("armv8.2-a+dotprod+fp16") != std::string::npos);
+        CHECK(reason.find("atomics") != std::string::npos);
+        CHECK(reason.find("asimdrdm") != std::string::npos);
+        CHECK(reason.find("asimddp") != std::string::npos);
+        CHECK(reason.find("fphp") != std::string::npos);
+        CHECK(reason.find("asimdhp") != std::string::npos);
+    }
+
+    // 4. Unsupported branch: missing ASIMDDP (dotprod) only.
+    {
+        const auto no_dotprod = arm64_cpu_features_from_hwcap(
+            hwcap_v82_dotprod_fp16 & ~kArm64HwcapAsimddp, 0);
+        std::string reason;
+        CHECK(!check_arm64_cpu_compatibility("armv8.2-a+dotprod+fp16", no_dotprod, &reason));
+        CHECK(reason.find("asimddp") != std::string::npos);
+        CHECK(reason.find("fphp") == std::string::npos);
+        CHECK(reason.find("asimdhp") == std::string::npos);
+    }
+
+    // 5. Unsupported branch: missing FPHP (scalar FP16) or ASIMDHP (vector FP16) independently.
+    {
+        const auto no_fphp = arm64_cpu_features_from_hwcap(
+            hwcap_v82_dotprod_fp16 & ~kArm64HwcapFphp, 0);
+        std::string reason;
+        CHECK(!check_arm64_cpu_compatibility("armv8.2-a+dotprod+fp16", no_fphp, &reason));
+        CHECK(reason.find("fphp") != std::string::npos);
+        CHECK(reason.find("asimdhp") == std::string::npos);
+
+        const auto no_asimdhp = arm64_cpu_features_from_hwcap(
+            hwcap_v82_dotprod_fp16 & ~kArm64HwcapAsimdhp, 0);
+        CHECK(!check_arm64_cpu_compatibility("armv8.2-a+dotprod+fp16", no_asimdhp, &reason));
+        CHECK(reason.find("asimdhp") != std::string::npos);
+        CHECK(reason.find("fphp") == std::string::npos);
+    }
+
+    // 6. Unsupported branch: missing ARMv8.1 LSE atomics or RDMA or CRC32.
+    {
+        std::string reason;
+        const auto no_lse = arm64_cpu_features_from_hwcap(
+            hwcap_v82_dotprod_fp16 & ~kArm64HwcapAtomics, 0);
+        CHECK(!check_arm64_cpu_compatibility("armv8.2-a+dotprod+fp16", no_lse, &reason));
+        CHECK(reason.find("atomics") != std::string::npos);
+
+        const auto no_rdm = arm64_cpu_features_from_hwcap(
+            hwcap_v82_dotprod_fp16 & ~kArm64HwcapAsimdrdm, 0);
+        CHECK(!check_arm64_cpu_compatibility("armv8.2-a+dotprod+fp16", no_rdm, &reason));
+        CHECK(reason.find("asimdrdm") != std::string::npos);
+
+        const auto no_crc = arm64_cpu_features_from_hwcap(
+            hwcap_v82_dotprod_fp16 & ~kArm64HwcapCrc32, 0);
+        CHECK(!check_arm64_cpu_compatibility("armv8.2-a+dotprod+fp16", no_crc, &reason));
+        CHECK(reason.find("crc32") != std::string::npos);
+    }
+
+    // 7. Higher arch levels (armv8.6-a, armv9-a) and +no* negation overrides.
+    {
+        const auto v82_only = arm64_cpu_features_from_hwcap(hwcap_v82_dotprod_fp16, 0);
+        std::string reason;
+        CHECK(!check_arm64_cpu_compatibility("armv8.6-a+fp16", v82_only, &reason));
+        CHECK(reason.find("i8mm") != std::string::npos);
+        CHECK(reason.find("bf16") != std::string::npos);
+
+        const auto v86_cpu = arm64_cpu_features_from_hwcap(
+            hwcap_v82_dotprod_fp16, kArm64Hwcap2I8mm | kArm64Hwcap2Bf16);
+        CHECK(check_arm64_cpu_compatibility("armv8.6-a+fp16", v86_cpu, &reason));
+        CHECK(!check_arm64_cpu_compatibility("armv9-a", v86_cpu, &reason));
+        CHECK(reason.find("sve2") != std::string::npos);
+
+        // Negating dotprod/fp16 relaxes those specific requirements.
+        const auto v81_only = arm64_cpu_features_from_hwcap(
+            kArm64HwcapCrc32 | kArm64HwcapAtomics | kArm64HwcapAsimdrdm, 0);
+        CHECK(check_arm64_cpu_compatibility(
+            "armv8.2-a+dotprod+fp16+nodotprod+nofp16", v81_only, &reason));
+        CHECK(check_arm64_cpu_compatibility("armv8.6-a+noi8mm+nobf16+nodotprod", v81_only, &reason));
+    }
+
+    // 8. Null reason_out is accepted cleanly on both supported and unsupported paths.
+    {
+        const auto zero_cpu = arm64_cpu_features_from_hwcap(0, 0);
+        CHECK(!check_arm64_cpu_compatibility("armv8.2-a+dotprod+fp16", zero_cpu, nullptr));
+        const auto ok_cpu = arm64_cpu_features_from_hwcap(hwcap_v82_dotprod_fp16, 0);
+        CHECK(check_arm64_cpu_compatibility("armv8.2-a+dotprod+fp16", ok_cpu, nullptr));
+    }
+}
+
 int main() {
     test_arch_parsing();
     test_size_token_parsing();
     test_mbuf_and_oppoll_policy();
     test_vae_tiling_policy();
     test_scoped_env_restoration();
+    test_runtime_config_init_defaults();
+    test_arm64_cpu_capability_gate();
     std::printf("test_image_policy: ALL PASS\n");
     return 0;
 }

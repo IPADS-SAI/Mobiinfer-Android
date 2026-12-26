@@ -11,6 +11,16 @@ import org.junit.Test
  * and P1-4 (rebind gating across busy/unsupported/invalid states).
  */
 class LocalApiLifecycleSafetyTest {
+    @Test
+    fun onlyExposedMoeServiceOverridesLifecyclePacing() {
+        val policy = LocalApiLifecyclePolicy
+        for (mode in 0..3) {
+            assertEquals(mode, policy.resolveDmaPaceMode(mode, userExposed = false, hexagonMoe = true))
+            assertEquals(0, policy.resolveDmaPaceMode(mode, userExposed = true, hexagonMoe = true))
+            assertEquals(mode, policy.resolveDmaPaceMode(mode, userExposed = true, hexagonMoe = false))
+        }
+    }
+
 
     @Test
     fun stopDuringActiveGenerationDefersSilentLoopbackDowngradeInsteadOfTeardown() {
@@ -348,6 +358,77 @@ class LocalApiLifecycleSafetyTest {
                 loadedModelId = "qwen4-35b-a3b-q2k",
                 selectedModelId = "qwen4-35b-a3b-q2k",
                 isHexagonNpu = true,
+            ),
+        )
+    }
+
+    @Test
+    fun denseModelOnEmbeddedServerPreservesLoopbackAndLocalApiLifecycleAcrossBackends() {
+        // Dense model running on MoeRuntime (even on Vulkan/CPU where isHexagonNpu=false)
+        // defers downgrade while streaming, downgrades when idle, and allows rebind.
+        assertEquals(
+            LocalApiLifecyclePolicy.StopAction.DEFER_SILENT_LOOPBACK_DOWNGRADE,
+            LocalApiLifecyclePolicy.resolveStopAction(
+                nativeLoaded = true,
+                nativeCallTimedOut = false,
+                state = LlamaState.Generating,
+                loadedModelId = "qwen3-vl-4b",
+                loadedModelIsMoe = false,
+                isHexagonNpu = false,
+                denseUsingEmbeddedServer = true,
+            ),
+        )
+        assertEquals(
+            LocalApiLifecyclePolicy.StopAction.DOWNGRADE_TO_SILENT_LOOPBACK_NOW,
+            LocalApiLifecyclePolicy.resolveStopAction(
+                nativeLoaded = true,
+                nativeCallTimedOut = false,
+                state = LlamaState.ModelReady,
+                loadedModelId = "qwen3-vl-4b",
+                loadedModelIsMoe = false,
+                isHexagonNpu = false,
+                denseUsingEmbeddedServer = true,
+            ),
+        )
+        assertEquals(
+            LocalApiLifecyclePolicy.PostGenerationAction.APPLY_SILENT_LOOPBACK_DOWNGRADE,
+            LocalApiLifecyclePolicy.resolvePostGenerationAction(
+                pendingSilentLoopbackDowngrade = true,
+                localApiUserExposed = false,
+                nativeLoaded = true,
+                nativeCallTimedOut = false,
+                state = LlamaState.ModelReady,
+                loadedModelId = "qwen3-vl-4b",
+                loadedModelIsMoe = false,
+                isHexagonNpu = false,
+                denseUsingEmbeddedServer = true,
+            ),
+        )
+        assertEquals(
+            LocalApiLifecyclePolicy.RebindAction.ALLOW_REBIND,
+            LocalApiLifecyclePolicy.resolveRebindAction(
+                portValid = true,
+                nativeLoaded = true,
+                nativeCallTimedOut = false,
+                state = LlamaState.ModelReady,
+                loadedModelId = "qwen3-vl-4b",
+                selectedModelId = "qwen3-vl-4b",
+                isHexagonNpu = false,
+                denseUsingEmbeddedServer = true,
+            ),
+        )
+        // Without denseUsingEmbeddedServer, non-Hexagon dense models remain UNSUPPORTED.
+        assertEquals(
+            LocalApiLifecyclePolicy.RebindAction.UNSUPPORTED,
+            LocalApiLifecyclePolicy.resolveRebindAction(
+                portValid = true,
+                nativeLoaded = true,
+                nativeCallTimedOut = false,
+                state = LlamaState.ModelReady,
+                loadedModelId = "qwen3-vl-4b",
+                selectedModelId = "qwen3-vl-4b",
+                isHexagonNpu = false,
+                denseUsingEmbeddedServer = false,
             ),
         )
     }

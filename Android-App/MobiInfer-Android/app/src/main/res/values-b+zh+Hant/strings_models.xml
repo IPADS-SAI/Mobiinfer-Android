@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Qwen4-35B-A3B 純 NPU 五檔零 K-Quant 模型描述 -->
+    <string name="model_desc_qwen4_iq2_nl_g16">純 NPU IQ2_NL_G16 極速檔：零 K-Quant + DFlashSpine 投機解碼 + 視覺，最快最省記憶體。</string>
+    <string name="model_desc_qwen4_mix23">純 NPU Mix23 混精檔：28 層 IQ2 + 12 層 IQ3 零 K-Quant + DFlashSpine 投機解碼 + 視覺。</string>
+    <string name="model_desc_qwen4_iq3_nl_g16">純 NPU IQ3_NL_G16 推薦檔：零 K-Quant + DFlashSpine 投機解碼 + 視覺，FP16 級精度。</string>
+    <string name="model_desc_qwen4_iq4_nl">純 NPU IQ4_NL 高精檔：零 K-Quant + DFlashSpine 投機解碼 + 視覺，推薦 16 GB+ 記憶體。</string>
+    <string name="model_desc_qwen4_iq5_nl_g16">純 NPU IQ5_NL_G16 旗艦檔：零 K-Quant + DFlashSpine 投機解碼 + 視覺，滿血智力首選。</string>
+
+    <!-- 純 NPU 量化檔位標籤 -->
+    <string name="model_tier_iq2_pure_npu">IQ2 極速</string>
+    <string name="model_tier_mix23_pure_npu">Mix23 混精</string>
+    <string name="model_tier_iq3_pure_npu">IQ3 推薦</string>
+    <string name="model_tier_iq4_pure_npu">IQ4 高精</string>
+    <string name="model_tier_iq5_pure_npu">IQ5 旗艦</string>
+
+    <!-- 已棄用的舊版 K-Quant 檔位標籤（僅在本地有舊權重時併入 Qwen4 卡片顯示） -->
+    <string name="model_tier_q2k_retired">Q2_K 已棄用</string>
+    <string name="model_tier_q3k_retired">Q3_K 已棄用</string>
+    <string name="model_tier_q40_retired">Q4_0 已棄用</string>
+    <string name="model_tier_gsq_rco_retired">GSQ 已棄用</string>
+    <string name="model_tier_q4k_retired">Q4_K 已棄用</string>
+
+    <!-- 已棄用的舊版 K-Quant Qwen4 檔位（保留本地相容執行與刪除） -->
+    <string name="model_desc_qwen4_q2k_retired">已棄用（已由純 NPU IQ2 / Mix23 替代）：已下載的本地權重可繼續執行，或點選刪除釋放約 25.5 GB 空間。</string>
+    <string name="model_desc_qwen4_q3k_retired">已棄用（已由純 NPU IQ3 替代）：已下載的本地權重可繼續執行，或點選刪除釋放約 28.9 GB 空間。</string>
+    <string name="model_desc_qwen4_q40_retired">已棄用（已由純 NPU IQ4 替代）：已下載的本地權重可繼續執行，或點選刪除釋放約 33.2 GB 空間。</string>
+    <string name="model_desc_qwen4_gsq_rco_q3k_retired">已棄用（已由純 NPU IQ4 / IQ5 替代）：已下載的本地權重可繼續執行，或點選刪除釋放約 29.0 GB 空間。</string>
+</resources>

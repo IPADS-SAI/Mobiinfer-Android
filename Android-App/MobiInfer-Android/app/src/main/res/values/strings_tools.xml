@@ -1,0 +1,82 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Section & status -->
+    <string name="agent_tools_title">Agent Tools (Web &amp; MCP)</string>
+    <string name="agent_tools_state_off">Off</string>
+    <string name="agent_tools_state_active">%1$d active</string>
+    <string name="agent_tools_intro">All network and MCP tools are off by default. Enable only what you need.</string>
+
+    <!-- Web Fetch -->
+    <string name="agent_tools_web_fetch_title">Web Fetch</string>
+    <string name="agent_tools_web_fetch_desc">Read public HTTPS pages with SSRF protection. Non-pasted URLs always ask confirmation.</string>
+
+    <!-- Web Search -->
+    <string name="agent_tools_web_search_title">Web Search</string>
+    <string name="agent_tools_web_search_desc">Send only a short search query to your configured search provider. Never sends chat history.</string>
+    <string name="agent_tools_search_provider_label">Search provider</string>
+    <string name="agent_tools_search_provider_brave">Brave Search</string>
+    <string name="agent_tools_search_provider_tavily">Tavily</string>
+    <string name="agent_tools_search_provider_searxng">SearXNG</string>
+    <string name="agent_tools_search_provider_custom">Custom JSON API</string>
+    <string name="agent_tools_search_method_label">HTTP method</string>
+    <string name="agent_tools_search_endpoint_hint">Endpoint URL (HTTPS)</string>
+    <string name="agent_tools_search_api_key_hint">API Key (stored locally, never logged)</string>
+    <string name="agent_tools_search_save">Save Search Settings</string>
+    <string name="agent_tools_search_saved">Search settings saved</string>
+    <string name="agent_tools_search_key_required">This provider requires an API key.</string>
+
+    <!-- MCP Servers -->
+    <string name="agent_tools_mcp_title">MCP Servers</string>
+    <string name="agent_tools_mcp_desc">Connect optional Streamable HTTP MCP servers. Mutating or unknown tools always require approval.</string>
+    <string name="agent_tools_mcp_add">Add Server</string>
+    <string name="agent_tools_mcp_empty">No MCP servers configured yet.</string>
+    <string name="agent_tools_mcp_test">Test / Discover</string>
+    <string name="agent_tools_mcp_edit">Edit</string>
+    <string name="agent_tools_mcp_remove">Remove</string>
+    <string name="agent_tools_mcp_loopback_tag">Localhost</string>
+    <string name="agent_tools_mcp_write_tag">Write enabled</string>
+    <string name="agent_tools_mcp_discovering">Discovering tools…</string>
+    <string name="agent_tools_mcp_discovered_summary">Found %1$d visible tool(s)</string>
+    <string name="agent_tools_mcp_discovered_with_hidden">Found %1$d visible tool(s) (%2$d write tools hidden)</string>
+    <string name="agent_tools_mcp_discovered_empty">Connected, but no visible tools were returned.</string>
+    <string name="agent_tools_mcp_discover_failed">Discovery failed: %1$s</string>
+    <string name="agent_tools_mcp_removed">MCP server removed</string>
+    <string name="agent_tools_mcp_limit_reached">Maximum of %1$d MCP servers reached.</string>
+
+    <!-- Add/Edit MCP Dialog -->
+    <string name="agent_tools_mcp_dialog_add_title">Add MCP Server</string>
+    <string name="agent_tools_mcp_dialog_edit_title">Edit MCP Server</string>
+    <string name="agent_tools_mcp_name_hint">Server name (e.g. Docs, Notes)</string>
+    <string name="agent_tools_mcp_url_hint">Endpoint URL (https://…/mcp)</string>
+    <string name="agent_tools_mcp_bearer_hint">Bearer token (optional, never logged)</string>
+    <string name="agent_tools_mcp_allow_loopback_title">Allow local loopback</string>
+    <string name="agent_tools_mcp_allow_loopback_desc">Permit http://127.0.0.1 or localhost only. MobiInfer local API ports remain blocked.</string>
+    <string name="agent_tools_mcp_allow_write_title">Allow mutating / write tools</string>
+    <string name="agent_tools_mcp_allow_write_desc">Expose non-read-only tools from this server. Every mutating call still prompts for confirmation.</string>
+    <string name="agent_tools_mcp_save">Save</string>
+    <string name="agent_tools_mcp_name_required">Please enter a server name.</string>
+
+    <!-- URL validation errors -->
+    <string name="agent_tools_url_err_empty">Please enter an endpoint URL.</string>
+    <string name="agent_tools_url_err_malformed">Invalid URL format.</string>
+    <string name="agent_tools_url_err_credentials">URLs with embedded credentials are not allowed.</string>
+    <string name="agent_tools_url_err_https_required">Remote endpoints must use HTTPS.</string>
+    <string name="agent_tools_url_err_loopback_required">Loopback mode allows only localhost, 127.0.0.1, or ::1.</string>
+    <string name="agent_tools_url_err_loopback_not_allowed">Enable loopback mode to connect to localhost.</string>
+    <string name="agent_tools_url_err_blocked_port">This local port is reserved by MobiInfer and cannot be targeted.</string>
+    <string name="agent_tools_url_err_unsafe_port">Remote HTTPS endpoints must use port 443.</string>
+
+    <!-- Risk badges -->
+    <string name="agent_tools_badge_read_only">READ_ONLY</string>
+    <string name="agent_tools_badge_mutating">MUTATING</string>
+
+    <!-- Chat execution UI & Consent Dialog -->
+    <string name="agent_tools_running_single">Running tool: %1$s…</string>
+    <string name="agent_tools_running_multi">Running %1$d tools…</string>
+    <string name="agent_tools_chip_single">Tool used: %1$s</string>
+    <string name="agent_tools_chip_multi">Used %1$d tools</string>
+    <string name="agent_tools_consent_title">Confirm Tool Execution</string>
+    <string name="agent_tools_consent_message">Tool: %1$s\nRisk: %2$s\nReason: %3$s\n\nArguments:\n%4$s</string>
+    <string name="agent_tools_consent_allow">Allow Once</string>
+    <string name="agent_tools_consent_deny">Deny</string>
+</resources>

@@ -9,3 +9,8 @@
 85-ggml-sched-inplace-view.patch
 90-ggml-hexagon-memory-policy.patch
 95-hexagon-weight-budget.patch
+96-sdcpp-config-isolation-and-abi.patch
+97-hexagon-imagegen-kernels.patch
+98-sdcpp-runtime-prefetch-and-cache.patch
+99-hexagon-moss-v81-fusions.patch
+100-wan-vae-single-frame-2d-conv.patch

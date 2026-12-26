@@ -1202,7 +1202,7 @@ static int test_get_rows_head_split_f16(void) {
         uint32_t     B;
         uint32_t     m_chunk;
         bool         i64;
-        int          idx_pat; // 0=qsa_blocks(64), 1=scattered, 2=contiguous, 3=duplicates
+        int          idx_pat; // 0=qsa_blocks(64), 1=scattered, 2=contiguous, 3=duplicates, 4=consec_dup_runs
         bool         no_ddr_spad;
     } cases[] = {
         { "hs_f16_D256_H2_N137_B7_qsa",    HTP_TYPE_F16,  256, 2, 192, 137,  7, 32, false, 0, false },
@@ -1214,6 +1214,10 @@ static int test_get_rows_head_split_f16(void) {
         { "hs_f32_D32_H2_N41_B5_scat",     HTP_TYPE_F32,   32, 2,  64,  41,  5,  8, false, 1, false },
         { "hs_q8_0_D256_H2_N97_B7_qsa",    HTP_TYPE_Q8_0, 256, 2, 128,  97,  7, 16, false, 0, false },
         { "hs_q8_0_D32_H2_N35_B0_scat",    HTP_TYPE_Q8_0,  32, 2,  64,  35,  0,  8, true,  1, false },
+        { "hs_f16_D32_H4_N72_B7_cdup",     HTP_TYPE_F16,   32, 4,  64,  72,  7, 16, false, 4, false },
+        { "hs_f32_D96_H2_N64_B7_cdup",     HTP_TYPE_F32,   96, 2,  64,  64,  7, 16, false, 4, false },
+        { "hs_q8_0_D256_H2_N96_B7_cdup",   HTP_TYPE_Q8_0, 256, 2,  64,  96,  7, 16, false, 4, false },
+        { "hs_q8_0_D32_H2_N48_B0_cdup",    HTP_TYPE_Q8_0,  32, 2,  64,  48,  0,  8, true,  4, false },
     };
 
     for (int ci = 0; ci < (int) (sizeof(cases) / sizeof(cases[0])); ++ci) {
@@ -1276,8 +1280,12 @@ static int test_get_rows_head_split_f16(void) {
                 r = rng_u32() % V;
             } else if (cases[ci].idx_pat == 2) {
                 r = (i + 7u) % V;
-            } else {
+            } else if (cases[ci].idx_pat == 3) {
                 r = (i % 5u == 0u) ? 13u : (rng_u32() % 32u);
+            } else {
+                // Consecutive duplicate-row runs (e.g. [0,0,0,5,5,6,7,7]) + long pad_cell=0 tail
+                static const uint32_t pat[8] = { 0u, 0u, 0u, 5u, 5u, 6u, 7u, 7u };
+                r = (i >= N / 2u) ? 0u : ((pat[i & 7u] + ((i >> 3) * 8u)) % V);
             }
             idx32[i] = (int32_t) r;
             idx64[i] = (int64_t) r;
@@ -1386,6 +1394,95 @@ static int test_get_rows_head_split_f16(void) {
         free(src_f16); free(src_f32); free(src_q8);
         free(idx32); free(idx64); free(tail_f16);
         free(dst_f16); free(ref_f16); free(tmp_row);
+    }
+
+    // 4b. Native Q8_0 -> Q8_0 raw head-split +/- CONCAT (0-byte bit-exact)
+    {
+        const struct {
+            const char * name;
+            uint32_t D, H, V, N, B, m_chunk;
+            bool i64;
+        } q8_cases[] = {
+            { "head_split_q8_0_d256_h2_cat",    256u, 2u, 512u, 137u, 7u, 32u, false },
+            { "head_split_q8_0_d256_h2_nocat",  256u, 2u, 256u,  97u, 0u, 16u, false },
+            { "head_split_q8_0_d96_h4_i64_cat",  96u, 4u, 256u,  65u, 5u, 16u, true  },
+        };
+        for (size_t ci = 0; ci < sizeof(q8_cases) / sizeof(q8_cases[0]); ++ci) {
+            const uint32_t D = q8_cases[ci].D, H = q8_cases[ci].H, V = q8_cases[ci].V;
+            const uint32_t N = q8_cases[ci].N, B = q8_cases[ci].B, N_tot = N + B;
+            const uint32_t head_b = (D / 32u) * 34u;
+            const uint32_t row_b  = head_b * H;
+
+            uint8_t * src_q8  = (uint8_t *) aligned_alloc(128, hex_round_up((size_t) V * row_b, 128));
+            uint8_t * tail_q8 = (uint8_t *) aligned_alloc(128, hex_round_up((size_t) (B ? B : 1u) * head_b * H, 128));
+            uint8_t * dst_q8  = (uint8_t *) aligned_alloc(128, hex_round_up((size_t) N_tot * head_b * H, 128));
+            uint8_t * ref_q8  = (uint8_t *) aligned_alloc(128, hex_round_up((size_t) N_tot * head_b * H, 128));
+            int32_t * idx32   = (int32_t *) aligned_alloc(128, hex_round_up((size_t) N * 4u, 128));
+            int64_t * idx64   = (int64_t *) aligned_alloc(128, hex_round_up((size_t) N * 8u, 128));
+
+            for (size_t i = 0; i < (size_t) V * row_b; ++i) src_q8[i] = (uint8_t) ((i * 131u + 17u) & 0xFFu);
+            for (size_t i = 0; i < (size_t) (B ? B : 1u) * head_b * H; ++i) tail_q8[i] = (uint8_t) ((i * 73u + 5u) & 0xFFu);
+            for (uint32_t i = 0; i < N; ++i) {
+                uint32_t r = (i < 20u) ? (10u + i) : ((i == 25u) ? (uint32_t) idx32[24] : ((i * 37u + 3u) % V));
+                idx32[i] = (int32_t) r;
+                idx64[i] = (int64_t) r;
+            }
+            for (uint32_t i = 0; i < N; ++i) {
+                const uint32_t r = (uint32_t) idx32[i];
+                for (uint32_t h = 0; h < H; ++h) {
+                    memcpy(ref_q8 + ((size_t) h * N_tot + i) * head_b, src_q8 + (size_t) r * row_b + (size_t) h * head_b, head_b);
+                }
+            }
+            for (uint32_t b = 0; b < B; ++b) {
+                for (uint32_t h = 0; h < H; ++h) {
+                    memcpy(ref_q8 + ((size_t) h * N_tot + N + b) * head_b, tail_q8 + ((size_t) h * B + b) * head_b, head_b);
+                }
+            }
+
+            struct htp_tensor src0, src1, src2, dst;
+            init_tensor_2d(&src0, src_q8, HTP_TYPE_Q8_0, D * H, V, 34u, row_b);
+            if (q8_cases[ci].i64) {
+                init_tensor_2d(&src1, idx64, HTP_TYPE_I64, N, 1u, 8u, N * 8u);
+            } else {
+                init_tensor_2d(&src1, idx32, HTP_TYPE_I32, N, 1u, 4u, N * 4u);
+            }
+            memset(&src2, 0, sizeof(src2));
+            if (B > 0u) {
+                src2.data = (uint64_t) (uintptr_t) tail_q8;
+                src2.type = HTP_TYPE_Q8_0;
+                src2.ne[0] = D; src2.ne[1] = B; src2.ne[2] = H; src2.ne[3] = 1u;
+                src2.nb[0] = 34u; src2.nb[1] = head_b; src2.nb[2] = head_b * B; src2.nb[3] = src2.nb[2] * H;
+            }
+            memset(&dst, 0, sizeof(dst));
+            dst.data = (uint64_t) (uintptr_t) dst_q8;
+            dst.type = HTP_TYPE_Q8_0;
+            dst.ne[0] = D; dst.ne[1] = N_tot; dst.ne[2] = H; dst.ne[3] = 1u;
+            dst.nb[0] = 34u; dst.nb[1] = head_b; dst.nb[2] = head_b * N_tot; dst.nb[3] = dst.nb[2] * H;
+
+            memset(dst_q8, 0xCC, (size_t) N_tot * head_b * H);
+            struct htp_ops_context octx;
+            memset(&octx, 0, sizeof(octx));
+            octx.ctx = &ctx; octx.op = HTP_OP_GET_ROWS;
+            octx.src[0] = &src0; octx.src[1] = &src1;
+            octx.src[2] = (B > 0u) ? &src2 : NULL;
+            octx.dst    = &dst;
+
+            struct htp_get_rows_kernel_params * kp = (struct htp_get_rows_kernel_params *) octx.kernel_params;
+            kp->kernel_type = HTP_GET_ROWS_KERNEL_HEAD_SPLIT_Q8_0;
+            kp->flags       = (B > 0u) ? HTP_GET_ROWS_FLAG_HEAD_SPLIT_CONCAT : 0u;
+            kp->n_hvx       = 4u;
+            kp->total_tasks = N;
+            kp->pool_ratio  = q8_cases[ci].m_chunk;
+
+            const int st = op_get_rows(&octx);
+            if (st != HTP_STATUS_OK || memcmp(dst_q8, ref_q8, (size_t) N_tot * head_b * H) != 0) {
+                fprintf(stderr, "FAIL [%s]: st=%d\n", q8_cases[ci].name, st);
+                errs++;
+            } else {
+                printf("  [v%d] %-36s 0-byte exact PASS\n", __HVX_ARCH__, q8_cases[ci].name);
+            }
+            free(src_q8); free(tail_q8); free(dst_q8); free(ref_q8); free(idx32); free(idx64);
+        }
     }
 
     free(ddr_spad);

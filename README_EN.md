@@ -5,7 +5,6 @@
   MobiInfer · Android
 </h1>
 
-<a href="https://trendshift.io/repositories/314691?utm_source=repository-badge&amp;utm_medium=badge&amp;utm_campaign=badge-repository-314691" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/repositories/314691" alt="IPADS-SAI/Mobiinfer-Android | Trendshift" width="250" height="55"/></a>
 
 **Running a 35B-class MoE locally on a phone**
 
@@ -154,7 +153,7 @@ Architecture coverage includes `qwen4`, `qwen35moe`, `qwen3`/`qwen3moe`/`qwen3ne
 | Qwen3-VL-4B-Instruct | Q4_K_M (Hexagon NPU / Vulkan GPU / ARM CPU) | 8 Elite Gen 5 | General inference | 355.3 / — / 42.9 | **22.57** / **19.4–22.4** / **8.41** |
 | Qwen3-VL-4B-Instruct | Q4_K_M | 8 Elite (NPU) | 512 tok | 1013.74 | 18.13 |
 
-> Notes: Zero-spill HVX kernels combined with 2.5 GiB disk KV snapshots (**3.5×–10.5×** faster restore) and **100% prefix cache reuse** after multi-turn `<think>` stripping significantly accelerate long-document and multi-turn chat; Elastic Expert Cache reclaims **1.85–5.60 GiB** in ~**10 ms** under OS memory pressure with 100% bit-exact output; 16 GB split-screen coexistence alongside Genshin Impact sustains **45.4 tok/s** with **0% game jank**.
+> Notes: Zero-spill HVX kernels combined with 2.5 GiB disk KV snapshots (**3.5×–10.5×** faster restore) and **100% prefix cache reuse** after multi-turn `<think>` stripping significantly accelerate long-document and multi-turn chat (see [Prefill & KV Reuse Diagnostics Reference](docs/prefill-kv-reuse-diagnostics.md)); Elastic Expert Cache reclaims **1.85–5.60 GiB** in ~**10 ms** under OS memory pressure with 100% bit-exact output; 16 GB split-screen coexistence alongside Genshin Impact sustains **45.4 tok/s** with **0% game jank**.
 
 ---
 

@@ -1187,6 +1187,21 @@ static bool ggml_backend_sched_buffer_supported(ggml_backend_sched_t sched, stru
 }
 
 static void ggml_backend_sched_set_if_supported(ggml_backend_sched_t sched, struct ggml_tensor * node, int cur_backend_id, int * node_backend_id) {
+    if (node->view_src != NULL) {
+        // An in-place op mutates node->view_src's storage; never place it on a backend
+        // whose buffer is incompatible with view_src (or before an unsupported view_src
+        // falls back to CPU), otherwise downstream views of view_src silently read
+        // unmutated data from the original backend.
+        const int vsrc_id = tensor_backend_id(node->view_src);
+        if (vsrc_id != -1) {
+            if (vsrc_id != cur_backend_id && !ggml_backend_sched_buffer_supported(sched, node->view_src, cur_backend_id)) {
+                return;
+            }
+        } else if (node->view_src->op != GGML_OP_NONE && !ggml_is_view_op(node->view_src->op) &&
+                   !ggml_backend_supports_op(sched->backends[cur_backend_id], node->view_src)) {
+            return;
+        }
+    }
     if (ggml_backend_supports_op(sched->backends[cur_backend_id], node)) {
         *node_backend_id = cur_backend_id;
         SET_CAUSE(node, "2.sup");
@@ -1347,6 +1362,16 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
         }
         int * node_backend_id = &tensor_backend_id(node);
         if (*node_backend_id == -1) {
+            // In-place ops must stay on a backend compatible with their view_src so the
+            // mutation is visible to all downstream views of view_src.
+            if (node->view_src != NULL) {
+                const int vsrc_id = tensor_backend_id(node->view_src);
+                if (vsrc_id != -1 && ggml_backend_supports_op(sched->backends[vsrc_id], node)) {
+                    *node_backend_id = vsrc_id;
+                    SET_CAUSE(node, "3.vsrc");
+                    continue;
+                }
+            }
             // unassigned node: find the backend with the most supported inputs
             int n_supported_best = -1;
             for (int b = 0; b < sched->n_backends; b++) {

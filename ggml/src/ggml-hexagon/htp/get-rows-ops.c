@@ -2014,6 +2014,7 @@ struct get_rows_head_split_context {
     uint32_t     head_bytes;
     uint32_t     rows_per_hvx;
     int          src0_type;
+    int          dst_type;
     int          idx_type;
     bool         src1_in_ddr;
     bool         src0_contig_1d;
@@ -2022,9 +2023,77 @@ struct get_rows_head_split_context {
     atomic_uint  oob_flag;
 };
 
+static __attribute__((noinline)) void get_rows_head_split_copy_prev_row(
+    uint8_t * dst_base,
+    uint32_t r,
+    uint32_t H,
+    uint32_t head_bytes,
+    uint32_t out_head_stride
+) {
+    if ((head_bytes & 127u) == 0u) {
+        const uint32_t nvec = head_bytes >> 7;
+        for (uint32_t h = 0u; h < H; ++h) {
+            uint8_t * dh = dst_base + (size_t) h * out_head_stride;
+            const HVX_Vector * restrict vs = (const HVX_Vector *) (dh + (size_t) (r - 1u) * head_bytes);
+            HVX_Vector * restrict       vd = (HVX_Vector *)       (dh + (size_t) r * head_bytes);
+            for (uint32_t v = 0u; v < nvec; ++v) {
+                vd[v] = vs[v];
+            }
+        }
+    } else {
+        const uint32_t nvec = head_bytes >> 7;
+        const uint32_t rem  = head_bytes & 127u;
+        const size_t   off  = (size_t) nvec * VLEN;
+        for (uint32_t h = 0u; h < H; ++h) {
+            uint8_t *       dh = dst_base + (size_t) h * out_head_stride;
+            const uint8_t * sp = dh + (size_t) (r - 1u) * head_bytes;
+            uint8_t *       dp = dh + (size_t) r * head_bytes;
+            for (uint32_t v = 0u; v < nvec; ++v) {
+                *(HVX_UVector *) (dp + (size_t) v * VLEN) = *(const HVX_UVector *) (sp + (size_t) v * VLEN);
+            }
+            const HVX_Vector vtail = *(const HVX_UVector *) (sp + off);
+            hvx_vec_store_u(dp + off, rem, vtail);
+        }
+    }
+}
+
+static __attribute__((noinline)) void get_rows_head_split_raw_chunk(
+    uint8_t * restrict dst_base,
+    const uint8_t * restrict src_base,
+    const uint8_t * restrict is_dup,
+    uint32_t m_cnt,
+    uint32_t H,
+    uint32_t head_bytes,
+    uint32_t src_row_stride,
+    uint32_t out_head_stride
+) {
+    const uint32_t nvec = head_bytes >> 7;
+    const uint32_t rem  = head_bytes & 127u;
+    const size_t   off  = (size_t) nvec * VLEN;
+    for (uint32_t r = 0u; r < m_cnt; ++r) {
+        if (is_dup[r]) {
+            get_rows_head_split_copy_prev_row(dst_base, r, H, head_bytes, out_head_stride);
+            continue;
+        }
+        const uint8_t * srow = src_base + (size_t) r * src_row_stride;
+        for (uint32_t h = 0u; h < H; ++h) {
+            const uint8_t * restrict sp = srow + (size_t) h * head_bytes;
+            uint8_t * restrict       dp = dst_base + (size_t) h * out_head_stride + (size_t) r * head_bytes;
+            for (uint32_t v = 0u; v < nvec; ++v) {
+                *(HVX_UVector *) (dp + (size_t) v * VLEN) = *(const HVX_UVector *) (sp + (size_t) v * VLEN);
+            }
+            if (rem > 0u) {
+                const HVX_Vector vtail = *(const HVX_UVector *) (sp + off);
+                hvx_vec_store_u(dp + off, rem, vtail);
+            }
+        }
+    }
+}
+
 static __attribute__((noinline)) void get_rows_head_split_f16_chunk(
     uint8_t * restrict dst_base,
     const uint8_t * restrict src_base,
+    const uint8_t * restrict is_dup,
     uint32_t m_cnt,
     uint32_t H,
     uint32_t head_bytes,
@@ -2034,6 +2103,10 @@ static __attribute__((noinline)) void get_rows_head_split_f16_chunk(
     if ((head_bytes & 127u) == 0u) {
         const uint32_t nvec = head_bytes >> 7;
         for (uint32_t r = 0u; r < m_cnt; ++r) {
+            if (is_dup[r]) {
+                get_rows_head_split_copy_prev_row(dst_base, r, H, head_bytes, out_head_stride);
+                continue;
+            }
             const uint8_t * srow = src_base + (size_t) r * src_row_stride;
             for (uint32_t h = 0u; h < H; ++h) {
                 const HVX_Vector * restrict vs = (const HVX_Vector *) (srow + (size_t) h * head_bytes);
@@ -2046,6 +2119,10 @@ static __attribute__((noinline)) void get_rows_head_split_f16_chunk(
     } else {
         const uint32_t nq = head_bytes >> 3;
         for (uint32_t r = 0u; r < m_cnt; ++r) {
+            if (is_dup[r]) {
+                get_rows_head_split_copy_prev_row(dst_base, r, H, head_bytes, out_head_stride);
+                continue;
+            }
             const uint8_t * srow = src_base + (size_t) r * src_row_stride;
             for (uint32_t h = 0u; h < H; ++h) {
                 const uint64_t * restrict vs = (const uint64_t *) (srow + (size_t) h * head_bytes);
@@ -2084,6 +2161,7 @@ static __attribute__((noinline)) void get_rows_head_split_f32_to_f16_row(
 static __attribute__((noinline)) void get_rows_head_split_f32_chunk(
     uint8_t * restrict dst_base,
     const uint8_t * restrict src_base,
+    const uint8_t * restrict is_dup,
     uint32_t m_cnt,
     uint32_t D,
     uint32_t H,
@@ -2093,6 +2171,10 @@ static __attribute__((noinline)) void get_rows_head_split_f32_chunk(
 ) {
     const uint32_t head_f32_bytes = D * (uint32_t) sizeof(float);
     for (uint32_t r = 0u; r < m_cnt; ++r) {
+        if (is_dup[r]) {
+            get_rows_head_split_copy_prev_row(dst_base, r, H, head_bytes, out_head_stride);
+            continue;
+        }
         const uint8_t * srow = src_base + (size_t) r * src_row_stride;
         for (uint32_t h = 0u; h < H; ++h) {
             get_rows_head_split_f32_to_f16_row(
@@ -2114,6 +2196,7 @@ static __attribute__((noinline)) void get_rows_head_split_dequant_q8_0_row(
 static __attribute__((noinline)) void get_rows_head_split_q8_0_chunk(
     uint8_t * restrict dst_base,
     const uint8_t * restrict src_base,
+    const uint8_t * restrict is_dup,
     float * restrict f32_tmp,
     uint32_t m_cnt,
     uint32_t D,
@@ -2125,6 +2208,10 @@ static __attribute__((noinline)) void get_rows_head_split_q8_0_chunk(
     const uint32_t row_elems      = D * H;
     const uint32_t head_f32_bytes = D * (uint32_t) sizeof(float);
     for (uint32_t r = 0u; r < m_cnt; ++r) {
+        if (is_dup[r]) {
+            get_rows_head_split_copy_prev_row(dst_base, r, H, head_bytes, out_head_stride);
+            continue;
+        }
         const uint8_t * srow = src_base + (size_t) r * src_row_stride;
         get_rows_head_split_dequant_q8_0_row(f32_tmp, srow, row_elems);
         for (uint32_t h = 0u; h < H; ++h) {
@@ -2140,6 +2227,7 @@ static int get_rows_head_split_push_src_chunk(
     dma_queue * dma_q,
     struct get_rows_head_split_context * hctx,
     uint8_t * v_src_slot,
+    uint8_t * is_dup_out,
     uint32_t m0,
     uint32_t m_cnt
 ) {
@@ -2185,11 +2273,19 @@ static int get_rows_head_split_push_src_chunk(
         }
     }
 
+    for (uint32_t k = 0u; k < m_cnt; ++k) {
+        is_dup_out[k] = (k > 0u && rows[k] == rows[k - 1u]) ? 1u : 0u;
+    }
+
     int n_pushed = 0;
     uint32_t k = 0u;
     while (k < m_cnt) {
+        if (is_dup_out[k]) {
+            k++;
+            continue;
+        }
         uint32_t ke = k + 1u;
-        while (ke < m_cnt && rows[ke] == rows[ke - 1u] + 1u) {
+        while (ke < m_cnt && !is_dup_out[ke] && rows[ke] == rows[ke - 1u] + 1u) {
             ke++;
         }
         const uint32_t run_len   = ke - k;
@@ -2256,11 +2352,12 @@ static void get_rows_thread_head_split_f16(const htp_thread_t * th, unsigned int
 
         uint32_t src_dmas[2] = { 0u, 0u };
         uint32_t dst_dmas[2] = { 0u, 0u };
+        uint8_t  is_dup[2][HTP_GET_ROWS_HEAD_SPLIT_MAX_CHUNK];
 
         // Prologue: prefetch chunk 0 into v_src[0]
         {
             const uint32_t c0_cnt = MIN(m_chunk, n_rows);
-            const int np = get_rows_head_split_push_src_chunk(dma_q, hctx, v_src[0], m_start, c0_cnt);
+            const int np = get_rows_head_split_push_src_chunk(dma_q, hctx, v_src[0], is_dup[0], m_start, c0_cnt);
             if (__builtin_expect(np < 0, 0)) {
                 dma_queue_flush(dma_q);
                 return;
@@ -2291,7 +2388,7 @@ static void get_rows_thread_head_split_f16(const htp_thread_t * th, unsigned int
             if (c + 1u < n_chunks) {
                 const uint32_t nxt_m0  = m_start + (c + 1u) * m_chunk;
                 const uint32_t nxt_cnt = MIN(m_chunk, m_end - nxt_m0);
-                const int np = get_rows_head_split_push_src_chunk(dma_q, hctx, v_src[nxt], nxt_m0, nxt_cnt);
+                const int np = get_rows_head_split_push_src_chunk(dma_q, hctx, v_src[nxt], is_dup[nxt], nxt_m0, nxt_cnt);
                 if (__builtin_expect(np < 0, 0)) {
                     dma_queue_flush(dma_q);
                     return;
@@ -2300,17 +2397,21 @@ static void get_rows_thread_head_split_f16(const htp_thread_t * th, unsigned int
             }
 
             htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) c);
-            if (hctx->src0_type == HTP_TYPE_F16) {
+            if (hctx->dst_type == HTP_TYPE_Q8_0) {
+                get_rows_head_split_raw_chunk(
+                    v_out[s], v_src[s], is_dup[s], m_cnt, H, head_bytes,
+                    (uint32_t) L->src0_row_padded, (uint32_t) L->out_head_stride);
+            } else if (hctx->src0_type == HTP_TYPE_F16) {
                 get_rows_head_split_f16_chunk(
-                    v_out[s], v_src[s], m_cnt, H, head_bytes,
+                    v_out[s], v_src[s], is_dup[s], m_cnt, H, head_bytes,
                     (uint32_t) L->src0_row_padded, (uint32_t) L->out_head_stride);
             } else if (hctx->src0_type == HTP_TYPE_F32) {
                 get_rows_head_split_f32_chunk(
-                    v_out[s], v_src[s], m_cnt, D, H, head_bytes,
+                    v_out[s], v_src[s], is_dup[s], m_cnt, D, H, head_bytes,
                     (uint32_t) L->src0_row_padded, (uint32_t) L->out_head_stride);
             } else {
                 get_rows_head_split_q8_0_chunk(
-                    v_out[s], v_src[s], f32_tmp, m_cnt, D, H, head_bytes,
+                    v_out[s], v_src[s], is_dup[s], f32_tmp, m_cnt, D, H, head_bytes,
                     (uint32_t) L->src0_row_padded, (uint32_t) L->out_head_stride);
             }
             htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) c);
@@ -2361,13 +2462,23 @@ static int op_get_rows_head_split_f16(struct htp_ops_context * octx, const struc
     const struct htp_tensor * src2 = octx->src[2];
     const struct htp_tensor * dst  = octx->dst;
 
-    if (!src0 || !src1 || !dst || dst->type != HTP_TYPE_F16) {
+    const bool is_q8_out = (kparams->kernel_type == HTP_GET_ROWS_KERNEL_HEAD_SPLIT_Q8_0);
+    if (!src0 || !src1 || !dst) {
         return HTP_STATUS_NO_SUPPORT;
+    }
+    if (is_q8_out) {
+        if (dst->type != HTP_TYPE_Q8_0 || src0->type != HTP_TYPE_Q8_0) {
+            return HTP_STATUS_NO_SUPPORT;
+        }
+    } else {
+        if (dst->type != HTP_TYPE_F16) {
+            return HTP_STATUS_NO_SUPPORT;
+        }
+        if (src0->type != HTP_TYPE_F16 && src0->type != HTP_TYPE_F32 && src0->type != HTP_TYPE_Q8_0) {
+            return HTP_STATUS_NO_SUPPORT;
+        }
     }
     if (htp_tensor_is_tiled(src0)) {
-        return HTP_STATUS_NO_SUPPORT;
-    }
-    if (src0->type != HTP_TYPE_F16 && src0->type != HTP_TYPE_F32 && src0->type != HTP_TYPE_Q8_0) {
         return HTP_STATUS_NO_SUPPORT;
     }
     if (src1->type != HTP_TYPE_I32 && src1->type != HTP_TYPE_I64) {
@@ -2399,18 +2510,19 @@ static int op_get_rows_head_split_f16(struct htp_ops_context * octx, const struc
         return HTP_STATUS_INVAL_PARAMS;
     }
 
-    const uint32_t head_bytes    = D * (uint32_t) sizeof(uint16_t);
+    const uint32_t dst_nb0_exp   = is_q8_out ? 34u : (uint32_t) sizeof(uint16_t);
+    const uint32_t head_bytes    = htp_tensor_get_row_size(dst->type, D);
     const uint32_t src0_row_size = htp_tensor_get_row_size(src0->type, D * H);
-    if (src0_row_size == 0u || src0->nb[1] < src0_row_size) {
+    if (head_bytes == 0u || src0_row_size == 0u || src0->nb[1] < src0_row_size) {
         return HTP_STATUS_INVAL_PARAMS;
     }
-    if (dst->nb[0] != sizeof(uint16_t) || dst->nb[1] != head_bytes ||
+    if (dst->nb[0] != dst_nb0_exp || dst->nb[1] != head_bytes ||
         (H > 1u && (uint64_t) dst->nb[2] != (uint64_t) N_tot * head_bytes)) {
         return HTP_STATUS_INVAL_PARAMS;
     }
     if (has_tail) {
-        if (src2->type != HTP_TYPE_F16 || src2->ne[0] != D || B == 0u || src2->ne[2] != H || src2->ne[3] != 1u ||
-            src2->nb[0] != sizeof(uint16_t) || src2->nb[1] != head_bytes ||
+        if (src2->type != dst->type || src2->ne[0] != D || B == 0u || src2->ne[2] != H || src2->ne[3] != 1u ||
+            src2->nb[0] != dst_nb0_exp || src2->nb[1] != head_bytes ||
             (H > 1u && (uint64_t) src2->nb[2] != (uint64_t) B * head_bytes)) {
             return HTP_STATUS_INVAL_PARAMS;
         }
@@ -2434,11 +2546,12 @@ static int op_get_rows_head_split_f16(struct htp_ops_context * octx, const struc
     hctx.head_bytes    = head_bytes;
     hctx.rows_per_hvx  = (N + n_hvx - 1u) / n_hvx;
     hctx.src0_type     = src0->type;
+    hctx.dst_type      = dst->type;
     hctx.idx_type      = src1->type;
     hctx.has_tail      = has_tail;
     atomic_init(&hctx.oob_flag, 0u);
 
-    htp_get_rows_head_split_vtcm_layout_build(&hctx.vtcm_layout, src0->type, D, H, N, src1->type, m_chunk, n_hvx);
+    htp_get_rows_head_split_vtcm_layout_build_ex(&hctx.vtcm_layout, src0->type, dst->type, D, H, N, src1->type, m_chunk, n_hvx);
     if (hctx.vtcm_layout.total_bytes > octx->ctx->vtcm_size) {
         FARF(ERROR, "get-rows-head-split-f16: VTCM %zu too small, needed %zu\n",
              octx->ctx->vtcm_size, hctx.vtcm_layout.total_bytes);
@@ -2488,7 +2601,8 @@ int op_get_rows(struct htp_ops_context * octx) {
     if (kparams->kernel_type == HTP_GET_ROWS_KERNEL_TRANSPOSE) {
         return op_get_rows_transpose(octx, kparams);
     }
-    if (kparams->kernel_type == HTP_GET_ROWS_KERNEL_HEAD_SPLIT_F16) {
+    if (kparams->kernel_type == HTP_GET_ROWS_KERNEL_HEAD_SPLIT_F16 ||
+        kparams->kernel_type == HTP_GET_ROWS_KERNEL_HEAD_SPLIT_Q8_0) {
         return op_get_rows_head_split_f16(octx, kparams);
     }
 

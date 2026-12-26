@@ -53,8 +53,11 @@ add_library(llama
             llama-moe-slot-io.cpp
             llama-moe-slot-arena.cpp
             llama-moe-slot-pool.cpp
+            llama-moe-slot-pf-delta.cpp
             llama-moe-slot-pressure.cpp
             llama-moe-slot-prefill.cpp
+            llama-moe-slot-dsp.cpp
+            llama-moe-slot-prefetch.cpp
             llama-model-loader.cpp
             llama-model-saver.cpp
             llama-model.cpp

@@ -155,6 +155,12 @@
     <string name="rename_conversation_hint">會話名稱</string>
     <string name="delete_conversation_title">刪除會話</string>
     <string name="delete_conversation_confirm">確定要刪除該會話及其記錄嗎？</string>
+    <string name="batch_delete_conversations">批次刪除</string>
+    <string name="select_all_conversations">全選</string>
+    <string name="deselect_all_conversations">取消全選</string>
+    <string name="delete_conversations_count">刪除（%1$d）</string>
+    <string name="delete_conversations_confirm">確定要刪除選取的 %1$d 個會話及其記錄嗎？</string>
+    <string name="reply_stopped">已停止回覆</string>
     <string name="default_conversation_title">新對話</string>
 
     <!-- Image slicing settings (chat-page popup) -->
@@ -380,7 +386,7 @@
     <string name="context_size_ultra_long_hint">超長上下文：已強制啟用按需分頁 + Q8_0 KV（啟動僅約 4 MiB，滿載 KV 峰值約 %1$.2f GiB）；超長輸入預填充耗時較長，請保持電量與散熱。</string>
     <string name="context_size_streaming_experimental_hint">提示：256K–1M 超長上下文為實驗性功能，目前可能不穩定，將自動啟用串流式 KV 卸載（建議使用至少 16 GB 記憶體的裝置）。</string>
     <string name="context_size_low_vmem_hint">目前晶片使用 32 位元 NPU 記憶體對映視窗（連續 F16 KV），已自動將上下文長度限制為 %1$s，以免記憶體不足。</string>
-    <string name="prefill_progress_with_rate">正在讀取提示詞… %1$d / %2$d (%3$d tok/s)</string>
+    <string name="prefill_progress_with_rate">正在讀取提示詞… %1$d / %2$d (%3$.1f tok/s)</string>
     <string name="prefill_progress_no_rate">正在讀取提示詞… %1$d / %2$d</string>
     <string name="context_limit_reached">已達到上下文上限，回覆被截斷。可在「模型管理」裡調大上下文長度。</string>
     <string name="context_limit_reached_with_usage">已達到上下文上限（%1$d / %2$d tokens），回覆被截斷。可在「模型管理」裡調大上下文長度。</string>
@@ -394,10 +400,10 @@
     <string name="model_delete">刪除</string>
     <string name="model_paused_progress">已暫停 · %1$d%%</string>
     <string name="model_ready_state">已下載</string>
-    <string name="model_retired_ready_state">已棄用 · 建議改用 Q4_0</string>
+    <string name="model_retired_ready_state">已棄用 · 建議改用純 NPU 新檔</string>
     <string name="model_retired_incomplete_state">已棄用 · 檔案不完整（僅可刪除釋放空間）</string>
     <string name="model_retired_incomplete_toast">該舊版模型已棄用且本地檔案不完整，請點選刪除以釋放空間</string>
-    <string name="model_retired_download_disabled">該模型檔位已棄用，不再提供下載；請改用 Q4_0 或刪除舊檔案釋放空間</string>
+    <string name="model_retired_download_disabled">該模型檔位已棄用，不再提供下載；請改用純 NPU 新檔或刪除舊檔案釋放空間</string>
     <string name="model_update_available_state">舊版權重可用（可更新或刪除）</string>
     <string name="model_update_confirm">更新</string>
     <string name="model_not_downloaded_hint">該模型尚未下載，傳送訊息時會提示下載</string>
@@ -422,7 +428,7 @@
     <string name="model_desc_minicpm5_q3k">MiniCPM5 15B-A2.5B 輕量級裝置端 MoE（Q4_K 稠密主幹 + imatrix Q3_K Compact 27 層 Hexagon 專家 + DSpark Q4_0 投機草稿，約 7.1 GB，適配 8–16 GB 記憶體裝置）。</string>
     <string name="model_desc_minicpm5_q40">MiniCPM5 15B-A2.5B Q4_0 高精度裝置端 MoE（Q4_K 稠密主幹 + imatrix Q4_0 27 層 Hexagon 專家 + DSpark Q4_0 投機草稿，約 8.9 GB，支援 12 GB+ 全駐留與 8 GB+ 彈性快取）。</string>
     <string name="model_desc_minicpm5_q4km_std">MiniCPM5 15B-A2.5B Q4_K_M 標準單檔案 GGUF（約 9.1 GB，適配非驍龍 Vulkan GPU / CPU 檔案對映推理）。</string>
-    <string name="model_desc_qwen4_q4k_retired">已棄用（已由 Q4_0 替代）：已下載的本地權重可繼續執行，或點選刪除釋放約 34.7 GB 空間。</string>
+    <string name="model_desc_qwen4_q4k_retired">已棄用（已由純 NPU IQ4 / IQ5 替代）：已下載的本地權重可繼續執行，或點選刪除釋放約 34.7 GB 空間。</string>
     <string name="model_desc_qwen4_q2k">Qwen4-35B-A3B Q2_K 裝置端 MoE 低記憶體高速檔（Fast-LES-Q4_0 稠密主幹 + imatrix Q2_K 40 層專家 + DFlash2 Q4_0 草稿，約 25.0 GB）。</string>
     <string name="model_desc_qwen4_q2k_std">Qwen4 35B-A3B Q2_K 標準單檔案 GGUF（約 23.8 GB，適配非驍龍 Vulkan GPU / CPU 檔案對映推理）。</string>
     <string name="model_desc_qwen35_35b_q2k">Qwen3.5 35B-A3B 裝置端 MoE 低記憶體檔；主模型與專家為 Q2_K imatrix，一鍵下載主模型、視覺投影、DSpark 草稿和 41 層專家</string>
@@ -587,7 +593,7 @@
     <string name="image_param_width">寬（像素）</string>
     <string name="image_param_height">高（像素）</string>
     <string name="tool_restoring_context">正在恢復對話上下文…</string>
-    <string name="image_param_seed_box">0–9999，留空則每張隨機</string>
+    <string name="image_param_seed_box">0–4294967295，留空則每張隨機</string>
     <string name="tool_generating_image_short">正在生成圖片…</string>
     <string name="tool_loading_image_model">正在載入文生圖模型…</string>
     <!-- Self-update -->

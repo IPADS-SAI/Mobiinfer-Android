@@ -12,6 +12,11 @@ import androidx.annotation.StringRes
  * reflection, safe under resource shrinking).
  */
 enum class ModelDescriptionKey(val resName: String) {
+    QWEN4_IQ2_NL_G16("model_desc_qwen4_iq2_nl_g16"),
+    QWEN4_MIX23("model_desc_qwen4_mix23"),
+    QWEN4_IQ3_NL_G16("model_desc_qwen4_iq3_nl_g16"),
+    QWEN4_IQ4_NL("model_desc_qwen4_iq4_nl"),
+    QWEN4_IQ5_NL_G16("model_desc_qwen4_iq5_nl_g16"),
     QWEN4_Q2K("model_desc_qwen4_q2k"),
     QWEN4_Q2K_STD("model_desc_qwen4_q2k_std"),
     QWEN4("model_desc_qwen4"),
@@ -32,6 +37,10 @@ enum class ModelDescriptionKey(val resName: String) {
     MOSS_Q4("model_desc_moss_q4"),
     KREA2_TURBO_Q4("model_desc_krea2_turbo_q4"),
     KREA2_RAW_Q4("model_desc_krea2_raw_q4"),
+    QWEN4_Q2K_RETIRED("model_desc_qwen4_q2k_retired"),
+    QWEN4_Q3K_RETIRED("model_desc_qwen4_q3k_retired"),
+    QWEN4_Q40_RETIRED("model_desc_qwen4_q40_retired"),
+    QWEN4_GSQ_RCO_Q3K_RETIRED("model_desc_qwen4_gsq_rco_q3k_retired"),
     QWEN4_Q4K_RETIRED("model_desc_qwen4_q4k_retired");
 
     companion object {
@@ -45,6 +54,16 @@ enum class ModelDescriptionKey(val resName: String) {
  * Strongly-typed quantization tier chip label keys for multi-tier model families.
  */
 enum class ModelTierLabelKey(val resName: String) {
+    IQ2_PURE_NPU("model_tier_iq2_pure_npu"),
+    MIX23_PURE_NPU("model_tier_mix23_pure_npu"),
+    IQ3_PURE_NPU("model_tier_iq3_pure_npu"),
+    IQ4_PURE_NPU("model_tier_iq4_pure_npu"),
+    IQ5_PURE_NPU("model_tier_iq5_pure_npu"),
+    Q2K_RETIRED("model_tier_q2k_retired"),
+    Q3K_RETIRED("model_tier_q3k_retired"),
+    Q40_RETIRED("model_tier_q40_retired"),
+    GSQ_RCO_RETIRED("model_tier_gsq_rco_retired"),
+    Q4K_RETIRED("model_tier_q4k_retired"),
     Q2K_FAST("model_tier_q2k_fast"),
     Q3K_FAST("model_tier_q3k_fast"),
     Q3K_BALANCED("model_tier_q3k_balanced"),
@@ -67,6 +86,11 @@ enum class ModelTierLabelKey(val resName: String) {
 object ModelTextCatalog {
     @StringRes
     fun descriptionRes(key: ModelDescriptionKey): Int = when (key) {
+        ModelDescriptionKey.QWEN4_IQ2_NL_G16 -> R.string.model_desc_qwen4_iq2_nl_g16
+        ModelDescriptionKey.QWEN4_MIX23 -> R.string.model_desc_qwen4_mix23
+        ModelDescriptionKey.QWEN4_IQ3_NL_G16 -> R.string.model_desc_qwen4_iq3_nl_g16
+        ModelDescriptionKey.QWEN4_IQ4_NL -> R.string.model_desc_qwen4_iq4_nl
+        ModelDescriptionKey.QWEN4_IQ5_NL_G16 -> R.string.model_desc_qwen4_iq5_nl_g16
         ModelDescriptionKey.QWEN4_Q2K -> R.string.model_desc_qwen4_q2k
         ModelDescriptionKey.QWEN4_Q2K_STD -> R.string.model_desc_qwen4_q2k_std
         ModelDescriptionKey.QWEN4 -> R.string.model_desc_qwen4
@@ -87,11 +111,25 @@ object ModelTextCatalog {
         ModelDescriptionKey.MOSS_Q4 -> R.string.model_desc_moss_q4
         ModelDescriptionKey.KREA2_TURBO_Q4 -> R.string.model_desc_krea2_turbo_q4
         ModelDescriptionKey.KREA2_RAW_Q4 -> R.string.model_desc_krea2_raw_q4
+        ModelDescriptionKey.QWEN4_Q2K_RETIRED -> R.string.model_desc_qwen4_q2k_retired
+        ModelDescriptionKey.QWEN4_Q3K_RETIRED -> R.string.model_desc_qwen4_q3k_retired
+        ModelDescriptionKey.QWEN4_Q40_RETIRED -> R.string.model_desc_qwen4_q40_retired
+        ModelDescriptionKey.QWEN4_GSQ_RCO_Q3K_RETIRED -> R.string.model_desc_qwen4_gsq_rco_q3k_retired
         ModelDescriptionKey.QWEN4_Q4K_RETIRED -> R.string.model_desc_qwen4_q4k_retired
     }
 
     @StringRes
     fun tierLabelRes(key: ModelTierLabelKey): Int = when (key) {
+        ModelTierLabelKey.IQ2_PURE_NPU -> R.string.model_tier_iq2_pure_npu
+        ModelTierLabelKey.MIX23_PURE_NPU -> R.string.model_tier_mix23_pure_npu
+        ModelTierLabelKey.IQ3_PURE_NPU -> R.string.model_tier_iq3_pure_npu
+        ModelTierLabelKey.IQ4_PURE_NPU -> R.string.model_tier_iq4_pure_npu
+        ModelTierLabelKey.IQ5_PURE_NPU -> R.string.model_tier_iq5_pure_npu
+        ModelTierLabelKey.Q2K_RETIRED -> R.string.model_tier_q2k_retired
+        ModelTierLabelKey.Q3K_RETIRED -> R.string.model_tier_q3k_retired
+        ModelTierLabelKey.Q40_RETIRED -> R.string.model_tier_q40_retired
+        ModelTierLabelKey.GSQ_RCO_RETIRED -> R.string.model_tier_gsq_rco_retired
+        ModelTierLabelKey.Q4K_RETIRED -> R.string.model_tier_q4k_retired
         ModelTierLabelKey.Q2K_FAST -> R.string.model_tier_q2k_fast
         ModelTierLabelKey.Q3K_FAST -> R.string.model_tier_q3k_fast
         ModelTierLabelKey.Q3K_BALANCED -> R.string.model_tier_q3k_balanced

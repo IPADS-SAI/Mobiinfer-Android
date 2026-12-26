@@ -97,8 +97,9 @@ struct ggml_hexagon_config {
     int                   rtt_trace_v2 = 0; // GGML_HEXAGON_RTT_TRACE_V2
     bool                  trace_buf    = false; // GGML_HEXAGON_TRACE_BUF
 
-    bool        moe_resize_profile = false; // LLAMA_MOE_RESIZE_PROFILE
-    bool        test_fail_k8_map   = false; // LLAMA_MOE_TEST_FAIL_K8_MAP
+    bool        moe_resize_profile     = false; // LLAMA_MOE_RESIZE_PROFILE
+    bool        test_fail_k8_map       = false; // LLAMA_MOE_TEST_FAIL_K8_MAP
+    uint32_t    test_inject_error_once = 0;     // GGML_HEXAGON_TEST_INJECT_ERROR_ONCE (0=off, valid non-fatal HTP_STATUS_*)
     int         q4_dsp_boundary    = 0;     // LLAMA_Q4_DSP_BOUNDARY (0..7)
     int         q4_boundary_op_mask = 0;    // LLAMA_Q4_BOUNDARY_OP_MASK (0..63)
     std::string q4_dsp_profile_path;        // LLAMA_Q4_DSP_PROFILE_PATH
@@ -237,6 +238,14 @@ static inline bool ggml_hexagon_cfg_resolve_bool_flag(
         return fallback;
     }
     return raw[0] != '0';
+}
+
+// Valid one-shot fault-injection status codes for GGML_HEXAGON_TEST_INJECT_ERROR_ONCE:
+// positive non-fatal HTP_STATUS_* error codes (2..15, excluding HTP_STATUS_OK=1 and HTP_STATUS_MOE_MISS=6).
+static inline bool ggml_hexagon_is_valid_test_inject_status(uint32_t status) {
+    return status > (uint32_t) HTP_STATUS_OK &&
+           status <= 15u &&
+           status != (uint32_t) HTP_STATUS_MOE_MISS;
 }
 
 #endif // GGML_HEXAGON_CONFIG_H

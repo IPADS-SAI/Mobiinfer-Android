@@ -1,0 +1,102 @@
+diff --git a/ggml/src/ggml-hexagon/ggml-hexagon-sd-config.h b/ggml/src/ggml-hexagon/ggml-hexagon-sd-config.h
+index 89387a3..c202d6d 100644
+--- a/ggml/src/ggml-hexagon/ggml-hexagon-sd-config.h
++++ b/ggml/src/ggml-hexagon/ggml-hexagon-sd-config.h
+@@ -418,3 +418,21 @@ inline ggml_hexagon_sd_resolved_config ggml_hexagon_sd_resolve_config(
+ 
+     return cfg;
+ }
++
++// MOSS-Image DiT fused HTP kernels (MOSS_MODULATE, RMS_NORM_MUL_MODULATE,
++// MOSS_GATE_RESIDUAL, MOSS_GATE_RMS_MODULATE, GLU_SITU, and MUL_MAT_QK_NORM)
++// rely on native HVX FP32 ops introduced in Hexagon v79
++// (Q6_Vsf_vadd/vmpy_VsfVsf). All elementwise MOSS ops stream through 2D DMA
++// (40-bit DMA64 safe on v81/v85); MUL_MAT_QK_NORM additionally guards its
++// 32-bit epilogue operands via DMA64 extended-buffer checks. Keep v73/v75 off.
++static constexpr int kGgmlHexagonMossFusionMinArch = 79;
++
++inline bool ggml_hexagon_sd_supports_moss_fusions(int arch) {
++    return arch >= kGgmlHexagonMossFusionMinArch;
++}
++
++inline bool ggml_hexagon_sd_supports_moss_qk_norm_fusion(
++        int arch, bool env_enabled, bool single_device, bool fusion_flag_enabled) {
++    return env_enabled && ggml_hexagon_sd_supports_moss_fusions(arch) &&
++           single_device && fusion_flag_enabled;
++}
+diff --git a/ggml/src/ggml-hexagon/ggml-hexagon.cpp b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+index a2a66a7..297dd5c 100644
+--- a/ggml/src/ggml-hexagon/ggml-hexagon.cpp
++++ b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+@@ -12017,7 +12017,7 @@ static bool ggml_hexagon_match_rms_norm_mul_modulate(const ggml_cgraph * graph,
+     }
+     // The kernel stages scale/shift once per thread (row broadcast). The norm
+     // weight is always the broadcast [dim] vector in this graph; reject anything else.
+-    if (w->ne[1] * w->ne[2] * w->ne[3] != 1) return false;
++    if (w->ne[0] != x->ne[0] || w->ne[1] * w->ne[2] * w->ne[3] != 1) return false;
+     for (const ggml_tensor * t : { x, w, scale, shift, static_cast<const ggml_tensor *>(dst_node) }) {
+         if (!t || t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t)) return false;
+     }
+@@ -13398,10 +13398,11 @@ static bool ggml_hexagon_qk_norm_fusion_enabled(const ggml_hexagon_session * ses
+         const char * env = getenv("SD_MOSS_QKV_EPI_FUSED");
+         return !env || strcmp(env, "0") != 0;
+     }();
+-    if (!env_fused || opt_arch != 79 || !sess || sess->mdev.count > 1) {
+-        return false;
+-    }
+-    return ggml_hexagon_is_fusion_enabled(GGML_HEXAGON_FUSE_MUL_MAT_QK_NORM);
++    return ggml_hexagon_sd_supports_moss_qk_norm_fusion(
++        opt_arch,
++        env_fused,
++        sess != nullptr && sess->mdev.count <= 1,
++        ggml_hexagon_is_fusion_enabled(GGML_HEXAGON_FUSE_MUL_MAT_QK_NORM));
+ }
+ 
+ static bool ggml_hexagon_qk_norm_view_ok(const ggml_tensor * v, const ggml_tensor * qkv,
+@@ -14383,19 +14384,20 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
+             const char * env = getenv("SD_MOSS_MODULATE_FUSED");
+             return !env || strcmp(env, "0") != 0;
+         }();
+-        const bool fuse_moss_modulate = moss_modulate_fused && opt_arch == 79 && sess->mdev.count <= 1 &&
++        const bool moss_arch_supported = ggml_hexagon_sd_supports_moss_fusions(opt_arch);
++        const bool fuse_moss_modulate = moss_modulate_fused && moss_arch_supported && sess->mdev.count <= 1 &&
+             ggml_hexagon_is_fusion_enabled(GGML_HEXAGON_FUSE_MOSS_MODULATE);
+         static const bool rms_modulate_fused = [] {
+             const char * env = getenv("SD_MOSS_RMS_MODULATE_FUSED");
+             return !env || strcmp(env, "0") != 0;
+         }();
+-        const bool fuse_rms_modulate = rms_modulate_fused && opt_arch == 79 && sess->mdev.count <= 1 &&
++        const bool fuse_rms_modulate = rms_modulate_fused && moss_arch_supported && sess->mdev.count <= 1 &&
+             ggml_hexagon_is_fusion_enabled(GGML_HEXAGON_FUSE_MOSS_MODULATE);
+         static const bool moss_gate_residual_fused = [] {
+             const char * env = getenv("SD_MOSS_GATE_RESIDUAL_FUSED");
+             return !env || strcmp(env, "0") != 0;
+         }();
+-        const bool fuse_gate_residual = moss_gate_residual_fused && opt_arch == 79 && sess->mdev.count <= 1 &&
++        const bool fuse_gate_residual = moss_gate_residual_fused && moss_arch_supported && sess->mdev.count <= 1 &&
+             ggml_hexagon_is_fusion_enabled(GGML_HEXAGON_FUSE_MOSS_GATE_RESIDUAL);
+         static const bool gate_rms_mod_fused = [] {
+             const char * env = getenv("SD_MOSS_GATE_RMS_MODULATED");
+@@ -14931,6 +14933,13 @@ static void ggml_hexagon_graph_collect_qk_norm_alloc_deps(
+         htp_qk_norm_chain chain;
+         struct htp_mm_kernel_params kparams;
+         if (!ggml_hexagon_match_qk_norm_chain(gf, i, chain)) continue;
++        // Skip allocator pinning when DMA64 extended norm weights will force
++        // ggml_hexagon_qk_norm_alloc_safe() to fall back at compute time.
++        if (opt_dma64 &&
++            (htp_session_tensor_is_extended(sess, chain.w_q) ||
++             htp_session_tensor_is_extended(sess, chain.w_k))) {
++            continue;
++        }
+         htp_qk_norm_chain fused;
+         auto attempt = [&](bool use_rope, bool use_v) {
+             fused = chain;
+@@ -15810,7 +15819,7 @@ static bool ggml_backend_hexagon_device_supports_op(ggml_backend_dev_t dev, cons
+                     supp = (op->src[0]->type == GGML_TYPE_F32) && ggml_hexagon_supported_activations(sess, op);
+                     break;
+                 case GGML_GLU_OP_SITU:
+-                    supp = opt_arch == 79 && !op->src[1] && op->src[0]->type == GGML_TYPE_F32 &&
++                    supp = ggml_hexagon_sd_supports_moss_fusions(opt_arch) && !op->src[1] && op->src[0]->type == GGML_TYPE_F32 &&
+                            ggml_is_contiguous(op->src[0]) && ggml_hexagon_supported_activations(sess, op);
+                     break;
+                 default:

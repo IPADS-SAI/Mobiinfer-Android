@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <utility>
 #include <vector>
 
@@ -134,6 +135,76 @@ inline shared_pf_route_plan plan_shared_prefill_layer(
 
     plan.next_delta_cursor = delta_cursor;
     return plan;
+}
+
+// Snapshot a layer's prior-chunk uint16 expert frequencies into a standalone
+// uint32 priority vector for lock-free handoff to prefill worker threads.
+// Returns an empty vector when the layer has no non-zero prior-chunk history.
+inline std::vector<uint32_t> snapshot_prev_chunk_priority(
+        const std::vector<uint16_t> & prev_freq, int32_t n_expert) {
+    std::vector<uint32_t> out;
+    if (n_expert <= 0 || prev_freq.size() != (size_t) n_expert) {
+        return out;
+    }
+    bool any_nonzero = false;
+    out.resize((size_t) n_expert);
+    for (int32_t e = 0; e < n_expert; ++e) {
+        const uint32_t f = prev_freq[(size_t) e];
+        out[(size_t) e] = f;
+        any_nonzero = any_nonzero || (f > 0u);
+    }
+    if (!any_nonzero) {
+        out.clear();
+    }
+    return out;
+}
+
+// Tail-chunk priority ranking and selective demotion of stale Decode residents.
+// Sorts `plan.in_place_hits` by descending `expert_priority` (deterministic
+// ascending expert_id tie-break) so reverse-order touch() lands the hottest hit
+// at MRU head. When `plan.delta_misses` (already ranked descending via
+// `rank_all_misses=true`) contains misses that strictly outrank the lowest-
+// priority residents beyond `free_evict_budget`, pops those stale residents
+// into `demoted_hits_out` (preserving each expert's original Decode `target_slot`
+// so the caller can keep un-evicted hits in-place or RAM->RAM copy evicted hits
+// into delta chunks before eviction overwrites the Decode slot).
+inline size_t apply_shared_pf_tail_demotion(
+        shared_pf_route_plan & plan,
+        int32_t backed_dec_cache,
+        const std::vector<uint32_t> * expert_priority,
+        std::vector<shared_pf_placement> & demoted_hits_out) {
+    demoted_hits_out.clear();
+    if (expert_priority == nullptr || plan.in_place_hits.empty()) {
+        return 0;
+    }
+    auto prio_of = [expert_priority](int32_t e) -> uint32_t {
+        return (e >= 0 && (size_t) e < expert_priority->size()) ? (*expert_priority)[(size_t) e] : 0u;
+    };
+    std::sort(plan.in_place_hits.begin(), plan.in_place_hits.end(),
+              [&](const shared_pf_placement & a, const shared_pf_placement & b) {
+                  const uint32_t pa = prio_of(a.expert);
+                  const uint32_t pb = prio_of(b.expert);
+                  if (pa != pb) return pa > pb;
+                  return a.expert < b.expert;
+              });
+    if (plan.delta_misses.empty() || backed_dec_cache <= 0) {
+        return 0;
+    }
+    const int32_t free_evict_budget = std::max<int32_t>(
+        0, backed_dec_cache - (int32_t) plan.in_place_hits.size() - (int32_t) plan.cold_dec_fills.size());
+    const size_t orig_dm_size = plan.delta_misses.size();
+    size_t dm_idx = (size_t) free_evict_budget;
+    while (dm_idx < orig_dm_size && !plan.in_place_hits.empty()) {
+        const uint32_t miss_prio = prio_of(plan.delta_misses[dm_idx].expert);
+        const uint32_t hit_prio  = prio_of(plan.in_place_hits.back().expert);
+        if (miss_prio <= hit_prio) {
+            break;
+        }
+        demoted_hits_out.push_back(plan.in_place_hits.back());
+        plan.in_place_hits.pop_back();
+        ++dm_idx;
+    }
+    return demoted_hits_out.size();
 }
 
 // Initialize a per-family (fd, byte_offset) wide chunk route table.
@@ -330,6 +401,36 @@ inline int32_t pf_delta_prealloc_deficit(int32_t current_chunks, int32_t target_
         return 0;
     }
     return target_chunks - std::max<int32_t>(0, current_chunks);
+}
+
+// Only the first delta bank is mandatory. At a quiescent prefill boundary,
+// both banks can contribute because their chunks are reusable on collapse.
+// A small batch can route at most n_rows * top_k distinct experts per layer.
+inline int32_t pf_delta_missing_chunks(
+        int32_t base_target, int32_t chunk_slots, int32_t n_rows, int32_t top_k,
+        int32_t bank0, int32_t bank1) {
+    if (base_target <= 0 || chunk_slots <= 0 || n_rows <= 0 || top_k <= 0) {
+        return 0;
+    }
+    const int64_t max_selected = int64_t(n_rows) * top_k;
+    const int32_t target = int32_t(std::min<int64_t>(
+        base_target, (max_selected + chunk_slots - 1) / chunk_slots));
+    return pf_delta_prealloc_deficit(bank1, pf_delta_prealloc_deficit(bank0, target));
+}
+
+// Reserve the hard floor plus the *missing* backing for one bank. A failed
+// MemAvailable probe must never cause an eviction. Zero means no release
+// (release_window_slabs(0) has the different meaning "release one slab").
+inline size_t pf_delta_reclaim_bytes(int64_t avail_kb, int64_t hard_floor_kb, int64_t missing_kb) {
+    if (avail_kb <= 0 || hard_floor_kb <= 0 || missing_kb <= 0 ||
+            missing_kb > std::numeric_limits<int64_t>::max() - hard_floor_kb) {
+        return 0;
+    }
+    const int64_t deficit = hard_floor_kb + missing_kb - avail_kb;
+    if (deficit <= 0 || uint64_t(deficit) > std::numeric_limits<size_t>::max() / 1024) {
+        return 0;
+    }
+    return size_t(deficit) * 1024;
 }
 
 // Conservative MemAvailable guard for speculative async delta-chunk preallocation.

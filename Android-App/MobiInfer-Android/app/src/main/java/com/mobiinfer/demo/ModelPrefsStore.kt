@@ -110,7 +110,7 @@ object ModelPrefsStore {
     const val DEFAULT_IMAGE_GEN_STEPS = 8
     const val DEFAULT_IMAGE_GEN_CFG = 1.0f
     const val RANDOM_IMAGE_SEED = -1L
-    const val IMAGE_SEED_MAX = 9999L
+    const val IMAGE_SEED_MAX = 0xffffffffL
 
     const val MIN_IMAGE_SLICE = 1
     const val MAX_IMAGE_SLICE = 9
@@ -367,16 +367,17 @@ object ModelPrefsStore {
         return computeMaxMemoryBudgetMb(info.totalMem)
     }
 
-    fun getEffectiveMemoryBudgetMb(context: Context): Int =
-        getEffectiveMemoryBudgetMb(prefs(context), getMaxMemoryBudgetMb(context))
+    fun getEffectiveMemoryBudgetMb(context: Context, model: ModelInfo): Int =
+        getEffectiveMemoryBudgetMb(prefs(context), getMaxMemoryBudgetMb(context), model = model)
 
     internal fun getEffectiveMemoryBudgetMb(
         preferences: SharedPreferences,
         maxMb: Int,
         manufacturer: String = Build.MANUFACTURER.orEmpty(),
         brand: String = Build.BRAND.orEmpty(),
+        model: ModelInfo? = null,
     ): Int =
-        if (isElasticResizeEnabled(preferences, manufacturer, brand)) {
+        if (isElasticResizeEnabled(preferences, manufacturer, brand, model)) {
             alignMaxMemoryBudgetMb(maxMb)
         } else {
             getMemoryBudgetMb(preferences, maxMb)
@@ -512,15 +513,19 @@ object ModelPrefsStore {
         editor.apply()
     }
 
-    fun isElasticResizeEnabled(context: Context): Boolean =
-        isElasticResizeEnabled(prefs(context))
+    // Without a model this reads the saved switch, including while the
+    // switch is hidden. Selecting a fixed-window model must not overwrite it.
+    fun isElasticResizeEnabled(context: Context, model: ModelInfo? = null): Boolean =
+        isElasticResizeEnabled(prefs(context), model = model)
 
     internal fun isElasticResizeEnabled(
         preferences: SharedPreferences,
         manufacturer: String = Build.MANUFACTURER.orEmpty(),
         brand: String = Build.BRAND.orEmpty(),
+        model: ModelInfo? = null,
     ): Boolean =
-        preferences.getBoolean(KEY_ELASTIC_RESIZE, defaultElasticResizeEnabled(manufacturer, brand))
+        model?.hasFixedExpertWindow != true &&
+            preferences.getBoolean(KEY_ELASTIC_RESIZE, defaultElasticResizeEnabled(manufacturer, brand))
 
     fun setElasticResizeEnabled(context: Context, enabled: Boolean) =
         setElasticResizeEnabled(prefs(context), enabled)

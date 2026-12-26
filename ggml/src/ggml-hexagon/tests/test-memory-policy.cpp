@@ -4,11 +4,13 @@
 // fallback without requiring a Hexagon SDK or Android device.
 
 #include "ggml-hexagon-mem-policy.h"
+#include "ggml-hexagon-sd-config.h"
 
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <unordered_map>
 
 namespace {
 
@@ -249,6 +251,181 @@ void test_malformed_inputs_fallback() {
     }
 }
 
+void test_sd_config_full_isolation_and_validation() {
+    auto make_lookup = [](const std::unordered_map<std::string, std::string> & table) {
+        return [&table](const char * name) -> const char * {
+            if (!name) return nullptr;
+            auto it = table.find(name);
+            return it != table.end() ? it->second.c_str() : nullptr;
+        };
+    };
+
+    // 1. Co-resident process-global GGML_HEXAGON_* variables must NEVER affect sdcpp config.
+    {
+        const std::unordered_map<std::string, std::string> env = {
+            {"GGML_HEXAGON_ARCH", "v85"},
+            {"GGML_HEXAGON_MBUF", "512M,1536M,4G"},
+            {"GGML_HEXAGON_VMEM", "1024M"},
+            {"GGML_HEXAGON_DMA64", "1"},
+            {"GGML_HEXAGON_HOSTBUF", "1"},
+            {"GGML_HEXAGON_CONV2D", "1"},
+            {"GGML_HEXAGON_DEVICES", "4"},
+            {"GGML_HEXAGON_VERBOSE", "3"},
+            {"GGML_HEXAGON_OPTRACE", "4096"},
+            {"GGML_HEXAGON_OPPOLL", "50000"},
+            {"GGML_HEXAGON_OPFUSION", "0"},
+            {"GGML_HEXAGON_BATCHSTATS", "1"},
+            {"GGML_HEXAGON_PROFILE", "2"},
+            {"GGML_HEXAGON_FA_BC", "64"},
+            {"GGML_HEXAGON_MM_DEBUG", "1"},
+            {"GGML_HEXAGON_NO_ROPE_APPLY", "1"},
+            {"GGML_HEXAGON_ROPE_DEBUG", "1"},
+            {"GGML_HEXAGON_IM2COL_DEBUG", "1"},
+        };
+        const ggml_hexagon_sd_runtime_overrides none{};
+        const auto cfg = ggml_hexagon_sd_resolve_config(75, none, make_lookup(env));
+        check_eq_size("iso.vmem", cfg.vmem, mib(3200));
+        check_eq_bool("iso.dma64", cfg.dma64, false);
+        check_eq_bool("iso.hostbuf", cfg.hostbuf, false);
+        check_eq_bool("iso.conv2d", cfg.conv2d, false);
+        check_eq_str("iso.devices", cfg.devices_spec, "");
+        check_eq_size("iso.verbose", static_cast<size_t>(cfg.verbose), 0);
+        check_eq_size("iso.optrace", cfg.optrace, 0);
+        check_eq_size("iso.oppoll", cfg.oppoll, 0);
+        check_eq_size("iso.opfusion", static_cast<size_t>(cfg.opfusion), 1);
+        check_eq_bool("iso.batch_stats", cfg.batch_stats, false);
+        check_eq_size("iso.profile", static_cast<size_t>(cfg.profile), 0);
+        check_eq_size("iso.fa_bc", cfg.fa_bc, 0);
+        check_eq_bool("iso.mm_debug", cfg.mm_debug, false);
+        check_eq_bool("iso.no_rope_apply", cfg.no_rope_apply, false);
+        check_eq_bool("iso.rope_debug", cfg.rope_debug, false);
+        check_eq_bool("iso.im2col_debug", cfg.im2col_debug, false);
+        check_eq_size("iso.ignored_count", cfg.ignored_legacy_envs.size(), 18);
+        check_eq_size("iso.warnings", cfg.warnings.size(), 0);
+    }
+
+    // 2. Runtime API overrides take precedence over SD_HEXAGON_* env vars.
+    {
+        const std::unordered_map<std::string, std::string> env = {
+            {"SD_HEXAGON_HOSTBUF", "0"},
+            {"SD_HEXAGON_CONV2D", "0"},
+            {"SD_HEXAGON_PARALLEL_LOAD", "0"},
+            {"SD_HEXAGON_OPPOLL", "123"},
+            {"SD_HEXAGON_PROFILE", "2"},
+            {"SD_HEXAGON_BATCHSTATS", "1"},
+            {"SD_HEXAGON_DEVICES", "2"},
+        };
+        ggml_hexagon_sd_runtime_overrides ov{};
+        ov.hostbuf       = 1;
+        ov.conv2d        = 1;
+        ov.parallel_load = 1;
+        ov.oppoll        = 0;
+        ov.profile       = 1;
+        ov.batch_stats   = 0;
+        const auto cfg = ggml_hexagon_sd_resolve_config(79, ov, make_lookup(env));
+        check_eq_bool("ov.hostbuf", cfg.hostbuf, true);
+        check_eq_bool("ov.conv2d", cfg.conv2d, true);
+        check_eq_bool("ov.parallel_load", cfg.parallel_load, true);
+        check_eq_size("ov.oppoll", cfg.oppoll, 0);
+        check_eq_size("ov.profile", static_cast<size_t>(cfg.profile), 1);
+        check_eq_bool("ov.batch_stats", cfg.batch_stats, false);
+        check_eq_str("ov.devices", cfg.devices_spec, "2");
+        check_eq_size("ov.warnings", cfg.warnings.size(), 0);
+    }
+
+    // 2b. Unset runtime overrides (-1) fall through cleanly to SD_HEXAGON_* env vars.
+    {
+        const std::unordered_map<std::string, std::string> env = {
+            {"SD_HEXAGON_OPPOLL", "123"},
+            {"SD_HEXAGON_PROFILE", "2"},
+            {"SD_HEXAGON_BATCHSTATS", "true"},
+        };
+        const ggml_hexagon_sd_runtime_overrides none{};
+        const auto cfg = ggml_hexagon_sd_resolve_config(79, none, make_lookup(env));
+        check_eq_size("env.oppoll", cfg.oppoll, 123);
+        check_eq_size("env.profile", static_cast<size_t>(cfg.profile), 2);
+        check_eq_bool("env.batch_stats", cfg.batch_stats, true);
+        check_eq_size("env.warnings", cfg.warnings.size(), 0);
+    }
+
+    // 3. SD_HEXAGON_NO_CONV2D=1 disables conv2d even if override enabled it.
+    {
+        const std::unordered_map<std::string, std::string> env = {
+            {"SD_HEXAGON_NO_CONV2D", "1"},
+        };
+        ggml_hexagon_sd_runtime_overrides ov{};
+        ov.conv2d = 1;
+        const auto cfg = ggml_hexagon_sd_resolve_config(81, ov, make_lookup(env));
+        check_eq_bool("noconv2d.conv2d", cfg.conv2d, false);
+    }
+
+    // 4. Malformed / out-of-range values never zero vmem or wrap negative ints to huge size_t,
+    //    and invalid SD_HEXAGON_BATCHSTATS / SD_HEXAGON_PROFILE stay false / 0 with warnings.
+    {
+        const std::unordered_map<std::string, std::string> env = {
+            {"SD_HEXAGON_VMEM", "abc"},
+            {"SD_HEXAGON_DMA64", "1"},        // unsupported on v75
+            {"SD_HEXAGON_FA_BC", "-16"},      // negative must not wrap
+            {"SD_HEXAGON_OPBATCH", "0"},      // below min=1
+            {"SD_HEXAGON_OPPOLL", "-5"},      // negative
+            {"SD_HEXAGON_CONV2D_DUMP", "99999"},
+            {"SD_HEXAGON_OPFUSION", "9"},
+            {"SD_HEXAGON_BATCHSTATS", "garbage"},
+            {"SD_HEXAGON_PROFILE", "9"},
+        };
+        const ggml_hexagon_sd_runtime_overrides none{};
+        const auto cfg = ggml_hexagon_sd_resolve_config(75, none, make_lookup(env));
+        check_eq_size("bad.vmem_kept", cfg.vmem, mib(3200));
+        check_eq_bool("bad.dma64_kept_off", cfg.dma64, false);
+        check_eq_size("bad.fa_bc_kept_auto", cfg.fa_bc, 0);
+        check_eq_size("bad.opbatch_kept", cfg.opbatch, 1024);
+        check_eq_size("bad.oppoll_kept", cfg.oppoll, 0);
+        check_eq_size("bad.conv2d_dump_kept", cfg.conv2d_dump, 0);
+        check_eq_size("bad.opfusion_kept", static_cast<size_t>(cfg.opfusion), 1);
+        check_eq_bool("bad.batch_stats_kept_false", cfg.batch_stats, false);
+        check_eq_size("bad.profile_kept_zero", static_cast<size_t>(cfg.profile), 0);
+        check_eq_size("bad.warnings_count", cfg.warnings.size(), 9);
+    }
+
+    // 5. Sub-512M SD_HEXAGON_VMEM is rejected (kMinVmemBytes guard); valid v81 DMA64=0 honored.
+    {
+        const std::unordered_map<std::string, std::string> env = {
+            {"SD_HEXAGON_VMEM", "128M"},
+            {"SD_HEXAGON_DMA64", "0"},
+        };
+        const ggml_hexagon_sd_runtime_overrides none{};
+        const auto cfg = ggml_hexagon_sd_resolve_config(81, none, make_lookup(env));
+        check_eq_size("minvmem.kept", cfg.vmem, mib(3200));
+        check_eq_bool("v81.dma64_off", cfg.dma64, false);
+        check_eq_size("minvmem.warnings", cfg.warnings.size(), 1);
+    }
+}
+
+void test_moss_fusion_arch_gate() {
+    check_eq_size("moss.min_arch", static_cast<size_t>(kGgmlHexagonMossFusionMinArch), 79);
+
+    // Pre-v79 architectures lack native HVX FP32 arithmetic and must stay disabled.
+    for (int arch : { -1, 0, 68, 73, 75, 78 }) {
+        check_eq_bool("moss.pre_v79.disabled", ggml_hexagon_sd_supports_moss_fusions(arch), false);
+        check_eq_bool("moss.qk_norm.pre_v79.disabled",
+                      ggml_hexagon_sd_supports_moss_qk_norm_fusion(arch, true, true, true), false);
+    }
+
+    // v79, v81, and v85+ all share native HVX FP32 ops and 2D DMA-backed kernels (DMA64 safe on v81+).
+    for (int arch : { 79, 80, 81, 85, 89 }) {
+        check_eq_bool("moss.v79plus.enabled", ggml_hexagon_sd_supports_moss_fusions(arch), true);
+        check_eq_bool("moss.qk_norm.v79plus.enabled",
+                      ggml_hexagon_sd_supports_moss_qk_norm_fusion(arch, true, true, true), true);
+        // 5th gate (MUL_MAT_QK_NORM / SD_MOSS_QKV_EPI_FUSED) must also honor env, single-device, and opfusion flags.
+        check_eq_bool("moss.qk_norm.env_off",
+                      ggml_hexagon_sd_supports_moss_qk_norm_fusion(arch, false, true, true), false);
+        check_eq_bool("moss.qk_norm.multi_dev_off",
+                      ggml_hexagon_sd_supports_moss_qk_norm_fusion(arch, true, false, true), false);
+        check_eq_bool("moss.qk_norm.flag_off",
+                      ggml_hexagon_sd_supports_moss_qk_norm_fusion(arch, true, true, false), false);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -256,6 +433,8 @@ int main() {
     test_precedence_and_partial_overrides();
     test_cross_engine_env_isolation();
     test_malformed_inputs_fallback();
+    test_sd_config_full_isolation_and_validation();
+    test_moss_fusion_arch_gate();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "test-memory-policy: %d failure(s)\n", g_failures);

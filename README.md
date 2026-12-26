@@ -5,7 +5,6 @@
   MobiInfer · Android
 </h1>
 
-<a href="https://trendshift.io/repositories/314691?utm_source=repository-badge&amp;utm_medium=badge&amp;utm_campaign=badge-repository-314691" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/repositories/314691" alt="IPADS-SAI/Mobiinfer-Android | Trendshift" width="250" height="55"/></a>
 
 **在手机上本地运行 35B 级 MoE 大模型**
 
@@ -16,7 +15,6 @@
 [![License](https://img.shields.io/badge/license-Apache--2.0%20%2B%20commercial%20terms-lightgrey)](LICENSE)
 
 中文 | [English](README_EN.md)
-
 
 </div>
 
@@ -157,7 +155,7 @@ MobiInfer-Android 引入完整的 **Qualcomm Hexagon NPU 后端**，在骁龙手
 | Qwen3-VL-4B-Instruct | Q4_K_M（Hexagon NPU / Vulkan GPU / ARM CPU） | 8 Elite Gen 5 | 通用推理 | 355.3 / — / 42.9 | **22.57** / **19.4–22.4** / **8.41** |
 | Qwen3-VL-4B-Instruct | Q4_K_M | 8 Elite (NPU) | 512 tok | 1013.74 | 18.13 |
 
-> 说明：0-spill HVX 内核结合 2.5 GiB 磁盘 KV 快照（恢复提速 **3.5×–10.5×**）与多轮 `<think>` 剥离 **100% 前缀缓存复用**，显著提升长文档与多轮对话响应速度；弹性专家缓存可在系统内存承压时约 **10 ms** 瞬时回收 **1.85–5.60 GiB** 专家池并保持 100% 逐位一致输出；16 GB 手机与《原神》分屏并发推理仍维持 **45.4 tok/s** 且游戏侧 **0% 掉帧**。
+> 说明：0-spill HVX 内核结合 2.5 GiB 磁盘 KV 快照（恢复提速 **3.5×–10.5×**）与多轮 `<think>` 剥离 **100% 前缀缓存复用**，显著提升长文档与多轮对话响应速度（详见[Prefill 与 KV 复用诊断说明](docs/prefill-kv-reuse-diagnostics.md)）；弹性专家缓存可在系统内存承压时约 **10 ms** 瞬时回收 **1.85–5.60 GiB** 专家池并保持 100% 逐位一致输出；16 GB 手机与《原神》分屏并发推理仍维持 **45.4 tok/s** 且游戏侧 **0% 掉帧**。
 
 ---
 
@@ -194,11 +192,6 @@ adb install -r MobiInfer-Android-<version>.apk
 ### 3. 开跑
 
 下载完成后，在 **模型管理** 中选中该模型进入对话，直接输入文字，或附图提问。
-
-### 交流与问题反馈
-MobiInfer正在持续迭代中，欢迎大家加入**内测微信群**向我们反馈问题，也欢迎大家交流端侧技术。
-
-<img width="450" height="680" alt="image" src="https://github.com/user-attachments/assets/390f8f47-2312-4228-871b-9fb71e28e210" />
 
 ---
 

@@ -10,6 +10,9 @@ package com.mobiinfer.demo
  * always applied as soon as generation completes.
  */
 internal object LocalApiLifecyclePolicy {
+    fun resolveDmaPaceMode(requested: Int, userExposed: Boolean, hexagonMoe: Boolean): Int =
+        if (userExposed && hexagonMoe) LlamaEngine.DMA_PACE_MODE_OFF else requested
+
 
     enum class StopAction {
         /**
@@ -103,6 +106,7 @@ internal object LocalApiLifecyclePolicy {
      * Decides how [LlamaEngine.stopLocalApi] should transition the native HTTP
      * listener without killing an active in-app Server-First chat stream.
      */
+    @JvmOverloads
     fun resolveStopAction(
         nativeLoaded: Boolean,
         nativeCallTimedOut: Boolean,
@@ -110,13 +114,13 @@ internal object LocalApiLifecyclePolicy {
         loadedModelId: String?,
         loadedModelIsMoe: Boolean,
         isHexagonNpu: Boolean,
+        denseUsingEmbeddedServer: Boolean = false,
     ): StopAction {
         if (!nativeLoaded || nativeCallTimedOut) {
             return StopAction.TEARDOWN_LISTENER
         }
         val keepSilentLoopback = isModelResident(state, loadedModelId) &&
-            loadedModelIsMoe &&
-            isHexagonNpu
+            ((loadedModelIsMoe && isHexagonNpu) || denseUsingEmbeddedServer)
         if (!keepSilentLoopback) {
             return StopAction.TEARDOWN_LISTENER
         }
@@ -131,6 +135,7 @@ internal object LocalApiLifecyclePolicy {
      * Decides what [LlamaEngine.sendUserPrompt]'s `finally` block must do when
      * a stop request was deferred during generation.
      */
+    @JvmOverloads
     fun resolvePostGenerationAction(
         pendingSilentLoopbackDowngrade: Boolean,
         localApiUserExposed: Boolean,
@@ -140,6 +145,7 @@ internal object LocalApiLifecyclePolicy {
         loadedModelId: String?,
         loadedModelIsMoe: Boolean,
         isHexagonNpu: Boolean,
+        denseUsingEmbeddedServer: Boolean = false,
     ): PostGenerationAction {
         if (!pendingSilentLoopbackDowngrade || localApiUserExposed) {
             return PostGenerationAction.NONE
@@ -149,8 +155,7 @@ internal object LocalApiLifecyclePolicy {
         }
         val canKeepSilentLoopback = state is LlamaState.ModelReady &&
             !loadedModelId.isNullOrBlank() &&
-            loadedModelIsMoe &&
-            isHexagonNpu
+            ((loadedModelIsMoe && isHexagonNpu) || denseUsingEmbeddedServer)
         return if (canKeepSilentLoopback) {
             PostGenerationAction.APPLY_SILENT_LOOPBACK_DOWNGRADE
         } else {
@@ -163,6 +168,7 @@ internal object LocalApiLifecyclePolicy {
      * so they never execute during active in-app generation or against an
      * unsupported/mismatched model.
      */
+    @JvmOverloads
     fun resolveRebindAction(
         portValid: Boolean,
         nativeLoaded: Boolean,
@@ -171,12 +177,13 @@ internal object LocalApiLifecyclePolicy {
         loadedModelId: String?,
         selectedModelId: String,
         isHexagonNpu: Boolean,
+        denseUsingEmbeddedServer: Boolean = false,
     ): RebindAction {
         if (!portValid) return RebindAction.INVALID_PORT
         if (!nativeLoaded || nativeCallTimedOut || state !is LlamaState.ModelReady) {
             return RebindAction.NOT_READY
         }
-        if (loadedModelId != selectedModelId || !isHexagonNpu) {
+        if (loadedModelId != selectedModelId || (!isHexagonNpu && !denseUsingEmbeddedServer)) {
             return RebindAction.UNSUPPORTED
         }
         return RebindAction.ALLOW_REBIND

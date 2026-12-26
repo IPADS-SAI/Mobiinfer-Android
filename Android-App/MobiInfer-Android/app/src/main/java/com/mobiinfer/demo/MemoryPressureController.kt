@@ -71,6 +71,11 @@ internal class MemoryPressureController(
         internal const val BG_IDLE_KV_MIN_CONTEXT_SIZE = 16_384
         private val KV_PAGED_ACTIVE_REGEX = Regex(""""kv_paged_active"\s*:\s*(true|false)""")
         private val CONTEXT_SIZE_REGEX = Regex(""""context_size"\s*:\s*(\d+)""")
+        private val ACTIVE_DRAFT_FAMILY_REGEX = Regex(""""active_draft_family"\s*:\s*"([a-z0-9-]+)"""")
+
+        internal fun parseActiveDraftFamily(statsJson: String?): String? =
+            statsJson?.let { ACTIVE_DRAFT_FAMILY_REGEX.find(it)?.groupValues?.get(1) }
+
 
         /**
          * Extracts the authoritative native `kv_paged_active` flag from the JSON
@@ -118,8 +123,7 @@ internal class MemoryPressureController(
     private val jobLock = Any()
     private val pressureScheduled = AtomicBoolean(false)
 
-    @Volatile
-    private var pressureEpoch = 0L
+    private val pressureEpoch: Long get() = MoeMemoryPressure.epochOf(pressureOwner ?: this)
 
     @Volatile
     private var inferenceActive = false
@@ -177,7 +181,7 @@ internal class MemoryPressureController(
         }
 
     override fun onPressureRequested(request: MoePressureRequest) {
-        if (!nativeModelReady) return
+        if (!nativeModelReady || request.epoch != pressureEpoch) return
         if (request.reason == MoePressureReason.UI_HIDDEN) {
             inBackgroundUiHidden = true
         }
@@ -186,18 +190,26 @@ internal class MemoryPressureController(
                 nativePressureNotify(request.requestedAtMs)
             }
         }
+        schedulePendingPressure()
+    }
+
+    private fun schedulePendingPressure() {
         if (!pressureScheduled.compareAndSet(false, true)) return
         ownerScope.launch {
+            val offered = MoeMemoryPressure.snapshot().offered
             try {
                 consumePendingPressure()
             } finally {
                 pressureScheduled.set(false)
             }
-            // Close the narrow lost-wakeup window if another request arrived
-            // between takeIfCurrent() and finally.
-            val pending = MoeMemoryPressure.snapshot().pending
-            if (pending != null && nativeModelReady && !inferenceActive) {
-                onPressureRequested(pending)
+            // An event arriving during consumption can miss the scheduling CAS.
+            // A busy retry alone must wait for the next safe point. Replaying it
+            // as a fresh notification keeps an idle owner spinning indefinitely.
+            val current = MoeMemoryPressure.snapshot()
+            if (current.offered != offered && current.pending?.epoch == pressureEpoch &&
+                nativeModelReady && !inferenceActive
+            ) {
+                schedulePendingPressure()
             }
         }
     }
@@ -726,7 +738,7 @@ internal class MemoryPressureController(
 
     fun attach() {
         nativeModelReady = true
-        pressureEpoch = MoeMemoryPressure.attach(pressureOwner ?: this)
+        MoeMemoryPressure.attach(pressureOwner ?: this)
         runCatchingNonCancellation("attach nativeSetElasticCoResident($elasticCoResident)") {
             nativeSetElasticCoResident(elasticCoResident)
         }
@@ -750,18 +762,18 @@ internal class MemoryPressureController(
             logInfo("MoE pressure owner detach; snapshot=${MoeMemoryPressure.snapshot()}")
         }
         nativeModelReady = false
-        pressureEpoch = 0L
         inBackgroundUiHidden = false
         bgIdleKvOffloaded = false
         cancelBackgroundIdleKvOffload()
         cancelElasticCheck()
         stopWatcher()
-        if (isNativeLoaded()) {
-            runCatchingNonCancellation("detach nativePressureCancel") {
-                nativePressureCancel()
+        MoeMemoryPressure.detach(pressureOwner ?: this) {
+            if (isNativeLoaded()) {
+                runCatchingNonCancellation("detach nativePressureCancel") {
+                    nativePressureCancel()
+                }
             }
         }
-        MoeMemoryPressure.detach(pressureOwner ?: this)
     }
 
     fun shutdown() {

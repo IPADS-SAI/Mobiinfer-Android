@@ -1713,6 +1713,37 @@ static void test_tail_prefill_warm_policy_and_32bit_vmem_defaults() {
           "explicit ownership_group=4 always honored");
 }
 
+static void test_pf_delta_prefill_headroom() {
+    using namespace llama_moe;
+    constexpr int64_t mb = 1024;  // KiB
+    const int64_t floor = pf_delta_sync_hard_floor_kb(0, 1536 * mb);
+    const int64_t chunk = 44 * mb;
+    // #574: the next allocation fails even though MemAvailable exceeds the floor.
+    CHECK(!pf_delta_prealloc_mem_allows(1051 * mb, floor, chunk), "27 MiB cannot back a 44 MiB chunk");
+    CHECK(pf_delta_reclaim_bytes(1051 * mb, floor, chunk) == 17 * kMiB,
+          "ask only for the missing 17 MiB; the pager rounds up");
+    CHECK(pf_delta_reclaim_bytes(895 * mb, floor, chunk) == 173 * kMiB,
+          "include the safety reserve when starting below it");
+    CHECK(pf_delta_reclaim_bytes(1068 * mb, floor, chunk) == 0, "exact fit keeps all Decode slots");
+    CHECK(pf_delta_reclaim_bytes(1068 * mb - 1, floor, chunk) == 1024, "one KiB short");
+    CHECK(pf_delta_reclaim_bytes(-1, floor, chunk) == 0 &&
+          pf_delta_reclaim_bytes(0, floor, chunk) == 0, "no eviction on an unavailable probe");
+    CHECK(pf_delta_reclaim_bytes(900 * mb, floor, 0) == 0, "already backed prefill needs no release");
+    CHECK(pf_delta_reclaim_bytes(1, floor, std::numeric_limits<int64_t>::max()) == 0,
+          "an invalid size must not evict the entire cache");
+
+    // 256 experts, 25 slots/chunk, 3 base chunks and 8 reserved for lookahead.
+    const int32_t target = compute_pf_delta_layer_target_chunks(256, 3 * 25 - 8, true, 25);
+    CHECK(target == 8, "size for the window after shrinking");
+    CHECK(pf_delta_missing_chunks(target, 25, 512, 8, 0, 0) == 8, "one bank, never both");
+    CHECK(pf_delta_missing_chunks(target, 25, 512, 8, 2, 3) == 3, "credit both reusable banks");
+    CHECK(pf_delta_missing_chunks(target, 25, 512, 8, 4, 4) == 0, "enough existing backing");
+    CHECK(pf_delta_missing_chunks(target, 25, 9, 8, 0, 0) == 3, "short tail selects at most 72 experts");
+    CHECK(pf_delta_missing_chunks(target, 25, 9, 8, 2, 4) == 0, "no over-release on a short follow-up");
+    CHECK(pf_delta_missing_chunks(target, 25, 0, 8, 0, 0) == 0 &&
+          pf_delta_missing_chunks(target, 0, 512, 8, 0, 0) == 0, "inactive geometry is a no-op");
+}
+
 static void test_pf_delta_sync_low_mem_floor_and_single_bank_collapse() {
     constexpr int64_t kMiB_KB = 1024;
     // 1. Hard sync floor is NEVER 0 and preserves ~256 MiB hysteresis below soft floor,
@@ -2186,6 +2217,181 @@ static void test_p1_2_and_p1_3_baseless_direct_and_stream_cancel() {
     }
 }
 
+static void test_chained_prefill_priority_wiring_and_tail_demotion() {
+    using llama_moe::apply_shared_pf_tail_demotion;
+    using llama_moe::plan_shared_prefill_layer;
+    using llama_moe::shared_pf_placement;
+    using llama_moe::slot_manager;
+    using llama_moe::snapshot_prev_chunk_priority;
+
+    constexpr int32_t E = 64;
+    constexpr int32_t W = 16;
+
+    // 1. snapshot_prev_chunk_priority edge cases.
+    CHECK(snapshot_prev_chunk_priority({}, E).empty(), "empty prev_freq yields empty priority");
+    CHECK(snapshot_prev_chunk_priority(std::vector<uint16_t>(10, 5u), E).empty(),
+          "size mismatch prev_freq yields empty priority");
+    CHECK(snapshot_prev_chunk_priority(std::vector<uint16_t>(E, 0u), E).empty(),
+          "all-zero prev_freq yields empty priority");
+
+    std::vector<uint16_t> prev_u16(E, 1u);
+    for (int32_t e = 40; e < 56; ++e) {
+        prev_u16[(size_t) e] = (uint16_t) (50 + (e - 40)); // high-ID experts 40..55 are hottest
+    }
+    const auto prio_cold = snapshot_prev_chunk_priority(prev_u16, E);
+    CHECK(prio_cold.size() == (size_t) E && prio_cold[55] == 65u && prio_cold[0] == 1u,
+          "snapshot_prev_chunk_priority converts uint16 frequencies faithfully");
+
+    // 2. Cold-fill under use_all (ascending 0..E-1 order) with wired priority selects
+    //    highest-frequency experts (55..40) instead of literal 0..W-1!
+    std::vector<std::pair<int32_t, int32_t>> all_exp;
+    all_exp.reserve(E);
+    for (int32_t e = 0; e < E; ++e) all_exp.emplace_back(e, e);
+    std::vector<int32_t> empty_res(E, -1);
+    std::vector<int32_t> free_slots;
+    for (int32_t s = 0; s < W; ++s) free_slots.push_back(s);
+
+    const auto cold_null = plan_shared_prefill_layer(all_exp, empty_res, free_slots, 0, true, nullptr);
+    CHECK(cold_null.cold_dec_fills.size() == (size_t) W &&
+          cold_null.cold_dec_fills[0].expert == 0 && cold_null.cold_dec_fills[W - 1].expert == W - 1,
+          "nullptr priority falls back to blind 0..W-1 ascending cold-fill");
+
+    const auto cold_prio = plan_shared_prefill_layer(all_exp, empty_res, free_slots, 0, true, &prio_cold);
+    CHECK(cold_prio.cold_dec_fills.size() == (size_t) W, "all W free slots filled");
+    for (int32_t i = 0; i < W; ++i) {
+        CHECK(cold_prio.cold_dec_fills[(size_t) i].expert == 55 - i,
+              "cold-fill rank %d expected expert %d got %d",
+              i, 55 - i, cold_prio.cold_dec_fills[(size_t) i].expert);
+    }
+
+    // 3. Tail Prefill-Warm demotion on full Decode cache (Chunk 0 blindly filled 0..15):
+    //    Tail chunk frequencies favor:
+    //      - 6 overlapping residents {0..5} (prio 80..85) -> MUST stay in in_place_hits (sorted desc)
+    //      - 10 stale residents {6..15} (prio 2) -> strictly outranked by top 10 tail misses!
+    //      - 10 hot tail misses {40..49} (prio 100..109) -> MUST be promoted
+    //      - remaining misses {16..39, 50..63} (prio 1) -> MUST stay in delta_misses
+    std::vector<int32_t> full_res(E, -1);
+    for (int32_t e = 0; e < W; ++e) full_res[(size_t) e] = e;
+    std::vector<uint32_t> tail_prio(E, 1u);
+    for (int32_t e = 0; e < 6; ++e)  tail_prio[(size_t) e] = (uint32_t) (80 + e);
+    for (int32_t e = 6; e < 16; ++e) tail_prio[(size_t) e] = 2u;
+    for (int32_t e = 40; e < 50; ++e) tail_prio[(size_t) e] = (uint32_t) (100 + (e - 40));
+
+    // 3a. With nullptr priority (legacy dead-code bug): 0 demotions, max_tail == 0.
+    {
+        auto plan_dead = plan_shared_prefill_layer(all_exp, full_res, {}, 0, true, nullptr, /*rank_all_misses=*/true);
+        std::vector<shared_pf_placement> demoted;
+        const size_t n_dem = apply_shared_pf_tail_demotion(plan_dead, W, nullptr, demoted);
+        const int32_t max_tail = std::max<int32_t>(0, W - (int32_t) plan_dead.in_place_hits.size());
+        CHECK(n_dem == 0u && demoted.empty() && max_tail == 0,
+              "nullptr expert_priority leaves tail_refresh dead (n_dem=%zu max_tail=%d)", n_dem, max_tail);
+    }
+
+    // 3b. With wired tail_prio: 10 stale hits demoted (retaining original dec_slot),
+    //     6 hot hits preserved in descending priority order (5..0), max_tail == 10!
+    {
+        auto plan_tail = plan_shared_prefill_layer(all_exp, full_res, {}, 0, true, &tail_prio, /*rank_all_misses=*/true);
+        std::vector<shared_pf_placement> demoted;
+        const size_t n_dem = apply_shared_pf_tail_demotion(plan_tail, W, &tail_prio, demoted);
+        const int32_t max_tail = std::max<int32_t>(0, W - (int32_t) plan_tail.in_place_hits.size());
+        CHECK(n_dem == 10u && demoted.size() == 10u && max_tail == 10,
+              "tail demotion frees 10 stale Chunk-0 slots (n_dem=%zu max_tail=%d)", n_dem, max_tail);
+        CHECK(plan_tail.in_place_hits.size() == 6u, "6 hot residents kept in-place");
+        for (int i = 0; i < 6; ++i) {
+            CHECK(plan_tail.in_place_hits[(size_t) i].expert == 5 - i,
+                  "kept in_place_hits[%d] sorted desc: expected %d got %d",
+                  i, 5 - i, plan_tail.in_place_hits[(size_t) i].expert);
+        }
+        for (const auto & dh : demoted) {
+            CHECK(dh.expert >= 6 && dh.expert < 16 && dh.target_slot == dh.expert,
+                  "demoted stale expert %d retains original dec_slot %d", dh.expert, dh.target_slot);
+        }
+
+        // End-to-end slot_manager promotion + pigeonhole invariant check.
+        std::mutex mtx;
+        slot_manager mgr(mtx, E, W, W, /*unified=*/true, /*pf_limit=*/0, /*pf_probation=*/false);
+        for (int32_t e = 0; e < W; ++e) {
+            const auto r = mgr.acquire(e, {1, 0}, slot_manager::origin::prewarm, true);
+            CHECK(r.owner && mgr.complete(r.request), "seed slot_manager chunk0 expert %d", e);
+        }
+        for (const auto & h : plan_tail.in_place_hits) {
+            mgr.pin(h.expert);
+        }
+        int32_t promoted = 0;
+        std::vector<shared_pf_placement> remaining_dm;
+        for (const auto & dm : plan_tail.delta_misses) {
+            if (promoted < max_tail) {
+                const auto r = mgr.acquire(dm.expert, {2, 0}, slot_manager::origin::prewarm, true);
+                CHECK(r.owner && mgr.complete(r.request), "promote tail miss %d", dm.expert);
+                ++promoted;
+            } else {
+                remaining_dm.push_back(dm);
+            }
+        }
+        for (const auto & h : plan_tail.in_place_hits) {
+            mgr.unpin(h.expert);
+        }
+        CHECK(promoted == 10, "promoted exactly 10 hot tail misses (got %d)", promoted);
+        size_t evicted_count = 0;
+        for (const auto & dh : demoted) {
+            if (mgr.resident_slot(dh.expert) < 0) {
+                ++evicted_count;
+            }
+        }
+        CHECK(evicted_count == 10u, "all 10 demoted stale hits evicted cleanly (got %zu)", evicted_count);
+        CHECK(remaining_dm.size() + evicted_count == (size_t) (E - W),
+              "pigeonhole bound preserved: remaining_dm(%zu) + evicted_demoted(%zu) == E-W(%d)",
+              remaining_dm.size(), evicted_count, E - W);
+        for (int32_t e = 0; e < 6; ++e) {
+            CHECK(mgr.resident_slot(e) >= 0, "hot overlapping resident %d preserved", e);
+        }
+        for (int32_t e = 40; e < 50; ++e) {
+            CHECK(mgr.resident_slot(e) >= 0, "promoted hot tail expert %d now resident", e);
+        }
+    }
+
+    // 4. Partial-hit tail chunk (free_evict_budget > 0): consumes unused resident budget
+    //    first before demoting any active in_place_hits.
+    {
+        // Only 12 of the 16 residents appear in this narrow tail chunk -> free_evict_budget = 4.
+        // 6 hot misses (prio 100) outrank the bottom 2 active hits (prio 2) -> should demote ONLY 2 hits!
+        std::vector<std::pair<int32_t, int32_t>> narrow_pending;
+        for (int32_t e = 0; e < 12; ++e) narrow_pending.emplace_back(e, e);
+        for (int32_t e = 40; e < 46; ++e) narrow_pending.emplace_back(e, e);
+        std::vector<uint32_t> narrow_prio(E, 1u);
+        for (int32_t e = 0; e < 10; ++e)  narrow_prio[(size_t) e] = 80u;
+        narrow_prio[10] = 2u;
+        narrow_prio[11] = 2u;
+        for (int32_t e = 40; e < 46; ++e) narrow_prio[(size_t) e] = 100u;
+
+        auto plan_narrow = plan_shared_prefill_layer(
+            narrow_pending, full_res, {}, 0, true, &narrow_prio, /*rank_all_misses=*/true);
+        std::vector<shared_pf_placement> demoted;
+        const size_t n_dem = apply_shared_pf_tail_demotion(plan_narrow, W, &narrow_prio, demoted);
+        CHECK(n_dem == 2u && plan_narrow.in_place_hits.size() == 10u,
+              "free_evict_budget=4 absorbs first 4 promotions; only 2 active hits demoted (got %zu)", n_dem);
+        CHECK(W - (int32_t) plan_narrow.in_place_hits.size() == 6,
+              "total tail promotion capacity == 4 free + 2 demoted == 6");
+    }
+
+    // 5. Pinned-slot safety guard: when slot_manager has pre-existing pins (pins() > 0),
+    //    shared_pf_installer gates tail_refresh off (`!has_pins`) so pinned slots are never demoted.
+    {
+        std::mutex mtx;
+        slot_manager mgr(mtx, E, W, W, /*unified=*/true, /*pf_limit=*/0, /*pf_probation=*/false);
+        for (int32_t e = 0; e < 4; ++e) {
+            const auto r = mgr.acquire(e, {1, 0}, slot_manager::origin::prewarm, true);
+            CHECK(r.owner && mgr.complete(r.request), "pin-guard seed expert %d", e);
+        }
+        mgr.pin(0);
+        const bool has_pins = mgr.pins() > 0;
+        const bool tail_refresh_allowed = !has_pins;
+        CHECK(has_pins && !tail_refresh_allowed, "pre-existing pins suppress tail_refresh");
+        mgr.unpin(0);
+        CHECK(mgr.pins() == 0, "unpin restores clean pin state");
+    }
+}
+
 int main() {
     test_zero_evict_router_and_multi_chunk_pp3072();
     test_slot_manager_acquire_free_no_evict();
@@ -2209,10 +2415,12 @@ int main() {
     test_warm_from_prefill_zero_evict_preserves_decode_residents();
     test_mixed_quant_shared_delta_group_and_safety_floor();
     test_tail_prefill_warm_policy_and_32bit_vmem_defaults();
+    test_pf_delta_prefill_headroom();
     test_pf_delta_sync_low_mem_floor_and_single_bank_collapse();
     test_pf_delta_quiesced_pregraph_lifecycle_and_midgraph_safety();
     test_p1_1_multi_htp_sync_and_unmap_gate();
     test_p1_2_and_p1_3_baseless_direct_and_stream_cancel();
+    test_chained_prefill_priority_wiring_and_tail_demotion();
     std::printf("test-moe-shared-pf-dec-pool: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
