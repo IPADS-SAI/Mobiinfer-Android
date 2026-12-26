@@ -1,0 +1,692 @@
+package com.mobiinfer.demo
+
+import android.content.Context.INPUT_METHOD_SERVICE
+import android.util.Log
+import android.view.View
+import android.view.ViewGroup
+import android.view.inputmethod.InputMethodManager
+import android.widget.ArrayAdapter
+import android.widget.ListPopupWindow
+import android.widget.Toast
+import androidx.appcompat.app.AppCompatActivity
+import androidx.lifecycle.lifecycleScope
+import com.google.android.material.textfield.TextInputEditText
+import com.mobiinfer.demo.imagegen.ImageTool
+import com.mobiinfer.demo.imagegen.SystemPrompts
+import com.mobiinfer.demo.tools.AgentToolsCoordinator
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+
+/**
+ * Coordinates lazy chat model loading, inline load-then-send flows, system
+ * prompt building/staleness tracking, post-settings initialization, model
+ * selector popup, and conversation history replay for [MainActivity].
+ *
+ * Scoped strictly to [activity]'s `lifecycleScope`.
+ */
+internal class ChatModelSessionCoordinator(
+    private val activity: AppCompatActivity,
+    private val etInput: TextInputEditText,
+    private val messages: MutableList<ChatMessage>,
+    private val chatAdapter: ChatAdapter,
+    private val scrollAnchorController: ChatScrollAnchorController,
+    private val documentAttachmentCoordinator: DocumentAttachmentCoordinator,
+    private val agentToolsCoordinator: AgentToolsCoordinator,
+    private val inlineDownloadCoordinatorIfReady: () -> InlineDownloadCoordinator?,
+    private val chatMediaCoordinatorProvider: () -> ChatMediaCoordinator,
+    private val chatMediaCoordinatorIfReady: () -> ChatMediaCoordinator?,
+    private val imageToolCoordinatorProvider: () -> ImageToolCoordinator,
+    private val isEngineInitialized: () -> Boolean,
+    private val engineProvider: () -> LlamaEngine,
+    private val isModelReady: () -> Boolean,
+    private val setModelReady: (Boolean) -> Unit,
+    private val isPendingRestore: () -> Boolean,
+    private val setPendingRestore: (Boolean) -> Unit,
+    private val isActivityResumed: () -> Boolean,
+    private val isNavigatingInternalActivity: () -> Boolean,
+    private val isInlineDownloading: () -> Boolean,
+    private val isQuietReloadActive: () -> Boolean,
+    private val isGenerationActive: () -> Boolean,
+    private val isBusy: () -> Boolean,
+    private val currentConversationId: () -> String?,
+    private val currentConversationLoadToken: () -> Long,
+    private val contextRefreshJobProvider: () -> Job?,
+    private val nextMessageId: () -> Long,
+    private val onEnsureLiveEngineInstance: () -> Boolean,
+    private val onClearAttachedDocument: () -> Unit,
+    private val onCollapseAppBar: () -> Unit,
+    private val onEnableInput: (Boolean) -> Unit,
+    private val onShowLoading: (Boolean) -> Unit,
+    private val onSyncSelectedModelUi: () -> Unit,
+    private val onUpdateUIForModelType: () -> Unit,
+    private val onShowDownloadPrompt: (ModelInfo) -> Unit,
+    private val onRemoveMessage: (Long) -> Unit,
+    private val onRestoreCurrentConversationHistory: () -> Unit,
+    private val onSendPrompt: (
+        userMsg: String,
+        userMessageAlreadyAdded: Boolean,
+        attachedDoc: DocumentTextExtractor.ExtractedDocument?,
+        promptOverride: String?,
+    ) -> Unit,
+) {
+    var pendingPrompt: String? = null
+    var pendingDocument: DocumentTextExtractor.ExtractedDocument? = null
+    var pendingImageRequest: ImageRequest? = null
+    var inlineSendJob: Job? = null
+        private set
+
+    @Volatile
+    var isInlineModelLoad: Boolean = false
+
+    @Volatile
+    var isDefaultModelLoad: Boolean = false
+
+    var lastSystemPromptHadImageTool: Boolean? = null
+    var lastAgentToolsPromptFingerprint: String? = null
+
+    private var hasAutoLoaded: Boolean = false
+    private var activeModelSelectorPopup: ListPopupWindow? = null
+
+    companion object {
+        private const val TAG = "MainActivity"
+
+        internal fun isToolPromptStale(
+            includeToolPromptCheck: Boolean,
+            appliedImageTool: Boolean?,
+            currentImageTool: Boolean,
+            appliedAgentFingerprint: String?,
+            currentAgentFingerprint: String,
+        ): Boolean {
+            if (!includeToolPromptCheck) return false
+            val imageToolStale = appliedImageTool != null && appliedImageTool != currentImageTool
+            val agentPromptStale = appliedAgentFingerprint != null && appliedAgentFingerprint != currentAgentFingerprint
+            return imageToolStale || agentPromptStale
+        }
+    }
+
+    fun resetAppliedPromptFingerprints() {
+        lastSystemPromptHadImageTool = null
+        lastAgentToolsPromptFingerprint = null
+    }
+
+    fun clearPendingPromptAndImageRequest() {
+        pendingPrompt = null
+        pendingDocument = null
+        pendingImageRequest = null
+    }
+
+    fun restorePendingDraft(clearImageRequest: Boolean) {
+        pendingPrompt?.let { etInput.setText(it) }
+        pendingPrompt = null
+        pendingDocument?.let { doc ->
+            documentAttachmentCoordinator.restoreAttachedDocument(doc)
+        }
+        pendingDocument = null
+        if (clearImageRequest) {
+            pendingImageRequest = null
+        }
+        chatMediaCoordinatorIfReady()?.restoreAndClearPendingMedia()
+    }
+
+    fun detachInlineSend() {
+        val job = inlineSendJob
+        val downloadCoordinator = inlineDownloadCoordinatorIfReady()
+        val hasInlineCard = downloadCoordinator != null && downloadCoordinator.hasActiveCard
+        if (job == null && !hasInlineCard) return
+        if (job != null) {
+            inlineSendJob = null
+            job.cancel()
+            isInlineModelLoad = false
+            chatAdapter.clearActiveAiMessage()
+        }
+        downloadCoordinator?.detach()
+        clearPendingPromptAndImageRequest()
+        chatMediaCoordinatorIfReady()?.clearPendingMedia()
+    }
+
+    suspend fun applyChatSystemPrompt() {
+        val appCtx = activity.applicationContext
+        val engine = engineProvider()
+        val toolEnabled = LlamaEngine.isImageToolEnabled(appCtx)
+        if (agentToolsCoordinator.isAnyToolEnabled()) {
+            agentToolsCoordinator.syncAndDiscoverEnabledMcpServers()
+        }
+        val template = engine.chatTemplate()
+        val templateKnowsTools = SystemPrompts.templateSupportsTools(template)
+        val composedSchemas = agentToolsCoordinator.composeToolSchemasJson(toolEnabled)
+        engine.setToolSchemas(
+            if (templateKnowsTools) composedSchemas else null
+        )
+        DebugLogBridge.dump(
+            "system-prompt",
+            "templateKnowsTools=$templateKnowsTools toolEnabled=$toolEnabled " +
+                "agentTools=${agentToolsCoordinator.isAnyToolEnabled()}\n--- template (head) ---\n" +
+                template?.take(600)
+        )
+        engine.setSystemPrompt(chatSystemPrompt())
+    }
+
+    fun expectedChatSystemPrompt(): String {
+        val ctx = activity.applicationContext
+        val language = LocaleManager.currentLanguage(ctx)
+        val base = SystemPrompts.chatSystemMessage(
+            language = language,
+            toolEnabled = LlamaEngine.isImageToolEnabled(ctx),
+            defaultWidth = LlamaEngine.getImageGenWidth(ctx),
+            defaultHeight = LlamaEngine.getImageGenHeight(ctx),
+            defaultSteps = LlamaEngine.getImageGenSteps(ctx),
+            defaultCfg = LlamaEngine.getImageGenCfg(ctx),
+        )
+        return agentToolsCoordinator.composeSystemPrompt(base, language)
+    }
+
+    fun chatSystemPrompt(): String {
+        val ctx = activity.applicationContext
+        val locale = LocaleManager.currentLanguage(ctx).tag
+        val toolEnabled = LlamaEngine.isImageToolEnabled(ctx)
+        lastSystemPromptHadImageTool = toolEnabled
+        lastAgentToolsPromptFingerprint = agentToolsCoordinator.promptFingerprint()
+        val prompt = expectedChatSystemPrompt()
+        DebugLogBridge.dump("system-prompt", prompt)
+        CriticalLog.log(
+            "chat",
+            "system prompt built: locale=$locale toolEnabled=$toolEnabled " +
+                "agentTools=${agentToolsCoordinator.isAnyToolEnabled()} " +
+                "hasToolSection=${prompt.contains(ImageTool.NAME)} " +
+                "toolsJson=${agentToolsCoordinator.composeToolSchemasJson(toolEnabled) != null} " +
+                "chars=${prompt.length}"
+        )
+        return prompt
+    }
+
+    fun showModelSelector(anchorView: View) {
+        val models = ModelInfo.availableModelsFor(LlamaEngine.getActiveBackend())
+        val selectedId = LlamaEngine.getSelectedModel(activity).id
+        val labels = models.map { it.displayName }
+        val popup = ListPopupWindow(activity)
+        popup.anchorView = anchorView
+        val popupAdapter = object : ArrayAdapter<String>(
+            activity, R.layout.item_model_option, R.id.tv_option_text, labels
+        ) {
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                val view = super.getView(position, convertView, parent)
+                view.findViewById<View>(R.id.iv_option_check).visibility =
+                    if (models[position].id == selectedId) View.VISIBLE else View.INVISIBLE
+                return view
+            }
+        }
+        popup.setAdapter(popupAdapter)
+        popup.isModal = true
+        popup.width = (activity.resources.displayMetrics.widthPixels * 0.8f).toInt()
+        popup.setOnItemClickListener { _, _, position, _ ->
+            popup.dismiss()
+            val model = models[position]
+            if (model.id == LlamaEngine.getSelectedModel(activity).id) return@setOnItemClickListener
+            if (isEngineInitialized()) {
+                activity.lifecycleScope.launch { engineProvider().stopLocalApi() }
+            }
+            LlamaEngine.setSelectedModel(activity, model.id)
+            onSyncSelectedModelUi()
+            onUpdateUIForModelType()
+            if (!LlamaEngine.modelsExist(activity, model)) {
+                Toast.makeText(activity, R.string.model_not_downloaded_hint, Toast.LENGTH_SHORT).show()
+            } else if (isModelReady() && LlamaEngine.loadedModelId != model.id) {
+                Toast.makeText(
+                    activity,
+                    activity.getString(R.string.model_switched_lazy, model.displayName),
+                    Toast.LENGTH_SHORT,
+                ).show()
+            }
+        }
+        activeModelSelectorPopup?.dismiss()
+        activeModelSelectorPopup = popup
+        popup.setOnDismissListener {
+            if (activeModelSelectorPopup === popup) {
+                activeModelSelectorPopup = null
+            }
+        }
+        popup.show()
+    }
+
+    fun canReuseLoadedChatModel(
+        selected: ModelInfo,
+        includeToolPromptCheck: Boolean = true,
+    ): Boolean {
+        val appCtx = activity.applicationContext
+        val reacquired = onEnsureLiveEngineInstance()
+        val engineInitialized = isEngineInitialized()
+        val engine = if (engineInitialized) engineProvider() else null
+        val budgetReload = LlamaEngine.consumeRuntimeReloadPending(appCtx)
+        val configStale = if (engine != null) {
+            ServerFirstChatBridge.needsRuntimeConfigReload(
+                isModelReady = isModelReady(),
+                loadedContextSize = engine.getLoadedContextSize(),
+                desiredContextSize = LlamaEngine.getContextSize(appCtx),
+                loadedElasticResize = engine.getLoadedElasticResize(),
+                desiredElasticResize = LlamaEngine.isElasticResizeEnabled(appCtx),
+                loadedMemoryBudgetMb = engine.getLoadedMemoryBudgetMb(),
+                desiredMemoryBudgetMb = LlamaEngine.getEffectiveMemoryBudgetMb(appCtx),
+                loadedRequestedContextSize = engine.getLoadedRequestedContextSize(),
+            )
+        } else {
+            false
+        }
+        val liveEngineReady = MainActivityLifecycleGuard.isLiveEngineReadyForSend(
+            activityModelReady = isModelReady(),
+            engineInitialized = engineInitialized,
+            engineIsReady = engine != null && engine.isReady,
+            engineState = engine?.state?.value,
+        )
+        val promptStaleForTool = isToolPromptStale(
+            includeToolPromptCheck = includeToolPromptCheck,
+            appliedImageTool = lastSystemPromptHadImageTool,
+            currentImageTool = LlamaEngine.isImageToolEnabled(appCtx),
+            appliedAgentFingerprint = lastAgentToolsPromptFingerprint,
+            currentAgentFingerprint = agentToolsCoordinator.promptFingerprint(),
+        )
+        CriticalLog.log(
+            "chat",
+            "canReuseLoadedChatModel: isModelReady=${isModelReady()} liveReady=$liveEngineReady reacquired=$reacquired " +
+                "loaded=${LlamaEngine.loadedModelId} selected=${selected.id} budgetReload=$budgetReload " +
+                "configStale=$configStale expectedTool=$lastSystemPromptHadImageTool"
+        )
+        if (promptStaleForTool) {
+            CriticalLog.log(
+                "chat",
+                "system prompt out of date (applied=$lastSystemPromptHadImageTool): reloading"
+            )
+        }
+        return MainActivityLifecycleGuard.shouldReuseLoadedModel(
+            activityModelReady = isModelReady(),
+            engineInitialized = engineInitialized,
+            engineIsReady = engine != null && engine.isReady,
+            engineState = engine?.state?.value,
+            reacquired = reacquired,
+            engineLoadedModelId = LlamaEngine.loadedModelId,
+            selectedModelId = selected.id,
+            budgetReloadPending = budgetReload,
+            configStale = configStale,
+            promptStaleForTool = promptStaleForTool,
+        )
+    }
+
+    fun loadDefaultModel() {
+        val ctx = activity.applicationContext
+        val model = LlamaEngine.getSelectedModel(ctx)
+        val ggufFile = File(LlamaEngine.modelPath(ctx, model))
+        val mmprojPathStr = ModelStorage.mmprojPath(ctx, model)
+        val mmprojFile = mmprojPathStr?.let { File(it) }
+
+        val ggufMissing = !ggufFile.exists()
+        val mmprojMissing = !model.isTextOnly && !model.mmprojOptionalForInference &&
+            (mmprojFile == null || !mmprojFile.exists())
+
+        if (!LlamaEngine.modelsExist(ctx)) {
+            ChatStreamErrorFormatter.showMissingModelDownloadPrompt(activity, ggufMissing, mmprojMissing)
+            return
+        }
+
+        if (isDefaultModelLoad) return
+        val shouldRestore = isPendingRestore()
+        setPendingRestore(false)
+        isDefaultModelLoad = true
+        onShowLoading(true)
+        activity.lifecycleScope.launch(Dispatchers.IO) {
+            val engine = engineProvider()
+            try {
+                contextRefreshJobProvider()?.join()
+                val mmprojArg = LlamaEngine.resolveEffectiveMmprojPath(ctx, model)
+                engine.loadModel(ggufFile.absolutePath, mmprojArg)
+                applyChatSystemPrompt()
+                if (shouldRestore) {
+                    restoreHistoryForCurrentConversation()
+                }
+                withContext(Dispatchers.Main) {
+                    isDefaultModelLoad = false
+                    if (isPendingRestore() && engine.isReady) {
+                        onRestoreCurrentConversationHistory()
+                    } else if (!isBusy() && engine.isReady) {
+                        onEnableInput(true)
+                    }
+                }
+            } catch (e: CancellationException) {
+                isDefaultModelLoad = false
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Error loading model", e)
+                runCatchingNonCancellation { engine.unloadModel() }
+                engine.resetToInitialized()
+                hasAutoLoaded = false
+                withContext(NonCancellable + Dispatchers.Main) {
+                    isDefaultModelLoad = false
+                    if (shouldRestore) setPendingRestore(true)
+                    ChatStreamErrorFormatter.showChatModelLoadError(activity, e)
+                }
+            } finally {
+                isDefaultModelLoad = false
+            }
+        }
+    }
+
+    fun beginModelFlow(
+        userMsg: String,
+        imageRequest: ImageRequest? = null,
+        attachedDoc: DocumentTextExtractor.ExtractedDocument? = null,
+    ) {
+        if (isInlineDownloading() || isInlineModelLoad) {
+            Toast.makeText(activity, R.string.toast_please_wait_model, Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (isGenerationActive()) {
+            CriticalLog.log("chat", "beginModelFlow ignored: a stream is already active")
+            return
+        }
+        onClearAttachedDocument()
+        pendingPrompt = userMsg
+        pendingDocument = attachedDoc
+        pendingImageRequest = imageRequest
+        chatMediaCoordinatorIfReady()?.clearPendingMedia()
+        etInput.text = null
+        etInput.clearFocus()
+        (activity.getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager)
+            .hideSoftInputFromWindow(etInput.windowToken, 0)
+        onCollapseAppBar()
+
+        val model = imageRequest?.model ?: LlamaEngine.getSelectedModel(activity.applicationContext)
+        if (!LlamaEngine.modelsExist(activity.applicationContext, model)) {
+            onShowDownloadPrompt(model)
+        } else {
+            loadModelThenSend()
+        }
+    }
+
+    fun loadModelThenSend(
+        modelId: String? = null,
+        loadWeights: suspend (String, String?) -> Unit = { path, mmproj -> engineProvider().loadModel(path, mmproj) },
+        preparePrompt: suspend () -> Unit = ::applyChatSystemPrompt,
+    ): Job? {
+        val appCtx = activity.applicationContext
+        val pendingText = pendingPrompt
+        val pendingDoc = pendingDocument
+        val imageModel = modelId?.let { ModelInfo.findModelFor(it, LlamaEngine.getActiveBackend()) }
+            ?: LlamaEngine.getSelectedModel(appCtx)
+        if (imageModel.isImage && pendingText != null) {
+            val request = pendingImageRequest
+            clearPendingPromptAndImageRequest()
+            imageToolCoordinatorProvider().beginImageGeneration(pendingText, request, imageModel)
+            return null
+        }
+        val mediaCoordinator = chatMediaCoordinatorIfReady()
+        val pendingImage = mediaCoordinator?.pendingImageSubmission
+        val pendingVideo = mediaCoordinator?.pendingVideoUri
+        if (pendingText == null && pendingImage == null && pendingVideo == null) return null
+        if (isInlineModelLoad) return null
+        val hadPendingRestore = isPendingRestore()
+        setPendingRestore(false)
+        scrollAnchorController.resetForNewOutgoingTurn()
+        isInlineModelLoad = true
+        onEnableInput(false)
+        (activity.getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager)
+            .hideSoftInputFromWindow(etInput.windowToken, 0)
+
+        val selectedForLoad = LlamaEngine.getSelectedModel(appCtx)
+        val ggufFile = File(LlamaEngine.modelPath(appCtx, selectedForLoad))
+        val mmprojFile = LlamaEngine.resolveEffectiveMmprojPath(appCtx, selectedForLoad)?.let { File(it) }
+        val effectivePendingDoc = pendingDoc?.refitToContext(
+            LlamaEngine.getContextSize(appCtx),
+            LlamaEngine.getMaxContextSize(appCtx),
+        )
+        val pendingPromptOverride = if (pendingText != null && effectivePendingDoc != null) {
+            DocumentTextExtractor.buildPrompt(
+                effectivePendingDoc,
+                pendingText,
+                activity.getString(R.string.doc_default_question),
+            )
+        } else {
+            null
+        }
+        val effectiveImageDoc = pendingImage?.attachedDoc?.refitToContext(
+            LlamaEngine.getContextSize(appCtx),
+            LlamaEngine.getMaxContextSize(appCtx),
+        )
+        val pendingImagePromptOverride = if (pendingImage != null && effectiveImageDoc != null) {
+            DocumentTextExtractor.buildPrompt(
+                effectiveImageDoc,
+                pendingImage.prompt,
+                activity.getString(R.string.doc_default_question),
+            )
+        } else {
+            null
+        }
+
+        val token = currentConversationLoadToken()
+        val sourceId = currentConversationId()
+        val refresh = contextRefreshJobProvider()
+        val job = activity.lifecycleScope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
+            val self = coroutineContext[Job]
+            val engine = engineProvider()
+            fun ownsSend() = inlineSendJob === self && token == currentConversationLoadToken() &&
+                sourceId == currentConversationId() && !activity.isDestroyed && !activity.isFinishing
+            var placeholderId = -1L
+            var imageMessageId: Long? = null
+            try {
+                val preparedImage = pendingImage?.let {
+                    MediaAttachmentHelper.prepareImage(activity, it.uri, it.prompt)
+                }
+
+                withContext(Dispatchers.Main) {
+                    if (!ownsSend()) throw CancellationException("Conversation changed")
+                    when {
+                        pendingImage != null && preparedImage != null -> {
+                            imageMessageId = chatMediaCoordinatorProvider().addImageUserMessage(
+                                uri = pendingImage.uri,
+                                image = preparedImage,
+                                persistUri = !pendingImage.fromShare,
+                                attachedDoc = effectiveImageDoc,
+                                promptOverride = pendingImagePromptOverride,
+                            )
+                        }
+                        pendingText != null -> {
+                            messages.add(
+                                ChatMessage.UserMessage(
+                                    id = nextMessageId(),
+                                    text = pendingText,
+                                    documentName = effectivePendingDoc?.fileName,
+                                    documentMeta = effectivePendingDoc?.let { documentAttachmentCoordinator.formatDocumentMeta(it) },
+                                    promptText = pendingPromptOverride,
+                                )
+                            )
+                        }
+                    }
+                    placeholderId = nextMessageId()
+                    messages.add(
+                        ChatMessage.AiMessage(
+                            id = placeholderId,
+                            text = "",
+                            isGenerating = true,
+                            isLoadingPlaceholder = true,
+                        )
+                    )
+                    chatAdapter.setActiveAiMessage(placeholderId)
+                    chatAdapter.submitList(messages.toList()) {
+                        scrollAnchorController.scrollToBottom()
+                    }
+                }
+
+                refresh?.join()
+                coroutineContext.ensureActive()
+
+                if (isModelReady() ||
+                    engine.state.value is LlamaState.ModelReady ||
+                    engine.state.value is LlamaState.Error
+                ) {
+                    runCatchingNonCancellation { engine.unloadModel() }
+                    setModelReady(false)
+                }
+                val mmprojArg = mmprojFile?.takeIf { it.exists() }?.absolutePath
+                loadWeights(ggufFile.absolutePath, mmprojArg)
+                coroutineContext.ensureActive()
+                preparePrompt()
+
+                coroutineContext.ensureActive()
+                sourceId?.let { restoreConversationHistory(it) }
+
+                withContext(Dispatchers.Main) {
+                    if (!ownsSend()) return@withContext
+                    isInlineModelLoad = false
+                    chatAdapter.clearActiveAiMessage()
+                    if (placeholderId >= 0) onRemoveMessage(placeholderId)
+                    setModelReady(true)
+                    onUpdateUIForModelType()
+                    pendingPrompt = null
+                    pendingDocument = null
+                    chatMediaCoordinatorIfReady()?.clearPendingMedia()
+                    if (pendingImage != null && preparedImage != null) {
+                        val activeMedia = chatMediaCoordinatorProvider()
+                        if (!engine.isVisionSupported) {
+                            imageMessageId?.let { activeMedia.setImagePrefilling(it, false) }
+                            onEnableInput(true)
+                            Toast.makeText(
+                                activity,
+                                R.string.share_image_vision_unsupported_toast,
+                                Toast.LENGTH_LONG,
+                            ).show()
+                        } else {
+                            activeMedia.handleSelectedImage(
+                                uri = pendingImage.uri,
+                                prompt = pendingImage.prompt,
+                                preparedImage = preparedImage,
+                                userMessageId = imageMessageId,
+                                persistUriPermission = !pendingImage.fromShare,
+                                attachedDoc = effectiveImageDoc,
+                                promptOverride = pendingImagePromptOverride,
+                            )
+                        }
+                    } else if (pendingVideo != null) {
+                        onEnableInput(true)
+                        if (!engine.isVideoUnderstandingSupported) {
+                            Toast.makeText(activity, R.string.video_only_v46, Toast.LENGTH_LONG).show()
+                        } else {
+                            chatMediaCoordinatorProvider().handleSelectedVideo(pendingVideo)
+                        }
+                    } else if (pendingText != null) {
+                        onEnableInput(true)
+                        onSendPrompt(
+                            pendingText,
+                            true,
+                            effectivePendingDoc,
+                            pendingPromptOverride,
+                        )
+                    } else {
+                        onEnableInput(true)
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                coroutineContext.ensureActive()
+                Log.e(TAG, "Inline model load failed", e)
+                runCatchingNonCancellation { engine.unloadModel() }
+                withContext(NonCancellable + Dispatchers.Main) {
+                    if (!ownsSend()) return@withContext
+                    isInlineModelLoad = false
+                    if (hadPendingRestore) setPendingRestore(true)
+                    chatAdapter.clearActiveAiMessage()
+                    if (placeholderId >= 0) onRemoveMessage(placeholderId)
+                    imageMessageId?.let { onRemoveMessage(it) }
+                    runCatchingNonCancellation { engine.resetToInitialized() }
+                    setModelReady(false)
+                    restorePendingDraft(clearImageRequest = false)
+                    onEnableInput(true)
+                    ChatStreamErrorFormatter.showChatModelLoadError(activity, e)
+                }
+            } finally {
+                withContext(NonCancellable + Dispatchers.Main.immediate) {
+                    if (inlineSendJob === self) {
+                        inlineSendJob = null
+                        isInlineModelLoad = false
+                    }
+                }
+            }
+        }
+        inlineSendJob = job
+        job.start()
+        return job
+    }
+
+    suspend fun restoreHistoryForCurrentConversation() {
+        currentConversationId()?.let { restoreConversationHistory(it) }
+    }
+
+    suspend fun restoreConversationHistory(id: String) {
+        val engine = engineProvider()
+        if (!engine.isReady) {
+            CriticalLog.log("chat", "history replay skipped: engine not ready")
+            return
+        }
+        try {
+            val turns = ConversationStore.toHistoryTurns(
+                withContext(ConversationStore.ioDispatcher) {
+                    ConversationStore.load(activity.applicationContext, id)
+                }
+            )
+            if (turns.isEmpty()) return
+            engine.restoreConversation(turns)
+            CriticalLog.log("chat", "history replayed: ${turns.size} turns")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to replay conversation history", e)
+            CriticalLog.log("chat", "history replay failed: ${e.javaClass.simpleName}: ${e.message}")
+        }
+    }
+
+    fun prepareChatAfterSettingsLoad(): Boolean {
+        if (!isActivityResumed() || isNavigatingInternalActivity() || isInlineModelLoad ||
+            isQuietReloadActive() || isDefaultModelLoad ||
+            !isEngineInitialized() ||
+            !engineProvider().claimSettingsChatSetup()
+        ) return false
+
+        val hadPendingRestore = isPendingRestore()
+        setPendingRestore(false)
+        isInlineModelLoad = true
+        activity.lifecycleScope.launch {
+            try {
+                contextRefreshJobProvider()?.join()
+                applyChatSystemPrompt()
+                restoreHistoryForCurrentConversation()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to initialize chat after loading from Settings", e)
+                if (hadPendingRestore) setPendingRestore(true)
+                ChatStreamErrorFormatter.showChatModelLoadError(activity, e)
+            } finally {
+                withContext(NonCancellable + Dispatchers.Main) {
+                    isInlineModelLoad = false
+                    val ready = isEngineInitialized() && engineProvider().isReady
+                    if (isPendingRestore() && ready) {
+                        onRestoreCurrentConversationHistory()
+                    } else if (!isBusy() && ready) {
+                        onEnableInput(true)
+                    }
+                }
+            }
+        }
+        return true
+    }
+
+    fun onDestroy() {
+        detachInlineSend()
+        activeModelSelectorPopup?.dismiss()
+        activeModelSelectorPopup = null
+    }
+}

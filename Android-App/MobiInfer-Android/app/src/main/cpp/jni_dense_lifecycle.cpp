@@ -1,0 +1,651 @@
+#include "jni_dense_session.h"
+
+#include "android_env_guard.h"
+#include "android_prop_bridge.h"
+#include "logging.h"
+#include "moe_memory.h"
+#include "moe_pressure_bridge.h"
+
+#include <algorithm>
+#include <cmath>
+
+namespace mobiinfer {
+
+DenseSession::DenseSession(DenseSessionCallbacks callbacks)
+    : callbacks_(callbacks) {}
+
+bool DenseSession::has_loaded_state() const {
+    return model_ != nullptr || context_ != nullptr || ctx_vision_ != nullptr;
+}
+
+int DenseSession::effective_context_size() const {
+    return context_ ? static_cast<int>(llama_n_ctx(context_)) : 0;
+}
+
+void DenseSession::set_minicpmv_version(int version) {
+    minicpmv_version_ = version;
+    LOGi("setMinicpmvVersionNative: minicpmv_version set to %d", minicpmv_version_);
+}
+
+void DenseSession::set_image_max_slice_nums(int n) {
+    image_max_slice_nums_ = n;
+    if (ctx_vision_) {
+        mtmd_set_image_max_slice_nums(ctx_vision_, image_max_slice_nums_);
+        LOGi("setImageMaxSliceNumsNative: image_max_slice_nums set to %d (applied)", image_max_slice_nums_);
+    } else {
+        LOGi("setImageMaxSliceNumsNative: image_max_slice_nums set to %d (stored)", image_max_slice_nums_);
+    }
+}
+
+std::pair<int, int> DenseSession::set_image_token_limits(int min_tokens, int max_tokens) {
+    image_min_tokens_ = min_tokens;
+    image_max_tokens_ = max_tokens;
+    int eff_min = image_min_tokens_;
+    int eff_max = image_max_tokens_;
+    const bool tight_vmem = (callbacks_.get_active_backend() == RuntimeBackend::NPU_HEXAGON) &&
+                            callbacks_.tight_htp_vmem();
+    if (tight_vmem) {
+        eff_max = (eff_max > 0)
+            ? std::min(eff_max, kTightVmemImageMaxTokens)
+            : kTightVmemImageMaxTokens;
+        if (eff_min > eff_max) {
+            eff_min = eff_max;
+        }
+    }
+    if (ctx_vision_) {
+        mtmd_set_image_token_limits(ctx_vision_, eff_min, eff_max);
+    }
+    LOGi("setImageTokenLimitsNative: image_tokens=%d..%d (effective=%d..%d, tight_vmem=%d)",
+         image_min_tokens_, image_max_tokens_, eff_min, eff_max, tight_vmem ? 1 : 0);
+    return { eff_min, eff_max };
+}
+
+void DenseSession::set_enable_thinking(bool enable) {
+    enable_thinking_ = enable;
+}
+
+void DenseSession::configure_cpu_params(llama_model_params & p, bool pure_mmap) {
+    p.n_gpu_layers = 0;
+    p.devices = cpu_only_devices_;
+    p.use_mmap = true;
+    if (pure_mmap) {
+        // Large standard MoE GGUFs (12-23 GiB) must stay clean file-backed mmap
+        // with weight repacking disabled; otherwise CPU_REPACK allocates a full
+        // anonymous copy on the heap and triggers Android lmkd OOM kills.
+        p.load_mode = LLAMA_LOAD_MODE_MMAP;
+        p.use_extra_bufts = false;
+        p.no_host = true;
+    }
+}
+
+int DenseSession::build_backend_load_plan(
+        int64_t file_size,
+        bool is_moe,
+        RuntimeBackend active_backend,
+        BackendLoadPlan & plan) {
+    plan = BackendLoadPlan{};
+    plan.active_backend = active_backend;
+    const uint64_t phys_ram = static_cast<uint64_t>(std::max<int64_t>(0, read_total_physical_ram_bytes()));
+    plan.large_file_mmap = phys_ram > 0 && file_size > 0 &&
+        static_cast<uint64_t>(file_size) >= (phys_ram * 50ULL) / 100ULL;
+
+    if (active_backend == RuntimeBackend::NPU_HEXAGON) {
+        // v73 shares a narrow IOVA window between weights, KV and scratch.
+        const int arch = query_hexagon_arch();
+        const bool limit_dense_offload = !is_moe && arch > 0 && arch <= 73;
+        plan.model_params.n_gpu_layers = limit_dense_offload ? 16 : 99;
+        if (limit_dense_offload) {
+            plan.model_params.no_host = true;
+        }
+        bool dual_htp = is_moe && callbacks_.htp_session_count() > 1;
+        plan.devices[0] = ggml_backend_dev_by_name("HTP0");
+        plan.devices[1] = dual_htp ? ggml_backend_dev_by_name("HTP1") : nullptr;
+        if (!plan.devices[0]) {
+            LOGe("Hexagon backend did not expose HTP0");
+            callbacks_.set_last_error("Hexagon backend did not expose HTP0");
+            return 3;
+        }
+        if (dual_htp && !plan.devices[1]) {
+            LOGw("Requested dual HTP sessions but HTP1 is unavailable; falling back to single HTP0");
+            dual_htp = false;
+        }
+        plan.model_params.devices = plan.devices;
+        if (dual_htp) {
+            // Two physical CDSP cores available: layer-split the MoE model.
+            plan.model_params.split_mode = LLAMA_SPLIT_MODE_LAYER;
+            plan.model_params.tensor_split = plan.tensor_split;
+        }
+    } else if (active_backend == RuntimeBackend::GPU_VULKAN) {
+        ggml_backend_dev_t vk0 = find_vulkan_gpu_device();
+        size_t free_mem = 0, total_mem = 0;
+        if (vk0) {
+            ggml_backend_dev_memory(vk0, &free_mem, &total_mem);
+        }
+        const uint64_t effective_budget = (phys_ram > 0 && free_mem > 0)
+            ? std::min<uint64_t>(static_cast<uint64_t>(free_mem), phys_ram)
+            : (phys_ram > 0 ? phys_ram : static_cast<uint64_t>(free_mem));
+        const bool exceeds_gpu_budget = effective_budget > 0 && file_size > 0 &&
+            static_cast<uint64_t>(file_size) >= (effective_budget * 50ULL) / 100ULL;
+
+        if (!vk0 || exceeds_gpu_budget) {
+            // On mobile unified-memory GPUs, large 12-23 GiB MoE models cannot
+            // safely pin Vulkan device buffers alongside mmap'd experts (causes
+            // KGSL DMA-BUF exhaustion and per-layer GPU<->CPU sync overhead).
+            // Run directly on CPU with pure zero-copy file-backed mmap instead.
+            configure_cpu_params(plan.model_params, plan.large_file_mmap || exceeds_gpu_budget);
+            callbacks_.set_active_backend(
+                RuntimeBackend::CPU,
+                (plan.large_file_mmap || exceeds_gpu_budget)
+                    ? "CPU (ARM KleidiAI, mmap)"
+                    : "CPU (ARM KleidiAI)");
+            plan.active_backend = RuntimeBackend::CPU;
+            LOGi("Large-model CPU mmap dispatch: file=%.2fGiB vk_free=%.2fGiB phys_ram=%.2fGiB -> pure_mmap=%d (bypassing Vulkan unified-memory limit)",
+                 file_size / (1024.0 * 1024.0 * 1024.0),
+                 free_mem / (1024.0 * 1024.0 * 1024.0),
+                 phys_ram / (1024.0 * 1024.0 * 1024.0),
+                 (plan.large_file_mmap || exceeds_gpu_budget) ? 1 : 0);
+        } else {
+            plan.devices[0] = vk0;
+            plan.model_params.devices = plan.devices;
+            plan.model_params.n_gpu_layers = 99;
+            plan.model_params.use_mmap = true;
+            LOGi("Vulkan GPU full-offload mode: dev=%s file=%.2fGiB vk_free=%.2fGiB phys_ram=%.2fGiB ngl=%d",
+                 ggml_backend_dev_description(vk0),
+                 file_size / (1024.0 * 1024.0 * 1024.0),
+                 free_mem / (1024.0 * 1024.0 * 1024.0),
+                 phys_ram / (1024.0 * 1024.0 * 1024.0),
+                 plan.model_params.n_gpu_layers);
+        }
+    } else {
+        // Pure CPU fallback (ARMv8.6 KleidiAI / NEON).
+        // Pass an explicit empty device list so llama.cpp excludes registered
+        // HTP/Vulkan accelerators rather than auto-initializing them.
+        configure_cpu_params(plan.model_params, plan.large_file_mmap);
+        LOGi("CPU fallback load: n_gpu_layers=0 use_mmap=1 pure_mmap=%d devices=CPU_ONLY",
+             plan.large_file_mmap ? 1 : 0);
+    }
+
+    return 0;
+}
+
+int DenseSession::load_direct_model(const std::string & model_path, BackendLoadPlan & plan) {
+    auto * model = llama_model_load_from_file(model_path.c_str(), plan.model_params);
+    if (!model && plan.active_backend == RuntimeBackend::GPU_VULKAN) {
+        LOGw("Vulkan GPU model load failed; retrying on CPU fallback");
+        llama_model_params cpu_params = llama_model_default_params();
+        configure_cpu_params(cpu_params, plan.large_file_mmap);
+        model = llama_model_load_from_file(model_path.c_str(), cpu_params);
+        if (model) {
+            callbacks_.set_active_backend(
+                RuntimeBackend::CPU,
+                plan.large_file_mmap ? "CPU (ARM KleidiAI, mmap)" : "CPU (ARM KleidiAI)");
+        }
+    }
+    if (!model) {
+        LOGe("%s: llama_model_load_from_file returned null! Check logcat for llama.cpp internal errors.", __func__);
+        callbacks_.set_last_error("llama_model_load_from_file returned null");
+        return 2;
+    }
+    model_ = model;
+    loaded_model_path_ = model_path;
+    loaded_mmproj_path_.clear();
+    LOGi("%s: Model loaded successfully on %s!", __func__,
+         runtime_backend_code(callbacks_.get_active_backend()));
+    return 0;
+}
+
+int DenseSession::load_mmproj(const std::string & mmproj_path, int image_max_slice_nums) {
+    if (!model_) {
+        LOGe("%s: Base model must be loaded first!", __func__);
+        callbacks_.set_last_error("Base model must be loaded first");
+        return 1;
+    }
+
+    LOGd("%s: Loading mmproj from: \n%s\n", __func__, mmproj_path.c_str());
+
+    mtmd_context_params mparams = mtmd_context_params_default();
+    char architecture[64] = {};
+    llama_model_meta_val_str(model_, "general.architecture", architecture, sizeof(architecture));
+    const RuntimeBackend active_backend = callbacks_.get_active_backend();
+    const bool tight_vmem = (active_backend == RuntimeBackend::NPU_HEXAGON) && callbacks_.tight_htp_vmem();
+    ScopedEnvGuard mtmd_env_guard;
+    if (active_backend == RuntimeBackend::NPU_HEXAGON) {
+        const bool htp0_available = (ggml_backend_dev_by_name("HTP0") != nullptr);
+        mparams.use_gpu = is_htp_dense_vlm_arch(architecture) && !tight_vmem && htp0_available;
+        mtmd_env_guard.set_or_unset("MTMD_BACKEND_DEVICE", mparams.use_gpu, "HTP0");
+    } else if (active_backend == RuntimeBackend::GPU_VULKAN) {
+        ggml_backend_dev_t vk0 = find_vulkan_gpu_device();
+        mparams.use_gpu = (vk0 != nullptr);
+        mtmd_env_guard.set_or_unset("MTMD_BACKEND_DEVICE", vk0 != nullptr,
+                                    vk0 ? ggml_backend_dev_name(vk0) : nullptr);
+    } else {
+        mparams.use_gpu = false;
+        mtmd_env_guard.unset("MTMD_BACKEND_DEVICE");
+    }
+    LOGi("Vision backend request: architecture=%s tight_vmem=%d active=%s use_gpu=%d",
+         architecture, tight_vmem ? 1 : 0, runtime_backend_code(active_backend),
+         mparams.use_gpu ? 1 : 0);
+    mparams.print_timings = false;
+
+    image_max_slice_nums_        = image_max_slice_nums;
+    mparams.image_max_slice_nums = image_max_slice_nums_;
+
+    mparams.n_threads = kNumThreads;
+    if (image_max_tokens_ > 0) mparams.image_max_tokens = image_max_tokens_;
+    if (image_min_tokens_ > 0) {
+        mparams.image_min_tokens = (image_max_tokens_ > 0)
+            ? std::min(image_min_tokens_, image_max_tokens_)
+            : image_min_tokens_;
+    }
+    if (tight_vmem) {
+        const int capped_max = (mparams.image_max_tokens > 0)
+            ? std::min(mparams.image_max_tokens, kTightVmemImageMaxTokens)
+            : kTightVmemImageMaxTokens;
+        mparams.image_max_tokens = capped_max;
+        if (mparams.image_min_tokens > capped_max) {
+            mparams.image_min_tokens = -1;
+        }
+        LOGi("Tight-VMEM vision: image_max_tokens capped to %d",
+             mparams.image_max_tokens);
+    }
+
+    ctx_vision_ = mtmd_init_from_file(mmproj_path.c_str(), model_, mparams);
+    if (!ctx_vision_ && mparams.use_gpu &&
+        (active_backend == RuntimeBackend::GPU_VULKAN ||
+         active_backend == RuntimeBackend::NPU_HEXAGON)) {
+        LOGw("%s: %s vision init failed; retrying mmproj on CPU",
+             __func__, runtime_backend_code(active_backend));
+        mparams.use_gpu = false;
+        mtmd_env_guard.unset("MTMD_BACKEND_DEVICE");
+        ctx_vision_ = mtmd_init_from_file(mmproj_path.c_str(), model_, mparams);
+    }
+    mtmd_env_guard.restore();
+
+    if (!ctx_vision_) {
+        LOGe("%s: Failed to load mmproj model!", __func__);
+        callbacks_.set_last_error("mtmd_init_from_file failed");
+        return 2;
+    }
+    loaded_mmproj_path_ = mmproj_path;
+
+    LOGi("%s: mmproj model loaded successfully! Vision: %s, slice-cap: %d (applied)",
+         __func__,
+         mtmd_support_vision(ctx_vision_) ? "yes" : "no",
+         image_max_slice_nums_);
+    return 0;
+}
+
+llama_context * DenseSession::init_context(llama_model * model, int n_ctx) {
+    if (!model) {
+        LOGe("%s: model cannot be null", __func__);
+        return nullptr;
+    }
+
+    LOGi("%s: Using %d threads (aligned with iOS demo MTMDParams)", __func__, kNumThreads);
+
+    llama_context_params ctx_params = llama_context_default_params();
+    const int trained_context_size = llama_model_n_ctx_train(model);
+    const RuntimeBackend active_backend = callbacks_.get_active_backend();
+    const bool low_vmem = (active_backend == RuntimeBackend::NPU_HEXAGON) && callbacks_.tight_htp_vmem();
+    int effective_n_ctx = n_ctx;
+    if (trained_context_size > 0 && effective_n_ctx > trained_context_size) {
+        LOGw("%s: requested n_ctx=%d exceeds model n_ctx_train=%d; clamping to %d",
+             __func__, effective_n_ctx, trained_context_size, trained_context_size);
+        effective_n_ctx = trained_context_size;
+    }
+    if (low_vmem && effective_n_ctx > kTightVmemContextSize) {
+        LOGw("%s: clamping dense n_ctx=%d -> %d on low-VMEM Hexagon device",
+             __func__, effective_n_ctx, kTightVmemContextSize);
+        effective_n_ctx = kTightVmemContextSize;
+    }
+    ctx_params.n_ctx = effective_n_ctx;
+    ctx_params.n_batch = batch_size_;
+    ctx_params.n_ubatch = (active_backend == RuntimeBackend::NPU_HEXAGON)
+        ? batch_size_
+        : std::min(batch_size_, 256);
+    if (active_backend != RuntimeBackend::NPU_HEXAGON) {
+        ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
+    }
+    bool use_q8_kv = [&]() {
+        const std::string kv_prop = read_android_kv_type_prop();
+        if (!kv_prop.empty()) {
+            return kv_prop == "q8_0" || kv_prop == "Q8_0" || kv_prop == "q8";
+        }
+        return moe_should_use_q8_kv(effective_n_ctx, low_vmem);
+    }();
+    if (effective_n_ctx > 32768 && !low_vmem && !use_q8_kv) {
+        LOGw("%s: forcing Q8_0 KV cache for ultra-long context (%d)", __func__, effective_n_ctx);
+        use_q8_kv = true;
+    }
+    if (use_q8_kv) {
+        ctx_params.type_k = GGML_TYPE_Q8_0;
+        ctx_params.type_v = GGML_TYPE_Q8_0;
+        ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
+    }
+    RuntimeKvPagedConfig kv_paged_cfg{};
+    dense_sampling_override_ = {};
+    if (!loaded_model_path_.empty()) {
+        const size_t slash = loaded_model_path_.find_last_of('/');
+        const std::string model_dir = (slash == std::string::npos)
+            ? std::string(".")
+            : loaded_model_path_.substr(0, slash);
+        std::string parse_err;
+        kv_paged_cfg = load_runtime_kv_paged_config(model_dir, &parse_err);
+        if (!parse_err.empty()) {
+            LOGw("%s: ignoring malformed runtime.json in %s: %s",
+                 __func__, model_dir.c_str(), parse_err.c_str());
+        } else {
+            dense_sampling_override_ = load_runtime_sampling_override(model_dir);
+        }
+    }
+    const KvPagedPolicy kv_paged = resolve_runtime_kv_paged_policy(
+            effective_n_ctx, kv_paged_cfg, low_vmem);
+    ctx_params.kv_paged            = kv_paged.enabled;
+    ctx_params.kv_paged_explicit   = true;
+    ctx_params.kv_page_size        = kv_paged.page_size;
+    ctx_params.kv_paged_init_pages = kv_paged.init_pages;
+    LOGi("%s: n_ctx=%d n_batch=%d n_ubatch=%d kv_type=%s kv_paged=%d(%u/%u)",
+         __func__, effective_n_ctx, ctx_params.n_batch, ctx_params.n_ubatch,
+         ggml_type_name(ctx_params.type_k),
+         kv_paged.enabled ? 1 : 0, kv_paged.page_size, kv_paged.init_pages);
+    ctx_params.n_threads = kNumThreads;
+    ctx_params.n_threads_batch = kNumThreads;
+    ctx_params.no_perf = false;
+    auto * context = llama_init_from_model(model_, ctx_params);
+    auto & pressure = pressure_controller();
+    if (context == nullptr) {
+        LOGe("%s: llama_new_context_with_model() returned null)", __func__);
+        pressure.set_kv_paged(false);
+        pressure.set_kv_streaming_pinned(false);
+    } else {
+        pressure.apply_kv_offload_dir(context);
+        const bool streaming_upfront = kv_paged.enabled && !low_vmem &&
+            effective_n_ctx > kUltraLongStreamingCtxThreshold;
+        if (streaming_upfront) {
+            const size_t saved = llama_context_kv_flash_offload(context, /*idle_full_evict=*/false);
+            LOGi("%s: upfront streaming KV offload for n_ctx=%d: saved=%.2f MiB (%zu bytes)",
+                 __func__, effective_n_ctx, saved / (1024.0 * 1024.0), saved);
+        }
+        pressure.set_kv_paged(kv_paged.enabled);
+        pressure.set_kv_streaming_pinned(streaming_upfront);
+        {
+            AndroidEffectiveConfigSummary summary{};
+            summary.runtime_mode  = "dense";
+            summary.backend       = runtime_backend_code(active_backend);
+            summary.budget_mb     = 0;
+            summary.context_size  = effective_n_ctx;
+            summary.kv_type_k     = ggml_type_name(ctx_params.type_k);
+            summary.kv_type_v     = ggml_type_name(ctx_params.type_v);
+            summary.kv_paged      = kv_paged.enabled;
+            summary.kv_page_size  = kv_paged.page_size;
+            summary.kv_init_pages = kv_paged.init_pages;
+            summary.kv_streaming  = streaming_upfront;
+            summary.thinking      = enable_thinking_;
+            summary.elastic       = false;
+            summary.chunk_paging  = false;
+            summary.cache_slots   = 0;
+            summary.prefetch      = 0;
+            summary.ubatch        = ctx_params.n_ubatch;
+            summary.draft_n_max   = 0;
+            summary.guarded_envs  = 0;
+            LOGi("%s", format_android_effective_config(summary).c_str());
+        }
+    }
+    return context;
+}
+
+common_sampler * DenseSession::new_sampler(float temp) {
+    const auto eff = resolve_effective_sampling(temp, dense_sampling_override_);
+    common_params_sampling sparams;
+    sparams.temp = eff.temp;
+    sparams.top_k = eff.top_k;
+    sparams.top_p = eff.top_p;
+    sparams.penalty_repeat = eff.penalty_repeat;
+    sparams.seed = eff.seed;
+    sparams.user_sampling_config |=
+        COMMON_PARAMS_SAMPLING_CONFIG_TEMP |
+        COMMON_PARAMS_SAMPLING_CONFIG_TOP_K |
+        COMMON_PARAMS_SAMPLING_CONFIG_TOP_P |
+        COMMON_PARAMS_SAMPLING_CONFIG_PENALTY_REPEAT;
+    return common_sampler_init(model_, sparams);
+}
+
+int DenseSession::prepare() {
+    const bool is_v46 = (minicpmv_version_ == 46) ||
+                        (minicpmv_version_ == 460) ||
+                        (minicpmv_version_ == 461);
+    const int n_ctx = requested_context_size_ > 0
+                      ? requested_context_size_
+                      : (is_moe_ ? 2048 : (is_v46 ? kV46ContextSize : kDefaultContextSize));
+    LOGi("%s: minicpmv_version=%d -> n_ctx=%d", __func__, minicpmv_version_, n_ctx);
+
+    auto * context = init_context(model_, n_ctx);
+    if (!context && callbacks_.get_active_backend() == RuntimeBackend::GPU_VULKAN && !loaded_model_path_.empty()) {
+        LOGw("%s: Vulkan context prepare failed (n_ctx=%d); reloading model on CPU fallback", __func__, n_ctx);
+        if (ctx_vision_) {
+            mtmd_free(ctx_vision_);
+            ctx_vision_ = nullptr;
+        }
+        if (model_) {
+            llama_model_free(model_);
+            model_ = nullptr;
+        }
+        callbacks_.set_active_backend(RuntimeBackend::CPU, "CPU (ARM KleidiAI)");
+        llama_model_params cpu_params = llama_model_default_params();
+        cpu_params.n_gpu_layers = 0;
+        cpu_params.devices = cpu_only_devices_;
+        cpu_params.use_mmap = true;
+        model_ = llama_model_load_from_file(loaded_model_path_.c_str(), cpu_params);
+        if (model_) {
+            if (!loaded_mmproj_path_.empty()) {
+                ScopedEnvGuard cpu_mtmd_guard;
+                mtmd_context_params mparams = mtmd_context_params_default();
+                mparams.use_gpu = false;
+                cpu_mtmd_guard.unset("MTMD_BACKEND_DEVICE");
+                mparams.print_timings = false;
+                mparams.image_max_slice_nums = image_max_slice_nums_;
+                mparams.n_threads = kNumThreads;
+                if (image_max_tokens_ > 0) mparams.image_max_tokens = image_max_tokens_;
+                if (image_min_tokens_ > 0) {
+                    mparams.image_min_tokens = (image_max_tokens_ > 0)
+                        ? std::min(image_min_tokens_, image_max_tokens_)
+                        : image_min_tokens_;
+                }
+                ctx_vision_ = mtmd_init_from_file(loaded_mmproj_path_.c_str(), model_, mparams);
+                cpu_mtmd_guard.restore();
+                if (!ctx_vision_) {
+                    LOGe("%s: CPU fallback failed to reload mmproj", __func__);
+                    callbacks_.set_last_error("CPU fallback failed to reload mmproj");
+                    return 1;
+                }
+            }
+            context = init_context(model_, n_ctx);
+        }
+    }
+    if (!context) {
+        callbacks_.set_last_error("llama_init_from_model returned null");
+        return 1;
+    }
+    context_ = context;
+    n_ctx_ = static_cast<int>(llama_n_ctx(context));
+    batch_ = llama_batch_init(batch_size_, 0, 1);
+    chat_templates_ = common_chat_templates_init(model_, "");
+    const float initial_temp = callbacks_.get_sampling_temperature();
+    sampler_ = new_sampler(initial_temp);
+    sampler_applied_temp_ = initial_temp;
+    return 0;
+}
+
+bool DenseSession::full_reset(std::string & out_error) {
+    if (!model_ || !context_) {
+        out_error = "Model is not loaded; reload before resetting the conversation";
+        return false;
+    }
+    reset_long_term_states();
+    reset_short_term_states();
+    reset_dense_diagnostics();
+
+    common_sampler_free(sampler_);
+    sampler_ = nullptr;
+    chat_templates_.reset();
+    // The tool schema is NOT conversation state: it describes the model's
+    // capabilities and stays valid across a reset.
+    tool_history_.clear();
+    llama_batch_free(batch_);
+    batch_ = {};
+    llama_free(context_);
+    context_ = nullptr;
+
+    auto * context = init_context(model_, n_ctx_);
+    if (!context) {
+        LOGe("fullReset: Failed to reinitialize context!");
+        out_error = "Failed to recreate model context; reload the model";
+        return false;
+    }
+    context_ = context;
+    batch_ = llama_batch_init(batch_size_, 0, 1);
+    chat_templates_ = common_chat_templates_init(model_, "");
+    const float reset_temp = callbacks_.get_sampling_temperature();
+    sampler_ = new_sampler(reset_temp);
+    sampler_applied_temp_ = reset_temp;
+
+    LOGi("fullReset: Full reset complete - context recreated, KV cache fresh, sampler reinitialized");
+    return true;
+}
+
+void DenseSession::cancel_generation() {
+    common_sampler_reset(sampler_);
+    assistant_ss_.str("");
+    assistant_ss_.clear();
+    cached_token_chars_.clear();
+    LOGi("nativeCancelGeneration: Generation cancelled, sampler reset, KV cache preserved at position %d",
+         current_position_);
+}
+
+void DenseSession::unload() {
+    reset_long_term_states();
+    reset_short_term_states();
+    reset_dense_diagnostics();
+
+    if (ctx_vision_) {
+        mtmd_free(ctx_vision_);
+        ctx_vision_ = nullptr;
+    }
+
+    common_sampler_free(sampler_);
+    chat_templates_.reset();
+    tool_schemas_json_.clear();
+    tool_schemas_pending_json_.clear();
+    tool_history_.clear();
+    llama_batch_free(batch_);
+    batch_ = {};
+    llama_free(context_);
+    llama_model_free(model_);
+    context_ = nullptr;
+    model_ = nullptr;
+    sampler_ = nullptr;
+    sampler_applied_temp_ = -1.0f;
+    dense_sampling_override_ = {};
+    pressure_controller().set_kv_paged(false);
+    minicpmv_version_ = 0;
+    is_moe_ = false;
+    loaded_model_path_.clear();
+    loaded_mmproj_path_.clear();
+    android_set_or_unset_env("MTMD_BACKEND_DEVICE", false, nullptr);
+}
+
+bool DenseSession::apply_residual_projection(const std::string & path, float scale) {
+    if (!model_) {
+        return true;
+    }
+    if (scale == 0.0f) {
+        return llama_model_set_residual_proj_scale(model_, 0.0f) == 0;
+    }
+    return llama_model_load_residual_proj(model_, path.c_str(), scale) == 0;
+}
+
+void DenseSession::reset_dense_diagnostics() {
+    dense_diag_.reset();
+}
+
+void DenseSession::reset_performance_stats() {
+    if (context_) {
+        llama_perf_context_reset(context_);
+    }
+    reset_dense_diagnostics();
+}
+
+void DenseSession::read_performance_stats(double out_values[5]) const {
+    if (!context_) {
+        return;
+    }
+    const auto perf = llama_perf_context(context_);
+    out_values[0] = perf.t_p_eval_ms;
+    out_values[1] = perf.n_p_eval;
+    out_values[2] = perf.t_eval_ms;
+    out_values[3] = perf.n_eval;
+    const double pf_tps = (perf.t_p_eval_ms > 0.0 && perf.n_p_eval > 0)
+        ? perf.n_p_eval * 1000.0 / perf.t_p_eval_ms : 0.0;
+    const double dec_tps = (perf.t_eval_ms > 0.0 && perf.n_eval > 0)
+        ? perf.n_eval * 1000.0 / perf.t_eval_ms : 0.0;
+    LOGi("perf [%s]: prefill=%.1f t/s (%d tok / %.1f ms) | decode=%.2f t/s (%d tok / %.1f ms)",
+         runtime_backend_code(callbacks_.get_active_backend()),
+         pf_tps, perf.n_p_eval, perf.t_p_eval_ms,
+         dec_tps, perf.n_eval, perf.t_eval_ms);
+}
+
+std::string DenseSession::read_last_request_diagnostics(bool snap_enabled, uint32_t snap_min_tokens) const {
+    return format_dense_diagnostics_json(
+        context_,
+        dense_diag_,
+        context_truncated_,
+        static_cast<int32_t>(current_position_),
+        static_cast<int32_t>(n_ctx_),
+        snap_enabled,
+        snap_min_tokens);
+}
+
+size_t DenseSession::pressure_trim(int64_t requested_at_ms) {
+    if (!context_) {
+        return 0;
+    }
+    const size_t kv_freed = llama_memory_trim(llama_get_memory(context_));
+    if (requested_at_ms > 0) {
+        pressure_controller().record_handled_ms(requested_at_ms);
+    }
+    if (kv_freed > 0) {
+        LOGi("dense-pressure: trimmed paged KV cache, reclaimed %.2f MiB (%zu bytes)",
+             static_cast<double>(kv_freed) / (1024.0 * 1024.0), kv_freed);
+    }
+    return kv_freed;
+}
+
+void DenseSession::set_tool_schemas(const std::string & schemas_json) {
+    tool_schemas_pending_json_.clear();
+    if (schemas_json != "[]" && !schemas_json.empty()) {
+        tool_schemas_pending_json_ = schemas_json;
+    }
+    LOGi("setToolSchemasNative: %zu chars of tool schemas queued for the next system prompt",
+         tool_schemas_pending_json_.size());
+}
+
+const char * DenseSession::chat_template() const {
+    if (!model_) {
+        return nullptr;
+    }
+    return llama_model_chat_template(model_, /*name=*/nullptr);
+}
+
+void DenseSession::record_image_tool_turn(const std::string & prompt, const std::string & file_name) {
+    if (!chat_templates_) {
+        return;
+    }
+    append_image_tool_turn(tool_history_, prompt, file_name);
+    LOGi("recordImageToolTurnNative: recorded image turn, history now %zu messages", tool_history_.size());
+}
+
+void DenseSession::begin_tool_history(const std::vector<RestoreTurn> & turns) {
+    build_tool_history_from_restore_turns(turns, tool_history_);
+}
+
+} // namespace mobiinfer
