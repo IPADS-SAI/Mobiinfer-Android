@@ -1765,7 +1765,6 @@ class ModelManagerActivity : AppCompatActivity() {
         height.valueFrom = LlamaEngine.MIN_IMAGE_GEN_SIDE.toFloat()
         height.valueTo = LlamaEngine.MAX_IMAGE_GEN_SIDE.toFloat()
         height.stepSize = LlamaEngine.IMAGE_GEN_SIDE_STEP.toFloat()
-        refreshImageParameters()
 
         width.addOnChangeListener { _, value, fromUser ->
             // Keep the callback budget: the value is snapped to the 64 px
@@ -1788,8 +1787,6 @@ class ModelManagerActivity : AppCompatActivity() {
         steps.valueFrom = LlamaEngine.MIN_IMAGE_GEN_STEPS.toFloat()
         steps.valueTo = LlamaEngine.MAX_IMAGE_GEN_STEPS.toFloat()
         steps.stepSize = 1f
-        steps.value = LlamaEngine.getImageGenSteps(this).toFloat()
-        stepsLabel.text = LlamaEngine.getImageGenSteps(this).toString()
         steps.addOnChangeListener { _, value, fromUser ->
             val n = value.roundToInt()
             stepsLabel.text = n.toString()
@@ -1798,13 +1795,10 @@ class ModelManagerActivity : AppCompatActivity() {
 
         val cfg = findViewById<Slider>(R.id.slider_image_cfg)
         val cfgLabel = findViewById<TextView>(R.id.tv_image_cfg_value)
-        cfg.valueFrom = 1.0f
-        cfg.valueTo = 10.0f
+        cfg.valueFrom = ModelPrefsStore.MIN_IMAGE_GEN_CFG
+        cfg.valueTo = ModelPrefsStore.MAX_IMAGE_GEN_CFG
         cfg.stepSize = 0.1f
-        val initialCfg = LlamaEngine.getImageGenCfg(this)
-        cfg.value = initialCfg
-        cfgLabel.text = formatCfg(initialCfg)
-        updateNegativePromptHint(initialCfg)
+        refreshImageParameters()
         cfg.addOnChangeListener { _, value, fromUser ->
             cfgLabel.text = formatCfg(value)
             updateNegativePromptHint(value)
@@ -1954,11 +1948,7 @@ class ModelManagerActivity : AppCompatActivity() {
         )
     }
 
-    private fun snapSide(value: Float): Int {
-        val step = LlamaEngine.IMAGE_GEN_SIDE_STEP
-        val snapped = (value / step).roundToInt() * step
-        return snapped.coerceIn(LlamaEngine.MIN_IMAGE_GEN_SIDE, LlamaEngine.MAX_IMAGE_GEN_SIDE)
-    }
+    private fun snapSide(value: Float): Int = ModelPrefsStore.normalizeImageSide(value.roundToInt())
 
     private fun formatCfg(value: Float): String =
         String.format(java.util.Locale.getDefault(), "%.1f", value)

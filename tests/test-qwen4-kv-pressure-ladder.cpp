@@ -1104,8 +1104,8 @@ static void test_cascade_streaming_to_idle_evict(const std::string & tmp_dir) {
     check(st1.kv_offload_mode == LLAMA_KV_OFFLOAD_MODE_STREAMING && st1.kv_offloaded_bytes == saved_initial,
           "Test 10 initial STREAMING offloaded_bytes accurate");
 
-    // Grow KV past page boundary (40 + 230 = 270 > 256 cells) while STREAMING is active!
-    std::vector<llama_token> p2(230);
+    // Grow KV past the page boundary (40 + 232 = 272 > 256 cells).
+    std::vector<llama_token> p2(232);
     for (size_t i = 0; i < p2.size(); ++i) p2[i] = (llama_token) ((i * 13 + 4) % 126 + 1);
     auto lref_grow = decode_tokens_and_get_last_logits(ctx_ref.get(), model.get(), p2, 40);
     auto lgot_grow = decode_tokens_and_get_last_logits(ctx.get(),     model.get(), p2, 40);
@@ -1120,6 +1120,24 @@ static void test_cascade_streaming_to_idle_evict(const std::string & tmp_dir) {
     check(st_grown.kv_offloaded_bytes > saved_initial,
           "Test 10 P1-2 live kv_offloaded_bytes grew after paged KV expansion");
 
+    // 272 Q8_0 rows of 136 bytes grow each aligned host slab from 36 to 40 KiB.
+    // The fourth slab peaks at 3 * (40 - 36) + 40 = 52 KiB above current RAM.
+    auto * kv = static_cast<llama_memory_hybrid_idx *>(ctx->get_memory())->get_mem_attn();
+    const size_t full = sum_memory_breakdown(static_cast<llama_memory_hybrid_idx *>(ctx_ref->get_memory())->get_mem_attn());
+    const size_t staging = kv->flash_streaming_host_bytes();
+    const size_t current = sum_memory_breakdown(kv);
+    setenv("LLAMA_MOE_TEST_MEMAVAIL_KB", std::to_string(2600 * 1024 + full / 1024 + 51).c_str(), 1);
+    check(llama_moe_pressure_step(ctx.get(), 1000, 2200, 400, 0) == 0 && kv->is_flash_streaming(),
+          "Test 10 restore reserves additional staging growth at the allocation peak");
+    const auto next = argmax_token(lref_grow);
+    lref_grow = decode_tokens_and_get_last_logits(ctx_ref.get(), model.get(), {next}, 272);
+    lgot_grow = decode_tokens_and_get_last_logits(ctx.get(), model.get(), {next}, 272);
+    const size_t grown_host = kv->flash_streaming_host_bytes();
+    check(lgot_grow == lref_grow && grown_host > staging && sum_memory_breakdown(kv) == current,
+          "Test 10 host staging grew with unchanged backend and exact logits");
+    check(llama_context_get_pressure_stats(ctx.get()).kv_offloaded_bytes == full - current - grown_host,
+          "Test 10 same-page staging growth updates live savings");
+
     // Stage 2: Cascade directly from STREAMING -> IDLE_EVICT!
     const size_t idle_freed = llama_context_kv_flash_offload(ctx.get(), /*idle_full_evict=*/true);
     check(idle_freed > 0, "Test 10 cascade STREAMING -> IDLE_EVICT freed remaining staging + GDN RAM");
@@ -1127,13 +1145,13 @@ static void test_cascade_streaming_to_idle_evict(const std::string & tmp_dir) {
     check(sum_memory_breakdown(llama_get_memory(ctx.get())) == 0, "Test 10 live memory breakdown == 0 after cascade");
     const auto st_idle = llama_context_get_pressure_stats(ctx.get());
     check(st_idle.kv_offload_mode == LLAMA_KV_OFFLOAD_MODE_IDLE_EVICT &&
-          st_idle.kv_offloaded_bytes >= st_grown.kv_offloaded_bytes + idle_freed,
-          "Test 10 cascade IDLE_EVICT reports cumulative live offloaded_bytes");
+          st_idle.kv_offloaded_bytes == sum_memory_breakdown(ctx_ref->get_memory()),
+          "Test 10 cascade IDLE_EVICT reports the equivalent resident allocation");
 
     // Stage 3: Transparent auto-restore directly via llama_decode()
     llama_token next_tok = argmax_token(lref_grow);
-    auto [rt, rl] = greedy_continue(ctx_ref.get(), model.get(), next_tok, 270, 6);
-    auto [gt, gl] = greedy_continue(ctx.get(),     model.get(), next_tok, 270, 6);
+    auto [rt, rl] = greedy_continue(ctx_ref.get(), model.get(), next_tok, 273, 6);
+    auto [gt, gl] = greedy_continue(ctx.get(),     model.get(), next_tok, 273, 6);
     compare_logits(rl, gl, dmax, drms);
     std::printf("  [Cascade] Post-cascade auto-restore 6 tokens: max_diff=%.3e\n", dmax);
     check(dmax == 0.0f && gt == rt, "Test 10 cascade auto-restore logits 0.000e+00");
@@ -1149,6 +1167,7 @@ static void test_concurrent_stats_polling_stress(const std::string & tmp_dir) {
     std::printf("\n=== Test 11: Concurrent get_pressure_stats() Polling vs Offload/Restore Stress ===\n");
     reset_pressure_env();
     setenv("LLAMA_KV_OFFLOAD_IDLE_COMPACT", "0", 1);
+    setenv("LLAMA_KV_OFFLOAD_QSA_MIN_TOKENS", "24", 1);
 
     auto gguf_ctx = build_qwen4_gguf(/*n_layer=*/16, /*n_ctx=*/512);
     auto model = init_cpu_model(gguf_ctx.get(), 1111);
@@ -1163,6 +1182,7 @@ static void test_concurrent_stats_polling_stress(const std::string & tmp_dir) {
     auto lref0 = decode_tokens_and_get_last_logits(ctx_ref.get(), model.get(), prompt, 0);
     (void) decode_tokens_and_get_last_logits(ctx.get(), model.get(), prompt, 0);
 
+    const size_t full_kv = sum_memory_breakdown(ctx_ref->get_memory());
     std::atomic<bool> stop_poller{ false };
     std::atomic<uint64_t> poll_count{ 0 };
     std::atomic<uint64_t> bad_reads{ 0 };
@@ -1173,7 +1193,9 @@ static void test_concurrent_stats_polling_stress(const std::string & tmp_dir) {
             if (st.kv_offload_mode < LLAMA_KV_OFFLOAD_MODE_NONE ||
                 st.kv_offload_mode > LLAMA_KV_OFFLOAD_MODE_IDLE_EVICT ||
                 st.pressure_tier < LLAMA_PRESSURE_TIER_NONE ||
-                st.pressure_tier > LLAMA_PRESSURE_TIER_MOE_EXPERT_SHRINK) {
+                st.pressure_tier > LLAMA_PRESSURE_TIER_MOE_EXPERT_SHRINK ||
+                st.kv_offloaded_bytes > full_kv ||
+                (st.kv_offload_mode == LLAMA_KV_OFFLOAD_MODE_NONE && st.kv_offloaded_bytes != 0)) {
                 bad_reads.fetch_add(1, std::memory_order_relaxed);
             }
             poll_count.fetch_add(1, std::memory_order_relaxed);
@@ -1584,8 +1606,14 @@ static void test_b2_qsa_hot_block_cache_e2e_and_pressure_release(const std::stri
             check(attn_kv->flash_streaming_qsa_cache_bytes() > 0, "Test 14 QSA cache re-warmed before IDLE_EVICT");
         }
 
+        const size_t resident = sum_memory_breakdown(ctx_ref->get_memory());
+        const size_t live = sum_memory_breakdown(ctx_lru->get_memory()) + attn_kv->flash_streaming_host_bytes();
+        check(live > resident && llama_context_get_pressure_stats(ctx_lru.get()).kv_offloaded_bytes == 0,
+              "Test 14 warm LRU can exceed the backend savings without unsigned wraparound");
         const size_t idle_freed = llama_context_kv_flash_offload(ctx_lru.get(), /*idle_full_evict=*/true);
-        check(idle_freed > 0, "Test 14 IDLE_EVICT freed streaming + QSA cache RAM");
+        check(idle_freed == live, "Test 14 IDLE_EVICT frees streaming and live QSA bytes exactly once");
+        check(llama_context_get_pressure_stats(ctx_lru.get()).kv_offloaded_bytes == resident,
+              "Test 14 IDLE_EVICT reports full resident size even when streaming had negative savings");
         if (attn_kv) {
             check(attn_kv->flash_streaming_qsa_cache_bytes() == 0 && attn_kv->flash_streaming_stats().qsa_cache_bytes == 0,
                   "Test 14 IDLE_EVICT immediately zeroed QSA hot-block cache");
@@ -1889,6 +1917,7 @@ static void test_qsa_lru_sizing_restore_and_dirty_wb_e2e(const std::string & tmp
         }
         check(kv_pin->flash_streaming_qsa_cache_bytes() == 0,
               "Test 16B B2 bulk prefill (u=48 > 16) bypassed LRU insertion (0 cached bytes)");
+        const size_t cold_saved = llama_context_get_pressure_stats(ctx_pin.get()).kv_offloaded_bytes;
 
         // B=8 verify batch (n_tokens=8 <= 16 -> MUST warm LRU immediately!)
         std::vector<llama_token> b8(8);
@@ -1906,8 +1935,13 @@ static void test_qsa_lru_sizing_restore_and_dirty_wb_e2e(const std::string & tmp
         // Pressure spike -> releases QSA LRU capacity to 0
         setenv("LLAMA_MOE_TEST_MEMAVAIL_KB", "400000", 1); // 390 MiB < low_mb=1000
         setenv("LLAMA_MOE_TEST_NOW_MS", "1000", 1);
-        check(llama_moe_pressure_step(ctx_pin.get(), 1000, 2200, 400, 500) > 0,
-              "Test 16B pressure spike freed QSA LRU cache");
+        const size_t warm = kv_pin->flash_streaming_qsa_cache_bytes();
+        check(cold_saved > 0 && kv_pin->flash_streaming_saved_bytes() == cold_saved - std::min(cold_saved, warm),
+              "Test 16B account for live blocks without charging unused LRU capacity");
+        check(llama_moe_pressure_step(ctx_pin.get(), 1000, 2200, 400, 500) == (int64_t) warm &&
+              llama_context_get_pressure_stats(ctx_pin.get()).last_kv_trimmed_bytes == warm &&
+              kv_pin->flash_streaming_saved_bytes() == cold_saved,
+              "Test 16B pressure returns exactly the released QSA payload");
         check(kv_pin->flash_streaming_qsa_cache_capacity_bytes() == 0 &&
               kv_pin->flash_streaming_qsa_cache_bytes() == 0,
               "Test 16B pressure spike set QSA LRU capacity and live bytes to 0");
@@ -1933,6 +1967,8 @@ static void test_qsa_lru_sizing_restore_and_dirty_wb_e2e(const std::string & tmp
               "Test 16B RAM recovery restored QSA LRU capacity to 4 MiB even with streaming_pinned == true!");
         check(!llama_context_can_restore_qsa_cache(ctx_pin.get(), 4096),
               "Test 16B restoring the capacity stops polling before the first cache fill");
+        check(kv_pin->flash_streaming_saved_bytes() == cold_saved && kv_pin->flash_streaming_qsa_cache_bytes() == 0,
+              "Test 16B restoring capacity does not allocate cached blocks");
 
         // Next decode steps re-warm QSA LRU + leave dirty tail blocks, and remain 0.000e+00 bit-exact!
         auto [rt, rl] = greedy_continue(ctx_ref.get(), model.get(), argmax_token(lref_b8), 96, 5);
@@ -1944,6 +1980,9 @@ static void test_qsa_lru_sizing_restore_and_dirty_wb_e2e(const std::string & tmp
         }
         check(kv_pin->flash_streaming_qsa_cache_bytes() > 0,
               "Test 16B QSA LRU re-populated after Step R2 restore");
+        check(llama_context_get_pressure_stats(ctx_pin.get()).kv_offloaded_bytes ==
+              cold_saved - std::min(cold_saved, kv_pin->flash_streaming_qsa_cache_bytes()),
+              "Test 16B rewarming changes live savings without a page resize");
 
         // Check pwrite_syscalls & fdatasync_calls stats aggregation before & after disable_flash_streaming()!
         const auto sst_before = kv_pin->flash_streaming_stats();
@@ -1991,7 +2030,8 @@ static void test_qsa_lru_sizing_restore_and_dirty_wb_e2e(const std::string & tmp
             // Pressure spike releases QSA cache to 0
             setenv("LLAMA_MOE_TEST_MEMAVAIL_KB", "400000", 1);
             setenv("LLAMA_MOE_TEST_NOW_MS", "1000", 1);
-            (void) llama_moe_pressure_step(ctx_unpin.get(), 1000, 2200, 400, 0);
+            check(llama_moe_pressure_step(ctx_unpin.get(), 1000, 2200, 400, 0) == 0,
+                  "Test 16B releasing a cold cache returns no bytes");
             check(kv_unpin->flash_streaming_qsa_cache_capacity_bytes() == 0,
                   "Test 16B Case 2 pressure released QSA cap to 0");
 
@@ -2005,6 +2045,20 @@ static void test_qsa_lru_sizing_restore_and_dirty_wb_e2e(const std::string & tmp
                   "Test 16B Case 2 remains in STREAMING because full KV restore cannot yet fit");
             check(kv_unpin->flash_streaming_qsa_cache_capacity_bytes() == 1ull * 1024ull * 1024ull,
                   "Test 16B Case 2 restored QSA LRU capacity to 1 MiB even when full KV cannot yet fit!");
+
+            (void) decode_tokens_and_get_last_logits(ctx_unpin.get(), model.get(), b8, 40);
+            const size_t cached = kv_unpin->flash_streaming_qsa_cache_bytes();
+            check(cached > 0 && cached < off_bytes &&
+                  llama_context_get_pressure_stats(ctx_unpin.get()).kv_offloaded_bytes == off_bytes - cached,
+                  "Test 16B warm unpinned cache reduces positive net savings");
+            constexpr size_t restore_kb = (2600 + 8) * 1024;
+            setenv("LLAMA_MOE_TEST_MEMAVAIL_KB", std::to_string(restore_kb - 1).c_str(), 1);
+            check(llama_moe_pressure_step(ctx_unpin.get(), 1000, 2200, 400, 0) == 0 && kv_unpin->is_flash_streaming(),
+                  "Test 16B defer full restore one KiB below the 8 MiB peak");
+            setenv("LLAMA_MOE_TEST_MEMAVAIL_KB", std::to_string(restore_kb).c_str(), 1);
+            check(llama_moe_pressure_step(ctx_unpin.get(), 1000, 2200, 400, 0) == -(int64_t) (off_bytes - cached) &&
+                  !kv_unpin->is_flash_streaming(),
+                  "Test 16B at the peak threshold return net consumption, not peak allocation");
         }
 
         // Case 3: Explicit LLAMA_QWEN4_KV_QSA_CACHE_MB=0 MUST stay 0 across pressure -> recovery!

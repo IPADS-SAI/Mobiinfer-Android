@@ -246,6 +246,9 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         add_executable(test-server-hybrid-multiturn-cache test-server-hybrid-multiturn-cache.cpp)
         target_include_directories(test-server-hybrid-multiturn-cache PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../tools/server)
         target_link_libraries(test-server-hybrid-multiturn-cache PRIVATE server-context llama llama-common Threads::Threads)
+        # Exercise short reads on both static and shared builds, including Android.
+        target_compile_definitions(llama-common PRIVATE LLAMA_TEST_PROMPT_RESTORE)
+        target_compile_definitions(test-server-hybrid-multiturn-cache PRIVATE LLAMA_TEST_PROMPT_RESTORE)
         llama_test(test-server-hybrid-multiturn-cache)
         set_tests_properties(test-server-hybrid-multiturn-cache PROPERTIES TIMEOUT 60)
 

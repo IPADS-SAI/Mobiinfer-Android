@@ -13,9 +13,30 @@ import kotlinx.coroutines.withContext
 enum class WebSearchProviderType(
     val wireName: String,
     val defaultEndpointUrl: String?,
+    val requiresApiKey: Boolean = false,
+    val supportsApiKey: Boolean = true,
 ) {
-    BRAVE("brave", "https://api.search.brave.com/res/v1/web/search"),
-    TAVILY("tavily", "https://api.tavily.com/search"),
+    EXA(
+        "exa",
+        "https://mcp.exa.ai/mcp",
+        requiresApiKey = false,
+        supportsApiKey = false,
+    ),
+    PARALLEL(
+        "parallel",
+        "https://search.parallel.ai/mcp",
+        requiresApiKey = false,
+        supportsApiKey = false,
+    ),
+    TINYFISH(
+        "tinyfish",
+        "https://agent.tinyfish.ai/mcp",
+        requiresApiKey = false,
+        supportsApiKey = false,
+    ),
+    DEEPSEEK("deepseek", "https://api.deepseek.com/v1/tools/search", requiresApiKey = true),
+    BRAVE("brave", "https://api.search.brave.com/res/v1/web/search", requiresApiKey = true),
+    TAVILY("tavily", "https://api.tavily.com/search", requiresApiKey = true),
     SEARXNG("searxng", null),
     CUSTOM_JSON("custom_json", null),
 }
@@ -111,8 +132,9 @@ interface WebSearchProvider {
 }
 
 /**
- * Built-in pure-Kotlin [WebSearchProvider] supporting Brave, Tavily, SearXNG,
- * and Custom JSON search endpoints over [SafeHttpClient].
+ * Built-in pure-Kotlin [WebSearchProvider] supporting keyless free providers
+ * (Exa, Parallel, TinyFish), keyed providers (DeepSeek Web Search, Brave,
+ * Tavily), SearXNG, and Custom JSON search endpoints over [SafeHttpClient].
  */
 class ConfigurableWebSearchProvider(
     val config: WebSearchProviderConfig,
@@ -176,6 +198,47 @@ class ConfigurableWebSearchProvider(
             sb.append(",\"max_results\":")
             sb.append(maxResults)
             sb.append('}')
+            return sb.toString().toByteArray(Charsets.UTF_8)
+        }
+
+        internal fun buildDeepSeekSearchJson(query: String, maxResults: Int): ByteArray {
+            val sb = StringBuilder(query.length + 56)
+            sb.append("{\"query\":")
+            appendJsonString(sb, query)
+            sb.append(",\"count\":")
+            sb.append(maxResults.coerceIn(1, 50))
+            sb.append(",\"need_content\":false}")
+            return sb.toString().toByteArray(Charsets.UTF_8)
+        }
+
+        internal fun buildExaMcpJson(query: String, maxResults: Int): ByteArray {
+            val sb = StringBuilder(query.length + 140)
+            sb.append("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",")
+            sb.append("\"params\":{\"name\":\"web_search_exa\",\"arguments\":{\"query\":")
+            appendJsonString(sb, query)
+            sb.append(",\"numResults\":")
+            sb.append(maxResults.coerceIn(1, 100))
+            sb.append("}}}")
+            return sb.toString().toByteArray(Charsets.UTF_8)
+        }
+
+        internal fun buildParallelMcpJson(query: String, maxResults: Int): ByteArray {
+            val sb = StringBuilder(query.length * 2 + 180)
+            sb.append("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",")
+            sb.append("\"params\":{\"name\":\"web_search\",\"arguments\":{\"objective\":")
+            appendJsonString(sb, query)
+            sb.append(",\"search_queries\":[")
+            appendJsonString(sb, query)
+            sb.append("]}}}")
+            return sb.toString().toByteArray(Charsets.UTF_8)
+        }
+
+        internal fun buildTinyFishMcpJson(query: String): ByteArray {
+            val sb = StringBuilder(query.length + 110)
+            sb.append("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",")
+            sb.append("\"params\":{\"name\":\"search\",\"arguments\":{\"query\":")
+            appendJsonString(sb, query)
+            sb.append("}}}")
             return sb.toString().toByteArray(Charsets.UTF_8)
         }
 
@@ -262,6 +325,54 @@ class ConfigurableWebSearchProvider(
         headers["Accept"] = "application/json"
 
         return when (config.type) {
+            WebSearchProviderType.EXA -> {
+                headers["Accept"] = "application/json, text/event-stream"
+                headers["Content-Type"] = "application/json; charset=utf-8"
+                PreparedSearchRequest(
+                    url = endpoint.substringBefore('#'),
+                    method = "POST",
+                    headers = headers,
+                    body = buildExaMcpJson(query, maxResults),
+                )
+            }
+
+            WebSearchProviderType.PARALLEL -> {
+                headers["Accept"] = "application/json, text/event-stream"
+                headers["Content-Type"] = "application/json; charset=utf-8"
+                PreparedSearchRequest(
+                    url = endpoint.substringBefore('#'),
+                    method = "POST",
+                    headers = headers,
+                    body = buildParallelMcpJson(query, maxResults),
+                )
+            }
+
+            WebSearchProviderType.TINYFISH -> {
+                headers["Accept"] = "application/json, text/event-stream"
+                headers["Content-Type"] = "application/json; charset=utf-8"
+                headers["X-TinyFish-Access-Mode"] = "keyless"
+                PreparedSearchRequest(
+                    url = endpoint.substringBefore('#'),
+                    method = "POST",
+                    headers = headers,
+                    body = buildTinyFishMcpJson(query),
+                )
+            }
+
+            WebSearchProviderType.DEEPSEEK -> {
+                if (apiKey.isEmpty()) {
+                    throw WebSearchConfigurationException("DeepSeek web search requires an API key.")
+                }
+                headers["Authorization"] = "Bearer $apiKey"
+                headers["Content-Type"] = "application/json; charset=utf-8"
+                PreparedSearchRequest(
+                    url = endpoint.substringBefore('#'),
+                    method = "POST",
+                    headers = headers,
+                    body = buildDeepSeekSearchJson(query, maxResults),
+                )
+            }
+
             WebSearchProviderType.BRAVE -> {
                 if (apiKey.isEmpty()) {
                     throw WebSearchConfigurationException("Brave search requires an API key.")
@@ -337,14 +448,19 @@ class ConfigurableWebSearchProvider(
     }
 
     override fun parseResponse(responseBody: String, maxResults: Int): List<WebSearchResultItem>? {
-        val parsed = try {
-            LocalServerChatClient.MinimalJson.parse(responseBody)
-        } catch (_: IllegalArgumentException) {
-            return null
-        }
-
         val rawResults: List<*> = when (config.type) {
+            WebSearchProviderType.EXA -> parseExaResults(responseBody) ?: return null
+            WebSearchProviderType.PARALLEL,
+            WebSearchProviderType.TINYFISH -> parseMcpTextResults(responseBody) ?: return null
+
+            WebSearchProviderType.DEEPSEEK -> {
+                val parsed = parseJsonOrNull(responseBody) ?: return null
+                val root = parsed as? Map<*, *> ?: return null
+                root["results"] as? List<*> ?: return null
+            }
+
             WebSearchProviderType.BRAVE -> {
+                val parsed = parseJsonOrNull(responseBody) ?: return null
                 val root = parsed as? Map<*, *> ?: return null
                 val webObj = root["web"] as? Map<*, *>
                 val webResults = webObj?.get("results") as? List<*>
@@ -359,14 +475,18 @@ class ConfigurableWebSearchProvider(
 
             WebSearchProviderType.TAVILY,
             WebSearchProviderType.SEARXNG -> {
+                val parsed = parseJsonOrNull(responseBody) ?: return null
                 val root = parsed as? Map<*, *> ?: return null
                 root["results"] as? List<*> ?: return null
             }
 
-            WebSearchProviderType.CUSTOM_JSON -> when (parsed) {
-                is Map<*, *> -> parsed["results"] as? List<*> ?: return null
-                is List<*> -> parsed
-                else -> return null
+            WebSearchProviderType.CUSTOM_JSON -> {
+                val parsed = parseJsonOrNull(responseBody) ?: return null
+                when (parsed) {
+                    is Map<*, *> -> parsed["results"] as? List<*> ?: return null
+                    is List<*> -> parsed
+                    else -> return null
+                }
             }
         }
 
@@ -384,6 +504,28 @@ class ConfigurableWebSearchProvider(
             val snippetRaw = when (config.type) {
                 WebSearchProviderType.BRAVE ->
                     (item["description"] as? String)
+                        ?: (item["snippet"] as? String)
+                        ?: (item["content"] as? String)
+
+                WebSearchProviderType.EXA,
+                WebSearchProviderType.TINYFISH ->
+                    (item["snippet"] as? String)
+                        ?: (item["content"] as? String)
+                        ?: (item["description"] as? String)
+
+                WebSearchProviderType.PARALLEL -> {
+                    val excerpts = item["excerpts"] as? List<*>
+                    val joined = excerpts
+                        ?.mapNotNull { it as? String }
+                        ?.joinToString("\n")
+                        ?.takeIf { it.isNotBlank() }
+                    joined
+                        ?: (item["snippet"] as? String)
+                        ?: (item["content"] as? String)
+                }
+
+                WebSearchProviderType.DEEPSEEK ->
+                    (item["summary"] as? String)
                         ?: (item["snippet"] as? String)
                         ?: (item["content"] as? String)
 
@@ -413,6 +555,128 @@ class ConfigurableWebSearchProvider(
             }
         }
         return deduped.values.toList()
+    }
+
+    private fun parseJsonOrNull(raw: String): Any? =
+        try {
+            LocalServerChatClient.MinimalJson.parse(raw)
+        } catch (_: IllegalArgumentException) {
+            null
+        }
+
+    /**
+     * Parses either a plain JSON body or a bounded SSE (`text/event-stream`)
+     * body whose `data:` frames carry JSON-RPC payloads, returning the first
+     * frame that contains a JSON-RPC `result` (falling back to the last valid
+     * frame). Never throws on malformed frames.
+     */
+    private fun parseJsonRpcEnvelope(responseBody: String): Any? {
+        val trimmed = responseBody.trim()
+        if (trimmed.isEmpty()) return null
+        if (trimmed.startsWith("{")) return parseJsonOrNull(trimmed)
+
+        var fallback: Any? = null
+        val data = StringBuilder()
+        for (rawLine in responseBody.lineSequence()) {
+            val line = rawLine.trimEnd('\r')
+            if (line.startsWith("data:")) {
+                val chunk = line.substring(5).trimStart()
+                if (data.isNotEmpty()) data.append('\n')
+                data.append(chunk)
+                continue
+            }
+            if (line.isNotBlank()) continue
+            val payload = data.toString().trim()
+            data.setLength(0)
+            if (payload.isEmpty() || payload == "[DONE]") continue
+            val parsed = parseJsonOrNull(payload) ?: continue
+            if ((parsed as? Map<*, *>)?.containsKey("result") == true) return parsed
+            if (fallback == null) fallback = parsed
+        }
+        val tailPayload = data.toString().trim()
+        if (tailPayload.isNotEmpty() && tailPayload != "[DONE]") {
+            val parsed = parseJsonOrNull(tailPayload)
+            if (parsed != null) {
+                if ((parsed as? Map<*, *>)?.containsKey("result") == true) return parsed
+                if (fallback == null) fallback = parsed
+            }
+        }
+        return fallback
+    }
+
+    private fun mcpTextBlocks(responseBody: String): List<String>? {
+        val root = parseJsonRpcEnvelope(responseBody) as? Map<*, *> ?: return null
+        val result = root["result"] as? Map<*, *> ?: return null
+        if (result["isError"] == true) return null
+        val content = result["content"] as? List<*> ?: return null
+        // One tool call can return a status message followed by several text blocks.
+        return content.mapNotNull { entry ->
+            val block = entry as? Map<*, *> ?: return@mapNotNull null
+            // Some Parallel responses omit the type on a text block.
+            if (block["type"] != null && block["type"] != "text") return@mapNotNull null
+            (block["text"] as? String)?.takeIf { it.isNotBlank() }
+        }.takeIf { it.isNotEmpty() }
+    }
+
+    private fun parseMcpTextResults(responseBody: String): List<*>? {
+        val blocks = mcpTextBlocks(responseBody) ?: return null
+        val batches = blocks.mapNotNull { text ->
+            val payload = parseJsonOrNull(text.trim()) as? Map<*, *>
+            payload?.get("results") as? List<*>
+        }
+        // An explicit empty results array is valid. No parseable batch is an error.
+        return batches.takeIf { it.isNotEmpty() }?.flatten()
+    }
+
+    private fun parseExaResults(responseBody: String): List<*>? {
+        val texts = mcpTextBlocks(responseBody) ?: return null
+        val blocks = texts.asSequence().flatMap { text ->
+            text.replace("\r\n", "\n").replace('\r', '\n').splitToSequence("\n\n---\n\n")
+        }
+        val out = ArrayList<Any?>()
+        for (block in blocks) {
+            if (block.isBlank()) continue
+            var title: String? = null
+            var url: String? = null
+            val snippetSb = StringBuilder()
+            var inSnippet = false
+            for (rawLine in block.lineSequence()) {
+                val line = rawLine.trim()
+                if (line.isEmpty()) continue
+                when {
+                    line.startsWith("Title:", ignoreCase = true) -> {
+                        title = line.substring("Title:".length).trim()
+                            .takeIf { it.isNotEmpty() && !it.equals("N/A", ignoreCase = true) }
+                        inSnippet = false
+                    }
+                    line.startsWith("URL:", ignoreCase = true) -> {
+                        url = line.substring("URL:".length).trim().takeIf { it.isNotEmpty() }
+                        inSnippet = false
+                    }
+                    line.startsWith("Highlights:", ignoreCase = true) ||
+                        line.startsWith("Text:", ignoreCase = true) ||
+                        line.startsWith("Snippet:", ignoreCase = true) -> {
+                        inSnippet = true
+                        val rest = line.substringAfter(':').trim()
+                        if (rest.isNotEmpty()) snippetSb.append(rest).append(' ')
+                    }
+                    line.startsWith("Published:", ignoreCase = true) ||
+                        line.startsWith("Author:", ignoreCase = true) -> {
+                        inSnippet = false
+                    }
+                    inSnippet -> snippetSb.append(line).append(' ')
+                }
+            }
+            if (url.isNullOrEmpty()) continue
+            out.add(
+                mapOf(
+                    "url" to url,
+                    "title" to title,
+                    "snippet" to snippetSb.toString().trim(),
+                )
+            )
+        }
+        return out
     }
 }
 
@@ -473,7 +737,7 @@ class WebSearchTool(
         const val MAX_RESULTS_CAP: Int = 10
         const val DEFAULT_MAX_OUTPUT_CHARS: Int = UntrustedContentEnvelope.DEFAULT_MAX_CHARS
 
-        private val JSON_CONTENT_TYPES: Set<String> = setOf("application/json")
+        private val JSON_CONTENT_TYPES: Set<String> = setOf("application/json", "text/event-stream")
 
         /**
          * Header names that are either non-secret or automatically stripped by

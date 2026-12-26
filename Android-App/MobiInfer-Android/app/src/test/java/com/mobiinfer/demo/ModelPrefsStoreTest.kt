@@ -525,6 +525,61 @@ class ModelPrefsStoreTest {
     }
 
     @Test
+    fun imageDimensionsAlignToTheSliderOnReadAndWrite() {
+        val prefs = FakeSharedPreferences()
+        for ((raw, expected) in listOf(
+            Int.MIN_VALUE to 256, 256 to 256, 287 to 256, 288 to 320, 513 to 512,
+            767 to 768, 1024 to 1024, Int.MAX_VALUE to 1024,
+        )) {
+            prefs.edit().putInt(ModelPrefsStore.KEY_IMAGE_WIDTH, raw)
+                .putInt(ModelPrefsStore.KEY_IMAGE_HEIGHT, raw).apply()
+            assertEquals(expected, ModelPrefsStore.getImageGenWidth(prefs))
+            assertEquals(expected, ModelPrefsStore.getImageGenHeight(prefs))
+            ModelPrefsStore.setImageGenWidth(prefs, raw)
+            ModelPrefsStore.setImageGenHeight(prefs, raw)
+            assertEquals(expected, prefs.getInt(ModelPrefsStore.KEY_IMAGE_WIDTH, -1))
+            assertEquals(expected, prefs.getInt(ModelPrefsStore.KEY_IMAGE_HEIGHT, -1))
+        }
+    }
+
+    @Test
+    fun imageCfgUsesTheSliderGridAndKeepsModelOverridesSeparate() {
+        val prefs = FakeSharedPreferences()
+        val global = ModelInfo.AVAILABLE_MODELS.first { it.defaultCfg == null }
+        val model = global.copy(id = "cfg-test", defaultCfg = 4f)
+        prefs.edit().putFloat(ModelPrefsStore.KEY_IMAGE_CFG, 12f).apply()
+        assertEquals(10f, ModelPrefsStore.getImageGenCfg(prefs, global), 0f)
+        assertEquals(4f, ModelPrefsStore.getImageGenCfg(prefs, model), 0f)
+        ModelPrefsStore.setImageGenCfg(prefs, model, 4.26f)
+        assertEquals(4.3f, ModelPrefsStore.getImageGenCfg(prefs, model), 0f)
+        prefs.edit().putFloat("${ModelPrefsStore.KEY_IMAGE_CFG}.${model.id}", 8.34f).apply()
+        assertEquals(8.3f, ModelPrefsStore.getImageGenCfg(prefs, model), 0f)
+        ModelPrefsStore.setImageGenCfg(prefs, model, 15f)
+        assertEquals(10f, prefs.getFloat("${ModelPrefsStore.KEY_IMAGE_CFG}.${model.id}", -1f), 0f)
+        ModelPrefsStore.setImageGenCfg(prefs, global, -1f)
+        assertEquals(1f, ModelPrefsStore.getImageGenCfg(prefs, global), 0f)
+        ModelPrefsStore.resetImageGenSteps(prefs, model)
+        assertEquals(4f, ModelPrefsStore.getImageGenCfg(prefs, model), 0f)
+    }
+
+    @Test
+    fun nonFiniteImageCfgFallsBackOnReadAndCannotOverwriteAValidSetting() {
+        val prefs = FakeSharedPreferences()
+        val global = ModelInfo.AVAILABLE_MODELS.first { it.defaultCfg == null }
+        val model = global.copy(id = "cfg-test", defaultCfg = 4f)
+        ModelPrefsStore.setImageGenCfg(prefs, model, 2.5f)
+        for (bad in listOf(Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY)) {
+            ModelPrefsStore.setImageGenCfg(prefs, model, bad)
+            assertEquals(2.5f, ModelPrefsStore.getImageGenCfg(prefs, model), 0f)
+            prefs.edit().putFloat(ModelPrefsStore.KEY_IMAGE_CFG, bad)
+                .putFloat("${ModelPrefsStore.KEY_IMAGE_CFG}.${model.id}", bad).apply()
+            assertEquals(1f, ModelPrefsStore.getImageGenCfg(prefs, global), 0f)
+            assertEquals(4f, ModelPrefsStore.getImageGenCfg(prefs, model), 0f)
+            ModelPrefsStore.setImageGenCfg(prefs, model, 2.5f)
+        }
+    }
+
+    @Test
     fun imageGenPrefsClampAndPersistTimingAndModelOverrides() {
         val prefs = FakeSharedPreferences()
         ModelPrefsStore.setImageGenWidth(prefs, 4096)

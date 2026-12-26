@@ -131,7 +131,7 @@
                 android:insetBottom="0dp"
                 android:minHeight="36dp"
                 android:paddingHorizontal="12dp"
-                android:text="@string/agent_tools_search_provider_brave"
+                android:text="@string/agent_tools_search_provider_exa"
                 android:textSize="12.5sp"
                 app:cornerRadius="10dp"
                 app:strokeColor="@color/settings_card_stroke" />
@@ -193,6 +193,7 @@
         </com.google.android.material.textfield.TextInputLayout>
 
         <com.google.android.material.textfield.TextInputLayout
+            android:id="@+id/layout_agent_search_api_key"
             style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"

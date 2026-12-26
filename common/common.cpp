@@ -25,6 +25,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <new>
 #include <regex>
 #include <sstream>
 #include <string>
@@ -2188,23 +2189,24 @@ void common_prompt_checkpoint::update_dft(
     has_dft = true;
 }
 
-void common_prompt_checkpoint::load_tgt(
-        llama_context * ctx,
-        llama_seq_id seq_id,
-        llama_state_seq_flags flags) const {
-    if (ctx == nullptr) {
-        return;
-    }
+#ifdef LLAMA_TEST_PROMPT_RESTORE
+static thread_local auto prompt_reader = &llama_state_seq_set_data_ext;
+void common_test_set_prompt_reader(decltype(&llama_state_seq_set_data_ext) reader) {
+    prompt_reader = reader;
+}
+#else
+static constexpr auto prompt_reader = &llama_state_seq_set_data_ext;
+#endif
 
-    if (data_tgt.empty()) {
-        return;
-    }
-
+static size_t read_checkpoint_target(
+        llama_context * ctx, llama_seq_id seq_id, llama_state_seq_flags flags,
+        const std::vector<uint8_t> & data_tgt,
+        decltype(&llama_state_seq_set_data_ext) reader) {
     const bool trace = q4trace::ckpt_enabled();
     const int64_t t0 = trace ? ggml_time_us() : 0;
-    const size_t n = llama_state_seq_set_data_ext(ctx, data_tgt.data(), data_tgt.size(), seq_id, flags);
+    const size_t n = reader(ctx, data_tgt.data(), data_tgt.size(), seq_id, flags);
     if (n != data_tgt.size()) {
-        GGML_ABORT("checkpoint size mismatch: expected %zu, got %zu\n", data_tgt.size(), n);
+        return n;
     }
     // Optional RS-sync diagnostic: make the restore observable-complete before
     // the caller truncates the sequence.  The state API already synchronizes on
@@ -2215,6 +2217,39 @@ void common_prompt_checkpoint::load_tgt(
     }
     if (trace) {
         q4trace::ckpt_load(data_tgt.size(), ggml_time_us() - t0, (int) llama_n_rs_seq(ctx));
+    }
+    return n;
+}
+
+bool common_prompt_checkpoint::try_load_prompt(
+        llama_context * tgt, llama_context * dft, llama_seq_id seq_id) const {
+    if (!tgt || data_tgt.empty() || (dft && has_dft && data_dft.empty())) {
+        return false;
+    }
+
+    constexpr auto flags = LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY;
+    try {
+        if (read_checkpoint_target(tgt, seq_id, flags, data_tgt, prompt_reader) != data_tgt.size()) {
+            return false;
+        }
+        return !dft || !has_dft ||
+            prompt_reader(dft, data_dft.data(), data_dft.size(), seq_id, flags) == data_dft.size();
+    } catch (const std::bad_alloc &) {
+        // Constructing the state reader can fail before it can return a short count.
+        return false;
+    }
+}
+
+void common_prompt_checkpoint::load_tgt(
+        llama_context * ctx,
+        llama_seq_id seq_id,
+        llama_state_seq_flags flags) const {
+    if (ctx == nullptr || data_tgt.empty()) {
+        return;
+    }
+    const size_t n = read_checkpoint_target(ctx, seq_id, flags, data_tgt, llama_state_seq_set_data_ext);
+    if (n != data_tgt.size()) {
+        GGML_ABORT("checkpoint size mismatch: expected %zu, got %zu\n", data_tgt.size(), n);
     }
 }
 

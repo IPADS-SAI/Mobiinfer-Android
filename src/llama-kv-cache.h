@@ -194,8 +194,15 @@ public:
     size_t estimate_flash_streaming_savings() const;
     size_t enable_flash_streaming(const std::string & backing_path);
     bool   disable_flash_streaming();
-    size_t flash_streaming_saved_bytes() const { return stream_saved_bytes.load(std::memory_order_acquire); }
-    size_t flash_streaming_host_bytes() const;
+    struct stream_usage {
+        size_t backend_saved = 0; // full FA allocation minus the single backend staging layer
+        size_t host          = 0; // live staging and QSA payload, excluding unused LRU capacity
+        size_t saved() const { return backend_saved > host ? backend_saved - host : 0; }
+    };
+    stream_usage flash_streaming_usage() const;
+    size_t flash_streaming_saved_bytes() const { return flash_streaming_usage().saved(); }
+    size_t flash_streaming_host_bytes() const { return flash_streaming_usage().host; }
+    size_t flash_streaming_restore_peak_bytes() const; // owner thread only
     size_t flash_streaming_qsa_cache_bytes() const;
     size_t flash_streaming_qsa_cache_capacity_bytes() const;
     size_t flash_streaming_qsa_cache_default_bytes() const;
@@ -203,7 +210,7 @@ public:
     uint32_t flash_streaming_staging_cap_tokens() const;
     size_t release_flash_qsa_cache();
     size_t restore_flash_qsa_cache();
-    llama_qwen4_kv_streamer::stats flash_streaming_stats() const;
+    llama_qwen4_kv_streamer::stats flash_streaming_stats(stream_usage * usage = nullptr) const;
 
     bool has_layer_id(int32_t il) const { return map_layer_ids.find(il) != map_layer_ids.end(); }
     bool stream_is_b2_layer(int32_t il) const;
@@ -471,7 +478,7 @@ private:
     size_t                                   qsa_cache_default_bytes     = 0;
     bool                                     qsa_cache_env_disabled      = false;
     bool                                     qsa_cache_pressure_released = false;
-    std::atomic<size_t>                      stream_saved_bytes{ 0 };
+    size_t                                   stream_backend_saved = 0; // guarded by flash_streamer_mu
     llama_qwen4_kv_streamer::stats           accum_stream_stats{};
 
     // Saved original non-paged layer tensor pointers for clean disable_flash_streaming()

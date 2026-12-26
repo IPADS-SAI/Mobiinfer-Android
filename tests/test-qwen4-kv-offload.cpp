@@ -1793,9 +1793,18 @@ static void test_1m_sparse_streaming_and_zero_leak() {
               "1M QSA gather of 320 tokens keeps host staging cap at 512");
 
         // Grow staging explicitly, then verify reset_backing_storage() shrinks staging AND punches blocks to 0
+        const size_t initial_bytes = 4u * 512 * k_row;
+        const size_t grown_bytes = 4u * 4096 * k_row;
+        check(streamer.staging_ram_bytes() == initial_bytes && streamer.staging_growth_peak_bytes(512) == 0,
+              "initial staging slots need no extra headroom for a 512-token read");
+        check(streamer.staging_growth_peak_bytes(4096) == grown_bytes - initial_bytes + 512 * k_row,
+              "peak staging growth includes one overlapping old allocation");
         streamer.ensure_staging_capacity(4096);
         check(streamer.staging_capacity_tokens() == 4096, "staging cap grew to 4096 on demand");
+        check(streamer.staging_ram_bytes() == grown_bytes && streamer.staging_growth_peak_bytes(4096) == 0,
+              "grown slots are fully charged and need no further growth");
         streamer.reset_backing_storage();
+        check(streamer.staging_ram_bytes() == initial_bytes, "reset releases the extra staging allocations");
         check(streamer.staging_capacity_tokens() == 512,
               "reset_backing_storage() shrinks host staging back to initial 512 tokens");
 

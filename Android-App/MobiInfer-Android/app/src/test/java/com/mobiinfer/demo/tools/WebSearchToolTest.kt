@@ -70,6 +70,23 @@ class WebSearchToolTest {
         turnNonce = turnNonce,
     )
 
+    private fun jsonStringLiteral(value: String): String {
+        val sb = StringBuilder(value.length + 2)
+        sb.append('"')
+        for (ch in value) {
+            when (ch) {
+                '"' -> sb.append("\\\"")
+                '\\' -> sb.append("\\\\")
+                '\n' -> sb.append("\\n")
+                '\r' -> sb.append("\\r")
+                '\t' -> sb.append("\\t")
+                else -> sb.append(ch)
+            }
+        }
+        sb.append('"')
+        return sb.toString()
+    }
+
     @Test
     fun braveProviderParsesResultsSendsSubscriptionTokenSetsTaintAndDeduplicatesCitations() = runBlocking {
         val captured = AtomicReference<CapturedRequest?>()
@@ -356,6 +373,326 @@ class WebSearchToolTest {
                 String(capturedRequests[1].bodyBytes, Charsets.UTF_8),
             )
         }
+    }
+
+    private fun mcpResponse(vararg texts: String, isError: Boolean = false): String {
+        val blocks = texts.joinToString(",") { """{"type":"text","text":${jsonStringLiteral(it)}}""" }
+        return """{"jsonrpc":"2.0","id":1,"result":{"isError":$isError,"content":[$blocks]}}"""
+    }
+
+    @Test
+    fun exaKeepsAllTextBlocksAndLimitsResultsAfterDeduplication() {
+        val provider = ConfigurableWebSearchProvider(WebSearchProviderConfig(WebSearchProviderType.EXA))
+        val one = "Title: First\nURL: https://example.org/one\nText: First excerpt"
+        val two = "Title: Second\nURL: https://example.org/two\nText: Second excerpt"
+        val sse = "event: message\ndata: ${mcpResponse(one, one, two)}\n\n"
+        assertEquals(listOf("First", "Second"), provider.parseResponse(sse, 2)?.map { it.title })
+        assertEquals(listOf("First"), provider.parseResponse(sse, 1)?.map { it.title })
+    }
+
+    @Test
+    fun mcpJsonResultsCanFollowAStatusMessage() {
+        for (type in listOf(WebSearchProviderType.PARALLEL, WebSearchProviderType.TINYFISH)) {
+            val provider = ConfigurableWebSearchProvider(WebSearchProviderConfig(type))
+            val one = """{"results":[{"title":"One","url":"https://example.org/1"}]}"""
+            val two = """{"results":[{"title":"Two","url":"https://example.org/2"}]}"""
+            val response = mcpResponse("Search completed", one, two)
+            assertEquals(type.name, listOf("One", "Two"), provider.parseResponse(response, 3)?.map { it.title })
+            assertEquals(emptyList<WebSearchResultItem>(), provider.parseResponse(mcpResponse("""{"results":[]}"""), 3))
+            assertNull(provider.parseResponse(mcpResponse("No structured response"), 3))
+        }
+    }
+
+    @Test
+    fun anMcpToolErrorIsNotAListOfCitations() {
+        val response = mcpResponse("Title: Search unavailable\nURL: https://example.org/help", isError = true)
+        val provider = ConfigurableWebSearchProvider(WebSearchProviderConfig(WebSearchProviderType.EXA))
+        assertNull(provider.parseResponse(response, 5))
+    }
+
+    @Test
+    fun explicitProviderUsesItsOwnDefaultWhenEndpointOmitted() {
+        for (type in WebSearchProviderType.entries) {
+            val config = AgentToolsConfig(webSearchProvider = type)
+            assertEquals(type.name, type.defaultEndpointUrl.orEmpty(), config.effectiveWebSearchEndpoint())
+        }
+    }
+
+    @Test
+    fun exaKeylessProviderParsesSseMcpResponseWithoutApiKeyHeaders() = runBlocking {
+        val captured = AtomicReference<CapturedRequest?>()
+        val exaText = "Title: Kotlin Coroutines Guide\n" +
+            "URL: https://kotlinlang.org/docs/coroutines-overview.html\n" +
+            "Published: N/A\n" +
+            "Author: N/A\n" +
+            "Highlights:\n" +
+            "Structured concurrency for Kotlin.\n" +
+            "\n---\n\n" +
+            "Title: Android Coroutines\n" +
+            "URL: https://developer.android.com/kotlin/coroutines\n" +
+            "Published: N/A\n" +
+            "Author: N/A\n" +
+            "Text:\n" +
+            "Coroutines on Android.\n"
+        val exaEnvelope = """{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":${jsonStringLiteral(exaText)}}]}}"""
+        val sseBody = "event: message\ndata: $exaEnvelope\n\n"
+
+        LoopbackHttpServer { req ->
+            captured.set(req)
+            RawHttpResponse(
+                status = 200,
+                headers = mapOf("Content-Type" to "text/event-stream"),
+                body = sseBody.toByteArray(Charsets.UTF_8),
+            )
+        }.use { server ->
+            val tool = WebSearchTool(
+                providerConfig = WebSearchProviderConfig(
+                    type = WebSearchProviderType.EXA,
+                    endpointUrl = "http://127.0.0.1:${server.port}/mcp",
+                ),
+                httpClient = loopbackHttpClient(),
+            )
+
+            val result = tool.execute(
+                request = ToolCallRequest(
+                    callId = "ws_exa",
+                    toolName = WebSearchTool.TOOL_NAME,
+                    argumentsJson = """{"query":"kotlin coroutines","max_results":2}""",
+                    risk = McpToolClassifier.ToolRisk.READ_ONLY,
+                ),
+                context = defaultContext(turnNonce = "eeee1111ffff2222aaaa3333bbbb4444"),
+            )
+
+            assertFalse("Expected success, got: ${result.content}", result.isError)
+            assertTrue(result.taintsTurn)
+            assertTrue(result.content.contains("""source="web_search:exa""""))
+            assertTrue(result.content.contains("Kotlin Coroutines Guide"))
+            assertTrue(result.content.contains("Structured concurrency for Kotlin."))
+            assertTrue(result.content.contains("Coroutines on Android."))
+            assertEquals(2, result.citations.size)
+            assertEquals("kotlinlang.org", result.citations[0].host)
+            assertEquals("developer.android.com", result.citations[1].host)
+
+            val req = captured.get()!!
+            assertEquals("POST", req.method)
+            assertEquals("/mcp", req.path)
+            assertEquals("application/json, text/event-stream", req.headers["accept"])
+            assertEquals("application/json; charset=utf-8", req.headers["content-type"])
+            assertNull("Keyless Exa request must not carry Authorization", req.headers["authorization"])
+            assertNull("Keyless Exa request must not carry API key headers", req.headers["x-api-key"])
+
+            val body = LocalServerChatClient.MinimalJson.parse(String(req.bodyBytes, Charsets.UTF_8)) as Map<*, *>
+            assertEquals("2.0", body["jsonrpc"])
+            assertEquals("tools/call", body["method"])
+            val params = body["params"] as Map<*, *>
+            assertEquals("web_search_exa", params["name"])
+            val args = params["arguments"] as Map<*, *>
+            assertEquals("kotlin coroutines", args["query"])
+            assertEquals(2L, args["numResults"])
+        }
+    }
+
+    @Test
+    fun parallelKeylessProviderParsesMcpTextResultsWithoutApiKey() = runBlocking {
+        val captured = AtomicReference<CapturedRequest?>()
+        val parallelInner = """{"search_id":"search_test","results":[{"url":"https://one.example/a","title":"Parallel One","publish_date":null,"excerpts":["First excerpt","Second excerpt"]},{"url":"https://two.example/b","title":"Parallel Two","publish_date":null,"excerpts":["Other excerpt"]}]}"""
+        val envelope = """{"jsonrpc":"2.0","id":1,"result":{"content":[{"text":${jsonStringLiteral(parallelInner)}}]}}"""
+
+        LoopbackHttpServer { req ->
+            captured.set(req)
+            RawHttpResponse(
+                status = 200,
+                headers = mapOf("Content-Type" to "application/json"),
+                body = envelope.toByteArray(Charsets.UTF_8),
+            )
+        }.use { server ->
+            val tool = WebSearchTool(
+                providerConfig = WebSearchProviderConfig(
+                    type = WebSearchProviderType.PARALLEL,
+                    endpointUrl = "http://127.0.0.1:${server.port}/mcp",
+                ),
+                httpClient = loopbackHttpClient(),
+            )
+
+            val result = tool.execute(
+                request = ToolCallRequest(
+                    callId = "ws_parallel",
+                    toolName = WebSearchTool.TOOL_NAME,
+                    argumentsJson = """{"query":"parallel search","max_results":5}""",
+                    risk = McpToolClassifier.ToolRisk.READ_ONLY,
+                ),
+                context = defaultContext(),
+            )
+
+            assertFalse("Expected success, got: ${result.content}", result.isError)
+            assertTrue(result.taintsTurn)
+            assertTrue(result.content.contains("""source="web_search:parallel""""))
+            assertTrue(result.content.contains("Parallel One"))
+            assertTrue(result.content.contains("First excerpt Second excerpt"))
+            assertEquals(2, result.citations.size)
+
+            val req = captured.get()!!
+            assertEquals("POST", req.method)
+            assertEquals("/mcp", req.path)
+            assertNull(req.headers["authorization"])
+            assertNull(req.headers["x-api-key"])
+            val body = LocalServerChatClient.MinimalJson.parse(String(req.bodyBytes, Charsets.UTF_8)) as Map<*, *>
+            assertEquals("tools/call", body["method"])
+            val params = body["params"] as Map<*, *>
+            assertEquals("web_search", params["name"])
+            val args = params["arguments"] as Map<*, *>
+            assertEquals("parallel search", args["objective"])
+            assertEquals(listOf("parallel search"), args["search_queries"])
+        }
+    }
+
+    @Test
+    fun tinyfishKeylessProviderSendsAccessModeHeaderAndParsesResults() = runBlocking {
+        val captured = AtomicReference<CapturedRequest?>()
+        val tinyInner = """{"query":"phone search","results":[{"position":1,"site_name":"Example","title":"TinyFish Result","url":"https://tiny.example/page","snippet":"Keyless snippet."}]}"""
+        val envelope = """{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":${jsonStringLiteral(tinyInner)}}]}}"""
+
+        LoopbackHttpServer { req ->
+            captured.set(req)
+            RawHttpResponse(
+                status = 200,
+                headers = mapOf("Content-Type" to "application/json"),
+                body = envelope.toByteArray(Charsets.UTF_8),
+            )
+        }.use { server ->
+            val tool = WebSearchTool(
+                providerConfig = WebSearchProviderConfig(
+                    type = WebSearchProviderType.TINYFISH,
+                    endpointUrl = "http://127.0.0.1:${server.port}/mcp",
+                ),
+                httpClient = loopbackHttpClient(),
+            )
+
+            val result = tool.execute(
+                request = ToolCallRequest(
+                    callId = "ws_tinyfish",
+                    toolName = WebSearchTool.TOOL_NAME,
+                    argumentsJson = """{"query":"phone search","max_results":1}""",
+                    risk = McpToolClassifier.ToolRisk.READ_ONLY,
+                ),
+                context = defaultContext(),
+            )
+
+            assertFalse("Expected success, got: ${result.content}", result.isError)
+            assertTrue(result.taintsTurn)
+            assertTrue(result.content.contains("""source="web_search:tinyfish""""))
+            assertTrue(result.content.contains("Keyless snippet."))
+            assertEquals(1, result.citations.size)
+            assertEquals("https://tiny.example/page", result.citations[0].url)
+
+            val req = captured.get()!!
+            assertEquals("POST", req.method)
+            assertEquals("keyless", req.headers["x-tinyfish-access-mode"])
+            assertNull(req.headers["authorization"])
+            val body = LocalServerChatClient.MinimalJson.parse(String(req.bodyBytes, Charsets.UTF_8)) as Map<*, *>
+            val params = body["params"] as Map<*, *>
+            assertEquals("search", params["name"])
+            val args = params["arguments"] as Map<*, *>
+            assertEquals("phone search", args["query"])
+        }
+    }
+
+    @Test
+    fun deepseekProviderSendsBearerAndParsesSummaryAndSnippet() = runBlocking {
+        val captured = AtomicReference<CapturedRequest?>()
+        val deepseekJson = """
+            {
+              "type": "text",
+              "results": [
+                {
+                  "rerank_score": 2.4,
+                  "title": "DeepSeek Search Result",
+                  "url": "https://deepseek.example/doc",
+                  "snippet": "Short display snippet.",
+                  "summary": "Long summary written for the model.",
+                  "content": "",
+                  "site_name": "Example",
+                  "site_icon": null,
+                  "date": null,
+                  "authority": 3
+                }
+              ]
+            }
+        """.trimIndent()
+
+        LoopbackHttpServer { req ->
+            captured.set(req)
+            RawHttpResponse(
+                status = 200,
+                headers = mapOf("Content-Type" to "application/json"),
+                body = deepseekJson.toByteArray(Charsets.UTF_8),
+            )
+        }.use { server ->
+            val deepSeekKeyFixture = "example-deepseek-fixture-004"
+            val tool = WebSearchTool(
+                providerConfig = WebSearchProviderConfig(
+                    type = WebSearchProviderType.DEEPSEEK,
+                    endpointUrl = "http://127.0.0.1:${server.port}/v1/tools/search",
+                    apiKey = deepSeekKeyFixture,
+                ),
+                httpClient = loopbackHttpClient(),
+            )
+
+            val result = tool.execute(
+                request = ToolCallRequest(
+                    callId = "ws_deepseek",
+                    toolName = WebSearchTool.TOOL_NAME,
+                    argumentsJson = """{"query":"deepseek api","max_results":3}""",
+                    risk = McpToolClassifier.ToolRisk.READ_ONLY,
+                ),
+                context = defaultContext(),
+            )
+
+            assertFalse("Expected success, got: ${result.content}", result.isError)
+            assertTrue(result.taintsTurn)
+            assertTrue(result.content.contains("""source="web_search:deepseek""""))
+            assertTrue(result.content.contains("Long summary written for the model."))
+            assertFalse(result.content.contains(deepSeekKeyFixture))
+            assertEquals(1, result.citations.size)
+            assertEquals("deepseek.example", result.citations[0].host)
+
+            val req = captured.get()!!
+            assertEquals("POST", req.method)
+            assertEquals("/v1/tools/search", req.path)
+            assertEquals("Bearer $deepSeekKeyFixture", req.headers["authorization"])
+            val bodyText = String(req.bodyBytes, Charsets.UTF_8)
+            assertFalse("API key must never be placed in POST body", bodyText.contains(deepSeekKeyFixture))
+            val body = LocalServerChatClient.MinimalJson.parse(bodyText) as Map<*, *>
+            assertEquals(setOf("query", "count", "need_content"), body.keys)
+            assertEquals("deepseek api", body["query"])
+            assertEquals(3L, body["count"])
+            assertEquals(false, body["need_content"])
+        }
+    }
+
+    @Test
+    fun deepseekProviderRequiresApiKeyBeforeAnyRequest() = runBlocking {
+        val tool = WebSearchTool(
+            providerConfig = WebSearchProviderConfig(
+                type = WebSearchProviderType.DEEPSEEK,
+                endpointUrl = "https://api.deepseek.com/v1/tools/search",
+                apiKey = null,
+            ),
+            httpClient = loopbackHttpClient(),
+        )
+        val result = tool.execute(
+            request = ToolCallRequest(
+                callId = "ws_deepseek_missing_key",
+                toolName = WebSearchTool.TOOL_NAME,
+                argumentsJson = """{"query":"deepseek api"}""",
+                risk = McpToolClassifier.ToolRisk.READ_ONLY,
+            ),
+            context = defaultContext(),
+        )
+        assertTrue(result.isError)
+        assertFalse(result.taintsTurn)
+        assertTrue(result.content.contains("DeepSeek web search requires an API key."))
+        assertTrue(result.citations.isEmpty())
     }
 
     @Test
