@@ -375,6 +375,49 @@ class WebSearchToolTest {
         }
     }
 
+    private fun mcpResponse(vararg texts: String, isError: Boolean = false): String {
+        val blocks = texts.joinToString(",") { """{"type":"text","text":${jsonStringLiteral(it)}}""" }
+        return """{"jsonrpc":"2.0","id":1,"result":{"isError":$isError,"content":[$blocks]}}"""
+    }
+
+    @Test
+    fun exaKeepsAllTextBlocksAndLimitsResultsAfterDeduplication() {
+        val provider = ConfigurableWebSearchProvider(WebSearchProviderConfig(WebSearchProviderType.EXA))
+        val one = "Title: First\nURL: https://example.org/one\nText: First excerpt"
+        val two = "Title: Second\nURL: https://example.org/two\nText: Second excerpt"
+        val sse = "event: message\ndata: ${mcpResponse(one, one, two)}\n\n"
+        assertEquals(listOf("First", "Second"), provider.parseResponse(sse, 2)?.map { it.title })
+        assertEquals(listOf("First"), provider.parseResponse(sse, 1)?.map { it.title })
+    }
+
+    @Test
+    fun mcpJsonResultsCanFollowAStatusMessage() {
+        for (type in listOf(WebSearchProviderType.PARALLEL, WebSearchProviderType.TINYFISH)) {
+            val provider = ConfigurableWebSearchProvider(WebSearchProviderConfig(type))
+            val one = """{"results":[{"title":"One","url":"https://example.org/1"}]}"""
+            val two = """{"results":[{"title":"Two","url":"https://example.org/2"}]}"""
+            val response = mcpResponse("Search completed", one, two)
+            assertEquals(type.name, listOf("One", "Two"), provider.parseResponse(response, 3)?.map { it.title })
+            assertEquals(emptyList<WebSearchResultItem>(), provider.parseResponse(mcpResponse("""{"results":[]}"""), 3))
+            assertNull(provider.parseResponse(mcpResponse("No structured response"), 3))
+        }
+    }
+
+    @Test
+    fun anMcpToolErrorIsNotAListOfCitations() {
+        val response = mcpResponse("Title: Search unavailable\nURL: https://example.org/help", isError = true)
+        val provider = ConfigurableWebSearchProvider(WebSearchProviderConfig(WebSearchProviderType.EXA))
+        assertNull(provider.parseResponse(response, 5))
+    }
+
+    @Test
+    fun explicitProviderUsesItsOwnDefaultWhenEndpointOmitted() {
+        for (type in WebSearchProviderType.entries) {
+            val config = AgentToolsConfig(webSearchProvider = type)
+            assertEquals(type.name, type.defaultEndpointUrl.orEmpty(), config.effectiveWebSearchEndpoint())
+        }
+    }
+
     @Test
     fun exaKeylessProviderParsesSseMcpResponseWithoutApiKeyHeaders() = runBlocking {
         val captured = AtomicReference<CapturedRequest?>()

@@ -604,31 +604,35 @@ class ConfigurableWebSearchProvider(
         return fallback
     }
 
-    private fun extractMcpTextContent(envelope: Any?): String? {
-        val root = envelope as? Map<*, *> ?: return null
+    private fun mcpTextBlocks(responseBody: String): List<String>? {
+        val root = parseJsonRpcEnvelope(responseBody) as? Map<*, *> ?: return null
         val result = root["result"] as? Map<*, *> ?: return null
+        if (result["isError"] == true) return null
         val content = result["content"] as? List<*> ?: return null
-        for (entry in content) {
-            val entryMap = entry as? Map<*, *> ?: continue
-            val text = entryMap["text"] as? String
-            if (!text.isNullOrBlank()) return text
-        }
-        return null
+        // One tool call can return a status message followed by several text blocks.
+        return content.mapNotNull { entry ->
+            val block = entry as? Map<*, *> ?: return@mapNotNull null
+            // Some Parallel responses omit the type on a text block.
+            if (block["type"] != null && block["type"] != "text") return@mapNotNull null
+            (block["text"] as? String)?.takeIf { it.isNotBlank() }
+        }.takeIf { it.isNotEmpty() }
     }
 
     private fun parseMcpTextResults(responseBody: String): List<*>? {
-        val envelope = parseJsonRpcEnvelope(responseBody) ?: return null
-        val text = extractMcpTextContent(envelope) ?: return null
-        val parsedText = parseJsonOrNull(text.trim()) ?: return null
-        val root = parsedText as? Map<*, *> ?: return null
-        return root["results"] as? List<*>
+        val blocks = mcpTextBlocks(responseBody) ?: return null
+        val batches = blocks.mapNotNull { text ->
+            val payload = parseJsonOrNull(text.trim()) as? Map<*, *>
+            payload?.get("results") as? List<*>
+        }
+        // An explicit empty results array is valid. No parseable batch is an error.
+        return batches.takeIf { it.isNotEmpty() }?.flatten()
     }
 
     private fun parseExaResults(responseBody: String): List<*>? {
-        val envelope = parseJsonRpcEnvelope(responseBody) ?: return null
-        val text = extractMcpTextContent(envelope) ?: return null
-        val normalized = text.replace("\r\n", "\n").replace('\r', '\n')
-        val blocks = normalized.split("\n\n---\n\n")
+        val texts = mcpTextBlocks(responseBody) ?: return null
+        val blocks = texts.asSequence().flatMap { text ->
+            text.replace("\r\n", "\n").replace('\r', '\n').splitToSequence("\n\n---\n\n")
+        }
         val out = ArrayList<Any?>()
         for (block in blocks) {
             if (block.isBlank()) continue

@@ -74,7 +74,7 @@ data class AgentToolsConfig(
     val webFetchEnabled: Boolean = false,
     val webSearchEnabled: Boolean = false,
     val webSearchProvider: WebSearchProviderType = WebSearchProviderType.EXA,
-    val webSearchEndpoint: String = WebSearchProviderType.EXA.defaultEndpointUrl.orEmpty(),
+    val webSearchEndpoint: String = webSearchProvider.defaultEndpointUrl.orEmpty(),
     val webSearchApiKey: String = "",
     val webSearchCustomMethod: CustomJsonHttpMethod = CustomJsonHttpMethod.GET,
     val mcpServers: List<StoredMcpServer> = emptyList(),
