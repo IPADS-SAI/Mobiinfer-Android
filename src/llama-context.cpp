@@ -7655,6 +7655,15 @@ bool llama_context::kv_flash_restore(bool already_synced) {
     return true;
 }
 
+bool llama_context::can_restore_qsa_cache(int64_t headroom_kb) const {
+    if (headroom_kb <= 0) {
+        return false;
+    }
+    const auto * kv = get_attn_kv_cache();
+    const size_t bytes = kv ? kv->flash_streaming_qsa_cache_restore_bytes() : 0;
+    return bytes > 0 && (uint64_t) headroom_kb >= (bytes - 1) / 1024 + 1;
+}
+
 llama_pressure_stats llama_context::get_pressure_stats() const {
     llama_pressure_stats st{};
     llama_kv_offload_mode mode_snap = LLAMA_KV_OFFLOAD_MODE_NONE;
@@ -7997,16 +8006,8 @@ int64_t llama_context::moe_pressure_step(int32_t low_mb, int32_t high_mb, int32_
         // Restore pressure-released QSA hot-block LRU capacity whenever streaming is active and
         // headroom covers the default QSA cache budget (including when streaming_pinned == true
         // and even when full resident KV restore cannot yet fit).
-        if (mode_cur == LLAMA_KV_OFFLOAD_MODE_STREAMING) {
-            if (llama_kv_cache * attn_kv = get_attn_kv_cache(); attn_kv && attn_kv->is_flash_streaming()) {
-                const size_t qsa_default_bytes = attn_kv->flash_streaming_qsa_cache_restore_bytes();
-                if (qsa_default_bytes > 0) {
-                    const int64_t qsa_default_kb = (int64_t) ((qsa_default_bytes + 1023) / 1024);
-                    if (avail_kb >= reserve_kb + qsa_default_kb) {
-                        attn_kv->restore_flash_qsa_cache();
-                    }
-                }
-            }
+        if (mode_cur == LLAMA_KV_OFFLOAD_MODE_STREAMING && can_restore_qsa_cache(avail_kb - reserve_kb)) {
+            get_attn_kv_cache()->restore_flash_qsa_cache();
         }
         if (mode_cur != LLAMA_KV_OFFLOAD_MODE_NONE && !streaming_pinned) {
             const size_t restore_bytes = live_offloaded;
@@ -8206,6 +8207,10 @@ void llama_context_set_pressure_idle(llama_context * ctx, bool idle) {
 
 llama_pressure_stats llama_context_get_pressure_stats(const llama_context * ctx) {
     return ctx ? ctx->get_pressure_stats() : llama_pressure_stats{};
+}
+
+bool llama_context_can_restore_qsa_cache(const llama_context * ctx, int64_t headroom_kb) {
+    return ctx && ctx->can_restore_qsa_cache(headroom_kb);
 }
 
 size_t llama_context_kv_flash_offload(llama_context * ctx, bool idle_full_evict) {

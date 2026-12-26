@@ -1871,6 +1871,8 @@ static void test_qsa_lru_sizing_restore_and_dirty_wb_e2e(const std::string & tmp
         check(kv_pin && kv_pin->is_flash_streaming(), "Test 16B streaming_pinned active upfront");
         const size_t cap_orig = kv_pin ? kv_pin->flash_streaming_qsa_cache_capacity_bytes() : 0;
         check(cap_orig == 4ull * 1024ull * 1024ull, "Test 16B initial QSA cache capacity == 4 MiB");
+        check(!llama_context_can_restore_qsa_cache(ctx_pin.get(), 4096),
+              "Test 16B a cold cache with capacity needs no restore poll");
 
         // Bulk prefill chunk 1 (40 toks) + chunk 2 (48 toks > 16 -> B2 bulk prefill MUST skip LRU insert!)
         std::vector<llama_token> p1(40), p2(48);
@@ -1909,6 +1911,10 @@ static void test_qsa_lru_sizing_restore_and_dirty_wb_e2e(const std::string & tmp
         check(kv_pin->flash_streaming_qsa_cache_capacity_bytes() == 0 &&
               kv_pin->flash_streaming_qsa_cache_bytes() == 0,
               "Test 16B pressure spike set QSA LRU capacity and live bytes to 0");
+        check(!llama_context_can_restore_qsa_cache(ctx_pin.get(), -1) &&
+              !llama_context_can_restore_qsa_cache(ctx_pin.get(), 4095) &&
+               llama_context_can_restore_qsa_cache(ctx_pin.get(), 4096),
+              "Test 16B pinned QSA restore poll requires all 4 MiB above the watermark");
 
         // Partial RAM recovery: avail_kb >= reserve_kb (2600 MiB) but < reserve_kb + 4 MiB -> NOT restored yet!
         setenv("LLAMA_MOE_TEST_MEMAVAIL_KB", "2663424", 1); // 2601 MiB < 2604 MiB
@@ -1925,6 +1931,8 @@ static void test_qsa_lru_sizing_restore_and_dirty_wb_e2e(const std::string & tmp
               "Test 16B streaming_pinned stayed in STREAMING mode");
         check(kv_pin->flash_streaming_qsa_cache_capacity_bytes() == cap_orig,
               "Test 16B RAM recovery restored QSA LRU capacity to 4 MiB even with streaming_pinned == true!");
+        check(!llama_context_can_restore_qsa_cache(ctx_pin.get(), 4096),
+              "Test 16B restoring the capacity stops polling before the first cache fill");
 
         // Next decode steps re-warm QSA LRU + leave dirty tail blocks, and remain 0.000e+00 bit-exact!
         auto [rt, rl] = greedy_continue(ctx_ref.get(), model.get(), argmax_token(lref_b8), 96, 5);
@@ -2017,6 +2025,8 @@ static void test_qsa_lru_sizing_restore_and_dirty_wb_e2e(const std::string & tmp
         setenv("LLAMA_MOE_TEST_MEMAVAIL_KB", "400000", 1);
         setenv("LLAMA_MOE_TEST_NOW_MS", "1000", 1);
         (void) llama_moe_pressure_step(ctx_env0.get(), 1000, 2200, 400, 500);
+        check(!llama_context_can_restore_qsa_cache(ctx_env0.get(), 8192),
+              "Test 16B a disabled QSA cache never requests a recovery poll");
         setenv("LLAMA_MOE_TEST_MEMAVAIL_KB", "8000000", 1);
         setenv("LLAMA_MOE_TEST_NOW_MS", "2000", 1);
         (void) llama_moe_pressure_step(ctx_env0.get(), 1000, 2200, 400, 500);
