@@ -361,6 +361,7 @@ internal class ChatMediaCoordinator(
                     rawRgbBytes = image.rawRgbBytes,
                     rawRgbWidth = image.rawRgbWidth,
                     rawRgbHeight = image.rawRgbHeight,
+                    replayableImageData = image.replayableBytes,
                 )
                 pendingImageProcessingMs = image.preparationMs +
                     (System.nanoTime() - prefillStartNs) / 1_000_000

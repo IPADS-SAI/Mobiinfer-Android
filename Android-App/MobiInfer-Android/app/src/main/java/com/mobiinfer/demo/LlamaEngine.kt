@@ -12,6 +12,8 @@ import com.mobiinfer.demo.diagnostics.ServerRequestDiagnostics
 import com.mobiinfer.demo.diagnostics.SessionLifecycleTracker
 import com.mobiinfer.demo.imagegen.MemoryBudget
 import com.mobiinfer.demo.imagegen.SystemPrompts
+import com.mobiinfer.demo.tools.AgentToolsProtocol
+import com.mobiinfer.demo.tools.ToolExecutionResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -770,8 +772,12 @@ class LlamaEngine private constructor(
 
     // Server-First Phase 1b state (owned by llamaDispatcher; volatiles read for fast checks).
     private val serverFirstBridge = ServerFirstChatBridge()
+    private val thinkingModeState = ServerFirstChatBridge.ThinkingModeState()
+    private val nativeHistorySyncState = ServerFirstChatBridge.NativeHistorySyncState()
     private val activeServerStreamJob = AtomicReference<Job?>(null)
     private val pendingNativeImages = mutableListOf<ByteArray>()
+    @Volatile
+    private var skippedNativePendingImages: Boolean = false
     @Volatile
     private var loadedModelIsMoe: Boolean = false
     @Volatile
@@ -784,8 +790,6 @@ class LlamaEngine private constructor(
     private var hasBenchmarkRuntimeOverride: Boolean = false
     @Volatile
     private var pendingNativeVideoPrefill: Boolean = false
-    @Volatile
-    private var nativeHistorySyncedWithBridge: Boolean = true
     @Volatile
     private var lastServerTurnMetrics: ServerFirstChatBridge.TurnPerformanceMetrics? = null
 
@@ -1212,7 +1216,8 @@ class LlamaEngine private constructor(
                 appliedImageMinTokens = imageMinTok
                 appliedImageMaxTokens = imageMaxTok
                 setElasticResizeEnabledNative(elasticEnabled)
-                setEnableThinkingNative(getEnableThinking(context))
+                thinkingModeState.resetTransient()
+                setEnableThinkingNative(effectiveEnableThinking())
                 setSamplingTemperatureNative(getSamplingTemperature(context))
                 syncResidualProjectionForModelLocked(modelInfo)
                 withNativeTimeout("load model", LOAD_TIMEOUT_SECONDS) {
@@ -1334,12 +1339,13 @@ class LlamaEngine private constructor(
                 pendingNativeVideoPrefill = false
                 serverFirstBridge.reset(clearSystemPrompt = true, clearToolSchemas = true)
                 pendingNativeImages.clear()
+                skippedNativePendingImages = false
                 lastServerTurnMetrics = null
-                nativeHistorySyncedWithBridge = true
+                nativeHistorySyncState.markClean()
                 _readyForSystemPrompt = true
                 settingsChatSetupPending = fromApiSettings
                 _cancelGeneration = false
-                setEnableThinkingNative(getEnableThinking(context))
+                setEnableThinkingNative(effectiveEnableThinking())
                 setSamplingTemperatureNative(getSamplingTemperature(context))
                 lifecycleTracker.recordModelLoaded(modelInfo.id, "load_model")
                 _state.value = LlamaState.ModelReady
@@ -1461,12 +1467,22 @@ class LlamaEngine private constructor(
         }
     }
 
+    /**
+     * Authoritative effective thinking flag shared by BOTH Server-First HTTP
+     * requests and native JNI execution. Honors any active transient override
+     * (such as [BenchmarkRunner] disabling thinking during a self-test) and
+     * falls back to persisted SharedPreferences otherwise.
+     */
+    internal fun effectiveEnableThinking(): Boolean =
+        thinkingModeState.effective(getEnableThinking(context))
+
     fun setEnableThinking(enable: Boolean) {
-        setEnableThinkingPref(context, enable)
-        if (nativeLoaded) {
-            setEnableThinkingNative(enable)
+        val effective = thinkingModeState.onPersistedChanged(enable)
+        setEnableThinkingPref(context, effective)
+        if (nativeLoaded && !_nativeCallTimedOut) {
+            setEnableThinkingNative(effective)
         }
-        Log.i(TAG, "enable_thinking=$enable")
+        Log.i(TAG, "enable_thinking=$effective")
     }
 
     internal fun applySamplingTemperatureLive(temp: Float) {
@@ -1624,10 +1640,25 @@ class LlamaEngine private constructor(
         }
     }
 
-    /** Updates native thinking mode without mutating persisted SharedPreferences. */
+    /**
+     * Updates thinking mode transiently for BOTH Server-First and native JNI
+     * paths without mutating persisted SharedPreferences.
+     */
     suspend fun setEnableThinkingTransient(enable: Boolean) = withContext(llamaDispatcher) {
+        val effective = thinkingModeState.setTransient(enable)
         if (nativeLoaded && !_nativeCallTimedOut) {
-            setEnableThinkingNative(enable)
+            setEnableThinkingNative(effective)
+        }
+    }
+
+    /**
+     * Clears any transient thinking override and restores both Server-First and
+     * native JNI paths to the persisted SharedPreferences value.
+     */
+    suspend fun clearEnableThinkingTransient() = withContext(llamaDispatcher) {
+        val persisted = thinkingModeState.clearTransient(getEnableThinking(context))
+        if (nativeLoaded && !_nativeCallTimedOut) {
+            setEnableThinkingNative(persisted)
         }
     }
 
@@ -1731,11 +1762,36 @@ class LlamaEngine private constructor(
     internal fun prefersDirectRgbImagePrefill(): Boolean =
         !loadedModelIsMoe && !loadedDenseUsingEmbeddedServer
 
+    /**
+     * Legacy JNI prompt submission only accepts a new user turn. Agent tool
+     * follow-ups therefore require the Server-First request path, which can
+     * render role:"tool" and set tool_choice:"none" for final synthesis.
+     */
+    internal fun supportsStructuredAgentToolFollowUp(): Boolean {
+        return shouldUseServerFirstForCurrentTurn(serverFirstBridge.hasAnyImagesInConversation())
+    }
+
+    private fun shouldUseServerFirstForCurrentTurn(hasAnyImages: Boolean): Boolean =
+        ServerFirstChatBridge.shouldUseServerFirst(
+            flagEnabled = serverFirstChatEnabled,
+            isHexagonNpuMoe = loadedModelIsMoe && getLoadedBackend()?.isHexagonNpu == true,
+            loopbackPort = localApiCoordinator.internalLoopbackPort,
+            internalToken = localApiCoordinator.internalLoopbackToken,
+            hasBenchmarkRuntimeOverride = hasBenchmarkRuntimeOverride,
+            hasPendingOrHistoryImages = hasAnyImages,
+            visionLoadedOnServer = visionLoadedOnServer,
+            hasDeferredVisionOnServer = deferredVisionRegisteredOnServer,
+            hasPendingVideoPrefill = pendingNativeVideoPrefill,
+            denseServerFirstEnabled = denseServerFirstEnabled || loadedDenseUsingEmbeddedServer,
+            isDenseUsingEmbeddedServer = loadedDenseUsingEmbeddedServer,
+        )
+
     suspend fun prefillImage(
         imageData: ByteArray,
         rawRgbBytes: ByteArray? = null,
         rawRgbWidth: Int = 0,
         rawRgbHeight: Int = 0,
+        replayableImageData: ByteArray? = null,
     ) =
         withDualStackLlmLease(
             isTargetMoe = loadedModelIsMoe,
@@ -1775,17 +1831,35 @@ class LlamaEngine private constructor(
                 Log.i(TAG, "Prefilling image...")
                 _state.value = LlamaState.PrefillingImage
 
+                if (!skipNativePrefill &&
+                    !loadedModelIsMoe &&
+                    !loadedDenseUsingEmbeddedServer &&
+                    nativeHistorySyncState.pendingToolLoopReconcile &&
+                    nativeLoaded &&
+                    !_nativeCallTimedOut
+                ) {
+                    syncBridgeHistoryToNativeLocked(forceEmptySync = true)
+                }
+
                 if (useDirectRgb) {
+                    val replayBytes = replayableImageData?.takeIf { it.isNotEmpty() }
+                        ?: imageData.takeIf { it.isNotEmpty() }
+                    if (replayBytes != null) {
+                        serverFirstBridge.addPendingImage(replayBytes)
+                    }
                     val result = prefillImageRgb(rawRgbBytes!!, rawRgbWidth, rawRgbHeight)
                     if (result != 0) {
                         serverFirstBridge.clearPendingImages()
                         pendingNativeImages.clear()
+                        skippedNativePendingImages = false
                         _state.value = LlamaState.ModelReady
                         throw RuntimeException("Failed to prefill RGB image (code: $result)${nativeErrorSuffix()}")
                     }
                 } else {
                     serverFirstBridge.addPendingImage(imageData)
-                    if (!skipNativePrefill) {
+                    if (skipNativePrefill) {
+                        skippedNativePendingImages = true
+                    } else {
                         if (loadedModelIsMoe || loadedDenseUsingEmbeddedServer) {
                             pendingNativeImages.add(imageData)
                         }
@@ -1793,6 +1867,7 @@ class LlamaEngine private constructor(
                         if (result != 0) {
                             serverFirstBridge.clearPendingImages()
                             pendingNativeImages.clear()
+                            skippedNativePendingImages = false
                             _state.value = LlamaState.ModelReady
                             throw RuntimeException("Failed to prefill image (code: $result)${nativeErrorSuffix()}")
                         }
@@ -1925,14 +2000,18 @@ class LlamaEngine private constructor(
             Log.i(TAG, "Prefilling ${frames.size} video frames (savedSlice=$savedSliceCap, override=$needSliceOverride)")
             _state.value = LlamaState.PrefillingImage
             try {
-                // Sync any prior Server-First turns back to native BEFORE prefilling
-                // video frames so sendUserPrompt()'s JNI path will not invoke
-                // MoeRuntime::restore() and wipe impl->files / impl->pending_media.
-                if ((loadedModelIsMoe || loadedDenseUsingEmbeddedServer) &&
-                    !nativeHistorySyncedWithBridge &&
-                    serverFirstBridge.hasCommittedTurns()
+                // Sync any prior Server-First turns or reconciled tool-loop history
+                // back to native BEFORE prefilling video frames so the following JNI
+                // prompt will not invoke restoreHistory() and wipe pending media.
+                val usesEmbeddedServer = loadedModelIsMoe || loadedDenseUsingEmbeddedServer
+                if (nativeHistorySyncState.needsSyncBeforeVideoPrefill(
+                        usesEmbeddedServer = usesEmbeddedServer,
+                        hasCommittedTurns = serverFirstBridge.hasCommittedTurns(),
+                    )
                 ) {
-                    syncBridgeHistoryToNativeLocked()
+                    syncBridgeHistoryToNativeLocked(
+                        forceEmptySync = nativeHistorySyncState.pendingToolLoopReconcile,
+                    )
                 }
                 if (needSliceOverride) {
                     Log.i(TAG, "Temporarily forcing image_max_slice_nums=1 for video frames")
@@ -2005,9 +2084,10 @@ class LlamaEngine private constructor(
             lifecycleTracker.recordContextReset("clear_context")
             serverFirstBridge.reset(clearSystemPrompt = true, clearToolSchemas = false)
             pendingNativeImages.clear()
+            skippedNativePendingImages = false
             pendingNativeVideoPrefill = false
             lastServerTurnMetrics = null
-            nativeHistorySyncedWithBridge = true
+            nativeHistorySyncState.markClean()
             _readyForSystemPrompt = true
             Log.i(TAG, "Context fully reset - context recreated, ready for new conversation")
             consumePendingPressure()
@@ -2032,9 +2112,10 @@ class LlamaEngine private constructor(
         appliedSystemPrompt = null
         serverFirstBridge.reset(clearSystemPrompt = true, clearToolSchemas = true)
         pendingNativeImages.clear()
+        skippedNativePendingImages = false
         pendingNativeVideoPrefill = false
         lastServerTurnMetrics = null
-        nativeHistorySyncedWithBridge = true
+        nativeHistorySyncState.markClean()
         val template = try {
             chatTemplateNative()?.takeIf { it.isNotBlank() }
         } catch (_: Exception) {
@@ -2195,9 +2276,10 @@ class LlamaEngine private constructor(
         serverFirstBridge.restoreTurns(payload.bridgeRestore)
         lifecycleTracker.recordSessionRecreated("restore_conversation")
         pendingNativeImages.clear()
+        skippedNativePendingImages = false
         pendingNativeVideoPrefill = false
         lastServerTurnMetrics = null
-        nativeHistorySyncedWithBridge = true
+        nativeHistorySyncState.markClean()
         Log.i(TAG, "Restored conversation: ${turns.size} turns, ${payload.images.size} images")
     }
 
@@ -2247,21 +2329,57 @@ class LlamaEngine private constructor(
         null
     }
 
-    private fun syncBridgeHistoryToNativeLocked() {
-        val textTurns = serverFirstBridge.snapshotTextTurnsForNativeSync()
-        if (textTurns.isEmpty()) {
-            nativeHistorySyncedWithBridge = true
-            return
+    private fun syncBridgeHistoryToNativeLocked(forceEmptySync: Boolean = false): Boolean {
+        val snapshot = serverFirstBridge.snapshotTurnsForNativeSync()
+        if (snapshot.roles.isEmpty() && !forceEmptySync) {
+            nativeHistorySyncState.onNativeSyncSucceeded()
+            return false
         }
-        val roles = Array(textTurns.size) { textTurns[it].first }
-        val texts = Array(textTurns.size) { textTurns[it].second }
-        val counts = IntArray(textTurns.size) { 0 }
-        val rc = restoreHistory(roles, texts, counts, emptyArray())
+        if (snapshot.skippedImageCount > 0) {
+            Log.w(
+                TAG,
+                "syncBridgeHistoryToNativeLocked: skipped ${snapshot.skippedImageCount} image(s) due to decode/budget bounds"
+            )
+        }
+        val rc = try {
+            restoreHistory(snapshot.roles, snapshot.texts, snapshot.imageCounts, snapshot.images)
+        } catch (e: OutOfMemoryError) {
+            Log.e(
+                TAG,
+                "syncBridgeHistoryToNativeLocked: OOM syncing ${snapshot.images.size} image(s); retrying text-only fallback",
+                e
+            )
+            if (snapshot.images.isNotEmpty()) {
+                try {
+                    restoreHistory(
+                        snapshot.roles,
+                        snapshot.texts,
+                        IntArray(snapshot.roles.size) { 0 },
+                        emptyArray()
+                    )
+                } catch (fallbackErr: RuntimeException) {
+                    Log.e(TAG, "syncBridgeHistoryToNativeLocked: text-only fallback also failed", fallbackErr)
+                    -1
+                } catch (fallbackOom: OutOfMemoryError) {
+                    Log.e(TAG, "syncBridgeHistoryToNativeLocked: text-only fallback OOM", fallbackOom)
+                    -1
+                }
+            } else {
+                -1
+            }
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "syncBridgeHistoryToNativeLocked: restoreHistory threw", e)
+            -1
+        }
         if (rc != 0) {
-            Log.w(TAG, "Failed to sync bridge text history back to native (code=$rc)")
-        } else {
-            nativeHistorySyncedWithBridge = true
+            Log.w(
+                TAG,
+                "Failed to sync bridge history back to native (code=$rc, turns=${snapshot.roles.size}, images=${snapshot.images.size})"
+            )
+            return false
         }
+        nativeHistorySyncState.onNativeSyncSucceeded()
+        return true
     }
 
     /**
@@ -2330,6 +2448,16 @@ class LlamaEngine private constructor(
         }
     }
 
+    private sealed class TurnSubmission {
+        data class UserPrompt(val message: String) : TurnSubmission()
+        data class ToolResult(
+            val toolResults: List<ServerFirstChatBridge.ToolResultEntry>,
+            val forceFinalSynthesis: Boolean,
+        ) : TurnSubmission()
+    }
+
+    internal fun currentHistoryGeneration(): Long = serverFirstBridge.currentHistoryGeneration()
+
     fun sendUserPrompt(
         message: String,
         predictLength: Int = AUTO_PREDICT_LENGTH
@@ -2342,15 +2470,40 @@ class LlamaEngine private constructor(
             isTargetMoe = loadedModelIsMoe,
             exposingExternalApi = localApiCoordinator.isUserExposed,
         ) {
-            sendUserPromptUnderLease(message, predictLength)
+            executeTurnUnderLease(TurnSubmission.UserPrompt(message), predictLength)
         }
     }.flowOn(llamaDispatcher)
 
-    private suspend fun kotlinx.coroutines.flow.FlowCollector<String>.sendUserPromptUnderLease(
-        message: String,
+    /**
+     * Streams a follow-up synthesis turn for one round of executed v0.6 agent
+     * tool calls. On Server-First, tool outputs are injected strictly as
+     * `role: "tool"` messages (never `role: "user"`) and `tool_choice: "none"`
+     * is sent whenever [forceFinalSynthesis] is `true`.
+     */
+    internal fun sendToolResultTurn(
+        toolResults: List<ServerFirstChatBridge.ToolResultEntry>,
+        forceFinalSynthesis: Boolean,
+        predictLength: Int = AUTO_PREDICT_LENGTH,
+    ): Flow<String> = flow {
+        require(toolResults.isNotEmpty()) { "Tool results must not be empty!" }
+        check(_state.value is LlamaState.ModelReady) {
+            "Tool result turn discarded due to: ${_state.value.javaClass.simpleName}"
+        }
+        withDualStackLlmLease(
+            isTargetMoe = loadedModelIsMoe,
+            exposingExternalApi = localApiCoordinator.isUserExposed,
+        ) {
+            executeTurnUnderLease(
+                TurnSubmission.ToolResult(toolResults, forceFinalSynthesis),
+                predictLength,
+            )
+        }
+    }.flowOn(llamaDispatcher)
+
+    private suspend fun kotlinx.coroutines.flow.FlowCollector<String>.executeTurnUnderLease(
+        submission: TurnSubmission,
         predictLength: Int,
     ) {
-
         val activeContextSize = loadedContextSize.takeIf { it > 0 } ?: getContextSize(context)
         val effectivePredictLength = ServerFirstChatBridge.resolveChatMaxTokens(
             contextSize = activeContextSize,
@@ -2361,21 +2514,16 @@ class LlamaEngine private constructor(
         if (hasAnyImages) {
             syncVisionTokenLimitsIfNeeded()
         }
-        val loopbackPort = localApiCoordinator.internalLoopbackPort
-        val loopbackToken = localApiCoordinator.internalLoopbackToken
-        val useServerFirst = ServerFirstChatBridge.shouldUseServerFirst(
-            flagEnabled = serverFirstChatEnabled,
-            isHexagonNpuMoe = loadedModelIsMoe && getLoadedBackend()?.isHexagonNpu == true,
-            loopbackPort = loopbackPort,
-            internalToken = loopbackToken,
-            hasBenchmarkRuntimeOverride = hasBenchmarkRuntimeOverride,
-            hasPendingOrHistoryImages = hasAnyImages,
-            visionLoadedOnServer = visionLoadedOnServer,
-            hasDeferredVisionOnServer = deferredVisionRegisteredOnServer,
-            hasPendingVideoPrefill = pendingNativeVideoPrefill,
-            denseServerFirstEnabled = denseServerFirstEnabled || loadedDenseUsingEmbeddedServer,
-            isDenseUsingEmbeddedServer = loadedDenseUsingEmbeddedServer,
-        )
+        val useServerFirst = shouldUseServerFirstForCurrentTurn(hasAnyImages)
+        val usesEmbeddedServer = loadedModelIsMoe || loadedDenseUsingEmbeddedServer
+
+        if (submission is TurnSubmission.ToolResult && !useServerFirst) {
+            val backend = if (usesEmbeddedServer) "legacy MoE JNI" else "Dense JNI"
+            throw UnsupportedOperationException(
+                "Structured agent tool follow-up is unavailable on $backend. " +
+                    "The backend cannot render role:tool or enforce tool_choice=none."
+            )
+        }
 
         val reqSeq = requestDiagnosticsStore.nextSequence()
         val reqStartNs = System.nanoTime()
@@ -2384,19 +2532,58 @@ class LlamaEngine private constructor(
         val diagBackend = (getLoadedBackend() ?: getActiveBackend()).name
         val kvSnapEnabledPref = isKvSnapshotEnabled(context)
 
+        val request: LocalServerChatClient.ChatCompletionRequest
+        val userPendingImageUris: List<String>
+        val commitTurnToBridge: (String, List<LocalServerChatClient.ToolCall>) -> Unit
+        val isUserPrompt = submission is TurnSubmission.UserPrompt
+        when (submission) {
+            is TurnSubmission.UserPrompt -> {
+                val (builtRequest, userMessage) = serverFirstBridge.buildTurnRequest(
+                    modelId = diagModelId,
+                    userText = submission.message,
+                    maxTokens = effectivePredictLength,
+                    enableThinking = effectiveEnableThinking(),
+                    temperature = getSamplingTemperature(context),
+                    consumePendingImages = true,
+                )
+                request = builtRequest
+                userPendingImageUris = userMessage.imageDataUris
+                commitTurnToBridge = { content, toolCalls ->
+                    serverFirstBridge.commitTurn(
+                        userMessage = userMessage,
+                        assistantContent = content,
+                        toolCalls = toolCalls,
+                    )
+                }
+            }
+            is TurnSubmission.ToolResult -> {
+                val prepared = serverFirstBridge.buildToolResultTurnRequest(
+                    modelId = diagModelId,
+                    toolResults = submission.toolResults,
+                    maxTokens = effectivePredictLength,
+                    enableThinking = effectiveEnableThinking(),
+                    temperature = getSamplingTemperature(context),
+                    forceFinalSynthesis = submission.forceFinalSynthesis,
+                )
+                request = prepared.request
+                userPendingImageUris = emptyList()
+                commitTurnToBridge = { content, toolCalls ->
+                    serverFirstBridge.commitToolResultTurn(
+                        prepared = prepared,
+                        assistantContent = content,
+                        toolCalls = toolCalls,
+                    )
+                }
+            }
+        }
+
         if (useServerFirst) {
-            val port = loopbackPort
-            val token = loopbackToken
-            val modelId = diagModelId
-            val (request, userMessage) = serverFirstBridge.buildTurnRequest(
-                modelId = modelId,
-                userText = message,
-                maxTokens = effectivePredictLength,
-                enableThinking = getEnableThinking(context),
-                temperature = getSamplingTemperature(context),
-                consumePendingImages = true,
-            )
-            pendingNativeImages.clear()
+            if (isUserPrompt) {
+                pendingNativeImages.clear()
+                skippedNativePendingImages = false
+            }
+            val port = localApiCoordinator.internalLoopbackPort
+            val token = localApiCoordinator.internalLoopbackToken
             val formatter = ServerFirstChatBridge.StreamChunkFormatter()
             val completedRef = AtomicReference<LocalServerChatClient.StreamEvent.Completed?>(null)
             var firstTokenNs = 0L
@@ -2408,7 +2595,14 @@ class LlamaEngine private constructor(
                 _readyForSystemPrompt = false
                 lastServerTurnMetrics = null
                 _state.value = LlamaState.Generating
-                Log.i(TAG, "Streaming user prompt via loopback LocalServerChatClient (127.0.0.1:$port)")
+                if (submission is TurnSubmission.ToolResult) {
+                    Log.i(
+                        TAG,
+                        "Streaming tool result turn (${submission.toolResults.size} result(s), forceFinal=${submission.forceFinalSynthesis}) via loopback LocalServerChatClient (127.0.0.1:$port)"
+                    )
+                } else {
+                    Log.i(TAG, "Streaming user prompt via loopback LocalServerChatClient (127.0.0.1:$port)")
+                }
 
                 generateViaLocalServer(port, token, request, formatter, completedRef).collect { chunk ->
                     if (hasAnyImages && !visionLoadedOnServer) {
@@ -2445,7 +2639,7 @@ class LlamaEngine private constructor(
                     requestSeq = reqSeq,
                     path = ExecutionPath.SERVER_FIRST,
                     outcome = RequestOutcome.OK,
-                    modelId = modelId,
+                    modelId = diagModelId,
                     backend = diagBackend,
                     reqStartNs = reqStartNs,
                     firstTokenNs = firstTokenNs,
@@ -2462,12 +2656,8 @@ class LlamaEngine private constructor(
                     fallbackVisionMs = turnMetrics?.visionEncodeMs ?: 0.0,
                     truncationReason = turnMetrics?.truncationReason ?: TruncationReason.NONE,
                 )
-                serverFirstBridge.commitTurn(
-                    userMessage = userMessage,
-                    assistantContent = formatter.accumulatedContent(),
-                    toolCalls = completed?.toolCalls.orEmpty(),
-                )
-                nativeHistorySyncedWithBridge = false
+                commitTurnToBridge(formatter.accumulatedContent(), completed?.toolCalls.orEmpty())
+                nativeHistorySyncState.onServerFirstTurnCommitted()
                 _state.value = LlamaState.ModelReady
             } catch (e: CancellationException) {
                 Log.i(TAG, "Loopback SSE generation cancelled.")
@@ -2475,7 +2665,7 @@ class LlamaEngine private constructor(
                     requestSeq = reqSeq,
                     path = ExecutionPath.SERVER_FIRST,
                     outcome = RequestOutcome.CANCELLED,
-                    modelId = modelId,
+                    modelId = diagModelId,
                     backend = diagBackend,
                     reqStartNs = reqStartNs,
                     firstTokenNs = firstTokenNs,
@@ -2484,11 +2674,8 @@ class LlamaEngine private constructor(
                     lifecycle = lifecycleDelta,
                     serverDiag = completedRef.get()?.diagnostics,
                 )
-                serverFirstBridge.commitTurn(
-                    userMessage = userMessage,
-                    assistantContent = formatter.accumulatedContent(),
-                )
-                nativeHistorySyncedWithBridge = false
+                commitTurnToBridge(formatter.accumulatedContent(), emptyList())
+                nativeHistorySyncState.onServerFirstTurnCommitted()
                 _state.value = LlamaState.ModelReady
                 throw e
             } catch (e: Exception) {
@@ -2503,7 +2690,7 @@ class LlamaEngine private constructor(
                     requestSeq = reqSeq,
                     path = ExecutionPath.SERVER_FIRST,
                     outcome = if (isOverflow) RequestOutcome.CONTEXT_OVERFLOW else RequestOutcome.ERROR,
-                    modelId = modelId,
+                    modelId = diagModelId,
                     backend = diagBackend,
                     reqStartNs = reqStartNs,
                     firstTokenNs = firstTokenNs,
@@ -2533,17 +2720,22 @@ class LlamaEngine private constructor(
         }
 
         // Legacy JNI path (non-NPU Vulkan/CPU, video, benchmark runtime.json, or fallback vision reload).
-        val usesEmbeddedServer = loadedModelIsMoe || loadedDenseUsingEmbeddedServer
         val jniExecPath = if (usesEmbeddedServer) ExecutionPath.LEGACY_MOE_JNI else ExecutionPath.DENSE_JNI
         val needsVisionReloadRestore = (hasAnyImages || pendingNativeVideoPrefill) && !visionLoadedOnServer
-        val (_, jniUserMessage) = serverFirstBridge.buildTurnRequest(
-            modelId = diagModelId,
-            userText = message,
-            maxTokens = effectivePredictLength,
-            enableThinking = getEnableThinking(context),
-            temperature = getSamplingTemperature(context),
-            consumePendingImages = true,
-        )
+        val jniPrompt = when (submission) {
+            is TurnSubmission.UserPrompt -> submission.message
+            is TurnSubmission.ToolResult -> AgentToolsProtocol.formatToolResultsPrompt(
+                results = submission.toolResults.map { entry ->
+                    ToolExecutionResult(
+                        callId = entry.callId,
+                        toolName = entry.toolName,
+                        content = entry.content,
+                        isError = entry.isError,
+                    )
+                },
+                forceFinalSynthesis = submission.forceFinalSynthesis,
+            )
+        }
         val jniReplyBuf = StringBuilder()
         var jniFirstTokenNs = 0L
         var enteredNativePrompt = false
@@ -2553,24 +2745,55 @@ class LlamaEngine private constructor(
             _cancelGeneration = false
             _prefillProgress.value = null
             lastServerTurnMetrics = null
-            Log.i(TAG, "Sending user prompt...")
+            Log.i(TAG, if (isUserPrompt) "Sending user prompt..." else "Sending tool result turn...")
             _readyForSystemPrompt = false
             _state.value = LlamaState.ProcessingUserPrompt
 
-            if (usesEmbeddedServer && !nativeHistorySyncedWithBridge && serverFirstBridge.hasCommittedTurns()) {
-                syncBridgeHistoryToNativeLocked()
-                for (imgBytes in pendingNativeImages) {
-                    val imgRc = prefillImage(imgBytes, imgBytes.size)
-                    if (imgRc != 0) {
-                        throw IllegalStateException("Failed to replay pending image after history sync (code: $imgRc)${nativeErrorSuffix()}")
+            val shouldSyncBeforeJni = if (isUserPrompt) {
+                nativeHistorySyncState.needsSyncBeforeJniUserTurn(
+                    usesEmbeddedServer = usesEmbeddedServer,
+                    hasCommittedTurns = serverFirstBridge.hasCommittedTurns(),
+                )
+            } else {
+                nativeHistorySyncState.needsSyncBeforeJniToolTurn(
+                    usesEmbeddedServer = usesEmbeddedServer,
+                    hasCommittedTurns = serverFirstBridge.hasCommittedTurns(),
+                )
+            }
+            val syncedBridgeToNative = if (shouldSyncBeforeJni && nativeLoaded && !_nativeCallTimedOut) {
+                syncBridgeHistoryToNativeLocked(
+                    forceEmptySync = nativeHistorySyncState.pendingToolLoopReconcile,
+                )
+            } else {
+                false
+            }
+            if (isUserPrompt) {
+                if (skippedNativePendingImages &&
+                    userPendingImageUris.isNotEmpty() &&
+                    (syncedBridgeToNative || pendingNativeImages.isEmpty())
+                ) {
+                    for (uri in userPendingImageUris) {
+                        val imgBytes = ServerFirstChatBridge.decodeImageDataUri(uri) ?: continue
+                        val imgRc = prefillImage(imgBytes, imgBytes.size)
+                        if (imgRc != 0) {
+                            throw IllegalStateException("Failed to prefill deferred image on JNI fallback (code: $imgRc)")
+                        }
+                    }
+                } else if (syncedBridgeToNative) {
+                    for (imgBytes in pendingNativeImages) {
+                        val imgRc = prefillImage(imgBytes, imgBytes.size)
+                        if (imgRc != 0) {
+                            throw IllegalStateException("Failed to replay pending image after history sync (code: $imgRc)")
+                        }
                     }
                 }
+                pendingNativeImages.clear()
+                skippedNativePendingImages = false
+                pendingNativeVideoPrefill = false
             }
-            pendingNativeImages.clear()
-            pendingNativeVideoPrefill = false
 
             enteredNativePrompt = true
-            processUserPrompt(message, effectivePredictLength).let { result ->
+            processUserPrompt(jniPrompt, effectivePredictLength).let { result ->
                 if (result != 0) {
                     val detail = nativeErrorSuffix()
                     Log.e(TAG, "Failed to process user prompt: $result$detail")
@@ -2578,7 +2801,7 @@ class LlamaEngine private constructor(
                 }
             }
 
-            Log.i(TAG, "User prompt processed. Generating assistant prompt...")
+            Log.i(TAG, "Prompt processed. Generating assistant reply...")
             _state.value = LlamaState.Generating
             while (!_cancelGeneration) {
                 generateNextToken()?.let { utf8token ->
@@ -2622,8 +2845,8 @@ class LlamaEngine private constructor(
                 fallbackVisionMs = nativePerf?.getOrNull(4)?.takeIf { it.isFinite() && it > 0.0 } ?: 0.0,
                 truncationReason = if (nativeTruncated) TruncationReason.CONTEXT_LIMIT else TruncationReason.NONE,
             )
-            serverFirstBridge.commitTurn(jniUserMessage, jniReplyBuf.toString())
-            nativeHistorySyncedWithBridge = true
+            commitTurnToBridge(jniReplyBuf.toString(), emptyList())
+            nativeHistorySyncState.onLegacyJniTurnCommitted()
             _state.value = LlamaState.ModelReady
             if (needsVisionReloadRestore && usesEmbeddedServer) {
                 visionLoadedOnServer = true
@@ -2646,8 +2869,8 @@ class LlamaEngine private constructor(
                 lifecycle = lifecycleDelta,
                 serverDiag = if (enteredNativePrompt) readNativeDiagnosticsSafe() else null,
             )
-            serverFirstBridge.commitTurn(jniUserMessage, jniReplyBuf.toString())
-            nativeHistorySyncedWithBridge = true
+            commitTurnToBridge(jniReplyBuf.toString(), emptyList())
+            nativeHistorySyncState.onLegacyJniTurnCommitted()
             _state.value = LlamaState.ModelReady
             if (needsVisionReloadRestore && usesEmbeddedServer) {
                 visionLoadedOnServer = true
@@ -2672,20 +2895,38 @@ class LlamaEngine private constructor(
                 lifecycle = lifecycleDelta,
                 serverDiag = if (enteredNativePrompt) readNativeDiagnosticsSafe() else null,
             )
-            try {
-                nativeCancelGeneration()
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (_: Throwable) {
-            }
+            runCatchingNonCancellation { nativeCancelGeneration() }
             _state.value = LlamaState.Error(e)
             throw e
         } finally {
+            if (isUserPrompt) {
+                pendingNativeImages.clear()
+                skippedNativePendingImages = false
+            }
             adpfHint.endInference()
             _prefillProgress.value = null
             pressureController.onInferenceFinished()
             localApiCoordinator.consumePendingSilentLoopbackDowngradeLocked()
         }
+    }
+
+    /**
+     * Reconciles in-memory chat history after an agent tool loop exits so
+     * [serverFirstBridge] matches the final visible reply persisted by
+     * [ConversationStore], with zero lingering transient `tool` / `tool_calls`
+     * entries or untrusted payloads. Marks native history for cleanup before
+     * the next user turn on both embedded-server and Dense JNI paths.
+     */
+    internal suspend fun finalizeToolLoopTurn(
+        finalAssistantText: String?,
+        expectedGeneration: Long? = null,
+    ) = withContext(llamaDispatcher) {
+        if (destroyed.get()) return@withContext
+        val reconciled = serverFirstBridge.finalizeToolLoopTurn(
+            finalAssistantText = finalAssistantText,
+            expectedGeneration = expectedGeneration,
+        )
+        nativeHistorySyncState.onToolLoopFinalized(reconciled)
     }
 
     fun cancelGeneration() {
@@ -2866,9 +3107,11 @@ class LlamaEngine private constructor(
         appliedImageMinTokens = Int.MIN_VALUE
         appliedImageMaxTokens = Int.MIN_VALUE
         serverFirstBridge.reset(clearSystemPrompt = true, clearToolSchemas = true)
+        thinkingModeState.resetTransient()
         pendingNativeImages.clear()
+        skippedNativePendingImages = false
         lastServerTurnMetrics = null
-        nativeHistorySyncedWithBridge = true
+        nativeHistorySyncState.markClean()
     }
 
     private suspend fun unloadModelInner() {
