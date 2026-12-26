@@ -933,8 +933,8 @@ int main() {
                 (void) run_completion(srv1.ctx, session_a, kPredict, true, /*n_before_user=*/128);
                 sync_server_idle(srv1.ctx);
                 const auto st1 = srv1.ctx.get_kv_snapshot_stats();
-                CHECK_MSG(st1.saves >= 1u && st1.entry_count >= 1u,
-                          "Scenario 9 Session 1 should save [system + tools] prefix snapshot");
+                CHECK_MSG(st1.saves == 1u && st1.entry_count == 1u,
+                          "Scenario 9 Session 1 should save only the [system + tools] prefix snapshot");
                 srv1.stop();
             }
 
@@ -967,6 +967,76 @@ int main() {
                             r_b.n_prompt_tokens_cache);
                 srv2.stop();
             }
+        }
+
+        // A small follow-up must not evict another conversation by saving both
+        // the pre-user boundary and the end of the same short prompt.
+        {
+            const std::string snap_dir = (tmp.path / "snaps_two_chats").string();
+            const auto doc_a = make_prompt(128, 411);
+            const auto doc_b = make_prompt(128, 412);
+            const auto suffix = make_prompt(32, 413);
+            auto restart = [&](const llama_tokens & doc, bool followup, size_t expected_entries) {
+                server_harness srv;
+                REQUIRE(srv.start({
+                    "llama-server", "-m", qwen4_gguf,
+                    "-c", "512", "--parallel", "1",
+                    "-b", "128", "-ub", "128", "-fa", "on",
+                    "--ctx-checkpoints", "1", "--checkpoint-min-step", "256",
+                    "--no-warmup", "-ngl", "0", "-t", "1",
+                }), "two-chat server start failed");
+                srv.ctx.configure_kv_snapshot_store(
+                    snap_dir, true, 64ull * 1024ull * 1024ull, /*max_entries=*/2u, /*min_tokens=*/64u);
+                const auto prompt = followup ? concat_tokens(doc, suffix) : doc;
+                const auto result = run_completion(srv.ctx, prompt, kPredict, true,
+                    /*n_before_user=*/followup ? 140 : -1);
+                sync_server_idle(srv.ctx);
+                const auto stats = srv.ctx.get_kv_snapshot_stats();
+                CHECK_MSG(stats.entry_count == expected_entries, "short continuation wrote redundant snapshots");
+                CHECK_MSG(result.n_prompt_tokens_cache == (followup ? 128 : 0), "unexpected prefix reuse after restart");
+                CHECK_MSG(stats.saves == (followup ? 0u : 1u), "unexpected disk writes on restart");
+                srv.stop();
+                return result.tokens;
+            };
+            restart(doc_a, false, 1);
+            const auto a = restart(doc_a, true, 1);
+            restart(doc_b, false, 2);
+            restart(doc_b, true, 2);
+            CHECK_MSG(restart(doc_a, true, 2) == a, "returning to the first chat changed greedy tokens");
+        }
+
+        // A clear while the slot stays hot must allow the next small turn to save.
+        // The delta is cumulative, including a new turn at exactly 2048 tokens.
+        {
+            const auto long_gguf = write_synthetic_llama_gguf(
+                (tmp.path / "tiny-llama-long.gguf").string(), /*n_ctx_train=*/3072, /*seed=*/77);
+            server_harness srv;
+            REQUIRE(srv.start({
+                "llama-server", "-m", long_gguf,
+                "-c", "3072", "--parallel", "1",
+                "-b", "256", "-ub", "256", "-fa", "on",
+                "--ctx-checkpoints", "0", "--no-warmup", "-ngl", "0", "-t", "1",
+            }), "snapshot delta server start failed");
+            srv.ctx.configure_kv_snapshot_store(
+                (tmp.path / "snaps_delta").string(), true, 64ull * 1024ull * 1024ull, 8u, 64u);
+            auto turn = [&](const llama_tokens & prompt, int32_t n_before_user, size_t expected_saves) {
+                const auto before = srv.ctx.get_kv_snapshot_stats();
+                (void) run_completion(srv.ctx, prompt, 1, true, n_before_user);
+                sync_server_idle(srv.ctx);
+                CHECK_MSG(srv.ctx.get_kv_snapshot_stats().saves == before.saves + expected_saves,
+                          "unexpected resave count at " + std::to_string(prompt.size()) + " tokens");
+            };
+            const auto initial = make_prompt(128, 414);
+            const auto next    = concat_tokens(initial, make_prompt(32, 415));
+            const auto almost  = concat_tokens(next, make_prompt(2047, 416));
+            const auto exact   = concat_tokens(almost, make_prompt(1, 417));
+            turn(initial, -1, 1);
+            srv.ctx.clear_kv_snapshots();
+            turn(next, -1, 1);
+            turn(almost, 172, 0);
+            turn(exact, 2207, 1);
+            turn(make_prompt(192, 418), 128, 1);
+            srv.stop();
         }
 
         // ── Scenario 10: server_prompt_cache respects cache_prompt=false ────
@@ -1021,6 +1091,57 @@ int main() {
 
             std::printf("[Scenario 10] PASS: server_prompt_cache respects cache_prompt=false (nocache=%d, control_hit=%d)\n",
                         r_nocache_check.n_prompt_tokens_cache, r_cached_hit.n_prompt_tokens_cache);
+
+            // The RAM cache can move A back into a slot that last served B.
+            srv.ctx.configure_kv_snapshot_store(
+                (tmp.path / "snaps_ram").string(), true, 64ull * 1024ull * 1024ull, 2u, 64u);
+            const auto doc_a = make_prompt(128, 503);
+            const auto doc_b = make_prompt(128, 504);
+            (void) run_completion(srv.ctx, doc_a, 1, true, -1, -1);
+            sync_server_idle(srv.ctx);
+            (void) run_completion(srv.ctx, doc_b, 1, true, -1, -1);
+            sync_server_idle(srv.ctx);
+            const auto before = srv.ctx.get_kv_snapshot_stats();
+            CHECK_MSG(before.entry_count == 2u, "expected both A and B on disk");
+            const auto again = run_completion(srv.ctx, concat_tokens(doc_a, make_prompt(32, 505)), 1, true, 140, -1);
+            sync_server_idle(srv.ctx);
+            const auto after = srv.ctx.get_kv_snapshot_stats();
+            CHECK_MSG(again.n_prompt_tokens_cache == 128 && after.hits == before.hits, "expected A from RAM");
+            CHECK_MSG(after.saves == before.saves, "a RAM hit wrote a redundant snapshot");
+            srv.stop();
+        }
+
+        // Child slots share the parent's prefill. A short suffix must not trigger
+        // another save when generating multiple completions from one prompt.
+        {
+            server_harness srv;
+            REQUIRE(srv.start({
+                "llama-server", "-m", llama_gguf, "-c", "1024", "--parallel", "2",
+                "-b", "128", "-ub", "128", "-fa", "on", "--no-warmup", "-ngl", "0", "-t", "1",
+            }), "multi-completion snapshot server start failed");
+            srv.ctx.configure_kv_snapshot_store(
+                (tmp.path / "snaps_multi").string(), true, 64ull * 1024ull * 1024ull, 2u, 64u);
+            auto rd = srv.ctx.get_response_reader();
+            std::vector<server_task> tasks;
+            auto & task = tasks.emplace_back(SERVER_TASK_TYPE_COMPLETION);
+            task.id = rd.get_new_id();
+            task.params.n_cmpl = 2;
+            task.params.n_predict = 1;
+            task.params.cache_prompt = true;
+            task.params.n_before_user = 128;
+            task.params.stream = false;
+            task.params.sampling.ignore_eos = true;
+            task.params.sampling.temp = 0.0f;
+            task.tokens.insert(make_prompt(160, 506));
+            task.add_child(task.id, rd.get_new_id());
+            rd.post_tasks(std::move(tasks));
+            for (int i = 0; i < 2; ++i) {
+                const auto res = rd.next([]() { return false; }, 10);
+                REQUIRE(res && !res->is_error(), "multi-completion request failed");
+            }
+            sync_server_idle(srv.ctx);
+            const auto stats = srv.ctx.get_kv_snapshot_stats();
+            CHECK_MSG(stats.saves == 1u && stats.entry_count == 1u, "child saved a redundant snapshot");
             srv.stop();
         }
     } catch (const std::exception & e) {

@@ -127,6 +127,21 @@ struct common_speculative_dspine_conf_gate_state {
         reset();
     }
 
+    // Deterministic static residency decision (used for greedy/seeded requests where
+    // mutable cross-request MoE hit-rate counters must not influence truncation):
+    // engage AUTO conf-cutoff iff static window_ratio = window_width / n_expert is in
+    // [0, effective_low_residency_ratio()), otherwise bypass cleanly.
+    bool set_deterministic_residency(
+            const common_speculative_dspine_conf_config & cfg,
+            float window_ratio) {
+        reset();
+        const float low_res_thr = cfg.effective_low_residency_ratio();
+        active = std::isfinite(window_ratio) &&
+                window_ratio >= 0.0f &&
+                window_ratio < low_res_thr;
+        return active;
+    }
+
     // Update hysteresis latch from an observed MoE expert cache hit rate in [0, 1].
     // On high-residency MoE windows (window_ratio >= low_residency_ratio) or when
     // residency is unknown (window_ratio < 0), require n_updates >= hit_gate_min_updates

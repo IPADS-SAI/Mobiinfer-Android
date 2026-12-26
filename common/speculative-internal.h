@@ -101,8 +101,11 @@ struct common_speculative_io_tracker {
     std::vector<float>                                step_draft_ms;
     std::vector<int32_t>                              step_n_kv;
     std::vector<uint8_t>                              zero_step_active;
+    std::vector<uint8_t>                              step_deterministic;
+    int32_t                                           n_tgt_expert = 0;
 
-    void init(uint32_t n_seq) {
+    void init(uint32_t n_seq, int32_t n_expert = 0) {
+        n_tgt_expert = std::max<int32_t>(0, n_expert);
         state.resize(n_seq);
         step_start_us.assign(n_seq, 0);
         step_snap.assign(n_seq, llama_moe_io_telemetry{});
@@ -114,6 +117,7 @@ struct common_speculative_io_tracker {
         step_draft_ms.assign(n_seq, 0.0f);
         step_n_kv.assign(n_seq, 0);
         zero_step_active.assign(n_seq, 0);
+        step_deterministic.assign(n_seq, 0);
         for (auto & st : state) {
             st.reset();
         }
@@ -124,29 +128,32 @@ struct common_speculative_io_tracker {
             return;
         }
         state[sid].reset();
-        step_start_us[sid]    = 0;
-        step_caller_cap[sid]  = 0;
-        step_k_planned[sid]   = 0;
-        step_pruned_prob[sid] = -1.0f;
-        last_verified[sid]    = 0;
-        step_active[sid]      = 0;
-        step_draft_ms[sid]    = 0.0f;
-        step_n_kv[sid]        = 0;
-        zero_step_active[sid] = 0;
+        step_start_us[sid]      = 0;
+        step_caller_cap[sid]    = 0;
+        step_k_planned[sid]     = 0;
+        step_pruned_prob[sid]   = -1.0f;
+        last_verified[sid]      = 0;
+        step_active[sid]        = 0;
+        step_draft_ms[sid]      = 0.0f;
+        step_n_kv[sid]          = 0;
+        zero_step_active[sid]   = 0;
+        step_deterministic[sid] = 0;
     }
 
     // Clear per-step bookkeeping after an N-gram hit (also clears zero_step_active).
     void clear_step_for_ngram_hit(size_t sid) {
-        step_active[sid]      = 0;
-        zero_step_active[sid] = 0;
-        step_k_planned[sid]   = 0;
-        step_pruned_prob[sid] = -1.0f;
-        last_verified[sid]    = 0;
-        step_draft_ms[sid]    = 0.0f;
+        step_active[sid]        = 0;
+        zero_step_active[sid]   = 0;
+        step_deterministic[sid] = 0;
+        step_k_planned[sid]     = 0;
+        step_pruned_prob[sid]   = -1.0f;
+        last_verified[sid]      = 0;
+        step_draft_ms[sid]      = 0.0f;
     }
 
-    // Clear per-step bookkeeping on draft_empty(); preserves zero_step_active so k=0
-    // baseline observation settles cleanly on the following draft() call.
+    // Clear per-step bookkeeping on draft_empty(); preserves zero_step_active and
+    // step_deterministic so a pending k=0 baseline observation settles cleanly on the
+    // following draft() call.
     void clear_step_on_empty(size_t sid) {
         step_active[sid]      = 0;
         step_k_planned[sid]   = 0;
@@ -156,11 +163,19 @@ struct common_speculative_io_tracker {
 
     // Clear per-step bookkeeping after accept() finishes.
     void clear_step_after_accept(size_t sid) {
-        step_active[sid]      = 0;
-        step_k_planned[sid]   = 0;
-        step_pruned_prob[sid] = -1.0f;
-        last_verified[sid]    = 0;
-        step_draft_ms[sid]    = 0.0f;
+        step_active[sid]        = 0;
+        step_deterministic[sid] = 0;
+        step_k_planned[sid]     = 0;
+        step_pruned_prob[sid]   = -1.0f;
+        last_verified[sid]      = 0;
+        step_draft_ms[sid]      = 0.0f;
+    }
+
+    static bool is_deterministic_active(
+            const common_speculative_io_adaptive_config & cfg,
+            bool requested_deterministic) {
+        return requested_deterministic &&
+                !(cfg.depth_mode_explicit && cfg.depth_mode == COMMON_SPEC_DEPTH_MODE_IO);
     }
 
     // Settle any pending k=0 (nospec) baseline observation BEFORE N-gram pre-match runs,
@@ -169,11 +184,30 @@ struct common_speculative_io_tracker {
     void settle_zero_step(
             const common_speculative_io_adaptive_config & cfg,
             const llama_moe_io_telemetry & io_snap,
-            size_t sid) {
+            size_t sid,
+            bool deterministic = false) {
         if (!zero_step_active[sid]) {
             return;
         }
         zero_step_active[sid] = 0;
+        const bool det = (step_deterministic[sid] != 0) || is_deterministic_active(cfg, deterministic);
+        step_deterministic[sid] = 0;
+        const float win_ratio = (n_tgt_expert > 0 && io_snap.window_width >= 0)
+                ? static_cast<float>(io_snap.window_width) / static_cast<float>(n_tgt_expert)
+                : -1.0f;
+        if (det) {
+            common_speculative_io_adaptive_observation zobs{};
+            zobs.k_verified      = 0;
+            zobs.n_accepted      = 0;
+            zobs.window_width    = io_snap.window_width;
+            zobs.window_max_rows = io_snap.window_max_rows;
+            zobs.n_kv            = step_n_kv[sid];
+            zobs.deterministic   = true;
+            zobs.n_expert        = n_tgt_expert;
+            zobs.window_ratio    = win_ratio;
+            state[sid].observe(cfg, zobs, step_caller_cap[sid]);
+            return;
+        }
         const int64_t settle_us = ggml_time_us();
         const float z_ms = (settle_us > step_start_us[sid])
                 ? static_cast<float>(settle_us - step_start_us[sid]) / 1000.0f
@@ -193,6 +227,8 @@ struct common_speculative_io_tracker {
             zobs.window_max_rows = io_snap.window_max_rows;
             zobs.draft_ms        = 0.0f;
             zobs.n_kv            = step_n_kv[sid];
+            zobs.n_expert        = n_tgt_expert;
+            zobs.window_ratio    = win_ratio;
             state[sid].observe(cfg, zobs, step_caller_cap[sid]);
         }
     }
@@ -255,24 +291,32 @@ struct common_speculative_io_tracker {
             int32_t n_accepted) {
         llama_moe_io_telemetry io_after{};
         if (llama_moe_get_io_telemetry(ctx_tgt, &io_after)) {
-            const int64_t now_us = ggml_time_us();
             common_speculative_io_adaptive_observation obs{};
             obs.k_verified      = last_verified[sid];
             obs.n_accepted      = n_accepted;
-            obs.step_ms         = (now_us > step_start_us[sid])
-                    ? static_cast<float>(now_us - step_start_us[sid]) / 1000.0f
-                    : 0.0f;
-            obs.d_unique        = std::max<int64_t>(0, io_after.total_unique - step_snap[sid].total_unique);
-            obs.d_miss          = std::max<int64_t>(0, io_after.total_miss   - step_snap[sid].total_miss);
-            obs.d_io_ms         = (io_after.total_wait_ns > step_snap[sid].total_wait_ns)
-                    ? static_cast<float>(io_after.total_wait_ns - step_snap[sid].total_wait_ns) / 1e6f
-                    : 0.0f;
             obs.window_width    = io_after.window_width;
             obs.window_max_rows = io_after.window_max_rows;
-            obs.draft_ms        = step_draft_ms[sid];
             obs.n_kv            = step_n_kv[sid];
             obs.k_planned       = step_k_planned[sid];
             obs.pruned_pos_prob = step_pruned_prob[sid];
+            obs.n_expert        = n_tgt_expert;
+            obs.window_ratio    = (n_tgt_expert > 0 && io_after.window_width >= 0)
+                    ? static_cast<float>(io_after.window_width) / static_cast<float>(n_tgt_expert)
+                    : -1.0f;
+            if (step_deterministic[sid] != 0) {
+                obs.deterministic = true;
+            } else {
+                const int64_t now_us = ggml_time_us();
+                obs.step_ms  = (now_us > step_start_us[sid])
+                        ? static_cast<float>(now_us - step_start_us[sid]) / 1000.0f
+                        : 0.0f;
+                obs.d_unique = std::max<int64_t>(0, io_after.total_unique - step_snap[sid].total_unique);
+                obs.d_miss   = std::max<int64_t>(0, io_after.total_miss   - step_snap[sid].total_miss);
+                obs.d_io_ms  = (io_after.total_wait_ns > step_snap[sid].total_wait_ns)
+                        ? static_cast<float>(io_after.total_wait_ns - step_snap[sid].total_wait_ns) / 1e6f
+                        : 0.0f;
+                obs.draft_ms = step_draft_ms[sid];
+            }
             state[sid].observe(cfg, obs, step_caller_cap[sid]);
         } else if (last_verified[sid] > 0) {
             state[sid].observe_acceptance_only(

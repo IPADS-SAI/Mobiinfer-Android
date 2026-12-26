@@ -1040,6 +1040,11 @@ class DiffRatchetTests(unittest.TestCase):
                 "tools/imagegen/imagegen.cpp",
                 "ggml/src/ggml-vulkan/ggml-vulkan.cpp",
                 "src/llama-context.cpp",
+                "src/llama-context-graph.cpp",
+                "src/llama-context-output.cpp",
+                "src/llama-context-state.cpp",
+                "src/llama-context-moe.cpp",
+                "src/llama-context-api.cpp",
                 "common/speculative.cpp",
                 "common/speculative-dflash.cpp",
                 "common/speculative-dspine.cpp",
@@ -1314,7 +1319,6 @@ class DiffRatchetTests(unittest.TestCase):
     def test_synchronize_inside_process_ubatch_blocked(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            rel = "src/llama-context.cpp"
             body = (
                 "int llama_context::process_ubatch(const llama_ubatch & ubatch) {\n"
                 "    this->synchronize();\n"
@@ -1325,11 +1329,14 @@ class DiffRatchetTests(unittest.TestCase):
                 "    return 0;\n"
                 "}\n"
             )
-            hits_bad = self._run_diff(root, rel, body, 2, ["    this->synchronize();"])
-            self.assertEqual([h.rule for h in hits_bad], ["diff_no_sync_in_process_ubatch"])
+            for rel in ("src/llama-context.cpp", "src/llama-context-graph.cpp"):
+                hits_bad = self._run_diff(root, rel, body, 2, ["    this->synchronize();"])
+                self.assertEqual([h.rule for h in hits_bad], ["diff_no_sync_in_process_ubatch"], rel)
 
-            hits_ok = self._run_diff(root, rel, body, 6, ["    this->synchronize();"])
-            self.assertEqual(hits_ok, [])
+                hits_ok = self._run_diff(root, rel, body, 6, ["    this->synchronize();"])
+                self.assertEqual(hits_ok, [], rel)
+
+            rel = "src/llama-context.cpp"
 
             # Deep inside a >650-line process_ubatch (>600 lines from header) must still be caught.
             long_body = (

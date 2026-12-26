@@ -280,7 +280,7 @@ class VisionReloadFailureTest {
         assertFalse("Missing-path fixture must not exist", missingMmproj.exists())
 
         val beforeLoadSnapshot = MoeMemoryPressure.snapshot()
-        val loadFailure = runCatching {
+        val loadFailure = runCatchingNonCancellation {
             runBlocking {
                 withTimeout(LOAD_TIMEOUT_MS) {
                     engine.loadModel(ggufPath, missingMmproj.absolutePath)

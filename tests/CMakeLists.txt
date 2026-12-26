@@ -1129,7 +1129,14 @@ endif()
 add_executable(test-gdn-ring-fp16snap
     test-gdn-ring-fp16snap.cpp
     ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon/htp-fusion.cpp
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon/htp-fusion-moe.cpp
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon/htp-fusion-attn.cpp
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon/htp-fusion-qsa.cpp
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon/htp-fusion-gdn.cpp
     ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon/htp-kparams.cpp
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon/htp-kparams-mm.cpp
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon/htp-kparams-attn.cpp
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon/htp-kparams-conv.cpp
     ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon/htp-opnode.cpp)
 target_compile_features(test-gdn-ring-fp16snap PRIVATE cxx_std_17)
 if (NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)")
@@ -1153,6 +1160,9 @@ add_executable(test-htp-repack-partial
     test-htp-repack-partial.cpp
     ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon/htp-repack.cpp
     ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon/htp-kparams.cpp
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon/htp-kparams-mm.cpp
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon/htp-kparams-attn.cpp
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon/htp-kparams-conv.cpp
     ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon/htp-opnode.cpp)
 target_compile_features(test-htp-repack-partial PRIVATE cxx_std_17)
 if (NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)")

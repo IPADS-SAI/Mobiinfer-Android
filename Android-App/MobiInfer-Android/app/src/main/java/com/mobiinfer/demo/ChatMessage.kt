@@ -31,9 +31,8 @@ sealed class ChatMessage {
         val documentName: String? = null,
         val documentMeta: String? = null,
         val promptText: String? = null,
-        // True when this user turn failed before producing a valid reply (e.g. context
-        // overflow rejection) so it stays visible in the UI with its inline error notice
-        // without poisoning future history replays.
+        // Pending model loads and turns that failed before producing a valid
+        // reply can be visible in the UI without belonging to replay history.
         val excludeFromHistory: Boolean = false
     ) : ChatMessage()
 

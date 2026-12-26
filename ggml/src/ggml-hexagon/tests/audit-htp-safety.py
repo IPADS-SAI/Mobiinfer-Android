@@ -1309,7 +1309,10 @@ def audit_src_dir(
             findings.extend(vg_f)
             vgather_inv.extend(vg_i)
 
-        if "FUSION_OVERLAP" in enabled_checks and path.name in ("ggml-hexagon.cpp", "htp-fusion.cpp"):
+        if "FUSION_OVERLAP" in enabled_checks and (
+            path.name == "ggml-hexagon.cpp"
+            or (path.name.startswith("htp-fusion") and path.suffix == ".cpp")
+        ):
             fu_f, fu_tot, fu_grd = audit_fusion_overlap_in_text(rel, raw_text, strict_fusion=strict_fusion)
             findings.extend(fu_f)
             fusion_total += fu_tot

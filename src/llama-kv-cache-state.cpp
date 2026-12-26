@@ -57,6 +57,14 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
         }
 
         state_write_meta(io, cr, seq_id);
+
+        // seq_cp already updated the destination cells. Trace the queued copies
+        // backwards to find the physical data without mutating the cache on save.
+        for (size_t i = sc_info.sdst.size(); i > 0; --i) {
+            if (cr.strm == sc_info.sdst[i - 1]) {
+                cr.strm = sc_info.ssrc[i - 1];
+            }
+        }
         state_write_data(io, cr);
     }
 }
@@ -93,6 +101,10 @@ const slot_info_vec_t *   sinfos_in) {
     // clear() resets all streams at once, so doing it per stream below would keep only the last one
     if (seq_id == -1) {
         clear(true);
+    } else if (!sc_info.empty()) {
+        // State APIs synchronize before restore. Finish copies in order before
+        // even a partial restore can overwrite their source or destination.
+        apply_stream_copies();
     }
 
     for (uint32_t s = 0; s < n_stream; ++s) {

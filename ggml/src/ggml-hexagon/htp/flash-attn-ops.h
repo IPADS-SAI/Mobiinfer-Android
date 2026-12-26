@@ -36,6 +36,13 @@ enum htp_fa_kernel_type {
 #define HTP_FA_FLAG_TEAM_SPLIT 0x01
 // Emit CLSM QSA stats [2*n_heads, B] F32 (p_sink, tanh(0.1 * lse_kv)) to dsts[1]
 #define HTP_FA_FLAG_QSA_STATS  0x02
+// Direct indirect QSA KV gather (fuses GET_ROWS_HEAD_SPLIT_{Q8_0,F16}[+CONCAT] for K & V directly into HMX FA):
+//   src[1] = k_raw [DK * H_kv, kv_alloc] (Q8_0 or F16, interleaved heads per row)
+//   src[2] = v_raw [DV * H_kv, kv_alloc] (Q8_0 or F16, interleaved heads per row)
+//   src[5] = cells [N_pre] (I32 or I64 cell indices into [0, kv_alloc))
+//   src[6] = k_blk [DK, B_tail, H_kv] (optional in-block tail K, same type as src[1])
+//   src[7] = v_blk [DV, B_tail, H_kv] (optional in-block tail V, same type as src[2])
+#define HTP_FA_FLAG_QSA_GATHER 0x04
 
 static inline void htp_fa_mdev_teams(uint32_t n_kv_heads, uint32_t mdev_count, bool head_split,
                                      uint32_t * n_teams, uint32_t * team_size) {
