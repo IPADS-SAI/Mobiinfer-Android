@@ -373,6 +373,105 @@ void test_single_var_from_env_helpers() {
     CHECK(llama_model_config::q4_fused_rs_verify_from_env() == 0);
 }
 
+void test_dspine_env_config() {
+    // 1. Defaults via empty lookup
+    {
+        const auto cfg = llama_dspine_env_config::from_lookup(nullptr);
+        CHECK(cfg.loaded == true);
+        CHECK(cfg.tail_steps_ovr == -1);
+        CHECK(cfg.topk_cand_ovr == 0);
+        CHECK(cfg.no_bridge_ovr == false);
+        CHECK(cfg.no_selector_ovr == false);
+        CHECK(cfg.no_minitail_ovr == false);
+        CHECK(cfg.mt_threads_ovr == 0);
+        CHECK(cfg.mt_lm_cache == true);
+        CHECK(cfg.sel_topk_ovr == 0);
+        CHECK(cfg.qsa_fa_ovr == -1);
+        CHECK(cfg.qsa_bucket == true);
+        CHECK(cfg.core_cache_off == false);
+        CHECK(cfg.core_type_ovr == GGML_TYPE_COUNT);
+        CHECK(cfg.emb_on_dev == true);
+        CHECK(cfg.profile_sel == false);
+    }
+
+    // 2. All explicit overrides via injectable lookup
+    {
+        std::unordered_map<std::string, std::string> env = {
+            {"LLAMA_DSPINE_TAIL_STEPS",  "3"},
+            {"LLAMA_DSPINE_TOPK_CAND",   "512"},
+            {"LLAMA_DSPINE_NO_BRIDGE",   "1"},
+            {"LLAMA_DSPINE_NO_SELECTOR", "1"},
+            {"LLAMA_DSPINE_NO_MINITAIL", "1"},
+            {"LLAMA_DSPINE_MT_THREADS",  "4"},
+            {"LLAMA_DSPINE_MT_LM_CACHE", "0"},
+            {"LLAMA_DSPINE_SEL_TOPK",    "24"},
+            {"LLAMA_DSPINE_QSA_FA",      "2"},
+            {"LLAMA_DSPINE_QSA_BUCKET",  "0"},
+            {"LLAMA_DSPINE_PROFILE_SEL", "1"},
+            {"LLAMA_DSPINE_EMB_ON_DEV",  "off"},
+            {"LLAMA_DSPINE_CORE_TYPE",   "Q8_0"},
+        };
+        const auto cfg = llama_dspine_env_config::from_lookup([&](const char * k) -> const char * {
+            auto it = env.find(k);
+            return it == env.end() ? nullptr : it->second.c_str();
+        });
+        CHECK(cfg.loaded == true);
+        CHECK(cfg.tail_steps_ovr == 3);
+        CHECK(cfg.topk_cand_ovr == 512);
+        CHECK(cfg.no_bridge_ovr == true);
+        CHECK(cfg.no_selector_ovr == true);
+        CHECK(cfg.no_minitail_ovr == true);
+        CHECK(cfg.mt_threads_ovr == 4);
+        CHECK(cfg.mt_lm_cache == false);
+        CHECK(cfg.sel_topk_ovr == 24);
+        CHECK(cfg.qsa_fa_ovr == 2);
+        CHECK(cfg.qsa_bucket == false);
+        CHECK(cfg.profile_sel == true);
+        CHECK(cfg.emb_on_dev == false);
+        CHECK(cfg.core_cache_off == false);
+        CHECK(cfg.core_type_ovr == GGML_TYPE_Q8_0);
+    }
+
+    // 3. CORE_TYPE variants + malformed integer fallback
+    {
+        auto lookup_one = [](const char * key, const char * val) {
+            return llama_dspine_env_config::from_lookup([=](const char * k) -> const char * {
+                return std::strcmp(k, key) == 0 ? val : nullptr;
+            });
+        };
+        CHECK(lookup_one("LLAMA_DSPINE_CORE_TYPE", "off").core_cache_off == true);
+        CHECK(lookup_one("LLAMA_DSPINE_CORE_TYPE", "0").core_cache_off == true);
+        CHECK(lookup_one("LLAMA_DSPINE_CORE_TYPE", "f16").core_type_ovr == GGML_TYPE_F16);
+        CHECK(lookup_one("LLAMA_DSPINE_CORE_TYPE", "F16").core_type_ovr == GGML_TYPE_F16);
+        CHECK(lookup_one("LLAMA_DSPINE_CORE_TYPE", "q4_0").core_type_ovr == GGML_TYPE_Q4_0);
+        CHECK(lookup_one("LLAMA_DSPINE_CORE_TYPE", "Q4_0").core_type_ovr == GGML_TYPE_Q4_0);
+        CHECK(lookup_one("LLAMA_DSPINE_EMB_ON_DEV", "0").emb_on_dev == false);
+        CHECK(lookup_one("LLAMA_DSPINE_EMB_ON_DEV", "1").emb_on_dev == true);
+        CHECK(lookup_one("LLAMA_DSPINE_TAIL_STEPS", "abc").tail_steps_ovr == -1);
+        CHECK(lookup_one("LLAMA_DSPINE_TAIL_STEPS", "3x").tail_steps_ovr == -1);
+    }
+
+    // 4. Live LLAMA_DSPINE_BATCH_MULTI_SEQ toggle (HTP vs non-HTP defaults + explicit overrides)
+    {
+        CHECK(llama_dspine_env_config::parse_batch_multi_seq(nullptr, false) == true);
+        CHECK(llama_dspine_env_config::parse_batch_multi_seq(nullptr, true)  == false);
+        CHECK(llama_dspine_env_config::parse_batch_multi_seq("",      false) == true);
+        CHECK(llama_dspine_env_config::parse_batch_multi_seq("",      true)  == false);
+        CHECK(llama_dspine_env_config::parse_batch_multi_seq("0",     false) == false);
+        CHECK(llama_dspine_env_config::parse_batch_multi_seq("off",   false) == false);
+        CHECK(llama_dspine_env_config::parse_batch_multi_seq("false", false) == false);
+        CHECK(llama_dspine_env_config::parse_batch_multi_seq("1",     true)  == true);
+
+        ScopedEnv g_batch("LLAMA_DSPINE_BATCH_MULTI_SEQ", nullptr);
+        CHECK(llama_dspine_env_config::batch_multi_seq_from_env(false) == true);
+        CHECK(llama_dspine_env_config::batch_multi_seq_from_env(true)  == false);
+        g_batch.set("0");
+        CHECK(llama_dspine_env_config::batch_multi_seq_from_env(false) == false);
+        g_batch.set("1");
+        CHECK(llama_dspine_env_config::batch_multi_seq_from_env(true)  == true);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -381,6 +480,7 @@ int main() {
     test_qwen4_hc_ple_qsa_and_deltanet();
     test_dynamic_reread_and_summary();
     test_single_var_from_env_helpers();
+    test_dspine_env_config();
 
     if (g_failures == 0) {
         std::printf("test-qwen4-model-config: ALL PASSED\n");

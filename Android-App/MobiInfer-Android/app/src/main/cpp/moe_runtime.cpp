@@ -1,5 +1,7 @@
 #include "moe_runtime.h"
 #include "moe_runtime_impl.h"
+#include "moe_probe.h"
+#include "jni_device_probe.h"
 #include "local_api_status.h"
 #include "local_api_telemetry.h"
 #include "moe_kvsnap.h"
@@ -19,169 +21,40 @@
 #include "q4-diag.h"
 #include "chat.h"
 #include "log.h"
-#include "gguf.h"
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <atomic>
-#include <cerrno>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
-#include <map>
-#include <set>
-#include <sstream>
-#include <thread>
-#include <tuple>
-#include <chrono>
-#include <condition_variable>
-#include <stdexcept>
 #include <mutex>
+#include <sstream>
+#include <stdexcept>
+#include <thread>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #ifdef __ANDROID__
 #include <dlfcn.h>
 #include <pthread.h>
-#include <sched.h>
 #endif
 
 static std::atomic<int64_t> last_moe_release_ms{0};
 
-static int64_t probe_gguf_resident_dense_bytes(const std::string & model_path, bool has_external_experts) {
-    if (model_path.empty()) {
-        return 0;
-    }
-    struct gguf_init_params gparams = {
-        /*.no_alloc =*/ true,
-        /*.ctx      =*/ nullptr,
-    };
-    std::unique_ptr<gguf_context, decltype(&gguf_free)> gctx(
-        gguf_init_from_file(model_path.c_str(), gparams), &gguf_free);
-    if (!gctx) {
-        return 0;
-    }
-    int effective_layers = -1;
-    const int64_t arch_key = gguf_find_key(gctx.get(), "general.architecture");
-    if (arch_key >= 0 && gguf_get_kv_type(gctx.get(), arch_key) == GGUF_TYPE_STRING) {
-        const char * arch = gguf_get_val_str(gctx.get(), arch_key);
-        if (arch && arch[0] != '\0') {
-            const std::string blk_key_name = std::string(arch) + ".block_count";
-            const std::string nextn_key_name = std::string(arch) + ".nextn_predict_layers";
-            const int64_t blk_key = gguf_find_key(gctx.get(), blk_key_name.c_str());
-            const int64_t nextn_key = gguf_find_key(gctx.get(), nextn_key_name.c_str());
-            if (blk_key >= 0 && gguf_get_kv_type(gctx.get(), blk_key) == GGUF_TYPE_UINT32 &&
-                nextn_key >= 0 && gguf_get_kv_type(gctx.get(), nextn_key) == GGUF_TYPE_UINT32) {
-                const uint32_t blk_cnt = gguf_get_val_u32(gctx.get(), blk_key);
-                const uint32_t nextn_cnt = gguf_get_val_u32(gctx.get(), nextn_key);
-                if (nextn_cnt > 0 && blk_cnt > nextn_cnt && blk_cnt <= 4096u) {
-                    effective_layers = (int) (blk_cnt - nextn_cnt);
-                }
-            }
-        }
-    }
-    int64_t total = 0;
-    const int64_t n_tensors = gguf_get_n_tensors(gctx.get());
-    for (int64_t i = 0; i < n_tensors; ++i) {
-        const char * name = gguf_get_tensor_name(gctx.get(), i);
-        if (!moe_should_count_resident_dense_tensor(name, has_external_experts, effective_layers)) {
-            continue;
-        }
-        const size_t sz = gguf_get_tensor_size(gctx.get(), i);
-        if (sz > (size_t) (std::numeric_limits<int64_t>::max() - total)) {
-            return 0;
-        }
-        total += (int64_t) sz;
-    }
-    return total;
-}
-
-struct DraftGgufMeta {
-    std::string arch;
-    int n_swa = 0;
-    int dspine_block_size = 0;
-};
-
-static DraftGgufMeta probe_gguf_draft_meta(const std::string & draft_path) {
-    DraftGgufMeta meta{};
-    if (draft_path.empty()) {
-        return meta;
-    }
-    struct gguf_init_params gparams = {
-        /*.no_alloc =*/ true,
-        /*.ctx      =*/ nullptr,
-    };
-    std::unique_ptr<gguf_context, decltype(&gguf_free)> gctx(
-        gguf_init_from_file(draft_path.c_str(), gparams), &gguf_free);
-    if (!gctx) {
-        return meta;
-    }
-    const int64_t arch_key = gguf_find_key(gctx.get(), "general.architecture");
-    if (arch_key >= 0 && gguf_get_kv_type(gctx.get(), arch_key) == GGUF_TYPE_STRING) {
-        const char * s = gguf_get_val_str(gctx.get(), arch_key);
-        if (s && s[0] != '\0') {
-            meta.arch = s;
-        }
-    }
-    if (meta.arch.empty()) {
-        return meta;
-    }
-    auto read_u32_key = [&](const std::string & key) -> uint32_t {
-        const int64_t k = gguf_find_key(gctx.get(), key.c_str());
-        if (k < 0) {
-            return 0u;
-        }
-        const gguf_type t = gguf_get_kv_type(gctx.get(), k);
-        if (t == GGUF_TYPE_UINT32) {
-            return gguf_get_val_u32(gctx.get(), k);
-        }
-        if (t == GGUF_TYPE_INT32) {
-            const int32_t v = gguf_get_val_i32(gctx.get(), k);
-            return v > 0 ? static_cast<uint32_t>(v) : 0u;
-        }
-        return 0u;
-    };
-
-    if (meta.arch == "dspine") {
-        const uint32_t bs = read_u32_key("dspine.block_size");
-        if (bs >= 2u && bs <= 64u) {
-            meta.dspine_block_size = static_cast<int>(bs);
-        }
-        return meta;
-    }
-
-    uint32_t n_swa = read_u32_key(meta.arch + ".attention.sliding_window");
-    const uint32_t n_ctx_train = read_u32_key(meta.arch + ".context_length");
-
-    // Mirror llama-model-config.h / llama-model.cpp LLAMA_DFLASH_SWA runtime override so memory
-    // planning and auto-Q8_0 draft KV selection match the effective runtime SWA window.
-    if (meta.arch == "dflash") {
-        if (const char * env_swa = std::getenv("LLAMA_DFLASH_SWA"); env_swa && *env_swa) {
-            errno = 0;
-            char * end = nullptr;
-            const long long v = std::strtoll(env_swa, &end, 10);
-            if (end != env_swa) {
-                while (*end && std::isspace(static_cast<unsigned char>(*end))) {
-                    ++end;
-                }
-            }
-            if (errno == 0 && end != env_swa && *end == '\0' &&
-                v > 0 && v <= std::numeric_limits<int32_t>::max()) {
-                uint64_t req = static_cast<uint64_t>(v);
-                if (n_ctx_train > 0 && req > static_cast<uint64_t>(n_ctx_train)) {
-                    req = static_cast<uint64_t>(n_ctx_train);
-                }
-                n_swa = static_cast<uint32_t>(req);
-            }
-        }
-    }
-    meta.n_swa = n_swa > static_cast<uint32_t>(std::numeric_limits<int>::max())
-        ? std::numeric_limits<int>::max()
-        : static_cast<int>(n_swa);
-    return meta;
-}
+using mobiinfer::DraftGgufMeta;
+using mobiinfer::env_flag_enabled;
+using mobiinfer::parse_htp_kv_cache_type;
+using mobiinfer::probe_experts_bundle;
+using mobiinfer::probe_gguf_draft_meta;
+using mobiinfer::probe_gguf_resident_dense_bytes;
+#ifdef __ANDROID__
+using mobiinfer::apply_non_prime_cpumask;
+using mobiinfer::pin_current_thread_non_prime;
+#endif
 
 static void log_debug_env_override(const char * prop,
                                    const char * env,
@@ -207,246 +80,12 @@ static void apply_debug_env_override(mobiinfer::ScopedEnvGuard & guard,
     log_debug_env_override(prop, env, value);
 }
 
-using mobiinfer::env_flag_enabled;
-
-#ifdef __ANDROID__
-// Detect heterogeneous non-prime cores (e.g. cpu0..5 on 6+2 Snapdragon SoCs)
-// so MobiInfer's background HTP dispatch/poll & CPU helper threads leave prime
-// cores dedicated to foreground UI and co-resident app rendering.
-struct NonPrimeCpuTopology {
-    bool cpumask[GGML_MAX_N_THREADS] = {false};
-    cpu_set_t set;
-    int non_prime_count = 0;
-
-    NonPrimeCpuTopology() {
-        CPU_ZERO(&set);
-        const long conf_cpus = sysconf(_SC_NPROCESSORS_CONF);
-        if (conf_cpus < 6 || conf_cpus > 64 || conf_cpus > CPU_SETSIZE || conf_cpus > GGML_MAX_N_THREADS) {
-            return;
-        }
-        long freqs[64] = {0};
-        long max_freq = 0;
-        int n_cpus = 0;
-        for (int c = 0; c < (int) conf_cpus; ++c) {
-            char path[128];
-            std::snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", c);
-            FILE * fp = std::fopen(path, "rb");
-            if (!fp) continue;
-            long f = 0;
-            if (std::fscanf(fp, "%ld", &f) == 1 && f > 0) {
-                freqs[c] = f;
-                if (f > max_freq) max_freq = f;
-                ++n_cpus;
-            }
-            std::fclose(fp);
-        }
-        // Require frequencies for every configured CPU so transiently offline
-        // prime cores at startup can never be misclassified as homogeneous.
-        if (n_cpus == (int) conf_cpus && max_freq > 0) {
-            for (int c = 0; c < (int) conf_cpus; ++c) {
-                if (freqs[c] > 0 && freqs[c] < max_freq) {
-                    cpumask[c] = true;
-                    CPU_SET(c, &set);
-                    ++non_prime_count;
-                }
-            }
-        }
-    }
-};
-
-static const NonPrimeCpuTopology & get_non_prime_topology() {
-    static const NonPrimeCpuTopology topo;
-    return topo;
-}
-
-static bool pin_non_prime_enabled() {
-    return mobiinfer::android_env_flag_default_true("LLAMA_MOE_PIN_NON_PRIME");
-}
-
-static void apply_non_prime_cpumask(common_cpu_params & cp) {
-    if (!pin_non_prime_enabled()) {
-        return;
-    }
-    const auto & topo = get_non_prime_topology();
-    if (topo.non_prime_count < 4) {
-        return;
-    }
-    cpu_set_t allowed;
-    CPU_ZERO(&allowed);
-    if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0) {
-        return;
-    }
-    cpu_set_t effective;
-    CPU_ZERO(&effective);
-    CPU_AND(&effective, &topo.set, &allowed);
-
-    bool merged[GGML_MAX_N_THREADS] = {false};
-    int merged_count = 0;
-    for (int i = 0; i < GGML_MAX_N_THREADS && i < CPU_SETSIZE; ++i) {
-        if (CPU_ISSET(i, &effective) && (!cp.mask_valid || cp.cpumask[i])) {
-            merged[i] = true;
-            ++merged_count;
-        }
-    }
-    const int min_required = std::max(4, cp.n_threads);
-    if (merged_count < min_required) {
-        return;
-    }
-    for (int i = 0; i < GGML_MAX_N_THREADS; ++i) {
-        cp.cpumask[i] = merged[i];
-    }
-    cp.mask_valid = true;
-}
-#endif
-
-// Hexagon HTP FLASH_ATTN_EXT (HMX & HVX), SET_ROWS, GET_ROWS, and HADAMARD
-// natively accelerate F16 and Q8_0 KV caches; Q4_0 is unsupported on HTP.
-static bool parse_htp_kv_cache_type(const std::string & raw, ggml_type & out) {
-    std::string low = raw;
-    std::transform(low.begin(), low.end(), low.begin(),
-                   [](unsigned char c) { return (char) std::tolower(c); });
-    if (low == "f16" || low == "fp16") {
-        out = GGML_TYPE_F16;
-        return true;
-    }
-    if (low == "q8_0" || low == "q8") {
-        out = GGML_TYPE_Q8_0;
-        return true;
-    }
-    return false;
-}
-
 static void mobiinfer_pressure_owner_cb(llama_context * ctx, bool all_slots_idle) {
     mobiinfer::pressure_controller().worker_step(ctx, all_slots_idle);
 }
 
-static const std::string kThinkOpen = "\x3Cthink\x3E";
-static const std::string kThinkClose = "\x3C/think\x3E";
-
-static bool split_thinking_content(const std::string & raw, std::string & reasoning, std::string & content) {
-    const auto think_start = raw.find(kThinkOpen);
-    if (think_start == std::string::npos) {
-        return false;
-    }
-    const std::string body = raw.substr(think_start + kThinkOpen.size());
-    const auto think_end = body.find(kThinkClose);
-    if (think_end == std::string::npos) {
-        reasoning = body;
-        content.clear();
-    } else {
-        reasoning = body.substr(0, think_end);
-        content = body.substr(think_end + kThinkClose.size());
-        const auto first = content.find_first_not_of("\r\n");
-        content.erase(0, first == std::string::npos ? content.size() : first);
-    }
-    return true;
-}
-
 static_assert(mobiinfer::kSamplingRandomSeed == LLAMA_DEFAULT_SEED,
               "kSamplingRandomSeed must match LLAMA_DEFAULT_SEED");
-
-static std::string probe_experts_bundle(const std::string & experts_dir,
-                                        MoeMemoryProbe & probe,
-                                        int & min_quant_group_layers,
-                                        nlohmann::json & qwen3_entries) {
-    std::string arch;
-    min_quant_group_layers = 0;
-    std::error_code ec;
-    const std::filesystem::path root(experts_dir);
-    if (!std::filesystem::is_directory(root, ec)) {
-        return arch;
-    }
-    // 1. Read arch, expert_count, expert_used_count & quant-group sizes from manifest.json if present.
-    {
-        std::ifstream mf(root / "manifest.json");
-        if (mf) {
-            try {
-                auto j = nlohmann::json::parse(mf);
-                if (j.contains("model") && j["model"].is_object()) {
-                    const auto & m = j["model"];
-                    if (m.contains("arch") && m["arch"].is_string()) {
-                        arch = m["arch"].get<std::string>();
-                    }
-                    if (m.contains("expert_count") && m["expert_count"].is_number_integer()) {
-                        probe.n_expert = m["expert_count"].get<int>();
-                    }
-                    if (m.contains("expert_used_count") && m["expert_used_count"].is_number_integer()) {
-                        probe.n_expert_used = m["expert_used_count"].get<int>();
-                    }
-                }
-                if (j.contains("entries") && j["entries"].is_array()) {
-                    // Mirror llama-model.cpp quant grouping: (tensor_family, bytes_per_expert, quant_type).
-                    using group_key = std::tuple<std::string, int64_t, std::string>;
-                    std::map<group_key, std::set<int>> group_layers;
-                    for (const auto & item : j["entries"]) {
-                        if (!item.is_object()) continue;
-                        const std::string fam = item.value("tensor_family", std::string());
-                        if (fam != "ffn_gate_up_exps" && fam != "ffn_gate_exps" &&
-                            fam != "ffn_up_exps" && fam != "ffn_down_exps") {
-                            continue;
-                        }
-                        const int layer = item.value("layer", -1);
-                        const int64_t bpe = item.value("bytes_per_expert", int64_t(0));
-                        const std::string qtype = item.value("quant_type", std::string());
-                        if (layer < 0 || bpe <= 0 || qtype.empty()) continue;
-                        group_layers[{fam, bpe, qtype}].insert(layer);
-                    }
-                    if (arch == "qwen3moe" && j.value("backend_layout", "") == "hexagon-tiled-v1") {
-                        qwen3_entries = std::move(j["entries"]);
-                    }
-                    if (!group_layers.empty()) {
-                        int min_cnt = INT32_MAX;
-                        for (const auto & kv : group_layers) {
-                            min_cnt = std::min(min_cnt, (int) kv.second.size());
-                        }
-                        if (min_cnt != INT32_MAX && min_cnt > 0) {
-                            min_quant_group_layers = min_cnt;
-                        }
-                    }
-                }
-            } catch (...) {
-                // Non-fatal: keep defaults if manifest.json cannot be parsed.
-            }
-        }
-    }
-    // 2. Measure actual on-disk layer_NNN.bin sizes (handles Q2_K/Q3_K/Q4_K_M & mixed quant).
-    // llama-moe-slot skips trailing nextn_predict_layers (e.g. layer_040.bin on 41-layer
-    // Qwen3.5 / Sage MTP bundles) in non-MTP contexts, so exclude that unused MTP file
-    // from active layer count and expert RAM accounting.
-    int n_files = 0;
-    int64_t total_bytes = 0;
-    int64_t layer0_bytes = 0;
-    int64_t layer40_bytes = 0;
-    for (const auto & entry : std::filesystem::directory_iterator(root, ec)) {
-        if (!entry.is_regular_file(ec)) continue;
-        const std::string name = entry.path().filename().string();
-        if (name.size() < 10 || name.rfind("layer_", 0) != 0 ||
-            name.substr(name.size() - 4) != ".bin") {
-            continue;
-        }
-        const auto sz = (int64_t) entry.file_size(ec);
-        if (ec || sz <= 0) continue;
-        ++n_files;
-        total_bytes += sz;
-        if (name == "layer_000.bin") {
-            layer0_bytes = sz;
-        } else if (name == "layer_040.bin") {
-            layer40_bytes = sz;
-        }
-    }
-    if (n_files > 0) {
-        int active_files = n_files;
-        int64_t active_bytes = total_bytes;
-        if (n_files == 41 && layer40_bytes > 0 && (arch == "qwen35moe" || arch == "qwen4exp")) {
-            active_files = 40;
-            active_bytes = std::max<int64_t>(layer0_bytes, total_bytes - layer40_bytes);
-        }
-        probe.n_active_layers = active_files;
-        probe.total_expert_bytes = active_bytes;
-        probe.layer0_bytes = layer0_bytes > 0 ? layer0_bytes : (probe.total_expert_bytes / probe.n_active_layers);
-    }
-    return arch;
-}
 
 static bool apply_planned_window_envs(mobiinfer::ScopedEnvGuard & env_guard,
                                       int & cache_slots, int & prefetch,
@@ -614,20 +253,17 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
             LOGw("Dense server runtime: ignoring invalid runtime.json (%s)", runtime_json_err.c_str());
         }
 
-        int prop_cache_ram_mib = -1;
-        if (const int v = mobiinfer::android_prop_get_int("debug.mobiinfer.ubatch", -1); v >= 16 && v <= 1024) {
-            cfg_ubatch = v;
+        const auto common_props = mobiinfer::read_android_runtime_common_props();
+        int prop_cache_ram_mib = common_props.cache_ram_mib;
+        if (common_props.ubatch > 0) {
+            cfg_ubatch = common_props.ubatch;
         }
-        if (const std::string prop = mobiinfer::android_prop_get("debug.mobiinfer.kv_type"); !prop.empty()) {
-            cfg_cache_type_k = prop;
-            cfg_cache_type_v = prop;
+        if (!common_props.kv_type.empty()) {
+            cfg_cache_type_k = common_props.kv_type;
+            cfg_cache_type_v = common_props.kv_type;
         }
-        if (const std::string prop = mobiinfer::android_prop_get("debug.mobiinfer.kvsnap"); !prop.empty()) {
-            impl->kvsnap_enabled = (prop != "0" && prop != "false" && prop != "off");
-        }
-        if (const int v = mobiinfer::android_prop_get_int("debug.mobiinfer.cache_ram_mib", -1, /*allow_zero=*/true);
-                v >= 0 && v <= 8192) {
-            prop_cache_ram_mib = v;
+        if (common_props.has_kvsnap) {
+            impl->kvsnap_enabled = common_props.kvsnap;
         }
 
         struct stat st{};
@@ -706,22 +342,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
                 select_cpu_dense();
             }
         } else if (impl->backend_code == "vulkan") {
-            ggml_backend_dev_t vk0 = ggml_backend_dev_by_name("Vulkan0");
-            if (!vk0) {
-                const size_t n_dev = ggml_backend_dev_count();
-                for (size_t i = 0; i < n_dev; ++i) {
-                    ggml_backend_dev_t dev = ggml_backend_dev_get(i);
-                    if (!dev) continue;
-                    const char * name = ggml_backend_dev_name(dev);
-                    const auto type = ggml_backend_dev_type(dev);
-                    if (name && std::strncmp(name, "Vulkan", 6) == 0 &&
-                        (type == GGML_BACKEND_DEVICE_TYPE_GPU ||
-                         type == GGML_BACKEND_DEVICE_TYPE_IGPU)) {
-                        vk0 = dev;
-                        break;
-                    }
-                }
-            }
+            ggml_backend_dev_t vk0 = mobiinfer::find_vulkan_gpu_device();
             if (vk0) {
                 p.devices = {vk0, nullptr};
                 p.n_gpu_layers = dense_opts.n_gpu_layers;
@@ -746,7 +367,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
 
         const auto cpu_pol = mobiinfer::android_resolve_dense_cpu_thread_policy(
             impl->backend_code,
-            mobiinfer::android_prop_get("debug.mobiinfer.cpu_poll"));
+            mobiinfer::read_android_cpu_poll_prop());
         p.cpuparams.n_threads = p.cpuparams_batch.n_threads = cpu_pol.n_threads;
         p.cpuparams.poll = p.cpuparams_batch.poll = cpu_pol.poll;
 #ifdef __ANDROID__
@@ -1081,55 +702,52 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     }
 
     // Apply Android debug overrides for draft_n_max, draft_p_min, cache_slots, and elastic toggles.
+    const auto moe_props = mobiinfer::read_android_moe_runtime_props();
     {
-        if (const int v = mobiinfer::android_prop_get_int("debug.mobiinfer.draft_n_max", -1); v > 0 && v <= 15) {
-            cfg_draft_n_max = v;
+        if (moe_props.draft_n_max > 0) {
+            cfg_draft_n_max = moe_props.draft_n_max;
             LOGi("debug override: draft_n_max=%d", cfg_draft_n_max);
         }
-        if (const std::string prop = mobiinfer::android_prop_get("debug.mobiinfer.draft_p_min"); !prop.empty()) {
-            const float parsed = mobiinfer::android_prop_parse_float(prop, -1.0f);
-            if (parsed >= 0.0f) {
-                cfg_draft_p_min = parsed;
-                LOGi("debug override: draft_p_min=%.3f", cfg_draft_p_min);
-            }
+        if (moe_props.draft_p_min >= 0.0f) {
+            cfg_draft_p_min = moe_props.draft_p_min;
+            LOGi("debug override: draft_p_min=%.3f", cfg_draft_p_min);
         }
-        if (const int v = mobiinfer::android_prop_get_int("debug.mobiinfer.cache_slots", -1); v >= 8 && v <= 256) {
-            benchmark_cache_slots = v;
+        if (moe_props.cache_slots > 0) {
+            benchmark_cache_slots = moe_props.cache_slots;
             LOGi("debug override: cache_slots=%d", benchmark_cache_slots);
         }
-        if (const int v = mobiinfer::android_prop_get_int("debug.mobiinfer.ubatch", -1); v >= 16 && v <= 1024) {
-            cfg_ubatch = v;
+        if (moe_props.common.ubatch > 0) {
+            cfg_ubatch = moe_props.common.ubatch;
             LOGi("debug override: ubatch=%d", cfg_ubatch);
         }
-        if (const std::string prop = mobiinfer::android_prop_get("debug.mobiinfer.kv_type"); !prop.empty()) {
-            cfg_cache_type_k = prop;
-            cfg_cache_type_v = prop;
-            LOGi("debug override: kv_type=%s", prop.c_str());
+        if (!moe_props.common.kv_type.empty()) {
+            cfg_cache_type_k = moe_props.common.kv_type;
+            cfg_cache_type_v = moe_props.common.kv_type;
+            LOGi("debug override: kv_type=%s", moe_props.common.kv_type.c_str());
         }
-        if (const std::string prop = mobiinfer::android_prop_get("debug.mobiinfer.draft_kv_type"); !prop.empty()) {
-            cfg_draft_cache_type_k = prop;
-            cfg_draft_cache_type_v = prop;
-            LOGi("debug override: draft_kv_type=%s", prop.c_str());
+        if (!moe_props.draft_kv_type.empty()) {
+            cfg_draft_cache_type_k = moe_props.draft_kv_type;
+            cfg_draft_cache_type_v = moe_props.draft_kv_type;
+            LOGi("debug override: draft_kv_type=%s", moe_props.draft_kv_type.c_str());
         }
-        if (const std::string prop = mobiinfer::android_prop_get("debug.mobiinfer.kvsnap"); !prop.empty()) {
-            impl->kvsnap_enabled = (prop != "0" && prop != "false" && prop != "off");
+        if (moe_props.common.has_kvsnap) {
+            impl->kvsnap_enabled = moe_props.common.kvsnap;
             LOGi("debug override: kvsnap=%d", impl->kvsnap_enabled ? 1 : 0);
         }
-        if (const int v = mobiinfer::android_prop_get_int("debug.mobiinfer.kvsnap_max_entries", -1); v >= 1 && v <= 32) {
-            impl->kvsnap_max_entries = static_cast<size_t>(v);
+        if (moe_props.kvsnap_max_entries > 0) {
+            impl->kvsnap_max_entries = moe_props.kvsnap_max_entries;
             LOGi("debug override: kvsnap_max_entries=%zu", impl->kvsnap_max_entries);
         }
-        if (const int v = mobiinfer::android_prop_get_int("debug.mobiinfer.kvsnap_max_mb", -1); v >= 1 && v <= 1024) {
-            impl->kvsnap_max_bytes = static_cast<uint64_t>(v) * 1024ULL * 1024ULL;
-            LOGi("debug override: kvsnap_max_mb=%d", v);
+        if (moe_props.kvsnap_max_mb > 0) {
+            impl->kvsnap_max_bytes = static_cast<uint64_t>(moe_props.kvsnap_max_mb) * 1024ULL * 1024ULL;
+            LOGi("debug override: kvsnap_max_mb=%d", moe_props.kvsnap_max_mb);
         }
-        if (const std::string prop = mobiinfer::android_prop_get("debug.mobiinfer.kvsnap_dir"); !prop.empty()) {
-            impl->kvsnap_dir_override = prop;
-            LOGi("debug override: kvsnap_dir=%s", prop.c_str());
+        if (!moe_props.kvsnap_dir.empty()) {
+            impl->kvsnap_dir_override = moe_props.kvsnap_dir;
+            LOGi("debug override: kvsnap_dir=%s", moe_props.kvsnap_dir.c_str());
         }
-        if (const int v = mobiinfer::android_prop_get_int("debug.mobiinfer.cache_ram_mib", -1, /*allow_zero=*/true);
-                v >= 0 && v <= 8192) {
-            prop_cache_ram_mib = v;
+        if (moe_props.common.cache_ram_mib >= 0) {
+            prop_cache_ram_mib = moe_props.common.cache_ram_mib;
             LOGi("debug override: cache_ram_mib=%d", prop_cache_ram_mib);
         }
     }
@@ -1153,8 +771,8 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
         if (cfg_shared_pf_dec_pool) env.set("LLAMA_MOE_SHARED_PF_DEC_POOL", "1");
         else env.set("LLAMA_MOE_SHARED_PF_DEC_POOL", "0");
     }
-    if (const std::string prop = mobiinfer::android_prop_get("debug.mobiinfer.dynamic_window"); !prop.empty()) {
-        dynamic_window = prop != "0" && prop != "unset";
+    if (moe_props.has_dynamic_window) {
+        dynamic_window = moe_props.dynamic_window;
     }
     (void) has_cfg_dynamic_window;
     if (!dynamic_window) {
@@ -1168,9 +786,9 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     mobiinfer::android_apply_prop_overrides(
         env, mobiinfer::kMoePreSlabPropOverrides,
         [&](const char * prop, const char * env_name, const std::string & val) {
-            if (std::strcmp(prop, "debug.mobiinfer.shared_pf_dec_pool") == 0) {
+            if (std::strcmp(prop, mobiinfer::prop_keys::kSharedPfDecPool) == 0) {
                 explicit_shared_pf_prop = true;
-            } else if (std::strcmp(prop, "debug.mobiinfer.chunk_paging") == 0) {
+            } else if (std::strcmp(prop, mobiinfer::prop_keys::kChunkPaging) == 0) {
                 explicit_chunk_paging_prop = true;
             }
             log_debug_env_override(prop, env_name, val);
@@ -1725,7 +1343,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     p.n_ctx_checkpoints = cfg_ctx_checkpoints;
     // Disable upstream's 8 GiB RAM prompt cache by default on Android so
     // serialized KV+GDN states cannot accumulate outside moe_memory budgets;
-    // explicit runtime.json (`cache_ram_mib`) or `debug.mobiinfer.cache_ram_mib`
+    // explicit runtime.json (`cache_ram_mib`) or cache_ram_mib debug property
     // overrides still take precedence.
     p.cache_ram_mib = mobiinfer::resolve_android_cache_ram_mib(
             config_had_cache_ram_mib, cfg_cache_ram_mib, prop_cache_ram_mib);
@@ -1747,9 +1365,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     p.fit_params = false;
     p.warmup = false;
     p.ctx_shift = false;
-    const int parsed_cpu_poll = mobiinfer::android_prop_get_int(
-            "debug.mobiinfer.cpu_poll", 0, /*allow_zero=*/true);
-    const uint32_t cpu_poll = static_cast<uint32_t>(std::clamp(parsed_cpu_poll, 0, 100));
+    const uint32_t cpu_poll = mobiinfer::read_android_cpu_poll_clamped();
     p.cpuparams.n_threads = p.cpuparams_batch.n_threads = 4;
     p.cpuparams.poll = p.cpuparams_batch.poll = cpu_poll;
 #ifdef __ANDROID__
@@ -1872,7 +1488,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
                 if (probe.low_ram_slimming && p.speculative.draft.n_max >= 2 && !eff_ddtree.enabled) {
                     set_default_env("LLAMA_GDN_DEFERRED_COMMIT", "1");
                 }
-                apply_debug_env_override(env, "debug.mobiinfer.gdn_deferred_commit", "LLAMA_GDN_DEFERRED_COMMIT");
+                apply_debug_env_override(env, mobiinfer::prop_keys::kGdnDeferredCommit, "LLAMA_GDN_DEFERRED_COMMIT");
             }
             const int req_verify_rows = mobiinfer::resolve_effective_verify_rows(
                 p.speculative.draft.n_max, eff_ddtree.enabled, eff_ddtree.effective_max_rows());
@@ -2145,7 +1761,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     // Optional static hot-expert table (one layer per line, expert ids).
     // Default LLAMA_MOE_PREWARM_PIN=0 so prewarm warms the initial window
     // without permanently pinning slots against LRU eviction across language
-    // or domain shifts (unless overridden by env or debug.mobiinfer.prewarm_pin).
+    // or domain shifts (unless overridden by env or prewarm_pin debug property).
     // Relative paths resolve against the model directory.
     if (!cfg_prewarm.empty()) {
         const std::string p = cfg_prewarm.front() == '/'
@@ -2155,7 +1771,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
         env.unset("LLAMA_MOE_PREWARM");
     }
     env.set_if_unset("LLAMA_MOE_PREWARM_PIN", "0");
-    apply_debug_env_override(env, "debug.mobiinfer.prewarm_pin", "LLAMA_MOE_PREWARM_PIN");
+    apply_debug_env_override(env, mobiinfer::prop_keys::kPrewarmPin, "LLAMA_MOE_PREWARM_PIN");
     env.set_int("LLAMA_MOE_IO_THREADS", io_threads);
     env.set_bool("LLAMA_MOE_LOOKAHEAD_PREFETCH", prefetch > 0);
     env.set_int("LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH", prefetch);
@@ -2178,10 +1794,15 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
         const auto ms=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
         nlohmann::json config={{"version",1},{"cache_slots",impl->cache_slots},{"prefetch",prefetch},
             {"io_threads",io_threads},{"ready",impl->ready},{"refresh",impl->refresh},{"configured_ms",ms},{"complete",true}};
-        const std::string trace_cfg_path = mobiinfer::pressure_controller().get_files_dir() + "/q4-expert-config.json";
-        std::ofstream config_file(trace_cfg_path, std::ios::trunc);
-        config_file << config.dump() << "\n";config_file.close();
-        if (!config_file)throw std::runtime_error("failed to persist traced expert configuration");
+        const std::string files_dir = mobiinfer::pressure_controller().get_files_dir();
+        if (files_dir.empty()) {
+            LOG_WRN("MoE trace output skipped because Context.filesDir was not injected");
+        } else {
+            const std::string trace_cfg_path = files_dir + "/q4-expert-config.json";
+            std::ofstream config_file(trace_cfg_path, std::ios::trunc);
+            config_file << config.dump() << "\n";config_file.close();
+            if (!config_file)throw std::runtime_error("failed to persist traced expert configuration");
+        }
     }
     env.set_int("LLAMA_MOE_PREFILL_WARM_ROWS", cfg_prefill_warm_rows);
     if (cfg_prefill_warm_rank_first) {
@@ -2719,31 +2340,16 @@ bool MoeRuntime::start() {
         // server has no attached ggml threadpool, so cpuparams.poll alone
         // cannot set libomp's per-thread wait policy.
         const auto cpu_policy = mobiinfer::android_resolve_dense_cpu_thread_policy(
-            impl->backend_code, mobiinfer::android_prop_get("debug.mobiinfer.cpu_poll"));
+            impl->backend_code, mobiinfer::read_android_cpu_poll_prop());
         const int blocktime_ms = mobiinfer::android_worker_blocktime_ms(
-            cpu_policy, !mobiinfer::android_prop_get("debug.mobiinfer.kmp_blocktime").empty(),
+            cpu_policy, !mobiinfer::read_android_kmp_blocktime_prop().empty(),
             mobiinfer::android_env_get("OMP_WAIT_POLICY"));
         const mobiinfer::ScopedOpenmpBlocktime worker_blocktime(
             blocktime_ms > 0, blocktime_ms, 0,
             reinterpret_cast<mobiinfer::ScopedOpenmpBlocktime::SetFn>(dlsym(RTLD_DEFAULT, "kmp_set_blocktime")),
             reinterpret_cast<mobiinfer::ScopedOpenmpBlocktime::GetFn>(dlsym(RTLD_DEFAULT, "kmp_get_blocktime")));
-        if (cpu_policy.pin_non_prime && pin_non_prime_enabled()) {
-            const auto & topo = get_non_prime_topology();
-            if (topo.non_prime_count >= 4) {
-                cpu_set_t allowed;
-                CPU_ZERO(&allowed);
-                if (sched_getaffinity(0, sizeof(allowed), &allowed) == 0) {
-                    cpu_set_t effective;
-                    CPU_ZERO(&effective);
-                    CPU_AND(&effective, &topo.set, &allowed);
-                    const int eff_count = CPU_COUNT(&effective);
-                    if (eff_count >= 4) {
-                        const int rc = sched_setaffinity(0, sizeof(effective), &effective);
-                        LOGi("MoE runtime: inference worker pinned to %d non-prime CPUs (rc=%d)",
-                             eff_count, rc);
-                    }
-                }
-            }
+        if (cpu_policy.pin_non_prime) {
+            pin_current_thread_non_prime();
         }
 #endif
         try {
@@ -2778,664 +2384,3 @@ bool MoeRuntime::start() {
     return true;
 }
 
-const std::string & MoeRuntime::backendCode() const { return impl->backend_code; }
-
-std::string MoeRuntime::lastError() const { return impl->last_error; }
-
-void MoeRuntime::setThinking(bool enabled) {
-    // Thread-safe atomic update: may be called from Android main/UI thread while
-    // llamaDispatcher runs setSystemPrompt()/submit(). Both sample `thinking` once
-    // and include it in the `.kvsnap` fingerprint key, so toggles naturally miss
-    // any preloaded key without mutating llamaDispatcher-owned strings.
-    impl->thinking.store(enabled, std::memory_order_release);
-}
-
-void MoeRuntime::setSamplingTemperature(float temp) {
-    const float sanitized = mobiinfer::sanitize_ui_sampling_temperature(temp);
-    impl->sampling_temp.store(sanitized, std::memory_order_release);
-    if (impl->runtime_sampling_override.has_temp) {
-        LOGi("MoE runtime: sampling temp updated to %.1f (overridden by runtime.json temp=%.2f)",
-             (double) sanitized, (double) impl->runtime_sampling_override.temp);
-    } else {
-        LOGi("MoE runtime: sampling temp updated to %.1f", (double) sanitized);
-    }
-}
-
-bool MoeRuntime::setResidualProjection(const std::string & path, float scale) {
-    if (!std::isfinite(scale) || scale < 0.0f) {
-        return false;
-    }
-    if (scale > 0.0f && path.empty()) {
-        return false;
-    }
-
-    if (impl->server && impl->worker.joinable()) {
-        // Dispatch through server_context's task queue onto impl->worker (strictly
-        // at an idle turn boundary; never hold residual_proj_mtx across rd.next()).
-        bool state_changed = false;
-        const bool ok = impl->run_set_residual_proj_sync(path, scale, &state_changed);
-        if (!ok) {
-            LOGw("MoE runtime: worker failed to apply residual projection (scale=%.2f)", (double) scale);
-            return false;
-        }
-        {
-            std::lock_guard<std::mutex> lock(impl->residual_proj_mtx);
-            if (scale == 0.0f) {
-                impl->residual_proj_scale = 0.0f;
-                if (!path.empty()) {
-                    impl->residual_proj_path = path;
-                }
-            } else {
-                impl->residual_proj_path = path;
-                impl->residual_proj_scale = scale;
-            }
-        }
-        if (state_changed) {
-            impl->kvsnap_preloaded_key.clear();
-            impl->kvsnap_preloaded_prefix.clear();
-        }
-        LOGi("MoE runtime: residual projection applied on worker (scale=%.2f, state_changed=%d)",
-             (double) scale, state_changed ? 1 : 0);
-        return true;
-    }
-
-    std::lock_guard<std::mutex> lock(impl->residual_proj_mtx);
-    if (scale == 0.0f) {
-        impl->residual_proj_scale = 0.0f;
-        if (!path.empty()) {
-            impl->residual_proj_path = path;
-        }
-    } else {
-        impl->residual_proj_path = path;
-        impl->residual_proj_scale = scale;
-    }
-    return true;
-}
-
-bool MoeRuntime::setImageTokenLimits(int min_tokens, int max_tokens) {
-    const int eff_max = max_tokens > 0 ? max_tokens : 64;
-    const int eff_min = min_tokens > 0 ? std::min(min_tokens, eff_max) : -1;
-    impl->image_min_tokens = min_tokens;
-    impl->image_max_tokens = max_tokens;
-    impl->params.image_min_tokens = eff_min;
-    impl->params.image_max_tokens = eff_max;
-
-    if (impl->server && impl->worker.joinable()) {
-        bool applied_live = false;
-        const bool ok = impl->run_set_image_token_limits_sync(eff_min, eff_max, &applied_live);
-        LOGi("MoE runtime: image token limits updated on worker (%d..%d, ok=%d, live_mctx=%d)",
-             eff_min, eff_max, ok ? 1 : 0, applied_live ? 1 : 0);
-        return ok;
-    }
-
-    LOGi("MoE runtime: image token limits stored for next start (%d..%d)", eff_min, eff_max);
-    return true;
-}
-
-void MoeRuntime::setSystemPrompt(const std::string & text) {
-    impl->cancel_requested.store(false, std::memory_order_release);
-    common_chat_msg msg;
-    msg.role = "system";
-    msg.content = text;
-    impl->messages.push_back(std::move(msg));
-
-    // Preload a validated `.kvsnap` right when a fresh conversation sets its
-    // system prompt (before the user even finishes typing) so submit() pays
-    // 0 ms disk I/O. On cache miss, do NOT block here — Turn 1 submit() will
-    // prefill and persist atomically.
-    if (impl->is_sysprompt_kvsnap_enabled() && impl->kvsnap_store && impl->kvsnap_fresh_conversation &&
-        impl->messages.size() == 1 && !text.empty() && !impl->vision_loaded &&
-        !impl->reader && impl->server && impl->worker.joinable() && !impl->failed()) {
-        const bool enable_thinking = impl->thinking.load(std::memory_order_acquire);
-        std::string sys_prefix;
-        std::string key;
-        if (impl->build_sysprompt_kvsnap_key(text, enable_thinking, sys_prefix, key)) {
-            mobiinfer::KvSnapEntry entry{};
-            if (impl->kvsnap_store->lookup_and_validate(key, entry)) {
-                const uint64_t ext_seq_before = impl->slot_external_seq.load(std::memory_order_acquire);
-                size_t n_toks = 0;
-                size_t n_bytes = 0;
-                double load_ms = 0.0;
-                if (impl->run_slot_restore_sync(entry.snap_path, key, n_toks, n_bytes, load_ms)) {
-                    if (impl->slot_external_seq.load(std::memory_order_acquire) == ext_seq_before) {
-                        impl->kvsnap_preloaded_key = key;
-                        impl->kvsnap_preloaded_prefix = sys_prefix;
-                        impl->kvsnap_preloaded_ext_seq = ext_seq_before;
-                        impl->kvsnap_preloaded_tokens = static_cast<int32_t>(n_toks);
-                        impl->kvsnap_preloaded_load_ms = load_ms;
-                        impl->cache_prompt = true;
-                        LOGi("MoE runtime: kvsnap preload HIT key=%.12s tokens=%zu bytes=%zu load_ms=%.1f",
-                             key.c_str(), n_toks, n_bytes, load_ms);
-                    } else {
-                        impl->kvsnap_preloaded_key.clear();
-                        impl->kvsnap_preloaded_prefix.clear();
-                        impl->cache_prompt = false;
-                    }
-                } else {
-                    LOGw("MoE runtime: kvsnap preload restore failed for key=%.12s; invalidating and falling back",
-                         key.c_str());
-                    impl->kvsnap_store->invalidate(key);
-                    impl->kvsnap_preloaded_key.clear();
-                    impl->kvsnap_preloaded_prefix.clear();
-                    impl->cache_prompt = false;
-                }
-            }
-        }
-    }
-}
-
-void MoeRuntime::addImage(const uint8_t * data, size_t size) {
-    if (impl->reader) throw std::runtime_error("Cannot attach an image during generation");
-    impl->files.emplace_back(data, data + size);
-    impl->pending_media += get_media_marker();
-}
-
-void MoeRuntime::submit(const std::string & text, int n_predict) {
-    impl->check_worker();
-    if (impl->reader) throw std::runtime_error("A completion is already active");
-    // Clear prior turn's native diagnostics at submit() entry so any pre-slot
-    // failure (vision reload, template error, early cancel) never leaks Turn N-1.
-    {
-        std::lock_guard<std::mutex> lock(impl->kv_snapshot_mtx);
-        if (impl->kv_snap_server) {
-            impl->kv_snap_server->clear_last_request_diagnostics();
-        }
-    }
-    {
-        std::lock_guard<std::mutex> lock(impl->last_diag_mtx);
-        impl->last_sysprompt_kvsnap_status = "not_applicable";
-        impl->last_sysprompt_kvsnap_tokens = 0;
-        impl->last_sysprompt_kvsnap_ms     = 0.0;
-        impl->last_submit_was_legacy_jni   = true;
-        impl->last_legacy_ttft_ms          = 0.0;
-    }
-    if (!impl->files.empty() && !impl->vision_loaded) {
-        if (impl->vision_path.empty()) {
-            throw std::runtime_error("Image input requires an mmproj model");
-        }
-        std::ifstream projector(impl->vision_path, std::ios::binary);
-        if (!projector) {
-            throw std::runtime_error("Missing mmproj model: " + impl->vision_path);
-        }
-        // Multimodal slots, positions and DSpark state are initialized together
-        // by server_context. Recreate them before submitting any image tokens.
-        // Release the text runtime first so two target/draft models never coexist.
-        LOGi("MoE runtime: first image: switching to vision runtime; preserving chat history");
-        stopLocalApi();
-        impl->stop_boot_pacer();
-        auto & pressure = mobiinfer::pressure_controller();
-        pressure.set_elastic(false);
-        pressure.set_kv_paged(false);
-        impl->server->terminate();
-        if (impl->worker.joinable()) impl->worker.join();
-        impl->server->set_moe_pressure_owner_cb(nullptr);
-        impl->reset_server_safely();
-        impl->cache_prompt = false;
-        impl->kvsnap_fresh_conversation = false;
-        impl->kvsnap_preloaded_key.clear();
-        impl->kvsnap_preloaded_prefix.clear();
-        impl->params.mmproj.path = impl->vision_path;
-        MoeMemoryProbe vp{};
-        MoeMemoryPlan vplan{};
-        if (impl->apply_vision_memory_budget("vision reload", /*require_known_mmproj_bytes=*/false, vp, vplan)) {
-            LOGi("MoE runtime: vision reload: stepping MoE cache to W=%d (cache=%d + prefetch=%d, K=%d cs=%d) for mmproj headroom",
-                 impl->cache_slots + impl->prefetch, impl->cache_slots, impl->prefetch,
-                 vplan.chunk.k, vplan.chunk.chunk_slots);
-        }
-        try {
-            if (!start()) {
-                const std::string detail = impl->last_error;
-                throw std::runtime_error(detail.empty()
-                    ? std::string("Failed to load vision runtime")
-                    : ("Failed to load vision runtime: " + detail));
-            }
-        } catch (const std::exception & e) {
-            impl->fail_worker(e.what());
-            throw;
-        } catch (...) {
-            impl->fail_worker("Failed to load vision runtime");
-            throw;
-        }
-    }
-    std::string effective_text = text;
-    if (!impl->benchmark_prompt_files.empty()) {
-        const size_t idx = std::min(impl->benchmark_turn_idx, impl->benchmark_prompt_files.size() - 1);
-        impl->benchmark_turn_idx++;
-        const std::string & pfile = impl->benchmark_prompt_files[idx];
-        const std::string full_path = (!pfile.empty() && pfile[0] == '/') ? pfile : (impl->directory + "/" + pfile);
-        std::ifstream ifs(full_path, std::ios::binary);
-        if (ifs) {
-            std::string loaded((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-            while (!loaded.empty() && (loaded.back() == '\n' || loaded.back() == '\r')) loaded.pop_back();
-            if (!loaded.empty()) {
-                LOGi("MoE runtime: benchmark_prompt_file[%zu]: %s (%zu bytes)", idx, full_path.c_str(), loaded.size());
-                effective_text = std::move(loaded);
-            }
-        } else {
-            LOGw("MoE runtime: benchmark_prompt_file not found: %s", full_path.c_str());
-        }
-    }
-    common_chat_msg msg;
-    msg.role = "user";
-    msg.content = impl->pending_media + effective_text;
-    impl->pending_media.clear();
-    impl->last_performance_stats = {0.0, 0.0, 0.0, 0.0, 0.0};
-    impl->context_truncated = false;
-    impl->reasoning_started = false;
-    impl->reasoning_closed = false;
-    impl->messages.push_back(std::move(msg));
-    impl->cancel_requested.store(false, std::memory_order_release);
-    const bool enable_thinking = impl->thinking.load(std::memory_order_acquire);
-    const auto meta = impl->server->get_meta();
-    common_chat_templates_inputs inputs;
-    inputs.messages = impl->messages;
-    inputs.use_jinja = meta.chat_params.use_jinja;
-    inputs.add_generation_prompt = true;
-    inputs.enable_thinking = enable_thinking;
-    inputs.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
-    auto formatted = common_chat_templates_apply(meta.chat_params.tmpls.get(), inputs);
-    impl->request_start = ggml_time_ms();
-    impl->first_token = 0;
-    // Mark active before any `.kvsnap` save/restore so the idle progressive-boot
-    // pacer never injects chunk expansion into the TTFT critical path.
-    impl->request_active.store(true, std::memory_order_release);
-    struct SubmitActiveGuard {
-        std::atomic<bool> * flag = nullptr;
-        ~SubmitActiveGuard() {
-            if (flag) {
-                flag->store(false, std::memory_order_release);
-            }
-        }
-    } active_guard{&impl->request_active};
-
-    // Feature #3A: System Prompt `.kvsnap` persistence on fresh text conversations.
-    // On HIT, slot 0 already holds the system prompt KV+GDN state (preloaded in
-    // setSystemPrompt() or restored here) so the user turn skips system prefill.
-    // On MISS, prefill only the system prefix (n_predict=0), atomically save to
-    // `<cache_dir>/kvsnap/<sha256>.kvsnap`, and immediately reuse it for this turn.
-    std::string sys_kvsnap_status = "not_applicable";
-    int32_t     sys_kvsnap_tokens = 0;
-    double      sys_kvsnap_ms     = 0.0;
-    if (impl->kvsnap_fresh_conversation) {
-        const bool eligible =
-            impl->is_sysprompt_kvsnap_enabled() && impl->kvsnap_store &&
-            !impl->vision_loaded && impl->files.empty() &&
-            impl->messages.size() == 2 &&
-            impl->messages[0].role == "system" &&
-            !impl->messages[0].content.empty();
-        if (eligible) {
-            std::string sys_prefix;
-            std::string key;
-            if (impl->build_sysprompt_kvsnap_key(impl->messages[0].content, enable_thinking, sys_prefix, key) &&
-                formatted.prompt.size() > sys_prefix.size() &&
-                formatted.prompt.rfind(sys_prefix, 0) == 0) {
-                const bool preload_intact =
-                    impl->kvsnap_preloaded_key == key &&
-                    impl->kvsnap_preloaded_prefix == sys_prefix &&
-                    impl->kvsnap_preloaded_ext_seq == impl->slot_external_seq.load(std::memory_order_acquire);
-                if (preload_intact) {
-                    impl->cache_prompt = true;
-                    sys_kvsnap_status = "hit_preloaded";
-                    sys_kvsnap_tokens = impl->kvsnap_preloaded_tokens;
-                    sys_kvsnap_ms     = impl->kvsnap_preloaded_load_ms;
-                    LOGi("MoE runtime: kvsnap HIT (preloaded) key=%.12s", key.c_str());
-                } else {
-                    // Any stale preloaded state for another key/thinking mode/API turn must not be reused.
-                    impl->cache_prompt = false;
-                    mobiinfer::KvSnapEntry entry{};
-                    bool restored = false;
-                    if (impl->kvsnap_store->lookup_and_validate(key, entry)) {
-                        size_t n_toks = 0;
-                        size_t n_bytes = 0;
-                        double load_ms = 0.0;
-                        if (impl->run_slot_restore_sync(entry.snap_path, key, n_toks, n_bytes, load_ms)) {
-                            impl->cache_prompt = true;
-                            restored = true;
-                            sys_kvsnap_status = "hit_on_submit";
-                            sys_kvsnap_tokens = static_cast<int32_t>(n_toks);
-                            sys_kvsnap_ms     = load_ms;
-                            LOGi("MoE runtime: kvsnap HIT (on-submit) key=%.12s tokens=%zu bytes=%zu load_ms=%.1f",
-                                 key.c_str(), n_toks, n_bytes, load_ms);
-                        } else if (!impl->is_cancelled_or_failed()) {
-                            sys_kvsnap_status = "failed_invalidated";
-                            LOGw("MoE runtime: kvsnap restore failed for key=%.12s; invalidating and falling back",
-                                 key.c_str());
-                            impl->kvsnap_store->invalidate(key);
-                        }
-                    }
-                    if (!restored && !impl->is_cancelled_or_failed() &&
-                        impl->run_sysprompt_prefill_and_save_sync(sys_prefix, key)) {
-                        impl->cache_prompt = true;
-                        if (sys_kvsnap_status == "not_applicable") {
-                            sys_kvsnap_status = "saved";
-                        }
-                    } else if (!restored && sys_kvsnap_status == "not_applicable") {
-                        sys_kvsnap_status = "miss";
-                    }
-                }
-            } else if (!impl->kvsnap_preloaded_key.empty()) {
-                // Template rewrote the system prefix dynamically; do not reuse preloaded slot.
-                impl->cache_prompt = false;
-                sys_kvsnap_status = "skip_prefix_mismatch";
-            }
-        } else if (!impl->kvsnap_preloaded_key.empty()) {
-            impl->cache_prompt = false;
-            sys_kvsnap_status = "skip_ineligible";
-        }
-        impl->kvsnap_fresh_conversation = false;
-        impl->kvsnap_preloaded_key.clear();
-        impl->kvsnap_preloaded_prefix.clear();
-    }
-    {
-        std::lock_guard<std::mutex> lock(impl->last_diag_mtx);
-        impl->last_sysprompt_kvsnap_status = std::move(sys_kvsnap_status);
-        impl->last_sysprompt_kvsnap_tokens = sys_kvsnap_tokens;
-        impl->last_sysprompt_kvsnap_ms     = sys_kvsnap_ms;
-        impl->last_submit_was_legacy_jni   = true;
-        impl->last_legacy_ttft_ms          = 0.0;
-    }
-
-    if (impl->is_cancelled_or_failed()) {
-        return;
-    }
-
-    impl->reader = std::make_unique<server_response_reader>(impl->server->get_response_reader());
-    server_task task(SERVER_TASK_TYPE_COMPLETION);
-    task.id = impl->reader->get_new_id();
-    task.cli = true;
-    task.cli_prompt = formatted.prompt;
-    task.cli_files = impl->files;
-    task.params.n_predict = impl->benchmark_max_tokens > 0 ? impl->benchmark_max_tokens : n_predict;
-    task.params.stream = true;
-    task.params.return_progress = true;
-    task.params.cache_prompt = impl->cache_prompt;
-    impl->cache_prompt = true;
-    task.params.timings_per_token = true;
-    task.params.sampling = impl->params.sampling;
-    impl->apply_effective_sampling(task.params.sampling);
-    task.params.speculative = impl->params.speculative;
-    task.params.chat_parser_params = common_chat_parser_params(formatted);
-    if (!formatted.parser.empty()) task.params.chat_parser_params.parser.load(formatted.parser);
-    LOGi("MoE runtime: request: vision=%s dspark=%d images=%zu max_tokens=%d temp=%.2f",
-         impl->vision_htp.load(std::memory_order_acquire) ? "HTP" : "CPU", impl->dspark, impl->files.size(), n_predict,
-         (double) task.params.sampling.temp);
-    impl->reader->post_task(std::move(task));
-    active_guard.flag = nullptr; // Ownership transferred to active request until finish().
-}
-
-std::string MoeRuntime::next(bool & done, const PrefillProgressCallback & on_progress) {
-    done = false;
-    if (!impl->reader) { done = true; return {}; }
-    impl->check_worker();
-    while (auto result = impl->reader->next([this] { return impl->failed(); })) {
-        if (result->is_error()) {
-            const auto error = result->to_json().dump();
-            impl->finish();
-            throw std::runtime_error(error);
-        }
-        if (auto * partial = dynamic_cast<server_task_result_cmpl_partial *>(result.get())) {
-            if (partial->is_progress) {
-                if (on_progress && partial->progress.total > 0) {
-                    PrefillProgress prog{};
-                    prog.processed = partial->progress.processed;
-                    prog.total     = partial->progress.total;
-                    prog.cache     = partial->progress.cache;
-                    prog.time_ms   = partial->progress.time_ms;
-                    on_progress(prog);
-                }
-                continue;
-            }
-            std::string chunk;
-            for (const auto & diff : partial->oaicompat_msg_diffs) {
-                if (!diff.reasoning_content_delta.empty()) {
-                    if (!impl->reasoning_started) {
-                        chunk += kThinkOpen + "\n";
-                        impl->reasoning_started = true;
-                    }
-                    impl->reasoning += diff.reasoning_content_delta;
-                    chunk += diff.reasoning_content_delta;
-                }
-                if (!diff.content_delta.empty()) {
-                    if (impl->reasoning_started && !impl->reasoning_closed) {
-                        chunk += "\n" + kThinkClose + "\n";
-                        impl->reasoning_closed = true;
-                    }
-                    impl->response += diff.content_delta;
-                    chunk += diff.content_delta;
-                }
-            }
-            if (!chunk.empty()) {
-                if (!impl->first_token) {
-                    impl->first_token = ggml_time_ms();
-                    LOGi("MoE runtime: first_token_ms=%lld", (long long)(impl->first_token - impl->request_start));
-                }
-                return chunk;
-            }
-        }
-        if (auto * final = dynamic_cast<server_task_result_cmpl_final *>(result.get())) {
-            impl->last_performance_stats = {
-                final->timings.prompt_ms,
-                static_cast<double>(final->timings.prompt_n),
-                final->timings.predicted_ms,
-                static_cast<double>(final->timings.predicted_n),
-                final->timings.vision_encode_ms
-            };
-            impl->context_truncated = final->truncated;
-            const int64_t wall = ggml_time_ms() - impl->request_start;
-            const int64_t ttft = impl->first_token ? impl->first_token - impl->request_start : -1;
-            {
-                std::lock_guard<std::mutex> lock(impl->last_diag_mtx);
-                impl->last_legacy_ttft_ms = ttft > 0 ? static_cast<double>(ttft) : final->timings.prompt_ms;
-            }
-            json record = {
-                {"vision_htp", impl->vision_htp.load(std::memory_order_acquire)}, {"dspark", impl->dspark},
-                {"label", impl->label}, {"images", impl->files.size()},
-                {"wall_ms", wall}, {"ttft_ms", ttft},
-                {"timings", final->timings.to_json()}, {"response", impl->response}
-            };
-            std::ofstream(impl->directory + "/benchmark.jsonl", std::ios::app) << record.dump() << '\n';
-            common_log_flush(common_log_main());
-            LOGi("MoE runtime: BENCH vision=%s dspark=%d wall_ms=%lld ttft_ms=%lld timings=%s",
-                 impl->vision_htp.load(std::memory_order_acquire) ? "HTP" : "CPU", impl->dspark,
-                 (long long)(ggml_time_ms() - impl->request_start),
-                 (long long)(impl->first_token ? impl->first_token - impl->request_start : -1),
-                 final->timings.to_json().dump().c_str());
-            impl->finish();
-            done = true;
-            return {};
-        }
-    }
-    impl->finish();
-    impl->check_worker();
-    done = true;
-    return {};
-}
-
-void MoeRuntime::cancel() {
-    impl->cancel_requested.store(true, std::memory_order_release);
-    if (impl->server) {
-        impl->server->wakeup();
-    }
-    impl->finish();
-}
-
-void MoeRuntime::reset() {
-    cancel();
-    impl->messages.clear();
-    impl->files.clear();
-    impl->pending_media.clear();
-    // SLOT_ERASE rejects multimodal contexts. The next completion instead starts
-    // with n_past=0, which clears both target and draft state on the server thread.
-    impl->cache_prompt = false;
-    impl->kvsnap_fresh_conversation = true;
-    impl->kvsnap_preloaded_key.clear();
-    impl->kvsnap_preloaded_prefix.clear();
-}
-
-void MoeRuntime::restore(const std::vector<RestoreTurn> & turns) {
-    cancel();
-    impl->messages.clear();
-    impl->files.clear();
-    impl->pending_media.clear();
-    impl->response.clear();
-    for (const auto & turn : turns) {
-        common_chat_msg msg;
-        msg.role = turn.role;
-        std::string content = turn.text;
-        if (turn.role == "assistant") {
-            std::string reasoning;
-            std::string answer;
-            if (split_thinking_content(content, reasoning, answer)) {
-                msg.reasoning_content = std::move(reasoning);
-                content = std::move(answer);
-            }
-        }
-        // Media markers must precede the turn's text, one per attached image,
-        // mirroring addImage()/submit(). The server maps markers to cli_files
-        // positionally, so the file order must match the marker order.
-        for (const auto & image : turn.images) {
-            content = std::string(get_media_marker()) + content;
-            impl->files.emplace_back(image.begin(), image.end());
-        }
-        msg.content = std::move(content);
-        impl->messages.push_back(std::move(msg));
-    }
-    // Force the next submit() to evaluate the whole restored history instead
-    // of trying to reuse a (now stale) KV prefix.
-    impl->cache_prompt = false;
-    impl->kvsnap_fresh_conversation = false;
-    impl->kvsnap_preloaded_key.clear();
-    impl->kvsnap_preloaded_prefix.clear();
-    LOGi("MoE runtime: restore: %zu turns, %zu images", turns.size(), impl->files.size());
-}
-
-void MoeRuntime::resetPerformanceStats() {
-    impl->last_performance_stats = {0.0, 0.0, 0.0, 0.0, 0.0};
-    {
-        std::lock_guard<std::mutex> lock(impl->kv_snapshot_mtx);
-        if (impl->kv_snap_server) {
-            impl->kv_snap_server->clear_last_request_diagnostics();
-        }
-    }
-    {
-        std::lock_guard<std::mutex> lock(impl->last_diag_mtx);
-        impl->last_sysprompt_kvsnap_status = "not_applicable";
-        impl->last_sysprompt_kvsnap_tokens = 0;
-        impl->last_sysprompt_kvsnap_ms     = 0.0;
-        impl->last_submit_was_legacy_jni   = false;
-        impl->last_legacy_ttft_ms          = 0.0;
-    }
-}
-
-std::array<double, 5> MoeRuntime::performanceStats() const {
-    return impl->last_performance_stats;
-}
-
-std::string MoeRuntime::lastRequestDiagnosticsJson() const {
-    // Acquire kv_snapshot_mtx to read kv_snap_server safely against reset_server_safely().
-    // Lock order: kv_snapshot_mtx -> server_context::last_request_diag_mtx (never reversed).
-    result_mobi_diagnostics diag{};
-    {
-        std::lock_guard<std::mutex> lock(impl->kv_snapshot_mtx);
-        if (!impl->kv_snap_server) {
-            return "{}";
-        }
-        diag = impl->kv_snap_server->get_last_request_diagnostics();
-    }
-    if (!diag.present) {
-        return "{}";
-    }
-    nlohmann::ordered_json j = diag.to_json();
-    std::string sys_status;
-    int32_t sys_tokens = 0;
-    double sys_ms = 0.0;
-    bool was_legacy = false;
-    double legacy_ttft = 0.0;
-    {
-        std::lock_guard<std::mutex> lock(impl->last_diag_mtx);
-        sys_status  = impl->last_sysprompt_kvsnap_status;
-        sys_tokens  = impl->last_sysprompt_kvsnap_tokens;
-        sys_ms      = impl->last_sysprompt_kvsnap_ms;
-        was_legacy  = impl->last_submit_was_legacy_jni;
-        legacy_ttft = impl->last_legacy_ttft_ms;
-    }
-    if (was_legacy && legacy_ttft > 0.0 && j.contains("ttft_ms")) {
-        j["ttft_ms"] = legacy_ttft;
-    }
-    j["sysprompt_kvsnap"] = {
-        {"status",  was_legacy ? sys_status : std::string("not_applicable")},
-        {"tokens",  was_legacy ? sys_tokens : 0},
-        {"load_ms", was_legacy ? sys_ms : 0.0},
-    };
-    return j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
-}
-
-bool MoeRuntime::contextTruncated() const {
-    return impl->context_truncated;
-}
-
-MoePressureOutcome MoeRuntime::pressureStep(int32_t low_mb, int32_t high_mb,
-                                                  int32_t need_mb, int32_t cooldown_ms,
-                                                  int64_t requested_at_ms) {
-    MoePressureOutcome out;
-    // Default-off fast path: strictly zero wakeup, zero llama_synchronize,
-    // zero /proc/meminfo read when neither elastic mode nor paged KV is active.
-    if ((!impl->elastic_active && !impl->kv_paged_active) || !impl->server) {
-        return out;
-    }
-    // A completion is in flight (either direct app chat via impl->reader or
-    // Local API / Server-First HTTP traffic): the worker hook will consume
-    // async/poll pressure at the next update_slots() boundary without blocking
-    // llamaDispatcher, and background IDLE_EVICT must not run while busy.
-    if (impl->reader || impl->api_active_requests.load(std::memory_order_acquire) > 0) {
-        out.busy = true;
-        return out;
-    }
-    // Route exclusively to the sole context owner (impl->worker): never call
-    // llama_moe_pressure_step(ctx_tgt) directly from llamaDispatcher, because
-    // impl->worker may still be draining an async cancel or final response.
-    auto & pressure = mobiinfer::pressure_controller();
-    const uint64_t seq = pressure.submit_sync(
-            low_mb, high_mb, need_mb, cooldown_ms, requested_at_ms);
-    impl->server->wakeup();
-    int64_t delta = 0;
-    MoeWindowStats stats{};
-    bool worker_busy = false;
-    if (pressure.wait_sync(seq, /*timeout_ms=*/1500, &delta, &stats, &worker_busy)) {
-        if (worker_busy) {
-            out.busy = true;
-            out.stats = stats;
-        } else {
-            out.executed = true;
-            out.delta_bytes = delta;
-            out.stats = stats;
-        }
-    } else {
-        // Worker did not reach update_slots() within 1500 ms (e.g. still
-        // finishing a cancelled decode); report busy so Kotlin re-queues.
-        out.busy = true;
-    }
-    return out;
-}
-
-MoeWindowStats MoeRuntime::moeWindowStats() const {
-    MoeWindowStats stats{};
-    if (impl->server) {
-        if (llama_context * ctx = impl->server->get_llama_context()) {
-            stats = mobiinfer::populate_moe_window_stats(ctx, llama_context_get_pressure_stats(ctx));
-        } else {
-            stats = mobiinfer::populate_moe_window_stats(nullptr, {});
-        }
-    } else {
-        stats = mobiinfer::populate_moe_window_stats(nullptr, {});
-    }
-    stats.active_draft_family = impl->active_draft_family;
-    if (stats.context_size <= 0 && impl->params.n_ctx > 0) {
-        stats.context_size = impl->params.n_ctx;
-    }
-    return stats;
-}
-
-std::string MoeRuntime::moeWindowStatsJson() const {
-    return mobiinfer::moe_window_stats_to_json(moeWindowStats()).dump();
-}

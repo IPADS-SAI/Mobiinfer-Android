@@ -14,6 +14,10 @@
     <string name="agent_tools_web_search_title">Websuche (Web Search)</string>
     <string name="agent_tools_web_search_desc">Sendet nur eine kurze Suchanfrage an den konfigurierten Anbieter. Kein Chatverlauf wird übertragen.</string>
     <string name="agent_tools_search_provider_label">Suchanbieter</string>
+    <string name="agent_tools_search_provider_exa">Exa (Kostenlos)</string>
+    <string name="agent_tools_search_provider_parallel">Parallel (Kostenlos)</string>
+    <string name="agent_tools_search_provider_tinyfish">TinyFish (Kostenlos)</string>
+    <string name="agent_tools_search_provider_deepseek">DeepSeek Websuche</string>
     <string name="agent_tools_search_provider_brave">Brave Search</string>
     <string name="agent_tools_search_provider_tavily">Tavily</string>
     <string name="agent_tools_search_provider_searxng">SearXNG</string>

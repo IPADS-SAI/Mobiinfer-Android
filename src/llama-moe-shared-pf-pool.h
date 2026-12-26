@@ -484,6 +484,156 @@ inline bool pf_delta_should_collapse_single_bank(
     return !pf_delta_prealloc_mem_allows(avail_kb, soft_floor_kb, chunk_kb);
 }
 
+// Speculative eviction guard for shared prefill/decode pools:
+// Only allow evicting tail_refresh on exact main-thread demand (`!async_locking`).
+// Background speculative lookahead (`async_locking == true`) has ~40-50%
+// false-positive predictions; letting it evict warm Decode LRU residents
+// pollutes Decode Step 1 without improving prefill.
+inline bool pf_shared_allow_tail_refresh(
+        bool async_locking,
+        bool is_first_wave,
+        int32_t delta_cursor_start,
+        bool allow_cold_fill,
+        bool has_manager,
+        bool has_pins,
+        bool verify_slot,
+        bool warm_policy_allows) {
+    return !async_locking && is_first_wave && (delta_cursor_start == 0) &&
+           allow_cold_fill && has_manager && !has_pins && !verify_slot &&
+           warm_policy_allows;
+}
+
+// Effective shrink_low watermark (KiB) for prefill delta-pool soft/hard floors.
+// When the caller did NOT explicitly set LLAMA_MOE_CHUNK_SHRINK_LOW_MB, match
+// chunk_paging's own default prealloc reserve (`prealloc_reserve_kb`, e.g.
+// 1200 MiB) instead of the unconfigured 1536 MiB struct default; otherwise
+// 16 GB devices whose startup chunk prealloc legitimately settled at
+// ~1350-1500 MiB MemAvailable collapse to single-bank immediately on chunk 0.
+inline int64_t pf_delta_effective_shrink_low_kb(
+        bool shrink_low_explicit,
+        int64_t shrink_low_kb,
+        int64_t prealloc_reserve_kb) {
+    if (shrink_low_explicit && shrink_low_kb > 0) {
+        return shrink_low_kb;
+    }
+    return prealloc_reserve_kb > 0 ? prealloc_reserve_kb : shrink_low_kb;
+}
+
+// Aggregate per-layer worst-case delta chunk counts for one delta group into a
+// bounded per-bank preallocation target derived from actual prefill demand:
+//   - Single-bank mode (`n_banks <= 1`): cover the worst-case layer (`max`) so
+//     the mandatory single bank never stalls mid-graph on any shrunk layer.
+//   - Dual-bank mode (`n_banks > 1`): take the 90th-percentile layer target
+//     across layers that need delta chunks (`sorted[n - 1 - n / 10]`, ignoring
+//     up to floor(10%) outlier shrunk layers such as 1-4 layers temporarily
+//     lent to elastic_compute) instead of a fixed chunk constant. This scales
+//     automatically with `chunk_slots` and uncached expert count across quants
+//     (e.g. Q4_0 cs=23 40L@8 -> 8/bank instead of starving at 2/bank; Q2_K
+//     cs=60 38L@2 + 2L@4 -> 2/bank instead of bloating to 4/bank).
+//   - When `n_rows > 0`, `top_k > 0`, and `chunk_slots > 0` are known at graph
+//     entry, clamp by `ceil(n_rows * top_k / chunk_slots)` since a small batch
+//     can route at most `n_rows * top_k` distinct experts per layer.
+inline int32_t pf_delta_prealloc_bank_target(
+        const std::vector<int32_t> & layer_targets,
+        int n_banks,
+        int32_t chunk_slots = 0,
+        int32_t n_rows = 0,
+        int32_t top_k = 0) {
+    int32_t target = 0;
+    if (n_banks <= 1) {
+        for (int32_t t : layer_targets) {
+            if (t > target) {
+                target = t;
+            }
+        }
+    } else {
+        std::vector<int32_t> positive;
+        positive.reserve(layer_targets.size());
+        for (int32_t t : layer_targets) {
+            if (t > 0) {
+                positive.push_back(t);
+            }
+        }
+        if (!positive.empty()) {
+            std::sort(positive.begin(), positive.end());
+            const size_t n = positive.size();
+            const size_t idx = n - 1u - (n / 10u);
+            target = positive[idx];
+        }
+    }
+    if (target > 0 && chunk_slots > 0 && n_rows > 0 && top_k > 0) {
+        const int64_t max_selected = int64_t(n_rows) * top_k;
+        const int32_t batch_cap = (int32_t) std::min<int64_t>(
+            target, (max_selected + chunk_slots - 1) / chunk_slots);
+        target = std::max<int32_t>(0, batch_cap);
+    }
+    return target;
+}
+
+// Minimum per-bank chunk floor required to sustain dual-bank ping-pong overlap
+// after hitting soft_floor_kb during interleaved pre-mapping:
+//   min_dual = ceil(target_chunks / 2) = (target_chunks + 1) / 2.
+// Scales proportionally with the actual prefill target (Q2_K cs=60 target=2 ->
+// 1; Q2_K cs=40 target=3 -> 2; Q4_0 cs=23 target=8 -> 4; 12 GB Q4_0 cs=13
+// target=16 -> 8), preventing small-chunk profiles from staying dual-bank at
+// 1+1 under low RAM and guaranteeing that a later collapse (Bank 1 adopted into
+// Bank 0) immediately provides >= 2 * ceil(target/2) >= target chunks with zero
+// additional allocations.
+inline int32_t pf_delta_min_dual_bank_chunks(int32_t target_chunks) {
+    if (target_chunks <= 0) {
+        return 0;
+    }
+    return (target_chunks + 1) / 2;
+}
+
+// Decide whether a soft-floor stop during interleaved dual-bank delta prealloc
+// should collapse to single-bank mode or stop speculative prealloc cleanly
+// while keeping dual-bank overlap active.
+//   - If Bank 0 hit hard_floor (`bank0_mem_stopped`), collapse immediately.
+//   - If Bank 1 holds fewer than `min_dual_chunks` (= max(1, ceil(target/2))),
+//     collapse cleanly to single-bank so Bank 0 can adopt Bank 1's chunks and
+//     back single-bank demand within low-RAM headroom.
+//   - Once Bank 1 already holds >= min_dual_chunks, hitting soft_floor on
+//     further iterations caps speculative prealloc without destroying dual-bank.
+inline bool pf_delta_bank_prealloc_should_collapse(
+        int32_t bank1_chunks, int32_t target_chunks, bool bank0_mem_stopped) {
+    if (bank0_mem_stopped) {
+        return true;
+    }
+    const int32_t min_dual = std::max<int32_t>(1, pf_delta_min_dual_bank_chunks(target_chunks));
+    return bank1_chunks < min_dual;
+}
+
+// Decide whether on-demand sync delta allocation (`ensure_pf_delta_chunks`)
+// should request single-bank collapse:
+//   - While Bank 1 holds fewer than `min_dual_chunks` (= max(1, ceil(target/2))),
+//     collapse once MemAvailable drops below soft_floor_kb (preserves low-RAM
+//     safety and prevents tiny-chunk profiles from growing both banks below
+//     soft_floor before dual-bank is viably backed).
+//   - Once Bank 1 holds >= min_dual_chunks, keep dual-bank alive as long as
+//     MemAvailable retains >= 2 chunks of headroom above hard_floor_kb so a
+//     single cold/shrunk layer's extra chunk does not collapse dual-bank for an
+//     entire multi-chunk prefill while still leaving >= 2 chunks margin before
+//     hard_floor_kb (and collapse adoption yields >= target chunks on Bank 0).
+inline bool pf_delta_sync_should_collapse(
+        int32_t bank1_chunks,
+        int32_t target_chunks,
+        int64_t avail_kb,
+        int64_t soft_floor_kb,
+        int64_t hard_floor_kb,
+        int64_t chunk_kb) {
+    const int32_t min_dual = std::max<int32_t>(1, pf_delta_min_dual_bank_chunks(target_chunks));
+    if (bank1_chunks < min_dual) {
+        return pf_delta_should_collapse_single_bank(avail_kb, soft_floor_kb, chunk_kb);
+    }
+    if (avail_kb <= 0) {
+        return false;
+    }
+    const int64_t clamped_chunk = std::max<int64_t>(0, chunk_kb);
+    const int64_t guard_kb = std::max<int64_t>(0, hard_floor_kb) + 2 * clamped_chunk;
+    return avail_kb < guard_kb;
+}
+
 // Merge a layer's layout into a per-buffer-type shared prefill delta group.
 // Owned temporary delta chunks are untyped raw ION byte buffers shared across all
 // layers on the same (buft, bank_id) ping-pong bank, sized to the maximum expert

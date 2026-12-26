@@ -99,6 +99,10 @@ public:
     bool has_step_error() const;
     void clear_step_error();
     std::string step_error_message() const;
+    // C-ABI exception containment hook for all ggml_map_custom* / Stage-2 miss
+    // trampolines (invoked across pure-C ggml-cpu.c without C++ unwind tables).
+    void handle_custom_op_exception(int layer, ggml_tensor * dst, bool partial_scatter,
+                                    const char * op_name, const char * what) noexcept;
 
     /// Stage-2 decode-step lifecycle hooks around graph compute.
     bool begin_stage2_step(int n_rows);

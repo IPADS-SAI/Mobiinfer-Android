@@ -14,6 +14,10 @@
     <string name="agent_tools_web_search_title">Web Search</string>
     <string name="agent_tools_web_search_desc">Send only a short search query to your configured search provider. Never sends chat history.</string>
     <string name="agent_tools_search_provider_label">Search provider</string>
+    <string name="agent_tools_search_provider_exa">Exa (Free)</string>
+    <string name="agent_tools_search_provider_parallel">Parallel (Free)</string>
+    <string name="agent_tools_search_provider_tinyfish">TinyFish (Free)</string>
+    <string name="agent_tools_search_provider_deepseek">DeepSeek Web Search</string>
     <string name="agent_tools_search_provider_brave">Brave Search</string>
     <string name="agent_tools_search_provider_tavily">Tavily</string>
     <string name="agent_tools_search_provider_searxng">SearXNG</string>

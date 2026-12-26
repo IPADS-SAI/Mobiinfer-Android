@@ -388,6 +388,40 @@ static inline int htp_opbatch_rsp_magic_ok(uint32_t abi_magic) {
     return abi_magic == HTP_OPBATCH_ABI_MAGIC;
 }
 
+// Overflow-safe validation of an opbatch shared descriptor block size.
+// Computes total descriptor bytes in uint64_t so large counts cannot wrap
+// uint32_t and bypass dbuf->size checks on the DSP.
+static inline int htp_opbatch_mem_size_ok(
+        uint32_t dbuf_size,
+        uint32_t n_bufs,
+        uint32_t n_tens,
+        uint32_t n_ops,
+        uint32_t n_threads,
+        uint32_t n_traces,
+        uint64_t * out_req_size) {
+    const uint64_t b_size = (uint64_t) sizeof(struct htp_buf_desc)  * (uint64_t) n_bufs;
+    const uint64_t t_size = (uint64_t) sizeof(struct htp_tensor)    * (uint64_t) n_tens;
+    const uint64_t o_size = (uint64_t) sizeof(struct htp_op_desc)   * (uint64_t) n_ops;
+    const uint64_t p_size = (uint64_t) sizeof(struct htp_prof_desc) * (uint64_t) n_ops;
+    const uint64_t tr_per_thread = (uint64_t) sizeof(struct htp_trace_desc) * (uint64_t) n_traces;
+    if (n_threads > 0 && tr_per_thread > UINT64_MAX / (uint64_t) n_threads) {
+        if (out_req_size) *out_req_size = UINT64_MAX;
+        return 0;
+    }
+    const uint64_t tr_size = (uint64_t) n_threads * tr_per_thread;
+    uint64_t total = b_size;
+    if (total > UINT64_MAX - t_size) { if (out_req_size) *out_req_size = UINT64_MAX; return 0; }
+    total += t_size;
+    if (total > UINT64_MAX - o_size) { if (out_req_size) *out_req_size = UINT64_MAX; return 0; }
+    total += o_size;
+    if (total > UINT64_MAX - p_size) { if (out_req_size) *out_req_size = UINT64_MAX; return 0; }
+    total += p_size;
+    if (total > UINT64_MAX - tr_size) { if (out_req_size) *out_req_size = UINT64_MAX; return 0; }
+    total += tr_size;
+    if (out_req_size) *out_req_size = total;
+    return (uint64_t) dbuf_size >= total;
+}
+
 // Stage-2 HTP_STATUS_MOE_MISS packed response payload helpers:
 // high 16 bits = batch-local op index, low 16 bits = host node index.
 static inline uint32_t htp_moe_pack_miss_idx(uint32_t rel_op, uint32_t node_idx) {

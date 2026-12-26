@@ -205,6 +205,8 @@ public:
     void invalidate_layer(uint32_t fa_idx);
 
     // Grow host staging slots on demand when paged KV capacity expands.
+    // Includes the temporary overlap of new and old slabs during resize.
+    size_t staging_growth_peak_bytes(uint32_t required_tokens) const;
     void ensure_staging_capacity(uint32_t required_tokens);
 
     // Write contiguous token range [pos_start, pos_start + n_new) for full-attn layer `fa_idx`.

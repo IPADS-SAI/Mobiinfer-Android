@@ -1317,9 +1317,8 @@ int64_t llama_moe_slot_runtime::impl::read_expert_directv(const layer_state & st
         max_exp = std::max(max_exp, bindings[order[(size_t) i]].entry->bytes_per_expert);
     }
     if (mode == 1) {
-        // dummy：读进一块常驻 scratch（不碰 GPU 缓冲区）。同样是真读盘，
-        // 所以 I/O 量与正常模式一致，差别只有「数据落到哪里」。
-        static std::vector<uint8_t> scratch;
+        // dummy：读进每线程常驻 scratch（不碰 GPU 缓冲区），避免多线程并发踩堆。
+        static thread_local std::vector<uint8_t> scratch;
         if (scratch.size() < max_exp) {
             scratch.resize(max_exp);
         }
@@ -2297,13 +2296,77 @@ void llama_moe_slot_runtime::impl::write_i32_ids(ggml_tensor * tensor, const std
 
 
 
-void llama_moe_slot_runtime::impl::write_safe_slot_ids(ggml_tensor * tensor) {
-    const size_t n = (size_t) tensor->ne[0] * (size_t) tensor->ne[1];
-    if (safe_slot_ids.size() != n) {
-        safe_slot_ids.resize(n);
+void llama_moe_slot_runtime::impl::fill_i32_ids_noexcept(ggml_tensor * tensor, int32_t value) const noexcept {
+    if (!tensor || !tensor->data || tensor->type != GGML_TYPE_I32 ||
+        tensor->ne[0] <= 0 || tensor->ne[1] <= 0) {
+        return;
     }
-    std::fill(safe_slot_ids.begin(), safe_slot_ids.end(), 0);
-    write_i32_ids(tensor, safe_slot_ids);
+    const int64_t n_ids = tensor->ne[0];
+    const int64_t n_tokens = tensor->ne[1];
+    const size_t row_bytes = (size_t) n_ids * sizeof(int32_t);
+    const bool contiguous = tensor->nb[0] == sizeof(int32_t) &&
+                            (n_tokens <= 1 || tensor->nb[1] == row_bytes);
+
+    int32_t chunk[256];
+    for (int32_t & slot : chunk) {
+        slot = value;
+    }
+
+    if (uint8_t * dst = host_data(tensor)) {
+        if (contiguous && (value == 0 || value == -1)) {
+            memset(dst, value == -1 ? 0xFF : 0x00, (size_t) n_tokens * row_bytes);
+            return;
+        }
+        for (int64_t token = 0; token < n_tokens; ++token) {
+            uint8_t * row_dst = dst + (size_t) token * tensor->nb[1];
+            if (tensor->nb[0] == sizeof(int32_t) && (value == 0 || value == -1)) {
+                memset(row_dst, value == -1 ? 0xFF : 0x00, row_bytes);
+            } else {
+                for (int64_t i = 0; i < n_ids; ++i) {
+                    memcpy(row_dst + (size_t) i * tensor->nb[0], &value, sizeof(int32_t));
+                }
+            }
+        }
+        return;
+    }
+
+    try {
+        if (contiguous) {
+            size_t remaining = (size_t) n_ids * (size_t) n_tokens;
+            size_t byte_off = 0;
+            while (remaining > 0) {
+                const size_t take = std::min(remaining, sizeof(chunk) / sizeof(chunk[0]));
+                const size_t bytes = take * sizeof(int32_t);
+                ggml_backend_tensor_set(tensor, chunk, byte_off, bytes);
+                byte_off += bytes;
+                remaining -= take;
+            }
+            return;
+        }
+        for (int64_t token = 0; token < n_tokens; ++token) {
+            const size_t row_off = (size_t) token * tensor->nb[1];
+            if (tensor->nb[0] == sizeof(int32_t)) {
+                size_t remaining = (size_t) n_ids;
+                size_t col_off = 0;
+                while (remaining > 0) {
+                    const size_t take = std::min(remaining, sizeof(chunk) / sizeof(chunk[0]));
+                    const size_t bytes = take * sizeof(int32_t);
+                    ggml_backend_tensor_set(tensor, chunk, row_off + col_off, bytes);
+                    col_off += bytes;
+                    remaining -= take;
+                }
+            } else {
+                for (int64_t i = 0; i < n_ids; ++i) {
+                    ggml_backend_tensor_set(tensor, &value, row_off + (size_t) i * tensor->nb[0], sizeof(int32_t));
+                }
+            }
+        }
+    } catch (...) {
+    }
+}
+
+void llama_moe_slot_runtime::impl::write_safe_slot_ids(ggml_tensor * tensor) {
+    fill_i32_ids_noexcept(tensor, 0);
 }
 
 

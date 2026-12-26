@@ -556,6 +556,7 @@ void llama_kv_cache::teardown_flash_streamer_files() {
         qsa_cache_default_bytes     = 0;
         qsa_cache_env_disabled      = false;
         qsa_cache_pressure_released = false;
+        stream_backend_saved        = 0;
         old_path = std::move(flash_backing_path);
         flash_backing_path.clear();
     }
@@ -1299,7 +1300,6 @@ size_t llama_kv_cache::release_buffers() {
         freed += stream_backend_bytes();
         freed += flash_streaming_host_bytes();
         flash_streaming.store(false, std::memory_order_release);
-        stream_saved_bytes.store(0, std::memory_order_release);
         teardown_flash_streamer_files();
         stream_buf_k.reset();
         stream_ctx_k.reset();
@@ -3249,7 +3249,8 @@ bool llama_kv_cache::resize_storage(uint32_t new_n_pages, uint32_t skip_zero_cel
                 kv_size_alloc = 0;
                 ++storage_gen;
                 ++buf_gen;
-                stream_saved_bytes.store(0, std::memory_order_release);
+                std::lock_guard<std::mutex> lk(flash_streamer_mu);
+                stream_backend_saved = 0;
             }
             return false;
         }
@@ -3279,9 +3280,11 @@ bool llama_kv_cache::resize_storage(uint32_t new_n_pages, uint32_t skip_zero_cel
                 ++stat_shrink_count;
             }
         }
-        const size_t full_equiv = (size_t) layers.size() * (size_t) new_alloc_cells * (stream_k_row_bytes + stream_v_row_bytes);
-        const size_t cur_ram    = stream_backend_bytes() + flash_streaming_host_bytes();
-        stream_saved_bytes.store(full_equiv > cur_ram ? full_equiv - cur_ram : 0, std::memory_order_release);
+        // Every FA layer uses the same K/V shapes and backend as the staging layer.
+        // Publish only the backend difference. Host buffers can grow between page resizes.
+        const size_t backend_saved = (layers.size() - 1) * stream_backend_bytes();
+        std::lock_guard<std::mutex> lk(flash_streamer_mu);
+        stream_backend_saved = backend_saved;
         return true;
     }
 
@@ -4922,8 +4925,8 @@ size_t llama_kv_cache::enable_flash_streaming(const std::string & backing_path) 
         qsa_cache_default_bytes     = default_qsa_bytes;
         qsa_cache_env_disabled      = qsa_env_disabled;
         qsa_cache_pressure_released = false;
+        stream_backend_saved        = old_backend - new_backend;
         flash_streaming.store(true, std::memory_order_release);
-        stream_saved_bytes.store(net_saved, std::memory_order_release);
     }
 
     for (auto & layer : layers) {
@@ -5067,7 +5070,6 @@ bool llama_kv_cache::disable_flash_streaming() {
         kv_size_alloc = alloc_cells;
     }
     flash_streaming.store(false, std::memory_order_release);
-    stream_saved_bytes.store(0, std::memory_order_release);
     teardown_flash_streamer_files();
     stream_orig_layers.clear();
     stream_buf_k.reset();
@@ -5086,10 +5088,37 @@ bool llama_kv_cache::disable_flash_streaming() {
     return true;
 }
 
-size_t llama_kv_cache::flash_streaming_host_bytes() const {
+llama_kv_cache::stream_usage llama_kv_cache::flash_streaming_usage() const {
     std::lock_guard<std::mutex> lk(flash_streamer_mu);
-    return (flash_streaming.load(std::memory_order_acquire) && flash_streamer)
-        ? (flash_streamer->staging_ram_bytes() + flash_streamer->qsa_cache_bytes()) : 0;
+    if (!flash_streaming.load(std::memory_order_acquire) || !flash_streamer) {
+        return {};
+    }
+    return { stream_backend_saved, flash_streamer->staging_ram_bytes() + flash_streamer->qsa_cache_bytes() };
+}
+
+size_t llama_kv_cache::flash_streaming_restore_peak_bytes() const {
+    // disable_flash_streaming() allocates all full FA buffers before dropping
+    // the streaming buffers, which are already reflected in MemAvailable.
+    const uint32_t live = get_used_cells_max_p1();
+    size_t full, staging_growth;
+    {
+        std::lock_guard<std::mutex> lk(flash_streamer_mu);
+        if (!flash_streaming.load(std::memory_order_acquire) || !flash_streamer) {
+            return 0;
+        }
+        full = stream_backend_saved;
+        staging_growth = flash_streamer->staging_growth_peak_bytes(live);
+    }
+    full += stream_backend_bytes();
+    if (paged_enabled && get_alloc_size() == 0) {
+        // Match the recovery geometry after a failed staging resize and rollback.
+        const uint32_t pages = std::max(n_pages_min, (live + page_size - 1) / page_size);
+        const size_t cells = std::min(kv_size_max, pages * page_size);
+        const size_t align = ggml_backend_buft_get_alignment(stream_buft);
+        full = layers.size() * (GGML_PAD(cells * stream_k_row_bytes, align) +
+                                GGML_PAD(cells * stream_v_row_bytes, align));
+    }
+    return full + staging_growth;
 }
 
 size_t llama_kv_cache::flash_streaming_qsa_cache_bytes() const {
@@ -5136,31 +5165,35 @@ size_t llama_kv_cache::release_flash_qsa_cache() {
     if (!qsa_cache_env_disabled && prev_cap > 0) {
         qsa_cache_pressure_released = true;
     }
-    const uint32_t alloc_cells = get_alloc_size();
-    const size_t full_equiv = (size_t) layers.size() * (size_t) alloc_cells * (stream_k_row_bytes + stream_v_row_bytes);
-    const size_t cur_ram    = stream_backend_bytes() + flash_streamer->staging_ram_bytes();
-    stream_saved_bytes.store(full_equiv > cur_ram ? full_equiv - cur_ram : 0, std::memory_order_release);
     return freed;
 }
 
 size_t llama_kv_cache::restore_flash_qsa_cache() {
-    std::lock_guard<std::mutex> lk(flash_streamer_mu);
+    std::unique_lock<std::mutex> lk(flash_streamer_mu);
     if (!flash_streaming.load(std::memory_order_acquire) || !flash_streamer ||
         qsa_cache_env_disabled || !qsa_cache_pressure_released || qsa_cache_default_bytes == 0) {
         return 0;
     }
-    flash_streamer->set_qsa_cache_bytes(qsa_cache_default_bytes);
+    const size_t restored = qsa_cache_default_bytes;
+    flash_streamer->set_qsa_cache_bytes(restored);
     qsa_cache_pressure_released = false;
+    lk.unlock(); // A log callback may query pressure stats.
     LLAMA_LOG_INFO("%s: restored Flash KV QSA hot-block LRU cache capacity to %.2f MiB\n",
-                   __func__, qsa_cache_default_bytes / (1024.0 * 1024.0));
-    return qsa_cache_default_bytes;
+                   __func__, restored / (1024.0 * 1024.0));
+    return restored;
 }
 
-llama_qwen4_kv_streamer::stats llama_kv_cache::flash_streaming_stats() const {
+llama_qwen4_kv_streamer::stats llama_kv_cache::flash_streaming_stats(stream_usage * usage) const {
     std::lock_guard<std::mutex> lk(flash_streamer_mu);
+    if (usage) {
+        *usage = {};
+    }
     llama_qwen4_kv_streamer::stats out = accum_stream_stats;
     if (flash_streamer) {
         const auto cur = flash_streamer->get_stats();
+        if (usage && flash_streaming.load(std::memory_order_acquire)) {
+            *usage = { stream_backend_saved, flash_streamer->staging_ram_bytes() + (size_t) cur.qsa_cache_bytes };
+        }
         out.prefetch_reqs       += cur.prefetch_reqs;
         out.prefetch_bytes      += cur.prefetch_bytes;
         out.prefetch_io_us      += cur.prefetch_io_us;

@@ -14,6 +14,7 @@
 #include "llama.h"
 #include "speculative-adaptive.h"
 #include "speculative-ngram.h"
+#include "speculative-internal.h"
 
 #include <cmath>
 #include <cstdint>
@@ -1568,9 +1569,39 @@ void test_dflash_pruned_pos_prob_and_observe_acceptance_only() {
     CHECK(std::fabs((st_moe.p_pos_num[2] / st_moe.p_pos_den[2]) - 0.18f) < 1e-4f);
 }
 
+// N-gram matching was gated differently in the two implementations before the tracker was shared.
+static void test_ngram_window_per_draft_family() {
+    common_speculative_io_adaptive_config cfg{};
+    cfg.enabled = cfg.win_cap_enabled = true;
+    llama_moe_io_telemetry snap{};
+    snap.window_width = 32;
+    snap.window_max_rows = 4;
+
+    auto cap = [&](common_speculative_type type, uint32_t n_seq, bool have_telemetry) {
+        common_speculative_io_tracker tracker;
+        tracker.init(n_seq);
+        common_speculative_ngram_context ctx{};
+        int32_t k = -1;
+        tracker.populate_ngram_ctx(cfg, snap, have_telemetry, type, n_seq - 1, 6, ctx, k);
+        return k;
+    };
+    for (auto type : {COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH, COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK,
+                      COMMON_SPECULATIVE_TYPE_DRAFT_DSPINE}) {
+        CHECK(cap(type, 1, false) == 6);
+        CHECK(cap(type, 1, true) == 3);
+        CHECK(cap(type, 2, false) == 6);
+        CHECK(cap(type, 2, true) == (type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPINE ? 3 : 6));
+        cfg.enabled = false;
+        CHECK(cap(type, 1, true) == 6);
+        CHECK(cap(type, 2, true) == 6);
+        cfg.enabled = true;
+    }
+}
+
 } // namespace
 
 int main() {
+    test_ngram_window_per_draft_family();
     test_window_max_rows_hard_cap();
     test_low_w_prose_contracts_to_1();
     test_low_w_code_preserves_depth();

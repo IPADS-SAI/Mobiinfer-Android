@@ -79,6 +79,7 @@ bool    live_test_fail_bind();
 bool    live_test_fail_chunk_map();
 bool    live_test_fail_k8_map();
 bool    live_test_fail_pool_unmap();
+bool    live_test_fail_defer_alloc();
 bool    live_test_force_chunk_shortage();
 bool    live_test_no_tick_grow();
 int     live_test_unmap_passes();
@@ -167,6 +168,7 @@ struct llama_moe_env_config {
     bool        prefill_profile           = false; // LLAMA_MOE_PREFILL_PROFILE (opt-in per-layer UFS/HTP overlap trace)
     bool        prefill_adaptive_io       = true;  // LLAMA_MOE_PREFILL_ADAPTIVE_IO (UFS-aware all_rows/topk + early L0)
     bool        prefill_delta_prealloc    = true;  // LLAMA_MOE_PREFILL_DELTA_PREALLOC (async ION delta-bank prealloc)
+    bool        prefill_delta_interleaved = false; // LLAMA_MOE_PREFILL_DELTA_INTERLEAVED (opt-in interleaved target-bounded dual-bank prealloc)
     bool        prefill_all_rows_present  = false; // LLAMA_MOE_PREFILL_PREFETCH_ALL_ROWS explicit override
     int         prefill_all_rows_val      = 512;
     bool        prefill_pf_topk_present   = false; // LLAMA_MOE_PREFILL_PREFETCH_TOPK explicit override
