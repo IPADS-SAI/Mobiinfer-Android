@@ -5371,6 +5371,7 @@ llm_graph_params llama_context::graph_params(
         /*.embeddings_layer_inp_tail_rows =*/ cparams.embeddings_layer_inp_tail_rows,
         /*.dspine_active           =*/ !reserve && dspine_step_state.active,
         /*.dspine_n_seq            =*/ dspine_step_state.n_seq,
+        /*.dspine_n_prop_active    =*/ dspine_step_state.n_prop_active,
         /*.dspine_valid_prev       =*/ dspine_step_state.valid_prev,
         /*.dspine_qsa_n_kv         =*/ dspine_step_state.qsa_n_kv_cap,
         /*.dspine_tail_steps       =*/ dspine_step_state.tail_steps,

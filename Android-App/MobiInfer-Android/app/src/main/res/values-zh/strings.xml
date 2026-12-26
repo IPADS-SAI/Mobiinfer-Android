@@ -394,10 +394,10 @@
     <string name="model_delete">删除</string>
     <string name="model_paused_progress">已暂停 · %1$d%%</string>
     <string name="model_ready_state">已下载</string>
-    <string name="model_retired_ready_state">已弃用 · 建议改用 Q4_0</string>
+    <string name="model_retired_ready_state">已弃用 · 建议改用纯 NPU 新档</string>
     <string name="model_retired_incomplete_state">已弃用 · 文件不完整（仅可删除释放空间）</string>
     <string name="model_retired_incomplete_toast">该旧版模型已弃用且本地文件不完整，请点击删除以释放空间</string>
-    <string name="model_retired_download_disabled">该模型档位已弃用，不再提供下载；请改用 Q4_0 或删除旧文件释放空间</string>
+    <string name="model_retired_download_disabled">该模型档位已弃用，不再提供下载；请改用纯 NPU 新档或删除旧文件释放空间</string>
     <string name="model_update_available_state">旧版权重可用（可更新或删除）</string>
     <string name="model_update_confirm">更新</string>
     <string name="model_not_downloaded_hint">该模型尚未下载，发送消息时会提示下载</string>
@@ -422,7 +422,7 @@
     <string name="model_desc_minicpm5_q3k">MiniCPM5 15B-A2.5B 轻量级端侧 MoE（Q4_K 稠密主干 + imatrix Q3_K Compact 27 层 Hexagon 专家 + DSpark Q4_0 投机草稿，约 7.1 GB，适配 8–16 GB 内存设备）。</string>
     <string name="model_desc_minicpm5_q40">MiniCPM5 15B-A2.5B Q4_0 高精度端侧 MoE（Q4_K 稠密主干 + imatrix Q4_0 27 层 Hexagon 专家 + DSpark Q4_0 投机草稿，约 8.9 GB，支持 12 GB+ 全驻留与 8 GB+ 弹性缓存）。</string>
     <string name="model_desc_minicpm5_q4km_std">MiniCPM5 15B-A2.5B Q4_K_M 标准单文件 GGUF（约 9.1 GB，适配非骁龙 Vulkan GPU / CPU 文件映射推理）。</string>
-    <string name="model_desc_qwen4_q4k_retired">已弃用（已由 Q4_0 替代）：已下载的本地权重可继续运行，或点击删除释放约 34.7 GB 空间。</string>
+    <string name="model_desc_qwen4_q4k_retired">已弃用（已由纯 NPU IQ4 / IQ5 替代）：已下载的本地权重可继续运行，或点击删除释放约 34.7 GB 空间。</string>
     <string name="model_desc_qwen4_q2k">Qwen4-35B-A3B Q2_K 端侧 MoE 低内存高速档（Fast-LES-Q4_0 稠密主干 + imatrix Q2_K 40 层专家 + DFlash2 Q4_0 草稿，约 25.0 GB）。</string>
     <string name="model_desc_qwen4_q2k_std">Qwen4 35B-A3B Q2_K 标准单文件 GGUF（约 23.8 GB，适配非骁龙 Vulkan GPU / CPU 文件映射推理）。</string>
     <string name="model_desc_qwen35_35b_q2k">Qwen3.5 35B-A3B 端侧 MoE 低内存档；主模型与专家为 Q2_K imatrix，一键下载主模型、视觉投影、DSpark 草稿和 41 层专家</string>

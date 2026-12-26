@@ -86,6 +86,7 @@ void test_defaults() {
     CHECK(cfg.dflash_slice_opt == true);
     CHECK(cfg.a4_fake_gather == false);
     CHECK(cfg.q4_hc_fused == true);
+    CHECK(cfg.q4_hc_fused_explicit == false);
     CHECK(cfg.q4_hc_group_norm == 2);
     CHECK(cfg.qwen4_ple_hoist == 1);
     CHECK(cfg.should_hoist_ple(1) == true);
@@ -146,13 +147,55 @@ void test_dflash_sync_scope_truth_table() {
 }
 
 void test_qwen4_hc_ple_qsa_and_deltanet() {
-    // HC fused / group norm coupling
+    // HC fused / group norm coupling & device auto-gating
     {
         const auto c = parse_map({{"LLAMA_Q4_HC_FUSED", "0"}});
         CHECK(c.q4_hc_fused == false);
+        CHECK(c.q4_hc_fused_explicit == true);
         CHECK(c.q4_hc_group_norm == 0);
         // When group_norm takes its coupled default (0), only q4_hc_fused=0 appears
         CHECK(c.format_summary() == "q4_hc_fused=0");
+        CHECK(!c.should_use_q4_hc_fused(GGML_BACKEND_DEVICE_TYPE_CPU, "CPU"));
+        CHECK(!c.should_use_q4_hc_fused(GGML_BACKEND_DEVICE_TYPE_GPU, "HTP0"));
+        CHECK(!c.should_use_q4_hc_fused(GGML_BACKEND_DEVICE_TYPE_GPU, "CUDA0"));
+    }
+    {
+        const auto c = parse_map({{"LLAMA_Q4_HC_FUSED", "1"}});
+        CHECK(c.q4_hc_fused == true);
+        CHECK(c.q4_hc_fused_explicit == true);
+        CHECK(c.q4_hc_group_norm == 2);
+        CHECK(c.format_summary() == "q4_hc_fused=1");
+        CHECK(c.should_use_q4_hc_fused(GGML_BACKEND_DEVICE_TYPE_CPU, "CPU"));
+        CHECK(c.should_use_q4_hc_fused(GGML_BACKEND_DEVICE_TYPE_GPU, "HTP0"));
+        CHECK(c.should_use_q4_hc_fused(GGML_BACKEND_DEVICE_TYPE_GPU, "CUDA0"));
+        CHECK(c.should_use_q4_hc_fused(GGML_BACKEND_DEVICE_TYPE_IGPU, "Vulkan0"));
+        CHECK(c.should_use_q4_hc_fused(GGML_BACKEND_DEVICE_TYPE_GPU, "MTL0"));
+        CHECK(c.should_use_q4_hc_fused(GGML_BACKEND_DEVICE_TYPE_ACCEL, "BLAS"));
+    }
+    {
+        const auto c = parse_map({{"LLAMA_Q4_HC_FUSED", ""}});
+        CHECK(c.q4_hc_fused == true);
+        CHECK(c.q4_hc_fused_explicit == false);
+        CHECK(c.format_summary().empty());
+    }
+    {
+        const auto c = parse_map({});
+        CHECK(c.q4_hc_fused == true);
+        CHECK(c.q4_hc_fused_explicit == false);
+        CHECK(c.should_use_q4_hc_fused(GGML_BACKEND_DEVICE_TYPE_CPU, "CPU"));
+        CHECK(c.should_use_q4_hc_fused(GGML_BACKEND_DEVICE_TYPE_GPU, "HTP0"));
+        CHECK(c.should_use_q4_hc_fused(GGML_BACKEND_DEVICE_TYPE_GPU, "HTP-MDEV"));
+        CHECK(c.should_use_q4_hc_fused(GGML_BACKEND_DEVICE_TYPE_ACCEL, "HTP0"));
+        CHECK(!c.should_use_q4_hc_fused(GGML_BACKEND_DEVICE_TYPE_GPU, "CUDA0"));
+        CHECK(!c.should_use_q4_hc_fused(GGML_BACKEND_DEVICE_TYPE_IGPU, "CUDA0"));
+        CHECK(!c.should_use_q4_hc_fused(GGML_BACKEND_DEVICE_TYPE_GPU, "Vulkan0"));
+        CHECK(!c.should_use_q4_hc_fused(GGML_BACKEND_DEVICE_TYPE_IGPU, "Vulkan0"));
+        CHECK(!c.should_use_q4_hc_fused(GGML_BACKEND_DEVICE_TYPE_GPU, "MTL0"));
+        CHECK(!c.should_use_q4_hc_fused(GGML_BACKEND_DEVICE_TYPE_GPU, "ROCm0"));
+        CHECK(!c.should_use_q4_hc_fused(GGML_BACKEND_DEVICE_TYPE_GPU, "SYCL0"));
+        CHECK(!c.should_use_q4_hc_fused(GGML_BACKEND_DEVICE_TYPE_ACCEL, "BLAS"));
+        CHECK(!c.should_use_q4_hc_fused(GGML_BACKEND_DEVICE_TYPE_META, "CUDA0,CUDA1"));
+        CHECK(!c.should_use_q4_hc_fused(GGML_BACKEND_DEVICE_TYPE_GPU, nullptr));
     }
     {
         const auto c = parse_map({{"LLAMA_Q4_HC_FUSED", "0"}, {"LLAMA_Q4_HC_GROUP_NORM", "1"}});
@@ -231,10 +274,13 @@ void test_dynamic_reread_and_summary() {
     const auto c0 = llama_model_config::from_env();
     CHECK(c0.format_summary().empty());
     CHECK(!c0.dflash_sel_cpu);
+    CHECK(c0.q4_hc_fused);
+    CHECK(!c0.q4_hc_fused_explicit);
     CHECK(c0.qsa_blk_cache);
 
     g_sel.set("1");
     g_scope.set("5");
+    g_hc.set("1");
     g_ple.set("2");
     g_pf.set("0");
     g_topk.set("0");
@@ -246,6 +292,8 @@ void test_dynamic_reread_and_summary() {
     const auto c1 = llama_model_config::from_env();
     CHECK(c1.dflash_sel_cpu == true);
     CHECK(c1.dflash_sync_scope == 5);
+    CHECK(c1.q4_hc_fused == true);
+    CHECK(c1.q4_hc_fused_explicit == true);
     CHECK(c1.qwen4_ple_hoist == 2);
     CHECK(c1.qwen4_ple_prefetch == false);
     CHECK(c1.qsa_block_topk == false);
@@ -259,6 +307,7 @@ void test_dynamic_reread_and_summary() {
     CHECK(s1 == s2);
     CHECK(s1.find("dflash_sel_cpu=1") != std::string::npos);
     CHECK(s1.find("dflash_sync_scope=5") != std::string::npos);
+    CHECK(s1.find("q4_hc_fused=1") != std::string::npos);
     CHECK(s1.find("qwen4_ple_hoist=2") != std::string::npos);
     CHECK(s1.find("qwen4_ple_prefetch=0") != std::string::npos);
     CHECK(s1.find("qsa_block_topk=0") != std::string::npos);
@@ -270,6 +319,7 @@ void test_dynamic_reread_and_summary() {
     // Mutate back within same process: must observe new values immediately (no static cache)
     g_sel.set("0");
     g_scope.unset();
+    g_hc.unset();
     g_pf.set("1");
     g_topk.set("1");
     g_blk.set("1");
@@ -281,6 +331,8 @@ void test_dynamic_reread_and_summary() {
     const auto c2 = llama_model_config::from_env();
     CHECK(!c2.dflash_sel_cpu);
     CHECK(c2.dflash_sync_scope == 0);
+    CHECK(c2.q4_hc_fused == true);
+    CHECK(!c2.q4_hc_fused_explicit);
     CHECK(c2.qwen4_ple_prefetch == true);
     CHECK(c2.qsa_block_topk == true);
     CHECK(c2.qsa_blk_cache == true);

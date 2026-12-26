@@ -65,6 +65,7 @@ struct llama_dspine_step_state {
     bool         use_host_embd = false;
     bool         use_ext_clsm  = false;
     bool         capture_debug = false;
+    int32_t      n_prop_active = 0;
     int32_t      qsa_n_kv      = 0;
     int32_t      qsa_n_kv_cap  = 0;
     bool         has_gdn_state = false;

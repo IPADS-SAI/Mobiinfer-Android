@@ -395,10 +395,10 @@
     <string name="model_delete">Delete</string>
     <string name="model_paused_progress">Paused · %1$d%%</string>
     <string name="model_ready_state">Downloaded</string>
-    <string name="model_retired_ready_state">Deprecated · Replace with Q4_0</string>
+    <string name="model_retired_ready_state">Deprecated · Switch to Pure-NPU</string>
     <string name="model_retired_incomplete_state">Deprecated · Incomplete files (delete to free space)</string>
     <string name="model_retired_incomplete_toast">This deprecated model has incomplete local files. Tap Delete to reclaim space.</string>
-    <string name="model_retired_download_disabled">This model tier has been retired and can no longer be downloaded. Use Q4_0 or delete old files to free space.</string>
+    <string name="model_retired_download_disabled">This model tier has been retired and can no longer be downloaded. Switch to a Pure-NPU tier or delete old files to free space.</string>
     <string name="model_update_available_state">Legacy weights ready (update or delete)</string>
     <string name="model_update_confirm">Update</string>
     <string name="model_not_downloaded_hint">This model is not downloaded yet; you will be prompted when sending</string>
@@ -423,7 +423,7 @@
     <string name="model_desc_minicpm5_q3k">MiniCPM5-15B-A2.5B lightweight on-device MoE (Q4_K dense backbone + imatrix Q3_K Compact 27-layer Hexagon experts + DSpark Q4_0 draft, ~7.1 GB; fits 8–16 GB RAM devices)</string>
     <string name="model_desc_minicpm5_q40">MiniCPM5-15B-A2.5B Q4_0 high-precision on-device MoE (Q4_K dense backbone + imatrix Q4_0 27-layer Hexagon experts + DSpark Q4_0 draft, ~8.9 GB; full-resident on 12 GB+ or elastic cache on 8 GB+ RAM)</string>
     <string name="model_desc_minicpm5_q4km_std">MiniCPM5-15B-A2.5B Q4_K_M standard single-file GGUF (~9.1 GB, for non-Snapdragon Vulkan GPU / CPU mmap inference)</string>
-    <string name="model_desc_qwen4_q4k_retired">Deprecated (replaced by Q4_0): existing local weights can still run, or tap Delete to reclaim ~34.7 GB of storage.</string>
+    <string name="model_desc_qwen4_q4k_retired">Deprecated (replaced by Pure-NPU IQ4 / IQ5): existing local weights can still run, or tap Delete to reclaim ~34.7 GB of storage.</string>
     <string name="model_desc_qwen4_q2k">Qwen4-35B-A3B Q2_K fast/compact tier (Fast-LES-Q4_0 dense + imatrix Q2_K 40-layer experts + DFlash2 Q4_0 draft, ~25.0 GB)</string>
     <string name="model_desc_qwen4_q2k_std">Qwen4-35B-A3B Q2_K standard single-file GGUF (~23.8 GB, for non-Snapdragon Vulkan GPU / CPU mmap inference)</string>
     <string name="model_desc_qwen35_35b_q2k">Qwen3.5 35B-A3B low-memory on-device MoE (Q2_K imatrix); downloads main model, vision projector, DSpark draft and 41 expert layers</string>
