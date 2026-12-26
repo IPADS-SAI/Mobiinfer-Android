@@ -4826,6 +4826,11 @@ private:
                         slot.spec_tree_armed = false;
                         slot.spec_tree_anchor_pos = -1;
 
+                        const bool spec_deterministic =
+                            slot.task != nullptr &&
+                            (slot.task->params.sampling.temp <= 0.0f ||
+                             slot.task->params.sampling.seed != LLAMA_DEFAULT_SEED);
+
                         common_speculative_get_draft_params(spec.get(), slot.id) = {
                             /* .drafting               = */ true,
                             /* .n_max                  = */ eff_draft_max,
@@ -4837,6 +4842,7 @@ private:
                             /* .eff_window_slots       = */ eff_window_slots,
                             /* .window_pressure_shrunk = */ window_pressure_shrunk,
                             /* .ddtree_result          = */ &slot.spec_tree,
+                            /* .deterministic          = */ spec_deterministic,
                         };
 
                         drafting.push_back(&slot);

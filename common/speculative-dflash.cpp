@@ -527,7 +527,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         }
 
         // Initialize MoE I/O-aware adaptive speculative depth state (complete no-op on non-MoE models).
-        io.init(n_seq);
+        const int32_t n_tgt_expert = llama_model_n_expert(llama_get_model(this->params.ctx_tgt));
+        io.init(n_seq, n_tgt_expert);
         common_speculative_log_io_adaptive_init(__func__, this->params.ctx_tgt, io_adapt_cfg);
 
         // Configure zero-cost prompt N-gram pre-matcher (non-A4 DFlash2 / DSpark, default OFF).
@@ -1439,12 +1440,15 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             const bool have_io_telem = io_adapt_cfg.enabled &&
                     llama_moe_get_io_telemetry(params.ctx_tgt, &io_snap);
             const bool use_io_adapt = have_io_telem && n_seq == 1;
+            const bool det_spec     = common_speculative_io_tracker::is_deterministic_active(
+                    io_adapt_cfg, dp.deterministic);
 
             if (use_io_adapt) {
-                io.settle_zero_step(io_adapt_cfg, io_snap, (size_t) seq_id);
+                io.settle_zero_step(io_adapt_cfg, io_snap, (size_t) seq_id, dp.deterministic);
             } else {
-                io.step_active[seq_id]      = 0;
-                io.zero_step_active[seq_id] = 0;
+                io.step_active[seq_id]        = 0;
+                io.zero_step_active[seq_id]   = 0;
+                io.step_deterministic[seq_id] = 0;
             }
 
             // Feature #2: Zero-cost prompt N-gram pre-matcher runs BEFORE DFlash2/DSpark draft
@@ -1474,22 +1478,23 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             // Multi-sequence batches and non-MoE models retain legacy adapt_state length control.
             common_speculative_step_plan plan{};
             if (use_io_adapt) {
-                const int64_t now_us = ggml_time_us();
+                const int64_t now_us = det_spec ? 0 : ggml_time_us();
                 int32_t caller_cap = 0;
                 plan = common_speculative_plan_step_io_adaptive(
                         adapt_cfg, io_adapt_cfg, io.state[seq_id],
                         dp.n_max, dp.p_min,
                         io_snap.window_width, io_snap.window_max_rows,
                         &caller_cap);
-                io.step_start_us[seq_id]    = now_us;
-                io.step_snap[seq_id]        = io_snap;
-                io.step_caller_cap[seq_id]  = caller_cap;
-                io.step_k_planned[seq_id]   = plan.n_max;
-                io.step_pruned_prob[seq_id] = -1.0f;
-                io.last_verified[seq_id]    = 0;
-                io.step_draft_ms[seq_id]    = 0.0f;
-                io.step_n_kv[seq_id]        = std::max<int32_t>(0, n);
-                io.step_active[seq_id]      = 1;
+                io.step_start_us[seq_id]      = now_us;
+                io.step_snap[seq_id]          = io_snap;
+                io.step_caller_cap[seq_id]    = caller_cap;
+                io.step_k_planned[seq_id]     = plan.n_max;
+                io.step_pruned_prob[seq_id]   = -1.0f;
+                io.last_verified[seq_id]      = 0;
+                io.step_draft_ms[seq_id]      = 0.0f;
+                io.step_n_kv[seq_id]          = std::max<int32_t>(0, n);
+                io.step_deterministic[seq_id] = det_spec ? 1 : 0;
+                io.step_active[seq_id]        = 1;
                 if (plan.n_max <= 0) {
                     io.step_active[seq_id]      = 0;
                     io.zero_step_active[seq_id] = 1;
@@ -1500,11 +1505,12 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 plan = adapt_state[seq_id].plan_step(
                         adapt_cfg, dp.n_max, dp.p_min,
                         dp.eff_window_slots, dp.window_pressure_shrunk);
-                io.step_active[seq_id]      = 0;
-                io.zero_step_active[seq_id] = 0;
-                io.step_k_planned[seq_id]   = plan.n_max;
-                io.step_pruned_prob[seq_id] = -1.0f;
-                io.last_verified[seq_id]    = 0;
+                io.step_active[seq_id]        = 0;
+                io.zero_step_active[seq_id]   = 0;
+                io.step_deterministic[seq_id] = 0;
+                io.step_k_planned[seq_id]     = plan.n_max;
+                io.step_pruned_prob[seq_id]   = -1.0f;
+                io.last_verified[seq_id]      = 0;
             }
             // For multi-sequence batches, keep the draft block size uniform across sequences so
             // DFlash2/DSpark block-reshape invariants hold; per-sequence truncation still applies.
