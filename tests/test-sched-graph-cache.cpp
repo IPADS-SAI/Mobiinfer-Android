@@ -399,20 +399,34 @@ static void test_parallel_event_sync_checked_failure() {
         assert(std::fabs(vo[i] - 6.0f) < 1e-5f);
     }
 
-    // 2. Failing checked_event_sync fails the graph immediately with GGML_STATUS_FAILED.
+    // 2. Failing checked_event_sync at Site 1 (GGML_TENSOR_FLAG_INPUT) fails the
+    //    graph immediately with GGML_STATUS_FAILED and skips downstream copy/compute.
+    std::vector<float> va_poison(n, 99.0f), vb_poison(n, 99.0f);
+    ggml_backend_tensor_set(g.a, va_poison.data(), 0, n * sizeof(float));
+    ggml_backend_tensor_set(g.b, vb_poison.data(), 0, n * sizeof(float));
     ev_state.checked_waits = 0;
     ev_state.void_waits = 0;
     ev_state.fail_event_wait = true;
     assert(ggml_backend_sched_graph_compute_async(sched, g.gf) == GGML_STATUS_FAILED);
-    assert(ev_state.checked_waits >= 1);
+    assert(ev_state.checked_waits == 1);
     assert(ev_state.void_waits == 0);
+    ggml_backend_tensor_get(g.out, vo.data(), 0, n * sizeof(float));
+    for (size_t i = 0; i < n; ++i) {
+        assert(std::fabs(vo[i] - 6.0f) < 1e-5f);
+    }
 
-    // 3. Clearing the error recovers cleanly on the same scheduler.
+    // 3. Clearing the error and restoring inputs recovers cleanly on the same scheduler.
+    ggml_backend_tensor_set(g.a, va.data(), 0, n * sizeof(float));
+    ggml_backend_tensor_set(g.b, vb.data(), 0, n * sizeof(float));
     ev_state.fail_event_wait = false;
     ev_state.checked_waits = 0;
     assert(ggml_backend_sched_graph_compute(sched, g.gf) == GGML_STATUS_SUCCESS);
-    assert(ev_state.checked_waits > 0);
+    assert(ev_state.checked_waits >= 2);
     assert(ev_state.void_waits == 0);
+    ggml_backend_tensor_get(g.out, vo.data(), 0, n * sizeof(float));
+    for (size_t i = 0; i < n; ++i) {
+        assert(std::fabs(vo[i] - 6.0f) < 1e-5f);
+    }
 
     ggml_backend_sched_free(sched);
     ggml_backend_free(peer);

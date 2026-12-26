@@ -85,6 +85,7 @@ void reset_moe_env() {
         "LLAMA_MOE_SKIP_READ",
         "LLAMA_MOE_O_DIRECT",
         "LLAMA_MOE_VERIFY_CRC",
+        "LLAMA_MOE_TEST_FAIL_DEFER_ALLOC",
     };
     for (const char * v : vars) {
         unsetenv(v);
@@ -574,8 +575,109 @@ void test_backend_reg_unreadable_dir_no_throw() {
     std::printf("  PASS (no uncaught std::filesystem::filesystem_error)\n");
 }
 
-void test_build_pending_slot_overflow_rollback_and_recovery(const ExternalFixture & fx, const std::vector<float> & golden) {
-    std::printf("[case 7] process_build_pending slot-bank overflow rollback + bit-exact recovery\n");
+struct TopKObserver {
+    int32_t unique_counts[TRUNK] = { 0, 0, 0 };
+
+    static bool observe(ggml_tensor * t, bool ask, void * ud) {
+        const char * name = ggml_get_name(t);
+        if (!name || std::strncmp(name, "ffn_moe_topk-", 13) != 0) {
+            return false;
+        }
+        if (ask) {
+            return true;
+        }
+        const int layer = std::atoi(name + 13);
+        if (layer < 0 || layer >= TRUNK) {
+            return true;
+        }
+        auto * obs = static_cast<TopKObserver *>(ud);
+        std::vector<uint8_t> seen(E, 0);
+        int32_t uniq = 0;
+        for (int64_t row = 0; row < t->ne[1]; ++row) {
+            const auto * ids = reinterpret_cast<const int32_t *>(
+                static_cast<const uint8_t *>(t->data) + row * t->nb[1]);
+            for (int64_t col = 0; col < t->ne[0]; ++col) {
+                const int32_t e = ids[col];
+                if (e >= 0 && e < E && !seen[(size_t) e]) {
+                    seen[(size_t) e] = 1;
+                    ++uniq;
+                }
+            }
+        }
+        obs->unique_counts[layer] = uniq;
+        return true;
+    }
+};
+
+struct FullBankProbe {
+    std::vector<llama_token> tokens;
+    std::vector<float>       golden_logits;
+    int32_t                  layer0_unique = 0;
+};
+
+FullBankProbe find_full_16_slot_batch(const ExternalFixture & fx) {
+    reset_moe_env();
+    setenv("LLAMA_MOE_DECODE_WINDOW", "0", 1);
+    setenv("LLAMA_MOE_MATMUL_SPLIT", "0", 1);
+    setenv("LLAMA_MOE_IO_THREADS", "2", 1);
+
+    auto mp = llama_model_default_params();
+    mp.n_gpu_layers = 0;
+    mp.use_mmap = false;
+    mp.use_extra_bufts = false;
+    mp.load_mode = LLAMA_LOAD_MODE_NONE;
+    mp.moe_experts_path = fx.pack_dir.c_str();
+    mp.moe_slot_bank = 32;
+
+    std::vector<std::string> splits;
+    llama_model_loader loader(nullptr, nullptr, nullptr, fx.gguf_path, splits,
+                              nullptr, false, false, false, false, nullptr, nullptr);
+    auto m = std::make_unique<synthetic_moe>(mp);
+    m->load_hparams(loader);
+    m->load_vocab(loader);
+    m->load_stats(loader);
+    require(m->load_tensors(loader), "full-bank probe load_tensors failed");
+
+    TopKObserver obs{};
+    auto cp = llama_context_default_params();
+    cp.n_ctx = 64;
+    cp.n_batch = 16;
+    cp.n_ubatch = 16;
+    cp.n_threads = 2;
+    cp.n_threads_batch = 2;
+    cp.offload_kqv = false;
+    cp.op_offload = false;
+    cp.cb_eval = TopKObserver::observe;
+    cp.cb_eval_user_data = &obs;
+
+    llama_context_ptr ctx(llama_init_from_model(m.get(), cp));
+    require(ctx != nullptr, "full-bank probe llama_init_from_model failed");
+
+    for (llama_token a = 0; a < V; ++a) {
+        for (llama_token b = a + 1; b < V; ++b) {
+            clear_kv(ctx.get());
+            obs = TopKObserver{};
+            std::vector<float> logits;
+            std::string err;
+            require(decode_all_logits(ctx.get(), m.get(), { a, b }, 0, logits, err), err);
+            if (obs.unique_counts[0] == 16 &&
+                obs.unique_counts[1] <= 16 &&
+                obs.unique_counts[2] <= 16) {
+                return { { a, b }, std::move(logits), obs.unique_counts[0] };
+            }
+        }
+    }
+    throw std::runtime_error("failed to find a 2-token batch occupying all 16 slots on layer 0");
+}
+
+void test_build_pending_slot_overflow_rollback_and_recovery(
+        const ExternalFixture & fx,
+        const std::vector<float> & golden,
+        const FullBankProbe & full_bank) {
+    std::printf("[case 7] process_build_pending overflow & first-deferred-alloc rollback + full 16-slot bank recovery\n");
+    require(full_bank.layer0_unique == 16, "full-bank probe must occupy all 16 slots on layer 0");
+
+    // 7a: Overflow (> 16 unique experts in 16-slot decode window) with matmul_split=0 and 3.
     for (int matmul_split : { 0, 3 }) {
         reset_moe_env();
         setenv("LLAMA_MOE_DECODE_WINDOW", "16", 1);
@@ -590,31 +692,80 @@ void test_build_pending_slot_overflow_rollback_and_recovery(const ExternalFixtur
         // (and kSlotPending deferred entries when matmul_split=3) before any disk read.
         bool threw = false;
         const int32_t rc = decode_expect_no_throw(s.ctx.get(), { 3, 19, 7 }, 0, threw);
-        require(!threw, "case 7: slot-bank overflow exception escaped pure-C boundary");
-        require(rc < 0, "case 7: expected slot-bank overflow rc < 0, got " + std::to_string(rc));
+        require(!threw, "case 7a: slot-bank overflow exception escaped pure-C boundary");
+        require(rc < 0, "case 7a: expected slot-bank overflow rc < 0, got " + std::to_string(rc));
 
         llama_synchronize(s.ctx.get());
         clear_kv(s.ctx.get());
 
-        // Retry on the SAME llama_context with smaller 1-token batches (<= 8 unique
-        // experts per step, fits in 16-slot decode window). If eagerly published unread
-        // slots were not rolled back, the poisoned -1.0f placeholder weights would be
-        // treated as resident hits and diverge wildly from golden.
+        // Verify the SAME context can still use ALL 16 slots in a single graph
+        // (no lost kSlotPending slots) and matches the reference logits.
+        {
+            std::vector<float> fb_logits;
+            std::string err;
+            require(decode_all_logits(s.ctx.get(), s.model.get(), full_bank.tokens, 0, fb_logits, err),
+                    "case 7a full-bank (split=" + std::to_string(matmul_split) + "): " + err);
+            const double fb_diff = max_abs_diff(fb_logits, full_bank.golden_logits);
+            require(fb_diff < 1e-5,
+                    "case 7a full-bank (split=" + std::to_string(matmul_split) +
+                    "): logits diverged, max_abs_diff=" + std::to_string(fb_diff));
+        }
+
+        clear_kv(s.ctx.get());
         std::vector<float> recovered;
         int32_t pos = 0;
         for (llama_token tok : { 3, 19, 7, 2, 4 }) {
             std::vector<float> logits;
             std::string err;
             require(decode_all_logits(s.ctx.get(), s.model.get(), { tok }, pos++, logits, err),
-                    "case 7 (split=" + std::to_string(matmul_split) + "): " + err);
+                    "case 7a seq (split=" + std::to_string(matmul_split) + "): " + err);
             recovered.insert(recovered.end(), logits.begin(), logits.end());
         }
         const double diff = max_abs_diff(recovered, golden);
         require(diff < 1e-5,
-                "case 7 (split=" + std::to_string(matmul_split) +
+                "case 7a (split=" + std::to_string(matmul_split) +
                 "): recovered logits diverged (unread slot leak), max_abs_diff=" + std::to_string(diff));
-        std::printf("  PASS (matmul_split=%d, rc=%d, threw=0, recovery_max_diff=%.3e)\n",
+        std::printf("  PASS 7a (matmul_split=%d, rc=%d, threw=0, full16_ok=1, recovery_max_diff=%.3e)\n",
                     matmul_split, (int) rc, diff);
+    }
+
+    // 7b: Failure on the VERY FIRST deferred allocation (defer_list capacity 0 -> N)
+    // inside unmanaged split-window (matmul_split=3, decode_window=16).
+    // Before the fix, kSlotPending was written to state.slot_to_expert[slot] BEFORE
+    // defer_list.push_back(), leaking that slot permanently (invisible to rollback guards
+    // and ineligible for eviction). Retrying ONLY 8 experts hides the lost slot; retrying
+    // a 2-token batch that requires all 16 unique experts on layer 0 catches any lost slot.
+    {
+        reset_moe_env();
+        setenv("LLAMA_MOE_DECODE_WINDOW", "16", 1);
+        setenv("LLAMA_MOE_WINDOW_MAX_ROWS", "4", 1);
+        setenv("LLAMA_MOE_MATMUL_SPLIT", "3", 1);
+        setenv("LLAMA_MOE_IO_THREADS", "2", 1);
+
+        auto s = open_session(fx, /*slot_bank=*/16);
+
+        setenv("LLAMA_MOE_TEST_FAIL_DEFER_ALLOC", "1", 1);
+        bool threw = false;
+        const int32_t rc = decode_expect_no_throw(s.ctx.get(), { 3 }, 0, threw);
+        unsetenv("LLAMA_MOE_TEST_FAIL_DEFER_ALLOC");
+
+        require(!threw, "case 7b: first deferred allocation failure escaped pure-C boundary");
+        require(rc < 0, "case 7b: expected rc < 0 on first deferred allocation failure, got " + std::to_string(rc));
+
+        llama_synchronize(s.ctx.get());
+        clear_kv(s.ctx.get());
+
+        // Retry on the SAME context using the FULL 16-slot bank (16 unique experts on layer 0).
+        std::vector<float> fb_logits;
+        std::string err;
+        require(decode_all_logits(s.ctx.get(), s.model.get(), full_bank.tokens, 0, fb_logits, err),
+                "case 7b full-16-slot retry failed (leaked kSlotPending slot!): " + err);
+        const double fb_diff = max_abs_diff(fb_logits, full_bank.golden_logits);
+        require(fb_diff < 1e-5,
+                "case 7b full-16-slot retry logits diverged, max_abs_diff=" + std::to_string(fb_diff));
+        std::printf("  PASS 7b (first_defer_alloc_fail rc=%d, threw=0, full16_tokens={%d,%d}, layer0_uniq=%d, max_diff=%.3e)\n",
+                    (int) rc, (int) full_bank.tokens[0], (int) full_bank.tokens[1],
+                    (int) full_bank.layer0_unique, fb_diff);
     }
 }
 
@@ -635,6 +786,7 @@ int main() {
             golden = run_sequence(s.ctx.get(), s.model.get());
             require(!golden.empty(), "golden logits empty");
         }
+        const FullBankProbe full_bank = find_full_16_slot_batch(fx);
 
         test_map_custom_short_read_and_recovery(fx, golden);
         test_deferred_split_short_read_and_recovery(fx, golden);
@@ -642,7 +794,7 @@ int main() {
         test_dummy_read_thread_local_scratch_stress(fx);
         test_cpu_mul_mat_id_negative_slot_mask();
         test_backend_reg_unreadable_dir_no_throw();
-        test_build_pending_slot_overflow_rollback_and_recovery(fx, golden);
+        test_build_pending_slot_overflow_rollback_and_recovery(fx, golden, full_bank);
 
         std::printf("ALL 7 C-BOUNDARY SAFETY TESTS PASSED\n");
         return 0;

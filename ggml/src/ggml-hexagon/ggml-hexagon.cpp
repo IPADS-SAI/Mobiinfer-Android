@@ -1016,6 +1016,10 @@ struct ggml_hexagon_session {
     void flush_batch_slice(uint32_t start_op, bool keep_batch);
     void flush_compiled_batch(const ggml_hexagon_compiled_batch & cb, uint32_t start_op = 0);
     void flush_peers();
+    bool want_spin_for_next_seq(bool yield_cpu_poll = false) const;
+    uint64_t min_batch_rsp_seq() const;
+    int poll_one_self_response_locked(bool blocking, bool yield_cpu_poll = false);
+    int poll_one_response_locked(bool blocking, bool yield_cpu_poll = false);
     void flush_pending(bool all = true, bool yield_cpu_poll = false);
     bool is_idle() const;
 
@@ -3572,12 +3576,223 @@ void ggml_hexagon_session::flush_async() {
     flush_batch();
 }
 
+static_assert(GGML_HEXAGON_HTP_STATUS_OK == HTP_STATUS_OK,
+              "GGML_HEXAGON_HTP_STATUS_OK must match HTP_STATUS_OK");
+
+bool ggml_hexagon_session::want_spin_for_next_seq(bool yield_cpu_poll) const {
+    bool batch_poll_decode = false;
+    if (!this->batch_spin.empty()) {
+        const uint64_t next_seq = this->batch_rsp_seq.load(std::memory_order_acquire) + 1;
+        batch_poll_decode = this->batch_spin.get_nonzero(next_seq);
+    }
+    return ggml_hexagon_oppoll_spin(opt_oppoll, batch_poll_decode) &&
+           !(yield_cpu_poll || this->bw_ctrl.should_yield_cpu_poll());
+}
+
+uint64_t ggml_hexagon_session::min_batch_rsp_seq() const {
+    uint64_t rsp = this->batch_rsp_seq.load(std::memory_order_acquire);
+    for (const auto & sub : this->mdev.sessions) {
+        if (sub) {
+            rsp = std::min(rsp, sub->batch_rsp_seq.load(std::memory_order_acquire));
+        }
+    }
+    return rsp;
+}
+
+int ggml_hexagon_session::poll_one_response_locked(bool blocking, bool yield_cpu_poll) {
+    if (this->has_error()) {
+        return 0;
+    }
+
+    const bool sub_yield_poll = yield_cpu_poll || this->bw_ctrl.should_yield_cpu_poll();
+    bool any_sub_pending = false;
+    for (auto & sub : this->mdev.sessions) {
+        if (!sub) {
+            continue;
+        }
+        if (sub->batch_rsp_seq.load(std::memory_order_acquire) < sub->batch_req_seq.load(std::memory_order_acquire)) {
+            any_sub_pending = true;
+            const int sub_err = sub->poll_one_response_locked(/*blocking=*/false, sub_yield_poll);
+            if (sub->last_error > HTP_STATUS_OK) {
+                this->set_nonfatal_error(sub->last_error.load(std::memory_order_acquire));
+            }
+            if (sub->is_dsp_fatal()) {
+                this->mark_dsp_fatal(sub->get_dsp_fatal_err(), "sub-session fatal");
+                return sub_err != 0 ? sub_err : (int) GGML_HEXAGON_AEE_EBADSTATE;
+            }
+            if (sub_err == 0 || this->has_error()) {
+                return 0;
+            }
+            if (!ggml_hexagon_is_retryable_read_err(sub_err)) {
+                this->mark_dsp_fatal((uint32_t) sub_err, "sub-session dspqueue_read");
+                return sub_err;
+            }
+        }
+    }
+
+    if (this->batch_rsp_seq.load(std::memory_order_acquire) >= this->batch_req_seq.load(std::memory_order_acquire)) {
+        if (any_sub_pending && blocking) {
+            for (auto & sub : this->mdev.sessions) {
+                if (sub && sub->batch_rsp_seq.load(std::memory_order_acquire) < sub->batch_req_seq.load(std::memory_order_acquire)) {
+                    const int sub_err = sub->poll_one_response_locked(/*blocking=*/true, sub_yield_poll);
+                    if (sub->last_error > HTP_STATUS_OK) {
+                        this->set_nonfatal_error(sub->last_error.load(std::memory_order_acquire));
+                    }
+                    if (sub->is_dsp_fatal()) {
+                        this->mark_dsp_fatal(sub->get_dsp_fatal_err(), "sub-session fatal");
+                        return sub_err != 0 ? sub_err : (int) GGML_HEXAGON_AEE_EBADSTATE;
+                    }
+                    return sub_err;
+                }
+            }
+        }
+        return static_cast<int>(GGML_HEXAGON_AEE_EWOULDBLOCK);
+    }
+
+    return this->poll_one_self_response_locked(blocking, yield_cpu_poll);
+}
+
+int ggml_hexagon_session::poll_one_self_response_locked(bool blocking, bool yield_cpu_poll) {
+    GGML_UNUSED(yield_cpu_poll);
+    if (this->has_error()) {
+        return 0;
+    }
+    if (this->batch_rsp_seq.load(std::memory_order_acquire) >= this->batch_req_seq.load(std::memory_order_acquire)) {
+        return static_cast<int>(GGML_HEXAGON_AEE_EWOULDBLOCK);
+    }
+
+    struct htp_opbatch_rsp rsp;
+    uint32_t               rsp_size;
+    uint32_t               flags;
+
+    struct dspqueue_buffer dbuf;
+    uint32_t               n_dbufs;
+
+    bool batch_poll_decode = false;
+    if (!this->batch_spin.empty()) {
+        const uint64_t next_seq = this->batch_rsp_seq.load(std::memory_order_acquire) + 1;
+        batch_poll_decode = this->batch_spin.get_nonzero(next_seq);
+    }
+    bool batch_is_bw_decode = batch_poll_decode;
+    if (this->mdev.idx == 0 && !this->batch_bw_decode.empty()) {
+        const uint64_t next_seq = this->batch_rsp_seq.load(std::memory_order_acquire) + 1;
+        batch_is_bw_decode = this->batch_bw_decode.get_nonzero(next_seq);
+    }
+    const uint32_t timeo = blocking ? DSPQUEUE_TIMEOUT : 0;
+
+    // Record the first host poll for the next expected sequence only once;
+    // busy polling must not keep overwriting this timestamp.
+    if (this->rtt_enabled) {
+        this->rtt_note_poll(this->batch_rsp_seq.load(std::memory_order_acquire) + 1);
+    }
+
+    const int err = dspqueue_read(this->queue, &flags, 1, &n_dbufs, &dbuf, sizeof(rsp), &rsp_size, (uint8_t *) &rsp, timeo);
+    if (ggml_hexagon_is_retryable_read_err(err)) {
+        return err;
+    }
+
+    if (err != 0) {
+        this->mark_dsp_fatal((uint32_t) err, "dspqueue_read");
+        return err;
+    }
+
+    // Basic sanity checks.  A size mismatch is also what an old skel
+    // (built before the T-0304 counters were appended) returns; say so
+    // explicitly instead of silently reading a shorter structure.
+    if (!htp_opbatch_rsp_size_ok(rsp_size, n_dbufs)) {
+        GGML_LOG_ERROR("ggml-hex: %s dspcall : response ABI mismatch: got size %u dspbufs %u, "
+                       "expected size %zu (abi_magic 0x%08x v%u); host lib and DSP skel were built "
+                       "from different headers -- rebuild libggml-htp-v79.so/libggml-htp-v81.so "
+                       "and the host library together\n",
+                       this->c_name(), rsp_size, n_dbufs, sizeof(rsp),
+                       (unsigned) HTP_OPBATCH_ABI_MAGIC, (unsigned) HTP_OPBUF_STATS_VERSION);
+        this->mark_dsp_fatal(GGML_HEXAGON_AEE_EBADSTATE, "dspcall response ABI size mismatch");
+        return static_cast<int>(GGML_HEXAGON_AEE_EBADSTATE);
+    }
+    if (!htp_opbatch_rsp_magic_ok(rsp.abi_magic)) {
+        GGML_LOG_ERROR("ggml-hex: %s dspcall : response ABI magic mismatch: got 0x%08x, expected "
+                       "0x%08x (v%u, size %u); stale DSP skel -- rebuild the skel and host lib "
+                       "from the same headers\n",
+                       this->c_name(), (unsigned) rsp.abi_magic,
+                       (unsigned) HTP_OPBATCH_ABI_MAGIC, (unsigned) HTP_OPBUF_STATS_VERSION, rsp_size);
+        this->mark_dsp_fatal(GGML_HEXAGON_AEE_EBADSTATE, "dspcall response ABI magic mismatch");
+        return static_cast<int>(GGML_HEXAGON_AEE_EBADSTATE);
+    }
+
+    const uint64_t expected_seq = this->batch_rsp_seq.load(std::memory_order_acquire) + 1;
+    if (rsp.seq != expected_seq) {
+        GGML_LOG_ERROR("ggml-hex: %s dspcall : response seq mismatch: got %llu expected %llu\n",
+                       this->c_name(), (unsigned long long) rsp.seq, (unsigned long long) expected_seq);
+        this->mark_dsp_fatal(GGML_HEXAGON_AEE_EBADSTATE, "dspcall response seq mismatch");
+        return static_cast<int>(GGML_HEXAGON_AEE_EBADSTATE);
+    }
+
+    const uint64_t rtt_t_done_ns = this->rtt_enabled ? ggml_hexagon_rtt_now_ns() : 0;
+
+    if (rsp.status == HTP_STATUS_OK) {
+        const uint32_t injected = ggml_hexagon_consume_test_inject_error_once();
+        if (injected > HTP_STATUS_OK) {
+            GGML_LOG_WARN("ggml-hex: %s test-fault-inject overriding dsp-rsp OK -> %s (%u)\n",
+                          this->c_name(), status_to_str(injected), (unsigned) injected);
+            rsp.status = injected;
+        }
+    }
+
+    if (rsp.status == HTP_STATUS_MOE_MISS) {
+        this->moe_miss_pending  = true;
+        this->moe_miss_node_idx = rsp.miss_node_idx;
+    } else if (rsp.status > HTP_STATUS_OK) {
+        GGML_LOG_ERROR("ggml-hex: %s dspcall : dsp-rsp %s\n", this->c_name(), status_to_str(rsp.status));
+        this->set_nonfatal_error(rsp.status);
+    }
+
+    op_queue->pop(rsp, dbuf);
+
+    this->batch_rsp_seq.store(rsp.seq, std::memory_order_release);
+
+    if (opt_opbufstat) {
+        ggml_hexagon_opbufstat_emit(rsp);
+    }
+
+    // P1-I.1: Update/calibrate adaptive DMA pacing ONLY on primary session decode batches
+    // (prefill guard prevents prefill chunks from poisoning the decode baseline;
+    // mdev sub-sessions receive pacing flags broadcast from the primary session).
+    if (this->mdev.idx == 0) {
+        this->sync_bw_mode();
+        if (this->bw_ctrl.is_active()) {
+            this->bw_ctrl.on_batch_complete(rsp.dma_stats, rsp.usecs, batch_is_bw_decode);
+            if (this->bw_ctrl.ddr_level != this->bw_last_logged_level) {
+                GGML_LOG_INFO("ggml-hex: %s DMA pacing ddr_level %d->%d (fg_ddr=%.1f GB/s dsp_wait=%.1f/%.1f cyc/KiB pace_ap=%u yield_poll=%d)\n",
+                              this->c_name(), this->bw_last_logged_level, this->bw_ctrl.ddr_level,
+                              this->bw_ctrl.ewma_fg_ddr_gbps,
+                              this->bw_ctrl.ewma_dsp_wait_cyc_kb, this->bw_ctrl.dsp_wait_base_cyc_kb,
+                              this->bw_ctrl.desired_pace_ap(true),
+                              this->bw_ctrl.should_yield_cpu_poll() ? 1 : 0);
+                this->bw_last_logged_level = this->bw_ctrl.ddr_level;
+            }
+        }
+    }
+
+    if (!this->batch_spin.empty()) {
+        this->batch_spin.erase(rsp.seq);
+    }
+    if (this->mdev.idx == 0 && !this->batch_bw_decode.empty()) {
+        this->batch_bw_decode.erase(rsp.seq);
+    }
+
+    if (this->rtt_enabled) {
+        this->rtt_note_done(rsp, rtt_t_done_ns);
+    }
+
+    return 0;
+}
+
 void ggml_hexagon_session::flush_pending(bool all, bool yield_cpu_poll) {
     const bool sub_yield_poll = yield_cpu_poll || this->bw_ctrl.should_yield_cpu_poll();
     for (auto & sub : this->mdev.sessions) {
         sub->flush_pending(all, sub_yield_poll);
         if (sub->last_error > HTP_STATUS_OK) {
-            this->last_error = sub->last_error.load();
+            this->set_nonfatal_error(sub->last_error.load(std::memory_order_acquire));
         }
         if (sub->is_dsp_fatal()) {
             this->mark_dsp_fatal(sub->get_dsp_fatal_err(), "sub-session fatal");
@@ -3585,47 +3800,13 @@ void ggml_hexagon_session::flush_pending(bool all, bool yield_cpu_poll) {
     }
 
     ggml_hexagon_wait_state wait_state;
-    while (this->batch_rsp_seq < this->batch_req_seq) {
+    while (this->batch_rsp_seq.load(std::memory_order_acquire) < this->batch_req_seq.load(std::memory_order_acquire)) {
         if (this->has_error()) {
             break;
         }
-        struct htp_opbatch_rsp rsp;
-        uint32_t               rsp_size;
-        uint32_t               flags;
-
-        struct dspqueue_buffer dbuf;
-        uint32_t               n_dbufs;
-
-        // Read response packet from queue.
-        //
-        // 0 = always block, 1 = always spin, 2 = spin only for batches whose
-        // graph was classified as decode (poll_decode).  The per-batch record
-        // lives on every session that waits for this response, so a sub-session
-        // cannot fall back to the parent's newest hint.  A missing record (only
-        // possible for a batch submitted before this code existed) blocks,
-        // which is the conservative side.
-        bool batch_poll_decode = false;
-        if (!this->batch_spin.empty()) {
-            const uint64_t next_seq = this->batch_rsp_seq.load() + 1;
-            batch_poll_decode = this->batch_spin.get_nonzero(next_seq);
-        }
-        bool batch_is_bw_decode = batch_poll_decode;
-        if (this->mdev.idx == 0 && !this->batch_bw_decode.empty()) {
-            const uint64_t next_seq = this->batch_rsp_seq.load() + 1;
-            batch_is_bw_decode = this->batch_bw_decode.get_nonzero(next_seq);
-        }
-        const bool spin_poll = ggml_hexagon_oppoll_spin(opt_oppoll, batch_poll_decode) &&
-                               !(yield_cpu_poll || this->bw_ctrl.should_yield_cpu_poll());
+        const bool spin_poll = this->want_spin_for_next_seq(yield_cpu_poll);
         const bool blocking  = wait_state.should_block(spin_poll);
-        const uint32_t timeo = blocking ? DSPQUEUE_TIMEOUT : 0;
-
-        // Record the first host poll for the next expected sequence only once;
-        // busy polling must not keep overwriting this timestamp.
-        if (this->rtt_enabled) {
-            this->rtt_note_poll(this->batch_rsp_seq.load() + 1);
-        }
-
-        int err = dspqueue_read(this->queue, &flags, 1, &n_dbufs, &dbuf, sizeof(rsp), &rsp_size, (uint8_t *) &rsp, timeo);
+        const int err = this->poll_one_self_response_locked(blocking, yield_cpu_poll);
         if (ggml_hexagon_is_retryable_read_err(err)) {
             if (this->has_error()) {
                 break;
@@ -3639,102 +3820,13 @@ void ggml_hexagon_session::flush_pending(bool all, bool yield_cpu_poll) {
             }
             continue;
         }
-
         if (err != 0) {
-            this->mark_dsp_fatal((uint32_t) err, "dspqueue_read");
             break;
         }
         wait_state.reset_for_next_seq();
-
-        // Basic sanity checks.  A size mismatch is also what an old skel
-        // (built before the T-0304 counters were appended) returns; say so
-        // explicitly instead of silently reading a shorter structure.
-        if (!htp_opbatch_rsp_size_ok(rsp_size, n_dbufs)) {
-            GGML_LOG_ERROR("ggml-hex: %s dspcall : response ABI mismatch: got size %u dspbufs %u, "
-                           "expected size %zu (abi_magic 0x%08x v%u); host lib and DSP skel were built "
-                           "from different headers -- rebuild libggml-htp-v79.so/libggml-htp-v81.so "
-                           "and the host library together\n",
-                           this->c_name(), rsp_size, n_dbufs, sizeof(rsp),
-                           (unsigned) HTP_OPBATCH_ABI_MAGIC, (unsigned) HTP_OPBUF_STATS_VERSION);
-            this->mark_dsp_fatal(GGML_HEXAGON_AEE_EBADSTATE, "dspcall response ABI size mismatch");
+        if (!all) {
             break;
         }
-        if (!htp_opbatch_rsp_magic_ok(rsp.abi_magic)) {
-            GGML_LOG_ERROR("ggml-hex: %s dspcall : response ABI magic mismatch: got 0x%08x, expected "
-                           "0x%08x (v%u, size %u); stale DSP skel -- rebuild the skel and host lib "
-                           "from the same headers\n",
-                           this->c_name(), (unsigned) rsp.abi_magic,
-                           (unsigned) HTP_OPBATCH_ABI_MAGIC, (unsigned) HTP_OPBUF_STATS_VERSION, rsp_size);
-            this->mark_dsp_fatal(GGML_HEXAGON_AEE_EBADSTATE, "dspcall response ABI magic mismatch");
-            break;
-        }
-
-        const uint64_t expected_seq = this->batch_rsp_seq.load(std::memory_order_acquire) + 1;
-        if (rsp.seq != expected_seq) {
-            GGML_LOG_ERROR("ggml-hex: %s dspcall : response seq mismatch: got %llu expected %llu\n",
-                           this->c_name(), (unsigned long long) rsp.seq, (unsigned long long) expected_seq);
-            this->mark_dsp_fatal(GGML_HEXAGON_AEE_EBADSTATE, "dspcall response seq mismatch");
-            break;
-        }
-
-        const uint64_t rtt_t_done_ns = this->rtt_enabled ? ggml_hexagon_rtt_now_ns() : 0;
-
-        if (rsp.status == HTP_STATUS_OK) {
-            const uint32_t injected = ggml_hexagon_consume_test_inject_error_once();
-            if (injected > HTP_STATUS_OK) {
-                GGML_LOG_WARN("ggml-hex: %s test-fault-inject overriding dsp-rsp OK -> %s (%u)\n",
-                              this->c_name(), status_to_str(injected), (unsigned) injected);
-                rsp.status = injected;
-            }
-        }
-
-        if (rsp.status == HTP_STATUS_MOE_MISS) {
-            this->moe_miss_pending  = true;
-            this->moe_miss_node_idx = rsp.miss_node_idx;
-        } else if (rsp.status > HTP_STATUS_OK) {
-            GGML_LOG_ERROR("ggml-hex: %s dspcall : dsp-rsp %s\n", this->c_name(), status_to_str(rsp.status));
-            this->set_nonfatal_error(rsp.status);
-        }
-
-        op_queue->pop(rsp, dbuf);
-
-        this->batch_rsp_seq = rsp.seq;
-
-        if (opt_opbufstat) {
-            ggml_hexagon_opbufstat_emit(rsp);
-        }
-
-        // P1-I.1: Update/calibrate adaptive DMA pacing ONLY on primary session decode batches
-        // (prefill guard prevents prefill chunks from poisoning the decode baseline;
-        // mdev sub-sessions receive pacing flags broadcast from the primary session).
-        if (this->mdev.idx == 0) {
-            this->sync_bw_mode();
-            if (this->bw_ctrl.is_active()) {
-                this->bw_ctrl.on_batch_complete(rsp.dma_stats, rsp.usecs, batch_is_bw_decode);
-                if (this->bw_ctrl.ddr_level != this->bw_last_logged_level) {
-                    GGML_LOG_INFO("ggml-hex: %s DMA pacing ddr_level %d->%d (fg_ddr=%.1f GB/s dsp_wait=%.1f/%.1f cyc/KiB pace_ap=%u yield_poll=%d)\n",
-                                  this->c_name(), this->bw_last_logged_level, this->bw_ctrl.ddr_level,
-                                  this->bw_ctrl.ewma_fg_ddr_gbps,
-                                  this->bw_ctrl.ewma_dsp_wait_cyc_kb, this->bw_ctrl.dsp_wait_base_cyc_kb,
-                                  this->bw_ctrl.desired_pace_ap(true),
-                                  this->bw_ctrl.should_yield_cpu_poll() ? 1 : 0);
-                    this->bw_last_logged_level = this->bw_ctrl.ddr_level;
-                }
-            }
-        }
-
-        if (!this->batch_spin.empty()) {
-            this->batch_spin.erase(rsp.seq);
-        }
-        if (this->mdev.idx == 0 && !this->batch_bw_decode.empty()) {
-            this->batch_bw_decode.erase(rsp.seq);
-        }
-
-        if (this->rtt_enabled) {
-            this->rtt_note_done(rsp, rtt_t_done_ns);
-        }
-
-        if (!all) break;
     }
 }
 
@@ -6335,92 +6427,99 @@ static bool ggml_hexagon_event_synchronize(ggml_backend_dev_t dev, ggml_hexagon_
     }
 
     try {
-        if (hex_event->use_batch_seq) {
-            if (hex_event->batch_seq == 0) {
-                return !sess->has_error();
-            }
-            if (sess->batch_rsp_seq.load(std::memory_order_acquire) < hex_event->batch_seq) {
+        if (!hex_event->use_batch_seq && hex_event->seq != 0) {
+            HEX_VERBOSE("ggml-hex: %s event-synchronize : event %p seq 0x%x batch_seq %llu fence %p\n",
+                        ggml_backend_dev_name(dev), (void *) hex_event, hex_event->seq,
+                        (unsigned long long) hex_event->batch_seq, (void *) hex_event->fence_slot);
+        }
+
+        auto * fence = reinterpret_cast<const volatile std::atomic<uint32_t> *>(hex_event->fence_slot);
+        const ggml_hexagon_wait_policy wait_policy{};
+        const auto wait_res = ggml_hexagon_run_event_sync_wait(
+            hex_event->use_batch_seq,
+            hex_event->batch_seq,
+            hex_event->seq,
+            wait_policy,
+            [sess]() { return sess->is_dsp_fatal(); },
+            [sess]() { return sess->has_error(); },
+            [sess, hex_event]() {
+                return hex_event->recovery_gen != sess->recovery_gen.load(std::memory_order_acquire);
+            },
+            [sess]() { return sess->batch_req_seq.load(std::memory_order_acquire); },
+            [sess]() { return sess->min_batch_rsp_seq(); },
+            [fence](uint32_t & seq_out, uint32_t & status_out) {
+                seq_out    = fence[0].load(std::memory_order_acquire);
+                status_out = fence[1].load(std::memory_order_acquire);
+            },
+            [sess, hex_event]() {
+                return hex_event->use_batch_seq ? sess->want_spin_for_next_seq() : true;
+            },
+            [sess, hex_event](uint64_t target_batch_seq) {
                 std::lock_guard<std::mutex> lk(sess->flush_mtx);
-                if (sess->batch_rsp_seq.load(std::memory_order_acquire) < hex_event->batch_seq) {
-                    if (sess->batch_req_seq.load(std::memory_order_acquire) < hex_event->batch_seq &&
+                if (sess->has_error()) {
+                    return;
+                }
+                if (hex_event->use_batch_seq) {
+                    if (sess->batch_req_seq.load(std::memory_order_acquire) < target_batch_seq &&
                         sess->op_batch && sess->op_batch->n_ops > 0) {
                         sess->flush_async();
                     }
-                    const uint64_t target = std::min(hex_event->batch_seq,
-                                                     sess->batch_req_seq.load(std::memory_order_acquire));
-                    while (sess->batch_rsp_seq.load(std::memory_order_acquire) < target && !sess->has_error()) {
-                        sess->flush_pending(false);
+                } else {
+                    if (sess->batch_req_seq.load(std::memory_order_acquire) < target_batch_seq ||
+                        (sess->op_batch && sess->op_batch->n_ops > 0)) {
+                        sess->flush_async();
+                    } else {
+                        sess->flush_peers();
                     }
                 }
-            }
-            if (!sess->has_error()) {
-                return true;
-            }
-            if (!sess->sync_error_reported.exchange(true, std::memory_order_acq_rel) && !sess->is_dsp_fatal()) {
-                GGML_LOG_ERROR("ggml-hex: %s event-synchronize failed : dsp-error %s\n",
-                               sess->c_name(), status_to_str(sess->last_error));
-            }
-            return false;
-        }
-
-        if (hex_event->seq == 0) {
-            return !sess->has_error();
-        }
-
-        if (sess->is_dsp_fatal() || sess->has_error()) {
-            if (!sess->sync_error_reported.exchange(true, std::memory_order_acq_rel) && !sess->is_dsp_fatal()) {
-                GGML_LOG_ERROR("ggml-hex: %s event-synchronize failed : dsp-error %s\n",
-                               sess->c_name(), status_to_str(sess->last_error));
-            }
-            return false;
-        }
-
-        HEX_VERBOSE("ggml-hex: %s event-synchronize : event %p seq 0x%x fence %p\n",
-                    ggml_backend_dev_name(dev), (void *)hex_event, hex_event->seq, (void *)hex_event->fence_slot);
-
-        auto * fence = reinterpret_cast<const volatile std::atomic<uint32_t> *>(hex_event->fence_slot);
-
-        if ((int32_t)(fence[0].load(std::memory_order_relaxed) - hex_event->seq) < 0) {
-            sess->flush_async();
-        }
-
-        ggml_hexagon_wait_state fence_wait;
-        while (true) {
-            if (sess->is_dsp_fatal() || sess->has_error()) {
-                if (!sess->sync_error_reported.exchange(true, std::memory_order_acq_rel) && !sess->is_dsp_fatal()) {
-                    GGML_LOG_ERROR("ggml-hex: %s event-synchronize failed : dsp-error %s\n",
-                                   sess->c_name(), status_to_str(sess->last_error));
+            },
+            [sess](uint64_t target_batch_seq, bool blocking) -> int {
+                std::lock_guard<std::mutex> lk(sess->flush_mtx);
+                if (sess->has_error()) {
+                    return 0;
                 }
-                return false;
-            }
-            if (hex_event->recovery_gen != sess->recovery_gen.load(std::memory_order_acquire)) {
+                const uint64_t cur_req = sess->batch_req_seq.load(std::memory_order_acquire);
+                const uint64_t cap     = std::min(target_batch_seq, cur_req);
+                if (sess->min_batch_rsp_seq() >= cap) {
+                    return static_cast<int>(GGML_HEXAGON_AEE_EWOULDBLOCK);
+                }
+                return sess->poll_one_response_locked(blocking);
+            },
+            [sess](uint32_t status) {
+                sess->set_nonfatal_error(status);
+            },
+            [sess, hex_event]() {
+                sess->mark_dsp_fatal(GGML_HEXAGON_AEE_EEXPIRED,
+                                     hex_event->use_batch_seq ? "event-synchronize batch timeout"
+                                                              : "event-synchronize fence timeout");
+            },
+            [](bool use_blocking_sleep) {
+                if (use_blocking_sleep) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                } else {
+                    std::this_thread::yield();
+                }
+            },
+            []() { return ggml_hexagon_rtt_now_ns() / 1000000ULL; });
+
+        switch (wait_res.status) {
+            case ggml_hexagon_event_sync_status::OK:
+                return true;
+            case ggml_hexagon_event_sync_status::RECOVERY_GEN_CHANGED:
                 return for_teardown;
-            }
-            if ((int32_t)(fence[0].load(std::memory_order_acquire) - hex_event->seq) >= 0) {
-                uint32_t status = fence[1].load(std::memory_order_acquire);
-                if (status > HTP_STATUS_OK) {
-                    sess->set_nonfatal_error(status);
-                    if (!sess->sync_error_reported.exchange(true, std::memory_order_acq_rel) && !sess->is_dsp_fatal()) {
-                        GGML_LOG_ERROR("ggml-hex: %s event-synchronize failed : dsp-error %s\n",
-                                       sess->c_name(), status_to_str(status));
-                    }
-                    return false;
+            case ggml_hexagon_event_sync_status::RECOVERABLE_ERROR:
+                if (!sess->sync_error_reported.exchange(true, std::memory_order_acq_rel) && !sess->is_dsp_fatal()) {
+                    const uint32_t err_status = wait_res.fence_status > HTP_STATUS_OK
+                        ? wait_res.fence_status
+                        : sess->last_error.load(std::memory_order_acquire);
+                    GGML_LOG_ERROR("ggml-hex: %s event-synchronize failed : dsp-error %s\n",
+                                   sess->c_name(), status_to_str(err_status));
                 }
-                return true;
-            }
-            const auto dec = fence_wait.on_empty(/*want_spin=*/true, /*was_blocking=*/fence_wait.escalated, []() {
-                return ggml_hexagon_rtt_now_ns() / 1000000ULL;
-            });
-            if (dec.timed_out) {
-                sess->mark_dsp_fatal(GGML_HEXAGON_AEE_EEXPIRED, "event-synchronize fence timeout");
                 return false;
-            }
-            if (dec.use_blocking_read) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            } else {
-                std::this_thread::yield();
-            }
+            case ggml_hexagon_event_sync_status::FATAL_ERROR:
+                return false;
         }
+        return false;
     } catch (const std::exception & exc) {
         GGML_LOG_ERROR("ggml-hex: %s event-synchronize exception: %s\n", sess->c_name(), exc.what());
         sess->set_nonfatal_error(HTP_STATUS_INTERNAL_ERR);
@@ -6511,9 +6610,18 @@ static void ggml_backend_hexagon_event_record(ggml_backend_t backend, ggml_backe
         hex_event->seq           = sess->next_fence_seq();
 
         sess->enqueue_fence(&hex_event->fence_tensor, hex_event->seq, /* wait = */ false);
+        if (sess->has_error()) {
+            hex_event->seq       = 0;
+            hex_event->batch_seq = 0;
+            return;
+        }
+        const uint64_t req_seq = sess->batch_req_seq.load(std::memory_order_acquire);
+        const bool has_pending = sess->op_batch && sess->op_batch->n_ops > 0;
+        hex_event->batch_seq   = req_seq + (has_pending ? 1ULL : 0ULL);
 
-        HEX_VERBOSE("ggml-hex: %s event-record : event %p seq 0x%x fence %p\n",
-                    sess->c_name(), (void *)hex_event, hex_event->seq, (void *)hex_event->fence_slot);
+        HEX_VERBOSE("ggml-hex: %s event-record : event %p seq 0x%x batch_seq %llu fence %p\n",
+                    sess->c_name(), (void *)hex_event, hex_event->seq,
+                    (unsigned long long) hex_event->batch_seq, (void *)hex_event->fence_slot);
     } catch (const std::exception & exc) {
         GGML_LOG_ERROR("ggml-hex: %s event-record exception: %s\n", sess->c_name(), exc.what());
         sess->set_nonfatal_error(HTP_STATUS_INTERNAL_ERR);

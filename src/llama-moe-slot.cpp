@@ -4897,6 +4897,26 @@ void llama_moe_slot_runtime::impl::process_build_pending(
     const bool defer_by_rank = allow_defer && window_mode && matmul_split > 0 && split_at > 0;
 
     try {
+    const size_t max_window_slots = (size_t) std::min<int64_t>(
+        (int64_t) count,
+        std::max<int64_t>(0, (int64_t) (alloc_hi - alloc_lo)));
+    if (!managed) {
+        const size_t max_pending = std::max<size_t>(
+            max_window_slots,
+            (size_t) std::min<int64_t>((int64_t) count, (int64_t) n_expert));
+        if (pending.capacity() < pending.size() + max_pending) {
+            pending.reserve(pending.size() + max_pending);
+        }
+    }
+    if (defer_by_rank) {
+        const size_t max_defer = max_window_slots;
+        if (defer_list.capacity() < max_defer) {
+            if (llama_moe::env::live_test_fail_defer_alloc()) {
+                throw std::bad_alloc();
+            }
+            defer_list.reserve(max_defer);
+        }
+    }
     if (shared_decode) {
         for (int32_t expert = 0; expert < n_expert; ++expert) {
             if (requested[expert] && shared_decode->slot(layer, expert) < 0) {
@@ -5038,6 +5058,20 @@ void llama_moe_slot_runtime::impl::process_build_pending(
         }
 
         auto submitted = trace_context; submitted.io_id = handoff_trace.new_io_id();
+        const bool defer_this = defer_by_rank &&
+            (int32_t) (pos % (size_t) n_used_row) >= split_at;
+        // Track the slot in defer_list / pending BEFORE evicting or publishing
+        // kSlotPending so a throwing vector growth can never orphan a slot
+        // outside rollback_unmanaged_pending_locked().
+        if (defer_this) {
+            if (defer_list.size() == defer_list.capacity() && llama_moe::env::live_test_fail_defer_alloc()) {
+                throw std::bad_alloc();
+            }
+            defer_list.push_back({ expert, slot, {} });
+        } else {
+            pending.push_back({ expert, slot, {}, submitted.io_id });
+        }
+
         const int32_t evicted = state.slot_to_expert[slot];
         clear_legacy_pf_fresh(state, slot, evicted >= 0);
         if (evicted >= 0) {
@@ -5049,16 +5083,12 @@ void llama_moe_slot_runtime::impl::process_build_pending(
         }
         state.slot_age[slot] = state.touch_age();
         slots[pos] = slot;
-        const bool defer_this = defer_by_rank &&
-            (int32_t) (pos % (size_t) n_used_row) >= split_at;
         if (defer_this) {
             // 延后：槽位标 kSlotPending 占住（别处不会动它），phase B 读完再发布。
             state.slot_to_expert[slot] = kSlotPending;
-            defer_list.push_back({ expert, slot, {} });
         } else {
             state.slot_to_expert[slot] = expert;
             state.expert_to_slot[expert] = slot;
-            pending.push_back({ expert, slot, {}, submitted.io_id });
             handoff_trace.emit("DEMAND_READ_SUBMIT", submitted, expert, slot);
             handoff_trace.emit("LEGACY_MAPPING_VISIBLE", submitted, expert, slot);
         }
