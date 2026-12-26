@@ -2654,8 +2654,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     const auto admit_window = [&]() {
         if (!mctx || !runtime_cfg.unified_window_mib) return true;
         const auto * hybrid = static_cast<const llama_memory_hybrid_idx_context *>(mctx);
+        const auto stage = llama_kv_cache::unified_staging_tokens(
+                stream_n_live_before, runtime_cfg.kv_offload_qsa_min_tokens);
         if (moe_slots->unified_window_step(size_t(runtime_cfg.unified_headroom_mib) << 20,
-                                           ubatch, hybrid->get_attn())) return true;
+                                           ubatch, hybrid->get_attn(), stage)) return true;
         ret = GGML_STATUS_FAILED;
         return false;
     };

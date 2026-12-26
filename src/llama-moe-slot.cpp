@@ -2918,10 +2918,10 @@ size_t llama_moe_slot_runtime::release_unused_frames(size_t target) {
 // resize invalidates existing window bindings. Never rebuild for growth
 // during verification, or resize while an expert read still owns a slot.
 bool llama_moe_slot_runtime::unified_window_step(size_t headroom, const llama_ubatch & ubatch,
-        const llama_kv_cache_context * attn) {
+        const llama_kv_cache_context * attn, uint32_t staging_tokens) {
     auto & s = *pimpl;
     size_t hot = 0;
-    const size_t attn_bytes = s.unified_attn->unified_bytes(&hot);
+    const size_t attn_bytes = s.unified_attn->unified_bytes(&hot, staging_tokens);
     // Price mandatory KV first. The QSA LRU is optional and can grow during gather.
     const size_t kv = attn_bytes - hot + s.unified_idx->unified_bytes();
     const size_t fixed = kv + s.prefill_bank_bytes;
@@ -3086,6 +3086,7 @@ bool llama_moe_slot_runtime::unified_window_step(size_t headroom, const llama_ub
         const size_t committed = non_bank + s.chunk_paging_mapped_bytes;
         const auto plan = llama_unified::plan_banks(s.window_budget, committed, primary_needed);
         const size_t qsa = s.unified_attn->set_unified_qsa_limit(plan.qsa_room(reserve, pf && bank_loans));
+        if (!s.unified_attn->reserve_unified_staging(staging_tokens)) return false;
         {
             std::lock_guard<std::mutex> lock(s.pf_delta_alloc_mtx);
             s.window_banks = llama_unified::plan_banks(

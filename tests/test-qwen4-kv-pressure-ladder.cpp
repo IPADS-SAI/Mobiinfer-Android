@@ -1106,6 +1106,16 @@ static void test_streaming_trim_with_physical_pool(const std::string & tmp_dir) 
           "unified window covers backend KV and host staging");
     check(kv->reserve(1024), "Flash KV staging reserve succeeded");
     const size_t grown = sum_memory_breakdown(kv);
+    check(llama_kv_cache::unified_staging_tokens(1048576, 16384) == 16384 &&
+          llama_kv_cache::unified_staging_tokens(32768, 32768) == 32768 &&
+          llama_kv_cache::unified_staging_tokens(32769, 32768) == 16384 &&
+          llama_kv_cache::unified_staging_tokens(1024, 8) == 1024,
+          "bounded QSA gathers and dense reads use their own staging requirements");
+    const size_t stage_price = kv->unified_bytes(nullptr, 300);
+    check(stage_price > kv->unified_bytes(), "admission charges pending staging growth");
+    check(kv->reserve_unified_staging(300) && kv->flash_streaming_staging_cap_tokens() == 300 &&
+          kv->unified_bytes() <= stage_price && kv->unified_bytes(nullptr, 300) == kv->unified_bytes(),
+          "staging fits the admission price and the next graph does not pay twice");
     const size_t freed = kv->trim();
     const size_t remaining = sum_memory_breakdown(kv);
     check(grown > initial && remaining == initial, "Flash KV staging grew and shrank to its original size");
@@ -1177,6 +1187,8 @@ static void test_cascade_streaming_to_idle_evict(const std::string & tmp_dir) {
     const size_t full = sum_memory_breakdown(static_cast<llama_memory_hybrid_idx *>(ctx_ref->get_memory())->get_mem_attn());
     const size_t staging = kv->flash_streaming_host_bytes();
     const size_t current = sum_memory_breakdown(kv);
+    check(kv->unified_bytes(nullptr, 272) == current + staging + 52 * 1024,
+          "Test 10 unified admission charges the exact host allocation peak");
     setenv("LLAMA_MOE_TEST_MEMAVAIL_KB", std::to_string(2600 * 1024 + full / 1024 + 51).c_str(), 1);
     check(llama_moe_pressure_step(ctx.get(), 1000, 2200, 400, 0) == 0 && kv->is_flash_streaming(),
           "Test 10 restore reserves additional staging growth at the allocation peak");
