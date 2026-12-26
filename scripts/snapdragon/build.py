@@ -16,6 +16,20 @@ from sdk import validate_windows_sdks
 
 logger = logging.getLogger("build")
 
+HEX_ARCH_VERSIONS = ("v73", "v75", "v79", "v81", "v85")
+HEX_ARCH_CHOICES = HEX_ARCH_VERSIONS + tuple(version[1:] for version in HEX_ARCH_VERSIONS)
+
+
+def normalize_hex_arch(value):
+    if not value:
+        return None
+    return value if value.startswith("v") else f"v{value}"
+
+
+def hex_targets_for_arch(hex_arch=None):
+    arches = (hex_arch,) if hex_arch else HEX_ARCH_VERSIONS
+    return ["ggml-hexagon"] + [f"htp-{arch}" for arch in arches]
+
 
 def parse_target(target_str):
     if not target_str:
@@ -53,7 +67,7 @@ def main():
     parser.add_argument("--preset", help="Override the CMake preset to use")
     parser.add_argument("--debug", action="store_true", help="Build in debug mode (uses -debug presets instead of -release)")
     parser.add_argument("--hex-only", "--hexagon-only", action="store_true", help="Only build and push ggml-hexagon and libggml-htp libraries")
-    parser.add_argument("--hex-arch", choices=["v73", "v75", "v79", "v81", "73", "75", "79", "81"], help="Specific Hexagon DSP architecture to build with --hex-only (default: all)")
+    parser.add_argument("--hex-arch", choices=HEX_ARCH_CHOICES, help="Specific Hexagon DSP architecture to build with --hex-only (default: all)")
 
     # Push options
     parser.add_argument("--push", action="store_true", help="Push built package to the target device via ADB or SSH/SCP")
@@ -132,15 +146,10 @@ def main():
 
     jobs = args.jobs if args.jobs else os.cpu_count() or 4
 
-    hex_arch = None
-    if args.hex_arch:
-        hex_arch = args.hex_arch if args.hex_arch.startswith("v") else f"v{args.hex_arch}"
+    hex_arch = normalize_hex_arch(args.hex_arch)
 
     if args.hex_only:
-        if hex_arch:
-            hex_targets = ["ggml-hexagon", f"htp-{hex_arch}"]
-        else:
-            hex_targets = ["ggml-hexagon", "htp-v73", "htp-v75", "htp-v79", "htp-v81"]
+        hex_targets = hex_targets_for_arch(hex_arch)
 
     if args.no_docker:
         # Native/local host build

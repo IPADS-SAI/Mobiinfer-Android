@@ -655,6 +655,7 @@ struct llama_qwen4_kv_streamer::impl {
             const void * k_src,
             const void * v_src,
             const void * idx_src) {
+        throw_if_storage_failed();
         if (fa_idx >= cfg_.n_fa_layers || (uint64_t) pos_start + n_new > cfg_.n_ctx_max) {
             throw std::out_of_range("llama_qwen4_kv_streamer::write_tokens out of range");
         }
@@ -678,6 +679,7 @@ struct llama_qwen4_kv_streamer::impl {
         {
             std::unique_lock<std::mutex> lk(mu_);
             cv_done_.wait(lk, [&] { return !slots_[slot_id].in_flight; });
+            throw_if_storage_failed();
             slots_[slot_id].in_flight = true;
         }
 
@@ -782,6 +784,7 @@ struct llama_qwen4_kv_streamer::impl {
     }
 
     void prefetch_layer_async(uint32_t fa_idx, uint32_t n_tokens) {
+        throw_if_storage_failed();
         if (fa_idx >= cfg_.n_fa_layers || n_tokens > cfg_.n_ctx_max) {
             throw std::out_of_range("llama_qwen4_kv_streamer::prefetch_layer_async out of range");
         }
@@ -792,6 +795,7 @@ struct llama_qwen4_kv_streamer::impl {
         std::unique_lock<std::mutex> lk(mu_);
         // Wait if this staging slot is currently in-flight for a previous layer or write
         cv_done_.wait(lk, [&] { return !slots_[slot_id].in_flight; });
+        throw_if_storage_failed();
         if (slots_[slot_id].dense_ready && !slots_[slot_id].last_error &&
             slots_[slot_id].fa_idx == fa_idx && slots_[slot_id].n_tokens >= n_tokens) {
             return;
@@ -808,6 +812,7 @@ struct llama_qwen4_kv_streamer::impl {
     }
 
     layer_view acquire_layer(uint32_t fa_idx, uint32_t n_tokens) {
+        throw_if_storage_failed();
         if (fa_idx >= cfg_.n_fa_layers || n_tokens > cfg_.n_ctx_max) {
             throw std::out_of_range("llama_qwen4_kv_streamer::acquire_layer out of range");
         }
@@ -819,6 +824,7 @@ struct llama_qwen4_kv_streamer::impl {
 
         std::unique_lock<std::mutex> lk(mu_);
         auto & slot = slots_[slot_id];
+        throw_if_storage_failed();
 
         // If a different layer or a shorter prefetch is currently in-flight on this slot,
         // wait for it to finish before inspecting or enqueuing our request (prevents deadlock & short-reads).
@@ -875,6 +881,7 @@ struct llama_qwen4_kv_streamer::impl {
             uint32_t         tail_tokens,
             uint32_t         slot_id,
             bool             allow_lru_insert) {
+        throw_if_storage_failed();
         if (fa_idx >= cfg_.n_fa_layers || slot_id >= cfg_.n_slots || compress_ratio == 0) {
             throw std::out_of_range("llama_qwen4_kv_streamer::gather_qsa_blocks out of range");
         }
@@ -948,6 +955,7 @@ struct llama_qwen4_kv_streamer::impl {
         {
             std::unique_lock<std::mutex> lk(mu_);
             cv_done_.wait(lk, [&] { return !slots_[slot_id].in_flight; });
+            throw_if_storage_failed();
             slots_[slot_id].in_flight    = true;
             slots_[slot_id].dense_ready  = false;
             slots_[slot_id].sparse_ready = false;
@@ -1431,6 +1439,7 @@ struct llama_qwen4_kv_streamer::impl {
 
     void reset_backing_storage() {
         std::unique_lock<std::mutex> lk(mu_);
+        throw_if_storage_failed();
         cv_done_.wait(lk, [&] {
             for (const auto & s : slots_) {
                 if (s.in_flight) return false;
@@ -1476,12 +1485,16 @@ struct llama_qwen4_kv_streamer::impl {
         // open fds valid for subsequent conversations (O(1) extent release on ext4/f2fs).
         {
             std::lock_guard<std::mutex> flk(flush_mu_);
-            if (fd_.valid()) {
-                if (::ftruncate(fd_.get(), 0) == 0) {
-                    if (::ftruncate(fd_.get(), (off_t) total_file_bytes_) != 0) {
-                        throw std::runtime_error(std::string("llama_qwen4_kv_streamer: reset ftruncate failed: ") + std::strerror(errno));
-                    }
-                }
+            if (!fd_.valid()) {
+                fail_closed_locked("backing fd is invalid during reset", EBADF);
+            }
+            if (::ftruncate(fd_.get(), 0) != 0) {
+                const int saved_errno = errno;
+                fail_closed_locked("reset ftruncate(0) failed", saved_errno);
+            }
+            if (::ftruncate(fd_.get(), (off_t) total_file_bytes_) != 0) {
+                const int saved_errno = errno;
+                fail_closed_locked("reset ftruncate(extend) failed", saved_errno);
             }
             buffered_write_gen_.store(0, std::memory_order_release);
             flushed_gen_.store(0, std::memory_order_release);
@@ -1491,6 +1504,21 @@ struct llama_qwen4_kv_streamer::impl {
                 }
             }
         }
+    }
+
+    void throw_if_storage_failed() const {
+        if (backing_storage_failed_.load(std::memory_order_acquire)) {
+            throw std::runtime_error("llama_qwen4_kv_streamer: backing storage is unavailable");
+        }
+    }
+
+    [[noreturn]] void fail_closed_locked(const char * operation, int error_code) {
+        backing_storage_failed_.store(true, std::memory_order_release);
+        direct_fd_.reset();
+        fd_.reset();
+        o_direct_active_ = false;
+        throw std::runtime_error(
+                std::string("llama_qwen4_kv_streamer: ") + operation + ": " + std::strerror(error_code));
     }
 
     static uint64_t make_block_key(uint32_t fa_idx, uint64_t blk_idx) {
@@ -1651,6 +1679,7 @@ struct llama_qwen4_kv_streamer::impl {
     }
 
     void ensure_flushed_for_direct(uint32_t fa_idx) const {
+        throw_if_storage_failed();
         if (!o_direct_active_) {
             return;
         }
@@ -1754,11 +1783,13 @@ struct llama_qwen4_kv_streamer::impl {
     }
 
     uint64_t pread_aligned(void * aligned_dst, size_t aligned_len, uint64_t aligned_off) const {
+        throw_if_storage_failed();
         const int fd = o_direct_active_ ? direct_fd_.get() : fd_.get();
         return pread_all_fd(fd, aligned_dst, aligned_len, aligned_off);
     }
 
     uint64_t read_slab_range(uint8_t * dst, size_t len, uint64_t off, aligned_buffer & bounce) const {
+        throw_if_storage_failed();
         if (len == 0) {
             return 0;
         }
@@ -1798,6 +1829,7 @@ struct llama_qwen4_kv_streamer::impl {
     }
 
     void write_slab_range(uint32_t fa_idx, const uint8_t * src, size_t len, uint64_t off, aligned_buffer & bounce) const {
+        throw_if_storage_failed();
         if (len == 0) {
             return;
         }
@@ -2220,6 +2252,7 @@ struct llama_qwen4_kv_streamer::impl {
             aligned_buffer &     worker_bounce,
             uint64_t &           out_bytes_read,
             uint64_t &           out_cache_hits) {
+        throw_if_storage_failed();
         out_bytes_read = 0;
         out_cache_hits = 0;
         if (req.n_tokens == 0) {
@@ -2553,6 +2586,7 @@ struct llama_qwen4_kv_streamer::impl {
     scoped_fd direct_fd_;
     bool      unlinked_               = false;
     bool      o_direct_active_        = false;
+    std::atomic<bool> backing_storage_failed_{ false };
     bool      interleaved_            = true;
     uint32_t  io_threads_             = 6;
     uint32_t  block_tokens_           = 64;

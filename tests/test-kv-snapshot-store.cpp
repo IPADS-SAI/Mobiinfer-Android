@@ -1646,6 +1646,48 @@ static void test_attn_rot_fingerprint_and_paged_head_reset() {
     }
 }
 
+static void test_index_persistence_failure_is_reported(llama_model * model) {
+#if !defined(_WIN32)
+    std::printf("[Test 9] Index persistence failure is reported and closes the store...\n");
+    namespace fs = std::filesystem;
+    temp_dir_guard dir("index_failure");
+
+    auto ctx = make_qwen4_ctx(model, 512, GGML_TYPE_F16, GGML_TYPE_F16);
+    CHECK(ctx != nullptr, "init index-failure ctx");
+    if (!ctx) {
+        return;
+    }
+    const auto prompt = make_prompt(32, 404);
+    CHECK(decode_tokens(ctx.get(), prompt, 0) == 0, "decode index-failure prompt");
+    const auto spec = llama_kv_snapshot_store::make_spec(ctx.get(), "index-failure", GGML_TYPE_F16, GGML_TYPE_F16);
+
+    llama_kv_snapshot_store_config cfg;
+    cfg.snapshot_dir = dir.path.string();
+    cfg.max_bytes    = 64ULL * 1024ULL * 1024ULL;
+    cfg.max_entries  = 2;
+    llama_kv_snapshot_store store(cfg);
+    CHECK(store.is_open(), "index-failure store open before injected failure");
+
+    const fs::path outside = dir.path.parent_path() / "index_failure_outside.tmp";
+    const fs::path index_tmp = dir.path / "index.bin.tmp";
+    std::error_code ec;
+    fs::remove(outside, ec);
+    std::ofstream(outside) << "sentinel";
+    fs::create_symlink(outside, index_tmp, ec);
+    CHECK(!ec, "created index.bin.tmp failure injection symlink");
+    if (!ec) {
+        std::string key;
+        CHECK(!store.save_session_snapshot(ctx.get(), 0, prompt.data(), prompt.size(), spec, &key),
+              "save returns false when index persistence cannot resolve tmp path");
+        CHECK(!store.is_open(), "store closes after index persistence failure");
+        CHECK(fs::exists(outside, ec), "failure injection target remains outside snapshot root");
+    }
+    fs::remove(index_tmp, ec);
+    fs::remove(outside, ec);
+#endif
+
+}
+
 int main() {
     llama_backend_init();
 
@@ -1658,7 +1700,10 @@ int main() {
     llama_model_ptr model(llama_model_init_from_user(gguf.get(), set_tensor_data_det, &seed, mp));
     CHECK(model != nullptr, "init synthetic Qwen4 Hybrid model");
 
-    if (model) {
+    const bool index_failure_only = std::getenv("LLAMA_KV_SNAPSHOT_STORE_ONLY_INDEX_FAILURE") != nullptr;
+    if (model && index_failure_only) {
+        test_index_persistence_failure_is_reported(model.get());
+    } else if (model) {
         test_qwen4_hybrid_roundtrip(model.get());
         test_lru_eviction(model.get());
         test_fingerprint_mismatch(model.get());
@@ -1666,6 +1711,7 @@ int main() {
         test_review_regressions(model.get());
         test_fast_io_parity_and_paged_reuse(model.get());
         test_draft_sidecar_roundtrip_and_safety(model.get());
+        test_index_persistence_failure_is_reported(model.get());
     }
     test_attn_rot_fingerprint_and_paged_head_reset();
 

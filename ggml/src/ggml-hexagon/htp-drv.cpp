@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <filesystem>
+#include <mutex>
 #include <set>
 #include <sstream>
 #include <string>
@@ -111,6 +112,9 @@ remote_handle_control_pfn_t   remote_handle_control_pfn   = nullptr;
 remote_handle64_control_pfn_t remote_handle64_control_pfn = nullptr;
 remote_session_control_pfn_t  remote_session_control_pfn  = nullptr;
 remote_system_request_pfn_t   remote_system_request_pfn   = nullptr;
+
+static std::mutex htpdrv_init_mutex;
+static bool        htpdrv_initialized = false;
 
 //
 // Driver API
@@ -339,16 +343,16 @@ static std::string get_driver_path() {
 using dl_handle_ptr = std::unique_ptr<dl_handle, dl_handle_deleter>;
 
 int htpdrv_init() {
-    static bool initialized = false;
+    std::lock_guard<std::mutex> lock(htpdrv_init_mutex);
+    if (htpdrv_initialized) {
+        GGML_LOG_INFO("ggml-hex: Driver already loaded\n");
+        return AEE_SUCCESS;
+    }
 #ifdef _WIN32
     std::string drv_path = get_driver_path() + "\\" + "libcdsprpc.dll";
 #else
     std::string drv_path = "libcdsprpc.so";
 #endif
-    if (initialized) {
-        GGML_LOG_INFO("ggml-hex: Driver already loaded\n");
-        return AEE_SUCCESS;
-    }
     GGML_LOG_INFO("ggml-hex: Loading driver %s\n", drv_path.c_str());
 
     fs::path path{ drv_path.c_str() };
@@ -358,39 +362,84 @@ int htpdrv_init() {
         return AEE_EUNABLETOLOAD;
     }
 
-#define dlsym(drv, type, pfn, symbol, ignore)                               \
+#define load_dlsym(drv, type, target, symbol, ignore)                       \
     do {                                                                    \
-        pfn = (type) dl_get_sym(drv, #symbol);                              \
-        if (!ignore && nullptr == pfn) {                                    \
-            GGML_LOG_ERROR("ggml-hex: failed to dlsym %s\n", #symbol);      \
+        target = (type) dl_get_sym(drv, #symbol);                           \
+        if (!ignore && nullptr == target) {                                 \
+            GGML_LOG_ERROR("ggml-hex: failed to dlsym %s\n", #symbol);     \
             return AEE_EUNABLETOLOAD;                                       \
         }                                                                   \
     } while (0)
 
-    dlsym(handle.get(), rpcmem_alloc_pfn_t, rpcmem_alloc_pfn, rpcmem_alloc, false);
-    dlsym(handle.get(), rpcmem_alloc2_pfn_t, rpcmem_alloc2_pfn, rpcmem_alloc2, true);
-    dlsym(handle.get(), rpcmem_free_pfn_t, rpcmem_free_pfn, rpcmem_free, false);
-    dlsym(handle.get(), rpcmem_to_fd_pfn_t, rpcmem_to_fd_pfn, rpcmem_to_fd, false);
-    dlsym(handle.get(), fastrpc_mmap_pfn_t, fastrpc_mmap_pfn, fastrpc_mmap, false);
-    dlsym(handle.get(), fastrpc_munmap_pfn_t, fastrpc_munmap_pfn, fastrpc_munmap, false);
-    dlsym(handle.get(), dspqueue_create_pfn_t, dspqueue_create_pfn, dspqueue_create, false);
-    dlsym(handle.get(), dspqueue_close_pfn_t, dspqueue_close_pfn, dspqueue_close, false);
-    dlsym(handle.get(), dspqueue_export_pfn_t, dspqueue_export_pfn, dspqueue_export, false);
-    dlsym(handle.get(), dspqueue_write_pfn_t, dspqueue_write_pfn, dspqueue_write, false);
-    dlsym(handle.get(), dspqueue_read_pfn_t, dspqueue_read_pfn, dspqueue_read, false);
-    dlsym(handle.get(), dspqueue_read_noblock_pfn_t, dspqueue_read_noblock_pfn, dspqueue_read_noblock, false);
-    dlsym(handle.get(), remote_handle64_open_pfn_t, remote_handle64_open_pfn, remote_handle64_open, false);
-    dlsym(handle.get(), remote_handle64_invoke_pfn_t, remote_handle64_invoke_pfn, remote_handle64_invoke, false);
-    dlsym(handle.get(), remote_handle_control_pfn_t, remote_handle_control_pfn, remote_handle_control, false);
-    dlsym(handle.get(), remote_handle64_control_pfn_t, remote_handle64_control_pfn, remote_handle64_control, false);
-    dlsym(handle.get(), remote_session_control_pfn_t, remote_session_control_pfn, remote_session_control, false);
-    dlsym(handle.get(), remote_handle64_close_pfn_t, remote_handle64_close_pfn, remote_handle64_close, false);
-    dlsym(handle.get(), remote_system_request_pfn_t, remote_system_request_pfn, remote_system_request, true);
+    // Resolve into locals first. The public function-pointer table is only
+    // published after every required symbol has been found, so a failed load
+    // cannot leave callable pointers into a handle that the RAII owner closes.
+    rpcmem_alloc_pfn_t        rpcmem_alloc_local        = nullptr;
+    rpcmem_alloc2_pfn_t       rpcmem_alloc2_local       = nullptr;
+    rpcmem_free_pfn_t         rpcmem_free_local         = nullptr;
+    rpcmem_to_fd_pfn_t        rpcmem_to_fd_local        = nullptr;
+    fastrpc_mmap_pfn_t        fastrpc_mmap_local        = nullptr;
+    fastrpc_munmap_pfn_t      fastrpc_munmap_local      = nullptr;
+    dspqueue_create_pfn_t     dspqueue_create_local     = nullptr;
+    dspqueue_close_pfn_t      dspqueue_close_local      = nullptr;
+    dspqueue_export_pfn_t     dspqueue_export_local     = nullptr;
+    dspqueue_write_pfn_t      dspqueue_write_local      = nullptr;
+    dspqueue_read_pfn_t       dspqueue_read_local       = nullptr;
+    dspqueue_read_noblock_pfn_t dspqueue_read_noblock_local = nullptr;
+    remote_handle64_open_pfn_t   remote_handle64_open_local   = nullptr;
+    remote_handle64_invoke_pfn_t remote_handle64_invoke_local = nullptr;
+    remote_handle_control_pfn_t  remote_handle_control_local  = nullptr;
+    remote_handle64_control_pfn_t remote_handle64_control_local = nullptr;
+    remote_session_control_pfn_t remote_session_control_local = nullptr;
+    remote_handle64_close_pfn_t  remote_handle64_close_local  = nullptr;
+    remote_system_request_pfn_t  remote_system_request_local  = nullptr;
+
+    load_dlsym(handle.get(), rpcmem_alloc_pfn_t, rpcmem_alloc_local, rpcmem_alloc, false);
+    load_dlsym(handle.get(), rpcmem_alloc2_pfn_t, rpcmem_alloc2_local, rpcmem_alloc2, true);
+    load_dlsym(handle.get(), rpcmem_free_pfn_t, rpcmem_free_local, rpcmem_free, false);
+    load_dlsym(handle.get(), rpcmem_to_fd_pfn_t, rpcmem_to_fd_local, rpcmem_to_fd, false);
+    load_dlsym(handle.get(), fastrpc_mmap_pfn_t, fastrpc_mmap_local, fastrpc_mmap, false);
+    load_dlsym(handle.get(), fastrpc_munmap_pfn_t, fastrpc_munmap_local, fastrpc_munmap, false);
+    load_dlsym(handle.get(), dspqueue_create_pfn_t, dspqueue_create_local, dspqueue_create, false);
+    load_dlsym(handle.get(), dspqueue_close_pfn_t, dspqueue_close_local, dspqueue_close, false);
+    load_dlsym(handle.get(), dspqueue_export_pfn_t, dspqueue_export_local, dspqueue_export, false);
+    load_dlsym(handle.get(), dspqueue_write_pfn_t, dspqueue_write_local, dspqueue_write, false);
+    load_dlsym(handle.get(), dspqueue_read_pfn_t, dspqueue_read_local, dspqueue_read, false);
+    load_dlsym(handle.get(), dspqueue_read_noblock_pfn_t, dspqueue_read_noblock_local, dspqueue_read_noblock, false);
+    load_dlsym(handle.get(), remote_handle64_open_pfn_t, remote_handle64_open_local, remote_handle64_open, false);
+    load_dlsym(handle.get(), remote_handle64_invoke_pfn_t, remote_handle64_invoke_local, remote_handle64_invoke, false);
+    load_dlsym(handle.get(), remote_handle_control_pfn_t, remote_handle_control_local, remote_handle_control, false);
+    load_dlsym(handle.get(), remote_handle64_control_pfn_t, remote_handle64_control_local, remote_handle64_control, false);
+    load_dlsym(handle.get(), remote_session_control_pfn_t, remote_session_control_local, remote_session_control, false);
+    load_dlsym(handle.get(), remote_handle64_close_pfn_t, remote_handle64_close_local, remote_handle64_close, false);
+    load_dlsym(handle.get(), remote_system_request_pfn_t, remote_system_request_local, remote_system_request, true);
+
+#undef load_dlsym
+
+    rpcmem_alloc_pfn        = rpcmem_alloc_local;
+    rpcmem_alloc2_pfn       = rpcmem_alloc2_local;
+    rpcmem_free_pfn         = rpcmem_free_local;
+    rpcmem_to_fd_pfn        = rpcmem_to_fd_local;
+    fastrpc_mmap_pfn        = fastrpc_mmap_local;
+    fastrpc_munmap_pfn      = fastrpc_munmap_local;
+    dspqueue_create_pfn     = dspqueue_create_local;
+    dspqueue_close_pfn      = dspqueue_close_local;
+    dspqueue_export_pfn     = dspqueue_export_local;
+    dspqueue_write_pfn      = dspqueue_write_local;
+    dspqueue_read_pfn       = dspqueue_read_local;
+    dspqueue_read_noblock_pfn = dspqueue_read_noblock_local;
+    remote_handle64_open_pfn   = remote_handle64_open_local;
+    remote_handle64_invoke_pfn = remote_handle64_invoke_local;
+    remote_handle_control_pfn  = remote_handle_control_local;
+    remote_handle64_control_pfn = remote_handle64_control_local;
+    remote_session_control_pfn = remote_session_control_local;
+    remote_handle64_close_pfn  = remote_handle64_close_local;
+    remote_system_request_pfn  = remote_system_request_local;
 
     // Backend registry sessions live until process exit. Keep their driver loaded
     // so static teardown cannot unload FastRPC after Binder has been destroyed.
     handle.release(); // NOLINT
-    initialized         = true;
+    htpdrv_initialized = true;
 
     return AEE_SUCCESS;
 }
@@ -406,6 +455,17 @@ domain * htpdrv_get_domain(int domain_id) {
     }
 
     return NULL;
+}
+
+static int decode_fastrpc_arch_ver(uint32_t capability) {
+    const uint32_t val = capability & 0xffu;
+    const uint32_t hi  = (val >> 4) & 0x0fu;
+    const uint32_t lo  = val & 0x0fu;
+    if (hi > 9u || lo > 9u) {
+        return 0;
+    }
+    const int decoded = (int) (hi * 10u + lo);
+    return decoded >= 68 && decoded <= 99 ? decoded : 0;
 }
 
 int htpdrv_get_arch(int domain, int * arch) {
@@ -430,8 +490,13 @@ int htpdrv_get_arch(int domain, int * arch) {
         return err;
     }
 
-    uint32_t val = arch_ver.capability & 0xff;
-    *arch = (int) ((val >> 4) * 10 + (val & 0x0f));
+    const int decoded = decode_fastrpc_arch_ver(arch_ver.capability);
+    if (decoded == 0) {
+        GGML_LOG_ERROR("ggml-hex: invalid FastRPC ARCH_VER BCD 0x%02x\n",
+                       (unsigned) (arch_ver.capability & 0xffu));
+        return AEE_EBADPARM;
+    }
+    *arch = decoded;
     return 0;
 }
 

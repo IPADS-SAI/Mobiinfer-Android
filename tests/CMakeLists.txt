@@ -203,6 +203,19 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     set_tests_properties(test-kv-kq-mask-fastpath PROPERTIES TIMEOUT 60)
     llama_build_and_test(test-kv-snapshot-store.cpp)
     set_tests_properties(test-kv-snapshot-store PROPERTIES TIMEOUT 60)
+    # Keep the failure-injection CTest name buildable by the regression suite.
+    add_custom_target(test-kv-snapshot-store-index-failure DEPENDS test-kv-snapshot-store)
+    add_test(NAME test-kv-snapshot-store-index-failure COMMAND test-kv-snapshot-store)
+    set_tests_properties(test-kv-snapshot-store-index-failure PROPERTIES
+        ENVIRONMENT "LLAMA_KV_SNAPSHOT_STORE_ONLY_INDEX_FAILURE=1"
+        TIMEOUT 60
+    )
+    add_executable(test-qwen4-kv-streamer-reset test-qwen4-kv-streamer-reset.cpp)
+    target_include_directories(test-qwen4-kv-streamer-reset PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    target_link_libraries(test-qwen4-kv-streamer-reset PRIVATE llama Threads::Threads)
+    target_compile_features(test-qwen4-kv-streamer-reset PRIVATE cxx_std_17)
+    llama_test(test-qwen4-kv-streamer-reset)
+    set_tests_properties(test-qwen4-kv-streamer-reset PROPERTIES TIMEOUT 30)
     llama_build_and_test(test-paged-kv-cache.cpp)
     llama_build_and_test(test-dflash-swa-sink.cpp)
     target_include_directories(test-dflash-swa-sink PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../tools/server)
@@ -260,6 +273,21 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         target_link_libraries(test-server-mtmd-safety PRIVATE server-context mtmd llama llama-common Threads::Threads)
         llama_test(test-server-mtmd-safety WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
         set_tests_properties(test-server-mtmd-safety PROPERTIES TIMEOUT 60)
+
+        add_executable(test-server-android-defaults
+            test-server-android-defaults.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/../tools/server/server-http.cpp
+        )
+        target_include_directories(test-server-android-defaults PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/../tools/server
+            ${CMAKE_CURRENT_SOURCE_DIR}/../tools/mtmd
+            ${CMAKE_CURRENT_SOURCE_DIR}/../src
+        )
+        target_compile_definitions(test-server-android-defaults PRIVATE LLAMA_HTTP_NO_UI)
+        target_link_libraries(test-server-android-defaults PRIVATE server-context llama llama-common Threads::Threads)
+        target_compile_features(test-server-android-defaults PRIVATE cxx_std_17)
+        llama_test(test-server-android-defaults)
+        set_tests_properties(test-server-android-defaults PROPERTIES TIMEOUT 30)
     endif()
     llama_build_and_test(test-qwen4-128k-context.cpp)
     llama_build_and_test(test-qwen4-1m-qsa-bounds.cpp)
@@ -621,6 +649,10 @@ set_tests_properties(test-moe-profile PROPERTIES TIMEOUT 30)
 
 find_package(Python3 3.8 QUIET COMPONENTS Interpreter)
 if (Python3_Interpreter_FOUND)
+    llama_test_cmd("${Python3_EXECUTABLE}" NAME test-snapdragon-hardening LABEL "python"
+        ARGS "${CMAKE_CURRENT_SOURCE_DIR}/test-snapdragon-hardening.py")
+    set_tests_properties(test-snapdragon-hardening PROPERTIES TIMEOUT 30)
+
     llama_test_cmd("${Python3_EXECUTABLE}" NAME test-moe-profile-generator
         ARGS "${CMAKE_CURRENT_SOURCE_DIR}/test-moe-profile-generator.py")
     set_tests_properties(test-moe-profile-generator PROPERTIES
@@ -1205,6 +1237,7 @@ set(MOBI_L0_CTESTS
     test-kv-config
     test-kv-kq-mask-fastpath
     test-kv-snapshot-store
+    test-kv-snapshot-store-index-failure
     test-load-mode-params
     test-minicpm5-moe
     test-mlock-lifetime
@@ -1276,11 +1309,13 @@ set(MOBI_L0_CTESTS
     test-qwen4-model-config
     test-qwen4-ple-hoist-sync
     test-qwen4-qsa-blk-cache
+    test-qwen4-kv-streamer-reset
     test-residual-proj
     test-sampling-248k-fast
     test-greedy-argmax-gating
     test-sched-graph-cache
     test-server-android-config
+    test-server-android-defaults
     test-server-anthropic
     test-server-deferred-mmproj
     test-server-e2e-smoke

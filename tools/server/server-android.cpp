@@ -9,11 +9,13 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cerrno>
 #include <string>
 #include <thread>
 
@@ -51,6 +53,29 @@ bool has_spec_type(const common_params & params, common_speculative_type target)
                      target) != params.speculative.types.end();
 }
 
+bool is_gsq_rco_q3k_model(const std::string & model_path) {
+    std::string lower = model_path;
+    std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) {
+        return (char) std::tolower(c);
+    });
+    return lower.find("qwen4-35b-a3b-gsq-rco-q3k") != std::string::npos;
+}
+
+bool is_hexagon_v81() {
+    // ci-allow-env: read before backend config convergence
+    const char * raw = std::getenv("GGML_HEXAGON_ARCH");
+    if (raw == nullptr || *raw == '\0') {
+        return false;
+    }
+    if (raw[0] == 'v' || raw[0] == 'V') {
+        ++raw;
+    }
+    char * end = nullptr;
+    errno = 0;
+    const long arch = std::strtol(raw, &end, 10);
+    return errno == 0 && end != raw && *end == '\0' && arch == 81;
+}
+
 void apply_android_runtime_defaults(const common_params & params) {
     // Match the Android App's non-spinning OpenMP and Hexagon polling defaults
     // before backend registration caches them. Explicit user env vars always win.
@@ -79,7 +104,8 @@ void apply_android_runtime_defaults(const common_params & params) {
         set_env_default("LLAMA_Q4_DFLASH_SYNC_SCOPE", "7");
         set_env_default("LLAMA_Q4_FUSED_RS_VERIFY", "2");
         set_env_default("LLAMA_Q4_RS_HOST_BUFFER", "1");
-        set_env_default("LLAMA_Q4_TARGET_SYNC_SCOPE", "3");
+        const bool gsq_v81 = is_gsq_rco_q3k_model(params.model.path) && is_hexagon_v81();
+        set_env_default("LLAMA_Q4_TARGET_SYNC_SCOPE", gsq_v81 ? "0" : "3");
     } else if (has_spec_type(params, COMMON_SPECULATIVE_TYPE_DRAFT_DSPINE) || params.speculative.has_dft()) {
         bool is_dspine = has_spec_type(params, COMMON_SPECULATIVE_TYPE_DRAFT_DSPINE);
         int  dft_n_max = params.speculative.draft.n_max_explicit && params.speculative.draft.n_max > 0
@@ -115,6 +141,9 @@ void apply_android_runtime_defaults(const common_params & params) {
             set_env_default("LLAMA_Q4_RS_HOST_BUFFER", "1");
             set_env_default("LLAMA_Q4_TARGET_SYNC_SCOPE", "3");
         }
+        const bool gsq_v81 = is_gsq_rco_q3k_model(params.model.path) && is_hexagon_v81();
+        set_env_default("LLAMA_Q4_TARGET_SYNC_SCOPE", gsq_v81 ? "0" : "3");
+
     }
 }
 
