@@ -5990,7 +5990,10 @@ static bool ggml_backend_hexagon_cpy_tensor_async(ggml_backend_t backend_src, gg
         return false;
     }
     if (virtual_copy_mode == 2) {
-        // Copy on the producer before the consumer flushes its dependency.
+        // The producer writes directly into the destination buffer. Finish
+        // earlier reads and writes on the destination before scheduling it.
+        // Otherwise flush_peers() can run the overwrite before the old work.
+        sess_dst->flush_sync_if_needed();
         sess_src->mmap_tensor(src);
         auto * dst_buf = sess_dst->mmap_tensor(dst);
         if (!sess_src->clone_buffer(dst_buf)) {
@@ -6191,6 +6194,12 @@ static void ggml_backend_hexagon_event_record(ggml_backend_t backend, ggml_backe
     // 40+ redundant DSP dcache dirty-range flushes and fence descriptors per step
     // across CPU<->HTP MoE splits.
     if ((opt_ndev == 1 || virtual_event_seq) && sess->mdev.count == 1) {
+        // A producer-side copy is not counted in the destination's batch
+        // sequence. Resolve peers before taking a local completion snapshot,
+        // including when the destination has no queued operations of its own.
+        if (opt_ndev > 1) {
+            sess->flush_peers();
+        }
         const uint64_t req_seq = sess->batch_req_seq.load(std::memory_order_acquire);
         const bool has_pending = sess->op_batch && sess->op_batch->n_ops > 0;
         hex_event->use_batch_seq = true;
