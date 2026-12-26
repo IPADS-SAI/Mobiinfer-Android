@@ -473,6 +473,26 @@ enum class DraftSpecKind {
     SIMPLE,
 };
 
+// For diagnostics, use the draft attached to the initialized server. A
+// low-VMEM plan or a fallback can leave an unused GGUF in the model directory.
+// DFlashSpine shares the DSPINE implementation. Inspect only its actual basename
+// to preserve the product name without putting a local path into diagnostics.
+inline std::string active_draft_family(
+        bool enabled, bool attached, int n_max, std::string type, std::string_view path) {
+    if (!enabled || !attached || n_max <= 0 || type == "none") {
+        return {};
+    }
+    if (type == "draft-dspine") {
+        std::string name(path.substr(path.find_last_of('/') + 1));
+        std::transform(name.begin(), name.end(), name.begin(),
+                       [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+        if (name.find("dflashspine") != std::string::npos) {
+            return "draft-dflashspine";
+        }
+    }
+    return type;
+}
+
 inline bool is_dspine_draft_token(std::string_view low) {
     return low.find("dspine") != std::string_view::npos ||
            low.find("dflashspine") != std::string_view::npos ||
