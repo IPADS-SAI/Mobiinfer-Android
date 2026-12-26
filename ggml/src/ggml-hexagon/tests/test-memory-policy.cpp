@@ -249,6 +249,17 @@ void test_malformed_inputs_fallback() {
         check_eq_str("clamp2.source", r.source, "env:SD_HEXAGON_MBUF+fallback");
         check_eq_size("clamp2.warnings", r.warnings.size(), 1);
     }
+    {
+        // Diagnostic v81 override must match JNI policy accounting: 3072M dyn
+        // with a 512M total cap resolves to 512M before the vmem ceiling.
+        const auto r = ggml_hexagon_resolve_memory_policy(81, "3072M,512M,512M", nullptr);
+        check_eq_size("clamp3.dyn", r.mbuf_dyn, mib(512));
+        check_eq_size("clamp3.static", r.mbuf_static, mib(512));
+        check_eq_size("clamp3.total", r.mbuf_total, mib(512));
+        check_eq_size("clamp3.reported", r.reported_total, mib(512));
+        check_eq_str("clamp3.source", r.source, "param_override+fallback");
+        check_eq_size("clamp3.warnings", r.warnings.size(), 1);
+    }
 }
 
 void test_sd_config_full_isolation_and_validation() {
@@ -401,6 +412,87 @@ void test_sd_config_full_isolation_and_validation() {
     }
 }
 
+void test_vmem_clamp_and_batch_fit_eval() {
+    // 1. High-RAM v81 "3072M,1536M,6144M" fits inside 3200M default_vmem with zero warnings.
+    {
+        const auto r = ggml_hexagon_resolve_memory_policy(81, "3072M,1536M,6144M", nullptr, mib(3200));
+        check_eq_size("v81_3072.dyn", r.mbuf_dyn, mib(3072));
+        check_eq_size("v81_3072.static", r.mbuf_static, mib(1536));
+        check_eq_size("v81_3072.total", r.mbuf_total, mib(6144));
+        check_eq_str("v81_3072.source", r.source, "param_override");
+        check_eq_size("v81_3072.warnings", r.warnings.size(), 0);
+    }
+
+    // 2. mbuf_dyn exceeding effective vmem is clamped with warning (both explicit and default vmem).
+    {
+        const auto r = ggml_hexagon_resolve_memory_policy(81, "4096M,1536M,6144M", nullptr, mib(3200));
+        check_eq_size("clamp_vmem1.dyn", r.mbuf_dyn, mib(3200));
+        check_eq_size("clamp_vmem1.static", r.mbuf_static, mib(1536));
+        check_eq_size("clamp_vmem1.total", r.mbuf_total, mib(6144));
+        check_eq_str("clamp_vmem1.source", r.source, "param_override+fallback");
+        check_eq_size("clamp_vmem1.warnings", r.warnings.size(), 1);
+    }
+    {
+        // Lowered SD_HEXAGON_VMEM=2048M clamps 3072M mbuf_dyn down to 2048M.
+        const auto r = ggml_hexagon_resolve_memory_policy(81, "3072M,1536M,6144M", nullptr, mib(2048));
+        check_eq_size("clamp_vmem2.dyn", r.mbuf_dyn, mib(2048));
+        check_eq_str("clamp_vmem2.source", r.source, "param_override+fallback");
+        check_eq_size("clamp_vmem2.warnings", r.warnings.size(), 1);
+    }
+    {
+        // v73 default_vmem=3000M clamps 3100M mbuf_dyn when effective_vmem is omitted (0).
+        const auto r = ggml_hexagon_resolve_memory_policy(73, "3100M,128M,4096M", nullptr);
+        check_eq_size("clamp_vmem3.dyn", r.mbuf_dyn, mib(3000));
+        check_eq_str("clamp_vmem3.source", r.source, "param_override+fallback");
+        check_eq_size("clamp_vmem3.warnings", r.warnings.size(), 1);
+    }
+
+    // 3. Deterministic batch-fit evaluation (exact boundary, ops/bufs/tens/vmem rejections, overflow).
+    {
+        const auto ok = ggml_hexagon_eval_batch_fit(
+            0, 1, 1280,
+            0, 2, 64,
+            0, 4, 512,
+            0, mib(3196), mib(3196));
+        check_eq_bool("fit.exact.fits", ok.fits(), true);
+        check_eq_str("fit.exact.str", ggml_hexagon_fit_reject_reason_str(ok.reason), "ok");
+    }
+    {
+        // DION-9 reproduction: empty batch with multi-chunk wan_vae op (3072M + 720M > 3196M).
+        const auto rej = ggml_hexagon_eval_batch_fit(
+            0, 1, 1280,
+            0, 2, 64,
+            0, 3, 512,
+            0, mib(3072) + mib(720), mib(3196));
+        check_eq_bool("fit.vmem.fits", rej.fits(), false);
+        check_eq_size("fit.vmem.reason", static_cast<size_t>(rej.reason), static_cast<size_t>(GGML_HEXAGON_FIT_VMEM));
+        check_eq_size("fit.vmem.would", rej.would_vmem, mib(3792));
+        check_eq_str("fit.vmem.str", ggml_hexagon_fit_reject_reason_str(rej.reason), "vmem");
+    }
+    {
+        const auto rej_ops = ggml_hexagon_eval_batch_fit(1280, 1, 1280, 0, 1, 64, 0, 1, 512, 0, mib(1), mib(3200));
+        check_eq_size("fit.ops.reason", static_cast<size_t>(rej_ops.reason), static_cast<size_t>(GGML_HEXAGON_FIT_OPS));
+
+        const auto rej_bufs = ggml_hexagon_eval_batch_fit(0, 1, 1280, 64, 1, 64, 0, 1, 512, 0, mib(1), mib(3200));
+        check_eq_size("fit.bufs.reason", static_cast<size_t>(rej_bufs.reason), static_cast<size_t>(GGML_HEXAGON_FIT_BUFS));
+
+        const auto rej_tens = ggml_hexagon_eval_batch_fit(0, 1, 1280, 0, 1, 64, 512, 1, 512, 0, mib(1), mib(3200));
+        check_eq_size("fit.tens.reason", static_cast<size_t>(rej_tens.reason), static_cast<size_t>(GGML_HEXAGON_FIT_TENS));
+    }
+    {
+        // Overflow-safe saturating addition must never wrap past SIZE_MAX and report fit=true.
+        const size_t near_max = std::numeric_limits<size_t>::max() - 16;
+        const auto rej_ovf = ggml_hexagon_eval_batch_fit(
+            0, 1, 1280,
+            0, 1, 64,
+            0, 1, 512,
+            near_max, 64, mib(3200));
+        check_eq_bool("fit.ovf.fits", rej_ovf.fits(), false);
+        check_eq_size("fit.ovf.reason", static_cast<size_t>(rej_ovf.reason), static_cast<size_t>(GGML_HEXAGON_FIT_VMEM));
+        check_eq_size("fit.ovf.sat", rej_ovf.would_vmem, std::numeric_limits<size_t>::max());
+    }
+}
+
 void test_moss_fusion_arch_gate() {
     check_eq_size("moss.min_arch", static_cast<size_t>(kGgmlHexagonMossFusionMinArch), 79);
 
@@ -434,6 +526,7 @@ int main() {
     test_cross_engine_env_isolation();
     test_malformed_inputs_fallback();
     test_sd_config_full_isolation_and_validation();
+    test_vmem_clamp_and_batch_fit_eval();
     test_moss_fusion_arch_gate();
 
     if (g_failures != 0) {

@@ -23,7 +23,7 @@ inline constexpr int64_t kGiB                = 1024LL * 1024LL * 1024LL;
 inline constexpr int64_t kRamTier12GbBytes   = 11000000000LL;
 inline constexpr int64_t kRamTier16GbBytes   = 14000000000LL;
 
-// Measured conv2dhmx VAE decode compute buffers at 1024x1024 (and tile sizes):
+// Measured conv2dhmx 2D VAE (flux2-vae) decode compute buffers at 1024x1024:
 //   Untiled 1024x1024: ~2.75 GiB compute buffer -> 8.28 s (4.12x vs 49-tile)
 //   576px, overlap=0.25 (2x2 = 4 tiles):  ~892 MiB -> 10.32 s (3.31x)
 //   384px, overlap=0.25 (3x3 = 9 tiles):  ~396 MiB -> 10.44 s (3.27x)
@@ -36,10 +36,114 @@ inline constexpr double  kUntiledComputeBufGiB1024  = 2.80; // 2.75 GiB + safety
 inline constexpr int64_t kTile576ComputeBufBytes    = 960LL * kMiB;
 inline constexpr int64_t kTile384ComputeBufBytes    = 448LL * kMiB;
 
+// 3D Causal VAE (wan_vae: dec_dim=96, CausalConv3d 3x3x3 with T=1->3 pad +
+// Hexagon IM2COL_3D) peak compute footprints (F16 im2col_3d + F32 padded input
+// + residual/output + ~15% workspace margin):
+//   Untiled 1024x1024: ~6.6 GiB raw -> 7.50 GiB budgeted (always tiled on 32-bit VMEM)
+//   Untiled  768x768:  ~3.7 GiB raw -> 4.22 GiB budgeted (always tiled on 32-bit VMEM)
+//   Untiled  512x512:  ~1.65 GiB raw -> 1.875 GiB budgeted (fits untiled on 16GB v81)
+//   576px tile:        ~2.13 GiB raw -> 2432 MiB budgeted (4 tiles @ 1024 on 16GB v81)
+//   384px tile:        ~0.93 GiB raw -> 1152 MiB budgeted (9 tiles @ 1024 on 12GB v81)
+//   256px tile:        ~0.41 GiB raw -> fits v79 512 MiB dyn and v73/v75 3000/3200M vmem
+inline constexpr double  kWan3dUntiledMemAvailGiBAt1024 = 10.0;
+inline constexpr double  kWan3dTile576MemAvailGiB       = 5.0;
+inline constexpr double  kWan3dTile384MemAvailGiB       = 3.0;
+inline constexpr double  kWan3dUntiledComputeBufGiB1024 = 7.50;
+inline constexpr int64_t kWan3dTile576ComputeBufBytes   = 2432LL * kMiB;
+inline constexpr int64_t kWan3dTile384ComputeBufBytes   = 1152LL * kMiB;
+
+// Reserve 256 MiB below opt_vmem (b_vmem_max = opt_vmem - opqueue_shm) for
+// opqueue/fence/auxiliary non-extended buffers and DMA64 2 MiB guard rounding.
+// On v81+ (3200 MiB vmem), 3200 - 256 = 2944 MiB (2.875 GiB), preserving
+// untiled 2.80 GiB flux2-vae while blocking multi-chunk VMEM overflows.
+inline constexpr int64_t kVmemBatchSafetyHeadroomBytes  = 256LL * kMiB;
+inline constexpr int64_t kMinValidVmemOverrideBytes     = 512LL * kMiB;
+inline constexpr int64_t kMinMbufFieldBytes             = 16LL * kMiB;
+
 inline constexpr int     kTileSizeMedium            = 576;
 inline constexpr int     kTileSizeCompact           = 384;
 inline constexpr int     kTileSizeMinimal           = 256;
 inline constexpr float   kDefaultTileOverlap        = 0.25f;
+
+enum class VaeFamily {
+    Flux2Or2d,
+    Wan3d,
+    Conservative3d,
+};
+
+struct VaeMemoryProfile {
+    double  untiled_mem_avail_gib_1024;
+    double  untiled_compute_buf_gib_1024;
+    double  tile_576_mem_avail_gib;
+    int64_t tile_576_compute_buf_bytes;
+    double  tile_384_mem_avail_gib;
+    int64_t tile_384_compute_buf_bytes;
+};
+
+inline const char * vae_family_name(VaeFamily family) {
+    switch (family) {
+        case VaeFamily::Flux2Or2d:      return "2d";
+        case VaeFamily::Wan3d:          return "wan3d";
+        case VaeFamily::Conservative3d: return "3d";
+    }
+    return "2d";
+}
+
+inline VaeFamily parse_vae_family(const std::string & vae_kind) {
+    size_t b = 0;
+    size_t e = vae_kind.size();
+    while (b < e && std::isspace(static_cast<unsigned char>(vae_kind[b]))) ++b;
+    while (e > b && std::isspace(static_cast<unsigned char>(vae_kind[e - 1]))) --e;
+    if (b >= e) {
+        return VaeFamily::Flux2Or2d;
+    }
+    std::string norm;
+    norm.reserve(e - b);
+    for (size_t i = b; i < e; ++i) {
+        norm.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(vae_kind[i]))));
+    }
+    if (norm == "flux2" || norm == "flux" || norm == "kl" || norm == "taesd" || norm == "fake") {
+        return VaeFamily::Flux2Or2d;
+    }
+    if (norm == "wan" || norm == "wan_vae") {
+        return VaeFamily::Wan3d;
+    }
+    // 3D/video VAEs (hunyuan, ltxav, minimax_h3, mage) and unknown non-empty
+    // VAE kinds fail safe to the conservative 3D budget.
+    return VaeFamily::Conservative3d;
+}
+
+inline VaeMemoryProfile vae_memory_profile(VaeFamily family) {
+    switch (family) {
+        case VaeFamily::Flux2Or2d:
+            return {
+                kUntiledMemAvailGiBAt1024,
+                kUntiledComputeBufGiB1024,
+                kTile576MemAvailGiB,
+                kTile576ComputeBufBytes,
+                kTile384MemAvailGiB,
+                kTile384ComputeBufBytes,
+            };
+        case VaeFamily::Wan3d:
+        case VaeFamily::Conservative3d:
+            return {
+                kWan3dUntiledMemAvailGiBAt1024,
+                kWan3dUntiledComputeBufGiB1024,
+                kWan3dTile576MemAvailGiB,
+                kWan3dTile576ComputeBufBytes,
+                kWan3dTile384MemAvailGiB,
+                kWan3dTile384ComputeBufBytes,
+            };
+    }
+    return {
+        kUntiledMemAvailGiBAt1024,
+        kUntiledComputeBufGiB1024,
+        kTile576MemAvailGiB,
+        kTile576ComputeBufBytes,
+        kTile384MemAvailGiB,
+        kTile384ComputeBufBytes,
+    };
+}
 
 // Parse Hexagon DSP arch strings like "v85", "V81", "79". Returns 0 on invalid/empty.
 inline int parse_hexagon_arch_version(const std::string & arch) {
@@ -163,20 +267,56 @@ inline int64_t parse_size_token_bytes(const std::string & token) {
     return static_cast<int64_t>(scaled);
 }
 
-// Extract the first field (opt_mbuf_dyn) from GGML_HEXAGON_MBUF="dyn,static,total".
-inline int64_t parse_mbuf_dyn_bytes(const std::string & mbuf_spec) {
-    if (mbuf_spec.empty()) {
-        return 0;
+// Extract a field from GGML_HEXAGON_MBUF="dyn,static,total" using the same
+// 16 MiB minimum accepted by ggml-hexagon's parse_mbuf_size().
+inline int64_t parse_mbuf_field_bytes(const std::string & mbuf_spec, size_t field_index) {
+    size_t begin = 0;
+    for (size_t index = 0; index <= field_index; ++index) {
+        if (begin > mbuf_spec.size()) {
+            return 0;
+        }
+        const size_t comma = mbuf_spec.find(',', begin);
+        const size_t end = (comma == std::string::npos) ? mbuf_spec.size() : comma;
+        if (index == field_index) {
+            const int64_t parsed = parse_size_token_bytes(mbuf_spec.substr(begin, end - begin));
+            return parsed >= kMinMbufFieldBytes ? parsed : 0;
+        }
+        if (comma == std::string::npos) {
+            return 0;
+        }
+        begin = comma + 1;
     }
-    const size_t comma = mbuf_spec.find(',');
-    const std::string first = (comma == std::string::npos) ? mbuf_spec : mbuf_spec.substr(0, comma);
-    return parse_size_token_bytes(first);
+    return 0;
+}
+
+inline int64_t parse_mbuf_dyn_bytes(const std::string & mbuf_spec) {
+    return parse_mbuf_field_bytes(mbuf_spec, 0);
+}
+
+inline int64_t parse_mbuf_total_bytes(const std::string & mbuf_spec) {
+    return parse_mbuf_field_bytes(mbuf_spec, 2);
+}
+
+inline int64_t clamp_mbuf_dyn_bytes(
+        int64_t requested_dyn_bytes,
+        int64_t fallback_dyn_bytes,
+        int64_t total_bytes,
+        int64_t vmem_bytes) {
+    int64_t effective = requested_dyn_bytes > 0 ? requested_dyn_bytes : fallback_dyn_bytes;
+    if (total_bytes > 0) {
+        effective = std::min(effective, total_bytes);
+    }
+    if (vmem_bytes > 0) {
+        effective = std::min(effective, vmem_bytes);
+    }
+    return effective;
 }
 
 struct ImagegenHexagonEnvPolicy {
     std::string mbuf;
     std::string oppoll;
     int64_t     mbuf_dyn_bytes = 0;
+    int64_t     vmem_bytes = 0;
     bool        mbuf_overridden = false;
     bool        oppoll_overridden = false;
 };
@@ -188,20 +328,47 @@ inline int64_t default_arch_mbuf_dyn_bytes(const std::string & hexagon_arch) {
     return (ver > 0 && ver < 79) ? (256LL * kMiB) : (512LL * kMiB);
 }
 
+inline int64_t default_arch_vmem_bytes(const std::string & hexagon_arch) {
+    // Mirrors ggml_hexagon_get_arch_memory_profile() in patches/sdcpp/90:
+    // v73 (<75) -> 3000 MiB; v75/v79/v81+/auto -> 3200 MiB.
+    const int ver = parse_hexagon_arch_version(hexagon_arch);
+    return (ver > 0 && ver < 75) ? (3000LL * kMiB) : (3200LL * kMiB);
+}
+
+inline int64_t resolve_effective_vmem_bytes(
+        const std::string & hexagon_arch,
+        const std::string & env_sd_vmem) {
+    const int64_t parsed = parse_size_token_bytes(env_sd_vmem);
+    if (parsed >= kMinValidVmemOverrideBytes) {
+        return parsed;
+    }
+    return default_arch_vmem_bytes(hexagon_arch);
+}
+
+inline int64_t effective_compute_buf_cap_bytes(int64_t mbuf_dyn_bytes, int64_t vmem_bytes) {
+    int64_t cap = mbuf_dyn_bytes > 0 ? mbuf_dyn_bytes : 0;
+    if (vmem_bytes > kVmemBatchSafetyHeadroomBytes) {
+        const int64_t safe_vmem = vmem_bytes - kVmemBatchSafetyHeadroomBytes;
+        cap = (cap > 0) ? std::min(cap, safe_vmem) : safe_vmem;
+    }
+    return cap;
+}
+
 // Scoped MBUF & OPPOLL policy for libimagegen.so:
-// - Passes effective MBUF directly through imagegen_init_with_mbuf() (PR #445
-//   sd_set_hexagon_mbuf), never mutating process-global GGML_HEXAGON_MBUF.
-// - On v81/v85 >= 16 GB: "3072M,1536M,6144M" (unlocks untiled 2.75 GiB VAE).
-// - On v81/v85 12 GB:    "1536M,1536M,5120M" (supports 576px 4-tile VAE).
-// - On v73/v75/v79:      "" (defers to PR #445's arch-generation defaults while
-//   reporting the matching arch dyn cap for adaptive VAE tiling).
-// - Keeps GGML_HEXAGON_OPPOLL=0 on first init so LLM's OPPOLL=1 does not leak.
+// - Passes effective MBUF directly through imagegen_init_v2() (sd_set_hexagon_mbuf),
+//   never mutating process-global GGML_HEXAGON_MBUF.
+// - On v81/v85 >= 16 GB: "3072M,1536M,6144M" (unlocks untiled 2.75 GiB 2D VAE).
+// - On v81/v85 12 GB:    "1536M,1536M,5120M" (supports 576px 2D / 384px 3D tiled VAE).
+// - On v73/v75/v79:      "" (defers to arch-generation defaults while reporting
+//   the matching arch dyn & vmem caps for adaptive VAE tiling).
+// - Keeps OPPOLL=0 on first init so LLM's OPPOLL=1 does not leak.
 inline ImagegenHexagonEnvPolicy resolve_imagegen_hexagon_env(
         int64_t phys_ram_bytes,
         const std::string & hexagon_arch,
         const std::string & prop_mbuf_override,
         const std::string & prop_oppoll_override) {
     ImagegenHexagonEnvPolicy out;
+    out.vmem_bytes = default_arch_vmem_bytes(hexagon_arch);
     if (!prop_mbuf_override.empty()) {
         out.mbuf = prop_mbuf_override;
         out.mbuf_overridden = true;
@@ -224,6 +391,11 @@ inline ImagegenHexagonEnvPolicy resolve_imagegen_hexagon_env(
         out.mbuf_dyn_bytes = default_arch_mbuf_dyn_bytes(hexagon_arch);
     }
 
+    const int64_t requested_dyn = out.mbuf_overridden ? parse_mbuf_dyn_bytes(out.mbuf) : 0;
+    const int64_t requested_total = out.mbuf_overridden ? parse_mbuf_total_bytes(out.mbuf) : 0;
+    out.mbuf_dyn_bytes = clamp_mbuf_dyn_bytes(
+        requested_dyn, out.mbuf_dyn_bytes, requested_total, out.vmem_bytes);
+
     if (!prop_oppoll_override.empty()) {
         out.oppoll = prop_oppoll_override;
         out.oppoll_overridden = true;
@@ -242,19 +414,25 @@ struct VaeTilingDecision {
     const char * reason      = "untiled";
 };
 
-inline int select_tiled_geometry_size(int64_t mem_avail_bytes, int64_t mbuf_dyn_bytes) {
+inline int select_tiled_geometry_size(
+        int64_t mem_avail_bytes,
+        int64_t mbuf_dyn_bytes,
+        int64_t vmem_bytes = 0,
+        VaeFamily vae_family = VaeFamily::Flux2Or2d) {
+    const VaeMemoryProfile prof = vae_memory_profile(vae_family);
     const bool avail_known = mem_avail_bytes > 0;
     const double avail_gib = static_cast<double>(mem_avail_bytes) / static_cast<double>(kGiB);
+    const int64_t buf_cap  = effective_compute_buf_cap_bytes(mbuf_dyn_bytes, vmem_bytes);
 
-    const bool fits_576_mem = !avail_known || avail_gib >= kTile576MemAvailGiB;
-    const bool fits_576_dyn = mbuf_dyn_bytes <= 0 || mbuf_dyn_bytes >= kTile576ComputeBufBytes;
-    if (fits_576_mem && fits_576_dyn) {
+    const bool fits_576_mem = !avail_known || avail_gib >= prof.tile_576_mem_avail_gib;
+    const bool fits_576_cap = buf_cap <= 0 || buf_cap >= prof.tile_576_compute_buf_bytes;
+    if (fits_576_mem && fits_576_cap) {
         return kTileSizeMedium;
     }
 
-    const bool fits_384_mem = !avail_known || avail_gib >= kTile384MemAvailGiB;
-    const bool fits_384_dyn = mbuf_dyn_bytes <= 0 || mbuf_dyn_bytes >= kTile384ComputeBufBytes;
-    if (fits_384_mem && fits_384_dyn) {
+    const bool fits_384_mem = !avail_known || avail_gib >= prof.tile_384_mem_avail_gib;
+    const bool fits_384_cap = buf_cap <= 0 || buf_cap >= prof.tile_384_compute_buf_bytes;
+    if (fits_384_mem && fits_384_cap) {
         return kTileSizeCompact;
     }
 
@@ -266,6 +444,8 @@ inline VaeTilingDecision resolve_vae_tiling_policy(
         int height,
         int64_t mem_avail_bytes,
         int64_t mbuf_dyn_bytes,
+        int64_t vmem_bytes,
+        VaeFamily vae_family,
         const std::string & prop_tiling_override,
         const std::string & env_tiling_override,
         int prop_tile_size_override,
@@ -273,6 +453,7 @@ inline VaeTilingDecision resolve_vae_tiling_policy(
     VaeTilingDecision dec;
     const int safe_w = width  > 0 ? width  : 512;
     const int safe_h = height > 0 ? height : 512;
+    const VaeMemoryProfile prof = vae_memory_profile(vae_family);
 
     int explicit_tribool = parse_tribool_override(prop_tiling_override);
     if (explicit_tribool < 0) {
@@ -283,28 +464,33 @@ inline VaeTilingDecision resolve_vae_tiling_policy(
         dec.enabled = (explicit_tribool == 1);
         dec.reason  = dec.enabled ? "override-on" : "override-off";
         if (dec.enabled) {
-            dec.tile_size    = select_tiled_geometry_size(mem_avail_bytes, mbuf_dyn_bytes);
+            dec.tile_size    = select_tiled_geometry_size(mem_avail_bytes, mbuf_dyn_bytes, vmem_bytes, vae_family);
             dec.tile_overlap = kDefaultTileOverlap;
         }
     } else {
         const double pixel_ratio =
             (static_cast<double>(safe_w) * static_cast<double>(safe_h)) / (1024.0 * 1024.0);
         const double untiled_req_bytes =
-            std::max(kUntiledMinMemAvailGiB, kUntiledMemAvailGiBAt1024 * pixel_ratio) *
+            std::max(kUntiledMinMemAvailGiB, prof.untiled_mem_avail_gib_1024 * pixel_ratio) *
             static_cast<double>(kGiB);
-        const double untiled_dyn_est_bytes =
-            kUntiledComputeBufGiB1024 * pixel_ratio * static_cast<double>(kGiB);
+        const double untiled_compute_est_bytes =
+            prof.untiled_compute_buf_gib_1024 * pixel_ratio * static_cast<double>(kGiB);
 
+        const int64_t safe_vmem_bytes = (vmem_bytes > kVmemBatchSafetyHeadroomBytes)
+                                            ? (vmem_bytes - kVmemBatchSafetyHeadroomBytes)
+                                            : 0;
         const bool enough_mem = (mem_avail_bytes <= 0) ||
                                 (static_cast<double>(mem_avail_bytes) >= untiled_req_bytes);
         const bool fits_dyn = (mbuf_dyn_bytes <= 0) ||
-                              (static_cast<double>(mbuf_dyn_bytes) >= untiled_dyn_est_bytes);
+                              (static_cast<double>(mbuf_dyn_bytes) >= untiled_compute_est_bytes);
+        const bool fits_vmem = (safe_vmem_bytes <= 0) ||
+                               (static_cast<double>(safe_vmem_bytes) >= untiled_compute_est_bytes);
 
-        if (enough_mem && fits_dyn) {
+        if (enough_mem && fits_dyn && fits_vmem) {
             dec.enabled = false;
             dec.reason  = "untiled-high-headroom";
         } else {
-            const int tile_px = select_tiled_geometry_size(mem_avail_bytes, mbuf_dyn_bytes);
+            const int tile_px = select_tiled_geometry_size(mem_avail_bytes, mbuf_dyn_bytes, vmem_bytes, vae_family);
             // A 1x1 tile (image fits inside one tile) provides zero memory savings
             // while adding tiling overhead; keep untiled even under tight memory.
             if (std::max(safe_w, safe_h) <= tile_px) {
@@ -319,6 +505,11 @@ inline VaeTilingDecision resolve_vae_tiling_policy(
                                      ? "tiled-576-dyn-cap"
                                      : (tile_px == kTileSizeCompact ? "tiled-384-dyn-cap"
                                                                     : "tiled-256-dyn-cap");
+                } else if (!fits_vmem) {
+                    dec.reason = (tile_px == kTileSizeMedium)
+                                     ? "tiled-576-vmem-cap"
+                                     : (tile_px == kTileSizeCompact ? "tiled-384-vmem-cap"
+                                                                    : "tiled-256-vmem-cap");
                 } else if (tile_px == kTileSizeMedium) {
                     dec.reason = "tiled-576-medium-headroom";
                 } else if (tile_px == kTileSizeCompact) {
@@ -341,6 +532,23 @@ inline VaeTilingDecision resolve_vae_tiling_policy(
         }
     }
     return dec;
+}
+
+// Backwards-compatible 8-argument overload defaulting to 2D VAE profile (Flux2/KL).
+inline VaeTilingDecision resolve_vae_tiling_policy(
+        int width,
+        int height,
+        int64_t mem_avail_bytes,
+        int64_t mbuf_dyn_bytes,
+        const std::string & prop_tiling_override,
+        const std::string & env_tiling_override,
+        int prop_tile_size_override,
+        float prop_overlap_override) {
+    return resolve_vae_tiling_policy(
+        width, height, mem_avail_bytes, mbuf_dyn_bytes,
+        /*vmem_bytes=*/0, VaeFamily::Flux2Or2d,
+        prop_tiling_override, env_tiling_override,
+        prop_tile_size_override, prop_overlap_override);
 }
 
 // Canonical Linux/Android AArch64 ELF AT_HWCAP / AT_HWCAP2 bit definitions

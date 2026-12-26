@@ -917,6 +917,19 @@ IMAGEGEN_API const char * imagegen_model_version(const imagegen_ctx * ctx) {
         [](const char * msg) { imagegen_trace("imagegen_model_version exception: %s", msg); });
 }
 
+IMAGEGEN_API const char * imagegen_vae_kind(const imagegen_ctx * ctx) {
+    return c_abi_guard::c_abi_catch_all(
+        [&]() -> const char * {
+            if (ctx == nullptr || ctx->sd == nullptr) {
+                return "unknown";
+            }
+            const char * v = sd_get_vae_kind_name(ctx->sd);
+            return v != nullptr ? v : "unknown";
+        },
+        "unknown",
+        [](const char * msg) { imagegen_trace("imagegen_vae_kind exception: %s", msg); });
+}
+
 IMAGEGEN_API bool imagegen_generate(imagegen_ctx * ctx,
                                     const imagegen_gen_params * params,
                                     const char * out_png_path,
