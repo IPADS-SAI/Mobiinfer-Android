@@ -5932,7 +5932,8 @@ private:
                 llama_set_embeddings_layer_inp_skip(ctx_tgt, true);
             }
             const bool greedy_argmax_batch_ok = server_batch_greedy_argmax_eligible(
-                runtime_cfg.q4_greedy_argmax && !common_speculative_need_target_logits(spec.get()),
+                runtime_cfg.q4_greedy_argmax && !runtime_cfg.q4_rs_rows_probe &&
+                    !common_speculative_need_target_logits(spec.get()),
                 batch_is_embd,
                 batch_view,
                 [&](llama_seq_id seq_id) -> bool {

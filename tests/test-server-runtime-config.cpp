@@ -203,6 +203,7 @@ void test_valid_overrides_and_clamping() {
     CHECK(s1.find("slots_debug=3") != std::string::npos);
     CHECK(s1.find("spec_probe=1") != std::string::npos);
     CHECK(s1.find("profile_target=1") != std::string::npos);
+    CHECK(s1.find("q4_greedy_argmax=1") != std::string::npos);
     CHECK(s1.find("draft_max_ctx=65536") != std::string::npos);
     CHECK(s1.find("media_embd_batch=1") != std::string::npos);
     CHECK(s1.find("moe_prefill_warm_rows=512") != std::string::npos);
