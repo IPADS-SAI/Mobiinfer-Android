@@ -2,6 +2,7 @@
 
 #include "server-task.h"
 
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <mutex>
@@ -166,6 +167,12 @@ public:
         int timeout,
         const uint64_t * expected_wakeup_gen = nullptr);
 
+    // Keep one deadline across notifications for other requests and stop polls.
+    server_task_result_ptr recv_until(
+        const std::unordered_set<int> & id_tasks,
+        std::chrono::steady_clock::time_point deadline,
+        const uint64_t * expected_wakeup_gen);
+
     // single-task version of recv()
     server_task_result_ptr recv(int id_task);
 
@@ -215,9 +222,9 @@ struct server_response_reader {
     void post_tasks(std::vector<server_task> && tasks, bool front = false);
     bool has_next() const;
 
-    // return nullptr if should_stop() is true before receiving a result
+    // Return nullptr if should_stop() is true or a positive wait limit expires.
     // note: if one error is received, it will stop further processing and return error result
-    server_task_result_ptr next(const std::function<bool()> & should_stop);
+    server_task_result_ptr next(const std::function<bool()> & should_stop, int max_wait_seconds = 0);
 
     struct batch_response {
         bool is_terminated = false; // if true, indicates that processing was stopped before all results were received

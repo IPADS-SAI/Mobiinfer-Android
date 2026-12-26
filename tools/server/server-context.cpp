@@ -7381,7 +7381,11 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         }
         res->status = 200;
         res->content_type = "text/event-stream";
-        res->next = [res_this = res.get(), res_type, should_stop = req.should_stop](std::string & output) -> bool {
+        // Media prefill can take minutes without a progress event. Keep an
+        // established chat stream open while the worker processes the media.
+        const int keepalive_seconds = res_type == TASK_RESPONSE_TYPE_OAI_CHAT && !files.empty() &&
+            json_value(data, "return_progress", false) ? 15 : 0;
+        res->next = [res_this = res.get(), res_type, should_stop = req.should_stop, keepalive_seconds](std::string & output) -> bool {
             static auto format_error = [](task_response_type res_type, const json & res_json) {
                 if (res_type == TASK_RESPONSE_TYPE_ANTHROPIC) {
                     return format_anthropic_sse({
@@ -7426,8 +7430,12 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                 }
 
                 // receive subsequent results
-                auto result = rd.next(should_stop);
+                auto result = rd.next(should_stop, keepalive_seconds);
                 if (result == nullptr) {
+                    if (keepalive_seconds > 0 && !(should_stop && should_stop())) {
+                        output = ": keepalive\n\n";
+                        return true;
+                    }
                     SRV_DBG("%s", "stopping streaming due to should_stop condition\n");
                     GGML_ASSERT(!should_stop || should_stop());
                     return false; // should_stop condition met
