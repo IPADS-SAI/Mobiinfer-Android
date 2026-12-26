@@ -1,4 +1,4 @@
-// Multi-arch Hexagon simulator (v73 / v75 / v79 / v81) parity, zero-spill audit &
+// Multi-arch Hexagon simulator (v73 / v75 / v79 / v81 / v85) parity, zero-spill audit &
 // cycle benchmark for Q5_0 and Q5_1 HMX FP16 dequantizers, HVX compact-Q8 decode
 // kernels (32x1 / 32x2 / 32x4), and GET_ROWS flat/tiled dequantizers.
 #include <stdio.h>
@@ -158,27 +158,31 @@ static inline int hmx_tile_idx(int row, int col) {
     return (col >> 1) * 64 + 2 * row + (col & 1);
 }
 
-// Non-inlined wrappers for zero-spill objdump audit and indirect calls
-__attribute__((noinline))
+// Keep the same pointer ABI as the DSP dispatch table. With noinline alone,
+// Clang can specialize a static wrapper for its callers and pass the four
+// Q5_1 bias vectors by value, introducing spills absent from the DSP kernel.
+#define AUDIT_WRAPPER __attribute__((noinline, used))
+
+AUDIT_WRAPPER
 static void wrap_hmx_q5_0(const tiled_dequantize_state_t * restrict st, uint32_t s, uint32_t e) {
     dequantize_tiled_weight_to_fp16_task_q5_0(st, s, e);
 }
-__attribute__((noinline))
+AUDIT_WRAPPER
 static void wrap_hmx_q5_1(const tiled_dequantize_state_t * restrict st, uint32_t s, uint32_t e) {
     dequantize_tiled_weight_to_fp16_task_q5_k(st, s, e);
 }
-__attribute__((noinline))
+AUDIT_WRAPPER
 static void wrap_hvx_q5_0_32x1(uint32_t n, float * restrict s, const void * restrict vx,
                                const void * restrict vy, uint32_t vr, const float * restrict sz) {
     tiled_vec_dot_q5_0_32x1(n, s, vx, vy, vr, sz);
 }
-__attribute__((noinline))
+AUDIT_WRAPPER
 static void wrap_hvx_q5_0_32x2(uint32_t n, float * restrict s0, float * restrict s1,
                                const void * restrict vx, const void * restrict vy0, const void * restrict vy1,
                                uint32_t vr, const float * restrict sz0, const float * restrict sz1) {
     tiled_vec_dot_q5_0_32x2(n, s0, s1, vx, vy0, vy1, vr, sz0, sz1);
 }
-__attribute__((noinline))
+AUDIT_WRAPPER
 static void wrap_hvx_q5_0_32x4(uint32_t n, float * restrict s0, float * restrict s1,
                                float * restrict s2, float * restrict s3,
                                const void * restrict vx,
@@ -189,18 +193,18 @@ static void wrap_hvx_q5_0_32x4(uint32_t n, float * restrict s0, float * restrict
                                const float * restrict sz2, const float * restrict sz3) {
     tiled_vec_dot_q5_0_32x4(n, s0, s1, s2, s3, vx, vy0, vy1, vy2, vy3, vr, sz0, sz1, sz2, sz3);
 }
-__attribute__((noinline))
+AUDIT_WRAPPER
 static void wrap_hvx_q5_1_32x1(uint32_t n, float * restrict s, const void * restrict vx,
                                const void * restrict vy, uint32_t vr, const float * restrict sz) {
     tiled_vec_dot_q5_k_32x1(n, s, vx, vy, vr, sz);
 }
-__attribute__((noinline))
+AUDIT_WRAPPER
 static void wrap_hvx_q5_1_32x2(uint32_t n, float * restrict s0, float * restrict s1,
                                const void * restrict vx, const void * restrict vy0, const void * restrict vy1,
                                uint32_t vr, const float * restrict sz0, const float * restrict sz1) {
     tiled_vec_dot_q5_k_32x2(n, s0, s1, vx, vy0, vy1, vr, sz0, sz1);
 }
-__attribute__((noinline))
+AUDIT_WRAPPER
 static void wrap_hvx_q5_1_32x4(uint32_t n, float * restrict s0, float * restrict s1,
                                float * restrict s2, float * restrict s3,
                                const void * restrict vx,
@@ -211,22 +215,24 @@ static void wrap_hvx_q5_1_32x4(uint32_t n, float * restrict s0, float * restrict
                                const float * restrict sz2, const float * restrict sz3) {
     tiled_vec_dot_q5_k_32x4(n, s0, s1, s2, s3, vx, vy0, vy1, vy2, vy3, vr, sz0, sz1, sz2, sz3);
 }
-__attribute__((noinline))
+AUDIT_WRAPPER
 static void wrap_get_rows_flat_q5_0(float * restrict dst, const void * restrict src, uint32_t n) {
     hvx_dequantize_row_flat_q5_0_f32(dst, src, n);
 }
-__attribute__((noinline))
+AUDIT_WRAPPER
 static void wrap_get_rows_flat_q5_1(float * restrict dst, const void * restrict src, uint32_t n) {
     hvx_dequantize_row_flat_q5_1_f32(dst, src, n);
 }
-__attribute__((noinline))
+AUDIT_WRAPPER
 static void wrap_get_rows_tiled_q5_0(float * dst, const uint8_t * src, uint32_t n_k_tiles, uint32_t tile_stride, uint32_t row) {
     hvx_dequantize_row_tiled_q5_0_f32(dst, src, n_k_tiles, tile_stride, row);
 }
-__attribute__((noinline))
+AUDIT_WRAPPER
 static void wrap_get_rows_tiled_q5_1(float * dst, const uint8_t * src, uint32_t n_k_tiles, uint32_t tile_stride, uint32_t row) {
     hvx_dequantize_row_tiled_q5_k_f32(dst, src, n_k_tiles, tile_stride, row);
 }
+
+#undef AUDIT_WRAPPER
 
 #define MAX_K 896
 #define MAX_KT (MAX_K / 32)

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Multi-arch Hexagon simulator (v73 / v75 / v79 / v81) parity, zero-spill audit
+# Multi-arch Hexagon simulator (v73 / v75 / v79 / v81 / v85) parity, zero-spill audit
 # & cycle benchmark for Q5_0 and Q5_1 HMX FP16 dequantizers, HVX compact-Q8 decode
 # kernels (32x1 / 32x2 / 32x4), and GET_ROWS flat/tiled dequantizers.
 set -euo pipefail
@@ -60,6 +60,10 @@ for ARCH in $ARCHS; do
         pkts=$(echo "$d" | grep -c "}" || true)
         alloc=$(echo "$d" | grep -m1 "allocframe" | sed 's/.*allocframe/allocframe/' || echo "none")
         printf "AUDIT [%s] %-28s: spills=%3d | pkts=%3d | %s\n" "$ARCH" "$sym" "$spills" "$pkts" "$alloc"
+        if [[ $pkts -eq 0 || ( $sym == wrap_hvx_* && $d != *vrmpy* ) ]]; then
+            echo "ERROR: missing kernel body in $sym ($ARCH)" >&2
+            exit 1
+        fi
         if [ "$spills" -ne 0 ]; then
             echo "ERROR: unexpected HVX spill in $sym ($ARCH)" >&2
             exit 1
