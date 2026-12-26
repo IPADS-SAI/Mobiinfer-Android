@@ -326,8 +326,6 @@ internal class ServerFirstChatBridge {
     }
 
     companion object {
-        private const val THINK_OPEN = "<think>"
-        private const val THINK_CLOSE = "</think>"
         private const val BASE64_ALPHABET =
             "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
         internal const val CONTEXT_LIMIT_HEADROOM_TOKENS = 32
@@ -714,17 +712,7 @@ internal class ServerFirstChatBridge {
             )
         }
 
-        fun stripThinkBlock(raw: String): String {
-            val start = raw.indexOf(THINK_OPEN)
-            if (start < 0) return raw
-            val end = raw.indexOf(THINK_CLOSE, start + THINK_OPEN.length)
-            if (end < 0) {
-                return raw.substring(0, start).trim()
-            }
-            val before = raw.substring(0, start)
-            val after = raw.substring(end + THINK_CLOSE.length).trimStart('\r', '\n')
-            return (before + after).trim()
-        }
+        fun stripThinkBlock(raw: String): String = AssistantReply.parse(raw).answer
 
         fun detectImageMimeType(bytes: ByteArray): String {
             if (bytes.size >= 8 &&

@@ -27,9 +27,11 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.GravityCompat
+import androidx.core.view.OneShotPreDrawListener
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.doOnPreDraw
 import androidx.core.view.updatePadding
 import androidx.drawerlayout.widget.DrawerLayout
 import androidx.lifecycle.lifecycleScope
@@ -53,11 +55,9 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.onCompletion
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : AppCompatActivity() {
 
@@ -97,9 +97,11 @@ class MainActivity : AppCompatActivity() {
     private var currentConversationId: String? = null
     private var conversationLoadJob: Job? = null
     private var conversationListJob: Job? = null
+    private var isDeletingConversations = false
     private var exportConversationJob: Job? = null
     private var conversationLoadToken = 0L
     private var isLoadingConversation = false
+    private val imagesCompletedDuringLoad = mutableListOf<ChatMessage.ImageResult>()
     // Set when the UI is showing a conversation whose history still needs to be
     // pushed into the engine (cold start, model reload, or conversation switch).
     private var pendingRestore = false
@@ -109,6 +111,7 @@ class MainActivity : AppCompatActivity() {
     // user has not scrolled away. Scrolling up disables it until they return to
     // the bottom (or send a new message).
     private var autoFollowStreaming = true
+    private var streamingScroll: OneShotPreDrawListener? = null
     private val bottomSettleAnchor = StreamingBottomAnchor()
     private var bottomSettleListenerAttached = false
     private var bottomSettlePinPosted = false
@@ -158,6 +161,8 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var engine: LlamaEngine
     private var generationJob: Job? = null
+    private var activeReplyMessageId: Long? = null
+    private var activeReplyUserMessageId: Long? = null
 
     // Whether the resident chat model was loaded with the generate_image tool
     // in its system prompt; null while no model is loaded.
@@ -323,10 +328,7 @@ class MainActivity : AppCompatActivity() {
         ImageStackLifecycleCoordinator(
             activity = this,
             isImageJobActive = ::isImageJobActive,
-            currentGenerationToken = {
-                if (imageToolCoordinatorDelegate.isInitialized()) imageToolCoordinator.currentGenerationToken else 0L
-            },
-            createLoadProgressUi = { statusMessageId -> imageToolCoordinator.createImageProgressUi(statusMessageId) },
+            createLoadProgressUi = { id, isCurrent -> imageToolCoordinator.createImageProgressUi(id, isCurrent = isCurrent) },
             updateAiStatus = ::updateAiStatus,
             showInsufficientStorageDialog = { modelName, decision ->
                 ChatDialogs.showInsufficientStorageDialog(this, modelName, decision)
@@ -349,6 +351,7 @@ class MainActivity : AppCompatActivity() {
             chatAdapter = chatAdapter,
             nextMessageId = { messageIdCounter++ },
             currentConversationId = { currentConversationId },
+            currentConversationLoadToken = { conversationLoadToken },
             isEngineInitialized = { ::engine.isInitialized },
             engineProvider = { engine },
             isModelReady = { isModelReady },
@@ -552,6 +555,16 @@ class MainActivity : AppCompatActivity() {
         initViews()
         syncSelectedModelUi()
         setupRecyclerView()
+        lifecycleScope.launch {
+            ImageToolCoordinator.detachedResults.collect { (id, result) ->
+                if (currentConversationId != id || isFinishing || isDestroyed) return@collect
+                if (isLoadingConversation) {
+                    imagesCompletedDuringLoad.add(result)
+                } else if (addCompletedImage(result)) {
+                    submitMessages(scrollToEnd = false)
+                }
+            }
+        }
 
         val restoredConversation = (
             savedInstanceState?.getString(STATE_CURRENT_CONVERSATION)
@@ -759,7 +772,7 @@ class MainActivity : AppCompatActivity() {
     private fun setupRecyclerView() {
         chatAdapter = ChatAdapter(
             MarkdownRenderer.create(this),
-            MarkdownRenderer.createStreaming(this)
+            onStreamingRender = ::followStreamingIfAtBottom,
         )
         lifecycleScope.launch {
             combine(
@@ -772,10 +785,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
         chatAdapter.setOnStopClick {
-            engine.cancelGeneration()
-            if (agentToolsCoordinatorDelegate.isInitialized() && agentToolsCoordinator.isAnyToolEnabled()) {
-                generationJob?.cancel()
-            }
+            requestGenerationStop()
             // A draw is not part of the llama stream: without this the stop
             // button left the image job running for its full minute.
             cancelImageJob()
@@ -848,8 +858,7 @@ class MainActivity : AppCompatActivity() {
                     cancelBottomSettleAnchor()
                 }
                 if (newState == RecyclerView.SCROLL_STATE_DRAGGING) {
-                    // The user grabbed the list: follow only if they are at the bottom.
-                    autoFollowStreaming = isChatAtBottom()
+                    autoFollowStreaming = false
                 } else if (newState == RecyclerView.SCROLL_STATE_IDLE && isChatAtBottom()) {
                     autoFollowStreaming = true
                 }
@@ -887,11 +896,42 @@ class MainActivity : AppCompatActivity() {
                 if (meta.id != currentConversationId) openConversation(meta.id, restoreContext = true)
                 drawerLayout.closeDrawers()
             },
-            onDelete = { meta -> confirmDeleteConversation(meta) },
-            onRename = { meta -> showRenameDialog(meta) }
+            onDelete = { meta -> confirmDeleteConversations(setOf(meta.id)) },
+            onRename = { meta -> showRenameDialog(meta) },
+            onSelectionChanged = ::updateConversationSelectionControls,
         )
         recyclerConversations.layoutManager = LinearLayoutManager(this)
         recyclerConversations.adapter = conversationAdapter
+        findViewById<View>(R.id.btn_conv_select_mode).setOnClickListener {
+            conversationAdapter.setSelecting(!conversationAdapter.isSelecting)
+        }
+        findViewById<View>(R.id.btn_conv_select_all).setOnClickListener { conversationAdapter.toggleAll() }
+        findViewById<View>(R.id.btn_conv_bulk_delete).setOnClickListener {
+            confirmDeleteConversations(conversationAdapter.checkedConversations())
+        }
+        drawerLayout.addDrawerListener(object : DrawerLayout.SimpleDrawerListener() {
+            override fun onDrawerClosed(drawerView: View) = conversationAdapter.setSelecting(false)
+        })
+        updateConversationSelectionControls()
+    }
+
+    private fun updateConversationSelectionControls() {
+        val selecting = conversationAdapter.isSelecting
+        findViewById<View>(R.id.tv_recent_conversations).visibility = if (selecting) View.GONE else View.VISIBLE
+        findViewById<MaterialButton>(R.id.btn_conv_select_mode).apply {
+            setText(if (selecting) R.string.cancel else R.string.batch_delete_conversations)
+            isEnabled = conversationAdapter.itemCount > 0 && !isDeletingConversations
+        }
+        findViewById<MaterialButton>(R.id.btn_conv_select_all).apply {
+            visibility = if (selecting) View.VISIBLE else View.GONE
+            setText(if (conversationAdapter.allChecked) R.string.deselect_all_conversations else R.string.select_all_conversations)
+        }
+        findViewById<MaterialButton>(R.id.btn_conv_bulk_delete).apply {
+            visibility = if (selecting) View.VISIBLE else View.GONE
+            val count = conversationAdapter.checkedCount
+            text = getString(R.string.delete_conversations_count, count)
+            isEnabled = count > 0 && !isDeletingConversations
+        }
     }
 
     private fun refreshConversationList() {
@@ -906,19 +946,27 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /**
-     * Shows [id] in the chat and, when [restoreContext] is set, replays its
-     * history into the engine so follow-up turns keep their context.
-     */
+    private fun requestGenerationStop(job: Job? = generationJob) {
+        if (job == null) return
+        if (job.isActive && ::engine.isInitialized) {
+            engine.cancelGeneration()
+        }
+        job.cancel()
+    }
+
+    /** Finalizes the last displayed text before detaching from this conversation. */
     private fun cancelActiveGeneration() {
         val job = generationJob
-        if (job != null && job.isActive) {
-            if (::engine.isInitialized) {
-                runCatching { engine.cancelGeneration() }
-            }
-            job.cancel()
-        }
         generationJob = null
+        requestGenerationStop(job)
+        val id = activeReplyMessageId ?: return
+        val reply = messages.firstOrNull { it.id == id } as? ChatMessage.AiMessage
+        val text = reply?.text.orEmpty()
+        finishActiveReply(
+            id, text, status = getString(R.string.reply_stopped),
+            excludeUserFromHistory = AssistantReply.parse(text).answer.isBlank(),
+            submit = false,
+        )
     }
 
     // Message IDs restart in each conversation. Detach the inline card and
@@ -945,6 +993,8 @@ class MainActivity : AppCompatActivity() {
     private fun cancelImageJob() {
         if (imageToolCoordinatorDelegate.isInitialized()) {
             imageToolCoordinator.cancelImageJob()
+            // A tool continuation has no active text reply, but can still own this holder.
+            if (activeReplyMessageId == null) chatAdapter.clearActiveAiMessage()
         }
     }
 
@@ -956,6 +1006,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /** Opens [id] and optionally restores its messages into the model context. */
     private fun openConversation(
         id: String,
         restoreContext: Boolean,
@@ -984,6 +1035,7 @@ class MainActivity : AppCompatActivity() {
             persistCurrentConversation()
         }
         currentConversationId = id
+        imagesCompletedDuringLoad.clear()
         if (chatMediaCoordinatorDelegate.isInitialized()) {
             chatMediaCoordinator.clearPrefillState()
         }
@@ -1051,6 +1103,8 @@ class MainActivity : AppCompatActivity() {
             }
             messages.addAll(loaded)
             messageIdCounter = (loaded.maxOfOrNull { it.id } ?: 0L) + 1L
+            imagesCompletedDuringLoad.forEach { addCompletedImage(it) }
+            imagesCompletedDuringLoad.clear()
             chatAdapter.submitList(messages.toList())
             conversationAdapter.submit(list, currentConversationId)
 
@@ -1074,6 +1128,14 @@ class MainActivity : AppCompatActivity() {
                 enableInput(true)
             }
         }
+    }
+
+    private fun addCompletedImage(result: ChatMessage.ImageResult): Boolean {
+        if (messages.any { it is ChatMessage.ImageResult && it.pngPath == result.pngPath }) return false
+        val id = ConversationStore.availableMessageId(result.id, messages.mapTo(HashSet()) { it.id })
+        messages.add(result.copy(id = id))
+        messageIdCounter = maxOf(messageIdCounter, id + 1)
+        return true
     }
 
     /**
@@ -1267,19 +1329,23 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun confirmDeleteConversation(meta: ConversationMeta) {
-        ChatDialogs.showDeleteConversationDialog(
-            activity = this,
-            meta = meta,
-            isCurrentConversation = { meta.id == currentConversationId },
-            prepareDetachCurrent = {
-                // Detach and silence the doomed conversation immediately so
-                // neither onStop() nor openConversation() can re-save it.
+    private fun confirmDeleteConversations(ids: Set<String>) {
+        if (ids.isEmpty() || isDeletingConversations) return
+        ChatDialogs.showDeleteConversationDialog(this, ids.size) {
+            isDeletingConversations = true
+            conversationAdapter.setSelecting(false)
+            updateConversationSelectionControls()
+
+            val current = currentConversationId
+            val deleteToken = if (current in ids) {
+                // Silence callbacks and detach so queued checkpoints cannot recreate the chat.
+                cancelBottomSettleAnchor()
                 detachInlineSend()
                 cancelActiveGeneration()
                 cancelActiveImagePrefill()
                 cancelImageJob()
                 conversationLoadJob?.cancel()
+                persistCurrentConversation()
                 currentConversationId = null
                 isLoadingConversation = true
                 clearAttachedDocument()
@@ -1288,21 +1354,32 @@ class MainActivity : AppCompatActivity() {
                 chatAdapter.submitList(emptyList())
                 enableInput(false)
                 ++conversationLoadToken
-            },
-            onDeletedCurrent = { deleteToken, nextId ->
-                if (deleteToken != conversationLoadToken) {
-                    refreshConversationList()
-                    return@showDeleteConversationDialog
+            } else null
+
+            val appCtx = applicationContext
+            lifecycleScope.launch {
+                val (failed, nextId) = withContext(ConversationStore.ioDispatcher + NonCancellable) {
+                    val failed = runCatchingNonCancellation { ConversationStore.deleteAll(appCtx, ids) }
+                        .getOrElse {
+                            Log.w(TAG, "Conversation deletion failed", it)
+                            ids
+                        }
+                    val remaining = if (deleteToken != null) ConversationStore.list(appCtx) else emptyList()
+                    val next = remaining.firstOrNull { it.id == current } ?: remaining.firstOrNull()
+                    failed to next?.id
                 }
-                isLoadingConversation = false
-                if (nextId != null) {
-                    openConversation(nextId, restoreContext = true)
+                if (isDestroyed || isFinishing) return@launch
+                isDeletingConversations = false
+                updateConversationSelectionControls()
+                if (failed.isNotEmpty()) showConversationStorageError()
+                if (deleteToken == conversationLoadToken) {
+                    if (nextId != null) openConversation(nextId, restoreContext = true)
+                    else openFreshDraft()
                 } else {
-                    openFreshDraft()
+                    refreshConversationList()
                 }
-            },
-            onDeletedOther = ::refreshConversationList,
-        )
+            }
+        }
     }
 
     private fun showRenameDialog(meta: ConversationMeta) {
@@ -1494,7 +1571,11 @@ class MainActivity : AppCompatActivity() {
      * only while the user is following along at the bottom.
      */
     private fun followStreamingIfAtBottom() {
-        scrollToBottom(onlyIfFollowing = true)
+        if (!autoFollowStreaming || streamingScroll != null) return
+        streamingScroll = recyclerChat.doOnPreDraw {
+            streamingScroll = null
+            pinChatToBottomNow(onlyIfFollowing = true)
+        }
     }
 
     private fun measureLastItemSpan(layoutManager: LinearLayoutManager, view: View): Int {
@@ -1507,30 +1588,27 @@ class MainActivity : AppCompatActivity() {
 
     private fun pinChatToBottomNow(onlyIfFollowing: Boolean) {
         if (isDestroyed || isFinishing) return
-        if (onlyIfFollowing && !autoFollowStreaming) return
+        if (onlyIfFollowing &&
+            (!autoFollowStreaming || recyclerChat.scrollState != RecyclerView.SCROLL_STATE_IDLE)
+        ) return
         val adapterCount = chatAdapter.itemCount
         if (adapterCount == 0) return
         val layoutManager = recyclerChat.layoutManager as? LinearLayoutManager ?: return
         val lastPos = adapterCount - 1
         val lastView = layoutManager.findViewByPosition(lastPos)
-        val offset = lastView?.let {
-            StreamingBottomAnchor.computeBottomAnchorOffset(
-                recyclerHeight = recyclerChat.height,
-                paddingTop = recyclerChat.paddingTop,
-                paddingBottom = recyclerChat.paddingBottom,
-                lastItemHeight = measureLastItemSpan(layoutManager, it),
-            )
-        }
-        if (offset != null) {
-            layoutManager.scrollToPositionWithOffset(lastPos, offset)
+        if (lastView != null) {
+            val margin = (lastView.layoutParams as? ViewGroup.MarginLayoutParams)?.bottomMargin ?: 0
+            val bottom = layoutManager.getDecoratedBottom(lastView) + margin
+            val viewportBottom = recyclerChat.height - recyclerChat.paddingBottom
+            if (bottom > viewportBottom) recyclerChat.scrollBy(0, bottom - viewportBottom)
         } else {
             recyclerChat.scrollToPosition(lastPos)
         }
     }
 
-    private fun scrollToBottom(onlyIfFollowing: Boolean = false) {
+    private fun scrollToBottom() {
         recyclerChat.post {
-            pinChatToBottomNow(onlyIfFollowing)
+            pinChatToBottomNow(onlyIfFollowing = false)
         }
     }
 
@@ -1563,6 +1641,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun cancelBottomSettleAnchor() {
+        streamingScroll?.removeListener()
+        streamingScroll = null
         bottomSettleAnchor.cancel()
         if (::recyclerChat.isInitialized) {
             detachBottomSettleObservers()
@@ -1582,10 +1662,7 @@ class MainActivity : AppCompatActivity() {
             if (isDestroyed || isFinishing) return@submitList
             if (bottomSettleAnchor.onCommit(token, SystemClock.uptimeMillis(), autoFollowStreaming)) {
                 attachBottomSettleObservers(token)
-                if (!bottomSettlePinPosted) {
-                    bottomSettlePinPosted = true
-                    recyclerChat.post(bottomSettlePinRunnable)
-                }
+                followStreamingIfAtBottom()
             }
         }
     }
@@ -1616,6 +1693,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun clearChat() {
         val token = conversationLoadToken
+        cancelActiveGeneration()
         lifecycleScope.launch(Dispatchers.IO) {
             try {
                 engine.clearContext()
@@ -1727,7 +1805,7 @@ class MainActivity : AppCompatActivity() {
                     is LlamaState.ModelReady -> {
                         isModelReady = true
                         showLoading(false)
-                        if (generationJob?.isActive != true &&
+                        if (generationJob == null &&
                             contextRefreshJob?.isActive != true &&
                             !isImagePrefillingActive() &&
                             !isInlineModelLoad &&
@@ -1762,7 +1840,7 @@ class MainActivity : AppCompatActivity() {
                                 }
                                 if (!hasTurns &&
                                     contextRefreshJob?.isActive != true &&
-                                    generationJob?.isActive != true &&
+                                    generationJob == null &&
                                     applied != null &&
                                     applied != expected
                                 ) {
@@ -2056,17 +2134,40 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /** Replaces the AI message's text (used by status and continuation paths). */
-    private fun setAiText(id: Long, text: String, isGenerating: Boolean) {
+    private fun setAiText(id: Long, text: String, isGenerating: Boolean = true) {
         val index = messages.indexOfFirst { it.id == id }
-        if (index < 0) return
-        val current = messages[index] as? ChatMessage.AiMessage ?: return
+        val current = messages.getOrNull(index) as? ChatMessage.AiMessage ?: return
         messages[index] = current.copy(text = text, isGenerating = isGenerating)
+        chatAdapter.updateStreamingText(id, text)
         if (isGenerating) {
-            chatAdapter.updateStreamingText(id, text)
+            followStreamingIfAtBottom()
         } else {
+            chatAdapter.clearActiveAiMessage()
             submitCompletedStreamList(autoFollowStreaming)
         }
+    }
+
+    private fun finishActiveReply(
+        id: Long,
+        text: String,
+        status: String?,
+        metrics: InferenceMetrics? = null,
+        excludeUserFromHistory: Boolean = false,
+        submit: Boolean = true,
+    ) {
+        if (activeReplyMessageId != id) return
+        if (excludeUserFromHistory) {
+            val index = messages.indexOfFirst { it.id == activeReplyUserMessageId }
+            val user = messages.getOrNull(index) as? ChatMessage.UserMessage
+            if (user != null) messages[index] = user.copy(excludeFromHistory = true)
+        }
+        activeReplyMessageId = null
+        activeReplyUserMessageId = null
+        chatAdapter.clearActiveAiMessage()
+        val index = messages.indexOfFirst { it.id == id }
+        val current = messages.getOrNull(index) as? ChatMessage.AiMessage ?: return
+        messages[index] = current.copy(text = text, isGenerating = false, metrics = metrics, status = status)
+        if (submit && !isDestroyed && !isFinishing) submitCompletedStreamList(autoFollowStreaming)
     }
 
     /** Appends to the assistant text and pushes it to the bound holder. */
@@ -2077,7 +2178,10 @@ class MainActivity : AppCompatActivity() {
         val text = if (current.text.isBlank()) extra else current.text.trimEnd() + "\n\n" + extra
         messages[index] = current.copy(text = text, isGenerating = isGenerating)
         chatAdapter.updateStreamingText(id, text)
-        if (!isGenerating) submitCompletedStreamList(autoFollowStreaming)
+        if (!isGenerating) {
+            chatAdapter.clearActiveAiMessage()
+            submitCompletedStreamList(autoFollowStreaming)
+        }
     }
 
     /** Shows (or clears, with null) the display-only status line of a bubble. */
@@ -2667,7 +2771,11 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun loadModelThenSend(modelId: String? = null) {
+    internal fun loadModelThenSend(
+        modelId: String? = null,
+        loadWeights: suspend (String, String?) -> Unit = { path, mmproj -> engine.loadModel(path, mmproj) },
+        preparePrompt: suspend () -> Unit = ::applyChatSystemPrompt,
+    ): Job? {
         val pendingText = pendingPrompt
         val pendingDoc = pendingDocument
         val imageModel = modelId?.let { ModelInfo.findModelFor(it, LlamaEngine.getActiveBackend()) }
@@ -2678,7 +2786,7 @@ class MainActivity : AppCompatActivity() {
             pendingPrompt = null
             pendingDocument = null
             imageToolCoordinator.beginImageGeneration(pendingText, request, imageModel)
-            return
+            return null
         }
         val pendingImage = if (chatMediaCoordinatorDelegate.isInitialized()) {
             chatMediaCoordinator.pendingImageSubmission
@@ -2690,8 +2798,8 @@ class MainActivity : AppCompatActivity() {
         } else {
             null
         }
-        if (pendingText == null && pendingImage == null && pendingVideo == null) return
-        if (isInlineModelLoad) return
+        if (pendingText == null && pendingImage == null && pendingVideo == null) return null
+        if (isInlineModelLoad) return null
         val hadPendingRestore = pendingRestore
         pendingRestore = false
         cancelBottomSettleAnchor()
@@ -2804,9 +2912,9 @@ class MainActivity : AppCompatActivity() {
                     isModelReady = false
                 }
                 val mmprojArg = mmprojFile?.takeIf { it.exists() }?.absolutePath
-                engine.loadModel(ggufFile.absolutePath, mmprojArg)
+                loadWeights(ggufFile.absolutePath, mmprojArg)
                 coroutineContext.ensureActive()
-                applyChatSystemPrompt()
+                preparePrompt()
 
                 // The lazy (re)load starts from an empty context. Replay the
                 // saved turns so follow-up messages keep the conversation
@@ -2904,6 +3012,7 @@ class MainActivity : AppCompatActivity() {
         }
         inlineSendJob = job
         job.start()
+        return job
     }
 
     private suspend fun restoreHistoryForCurrentConversation() {
@@ -3033,293 +3142,152 @@ class MainActivity : AppCompatActivity() {
         }
 
         val aiMsgId = messageIdCounter++
-        val aiMessage = ChatMessage.AiMessage(id = aiMsgId, text = "", isGenerating = true)
-        messages.add(aiMessage)
+        messages.add(ChatMessage.AiMessage(id = aiMsgId, text = "", isGenerating = true))
+        activeReplyMessageId = aiMsgId
+        activeReplyUserMessageId = userMsgId
         chatAdapter.setActiveAiMessage(aiMsgId)
-        chatAdapter.submitList(messages.toList()) {
-            scrollToBottom()
-        }
-        persistCurrentConversation()
+        chatAdapter.submitList(messages.toList()) { scrollToBottom() }
+        lastStreamPersistAt = 0L
 
         val isFirstUserTurn = messages.count { it is ChatMessage.UserMessage } <= 1
         val pendingRefresh = contextRefreshJob
-        generationJob = lifecycleScope.launch(Dispatchers.Default) {
+        val job = lifecycleScope.launch(start = CoroutineStart.LAZY) {
             val selfJob = coroutineContext[Job]
+            val response = StringBuilder()
+            var metrics: InferenceMetrics? = null
+            var status: String? = null
+            var excludeUserFromHistory = false
+            var imageCall: ImageTool.Call? = null
             try {
-            pendingRefresh?.join()
-            if (resetStatsForTextOnlyTurn && isFirstUserTurn && engine.isReady) {
-                val expected = expectedChatSystemPrompt()
-                if (engine.appliedSystemPrompt != expected) {
-                    try {
-                        val toolEnabled = LlamaEngine.isImageToolEnabled(applicationContext)
-                        if (agentToolsCoordinator.isAnyToolEnabled()) {
-                            agentToolsCoordinator.syncAndDiscoverEnabledMcpServers()
+                pendingRefresh?.join()
+                if (resetStatsForTextOnlyTurn && isFirstUserTurn && engine.isReady) {
+                    val expected = expectedChatSystemPrompt()
+                    if (engine.appliedSystemPrompt != expected) {
+                        try {
+                            val toolEnabled = LlamaEngine.isImageToolEnabled(applicationContext)
+                            if (agentToolsCoordinator.isAnyToolEnabled()) {
+                                agentToolsCoordinator.syncAndDiscoverEnabledMcpServers()
+                            }
+                            val toolSchemas = agentToolsCoordinator.composeToolSchemasJson(toolEnabled)
+                            engine.resetContextWithSystemPrompt(chatSystemPrompt(), toolEnabled, toolSchemas)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            Log.w(TAG, "Failed to refresh stale system prompt before send", e)
                         }
-                        val toolSchemas = agentToolsCoordinator.composeToolSchemasJson(toolEnabled)
-                        engine.resetContextWithSystemPrompt(chatSystemPrompt(), toolEnabled, toolSchemas)
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        Log.w(TAG, "Failed to refresh stale system prompt before send", e)
                     }
                 }
-            }
-            if (!engine.isReady || engine.state.value is LlamaState.Uninitialized) {
-                Log.w(TAG, "Aborting sendPrompt: engine is no longer ready (${engine.state.value.javaClass.simpleName})")
-                withContext(Dispatchers.Main) {
-                    chatAdapter.clearActiveAiMessage()
+                if (!engine.isReady) {
+                    Log.w(TAG, "Aborting sendPrompt: engine is no longer ready (${engine.state.value})")
                     removeMessage(aiMsgId)
                     ensureLiveEngineInstance()
                     isModelReady = false
                     lastSystemPromptHadImageTool = null
-                    if (generationJob === selfJob) generationJob = null
-                    enableInput(true)
+                    return@launch
                 }
-                return@launch
-            }
-            val inferenceStartNs = System.nanoTime()
-            if (resetStatsForTextOnlyTurn) engine.resetPerformanceStats()
-            var fullResponse = StringBuilder()
-            val firstTokenSeen = AtomicBoolean(false)
-            var toolInvoked = false
-            var streamError: Throwable? = null
-            // Stream live prefill progress into the active bubble while the prompt
-            // is being evaluated, without triggering full RecyclerView rebinds.
-            val prefillStatusJob = launch(Dispatchers.Main) {
-                engine.prefillProgress.collect { progress ->
-                    if (firstTokenSeen.get()) return@collect
-                    val label = progress?.formatLabel(
-                        formatWithRate = { evaluated, total, rate ->
-                            getString(R.string.prefill_progress_with_rate, evaluated, total, rate)
-                        },
-                        formatWithoutRate = { evaluated, total ->
-                            getString(R.string.prefill_progress_no_rate, evaluated, total)
-                        }
-                    )
-                    val index = messages.indexOfFirst { it.id == aiMsgId }
-                    if (index >= 0) {
-                        val current = messages[index] as? ChatMessage.AiMessage
-                        if (current != null && current.isGenerating && current.text.isEmpty()) {
-                            messages[index] = current.copy(status = label)
-                        }
-                    }
-                    chatAdapter.updatePrefillStatus(aiMsgId, label)
-                }
-            }
-            engine.sendUserPrompt(promptOverride ?: userMsg)
-                .onCompletion { cause ->
-                    prefillStatusJob.cancel()
-                    if (cause != null && cause !is CancellationException) {
-                        streamError = cause
-                    }
-                    withContext(NonCancellable) {
-                        val (prefillRate, decodeRate) = runCatchingNonCancellation {
-                            engine.readPerformanceRates()
-                        }.getOrDefault(null to null)
-                        val visionEncodingMs = if (imageProcessingMs != null) {
-                            runCatchingNonCancellation { engine.readVisionEncodingMs() }.getOrNull()
-                        } else null
-                        val totalMs = imageProcessingMs?.plus((System.nanoTime() - inferenceStartNs) / 1_000_000)
-                            ?: ((System.nanoTime() - inferenceStartNs) / 1_000_000)
-                        val metrics = if (cause == null) InferenceMetrics(
-                            imageProcessingMs = visionEncodingMs ?: imageProcessingMs,
-                            prefillTokensPerSecond = prefillRate,
-                            decodeTokensPerSecond = decodeRate,
-                            totalMs = totalMs
-                        ) else null
-                        val truncationInfo = if (cause == null) {
-                            try {
-                                engine.lastGenerationTruncationInfo()
-                            } catch (e: CancellationException) {
-                                throw e
-                            } catch (_: Throwable) {
-                                ContextTruncationInfo(TruncationReason.NONE)
-                            }
-                        } else {
-                            ContextTruncationInfo(TruncationReason.NONE)
-                        }
-                        val contextLimitToastMsg = if (truncationInfo.reason == TruncationReason.CONTEXT_LIMIT) {
-                            when {
-                                truncationInfo.contextLimit > 0 && truncationInfo.usedTokens > 0 ->
-                                    getString(
-                                        R.string.context_limit_reached_with_usage,
-                                        truncationInfo.usedTokens,
-                                        truncationInfo.contextLimit
-                                    )
-                                truncationInfo.contextLimit > 0 ->
-                                    getString(
-                                        R.string.context_limit_reached_with_limit,
-                                        truncationInfo.contextLimit
-                                    )
-                                else -> getString(R.string.context_limit_reached)
-                            }
-                        } else null
-                        val errorNotice = if (cause != null && cause !is CancellationException) {
-                            formatStreamErrorMessage(cause)
-                        } else null
-                        val finalStatus = errorNotice ?: contextLimitToastMsg
-                        val excludeUserFromHistory = cause != null &&
-                            cause !is CancellationException &&
-                            (fullResponse.isEmpty() || ServerFirstChatBridge.isContextOverflowError(cause))
-                        withContext(Dispatchers.Main) {
-                            if (excludeUserFromHistory && userMsgId != null) {
-                                val uIdx = messages.indexOfFirst { it.id == userMsgId }
-                                val uMsg = if (uIdx >= 0) messages[uIdx] as? ChatMessage.UserMessage else null
-                                if (uMsg != null && !uMsg.excludeFromHistory) {
-                                    messages[uIdx] = uMsg.copy(excludeFromHistory = true)
-                                }
-                            }
-                            if (cause != null && generationJob === selfJob) {
-                                generationJob = null
-                            }
-                            val index = messages.indexOfFirst { it.id == aiMsgId }
-                            if (index >= 0) {
-                                val shouldFollowBottom = autoFollowStreaming
-                                // Keep whatever the collector last rendered
-                                // (protocol already stripped); a cancelled or
-                                // failed stream must not paint the raw bytes.
-                                messages[index] = (messages[index] as ChatMessage.AiMessage).copy(
-                                    text = ImageTool.strip(fullResponse.toString()),
-                                    isGenerating = false,
-                                    metrics = metrics,
-                                    status = finalStatus
-                                )
-                                chatAdapter.setGeneratingDone(aiMsgId)
-                                chatAdapter.clearActiveAiMessage()
-                                enableInput(true)
-                                submitCompletedStreamList(shouldFollowBottom)
-                            } else {
-                                chatAdapter.setGeneratingDone(aiMsgId)
-                                if (generationJob?.isActive != true) {
-                                    chatAdapter.clearActiveAiMessage()
-                                }
-                                if (!isLoadingConversation && !isBusy()) {
-                                    enableInput(true)
-                                }
-                            }
-                            when (truncationInfo.reason) {
-                                TruncationReason.CONTEXT_LIMIT -> {
-                                    Toast.makeText(
-                                        this@MainActivity,
-                                        contextLimitToastMsg ?: getString(R.string.context_limit_reached),
-                                        Toast.LENGTH_LONG
-                                    ).show()
-                                }
-                                TruncationReason.OUTPUT_TOKEN_LIMIT -> {
-                                    Toast.makeText(
-                                        this@MainActivity,
-                                        R.string.output_limit_reached,
-                                        Toast.LENGTH_LONG
-                                    ).show()
-                                }
-                                TruncationReason.NONE -> Unit
-                            }
-                        }
-                        persistCurrentConversation()
-                        withContext(Dispatchers.Main) { refreshConversationList() }
+
+                val inferenceStartNs = System.nanoTime()
+                if (resetStatsForTextOnlyTurn) engine.resetPerformanceStats()
+                val prefillStatusJob = launch {
+                    engine.prefillProgress.collect { progress ->
+                        val label = progress?.formatLabel(
+                            formatWithRate = { evaluated, total, rate ->
+                                getString(R.string.prefill_progress_with_rate, evaluated, total, rate)
+                            },
+                            formatWithoutRate = { evaluated, total ->
+                                getString(R.string.prefill_progress_no_rate, evaluated, total)
+                            },
+                        )
+                        chatAdapter.updatePrefillStatus(aiMsgId, label)
                     }
                 }
-                .catch { error ->
-                    streamError = error
-                    withContext(Dispatchers.Main) {
-                        val text = formatStreamErrorMessage(error)
-                        Toast.makeText(this@MainActivity, text, Toast.LENGTH_LONG).show()
-                    }
-                }
-                .collect { token ->
-                    if (firstTokenSeen.compareAndSet(false, true)) {
+                try {
+                    engine.sendUserPrompt(promptOverride ?: userMsg).collect { token ->
                         prefillStatusJob.cancel()
+                        response.append(token)
+                        val visible = AgentToolsProtocol.stripToolCalls(response.toString())
+                        setAiText(aiMsgId, visible)
+                        persistDuringStreaming()
                     }
-                    fullResponse.append(token)
-                    // The raw stream may already contain a tool call: keep the
-                    // protocol out of the bubble from the first token on (a
-                    // partial call is stripped too), so it never flashes.
-                    val visible = ImageTool.strip(fullResponse.toString())
-                    withContext(Dispatchers.Main) {
-                        val index = messages.indexOfFirst { it.id == aiMsgId }
-                        if (index >= 0) {
-                            val existing = messages[index] as? ChatMessage.AiMessage
-                            messages[index] = (existing ?: ChatMessage.AiMessage(id = aiMsgId, text = "")).copy(
-                                text = visible,
-                                isGenerating = true
-                            )
-                        }
-                        chatAdapter.updateStreamingText(aiMsgId, visible)
-                        followStreamingIfAtBottom()
-                    }
-                    persistDuringStreaming()
+                } finally {
+                    prefillStatusJob.cancel()
                 }
 
-            if (streamError != null) {
-                return@launch
-            }
-
-            // The model asked for a picture. The text so far is what it said
-            // before the call; from here on the image path owns this bubble.
-            val call = takeIf { LlamaEngine.isImageToolEnabled(applicationContext) }
-                ?.let { ImageTool.parse("$fullResponse") }
-            // Whether or not a call was found, keep what the model produced:
-            // when the tool does not fire, this is the only record of how the
-            // model phrased it (the chat bubble only shows the cleaned text).
-            DebugLogBridge.dump(
-                "image-tool",
-                "call=${call?.prompt ?: "none"}\n--- model output ---\n" + fullResponse
-            )
-            if (call != null) {
-                toolInvoked = true
-                val visible = ImageTool.strip(fullResponse.toString())
-                withContext(Dispatchers.Main) {
-                    setAiText(aiMsgId, visible, isGenerating = true)
-                    // The model usually emits nothing before the call. An empty
-                    // assistant bubble above the picture reads as a second
-                    // "Qwen3-VL" header with nothing under it, so drop the
-                    // placeholder until the continuation fills it.
-                    if (visible.isBlank()) {
-                        imageToolCoordinator.markAssistantWaitingForImage(aiMsgId, true)
-                    }
-                    persistCurrentConversation()
-                }
-                // Dedicated scope: generationJob is cancelled above, and a
-                // coroutine started from it (or from a NonCancellable block
-                // whose parent is still that job) silently never resumes after
-                // a suspension point -- this is the "generating image" that
-                // never finishes. The image job owns its own parent.
-                // Wait for the image flow here so the outer coroutine keeps
-                // its lifecycle (it is cancelled when the screen goes away,
-                // which also cancels the image job through cancelActiveGeneration).
-                imageToolCoordinator.launchToolFlow(aiMsgId, call).join()
-            } else if (agentToolsCoordinator.isAnyToolEnabled()) {
-                val initialAgentCalls = AgentToolsProtocol.parseAgentToolCalls(fullResponse.toString())
-                if (initialAgentCalls.isNotEmpty()) {
-                    toolInvoked = true
-                    runAgentToolsFollowUpLoop(
-                        aiMsgId = aiMsgId,
-                        rawUserMessage = userMsg,
-                        initialModelOutput = fullResponse.toString(),
+                val (prefillRate, decodeRate) = engine.readPerformanceRates()
+                val visionEncodingMs = if (imageProcessingMs != null) engine.readVisionEncodingMs() else null
+                val inferenceMs = (System.nanoTime() - inferenceStartNs) / 1_000_000
+                metrics = InferenceMetrics(
+                    imageProcessingMs = visionEncodingMs ?: imageProcessingMs,
+                    prefillTokensPerSecond = prefillRate,
+                    decodeTokensPerSecond = decodeRate,
+                    totalMs = inferenceMs + (imageProcessingMs ?: 0),
+                )
+                val truncation = engine.lastGenerationTruncationInfo()
+                status = when {
+                    truncation.reason != TruncationReason.CONTEXT_LIMIT -> null
+                    truncation.contextLimit > 0 && truncation.usedTokens > 0 -> getString(
+                        R.string.context_limit_reached_with_usage, truncation.usedTokens, truncation.contextLimit,
                     )
+                    truncation.contextLimit > 0 -> getString(
+                        R.string.context_limit_reached_with_limit, truncation.contextLimit,
+                    )
+                    else -> getString(R.string.context_limit_reached)
                 }
-            }
-            if (!toolInvoked) {
-                // Any stray protocol text must never reach the screen.
-                val raw = fullResponse.toString()
-                val clean = ImageTool.strip(raw)
-                if (clean != raw) {
-                    withContext(Dispatchers.Main) { setAiText(aiMsgId, clean, isGenerating = false) }
+                val notice = if (truncation.reason == TruncationReason.OUTPUT_TOKEN_LIMIT) {
+                    getString(R.string.output_limit_reached)
+                } else status
+                notice?.let { Toast.makeText(this@MainActivity, it, Toast.LENGTH_LONG).show() }
+
+                if (LlamaEngine.isImageToolEnabled(applicationContext)) {
+                    imageCall = ImageTool.parse(response.toString())
                 }
-            }
+                DebugLogBridge.dump(
+                    "image-tool",
+                    "call=${imageCall?.prompt ?: "none"}\n--- model output ---\n$response",
+                )
+                if (imageCall == null && agentToolsCoordinator.isAnyToolEnabled() &&
+                    AgentToolsProtocol.parseAgentToolCalls(response.toString()).isNotEmpty()
+                ) {
+                    runAgentToolsFollowUpLoop(aiMsgId, userMsg, response.toString())
+                }
+            } catch (e: CancellationException) {
+                status = getString(R.string.reply_stopped)
+                val visible = (messages.firstOrNull { it.id == aiMsgId } as? ChatMessage.AiMessage)?.text.orEmpty()
+                excludeUserFromHistory = AssistantReply.parse(visible).answer.isBlank()
+                throw e
+            } catch (e: Exception) {
+                status = formatStreamErrorMessage(e)
+                excludeUserFromHistory = response.isEmpty() || ServerFirstChatBridge.isContextOverflowError(e)
+                if (generationJob === selfJob) {
+                    Toast.makeText(this@MainActivity, status, Toast.LENGTH_LONG).show()
+                }
             } finally {
-                withContext(NonCancellable + Dispatchers.Main) {
-                    if (generationJob === selfJob) {
-                        generationJob = null
-                        if (!isBusy() && !isLoadingConversation) {
-                            enableInput(true)
-                        } else {
-                            refreshSendButtonState()
-                        }
+                // A switched or deleted conversation can reuse message IDs.
+                // Only the owning request may finish the bubble or persist a snapshot.
+                if (generationJob === selfJob && imageCall == null) {
+                    generationJob = null
+                    val visible = (messages.firstOrNull { it.id == aiMsgId } as? ChatMessage.AiMessage)?.text.orEmpty()
+                    finishActiveReply(
+                        aiMsgId, visible, status, metrics, excludeUserFromHistory,
+                    )
+                    persistCurrentConversation()
+                    if (!isDestroyed && !isFinishing) {
+                        refreshConversationList()
+                        if (!isBusy()) enableInput(true) else refreshSendButtonState()
                     }
                 }
+            }
+
+            imageCall?.let { call ->
+                if (generationJob !== selfJob) return@launch
+                activeReplyMessageId = null
+                activeReplyUserMessageId = null
+                generationJob = null
+                imageToolCoordinator.launchToolFlow(aiMsgId, call)
             }
         }
+        generationJob = job
+        job.start()
     }
 
     /**
@@ -3348,90 +3316,62 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        var latestVisibleText = AgentToolsProtocol.stripToolCalls(initialModelOutput)
-        try {
-            val outcome = agentToolsCoordinator.runToolLoop(
-                rawUserMessage = rawUserMessage,
-                initialModelOutput = initialModelOutput,
-                onStatusUpdate = { statusLabel ->
-                    withContext(Dispatchers.Main) {
-                        updateAiStatus(aiMsgId, statusLabel)
-                    }
-                },
-                onTraceUpdated = { summary, details ->
-                    withContext(Dispatchers.Main) {
-                        updateAiToolActivity(aiMsgId, summary, details)
-                    }
-                },
-                runFollowUpModelTurn = { followUpPrompt ->
-                    withContext(Dispatchers.Main) {
-                        updateAiStatus(aiMsgId, null)
-                    }
-                    if (!engine.isReady) {
-                        null
-                    } else {
-                        val roundRaw = StringBuilder()
-                        var followUpError: Throwable? = null
-                        engine.sendUserPrompt(followUpPrompt)
-                            .catch { err ->
-                                if (err is CancellationException) throw err
-                                followUpError = err
-                                withContext(Dispatchers.Main) {
-                                    Toast.makeText(
-                                        this@MainActivity,
-                                        formatStreamErrorMessage(err),
-                                        Toast.LENGTH_LONG,
-                                    ).show()
-                                }
+        val outcome = agentToolsCoordinator.runToolLoop(
+            rawUserMessage = rawUserMessage,
+            initialModelOutput = initialModelOutput,
+            onStatusUpdate = { statusLabel ->
+                withContext(Dispatchers.Main) {
+                    updateAiStatus(aiMsgId, statusLabel)
+                }
+            },
+            onTraceUpdated = { summary, details ->
+                withContext(Dispatchers.Main) {
+                    updateAiToolActivity(aiMsgId, summary, details)
+                }
+            },
+            runFollowUpModelTurn = { followUpPrompt ->
+                withContext(Dispatchers.Main) {
+                    updateAiStatus(aiMsgId, null)
+                }
+                if (!engine.isReady) {
+                    null
+                } else {
+                    val roundRaw = StringBuilder()
+                    var followUpError: Throwable? = null
+                    engine.sendUserPrompt(followUpPrompt)
+                        .catch { err ->
+                            if (err is CancellationException) throw err
+                            followUpError = err
+                            withContext(Dispatchers.Main) {
+                                Toast.makeText(
+                                    this@MainActivity,
+                                    formatStreamErrorMessage(err),
+                                    Toast.LENGTH_LONG,
+                                ).show()
                             }
-                            .collect { token ->
-                                roundRaw.append(token)
-                                val visible = AgentToolsProtocol.stripToolCalls(roundRaw.toString())
-                                latestVisibleText = visible
-                                withContext(Dispatchers.Main) {
-                                    val idx = messages.indexOfFirst { it.id == aiMsgId }
-                                    if (idx >= 0) {
-                                        val cur = messages[idx] as? ChatMessage.AiMessage
-                                        if (cur != null) {
-                                            messages[idx] = cur.copy(text = visible, isGenerating = true)
-                                        }
+                        }
+                        .collect { token ->
+                            roundRaw.append(token)
+                            val visible = AgentToolsProtocol.stripToolCalls(roundRaw.toString())
+                            withContext(Dispatchers.Main) {
+                                val idx = messages.indexOfFirst { it.id == aiMsgId }
+                                if (idx >= 0) {
+                                    val cur = messages[idx] as? ChatMessage.AiMessage
+                                    if (cur != null) {
+                                        messages[idx] = cur.copy(text = visible, isGenerating = true)
                                     }
-                                    chatAdapter.updateStreamingText(aiMsgId, visible)
-                                    followStreamingIfAtBottom()
                                 }
-                                persistDuringStreaming()
+                                chatAdapter.updateStreamingText(aiMsgId, visible)
+                                followStreamingIfAtBottom()
                             }
-                        if (followUpError != null) null else roundRaw.toString()
-                    }
-                },
-            )
-            if (outcome is AgentToolsEngine.LoopOutcome.Completed) {
-                latestVisibleText = AgentToolsProtocol.stripToolCalls(outcome.finalRawOutput)
-            }
-        } finally {
-            withContext(NonCancellable + Dispatchers.Main) {
-                if (isDestroyed) return@withContext
-                val shouldFollowBottom = autoFollowStreaming
-                val idx = messages.indexOfFirst { it.id == aiMsgId }
-                if (idx >= 0) {
-                    val cur = messages[idx] as? ChatMessage.AiMessage
-                    if (cur != null) {
-                        messages[idx] = cur.copy(
-                            text = latestVisibleText,
-                            isGenerating = false,
-                            status = null,
-                        )
-                    }
+                            persistDuringStreaming()
+                        }
+                    if (followUpError != null) null else roundRaw.toString()
                 }
-                chatAdapter.setGeneratingDone(aiMsgId)
-                chatAdapter.clearActiveAiMessage()
-                if (generationJob?.isActive != true && !isLoadingConversation && !isBusy()) {
-                    enableInput(true)
-                }
-                submitCompletedStreamList(shouldFollowBottom)
-                persistCurrentConversation()
-                refreshConversationList()
-            }
+            },
+        )
+        if (outcome is AgentToolsEngine.LoopOutcome.Completed) {
+            setAiText(aiMsgId, AgentToolsProtocol.stripToolCalls(outcome.finalRawOutput))
         }
     }
 
@@ -3683,7 +3623,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onStop() {
         // The chat stream is tied to this screen: leaving it stops the answer.
-        generationJob?.cancel()
+        requestGenerationStop()
         // An image draw is not. It runs for a minute on the native thread and
         // cannot be interrupted; cancelling the job here would report a
         // failure while the GPU is still working. It keeps running and the
@@ -3694,6 +3634,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         detachInlineSend()
+        if (imageToolCoordinatorDelegate.isInitialized()) imageToolCoordinator.detachHost()
         cancelBottomSettleAnchor()
         cancelActiveImagePrefill()
         clearStagedImage()

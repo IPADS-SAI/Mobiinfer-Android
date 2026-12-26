@@ -153,6 +153,12 @@
 <string name="rename_conversation_hint">Chat-Name</string>
 <string name="delete_conversation_title">Chat löschen</string>
 <string name="delete_conversation_confirm">Diesen Chat und seine Nachrichten löschen?</string>
+<string name="batch_delete_conversations">Mehrere löschen</string>
+<string name="select_all_conversations">Alle auswählen</string>
+<string name="deselect_all_conversations">Auswahl aufheben</string>
+<string name="delete_conversations_count">Löschen (%1$d)</string>
+<string name="delete_conversations_confirm">%1$d ausgewählte Chats und ihre Nachrichten löschen?</string>
+<string name="reply_stopped">Antwort gestoppt</string>
 <string name="default_conversation_title">Neuer Chat</string>
 <string name="image_slice_settings">Bild-Slices</string>
 <string name="image_slice_dialog_title">Bild-Slices</string>
@@ -354,7 +360,7 @@
 <string name="context_size_ultra_long_hint">Extrem langer Kontext: bedarfsgesteuertes Paging + Q8_0-KV erzwungen (~4 MiB Start, bis zu ~%1$.2f GiB KV bei voller Auslastung); sehr lange Prompts brauchen länger zum Prefill.</string>
 <string name="context_size_streaming_experimental_hint">Hinweis: 256K–1M extrem langer Kontext ist experimentell und kann instabil sein; Streaming-KV-Auslagerung wird automatisch aktiviert (16 GB+ RAM empfohlen).</string>
 <string name="context_size_low_vmem_hint">Dieser Chipsatz nutzt ein 32-Bit-NPU-Mapping-Fenster (zusammenhängendes F16-KV); der Kontext wird sicher bei %1$s begrenzt, um OOM zu vermeiden.</string>
-<string name="prefill_progress_with_rate">Prompt wird gelesen… %1$d / %2$d (%3$d tok/s)</string>
+<string name="prefill_progress_with_rate">Prompt wird gelesen… %1$d / %2$d (%3$.1f tok/s)</string>
 <string name="prefill_progress_no_rate">Prompt wird gelesen… %1$d / %2$d</string>
 <string name="context_limit_reached">Kontextlimit erreicht; die Antwort wurde gekürzt. Erhöhe die Kontextlänge im Modell-Manager.</string>
 <string name="context_limit_reached_with_usage">Kontextlimit erreicht (%1$d / %2$d Token); die Antwort wurde gekürzt. Erhöhe die Kontextlänge im Modell-Manager.</string>

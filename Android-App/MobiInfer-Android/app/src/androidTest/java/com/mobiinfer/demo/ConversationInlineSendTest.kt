@@ -41,13 +41,12 @@ class ConversationInlineSendTest {
             scenario.onActivity {
                 field("contextRefreshJob").set(it, gate)
                 field("pendingPrompt").set(it, "Pending send from A")
-                it.call("loadModelThenSend", null)
+                it.loadModelThenSend()
             }
             scenario.await("loading placeholder in A") {
                 it.messages().any { m -> m is ChatMessage.AiMessage && m.isLoadingPlaceholder && m.id == 3L }
             }
-            val meta = ConversationStore.list(app).single { it.id == a }
-            scenario.onActivity { it.call("confirmDeleteConversation", meta) }
+            scenario.onActivity { it.call("confirmDeleteConversations", setOf(a)) }
             scenario.await("confirm delete") { activity ->
                 WindowInspector.getGlobalWindowViews()
                     .mapNotNull { it.findViewById<Button>(android.R.id.button1) }

@@ -43,8 +43,7 @@ internal data class ImageRequest(
 internal class ImageStackLifecycleCoordinator(
     private val activity: AppCompatActivity,
     private val isImageJobActive: () -> Boolean,
-    private val currentGenerationToken: () -> Long,
-    private val createLoadProgressUi: (statusMessageId: Long) -> ImageProgressUi,
+    private val createLoadProgressUi: (statusMessageId: Long, isCurrent: () -> Boolean) -> ImageProgressUi,
     private val updateAiStatus: (messageId: Long, status: String?) -> Unit,
     private val showInsufficientStorageDialog: (modelName: String, decision: StoragePreflight.SpaceDecision) -> Unit,
     private val isDownloadNotificationBusy: () -> Boolean,
@@ -179,8 +178,11 @@ internal class ImageStackLifecycleCoordinator(
         width: Int,
         height: Int,
         statusMessageId: Long,
+        loadToken: Long,
+        isCurrent: () -> Boolean,
         block: suspend (ImageEngine) -> T,
     ): PreparedExecutionResult<T> {
+        if (!isCurrent()) return PreparedExecutionResult.PreparationFailed
         lastImagePreparationError = null
         val ctx = activity.applicationContext
 
@@ -189,7 +191,7 @@ internal class ImageStackLifecycleCoordinator(
                 statusMessageId,
                 activity.getString(R.string.tool_download_image_model, imageModel.displayName),
             )
-            if (!downloadImageModelInline(imageModel, statusMessageId)) {
+            if (!downloadImageModelInline(imageModel, statusMessageId, isCurrent) || !isCurrent()) {
                 lastImagePreparationError = activity.getString(R.string.image_model_download_failed)
                 return PreparedExecutionResult.PreparationFailed
             }
@@ -206,6 +208,7 @@ internal class ImageStackLifecycleCoordinator(
             lastImagePreparationError = engine.lastError ?: activity.getString(R.string.image_load_failed)
             return PreparedExecutionResult.PreparationFailed
         }
+        if (!isCurrent()) return PreparedExecutionResult.PreparationFailed
         if (ImageLocalApiController.isBusy || engine.isGenerating || engine.state.value is ImageState.LoadingModel) {
             CriticalLog.log("image", "prepareImageEngine aborted: Image Local API is actively using ImageEngine")
             lastImagePreparationError = activity.getString(R.string.image_api_busy_interactive_conflict)
@@ -237,6 +240,7 @@ internal class ImageStackLifecycleCoordinator(
         }
 
         val session = ImageModelSession.forModel(ctx, imageModel)
+        if (!isCurrent()) return PreparedExecutionResult.PreparationFailed
         return try {
             val value = DualStackArbitrator.withImageLease(
                 evaluateAdmission = {
@@ -259,7 +263,7 @@ internal class ImageStackLifecycleCoordinator(
                     }
                 },
                 unloadLlm = ::unloadChatModelForImage,
-                onLlmUnloaded = onChatModelUnloadedForImage,
+                onLlmUnloaded = { if (isCurrent()) onChatModelUnloadedForImage() },
                 onBusy = { reason ->
                     val resId = if (reason == DualStackBusyException.Reason.IMAGE_GENERATION_ACTIVE) {
                         R.string.image_api_busy_interactive_conflict
@@ -273,10 +277,12 @@ internal class ImageStackLifecycleCoordinator(
                     throw PreparationAbortedException(activity.getString(R.string.image_chat_release_failed))
                 },
             ) {
-                val prepared = loadImageModelUnderLease(engine, imageModel, session, statusMessageId)
+                if (!isCurrent()) throw CancellationException("Image request detached")
+                val prepared = loadImageModelUnderLease(engine, imageModel, session, statusMessageId, loadToken, isCurrent)
                     ?: throw PreparationAbortedException(
                         lastImagePreparationError ?: activity.getString(R.string.image_load_failed),
                     )
+                if (!isCurrent()) throw CancellationException("Image request detached")
                 block(prepared)
             }
             PreparedExecutionResult.Executed(value)
@@ -291,6 +297,8 @@ internal class ImageStackLifecycleCoordinator(
         imageModel: ModelInfo,
         session: ImageModelSession,
         statusMessageId: Long,
+        loadToken: Long,
+        isCurrent: () -> Boolean,
     ): ImageEngine? {
         val ctx = activity.applicationContext
         val inError = engine.state.value is ImageState.Error
@@ -310,8 +318,8 @@ internal class ImageStackLifecycleCoordinator(
             "loading ${imageModel.id}: native heap ${nativeHeapMb()} MB, " +
                 "free ${MemoryBudget.availableBytes(ctx) / (1024 * 1024)} MB",
         )
-        val loadToken = currentGenerationToken()
-        val loadUi = createLoadProgressUi(statusMessageId).also { it.onStart() }
+        if (!isCurrent()) return null
+        val loadUi = createLoadProgressUi(statusMessageId, isCurrent).also { it.onStart() }
         engine.setProgressListener(loadToken, loadUi)
 
         val loadStart = SystemClock.elapsedRealtime()
@@ -340,7 +348,11 @@ internal class ImageStackLifecycleCoordinator(
         return if (ok) engine else null
     }
 
-    private suspend fun downloadImageModelInline(imageModel: ModelInfo, statusMessageId: Long): Boolean {
+    private suspend fun downloadImageModelInline(
+        imageModel: ModelInfo,
+        statusMessageId: Long,
+        isCurrent: () -> Boolean,
+    ): Boolean {
         if (ModelDownloadController.isRunning) {
             updateAiStatus(statusMessageId, activity.getString(R.string.toast_downloading))
             return false
@@ -354,6 +366,7 @@ internal class ImageStackLifecycleCoordinator(
         val spaceDecision = withContext(Dispatchers.IO) {
             StoragePreflight.checkModelDownloadSpace(appCtx, imageModel)
         }
+        if (!isCurrent()) return false
         if (!spaceDecision.hasEnoughSpace) {
             updateAiStatus(statusMessageId, activity.getString(R.string.storage_preflight_title))
             withContext(Dispatchers.Main) {
@@ -370,14 +383,14 @@ internal class ImageStackLifecycleCoordinator(
                 decision.await() && !activity.isFinishing && !activity.isDestroyed
             }
         }
-        if (!ready) return false
+        if (!ready || !isCurrent()) return false
         ModelDownloadService.start(appCtx, imageModel.id)
         val outcome = try {
             var terminal = DownloadOutcome.Progress
             ModelDownloadController.status
                 .filter { status -> statusModelId(status) == imageModel.id }
                 .takeWhile { status ->
-                    if (status is ModelDownloadController.Status.Running) {
+                    if (isCurrent() && status is ModelDownloadController.Status.Running) {
                         val pct = (status.fraction * 100f).toInt().coerceIn(0, 100)
                         updateAiStatus(
                             statusMessageId,
