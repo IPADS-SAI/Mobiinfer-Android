@@ -624,7 +624,7 @@ static void test_vulkan_reg_checked_sync() {
     ggml_backend_free(vk);
 }
 
-static void test_parallel_event_sync_checked_failure() {
+static void test_parallel_event_sync_checked_failure(bool non_input_b) {
     auto cpu = ggml_backend_cpu_init();
     assert(cpu != nullptr);
 
@@ -632,7 +632,9 @@ static void test_parallel_event_sync_checked_failure() {
         int recorded = 0;
         int checked_waits = 0;
         int void_waits = 0;
+        int device_waits = 0;
         bool fail_event_wait = false;
+        bool fail_non_input_wait = false;
     };
     static mock_event_state ev_state;
     ev_state = {};
@@ -667,20 +669,25 @@ static void test_parallel_event_sync_checked_failure() {
     cpu->iface.event_record = [](ggml_backend_t, ggml_backend_event_t) {
         ++ev_state.recorded;
     };
-    cpu->iface.event_wait = [](ggml_backend_t, ggml_backend_event_t) {};
+    cpu->iface.event_wait = [](ggml_backend_t, ggml_backend_event_t) {
+        ++ev_state.device_waits;
+    };
     cpu->iface.cpy_tensor_async = nullptr;
 
     reg.iface.get_proc_address = [](ggml_backend_reg_t, const char * name) -> void * {
         if (std::strcmp(name, "ggml_backend_synchronize_checked") == 0) {
-            const ggml_backend_synchronize_checked_t fn = [](ggml_backend_t) {
-                return !ev_state.fail_event_wait;
-            };
+            const ggml_backend_synchronize_checked_t fn = [](ggml_backend_t) { return true; };
             return reinterpret_cast<void *>(fn);
         }
         if (std::strcmp(name, "ggml_backend_event_synchronize_checked") == 0) {
             const ggml_backend_event_synchronize_checked_t fn = [](ggml_backend_event_t ev) {
                 assert(ev != nullptr && ev->context == &ev_state);
                 ++ev_state.checked_waits;
+                // Only the non-input path calls event_wait before the host copy.
+                if (ev_state.fail_non_input_wait && ev_state.device_waits != 0) {
+                    assert(ev_state.checked_waits == 2);
+                    return false;
+                }
                 return !ev_state.fail_event_wait;
             };
             return reinterpret_cast<void *>(fn);
@@ -691,9 +698,8 @@ static void test_parallel_event_sync_checked_failure() {
     cpu->device = &dev;
 
     // Two backends with distinct buffer types: peer (CPU) produces inputs for
-    // cpu (mock accel). Marking g.a as GGML_TENSOR_FLAG_INPUT and leaving g.b
-    // non-input (with cpy_tensor_async == nullptr) forces BOTH event-sync sites
-    // in ggml_backend_sched_compute_splits to run under parallel=true.
+    // cpu (mock accel). Run the original two-input case and a mixed case
+    // where b must use the synchronous copy fallback (no cpy_tensor_async).
     auto peer = ggml_backend_cpu_init();
     assert(peer != nullptr);
     ggml_backend_t backends[2] = { cpu, peer };
@@ -704,7 +710,9 @@ static void test_parallel_event_sync_checked_failure() {
 
     tiny_graph g;
     g.build(4, 64);
-    ggml_set_input(g.a);
+    if (non_input_b) {
+        g.b->flags &= ~GGML_TENSOR_FLAG_INPUT;
+    }
     ggml_backend_sched_set_tensor_backend(sched, g.a, peer);
     ggml_backend_sched_set_tensor_backend(sched, g.b, peer);
     ggml_backend_sched_set_tensor_backend(sched, g.out, cpu);
@@ -715,43 +723,49 @@ static void test_parallel_event_sync_checked_failure() {
     ggml_backend_tensor_set(g.a, va.data(), 0, n * sizeof(float));
     ggml_backend_tensor_set(g.b, vb.data(), 0, n * sizeof(float));
 
-    // 1. Healthy execution hits BOTH event-sync sites via checked_event_sync, never void event_synchronize.
-    ev_state.fail_event_wait = false;
+    // 1. Both copies must use checked_event_sync, never void event_synchronize.
     assert(ggml_backend_sched_graph_compute(sched, g.gf) == GGML_STATUS_SUCCESS);
-    assert(ev_state.checked_waits >= 2);
+    assert(ev_state.checked_waits == 2);
+    assert(ev_state.device_waits == (non_input_b ? 1 : 0));
+    assert(ev_state.recorded == 1);
     assert(ev_state.void_waits == 0);
     ggml_backend_tensor_get(g.out, vo.data(), 0, n * sizeof(float));
     for (size_t i = 0; i < n; ++i) {
         assert(std::fabs(vo[i] - 6.0f) < 1e-5f);
     }
 
-    // 2. Failing checked_event_sync at Site 1 (GGML_TENSOR_FLAG_INPUT) fails the
-    //    graph immediately with GGML_STATUS_FAILED and skips downstream copy/compute.
+    // 2. Fail on a in the original case. In the mixed case let a succeed,
+    //    then fail only b's checked event wait, keeping backend sync healthy.
     std::vector<float> va_poison(n, 99.0f), vb_poison(n, 99.0f);
     ggml_backend_tensor_set(g.a, va_poison.data(), 0, n * sizeof(float));
     ggml_backend_tensor_set(g.b, vb_poison.data(), 0, n * sizeof(float));
-    ev_state.checked_waits = 0;
-    ev_state.void_waits = 0;
-    ev_state.fail_event_wait = true;
+    ev_state = {};
+    ev_state.fail_event_wait = !non_input_b;
+    ev_state.fail_non_input_wait = non_input_b;
     assert(ggml_backend_sched_graph_compute_async(sched, g.gf) == GGML_STATUS_FAILED);
-    assert(ev_state.checked_waits == 1);
+    assert(ev_state.recorded == 0);
+    assert(ev_state.checked_waits == (non_input_b ? 2 : 1));
+    assert(ev_state.device_waits == (non_input_b ? 1 : 0));
     assert(ev_state.void_waits == 0);
     ggml_backend_tensor_get(g.out, vo.data(), 0, n * sizeof(float));
     for (size_t i = 0; i < n; ++i) {
         assert(std::fabs(vo[i] - 6.0f) < 1e-5f);
     }
 
-    // 3. Clearing the error and restoring inputs recovers cleanly on the same scheduler.
+    // 3. Use fresh values for both inputs so stale copies or a cached output fail the retry.
+    std::fill(va.begin(), va.end(), 3.0f);
+    std::fill(vb.begin(), vb.end(), 5.0f);
     ggml_backend_tensor_set(g.a, va.data(), 0, n * sizeof(float));
     ggml_backend_tensor_set(g.b, vb.data(), 0, n * sizeof(float));
-    ev_state.fail_event_wait = false;
-    ev_state.checked_waits = 0;
+    ev_state = {};
     assert(ggml_backend_sched_graph_compute(sched, g.gf) == GGML_STATUS_SUCCESS);
-    assert(ev_state.checked_waits >= 2);
+    assert(ev_state.checked_waits == 2);
+    assert(ev_state.device_waits == (non_input_b ? 1 : 0));
+    assert(ev_state.recorded == 1);
     assert(ev_state.void_waits == 0);
     ggml_backend_tensor_get(g.out, vo.data(), 0, n * sizeof(float));
     for (size_t i = 0; i < n; ++i) {
-        assert(std::fabs(vo[i] - 6.0f) < 1e-5f);
+        assert(std::fabs(vo[i] - 16.0f) < 1e-5f);
     }
 
     ggml_backend_sched_free(sched);
@@ -768,7 +782,8 @@ int main() {
     test_sync_failure();
     test_graph_compute_sync_failure();
     test_vulkan_reg_checked_sync();
-    test_parallel_event_sync_checked_failure();
+    test_parallel_event_sync_checked_failure(/*non_input_b=*/false);
+    test_parallel_event_sync_checked_failure(/*non_input_b=*/true);
     ggml_backend_t cpu = ggml_backend_cpu_init();
     assert(cpu != nullptr);
 
