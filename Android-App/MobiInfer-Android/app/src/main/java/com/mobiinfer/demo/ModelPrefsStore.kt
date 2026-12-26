@@ -1030,6 +1030,18 @@ object ModelPrefsStore {
     internal fun getImageGenSeed(preferences: SharedPreferences): Long =
         preferences.getLong(KEY_IMAGE_SEED, RANDOM_IMAGE_SEED)
 
+    /**
+     * Validates a whole-field image seed input string against the full unsigned
+     * 32-bit seed range (`0..4294967295`), allowing an empty string for random
+     * mode. Used by the Settings `InputFilter` and unit tests.
+     */
+    internal fun isValidImageSeedInput(value: String): Boolean {
+        if (value.isEmpty()) return true
+        if (value.length > 10 || !value.all { it in '0'..'9' }) return false
+        val parsed = value.toLongOrNull() ?: return false
+        return parsed in 0L..IMAGE_SEED_MAX
+    }
+
     /** Clamps to sdcpp's 32-bit seed range; negative keeps it random. */
     fun setImageGenSeed(context: Context, seed: Long) =
         setImageGenSeed(prefs(context), seed)

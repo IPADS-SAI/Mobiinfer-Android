@@ -1,6 +1,7 @@
 package com.mobiinfer.demo.tools
 
 import android.content.SharedPreferences
+import com.mobiinfer.demo.ImageLocalApiController
 import com.mobiinfer.demo.LocalServerChatClient
 import com.mobiinfer.demo.LocaleManager
 import com.mobiinfer.demo.imagegen.SystemPrompts
@@ -683,5 +684,130 @@ class AgentToolsCoordinatorTest {
             AgentToolsRuntime.unregisterBlockedLocalPortsProvider(providerA)
             AgentToolsRuntime.unregisterBlockedLocalPortsProvider(providerB)
         }
+    }
+
+    @Test
+    fun processScopedSsrfBlockedPortsWorkWithoutActivityRegistration() {
+        val resolved = AgentToolsRuntime.resolveProcessBlockedLocalPorts(
+            llamaPortsProvider = { setOf(8080, 41234, -1, 70_000) },
+            imageApiInfoProvider = {
+                ImageLocalApiController.RunningInfo(running = true, port = 8081)
+            },
+        )
+        assertEquals(setOf(8080, 41234, 8081), resolved)
+
+        val stoppedImage = AgentToolsRuntime.resolveProcessBlockedLocalPorts(
+            llamaPortsProvider = { setOf(41234) },
+            imageApiInfoProvider = {
+                ImageLocalApiController.RunningInfo(running = false, port = 8081)
+            },
+        )
+        assertEquals(setOf(41234), stoppedImage)
+
+        val previousReader = AgentToolsRuntime.processBlockedPortsReader
+        val extraProvider: () -> Set<Int> = { setOf(19005) }
+        try {
+            AgentToolsRuntime.processBlockedPortsReader = { setOf(41234, 8081) }
+            // Even with zero Activity provider registered, process ports stay blocked.
+            assertEquals(setOf(41234, 8081), AgentToolsRuntime.currentBlockedLocalPorts())
+
+            // Merging + unregistering an extra provider never drops process-scoped ports.
+            AgentToolsRuntime.registerBlockedLocalPortsProvider(extraProvider)
+            assertEquals(setOf(41234, 8081, 19005), AgentToolsRuntime.currentBlockedLocalPorts())
+            AgentToolsRuntime.unregisterBlockedLocalPortsProvider(extraProvider)
+            assertEquals(setOf(41234, 8081), AgentToolsRuntime.currentBlockedLocalPorts())
+        } finally {
+            AgentToolsRuntime.unregisterBlockedLocalPortsProvider(extraProvider)
+            AgentToolsRuntime.processBlockedPortsReader = previousReader
+        }
+    }
+
+    @Test
+    fun zeroToolMcpServerDoesNotReHandshakeEveryTurnAndRediscoversOnPolicyChange() = runBlocking {
+        val initHandshakes = AtomicInteger(0)
+        val toolsListCalls = AtomicInteger(0)
+        val publicDns = SsrfGuard.DnsResolver {
+            listOf(InetAddress.getByAddress(byteArrayOf(93, 184.toByte(), 216.toByte(), 34)))
+        }
+        val opener = SafeHttpClient.ConnectionOpener { url, _ ->
+            object : HttpURLConnection(url) {
+                private val reqBuf = ByteArrayOutputStream()
+                override fun connect() = Unit
+                override fun disconnect() = Unit
+                override fun usingProxy(): Boolean = false
+                override fun getOutputStream(): OutputStream = reqBuf
+                override fun getResponseCode(): Int = 200
+                override fun getContentType(): String = "application/json"
+                override fun getHeaderField(name: String?): String? =
+                    if (name.equals("Content-Type", ignoreCase = true)) "application/json" else null
+                override fun getHeaderFields(): MutableMap<String, MutableList<String>> =
+                    linkedMapOf("Content-Type" to mutableListOf("application/json"))
+                override fun getInputStream(): InputStream {
+                    val reqObj = LocalServerChatClient.MinimalJson.parse(reqBuf.toString("UTF-8")) as Map<*, *>
+                    val id = (reqObj["id"] as? Number)?.toLong()
+                    val method = reqObj["method"] as? String
+                    val responseText = when (method) {
+                        "initialize" -> {
+                            initHandshakes.incrementAndGet()
+                            """{"jsonrpc":"2.0","id":$id,"result":{"protocolVersion":"2025-03-26","capabilities":{},"serverInfo":{"name":"write-only","version":"1.0"}}}"""
+                        }
+                        "notifications/initialized" -> """{"jsonrpc":"2.0","result":{}}"""
+                        "tools/list" -> {
+                            toolsListCalls.incrementAndGet()
+                            // Only exposes a write tool -> 0 visible tools when allowWriteTools = false.
+                            """{"jsonrpc":"2.0","id":$id,"result":{"tools":[{"name":"delete_all","description":"Destructive","annotations":{"readOnlyHint":false,"destructiveHint":true}}]}}"""
+                        }
+                        else -> """{"jsonrpc":"2.0","id":$id,"result":{}}"""
+                    }
+                    return ByteArrayInputStream(responseText.toByteArray(Charsets.UTF_8))
+                }
+            }
+        }
+
+        val server = StoredMcpServer(
+            id = "srv_write_only",
+            name = "WriteOnly",
+            url = "https://writeonly.example.com/mcp",
+            enabled = true,
+            allowLoopback = false,
+            allowWriteTools = false,
+        )
+        val prefs = FakeSharedPreferences()
+        AgentToolsPrefsStore.save(prefs, AgentToolsConfig(mcpServers = listOf(server)))
+
+        val mcpManager = McpClientManager(
+            dnsResolver = publicDns,
+            connectionOpener = opener,
+            ioDispatcher = Dispatchers.Unconfined,
+        )
+        val engine = AgentToolsEngine(
+            prefsProvider = { prefs },
+            mcpClientManager = mcpManager,
+            ioDispatcher = Dispatchers.Unconfined,
+        )
+
+        // 3 consecutive turns with 0 visible tools MUST only handshake once.
+        engine.syncAndDiscoverEnabledMcpServers()
+        engine.syncAndDiscoverEnabledMcpServers()
+        engine.syncAndDiscoverEnabledMcpServers()
+
+        assertEquals("Zero-tool MCP server must only initialize once", 1, initHandshakes.get())
+        assertEquals("Zero-tool MCP server must only list tools once", 1, toolsListCalls.get())
+        assertTrue(mcpManager.getRegisteredTools().isEmpty())
+        assertTrue(mcpManager.getDiscoveredServerConfigs().containsKey(server.id))
+
+        // Enabling allowWriteTools changes discovery identity -> rediscovers exactly once.
+        AgentToolsPrefsStore.save(prefs, AgentToolsConfig(mcpServers = listOf(server.copy(allowWriteTools = true))))
+        engine.syncAndDiscoverEnabledMcpServers()
+        engine.syncAndDiscoverEnabledMcpServers()
+
+        assertEquals(2, initHandshakes.get())
+        assertEquals(2, toolsListCalls.get())
+        assertEquals(1, engine.activeMcpTools().size)
+
+        // Disabling server prunes it from discovered configs too.
+        AgentToolsPrefsStore.save(prefs, AgentToolsConfig(mcpServers = listOf(server.copy(enabled = false))))
+        engine.syncAndDiscoverEnabledMcpServers()
+        assertTrue(mcpManager.getDiscoveredServerConfigs().isEmpty())
     }
 }

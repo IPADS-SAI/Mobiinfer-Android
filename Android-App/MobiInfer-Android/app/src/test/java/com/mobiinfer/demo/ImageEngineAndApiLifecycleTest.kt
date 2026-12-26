@@ -1,5 +1,6 @@
 package com.mobiinfer.demo
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import org.junit.After
@@ -10,6 +11,7 @@ import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 import java.io.File
 import java.lang.reflect.Modifier
@@ -400,5 +402,122 @@ class ImageEngineAndApiLifecycleTest {
             ConversationStore.invalidateIndexCacheForTest()
             tmp.deleteRecursively()
         }
+    }
+
+    @Test
+    fun cancelledGenerateRestoresReadyStateAndAllowsSubsequentGenerate() = runBlocking {
+        val callCount = AtomicInteger(0)
+        val tmpOut = Files.createTempFile("img-cancel-test", ".png").toFile()
+        try {
+            val session = ImageModelSession(
+                modelId = "sd-moss-image-q4",
+                diffusionModelPath = tmpOut.absolutePath,
+            )
+            val engine = ImageEngine.createForTest(
+                initiallyLoaded = true,
+                session = session,
+                onNativeGenerate = { _, _, _, _, _, _, seed, _ ->
+                    if (callCount.incrementAndGet() == 1) {
+                        throw CancellationException("simulated draw cancel")
+                    }
+                    if (seed >= 0) seed else 123456789L
+                },
+            )
+
+            try {
+                engine.generate(prompt = "a red fox", outputPath = tmpOut.absolutePath)
+                fail("Expected CancellationException to propagate from ImageEngine.generate")
+            } catch (_: CancellationException) {
+                // expected
+            }
+
+            assertFalse("isGenerating must reset after cancellation", engine.isGenerating)
+            assertSame(
+                "Cancelled generate must restore Ready state instead of wedging in Generating",
+                ImageState.Ready,
+                engine.state.value,
+            )
+
+            val secondSeed = engine.generate(
+                prompt = "a blue fox",
+                seed = 987654321L,
+                outputPath = tmpOut.absolutePath,
+            )
+            assertEquals(987654321L, secondSeed)
+            assertSame(ImageState.Ready, engine.state.value)
+            assertEquals(2, callCount.get())
+        } finally {
+            tmpOut.delete()
+        }
+    }
+
+    @Test
+    fun cancelledLoadModelRestoresUninitializedStateAndAllowsRetry() = runBlocking {
+        val initCalls = AtomicInteger(0)
+        val fakeModel = Files.createTempFile("img-dit-test", ".gguf").toFile()
+        try {
+            val session = ImageModelSession(
+                modelId = "sd-moss-image-q4",
+                diffusionModelPath = fakeModel.absolutePath,
+            )
+            val engine = ImageEngine.createForTest(
+                initiallyLoaded = false,
+                onNativeInit = {
+                    if (initCalls.incrementAndGet() == 1) {
+                        throw CancellationException("simulated load cancel")
+                    }
+                    true
+                },
+            )
+
+            try {
+                engine.loadModel(session)
+                fail("Expected CancellationException to propagate from ImageEngine.loadModel")
+            } catch (_: CancellationException) {
+                // expected
+            }
+
+            assertFalse(engine.isLoaded)
+            assertSame(
+                "Cancelled loadModel must restore Uninitialized state instead of wedging in LoadingModel",
+                ImageState.Uninitialized,
+                engine.state.value,
+            )
+
+            assertTrue("Subsequent loadModel retry must succeed", engine.loadModel(session))
+            assertTrue(engine.isLoaded)
+            assertSame(ImageState.Ready, engine.state.value)
+            assertEquals(2, initCalls.get())
+        } finally {
+            fakeModel.delete()
+        }
+    }
+
+    @Test
+    fun cancelledDestroyIfLoadedStillClearsLoadedState() = runBlocking {
+        val session = ImageModelSession(
+            modelId = "sd-moss-image-q4",
+            diffusionModelPath = "/nonexistent/fake.gguf",
+        )
+        val engine = ImageEngine.createForTest(
+            initiallyLoaded = true,
+            session = session,
+            onNativeFree = { throw CancellationException("simulated free cancel") },
+        )
+
+        try {
+            engine.destroyIfLoaded()
+            fail("Expected CancellationException to propagate from destroyIfLoaded")
+        } catch (_: CancellationException) {
+            // expected
+        }
+
+        assertFalse("isLoaded must still be cleared in finally", engine.isLoaded)
+        assertNull("loadedSession must still be cleared in finally", engine.loadedSession)
+        assertSame(
+            "State must reset to Uninitialized even if nativeFree was cancelled",
+            ImageState.Uninitialized,
+            engine.state.value,
+        )
     }
 }

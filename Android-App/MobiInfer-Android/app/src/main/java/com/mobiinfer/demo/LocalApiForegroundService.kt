@@ -152,15 +152,7 @@ class LocalApiForegroundService : Service() {
         releaseAllResources()
         stopForegroundCompat()
         stopSelf(startId)
-        LlamaEngine.getInstanceOrNull()?.let { engine ->
-            CoroutineScope(Dispatchers.IO).launch(NonCancellable) {
-                try {
-                    engine.stopLocalApi()
-                } catch (e: Exception) {
-                    Log.w(TAG, "Failed to stop Local API on FGS timeout: ${e.message}")
-                }
-            }
-        }
+        LlamaEngine.getInstanceOrNull()?.stopLocalApiAsync()
     }
 
     override fun onDestroy() {
@@ -184,6 +176,8 @@ class LocalApiForegroundService : Service() {
         scope.launch(NonCancellable) {
             try {
                 LlamaEngine.getInstanceOrNull()?.stopLocalApi()
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Log.w(TAG, "Failed to stop Local API from notification: ${e.message}")
             } finally {
@@ -262,6 +256,8 @@ class LocalApiForegroundService : Service() {
                             NotificationManager::class.java,
                         )
                         nm?.notify(NOTIFICATION_ID, buildNotification(latestCfg, snapshot))
+                    } catch (e: CancellationException) {
+                        throw e
                     } catch (e: Exception) {
                         Log.w(TAG, "Failed to update Local API notification telemetry: ${e.message}")
                     }

@@ -592,6 +592,37 @@ class ModelPrefsStoreTest {
         ModelPrefsStore.setImageGenSeed(prefs, 0x1_0000_0042L)
         assertEquals(0x42L, ModelPrefsStore.getImageGenSeed(prefs))
 
+        // GH #543: full unsigned 32-bit image seed range (0..4294967295) survives entry and reuse.
+        assertEquals(0xffffffffL, ModelPrefsStore.IMAGE_SEED_MAX)
+        assertTrue(ModelPrefsStore.isValidImageSeedInput(""))
+        assertTrue(ModelPrefsStore.isValidImageSeedInput("0"))
+        assertTrue(ModelPrefsStore.isValidImageSeedInput("123456789"))
+        assertTrue(ModelPrefsStore.isValidImageSeedInput("3987654321"))
+        assertTrue(ModelPrefsStore.isValidImageSeedInput("4294967295"))
+        assertFalse(ModelPrefsStore.isValidImageSeedInput("4294967296"))
+        assertFalse(ModelPrefsStore.isValidImageSeedInput("12345678901"))
+        assertFalse(ModelPrefsStore.isValidImageSeedInput("-1"))
+        assertFalse(ModelPrefsStore.isValidImageSeedInput("123a"))
+        assertFalse(ModelPrefsStore.isValidImageSeedInput(" 42"))
+
+        val nineDigitLastSeed = 3987654321L
+        ModelPrefsStore.setLastImageSeed(prefs, nineDigitLastSeed)
+        val restoredLast = ModelPrefsStore.getLastImageSeed(prefs)
+        assertEquals(nineDigitLastSeed, restoredLast)
+        ModelPrefsStore.setImageGenSeed(prefs, restoredLast)
+        assertEquals(nineDigitLastSeed, ModelPrefsStore.getImageGenSeed(prefs))
+
+        val maxUint32Seed = 4294967295L
+        ModelPrefsStore.setImageGenSeed(prefs, maxUint32Seed)
+        assertEquals(maxUint32Seed, ModelPrefsStore.getImageGenSeed(prefs))
+
+        val randomSamples = List(64) { LlamaEngine.randomImageSeed() }
+        assertTrue(randomSamples.all { it in 0L..ModelPrefsStore.IMAGE_SEED_MAX })
+        assertTrue(
+            "randomImageSeed() must span beyond legacy 4-digit 0..9999 range",
+            randomSamples.any { it > 9999L },
+        )
+
         val timing = LlamaEngine.Companion.ImageTiming(
             encodeMs = 120L,
             perStepMs = 450L,
@@ -707,6 +738,7 @@ class ModelPrefsStoreTest {
             "wasContextTruncatedNative" to emptyList(),
             "fullReset" to emptyList(),
             "nativeCancelGeneration" to emptyList(),
+            "nativeConversationNeedsReload" to emptyList(),
             "unload" to emptyList(),
             "shutdown" to emptyList(),
             "nativePressureStep" to listOf(Int::class.javaPrimitiveType, Int::class.javaPrimitiveType, Int::class.javaPrimitiveType, Int::class.javaPrimitiveType, Long::class.javaPrimitiveType),

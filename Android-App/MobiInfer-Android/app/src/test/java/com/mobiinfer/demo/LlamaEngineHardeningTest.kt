@@ -218,8 +218,125 @@ class LlamaEngineHardeningTest {
     }
 
     @Test
-    fun llamaEnginePreservesExact57NativeJniContract() {
+    fun dispatchNativeRuntimeToggle_serializesOnSingleThreadAndSkipsWhenNotReady() {
+        val executor = Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "llama-engine-test-dispatcher")
+        }
+        val dispatcher = executor.asCoroutineDispatcher()
+        val scope = CoroutineScope(dispatcher + SupervisorJob())
+        val releaseBlocker = CountDownLatch(1)
+        val blockerEntered = CountDownLatch(1)
+        val appliedLatch = CountDownLatch(1)
+        val appliedThreads = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val appliedCount = AtomicInteger(0)
+        var nativeReady = false
+        try {
+            // 1. Not ready (unloaded / timed out / destroyed) -> never dispatches or invokes native.
+            assertFalse(
+                LlamaEngine.dispatchNativeRuntimeToggle(
+                    scope = scope,
+                    isNativeReady = { nativeReady },
+                    applyNative = { appliedCount.incrementAndGet() },
+                )
+            )
+            assertEquals(0, appliedCount.get())
+
+            // 2. Ready -> serializes strictly after in-flight dispatcher work on the dispatcher thread.
+            nativeReady = true
+            scope.launch {
+                blockerEntered.countDown()
+                releaseBlocker.await(5, TimeUnit.SECONDS)
+            }
+            assertTrue(blockerEntered.await(2, TimeUnit.SECONDS))
+
+            assertTrue(
+                LlamaEngine.dispatchNativeRuntimeToggle(
+                    scope = scope,
+                    isNativeReady = { nativeReady },
+                    applyNative = {
+                        appliedThreads.add(Thread.currentThread().name)
+                        appliedCount.incrementAndGet()
+                        appliedLatch.countDown()
+                    },
+                )
+            )
+            // Must not run off-dispatcher before the blocker finishes.
+            assertEquals(0, appliedCount.get())
+
+            // 3. A second toggle queued while ready, but invalidated before running, is skipped safely.
+            val staleApplied = AtomicInteger(0)
+            var secondReady = true
+            val secondQueued = LlamaEngine.dispatchNativeRuntimeToggle(
+                scope = scope,
+                isNativeReady = { secondReady },
+                applyNative = { staleApplied.incrementAndGet() },
+            )
+            assertTrue(secondQueued)
+            secondReady = false
+
+            releaseBlocker.countDown()
+            assertTrue(appliedLatch.await(2, TimeUnit.SECONDS))
+            val drainLatch = CountDownLatch(1)
+            executor.execute { drainLatch.countDown() }
+            assertTrue(drainLatch.await(2, TimeUnit.SECONDS))
+
+            assertEquals(1, appliedCount.get())
+            assertEquals(1, appliedThreads.size)
+            assertTrue(
+                "Expected toggle to execute on dispatcher thread, got ${appliedThreads.single()}",
+                appliedThreads.single().startsWith("llama-engine-test-dispatcher"),
+            )
+            assertEquals("Stale queued toggle must re-check readiness before invoking native", 0, staleApplied.get())
+        } finally {
+            releaseBlocker.countDown()
+            scope.cancel()
+            dispatcher.close()
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun shouldCommitCancelledNativeTurn_requiresVisibleAssistantOutput() {
+        assertFalse(
+            "Aborted prefill must NOT commit an empty turn to ServerFirstChatBridge",
+            LlamaEngine.shouldCommitCancelledNativeTurn(assistantContent = ""),
+        )
+        assertTrue(
+            "Cancellation after a visible answer must commit the partial turn to bridge",
+            LlamaEngine.shouldCommitCancelledNativeTurn(assistantContent = "partial"),
+        )
+
+        val bridge = ServerFirstChatBridge()
+        val (_, prefillCancelledMsg) = bridge.buildTurnRequest(
+            modelId = "test-model",
+            userText = "aborted during prefill",
+            maxTokens = 64,
+            enableThinking = false,
+            temperature = 0.0f,
+            consumePendingImages = true,
+        )
+        if (LlamaEngine.shouldCommitCancelledNativeTurn(assistantContent = "")) {
+            bridge.commitTurn(prefillCancelledMsg, "")
+        }
+        assertFalse("Bridge must remain empty when prefill was aborted", bridge.hasCommittedTurns())
+
+        val (_, decodeCancelledMsg) = bridge.buildTurnRequest(
+            modelId = "test-model",
+            userText = "cancelled during decode",
+            maxTokens = 64,
+            enableThinking = false,
+            temperature = 0.0f,
+            consumePendingImages = true,
+        )
+        if (LlamaEngine.shouldCommitCancelledNativeTurn(assistantContent = "partial")) {
+            bridge.commitTurn(decodeCancelledMsg, "partial")
+        }
+        assertTrue("Bridge must retain turn once a partial answer was visible", bridge.hasCommittedTurns())
+    }
+
+    @Test
+    fun llamaEnginePreservesExact58NativeJniContract() {
         val nativeCount = LlamaEngine::class.java.declaredMethods.count { Modifier.isNative(it.modifiers) }
-        assertEquals("LlamaEngine JNI external fun count must stay exactly 57", 57, nativeCount)
+        assertEquals("LlamaEngine JNI external fun count must stay exactly 58", 58, nativeCount)
     }
 }

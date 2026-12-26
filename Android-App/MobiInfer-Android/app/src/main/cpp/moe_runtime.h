@@ -134,6 +134,9 @@ public:
     void addImage(const uint8_t * data, size_t size);
     void submit(const std::string & text, int n_predict);
     std::string next(bool & done, const PrefillProgressCallback & on_progress = {});
+    // Thread-safe asynchronous cancellation signal: sets cancel_requested and
+    // wakes the embedded server without mutating reader/messages/response.
+    void requestCancel();
     void cancel();
     void reset();
     // Replace the in-memory chat history (used when the user switches back to

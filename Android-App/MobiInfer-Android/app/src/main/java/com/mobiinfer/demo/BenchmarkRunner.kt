@@ -207,6 +207,8 @@ object BenchmarkRunner {
             withContext(NonCancellable) {
                 try {
                     engine.setEnableThinkingTransient(metadata.savedThinking)
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (_: Throwable) {
                     // Best-effort restore.
                 }
@@ -214,6 +216,8 @@ object BenchmarkRunner {
                     if (engine.isModelLoaded) {
                         engine.clearContext()
                     }
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (_: Throwable) {
                     // Best-effort cleanup of benchmark KV state.
                 }
@@ -259,6 +263,8 @@ object BenchmarkRunner {
     private inline fun <T> runSafe(block: () -> T): T? =
         try {
             block()
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Throwable) {
             null
         }

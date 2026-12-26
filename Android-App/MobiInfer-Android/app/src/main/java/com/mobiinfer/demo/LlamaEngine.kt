@@ -119,6 +119,25 @@ class LlamaEngine private constructor(
             maxBytes: Int = MAX_URI_READ_BYTES,
         ): ByteArray? = LlamaEngineRuntimeHelpers.readBoundedStreamBytes(input, maxBytes)
 
+        /** A cancelled native turn is safe to persist only after visible output exists. */
+        internal fun shouldCommitCancelledNativeTurn(assistantContent: String): Boolean =
+            assistantContent.isNotEmpty()
+
+        /** Dispatches a live native toggle and re-checks readiness on the engine thread. */
+        internal fun dispatchNativeRuntimeToggle(
+            scope: CoroutineScope,
+            isNativeReady: () -> Boolean,
+            applyNative: () -> Unit,
+        ): Boolean {
+            if (!isNativeReady()) return false
+            scope.launch {
+                if (isNativeReady()) {
+                    applyNative()
+                }
+            }
+            return true
+        }
+
         internal fun isMainThreadSafe(): Boolean = try {
             val mainLooper = android.os.Looper.getMainLooper()
             mainLooper != null && android.os.Looper.myLooper() === mainLooper
@@ -922,6 +941,7 @@ class LlamaEngine private constructor(
     private external fun wasContextTruncatedNative(): Boolean
     private external fun fullReset()
     private external fun nativeCancelGeneration()
+    private external fun nativeConversationNeedsReload(): Boolean
     private external fun unload()
     private external fun shutdown()
     private external fun nativePressureStep(
@@ -1929,8 +1949,7 @@ class LlamaEngine private constructor(
                 // video frames so sendUserPrompt()'s JNI path will not invoke
                 // MoeRuntime::restore() and wipe impl->files / impl->pending_media.
                 if ((loadedModelIsMoe || loadedDenseUsingEmbeddedServer) &&
-                    !nativeHistorySyncedWithBridge &&
-                    serverFirstBridge.hasCommittedTurns()
+                    !nativeHistorySyncedWithBridge
                 ) {
                     syncBridgeHistoryToNativeLocked()
                 }
@@ -2250,7 +2269,12 @@ class LlamaEngine private constructor(
     private fun syncBridgeHistoryToNativeLocked() {
         val textTurns = serverFirstBridge.snapshotTextTurnsForNativeSync()
         if (textTurns.isEmpty()) {
-            nativeHistorySyncedWithBridge = true
+            val rc = restoreHistory(emptyArray(), emptyArray(), IntArray(0), emptyArray())
+            if (rc != 0) {
+                Log.w(TAG, "Failed to clear native history while syncing empty bridge history (code=$rc)")
+            } else {
+                nativeHistorySyncedWithBridge = true
+            }
             return
         }
         val roles = Array(textTurns.size) { textTurns[it].first }
@@ -2471,6 +2495,8 @@ class LlamaEngine private constructor(
                 _state.value = LlamaState.ModelReady
             } catch (e: CancellationException) {
                 Log.i(TAG, "Loopback SSE generation cancelled.")
+                runCatchingNonCancellation { nativeCancelGeneration() }
+                runCatchingNonCancellation { generateNextToken() }
                 requestDiagnosticsStore.recordTurn(
                     requestSeq = reqSeq,
                     path = ExecutionPath.SERVER_FIRST,
@@ -2484,10 +2510,10 @@ class LlamaEngine private constructor(
                     lifecycle = lifecycleDelta,
                     serverDiag = completedRef.get()?.diagnostics,
                 )
-                serverFirstBridge.commitTurn(
-                    userMessage = userMessage,
-                    assistantContent = formatter.accumulatedContent(),
-                )
+                val partialReply = formatter.accumulatedContent()
+                if (shouldCommitCancelledNativeTurn(partialReply)) {
+                    serverFirstBridge.commitTurn(userMessage = userMessage, assistantContent = partialReply)
+                }
                 nativeHistorySyncedWithBridge = false
                 _state.value = LlamaState.ModelReady
                 throw e
@@ -2557,7 +2583,7 @@ class LlamaEngine private constructor(
             _readyForSystemPrompt = false
             _state.value = LlamaState.ProcessingUserPrompt
 
-            if (usesEmbeddedServer && !nativeHistorySyncedWithBridge && serverFirstBridge.hasCommittedTurns()) {
+            if (usesEmbeddedServer && !nativeHistorySyncedWithBridge) {
                 syncBridgeHistoryToNativeLocked()
                 for (imgBytes in pendingNativeImages) {
                     val imgRc = prefillImage(imgBytes, imgBytes.size)
@@ -2569,8 +2595,20 @@ class LlamaEngine private constructor(
             pendingNativeImages.clear()
             pendingNativeVideoPrefill = false
 
+            if (_cancelGeneration) {
+                throw CancellationException("Generation cancelled")
+            }
             enteredNativePrompt = true
             processUserPrompt(message, effectivePredictLength).let { result ->
+                if (result == 4 || nativeConversationNeedsReload()) {
+                    nativeHistorySyncedWithBridge = false
+                    throw IllegalStateException(
+                        "Native prompt cancellation rollback failed. Reload the model before continuing${nativeErrorSuffix()}"
+                    )
+                }
+                if (result == 3 || _cancelGeneration) {
+                    throw CancellationException("Generation cancelled")
+                }
                 if (result != 0) {
                     val detail = nativeErrorSuffix()
                     Log.e(TAG, "Failed to process user prompt: $result$detail")
@@ -2633,6 +2671,17 @@ class LlamaEngine private constructor(
         } catch (e: CancellationException) {
             Log.i(TAG, "Assistant generation's flow collection cancelled.")
             nativeCancelGeneration()
+            runCatchingNonCancellation { generateNextToken() }
+            val nativeReloadRequired = enteredNativePrompt &&
+                runCatchingNonCancellation { nativeConversationNeedsReload() }.getOrDefault(false)
+            if (nativeReloadRequired) {
+                nativeHistorySyncedWithBridge = false
+                val reloadError = IllegalStateException(
+                    "Native KV rollback failed during cancellation. Reload the model before continuing${nativeErrorSuffix()}"
+                )
+                _state.value = LlamaState.Error(reloadError)
+                throw reloadError
+            }
             requestDiagnosticsStore.recordTurn(
                 requestSeq = reqSeq,
                 path = jniExecPath,
@@ -2646,8 +2695,11 @@ class LlamaEngine private constructor(
                 lifecycle = lifecycleDelta,
                 serverDiag = if (enteredNativePrompt) readNativeDiagnosticsSafe() else null,
             )
-            serverFirstBridge.commitTurn(jniUserMessage, jniReplyBuf.toString())
-            nativeHistorySyncedWithBridge = true
+            val visibleReply = jniReplyBuf.toString()
+            if (shouldCommitCancelledNativeTurn(visibleReply)) {
+                serverFirstBridge.commitTurn(jniUserMessage, visibleReply)
+            }
+            nativeHistorySyncedWithBridge = !usesEmbeddedServer
             _state.value = LlamaState.ModelReady
             if (needsVisionReloadRestore && usesEmbeddedServer) {
                 visionLoadedOnServer = true
@@ -2674,6 +2726,7 @@ class LlamaEngine private constructor(
             )
             try {
                 nativeCancelGeneration()
+                runCatchingNonCancellation { generateNextToken() }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (_: Throwable) {
@@ -2691,6 +2744,13 @@ class LlamaEngine private constructor(
     fun cancelGeneration() {
         _cancelGeneration = true
         activeServerStreamJob.get()?.cancel()
+        if (nativeLoaded && !_nativeCallTimedOut && !destroyed.get()) {
+            try {
+                nativeCancelGeneration()
+            } catch (t: Throwable) {
+                Log.w(TAG, "Failed to signal native generation cancellation", t)
+            }
+        }
     }
 
     /** True while a model is resident in memory (loading/generating excluded). */
@@ -2820,6 +2880,24 @@ class LlamaEngine private constructor(
      */
     fun refreshLocalApiForegroundService(force: Boolean = true) =
         localApiCoordinator.refreshForegroundService(force = force)
+
+    /** True while the user-facing Local API or its foreground service is active. */
+    val isExternalLocalApiActive: Boolean
+        get() = localApiCoordinator.isUserExposed ||
+            localApiCoordinator.localApiRunningInfoFlow.value.isRunning ||
+            LocalApiForegroundService.isForegroundActive
+
+    /** Schedules Local API teardown without blocking an OS callback thread. */
+    fun stopLocalApiAsync() {
+        if (destroyed.get()) return
+        llamaScope.launch(NonCancellable) {
+            runCatchingNonCancellation {
+                stopLocalApi()
+            }.onFailure { e ->
+                Log.w(TAG, "Async stopLocalApi() failed: ${e.message}")
+            }
+        }
+    }
 
     /**
      * Non-blocking snapshot of active loopback/exposed local API TCP ports so

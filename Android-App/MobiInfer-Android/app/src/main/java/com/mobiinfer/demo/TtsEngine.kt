@@ -2,6 +2,7 @@ package com.mobiinfer.demo
 
 import android.content.Context
 import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -26,8 +27,14 @@ sealed class TtsState {
 }
 
 class TtsEngine private constructor(
-    private val context: Context
+    private val context: Context?,
+    private val autoInit: Boolean = true,
+    private val onNativeInitOmni: ((String, String) -> Boolean)? = null,
+    private val onNativeTtsGenerate: ((String, Float, Int, String, String) -> Boolean)? = null,
+    private val onNativeOmniFree: (() -> Unit)? = null,
 ) {
+    private constructor(context: Context) : this(context, autoInit = true)
+
     companion object {
         private val TAG = TtsEngine::class.java.simpleName
 
@@ -43,6 +50,24 @@ class TtsEngine private constructor(
             instance ?: synchronized(this) {
                 instance ?: TtsEngine(context.applicationContext).also { instance = it }
             }
+
+        internal fun createForTest(
+            initiallyLoaded: Boolean = false,
+            onNativeInitOmni: ((String, String) -> Boolean)? = null,
+            onNativeTtsGenerate: ((String, Float, Int, String, String) -> Boolean)? = null,
+            onNativeOmniFree: (() -> Unit)? = null,
+        ): TtsEngine = TtsEngine(
+            context = null,
+            autoInit = false,
+            onNativeInitOmni = onNativeInitOmni,
+            onNativeTtsGenerate = onNativeTtsGenerate,
+            onNativeOmniFree = onNativeOmniFree,
+        ).also { engine ->
+            if (initiallyLoaded) {
+                engine.isLoaded = true
+                engine._state.value = TtsState.Ready
+            }
+        }
     }
 
     private val ttsDispatcher = nativeDispatcher
@@ -67,56 +92,100 @@ class TtsEngine private constructor(
     ): Boolean
     private external fun nativeOmniFree()
 
+    private fun logInfoSafe(message: String) {
+        try {
+            Log.i(TAG, message)
+        } catch (_: RuntimeException) {
+        }
+    }
+
+    private fun logWarnSafe(message: String, t: Throwable) {
+        try {
+            Log.w(TAG, message, t)
+        } catch (_: RuntimeException) {
+        }
+    }
+
+    private fun logErrorSafe(message: String, t: Throwable) {
+        try {
+            Log.e(TAG, message, t)
+        } catch (_: RuntimeException) {
+        }
+    }
+
     init {
-        ttsScope.launch {
-            if (destroyed.get()) return@launch
-            try {
-                check(_state.value is TtsState.Uninitialized)
-                _state.value = TtsState.Initializing
-                Log.i(TAG, "Loading native library for TTS...")
-                CpuFeatures.preloadBestGgmlCpu()
-                System.loadLibrary("mobiinfer") // omni_jni is compiled into the same shared lib
-                Log.i(TAG, "TTS native library loaded")
-                // Don't auto-init; wait for loadModel to be called
-            } catch (e: Exception) {
-                Log.e(TAG, "Failed to load native library", e)
-                _state.value = TtsState.Error(e)
-                throw e
+        if (autoInit) {
+            ttsScope.launch {
+                if (destroyed.get()) return@launch
+                try {
+                    check(_state.value is TtsState.Uninitialized)
+                    _state.value = TtsState.Initializing
+                    logInfoSafe("Loading native library for TTS...")
+                    CpuFeatures.preloadBestGgmlCpu()
+                    System.loadLibrary("mobiinfer") // omni_jni is compiled into the same shared lib
+                    logInfoSafe("TTS native library loaded")
+                    // Don't auto-init; wait for loadModel to be called
+                } catch (e: CancellationException) {
+                    if (_state.value is TtsState.Initializing) {
+                        _state.value = TtsState.Uninitialized
+                    }
+                    throw e
+                } catch (e: Exception) {
+                    logErrorSafe("Failed to load native library", e)
+                    _state.value = TtsState.Error(e)
+                    throw e
+                }
             }
         }
     }
 
     suspend fun loadModel(): Boolean = withContext(ttsDispatcher) {
         if (destroyed.get()) return@withContext false
-        val model = LlamaEngine.getSelectedModel(context)
-        val baseLmPath = LlamaEngine.modelPath(context)
-        val acousticPath = LlamaEngine.acousticPath(context) ?: run {
+        val appCtx = requireNotNull(context) { "TtsEngine requires a Context for loadModel()" }
+        val model = LlamaEngine.getSelectedModel(appCtx)
+        val baseLmPath = LlamaEngine.modelPath(appCtx)
+        val acousticPath = LlamaEngine.acousticPath(appCtx) ?: run {
             val e = RuntimeException("Acoustic GGUF not configured for model ${model.id}")
             _state.value = TtsState.Error(e)
             return@withContext false
         }
+        loadModelPathsLocked(baseLmPath, acousticPath)
+    }
 
+    internal suspend fun loadModelPaths(baseLmPath: String, acousticPath: String): Boolean =
+        withContext(ttsDispatcher) {
+            loadModelPathsLocked(baseLmPath, acousticPath)
+        }
+
+    private fun loadModelPathsLocked(baseLmPath: String, acousticPath: String): Boolean {
+        if (destroyed.get()) return false
         check(File(baseLmPath).exists()) { "BaseLM GGUF not found: $baseLmPath" }
         check(File(acousticPath).exists()) { "Acoustic GGUF not found: $acousticPath" }
 
         try {
             _state.value = TtsState.LoadingModel
-            Log.i(TAG, "Initializing VoxCPM2 runtime: baseLm=$baseLmPath acoustic=$acousticPath")
-            val ok = nativeInitOmni(baseLmPath, acousticPath)
+            logInfoSafe("Initializing VoxCPM2 runtime: baseLm=$baseLmPath acoustic=$acousticPath")
+            val ok = onNativeInitOmni?.invoke(baseLmPath, acousticPath)
+                ?: nativeInitOmni(baseLmPath, acousticPath)
             if (!ok) {
                 val e = RuntimeException("VoxCPM2 runtime init failed")
                 _state.value = TtsState.Error(e)
-                return@withContext false
+                return false
             }
             isLoaded = true
             sampleRate = 48000 // VoxCPM2 native output
             _state.value = TtsState.Ready
-            Log.i(TAG, "VoxCPM2 runtime ready")
-            return@withContext true
+            logInfoSafe("VoxCPM2 runtime ready")
+            return true
+        } catch (e: CancellationException) {
+            if (_state.value is TtsState.LoadingModel) {
+                _state.value = if (isLoaded) TtsState.Ready else TtsState.Uninitialized
+            }
+            throw e
         } catch (e: Exception) {
-            Log.e(TAG, "Error loading VoxCPM2 model", e)
+            logErrorSafe("Error loading VoxCPM2 model", e)
             _state.value = TtsState.Error(e)
-            return@withContext false
+            return false
         }
     }
 
@@ -134,9 +203,15 @@ class TtsEngine private constructor(
 
         try {
             _state.value = TtsState.Generating
-            Log.i(TAG, "Generating speech: len=${text.length} cfg=$cfgValue steps=$timesteps refAudio=${referenceWavPath != null}")
+            logInfoSafe("Generating speech: len=${text.length} cfg=$cfgValue steps=$timesteps refAudio=${referenceWavPath != null}")
 
-            val ok = nativeTtsGenerate(
+            val ok = onNativeTtsGenerate?.invoke(
+                text,
+                cfgValue,
+                timesteps,
+                referenceWavPath ?: "",
+                outputPath
+            ) ?: nativeTtsGenerate(
                 text,
                 cfgValue,
                 timesteps,
@@ -150,11 +225,18 @@ class TtsEngine private constructor(
                 return@withContext false
             }
 
-            Log.i(TAG, "Speech generated: $outputPath (${File(outputPath).length() / 1024} KB)")
+            logInfoSafe("Speech generated: $outputPath (${File(outputPath).length() / 1024} KB)")
             _state.value = TtsState.Ready
             return@withContext true
+        } catch (e: CancellationException) {
+            // Restore Ready/Uninitialized so the engine is not permanently wedged
+            // in Generating and subsequent generate() calls can proceed.
+            if (_state.value is TtsState.Generating) {
+                _state.value = if (isLoaded) TtsState.Ready else TtsState.Uninitialized
+            }
+            throw e
         } catch (e: Exception) {
-            Log.e(TAG, "Error during TTS generation", e)
+            logErrorSafe("Error during TTS generation", e)
             _state.value = TtsState.Error(e)
             return@withContext false
         }
@@ -168,13 +250,15 @@ class TtsEngine private constructor(
             ttsScope.launch(NonCancellable) {
                 try {
                     if (isLoaded) {
-                        nativeOmniFree()
-                        isLoaded = false
-                        Log.i(TAG, "TTS engine destroyed")
+                        onNativeOmniFree?.invoke() ?: nativeOmniFree()
+                        logInfoSafe("TTS engine destroyed")
                     }
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Throwable) {
-                    Log.w(TAG, "TTS native teardown failed", e)
+                    logWarnSafe("TTS native teardown failed", e)
                 } finally {
+                    isLoaded = false
                     _state.value = TtsState.Uninitialized
                     ttsScope.cancel()
                 }

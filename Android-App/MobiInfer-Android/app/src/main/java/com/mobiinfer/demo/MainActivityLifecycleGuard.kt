@@ -12,8 +12,10 @@ object MainActivityLifecycleGuard {
     /**
      * Returns `true` ONLY when the destroying Activity is the final live
      * instance (`activeInstancesAfterDecrement == 0`), is genuinely finishing
-     * (user/system exit rather than a config-change recreation), and is NOT
-     * restarting for an in-app locale change.
+     * (user/system exit rather than a config-change recreation), is NOT
+     * restarting for an in-app locale change, and does NOT have an active
+     * external Local API (`:8080` / foreground service) that must keep serving
+     * after the UI closes.
      *
      * On Android 13+ (API 33+), `AppCompatDelegate.setApplicationLocales()` can
      * trigger an asynchronous Activity relaunch overlapping with
@@ -27,11 +29,13 @@ object MainActivityLifecycleGuard {
         isFinishing: Boolean,
         isChangingConfigurations: Boolean,
         isLocaleRestart: Boolean,
+        hasActiveExternalLocalApi: Boolean = false,
     ): Boolean =
         activeInstancesAfterDecrement <= 0 &&
             isFinishing &&
             !isChangingConfigurations &&
-            !isLocaleRestart
+            !isLocaleRestart &&
+            !hasActiveExternalLocalApi
 
     /**
      * Returns `true` only when BOTH the Activity's cached readiness flag AND
