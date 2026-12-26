@@ -4,6 +4,7 @@
 #include "llama-ext.h"
 #include "llama-cparams.h"
 #include "llama-context-config.h"
+#include "llama-model-config.h"
 #include "llama-decode-progress.h"
 #include "llama-graph.h"
 #include "llama-adapter.h"
@@ -98,24 +99,9 @@ struct llama_dspine_step_state {
     const llama_model *     core_tgt_model = nullptr;
     ggml_type               core_type      = GGML_TYPE_COUNT;
 
-    // Cached environment-variable knobs (parsed once per draft context, avoiding per-step getenv)
-    struct env_config {
-        bool      loaded           = false;
-        int32_t   tail_steps_ovr   = -1;      // LLAMA_DSPINE_TAIL_STEPS (< 0 = unset)
-        int32_t   topk_cand_ovr    = 0;       // LLAMA_DSPINE_TOPK_CAND (<= 0 = unset)
-        bool      no_bridge_ovr    = false;   // LLAMA_DSPINE_NO_BRIDGE
-        bool      no_selector_ovr  = false;   // LLAMA_DSPINE_NO_SELECTOR
-        bool      no_minitail_ovr  = false;   // LLAMA_DSPINE_NO_MINITAIL
-        int32_t   mt_threads_ovr   = 0;       // LLAMA_DSPINE_MT_THREADS (<= 0 = auto)
-        bool      mt_lm_cache      = true;    // LLAMA_DSPINE_MT_LM_CACHE (0 = disable host lm_head row cache)
-        int32_t   sel_topk_ovr     = 0;       // LLAMA_DSPINE_SEL_TOPK (<= 0 = unset)
-        int32_t   qsa_fa_ovr       = -1;      // LLAMA_DSPINE_QSA_FA (< 0 = unset)
-        bool      qsa_bucket       = true;    // LLAMA_DSPINE_QSA_BUCKET
-        bool      core_cache_off   = false;   // LLAMA_DSPINE_CORE_TYPE=off|0
-        ggml_type core_type_ovr    = GGML_TYPE_COUNT; // LLAMA_DSPINE_CORE_TYPE=f16|q8_0|q4_0
-        bool      emb_on_dev       = true;    // LLAMA_DSPINE_EMB_ON_DEV
-        bool      profile_sel      = false;   // LLAMA_DSPINE_PROFILE_SEL
-    } env_cfg;
+    // Cached environment-variable knobs (parsed once per draft context via llama_dspine_env_config)
+    using env_config = llama_dspine_env_config;
+    env_config env_cfg;
 
     bool flash_stream_warned = false;
 

@@ -2293,46 +2293,8 @@ bool dspine_run_minitail_walk(
 }
 
 void ensure_dspine_env_loaded(llama_dspine_step_state & st) {
-    if (st.env_cfg.loaded) {
-        return;
-    }
-    st.env_cfg.loaded = true;
-    auto parse_opt_int = [](const char * name, int32_t fallback) -> int32_t {
-        const char * s = std::getenv(name);
-        if (!s || !*s) {
-            return fallback;
-        }
-        char * end = nullptr;
-        const long v = std::strtol(s, &end, 10);
-        return (end != s && *end == '\0') ? (int32_t) v : fallback;
-    };
-    st.env_cfg.tail_steps_ovr  = parse_opt_int("LLAMA_DSPINE_TAIL_STEPS",  -1);
-    st.env_cfg.topk_cand_ovr   = parse_opt_int("LLAMA_DSPINE_TOPK_CAND",    0);
-    st.env_cfg.no_bridge_ovr   = parse_opt_int("LLAMA_DSPINE_NO_BRIDGE",    0) != 0;
-    st.env_cfg.no_selector_ovr = parse_opt_int("LLAMA_DSPINE_NO_SELECTOR",  0) != 0;
-    st.env_cfg.no_minitail_ovr = parse_opt_int("LLAMA_DSPINE_NO_MINITAIL",  0) != 0;
-    st.env_cfg.mt_threads_ovr  = parse_opt_int("LLAMA_DSPINE_MT_THREADS",   0);
-    st.env_cfg.mt_lm_cache     = parse_opt_int("LLAMA_DSPINE_MT_LM_CACHE",  1) != 0;
-    st.env_cfg.sel_topk_ovr    = parse_opt_int("LLAMA_DSPINE_SEL_TOPK",     0);
-    st.env_cfg.qsa_fa_ovr      = parse_opt_int("LLAMA_DSPINE_QSA_FA",      -1);
-    st.env_cfg.qsa_bucket      = parse_opt_int("LLAMA_DSPINE_QSA_BUCKET",   1) != 0;
-    st.env_cfg.profile_sel     = parse_opt_int("LLAMA_DSPINE_PROFILE_SEL",  0) != 0;
-
-    if (const char * env_e = std::getenv("LLAMA_DSPINE_EMB_ON_DEV")) {
-        if (std::strcmp(env_e, "0") == 0 || std::strcmp(env_e, "off") == 0) {
-            st.env_cfg.emb_on_dev = false;
-        }
-    }
-    if (const char * env_ct = std::getenv("LLAMA_DSPINE_CORE_TYPE")) {
-        if (std::strcmp(env_ct, "off") == 0 || std::strcmp(env_ct, "0") == 0) {
-            st.env_cfg.core_cache_off = true;
-        } else if (std::strcmp(env_ct, "f16") == 0 || std::strcmp(env_ct, "F16") == 0) {
-            st.env_cfg.core_type_ovr = GGML_TYPE_F16;
-        } else if (std::strcmp(env_ct, "q8_0") == 0 || std::strcmp(env_ct, "Q8_0") == 0) {
-            st.env_cfg.core_type_ovr = GGML_TYPE_Q8_0;
-        } else if (std::strcmp(env_ct, "q4_0") == 0 || std::strcmp(env_ct, "Q4_0") == 0) {
-            st.env_cfg.core_type_ovr = GGML_TYPE_Q4_0;
-        }
+    if (!st.env_cfg.loaded) {
+        st.env_cfg = llama_dspine_env_config::from_env();
     }
 }
 
@@ -6432,12 +6394,7 @@ int32_t llama_context::dspine_draft_batch(
 
     // Check LLAMA_DSPINE_BATCH_MULTI_SEQ toggle (default: enabled on non-HTP backends, disabled on HTP unless explicitly set=1).
     const bool is_htp = !model.layers.empty() && dspine_tensor_is_htp_dev(model.layers[0].wq);
-    bool batch_enabled = !is_htp;
-    if (const char * env_b = std::getenv("LLAMA_DSPINE_BATCH_MULTI_SEQ")) {
-        if (*env_b != '\0') {
-            batch_enabled = (std::strcmp(env_b, "0") != 0 && std::strcmp(env_b, "off") != 0 && std::strcmp(env_b, "false") != 0);
-        }
-    }
+    const bool batch_enabled = llama_dspine_env_config::batch_multi_seq_from_env(is_htp);
     if (!batch_enabled || cparams.ctx_other == nullptr) {
         return run_serial_fallback();
     }

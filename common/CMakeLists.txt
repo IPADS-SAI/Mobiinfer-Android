@@ -102,6 +102,16 @@ add_library(${TARGET}
     regex-partial.h
     sampling.cpp
     sampling.h
+    speculative-adaptive.h
+    speculative-adaptive-core.h
+    speculative-ddtree.h
+    speculative-dflash.cpp
+    speculative-dspine.cpp
+    speculative-dspine-conf.h
+    speculative-internal.h
+    speculative-io-adaptive.h
+    speculative-mtp.cpp
+    speculative-ngram.h
     speculative.cpp
     speculative.h
     unicode.cpp

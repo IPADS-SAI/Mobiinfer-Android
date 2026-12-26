@@ -90,6 +90,11 @@ struct llama_model_config {
         return device_supports_q4_hc_fused(dev_type, dev_name);
     }
 
+    // ── Single raw lookup point for MobiInfer model/graph/DSpine env vars ───
+    static const char * raw_env(const char * name) {
+        return (name && *name) ? std::getenv(name) : nullptr;
+    }
+
     // ── Single-variable zero-overhead helpers (no std::function, 1 getenv) ───
     static bool parse_dflash_sel_cpu(const char * v) {
         return llama_ctx_env::parse_bool(v, false);
@@ -111,15 +116,15 @@ struct llama_model_config {
     }
 
     static bool dflash_sel_cpu_from_env() {
-        return parse_dflash_sel_cpu(default_lookup("LLAMA_Q4_DFLASH_SEL_CPU"));
+        return parse_dflash_sel_cpu(raw_env("LLAMA_Q4_DFLASH_SEL_CPU"));
     }
 
     static bool qsa_block_topk_from_env() {
-        return parse_qsa_block_topk(default_lookup("LLAMA_QSA_BLOCK_TOPK"));
+        return parse_qsa_block_topk(raw_env("LLAMA_QSA_BLOCK_TOPK"));
     }
 
     static int q4_fused_rs_verify_from_env() {
-        return parse_q4_fused_rs_verify(default_lookup("LLAMA_Q4_FUSED_RS_VERIFY"));
+        return parse_q4_fused_rs_verify(raw_env("LLAMA_Q4_FUSED_RS_VERIFY"));
     }
 
     static bool mb_token_embd_debug_from_env() {
@@ -132,7 +137,7 @@ struct llama_model_config {
 
     // ── Loaders ──────────────────────────────────────────────────────────────
     static llama_model_config from_env() {
-        return from_lookup_impl(default_lookup);
+        return from_lookup_impl(raw_env);
     }
 
     static llama_model_config from_lookup(const lookup_fn & lookup) {
@@ -288,9 +293,106 @@ public:
         }
         return out;
     }
+};
+
+// Typed per-draft-context environment configuration for DSpine2 (`src/models/dspine.cpp`).
+// Routes all LLAMA_DSPINE_* lookups through `llama_model_config::raw_env` so `dspine.cpp`
+// contains zero bare `std::getenv()` calls while preserving 100% of existing env names,
+// defaults, and live-toggle semantics.
+struct llama_dspine_env_config {
+    using lookup_fn = llama_model_config::lookup_fn;
+
+    bool      loaded           = false;
+    int32_t   tail_steps_ovr   = -1;              // LLAMA_DSPINE_TAIL_STEPS (< 0 = unset)
+    int32_t   topk_cand_ovr    = 0;               // LLAMA_DSPINE_TOPK_CAND (<= 0 = unset)
+    bool      no_bridge_ovr    = false;           // LLAMA_DSPINE_NO_BRIDGE
+    bool      no_selector_ovr  = false;           // LLAMA_DSPINE_NO_SELECTOR
+    bool      no_minitail_ovr  = false;           // LLAMA_DSPINE_NO_MINITAIL
+    int32_t   mt_threads_ovr   = 0;               // LLAMA_DSPINE_MT_THREADS (<= 0 = auto)
+    bool      mt_lm_cache      = true;            // LLAMA_DSPINE_MT_LM_CACHE (0 = disable host lm_head row cache)
+    int32_t   sel_topk_ovr     = 0;               // LLAMA_DSPINE_SEL_TOPK (<= 0 = unset)
+    int32_t   qsa_fa_ovr       = -1;              // LLAMA_DSPINE_QSA_FA (< 0 = unset)
+    bool      qsa_bucket       = true;            // LLAMA_DSPINE_QSA_BUCKET
+    bool      core_cache_off   = false;           // LLAMA_DSPINE_CORE_TYPE=off|0
+    ggml_type core_type_ovr    = GGML_TYPE_COUNT; // LLAMA_DSPINE_CORE_TYPE=f16|q8_0|q4_0
+    bool      emb_on_dev       = true;            // LLAMA_DSPINE_EMB_ON_DEV
+    bool      profile_sel      = false;           // LLAMA_DSPINE_PROFILE_SEL
+
+    // Tri-state override for batched multi-seq execution (read live so tests can toggle
+    // serial vs batched execution on a single draft context):
+    //   unset / empty -> !is_htp
+    //   "0" | "off" | "false" -> false
+    //   any other non-empty string -> true
+    static bool parse_batch_multi_seq(const char * val, bool is_htp) {
+        bool batch_enabled = !is_htp;
+        if (val != nullptr && *val != '\0') {
+            batch_enabled = (std::strcmp(val, "0") != 0 &&
+                             std::strcmp(val, "off") != 0 &&
+                             std::strcmp(val, "false") != 0);
+        }
+        return batch_enabled;
+    }
+
+    static bool batch_multi_seq_from_env(bool is_htp) {
+        return parse_batch_multi_seq(llama_model_config::raw_env("LLAMA_DSPINE_BATCH_MULTI_SEQ"), is_htp);
+    }
+
+    static llama_dspine_env_config from_env() {
+        return from_lookup_impl(llama_model_config::raw_env);
+    }
+
+    static llama_dspine_env_config from_lookup(const lookup_fn & lookup) {
+        if (!lookup) {
+            return from_lookup_impl([](const char *) -> const char * { return nullptr; });
+        }
+        return from_lookup_impl(lookup);
+    }
 
 private:
-    static const char * default_lookup(const char * name) {
-        return (name && *name) ? std::getenv(name) : nullptr;
+    template <typename Lookup>
+    static llama_dspine_env_config from_lookup_impl(const Lookup & lookup) {
+        llama_dspine_env_config cfg;
+        cfg.loaded = true;
+
+        auto parse_opt_int = [&](const char * name, int32_t fallback) -> int32_t {
+            const char * s = lookup(name);
+            if (!s || !*s) {
+                return fallback;
+            }
+            char * end = nullptr;
+            const long v = std::strtol(s, &end, 10);
+            return (end != s && *end == '\0') ? static_cast<int32_t>(v) : fallback;
+        };
+
+        cfg.tail_steps_ovr  = parse_opt_int("LLAMA_DSPINE_TAIL_STEPS",  -1);
+        cfg.topk_cand_ovr   = parse_opt_int("LLAMA_DSPINE_TOPK_CAND",    0);
+        cfg.no_bridge_ovr   = parse_opt_int("LLAMA_DSPINE_NO_BRIDGE",    0) != 0;
+        cfg.no_selector_ovr = parse_opt_int("LLAMA_DSPINE_NO_SELECTOR",  0) != 0;
+        cfg.no_minitail_ovr = parse_opt_int("LLAMA_DSPINE_NO_MINITAIL",  0) != 0;
+        cfg.mt_threads_ovr  = parse_opt_int("LLAMA_DSPINE_MT_THREADS",   0);
+        cfg.mt_lm_cache     = parse_opt_int("LLAMA_DSPINE_MT_LM_CACHE",  1) != 0;
+        cfg.sel_topk_ovr    = parse_opt_int("LLAMA_DSPINE_SEL_TOPK",     0);
+        cfg.qsa_fa_ovr      = parse_opt_int("LLAMA_DSPINE_QSA_FA",      -1);
+        cfg.qsa_bucket      = parse_opt_int("LLAMA_DSPINE_QSA_BUCKET",   1) != 0;
+        cfg.profile_sel     = parse_opt_int("LLAMA_DSPINE_PROFILE_SEL",  0) != 0;
+
+        if (const char * env_e = lookup("LLAMA_DSPINE_EMB_ON_DEV")) {
+            if (std::strcmp(env_e, "0") == 0 || std::strcmp(env_e, "off") == 0) {
+                cfg.emb_on_dev = false;
+            }
+        }
+        if (const char * env_ct = lookup("LLAMA_DSPINE_CORE_TYPE")) {
+            if (std::strcmp(env_ct, "off") == 0 || std::strcmp(env_ct, "0") == 0) {
+                cfg.core_cache_off = true;
+            } else if (std::strcmp(env_ct, "f16") == 0 || std::strcmp(env_ct, "F16") == 0) {
+                cfg.core_type_ovr = GGML_TYPE_F16;
+            } else if (std::strcmp(env_ct, "q8_0") == 0 || std::strcmp(env_ct, "Q8_0") == 0) {
+                cfg.core_type_ovr = GGML_TYPE_Q8_0;
+            } else if (std::strcmp(env_ct, "q4_0") == 0 || std::strcmp(env_ct, "Q4_0") == 0) {
+                cfg.core_type_ovr = GGML_TYPE_Q4_0;
+            }
+        }
+
+        return cfg;
     }
 };
