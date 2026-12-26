@@ -548,7 +548,8 @@ def test_return_progress(n_batch, batch_count, reuse_cache):
     assert last_progress is not None
     assert last_progress["total"] > 0
     assert last_progress["processed"] == last_progress["total"]
-    assert total_batch_count == batch_count
+    # Slow batches can also report progress during their microbatch processing.
+    assert total_batch_count >= batch_count
 
 
 def test_chat_completions_multiple_choices():

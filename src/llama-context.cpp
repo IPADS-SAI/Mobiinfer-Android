@@ -3438,6 +3438,10 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
 }
 
 int llama_context::decode(const llama_batch & batch_inp) {
+    return decode(batch_inp, nullptr, nullptr);
+}
+
+int llama_context::decode(const llama_batch & batch_inp, llama_decode_progress_callback callback, void * data) {
     last_moe_prefill_error = {};
     // MTP hook batches carry both token (next-token id) and embd (h_pre_norm row),
     // so accept either present rather than requiring exactly one.
@@ -3474,7 +3478,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
         }
     } aux_guard{this};
 
-    const int ret = decode_run(batch_inp, armed_tree);
+    const int ret = decode_run(batch_inp, armed_tree, callback, data);
     if (ret == 0) {
         aux_guard.ok = true;
         decode_tick_paging();
@@ -3704,7 +3708,8 @@ int llama_context::decode_prepare_memory(const llama_batch & batch_inp, uint32_t
     return 0;
 }
 
-int llama_context::decode_run(const llama_batch & batch_inp, const decode_tree_verify & armed) {
+int llama_context::decode_run(const llama_batch & batch_inp, const decode_tree_verify & armed,
+                             llama_decode_progress_callback callback, void * data) {
     embd_pre_norm_valid = false;
     embd_layer_inp_row_offset = 0;
     for (auto & qt : qsa_topk_out) {
@@ -3743,7 +3748,7 @@ int llama_context::decode_run(const llama_batch & batch_inp, const decode_tree_v
         return -2;
     }
 
-    const int run_ret = decode_run_ubatches(mctx.get(), info);
+    const int run_ret = decode_run_ubatches(mctx.get(), info, callback, data);
     if (run_ret != 0) {
         return run_ret;
     }
@@ -3752,7 +3757,8 @@ int llama_context::decode_run(const llama_batch & batch_inp, const decode_tree_v
     return 0;
 }
 
-int llama_context::decode_run_ubatches(llama_memory_context_i * mctx, const decode_batch_info & info) {
+int llama_context::decode_run_ubatches(llama_memory_context_i * mctx, const decode_batch_info & info,
+                                      llama_decode_progress_callback callback, void * data) {
     const uint32_t n_tokens_all  = info.n_tokens_all;
     const uint32_t n_outputs_all = info.n_outputs_all;
 
@@ -3813,6 +3819,9 @@ int llama_context::decode_run_ubatches(llama_memory_context_i * mctx, const deco
 
         n_outputs_prev += n_outputs;
         n_tokens_prev  += ubatch.n_tokens;
+        if (callback) {
+            callback((int32_t) n_tokens_prev, data);
+        }
     } while (mctx->next());
 
     return 0;
@@ -8826,6 +8835,15 @@ int32_t llama_decode(
         LLAMA_LOG_ERROR("%s: failed to decode, ret = %d\n", __func__, ret);
     }
 
+    return ret;
+}
+
+int32_t llama_decode_with_progress(llama_context * ctx, llama_batch batch,
+                                 llama_decode_progress_callback callback, void * data) {
+    const int ret = ctx->decode(batch, callback, data);
+    if (ret != 0 && ret != 1) {
+        LLAMA_LOG_ERROR("llama_decode: failed to decode, ret = %d\n", ret);
+    }
     return ret;
 }
 

@@ -490,6 +490,13 @@ object ConversationStore {
     @Synchronized
     fun delete(context: Context, id: String) {
         if (!isValidConversationId(id)) return
+        if (deleteAll(context, setOf(id)).isNotEmpty()) throw IOException("Cannot delete conversation")
+    }
+
+    /** Removes the selected conversations and returns the IDs that could not be deleted. */
+    @Synchronized
+    fun deleteAll(context: Context, ids: Set<String>): Set<String> {
+        if (ids.isEmpty()) return emptySet()
         val index = editableIndex(context)
         // Remove the directory FIRST. The index is only a cache and saveIndex()
         // adopts any directory it does not know about, so saving before the
@@ -497,13 +504,16 @@ object ConversationStore {
         // was immediately re-adopted and the conversation the user just deleted
         // reappeared in the drawer.
         val base = writableRoot(context)
-        if (!deleteDirectory(base, id)) throw IOException("Cannot delete conversation")
-        index.conversations.removeAll { it.id == id }
-        if (index.currentId == id) index.currentId = index.conversations.firstOrNull()?.id
+        val failed = ids.filterTo(mutableSetOf()) { !deleteDirectory(base, it) }
+        index.conversations.removeAll { it.id in ids && it.id !in failed }
+        if (index.currentId in ids && index.currentId !in failed) {
+            index.currentId = index.conversations.firstOrNull()?.id
+        }
         // The directory is already gone. A failed index write must not revive
         // the old entry. Reparse against disk on the next read in that case.
         cachedIndex = null
         saveIndex(context, index)
+        return failed
     }
 
     fun load(context: Context, id: String): MutableList<ChatMessage> =
