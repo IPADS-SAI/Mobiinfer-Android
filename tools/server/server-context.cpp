@@ -2,6 +2,7 @@
 #include "server-context.h"
 #include "server-chat.h"
 #include "server-common.h"
+#include "server-prompt-progress.h"
 #include "src/llama-decode-progress.h"
 #include "src/llama-kv-snapshot-store.h"
 #include <optional>
@@ -3287,8 +3288,9 @@ private:
     }
 
     int32_t decode_batch_with_prompt_progress(const llama_batch & batch_view) {
-        if (batch_view.n_tokens != batch.n_tokens ||
-                batch_view.n_tokens <= (int32_t) llama_n_ubatch(ctx_tgt) ||
+        // Long contexts can lower the actual microbatch size below the
+        // configured llama_n_ubatch(). Let decode report its real boundaries.
+        if (batch_view.n_tokens != batch.n_tokens || batch_view.n_tokens <= 1 ||
                 batch_view.n_seq_id[0] != 1) {
             return llama_decode(ctx_tgt, batch_view);
         }
@@ -3318,18 +3320,14 @@ private:
         struct progress_data {
             server_context_impl * server;
             server_slot * slot;
-            int32_t before;
-            int32_t batch_size;
-            int64_t last_update_us;
-        } progress{this, slot, before, batch_view.n_tokens, ggml_time_us()};
+            server_prompt_progress progress;
+        } progress{this, slot, {before, batch_view.n_tokens, ggml_time_us()}};
 
         return llama_decode_with_progress(ctx_tgt, batch_view, [](int32_t processed, void * data) {
             auto & p = *static_cast<progress_data *>(data);
-            const int64_t now = ggml_time_us();
-            // The regular slot update publishes the final count for this batch.
-            if (processed < p.batch_size && now - p.last_update_us >= 250000) {
-                p.last_update_us = now;
-                p.server->send_partial_response(*p.slot, {}, true, p.before + processed);
+            const int32_t count = p.progress.intermediate(processed, ggml_time_us());
+            if (count >= 0) {
+                p.server->send_partial_response(*p.slot, {}, true, count);
             }
         }, &progress);
     }
