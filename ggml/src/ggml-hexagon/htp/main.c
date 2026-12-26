@@ -385,7 +385,10 @@ AEEResult htp_iface_etm(remote_handle64 handle, uint32_t enable) {
 
 AEEResult htp_iface_profiler(remote_handle64 handle, uint32_t mode, const htp_iface_pmu_conf* pmu_conf) {
     struct htp_handle * h = (struct htp_handle *) handle;
-    if (!h || !h->ctx) {
+    if (!h || !h->ctx || !htp_prof_mode_is_valid(mode)) {
+        return AEE_EBADPARM;
+    }
+    if (mode == HTP_PROF_PMU && !pmu_conf) {
         return AEE_EBADPARM;
     }
     struct htp_context * ctx = h->ctx;
@@ -474,7 +477,7 @@ AEEResult htp_iface_close(remote_handle64 handle) {
         }
         htp_mmap_stats_log(ctx, "close");
 
-        if (ctx->profiler) {
+        if (htp_prof_mode_is_active(ctx->profiler)) {
             qurt_pmu_enable(1);
         }
 
@@ -2453,11 +2456,14 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
     struct htp_op_desc*   ops = (struct htp_op_desc*)   m_ptr; m_ptr += o_size;
     struct htp_prof_desc* pds = (struct htp_prof_desc*) m_ptr;
 
+    const uint32_t prof_mode = htp_prof_sanitize_mode(ctx->profiler);
+
     struct profile_data batch_prof;
+    memset(&batch_prof, 0, sizeof(batch_prof));
     profile_start(HTP_PROF_BASIC, &batch_prof);
 
     memset(ctx->trace, 0, sizeof(ctx->trace));
-    if (ctx->profiler == HTP_PROF_TRACE) {
+    if (prof_mode == HTP_PROF_TRACE) {
         struct htp_trace_desc * trace_events = (struct htp_trace_desc *) (m_ptr + p_size);
         for (uint32_t t = 0; t < ctx->n_threads; t++) {
             ctx->trace[t].events     = &trace_events[t * req->n_traces];
@@ -2555,14 +2561,19 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
             ctx->vtcm_size      = orig_vtcm_size;
         }
 
-        profile_start(ctx->profiler, &prof);
+        if (prof_mode != HTP_PROF_DISABLED) {
+            memset(&prof, 0, sizeof(prof));
+            profile_start(prof_mode, &prof);
+        }
 
         uint32_t diagnostics = 0;
         op_status = proc_op_req(octx, bufs, n_bufs, tens, n_tens, i, &ops[i], &diagnostics,
                                 pin_in.count > 0 ? &pin_in : NULL,
                                 pin_out.count > 0 ? &pin_out : NULL);
 
-        profile_stop(ctx->profiler, &prof);
+        if (prof_mode != HTP_PROF_DISABLED) {
+            profile_stop(prof_mode, &prof);
+        }
 
         htp_ops_context_set_status(octx, op_status);
         executed_ops = i + 1;
@@ -2577,14 +2588,14 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
             ctx->vtcm_size     = orig_vtcm_size;
         }
 
-        if (ctx->profiler) {
-            pds[i].opcode = ops[i].opcode | diagnostics;
-            pds[i].usecs  = prof.usecs;
-            pds[i].cycles_start = prof.cycles_start;
-            pds[i].cycles_stop = prof.cycles_stop;
-            for (int j = 0; j < HEX_NUM_PMU_COUNTERS; j++) {
-                pds[i].pmu[j] = prof.pmu_counters[j];
-            }
+        if (prof_mode != HTP_PROF_DISABLED) {
+            htp_prof_write_desc(
+                prof_mode, &pds[i],
+                ops[i].opcode | diagnostics,
+                (uint32_t) prof.usecs,
+                (uint32_t) prof.cycles_start,
+                (uint32_t) prof.cycles_stop,
+                htp_prof_mode_has_pmu(prof_mode) ? prof.pmu_counters : NULL);
         }
 
         if (op_status == HTP_STATUS_MOE_MISS) {
@@ -2599,7 +2610,7 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
         }
     }
     ctx->vtcm_size = orig_vtcm_size;
-    if (ctx->profiler && executed_ops < n_ops) {
+    if (prof_mode != HTP_PROF_DISABLED && executed_ops < n_ops) {
         memset(&pds[executed_ops], 0, (size_t) (n_ops - executed_ops) * sizeof(struct htp_prof_desc));
     }
 
@@ -2677,18 +2688,19 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
     rsp.opbuf         = opbuf_stats;
     rsp.dma_stats     = dma_stats;
 
-    if (ctx->profiler == HTP_PROF_TRACE) {
+    if (prof_mode == HTP_PROF_TRACE) {
         for (uint32_t t = 0; t < ctx->n_threads; t++) {
             rsp.n_traces[t] = ctx->trace[t].count;
         }
     }
 
     struct dspqueue_buffer write_dbuf = *dbuf;
-    // When profiler is disabled, the host reads zero bytes from dbuf in
-    // op_queue->pop(); skip redundant sender flush and recipient invalidate.
-    write_dbuf.flags = (ctx->profiler != HTP_PROF_DISABLED)
-        ? (DSPQUEUE_BUFFER_FLAG_FLUSH_SENDER | DSPQUEUE_BUFFER_FLAG_INVALIDATE_RECIPIENT)
-        : 0u;
+    // When profiler is disabled (or sanitized from an unknown mode), the host
+    // reads zero bytes from dbuf in op_queue->pop(); skip redundant sender
+    // flush and recipient invalidate.
+    write_dbuf.flags = htp_prof_response_dbuf_flags(
+        prof_mode,
+        DSPQUEUE_BUFFER_FLAG_FLUSH_SENDER | DSPQUEUE_BUFFER_FLAG_INVALIDATE_RECIPIENT);
 
     err = dspqueue_write(queue, 0, 1, &write_dbuf, sizeof(rsp), (const uint8_t *) &rsp, DSPQUEUE_TIMEOUT_NONE);
     if (err != 0) {

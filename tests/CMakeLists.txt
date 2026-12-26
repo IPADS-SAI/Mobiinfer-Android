@@ -780,6 +780,13 @@ add_executable(test-htp-dcache test-htp-dcache.cpp)
 llama_test(test-htp-dcache)
 set_tests_properties(test-htp-dcache PROPERTIES TIMEOUT 30)
 
+add_executable(test-htp-prof-contract test-htp-prof-contract.cpp)
+target_compile_features(test-htp-prof-contract PRIVATE cxx_std_17)
+target_include_directories(test-htp-prof-contract PRIVATE
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon/htp)
+llama_test(test-htp-prof-contract)
+set_tests_properties(test-htp-prof-contract PROPERTIES TIMEOUT 30)
+
 # Elastic window / HTP slab device harnesses.
 llama_build(moe-window-resize.cpp)
 llama_build(test-htp-many-mmaps.cpp)
@@ -1189,6 +1196,7 @@ set(MOBI_L0_CTESTS
     test-hexagon-wait
     test-htp-dcache
     test-htp-mmap-mask
+    test-htp-prof-contract
     test-htp-repack-partial
     test-htp-slab-table
     test-jni-c-abi-guard
