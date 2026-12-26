@@ -451,6 +451,10 @@ struct llama_context {
 
     void set_dflash_fused_inject(bool enable) { dflash_fused_inject = enable; }
     bool get_dflash_fused_inject() const { return dflash_fused_inject; }
+    void set_dflash_fused_inject_denoise(const float * features, int32_t n_inject) {
+        dflash_fused_inject_feat = (features && n_inject > 0) ? features : nullptr;
+        dflash_fused_inject_n    = (features && n_inject > 0) ? n_inject : 0;
+    }
 
     void moe_spec_feedback(int32_t n_accepted);
     void moe_prefetch_anchor(const llama_token * tokens, int32_t n_tokens);
@@ -846,6 +850,8 @@ private:
 
     dflash_sel_info dflash_sel;
     bool            dflash_fused_inject = false;
+    const float *   dflash_fused_inject_feat = nullptr;
+    int32_t         dflash_fused_inject_n = 0;
     bool            embeddings_layer_inp_skip = false;
 
     struct dspark_sl_info {

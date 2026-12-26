@@ -5367,6 +5367,8 @@ llm_graph_params llama_context::graph_params(
         /*.a4_aux_rows  =*/ dflash_a4_state.aux_rows,
         /*.a4_block_rows=*/ dflash_a4_state.block_rows,
         /*.dflash_fused_inject =*/ !reserve && dflash_fused_inject,
+        /*.dflash_fused_inject_n    =*/ !reserve ? dflash_fused_inject_n : 0,
+        /*.dflash_fused_inject_feat =*/ !reserve && dflash_fused_inject_n > 0 ? &dflash_fused_inject_feat : nullptr,
         /*.embeddings_layer_inp_skip      =*/ !reserve && embeddings_layer_inp_skip,
         /*.embeddings_layer_inp_tail_rows =*/ cparams.embeddings_layer_inp_tail_rows,
         /*.dspine_active           =*/ !reserve && dspine_step_state.active,
@@ -8376,6 +8378,15 @@ int32_t llama_dflash_selector_score_step(
 void llama_dflash_set_fused_inject(struct llama_context * ctx, bool enable) {
     if (ctx != nullptr) {
         ctx->set_dflash_fused_inject(enable);
+    }
+}
+
+void llama_dflash_set_fused_inject_denoise(
+        struct llama_context * ctx,
+        const float          * features,
+        int32_t                n_inject) {
+    if (ctx != nullptr) {
+        ctx->set_dflash_fused_inject_denoise(features, n_inject);
     }
 }
 

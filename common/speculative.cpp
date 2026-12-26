@@ -1223,8 +1223,16 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     common_speculative_ddtree_stats                 ddtree_stats;
 
     // per-instance cached env flags (evaluated once in constructor, avoiding per-step getenv)
-    bool use_fused_inject_cfg = true;
-    bool defer_process_cfg    = true;
+    bool use_fused_inject_cfg     = true;
+    bool defer_process_cfg        = true;
+    bool fused_inject_denoise_cfg = false;
+
+    struct pending_inject_state {
+        std::vector<float>     features;
+        std::vector<llama_pos> pos;
+        int32_t                n_inj = 0;
+    };
+    std::vector<pending_inject_state> pending_inject;
 
     // per-seq guard: true once sequence exceeds draft safe context and falls back to target-only decoding
     std::vector<bool> ctx_guard_suspended;
@@ -1639,6 +1647,11 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         // Cache per-instance runtime flags once at construction time.
         use_fused_inject_cfg = !rt_cfg.q4_rs_rows && rt_cfg.dflash_fused_inject;
         defer_process_cfg    = rt_cfg.dflash_defer_process;
+        {
+            const char * v = std::getenv("LLAMA_DFLASH_FUSED_INJECT_DENOISE");
+            fused_inject_denoise_cfg = use_fused_inject_cfg && v && v[0] == '1' && v[1] == '\0';
+        }
+        pending_inject.resize(n_seq);
 
         // Resolve MoE I/O-aware adaptive speculative depth config first so unified
         // LLAMA_SPEC_DEPTH_MODE (auto|io|legacy|off) governs both outer controllers cleanly.
@@ -1805,6 +1818,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             return;
         }
         adapt_state[seq_id].reset(adapt_cfg);
+        pending_inject[seq_id].n_inj = 0;
+        pending_inject[seq_id].features.clear();
+        pending_inject[seq_id].pos.clear();
         io_adapt_state[seq_id].reset();
         io_step_start_us[seq_id] = 0;
         io_step_caller_cap[seq_id] = 0;
@@ -1992,6 +2008,20 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 const bool use_fused_inject = use_fused_inject_cfg;
 
                 if (use_fused_inject) {
+                    if (fused_inject_denoise_cfg && n_seq == 1 && !a4_armed && !media_features &&
+                        n_chunk > 0 && n_chunk <= 16 && offset == 0 && n_chunk == n_rows &&
+                        pending_inject[seq_id].n_inj == 0) {
+                        auto & pend = pending_inject[seq_id];
+                        pend.n_inj = n_chunk;
+                        pend.features.assign(features_buf.data(),
+                                features_buf.data() + (size_t) n_chunk * (size_t) n_embd_enc);
+                        pend.pos.resize((size_t) n_chunk);
+                        for (int32_t i = 0; i < n_chunk; ++i) {
+                            pend.pos[(size_t) i] = batch_in.pos[i_batch_beg[seq_id] + i];
+                        }
+                        continue;
+                    }
+
                     llama_batch fused_batch = batch_inject;
                     fused_batch.n_tokens    = n_chunk;
                     fused_batch.embd        = features_buf.data();
@@ -2787,6 +2817,35 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 LOG_INF("A4CYCLE seq=%d committed=%" PRId64 " n_past=%d anchor=%d n_draft_max=%d\n",
                         (int) seq_id, a4_committed_tokens, (int) dp.n_past, (int) dp.id_last, (int) dp.n_max);
             }
+            int32_t fused_inj_n = 0;
+            const float * fused_inj_feat = nullptr;
+            if (pending_inject[seq_id].n_inj > 0) {
+                auto & pend = pending_inject[seq_id];
+                if (n_seq == 1 && !a4_armed &&
+                    pend.n_inj + n_block_tokens <= (int32_t) llama_n_ubatch(ctx_dft)) {
+                    for (int32_t j = 0; j < pend.n_inj; ++j) {
+                        common_batch_add(batch, 0, pend.pos[(size_t) j], { seq_id }, false);
+                    }
+                    fused_inj_n    = pend.n_inj;
+                    fused_inj_feat = pend.features.data();
+                    pend.n_inj     = 0;
+                } else {
+                    // Fallback: flush pending inject via standalone fused_inject decode
+                    llama_batch flush_b = batch_inject;
+                    flush_b.n_tokens    = pend.n_inj;
+                    flush_b.embd        = pend.features.data();
+                    for (int32_t j = 0; j < pend.n_inj; ++j) {
+                        flush_b.pos[j]       = pend.pos[(size_t) j];
+                        flush_b.n_seq_id[j]  = 1;
+                        flush_b.seq_id[j][0] = seq_id;
+                        flush_b.logits[j]    = false;
+                    }
+                    llama_dflash_set_fused_inject(ctx_dft, true);
+                    (void) llama_decode(ctx_dft, flush_b);
+                    llama_dflash_set_fused_inject(ctx_dft, false);
+                    pend.n_inj = 0;
+                }
+            }
             i_block_beg[seq_id] = batch.n_tokens;
             n_block    [seq_id] = n_block_tokens;
             a4_block_idx[seq_id] = n_blocks_added++;
@@ -2797,9 +2856,13 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 const bool want_logits = !selector_top_k && (!a4_armed || i < a4_head_k);
                 common_batch_add(batch, i == 0 ? dp.id_last : mask_token_id, n + i, { seq_id }, want_logits);
             }
+            if (fused_inj_n > 0) {
+                llama_dflash_set_fused_inject_denoise(ctx_dft, fused_inj_feat, fused_inj_n);
+            }
         }
 
         if (batch.n_tokens == 0) {
+            llama_dflash_set_fused_inject_denoise(ctx_dft, nullptr, 0);
             return;
         }
 
@@ -2815,6 +2878,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         const int64_t t_draft_io0 = io_adapt_cfg.enabled ? ggml_time_us() : 0;
         const int64_t t_draft0 = a4_timing ? ggml_time_us() : 0;
         int ret = llama_decode(ctx_dft, batch);
+        llama_dflash_set_fused_inject_denoise(ctx_dft, nullptr, 0);
         if (a4_armed) {
             // consume the per-decode A4 marker even when the decode failed, so a later ordinary
             // decode on this context cannot inherit the A4 graph shape

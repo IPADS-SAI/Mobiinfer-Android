@@ -707,6 +707,10 @@ struct llm_graph_params {
     // decoder embd batches; participates in allow_reuse() so legacy embd batches stay distinct.
     bool    dflash_fused_inject = false;
 
+    // Single-pass fused DFlash KV-injection + noise-block denoise (LLAMA_DFLASH_FUSED_INJECT_DENOISE=1).
+    int32_t dflash_fused_inject_n = 0;
+    const float * const * dflash_fused_inject_feat = nullptr;
+
     // Skip building & extracting target embeddings_layer_inp tensors (e.g., lossless SWA-masked prefix).
     bool     embeddings_layer_inp_skip      = false;
     uint32_t embeddings_layer_inp_tail_rows = 0;
@@ -859,6 +863,7 @@ struct llm_graph_params {
             a4_aux_rows == other.a4_aux_rows &&
             a4_block_rows == other.a4_block_rows &&
             dflash_fused_inject == other.dflash_fused_inject &&
+            dflash_fused_inject_n == other.dflash_fused_inject_n &&
             embeddings_layer_inp_skip == other.embeddings_layer_inp_skip &&
             embeddings_layer_inp_tail_rows == other.embeddings_layer_inp_tail_rows &&
             dspine_active == other.dspine_active &&
