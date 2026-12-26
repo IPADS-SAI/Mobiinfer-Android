@@ -1660,9 +1660,14 @@ static void ggml_compute_forward_mul_mat_id(
             for (int id = 0; id < n_ids; ++id) {
                 const int32_t i02 = *(const int32_t *) ((const char *) ids->data + iid1*ids->nb[1] + id*ids->nb[0]);
 
-                // Partial scatter leaves masked rows for the other prefill phase.
+                // Partial scatter leaves masked rows (< 0); MoE custom-op error
+                // containment also masks failed slots with -1 so downstream CPU
+                // MUL_MAT_ID skips unpopulated experts cleanly without aborting.
                 if (i02 < 0) {
-                    GGML_ASSERT(dst->op_params[0] == 1);
+                    GGML_ASSERT(dst->op_params[0] == 1 || i02 == -1);
+                    if (dst->op_params[0] == 0) {
+                        memset((char *) dst->data + (int64_t) id*nb1 + iid1*nb2, 0, (size_t) ne0*sizeof(float));
+                    }
                     continue;
                 }
                 assert(i02 < n_as);

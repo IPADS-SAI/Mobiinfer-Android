@@ -593,7 +593,7 @@ target_compile_features(test-moe-compute PRIVATE cxx_std_17)
 llama_test(test-moe-compute)
 set_tests_properties(test-moe-compute PROPERTIES TIMEOUT 30)
 
-foreach(test IN ITEMS test-moe-fixture-a test-moe-fixture-b)
+foreach(test IN ITEMS test-moe-fixture-a test-moe-fixture-b test-moe-c-boundary-safety)
     add_executable(${test} ${test}.cpp)
     target_include_directories(${test} PRIVATE
         ${PROJECT_SOURCE_DIR}/src
@@ -1202,6 +1202,7 @@ set(MOBI_L0_CTESTS
     test-mlock-lifetime
     test-mobi-moe-bridge
     test-moe-adaptive-prefetch
+    test-moe-c-boundary-safety
     test-moe-chunk-pager
     test-moe-compute
     test-moe-config

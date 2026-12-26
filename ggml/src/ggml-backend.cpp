@@ -605,6 +605,16 @@ static ggml_backend_synchronize_checked_t ggml_backend_get_synchronize_checked(g
         ggml_backend_reg_get_proc_address(reg, "ggml_backend_synchronize_checked"));
 }
 
+static ggml_backend_event_synchronize_checked_t ggml_backend_get_event_synchronize_checked(ggml_backend_t backend) {
+    const ggml_backend_dev_t dev = backend ? ggml_backend_get_device(backend) : NULL;
+    const ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : NULL;
+    if (reg == NULL) {
+        return NULL;
+    }
+    return reinterpret_cast<ggml_backend_event_synchronize_checked_t>(
+        ggml_backend_reg_get_proc_address(reg, "ggml_backend_event_synchronize_checked"));
+}
+
 enum ggml_status ggml_backend_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
     enum ggml_status err = ggml_backend_graph_compute_async(backend, cgraph);
     const ggml_backend_synchronize_checked_t sync_checked = ggml_backend_get_synchronize_checked(backend);
@@ -950,6 +960,7 @@ struct ggml_backend_sched {
 
     ggml_backend_t backends[GGML_SCHED_MAX_BACKENDS];
     ggml_backend_synchronize_checked_t checked_sync[GGML_SCHED_MAX_BACKENDS];
+    ggml_backend_event_synchronize_checked_t checked_event_sync[GGML_SCHED_MAX_BACKENDS];
     ggml_backend_buffer_type_t bufts[GGML_SCHED_MAX_BACKENDS];
     ggml_gallocr_t galloc;
 
@@ -1022,6 +1033,15 @@ static bool ggml_backend_sched_wait(ggml_backend_sched_t sched, int id) {
         return sched->checked_sync[id](sched->backends[id]);
     }
     ggml_backend_synchronize(sched->backends[id]);
+    return true;
+}
+
+static bool ggml_backend_sched_wait_event(ggml_backend_sched_t sched, int id, ggml_backend_event_t event) {
+    GGML_ASSERT(id >= 0 && id < sched->n_backends);
+    if (sched->checked_event_sync[id]) {
+        return sched->checked_event_sync[id](event);
+    }
+    ggml_backend_event_synchronize(event);
     return true;
 }
 
@@ -1825,7 +1845,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             if (input->flags & GGML_TENSOR_FLAG_INPUT) {
                 // inputs from the user must be copied immediately to prevent the user overwriting the data before the copy is done
                 if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
-                    ggml_backend_event_synchronize(sched->events[split_backend_id][sched->cur_copy]);
+                    if (!ggml_backend_sched_wait_event(sched, split_backend_id, sched->events[split_backend_id][sched->cur_copy])) {
+                        return GGML_STATUS_FAILED;
+                    }
                 } else {
                     if (!ggml_backend_sched_wait(sched, split_backend_id)) {
                         return GGML_STATUS_FAILED;
@@ -1946,7 +1968,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                             return GGML_STATUS_FAILED;
                         }
                         if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
-                            ggml_backend_event_synchronize(sched->events[split_backend_id][sched->cur_copy]);
+                            if (!ggml_backend_sched_wait_event(sched, split_backend_id, sched->events[split_backend_id][sched->cur_copy])) {
+                                return GGML_STATUS_FAILED;
+                            }
                         } else {
                             if (!ggml_backend_sched_wait(sched, split_backend_id)) {
                                 return GGML_STATUS_FAILED;
@@ -2078,6 +2102,7 @@ ggml_backend_sched_t ggml_backend_sched_new(
     for (int b = 0; b < n_backends; b++) {
         sched->backends[b] = backends[b];
         sched->checked_sync[b] = ggml_backend_get_synchronize_checked(backends[b]);
+        sched->checked_event_sync[b] = ggml_backend_get_event_synchronize_checked(backends[b]);
         sched->bufts[b] = bufts ? bufts[b] : ggml_backend_get_default_buffer_type(backends[b]);
         GGML_ASSERT(ggml_backend_supports_buft(backends[b], sched->bufts[b]));
 
