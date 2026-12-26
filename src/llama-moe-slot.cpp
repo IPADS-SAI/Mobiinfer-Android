@@ -3080,13 +3080,17 @@ bool llama_moe_slot_runtime::unified_window_step(size_t headroom, const llama_ub
             }
             ++it;
         }
+        // Price prefill loans and mandatory mappings at the allocator's
+        // effective watermark. Decode repayment keeps the pager watermark.
+        const int64_t admission_shrink_kb = pf ? s.effective_pf_delta_shrink_low_kb()
+                                               : s.chunk_paging_watermarks.shrink_low_kb;
         if (bank_loans && pf) {
             const int target = int(reserve / unit);
             const auto soft = llama_moe::pf_delta_prealloc_safety_floor_kb(
-                    s.chunk_paging_grow_floor_kb, s.chunk_paging_watermarks.shrink_low_kb);
+                    s.chunk_paging_grow_floor_kb, admission_shrink_kb);
             if (first) {
                 const auto hard = llama_moe::pf_delta_sync_hard_floor_kb(
-                        s.chunk_paging_grow_floor_kb, s.chunk_paging_watermarks.shrink_low_kb);
+                        s.chunk_paging_grow_floor_kb, admission_shrink_kb);
                 size_t existing = 0;
                 {
                     std::lock_guard<std::mutex> lock(s.pf_delta_mutex);
@@ -3122,7 +3126,7 @@ bool llama_moe_slot_runtime::unified_window_step(size_t headroom, const llama_ub
         if (repay) s.release_pf_delta_pool();
         if (s.paging_quarantined_bytes) return false;
         const size_t hard = pf || transition ? 1024 * size_t(llama_moe::pf_delta_sync_hard_floor_kb(
-                s.chunk_paging_grow_floor_kb, s.chunk_paging_watermarks.shrink_low_kb)) : 0;
+                s.chunk_paging_grow_floor_kb, admission_shrink_kb)) : 0;
         const auto available_bytes = [](int64_t kib) { return kib < 0 ? SIZE_MAX : size_t(kib) * 1024; };
         int64_t avail_kb = pf || repay ? pressure_read_avail_kb() : -1;
         // Draining optional mappings can cover the entire debt even at the

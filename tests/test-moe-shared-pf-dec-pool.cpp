@@ -2440,6 +2440,16 @@ static void test_pf_delta_interleaved_dual_bank_and_effective_floor() {
           "explicit shrink_low_kb is strictly honored");
     CHECK(llama_moe::pf_delta_effective_shrink_low_kb(true, 950 * kMiB_KB, 1100 * kMiB_KB) == 950 * kMiB_KB,
           "explicit 12GB 950 MiB shrink_low_kb is strictly honored");
+    // An unset watermark and an explicit zero both inherit the startup reserve.
+    // Adding a mandatory 40 MiB mapping should fit at 1000 MiB and fall short by
+    // 84 MiB at 900 MiB, regardless of which spelling the launcher used.
+    for (const bool zero : {false, true}) {
+        const int64_t effective = llama_moe::pf_delta_effective_shrink_low_kb(
+                zero, zero ? 0 : 1536 * kMiB_KB, 1200 * kMiB_KB);
+        const int64_t required = llama_moe::pf_delta_sync_hard_floor_kb(0, effective) + 40 * kMiB_KB;
+        CHECK(required <= 1000 * kMiB_KB, "one mandatory mapping fits above the effective floor");
+        CHECK(required - 900 * kMiB_KB == 84 * kMiB_KB, "shortfall includes the same effective floor");
+    }
 
     // 2. Bounded dual-bank target derived from actual per-layer prefill targets
     //    (replaces fixed 2-chunk cap across Q4_0, Q2_K, and 12 GB profiles):
