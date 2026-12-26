@@ -266,7 +266,7 @@ import re, subprocess, sys
 
 arch, objdump, gr_obj, cpy_obj = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 
-def audit_sym(obj, sym, max_spills, max_frame):
+def audit_sym(obj, sym, max_spills, max_frame, allow_qf_from_sf=False):
     dis = subprocess.check_output([objdump, "-d", f"--disassemble-symbols={sym}", obj], text=True)
     if f"<{sym}>:" not in dis:
         raise SystemExit(f"ERROR [{arch}]: missing symbol {sym} in {obj}")
@@ -277,7 +277,7 @@ def audit_sym(obj, sym, max_spills, max_frame):
     if xqf != 0:
         raise SystemExit(f"ERROR [{arch}]: {sym} contains XQF32 ({xqf})")
     qf_from_sf = len(re.findall(r"\.qf32\s*=\s*v\d+\.sf\b", dis))
-    if qf_from_sf != 0:
+    if not allow_qf_from_sf and qf_from_sf != 0:
         raise SystemExit(f"ERROR [{arch}]: {sym} contains suspicious qf32=sf conversion ({qf_from_sf})")
     cur_qf32 = 0
     pkt = []
@@ -316,6 +316,11 @@ audit_sym(gr_obj,  "hvx_dequantize_row_tiled_q4_0_f32_4k",     0, 0x200)
 audit_sym(gr_obj,  "hvx_transpose_32x32_f32_aa",             0, 0x200)
 audit_sym(gr_obj,  "get_rows_thread_tiled_grouped",          0, 0x800)
 audit_sym(gr_obj,  "get_rows_thread_transpose",              0, 0xf00)
+audit_sym(gr_obj,  "get_rows_head_split_f16_chunk",          0, 0x200)
+audit_sym(gr_obj,  "get_rows_head_split_f32_to_f16_row",     0, 0x200, allow_qf_from_sf=True)
+audit_sym(gr_obj,  "get_rows_head_split_f32_chunk",          0, 0x200)
+audit_sym(gr_obj,  "get_rows_head_split_q8_0_chunk",         0, 0x200)
+audit_sym(gr_obj,  "get_rows_thread_head_split_f16",         0, 0x800)
 audit_sym(cpy_obj, "cpy_thread_transpose",                   4, 0x800)
 EOF
 

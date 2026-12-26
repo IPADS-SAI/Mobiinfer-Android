@@ -264,7 +264,7 @@ static void llama_tensor_dequantize_impl(
         size_t thr_elems = thr_blocks * block_size; // number of elements for this thread
         size_t thr_block_bytes = thr_blocks * block_size_bytes; // number of input bytes for this thread
 
-        auto compute = [qtype] (ggml_type typ, uint8_t * inbuf, float * outbuf, int nels) {
+        auto compute = [qtype] (ggml_type typ, uint8_t * inbuf, float * outbuf, int64_t nels) {
             if (typ == GGML_TYPE_F16) {
                 ggml_fp16_to_fp32_row((ggml_fp16_t *)inbuf, outbuf, nels);
             } else if (typ == GGML_TYPE_BF16) {
@@ -273,7 +273,7 @@ static void llama_tensor_dequantize_impl(
                 qtype->to_float(inbuf, outbuf, nels);
             }
         };
-        workers.emplace_back(compute, tensor->type, (uint8_t *) tensor->data + in_buff_offs, f32_output + out_buff_offs, thr_elems);
+        workers.emplace_back(compute, tensor->type, (uint8_t *) tensor->data + in_buff_offs, f32_output + out_buff_offs, static_cast<int64_t>(thr_elems));
         in_buff_offs += thr_block_bytes;
         out_buff_offs += thr_elems;
     }
@@ -385,6 +385,11 @@ static ggml_type tensor_type_fallback(quantize_state_impl & qs, const ggml_tenso
             case GGML_TYPE_IQ3_S:   // types on the right: block size 32
             case GGML_TYPE_IQ4_XS:  return_type = GGML_TYPE_IQ4_NL; break;
             case GGML_TYPE_Q2_0:
+            case GGML_TYPE_IQ2_NL:
+            case GGML_TYPE_IQ3_NL:
+            case GGML_TYPE_IQ2_NL_G16:
+            case GGML_TYPE_IQ3_NL_G16:
+            case GGML_TYPE_IQ5_NL_G16:
             case GGML_TYPE_Q2_K:
             case GGML_TYPE_Q3_K:
             case GGML_TYPE_TQ1_0:
@@ -491,7 +496,9 @@ static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type 
             else if (ftype == LLAMA_FTYPE_MOSTLY_IQ3_XXS) {
                 new_type = GGML_TYPE_IQ3_S;
             }
-            else if (ftype == LLAMA_FTYPE_MOSTLY_TQ1_0 || ftype == LLAMA_FTYPE_MOSTLY_TQ2_0 || ftype == LLAMA_FTYPE_MOSTLY_Q2_0) {
+            else if (ftype == LLAMA_FTYPE_MOSTLY_TQ1_0 || ftype == LLAMA_FTYPE_MOSTLY_TQ2_0 || ftype == LLAMA_FTYPE_MOSTLY_Q2_0 ||
+                     ftype == LLAMA_FTYPE_MOSTLY_IQ2_NL || ftype == LLAMA_FTYPE_MOSTLY_IQ3_NL ||
+                     ftype == LLAMA_FTYPE_MOSTLY_IQ2_NL_G16 || ftype == LLAMA_FTYPE_MOSTLY_IQ3_NL_G16) {
                 new_type = GGML_TYPE_Q4_K;
             }
         }
@@ -824,8 +831,13 @@ ggml_type llama_ftype_get_default_type(llama_ftype ftype) {
         case LLAMA_FTYPE_MOSTLY_F16:  return GGML_TYPE_F16;
         case LLAMA_FTYPE_MOSTLY_BF16: return GGML_TYPE_BF16;
         case LLAMA_FTYPE_ALL_F32:     return GGML_TYPE_F32;
-        case LLAMA_FTYPE_MOSTLY_Q1_0: return GGML_TYPE_Q1_0;
-        case LLAMA_FTYPE_MOSTLY_Q2_0: return GGML_TYPE_Q2_0;
+        case LLAMA_FTYPE_MOSTLY_Q1_0:   return GGML_TYPE_Q1_0;
+        case LLAMA_FTYPE_MOSTLY_Q2_0:   return GGML_TYPE_Q2_0;
+        case LLAMA_FTYPE_MOSTLY_IQ2_NL:     return GGML_TYPE_IQ2_NL;
+        case LLAMA_FTYPE_MOSTLY_IQ3_NL:     return GGML_TYPE_IQ3_NL;
+        case LLAMA_FTYPE_MOSTLY_IQ2_NL_G16: return GGML_TYPE_IQ2_NL_G16;
+        case LLAMA_FTYPE_MOSTLY_IQ3_NL_G16: return GGML_TYPE_IQ3_NL_G16;
+        case LLAMA_FTYPE_MOSTLY_IQ5_NL_G16: return GGML_TYPE_IQ5_NL_G16;
 
         case LLAMA_FTYPE_MOSTLY_MXFP4_MOE: return GGML_TYPE_MXFP4;
 

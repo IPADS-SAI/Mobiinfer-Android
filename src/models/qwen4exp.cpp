@@ -302,6 +302,34 @@ static ggml_tensor * hc_stream_mean(ggml_context * ctx, ggml_tensor * x) {
     return ggml_scale(ctx, acc, 1.0f / (float) hc);
 }
 
+// GGML_OP_DSV4_HC_PRE / GGML_OP_DSV4_HC_POST are implemented only in ggml-cpu and ggml-hexagon.
+// On non-HTP GPU/accelerator backends (CUDA, Vulkan, Metal, etc.), auto-disable fused HC ops
+// unless explicitly overridden via LLAMA_Q4_HC_FUSED=1, avoiding CPU-fallback graph splits.
+static bool q4_layer_supports_hc_fused(
+        const llama_model        & model,
+        int                        il,
+        const llama_model_config & mcfg,
+        const ggml_tensor        * fallback_tensor = nullptr) {
+    if (!mcfg.q4_hc_fused) {
+        return false;
+    }
+    if (mcfg.q4_hc_fused_explicit) {
+        return true;
+    }
+    ggml_backend_dev_t dev = (il >= 0 && il < (int) model.hparams.n_layer)
+        ? model.dev_layer(il)
+        : model.dev_output();
+    if (dev == nullptr && fallback_tensor != nullptr && fallback_tensor->buffer != nullptr) {
+        if (ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(fallback_tensor->buffer)) {
+            dev = ggml_backend_buft_get_device(buft);
+        }
+    }
+    if (dev == nullptr) {
+        return true;
+    }
+    return mcfg.should_use_q4_hc_fused(ggml_backend_dev_type(dev), ggml_backend_dev_name(dev));
+}
+
 // Hyper-connections keep hc parallel residual streams [n_embd, hc, T] in place of layer norms.
 // Returns the mixed [n_embd, T] stream; `inject` gets the [hc, T] scatter weights.
 ggml_tensor * llama_model_qwen4exp::graph::build_hc_mix(
@@ -320,7 +348,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_mix(
     // grouped RMSNorm: reduce over one stream, then scale all streams with the [hc_dim] gamma
     // the converter folded each gamma to (1 + w)
     ggml_tensor * xn = ggml_rms_norm(ctx0, x, hparams.f_norm_rms_eps);
-    const bool hc_fused     = mcfg.q4_hc_fused;
+    const bool hc_fused     = q4_layer_supports_hc_fused(model, il, mcfg, w_norm);
     const int  hc_norm_mode = mcfg.q4_hc_group_norm;
     if (hc_norm_mode) {
         ggml_format_name(xn, "hc_group_rms-%d%s", il, hc_norm_mode == 1 ? "/q4_nf" : "");
@@ -392,7 +420,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
         int           il) {
     const int64_t hc = hparams.dsv4_hc_mult;
     const int64_t nt = residual->ne[2];
-    const bool hc_fused = mcfg.q4_hc_fused;
+    const ggml_tensor * fallback_w = (il >= 0 && (size_t) il < model.layers.size())
+        ? model.layers[il].hc_ffn_norm
+        : nullptr;
+    const bool hc_fused = q4_layer_supports_hc_fused(model, il, mcfg, fallback_w);
 
     // 2*sigmoid centres the scatter weights on 1, so a zero injection is a plain residual add
     ggml_tensor * w = ggml_sigmoid(ctx0, ggml_scale(ctx0, inject, 1.0f / (float) hc));
@@ -420,7 +451,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
 llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_params & params) :
     llm_build_delta_net_base(params),
     model(model),
-    capture_qsa_topk(!params.embeddings_layer_inp_skip && params.n_outputs > 0) {
+    capture_qsa_topk(!params.embeddings_layer_inp_skip && params.n_outputs > 0),
+    layer_inp_tail_rows(params.embeddings_layer_inp_tail_rows) {
     const int64_t hc = hparams.dsv4_hc_mult;
 
     GGML_ASSERT(hparams.n_embd_head_v() == hparams.n_embd_head_k());
@@ -498,7 +530,13 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
         if (cparams.embeddings_layer_inp_post_hc &&
             !params.embeddings_layer_inp_skip &&
             (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
-            res->t_layer_inp[il] = cur;
+            ggml_tensor * cap = cur;
+            const uint32_t tail_cap = layer_inp_tail_rows;
+            if (tail_cap > 0 && n_tokens > (int64_t) tail_cap && cur->ne[0] == n_embd && cur->ne[1] == n_tokens) {
+                const size_t row0 = (size_t) (n_tokens - (int64_t) tail_cap);
+                cap = ggml_cont(ctx0, ggml_view_2d(ctx0, cur, n_embd, (int64_t) tail_cap, cur->nb[1], row0 * cur->nb[1]));
+            }
+            res->t_layer_inp[il] = cap;
             cb(res->t_layer_inp[il], "layer_inp_post_hc", il);
             ggml_build_forward_expand(gf, res->t_layer_inp[il]);
         }
@@ -1875,6 +1913,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
         // sc_in: contiguous F32 [n_blocks, s_len, 1, 1] already carrying causal block bias.
         // Step 1: 4x smaller block-level TOP_K directly on n_blocks (k_blk = ceil(width/r) + 1).
         ggml_tensor * top_blk = ggml_top_k(ctx0, sc_in, (int) k_blk);
+        // Preserve lower block IDs through both selection and reordering on CPU.
+        top_blk->op_params[0] = GGML_TOP_K_CPU_PREFER_LOW_INDEX | GGML_TOP_K_CPU_SORT_SELECTED;
 
         // Step 2: Sort the k_blk selected block IDs descending by their causal score so
         // b_tail (+1e9f when t_rem > 0) is guaranteed at index 0 and the boundary block is
@@ -1885,6 +1925,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
         top_scores = ggml_reshape_2d(ctx0, top_scores, k_blk, s_len);
 
         ggml_tensor * order          = ggml_argsort(ctx0, top_scores, GGML_SORT_ORDER_DESC);
+        order->op_params[1] = GGML_ARGSORT_CPU_STABLE;
         ggml_tensor * top_blk_3d     = ggml_reshape_3d(ctx0, top_blk, 1, k_blk, s_len);
         ggml_tensor * top_blk_sorted = ggml_get_rows(ctx0, top_blk_3d, order);
         top_blk_sorted = ggml_reshape_1d(ctx0, top_blk_sorted, k_blk * s_len);
@@ -1919,7 +1960,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
         if (emit_cb) {
             cb(exp, "indexer_score_tokens", il);
         }
-        return ggml_cont(ctx0, ggml_top_k(ctx0, exp, width));
+        ggml_tensor * picks = ggml_top_k(ctx0, exp, width);
+        if (r > 1) {
+            // Match the leading cells picked by the block fast path when the
+            // last selected block only partly fits (e.g. DDTree verification).
+            picks->op_params[0] = GGML_TOP_K_CPU_PREFER_LOW_INDEX;
+        }
+        return ggml_cont(ctx0, picks);
     };
 
     if (compact_mask) {
@@ -2299,10 +2346,21 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     const bool qsa = mctx_hyb->get_idx() != nullptr && hparams.dsv4_compress_ratios[il] > 0;
 
     ggml_tensor * top_k = qsa ? build_qsa_top_k(mctx_hyb, cur, inp_pos, inp->get_kq_mask(), sections, il) : nullptr;
+    ggml_tensor * tk_cap_tail = nullptr;
     if (top_k != nullptr && capture_qsa_topk &&
         (size_t) il < cparams.qsa_topk_capture.size() && cparams.qsa_topk_capture[il]) {
-        res->t_qsa_topk[il] = top_k;
-        ggml_build_forward_expand(gf, top_k);
+        ggml_tensor * tk_cap = top_k;
+        const uint32_t tail_cap = layer_inp_tail_rows;
+        if (tail_cap > 0 && top_k->ne[2] == 1 && top_k->ne[3] == 1 &&
+            top_k->ne[1] == n_tokens && top_k->ne[1] > (int64_t) tail_cap) {
+            const size_t row0 = (size_t) (top_k->ne[1] - (int64_t) tail_cap);
+            tk_cap = ggml_cont(ctx0, ggml_view_2d(ctx0, top_k, top_k->ne[0], (int64_t) tail_cap, top_k->nb[1], row0 * top_k->nb[1]));
+            tk_cap_tail = tk_cap;
+        }
+        // Do not expand top_k eagerly before Q/K/V: build_attn_qsa() expands top_k
+        // right before TOP_K_MASK so the block-pick subgraph stays strictly adjacent
+        // for fused HTP_TOP_K_MASK_EMIT_TOPK on captured QSA layers.
+        res->t_qsa_topk[il] = tk_cap;
     }
 
     // Qwen3Next uses a single Q projection that outputs query + gate
@@ -2357,6 +2415,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
 
     if (top_k) {
         cur = build_attn_qsa(inp, Qcur, Kcur, Vcur, top_k, kq_scale, il);
+        if (tk_cap_tail != nullptr) {
+            ggml_build_forward_expand(gf, tk_cap_tail);
+        }
     } else {
         cur = build_attn(inp,
                     nullptr, nullptr, nullptr,

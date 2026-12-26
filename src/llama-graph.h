@@ -707,11 +707,19 @@ struct llm_graph_params {
     // decoder embd batches; participates in allow_reuse() so legacy embd batches stay distinct.
     bool    dflash_fused_inject = false;
 
+    // Opt-in per-batch device-side greedy argmax:
+    // appends ggml_argmax(t_logits) on device and skips full-vocab D2H logits copy.
+    bool    greedy_argmax = false;
+
     // Skip building & extracting target embeddings_layer_inp tensors (e.g., lossless SWA-masked prefix).
-    bool    embeddings_layer_inp_skip = false;
+    bool     embeddings_layer_inp_skip      = false;
+    uint32_t embeddings_layer_inp_tail_rows = 0;
 
     // DSpine2 step topology parameters (participate in graph reuse)
     bool    dspine_active        = false;
+    int32_t dspine_n_seq         = 1;
+    int32_t dspine_n_prop_active = 0;
+    bool    dspine_valid_prev    = false;
     int32_t dspine_qsa_n_kv      = 0;
     int32_t dspine_tail_steps    = 0;
     int32_t dspine_pass1_topk    = 0;
@@ -721,8 +729,18 @@ struct llm_graph_params {
     bool    dspine_has_gdn_state    = false;
     bool    dspine_gdn_from_snap    = false;
     int32_t dspine_qsa_fa_mode      = 0;
+    int32_t  dspine_qsa_rot_k_n      = 0;
+    int32_t  dspine_qsa_rot_v_n      = 0;
+    uint64_t dspine_tgt_kv_gen       = 0;
+    uint64_t dspine_tgt_recr_gen     = 0;
+    uint32_t dspine_tgt_kv_alloc     = 0;
+    uint32_t dspine_tgt_kv_n_stream  = 0;
     bool    dspine_has_core_cache   = false;
     bool    dspine_has_tok_embd_dev = false;
+    bool    dspine_use_host_embd    = false;
+    bool    dspine_use_selector     = false;
+    bool    dspine_use_minitail     = false;
+    int32_t dspine_sel_topk         = 0;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
 
@@ -814,6 +832,7 @@ struct llm_graph_params {
         return
             ctx == other.ctx &&
             cparams.embeddings  == other.cparams.embeddings  &&
+            cparams.embeddings_masked == other.cparams.embeddings_masked &&
             cparams.causal_attn == other.cparams.causal_attn &&
             cparams.n_expert_used == other.cparams.n_expert_used &&
             arch  == other.arch  &&
@@ -845,8 +864,13 @@ struct llm_graph_params {
             a4_aux_rows == other.a4_aux_rows &&
             a4_block_rows == other.a4_block_rows &&
             dflash_fused_inject == other.dflash_fused_inject &&
+            greedy_argmax == other.greedy_argmax &&
             embeddings_layer_inp_skip == other.embeddings_layer_inp_skip &&
+            embeddings_layer_inp_tail_rows == other.embeddings_layer_inp_tail_rows &&
             dspine_active == other.dspine_active &&
+            dspine_n_seq == other.dspine_n_seq &&
+            dspine_n_prop_active == other.dspine_n_prop_active &&
+            dspine_valid_prev == other.dspine_valid_prev &&
             dspine_qsa_n_kv == other.dspine_qsa_n_kv &&
             dspine_tail_steps == other.dspine_tail_steps &&
             dspine_pass1_topk == other.dspine_pass1_topk &&
@@ -856,8 +880,18 @@ struct llm_graph_params {
             dspine_has_gdn_state == other.dspine_has_gdn_state &&
             dspine_gdn_from_snap == other.dspine_gdn_from_snap &&
             dspine_qsa_fa_mode == other.dspine_qsa_fa_mode &&
+            dspine_qsa_rot_k_n == other.dspine_qsa_rot_k_n &&
+            dspine_qsa_rot_v_n == other.dspine_qsa_rot_v_n &&
+            dspine_tgt_kv_gen == other.dspine_tgt_kv_gen &&
+            dspine_tgt_recr_gen == other.dspine_tgt_recr_gen &&
+            dspine_tgt_kv_alloc == other.dspine_tgt_kv_alloc &&
+            dspine_tgt_kv_n_stream == other.dspine_tgt_kv_n_stream &&
             dspine_has_core_cache == other.dspine_has_core_cache &&
             dspine_has_tok_embd_dev == other.dspine_has_tok_embd_dev &&
+            dspine_use_host_embd == other.dspine_use_host_embd &&
+            dspine_use_selector == other.dspine_use_selector &&
+            dspine_use_minitail == other.dspine_use_minitail &&
+            dspine_sel_topk == other.dspine_sel_topk &&
             cross == other.cross;
     }
 };
@@ -870,6 +904,7 @@ public:
 
     ggml_tensor * get_inp_tokens()  const { return t_inp_tokens; }
     ggml_tensor * get_logits()      const { return t_logits; }
+    ggml_tensor * get_argmax()      const { return t_argmax; }
     // aux LM-head logits: rows [n_outputs, n_outputs + n_aux_total) of the head matrix,
     // only present when the graph was built with aux rows (see llm_graph_params::aux_rows)
     ggml_tensor * get_aux_logits()  const { return t_aux_logits; }
@@ -883,6 +918,10 @@ public:
     ggml_tensor * get_dspine_tokens()    const { return t_dspine_tokens; }
     ggml_tensor * get_dspine_h_raw()     const { return t_dspine_h_raw; }
     ggml_tensor * get_dspine_p1_logits() const { return t_dspine_p1_logits; }
+    ggml_tensor * get_dspine_sel_cand()  const { return t_dspine_sel_cand; }
+    ggml_tensor * get_dspine_sel_unary() const { return t_dspine_sel_unary; }
+    ggml_tensor * get_dspine_sel_gate()  const { return t_dspine_sel_gate; }
+    const std::vector<ggml_tensor *> & get_dspine_tail_tokens() const { return t_dspine_tail_tokens; }
     ggml_tensor * get_embd()        const { return t_embd; }
     // [诊断] 输入 embedding（token 路径是 get_rows(tok_embd)，embedding 路径就是喂进来的张量）。
     // 供 llama_model_token_embd() 的等值性测试取真值用，默认不参与任何正常路径。
@@ -919,6 +958,7 @@ public:
     ggml_tensor * t_inp_tokens  = nullptr;
     ggml_tensor * t_inp_embd    = nullptr; // [n_embd_inp, n_tokens]
     ggml_tensor * t_logits      = nullptr;
+    ggml_tensor * t_argmax      = nullptr; // I32 [n_outputs] (device-side greedy argmax)
     ggml_tensor * t_aux_logits  = nullptr; // [n_vocab, n_aux_total] rows of the head matrix after the verify rows
     ggml_tensor * t_aux_top_k_ids  = nullptr; // I32 [3*k]   (T20 device top-k ids per aux row)
     ggml_tensor * t_aux_top_k_vals = nullptr; // F32 [4*k]   (T20 shared-pool candidate values)
@@ -933,6 +973,10 @@ public:
     ggml_tensor * t_dspine_tokens    = nullptr; // I32 [num_proposals] (DSpine2 drafted token IDs)
     ggml_tensor * t_dspine_h_raw     = nullptr; // F32 [n_embd, num_proposals] (optional parity debug)
     ggml_tensor * t_dspine_p1_logits = nullptr; // F32 [n_vocab_head, num_proposals] (optional parity debug)
+    ggml_tensor * t_dspine_sel_cand  = nullptr; // I32 [top_k, num_proposals * n_seq] (CLSM-DFlash host Markov selector)
+    ggml_tensor * t_dspine_sel_unary = nullptr; // F32 [1, top_k, num_proposals * n_seq]
+    ggml_tensor * t_dspine_sel_gate  = nullptr; // F32 [rank, num_proposals * n_seq]
+    std::vector<ggml_tensor *> t_dspine_tail_tokens; // Per-step I32 [n_seq] outputs for batched CausalTail (avoids I32 concat splits)
     ggml_tensor * t_embd        = nullptr;
     ggml_tensor * t_embd_pooled = nullptr;
     ggml_tensor * t_h_pre_norm  = nullptr; // [n_embd, n_outputs] hidden state before final output norm
@@ -1047,6 +1091,7 @@ struct llm_graph_context {
     const llama_cross            * cross;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
+    const bool greedy_argmax;
 
     const llm_graph_cb & cb_func;
 

@@ -64,14 +64,14 @@ struct common_speculative_draft_params {
     // can be used to constraint the max draft based on the remaining context size
     int32_t n_max = -1;
 
-    llama_pos   n_past;
-    llama_token id_last;
+    llama_pos   n_past  = 0;
+    llama_token id_last = LLAMA_TOKEN_NULL;
 
     // TODO: remove in the future by keeping track of the prompt from the _begin() call and the consecutive accept calls
-    const llama_tokens * prompt;
+    const llama_tokens * prompt = nullptr;
 
     // the generated draft from the last _draft() call
-    llama_tokens * result;
+    llama_tokens * result = nullptr;
 
     // optional per-step confidence cutoff override (< 0.0f uses static params.p_min)
     float p_min = -1.0f;
@@ -104,12 +104,19 @@ bool common_speculative_process_rows(
         const llama_batch  & batch,
         const int32_t      * src_rows);
 
+// Test-only hook: after skipping `skip` calls, force the next `count` calls to
+// common_speculative_process[_rows]() to fail immediately (0 disables injection).
+void common_speculative_set_test_fail_process_count(int count, int skip = 0);
+
 // record a non-primary DDTree branch win for statistics reporting
 void common_speculative_ddtree_record_branch_win(common_speculative * spec);
 
 // true if every active speculative implementation supports deferring process() until
 // after target verify sampling so only the accepted prefix rows are encoded/injected.
 bool common_speculative_can_defer_process(const common_speculative * spec);
+
+// true if any implementation consumes full target logits after sampling
+bool common_speculative_need_target_logits(const common_speculative * spec);
 
 // true if any implementation requires target post-norm embeddings to be extracted
 bool common_speculative_need_embd(common_speculative * spec);

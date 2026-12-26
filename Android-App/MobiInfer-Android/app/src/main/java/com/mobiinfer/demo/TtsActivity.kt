@@ -63,8 +63,7 @@ class TtsActivity : AppCompatActivity() {
     private var referenceWavFile: File? = null
     private var isGenerating = false
     private var generationJob: Job? = null
-    private var createdWithLocale: String? = null
-    private var isLocaleRestart = false
+    private val localeSync = LocaleSyncDelegate()
 
     // Playback
     private var audioTrack: AudioTrack? = null
@@ -77,7 +76,7 @@ class TtsActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         activeInstanceCount++
-        createdWithLocale = LocaleManager.currentLanguage(this).tag
+        localeSync.onCreate(this)
         setContentView(R.layout.activity_tts)
 
         WindowCompat.setDecorFitsSystemWindows(window, true)
@@ -640,18 +639,15 @@ class TtsActivity : AppCompatActivity() {
         }
     }
 
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        localeSync.onConfigurationChanged(this)
+    }
+
     override fun onResume() {
         super.onResume()
         // Reconcile any OS Settings locale change / cold-start mutation and restart seamlessly.
-        LocaleManager.syncOsLocaleIfNeeded(this)
-        val currentTag = LocaleManager.currentLanguage(this).tag
-        val needsLocaleRecreate = LocaleManager.consumePendingColdStartRecreate() ||
-            (createdWithLocale != null && createdWithLocale != currentTag)
-        if (needsLocaleRecreate) {
-            isLocaleRestart = true
-            LocaleManager.recreateSeamlessly(this)
-            return
-        }
+        if (localeSync.syncOnResume(this)) return
         // If user switched to a non-TTS model from ModelManagerActivity,
         // redirect back to MainActivity.
         if (!LlamaEngine.getSelectedModel(applicationContext).isTts) {
@@ -670,7 +666,7 @@ class TtsActivity : AppCompatActivity() {
                 activeInstancesAfterDecrement = remaining,
                 isFinishing = isFinishing,
                 isChangingConfigurations = isChangingConfigurations,
-                isLocaleRestart = isLocaleRestart,
+                isLocaleRestart = localeSync.isLocaleRestart,
             ) && ::engine.isInitialized
         ) {
             engine.destroy()

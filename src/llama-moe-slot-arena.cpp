@@ -101,8 +101,9 @@ fixedva_procs lookup_fixedva_procs(ggml_backend_buffer_t buf) {
     p.hapmap    = (fixedva_hapmap_fn)    ggml_backend_reg_get_proc_address(reg, "ggml_backend_fixedva_hap_map_buffer");
     p.map_size  = (fixedva_mapsize_fn)   ggml_backend_reg_get_proc_address(reg, "ggml_backend_fixedva_map_size");
     p.unmap     = (fixedva_unmap_fn)     ggml_backend_reg_get_proc_address(reg, "ggml_backend_fixedva_unmap_buffer");
-    p.ext_unmap = (extended_unmap_fn)    ggml_backend_reg_get_proc_address(reg, "ggml_backend_extended_unmap_buffer");
-    p.ext_prepare = (fixedva_premap_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_extended_prepare_buffer");
+    p.ext_unmap   = (extended_unmap_fn)    ggml_backend_reg_get_proc_address(reg, "ggml_backend_extended_unmap_buffer");
+    p.ext_prepare = (fixedva_premap_fn)    ggml_backend_reg_get_proc_address(reg, "ggml_backend_extended_prepare_buffer");
+    p.buffer_sync = (buffer_sync_fn)       ggml_backend_reg_get_proc_address(reg, "ggml_backend_buffer_sync");
     return p;
 }
 

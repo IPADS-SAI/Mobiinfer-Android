@@ -3,13 +3,17 @@
 // Internal implementation header for llama_moe_slot_runtime.
 // Shared across the modular compilation units:
 //   - src/llama-moe-slot.cpp          (lifecycle, decode process(), public C++ API)
-//   - src/llama-moe-slot-io.cpp       (I/O thread pool, affinity, O_DIRECT/preadv, lookahead prefetch)
+//   - src/llama-moe-slot-io.cpp       (I/O thread pool, affinity, O_DIRECT/preadv, wave install)
+//   - src/llama-moe-slot-prefetch.cpp (background lookahead_expert_prefetch worker & queue)
 //   - src/llama-moe-slot-arena.cpp    (window arena, decode tensor binding, fixedva, resize, k8_reclaim)
-//   - src/llama-moe-slot-pool.cpp     (chunk_paging, chunk_pool_groups, global_pool, shared_pf_routes)
+//   - src/llama-moe-slot-pool.cpp     (chunk_paging, chunk_pool_groups, global_pool)
+//   - src/llama-moe-slot-pf-delta.cpp (shared zero-evict Prefill/Decode routes, pf_delta_pool)
 //   - src/llama-moe-slot-pressure.cpp (pressure_step, slab_experiment, baseless_pool, release/restore)
 //   - src/llama-moe-slot-prefill.cpp  (prefill routing, install_pending_shared_pf, warm/pf workers, slot_manager)
+//   - src/llama-moe-slot-dsp.cpp      (DSP Stage-1/Stage-2 slot tables, full-resident identity preload/re-entry)
 
 #include "llama-moe-slot.h"
+#include "llama.h"
 #include "ggml-hexagon.h"
 #include "llama-moe-env.h"
 #include "llama-moe-slot-manager.h"
@@ -118,6 +122,17 @@ extern std::atomic<bool> g_o_direct_ok;
 
 void moe_set_io_demand_priority(bool enabled);
 void moe_configure_io_worker_thread(const char * thread_name, bool pin_non_prime, int io_nice);
+
+// Thread-local wave unit count hint for sub-expert split selection.
+extern thread_local int tl_io_wave_units;
+
+struct scoped_wave_units {
+    int prev;
+    explicit scoped_wave_units(int units) : prev(tl_io_wave_units) {
+        tl_io_wave_units = std::max(1, units);
+    }
+    ~scoped_wave_units() { tl_io_wave_units = prev; }
+};
 
 // Optional persistent helpers avoid pthread creation for every MoE layer.
 // Each caller owns a pool; prefetch never competes with main-path jobs here.
@@ -564,17 +579,19 @@ using fixedva_unmap_fn     = bool (*)(ggml_backend_buffer_t, uint64_t, uint64_t)
 /// task-44/task-48: 普通（unfixed）extended buffer 的 DSP HAP unmap + host best-effort。
 /// 空指针 = 旧 backend，保持原行为（仅 sbuf->unmap()）。
 using extended_unmap_fn    = bool (*)(ggml_backend_buffer_t);
+using buffer_sync_fn       = bool (*)(ggml_backend_buffer_t);
 
 struct fixedva_procs {
-    fixedva_reserve_fn   reserve   = nullptr;
-    fixedva_unreserve_fn unreserve = nullptr;
-    fixedva_set_fn       set       = nullptr;
-    fixedva_premap_fn    premap    = nullptr;
-    fixedva_hapmap_fn    hapmap    = nullptr;
-    fixedva_mapsize_fn   map_size  = nullptr;
-    fixedva_unmap_fn     unmap     = nullptr;
-    extended_unmap_fn    ext_unmap = nullptr;
+    fixedva_reserve_fn   reserve     = nullptr;
+    fixedva_unreserve_fn unreserve   = nullptr;
+    fixedva_set_fn       set         = nullptr;
+    fixedva_premap_fn    premap      = nullptr;
+    fixedva_hapmap_fn    hapmap      = nullptr;
+    fixedva_mapsize_fn   map_size    = nullptr;
+    fixedva_unmap_fn     unmap       = nullptr;
+    extended_unmap_fn    ext_unmap   = nullptr;
     fixedva_premap_fn    ext_prepare = nullptr;
+    buffer_sync_fn       buffer_sync = nullptr;
 };
 
 fixedva_procs lookup_fixedva_procs(ggml_backend_buffer_t buf);
@@ -1116,8 +1133,10 @@ struct llama_moe_slot_runtime::impl {
     //   Stage-1: per-layer [1, n_expert] I32 table for all-resident layers (GET_ROWS)
     //   Stage-2: per-layer [n_expert] I16 table + [stage2_max_ids] I32 hit log
     //            for partial-resident layers (HTP_OP_MOE_MAP_SLOTS + miss resume)
-    ggml_context_ptr dsp_slot_ctx;
-    ggml_backend_buffer_ptr dsp_slot_buf;
+    // Allocated per distinct HTP device buffer type (e.g. HTP0 for L0..19, HTP1
+    // for L20..39 on dual-HTP SM8750) so every layer's tables stay device-local.
+    std::vector<ggml_context_ptr> dsp_slot_ctxs;
+    std::vector<ggml_backend_buffer_ptr> dsp_slot_bufs;
     std::atomic<uint64_t> dsp_fastpath_gen{0};
     std::atomic<bool>     full_resident_identity_active{false};
     llama_moe_slot_runtime * owner_runtime = nullptr;
@@ -1152,11 +1171,37 @@ struct llama_moe_slot_runtime::impl {
             : lookahead.depth;
     }
 
+    size_t compute_median_pack_bytes() const {
+        std::vector<size_t> vals;
+        vals.reserve(layers.size());
+        for (const auto & st : layers) {
+            if (st.enabled && st.pack_bytes > 0) {
+                vals.push_back(st.pack_bytes);
+            }
+        }
+        return llama_moe::compute_median_pack_bytes(vals);
+    }
+
+    double compute_current_residency_pct() const {
+        uint32_t res_num = 0;
+        uint32_t res_den = 0;
+        compute_partial_residency(res_num, res_den);
+        if (res_den > 0) {
+            return 100.0 * (double) res_num / (double) res_den;
+        }
+        if (decode_window > 0 && n_expert > 0) {
+            return 100.0 * (double) std::min<int32_t>(decode_window + prefetch_slots, n_expert) / (double) n_expert;
+        }
+        return 0.0;
+    }
+
     void configure_adaptive_lookahead(int32_t configured_depth) {
         llama_moe::adaptive_lookahead_config acfg;
-        acfg.enabled           = env.lookahead_adaptive;
-        acfg.window_steps      = env.lookahead_adaptive_window;
-        acfg.min_residency_pct = env.lookahead_adaptive_min_residency;
+        acfg.enabled               = env.lookahead_adaptive;
+        acfg.window_steps          = env.lookahead_adaptive_window;
+        acfg.min_residency_pct     = env.lookahead_adaptive_min_residency;
+        acfg.pack_bytes_per_expert = compute_median_pack_bytes();
+        acfg.initial_residency_pct = compute_current_residency_pct();
         adaptive_lookahead.configure(configured_depth, acfg);
         const int32_t eff = adaptive_lookahead.enabled() ? adaptive_lookahead.effective_depth() : configured_depth;
         adaptive_eff_depth.store(eff, std::memory_order_release);
@@ -1170,6 +1215,7 @@ struct llama_moe_slot_runtime::impl {
 
     struct pf_delta_group {
         int32_t                    pool_gid      = -1; // matching chunk_pool_groups index (-1 if no pool)
+        int32_t                    base_target   = 0;  // one bank with only non-evictable Decode chunks
         ggml_backend_buffer_type_t buft          = nullptr;
         size_t                     expert_stride = 0;
         std::array<ggml_type, 4>   fam_types{};
@@ -1185,6 +1231,10 @@ struct llama_moe_slot_runtime::impl {
         bool                  quarantined = false;
     };
     std::mutex pf_delta_alloc_mtx;
+    // Guarded by pf_delta_alloc_mtx. True once begin_graph_step() closes the
+    // quiesced-DSP window before graph_compute(); cleared only after
+    // sync_pf_dsp() confirms HTP is quiesced at a graph boundary.
+    bool pf_delta_graph_in_flight = false;
     std::mutex pf_delta_mutex;
     std::mutex pf_delta_prealloc_mtx;
     std::thread pf_delta_prealloc_thread;
@@ -1860,11 +1910,13 @@ struct llama_moe_slot_runtime::impl {
     void init_global_slot_pool();
     void init_direct_chunks();
     void release_graph_pins_locked();
+    static const impl * set_direct_eval_thread(const impl * owner) noexcept;
+    bool is_direct_eval_thread() const noexcept;
     void begin_direct_layer(const layer_state & state, int rows, int experts_per_row);
-    bool allocate_packed_chunk(packed_chunk & chunk);
+    bool allocate_packed_chunk(packed_chunk & chunk, bool can_sync_dsp);
     void discard_unattached_packed_chunk(std::unordered_map<uint32_t, packed_chunk>::iterator it);
-    void grow_packed_chunk(int64_t locked);
-    bool acquire_packed_slot(llama_moe::global_slot_pool::location & loc, int64_t locked);
+    void grow_packed_chunk(int64_t locked, bool can_sync_dsp);
+    bool acquire_packed_slot(llama_moe::global_slot_pool::location & loc, int64_t locked, bool can_sync_dsp);
 
     struct direct_read {
         impl & owner;
@@ -1972,11 +2024,18 @@ struct llama_moe_slot_runtime::impl {
     void release_pf_delta_pool();
     void teardown_shared_pf_routes();
     bool publish_pf_route_to_decode(layer_state & st, size_t il, int32_t logical_slot, int32_t dec_slot);
+    std::vector<int32_t> compute_pf_delta_target_chunks(bool base_only = false) const;
+    void prepare_pf_delta_for_graph(bool is_prefill);
     bool ensure_pf_delta_one_chunk(int32_t dgid, int bank_id, int32_t target_chunks,
                                    int64_t safety_floor_kb, bool allow_borrow,
                                    const std::atomic<bool> * cancel_flag = nullptr,
-                                   bool * allocated_new = nullptr, bool * mem_stopped = nullptr);
-    bool ensure_pf_delta_chunks(int32_t dgid, int bank_id, int32_t need_slots);
+                                   bool * allocated_new = nullptr, bool * mem_stopped = nullptr,
+                                   bool caller_may_sync_dsp = false,
+                                   bool * refused_in_flight = nullptr,
+                                   int64_t * stopped_avail_kb = nullptr);
+    bool ensure_pf_delta_chunks(int32_t dgid, int bank_id, int32_t need_slots,
+                                bool allow_dsp_sync, bool * refused_in_flight,
+                                llama_moe_prefill_error & memory);
     int  effective_pf_delta_bank(size_t il) const;
     void maybe_activate_pf_delta_single_bank();
     void record_step_error(int layer, const std::string & msg);
@@ -2168,6 +2227,7 @@ struct llama_moe_slot_runtime::impl {
         int layer = -1;
         bool complete = false;
         bool failed = false;
+        bool needs_main_sync = false;
         std::string error_msg;
         std::array<std::atomic<uint8_t>, 512> ready{};
         std::atomic<int> ready_cnt{0};
@@ -2179,6 +2239,7 @@ struct llama_moe_slot_runtime::impl {
             layer = l;
             complete = false;
             failed = false;
+            needs_main_sync = false;
             error_msg.clear();
             ready_cnt.store(0, std::memory_order_relaxed);
             demand_known.store(false, std::memory_order_relaxed);
@@ -2248,10 +2309,12 @@ struct llama_moe_slot_runtime::impl {
     install_timing install_pending_shared_pf(
             layer_state & state, const std::vector<pending_install> & pending,
             bank_pf_state * pf_ready_dst,
-            const std::vector<uint32_t> * expert_priority = nullptr);
+            const std::vector<uint32_t> * expert_priority = nullptr,
+            bool allow_dsp_sync = true);
     install_timing install_pending(layer_state & state, const std::vector<pending_install> & pending,
                                    bool window_mode, bank_pf_state * pf_ready_dst = nullptr,
-                                   const std::vector<uint32_t> * expert_priority = nullptr);
+                                   const std::vector<uint32_t> * expert_priority = nullptr,
+                                   bool allow_dsp_sync = true);
     install_timing install_packed_wave(layer_state & state, std::vector<pending_install> & pending,
                                        bool window_mode, bank_pf_state * pf_ready_dst = nullptr);
     llama_moe::slot_manager::ticket wait_managed(layer_state & st, llama_moe::slot_manager::ticket request,
@@ -2567,10 +2630,18 @@ struct llama_moe_slot_runtime::impl {
     std::atomic<bool> prefill_pf_has_state{false};
     int prefill_pf_target = -1;
     std::vector<int32_t> prefill_pf_req;
+    std::vector<uint32_t> prefill_pf_req_prio;
     int prefill_pf_extra_layer = -1;
     std::vector<int32_t> prefill_pf_extra;
+    std::vector<uint32_t> prefill_pf_extra_prio;
     int prefill_pf_next_target = -1;
     std::vector<int32_t> prefill_pf_next_req;
+    std::vector<uint32_t> prefill_pf_next_prio;
+    // Projected turn_tokens (= prefill_turn_tokens + current chunk n_rows) written by
+    // prefetch_first_layer() before process_prepare_layer_phase(first_moe_layer) updates
+    // prefill_turn_tokens. Layer 0 takes max(prefill_turn_tokens, hint) so concurrent
+    // read/update never double-counts n_rows.
+    std::atomic<int64_t> prefill_pf_l0_turn_tokens_hint{0};
     int prefill_pf_done_layer = -1;
     std::vector<uint8_t> prefill_pf_done_mask;
     bank_pf_state bank_pf[2];
@@ -2667,10 +2738,12 @@ struct llama_moe_slot_runtime::impl {
             int n_used_row,
             int n_rows,
             size_t pack_bytes,
-            bool sort_by_hotness);
+            bool sort_by_hotness,
+            std::vector<uint32_t> * priority_out = nullptr);
     void prefill_pf_ensure_started();
     void prefill_pf_drain(bool invalidate_done);
-    void prefill_pf_submit(int target, std::vector<int32_t> && experts);
+    void prefill_pf_submit(int target, std::vector<int32_t> && experts,
+                           std::vector<uint32_t> && priority = {});
     void prefill_pf_stop();
 
     // Async prefill->decode RAM warm worker: overlaps ~5.5 ms/layer RAM->RAM warm_from_prefill

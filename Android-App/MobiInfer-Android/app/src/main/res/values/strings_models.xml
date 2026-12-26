@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Qwen4-35B-A3B Pure-NPU 5-tier zero-K-quant catalog descriptions -->
+    <string name="model_desc_qwen4_iq2_nl_g16">Pure-NPU IQ2_NL_G16 fast tier: zero K-quant + DFlashSpine draft + vision, fastest &amp; lowest RAM.</string>
+    <string name="model_desc_qwen4_mix23">Pure-NPU Mix23 hybrid: 28 IQ2 + 12 IQ3 expert layers + DFlashSpine draft + vision.</string>
+    <string name="model_desc_qwen4_iq3_nl_g16">Pure-NPU IQ3_NL_G16 recommended tier: zero K-quant + DFlashSpine draft + vision, FP16-class accuracy.</string>
+    <string name="model_desc_qwen4_iq4_nl">Pure-NPU IQ4_NL high-precision tier: zero K-quant + DFlashSpine draft + vision, ideal for 16 GB+ RAM.</string>
+    <string name="model_desc_qwen4_iq5_nl_g16">Pure-NPU IQ5_NL_G16 flagship tier: zero K-quant + DFlashSpine draft + vision, max IQ for 16 GB+ RAM.</string>
+
+    <!-- Pure-NPU quantization tier chip labels -->
+    <string name="model_tier_iq2_pure_npu">IQ2 Fast</string>
+    <string name="model_tier_mix23_pure_npu">Mix23 Hybrid</string>
+    <string name="model_tier_iq3_pure_npu">IQ3 Recommended</string>
+    <string name="model_tier_iq4_pure_npu">IQ4 High</string>
+    <string name="model_tier_iq5_pure_npu">IQ5 Max IQ</string>
+
+    <!-- Retired legacy K-quant tier chip labels (shown inside Qwen4 card only when installed) -->
+    <string name="model_tier_q2k_retired">Q2_K Legacy</string>
+    <string name="model_tier_q3k_retired">Q3_K Legacy</string>
+    <string name="model_tier_q40_retired">Q4_0 Legacy</string>
+    <string name="model_tier_gsq_rco_retired">GSQ Legacy</string>
+    <string name="model_tier_q4k_retired">Q4_K Legacy</string>
+
+    <!-- Retired legacy K-quant Qwen4 tiers retained for upgrade continuity -->
+    <string name="model_desc_qwen4_q2k_retired">Deprecated (replaced by Pure-NPU IQ2 / Mix23): existing local weights can still run, or tap Delete to reclaim ~25.5 GB of storage.</string>
+    <string name="model_desc_qwen4_q3k_retired">Deprecated (replaced by Pure-NPU IQ3): existing local weights can still run, or tap Delete to reclaim ~28.9 GB of storage.</string>
+    <string name="model_desc_qwen4_q40_retired">Deprecated (replaced by Pure-NPU IQ4): existing local weights can still run, or tap Delete to reclaim ~33.2 GB of storage.</string>
+    <string name="model_desc_qwen4_gsq_rco_q3k_retired">Deprecated (replaced by Pure-NPU IQ4 / IQ5): existing local weights can still run, or tap Delete to reclaim ~29.0 GB of storage.</string>
+</resources>

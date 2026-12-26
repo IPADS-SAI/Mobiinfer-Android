@@ -548,9 +548,14 @@ void llama_kv_cache::teardown_flash_streamer_files() {
             accum_stream_stats.qsa_cache_hits      += st.qsa_cache_hits;
             accum_stream_stats.qsa_cache_misses    += st.qsa_cache_misses;
             accum_stream_stats.qsa_cache_evictions += st.qsa_cache_evictions;
+            accum_stream_stats.fdatasync_calls     += st.fdatasync_calls;
+            accum_stream_stats.pwrite_syscalls     += st.pwrite_syscalls;
             accum_stream_stats.qsa_cache_bytes      = 0;
             old_streamer = std::move(flash_streamer);
         }
+        qsa_cache_default_bytes     = 0;
+        qsa_cache_env_disabled      = false;
+        qsa_cache_pressure_released = false;
         old_path = std::move(flash_backing_path);
         flash_backing_path.clear();
     }
@@ -2492,19 +2497,43 @@ ggml_tensor * llama_kv_cache::build_input_v_idxs(ggml_context * ctx, const llama
     return v_idxs;
 }
 
+int32_t llama_kv_cache::get_attn_rot_k_n() const {
+    if (!attn_rot_k) {
+        return 0;
+    }
+
+    int32_t nrot = 64;
+
+    // TODO: investigate if using the smallest rotation matrix is beneficial also for K (similar as for V)
+    // ref: https://github.com/ggml-org/llama.cpp/pull/21038#issuecomment-4141323088
+    do {
+        nrot *= 2;
+    } while (n_embd_head_k_all % nrot == 0);
+    nrot /= 2;
+
+    return nrot;
+}
+
+int32_t llama_kv_cache::get_attn_rot_v_n() const {
+    if (!attn_rot_v) {
+        return 0;
+    }
+
+    // using smaller rotation matrices for V seems beneficial
+    // ref: https://github.com/ggml-org/llama.cpp/pull/21038#issuecomment-4146397570
+    return 64;
+}
+
+const float * llama_kv_cache::get_attn_rot_hadamard(int64_t n_rot) const {
+    const auto it = attn_rot_hadamard.find(n_rot);
+    return (it != attn_rot_hadamard.end() && !it->second.empty()) ? it->second.data() : nullptr;
+}
+
 ggml_tensor * llama_kv_cache::build_input_k_rot(ggml_context * ctx) const {
     ggml_tensor * res = nullptr;
 
-    if (attn_rot_k) {
-        int nrot = 64;
-
-        // TODO: investigate if using the smallest rotation matrix is beneficial also for K (similar as for V)
-        // ref: https://github.com/ggml-org/llama.cpp/pull/21038#issuecomment-4141323088
-        do {
-            nrot *= 2;
-        } while (n_embd_head_k_all % nrot == 0);
-        nrot /= 2;
-
+    const int32_t nrot = get_attn_rot_k_n();
+    if (nrot > 0) {
         res = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, nrot, nrot);
         ggml_set_input(res);
         ggml_set_name(res, "attn_inp_k_rot");
@@ -2516,15 +2545,8 @@ ggml_tensor * llama_kv_cache::build_input_k_rot(ggml_context * ctx) const {
 ggml_tensor * llama_kv_cache::build_input_v_rot(ggml_context * ctx) const {
     ggml_tensor * res = nullptr;
 
-    if (attn_rot_v) {
-        int nrot = 64;
-        // using smaller rotation matrices for V seems beneficial
-        // ref: https://github.com/ggml-org/llama.cpp/pull/21038#issuecomment-4146397570
-        //do {
-        //    nrot *= 2;
-        //} while (hparams.n_embd_head_v() % nrot == 0);
-        //nrot /= 2;
-
+    const int32_t nrot = get_attn_rot_v_n();
+    if (nrot > 0) {
         res = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, nrot, nrot);
         ggml_set_input(res);
         ggml_set_name(res, "attn_inp_v_rot");
@@ -3954,6 +3976,9 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
     if (dest_seq_id != -1) {
         // single sequence: avoid shrinking paged buffers right before restoring cell_count cells
         seq_rm_cells(dest_seq_id, -1, -1, /*allow_reclaim=*/ false);
+        if (cells.get_used() == 0) {
+            head = 0;
+        }
 
         llama_batch_allocr balloc(hparams.n_pos_per_embd());
 
@@ -4223,10 +4248,18 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
                     if (sinfo.is_contiguous()) {
                         flash_streamer->write_tokens(ikv, sinfo.head(), cell_count, k_bufs[ikv].data(), v_tmp.data());
                     } else {
-                        for (uint32_t i = 0; i < cell_count; ++i) {
-                            flash_streamer->write_tokens(ikv, sinfo.idxs[0][i], 1,
+                        uint32_t i = 0;
+                        while (i < cell_count) {
+                            const uint32_t run_pos = sinfo.idxs[0][i];
+                            uint32_t run_len = 1;
+                            while (i + run_len < cell_count &&
+                                   sinfo.idxs[0][i + run_len] == run_pos + run_len) {
+                                ++run_len;
+                            }
+                            flash_streamer->write_tokens(ikv, run_pos, run_len,
                                     k_bufs[ikv].data() + (size_t) i * stream_k_row_bytes,
                                     v_tmp.data() + (size_t) i * v_size_row);
+                            i += run_len;
                         }
                     }
                 } catch (const std::exception & e) {
@@ -4666,6 +4699,55 @@ size_t llama_kv_cache::estimate_flash_streaming_savings() const {
     return cur_backend > stream_ram ? cur_backend - stream_ram : 0;
 }
 
+size_t llama_kv_cache::compute_default_qsa_cache_bytes(
+        uint32_t k_row,
+        uint32_t v_row,
+        uint32_t block_tokens) const {
+    if (layers.empty() || kv_size_max == 0 || (k_row == 0 && v_row == 0)) {
+        return 0;
+    }
+    const uint64_t n_layers  = (uint64_t) layers.size();
+    const uint64_t row_bytes = (uint64_t) k_row + (uint64_t) v_row;
+    const uint64_t logical_full_kv_max = n_layers * (uint64_t) kv_size_max * row_bytes;
+    const uint64_t max_quarter_kv      = logical_full_kv_max / 4u;
+    if (max_quarter_kv == 0) {
+        return 0;
+    }
+
+    const uint32_t qsa_top_k = std::max<uint32_t>(hparams.indexer_top_k, 2048u);
+    const uint64_t ws_tokens = std::min<uint64_t>((uint64_t) kv_size_max, (uint64_t) qsa_top_k);
+
+    uint32_t min_qsa_r = 0;
+    for (const auto & layer : layers) {
+        const uint32_t il = layer.il;
+        if (il < hparams.dsv4_compress_ratios.size() && hparams.dsv4_compress_ratios[il] > 0) {
+            const uint32_t r = hparams.dsv4_compress_ratios[il];
+            min_qsa_r = (min_qsa_r == 0) ? r : std::min(min_qsa_r, r);
+        }
+    }
+    // Account for block-packing amplification (e.g. r=4 scattered blocks inside B=8 interleaved
+    // storage blocks -> up to 2x blocks touched per top-k token) plus multi-step reuse headroom.
+    // This sizes Qwen4 Q8_0 at 64-96 MiB and F16 (~80 MiB 1-step WS) at 120-128 MiB, preventing
+    // both paged-KV 1-page collapse (680 KiB) and F16 64 MiB Belady thrashing while remaining
+    // bounded by logical_full_kv_max / 4 and immediately reclaimable to 0 B under pressure.
+    const uint64_t pack_num = (min_qsa_r > 0 && block_tokens > min_qsa_r)
+        ? std::min<uint64_t>((uint64_t) block_tokens, 2u * (uint64_t) min_qsa_r)
+        : 1u;
+    const uint64_t pack_den = (min_qsa_r > 0 && block_tokens > min_qsa_r)
+        ? (uint64_t) min_qsa_r
+        : 1u;
+    const uint64_t reuse_num = (kv_size_max > 131072u) ? 2u : 3u;
+    const uint64_t reuse_den = (kv_size_max > 131072u) ? 1u : 2u;
+
+    const uint64_t ws_raw_bytes = n_layers * ws_tokens * row_bytes;
+    const uint64_t target_bytes = (ws_raw_bytes * pack_num * reuse_num) / (pack_den * reuse_den);
+
+    constexpr uint64_t kMinQsaCacheBytes =  64ull * 1024ull * 1024ull;
+    constexpr uint64_t kMaxQsaCacheBytes = 128ull * 1024ull * 1024ull;
+    const uint64_t clamped = std::min<uint64_t>(kMaxQsaCacheBytes, std::max<uint64_t>(kMinQsaCacheBytes, target_bytes));
+    return (size_t) std::min<uint64_t>(clamped, max_quarter_kv);
+}
+
 size_t llama_kv_cache::enable_flash_streaming(const std::string & backing_path) {
     if (!can_enable_flash_streaming() || backing_path.empty()) {
         return 0;
@@ -4716,16 +4798,14 @@ size_t llama_kv_cache::enable_flash_streaming(const std::string & backing_path) 
         cfg.block_tokens = kv_cfg.kv_offload_block_tokens;
     }
     // Auto-enable a bounded QSA Hot-Block RAM LRU cache when LLAMA_QWEN4_KV_QSA_CACHE_MB is not
-    // explicitly set: keeps the active ~2048-token QSA working set across all 10 FA layers resident
-    // in RAM (eliminating ~90-98% of cold random UFS reads during decode) and is immediately
-    // reclaimable to 0 bytes via release_flash_qsa_cache() under memory pressure.
-    if (!kv_cfg.qsa_cache_mb_set) {
-        constexpr size_t kDefaultStreamingQsaCacheUltraLong = 96u * 1024u * 1024u; // 96 MiB for >128K (256K..1M)
-        constexpr size_t kDefaultStreamingQsaCacheMax       = 64u * 1024u * 1024u; // <= 64 MiB for <=128K Tier-2
-        cfg.qsa_block_cache_bytes = (kv_size_max > 131072u)
-            ? kDefaultStreamingQsaCacheUltraLong
-            : std::min<size_t>(kDefaultStreamingQsaCacheMax, old_backend / 4u);
-    }
+    // explicitly set: sizes against the logical QSA working set (using kv_size_max, NOT currently
+    // allocated paged KV pages!) clamped to [64 MiB, 128 MiB] and bounded by logical_full_kv_max / 4.
+    // Always reclaimable to 0 bytes under pressure and restorable once RAM recovers.
+    const bool   qsa_env_disabled  = kv_cfg.qsa_cache_mb_set && (kv_cfg.qsa_cache_bytes == 0);
+    const size_t default_qsa_bytes = kv_cfg.qsa_cache_mb_set
+        ? kv_cfg.qsa_cache_bytes
+        : compute_default_qsa_cache_bytes(k_row, v_row, cfg.block_tokens);
+    cfg.qsa_block_cache_bytes = default_qsa_bytes;
 
     std::unique_ptr<llama_qwen4_kv_streamer> new_streamer;
     try {
@@ -4837,8 +4917,11 @@ size_t llama_kv_cache::enable_flash_streaming(const std::string & backing_path) 
     const size_t net_saved = old_backend - (new_backend + host_ram);
     {
         std::lock_guard<std::mutex> lk(flash_streamer_mu);
-        flash_streamer     = std::move(new_streamer);
-        flash_backing_path = backing_path;
+        flash_streamer              = std::move(new_streamer);
+        flash_backing_path          = backing_path;
+        qsa_cache_default_bytes     = default_qsa_bytes;
+        qsa_cache_env_disabled      = qsa_env_disabled;
+        qsa_cache_pressure_released = false;
         flash_streaming.store(true, std::memory_order_release);
         stream_saved_bytes.store(net_saved, std::memory_order_release);
     }
@@ -4939,6 +5022,7 @@ bool llama_kv_cache::disable_flash_streaming() {
 
     if (n_live > 0 && flash_streamer) {
         try {
+            flash_streamer->flush_dirty_tail_blocks();
             for (uint32_t ikv = 0; ikv < layers.size(); ++ikv) {
                 const auto view = flash_streamer->acquire_layer(ikv, n_live);
                 ggml_backend_tensor_set(layers[ikv].k, view.k_data, 0, (size_t) n_live * stream_k_row_bytes);
@@ -5014,6 +5098,27 @@ size_t llama_kv_cache::flash_streaming_qsa_cache_bytes() const {
         ? flash_streamer->qsa_cache_bytes() : 0;
 }
 
+size_t llama_kv_cache::flash_streaming_qsa_cache_capacity_bytes() const {
+    std::lock_guard<std::mutex> lk(flash_streamer_mu);
+    return (flash_streaming.load(std::memory_order_acquire) && flash_streamer)
+        ? flash_streamer->qsa_cache_capacity_bytes() : 0;
+}
+
+size_t llama_kv_cache::flash_streaming_qsa_cache_default_bytes() const {
+    std::lock_guard<std::mutex> lk(flash_streamer_mu);
+    return (flash_streaming.load(std::memory_order_acquire) && flash_streamer)
+        ? qsa_cache_default_bytes : 0;
+}
+
+size_t llama_kv_cache::flash_streaming_qsa_cache_restore_bytes() const {
+    std::lock_guard<std::mutex> lk(flash_streamer_mu);
+    if (!flash_streaming.load(std::memory_order_acquire) || !flash_streamer ||
+        qsa_cache_env_disabled || !qsa_cache_pressure_released) {
+        return 0;
+    }
+    return qsa_cache_default_bytes;
+}
+
 uint32_t llama_kv_cache::flash_streaming_staging_cap_tokens() const {
     std::lock_guard<std::mutex> lk(flash_streamer_mu);
     return (flash_streaming.load(std::memory_order_acquire) && flash_streamer)
@@ -5025,13 +5130,30 @@ size_t llama_kv_cache::release_flash_qsa_cache() {
     if (!flash_streaming.load(std::memory_order_acquire) || !flash_streamer) {
         return 0;
     }
-    const size_t freed = flash_streamer->qsa_cache_bytes();
+    const size_t freed    = flash_streamer->qsa_cache_bytes();
+    const size_t prev_cap = flash_streamer->qsa_cache_capacity_bytes();
     flash_streamer->set_qsa_cache_bytes(0);
+    if (!qsa_cache_env_disabled && prev_cap > 0) {
+        qsa_cache_pressure_released = true;
+    }
     const uint32_t alloc_cells = get_alloc_size();
     const size_t full_equiv = (size_t) layers.size() * (size_t) alloc_cells * (stream_k_row_bytes + stream_v_row_bytes);
     const size_t cur_ram    = stream_backend_bytes() + flash_streamer->staging_ram_bytes();
     stream_saved_bytes.store(full_equiv > cur_ram ? full_equiv - cur_ram : 0, std::memory_order_release);
     return freed;
+}
+
+size_t llama_kv_cache::restore_flash_qsa_cache() {
+    std::lock_guard<std::mutex> lk(flash_streamer_mu);
+    if (!flash_streaming.load(std::memory_order_acquire) || !flash_streamer ||
+        qsa_cache_env_disabled || !qsa_cache_pressure_released || qsa_cache_default_bytes == 0) {
+        return 0;
+    }
+    flash_streamer->set_qsa_cache_bytes(qsa_cache_default_bytes);
+    qsa_cache_pressure_released = false;
+    LLAMA_LOG_INFO("%s: restored Flash KV QSA hot-block LRU cache capacity to %.2f MiB\n",
+                   __func__, qsa_cache_default_bytes / (1024.0 * 1024.0));
+    return qsa_cache_default_bytes;
 }
 
 llama_qwen4_kv_streamer::stats llama_kv_cache::flash_streaming_stats() const {
@@ -5051,6 +5173,8 @@ llama_qwen4_kv_streamer::stats llama_kv_cache::flash_streaming_stats() const {
         out.qsa_cache_hits      += cur.qsa_cache_hits;
         out.qsa_cache_misses    += cur.qsa_cache_misses;
         out.qsa_cache_evictions += cur.qsa_cache_evictions;
+        out.fdatasync_calls     += cur.fdatasync_calls;
+        out.pwrite_syscalls     += cur.pwrite_syscalls;
         out.qsa_cache_bytes      = cur.qsa_cache_bytes;
     } else {
         out.qsa_cache_bytes      = 0;
@@ -5093,7 +5217,8 @@ void llama_kv_cache::stream_begin_ubatch(
         uint32_t          qsa_min_tokens,
         const llama_hparams & hp) {
     stream_io_error = false;
-    stream_active_n_live_before = n_live_before;
+    stream_active_n_live_before   = n_live_before;
+    stream_active_ubatch_n_tokens = ubatch_n_tokens;
     stream_active_written_runs.clear();
     stream_active_written_set.clear();
     stream_active_b2_layers.assign(layers.size(), false);
@@ -5399,6 +5524,9 @@ bool llama_kv_cache::stream_on_qsa_topk(int32_t il, ggml_tensor * top_k) {
         }
 
         const uint32_t slot_id = fa % 2u;
+        // Allow LRU warming for decode (B=1) and speculative verify (B<=16) even on cold verify
+        // batches with >1024 missed blocks, while bypassing LRU insertion on bulk prefill (u>=32).
+        const bool allow_lru_insert = (stream_active_ubatch_n_tokens <= 16u);
         const uint32_t max_blocks_per_chunk = std::max<uint32_t>(1u, kMaxQsaGatherTokens / std::max<uint32_t>(1u, r));
         if (!full_blocks.empty() || rem_is_tail) {
             bool tail_emitted = !rem_is_tail;
@@ -5414,7 +5542,7 @@ bool llama_kv_cache::stream_on_qsa_topk(int32_t il, ggml_tensor * top_k) {
                     tail_emitted     = true;
                 }
                 const auto view = flash_streamer->gather_qsa_blocks(
-                    fa, full_blocks.data() + b_off, nb, r, chunk_tail_start, chunk_tail_len, slot_id);
+                    fa, full_blocks.data() + b_off, nb, r, chunk_tail_start, chunk_tail_len, slot_id, allow_lru_insert);
                 std::vector<stream_cell_run> runs;
                 runs.reserve((size_t) nb + (chunk_tail_len > 0 ? 1u : 0u));
                 for (uint32_t k = 0; k < nb; ++k) {
@@ -5439,7 +5567,7 @@ bool llama_kv_cache::stream_on_qsa_topk(int32_t il, ggml_tensor * top_k) {
                     const uint32_t chunk_len = (uint32_t) std::min<size_t>(kMaxQsaGatherTokens, rem_cells.size() - t_off);
                     const uint32_t t_start   = rem_cells[t_off];
                     const auto view = flash_streamer->gather_qsa_blocks(
-                        fa, nullptr, 0, r, t_start, chunk_len, slot_id);
+                        fa, nullptr, 0, r, t_start, chunk_len, slot_id, allow_lru_insert);
                     std::vector<stream_cell_run> runs = { { t_start, chunk_len } };
                     scatter_runs(view, runs);
                 }
@@ -5450,7 +5578,7 @@ bool llama_kv_cache::stream_on_qsa_topk(int32_t il, ggml_tensor * top_k) {
             for (size_t r_off = 0; r_off < rem_cells.size(); r_off += kMaxQsaGatherTokens) {
                 const uint32_t n_rem = (uint32_t) std::min<size_t>(kMaxQsaGatherTokens, rem_cells.size() - r_off);
                 const auto view = flash_streamer->gather_qsa_blocks(
-                    fa, rem_cells.data() + r_off, n_rem, 1, 0, 0, slot_id);
+                    fa, rem_cells.data() + r_off, n_rem, 1, 0, 0, slot_id, allow_lru_insert);
                 std::vector<stream_cell_run> runs;
                 for (uint32_t k = 0; k < n_rem; ++k) {
                     const uint32_t c = rem_cells[r_off + k];
@@ -5524,5 +5652,6 @@ void llama_kv_cache::stream_end_ubatch() {
     stream_active_pre_done.clear();
     stream_active_post_done.clear();
     stream_active_b1_next.clear();
-    stream_active_n_live_before = 0;
+    stream_active_n_live_before   = 0;
+    stream_active_ubatch_n_tokens = 0;
 }

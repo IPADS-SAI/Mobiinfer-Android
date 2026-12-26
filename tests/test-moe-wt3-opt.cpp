@@ -695,6 +695,49 @@ static void test_speculative_defaults_policy() {
     using mobiinfer::default_draft_p_min;
     using mobiinfer::resolve_draft_p_min;
 
+    const bool gsq = mobiinfer::is_qwen4_gsq_q3k("/models/qwen4-35b-a3b-gsq-rco-q3k/models/qwen4-les-hexagon.gguf");
+    assert(gsq && !mobiinfer::use_q2k_layer_defaults(266338304, gsq));
+    assert(!mobiinfer::is_qwen4_gsq_q3k("/models/qwen4-35b-a3b-gsq-rco-q3k-copy/models/model.gguf"));
+    assert(mobiinfer::use_q2k_layer_defaults(266338304, false));
+    assert(!mobiinfer::use_q2k_layer_defaults(0, false));
+    assert(!mobiinfer::use_q2k_layer_defaults(300LL * 1024 * 1024, false));
+
+    // P1-4 Mix23 unified avg_layer_bytes check: L0=IQ3 (~333 MiB) but avg=259 MiB (< 300 MiB)
+    // must enable Q2_K layer defaults, matching moe_memory.h (no split-brain).
+    constexpr int64_t kMiB = 1024LL * 1024LL;
+    assert(mobiinfer::use_q2k_layer_defaults(333LL * kMiB, false, 40LL * 259LL * kMiB, 40));
+    assert(!mobiinfer::use_q2k_layer_defaults(333LL * kMiB, true, 40LL * 259LL * kMiB, 40));
+    assert(!mobiinfer::use_q2k_layer_defaults(333LL * kMiB, false, 40LL * 333LL * kMiB, 40));
+    assert(!mobiinfer::use_q2k_layer_defaults(333LL * kMiB, false, 0, 40));
+    assert(mobiinfer::use_q2k_layer_defaults(259LL * kMiB, false, 0, 40));
+    assert(mobiinfer::use_q2k_layer_defaults(259LL * kMiB, false, 40LL * 333LL * kMiB, 0));
+
+    // DSpine (CLSM-DFlash): default n_max = min(block_size - 1, 6), never forces p_min,
+    // never enables DFlash2/DSpark adaptive controller.
+    {
+        DraftDefaultsInput ds{};
+        ds.is_dspine = true;
+        ds.qwen4 = true;
+        ds.is_q2k_layer = true;
+        ds.cache_slots = 40;
+        assert(default_draft_n_max(ds) == 6); // default block_size=8 -> min(7, 6) = 6
+        ds.dspine_block_size = 8;
+        assert(default_draft_n_max(ds) == 6);
+        ds.dspine_block_size = 16;
+        assert(default_draft_n_max(ds) == 6);
+        ds.dspine_block_size = 6;
+        assert(default_draft_n_max(ds) == 5);
+        ds.dspine_block_size = 4;
+        assert(default_draft_n_max(ds) == 3);
+        ds.dspine_block_size = 2;
+        assert(default_draft_n_max(ds) == 1);
+        assert(default_draft_p_min(ds) == 0.0f);
+        assert(!mobiinfer::default_adaptive_draft_enabled(ds, false));
+        ds.is_q2k_layer = false;
+        assert(default_draft_p_min(ds) == 0.0f);
+        assert(!mobiinfer::default_adaptive_draft_enabled(ds, false));
+    }
+
     // Qwen4 DFlash2: Q2_K -> n_max=6 (narrow window 1..64 enables cum_p_sel 0.20);
     // Q3_K/Q4_K -> n_max=3 (partial cache 1..140 enables cum_p_sel 0.30).
     {
@@ -712,9 +755,9 @@ static void test_speculative_defaults_policy() {
         assert(mobiinfer::default_hc_group_norm(other) == 2);
         assert(default_draft_n_max(other) == 5);
         in.cache_slots = 172;
-        assert(default_draft_p_min(in) == 0.0f);
+        assert(default_draft_p_min(in) == 0.25f);
         in.cache_slots = 65;
-        assert(default_draft_p_min(in) == 0.0f);
+        assert(default_draft_p_min(in) == 0.25f);
         in.cache_slots = 64;
         assert(default_draft_p_min(in) == 0.20f);
         in.cache_slots = 40;
@@ -845,7 +888,45 @@ static void test_select_preferred_draft_policy() {
     assert(select_preferred_draft({"b-Dflash2-Q4_0.gguf", "a-Dflash2-Q4_0.gguf"}) == "a-Dflash2-Q4_0.gguf");
     assert(select_preferred_draft({"a-Dflash2-Q4_0.gguf", "b-Dflash2-Q4_0.gguf"}) == "a-Dflash2-Q4_0.gguf");
 
-    std::printf("[PASS] test_select_preferred_draft_policy (deterministic DSpark/DFlash Q4_0 > Q8_0)\n");
+    // P0-2 DSpine / DFlashSpine / CLSM takes highest priority over DSpark & DFlash
+    // even when filename contains "DFlash" substring (e.g. Qwen4-35B-A3B-DFlashSpine-IQ2.gguf).
+    const std::string dspine_iq2 = "Qwen4-35B-A3B-DFlashSpine-IQ2.gguf";
+    const std::string dspine_clsm = "qwen4-clsm-iq2.gguf";
+    assert(mobiinfer::is_draft_gguf_filename(dspine_iq2));
+    assert(mobiinfer::is_draft_gguf_filename(dspine_clsm));
+    assert(!mobiinfer::is_draft_gguf_filename("qwen4-les-hexagon.gguf"));
+    assert(select_preferred_draft({q4, dspine_iq2}) == dspine_iq2);
+    assert(select_preferred_draft({dspine_iq2, q4}) == dspine_iq2);
+    assert(select_preferred_draft({ds_q4, q4, dspine_iq2}) == dspine_iq2);
+    assert(select_preferred_draft({dspine_iq2, ds_q4, q4}) == dspine_iq2);
+    assert(select_preferred_draft({ds_q4, dspine_clsm}) == dspine_clsm);
+
+    // Spec classification: DFlashSpine filename & GGUF arch=="dspine" resolve to DSPINE, not DFLASH.
+    using mobiinfer::DraftSpecKind;
+    using mobiinfer::classify_draft_spec_kind;
+    assert(classify_draft_spec_kind("", "", dspine_iq2) == DraftSpecKind::DSPINE);
+    assert(classify_draft_spec_kind("", "dspine", q4) == DraftSpecKind::DSPINE);
+    assert(classify_draft_spec_kind("draft-dspine", "", "custom.gguf") == DraftSpecKind::DSPINE);
+    assert(classify_draft_spec_kind("dspine", "", "custom.gguf") == DraftSpecKind::DSPINE);
+    assert(classify_draft_spec_kind("clsm", "", "custom.gguf") == DraftSpecKind::DSPINE);
+    assert(classify_draft_spec_kind("", "dflash", q4) == DraftSpecKind::DFLASH);
+    assert(classify_draft_spec_kind("", "dflash", ds_q4) == DraftSpecKind::DSPARK);
+    assert(classify_draft_spec_kind("draft-dflash", "", "custom.gguf") == DraftSpecKind::DFLASH);
+    assert(classify_draft_spec_kind("draft-mtp", "", "custom.gguf") == DraftSpecKind::MTP);
+    assert(classify_draft_spec_kind("", "", "custom.gguf") == DraftSpecKind::UNKNOWN);
+
+    using mobiinfer::active_draft_family;
+    assert(active_draft_family(false, true, 6, "draft-dspark", ds_q4).empty());
+    assert(active_draft_family(true, false, 6, "draft-dspark", ds_q4).empty());
+    assert(active_draft_family(true, true, 0, "draft-dspark", ds_q4).empty());
+    assert(active_draft_family(true, true, 6, "", ds_q4).empty());
+    assert(active_draft_family(true, true, 6, "draft-dspark", ds_q4) == "draft-dspark");
+    assert(active_draft_family(true, true, 6, "draft-mtp", "") == "draft-mtp");
+    assert(active_draft_family(true, true, 6, "draft-dspine", dspine_iq2) == "draft-dflashspine");
+    assert(active_draft_family(true, true, 6, "draft-dspine", "DFlashSpine/DSpine2-b8.gguf") == "draft-dspine");
+    assert(active_draft_family(true, true, 6, "draft-dflash", dspine_iq2) == "draft-dflash");
+
+    std::printf("[PASS] test_select_preferred_draft_policy (deterministic DSpine > DSpark > DFlash, Q4_0 > Q8_0)\n");
 }
 
 static void test_adaptive_speculative_controller() {
@@ -973,6 +1054,8 @@ static void test_adaptive_speculative_controller() {
         DraftDefaultsInput q4q3{};
         q4q3.is_dflash = true; q4q3.qwen4 = true; q4q3.is_q2k_layer = false;
         assert(default_adaptive_draft_enabled(q4q3));
+        assert(!default_adaptive_draft_enabled(q4q3, /*gsq_sm8850=*/true));
+        assert(default_draft_n_max(q4q3) == 3);
         assert(default_adaptive_draft_n_base(q4q3, 10200) == 5);
         assert(default_adaptive_draft_n_base(q4q3, 7200) == 5);
         assert(default_adaptive_draft_n_base(q4q3, 6500) == 3);
@@ -1028,6 +1111,17 @@ static void test_adaptive_speculative_controller() {
         constexpr int64_t kGiB = 1024LL * 1024LL * 1024LL;
         const auto wm16 = resolve_default_chunk_watermarks(15LL * kGiB, /*kv_streaming=*/false);
         assert(wm16.shrink_low_mb == 1200 && wm16.grow_high_mb == 1550 && wm16.shrink_low_mb < wm16.grow_high_mb);
+        assert(prompt_checkpoint_budget_bytes(-1, 950) == SIZE_MAX);
+        assert(prompt_checkpoint_budget_bytes(619, 950) == 0);
+        assert(prompt_checkpoint_budget_bytes(950, 950) == 0);
+        assert(prompt_checkpoint_budget_bytes(951, 950) == 1024 * 1024);
+        assert(prompt_checkpoint_budget_bytes(1051, 1024) == 27 * 1024 * 1024);
+        assert(prompt_checkpoint_budget_bytes(INT64_MAX, 950) == SIZE_MAX);
+        const auto q3k16 = resolve_default_chunk_watermarks(15LL * kGiB, false, true);
+        assert(q3k16.shrink_low_mb == 1600 && q3k16.grow_high_mb == 1950);
+        assert(resolve_default_chunk_watermarks(15LL * kGiB, true, true).grow_high_mb == 2400);
+        assert(resolve_default_chunk_watermarks(11LL * kGiB, false, true).shrink_low_mb == 950);
+        assert(resolve_default_chunk_watermarks(23LL * kGiB, false, true).shrink_low_mb == 1200);
         const auto wm16_stream = resolve_default_chunk_watermarks(15LL * kGiB, /*kv_streaming=*/true);
         assert(wm16_stream.shrink_low_mb == 1600 && wm16_stream.grow_high_mb == 2400);
 

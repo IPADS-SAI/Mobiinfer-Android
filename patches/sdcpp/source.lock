@@ -1,0 +1,87 @@
+{
+  "prepare_version": 1,
+  "sd_commit": "be486498eadc29dc3cd234d944c2180ed42b1415",
+  "ggml_commit": "a5915eb0e47adef21c3f25b889a008925ea838c2",
+  "base_tree": "602498e78d1b02dc6cbaf634ed1fe3e4acf9b819",
+  "compat_patch_count": 5,
+  "compat_tree": "55d525b7ef347ac7d739548d36bcb9c8cf25e659",
+  "source_tree": "fb60f63aee7cb95f3cdf6ea72c7c0ab14461933d",
+  "series_file": "series",
+  "series_sha256": "e26e163808b9df684d62b36394ed5d4f92f100025f2a68f95702502fa34f4710",
+  "patches": [
+    {
+      "name": "10-ggml-core.patch",
+      "sha256": "01d41892a10b04210e52868012c680ec28e8722391b641962dca543d9a5f2348"
+    },
+    {
+      "name": "20-ggml-hexagon.patch",
+      "sha256": "372abd5f74b0f02b2f4cb162aa9ed2c02e8fbe9eed7f0428fcaa5177e3e9fe36"
+    },
+    {
+      "name": "30-sd-runtime.patch",
+      "sha256": "70ca8fc79546d3e3e8a59a9ebd57ca53ce86ec25145e4c81ecd9329fdd9976a4"
+    },
+    {
+      "name": "40-sd-model.patch",
+      "sha256": "14d857d7d293fda91722d6ab6572865e34e36a4a2cd36103ef4c1b228b0abfde"
+    },
+    {
+      "name": "50-sd-api-pipeline.patch",
+      "sha256": "181fab7865e1526709056ee86102be377a7e8e8091dcfd4bdde1a787b2421932"
+    },
+    {
+      "name": "60-sd-moe-context.patch",
+      "sha256": "bcade30319f382a2f5a9ef13e4913c08cec35c29489f0c10fb9808ca89c22b3d"
+    },
+    {
+      "name": "70-sd-moe-llada2.patch",
+      "sha256": "4d3f48ae1728436929da14d44a490a85b648ffda72632e80162f10a62c35a7f7"
+    },
+    {
+      "name": "80-ggml-hexagon-dma64.patch",
+      "sha256": "072ab0c242b4b885e325f92c19e23f0fdf4b36970ccb178a339c252b27c29fac"
+    },
+    {
+      "name": "85-ggml-sched-inplace-view.patch",
+      "sha256": "4e67cae3dd163ee3273d0d672c507e0459f5007a22c8a97489eac0e8b4338124"
+    },
+    {
+      "name": "90-ggml-hexagon-memory-policy.patch",
+      "sha256": "0671a90659582a6fda31f31a5c3b8b2ea82a93d67b7913d7757ec0905d77c739"
+    },
+    {
+      "name": "95-hexagon-weight-budget.patch",
+      "sha256": "65e3feec060faf53a017eebe48d1fd68063d8297b305fbb7da24bcff828d7e28"
+    },
+    {
+      "name": "96-sdcpp-config-isolation-and-abi.patch",
+      "sha256": "99c6875e815edf87bd17b84eeb03897924de2655d6f987b735e674d1fde223a4"
+    },
+    {
+      "name": "97-hexagon-imagegen-kernels.patch",
+      "sha256": "35be450e27e55dfa213695ce1aaf4e1f2623d868668f643a5e9a720b1336c3bf"
+    },
+    {
+      "name": "98-sdcpp-runtime-prefetch-and-cache.patch",
+      "sha256": "f2c3a34d0a079058d2ba5e66778976d5d1ce8d7870accfb5cc9f3b44c3654414"
+    },
+    {
+      "name": "99-hexagon-moss-v81-fusions.patch",
+      "sha256": "73a4d11deb7afe34078d743c6f8b2203c4ba6f9b33d51de5f8d6586acb13c1bb"
+    },
+    {
+      "name": "100-wan-vae-single-frame-2d-conv.patch",
+      "sha256": "5d22e8cb50f5eecb55e1ac60d9eac1041e982994309de8954583e790798842fc"
+    },
+    {
+      "name": "101-hexagon-unsupported-revision.patch",
+      "sha256": "4b7ca726728eb4d20e96b749e3b67d16caefd73f21e154ece95ec183dbdbd4a5"
+    }
+  ],
+  "features": {
+    "build_server": false,
+    "webp": false,
+    "webm": false,
+    "moe_bridge": true
+  }
+}

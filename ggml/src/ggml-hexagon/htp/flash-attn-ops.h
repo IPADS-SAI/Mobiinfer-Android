@@ -34,6 +34,8 @@ enum htp_fa_kernel_type {
 
 // Multicore: gcd(n_kv_heads, N) teams own the KV heads, team members share the Q-blocks
 #define HTP_FA_FLAG_TEAM_SPLIT 0x01
+// Emit CLSM QSA stats [2*n_heads, B] F32 (p_sink, tanh(0.1 * lse_kv)) to dsts[1]
+#define HTP_FA_FLAG_QSA_STATS  0x02
 
 static inline void htp_fa_mdev_teams(uint32_t n_kv_heads, uint32_t mdev_count, bool head_split,
                                      uint32_t * n_teams, uint32_t * team_size) {
@@ -302,7 +304,9 @@ static inline void hvx_fa_vtcm_layout_build(struct hvx_fa_vtcm_layout * L,
     VTCM_LAYOUT_ALLOC(off, off_k, size_k_block * 2 * n_hvx);
     VTCM_LAYOUT_ALLOC(off, off_v, size_v_block * 2 * n_hvx);
     VTCM_LAYOUT_ALLOC_OPTIONAL(off, off_m, size_m_block * HVX_FA_DMA_CACHE_SIZE * n_hvx, has_mask);
-    VTCM_LAYOUT_ALLOC(off, off_a, size_vkq_acc * n_hvx);
+    // Allocate 2 * n_hvx accumulator blocks so each HVX thread has up to 2 zero-copy
+    // Split-K partial VKQ32 slots (start-of-range tail + end-of-range head) in VTCM.
+    VTCM_LAYOUT_ALLOC(off, off_a, size_vkq_acc * 2 * n_hvx);
     VTCM_LAYOUT_ALLOC_OPTIONAL(off, off_sinks, size_sinks, has_sinks);
 
     L->size_q_block = size_q_block;
@@ -391,7 +395,7 @@ static inline int hmx_fa_find_chunk_size(size_t * Br_out,
                 // This Bc fits for this Br!
                 const size_t q_blocks       = (qo_len + Br - 1) / Br;
                 const size_t kv_blocks      = (kv_len + Bc - 1) / Bc;
-                const size_t actual_hvx     = (kv_blocks >= 3 && n_hvx >= 2) ? n_hvx : 1;
+                const size_t actual_hvx     = n_hvx;
                 const size_t n_rows_g       = Br * gqa_factor;
                 const size_t n_row_vec_cnt  = (n_rows_g + 63) / 64;
                 const size_t n_use          = n_row_vec_cnt < actual_hvx ? n_row_vec_cnt : actual_hvx;

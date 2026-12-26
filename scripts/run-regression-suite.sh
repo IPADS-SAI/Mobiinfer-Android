@@ -18,29 +18,75 @@ set -euo pipefail
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO_ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
 
-# Curated offline host CTest regex (zero network/model downloads).
-DEFAULT_CTEST_REGEX='^test-(moe-|kv-|qwen4-|qwen35-|minicpm5-moe|paged-kv-|server-|htp-|opbuf-|hexagon-|context-runtime-config|sched-graph-cache|chunk-pager-|spec-|gdn-|sampling-248k-fast|dspark-shortlist|perf-timer-mid-decode-sync|android-env-guard|load-mode-params)'
+# Single-source CTest label selector (defined in tests/CMakeLists.txt).
+DEFAULT_CTEST_LABEL='^mobi-l0$'
+
+# Pure-host Hexagon unit/contract test scripts (no Hexagon SDK, simulator, or sdcpp submodule).
+# Verified statically against ggml/src/ggml-hexagon/tests/run-*.sh by check-static-guards.py (G7).
+HEXAGON_HOST_TEST_SCRIPTS=(
+    ggml/src/ggml-hexagon/tests/run-attn-gate-norm-rope-fusion-test.sh
+    ggml/src/ggml-hexagon/tests/run-ddtree-stage4-fusion-test.sh
+    ggml/src/ggml-hexagon/tests/run-decode-mulmat-opt-test.sh
+    ggml/src/ggml-hexagon/tests/run-dflash2-opt-test.sh
+    ggml/src/ggml-hexagon/tests/run-fa-dispatch-kparams-test.sh
+    ggml/src/ggml-hexagon/tests/run-fusion-vtcm-quickwins-test.sh
+    ggml/src/ggml-hexagon/tests/run-gallocr-fusion-coverage-test.sh
+    ggml/src/ggml-hexagon/tests/run-gdn-gate-prep-test.sh
+    ggml/src/ggml-hexagon/tests/run-get-rows-transpose-fusion-test.sh
+    ggml/src/ggml-hexagon/tests/run-graph-cache-test.sh
+    ggml/src/ggml-hexagon/tests/run-hc-pre-v85-mm-fusion-test.sh
+    ggml/src/ggml-hexagon/tests/run-hc-small-ops-fusion-test.sh
+    ggml/src/ggml-hexagon/tests/run-htp-vmem-evict-test.sh
+    ggml/src/ggml-hexagon/tests/run-k8-swiglu-mmid-fusion-test.sh
+    ggml/src/ggml-hexagon/tests/run-moe-router-fusion-test.sh
+    ggml/src/ggml-hexagon/tests/run-oppoll-hint-test.sh
+    ggml/src/ggml-hexagon/tests/run-p1i-dsp-shaping-test.sh
+    ggml/src/ggml-hexagon/tests/run-prefill-wave2-fusion-test.sh
+    ggml/src/ggml-hexagon/tests/run-q2k-4row-hvx-test.sh
+    ggml/src/ggml-hexagon/tests/run-qsa-longctx-fusion-test.sh
+    ggml/src/ggml-hexagon/tests/run-repack-cache-guard-test.sh
+    ggml/src/ggml-hexagon/tests/run-repack-unaligned-k-test.sh
+    ggml/src/ggml-hexagon/tests/run-shexp-vtcm-pin-test.sh
+    ggml/src/ggml-hexagon/tests/run-slab-nx-colocated-fusion-test.sh
+    ggml/src/ggml-hexagon/tests/run-swiglu-mmid-fusion-test.sh
+    ggml/src/ggml-hexagon/tests/run-top-k-mask-fusion-test.sh
+    ggml/src/ggml-hexagon/tests/run-wide-chunk-routes-test.sh
+    ggml/src/ggml-hexagon/tests/run-wire-contract-test.sh
+)
+
+# Pure-host Android C++ header unit test scripts (no Android NDK or device required).
+ANDROID_CPP_HOST_TEST_SCRIPTS=(
+    Android-App/MobiInfer-Android/app/src/main/cpp/tests/run-ddtree-config-test.sh
+    Android-App/MobiInfer-Android/app/src/main/cpp/tests/run-jni-c-abi-guard-test.sh
+    Android-App/MobiInfer-Android/app/src/main/cpp/tests/run-jni-utf8-test.sh
+)
 
 TIERS=""
 DRY_RUN=0
 JSON_OUT=""
 BUILD_DIR="$REPO_ROOT/build-regression-host"
 CONFIGURE_HOST=0
-CTEST_REGEX="$DEFAULT_CTEST_REGEX"
+CTEST_LABEL="$DEFAULT_CTEST_LABEL"
+CTEST_LABEL_EXPLICIT=0
+CTEST_REGEX=""
 BUILD_JOBS="${JOBS:-4}"
 SKIP_CPP=0
+SKIP_HOST_SCRIPTS=0
 SKIP_ANDROID=0
 SKIP_PYTHON=0
 
 HTP_LIB_DIR="$REPO_ROOT/Android-App/MobiInfer-Android/app/src/main/jniLibs/arm64-v8a"
 HTP_ARCHS="v73,v75,v79,v81,v85"
 OBJDUMP_BIN=""
+L1_SIM=0
+L1_SIM_JOBS="8"
 
 SERIAL="${ANDROID_SERIAL:-}"
 ADB_PORT="${ANDROID_ADB_SERVER_PORT:-5037}"
 OUT_DIR=""
 
-# L2 (KV-first elastic pressure) options
+# L2 (KV-first elastic pressure & device regression) options
+L2_SUITE=""
 L2_ARM="B"
 L2_ARM_LABEL="B_kv_first"
 L2_MODEL="qwen4-35b-a3b-q2k"
@@ -48,6 +94,7 @@ L2_KV_TYPE="q8_0"
 L2_SCENARIOS="1,2,3,4"
 L2_BENCH_BUILD_DIR="$REPO_ROOT/build-bench"
 L2_WITH_UFS=0
+L2_VISION_CASE=""
 
 # L3 (Foreground coexistence) options
 L3_HTP_ARCH="81"
@@ -76,9 +123,11 @@ Common options:
 L0 (Offline Fast Gate) options:
   --build-dir <dir>        Host CMake build directory (default: ./build-regression-host)
   --configure-host         Configure & build matching host CTest targets if needed
-  --ctest-regex <regex>    CTest -R filter regex (default: curated fast offline subset)
-  --jobs <n>               Parallel jobs for host build/ctest (default: $JOBS or 4)
-  --skip-cpp               Skip host C++ CTests
+  --ctest-label <regex>    CTest -L label filter regex (default: ^mobi-l0$)
+  --ctest-regex <regex>    Optional CTest -R name filter regex (overrides default -L unless --ctest-label is also passed)
+  --jobs <n>               Parallel jobs for host build/ctest/scripts (default: $JOBS or 4)
+  --skip-cpp               Skip host C++ CTests and standalone C++ host scripts
+  --skip-host-scripts      Skip standalone pure-host Hexagon & Android C++ scripts
   --skip-android           Skip Android JVM unit tests (:app:testDebugUnitTest)
   --skip-python            Skip offline Python & bench shell tests
 
@@ -87,17 +136,26 @@ L1 (HTP ABI / ELF Gate) options:
                            (default: Android-App/MobiInfer-Android/app/src/main/jniLibs/arm64-v8a)
   --htp-archs <csv>        Architectures to audit (default: v73,v75,v79,v81,v85)
   --objdump <path>         Path to hexagon-llvm-objdump (auto-detected via HEXAGON_TOOLS_ROOT/PATH)
+  --sim                    Discover & run ggml/src/ggml-hexagon/tests/run-*-sim-test.sh in parallel
+                           when HEXAGON_SDK_ROOT is set (skips gracefully if SDK is missing)
+  --sim-jobs <n>           Parallel jobs for L1 --sim scripts (default: 8)
 
-L2 (Device Elastic Pressure Gate) & L3 (Device Coexistence Gate) options:
+L2 (Device Elastic Pressure / Device Regression Gate) & L3 (Device Coexistence Gate) options:
   --serial <serial>        ADB device serial (default: $ANDROID_SERIAL)
   --adb-port <port>        ADB server port (default: ${ANDROID_ADB_SERVER_PORT:-5037})
   --out-dir <dir>          Host artifact output directory (required for L2/L3 execution)
+  --l2-suite <suite>       Delegate L2 to bench/device_regress/run_device_regress.py
+                           (quick|text_spec|longctx_kvsnap|vlm|imagegen|android_ui|full)
   --kv-arm <A|B>           L2 arm selector (default: B)
   --kv-arm-label <label>   L2 arm label (default: B_kv_first)
   --kv-model <id>          L2 model identifier (default: qwen4-35b-a3b-q2k)
   --kv-type <q8_0|f16>     L2 KV cache type (default: q8_0)
   --scenarios <csv>        L2 scenario list (default: 1,2,3,4)
   --bench-build-dir <dir>  L2 ARM64 bench binaries dir (default: ./build-bench)
+  --vision-only            Run only the L2 Local API image regression on a dedicated
+                           installation (ANDROID_TEST_PACKAGE defaults to com.mobiinfer.demo.test)
+  --vision-recovery-only   Run only the L2 unreadable image and over-context recovery regression
+  --vision-long-only       Run only the L2 Qwen4 Q4_0 long history and four-image regression
   --with-ufs-bench         Also run L2 cold-UFS microbenchmark before e2e
   --htp-arch <num>         L3 Hexagon HTP arch suffix (default: 81)
   --model-profile <name>   L3 mobiinfer_cli.sh profile: minicpm47|qwen4 (default: qwen4)
@@ -119,17 +177,22 @@ while [[ $# -gt 0 ]]; do
         --json-out)        JSON_OUT="${2:-}"; shift 2 ;;
         --build-dir)       BUILD_DIR="${2:-}"; shift 2 ;;
         --configure-host)  CONFIGURE_HOST=1; shift ;;
+        --ctest-label)     CTEST_LABEL="${2:-}"; CTEST_LABEL_EXPLICIT=1; shift 2 ;;
         --ctest-regex)     CTEST_REGEX="${2:-}"; shift 2 ;;
         --jobs)            BUILD_JOBS="${2:-}"; shift 2 ;;
         --skip-cpp)        SKIP_CPP=1; shift ;;
+        --skip-host-scripts) SKIP_HOST_SCRIPTS=1; shift ;;
         --skip-android)    SKIP_ANDROID=1; shift ;;
         --skip-python)     SKIP_PYTHON=1; shift ;;
         --htp-lib-dir)     HTP_LIB_DIR="${2:-}"; shift 2 ;;
         --htp-archs)       HTP_ARCHS="${2:-}"; shift 2 ;;
         --objdump)         OBJDUMP_BIN="${2:-}"; shift 2 ;;
+        --sim)             L1_SIM=1; shift ;;
+        --sim-jobs)        L1_SIM_JOBS="${2:-}"; shift 2 ;;
         --serial)          SERIAL="${2:-}"; shift 2 ;;
         --adb-port)        ADB_PORT="${2:-}"; shift 2 ;;
         --out-dir)         OUT_DIR="${2:-}"; shift 2 ;;
+        --l2-suite)        L2_SUITE="${2:-}"; shift 2 ;;
         --kv-arm)          L2_ARM="${2:-}"; shift 2 ;;
         --kv-arm-label)    L2_ARM_LABEL="${2:-}"; shift 2 ;;
         --kv-model)        L2_MODEL="${2:-}"; shift 2 ;;
@@ -137,6 +200,9 @@ while [[ $# -gt 0 ]]; do
         --scenarios)       L2_SCENARIOS="${2:-}"; shift 2 ;;
         --bench-build-dir) L2_BENCH_BUILD_DIR="${2:-}"; shift 2 ;;
         --with-ufs-bench)  L2_WITH_UFS=1; shift ;;
+        --vision-only)     L2_VISION_CASE=short; shift ;;
+        --vision-long-only) L2_VISION_CASE=long; shift ;;
+        --vision-recovery-only) L2_VISION_CASE=recovery; shift ;;
         --htp-arch)        L3_HTP_ARCH="${2:-}"; shift 2 ;;
         --model-profile)   L3_MODEL_PROFILE="${2:-}"; shift 2 ;;
         --decode-window)   L3_DECODE_WINDOW="${2:-}"; shift 2 ;;
@@ -236,6 +302,83 @@ run_check() {
     fi
 }
 
+run_parallel_scripts() {
+    local tier="$1"
+    local name="$2"
+    local jobs="$3"
+    shift 3
+    local scripts=("$@")
+    local cmd_display="parallel(jobs=$jobs) ${#scripts[@]} scripts: ${scripts[*]}"
+
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+        printf '[DRY-RUN][%s] %-36s : %s\n' "$tier" "$name" "$cmd_display"
+        record_result "$tier" "$name" "dry_run" "0" "$cmd_display"
+        return 0
+    fi
+
+    printf '[RUN][%s] %s (%d scripts, jobs=%s)\n' "$tier" "$name" "${#scripts[@]}" "$jobs"
+    local t0 t1 elapsed rc=0
+    t0=$(date +%s%N)
+    if (cd "$REPO_ROOT" && python3 -B - "$jobs" "${scripts[@]}" <<'PY'
+import concurrent.futures
+import os
+import subprocess
+import sys
+import time
+
+jobs = max(1, int(sys.argv[1]))
+scripts = sys.argv[2:]
+if not scripts:
+    print("ERROR: empty host script suite", file=sys.stderr)
+    sys.exit(1)
+
+def run_one(rel: str):
+    t0 = time.monotonic()
+    if not os.path.isfile(rel):
+        return rel, 127, 0.0, f"missing script: {rel}"
+    proc = subprocess.run(["bash", rel], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    return rel, proc.returncode, time.monotonic() - t0, proc.stdout
+
+failures = []
+with concurrent.futures.ThreadPoolExecutor(max_workers=min(jobs, len(scripts))) as ex:
+    for rel, code, dt, out in ex.map(run_one, scripts):
+        if code == 0:
+            print(f"  [PASS] ({dt:5.2f}s) {rel}")
+        else:
+            print(f"  [FAIL] ({dt:5.2f}s, rc={code}) {rel}", file=sys.stderr)
+            failures.append((rel, code, out))
+
+if failures:
+    for rel, code, out in failures:
+        print(f"--- Output of failed script {rel} (rc={code}) ---", file=sys.stderr)
+        print(out.rstrip(), file=sys.stderr)
+    sys.exit(1)
+PY
+    ); then
+        rc=0
+    else
+        rc=$?
+    fi
+    t1=$(date +%s%N)
+    elapsed=$(python3 -c "print(($t1 - $t0) / 1e9)")
+
+    if [[ "$rc" -eq 0 ]]; then
+        printf '[PASS][%s] %-36s (%.2fs)\n' "$tier" "$name" "$elapsed"
+        record_result "$tier" "$name" "pass" "$elapsed" "$cmd_display"
+    else
+        printf '[FAIL][%s] %-36s (rc=%d, %.2fs)\n' "$tier" "$name" "$rc" "$elapsed" >&2
+        record_result "$tier" "$name" "fail" "$elapsed" "$cmd_display" "rc=$rc"
+        OVERALL_FAIL=1
+    fi
+}
+
+run_host_script_suite() {
+    local tier="$1"
+    local name="$2"
+    shift 2
+    run_parallel_scripts "$tier" "$name" "$BUILD_JOBS" "$@"
+}
+
 resolve_objdump() {
     if [[ -n "$OBJDUMP_BIN" ]]; then
         echo "$OBJDUMP_BIN"
@@ -254,6 +397,14 @@ resolve_objdump() {
 
 run_tier_l0() {
     if [[ "$SKIP_PYTHON" -eq 0 ]]; then
+        # The service helpers use Linux network ioctls. Model-backed runners
+        # and Android instrumentation remain opt-in (tests/moe-runtime.md).
+        if [[ "$(uname -s)" == Linux ]]; then
+            run_check L0 "runtime_service_protocol" \
+                "python3 -B tools/server/tests/runtime-services/check_protocol.py"
+        fi
+        run_check L0 "release_tag_guard" "bash scripts/test-release-tag-guard.sh"
+        run_check L0 "release_apk_guard" "python3 -B tools/imagegen/test_check_release_apk.py"
         run_check L0 "coexistence_unittest" \
             "cd bench/coexistence && python3 -B -m unittest -v test_mobiinfer.py"
         run_check L0 "coexistence_plan" \
@@ -268,6 +419,23 @@ run_tier_l0() {
             "python3 -B bench/accuracy/run_accuracy_bench.py self-test && python3 -B -m unittest -v bench/accuracy/test_accuracy_bench.py"
         run_check L0 "bench_speed_selftest" \
             "python3 -B bench/speed/run_speed_bench.py self-test && python3 -B -m unittest -v bench/speed/test_speed_bench.py"
+        run_check L0 "bench_t2i_selftest" \
+            "python3 -B bench/t2i/run_t2i_bench.py --self-test && python3 -B -m unittest -v bench/t2i/test_t2i_bench.py"
+        run_check L0 "bench_device_regress_unittest" \
+            "python3 -B -m unittest -v bench/device_regress/test_device_regress.py"
+        run_check L0 "bench_qwen4_multiturn_unittest" \
+            "cd bench/qwen4-multiturn && python3 -B -m unittest -v test_run.py"
+        run_check L0 "tools_imagegen_prepare_sdcpp" \
+            "python3 -B -m unittest -v tools/imagegen/test_prepare_sdcpp.py"
+        # tools/moe/test_solve_k.py is excluded (stale import format_vs_base/plan_scenario absent from solve_k.py).
+        run_check L0 "tools_moe_unittests" \
+            "python3 -B -m unittest -v tools/moe/test_analyze_host_bubbles.py tools/moe/test_analyze_rtt.py tools/moe/test_fw_probe.py tools/moe/test_gate_diff.py tools/moe/test_pack_hexagon.py tools/moe/test_reorder_experts_hotcold.py tools/moe/test_sdcpp_experts.py tools/moe/test_strip_experts.py tools/moe/test_verify_io.py"
+        run_check L0 "tools_moe_bench_unittests" \
+            "cd tools/moe/bench && python3 -B -m unittest discover -s . -p 'test_*.py' -v"
+        run_check L0 "tools_moe_ptq_unittests" \
+            "python3 -B -m unittest -v tools/moe/ptq/test_nl_packers.py"
+        run_check L0 "tools_residual_proj_unittest" \
+            "python3 -B -m unittest -v tools/residual_proj/test_extract_residual_proj.py"
     else
         record_result L0 "offline_python_and_shell" "skipped" "0" "" "--skip-python"
     fi
@@ -280,25 +448,44 @@ run_tier_l0() {
     fi
 
     if [[ "$SKIP_CPP" -eq 0 ]]; then
+        local ctest_filter_args=""
+        if [[ -n "$CTEST_REGEX" && "$CTEST_LABEL_EXPLICIT" -eq 0 ]]; then
+            ctest_filter_args="-R $(printf '%q' "$CTEST_REGEX")"
+        elif [[ -n "$CTEST_REGEX" ]]; then
+            ctest_filter_args="-L $(printf '%q' "$CTEST_LABEL") -R $(printf '%q' "$CTEST_REGEX")"
+        else
+            ctest_filter_args="-L $(printf '%q' "$CTEST_LABEL")"
+        fi
+
         local cpp_cmd
         if [[ "$CONFIGURE_HOST" -eq 1 ]]; then
             cpp_cmd=$(cat <<EOF
 cmake -S . -B $(printf '%q' "$BUILD_DIR") -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
     -DGGML_NATIVE=OFF -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_EXAMPLES=OFF \
     -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_SERVER=ON -DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF && \
-mapfile -t _reg_targets < <(ctest --test-dir $(printf '%q' "$BUILD_DIR") -N -R $(printf '%q' "$CTEST_REGEX") \
+mapfile -t _reg_targets < <(ctest --test-dir $(printf '%q' "$BUILD_DIR") -N $ctest_filter_args \
     | awk '/Test[[:space:]]+#[0-9]+:/ {print \$NF}' | grep -v '^test-moe-profile-generator\$' || true) && \
-if [ "\${#_reg_targets[@]}" -eq 0 ]; then echo "No CTest targets matched regex" >&2; exit 1; fi && \
+if [ "\${#_reg_targets[@]}" -eq 0 ]; then echo "No CTest targets matched filter: $ctest_filter_args" >&2; exit 1; fi && \
 cmake --build $(printf '%q' "$BUILD_DIR") --parallel $(printf '%q' "$BUILD_JOBS") --target "\${_reg_targets[@]}" && \
-ctest --test-dir $(printf '%q' "$BUILD_DIR") --parallel $(printf '%q' "$BUILD_JOBS") --output-on-failure --no-tests=error -R $(printf '%q' "$CTEST_REGEX")
+ctest --test-dir $(printf '%q' "$BUILD_DIR") --parallel $(printf '%q' "$BUILD_JOBS") --output-on-failure --no-tests=error $ctest_filter_args
 EOF
 )
         else
-            cpp_cmd="test -d $(printf '%q' "$BUILD_DIR") || { echo 'ERROR: host build dir not found: $BUILD_DIR (pass --build-dir, --configure-host, or --skip-cpp)' >&2; exit 1; }; ctest --test-dir $(printf '%q' "$BUILD_DIR") --parallel $(printf '%q' "$BUILD_JOBS") --output-on-failure --no-tests=error -R $(printf '%q' "$CTEST_REGEX")"
+            cpp_cmd="test -d $(printf '%q' "$BUILD_DIR") || { echo 'ERROR: host build dir not found: $BUILD_DIR (pass --build-dir, --configure-host, or --skip-cpp)' >&2; exit 1; }; ctest --test-dir $(printf '%q' "$BUILD_DIR") --parallel $(printf '%q' "$BUILD_JOBS") --output-on-failure --no-tests=error $ctest_filter_args"
         fi
         run_check L0 "host_cpp_ctests" "$cpp_cmd"
+
+        if [[ "$SKIP_HOST_SCRIPTS" -eq 0 ]]; then
+            run_host_script_suite L0 "android_cpp_host_scripts" "${ANDROID_CPP_HOST_TEST_SCRIPTS[@]}"
+            run_host_script_suite L0 "hexagon_host_unit_scripts" "${HEXAGON_HOST_TEST_SCRIPTS[@]}"
+        else
+            record_result L0 "android_cpp_host_scripts" "skipped" "0" "" "--skip-host-scripts"
+            record_result L0 "hexagon_host_unit_scripts" "skipped" "0" "" "--skip-host-scripts"
+        fi
     else
         record_result L0 "host_cpp_ctests" "skipped" "0" "" "--skip-cpp"
+        record_result L0 "android_cpp_host_scripts" "skipped" "0" "" "--skip-cpp"
+        record_result L0 "hexagon_host_unit_scripts" "skipped" "0" "" "--skip-cpp"
     fi
 }
 
@@ -425,6 +612,22 @@ run_tier_l1() {
             OVERALL_FAIL=1
         fi
     fi
+
+    if [[ "$L1_SIM" -eq 1 ]]; then
+        local sim_scripts=()
+        mapfile -t sim_scripts < <(cd "$REPO_ROOT" && LC_ALL=C ls -1 ggml/src/ggml-hexagon/tests/run-*-sim-test.sh 2>/dev/null | sort)
+        if [[ "${#sim_scripts[@]}" -eq 0 ]]; then
+            echo "WARN: no ggml/src/ggml-hexagon/tests/run-*-sim-test.sh scripts found; skipping" >&2
+            record_result L1 "htp_hexagon_sim_tests" "skipped" "0" "" "no sim test scripts found"
+        elif [[ "$DRY_RUN" -eq 1 ]]; then
+            run_parallel_scripts L1 "htp_hexagon_sim_tests" "$L1_SIM_JOBS" "${sim_scripts[@]}"
+        elif [[ -z "${HEXAGON_SDK_ROOT:-}" || ! -d "$HEXAGON_SDK_ROOT" ]]; then
+            printf '[SKIP][L1] %-36s (HEXAGON_SDK_ROOT is not set or missing)\n' "htp_hexagon_sim_tests"
+            record_result L1 "htp_hexagon_sim_tests" "skipped" "0" "" "HEXAGON_SDK_ROOT not set or missing"
+        else
+            run_parallel_scripts L1 "htp_hexagon_sim_tests" "$L1_SIM_JOBS" "${sim_scripts[@]}"
+        fi
+    fi
 }
 
 run_tier_l2() {
@@ -438,6 +641,53 @@ run_tier_l2() {
             return 0
         fi
         mkdir -p "$OUT_DIR"
+    fi
+
+    if [[ -n "$L2_SUITE" ]]; then
+        case "$L2_SUITE" in
+            quick|text_spec|longctx_kvsnap|vlm|imagegen|android_ui|full) ;;
+            *)
+                echo "ERROR: unsupported --l2-suite '$L2_SUITE' (expected quick|text_spec|longctx_kvsnap|vlm|imagegen|android_ui|full)" >&2
+                OVERALL_FAIL=1
+                record_result L2 "device_regress_preflight" "fail" "0" "" "invalid --l2-suite: $L2_SUITE"
+                return 0
+                ;;
+        esac
+        local regress_cmd
+        regress_cmd=$(printf 'python3 -B bench/device_regress/run_device_regress.py --serial %q --adb-port %q --suite %q --json-out %q --md-out %q' \
+            "$serial_arg" "$ADB_PORT" "$L2_SUITE" \
+            "$out_base/device_regress_${L2_SUITE}.json" "$out_base/device_regress_${L2_SUITE}.md")
+        run_check L2 "device_regress_${L2_SUITE}" "$regress_cmd"
+        return 0
+    fi
+
+    if [[ -n "$L2_VISION_CASE" ]]; then
+        local vision_cmd method=firstImageAndReuseAfterText long_vision=false recovery=false
+        local vision_log=vision.log check_name=local_api_vision
+        if [[ "$L2_VISION_CASE" == long ]]; then
+            method=longTextThenFourImages
+            long_vision=true
+            vision_log=vision-long.log
+            check_name=local_api_vision_long
+        elif [[ "$L2_VISION_CASE" == recovery ]]; then
+            method=rejectedMediaAndOverlongPromptLeaveChatUsable
+            recovery=true
+            vision_log=vision-recovery.log
+            check_name=local_api_vision_recovery
+        fi
+        # am instrument can exit zero for failed and assumption-skipped tests.
+        # Require the raw success status from this single named test.
+        [[ "$out_base" == /* ]] || out_base="$PWD/$out_base"
+        vision_cmd=$(printf 'set -eo pipefail
+            log=%q
+            adb -P %q -s %q shell am instrument -w -r -e longVision %q -e visionRecovery %q -e class %q %q | tee "$log"
+            grep -Eq "^INSTRUMENTATION_STATUS_CODE: 0[[:space:]]*$" "$log"
+            grep -Eq "^INSTRUMENTATION_CODE: -1[[:space:]]*$" "$log"' \
+            "$out_base/$vision_log" "$ADB_PORT" "$serial_arg" "$long_vision" "$recovery" \
+            "com.mobiinfer.demo.LocalApiVisionTest#$method" \
+            "${ANDROID_TEST_PACKAGE:-com.mobiinfer.demo.test}/androidx.test.runner.AndroidJUnitRunner")
+        run_check L2 "$check_name" "$vision_cmd"
+        return 0
     fi
 
     if [[ "$L2_WITH_UFS" -eq 1 ]]; then

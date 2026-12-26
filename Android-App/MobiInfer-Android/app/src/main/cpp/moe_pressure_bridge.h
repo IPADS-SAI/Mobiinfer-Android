@@ -72,6 +72,7 @@ inline nlohmann::json moe_window_stats_to_json(const MoeWindowStats & stats) {
         { "ready",                     stats.has_context },
         { "dynamic_env",               stats.dynamic_window_env },
         { "context_size",              stats.context_size },
+        { "active_draft_family",         stats.active_draft_family },
         { "width",                     stats.width },
         { "window_bytes",              stats.window_bytes },
         { "full_bytes",                stats.full_bytes },
@@ -144,6 +145,7 @@ struct PressureSyncRequest {
 struct PressureSyncResult {
     int64_t        delta_bytes = 0;
     MoeWindowStats stats{};
+    bool           busy        = false;
 };
 
 // Encapsulates the decode-owner pressure hand-off state, app cache/files dirs,
@@ -169,10 +171,12 @@ public:
                          int64_t requested_at_ms);
     bool wait_sync(uint64_t seq, int32_t timeout_ms,
                    int64_t * out_delta_bytes,
-                   MoeWindowStats * out_stats);
+                   MoeWindowStats * out_stats,
+                   bool * out_busy = nullptr);
 
     // Executed EXCLUSIVELY on server_context's sole owner thread (impl->worker).
-    int worker_step(llama_context * ctx);
+    // `all_slots_idle` indicates whether every server slot is currently idle.
+    int worker_step(llama_context * ctx, bool all_slots_idle = true);
 
     void kick_progressive_boot() {
         progressive_boot_kick_.store(true, std::memory_order_release);
@@ -219,9 +223,11 @@ private:
     std::string        files_dir_;
 };
 
-// Process-wide bridge accessors defined in llama_jni.cpp.
+// Process-wide bridge accessors (pressure_controller() in moe_pressure_controller.cpp;
+// remaining hardware probes in llama_jni.cpp).
 PressureControllerState & pressure_controller();
 int  htp_session_count();
+int  hexagon_htp_arch();
 bool low_vmem_required();
 
 } // namespace mobiinfer

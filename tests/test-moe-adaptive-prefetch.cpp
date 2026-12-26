@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <mutex>
 #include <stdexcept>
+#include <string>
 #include <thread>
 
 static int g_failures = 0;
@@ -83,13 +84,14 @@ static void test_warm_high_residency_steps_16_to_4_to_0() {
     EXPECT_EQ(dec.new_depth, 4);
     EXPECT_EQ(ctrl.effective_depth(), 4);
 
-    // Next 4 warm steps at depth=4 with 96.5% hit rate -> step 4 -> 0
+    // Next 4 warm steps at depth=4 with 96.5% hit rate and low prefetch hit
+    // rate (30% < 35%) -> step 4 -> 0
     for (int step = 0; step < 3; ++step) {
-        dec = ctrl.observe_decode_step(make_sample(1200, 42, 40, 14));
+        dec = ctrl.observe_decode_step(make_sample(1200, 42, 40, 12));
         EXPECT_TRUE(!dec.changed);
         EXPECT_EQ(ctrl.effective_depth(), 4);
     }
-    dec = ctrl.observe_decode_step(make_sample(1200, 42, 40, 14));
+    dec = ctrl.observe_decode_step(make_sample(1200, 42, 40, 12));
     EXPECT_TRUE(dec.changed);
     EXPECT_EQ(dec.prev_depth, 4);
     EXPECT_EQ(dec.new_depth, 0);
@@ -495,19 +497,209 @@ static void test_high_byte_pack_waste_aware_uncached_cap() {
     EXPECT_EQ(q2_w64.effective_uncached_cap(false), 2);
     EXPECT_EQ(q2_w64.effective_uncached_cap(true), 1);
 
-    // Q2_K W=192 warm self-sufficient (98% self_hit, pf_share < 1.5%) MUST still step
-    // 16 -> 4 -> 0 even when precision-gated pf_hit is high (70% > 42%)!
+    // Q2_K W=192 warm self-sufficient where prefetch rescues a negligible share
+    // of misses (pf_saved_share = 2/24 = 8.3% < 10%) MUST still step 16 -> 4 -> 0
+    // even when precision-gated pf_hit is high (66.7% > 42%)!
     llama_moe::adaptive_lookahead_controller q2_warm;
     q2_warm.configure(16, cfg);
     q2_warm.set_pack_profile(1064960u, 75.0);
     for (int i = 0; i < 4; ++i) {
-        q2_warm.observe_decode_step(make_sample(1200, 18, 10, 7, /*res_slots=*/192, 256));
+        q2_warm.observe_decode_step(make_sample(1200, 22, 3, 2, /*res_slots=*/192, 256));
     }
     EXPECT_EQ(q2_warm.effective_depth(), 4);
     for (int i = 0; i < 4; ++i) {
-        q2_warm.observe_decode_step(make_sample(1200, 18, 6, 4, /*res_slots=*/192, 256));
+        q2_warm.observe_decode_step(make_sample(1200, 22, 3, 2, /*res_slots=*/192, 256));
     }
     EXPECT_EQ(q2_warm.effective_depth(), 0);
+}
+
+static void test_saved_miss_share_retains_active_prefetch_and_steps_down_low_utility() {
+    llama_moe::adaptive_lookahead_config cfg;
+
+    // 1. Regression for pf_share denominator bug:
+    //    High-residency warm/long-ctx decode (W=192/256 = 75%, self_hit = 97.5%)
+    //    with pf_used = 10/step, unique = 1200, misses = 20, pf_pub = 22:
+    //      - Old pf_share = 10/1200 = 0.83% (< 1.5%) falsely killed depth 4 -> 0!
+    //      - True saved-miss share = 10/(10+20) = 33.3% (>= 12%), pf_hit = 45.5% (>= 35%).
+    //    MUST stay active at depth=4 and never drop to 0!
+    {
+        llama_moe::adaptive_lookahead_controller ctrl;
+        ctrl.configure(16, cfg);
+        ctrl.set_pack_profile(1064960u, 75.0);
+
+        // Trim 16 -> 4 via noisy tail first
+        for (int i = 0; i < 4; ++i) {
+            ctrl.observe_decode_step(make_sample(1200, 30, 80, 24, /*res_slots=*/192, 256));
+        }
+        EXPECT_EQ(ctrl.effective_depth(), 4);
+
+        // At depth=4: rescuing 10 out of 30 non-resident experts (33.3%) at 45.5% pf_hit
+        for (int i = 0; i < 16; ++i) {
+            const auto dec = ctrl.observe_decode_step(make_sample(1200, 20, 22, 10, /*res_slots=*/192, 256));
+            EXPECT_TRUE(!dec.changed);
+            EXPECT_EQ(ctrl.effective_depth(), 4);
+        }
+
+        // Even right at the 35.0% pf_hit boundary (pf_pub=20, pf_used=7, misses=20 ->
+        // saved_share = 7/27 = 25.9%, pf_hit = 35.0%), MUST stay at depth=4!
+        for (int i = 0; i < 8; ++i) {
+            const auto dec = ctrl.observe_decode_step(make_sample(1200, 20, 20, 7, /*res_slots=*/192, 256));
+            EXPECT_TRUE(!dec.changed);
+            EXPECT_EQ(ctrl.effective_depth(), 4);
+        }
+
+        // High-precision moderate saved-share (saved_share = 8/68 = 11.8% >= 10%,
+        // pf_hit = 66.7%) MUST also stay at depth=4 without 4->0->4 churn!
+        for (int i = 0; i < 8; ++i) {
+            const auto dec = ctrl.observe_decode_step(make_sample(1200, 60, 12, 8, /*res_slots=*/192, 256));
+            EXPECT_TRUE(!dec.changed);
+            EXPECT_EQ(ctrl.effective_depth(), 4);
+        }
+
+        // B=1 decode scale (unique=320, misses=10, pf_pub=10, pf_used=4 ->
+        // saved_share = 4/14 = 28.6%, pf_hit = 40.0%) MUST also stay at depth=4!
+        for (int i = 0; i < 8; ++i) {
+            const auto dec = ctrl.observe_decode_step(make_sample(320, 10, 10, 4, /*res_slots=*/192, 256));
+            EXPECT_TRUE(!dec.changed);
+            EXPECT_EQ(ctrl.effective_depth(), 4);
+        }
+    }
+
+    // 2. Edge case: non_self == 0 (sum_misses == 0 && sum_pf_use == 0, 100% cache hit).
+    //    Must not divide by zero and must cleanly step 16 -> 4 -> 0 with zero oscillation.
+    {
+        llama_moe::adaptive_lookahead_controller ctrl;
+        ctrl.configure(16, cfg);
+        for (int i = 0; i < 4; ++i) {
+            ctrl.observe_decode_step(make_sample(1200, 0, 0, 0, /*res_slots=*/236, 256));
+        }
+        EXPECT_EQ(ctrl.effective_depth(), 4);
+        llama_moe::adaptive_lookahead_decision dec{};
+        for (int i = 0; i < 4; ++i) {
+            dec = ctrl.observe_decode_step(make_sample(1200, 0, 0, 0, /*res_slots=*/236, 256));
+        }
+        EXPECT_TRUE(dec.changed);
+        EXPECT_EQ(dec.new_depth, 0);
+        EXPECT_EQ(ctrl.effective_depth(), 0);
+        EXPECT_TRUE(dec.win_pf_saved_share_pct == 0.0);
+        EXPECT_TRUE(std::string(dec.reason) == "warm_self_sufficient");
+    }
+
+    // 3. Edge case: ultra-warm cache (99.8% self_hit, misses=1, pf_pub=2, pf_used=1 ->
+    //    saved_share=50% and pf_hit=50%, but only 1 expert/step rescued < 2.0 min floor).
+    //    Must still step 4 -> 0 cleanly without getting stuck at depth=4 for 1 expert/step.
+    {
+        llama_moe::adaptive_lookahead_controller ctrl;
+        ctrl.configure(4, cfg);
+        llama_moe::adaptive_lookahead_decision dec{};
+        for (int i = 0; i < 4; ++i) {
+            dec = ctrl.observe_decode_step(make_sample(1200, 1, 2, 1, /*res_slots=*/236, 256));
+        }
+        EXPECT_TRUE(dec.changed);
+        EXPECT_EQ(dec.new_depth, 0);
+        EXPECT_EQ(ctrl.effective_depth(), 0);
+        EXPECT_TRUE(std::string(dec.reason) == "warm_self_sufficient");
+    }
+
+    // 4. Genuine low-utility step-down (both low pf_hit AND low saved_share) + no oscillation:
+    //    a) Low pf_hit (25% < 35%) even with high saved_share (33.3%) -> warm_low_pf_util
+    {
+        llama_moe::adaptive_lookahead_controller ctrl;
+        ctrl.configure(4, cfg);
+        llama_moe::adaptive_lookahead_decision dec{};
+        for (int i = 0; i < 4; ++i) {
+            dec = ctrl.observe_decode_step(make_sample(1200, 20, 40, 10, /*res_slots=*/192, 256));
+        }
+        EXPECT_TRUE(dec.changed);
+        EXPECT_EQ(dec.new_depth, 0);
+        EXPECT_TRUE(std::string(dec.reason) == "warm_low_pf_util");
+
+        // After stepping to 0, total misses = 30/1200 = 2.5% (< 8% up threshold) -> zero oscillation!
+        for (int i = 0; i < 12; ++i) {
+            const auto d = ctrl.observe_decode_step(make_sample(1200, 30, 0, 0, /*res_slots=*/192, 256));
+            EXPECT_TRUE(!d.changed);
+            EXPECT_EQ(ctrl.effective_depth(), 0);
+        }
+        EXPECT_EQ(ctrl.snapshot().transitions_up, 0);
+    }
+
+    //    b) High pf_hit (66.7% >= 35%) but low saved_share (3/48 = 6.25% < 12%) -> warm_self_sufficient
+    {
+        llama_moe::adaptive_lookahead_controller ctrl;
+        ctrl.configure(4, cfg);
+        llama_moe::adaptive_lookahead_decision dec{};
+        for (int i = 0; i < 4; ++i) {
+            dec = ctrl.observe_decode_step(make_sample(1200, 45, 5, 3, /*res_slots=*/192, 256));
+        }
+        EXPECT_TRUE(dec.changed);
+        EXPECT_EQ(dec.new_depth, 0);
+        EXPECT_TRUE(std::string(dec.reason) == "warm_self_sufficient");
+
+        // After stepping to 0, total misses = 48/1200 = 4.0% (< 8% up threshold) -> zero oscillation!
+        for (int i = 0; i < 12; ++i) {
+            const auto d = ctrl.observe_decode_step(make_sample(1200, 48, 0, 0, /*res_slots=*/192, 256));
+            EXPECT_TRUE(!d.changed);
+            EXPECT_EQ(ctrl.effective_depth(), 0);
+        }
+        EXPECT_EQ(ctrl.snapshot().transitions_up, 0);
+    }
+}
+
+static void test_non_tight_w128_no_oscillation_and_median_pack_bytes() {
+    llama_moe::adaptive_lookahead_config cfg;
+
+    // 1. P1-2b: Non-tight regime (IQ2_NL_G16 / Q2_K ~1.01 MiB/expert at W=128/256 = 50%
+    //    residency > 40%): hit_pct = 80% (miss_pct = 20% >= 16% up_to_high_miss_pct) with
+    //    severe waste (pf_hit = 20% < 28%). Must NOT oscillate 16 -> 4 (severe_pf_waste)
+    //    and 4 -> 16 (miss_spike_to_high); must stay at depth=16 and throttle uncached cap.
+    {
+        llama_moe::adaptive_lookahead_controller ctrl;
+        ctrl.configure(16, cfg);
+        ctrl.set_pack_profile(1064960u, 50.0);
+        EXPECT_EQ(ctrl.effective_uncached_cap(false), 8);
+        EXPECT_EQ(ctrl.effective_uncached_cap(true), 4);
+
+        for (int i = 0; i < 20; ++i) {
+            const auto dec = ctrl.observe_decode_step(make_sample(1200, 240, 100, 20, /*res_slots=*/128, 256));
+            EXPECT_TRUE(!dec.changed);
+            EXPECT_EQ(ctrl.effective_depth(), 16);
+        }
+        EXPECT_EQ(ctrl.snapshot().transitions_down, 0);
+        EXPECT_EQ(ctrl.snapshot().transitions_up, 0);
+        EXPECT_EQ(ctrl.effective_uncached_cap(false), 4);
+        EXPECT_EQ(ctrl.effective_uncached_cap(true), 2);
+
+        // Once hit_pct rises into [88%, 90%) (above the anti-oscillation floor, below
+        // trim_hit_rate_pct), severe_pf_waste cleanly steps 16 -> 4 with zero bounce-back.
+        llama_moe::adaptive_lookahead_decision dec{};
+        for (int i = 0; i < 4; ++i) {
+            dec = ctrl.observe_decode_step(make_sample(1200, 132, 100, 20, /*res_slots=*/128, 256));
+        }
+        EXPECT_TRUE(dec.changed);
+        EXPECT_EQ(dec.prev_depth, 16);
+        EXPECT_EQ(dec.new_depth, 4);
+        EXPECT_TRUE(std::string(dec.reason) == "severe_pf_waste");
+    }
+
+    // 2. P1-3: compute_median_pack_bytes() handles uniform, mixed-quant (Mix23 where L0 and
+    //    last layer are Q4_K while interior layers are Q2_K), 50/50 split (conservative upper
+    //    median), zero-only, and empty inputs.
+    {
+        constexpr size_t kQ2 = 1064960u; // ~1.01 MiB
+        constexpr size_t kQ3 = 1363148u; // ~1.30 MiB
+        constexpr size_t kQ4 = 1871872u; // ~1.79 MiB
+
+        EXPECT_EQ(llama_moe::compute_median_pack_bytes({}), 0);
+        EXPECT_EQ(llama_moe::compute_median_pack_bytes({0, 0, 0}), 0);
+        EXPECT_EQ(llama_moe::compute_median_pack_bytes({kQ2, kQ2, kQ2}), kQ2);
+
+        // Mix23-like: L0 and L39 are Q4_K, L1..L38 are Q2_K, plus disabled 0 entries -> median is Q2_K!
+        std::vector<size_t> mix23 = { kQ4, 0, kQ2, kQ2, kQ2, kQ2, kQ2, kQ3, kQ4 };
+        EXPECT_EQ(llama_moe::compute_median_pack_bytes(mix23), kQ2);
+
+        // 50/50 split -> upper median picks tighter Q4_K cap
+        EXPECT_EQ(llama_moe::compute_median_pack_bytes({kQ2, kQ4, kQ2, kQ4}), kQ4);
+    }
 }
 
 static void test_configure_initial_residency_and_zero_pub_guard() {
@@ -541,39 +733,34 @@ static void test_phase_b_demand_gate_concurrency_and_unwind() {
     // 1. Scoped before wait_managed(): background prefetch blocks during Phase-B
     //    install_pending(), then wakes immediately when scope exits so a subsequent
     //    wait_managed() on that prefetch completes with zero deadlock.
-    std::atomic<bool> pf_started{false};
-    std::atomic<bool> pf_passed{false};
-    std::atomic<bool> install_done{false};
-    std::atomic<bool> joined_ready{false};
-
-    std::thread phase_b([&]() {
-        {
-            auto demand_guard = gate.acquire_demand();
-            // Wait briefly for prefetch thread to observe active demand.
-            while (!pf_started.load(std::memory_order_acquire)) {
-                std::this_thread::yield();
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
-            EXPECT_TRUE(!pf_passed.load(std::memory_order_acquire));
-            install_done.store(true, std::memory_order_release);
-        } // demand_guard released BEFORE wait_managed()!
-        while (!joined_ready.load(std::memory_order_acquire)) {
+    auto wait_for_prefetch = [&](uint64_t previous_waits) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (gate.snapshot().prefetch_waits == previous_waits && std::chrono::steady_clock::now() < deadline) {
             std::this_thread::yield();
         }
-    });
+        EXPECT_EQ(gate.snapshot().prefetch_waits, previous_waits + 1);
+    };
 
-    std::thread prefetch_worker([&]() {
-        pf_started.store(true, std::memory_order_release);
-        const bool ok = gate.wait_if_demand_active();
-        EXPECT_TRUE(ok);
-        EXPECT_TRUE(install_done.load(std::memory_order_acquire));
-        pf_passed.store(true, std::memory_order_release);
-        joined_ready.store(true, std::memory_order_release);
-    });
-
-    phase_b.join();
+    std::atomic<bool> install_done{false};
+    std::atomic<bool> pf_passed{false};
+    bool saw_install = false;
+    std::thread prefetch_worker;
+    {
+        // Establish demand before the worker can take the no-demand fast path.
+        auto demand_guard = gate.acquire_demand();
+        const auto waits = gate.snapshot().prefetch_waits;
+        prefetch_worker = std::thread([&]() {
+            const bool ok = gate.wait_if_demand_active();
+            saw_install = install_done.load(std::memory_order_acquire);
+            pf_passed.store(ok, std::memory_order_release);
+        });
+        wait_for_prefetch(waits);
+        EXPECT_TRUE(!pf_passed.load(std::memory_order_acquire));
+        install_done.store(true, std::memory_order_release);
+    } // Release demand before joining the prefetch worker.
     prefetch_worker.join();
     EXPECT_TRUE(pf_passed.load());
+    EXPECT_TRUE(saw_install);
 
     // 2. Exception unwind inside Phase-B releases demand_guard cleanly.
     try {
@@ -586,11 +773,12 @@ static void test_phase_b_demand_gate_concurrency_and_unwind() {
     // 3. Shutdown close() wakes a blocked prefetch worker immediately.
     auto hold = gate.acquire_demand();
     std::atomic<bool> woke_false{false};
+    const auto waits = gate.snapshot().prefetch_waits;
     std::thread blocked_pf([&]() {
         const bool ok = gate.wait_if_demand_active();
         woke_false.store(!ok, std::memory_order_release);
     });
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    wait_for_prefetch(waits);
     gate.close();
     blocked_pf.join();
     EXPECT_TRUE(woke_false.load());
@@ -609,6 +797,8 @@ int main() {
     test_step_telemetry_keep_cleared();
     test_precision_consensus_filter_far_and_near();
     test_high_byte_pack_waste_aware_uncached_cap();
+    test_saved_miss_share_retains_active_prefetch_and_steps_down_low_utility();
+    test_non_tight_w128_no_oscillation_and_median_pack_bytes();
     test_configure_initial_residency_and_zero_pub_guard();
     test_phase_b_demand_gate_concurrency_and_unwind();
 

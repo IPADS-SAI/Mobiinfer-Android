@@ -23,9 +23,6 @@ class ModelInfoDualRepoTest {
             "qwen35-35b-a3b",
             "qwen35-35b-a3b-q2k",
             "qwen35-35b-a3b-q3km",
-            "qwen4-35b-a3b",
-            "qwen4-35b-a3b-q40",
-            "qwen4-35b-a3b-gsq-rco-q3k",
             "minicpm5-15b-a2.5b-q3k-compact",
             "minicpm5-15b-a2.5b-q40",
         )) {
@@ -34,84 +31,124 @@ class ModelInfoDualRepoTest {
             assertNull(model.missingRequiredDraftFile(root))
         }
 
+        // Retired legacy Qwen4 bundles keep draftOptionalForInference = true for upgrade continuity.
+        for (id in listOf(
+            "qwen4-35b-a3b-q2k",
+            "qwen4-35b-a3b",
+            "qwen4-35b-a3b-q40",
+            "qwen4-35b-a3b-gsq-rco-q3k",
+            "qwen4-35b-a3b-q4k",
+        )) {
+            val model = requireNotNull(ModelInfo.findModelFor(id, RuntimeBackend.NPU_HEXAGON, includeRetired = true))
+            assertFalse(root.resolve(requireNotNull(model.draftFileName)).exists())
+            assertNull(model.missingRequiredDraftFile(root))
+        }
+
+        // Fresh Pure-NPU Qwen4 tiers require their bundled DFlashSpine v2 draft for completeness.
         val qwen4 = ModelInfo.defaultModelFor(RuntimeBackend.NPU_HEXAGON)
+        assertEquals("qwen4-35b-a3b-iq2-nl-g16", qwen4.id)
         assertEquals(root.resolve(requireNotNull(qwen4.draftFileName)), qwen4.missingRequiredDraftFile(root))
     }
 
     @Test
     fun hexagonNpuKeepsTiledReposAndDefaultModel() {
+        val iq2DraftFile = "models/Qwen4-35B-A3B-DFlashSpine-IQ2.gguf"
+        val iq2DraftSha = "6386972c63de1128ae39216c575173987913d30f9c00b3d8dc57cbda285d5b5e"
+        val iq4DraftFile = "models/Qwen4-35B-A3B-DFlashSpine-IQ4.gguf"
+        val iq4DraftSha = "29afa1cea5cc12c3fec1b07140e00b5852dcb348ea8445282fce45d1e99e8467"
+
         val def = ModelInfo.defaultModelFor(RuntimeBackend.NPU_HEXAGON)
-        assertEquals("qwen4-35b-a3b-q2k", def.id)
-        assertEquals("fengerhu1/Qwen4-35B-A3B-gguf-hexagon-q2k", def.msRepo)
+        assertEquals("qwen4-35b-a3b-iq2-nl-g16", def.id)
+        assertEquals("Qwen4-35B-A3B (Pure-NPU IQ2, NPU)", def.displayName)
+        assertEquals("model_desc_qwen4_iq2_nl_g16", def.descriptionResName)
+        assertEquals("fengerhu1/Qwen4-35B-A3B-gguf-hexagon-iq2-nl-g16", def.msRepo)
         assertEquals("experts-htp-tiled", def.expertsDirectory)
-        assertEquals("qwen4-35b-a3b-q2k", def.effectiveDirName)
-        assertNotNull(def.bundleManifestFile)
-        assertNotNull(def.draftFileName)
-        assertEquals("ba43e1c6c960162b23119a2f2d05908bac73a9893eaf15af233469685d2a7fe3", def.draftSha256)
+        assertEquals(40, def.expertsLayerCount)
+        assertEquals("qwen4-35b-a3b-iq2-nl-g16", def.effectiveDirName)
+        assertEquals("IQ2_NL_G16", def.quant)
+        assertEquals("SHA256SUMS", def.bundleManifestFile)
+        assertEquals(iq2DraftFile, def.draftFileName)
+        assertEquals(iq2DraftSha, def.draftSha256)
         assertEquals("models/mmproj-Qwen4-35B-A3B-Q8_0-pad4320.gguf", def.mmprojFileName)
         assertEquals("9fefdcf7665ecb98cb390596b375f3f4ecd32a2da25eabaa3aad08a261ecc50e", def.mmprojSha256)
         assertTrue(def.mmprojOptionalForInference)
-        assertEquals(25_504_863_028L, def.totalBytes)
+        assertEquals(24_247_988_197L, def.totalBytes)
+        assertEquals("d2e12b9fcd24dcad716c278fc46546409b5bf9f489a416c05658b2b9fd816e8e", def.expertsManifestSha256)
 
-        val q3k = requireNotNull(ModelInfo.findModelFor("qwen4-35b-a3b", RuntimeBackend.NPU_HEXAGON))
-        assertEquals("fengerhu1/Qwen4-35B-A3B-gguf-hexagon-q3k-compact", q3k.msRepo)
-        assertEquals("models/Qwen4-35B-A3B-Dflash2-Q4_0.gguf", q3k.draftFileName)
-        assertEquals("ba43e1c6c960162b23119a2f2d05908bac73a9893eaf15af233469685d2a7fe3", q3k.draftSha256)
-        assertTrue(q3k.draftOptionalForInference)
-        assertEquals("models/mmproj-Qwen4-35B-A3B-Q8_0-pad4320.gguf", q3k.mmprojFileName)
-        assertEquals("9fefdcf7665ecb98cb390596b375f3f4ecd32a2da25eabaa3aad08a261ecc50e", q3k.mmprojSha256)
-        assertTrue(q3k.mmprojOptionalForInference)
-        assertEquals(28_936_224_386L, q3k.totalBytes)
-        assertEquals("2e1c1fdb8d4669b89460f1fede0e4452d573143ac3cad8787d589a41f522dffc", q3k.expertsManifestSha256)
+        val mix23 = requireNotNull(ModelInfo.findModelFor("qwen4-35b-a3b-mix23", RuntimeBackend.NPU_HEXAGON))
+        assertEquals("Qwen4-35B-A3B (Pure-NPU Mix23 · IQ2+IQ3, NPU)", mix23.displayName)
+        assertEquals("model_desc_qwen4_mix23", mix23.descriptionResName)
+        assertEquals("models/qwen4-les-hexagon.gguf", mix23.ggufFileName)
+        // User-facing name is Mix23 while download slug matches the verified live ModelScope repo.
+        assertEquals("fengerhu1/Qwen4-35B-A3B-gguf-hexagon-iq2-iq3-mix12", mix23.msRepo)
+        assertEquals("SHA256SUMS", mix23.bundleManifestFile)
+        assertEquals("IQ2_IQ3_MIX23", mix23.quant)
+        assertEquals(iq2DraftFile, mix23.draftFileName)
+        assertEquals(iq2DraftSha, mix23.draftSha256)
+        assertEquals(25_455_944_230L, mix23.totalBytes)
+        assertEquals("experts-htp-tiled", mix23.expertsDirectory)
+        assertEquals(40, mix23.expertsLayerCount)
+        assertEquals("23a68b9c83b6b0c3de21540a21bc24cfaaa8d9adf20c43840e778afa93d6bb89", mix23.expertsManifestSha256)
+        assertEquals("qwen4-35b-a3b-mix23", mix23.effectiveDirName)
+        assertEquals("models/mmproj-Qwen4-35B-A3B-Q8_0-pad4320.gguf", mix23.mmprojFileName)
+        assertEquals("9fefdcf7665ecb98cb390596b375f3f4ecd32a2da25eabaa3aad08a261ecc50e", mix23.mmprojSha256)
+        assertTrue(mix23.mmprojOptionalForInference)
 
-        val q40 = requireNotNull(ModelInfo.findModelFor("qwen4-35b-a3b-q40", RuntimeBackend.NPU_HEXAGON))
-        assertEquals("Qwen4-35B-A3B (Q4_0, NPU)", q40.displayName)
-        assertEquals("model_desc_qwen4_q40", q40.descriptionResName)
-        assertEquals("models/qwen4-les-hexagon.gguf", q40.ggufFileName)
-        assertEquals("fengerhu1/Qwen4-35B-A3B-gguf-hexagon-q4_0", q40.msRepo)
-        assertEquals("SHA256SUMS", q40.bundleManifestFile)
-        assertEquals("models/Qwen4-35B-A3B-Dflash2-Q4_0.gguf", q40.draftFileName)
-        assertEquals("ba43e1c6c960162b23119a2f2d05908bac73a9893eaf15af233469685d2a7fe3", q40.draftSha256)
-        assertTrue(q40.draftOptionalForInference)
-        assertEquals(33_245_277_855L, q40.totalBytes)
-        assertEquals("experts-htp-tiled", q40.expertsDirectory)
-        assertEquals(40, q40.expertsLayerCount)
-        assertEquals("47746d3dfb6cf06179ffa17b0ab7e513164d628fa35c6396ade571c8780ee937", q40.expertsManifestSha256)
-        assertEquals("qwen4-35b-a3b-q40", q40.effectiveDirName)
-        assertEquals("models/mmproj-Qwen4-35B-A3B-Q8_0-pad4320.gguf", q40.mmprojFileName)
-        assertEquals("9fefdcf7665ecb98cb390596b375f3f4ecd32a2da25eabaa3aad08a261ecc50e", q40.mmprojSha256)
-        assertTrue(q40.mmprojOptionalForInference)
-        assertFalse(q40.isTextOnly)
-        assertTrue(q40.isHybridGdn)
-        assertTrue(q40.supportsUltraLongContext)
-        assertTrue(q40.supportsThinking)
+        val iq3 = requireNotNull(ModelInfo.findModelFor("qwen4-35b-a3b-iq3-nl-g16", RuntimeBackend.NPU_HEXAGON))
+        assertEquals("Qwen4-35B-A3B (Pure-NPU IQ3, NPU)", iq3.displayName)
+        assertEquals("model_desc_qwen4_iq3_nl_g16", iq3.descriptionResName)
+        assertEquals("fengerhu1/Qwen4-35B-A3B-gguf-hexagon-iq3-nl-g16", iq3.msRepo)
+        assertEquals("IQ3_NL_G16", iq3.quant)
+        assertEquals(iq4DraftFile, iq3.draftFileName)
+        assertEquals(iq4DraftSha, iq3.draftSha256)
+        assertEquals(28_274_519_707L, iq3.totalBytes)
+        assertEquals("89177bad60ff3da5a56e70e2fc9432ac894175dd16023f760a1ef1ada00071c4", iq3.expertsManifestSha256)
 
-        val gsq = requireNotNull(ModelInfo.findModelFor("qwen4-35b-a3b-gsq-rco-q3k", RuntimeBackend.NPU_HEXAGON))
-        assertEquals("Qwen4-35B-A3B (Max IQ · GSQ-RCO, NPU)", gsq.displayName)
-        assertEquals("model_desc_qwen4_gsq_rco_q3k", gsq.descriptionResName)
-        assertEquals("models/qwen4-les-hexagon.gguf", gsq.ggufFileName)
-        assertEquals("fengerhu1/Qwen4-35B-A3B-gguf-hexagon-gsq-rco-q3k", gsq.msRepo)
-        assertEquals("SHA256SUMS", gsq.bundleManifestFile)
-        assertEquals("models/Qwen4-35B-A3B-Dflash2-Q4_0.gguf", gsq.draftFileName)
-        assertEquals("af903ee0acf1c1673d1f928731584bf2018fa9aca910553307224fddc520a99f", gsq.draftSha256)
-        assertTrue(gsq.draftOptionalForInference)
-        assertEquals(28_986_894_129L, gsq.totalBytes)
-        assertEquals("Q3_K", gsq.quant)
-        assertEquals("experts-htp-tiled", gsq.expertsDirectory)
-        assertEquals(40, gsq.expertsLayerCount)
-        assertEquals("87f21ea81a30d8ddf9c0798882c480d25fcb5c6b9a85956e83ffb9faa2731be7", gsq.expertsManifestSha256)
-        assertEquals("qwen4-35b-a3b-gsq-rco-q3k", gsq.effectiveDirName)
-        assertEquals("models/mmproj-Qwen4-35B-A3B-Q8_0-pad4320.gguf", gsq.mmprojFileName)
-        assertEquals("9fefdcf7665ecb98cb390596b375f3f4ecd32a2da25eabaa3aad08a261ecc50e", gsq.mmprojSha256)
-        assertTrue(gsq.mmprojOptionalForInference)
-        assertEquals(64, gsq.imageMinTokens)
-        assertEquals(1024, gsq.imageMaxTokens)
-        assertEquals(1.0f, gsq.defaultImageScaleFactor, 1e-6f)
-        assertFalse(gsq.isTextOnly)
-        assertTrue(gsq.isHybridGdn)
-        assertTrue(gsq.supportsUltraLongContext)
-        assertTrue(gsq.supportsThinking)
-        assertTrue(ModelPrefsStore.supportsStreamingMillionContext(gsq))
+        val iq4 = requireNotNull(ModelInfo.findModelFor("qwen4-35b-a3b-iq4-nl", RuntimeBackend.NPU_HEXAGON))
+        assertEquals("Qwen4-35B-A3B (Pure-NPU IQ4, NPU)", iq4.displayName)
+        assertEquals("model_desc_qwen4_iq4_nl", iq4.descriptionResName)
+        assertEquals("fengerhu1/Qwen4-35B-A3B-gguf-hexagon-iq4-nl", iq4.msRepo)
+        assertEquals("IQ4_NL", iq4.quant)
+        assertEquals(iq4DraftFile, iq4.draftFileName)
+        assertEquals(iq4DraftSha, iq4.draftSha256)
+        assertEquals(32_301_046_653L, iq4.totalBytes)
+        assertEquals("0cfd2a0307293c9ce229b96b3e660671fe216d64039bb14c916062e76efd4ff2", iq4.expertsManifestSha256)
+
+        val iq5 = requireNotNull(ModelInfo.findModelFor("qwen4-35b-a3b-iq5-nl-g16", RuntimeBackend.NPU_HEXAGON))
+        assertEquals("Qwen4-35B-A3B (Pure-NPU IQ5, NPU)", iq5.displayName)
+        assertEquals("model_desc_qwen4_iq5_nl_g16", iq5.descriptionResName)
+        assertEquals("fengerhu1/Qwen4-35B-A3B-gguf-hexagon-iq5-nl-g16", iq5.msRepo)
+        assertEquals("IQ5_NL_G16", iq5.quant)
+        assertEquals(iq4DraftFile, iq5.draftFileName)
+        assertEquals(iq4DraftSha, iq5.draftSha256)
+        assertEquals(38_888_282_046L, iq5.totalBytes)
+        assertEquals("70aa258c6791a1d30e99a11470bb6354d761160fa0b8f38f86622546d6914d9e", iq5.expertsManifestSha256)
+
+        val pureNpuTiers = listOf(def, mix23, iq3, iq4, iq5)
+        // Monotonic storage footprint across the 5 Pure-NPU tiers and shared Qwen4 capabilities.
+        assertEquals(pureNpuTiers.map { it.totalBytes }.sorted(), pureNpuTiers.map { it.totalBytes })
+        for (tier in pureNpuTiers) {
+            assertEquals("models/qwen4-les-hexagon.gguf", tier.ggufFileName)
+            assertEquals("SHA256SUMS", tier.bundleManifestFile)
+            assertEquals("experts-htp-tiled", tier.expertsDirectory)
+            assertEquals(40, tier.expertsLayerCount)
+            val useIq2Draft = tier.id == "qwen4-35b-a3b-iq2-nl-g16" || tier.id == "qwen4-35b-a3b-mix23"
+            assertEquals(if (useIq2Draft) iq2DraftFile else iq4DraftFile, tier.draftFileName)
+            assertEquals(if (useIq2Draft) iq2DraftSha else iq4DraftSha, tier.draftSha256)
+            assertEquals("models/mmproj-Qwen4-35B-A3B-Q8_0-pad4320.gguf", tier.mmprojFileName)
+            assertEquals("9fefdcf7665ecb98cb390596b375f3f4ecd32a2da25eabaa3aad08a261ecc50e", tier.mmprojSha256)
+            assertTrue(tier.mmprojOptionalForInference)
+            assertEquals(64, tier.imageMinTokens)
+            assertEquals(1024, tier.imageMaxTokens)
+            assertEquals(1.0f, tier.defaultImageScaleFactor, 1e-6f)
+            assertFalse(tier.isTextOnly)
+            assertTrue(tier.isHybridGdn)
+            assertTrue(tier.supportsUltraLongContext)
+            assertTrue(tier.supportsThinking)
+            assertTrue(ModelPrefsStore.supportsStreamingMillionContext(tier))
+            assertTrue("${tier.id} msRepo must be valid ModelScope slug", requireNotNull(tier.msRepo).matches(Regex("^fengerhu1/Qwen4-35B-A3B-gguf-hexagon-[a-z0-9-]+$")))
+            assertEquals(64, requireNotNull(tier.expertsManifestSha256).length)
+        }
 
         val mc5Q3k = requireNotNull(ModelInfo.findModelFor("minicpm5-15b-a2.5b-q3k-compact", RuntimeBackend.NPU_HEXAGON))
         assertEquals("MiniCPM5-15B-A2.5B (Q3_K Compact, NPU)", mc5Q3k.displayName)
@@ -157,14 +194,35 @@ class ModelInfoDualRepoTest {
         assertFalse(ModelPrefsStore.supportsStreamingMillionContext(mc5Q40))
         assertTrue(mc5Q40.supportsThinking)
 
-        // Retired Q4_K tier (replaced by Q4_0) returns null so upgrading users fall back to default.
-        assertNull(ModelInfo.findModelFor("qwen4-35b-a3b-q4k", RuntimeBackend.NPU_HEXAGON))
+        // Retired legacy K-quant tiers return null on default lookup so fresh users download Pure-NPU tiers.
+        for (legacyId in listOf(
+            "qwen4-35b-a3b-q2k",
+            "qwen4-35b-a3b",
+            "qwen4-35b-a3b-q40",
+            "qwen4-35b-a3b-gsq-rco-q3k",
+            "qwen4-35b-a3b-q4k",
+        )) {
+            assertNull("$legacyId should be retired from default lookup", ModelInfo.findModelFor(legacyId, RuntimeBackend.NPU_HEXAGON))
+            assertNotNull("$legacyId must remain resolvable with includeRetired=true", ModelInfo.findModelFor(legacyId, RuntimeBackend.NPU_HEXAGON, includeRetired = true))
+        }
 
         val npuIds = ModelInfo.availableModelsFor(RuntimeBackend.NPU_HEXAGON).map { it.id }
         assertEquals(
-            listOf("qwen4-35b-a3b-q2k", "qwen4-35b-a3b", "qwen4-35b-a3b-q40", "qwen4-35b-a3b-gsq-rco-q3k"),
-            npuIds.take(4)
+            listOf(
+                "qwen4-35b-a3b-iq2-nl-g16",
+                "qwen4-35b-a3b-mix23",
+                "qwen4-35b-a3b-iq3-nl-g16",
+                "qwen4-35b-a3b-iq4-nl",
+                "qwen4-35b-a3b-iq5-nl-g16",
+            ),
+            npuIds.take(5)
         )
+
+        // All active + retired catalog IDs and storage directories must be globally unique.
+        val allIds = ModelInfo.ALL_KNOWN_MODELS.map { it.id }
+        assertEquals(allIds.size, allIds.toSet().size)
+        val allDirs = ModelInfo.ALL_KNOWN_MODELS.map { it.effectiveDirName }
+        assertEquals(allDirs.size, allDirs.toSet().size)
     }
 
     @Test
@@ -174,12 +232,12 @@ class ModelInfoDualRepoTest {
         assertFalse(vkModels.any { it.isImage })
         assertEquals("qwen3-vl-4b-instruct", ModelInfo.defaultModelFor(RuntimeBackend.GPU_VULKAN).id)
 
-        val q4 = ModelInfo.findModelFor("qwen4-35b-a3b-q2k", RuntimeBackend.GPU_VULKAN)
+        val q4 = ModelInfo.findModelFor("qwen4-35b-a3b-iq2-nl-g16", RuntimeBackend.GPU_VULKAN)
         assertNotNull(q4)
         assertEquals("fengerhu1/Qwen4-35B-A3B-gguf-q2k", q4!!.msRepo)
         assertEquals("Qwen4-35B-A3B-Q2_K.gguf", q4.ggufFileName)
         assertEquals("fbdb0e4170eaae36177d1a0267c01c13", q4.ggufMd5)
-        assertEquals("qwen4-35b-a3b-q2k-std", q4.effectiveDirName)
+        assertEquals("qwen4-35b-a3b-iq2-nl-g16-std", q4.effectiveDirName)
         assertEquals("model_desc_qwen4_q2k_std", q4.descriptionResName)
         assertNull(q4.expertsDirectory)
         assertNull(q4.bundleManifestFile)
@@ -207,18 +265,22 @@ class ModelInfoDualRepoTest {
         assertEquals("Qwen/Qwen3-VL-4B-Instruct-GGUF", def.msRepo)
 
         val models = ModelInfo.availableModelsFor(RuntimeBackend.CPU)
-        assertTrue(models.any { it.id == "qwen4-35b-a3b-q2k" })
+        assertTrue(models.any { it.id == "qwen4-35b-a3b-iq2-nl-g16" })
         assertTrue(models.any { it.id == "qwen35-35b-a3b-q2k" })
         assertTrue(models.any { it.id == "qwen3-vl-4b-instruct" })
         assertFalse(models.any { it.expertsDirectory != null })
         assertFalse(models.any { it.isImage })
-        assertNull(ModelInfo.findModelFor("qwen4-35b-a3b-q40", RuntimeBackend.GPU_VULKAN))
-        assertNull(ModelInfo.findModelFor("qwen4-35b-a3b-gsq-rco-q3k", RuntimeBackend.GPU_VULKAN))
+        assertNull(ModelInfo.findModelFor("qwen4-35b-a3b-mix23", RuntimeBackend.GPU_VULKAN))
+        assertNull(ModelInfo.findModelFor("qwen4-35b-a3b-iq3-nl-g16", RuntimeBackend.GPU_VULKAN))
+        assertNull(ModelInfo.findModelFor("qwen4-35b-a3b-iq4-nl", RuntimeBackend.GPU_VULKAN))
+        assertNull(ModelInfo.findModelFor("qwen4-35b-a3b-iq5-nl-g16", RuntimeBackend.GPU_VULKAN))
         assertNull(ModelInfo.findModelFor("minicpm5-15b-a2.5b-q3k-compact", RuntimeBackend.GPU_VULKAN))
         assertNull(ModelInfo.findModelFor("qwen4-35b-a3b-q4k", RuntimeBackend.GPU_VULKAN))
         assertNull(ModelInfo.findModelFor("sage-a1.5", RuntimeBackend.CPU))
-        assertNull(ModelInfo.findModelFor("qwen4-35b-a3b-q40", RuntimeBackend.CPU))
-        assertNull(ModelInfo.findModelFor("qwen4-35b-a3b-gsq-rco-q3k", RuntimeBackend.CPU))
+        assertNull(ModelInfo.findModelFor("qwen4-35b-a3b-mix23", RuntimeBackend.CPU))
+        assertNull(ModelInfo.findModelFor("qwen4-35b-a3b-iq3-nl-g16", RuntimeBackend.CPU))
+        assertNull(ModelInfo.findModelFor("qwen4-35b-a3b-iq4-nl", RuntimeBackend.CPU))
+        assertNull(ModelInfo.findModelFor("qwen4-35b-a3b-iq5-nl-g16", RuntimeBackend.CPU))
         assertNull(ModelInfo.findModelFor("minicpm5-15b-a2.5b-q3k-compact", RuntimeBackend.CPU))
         assertNull(ModelInfo.findModelFor("qwen4-35b-a3b-q4k", RuntimeBackend.CPU))
 
@@ -277,10 +339,11 @@ class ModelInfoDualRepoTest {
         val llmIds = ModelInfo.AVAILABLE_MODELS.filter { !it.isImage }.map { it.id }
         assertEquals(
             listOf(
-                "qwen4-35b-a3b-q2k",
-                "qwen4-35b-a3b",
-                "qwen4-35b-a3b-q40",
-                "qwen4-35b-a3b-gsq-rco-q3k",
+                "qwen4-35b-a3b-iq2-nl-g16",
+                "qwen4-35b-a3b-mix23",
+                "qwen4-35b-a3b-iq3-nl-g16",
+                "qwen4-35b-a3b-iq4-nl",
+                "qwen4-35b-a3b-iq5-nl-g16",
                 "qwen35-35b-a3b-q2k",
                 "qwen35-35b-a3b-q3km",
                 "qwen35-35b-a3b",

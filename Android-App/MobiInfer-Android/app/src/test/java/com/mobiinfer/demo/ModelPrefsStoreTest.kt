@@ -96,6 +96,7 @@ class ModelPrefsStoreTest {
         assertEquals("moe_elastic_resize_enabled", ModelPrefsStore.KEY_ELASTIC_RESIZE)
         assertEquals("xiaomi_elastic_default_v1_migrated", ModelPrefsStore.KEY_XIAOMI_ELASTIC_DEFAULT_MIGRATED)
         assertEquals("xiaomi_npu_mmap_notice_shown", ModelPrefsStore.KEY_XIAOMI_NPU_MMAP_NOTICE_SHOWN)
+        assertEquals("legacy_snapdragon_compat_notice_shown", ModelPrefsStore.KEY_LEGACY_SNAPDRAGON_NOTICE_SHOWN)
         assertEquals("htp_dma_pacing_foreground_enabled", ModelPrefsStore.KEY_DMA_PACING)
         assertEquals("selected_model_id", ModelPrefsStore.KEY_SELECTED_MODEL)
         assertEquals("default_model_applied_id", ModelPrefsStore.KEY_DEFAULT_MODEL_APPLIED)
@@ -217,6 +218,46 @@ class ModelPrefsStoreTest {
         assertFalse(ModelPrefsStore.shouldShowXiaomiNpuMmapNotice(nonXiaomi, "vivo", "vivo"))
         assertFalse(ModelPrefsStore.shouldShowXiaomiNpuMmapNotice(nonXiaomi, "nubia", "nubia"))
         assertFalse(ModelPrefsStore.shouldShowXiaomiNpuMmapNotice(nonXiaomi, "", ""))
+    }
+
+    @Test
+    fun legacySnapdragonNoticeDetectsGen1ToGen3OnlyAndShowsOnce() {
+        val expected = listOf(
+            "SM8450" to ModelPrefsStore.LegacySnapdragonChip.SD_8_GEN_1,
+            "sm8450-ab" to ModelPrefsStore.LegacySnapdragonChip.SD_8_GEN_1,
+            "SM8475" to ModelPrefsStore.LegacySnapdragonChip.SD_8_PLUS_GEN_1,
+            "SM8475P" to ModelPrefsStore.LegacySnapdragonChip.SD_8_PLUS_GEN_1,
+            "SM8550" to ModelPrefsStore.LegacySnapdragonChip.SD_8_GEN_2,
+            "QTI SM8550-AC" to ModelPrefsStore.LegacySnapdragonChip.SD_8_GEN_2,
+            "SM8635" to ModelPrefsStore.LegacySnapdragonChip.SD_8S_GEN_3,
+            "SM8650" to ModelPrefsStore.LegacySnapdragonChip.SD_8_GEN_3,
+            "SM8650-QRD" to ModelPrefsStore.LegacySnapdragonChip.SD_8_GEN_3,
+        )
+        for ((soc, chip) in expected) {
+            assertEquals("Expected $chip for $soc", chip, ModelPrefsStore.detectLegacySnapdragonChip(soc))
+            val fresh = FakeSharedPreferences()
+            assertTrue("Should show notice on $soc", ModelPrefsStore.shouldShowLegacySnapdragonNotice(fresh, soc))
+            ModelPrefsStore.markLegacySnapdragonNoticeShown(fresh)
+            assertFalse("Should not reshow after ack on $soc", ModelPrefsStore.shouldShowLegacySnapdragonNotice(fresh, soc))
+        }
+
+        for (soc in listOf(
+            "SM8750",
+            "SM8750-AB",
+            "SM8850",
+            "SM8975",
+            "SM85500",
+            "XSM8650",
+            "MT6991",
+            "Exynos 2400",
+            "Tensor G4",
+            "",
+            "   ",
+        )) {
+            assertEquals("Unexpected legacy match for $soc", null, ModelPrefsStore.detectLegacySnapdragonChip(soc))
+            val fresh = FakeSharedPreferences()
+            assertFalse("Should not show notice on $soc", ModelPrefsStore.shouldShowLegacySnapdragonNotice(fresh, soc))
+        }
     }
 
     @Test
@@ -429,6 +470,25 @@ class ModelPrefsStoreTest {
     }
 
     @Test
+    fun qwen3UsesTheManualBudgetWithoutChangingElasticPreferenceForOtherModels() {
+        val prefs = FakeSharedPreferences()
+        val fixed = ModelInfo.AVAILABLE_MODELS.single { it.id == "qwen3-30b-a3b" }
+        val elastic = ModelInfo.AVAILABLE_MODELS.single { it.id == "qwen4-35b-a3b-iq2-nl-g16" }
+        ModelPrefsStore.setElasticResizeEnabled(prefs, true)
+        ModelPrefsStore.setMemoryBudgetMb(prefs, maxMb = 12600, value = 7800)
+
+        assertFalse(ModelPrefsStore.isElasticResizeEnabled(prefs, model = fixed))
+        assertEquals(7800, ModelPrefsStore.getEffectiveMemoryBudgetMb(prefs, 12600, model = fixed))
+        assertTrue(ModelPrefsStore.isElasticResizeEnabled(prefs))
+        assertTrue(ModelPrefsStore.isElasticResizeEnabled(prefs, model = elastic))
+        assertEquals(12600, ModelPrefsStore.getEffectiveMemoryBudgetMb(prefs, 12600, model = elastic))
+
+        ModelPrefsStore.setElasticResizeEnabled(prefs, false)
+        assertEquals(7800, ModelPrefsStore.getEffectiveMemoryBudgetMb(prefs, 12600, model = elastic))
+        assertEquals(7800, ModelPrefsStore.getEffectiveMemoryBudgetMb(prefs, 12600, model = fixed))
+    }
+
+    @Test
     fun effectiveMemoryBudgetUsesAutoElasticCeilingWhenEnabledAndPreservesManualCap() {
         // Auto-elastic ceiling matches computeMaxMemoryBudgetMb across RAM tiers.
         val gib = 1024L * 1024L * 1024L
@@ -580,6 +640,7 @@ class ModelPrefsStoreTest {
             "processUserPrompt" to listOf(String::class.java, Int::class.javaPrimitiveType),
             "generateNextToken" to emptyList(),
             "prefillImage" to listOf(ByteArray::class.java, Int::class.javaPrimitiveType),
+            "prefillImageRgb" to listOf(ByteArray::class.java, Int::class.javaPrimitiveType, Int::class.javaPrimitiveType),
             "restoreHistory" to listOf(Array<String>::class.java, Array<String>::class.java, IntArray::class.java, Array<ByteArray>::class.java),
             "resetPerformanceStatsNative" to emptyList(),
             "startLocalApiNative" to listOf(Int::class.javaPrimitiveType, String::class.java),
@@ -715,5 +776,104 @@ class ModelPrefsStoreTest {
         assertEquals(true, prefs.data["residual_adapter_enabled_minicpm-v-4_7"])
         assertTrue(ModelPrefsStore.isResidualAdapterEnabled(prefs, "q2k-full"))
         assertFalse(ModelPrefsStore.isResidualAdapterEnabled(prefs, "minicpm5-15b-a2.5b-q40"))
+    }
+
+    @Test
+    fun imageApiPortDefaultsValidationAndCollisionGuard() {
+        assertEquals("image_api_port", ModelPrefsStore.KEY_IMAGE_API_PORT)
+        assertEquals("image_api_lan_enabled", ModelPrefsStore.KEY_IMAGE_API_LAN_ENABLED)
+        assertEquals(8081, ModelPrefsStore.DEFAULT_IMAGE_API_PORT)
+
+        val prefs = FakeSharedPreferences()
+        // Defaults to 8081 (LLM defaults to 8080) and loopback-only (LAN disabled).
+        assertEquals(8081, ModelPrefsStore.getImageApiPort(prefs))
+        assertFalse(ModelPrefsStore.isImageApiLanEnabled(prefs))
+
+        // Valid custom port persists cleanly.
+        assertTrue(ModelPrefsStore.setImageApiPort(prefs, 9091))
+        assertEquals(9091, ModelPrefsStore.getImageApiPort(prefs))
+
+        // Out-of-range ports rejected without overwriting stored port.
+        assertFalse(ModelPrefsStore.setImageApiPort(prefs, 80))
+        assertFalse(ModelPrefsStore.setImageApiPort(prefs, 1023))
+        assertFalse(ModelPrefsStore.setImageApiPort(prefs, 65536))
+        assertEquals(9091, ModelPrefsStore.getImageApiPort(prefs))
+
+        // Collision with configured LLM API port (8080) or active LLM port rejected.
+        assertFalse(ModelPrefsStore.setImageApiPort(prefs, 8080))
+        assertFalse(ModelPrefsStore.setImageApiPort(prefs, 9092, activeLlmPort = 9092))
+        assertEquals(9091, ModelPrefsStore.getImageApiPort(prefs))
+
+        // If LLM port is moved to 8081, unset Image API port avoids colliding automatically.
+        val collidingPrefs = FakeSharedPreferences()
+        assertTrue(ModelPrefsStore.setLocalApiPort(collidingPrefs, 8081))
+        assertEquals(8082, ModelPrefsStore.getImageApiPort(collidingPrefs))
+
+        // validateImageApiPort reports exact validation outcomes.
+        val blankOk = ModelPrefsStore.validateImageApiPort("", llmApiPort = 8080)
+        assertEquals(8081, blankOk.port)
+        assertEquals(ModelPrefsStore.ImageApiPortValidation.VALID, blankOk.status)
+
+        val blankCollision = ModelPrefsStore.validateImageApiPort("   ", llmApiPort = 8081)
+        assertEquals(null, blankCollision.port)
+        assertEquals(ModelPrefsStore.ImageApiPortValidation.COLLIDES_WITH_LLM, blankCollision.status)
+
+        val explicitCollision = ModelPrefsStore.validateImageApiPort("8080", llmApiPort = 8080)
+        assertEquals(null, explicitCollision.port)
+        assertEquals(ModelPrefsStore.ImageApiPortValidation.COLLIDES_WITH_LLM, explicitCollision.status)
+
+        val badRange = ModelPrefsStore.validateImageApiPort("70000", llmApiPort = 8080)
+        assertEquals(null, badRange.port)
+        assertEquals(ModelPrefsStore.ImageApiPortValidation.INVALID_RANGE, badRange.status)
+
+        val nonNumeric = ModelPrefsStore.validateImageApiPort("abc", llmApiPort = 8080)
+        assertEquals(null, nonNumeric.port)
+        assertEquals(ModelPrefsStore.ImageApiPortValidation.INVALID_RANGE, nonNumeric.status)
+
+        // LAN toggle persists independently from LLM LAN toggle.
+        ModelPrefsStore.setImageApiLanEnabled(prefs, true)
+        assertTrue(ModelPrefsStore.isImageApiLanEnabled(prefs))
+        assertFalse(ModelPrefsStore.isLocalApiLanEnabled(prefs))
+
+        // Bidirectional LLM -> Image port collision guard.
+        assertEquals(8081, ModelPrefsStore.llmPortConflictsWithImageApi(8081, configuredImagePort = 8081, runningImagePort = 0))
+        assertEquals(9095, ModelPrefsStore.llmPortConflictsWithImageApi(9095, configuredImagePort = 8081, runningImagePort = 9095))
+        assertEquals(null, ModelPrefsStore.llmPortConflictsWithImageApi(8080, configuredImagePort = 8081, runningImagePort = 9095))
+    }
+
+    @Test
+    fun visionResolutionPresetDefaultsHighResPersistsLiveAndFallsBackSafely() {
+        val prefs = FakeSharedPreferences()
+        assertEquals("vision_resolution_max_tokens", ModelPrefsStore.KEY_VISION_RESOLUTION_MAX_TOKENS)
+        assertEquals(1024, ModelPrefsStore.DEFAULT_VISION_RESOLUTION_MAX_TOKENS)
+
+        // Fresh install defaults to High-Res (1024) so existing accuracy/grounding never regresses.
+        assertEquals(VisionResolutionPreset.HIGH_RES, ModelPrefsStore.getVisionResolutionPreset(prefs))
+
+        // Switching across presets persists exact maxTokens and never flags runtime model reload.
+        assertEquals(
+            VisionResolutionPreset.BALANCED,
+            ModelPrefsStore.setVisionResolutionPreset(prefs, VisionResolutionPreset.BALANCED)
+        )
+        assertEquals(512, prefs.getInt(ModelPrefsStore.KEY_VISION_RESOLUTION_MAX_TOKENS, -1))
+        assertEquals(VisionResolutionPreset.BALANCED, ModelPrefsStore.getVisionResolutionPreset(prefs))
+        assertFalse(
+            "Vision resolution updates live and must not mark runtime reload",
+            ModelPrefsStore.consumeRuntimeReloadPending(prefs)
+        )
+
+        assertEquals(
+            VisionResolutionPreset.FAST,
+            ModelPrefsStore.setVisionResolutionPreset(prefs, VisionResolutionPreset.FAST)
+        )
+        assertEquals(256, prefs.getInt(ModelPrefsStore.KEY_VISION_RESOLUTION_MAX_TOKENS, -1))
+        assertEquals(VisionResolutionPreset.FAST, ModelPrefsStore.getVisionResolutionPreset(prefs))
+
+        // Unknown / corrupted stored values fall back cleanly to default HIGH_RES (1024).
+        prefs.edit().putInt(ModelPrefsStore.KEY_VISION_RESOLUTION_MAX_TOKENS, 999).apply()
+        assertEquals(VisionResolutionPreset.HIGH_RES, ModelPrefsStore.getVisionResolutionPreset(prefs))
+
+        prefs.edit().putString(ModelPrefsStore.KEY_VISION_RESOLUTION_MAX_TOKENS, "corrupt").apply()
+        assertEquals(VisionResolutionPreset.HIGH_RES, ModelPrefsStore.getVisionResolutionPreset(prefs))
     }
 }

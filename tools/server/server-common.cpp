@@ -13,6 +13,16 @@
 #include <sstream>
 #include <fstream>
 
+std::string format_decode_failure(int ret, int32_t n_tokens, bool embeddings, bool any_slot_spec_verify) {
+    // -2 also covers KV restoration and memory preparation. It does not prove OOM.
+    const char * reason = ret == -2 ? "Decode preparation failed (memory or backend synchronization)" :
+                          ret == -3 ? "Execution or state commit failed" : "Compute error";
+    return std::string(reason) + " (llama_decode=" + std::to_string(ret) +
+           ", batch_tokens=" + std::to_string(n_tokens) +
+           ", embeddings=" + (embeddings ? "1" : "0") +
+           ", any_slot_spec_verify=" + (any_slot_spec_verify ? "1" : "0") + ").";
+}
+
 json format_error_response(const std::string & message, const enum error_type type) {
     std::string type_str;
     int code = 500;
@@ -43,6 +53,10 @@ json format_error_response(const std::string & message, const enum error_type ty
             break;
         case ERROR_TYPE_UNAVAILABLE:
             type_str = "unavailable_error";
+            code = 503;
+            break;
+        case ERROR_TYPE_MOE_PREFILL_ALLOCATION:
+            type_str = "moe_prefill_allocation_error";
             code = 503;
             break;
         case ERROR_TYPE_EXCEED_CONTEXT_SIZE:
@@ -1304,10 +1318,12 @@ std::vector<llama_token_data> get_token_probabilities(llama_context * ctx, int i
     std::vector<llama_token_data> cur;
 
     const auto * logits = llama_get_logits_ith(ctx, idx);
-    const llama_token * sampled_ids = llama_get_sampled_candidates_ith(ctx, idx);
-
     const int n_logits = llama_get_sampled_logits_count_ith(ctx, idx);
+    if (!logits || n_logits == 0) {
+        return {};
+    }
 
+    const llama_token * sampled_ids = llama_get_sampled_candidates_ith(ctx, idx);
     cur.resize(n_logits);
     if (sampled_ids) {
         for (int i = 0; i < n_logits; i++) {
@@ -1507,7 +1523,7 @@ llama_tokens format_prompt_infill(
 
     if (llama_vocab_fim_rep(vocab) != LLAMA_TOKEN_NULL) {
         // TODO: make project name an input
-        static const auto k_fim_repo = common_tokenize(vocab, "myproject\n", false, false);
+        const auto k_fim_repo = common_tokenize(vocab, "myproject\n", false, false);
 
         extra_tokens.push_back(llama_vocab_fim_rep(vocab));
         extra_tokens.insert(extra_tokens.end(), k_fim_repo.begin(), k_fim_repo.end());
@@ -1524,8 +1540,8 @@ llama_tokens format_prompt_infill(
             extra_tokens.insert(extra_tokens.end(), k_fim_file.begin(), k_fim_file.end());
         } else {
             // chunk separator in binary form to avoid confusing the AI
-            static const char k_chunk_prefix_str[] = {0x0a, 0x0a, 0x2d, 0x2d, 0x2d, 0x20, 0x73, 0x6e, 0x69, 0x70, 0x70, 0x65, 0x74, 0x20, 0x2d, 0x2d, 0x2d, 0x0a, 0x0a, 0x00};
-            static const auto k_chunk_prefix_tokens = common_tokenize(vocab, k_chunk_prefix_str, false, false);
+            static constexpr char k_chunk_prefix_str[] = {0x0a, 0x0a, 0x2d, 0x2d, 0x2d, 0x20, 0x73, 0x6e, 0x69, 0x70, 0x70, 0x65, 0x74, 0x20, 0x2d, 0x2d, 0x2d, 0x0a, 0x0a, 0x00};
+            const auto k_chunk_prefix_tokens = common_tokenize(vocab, k_chunk_prefix_str, false, false);
 
             extra_tokens.insert(extra_tokens.end(), k_chunk_prefix_tokens.begin(), k_chunk_prefix_tokens.end());
         }
@@ -1536,7 +1552,7 @@ llama_tokens format_prompt_infill(
 
     if (llama_vocab_fim_sep(vocab) != LLAMA_TOKEN_NULL) {
         // TODO: current filename
-        static const auto k_fim_file = common_tokenize(vocab, "filename\n", false, false);
+        const auto k_fim_file = common_tokenize(vocab, "filename\n", false, false);
 
         extra_tokens.insert(extra_tokens.end(), llama_vocab_fim_sep(vocab));
         extra_tokens.insert(extra_tokens.end(), k_fim_file.begin(), k_fim_file.end());

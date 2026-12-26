@@ -26,6 +26,11 @@
 //   dsts[0]          = concat_idx [n_srcs * k, M] I32
 //   params[0] = n_srcs (2..HTP_TOP_K_MULTI_MAX_SRCS), params[1] = k_per_src (1..32)
 #define HTP_SORT_VARIANT_MULTI_CONCAT  2
+// Fused TOP_K + GET_ROWS(src0_reshaped, topk_idx):
+//   src[0]  = logits [V, M] F32
+//   dsts[0] = topk_idx [k, M] I32
+//   dsts[1] = topk_vals [1, k, M] (or [k, M]) F32
+#define HTP_SORT_VARIANT_TOP_K_VALUES  3
 
 #define HTP_ROUTER_FLAG_NORM           (1u << 0)
 #define HTP_ROUTER_FLAG_SCALE          (1u << 1)

@@ -12,11 +12,9 @@ import io.noties.markwon.ext.tables.TableRowSpan
  *
  * Why this is necessary:
  * Markwon 4.6.2's `TableRowSpan` constructs with `layouts = []` and `width = 0`
- * and computes cell `StaticLayout`s lazily on the first `draw()`. During
- * streaming Markdown tables, every newline re-parses the table into fresh
- * `TableRowSpan` instances whose initial `getSize()` collapses to single-line
- * height (`width = 0`, no `FontMetricsInt`), snapping the `RecyclerView` upward
- * until `TableRowsScheduler` re-measures 1-2 frames later and snaps it back down.
+ * and computes cell `StaticLayout`s lazily on the first `draw()`. A newly
+ * formatted reply initially measures each table row as a single line, then
+ * expands when `TableRowsScheduler` re-measures, which shifts the chat viewport.
  *
  * Pre-warming each `TableRowSpan` against a zero-bitmap `Picture` recording
  * canvas at the `TextView`'s exact content width populates `span.width` and
@@ -59,19 +57,14 @@ object MarkdownTablePrewarmer {
 
     /**
      * Renders [markdown] into [textView], pre-warming any `TableRowSpan`s
-     * synchronously when [prewarmTables] is true so multi-line table rows report
+     * synchronously so multi-line table rows report
      * their exact height on the very first measure pass.
      */
     fun setMarkdownWithPrewarmedTables(
         markwon: Markwon,
         textView: TextView,
         markdown: String,
-        prewarmTables: Boolean,
     ) {
-        if (!prewarmTables) {
-            markwon.setMarkdown(textView, markdown)
-            return
-        }
         val spanned = markwon.toMarkdown(markdown)
         prewarmTableRowSpans(spanned, textView)
         markwon.setParsedMarkdown(textView, spanned)

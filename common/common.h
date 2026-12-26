@@ -325,6 +325,7 @@ enum common_speculative_pool_src {
 struct common_params_speculative_draft {
     int32_t n_max = 3; // maximum number of tokens to draft during speculative decoding
     int32_t n_min = 0; // minimum number of draft tokens to use for speculative decoding
+    bool    n_max_explicit = false; // true when --spec-draft-n-max was explicitly provided
 
     // G2-A4 split of the runtime knobs that used to be all derived from n_max.
     // 0 keeps the legacy behavior (block rows / candidates derived from n_max).
@@ -1291,6 +1292,11 @@ struct common_prompt_checkpoint {
             int64_t n_tokens,
             llama_pos pos_min,
             llama_pos pos_max);
+
+    // Opportunistic RAM history only. Mandatory speculative rollback uses
+    // update_tgt/update_dft and must never be silently skipped.
+    bool try_save_prompt(
+            llama_context * tgt, llama_context * dft, llama_seq_id seq_id, size_t max_bytes);
 
     void update_tgt(
             llama_context * ctx,

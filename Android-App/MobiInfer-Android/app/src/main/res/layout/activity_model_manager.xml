@@ -5,9 +5,10 @@
        2. Generation & Context (Context length, Sampling temperature, KV snapshot)
        3. Runtime & Connectivity (Local API, Elastic resize, Memory budget, Image scale)
        4. Advanced & Diagnostics (collapsed accordion by default) -->
-<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+<com.mobiinfer.demo.AdaptiveColumnLayout xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto"
     xmlns:tools="http://schemas.android.com/tools"
+    android:id="@+id/model_manager_column"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:background="@color/settings_canvas"
@@ -693,6 +694,68 @@
                             android:visibility="gone" />
 
                         <View
+                            android:layout_width="match_parent"
+                            android:layout_height="1dp"
+                            android:layout_marginHorizontal="16dp"
+                            android:background="@color/settings_divider" />
+
+                        <!-- Row 3.1b: Agent Tools — Web Fetch, Web Search & MCP (expandable inline) -->
+                        <LinearLayout
+                            android:id="@+id/settings_agent_tools"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:background="?attr/selectableItemBackground"
+                            android:clickable="true"
+                            android:focusable="true"
+                            android:gravity="center_vertical"
+                            android:minHeight="54dp"
+                            android:paddingHorizontal="16dp"
+                            android:paddingVertical="12dp"
+                            android:screenReaderFocusable="true">
+
+                            <TextView
+                                android:layout_width="0dp"
+                                android:layout_height="wrap_content"
+                                android:layout_weight="1"
+                                android:fontFamily="sans-serif-medium"
+                                android:text="@string/agent_tools_title"
+                                android:textColor="@color/settings_text_primary"
+                                android:textSize="14.5sp" />
+
+                            <View
+                                android:id="@+id/settings_agent_tools_dot"
+                                android:layout_width="7dp"
+                                android:layout_height="7dp"
+                                android:layout_marginEnd="6dp"
+                                android:background="@drawable/bg_status_dot" />
+
+                            <TextView
+                                android:id="@+id/settings_agent_tools_state"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:accessibilityLiveRegion="polite"
+                                android:text="@string/agent_tools_state_off"
+                                android:textColor="@color/settings_text_secondary"
+                                android:textSize="12.5sp" />
+
+                            <ImageView
+                                android:id="@+id/settings_agent_tools_arrow"
+                                android:layout_width="18dp"
+                                android:layout_height="18dp"
+                                android:layout_marginStart="6dp"
+                                android:importantForAccessibility="no"
+                                android:src="@drawable/ic_expand_more"
+                                app:tint="@color/settings_text_secondary" />
+                        </LinearLayout>
+
+                        <include
+                            android:id="@+id/settings_agent_tools_panel"
+                            layout="@layout/settings_agent_tools"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:visibility="gone" />
+
+                        <View
                             android:id="@+id/div_elastic_resize"
                             android:layout_width="match_parent"
                             android:layout_height="1dp"
@@ -816,6 +879,127 @@
                                 android:valueFrom="3.8"
                                 android:valueTo="8.0"
                                 app:tickVisible="false" />
+                        </LinearLayout>
+
+                        <View
+                            android:layout_width="match_parent"
+                            android:layout_height="1dp"
+                            android:layout_marginHorizontal="16dp"
+                            android:background="@color/settings_divider" />
+
+                        <!-- Row 3.3b: Vision Resolution / Token Budget Preset -->
+                        <LinearLayout
+                            android:id="@+id/card_vision_resolution"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:orientation="vertical"
+                            android:paddingHorizontal="16dp"
+                            android:paddingVertical="14dp">
+
+                            <LinearLayout
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:gravity="center_vertical"
+                                android:orientation="horizontal">
+
+                                <TextView
+                                    android:layout_width="0dp"
+                                    android:layout_height="wrap_content"
+                                    android:layout_weight="1"
+                                    android:fontFamily="sans-serif-medium"
+                                    android:text="@string/vision_res_title"
+                                    android:textColor="@color/settings_text_primary"
+                                    android:textSize="14.5sp" />
+
+                                <TextView
+                                    android:id="@+id/tv_vision_res_value"
+                                    android:layout_width="wrap_content"
+                                    android:layout_height="wrap_content"
+                                    android:accessibilityLiveRegion="polite"
+                                    android:fontFamily="sans-serif-medium"
+                                    android:fontFeatureSettings="tnum"
+                                    android:textColor="@color/settings_text_primary"
+                                    android:textSize="13sp"
+                                    tools:text="1024 tok · 高清 OCR" />
+                            </LinearLayout>
+
+                            <TextView
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:layout_marginTop="3dp"
+                                android:text="@string/vision_res_description"
+                                android:textColor="@color/settings_text_secondary"
+                                android:textSize="12sp" />
+
+                            <LinearLayout
+                                android:id="@+id/layout_vision_res_presets"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:layout_marginTop="10dp"
+                                android:orientation="horizontal">
+
+                                <com.google.android.material.button.MaterialButton
+                                    android:id="@+id/btn_vision_res_256"
+                                    style="@style/Widget.Material3.Button.UnelevatedButton"
+                                    android:layout_width="0dp"
+                                    android:layout_height="32dp"
+                                    android:layout_marginEnd="6dp"
+                                    android:layout_weight="1"
+                                    android:fontFamily="sans-serif-medium"
+                                    android:fontFeatureSettings="tnum"
+                                    android:insetTop="0dp"
+                                    android:insetBottom="0dp"
+                                    android:letterSpacing="0"
+                                    android:minWidth="0dp"
+                                    android:paddingHorizontal="4dp"
+                                    android:text="@string/vision_res_preset_fast"
+                                    android:textSize="12sp"
+                                    app:cornerRadius="8dp" />
+
+                                <com.google.android.material.button.MaterialButton
+                                    android:id="@+id/btn_vision_res_512"
+                                    style="@style/Widget.Material3.Button.UnelevatedButton"
+                                    android:layout_width="0dp"
+                                    android:layout_height="32dp"
+                                    android:layout_marginEnd="6dp"
+                                    android:layout_weight="1"
+                                    android:fontFamily="sans-serif-medium"
+                                    android:fontFeatureSettings="tnum"
+                                    android:insetTop="0dp"
+                                    android:insetBottom="0dp"
+                                    android:letterSpacing="0"
+                                    android:minWidth="0dp"
+                                    android:paddingHorizontal="4dp"
+                                    android:text="@string/vision_res_preset_balanced"
+                                    android:textSize="12sp"
+                                    app:cornerRadius="8dp" />
+
+                                <com.google.android.material.button.MaterialButton
+                                    android:id="@+id/btn_vision_res_1024"
+                                    style="@style/Widget.Material3.Button.UnelevatedButton"
+                                    android:layout_width="0dp"
+                                    android:layout_height="32dp"
+                                    android:layout_weight="1"
+                                    android:fontFamily="sans-serif-medium"
+                                    android:fontFeatureSettings="tnum"
+                                    android:insetTop="0dp"
+                                    android:insetBottom="0dp"
+                                    android:letterSpacing="0"
+                                    android:minWidth="0dp"
+                                    android:paddingHorizontal="4dp"
+                                    android:text="@string/vision_res_preset_high"
+                                    android:textSize="12sp"
+                                    app:cornerRadius="8dp" />
+                            </LinearLayout>
+
+                            <TextView
+                                android:id="@+id/tv_vision_res_hint"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:layout_marginTop="6dp"
+                                android:textColor="?attr/colorPrimary"
+                                android:textSize="11.5sp"
+                                tools:text="高清 OCR（默认）：保留最大视觉细节，推荐用于文档、截图与密集小字" />
                         </LinearLayout>
 
                         <View
@@ -1338,6 +1522,15 @@
                                 android:valueFrom="256"
                                 android:valueTo="1024"
                                 app:tickVisible="false" />
+
+                            <TextView
+                                android:id="@+id/tv_image_size_hint"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:paddingBottom="6dp"
+                                android:text="@string/image_param_size_hint"
+                                android:textColor="@color/settings_text_secondary"
+                                android:textSize="12sp" />
                         </LinearLayout>
 
                         <View
@@ -1622,6 +1815,15 @@
                                     android:textSize="14sp" />
                             </com.google.android.material.textfield.TextInputLayout>
 
+                            <TextView
+                                android:id="@+id/tv_image_negative_hint"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:layout_marginTop="4dp"
+                                android:text="@string/image_param_negative_helper_inactive"
+                                android:textColor="@color/settings_text_secondary"
+                                android:textSize="12sp" />
+
                             <com.google.android.material.button.MaterialButton
                                 android:id="@+id/btn_image_reset"
                                 style="@style/Widget.Material3.Button.TextButton"
@@ -1676,6 +1878,7 @@
                             </LinearLayout>
 
                             <TextView
+                                android:id="@+id/tv_image_tool_description"
                                 android:layout_width="match_parent"
                                 android:layout_height="wrap_content"
                                 android:layout_marginTop="2dp"
@@ -1685,8 +1888,113 @@
                         </LinearLayout>
                     </LinearLayout>
                 </com.google.android.material.card.MaterialCardView>
+
+                <!-- Image Group 3: Standalone Image Generation Local API Server -->
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="20dp"
+                    android:layout_marginBottom="8dp"
+                    android:fontFamily="sans-serif-medium"
+                    android:letterSpacing="0.04"
+                    android:paddingStart="4dp"
+                    android:text="@string/config_section_image_api"
+                    android:textColor="@color/settings_section_header"
+                    android:textSize="12sp" />
+
+                <com.google.android.material.card.MaterialCardView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    app:cardBackgroundColor="@color/settings_card_surface"
+                    app:cardCornerRadius="16dp"
+                    app:cardElevation="0dp"
+                    app:strokeColor="@color/settings_card_stroke"
+                    app:strokeWidth="1dp">
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:orientation="vertical">
+
+                        <LinearLayout
+                            android:id="@+id/settings_image_api"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:background="?attr/selectableItemBackground"
+                            android:clickable="true"
+                            android:focusable="true"
+                            android:gravity="center_vertical"
+                            android:minHeight="58dp"
+                            android:paddingHorizontal="16dp"
+                            android:paddingVertical="12dp"
+                            android:screenReaderFocusable="true">
+
+                            <LinearLayout
+                                android:layout_width="0dp"
+                                android:layout_height="wrap_content"
+                                android:layout_weight="1"
+                                android:orientation="vertical"
+                                android:paddingEnd="10dp">
+
+                                <TextView
+                                    android:layout_width="match_parent"
+                                    android:layout_height="wrap_content"
+                                    android:fontFamily="sans-serif-medium"
+                                    android:text="@string/image_api_title"
+                                    android:textColor="@color/settings_text_primary"
+                                    android:textSize="14.5sp" />
+
+                                <LinearLayout
+                                    android:layout_width="match_parent"
+                                    android:layout_height="wrap_content"
+                                    android:layout_marginTop="2dp"
+                                    android:gravity="center_vertical"
+                                    android:orientation="horizontal">
+
+                                    <View
+                                        android:id="@+id/settings_image_api_dot"
+                                        android:layout_width="7dp"
+                                        android:layout_height="7dp"
+                                        android:layout_marginEnd="6dp"
+                                        android:background="@drawable/bg_status_dot" />
+
+                                    <TextView
+                                        android:id="@+id/settings_image_api_state"
+                                        android:layout_width="wrap_content"
+                                        android:layout_height="wrap_content"
+                                        android:accessibilityLiveRegion="polite"
+                                        android:text="@string/local_api_stopped"
+                                        android:textColor="@color/settings_text_secondary"
+                                        android:textSize="12sp" />
+                                </LinearLayout>
+                            </LinearLayout>
+
+                            <com.google.android.material.materialswitch.MaterialSwitch
+                                android:id="@+id/switch_image_api"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:contentDescription="@string/image_api_title" />
+
+                            <ImageView
+                                android:id="@+id/settings_image_api_arrow"
+                                android:layout_width="18dp"
+                                android:layout_height="18dp"
+                                android:layout_marginStart="6dp"
+                                android:importantForAccessibility="no"
+                                android:src="@drawable/ic_expand_more"
+                                app:tint="@color/settings_text_secondary" />
+                        </LinearLayout>
+
+                        <include
+                            android:id="@+id/settings_image_api_panel"
+                            layout="@layout/settings_image_api"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:visibility="visible" />
+                    </LinearLayout>
+                </com.google.android.material.card.MaterialCardView>
             </LinearLayout>
 
         </LinearLayout>
     </ScrollView>
-</LinearLayout>
+</com.mobiinfer.demo.AdaptiveColumnLayout>

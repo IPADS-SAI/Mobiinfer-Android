@@ -48,18 +48,20 @@ data class MoePressureSnapshot(
  * 有界、可合并的请求槽（P3 A1）。
  *
  * 线程契约：
- * - [offer] 可从主线程/任意线程调用：只做一次 CAS，不分配 native buffer、不做
+ * - [offer] 可从主线程/任意线程调用：只更新原子请求槽，不分配 native buffer、不做
  *   大 /proc 采样、不调用任何 llama API。
- * - [beginEpoch] / [takeIfCurrent] / [relicense] 由 context owner 串行调用。
+ * - [beginEpoch] / [takeIfCurrent] / [requeue] 由 context owner 串行调用。
  * - 队列本身**不**提供 context 串行化；serialize 由 owner（LlamaEngine 的
  *   llamaDispatcher）负责。这里的原子操作只保护请求槽的状态。
  */
 class MoePressureQueue(
     private val clock: () -> Long = { System.nanoTime() / 1_000_000L },
 ) {
-    private val pending = AtomicReference<MoePressureRequest?>(null)
+    // The epoch and its pending request change together. A callback may be
+    // suspended between reading the epoch and publishing its request.
+    private data class Slot(val epoch: Long, val pending: MoePressureRequest? = null)
+    private val slot = AtomicReference(Slot(0L))
     private val nextId = AtomicLong(1L)
-    private val epoch = AtomicLong(0L)
 
     private val offered = AtomicLong(0L)
     private val merged = AtomicLong(0L)
@@ -68,23 +70,26 @@ class MoePressureQueue(
     private val staleDropped = AtomicLong(0L)
     private val clearedDuringLifecycle = AtomicLong(0L)
 
-    val currentEpoch: Long get() = epoch.get()
+    val currentEpoch: Long get() = slot.get().epoch
 
-    fun hasPending(): Boolean = pending.get() != null
+    fun hasPending(): Boolean = slot.get().pending != null
 
     /** Read-only view of the pending slot (never consumes it). */
-    fun peekPending(): MoePressureRequest? = pending.get()
+    fun peekPending(): MoePressureRequest? = slot.get().pending
 
     /**
      * 推进 context owner epoch 并清空旧请求。只在 owner 创建/销毁时调用：
      * 回调早于模型加载、或销毁进行中的请求都因此被拒绝，而不是跨生命周期执行。
      */
     fun beginEpoch(): Long {
-        val next = epoch.incrementAndGet()
-        if (pending.getAndSet(null) != null) {
-            clearedDuringLifecycle.incrementAndGet()
+        while (true) {
+            val previous = slot.get()
+            val next = Slot(previous.epoch + 1)
+            if (slot.compareAndSet(previous, next)) {
+                if (previous.pending != null) clearedDuringLifecycle.incrementAndGet()
+                return next.epoch
+            }
         }
-        return next
     }
 
     /**
@@ -92,7 +97,7 @@ class MoePressureQueue(
      * 槽位有界：并发 offer 只会留下一条最紧迫的请求。
      */
     fun offer(reason: MoePressureReason): MoePressureRequest {
-        val e = epoch.get()
+        val e = currentEpoch
         val now = clock()
         val fresh = MoePressureRequest(
             id = nextId.getAndIncrement(),
@@ -102,37 +107,38 @@ class MoePressureQueue(
             requestedAtMs = now,
         )
         while (true) {
-            val cur = pending.get()
-            val didMerge = cur != null && cur.epoch == e
+            val before = slot.get()
+            if (before.epoch != e) {
+                staleDropped.incrementAndGet()
+                return fresh
+            }
+            val cur = before.pending
             val winner = when {
                 cur == null -> fresh
-                cur.epoch != e -> fresh
                 fresh.priority > cur.priority -> fresh.copy(requestCount = cur.requestCount + 1)
                 else -> cur.copy(requestCount = cur.requestCount + 1)
             }
-            if (pending.compareAndSet(cur, winner)) {
+            if (slot.compareAndSet(before, before.copy(pending = winner))) {
                 offered.incrementAndGet()
-                if (didMerge) merged.incrementAndGet()
+                if (cur != null) merged.incrementAndGet()
                 return winner
             }
         }
     }
 
     /**
-     * owner 空闲时取一条属于当前 epoch 的请求。epoch 不匹配的残留请求被丢弃并计数；
+     * owner 空闲时取一条属于当前 epoch 的请求。旧 owner 的消费请求不得移除新 owner 的事件；
      * 与其它消费者竞争失败时返回 null（不会重复执行）。
      */
     fun takeIfCurrent(ownerEpoch: Long): MoePressureRequest? {
         while (true) {
-            val cur = pending.get() ?: return null
-            if (cur.epoch != ownerEpoch) {
-                if (pending.compareAndSet(cur, null)) {
-                    staleDropped.incrementAndGet()
-                    return null
-                }
-                continue
+            val before = slot.get()
+            val cur = before.pending ?: return null
+            if (before.epoch != ownerEpoch) {
+                staleDropped.incrementAndGet()
+                return null
             }
-            if (pending.compareAndSet(cur, null)) {
+            if (slot.compareAndSet(before, Slot(ownerEpoch))) {
                 consumed.incrementAndGet()
                 return cur
             }
@@ -149,33 +155,39 @@ class MoePressureQueue(
             requestedAtMs = clock(),
         )
         while (true) {
-            val cur = pending.get()
+            val before = slot.get()
+            if (before.epoch != retry.epoch) {
+                staleDropped.incrementAndGet()
+                return
+            }
+            val cur = before.pending
             val winner = when {
                 cur == null -> retry
-                cur.epoch != retry.epoch -> retry
                 retry.priority > cur.priority -> retry.copy(requestCount = cur.requestCount + 1)
                 else -> cur.copy(
                     requestCount = cur.requestCount + 1,
                     attempts = maxOf(cur.attempts, retry.attempts),
                 )
             }
-            if (pending.compareAndSet(cur, winner)) {
+            if (slot.compareAndSet(before, before.copy(pending = winner))) {
                 requeued.incrementAndGet()
                 return
             }
         }
     }
 
-    fun snapshot(): MoePressureSnapshot = MoePressureSnapshot(
-        epoch = epoch.get(),
-        pending = pending.get(),
-        offered = offered.get(),
-        merged = merged.get(),
-        consumed = consumed.get(),
-        requeued = requeued.get(),
-        staleDropped = staleDropped.get(),
-        clearedDuringLifecycle = clearedDuringLifecycle.get(),
-    )
+    fun snapshot(): MoePressureSnapshot = slot.get().let { current ->
+        MoePressureSnapshot(
+            epoch = current.epoch,
+            pending = current.pending,
+            offered = offered.get(),
+            merged = merged.get(),
+            consumed = consumed.get(),
+            requeued = requeued.get(),
+            staleDropped = staleDropped.get(),
+            clearedDuringLifecycle = clearedDuringLifecycle.get(),
+        )
+    }
 }
 
 /**
@@ -211,8 +223,14 @@ object MoeMemoryPressure {
 
     private val requests = MoePressureQueue()
 
+    private data class Registration(val owner: Owner, val epoch: Long)
+    private val lifecycle = Any()
+
     @Volatile
-    private var owner: Owner? = null
+    private var registration: Registration? = null
+
+    internal fun epochOf(owner: Owner): Long =
+        registration?.takeIf { it.owner === owner }?.epoch ?: 0L
 
     @Volatile
     private var ignoredLevels: Long = 0L
@@ -224,19 +242,31 @@ object MoeMemoryPressure {
 
     /** 新的 context 生命周期开始；返回新 epoch。旧请求在此被丢弃。 */
     fun attach(newOwner: Owner): Long {
-        val epoch = requests.beginEpoch()
-        owner = newOwner
-        // attach 与 callback 之间存在竞态：若已经有请求带着新 epoch 进来，补一次唤醒。
-        requests.peekPending()?.let { newOwner.onPressureRequested(it) }
+        val epoch = synchronized(lifecycle) {
+            registration = null
+            val next = requests.beginEpoch()
+            registration = Registration(newOwner, next)
+            next
+        }
+        // An event may have arrived after the epoch changed but before publication.
+        requests.peekPending()?.takeIf { it.epoch == epoch }?.let { notifyOwner(it) }
         return epoch
     }
 
-    /** 停止接收并让 epoch 失效。已入队但未消费的请求不会再被执行。 */
-    fun detach(oldOwner: Owner) {
-        if (owner === oldOwner) {
-            owner = null
+    /** A failed load can detach before registering. A replacement owner must be left alone. */
+    fun detach(oldOwner: Owner, cancelNative: () -> Unit = {}) {
+        synchronized(lifecycle) {
+            val active = registration
+            if (active != null && active.owner !== oldOwner) return
+            registration = null
+            requests.beginEpoch()
+            if (active != null) cancelNative()
         }
-        requests.beginEpoch()
+    }
+
+    private fun notifyOwner(request: MoePressureRequest) {
+        val active = registration ?: return
+        if (active.epoch == request.epoch) active.owner.onPressureRequested(request)
     }
 
     fun onTrimMemory(level: Int) {
@@ -249,18 +279,18 @@ object MoeMemoryPressure {
             backgroundHints++
         }
         val merged = requests.offer(reason)
-        owner?.onPressureRequested(merged)
+        notifyOwner(merged)
     }
 
     fun onLowMemory() {
         val merged = requests.offer(MoePressureReason.ON_LOW_MEMORY)
-        owner?.onPressureRequested(merged)
+        notifyOwner(merged)
     }
 
     /** A3 注入入口的占位实现；A1 不自动触发。 */
     fun debugInject() {
         val merged = requests.offer(MoePressureReason.DEBUG_INJECT)
-        owner?.onPressureRequested(merged)
+        notifyOwner(merged)
     }
 
     fun takeIfCurrent(epoch: Long): MoePressureRequest? = requests.takeIfCurrent(epoch)

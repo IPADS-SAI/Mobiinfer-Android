@@ -28,6 +28,7 @@
 #include "speculative-ddtree.h"
 #include "speculative.h"
 
+#include "../ggml/src/ggml-backend-impl.h"
 #include "../src/llama-arch.h"
 #include "../src/llama-kv-cache.h"
 #include "../src/llama-memory-hybrid-idx.h"
@@ -50,6 +51,20 @@
 #include <string>
 #include <utility>
 #include <vector>
+
+#if defined(__has_feature)
+#  if __has_feature(address_sanitizer) || __has_feature(undefined_behavior_sanitizer) || \
+      __has_feature(memory_sanitizer) || __has_feature(thread_sanitizer)
+#    define DDTREE_TEST_HAS_SANITIZER 1
+#  endif
+#endif
+#if !defined(DDTREE_TEST_HAS_SANITIZER) && \
+    (defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_UNDEFINED__) || defined(__SANITIZE_THREAD__))
+#  define DDTREE_TEST_HAS_SANITIZER 1
+#endif
+#if !defined(DDTREE_TEST_HAS_SANITIZER)
+#  define DDTREE_TEST_HAS_SANITIZER 0
+#endif
 
 namespace {
 
@@ -134,9 +149,13 @@ void populate_tiny_vocab(gguf_context * gguf, llama_model_saver & ms) {
     gguf_set_arr_data(gguf, "tokenizer.ggml.token_type", GGUF_TYPE_INT32,   tok_types.data(),  tok_types.size());
 }
 
-llama_model_ptr init_cpu_synthetic_model(gguf_context * gguf, size_t seed) {
+llama_model_ptr init_synthetic_model(gguf_context * gguf, size_t seed, bool use_gpu) {
     llama_model_params mparams = llama_model_default_params();
     mparams.progress_callback = silent_progress;
+    if (use_gpu) {
+        mparams.n_gpu_layers = 99;
+        return llama_model_ptr(llama_model_init_from_user(gguf, set_tensor_data_det, &seed, mparams));
+    }
     std::vector<ggml_backend_dev_t> devs;
     for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
         auto * dev = ggml_backend_dev_get(i);
@@ -148,6 +167,10 @@ llama_model_ptr init_cpu_synthetic_model(gguf_context * gguf, size_t seed) {
     devs.push_back(nullptr);
     mparams.devices = devs.data();
     return llama_model_ptr(llama_model_init_from_user(gguf, set_tensor_data_det, &seed, mparams));
+}
+
+llama_model_ptr init_cpu_synthetic_model(gguf_context * gguf, size_t seed) {
+    return init_synthetic_model(gguf, seed, /*use_gpu=*/ false);
 }
 
 llama_model_ptr make_synthetic_llama_model(uint32_t n_layer, uint32_t n_ctx_train, size_t seed) {
@@ -175,7 +198,10 @@ llama_model_ptr make_synthetic_qwen4_model(
         uint32_t n_ctx_train,
         size_t seed,
         bool with_ple = false,
-        uint32_t compress_ratio = 4) {
+        uint32_t compress_ratio = 4,
+        bool use_gpu = false,
+        uint32_t ssm_n_group = 2,
+        uint32_t ssm_dt_rank = 4) {
     gguf_context_ptr gguf(gguf_init_empty());
     llama_model_saver ms(LLM_ARCH_QWEN4EXP, gguf.get());
 
@@ -220,9 +246,9 @@ llama_model_ptr make_synthetic_qwen4_model(
 
     ms.add_kv(LLM_KV_SSM_CONV_KERNEL,    static_cast<uint32_t>(4));
     ms.add_kv(LLM_KV_SSM_STATE_SIZE,     static_cast<uint32_t>(16));
-    ms.add_kv(LLM_KV_SSM_TIME_STEP_RANK, static_cast<uint32_t>(4));
-    ms.add_kv(LLM_KV_SSM_INNER_SIZE,     static_cast<uint32_t>(64));
-    ms.add_kv(LLM_KV_SSM_GROUP_COUNT,    static_cast<uint32_t>(2));
+    ms.add_kv(LLM_KV_SSM_TIME_STEP_RANK, ssm_dt_rank);
+    ms.add_kv(LLM_KV_SSM_INNER_SIZE,     static_cast<uint32_t>(16 * ssm_dt_rank));
+    ms.add_kv(LLM_KV_SSM_GROUP_COUNT,    ssm_n_group);
 
     if (with_ple) {
         const uint32_t ngram_size = 3;
@@ -250,7 +276,7 @@ llama_model_ptr make_synthetic_qwen4_model(
         gguf_add_tensor(ms.gguf_ctx, &ple_w);
     }
 
-    llama_model_ptr model = init_cpu_synthetic_model(gguf.get(), seed);
+    llama_model_ptr model = init_synthetic_model(gguf.get(), seed, use_gpu);
     REQUIRE(model != nullptr, "synthetic qwen4 model init failed");
     return model;
 }
@@ -1527,7 +1553,15 @@ void test_qwen4_hybrid_gdn_e2e_ddtree() {
 // Test 5: Host CPU Latency SLA (< 50 us Best-First DDTree Expansion + Mask)
 // ============================================================================
 void test_cpu_expansion_latency() {
-    std::printf("[Test 5] Host CPU Best-First DDTree expansion latency benchmark (< 50 us SLA)...\n");
+#if DDTREE_TEST_HAS_SANITIZER
+    constexpr double kMedianSlaUs = 500.0;
+    constexpr const char * kSlaSuffix = " (sanitizer)";
+#else
+    constexpr double kMedianSlaUs = 50.0;
+    constexpr const char * kSlaSuffix = "";
+#endif
+    std::printf("[Test 5] Host CPU Best-First DDTree expansion latency benchmark (< %.0f us%s SLA)...\n",
+                kMedianSlaUs, kSlaSuffix);
 
     // Realistic DFlash2 selector lattice size K=32, m=8 budget
     constexpr int32_t kSelectorK = 32;
@@ -1581,10 +1615,11 @@ void test_cpu_expansion_latency() {
     std::sort(samples_us.begin(), samples_us.end());
     const double median_us = samples_us[samples_us.size() / 2];
     const double p95_us    = samples_us[(samples_us.size() * 95) / 100];
-    std::printf("  DDTree m=8 (K=32 conditional softmax + heap + leaf map + mask): median=%.2f us, p95=%.2f us\n",
-                median_us, p95_us);
-    CHECK_MSG(median_us < 50.0,
-              "DDTree expansion median latency exceeded 50 us SLA: " + std::to_string(median_us) + " us");
+    std::printf("  DDTree m=8 (K=32 conditional softmax + heap + leaf map + mask): median=%.2f us, p95=%.2f us (SLA < %.0f us%s)\n",
+                median_us, p95_us, kMedianSlaUs, kSlaSuffix);
+    CHECK_MSG(median_us < kMedianSlaUs,
+              "DDTree expansion median latency exceeded " + std::to_string(static_cast<int>(kMedianSlaUs)) +
+              " us" + kSlaSuffix + " SLA: " + std::to_string(median_us) + " us");
 }
 
 // ============================================================================
@@ -2418,6 +2453,417 @@ static void test_stage4_graph_reuse_across_topologies() {
                 reused_delta, max_diff);
 }
 
+// ---------------------------------------------------------------------------
+// Test 11: ggml_backend_sched must keep in-place ops (e.g. ggml_silu_inplace)
+// on the same backend as their view_src when the producer (e.g. tree SSM_CONV)
+// falls back to CPU. Without this invariant, downstream views of the in-place
+// tensor silently read unmutated pre-SiLU data from CPU across all GDN layers.
+// ---------------------------------------------------------------------------
+static void test_sched_inplace_silu_after_fallback_ssm_conv() {
+    std::printf("\n[Test 11] ggml_backend_sched in-place SiLU placement after CPU SSM_CONV fallback\n");
+
+    // A byte vector can start 16 bytes off the advertised 32-byte alignment.
+    // The tensor allocator then loses 16 bytes from an exactly sized buffer.
+    struct alignas(32) mock_block {
+        uint8_t data[32];
+    };
+    struct mock_buf_ctx {
+        std::vector<mock_block> mem;
+    };
+
+    static ggml_backend_buffer_i mock_buf_iface = {
+        /* .free_buffer   = */ [](ggml_backend_buffer_t buf) { delete static_cast<mock_buf_ctx *>(buf->context); },
+        /* .get_base      = */ [](ggml_backend_buffer_t buf) -> void * { return static_cast<mock_buf_ctx *>(buf->context)->mem.data(); },
+        /* .init_tensor   = */ nullptr,
+        /* .memset_tensor = */ [](ggml_backend_buffer_t, ggml_tensor * t, uint8_t v, size_t off, size_t sz) {
+            std::memset(static_cast<uint8_t *>(t->data) + off, v, sz);
+        },
+        /* .set_tensor    = */ [](ggml_backend_buffer_t, ggml_tensor * t, const void * data, size_t off, size_t sz) {
+            std::memcpy(static_cast<uint8_t *>(t->data) + off, data, sz);
+        },
+        /* .get_tensor    = */ [](ggml_backend_buffer_t, const ggml_tensor * t, void * data, size_t off, size_t sz) {
+            std::memcpy(data, static_cast<const uint8_t *>(t->data) + off, sz);
+        },
+        /* .set_tensor_2d = */ nullptr,
+        /* .get_tensor_2d = */ nullptr,
+        /* .cpy_tensor    = */ nullptr,
+        /* .clear         = */ [](ggml_backend_buffer_t buf, uint8_t v) {
+            auto & m = static_cast<mock_buf_ctx *>(buf->context)->mem;
+            std::memset(m.data(), v, m.size() * sizeof(mock_block));
+        },
+        /* .reset         = */ nullptr,
+    };
+
+    static ggml_backend_buffer_type mock_buft = {
+        /* .iface = */ {
+            /* .get_name            = */ [](ggml_backend_buffer_type_t) { return "MockGPU"; },
+            /* .alloc_buffer        = */ [](ggml_backend_buffer_type_t buft, size_t size) -> ggml_backend_buffer_t {
+                auto * ctx = new mock_buf_ctx();
+                ctx->mem.resize((std::max<size_t>(size, 64) + sizeof(mock_block) - 1) / sizeof(mock_block));
+                return ggml_backend_buffer_init(buft, mock_buf_iface, ctx, size);
+            },
+            /* .alloc_buffer_n      = */ nullptr,
+            /* .get_alignment       = */ [](ggml_backend_buffer_type_t) -> size_t { return alignof(mock_block); },
+            /* .get_max_size        = */ nullptr,
+            /* .get_alloc_size      = */ nullptr,
+            /* .get_alloc_size_n    = */ nullptr,
+            /* .is_host             = */ [](ggml_backend_buffer_type_t) { return false; },
+            /* .is_host_addressable = */ [](ggml_backend_buffer_type_t) { return false; },
+        },
+        /* .device  = */ nullptr,
+        /* .context = */ nullptr,
+    };
+
+    static ggml_backend_device mock_dev = {
+        /* .iface = */ {
+            /* .get_name             = */ [](ggml_backend_dev_t) { return "MockGPU0"; },
+            /* .get_description      = */ [](ggml_backend_dev_t) { return "Mock non-host GPU without tree SSM_CONV"; },
+            /* .get_memory           = */ [](ggml_backend_dev_t, size_t * f, size_t * t) { *f = 1ULL << 30; *t = 1ULL << 30; },
+            /* .get_type             = */ [](ggml_backend_dev_t) { return GGML_BACKEND_DEVICE_TYPE_GPU; },
+            /* .get_props            = */ nullptr,
+            /* .init_backend         = */ nullptr,
+            /* .get_buffer_type      = */ [](ggml_backend_dev_t) -> ggml_backend_buffer_type_t { return &mock_buft; },
+            /* .get_host_buffer_type = */ nullptr,
+            /* .buffer_from_host_ptr = */ nullptr,
+            /* .supports_op          = */ [](ggml_backend_dev_t, const ggml_tensor * op) -> bool {
+                if (op->op == GGML_OP_SSM_CONV && op->op_params[0] > 0) {
+                    return false; // mimic GPU backend without tree SSM_CONV (falls back to CPU)
+                }
+                return op->op == GGML_OP_UNARY || op->op == GGML_OP_L2_NORM ||
+                       op->op == GGML_OP_VIEW  || op->op == GGML_OP_NONE;
+            },
+            /* .supports_buft        = */ [](ggml_backend_dev_t, ggml_backend_buffer_type_t buft) -> bool {
+                return buft == &mock_buft;
+            },
+            /* .offload_op           = */ nullptr,
+            /* .event_new            = */ nullptr,
+            /* .event_free           = */ nullptr,
+            /* .event_synchronize    = */ nullptr,
+        },
+        /* .reg     = */ nullptr,
+        /* .context = */ nullptr,
+    };
+    mock_buft.device = &mock_dev;
+
+    static ggml_guid mock_guid = { 0x4d, 0x6f, 0x63, 0x6b, 0x47, 0x50, 0x55, 0x31, 0, 0, 0, 0, 0, 0, 0, 1 };
+    ggml_backend mock_gpu = {
+        /* .guid    = */ &mock_guid,
+        /* .iface   = */ {
+            /* .get_name           = */ [](ggml_backend_t) { return "MockGPU0"; },
+            /* .free               = */ [](ggml_backend_t) {},
+            /* .set_tensor_async   = */ nullptr,
+            /* .get_tensor_async   = */ nullptr,
+            /* .set_tensor_2d_async= */ nullptr,
+            /* .get_tensor_2d_async= */ nullptr,
+            /* .cpy_tensor_async   = */ nullptr,
+            /* .synchronize        = */ nullptr,
+            /* .graph_plan_create  = */ nullptr,
+            /* .graph_plan_free    = */ nullptr,
+            /* .graph_plan_update  = */ nullptr,
+            /* .graph_plan_compute = */ nullptr,
+            /* .graph_compute      = */ [](ggml_backend_t, ggml_cgraph * cgraph) -> ggml_status {
+                const int n_nodes = ggml_graph_n_nodes(cgraph);
+                for (int i = 0; i < n_nodes; ++i) {
+                    ggml_tensor * node = ggml_graph_node(cgraph, i);
+                    if (node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_SILU) {
+                        const float * s = static_cast<const float *>(node->src[0]->data);
+                        float * d = static_cast<float *>(node->data);
+                        const int64_t n = ggml_nelements(node);
+                        for (int64_t k = 0; k < n; ++k) {
+                            d[k] = s[k] / (1.0f + std::exp(-s[k]));
+                        }
+                    } else if (node->op == GGML_OP_L2_NORM) {
+                        const ggml_tensor * s0 = node->src[0];
+                        float eps = 1e-6f;
+                        std::memcpy(&eps, node->op_params, sizeof(eps));
+                        const int64_t ne0 = s0->ne[0];
+                        const int64_t ne1 = s0->ne[1];
+                        const int64_t ne2 = s0->ne[2];
+                        for (int64_t i2 = 0; i2 < ne2; ++i2) {
+                            for (int64_t i1 = 0; i1 < ne1; ++i1) {
+                                const float * x = reinterpret_cast<const float *>(
+                                    static_cast<const uint8_t *>(s0->data) + i2 * s0->nb[2] + i1 * s0->nb[1]);
+                                float * y = reinterpret_cast<float *>(
+                                    static_cast<uint8_t *>(node->data) + i2 * node->nb[2] + i1 * node->nb[1]);
+                                float ss = 0.0f;
+                                for (int64_t i0 = 0; i0 < ne0; ++i0) {
+                                    ss += x[i0] * x[i0];
+                                }
+                                const float scale = 1.0f / std::sqrt(std::max(ss, eps * eps));
+                                for (int64_t i0 = 0; i0 < ne0; ++i0) {
+                                    y[i0] = x[i0] * scale;
+                                }
+                            }
+                        }
+                    }
+                }
+                return GGML_STATUS_SUCCESS;
+            },
+            /* .event_record       = */ nullptr,
+            /* .event_wait         = */ nullptr,
+            /* .graph_optimize     = */ nullptr,
+        },
+        /* .device  = */ &mock_dev,
+        /* .context = */ nullptr,
+    };
+
+    ggml_backend_t cpu = ggml_backend_cpu_init();
+    REQUIRE(cpu != nullptr, "cpu backend init failed");
+
+    ggml_backend_t backends[2] = { &mock_gpu, cpu };
+    ggml_backend_sched_t sched = ggml_backend_sched_new(backends, nullptr, 2, 128, false, true);
+    REQUIRE(sched != nullptr, "sched init failed");
+
+    constexpr int64_t d_conv = 4;
+    constexpr int64_t n_t    = 6;
+    constexpr int64_t d_in   = 64;
+    const int8_t parents[6]  = { -1, 0, 1, 0, 3, 4 };
+
+    // Allocate inputs on MockGPU so the graph starts on MockGPU, falls back to CPU for tree SSM_CONV,
+    // then resumes on MockGPU for L2_NORM (mirroring Qwen4Exp GDN layers on GPU backends).
+    std::vector<uint8_t> meta_in(ggml_tensor_overhead() * 8);
+    ggml_init_params inp_p = { meta_in.size(), meta_in.data(), true };
+    ggml_context * ctx_in = ggml_init(inp_p);
+    ggml_tensor * conv_x = ggml_new_tensor_3d(ctx_in, GGML_TYPE_F32, d_conv - 1 + n_t, d_in, 1);
+    ggml_tensor * conv_w = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, d_conv, d_in);
+    ggml_backend_buffer_t buf_in = ggml_backend_alloc_ctx_tensors_from_buft(ctx_in, &mock_buft);
+    REQUIRE(buf_in != nullptr, "mock input buffer alloc failed");
+    REQUIRE(reinterpret_cast<uintptr_t>(ggml_backend_buffer_get_base(buf_in)) % alignof(mock_block) == 0,
+            "mock buffer base must honor its advertised alignment");
+
+    std::mt19937 rng(20261225u);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<float> hx((size_t) ggml_nelements(conv_x));
+    std::vector<float> hw((size_t) ggml_nelements(conv_w));
+    for (float & v : hx) { v = nd(rng); }
+    for (float & v : hw) { v = nd(rng); }
+    ggml_backend_tensor_set(conv_x, hx.data(), 0, hx.size() * sizeof(float));
+    ggml_backend_tensor_set(conv_w, hw.data(), 0, hw.size() * sizeof(float));
+
+    std::vector<uint8_t> meta_g(ggml_tensor_overhead() * 32 + ggml_graph_overhead());
+    ggml_init_params gp = { meta_g.size(), meta_g.data(), true };
+    ggml_context * ctx_g = ggml_init(gp);
+    ggml_cgraph * gf = ggml_new_graph(ctx_g);
+
+    ggml_tensor * conv_raw  = ggml_ssm_conv(ctx_g, conv_x, conv_w);
+    ggml_ssm_conv_set_tree_parent(conv_raw, parents, (int32_t) n_t);
+    ggml_tensor * conv_silu = ggml_silu_inplace(ctx_g, conv_raw);
+    ggml_tensor * q_view    = ggml_view_4d(ctx_g, conv_silu, 16, 2, n_t, 1,
+            16 * sizeof(float), (size_t) d_in * sizeof(float), (size_t) (d_in * n_t) * sizeof(float), 0);
+    ggml_tensor * q_norm    = ggml_l2_norm(ctx_g, q_view, 1e-6f);
+    ggml_build_forward_expand(gf, q_norm);
+
+    REQUIRE(ggml_backend_sched_alloc_graph(sched, gf), "sched alloc_graph failed");
+    ggml_backend_t b_raw  = ggml_backend_sched_get_tensor_backend(sched, conv_raw);
+    ggml_backend_t b_silu = ggml_backend_sched_get_tensor_backend(sched, conv_silu);
+    CHECK_MSG(b_raw == cpu, "tree SSM_CONV must fall back to CPU on MockGPU");
+    CHECK_MSG(b_silu == cpu, "in-place SiLU must stay on CPU with its view_src (conv_raw)");
+
+    REQUIRE(ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS, "sched compute failed");
+    std::vector<float> got((size_t) ggml_nelements(q_norm));
+    ggml_backend_tensor_get(q_norm, got.data(), 0, got.size() * sizeof(float));
+
+    // Reference: exact tree SSM_CONV -> SiLU -> L2_NORM over q_view [16, 2, n_t]
+    const int state_cols = (int) d_conv - 1;
+    const int ncs = state_cols + (int) n_t;
+    float max_diff_silu = 0.0f;
+    float max_diff_raw  = 0.0f;
+    for (int t = 0; t < (int) n_t; ++t) {
+        int taps[4];
+        for (int k = 0; k < 4; ++k) {
+            int cur = t;
+            int rem = state_cols - k;
+            while (rem > 0 && cur >= 0) {
+                cur = parents[cur];
+                --rem;
+            }
+            taps[k] = (cur >= 0) ? (state_cols + cur) : std::max(0, std::min(state_cols - 1, state_cols - 1 - rem));
+        }
+        for (int h = 0; h < 2; ++h) {
+            float raw_v[16], silu_v[16];
+            float ss_s = 0.0f, ss_r = 0.0f;
+            for (int i0 = 0; i0 < 16; ++i0) {
+                const int ch = h * 16 + i0;
+                float sumf = 0.0f;
+                for (int k = 0; k < 4; ++k) {
+                    sumf += hx[(size_t) (ch * ncs + taps[k])] * hw[(size_t) (ch * 4 + k)];
+                }
+                raw_v[i0]  = sumf;
+                silu_v[i0] = sumf / (1.0f + std::exp(-sumf));
+                ss_s += silu_v[i0] * silu_v[i0];
+                ss_r += raw_v[i0] * raw_v[i0];
+            }
+            const float inv_s = 1.0f / std::sqrt(std::max(ss_s, 1e-12f));
+            const float inv_r = 1.0f / std::sqrt(std::max(ss_r, 1e-12f));
+            for (int i0 = 0; i0 < 16; ++i0) {
+                const float g = got[(size_t) ((t * 2 + h) * 16 + i0)];
+                max_diff_silu = std::max(max_diff_silu, std::fabs(g - silu_v[i0] * inv_s));
+                max_diff_raw  = std::max(max_diff_raw,  std::fabs(g - raw_v[i0] * inv_r));
+            }
+        }
+    }
+
+    CHECK_MSG(max_diff_silu < 1e-5f,
+              "q_norm diverged from SiLU reference (max_diff=" + std::to_string(max_diff_silu) + ")");
+    CHECK_MSG(max_diff_raw > 1e-2f,
+              "sanity check failed: SiLU and raw L2_NORM were unexpectedly indistinguishable");
+    std::printf("  MockGPU fallback tree SSM_CONV + silu_inplace -> L2_NORM: max_diff_vs_silu=%.2e (vs_raw=%.2e)\n",
+                max_diff_silu, max_diff_raw);
+
+    ggml_free(ctx_g);
+    ggml_backend_buffer_free(buf_in);
+    ggml_free(ctx_in);
+    ggml_backend_sched_free(sched);
+    ggml_backend_free(cpu);
+}
+
+// ---------------------------------------------------------------------------
+// Test 12: GPU (e.g. CUDA) Qwen4Exp Hybrid DDTree verification across:
+//   12A: native GPU tree SSM_CONV (d_inner=128) + GDN + 6 distinct m=6 topologies
+//        with graph_cache reuse (verifies CUDA graphs never replay stale tree_parent)
+//   12B: fallback tree SSM_CONV (d_inner=64, %128!=0) + silu_inplace on GPU
+// Skips cleanly on CPU-only hosts.
+// ---------------------------------------------------------------------------
+static void test_gpu_qwen4_ddtree_graph_reuse_and_fallback() {
+    ggml_backend_dev_t gpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+    if (gpu_dev == nullptr) {
+        std::printf("\n[Test 12] GPU Qwen4Exp DDTree graph reuse & fallback (skipped: no GPU device)\n");
+        return;
+    }
+    std::printf("\n[Test 12] GPU (%s) Qwen4Exp DDTree native SSM_CONV, CUDA-graph reuse & fallback\n",
+                ggml_backend_dev_name(gpu_dev));
+
+    const std::vector<llama_token> prompt = { 4, 11, 29, 7, 18, 42, 9, 15 };
+    const int8_t topos[6][6] = {
+        { -1, 0, 0, 0, 0, 0 },
+        { -1, 0, 1, 0, 3, 4 },
+        { -1, 0, 1, 2, 1, 4 },
+        { -1, 0, 1, 2, 3, 0 },
+        { -1, 0, 1, 0, 1, 0 },
+        { -1, 0, 1, 2, 0, 4 },
+    };
+    const llama_token node_toks[6][6] = {
+        { 15, 21, 33, 44, 55, 66 },
+        { 15, 22, 34, 45, 56, 67 },
+        { 15, 23, 35, 46, 57, 68 },
+        { 15, 24, 36, 47, 58, 69 },
+        { 15, 25, 37, 48, 59, 70 },
+        { 15, 26, 38, 49, 60, 71 },
+    };
+
+    auto run_gpu_variant = [&](const char * label, uint32_t ssm_n_group, uint32_t ssm_dt_rank) {
+        auto model = make_synthetic_qwen4_model(
+                4, 256, 1337, /*with_ple=*/ true, /*compress_ratio=*/ 4,
+                /*use_gpu=*/ true, ssm_n_group, ssm_dt_rank);
+        REQUIRE(model != nullptr, "synthetic GPU Qwen4Exp model init failed");
+        const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+
+        auto make_gpu_ctx = [&]() -> llama_context_ptr {
+            ScopedEnvVar rs_guard("LLAMA_QWEN4_RS", "6");
+            llama_context_params cparams = llama_context_default_params();
+            cparams.n_ctx           = 256;
+            cparams.n_batch         = 64;
+            cparams.n_ubatch        = 64;
+            cparams.n_seq_max       = 1;
+            cparams.n_rs_seq        = 6;
+            cparams.n_threads       = 2;
+            cparams.n_threads_batch = 2;
+            cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+            return llama_context_ptr(llama_init_from_model(model.get(), cparams));
+        };
+
+        auto ctx_multi = make_gpu_ctx();
+        REQUIRE(ctx_multi != nullptr, "GPU multi ctx init failed");
+        std::vector<llama_token> committed(prompt.begin(), prompt.end() - 1);
+        {
+            llama_batch bp = llama_batch_init(64, 0, 1);
+            bp.n_tokens = (int32_t) committed.size();
+            for (size_t i = 0; i < committed.size(); ++i) {
+                bp.token[i] = committed[i]; bp.pos[i] = (llama_pos) i;
+                bp.n_seq_id[i] = 1; bp.seq_id[i][0] = 0; bp.logits[i] = 0;
+            }
+            REQUIRE(llama_decode(ctx_multi.get(), bp) == 0, "GPU prefill failed");
+            llama_batch_free(bp);
+        }
+
+        llama_memory_t mem_multi = llama_get_memory(ctx_multi.get());
+        llama_batch b = llama_batch_init(8, 0, 1);
+        llama_pos cur_anchor = (llama_pos) committed.size();
+        int32_t reused_after_0 = 0;
+        float max_diff = 0.0f;
+
+        for (int ti = 0; ti < 6; ++ti) {
+            int32_t depth[6] = {};
+            b.n_tokens = 6;
+            for (int i = 0; i < 6; ++i) {
+                depth[i] = (i == 0) ? 0 : (depth[topos[ti][i]] + 1);
+                b.token[i] = node_toks[ti][i]; b.pos[i] = cur_anchor + depth[i];
+                b.n_seq_id[i] = 1; b.seq_id[i][0] = 0; b.logits[i] = 1;
+            }
+            REQUIRE(llama_set_tree_verify(ctx_multi.get(), topos[ti], 6), "GPU set_tree_verify failed");
+            REQUIRE(llama_decode(ctx_multi.get(), b) == 0, "GPU tree decode failed");
+            if (ti == 0) {
+                reused_after_0 = llama_perf_context(ctx_multi.get()).n_reused;
+            }
+
+            // Fresh GPU context with zero graph reuse across topologies
+            auto ctx_ref = make_gpu_ctx();
+            REQUIRE(ctx_ref != nullptr, "GPU ref ctx init failed");
+            {
+                llama_batch bp = llama_batch_init(64, 0, 1);
+                bp.n_tokens = (int32_t) committed.size();
+                for (size_t i = 0; i < committed.size(); ++i) {
+                    bp.token[i] = committed[i]; bp.pos[i] = (llama_pos) i;
+                    bp.n_seq_id[i] = 1; bp.seq_id[i][0] = 0; bp.logits[i] = 0;
+                }
+                REQUIRE(llama_decode(ctx_ref.get(), bp) == 0, "GPU ref prefill failed");
+                llama_batch_free(bp);
+            }
+            REQUIRE(llama_set_tree_verify(ctx_ref.get(), topos[ti], 6), "GPU ref set_tree_verify failed");
+            REQUIRE(llama_decode(ctx_ref.get(), b) == 0, "GPU ref tree decode failed");
+
+            for (int node = 0; node < 6; ++node) {
+                const float * lg_m = llama_get_logits_ith(ctx_multi.get(), node);
+                const float * lg_r = llama_get_logits_ith(ctx_ref.get(), node);
+                for (int32_t v = 0; v < n_vocab; ++v) {
+                    max_diff = std::max(max_diff, std::fabs(lg_m[v] - lg_r[v]));
+                }
+            }
+
+            // Commit a non-primary branch {0, 3, 4} on topology 1 (exercises kv_moves + GDN snapshot!),
+            // and {0, 1} on other topologies.
+            if (ti == 1) {
+                const int32_t win3[3] = { 0, 3, 4 };
+                REQUIRE(llama_memory_seq_commit_tree(mem_multi, 0, cur_anchor, win3, 3), "GPU commit {0,3,4} failed");
+                committed.push_back(node_toks[ti][0]);
+                committed.push_back(node_toks[ti][3]);
+                committed.push_back(node_toks[ti][4]);
+                cur_anchor += 3;
+            } else {
+                const int32_t win2[2] = { 0, 1 };
+                REQUIRE(llama_memory_seq_commit_tree(mem_multi, 0, cur_anchor, win2, 2), "GPU commit {0,1} failed");
+                committed.push_back(node_toks[ti][0]);
+                committed.push_back(node_toks[ti][1]);
+                cur_anchor += 2;
+            }
+        }
+
+        const int32_t reused_delta = llama_perf_context(ctx_multi.get()).n_reused - reused_after_0;
+        llama_batch_free(b);
+
+        CHECK_MSG(reused_delta == 5,
+                  std::string(label) + ": expected 5/5 graph_cache reuses, got " + std::to_string(reused_delta));
+        CHECK_MSG(max_diff < 2e-3f,
+                  std::string(label) + ": GPU tree graph-reuse logit diff too large: " + std::to_string(max_diff));
+        std::printf("  %s: graph_cache reuses=%d/5, max_logit_diff=%.2e\n", label, reused_delta, max_diff);
+    };
+
+    // 12A: d_inner = 16*2*2 + 16*4 = 128 (% 128 == 0 -> native CUDA ssm_conv_tree_f32 + SiLU fusion)
+    run_gpu_variant("12A native GPU tree SSM_CONV (d_inner=128)", /*ssm_n_group=*/ 2, /*ssm_dt_rank=*/ 4);
+    // 12B: d_inner = 16*1*2 + 16*2 = 64  (% 128 != 0 -> CPU SSM_CONV fallback + scheduler silu_inplace guard)
+    run_gpu_variant("12B fallback tree SSM_CONV (d_inner=64)",    /*ssm_n_group=*/ 1, /*ssm_dt_rank=*/ 2);
+}
+
 } // namespace
 
 int main() {
@@ -2436,6 +2882,8 @@ int main() {
         test_pure_chain_fastpath_and_verify_sampler();
         test_flash_streaming_hybrid_idx_lockstep();
         test_stage4_graph_reuse_across_topologies();
+        test_sched_inplace_silu_after_fallback_ssm_conv();
+        test_gpu_qwen4_ddtree_graph_reuse_and_fallback();
     } catch (const std::exception & e) {
         std::fprintf(stderr, "UNCAUGHT EXCEPTION: %s\n", e.what());
         ++g_fail;

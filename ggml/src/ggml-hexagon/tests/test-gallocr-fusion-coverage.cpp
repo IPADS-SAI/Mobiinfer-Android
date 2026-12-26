@@ -1781,6 +1781,236 @@ int main(int argc, char ** argv) {
             test_mm_add(144,  1,    false, "MUL_MAT_ADD rejects [144,1,1,1] sub-row broadcast");
             test_mm_add(4320, 3888, false, "MUL_MAT_ADD rejects 2D [4320,3888] residual when HMX efficiency shrinks");
         }
+
+        // 8. MUL_MAT[+ADD] + GELU fusion contracts (HTP_MM_VARIANT_GELU)
+        {
+            // Positive: Q8_0 HMX MUL_MAT + ADD(1d bias) + GELU -> 1 op with HTP_MM_VARIANT_GELU
+            ggml_init_params ip { 4u * 1024u * 1024u, nullptr, true };
+            ggml_context * ctx = ggml_init(ip);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            weight_arena wa;
+            ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 1152, 4320);
+            wa.assign_weight(w, true);
+            ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1152, 128); ggml_set_input(x);
+            ggml_tensor * b = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 4320);      ggml_set_input(b);
+            ggml_tensor * mm = ggml_mul_mat(ctx, w, x);
+            ggml_tensor * ad = ggml_add(ctx, mm, b);
+            ggml_tensor * ge = ggml_gelu(ctx, ad);
+            ggml_set_output(ge);
+            ggml_build_forward_expand(gf, ge);
+
+            std::vector<htp_opnode> ops;
+            run_fuse_graph(gf, sess, ops);
+            check_vit(ops.size() == 1 && ops[0].opcode == HTP_OP_MUL_MAT_ADD &&
+                      ops[0].params[15] == HTP_MM_VARIANT_GELU,
+                      "MUL_MAT + ADD(1d) + GELU fuses to HTP_MM_VARIANT_GELU");
+            ggml_free(ctx);
+        }
+        {
+            // Positive (P1-1 regression test): 3D Q8_0 HMX MUL_MAT + 3D ADD + GELU must keep
+            // outputs[0] 2D-collapsed to match the 2D-collapsed inputs[1] and inputs[2].
+            ggml_init_params ip { 4u * 1024u * 1024u, nullptr, true };
+            ggml_context * ctx = ggml_init(ip);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            weight_arena wa;
+            ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 512, 512);
+            wa.assign_weight(w, true);
+            ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 512, 16, 4); ggml_set_input(x);
+            ggml_tensor * b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 512, 16, 4); ggml_set_input(b);
+            ggml_tensor * mm = ggml_mul_mat(ctx, w, x);
+            ggml_tensor * ad = ggml_add(ctx, mm, b);
+            ggml_tensor * ge = ggml_gelu(ctx, ad);
+            ggml_set_output(ge);
+            ggml_build_forward_expand(gf, ge);
+
+            std::vector<htp_opnode> ops;
+            run_fuse_graph(gf, sess, ops);
+            check_vit(ops.size() == 1 && ops[0].opcode == HTP_OP_MUL_MAT_ADD &&
+                      ops[0].params[15] == HTP_MM_VARIANT_GELU &&
+                      ops[0].inputs.size() == 3 && ops[0].outputs.size() == 1 &&
+                      ops[0].inputs[1]->ne[2] == 1 && ops[0].inputs[2]->ne[2] == 1 &&
+                      ops[0].outputs[0]->ne[2] == 1 &&
+                      ops[0].outputs[0]->ne[1] == ops[0].inputs[1]->ne[1] &&
+                      ops[0].outputs[0]->ne[1] == 64,
+                      "3D MUL_MAT + ADD(3D) + GELU preserves 2D-collapsed output matching inputs[1..2]");
+            ggml_free(ctx);
+        }
+        {
+            // Negative (P1-2 regression test): MUL_MAT + GELU feeding DSV4_HC_PRE must NOT fuse
+            // DSV4_HC_PRE into MUL_MAT[GELU] (which would silently drop the fused GELU).
+            ggml_init_params ip { 4u * 1024u * 1024u, nullptr, true };
+            ggml_context * ctx = ggml_init(ip);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            weight_arena wa;
+            ggml_tensor * w    = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_0, 256, 8192);
+            wa.assign_weight(w, true);
+            ggml_tensor * act  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, 64);      ggml_set_input(act);
+            ggml_tensor * hc_x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 2048, 4, 64);  ggml_set_input(hc_x);
+            ggml_tensor * mm   = ggml_mul_mat(ctx, w, act);
+            ggml_tensor * ge   = ggml_gelu(ctx, mm);
+            ggml_tensor * g_3d = ggml_reshape_3d(ctx, ge, 2048, 4, 64);
+            ggml_tensor * out  = ggml_dsv4_hc_pre(ctx, hc_x, g_3d, 0.25f, true);
+            ggml_set_output(out);
+            ggml_build_forward_expand(gf, out);
+
+            std::vector<htp_opnode> ops;
+            run_fuse_graph(gf, sess, ops);
+            check_vit(ops.size() == 2 &&
+                      ops[0].opcode == HTP_OP_MUL_MAT && ops[0].params[15] == HTP_MM_VARIANT_GELU &&
+                      ops[1].opcode == HTP_OP_DSV4_HC_PRE,
+                      "MUL_MAT + GELU -> DSV4_HC_PRE is REJECTED (never drops fused GELU)");
+            ggml_free(ctx);
+        }
+        {
+            // Negative: multi-use MUL_MAT_ADD output must NOT fuse GELU
+            ggml_init_params ip { 4u * 1024u * 1024u, nullptr, true };
+            ggml_context * ctx = ggml_init(ip);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            weight_arena wa;
+            ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 1152, 4320);
+            wa.assign_weight(w, true);
+            ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1152, 128); ggml_set_input(x);
+            ggml_tensor * b = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 4320);      ggml_set_input(b);
+            ggml_tensor * mm = ggml_mul_mat(ctx, w, x);
+            ggml_tensor * ad = ggml_add(ctx, mm, b);
+            ggml_tensor * ge = ggml_gelu(ctx, ad);
+            ggml_tensor * o  = ggml_add(ctx, ge, ad); // second consumer of ad
+            ggml_set_output(o);
+            ggml_build_forward_expand(gf, o);
+
+            std::vector<htp_opnode> ops;
+            run_fuse_graph(gf, sess, ops);
+            check_vit(ops.size() >= 2 && ops[0].opcode == HTP_OP_MUL_MAT_ADD &&
+                      ops[0].params[15] == HTP_MM_VARIANT_NONE,
+                      "multi-use MUL_MAT_ADD + GELU is REJECTED");
+            ggml_free(ctx);
+        }
+
+        // 9. Dual-output residual ADD + NORM + MUL(1d) + ADD(1d) fusion contracts
+        {
+            // Positive: residual ADD (multi-use!) + NORM + MUL(1d) + ADD(1d) -> 1 op with 2 outputs
+            ggml_init_params ip { 4u * 1024u * 1024u, nullptr, true };
+            ggml_context * ctx = ggml_init(ip);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_tensor * a  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1152, 64); ggml_set_input(a);
+            ggml_tensor * b  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1152, 64); ggml_set_input(b);
+            ggml_tensor * w  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1152);     ggml_set_input(w);
+            ggml_tensor * bi = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1152);     ggml_set_input(bi);
+            ggml_tensor * s  = ggml_add(ctx, a, b);
+            ggml_tensor * n  = ggml_norm(ctx, s, 1e-6f);
+            ggml_tensor * m  = ggml_mul(ctx, n, w);
+            ggml_tensor * ln = ggml_add(ctx, m, bi);
+            ggml_tensor * out = ggml_add(ctx, s, ln); // s is preserved for residual skip!
+            ggml_set_output(out);
+            ggml_build_forward_expand(gf, out);
+
+            std::vector<htp_opnode> ops;
+            run_fuse_graph(gf, sess, ops);
+            check_vit(ops.size() == 2 && ops[0].opcode == HTP_OP_NORM &&
+                      ops[0].params[15] == HTP_NORM_VARIANT_ADD_NORM_MUL_ADD &&
+                      ops[0].outputs.size() == 2 && ops[0].outputs[0] == s && ops[0].outputs[1] == ln,
+                      "residual ADD + NORM + MUL(1d) + ADD(1d) fuses to dual-output HTP_NORM_VARIANT_ADD_NORM_MUL_ADD");
+            ggml_free(ctx);
+        }
+        {
+            // Negative: intervening VIEW between ADD and NORM is REJECTED
+            ggml_init_params ip { 4u * 1024u * 1024u, nullptr, true };
+            ggml_context * ctx = ggml_init(ip);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1152, 64); ggml_set_input(a);
+            ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1152, 64); ggml_set_input(b);
+            ggml_tensor * s = ggml_add(ctx, a, b);
+            ggml_tensor * v = ggml_view_2d(ctx, s, 1152, 64, s->nb[1], 0);
+            ggml_tensor * n = ggml_norm(ctx, v, 1e-6f);
+            ggml_set_output(n);
+            ggml_build_forward_expand(gf, n);
+
+            std::vector<htp_opnode> ops;
+            run_fuse_graph(gf, sess, ops);
+            check_vit(ops.size() == 2 && ops[0].opcode == HTP_OP_ADD && ops[1].opcode == HTP_OP_NORM,
+                      "ADD -> VIEW -> NORM is REJECTED");
+            ggml_free(ctx);
+        }
+
+        // 10. Vision ROPE + PERMUTE(0,2,1,3) + CPY(F16) fusion contracts
+        {
+            // Positive: ROPE([72,16,64]) -> PERMUTE(0,2,1,3) -> CPY(F16) fuses to HTP_ROPE_FUSE_PERMUTE_F16
+            // (keep pos live across layers via an extra consumer, matching real ViT graph).
+            ggml_init_params ip { 4u * 1024u * 1024u, nullptr, true };
+            ggml_context * ctx = ggml_init(ip);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            int sections[4] = { 18, 18, 18, 18 };
+            ggml_tensor * q_in = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 72, 16, 64); ggml_set_input(q_in);
+            ggml_tensor * k_in = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 72, 16, 64); ggml_set_input(k_in);
+            ggml_tensor * pos  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 64 * 4);     ggml_set_input(pos);
+            ggml_set_output(pos);
+            ggml_tensor * kr   = ggml_rope_multi(ctx, k_in, pos, nullptr, 36, sections, GGML_ROPE_TYPE_VISION,
+                                                 32768, 10000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+            ggml_tensor * kp   = ggml_permute(ctx, kr, 0, 2, 1, 3);
+            ggml_tensor * kf16 = ggml_cast(ctx, kp, GGML_TYPE_F16);
+            ggml_tensor * qr   = ggml_rope_multi(ctx, q_in, pos, nullptr, 36, sections, GGML_ROPE_TYPE_VISION,
+                                                 32768, 10000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+            ggml_set_output(kf16);
+            ggml_set_output(qr);
+            ggml_build_forward_expand(gf, kf16);
+            ggml_build_forward_expand(gf, qr);
+
+            std::vector<htp_opnode> ops;
+            run_fuse_graph(gf, sess, ops);
+            const auto * rkp = (ops.size() == 2 && ops[0].opcode == HTP_OP_ROPE)
+                ? ops[0].kparams<htp_rope_kernel_params>() : nullptr;
+            check_vit(rkp != nullptr && (rkp->fuse_flags & HTP_ROPE_FUSE_PERMUTE_F16) != 0u &&
+                      ops[0].outputs.size() == 1 && ops[0].outputs[0] == kf16,
+                      "Vision ROPE + PERMUTE(0,2,1,3) + CPY(F16) fuses to HTP_ROPE_FUSE_PERMUTE_F16");
+            ggml_free(ctx);
+        }
+        {
+            // Negative safety: when gallocr reuses pos's buffer for kf16 (last consumer of pos),
+            // overlap guard must REJECT fusion to avoid corrupting pos mid-kernel.
+            ggml_init_params ip { 4u * 1024u * 1024u, nullptr, true };
+            ggml_context * ctx = ggml_init(ip);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            int sections[4] = { 18, 18, 18, 18 };
+            ggml_tensor * k_in = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 72, 16, 64); ggml_set_input(k_in);
+            ggml_tensor * pos  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 64 * 4);     ggml_set_input(pos);
+            ggml_tensor * kr   = ggml_rope_multi(ctx, k_in, pos, nullptr, 36, sections, GGML_ROPE_TYPE_VISION,
+                                                 32768, 10000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+            ggml_tensor * kp   = ggml_permute(ctx, kr, 0, 2, 1, 3);
+            ggml_tensor * kf16 = ggml_cast(ctx, kp, GGML_TYPE_F16);
+            ggml_set_output(kf16);
+            ggml_build_forward_expand(gf, kf16);
+
+            std::vector<htp_opnode> ops;
+            run_fuse_graph(gf, sess, ops);
+            const auto * rkp = (!ops.empty() && ops[0].opcode == HTP_OP_ROPE)
+                ? ops[0].kparams<htp_rope_kernel_params>() : nullptr;
+            check_vit(ops.size() == 2 && rkp != nullptr && (rkp->fuse_flags & HTP_ROPE_FUSE_PERMUTE_F16) == 0u,
+                      "ROPE + PERMUTE + CPY(F16) overlapping pos buffer is REJECTED");
+            ggml_free(ctx);
+        }
+        {
+            // Negative: CPY(F32) (non-F16 destination) is REJECTED
+            ggml_init_params ip { 4u * 1024u * 1024u, nullptr, true };
+            ggml_context * ctx = ggml_init(ip);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            int sections[4] = { 18, 18, 18, 18 };
+            ggml_tensor * k_in = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 72, 16, 64); ggml_set_input(k_in);
+            ggml_tensor * pos  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 64 * 4);     ggml_set_input(pos);
+            ggml_tensor * kr   = ggml_rope_multi(ctx, k_in, pos, nullptr, 36, sections, GGML_ROPE_TYPE_VISION,
+                                                 32768, 10000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+            ggml_tensor * kp   = ggml_permute(ctx, kr, 0, 2, 1, 3);
+            ggml_tensor * kf32 = ggml_cont(ctx, kp);
+            ggml_set_output(kf32);
+            ggml_build_forward_expand(gf, kf32);
+
+            std::vector<htp_opnode> ops;
+            run_fuse_graph(gf, sess, ops);
+            const auto * rkp = (!ops.empty() && ops[0].opcode == HTP_OP_ROPE)
+                ? ops[0].kparams<htp_rope_kernel_params>() : nullptr;
+            check_vit(ops.size() == 2 && rkp != nullptr && (rkp->fuse_flags & HTP_ROPE_FUSE_PERMUTE_F16) == 0u,
+                      "ROPE + PERMUTE(0,2,1,3) + CONT(F32) is REJECTED");
+            ggml_free(ctx);
+        }
     }
 
     // MiniCPM5 MoE router fusion contracts (SIGMOID + ADD(bias) + ARGSORT->VIEW + GET_ROWS + ROWNORM + SCALE)

@@ -1098,6 +1098,46 @@ struct ggml_cuda_type_traits<GGML_TYPE_IQ4_NL> {
 };
 
 template<>
+struct ggml_cuda_type_traits<GGML_TYPE_IQ2_NL> {
+    static constexpr int qk = QK2_NL;
+    static constexpr int qr = 1;
+    static constexpr int qi = 1;
+};
+
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_IQ3_NL> {
+    static constexpr int qk = QK3_NL;
+    static constexpr int qr = 1;
+    static constexpr int qi = 1;
+};
+
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_IQ2_NL_G16> {
+    static constexpr int qk = QK2_NL_G16;
+    static constexpr int qr = 1;
+    static constexpr int qi = 1;
+};
+
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_IQ3_NL_G16> {
+    static constexpr int qk = QK3_NL_G16;
+    static constexpr int qr = 1;
+    static constexpr int qi = 1;
+};
+
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_IQ5_NL_G16> {
+    static constexpr int qk = QK5_NL_G16;
+    static constexpr int qr = 1;
+    static constexpr int qi = 1;
+};
+
+static __device__ __forceinline__ float ggml_cuda_ue5m3_to_fp32(const uint8_t d) {
+    const uint16_t dh = (uint16_t) d << 7;
+    return __half2float(__ushort_as_half(dh));
+}
+
+template<>
 struct ggml_cuda_type_traits<GGML_TYPE_IQ4_XS> {
     static constexpr int qk = QK_K;
     static constexpr int qr = QR4_XS;

@@ -202,16 +202,6 @@ object ConversationMarkdownExporter {
         return (prefix + notice) to true
     }
 
-    private fun truncateSurrogateSafe(text: String, maxLen: Int): String {
-        if (maxLen <= 0) return ""
-        if (text.length <= maxLen) return text
-        var end = maxLen
-        if (end > 0 && Character.isHighSurrogate(text[end - 1])) {
-            end -= 1
-        }
-        return text.substring(0, end)
-    }
-
     private fun formatTurn(turn: ExportTurn, labels: ExportLabels): String? {
         val body = StringBuilder()
         when (turn.role) {
@@ -274,23 +264,8 @@ object ConversationMarkdownExporter {
     }
 
     internal fun splitThinkingBlock(text: String): Pair<String?, String> {
-        val openTag = "<think>"
-        val closeTag = "</think>"
-        val start = text.indexOf(openTag)
-        if (start < 0) return null to text
-        val prefix = text.substring(0, start)
-        val afterOpen = text.substring(start + openTag.length)
-        val end = afterOpen.indexOf(closeTag)
-        if (end < 0) {
-            // Unclosed think tag in a finished message: treat content as answer text
-            // (matching ChatAdapter.parseThinkingBlock).
-            val combined = if (prefix.isBlank()) afterOpen.trimStart() else "$prefix\n${afterOpen.trimStart()}"
-            return null to combined
-        }
-        val thinking = afterOpen.substring(0, end).trim()
-        val suffix = afterOpen.substring(end + closeTag.length).trimStart()
-        val answer = listOf(prefix.trimEnd(), suffix).filter { it.isNotEmpty() }.joinToString("\n\n")
-        return thinking.ifEmpty { null } to answer
+        val reply = AssistantReply.parse(text)
+        return reply.thinking to reply.answer
     }
 
     private fun deriveTitleFromTurns(turns: List<ExportTurn>): String? {

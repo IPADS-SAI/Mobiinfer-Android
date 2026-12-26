@@ -1,5 +1,6 @@
 package com.mobiinfer.demo
 
+import com.mobiinfer.demo.diagnostics.ServerRequestDiagnostics
 import com.mobiinfer.demo.imagegen.ImageTool
 
 /**
@@ -307,6 +308,9 @@ internal class ServerFirstChatBridge {
         val truncationReason: TruncationReason = TruncationReason.NONE,
         val totalContextTokens: Int = 0,
         val contextLimit: Int = 0,
+        val cachedTokens: Int = 0,
+        val promptTokensTotal: Int = prefillTokens + cachedTokens,
+        val diagnostics: ServerRequestDiagnostics? = null,
     ) {
         val truncated: Boolean
             get() = truncationReason != TruncationReason.NONE
@@ -322,14 +326,26 @@ internal class ServerFirstChatBridge {
     }
 
     companion object {
-        private const val THINK_OPEN = "<think>"
-        private const val THINK_CLOSE = "</think>"
         private const val BASE64_ALPHABET =
             "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
         internal const val CONTEXT_LIMIT_HEADROOM_TOKENS = 32
         internal const val MIN_AUTO_CHAT_MAX_TOKENS = 512
         internal const val MAX_AUTO_CHAT_MAX_TOKENS = 16_384
         private const val MIN_EFFECTIVE_CONTEXT_CAP = 256
+
+        // Single-source sampling defaults mirrored from
+        // `Android-App/.../cpp/moe_config.h:resolve_effective_sampling()` and verified
+        // in CI by `scripts/ci/check-static-guards.py` (`sampling_defaults_parity`).
+        // `min_p` is intentionally left unset on both sides so Server-First HTTP, MoE
+        // JNI, and Dense JNI all inherit `common_params_sampling::min_p` (`0.05f` in
+        // `common/common.h`, bypassed on greedy `temp == 0.0f`).
+        internal const val SAMPLING_GREEDY_TOP_K = 1
+        internal const val SAMPLING_GREEDY_TOP_P = 1.0f
+        internal const val SAMPLING_GREEDY_REPEAT_PENALTY = 1.0f
+        internal const val SAMPLING_INTERACTIVE_TOP_K = 40
+        internal const val SAMPLING_INTERACTIVE_TOP_P = 0.95f
+        internal const val SAMPLING_INTERACTIVE_REPEAT_PENALTY = 1.1f
+        internal const val SAMPLING_DEFAULT_SEED = 42L
 
         /**
          * Resolves the per-turn output token budget for a chat request.
@@ -450,6 +466,33 @@ internal class ServerFirstChatBridge {
             val contextLimit: Int = 0,
         )
 
+        data class PrefillAllocationError(
+            val layer: Int, val group: Int, val requiredSlots: Int,
+            val availableMiB: Int? = null, val reserveMiB: Int? = null, val chunkMiB: Int? = null,
+        )
+
+        // Before streaming the server wraps errors in {"error": ...}. Once
+        // headers are sent an SSE error event can also carry a bare object.
+        fun parsePrefillAllocationError(error: Throwable): PrefillAllocationError? {
+            if (error !is LocalServerChatClient.LocalServerHttpException || error.statusCode != 503) return null
+            val root = try {
+                LocalServerChatClient.MinimalJson.parse(error.errorBody) as? Map<*, *>
+            } catch (_: IllegalArgumentException) {
+                null
+            } ?: return null
+            val details = (root["error"] as? Map<*, *>) ?: root
+            if (details["type"] != "moe_prefill_allocation_error") return null
+            fun number(key: String) = (details[key] as? Number)?.toString()?.toIntOrNull()
+            return PrefillAllocationError(
+                layer = number("layer")?.takeIf { it >= 0 } ?: return null,
+                group = number("group")?.takeIf { it >= 0 } ?: return null,
+                requiredSlots = number("required_slots")?.takeIf { it > 0 } ?: return null,
+                availableMiB = number("available_mib")?.takeIf { it >= 0 },
+                reserveMiB = number("reserve_mib")?.takeIf { it > 0 },
+                chunkMiB = number("chunk_mib")?.takeIf { it > 0 },
+            )
+        }
+
         private val EXCEED_TOKENS_REGEX = Regex(
             pattern = """(?:request|input)\s*\((\d+)\s*tokens?\)\s*(?:exceeds|is\s+larger\s+than)[^()]*\((\d+)\s*tokens?\)""",
             option = RegexOption.IGNORE_CASE,
@@ -514,22 +557,43 @@ internal class ServerFirstChatBridge {
         }
 
         /**
-         * HTTP 4xx errors (e.g. `400 exceed_context_size_error`) and mid-stream context
-         * overflow rejections are request-scoped and leave the loaded model healthy;
-         * reserve `LlamaState.Error` for real 5xx/transport failures.
+         * Context limits, HTTP 4xx and the prefill memory guard reject one request.
+         * A failed backend allocation can also produce a 503, so require the
+         * guard's memory details before keeping the loaded model available.
          */
-        fun isRecoverableClientError(error: Throwable): Boolean =
-            (error is LocalServerChatClient.LocalServerHttpException && error.statusCode in 400..499) ||
-                isContextOverflowError(error)
+        fun isRecoverableClientError(error: Throwable): Boolean {
+            if (error is LocalServerChatClient.LocalServerHttpException && error.statusCode in 400..499) return true
+            val failure = parsePrefillAllocationError(error)
+            if (failure != null && failure.availableMiB != null && failure.reserveMiB != null && failure.chunkMiB != null) {
+                return failure.availableMiB.toLong() < failure.reserveMiB.toLong() + failure.chunkMiB
+            }
+            return isContextOverflowError(error)
+        }
 
         /**
          * Pure routing predicate determining whether the current turn should execute
          * through [LocalServerChatClient] or fall back to the legacy JNI path.
          *
-         * When [hasDeferredVisionOnServer] is true (Issue #377), the embedded server
-         * already has `server_deferred_mmproj_config` registered so the first image
-         * turn triggers in-place lazy mmproj loading on `127.0.0.1` instead of
-         * forcing a full JNI teardown/reload storm.
+         * Explicit fallback boundaries (pinned by `ServerFirstChatBridgeTest`):
+         * - [flagEnabled]: reversible rollback kill-switch (`LlamaEngine.serverFirstChatEnabled`).
+         * - [isHexagonNpuMoe] / ([denseServerFirstEnabled] && [isDenseUsingEmbeddedServer]):
+         *   Hexagon NPU MoE bundles always qualify; Dense models route through
+         *   Server-First ONLY when explicitly opted-in (via `LlamaEngine.denseServerFirstEnabled`
+         *   or `debug.mobiinfer.dense_server_first=1`, default `false`, `#292` PR-C) AND
+         *   backed by the embedded `MoeRuntime` server.
+         * - [loopbackPort] / [internalToken]: fail-closed loopback listener & bearer auth.
+         * - [hasBenchmarkRuntimeOverride]: genuinely requires native `MoeRuntime::submit()`
+         *   today so `runtime.json` (`benchmark_prompt_file(s)`, `max_tokens`, `temp`,
+         *   `temperature`, `seed`) and `<model_dir>/benchmark.jsonl` recording stay intact.
+         * - [hasPendingVideoPrefill]: `LlamaEngine.prefillVideoFrames()` feeds up to 64
+         *   frames sequentially through native `mtmd` under a temporary slice=1 cap rather
+         *   than embedding 64 base64 PNGs in one HTTP JSON body; routing through native
+         *   prevents silently dropping prefilled video frames.
+         * - [hasPendingOrHistoryImages]: when [hasDeferredVisionOnServer] is true
+         *   (Issue #377), the embedded server already has `server_deferred_mmproj_config`
+         *   registered so the first image turn triggers in-place lazy mmproj loading on
+         *   `127.0.0.1` instead of forcing a full JNI teardown/reload storm; otherwise
+         *   it falls back to JNI until [visionLoadedOnServer] is true.
          */
         @JvmOverloads
         fun shouldUseServerFirst(
@@ -541,12 +605,17 @@ internal class ServerFirstChatBridge {
             hasPendingOrHistoryImages: Boolean,
             visionLoadedOnServer: Boolean,
             hasDeferredVisionOnServer: Boolean = false,
+            hasPendingVideoPrefill: Boolean = false,
+            denseServerFirstEnabled: Boolean = false,
+            isDenseUsingEmbeddedServer: Boolean = false,
         ): Boolean {
             if (!flagEnabled) return false
-            if (!isHexagonNpuMoe) return false
+            val denseEligible = denseServerFirstEnabled && isDenseUsingEmbeddedServer
+            if (!isHexagonNpuMoe && !denseEligible) return false
             if (loopbackPort !in LocalServerChatClient.MIN_PORT..LocalServerChatClient.MAX_PORT) return false
             if (internalToken.isBlank()) return false
             if (hasBenchmarkRuntimeOverride) return false
+            if (hasPendingVideoPrefill) return false
             if (hasPendingOrHistoryImages && !visionLoadedOnServer && !hasDeferredVisionOnServer) return false
             return true
         }
@@ -554,24 +623,28 @@ internal class ServerFirstChatBridge {
         /**
          * Maps the user's live [SamplingTemperature] into OpenAI sampling fields
          * aligned with `moe_config.h:resolve_effective_sampling()`.
+         *
+         * Note: interactive turns intentionally keep [SAMPLING_DEFAULT_SEED] (`42L`,
+         * PR #410) for reproducible in-app chat demos, while `moe_config.h` uses
+         * `kSamplingRandomSeed` (`LLAMA_DEFAULT_SEED`) unless `runtime.json` sets `"seed"`.
          */
         fun buildSamplingOptions(temperature: Float): LocalServerChatClient.SamplingOptions {
             val sanitized = SamplingTemperature.sanitize(temperature)
             return if (sanitized <= 0.0f) {
                 LocalServerChatClient.SamplingOptions(
-                    temperature = 0.0f,
-                    topK = 1,
-                    topP = 1.0f,
-                    repeatPenalty = 1.0f,
-                    seed = 42L,
+                    temperature = SamplingTemperature.MIN,
+                    topK = SAMPLING_GREEDY_TOP_K,
+                    topP = SAMPLING_GREEDY_TOP_P,
+                    repeatPenalty = SAMPLING_GREEDY_REPEAT_PENALTY,
+                    seed = SAMPLING_DEFAULT_SEED,
                 )
             } else {
                 LocalServerChatClient.SamplingOptions(
                     temperature = sanitized,
-                    topK = 40,
-                    topP = 0.95f,
-                    repeatPenalty = 1.1f,
-                    seed = 42L,
+                    topK = SAMPLING_INTERACTIVE_TOP_K,
+                    topP = SAMPLING_INTERACTIVE_TOP_P,
+                    repeatPenalty = SAMPLING_INTERACTIVE_REPEAT_PENALTY,
+                    seed = SAMPLING_DEFAULT_SEED,
                 )
             }
         }
@@ -596,15 +669,26 @@ internal class ServerFirstChatBridge {
             contextLimit: Int = 0,
         ): TurnPerformanceMetrics {
             val timings = completed.timings
+            val cachedTokens = timings?.cacheN?.takeIf { it >= 0 }
+                ?: completed.usage?.cachedTokens?.coerceAtLeast(0)
+                ?: completed.diagnostics?.cachedTokens?.coerceAtLeast(0)
+                ?: 0
             val prefillTokens = timings?.promptN?.takeIf { it > 0 }
-                ?: completed.usage?.promptTokens ?: 0
+                ?: completed.diagnostics?.evalTokens?.takeIf { it > 0 }
+                ?: completed.usage?.promptTokens?.let { (it - cachedTokens).coerceAtLeast(0) }
+                ?: 0
+            val promptTokensTotal = maxOf(
+                completed.usage?.promptTokens?.coerceAtLeast(0) ?: 0,
+                completed.diagnostics?.promptTokensTotal?.coerceAtLeast(0) ?: 0,
+                cachedTokens + prefillTokens,
+            )
             val decodeTokens = timings?.predictedN?.takeIf { it > 0 }
                 ?: completed.usage?.completionTokens ?: 0
             val prefillMs = timings?.promptMs?.takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
             val decodeMs = timings?.predictedMs?.takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
             val visionMs = timings?.visionEncodeMs?.takeIf { it.isFinite() && it > 0.0 }
             val usageTotalTokens = completed.usage?.totalTokens ?: 0
-            val totalContextTokens = maxOf(usageTotalTokens, prefillTokens + decodeTokens)
+            val totalContextTokens = maxOf(usageTotalTokens, promptTokensTotal + decodeTokens)
             val truncationReason = classifyTruncationReason(
                 finishReason = completed.finishReason,
                 prefillTokens = prefillTokens,
@@ -622,20 +706,13 @@ internal class ServerFirstChatBridge {
                 truncationReason = truncationReason,
                 totalContextTokens = totalContextTokens,
                 contextLimit = contextLimit,
+                cachedTokens = cachedTokens,
+                promptTokensTotal = promptTokensTotal,
+                diagnostics = completed.diagnostics,
             )
         }
 
-        fun stripThinkBlock(raw: String): String {
-            val start = raw.indexOf(THINK_OPEN)
-            if (start < 0) return raw
-            val end = raw.indexOf(THINK_CLOSE, start + THINK_OPEN.length)
-            if (end < 0) {
-                return raw.substring(0, start).trim()
-            }
-            val before = raw.substring(0, start)
-            val after = raw.substring(end + THINK_CLOSE.length).trimStart('\r', '\n')
-            return (before + after).trim()
-        }
+        fun stripThinkBlock(raw: String): String = AssistantReply.parse(raw).answer
 
         fun detectImageMimeType(bytes: ByteArray): String {
             if (bytes.size >= 8 &&

@@ -156,6 +156,11 @@ extern "C" {
         LLAMA_FTYPE_MOSTLY_NVFP4         = 39, // except 1d tensors
         LLAMA_FTYPE_MOSTLY_Q1_0          = 40, // except 1d tensors
         LLAMA_FTYPE_MOSTLY_Q2_0          = 41, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_IQ2_NL        = 42, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_IQ3_NL        = 43, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_IQ2_NL_G16    = 44, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_IQ3_NL_G16    = 45, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_IQ5_NL_G16    = 46, // except 1d tensors
 
         LLAMA_FTYPE_GUESSED = 1024, // not specified in the model file
     };
@@ -1139,6 +1144,19 @@ extern "C" {
     // may copy trailing prompt experts into the decode window. Synchronizes on reset.
     LLAMA_API void llama_set_moe_prefill_final(struct llama_context * ctx, bool value);
 
+    // Shared expert-pool allocation failure during the most recent llama_decode.
+    // Layer and group are zero-based. required_slots == 0 means no such failure.
+    struct llama_moe_prefill_error {
+        int32_t layer;
+        int32_t group;
+        int32_t required_slots;
+        // Populated only when the allocation hit the memory safety floor.
+        int32_t available_mib;
+        int32_t reserve_mib;
+        int32_t chunk_mib;
+    };
+    LLAMA_API struct llama_moe_prefill_error llama_get_moe_prefill_error(const struct llama_context * ctx);
+
     // Dynamic decode-window arena (LLAMA_MOE_DYNAMIC_WINDOW=1).
     // Width is in slots per layer; 0 means bank-only (the arena's DMA-BUF is freed).
     LLAMA_API int32_t llama_moe_resize_window(struct llama_context * ctx, int32_t width);
@@ -1215,6 +1233,12 @@ extern "C" {
     LLAMA_API void   llama_context_set_kv_offload_dir(struct llama_context * ctx, const char * dir);
     LLAMA_API void   llama_context_set_pressure_idle(struct llama_context * ctx, bool idle);
     LLAMA_API struct llama_pressure_stats llama_context_get_pressure_stats(const struct llama_context * ctx);
+    // True only for a pressure-released QSA cache that fits above the restore watermark.
+    // This query does not synchronize the backend or make the full KV cache resident.
+    LLAMA_API bool llama_context_can_restore_qsa_cache(const struct llama_context * ctx, int64_t headroom_kb);
+    // Not thread-safe: must run on the sole llama_context owner thread (never concurrent with
+    // llama_decode(), llama_encode(), or memory operations). Embedded server_context callers
+    // running start_loop() must route offload via server_context::kv_flash_offload().
     LLAMA_API size_t llama_context_kv_flash_offload(struct llama_context * ctx, bool idle_full_evict);
     LLAMA_API bool   llama_context_kv_flash_restore(struct llama_context * ctx);
     // Ensure KV/recurrent memory is resident if currently in LLAMA_KV_OFFLOAD_MODE_IDLE_EVICT.

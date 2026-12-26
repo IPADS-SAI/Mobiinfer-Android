@@ -20,6 +20,7 @@
 #include "llama.h"
 
 #include "../src/llama-arch.h"
+#include "../src/llama-ext.h"
 #include "../src/llama-kv-snapshot-store.h"
 #include "../src/llama-model-saver.h"
 
@@ -1451,6 +1452,200 @@ static void test_draft_sidecar_roundtrip_and_safety(llama_model * model) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Test 8: Hadamard KV rotation (LLAMA_ATTN_ROT_DISABLE=0 vs 1) fingerprint +
+//         LLAMA_KV_PAGED=1 Q8_0 round-trip + non-zero head reset on restore
+// ---------------------------------------------------------------------------
+static void test_attn_rot_fingerprint_and_paged_head_reset() {
+    std::printf("[Test 8] Hadamard attn_rot fingerprint & paged Q8_0 KV restore...\n");
+
+    struct scoped_env_var {
+        std::string name;
+        bool had_prev = false;
+        std::string prev;
+        scoped_env_var(const char * k, const char * v) : name(k) {
+            if (const char * old = std::getenv(k)) {
+                had_prev = true;
+                prev = old;
+            }
+            if (v) {
+                setenv(k, v, 1);
+            } else {
+                unsetenv(k);
+            }
+        }
+        ~scoped_env_var() {
+            if (had_prev) {
+                setenv(name.c_str(), prev.c_str(), 1);
+            } else {
+                unsetenv(name.c_str());
+            }
+        }
+    };
+
+    // Build a Qwen4 Hybrid model with n_embd_head = 64 so Q8_0 KV enables Hadamard rotation (rot_k=64, rot_v=64).
+    gguf_context_ptr gguf(gguf_init_empty());
+    {
+        llama_model_saver ms(LLM_ARCH_QWEN4EXP, gguf.get());
+        const uint32_t n_layer     = 4;
+        const uint32_t n_embd      = 128;
+        const uint32_t n_head      = 2;
+        const uint32_t n_head_kv   = 2;
+        const uint32_t n_embd_head = 64; // % 64 == 0 -> enables attn_rot_k & attn_rot_v for Q8_0
+        const uint32_t n_ff        = 64;
+        const uint32_t s_dim       = n_embd_head / 4;
+
+        ms.add_kv(LLM_KV_GENERAL_ARCHITECTURE,         llm_arch_name(LLM_ARCH_QWEN4EXP));
+        ms.add_kv(LLM_KV_VOCAB_SIZE,                   uint32_t(64));
+        ms.add_kv(LLM_KV_CONTEXT_LENGTH,               uint32_t(1024));
+        ms.add_kv(LLM_KV_EMBEDDING_LENGTH,             n_embd);
+        ms.add_kv(LLM_KV_BLOCK_COUNT,                  n_layer);
+        ms.add_kv(LLM_KV_FEED_FORWARD_LENGTH,          n_ff);
+        ms.add_kv(LLM_KV_FULL_ATTENTION_INTERVAL,      uint32_t(4));
+        ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT,         n_head);
+        ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV,      n_head_kv);
+        ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH,         n_embd_head);
+        ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH,       n_embd_head);
+        ms.add_kv(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,  1e-5f);
+        ms.add_kv(LLM_KV_ROPE_FREQ_BASE,               10000000.0f);
+        ms.add_kv(LLM_KV_ROPE_DIMENSION_COUNT,         n_embd_head);
+        ms.add_kv(LLM_KV_ROPE_DIMENSION_SECTIONS,      std::vector<uint32_t>({s_dim, s_dim, s_dim, s_dim}));
+        ms.add_kv(LLM_KV_TOKENIZER_MODEL,              "no_vocab");
+        ms.add_kv(LLM_KV_HYPER_CONNECTION_COUNT,       uint32_t(4));
+        ms.add_kv(LLM_KV_HYPER_CONNECTION_LOW_RANK,    uint32_t(8));
+        ms.add_kv(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT, uint32_t(2));
+        ms.add_kv(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH, uint32_t(64));
+        ms.add_kv(LLM_KV_ATTENTION_INDEXER_TOP_K,      uint32_t(16));
+        ms.add_kv(LLM_KV_ATTENTION_COMPRESS_RATIOS,    std::vector<uint32_t>({0, 0, 0, 4}));
+        ms.add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH,        n_ff);
+        ms.add_kv(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, n_ff);
+        ms.add_kv(LLM_KV_EXPERT_COUNT,                      uint32_t(2));
+        ms.add_kv(LLM_KV_EXPERT_USED_COUNT,                 uint32_t(1));
+        ms.add_kv(LLM_KV_SSM_CONV_KERNEL,    uint32_t(4));
+        ms.add_kv(LLM_KV_SSM_STATE_SIZE,     uint32_t(32));
+        ms.add_kv(LLM_KV_SSM_TIME_STEP_RANK, uint32_t(2));
+        ms.add_kv(LLM_KV_SSM_INNER_SIZE,     uint32_t(64));
+        ms.add_kv(LLM_KV_SSM_GROUP_COUNT,    uint32_t(2));
+    }
+
+    auto devs = cpu_only_devs();
+    llama_model_params mp = llama_model_default_params();
+    mp.progress_callback = silent_progress;
+    mp.devices = devs.data();
+    size_t seed = 88421;
+    llama_model_ptr rot_model(llama_model_init_from_user(gguf.get(), set_tensor_data_det, &seed, mp));
+    CHECK(rot_model != nullptr, "8: init 64-dim head Qwen4 model");
+    if (!rot_model) {
+        return;
+    }
+
+    auto make_paged_q8_ctx = [&](uint32_t n_ctx) {
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx           = n_ctx;
+        cp.n_batch         = 512;
+        cp.n_ubatch        = 256;
+        cp.n_seq_max       = 1;
+        cp.n_threads       = 2;
+        cp.n_threads_batch = 2;
+        cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        cp.type_k          = GGML_TYPE_Q8_0;
+        cp.type_v          = GGML_TYPE_Q8_0;
+        cp.kv_paged            = true;
+        cp.kv_paged_explicit   = true;
+        cp.kv_page_size        = 256;
+        cp.kv_paged_init_pages = 1;
+        return llama_context_ptr(llama_init_from_model(rot_model.get(), cp));
+    };
+
+    const auto prefix = make_prompt(300, 17); // > 1 page (256) so restore forces paged growth
+    const auto suffix = make_prompt(12, 91);
+    temp_dir_guard dir("attn_rot_paged");
+
+    std::string key_rot;
+    std::vector<float> ref_logits_rot(64);
+    llama_kv_snapshot_context_spec spec_rot{};
+
+    // 8A: Save under LLAMA_ATTN_ROT_DISABLE=0 (Hadamard rotated Q8_0 paged KV)
+    {
+        scoped_env_var env_rot("LLAMA_ATTN_ROT_DISABLE", "0");
+        auto ctx_ref = make_paged_q8_ctx(1024);
+        CHECK(ctx_ref != nullptr, "8A: init rotated paged Q8_0 ctx");
+        int32_t rk = -1, rv = -1;
+        llama_kv_attn_rot_dims(ctx_ref.get(), &rk, &rv);
+        CHECK(rk == 64 && rv == 64, "8A: llama_kv_attn_rot_dims reports (64, 64), got (%d, %d)", rk, rv);
+
+        CHECK(decode_tokens(ctx_ref.get(), prefix, 0) == 0, "8A: rotated prefix prefill");
+        spec_rot = llama_kv_snapshot_store::make_spec(ctx_ref.get(), "qwen4-rot-paged", GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
+
+        llama_kv_snapshot_store_config cfg;
+        cfg.snapshot_dir = dir.path.string();
+        cfg.max_bytes    = 64ULL * 1024ULL * 1024ULL;
+        cfg.max_entries  = 4;
+        llama_kv_snapshot_store store(cfg);
+        CHECK(store.save_session_snapshot(ctx_ref.get(), 0, prefix.data(), prefix.size(), spec_rot, &key_rot),
+              "8A: save rotated paged Q8_0 snapshot");
+
+        CHECK(decode_tokens(ctx_ref.get(), suffix, (int) prefix.size()) == 0, "8A: rotated suffix ref");
+        const float * l = llama_get_logits(ctx_ref.get());
+        ref_logits_rot.assign(l, l + 64);
+    }
+
+    // 8B: Reopen under LLAMA_ATTN_ROT_DISABLE=1 (unrotated Q8_0) -> MUST produce distinct spec & REJECT rotated snapshot!
+    {
+        scoped_env_var env_norot("LLAMA_ATTN_ROT_DISABLE", "1");
+        auto ctx_norot = make_paged_q8_ctx(1024);
+        CHECK(ctx_norot != nullptr, "8B: init unrotated paged Q8_0 ctx");
+        int32_t rk = -1, rv = -1;
+        llama_kv_attn_rot_dims(ctx_norot.get(), &rk, &rv);
+        CHECK(rk == 0 && rv == 0, "8B: llama_kv_attn_rot_dims reports (0, 0), got (%d, %d)", rk, rv);
+
+        const auto spec_norot = llama_kv_snapshot_store::make_spec(ctx_norot.get(), "qwen4-rot-paged", GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
+        CHECK(llama_kv_snapshot_store::compute_spec_hash(spec_norot) != llama_kv_snapshot_store::compute_spec_hash(spec_rot),
+              "8B: LLAMA_ATTN_ROT_DISABLE toggle changes make_spec() fingerprint");
+        CHECK(llama_kv_snapshot_store::compute_key(spec_norot, prefix.data(), prefix.size()) != key_rot,
+              "8B: LLAMA_ATTN_ROT_DISABLE toggle changes snapshot key");
+
+        llama_kv_snapshot_store_config cfg;
+        cfg.snapshot_dir = dir.path.string();
+        cfg.max_bytes    = 64ULL * 1024ULL * 1024ULL;
+        cfg.max_entries  = 4;
+        llama_kv_snapshot_store store(cfg);
+        CHECK(!store.has_snapshot(key_rot, spec_norot),
+              "8B: unrotated context rejects rotated snapshot via has_snapshot()");
+        CHECK(!store.load_session_snapshot(ctx_norot.get(), 0, key_rot, spec_norot, nullptr, prefix.data(), prefix.size()),
+              "8B: unrotated context rejects rotated snapshot via load_session_snapshot()");
+    }
+
+    // 8C: Restore into a fresh rotated paged context with non-zero prior v_heads[0] ->
+    //     verifies head=0 reset, paged growth 256->512, and 0.0f bit-exact parity!
+    {
+        scoped_env_var env_rot("LLAMA_ATTN_ROT_DISABLE", "0");
+        auto ctx_rest = make_paged_q8_ctx(1024);
+        CHECK(ctx_rest != nullptr, "8C: init fresh rotated paged Q8_0 ctx");
+
+        // Advance v_heads[0] past 0 via an unrelated short turn, then leave seq 0 empty with non-zero head.
+        const auto prior = make_prompt(64, 5);
+        CHECK(decode_tokens(ctx_rest.get(), prior, 0) == 0, "8C: advance prior head");
+        CHECK(llama_memory_seq_rm(llama_get_memory(ctx_rest.get()), 0, -1, -1), "8C: clear seq 0 before restore");
+
+        llama_kv_snapshot_store_config cfg;
+        cfg.snapshot_dir = dir.path.string();
+        cfg.max_bytes    = 64ULL * 1024ULL * 1024ULL;
+        cfg.max_entries  = 4;
+        llama_kv_snapshot_store store(cfg);
+        std::vector<llama_token> loaded;
+        CHECK(store.load_session_snapshot(ctx_rest.get(), 0, key_rot, spec_rot, &loaded, prefix.data(), prefix.size()),
+              "8C: restore rotated paged Q8_0 snapshot");
+        CHECK(loaded == prefix, "8C: restored tokens match prefix");
+        CHECK(llama_memory_seq_pos_max(llama_get_memory(ctx_rest.get()), 0) == (llama_pos) (prefix.size() - 1),
+              "8C: restored pos_max matches prefix");
+
+        CHECK(decode_tokens(ctx_rest.get(), suffix, (int) prefix.size()) == 0, "8C: decode suffix after restore");
+        const float diff = max_abs_diff(ref_logits_rot, llama_get_logits(ctx_rest.get()));
+        CHECK(diff == 0.0f, "8C: bit-exact rotated paged Q8_0 logits after restore (diff=%.6g)", diff);
+    }
+}
+
 int main() {
     llama_backend_init();
 
@@ -1472,6 +1667,7 @@ int main() {
         test_fast_io_parity_and_paged_reuse(model.get());
         test_draft_sidecar_roundtrip_and_safety(model.get());
     }
+    test_attn_rot_fingerprint_and_paged_head_reset();
 
     llama_backend_free();
 

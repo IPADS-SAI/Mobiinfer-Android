@@ -168,14 +168,14 @@ static inline void gdn_dma_push_state_in(
     if (gctx->state_in_is_f16) {
         const size_t f16_in_off = gctx->layout.state_aligned - gctx->state_f16_aligned;
         const dma_addr_t ps_in  = gctx->state_in_dma_base + head_elems * sizeof(__fp16);
+        const uint32_t   nbytes = S_v * S_v * sizeof(__fp16);
         dma_queue_push(dma_q, dma_make_data((uint8_t *) dst_s_work + f16_in_off, ps_in),
-                       S_v * sizeof(__fp16), S_v * sizeof(__fp16),
-                       S_v * sizeof(__fp16), S_v);
+                       nbytes, nbytes, nbytes, 1u);
     } else {
-        const dma_addr_t ps_in = gctx->state_in_dma_base + head_elems * sizeof(float);
+        const dma_addr_t ps_in  = gctx->state_in_dma_base + head_elems * sizeof(float);
+        const uint32_t   nbytes = S_v * S_v * sizeof(float);
         dma_queue_push(dma_q, dma_make_data(dst_s_work, ps_in),
-                       S_v * sizeof(float), S_v * sizeof(float),
-                       S_v * sizeof(float), S_v);
+                       nbytes, nbytes, nbytes, 1u);
     }
 }
 
@@ -1777,6 +1777,7 @@ __attribute__((noinline)) static bool gdn_wy_step_block_128(
     float scale,
     uint32_t l2_norm_mode,
     float l2_eps,
+    bool no_state_out,
     uint8_t * restrict vtcm_scratch
 ) {
     assert(B >= 2u && B <= GDN_WY_MAX_BLOCK);
@@ -1902,6 +1903,10 @@ __attribute__((noinline)) static bool gdn_wy_step_block_128(
         hvx_vec_store_u(attn_ptrs[t] + 96u, 128u, Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(o3), vscale)));
     }
 
+    if (no_state_out) {
+        return true;
+    }
+
     // Pass 2: update recurrent state S_0 -> S_B (and emit FP16 snapshots if requested)
     if (snap_start < snap_end) {
         if (snap_start == 0u && snap_end == B - 1u) {
@@ -1938,6 +1943,68 @@ __attribute__((noinline)) static bool gdn_wy_step_block_128(
         }
     }
     return true;
+}
+
+// Readonly batched query against S_0 (S_v == 128, B = 1..8): attn_out[t] = scale * S_0 @ norm(q[t]).
+// Reuses gdn_wy_pass1_dots_128 directly on VTCM state (no recurrence, no Pass 2, no state writeback).
+__attribute__((noinline)) static void gdn_readonly_query_block_128(
+    const float * restrict s_work,
+    float * const * restrict attn_ptrs,
+    const float * const * restrict q_ptrs,
+    uint32_t B,
+    float scale,
+    uint32_t l2_norm_mode,
+    float l2_eps,
+    uint8_t * restrict vtcm_scratch
+) {
+    assert(B >= 1u && B <= GDN_WY_MAX_BLOCK);
+    assert(((uintptr_t) s_work & 127u) == 0);
+    assert(((uintptr_t) vtcm_scratch & 127u) == 0);
+
+    HVX_Vector (* W)[4] = (HVX_Vector (*)[4]) (vtcm_scratch + 0u);
+    HVX_Vector (* M)[4] = (HVX_Vector (*)[4]) (vtcm_scratch + 8192u);
+    HVX_Vector *  tmp64 = (HVX_Vector *)      (vtcm_scratch + 16384u);
+
+    const HVX_Vector veps = hvx_vec_splat_f32(l2_eps);
+    for (uint32_t t = 0u; t < B; ++t) {
+        HVX_Vector q0 = hvx_vmemu(q_ptrs[t] +  0u), q1 = hvx_vmemu(q_ptrs[t] + 32u);
+        HVX_Vector q2 = hvx_vmemu(q_ptrs[t] + 64u), q3 = hvx_vmemu(q_ptrs[t] + 96u);
+        if (l2_norm_mode != HTP_GDN_L2_NORM_NONE) {
+            HVX_Vector sq = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(
+                Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(q0, q0), Q6_Vqf32_vmpy_VsfVsf(q1, q1)),
+                Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(q2, q2), Q6_Vqf32_vmpy_VsfVsf(q3, q3))));
+            HVX_Vector_x4 xnorm;
+            xnorm.v[0] = sq;
+            xnorm.v[1] = Q6_V_vzero();
+            xnorm.v[2] = Q6_V_vzero();
+            xnorm.v[3] = Q6_V_vzero();
+            HVX_Vector vsum2 = hvx_vec_reduce_sum_f32x4(xnorm);
+            HVX_Vector vinv  = (l2_norm_mode == HTP_GDN_L2_NORM_RMS_SCALE)
+                ? hvx_vec_rsqrt_f32(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(vsum2, veps)))
+                : hvx_vec_inverse_f32(Q6_Vsf_vmax_VsfVsf(hvx_vec_inverse_f32(hvx_vec_rsqrt_f32(vsum2)), veps));
+            HVX_Vector vinv_q = hvx_vec_repl4(vinv);
+            q0 = hvx_vec_mul_f32_f32(q0, vinv_q); q1 = hvx_vec_mul_f32_f32(q1, vinv_q);
+            q2 = hvx_vec_mul_f32_f32(q2, vinv_q); q3 = hvx_vec_mul_f32_f32(q3, vinv_q);
+        }
+        W[t][0] = q0; W[t][1] = q1; W[t][2] = q2; W[t][3] = q3;
+    }
+
+    uint32_t n_cols = B;
+    if (n_cols & 1u) {
+        W[n_cols][0] = Q6_V_vzero(); W[n_cols][1] = Q6_V_vzero();
+        W[n_cols][2] = Q6_V_vzero(); W[n_cols][3] = Q6_V_vzero();
+        n_cols++;
+    }
+
+    gdn_wy_pass1_dots_128(s_work, (const HVX_Vector (*)[4]) W, n_cols, M, tmp64);
+
+    const HVX_Vector vscale = hvx_vec_splat_f32(scale);
+    for (uint32_t t = 0u; t < B; ++t) {
+        hvx_vec_store_u(attn_ptrs[t] +  0u, 128u, Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(M[t][0], vscale)));
+        hvx_vec_store_u(attn_ptrs[t] + 32u, 128u, Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(M[t][1], vscale)));
+        hvx_vec_store_u(attn_ptrs[t] + 64u, 128u, Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(M[t][2], vscale)));
+        hvx_vec_store_u(attn_ptrs[t] + 96u, 128u, Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(M[t][3], vscale)));
+    }
 }
 
 static void gated_delta_net_f32_pp_thread(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
@@ -1983,7 +2050,9 @@ static void gated_delta_net_f32_pp_thread(const htp_thread_t * th, unsigned int 
     const size_t f16_in_off = layout->state_aligned - gctx->state_f16_aligned;
 
     struct htp_thread_trace * tr = th->trace;
-    const bool tree_verify = (kparams->flags & HTP_GDN_FLAG_TREE_VERIFY) != 0;
+    const bool tree_verify    = (kparams->flags & HTP_GDN_FLAG_TREE_VERIFY)    != 0;
+    const bool no_state_out   = (kparams->flags & HTP_GDN_FLAG_NO_STATE_OUT)   != 0;
+    const bool readonly_query = (kparams->flags & HTP_GDN_FLAG_READONLY_QUERY) != 0;
 
     if (gctx->dma_snap_max > 0) {
         const size_t   sa         = layout->state_aligned;
@@ -2114,7 +2183,7 @@ static void gated_delta_net_f32_pp_thread(const htp_thread_t * th, unsigned int 
 
                         if (gdn_wy_step_block_128(s_work_curr, a_ptrs, q_ptrs, k_ptrs, v_ptrs,
                                                   g_vals, b_vals, s_ptrs, B, snap_start, snap_end,
-                                                  scale, kparams->l2_norm_qk, kparams->l2_eps, wy_scratch)) {
+                                                  scale, kparams->l2_norm_qk, kparams->l2_eps, false, wy_scratch)) {
                             for (uint32_t bi = snap_start; bi < snap_end; ++bi) {
                                 const int64_t target_slot = (int64_t) n_tokens - 1 - (int64_t) (t0 + bi);
                                 dma_addr_t curr_state_dma = snap_out_dma_base +
@@ -2317,7 +2386,27 @@ static void gated_delta_net_f32_pp_thread(const htp_thread_t * th, unsigned int 
         float * attn_data = dst_base + ((uint64_t) iv3 * n_tokens * H + iv1) * S_v;
 
         htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) ir);
-        if (gctx->wy_enabled && !tree_verify && !kparams->kda && S_v == 128u && K <= 1u &&
+        if (readonly_query && gctx->wy_enabled && S_v == 128u && ((uintptr_t) s_work_curr & 127u) == 0) {
+            uint8_t * wy_scratch = (uint8_t *) octx->ctx->vtcm_base + gctx->wy_scratch_off +
+                                   (size_t) ith * GDN_WY_SCRATCH_BYTES;
+            const uint8_t * q_head_base = (const uint8_t *) (uintptr_t) q->data +
+                    (uint64_t) iq3 * q->nb[3] + (uint64_t) iq1 * q->nb[1];
+            uint32_t t0 = 0u;
+            while (t0 < n_tokens) {
+                const uint32_t B = MIN(GDN_WY_MAX_BLOCK, n_tokens - t0);
+                const float * q_ptrs[GDN_WY_MAX_BLOCK];
+                float *       a_ptrs[GDN_WY_MAX_BLOCK];
+                for (uint32_t bi = 0u; bi < B; ++bi) {
+                    const uint32_t t = t0 + bi;
+                    q_ptrs[bi] = (const float *) (q_head_base + (uint64_t) t * q->nb[2]);
+                    a_ptrs[bi] = attn_data + (uint64_t) bi * S_v * H;
+                }
+                gdn_readonly_query_block_128(s_work_curr, a_ptrs, q_ptrs, B,
+                                             scale, kparams->l2_norm_qk, kparams->l2_eps, wy_scratch);
+                attn_data += (uint64_t) B * S_v * H;
+                t0 += B;
+            }
+        } else if (gctx->wy_enabled && !tree_verify && !kparams->kda && S_v == 128u && K <= 1u &&
             ((uintptr_t) s_work_curr & 127u) == 0) {
             uint8_t * wy_scratch = (uint8_t *) octx->ctx->vtcm_base + gctx->wy_scratch_off +
                                    (size_t) ith * GDN_WY_SCRATCH_BYTES;
@@ -2356,9 +2445,10 @@ static void gated_delta_net_f32_pp_thread(const htp_thread_t * th, unsigned int 
                         s_ptrs[bi] = NULL;
                     }
 
+                    const bool wy_skip_p2 = no_state_out && (t0 + B >= n_tokens);
                     if (gdn_wy_step_block_128(s_work_curr, a_ptrs, q_ptrs, k_ptrs, v_ptrs,
                                               g_vals, b_vals, s_ptrs, B, 0u, 0u,
-                                              scale, kparams->l2_norm_qk, kparams->l2_eps, wy_scratch)) {
+                                              scale, kparams->l2_norm_qk, kparams->l2_eps, wy_skip_p2, wy_scratch)) {
                         attn_data += (uint64_t) B * S_v * H;
                         did_wy = true;
                     }
@@ -2441,10 +2531,10 @@ static void gated_delta_net_f32_pp_thread(const htp_thread_t * th, unsigned int 
         }
         htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) ir);
 
-        // Push real write-back (or 0-height dummy in tree_verify since slot 0 was written at t == 0)
+        // Push real write-back (or 0-height dummy in tree_verify/no_state_out/readonly_query)
         dma_queue_push(dma_q, dma_make_data(s_out, s_work_curr),
                        S_v * sizeof(float), S_v * sizeof(float),
-                       S_v * sizeof(float), tree_verify ? 0u : S_v);
+                       S_v * sizeof(float), (tree_verify || no_state_out || readonly_query) ? 0u : S_v);
 
         // Prefetch next block (if any)
         if (ir_prefetch < row_end) {
@@ -2564,10 +2654,11 @@ static void gated_delta_net_f32_tg_thread(const htp_thread_t * th, unsigned int 
         }
         htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) ir);
 
-        // Push real write-back
+        // Push real write-back (0-height dummy when NO_STATE_OUT is set so compact dst is never written OOB)
+        const bool no_state_out = (kparams->flags & HTP_GDN_FLAG_NO_STATE_OUT) != 0;
         dma_queue_push(dma_q, dma_make_data(s_out, s_work_curr),
                        S_v * sizeof(float), S_v * sizeof(float),
-                       S_v * sizeof(float), S_v);
+                       S_v * sizeof(float), no_state_out ? 0u : S_v);
 
         // Prefetch next block (if any)
         if (ir_prefetch < row_end) {
@@ -4509,7 +4600,9 @@ int op_gated_delta_net(struct htp_ops_context * octx) {
         return HTP_STATUS_VTCM_TOO_SMALL;
     }
 
-    const bool wy_candidate = !tree_verify && !kparams->kda && S_v == 128u && n_tokens >= 2u &&
+    const bool readonly_query = (kparams->flags & HTP_GDN_FLAG_READONLY_QUERY) != 0;
+    const bool wy_candidate = !tree_verify && !kparams->kda && S_v == 128u &&
+                              (readonly_query ? (n_tokens >= 1u) : (n_tokens >= 2u)) &&
                               octx->src[0]->ne[0] == 128u && octx->src[1]->ne[0] == 128u;
 
     if (kparams->K > 1 && n_tokens > 1 && ((S_v * S_v) % (128u / sizeof(float)) == 0)) {
@@ -4534,6 +4627,9 @@ int op_gated_delta_net(struct htp_ops_context * octx) {
             gctx.wy_scratch_off = wy_off;
         }
     }
+    if (readonly_query && !gctx.wy_enabled) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
 
     FARF(HIGH, "gated-delta-net-f32: q(%ux%ux%ux%u) k(%ux%ux%ux%u) v(%ux%ux%ux%u) state(%ux%ux%ux%u) -> (%ux%ux%ux%u) : "
          "vtcm-size %zu n_hvx %u\n",
@@ -4544,7 +4640,7 @@ int op_gated_delta_net(struct htp_ops_context * octx) {
          dst->ne[0], dst->ne[1], dst->ne[2], dst->ne[3],
          gctx.layout.total_bytes, n_hvx);
 
-    if (n_tokens == 1) {
+    if (n_tokens == 1 && !readonly_query) {
         work_queue_run(octx->ctx->hvx_queue, gated_delta_net_f32_tg_thread, &gctx, n_hvx);
     } else {
         work_queue_run(octx->ctx->hvx_queue, gated_delta_net_f32_pp_thread, &gctx, n_hvx);

@@ -101,6 +101,7 @@
 
                 <TextView
                     android:id="@+id/tv_thinking_text"
+                    android:breakStrategy="simple"
                     android:textIsSelectable="true"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
@@ -122,6 +123,61 @@
                     android:alpha="0.15" />
             </LinearLayout>
 
+            <!-- Collapsible tool activity chip (shown only when optional web/MCP tools run) -->
+            <LinearLayout
+                android:id="@+id/layout_tool_activity"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginBottom="6dp"
+                android:orientation="vertical"
+                android:visibility="gone">
+
+                <LinearLayout
+                    android:id="@+id/layout_tool_activity_header"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:background="@drawable/bg_monitor_status_pill"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:paddingHorizontal="8dp"
+                    android:paddingVertical="3dp">
+
+                    <TextView
+                        android:id="@+id/tv_tool_activity_arrow"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:includeFontPadding="false"
+                        android:text="▸"
+                        android:textColor="?attr/colorOnSurfaceVariant"
+                        android:textSize="11.5sp" />
+
+                    <TextView
+                        android:id="@+id/tv_tool_activity_label"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="4dp"
+                        android:fontFamily="sans-serif-medium"
+                        android:textColor="?attr/colorOnSurfaceVariant"
+                        android:textSize="11.5sp" />
+                </LinearLayout>
+
+                <TextView
+                    android:id="@+id/tv_tool_activity_details"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="4dp"
+                    android:layout_marginTop="4dp"
+                    android:fontFamily="monospace"
+                    android:lineSpacingMultiplier="1.15"
+                    android:textColor="?attr/colorOnSurfaceVariant"
+                    android:textIsSelectable="true"
+                    android:textSize="11.5sp"
+                    android:alpha="0.82"
+                    android:visibility="gone" />
+            </LinearLayout>
+
             <!-- Display-only progress line (e.g. "generating image"). Never
                  part of the text sent back to the model. -->
             <TextView
@@ -137,6 +193,7 @@
 
             <TextView
                 android:id="@+id/tv_ai_text"
+                android:breakStrategy="simple"
                 android:textIsSelectable="true"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
@@ -144,15 +201,6 @@
                 android:textSize="15sp"
                 android:lineSpacingMultiplier="1.2" />
 
-            <TextView
-                android:id="@+id/tv_ai_pending_tail"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="2dp"
-                android:textColor="?attr/colorOnSurfaceVariant"
-                android:textSize="15sp"
-                android:lineSpacingMultiplier="1.2"
-                android:visibility="gone" />
         </LinearLayout>
     </com.google.android.material.card.MaterialCardView>
 
@@ -177,6 +225,26 @@
         android:gravity="center_vertical"
         android:orientation="horizontal"
         android:visibility="gone">
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btn_copy_response"
+            style="@style/Widget.Material3.Button.TextButton"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:minWidth="0dp"
+            android:minHeight="36dp"
+            android:paddingStart="8dp"
+            android:paddingTop="4dp"
+            android:paddingEnd="10dp"
+            android:paddingBottom="4dp"
+            android:text="@string/copy_response"
+            android:textColor="?attr/colorPrimary"
+            android:textSize="12sp"
+            app:icon="@drawable/ic_copy"
+            app:iconGravity="textStart"
+            app:iconPadding="4dp"
+            app:iconSize="15dp"
+            app:iconTint="?attr/colorPrimary" />
 
         <com.google.android.material.button.MaterialButton
             android:id="@+id/btn_copy_code"

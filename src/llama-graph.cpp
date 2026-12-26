@@ -962,6 +962,7 @@ void llm_graph_result::reset() {
     t_inp_tokens  = nullptr;
     t_inp_embd    = nullptr;
     t_logits      = nullptr;
+    t_argmax      = nullptr;
     t_aux_logits  = nullptr;
     t_aux_top_k_ids  = nullptr;
     t_aux_top_k_vals = nullptr;
@@ -976,6 +977,10 @@ void llm_graph_result::reset() {
     t_dspine_tokens    = nullptr;
     t_dspine_h_raw     = nullptr;
     t_dspine_p1_logits = nullptr;
+    t_dspine_sel_cand  = nullptr;
+    t_dspine_sel_unary = nullptr;
+    t_dspine_sel_gate  = nullptr;
+    t_dspine_tail_tokens.clear();
     t_embd        = nullptr;
     t_embd_pooled = nullptr;
     t_h_pre_norm  = nullptr;
@@ -1042,6 +1047,23 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
     }
     if (t_dspark_sl_logits != nullptr) {
         ggml_set_output(t_dspark_sl_logits);
+    }
+    if (t_dspine_sel_cand != nullptr) {
+        ggml_set_output(t_dspine_sel_cand);
+    }
+    if (t_dspine_sel_unary != nullptr) {
+        ggml_set_output(t_dspine_sel_unary);
+    }
+    if (t_dspine_sel_gate != nullptr) {
+        ggml_set_output(t_dspine_sel_gate);
+    }
+    if (t_dspine_h_raw != nullptr) {
+        ggml_set_output(t_dspine_h_raw);
+    }
+    for (ggml_tensor * t : t_dspine_tail_tokens) {
+        if (t != nullptr) {
+            ggml_set_output(t);
+        }
     }
     if (t_embd != nullptr) {
         ggml_set_output(t_embd);
@@ -1196,6 +1218,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     moe_prefill_pf_topk     (params.moe_prefill_pf_topk),
     cross            (params.cross),
     samplers         (params.samplers),
+    greedy_argmax    (params.greedy_argmax),
     cb_func          (params.cb),
     res              (params.res),
     ctx0             (res->get_ctx()),
@@ -3607,7 +3630,15 @@ void llm_graph_context::build_pooling(
 }
 
 void llm_graph_context::build_sampling() const {
-    if (samplers.empty() || !res->t_logits) {
+    if (samplers.empty()) {
+        if (greedy_argmax && res->t_logits != nullptr) {
+            res->t_argmax = ggml_argmax(ctx0, res->t_logits);
+            ggml_set_output(res->t_argmax);
+            ggml_build_forward_expand(gf, res->t_argmax);
+        }
+        return;
+    }
+    if (!res->t_logits) {
         return;
     }
 

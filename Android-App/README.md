@@ -64,20 +64,27 @@ Full step-by-step (including manual sideloading, CLI usage, performance figures,
 
 ## Build from source
 
-Requirements: Android Studio (Giraffe+), Android SDK + NDK `27.0.12077973`, CMake `3.22.1`, and the Hexagon SDK `6.6.0.0` (tools `19.0.07`).
+Requirements: Android Studio (Giraffe+), Android SDK + NDK `27.0.12077973`, CMake `4.1.2` (SDK), Python 3, and the Hexagon SDK (`HEXAGON_SDK_ROOT` / `HEXAGON_TOOLS_ROOT`).
+
+Initialize the image-engine submodule (and its pinned nested `ggml`) before building with text-to-image enabled:
 
 ```bash
+git submodule sync -- third_party/stable-diffusion.cpp
+git submodule update --init --checkout -- third_party/stable-diffusion.cpp
+git -C third_party/stable-diffusion.cpp submodule sync -- ggml
+git -C third_party/stable-diffusion.cpp submodule update --init --checkout -- ggml
+
 # from Android-App/MobiInfer-Android
-export HEXAGON_SDK_ROOT=/path/to/hexagon-sdk-6.6.0.0/6.6.0.0
-export HEXAGON_TOOLS_ROOT=$HEXAGON_SDK_ROOT/tools/HEXAGON_Tools/19.0.07
+export HEXAGON_SDK_ROOT=/path/to/hexagon-sdk/6.7.0.0
+export HEXAGON_TOOLS_ROOT=$HEXAGON_SDK_ROOT/tools/HEXAGON_Tools/21.0.04
 ./gradlew :app:assembleDebug
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
-The inference engine lives at the top of the enclosing repository and is reached directly by relative path — there is **no** `llama.cpp-omni` submodule or symlink here, and no `git submodule update` is needed.
+The chat/MoE inference engine lives at the top of the enclosing repository and is reached directly by relative path (`-DLLAMA_SRC`). Only the image engine (`third_party/stable-diffusion.cpp` and its nested `ggml`) uses git submodules; Android builds replay `patches/sdcpp/` into an isolated copy under `app/build/imagegen-source/` via `tools/imagegen/prepare-sdcpp` without modifying the submodule checkout. Pass `-PskipImageGen=1` to skip compiling imagegen during chat/MoE-only Debug builds.
 
 - Application ID / package: **`com.mobiinfer.demo`**
-- Native library: `libmobiinfer.so` (host-side Hexagon driver + `libggml-htp-v73/v75/v79/v81.so` DSP skeletons; use `-PhtpSkels=v79` to build only the selected version)
+- Native libraries: `libmobiinfer.so` (chat/MoE host driver + `libggml-htp-v*.so` DSP skeletons; use `-PhtpSkels=v79` to select versions) and `libimagegen.so` + `libstable-diffusion.so` (`libggml-htp-img-v73/v75/v79/v81/v85.so` DSP skeletons)
 
 ## Repository layout
 

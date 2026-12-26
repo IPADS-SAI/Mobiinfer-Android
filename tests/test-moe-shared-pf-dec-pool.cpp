@@ -4,6 +4,7 @@
 #include "llama-moe-shared-pf-pool.h"
 #include "llama-moe-slot-manager.h"
 #include "moe_memory.h"
+#include "ggml/src/ggml-hexagon/ggml-hexagon-elastic.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -1712,6 +1713,37 @@ static void test_tail_prefill_warm_policy_and_32bit_vmem_defaults() {
           "explicit ownership_group=4 always honored");
 }
 
+static void test_pf_delta_prefill_headroom() {
+    using namespace llama_moe;
+    constexpr int64_t mb = 1024;  // KiB
+    const int64_t floor = pf_delta_sync_hard_floor_kb(0, 1536 * mb);
+    const int64_t chunk = 44 * mb;
+    // #574: the next allocation fails even though MemAvailable exceeds the floor.
+    CHECK(!pf_delta_prealloc_mem_allows(1051 * mb, floor, chunk), "27 MiB cannot back a 44 MiB chunk");
+    CHECK(pf_delta_reclaim_bytes(1051 * mb, floor, chunk) == 17 * kMiB,
+          "ask only for the missing 17 MiB; the pager rounds up");
+    CHECK(pf_delta_reclaim_bytes(895 * mb, floor, chunk) == 173 * kMiB,
+          "include the safety reserve when starting below it");
+    CHECK(pf_delta_reclaim_bytes(1068 * mb, floor, chunk) == 0, "exact fit keeps all Decode slots");
+    CHECK(pf_delta_reclaim_bytes(1068 * mb - 1, floor, chunk) == 1024, "one KiB short");
+    CHECK(pf_delta_reclaim_bytes(-1, floor, chunk) == 0 &&
+          pf_delta_reclaim_bytes(0, floor, chunk) == 0, "no eviction on an unavailable probe");
+    CHECK(pf_delta_reclaim_bytes(900 * mb, floor, 0) == 0, "already backed prefill needs no release");
+    CHECK(pf_delta_reclaim_bytes(1, floor, std::numeric_limits<int64_t>::max()) == 0,
+          "an invalid size must not evict the entire cache");
+
+    // 256 experts, 25 slots/chunk, 3 base chunks and 8 reserved for lookahead.
+    const int32_t target = compute_pf_delta_layer_target_chunks(256, 3 * 25 - 8, true, 25);
+    CHECK(target == 8, "size for the window after shrinking");
+    CHECK(pf_delta_missing_chunks(target, 25, 512, 8, 0, 0) == 8, "one bank, never both");
+    CHECK(pf_delta_missing_chunks(target, 25, 512, 8, 2, 3) == 3, "credit both reusable banks");
+    CHECK(pf_delta_missing_chunks(target, 25, 512, 8, 4, 4) == 0, "enough existing backing");
+    CHECK(pf_delta_missing_chunks(target, 25, 9, 8, 0, 0) == 3, "short tail selects at most 72 experts");
+    CHECK(pf_delta_missing_chunks(target, 25, 9, 8, 2, 4) == 0, "no over-release on a short follow-up");
+    CHECK(pf_delta_missing_chunks(target, 25, 0, 8, 0, 0) == 0 &&
+          pf_delta_missing_chunks(target, 0, 512, 8, 0, 0) == 0, "inactive geometry is a no-op");
+}
+
 static void test_pf_delta_sync_low_mem_floor_and_single_bank_collapse() {
     constexpr int64_t kMiB_KB = 1024;
     // 1. Hard sync floor is NEVER 0 and preserves ~256 MiB hysteresis below soft floor,
@@ -1790,6 +1822,576 @@ static void test_pf_delta_sync_low_mem_floor_and_single_bank_collapse() {
           "Bank 1 reset cleanly after adoption");
 }
 
+static void test_pf_delta_quiesced_pregraph_lifecycle_and_midgraph_safety() {
+    using llama_moe::pf_delta_ext_map_action;
+    using llama_moe::decide_pf_delta_ext_map_action;
+    using llama_moe::decide_pf_delta_graph_entry;
+    using llama_moe::compute_pf_delta_layer_target_chunks;
+
+    // 1. Per-layer target chunk sizing (Qwen4 geometry:
+    //    n_expert=256, chunk_slots=25, backed_dec_cache=124 -> uncached=132 -> 6 chunks/bank).
+    CHECK(compute_pf_delta_layer_target_chunks(256, 124, /*allow_cold_fill=*/true, 25) == 6,
+          "Qwen4 W=128 (cache_cap=124, chunk_slots=25) requires 6 chunks/bank");
+    CHECK(compute_pf_delta_layer_target_chunks(256, 0, /*allow_cold_fill=*/true, 25) == 11,
+          "backed_dec_cache=0 must not underestimate target chunks (ceil(256/25)=11)");
+    CHECK(compute_pf_delta_layer_target_chunks(256, 124, /*allow_cold_fill=*/false, 25) == 11,
+          "allow_cold_fill=false (unmanaged or verify_slot) requires full n_expert delta chunks");
+    CHECK(compute_pf_delta_layer_target_chunks(256, 256, /*allow_cold_fill=*/true, 25) == 0,
+          "fully backed cache requires 0 delta chunks");
+
+    // 2. Turn 1 join-before-graph decisions:
+    //    Startup prealloc active + Turn 1 prefill -> join without cancel, premap deficit, mark graph_in_flight.
+    {
+        const auto p = decide_pf_delta_graph_entry(
+            /*pf_delta_pool_active=*/true, /*is_prefill=*/true, /*prealloc_active=*/true);
+        CHECK(p.join_prealloc && !p.cancel_prealloc && p.sync_and_premap && p.mark_graph_in_flight,
+              "Turn 1 prefill joins active startup prealloc before graph compute");
+    }
+    //    Startup prealloc active + Turn 1 decode -> cancel & join before graph compute, no premap.
+    {
+        const auto p = decide_pf_delta_graph_entry(
+            /*pf_delta_pool_active=*/true, /*is_prefill=*/false, /*prealloc_active=*/true);
+        CHECK(p.join_prealloc && p.cancel_prealloc && !p.sync_and_premap && p.mark_graph_in_flight,
+              "Turn 1 decode cancels and joins startup prealloc before graph compute");
+    }
+    //    Turn 2+ short prefill (< 192 tok, prefetch_first_layer NOT called, prealloc_active=false):
+    //    MUST still enter sync_and_premap + mark_graph_in_flight so both banks are quiesced-mapped!
+    {
+        const auto p = decide_pf_delta_graph_entry(
+            /*pf_delta_pool_active=*/true, /*is_prefill=*/true, /*prealloc_active=*/false);
+        CHECK(!p.join_prealloc && !p.cancel_prealloc && p.sync_and_premap && p.mark_graph_in_flight,
+              "Turn 2+ short prefill triggers quiesced sync_and_premap before graph compute");
+    }
+    //    Pool inactive + no prealloc -> complete no-op.
+    {
+        const auto p = decide_pf_delta_graph_entry(
+            /*pf_delta_pool_active=*/false, /*is_prefill=*/true, /*prealloc_active=*/false);
+        CHECK(!p.join_prealloc && !p.cancel_prealloc && !p.sync_and_premap && !p.mark_graph_in_flight,
+              "inactive delta pool is a zero-overhead no-op");
+    }
+
+    // 3. Mid-graph ext_prepare safety policy (htp_iface.idl quiesced-queue contract):
+    CHECK(decide_pf_delta_ext_map_action(/*graph_in_flight=*/false, /*caller_may_sync_dsp=*/false) ==
+          pf_delta_ext_map_action::allow_direct,
+          "quiesced DSP permits direct ext_prepare from background prealloc/L0 prefetch");
+    CHECK(decide_pf_delta_ext_map_action(/*graph_in_flight=*/false, /*caller_may_sync_dsp=*/true) ==
+          pf_delta_ext_map_action::allow_direct,
+          "quiesced DSP permits direct ext_prepare from main thread");
+    CHECK(decide_pf_delta_ext_map_action(/*graph_in_flight=*/true, /*caller_may_sync_dsp=*/false) ==
+          pf_delta_ext_map_action::refuse,
+          "background worker (prefill-pf / prefill-pf-steal) MUST refuse ext_prepare while graph in flight");
+    CHECK(decide_pf_delta_ext_map_action(/*graph_in_flight=*/true, /*caller_may_sync_dsp=*/true) ==
+          pf_delta_ext_map_action::sync_then_map,
+          "main thread mid-graph fallback MUST sync_pf_dsp before ext_prepare");
+
+    // 4. End-to-end Turn 1 -> Decode release -> Turn 2 short prefill (61 tok, no prefetch_first_layer)
+    //    state-machine simulation verifying ZERO concurrent ext_prepare with in-flight DSP ops.
+    constexpr int32_t kTargetChunks = 6;
+    constexpr int32_t kChunkSlots   = 25;
+    llama_moe::pf_delta_bank_ledger ledgers[2];
+    bool graph_in_flight = false;
+    bool dsp_busy        = false;
+    bool prealloc_active = true; // startup prealloc kicked in llama_context ctor
+    bool delta_in_use    = false;
+    int32_t owned_id     = 0;
+    int32_t sync_calls   = 0;
+    int32_t ext_maps     = 0;
+    int32_t illegal_maps = 0;
+    int32_t free_decode_chunks = 0;
+
+    auto sync_dsp = [&]() {
+        dsp_busy = false;
+        ++sync_calls;
+    };
+
+    auto ensure_one_chunk = [&](int bank, int32_t target, bool caller_may_sync) -> bool {
+        if ((int32_t) ledgers[bank].chunks.size() >= target) {
+            return true;
+        }
+        // Step 1: borrowing an idle pre-mapped Decode chunk requires 0 FastRPC/mmap.
+        if (free_decode_chunks > 0) {
+            --free_decode_chunks;
+            ledgers[bank].chunks.push_back({ /*borrowed=*/true, 100 + free_decode_chunks, 0 });
+            delta_in_use = true;
+            return true;
+        }
+        // Step 2: enforce quiesced-queue contract before ext_prepare.
+        const auto act = decide_pf_delta_ext_map_action(graph_in_flight, caller_may_sync);
+        if (act == pf_delta_ext_map_action::refuse) {
+            return false;
+        }
+        if (act == pf_delta_ext_map_action::sync_then_map) {
+            sync_dsp();
+        }
+        if (dsp_busy) {
+            ++illegal_maps;
+            return false;
+        }
+        ++ext_maps;
+        ledgers[bank].chunks.push_back({ /*borrowed=*/false, owned_id++, 0 });
+        delta_in_use = true;
+        return true;
+    };
+
+    auto begin_graph = [&](bool is_prefill) {
+        const auto plan = decide_pf_delta_graph_entry(true, is_prefill, prealloc_active);
+        if (plan.join_prealloc) {
+            if (!plan.cancel_prealloc) {
+                for (int b = 0; b < 2; ++b) {
+                    while ((int32_t) ledgers[b].chunks.size() < kTargetChunks) {
+                        CHECK(ensure_one_chunk(b, kTargetChunks, /*caller_may_sync=*/false),
+                              "startup prealloc maps chunk while quiesced");
+                    }
+                }
+            }
+            prealloc_active = false;
+        }
+        if (plan.sync_and_premap) {
+            bool deficit = false;
+            for (int b = 0; b < 2; ++b) {
+                if (llama_moe::pf_delta_prealloc_deficit((int32_t) ledgers[b].chunks.size(), kTargetChunks) > 0) {
+                    deficit = true;
+                }
+            }
+            if (deficit) {
+                sync_dsp();
+                graph_in_flight = false;
+                for (int b = 0; b < 2; ++b) {
+                    while ((int32_t) ledgers[b].chunks.size() < kTargetChunks) {
+                        CHECK(ensure_one_chunk(b, kTargetChunks, /*caller_may_sync=*/false),
+                              "quiesced pre-graph map succeeds");
+                    }
+                }
+            }
+        }
+        if (plan.mark_graph_in_flight) {
+            graph_in_flight = true;
+        }
+        dsp_busy = true; // graph_compute submits ops to HTP dspqueue
+    };
+
+    // Turn 1 prefill (45 tok): joins startup prealloc before DSP starts, 0 mid-graph maps.
+    begin_graph(/*is_prefill=*/true);
+    CHECK(ext_maps == 12 && sync_calls == 0 && illegal_maps == 0,
+          "Turn 1 joined startup prealloc cleanly (ext_maps=%d sync=%d illegal=%d)",
+          ext_maps, sync_calls, illegal_maps);
+    CHECK(ledgers[0].chunks.size() == 6 && ledgers[1].chunks.size() == 6,
+          "Turn 1 starts with both banks full (6/6)");
+
+    // Turn 1 decode step 1: releases pf_delta_owned while DSP is synced.
+    begin_graph(/*is_prefill=*/false);
+    CHECK(llama_moe::should_release_pf_delta_on_layer(0, 0, /*phase_window=*/true, delta_in_use),
+          "Decode step 1 triggers release_pf_delta_pool");
+    sync_dsp();
+    ledgers[0].reset_all();
+    ledgers[1].reset_all();
+    delta_in_use = false;
+    dsp_busy = true; // Decode step N completes asynchronously on HTP
+
+    // Turn 2 short prefill (61 tok < 192, NO prefetch_first_layer):
+    // begin_graph_step MUST sync_pf_dsp and pre-map BOTH banks before DSP starts!
+    const int32_t sync_before_t2 = sync_calls;
+    const int32_t maps_before_t2 = ext_maps;
+    begin_graph(/*is_prefill=*/true);
+    CHECK(sync_calls == sync_before_t2 + 1, "Turn 2 quiesced HTP before pre-mapping delta chunks");
+    CHECK(ext_maps == maps_before_t2 + 12, "Turn 2 pre-mapped all 12 chunks across both banks");
+    CHECK(illegal_maps == 0, "Turn 2 had 0 ext_prepare calls while DSP was busy");
+
+    // Mid-graph Layer 1 prefill-pf-steal needing 37 slots (2 chunks) on Bank 1 hits fast path!
+    const int32_t need_l1 = llama_moe::pf_delta_bank_ledger::required_chunks_for_slot(37 - 1, kChunkSlots);
+    CHECK(need_l1 == 2 && (int32_t) ledgers[1].chunks.size() >= need_l1,
+          "Turn 2 Layer 1 prefill-pf-steal (37 slots) hits pre-mapped Bank 1 fast path");
+
+    // Mid-graph safety: if an async worker somehow asks for chunk #7 while graph_in_flight=true
+    // and no idle Decode chunks exist, ext_prepare MUST be refused (never deadlocking DSP).
+    CHECK(!ensure_one_chunk(/*bank=*/1, kTargetChunks + 1, /*caller_may_sync=*/false),
+          "async worker refuses mid-graph ext_prepare when no borrowable chunk exists");
+    CHECK(illegal_maps == 0, "refused async ext_prepare never touched busy DSP");
+
+    // Borrowing an already-mapped idle Decode chunk STILL succeeds mid-graph on async worker (0 FastRPC).
+    free_decode_chunks = 1;
+    CHECK(ensure_one_chunk(/*bank=*/1, kTargetChunks + 1, /*caller_may_sync=*/false),
+          "async worker can still borrow idle pre-mapped Decode chunk mid-graph (0 FastRPC)");
+    CHECK(illegal_maps == 0 && ext_maps == maps_before_t2 + 12,
+          "borrow performed 0 ext_prepare calls");
+
+    // Main-thread mid-graph fallback (caller_may_sync=true) syncs DSP first and succeeds safely!
+    const int32_t sync_before_fb = sync_calls;
+    CHECK(ensure_one_chunk(/*bank=*/0, kTargetChunks + 1, /*caller_may_sync=*/true),
+          "main-thread mid-graph fallback syncs DSP before ext_prepare and succeeds");
+    CHECK(sync_calls == sync_before_fb + 1 && illegal_maps == 0,
+          "main-thread fallback quiesced DSP before ext_prepare");
+
+    // 5. Decoupled allow_dsp_sync + recoverable needs_main_sync -> main-thread fallback:
+    //    Verify classify_pf_delta_worker_result() distinguishes recoverable deferral from fatal error.
+    using llama_moe::pf_delta_worker_handoff;
+    using llama_moe::classify_pf_delta_worker_result;
+    CHECK(classify_pf_delta_worker_result(/*bp_failed=*/true, /*bp_needs_main_sync=*/false, true) ==
+          pf_delta_worker_handoff::fatal_error,
+          "fatal worker error classifies as fatal_error");
+    CHECK(classify_pf_delta_worker_result(/*bp_failed=*/true, /*bp_needs_main_sync=*/true, true) ==
+          pf_delta_worker_handoff::fatal_error,
+          "fatal error takes precedence over needs_main_sync");
+    CHECK(classify_pf_delta_worker_result(/*bp_failed=*/false, /*bp_needs_main_sync=*/true, true) ==
+          pf_delta_worker_handoff::main_thread_sync,
+          "recoverable deferral with unready experts hands off to main-thread sync");
+    CHECK(classify_pf_delta_worker_result(/*bp_failed=*/false, /*bp_needs_main_sync=*/true, false) ==
+          pf_delta_worker_handoff::none,
+          "deferral with all requested experts already ready needs no fallback");
+    CHECK(classify_pf_delta_worker_result(/*bp_failed=*/false, /*bp_needs_main_sync=*/false, true) ==
+          pf_delta_worker_handoff::none,
+          "normal completion without needs_main_sync classifies as none");
+
+    //    Simulate background prefill-pf-steal hitting mid-graph refusal while graph_in_flight=true:
+    //    - Background worker uses ready_dst!=nullptr, async_locking=true, allow_dsp_sync=false:
+    //      marks in-place hits ready, refuses ext_prepare without setting bp.failed, sets bp.needs_main_sync=true.
+    //    - Main thread (process_prefill_chained / split / phase_b) passes ready_dst!=nullptr (async_locking=true)
+    //      with decoupled allow_dsp_sync=true -> syncs DSP, maps chunk, completes remaining experts with 0 abort!
+    {
+        struct sim_bp {
+            bool failed = false;
+            bool needs_main_sync = false;
+            bool complete = false;
+            std::array<uint8_t, 8> ready{};
+        } bp{};
+        const int32_t need_extra_chunk = (int32_t) ledgers[1].chunks.size() + 1;
+        dsp_busy = true;
+        graph_in_flight = true;
+
+        auto run_install = [&](sim_bp * ready_dst, bool allow_dsp_sync,
+                               const std::vector<int32_t> & hits,
+                               const std::vector<int32_t> & delta_misses) -> bool {
+            const bool async_locking = (ready_dst != nullptr);
+            (void) async_locking; // lock discipline decoupled from allow_dsp_sync
+            for (int32_t e : hits) {
+                if (ready_dst) ready_dst->ready[(size_t) e] = 1;
+            }
+            if (!delta_misses.empty()) {
+                bool refused = false;
+                const auto act = decide_pf_delta_ext_map_action(graph_in_flight, allow_dsp_sync);
+                if ((int32_t) ledgers[1].chunks.size() < need_extra_chunk &&
+                    act == pf_delta_ext_map_action::refuse) {
+                    refused = true;
+                }
+                if (refused) {
+                    return false; // recoverable deferral -> needs_main_sync
+                }
+                if (!ensure_one_chunk(/*bank=*/1, need_extra_chunk, allow_dsp_sync)) {
+                    return false;
+                }
+                for (int32_t e : delta_misses) {
+                    if (ready_dst) ready_dst->ready[(size_t) e] = 1;
+                }
+            }
+            return true;
+        };
+
+        // Background worker: ready_dst=&bp, allow_dsp_sync=false -> hits 0,1 ready; misses 2,3 deferred!
+        const bool bg_ok = run_install(&bp, /*allow_dsp_sync=*/false, { 0, 1 }, { 2, 3 });
+        CHECK(!bg_ok, "background worker defers when mid-graph ext_prepare is refused");
+        bp.needs_main_sync = true;
+        bp.complete = true;
+        CHECK(!bp.failed && bp.needs_main_sync && bp.ready[0] == 1 && bp.ready[1] == 1 &&
+              bp.ready[2] == 0 && bp.ready[3] == 0,
+              "deferral preserves in-place hits, leaves bp.failed=false, marks bp.needs_main_sync=true");
+
+        // Main thread collects remaining unready experts {2, 3} and classifies handoff:
+        std::vector<int32_t> remaining;
+        for (int32_t e = 0; e < 4; ++e) {
+            if (!bp.ready[(size_t) e]) remaining.push_back(e);
+        }
+        CHECK(classify_pf_delta_worker_result(bp.failed, bp.needs_main_sync, !remaining.empty()) ==
+              pf_delta_worker_handoff::main_thread_sync,
+              "main thread classifies deferred worker state as recoverable main_thread_sync");
+
+        // Main-thread fallback passes ready_dst=&bp (async_locking=true) WITH allow_dsp_sync=true!
+        const int32_t sync_before_recover = sync_calls;
+        const bool fg_ok = run_install(&bp, /*allow_dsp_sync=*/true, {}, remaining);
+        CHECK(fg_ok, "main-thread fallback with ready_dst=&bp and allow_dsp_sync=true succeeds");
+        bp.needs_main_sync = false;
+        CHECK(sync_calls == sync_before_recover + 1 && illegal_maps == 0,
+              "main-thread recovery quiesced DSP before ext_prepare with 0 illegal maps");
+        CHECK(!bp.failed && !bp.needs_main_sync &&
+              bp.ready[0] == 1 && bp.ready[1] == 1 && bp.ready[2] == 1 && bp.ready[3] == 1,
+              "all requested experts ready after recoverable main-thread handoff");
+    }
+}
+
+static void test_p1_1_multi_htp_sync_and_unmap_gate() {
+    // P1-1 Fix A: sync_pf_dsp() must quiesce EVERY distinct device buffer type
+    // across all enabled layers (e.g. HTP0 on layers 0..19 AND HTP1 on layers 20..39),
+    // not only pf_route_buf + layers[first_moe_layer].bindings[0].
+    struct fake_buft { int id; };
+    struct fake_buf  { fake_buft * buft; int tag; };
+
+    fake_buft htp0{0}, htp1{1}, htp1_dec{2};
+    fake_buf route_buf{&htp0, 100};
+    fake_buf l0_b0{&htp0, 101}, l0_b1{&htp0, 102}, l1_b0{&htp0, 103};
+    fake_buf l20_b0{&htp1, 201}, l20_b1{&htp1, 202}, l21_dec{&htp1_dec, 203};
+    fake_buf untyped_a{nullptr, 301}, untyped_b{nullptr, 302};
+
+    std::vector<fake_buf *> candidates = {
+        nullptr,
+        &route_buf,
+        &l0_b0, &l0_b1, &l1_b0,
+        &l20_b0, &l20_b1, &l21_dec,
+        &l20_b0, // duplicate pointer
+        &untyped_a, &untyped_a, &untyped_b,
+    };
+
+    std::vector<int> synced_tags;
+    const size_t n_synced = llama_moe::sync_distinct_device_buffers(
+        candidates,
+        [](fake_buf * b) { return b->buft; },
+        [&](fake_buf * b) { synced_tags.push_back(b->tag); });
+
+    // Exactly 1 sync for HTP0 (route_buf), 1 for HTP1 (l20_b0), 1 for HTP1 dec (l21_dec),
+    // plus 1 each for distinct untyped buffers untyped_a and untyped_b = 5 total.
+    CHECK(n_synced == 5 && synced_tags.size() == 5,
+          "dual-HTP sync count=%zu (expected 5)", n_synced);
+    CHECK(synced_tags[0] == 100 && synced_tags[1] == 201 && synced_tags[2] == 203 &&
+          synced_tags[3] == 301 && synced_tags[4] == 302,
+          "dual-HTP sync order preserves first representative per distinct buft and untyped buf");
+
+    // P1-1 Fix B: fail-closed gate shared by extended_prepare / extended_unmap / fixedva_unmap.
+    CHECK(ggml_hexagon_check_map_op_gate(/*dsp_fatal=*/false, /*req=*/0, /*rsp=*/0) ==
+          ggml_hexagon_map_op_gate::allow,
+          "quiesced empty session allows map/unmap");
+    CHECK(ggml_hexagon_check_map_op_gate(/*dsp_fatal=*/false, /*req=*/7, /*rsp=*/7) ==
+          ggml_hexagon_map_op_gate::allow,
+          "quiesced active session (rsp==req) allows map/unmap");
+    CHECK(ggml_hexagon_check_map_op_gate(/*dsp_fatal=*/false, /*req=*/8, /*rsp=*/7) ==
+          ggml_hexagon_map_op_gate::refuse_not_quiesced,
+          "unquiesced session (rsp<req) refuses unmap/prepare fail-closed");
+    CHECK(ggml_hexagon_check_map_op_gate(/*dsp_fatal=*/true, /*req=*/7, /*rsp=*/7) ==
+          ggml_hexagon_map_op_gate::refuse_dsp_fatal,
+          "fatal DSP session refuses unmap/prepare even when rsp==req");
+    CHECK(ggml_hexagon_check_map_op_gate(/*dsp_fatal=*/true, /*req=*/8, /*rsp=*/7) ==
+          ggml_hexagon_map_op_gate::refuse_dsp_fatal,
+          "fatal DSP session takes precedence over not-quiesced");
+}
+
+static void test_p1_2_and_p1_3_baseless_direct_and_stream_cancel() {
+    using llama_moe::decide_direct_chunk_prepare;
+    using llama_moe::direct_chunk_prepare_action;
+
+    // P1-3: baseless-direct allocate_packed_chunk() contract across all 8 inputs.
+    for (bool growth_failed : { false, true }) {
+        for (bool can_sync : { false, true }) {
+            CHECK(decide_direct_chunk_prepare(/*has_direct_buft=*/false, growth_failed, can_sync) ==
+                  direct_chunk_prepare_action::cpu_alloc,
+                  "CPU-only baseless pool allocates on any thread");
+        }
+    }
+    CHECK(decide_direct_chunk_prepare(/*has_direct_buft=*/true, /*growth_failed=*/false, /*can_sync=*/true) ==
+          direct_chunk_prepare_action::sync_then_ext_prepare,
+          "main eval thread with direct_buft must sync DSP before ext_prepare");
+    CHECK(decide_direct_chunk_prepare(/*has_direct_buft=*/true, /*growth_failed=*/false, /*can_sync=*/false) ==
+          direct_chunk_prepare_action::refuse_worker_thread,
+          "worker/background thread with direct_buft fails closed without ext_prepare");
+    CHECK(decide_direct_chunk_prepare(/*has_direct_buft=*/true, /*growth_failed=*/true, /*can_sync=*/true) ==
+          direct_chunk_prepare_action::refuse_growth_failed,
+          "quarantined growth_failed state refuses further DSP ext_prepare");
+    CHECK(decide_direct_chunk_prepare(/*has_direct_buft=*/true, /*growth_failed=*/true, /*can_sync=*/false) ==
+          direct_chunk_prepare_action::refuse_growth_failed,
+          "quarantined growth_failed state refuses worker growth too");
+
+    // P1-2: verify stream_begin_failed early return cancels Layer-0 prefetch
+    // before shrink_elastic_compute / returning nullptr (matching sched_alloc_graph).
+    {
+        bool l0_prefetch_active = true;
+        bool shrunk_compute     = false;
+        bool canceled_before_shrink = false;
+        auto on_stream_begin_failed = [&](bool has_moe_slots, bool elastic_grown) {
+            if (has_moe_slots) {
+                l0_prefetch_active = false;
+            }
+            if (elastic_grown) {
+                canceled_before_shrink = !l0_prefetch_active;
+                shrunk_compute = true;
+            }
+        };
+        on_stream_begin_failed(/*has_moe_slots=*/true, /*elastic_grown=*/true);
+        CHECK(!l0_prefetch_active && shrunk_compute && canceled_before_shrink,
+              "stream_begin_failed cancels Layer-0 prefetch BEFORE elastic compute shrink");
+    }
+}
+
+static void test_chained_prefill_priority_wiring_and_tail_demotion() {
+    using llama_moe::apply_shared_pf_tail_demotion;
+    using llama_moe::plan_shared_prefill_layer;
+    using llama_moe::shared_pf_placement;
+    using llama_moe::slot_manager;
+    using llama_moe::snapshot_prev_chunk_priority;
+
+    constexpr int32_t E = 64;
+    constexpr int32_t W = 16;
+
+    // 1. snapshot_prev_chunk_priority edge cases.
+    CHECK(snapshot_prev_chunk_priority({}, E).empty(), "empty prev_freq yields empty priority");
+    CHECK(snapshot_prev_chunk_priority(std::vector<uint16_t>(10, 5u), E).empty(),
+          "size mismatch prev_freq yields empty priority");
+    CHECK(snapshot_prev_chunk_priority(std::vector<uint16_t>(E, 0u), E).empty(),
+          "all-zero prev_freq yields empty priority");
+
+    std::vector<uint16_t> prev_u16(E, 1u);
+    for (int32_t e = 40; e < 56; ++e) {
+        prev_u16[(size_t) e] = (uint16_t) (50 + (e - 40)); // high-ID experts 40..55 are hottest
+    }
+    const auto prio_cold = snapshot_prev_chunk_priority(prev_u16, E);
+    CHECK(prio_cold.size() == (size_t) E && prio_cold[55] == 65u && prio_cold[0] == 1u,
+          "snapshot_prev_chunk_priority converts uint16 frequencies faithfully");
+
+    // 2. Cold-fill under use_all (ascending 0..E-1 order) with wired priority selects
+    //    highest-frequency experts (55..40) instead of literal 0..W-1!
+    std::vector<std::pair<int32_t, int32_t>> all_exp;
+    all_exp.reserve(E);
+    for (int32_t e = 0; e < E; ++e) all_exp.emplace_back(e, e);
+    std::vector<int32_t> empty_res(E, -1);
+    std::vector<int32_t> free_slots;
+    for (int32_t s = 0; s < W; ++s) free_slots.push_back(s);
+
+    const auto cold_null = plan_shared_prefill_layer(all_exp, empty_res, free_slots, 0, true, nullptr);
+    CHECK(cold_null.cold_dec_fills.size() == (size_t) W &&
+          cold_null.cold_dec_fills[0].expert == 0 && cold_null.cold_dec_fills[W - 1].expert == W - 1,
+          "nullptr priority falls back to blind 0..W-1 ascending cold-fill");
+
+    const auto cold_prio = plan_shared_prefill_layer(all_exp, empty_res, free_slots, 0, true, &prio_cold);
+    CHECK(cold_prio.cold_dec_fills.size() == (size_t) W, "all W free slots filled");
+    for (int32_t i = 0; i < W; ++i) {
+        CHECK(cold_prio.cold_dec_fills[(size_t) i].expert == 55 - i,
+              "cold-fill rank %d expected expert %d got %d",
+              i, 55 - i, cold_prio.cold_dec_fills[(size_t) i].expert);
+    }
+
+    // 3. Tail Prefill-Warm demotion on full Decode cache (Chunk 0 blindly filled 0..15):
+    //    Tail chunk frequencies favor:
+    //      - 6 overlapping residents {0..5} (prio 80..85) -> MUST stay in in_place_hits (sorted desc)
+    //      - 10 stale residents {6..15} (prio 2) -> strictly outranked by top 10 tail misses!
+    //      - 10 hot tail misses {40..49} (prio 100..109) -> MUST be promoted
+    //      - remaining misses {16..39, 50..63} (prio 1) -> MUST stay in delta_misses
+    std::vector<int32_t> full_res(E, -1);
+    for (int32_t e = 0; e < W; ++e) full_res[(size_t) e] = e;
+    std::vector<uint32_t> tail_prio(E, 1u);
+    for (int32_t e = 0; e < 6; ++e)  tail_prio[(size_t) e] = (uint32_t) (80 + e);
+    for (int32_t e = 6; e < 16; ++e) tail_prio[(size_t) e] = 2u;
+    for (int32_t e = 40; e < 50; ++e) tail_prio[(size_t) e] = (uint32_t) (100 + (e - 40));
+
+    // 3a. With nullptr priority (legacy dead-code bug): 0 demotions, max_tail == 0.
+    {
+        auto plan_dead = plan_shared_prefill_layer(all_exp, full_res, {}, 0, true, nullptr, /*rank_all_misses=*/true);
+        std::vector<shared_pf_placement> demoted;
+        const size_t n_dem = apply_shared_pf_tail_demotion(plan_dead, W, nullptr, demoted);
+        const int32_t max_tail = std::max<int32_t>(0, W - (int32_t) plan_dead.in_place_hits.size());
+        CHECK(n_dem == 0u && demoted.empty() && max_tail == 0,
+              "nullptr expert_priority leaves tail_refresh dead (n_dem=%zu max_tail=%d)", n_dem, max_tail);
+    }
+
+    // 3b. With wired tail_prio: 10 stale hits demoted (retaining original dec_slot),
+    //     6 hot hits preserved in descending priority order (5..0), max_tail == 10!
+    {
+        auto plan_tail = plan_shared_prefill_layer(all_exp, full_res, {}, 0, true, &tail_prio, /*rank_all_misses=*/true);
+        std::vector<shared_pf_placement> demoted;
+        const size_t n_dem = apply_shared_pf_tail_demotion(plan_tail, W, &tail_prio, demoted);
+        const int32_t max_tail = std::max<int32_t>(0, W - (int32_t) plan_tail.in_place_hits.size());
+        CHECK(n_dem == 10u && demoted.size() == 10u && max_tail == 10,
+              "tail demotion frees 10 stale Chunk-0 slots (n_dem=%zu max_tail=%d)", n_dem, max_tail);
+        CHECK(plan_tail.in_place_hits.size() == 6u, "6 hot residents kept in-place");
+        for (int i = 0; i < 6; ++i) {
+            CHECK(plan_tail.in_place_hits[(size_t) i].expert == 5 - i,
+                  "kept in_place_hits[%d] sorted desc: expected %d got %d",
+                  i, 5 - i, plan_tail.in_place_hits[(size_t) i].expert);
+        }
+        for (const auto & dh : demoted) {
+            CHECK(dh.expert >= 6 && dh.expert < 16 && dh.target_slot == dh.expert,
+                  "demoted stale expert %d retains original dec_slot %d", dh.expert, dh.target_slot);
+        }
+
+        // End-to-end slot_manager promotion + pigeonhole invariant check.
+        std::mutex mtx;
+        slot_manager mgr(mtx, E, W, W, /*unified=*/true, /*pf_limit=*/0, /*pf_probation=*/false);
+        for (int32_t e = 0; e < W; ++e) {
+            const auto r = mgr.acquire(e, {1, 0}, slot_manager::origin::prewarm, true);
+            CHECK(r.owner && mgr.complete(r.request), "seed slot_manager chunk0 expert %d", e);
+        }
+        for (const auto & h : plan_tail.in_place_hits) {
+            mgr.pin(h.expert);
+        }
+        int32_t promoted = 0;
+        std::vector<shared_pf_placement> remaining_dm;
+        for (const auto & dm : plan_tail.delta_misses) {
+            if (promoted < max_tail) {
+                const auto r = mgr.acquire(dm.expert, {2, 0}, slot_manager::origin::prewarm, true);
+                CHECK(r.owner && mgr.complete(r.request), "promote tail miss %d", dm.expert);
+                ++promoted;
+            } else {
+                remaining_dm.push_back(dm);
+            }
+        }
+        for (const auto & h : plan_tail.in_place_hits) {
+            mgr.unpin(h.expert);
+        }
+        CHECK(promoted == 10, "promoted exactly 10 hot tail misses (got %d)", promoted);
+        size_t evicted_count = 0;
+        for (const auto & dh : demoted) {
+            if (mgr.resident_slot(dh.expert) < 0) {
+                ++evicted_count;
+            }
+        }
+        CHECK(evicted_count == 10u, "all 10 demoted stale hits evicted cleanly (got %zu)", evicted_count);
+        CHECK(remaining_dm.size() + evicted_count == (size_t) (E - W),
+              "pigeonhole bound preserved: remaining_dm(%zu) + evicted_demoted(%zu) == E-W(%d)",
+              remaining_dm.size(), evicted_count, E - W);
+        for (int32_t e = 0; e < 6; ++e) {
+            CHECK(mgr.resident_slot(e) >= 0, "hot overlapping resident %d preserved", e);
+        }
+        for (int32_t e = 40; e < 50; ++e) {
+            CHECK(mgr.resident_slot(e) >= 0, "promoted hot tail expert %d now resident", e);
+        }
+    }
+
+    // 4. Partial-hit tail chunk (free_evict_budget > 0): consumes unused resident budget
+    //    first before demoting any active in_place_hits.
+    {
+        // Only 12 of the 16 residents appear in this narrow tail chunk -> free_evict_budget = 4.
+        // 6 hot misses (prio 100) outrank the bottom 2 active hits (prio 2) -> should demote ONLY 2 hits!
+        std::vector<std::pair<int32_t, int32_t>> narrow_pending;
+        for (int32_t e = 0; e < 12; ++e) narrow_pending.emplace_back(e, e);
+        for (int32_t e = 40; e < 46; ++e) narrow_pending.emplace_back(e, e);
+        std::vector<uint32_t> narrow_prio(E, 1u);
+        for (int32_t e = 0; e < 10; ++e)  narrow_prio[(size_t) e] = 80u;
+        narrow_prio[10] = 2u;
+        narrow_prio[11] = 2u;
+        for (int32_t e = 40; e < 46; ++e) narrow_prio[(size_t) e] = 100u;
+
+        auto plan_narrow = plan_shared_prefill_layer(
+            narrow_pending, full_res, {}, 0, true, &narrow_prio, /*rank_all_misses=*/true);
+        std::vector<shared_pf_placement> demoted;
+        const size_t n_dem = apply_shared_pf_tail_demotion(plan_narrow, W, &narrow_prio, demoted);
+        CHECK(n_dem == 2u && plan_narrow.in_place_hits.size() == 10u,
+              "free_evict_budget=4 absorbs first 4 promotions; only 2 active hits demoted (got %zu)", n_dem);
+        CHECK(W - (int32_t) plan_narrow.in_place_hits.size() == 6,
+              "total tail promotion capacity == 4 free + 2 demoted == 6");
+    }
+
+    // 5. Pinned-slot safety guard: when slot_manager has pre-existing pins (pins() > 0),
+    //    shared_pf_installer gates tail_refresh off (`!has_pins`) so pinned slots are never demoted.
+    {
+        std::mutex mtx;
+        slot_manager mgr(mtx, E, W, W, /*unified=*/true, /*pf_limit=*/0, /*pf_probation=*/false);
+        for (int32_t e = 0; e < 4; ++e) {
+            const auto r = mgr.acquire(e, {1, 0}, slot_manager::origin::prewarm, true);
+            CHECK(r.owner && mgr.complete(r.request), "pin-guard seed expert %d", e);
+        }
+        mgr.pin(0);
+        const bool has_pins = mgr.pins() > 0;
+        const bool tail_refresh_allowed = !has_pins;
+        CHECK(has_pins && !tail_refresh_allowed, "pre-existing pins suppress tail_refresh");
+        mgr.unpin(0);
+        CHECK(mgr.pins() == 0, "unpin restores clean pin state");
+    }
+}
+
 int main() {
     test_zero_evict_router_and_multi_chunk_pp3072();
     test_slot_manager_acquire_free_no_evict();
@@ -1813,7 +2415,12 @@ int main() {
     test_warm_from_prefill_zero_evict_preserves_decode_residents();
     test_mixed_quant_shared_delta_group_and_safety_floor();
     test_tail_prefill_warm_policy_and_32bit_vmem_defaults();
+    test_pf_delta_prefill_headroom();
     test_pf_delta_sync_low_mem_floor_and_single_bank_collapse();
+    test_pf_delta_quiesced_pregraph_lifecycle_and_midgraph_safety();
+    test_p1_1_multi_htp_sync_and_unmap_gate();
+    test_p1_2_and_p1_3_baseless_direct_and_stream_cancel();
+    test_chained_prefill_priority_wiring_and_tail_demotion();
     std::printf("test-moe-shared-pf-dec-pool: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

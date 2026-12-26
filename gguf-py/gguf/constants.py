@@ -163,10 +163,16 @@ class Keys:
         SAMPLE_FROM_ANCHOR                = "{arch}.sample_from_anchor"
         HAS_CONFIDENCE_HEAD               = "{arch}.has_confidence_head"
 
-        # dspine2 draft models
+        # dspine2 / clsm-dflash draft models
         QSA_TARGET_LAYERS                 = "{arch}.qsa_target_layers"
         GDN_TARGET_LAYERS                 = "{arch}.gdn_target_layers"
         GDN_MODES                         = "{arch}.gdn_modes"
+        BRIDGE_HOPS                       = "{arch}.bridge.hops"
+        TAIL_STEPS                        = "{arch}.tail.steps"
+        DSPINE_SELECTOR_TOP_K             = "{arch}.selector.top_k"
+        DSPINE_MINITAIL_TYPE              = "{arch}.minitail.type"
+        DSPINE_MINITAIL_DIM               = "{arch}.minitail.dim"
+        DSPINE_MINITAIL_TOP_K             = "{arch}.minitail.top_k"
         AUX_FUSION_RANK                   = "{arch}.aux_fusion_rank"
         CTX_SLOT_RANK                     = "{arch}.ctx_slot_rank"
         QSP_CORE_K                        = "{arch}.qsp_core_k"
@@ -804,6 +810,7 @@ class MODEL_TENSOR(IntEnum):
     DFLASH_SELECTOR_PREV   = auto()
     DFLASH_SELECTOR_NEXT   = auto()
     DFLASH_SELECTOR_HIDDEN = auto()
+    DFLASH_SELECTOR_DECAY  = auto()
     # dspine2 draft models
     DSPINE_AUX_FUSION_NORM       = auto()
     DSPINE_AUX_FUSION_DOWN       = auto()
@@ -880,6 +887,14 @@ class MODEL_TENSOR(IntEnum):
     DSPINE_TAIL_PFX_V            = auto()
     DSPINE_TAIL_PFX_O            = auto()
     DSPINE_SHORTLIST_IDS         = auto()
+    DSPINE_MINITAIL_H_PROJ       = auto()
+    DSPINE_MINITAIL_EMB_PROJ     = auto()
+    DSPINE_MINITAIL_IN_NORM      = auto()
+    DSPINE_MINITAIL_GRU_IH       = auto()
+    DSPINE_MINITAIL_GRU_HH       = auto()
+    DSPINE_MINITAIL_OUT_NORM     = auto()
+    DSPINE_MINITAIL_OUT_PROJ     = auto()
+    DSPINE_MINITAIL_ALPHA        = auto()
     CONV1D               = auto()
     CONVNEXT_DW          = auto()
     CONVNEXT_NORM        = auto()
@@ -1450,6 +1465,7 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
     MODEL_TENSOR.DFLASH_SELECTOR_PREV:      "selector_predecessor",
     MODEL_TENSOR.DFLASH_SELECTOR_NEXT:      "selector_successor",
     MODEL_TENSOR.DFLASH_SELECTOR_HIDDEN:    "selector_hidden",
+    MODEL_TENSOR.DFLASH_SELECTOR_DECAY:     "selector_decay_logit",
     MODEL_TENSOR.DSPINE_AUX_FUSION_NORM:       "aux_fusion_norm",
     MODEL_TENSOR.DSPINE_AUX_FUSION_DOWN:       "aux_fusion_down",
     MODEL_TENSOR.DSPINE_AUX_FUSION_UP:         "aux_fusion_up",
@@ -1525,6 +1541,14 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
     MODEL_TENSOR.DSPINE_TAIL_PFX_V:            "tail_pfx_v",
     MODEL_TENSOR.DSPINE_TAIL_PFX_O:            "tail_pfx_o",
     MODEL_TENSOR.DSPINE_SHORTLIST_IDS:         "dspine_shortlist",
+    MODEL_TENSOR.DSPINE_MINITAIL_H_PROJ:       "minitail.h_proj",
+    MODEL_TENSOR.DSPINE_MINITAIL_EMB_PROJ:     "minitail.emb_proj",
+    MODEL_TENSOR.DSPINE_MINITAIL_IN_NORM:      "minitail.in_norm",
+    MODEL_TENSOR.DSPINE_MINITAIL_GRU_IH:       "minitail.gru_ih",
+    MODEL_TENSOR.DSPINE_MINITAIL_GRU_HH:       "minitail.gru_hh",
+    MODEL_TENSOR.DSPINE_MINITAIL_OUT_NORM:     "minitail.out_norm",
+    MODEL_TENSOR.DSPINE_MINITAIL_OUT_PROJ:     "minitail.out_proj",
+    MODEL_TENSOR.DSPINE_MINITAIL_ALPHA:        "minitail.alpha",
     MODEL_TENSOR.CLS_NORM:                  "cls.norm",
     MODEL_TENSOR.CONV1D:                    "conv1d",
     MODEL_TENSOR.CONVNEXT_DW:               "convnext.{bid}.dw",
@@ -2581,6 +2605,7 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.DFLASH_SELECTOR_PREV,
         MODEL_TENSOR.DFLASH_SELECTOR_NEXT,
         MODEL_TENSOR.DFLASH_SELECTOR_HIDDEN,
+        MODEL_TENSOR.DFLASH_SELECTOR_DECAY,
     ],
     MODEL_ARCH.DSPINE: [
         MODEL_TENSOR.OUTPUT,
@@ -2603,6 +2628,10 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.DFLASH_ATTN_CONV_PROJ,
         MODEL_TENSOR.DFLASH_FFN_CONV_BASE,
         MODEL_TENSOR.DFLASH_FFN_CONV_PROJ,
+        MODEL_TENSOR.DFLASH_SELECTOR_PREV,
+        MODEL_TENSOR.DFLASH_SELECTOR_NEXT,
+        MODEL_TENSOR.DFLASH_SELECTOR_HIDDEN,
+        MODEL_TENSOR.DFLASH_SELECTOR_DECAY,
         MODEL_TENSOR.DSPINE_AUX_FUSION_NORM,
         MODEL_TENSOR.DSPINE_AUX_FUSION_DOWN,
         MODEL_TENSOR.DSPINE_AUX_FUSION_UP,
@@ -2678,6 +2707,14 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.DSPINE_TAIL_PFX_V,
         MODEL_TENSOR.DSPINE_TAIL_PFX_O,
         MODEL_TENSOR.DSPINE_SHORTLIST_IDS,
+        MODEL_TENSOR.DSPINE_MINITAIL_H_PROJ,
+        MODEL_TENSOR.DSPINE_MINITAIL_EMB_PROJ,
+        MODEL_TENSOR.DSPINE_MINITAIL_IN_NORM,
+        MODEL_TENSOR.DSPINE_MINITAIL_GRU_IH,
+        MODEL_TENSOR.DSPINE_MINITAIL_GRU_HH,
+        MODEL_TENSOR.DSPINE_MINITAIL_OUT_NORM,
+        MODEL_TENSOR.DSPINE_MINITAIL_OUT_PROJ,
+        MODEL_TENSOR.DSPINE_MINITAIL_ALPHA,
     ],
     MODEL_ARCH.PLAMO: [
         MODEL_TENSOR.TOKEN_EMBD,
@@ -4742,6 +4779,11 @@ class GGMLQuantizationType(IntEnum):
     NVFP4   = 40
     Q1_0    = 41
     Q2_0    = 42
+    IQ2_NL     = 43
+    IQ3_NL     = 44
+    IQ2_NL_G16 = 45
+    IQ3_NL_G16 = 46
+    IQ5_NL_G16 = 47
 
 
 class ExpertGatingFuncType(IntEnum):
@@ -4797,6 +4839,11 @@ class LlamaFileType(IntEnum):
     MOSTLY_NVFP4         = 39  # except 1d tensors
     MOSTLY_Q1_0          = 40  # except 1d tensors
     MOSTLY_Q2_0          = 41  # except 1d tensors
+    MOSTLY_IQ2_NL        = 42  # except 1d tensors
+    MOSTLY_IQ3_NL        = 43  # except 1d tensors
+    MOSTLY_IQ2_NL_G16    = 44  # except 1d tensors
+    MOSTLY_IQ3_NL_G16    = 45  # except 1d tensors
+    MOSTLY_IQ5_NL_G16    = 46  # except 1d tensors
 
     GUESSED              = 1024  # not specified in the model file
 
@@ -4919,6 +4966,11 @@ GGML_QUANT_SIZES: dict[GGMLQuantizationType, tuple[int, int]] = {
     GGMLQuantizationType.NVFP4:   (64, 4 + 32),
     GGMLQuantizationType.Q1_0:    (128, 2 + 16),
     GGMLQuantizationType.Q2_0:    (64, 2 + 16),
+    GGMLQuantizationType.IQ2_NL:     (32, 2 + 8),
+    GGMLQuantizationType.IQ3_NL:     (32, 2 + 8 + 4),
+    GGMLQuantizationType.IQ2_NL_G16: (16, 1 + 4),
+    GGMLQuantizationType.IQ3_NL_G16: (16, 1 + 6),
+    GGMLQuantizationType.IQ5_NL_G16: (16, 1 + 8 + 2),
 }
 
 

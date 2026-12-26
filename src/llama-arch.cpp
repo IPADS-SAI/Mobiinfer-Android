@@ -321,9 +321,15 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
     { LLM_KV_DFLASH_CONV_GROUP_SIZE,  "%s.conv_group_size"  },
     { LLM_KV_DFLASH_SELECTOR_RANK,    "%s.selector_rank"    },
     { LLM_KV_DFLASH_SELECTOR_TOP_K,   "%s.selector_top_k"   },
+    { LLM_KV_DSPINE_SELECTOR_TOP_K,   "%s.selector.top_k"   },
+    { LLM_KV_DSPINE_MINITAIL_TYPE,    "%s.minitail.type"    },
+    { LLM_KV_DSPINE_MINITAIL_DIM,     "%s.minitail.dim"     },
+    { LLM_KV_DSPINE_MINITAIL_TOP_K,   "%s.minitail.top_k"   },
     { LLM_KV_DSPINE_QSA_TARGET_LAYERS,      "%s.qsa_target_layers"      },
     { LLM_KV_DSPINE_GDN_TARGET_LAYERS,      "%s.gdn_target_layers"      },
     { LLM_KV_DSPINE_GDN_MODES,              "%s.gdn_modes"              },
+    { LLM_KV_DSPINE_BRIDGE_HOPS,            "%s.bridge.hops"            },
+    { LLM_KV_DSPINE_TAIL_STEPS,             "%s.tail.steps"             },
     { LLM_KV_DSPINE_AUX_FUSION_RANK,        "%s.aux_fusion_rank"        },
     { LLM_KV_DSPINE_CTX_SLOT_RANK,          "%s.ctx_slot_rank"          },
     { LLM_KV_DSPINE_QSP_CORE_K,             "%s.qsp_core_k"             },
@@ -656,6 +662,7 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
     { LLM_TENSOR_DFLASH_SELECTOR_PREV,                   "selector_predecessor" },
     { LLM_TENSOR_DFLASH_SELECTOR_NEXT,                   "selector_successor" },
     { LLM_TENSOR_DFLASH_SELECTOR_HIDDEN,                 "selector_hidden" },
+    { LLM_TENSOR_DFLASH_SELECTOR_DECAY,                  "selector_decay_logit" },
     { LLM_TENSOR_DFLASH_SHORTLIST_IDS,                   "dflash_shortlist" },
     { LLM_TENSOR_DSPINE_AUX_FUSION_NORM,                 "aux_fusion_norm" },
     { LLM_TENSOR_DSPINE_AUX_FUSION_DOWN,                 "aux_fusion_down" },
@@ -732,6 +739,14 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
     { LLM_TENSOR_DSPINE_TAIL_PFX_V,                      "tail_pfx_v" },
     { LLM_TENSOR_DSPINE_TAIL_PFX_O,                      "tail_pfx_o" },
     { LLM_TENSOR_DSPINE_SHORTLIST_IDS,                   "dspine_shortlist" },
+    { LLM_TENSOR_DSPINE_MINITAIL_H_PROJ,                 "minitail.h_proj" },
+    { LLM_TENSOR_DSPINE_MINITAIL_EMB_PROJ,               "minitail.emb_proj" },
+    { LLM_TENSOR_DSPINE_MINITAIL_IN_NORM,                "minitail.in_norm" },
+    { LLM_TENSOR_DSPINE_MINITAIL_GRU_IH,                 "minitail.gru_ih" },
+    { LLM_TENSOR_DSPINE_MINITAIL_GRU_HH,                 "minitail.gru_hh" },
+    { LLM_TENSOR_DSPINE_MINITAIL_OUT_NORM,               "minitail.out_norm" },
+    { LLM_TENSOR_DSPINE_MINITAIL_OUT_PROJ,               "minitail.out_proj" },
+    { LLM_TENSOR_DSPINE_MINITAIL_ALPHA,                  "minitail.alpha" },
 };
 
 // declare information about the model weight tensors:
@@ -1009,6 +1024,7 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
     {LLM_TENSOR_DFLASH_SELECTOR_PREV,       {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_GET_ROWS}},
     {LLM_TENSOR_DFLASH_SELECTOR_NEXT,       {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_GET_ROWS}},
     {LLM_TENSOR_DFLASH_SELECTOR_HIDDEN,     {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_DFLASH_SELECTOR_DECAY,      {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
     {LLM_TENSOR_DFLASH_SHORTLIST_IDS,       {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_GET_ROWS}},
     // dspine2
     {LLM_TENSOR_DSPINE_AUX_FUSION_NORM,       {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
@@ -1086,6 +1102,14 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
     {LLM_TENSOR_DSPINE_TAIL_PFX_V,            {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
     {LLM_TENSOR_DSPINE_TAIL_PFX_O,            {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
     {LLM_TENSOR_DSPINE_SHORTLIST_IDS,         {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_GET_ROWS}},
+    {LLM_TENSOR_DSPINE_MINITAIL_H_PROJ,       {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_GET_ROWS}},
+    {LLM_TENSOR_DSPINE_MINITAIL_EMB_PROJ,     {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_GET_ROWS}},
+    {LLM_TENSOR_DSPINE_MINITAIL_IN_NORM,      {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
+    {LLM_TENSOR_DSPINE_MINITAIL_GRU_IH,       {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_GET_ROWS}},
+    {LLM_TENSOR_DSPINE_MINITAIL_GRU_HH,       {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_GET_ROWS}},
+    {LLM_TENSOR_DSPINE_MINITAIL_OUT_NORM,     {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
+    {LLM_TENSOR_DSPINE_MINITAIL_OUT_PROJ,     {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_GET_ROWS}},
+    {LLM_TENSOR_DSPINE_MINITAIL_ALPHA,        {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
 };
 
 LLM_KV::LLM_KV(llm_arch arch, const char * suffix) : arch(arch), suffix(suffix) {}

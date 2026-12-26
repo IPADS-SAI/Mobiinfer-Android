@@ -8,7 +8,7 @@
 
 **Running a 35B-class MoE locally on a phone**
 
-[![Release](https://img.shields.io/badge/release-v0.5.11-blue)](https://github.com/IPADS-SAI/Mobiinfer-Android/releases)
+[![Release](https://img.shields.io/badge/release-v0.5.12-blue)](https://github.com/IPADS-SAI/Mobiinfer-Android/releases)
 [![Platform](https://img.shields.io/badge/platform-Android%20%7C%20Snapdragon%20%26%20Universal-3DDC84)](#)
 [![Backend](https://img.shields.io/badge/backend-Hexagon%20NPU%20%7C%20Vulkan%20GPU%20%7C%20CPU-blue)](#)
 [![Base](https://img.shields.io/badge/built%20on-llama.cpp--omni-orange)](#)
@@ -22,18 +22,19 @@
 
 ## News
 
-- [2026.12.23] 🚀 Released **MobiInfer-Android v0.5.11**: Major long-context acceleration (Hexagon FlashAttention/QSA/GDN/SwiGLU fusions, lossless Attention-Sink SWA, N-gram + adaptive speculative decoding, and auto Q8_0 KV), Xiaomi elastic-resize default off with NPU mmap notice, fixes for long-context HTP crashes, multimodal restore, MiniCPM5 tool calling, and context-overflow recovery, plus German (`de`) and Android 13+ per-app locale support.
+- [2026.12.25] 🚀 Released **MobiInfer-Android v0.5.12**: Foldable/tablet layouts, vision prewarm & HD OCR presets, **Krea 2** image generation & standalone ImageGen API, runtime FastRPC Hexagon HTP probing, NPU-native `IQ{2,3,5}_NL_G16` quants (`IQ4_NL` at `Q4_0` parity), and stability hardening.
+- [2026.12.23] 🚀 Released **MobiInfer-Android v0.5.11**: Major long-context speedup (Hexagon FA/QSA/GDN fusions, lossless SWA, adaptive speculative decoding, auto Q8_0 KV) and long-context/multimodal restore fixes.
+- [2026.12.20] 🔥 Released **MobiInfer-Android v0.5.9**: Added **Uncensored** mode and **MiniCPM5-15B-A2.5B**, reaching **100+ tok/s** decode on Snapdragon 8 Elite Gen 5.
+- [2026.12.17] 🚀 Released **MobiInfer-Android v0.5.7**: Snapdragon 8 Elite Gen 6 `Q2_K` long-context prefill up to **767.8 tok/s**; Snapdragon 8 Elite Gen 5 decode up to **76.7** (`Q2_K`), **52.6** (`Q3_K`), and **38.6 tok/s** (`Q4_0`).
+- [2026.12.04] 🔥 **Day-0 support for Qwen4-35B-A3B** with in-app model downloads and local Hexagon NPU inference.
+
+<details>
+<summary>More releases & earlier milestones (v0.5.10 / v0.4.x & earlier)</summary>
+
 - [2026.12.21] 🚀 Released **MobiInfer-Android v0.5.10**: Add mobile multimodal LLM API, crash log upload, and HTP fallback protection; fix output truncation bug.
-- [2026.12.20] 🔥 Released **MobiInfer-Android v0.5.9**: Added **Uncensored** mode and **MiniCPM5-15B-A2.5B** support, reaching 100+ tok/s decode on Snapdragon 8 Elite Gen 5.
-- [2026.12.17] 🚀 Released **MobiInfer-Android v0.5.7**: Snapdragon 8 Elite Gen 6 `Q2_K` long-context prefill reaches up to **767.8 tok/s**; Snapdragon 8 Elite Gen 5 decode reaches up to **76.7 tok/s** (`Q2_K`), **52.6 tok/s** (`Q3_K`), and **38.6 tok/s** (`Q4_0`)
 - [2026.12.16] 🚀 **Major Qwen4-35B-A3B speedup**: **`Q2_K` decode reaches up to 60+ tok/s, and 1K–10K long-context prefill reaches 500+ tok/s**
 - [2026.12.11] 🌍 Universal Android backend support and Qwen4 DFlash2 draft upgrade
 - [2026.12.10] 🚀 Released **MobiInfer-Android v0.4.9**: Qwen4-35B-A3B (Q2_K) becomes the default mainline model, reaching 34.1 tok/s decode and 253–509 tok/s long-context prefill on Snapdragon 8 Elite Gen 5; adds **Elastic Expert Cache** and **Adaptive DMA Pacing**; Qwen3.5-35B-A3B (Q2_K imatrix) decode improves to **29.8 tok/s**
-- [2026.12.04] 🔥 **Day-0 support for Qwen4-35B-A3B** with in-app model downloads and local inference on the Hexagon NPU
-
-<details>
-<summary>Earlier updates</summary>
-
 - [2026.11.24] 📦 Released **MobiInfer-Android v0.4.7**: Qwen3.5-35B-A3B available in three quantization tiers, starting at 15.1 GB
 - [2026.11.23] 🚀 Released **MobiInfer-Android v0.4.6**: Q2 tiled expert bundles push 35B-A3B decode to 31.1 tok/s
 - [2026.11.11] 🚀 Released **MobiInfer-Android v0.4.5**: MiniCPM-V 4.7 decodes at 23.3 tok/s and runs alongside other apps
@@ -56,7 +57,9 @@ MobiInfer-Android brings a complete **Qualcomm Hexagon NPU backend**, enabling t
 The repository provides both the [Android APK](https://github.com/IPADS-SAI/Mobiinfer-Android/releases) and source code (`Android-App/`); install it and run directly on your phone.
 
 **Supported devices**
-Currently supports Android phones powered by **Snapdragon 8 Elite**, **Snapdragon 8 Elite Gen 5**, and **Snapdragon 8 Elite Gen 6** (4th- to 6th-generation flagship Snapdragon SoCs).
+
+- **Snapdragon Hexagon NPU** supports Snapdragon 8 Elite, 8 Elite Gen 5 and 8 Elite Gen 6. The NPU benchmarks below apply to the listed devices.
+- **MediaTek Dimensity (experimental)** uses standard GGUF weights. When the app detects MediaTek, it skips the Hexagon probe and selects Vulkan or CPU based on the device and model. The app does not integrate NeuroPilot. Performance and stability on MT6991 remain unverified.
 
 <table align="center">
   <tr>
@@ -152,7 +155,7 @@ Architecture coverage includes `qwen4`, `qwen35moe`, `qwen3`/`qwen3moe`/`qwen3ne
 | Qwen3-VL-4B-Instruct | Q4_K_M (Hexagon NPU / Vulkan GPU / ARM CPU) | 8 Elite Gen 5 | General inference | 355.3 / — / 42.9 | **22.57** / **19.4–22.4** / **8.41** |
 | Qwen3-VL-4B-Instruct | Q4_K_M | 8 Elite (NPU) | 512 tok | 1013.74 | 18.13 |
 
-> Notes: Zero-spill HVX kernels combined with 2.5 GiB disk KV snapshots (**3.5×–10.5×** faster restore) and **100% prefix cache reuse** after multi-turn `<think>` stripping significantly accelerate long-document and multi-turn chat; Elastic Expert Cache reclaims **1.85–5.60 GiB** in ~**10 ms** under OS memory pressure with 100% bit-exact output; 16 GB split-screen coexistence alongside Genshin Impact sustains **45.4 tok/s** with **0% game jank**.
+> Notes: Zero-spill HVX kernels combined with 2.5 GiB disk KV snapshots (**3.5×–10.5×** faster restore) and **100% prefix cache reuse** after multi-turn `<think>` stripping significantly accelerate long-document and multi-turn chat (see [Prefill & KV Reuse Diagnostics Reference](docs/prefill-kv-reuse-diagnostics.md)); Elastic Expert Cache reclaims **1.85–5.60 GiB** in ~**10 ms** under OS memory pressure with 100% bit-exact output; 16 GB split-screen coexistence alongside Genshin Impact sustains **45.4 tok/s** with **0% game jank**.
 
 ---
 
@@ -179,13 +182,16 @@ Download the latest Android APK from [Releases](https://github.com/IPADS-SAI/Mob
 adb install -r MobiInfer-Android-<version>.apk
 ```
 
-### 2. Download the model weights (~24.8 GB)
+### 2. Download model weights
 
-Open the app → **Model Manager** → select the default **Qwen4-35B-A3B (Q2_K, NPU)** → **Download**. The app pulls the full bundle (main model + DFlash2 Q4_0 draft + 40-layer tiled experts, ~**24.8 GB**) from ModelScope and verifies every file against `SHA256SUMS`. Use Wi‑Fi and keep ~25 GB free (for vision/multimodal or a smaller footprint, you can also pick **Qwen3.5-35B-A3B** or **MiniCPM-V 4.7**).
+Open **Model Manager**, choose a model for your device and tap **Download**. Use Wi-Fi and leave extra space beyond the displayed download size.
+
+- **Snapdragon Hexagon** users can select a Qwen4-35B-A3B NPU bundle. The app downloads the main model, draft and per-layer experts from ModelScope and checks them against `SHA256SUMS`. Available quantizations vary by release.
+- **Dimensity** users should try a short chat with the default **Qwen3-VL-4B (Q4_K_M)** first. Selecting Qwen4-35B-A3B downloads a [standard Q2_K GGUF](https://modelscope.cn/models/fengerhu1/Qwen4-35B-A3B-gguf-q2k/files) (about 23.8 GB, text only). On a 16 GB phone the file exceeds the Vulkan memory budget, so the app normally uses CPU with file mapping (`mmap`). Inference may be slow.
 
 ### 3. Run
 
-Once the download completes, select the model in **Model Manager** and start chatting — text or image.
+Select the downloaded model and start chatting. Vision models also accept images. To check the backend actually used, look in the diagnostic log after loading for an entry such as `Ready: … on CPU` or `Ready: … on GPU_VULKAN`. When reporting compatibility issues, include the phone model, app version, model name, actual backend, context length and benchmark results. Remove private content.
 
 ---
 

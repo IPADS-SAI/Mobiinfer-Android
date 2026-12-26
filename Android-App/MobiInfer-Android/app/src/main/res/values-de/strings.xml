@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-<string name="htp_probe_crashed_fallback">Vorherige NPU-Prüfung abgestürzt; zurück auf GPU/CPU</string>
+<string name="htp_probe_crashed_fallback">Nach einem Absturz bei der letzten NPU-Prüfung wurde auf GPU/CPU umgeschaltet</string>
 <string name="local_api_title">Lokaler API-Server (experimentell)</string>
 <string name="local_api_port_hint">Port (1024–65535, Standard 8080)</string>
 <string name="local_api_key_optional">API-Key (optional)</string>
@@ -18,8 +18,8 @@
 <string name="local_api_stop">Stoppen</string>
 <string name="local_api_copy_address">Adresse kopieren</string>
 <string name="local_api_address_copied">API-Adresse kopiert</string>
-<string name="local_api_copy_config">Agent-Konfig kopieren</string>
-<string name="local_api_copy_config_title">Coding-Agent-Konfig kopieren</string>
+<string name="local_api_copy_config">Agent-Konfiguration kopieren</string>
+<string name="local_api_copy_config_title">Coding-Agent-Konfiguration kopieren</string>
 <string name="local_api_preset_opencode">opencode.json</string>
 <string name="local_api_preset_openai_compat">Goose / Cline / Cursor</string>
 <string name="local_api_preset_curl">curl-Smoke-Test</string>
@@ -64,13 +64,38 @@
 <string name="local_api_notification_mode_lan">LAN</string>
 <string name="local_api_notification_mode_loopback">Loopback</string>
 <string name="local_api_connect_computer">Computer verbinden</string>
-<string name="local_api_connect_details">Verbinde das Telefon per USB und aktiviere das USB-Debugging. Führe auf dem Computer aus: adb forward tcp:%1$d tcp:%1$d</string>
-<string name="local_api_connect_details_lan">Computer im selben WLAN können sich direkt mit http://%1$s:%2$d/v1 verbinden (oder per USB: adb forward tcp:%2$d tcp:%2$d)</string>
+<string name="local_api_connect_details">Verbinde das Telefon per USB und aktiviere das USB-Debugging. Führe auf dem Computer aus: adb forward tcp:%1$s tcp:%1$s</string>
+<string name="local_api_connect_details_lan">Computer im selben WLAN können sich direkt mit http://%1$s:%2$s/v1 verbinden (oder per USB: adb forward tcp:%2$s tcp:%2$s)</string>
 <string name="local_api_model_missing">Lade zuerst das ausgewählte Modell herunter.</string>
 <string name="local_api_unsupported">Wähle ein NPU-Chat-Modell, das die Local API unterstützt.</string>
 <string name="local_api_invalid_port">Der Port muss zwischen 1024 und 65535 liegen.</string>
 <string name="local_api_load_failed">Modell konnte nicht geladen werden. Prüfe die Modell-Dateien.</string>
 <string name="local_api_start_failed">Local API konnte nicht gestartet werden. Stelle sicher, dass Port %1$d frei ist.</string>
+<string name="config_section_image_api">Bild-API-Server</string>
+<string name="image_api_title">Lokaler Bildgenerierungs-API-Server</string>
+<string name="image_api_port_hint">Port (1024–65535, Standard 8081)</string>
+<string name="image_api_generate_key">Erzeugen</string>
+<string name="image_api_key_generated">Zufälliger API-Key erzeugt</string>
+<string name="image_api_copy_curl">curl kopieren</string>
+<string name="image_api_curl_copied">Bild-API curl-Befehl kopiert</string>
+<string name="image_api_busy">Generiert…</string>
+<string name="image_api_model_ready">Bereit: %1$s (%2$d installiert, funktioniert ohne geladenes LLM)</string>
+<string name="image_api_model_loaded">Warm im RAM: %1$s (%2$d installiert)</string>
+<string name="image_api_model_missing">Lade zuerst mindestens ein Bildgenerierungsmodell herunter.</string>
+<string name="image_api_port_collision">Der Port darf nicht mit dem LLM-Local-API-Port (%1$d) übereinstimmen.</string>
+<string name="local_api_port_collision">Der Port darf nicht mit dem Bild-Local-API-Port (%1$d) übereinstimmen.</string>
+<string name="image_api_busy_interactive_conflict">Die Bild-Local-API generiert gerade ein Bild; bitte versuche es gleich erneut.</string>
+<string name="image_api_start_failed">Bild-API konnte nicht gestartet werden. Stelle sicher, dass Port %1$d frei ist.</string>
+<string name="image_api_stopped_toast">Bild-Local-API gestoppt und Engine freigegeben</string>
+<string name="image_api_connect_details_lan">Computer im selben WLAN können http://%1$s:%2$s/v1/images/generations direkt aufrufen (oder per USB: adb forward tcp:%2$s tcp:%2$s)</string>
+<string name="image_api_notification_channel_name">Bild-Local-API-Server</string>
+<string name="image_api_notification_channel_desc">Hält den lokalen Bildgenerierungs-API-Server im Hintergrund einsatzbereit – Stopp mit nur einem Tipp</string>
+<string name="image_api_notification_title">MobiInfer Bild-API</string>
+<string name="image_api_notif_generating">Bild wird generiert… · %1$d Anfragen</string>
+<string name="image_api_notif_idle_count">Leerlauf · %1$d Anfragen</string>
+<string name="image_api_capsule_idle">Bild-API %1$s · Leerlauf</string>
+<string name="image_api_capsule_idle_count">Bild-API %1$s · Leerlauf · %2$d Anfragen</string>
+<string name="image_api_capsule_generating">Bild-API %1$s · Generiert</string>
 <string name="model_desc_v47_npu">Multimodales Hexagon-Modell auf dem Gerät; Ein-Tipp-Download von Hauptmodell, Vision-Gewichten, DSpark-Draft und allen 40 Expert-Layern (35B-A3B)</string>
 <string name="app_name">MobiInfer</string>
 <string name="app_title">MobiInfer</string>
@@ -80,15 +105,15 @@
 <string name="welcome_desc">Ich kann dir helfen zu lernen, Inspiration zu finden und schneller zu arbeiten – und ich verstehe auch Bilder.</string>
 <string name="welcome_desc_text">Ich kann dir helfen zu lernen, Inspiration zu finden und schneller zu arbeiten – frag mich einfach alles.</string>
 <string name="suggestion_1">Privates Ausgabenbuch\nper SMS</string>
-<string name="suggestion_1_prompt">Organisiere die 8 Zahlungs-SMS unten offline in einer Markdown-Ausgabentabelle (Kopfzeile: | Datum | Zeit | Händler | Kategorie | Betrag |). Wähle die Kategorie nur aus Gastronomie/Transport/Einkaufen/Medizin/Versorgung, übernimm die Originalwerte unverändert und endest mit einem Satz zur Gesamtanzahl ohne zusätzliche Kommentare:\n1. 05-10 08:25 Card Starbucks JingAn 38.00\n2. 05-10 12:18 Card FreshBite Xujiahui 42.50\n3. 05-11 09:05 RideShare Express Trip 29.80\n4. 05-11 19:40 Grocery FreshMart Mall 126.40\n5. 05-12 10:15 City Hospital Outpatient Fee 50.00\n6. 05-12 14:30 State Grid May Electricity 186.20\n7. 05-13 18:10 TeaHouse Harbor Plaza 19.00\n8. 05-14 08:50 Metro Line 2 Fare 5.00</string>
+<string name="suggestion_1_prompt">Organisiere die 8 Zahlungs-SMS unten offline in einer Markdown-Ausgabentabelle (Kopfzeile: | Datum | Zeit | Händler | Kategorie | Betrag |). Wähle die Kategorie nur aus Gastronomie/Transport/Einkaufen/Medizin/Versorgung, übernimm die Originalwerte unverändert und ende mit einem Satz zur Gesamtanzahl ohne zusätzliche Kommentare:\n1. 05-10 08:25 Card Starbucks JingAn 38.00\n2. 05-10 12:18 Card FreshBite Xujiahui 42.50\n3. 05-11 09:05 RideShare Express Trip 29.80\n4. 05-11 19:40 Grocery FreshMart Mall 126.40\n5. 05-12 10:15 City Hospital Outpatient Fee 50.00\n6. 05-12 14:30 State Grid May Electricity 186.20\n7. 05-13 18:10 TeaHouse Harbor Plaza 19.00\n8. 05-14 08:50 Metro Line 2 Fare 5.00</string>
 <string name="suggestion_2">Was ist auf diesem Bild zu sehen?</string>
 <string name="image_only_prompt">Beschreibe dieses Bild im Detail und nenne die wichtigsten Informationen.</string>
 <string name="suggestion_1_text">Gruppenchat:\nAktionsplan</string>
-<string name="suggestion_text_prompt">Wandle den folgenden Arbeits-Gruppenchat in einen klaren Markdown-Aktionsplan um: eine Punktliste unter `### Wichtige Entscheidungen` und eine Tabelle `### Aufgaben` (Kopfzeile: | # | Verantwortlich | Aufgabe | Frist |). übernimm die Originalnamen und -zeiten unverändert und ohne Fülltext:\nAlex: We ship v2.0 next Wednesday, and all APIs must freeze by Friday EOD.\nMaya: I will share the redesigned home mockups in the group for sign-off before Thursday 18:00.\nKevin: I will handle Android crash fixes and regression testing, with the test report ready before Friday 16:00.\nChloe: I will prepare the app store release notes and promo screenshots before Saturday 12:00.\nDavid: I will finish deploying the staged rollout script before Monday 10:00 and stay on call on launch day.\nAlex: Great, final go/no-go meeting on Monday 14:00 in Room 3F, everyone attends.</string>
+<string name="suggestion_text_prompt">Wandle den folgenden Arbeits-Gruppenchat in einen klaren Markdown-Aktionsplan um: eine Punktliste unter `### Wichtige Entscheidungen` und eine Tabelle `### Aufgaben` (Kopfzeile: | # | Verantwortlich | Aufgabe | Frist |). Übernimm die Originalnamen und -zeiten unverändert und ohne Fülltext:\nAlex: We ship v2.0 next Wednesday, and all APIs must freeze by Friday EOD.\nMaya: I will share the redesigned home mockups in the group for sign-off before Thursday 18:00.\nKevin: I will handle Android crash fixes and regression testing, with the test report ready before Friday 16:00.\nChloe: I will prepare the app store release notes and promo screenshots before Saturday 12:00.\nDavid: I will finish deploying the staged rollout script before Monday 10:00 and stay on call on launch day.\nAlex: Great, final go/no-go meeting on Monday 14:00 in Room 3F, everyone attends.</string>
 <string name="suggestion_2_text">Schreibe ein kurzes Gedicht über den Frühling.</string>
 <string name="model_management">Modellverwaltung</string>
 <string name="image_scale_title">Bildskalierung</string>
-<string name="image_scale_description">Bildabmessungen vor der Eingabe ins Modell ändern. Die Chat-Vorschau bleibt im Original.</string>
+<string name="image_scale_description">Nur für Vision-Modelle: Skaliert Bildabmessungen vor der Eingabe (Chat-Vorschau bleibt im Original). Höhere Werte erhalten mehr Details, erzeugen aber mehr Bild-Tokens und höhere Latenz.</string>
 <string name="image_scale_value">%.1f×</string>
 <string name="image_scale_min">0.1×</string>
 <string name="image_scale_max">1.0×</string>
@@ -128,6 +153,12 @@
 <string name="rename_conversation_hint">Chat-Name</string>
 <string name="delete_conversation_title">Chat löschen</string>
 <string name="delete_conversation_confirm">Diesen Chat und seine Nachrichten löschen?</string>
+<string name="batch_delete_conversations">Mehrere löschen</string>
+<string name="select_all_conversations">Alle auswählen</string>
+<string name="deselect_all_conversations">Auswahl aufheben</string>
+<string name="delete_conversations_count">Löschen (%1$d)</string>
+<string name="delete_conversations_confirm">%1$d ausgewählte Chats und ihre Nachrichten löschen?</string>
+<string name="reply_stopped">Antwort gestoppt</string>
 <string name="default_conversation_title">Neuer Chat</string>
 <string name="image_slice_settings">Bild-Slices</string>
 <string name="image_slice_dialog_title">Bild-Slices</string>
@@ -289,11 +320,11 @@
 <string name="elastic_resize_disabled_toast">Elastische Größenanpassung deaktiviert; gilt ab dem nächsten Modell-Load</string>
 <string name="dma_pacing_title">Anti-Ruckel-Modus (adaptive DMA-Taktung)</string>
 <string name="dma_pacing_toggle">Adaptive DMA-Taktung gegen Ruckler aktivieren</string>
-<string name="dma_pacing_description">Taktet DMA-Bursts der Hexagon-NPU dynamisch, um Bildausfälle der UI während der Generierung zu reduzieren. Wirkt im Vordergrund sofort mit minimalen Geschwindigkeitseinbußen; wenn deaktiviert, greift die Taktung nur im Hintergrund oder im Splitscreen für maximale Geschwindigkeit im Vordergrund. Standardmäßig deaktiviert.</string>
+<string name="dma_pacing_description">Taktet DMA-Bursts der Hexagon-NPU dynamisch, um Bildruckler in der UI während der Generierung zu reduzieren. Wirkt im Vordergrund sofort mit minimalen Geschwindigkeitseinbußen; wenn deaktiviert, greift die Taktung nur im Hintergrund oder im Splitscreen für maximale Geschwindigkeit im Vordergrund. Standardmäßig deaktiviert.</string>
 <string name="dma_pacing_enabled_toast">Anti-Ruckel-Modus aktiviert (sofort wirksam)</string>
 <string name="dma_pacing_disabled_toast">Auf maximale Vordergrund-Geschwindigkeit umgestellt</string>
 <string name="context_size_title">Kontextlänge</string>
-<string name="context_size_description">Der Kontext umfasst Prompt, Verlauf, Bilder und Antwort. Standard sind 16K Token. Das Maximum hängt von Modell, Chipsatz und Geräte-RAM ab. Längere Kontexte verbrauchen mehr Speicher und können das Laden des Modells verhindern.</string>
+<string name="context_size_description">Der Kontext umfasst Prompt, Verlauf, Bilder und Antwort. Standard sind 16K Token. Das Maximum hängt von Modell, Chipsatz und Geräte-RAM ab. Längere Kontexte verbrauchen mehr Speicher und können das Laden des Modells verhindern. Änderungen gelten beim nächsten Laden des Modells.</string>
 <string name="context_size_value">%1$d Token</string>
 <string name="sampling_temp_title">Sampling-Temperatur</string>
 <string name="sampling_temp_description">Steuert die Zufälligkeit der Antworten: 0,0 ist deterministisches Greedy-Decoding, 0,6 ist ausgewogen (Standard), höhere Werte erzeugen kreativere Ausgaben. Wirkt ohne Reload sofort ab der nächsten Antwort.</string>
@@ -329,7 +360,7 @@
 <string name="context_size_ultra_long_hint">Extrem langer Kontext: bedarfsgesteuertes Paging + Q8_0-KV erzwungen (~4 MiB Start, bis zu ~%1$.2f GiB KV bei voller Auslastung); sehr lange Prompts brauchen länger zum Prefill.</string>
 <string name="context_size_streaming_experimental_hint">Hinweis: 256K–1M extrem langer Kontext ist experimentell und kann instabil sein; Streaming-KV-Auslagerung wird automatisch aktiviert (16 GB+ RAM empfohlen).</string>
 <string name="context_size_low_vmem_hint">Dieser Chipsatz nutzt ein 32-Bit-NPU-Mapping-Fenster (zusammenhängendes F16-KV); der Kontext wird sicher bei %1$s begrenzt, um OOM zu vermeiden.</string>
-<string name="prefill_progress_with_rate">Prompt wird gelesen… %1$d / %2$d (%3$d tok/s)</string>
+<string name="prefill_progress_with_rate">Prompt wird gelesen… %1$d / %2$d (%3$.1f tok/s)</string>
 <string name="prefill_progress_no_rate">Prompt wird gelesen… %1$d / %2$d</string>
 <string name="context_limit_reached">Kontextlimit erreicht; die Antwort wurde gekürzt. Erhöhe die Kontextlänge im Modell-Manager.</string>
 <string name="context_limit_reached_with_usage">Kontextlimit erreicht (%1$d / %2$d Token); die Antwort wurde gekürzt. Erhöhe die Kontextlänge im Modell-Manager.</string>
@@ -343,10 +374,10 @@
 <string name="model_delete">Löschen</string>
 <string name="model_paused_progress">Pausiert · %1$d%%</string>
 <string name="model_ready_state">Heruntergeladen</string>
-<string name="model_retired_ready_state">Veraltet · Durch Q4_0 ersetzen</string>
+<string name="model_retired_ready_state">Veraltet · Zu Pure-NPU wechseln</string>
 <string name="model_retired_incomplete_state">Veraltet · Unvollständige Dateien (löschen, um Speicher freizugeben)</string>
 <string name="model_retired_incomplete_toast">Dieses veraltete Modell hat unvollständige lokale Dateien. Tippe auf Löschen, um Speicher freizugeben.</string>
-<string name="model_retired_download_disabled">Diese Modellstufe ist eingestellt und kann nicht mehr heruntergeladen werden. Nutze Q4_0 oder lösche alte Dateien, um Speicher freizugeben.</string>
+<string name="model_retired_download_disabled">Diese Modellstufe ist eingestellt und kann nicht mehr heruntergeladen werden. Wechsle zu Pure-NPU oder lösche alte Dateien, um Speicher freizugeben.</string>
 <string name="model_update_available_state">Alte Gewichte bereit (aktualisieren oder löschen)</string>
 <string name="model_update_confirm">Aktualisieren</string>
 <string name="model_not_downloaded_hint">Dieses Modell ist noch nicht heruntergeladen; beim Senden wirst du zum Download aufgefordert</string>
@@ -371,7 +402,7 @@
 <string name="model_desc_minicpm5_q3k">MiniCPM5-15B-A2.5B leichtgewichtiges On-Device-MoE (dichter Q4_K-Backbone + imatrix Q3_K Compact 27-schichtige Hexagon-Experten + DSpark-Q4_0-Entwurf, ~7,1 GB; passt auf Geräte mit 8–16 GB RAM)</string>
 <string name="model_desc_minicpm5_q40">MiniCPM5-15B-A2.5B Q4_0 hochpräzises On-Device-MoE (dichter Q4_K-Backbone + imatrix Q4_0 27-schichtige Hexagon-Experten + DSpark-Q4_0-Entwurf, ~8,9 GB; vollständig resident auf 12 GB+ oder mit elastischem Cache auf 8 GB+ RAM)</string>
 <string name="model_desc_minicpm5_q4km_std">MiniCPM5-15B-A2.5B Q4_K_M Standard-Single-File-GGUF (~9,1 GB, für Vulkan-GPU-/CPU-mmap-Inferenz ohne Snapdragon)</string>
-<string name="model_desc_qwen4_q4k_retired">Veraltet (durch Q4_0 ersetzt): vorhandene lokale Gewichte laufen weiterhin, oder tippe auf Löschen, um ~34,7 GB Speicher freizugeben.</string>
+<string name="model_desc_qwen4_q4k_retired">Veraltet (durch Pure-NPU IQ4 / IQ5 ersetzt): vorhandene lokale Gewichte laufen weiterhin, oder tippe auf Löschen, um ~34,7 GB Speicher freizugeben.</string>
 <string name="model_desc_qwen4_q2k">Qwen4-35B-A3B Q2_K schnell/kompakt (dichtes Fast-LES-Q4_0 + imatrix Q2_K 40-schichtige Experten + DFlash2-Q4_0-Entwurf, ~25,0 GB)</string>
 <string name="model_desc_qwen4_q2k_std">Qwen4-35B-A3B Q2_K Standard-Single-File-GGUF (~23,8 GB, für Vulkan-GPU-/CPU-mmap-Inferenz ohne Snapdragon)</string>
 <string name="model_desc_qwen35_35b_q2k">Qwen3.5 35B-A3B speichersparsames On-Device-MoE (Q2_K imatrix); lädt Hauptmodell, Vision-Projektor, DSpark-Entwurf und 41 Expertenschichten herunter</string>
@@ -440,7 +471,7 @@
 <string name="image_result_params">%1$d × %2$d · %3$d Schritte · CFG %4$s · Seed %5$d</string>
 <string name="image_result_elapsed">%1$s</string>
 <string name="config_page_title">Modellkonfiguration</string>
-<string name="config_tab_llm">Sprache</string>
+<string name="config_tab_llm">Sprachmodell</string>
 <string name="config_tab_image">Bild</string>
 <string name="config_section_downloadable">Verfügbare Modelle</string>
 <string name="config_section_settings">Einstellungen</string>
@@ -486,7 +517,7 @@
 <string name="tool_unloading_model">Wenig Speicher: Das Sprachmodell wird entladen, damit das Bildmodell geladen werden kann…</string>
 <string name="tool_image_done_no_reply">Das Bild ist fertig, aber zum Weiterchatten muss das Sprachmodell neu geladen werden.</string>
 <string name="config_image_tool_title">Chat-Modelle Bilder generieren lassen</string>
-<string name="config_image_tool_description">Fügt dem System-Prompt das Tool generate_image hinzu, damit ein Chat-Modell Text-zu-Bild direkt aufrufen kann. Das Q4-Bildmodell wird bei Bedarf automatisch heruntergeladen.</string>
+<string name="config_image_tool_description">Fügt dem System-Prompt das Tool generate_image hinzu, damit ein Chat-Modell Text-zu-Bild direkt aufrufen kann. Das Q4-Bildmodell wird bei Bedarf automatisch heruntergeladen; bei knappem RAM wird das Chat-Modell vorübergehend entladen und danach wieder geladen.</string>
 <string name="image_param_seed_random"></string>
 <string name="image_param_seed_fixed">Fester Seed – erzeugt dasselbe Bild</string>
 <string name="image_param_seed_use_last">Letzten Seed verwenden (%1$d)</string>
@@ -496,7 +527,7 @@
 <string name="image_model_download_failed">Der Download des Bildmodells wurde nicht abgeschlossen</string>
 <string name="image_model_paused_hint">Der Download des Bildmodells ist pausiert; tippe auf Fortsetzen, um weiterzumachen</string>
 <string name="image_load_failed">Das Bildmodell konnte nicht geladen werden</string>
-<string name="image_copy_error">Fehler beim Kopieren</string>
+<string name="image_copy_error">Fehlermeldung kopieren</string>
 <string name="image_error_copied">Kopiert</string>
 <string name="image_stage_loading">Das Modell wird vorbereitet…</string>
 <string name="image_stage_encoding">Dein Prompt wird gelesen…</string>
@@ -523,7 +554,7 @@
 <string name="image_param_width">Breite (px)</string>
 <string name="image_param_height">Höhe (px)</string>
 <string name="tool_restoring_context">Der Chatverlauf wird wiederhergestellt…</string>
-<string name="image_param_seed_box">0–9999; leer lassen ergibt jedes Mal einen neuen Seed</string>
+<string name="image_param_seed_box">0–4294967295; leer lassen ergibt jedes Mal einen neuen Seed</string>
 <string name="tool_generating_image_short">Das Bild wird generiert…</string>
 <string name="tool_loading_image_model">Das Bildmodell wird geladen…</string>
 <string name="check_updates">Auf Updates prüfen</string>
@@ -559,7 +590,7 @@
 <string name="doc_meta_summary_pages">%1$s · %2$d Seiten · %3$s · ~%4$s Tokens</string>
 <string name="doc_meta_truncated">Auf das aktuelle Kontextfenster gekürzt (%1$s / %2$s Tokens)</string>
 <string name="doc_context_recommend_toast">Das Dokument hat ~%1$s Tokens und wurde gekürzt; erwäge, die Kontextlänge in den Einstellungen auf %2$s zu erhöhen</string>
-<string name="doc_truncated_toast">Das Dokument hat %1$d Zeichen (~%2$s Tokens); gekürzt auf %3$d Zeichen (~%4$s Tokens), damit es ins aktuelle Kontext passt</string>
+<string name="doc_truncated_toast">Das Dokument hat %1$d Zeichen (~%2$s Tokens); gekürzt auf %3$d Zeichen (~%4$s Tokens), damit es in den aktuellen Kontext passt</string>
 <string name="doc_err_unsupported">Nicht unterstütztes Dateiformat. Bitte wähle eine PDF-, DOCX-, TXT-, Markdown- oder Quellcode-Datei.</string>
 <string name="doc_image_vision_unavailable_toast">Das aktuelle Modell hat keine Vision-Gewichte installiert. Wechsle zu einem Vision-Modell oder aktualisiere, um den Vision-Projektor herunterzuladen.</string>
 <string name="doc_err_too_large">Die Datei ist zu groß (Limit: 20 MB). Bitte teile sie vor dem Import.</string>
@@ -648,4 +679,55 @@
     <string name="xiaomi_npu_mmap_notice_title">Hinweis für Xiaomi-Geräte</string>
     <string name="xiaomi_npu_mmap_notice_message">Xiaomi / HyperOS begrenzt die Größe der NPU-Speicherzuordnung, wodurch die App während der Nutzung abstürzen kann.\n\nDie elastische Experten-Cache-Anpassung wurde standardmäßig deaktiviert, um die Stabilität zu verbessern; falls weiterhin Abstürze auftreten, verringere im Modell-Manager das Speicherbudget oder die Kontextlänge.</string>
     <string name="xiaomi_npu_mmap_notice_ok">Verstanden</string>
+
+    <!-- One-time first-launch compatibility notice for Snapdragon 8 Gen 1 / 2 / 3 devices -->
+    <string name="legacy_snapdragon_notice_title">Hinweis zur Gerätekompatibilität</string>
+    <string name="legacy_snapdragon_notice_message">MobiInfer unterstützt derzeit Snapdragon-Flaggschiff-Plattformen der 4. bis 6. Generation (Snapdragon 8 Elite / Gen 5 / Gen 6).\n\nDein aktuelles Gerät ist %1$s. Es unterstützt die Inferenz möglicherweise nicht und kann während der Inferenz abstürzen.</string>
+    <string name="legacy_snapdragon_notice_ok">Verstanden</string>
+    <string name="legacy_snapdragon_device_with_model">%1$s (%2$s)</string>
+    <string name="legacy_snapdragon_chip_8_gen_1">Snapdragon 8 Gen 1 / SM8450</string>
+    <string name="legacy_snapdragon_chip_8_plus_gen_1">Snapdragon 8+ Gen 1 / SM8475</string>
+    <string name="legacy_snapdragon_chip_8_gen_2">Snapdragon 8 Gen 2 / SM8550</string>
+    <string name="legacy_snapdragon_chip_8s_gen_3">Snapdragon 8s Gen 3 / SM8635</string>
+    <string name="legacy_snapdragon_chip_8_gen_3">Snapdragon 8 Gen 3 / SM8650</string>
+
+    <!-- Missing Krea 2 descriptions + text isolation, dynamic parameter hints, and structured engine errors -->
+    <string name="model_desc_krea2_turbo_q4">Krea 2 Turbo Text-zu-Bild, Q4_K_M 8-Schritt-Distill (Qwen3-VL-4B + Wan 2.1 VAE, ~10 GB)</string>
+    <string name="model_desc_krea2_raw_q4">Krea 2 Raw Text-zu-Bild, Q4_K_M 28 Schritte (höhere Qualität, ~10 GB)</string>
+    <string name="language_toggle_label">DE</string>
+    <string name="image_param_size_hint">Rechenzeit und Speicherbedarf steigen mit der Bildfläche (Breite × Höhe). 512 × 512 ist ein ausgewogener Standard.</string>
+    <string name="image_param_size_hint_large">Hohe Auflösung: Die Erzeugung dauert deutlich länger; bei knappem Speicher wird automatisch gekachelte VAE-Dekodierung genutzt.</string>
+    <string name="image_param_negative_helper_inactive">Wirkt nur bei CFG &gt; 1.0 (aktuell 1.0, daher wird der Negativ-Prompt übersprungen). Ein höheres CFG aktiviert ihn mit zwei DiT-Durchläufen pro Schritt (~2× Zeit).</string>
+    <string name="image_param_negative_helper_active">Aktiv bei CFG &gt; 1.0: Führt pro Schritt einen negativen CFG-Durchlauf aus (~2× Zeit). Leer lassen für unkonditionierte Führung.</string>
+    <string name="config_image_tool_unsupported_npu">Erfordert eine Snapdragon-Hexagon-NPU; lokale Bilderzeugung ist auf dem aktuellen Backend nicht verfügbar.</string>
+    <string name="local_api_lan_warning_with_key">API-Key-Authentifizierung ist aktiv; dennoch nur für vertrauenswürdiges WLAN empfohlen.</string>
+    <string name="error_download_locked_other_process">Dieses Modell wird bereits in einem anderen Prozess heruntergeladen. Bitte später erneut versuchen.</string>
+    <string name="error_native_lib_incompatible">Native Inferenzbibliothek konnte nicht geladen werden. Bitte APK und Gerätekompatibilität prüfen.</string>
+    <string name="error_native_call_timed_out">Ein nativer Aufruf hat das Zeitlimit überschritten. Bitte App neu starten, bevor ein Modell geladen wird.</string>
+    <string name="error_model_load_generic">Modell konnte nicht geladen werden.</string>
+    <string name="error_backend_preflight_failed">Inferenz-Backend konnte nicht vorbereitet werden.</string>
+    <string name="error_image_generation_cancelled">Bilderzeugung wurde abgebrochen.</string>
+    <string name="download_failed_generic">Download fehlgeschlagen</string>
+
+    <string name="vision_res_title">Bildauflösung</string>
+    <string name="vision_res_description">Begrenzt die Vision-Tokens pro Bild. 512 ist ~2× schneller, 256 ~3,5× schneller, 1024 bewahrt feine Text- und OCR-Details. Wirkt sofort ohne Neuladen.</string>
+    <string name="vision_res_preset_fast">Schnell · 256</string>
+    <string name="vision_res_preset_balanced">Ausgew. · 512</string>
+    <string name="vision_res_preset_high">HD · 1024</string>
+    <string name="vision_res_tier_fast">Schnell</string>
+    <string name="vision_res_tier_balanced">Ausgewogen</string>
+    <string name="vision_res_tier_high">HD OCR</string>
+    <string name="vision_res_hint_fast">Schnell (~3,5× schneller): ideal für schnelle Szenenerkennung und Fragen</string>
+    <string name="vision_res_hint_balanced">Ausgewogen (~2× schneller): schnell und klar für Alltagsfotos und Diagramme</string>
+    <string name="vision_res_hint_high">HD OCR (Standard): maximale Details für Dokumente, Screenshots und kleinen Text</string>
+    <string name="copy_response">Antwort kopieren</string>
+    <string name="response_copied">Antwort kopiert</string>
+    <string name="response_copy_failed">Kopieren der Antwort fehlgeschlagen</string>
+    <string name="imagegen_native_unavailable">Die Komponente zur Bilderzeugung konnte nicht geladen werden. Installiere eine Vollversion mit Bilderzeugung und versuche es erneut.</string>
+    <string name="moe_prefill_allocation_error">Beim Verarbeiten der Eingabe konnte kein Speicher für den Experten-Cache reserviert werden (Schicht %1$d, Gruppe %2$d, %3$d Plätze angefordert). Schließe andere Apps oder kürze die Eingabe und versuche es erneut.</string>
+    <string name="moe_prefill_memory_limit">Speichergrenze des Experten-Cache erreicht. %1$d MiB verfügbar, %2$d MiB reserviert, ca. %3$d MiB pro Block (Schicht %4$d, Gruppe %5$d, %6$d Plätze angefordert). Schließe andere Apps oder kürze die Eingabe und versuche es erneut.</string>
+    <string name="error_native_load_model">Modellgewichte (Fehlercode %1$d)</string>
+    <string name="error_native_load_vision">Bildmodellgewichte (Fehlercode %1$d)</string>
+    <string name="error_native_prepare">Ressourcenvorbereitung (Fehlercode %1$d)</string>
+    <string name="conversation_storage_error">Chat konnte nicht geöffnet oder gespeichert werden. Prüfe den freien Speicherplatz und versuche es erneut.</string>
 </resources>
