@@ -208,7 +208,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     target_include_directories(test-dflash-swa-sink PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../tools/server)
     set_tests_properties(test-dflash-swa-sink PROPERTIES TIMEOUT 180)
     llama_build_and_test(test-dspine-clsm-dflash.cpp)
-    set_tests_properties(test-dspine-clsm-dflash PROPERTIES TIMEOUT 240)
+    set_tests_properties(test-dspine-clsm-dflash PROPERTIES TIMEOUT 600)
     llama_build_and_test(test-dspine-minitail-cache.cpp)
     set_tests_properties(test-dspine-minitail-cache PROPERTIES TIMEOUT 360)
     llama_build_and_test(test-dspine-attn-rot.cpp)
@@ -1222,10 +1222,12 @@ set(MOBI_L0_CTESTS
 # Non-bug sanitizer-environment exclusions (all covered by non-ASAN `mobi-l0` host job):
 #   - test-kv-cells           : raw RSS threshold (<40 MiB) exceeded by ASan shadow/redzone overhead
 #   - test-paged-kv-cache     : exceeds timeout under ASan+UBSan instrumentation
-#   - test-dspine-clsm-dflash : builds ~1.09 GiB F32 synthetic model; exceeds 240s timeout under ASan+UBSan
+#   - test-dspine-clsm-dflash : builds ~1.09 GiB F32 synthetic model; exceeds timeout under ASan+UBSan
+#   - test-dspine-multiseq    : 4-slot loopback HTTP E2E spec+prefill; >500s solo (>15m on 4-vCPU CI) under ASan+UBSan
 #   - test-mlock-lifetime     : ASan intercepts mlock() without locking pages (self-skips with rc=77)
 set(MOBI_L0_NO_ASAN_CTESTS
     test-dspine-clsm-dflash
+    test-dspine-multiseq
     test-kv-cells
     test-mlock-lifetime
     test-paged-kv-cache
