@@ -1228,6 +1228,7 @@ set(MOBI_L0_CTESTS
     test-qwen4-qsa-blk-cache
     test-residual-proj
     test-sampling-248k-fast
+    test-greedy-argmax-gating
     test-sched-graph-cache
     test-server-android-config
     test-server-anthropic

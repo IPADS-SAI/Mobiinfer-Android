@@ -2,14 +2,6 @@
 
 #include "llama.h"
 
-#include <cstdlib>
-
-// Returns true iff LLAMA_Q4_GREEDY_ARGMAX is explicitly set to "1".
-inline bool server_greedy_argmax_env_enabled() {
-    const char * v = std::getenv("LLAMA_Q4_GREEDY_ARGMAX");
-    return v != nullptr && v[0] == '1' && v[1] == '\0';
-}
-
 // Per-batch gating for device-side greedy argmax:
 // Returns true ONLY when:
 //   1. env_enabled is true (LLAMA_Q4_GREEDY_ARGMAX=1),
