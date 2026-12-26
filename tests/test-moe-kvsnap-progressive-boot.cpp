@@ -298,6 +298,8 @@ static void test_kvsnap_sha256_and_fingerprint() {
         }
         // Test unaligned pointer (offset +3) vs file hashing
         const std::string mem_digest = mobiinfer::kvsnap_sha256_hex(payload.data() + 3, multi_len);
+        // Independent reference for this exact payload, including its +3 offset.
+        CHECK(mem_digest == "cc7795deb5e4455d1d612c7718185ee53e1d82211303e30572d3c25d3579b11e");
         const std::string big_path = sha_tmp.path + "/multi.kvsnap";
         {
             std::ofstream ofs(big_path, std::ios::binary | std::ios::trunc);

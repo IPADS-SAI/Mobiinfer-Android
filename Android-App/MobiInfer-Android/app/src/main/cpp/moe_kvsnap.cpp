@@ -9,6 +9,8 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
+#include <new>
 #include <sstream>
 #include <unordered_set>
 #include <vector>
@@ -360,9 +362,12 @@ std::string kvsnap_sha256_file(const std::string & path, uint64_t * out_size) {
     if (fd < 0) {
         return {};
     }
+    struct fd_guard {
+        int fd;
+        ~fd_guard() { ::close(fd); }
+    } guard{fd};
     struct stat st{};
     if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
-        ::close(fd);
         return {};
     }
 #if defined(__linux__) || defined(__ANDROID__)
@@ -380,24 +385,30 @@ std::string kvsnap_sha256_file(const std::string & path, uint64_t * out_size) {
             buf_size = std::max<size_t>(kMinReadBuf, static_cast<size_t>(sz));
         }
     }
-    std::vector<uint8_t> buf(buf_size);
+    // The larger buffer is only a throughput optimization. A failed
+    // allocation must not invalidate a good snapshot or leak its descriptor.
+    std::array<uint8_t, kMinReadBuf> small;
+    std::unique_ptr<uint8_t[]> large;
+    if (buf_size > small.size()) {
+        large.reset(new (std::nothrow) uint8_t[buf_size]);
+    }
+    uint8_t * const buf = large ? large.get() : small.data();
+    const size_t capacity = large ? buf_size : small.size();
     Sha256 h;
     uint64_t total = 0;
     for (;;) {
-        const ssize_t got = ::read(fd, buf.data(), buf.size());
+        const ssize_t got = ::read(fd, buf, capacity);
         if (got > 0) {
-            h.update(buf.data(), static_cast<size_t>(got));
+            h.update(buf, static_cast<size_t>(got));
             total += static_cast<uint64_t>(got);
         } else if (got == 0) {
             break;
         } else if (errno == EINTR) {
             continue;
         } else {
-            ::close(fd);
             return {};
         }
     }
-    ::close(fd);
     if (out_size) {
         *out_size = total;
     }
