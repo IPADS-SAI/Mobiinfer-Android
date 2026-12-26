@@ -192,6 +192,49 @@ static void test_top_n_sigma(const std::vector<float> & probs, const std::vector
     tester.check();
 }
 
+static void test_mirostat_clone_state() {
+    constexpr int32_t n_vocab = 32;
+
+    auto apply = [&](llama_sampler * sampler, int step) {
+        std::vector<llama_token_data> data;
+        data.reserve(n_vocab);
+        for (int32_t i = 0; i < n_vocab; ++i) {
+            data.push_back({ i, 4.0f - 0.1f * float(i) - 0.03f * float(step * i), 0.0f });
+        }
+
+        llama_token_data_array cur_p = { data.data(), data.size(), -1, false };
+        llama_sampler_apply(sampler, &cur_p);
+
+        std::vector<float> probabilities;
+        probabilities.reserve(cur_p.size);
+        for (size_t i = 0; i < cur_p.size; ++i) {
+            probabilities.push_back(cur_p.data[i].p);
+        }
+        return std::make_pair(cur_p.data[cur_p.selected].id, probabilities);
+    };
+
+    llama_sampler * source = llama_sampler_init_mirostat(n_vocab, 12345, 5.0f, 0.1f, n_vocab);
+    GGML_ASSERT(source != nullptr);
+    apply(source, 0);
+
+    llama_sampler * clone = llama_sampler_clone(source);
+    GGML_ASSERT(clone != nullptr);
+
+    for (int step = 1; step <= 4; ++step) {
+        const auto source_result = apply(source, step);
+        const auto clone_result  = apply(clone, step);
+
+        GGML_ASSERT(source_result.first == clone_result.first);
+        GGML_ASSERT(source_result.second.size() == clone_result.second.size());
+        for (size_t i = 0; i < source_result.second.size(); ++i) {
+            GGML_ASSERT(std::fabs(source_result.second[i] - clone_result.second[i]) < 1e-6f);
+        }
+    }
+
+    llama_sampler_free(source);
+    llama_sampler_free(clone);
+}
+
 static void test_sampler_queue(const size_t n_vocab, const std::string & samplers_sequence, const int top_k, const float top_p, const float min_p
 ) {
     sampler_tester tester(n_vocab);
@@ -363,6 +406,8 @@ int main(void) {
     test_top_n_sigma({0.1f, 0.2f, 0.3f, 0.4f}, {0.571429f, 0.428571f, 0.0f, 0.0f}, 1.00f);
     test_top_n_sigma({0.1f, 0.2f, 0.3f, 0.4f}, {0.1f, 0.2f, 0.3f, 0.4f}, 0.00f); // top_n_sigma == 0 now represents a no-op rather than greedy decoding as of PR#13345
     test_top_n_sigma({0.1f, 0.2f, 0.3f, 0.4f}, {0.4f, 0.3f, 0.2f, 0.1f}, 3.00f);
+
+    test_mirostat_clone_state();
 
     test_sampler_queue(10000, "k", 10000, 1.0f, 1.0f);
     test_sampler_queue(10000, "k",     1, 1.0f, 1.0f);

@@ -73,20 +73,20 @@ bool llama_batch_allocr::init(
         }
     }
 
-    if (batch.seq_id) {
-        for (int32_t i = 0; i < batch.n_tokens; ++i) {
-            for (int32_t s = 0; s < batch.n_seq_id[i]; ++s) {
-                if (batch.seq_id && (batch.seq_id[i][s] < 0 || batch.seq_id[i][s] >= (llama_seq_id) n_seq_max)) {
-                    LLAMA_LOG_ERROR("%s: invalid seq_id[%d][%d] = %d >= %d\n", __func__, i, s, batch.seq_id[i][s], (llama_seq_id) n_seq_max);
-                    return false;
-                }
-            }
-        }
-    }
-
     //
     // auto-generate missing fields
     //
+
+    const bool seq_id_was_missing = batch.seq_id == nullptr;
+    if (seq_id_was_missing && batch.n_seq_id) {
+        for (int32_t i = 0; i < batch.n_tokens; ++i) {
+            if (batch.n_seq_id[i] != 1) {
+                LLAMA_LOG_ERROR("%s: n_seq_id[%d] = %d requires seq_id[%d]\n",
+                        __func__, i, batch.n_seq_id[i], i);
+                return false;
+            }
+        }
+    }
 
     if (!batch.n_seq_id) {
         n_seq_id.resize(batch.n_tokens);
@@ -103,6 +103,23 @@ bool llama_batch_allocr::init(
             seq_id[i] = seq_id_0.data();
         }
         batch.seq_id = seq_id.data();
+    }
+
+    for (int32_t i = 0; i < batch.n_tokens; ++i) {
+        if (batch.n_seq_id[i] <= 0) {
+            LLAMA_LOG_ERROR("%s: invalid n_seq_id[%d] = %d\n", __func__, i, batch.n_seq_id[i]);
+            return false;
+        }
+        if (batch.seq_id[i] == nullptr) {
+            LLAMA_LOG_ERROR("%s: seq_id[%d] is null for n_seq_id = %d\n", __func__, i, batch.n_seq_id[i]);
+            return false;
+        }
+        for (int32_t s = 0; s < batch.n_seq_id[i]; ++s) {
+            if (batch.seq_id[i][s] < 0 || batch.seq_id[i][s] >= (llama_seq_id) n_seq_max) {
+                LLAMA_LOG_ERROR("%s: invalid seq_id[%d][%d] = %d >= %d\n", __func__, i, s, batch.seq_id[i][s], (llama_seq_id) n_seq_max);
+                return false;
+            }
+        }
     }
 
     if (!batch.pos) {
