@@ -839,8 +839,14 @@ static bool htp_matmul_is_hmx_eligible(
     }
 
     const int m = is_matmul_id ? ne12 : ne11;
+    // Quantized HVX matmul kernels only implement F32->Q8 activation packing, so
+    // dense tiled quantized matmuls with F16 activations must be eligible for HMX
+    // down to m == 1 (or declined when HMX is unavailable).
+    const bool force_hmx_quant_f16 = !is_matmul_id && is_tiled &&
+                                     src1->type == GGML_TYPE_F16 &&
+                                     ggml_is_quantized((ggml_type) wtype);
     const int min_rows = is_matmul_id ? HTP_MM_HMX_MIN_NROWS : dense_hmx_min_rows;
-    if (m <= min_rows) {
+    if (!force_hmx_quant_f16 && m <= min_rows) {
         return false;
     }
 
@@ -1024,6 +1030,11 @@ static void htp_kparams_solve_hvx_mm(
     const int src1_nrows = ne11 * ne12 * ne13;
 
     if (is_tiled) {
+        if (src1->type == GGML_TYPE_F16 && wtype != GGML_TYPE_F16) {
+            // Quantized tiled HVX kernels only support F32 activations (F32->Q8 packing).
+            kparams->kernel_type = HTP_MM_KERNEL_UNSUPPORTED;
+            return;
+        }
         kparams->tile_size         = htp_tensor_get_tile_size(wtype);
         kparams->aligned_tile_size = htp_tensor_get_tile_padded_size(wtype);
 
@@ -1095,6 +1106,10 @@ static void htp_kparams_solve_hvx_mm(
         kparams->kernel_type = HTP_MM_KERNEL_UNSUPPORTED;
         return;
     } else if (wtype == GGML_TYPE_F16 || wtype == GGML_TYPE_F32 || wtype == GGML_TYPE_BF16) {
+        if (src1->type == GGML_TYPE_F16 && wtype != GGML_TYPE_F16) {
+            kparams->kernel_type = HTP_MM_KERNEL_UNSUPPORTED;
+            return;
+        }
         int32_t ktype = HTP_MM_KERNEL_HVX_F16_F16_VTCM;
         int32_t act_elem = 2;
         if (wtype == GGML_TYPE_F32) {
@@ -1473,7 +1488,9 @@ bool htp_kparams_solve_mmnx(
             opt_arch, n_hvx, dense_hvx_override, ne11,
             (ne01 + HTP_TENSOR_TILE_N_ROWS - 1) / HTP_TENSOR_TILE_N_ROWS);
     const bool hmx_enabled = (n_hmx > 0) && (opt_mm_select >= 2);
-    if (hmx_enabled && !dense_hvx_first &&
+    const bool force_hmx_quant_f16 = is_tiled && act->type == GGML_TYPE_F16 &&
+                                     ggml_is_quantized((ggml_type) wtype);
+    if (hmx_enabled && (!dense_hvx_first || force_hmx_quant_f16) &&
             htp_matmul_is_hmx_eligible(src0, act, nullptr, false, is_batched, dense_hmx_min_rows)) {
         if (htp_kparams_solve_hmx_mm(sess, src0, act, nullptr, wtype, ne00_padded, ne01_tiled, ne02, ne11, ne12, ne11_padded, false, is_batched, 0, vtcm_budget, kparams)) {
             kparams->n_weights = n_weights;
@@ -2060,6 +2077,10 @@ bool htp_kparams_solve_repeat_get_rows(
     const uint32_t nr   = ne10 * ne11 * ne12;
 
     const bool tiled = ggml_hexagon_tensor_is_tiled(src0);
+    if (!tiled && ggml_hexagon_tensor_has_tiled_base(src0)) {
+        // Raw view into a tiled base tensor cannot be read by the flat GET_ROWS kernel.
+        return false;
+    }
     const int  wtype = (tiled && (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_BF16)) ? GGML_TYPE_F16 : src0->type;
 
     if (tiled) {
@@ -5657,7 +5678,7 @@ bool htp_kparams_solve_get_rows_mean_pool(
     if (htp_session_mdev_count(sess) > 1) {
         return false;
     }
-    if (ggml_hexagon_tensor_is_tiled(src0) || (src0->view_src && ggml_hexagon_tensor_is_tiled(src0->view_src))) {
+    if (ggml_hexagon_tensor_is_tiled(src0) || ggml_hexagon_tensor_has_tiled_base(src0)) {
         return false;
     }
     if (dst->type != GGML_TYPE_F32 || (src1->type != GGML_TYPE_I32 && src1->type != GGML_TYPE_I64)) {
@@ -5779,6 +5800,9 @@ bool htp_kparams_solve_get_rows_transpose(
     }
 
     const bool tiled = ggml_hexagon_tensor_is_tiled(src0);
+    if (!tiled && ggml_hexagon_tensor_has_tiled_base(src0)) {
+        return false;
+    }
     const int  wtype = (tiled && (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_BF16)) ? GGML_TYPE_F16 : src0->type;
     if (tiled) {
         if (wtype != GGML_TYPE_F16  && wtype != GGML_TYPE_Q1_0 && wtype != GGML_TYPE_Q2_0 &&

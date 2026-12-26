@@ -3796,6 +3796,9 @@ static int hvx_mm_matmul(struct htp_ops_context * octx) {
         case HTP_MM_KERNEL_HVX_QUANT_BLOCK:
         case HTP_MM_KERNEL_HVX_QUANT_ROW:
         default: {
+            if (src0->type != HTP_TYPE_F16 && act->type != HTP_TYPE_F32) {
+                return HTP_STATUS_NO_SUPPORT;
+            }
             if (hvx_mm_init_tiled_vec_dot(mmctx, src0->type) != 0) {
                 return HTP_STATUS_NO_SUPPORT;
             }

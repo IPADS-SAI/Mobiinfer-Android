@@ -491,6 +491,13 @@ if (GGML_HEXAGON)
     if (LLAMA_TESTS_INSTALL)
         install(TARGETS test-hexagon-session-recovery RUNTIME)
     endif()
+
+    add_executable(test-hexagon-q5-paths test-hexagon-q5-paths.cpp)
+    target_link_libraries(test-hexagon-q5-paths PRIVATE ggml)
+    target_compile_features(test-hexagon-q5-paths PRIVATE cxx_std_17)
+    if (LLAMA_TESTS_INSTALL)
+        install(TARGETS test-hexagon-q5-paths RUNTIME)
+    endif()
 endif()
 # R4a 预读读合并：空 batch / 连续/间隔 run / run > max / 跨层拒绝 /
 # 部分读整段回退 / MERGE_PREFETCH=0|1|2 语义（纯函数，不需要模型/后端）。
@@ -1103,6 +1110,29 @@ endif()
 llama_test(test-gdn-ring-fp16snap)
 set_tests_properties(test-gdn-ring-fp16snap PROPERTIES TIMEOUT 60)
 
+# Pure-host HTP tiled partial-read, F16-activation matmul dispatch, and
+# row-offset tiled-view GET_ROWS contract tests (PR #603).
+add_executable(test-htp-repack-partial
+    test-htp-repack-partial.cpp
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon/htp-repack.cpp
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon/htp-kparams.cpp
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon/htp-opnode.cpp)
+target_compile_features(test-htp-repack-partial PRIVATE cxx_std_17)
+if (NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)")
+    target_compile_definitions(test-htp-repack-partial PRIVATE __fp16=uint16_t)
+endif()
+target_include_directories(test-htp-repack-partial PRIVATE
+    ${PROJECT_SOURCE_DIR}/ggml/include
+    ${PROJECT_SOURCE_DIR}/ggml/src
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon/htp)
+target_link_libraries(test-htp-repack-partial PRIVATE ggml Threads::Threads)
+if (UNIX AND NOT APPLE)
+    target_link_libraries(test-htp-repack-partial PRIVATE m)
+endif()
+llama_test(test-htp-repack-partial)
+set_tests_properties(test-htp-repack-partial PROPERTIES TIMEOUT 60)
+
 # -----------------------------------------------------------------------------
 # Single source of truth for MobiInfer offline host CI CTest labels:
 #   - mobi-l0   : run by `scripts/run-regression-suite.sh --tier L0` and Core CI `host`
@@ -1129,6 +1159,7 @@ set(MOBI_L0_CTESTS
     test-hexagon-wait
     test-htp-dcache
     test-htp-mmap-mask
+    test-htp-repack-partial
     test-htp-slab-table
     test-jni-c-abi-guard
     test-jni-utf8
