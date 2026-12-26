@@ -1,0 +1,2301 @@
+diff --git a/ggml/src/ggml-backend-impl.h b/ggml/src/ggml-backend-impl.h
+index cfa1634..90d7f57 100644
+--- a/ggml/src/ggml-backend-impl.h
++++ b/ggml/src/ggml-backend-impl.h
+@@ -117,6 +117,10 @@ extern "C" {
+         // can be called multiple times for the same tensor: the longest lifetime applies
+         void (*add_alloc_dep)(void * user_data, struct ggml_tensor * tensor, struct ggml_tensor * until);
+         void * user_data;
++        // When true, intermediate tensors may be observed or split across
++        // subgraphs (e.g. by an evaluation callback such as imatrix), so the
++        // backend must not shrink or elide intermediate allocations.
++        bool preserve_intermediates;
+     };
+ 
+     struct ggml_backend_i {
+diff --git a/ggml/src/ggml-hexagon/ggml-hexagon.cpp b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+index b5429bd..e60de6c 100644
+--- a/ggml/src/ggml-hexagon/ggml-hexagon.cpp
++++ b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+@@ -237,6 +237,7 @@ enum ggml_hexagon_fusion_flags {
+     GGML_HEXAGON_FUSE_ADD_BIAS_RESIDUAL = (1 << 11), // 2048
+     GGML_HEXAGON_FUSE_BIAS_GROUP_NORM   = (1 << 12), // 4096
+     GGML_HEXAGON_FUSE_ABR_UPSCALE       = (1 << 14), // 16384 (bit13 reserved for C1 residual-bias fold)
++    GGML_HEXAGON_FUSE_NX_SWIGLU         = (1 << 15), // 32768
+ };
+ 
+ static inline bool ggml_hexagon_is_fusion_enabled(int flag) {
+@@ -245,6 +246,30 @@ static inline bool ggml_hexagon_is_fusion_enabled(int flag) {
+     return (opt_opfusion & flag) != 0;
+ }
+ 
++static inline bool ggml_hexagon_nx_swiglu_fusion_enabled() {
++    const char * env = getenv("SD_HEXAGON_NX_SWIGLU");
++    if (env != nullptr && strcmp(env, "0") == 0) {
++        return false;
++    }
++    return ggml_hexagon_is_fusion_enabled(GGML_HEXAGON_FUSE_NX_SWIGLU);
++}
++
++static inline bool ggml_hexagon_nx_swiglu_dead_alloc_enabled() {
++    const char * env = getenv("SD_HEXAGON_NX_SWIGLU_DEAD_ALLOC");
++    if (env != nullptr && strcmp(env, "0") == 0) {
++        return false;
++    }
++    return ggml_hexagon_nx_swiglu_fusion_enabled();
++}
++
++static inline bool ggml_hexagon_krea_norm_mod_fusion_enabled() {
++    const char * env = getenv("SD_HEXAGON_KREA_NORM_MOD_FUSE");
++    if (env != nullptr && strcmp(env, "0") == 0) {
++        return false;
++    }
++    return opt_opfusion > 0;
++}
++
+ // ABR + nearest-2x2 UPSCALE fusion (C8). Gated by its own opfusion bit plus the
+ // ABR bit it extends; default-on with the default all-bits mask. The env switch
+ // MOSS_C8_ABR_UPSCALE=0 disables only this fusion without touching other ops.
+@@ -399,6 +424,10 @@ enum ggml_hexagon_tensor_flags {
+     // they remain correct even after the pre-allocation mark map is cleared
+     // between scheduler splits.
+     GGML_HEXAGON_TENSOR_HALF_ALLOC = (1 << 6),
++    // Set at tensor allocation when a MUL_MAT_NX+SWIGLU intermediate (gate/up
++    // output) was shrunk to a 128 B placeholder because the fused HMX epilogue
++    // consumes gate/up inside VTCM and never writes them to DDR.
++    GGML_HEXAGON_TENSOR_NX_SWIGLU_DEAD_ALLOC = (1 << 7),
+ };
+ 
+ 
+@@ -475,7 +504,9 @@ static void ggml_hexagon_precompute_unary_params(
+ 
+ static bool ggml_hexagon_fuse_rms_norm_mul_modulate(const ggml_hexagon_session * sess,
+                                                     const ggml_cgraph * graph, int i,
+-                                                    htp_opnode & node);
++                                                    htp_opnode & node,
++                                                    int * out_last = nullptr,
++                                                    std::vector<ggml_tensor *> * out_side_nodes = nullptr);
+ 
+ static bool ggml_hexagon_precompute_binary_params(
+     const struct ggml_hexagon_session * sess,
+@@ -749,6 +780,19 @@ struct ggml_hexagon_session {
+     mutable std::mutex                                                       hcw_half_mutex;
+     mutable std::unordered_map<const ggml_tensor *, hcw_half_alloc_mark>     hcw_half_allocs;
+ 
++    // Fused MUL_MAT_NX+SWIGLU intermediates (gate/up MUL_MAT outputs) that are
++    // never materialized to DDR. Shrunk to a 128 B placeholder at gallocr time
++    // and fail-closed verified before enqueue in graph_compute.
++    struct nx_swiglu_dead_alloc_mark {
++        int64_t             ne[GGML_MAX_DIMS] = { 0, 0, 0, 0 };
++        size_t              nb[GGML_MAX_DIMS] = { 0, 0, 0, 0 };
++        size_t              nbytes            = 0;
++        const ggml_tensor * src0              = nullptr;
++        const ggml_tensor * src1              = nullptr;
++    };
++    mutable std::mutex                                                             nx_swiglu_dead_mutex;
++    mutable std::unordered_map<const ggml_tensor *, nx_swiglu_dead_alloc_mark>     nx_swiglu_dead_allocs;
++
+     // A background weight-prefetch worker may initialize next-segment tensors
+     // concurrently with the main thread inspecting the running graph, so the
+     // layout-decision sets below share this mutex.
+@@ -831,6 +875,9 @@ struct ggml_hexagon_hcw_config {
+     uint32_t n_hmx;
+     int32_t  mm_select;
+     uint32_t conv_act_dma;
++    uint32_t nx_swiglu_enabled;
++    uint32_t nx_swiglu_dead_alloc_enabled;
++    uint32_t krea_norm_mod_enabled;
+ };
+ 
+ static uint32_t ggml_hexagon_parse_hcw_mask(const char * value) {
+@@ -876,6 +923,9 @@ static ggml_hexagon_hcw_config ggml_hexagon_resolve_hcw_config(const struct ggml
+     cfg.n_hmx = sess ? sess->n_hmx : 0u;
+     cfg.mm_select = opt_mm_select;
+     cfg.conv_act_dma = ggml_hexagon_parse_conv_act_dma_mask();
++    cfg.nx_swiglu_enabled = ggml_hexagon_nx_swiglu_fusion_enabled() ? 1u : 0u;
++    cfg.nx_swiglu_dead_alloc_enabled = ggml_hexagon_nx_swiglu_dead_alloc_enabled() ? 1u : 0u;
++    cfg.krea_norm_mod_enabled = ggml_hexagon_krea_norm_mod_fusion_enabled() ? 1u : 0u;
+     return cfg;
+ }
+ 
+@@ -947,6 +997,54 @@ static size_t ggml_hexagon_half_alloc_nbytes(const struct ggml_hexagon_session *
+                : ggml_nbytes(t);
+ }
+ 
++static bool ggml_hexagon_nx_swiglu_dead_alloc_lookup(const struct ggml_hexagon_session * sess,
++                                                     const ggml_tensor * t) {
++    if (!sess || !t || t->op != GGML_OP_MUL_MAT || t->type != GGML_TYPE_F32 ||
++        t->view_src != nullptr || !ggml_is_contiguous(t)) {
++        return false;
++    }
++    std::lock_guard<std::mutex> lock(sess->nx_swiglu_dead_mutex);
++    const auto it = sess->nx_swiglu_dead_allocs.find(t);
++    if (it == sess->nx_swiglu_dead_allocs.end()) {
++        return false;
++    }
++    const auto & mark = it->second;
++    if (mark.nbytes != ggml_nbytes(t) || mark.src0 != t->src[0] || mark.src1 != t->src[1]) {
++        return false;
++    }
++    for (int i = 0; i < GGML_MAX_DIMS; ++i) {
++        if (mark.ne[i] != t->ne[i] || mark.nb[i] != t->nb[i]) {
++            return false;
++        }
++    }
++    return true;
++}
++
++static bool ggml_hexagon_tensor_is_nx_swiglu_dead_alloc(const ggml_tensor * t) {
++    if (!t || !t->extra) {
++        return false;
++    }
++    const auto * extra = static_cast<const ggml_hexagon_tensor_extra *>(t->extra);
++    return (extra->flags & GGML_HEXAGON_TENSOR_NX_SWIGLU_DEAD_ALLOC) != 0;
++}
++
++static void ggml_hexagon_erase_nx_swiglu_dead_alloc_for_graph(const struct ggml_hexagon_session * sess,
++                                                              const ggml_cgraph * graph) {
++    if (!sess || !graph) return;
++    std::lock_guard<std::mutex> lock(sess->nx_swiglu_dead_mutex);
++    if (sess->nx_swiglu_dead_allocs.empty()) return;
++    for (int i = 0; i < graph->n_nodes; ++i) {
++        if (graph->nodes[i]) {
++            sess->nx_swiglu_dead_allocs.erase(graph->nodes[i]);
++        }
++    }
++}
++
++static inline bool ggml_hexagon_tensors_overlap_checked(const ggml_tensor * a, const ggml_tensor * b) {
++    if (!a || !b || !a->data || !b->data) return false;
++    return ggml_hexagon_tensors_overlap(a, b);
++}
++
+ // ** backend buffers
+ 
+ struct ggml_backend_hexagon_device_context {
+@@ -1249,63 +1347,75 @@ static void rpcmem_pool_prepare(size_t expected_bytes) {
+         // of the budget with the remaining smaller blocks.
+         const size_t default_cap = opt_mbuf_dyn;
+         const size_t retain_size = rpcmem_pool_representative_size_locked(pool, default_cap);
+-        const size_t n_blocks    = pool.blocks.size();
+-        std::vector<uint8_t> selected(n_blocks, 0);
+-        size_t kept_bytes = 0;
+-        auto try_keep     = [&](size_t i) {
+-            const auto & block = pool.blocks[i];
+-            if (!block || selected[i]) {
+-                return;
+-            }
+-            if (kept_bytes <= budget && block->size <= budget - kept_bytes) {
+-                selected[i] = 1;
+-                kept_bytes += block->size;
++        const size_t retain_cap  = rpcmem_pool_data_cap_from_representative(retain_size, default_cap);
++        // Do not let a sub-quarter-cap representative block shrink gallocr's
++        // chunk cap below what a larger downstream graph needs (e.g. a shrunk
++        // 643 MB DiT workspace capping 1024^2 Wan VAE at 640 MB fragments it
++        // from 1153 MB to 1507 MB). Release those blocks upfront instead.
++        if (retain_size > 0 && retain_size < default_cap / 4 && expected_bytes > retain_cap) {
++            dropped.swap(pool.blocks);
++            pool.bytes     = 0;
++            pool.chunk_cap = default_cap;
++            pool.prepared  = true;
++        } else {
++            const size_t n_blocks    = pool.blocks.size();
++            std::vector<uint8_t> selected(n_blocks, 0);
++            size_t kept_bytes = 0;
++            auto try_keep     = [&](size_t i) {
++                const auto & block = pool.blocks[i];
++                if (!block || selected[i]) {
++                    return;
++                }
++                if (kept_bytes <= budget && block->size <= budget - kept_bytes) {
++                    selected[i] = 1;
++                    kept_bytes += block->size;
++                }
++            };
++            if (retain_size > RPCMEM_POOL_GUARD_BYTES) {
++                for (size_t i = 0; i < n_blocks; ++i) {
++                    if (pool.blocks[i] && pool.blocks[i]->size == retain_size) {
++                        try_keep(i);
++                    }
++                }
+             }
+-        };
+-        if (retain_size > RPCMEM_POOL_GUARD_BYTES) {
++            std::vector<size_t> rest;
++            rest.reserve(n_blocks);
+             for (size_t i = 0; i < n_blocks; ++i) {
+-                if (pool.blocks[i] && pool.blocks[i]->size == retain_size) {
+-                    try_keep(i);
++                if (pool.blocks[i] && !selected[i]) {
++                    rest.push_back(i);
+                 }
+             }
+-        }
+-        std::vector<size_t> rest;
+-        rest.reserve(n_blocks);
+-        for (size_t i = 0; i < n_blocks; ++i) {
+-            if (pool.blocks[i] && !selected[i]) {
+-                rest.push_back(i);
++            std::sort(rest.begin(), rest.end(), [&](size_t lhs, size_t rhs) {
++                return pool.blocks[lhs]->size < pool.blocks[rhs]->size;
++            });
++            for (size_t i : rest) {
++                try_keep(i);
+             }
+-        }
+-        std::sort(rest.begin(), rest.end(), [&](size_t lhs, size_t rhs) {
+-            return pool.blocks[lhs]->size < pool.blocks[rhs]->size;
+-        });
+-        for (size_t i : rest) {
+-            try_keep(i);
+-        }
+-        bool retain_kept = false;
+-        std::vector<std::shared_ptr<ggml_hexagon_rpcmem_block>> kept;
+-        kept.reserve(n_blocks);
+-        for (size_t i = 0; i < n_blocks; ++i) {
+-            if (pool.blocks[i] && selected[i]) {
+-                if (pool.blocks[i]->size == retain_size) {
+-                    retain_kept = true;
++            bool retain_kept = false;
++            std::vector<std::shared_ptr<ggml_hexagon_rpcmem_block>> kept;
++            kept.reserve(n_blocks);
++            for (size_t i = 0; i < n_blocks; ++i) {
++                if (pool.blocks[i] && selected[i]) {
++                    if (pool.blocks[i]->size == retain_size) {
++                        retain_kept = true;
++                    }
++                    kept.push_back(std::move(pool.blocks[i]));
++                } else if (pool.blocks[i]) {
++                    dropped.push_back(std::move(pool.blocks[i]));
+                 }
+-                kept.push_back(std::move(pool.blocks[i]));
+-            } else if (pool.blocks[i]) {
+-                dropped.push_back(std::move(pool.blocks[i]));
+-            }
+-        }
+-        pool.blocks = std::move(kept);
+-        pool.bytes  = kept_bytes;
+-        if (retain_kept) {
+-            pool.chunk_cap = rpcmem_pool_data_cap_from_representative(retain_size, default_cap);
+-        } else if (!pool.blocks.empty()) {
+-            const size_t representative = rpcmem_pool_representative_size_locked(pool, default_cap);
+-            pool.chunk_cap = rpcmem_pool_data_cap_from_representative(representative, default_cap);
+-        } else {
+-            pool.chunk_cap = default_cap;
++            }
++            pool.blocks = std::move(kept);
++            pool.bytes  = kept_bytes;
++            if (retain_kept) {
++                pool.chunk_cap = retain_cap;
++            } else if (!pool.blocks.empty()) {
++                const size_t representative = rpcmem_pool_representative_size_locked(pool, default_cap);
++                pool.chunk_cap = rpcmem_pool_data_cap_from_representative(representative, default_cap);
++            } else {
++                pool.chunk_cap = default_cap;
++            }
++            pool.prepared = true;
+         }
+-        pool.prepared = true;
+     }
+     // dropped blocks are released after the pool lock is dropped
+     if (clear_low_mem) {
+@@ -1627,6 +1737,9 @@ static enum ggml_status ggml_backend_hexagon_buffer_init_tensor(ggml_backend_buf
+     if (ggml_hexagon_half_alloc_lookup(sess, tensor)) {
+         extra->flags |= GGML_HEXAGON_TENSOR_HALF_ALLOC;
+     }
++    if (ggml_hexagon_nx_swiglu_dead_alloc_lookup(sess, tensor)) {
++        extra->flags |= GGML_HEXAGON_TENSOR_NX_SWIGLU_DEAD_ALLOC;
++    }
+     if (tensor->type == GGML_TYPE_F16 && tensor->view_src != nullptr) {
+         // Views are never tile candidates themselves; drop stale sticky state
+         // for this pointer and keep the base row-major if it is (or may
+@@ -4428,8 +4541,13 @@ static size_t ggml_backend_hexagon_buffer_type_get_alloc_size(ggml_backend_buffe
+     }
+     if (buft && buft->context && !ggml_backend_buft_is_host(buft)) {
+         auto * dev_ctx = static_cast<ggml_backend_hexagon_buffer_type_context *>(buft->context)->dev_ctx;
+-        if (dev_ctx && dev_ctx->sess && ggml_hexagon_half_alloc_lookup(dev_ctx->sess.get(), t)) {
+-            return ggml_nbytes(t) / 2;
++        if (dev_ctx && dev_ctx->sess) {
++            if (ggml_hexagon_half_alloc_lookup(dev_ctx->sess.get(), t)) {
++                return ggml_nbytes(t) / 2;
++            }
++            if (ggml_hexagon_nx_swiglu_dead_alloc_lookup(dev_ctx->sess.get(), t)) {
++                return 128u;
++            }
+         }
+     }
+     return ggml_nbytes(t);
+@@ -5841,6 +5959,10 @@ struct ggml_hexagon_opbatch {
+ 
+         // Case 1: last_node is already MUL_MAT_NX
+         if (last_node.opcode == HTP_OP_MUL_MAT_NX) {
++            const struct htp_mm_kernel_params * last_kp = (const struct htp_mm_kernel_params *) last_node.kernel_params;
++            if (last_kp->epi_mode != HTP_MM_EPI_NONE) {
++                return false;
++            }
+             const uint32_t curr_n = (uint32_t) last_node.outputs.size();
+             if (curr_n >= HTP_OP_MAX_OUTPUTS || curr_n + 1 >= HTP_OP_MAX_INPUTS) {
+                 return false;
+@@ -11926,6 +12048,353 @@ static bool ggml_hexagon_fuse_moss_modulate(const ggml_hexagon_session * sess, c
+     return true;
+ }
+ 
++// Fused 2-way MUL_MAT_NX + SwiGLU chain:
++//   gate_mm = MUL_MAT(gate_w, act)
++//   up_mm   = MUL_MAT(up_w,   act)
++//   glu     = GLU(SWIGLU, gate_mm, up_mm)
++// Executes gate_w@act and up_w@act in lockstep inside HMX and applies HVX
++// SwiGLU directly from VTCM tiles into glu, eliminating both intermediate
++// [N_ff, M] F32 tensors from DDR traffic and compute workspace peak memory.
++struct htp_nx_swiglu_chain {
++    ggml_tensor * gate_mm = nullptr;
++    ggml_tensor * up_mm   = nullptr;
++    ggml_tensor * glu     = nullptr;
++    const ggml_tensor * gate_w = nullptr;
++    const ggml_tensor * up_w   = nullptr;
++    const ggml_tensor * act    = nullptr;
++    int j_up  = -1;
++    int j_glu = -1;
++};
++
++static int ggml_hexagon_next_compute_node(const ggml_cgraph * graph, int idx) {
++    for (int j = idx + 1; j < graph->n_nodes; j++) {
++        if (!ggml_op_is_empty(graph->nodes[j]->op)) {
++            return j;
++        }
++    }
++    return -1;
++}
++
++static bool ggml_hexagon_match_nx_swiglu(const ggml_hexagon_session * sess,
++                                         const ggml_cgraph * graph, int i,
++                                         htp_nx_swiglu_chain & out,
++                                         bool for_dead_alloc = false) {
++    if (!sess || !graph || i < 0 || i >= graph->n_nodes) return false;
++    ggml_tensor * mm0 = graph->nodes[i];
++    if (!mm0 || mm0->op != GGML_OP_MUL_MAT) return false;
++
++    const int j_mm1 = ggml_hexagon_next_compute_node(graph, i);
++    const int j_glu = j_mm1 >= 0 ? ggml_hexagon_next_compute_node(graph, j_mm1) : -1;
++    if (j_glu < 0) return false;
++
++    ggml_tensor * mm1 = graph->nodes[j_mm1];
++    ggml_tensor * glu = graph->nodes[j_glu];
++    if (!mm1 || !glu || mm1->op != GGML_OP_MUL_MAT || glu->op != GGML_OP_GLU) return false;
++    if (ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU) return false;
++    if (ggml_get_op_params_i32(glu, 1) != 0) return false; // require unswapped split SwiGLU
++    if (!glu->src[0] || !glu->src[1]) return false;
++
++    ggml_tensor * gate_mm = nullptr;
++    ggml_tensor * up_mm   = nullptr;
++    if (glu->src[0] == mm0 && glu->src[1] == mm1) {
++        gate_mm = mm0;
++        up_mm   = mm1;
++    } else if (glu->src[0] == mm1 && glu->src[1] == mm0) {
++        gate_mm = mm1;
++        up_mm   = mm0;
++    } else {
++        return false;
++    }
++
++    for (const ggml_tensor * t : { gate_mm, up_mm, glu }) {
++        if ((t->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) return false;
++        if (t->view_src != nullptr) return false;
++    }
++    if ((gate_mm->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
++        (up_mm->flags   & GGML_TENSOR_FLAG_OUTPUT) != 0) {
++        return false;
++    }
++    if (ggml_node_get_use_count(graph, i) != 1 || ggml_node_get_use_count(graph, j_mm1) != 1) {
++        return false;
++    }
++
++    const ggml_tensor * gate_w = gate_mm->src[0];
++    const ggml_tensor * up_w   = up_mm->src[0];
++    const ggml_tensor * act    = gate_mm->src[1];
++    if (!gate_w || !up_w || !act || up_mm->src[1] != act) return false;
++
++    if (gate_w->type != up_w->type || !ggml_hexagon_is_hmx_weight_type(gate_w->type)) return false;
++    if (gate_w->type == GGML_TYPE_F16) {
++        if (ggml_hexagon_f16_weight_tiled(sess, gate_w) || ggml_hexagon_f16_weight_tiled(sess, up_w)) {
++            return false;
++        }
++        // Conservative pre-alloc guard: F16 tile candidates may become tiled
++        // once weights are loaded onto the device weights buffer.
++        if (for_dead_alloc && (ggml_hexagon_f16_tile_candidate(gate_w) || ggml_hexagon_f16_tile_candidate(up_w))) {
++            return false;
++        }
++    }
++    if (gate_w->ne[0] != up_w->ne[0] || gate_w->ne[1] != up_w->ne[1] ||
++        gate_w->ne[2] != 1 || gate_w->ne[3] != 1 ||
++        up_w->ne[2]   != 1 || up_w->ne[3]   != 1) {
++        return false;
++    }
++    if ((gate_w->ne[0] % 32) != 0 || (gate_w->ne[1] % 32) != 0) return false;
++    if (act->ne[0] != gate_w->ne[0]) return false;
++    if (act->type != GGML_TYPE_F32 && act->type != GGML_TYPE_F16) return false;
++    for (const ggml_tensor * v = act; v != nullptr; v = v->view_src) {
++        if ((v->view_offs % 128u) != 0u) return false;
++    }
++    if (gate_mm->type != GGML_TYPE_F32 || up_mm->type != GGML_TYPE_F32 || glu->type != GGML_TYPE_F32) return false;
++    if (!ggml_is_contiguous(gate_mm) || !ggml_is_contiguous(up_mm) || !ggml_is_contiguous(glu)) return false;
++    if (!ggml_are_same_shape(gate_mm, up_mm) || !ggml_are_same_shape(gate_mm, glu)) return false;
++    if (htp_session_tensor_is_extended(sess, act)) return false;
++
++    out.gate_mm = gate_mm;
++    out.up_mm   = up_mm;
++    out.glu     = glu;
++    out.gate_w  = gate_w;
++    out.up_w    = up_w;
++    out.act     = act;
++    out.j_up    = j_mm1;
++    out.j_glu   = j_glu;
++    return true;
++}
++
++static bool ggml_hexagon_precompute_nx_swiglu_params(const ggml_hexagon_session * sess,
++                                                     const htp_nx_swiglu_chain & chain,
++                                                     struct htp_mm_kernel_params * kparams) {
++    memset(kparams, 0, sizeof(*kparams));
++    if (!sess || sess->n_hmx == 0 || opt_mm_select < 2 || sess->mdev.count > 1) {
++        return false;
++    }
++
++    const ggml_tensor * gate_w = chain.gate_w;
++    const ggml_tensor * act    = chain.act;
++    const int wtype = gate_w->type;
++    const bool is_batched = (act->ne[2] * act->ne[3] > 1);
++    const bool collapse = is_batched &&
++        ggml_hexagon_matmul_can_collapse(gate_w, act, chain.gate_mm) &&
++        ggml_hexagon_matmul_can_collapse(chain.up_w, act, chain.up_mm);
++    if (is_batched && !collapse) {
++        return false;
++    }
++
++    const ggml_tensor act_collapsed = collapse ? ggml_hexagon_tensor_collapse_rows(act) : *act;
++    const ggml_tensor * act_eff = collapse ? &act_collapsed : act;
++
++    const int ne00 = (int) gate_w->ne[0];
++    const int ne01 = (int) gate_w->ne[1];
++    const int ne11 = (int) act_eff->ne[1];
++    const int ne12 = (int) act_eff->ne[2];
++    const int ne11_padded = hex_round_up(ne11, 32);
++
++    if (!ggml_hexagon_matmul_is_hmx_eligible(gate_w, act_eff, nullptr, ne01, false, false)) {
++        return false;
++    }
++    if (!ggml_hexagon_precompute_hmx_mm_params(
++            sess, gate_w, act_eff, nullptr, wtype, ne00, ne01, 1,
++            ne11, ne12, ne11_padded, false, false, false, 0, sess->vtcm_size, kparams)) {
++        return false;
++    }
++    if (kparams->n_hmx == 0 || !kparams->pipeline || kparams->kernel_type != HTP_MM_KERNEL_HMX_2D ||
++        kparams->m_chunk <= 0 || kparams->n_chunk < 32 || (kparams->n_chunk % 32) != 0) {
++        return false;
++    }
++
++    // Preserve the number of M-blocks (mb = ceil(ne11 / orig_mc)) from the HMX
++    // 2D solver. Allowing mc to trim down to min_mc = round_up(ceil(ne11/mb), 32)
++    // frees VTCM with zero extra M-blocks, enabling wider 4-slot ({0,1}<->{2,3})
++    // N-chunks (e.g. Krea 2 512^2: mc=576/nc=96 -> mc=544/nc=160, -40% chunks).
++    const size_t orig_mc = (size_t) kparams->m_chunk;
++    const size_t orig_nc = (size_t) kparams->n_chunk;
++    const size_t mb      = ((size_t) ne11 + orig_mc - 1u) / orig_mc;
++    const size_t min_mc  = std::max<size_t>(32u, (size_t) hex_round_up((int) (((size_t) ne11 + mb - 1u) / mb), 32));
++    const size_t min_nc  = std::max<size_t>(32u, (orig_nc / 2u) & ~(size_t) 31u);
++    const size_t max_nc  = std::min<size_t>((size_t) ne01, orig_nc + 64u);
++
++    size_t  best_mc    = 0;
++    size_t  best_nc    = 0;
++    size_t  best_vtcm  = 0;
++    uint8_t best_slots = 0;
++
++    const size_t mc_cands[2] = { orig_mc, min_mc };
++    const int n_mc_cands     = (min_mc < orig_mc) ? 2 : 1;
++
++    for (int mi = 0; mi < n_mc_cands; ++mi) {
++        const size_t mc_try = mc_cands[mi];
++        const size_t nc_hi  = (mi == 0) ? orig_nc : max_nc;
++        for (size_t nc = nc_hi; nc >= min_nc; nc -= 32u) {
++            struct htp_mm_hmx_nx_swiglu_layout S;
++            htp_mm_hmx_nx_swiglu_layout_build(
++                &S, wtype, (uint32_t) ne00, mc_try, nc, (size_t) ne01,
++                (uint32_t) kparams->n_act_threads, (uint32_t) kparams->aligned_tile_size, sess->vtcm_size);
++            if (S.n_out_slots == 0u) {
++                if (nc == min_nc) break;
++                continue;
++            }
++            const bool multi_chunk = ((size_t) ne01 > nc);
++            const size_t used_vtcm = (multi_chunk && S.n_out_slots == 4u) ? S.pipe4_total_bytes
++                                   : (multi_chunk && S.n_out_slots == 3u) ? S.pipe3_total_bytes
++                                   : S.base.total_bytes;
++            const bool better = (S.n_out_slots > best_slots) ||
++                                (S.n_out_slots == best_slots && nc > best_nc);
++            if (better) {
++                best_slots = S.n_out_slots;
++                best_mc    = mc_try;
++                best_nc    = nc;
++                best_vtcm  = used_vtcm;
++            }
++            if (!multi_chunk || S.n_out_slots == 4u) {
++                break;
++            }
++            if (nc == min_nc) break;
++        }
++    }
++    if (best_slots == 0u || best_nc == 0u || best_mc == 0u) {
++        return false;
++    }
++
++    kparams->m_chunk   = (int32_t) best_mc;
++    kparams->n_chunk   = (int32_t) best_nc;
++    kparams->vtcm_size = (int32_t) best_vtcm;
++    kparams->n_weights = 2;
++    kparams->epi_mode  = HTP_MM_EPI_NX_SWIGLU;
++    kparams->collapse  = collapse ? 1 : 0;
++    kparams->div_ne12_ne1 = init_fastdiv_values(ne12 * ne11);
++    kparams->div_ne1      = init_fastdiv_values(ne11);
++    kparams->div_r2       = init_fastdiv_values(ne12);
++    kparams->div_r3       = init_fastdiv_values(1);
++    kparams->div_ne12     = init_fastdiv_values(ne12);
++    return true;
++}
++
++// Hoistable 1D side ops (KreaRMSNorm `scale + 1` via SCALE, modulation
++// `vec + lin` via REPEAT/ADD) that DFS post-order emits between RMS_NORM,
++// norm_mul, and modulate MUL/ADD. Hoisting them ahead of the fused kernel
++// unlocks HTP_OP_RMS_NORM_MUL, HTP_OP_RMS_NORM_MUL_MODULATE, and
++// HTP_OP_MOSS_GATE_RMS_MODULATE for Krea 2 without any new DSP opcode.
++static bool ggml_hexagon_is_hoistable_1d_side_op(const ggml_tensor * t) {
++    if (!t || (t->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) return false;
++    if (t->type != GGML_TYPE_F32 || t->view_src != nullptr || !ggml_is_contiguous(t)) return false;
++    if (ggml_nelements(t) <= 0 || ggml_nelements(t) > 65536) return false;
++    if (t->op == GGML_OP_SCALE || t->op == GGML_OP_REPEAT) {
++        return t->src[0] != nullptr && t->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous(t->src[0]);
++    }
++    if (t->op == GGML_OP_ADD) {
++        return t->src[0] != nullptr && t->src[1] != nullptr &&
++               t->src[0]->type == GGML_TYPE_F32 && t->src[1]->type == GGML_TYPE_F32 &&
++               ggml_is_contiguous(t->src[0]) && ggml_is_contiguous(t->src[1]);
++    }
++    return false;
++}
++
++static bool ggml_hexagon_tensor_depends_on_any(const ggml_tensor * t,
++                                               const std::vector<const ggml_tensor *> & forbidden) {
++    auto matches = [&](const ggml_tensor * x) {
++        if (!x) return false;
++        for (const ggml_tensor * f : forbidden) {
++            if (!f) continue;
++            if (x == f || x->view_src == f || (f->view_src && x == f->view_src)) {
++                return true;
++            }
++        }
++        return false;
++    };
++    if (matches(t) || matches(t->view_src)) return true;
++    for (int s = 0; s < GGML_MAX_SRC; ++s) {
++        if (matches(t->src[s])) return true;
++    }
++    return false;
++}
++
++static int ggml_hexagon_collect_side_ops_until(const ggml_cgraph * graph, int after_idx,
++                                               enum ggml_op target_op,
++                                               const std::vector<const ggml_tensor *> & forbidden,
++                                               std::vector<ggml_tensor *> & side_nodes,
++                                               size_t max_side) {
++    int j = ggml_hexagon_next_compute_node(graph, after_idx);
++    while (j >= 0 && graph->nodes[j]->op != target_op) {
++        ggml_tensor * t = graph->nodes[j];
++        if (side_nodes.size() >= max_side ||
++            !ggml_hexagon_is_hoistable_1d_side_op(t) ||
++            ggml_hexagon_tensor_depends_on_any(t, forbidden)) {
++            return -1;
++        }
++        side_nodes.push_back(t);
++        j = ggml_hexagon_next_compute_node(graph, j);
++    }
++    return j;
++}
++
++static bool ggml_hexagon_side_ops_mem_safe(const std::vector<ggml_tensor *> & side_nodes,
++                                           std::initializer_list<const ggml_tensor *> fused_inputs,
++                                           std::initializer_list<const ggml_tensor *> fused_outputs) {
++    auto is_derived_from = [](const ggml_tensor * t, const ggml_tensor * src) {
++        return t == src || (t && t->view_src == src);
++    };
++    for (size_t idx = 0; idx < side_nodes.size(); ++idx) {
++        const ggml_tensor * s = side_nodes[idx];
++        if (!s || !s->data) return false;
++        for (const ggml_tensor * inp : fused_inputs) {
++            if (!inp || is_derived_from(inp, s)) continue;
++            if (ggml_hexagon_tensors_overlap_checked(s, inp)) return false;
++        }
++        for (const ggml_tensor * out : fused_outputs) {
++            if (!out) continue;
++            if (ggml_hexagon_tensors_overlap_checked(s, out)) return false;
++        }
++        for (size_t k = 0; k < side_nodes.size(); ++k) {
++            if (k == idx) continue;
++            if (ggml_hexagon_tensors_overlap_checked(s, side_nodes[k])) return false;
++        }
++        for (size_t k = idx + 1; k < side_nodes.size(); ++k) {
++            const ggml_tensor * later = side_nodes[k];
++            for (int m = 0; m < GGML_MAX_SRC; ++m) {
++                const ggml_tensor * lsrc = later->src[m];
++                if (!lsrc || is_derived_from(lsrc, s)) continue;
++                if (ggml_hexagon_tensors_overlap_checked(s, lsrc)) return false;
++            }
++        }
++    }
++    return true;
++}
++
++static bool ggml_hexagon_build_side_op_nodes(const ggml_hexagon_session * sess,
++                                             const std::vector<ggml_tensor *> & side_nodes,
++                                             std::vector<htp_opnode> & out_nodes) {
++    out_nodes.clear();
++    out_nodes.reserve(side_nodes.size());
++    for (ggml_tensor * st : side_nodes) {
++        if (!st) return false;
++        if (st->op == GGML_OP_SCALE) {
++            htp_opnode sn(HTP_OP_SCALE, st);
++            sn.pre_fused = true;
++            struct htp_unary_kernel_params kp;
++            ggml_hexagon_precompute_unary_params(sess, HTP_OP_SCALE, st->src[0], nullptr, st, &kp);
++            if ((size_t) kp.vtcm_size > sess->vtcm_size) return false;
++            memcpy(sn.kernel_params, &kp, sizeof(kp));
++            out_nodes.push_back(std::move(sn));
++        } else if (st->op == GGML_OP_ADD) {
++            htp_opnode sn(HTP_OP_ADD, st);
++            sn.pre_fused = true;
++            if (!ggml_hexagon_precompute_binary_params(
++                    sess, HTP_OP_ADD, st->src[0], st->src[1], st,
++                    (struct htp_binary_kernel_params *) sn.kernel_params)) {
++                return false;
++            }
++            out_nodes.push_back(std::move(sn));
++        } else if (st->op == GGML_OP_REPEAT) {
++            htp_opnode sn(HTP_OP_REPEAT, st);
++            sn.pre_fused = true;
++            out_nodes.push_back(std::move(sn));
++        } else {
++            return false;
++        }
++    }
++    return true;
++}
++
+ // Shared matcher for  RMSNorm.forward()  x0 = rms_norm(x); n = x0 * w (in-place)
+ // followed by  modulate_block()  m = n*scale; a = n + m; out = a + shift.
+ // Identifies the four elementwise nodes and returns their operands; the caller
+@@ -11940,38 +12409,56 @@ struct htp_rms_modulate_chain {
+     const ggml_tensor * w     = nullptr;
+     const ggml_tensor * scale = nullptr;
+     const ggml_tensor * shift = nullptr;
++    std::vector<ggml_tensor *> side_nodes;
+     int j_last = -1;
+ };
+ 
+-static int ggml_hexagon_next_compute_node(const ggml_cgraph * graph, int idx) {
+-    for (int j = idx + 1; j < graph->n_nodes; j++) {
+-        if (!ggml_op_is_empty(graph->nodes[j]->op)) {
+-            return j;
+-        }
+-    }
+-    return -1;
+-}
+-
+-static bool ggml_hexagon_match_rms_norm_mul_modulate(const ggml_cgraph * graph, int i,
+-                                                     htp_rms_modulate_chain & out) {
++static bool ggml_hexagon_match_rms_norm_mul_modulate(
++        const ggml_cgraph * graph, int i,
++        htp_rms_modulate_chain & out,
++        bool allow_krea = false,
++        const std::vector<const ggml_tensor *> * extra_forbidden = nullptr) {
++    out = htp_rms_modulate_chain{};
+     ggml_tensor * rms = graph->nodes[i];
+     if (!rms || rms->op != GGML_OP_RMS_NORM) return false;
+ 
+-    const int j_nw  = ggml_hexagon_next_compute_node(graph, i);
+-    const int j_mul = j_nw  >= 0 ? ggml_hexagon_next_compute_node(graph, j_nw)  : -1;
+-    const int j_sum = j_mul >= 0 ? ggml_hexagon_next_compute_node(graph, j_mul) : -1;
+-    const int j_dst = j_sum >= 0 ? ggml_hexagon_next_compute_node(graph, j_sum) : -1;
+-    if (j_dst < 0) return false;
++    std::vector<const ggml_tensor *> forbidden;
++    if (extra_forbidden) {
++        forbidden.insert(forbidden.end(), extra_forbidden->begin(), extra_forbidden->end());
++    }
++    forbidden.push_back(rms);
+ 
++    int j_nw = -1;
++    if (allow_krea) {
++        j_nw = ggml_hexagon_collect_side_ops_until(graph, i, GGML_OP_MUL, forbidden, out.side_nodes, 2);
++    } else {
++        j_nw = ggml_hexagon_next_compute_node(graph, i);
++    }
++    if (j_nw < 0) return false;
+     ggml_tensor * norm_mul = graph->nodes[j_nw];
++    if (norm_mul->op != GGML_OP_MUL) return false;
++    forbidden.push_back(norm_mul);
++
++    int j_mul = -1;
++    if (allow_krea) {
++        j_mul = ggml_hexagon_collect_side_ops_until(graph, j_nw, GGML_OP_MUL, forbidden, out.side_nodes, 4);
++    } else {
++        j_mul = ggml_hexagon_next_compute_node(graph, j_nw);
++    }
++    if (j_mul < 0) return false;
+     ggml_tensor * mul_node = graph->nodes[j_mul];
++    if (mul_node->op != GGML_OP_MUL) return false;
++
++    const int j_sum = ggml_hexagon_next_compute_node(graph, j_mul);
++    const int j_dst = j_sum >= 0 ? ggml_hexagon_next_compute_node(graph, j_sum) : -1;
++    if (j_dst < 0) return false;
++
+     ggml_tensor * sum_node = graph->nodes[j_sum];
+     ggml_tensor * dst_node = graph->nodes[j_dst];
+-    if (norm_mul->op != GGML_OP_MUL || mul_node->op != GGML_OP_MUL ||
+-        sum_node->op != GGML_OP_ADD || dst_node->op != GGML_OP_ADD) {
++    if (sum_node->op != GGML_OP_ADD || dst_node->op != GGML_OP_ADD) {
+         return false;
+     }
+-    if (strcmp(dst_node->name, "moss_image.modulate") != 0) return false;
++    if (!allow_krea && strcmp(dst_node->name, "moss_image.modulate") != 0) return false;
+ 
+     for (const ggml_tensor * t : { rms, norm_mul, mul_node, sum_node, dst_node }) {
+         if ((t->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) return false;
+@@ -11980,7 +12467,9 @@ static bool ggml_hexagon_match_rms_norm_mul_modulate(const ggml_cgraph * graph,
+     }
+ 
+     auto aliases = [](const ggml_tensor * src, const ggml_tensor * want) {
+-        return src && want && src->data == want->data;
++        if (!src || !want) return false;
++        if (src == want || src->view_src == want) return true;
++        return src->data != nullptr && want->data != nullptr && src->data == want->data;
+     };
+     // rms_out feeds only the in-place weight MUL; that MUL's aliased result n is
+     // consumed by both the modulate MUL and the first ADD (2 uses); the modulate
+@@ -12012,7 +12501,7 @@ static bool ggml_hexagon_match_rms_norm_mul_modulate(const ggml_cgraph * graph,
+     const ggml_tensor * shift = aliases(dst_node->src[0], sum_node) ? dst_node->src[1] : dst_node->src[0];
+ 
+     // The modulate epilogue is a [dim] row broadcast, matched to the norm width.
+-    if (ggml_n_dims(scale) != 1 || !ggml_are_same_shape(scale, shift) || scale->ne[0] != x->ne[0]) {
++    if (!scale || !shift || ggml_n_dims(scale) != 1 || !ggml_are_same_shape(scale, shift) || scale->ne[0] != x->ne[0]) {
+         return false;
+     }
+     // The kernel stages scale/shift once per thread (row broadcast). The norm
+@@ -12028,11 +12517,13 @@ static bool ggml_hexagon_match_rms_norm_mul_modulate(const ggml_cgraph * graph,
+     if (dst_node->view_src) return false;
+ 
+     // The single output write must not clobber a still-unread input row.
+-    const auto input_addr  = reinterpret_cast<uintptr_t>(x->data);
+-    const auto output_addr = reinterpret_cast<uintptr_t>(dst_node->data);
+-    if (input_addr != output_addr &&
+-        std::max(input_addr, output_addr) - std::min(input_addr, output_addr) < ggml_nbytes(x)) {
+-        return false;
++    if (x->data != nullptr && dst_node->data != nullptr) {
++        const auto input_addr  = reinterpret_cast<uintptr_t>(x->data);
++        const auto output_addr = reinterpret_cast<uintptr_t>(dst_node->data);
++        if (input_addr != output_addr &&
++            std::max(input_addr, output_addr) - std::min(input_addr, output_addr) < ggml_nbytes(x)) {
++            return false;
++        }
+     }
+ 
+     out.rms      = rms;
+@@ -12049,9 +12540,12 @@ static bool ggml_hexagon_match_rms_norm_mul_modulate(const ggml_cgraph * graph,
+ 
+ static bool ggml_hexagon_fuse_rms_norm_mul_modulate(const ggml_hexagon_session * sess,
+                                                     const ggml_cgraph * graph, int i,
+-                                                    htp_opnode & node) {
++                                                    htp_opnode & node,
++                                                    int * out_last,
++                                                    std::vector<ggml_tensor *> * out_side_nodes) {
+     htp_rms_modulate_chain chain;
+-    if (!ggml_hexagon_match_rms_norm_mul_modulate(graph, i, chain)) {
++    const bool allow_krea = ggml_hexagon_krea_norm_mod_fusion_enabled();
++    if (!ggml_hexagon_match_rms_norm_mul_modulate(graph, i, chain, allow_krea)) {
+         return false;
+     }
+     ggml_tensor * norm_mul = chain.norm_mul;
+@@ -12063,6 +12557,11 @@ static bool ggml_hexagon_fuse_rms_norm_mul_modulate(const ggml_hexagon_session *
+     const ggml_tensor * scale = chain.scale;
+     const ggml_tensor * shift = chain.shift;
+ 
++    if (!chain.side_nodes.empty() &&
++        !ggml_hexagon_side_ops_mem_safe(chain.side_nodes, { x, w, scale, shift }, { dst_node })) {
++        return false;
++    }
++
+     struct htp_unary_kernel_params kparams;
+     ggml_hexagon_precompute_unary_params(sess, HTP_OP_RMS_NORM_MUL_MODULATE, x, w, dst_node, &kparams);
+     if ((size_t) kparams.vtcm_size > sess->vtcm_size) {
+@@ -12074,14 +12573,110 @@ static bool ggml_hexagon_fuse_rms_norm_mul_modulate(const ggml_hexagon_session *
+     if (kparams.col_tile != 0 || kparams.block == 0) return false;
+ 
+     memcpy(node.kernel_params, &kparams, sizeof(kparams));
+-    node.opcode = HTP_OP_RMS_NORM_MUL_MODULATE;
+-    node.name   = "RMS_NORM+MUL+MODULATE";
+-    node.inputs = { x, w, scale, shift };
+-    node.outputs = { dst_node };
++    node.opcode    = HTP_OP_RMS_NORM_MUL_MODULATE;
++    node.name      = "RMS_NORM+MUL+MODULATE";
++    node.pre_fused = true;
++    node.inputs    = { x, w, scale, shift };
++    node.outputs   = { dst_node };
+     node.fused.push_back(norm_mul);
+     node.fused.push_back(mul_node);
+     node.fused.push_back(sum_node);
+     node.fused.push_back(dst_node);
++    if (out_last) *out_last = chain.j_last;
++    if (out_side_nodes) *out_side_nodes = std::move(chain.side_nodes);
++    return true;
++}
++
++// Standalone hoisted RMS_NORM -> [SCALE] -> MUL (KreaRMSNorm for qnorm/knorm,
++// textfusion, and txtmlp) reusing HTP_OP_RMS_NORM_MUL.
++struct htp_rms_norm_mul_hoisted_chain {
++    ggml_tensor * rms      = nullptr;
++    ggml_tensor * scale_op = nullptr;
++    ggml_tensor * norm_mul = nullptr;
++    const ggml_tensor * x  = nullptr;
++    const ggml_tensor * w  = nullptr;
++    int j_nw = -1;
++};
++
++static bool ggml_hexagon_match_rms_norm_mul_hoisted(const ggml_cgraph * graph, int i,
++                                                    htp_rms_norm_mul_hoisted_chain & out) {
++    out = htp_rms_norm_mul_hoisted_chain{};
++    ggml_tensor * rms = graph->nodes[i];
++    if (!rms || rms->op != GGML_OP_RMS_NORM) return false;
++    if ((rms->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || (rms->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) return false;
++    if (ggml_node_get_use_count(graph, i) != 1) return false;
++
++    const int j_scale = ggml_hexagon_next_compute_node(graph, i);
++    const int j_nw    = j_scale >= 0 ? ggml_hexagon_next_compute_node(graph, j_scale) : -1;
++    if (j_nw < 0) return false;
++
++    ggml_tensor * scale_op = graph->nodes[j_scale];
++    ggml_tensor * norm_mul = graph->nodes[j_nw];
++    if (scale_op->op != GGML_OP_SCALE || norm_mul->op != GGML_OP_MUL) return false;
++    if (!ggml_hexagon_is_hoistable_1d_side_op(scale_op)) return false;
++    if (ggml_hexagon_tensor_depends_on_any(scale_op, { rms })) return false;
++    if ((norm_mul->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) return false;
++
++    auto aliases = [](const ggml_tensor * src, const ggml_tensor * want) {
++        if (!src || !want) return false;
++        if (src == want || src->view_src == want) return true;
++        return src->data != nullptr && want->data != nullptr && src->data == want->data;
++    };
++    if (!aliases(norm_mul->src[0], rms) && !aliases(norm_mul->src[1], rms)) return false;
++    const ggml_tensor * x = rms->src[0];
++    const ggml_tensor * w = aliases(norm_mul->src[0], rms) ? norm_mul->src[1] : norm_mul->src[0];
++    if (!x || !w) return false;
++    if (w != scale_op && w->view_src != scale_op) return false;
++    if (x->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 || norm_mul->type != GGML_TYPE_F32) return false;
++    if (x->nb[0] != sizeof(float) || norm_mul->nb[0] != sizeof(float) || !ggml_is_contiguous(w)) return false;
++    if (x->ne[0] != w->ne[0] || !ggml_are_same_shape(x, norm_mul)) return false;
++    if (w->ne[1] * w->ne[2] * w->ne[3] != 1) return false;
++    if (x->data != nullptr && norm_mul->data != nullptr) {
++        const auto in_p  = reinterpret_cast<uintptr_t>(x->data);
++        const auto out_p = reinterpret_cast<uintptr_t>(norm_mul->data);
++        if (in_p != out_p && std::max(in_p, out_p) - std::min(in_p, out_p) < ggml_nbytes(x)) {
++            return false;
++        }
++    }
++
++    out.rms      = rms;
++    out.scale_op = scale_op;
++    out.norm_mul = norm_mul;
++    out.x        = x;
++    out.w        = w;
++    out.j_nw     = j_nw;
++    return true;
++}
++
++static bool ggml_hexagon_fuse_rms_norm_mul_hoisted(const ggml_hexagon_session * sess,
++                                                   const ggml_cgraph * graph, int i,
++                                                   htp_opnode & node,
++                                                   int * out_last,
++                                                   std::vector<ggml_tensor *> * out_side_nodes) {
++    htp_rms_norm_mul_hoisted_chain chain;
++    if (!ggml_hexagon_match_rms_norm_mul_hoisted(graph, i, chain)) {
++        return false;
++    }
++    std::vector<ggml_tensor *> side_nodes = { chain.scale_op };
++    if (!ggml_hexagon_side_ops_mem_safe(side_nodes, { chain.x, chain.w }, { chain.norm_mul })) {
++        return false;
++    }
++
++    struct htp_unary_kernel_params kparams;
++    ggml_hexagon_precompute_unary_params(sess, HTP_OP_RMS_NORM_MUL, chain.x, chain.w, chain.norm_mul, &kparams);
++    if ((size_t) kparams.vtcm_size > sess->vtcm_size) {
++        return false;
++    }
++
++    memcpy(node.kernel_params, &kparams, sizeof(kparams));
++    node.opcode    = HTP_OP_RMS_NORM_MUL;
++    node.name      = "RMS_NORM+MUL";
++    node.pre_fused = true;
++    node.inputs    = { chain.x, chain.w };
++    node.outputs   = { chain.norm_mul };
++    node.fused.push_back(chain.norm_mul);
++    if (out_last) *out_last = chain.j_nw;
++    if (out_side_nodes) *out_side_nodes = std::move(side_nodes);
+     return true;
+ }
+ 
+@@ -12092,7 +12687,8 @@ static bool ggml_hexagon_fuse_rms_norm_mul_modulate(const ggml_hexagon_session *
+ //   out  0 = gate plane, 1 = modulate plane
+ static bool ggml_hexagon_fuse_moss_gate_rms_modulate(const ggml_hexagon_session * sess,
+                                                      const ggml_cgraph * graph, int i,
+-                                                     htp_opnode & node, int * out_last = nullptr) {
++                                                     htp_opnode & node, int * out_last = nullptr,
++                                                     std::vector<ggml_tensor *> * out_side_nodes = nullptr) {
+     if (graph->nodes[i]->op != GGML_OP_MUL) return false;
+     ggml_tensor * mul_gate = graph->nodes[i];
+     const int j_add = ggml_hexagon_next_compute_node(graph, i);
+@@ -12124,7 +12720,9 @@ static bool ggml_hexagon_fuse_moss_gate_rms_modulate(const ggml_hexagon_session
+     // The norm chain must start right after the residual ADD and read it.
+     const int j_rms = ggml_hexagon_next_compute_node(graph, j_add);
+     htp_rms_modulate_chain chain;
+-    if (j_rms < 0 || !ggml_hexagon_match_rms_norm_mul_modulate(graph, j_rms, chain)) return false;
++    const bool allow_krea = ggml_hexagon_krea_norm_mod_fusion_enabled();
++    const std::vector<const ggml_tensor *> extra_forbidden = { mul_gate, add_gate };
++    if (j_rms < 0 || !ggml_hexagon_match_rms_norm_mul_modulate(graph, j_rms, chain, allow_krea, &extra_forbidden)) return false;
+     if (chain.rms->src[0] != add_gate) return false;
+     // Both planes are written with the gate row stride inside the kernel.
+     if (chain.dst->nb[1] != add_gate->nb[1]) return false;
+@@ -12138,6 +12736,12 @@ static bool ggml_hexagon_fuse_moss_gate_rms_modulate(const ggml_hexagon_session
+         overlaps(add_gate, chain.dst) || overlaps(y, chain.dst) || overlaps(x, chain.dst)) {
+         return false;
+     }
++    if (!chain.side_nodes.empty() &&
++        !ggml_hexagon_side_ops_mem_safe(chain.side_nodes,
++                                        { y, scale, x, chain.w, chain.scale, chain.shift },
++                                        { add_gate, chain.dst })) {
++        return false;
++    }
+ 
+     // Build the merged params: gate operand layout from the binary precompute
+     // (rows/split), plus the norm rows and epsilon for the second half.
+@@ -12166,10 +12770,11 @@ static bool ggml_hexagon_fuse_moss_gate_rms_modulate(const ggml_hexagon_session
+     kparams.vtcm_size = (uint32_t) L.total_bytes;
+ 
+     memcpy(node.kernel_params, &kparams, sizeof(kparams));
+-    node.opcode = HTP_OP_MOSS_GATE_RMS_MODULATE;
+-    node.name   = "MOSS_GATE_RESIDUAL+RMS_NORM+MUL+MODULATE";
+-    node.inputs = { y, scale, x, chain.w, chain.scale, chain.shift };
+-    node.outputs = { add_gate, mod_dst };
++    node.opcode    = HTP_OP_MOSS_GATE_RMS_MODULATE;
++    node.name      = "MOSS_GATE_RESIDUAL+RMS_NORM+MUL+MODULATE";
++    node.pre_fused = true;
++    node.inputs    = { y, scale, x, chain.w, chain.scale, chain.shift };
++    node.outputs   = { add_gate, mod_dst };
+     node.fused.push_back(add_gate);
+     node.fused.push_back(chain.rms);
+     node.fused.push_back(chain.norm_mul);
+@@ -12177,6 +12782,7 @@ static bool ggml_hexagon_fuse_moss_gate_rms_modulate(const ggml_hexagon_session
+     node.fused.push_back(chain.sum_node);
+     node.fused.push_back(mod_dst);
+     if (out_last) *out_last = chain.j_last;
++    if (out_side_nodes) *out_side_nodes = std::move(chain.side_nodes);
+     return true;
+ }
+ 
+@@ -14234,6 +14840,9 @@ static std::vector<uint8_t> ggml_hexagon_graph_cache_signature(
+     // layout/coupling decision.
+     ggml_hexagon_cache_append_value<uint32_t>(sig, cfg.hcw_mask);
+     ggml_hexagon_cache_append_value<uint32_t>(sig, cfg.c8_enabled);
++    ggml_hexagon_cache_append_value<uint32_t>(sig, cfg.nx_swiglu_enabled);
++    ggml_hexagon_cache_append_value<uint32_t>(sig, cfg.nx_swiglu_dead_alloc_enabled);
++    ggml_hexagon_cache_append_value<uint32_t>(sig, cfg.krea_norm_mod_enabled);
+     ggml_hexagon_cache_append_value<uint32_t>(sig, cfg.conv2d_enabled);
+     ggml_hexagon_cache_append_value<uint32_t>(sig, cfg.dump_tiles);
+     ggml_hexagon_cache_append_value<int32_t>(sig, cfg.opfusion);
+@@ -14249,10 +14858,12 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
+     auto sess = static_cast<ggml_hexagon_session *>(backend->context);
+     struct HcwHalfAllocClearGuard {
+         const ggml_hexagon_session * sess;
++        const ggml_cgraph *          graph;
+         ~HcwHalfAllocClearGuard() {
+             ggml_hexagon_clear_hcw_half_alloc(sess);
++            ggml_hexagon_erase_nx_swiglu_dead_alloc_for_graph(sess, graph);
+         }
+-    } hcw_half_clear_guard{sess};
++    } hcw_half_clear_guard{sess, graph};
+ 
+     if (sess->last_error > HTP_STATUS_OK) {
+         return GGML_STATUS_FAILED;
+@@ -14405,13 +15016,68 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
+         }();
+         const bool fuse_gate_rms_mod = gate_rms_mod_fused && fuse_gate_residual;
+         const bool fuse_qk_norm = opt_opfusion && ggml_hexagon_qk_norm_fusion_enabled(sess);
++        const bool fuse_nx_swiglu = opt_opfusion && hcw_cfg.nx_swiglu_enabled && sess->n_hmx > 0 &&
++            opt_mm_select >= 2 && sess->mdev.count <= 1;
++        const bool fuse_krea_rms_norm_mul = opt_opfusion && hcw_cfg.krea_norm_mod_enabled &&
++            ggml_hexagon_is_fusion_enabled(GGML_HEXAGON_FUSE_RMS_NORM_MUL);
+         std::vector<ggml_tensor *> skipped_nodes;
+ 
++        // Fail closed before planning/caching if any leaf or non-MUL_MAT node
++        // carries a 128 B NX_SWIGLU dead-alloc placeholder (cannot be consumed
++        // by HTP_MM_EPI_NX_SWIGLU).
++        for (int i = 0; i < graph->n_leafs; ++i) {
++            const ggml_tensor * t = graph->leafs[i];
++            if (ggml_hexagon_tensor_is_nx_swiglu_dead_alloc(t)) {
++                GGML_LOG_ERROR("ggml-hex: %s NX_SWIGLU dead-alloc tensor '%s' at leaf %d is not a verified fused node\n",
++                               sess->c_name(), t->name, i);
++                return GGML_STATUS_FAILED;
++            }
++        }
++        for (int i = 0; i < graph->n_nodes; ++i) {
++            const ggml_tensor * t = graph->nodes[i];
++            if (ggml_hexagon_tensor_is_nx_swiglu_dead_alloc(t) && t->op != GGML_OP_MUL_MAT) {
++                GGML_LOG_ERROR("ggml-hex: %s NX_SWIGLU dead-alloc tensor '%s' at node %d is not a MUL_MAT op\n",
++                               sess->c_name(), t->name, i);
++                return GGML_STATUS_FAILED;
++            }
++        }
++
+         for (int i = 0; i < graph->n_nodes; ++i) {
+             ggml_tensor * n = graph->nodes[i];
+             if (!op_is_compute(n)) {
+                 continue;
+             }
++            // Match MUL_MAT_NX+SWIGLU before any other fusion or skip list so
++            // every 128 B NX_SWIGLU dead-alloc MUL_MAT placeholder is either
++            // consumed by the fused op or fails closed immediately (prior to
++            // graph cache insertion).
++            if (fuse_nx_swiglu && n->op == GGML_OP_MUL_MAT) {
++                htp_nx_swiglu_chain sw_chain;
++                struct htp_mm_kernel_params sw_kparams;
++                if (ggml_hexagon_match_nx_swiglu(sess, graph, i, sw_chain, false) &&
++                    !htp_session_tensor_is_extended(sess, sw_chain.glu) &&
++                    sw_chain.act->data != nullptr &&
++                    (((uintptr_t) sw_chain.act->data) & 127u) == 0u &&
++                    !ggml_hexagon_tensors_overlap_checked(sw_chain.act, sw_chain.glu) &&
++                    ggml_hexagon_precompute_nx_swiglu_params(sess, sw_chain, &sw_kparams)) {
++                    htp_opnode snode(HTP_OP_MUL_MAT_NX, sw_chain.glu);
++                    snode.name      = "MUL_MAT_NX+SWIGLU";
++                    snode.pre_fused = true;
++                    snode.inputs    = { sw_chain.gate_w, sw_chain.up_w, sw_chain.act };
++                    snode.outputs   = { sw_chain.glu };
++                    snode.fused.push_back(sw_chain.gate_mm);
++                    snode.fused.push_back(sw_chain.up_mm);
++                    memcpy(snode.kernel_params, &sw_kparams, sizeof(sw_kparams));
++                    computed_nodes.push_back(std::move(snode));
++                    i = sw_chain.j_glu;
++                    continue;
++                }
++            }
++            if (ggml_hexagon_tensor_is_nx_swiglu_dead_alloc(n)) {
++                GGML_LOG_ERROR("ggml-hex: %s NX_SWIGLU dead-alloc tensor '%s' at node %d was not consumed by fused op\n",
++                               sess->c_name(), n->name, i);
++                return GGML_STATUS_FAILED;
++            }
+             if (std::find(skipped_nodes.begin(), skipped_nodes.end(), n) != skipped_nodes.end()) {
+                 continue;
+             }
+@@ -14516,18 +15182,39 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
+             htp_opnode node(HTP_OP_INVALID, n);
+             // The norm->modulate fold must be tried before the standalone
+             // MUL->ADD->ADD matcher, which would otherwise consume this chain.
+-            if (opt_opfusion && fuse_rms_modulate && n->op == GGML_OP_RMS_NORM &&
+-                ggml_hexagon_fuse_rms_norm_mul_modulate(sess, graph, i, node)) {
+-                computed_nodes.push_back(std::move(node));
+-                int j = i;
+-                for (int consumed = 0; consumed < 4; ) {
+-                    j++;
+-                    if (j >= graph->n_nodes) break;
+-                    if (!ggml_op_is_empty(graph->nodes[j]->op)) consumed++;
++            if (opt_opfusion && fuse_rms_modulate && n->op == GGML_OP_RMS_NORM) {
++                int j_last = -1;
++                std::vector<ggml_tensor *> side_nodes;
++                if (ggml_hexagon_fuse_rms_norm_mul_modulate(sess, graph, i, node, &j_last, &side_nodes)) {
++                    std::vector<htp_opnode> side_opnodes;
++                    if (ggml_hexagon_build_side_op_nodes(sess, side_nodes, side_opnodes)) {
++                        for (auto & sn : side_opnodes) {
++                            computed_nodes.push_back(std::move(sn));
++                        }
++                        computed_nodes.push_back(std::move(node));
++                        GGML_ASSERT(j_last > i);
++                        i = j_last;
++                        continue;
++                    }
++                    node = htp_opnode(HTP_OP_INVALID, n);
++                }
++            }
++            if (fuse_krea_rms_norm_mul && n->op == GGML_OP_RMS_NORM) {
++                int j_last = -1;
++                std::vector<ggml_tensor *> side_nodes;
++                if (ggml_hexagon_fuse_rms_norm_mul_hoisted(sess, graph, i, node, &j_last, &side_nodes)) {
++                    std::vector<htp_opnode> side_opnodes;
++                    if (ggml_hexagon_build_side_op_nodes(sess, side_nodes, side_opnodes)) {
++                        for (auto & sn : side_opnodes) {
++                            computed_nodes.push_back(std::move(sn));
++                        }
++                        computed_nodes.push_back(std::move(node));
++                        GGML_ASSERT(j_last > i);
++                        i = j_last;
++                        continue;
++                    }
++                    node = htp_opnode(HTP_OP_INVALID, n);
+                 }
+-                // j now indexes the last consumed compute node; resume after it.
+-                i = j;
+-                continue;
+             }
+             if (fuse_moss_modulate && n->op == GGML_OP_MUL && ggml_hexagon_fuse_moss_modulate(sess, graph, i, node)) {
+                 computed_nodes.push_back(std::move(node));
+@@ -14538,11 +15225,19 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
+             // falls back to the standalone gate fusion below.
+             if (fuse_gate_rms_mod && n->op == GGML_OP_MUL) {
+                 int j_last = -1;
+-                if (ggml_hexagon_fuse_moss_gate_rms_modulate(sess, graph, i, node, &j_last)) {
+-                    computed_nodes.push_back(std::move(node));
+-                    GGML_ASSERT(j_last > i);
+-                    i = j_last;
+-                    continue;
++                std::vector<ggml_tensor *> side_nodes;
++                if (ggml_hexagon_fuse_moss_gate_rms_modulate(sess, graph, i, node, &j_last, &side_nodes)) {
++                    std::vector<htp_opnode> side_opnodes;
++                    if (ggml_hexagon_build_side_op_nodes(sess, side_nodes, side_opnodes)) {
++                        for (auto & sn : side_opnodes) {
++                            computed_nodes.push_back(std::move(sn));
++                        }
++                        computed_nodes.push_back(std::move(node));
++                        GGML_ASSERT(j_last > i);
++                        i = j_last;
++                        continue;
++                    }
++                    node = htp_opnode(HTP_OP_INVALID, n);
+                 }
+             }
+             if (fuse_gate_residual && n->op == GGML_OP_MUL && ggml_hexagon_fuse_moss_gate_residual(sess, graph, i, node)) {
+@@ -15005,17 +15700,195 @@ static void ggml_hexagon_graph_collect_qk_norm_alloc_deps(
+     }
+ }
+ 
++static void ggml_hexagon_graph_collect_krea_fusion_alloc_deps(
++    struct ggml_hexagon_session * sess,
++    const ggml_cgraph * gf,
++    ggml_backend_graph_optimize_params * params,
++    std::vector<bool> * protected_gf
++) {
++    if (!sess || !gf || gf->n_nodes <= 0 || !opt_opfusion) {
++        return;
++    }
++    const int n = gf->n_nodes;
++    if (protected_gf && protected_gf->size() < (size_t) n) {
++        protected_gf->resize(n, false);
++    }
++    const bool add_deps = params != nullptr && params->add_alloc_dep != nullptr;
++    auto keep_until = [&](const ggml_tensor * t, ggml_tensor * until) {
++        if (add_deps && t && until) {
++            params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(t), until);
++        }
++    };
++    auto protect_range = [&](int first, int last) {
++        if (!protected_gf) return;
++        for (int k = first; k <= last && k < n; ++k) {
++            (*protected_gf)[k] = true;
++        }
++    };
++
++    const bool preserve_intermediates = params != nullptr && params->preserve_intermediates;
++    const bool nx_swiglu_on = ggml_hexagon_nx_swiglu_fusion_enabled() &&
++                              sess->n_hmx > 0 && opt_mm_select >= 2 && sess->mdev.count <= 1;
++    const bool dead_alloc_on = nx_swiglu_on && ggml_hexagon_nx_swiglu_dead_alloc_enabled() &&
++                               add_deps && !preserve_intermediates;
++    const bool krea_norm_on  = ggml_hexagon_krea_norm_mod_fusion_enabled();
++    const bool moss_arch_ok  = ggml_hexagon_sd_supports_moss_fusions(opt_arch) && sess->mdev.count <= 1;
++
++    std::vector<const ggml_tensor *> dead_alloc_candidates;
++
++    for (int i = 0; i < n; ++i) {
++        ggml_tensor * node = gf->nodes[i];
++        if (!node || ggml_op_is_empty(node->op)) continue;
++
++        // 1. Fused MUL_MAT_NX + SwiGLU: pin act/gate_w/up_w alive through glu
++        // so gallocr never aliases glu onto act, and mark gate_mm/up_mm as 128 B
++        // dead-alloc placeholders when all fusion gates are already met.
++        if (nx_swiglu_on && node->op == GGML_OP_MUL_MAT) {
++            htp_nx_swiglu_chain chain;
++            struct htp_mm_kernel_params kp;
++            if (ggml_hexagon_match_nx_swiglu(sess, gf, i, chain, dead_alloc_on) &&
++                ggml_hexagon_precompute_nx_swiglu_params(sess, chain, &kp)) {
++                protect_range(i, chain.j_glu);
++                keep_until(chain.act, chain.glu);
++                keep_until(chain.gate_w, chain.glu);
++                keep_until(chain.up_w, chain.glu);
++                if (dead_alloc_on) {
++                    dead_alloc_candidates.push_back(chain.gate_mm);
++                    dead_alloc_candidates.push_back(chain.up_mm);
++                }
++                i = chain.j_glu;
++                continue;
++            }
++        }
++
++        if (!krea_norm_on) continue;
++
++        // 2. Hoisted MOSS_GATE_RMS_MODULATE: keep gate/norm/side inputs & side
++        // outputs disjoint across the fused span so gallocr never overlaps a
++        // hoisted 1D op (scale_p1 / mod_out) onto y/x/scale_gate or another side op.
++        if (moss_arch_ok &&
++            ggml_hexagon_is_fusion_enabled(GGML_HEXAGON_FUSE_MOSS_GATE_RESIDUAL) &&
++            node->op == GGML_OP_MUL) {
++            const int j_add = ggml_hexagon_next_compute_node(gf, i);
++            const int j_rms = (j_add >= 0 && gf->nodes[j_add]->op == GGML_OP_ADD)
++                            ? ggml_hexagon_next_compute_node(gf, j_add) : -1;
++            if (j_rms >= 0 && gf->nodes[j_rms]->op == GGML_OP_RMS_NORM) {
++                ggml_tensor * mul_gate = node;
++                ggml_tensor * add_gate = gf->nodes[j_add];
++                const std::vector<const ggml_tensor *> extra_forbidden = { mul_gate, add_gate };
++                htp_rms_modulate_chain chain;
++                if (ggml_node_get_use_count(gf, i) == 1 &&
++                    (add_gate->src[0] == mul_gate || add_gate->src[1] == mul_gate) &&
++                    ggml_hexagon_match_rms_norm_mul_modulate(gf, j_rms, chain, true, &extra_forbidden) &&
++                    chain.rms->src[0] == add_gate && !chain.side_nodes.empty()) {
++                    const ggml_tensor * y = mul_gate->src[0];
++                    const ggml_tensor * scale_g = mul_gate->src[1];
++                    const ggml_tensor * x = (add_gate->src[0] == mul_gate) ? add_gate->src[1] : add_gate->src[0];
++                    keep_until(y, chain.dst);
++                    keep_until(scale_g, chain.dst);
++                    keep_until(x, chain.dst);
++                    keep_until(add_gate, chain.dst);
++                    keep_until(chain.w, chain.dst);
++                    keep_until(chain.scale, chain.dst);
++                    keep_until(chain.shift, chain.dst);
++                    for (ggml_tensor * s : chain.side_nodes) {
++                        keep_until(s, chain.dst);
++                        for (int m = 0; m < GGML_MAX_SRC; ++m) {
++                            keep_until(s->src[m], chain.dst);
++                        }
++                    }
++                    i = chain.j_last;
++                    continue;
++                }
++            }
++        }
++
++        // 3. Hoisted RMS_NORM_MUL_MODULATE (block-start prenorm + last layer).
++        if (moss_arch_ok &&
++            ggml_hexagon_is_fusion_enabled(GGML_HEXAGON_FUSE_MOSS_MODULATE) &&
++            node->op == GGML_OP_RMS_NORM) {
++            htp_rms_modulate_chain chain;
++            if (ggml_hexagon_match_rms_norm_mul_modulate(gf, i, chain, true) && !chain.side_nodes.empty()) {
++                keep_until(chain.rms->src[0], chain.dst);
++                keep_until(chain.w, chain.dst);
++                keep_until(chain.scale, chain.dst);
++                keep_until(chain.shift, chain.dst);
++                for (ggml_tensor * s : chain.side_nodes) {
++                    keep_until(s, chain.dst);
++                    for (int m = 0; m < GGML_MAX_SRC; ++m) {
++                        keep_until(s->src[m], chain.dst);
++                    }
++                }
++                i = chain.j_last;
++                continue;
++            }
++        }
++
++        // 4. Standalone hoisted RMS_NORM_MUL (qnorm/knorm/txtfusion/txtmlp).
++        // Do not mark protected_gf here so graph_optimize_reorder can still
++        // pair adjacent wq/wk MUL_MAT ops across qnorm.
++        if (ggml_hexagon_is_fusion_enabled(GGML_HEXAGON_FUSE_RMS_NORM_MUL) &&
++            node->op == GGML_OP_RMS_NORM) {
++            htp_rms_norm_mul_hoisted_chain chain;
++            if (ggml_hexagon_match_rms_norm_mul_hoisted(gf, i, chain)) {
++                keep_until(chain.x, chain.norm_mul);
++                keep_until(chain.w, chain.norm_mul);
++                keep_until(chain.scale_op, chain.norm_mul);
++                keep_until(chain.scale_op->src[0], chain.norm_mul);
++                i = chain.j_nw;
++                continue;
++            }
++        }
++    }
++
++    {
++        std::lock_guard<std::mutex> lock(sess->nx_swiglu_dead_mutex);
++        // Clear any stale marks for tensors belonging to this split (prevents
++        // ABA collisions after measure() frees temporary copy contexts) while
++        // preserving marks from earlier unallocated splits in multi-split runs.
++        if (!sess->nx_swiglu_dead_allocs.empty()) {
++            for (int i = 0; i < n; ++i) {
++                if (gf->nodes[i]) {
++                    sess->nx_swiglu_dead_allocs.erase(gf->nodes[i]);
++                }
++            }
++        }
++        if (!dead_alloc_candidates.empty()) {
++            if (sess->nx_swiglu_dead_allocs.size() > 4096u) {
++                sess->nx_swiglu_dead_allocs.clear();
++            }
++            for (const ggml_tensor * t : dead_alloc_candidates) {
++                ggml_hexagon_session::nx_swiglu_dead_alloc_mark mark;
++                for (int d = 0; d < GGML_MAX_DIMS; ++d) {
++                    mark.ne[d] = t->ne[d];
++                    mark.nb[d] = t->nb[d];
++                }
++                mark.nbytes = ggml_nbytes(t);
++                mark.src0   = t->src[0];
++                mark.src1   = t->src[1];
++                sess->nx_swiglu_dead_allocs[t] = mark;
++            }
++        }
++    }
++}
++
+ static void ggml_backend_hexagon_graph_alloc_deps(ggml_backend_t backend, ggml_cgraph * gf, ggml_backend_graph_optimize_params * params) {
+     auto sess = static_cast<ggml_hexagon_session *>(backend->context);
++    const bool preserve_intermediates = params != nullptr && params->preserve_intermediates;
+     if (gf != nullptr) {
+-        const ggml_hexagon_hcw_config hcw_cfg = ggml_hexagon_resolve_hcw_config(sess);
+-        ggml_hexagon_install_hcw_half_alloc(sess, gf, hcw_cfg);
++        if (preserve_intermediates) {
++            ggml_hexagon_clear_hcw_half_alloc(sess);
++        } else {
++            const ggml_hexagon_hcw_config hcw_cfg = ggml_hexagon_resolve_hcw_config(sess);
++            ggml_hexagon_install_hcw_half_alloc(sess, gf, hcw_cfg);
++        }
+     }
+     if (!params || !params->add_alloc_dep) {
+         return;
+     }
+     ggml_hexagon_graph_collect_qk_norm_alloc_deps(sess, gf, params, nullptr);
+     ggml_hexagon_graph_collect_abr_upscale_alloc_deps(gf, params, nullptr);
++    ggml_hexagon_graph_collect_krea_fusion_alloc_deps(sess, gf, params, nullptr);
+ }
+ 
+ static void ggml_backend_hexagon_graph_optimize(ggml_backend_t backend, ggml_cgraph * gf, ggml_backend_graph_optimize_params * params) {
+@@ -15027,12 +15900,18 @@ static void ggml_backend_hexagon_graph_optimize(ggml_backend_t backend, ggml_cgr
+ 
+     enum ggml_op ops[MAX_FUSE];
+ 
++    const bool preserve_intermediates = params != nullptr && params->preserve_intermediates;
+     const ggml_hexagon_hcw_config hcw_cfg = ggml_hexagon_resolve_hcw_config(sess);
+-    ggml_hexagon_install_hcw_half_alloc(sess, gf, hcw_cfg);
++    if (preserve_intermediates) {
++        ggml_hexagon_clear_hcw_half_alloc(sess);
++    } else {
++        ggml_hexagon_install_hcw_half_alloc(sess, gf, hcw_cfg);
++    }
+ 
+     std::vector<bool> protected_gf;
+     ggml_hexagon_graph_collect_qk_norm_alloc_deps(sess, gf, params, &protected_gf);
+     ggml_hexagon_graph_collect_abr_upscale_alloc_deps(gf, params, &protected_gf);
++    ggml_hexagon_graph_collect_krea_fusion_alloc_deps(sess, gf, params, &protected_gf);
+     {
+         if ((hcw_cfg.hcw_mask & 3u) != 0u) {
+             const bool protect_silu = (hcw_cfg.hcw_mask & 1u) != 0u;
+@@ -15201,7 +16080,8 @@ static bool ggml_backend_hexagon_cpy_tensor_async(ggml_backend_t backend_src, gg
+     const auto * src_extra = static_cast<const ggml_hexagon_tensor_extra *>(src->extra);
+     dst_extra->flags = src_extra->flags &
+         ~(GGML_HEXAGON_TENSOR_FUSEABLE | GGML_HEXAGON_TENSOR_ADD_BIAS_RESIDUAL |
+-          GGML_HEXAGON_TENSOR_BIAS_GROUP_NORM_READY | GGML_HEXAGON_TENSOR_HALF_ALLOC);
++          GGML_HEXAGON_TENSOR_BIAS_GROUP_NORM_READY | GGML_HEXAGON_TENSOR_HALF_ALLOC |
++          GGML_HEXAGON_TENSOR_NX_SWIGLU_DEAD_ALLOC);
+ 
+     auto sess_src = static_cast<ggml_hexagon_session *>(backend_src->context);
+     auto sess_dst = static_cast<ggml_hexagon_session *>(backend_dst->context);
+diff --git a/ggml/src/ggml-hexagon/htp/hmx-mm-kernels-tiled.h b/ggml/src/ggml-hexagon/htp/hmx-mm-kernels-tiled.h
+index f0a0d9d..e93daca 100644
+--- a/ggml/src/ggml-hexagon/htp/hmx-mm-kernels-tiled.h
++++ b/ggml/src/ggml-hexagon/htp/hmx-mm-kernels-tiled.h
+@@ -1,5 +1,6 @@
+ #include "hmx-utils.h"
+ #include "hmx-queue.h"
++#include "hvx-sigmoid.h"
+ 
+ // MXFP4 dequantization LUT: maps 4-bit index to fp16 mantissa value
+ // kvalues: 0, 0.5, 1, 1.5, 2, 3, 4, 6, 0, -0.5, -1, -1.5, -2, -3, -4, -6
+@@ -1584,3 +1585,205 @@ static void transfer_output_chunk_fp16_to_fp32_scattered(
+         }
+     }
+ }
++
++// 2-row interleaved exact SwiGLU (v73/v75/v79/v81):
++//   deg-4 Chebyshev 2^(-v*log2(e)) + 3-iter pure-Vqf32 NR (0 live predicates
++//   across arithmetic, pure IEEE Vsf polynomial constants -> 0 XQF32 hazards,
++//   0 HVX stack spills on all 4 archs, <4e-6 max rel err vs double reference).
++static inline void hvx_vec_swiglu_f32_x2_exact(
++        HVX_Vector g0, HVX_Vector u0, HVX_Vector g1, HVX_Vector u1,
++        HVX_Vector * out0, HVX_Vector * out1) {
++    const HVX_Vector max_x    = hvx_vec_splat_f32(18.0f);
++    const HVX_Vector min_x    = hvx_vec_splat_f32(-85.0f);
++    const HVX_Vector v_mlog2e = hvx_vec_splat_f32(-1.4426950408889634f);
++    const HVX_Vector v_r2n    = Q6_V_vsplat_R(0x4b400000);
++    const HVX_Vector v_one    = hvx_vec_splat_f32(1.0f);
++    const HVX_Vector v_zero   = Q6_V_vzero();
++    const HVX_Vector v_c4     = hvx_vec_splat_f32(0.009666368f);
++    const HVX_Vector v_c3     = hvx_vec_splat_f32(0.055921976f);
++    const HVX_Vector v_c2     = hvx_vec_splat_f32(0.240223497f);
++    const HVX_Vector v_c1     = hvx_vec_splat_f32(0.693121016f);
++    const HVX_Vector v_magic  = Q6_V_vsplat_R(0x7EEEEBB3);
++    const HVX_Vector v_two_qf = Q6_Vqf32_vadd_VsfVsf(hvx_vec_splat_f32(2.0f), v_zero);
++
++    const HVX_Vector gc0 = Q6_Vsf_vmin_VsfVsf(Q6_Vsf_vmax_VsfVsf(g0, min_x), max_x);
++    const HVX_Vector gc1 = Q6_Vsf_vmin_VsfVsf(Q6_Vsf_vmax_VsfVsf(g1, min_x), max_x);
++    const HVX_Vector s0  = Q6_Vqf32_vmpy_VsfVsf(gc0, v_mlog2e);
++    const HVX_Vector s1  = Q6_Vqf32_vmpy_VsfVsf(gc1, v_mlog2e);
++
++    const HVX_Vector rnd0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(s0, v_r2n));
++    const HVX_Vector rnd1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(s1, v_r2n));
++    const HVX_Vector iv0  = Q6_Vw_vsub_VwVw(rnd0, v_r2n);
++    const HVX_Vector iv1  = Q6_Vw_vsub_VwVw(rnd1, v_r2n);
++
++    const HVX_Vector f0    = Q6_Vqf32_vsub_Vqf32Vsf(s0, Q6_Vsf_equals_Vw(iv0));
++    const HVX_Vector f1    = Q6_Vqf32_vsub_Vqf32Vsf(s1, Q6_Vsf_equals_Vw(iv1));
++    const HVX_Vector f0_sf = Q6_Vsf_equals_Vqf32(f0);
++    const HVX_Vector f1_sf = Q6_Vsf_equals_Vqf32(f1);
++
++    HVX_Vector p0 = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(f0_sf, v_c4), v_c3);
++    HVX_Vector p1 = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(f1_sf, v_c4), v_c3);
++    p0            = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_Vqf32Vqf32(p0, f0), v_c2);
++    p1            = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_Vqf32Vqf32(p1, f1), v_c2);
++    p0            = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_Vqf32Vqf32(p0, f0), v_c1);
++    p1            = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_Vqf32Vqf32(p1, f1), v_c1);
++    p0            = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_Vqf32Vqf32(p0, f0), v_one);
++    p1            = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_Vqf32Vqf32(p1, f1), v_one);
++
++    const HVX_Vector e0    = Q6_Vw_vaslacc_VwVwR(Q6_Vsf_equals_Vqf32(p0), iv0, 23);
++    const HVX_Vector e1    = Q6_Vw_vaslacc_VwVwR(Q6_Vsf_equals_Vqf32(p1), iv1, 23);
++    const HVX_Vector d0_qf = Q6_Vqf32_vadd_VsfVsf(e0, v_one);
++    const HVX_Vector d1_qf = Q6_Vqf32_vadd_VsfVsf(e1, v_one);
++
++    HVX_Vector r0 = Q6_Vqf32_vadd_VsfVsf(Q6_Vw_vsub_VwVw(v_magic, Q6_Vsf_equals_Vqf32(d0_qf)), v_zero);
++    HVX_Vector r1 = Q6_Vqf32_vadd_VsfVsf(Q6_Vw_vsub_VwVw(v_magic, Q6_Vsf_equals_Vqf32(d1_qf)), v_zero);
++    #pragma unroll
++    for (int it = 0; it < 3; ++it) {
++        r0 = Q6_Vqf32_vmpy_Vqf32Vqf32(r0, Q6_Vqf32_vsub_Vqf32Vqf32(v_two_qf, Q6_Vqf32_vmpy_Vqf32Vqf32(r0, d0_qf)));
++        r1 = Q6_Vqf32_vmpy_Vqf32Vqf32(r1, Q6_Vqf32_vsub_Vqf32Vqf32(v_two_qf, Q6_Vqf32_vmpy_Vqf32Vqf32(r1, d1_qf)));
++    }
++
++    const HVX_Vector sig0  = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VsfVsf(g0, min_x), Q6_Vsf_equals_Vqf32(r0), v_zero);
++    const HVX_Vector sig1  = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VsfVsf(g1, min_x), Q6_Vsf_equals_Vqf32(r1), v_zero);
++    const HVX_Vector silu0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(g0, sig0));
++    const HVX_Vector silu1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(g1, sig1));
++    *out0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(silu0, u0));
++    *out1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(silu1, u1));
++}
++
++// Single-row helper for a leading odd start_row (high lane of a 2-row HMX tile pair).
++// Kept noinline so LLVM does not hoist extra HVX constants across the hot 2-row loop
++// (preserves 0 HVX stack spills across v73/v75/v79/v81).
++static __attribute__((noinline)) void hvx_hmx_tiles_swiglu_to_f32_odd_row(
++        float * restrict out0,
++        const __fp16 * restrict vtcm_gate,
++        const __fp16 * restrict vtcm_up,
++        uint32_t row_idx,
++        size_t tile_row_stride,
++        size_t tile_vstride,
++        size_t n_full_tiles,
++        size_t limit_c_aligned,
++        size_t limit_c) {
++    const size_t r0 = row_idx / HTP_MM_HMX_TILE_N_ROWS;
++    const size_t r1 = (row_idx % HTP_MM_HMX_TILE_N_ROWS) / 2u;
++    const HVX_Vector * restrict g_ptr = (const HVX_Vector *) (vtcm_gate + r0 * tile_row_stride) + r1;
++    const HVX_Vector * restrict u_ptr = (const HVX_Vector *) (vtcm_up   + r0 * tile_row_stride) + r1;
++    const HVX_Vector v_zero           = Q6_V_vzero();
++
++    #pragma clang loop unroll(disable)
++    for (size_t c0 = 0; c0 < n_full_tiles; ++c0) {
++        const HVX_VectorPair vg = hvx_vec_f16_to_f32_shuff(*g_ptr);
++        const HVX_VectorPair vu = hvx_vec_f16_to_f32_shuff(*u_ptr);
++        g_ptr += tile_vstride;
++        u_ptr += tile_vstride;
++        HVX_Vector o0, o1;
++        hvx_vec_swiglu_f32_x2_exact(Q6_V_hi_W(vg), Q6_V_hi_W(vu),
++                                    v_zero, v_zero, &o0, &o1);
++        hvx_vmemu(out0 + c0 * HTP_MM_HMX_TILE_N_COLS) = o0;
++    }
++    if (limit_c_aligned < limit_c) {
++        const size_t valid_c = limit_c - limit_c_aligned;
++        const HVX_VectorPair vg = hvx_vec_f16_to_f32_shuff(*g_ptr);
++        const HVX_VectorPair vu = hvx_vec_f16_to_f32_shuff(*u_ptr);
++        HVX_Vector o0, o1;
++        hvx_vec_swiglu_f32_x2_exact(Q6_V_hi_W(vg), Q6_V_hi_W(vu),
++                                    v_zero, v_zero, &o0, &o1);
++        hvx_vec_store_u(out0 + limit_c_aligned, valid_c * sizeof(float), o0);
++    }
++}
++
++// Compute SwiGLU directly from HMX FP16 output tiles (gate, up) over a column sub-range
++// [0 .. c_len) of a total_n_cols-wide tile grid and store FP32 rows to dst.
++// Marked noinline to guarantee 0 HVX register spills across v73/v75/v79/v81.
++static __attribute__((noinline)) void hvx_hmx_tiles_swiglu_to_f32_col_chunk(
++        float * restrict dst,
++        const __fp16 * restrict vtcm_gate,
++        const __fp16 * restrict vtcm_up,
++        uint32_t start_row,
++        uint32_t n_rows,
++        uint32_t c_len,
++        uint32_t total_n_cols,
++        uint32_t dst_stride,
++        uint32_t dst_cols) {
++    const size_t n_c_tiles       = hmx_ceil_div(total_n_cols, HTP_MM_HMX_TILE_N_COLS);
++    const size_t tile_row_stride = n_c_tiles * HTP_MM_HMX_TILE_N_ELMS;
++    const size_t tile_vstride    = HTP_MM_HMX_TILE_N_ELMS / 64;
++    const size_t limit_c         = hex_smin((size_t) c_len, (size_t) dst_cols);
++    const size_t n_full_tiles    = limit_c / HTP_MM_HMX_TILE_N_COLS;
++    const size_t limit_c_aligned = n_full_tiles * HTP_MM_HMX_TILE_N_COLS;
++    const HVX_Vector v_zero      = Q6_V_vzero();
++
++    size_t r = 0;
++    if ((start_row & 1u) != 0u && n_rows > 0u) {
++        hvx_hmx_tiles_swiglu_to_f32_odd_row(
++            dst, vtcm_gate, vtcm_up, start_row,
++            tile_row_stride, tile_vstride, n_full_tiles, limit_c_aligned, limit_c);
++        r = 1;
++    }
++
++    for (; r < n_rows; r += 2) {
++        const size_t row_idx = start_row + r;
++        const size_t r0      = row_idx / HTP_MM_HMX_TILE_N_ROWS;
++        const size_t r1      = (row_idx % HTP_MM_HMX_TILE_N_ROWS) / 2;
++        const HVX_Vector * restrict g_ptr = (const HVX_Vector *) (vtcm_gate + r0 * tile_row_stride) + r1;
++        const HVX_Vector * restrict u_ptr = (const HVX_Vector *) (vtcm_up   + r0 * tile_row_stride) + r1;
++
++        const bool has_r1 = (r + 1 < n_rows);
++        float * restrict out0 = dst + r * dst_stride;
++        float * restrict out1 = has_r1 ? (out0 + dst_stride) : NULL;
++
++        if (has_r1) {
++            #pragma clang loop unroll(disable)
++            for (size_t c0 = 0; c0 < n_full_tiles; ++c0) {
++                const HVX_VectorPair vg = hvx_vec_f16_to_f32_shuff(*g_ptr);
++                const HVX_VectorPair vu = hvx_vec_f16_to_f32_shuff(*u_ptr);
++                g_ptr += tile_vstride;
++                u_ptr += tile_vstride;
++                HVX_Vector o0, o1;
++                hvx_vec_swiglu_f32_x2_exact(Q6_V_lo_W(vg), Q6_V_lo_W(vu),
++                                            Q6_V_hi_W(vg), Q6_V_hi_W(vu), &o0, &o1);
++                hvx_vmemu(out0 + c0 * HTP_MM_HMX_TILE_N_COLS) = o0;
++                hvx_vmemu(out1 + c0 * HTP_MM_HMX_TILE_N_COLS) = o1;
++            }
++        } else {
++            #pragma clang loop unroll(disable)
++            for (size_t c0 = 0; c0 < n_full_tiles; ++c0) {
++                const HVX_VectorPair vg = hvx_vec_f16_to_f32_shuff(*g_ptr);
++                const HVX_VectorPair vu = hvx_vec_f16_to_f32_shuff(*u_ptr);
++                g_ptr += tile_vstride;
++                u_ptr += tile_vstride;
++                HVX_Vector o0, o1;
++                hvx_vec_swiglu_f32_x2_exact(Q6_V_lo_W(vg), Q6_V_lo_W(vu),
++                                            v_zero, v_zero, &o0, &o1);
++                hvx_vmemu(out0 + c0 * HTP_MM_HMX_TILE_N_COLS) = o0;
++            }
++        }
++
++        if (limit_c_aligned < limit_c) {
++            const size_t valid_c = limit_c - limit_c_aligned;
++            const HVX_VectorPair vg = hvx_vec_f16_to_f32_shuff(*g_ptr);
++            const HVX_VectorPair vu = hvx_vec_f16_to_f32_shuff(*u_ptr);
++            HVX_Vector o0, o1;
++            hvx_vec_swiglu_f32_x2_exact(Q6_V_lo_W(vg), Q6_V_lo_W(vu),
++                                        has_r1 ? Q6_V_hi_W(vg) : v_zero,
++                                        has_r1 ? Q6_V_hi_W(vu) : v_zero, &o0, &o1);
++            hvx_vec_store_u(out0 + limit_c_aligned, valid_c * sizeof(float), o0);
++            if (has_r1) {
++                hvx_vec_store_u(out1 + limit_c_aligned, valid_c * sizeof(float), o1);
++            }
++        }
++    }
++}
++
++static inline void hvx_hmx_tiles_swiglu_to_f32_chunk(
++        float * restrict dst,
++        const __fp16 * restrict vtcm_gate,
++        const __fp16 * restrict vtcm_up,
++        uint32_t start_row,
++        uint32_t n_rows,
++        uint32_t n_cols,
++        uint32_t dst_stride,
++        uint32_t dst_cols) {
++    hvx_hmx_tiles_swiglu_to_f32_col_chunk(
++        dst, vtcm_gate, vtcm_up, start_row, n_rows, n_cols, n_cols, dst_stride, dst_cols);
++}
+diff --git a/ggml/src/ggml-hexagon/htp/matmul-ops.c b/ggml/src/ggml-hexagon/htp/matmul-ops.c
+index 882bbef..126773c 100644
+--- a/ggml/src/ggml-hexagon/htp/matmul-ops.c
++++ b/ggml/src/ggml-hexagon/htp/matmul-ops.c
+@@ -3958,6 +3958,443 @@ static int hmx_mm_nx_2d_f32(struct htp_ops_context * octx, const struct htp_mm_k
+     return HTP_STATUS_OK;
+ }
+ 
++typedef struct {
++    struct htp_thread_trace * traces;
++    float                   * dst;
++    const __fp16            * vtcm_gate;
++    const __fp16            * vtcm_up;
++    uint32_t                  n_rows;
++    uint32_t                  n_cols;
++    uint32_t                  dst_stride;
++    uint32_t                  dst_cols;
++    uint32_t                  n_tasks;
++    bool                      col_split;
++} hmx_nx_swiglu_out_state_t;
++
++static void hmx_nx_swiglu_out_worker_fn(unsigned int n, unsigned int i, void * data) {
++    (void) n;
++    const hmx_nx_swiglu_out_state_t * st = (const hmx_nx_swiglu_out_state_t *) data;
++    if (i >= st->n_tasks) return;
++    struct htp_thread_trace * tr = st->traces ? &st->traces[i] : NULL;
++    if (st->col_split) {
++        const uint32_t n_blocks = hmx_ceil_div(st->n_cols, HTP_MM_HMX_TILE_N_COLS);
++        const uint32_t base     = n_blocks / st->n_tasks;
++        const uint32_t rem      = n_blocks % st->n_tasks;
++        const uint32_t b0       = (i < rem) ? i * (base + 1u) : rem * (base + 1u) + (i - rem) * base;
++        const uint32_t b_cnt    = base + (i < rem ? 1u : 0u);
++        if (b_cnt == 0u) return;
++        const uint32_t c_first  = b0 * HTP_MM_HMX_TILE_N_COLS;
++        const uint32_t c_len    = hex_smin(b_cnt * HTP_MM_HMX_TILE_N_COLS, st->n_cols - c_first);
++        const int rem_dst_cols  = (int) st->dst_cols - (int) c_first;
++        if (rem_dst_cols <= 0) return;
++        if (tr) htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_O_PROC, (uint16_t) c_first);
++        hvx_hmx_tiles_swiglu_to_f32_col_chunk(
++            st->dst + c_first,
++            st->vtcm_gate + (size_t) b0 * HTP_MM_HMX_TILE_N_ELMS,
++            st->vtcm_up   + (size_t) b0 * HTP_MM_HMX_TILE_N_ELMS,
++            0u, st->n_rows, c_len, st->n_cols, st->dst_stride, (uint32_t) rem_dst_cols);
++        if (tr) htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_O_PROC, (uint16_t) c_first);
++        return;
++    }
++    const uint32_t n_pairs = (st->n_rows + 1u) / 2u;
++    const uint32_t base    = n_pairs / st->n_tasks;
++    const uint32_t rem     = n_pairs % st->n_tasks;
++    const uint32_t p0      = (i < rem) ? i * (base + 1u) : rem * (base + 1u) + (i - rem) * base;
++    const uint32_t p_cnt   = base + (i < rem ? 1u : 0u);
++    if (p_cnt == 0u) return;
++    const uint32_t r0  = p0 * 2u;
++    const uint32_t cnt = hex_smin(p_cnt * 2u, st->n_rows - r0);
++    if (tr) htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_O_PROC, (uint16_t) r0);
++    hvx_hmx_tiles_swiglu_to_f32_chunk(
++        st->dst + (size_t) r0 * st->dst_stride,
++        st->vtcm_gate, st->vtcm_up, r0, cnt, st->n_cols, st->dst_stride, st->dst_cols);
++    if (tr) htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_O_PROC, (uint16_t) r0);
++}
++
++static inline void hmx_nx_swiglu_store_chunk(
++        struct htp_context * ctx,
++        float * dst,
++        const __fp16 * vtcm_gate,
++        const __fp16 * vtcm_up,
++        uint32_t n_rows,
++        uint32_t n_cols,
++        uint32_t dst_stride,
++        uint32_t dst_cols,
++        int n_threads) {
++    if (n_rows == 0u || n_cols == 0u || dst_cols == 0u) return;
++    const uint32_t n_pairs  = (n_rows + 1u) / 2u;
++    const uint32_t n_blocks = hmx_ceil_div(n_cols, HTP_MM_HMX_TILE_N_COLS);
++    const bool col_split    = (n_threads > 1) && (n_pairs < (uint32_t) n_threads) && (n_blocks > n_pairs);
++    const uint32_t o_tasks  = col_split ? hex_smin((uint32_t) n_threads, n_blocks)
++                                        : hex_smin((uint32_t) n_threads, n_pairs);
++    hmx_nx_swiglu_out_state_t ost = {
++        .traces     = ctx->trace,
++        .dst        = dst,
++        .vtcm_gate  = vtcm_gate,
++        .vtcm_up    = vtcm_up,
++        .n_rows     = n_rows,
++        .n_cols     = n_cols,
++        .dst_stride = dst_stride,
++        .dst_cols   = dst_cols,
++        .n_tasks    = o_tasks,
++        .col_split  = col_split,
++    };
++    if (o_tasks <= 1u) {
++        hmx_nx_swiglu_out_worker_fn(1u, 0u, &ost);
++    } else {
++        worker_pool_run_func(ctx->worker_pool, hmx_nx_swiglu_out_worker_fn, &ost, o_tasks);
++    }
++}
++
++// HTP_MM_EPI_NX_SWIGLU: src0=gate_w, src1=up_w, src2=act -> dst0=swiglu(gate_w@act, up_w@act).
++// Supports 4-output-slot ({0,1}<->{2,3}) zero-bubble pipeline, 3-slot fallback, and 2-slot fallback,
++// with full 40-bit DMA64 addressing for gate_w, up_w, and act.
++static int hmx_mm_nx_swiglu_2d_f32(struct htp_ops_context * octx, const struct htp_mm_kernel_params * kparams) {
++    struct htp_context * ctx = octx->ctx;
++    struct htp_thread_trace * tr = &ctx->trace[0];
++    htp_trace_event_start(tr, HTP_TRACE_EVT_INIT, 0);
++
++    if (kparams->n_weights != 2u || !kparams->pipeline || !ctx->hmx_queue) {
++        htp_trace_event_stop(tr, HTP_TRACE_EVT_INIT, 0);
++        return HTP_STATUS_INVAL_PARAMS;
++    }
++
++    const struct htp_tensor * restrict gate_w = octx->src[0];
++    const struct htp_tensor * restrict up_w   = octx->src[1];
++    const struct htp_tensor * restrict act    = octx->src[2];
++    const struct htp_tensor * restrict dst    = octx->dsts[0];
++    if (!gate_w || !up_w || !act || !dst) {
++        htp_trace_event_stop(tr, HTP_TRACE_EVT_INIT, 0);
++        return HTP_STATUS_INVAL_PARAMS;
++    }
++    if (gate_w->type != up_w->type || dst->type != HTP_TYPE_F32) {
++        htp_trace_event_stop(tr, HTP_TRACE_EVT_INIT, 0);
++        return HTP_STATUS_NO_SUPPORT;
++    }
++    if (gate_w->type == HTP_TYPE_F16 &&
++        (((gate_w->flags | up_w->flags) & HTP_TENSOR_REPACK) != 0)) {
++        htp_trace_event_stop(tr, HTP_TRACE_EVT_INIT, 0);
++        return HTP_STATUS_NO_SUPPORT;
++    }
++    if (gate_w->ne[0] != up_w->ne[0] || gate_w->ne[1] != up_w->ne[1] ||
++        gate_w->ne[1] != dst->ne[0] ||
++        gate_w->ne[2] != 1u || gate_w->ne[3] != 1u ||
++        up_w->ne[2]   != 1u || up_w->ne[3]   != 1u) {
++        htp_trace_event_stop(tr, HTP_TRACE_EVT_INIT, 0);
++        return HTP_STATUS_INVAL_PARAMS;
++    }
++    if (htp_tensor_is_extended(dst) || (dst->data & (sizeof(float) - 1u)) != 0u) {
++        htp_trace_event_stop(tr, HTP_TRACE_EVT_INIT, 0);
++        return HTP_STATUS_NO_SUPPORT;
++    }
++
++    const int weight_type        = (int) gate_w->type;
++    const int k                  = (int) act->ne[0];
++    const int k_valid            = (int) act->ne[0];
++    const int n_ff               = (int) gate_w->ne[1];
++    const int m                  = (int) (act->ne[1] * act->ne[2] * act->ne[3]);
++    const uint32_t act_elem_size = (act->type == HTP_TYPE_F16) ? sizeof(__fp16) : sizeof(float);
++    const int act_stride         = (int) (act->nb[1] / act_elem_size);
++    const int dst_stride         = (int) (dst->nb[1] / sizeof(float));
++    const dma_addr_t act_dma_addr = act->data;
++
++    if ((k & 31) != 0 || (n_ff & 31) != 0 || (act_dma_addr & (VLEN - 1u)) != 0u) {
++        htp_trace_event_stop(tr, HTP_TRACE_EVT_INIT, 0);
++        return HTP_STATUS_NO_SUPPORT;
++    }
++
++    const size_t row_stride = htp_mm_get_tiled_row_stride(weight_type, k);
++    if (row_stride == 0) {
++        htp_trace_event_stop(tr, HTP_TRACE_EVT_INIT, 0);
++        return HTP_STATUS_NO_SUPPORT;
++    }
++
++    worker_callback_t dequant_worker_fn = NULL;
++    switch (weight_type) {
++        case HTP_TYPE_Q4_0:   dequant_worker_fn = dequantize_tiled_worker_loop_q4_0; break;
++        case HTP_TYPE_IQ4_NL: dequant_worker_fn = dequantize_tiled_worker_loop_iq4_nl; break;
++        case HTP_TYPE_Q4_1:
++        case HTP_TYPE_Q4_K:   dequant_worker_fn = dequantize_tiled_worker_loop_q4_1; break;
++        case HTP_TYPE_MXFP4:  dequant_worker_fn = dequantize_tiled_worker_loop_mxfp4; break;
++        case HTP_TYPE_Q8_0:   dequant_worker_fn = dequantize_tiled_worker_loop_q8_0; break;
++        case HTP_TYPE_Q5_K:   dequant_worker_fn = dequantize_tiled_worker_loop_q5_k; break;
++        case HTP_TYPE_Q6_K:   dequant_worker_fn = dequantize_tiled_worker_loop_q6_k; break;
++        case HTP_TYPE_Q3_K:   dequant_worker_fn = dequantize_tiled_worker_loop_q3_k; break;
++        case HTP_TYPE_Q2_K:   dequant_worker_fn = dequantize_tiled_worker_loop_q2_k; break;
++        case HTP_TYPE_F16:    dequant_worker_fn = convert_f16_worker_loop; break;
++        case HTP_TYPE_F32:    dequant_worker_fn = quantize_f32_worker_loop; break;
++        default:
++            htp_trace_event_stop(tr, HTP_TRACE_EVT_INIT, 0);
++            return HTP_STATUS_NO_SUPPORT;
++    }
++
++    const int n_k_tiles                       = k / HTP_MM_HMX_TILE_N_COLS;
++    const struct fastdiv_values n_k_tiles_div = init_fastdiv_values(n_k_tiles);
++    const bool is_quant                       = (weight_type != HTP_TYPE_F16 && weight_type != HTP_TYPE_F32);
++    const size_t vtcm_budget                  = ctx->vtcm_size;
++
++    const int m_chunk                         = kparams->m_chunk;
++    const int n_chunk                         = kparams->n_chunk;
++    const int n_threads                       = (int) octx->n_threads;
++    const int act_threads                     = kparams->n_act_threads;
++    const struct fastdiv_values * act_threads_div = &kparams->div_n_act_threads;
++    const struct fastdiv_values * k_div           = &kparams->div_ne00_padded;
++    const int tile_size                       = kparams->tile_size;
++    const int aligned_tile_size               = kparams->aligned_tile_size;
++    if (m_chunk <= 0 || n_chunk <= 0 || (n_chunk & 31) != 0) {
++        htp_trace_event_stop(tr, HTP_TRACE_EVT_INIT, 0);
++        return HTP_STATUS_INVAL_PARAMS;
++    }
++
++    struct htp_mm_hmx_nx_swiglu_layout S;
++    htp_mm_hmx_nx_swiglu_layout_build(
++        &S, weight_type, (uint32_t) k, (size_t) m_chunk, (size_t) n_chunk, (size_t) n_ff,
++        (uint32_t) act_threads, (uint32_t) aligned_tile_size, vtcm_budget);
++    if (S.n_out_slots == 0u) {
++        FARF(ERROR, "hmx-mm-nx-swiglu: VTCM overflow: used %zu budget %zu, m %d k %d n_ff %d mc %d nc %d",
++             S.base.total_bytes, vtcm_budget, m, k, n_ff, m_chunk, n_chunk);
++        htp_trace_event_stop(tr, HTP_TRACE_EVT_INIT, 0);
++        return HTP_STATUS_VTCM_TOO_SMALL;
++    }
++
++    const int  n_chunks  = hmx_ceil_div(n_ff, n_chunk);
++    const bool use_pipe4 = (S.n_out_slots == 4u) && (n_chunks >= 2);
++    const bool use_pipe3 = (S.n_out_slots == 3u) && (n_chunks >= 2);
++
++    uint8_t * const base      = (uint8_t *) ctx->vtcm_base;
++    void    * vtcm_raw[2]     = { VTCM_LAYOUT_PTR(void, base, S.base.off_weight[0]),
++                                  VTCM_LAYOUT_PTR(void, base, S.base.off_weight[1]) };
++    __fp16  * vtcm_w[2]       = { VTCM_LAYOUT_PTR(__fp16, base, S.base.off_scratch[0]),
++                                  VTCM_LAYOUT_PTR(__fp16, base, S.base.off_scratch[1]) };
++    __fp16  * vtcm_act        = VTCM_LAYOUT_PTR(__fp16, base, S.base.off_act);
++    float   * vtcm_act_f32    = VTCM_LAYOUT_PTR(float,  base, S.base.off_act_f32);
++    __fp16  * vtcm_out[4]     = {
++        VTCM_LAYOUT_PTR(__fp16, base, S.base.off_dst[0]),
++        VTCM_LAYOUT_PTR(__fp16, base, S.base.off_dst[1]),
++        (use_pipe4 || use_pipe3) ? VTCM_LAYOUT_PTR(__fp16, base, S.off_dst2) : NULL,
++        use_pipe4                ? VTCM_LAYOUT_PTR(__fp16, base, S.off_dst3) : NULL,
++    };
++    __fp16  * vtcm_scales     = VTCM_LAYOUT_PTR(__fp16, base, S.base.off_scales);
++    hmx_init_column_scales(vtcm_scales, Q6_V_vsplat_R(0x3c00));
++
++    int m_start = 0;
++    int m_rows  = m;
++    if (ctx->mdev.count > 1) {
++        const bool can_split = htp_tensor_can_row_partition(act, act_elem_size) &&
++                               htp_tensor_can_row_partition(dst, sizeof(float));
++        const struct htp_tensor_mdev_range range = htp_tensor_mdev_partition(
++            (uint32_t) m, can_split ? 1 : 0, ctx->mdev.idx, ctx->mdev.count, &ctx->mdev.count_div);
++        m_start = (int) range.start;
++        m_rows  = (int) range.count;
++    }
++
++    FARF(HIGH, "hmx-mm-nx-swiglu: m %d (%d..%d) k %d n_ff %d wtype %d mc %d nc %d slots %u vtcm %zu/%zu",
++         m, m_start, m_start + m_rows, k, n_ff, weight_type, m_chunk, n_chunk,
++         (unsigned) S.n_out_slots,
++         use_pipe4 ? S.pipe4_total_bytes : (use_pipe3 ? S.pipe3_total_bytes : S.base.total_bytes),
++         vtcm_budget);
++
++    htp_trace_event_stop(tr, HTP_TRACE_EVT_INIT, 0);
++    if (m_rows == 0 || n_chunks == 0) {
++        return HTP_STATUS_OK;
++    }
++
++    const uint32_t dma_dst_stride  = is_quant ? (uint32_t) aligned_tile_size : (uint32_t) row_stride;
++    const uint32_t dma_src_stride_g = is_quant ? (uint32_t) tile_size : (uint32_t) gate_w->nb[1];
++    const uint32_t dma_src_stride_u = is_quant ? (uint32_t) tile_size : (uint32_t) up_w->nb[1];
++    const uint32_t dma_width_bytes = is_quant ? (uint32_t) tile_size : (uint32_t) row_stride;
++    dma_queue * weight_dma         = ctx->dma[0];
++    float * const dst_ptr          = (float *) (uintptr_t) dst->data;
++    const uint64_t gate_stride     = (uint64_t) gate_w->nb[1];
++    const uint64_t up_stride       = (uint64_t) up_w->nb[1];
++
++    hmx_matmul_job_t jobs[2];
++    const size_t mr_end = (size_t) (m_start + m_rows);
++
++    for (size_t mr = (size_t) m_start; mr < mr_end; mr += (size_t) m_chunk) {
++        const size_t   n_rows   = hex_smin(mr_end - mr, (size_t) m_chunk);
++        const uint32_t n_rtiles = (uint32_t) hmx_ceil_div((int) n_rows, HTP_MM_HMX_TILE_N_ROWS);
++
++        struct activation_transfer_params act_params = {
++            .ctx                = ctx,
++            .dst                = vtcm_act,
++            .act_dma_addr       = act_dma_addr + (uint64_t) mr * (uint64_t) act_stride * act_elem_size,
++            .n_rows             = (int) n_rows,
++            .k_block            = k,
++            .k_stride           = act_stride,
++            .n_threads          = act_threads,
++            .act_threads_div    = act_threads_div,
++            .k_div              = k_div,
++            .k_valid            = k_valid,
++            .vtcm_f32_act       = vtcm_act_f32,
++            .vtcm_f32_act_bytes = S.base.act_f32_bytes,
++            .act_elem_size      = act_elem_size,
++        };
++        transfer_activation_chunk_threaded(&act_params);
++
++        if (use_pipe4 || use_pipe3) {
++            const size_t   n_cols0 = hex_smin((size_t) n_ff, (size_t) n_chunk);
++            const uint32_t h_dma0  = is_quant ? (uint32_t) (hmx_ceil_div((int) n_cols0, 32) * n_k_tiles) : (uint32_t) n_cols0;
++            dma_queue_push(weight_dma, dma_make_data(vtcm_raw[0], gate_w->data),
++                           dma_dst_stride, dma_src_stride_g, dma_width_bytes, h_dma0);
++            dma_queue_push(weight_dma, dma_make_data(vtcm_raw[1], up_w->data),
++                           dma_dst_stride, dma_src_stride_u, dma_width_bytes, h_dma0);
++
++            int    cur_g = 0, cur_u = 1, spare = 2;
++            int    prev_g = 0, prev_u = 1;
++            size_t prev_nc = 0, prev_n_cols = 0;
++
++            for (int i = 0; i < n_chunks; ++i) {
++                const size_t   nc       = (size_t) i * (size_t) n_chunk;
++                const size_t   n_cols   = hex_smin((size_t) n_ff - nc, (size_t) n_chunk);
++                const uint32_t n_ctiles = (uint32_t) hmx_ceil_div((int) n_cols, HTP_MM_HMX_TILE_N_COLS);
++
++                // 1. Pop gate_i, dequant into vtcm_w[0], prefetch gate_{i+1}
++                void * raw_g_cur = (void *) dma_queue_pop(weight_dma).dst;
++                dequantize_tiled_weight_chunk_to_fp16_tiles(
++                    ctx, vtcm_w[0], raw_g_cur, (int) n_cols, k, row_stride, weight_type,
++                    n_k_tiles, n_k_tiles_div, dequant_worker_fn, n_threads);
++                if (i + 1 < n_chunks) {
++                    const size_t   nc_nxt     = (size_t) (i + 1) * (size_t) n_chunk;
++                    const size_t   n_cols_nxt = hex_smin((size_t) n_ff - nc_nxt, (size_t) n_chunk);
++                    const uint32_t h_dma_nxt  = is_quant
++                        ? (uint32_t) (hmx_ceil_div((int) n_cols_nxt, 32) * n_k_tiles)
++                        : (uint32_t) n_cols_nxt;
++                    dma_queue_push(weight_dma,
++                                   dma_make_data(raw_g_cur, gate_w->data + (uint64_t) nc_nxt * gate_stride),
++                                   dma_dst_stride, dma_src_stride_g, dma_width_bytes, h_dma_nxt);
++                }
++
++                // 2. Submit HMX G_i -> vtcm_out[cur_g]
++                hmx_matmul_job_init(&jobs[0], vtcm_out[cur_g], vtcm_act, vtcm_w[0],
++                                    vtcm_scales, n_rtiles, n_ctiles, (uint32_t) n_k_tiles);
++                hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(hmx_matmul_worker_fn, &jobs[0]));
++
++                // 3. Wait HMX U_{i-1} (frees vtcm_w[1] & jobs[1], completes chunk i-1 outputs)
++                if (i > 0) {
++                    hmx_queue_pop(ctx->hmx_queue);
++                    if (!use_pipe4) {
++                        hmx_nx_swiglu_store_chunk(
++                            ctx,
++                            dst_ptr + mr * (size_t) dst_stride + prev_nc,
++                            vtcm_out[prev_g], vtcm_out[prev_u],
++                            (uint32_t) n_rows, (uint32_t) prev_n_cols,
++                            (uint32_t) dst_stride, (uint32_t) (n_ff - (int) prev_nc),
++                            n_threads);
++                    }
++                }
++
++                // 4. Pop up_i, dequant into vtcm_w[1], prefetch up_{i+1}
++                void * raw_u_cur = (void *) dma_queue_pop(weight_dma).dst;
++                dequantize_tiled_weight_chunk_to_fp16_tiles(
++                    ctx, vtcm_w[1], raw_u_cur, (int) n_cols, k, row_stride, weight_type,
++                    n_k_tiles, n_k_tiles_div, dequant_worker_fn, n_threads);
++                if (i + 1 < n_chunks) {
++                    const size_t   nc_nxt     = (size_t) (i + 1) * (size_t) n_chunk;
++                    const size_t   n_cols_nxt = hex_smin((size_t) n_ff - nc_nxt, (size_t) n_chunk);
++                    const uint32_t h_dma_nxt  = is_quant
++                        ? (uint32_t) (hmx_ceil_div((int) n_cols_nxt, 32) * n_k_tiles)
++                        : (uint32_t) n_cols_nxt;
++                    dma_queue_push(weight_dma,
++                                   dma_make_data(raw_u_cur, up_w->data + (uint64_t) nc_nxt * up_stride),
++                                   dma_dst_stride, dma_src_stride_u, dma_width_bytes, h_dma_nxt);
++                }
++
++                // 5. Submit HMX U_i -> vtcm_out[cur_u] (back-to-back behind G_i)
++                hmx_matmul_job_init(&jobs[1], vtcm_out[cur_u], vtcm_act, vtcm_w[1],
++                                    vtcm_scales, n_rtiles, n_ctiles, (uint32_t) n_k_tiles);
++                hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(hmx_matmul_worker_fn, &jobs[1]));
++
++                // 6. In 4-slot mode, overlap SwiGLU+store of chunk i-1 with BOTH G_i and U_i
++                if (i > 0 && use_pipe4) {
++                    hmx_nx_swiglu_store_chunk(
++                        ctx,
++                        dst_ptr + mr * (size_t) dst_stride + prev_nc,
++                        vtcm_out[prev_g], vtcm_out[prev_u],
++                        (uint32_t) n_rows, (uint32_t) prev_n_cols,
++                        (uint32_t) dst_stride, (uint32_t) (n_ff - (int) prev_nc),
++                        n_threads);
++                }
++
++                // 7. Wait HMX G_i (frees jobs[0] & vtcm_w[0] for chunk i+1)
++                hmx_queue_pop(ctx->hmx_queue);
++
++                prev_g      = cur_g;
++                prev_u      = cur_u;
++                prev_nc     = nc;
++                prev_n_cols = n_cols;
++
++                if (use_pipe4) {
++                    cur_g ^= 2;
++                    cur_u ^= 2;
++                } else {
++                    const int next_g = spare;
++                    const int next_u = cur_g;
++                    const int next_s = cur_u;
++                    cur_g = next_g;
++                    cur_u = next_u;
++                    spare = next_s;
++                }
++            }
++
++            // Epilogue: wait U_{last} and store final chunk
++            hmx_queue_pop(ctx->hmx_queue);
++            hmx_nx_swiglu_store_chunk(
++                ctx,
++                dst_ptr + mr * (size_t) dst_stride + prev_nc,
++                vtcm_out[prev_g], vtcm_out[prev_u],
++                (uint32_t) n_rows, (uint32_t) prev_n_cols,
++                (uint32_t) dst_stride, (uint32_t) (n_ff - (int) prev_nc),
++                n_threads);
++        } else {
++            // Single-chunk or 2-output-slot fallback
++            for (size_t nc = 0; nc < (size_t) n_ff; nc += (size_t) n_chunk) {
++                const size_t   n_cols   = hex_smin((size_t) n_ff - nc, (size_t) n_chunk);
++                const uint32_t n_ctiles = (uint32_t) hmx_ceil_div((int) n_cols, HTP_MM_HMX_TILE_N_COLS);
++                const uint32_t h_dma    = is_quant
++                    ? (uint32_t) (hmx_ceil_div((int) n_cols, 32) * n_k_tiles)
++                    : (uint32_t) n_cols;
++
++                dma_queue_push(weight_dma,
++                               dma_make_data(vtcm_raw[0], gate_w->data + (uint64_t) nc * gate_stride),
++                               dma_dst_stride, dma_src_stride_g, dma_width_bytes, h_dma);
++                dma_queue_push(weight_dma,
++                               dma_make_data(vtcm_raw[1], up_w->data + (uint64_t) nc * up_stride),
++                               dma_dst_stride, dma_src_stride_u, dma_width_bytes, h_dma);
++
++                void * raw0 = (void *) dma_queue_pop(weight_dma).dst;
++                dequantize_tiled_weight_chunk_to_fp16_tiles(
++                    ctx, vtcm_w[0], raw0, (int) n_cols, k, row_stride, weight_type,
++                    n_k_tiles, n_k_tiles_div, dequant_worker_fn, n_threads);
++                hmx_matmul_job_init(&jobs[0], vtcm_out[0], vtcm_act, vtcm_w[0],
++                                    vtcm_scales, n_rtiles, n_ctiles, (uint32_t) n_k_tiles);
++                hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(hmx_matmul_worker_fn, &jobs[0]));
++
++                void * raw1 = (void *) dma_queue_pop(weight_dma).dst;
++                dequantize_tiled_weight_chunk_to_fp16_tiles(
++                    ctx, vtcm_w[1], raw1, (int) n_cols, k, row_stride, weight_type,
++                    n_k_tiles, n_k_tiles_div, dequant_worker_fn, n_threads);
++                hmx_matmul_job_init(&jobs[1], vtcm_out[1], vtcm_act, vtcm_w[1],
++                                    vtcm_scales, n_rtiles, n_ctiles, (uint32_t) n_k_tiles);
++                hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(hmx_matmul_worker_fn, &jobs[1]));
++
++                hmx_queue_pop(ctx->hmx_queue);
++                hmx_queue_pop(ctx->hmx_queue);
++
++                hmx_nx_swiglu_store_chunk(
++                    ctx,
++                    dst_ptr + mr * (size_t) dst_stride + nc,
++                    vtcm_out[0], vtcm_out[1],
++                    (uint32_t) n_rows, (uint32_t) n_cols,
++                    (uint32_t) dst_stride, (uint32_t) (n_ff - (int) nc),
++                    n_threads);
++            }
++        }
++    }
++
++    return HTP_STATUS_OK;
++}
++
+ static inline dma_addr_t hmx_mm_weight_batch_data(const hmx_mm_f16_f32_batched_params_t *params,
+                                                          int dst_b2, int dst_b3) {
+     const size_t b2_idx = (params->r2 <= 1) ? (size_t) dst_b2 : (size_t) fastdiv((uint32_t) dst_b2, &params->div_r2);
+@@ -5397,6 +5834,9 @@ static int op_matmul_nx_impl(struct htp_ops_context * octx) {
+     }
+ 
+     if (kparams->n_hmx) {
++        if (kparams->epi_mode == HTP_MM_EPI_NX_SWIGLU) {
++            return hmx_mm_nx_swiglu_2d_f32(octx, kparams);
++        }
+         return hmx_mm_nx_2d_f32(octx, kparams);
+     }
+ 
+@@ -5532,9 +5972,11 @@ int op_matmul_nx(struct htp_ops_context * octx) {
+         htp_mm_tensor_collapse_rows(&act_collapsed, act, s1);
+         octx->src[n_weights] = &act_collapsed;
+ 
+-        for (uint32_t p = 0; p < n_weights; p++) {
++        const uint32_t n_dsts = (kparams->epi_mode == HTP_MM_EPI_NX_SWIGLU) ? 1u : n_weights;
++        for (uint32_t p = 0; p < n_dsts; p++) {
+             orig_dsts[p] = octx->dsts[p];
+             const struct htp_tensor * d = octx->dsts[p];
++            if (!d) continue;
+             const uint32_t sd = (d->ne[1] > 1) ? d->nb[1] : ((d->ne[2] > 1) ? d->nb[2] : d->nb[3]);
+             htp_mm_tensor_collapse_rows(&dsts_collapsed[p], d, sd);
+             octx->dsts[p] = &dsts_collapsed[p];
+@@ -5543,7 +5985,7 @@ int op_matmul_nx(struct htp_ops_context * octx) {
+         const int status = op_matmul_nx_impl(octx);
+ 
+         octx->src[n_weights] = act;
+-        for (uint32_t p = 0; p < n_weights; p++) {
++        for (uint32_t p = 0; p < n_dsts; p++) {
+             octx->dsts[p] = orig_dsts[p];
+         }
+         return status;
+diff --git a/ggml/src/ggml-hexagon/htp/matmul-ops.h b/ggml/src/ggml-hexagon/htp/matmul-ops.h
+index 9fa707f..348c3e6 100644
+--- a/ggml/src/ggml-hexagon/htp/matmul-ops.h
++++ b/ggml/src/ggml-hexagon/htp/matmul-ops.h
+@@ -177,6 +177,9 @@ enum htp_mm_epi_mode {
+     HTP_MM_EPI_QK_RMS_ROPE = 3,
+     // Same as QK_RMS_ROPE with v columns written directly to dst_v F16.
+     HTP_MM_EPI_QK_RMS_ROPE_V_F16 = 4,
++    // Fused 2-way MUL_MAT_NX (src0=gate_w, src1=up_w, src2=act) with in-VTCM
++    // SwiGLU activation written directly to dst0 (F32).
++    HTP_MM_EPI_NX_SWIGLU = 5,
+ };
+ 
+ // Op-specific struct for precomputed matmul params
+@@ -632,6 +635,49 @@ static inline void htp_mm_hmx_vtcm_layout_build(
+     L->total_bytes = off;
+ }
+ 
++// Multi-chunk VTCM layout for HTP_MM_EPI_NX_SWIGLU on HTP_MM_KERNEL_HMX_2D.
++// Extends the base 2-output-slot pipelined layout with a 3rd and 4th HMX output
++// buffer so SwiGLU+store of chunk i-1 overlaps with G_i and U_i back-to-back.
++struct htp_mm_hmx_nx_swiglu_layout {
++    struct htp_mm_hmx_vtcm_layout base;
++    size_t   off_dst2;
++    size_t   off_dst3;
++    size_t   pipe3_total_bytes;
++    size_t   pipe4_total_bytes;
++    uint8_t  n_out_slots; // 4, 3, or 2 (0 if base does not fit vtcm_budget)
++};
++
++static inline void htp_mm_hmx_nx_swiglu_layout_build(
++    struct htp_mm_hmx_nx_swiglu_layout * S,
++    int wtype,
++    uint32_t k,
++    size_t mc,
++    size_t nc,
++    size_t n_ff,
++    uint32_t act_threads,
++    uint32_t aligned_tile_size,
++    size_t vtcm_budget
++) {
++    htp_mm_hmx_vtcm_layout_build(
++        &S->base, HTP_MM_KERNEL_HMX_2D, wtype, k, mc, nc, 1u, true,
++        act_threads, aligned_tile_size, 0u, false);
++    S->off_dst2          = hex_align_up(S->base.total_bytes, HTP_MM_HMX_TILE_SIZE);
++    S->pipe3_total_bytes = S->off_dst2 + S->base.output_area_bytes;
++    S->off_dst3          = hex_align_up(S->pipe3_total_bytes, HTP_MM_HMX_TILE_SIZE);
++    S->pipe4_total_bytes = S->off_dst3 + S->base.output_area_bytes;
++
++    const bool multi_chunk = (n_ff > nc);
++    if (S->base.total_bytes > vtcm_budget) {
++        S->n_out_slots = 0u;
++    } else if (multi_chunk && S->pipe4_total_bytes <= vtcm_budget) {
++        S->n_out_slots = 4u;
++    } else if (multi_chunk && S->pipe3_total_bytes <= vtcm_budget) {
++        S->n_out_slots = 3u;
++    } else {
++        S->n_out_slots = 2u;
++    }
++}
++
+ static inline void htp_mm_hvx_vtcm_layout_build(
+     struct htp_mm_hvx_vtcm_layout * L,
+     int kernel_type,
+diff --git a/src/core/compute_workspace.cpp b/src/core/compute_workspace.cpp
+index e19bdc6..989292c 100644
+--- a/src/core/compute_workspace.cpp
++++ b/src/core/compute_workspace.cpp
+@@ -210,6 +210,7 @@ namespace sd {
+             }
+             const bool trace = getenv("SD_WORKSPACE_TRACE") != nullptr;
+             auto signature = ggml_graph_cut::graph_layout(graph, true, true);
++            signature.push_back(sd_get_backend_eval_callback() != nullptr ? 1ULL : 0ULL);
+             if (signature != reservation_) {
+                 if (release_fence_) {
+                     release_fence_();
+@@ -331,6 +332,33 @@ namespace sd {
+         for (int i = 0; i < graph->n_leafs; ++i) {
+             copy_graph->leafs[i] = copies.at(graph->leafs[i]);
+         }
++        // Mirror build_segment_graph(): ggml_new_graph_custom + direct array
++        // population leaves visited_hash_set and use_counts empty, causing
++        // backend graph_optimize passes that consult ggml_node_get_use_count()
++        // to see zero uses and diverge between measure() and allocate().
++        ggml_hash_set_reset(&copy_graph->visited_hash_set);
++        memset(copy_graph->use_counts, 0,
++               copy_graph->visited_hash_set.size * sizeof(int32_t));
++        for (int i = 0; i < copy_graph->n_leafs; ++i) {
++            ggml_hash_find_or_insert(&copy_graph->visited_hash_set, copy_graph->leafs[i]);
++        }
++        for (int i = 0; i < copy_graph->n_nodes; ++i) {
++            ggml_hash_find_or_insert(&copy_graph->visited_hash_set, copy_graph->nodes[i]);
++        }
++        for (int i = 0; i < copy_graph->n_nodes; ++i) {
++            ggml_tensor* node = copy_graph->nodes[i];
++            for (int s = 0; s < GGML_MAX_SRC; ++s) {
++                ggml_tensor* src = node->src[s];
++                if (src == nullptr) {
++                    continue;
++                }
++                const size_t pos = ggml_hash_find(&copy_graph->visited_hash_set, src);
++                if (pos != GGML_HASHSET_FULL &&
++                    ggml_bitset_get(copy_graph->visited_hash_set.used, pos)) {
++                    copy_graph->use_counts[pos]++;
++                }
++            }
++        }
+         Measurement result;
+         result.scheduler = true;
+         auto scheduler   = make_scheduler(graph_size);
+diff --git a/src/core/ggml_graph_cut.cpp b/src/core/ggml_graph_cut.cpp
+index 2777c22..d16d0d9 100644
+--- a/src/core/ggml_graph_cut.cpp
++++ b/src/core/ggml_graph_cut.cpp
+@@ -712,6 +712,7 @@ namespace sd::ggml_graph_cut {
+             }
+         };
+         params.user_data = &deps;
++        params.preserve_intermediates = (sd_get_backend_eval_callback() != nullptr);
+         ggml_backend_graph_alloc_deps(backend, graph, &params);
+         if (deps.empty()) {
+             return true;
+diff --git a/src/model/diffusion/krea2.hpp b/src/model/diffusion/krea2.hpp
+index 1558e4e..5bde8ba 100644
+--- a/src/model/diffusion/krea2.hpp
++++ b/src/model/diffusion/krea2.hpp
+@@ -187,7 +187,7 @@ namespace Krea2 {
+             if (ctx->weight_adapter) {
+                 scale = ctx->weight_adapter->patch_weight(ctx->ggml_ctx, ctx->backend, scale, prefix + "scale.weight");
+             }
+-            scale = ggml_add(ctx->ggml_ctx, scale, ggml_ext_ones(ctx->ggml_ctx, scale->ne[0], 1, 1, 1));
++            scale = ggml_scale_bias(ctx->ggml_ctx, scale, 1.0f, 1.0f);
+             x     = ggml_rms_norm(ctx->ggml_ctx, x, eps);
+             x     = ggml_mul_inplace(ctx->ggml_ctx, x, scale);
+             return x;
+@@ -208,9 +208,9 @@ namespace Krea2 {
+             auto up   = std::dynamic_pointer_cast<Linear>(blocks["up"]);
+             auto down = std::dynamic_pointer_cast<Linear>(blocks["down"]);
+ 
+-            auto gated = ggml_silu(ctx->ggml_ctx, gate->forward(ctx, x));
+-            auto up_x  = up->forward(ctx, x);
+-            x          = ggml_mul(ctx->ggml_ctx, gated, up_x);
++            auto gate_x = gate->forward(ctx, x);
++            auto up_x   = up->forward(ctx, x);
++            x           = ggml_swiglu_split(ctx->ggml_ctx, gate_x, up_x);
+             return down->forward(ctx, x);
+         }
+     };
+@@ -318,9 +318,12 @@ namespace Krea2 {
+             if (ctx->weight_adapter) {
+                 lin = ctx->weight_adapter->patch_weight(ctx->ggml_ctx, ctx->backend, lin, prefix + "lin.weight");
+             }
+-            lin      = ggml_repeat(ctx->ggml_ctx, lin, vec);
++            if (!ggml_are_same_shape(lin, vec)) {
++                lin = ggml_repeat(ctx->ggml_ctx, lin, vec);
++            }
+             auto out = ggml_add(ctx->ggml_ctx, vec, lin);
+-            return ggml_ext_chunk(ctx->ggml_ctx, out, 6, 0);
++            const bool single_row = (out->ne[1] == 1 && out->ne[2] == 1 && out->ne[3] == 1);
++            return ggml_ext_chunk(ctx->ggml_ctx, out, 6, 0, !single_row);
+         }
+     };
+ 
+@@ -345,7 +348,8 @@ namespace Krea2 {
+                 lin = ctx->weight_adapter->patch_weight(ctx->ggml_ctx, ctx->backend, lin, prefix + "lin.weight");
+             }
+             auto out = ggml_add(ctx->ggml_ctx, lin, vec);
+-            return ggml_ext_chunk(ctx->ggml_ctx, out, 2, 1);
++            const bool single_batch = (out->ne[2] == 1 && out->ne[3] == 1);
++            return ggml_ext_chunk(ctx->ggml_ctx, out, 2, 1, !single_batch);
+         }
+     };
+ 
+diff --git a/ggml/src/ggml-hexagon/htp/htp-ops.h b/ggml/src/ggml-hexagon/htp/htp-ops.h
+index 8506438..b9c30f1 100644
+--- a/ggml/src/ggml-hexagon/htp/htp-ops.h
++++ b/ggml/src/ggml-hexagon/htp/htp-ops.h
+@@ -298,5 +298,5 @@ struct htp_opbatch_rsp {
+ // Wire ABI version for host/skel pairing of the vendored imagegen HTP skeleton.
+ // Bump whenever IDL methods, custom opcodes, or descriptor layouts change.
+-#define HTP_IMG_IFACE_ABI_VERSION 1u
+-
++// Keep this version in lockstep with the skel descriptor layout.
++#define HTP_IMG_IFACE_ABI_VERSION 2u
+ #endif /* HTP_OPS_H */
+
+diff --git a/ggml/src/ggml-hexagon/htp/cpy-ops.c b/ggml/src/ggml-hexagon/htp/cpy-ops.c
+--- a/ggml/src/ggml-hexagon/htp/cpy-ops.c
++++ b/ggml/src/ggml-hexagon/htp/cpy-ops.c
+@@ -749,6 +749,10 @@ static void cpy_thread_transpose(struct htp_ops_context * octx, uint32_t t0, uint32_t t1) {
+         htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) (t0 + i));
+         for (uint32_t rb = 0; rb < n0; rb += epv) {
+             const uint32_t  mu = (MIN(epv, n0 - rb) - 1) * p->in_stride + es - 1;
++            if (mu > UINT16_MAX) {
++                htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) (t0 + i));
++                return;
++            }
+             uint8_t *       d  = out + rb * es;
+             const uint8_t * s  = in + rb * p->in_stride;
+             if (es != 2) {
