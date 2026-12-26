@@ -121,8 +121,8 @@ if (LLAMA_BUILD_TESTS)
     add_executable(test-mtmd-audio-reload test/test-mtmd-audio-reload.cpp)
     target_link_libraries(test-mtmd-audio-reload PRIVATE mtmd)
     target_compile_features(test-mtmd-audio-reload PRIVATE cxx_std_17)
-    add_test(NAME mtmd-audio-reload-state COMMAND test-mtmd-audio-reload)
-    set_tests_properties(mtmd-audio-reload-state PROPERTIES LABELS "main;mtmd" TIMEOUT 30)
+    add_test(NAME test-mtmd-audio-reload COMMAND test-mtmd-audio-reload)
+    set_tests_properties(test-mtmd-audio-reload PROPERTIES LABELS "main;mtmd;mobi-l0;mobi-asan" TIMEOUT 30)
 endif()
 
 # mtmd-debug tool
