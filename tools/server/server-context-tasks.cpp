@@ -11,6 +11,88 @@
 #include <memory>
 #include <utility>
 
+// The sequence writer publishes a single file by rename. When a draft is
+// involved, keep the original target and draft recoverable until both writes
+// have succeeded. Slot actions are serialized by the server worker.
+static size_t save_slot_files(const server_slot & slot, const std::string & path, bool save_draft, bool require_draft) {
+    namespace fs = std::filesystem;
+    const auto & tokens = slot.prompt.tokens.get_tokens();
+    const auto write = [&](llama_context * ctx, const std::string & file) {
+        return llama_state_seq_save_file(ctx, file.c_str(), slot.id, tokens.data(), tokens.size());
+    };
+
+    const std::string draft = path + ".dft";
+    std::error_code ec;
+    const auto status = fs::symlink_status(draft, ec);
+    if (ec && ec != std::errc::no_such_file_or_directory) {
+        return 0;
+    }
+    const bool had_draft = fs::exists(status);
+    if (!save_draft && !had_draft) {
+        return write(slot.ctx_tgt, path);
+    }
+    if (had_draft && !fs::is_regular_file(status)) {
+        return 0;
+    }
+    if (had_draft && !slot.ctx_dft) {
+        // A target-only server may overwrite a previously paired slot. Do not
+        // remove an unrelated neighbor just because its name ends in ".dft".
+        auto is_sequence = [](const std::string & file) {
+            uint32_t magic = 0;
+            std::ifstream in(file, std::ios::binary);
+            return in.read(reinterpret_cast<char *>(&magic), sizeof(magic)) && magic == LLAMA_STATE_SEQ_MAGIC;
+        };
+        if (!is_sequence(path) || !is_sequence(draft)) {
+            return 0;
+        }
+    }
+
+    const auto dir = fs::path(path).parent_path() / (".slot-save-" + std::to_string(ggml_time_us()));
+    const auto staged = (dir / "target").string();
+    const auto previous = dir / "previous";
+    if (!fs::create_directory(dir, ec)) {
+        return 0;
+    }
+    const size_t bytes = write(slot.ctx_tgt, staged);
+    if (!bytes) {
+        fs::remove(dir, ec);
+        return 0;
+    }
+
+    if (had_draft) {
+        fs::rename(draft, previous, ec);
+        if (ec) {
+            fs::remove(staged, ec);
+            fs::remove(dir, ec);
+            return 0;
+        }
+    }
+    const bool wrote_draft = save_draft && write(slot.ctx_dft, draft) != 0;
+    bool published = false;
+    if (wrote_draft || !require_draft) {
+        fs::rename(staged, path, ec);
+        published = !ec;
+    }
+    if (published) {
+        if (had_draft) {
+            fs::remove(previous, ec);
+        }
+    } else {
+        if (wrote_draft) {
+            fs::remove(draft, ec);
+        }
+        if (had_draft) {
+            fs::rename(previous, draft, ec);
+            if (ec) {
+                SRV_ERR("could not restore previous draft from %s\n", previous.string().c_str());
+            }
+        }
+        fs::remove(staged, ec);
+    }
+    fs::remove(dir, ec); // keep the backup if rollback failed
+    return published ? bytes : 0;
+}
+
 void server_context_impl::process_single_task(server_task && task) {
     switch (task.type) {
         case SERVER_TASK_TYPE_COMPLETION:
@@ -178,27 +260,10 @@ void server_context_impl::process_single_task(server_task && task) {
                     break;
                 }
 
-                const llama_tokens & tokens = slot->prompt.tokens.get_tokens();
-                const size_t nwrite = llama_state_seq_save_file(ctx_tgt, filepath.c_str(), slot->id, tokens.data(), token_count);
+                const size_t nwrite = save_slot_files(*slot, filepath, save_draft, require_draft);
                 if (nwrite == 0) {
                     send_error(task, "Unable to save slot: failed to write the sequence state", ERROR_TYPE_SERVER);
                     break;
-                }
-                if (ctx_dft) {
-                    const std::string dft_path = filepath + ".dft";
-                    const bool wrote_draft = save_draft && llama_state_seq_save_file(
-                            ctx_dft.get(), dft_path.c_str(), slot->id, tokens.data(), token_count) > 0;
-                    if (!wrote_draft) {
-                        // An optional draft may be omitted, but a previous file beside
-                        // the new target would make this save unusable on restore.
-                        std::error_code ec;
-                        const bool stale = std::filesystem::is_regular_file(dft_path, ec) &&
-                                std::remove(dft_path.c_str()) != 0;
-                        if (require_draft || stale) {
-                            send_error(task, "Unable to save slot: failed to update the draft state", ERROR_TYPE_SERVER);
-                            break;
-                        }
-                    }
                 }
 
                 const int64_t t_end = ggml_time_us();
