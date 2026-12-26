@@ -1,5 +1,7 @@
 package com.mobiinfer.demo
 
+import android.graphics.Bitmap
+import android.net.Uri
 import android.os.SystemClock
 import android.view.View
 import android.view.inspector.WindowInspector
@@ -12,6 +14,7 @@ import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.filters.SdkSuppress
 import androidx.test.platform.app.InstrumentationRegistry
+import java.io.File
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.awaitCancellation
@@ -229,6 +232,101 @@ class ConversationInlineSendTest {
             assertEquals(listOf(1L, 2L), ConversationStore.load(app, a).map { it.id })
         } finally {
             resume.complete(Unit)
+        }
+    }
+
+    private fun MainActivity.media() =
+        (field("chatMediaCoordinatorDelegate").get(this) as Lazy<*>).value as ChatMediaCoordinator
+
+    @Test
+    fun cancellingImageBeforeHandoffKeepsItOutOfReplay() = withChats { scenario ->
+        val file = File.createTempFile("cancel-image", ".png", app.cacheDir)
+        val bitmap = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888)
+        try {
+            file.outputStream().use { check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) }
+            val uri = Uri.fromFile(file)
+            val image = MediaAttachmentHelper.prepareImage(app, uri, "Cancelled image")
+            scenario.onActivity {
+                val media = it.media()
+                val id = media.addImageUserMessage(uri, image)
+                media.handleSelectedImage(uri, image.prompt, image, id, persistUriPermission = false)
+                // Cancel in the same UI dispatch, before an IO completion can send the prompt.
+                media.cancelActiveImagePrefill()
+                val cancelled = it.messages().filterIsInstance<ChatMessage.UserMessage>().last()
+                assertEquals(id, cancelled.id)
+                assertFalse(cancelled.isPrefilling)
+                assertTrue(cancelled.excludeFromHistory)
+                it.call("openConversation", b, false, false)
+            }
+            scenario.awaitChat(b)
+            drainWrites()
+            assertEquals(listOf("A 1"), ConversationStore.toHistoryTurns(ConversationStore.load(app, a)).map { it.text })
+        } finally {
+            bitmap.recycle()
+            file.delete()
+        }
+    }
+
+    @Test
+    fun savedImageFromFailedLoadIsNotReplayed() = checkPendingImage(failLoad = true)
+
+    @Test
+    fun imageUnsupportedAfterLoadStaysOutOfHistory() = checkPendingImage(failLoad = false)
+
+    private fun checkPendingImage(failLoad: Boolean) = withChats { scenario ->
+        val prompt = "What is in the picture?"
+        val file = File.createTempFile("pending-image", ".png", app.cacheDir)
+        val bitmap = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888)
+        val entered = CompletableDeferred<Unit>()
+        val resume = CompletableDeferred<Unit>()
+        var inline: Job? = null
+        try {
+            file.outputStream().use { check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) }
+            scenario.onActivity { activity ->
+                activity.media().pendingImageSubmission = PendingImageSubmission(
+                    uri = Uri.fromFile(file),
+                    prompt = prompt,
+                    fromShare = false,
+                    rawUserInput = prompt,
+                    stagedPreview = null,
+                )
+                inline = activity.modelSessionCoordinator.loadModelThenSend(
+                    loadWeights = { _, _ ->
+                        entered.complete(Unit)
+                        resume.await()
+                        if (failLoad) error("Simulated load failure")
+                    },
+                    preparePrompt = {},
+                    replayHistory = {},
+                )
+            }
+            runBlocking { withTimeout(10_000) { entered.await() } }
+            scenario.moveToState(Lifecycle.State.CREATED)
+            drainWrites()
+            val saved = ConversationStore.load(app, a)
+            assertEquals(listOf(1L, 2L), saved.map { it.id })
+            scenario.moveToState(Lifecycle.State.RESUMED)
+            resume.complete(Unit)
+            runBlocking { withTimeout(10_000) { requireNotNull(inline).join() } }
+            assertEquals(listOf("A 1"), ConversationStore.toHistoryTurns(saved).map { it.text })
+            scenario.onActivity {
+                if (failLoad) {
+                    assertEquals(prompt, it.findViewById<EditText>(R.id.et_input).text.toString())
+                } else {
+                    val image = it.messages().filterIsInstance<ChatMessage.UserMessage>().last()
+                    assertEquals(prompt, image.text)
+                    assertFalse(image.isPrefilling)
+                    assertTrue(image.excludeFromHistory)
+                }
+                it.call("openConversation", b, false, false)
+            }
+            scenario.awaitChat(b)
+            drainWrites()
+            assertEquals(listOf("A 1"), ConversationStore.toHistoryTurns(ConversationStore.load(app, a)).map { it.text })
+        } finally {
+            resume.complete(Unit)
+            bitmap.recycle()
+            file.delete()
         }
     }
 

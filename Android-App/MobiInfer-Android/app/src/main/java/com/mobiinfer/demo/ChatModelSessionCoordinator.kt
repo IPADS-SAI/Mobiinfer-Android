@@ -560,7 +560,7 @@ internal class ChatModelSessionCoordinator(
                     if (pendingImage != null && preparedImage != null) {
                         val activeMedia = chatMediaCoordinatorProvider()
                         if (!engine.isVisionSupported) {
-                            imageMessageId?.let { activeMedia.setImagePrefilling(it, false) }
+                            imageMessageId?.let { activeMedia.finishImagePrefill(it, accepted = false) }
                             onEnableInput(true)
                             Toast.makeText(
                                 activity,
