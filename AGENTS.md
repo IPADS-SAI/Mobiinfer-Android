@@ -46,3 +46,4 @@ To conserve context space, load these resources as needed:
 - [Jinja engine](common/jinja/README.md)
 - [How to add a new model](docs/development/HOWTO-add-model.md)
 - [PR template](.github/pull_request_template.md)
+- [Negative results & hardware invariants](docs/mobiinfer-negative-results.md) - verified dead ends, falsified hypotheses, and hard engine/HTP/UFS invariants

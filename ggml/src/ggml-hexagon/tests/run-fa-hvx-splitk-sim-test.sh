@@ -93,7 +93,7 @@ void work_queue_run(work_queue_t q, work_queue_func_t fn, void * d, unsigned int
 void hmx_queue_push(hmx_queue_t q, hmx_queue_desc_t d);
 void hmx_queue_pop(hmx_queue_t q);
 typedef struct { uint8_t * base; size_t slot; uint32_t sz; uint32_t idx; } dma_cache_fa;
-typedef struct { uint8_t * base; size_t slot; uint32_t sz; uint32_t tags[128]; } dma_cache_dm;
+typedef struct { uint8_t * base; size_t slot; uint32_t sz; dma_addr_t tags[128]; } dma_cache_dm;
 static inline void dma_cache_fa_init(dma_cache_fa * c, uint8_t * b, size_t s, uint32_t n) { c->base = b; c->slot = s; c->sz = n; c->idx = 0; }
 static inline void dma_cache_fa_push(dma_queue * q, dma_cache_fa * c, dma_addr_t src, size_t ds, size_t ss, size_t w, size_t h) {
     uint8_t * dst = c->base + (c->idx % c->sz) * c->slot;
@@ -102,13 +102,14 @@ static inline void dma_cache_fa_push(dma_queue * q, dma_cache_fa * c, dma_addr_t
 }
 static inline void dma_cache_dm_init(dma_cache_dm * c, uint8_t * b, size_t s, uint32_t n) {
     c->base = b; c->slot = s; c->sz = n;
-    for (uint32_t i = 0; i < 128u; ++i) c->tags[i] = 0xFFFFFFFFu;
+    for (uint32_t i = 0; i < 128u; ++i) c->tags[i] = 0;
 }
 static inline void dma_cache_dm_push(dma_queue * q, dma_cache_dm * c, uint32_t k, dma_addr_t src, size_t ds, size_t ss, size_t w, size_t h) {
     const uint32_t slot = k % c->sz;
     uint8_t * dst = c->base + (size_t) slot * c->slot;
-    if (c->tags[slot] != k) {
-        c->tags[slot] = k;
+    // Match dma-queue.h: a slot is a hit only for the same source address.
+    if (c->tags[slot] != src) {
+        c->tags[slot] = src;
         dma_queue_push(q, dma_make_data(dst, src), ds, ss, w, h);
     } else {
         q->r[q->t & 255u] = dma_make_data(dst, src);
@@ -163,11 +164,24 @@ for ARCH in $ARCHS; do
     "$HBIN/hexagon-llvm-objdump" -d "$BIN" | python3 -c "
 import sys, re
 want = {
+    'fa_hvx_dot_4q_rx64_d128',
+    'fa_hvx_dot_4q_rx64_d64',
+    'fa_hvx_qk_block_group',
+    'fa_hvx_dot_f16_rx32_store',
+    'fa_hvx_pack_f32x2_to_f16_slot',
+    'fa_hvx_softmax_1h',
+    'fa_hvx_softmax_2h',
+    'fa_hvx_exp2_ms_2h',
+    'fa_hvx_v_acc_dealt_2h_d128',
+    'fa_hvx_v_acc_dealt_2h_d64',
+    'fa_hvx_v_acc_dealt_1h',
+    'fa_hvx_undeal_vkq32',
     'fa_hvx_zero_f32_aa',
     'fa_hvx_acc_weighted_f32_aa',
     'fa_hvx_finalize_and_store_row',
     'flash_attn_ext_f16_kvgroup_thread',
     'flash_attn_ext_f16_merge_thread',
+    'flash_attn_ext_f16_thread',
 }
 cur = None; vsp = pkts = bad5082 = 0; frame = '0x0'; seen = set(); errs = 0
 def flush():

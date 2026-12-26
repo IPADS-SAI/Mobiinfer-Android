@@ -78,12 +78,15 @@ SKIP_PYTHON=0
 HTP_LIB_DIR="$REPO_ROOT/Android-App/MobiInfer-Android/app/src/main/jniLibs/arm64-v8a"
 HTP_ARCHS="v73,v75,v79,v81,v85"
 OBJDUMP_BIN=""
+L1_SIM=0
+L1_SIM_JOBS="8"
 
 SERIAL="${ANDROID_SERIAL:-}"
 ADB_PORT="${ANDROID_ADB_SERVER_PORT:-5037}"
 OUT_DIR=""
 
-# L2 (KV-first elastic pressure) options
+# L2 (KV-first elastic pressure & device regression) options
+L2_SUITE=""
 L2_ARM="B"
 L2_ARM_LABEL="B_kv_first"
 L2_MODEL="qwen4-35b-a3b-q2k"
@@ -133,11 +136,16 @@ L1 (HTP ABI / ELF Gate) options:
                            (default: Android-App/MobiInfer-Android/app/src/main/jniLibs/arm64-v8a)
   --htp-archs <csv>        Architectures to audit (default: v73,v75,v79,v81,v85)
   --objdump <path>         Path to hexagon-llvm-objdump (auto-detected via HEXAGON_TOOLS_ROOT/PATH)
+  --sim                    Discover & run ggml/src/ggml-hexagon/tests/run-*-sim-test.sh in parallel
+                           when HEXAGON_SDK_ROOT is set (skips gracefully if SDK is missing)
+  --sim-jobs <n>           Parallel jobs for L1 --sim scripts (default: 8)
 
-L2 (Device Elastic Pressure Gate) & L3 (Device Coexistence Gate) options:
+L2 (Device Elastic Pressure / Device Regression Gate) & L3 (Device Coexistence Gate) options:
   --serial <serial>        ADB device serial (default: $ANDROID_SERIAL)
   --adb-port <port>        ADB server port (default: ${ANDROID_ADB_SERVER_PORT:-5037})
   --out-dir <dir>          Host artifact output directory (required for L2/L3 execution)
+  --l2-suite <suite>       Delegate L2 to bench/device_regress/run_device_regress.py
+                           (quick|text_spec|longctx_kvsnap|vlm|imagegen|android_ui|full)
   --kv-arm <A|B>           L2 arm selector (default: B)
   --kv-arm-label <label>   L2 arm label (default: B_kv_first)
   --kv-model <id>          L2 model identifier (default: qwen4-35b-a3b-q2k)
@@ -179,9 +187,12 @@ while [[ $# -gt 0 ]]; do
         --htp-lib-dir)     HTP_LIB_DIR="${2:-}"; shift 2 ;;
         --htp-archs)       HTP_ARCHS="${2:-}"; shift 2 ;;
         --objdump)         OBJDUMP_BIN="${2:-}"; shift 2 ;;
+        --sim)             L1_SIM=1; shift ;;
+        --sim-jobs)        L1_SIM_JOBS="${2:-}"; shift 2 ;;
         --serial)          SERIAL="${2:-}"; shift 2 ;;
         --adb-port)        ADB_PORT="${2:-}"; shift 2 ;;
         --out-dir)         OUT_DIR="${2:-}"; shift 2 ;;
+        --l2-suite)        L2_SUITE="${2:-}"; shift 2 ;;
         --kv-arm)          L2_ARM="${2:-}"; shift 2 ;;
         --kv-arm-label)    L2_ARM_LABEL="${2:-}"; shift 2 ;;
         --kv-model)        L2_MODEL="${2:-}"; shift 2 ;;
@@ -291,12 +302,13 @@ run_check() {
     fi
 }
 
-run_host_script_suite() {
+run_parallel_scripts() {
     local tier="$1"
     local name="$2"
-    shift 2
+    local jobs="$3"
+    shift 3
     local scripts=("$@")
-    local cmd_display="parallel(jobs=$BUILD_JOBS) ${#scripts[@]} scripts: ${scripts[*]}"
+    local cmd_display="parallel(jobs=$jobs) ${#scripts[@]} scripts: ${scripts[*]}"
 
     if [[ "$DRY_RUN" -eq 1 ]]; then
         printf '[DRY-RUN][%s] %-36s : %s\n' "$tier" "$name" "$cmd_display"
@@ -304,10 +316,10 @@ run_host_script_suite() {
         return 0
     fi
 
-    printf '[RUN][%s] %s (%d scripts, jobs=%s)\n' "$tier" "$name" "${#scripts[@]}" "$BUILD_JOBS"
+    printf '[RUN][%s] %s (%d scripts, jobs=%s)\n' "$tier" "$name" "${#scripts[@]}" "$jobs"
     local t0 t1 elapsed rc=0
     t0=$(date +%s%N)
-    if (cd "$REPO_ROOT" && python3 -B - "$BUILD_JOBS" "${scripts[@]}" <<'PY'
+    if (cd "$REPO_ROOT" && python3 -B - "$jobs" "${scripts[@]}" <<'PY'
 import concurrent.futures
 import os
 import subprocess
@@ -360,6 +372,13 @@ PY
     fi
 }
 
+run_host_script_suite() {
+    local tier="$1"
+    local name="$2"
+    shift 2
+    run_parallel_scripts "$tier" "$name" "$BUILD_JOBS" "$@"
+}
+
 resolve_objdump() {
     if [[ -n "$OBJDUMP_BIN" ]]; then
         echo "$OBJDUMP_BIN"
@@ -402,6 +421,8 @@ run_tier_l0() {
             "python3 -B bench/speed/run_speed_bench.py self-test && python3 -B -m unittest -v bench/speed/test_speed_bench.py"
         run_check L0 "bench_t2i_selftest" \
             "python3 -B bench/t2i/run_t2i_bench.py --self-test && python3 -B -m unittest -v bench/t2i/test_t2i_bench.py"
+        run_check L0 "bench_device_regress_unittest" \
+            "python3 -B -m unittest -v bench/device_regress/test_device_regress.py"
         run_check L0 "bench_qwen4_multiturn_unittest" \
             "cd bench/qwen4-multiturn && python3 -B -m unittest -v test_run.py"
         run_check L0 "tools_imagegen_prepare_sdcpp" \
@@ -591,6 +612,22 @@ run_tier_l1() {
             OVERALL_FAIL=1
         fi
     fi
+
+    if [[ "$L1_SIM" -eq 1 ]]; then
+        local sim_scripts=()
+        mapfile -t sim_scripts < <(cd "$REPO_ROOT" && LC_ALL=C ls -1 ggml/src/ggml-hexagon/tests/run-*-sim-test.sh 2>/dev/null | sort)
+        if [[ "${#sim_scripts[@]}" -eq 0 ]]; then
+            echo "WARN: no ggml/src/ggml-hexagon/tests/run-*-sim-test.sh scripts found; skipping" >&2
+            record_result L1 "htp_hexagon_sim_tests" "skipped" "0" "" "no sim test scripts found"
+        elif [[ "$DRY_RUN" -eq 1 ]]; then
+            run_parallel_scripts L1 "htp_hexagon_sim_tests" "$L1_SIM_JOBS" "${sim_scripts[@]}"
+        elif [[ -z "${HEXAGON_SDK_ROOT:-}" || ! -d "$HEXAGON_SDK_ROOT" ]]; then
+            printf '[SKIP][L1] %-36s (HEXAGON_SDK_ROOT is not set or missing)\n' "htp_hexagon_sim_tests"
+            record_result L1 "htp_hexagon_sim_tests" "skipped" "0" "" "HEXAGON_SDK_ROOT not set or missing"
+        else
+            run_parallel_scripts L1 "htp_hexagon_sim_tests" "$L1_SIM_JOBS" "${sim_scripts[@]}"
+        fi
+    fi
 }
 
 run_tier_l2() {
@@ -604,6 +641,24 @@ run_tier_l2() {
             return 0
         fi
         mkdir -p "$OUT_DIR"
+    fi
+
+    if [[ -n "$L2_SUITE" ]]; then
+        case "$L2_SUITE" in
+            quick|text_spec|longctx_kvsnap|vlm|imagegen|android_ui|full) ;;
+            *)
+                echo "ERROR: unsupported --l2-suite '$L2_SUITE' (expected quick|text_spec|longctx_kvsnap|vlm|imagegen|android_ui|full)" >&2
+                OVERALL_FAIL=1
+                record_result L2 "device_regress_preflight" "fail" "0" "" "invalid --l2-suite: $L2_SUITE"
+                return 0
+                ;;
+        esac
+        local regress_cmd
+        regress_cmd=$(printf 'python3 -B bench/device_regress/run_device_regress.py --serial %q --adb-port %q --suite %q --json-out %q --md-out %q' \
+            "$serial_arg" "$ADB_PORT" "$L2_SUITE" \
+            "$out_base/device_regress_${L2_SUITE}.json" "$out_base/device_regress_${L2_SUITE}.md")
+        run_check L2 "device_regress_${L2_SUITE}" "$regress_cmd"
+        return 0
     fi
 
     if [[ -n "$L2_VISION_CASE" ]]; then

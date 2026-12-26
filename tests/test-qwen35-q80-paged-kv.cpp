@@ -8,6 +8,8 @@
 //      llama_moe_pressure_step() with LLAMA_KV_OFFLOAD_ALL_ARCH unset -> bit-exact logits restore
 //      while keeping Tier-3 MoE expert slots untouched.
 //   5. Qwen3.5 dense (LLM_ARCH_QWEN35) Q8_0 + Paged KV + native Tier-2 IDLE_EVICT round-trip.
+//   6. Qwen3.5 dense (LLM_ARCH_QWEN35) speculative prefill K_eff=1 + strict_snapshots + deferred
+//      conv-state copies + early build_qkvz z ordering + linear verify rollback parity (depths 1..6).
 
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
@@ -29,6 +31,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <random>
 #include <string>
 #include <unistd.h>
@@ -180,10 +183,14 @@ static std::vector<float> decode_and_get_logits(
 
 static float max_abs_diff(const std::vector<float> & a, const std::vector<float> & b) {
     if (a.size() != b.size() || a.empty()) {
-        return 1e9f;
+        return std::numeric_limits<float>::infinity();
     }
     float mx = 0.0f;
     for (size_t i = 0; i < a.size(); ++i) {
+        // std::max(mx, NaN) would silently keep the previous finite maximum.
+        if (!std::isfinite(a[i]) || !std::isfinite(b[i])) {
+            return std::numeric_limits<float>::infinity();
+        }
         mx = std::max(mx, std::fabs(a[i] - b[i]));
     }
     return mx;
@@ -575,6 +582,300 @@ static void test_qwen35_native_tier2_idle_evict_and_streaming(const std::string 
     unsetenv("LLAMA_KV_OFFLOAD_MIN_TOKENS");
 }
 
+// ---------------------------------------------------------------------------
+// Test 5: Qwen3.5 dense speculative prefill K_eff=1, strict_snapshots,
+//         deferred conv-state copies, early z ordering, and rollback parity
+// ---------------------------------------------------------------------------
+static void test_qwen35_dense_spec_prefill_conv_and_rollback() {
+    std::printf("[Test 5] Qwen3.5 dense spec prefill K_eff=1, strict_snapshots, deferred conv & rollback parity...\n");
+
+    auto gguf = build_qwen35_gguf(LLM_ARCH_QWEN35, /*n_layer=*/4, /*n_ctx_train=*/4096);
+    auto devs = cpu_only_devs();
+    llama_model_params mp = llama_model_default_params();
+    mp.progress_callback = silent_progress;
+    mp.devices = devs.data();
+    size_t seed = 3506;
+    llama_model_ptr model(llama_model_init_from_user(gguf.get(), set_tensor_data_det, &seed, mp));
+    CHECK(model != nullptr, "create synthetic Qwen3.5 dense model for spec prefill test");
+    if (!model) return;
+
+    struct graph_trace {
+        std::vector<int32_t> gdn_k_params;
+        int idx_l0_wqkv      = -1;
+        int idx_l0_z         = -1;
+        int idx_l0_beta      = -1;
+        int idx_l0_alpha     = -1;
+        int idx_l0_concat    = -1;
+        int idx_l0_conv_raw  = -1;
+        int idx_l0_conv_silu = -1;
+        int idx_l0_gdn       = -1;
+        std::vector<int> idx_l0_conv_cpys;
+        int compute_seq      = 0;
+        int mul_mat_seq      = 0;
+        int mm_l0_wqkv       = -1;
+        int mm_l0_z          = -1;
+        int mm_l0_beta       = -1;
+        int mm_l0_alpha      = -1;
+
+        void reset() {
+            gdn_k_params.clear();
+            idx_l0_wqkv      = -1;
+            idx_l0_z         = -1;
+            idx_l0_beta      = -1;
+            idx_l0_alpha     = -1;
+            idx_l0_concat    = -1;
+            idx_l0_conv_raw  = -1;
+            idx_l0_conv_silu = -1;
+            idx_l0_gdn       = -1;
+            idx_l0_conv_cpys.clear();
+            compute_seq      = 0;
+            mul_mat_seq      = 0;
+            mm_l0_wqkv       = -1;
+            mm_l0_z          = -1;
+            mm_l0_beta       = -1;
+            mm_l0_alpha      = -1;
+        }
+    };
+
+    auto eval_cb = [](struct ggml_tensor * t, bool ask, void * user_data) -> bool {
+        if (!ask) {
+            return true;
+        }
+        auto * tr = static_cast<graph_trace *>(user_data);
+        // Count non-view compute ops (matches HTP fusion adjacency scan)
+        const bool is_view_op = (t->op == GGML_OP_NONE || t->op == GGML_OP_RESHAPE ||
+                                 t->op == GGML_OP_VIEW || t->op == GGML_OP_PERMUTE ||
+                                 t->op == GGML_OP_TRANSPOSE);
+        const int idx = is_view_op ? tr->compute_seq : tr->compute_seq++;
+        const char * name = t->name;
+
+        if (t->op == GGML_OP_GATED_DELTA_NET) {
+            tr->gdn_k_params.push_back(t->op_params[0]);
+            if (tr->idx_l0_gdn < 0) {
+                tr->idx_l0_gdn = idx;
+            }
+        }
+        if (t->op == GGML_OP_MUL_MAT && t->src[0]) {
+            const int mm_idx = tr->mul_mat_seq++;
+            if (std::strcmp(t->src[0]->name, "blk.0.attn_qkv.weight") == 0) {
+                tr->idx_l0_wqkv = idx;
+                tr->mm_l0_wqkv  = mm_idx;
+            } else if (std::strcmp(t->src[0]->name, "blk.0.attn_gate.weight") == 0) {
+                tr->idx_l0_z = idx;
+                tr->mm_l0_z  = mm_idx;
+            } else if (std::strcmp(t->src[0]->name, "blk.0.ssm_beta.weight") == 0) {
+                tr->idx_l0_beta = idx;
+                tr->mm_l0_beta  = mm_idx;
+            } else if (std::strcmp(t->src[0]->name, "blk.0.ssm_alpha.weight") == 0) {
+                tr->idx_l0_alpha = idx;
+                tr->mm_l0_alpha  = mm_idx;
+            }
+        }
+        if (t->op == GGML_OP_CONCAT && tr->idx_l0_concat < 0) {
+            tr->idx_l0_concat = idx;
+        }
+        if (std::strcmp(name, "conv_output_raw-0") == 0) {
+            tr->idx_l0_conv_raw = idx;
+        }
+        if (std::strcmp(name, "conv_output_silu-0") == 0) {
+            tr->idx_l0_conv_silu = idx;
+        }
+        // Conv-state writeback copies write non-empty slices from qkv/conv_input into cache_r_l0
+        // (exclude build_rs internal 0-row states_extra copy and cache_r_l0 -> cache_r_l0 copy).
+        if (t->op == GGML_OP_CPY && ggml_nelements(t) > 0 && t->src[0] && t->src[1] &&
+            std::strncmp(t->src[1]->name, "cache_r_l0", 10) == 0 &&
+            std::strncmp(t->src[0]->name, "cache_r_l0", 10) != 0) {
+            tr->idx_l0_conv_cpys.push_back(idx);
+        }
+        return false;
+    };
+
+    // Disable FP16 GDN snap quantization so CPU rollback parity is tight FP32.
+    setenv("LLAMA_Q4_GDN_FP16_SNAP", "0", 1);
+
+    graph_trace trace;
+    auto make_cp = [&](uint32_t n_rs_seq, bool attach_cb) {
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx           = 512;
+        cp.n_batch         = 128;
+        cp.n_ubatch        = 128;
+        cp.n_seq_max       = 1;
+        cp.n_rs_seq        = n_rs_seq;
+        cp.n_threads       = 2;
+        cp.n_threads_batch = 2;
+        cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        if (attach_cb) {
+            cp.cb_eval           = eval_cb;
+            cp.cb_eval_user_data = &trace;
+        }
+        return cp;
+    };
+
+    llama_context_ptr ctx_ref (llama_init_from_model(model.get(), make_cp(0, false)));
+    llama_context_ptr ctx_spec(llama_init_from_model(model.get(), make_cp(6, true)));
+    CHECK(ctx_ref && ctx_spec, "init Qwen3.5 dense ref (rs=0) and spec (rs=6) contexts");
+    if (!ctx_ref || !ctx_spec) {
+        unsetenv("LLAMA_Q4_GDN_FP16_SNAP");
+        return;
+    }
+
+    // 5A. Prefill T=24 > K=7: must use K_eff=1, emit deferred single-slot conv CPY after silu,
+    //     schedule z-0 immediately next to wqkv before GDN, refuse partial rollback, and match rs=0.
+    std::vector<llama_token> prompt(24);
+    for (size_t i = 0; i < prompt.size(); ++i) {
+        prompt[i] = (llama_token) (5 + (i * 19) % 110);
+    }
+
+    trace.reset();
+    const auto logits_ref_pp  = decode_and_get_logits(ctx_ref.get(),  model.get(), prompt, 0);
+    const auto logits_spec_pp = decode_and_get_logits(ctx_spec.get(), model.get(), prompt, 0);
+    CHECK(max_abs_diff(logits_ref_pp, logits_spec_pp) < 1e-5f,
+          "Qwen3.5 dense spec prefill T=24 parity vs rs=0 (diff=%g)",
+          max_abs_diff(logits_ref_pp, logits_spec_pp));
+
+    // 3 GDN layers (layers 0,1,2) must all run with K_eff == 1 during T=24 > K=7 prefill
+    CHECK(trace.gdn_k_params.size() == 3u,
+          "expected 3 GDN ops in 4-layer Qwen3.5 prefill (got %zu)", trace.gdn_k_params.size());
+    for (size_t i = 0; i < trace.gdn_k_params.size(); ++i) {
+        CHECK(trace.gdn_k_params[i] == 1,
+              "GDN layer %zu prefill T=24 > K=7 must use K_eff=1 (got %d)", i, trace.gdn_k_params[i]);
+    }
+
+    // Deferred conv copy must appear after conv_output_silu-0 and write only 1 slot in prefill
+    CHECK(trace.idx_l0_concat >= 0 && trace.idx_l0_conv_raw > trace.idx_l0_concat &&
+          trace.idx_l0_conv_silu > trace.idx_l0_conv_raw,
+          "layer 0 conv chain ordering concat(%d) < conv_raw(%d) < conv_silu(%d)",
+          trace.idx_l0_concat, trace.idx_l0_conv_raw, trace.idx_l0_conv_silu);
+    CHECK(trace.idx_l0_conv_cpys.size() == 1u && trace.idx_l0_conv_cpys[0] > trace.idx_l0_conv_silu,
+          "layer 0 prefill conv copy deferred after silu (count=%zu, cpy_idx=%d, silu_idx=%d)",
+          trace.idx_l0_conv_cpys.size(),
+          trace.idx_l0_conv_cpys.empty() ? -1 : trace.idx_l0_conv_cpys[0],
+          trace.idx_l0_conv_silu);
+
+    // build_qkvz + beta/alpha must emit all 4 shared-input projections consecutively before conv/GDN
+    // (synthetic models materialize optional *_s scale tensors -> 1 MUL between each MUL_MAT, while
+    // quantized models without *_s have direct node adjacency for 4-way MUL_MAT_NX + rms-swiglu-f32).
+    CHECK(trace.mm_l0_wqkv >= 0 &&
+          trace.mm_l0_z     == trace.mm_l0_wqkv + 1 &&
+          trace.mm_l0_beta  == trace.mm_l0_z + 1 &&
+          trace.mm_l0_alpha == trace.mm_l0_beta + 1 &&
+          trace.idx_l0_z    <  trace.idx_l0_conv_raw &&
+          trace.idx_l0_alpha < trace.idx_l0_gdn,
+          "layer 0 4-way shared-input projection ordering mm=[%d,%d,%d,%d] idx_z=%d < conv=%d, idx_alpha=%d < gdn=%d",
+          trace.mm_l0_wqkv, trace.mm_l0_z, trace.mm_l0_beta, trace.mm_l0_alpha,
+          trace.idx_l0_z, trace.idx_l0_conv_raw, trace.idx_l0_alpha, trace.idx_l0_gdn);
+
+    // strict_snapshots: partial rollback immediately after T > K prefill must be refused
+    const bool prefill_rb_allowed = llama_memory_seq_rm(llama_get_memory(ctx_spec.get()), 0, 23, -1);
+    CHECK(!prefill_rb_allowed,
+          "strict_snapshots must refuse partial rollback immediately after T=24 > K=7 prefill");
+
+    // 5B. Single-token decode (T=1) under n_rs_seq=6 writes only 1 conv CPY per layer (not K=7) & matches rs=0
+    trace.reset();
+    const auto logits_ref_d1  = decode_and_get_logits(ctx_ref.get(),  model.get(), { 41 }, 24);
+    const auto logits_spec_d1 = decode_and_get_logits(ctx_spec.get(), model.get(), { 41 }, 24);
+    CHECK(max_abs_diff(logits_ref_d1, logits_spec_d1) < 1e-5f,
+          "Qwen3.5 dense spec T=1 decode parity vs rs=0 (diff=%g)",
+          max_abs_diff(logits_ref_d1, logits_spec_d1));
+    CHECK(trace.idx_l0_conv_cpys.size() == 1u,
+          "layer 0 T=1 decode under rs=6 writes single conv CPY instead of K=7 (count=%zu)",
+          trace.idx_l0_conv_cpys.size());
+
+    // 5C. Linear verify batch (T=6 <= K=7) uses K_eff=7, writes 6 deferred conv CPYs,
+    //     and matches non-spec reference across every rollback depth keep in 1..5.
+    const std::vector<llama_token> verify_toks = { 11, 22, 33, 44, 55, 66 };
+    const llama_token follow_tok = 77;
+    for (int keep = 1; keep <= 5; ++keep) {
+        llama_memory_clear(llama_get_memory(ctx_ref.get()),  true);
+        llama_memory_clear(llama_get_memory(ctx_spec.get()), true);
+
+        // Reference: prefill 24, then decode `keep` tokens one-by-one, then follow_tok
+        (void) decode_and_get_logits(ctx_ref.get(), model.get(), prompt, 0);
+        for (int k = 0; k < keep; ++k) {
+            (void) decode_and_get_logits(ctx_ref.get(), model.get(), { verify_toks[(size_t) k] }, 24 + k);
+        }
+        const auto ref_after = decode_and_get_logits(ctx_ref.get(), model.get(), { follow_tok }, 24 + keep);
+
+        // Speculative: prefill 24 (K_eff=1), then verify 6 tokens (K_eff=7), then seq_rm back to 24+keep, then follow_tok
+        (void) decode_and_get_logits(ctx_spec.get(), model.get(), prompt, 0);
+        trace.reset();
+        const auto spec_ver = decode_and_get_logits(ctx_spec.get(), model.get(), verify_toks, 24);
+        CHECK(!spec_ver.empty() && std::all_of(spec_ver.begin(), spec_ver.end(), [](float x) { return std::isfinite(x); }),
+              "verify batch T=6 produced finite logits (keep=%d)", keep);
+        if (keep == 1) {
+            CHECK(trace.gdn_k_params.size() == 3u, "verify T=6 ran 3 GDN ops");
+            for (size_t i = 0; i < trace.gdn_k_params.size(); ++i) {
+                CHECK(trace.gdn_k_params[i] == 7,
+                      "verify T=6 <= K=7 must use full K_eff=7 (got %d)", trace.gdn_k_params[i]);
+            }
+            CHECK(trace.idx_l0_conv_cpys.size() == 6u,
+                  "verify T=6 must emit 6 deferred conv CPYs (got %zu)", trace.idx_l0_conv_cpys.size());
+            for (int cpy_idx : trace.idx_l0_conv_cpys) {
+                CHECK(cpy_idx > trace.idx_l0_conv_silu,
+                      "verify conv CPY (%d) must appear after conv_output_silu (%d)",
+                      cpy_idx, trace.idx_l0_conv_silu);
+            }
+        }
+
+        const bool rb_ok = llama_memory_seq_rm(llama_get_memory(ctx_spec.get()), 0, 24 + keep, -1);
+        CHECK(rb_ok, "verify rollback keep=%d (rollback %d tokens) succeeded", keep, 6 - keep);
+        const auto spec_after = decode_and_get_logits(ctx_spec.get(), model.get(), { follow_tok }, 24 + keep);
+        const float d = max_abs_diff(ref_after, spec_after);
+        CHECK(d < 1e-5f, "verify rollback keep=%d logits parity max_diff=%g", keep, d);
+    }
+
+    // 5D. Exercise both sides of K=7 and the 16-token conv-tail staging threshold
+    // in one sequence. Start the first single-slot prefill from rollback plane 6.
+    auto * mem_spec = llama_get_memory(ctx_spec.get());
+    llama_memory_clear(llama_get_memory(ctx_ref.get()), true);
+    llama_memory_clear(mem_spec, true);
+    llama_pos pos = 0;
+    for (int t : { 7, 8, 15, 16 }) {
+        const std::vector<llama_token> tokens(prompt.begin(), prompt.begin() + t);
+        trace.reset();
+        const auto got = decode_and_get_logits(ctx_spec.get(), model.get(), tokens, pos);
+        const int slots = t == 7 ? 7 : 1;
+        CHECK(trace.gdn_k_params == std::vector<int32_t>(3, slots),
+              "T=%d expected three GDN layers with K_eff=%d", t, slots);
+        CHECK(trace.idx_l0_conv_cpys.size() == (size_t) slots,
+              "T=%d expected %d conv copies, got %zu", t, slots, trace.idx_l0_conv_cpys.size());
+        if (t == 7 || t == 16) {
+            CHECK(trace.idx_l0_conv_silu >= 0 && std::all_of(trace.idx_l0_conv_cpys.begin(),
+                      trace.idx_l0_conv_cpys.end(), [&](int i) { return i > trace.idx_l0_conv_silu; }),
+                  "T=%d conv copies must follow SiLU", t);
+        }
+
+        // Split the reference at T=16 to compare the staged tail with two short conv updates.
+        const int split = t == 16 ? 8 : 0;
+        if (split) {
+            const std::vector<llama_token> first(tokens.begin(), tokens.begin() + split);
+            CHECK(!decode_and_get_logits(ctx_ref.get(), model.get(), first, pos).empty(),
+                  "T=%d reference first chunk failed", t);
+        }
+        const std::vector<llama_token> last(tokens.begin() + split, tokens.end());
+        const auto ref = decode_and_get_logits(ctx_ref.get(), model.get(), last, pos + split);
+        const float d = max_abs_diff(ref, got);
+        CHECK(d < 1e-5f, "T=%d boundary logits parity max_diff=%g", t, d);
+        if (t == 7) {
+            CHECK(llama_memory_seq_rm(mem_spec, 0, 1, -1), "T=K must allow rollback by all 6 draft tokens");
+            llama_memory_clear(llama_get_memory(ctx_ref.get()), true);
+            CHECK(!decode_and_get_logits(ctx_ref.get(), model.get(), { tokens.front() }, 0).empty(),
+                  "reference replay of retained token failed");
+            pos = 1;
+        } else {
+            pos += t;
+            CHECK(!llama_memory_seq_rm(mem_spec, 0, pos - 1, -1),
+                  "T=%d must refuse rollback into stale snapshots", t);
+        }
+        CHECK(llama_memory_seq_pos_max(mem_spec, 0) == pos - 1, "T=%d unexpected tail after rollback request", t);
+    }
+    const auto ref_next = decode_and_get_logits(ctx_ref.get(), model.get(), { follow_tok }, pos);
+    const auto got_next = decode_and_get_logits(ctx_spec.get(), model.get(), { follow_tok }, pos);
+    CHECK(max_abs_diff(ref_next, got_next) < 1e-5f, "decode after T=16 must preserve the staged conv tail");
+
+    unsetenv("LLAMA_Q4_GDN_FP16_SNAP");
+}
+
 int main() {
     llama_backend_init();
 
@@ -586,6 +887,7 @@ int main() {
     test_qwen35moe_q80_paged_parity_growth_and_hysteresis();
     test_qwen35moe_head256_q80_paged();
     test_qwen35_native_tier2_idle_evict_and_streaming(tmp_dir);
+    test_qwen35_dense_spec_prefill_conv_and_rollback();
 
     std::filesystem::remove_all(tmp_dir, ec);
     llama_backend_free();

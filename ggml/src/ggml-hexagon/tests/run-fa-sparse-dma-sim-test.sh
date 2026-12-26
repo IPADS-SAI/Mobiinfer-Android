@@ -225,7 +225,7 @@ EOF
 for ARCH in $ARCHS; do
     echo "================ Testing Qwen4 Sparse FA DMA/Blk4 on $ARCH ================"
     EXTRA_FLAGS=()
-    if [ "$ARCH" = "v79" ] || [ "$ARCH" = "v81" ] || [ "$ARCH" = "v85" ]; then
+    if [ "$ARCH" = "v75" ] || [ "$ARCH" = "v79" ] || [ "$ARCH" = "v81" ] || [ "$ARCH" = "v85" ]; then
         EXTRA_FLAGS+=(-mhmx)
     fi
     ELF="$TMP/test-fa-sparse-dma-sim-$ARCH"

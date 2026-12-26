@@ -273,6 +273,11 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-spec-io-adaptive.cpp)
     set_tests_properties(test-spec-io-adaptive PROPERTIES TIMEOUT 60)
     llama_build_and_test(test-sampling-248k-fast.cpp)
+    llama_build_and_test(test-greedy-argmax-gating.cpp)
+    target_include_directories(test-greedy-argmax-gating PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src
+        ${CMAKE_CURRENT_SOURCE_DIR}/../tools/server)
+    set_tests_properties(test-greedy-argmax-gating PROPERTIES TIMEOUT 60)
     set_tests_properties(test-sampling-248k-fast PROPERTIES TIMEOUT 60)
     llama_build_and_test(test-residual-proj.cpp)
     target_include_directories(test-residual-proj PRIVATE
@@ -399,6 +404,16 @@ llama_build_and_test(test-mtmd-c-api.c)
 target_link_libraries(${LLAMA_TEST_NAME} PRIVATE mtmd)
 unset(LLAMA_TEST_NAME)
 
+set(LLAMA_TEST_NAME test-mtmd-image-preproc)
+llama_build_and_test(test-mtmd-image-preproc.cpp)
+target_link_libraries(${LLAMA_TEST_NAME} PRIVATE mtmd)
+unset(LLAMA_TEST_NAME)
+
+set(LLAMA_TEST_NAME test-clip-graph-cache)
+llama_build_and_test(test-clip-graph-cache.cpp)
+target_link_libraries(${LLAMA_TEST_NAME} PRIVATE mtmd)
+unset(LLAMA_TEST_NAME)
+
 # GGUF model data fetcher library for tests that need real model metadata
 # Only compile when cpp-httplib has SSL support (CPPHTTPLIB_OPENSSL_SUPPORT)
 if (TARGET cpp-httplib)
@@ -444,6 +459,23 @@ target_link_libraries(test-vulkan-pipeline PRIVATE Threads::Threads)
 llama_test(test-vulkan-pipeline)
 set_tests_properties(test-vulkan-pipeline PROPERTIES TIMEOUT 30)
 
+add_executable(test-vulkan-uma test-vulkan-uma.cpp)
+target_compile_features(test-vulkan-uma PRIVATE cxx_std_17)
+llama_test(test-vulkan-uma)
+set_tests_properties(test-vulkan-uma PROPERTIES TIMEOUT 30)
+
+# Exercise actual pinned transfers and dispatches only with a linked Vulkan backend.
+if (TARGET ggml-vulkan AND NOT GGML_BACKEND_DL)
+    add_executable(test-vulkan-uma-async test-vulkan-uma-async.cpp)
+    target_compile_features(test-vulkan-uma-async PRIVATE cxx_std_17)
+    target_link_libraries(test-vulkan-uma-async PRIVATE ggml-vulkan ggml-base)
+    add_test(NAME test-vulkan-uma-async COMMAND test-vulkan-uma-async)
+    add_test(NAME test-vulkan-uma-transfer COMMAND test-vulkan-uma-async)
+    set_tests_properties(test-vulkan-uma-transfer PROPERTIES ENVIRONMENT "GGML_VK_ASYNC_USE_TRANSFER_QUEUE=1")
+    set_tests_properties(test-vulkan-uma-async test-vulkan-uma-transfer PROPERTIES
+        SKIP_RETURN_CODE 77 TIMEOUT 120 RESOURCE_LOCK vulkan)
+endif()
+
 add_executable(test-moe-ready test-moe-ready.cpp)
 target_link_libraries(test-moe-ready PRIVATE Threads::Threads)
 llama_test(test-moe-ready)
@@ -485,6 +517,13 @@ if (GGML_HEXAGON)
     target_compile_features(test-hexagon-session-recovery PRIVATE cxx_std_17)
     if (LLAMA_TESTS_INSTALL)
         install(TARGETS test-hexagon-session-recovery RUNTIME)
+    endif()
+
+    add_executable(test-hexagon-q5-paths test-hexagon-q5-paths.cpp)
+    target_link_libraries(test-hexagon-q5-paths PRIVATE ggml)
+    target_compile_features(test-hexagon-q5-paths PRIVATE cxx_std_17)
+    if (LLAMA_TESTS_INSTALL)
+        install(TARGETS test-hexagon-q5-paths RUNTIME)
     endif()
 endif()
 # R4a 预读读合并：空 batch / 连续/间隔 run / run > max / 跨层拒绝 /
@@ -1099,6 +1138,29 @@ endif()
 llama_test(test-gdn-ring-fp16snap)
 set_tests_properties(test-gdn-ring-fp16snap PROPERTIES TIMEOUT 60)
 
+# Pure-host HTP tiled partial-read, F16-activation matmul dispatch, and
+# row-offset tiled-view GET_ROWS contract tests (PR #603).
+add_executable(test-htp-repack-partial
+    test-htp-repack-partial.cpp
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon/htp-repack.cpp
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon/htp-kparams.cpp
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon/htp-opnode.cpp)
+target_compile_features(test-htp-repack-partial PRIVATE cxx_std_17)
+if (NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)")
+    target_compile_definitions(test-htp-repack-partial PRIVATE __fp16=uint16_t)
+endif()
+target_include_directories(test-htp-repack-partial PRIVATE
+    ${PROJECT_SOURCE_DIR}/ggml/include
+    ${PROJECT_SOURCE_DIR}/ggml/src
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon/htp)
+target_link_libraries(test-htp-repack-partial PRIVATE ggml Threads::Threads)
+if (UNIX AND NOT APPLE)
+    target_link_libraries(test-htp-repack-partial PRIVATE m)
+endif()
+llama_test(test-htp-repack-partial)
+set_tests_properties(test-htp-repack-partial PROPERTIES TIMEOUT 60)
+
 # -----------------------------------------------------------------------------
 # Single source of truth for MobiInfer offline host CI CTest labels:
 #   - mobi-l0   : run by `scripts/run-regression-suite.sh --tier L0` and Core CI `host`
@@ -1125,6 +1187,7 @@ set(MOBI_L0_CTESTS
     test-hexagon-wait
     test-htp-dcache
     test-htp-mmap-mask
+    test-htp-repack-partial
     test-htp-slab-table
     test-jni-c-abi-guard
     test-jni-utf8
@@ -1187,6 +1250,8 @@ set(MOBI_L0_CTESTS
     test-moe-step
     test-moe-unmap-state
     test-moe-wt3-opt
+    test-mtmd-image-preproc
+    test-clip-graph-cache
     test-opbuf-mask
     test-paged-kv-cache
     test-perf-timer-mid-decode-sync
@@ -1201,6 +1266,7 @@ set(MOBI_L0_CTESTS
     test-qwen4-qsa-blk-cache
     test-residual-proj
     test-sampling-248k-fast
+    test-greedy-argmax-gating
     test-sched-graph-cache
     test-server-android-config
     test-server-anthropic
@@ -1221,6 +1287,9 @@ set(MOBI_L0_CTESTS
     test-spec-io-adaptive
     test-spec-runtime-config
     test-vulkan-pipeline
+    test-vulkan-uma
+    test-vulkan-uma-async
+    test-vulkan-uma-transfer
 )
 
 # Non-bug sanitizer-environment exclusions (all covered by non-ASAN `mobi-l0` host job):

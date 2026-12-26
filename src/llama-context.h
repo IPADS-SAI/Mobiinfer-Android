@@ -390,6 +390,8 @@ struct llama_context {
     void set_embeddings_layer_inp_tail_rows(uint32_t max_tail_rows);
     uint32_t get_embeddings_layer_inp_row_offset() const { return embd_layer_inp_row_offset; }
     void set_embeddings_layer_inp_skip(bool skip) { embeddings_layer_inp_skip = skip; }
+    void set_greedy_argmax(bool enable) { greedy_argmax_enabled = enable; }
+    bool get_greedy_argmax() const { return greedy_argmax_enabled; }
     bool get_embeddings_layer_inp_skip() const { return embeddings_layer_inp_skip; }
 
     void            set_qsa_topk_capture(uint32_t lid, bool enable);
@@ -852,6 +854,14 @@ private:
     dflash_sel_info dflash_sel;
     bool            dflash_fused_inject = false;
     bool            embeddings_layer_inp_skip = false;
+    bool            greedy_argmax_enabled = false;
+
+    struct greedy_argmax_info {
+        std::vector<llama_token> tokens;
+        bool valid         = false;
+        bool async_pending = false;
+    };
+    greedy_argmax_info greedy_argmax;
 
     struct dspark_sl_info {
         std::vector<llama_token> tokens;

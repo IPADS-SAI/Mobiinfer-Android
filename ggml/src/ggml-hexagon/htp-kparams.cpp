@@ -839,8 +839,14 @@ static bool htp_matmul_is_hmx_eligible(
     }
 
     const int m = is_matmul_id ? ne12 : ne11;
+    // Quantized HVX matmul kernels only implement F32->Q8 activation packing, so
+    // dense tiled quantized matmuls with F16 activations must be eligible for HMX
+    // down to m == 1 (or declined when HMX is unavailable).
+    const bool force_hmx_quant_f16 = !is_matmul_id && is_tiled &&
+                                     src1->type == GGML_TYPE_F16 &&
+                                     ggml_is_quantized((ggml_type) wtype);
     const int min_rows = is_matmul_id ? HTP_MM_HMX_MIN_NROWS : dense_hmx_min_rows;
-    if (m <= min_rows) {
+    if (!force_hmx_quant_f16 && m <= min_rows) {
         return false;
     }
 
@@ -927,16 +933,18 @@ static bool htp_kparams_solve_hmx_mm(
             m_id_rows = hex_round_up(std::max(m_per_expert, 32), 32);
         }
         size_t solve_vtcm_budget = vtcm_budget;
-        // On >8 MiB VTCM devices (e.g. 12 MiB v85), large-K (>= 8192) narrow-M
-        // pipelined dense HMX ops suffer oversized A0 prologue chunks (and for
-        // N=256 Q2_K, n_chunk == N collapses the double-buffered pipeline to 1
-        // serial chunk, while 6 MiB still yields n_chunk=128 = 2 chunks / 50%
-        // prologue). Capping to 3.5 MiB for narrow-N (<= 512) keeps 4 chunks in
-        // flight (n_chunk=64) while 6 MiB handles wider-N up to 16384.
+        // On >8 MiB VTCM devices (e.g. 12 MiB v85), narrow-M (<= 32) pipelined
+        // dense HMX ops with K >= 2048 suffer oversized A0 prologue chunks and
+        // starve VTCM pinning headroom when n_chunk expands to fill all 12 MiB
+        // (e.g. ffn_down K=6144 gets n_chunk=352..384 < 512 so nc0 shrink never
+        // triggers, and N=256 K=8192 Q2_K collapses to 1 serial chunk). Capping
+        // to 3.5 MiB for narrow-N (<= 512) at K >= 8192 keeps 4 chunks in flight
+        // (n_chunk=64), while 6 MiB caps K >= 2048 wider-N up to 16384 (leaving
+        // wide lm_head N > 16384 uncapped at full 12 MiB steady-state throughput).
         if (!is_matmul_id && pipeline && m_for_solver <= 32 &&
-                ne00_padded >= 8192 && ne01_padded <= 16384 &&
+                ne00_padded >= 2048 && ne01_padded <= 16384 &&
                 vtcm_budget > 8u * 1024u * 1024u) {
-            solve_vtcm_budget = (ne01_padded <= 512)
+            solve_vtcm_budget = (ne00_padded >= 8192 && ne01_padded <= 512)
                 ? (3u * 1024u * 1024u + 512u * 1024u)
                 : (6u * 1024u * 1024u);
         }
@@ -1018,12 +1026,22 @@ static void htp_kparams_solve_hvx_mm(
     kparams->n_hmx     = 0;
     kparams->n_hvx     = n_hvx;
 
-    GGML_UNUSED(ne02);
-    GGML_UNUSED(ne03);
-
-    const int src1_nrows = ne11 * ne12 * ne13;
+    const int src1_nrows     = ne11 * ne12 * ne13;
+    // Per-weight-slice activation rows: for 1:1 batched 3D/4D matmuls (ne02 == ne12,
+    // e.g. slot_init_up [512, 2048, 6] x [512, 1, 6]), each weight slice is only
+    // multiplied against ne11 rows (1-row matvec), so use rows_per_slice rather than
+    // flattened src1_nrows to decide whether deep weight prefetch is needed.
+    const int rows_per_slice = (ne02 > 0 && ne03 > 0 && ne12 >= ne02 && ne13 >= ne03 &&
+                                (ne12 % ne02) == 0 && (ne13 % ne03) == 0)
+                             ? (ne11 * (ne12 / ne02) * (ne13 / ne03))
+                             : src1_nrows;
 
     if (is_tiled) {
+        if (src1->type == GGML_TYPE_F16 && wtype != GGML_TYPE_F16) {
+            // Quantized tiled HVX kernels only support F32 activations (F32->Q8 packing).
+            kparams->kernel_type = HTP_MM_KERNEL_UNSUPPORTED;
+            return;
+        }
         kparams->tile_size         = htp_tensor_get_tile_size(wtype);
         kparams->aligned_tile_size = htp_tensor_get_tile_padded_size(wtype);
 
@@ -1062,7 +1080,7 @@ static void htp_kparams_solve_hvx_mm(
                                       ? HTP_MM_KERNEL_HVX_QUANT_BLOCK : HTP_MM_KERNEL_HVX_QUANT_ROW;
 
                 struct htp_mm_hvx_vtcm_layout L;
-                uint32_t max_prefetch    = (src1_nrows > HTP_MM_HMX_MIN_NROWS) ? 2 : htp_hvx_max_prefetch_for_vtcm(vtcm_budget);
+                uint32_t max_prefetch    = (rows_per_slice > HTP_MM_HMX_MIN_NROWS) ? 2 : htp_hvx_max_prefetch_for_vtcm(vtcm_budget);
                 uint32_t best_n_prefetch = 2;
                 for (uint32_t d = max_prefetch; d >= 2; d /= 2) {
                     htp_mm_hvx_vtcm_layout_build(
@@ -1095,6 +1113,10 @@ static void htp_kparams_solve_hvx_mm(
         kparams->kernel_type = HTP_MM_KERNEL_UNSUPPORTED;
         return;
     } else if (wtype == GGML_TYPE_F16 || wtype == GGML_TYPE_F32 || wtype == GGML_TYPE_BF16) {
+        if (src1->type == GGML_TYPE_F16 && wtype != GGML_TYPE_F16) {
+            kparams->kernel_type = HTP_MM_KERNEL_UNSUPPORTED;
+            return;
+        }
         int32_t ktype = HTP_MM_KERNEL_HVX_F16_F16_VTCM;
         int32_t act_elem = 2;
         if (wtype == GGML_TYPE_F32) {
@@ -1279,6 +1301,8 @@ static bool htp_matmul_check_types(
             case GGML_TYPE_IQ5_NL_G16:
             case GGML_TYPE_Q4_0:
             case GGML_TYPE_Q4_1:
+            case GGML_TYPE_Q5_0:
+            case GGML_TYPE_Q5_1:
             case GGML_TYPE_Q8_0:
             case GGML_TYPE_IQ3_XXS:
             case GGML_TYPE_IQ4_NL:
@@ -1337,6 +1361,8 @@ static bool htp_matmul_check_types(
         case GGML_TYPE_IQ5_NL_G16:
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q4_1:
+        case GGML_TYPE_Q5_0:
+        case GGML_TYPE_Q5_1:
         case GGML_TYPE_Q8_0:
         case GGML_TYPE_IQ3_XXS:
         case GGML_TYPE_IQ4_NL:
@@ -1469,7 +1495,9 @@ bool htp_kparams_solve_mmnx(
             opt_arch, n_hvx, dense_hvx_override, ne11,
             (ne01 + HTP_TENSOR_TILE_N_ROWS - 1) / HTP_TENSOR_TILE_N_ROWS);
     const bool hmx_enabled = (n_hmx > 0) && (opt_mm_select >= 2);
-    if (hmx_enabled && !dense_hvx_first &&
+    const bool force_hmx_quant_f16 = is_tiled && act->type == GGML_TYPE_F16 &&
+                                     ggml_is_quantized((ggml_type) wtype);
+    if (hmx_enabled && (!dense_hvx_first || force_hmx_quant_f16) &&
             htp_matmul_is_hmx_eligible(src0, act, nullptr, false, is_batched, dense_hmx_min_rows)) {
         if (htp_kparams_solve_hmx_mm(sess, src0, act, nullptr, wtype, ne00_padded, ne01_tiled, ne02, ne11, ne12, ne11_padded, false, is_batched, 0, vtcm_budget, kparams)) {
             kparams->n_weights = n_weights;
@@ -1483,11 +1511,15 @@ bool htp_kparams_solve_mmnx(
     }
 
     {
-        const int    act_nrows     = ne11 * ne12 * ne13;
-        const size_t act_row_size  = htp_mm_tiled_act_row_size(wtype, ne10);
-        const size_t src0_row_size = src0->nb[1];
+        const int    act_nrows      = ne11 * ne12 * ne13;
+        const int    rows_per_slice = (ne02 > 0 && ne03 > 0 && ne12 >= ne02 && ne13 >= ne03 &&
+                                       (ne12 % ne02) == 0 && (ne13 % ne03) == 0)
+                                    ? (ne11 * (ne12 / ne02) * (ne13 / ne03))
+                                    : act_nrows;
+        const size_t act_row_size   = htp_mm_tiled_act_row_size(wtype, ne10);
+        const size_t src0_row_size  = src0->nb[1];
 
-        const uint32_t max_prefetch = (act_nrows > HTP_MM_HMX_MIN_NROWS) ? 2 : htp_hvx_max_prefetch_for_vtcm(vtcm_budget);
+        const uint32_t max_prefetch = (rows_per_slice > HTP_MM_HMX_MIN_NROWS) ? 2 : htp_hvx_max_prefetch_for_vtcm(vtcm_budget);
         uint32_t best_n_prefetch = 2;
         for (uint32_t d = max_prefetch; d >= 2; d /= 2) {
             struct htp_mm_hvx_vtcm_layout L;
@@ -2023,6 +2055,7 @@ bool htp_kparams_solve_repeat_get_rows(
         src0->type != GGML_TYPE_IQ2_NL && src0->type != GGML_TYPE_IQ3_NL &&
         src0->type != GGML_TYPE_IQ2_NL_G16 && src0->type != GGML_TYPE_IQ3_NL_G16 && src0->type != GGML_TYPE_IQ5_NL_G16 &&
         src0->type != GGML_TYPE_Q4_0 && src0->type != GGML_TYPE_IQ4_NL &&
+        src0->type != GGML_TYPE_Q5_0 && src0->type != GGML_TYPE_Q5_1 &&
         src0->type != GGML_TYPE_Q8_0 && src0->type != GGML_TYPE_Q4_K && src0->type != GGML_TYPE_Q5_K && src0->type != GGML_TYPE_Q6_K) {
         return false;
     }
@@ -2055,6 +2088,10 @@ bool htp_kparams_solve_repeat_get_rows(
     const uint32_t nr   = ne10 * ne11 * ne12;
 
     const bool tiled = ggml_hexagon_tensor_is_tiled(src0);
+    if (!tiled && ggml_hexagon_tensor_has_tiled_base(src0)) {
+        // Raw view into a tiled base tensor cannot be read by the flat GET_ROWS kernel.
+        return false;
+    }
     const int  wtype = (tiled && (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_BF16)) ? GGML_TYPE_F16 : src0->type;
 
     if (tiled) {
@@ -5652,7 +5689,7 @@ bool htp_kparams_solve_get_rows_mean_pool(
     if (htp_session_mdev_count(sess) > 1) {
         return false;
     }
-    if (ggml_hexagon_tensor_is_tiled(src0) || (src0->view_src && ggml_hexagon_tensor_is_tiled(src0->view_src))) {
+    if (ggml_hexagon_tensor_is_tiled(src0) || ggml_hexagon_tensor_has_tiled_base(src0)) {
         return false;
     }
     if (dst->type != GGML_TYPE_F32 || (src1->type != GGML_TYPE_I32 && src1->type != GGML_TYPE_I64)) {
@@ -5672,6 +5709,8 @@ bool htp_kparams_solve_get_rows_mean_pool(
         case GGML_TYPE_Q8_0:
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_IQ4_NL:
+        case GGML_TYPE_Q5_0:
+        case GGML_TYPE_Q5_1:
         case GGML_TYPE_Q4_K:
         case GGML_TYPE_Q5_K:
         case GGML_TYPE_Q6_K:
@@ -5772,12 +5811,16 @@ bool htp_kparams_solve_get_rows_transpose(
     }
 
     const bool tiled = ggml_hexagon_tensor_is_tiled(src0);
+    if (!tiled && ggml_hexagon_tensor_has_tiled_base(src0)) {
+        return false;
+    }
     const int  wtype = (tiled && (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_BF16)) ? GGML_TYPE_F16 : src0->type;
     if (tiled) {
         if (wtype != GGML_TYPE_F16  && wtype != GGML_TYPE_Q1_0 && wtype != GGML_TYPE_Q2_0 &&
             wtype != GGML_TYPE_IQ2_NL && wtype != GGML_TYPE_IQ3_NL &&
             wtype != GGML_TYPE_IQ2_NL_G16 && wtype != GGML_TYPE_IQ3_NL_G16 && wtype != GGML_TYPE_IQ5_NL_G16 &&
             wtype != GGML_TYPE_Q8_0 && wtype != GGML_TYPE_Q4_0 && wtype != GGML_TYPE_IQ4_NL &&
+            wtype != GGML_TYPE_Q5_0 && wtype != GGML_TYPE_Q5_1 &&
             wtype != GGML_TYPE_Q4_K && wtype != GGML_TYPE_Q5_K && wtype != GGML_TYPE_Q6_K) {
             return false;
         }
@@ -5788,6 +5831,7 @@ bool htp_kparams_solve_get_rows_transpose(
             wtype != GGML_TYPE_IQ2_NL_G16 && wtype != GGML_TYPE_IQ3_NL_G16 && wtype != GGML_TYPE_IQ5_NL_G16 &&
             wtype != GGML_TYPE_Q8_0 &&
             wtype != GGML_TYPE_Q4_0 && wtype != GGML_TYPE_IQ4_NL && wtype != GGML_TYPE_Q4_K &&
+            wtype != GGML_TYPE_Q5_0 && wtype != GGML_TYPE_Q5_1 &&
             wtype != GGML_TYPE_Q5_K && wtype != GGML_TYPE_Q6_K) {
             return false;
         }

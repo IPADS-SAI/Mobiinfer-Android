@@ -397,9 +397,11 @@ static inline void hvx_argmax_f32(
     float best_val = u_val.fp32[0];
     int32_t best_idx = (int32_t) u_idx.w[0];
     for (int i = 1; i < 32; i++) {
-        if (u_val.fp32[i] > best_val) {
+        // Lane order need not match vocabulary order after the vector scan.
+        const int32_t idx = (int32_t) u_idx.w[i];
+        if (u_val.fp32[i] > best_val || (u_val.fp32[i] == best_val && idx < best_idx)) {
             best_val = u_val.fp32[i];
-            best_idx = (int32_t) u_idx.w[i];
+            best_idx = idx;
         }
     }
 

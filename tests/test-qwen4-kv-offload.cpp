@@ -2088,6 +2088,234 @@ static void test_zero_fdatasync_and_block_dedup() {
         check(streamer.get_stats().fdatasync_calls == 0, "post-reset fdatasync_calls remains 0");
     }
     std::remove(path.c_str());
+
+    // 2. Dirty write-back tail_blocks_: >=4x decode pwrite reduction, unaligned 13-tok prefix
+    //    coalescing (zero boundary double-write), WriteBooster 64/128 KiB chunk alignment,
+    //    partial-block rollback preservation, and B1/B2/flush bit-exactness!
+    for (uint32_t blk_toks : { 8u, 64u }) {
+        for (int o_dir : { 1, 0 }) {
+            const std::string wb_path = "/tmp/test_qwen4_dirty_wb_" +
+                std::to_string(blk_toks) + "_" + std::to_string(o_dir) + "_" + std::to_string(getpid()) + ".bin";
+            llama_qwen4_kv_streamer::config cfg{};
+            cfg.n_fa_layers     = 2;
+            cfg.n_ctx_max       = 4096;
+            cfg.k_row_bytes     = k_row;
+            cfg.v_row_bytes     = v_row;
+            cfg.idx_row_bytes   = 0;
+            cfg.n_slots         = 2;
+            cfg.backing_path    = wb_path;
+            cfg.o_direct        = o_dir;
+            cfg.interleave_kv   = 1;
+            cfg.block_tokens    = blk_toks;
+            cfg.unlink_on_open  = true;
+            cfg.unlink_on_close = true;
+            cfg.qsa_block_cache_bytes = 0;
+
+            llama_qwen4_kv_streamer streamer(cfg);
+            std::vector<uint32_t> expected_epoch(cfg.n_ctx_max, 0);
+            auto do_write = [&](uint32_t fa, uint32_t pos, uint32_t cnt, uint32_t epoch) {
+                std::vector<uint8_t> kb((size_t) cnt * k_row);
+                std::vector<uint8_t> vb((size_t) cnt * v_row);
+                for (uint32_t i = 0; i < cnt; ++i) {
+                    fill_row(kb.data() + (size_t) i * k_row, vb.data() + (size_t) i * v_row,
+                             k_row, v_row, fa, pos + i, epoch);
+                    if (fa == 0) {
+                        expected_epoch[pos + i] = epoch;
+                    }
+                }
+                streamer.write_tokens(fa, pos, cnt, kb.data(), vb.data());
+            };
+
+            // (a) 64 consecutive 1-token decode appends -> pwrite_syscalls drops >= 4x (8x for B=8, 64x for B=64)!
+            streamer.reset_stats();
+            for (uint32_t t = 0; t < 64u; ++t) {
+                do_write(0, t, 1, 10 + (t % 7));
+            }
+            const uint64_t expected_full_pwrites = 64u / blk_toks;
+            const auto st_dec64 = streamer.get_stats();
+            check(st_dec64.pwrite_syscalls == expected_full_pwrites && st_dec64.pwrite_syscalls * 4u <= 64u,
+                  "dirty write-back cuts 64x 1-tok decode pwrite_syscalls by >=4x (exact 1 pwrite per block)");
+            check(st_dec64.fdatasync_calls == 0, "dirty write-back decode keeps fdatasync_calls == 0");
+
+            // (b) Write 5 more tokens into an incomplete dirty tail block -> ZERO extra pwrites!
+            for (uint32_t t = 64u; t < 69u; ++t) {
+                do_write(0, t, 1, 20 + (t - 64u));
+            }
+            check(streamer.get_stats().pwrite_syscalls == expected_full_pwrites,
+                  "partial decode appends stay dirty in RAM with 0 additional pwrites");
+
+            // (c) Coarse bounding-box invalidation (simulating seq_rm_cells / seq_keep bounding box
+            //     [rm_min_cell, rm_max_cell] enclosing interleaved live cells on a dirty tail block!)
+            //     must NOT drop dirty tb unflushed or zero enclosed live cells, with 0 extra pwrites!
+            streamer.invalidate_tokens(0, 65, 3); // partial bounding box enclosing live cell 66
+            streamer.invalidate_tokens_all_layers(64, blk_toks); // full-block coarse bounding box enclosing live [64..69)
+            check(streamer.get_stats().pwrite_syscalls == expected_full_pwrites,
+                  "coarse bounding-box invalidate_tokens* preserves dirty tail block with 0 extra pwrites");
+            {
+                auto gv_bbox = streamer.gather_qsa_blocks(0, nullptr, 0, 4, 64, 5, 0);
+                bool ok_bbox = (gv_bbox.n_tokens == 5);
+                for (uint32_t i = 0; ok_bbox && i < 5; ++i) {
+                    if (!verify_row(gv_bbox.k_data + (size_t) i * k_row,
+                                    gv_bbox.v_data + (size_t) i * v_row,
+                                    k_row, v_row, 0, 64u + i, expected_epoch[64u + i])) {
+                        ok_bbox = false;
+                    }
+                }
+                check(ok_bbox, "interleaved live cells inside coarse [rm_min, rm_max] bounding box survive dirty invalidate_tokens* bit-exact");
+            }
+            do_write(0, 67, 2, 77); // overwrite dead cells [67..69) with new epoch (live [64..67) preserved!)
+
+            // (d) B2 QSA gather reads dirty tail block [64..69) straight from RAM (0 preads, bit-exact)
+            streamer.reset_stats();
+            auto gv_dirty = streamer.gather_qsa_blocks(0, nullptr, 0, 4, 64, 5, 0);
+            bool ok_dirty_qsa = (gv_dirty.n_tokens == 5);
+            for (uint32_t i = 0; ok_dirty_qsa && i < 5; ++i) {
+                if (!verify_row(gv_dirty.k_data + (size_t) i * k_row,
+                                gv_dirty.v_data + (size_t) i * v_row,
+                                k_row, v_row, 0, 64u + i, expected_epoch[64u + i])) {
+                    ok_dirty_qsa = false;
+                }
+            }
+            check(ok_dirty_qsa && streamer.get_stats().qsa_pread_syscalls == 0,
+                  "B2 QSA gather serves dirty write-back tail block bit-exact from RAM with 0 preads");
+
+            // (e) B1 dense acquire_layer reads [0..69) bit-exact BEFORE flush_dirty_tail_blocks()!
+            streamer.invalidate_slots();
+            auto dv_dirty = streamer.acquire_layer(0, 69);
+            bool ok_dirty_b1 = (dv_dirty.n_tokens == 69);
+            for (uint32_t t = 0; ok_dirty_b1 && t < 69; ++t) {
+                if (!verify_row(dv_dirty.k_data + (size_t) t * k_row,
+                                dv_dirty.v_data + (size_t) t * v_row,
+                                k_row, v_row, 0, t, expected_epoch[t])) {
+                    ok_dirty_b1 = false;
+                }
+            }
+            check(ok_dirty_b1, "B1 dense acquire_layer reads unflushed dirty tail block bit-exact");
+
+            // (f) Explicit flush_dirty_tail_blocks() persists dirty tail block in 1 pwrite,
+            //     and subsequent disk reload (after clean invalidate_tokens drops RAM tb) stays bit-exact!
+            streamer.reset_stats();
+            streamer.flush_dirty_tail_blocks();
+            check(streamer.get_stats().pwrite_syscalls == 1,
+                  "flush_dirty_tail_blocks() flushes dirty tail block in exact 1 pwrite");
+            streamer.flush_dirty_tail_blocks();
+            check(streamer.get_stats().pwrite_syscalls == 1,
+                  "second flush_dirty_tail_blocks() is a 0-pwrite no-op");
+            // Now tb is clean -> invalidate_tokens drops RAM tb, forcing true disk readback of flushed block!
+            streamer.invalidate_tokens(0, 64, blk_toks);
+            streamer.invalidate_slots();
+            auto dv_flushed = streamer.acquire_layer(0, 69);
+            bool ok_flushed_disk = (dv_flushed.n_tokens == 69);
+            for (uint32_t t = 0; ok_flushed_disk && t < 69; ++t) {
+                if (!verify_row(dv_flushed.k_data + (size_t) t * k_row,
+                                dv_flushed.v_data + (size_t) t * v_row,
+                                k_row, v_row, 0, t, expected_epoch[t])) {
+                    ok_flushed_disk = false;
+                }
+            }
+            check(ok_flushed_disk, "disk readback after flush_dirty_tail_blocks() is 100% bit-exact");
+
+            // (g) Unaligned 13-token prefix + 1024-token prefill coalescing (zero boundary double-write!)
+            streamer.reset_backing_storage();
+            streamer.reset_stats();
+            std::fill(expected_epoch.begin(), expected_epoch.end(), 0);
+            do_write(0, 0, 13, 30);
+            do_write(0, 13, 1024, 31);
+            const auto st_coal = streamer.get_stats();
+            // For B=64: 13+1024 = 1037 toks -> blks 0..15 coalesced (<= 2 pwrites, blk 16 dirty).
+            // For B=8:  13 toks -> blk 0 (1 pwrite) + blk 1 dirty; 1024 toks -> blk 1..128 (128 blks = 2x 768 KiB aligned pwrites) + blk 129 dirty -> 3 pwrites total!
+            const uint64_t max_expected_coal_pwrites = (blk_toks == 64u) ? 2u : 3u;
+            check(st_coal.pwrite_syscalls <= max_expected_coal_pwrites,
+                  "unaligned 13-tok prefix + 1024-tok prefill coalesces completed leading block cleanly");
+            check(st_coal.fdatasync_calls == 0, "coalesced 13-tok prefix keeps fdatasync_calls == 0");
+
+            streamer.invalidate_slots();
+            auto dv_coal = streamer.acquire_layer(0, 1037);
+            bool ok_coal = (dv_coal.n_tokens == 1037);
+            for (uint32_t t = 0; ok_coal && t < 1037; ++t) {
+                if (!verify_row(dv_coal.k_data + (size_t) t * k_row,
+                                dv_coal.v_data + (size_t) t * v_row,
+                                k_row, v_row, 0, t, expected_epoch[t])) {
+                    ok_coal = false;
+                }
+            }
+            check(ok_coal, "coalesced 13-tok prefix + 1024-tok prefill dense readback 100% bit-exact");
+            std::remove(wb_path.c_str());
+        }
+    }
+
+    // 3. Explicit allow_lru_insert gate: B=8 cold verify (>1024 misses) warms LRU immediately,
+    //    while bulk prefill (allow_lru_insert=false) bypasses LRU insertion without evicting warm blocks!
+    {
+        const std::string lru_path = "/tmp/test_qwen4_lru_insert_gate_" + std::to_string(getpid()) + ".bin";
+        const uint32_t B = 8u;
+        const size_t blk_bytes = (size_t) B * ((size_t) k_row + (size_t) v_row);
+        constexpr size_t kCapBlks = 256u;
+
+        llama_qwen4_kv_streamer::config cfg{};
+        cfg.n_fa_layers           = 1;
+        cfg.n_ctx_max             = 16384;
+        cfg.k_row_bytes           = k_row;
+        cfg.v_row_bytes           = v_row;
+        cfg.idx_row_bytes         = 0;
+        cfg.n_slots               = 2;
+        cfg.backing_path          = lru_path;
+        cfg.o_direct              = 1;
+        cfg.interleave_kv         = 1;
+        cfg.block_tokens          = B;
+        cfg.unlink_on_open        = true;
+        cfg.unlink_on_close       = true;
+        cfg.qsa_block_cache_bytes = kCapBlks * blk_bytes;
+
+        llama_qwen4_kv_streamer streamer(cfg);
+        const uint32_t n_toks = 12000u; // 1500 blocks of B=8 (> 1024!)
+        std::vector<uint8_t> kb((size_t) n_toks * k_row);
+        std::vector<uint8_t> vb((size_t) n_toks * v_row);
+        for (uint32_t t = 0; t < n_toks; ++t) {
+            fill_row(kb.data() + (size_t) t * k_row, vb.data() + (size_t) t * v_row, k_row, v_row, 0, t, 42);
+        }
+        streamer.write_tokens(0, 0, n_toks, kb.data(), vb.data());
+
+        // 1200 cold blocks (> old kBulkPrefillBypassMisses=1024!)
+        std::vector<uint32_t> blks_1200(1200u);
+        for (uint32_t i = 0; i < 1200u; ++i) {
+            blks_1200[i] = i;
+        }
+
+        // (a) Bulk prefill (allow_lru_insert=false) must NOT insert into LRU
+        auto gv_pf = streamer.gather_qsa_blocks(0, blks_1200.data(), (uint32_t) blks_1200.size(), B, 0, 0, 0, /*allow_lru_insert=*/false);
+        check(gv_pf.n_tokens == 1200u * B, "bulk prefill gather returned 1200 blocks");
+        check(streamer.qsa_cache_bytes() == 0,
+              "allow_lru_insert=false (bulk prefill) bypasses LRU insertion cleanly (0 bytes cached)");
+
+        // (b) Cold B=8 speculative verify (allow_lru_insert=true, 1200 misses > 1024!) MUST warm LRU to capacity!
+        auto gv_ver = streamer.gather_qsa_blocks(0, blks_1200.data(), (uint32_t) blks_1200.size(), B, 0, 0, 0, /*allow_lru_insert=*/true);
+        check(gv_ver.n_tokens == 1200u * B, "cold B=8 verify gather returned 1200 blocks");
+        check(streamer.qsa_cache_bytes() == kCapBlks * blk_bytes,
+              "allow_lru_insert=true warms LRU to min(n_misses, snap_max_blocks) even when n_misses > 1024");
+
+        // Verify the last kCapBlks blocks [1200 - 256 .. 1200) are now 100% RAM hits with 0 preads
+        streamer.reset_stats();
+        auto gv_hit = streamer.gather_qsa_blocks(
+            0, blks_1200.data() + (1200u - kCapBlks), (uint32_t) kCapBlks, B, 0, 0, 0, /*allow_lru_insert=*/true);
+        const auto st_hit = streamer.get_stats();
+        check(st_hit.qsa_cache_hits == kCapBlks && st_hit.qsa_pread_syscalls == 0,
+              "blocks populated by >1024-miss verify gather hit 100% in LRU with 0 preads");
+        check(verify_row(gv_hit.k_data, gv_hit.v_data, k_row, v_row, 0, (1200u - kCapBlks) * B, 42),
+              "LRU-hit verify block data bit-exact");
+
+        // (c) Bulk prefill (allow_lru_insert=false) still serves existing LRU hits without evicting them!
+        std::vector<uint32_t> mixed_blks;
+        for (uint32_t i = 0; i < 64u; ++i) mixed_blks.push_back(i);                        // 64 cold
+        for (uint32_t i = 0; i < 64u; ++i) mixed_blks.push_back(1200u - kCapBlks + i);     // 64 warm
+        streamer.reset_stats();
+        (void) streamer.gather_qsa_blocks(0, mixed_blks.data(), (uint32_t) mixed_blks.size(), B, 0, 0, 0, /*allow_lru_insert=*/false);
+        const auto st_mix = streamer.get_stats();
+        check(st_mix.qsa_cache_hits == 64u && st_mix.qsa_cache_evictions == 0 &&
+              streamer.qsa_cache_bytes() == kCapBlks * blk_bytes,
+              "allow_lru_insert=false serves warm LRU hits while causing 0 evictions");
+        std::remove(lru_path.c_str());
+    }
 }
 
 int main() {

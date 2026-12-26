@@ -136,6 +136,14 @@ LLAMA_API uint32_t llama_get_embeddings_layer_inp_row_offset(const struct llama_
 // without freeing the pre-allocated output buffers (used for lossless SWA-masked prompt prefixes).
 LLAMA_API void llama_set_embeddings_layer_inp_skip(struct llama_context * ctx, bool skip);
 
+// Enable only for pure greedy batches with no other consumers of full logits.
+// The setting persists until changed and defaults to false. When a decode skips
+// the full logits copy, read token IDs with llama_get_sampled_token_ith().
+// Both llama_get_logits() and llama_get_logits_ith() return nullptr for that
+// output, even if the setting has since been disabled.
+LLAMA_API void llama_set_greedy_argmax(struct llama_context * ctx, bool enable);
+LLAMA_API bool llama_get_greedy_argmax(const struct llama_context * ctx);
+
 // True iff every layer of the model uses standard sliding-window attention (n_swa > 0).
 LLAMA_API bool llama_model_is_all_swa(const struct llama_model * model);
 

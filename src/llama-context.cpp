@@ -1093,6 +1093,7 @@ bool llama_context::sync_backends_no_perf() {
 
     ggml_backend_sched_synchronize(sched.get());
     dspark_sl.async_pending = false;
+    greedy_argmax.async_pending = false;
     if (moe_slots) {
         settle_moe_steps(true);
     }
@@ -1240,6 +1241,10 @@ enum llama_pooling_type llama_context::pooling_type() const {
 }
 
 float * llama_context::get_logits() {
+    // An argmax-only decode leaves the previous batch's host logits untouched.
+    if (greedy_argmax.valid) {
+        return nullptr;
+    }
     output_reorder();
 
     return logits.data;
@@ -1275,6 +1280,9 @@ int64_t llama_context::output_resolve_row(int32_t i) const {
 }
 
 float * llama_context::get_logits_ith(int32_t i) {
+    if (greedy_argmax.valid) {
+        return nullptr;
+    }
     output_reorder();
 
     try {
@@ -1397,6 +1405,26 @@ llama_token llama_context::get_sampled_token_ith(int32_t idx) {
             return tok;
         } catch (const std::exception & err) {
             LLAMA_LOG_ERROR("%s: invalid DSpark shortlist token id %d, reason: %s\n", __func__, idx, err.what());
+            return LLAMA_TOKEN_NULL;
+        }
+    }
+
+    if (greedy_argmax.valid) {
+        if (greedy_argmax.async_pending) {
+            synchronize();
+        }
+        try {
+            const int64_t row = output_resolve_row(idx);
+            if (row < 0 || (size_t) row >= greedy_argmax.tokens.size()) {
+                return LLAMA_TOKEN_NULL;
+            }
+            const llama_token tok = greedy_argmax.tokens[(size_t) row];
+            if (tok < 0 || tok >= (llama_token) model.vocab.n_tokens()) {
+                return LLAMA_TOKEN_NULL;
+            }
+            return tok;
+        } catch (const std::exception & err) {
+            LLAMA_LOG_ERROR("%s: invalid greedy argmax token id %d, reason: %s\n", __func__, idx, err.what());
             return LLAMA_TOKEN_NULL;
         }
     }
@@ -1547,6 +1575,9 @@ size_t llama_context::get_sampled_candidates_count(int32_t idx) {
 }
 
 size_t llama_context::get_sampled_logits_count(int32_t idx) {
+    if (greedy_argmax.valid) {
+        return 0;
+    }
     output_reorder();
 
     if (dspark_sl.valid) {
@@ -3180,6 +3211,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 int llama_context::encode(const llama_batch & batch_inp) {
     dflash_sel.valid = false;
     dspark_sl.valid  = false;
+    greedy_argmax.valid = false;
 
     // MTP hook batches carry both token (next-token id) and embd (h_pre_norm row),
     // so accept either present rather than requiring exactly one.
@@ -3535,6 +3567,7 @@ int llama_context::decode(const llama_batch & batch_inp, llama_decode_progress_c
 
     dflash_sel.valid = false;
     dspark_sl.valid  = false;
+    greedy_argmax.valid = false;
 
     if (batch_inp.n_tokens == 0) {
         LLAMA_LOG_ERROR("decode: n_tokens == 0\n");
@@ -3550,6 +3583,7 @@ int llama_context::decode(const llama_batch & batch_inp, llama_decode_progress_c
                 ctx->aux_decode_abort();
                 ctx->dflash_sel.valid = false;
                 ctx->dspark_sl.valid  = false;
+                ctx->greedy_argmax.valid = false;
             }
         }
     } aux_guard{this};
@@ -4010,6 +4044,32 @@ int llama_context::decode_extract_outputs(const llm_graph_result * res, const ll
 
 int llama_context::decode_extract_logits(const llm_graph_result * res, const llama_ubatch & ubatch,
         int64_t n_outputs_prev, int64_t n_outputs, int64_t n_outputs_all) {
+    if (auto * t_argmax = res->get_argmax(); t_argmax != nullptr && n_outputs > 0) {
+        ggml_backend_t backend_arg = sched_tensor_backend(sched.get(), t_argmax);
+        GGML_ASSERT(backend_arg != nullptr);
+        if (n_outputs > t_argmax->ne[0]) {
+            LLAMA_LOG_ERROR("decode: n_outputs=%d exceeds argmax tensor rows=%" PRId64 "\n",
+                    (int) n_outputs, t_argmax->ne[0]);
+            return -1;
+        }
+        if (!greedy_argmax.valid) {
+            // The caller may have skipped the previous decode's asynchronous readback.
+            // Each ubatch in this decode writes a disjoint slice of the same allocation.
+            if (greedy_argmax.async_pending) {
+                synchronize();
+            }
+            greedy_argmax.tokens.assign((size_t) n_outputs_all, LLAMA_TOKEN_NULL);
+        }
+        GGML_ASSERT((int64_t) greedy_argmax.tokens.size() == n_outputs_all);
+        GGML_ASSERT(n_outputs_prev + n_outputs <= n_outputs_all);
+        ggml_backend_tensor_get_async(
+                backend_arg, t_argmax,
+                greedy_argmax.tokens.data() + n_outputs_prev,
+                0, (size_t) n_outputs * sizeof(llama_token));
+        greedy_argmax.valid         = true;
+        greedy_argmax.async_pending = true;
+        return 0;
+    }
     const int64_t n_vocab = model.vocab.n_tokens();
     auto * t_logits = res->get_logits();
 
@@ -5211,7 +5271,8 @@ void llama_context::output_reorder() {
         return;
     }
 
-    if (dspark_sl.valid && dspark_sl.async_pending) {
+    if ((dspark_sl.valid && dspark_sl.async_pending) ||
+        (greedy_argmax.valid && greedy_argmax.async_pending)) {
         synchronize();
     }
 
@@ -5222,7 +5283,7 @@ void llama_context::output_reorder() {
         const uint64_t i0 = output_swaps[s].i0;
         const uint64_t i1 = output_swaps[s].i1;
 
-        if (logits.size > 0) {
+        if (logits.size > 0 && !greedy_argmax.valid) {
             for (uint64_t k = 0; k < n_vocab; k++) {
                 std::swap(logits.data[i0*n_vocab + k], logits.data[i1*n_vocab + k]);
             }
@@ -5284,6 +5345,12 @@ void llama_context::output_reorder() {
             std::swap(sampling.logits_count[i0],     sampling.logits_count[i1]);
             std::swap(sampling.probs_count[i0],      sampling.probs_count[i1]);
             std::swap(sampling.candidates_count[i0], sampling.candidates_count[i1]);
+        }
+
+        if (greedy_argmax.valid) {
+            if (i0 < greedy_argmax.tokens.size() && i1 < greedy_argmax.tokens.size()) {
+                std::swap(greedy_argmax.tokens[i0], greedy_argmax.tokens[i1]);
+            }
         }
 
         if (dspark_sl.valid) {
@@ -5459,6 +5526,7 @@ llm_graph_params llama_context::graph_params(
         /*.a4_aux_rows  =*/ dflash_a4_state.aux_rows,
         /*.a4_block_rows=*/ dflash_a4_state.block_rows,
         /*.dflash_fused_inject =*/ !reserve && dflash_fused_inject,
+        /*.greedy_argmax       =*/ !reserve && greedy_argmax_enabled && model.arch != LLM_ARCH_DFLASH && sampling.samplers.empty() && n_outputs > 0,
         /*.embeddings_layer_inp_skip      =*/ !reserve && embeddings_layer_inp_skip,
         /*.embeddings_layer_inp_tail_rows =*/ cparams.embeddings_layer_inp_tail_rows,
         /*.dspine_active           =*/ !reserve && dspine_step_state.active,
@@ -7988,9 +8056,23 @@ int64_t llama_context::moe_pressure_step(int32_t low_mb, int32_t high_mb, int32_
         }
         const bool streaming_pinned =
             (mode_cur == LLAMA_KV_OFFLOAD_MODE_STREAMING) && should_auto_enable_kv_streaming();
+        const int64_t reserve_kb = restore_high_mb * 1024;
+        // Restore pressure-released QSA hot-block LRU capacity whenever streaming is active and
+        // headroom covers the default QSA cache budget (including when streaming_pinned == true
+        // and even when full resident KV restore cannot yet fit).
+        if (mode_cur == LLAMA_KV_OFFLOAD_MODE_STREAMING) {
+            if (llama_kv_cache * attn_kv = get_attn_kv_cache(); attn_kv && attn_kv->is_flash_streaming()) {
+                const size_t qsa_default_bytes = attn_kv->flash_streaming_qsa_cache_restore_bytes();
+                if (qsa_default_bytes > 0) {
+                    const int64_t qsa_default_kb = (int64_t) ((qsa_default_bytes + 1023) / 1024);
+                    if (avail_kb >= reserve_kb + qsa_default_kb) {
+                        attn_kv->restore_flash_qsa_cache();
+                    }
+                }
+            }
+        }
         if (mode_cur != LLAMA_KV_OFFLOAD_MODE_NONE && !streaming_pinned) {
             const size_t restore_bytes = live_offloaded;
-            const int64_t reserve_kb = restore_high_mb * 1024;
             const int64_t need_kv_kb = (int64_t) ((restore_bytes + 1023) / 1024);
             if (avail_kb < reserve_kb + need_kv_kb) {
                 reset_kv_restore_timer();
@@ -8307,6 +8389,16 @@ void llama_set_embeddings_layer_inp_skip(llama_context * ctx, bool skip) {
     if (ctx) {
         ctx->set_embeddings_layer_inp_skip(skip);
     }
+}
+
+void llama_set_greedy_argmax(struct llama_context * ctx, bool enable) {
+    if (ctx != nullptr) {
+        ctx->set_greedy_argmax(enable);
+    }
+}
+
+bool llama_get_greedy_argmax(const struct llama_context * ctx) {
+    return ctx != nullptr && ctx->get_greedy_argmax();
 }
 
 void llama_set_embeddings_layer_inp_post_hc(llama_context * ctx, bool value) {

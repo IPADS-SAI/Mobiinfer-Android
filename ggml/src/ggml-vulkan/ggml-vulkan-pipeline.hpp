@@ -1,9 +1,26 @@
 #pragma once
 
+#include <algorithm>
+#include <cstdint>
 #include <cstdio>
 #include <exception>
 #include <mutex>
 #include <stdexcept>
+
+// Dense activations are [K, tokens, ...]. Indexed matmul uses [K, experts, tokens]
+// with the expert dimension optionally broadcast to all selected experts.
+static constexpr uint64_t ggml_vk_adreno_matmul_work_scale(bool indexed, int64_t ne11, int64_t ne12) {
+    return std::max<int64_t>(1, (indexed ? ne12 : ne11) / 8);
+}
+
+static constexpr uint32_t ggml_vk_adreno_fa_rows(uint32_t rows, uint32_t subgroup_size, uint32_t hsk, uint32_t hsv) {
+    if (subgroup_size == 64) {
+        // A low bit of 8 forces D_split <= 2 in the scalar shader.
+        return std::min(rows, ((hsk | hsv) & 8u) || std::max(hsk, hsv) > 192 ? 4u : 8u);
+    }
+    // Preserve the existing register-spill workaround for other Qualcomm GPUs.
+    return std::max(hsk, hsv) > 128 ? std::min(rows, 8u) : rows;
+}
 
 struct vk_pipeline_failure {};
 
