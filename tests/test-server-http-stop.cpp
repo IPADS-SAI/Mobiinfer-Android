@@ -314,6 +314,71 @@ void test_recv_with_timeout_handles_wakeup_before_wait() {
     CHECK(elapsed_ms < 500);
 }
 
+void test_reader_idle_timeout_keeps_waiting_task() {
+    server_queue tasks;
+    server_response results;
+    server_response_reader reader(tasks, results, /*polling_interval_seconds=*/10);
+    server_task task(SERVER_TASK_TYPE_COMPLETION);
+    const int task_id = reader.get_new_id();
+    task.id = task_id;
+    reader.post_task(std::move(task));
+
+    const auto start = std::chrono::steady_clock::now();
+    CHECK(reader.next([] { return false; }, /*max_wait_seconds=*/1) == nullptr);
+    const auto wait = std::chrono::steady_clock::now() - start;
+    CHECK(wait >= std::chrono::milliseconds(900) && wait < std::chrono::seconds(5));
+    CHECK(reader.has_next());
+
+    auto result = std::make_unique<server_task_result_error>();
+    result->id = task_id;
+    results.send(std::move(result));
+    const auto next = reader.next([] { return false; }, /*max_wait_seconds=*/1);
+    CHECK(next && next->id == task_id && next->is_error());
+}
+
+// An unrelated result must not restart the inner condition-variable timer.
+// An explicit wakeup without cancellation must not restart next()'s outer timer.
+void test_reader_deadline_survives_notification(bool explicit_wakeup) {
+    server_queue tasks;
+    server_response results;
+    server_response_reader reader(tasks, results, /*polling_interval_seconds=*/1);
+    server_task task(SERVER_TASK_TYPE_COMPLETION);
+    const int task_id = reader.get_new_id();
+    const int other_id = reader.get_new_id();
+    task.id = task_id;
+    reader.post_task(std::move(task));
+    results.add_waiting_task_id(other_id);
+
+    std::thread producer([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(700));
+        if (explicit_wakeup) {
+            results.wakeup();
+        } else {
+            auto other = std::make_unique<server_task_result_error>();
+            other->id = other_id;
+            results.send(std::move(other));
+        }
+        // A real result arrives after the original deadline, before a restarted one.
+        std::this_thread::sleep_for(std::chrono::milliseconds(650));
+        auto own = std::make_unique<server_task_result_error>();
+        own->id = task_id;
+        results.send(std::move(own));
+    });
+    const auto first = reader.next([] { return false; }, /*max_wait_seconds=*/1);
+    producer.join();
+    CHECK(first == nullptr);
+    CHECK(reader.has_next());
+    if (reader.has_next()) {
+        const auto late = reader.next([] { return false; }, /*max_wait_seconds=*/1);
+        CHECK(late && late->id == task_id && late->is_error());
+    }
+    if (!explicit_wakeup) {
+        const auto other = results.recv_with_timeout({other_id}, /*timeout=*/1);
+        CHECK(other && other->id == other_id);
+    }
+    results.remove_waiting_task_id(other_id);
+}
+
 } // namespace
 
 int main() {
@@ -322,6 +387,9 @@ int main() {
     test_stop_and_wakeup_unblock_streaming_reader_and_cancel_task();
     test_stop_unblocks_stalled_slow_reader_stream();
     test_recv_with_timeout_handles_wakeup_before_wait();
+    test_reader_idle_timeout_keeps_waiting_task();
+    test_reader_deadline_survives_notification(false);
+    test_reader_deadline_survives_notification(true);
 
     std::printf("test-server-http-stop: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;

@@ -35,7 +35,8 @@ inline void apply_prefetch_all_rows(ScopedEnvGuard & guard, int rows) {
 }
 
 inline void apply_prefetch_all_rows(int rows) {
-    setenv("LLAMA_MOE_PREFILL_PREFETCH_ALL_ROWS", std::to_string(rows).c_str(), 1);
+    const std::string val = std::to_string(rows);
+    android_set_or_unset_env("LLAMA_MOE_PREFILL_PREFETCH_ALL_ROWS", true, val.c_str());
 }
 
 // Default 40-layer non-uniform decode window profile for Qwen4-35B-A3B Q2_K 16GB+
@@ -112,10 +113,10 @@ inline bool apply_layer_windows(ScopedEnvGuard & guard, const std::string & widt
 
 inline bool apply_layer_windows(const std::string & widths, bool chunk_paging) {
     if (widths.empty() || chunk_paging) {
-        unsetenv("LLAMA_MOE_LAYER_WINDOWS");
+        android_set_or_unset_env("LLAMA_MOE_LAYER_WINDOWS", false, nullptr);
         return false;
     }
-    setenv("LLAMA_MOE_LAYER_WINDOWS", widths.c_str(), 1);
+    android_set_or_unset_env("LLAMA_MOE_LAYER_WINDOWS", true, widths.c_str());
     return true;
 }
 
@@ -128,7 +129,7 @@ inline void reset_vision_layer_windows(ScopedEnvGuard & guard, bool custom) {
 
 inline void reset_vision_layer_windows(bool custom) {
     if (!custom) {
-        unsetenv("LLAMA_MOE_LAYER_WINDOWS");
+        android_set_or_unset_env("LLAMA_MOE_LAYER_WINDOWS", false, nullptr);
     }
 }
 
@@ -472,6 +473,26 @@ enum class DraftSpecKind {
     MTP,
     SIMPLE,
 };
+
+// For diagnostics, use the draft attached to the initialized server. A
+// low-VMEM plan or a fallback can leave an unused GGUF in the model directory.
+// DFlashSpine shares the DSPINE implementation. Inspect only its actual basename
+// to preserve the product name without putting a local path into diagnostics.
+inline std::string active_draft_family(
+        bool enabled, bool attached, int n_max, std::string type, std::string_view path) {
+    if (!enabled || !attached || n_max <= 0 || type == "none") {
+        return {};
+    }
+    if (type == "draft-dspine") {
+        std::string name(path.substr(path.find_last_of('/') + 1));
+        std::transform(name.begin(), name.end(), name.begin(),
+                       [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+        if (name.find("dflashspine") != std::string::npos) {
+            return "draft-dflashspine";
+        }
+    }
+    return type;
+}
 
 inline bool is_dspine_draft_token(std::string_view low) {
     return low.find("dspine") != std::string_view::npos ||

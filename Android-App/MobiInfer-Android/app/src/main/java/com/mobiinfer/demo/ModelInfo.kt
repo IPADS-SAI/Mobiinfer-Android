@@ -341,6 +341,11 @@ data class ModelInfo(
     val isImage: Boolean
         get() = id.startsWith("sd-") || id.contains("stable-diffusion")
 
+    // qwen3moe has no elastic window. The native loader backs the selected
+    // width in full, so the automatic elastic ceiling cannot be used here.
+    val hasFixedExpertWindow: Boolean
+        get() = id == "qwen3-30b-a3b"
+
     /** Only the MiniCPM-V 4.7 bundle has the multi-frame video path. */
     val supportsVideo: Boolean
         get() = id == "minicpm-v-4_7"

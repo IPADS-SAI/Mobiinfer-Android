@@ -1,4 +1,4 @@
-// The AP (C++) and DSP (C) share this wire contract. This test pins ABI v8.
+// The AP (C++) and DSP (C) share this wire contract. This test pins ABI v9.
 // Compile in both languages, including -DNDEBUG, with run-wire-contract-test.sh.
 #include <stddef.h>
 #include <stdint.h>
@@ -10,7 +10,9 @@
 #define PIN(value, expected) HTP_OPBUF_STATIC_ASSERT((value) == (expected), #value " changed")
 #define FIELD(type, member, offset) PIN(offsetof(struct type, member), offset)
 
-PIN(HTP_IFACE_ABI_VERSION, 8);
+PIN(HTP_IFACE_ABI_VERSION, 9);
+PIN(HTP_TYPE_Q5_0, 6);
+PIN(HTP_TYPE_Q5_1, 7);
 PIN(HTP_OPBATCH_ABI_MAGIC, 0x4f505333u);
 PIN(HTP_OPBUF_STATS_VERSION, 2u);
 PIN(HTP_STATUS_OK, 1);
@@ -36,7 +38,7 @@ PIN(HTP_OP_MOE_MAP_SLOTS, 89);
 PIN(HTP_OP_INVALID, 90);
 
 #define TYPE(name) PIN((int) HTP_TYPE_##name, (int) GGML_TYPE_##name)
-TYPE(F32); TYPE(F16); TYPE(Q4_0); TYPE(Q4_1); TYPE(Q8_0);
+TYPE(F32); TYPE(F16); TYPE(Q4_0); TYPE(Q4_1); TYPE(Q5_0); TYPE(Q5_1); TYPE(Q8_0);
 TYPE(Q2_K); TYPE(Q3_K); TYPE(Q4_K); TYPE(Q5_K); TYPE(Q6_K);
 TYPE(IQ3_XXS); TYPE(IQ4_NL); TYPE(I16); TYPE(I32); TYPE(I64); TYPE(BF16); TYPE(MXFP4); TYPE(Q1_0); TYPE(Q2_0); TYPE(IQ2_NL); TYPE(IQ3_NL); TYPE(IQ2_NL_G16); TYPE(IQ3_NL_G16); TYPE(IQ5_NL_G16);
 
@@ -99,9 +101,32 @@ int main(void) {
         check(!htp_opbatch_rsp_magic_ok(HTP_OPBATCH_ABI_MAGIC ^ (UINT32_C(1) << bit)),
               "mismatched response magic");
     }
+
+    // Overflow-safe opbatch descriptor block size checks (DION-38 / ARCH-04).
+    {
+        uint64_t req = 0;
+        check(htp_opbatch_mem_size_ok(0, 0, 0, 0, 4, 0, &req) == 1 && req == 0,
+              "empty opbatch accepted");
+        // Exact required size: 2*32 + 3*56 + 4*(232+48) + 4*10*8 = 64+168+1120+320 = 1672
+        check(htp_opbatch_mem_size_ok(1672, 2, 3, 4, 4, 10, &req) == 1 && req == 1672,
+              "exact opbatch block size accepted");
+        check(htp_opbatch_mem_size_ok(1671, 2, 3, 4, 4, 10, &req) == 0 && req == 1672,
+              "1-byte short opbatch block rejected");
+        // Classic 32-bit wrap-around: 32 * 0x08000001 == 32 (mod 2^32), actual = 4 GiB + 32.
+        check(htp_opbatch_mem_size_ok(64, 0x08000001u, 0, 0, 1, 0, &req) == 0 &&
+              req == (uint64_t) sizeof(struct htp_buf_desc) * 0x08000001ULL,
+              "32-bit n_bufs multiplication wrap rejected");
+        // Trace multiplication overflow: 8 * 0x20000001 * 8 wraps 32-bit to 64 bytes.
+        check(htp_opbatch_mem_size_ok(128, 0, 0, 0, 8, 0x20000001u, &req) == 0 &&
+              req == 8ULL * 0x20000001ULL * 8ULL,
+              "32-bit trace size wrap rejected");
+        // Sum wrap-around across all regions.
+        check(htp_opbatch_mem_size_ok(UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, 4, UINT32_MAX, &req) == 0,
+              "all-max counts rejected");
+    }
     if (failures) {
         return 1;
     }
-    puts("wire ABI v8: layouts, enum values and 1066 response checks passed");
+    puts("wire ABI v8: layouts, enum values, response guards, and opbatch overflow checks passed");
     return 0;
 }

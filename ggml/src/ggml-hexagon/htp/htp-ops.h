@@ -24,6 +24,8 @@ enum htp_data_type {
     HTP_TYPE_F16    = 1,
     HTP_TYPE_Q4_0   = 2,
     HTP_TYPE_Q4_1   = 3,
+    HTP_TYPE_Q5_0   = 6,
+    HTP_TYPE_Q5_1   = 7,
     HTP_TYPE_Q8_0   = 8,
     HTP_TYPE_Q2_K   = 10,
     HTP_TYPE_Q3_K   = 11,
@@ -229,7 +231,8 @@ enum htp_op_flags {
 // Wire ABI version for host/skel pairing. Bump whenever *anything* about the
 // host<->skel wire contract changes (IDL methods, opcodes, descriptors, etc.).
 // Version 8: add HTP_TYPE_IQ2_NL_G16 (45), HTP_TYPE_IQ3_NL_G16 (46), HTP_TYPE_IQ5_NL_G16 (47).
-#define HTP_IFACE_ABI_VERSION 8
+// Version 9: add HTP_TYPE_Q5_0 (6) and HTP_TYPE_Q5_1 (7).
+#define HTP_IFACE_ABI_VERSION 9
 
 // stop() returns this when compute/queue teardown succeeded but one or more DSP
 // mappings could not be unmapped; the context is kept for a close() retry.
@@ -385,6 +388,40 @@ static inline int htp_opbatch_rsp_magic_ok(uint32_t abi_magic) {
     return abi_magic == HTP_OPBATCH_ABI_MAGIC;
 }
 
+// Overflow-safe validation of an opbatch shared descriptor block size.
+// Computes total descriptor bytes in uint64_t so large counts cannot wrap
+// uint32_t and bypass dbuf->size checks on the DSP.
+static inline int htp_opbatch_mem_size_ok(
+        uint32_t dbuf_size,
+        uint32_t n_bufs,
+        uint32_t n_tens,
+        uint32_t n_ops,
+        uint32_t n_threads,
+        uint32_t n_traces,
+        uint64_t * out_req_size) {
+    const uint64_t b_size = (uint64_t) sizeof(struct htp_buf_desc)  * (uint64_t) n_bufs;
+    const uint64_t t_size = (uint64_t) sizeof(struct htp_tensor)    * (uint64_t) n_tens;
+    const uint64_t o_size = (uint64_t) sizeof(struct htp_op_desc)   * (uint64_t) n_ops;
+    const uint64_t p_size = (uint64_t) sizeof(struct htp_prof_desc) * (uint64_t) n_ops;
+    const uint64_t tr_per_thread = (uint64_t) sizeof(struct htp_trace_desc) * (uint64_t) n_traces;
+    if (n_threads > 0 && tr_per_thread > UINT64_MAX / (uint64_t) n_threads) {
+        if (out_req_size) *out_req_size = UINT64_MAX;
+        return 0;
+    }
+    const uint64_t tr_size = (uint64_t) n_threads * tr_per_thread;
+    uint64_t total = b_size;
+    if (total > UINT64_MAX - t_size) { if (out_req_size) *out_req_size = UINT64_MAX; return 0; }
+    total += t_size;
+    if (total > UINT64_MAX - o_size) { if (out_req_size) *out_req_size = UINT64_MAX; return 0; }
+    total += o_size;
+    if (total > UINT64_MAX - p_size) { if (out_req_size) *out_req_size = UINT64_MAX; return 0; }
+    total += p_size;
+    if (total > UINT64_MAX - tr_size) { if (out_req_size) *out_req_size = UINT64_MAX; return 0; }
+    total += tr_size;
+    if (out_req_size) *out_req_size = total;
+    return (uint64_t) dbuf_size >= total;
+}
+
 // Stage-2 HTP_STATUS_MOE_MISS packed response payload helpers:
 // high 16 bits = batch-local op index, low 16 bits = host node index.
 static inline uint32_t htp_moe_pack_miss_idx(uint32_t rel_op, uint32_t node_idx) {
@@ -397,6 +434,79 @@ static inline uint32_t htp_moe_unpack_miss_rel_op(uint32_t packed) {
 
 static inline uint32_t htp_moe_unpack_miss_node_idx(uint32_t packed) {
     return packed & 0xFFFFu;
+}
+
+// Profiling mode & response-sync contract helpers (shared by DSP skel & host).
+static inline int htp_prof_mode_is_valid(uint32_t mode) {
+    return mode == HTP_PROF_DISABLED ||
+           mode == HTP_PROF_BASIC    ||
+           mode == HTP_PROF_PMU      ||
+           mode == HTP_PROF_TRACE;
+}
+
+static inline int htp_prof_mode_is_active(uint32_t mode) {
+    return mode == HTP_PROF_BASIC ||
+           mode == HTP_PROF_PMU   ||
+           mode == HTP_PROF_TRACE;
+}
+
+static inline uint32_t htp_prof_sanitize_mode(uint32_t mode) {
+    return htp_prof_mode_is_active(mode) ? mode : (uint32_t) HTP_PROF_DISABLED;
+}
+
+static inline int htp_prof_mode_has_pmu(uint32_t mode) {
+    return mode == HTP_PROF_PMU;
+}
+
+// Effective per-session profiler mode after htp_iface_profiler() RPC:
+// an RPC failure (rpc_err != 0) or unknown requested mode leaves DSP profiling
+// disabled, so host must not consume stale profiling entries from dbuf.
+static inline uint32_t htp_prof_session_mode_after_rpc(uint32_t requested_mode, int rpc_err) {
+    return (rpc_err == 0) ? htp_prof_sanitize_mode(requested_mode) : (uint32_t) HTP_PROF_DISABLED;
+}
+
+// Host gate before consuming htp_prof_desc[] / trace_events from response dbuf.
+static inline int htp_prof_should_consume_response(uint32_t session_prof_mode, uint32_t rsp_status, uint32_t n_ops) {
+    return n_ops > 0 &&
+           htp_prof_mode_is_active(session_prof_mode) &&
+           (rsp_status == HTP_STATUS_OK || rsp_status == HTP_STATUS_MOE_MISS);
+}
+
+// Populate one htp_prof_desc on DSP:
+// - Unknown or disabled modes return 0 and do not write uninitialized data.
+// - Basic and Trace modes do not collect PMU fields and always zero-fill dst->pmu.
+// - PMU counters are copied ONLY in HTP_PROF_PMU mode.
+static inline int htp_prof_write_desc(
+        uint32_t mode,
+        struct htp_prof_desc * dst,
+        uint32_t opcode_with_diag,
+        uint32_t usecs,
+        uint32_t cycles_start,
+        uint32_t cycles_stop,
+        const uint32_t * pmu_counters) {
+    if (!dst || !htp_prof_mode_is_active(mode)) {
+        return 0;
+    }
+    dst->opcode       = opcode_with_diag;
+    dst->usecs        = usecs;
+    dst->cycles_start = cycles_start;
+    dst->cycles_stop  = cycles_stop;
+    if (htp_prof_mode_has_pmu(mode) && pmu_counters != 0) {
+        for (int j = 0; j < HTP_PROF_PMU_NCNT; j++) {
+            dst->pmu[j] = pmu_counters[j];
+        }
+    } else {
+        for (int j = 0; j < HTP_PROF_PMU_NCNT; j++) {
+            dst->pmu[j] = 0u;
+        }
+    }
+    return 1;
+}
+
+// Response dbuf cache-sync flags: skip redundant sender flush & recipient
+// invalidate when profiling is disabled (or sanitized from an unknown mode).
+static inline uint32_t htp_prof_response_dbuf_flags(uint32_t mode, uint32_t sync_flags) {
+    return htp_prof_mode_is_active(mode) ? sync_flags : 0u;
 }
 
 #endif /* HTP_OPS_H */

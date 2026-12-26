@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import importlib.util
+import hashlib
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -28,7 +30,12 @@ def _make_clean_repo(root: Path) -> None:
         root,
         "Android-App/MobiInfer-Android/app/build.gradle.kts",
         """
+private val MOBI_NDK_VERSION = "26.1.1234567"
+private val MOBI_CMAKE_VERSION = "3.31.9"
+private val MOBI_HEXAGON_TOOLS_RELATIVE = "tools/HEXAGON_Tools"
+val hexagonToolsRoot = System.getenv("HEXAGON_TOOLS_ROOT")
 android {
+    ndkVersion = MOBI_NDK_VERSION
     packaging {
         jniLibs {
             useLegacyPackaging = true
@@ -100,6 +107,14 @@ class LlamaEngine {
     )
     _write(
         root,
+        "Android-App/MobiInfer-Android/app/src/main/cpp/jni.cpp",
+        """
+JNIEXPORT void JNICALL
+Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *, jobject, jstring) {}
+""",
+    )
+    _write(
+        root,
         "Android-App/MobiInfer-Android/app/src/main/res/layout/activity_ok.xml",
         """<?xml version="1.0" encoding="utf-8"?>
 <ScrollView xmlns:android="http://schemas.android.com/apk/res/android">
@@ -124,6 +139,144 @@ class LlamaEngine {
 static_assert(offsetof(imagegen_gen_params, prompt) == 0);
 """,
     )
+    # Fail-closed env-parser targets
+    for rel in guards.ENV_PARSER_NO_ATOI_FILES:
+        _write(root, rel, "// clean checked env parser\n")
+    # Fail-closed sampling defaults parity targets
+    _write(
+        root,
+        "Android-App/MobiInfer-Android/app/src/main/cpp/moe_config.h",
+        """
+inline constexpr float    kSamplingTempDefault              = 0.6f;
+inline constexpr float    kSamplingTempMin                  = 0.0f;
+inline constexpr float    kSamplingTempMax                  = 1.5f;
+inline constexpr int32_t  kSamplingInteractiveTopK          = 40;
+inline constexpr float    kSamplingInteractiveTopP          = 0.95f;
+inline constexpr float    kSamplingInteractiveRepeatPenalty = 1.1f;
+inline constexpr uint32_t kSamplingGreedySeed               = 42u;
+inline EffectiveSamplingParams resolve_effective_sampling(float ui_temp) {
+    EffectiveSamplingParams out{};
+    if (eff_temp <= 0.0f) {
+        out.top_k = 1;
+        out.top_p = 1.0f;
+        out.penalty_repeat = 1.0f;
+        out.seed = kSamplingGreedySeed;
+    }
+    return out;
+}
+""",
+    )
+    _write(
+        root,
+        "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/SamplingTemperature.kt",
+        """package com.mobiinfer.demo
+object SamplingTemperature {
+    const val DEFAULT = 0.6f
+    const val MIN = 0.0f
+    const val MAX = 1.5f
+}
+""",
+    )
+    _write(
+        root,
+        "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/ServerFirstChatBridge.kt",
+        """package com.mobiinfer.demo
+internal class ServerFirstChatBridge {
+    companion object {
+        internal const val SAMPLING_GREEDY_TOP_K = 1
+        internal const val SAMPLING_GREEDY_TOP_P = 1.0f
+        internal const val SAMPLING_GREEDY_REPEAT_PENALTY = 1.0f
+        internal const val SAMPLING_INTERACTIVE_TOP_K = 40
+        internal const val SAMPLING_INTERACTIVE_TOP_P = 0.95f
+        internal const val SAMPLING_INTERACTIVE_REPEAT_PENALTY = 1.1f
+        internal const val SAMPLING_DEFAULT_SEED = 42L
+    }
+}
+""",
+    )
+    # Fail-closed G7 CTest & host script registration targets
+    _write(root, "tests/test-sample-host.cpp", "int main() { return 0; }\n")
+    _write(
+        root,
+        "tests/CMakeLists.txt",
+        """add_executable(test-sample-host test-sample-host.cpp)
+llama_test(test-sample-host)
+set(MOBI_L0_CTESTS
+    test-sample-host
+)
+set(MOBI_L0_NO_ASAN_CTESTS)
+foreach(_t IN LISTS MOBI_L0_CTESTS)
+    set_property(TEST ${_t} APPEND PROPERTY LABELS mobi-l0)
+    set_property(TEST ${_t} APPEND PROPERTY LABELS mobi-asan)
+endforeach()
+""",
+    )
+    _write(
+        root,
+        "ggml/src/ggml-hexagon/tests/run-wire-contract-test.sh",
+        "#!/usr/bin/env bash\ncc -std=c11 test.c\n",
+    )
+    _write(
+        root,
+        "Android-App/MobiInfer-Android/app/src/main/cpp/tests/run-jni-utf8-test.sh",
+        "#!/usr/bin/env bash\nc++ -std=c++17 test.cpp\n",
+    )
+    _write(
+        root,
+        "scripts/run-regression-suite.sh",
+        """#!/usr/bin/env bash
+DEFAULT_CTEST_LABEL='^mobi-l0$'
+HEXAGON_HOST_TEST_SCRIPTS=(
+    ggml/src/ggml-hexagon/tests/run-wire-contract-test.sh
+)
+ANDROID_CPP_HOST_TEST_SCRIPTS=(
+    Android-App/MobiInfer-Android/app/src/main/cpp/tests/run-jni-utf8-test.sh
+)
+""",
+    )
+    _write(
+        root,
+        ".github/workflows/regression.yml",
+        """name: Core CI
+jobs:
+  host-asan-ubsan:
+    steps:
+      - run: |
+          LABEL='^mobi-asan$'
+          ctest -L "$LABEL"
+""",
+    )
+    _write(
+        root,
+        ".github/workflows/sdcpp-imagegen.yml",
+        "name: ImageGen CI\n",
+    )
+    _write(
+        root,
+        "tools/server/server.cpp",
+        """
+void configure(httplib::Server & server) {
+    server.set_exception_handler([](const httplib::Request &, httplib::Response &, const std::exception_ptr &) {});
+}
+""",
+    )
+    abi = "#pragma once\n"
+    patch = (
+        "diff --git a/include/sd_moe_provider.h b/include/sd_moe_provider.h\n"
+        "new file mode 100644\n"
+        "--- /dev/null\n"
+        "+++ b/include/sd_moe_provider.h\n"
+        "@@ -0,0 +1 @@\n"
+        "+#pragma once\n"
+    )
+    _write(root, "src/moe/sd_moe_abi.h", abi)
+    _write(root, "patches/sdcpp/60-sd-moe-context.patch", patch)
+    _write(root, "patches/sdcpp/series", "60-sd-moe-context.patch\n")
+    lock = {
+        "series_sha256": hashlib.sha256(b"60-sd-moe-context.patch\n").hexdigest(),
+        "patches": [{"name": "60-sd-moe-context.patch", "sha256": hashlib.sha256(patch.encode()).hexdigest()}],
+    }
+    _write(root, "patches/sdcpp/source.lock", json.dumps(lock, indent=2) + "\n")
 
 
 def _diff_for_added(rel_path: str, start_line: int, lines: list[str]) -> str:
@@ -403,6 +556,69 @@ class Sample {
             runCatching { work() }
         }
     }
+
+    fun sameLineLaunch() {
+        scope.launch { runCatching { work() } }
+    }
+
+    suspend fun multiLineHeader(
+        a: Int = 1,
+        cb: () -> Unit = {},
+    ): Result<Int> = runCatching {
+        work(a)
+    }
+
+    suspend fun multiLineNextLineEq(
+        a: Int,
+    ) =
+        runCatching { work(a) }
+
+    fun syncBeforeLaunchOk() {
+        runCatching { syncWork() }; scope.launch { safeWork() }
+    }
+
+    suspend fun nestedLocalSyncOk() {
+        fun localSync(): Result<Int> = runCatching { 1 }
+        localSync()
+    }
+
+    fun launcherNoLeak() {
+        try {
+            permissionLauncher.launch("android.permission.POST_NOTIFICATIONS")
+        } catch (e: Exception) {
+            runCatching { log(e) }
+        }
+        btn.setOnClickListener { runCatching { click() } }
+    }
+
+    suspend fun exprIfElseBad(c: Boolean) = if (c) {
+        1
+    } else {
+        runCatching { 2 }
+    }
+
+    suspend fun exprTryCatchFinallyBad() = try {
+        work()
+    } catch (e: Exception) {
+        runCatching { fallback() }
+    } finally {
+        runCatching { cleanup() }
+    }
+
+    fun builderArgLambdaBad() {
+        scope.launch(CoroutineExceptionHandler { _, _ -> runCatching { log() } }) {
+            runCatching { work() }
+        }
+    }
+}
+
+fun interface SyncAfterBodylessSuspend {
+    suspend fun execute(x: Int): Int
+}
+
+class SyncStateAfterInterface {
+    init { runCatching { check(true) } }
+    val v = runCatching { 1 }
 }
 """,
             )
@@ -415,8 +631,206 @@ class Sample {
                     "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/Sample.kt:19",
                     "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/Sample.kt:23",
                     "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/Sample.kt:31",
+                    "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/Sample.kt:36",
+                    "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/Sample.kt:42",
+                    "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/Sample.kt:49",
+                    "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/Sample.kt:72",
+                    "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/Sample.kt:78",
+                    "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/Sample.kt:80",
+                    "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/Sample.kt:85",
                 ],
             )
+
+    def test_kotlin_coro_scope_real_repo_no_false_positives(self) -> None:
+        """Regression guard for Round-1 B1 sites on the actual repository tree."""
+        repo_root = Path(__file__).resolve().parents[2]
+        mm_path = repo_root / "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/ModelManagerActivity.kt"
+        to_path = repo_root / "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/tools/ToolOrchestrator.kt"
+        if mm_path.is_file():
+            bad, coro = guards._analyze_kotlin_coro_scopes(mm_path.read_text(encoding="utf-8", errors="replace"))
+            self.assertEqual(bad, [])
+            self.assertNotIn(279, coro)
+        if to_path.is_file():
+            bad, coro = guards._analyze_kotlin_coro_scopes(to_path.read_text(encoding="utf-8", errors="replace"))
+            self.assertEqual(bad, [])
+            for ln in range(92, 126):
+                self.assertNotIn(ln, coro, f"ToolOrchestrator.kt:{ln} falsely marked as coroutine scope")
+
+    def test_sdcpp_patch_lock_integrity_g2(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_clean_repo(root)
+            self.assertEqual(guards.check_sdcpp_patch_lock_integrity(root), [])
+
+            _write(root, "patches/sdcpp/series", "60-sd-moe-context.patch\n61-orphan.patch\n")
+            hits = guards.check_sdcpp_patch_lock_integrity(root)
+            self.assertTrue(any(h.rule == "sdcpp_patch_lock_integrity" for h in hits))
+
+            _write(root, "patches/sdcpp/series", "60-sd-moe-context.patch\n")
+            _write(root, "src/moe/sd_moe_abi.h", "#pragma once\n/* drift */\n")
+            hits = guards.check_sdcpp_patch_lock_integrity(root)
+            self.assertTrue(any("byte-for-byte" in h.message for h in hits))
+
+    def test_kotlin_cpp_jni_symbol_parity_g4(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_clean_repo(root)
+            self.assertEqual(guards.check_kotlin_cpp_jni_symbol_parity(root), [])
+
+            _write(
+                root,
+                "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/LlamaEngine.kt",
+                "package com.mobiinfer.demo\nclass LlamaEngine {\n"
+                "    private external fun init(dir: String)\n"
+                "    private external fun native_init()\n}\n",
+            )
+            _write(
+                root,
+                "Android-App/MobiInfer-Android/app/src/main/cpp/jni.cpp",
+                "JNIEXPORT void JNICALL\n"
+                "Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *, jobject, jstring) {}\n"
+                "JNIEXPORT void JNICALL\n"
+                "Java_com_mobiinfer_demo_LlamaEngine_native_1init(JNIEnv *, jobject) {}\n",
+            )
+            self.assertEqual(guards.check_kotlin_cpp_jni_symbol_parity(root), [])
+
+            _write(
+                root,
+                "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/LlamaEngine.kt",
+                "package com.mobiinfer.demo\nclass LlamaEngine {\n    private external fun missing_name()\n}\n",
+            )
+            hits = guards.check_kotlin_cpp_jni_symbol_parity(root)
+            self.assertTrue(any(h.rule == "jni_symbol_parity" for h in hits))
+
+            _write(
+                root,
+                "Android-App/MobiInfer-Android/app/src/main/cpp/path.cpp",
+                'const char * bad = "/data/data/com.mobiinfer.demo/files";\n',
+            )
+            hits = guards.check_kotlin_cpp_jni_symbol_parity(root)
+            self.assertTrue(any(h.rule == "no_hardcoded_android_data_path" for h in hits))
+
+            _write(
+                root,
+                "Android-App/MobiInfer-Android/app/src/main/cpp/path.cpp",
+                'const char * allowed = "/data/data/"; // ci-allow-android-data-path: URI rejection prefix\n',
+            )
+            hits = guards.check_kotlin_cpp_jni_symbol_parity(root)
+            self.assertFalse(any(h.rule == "no_hardcoded_android_data_path" for h in hits))
+
+            _write(
+                root,
+                "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/Path.kt",
+                'package com.mobiinfer.demo\nclass Path {\n'
+                '    val bad = "/data/user/0/com.mobiinfer.demo/files"\n}\n',
+            )
+            hits = guards.check_kotlin_cpp_jni_symbol_parity(root)
+            self.assertTrue(any(h.rule == "no_hardcoded_android_data_path" for h in hits))
+
+    def test_g10_static_state_gradle_and_server_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_clean_repo(root)
+            self.assertEqual(guards.check_no_mutable_static_and_gradle_ssot(root), [])
+
+            gradle = root / "Android-App/MobiInfer-Android/app/build.gradle.kts"
+            clean = gradle.read_text(encoding="utf-8")
+            for regression in (
+                clean + 'val other = System.getenv("HEXAGON_TOOLS_ROOT")\n',
+                clean + 'val path = "$sdk/ndk/26.1.1234567"\n',
+                clean + 'val path = "$sdk/cmake/3.31.9/bin/cmake"\n',
+                clean.replace("tools/HEXAGON_Tools", "tools/HEXAGON_Tools/20.0.01"),
+            ):
+                with self.subTest(gradle=regression):
+                    gradle.write_text(regression, encoding="utf-8")
+                    hits = guards.check_no_mutable_static_and_gradle_ssot(root)
+                    self.assertEqual([h.rule for h in hits], ["gradle_toolchain_ssot"])
+            gradle.write_text(clean, encoding="utf-8")
+
+            _write(root, "tools/server/server.cpp", "httplib::Server server;\n")
+            hits = guards.check_no_mutable_static_and_gradle_ssot(root)
+            self.assertTrue(any(h.rule == "server_exception_handler" for h in hits))
+
+    def test_missing_targets_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_clean_repo(root)
+
+            # Remove one env parser file -> env_parser_no_atoi fails closed
+            (root / "src/llama-moe-env.cpp").unlink()
+            hits = guards.check_env_parser_no_atoi(root)
+            self.assertEqual([h.rule for h in hits], ["env_parser_no_atoi"])
+            self.assertIn("not found", hits[0].message)
+
+            # Remove SamplingTemperature.kt -> sampling_defaults_parity fails closed
+            (root / "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/SamplingTemperature.kt").unlink()
+            hits = guards.check_sampling_defaults_parity(root)
+            self.assertEqual([h.rule for h in hits], ["sampling_defaults_parity"])
+
+            # Remove all layout XMLs -> layout_recyclerview_in_scrollview fails closed
+            (root / "Android-App/MobiInfer-Android/app/src/main/res/layout/activity_ok.xml").unlink()
+            hits = guards.check_layout_recyclerview_in_scrollview(root)
+            self.assertEqual([h.rule for h in hits], ["layout_recyclerview_in_scrollview"])
+
+            # Remove java dir -> kotlin_suspend_run_catching fails closed
+            import shutil
+            shutil.rmtree(root / "Android-App/MobiInfer-Android/app/src/main/java")
+            hits = guards.check_kotlin_suspend_run_catching(root)
+            self.assertEqual([h.rule for h in hits], ["kotlin_suspend_run_catching"])
+
+    def test_g7_ctest_and_host_test_registration(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_clean_repo(root)
+            self.assertEqual(guards.check_ctest_and_host_test_registration(root), [])
+
+            # 1. Orphan test-*.cpp not registered in tests/CMakeLists.txt -> caught
+            _write(root, "tests/test-orphan-new.cpp", "int main() { return 0; }\n")
+            hits = guards.check_ctest_and_host_test_registration(root)
+            self.assertTrue(any("test-orphan-new.cpp" in h.location for h in hits))
+            (root / "tests/test-orphan-new.cpp").unlink()
+
+            # 2. Registered CTest missing from MOBI_L0_CTESTS -> caught
+            _write(root, "tests/test-unwired.cpp", "int main() { return 0; }\n")
+            cmake_path = root / "tests/CMakeLists.txt"
+            orig_cmake = cmake_path.read_text(encoding="utf-8")
+            cmake_path.write_text(
+                orig_cmake + "\nadd_executable(test-unwired test-unwired.cpp)\nllama_test(test-unwired)\n",
+                encoding="utf-8",
+            )
+            hits = guards.check_ctest_and_host_test_registration(root)
+            self.assertTrue(any("test-unwired" in h.message for h in hits))
+            cmake_path.write_text(orig_cmake, encoding="utf-8")
+            (root / "tests/test-unwired.cpp").unlink()
+
+            # 3. Hardcoded CTest regex in run-regression-suite.sh -> caught
+            reg_path = root / "scripts/run-regression-suite.sh"
+            orig_reg = reg_path.read_text(encoding="utf-8")
+            reg_path.write_text("DEFAULT_CTEST_REGEX='^test-(moe-)'\n" + orig_reg, encoding="utf-8")
+            hits = guards.check_ctest_and_host_test_registration(root)
+            self.assertTrue(any("DEFAULT_CTEST_REGEX" in h.message for h in hits))
+            reg_path.write_text(orig_reg, encoding="utf-8")
+
+            # 4. Unwired pure-host Hexagon script -> caught; sim script -> ignored; sdcpp script -> checked in sdcpp workflow
+            _write(root, "ggml/src/ggml-hexagon/tests/run-new-host-test.sh", "#!/usr/bin/env bash\nc++ t.cpp\n")
+            _write(root, "ggml/src/ggml-hexagon/tests/run-new-sim-test.sh", "#!/usr/bin/env bash\nhexagon-sim a.elf\n")
+            _write(root, "ggml/src/ggml-hexagon/tests/run-sdcpp-pol-test.sh", "#!/usr/bin/env bash\nprepare-sdcpp\n")
+            hits = guards.check_ctest_and_host_test_registration(root)
+            self.assertTrue(any("run-new-host-test.sh" in h.location for h in hits))
+            self.assertTrue(any("run-sdcpp-pol-test.sh" in h.location for h in hits))
+            self.assertFalse(any("run-new-sim-test.sh" in h.location for h in hits))
+            (root / "ggml/src/ggml-hexagon/tests/run-new-host-test.sh").unlink()
+            (root / "ggml/src/ggml-hexagon/tests/run-new-sim-test.sh").unlink()
+            (root / "ggml/src/ggml-hexagon/tests/run-sdcpp-pol-test.sh").unlink()
+
+            # 5. Unwired Android C++ host script -> caught
+            _write(
+                root,
+                "Android-App/MobiInfer-Android/app/src/main/cpp/tests/run-extra-test.sh",
+                "#!/usr/bin/env bash\nc++ t.cpp\n",
+            )
+            hits = guards.check_ctest_and_host_test_registration(root)
+            self.assertTrue(any("run-extra-test.sh" in h.location for h in hits))
 
 
 class DiffRatchetTests(unittest.TestCase):
@@ -449,6 +863,64 @@ class DiffRatchetTests(unittest.TestCase):
             # ScopedEnvGuard is permitted
             hits_guard = self._run_diff(root, rel, 'guard.set("FOO", "1");\n', 1, ['guard.set("FOO", "1");'])
             self.assertEqual(hits_guard, [])
+
+    def test_g10_static_container_and_getenv_ratchets(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            rel = "src/runtime-state.cpp"
+            hits = self._run_diff(
+                root,
+                rel,
+                "static std::vector<int> cache;\n",
+                1,
+                ["static std::vector<int> cache;"],
+            )
+            self.assertEqual([h.rule for h in hits], ["diff_no_mutable_static_container"])
+
+            hits_map = self._run_diff(
+                root,
+                "tools/server/server-state.cpp",
+                "static std::map<int, int> cache;\n",
+                1,
+                ["static std::map<int, int> cache;"],
+            )
+            self.assertEqual([h.rule for h in hits_map], ["diff_no_mutable_static_container"])
+
+            hits_getenv = self._run_diff(
+                root,
+                rel,
+                'static const char * mode = std::getenv("MODE");\n',
+                1,
+                ['static const char * mode = std::getenv("MODE");'],
+            )
+            self.assertIn("diff_no_static_getenv", [h.rule for h in hits_getenv])
+
+            for line in (
+                "static thread_local std::vector<int> cache;",
+                "thread_local static std::map<int, int> cache;",
+                "const static std::vector<int> limits = {1, 2};",
+                "static std::vector<int> const limits = {1, 2};",
+                "static std::map<llama_seq_id, uint32_t> build_seq_to_output_row(const llama_ubatch & ubatch, uint32_t row_offset) {",
+                "static std::vector<uint32_t> llama_memory_hybrid_idx_ns(const llama_kv_cache::slot_info_vec_t & sinfos) {",
+                "static void init_quantize_state_counters(quantize_state_impl & qs, std::vector<tensor_metadata> & metadata) {",
+                "static std::vector<std::string> split_csv(const std::string & s) {",
+                "static std::vector<ggml_backend_buffer_t> part_leaf_buffers(const moe_window_arena::part & p);",
+                "static std::vector<int> ids();",
+                "static std::vector<int> ids(int count);",
+            ):
+                with self.subTest(line=line):
+                    self.assertEqual(self._run_diff(root, rel, line + "\n", 1, [line]), [])
+
+            for line in (
+                "static std::vector<int> slots(8);",
+                "static std::vector<int> slots(8, 0);",
+                "static std::map<int, std::vector<int>> cache{};",
+                "static std::vector<const char *> labels = make_labels();",
+                "void update() { static std::vector<int> cache; }",
+            ):
+                with self.subTest(line=line):
+                    hits = self._run_diff(root, rel, line + "\n", 1, [line])
+                    self.assertEqual([h.rule for h in hits], ["diff_no_mutable_static_container"])
 
             # android_env_guard.h itself is exempt
             guard_hdr = "Android-App/MobiInfer-Android/app/src/main/cpp/android_env_guard.h"
@@ -505,6 +977,337 @@ class DiffRatchetTests(unittest.TestCase):
             dlsym_m = 'auto fn = dlsym(RTLD_DEFAULT, "mallopt");\nmallopt(M_PURGE, 0);\n'
             self.assertEqual(
                 self._run_diff(root, rel, dlsym_m, 2, ["mallopt(M_PURGE, 0);"]),
+                [],
+            )
+
+            # Closed #endif block ABOVE must NOT bypass io_uring or mallopt guards (G9)
+            closed_uring = "#if !defined(__ANDROID__)\nint x = 1;\n#endif\nio_uring_setup(8, &p);\n"
+            hits_closed_u = self._run_diff(root, rel, closed_uring, 4, ["io_uring_setup(8, &p);"])
+            self.assertEqual([h.rule for h in hits_closed_u], ["diff_no_android_io_uring"])
+
+            closed_mallopt = (
+                "#if defined(__ANDROID__) && __ANDROID_API__ >= 26\n"
+                "int x = 1;\n"
+                "#endif\n"
+                "mallopt(M_PURGE, 0);\n"
+            )
+            hits_closed_m = self._run_diff(root, rel, closed_mallopt, 4, ["mallopt(M_PURGE, 0);"])
+            self.assertEqual([h.rule for h in hits_closed_m], ["diff_no_unguarded_mallopt"])
+
+            # #else branch of #ifdef __ANDROID__ IS non-Android -> allowed
+            else_non_android = "#ifdef __ANDROID__\nint x = 1;\n#else\nio_uring_setup(8, &p);\n#endif\n"
+            self.assertEqual(
+                self._run_diff(root, rel, else_non_android, 4, ["io_uring_setup(8, &p);"]),
+                [],
+            )
+
+            # #else branch of compound `#if defined(__ANDROID__) && defined(FOO)` is STILL Android-reachable -> blocked
+            else_compound = "#if defined(__ANDROID__) && defined(FOO)\nint x = 1;\n#else\nio_uring_setup(8, &p);\n#endif\n"
+            hits_comp = self._run_diff(root, rel, else_compound, 4, ["io_uring_setup(8, &p);"])
+            self.assertEqual([h.rule for h in hits_comp], ["diff_no_android_io_uring"])
+
+            # #else branch of API >= 26 is API < 26 -> blocked
+            else_low_api = "#if __ANDROID_API__ >= 26\nint x = 1;\n#else\nmallopt(M_PURGE, 0);\n#endif\n"
+            hits_low = self._run_diff(root, rel, else_low_api, 4, ["mallopt(M_PURGE, 0);"])
+            self.assertEqual([h.rule for h in hits_low], ["diff_no_unguarded_mallopt"])
+
+            # Top-level || disjunction must NOT bypass io_uring or mallopt guards (Nit 2)
+            or_uring = "#if !defined(__ANDROID__) || defined(ENABLE_URING)\nio_uring_setup(8, &p);\n#endif\n"
+            hits_or_u = self._run_diff(root, rel, or_uring, 2, ["io_uring_setup(8, &p);"])
+            self.assertEqual([h.rule for h in hits_or_u], ["diff_no_android_io_uring"])
+
+            or_mallopt = "#if __ANDROID_API__ >= 26 || defined(FORCE_MALLOPT)\nmallopt(M_PURGE, 0);\n#endif\n"
+            hits_or_m = self._run_diff(root, rel, or_mallopt, 2, ["mallopt(M_PURGE, 0);"])
+            self.assertEqual([h.rule for h in hits_or_m], ["diff_no_unguarded_mallopt"])
+
+            # Safe portable disjunction where BOTH branches guard mallopt -> allowed
+            safe_or_m = (
+                "#if !defined(__ANDROID__) || (defined(__ANDROID__) && __ANDROID_API__ >= 26)\n"
+                "mallopt(M_PURGE, 0);\n"
+                "#endif\n"
+            )
+            self.assertEqual(
+                self._run_diff(root, rel, safe_or_m, 2, ["mallopt(M_PURGE, 0);"]),
+                [],
+            )
+
+    def test_expanded_abort_atoi_getenv_and_sdcpp_patch_ratchets(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Expanded abort coverage (tools/mtmd, tools/imagegen, ggml-vulkan, src, common/speculative*)
+            for rel in (
+                "tools/mtmd/clip.cpp",
+                "tools/imagegen/imagegen.cpp",
+                "ggml/src/ggml-vulkan/ggml-vulkan.cpp",
+                "src/llama-context.cpp",
+                "common/speculative.cpp",
+                "common/speculative-dflash.cpp",
+                "common/speculative-dspine.cpp",
+                "common/speculative-mtp.cpp",
+                "common/speculative-internal.h",
+            ):
+                hits = self._run_diff(root, rel, 'GGML_ABORT("boom");\n', 1, ['GGML_ABORT("boom");'])
+                self.assertEqual([h.rule for h in hits], ["diff_no_new_abort"], rel)
+
+            # Expanded setenv coverage across split common/speculative* files
+            for rel in (
+                "common/speculative.cpp",
+                "common/speculative-dflash.cpp",
+                "common/speculative-dspine.cpp",
+                "common/speculative-mtp.cpp",
+                "common/speculative-internal.h",
+            ):
+                hits_setenv = self._run_diff(
+                    root,
+                    rel,
+                    'setenv("LLAMA_SPEC_TEST", "1", 1);\n',
+                    1,
+                    ['setenv("LLAMA_SPEC_TEST", "1", 1);'],
+                )
+                self.assertEqual([h.rule for h in hits_setenv], ["diff_no_bare_setenv"], rel)
+
+            # diff_no_new_atoi blocks newly added atoi/atol/atoll in runtime paths, allows tests
+            hits_atoi = self._run_diff(
+                root,
+                "ggml/src/ggml-hexagon/ggml-hexagon-config.cpp",
+                "int x = std::atoi(v);\n",
+                1,
+                ["int x = std::atoi(v);"],
+            )
+            self.assertEqual([h.rule for h in hits_atoi], ["diff_no_new_atoi"])
+            self.assertEqual(
+                self._run_diff(root, "tests/test-foo.cpp", "int x = std::atoi(v);\n", 1, ["int x = std::atoi(v);"]),
+                [],
+            )
+
+            # diff_no_raw_getenv blocks outside the 8 authoritative config modules, allows inside them & ci-allow-env
+            hits_env = self._run_diff(
+                root,
+                "src/models/dspine.cpp",
+                'const char * v = std::getenv("LLAMA_NEW_KNOB");\n',
+                1,
+                ['const char * v = std::getenv("LLAMA_NEW_KNOB");'],
+            )
+            self.assertEqual([h.rule for h in hits_env], ["diff_no_raw_getenv"])
+            self.assertEqual(
+                self._run_diff(
+                    root,
+                    "src/llama-model-config.h",
+                    'const char * v = std::getenv("LLAMA_NEW_KNOB");\n',
+                    1,
+                    ['const char * v = std::getenv("LLAMA_NEW_KNOB");'],
+                ),
+                [],
+            )
+            self.assertEqual(
+                self._run_diff(
+                    root,
+                    "src/models/dspine.cpp",
+                    'const char * v = std::getenv("LLAMA_NEW_KNOB"); // ci-allow-env: probe\n',
+                    1,
+                    ['const char * v = std::getenv("LLAMA_NEW_KNOB"); // ci-allow-env: probe'],
+                ),
+                [],
+            )
+
+            # patches/sdcpp/*.patch ratchet catches newly added '+' lines inside C++ hunks, ignores context/removed/comments
+            patch_rel = "patches/sdcpp/97-test.patch"
+            patch_body = (
+                "diff --git a/ggml/src/ggml-hexagon/ggml-hexagon.cpp b/ggml/src/ggml-hexagon/ggml-hexagon.cpp\n"
+                "--- a/ggml/src/ggml-hexagon/ggml-hexagon.cpp\n"
+                "+++ b/ggml/src/ggml-hexagon/ggml-hexagon.cpp\n"
+                "@@ -10,2 +10,6 @@\n"
+                ' GGML_ABORT("existing context");\n'
+                '-std::atoi(old_v);\n'
+                '+// GGML_ABORT("in comment");\n'
+                '+GGML_ABORT("new abort");\n'
+                '+setenv("K", "V", 1);\n'
+                '+int n = std::atoi(s);\n'
+            )
+            hits_patch = self._run_diff(
+                root,
+                patch_rel,
+                patch_body,
+                5,
+                [
+                    ' GGML_ABORT("existing context");',
+                    '-std::atoi(old_v);',
+                    '+// GGML_ABORT("in comment");',
+                    '+GGML_ABORT("new abort");',
+                    '+setenv("K", "V", 1);',
+                    '+int n = std::atoi(s);',
+                ],
+            )
+            self.assertEqual(
+                [h.rule for h in hits_patch],
+                ["diff_no_new_abort", "diff_no_bare_setenv", "diff_no_new_atoi"],
+            )
+
+            # Commit-message prose before first `diff --git` in git format-patch must NOT false-positive (Nit 1)
+            prose_patch_rel = "patches/sdcpp/98-prose.patch"
+            prose_patch_body = (
+                "From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001\n"
+                "Subject: [PATCH] harden OOM path\n"
+                "\n"
+                "+Avoid abort() and atoi() on OOM\n"
+                "diff --git a/ggml/src/ggml-hexagon/ggml-hexagon.cpp b/ggml/src/ggml-hexagon/ggml-hexagon.cpp\n"
+                "--- a/ggml/src/ggml-hexagon/ggml-hexagon.cpp\n"
+                "+++ b/ggml/src/ggml-hexagon/ggml-hexagon.cpp\n"
+                "@@ -1,1 +1,2 @@\n"
+                " int ok = 0;\n"
+                "+int ok2 = 1;\n"
+            )
+            self.assertEqual(
+                self._run_diff(
+                    root,
+                    prose_patch_rel,
+                    prose_patch_body,
+                    4,
+                    ["+Avoid abort() and atoi() on OOM"],
+                ),
+                [],
+            )
+
+    def test_kotlin_coro_catch_and_unmanaged_scope_ratchets(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 1. Broad catch without CancellationException handling inside suspend fun -> blocked
+            kt_rel = "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/Worker.kt"
+            bad_kt = (
+                "package com.mobiinfer.demo\n"
+                "class Worker {\n"
+                "    suspend fun runWork() {\n"
+                "        try {\n"
+                "            doSuspend()\n"
+                "        } catch (e: Exception) {\n"
+                "            log(e)\n"
+                "        }\n"
+                "    }\n"
+                "}\n"
+            )
+            hits = self._run_diff(root, kt_rel, bad_kt, 6, ["        } catch (e: Exception) {"])
+            self.assertEqual([h.rule for h in hits], ["diff_kotlin_coro_catch_cancellation"])
+
+            # Rethrowing CancellationException inside catch -> allowed
+            good_kt = bad_kt.replace(
+                "            log(e)\n",
+                "            if (e is CancellationException) throw e\n            log(e)\n",
+            )
+            self.assertEqual(
+                self._run_diff(root, kt_rel, good_kt, 6, ["        } catch (e: Exception) {"]),
+                [],
+            )
+
+            # Preceding catch (e: CancellationException) -> allowed
+            good_kt2 = bad_kt.replace(
+                "        } catch (e: Exception) {\n",
+                "        } catch (e: CancellationException) {\n            throw e\n        } catch (e: Exception) {\n",
+            )
+            self.assertEqual(
+                self._run_diff(root, kt_rel, good_kt2, 8, ["        } catch (e: Exception) {"]),
+                [],
+            )
+
+            # Broad catch inside non-suspend sync fun -> allowed
+            sync_kt = bad_kt.replace("suspend fun runWork()", "fun runWork()")
+            self.assertEqual(
+                self._run_diff(root, kt_rel, sync_kt, 6, ["        } catch (e: Exception) {"]),
+                [],
+            )
+
+            # Broad catch inside expression-body suspend fun `= try { ... } catch (e: Exception)` -> blocked (B1.3)
+            expr_try_kt = (
+                "package com.mobiinfer.demo\n"
+                "class Worker {\n"
+                "    suspend fun runExpr() = try {\n"
+                "        doSuspend()\n"
+                "    } catch (e: Exception) {\n"
+                "        log(e)\n"
+                "    }\n"
+                "}\n"
+            )
+            hits_expr_try = self._run_diff(root, kt_rel, expr_try_kt, 5, ["    } catch (e: Exception) {"])
+            self.assertEqual([h.rule for h in hits_expr_try], ["diff_kotlin_coro_catch_cancellation"])
+
+            # Non-coro ActivityResultLauncher.launch(perm) inside sync try/catch -> allowed (B1.1)
+            launcher_kt = (
+                "package com.mobiinfer.demo\n"
+                "class Worker {\n"
+                "    fun askPerm() {\n"
+                "        try {\n"
+                "            permLauncher.launch(\"perm\")\n"
+                "        } catch (e: Exception) {\n"
+                "            log(e)\n"
+                "        }\n"
+                "    }\n"
+                "}\n"
+            )
+            self.assertEqual(
+                self._run_diff(root, kt_rel, launcher_kt, 6, ["        } catch (e: Exception) {"]),
+                [],
+            )
+
+            # Same-line `try { scope.launch { work() } } catch (e: Exception)` (catch outside launch) -> allowed
+            same_line_sync_catch = (
+                "package com.mobiinfer.demo\n"
+                "class Worker {\n"
+                "    fun start() {\n"
+                "        try { scope.launch { work() } } catch (e: Exception) { log(e) }\n"
+                "    }\n"
+                "}\n"
+            )
+            self.assertEqual(
+                self._run_diff(
+                    root,
+                    kt_rel,
+                    same_line_sync_catch,
+                    4,
+                    ["        try { scope.launch { work() } } catch (e: Exception) { log(e) }"],
+                ),
+                [],
+            )
+
+            # 2. Unowned CoroutineScope(...) in Activity/Service -> blocked unless justified
+            act_rel = "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/MainActivity.kt"
+            act_body = (
+                "package com.mobiinfer.demo\n"
+                "class MainActivity : AppCompatActivity() {\n"
+                "    fun bad() { CoroutineScope(Dispatchers.IO).launch { work() } }\n"
+                "}\n"
+            )
+            hits_act = self._run_diff(
+                root, act_rel, act_body, 3, ["    fun bad() { CoroutineScope(Dispatchers.IO).launch { work() } }"]
+            )
+            self.assertEqual([h.rule for h in hits_act], ["diff_kotlin_unmanaged_coroutine_scope"])
+
+            # Justified Service scope with // ci-allow-coroutine-scope -> allowed
+            svc_rel = "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/MyService.kt"
+            svc_body = (
+                "package com.mobiinfer.demo\n"
+                "class MyService : Service() {\n"
+                "    private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob()) // ci-allow-coroutine-scope: cancelled in onDestroy\n"
+                "}\n"
+            )
+            self.assertEqual(
+                self._run_diff(
+                    root,
+                    svc_rel,
+                    svc_body,
+                    3,
+                    ["    private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob()) // ci-allow-coroutine-scope: cancelled in onDestroy"],
+                ),
+                [],
+            )
+
+            # Non-Activity/Service helper class -> allowed
+            self.assertEqual(
+                self._run_diff(
+                    root,
+                    kt_rel,
+                    "class Worker { val s = CoroutineScope(Dispatchers.IO) }\n",
+                    1,
+                    ["class Worker { val s = CoroutineScope(Dispatchers.IO) }"],
+                ),
                 [],
             )
 

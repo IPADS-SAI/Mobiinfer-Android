@@ -81,17 +81,9 @@ void PressureControllerState::set_files_dir(const std::string & dir) {
     files_dir_ = dir;
 }
 
-void PressureControllerState::set_files_dir_if_unset(const std::string & dir) {
-    if (dir.empty()) return;
-    std::lock_guard<std::mutex> lock(dirs_mtx_);
-    if (files_dir_.empty()) {
-        files_dir_ = dir;
-    }
-}
-
 std::string PressureControllerState::get_files_dir() const {
     std::lock_guard<std::mutex> lock(dirs_mtx_);
-    return !files_dir_.empty() ? files_dir_ : std::string(kDefaultFallbackAppFilesDir);
+    return files_dir_;
 }
 
 std::string PressureControllerState::resolve_sysprompt_kvsnap_dir() const {
@@ -309,8 +301,11 @@ int PressureControllerState::worker_step(llama_context * ctx, bool all_slots_idl
             pstats_pre = llama_context_get_pressure_stats(ctx);
             const bool streaming_pinned = kv_streaming_pinned_.load(std::memory_order_acquire);
             const bool kv_offloaded = pstats_pre.kv_offloaded_bytes > 0 || pstats_pre.kv_offload_mode != LLAMA_KV_OFFLOAD_MODE_NONE;
-            const bool kv_restorable = kv_offloaded &&
-                    !(streaming_pinned && pstats_pre.kv_offload_mode == LLAMA_KV_OFFLOAD_MODE_STREAMING);
+            // Pinned streaming keeps the full KV offloaded. Its QSA cache can still
+            // recover independently, including when the expert window is already full.
+            const bool pinned = streaming_pinned && pstats_pre.kv_offload_mode == LLAMA_KV_OFFLOAD_MODE_STREAMING;
+            const int64_t headroom_kb = ((int64_t) avail_mb - grow_thresh_mb) * 1024;
+            const bool kv_restorable = kv_offloaded && (!pinned || llama_context_can_restore_qsa_cache(ctx, headroom_kb));
             const bool want_shrink = (avail_mb < low) &&
                     (cur_bytes > 0 || (!kv_offloaded && pstats_pre.pressure_tier < LLAMA_PRESSURE_TIER_MOE_EXPERT_SHRINK));
             const bool want_grow = (avail_mb >= grow_thresh_mb) &&

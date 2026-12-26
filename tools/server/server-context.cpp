@@ -1,7 +1,10 @@
 
 #include "server-context.h"
+#include "server-greedy-argmax.h"
 #include "server-chat.h"
 #include "server-common.h"
+#include "server-prompt-progress.h"
+#include "src/llama-decode-progress.h"
 #include "src/llama-kv-snapshot-store.h"
 #include <optional>
 #include <cstdlib>
@@ -3244,7 +3247,8 @@ private:
         return true;
     }
 
-    void send_partial_response(server_slot & slot, const completion_token_output & tkn, bool is_progress) {
+    void send_partial_response(server_slot & slot, const completion_token_output & tkn, bool is_progress,
+                               int32_t prompt_processed = -1) {
         auto res = std::make_unique<server_task_result_cmpl_partial>();
 
         res->id    = slot.task->id;
@@ -3254,7 +3258,7 @@ private:
             res->is_progress        = true;
             res->progress.total     = slot.task->n_tokens();
             res->progress.cache     = slot.n_prompt_tokens_cache;
-            res->progress.processed = slot.prompt.tokens.size();
+            res->progress.processed = prompt_processed >= 0 ? prompt_processed : (int32_t) slot.prompt.tokens.size();
             res->progress.time_ms   = (ggml_time_us() - slot.t_start_process_prompt) / 1000;
         } else {
             res->content = tkn.text_to_send;
@@ -3282,6 +3286,51 @@ private:
         }
 
         queue_results.send(std::move(res));
+    }
+
+    int32_t decode_batch_with_prompt_progress(const llama_batch & batch_view) {
+        // Long contexts can lower the actual microbatch size below the
+        // configured llama_n_ubatch(). Let decode report its real boundaries.
+        if (batch_view.n_tokens != batch.n_tokens || batch_view.n_tokens <= 1 ||
+                batch_view.n_seq_id[0] != 1) {
+            return llama_decode(ctx_tgt, batch_view);
+        }
+
+        const llama_seq_id id = batch_view.seq_id[0][0];
+        auto * slot = get_slot_by_id(id);
+        if (!slot || !slot->task ||
+                (slot->state != SLOT_STATE_PROCESSING_PROMPT && slot->state != SLOT_STATE_DONE_PROMPT) ||
+                slot->task->type != SERVER_TASK_TYPE_COMPLETION ||
+                !slot->task->params.stream || !slot->task->params.return_progress) {
+            return llama_decode(ctx_tgt, batch_view);
+        }
+
+        // Only translate microbatch row counts when this whole batch belongs
+        // to one prompt. Mixed batches keep their normal per-slot updates.
+        for (int32_t i = 1; i < batch_view.n_tokens; ++i) {
+            if (batch_view.n_seq_id[i] != 1 || batch_view.seq_id[i][0] != id) {
+                return llama_decode(ctx_tgt, batch_view);
+            }
+        }
+
+        const int32_t before = (int32_t) slot->prompt.tokens.size() - batch_view.n_tokens;
+        if (before < slot->n_prompt_tokens_cache) {
+            return llama_decode(ctx_tgt, batch_view);
+        }
+
+        struct progress_data {
+            server_context_impl * server;
+            server_slot * slot;
+            server_prompt_progress progress;
+        } progress{this, slot, {before, batch_view.n_tokens, ggml_time_us()}};
+
+        return llama_decode_with_progress(ctx_tgt, batch_view, [](int32_t processed, void * data) {
+            auto & p = *static_cast<progress_data *>(data);
+            const int32_t count = p.progress.intermediate(processed, ggml_time_us());
+            if (count >= 0) {
+                p.server->send_partial_response(*p.slot, {}, true, count);
+            }
+        }, &progress);
     }
 
     void send_final_response(server_slot & slot) {
@@ -5235,31 +5284,31 @@ private:
                                         }
                                     );
 
-                                    bool do_reset = it == slot.prompt.checkpoints.rend();
-
-                                    if (!do_reset) {
-                                        // restore the context checkpoint
-                                        it->load_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-                                        if (ctx_dft) {
-                                            if (it->has_dft) {
-                                                it->load_dft(ctx_dft.get(), slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-                                            } else {
-                                                common_context_seq_rm(ctx_dft.get(), slot.id, -1, -1);
-                                            }
+                                    const bool found = it != slot.prompt.checkpoints.rend();
+                                    if (found && it->try_load_prompt(ctx_tgt, ctx_dft.get(), slot.id)) {
+                                        if (ctx_dft && !it->has_dft) {
+                                            common_context_seq_rm(ctx_dft.get(), slot.id, -1, -1);
                                         }
 
                                         pos_next = std::min(pos_next, std::max(it->pos_min + 1, it->pos_max));
                                         n_past   = std::min(slot.prompt.tokens.size_up_to_pos(pos_next), (size_t) it->n_tokens);
                                         SLT_WRN(slot, "restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB)\n", it->pos_min, it->pos_max, it->n_tokens, n_past, (float) it->size() / 1024 / 1024);
-                                    }
-
-                                    if (do_reset) {
-                                        SLT_WRN(slot, "forcing full prompt re-processing due to lack of cache data (likely due to SWA or hybrid/recurrent memory, see %s)\n",
-                                                "https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055");
+                                    } else {
+                                        if (found) {
+                                            // Even a failed load may have changed target or draft state.
+                                            // Discard this slot's history but allow new checkpoints on replay.
+                                            const bool cacheable = slot.prompt_cacheable;
+                                            slot.prompt_clear(/*allow_processing=*/ true);
+                                            slot.prompt_cacheable = cacheable;
+                                            SLT_WRN(slot, "%s", "failed to restore RAM checkpoint, replaying full prompt\n");
+                                        } else {
+                                            SLT_WRN(slot, "forcing full prompt re-processing due to lack of cache data (likely due to SWA or hybrid/recurrent memory, see %s)\n",
+                                                    "https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055");
+                                        }
                                         pos_next = 0;
                                         n_past = 0;
                                         slot.diag_slot_reset_forced = true;
-                                        slot.diag_slot_reset_reason = "no_usable_checkpoint";
+                                        slot.diag_slot_reset_reason = found ? "ram_ckpt_failed" : "no_usable_checkpoint";
                                     }
                                 }
                             }
@@ -5882,6 +5931,35 @@ private:
             if (spec_prefill_skip_full) {
                 llama_set_embeddings_layer_inp_skip(ctx_tgt, true);
             }
+            const bool greedy_argmax_batch_ok = server_batch_greedy_argmax_eligible(
+                runtime_cfg.q4_greedy_argmax && !runtime_cfg.q4_rs_rows_probe &&
+                    !common_speculative_need_target_logits(spec.get()),
+                batch_is_embd,
+                batch_view,
+                [&](llama_seq_id seq_id) -> bool {
+                    for (const auto & slot : slots) {
+                        if (slot.id == seq_id) {
+                            return slot.state != SLOT_STATE_IDLE &&
+                                   slot.task != nullptr &&
+                                   slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
+                                   slot.task->params.sampling.n_probs == 0 &&
+                                   common_sampler_is_greedy_argmax_eligible(slot.smpl.get());
+                        }
+                    }
+                    return false;
+                });
+            struct greedy_argmax_guard {
+                llama_context * ctx;
+                bool active;
+                ~greedy_argmax_guard() {
+                    if (active) {
+                        llama_set_greedy_argmax(ctx, false);
+                    }
+                }
+            } greedy_guard{ ctx_tgt, greedy_argmax_batch_ok };
+            if (greedy_argmax_batch_ok) {
+                llama_set_greedy_argmax(ctx_tgt, true);
+            }
             const bool profile_target = runtime_cfg.profile_target;
             const bool q4_trace = q4trace::enabled();
             bool q4_recompute = false;
@@ -5903,7 +5981,7 @@ private:
                 }
             }
             const int ret = armed_tree_this_decode || tree_verify_slot == nullptr
-                ? llama_decode(ctx_tgt, batch_view)
+                ? decode_batch_with_prompt_progress(batch_view)
                 : -1;
             if (profile_target) {
                 // Diagnostic synchronization makes this inclusive of completed
@@ -7333,7 +7411,11 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         }
         res->status = 200;
         res->content_type = "text/event-stream";
-        res->next = [res_this = res.get(), res_type, should_stop = req.should_stop](std::string & output) -> bool {
+        // Media prefill can take minutes without a progress event. Keep an
+        // established chat stream open while the worker processes the media.
+        const int keepalive_seconds = res_type == TASK_RESPONSE_TYPE_OAI_CHAT && !files.empty() &&
+            json_value(data, "return_progress", false) ? 15 : 0;
+        res->next = [res_this = res.get(), res_type, should_stop = req.should_stop, keepalive_seconds](std::string & output) -> bool {
             static auto format_error = [](task_response_type res_type, const json & res_json) {
                 if (res_type == TASK_RESPONSE_TYPE_ANTHROPIC) {
                     return format_anthropic_sse({
@@ -7378,8 +7460,12 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                 }
 
                 // receive subsequent results
-                auto result = rd.next(should_stop);
+                auto result = rd.next(should_stop, keepalive_seconds);
                 if (result == nullptr) {
+                    if (keepalive_seconds > 0 && !(should_stop && should_stop())) {
+                        output = ": keepalive\n\n";
+                        return true;
+                    }
                     SRV_DBG("%s", "stopping streaming due to should_stop condition\n");
                     GGML_ASSERT(!should_stop || should_stop());
                     return false; // should_stop condition met

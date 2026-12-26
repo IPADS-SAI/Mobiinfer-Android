@@ -92,8 +92,8 @@ class ConversationMarkdownExporterTest {
     fun handlesUnclosedThinkTagSpecialCharsAndTruncationAndIntentSizeLimit() {
         val (unclosedThink, unclosedAnswer) =
             ConversationMarkdownExporter.splitThinkingBlock("<think>partial reasoning without close")
-        assertNull(unclosedThink)
-        assertEquals("partial reasoning without close", unclosedAnswer)
+        assertEquals("partial reasoning without close", unclosedThink)
+        assertEquals("", unclosedAnswer)
 
         val turns = listOf(
             ConversationMarkdownExporter.ExportTurn(

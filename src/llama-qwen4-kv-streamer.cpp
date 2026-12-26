@@ -41,6 +41,7 @@ llama_qwen4_kv_streamer::llama_qwen4_kv_streamer(const config & cfg) {
 llama_qwen4_kv_streamer::~llama_qwen4_kv_streamer() = default;
 
 size_t              llama_qwen4_kv_streamer::staging_ram_bytes()       const { return 0; }
+size_t              llama_qwen4_kv_streamer::staging_growth_peak_bytes(uint32_t) const { return 0; }
 size_t              llama_qwen4_kv_streamer::full_resident_ram_bytes() const { return 0; }
 size_t              llama_qwen4_kv_streamer::saved_ram_bytes()         const { return 0; }
 const std::string & llama_qwen4_kv_streamer::backing_path()            const { static const std::string empty; return empty; }
@@ -69,10 +70,11 @@ llama_qwen4_kv_streamer::layer_view llama_qwen4_kv_streamer::acquire_layer(uint3
 }
 
 llama_qwen4_kv_streamer::layer_view llama_qwen4_kv_streamer::gather_qsa_blocks(
-        uint32_t, const uint32_t *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {
+        uint32_t, const uint32_t *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, bool) {
     return layer_view{};
 }
 
+void llama_qwen4_kv_streamer::flush_dirty_tail_blocks() {}
 llama_qwen4_kv_streamer::stats llama_qwen4_kv_streamer::get_stats() const { return stats{}; }
 void llama_qwen4_kv_streamer::reset_stats() {}
 void llama_qwen4_kv_streamer::invalidate_slots() {}
@@ -273,13 +275,17 @@ struct llama_qwen4_kv_streamer::impl {
         size_t   nb         = 0;
     };
 
-    // Per-layer aligned active partial-block write-combining cache (1 block = ~68 KiB/layer,
-    // ~680 KiB total across 10 FA layers). Allows unaligned leading/trailing partial writes to
-    // emit pure 4 KiB-aligned O_DIRECT pwrites with ZERO buffered fd_ writes and ZERO fdatasync(),
-    // while serving immediate decode tail reads straight from RAM with zero disk readback.
+    // Per-layer aligned active partial-block dirty write-back cache (1 block = ~12–68 KiB/layer).
+    // Absorbs decode partial appends in RAM (dirty = true) with zero synchronous pwrite per token,
+    // flushing only on block advance, block completion (coalesced with Step-2 full blocks when
+    // contiguous), or explicit flush_dirty_tail_blocks(), while serving immediate reads straight
+    // from RAM with zero disk readback and zero fdatasync().
     struct tail_block_cache {
-        uint64_t       blk_idx = UINT64_MAX;
-        aligned_buffer buf;
+        mutable std::mutex mu;
+        uint64_t           blk_idx        = UINT64_MAX;
+        bool               dirty          = false;
+        uint64_t           high_water_blk = 0;
+        aligned_buffer     buf;
     };
 
     explicit impl(const config & cfg) : cfg_(cfg) {
@@ -408,7 +414,6 @@ struct llama_qwen4_kv_streamer::impl {
                 layer_dirty_gen_[i].store(0, std::memory_order_relaxed);
             }
             tail_blocks_.resize(cfg_.n_fa_layers);
-            layer_high_water_blk_.assign(cfg_.n_fa_layers, 0);
 
             // Allocate only `n_slots` (default 2) 4 KiB-aligned staging buffers instead of `n_fa_layers` (10) -> -80% RAM!
             slots_.resize(cfg_.n_slots);
@@ -447,7 +452,37 @@ struct llama_qwen4_kv_streamer::impl {
 
     size_t staging_ram_bytes() const {
         std::lock_guard<std::mutex> lk(mu_);
-        return (size_t) cfg_.n_slots * (staging_k_slab_bytes_ + staging_v_slab_bytes_ + staging_idx_slab_bytes_);
+        // Failed shrink_to() keeps the old allocation. A failed growth can
+        // also leave only some of the slots resized.
+        size_t bytes = 0;
+        for (const auto & s : slots_) {
+            bytes += s.k_buf.cap + s.v_buf.cap + s.idx_buf.cap;
+        }
+        return bytes;
+    }
+
+    size_t staging_growth_peak_bytes(uint32_t required_tokens) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (required_tokens <= staging_cap_tokens_.load(std::memory_order_acquire)) {
+            return 0;
+        }
+        size_t new_k = 0, new_v = 0, new_idx = 0;
+        compute_staging_slabs(required_tokens, new_k, new_v, new_idx);
+        // Mirror ensure_staging_capacity(). Each resize_zero() allocates
+        // the new buffer before releasing its predecessor.
+        size_t growth = 0, peak = 0;
+        const auto account = [&](size_t old_cap, size_t new_size) {
+            if (new_size > old_cap) {
+                peak = std::max(peak, growth + new_size);
+                growth += new_size - old_cap;
+            }
+        };
+        for (const auto & s : slots_) {
+            account(s.k_buf.cap, new_k);
+            account(s.v_buf.cap, new_v);
+            account(s.idx_buf.cap, new_idx);
+        }
+        return peak;
     }
 
     size_t full_resident_ram_bytes() const {
@@ -500,6 +535,30 @@ struct llama_qwen4_kv_streamer::impl {
         clear_qsa_cache_locked();
     }
 
+    void invalidate_tail_range_for_layer(uint32_t fa_idx, uint64_t pos_start, uint64_t end_pos) {
+        if (!interleaved_ || fa_idx >= tail_blocks_.size()) {
+            return;
+        }
+        const uint64_t B       = block_tokens_;
+        const uint64_t b_first = pos_start / B;
+        const uint64_t b_last  = (end_pos - 1u) / B;
+        auto & tb = tail_blocks_[fa_idx];
+        std::lock_guard<std::mutex> tlk(tb.mu);
+        if (tb.blk_idx == UINT64_MAX || tb.blk_idx < b_first || tb.blk_idx > b_last) {
+            return;
+        }
+        if (!tb.dirty) {
+            // Clean cached tail block is already backed on disk -> safe to drop from RAM cache.
+            tb.blk_idx = UINT64_MAX;
+        }
+        // When tb.dirty == true, tb.buf is the sole authoritative copy of unflushed tokens in this
+        // block. Callers like seq_rm_cells / seq_keep pass a coarse [rm_min_cell, rm_max_cell]
+        // bounding box that may enclose live cells of another sequence or non-monotonic hole-reused
+        // cells of the same sequence, so we must NOT drop dirty tb unflushed or memset slices to 0
+        // (dead cells are masked by attention and overwritten on reuse; reset_backing_storage()
+        // still clears tb unconditionally).
+    }
+
     void invalidate_tokens(uint32_t fa_idx, uint32_t pos_start, uint32_t n_tokens) {
         if (fa_idx >= cfg_.n_fa_layers || n_tokens == 0 || pos_start >= cfg_.n_ctx_max) {
             return;
@@ -510,15 +569,7 @@ struct llama_qwen4_kv_streamer::impl {
         }
         const uint64_t b_first = (uint64_t) pos_start / block_tokens_;
         const uint64_t b_last  = (end_pos - 1u) / block_tokens_;
-        {
-            std::lock_guard<std::mutex> tlk(tail_mu_);
-            if (fa_idx < tail_blocks_.size() &&
-                tail_blocks_[fa_idx].blk_idx != UINT64_MAX &&
-                tail_blocks_[fa_idx].blk_idx >= b_first &&
-                tail_blocks_[fa_idx].blk_idx <= b_last) {
-                tail_blocks_[fa_idx].blk_idx = UINT64_MAX;
-            }
-        }
+        invalidate_tail_range_for_layer(fa_idx, (uint64_t) pos_start, end_pos);
         std::lock_guard<std::mutex> clk(cache_mu_);
         invalidate_block_range_locked(fa_idx, b_first, b_last);
     }
@@ -533,15 +584,8 @@ struct llama_qwen4_kv_streamer::impl {
         }
         const uint64_t b_first = (uint64_t) pos_start / block_tokens_;
         const uint64_t b_last  = (end_pos - 1u) / block_tokens_;
-        {
-            std::lock_guard<std::mutex> tlk(tail_mu_);
-            for (uint32_t fa = 0; fa < tail_blocks_.size(); ++fa) {
-                if (tail_blocks_[fa].blk_idx != UINT64_MAX &&
-                    tail_blocks_[fa].blk_idx >= b_first &&
-                    tail_blocks_[fa].blk_idx <= b_last) {
-                    tail_blocks_[fa].blk_idx = UINT64_MAX;
-                }
-            }
+        for (uint32_t fa = 0; fa < cfg_.n_fa_layers; ++fa) {
+            invalidate_tail_range_for_layer(fa, (uint64_t) pos_start, end_pos);
         }
         std::lock_guard<std::mutex> clk(cache_mu_);
         for (uint32_t fa = 0; fa < cfg_.n_fa_layers; ++fa) {
@@ -553,11 +597,11 @@ struct llama_qwen4_kv_streamer::impl {
         if (fa_idx >= cfg_.n_fa_layers) {
             return;
         }
-        {
-            std::lock_guard<std::mutex> tlk(tail_mu_);
-            if (fa_idx < tail_blocks_.size()) {
-                tail_blocks_[fa_idx].blk_idx = UINT64_MAX;
-            }
+        if (interleaved_ && fa_idx < tail_blocks_.size()) {
+            auto & tb = tail_blocks_[fa_idx];
+            std::lock_guard<std::mutex> tlk(tb.mu);
+            flush_tail_block_locked(fa_idx, tb);
+            tb.blk_idx = UINT64_MAX;
         }
         std::lock_guard<std::mutex> clk(cache_mu_);
         layer_cache_gen_[fa_idx]++;
@@ -829,7 +873,8 @@ struct llama_qwen4_kv_streamer::impl {
             uint32_t         compress_ratio,
             uint32_t         tail_start,
             uint32_t         tail_tokens,
-            uint32_t         slot_id) {
+            uint32_t         slot_id,
+            bool             allow_lru_insert) {
         if (fa_idx >= cfg_.n_fa_layers || slot_id >= cfg_.n_slots || compress_ratio == 0) {
             throw std::out_of_range("llama_qwen4_kv_streamer::gather_qsa_blocks out of range");
         }
@@ -1051,11 +1096,12 @@ struct llama_qwen4_kv_streamer::impl {
             }
             hits.clear();
 
-            // Check per-layer active tail block buffer in RAM so newly appended decode tail tokens
-            // are served with ZERO UFS readback even after LRU invalidation on write_tokens().
-            if (!miss_groups.empty() && o_direct_active_ && interleaved_) {
-                std::lock_guard<std::mutex> tlk(tail_mu_);
-                const auto & tb = tail_blocks_[fa_idx];
+            // Check per-layer active tail block buffer in RAM so newly appended (including dirty
+            // write-back) decode tail tokens are served with ZERO UFS readback even after LRU
+            // invalidation on write_tokens().
+            if (!miss_groups.empty() && interleaved_) {
+                auto & tb = tail_blocks_[fa_idx];
+                std::lock_guard<std::mutex> tlk(tb.mu);
                 if (tb.blk_idx != UINT64_MAX && tb.buf.cap >= cache_block_bytes_) {
                     const uint8_t * tb_data = tb.buf.data();
                     std::vector<size_t> remaining;
@@ -1070,7 +1116,7 @@ struct llama_qwen4_kv_streamer::impl {
                                 std::memcpy(slot.v_buf.data() + (size_t) (sl.dst_tok * v_row),
                                             tb_data + block_k_bytes_ + (size_t) (sl.sub * v_row), (size_t) (sl.cnt * v_row));
                             }
-                            if (snap_max_blocks > 0) {
+                            if (snap_max_blocks > 0 && allow_lru_insert) {
                                 std::shared_ptr<uint8_t[]> buf(new uint8_t[cache_block_bytes_]);
                                 std::memcpy(buf.get(), tb_data, cache_block_bytes_);
                                 tail_lru_fills.push_back({ g, std::move(buf) });
@@ -1090,11 +1136,11 @@ struct llama_qwen4_kv_streamer::impl {
                 }
 
                 const size_t n_misses = miss_groups.size();
-                // Skip heap-allocating & thrashing the QSA LRU cache on massive bulk prefill sweeps
-                // (>1024 missed blocks in a single gather, i.e. >8K tokens for B=8), while still
-                // populating LRU on all decode / speculative verify / sparse prefill gathers.
-                constexpr size_t kBulkPrefillBypassMisses = 1024u;
-                const size_t cache_from = (snap_max_blocks == 0 || n_misses > kBulkPrefillBypassMisses)
+                // Explicit caller-controlled LRU insertion gate: bulk prefill (u >= 32) passes
+                // allow_lru_insert=false to avoid heap churn / thrashing, while decode & speculative
+                // verify (B=1..16) pass allow_lru_insert=true so cold verify warms LRU immediately
+                // even when n_misses > 1024 blocks.
+                const size_t cache_from = (snap_max_blocks == 0 || !allow_lru_insert)
                     ? n_misses
                     : (n_misses > snap_max_blocks ? (n_misses - snap_max_blocks) : 0);
                 std::vector<std::shared_ptr<uint8_t[]>> fetched_bufs(n_misses);
@@ -1352,6 +1398,7 @@ struct llama_qwen4_kv_streamer::impl {
             out.qsa_cache_bytes = qsa_cache_bytes_;
         }
         out.fdatasync_calls = fdatasync_calls_.load(std::memory_order_relaxed);
+        out.pwrite_syscalls = pwrite_syscalls_.load(std::memory_order_relaxed);
         return out;
     }
 
@@ -1359,6 +1406,7 @@ struct llama_qwen4_kv_streamer::impl {
         std::lock_guard<std::mutex> lk(mu_);
         stats_ = {};
         fdatasync_calls_.store(0, std::memory_order_relaxed);
+        pwrite_syscalls_.store(0, std::memory_order_relaxed);
     }
 
     void invalidate_slots() {
@@ -1399,12 +1447,11 @@ struct llama_qwen4_kv_streamer::impl {
             std::lock_guard<std::mutex> clk(cache_mu_);
             clear_qsa_cache_locked();
         }
-        {
-            std::lock_guard<std::mutex> tlk(tail_mu_);
-            for (auto & tb : tail_blocks_) {
-                tb.blk_idx = UINT64_MAX;
-            }
-            std::fill(layer_high_water_blk_.begin(), layer_high_water_blk_.end(), 0);
+        for (auto & tb : tail_blocks_) {
+            std::lock_guard<std::mutex> tlk(tb.mu);
+            tb.blk_idx        = UINT64_MAX;
+            tb.dirty          = false;
+            tb.high_water_blk = 0;
         }
         // Shrink host staging slots back to initial capacity if they grew during dense streaming.
         const uint32_t cur_cap = staging_cap_tokens_.load(std::memory_order_acquire);
@@ -1655,9 +1702,10 @@ struct llama_qwen4_kv_streamer::impl {
         return calls;
     }
 
-    static void pwrite_all_fd(int fd, const void * src, size_t len, uint64_t off) {
+    static uint64_t pwrite_all_fd(int fd, const void * src, size_t len, uint64_t off) {
         const uint8_t * p = static_cast<const uint8_t *>(src);
         size_t done = 0;
+        uint64_t calls = 0;
         while (done < len) {
             const ssize_t n = ::pwrite(fd, p + done, len - done, (off_t) (off + done));
             if (n < 0) {
@@ -1670,7 +1718,39 @@ struct llama_qwen4_kv_streamer::impl {
                 throw std::runtime_error("llama_qwen4_kv_streamer: pwrite made zero progress");
             }
             done += (size_t) n;
+            ++calls;
         }
+        return calls;
+    }
+
+    void pwrite_counted(int fd, const void * src, size_t len, uint64_t off) const {
+        const uint64_t calls = pwrite_all_fd(fd, src, len, off);
+        pwrite_syscalls_.fetch_add(calls, std::memory_order_relaxed);
+    }
+
+    static uint64_t gcd_u64(uint64_t a, uint64_t b) {
+        while (b != 0) {
+            const uint64_t t = a % b;
+            a = b;
+            b = t;
+        }
+        return a;
+    }
+
+    static uint64_t compute_aligned_max_chunk_blks(size_t io_chunk_bytes, size_t block_stride_bytes) {
+        const uint64_t raw_blks = std::max<uint64_t>(
+            1u, (uint64_t) io_chunk_bytes / std::max<size_t>(1u, block_stride_bytes));
+        // Align multi-block write chunks to clean 128 KiB (or 64 KiB) UFS WriteBooster stripes
+        // whenever at least one full aligned stripe fits inside io_chunk_bytes (e.g. 12 KiB blocks:
+        // 64 * 12 KiB = 768 KiB = 6 * 128 KiB instead of ragged 85 * 12 KiB = 1020 KiB).
+        for (uint64_t target_align : { 128ull * 1024ull, 64ull * 1024ull }) {
+            const uint64_t g = gcd_u64((uint64_t) block_stride_bytes, target_align);
+            const uint64_t blks_per_unit = target_align / g;
+            if (blks_per_unit <= raw_blks) {
+                return (raw_blks / blks_per_unit) * blks_per_unit;
+            }
+        }
+        return raw_blks;
     }
 
     uint64_t pread_aligned(void * aligned_dst, size_t aligned_len, uint64_t aligned_off) const {
@@ -1726,7 +1806,7 @@ struct llama_qwen4_kv_streamer::impl {
             (len & (kDirectAlign - 1u)) == 0) {
             ensure_flushed_for_direct(fa_idx);
             if (is_aligned_ptr(src)) {
-                pwrite_all_fd(direct_fd_.get(), src, len, off);
+                pwrite_counted(direct_fd_.get(), src, len, off);
                 return;
             }
             const size_t max_chunk = std::max<size_t>(io_chunk_bytes_, kDirectAlign);
@@ -1735,13 +1815,13 @@ struct llama_qwen4_kv_streamer::impl {
                 const size_t chunk = std::min<size_t>(max_chunk, len - done);
                 bounce.ensure_capacity(chunk);
                 std::memcpy(bounce.data(), src + done, chunk);
-                pwrite_all_fd(direct_fd_.get(), bounce.data(), chunk, off + done);
+                pwrite_counted(direct_fd_.get(), bounce.data(), chunk, off + done);
                 done += chunk;
             }
             return;
         }
 
-        pwrite_all_fd(fd_.get(), src, len, off);
+        pwrite_counted(fd_.get(), src, len, off);
         if (o_direct_active_) {
             mark_buffered_dirty(fa_idx);
         }
@@ -1762,62 +1842,83 @@ struct llama_qwen4_kv_streamer::impl {
         write_slab_range(fa_idx, vp, v_len, v_off, bounce);
     }
 
-    // Pure O_DIRECT aligned partial-block write via per-layer 68 KiB tail block cache:
-    // eliminates buffered fd_ writes and fdatasync() barriers on unaligned prefill & decode appends.
+    void flush_tail_block_locked(uint32_t fa_idx, tail_block_cache & tb) const {
+        if (!tb.dirty || tb.blk_idx == UINT64_MAX) {
+            tb.dirty = false;
+            return;
+        }
+        if (o_direct_active_) {
+            ensure_flushed_for_direct(fa_idx);
+        }
+        const int wfd = o_direct_active_ ? direct_fd_.get() : fd_.get();
+        pwrite_counted(wfd, tb.buf.data(), block_stride_bytes_, block_offset(fa_idx, tb.blk_idx));
+        tb.dirty = false;
+    }
+
+    void flush_dirty_tail_blocks() const {
+        if (!interleaved_) {
+            return;
+        }
+        for (uint32_t fa = 0; fa < tail_blocks_.size(); ++fa) {
+            auto & tb = tail_blocks_[fa];
+            std::lock_guard<std::mutex> tlk(tb.mu);
+            flush_tail_block_locked(fa, tb);
+        }
+    }
+
+    // Dirty write-back per-layer partial-block cache:
+    //   - Absorbs consecutive decode partial appends in RAM (tb.dirty = true) with ZERO pwrite/token.
+    //   - Flushes ONLY on (a) advancing to a different block, (b) completing a full block
+    //     (unless defer_flush_if_full=true so Step 2 coalesces it into the contiguous bulk pwrite),
+    //     or (c) explicit flush_dirty_tail_blocks().
     void write_partial_interleaved_direct(
-            uint32_t         fa_idx,
-            uint64_t         blk,
-            uint64_t         sub,
-            uint64_t         cnt,
-            const uint8_t *  kp,
-            const uint8_t *  vp,
-            aligned_buffer & bounce) const {
+            uint32_t        fa_idx,
+            uint64_t        blk,
+            uint64_t        sub,
+            uint64_t        cnt,
+            const uint8_t * kp,
+            const uint8_t * vp,
+            bool            defer_flush_if_full) const {
         const size_t k_row = cfg_.k_row_bytes;
         const size_t v_row = cfg_.v_row_bytes;
         const uint64_t B   = block_tokens_;
-        const uint64_t boff = block_offset(fa_idx, blk);
+        const size_t raw_blk_bytes = block_k_bytes_ + block_v_bytes_;
+        const size_t pad_bytes     = block_stride_bytes_ - raw_blk_bytes;
 
-        bounce.ensure_capacity(block_stride_bytes_);
-        bool cache_hit = false;
-        bool need_rmw  = false;
-        {
-            std::lock_guard<std::mutex> tlk(tail_mu_);
-            auto & tb = tail_blocks_[fa_idx];
-            if (tb.blk_idx == blk && tb.buf.cap >= block_stride_bytes_) {
-                std::memcpy(tb.buf.data() + (size_t) (sub * k_row), kp, (size_t) (cnt * k_row));
-                std::memcpy(tb.buf.data() + block_k_bytes_ + (size_t) (sub * v_row), vp, (size_t) (cnt * v_row));
-                std::memcpy(bounce.data(), tb.buf.data(), block_stride_bytes_);
-                if (blk + 1u > layer_high_water_blk_[fa_idx]) {
-                    layer_high_water_blk_[fa_idx] = blk + 1u;
-                }
-                cache_hit = true;
-            } else {
-                need_rmw = (blk < layer_high_water_blk_[fa_idx]) && (sub > 0 || cnt < B);
+        auto & tb = tail_blocks_[fa_idx];
+        std::lock_guard<std::mutex> tlk(tb.mu);
+
+        if (tb.blk_idx != blk || tb.buf.cap < block_stride_bytes_) {
+            if (tb.dirty && tb.blk_idx != UINT64_MAX && tb.blk_idx != blk) {
+                flush_tail_block_locked(fa_idx, tb);
             }
-        }
-
-        if (!cache_hit) {
+            tb.blk_idx = UINT64_MAX;
+            tb.buf.ensure_capacity(block_stride_bytes_);
+            const bool need_rmw = (blk < tb.high_water_blk) && (sub > 0 || cnt < B);
             if (need_rmw) {
-                ensure_flushed_for_direct(fa_idx);
-                pread_aligned(bounce.data(), block_stride_bytes_, boff);
-            } else {
-                std::memset(bounce.data(), 0, block_stride_bytes_);
-            }
-            std::memcpy(bounce.data() + (size_t) (sub * k_row), kp, (size_t) (cnt * k_row));
-            std::memcpy(bounce.data() + block_k_bytes_ + (size_t) (sub * v_row), vp, (size_t) (cnt * v_row));
-            {
-                std::lock_guard<std::mutex> tlk(tail_mu_);
-                auto & tb = tail_blocks_[fa_idx];
-                tb.buf.ensure_capacity(block_stride_bytes_);
-                std::memcpy(tb.buf.data(), bounce.data(), block_stride_bytes_);
-                tb.blk_idx = blk;
-                if (blk + 1u > layer_high_water_blk_[fa_idx]) {
-                    layer_high_water_blk_[fa_idx] = blk + 1u;
+                if (o_direct_active_) {
+                    ensure_flushed_for_direct(fa_idx);
                 }
+                pread_aligned(tb.buf.data(), block_stride_bytes_, block_offset(fa_idx, blk));
+            } else {
+                std::memset(tb.buf.data(), 0, block_stride_bytes_);
             }
+            tb.blk_idx = blk;
         }
 
-        pwrite_all_fd(direct_fd_.get(), bounce.data(), block_stride_bytes_, boff);
+        std::memcpy(tb.buf.data() + (size_t) (sub * k_row), kp, (size_t) (cnt * k_row));
+        std::memcpy(tb.buf.data() + block_k_bytes_ + (size_t) (sub * v_row), vp, (size_t) (cnt * v_row));
+        if (pad_bytes > 0) {
+            std::memset(tb.buf.data() + raw_blk_bytes, 0, pad_bytes);
+        }
+        tb.dirty = true;
+        if (blk + 1u > tb.high_water_blk) {
+            tb.high_water_blk = blk + 1u;
+        }
+
+        if (sub + cnt == B && !defer_flush_if_full) {
+            flush_tail_block_locked(fa_idx, tb);
+        }
     }
 
     void write_kv_interleaved(
@@ -1837,42 +1938,75 @@ struct llama_qwen4_kv_streamer::impl {
         const uint64_t end_pos = (uint64_t) pos_start + n_new;
         size_t src_tok = 0;
 
+        bool     has_coalesced_leading = false;
+        uint64_t coalesced_leading_blk = UINT64_MAX;
+
         // 1. Optional unaligned leading partial block
         if (cur_pos % B != 0 || end_pos - cur_pos < B) {
             const uint64_t blk = cur_pos / B;
             const uint64_t sub = cur_pos % B;
             const uint64_t cnt = std::min<uint64_t>(B - sub, end_pos - cur_pos);
-            if (o_direct_active_) {
-                write_partial_interleaved_direct(
-                    fa_idx, blk, sub, cnt, kp + src_tok * k_row, vp + src_tok * v_row, bounce);
-            } else {
-                const uint64_t boff = block_offset(fa_idx, blk);
-                pwrite_all_fd(fd_.get(), kp + src_tok * k_row, (size_t) (cnt * k_row), boff + sub * k_row);
-                pwrite_all_fd(fd_.get(), vp + src_tok * v_row, (size_t) (cnt * v_row), boff + block_k_bytes_ + sub * v_row);
+            const uint64_t rem_after = (end_pos - cur_pos) - cnt;
+            const bool can_coalesce_with_step2 = (sub + cnt == B) && (rem_after >= B);
+
+            write_partial_interleaved_direct(
+                fa_idx, blk, sub, cnt, kp + src_tok * k_row, vp + src_tok * v_row,
+                /*defer_flush_if_full=*/can_coalesce_with_step2);
+
+            if (can_coalesce_with_step2) {
+                has_coalesced_leading = true;
+                coalesced_leading_blk = blk;
             }
             cur_pos += cnt;
             src_tok += (size_t) cnt;
         }
 
-        // 2. Contiguous full blocks: pack into 4 KiB-aligned chunks -> single sequential write (O_DIRECT when active!)
+        // 2. Contiguous full blocks (+ optional coalesced completed leading block):
+        //    pack into WriteBooster-aligned 64/128 KiB chunks -> sequential O_DIRECT pwrite!
         const uint64_t full_blocks = (end_pos - cur_pos) / B;
         if (full_blocks > 0) {
-            const uint64_t blk_first = cur_pos / B;
+            const uint64_t blk_first       = cur_pos / B;
+            const uint64_t total_blks      = full_blocks + (has_coalesced_leading ? 1u : 0u);
+            const uint64_t write_blk_first = has_coalesced_leading ? coalesced_leading_blk : blk_first;
             if (o_direct_active_) {
                 ensure_flushed_for_direct(fa_idx);
             }
-            const uint64_t max_chunk_blks = std::max<uint64_t>(1u, (uint64_t) io_chunk_bytes_ / block_stride_bytes_);
+            const uint64_t max_chunk_blks = compute_aligned_max_chunk_blks(io_chunk_bytes_, block_stride_bytes_);
             const int wfd = o_direct_active_ ? direct_fd_.get() : fd_.get();
 
+            if (!has_coalesced_leading) {
+                auto & tb = tail_blocks_[fa_idx];
+                std::lock_guard<std::mutex> tlk(tb.mu);
+                if (tb.blk_idx != UINT64_MAX &&
+                    tb.blk_idx >= blk_first &&
+                    tb.blk_idx < blk_first + full_blocks) {
+                    tb.blk_idx = UINT64_MAX;
+                    tb.dirty   = false;
+                }
+            }
+
             uint64_t b_done = 0;
-            while (b_done < full_blocks) {
-                const uint64_t nb = std::min<uint64_t>(max_chunk_blks, full_blocks - b_done);
+            while (b_done < total_blks) {
+                const uint64_t nb = std::min<uint64_t>(max_chunk_blks, total_blks - b_done);
                 const size_t chunk_bytes = (size_t) (nb * block_stride_bytes_);
                 bounce.ensure_capacity(chunk_bytes);
                 uint8_t * dst = bounce.data();
 
-                for (uint64_t j = 0; j < nb; ++j) {
-                    const size_t tok_base = src_tok + (size_t) ((b_done + j) * B);
+                uint64_t j_start = 0;
+                if (has_coalesced_leading && b_done == 0) {
+                    auto & tb = tail_blocks_[fa_idx];
+                    std::lock_guard<std::mutex> tlk(tb.mu);
+                    if (tb.buf.data() != nullptr && tb.buf.cap >= block_stride_bytes_) {
+                        std::memcpy(dst, tb.buf.data(), block_stride_bytes_);
+                    } else {
+                        std::memset(dst, 0, block_stride_bytes_);
+                    }
+                    j_start = 1;
+                }
+
+                for (uint64_t j = j_start; j < nb; ++j) {
+                    const uint64_t full_idx = (b_done + j) - (has_coalesced_leading ? 1u : 0u);
+                    const size_t tok_base = src_tok + (size_t) (full_idx * B);
                     uint8_t * bd = dst + (size_t) (j * block_stride_bytes_);
                     std::memcpy(bd, kp + tok_base * k_row, block_k_bytes_);
                     std::memcpy(bd + block_k_bytes_, vp + tok_base * v_row, block_v_bytes_);
@@ -1881,38 +2015,43 @@ struct llama_qwen4_kv_streamer::impl {
                     }
                 }
 
-                const uint64_t blk_start = blk_first + b_done;
-                pwrite_all_fd(wfd, dst, chunk_bytes, block_offset(fa_idx, blk_start));
+                const uint64_t blk_start = write_blk_first + b_done;
+                pwrite_counted(wfd, dst, chunk_bytes, block_offset(fa_idx, blk_start));
+
+                if (has_coalesced_leading && b_done == 0) {
+                    auto & tb = tail_blocks_[fa_idx];
+                    std::lock_guard<std::mutex> tlk(tb.mu);
+                    if (tb.blk_idx == coalesced_leading_blk) {
+                        tb.dirty = false;
+                    }
+                }
                 b_done += nb;
             }
-            if (o_direct_active_) {
-                std::lock_guard<std::mutex> tlk(tail_mu_);
+
+            {
                 auto & tb = tail_blocks_[fa_idx];
+                std::lock_guard<std::mutex> tlk(tb.mu);
                 if (tb.blk_idx != UINT64_MAX &&
                     tb.blk_idx >= blk_first &&
                     tb.blk_idx < blk_first + full_blocks) {
                     tb.blk_idx = UINT64_MAX;
+                    tb.dirty   = false;
                 }
-                if (blk_first + full_blocks > layer_high_water_blk_[fa_idx]) {
-                    layer_high_water_blk_[fa_idx] = blk_first + full_blocks;
+                if (blk_first + full_blocks > tb.high_water_blk) {
+                    tb.high_water_blk = blk_first + full_blocks;
                 }
             }
             cur_pos += full_blocks * B;
             src_tok += (size_t) (full_blocks * B);
         }
 
-        // 3. Optional trailing partial block
+        // 3. Optional trailing partial block (buffered dirty in RAM — zero pwrite until full/evicted!)
         if (cur_pos < end_pos) {
             const uint64_t blk = cur_pos / B;
             const uint64_t cnt = end_pos - cur_pos;
-            if (o_direct_active_) {
-                write_partial_interleaved_direct(
-                    fa_idx, blk, 0, cnt, kp + src_tok * k_row, vp + src_tok * v_row, bounce);
-            } else {
-                const uint64_t boff = block_offset(fa_idx, blk);
-                pwrite_all_fd(fd_.get(), kp + src_tok * k_row, (size_t) (cnt * k_row), boff);
-                pwrite_all_fd(fd_.get(), vp + src_tok * v_row, (size_t) (cnt * v_row), boff + block_k_bytes_);
-            }
+            write_partial_interleaved_direct(
+                fa_idx, blk, 0, cnt, kp + src_tok * k_row, vp + src_tok * v_row,
+                /*defer_flush_if_full=*/false);
         }
     }
 
@@ -2108,11 +2247,42 @@ struct llama_qwen4_kv_streamer::impl {
         const uint64_t B = block_tokens_;
         const uint64_t n_blks_total = ((uint64_t) req.n_tokens + B - 1u) / B;
 
+        // Snapshot active tail block (may be dirty in RAM!) so dense prefetch NEVER reads stale
+        // disk bytes for an unflushed write-back tail block and saves disk I/O on the active tail.
+        uint64_t             tb_hit_blk = UINT64_MAX;
+        std::vector<uint8_t> tb_hit_buf;
+        if (interleaved_ && req.fa_idx < tail_blocks_.size()) {
+            auto & tb = tail_blocks_[req.fa_idx];
+            std::lock_guard<std::mutex> tlk(tb.mu);
+            if (tb.blk_idx != UINT64_MAX && tb.blk_idx < n_blks_total && tb.buf.cap >= cache_block_bytes_) {
+                tb_hit_blk = tb.blk_idx;
+                tb_hit_buf.assign(tb.buf.data(), tb.buf.data() + cache_block_bytes_);
+            }
+        }
+
+        auto copy_tb_hit_into_slot = [&]() {
+            if (tb_hit_blk == UINT64_MAX) {
+                return;
+            }
+            const size_t   k_row = cfg_.k_row_bytes;
+            const size_t   v_row = cfg_.v_row_bytes;
+            const uint64_t tok0  = tb_hit_blk * B;
+            const uint64_t cnt   = std::min<uint64_t>(B, (uint64_t) req.n_tokens - tok0);
+            std::memcpy(slot.k_buf.data() + (size_t) (tok0 * k_row),
+                        tb_hit_buf.data(), (size_t) (cnt * k_row));
+            std::memcpy(slot.v_buf.data() + (size_t) (tok0 * v_row),
+                        tb_hit_buf.data() + block_k_bytes_, (size_t) (cnt * v_row));
+        };
+
         {
             std::lock_guard<std::mutex> clk(cache_mu_);
             if (qsa_cache_max_blocks_ > 0 && !lru_map_.empty()) {
                 used_cache_probe = true;
                 for (uint64_t b = 0; b < n_blks_total; ++b) {
+                    if (b == tb_hit_blk) {
+                        // Authoritative active tail block will be copied directly from tb_hit_buf.
+                        continue;
+                    }
                     const uint64_t key = make_block_key(req.fa_idx, b);
                     auto it = lru_map_.find(key);
                     if (it != lru_map_.end()) {
@@ -2142,6 +2312,7 @@ struct llama_qwen4_kv_streamer::impl {
             }
             out_cache_hits = (uint64_t) dense_hits.size();
             dense_hits.clear();
+            copy_tb_hit_into_slot();
 
             if (!miss_ranges.empty() || idx_len > 0) {
                 if (o_direct_active_) {
@@ -2230,33 +2401,45 @@ struct llama_qwen4_kv_streamer::impl {
         out_bytes_read = k_len + v_len + idx_len;
 
         if (interleaved_) {
-            const uint64_t n_blks = n_blks_total;
-            const uint64_t max_blks_per_task = std::max<uint64_t>(1u, (uint64_t) io_chunk_bytes_ / block_stride_bytes_);
-            uint64_t n_tasks = (n_blks + max_blks_per_task - 1u) / max_blks_per_task;
-            // Ensure enough tasks to keep all I/O threads saturated even on smaller contexts
-            if (io_threads_ > 1) {
-                n_tasks = std::max<uint64_t>(n_tasks, std::min<uint64_t>(n_blks, io_threads_));
-            }
-            n_tasks = std::max<uint64_t>(1u, std::min<uint64_t>(n_tasks, n_blks));
+            // If the active tail block is the trailing block, skip reading it from disk completely!
+            const uint64_t n_blks_disk = (tb_hit_blk != UINT64_MAX && tb_hit_blk + 1u == n_blks_total)
+                ? (n_blks_total - 1u)
+                : n_blks_total;
+            if (n_blks_disk > 0) {
+                const uint64_t max_blks_per_task = std::max<uint64_t>(1u, (uint64_t) io_chunk_bytes_ / block_stride_bytes_);
+                uint64_t n_tasks = (n_blks_disk + max_blks_per_task - 1u) / max_blks_per_task;
+                // Ensure enough tasks to keep all I/O threads saturated even on smaller contexts
+                if (io_threads_ > 1) {
+                    n_tasks = std::max<uint64_t>(n_tasks, std::min<uint64_t>(n_blks_disk, io_threads_));
+                }
+                n_tasks = std::max<uint64_t>(1u, std::min<uint64_t>(n_tasks, n_blks_disk));
 
-            struct dense_interleaved_ctx {
-                const impl *   self;
-                uint32_t       fa_idx;
-                uint32_t       n_tokens;
-                uint64_t       n_blks;
-                uint64_t       n_tasks;
-                staging_slot * slot;
-            };
-            dense_interleaved_ctx ctx{ this, req.fa_idx, req.n_tokens, n_blks, n_tasks, &slot };
-            run_parallel((size_t) n_tasks, worker_bounce, &ctx,
-                [](void * raw, size_t idx, aligned_buffer & bounce) {
-                    auto * c = static_cast<dense_interleaved_ctx *>(raw);
-                    const uint64_t b0 = ((uint64_t) idx * c->n_blks) / c->n_tasks;
-                    const uint64_t b1 = (((uint64_t) idx + 1u) * c->n_blks) / c->n_tasks;
-                    if (b1 > b0) {
-                        c->self->read_interleaved_dense_blocks(c->fa_idx, b0, b1, c->n_tokens, *c->slot, bounce);
-                    }
-                });
+                struct dense_interleaved_ctx {
+                    const impl *   self;
+                    uint32_t       fa_idx;
+                    uint32_t       n_tokens;
+                    uint64_t       n_blks;
+                    uint64_t       n_tasks;
+                    staging_slot * slot;
+                };
+                dense_interleaved_ctx ctx{ this, req.fa_idx, req.n_tokens, n_blks_disk, n_tasks, &slot };
+                run_parallel((size_t) n_tasks, worker_bounce, &ctx,
+                    [](void * raw, size_t idx, aligned_buffer & bounce) {
+                        auto * c = static_cast<dense_interleaved_ctx *>(raw);
+                        const uint64_t b0 = ((uint64_t) idx * c->n_blks) / c->n_tasks;
+                        const uint64_t b1 = (((uint64_t) idx + 1u) * c->n_blks) / c->n_tasks;
+                        if (b1 > b0) {
+                            c->self->read_interleaved_dense_blocks(c->fa_idx, b0, b1, c->n_tokens, *c->slot, bounce);
+                        }
+                    });
+            }
+            // Overlay authoritative RAM tail block (handles both trailing skip and mid-history dirty block).
+            copy_tb_hit_into_slot();
+            if (tb_hit_blk != UINT64_MAX && tb_hit_blk + 1u == n_blks_total) {
+                const uint64_t tail_toks = (uint64_t) req.n_tokens - tb_hit_blk * B;
+                const uint64_t tail_bytes = tail_toks * ((uint64_t) cfg_.k_row_bytes + (uint64_t) cfg_.v_row_bytes);
+                out_bytes_read = (out_bytes_read > tail_bytes) ? (out_bytes_read - tail_bytes) : 0;
+            }
 
             if (idx_len > 0) {
                 read_slab_range(slot.idx_buf.data(), idx_len, layer_idx_offset(req.fa_idx), worker_bounce);
@@ -2407,12 +2590,11 @@ struct llama_qwen4_kv_streamer::impl {
     mutable std::atomic<uint64_t>                    buffered_write_gen_{ 0 };
     mutable std::atomic<uint64_t>                    flushed_gen_{ 0 };
     mutable std::atomic<uint64_t>                    fdatasync_calls_{ 0 };
+    mutable std::atomic<uint64_t>                    pwrite_syscalls_{ 0 };
     mutable std::unique_ptr<std::atomic<uint64_t>[]> layer_dirty_gen_;
     mutable std::mutex                               flush_mu_;
 
-    mutable std::mutex                    tail_mu_;
-    mutable std::vector<tail_block_cache> tail_blocks_;
-    mutable std::vector<uint64_t>         layer_high_water_blk_;
+    mutable std::deque<tail_block_cache>  tail_blocks_;
 
     std::vector<staging_slot> slots_;
     mutable std::mutex        mu_;
@@ -2438,6 +2620,9 @@ llama_qwen4_kv_streamer::llama_qwen4_kv_streamer(const config & cfg)
 llama_qwen4_kv_streamer::~llama_qwen4_kv_streamer() = default;
 
 size_t              llama_qwen4_kv_streamer::staging_ram_bytes()       const { return impl_->staging_ram_bytes(); }
+size_t              llama_qwen4_kv_streamer::staging_growth_peak_bytes(uint32_t tokens) const {
+    return impl_->staging_growth_peak_bytes(tokens);
+}
 size_t              llama_qwen4_kv_streamer::full_resident_ram_bytes() const { return impl_->full_resident_ram_bytes(); }
 size_t              llama_qwen4_kv_streamer::saved_ram_bytes()         const { return impl_->saved_ram_bytes(); }
 const std::string & llama_qwen4_kv_streamer::backing_path()            const { return impl_->cfg_.backing_path; }
@@ -2500,8 +2685,14 @@ llama_qwen4_kv_streamer::layer_view llama_qwen4_kv_streamer::gather_qsa_blocks(
         uint32_t         compress_ratio,
         uint32_t         tail_start,
         uint32_t         tail_tokens,
-        uint32_t         slot_id) {
-    return impl_->gather_qsa_blocks(fa_idx, block_ids, n_blocks, compress_ratio, tail_start, tail_tokens, slot_id);
+        uint32_t         slot_id,
+        bool             allow_lru_insert) {
+    return impl_->gather_qsa_blocks(
+        fa_idx, block_ids, n_blocks, compress_ratio, tail_start, tail_tokens, slot_id, allow_lru_insert);
+}
+
+void llama_qwen4_kv_streamer::flush_dirty_tail_blocks() {
+    impl_->flush_dirty_tail_blocks();
 }
 
 llama_qwen4_kv_streamer::stats llama_qwen4_kv_streamer::get_stats() const {

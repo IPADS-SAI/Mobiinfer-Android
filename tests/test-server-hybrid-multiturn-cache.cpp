@@ -51,6 +51,30 @@
 #include <thread>
 #include <vector>
 
+#ifdef LLAMA_TEST_PROMPT_RESTORE
+// Only the worker reads from the optional history. Speculative rollback
+// always uses the regular state API, including when a failure is pending.
+struct restore_fault {
+    llama_context * ctx;
+    bool            fail_alloc;
+};
+static std::atomic<const restore_fault *> pending_restore_fault{nullptr};
+
+static size_t read_prompt_history(llama_context * ctx, const uint8_t * src, size_t size,
+                                  llama_seq_id seq_id, llama_state_seq_flags flags) {
+    const auto * fault = pending_restore_fault.load();
+    if (fault && flags == LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY && ctx == fault->ctx) {
+        pending_restore_fault.store(nullptr);
+        if (fault->fail_alloc) {
+            throw std::bad_alloc(); // target already restored, draft reader allocation fails
+        }
+        GGML_ASSERT(size > 1);
+        --size; // let the real reader partially consume the target state
+    }
+    return llama_state_seq_set_data_ext(ctx, src, size, seq_id, flags);
+}
+#endif
+
 namespace {
 
 int g_pass = 0;
@@ -264,7 +288,12 @@ struct server_harness {
         if (!ctx.load_model(params)) {
             return false;
         }
-        worker = std::thread([this]() { ctx.start_loop(); });
+        worker = std::thread([this]() {
+#ifdef LLAMA_TEST_PROMPT_RESTORE
+            common_test_set_prompt_reader(read_prompt_history);
+#endif
+            ctx.start_loop();
+        });
         running = true;
         return true;
     }
@@ -503,7 +532,62 @@ int main() {
             CHECK(ckpt.has_dft && ckpt.size() == 2 * bytes);
             CHECK(ckpt.try_save_prompt(ctx, nullptr, 0, bytes));
             CHECK(!ckpt.has_dft && ckpt.size() == bytes);
+            CHECK(ckpt.try_load_prompt(ctx, nullptr, 0));
+
+            // A partial read on either side must invalidate the whole checkpoint.
+            REQUIRE(ckpt.try_save_prompt(ctx, ctx, 0, 2 * bytes), "failed to save paired checkpoint");
+            CHECK(ckpt.try_load_prompt(ctx, ctx, 0));
+            ckpt.data_dft.pop_back();
+            CHECK(!ckpt.try_load_prompt(ctx, ctx, 0));
+            ckpt.data_tgt.pop_back();
+            CHECK(!ckpt.try_load_prompt(ctx, nullptr, 0));
         }
+
+#ifdef LLAMA_TEST_PROMPT_RESTORE
+        // A partial target read or a draft allocation failure after restoring
+        // the target must replay this prompt and allow fresh reuse next turn.
+        for (const bool draft : { true, false }) {
+            restore_fault fault{nullptr, draft};
+            server_harness srv;
+            std::vector<std::string> args = {
+                "llama-server", "-m", qwen4_gguf,
+                "-c", "512", "--parallel", "1",
+                "-b", "128", "-ub", "128", "-fa", "on",
+                "--ctx-checkpoints", draft ? "1" : "5", "--checkpoint-min-step", "256",
+                "--no-warmup", "-ngl", "0", "-t", "1",
+            };
+            if (draft) {
+                args.insert(args.end(), {"--spec-draft-model", llama_gguf, "--spec-draft-n-max", "4",
+                                         "--spec-draft-n-min", "0", "--spec-draft-p-min", "0.0"});
+            }
+            REQUIRE(srv.start(args), "checkpoint restore server start failed");
+            (void) run_completion(srv.ctx, turn1_prompt, kThinkGen, true, 16);
+            sync_server_idle(srv.ctx);
+            fault.ctx = draft ? srv.ctx.get_draft_context() : srv.ctx.get_llama_context();
+            REQUIRE(fault.ctx, "missing checkpoint context");
+            pending_restore_fault.store(&fault);
+            const auto r2 = run_completion(srv.ctx, turn2_prompt, kThinkGen, true, 228);
+            sync_server_idle(srv.ctx);
+            CHECK(pending_restore_fault.exchange(nullptr) == nullptr);
+            const auto diag = srv.ctx.get_last_request_diagnostics();
+            CHECK(diag.slot_reset_forced && diag.slot_reset_reason == "ram_ckpt_failed");
+            CHECK(r2.n_prompt_tokens_cache == 0);
+            CHECK(r2.tokens.size() >= kPredict && llama_tokens(r2.tokens.begin(), r2.tokens.begin() + kPredict) == ref_turn2);
+            const auto r3 = run_completion(srv.ctx, turn3_prompt, kPredict, true, 270);
+            sync_server_idle(srv.ctx);
+            CHECK(r3.n_prompt_tokens_cache == (int32_t) turn2_prompt.size());
+            CHECK(r3.tokens == ref_turn3);
+            if (!draft) {
+                // Enough history slots to retain the old 16-token checkpoint
+                // unless the failed restore discarded all stale entries.
+                const auto edited = run_completion(srv.ctx, edited_prompt, kPredict, true, 16);
+                sync_server_idle(srv.ctx);
+                CHECK(edited.n_prompt_tokens_cache == 0);
+                CHECK(edited.tokens == ref_edited);
+            }
+            srv.stop();
+        }
+#endif
 
         // ── Scenario 2: n_ctx_checkpoints = 2 (edit/regenerate + <think>-strip) ─
         {

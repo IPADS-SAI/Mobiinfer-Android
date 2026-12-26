@@ -1143,6 +1143,27 @@ struct llama_moe_slot_runtime::impl {
     static constexpr int32_t k_stage2_max_hit_log_ids = 1024;
     int32_t stage2_max_ids = 0;
     int32_t stage2_n_tables = 0;
+    int32_t stage2_auto_max_rows = 0;
+    std::atomic<int32_t> active_step_n_rows{0};
+
+    int32_t stage2_effective_max_rows() const {
+        if (window_max_rows <= 0) {
+            return 0;
+        }
+        return (stage2_auto_max_rows > 0)
+            ? std::min(window_max_rows, stage2_auto_max_rows)
+            : window_max_rows;
+    }
+
+    bool stage2_rows_allowed(int32_t n_rows) const {
+        const int32_t max_r = stage2_effective_max_rows();
+        if (n_rows <= 0 || max_r <= 0 || n_rows > max_r) {
+            return false;
+        }
+        const int64_t n_ids = (int64_t) model.hparams.n_expert_used * (int64_t) n_rows;
+        return n_ids > 0 && n_ids <= (int64_t) stage2_max_ids;
+    }
+
     bool    stage2_step_active = false;
     int32_t stage2_step_n_rows = 0;
     uint64_t stage2_steps_run = 0;
@@ -1214,8 +1235,10 @@ struct llama_moe_slot_runtime::impl {
     std::unordered_map<ggml_tensor *, ggml_tensor *> pf_route_tables;
 
     struct pf_delta_group {
-        int32_t                    pool_gid      = -1; // matching chunk_pool_groups index (-1 if no pool)
-        ggml_backend_buffer_type_t buft          = nullptr;
+        int32_t                    pool_gid        = -1; // matching chunk_pool_groups index (-1 if no pool)
+        int32_t                    base_target     = 0;  // one bank with only non-evictable Decode chunks
+        int32_t                    prealloc_target = 0;  // last resolved per-bank prealloc target
+        ggml_backend_buffer_type_t buft            = nullptr;
         size_t                     expert_stride = 0;
         std::array<ggml_type, 4>   fam_types{};
         std::array<size_t, 4>      fam_bytes{};
@@ -2015,16 +2038,20 @@ struct llama_moe_slot_runtime::impl {
     void sync_stage2_slot_table_locked(layer_state & st);
     void mark_stage2_table_dirty(layer_state & st);
     void mark_all_stage2_tables_dirty();
+    bool layer_stage2_bypasses_lookahead(const layer_state & st, int32_t step_n_rows) const;
+    bool probe_stage2_backend_custom_support(ggml_backend_dev_t dev, int32_t max_ids) const;
     void release_protected_layer_locked();
     void invalidate_dsp_fastpath_layer(layer_state & st);
+    void invalidate_dsp_stage1_preserve_stage2_layer(layer_state & st);
     void invalidate_all_dsp_fastpath();
     bool try_activate_dsp_fastpath_locked(layer_state & st, int layer);
     void init_shared_pf_routes();
     void release_pf_delta_pool();
     void teardown_shared_pf_routes();
     bool publish_pf_route_to_decode(layer_state & st, size_t il, int32_t logical_slot, int32_t dec_slot);
-    std::vector<int32_t> compute_pf_delta_target_chunks() const;
-    void prepare_pf_delta_for_graph(bool is_prefill);
+    std::vector<int32_t> compute_pf_delta_target_chunks(bool base_only = false, int n_banks = 1, int32_t n_rows = 0) const;
+    int64_t effective_pf_delta_shrink_low_kb() const;
+    void prepare_pf_delta_for_graph(bool is_prefill, int32_t n_rows = 0);
     bool ensure_pf_delta_one_chunk(int32_t dgid, int bank_id, int32_t target_chunks,
                                    int64_t safety_floor_kb, bool allow_borrow,
                                    const std::atomic<bool> * cancel_flag = nullptr,
@@ -2038,9 +2065,20 @@ struct llama_moe_slot_runtime::impl {
     int  effective_pf_delta_bank(size_t il) const;
     void maybe_activate_pf_delta_single_bank();
     void record_step_error(int layer, const std::string & msg);
+    void record_step_error_cstr(int layer, const char * msg) noexcept;
     void clear_step_error();
     bool has_step_error() const;
     std::string step_error_message();
+    bool layer_supports_negative_slot_id(int layer, bool partial_scatter) const noexcept;
+    void fill_i32_ids_noexcept(ggml_tensor * tensor, int32_t value) const noexcept;
+    void write_error_slot_ids(int layer, ggml_tensor * tensor, bool partial_scatter) const noexcept;
+    void rollback_deferred_layer_locked(int layer) noexcept;
+    void rollback_deferred_layer(int layer) noexcept;
+    void rollback_unmanaged_pending_locked(
+            int layer, layer_state & state,
+            const std::vector<pending_install> & pending,
+            bool window_mode) noexcept;
+    void discard_layer_transient_state(int layer) noexcept;
     void prealloc_pf_delta_pool_async();
     void join_pf_delta_prealloc(bool cancel);
     bool resolve_pf_delta_slot_locked(
@@ -2339,8 +2377,11 @@ struct llama_moe_slot_runtime::impl {
     struct safe_slot_ids_guard {
         impl * owner = nullptr;
         ggml_tensor * dst = nullptr;
+        int layer = -1;
+        bool partial_scatter = false;
         bool committed = false;
-        safe_slot_ids_guard(impl * o, ggml_tensor * d) : owner(o), dst(d) {}
+        safe_slot_ids_guard(impl * o, ggml_tensor * d, int l = -1, bool ps = false)
+            : owner(o), dst(d), layer(l), partial_scatter(ps) {}
         ~safe_slot_ids_guard();
         void commit(const std::vector<int32_t> & ids);
     };

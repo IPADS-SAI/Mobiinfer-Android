@@ -1,0 +1,18 @@
+diff --git a/ggml/src/ggml-hexagon/ggml-hexagon.cpp b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+--- a/ggml/src/ggml-hexagon/ggml-hexagon.cpp
++++ b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+@@ -16431,8 +16431,12 @@
+             opt_arch = 73;
+         } else {
+             if (opt_arch < 73) {
+-                GGML_LOG_WARN("ggml-hex: Hexagon arch v%d is under supported range, capping at v73\n", opt_arch);
+-                opt_arch = 73;
++                GGML_LOG_ERROR("ggml-hex: Hexagon arch v%d is below the minimum supported v73, disabling the image backend\n", opt_arch);
++                // The caller publishes the registry even on an early return.
++                // It must not advertise the default HTP0 or attempt to create a session.
++                opt_ndev = 0;
++                reg->context = new ggml_hexagon_registry(reg);
++                return;
+             } else if (opt_arch > 85) {
+                 GGML_LOG_WARN("ggml-hex: Hexagon arch v%d is over supported range, capping at v85\n", opt_arch);
+                 opt_arch = 85;

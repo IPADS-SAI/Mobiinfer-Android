@@ -14,4 +14,10 @@ trap 'rm -rf "$TMP"' EXIT
     "$HERE/test-p1i-dsp-shaping.cpp" \
     -o "$TMP/test-p1i-dsp-shaping"
 
-"$TMP/test-p1i-dsp-shaping"
+export ASAN_OPTIONS="${ASAN_OPTIONS:-detect_leaks=0:halt_on_error=1}"
+export UBSAN_OPTIONS="${UBSAN_OPTIONS:-print_stacktrace=1:halt_on_error=1}"
+if command -v setarch >/dev/null 2>&1 && setarch "$(uname -m)" -R true 2>/dev/null; then
+    setarch "$(uname -m)" -R "$TMP/test-p1i-dsp-shaping"
+else
+    "$TMP/test-p1i-dsp-shaping"
+fi

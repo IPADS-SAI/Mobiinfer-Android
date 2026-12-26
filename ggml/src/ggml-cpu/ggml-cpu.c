@@ -1660,9 +1660,14 @@ static void ggml_compute_forward_mul_mat_id(
             for (int id = 0; id < n_ids; ++id) {
                 const int32_t i02 = *(const int32_t *) ((const char *) ids->data + iid1*ids->nb[1] + id*ids->nb[0]);
 
-                // Partial scatter leaves masked rows for the other prefill phase.
+                // Partial scatter leaves masked rows (< 0); MoE custom-op error
+                // containment also masks failed slots with -1 so downstream CPU
+                // MUL_MAT_ID skips unpopulated experts cleanly without aborting.
                 if (i02 < 0) {
-                    GGML_ASSERT(dst->op_params[0] == 1);
+                    GGML_ASSERT(dst->op_params[0] == 1 || i02 == -1);
+                    if (dst->op_params[0] == 0) {
+                        memset((char *) dst->data + (int64_t) id*nb1 + iid1*nb2, 0, (size_t) ne0*sizeof(float));
+                    }
                     continue;
                 }
                 assert(i02 < n_as);
@@ -3465,6 +3470,30 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
 
     int n_threads                               = cplan->n_threads;
     struct ggml_threadpool * threadpool = cplan->threadpool;
+
+    // Fast path for single-thread splits with no attached threadpool (e.g.
+    // per-layer CPU MAP_CUSTOM1 / selector / small host glue ops between NPU
+    // splits): avoid per-call heap allocations, mutex/cond init/destroy, and
+    // worker broadcast overhead by running on a stack-local state.
+    if (threadpool == NULL && n_threads == 1) {
+        struct ggml_threadpool    local_tp;
+        struct ggml_compute_state local_worker;
+        memset(&local_tp,     0, sizeof(local_tp));
+        memset(&local_worker, 0, sizeof(local_worker));
+        local_tp.cgraph         = cgraph;
+        local_tp.cplan          = cplan;
+        local_tp.n_graph        = 1;
+        local_tp.abort          = -1;
+        local_tp.n_threads      = 1;
+        local_tp.ec             = GGML_STATUS_SUCCESS;
+        local_tp.workers        = &local_worker;
+        local_worker.threadpool = &local_tp;
+        local_worker.ith        = 0;
+
+        ggml_graph_compute_thread(&local_worker);
+        clear_numa_thread_affinity();
+        return local_tp.ec;
+    }
 
     bool disposable_threadpool = false;
 

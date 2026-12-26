@@ -1,6 +1,7 @@
 #include "image_policy.h"
 #include "imagegen.h"
 #include "../../Android-App/MobiInfer-Android/app/src/main/cpp/android_env_guard.h"
+#include "../../src/moe/sd_moe_abi.h"
 
 #include <cmath>
 #include <cstddef>
@@ -48,6 +49,130 @@ static_assert(offsetof(imagegen_gen_params, vae_tile_size) == 80);
 static_assert(offsetof(imagegen_gen_params, vae_tile_overlap) == 84);
 static_assert(sizeof(imagegen_gen_params) == 88,
               "imagegen_gen_params LP64 ABI size changed; update ABI tests if intentionally extended");
+#endif
+
+// Freeze the public imagegen initialization ABI. These structures cross the
+// JNI shared-library boundary and may only grow through an explicitly versioned
+// entrypoint or an append-only tail extension.
+static_assert(std::is_standard_layout_v<imagegen_params>);
+static_assert(std::is_trivially_copyable_v<imagegen_params>);
+static_assert(offsetof(imagegen_params, diffusion_model_path) == 0);
+static_assert(offsetof(imagegen_params, llm_path) > offsetof(imagegen_params, diffusion_model_path));
+static_assert(offsetof(imagegen_params, vae_path) > offsetof(imagegen_params, llm_path));
+static_assert(offsetof(imagegen_params, tokenizer) > offsetof(imagegen_params, vae_path));
+static_assert(offsetof(imagegen_params, n_threads) > offsetof(imagegen_params, tokenizer));
+static_assert(offsetof(imagegen_params, wtype) > offsetof(imagegen_params, n_threads));
+static_assert(offsetof(imagegen_params, backend) > offsetof(imagegen_params, wtype));
+static_assert(offsetof(imagegen_params, enable_mmap) > offsetof(imagegen_params, backend));
+static_assert(offsetof(imagegen_params, conv_direct_mode) > offsetof(imagegen_params, enable_mmap));
+static_assert(offsetof(imagegen_params, release_te_after_encode) > offsetof(imagegen_params, conv_direct_mode));
+static_assert(offsetof(imagegen_params, keep_te_after_encode) > offsetof(imagegen_params, release_te_after_encode));
+static_assert(offsetof(imagegen_params, params_backend) > offsetof(imagegen_params, keep_te_after_encode));
+static_assert(offsetof(imagegen_params, hexagon_arch) > offsetof(imagegen_params, params_backend));
+static_assert(offsetof(imagegen_params, on_load_step) > offsetof(imagegen_params, hexagon_arch));
+static_assert(offsetof(imagegen_params, on_load_step_user_data) > offsetof(imagegen_params, on_load_step));
+
+static_assert(std::is_standard_layout_v<imagegen_moe_params>);
+static_assert(std::is_trivially_copyable_v<imagegen_moe_params>);
+static_assert(offsetof(imagegen_moe_params, embeddings_connectors_path) == 0);
+static_assert(offsetof(imagegen_moe_params, moe_mode) == 8);
+static_assert(offsetof(imagegen_moe_params, reserved) == 12);
+static_assert(offsetof(imagegen_moe_params, moe_provider) == 16);
+static_assert(offsetof(imagegen_moe_params, moe_session) == 24);
+
+static_assert(std::is_standard_layout_v<sd_moe_layer_v1>);
+static_assert(std::is_trivially_copyable_v<sd_moe_layer_v1>);
+static_assert(offsetof(sd_moe_layer_v1, abi_version) == 0);
+static_assert(offsetof(sd_moe_layer_v1, struct_bytes) == 4);
+static_assert(offsetof(sd_moe_layer_v1, generation) == 8);
+static_assert(offsetof(sd_moe_layer_v1, component) == 16);
+static_assert(offsetof(sd_moe_layer_v1, component_len) == 24);
+static_assert(offsetof(sd_moe_layer_v1, layer_path) == 32);
+static_assert(offsetof(sd_moe_layer_v1, layer_path_len) == 40);
+static_assert(offsetof(sd_moe_layer_v1, pack_id) == 48);
+static_assert(offsetof(sd_moe_layer_v1, pack_id_len) == 56);
+static_assert(offsetof(sd_moe_layer_v1, gate_tensor_name) == 64);
+static_assert(offsetof(sd_moe_layer_v1, gate_tensor_name_len) == 72);
+static_assert(offsetof(sd_moe_layer_v1, up_tensor_name) == 80);
+static_assert(offsetof(sd_moe_layer_v1, up_tensor_name_len) == 88);
+static_assert(offsetof(sd_moe_layer_v1, down_tensor_name) == 96);
+static_assert(offsetof(sd_moe_layer_v1, down_tensor_name_len) == 104);
+static_assert(offsetof(sd_moe_layer_v1, hidden) == 108);
+static_assert(offsetof(sd_moe_layer_v1, intermediate) == 112);
+static_assert(offsetof(sd_moe_layer_v1, num_experts) == 116);
+static_assert(offsetof(sd_moe_layer_v1, top_k) == 120);
+static_assert(offsetof(sd_moe_layer_v1, layout) == 124);
+static_assert(offsetof(sd_moe_layer_v1, activation) == 128);
+static_assert(offsetof(sd_moe_layer_v1, weight_apply) == 132);
+static_assert(offsetof(sd_moe_layer_v1, gate_dtype) == 136);
+static_assert(offsetof(sd_moe_layer_v1, up_dtype) == 140);
+static_assert(offsetof(sd_moe_layer_v1, down_dtype) == 144);
+static_assert(offsetof(sd_moe_layer_v1, flags) == 148);
+
+static_assert(std::is_standard_layout_v<sd_moe_call_v1>);
+static_assert(std::is_trivially_copyable_v<sd_moe_call_v1>);
+static_assert(offsetof(sd_moe_call_v1, abi_version) == 0);
+static_assert(offsetof(sd_moe_call_v1, struct_bytes) == 4);
+static_assert(offsetof(sd_moe_call_v1, request_id) == 8);
+static_assert(offsetof(sd_moe_call_v1, generation) == 16);
+static_assert(offsetof(sd_moe_call_v1, layer_handle) == 24);
+static_assert(offsetof(sd_moe_call_v1, rows) == 32);
+static_assert(offsetof(sd_moe_call_v1, hidden) == 36);
+static_assert(offsetof(sd_moe_call_v1, top_k) == 40);
+static_assert(offsetof(sd_moe_call_v1, reserved) == 44);
+static_assert(offsetof(sd_moe_call_v1, x) == 48);
+static_assert(offsetof(sd_moe_call_v1, logical_ids) == 56);
+static_assert(offsetof(sd_moe_call_v1, weights) == 64);
+static_assert(offsetof(sd_moe_call_v1, y) == 72);
+static_assert(offsetof(sd_moe_call_v1, x_bytes) == 80);
+static_assert(offsetof(sd_moe_call_v1, ids_bytes) == 88);
+static_assert(offsetof(sd_moe_call_v1, weights_bytes) == 96);
+static_assert(offsetof(sd_moe_call_v1, y_bytes) == 104);
+
+static_assert(std::is_standard_layout_v<sd_moe_provider_v1>);
+static_assert(std::is_trivially_copyable_v<sd_moe_provider_v1>);
+static_assert(offsetof(sd_moe_provider_v1, abi_version) == 0);
+static_assert(offsetof(sd_moe_provider_v1, struct_bytes) == 4);
+static_assert(offsetof(sd_moe_provider_v1, prepare) == 8);
+static_assert(offsetof(sd_moe_provider_v1, run) == 16);
+static_assert(offsetof(sd_moe_provider_v1, cancel) == 24);
+static_assert(offsetof(sd_moe_provider_v1, drain) == 32);
+static_assert(offsetof(sd_moe_provider_v1, release) == 40);
+
+static_assert(std::is_standard_layout_v<sd_moe_config_t>);
+static_assert(std::is_trivially_copyable_v<sd_moe_config_t>);
+static_assert(offsetof(sd_moe_config_t, mode) == 0);
+static_assert(offsetof(sd_moe_config_t, reserved) == 4);
+static_assert(offsetof(sd_moe_config_t, provider) == 8);
+static_assert(offsetof(sd_moe_config_t, session) == 16);
+
+#if defined(__LP64__)
+static_assert(offsetof(imagegen_params, diffusion_model_path) == 0);
+static_assert(offsetof(imagegen_params, llm_path) == 8);
+static_assert(offsetof(imagegen_params, vae_path) == 16);
+static_assert(offsetof(imagegen_params, tokenizer) == 24);
+static_assert(offsetof(imagegen_params, n_threads) == 32);
+static_assert(offsetof(imagegen_params, wtype) == 40);
+static_assert(offsetof(imagegen_params, backend) == 48);
+static_assert(offsetof(imagegen_params, enable_mmap) == 56);
+static_assert(offsetof(imagegen_params, conv_direct_mode) == 64);
+static_assert(offsetof(imagegen_params, release_te_after_encode) == 72);
+static_assert(offsetof(imagegen_params, keep_te_after_encode) == 73);
+static_assert(offsetof(imagegen_params, params_backend) == 80);
+static_assert(offsetof(imagegen_params, hexagon_arch) == 88);
+static_assert(offsetof(imagegen_params, on_load_step) == 96);
+static_assert(offsetof(imagegen_params, on_load_step_user_data) == 104);
+static_assert(offsetof(imagegen_moe_params, embeddings_connectors_path) == 0);
+static_assert(offsetof(imagegen_moe_params, moe_mode) == 8);
+static_assert(offsetof(imagegen_moe_params, reserved) == 12);
+static_assert(offsetof(imagegen_moe_params, moe_provider) == 16);
+static_assert(offsetof(imagegen_moe_params, moe_session) == 24);
+static_assert(sizeof(imagegen_params) == 112);
+static_assert(sizeof(imagegen_moe_params) == 32);
+static_assert(sizeof(sd_moe_layer_v1) == 152);
+static_assert(sizeof(sd_moe_call_v1) == 112);
+static_assert(sizeof(sd_moe_provider_v1) == 48);
+static_assert(sizeof(sd_moe_config_t) == 24);
 #endif
 
 // C ABI layout freeze for imagegen_runtime_config_v1: append-only so older

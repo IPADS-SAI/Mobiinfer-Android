@@ -155,6 +155,12 @@
     <string name="rename_conversation_hint">會話名稱</string>
     <string name="delete_conversation_title">刪除會話</string>
     <string name="delete_conversation_confirm">確定要刪除該會話及其記錄嗎？</string>
+    <string name="batch_delete_conversations">批次刪除</string>
+    <string name="select_all_conversations">全選</string>
+    <string name="deselect_all_conversations">取消全選</string>
+    <string name="delete_conversations_count">刪除（%1$d）</string>
+    <string name="delete_conversations_confirm">確定要刪除選取的 %1$d 個會話及其記錄嗎？</string>
+    <string name="reply_stopped">已停止回覆</string>
     <string name="default_conversation_title">新對話</string>
 
     <!-- Image slicing settings (chat-page popup) -->
@@ -380,7 +386,7 @@
     <string name="context_size_ultra_long_hint">超長上下文：已強制啟用按需分頁 + Q8_0 KV（啟動僅約 4 MiB，滿載 KV 峰值約 %1$.2f GiB）；超長輸入預填充耗時較長，請保持電量與散熱。</string>
     <string name="context_size_streaming_experimental_hint">提示：256K–1M 超長上下文為實驗性功能，目前可能不穩定，將自動啟用串流式 KV 卸載（建議使用至少 16 GB 記憶體的裝置）。</string>
     <string name="context_size_low_vmem_hint">目前晶片使用 32 位元 NPU 記憶體對映視窗（連續 F16 KV），已自動將上下文長度限制為 %1$s，以免記憶體不足。</string>
-    <string name="prefill_progress_with_rate">正在讀取提示詞… %1$d / %2$d (%3$d tok/s)</string>
+    <string name="prefill_progress_with_rate">正在讀取提示詞… %1$d / %2$d (%3$.1f tok/s)</string>
     <string name="prefill_progress_no_rate">正在讀取提示詞… %1$d / %2$d</string>
     <string name="context_limit_reached">已達到上下文上限，回覆被截斷。可在「模型管理」裡調大上下文長度。</string>
     <string name="context_limit_reached_with_usage">已達到上下文上限（%1$d / %2$d tokens），回覆被截斷。可在「模型管理」裡調大上下文長度。</string>

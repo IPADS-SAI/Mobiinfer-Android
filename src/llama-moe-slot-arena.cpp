@@ -2625,7 +2625,7 @@ size_t llama_moe_slot_runtime::impl::k8_release_one() {
     }
     const int64_t t_unmap = timing ? now_ns() / 1000 : 0;
     st.k8_missing |= (uint8_t) (1u << g);
-    invalidate_dsp_fastpath_layer(st);
+    invalidate_dsp_stage1_preserve_stage2_layer(st);
     int evicted = 0;
     for (int s = victim * per; s < (victim + 1) * per; ++s) {
         const int e = st.slot_to_expert[(size_t) s];
@@ -2638,6 +2638,7 @@ size_t llama_moe_slot_runtime::impl::k8_release_one() {
         st.slot_to_expert[(size_t) s] = kSlotFree;
         st.slot_age[(size_t) s] = 0;
     }
+    mark_stage2_table_dirty(st);
     prewarm_placed.erase(std::remove_if(prewarm_placed.begin(), prewarm_placed.end(), [&](const prewarm_place & v) {
         return v.layer == (int32_t) il && v.slot / per == victim;
     }), prewarm_placed.end());

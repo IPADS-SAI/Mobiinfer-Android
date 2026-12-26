@@ -486,6 +486,7 @@ static htp_op_desc make_desc(uint32_t opcode, std::initializer_list<uint16_t> sr
     if (vtcm_need > 0) {
         switch (opcode) {
             case HTP_OP_MUL_MAT:
+            case HTP_OP_MUL_MAT_ADD:
             case HTP_OP_MUL_MAT_NX:
             case HTP_OP_MUL_MAT_ID:
             case HTP_OP_MUL_MAT_ID_CHUNKS:
@@ -726,6 +727,89 @@ static void test_vtcm_pin_planner_and_dcache_bypass() {
         htp_vtcm_pin_plan_pair(rms_glu_tight, 2, 0, tens, 8, vtcm_base, vtcm_4m, &empty_4m, &out_b);
         CHECK(out_b.count == 0,
               "4 MiB VTCM declines pin when RMS_SIGMOID kp->vtcm_size + slack overflows");
+    }
+
+    // 5d. DFLASH2_CONV, DFLASH2_CONV_ADD, and MUL_MAT_ADD VTCM pinning + negative headroom/zero guards
+    for (int32_t df_var : { HTP_BINARY_VARIANT_DFLASH2_CONV, HTP_BINARY_VARIANT_DFLASH2_CONV_ADD }) {
+        htp_op_desc df_zero[2] = {
+            make_desc(HTP_OP_MUL_MAT, {0}, {1}, 1 * 1024 * 1024),
+            make_desc(HTP_OP_ADD, {1}, {2}, 0),
+        };
+        df_zero[1].params[15] = df_var;
+        htp_vtcm_pin_plan_pair(df_zero, 2, 0, tens, 8, vtcm_base, vtcm_size, &empty_b, &out_b);
+        CHECK(out_b.count == 0, "declines pin on DFLASH2_CONV(_ADD) with vtcm_size == 0");
+
+        htp_op_desc df_chain[3] = {
+            make_desc(HTP_OP_MUL_MAT, {0}, {1}, 1 * 1024 * 1024),
+            make_desc(HTP_OP_ADD,     {1}, {2}, 512 * 1024),
+            make_desc(HTP_OP_MUL_MAT, {2}, {3}, 1 * 1024 * 1024),
+        };
+        df_chain[1].params[15] = df_var;
+        htp_vtcm_pin_plan_pair(df_chain, 3, 0, tens, 8, vtcm_base, vtcm_size, &empty_b, &out_b);
+        CHECK(out_b.count == 1 && out_b.slots[0].ti == 1,
+              "pins MUL_MAT -> DFLASH2_CONV(_ADD) when kp->vtcm_size is valid");
+        htp_vtcm_pin_bank df_in = out_b;
+        htp_vtcm_pin_plan_pair(df_chain, 3, 1, tens, 8, vtcm_base, vtcm_size, &df_in, &out_b);
+        CHECK(out_b.count == 1 && out_b.slots[0].ti == 2 && out_b.high_offset == df_in.low_offset,
+              "chains DFLASH2_CONV(_ADD) -> MUL_MAT with disjoint VTCM pin slot");
+
+        htp_op_desc df_tight_4m[2] = {
+            make_desc(HTP_OP_ADD,     {0}, {1}, 4 * 1024 * 1024 - 96 * 1024),
+            make_desc(HTP_OP_MUL_MAT, {1}, {2}, 1 * 1024 * 1024),
+        };
+        df_tight_4m[0].params[15] = df_var;
+        htp_vtcm_pin_plan_pair(df_tight_4m, 2, 0, tens, 8, vtcm_base, vtcm_4m, &empty_4m, &out_b);
+        CHECK(out_b.count == 0,
+              "4 MiB VTCM declines pin when DFLASH2_CONV(_ADD) kp->vtcm_size + slack overflows");
+    }
+
+    {
+        htp_op_desc mma_zero[2] = {
+            make_desc(HTP_OP_RMS_NORM,    {0}, {1}, 256 * 1024),
+            make_desc(HTP_OP_MUL_MAT_ADD, {3, 1, 7}, {2}, 0),
+        };
+        htp_vtcm_pin_plan_pair(mma_zero, 2, 0, tens, 8, vtcm_base, vtcm_size, &empty_b, &out_b);
+        CHECK(out_b.count == 0, "declines pin on MUL_MAT_ADD with vtcm_size == 0");
+
+        htp_op_desc mma_chain[3] = {
+            make_desc(HTP_OP_RMS_NORM,    {0}, {1}, 256 * 1024),
+            make_desc(HTP_OP_MUL_MAT_ADD, {3, 1, 7}, {2}, 2 * 1024 * 1024),
+            make_desc(HTP_OP_ADD,         {2, 0}, {6}, 256 * 1024),
+        };
+        htp_vtcm_pin_plan_pair(mma_chain, 3, 0, tens, 8, vtcm_base, vtcm_size, &empty_b, &out_b);
+        CHECK(out_b.count == 1 && out_b.slots[0].ti == 1 && out_b.slots[0].src_slot == 1,
+              "pins RMS_NORM -> MUL_MAT_ADD act input (src[1])");
+        htp_vtcm_pin_bank mma_in = out_b;
+        htp_vtcm_pin_plan_pair(mma_chain, 3, 1, tens, 8, vtcm_base, vtcm_size, &mma_in, &out_b);
+        CHECK(out_b.count == 1 && out_b.slots[0].ti == 2 && out_b.high_offset == mma_in.low_offset,
+              "chains MUL_MAT_ADD -> ADD output with disjoint VTCM pin slot");
+
+        htp_op_desc mma_tight_4m[2] = {
+            make_desc(HTP_OP_RMS_NORM,    {0}, {1}, 256 * 1024),
+            make_desc(HTP_OP_MUL_MAT_ADD, {3, 1, 7}, {2}, 4 * 1024 * 1024 - 96 * 1024),
+        };
+        htp_vtcm_pin_plan_pair(mma_tight_4m, 2, 0, tens, 8, vtcm_base, vtcm_4m, &empty_4m, &out_b);
+        CHECK(out_b.count == 0,
+              "4 MiB VTCM declines pin when MUL_MAT_ADD kp->vtcm_size + slack overflows");
+
+        // Negative P1 guard: HMX batched MUL_MAT_ADD must decline pinning (bias DMA OOB hazard)
+        htp_op_desc mma_batched_cons[2] = {
+            make_desc(HTP_OP_RMS_NORM,    {0}, {1}, 256 * 1024),
+            make_desc(HTP_OP_MUL_MAT_ADD, {3, 7, 1}, {2}, 1 * 1024 * 1024),
+        };
+        ((htp_mm_kernel_params *) mma_batched_cons[1].kernel_params)->kernel_type = HTP_MM_KERNEL_HMX_BATCHED;
+        htp_vtcm_pin_plan_pair(mma_batched_cons, 2, 0, tens, 8, vtcm_base, vtcm_size, &empty_b, &out_b);
+        CHECK(out_b.count == 0,
+              "declines pin into HMX_BATCHED MUL_MAT_ADD (bias DMA OOB guard)");
+
+        htp_op_desc mma_batched_prod[2] = {
+            make_desc(HTP_OP_MUL_MAT_ADD, {3, 7, 0}, {1}, 1 * 1024 * 1024),
+            make_desc(HTP_OP_ADD,         {1, 0}, {2}, 256 * 1024),
+        };
+        ((htp_mm_kernel_params *) mma_batched_prod[0].kernel_params)->kernel_type = HTP_MM_KERNEL_HMX_BATCHED;
+        htp_vtcm_pin_plan_pair(mma_batched_prod, 2, 0, tens, 8, vtcm_base, vtcm_size, &empty_b, &out_b);
+        CHECK(out_b.count == 0,
+              "declines pin out of HMX_BATCHED MUL_MAT_ADD");
     }
 
     // Positive 4 MiB VTCM sanity: small non-matmul kparams->vtcm_size DOES pin 48 KiB

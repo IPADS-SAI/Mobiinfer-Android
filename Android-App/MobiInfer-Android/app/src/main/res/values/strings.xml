@@ -156,6 +156,12 @@
     <string name="rename_conversation_hint">Chat name</string>
     <string name="delete_conversation_title">Delete chat</string>
     <string name="delete_conversation_confirm">Delete this chat and its messages?</string>
+    <string name="batch_delete_conversations">Batch delete</string>
+    <string name="select_all_conversations">Select all</string>
+    <string name="deselect_all_conversations">Deselect all</string>
+    <string name="delete_conversations_count">Delete (%1$d)</string>
+    <string name="delete_conversations_confirm">Delete %1$d selected chats and their messages?</string>
+    <string name="reply_stopped">Reply stopped</string>
     <string name="default_conversation_title">New chat</string>
 
     <!-- Image slicing settings -->
@@ -381,7 +387,7 @@
     <string name="context_size_ultra_long_hint">Ultra-long context: on-demand paged + Q8_0 KV enforced (~4 MiB startup, up to ~%1$.2f GiB KV at full capacity); very long prompts take longer to prefill.</string>
     <string name="context_size_streaming_experimental_hint">Note: 256K–1M ultra-long context is experimental and may be unstable; streaming KV offload will be enabled automatically (16 GB+ RAM recommended).</string>
     <string name="context_size_low_vmem_hint">This chipset uses a 32-bit NPU mapping window (contiguous F16 KV); context is safely capped at %1$s to prevent OOM.</string>
-    <string name="prefill_progress_with_rate">Reading prompt… %1$d / %2$d (%3$d tok/s)</string>
+    <string name="prefill_progress_with_rate">Reading prompt… %1$d / %2$d (%3$.1f tok/s)</string>
     <string name="prefill_progress_no_rate">Reading prompt… %1$d / %2$d</string>
     <string name="context_limit_reached">Context limit reached; the reply was truncated. Increase the context length in Model Manager.</string>
     <string name="context_limit_reached_with_usage">Context limit reached (%1$d / %2$d tokens); the reply was truncated. Increase the context length in Model Manager.</string>

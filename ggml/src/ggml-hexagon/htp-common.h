@@ -95,6 +95,44 @@ bool ggml_hexagon_tensor_is_pending_compact(const struct ggml_tensor * t);
 void ggml_hexagon_tensor_mark_pending_compact(struct ggml_tensor * t);
 void ggml_hexagon_tensor_forget_pending_compact(struct ggml_tensor * t);
 
+// Resolve the tiled backing tensor for a tensor or view chain.
+// If `t` itself is tiled (including pre-tiled alloc-only expert views whose
+// `data` pointer was already adjusted in buffer_init_tensor), returns `t` with
+// `*view_offs_out = 0`. Otherwise walks `view_src` accumulating logical
+// `view_offs` until hitting a tiled ancestor.
+static inline const struct ggml_tensor * ggml_hexagon_tensor_find_tiled_base(
+        const struct ggml_tensor * t, size_t * view_offs_out) {
+    size_t offs = 0;
+    const struct ggml_tensor * cur = t;
+    while (cur) {
+        if (ggml_hexagon_tensor_extra_is_owned(cur) && ggml_hexagon_tensor_is_tiled(cur)) {
+            if (view_offs_out) {
+                *view_offs_out = offs;
+            }
+            return cur;
+        }
+        if (!cur->view_src) {
+            break;
+        }
+        offs += cur->view_offs;
+        cur = cur->view_src;
+    }
+    if (view_offs_out) {
+        *view_offs_out = 0;
+    }
+    return nullptr;
+}
+
+// True when `t` is an untiled view over a tiled ancestor tensor (whose storage
+// is physically tiled, so `t->data = base->data + view_offs` is NOT a valid
+// flat row/byte layout).
+static inline bool ggml_hexagon_tensor_has_tiled_base(const struct ggml_tensor * t) {
+    if (!t || (ggml_hexagon_tensor_extra_is_owned(t) && ggml_hexagon_tensor_is_tiled(t))) {
+        return false;
+    }
+    return ggml_hexagon_tensor_find_tiled_base(t, nullptr) != nullptr;
+}
+
 static inline bool ggml_hexagon_tensor_is_q3k_compact(const struct ggml_tensor * t) {
     if (!t || t->type != GGML_TYPE_Q3_K) {
         return false;
