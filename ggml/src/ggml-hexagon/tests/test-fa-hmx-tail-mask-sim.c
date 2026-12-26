@@ -1,8 +1,9 @@
 // Hexagon simulator regression test for unmasked HMX FlashAttention tail-column masking
 // (kv_rows % 128 in [65, 127], e.g. fa_softmax_general's c + 64 < kv_rows -> c + 128 <= kv_rows).
 //
-// Proves two properties across all kv_rows in [65, 127] plus boundary sizes:
-//   1. Exactness: unmasked output on clean (-inf padded) S_tiles matches FP64 scalar reference.
+// Sweep kv_rows in [65, 127] plus boundary sizes.
+//   1. Sanity-check m and l on selected clean rows against a scalar FP32 reference
+//      with tolerance for the approximate exponential. All P, D, m and l must be finite.
 //   2. Zero tail leakage (0-ULP invariance): poisoning out-of-bounds columns [kv_rows, Bc) with
 //      either stale positive scores (+12.0h) or zero-padding (+0.0h) while valid scores are
 //      negative produces 0-ULP bit-identical P, m_vec, l_vec, and D, with all OOB P lanes == 0.
@@ -226,11 +227,12 @@ static __attribute__((noinline)) void check_one_kv(
     fill_s_tiles(n_rows_g, kv_rows, Bc, poison_bits);
     run_fa_once(a, n_rows_g, kv_rows, Bc, has_softcap, has_alibi, ddr_p_tst, ddr_d_tst, m_tst, l_tst);
 
+    // Identical NaN/Inf bit patterns in both runs must not pass the equality check.
     int p_d = 0, oob_nz = 0, m_d = 0, l_d = 0, d_d = 0;
     for (uint32_t r = 0; r < n_rows_g; ++r) {
         for (uint32_t c = 0; c < p_cols; ++c) {
             const size_t idx = tile_idx(r, c, Bc);
-            if (ddr_p_ref[idx] != ddr_p_tst[idx]) {
+            if (ddr_p_ref[idx] != ddr_p_tst[idx] || (ddr_p_ref[idx] & 0x7c00u) == 0x7c00u) {
                 p_d++;
             }
             if (c >= kv_rows && ddr_p_tst[idx] != 0x0000u) {
@@ -242,10 +244,10 @@ static __attribute__((noinline)) void check_one_kv(
         memcpy(&mb, &m_tst[r], 4);
         memcpy(&la, &l_ref[r], 4);
         memcpy(&lb, &l_tst[r], 4);
-        if (ma != mb) {
+        if (ma != mb || !isfinite(m_ref[r])) {
             m_d++;
         }
-        if (la != lb) {
+        if (la != lb || !isfinite(l_ref[r])) {
             l_d++;
         }
         float me = fabsf(m_ref[r] - m_tst[r]);
@@ -258,7 +260,7 @@ static __attribute__((noinline)) void check_one_kv(
         }
     }
     for (size_t i = 0; i < d_elems; ++i) {
-        if (ddr_d_ref[i] != ddr_d_tst[i]) {
+        if (ddr_d_ref[i] != ddr_d_tst[i] || (ddr_d_ref[i] & 0x7c00u) == 0x7c00u) {
             d_d++;
         }
     }
