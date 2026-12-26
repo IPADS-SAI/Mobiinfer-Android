@@ -954,42 +954,43 @@ class WebSearchTool(
         }
 
         val outcomeAttempt = runCatchingNonCancellation {
-            withContext(ioDispatcher) {
-                val baseCfg = config.httpConfigOverride ?: httpClient.defaultConfig
-                val effectiveBudget = if (remainingBudgetMs != null) {
-                    minOf(baseCfg.totalBudgetMs, remainingBudgetMs).coerceAtLeast(1L)
-                } else {
-                    baseCfg.totalBudgetMs
-                }
-                val hasCustomRedirectUnsafeHeader = prepared.headers.keys.any { key ->
-                    key.lowercase(Locale.ROOT) !in REDIRECT_SAFE_OR_STRIPPED_HEADERS
-                }
-                val effectiveRedirects = if (hasCustomRedirectUnsafeHeader) {
-                    0
-                } else {
-                    minOf(baseCfg.maxRedirects, config.maxRedirects)
-                }
-                val httpResult = httpClient.request(
-                    url = prepared.url,
-                    method = prepared.method,
-                    headers = prepared.headers,
-                    requestBody = prepared.body,
-                    config = baseCfg.copy(
-                        totalBudgetMs = effectiveBudget,
-                        maxRedirects = effectiveRedirects,
-                        allowedContentTypes = JSON_CONTENT_TYPES,
-                        allowJsonSuffixMediaTypes = true,
-                    ),
+            val baseCfg = config.httpConfigOverride ?: httpClient.defaultConfig
+            val effectiveBudget = if (remainingBudgetMs != null) {
+                minOf(baseCfg.totalBudgetMs, remainingBudgetMs).coerceAtLeast(1L)
+            } else {
+                baseCfg.totalBudgetMs
+            }
+            val hasCustomRedirectUnsafeHeader = prepared.headers.keys.any { key ->
+                key.lowercase(Locale.ROOT) !in REDIRECT_SAFE_OR_STRIPPED_HEADERS
+            }
+            val effectiveRedirects = if (hasCustomRedirectUnsafeHeader) {
+                0
+            } else {
+                minOf(baseCfg.maxRedirects, config.maxRedirects)
+            }
+            val httpResult = httpClient.requestCancellable(
+                url = prepared.url,
+                method = prepared.method,
+                headers = prepared.headers,
+                requestBody = prepared.body,
+                config = baseCfg.copy(
+                    totalBudgetMs = effectiveBudget,
+                    maxRedirects = effectiveRedirects,
+                    allowedContentTypes = JSON_CONTENT_TYPES,
+                    allowJsonSuffixMediaTypes = true,
+                ),
+                ioDispatcher = ioDispatcher,
+            )
+            when (httpResult) {
+                is SafeHttpClient.Result.Failure -> SearchOutcome.Failure(
+                    safeMessage = mapHttpErrorToSafeMessage(httpResult),
+                    errorCode = SearchErrorCode.HTTP_FAILURE,
+                    httpErrorCode = httpResult.code,
+                    httpStatus = httpResult.httpStatus,
                 )
-                when (httpResult) {
-                    is SafeHttpClient.Result.Failure -> SearchOutcome.Failure(
-                        safeMessage = mapHttpErrorToSafeMessage(httpResult),
-                        errorCode = SearchErrorCode.HTTP_FAILURE,
-                        httpErrorCode = httpResult.code,
-                        httpStatus = httpResult.httpStatus,
-                    )
 
-                    is SafeHttpClient.Result.Success -> processSearchResponse(
+                is SafeHttpClient.Result.Success -> withContext(ioDispatcher) {
+                    processSearchResponse(
                         sanitizedQuery = sanitizedQuery,
                         responseBody = httpResult.response.body,
                         maxResults = effectiveMaxResults,

@@ -13,12 +13,24 @@ import java.nio.charset.Charset
 import java.nio.charset.IllegalCharsetNameException
 import java.nio.charset.UnsupportedCharsetException
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import java.util.zip.GZIPInputStream
 import java.util.zip.InflaterInputStream
 import javax.net.ssl.HostnameVerifier
 import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SSLException
 import javax.net.ssl.SSLSocketFactory
+import kotlin.coroutines.EmptyCoroutineContext
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 
 /**
  * Zero-dependency outbound HTTP/HTTPS client hardened against SSRF, TOCTOU DNS
@@ -275,6 +287,58 @@ class SafeHttpClient(
     private class WireLimitExceededException(message: String) : IOException(message)
     private class DecompressedLimitExceededException(message: String) : IOException(message)
     private class BudgetExceededException(message: String) : IOException(message)
+    private class CancelledRequestException : IOException("HTTP request cancelled")
+
+    /**
+     * Tracks the active [HttpURLConnection] for a cancellable request so
+     * coroutine cancellation disconnects the socket immediately instead of
+     * leaving blocking socket I/O stranded until timeout.
+     */
+    internal class ActiveCallSlot {
+        private val cancelled = AtomicBoolean(false)
+        private val activeConnection = AtomicReference<HttpURLConnection?>(null)
+
+        fun isCancelled(): Boolean = cancelled.get()
+
+        fun attach(connection: HttpURLConnection): Boolean {
+            activeConnection.set(connection)
+            if (cancelled.get()) {
+                disconnectQuietly(connection)
+                return false
+            }
+            return true
+        }
+
+        fun cancel() {
+            cancelled.set(true)
+            disconnectQuietly(activeConnection.getAndSet(null))
+        }
+
+        fun cancelAsync() {
+            cancelled.set(true)
+            val conn = activeConnection.getAndSet(null) ?: return
+            try {
+                Dispatchers.IO.dispatch(EmptyCoroutineContext) {
+                    disconnectQuietly(conn)
+                }
+            } catch (_: Throwable) {
+                disconnectQuietly(conn)
+            }
+        }
+
+        fun clear() {
+            activeConnection.set(null)
+        }
+
+        private fun disconnectQuietly(connection: HttpURLConnection?) {
+            if (connection == null) return
+            try {
+                connection.disconnect()
+            } catch (_: Throwable) {
+                // Best-effort abort.
+            }
+        }
+    }
 
     /**
      * Performs a hardened HTTP/HTTPS GET request.
@@ -292,6 +356,90 @@ class SafeHttpClient(
     )
 
     /**
+     * Performs a hardened, coroutine-cancellable HTTP/HTTPS GET request that
+     * disconnects the underlying [HttpURLConnection] immediately upon
+     * cancellation.
+     */
+    suspend fun getCancellable(
+        url: String,
+        headers: Map<String, String> = emptyMap(),
+        config: Config = defaultConfig,
+        ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    ): Result = requestCancellable(
+        url = url,
+        method = "GET",
+        headers = headers,
+        requestBody = null,
+        config = config,
+        ioDispatcher = ioDispatcher,
+    )
+
+    /**
+     * Performs a hardened, coroutine-cancellable HTTP/HTTPS request on
+     * [ioDispatcher], aborting any active [HttpURLConnection] immediately when
+     * the calling coroutine is cancelled.
+     */
+    suspend fun requestCancellable(
+        url: String,
+        method: String = "GET",
+        headers: Map<String, String> = emptyMap(),
+        requestBody: ByteArray? = null,
+        config: Config = defaultConfig,
+        ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    ): Result = withContext(ioDispatcher) {
+        currentCoroutineContext().ensureActive()
+        val slot = ActiveCallSlot()
+        suspendCancellableCoroutine { cont ->
+            val completed = AtomicBoolean(false)
+            cont.invokeOnCancellation {
+                slot.cancelAsync()
+            }
+            val blockingTask = Runnable {
+                if (!cont.isActive) {
+                    slot.cancel()
+                    return@Runnable
+                }
+                try {
+                    val result = requestInternal(
+                        url = url,
+                        method = method,
+                        headers = headers,
+                        requestBody = requestBody,
+                        config = config,
+                        callSlot = slot,
+                    )
+                    if (completed.compareAndSet(false, true) && cont.isActive) {
+                        cont.resume(result)
+                    }
+                } catch (t: Throwable) {
+                    if (completed.compareAndSet(false, true) && cont.isActive) {
+                        cont.resumeWithException(t)
+                    } else if (t is Error) {
+                        throw t
+                    }
+                } finally {
+                    slot.clear()
+                }
+            }
+            try {
+                if (ioDispatcher.isDispatchNeeded(EmptyCoroutineContext)) {
+                    ioDispatcher.dispatch(EmptyCoroutineContext, blockingTask)
+                } else {
+                    blockingTask.run()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                if (completed.compareAndSet(false, true) && cont.isActive) {
+                    cont.resumeWithException(t)
+                } else if (t is Error) {
+                    throw t
+                }
+            }
+        }
+    }
+
+    /**
      * Performs a hardened HTTP/HTTPS request with SSRF validation, IP-pinned
      * TLS, manual redirect hopping, strict content-type filtering, and dual
      * wire/decompressed byte caps.
@@ -302,6 +450,22 @@ class SafeHttpClient(
         headers: Map<String, String> = emptyMap(),
         requestBody: ByteArray? = null,
         config: Config = defaultConfig,
+    ): Result = requestInternal(
+        url = url,
+        method = method,
+        headers = headers,
+        requestBody = requestBody,
+        config = config,
+        callSlot = null,
+    )
+
+    private fun requestInternal(
+        url: String,
+        method: String,
+        headers: Map<String, String>,
+        requestBody: ByteArray?,
+        config: Config,
+        callSlot: ActiveCallSlot?,
     ): Result {
         val normalizedMethod = method.trim().uppercase(Locale.ROOT)
         require(normalizedMethod in ALLOWED_METHODS) {
@@ -344,6 +508,9 @@ class SafeHttpClient(
         var redirectsFollowed = 0
 
         while (true) {
+            if (callSlot?.isCancelled() == true) {
+                throw CancellationException("HTTP request cancelled")
+            }
             val remainingMs = remainingBudgetMs(deadlineNanos)
             if (remainingMs <= 0L) {
                 return Result.Failure(
@@ -363,6 +530,9 @@ class SafeHttpClient(
             try {
                 val pinnedUrl = buildPinnedIpUrl(currentTarget)
                 connection = connectionOpener.open(pinnedUrl, currentTarget)
+                if (callSlot != null && !callSlot.attach(connection)) {
+                    throw CancellationException("HTTP request cancelled")
+                }
                 configureConnection(
                     connection = connection,
                     target = currentTarget,
@@ -523,13 +693,21 @@ class SafeHttpClient(
                     responseHeaders = responseHeaders,
                     config = config,
                     deadlineNanos = deadlineNanos,
+                    callSlot = callSlot,
                 )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: CancelledRequestException) {
+                throw CancellationException(e.message ?: "HTTP request cancelled")
             } catch (e: BudgetExceededException) {
                 return Result.Failure(
                     code = ErrorCode.TIMEOUT,
                     message = e.message ?: "Request wall-clock budget exceeded",
                 )
             } catch (e: SocketTimeoutException) {
+                if (callSlot?.isCancelled() == true) {
+                    throw CancellationException("HTTP request cancelled")
+                }
                 return Result.Failure(
                     code = ErrorCode.TIMEOUT,
                     message = "Network timeout: ${e.message ?: "timed out"}",
@@ -545,16 +723,23 @@ class SafeHttpClient(
                     message = e.message ?: "Decompressed byte limit exceeded",
                 )
             } catch (e: SSLException) {
+                if (callSlot?.isCancelled() == true) {
+                    throw CancellationException("HTTP request cancelled")
+                }
                 return Result.Failure(
                     code = ErrorCode.NETWORK_ERROR,
                     message = "TLS error: ${e.message ?: "TLS handshake failed"}",
                 )
             } catch (e: IOException) {
+                if (callSlot?.isCancelled() == true) {
+                    throw CancellationException("HTTP request cancelled")
+                }
                 return Result.Failure(
                     code = ErrorCode.NETWORK_ERROR,
                     message = "I/O error: ${e.message ?: e.javaClass.simpleName}",
                 )
             } finally {
+                callSlot?.clear()
                 connection?.disconnect()
             }
         }
@@ -626,6 +811,7 @@ class SafeHttpClient(
         responseHeaders: Map<String, List<String>>,
         config: Config,
         deadlineNanos: Long,
+        callSlot: ActiveCallSlot?,
     ): Result {
         val rawStream = connection.inputStream
         val wireStream = BoundedCountingInputStream(
@@ -634,6 +820,7 @@ class SafeHttpClient(
             deadlineNanos = deadlineNanos,
             totalBudgetMs = config.totalBudgetMs,
             clockNanos = clockNanos,
+            isCancelled = { callSlot?.isCancelled() == true },
             onAbort = { connection.disconnect() },
         )
         val decodedStream: InputStream = try {
@@ -642,6 +829,10 @@ class SafeHttpClient(
                 ContentEncoding.GZIP -> GZIPInputStream(wireStream, READ_BUFFER_BYTES)
                 ContentEncoding.DEFLATE -> InflaterInputStream(wireStream)
             }
+        } catch (e: CancelledRequestException) {
+            connection.disconnect()
+            wireStream.closeQuietly()
+            throw e
         } catch (e: BudgetExceededException) {
             connection.disconnect()
             wireStream.closeQuietly()
@@ -689,6 +880,10 @@ class SafeHttpClient(
         try {
             decodedStream.use { stream ->
                 while (true) {
+                    if (callSlot?.isCancelled() == true) {
+                        connection.disconnect()
+                        throw CancelledRequestException()
+                    }
                     if (remainingBudgetMs(deadlineNanos) <= 0L) {
                         connection.disconnect()
                         throw BudgetExceededException(
@@ -714,6 +909,9 @@ class SafeHttpClient(
                     decompressedBytes += n.toLong()
                 }
             }
+        } catch (e: CancelledRequestException) {
+            connection.disconnect()
+            throw e
         } catch (e: WireLimitExceededException) {
             connection.disconnect()
             return Result.Failure(
@@ -953,6 +1151,7 @@ class SafeHttpClient(
         private val deadlineNanos: Long,
         private val totalBudgetMs: Long,
         private val clockNanos: () -> Long,
+        private val isCancelled: () -> Boolean,
         private val onAbort: () -> Unit,
     ) : InputStream() {
         var bytesRead: Long = 0L
@@ -963,6 +1162,10 @@ class SafeHttpClient(
             private set
 
         private fun checkBudget() {
+            if (isCancelled()) {
+                onAbort()
+                throw CancelledRequestException()
+            }
             if (deadlineNanos - clockNanos() <= 0L) {
                 budgetExceeded = true
                 onAbort()

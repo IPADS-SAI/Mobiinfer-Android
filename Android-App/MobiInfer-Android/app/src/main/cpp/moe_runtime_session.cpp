@@ -496,6 +496,13 @@ std::string MoeRuntime::next(bool & done, const PrefillProgressCallback & on_pro
     return {};
 }
 
+void MoeRuntime::requestCancel() {
+    impl->cancel_requested.store(true, std::memory_order_release);
+    if (impl->server) {
+        impl->server->wakeup();
+    }
+}
+
 void MoeRuntime::cancel() {
     impl->cancel_requested.store(true, std::memory_order_release);
     if (impl->server) {

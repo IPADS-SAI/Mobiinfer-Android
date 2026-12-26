@@ -2999,20 +2999,28 @@ class MainActivity : AppCompatActivity() {
             CriticalLog.log("image", "onDestroy during image generation or Image API: keeping the engine alive")
         } else {
             imageStackCoordinator.releaseImageEngine()
-            if (imageToolCoordinatorDelegate.isInitialized()) {
-                imageToolCoordinator.destroyIfIdle()
-            }
+        }
+        if (imageToolCoordinatorDelegate.isInitialized()) {
+            imageToolCoordinator.onHostDestroy()
         }
         val remaining = (activeInstanceCount - 1).coerceAtLeast(0)
         activeInstanceCount = remaining
+        val hasActiveExternalLocalApi =
+            (::engine.isInitialized && engine.isExternalLocalApiActive) ||
+                LocalApiForegroundService.isForegroundActive
         if (MainActivityLifecycleGuard.shouldDestroySharedEngineOnMainDestroy(
                 activeInstancesAfterDecrement = remaining,
                 isFinishing = isFinishing,
                 isChangingConfigurations = isChangingConfigurations,
                 isLocaleRestart = localeSync.isLocaleRestart,
+                hasActiveExternalLocalApi = hasActiveExternalLocalApi,
             ) && ::engine.isInitialized
         ) {
             engine.destroy()
+        } else if (hasActiveExternalLocalApi && remaining <= 0 && isFinishing &&
+            !isChangingConfigurations && !localeSync.isLocaleRestart
+        ) {
+            CriticalLog.log("local-api", "onDestroy during active Local API: keeping LlamaEngine alive")
         }
         super.onDestroy()
     }

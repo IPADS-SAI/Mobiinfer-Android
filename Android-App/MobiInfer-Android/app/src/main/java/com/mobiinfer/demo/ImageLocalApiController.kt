@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.SystemClock
 import android.util.Log
 import com.mobiinfer.demo.imagegen.MemoryBudget
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -288,6 +289,8 @@ object ImageLocalApiController {
             val hadPrevious = server != null || _runningInfo.value.running
             try {
                 server?.close()
+            } catch (e: CancellationException) {
+                throw e
             } catch (_: Exception) {
             }
             server = null
@@ -316,6 +319,8 @@ object ImageLocalApiController {
                 Log.w(TAG, "Failed to bind Image Local API on $bindHost:$port: ${e.message}")
                 try {
                     newServer.close()
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (_: Exception) {
                 }
                 if (hadPrevious) {
@@ -542,6 +547,8 @@ object ImageLocalApiController {
                 }
                 syncLoadedModelState()
                 CriticalLog.log("image-api", "Released warm ImageEngine")
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Log.w(TAG, "Failed to release ImageEngine on stop: ${e.message}")
             }

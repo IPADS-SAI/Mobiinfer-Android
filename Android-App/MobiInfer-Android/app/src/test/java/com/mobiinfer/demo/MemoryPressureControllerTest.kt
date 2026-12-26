@@ -745,8 +745,8 @@ class MemoryPressureControllerTest {
             .filter { Modifier.isNative(it.modifiers) }
             .map { it.name }
         assertEquals(
-            "LlamaEngine must keep exact 57-method native JNI contract (40 legacy + 9 local API + 3 KV snapshot + 1 sampling temperature + 1 residual projection + 1 low-VMEM probe + 1 request diagnostics + 1 direct RGB image prefill)",
-            57,
+            "LlamaEngine must keep exact 58-method native JNI contract (40 legacy + 9 local API + 3 KV snapshot + 1 sampling temperature + 1 residual projection + 1 low-VMEM probe + 1 request diagnostics + 1 direct RGB image prefill + 1 cancellation rollback status)",
+            58,
             nativeMethods.size
         )
         assertTrue(nativeMethods.contains("prefillImageRgb"))

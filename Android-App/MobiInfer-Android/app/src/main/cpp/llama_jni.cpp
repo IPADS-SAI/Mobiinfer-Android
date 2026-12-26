@@ -238,6 +238,8 @@ static llama_context                    * g_context;
 static bool                               g_moe = false;
 static std::mutex                         g_moe_runtime_mtx;
 static std::unique_ptr<MoeRuntime>        g_moe_runtime;
+static std::atomic<bool>                  g_cancel_generation{false};
+static std::atomic<bool>                  g_native_reload_required{false};
 static std::string                        g_experts_path;
 static int                                g_batch_size = BATCH_SIZE;
 static llama_batch                        g_batch;
@@ -258,6 +260,14 @@ static std::vector<common_chat_msg>       g_tool_history;
 static std::string                        g_system_prompt_text;
 static common_sampler                   * g_sampler;
 static mtmd_context                     * g_ctx_vision;
+// Dense JNI prompt evaluation is a transaction.  Formatting publishes the
+// user message before KV evaluation, so cancellation restores both sides.
+static bool                               g_dense_turn_active = false;
+static bool                               g_dense_turn_kv_written = false;
+static bool                               g_dense_turn_context_shifted = false;
+static size_t                             g_dense_turn_chat_msgs_before = 0;
+static llama_pos                          g_dense_turn_prefix_position = 0;
+static bool                               g_dense_turn_image_prefilled_before = false;
 // MiniCPM-V family version of the loaded mmproj. 0 = not minicpmv / no mmproj.
 // 5  = V-4.0
 // 6  = o-4.0
@@ -1706,6 +1716,10 @@ static void reset_long_term_states(const bool clear_kv_cache = true) {
     g_context_truncated = false;
     g_image_prefilled = false;
     g_vision_mode = false;
+    g_dense_turn_active = false;
+    g_dense_turn_kv_written = false;
+    g_dense_turn_context_shifted = false;
+    g_native_reload_required.store(false, std::memory_order_release);
 
     if (clear_kv_cache && g_context)
         llama_memory_clear(llama_get_memory(g_context), false);
@@ -1846,6 +1860,88 @@ static void reset_short_term_states() {
     assistant_ss.str("");
 }
 
+static void begin_dense_turn_transaction() {
+    g_dense_turn_active = true;
+    g_dense_turn_kv_written = false;
+    g_dense_turn_context_shifted = false;
+    g_dense_turn_chat_msgs_before = chat_msgs.size();
+    g_dense_turn_prefix_position = current_position;
+    g_dense_turn_image_prefilled_before = g_image_prefilled;
+    g_native_reload_required.store(false, std::memory_order_release);
+}
+
+static bool rollback_dense_turn_transaction() {
+    if (!g_dense_turn_active) {
+        return true;
+    }
+    if (g_dense_turn_context_shifted) {
+        LOGe("%s: cancellation followed context compaction; model reload required", __func__);
+        g_native_reload_required.store(true, std::memory_order_release);
+        return false;
+    }
+    if (g_dense_turn_kv_written) {
+        llama_memory_t memory = g_context ? llama_get_memory(g_context) : nullptr;
+        if (!memory || !llama_memory_seq_rm(memory, 0, g_dense_turn_prefix_position, -1)) {
+            LOGe("%s: KV rollback rejected at prefix %d; model reload required",
+                 __func__, (int) g_dense_turn_prefix_position);
+            g_native_reload_required.store(true, std::memory_order_release);
+            return false;
+        }
+        current_position = g_dense_turn_prefix_position;
+    }
+    if (chat_msgs.size() > g_dense_turn_chat_msgs_before) {
+        chat_msgs.resize(g_dense_turn_chat_msgs_before);
+    }
+    cached_token_chars.clear();
+    assistant_ss.str("");
+    assistant_ss.clear();
+    g_image_prefilled = g_dense_turn_image_prefilled_before;
+    generation_start_position = current_position;
+    stop_generation_position = current_position;
+    g_dense_turn_active = false;
+    g_dense_turn_kv_written = false;
+    g_dense_turn_context_shifted = false;
+    return true;
+}
+
+static std::string dense_visible_answer(const std::string & raw) {
+    const size_t open = raw.find("<think>");
+    if (open == std::string::npos) {
+        return raw;
+    }
+    const size_t close = raw.find("</think>", open + 7);
+    if (close == std::string::npos) {
+        return {};
+    }
+    std::string answer = raw.substr(0, open) + raw.substr(close + 8);
+    while (!answer.empty() && (answer.front() == '\n' || answer.front() == '\r')) {
+        answer.erase(answer.begin());
+    }
+    return answer;
+}
+
+static void commit_dense_partial_assistant_turn() {
+    if (!g_dense_turn_active) {
+        return;
+    }
+    if (g_dense_turn_context_shifted) {
+        LOGe("%s: partial answer followed context compaction; model reload required", __func__);
+        g_native_reload_required.store(true, std::memory_order_release);
+        return;
+    }
+    const std::string assistant_content = dense_visible_answer(assistant_ss.str());
+    if (assistant_content.empty()) {
+        rollback_dense_turn_transaction();
+        return;
+    }
+    chat_add_and_format(ROLE_ASSISTANT, assistant_content);
+    cached_token_chars.clear();
+    assistant_ss.str("");
+    assistant_ss.clear();
+    g_dense_turn_active = false;
+    g_dense_turn_kv_written = false;
+}
+
 static void notify_prefill_progress(
         JNIEnv *env,
         jobject thiz,
@@ -1891,7 +1987,8 @@ static int decode_tokens_in_batches(
         const llama_tokens &tokens,
         llama_pos start_pos,
         const bool compute_last_logit = false,
-        const std::function<void(int32_t, int32_t, int64_t)> & on_progress = {}) {
+        const std::function<void(int32_t, int32_t, int64_t)> & on_progress = {},
+        const bool check_cancel = false) {
     const int total_tokens = (int) tokens.size();
     // Reserve the whole prompt before decoding any batch. After compaction
     // both the batch positions and the caller's cursor must use the new base.
@@ -1901,6 +1998,10 @@ static int decode_tokens_in_batches(
             return 1;
         }
         start_pos = current_position;
+        if (g_dense_turn_active) {
+            g_dense_turn_prefix_position = start_pos;
+            g_dense_turn_context_shifted = true;
+        }
     }
     const int step_size = (on_progress && total_tokens > 512)
         ? std::min(g_batch_size, 512)
@@ -1911,6 +2012,9 @@ static int decode_tokens_in_batches(
     }
     LOGd("%s: Decode %d tokens starting at position %d", __func__, total_tokens, start_pos);
     for (int i = 0; i < total_tokens; i += step_size) {
+        if (check_cancel && g_cancel_generation.load(std::memory_order_acquire)) {
+            return 3;
+        }
         const int cur_batch_size = std::min(total_tokens - i, step_size);
         common_batch_clear(batch);
         LOGv("%s: Preparing a batch size of %d starting at: %d", __func__, cur_batch_size, i);
@@ -1927,10 +2031,16 @@ static int decode_tokens_in_batches(
             LOGe("%s: llama_decode failed w/ %d", __func__, decode_result);
             return 1;
         }
+        g_dense_turn_kv_written = true;
         if (on_progress) {
             const int64_t elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now() - t_start).count();
             on_progress(i + cur_batch_size, total_tokens, elapsed_ms);
+            if (check_cancel && g_cancel_generation.load(std::memory_order_acquire)) {
+                LOGi("%s: cancellation observed after progress callback at %d/%d",
+                     __func__, i + cur_batch_size, total_tokens);
+                return 3;
+            }
         }
     }
     return 0;
@@ -2403,6 +2513,8 @@ Java_com_mobiinfer_demo_LlamaEngine_fullReset(JNIEnv *env, jobject) {
     jni_guard::jni_catch_all_void_or_throw(
         env,
         [&]() {
+            g_cancel_generation.store(false, std::memory_order_release);
+            g_native_reload_required.store(false, std::memory_order_release);
             if (g_moe_runtime) {
                 g_moe_runtime->reset();
                 return;
@@ -2464,15 +2576,22 @@ JNIEXPORT void JNICALL
 Java_com_mobiinfer_demo_LlamaEngine_nativeCancelGeneration(JNIEnv *, jobject) {
     jni_guard::jni_catch_all_void(
         []() {
-            if (g_moe_runtime) { g_moe_runtime->cancel(); return; }
-            common_sampler_reset(g_sampler);
-            assistant_ss.str("");
-            assistant_ss.clear();
-            cached_token_chars.clear();
-            LOGi("nativeCancelGeneration: Generation cancelled, sampler reset, KV cache preserved at position %d",
-                 current_position);
+            // Cancellation is a signal only.  KV/history cleanup runs on the
+            // llama dispatcher in generateNextToken(), while prompt batches
+            // also observe the flag immediately after each progress callback.
+            g_cancel_generation.store(true, std::memory_order_release);
+            std::lock_guard<std::mutex> lock(g_moe_runtime_mtx);
+            if (g_moe_runtime) {
+                g_moe_runtime->requestCancel();
+            }
         },
         [](const char * msg) { LOGe("nativeCancelGeneration threw: %s", msg); });
+}
+
+extern "C"
+JNIEXPORT jboolean JNICALL
+Java_com_mobiinfer_demo_LlamaEngine_nativeConversationNeedsReload(JNIEnv *, jobject) {
+    return g_native_reload_required.load(std::memory_order_acquire) ? JNI_TRUE : JNI_FALSE;
 }
 
 extern "C"
@@ -2485,6 +2604,7 @@ Java_com_mobiinfer_demo_LlamaEngine_processUserPrompt(
 ) {
 try {
     clear_last_error();
+    g_native_reload_required.store(false, std::memory_order_release);
     g_context_truncated = false;
     reset_dense_diagnostics();
     if (g_moe_runtime) {
@@ -2533,6 +2653,7 @@ try {
     if (content_for_format.empty()) {
         content_for_format = " ";
     }
+    begin_dense_turn_transaction();
 
     std::string formatted_user_prompt;
     // With a tool schema the turn MUST go through the template: the hand-written
@@ -2603,7 +2724,7 @@ try {
         if (res != 0) {
             LOGe("%s: mtmd_tokenize failed with code %d", __func__, res);
             mtmd_input_chunks_free(chunks);
-            return 2;
+            return rollback_dense_turn_transaction() ? 2 : 4;
         }
 
         llama_pos new_n_past;
@@ -2612,9 +2733,10 @@ try {
                                     true, &new_n_past)) {
             LOGe("%s: mtmd_helper_eval_chunks failed!", __func__);
             mtmd_input_chunks_free(chunks);
-            return 2;
+            return rollback_dense_turn_transaction() ? 2 : 4;
         }
 
+        g_dense_turn_kv_written = true;
         current_position = new_n_past;
         generation_start_position = current_position;
         mtmd_input_chunks_free(chunks);
@@ -2633,13 +2755,18 @@ try {
         }
 
         const int base_pos = (int) current_position;
-        if (decode_tokens_in_batches(
+        const int decode_rc = decode_tokens_in_batches(
                 g_context, g_batch, user_tokens, current_position, true,
                 [&](int32_t evaluated, int32_t total, int64_t elapsed_ms) {
                     notify_prefill_progress(env, thiz, base_pos + evaluated, base_pos + total, base_pos, elapsed_ms);
-                })) {
+                }, true);
+        if (decode_rc != 0) {
+            if (decode_rc == 3) {
+                LOGi("%s: prompt cancelled during prefill", __func__);
+                return rollback_dense_turn_transaction() ? 3 : 4;
+            }
             LOGe("%s: llama_decode() failed!", __func__);
-            return 2;
+            return rollback_dense_turn_transaction() ? 2 : 4;
         }
 
         current_position += (int) user_tokens.size();
@@ -2656,10 +2783,16 @@ try {
     return 0;
 } catch (const std::exception & e) {
     LOGe("%s: unhandled exception: %s", __func__, e.what());
+    if (g_dense_turn_active && !rollback_dense_turn_transaction()) {
+        g_native_reload_required.store(true, std::memory_order_release);
+    }
     jni_guard::safe_throw_runtime_exception(env, e.what());
     return 1;
 } catch (...) {
     LOGe("%s: unhandled unknown exception", __func__);
+    if (g_dense_turn_active && !rollback_dense_turn_transaction()) {
+        g_native_reload_required.store(true, std::memory_order_release);
+    }
     jni_guard::safe_throw_runtime_exception(env, "Unknown native error processing prompt");
     return 1;
 }
@@ -3025,6 +3158,21 @@ Java_com_mobiinfer_demo_LlamaEngine_generateNextToken(
     return jni_guard::jni_catch_all_or_throw(
         env,
         [&]() -> jstring {
+            if (g_cancel_generation.exchange(false, std::memory_order_acq_rel)) {
+                if (g_moe_runtime) {
+                    g_moe_runtime->cancel();
+                } else if (g_dense_turn_active) {
+                    if (!assistant_ss.str().empty()) {
+                        commit_dense_partial_assistant_turn();
+                    } else {
+                        rollback_dense_turn_transaction();
+                    }
+                    if (g_sampler) {
+                        common_sampler_reset(g_sampler);
+                    }
+                }
+                return nullptr;
+            }
             if (g_moe_runtime) {
                 bool done = false;
                 const auto chunk = g_moe_runtime->next(done, [&](const PrefillProgress & prog) {
@@ -3081,6 +3229,9 @@ Java_com_mobiinfer_demo_LlamaEngine_generateNextToken(
                     }
                 }
                 chat_add_and_format(ROLE_ASSISTANT, assistant_content);
+                g_dense_turn_active = false;
+                g_dense_turn_kv_written = false;
+                g_dense_turn_context_shifted = false;
                 return nullptr;
             }
 
@@ -3481,6 +3632,8 @@ Java_com_mobiinfer_demo_LlamaEngine_nativeMoeStats(JNIEnv * env, jobject /*unuse
 }
 
 static void unload_native_state() {
+    g_cancel_generation.store(false, std::memory_order_release);
+    g_native_reload_required.store(false, std::memory_order_release);
     {
         std::lock_guard<std::mutex> lock(g_residual_proj_mtx);
         g_residual_proj_path.clear();

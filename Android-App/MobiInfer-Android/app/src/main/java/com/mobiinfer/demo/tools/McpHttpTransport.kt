@@ -3,22 +3,13 @@ package com.mobiinfer.demo.tools
 import com.mobiinfer.demo.runCatchingNonCancellation
 import java.io.IOException
 import java.io.StringReader
-import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URISyntaxException
 import java.util.Locale
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
-import java.util.concurrent.atomic.AtomicReference
-import kotlin.coroutines.EmptyCoroutineContext
-import kotlin.coroutines.resume
-import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -292,54 +283,9 @@ class McpHttpTransport(
         ) : NotificationOutcome()
     }
 
-    private class ActiveCallSlot {
-        private val cancelled = AtomicBoolean(false)
-        private val activeConnection = AtomicReference<HttpURLConnection?>(null)
-
-        fun attach(connection: HttpURLConnection): Boolean {
-            activeConnection.set(connection)
-            if (cancelled.get()) {
-                disconnectQuietly(connection)
-                return false
-            }
-            return true
-        }
-
-        fun cancel() {
-            cancelled.set(true)
-            disconnectQuietly(activeConnection.getAndSet(null))
-        }
-
-        fun cancelAsync() {
-            cancelled.set(true)
-            val conn = activeConnection.getAndSet(null) ?: return
-            try {
-                Dispatchers.IO.dispatch(EmptyCoroutineContext) {
-                    disconnectQuietly(conn)
-                }
-            } catch (_: Throwable) {
-                disconnectQuietly(conn)
-            }
-        }
-
-        fun clear() {
-            activeConnection.set(null)
-        }
-
-        private fun disconnectQuietly(connection: HttpURLConnection?) {
-            if (connection == null) return
-            try {
-                connection.disconnect()
-            } catch (_: Throwable) {
-                // Best-effort abort.
-            }
-        }
-    }
-
     private val requestIdSequence = AtomicLong(1L)
     private val sessionLock = Any()
     private var _sessionId: String? = null
-    private val activeCallSlot = ThreadLocal<ActiveCallSlot>()
 
     private val internalHttpClient: SafeHttpClient by lazy {
         SafeHttpClient(
@@ -348,14 +294,7 @@ class McpHttpTransport(
                 effectiveBudgetMs = config.totalBudgetMs,
             ),
             dnsResolver = dnsResolver,
-            connectionOpener = SafeHttpClient.ConnectionOpener { url, target ->
-                val connection = connectionOpener.open(url, target)
-                val slot = activeCallSlot.get()
-                if (slot != null && !slot.attach(connection)) {
-                    throw IOException("MCP request cancelled before connect")
-                }
-                connection
-            },
+            connectionOpener = connectionOpener,
         )
     }
 
@@ -651,55 +590,16 @@ class McpHttpTransport(
         headers: Map<String, String>,
         bodyBytes: ByteArray,
         requestConfig: SafeHttpClient.Config,
-    ): SafeHttpClient.Result = withContext(ioDispatcher) {
-        currentCoroutineContext().ensureActive()
+    ): SafeHttpClient.Result {
         val client = httpClient ?: internalHttpClient
-        val slot = ActiveCallSlot()
-        suspendCancellableCoroutine { cont ->
-            val completed = AtomicBoolean(false)
-            cont.invokeOnCancellation {
-                slot.cancelAsync()
-            }
-            val blockingTask = Runnable {
-                if (!cont.isActive) {
-                    slot.cancel()
-                    return@Runnable
-                }
-                try {
-                    activeCallSlot.set(slot)
-                    val result = client.request(
-                        url = serverConfig.endpointUrl,
-                        method = "POST",
-                        headers = headers,
-                        requestBody = bodyBytes,
-                        config = requestConfig,
-                    )
-                    if (completed.compareAndSet(false, true) && cont.isActive) {
-                        cont.resume(result)
-                    }
-                } catch (t: Throwable) {
-                    if (completed.compareAndSet(false, true) && cont.isActive) {
-                        cont.resumeWithException(t)
-                    } else if (t is Error) {
-                        throw t
-                    }
-                } finally {
-                    slot.clear()
-                    activeCallSlot.remove()
-                }
-            }
-            try {
-                if (ioDispatcher.isDispatchNeeded(EmptyCoroutineContext)) {
-                    ioDispatcher.dispatch(EmptyCoroutineContext, blockingTask)
-                } else {
-                    blockingTask.run()
-                }
-            } catch (t: Throwable) {
-                if (completed.compareAndSet(false, true) && cont.isActive) {
-                    cont.resumeWithException(t)
-                }
-            }
-        }
+        return client.requestCancellable(
+            url = serverConfig.endpointUrl,
+            method = "POST",
+            headers = headers,
+            requestBody = bodyBytes,
+            config = requestConfig,
+            ioDispatcher = ioDispatcher,
+        )
     }
 
     private fun parseRpcHttpResponse(
