@@ -4,6 +4,7 @@
 #include "llama-ext.h"
 #include "llama-cparams.h"
 #include "llama-context-config.h"
+#include "llama-decode-progress.h"
 #include "llama-graph.h"
 #include "llama-adapter.h"
 #include "llama-impl.h"
@@ -65,6 +66,7 @@ struct llama_dspine_step_state {
     bool         use_host_embd = false;
     bool         use_ext_clsm  = false;
     bool         capture_debug = false;
+    int32_t      n_prop_active = 0;
     int32_t      qsa_n_kv      = 0;
     int32_t      qsa_n_kv_cap  = 0;
     bool         has_gdn_state = false;
@@ -272,7 +274,6 @@ struct llama_dspine_step_state {
     std::vector<batch_seq_entry> batch_seqs;
     std::vector<float>           batch_anc_embd_host; // [n_seq * n_embd]
     std::vector<float>           batch_anc_rms_host;  // [n_seq]
-    bool                         batch_all_gdn = false;
 };
 
 // "memory" as in abstract memory for the context
@@ -529,6 +530,7 @@ struct llama_context {
 
     int encode(const llama_batch & batch_inp);
     int decode(const llama_batch & batch_inp);
+    int decode(const llama_batch & batch_inp, llama_decode_progress_callback callback, void * data);
     bool set_tree_verify(const int8_t * parent_idx, int32_t n_nodes);
 
     //
@@ -640,8 +642,10 @@ private:
     int  decode_apply_tree_verify(const decode_tree_verify & armed, const llama_batch & batch_inp);
     int  decode_prepare_input(const llama_batch & batch_inp, const decode_tree_verify & armed, decode_batch_info & info);
     int  decode_prepare_memory(const llama_batch & batch_inp, uint32_t n_tokens_all, std::unique_ptr<llama_memory_context_i> & mctx);
-    int  decode_run(const llama_batch & batch_inp, const decode_tree_verify & armed);
-    int  decode_run_ubatches(llama_memory_context_i * mctx, const decode_batch_info & info);
+    int  decode_run(const llama_batch & batch_inp, const decode_tree_verify & armed,
+                    llama_decode_progress_callback callback, void * data);
+    int  decode_run_ubatches(llama_memory_context_i * mctx, const decode_batch_info & info,
+                             llama_decode_progress_callback callback, void * data);
     int  decode_rollback_ubatch(const llama_ubatch & ubatch, ggml_status status);
     int  decode_extract_outputs(const llm_graph_result * res, const llama_ubatch & ubatch,
                                 int64_t n_outputs_prev, int64_t n_tokens_prev,

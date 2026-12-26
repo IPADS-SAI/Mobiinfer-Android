@@ -335,7 +335,13 @@ internal class ChatMediaCoordinator(
             val selfJob = coroutineContext[Job]
             var msgId = userMessageId
             try {
-                val image = preparedImage ?: MediaAttachmentHelper.prepareImage(activity, uri, prompt)
+                val engine = engineProvider()
+                val image = preparedImage ?: MediaAttachmentHelper.prepareImage(
+                    context = activity,
+                    uri = uri,
+                    prompt = prompt,
+                    preferRawRgb = engine.prefersDirectRgbImagePrefill(),
+                )
                 if (msgId == null) {
                     withContext(Dispatchers.Main) {
                         msgId = addImageUserMessage(
@@ -348,10 +354,14 @@ internal class ChatMediaCoordinator(
                     }
                 }
 
-                val engine = engineProvider()
                 engine.resetPerformanceStats()
                 val prefillStartNs = System.nanoTime()
-                engine.prefillImage(image.bytes)
+                engine.prefillImage(
+                    imageData = image.bytes,
+                    rawRgbBytes = image.rawRgbBytes,
+                    rawRgbWidth = image.rawRgbWidth,
+                    rawRgbHeight = image.rawRgbHeight,
+                )
                 pendingImageProcessingMs = image.preparationMs +
                     (System.nanoTime() - prefillStartNs) / 1_000_000
 

@@ -691,21 +691,19 @@ static void test_stage2_compiled_replay() {
 
     // Batch 0: ops [0..5], with MOE_MAP at op 1 (node 3) and op 4 (node 10).
     // Batch 1: ops [0..2], with MOE_MAP at op 2 (last op of batch!, node 20).
-    mock_compiled_batch b0;
-    b0.h_ops = {
+    mock_compiled_batch b0{{
         { kOpOther,  { 0, 0, 0, 0 } },
         { kOpMoeMap, { 0, 3, 160, 8 } },
         { kOpOther,  { 0, 0, 0, 0 } },
         { kOpOther,  { 0, 0, 0, 0 } },
         { kOpMoeMap, { 1, 10, 160, 8 } },
         { kOpOther,  { 0, 0, 0, 0 } },
-    };
-    mock_compiled_batch b1;
-    b1.h_ops = {
+    }};
+    mock_compiled_batch b1{{
         { kOpOther,  { 0, 0, 0, 0 } },
         { kOpOther,  { 0, 0, 0, 0 } },
         { kOpMoeMap, { 2, 20, 160, 8 } },
-    };
+    }};
     std::vector<mock_compiled_batch> batches = { b0, b1 };
 
     // 14a. Zero-miss fast replay: 1 flush_peers + 1 slice submit per batch.

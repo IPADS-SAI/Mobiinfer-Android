@@ -309,30 +309,20 @@ class BenchmarkReportTest {
     }
 
     @Test
-    fun classifySpeculativeLabelChecksDFlashSpineAndDSpineBeforeDFlash() {
-        assertEquals(
-            "DFlashSpine",
-            BenchmarkRunner.classifySpeculativeLabel("models/Qwen4-35B-A3B-DFlashSpine-IQ2.gguf")
+    fun onlyAnAttachedDraftCanEnableTheReportLabel() {
+        fun label(stats: String?) = BenchmarkRunner.resolveSpeculativeLabel(
+            MemoryPressureController.parseActiveDraftFamily(stats)
         )
-        assertEquals(
-            "DFlashSpine",
-            BenchmarkRunner.classifySpeculativeLabel("models/Qwen4-35B-A3B-DFlashSpine-IQ4.gguf")
-        )
-        assertEquals(
-            "DSpine2",
-            BenchmarkRunner.classifySpeculativeLabel("models/Qwen4-35B-A3B-DSpine2-b8.gguf")
-        )
-        assertEquals(
-            "DFlash2",
-            BenchmarkRunner.classifySpeculativeLabel("models/Qwen4-35B-A3B-Dflash2-Q4_0.gguf")
-        )
-        assertEquals(
-            "DSpark",
-            BenchmarkRunner.classifySpeculativeLabel("models/foo-DSpark.gguf")
-        )
-        assertEquals(
-            "Draft",
-            BenchmarkRunner.classifySpeculativeLabel("models/custom-draft.gguf")
-        )
+        for (raw in listOf(null, "{}", "malformed", """{"active_draft_family":""}""",
+                """{"active_draft_family":null}""", """{"active_draft_family":"none"}""")) {
+            assertEquals(null, label(raw))
+        }
+        assertEquals("DSpark", label("""{"active_draft_family":"draft-dspark"}"""))
+        assertEquals("DFlash2", label("""{"ready":true,"active_draft_family": "draft-dflash"}"""))
+        assertEquals("MTP", label("""{"active_draft_family":"draft-mtp"}"""))
+        assertEquals("DSpine2", label("""{"active_draft_family":"draft-dspine"}"""))
+        assertEquals("DFlashSpine", label("""{"active_draft_family":"draft-dflashspine"}"""))
+        assertEquals("EAGLE3", label("""{"active_draft_family":"draft-eagle3"}"""))
+        assertEquals("Draft", label("""{"active_draft_family":"draft-simple"}"""))
     }
 }

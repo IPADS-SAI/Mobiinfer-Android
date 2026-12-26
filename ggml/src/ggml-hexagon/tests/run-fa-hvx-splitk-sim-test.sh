@@ -151,7 +151,13 @@ for ARCH in $ARCHS; do
         -o "$BIN"
 
     echo ">>> [$ARCH] Running Split-K HVX FA simulator parity suite <<<"
-    "$HBIN/hexagon-sim" -m"$ARCH" "$BIN"
+    # hexagon-sim may exit zero even when the guest main() returned failure.
+    # Require the final guest verdict before auditing the generated code.
+    "$HBIN/hexagon-sim" -m"$ARCH" "$BIN" 2>&1 | tee "$BIN.log"
+    if ! grep -Fxq "test-fa-hvx-splitk-sim ($ARCH): ALL PASS!" "$BIN.log"; then
+        echo "ERROR [$ARCH]: missing successful Split-K parity verdict" >&2
+        exit 1
+    fi
 
     echo ">>> [$ARCH] Auditing HVX vector spills & XQF32 hazards <<<"
     "$HBIN/hexagon-llvm-objdump" -d "$BIN" | python3 -c "
