@@ -558,6 +558,66 @@ void test_subsystem_apply_lookup_helpers() {
     }
 }
 
+void test_common_utility_env_helpers() {
+    // NO_COLOR (https://no-color.org/): only non-empty disables colors.
+    ASSERT_TRUE(!common_runtime_config::is_no_color_env(nullptr));
+    ASSERT_TRUE(!common_runtime_config::is_no_color_env(""));
+    ASSERT_TRUE(common_runtime_config::is_no_color_env("1"));
+    ASSERT_TRUE(common_runtime_config::is_no_color_env("0"));
+
+    // TERM: only exact "dumb" disables colors.
+    ASSERT_TRUE(!common_runtime_config::is_dumb_term_env(nullptr));
+    ASSERT_TRUE(!common_runtime_config::is_dumb_term_env(""));
+    ASSERT_TRUE(!common_runtime_config::is_dumb_term_env("xterm-256color"));
+    ASSERT_TRUE(common_runtime_config::is_dumb_term_env("dumb"));
+
+    // MODEL_ENDPOINT / HF_ENDPOINT resolution & trailing slash normalization.
+    ASSERT_EQ(common_runtime_config::resolve_model_endpoint(nullptr, nullptr),
+              std::string("https://huggingface.co/"));
+    ASSERT_EQ(common_runtime_config::resolve_model_endpoint(nullptr, "https://hf-mirror.com"),
+              std::string("https://hf-mirror.com/"));
+    ASSERT_EQ(common_runtime_config::resolve_model_endpoint(nullptr, "https://hf-mirror.com/"),
+              std::string("https://hf-mirror.com/"));
+    ASSERT_EQ(common_runtime_config::resolve_model_endpoint("https://models.example.com", "https://hf-mirror.com"),
+              std::string("https://models.example.com/"));
+    // Empty string is safe (no UB on .back()) and preserves non-null precedence.
+    ASSERT_EQ(common_runtime_config::resolve_model_endpoint("", "https://hf-mirror.com"),
+              std::string(""));
+
+    // Non-empty string env parsing (used by server-http GCP AIP_* vars).
+    ASSERT_EQ(common_runtime_config::parse_non_empty_env(nullptr, "8080"),
+              std::string("8080"));
+    ASSERT_EQ(common_runtime_config::parse_non_empty_env("", "8080"),
+              std::string("8080"));
+    ASSERT_EQ(common_runtime_config::parse_non_empty_env("9090", "8080"),
+              std::string("9090"));
+    ASSERT_EQ(common_runtime_config::parse_non_empty_env("predict", "/predict", true),
+              std::string("/predict"));
+    ASSERT_EQ(common_runtime_config::parse_non_empty_env("/custom", "/predict", true),
+              std::string("/custom"));
+    ASSERT_EQ(common_runtime_config::parse_non_empty_env("", "", true),
+              std::string(""));
+
+    // Live env lookup via read_non_empty_env (no static caching).
+    {
+        ScopedEnv e_mode("AIP_MODE", nullptr);
+        ScopedEnv e_route("AIP_PREDICT_ROUTE", nullptr);
+        ASSERT_EQ(common_runtime_config::read_non_empty_env("AIP_MODE", ""), std::string(""));
+        ASSERT_EQ(common_runtime_config::read_non_empty_env("AIP_PREDICT_ROUTE", "/predict", true),
+                  std::string("/predict"));
+
+        e_mode.set("PREDICTION");
+        e_route.set("v1/predict");
+        ASSERT_EQ(common_runtime_config::read_non_empty_env("AIP_MODE", ""), std::string("PREDICTION"));
+        ASSERT_EQ(common_runtime_config::read_non_empty_env("AIP_PREDICT_ROUTE", "/predict", true),
+                  std::string("/v1/predict"));
+
+        e_route.set("");
+        ASSERT_EQ(common_runtime_config::read_non_empty_env("AIP_PREDICT_ROUTE", "/predict", true),
+                  std::string("/predict"));
+    }
+}
+
 } // namespace
 
 int main() {
@@ -565,6 +625,7 @@ int main() {
     test_overrides_and_parsing_edge_cases();
     test_dynamic_env_reread_and_single_var_helpers();
     test_subsystem_apply_lookup_helpers();
+    test_common_utility_env_helpers();
     std::printf("test-spec-runtime-config: ALL PASSED\n");
     return 0;
 }

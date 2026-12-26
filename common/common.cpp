@@ -3,6 +3,7 @@
 
 #include "build-info.h"
 #include "common.h"
+#include "common-runtime-config.h"
 #include "fit.h"
 #include "log.h"
 #include "llama.h"
@@ -985,20 +986,20 @@ std::string fs_get_cache_directory() {
     std::string cache_directory = "";
     auto ensure_trailing_slash = [](std::string p) {
         // Make sure to add trailing slash
-        if (p.back() != DIRECTORY_SEPARATOR) {
+        if (!p.empty() && p.back() != DIRECTORY_SEPARATOR) {
             p += DIRECTORY_SEPARATOR;
         }
         return p;
     };
-    if (getenv("LLAMA_CACHE")) {
-        cache_directory = std::getenv("LLAMA_CACHE");
+    if (const char * llama_cache = common_runtime_config::raw_env("LLAMA_CACHE")) {
+        cache_directory = llama_cache;
     } else {
 #if defined(__linux__) || defined(__FreeBSD__) || defined(_AIX) || \
         defined(__OpenBSD__) || defined(__NetBSD__)
-        if (std::getenv("XDG_CACHE_HOME")) {
-            cache_directory = std::getenv("XDG_CACHE_HOME");
-        } else if (std::getenv("HOME")) {
-            cache_directory = std::getenv("HOME") + std::string("/.cache/");
+        if (const char * xdg_cache = common_runtime_config::raw_env("XDG_CACHE_HOME")) {
+            cache_directory = xdg_cache;
+        } else if (const char * home = common_runtime_config::raw_env("HOME")) {
+            cache_directory = std::string(home) + "/.cache/";
         } else {
 #if defined(__linux__)
             /* no $HOME is defined, fallback to getpwuid */
@@ -1013,9 +1014,11 @@ std::string fs_get_cache_directory() {
 #endif /* defined(__linux__) */
         }
 #elif defined(__APPLE__)
-        cache_directory = std::getenv("HOME") + std::string("/Library/Caches/");
+        const char * home = common_runtime_config::raw_env("HOME");
+        cache_directory = std::string(home ? home : "") + "/Library/Caches/";
 #elif defined(_WIN32)
-        cache_directory = std::getenv("LOCALAPPDATA");
+        const char * local_app_data = common_runtime_config::raw_env("LOCALAPPDATA");
+        cache_directory = local_app_data ? local_app_data : "";
 #elif defined(__EMSCRIPTEN__)
         GGML_ABORT("not implemented on this platform");
 #else
@@ -1084,17 +1087,13 @@ std::vector<common_file_info> fs_list(const std::string & path, bool include_dir
 
 bool tty_can_use_colors() {
     // Check NO_COLOR environment variable (https://no-color.org/)
-    if (const char * no_color = std::getenv("NO_COLOR")) {
-        if (no_color[0] != '\0') {
-            return false;
-        }
+    if (common_runtime_config::is_no_color_env(common_runtime_config::raw_env("NO_COLOR"))) {
+        return false;
     }
 
     // Check TERM environment variable
-    if (const char * term = std::getenv("TERM")) {
-        if (std::strcmp(term, "dumb") == 0) {
-            return false;
-        }
+    if (common_runtime_config::is_dumb_term_env(common_runtime_config::raw_env("TERM"))) {
+        return false;
     }
 
     // Check if stdout and stderr are connected to a terminal
@@ -1437,18 +1436,10 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
 common_init_result::~common_init_result() = default;
 
 std::string common_get_model_endpoint() {
-    const char * model_endpoint_env = getenv("MODEL_ENDPOINT");
+    const char * model_endpoint_env = common_runtime_config::raw_env("MODEL_ENDPOINT");
     // We still respect the use of environment-variable "HF_ENDPOINT" for backward-compatibility.
-    const char * hf_endpoint_env = getenv("HF_ENDPOINT");
-    const char * endpoint_env = model_endpoint_env ? model_endpoint_env : hf_endpoint_env;
-    std::string model_endpoint = "https://huggingface.co/";
-    if (endpoint_env) {
-        model_endpoint = endpoint_env;
-        if (model_endpoint.back() != '/') {
-            model_endpoint += '/';
-        }
-    }
-    return model_endpoint;
+    const char * hf_endpoint_env = common_runtime_config::raw_env("HF_ENDPOINT");
+    return common_runtime_config::resolve_model_endpoint(model_endpoint_env, hf_endpoint_env);
 }
 
 common_context_seq_rm_type common_context_can_seq_rm(llama_context * ctx) {
