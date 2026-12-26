@@ -131,12 +131,18 @@ static int hap_get_fd_info(int fd, uint64_t * pa, uint64_t * va, uint64_t * len,
 }
 
 static int hap_config_retention(uint64_t min_retain, uint64_t max_retain) {
+#ifdef HTP_HAS_HAP_HEAP_RETENTION
     HAP_mem_req_payload_t payload;
     memset(&payload, 0, sizeof(payload));
     payload.request_id = HAP_CONFIG_HEAP_RETENTION;
     payload.heap_retention_config.min_retain_size = min_retain;
     payload.heap_retention_config.max_retain_size = max_retain;
     return HAP_mem_request(&payload);
+#else
+    (void) min_retain;
+    (void) max_retain;
+    return AEE_EUNSUPPORTED;
+#endif
 }
 
 // 每 4 KB 页写/验两个 32-bit 图案：page_index 与 ~page_index，加 seed。

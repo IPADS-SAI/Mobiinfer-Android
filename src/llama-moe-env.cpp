@@ -373,6 +373,9 @@ llama_moe_env_config llama_moe_env_config::from_lookup(
         }
         return parse_int_clamped_strtol(get_raw(env_name), default_val, min_val, max_val);
     };
+    auto get_prop_or_env_nonempty = [&](const char * prop_name, const char * env_name) -> bool {
+        return !get_prop(prop_name).empty() || get_nonempty(env_name);
+    };
 
     // 1. Core Production
     cfg.decode_window_set     = get_nonempty("LLAMA_MOE_DECODE_WINDOW");
@@ -487,10 +490,16 @@ llama_moe_env_config llama_moe_env_config::from_lookup(
     cfg.fadvise_random           = get_flag("LLAMA_MOE_FADVISE_RANDOM", false);
     cfg.drop_cached_expert_pages = get_flag("LLAMA_MOE_DROP_CACHED_EXPERT_PAGES", false);
     cfg.dsp_slot_fastpath        = get_flag("LLAMA_MOE_DSP_SLOT_FASTPATH", true);
+    cfg.dsp_slot_map_stage2_explicit = get_prop_or_env_nonempty(
+            "debug.mobiinfer.moe_dsp_slot_map_stage2", "LLAMA_MOE_DSP_SLOT_MAP_STAGE2");
     cfg.dsp_slot_map_stage2      = get_bool_prop_or_env(
             "debug.mobiinfer.moe_dsp_slot_map_stage2", "LLAMA_MOE_DSP_SLOT_MAP_STAGE2", false);
+    cfg.dsp_slot_map_stage2_streak_explicit = get_prop_or_env_nonempty(
+            "debug.mobiinfer.moe_dsp_stage2_streak", "LLAMA_MOE_DSP_STAGE2_STREAK");
     cfg.dsp_slot_map_stage2_streak = get_int_prop_or_env(
             "debug.mobiinfer.moe_dsp_stage2_streak", "LLAMA_MOE_DSP_STAGE2_STREAK", 6, 0, 32);
+    cfg.dsp_slot_map_stage2_warm_promote_explicit = get_prop_or_env_nonempty(
+            "debug.mobiinfer.moe_dsp_stage2_warm_promote", "LLAMA_MOE_DSP_STAGE2_WARM_PROMOTE");
     cfg.dsp_slot_map_stage2_warm_promote = get_bool_prop_or_env(
             "debug.mobiinfer.moe_dsp_stage2_warm_promote", "LLAMA_MOE_DSP_STAGE2_WARM_PROMOTE", false);
     {

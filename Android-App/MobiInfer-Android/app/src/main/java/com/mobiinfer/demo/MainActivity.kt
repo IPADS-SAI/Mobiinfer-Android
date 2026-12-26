@@ -222,7 +222,7 @@ class MainActivity : AppCompatActivity() {
             onFocusInput = { etInput.requestFocus() },
         )
     }
-    private val inlineDownloadCoordinator: InlineDownloadCoordinator by inlineDownloadCoordinatorDelegate
+    internal val inlineDownloadCoordinator: InlineDownloadCoordinator by inlineDownloadCoordinatorDelegate
     private val isInlineDownloading: Boolean
         get() = inlineDownloadCoordinatorDelegate.isInitialized() && inlineDownloadCoordinator.isDownloading
 
@@ -729,17 +729,8 @@ class MainActivity : AppCompatActivity() {
             clipboard?.setPrimaryClip(ClipData.newPlainText("MobiInfer image error", message))
             Toast.makeText(this, R.string.image_error_copied, Toast.LENGTH_SHORT).show()
         }
-        chatAdapter.setOnDownloadConfirm {
-            inlineDownloadCoordinator.startInlineDownload()
-        }
-        chatAdapter.setOnDownloadCancel {
-            inlineDownloadCoordinator.cancelDownloadPrompt()
-        }
-        chatAdapter.setOnDownloadPause {
-            inlineDownloadCoordinator.pauseIfActive()
-        }
-        chatAdapter.setOnDownloadResume {
-            inlineDownloadCoordinator.startInlineDownload()
+        chatAdapter.setOnDownloadAction { prompt, action ->
+            inlineDownloadCoordinator.onAction(prompt, action)
         }
         chatAdapter.setOnSuggestionClick { suggestion ->
             if (isVideoProcessingActive()) {
