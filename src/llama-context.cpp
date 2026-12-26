@@ -7925,9 +7925,23 @@ int64_t llama_context::moe_pressure_step(int32_t low_mb, int32_t high_mb, int32_
         }
         const bool streaming_pinned =
             (mode_cur == LLAMA_KV_OFFLOAD_MODE_STREAMING) && should_auto_enable_kv_streaming();
+        const int64_t reserve_kb = restore_high_mb * 1024;
+        // Restore pressure-released QSA hot-block LRU capacity whenever streaming is active and
+        // headroom covers the default QSA cache budget (including when streaming_pinned == true
+        // and even when full resident KV restore cannot yet fit).
+        if (mode_cur == LLAMA_KV_OFFLOAD_MODE_STREAMING) {
+            if (llama_kv_cache * attn_kv = get_attn_kv_cache(); attn_kv && attn_kv->is_flash_streaming()) {
+                const size_t qsa_default_bytes = attn_kv->flash_streaming_qsa_cache_restore_bytes();
+                if (qsa_default_bytes > 0) {
+                    const int64_t qsa_default_kb = (int64_t) ((qsa_default_bytes + 1023) / 1024);
+                    if (avail_kb >= reserve_kb + qsa_default_kb) {
+                        attn_kv->restore_flash_qsa_cache();
+                    }
+                }
+            }
+        }
         if (mode_cur != LLAMA_KV_OFFLOAD_MODE_NONE && !streaming_pinned) {
             const size_t restore_bytes = live_offloaded;
-            const int64_t reserve_kb = restore_high_mb * 1024;
             const int64_t need_kv_kb = (int64_t) ((restore_bytes + 1023) / 1024);
             if (avail_kb < reserve_kb + need_kv_kb) {
                 reset_kv_restore_timer();
