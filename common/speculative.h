@@ -87,6 +87,12 @@ struct common_speculative_draft_params {
     // When n_leaves() == 1 (pure chain), draft() leaves ddtree_result empty and writes the chain
     // directly into *result so callers take the zero-overhead linear verify fast path.
     common_speculative_ddtree * ddtree_result = nullptr;
+
+    // When true (e.g., greedy decoding temp <= 0 or an explicit non-default RNG seed),
+    // speculative depth controllers avoid branching on wall-clock timing or mutable
+    // cross-request MoE slot-cache miss counters so repeated identical requests execute
+    // identical verify batch sizes (B = k + 1) and produce bit-identical greedy outputs.
+    bool deterministic = false;
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);

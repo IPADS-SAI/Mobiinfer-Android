@@ -189,7 +189,7 @@ All Tier B variables default to `OFF` or `auto` and are intended for engineering
 | `LLAMA_MOE_DECODE_SPLIT_DEFER_LOOKAHEAD` | `src/llama-moe-env.cpp:522` |
 | `LLAMA_MOE_DECODE_SPLIT_OVERLAP` | `src/llama-moe-env.cpp:494` |
 | `LLAMA_MOE_DECODE_SPLIT_PROFILE` | `src/llama-moe-env.cpp:523` |
-| `LLAMA_MOE_DEFAULT_LAYER_WINDOWS` | `Android-App/MobiInfer-Android/app/src/main/cpp/moe_runtime.cpp:1827` |
+| `LLAMA_MOE_DEFAULT_LAYER_WINDOWS` | `Android-App/MobiInfer-Android/app/src/main/cpp/moe_runtime.cpp:1751` (Android-layer debug override) |
 | `LLAMA_MOE_DROP_CACHED_EXPERT_PAGES` | `src/llama-moe-env.cpp:484` |
 | `LLAMA_MOE_DSP_SLOT_FASTPATH` | `src/llama-moe-env.cpp:485` |
 | `LLAMA_MOE_DSP_SLOT_MAP_STAGE2` | `src/llama-moe-env.cpp:487` |
@@ -430,7 +430,7 @@ All Tier B variables default to `OFF` or `auto` and are intended for engineering
 | `LLAMA_STATE_IO_DROP_CACHE` | `src/llama-context-config.h:291` |
 | `LLAMA_STATE_IO_THREADS` | `src/llama-context-config.h:284` |
 
-### Server, Android JNI & Multimodal Runtime Switches (22 — Consolidated in `tools/server/server-runtime-config.h` #284 / `Android-App/.../android_env_guard.h` #285)
+### Server, Android JNI & Multimodal Runtime Switches (19 — Consolidated in `tools/server/server-runtime-config.h` #284 / `Android-App/.../android_env_guard.h` #285)
 
 | Variable | Read Sites (Owner) |
 | --- | --- |
@@ -438,9 +438,7 @@ All Tier B variables default to `OFF` or `auto` and are intended for engineering
 | `AIP_HTTP_PORT` | `tools/server/server-http.cpp:182` |
 | `AIP_MODE` | `tools/server/server-http.cpp:179` |
 | `AIP_PREDICT_ROUTE` | `tools/server/server-http.cpp:181` |
-| `IMAGEGEN_VAE_TILE_OVERLAP` | `Android-App/MobiInfer-Android/app/src/main/cpp/image_jni.cpp:864` |
-| `IMAGEGEN_VAE_TILE_SIZE` | `Android-App/MobiInfer-Android/app/src/main/cpp/image_jni.cpp:860` |
-| `IMAGEGEN_VAE_TILING` | `Android-App/MobiInfer-Android/app/src/main/cpp/image_jni.cpp:851` |
+| `IMAGEGEN_VAE_TILING` | `Android-App/MobiInfer-Android/app/src/main/cpp/image_jni.cpp:707` |
 | `KMP_BLOCKTIME` | `tools/server/server-android.cpp:57` |
 | `LLAMA_APP_CMD` | `tools/server/server-models.cpp:166` |
 | `LLAMA_MEDIA_MARKER` | `tools/server/server-common.cpp:104` |
@@ -452,10 +450,9 @@ All Tier B variables default to `OFF` or `auto` and are intended for engineering
 | `LLAMA_THERMAL_GUARD_POLL_MS` | `tools/server/server-runtime-config.h:160` |
 | `LLAMA_TRACE` | `src/llama-model-loader.cpp:554`, `common/speculative.cpp:4735`, `tools/server/server-runtime-config.h:106` |
 | `MB_MEDIA_EMBD_BATCH` | `tools/server/server-runtime-config.h:118` |
-| `MOBIINFER_HTP_SESSIONS` | `Android-App/MobiInfer-Android/app/src/main/cpp/llama_jni.cpp:184` |
-| `MOBIINFER_LOW_VMEM` | `Android-App/MobiInfer-Android/app/src/main/cpp/llama_jni.cpp:425` |
-| `MOBIINFER_TIGHT_VMEM` | `Android-App/MobiInfer-Android/app/src/main/cpp/llama_jni.cpp:409` |
-| `SD_HEXAGON_VMEM` | `Android-App/MobiInfer-Android/app/src/main/cpp/image_jni.cpp:602` (imagegen backend also reads via `patches/sdcpp/96-sdcpp-config-isolation-and-abi.patch`) |
+| `MOBIINFER_HTP_SESSIONS` | `Android-App/MobiInfer-Android/app/src/main/cpp/llama_jni.cpp:66` (Android JNI A/B override) |
+| `MOBIINFER_LOW_VMEM` | `Android-App/MobiInfer-Android/app/src/main/cpp/llama_jni.cpp:181` (Android JNI A/B override) |
+| `MOBIINFER_TIGHT_VMEM` | `Android-App/MobiInfer-Android/app/src/main/cpp/llama_jni.cpp:165` (Android JNI A/B override) |
 
 ### Upstream / Standard Platform Environment Variables (10)
 
