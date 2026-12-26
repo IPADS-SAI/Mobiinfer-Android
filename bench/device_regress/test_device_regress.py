@@ -8,6 +8,8 @@ import hashlib
 import http.server
 import io
 import json
+import os
+import re
 import struct
 import sys
 import tempfile
@@ -100,6 +102,7 @@ class _MockOpenAIHandler(http.server.BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", "0"))
         body = json.loads(self.rfile.read(length).decode("utf-8"))
 
+        self.server.requests.append((self.path, self.headers.get("Authorization"), body))
         if self.path.endswith("/images/generations"):
             png = dr.make_checkerboard_png_bytes(64, 64, cell=8)
             resp = {
@@ -117,19 +120,39 @@ class _MockOpenAIHandler(http.server.BaseHTTPRequestHandler):
         msgs = body.get("messages") or []
         last = msgs[-1]["content"] if msgs else ""
         if isinstance(last, list):
-            reply = "Red, blue, and black/white checkerboard pattern."
-        elif "verification needle code" in str(last) or "CONFIRMED" in str(last):
-            reply = "NEBULA-714209 CONFIRMED"
+            # Read the first colored pixel independently of request order.
+            image = base64.b64decode(last[0]["image_url"]["url"].split(",", 1)[1])
+            start = image.index(b"IDAT") + 4
+            pixels = zlib.decompress(image[start:])
+            reply = "The tiles are crimson." if pixels[1] > pixels[3] else "格子是蓝色的。"
+        elif "verification needle code" in str(last):
+            session = "alpha-42" if len(msgs) == 1 else "beta-17"
+            needle = re.search(rf"for session {session} is (NEBULA-[0-9]+)", msgs[0]["content"])
+            reply = f"Code: **{needle[1]}**" if needle else "NEBULA-714209"
         else:
             reply = "1,2,3,4,5,6,7,8,9,10,11,12 sum=78"
+
+        delta = {"content": reply}
+        if self.server.answer_mode == "wrong_prefix":
+            delta = {"content": reply.replace("NEBULA-", "UNKNOWN-")}
+        elif self.server.answer_mode == "negative":
+            delta = {"content": "not red" if "crimson" in reply else "不是蓝色"}
+        elif self.server.answer_mode == "constant":
+            delta = {"content": "714209"}
+        elif self.server.answer_mode == "hidden":
+            delta = {"reasoning_content": reply, "content": "No answer."}
+        elif self.server.answer_mode == "both" and len(msgs) == 1:
+            delta = {"content": " ".join(re.findall(r"NEBULA-[0-9]+", last))}
+        elif self.server.answer_mode == "repeat" and len(msgs) > 1:
+            delta = {"content": msgs[1]["content"]}
 
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
         evt = {
             "id": "mock",
-            "choices": [{"index": 0, "delta": {"content": reply}, "finish_reason": "stop"}],
-            "usage": {"prompt_tokens": 32, "completion_tokens": 12},
+            "choices": [{"index": 0, "delta": delta, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 32, "completion_tokens": 12, "prompt_tokens_details": {"cached_tokens": 16}},
             "timings": {
                 "prompt_n": 32,
                 "prompt_per_second": 400.0,
@@ -243,6 +266,75 @@ class TestParsersAndGates(unittest.TestCase):
         r_crash = dr.parse_am_instrument_output(crash_out, returncode=1)
         self.assertFalse(r_crash["passed"])
 
+    def test_instrumentation_requires_real_success_in_raw_output(self) -> None:
+        summary = "OK (1 test)\nINSTRUMENTATION_CODE: -1\n"
+        start = "INSTRUMENTATION_STATUS_CODE: 1\n"
+        success = "INSTRUMENTATION_STATUS_CODE: 0\n"
+        for code in (-4, -3, -2, -1):
+            with self.subTest(code=code):
+                result = dr.parse_am_instrument_output(
+                    start + f"INSTRUMENTATION_STATUS_CODE: {code}\n" + summary,
+                )
+                self.assertFalse(result["passed"])
+                self.assertEqual(result["tests_passed"], 0)
+                self.assertEqual(result["tests_skipped"], int(code in (-3, -4)))
+        for output in (
+            summary, start + summary, success + summary,
+            start + success + "OK (1 test)\n",
+            start + success + summary.replace("CODE: -1", "CODE: 0"),
+            start + success + summary.replace("1 test", "2 tests"),
+            "INSTRUMENTATION_STATUS: numtests=2\n" + start + success + summary,
+            "INSTRUMENTATION_RESULT: shortMsg=Process died\n" + start + success + summary,
+        ):
+            with self.subTest(output=output):
+                self.assertFalse(dr.parse_am_instrument_output(output)["passed"])
+        self.assertTrue(dr.parse_am_instrument_output(start + success + summary)["passed"])
+        self.assertTrue(dr.parse_am_instrument_output(
+            (start + success) * 2 + summary.replace("1 test", "2 tests"),
+        )["passed"])
+
+    def test_ui_runner_rejects_ok_without_raw_status(self) -> None:
+        args = dr.build_arg_parser().parse_args([])
+        adb = dr.AdbClient()
+        with mock.patch.object(adb, "run", return_value=mock.Mock(
+                returncode=0, stdout="OK (1 test)\n", stderr="")) as run:
+            result = dr.run_suite_android_ui(args, adb)
+        self.assertEqual(result["verdict"], "FAIL")
+        self.assertIn("-r", run.call_args.args)
+
+    def test_unavailable_logcat_is_not_zero_ssr(self) -> None:
+        args = dr.build_arg_parser().parse_args(["--cli-cmd", "echo repeated"])
+        with mock.patch.object(dr.subprocess, "run", return_value=mock.Mock(
+                returncode=0, stdout="repeated", stderr="")):
+            result = dr.run_suite_text_spec(args, dr.AdbClient(), None)
+        self.assertEqual(result["verdict"], "PASS")
+        self.assertFalse(result["health"]["logcat_checked"])
+        self.assertIsNone(result["metrics"]["ssr_count"])
+        self.assertIsNone(result["metrics"]["crash_count"])
+        report = dr.render_markdown_report({"suites": {"text_spec": result}})
+        self.assertNotIn("SSR=0", report)
+        self.assertIn("not checked", report)
+
+        adb = dr.AdbClient(serial="OFFLINE")
+        for code, output in [(1, "permission denied"), (0, ""), (0, "--------- beginning of main")]:
+            with self.subTest(code=code, output=output), mock.patch.object(
+                adb, "run", return_value=mock.Mock(returncode=code, stdout=output),
+            ), mock.patch.object(dr.subprocess, "run", return_value=mock.Mock(
+                    returncode=0, stdout="repeated", stderr="")):
+                result = dr.run_suite_text_spec(args, adb, None)
+                self.assertEqual(result["verdict"], "FAIL")
+                self.assertFalse(result["health"]["logcat_checked"])
+                self.assertIsNone(result["metrics"]["ssr_count"])
+        with mock.patch.object(adb, "run", side_effect=dr.subprocess.TimeoutExpired("logcat", 30)):
+            health = adb.scan_logcat_since("12-27 10:00:00.000")
+            self.assertFalse(health["logcat_checked"])
+            self.assertIn("unavailable", health["error"])
+            self.assertFalse(adb.logcat_timestamp())
+        with mock.patch.object(adb, "run", return_value=mock.Mock(returncode=0, stdout="clean logs")):
+            health = adb.scan_logcat_since("12-27 10:00:00.000")
+            self.assertTrue(health["logcat_checked"])
+            self.assertEqual(health["ssr_count"], 0)
+
     def test_meminfo_and_url_normalization(self) -> None:
         mem = dr.parse_meminfo_mib("MemTotal:       16384000 kB\nMemAvailable:    8192000 kB\n")
         self.assertEqual(mem["mem_total_mib"], 16000.0)
@@ -265,6 +357,15 @@ class TestCliDryRunAndMockEndToEnd(unittest.TestCase):
         cls.server.shutdown()
         cls.server.server_close()
 
+    def setUp(self) -> None:
+        offline = mock.patch.dict(os.environ, {
+            "ANDROID_SERIAL": "", "no_proxy": "127.0.0.1", "NO_PROXY": "127.0.0.1",
+        })
+        offline.start()
+        self.addCleanup(offline.stop)
+        self.server.requests = []
+        self.server.answer_mode = "normal"
+
     def test_dry_run_plan_and_json_output(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             jout = Path(td) / "dry.json"
@@ -284,6 +385,9 @@ class TestCliDryRunAndMockEndToEnd(unittest.TestCase):
             self.assertEqual(rep["verdict"], "DRY_RUN")
             self.assertEqual(rep["suites_executed"], ["text_spec", "vlm", "imagegen", "android_ui"])
             self.assertIn("DRY_RUN", mout.read_text(encoding="utf-8"))
+            self.assertIn("127.0.0.1:8080/v1/chat/completions", rep["suites"]["text_spec"]["planned_action"])
+            self.assertIn("127.0.0.1:8081/v1/images/generations", rep["suites"]["imagegen"]["planned_action"])
+            self.assertFalse(rep["config"]["image_model"])
 
     def test_text_spec_r1_r2_sha256_parity_and_baseline(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -324,6 +428,102 @@ class TestCliDryRunAndMockEndToEnd(unittest.TestCase):
                 ])
             self.assertEqual(rc3, 1)
 
+    def test_separate_chat_and_image_services(self) -> None:
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockOpenAIHandler) as image:
+            image.requests = []
+            url = f"http://127.0.0.1:{image.server_address[1]}/v1"
+            thread = threading.Thread(target=image.serve_forever, daemon=True)
+            thread.start()
+            args = [
+                "--server-url", self.base_url, "--api-key", "chat-only", "--model", "text-model",
+                "--image-server-url", url,
+            ]
+            try:
+                with tempfile.TemporaryDirectory() as td, mock.patch("sys.stdout", io.StringIO()) as out:
+                    report = Path(td) / "full.json"
+                    rc = dr.main(args + [
+                        "--suite", "full", "--skip-android-ui", "--skip-vlm", "--skip-longctx",
+                        "--image-api-key", "image-only", "--image-model", "moss", "--json-out", str(report),
+                    ])
+                    self.assertEqual(rc, 0)
+                    self.assertEqual(len(self.server.requests), 2)
+                    for path, key, req in self.server.requests:
+                        self.assertEqual((path, key), ("/v1/chat/completions", "Bearer chat-only"))
+                        self.assertEqual(req["model"], "text-model")
+                    self.assertEqual(len(image.requests), 1)
+                    path, key, req = image.requests[0]
+                    self.assertEqual((path, key), ("/v1/images/generations", "Bearer image-only"))
+                    self.assertEqual(req["model"], "moss")
+                    body = report.read_text()
+                    self.assertEqual(json.loads(body)["config"]["image_server_url"], url)
+                    for secret in ("chat-only", "image-only"):
+                        self.assertNotIn(secret, body + out.getvalue())
+
+                    self.assertEqual(dr.main(args + ["--suite", "imagegen"]), 0)
+                    self.assertEqual(len(image.requests), 2)
+                    _, key, req = image.requests[-1]
+                    self.assertIsNone(key)
+                    self.assertNotIn("model", req)
+            finally:
+                image.shutdown()
+                thread.join()
+
+    def test_image_auth_only_inherited_by_legacy_shared_gateway(self) -> None:
+        args = dr.build_arg_parser().parse_args(["--api-key", "chat-only"])
+        with mock.patch.object(dr, "post_image_generation", return_value=(dr.make_checkerboard_png_bytes(), 1)) as post:
+            self.assertEqual(dr.run_suite_imagegen(args, dr.AdbClient())["verdict"], "PASS")
+            self.assertEqual(post.call_args.kwargs["server_url"], "http://127.0.0.1:8081")
+            self.assertFalse(post.call_args.kwargs["api_key"])
+        with mock.patch("sys.stdout", io.StringIO()):
+            rc = dr.main(["--suite", "imagegen", "--server-url", self.base_url, "--api-key", "shared"])
+        self.assertEqual(rc, 0)
+        path, key, req = self.server.requests[-1]
+        self.assertEqual((path, key), ("/v1/images/generations", "Bearer shared"))
+        self.assertNotIn("model", req)
+
+    def test_constant_hidden_and_repeated_replies_do_not_pass(self) -> None:
+        for suite, modes in (
+            ("longctx_kvsnap", ("constant", "hidden", "repeat", "both", "wrong_prefix")),
+            ("vlm", ("constant", "hidden", "negative")),
+        ):
+            for mode in modes:
+                with self.subTest(suite=suite, mode=mode), mock.patch("sys.stdout", io.StringIO()):
+                    self.server.answer_mode = mode
+                    self.assertEqual(dr.main(["--suite", suite, "--server-url", self.base_url]), 1)
+
+    def test_error_after_visible_reply_fails(self) -> None:
+        reply = {"choices": [{"delta": {"content": "red"}}]}
+        error = {"error": {"message": "generation failed"}}
+        for mime, body in (
+            ("application/json", json.dumps(error)),
+            ("text/event-stream", f"data: {json.dumps(reply)}\n\ndata: {json.dumps(error)}\n\ndata: [DONE]\n"),
+        ):
+            resp = io.BytesIO(body.encode())
+            resp.headers = {"Content-Type": mime}
+            with self.subTest(mime=mime), mock.patch.object(dr.urllib.request, "urlopen", return_value=resp):
+                with self.assertRaisesRegex(ValueError, "chat completion error"):
+                    dr.post_chat_completion(server_url=self.base_url, model="text", messages=[], max_tokens=8)
+
+    def test_nonstream_visible_answer_excludes_reasoning(self) -> None:
+        resp = io.BytesIO(json.dumps({
+            "choices": [{"message": {"reasoning_content": "blue", "content": "<think>blue</think>red"}}],
+        }).encode())
+        resp.headers = {"Content-Type": "application/json"}
+        with mock.patch.object(dr.urllib.request, "urlopen", return_value=resp):
+            result = dr.post_chat_completion(
+                server_url=self.base_url, model="text", messages=[], max_tokens=8, answer_only=True,
+            )
+        self.assertEqual(result["text"], "red")
+        self.assertIsNone(result["cached_tokens"])
+
+    def test_same_color_for_both_images_fails(self) -> None:
+        args = dr.build_arg_parser().parse_args([])
+        for reply in ("red", "blue", "red and blue"):
+            with self.subTest(reply=reply), mock.patch.object(dr, "post_chat_completion", return_value={
+                "http_status": 200, "text": reply,
+            }):
+                self.assertEqual(dr.run_suite_vlm(args, dr.AdbClient())["verdict"], "FAIL")
+
     def test_longctx_vlm_and_imagegen_mock_http(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             jout = Path(td) / "full_no_ui.json"
@@ -342,6 +542,21 @@ class TestCliDryRunAndMockEndToEnd(unittest.TestCase):
             self.assertEqual(rep["verdict"], "PASS")
             self.assertTrue(rep["suites"]["longctx_kvsnap"]["metrics"]["turn1_needle_hit"])
             self.assertTrue(rep["suites"]["longctx_kvsnap"]["metrics"]["turn2_needle_hit"])
+            metrics = rep["suites"]["longctx_kvsnap"]["metrics"]
+            self.assertEqual(metrics["turn2_cached_tokens"], 16)
+            self.assertFalse(metrics["snapshot_reload_checked"])
+            # Only the common prefix contains the second record, never the first answer.
+            followup, = [req for _, _, req in self.server.requests if len(req.get("messages", [])) == 3]
+            log, assistant, question = followup["messages"]
+            codes = re.findall(r"NEBULA-[0-9]+", log["content"])
+            self.assertEqual(len(set(codes)), 2)
+            self.assertIn(codes[0], assistant["content"])
+            self.assertNotIn(codes[1], assistant["content"] + question["content"])
+            images = [req["messages"][0]["content"] for _, _, req in self.server.requests
+                      if req.get("messages") and isinstance(req["messages"][0]["content"], list)]
+            self.assertEqual(len(images), 2)
+            self.assertEqual(images[0][1], images[1][1])
+            self.assertNotEqual(images[0][0], images[1][0])
             self.assertEqual(rep["suites"]["vlm"]["metrics"]["http_status"], 200)
             self.assertEqual(rep["suites"]["imagegen"]["metrics"]["width"], 64)
             self.assertTrue(img_out.is_file())
