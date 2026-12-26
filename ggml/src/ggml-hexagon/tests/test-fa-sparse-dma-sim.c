@@ -1193,6 +1193,112 @@ int main(int argc, char ** argv) {
                       pcases[i].name, (unsigned) sp.drain_zeros);
             }
         }
+
+        // Verify 32K (nek1=32768, M=6, Bc=1728 — non-divisor of 32768!) stays single-stripe
+        // (1x mask DMA + HVX vgather compaction + deferred single-stripe dense bailout)
+        // instead of rounding max_stripe_cols down to floor(32768/1728)*1728 = 31104 (2 stripes).
+        {
+            const uint32_t nek1_32k = 32768u;
+            const uint32_t m_32k    = 6u;
+            const uint32_t bc_32k   = 1728u;
+            const uint32_t n_blks   = (nek1_32k + bc_32k - 1u) / bc_32k;
+            const size_t   m_bytes  = (size_t) m_32k * nek1_32k * sizeof(__fp16);
+            __fp16 *       m32k     = (__fp16 *) aligned_alloc(128, m_bytes);
+            CHECK(m32k != NULL, "32K mask alloc failed");
+            if (m32k) {
+                const union { uint16_t u; __fp16 h; } ninf = { .u = 0xfc00u };
+                const union { uint16_t u; __fp16 h; } zero = { .u = 0x0000u };
+                for (size_t i = 0; i < (size_t) m_32k * nek1_32k; ++i) {
+                    m32k[i] = ninf.h;
+                }
+                // Place active 4-token blocks across the full 32K range including tail [31104..32768)
+                const uint32_t active_b[] = { 0u, 1u, 100u, 2000u, 4096u, 7776u, 7777u, 8190u, 8191u };
+                for (size_t bi = 0; bi < sizeof(active_b) / sizeof(active_b[0]); ++bi) {
+                    const uint32_t c0 = active_b[bi] * 4u;
+                    for (uint32_t r = 0; r < m_32k; ++r) {
+                        if ((r + bi) & 1u) {
+                            for (uint32_t k = 0; k < 4u; ++k) {
+                                m32k[(size_t) r * nek1_32k + c0 + k] = zero.h;
+                            }
+                        }
+                    }
+                }
+                struct htp_tensor tm32;
+                memset(&tm32, 0, sizeof(tm32));
+                tm32.type  = HTP_TYPE_F16;
+                tm32.ne[0] = nek1_32k; tm32.ne[1] = m_32k; tm32.ne[2] = 1u; tm32.ne[3] = 1u;
+                tm32.nb[0] = sizeof(__fp16);
+                tm32.nb[1] = nek1_32k * sizeof(__fp16);
+                tm32.nb[2] = m_32k * tm32.nb[1];
+                tm32.nb[3] = tm32.nb[2];
+                tm32.data  = (dma_addr_t) (uintptr_t) m32k;
+
+                static dma_queue dq32;
+                memset(&dq32, 0, sizeof(dq32));
+                g_sim_dma_cap = 256u;
+
+                struct hmx_fa_ddr_spad * ddr32 = (struct hmx_fa_ddr_spad *) g_ddr_spad;
+                uint16_t active_blks[FA_MAX_KV_BLOCKS];
+                uint32_t blk_zero[(FA_MAX_KV_BLOCKS + 31u) >> 5];
+                uint32_t n_act_blks   = 0u;
+                bool     dense_sc     = false;
+                size_t   chk_m_elems  = 0u;
+                __fp16 * sp_mask_base = NULL;
+                const size_t scratch_b = 1u << 20;
+                const size_t mbuf_b    = 4u * m_32k * bc_32k * sizeof(__fp16);
+                const uint32_t n_chk   = fa_scan_compact_sparse_runs(
+                    (work_queue_t) (uintptr_t) 1, 4u, &dq32, &tm32, 0u, m_32k, 0u,
+                    nek1_32k, bc_32k, 512u, 24576u, 1u,
+                    vtcm_base, scratch_b,
+                    (__fp16 *) (vtcm_base + scratch_b), mbuf_b,
+                    NULL, 0u, bc_32k,
+                    ddr32->sparse_runs, ddr32->sparse_chunk_run_begin, ddr32->sparse_chunk_kv_rows,
+                    &chk_m_elems, &sp_mask_base,
+                    n_blks, active_blks, blk_zero, &n_act_blks, &dense_sc);
+                CHECK(n_chk == 1u, "32K single-stripe expected 1 sparse chunk (got %u)", (unsigned) n_chk);
+                CHECK(dq32.total_bytes == m_bytes,
+                      "32K single-stripe expected 1x mask DMA (%zu B), got %llu B (2-stripe regression!)",
+                      m_bytes, (unsigned long long) dq32.total_bytes);
+                CHECK(sp_mask_base == (__fp16 *) (vtcm_base + scratch_b), "32K compacted mask should stay in VTCM");
+                if (n_chk == 1u && sp_mask_base) {
+                    const uint32_t rb = ddr32->sparse_chunk_run_begin[0];
+                    const uint32_t re = ddr32->sparse_chunk_run_begin[1];
+                    uint32_t dst_c = 0u;
+                    int mm_err = 0;
+                    for (uint32_t ri = rb; ri < re; ++ri) {
+                        for (uint32_t k = 0; k < ddr32->sparse_runs[ri].len; ++k) {
+                            const uint32_t sc = ddr32->sparse_runs[ri].start + k;
+                            for (uint32_t r = 0; r < m_32k; ++r) {
+                                const uint16_t got = ((const uint16_t *) sp_mask_base)[(size_t) r * bc_32k + dst_c];
+                                const uint16_t exp = ((const uint16_t *) m32k)[(size_t) r * nek1_32k + sc];
+                                if (got != exp) mm_err++;
+                            }
+                            dst_c++;
+                        }
+                    }
+                    CHECK(mm_err == 0 && dst_c == ddr32->sparse_chunk_kv_rows[0],
+                          "32K single-stripe compacted mask mismatch (%d errs, dst_c=%u)", mm_err, (unsigned) dst_c);
+                }
+
+                // Also test deferred single-stripe dense bailout at 32K (tiny budget -> bailout)
+                memset(&dq32, 0, sizeof(dq32));
+                const uint32_t n_chk_bo = fa_scan_compact_sparse_runs(
+                    (work_queue_t) (uintptr_t) 1, 4u, &dq32, &tm32, 0u, m_32k, 0u,
+                    nek1_32k, bc_32k, 512u, 16u, 1u,
+                    vtcm_base, scratch_b,
+                    (__fp16 *) (vtcm_base + scratch_b), mbuf_b,
+                    NULL, 0u, bc_32k,
+                    ddr32->sparse_runs, ddr32->sparse_chunk_run_begin, ddr32->sparse_chunk_kv_rows,
+                    &chk_m_elems, &sp_mask_base,
+                    n_blks, active_blks, blk_zero, &n_act_blks, &dense_sc);
+                CHECK(n_chk_bo == 0u && dense_sc && n_act_blks > 0u && dq32.total_bytes == m_bytes,
+                      "32K single-stripe bailout failed (n_chk=%u dense=%d n_act=%u dma=%llu)",
+                      (unsigned) n_chk_bo, (int) dense_sc, (unsigned) n_act_blks, (unsigned long long) dq32.total_bytes);
+                printf("  32K-M6-1stripe  | Bc=%4u | n_chk=%u | mask_dma=%llu KiB (1x) | bailout_act_blks=%u | PASS\n",
+                       (unsigned) bc_32k, (unsigned) n_chk, (unsigned long long) (dq32.total_bytes >> 10), (unsigned) n_act_blks);
+                free(m32k);
+            }
+        }
     }
 
     multistripe_mask_retention(vtcm_base, vtcm_budget, n_hvx);

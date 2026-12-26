@@ -370,12 +370,23 @@ val sdkRoot: String = System.getenv("ANDROID_HOME")
         ?.firstOrNull { it.startsWith("sdk.dir=") }?.substringAfter("=")
     ?: error("Cannot locate Android SDK — set ANDROID_HOME or local.properties")
 
+val v86StagedSo: File =
+    layout.buildDirectory.file("generated-v86-jniLibs/arm64-v8a/libggml-cpu-v86.so").get().asFile
+
 tasks.register("buildGgmlCpu_v86") {
     group = "native"
     description = "Build libggml-cpu optimised for armv8.6-a+i8mm+bf16"
 
-    val destSo = file("src/main/jniLibs/arm64-v8a/libggml-cpu-v86.so")
+    val repoRootDir = file("../../..")
+    val destSo = v86StagedSo
     inputs.property("flexiblePageSizes", true)
+    inputs.property("ndkVersion", android.ndkVersion)
+    inputs.property("kleidiaiSrc", System.getenv("KLEIDIAI_SRC") ?: "")
+    inputs.file(File(repoRootDir, "CMakeLists.txt"))
+    inputs.file(file("src/main/cpp/CMakeLists.txt"))
+    inputs.files(fileTree(File(repoRootDir, "ggml")) {
+        include("CMakeLists.txt", "cmake/**", "include/**", "src/**")
+    })
     outputs.file(destSo)
 
     doLast {
@@ -402,6 +413,11 @@ tasks.register("buildGgmlCpu_v86") {
             "-S", file("src/main/cpp").absolutePath,
             "-B", bd.absolutePath,
         )
+        // Offline/CI escape hatch: reuse a pre-populated KleidiAI checkout
+        // instead of letting FetchContent hit the network.
+        System.getenv("KLEIDIAI_SRC")?.takeIf { it.isNotBlank() }?.let {
+            v86Args += "-DFETCHCONTENT_SOURCE_DIR_KLEIDIAI_DOWNLOAD=$it"
+        }
         if (ccacheExecutable != null) {
             v86Args += "-DGGML_CCACHE=ON"
             v86Args += "-DCMAKE_C_COMPILER_LAUNCHER=$ccacheExecutable"
@@ -565,6 +581,9 @@ val imageGenLockFile = File(imageGenRepoRoot, "patches/sdcpp/source.lock")
 val imageGenPatchesDir = File(imageGenRepoRoot, "patches/sdcpp")
 val imageGenSourceCacheRoot = File(project.layout.buildDirectory.asFile.get(), "imagegen-source")
 val imageGenSkels = listOf("v73", "v75", "v79", "v81", "v85")
+// Guarded at runtime by CpuFeatures.imageGenCpuUnsupportedReason() and native
+// imagegen_check_cpu_support() (getauxval AT_HWCAP) before sdcpp/ggml-cpu runs.
+val imageGenCpuArmArch = "armv8.2-a+dotprod+fp16"
 val imageGenLibNames = listOf("libimagegen.so", "libstable-diffusion.so") +
     imageGenSkels.map { "libggml-htp-img-$it.so" }
 
@@ -582,6 +601,8 @@ val imageGenBuildKey: String = run {
     feed("flexiblePageSizes", "true")
     feed("ndk", "27.0.12077973")
     feed("cmake", "4.1.2")
+    feed("cpuArmArch", imageGenCpuArmArch)
+    feed("llamafile", "ON")
     feed("skels", imageGenSkels.joinToString(","))
     feed("hexagonSdk", System.getenv("HEXAGON_SDK_ROOT")?.let { runCatching { File(it).canonicalPath }.getOrNull() ?: it } ?: "UNSET")
     feed("hexagonTools", System.getenv("HEXAGON_TOOLS_ROOT")?.let { runCatching { File(it).canonicalPath }.getOrNull() ?: it } ?: "DEFAULT")
@@ -800,7 +821,7 @@ val buildImageGen = tasks.register("buildImageGen") {
                     "buildImageGen: failed to create build dir ${bd.absolutePath}"
                 }
 
-                runCmd(
+                val imageGenArgs = mutableListOf(
                     cmake,
                     "-S", imageGenSrcDir.absolutePath,
                     "-B", bd.absolutePath,
@@ -809,11 +830,24 @@ val buildImageGen = tasks.register("buildImageGen") {
                     "-DANDROID_PLATFORM=android-29",
                     "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON",
                     "-DCMAKE_BUILD_TYPE=Release",
+                    "-DGGML_NATIVE=OFF",
+                    "-DGGML_LLAMAFILE=ON",
+                    "-DGGML_CPU_ARM_ARCH=$imageGenCpuArmArch",
                     "-DSDCPP_SOURCE_DIR=${sdSrcDir.absolutePath}",
                     "-DHEXAGON_SDK_ROOT=$hexagonSdk",
                     "-DHEXAGON_TOOLS_ROOT=$hexagonTools",
                     "-DPREBUILT_LIB_DIR=toolv19_v79",
                 )
+                if (ccacheExecutable != null) {
+                    imageGenArgs += "-DGGML_CCACHE=ON"
+                    imageGenArgs += "-DCMAKE_C_COMPILER_LAUNCHER=$ccacheExecutable"
+                    imageGenArgs += "-DCMAKE_CXX_COMPILER_LAUNCHER=$ccacheExecutable"
+                } else if (ccacheDisabled) {
+                    imageGenArgs += "-DGGML_CCACHE=OFF"
+                    imageGenArgs += "-DCMAKE_C_COMPILER_LAUNCHER="
+                    imageGenArgs += "-DCMAKE_CXX_COMPILER_LAUNCHER="
+                }
+                runCmd(*imageGenArgs.toTypedArray())
                 val jobs = System.getenv("IMAGEGEN_JOBS") ?: "1"
                 runCmd(cmake, "--build", bd.absolutePath, "--target", *imageGenTargets.toTypedArray(), "-j", jobs)
 
@@ -905,7 +939,9 @@ val prepareJniLibs = tasks.register("prepareJniLibs") {
             "prepareJniLibs: failed to create ${outArm64.absolutePath}"
         }
 
-        // Copy all non-imagegen files from src/main/jniLibs without modifying originals.
+        // Copy all non-imagegen, non-v86 files from src/main/jniLibs without modifying originals.
+        // libggml-cpu-v86.so is staged exclusively from build/generated-v86-jniLibs so stale
+        // prebuilt copies left under src/main/jniLibs can never shadow a fresh build.
         if (rawJniLibsDir.isDirectory) {
             rawJniLibsDir.walkTopDown().filter { it.isFile }.forEach { srcFile ->
                 val rel = srcFile.relativeTo(rawJniLibsDir)
@@ -913,7 +949,8 @@ val prepareJniLibs = tasks.register("prepareJniLibs") {
                 val isImageLib = name == "libimagegen.so" ||
                     name == "libstable-diffusion.so" ||
                     name.startsWith("libggml-htp-img-")
-                if (!isImageLib) {
+                val isStaleV86 = name == "libggml-cpu-v86.so"
+                if (!isImageLib && !isStaleV86) {
                     val dst = File(outJniLibsDir, rel.path)
                     check(dst.parentFile.mkdirs() || dst.parentFile.isDirectory) {
                         "prepareJniLibs: failed to create ${dst.parentFile.absolutePath}"
@@ -922,6 +959,11 @@ val prepareJniLibs = tasks.register("prepareJniLibs") {
                 }
             }
         }
+
+        check(v86StagedSo.isFile) {
+            "prepareJniLibs: expected staged v86 library at ${v86StagedSo.absolutePath}"
+        }
+        v86StagedSo.copyTo(outArm64.resolve("libggml-cpu-v86.so"), overwrite = true)
 
         val copyBundle: () -> Boolean = {
             if (hexagonSdkRoot == null) {

@@ -171,8 +171,24 @@ inline void apply_qwen4_target_sync_default(ScopedEnvGuard & guard, bool gsq_v81
     guard.set_if_unset("LLAMA_Q4_TARGET_SYNC_SCOPE", gsq_v81 ? "0" : "3");
 }
 
-inline bool use_q2k_layer_defaults(int64_t layer0_bytes, bool gsq_q3k) {
-    return !gsq_q3k && layer0_bytes > 0 && layer0_bytes < 300LL * 1024 * 1024;
+inline int64_t effective_avg_layer_bytes(
+        int64_t layer0_bytes,
+        int64_t total_expert_bytes,
+        int     n_active_layers) {
+    if (total_expert_bytes > 0 && n_active_layers > 0) {
+        return total_expert_bytes / n_active_layers;
+    }
+    return layer0_bytes;
+}
+
+inline bool use_q2k_layer_defaults(
+        int64_t layer0_bytes,
+        bool    gsq_q3k,
+        int64_t total_expert_bytes = 0,
+        int     n_active_layers    = 0) {
+    const int64_t avg_bytes = effective_avg_layer_bytes(
+            layer0_bytes, total_expert_bytes, n_active_layers);
+    return !gsq_q3k && avg_bytes > 0 && avg_bytes < 300LL * 1024 * 1024;
 }
 
 // Default speculative draft length (n_max) and confidence early-stop threshold (p_min)
@@ -198,6 +214,8 @@ struct DraftDefaultsInput {
     bool is_q2k_layer = false;
     int  cache_slots = 0;
     int  fallback_draft = 3;
+    bool is_dspine = false;
+    int  dspine_block_size = 0;
 };
 
 inline int default_hc_group_norm(const DraftDefaultsInput & in) {
@@ -205,6 +223,10 @@ inline int default_hc_group_norm(const DraftDefaultsInput & in) {
 }
 
 inline int default_draft_n_max(const DraftDefaultsInput & in) {
+    if (in.is_dspine) {
+        const int bs = in.dspine_block_size >= 2 ? in.dspine_block_size : 8;
+        return std::min(bs - 1, 6);
+    }
     if (in.is_dflash) {
         return in.qwen4 ? (in.is_q2k_layer ? 6 : 3) : 5;
     }
@@ -215,6 +237,10 @@ inline int default_draft_n_max(const DraftDefaultsInput & in) {
 }
 
 inline float default_draft_p_min(const DraftDefaultsInput & in) {
+    if (in.is_dspine) {
+        // DSpine manages per-step confidence cutoff via its own conf_cfg.
+        return 0.0f;
+    }
     if (in.is_dspark && in.qwen35) {
         return 0.35f;
     }
@@ -222,12 +248,13 @@ inline float default_draft_p_min(const DraftDefaultsInput & in) {
         return 0.30f;
     }
     if (in.is_dflash && in.qwen4 && in.cache_slots > 0) {
-        if (!in.is_q2k_layer && in.cache_slots <= 140) {
-            return 0.30f;
+        if (!in.is_q2k_layer) {
+            return in.cache_slots <= 140 ? 0.30f : 0.0f;
         }
-        if (in.cache_slots <= 64) {
-            return 0.20f;
-        }
+        // Keep cumulative p_min=0.25 on wider Q2_K windows (> 64 slots) instead
+        // of dropping to 0.0 so high-entropy prose (e.g. Chinese) does not flood
+        // cold-expert UFS reads with low-confidence draft tokens.
+        return in.cache_slots <= 64 ? 0.20f : 0.25f;
     }
     return 0.0f;
 }
@@ -249,6 +276,9 @@ inline float resolve_draft_p_min(float cfg_draft_p_min, float auto_p_min) {
 //   - Qwen4 Q2_K DFlash2 defaults to six drafts. I/O-aware depth control can
 //     still shorten individual steps independently of LLAMA_SPEC_ADAPTIVE.
 inline bool default_adaptive_draft_enabled(const DraftDefaultsInput & in, bool gsq_v81 = false) {
+    if (in.is_dspine) {
+        return false;
+    }
     // Wider speculative verification repeatedly caused DSP queue error 0x27
     // on Hexagon v81 with GSQ-RCO. Use the Q3_K three-draft default there unless
     // the caller explicitly selects a draft depth or adaptive mode.
@@ -343,6 +373,24 @@ inline int resolve_spec_ddtree_max_rows(int cfg_rows, int draft_n_max) {
     return draft_n_max + 1;
 }
 
+// Resolve effective target verify rows for MoE chunk geometry and
+// LLAMA_MOE_WINDOW_MAX_ROWS. When DDTree is enabled, take the max of
+// (draft_n_max + 1) and ddtree_effective_max_rows so tree verify batches never
+// exceed LLAMA_MOE_WINDOW_MAX_ROWS and spill into the cold bank.
+inline int resolve_effective_verify_rows(
+        int  draft_n_max,
+        bool ddtree_enabled,
+        int  ddtree_effective_max_rows) {
+    if (draft_n_max <= 0) {
+        return 1;
+    }
+    int rows = draft_n_max + 1;
+    if (ddtree_enabled) {
+        rows = std::max(rows, ddtree_effective_max_rows);
+    }
+    return std::clamp(rows, 1, 8);
+}
+
 // Chunk paging requires all three MoE expert tensor families to share one HTP buffer
 // type (src/llama-moe-slot.cpp); dual-HTP layer splitting (e.g. SM8750 HTP0+HTP1)
 // splits layers across two buffer types and must fall back to standard dynamic window.
@@ -387,6 +435,22 @@ inline ChunkWatermarks resolve_default_chunk_watermarks(
     return wm;
 }
 
+// A prompt checkpoint is an optional copy, separate from live KV and disk
+// snapshots. Preserve the pager's system reserve before making the copy.
+inline size_t prompt_checkpoint_budget_bytes(int64_t available_mib, int32_t reserve_mib) {
+    constexpr size_t mib = 1024 * 1024;
+    constexpr size_t unlimited = std::numeric_limits<size_t>::max();
+    if (available_mib < 0) {
+        return unlimited; // no usable reading: preserve existing behavior
+    }
+    reserve_mib = std::max<int32_t>(0, reserve_mib);
+    if (available_mib <= reserve_mib) {
+        return 0;
+    }
+    const uint64_t spare = uint64_t(available_mib - reserve_mib);
+    return spare > unlimited / mib ? unlimited : size_t(spare) * mib;
+}
+
 // Shared zero-evict Prefill/Decode expert pool (Design A+, LLAMA_MOE_SHARED_PF_DEC_POOL=1)
 // requires active single-HTP chunk_paging on a non-low-VMEM, non-baseless elastic arch.
 inline bool supports_shared_pf_dec_pool(
@@ -399,11 +463,114 @@ inline bool supports_shared_pf_dec_pool(
            supports_chunk_paging(arch_supports_elastic, n_htp);
 }
 
-// Deterministically select the best speculative draft filename from a directory
-// listing so incremental updates (e.g. DFlash-Q8_0 -> DSpark-Q4_0 or
-// DFlash2-Q8_0 -> DFlash2-Q4_0) never depend on filesystem iteration order.
+enum class DraftSpecKind {
+    UNKNOWN,
+    DSPINE,
+    DFLASH,
+    DSPARK,
+    EAGLE3,
+    MTP,
+    SIMPLE,
+};
+
+// For diagnostics, use the draft attached to the initialized server. A
+// low-VMEM plan or a fallback can leave an unused GGUF in the model directory.
+// DFlashSpine shares the DSPINE implementation. Inspect only its actual basename
+// to preserve the product name without putting a local path into diagnostics.
+inline std::string active_draft_family(
+        bool enabled, bool attached, int n_max, std::string type, std::string_view path) {
+    if (!enabled || !attached || n_max <= 0 || type == "none") {
+        return {};
+    }
+    if (type == "draft-dspine") {
+        std::string name(path.substr(path.find_last_of('/') + 1));
+        std::transform(name.begin(), name.end(), name.begin(),
+                       [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+        if (name.find("dflashspine") != std::string::npos) {
+            return "draft-dflashspine";
+        }
+    }
+    return type;
+}
+
+inline bool is_dspine_draft_token(std::string_view low) {
+    return low.find("dspine") != std::string_view::npos ||
+           low.find("dflashspine") != std::string_view::npos ||
+           low.find("clsm") != std::string_view::npos;
+}
+
+inline bool is_draft_gguf_filename(std::string_view filename) {
+    if (filename.size() <= 5) {
+        return false;
+    }
+    std::string low(filename.size(), '\0');
+    for (size_t i = 0; i < filename.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(filename[i]);
+        low[i] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : static_cast<char>(c);
+    }
+    if (low.compare(low.size() - 5, 5, ".gguf") != 0) {
+        return false;
+    }
+    return is_dspine_draft_token(low) ||
+           low.find("dspark") != std::string::npos ||
+           low.find("dflash") != std::string::npos;
+}
+
+// Classify speculative draft kind from optional explicit override, probed GGUF
+// `general.architecture`, and draft filename.
 // Priority:
-//   1. DSpark over DFlash
+//   1. Explicit non-empty override (`spec_override`)
+//   2. Probed GGUF `general.architecture == "dspine"` (authoritative even if
+//      the filename contains "dflash", e.g. Qwen4-35B-A3B-DFlashSpine-IQ2.gguf)
+//   3. Filename token match, checking dspine/dflashspine/clsm BEFORE dflash
+inline DraftSpecKind classify_draft_spec_kind(
+        std::string_view spec_override,
+        std::string_view gguf_arch,
+        std::string_view draft_filename) {
+    auto to_lower = [](std::string_view sv) {
+        std::string low(sv.size(), '\0');
+        for (size_t i = 0; i < sv.size(); ++i) {
+            const unsigned char c = static_cast<unsigned char>(sv[i]);
+            low[i] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : static_cast<char>(c);
+        }
+        return low;
+    };
+    auto match_str = [](const std::string & low) -> DraftSpecKind {
+        if (is_dspine_draft_token(low)) {
+            return DraftSpecKind::DSPINE;
+        }
+        if (low.find("dflash") != std::string::npos) {
+            return DraftSpecKind::DFLASH;
+        }
+        if (low.find("dspark") != std::string::npos) {
+            return DraftSpecKind::DSPARK;
+        }
+        if (low.find("eagle3") != std::string::npos) {
+            return DraftSpecKind::EAGLE3;
+        }
+        if (low.find("mtp") != std::string::npos) {
+            return DraftSpecKind::MTP;
+        }
+        if (low.find("simple") != std::string::npos) {
+            return DraftSpecKind::SIMPLE;
+        }
+        return DraftSpecKind::UNKNOWN;
+    };
+    if (!spec_override.empty()) {
+        return match_str(to_lower(spec_override));
+    }
+    if (to_lower(gguf_arch) == "dspine") {
+        return DraftSpecKind::DSPINE;
+    }
+    return match_str(to_lower(draft_filename));
+}
+
+// Deterministically select the best speculative draft filename from a directory
+// listing so incremental updates (e.g. DFlash2 -> DFlashSpine, DFlash-Q8_0 ->
+// DSpark-Q4_0, or DFlash2-Q8_0 -> DFlash2-Q4_0) never depend on filesystem
+// iteration order.
+// Priority:
+//   1. DSpine (dspine / dflashspine / clsm) over DSpark over DFlash
 //   2. Q4_0 / Q4 quant over legacy Q8_0 within the same family
 //   3. Lexicographically smallest filename as deterministic tie-breaker
 inline std::string select_preferred_draft(const std::vector<std::string> & filenames) {
@@ -420,14 +587,15 @@ inline std::string select_preferred_draft(const std::vector<std::string> & filen
         if (low.size() <= 5 || low.compare(low.size() - 5, 5, ".gguf") != 0) {
             return -1;
         }
-        const bool is_dspark = low.find("dspark") != std::string::npos;
-        const bool is_dflash = !is_dspark && low.find("dflash") != std::string::npos;
-        if (!is_dspark && !is_dflash) {
+        const bool is_dspine = is_dspine_draft_token(low);
+        const bool is_dspark = !is_dspine && low.find("dspark") != std::string::npos;
+        const bool is_dflash = !is_dspine && !is_dspark && low.find("dflash") != std::string::npos;
+        if (!is_dspine && !is_dspark && !is_dflash) {
             return -1;
         }
         const bool is_q4_0 = low.find("q4_0") != std::string::npos;
         const bool is_q4   = !is_q4_0 && low.find("q4") != std::string::npos;
-        const int family_rank = is_dspark ? 10 : 0;
+        const int family_rank = is_dspine ? 20 : (is_dspark ? 10 : 0);
         const int quant_rank  = is_q4_0 ? 2 : (is_q4 ? 1 : 0);
         return family_rank + quant_rank;
     };

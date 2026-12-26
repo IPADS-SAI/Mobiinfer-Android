@@ -308,6 +308,8 @@ static void test_kvsnap_sha256_and_fingerprint() {
     diff_check([](auto & f) { f.kv_type_k = "q8_0"; }, "kv_type_k");
     diff_check([](auto & f) { f.kv_type_v = "q8_0"; }, "kv_type_v");
     diff_check([](auto & f) { f.kv_paged = true; }, "kv_paged");
+    diff_check([](auto & f) { f.attn_rot_k = 256; }, "attn_rot_k");
+    diff_check([](auto & f) { f.attn_rot_v = 64; }, "attn_rot_v");
     diff_check([](auto & f) { f.system_prompt += " "; }, "system_prompt");
     diff_check([](auto & f) { f.chat_template_hash = mobiinfer::kvsnap_sha256_hex("tmpl-v2"); }, "chat_template_hash");
 

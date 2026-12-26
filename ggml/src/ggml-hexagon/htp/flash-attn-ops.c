@@ -1156,7 +1156,9 @@ static __attribute__((noinline)) uint32_t fa_scan_compact_sparse_runs(
         n_kv_blocks > 1u && n_kv_blocks <= FA_MAX_KV_BLOCKS &&
         ((Bc & 63u) == 0u) && max_stripe_cols >= Bc;
     if (can_emit_blocks) {
-        max_stripe_cols = (max_stripe_cols / Bc) * Bc;
+        if (nek1 > max_stripe_cols) {
+            max_stripe_cols = (max_stripe_cols / Bc) * Bc;
+        }
         memset(out_block_all_zero, 0, ((size_t) ((n_kv_blocks + 31u) >> 5)) * sizeof(uint32_t));
     }
 
@@ -1869,6 +1871,11 @@ static __attribute__((noinline)) void fa_hvx_finalize_and_store_row(
     }
 }
 
+static __attribute__((noinline)) HVX_Vector fa_hvx_apply_softcap_f16(HVX_Vector scores_f16, uint16_t softcap_f16_bits) {
+    scores_f16 = hvx_vec_tanh_f16(scores_f16);
+    return hvx_vec_mul_f16_f16(scores_f16, Q6_Vh_vsplat_R(softcap_f16_bits));
+}
+
 // Pass 1 of generalized KV-group / Split-K HVX FlashAttention:
 // Partitions W = n_groups * n_active_blocks evenly across HVX threads so every active
 // KV block is DMA'd and dequantized at most once across the entire DSP (eliminating
@@ -1925,6 +1932,11 @@ static void flash_attn_ext_f16_kvgroup_thread(const htp_thread_t * th, unsigned 
     const uint32_t   g_chunk             = factx->g_chunk;
     const size_t     size_vkq_acc_single = hex_round_up(DV * sizeof(float), 128);
     const bool       has_softcap         = factx->has_softcap;
+    uint16_t         softcap_f16_bits    = 0u;
+    if (has_softcap) {
+        const _Float16 sc_f16 = (_Float16) factx->logit_softcap;
+        memcpy(&softcap_f16_bits, &sc_f16, sizeof(softcap_f16_bits));
+    }
 
     uint32_t w = w0;
     while (w < w1) {
@@ -1957,7 +1969,7 @@ static void flash_attn_ext_f16_kvgroup_thread(const htp_thread_t * th, unsigned 
 
         uint32_t  q_toks[FA_HVX_G_MAX];
         uint32_t  heads[FA_HVX_G_MAX];
-        __fp16    head_slopes[FA_HVX_G_MAX];
+        uint16_t  head_slope_bits[FA_HVX_G_MAX];
         float     S_val[FA_HVX_G_MAX];
         float     M_val[FA_HVX_G_MAX];
         uint8_t * q_ptrs[FA_HVX_G_MAX];
@@ -1970,7 +1982,7 @@ static void flash_attn_ext_f16_kvgroup_thread(const htp_thread_t * th, unsigned 
 
             q_toks[g]      = r_iq1;
             heads[g]       = r_iq2;
-            head_slopes[g] = factx->ddr->slopes[r_iq2];
+            memcpy(&head_slope_bits[g], &factx->ddr->slopes[r_iq2], sizeof(head_slope_bits[g]));
             S_val[g]       = 0.0f;
             M_val[g]       = HTP_FA_M_INITIAL_VAL;
 
@@ -2054,8 +2066,7 @@ static void flash_attn_ext_f16_kvgroup_thread(const htp_thread_t * th, unsigned 
                 }
 
                 if (has_softcap) {
-                    scores_f16 = hvx_vec_tanh_f16(scores_f16);
-                    scores_f16 = hvx_vec_mul_f16_f16(scores_f16, hvx_vec_splat_f16(factx->logit_softcap));
+                    scores_f16 = fa_hvx_apply_softcap_f16(scores_f16, softcap_f16_bits);
                 }
 
                 const HVX_Vector v_neg_inf = Q6_Vh_vsplat_R(0xfbff);
@@ -2069,7 +2080,7 @@ static void flash_attn_ext_f16_kvgroup_thread(const htp_thread_t * th, unsigned 
                     HVX_VectorPred is_inf = Q6_Q_vcmp_eq_VhVh(m_vals_f16, vinf);
                     m_vals_f16 = Q6_V_vmux_QVV(is_inf, vmin, m_vals_f16);
 
-                    HVX_Vector m_scaled = hvx_vec_mul_f16_f16(m_vals_f16, hvx_vec_splat_f16(head_slopes[g]));
+                    HVX_Vector m_scaled = hvx_vec_mul_f16_f16(m_vals_f16, Q6_Vh_vsplat_R(head_slope_bits[g]));
                     scores_f16 = Q6_V_vmux_QVV(q_tail_keep, hvx_vec_add_f16_f16(scores_f16, m_scaled), v_neg_inf);
                     scores_f16 = Q6_V_vmux_QVV(is_inf, v_neg_inf, scores_f16);
                 } else {
@@ -2107,7 +2118,7 @@ static void flash_attn_ext_f16_kvgroup_thread(const htp_thread_t * th, unsigned 
                     HVX_Vector v_s_minus_m_base2 = hvx_vec_mul_f16_f16(Q6_Vhf_equals_Vqf16(v_s_minus_m), v_log2e);
 
                     HVX_Vector P = hvx_vec_exp2_f16(v_s_minus_m_base2);
-                    P = Q6_V_vmux_QVV(q_tail_keep, P, Q6_V_vzero());
+                    P = Q6_V_vmux_QVV(Q6_Q_vsetq2_R(current_block_size * sizeof(__fp16)), P, Q6_V_vzero());
 
                     HVX_VectorPair P_pair    = hvx_vec_f16_to_f32(P);
                     HVX_Vector     P0        = Q6_V_lo_W(P_pair);
@@ -2520,7 +2531,7 @@ static void flash_attn_ext_f16_thread(const htp_thread_t * th, unsigned int nth,
                     HVX_Vector v_s_minus_m_base2 = hvx_vec_mul_f16_f16(Q6_Vhf_equals_Vqf16(v_s_minus_m), v_log2e);
 
                     HVX_Vector P = hvx_vec_exp2_f16(v_s_minus_m_base2);
-                    P = Q6_V_vmux_QVV(q_tail_keep, P, Q6_V_vzero());
+                    P = Q6_V_vmux_QVV(Q6_Q_vsetq2_R(current_block_size * sizeof(__fp16)), P, Q6_V_vzero());
 
                     HVX_VectorPair P_pair = hvx_vec_f16_to_f32(P);
                     HVX_Vector P0 = Q6_V_lo_W(P_pair);
@@ -4584,7 +4595,7 @@ static __attribute__((noinline)) void fa_softmax_general(
                 fa_sfm_load_softcap_rows(my_row_buf0, my_row_buf1, s_ld_base, r1 / 2, kv_rows, factx->logit_softcap);
             } else {
                 size_t c = 0;
-                for (; c + 64 < kv_rows; c += 128) {
+                for (; c + 128 <= kv_rows; c += 128) {
                     size_t             ci0       = c / 64;
                     size_t             ci1       = ci0 + 1;
                     const __fp16 *     in_dtile0 = s_ld_base + ci0 * HMX_FP16_TILE_N_ELMS * 2;
@@ -4668,7 +4679,7 @@ static __attribute__((noinline)) void fa_softmax_general(
                 }
             } else {
                 size_t c = 0;
-                for (; c + 64 < kv_rows; c += 128) {
+                for (; c + 128 <= kv_rows; c += 128) {
                     size_t ci0 = c / 64;
                     size_t ci1 = ci0 + 1;
                     v_s_rowmax0 = Q6_Vhf_vmax_VhfVhf(v_s_rowmax0, my_row_buf0[ci0]);
@@ -6098,7 +6109,9 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
             // budget so 4K-23K dense/moderate-sparsity prefill stays 100% regression-free.
             const uint32_t target_sub_br     = hex_smin(macro_n_rows_q, hex_smax(4u, 128u / G));
             const uint32_t n_sub             = (macro_n_rows_q + target_sub_br - 1u) / target_sub_br;
-            const uint32_t budget_pct        = (n_sub <= 1u) ? 75u : ((n_sub == 2u) ? 45u : 35u);
+            // For sub-split wide prefill (n_sub > 1), keep n_sub * budget_pct <= ~84% so sparse
+            // sub-blocks strictly beat a single merged dense macro-block (zero KV amplification).
+            const uint32_t budget_pct        = (n_sub <= 1u) ? 75u : ((n_sub == 2u) ? 40u : ((n_sub == 3u) ? 28u : 20u));
             // Decode/verify gap bridging (100% lossless; bridged -inf mask entries stay -inf):
             // - < 6K: 0 so 2048-token QSA masks (~50%-67% active) never bloat past the 75% sparse budget.
             // - >= 6K: bridge 1 inactive block-4 (4 tokens) to cut LPDDR5X scatter-DMA descriptors
@@ -6116,7 +6129,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
                 uint32_t n_active_blocks = factx.n_kv_blocks;
                 if (try_sparse_macro) {
                     const uint32_t sub_rows_q       = hex_smin(target_sub_br, n_rows_q);
-                    const bool     same_q_span      = (sub_rows_q == n_rows_q) || (q_start > q_macro);
+                    const bool     same_q_span      = (sub_rows_q == n_rows_q);
                     size_t         chunk_mask_elems = 0;
                     __fp16 *       sparse_mask_base = NULL;
                     const uint32_t n_chunks         = fa_scan_compact_sparse_runs(
@@ -6146,9 +6159,8 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
                         q_start += sub_rows_q;
                         continue;
                     }
-                    if (q_start > q_macro) {
-                        n_rows_q = sub_rows_q;
-                    }
+                    // On bailout, keep n_rows_q = remaining macro-block rows so dense runs ONCE
+                    // instead of scanning all KV separately per sub-block.
                 }
 
                 if (mask_buf_dirty) {

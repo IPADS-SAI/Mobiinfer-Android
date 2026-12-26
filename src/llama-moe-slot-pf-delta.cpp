@@ -217,6 +217,14 @@ void llama_moe_slot_runtime::impl::init_shared_pf_routes() {
     pf_delta_pool_active    = stub_bank;
     pf_delta_in_use.store(false, std::memory_order_release);
     pf_delta_chunk_slots    = std::max<int32_t>(1, chunk_slots > 0 ? chunk_slots : 32);
+    if (pf_delta_pool_active && chunk_paging && pager && chunk_paging_pool_chunks_eff == 0) {
+        // Reclaiming a growth chunk can increase the number of experts that
+        // spill into delta. Size against the base window, once, before workers run.
+        const auto targets = compute_pf_delta_target_chunks(/*base_only=*/true);
+        for (size_t i = 0; i < targets.size(); ++i) {
+            pf_delta_groups[i].base_target = targets[i];
+        }
+    }
     const size_t max_delta_stride = pf_delta_groups.empty() ? 0 : pf_delta_groups.front().expert_stride;
     const bool   uniform_delta_pool = !pf_delta_groups.empty() && pf_delta_groups.front().pool_gid >= 0;
     moe_log("shared-pf-pool: active routes=%zu (%.1f KiB) delta_pool=%d groups=%zu uniform=%d max_stride=%zu chunk_slots=%d banks=%d bank_slots=%d",
@@ -646,7 +654,7 @@ bool llama_moe_slot_runtime::impl::ensure_pf_delta_chunks(
     }
 }
 
-std::vector<int32_t> llama_moe_slot_runtime::impl::compute_pf_delta_target_chunks() const {
+std::vector<int32_t> llama_moe_slot_runtime::impl::compute_pf_delta_target_chunks(bool base_only) const {
     std::vector<int32_t> targets(pf_delta_groups.size(), 0);
     if (!pf_delta_pool_active || pf_delta_groups.empty() || pf_delta_chunk_slots <= 0 || n_expert <= 0) {
         return targets;
@@ -667,9 +675,14 @@ std::vector<int32_t> llama_moe_slot_runtime::impl::compute_pf_delta_target_chunk
         int32_t backed_dec_cache = 0;
         if (allow_cold_fill) {
             const int32_t dec_cache_cap = std::max<int32_t>(0, st.window_width - prefetch_slots);
-            for (int32_t s = 0; s < dec_cache_cap; ++s) {
-                if ((!st.manager || st.manager->is_backed(s)) && st.window_slot_backed(s)) {
-                    ++backed_dec_cache;
+            if (base_only) {
+                const int32_t base_width = pager->base_chunks() * chunk_slots;
+                backed_dec_cache = std::min(dec_cache_cap, std::max(0, base_width - prefetch_slots));
+            } else {
+                for (int32_t s = 0; s < dec_cache_cap; ++s) {
+                    if ((!st.manager || st.manager->is_backed(s)) && st.window_slot_backed(s)) {
+                        ++backed_dec_cache;
+                    }
                 }
             }
         }

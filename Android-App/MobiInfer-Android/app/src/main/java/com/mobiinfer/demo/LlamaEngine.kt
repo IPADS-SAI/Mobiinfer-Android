@@ -11,6 +11,7 @@ import com.mobiinfer.demo.diagnostics.RequestDiagnosticsFormatter
 import com.mobiinfer.demo.diagnostics.RequestOutcome
 import com.mobiinfer.demo.diagnostics.ServerRequestDiagnostics
 import com.mobiinfer.demo.diagnostics.SessionLifecycleTracker
+import com.mobiinfer.demo.imagegen.MemoryBudget
 import com.mobiinfer.demo.imagegen.SystemPrompts
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -360,7 +361,8 @@ class LlamaEngine private constructor(
         // Preferences delegating facade (backed by ModelPrefsStore).
         fun getMaxMemoryBudgetMb(context: Context): Int = ModelPrefsStore.getMaxMemoryBudgetMb(context)
         fun getMemoryBudgetMb(context: Context): Int = ModelPrefsStore.getMemoryBudgetMb(context)
-        fun getEffectiveMemoryBudgetMb(context: Context): Int = ModelPrefsStore.getEffectiveMemoryBudgetMb(context)
+        fun getEffectiveMemoryBudgetMb(context: Context): Int =
+            ModelPrefsStore.getEffectiveMemoryBudgetMb(context, getSelectedModel(context))
         fun setMemoryBudgetMb(context: Context, value: Int) = ModelPrefsStore.setMemoryBudgetMb(context, value)
 
         fun getMaxContextSize(context: Context): Int =
@@ -370,7 +372,8 @@ class LlamaEngine private constructor(
         fun setContextSize(context: Context, value: Int) =
             ModelPrefsStore.setContextSize(context, getActiveBackend(), value, isLowVmemDevice())
 
-        fun isElasticResizeEnabled(context: Context): Boolean = ModelPrefsStore.isElasticResizeEnabled(context)
+        fun isElasticResizeEnabled(context: Context): Boolean =
+            ModelPrefsStore.isElasticResizeEnabled(context, getSelectedModel(context))
         fun setElasticResizeEnabled(context: Context, enabled: Boolean) = ModelPrefsStore.setElasticResizeEnabled(context, enabled)
 
         fun isForegroundDmaPacingEnabled(context: Context): Boolean = ModelPrefsStore.isForegroundDmaPacingEnabled(context)
@@ -614,6 +617,8 @@ class LlamaEngine private constructor(
     @Volatile
     private var loadedKvPaged = false
     @Volatile
+    private var loadedDraftFamily: String? = null
+    @Volatile
     private var loadedContextSize = 0
     @Volatile
     private var loadedRequestedContextSize = 0
@@ -780,6 +785,16 @@ class LlamaEngine private constructor(
     private var internalLoopbackToken: String = ""
     @Volatile
     private var localApiUserExposed: Boolean = false
+        set(value) {
+            // Silent chat and the user service share the native listener.
+            // Serialize exposure changes with Activity lifecycle requests.
+            synchronized(dmaPaceLock) {
+                if (field != value) {
+                    field = value
+                    if (nativeLoaded && !_nativeCallTimedOut) applyDmaPaceModeLocked()
+                }
+            }
+        }
     @Volatile
     private var pendingSilentLoopbackDowngrade: Boolean = false
     @Volatile
@@ -861,13 +876,18 @@ class LlamaEngine private constructor(
         val clamped = mode.coerceIn(DMA_PACE_MODE_OFF, DMA_PACE_MODE_HYBRID)
         synchronized(dmaPaceLock) {
             pendingDmaPaceMode = clamped
-            if (nativeLoaded) {
-                try {
-                    setDmaPaceModeNative(clamped)
-                } catch (e: UnsatisfiedLinkError) {
-                    Log.w(TAG, "setDmaPaceModeNative unavailable", e)
-                }
-            }
+            if (nativeLoaded) applyDmaPaceModeLocked()
+        }
+    }
+
+    private fun applyDmaPaceModeLocked() {
+        val effective = LocalApiLifecyclePolicy.resolveDmaPaceMode(
+            pendingDmaPaceMode, localApiUserExposed, loadedModelIsMoe
+        )
+        try {
+            setDmaPaceModeNative(effective)
+        } catch (e: UnsatisfiedLinkError) {
+            Log.w(TAG, "setDmaPaceModeNative unavailable", e)
         }
     }
 
@@ -931,6 +951,7 @@ class LlamaEngine private constructor(
     private external fun processUserPrompt(userPrompt: String, predictLength: Int): Int
     private external fun generateNextToken(): String?
     private external fun prefillImage(imageData: ByteArray, imageSize: Int): Int
+    private external fun prefillImageRgb(rgbData: ByteArray, width: Int, height: Int): Int
     private external fun restoreHistory(
         roles: Array<String>,
         texts: Array<String>,
@@ -1068,17 +1089,7 @@ class LlamaEngine private constructor(
                 _state.value = LlamaState.Initializing
                 Log.i(TAG, "Loading native library...")
                 Log.i(TAG, CpuFeatures.summary())
-
-                val variant = CpuFeatures.bestGgmlCpuVariant()
-                if (variant != null) {
-                    try {
-                        Log.i(TAG, "Pre-loading optimised ggml-cpu ($variant)")
-                        System.loadLibrary("ggml-cpu-$variant")
-                        Log.i(TAG, "Optimised ggml-cpu ($variant) loaded successfully")
-                    } catch (e: UnsatisfiedLinkError) {
-                        Log.w(TAG, "Optimised ggml-cpu-$variant not available, using baseline", e)
-                    }
-                }
+                CpuFeatures.preloadBestGgmlCpu()
 
                 System.loadLibrary("mobiinfer")
                 runCatchingNonCancellation { nativeSetCacheDir(context.cacheDir.absolutePath) }
@@ -1183,7 +1194,27 @@ class LlamaEngine private constructor(
         return NativeLoadException(stage, code, message)
     }
 
-    suspend fun loadModel(pathToModel: String, pathToMmproj: String? = null, fromApiSettings: Boolean = false) =
+    suspend fun loadModel(pathToModel: String, pathToMmproj: String? = null, fromApiSettings: Boolean = false) {
+        val targetModelInfo = MainActivityLifecycleGuard.resolveModelForPath(
+            pathToModel = pathToModel,
+            selectedModel = getSelectedModel(context),
+            candidates = ModelInfo.ALL_KNOWN_MODELS,
+            modelPathFor = { modelPath(context, it) },
+        )
+        val isTargetMoe = targetModelInfo.expertsDirectory != null && getActiveBackend().isHexagonNpu
+        withDualStackLlmLease(
+            isTargetMoe = isTargetMoe,
+            exposingExternalApi = fromApiSettings,
+        ) {
+            loadModelOnDispatcher(pathToModel, pathToMmproj, fromApiSettings)
+        }
+    }
+
+    private suspend fun loadModelOnDispatcher(
+        pathToModel: String,
+        pathToMmproj: String? = null,
+        fromApiSettings: Boolean = false,
+    ) =
         withContext(llamaDispatcher) {
             if (destroyed.get()) {
                 throw CancellationException("LlamaEngine has been destroyed")
@@ -1237,8 +1268,10 @@ class LlamaEngine private constructor(
                         "${modelInfo.displayName} vision weights are missing or unreadable"
                     }
                 }
-                val elasticEnabled = isElasticResizeEnabled(context)
-                val effectiveBudgetMb = getEffectiveMemoryBudgetMb(context)
+                // The caller may still be loading the previous selection.
+                // Size the actual bundle resolved from pathToModel.
+                val elasticEnabled = ModelPrefsStore.isElasticResizeEnabled(context, modelInfo)
+                val effectiveBudgetMb = ModelPrefsStore.getEffectiveMemoryBudgetMb(context, modelInfo)
                 val requestedContextSize = getContextSize(context)
                 RuntimeLogBuffer.log(
                     "model",
@@ -1340,6 +1373,7 @@ class LlamaEngine private constructor(
                     )
                 }
                 loadedKvPaged = authoritativeKvPaged
+                loadedDraftFamily = MemoryPressureController.parseActiveDraftFamily(statsJson)
                 val actualBackend = runCatchingNonCancellation { RuntimeBackend.fromNativeCode(nativeGetActiveBackend()) }
                     .getOrDefault(getActiveBackend())
                 val rawActualDesc = runCatchingNonCancellation { nativeGetBackendDescription() }
@@ -1409,6 +1443,7 @@ class LlamaEngine private constructor(
                 loadedRequestedContextSize = 0
                 loadedMemoryBudgetMb = 0
                 loadedKvPaged = false
+                loadedDraftFamily = null
                 _mmprojLoaded = false
                 loadedModelIsMoe = false
                 loadedDenseUsingEmbeddedServer = false
@@ -1420,8 +1455,74 @@ class LlamaEngine private constructor(
 
     val isVisionSupported: Boolean get() = _mmprojLoaded
 
+    /** True when the currently loaded model runs Hexagon NPU MoE (shared prefill delta pool). */
+    val isLoadedModelHexagonMoe: Boolean get() = loadedModelIsMoe
+
+    /** True when the user-facing Local API (`:8080`) is currently exposed to external clients. */
+    val isLocalApiUserExposed: Boolean get() = localApiUserExposed
+
     /** True when the currently loaded dense model is hosted on the embedded `MoeRuntime` server. */
     val isDenseUsingEmbeddedServer: Boolean get() = loadedDenseUsingEmbeddedServer
+
+    /** True when a native LLM context is resident or actively transitioning (for dual-stack arbitration). */
+    internal fun isLoadedForImageArbitration(): Boolean {
+        val state = _state.value
+        return loadedModelId != null ||
+            state is LlamaState.ModelReady ||
+            state is LlamaState.LoadingModel ||
+            state is LlamaState.ProcessingSystemPrompt ||
+            state is LlamaState.PrefillingImage ||
+            state is LlamaState.ProcessingUserPrompt ||
+            state is LlamaState.Generating ||
+            state is LlamaState.UnloadingModel
+    }
+
+    /** Lock-free native telemetry check for any in-flight HTTP request (external `:8080` or internal loopback). */
+    internal suspend fun hasActiveLocalApiRequests(): Boolean {
+        if (!nativeLoaded || _nativeCallTimedOut || (!loadedModelIsMoe && !loadedDenseUsingEmbeddedServer)) {
+            return false
+        }
+        val telemetry = getLocalApiTelemetry()
+        return telemetry.activeExternal > 0 || telemetry.activeApp > 0
+    }
+
+    /** Lock-free native telemetry check specifically for in-flight external `:8080` HTTP clients. */
+    internal suspend fun hasActiveExternalLocalApiRequests(): Boolean {
+        if (!nativeLoaded || _nativeCallTimedOut || !localApiUserExposed) {
+            return false
+        }
+        return getLocalApiTelemetry().activeExternal > 0
+    }
+
+    /**
+     * Authoritative busy check consulted by [ImageStackLifecycleCoordinator] and
+     * [ImageLocalApiController] before acquiring HTP0 / memory for image generation.
+     */
+    internal suspend fun isActivelyBusyForImageArbitration(): Boolean {
+        val state = _state.value
+        if (LocalApiLifecyclePolicy.isModelBusy(state) ||
+            state is LlamaState.LoadingModel ||
+            state is LlamaState.UnloadingModel ||
+            _localApiRunningInfo.value.externalBusy ||
+            DualStackArbitrator.isLlmActive
+        ) {
+            return true
+        }
+        return hasActiveLocalApiRequests()
+    }
+
+    private suspend fun <T> withDualStackLlmLease(
+        isTargetMoe: Boolean,
+        exposingExternalApi: Boolean = false,
+        allowImageEviction: Boolean = true,
+        block: suspend () -> T,
+    ): T = DualStackArbitrator.withLlmLease(
+        isTargetLlmMoe = isTargetMoe,
+        exposingExternalApi = exposingExternalApi,
+        allowImageEviction = allowImageEviction,
+        memAvailableBytes = { MemoryBudget.availableBytes(context) },
+        block = block,
+    )
 
     // Live update of the per-image slice cap.  Persists the new value to
     // SharedPreferences so the next mmproj reload picks it up too, and
@@ -1521,6 +1622,10 @@ class LlamaEngine private constructor(
         isImageMode: Boolean = false,
     ) {
         if (destroyed.get() || !nativeLoaded || _nativeCallTimedOut) return
+        if (DualStackArbitrator.isProcessImageBusy() || DualStackArbitrator.isProcessImageLoaded()) {
+            Log.d(TAG, "Vision mmproj prewarm skipped ($reason): image stack active or resident")
+            return
+        }
         val memInfo = ActivityManager.MemoryInfo()
         val hasMemInfo = try {
             val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
@@ -1560,29 +1665,44 @@ class LlamaEngine private constructor(
         val job = visionPrewarmScope.launch(start = CoroutineStart.LAZY) {
             val startMs = System.currentTimeMillis()
             try {
-                syncVisionTokenLimitsIfNeeded()
-                val result = LocalServerChatClient.prewarmVision(
-                    port = port,
-                    internalToken = token,
-                )
-                val wallMs = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
-                if (result?.isReady == true && loadedModelId == expectedModelId && deferredVisionRegisteredOnServer) {
-                    visionLoadedOnServer = true
+                // Opportunistic background optimization: never evict a warm ImageEngine,
+                // and hold an LLM lease across syncVisionTokenLimits + ENSURE_MMPROJ so
+                // neither :8081 Image API nor interactive draws can race onto HTP0.
+                if (DualStackArbitrator.isProcessImageBusy() || DualStackArbitrator.isProcessImageLoaded()) {
+                    Log.d(TAG, "Vision mmproj prewarm ($reason) skipped: image stack active or resident")
+                    return@launch
                 }
-                val statusLabel = result?.status ?: "error"
-                val reasonSuffix = result?.reason?.takeIf { it.isNotEmpty() }?.let { " reason=$it" }.orEmpty()
-                Log.i(
-                    TAG,
-                    "Vision mmproj prewarm ($reason): status=$statusLabel prewarmed=${result?.prewarmed ?: false} " +
-                        "nativeMs=${result?.elapsedMs ?: 0L} wallMs=${wallMs}$reasonSuffix"
-                )
-                RuntimeLogBuffer.log(
-                    "vision",
-                    "Prewarm ($reason): status=$statusLabel nativeMs=${result?.elapsedMs ?: 0L} wallMs=${wallMs}$reasonSuffix"
-                )
+                withDualStackLlmLease(
+                    isTargetMoe = loadedModelIsMoe,
+                    exposingExternalApi = localApiUserExposed,
+                    allowImageEviction = false,
+                ) {
+                    syncVisionTokenLimitsIfNeeded()
+                    val result = LocalServerChatClient.prewarmVision(
+                        port = port,
+                        internalToken = token,
+                    )
+                    val wallMs = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+                    if (result?.isReady == true && loadedModelId == expectedModelId && deferredVisionRegisteredOnServer) {
+                        visionLoadedOnServer = true
+                    }
+                    val statusLabel = result?.status ?: "error"
+                    val reasonSuffix = result?.reason?.takeIf { it.isNotEmpty() }?.let { " reason=$it" }.orEmpty()
+                    Log.i(
+                        TAG,
+                        "Vision mmproj prewarm ($reason): status=$statusLabel prewarmed=${result?.prewarmed ?: false} " +
+                            "nativeMs=${result?.elapsedMs ?: 0L} wallMs=${wallMs}$reasonSuffix"
+                    )
+                    RuntimeLogBuffer.log(
+                        "vision",
+                        "Prewarm ($reason): status=$statusLabel nativeMs=${result?.elapsedMs ?: 0L} wallMs=${wallMs}$reasonSuffix"
+                    )
+                }
             } catch (e: CancellationException) {
                 Log.d(TAG, "Vision mmproj prewarm ($reason) cancelled")
                 throw e
+            } catch (e: DualStackBusyException) {
+                Log.d(TAG, "Vision mmproj prewarm ($reason) skipped: ${e.message}")
             } catch (t: Throwable) {
                 Log.w(TAG, "Vision mmproj prewarm ($reason) failed cleanly", t)
             }
@@ -1722,7 +1842,15 @@ class LlamaEngine private constructor(
      * The KV prefix is recomputed from the system prompt on the next request;
      * the restored history is replayed afterwards by the caller.
      */
-    suspend fun reapplySystemPrompt(prompt: String) = withContext(llamaDispatcher) {
+    suspend fun reapplySystemPrompt(prompt: String) =
+        withDualStackLlmLease(
+            isTargetMoe = loadedModelIsMoe,
+            exposingExternalApi = localApiUserExposed,
+        ) {
+            reapplySystemPromptOnDispatcher(prompt)
+        }
+
+    private suspend fun reapplySystemPromptOnDispatcher(prompt: String) = withContext(llamaDispatcher) {
         require(prompt.isNotBlank()) { "Cannot process empty system prompt!" }
         val state = _state.value
         if (state is LlamaState.ModelReady) {
@@ -1741,6 +1869,14 @@ class LlamaEngine private constructor(
     }
 
     suspend fun setSystemPrompt(prompt: String) =
+        withDualStackLlmLease(
+            isTargetMoe = loadedModelIsMoe,
+            exposingExternalApi = localApiUserExposed,
+        ) {
+            setSystemPromptOnDispatcher(prompt)
+        }
+
+    private suspend fun setSystemPromptOnDispatcher(prompt: String) =
         withContext(llamaDispatcher) {
             check(_readyForSystemPrompt) { "System prompt must be set RIGHT AFTER model loaded!" }
             check(_state.value is LlamaState.ModelReady) {
@@ -1765,44 +1901,80 @@ class LlamaEngine private constructor(
             consumePendingPressure()
         }
 
-    suspend fun prefillImage(imageData: ByteArray) =
-        withContext(llamaDispatcher) {
-            check(_mmprojLoaded) { "Vision model not loaded!" }
-            check(_state.value is LlamaState.ModelReady) {
-                "Cannot prefill image in ${_state.value.javaClass.simpleName}!"
-            }
+    internal fun prefersDirectRgbImagePrefill(): Boolean =
+        !loadedModelIsMoe && !loadedDenseUsingEmbeddedServer
 
-            Log.i(TAG, "Prefilling image...")
-            _state.value = LlamaState.PrefillingImage
-            serverFirstBridge.addPendingImage(imageData)
-            val skipNativePrefill = ServerFirstChatBridge.shouldUseServerFirst(
-                flagEnabled = serverFirstChatEnabled,
-                isHexagonNpuMoe = loadedModelIsMoe && getLoadedBackend()?.isHexagonNpu == true,
-                loopbackPort = internalLoopbackPort,
-                internalToken = internalLoopbackToken,
-                hasBenchmarkRuntimeOverride = hasBenchmarkRuntimeOverride,
-                hasPendingOrHistoryImages = true,
-                visionLoadedOnServer = visionLoadedOnServer,
-                hasDeferredVisionOnServer = deferredVisionRegisteredOnServer,
-                hasPendingVideoPrefill = pendingNativeVideoPrefill,
-                denseServerFirstEnabled = denseServerFirstEnabled || loadedDenseUsingEmbeddedServer,
-                isDenseUsingEmbeddedServer = loadedDenseUsingEmbeddedServer,
-            )
-            if (!skipNativePrefill) {
-                if (loadedModelIsMoe || loadedDenseUsingEmbeddedServer) {
-                    pendingNativeImages.add(imageData)
+    suspend fun prefillImage(
+        imageData: ByteArray,
+        rawRgbBytes: ByteArray? = null,
+        rawRgbWidth: Int = 0,
+        rawRgbHeight: Int = 0,
+    ) =
+        withDualStackLlmLease(
+            isTargetMoe = loadedModelIsMoe,
+            exposingExternalApi = localApiUserExposed,
+        ) {
+            withContext(llamaDispatcher) {
+                check(_mmprojLoaded) { "Vision model not loaded!" }
+                check(_state.value is LlamaState.ModelReady) {
+                    "Cannot prefill image in ${_state.value.javaClass.simpleName}!"
                 }
-                val result = prefillImage(imageData, imageData.size)
-                if (result != 0) {
-                    serverFirstBridge.clearPendingImages()
-                    pendingNativeImages.clear()
-                    _state.value = LlamaState.ModelReady
-                    throw RuntimeException("Failed to prefill image (code: $result)")
+
+                val skipNativePrefill = ServerFirstChatBridge.shouldUseServerFirst(
+                    flagEnabled = serverFirstChatEnabled,
+                    isHexagonNpuMoe = loadedModelIsMoe && getLoadedBackend()?.isHexagonNpu == true,
+                    loopbackPort = internalLoopbackPort,
+                    internalToken = internalLoopbackToken,
+                    hasBenchmarkRuntimeOverride = hasBenchmarkRuntimeOverride,
+                    hasPendingOrHistoryImages = true,
+                    visionLoadedOnServer = visionLoadedOnServer,
+                    hasDeferredVisionOnServer = deferredVisionRegisteredOnServer,
+                    hasPendingVideoPrefill = pendingNativeVideoPrefill,
+                    denseServerFirstEnabled = denseServerFirstEnabled || loadedDenseUsingEmbeddedServer,
+                    isDenseUsingEmbeddedServer = loadedDenseUsingEmbeddedServer,
+                )
+                val useDirectRgb = !skipNativePrefill &&
+                    !loadedModelIsMoe &&
+                    !loadedDenseUsingEmbeddedServer &&
+                    rawRgbBytes != null &&
+                    rawRgbWidth > 0 &&
+                    rawRgbHeight > 0 &&
+                    rawRgbBytes.size.toLong() == rawRgbWidth.toLong() * rawRgbHeight.toLong() * 3L
+
+                if (!useDirectRgb) {
+                    require(imageData.isNotEmpty()) { "Encoded image bytes required for non-direct prefill path" }
                 }
+
+                Log.i(TAG, "Prefilling image...")
+                _state.value = LlamaState.PrefillingImage
+
+                if (useDirectRgb) {
+                    val result = prefillImageRgb(rawRgbBytes!!, rawRgbWidth, rawRgbHeight)
+                    if (result != 0) {
+                        serverFirstBridge.clearPendingImages()
+                        pendingNativeImages.clear()
+                        _state.value = LlamaState.ModelReady
+                        throw RuntimeException("Failed to prefill RGB image (code: $result)")
+                    }
+                } else {
+                    serverFirstBridge.addPendingImage(imageData)
+                    if (!skipNativePrefill) {
+                        if (loadedModelIsMoe || loadedDenseUsingEmbeddedServer) {
+                            pendingNativeImages.add(imageData)
+                        }
+                        val result = prefillImage(imageData, imageData.size)
+                        if (result != 0) {
+                            serverFirstBridge.clearPendingImages()
+                            pendingNativeImages.clear()
+                            _state.value = LlamaState.ModelReady
+                            throw RuntimeException("Failed to prefill image (code: $result)")
+                        }
+                    }
+                }
+                Log.i(TAG, "Image prefilled!")
+                _state.value = LlamaState.ModelReady
+                consumePendingPressure()
             }
-            Log.i(TAG, "Image prefilled!")
-            _state.value = LlamaState.ModelReady
-            consumePendingPressure()
         }
 
     suspend fun resetPerformanceStats() = withContext(llamaDispatcher) {
@@ -1940,65 +2112,78 @@ class LlamaEngine private constructor(
     suspend fun prefillVideoFrames(
         frames: List<ByteArray>,
         onProgress: suspend (current: Int, total: Int) -> Unit = { _, _ -> }
-    ) = withContext(llamaDispatcher) {
-        check(_mmprojLoaded) { "Vision model not loaded!" }
-        check(isVideoUnderstandingSupported) {
-            "Video understanding only supported on MiniCPM-V-4.6 (current version=" +
-                "${getMinicpmvVersionNative()})"
-        }
-        check(_state.value is LlamaState.ModelReady) {
-            "Cannot prefill video in ${_state.value.javaClass.simpleName}!"
-        }
-        require(frames.isNotEmpty()) { "No frames to prefill" }
+    ) = withDualStackLlmLease(
+        isTargetMoe = loadedModelIsMoe,
+        exposingExternalApi = localApiUserExposed,
+    ) {
+        withContext(llamaDispatcher) {
+            check(_mmprojLoaded) { "Vision model not loaded!" }
+            check(isVideoUnderstandingSupported) {
+                "Video understanding only supported on MiniCPM-V-4.6 (current version=" +
+                    "${getMinicpmvVersionNative()})"
+            }
+            check(_state.value is LlamaState.ModelReady) {
+                "Cannot prefill video in ${_state.value.javaClass.simpleName}!"
+            }
+            require(frames.isNotEmpty()) { "No frames to prefill" }
 
-        val savedSliceCap = getImageMaxSliceNums(context)
-        val needSliceOverride = savedSliceCap > 1
+            val savedSliceCap = getImageMaxSliceNums(context)
+            val needSliceOverride = savedSliceCap > 1
 
-        Log.i(TAG, "Prefilling ${frames.size} video frames (savedSlice=$savedSliceCap, override=$needSliceOverride)")
-        _state.value = LlamaState.PrefillingImage
-        try {
-            // Sync any prior Server-First turns back to native BEFORE prefilling
-            // video frames so sendUserPrompt()'s JNI path will not invoke
-            // MoeRuntime::restore() and wipe impl->files / impl->pending_media.
-            if ((loadedModelIsMoe || loadedDenseUsingEmbeddedServer) &&
-                !nativeHistorySyncedWithBridge &&
-                serverFirstBridge.hasCommittedTurns()
-            ) {
-                syncBridgeHistoryToNativeLocked()
-            }
-            if (needSliceOverride) {
-                Log.i(TAG, "Temporarily forcing image_max_slice_nums=1 for video frames")
-                setImageMaxSliceNumsNative(1)
-            }
-            for ((idx, frame) in frames.withIndex()) {
-                val rc = prefillImage(frame, frame.size)
-                if (rc != 0) {
-                    throw RuntimeException(
-                        "Failed to prefill video frame ${idx + 1}/${frames.size} (code: $rc)"
-                    )
-                }
-                onProgress(idx + 1, frames.size)
-            }
-            pendingNativeVideoPrefill = true
-            Log.i(TAG, "Video frames prefilled successfully")
-        } finally {
-            if (needSliceOverride) {
-                Log.i(TAG, "Restoring image_max_slice_nums=$savedSliceCap after video")
-                setImageMaxSliceNumsNative(savedSliceCap)
-            }
-            _state.value = LlamaState.ModelReady
-            runCatchingNonCancellation { consumePendingPressure() }
+            Log.i(TAG, "Prefilling ${frames.size} video frames (savedSlice=$savedSliceCap, override=$needSliceOverride)")
+            _state.value = LlamaState.PrefillingImage
             try {
-                consumePendingSilentLoopbackDowngradeLocked()
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.w(TAG, "Deferred silent loopback downgrade after video prefill failed", e)
+                // Sync any prior Server-First turns back to native BEFORE prefilling
+                // video frames so sendUserPrompt()'s JNI path will not invoke
+                // MoeRuntime::restore() and wipe impl->files / impl->pending_media.
+                if ((loadedModelIsMoe || loadedDenseUsingEmbeddedServer) &&
+                    !nativeHistorySyncedWithBridge &&
+                    serverFirstBridge.hasCommittedTurns()
+                ) {
+                    syncBridgeHistoryToNativeLocked()
+                }
+                if (needSliceOverride) {
+                    Log.i(TAG, "Temporarily forcing image_max_slice_nums=1 for video frames")
+                    setImageMaxSliceNumsNative(1)
+                }
+                for ((idx, frame) in frames.withIndex()) {
+                    val rc = prefillImage(frame, frame.size)
+                    if (rc != 0) {
+                        throw RuntimeException(
+                            "Failed to prefill video frame ${idx + 1}/${frames.size} (code: $rc)"
+                        )
+                    }
+                    onProgress(idx + 1, frames.size)
+                }
+                pendingNativeVideoPrefill = true
+                Log.i(TAG, "Video frames prefilled successfully")
+            } finally {
+                if (needSliceOverride) {
+                    Log.i(TAG, "Restoring image_max_slice_nums=$savedSliceCap after video")
+                    setImageMaxSliceNumsNative(savedSliceCap)
+                }
+                _state.value = LlamaState.ModelReady
+                runCatchingNonCancellation { consumePendingPressure() }
+                try {
+                    consumePendingSilentLoopbackDowngradeLocked()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "Deferred silent loopback downgrade after video prefill failed", e)
+                }
             }
         }
     }
 
     suspend fun clearContext() =
+        withDualStackLlmLease(
+            isTargetMoe = loadedModelIsMoe,
+            exposingExternalApi = localApiUserExposed,
+        ) {
+            clearContextOnDispatcher()
+        }
+
+    private suspend fun clearContextOnDispatcher() =
         withContext(llamaDispatcher) {
             check(isReady) {
                 "Cannot clear context in ${_state.value.javaClass.simpleName}"
@@ -2079,6 +2264,18 @@ class LlamaEngine private constructor(
         toolEnabled: Boolean,
         toolSchemasOverride: String? = null,
     ) =
+        withDualStackLlmLease(
+            isTargetMoe = loadedModelIsMoe,
+            exposingExternalApi = localApiUserExposed,
+        ) {
+            resetContextWithSystemPromptOnDispatcher(prompt, toolEnabled, toolSchemasOverride)
+        }
+
+    private suspend fun resetContextWithSystemPromptOnDispatcher(
+        prompt: String,
+        toolEnabled: Boolean,
+        toolSchemasOverride: String?,
+    ) =
         withContext(llamaDispatcher) {
             check(isReady) {
                 "Cannot reset context in ${_state.value.javaClass.simpleName}"
@@ -2109,6 +2306,19 @@ class LlamaEngine private constructor(
         systemPrompt: String? = null,
         toolEnabled: Boolean = false,
         toolSchemasOverride: String? = null,
+    ) =
+        withDualStackLlmLease(
+            isTargetMoe = loadedModelIsMoe,
+            exposingExternalApi = localApiUserExposed,
+        ) {
+            resetAndRestoreConversationOnDispatcher(turns, systemPrompt, toolEnabled, toolSchemasOverride)
+        }
+
+    private suspend fun resetAndRestoreConversationOnDispatcher(
+        turns: List<ChatHistoryTurn>,
+        systemPrompt: String?,
+        toolEnabled: Boolean,
+        toolSchemasOverride: String?,
     ) =
         withContext(llamaDispatcher) {
             check(isReady) {
@@ -2152,7 +2362,15 @@ class LlamaEngine private constructor(
      * skipped (that image turn is then replayed without the picture, which is
      * the graceful degradation we agreed on for reference-only storage).
      */
-    suspend fun restoreConversation(turns: List<ChatHistoryTurn>) = withContext(llamaDispatcher) {
+    suspend fun restoreConversation(turns: List<ChatHistoryTurn>) =
+        withDualStackLlmLease(
+            isTargetMoe = loadedModelIsMoe,
+            exposingExternalApi = localApiUserExposed,
+        ) {
+            restoreConversationOnDispatcher(turns)
+        }
+
+    private suspend fun restoreConversationOnDispatcher(turns: List<ChatHistoryTurn>) = withContext(llamaDispatcher) {
         check(isReady) {
             "Cannot restore conversation in ${_state.value.javaClass.simpleName}"
         }
@@ -2227,6 +2445,7 @@ class LlamaEngine private constructor(
         loadedElasticResize = false
         loadedMemoryBudgetMb = 0
         loadedKvPaged = false
+        loadedDraftFamily = null
         loadedContextSize = 0
         loadedRequestedContextSize = 0
     }
@@ -2466,6 +2685,18 @@ class LlamaEngine private constructor(
         check(_state.value is LlamaState.ModelReady) {
             "User prompt discarded due to: ${_state.value.javaClass.simpleName}"
         }
+        withDualStackLlmLease(
+            isTargetMoe = loadedModelIsMoe,
+            exposingExternalApi = localApiUserExposed,
+        ) {
+            sendUserPromptUnderLease(message, predictLength)
+        }
+    }.flowOn(llamaDispatcher)
+
+    private suspend fun kotlinx.coroutines.flow.FlowCollector<String>.sendUserPromptUnderLease(
+        message: String,
+        predictLength: Int,
+    ) {
 
         val activeContextSize = loadedContextSize.takeIf { it > 0 } ?: getContextSize(context)
         val effectivePredictLength = ServerFirstChatBridge.resolveChatMaxTokens(
@@ -2657,7 +2888,7 @@ class LlamaEngine private constructor(
                 pressureController.onInferenceFinished()
                 consumePendingSilentLoopbackDowngradeLocked()
             }
-            return@flow
+            return
         }
 
         // Legacy JNI path (non-NPU Vulkan/CPU, video, benchmark runtime.json, or fallback vision reload).
@@ -2824,7 +3055,7 @@ class LlamaEngine private constructor(
             pressureController.onInferenceFinished()
             consumePendingSilentLoopbackDowngradeLocked()
         }
-    }.flowOn(llamaDispatcher)
+    }
 
     fun cancelGeneration() {
         _cancelGeneration = true
@@ -2837,6 +3068,9 @@ class LlamaEngine private constructor(
 
     val currentLoadedContextSize: Int
         get() = loadedContextSize
+
+    internal fun activeDraftFamilyFor(modelId: String): String? =
+        loadedDraftFamily.takeIf { loadedModelId == modelId }
 
     fun getLoadedContextSize(): Int? = loadedContextSize.takeIf { it > 0 }
     fun getLoadedRequestedContextSize(): Int? = loadedRequestedContextSize.takeIf { it > 0 }
@@ -2858,23 +3092,31 @@ class LlamaEngine private constructor(
         return true
     }
 
-    suspend fun prepareLocalApiModel(model: ModelInfo) = withContext(llamaDispatcher) {
-        check(getSelectedModel(context).id == model.id)
-        val reloadPending = consumeRuntimeReloadPending(context)
-        val configStale = ServerFirstChatBridge.needsRuntimeConfigReload(
-            isModelReady = isReady,
-            loadedContextSize = getLoadedContextSize(),
-            desiredContextSize = getContextSize(context),
-            loadedElasticResize = getLoadedElasticResize(),
-            desiredElasticResize = isElasticResizeEnabled(context),
-            loadedMemoryBudgetMb = getLoadedMemoryBudgetMb(),
-            desiredMemoryBudgetMb = getEffectiveMemoryBudgetMb(context),
-            loadedRequestedContextSize = getLoadedRequestedContextSize(),
-        )
-        if (isReady && loadedModelId == model.id && !reloadPending && !configStale) return@withContext
-        if (isReady || _state.value is LlamaState.Error) unloadModelInner()
-        val mmproj = resolveEffectiveMmprojPath(context, model)
-        loadModel(modelPath(context), mmproj, fromApiSettings = true)
+    suspend fun prepareLocalApiModel(model: ModelInfo) {
+        val isTargetMoe = model.expertsDirectory != null && getActiveBackend().isHexagonNpu
+        withDualStackLlmLease(
+            isTargetMoe = isTargetMoe,
+            exposingExternalApi = true,
+        ) {
+            withContext(llamaDispatcher) {
+                check(getSelectedModel(context).id == model.id)
+                val reloadPending = consumeRuntimeReloadPending(context)
+                val configStale = ServerFirstChatBridge.needsRuntimeConfigReload(
+                    isModelReady = isReady,
+                    loadedContextSize = getLoadedContextSize(),
+                    desiredContextSize = getContextSize(context),
+                    loadedElasticResize = getLoadedElasticResize(),
+                    desiredElasticResize = ModelPrefsStore.isElasticResizeEnabled(context, model),
+                    loadedMemoryBudgetMb = getLoadedMemoryBudgetMb(),
+                    desiredMemoryBudgetMb = ModelPrefsStore.getEffectiveMemoryBudgetMb(context, model),
+                    loadedRequestedContextSize = getLoadedRequestedContextSize(),
+                )
+                if (isReady && loadedModelId == model.id && !reloadPending && !configStale) return@withContext
+                if (isReady || _state.value is LlamaState.Error) unloadModelInner()
+                val mmproj = resolveEffectiveMmprojPath(context, model)
+                loadModel(modelPath(context), mmproj, fromApiSettings = true)
+            }
+        }
     }
 
     suspend fun startLocalApi(
@@ -2882,36 +3124,41 @@ class LlamaEngine private constructor(
         key: String = "",
         lanEnabled: Boolean = false
     ): Int =
-        withContext(llamaDispatcher) {
-            if (!isValidLocalApiPort(port)) return@withContext LOCAL_API_ERR_INVALID_PORT
-            check(isReady && !_nativeCallTimedOut)
-            if (loadedModelId != getSelectedModel(context).id || !hasEmbeddedServerLocked()) {
-                return@withContext LOCAL_API_ERR_UNSUPPORTED
-            }
-            val trimmedKey = key.trim()
-            val bindHost = localApiBindHost(lanEnabled)
-            // Zero-reload listener upgrade from silent internal 127.0.0.1 to user-exposed endpoint.
-            val boundPort = rebindLocalApiNative(bindHost, port, trimmedKey)
-            if (boundPort > 0) {
-                localApiUserExposed = true
-                pendingSilentLoopbackDowngrade = false
-                activeLocalApiKey = trimmedKey
-                internalLoopbackPort = boundPort
-                internalLoopbackToken = try { localApiInternalTokenNative().trim() } catch (_: Exception) { internalLoopbackToken }
-                publishLocalApiRunningState(boundPort, bindHost)
-                RuntimeLogBuffer.log(
-                    "local-api",
-                    "Listening on http://$bindHost:$boundPort/v1 (lan=$lanEnabled, auth=${trimmedKey.isNotEmpty()})"
-                )
-            } else {
-                localApiUserExposed = false
-                resetLocalApiState(stopService = true)
-                if (hasEmbeddedServerLocked()) {
-                    ensureSilentLoopbackListenerLocked()
+        withDualStackLlmLease(
+            isTargetMoe = loadedModelIsMoe,
+            exposingExternalApi = true,
+        ) {
+            withContext(llamaDispatcher) {
+                if (!isValidLocalApiPort(port)) return@withContext LOCAL_API_ERR_INVALID_PORT
+                check(isReady && !_nativeCallTimedOut)
+                if (loadedModelId != getSelectedModel(context).id || !hasEmbeddedServerLocked()) {
+                    return@withContext LOCAL_API_ERR_UNSUPPORTED
                 }
-                RuntimeLogBuffer.log("local-api", "Start failed on $bindHost:$port (code=$boundPort)")
+                val trimmedKey = key.trim()
+                val bindHost = localApiBindHost(lanEnabled)
+                // Zero-reload listener upgrade from silent internal 127.0.0.1 to user-exposed endpoint.
+                val boundPort = rebindLocalApiNative(bindHost, port, trimmedKey)
+                if (boundPort > 0) {
+                    localApiUserExposed = true
+                    pendingSilentLoopbackDowngrade = false
+                    activeLocalApiKey = trimmedKey
+                    internalLoopbackPort = boundPort
+                    internalLoopbackToken = try { localApiInternalTokenNative().trim() } catch (_: Exception) { internalLoopbackToken }
+                    publishLocalApiRunningState(boundPort, bindHost)
+                    RuntimeLogBuffer.log(
+                        "local-api",
+                        "Listening on http://$bindHost:$boundPort/v1 (lan=$lanEnabled, auth=${trimmedKey.isNotEmpty()})"
+                    )
+                } else {
+                    localApiUserExposed = false
+                    resetLocalApiState(stopService = true)
+                    if (hasEmbeddedServerLocked()) {
+                        ensureSilentLoopbackListenerLocked()
+                    }
+                    RuntimeLogBuffer.log("local-api", "Start failed on $bindHost:$port (code=$boundPort)")
+                }
+                boundPort
             }
-            boundPort
         }
 
     /**
@@ -2924,8 +3171,13 @@ class LlamaEngine private constructor(
         port: Int = _localApiPort.value.takeIf { it > 0 } ?: DEFAULT_LOCAL_API_PORT,
         key: String = activeLocalApiKey,
     ): Int =
-        withContext(llamaDispatcher) {
-            rebindLocalApiOnDispatcher(lanEnabled = lanEnabled, port = port, key = key)
+        withDualStackLlmLease(
+            isTargetMoe = loadedModelIsMoe,
+            exposingExternalApi = true,
+        ) {
+            withContext(llamaDispatcher) {
+                rebindLocalApiOnDispatcher(lanEnabled = lanEnabled, port = port, key = key)
+            }
         }
 
     private fun rebindLocalApiOnDispatcher(
@@ -2976,19 +3228,24 @@ class LlamaEngine private constructor(
     }
 
     suspend fun restartLocalApiForLanChange(lanEnabled: Boolean): Int =
-        withContext(llamaDispatcher) {
-            if (!nativeLoaded || _nativeCallTimedOut || !localApiUserExposed) return@withContext 0
-            val currentPort = localApiPortNative()
-            if (currentPort <= 0) {
-                localApiUserExposed = false
-                resetLocalApiState(stopService = true)
-                return@withContext 0
+        withDualStackLlmLease(
+            isTargetMoe = loadedModelIsMoe,
+            exposingExternalApi = true,
+        ) {
+            withContext(llamaDispatcher) {
+                if (!nativeLoaded || _nativeCallTimedOut || !localApiUserExposed) return@withContext 0
+                val currentPort = localApiPortNative()
+                if (currentPort <= 0) {
+                    localApiUserExposed = false
+                    resetLocalApiState(stopService = true)
+                    return@withContext 0
+                }
+                rebindLocalApiOnDispatcher(
+                    lanEnabled = lanEnabled,
+                    port = currentPort,
+                    key = activeLocalApiKey,
+                )
             }
-            rebindLocalApiOnDispatcher(
-                lanEnabled = lanEnabled,
-                port = currentPort,
-                key = activeLocalApiKey,
-            )
         }
 
     suspend fun localApiInternalToken(): String = withContext(llamaDispatcher) {
@@ -3433,6 +3690,7 @@ class LlamaEngine private constructor(
                         loadedElasticResize = false
                         loadedMemoryBudgetMb = 0
                         loadedKvPaged = false
+                        loadedDraftFamily = null
                         loadedContextSize = 0
                         loadedRequestedContextSize = 0
                         _readyForSystemPrompt = false

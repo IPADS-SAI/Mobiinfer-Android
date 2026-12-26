@@ -33,6 +33,30 @@ internal inline fun imageNativeInitError(unavailable: () -> String, initNative: 
         ImageState.Error(e)
     }
 
+/**
+ * Runs ImageGen native initialization behind a two-stage ARM64 CPU capability gate:
+ * 1. Pre-`dlopen` check against `/proc/cpuinfo` so unsupported CPUs fail cleanly
+ *    before `System.loadLibrary("imagegen")` is even attempted.
+ * 2. Authoritative post-`dlopen` kernel `getauxval(AT_HWCAP)` check inside
+ *    baseline-compiled `libimagegen.so` before runtime setup or `sdcpp` init.
+ */
+internal inline fun imageNativeInitWithCpuGate(
+    unavailable: () -> String,
+    preLoadCpuUnsupportedReason: () -> String?,
+    loadLibrary: () -> Unit,
+    nativeCpuUnsupportedReason: () -> String?,
+    configureRuntime: () -> Unit,
+): ImageState = imageNativeInitError(unavailable) {
+    preLoadCpuUnsupportedReason()?.let { reason ->
+        throw UnsupportedOperationException(reason)
+    }
+    loadLibrary()
+    nativeCpuUnsupportedReason()?.let { reason ->
+        throw UnsupportedOperationException(reason)
+    }
+    configureRuntime()
+} ?: ImageState.Initialized
+
 /** Every input to native initialization belongs to the shared engine, not its last caller. */
 internal data class ImageModelSession(
     val modelId: String,
@@ -67,6 +91,8 @@ internal data class ImageModelSession(
 sealed class ImageState {
     object Uninitialized : ImageState()
     object Initializing : ImageState()
+    /** Native runtime is idle. No diffusion model has been loaded yet. */
+    object Initialized : ImageState()
     object LoadingModel : ImageState()
     object Ready : ImageState()
     object Generating : ImageState()
@@ -315,6 +341,7 @@ class ImageEngine private constructor(
     @Volatile
     private var hexagonArchReason: String = ""
 
+    private external fun nativeCheckCpuSupport(): String?
     private external fun nativeConfigureRuntime(filesDir: String, adspLibDir: String)
     private external fun nativeInit(
         diffusionModelPath: String, llmPath: String, vaePath: String,
@@ -409,36 +436,49 @@ class ImageEngine private constructor(
         } else {
             val appCtx = requireNotNull(context)
             imageScope.launch {
-                val error = imageNativeInitError({ appCtx.getString(R.string.imagegen_native_unavailable) }) {
-                    check(_state.value is ImageState.Uninitialized)
-                    _state.value = ImageState.Initializing
-                    // Load first: nativeConfigureRuntime lives in libimagegen.so.
-                    // All Hexagon / sdcpp runtime knobs (hostbuf, conv2d, parallel
-                    // load, capacity margin, TE cut stride, segment profiling, mbuf)
-                    // are passed explicitly via imagegen_init_v2() without mutating
-                    // process-global GGML_HEXAGON_* environment variables.
-                    Log.i(TAG, "Loading native library for image generation...")
-                    System.loadLibrary("imagegen")
-                    val (hexArch, archReason) = hexagonArchForDevice()
-                    resolvedHexagonArch = hexArch
-                    hexagonArchReason = archReason
-                    // Configure runtime log path and idempotently merge ADSP_LIBRARY_PATH
-                    // once per process without touching GGML_HEXAGON_* env vars.
-                    synchronized(nativeEnvLock) {
-                        if (!nativeEnvConfigured) {
-                            nativeConfigureRuntime(
-                                appCtx.filesDir.absolutePath,
-                                appCtx.applicationInfo.nativeLibraryDir,
-                            )
-                            nativeEnvConfigured = true
+                val result = imageNativeInitWithCpuGate(
+                    unavailable = { appCtx.getString(R.string.imagegen_native_unavailable) },
+                    preLoadCpuUnsupportedReason = {
+                        check(_state.value is ImageState.Uninitialized)
+                        _state.value = ImageState.Initializing
+                        CpuFeatures.imageGenCpuUnsupportedReason()
+                    },
+                    loadLibrary = {
+                        // Load first: nativeCheckCpuSupport and nativeConfigureRuntime live
+                        // in libimagegen.so (itself compiled as baseline armv8-a). All Hexagon
+                        // and sdcpp runtime knobs (hostbuf, conv2d, parallel load, capacity
+                        // margin, TE cut stride, segment profiling, mbuf) are passed explicitly
+                        // via imagegen_init_v2() without mutating process-global GGML_HEXAGON_*
+                        // environment variables.
+                        Log.i(TAG, "Loading native library for image generation...")
+                        System.loadLibrary("imagegen")
+                    },
+                    nativeCpuUnsupportedReason = { nativeCheckCpuSupport() },
+                    configureRuntime = {
+                        val (hexArch, archReason) = hexagonArchForDevice()
+                        resolvedHexagonArch = hexArch
+                        hexagonArchReason = archReason
+                        // Configure runtime log path and idempotently merge ADSP_LIBRARY_PATH
+                        // once per process without touching GGML_HEXAGON_* env vars.
+                        synchronized(nativeEnvLock) {
+                            if (!nativeEnvConfigured) {
+                                nativeConfigureRuntime(
+                                    appCtx.filesDir.absolutePath,
+                                    appCtx.applicationInfo.nativeLibraryDir,
+                                )
+                                nativeEnvConfigured = true
+                            }
                         }
-                    }
-                    nativeSetProgressListener(bridge)
-                    Log.i(TAG, "Imagegen native library loaded")
-                }
-                if (error != null) {
-                    Log.e(TAG, "Failed to load native library", error.exception)
-                    _state.value = error
+                        nativeSetProgressListener(bridge)
+                        Log.i(TAG, "Imagegen native library loaded")
+                    },
+                )
+                // A busy chat can reject the first draw after dlopen. Publish
+                // idle before waking awaitInitialized(), even if loadModel()
+                // never runs, so the next request can acquire either stack.
+                _state.value = result
+                if (result is ImageState.Error) {
+                    Log.e(TAG, "Failed to load native library", result.exception)
                 }
             }.also { job ->
                 job.invokeOnCompletion { cause ->

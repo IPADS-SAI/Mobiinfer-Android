@@ -1,11 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <!-- Qwen4-35B-A3B Pure-NPU 5-Stufen Zero-K-Quant Modellbeschreibungen -->
-    <string name="model_desc_qwen4_iq2_nl_g16">Pure-NPU IQ2_NL_G16 Zero-K-Quant-Stufe (Hexagon-nativer dichter Backbone + 40-schichtige IQ2_NL_G16-Experten + DFlash2-Q4_0-Entwurf + Vision-Projektor, ~24,3 GB; am schnellsten &amp; geringster Speicherbedarf).</string>
-    <string name="model_desc_qwen4_mix23">Pure-NPU Mix23 (IQ2+IQ3) Hybrid-Zero-K-Quant-Stufe (28 IQ2_NL_G16- + 12 sensible IQ3_NL_G16-Expertenschichten + DFlash2-Q4_0-Entwurf + Vision-Projektor, ~25,5 GB; kompakte Hybridstufe aus IQ2+IQ3).</string>
-    <string name="model_desc_qwen4_iq3_nl_g16">Pure-NPU IQ3_NL_G16 empfohlene Zero-K-Quant-Stufe (Hexagon-nativer dichter Backbone + 40-schichtige IQ3_NL_G16-Experten + DFlash2-Q4_0-Entwurf + Vision-Projektor, ~28,3 GB; FP16-nahe Genauigkeit bei 33–35 t/s).</string>
-    <string name="model_desc_qwen4_iq4_nl">Pure-NPU IQ4_NL Zero-K-Quant-Stufe (Hexagon-nativer dichter Backbone + 40-schichtige IQ4_NL-Experten + DFlash2-Q4_0-Entwurf + Vision-Projektor, ~32,3 GB; hohe Präzision, empfohlen für Geräte mit 16 GB+ RAM).</string>
-    <string name="model_desc_qwen4_iq5_nl_g16">Pure-NPU IQ5_NL_G16 Flaggschiff-Zero-K-Quant-Stufe (dichter IQ5_NL_G16-PLE-Backbone + 40-schichtige IQ5_NL_G16-Experten + DFlash2-Q4_0-Entwurf + Vision-Projektor, ~38,9 GB; maximale Intelligenz, empfohlen für Geräte mit 16 GB+ RAM).</string>
+    <string name="model_desc_qwen4_iq2_nl_g16">Pure-NPU IQ2_NL_G16 schnell: Zero-K-Quant + DFlashSpine + Vision, geringster RAM-Bedarf.</string>
+    <string name="model_desc_qwen4_mix23">Pure-NPU Mix23 Hybrid: 28 IQ2- + 12 IQ3-Expertenschichten + DFlashSpine + Vision.</string>
+    <string name="model_desc_qwen4_iq3_nl_g16">Pure-NPU IQ3_NL_G16 empfohlen: Zero-K-Quant + DFlashSpine + Vision, FP16-nahe Präzision.</string>
+    <string name="model_desc_qwen4_iq4_nl">Pure-NPU IQ4_NL hoch: Zero-K-Quant + DFlashSpine + Vision, ideal für 16 GB+ RAM.</string>
+    <string name="model_desc_qwen4_iq5_nl_g16">Pure-NPU IQ5_NL_G16 Flaggschiff: Zero-K-Quant + DFlashSpine + Vision, Max IQ für 16 GB+ RAM.</string>
 
     <!-- Pure-NPU Quantisierungsstufen-Labels -->
     <string name="model_tier_iq2_pure_npu">IQ2 Schnell</string>
@@ -13,6 +13,13 @@
     <string name="model_tier_iq3_pure_npu">IQ3 Empfohlen</string>
     <string name="model_tier_iq4_pure_npu">IQ4 Hoch</string>
     <string name="model_tier_iq5_pure_npu">IQ5 Max IQ</string>
+
+    <!-- Veraltete Legacy-K-Quant-Labels (nur bei vorhandenen lokalen Dateien in der Qwen4-Karte sichtbar) -->
+    <string name="model_tier_q2k_retired">Q2_K Veraltet</string>
+    <string name="model_tier_q3k_retired">Q3_K Veraltet</string>
+    <string name="model_tier_q40_retired">Q4_0 Veraltet</string>
+    <string name="model_tier_gsq_rco_retired">GSQ Veraltet</string>
+    <string name="model_tier_q4k_retired">Q4_K Veraltet</string>
 
     <!-- Veraltete Legacy-K-Quant-Qwen4-Stufen (für Upgrade-Kompatibilität erhalten) -->
     <string name="model_desc_qwen4_q2k_retired">Veraltet (durch Pure-NPU IQ2 / Mix23 ersetzt): vorhandene lokale Gewichte laufen weiterhin, oder tippe auf Löschen, um ~25,5 GB Speicher freizugeben.</string>
