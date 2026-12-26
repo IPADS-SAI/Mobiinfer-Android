@@ -46,9 +46,11 @@ import com.mobiinfer.demo.tools.AgentToolsCoordinator
 import com.mobiinfer.demo.tools.AgentToolsEngine
 import com.mobiinfer.demo.tools.AgentToolsProtocol
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.onCompletion
@@ -170,11 +172,15 @@ class MainActivity : AppCompatActivity() {
     /** Single source of truth for the model currently resident in [LlamaEngine]. */
     private val loadedModelId: String?
         get() = LlamaEngine.loadedModelId
+
+    private class InlineDownload(val id: Long, val modelId: String) {
+        var preflightInProgress = false
+    }
+
     private var pendingPrompt: String? = null
     private var pendingDocument: DocumentTextExtractor.ExtractedDocument? = null
-    private var downloadPromptId: Long = -1L
-    private var downloadModelId: String? = null
-    private var inlinePreflightInProgress = false
+    private var inlineDownload: InlineDownload? = null
+    private var inlineSendJob: Job? = null
     private var pendingImageRequest: ImageRequest? = null
     private var onDownloadNotificationReady: ((Boolean) -> Unit)? = null
     private val downloadNotificationPrompt = DownloadNotificationPrompt(this) { proceed ->
@@ -799,7 +805,9 @@ class MainActivity : AppCompatActivity() {
             cancelDownloadPrompt()
         }
         chatAdapter.setOnDownloadPause {
-            ModelDownloadService.pause(this)
+            if (isInlineDownloading && inlineDownload?.modelId == ModelDownloadController.runningModelId()) {
+                ModelDownloadService.pause(this)
+            }
         }
         chatAdapter.setOnDownloadResume {
             startInlineDownload()
@@ -913,6 +921,27 @@ class MainActivity : AppCompatActivity() {
         generationJob = null
     }
 
+    // Message IDs restart in each conversation. Detach the inline card and
+    // pending send before replacing the list, leaving any service download alone.
+    private fun detachInlineSend() {
+        val job = inlineSendJob
+        if (job == null && inlineDownload == null) return
+        if (job != null) {
+            inlineSendJob = null
+            job.cancel()
+            isInlineModelLoad = false
+            chatAdapter.clearActiveAiMessage()
+        }
+        removeDownloadPrompt()
+        isInlineDownloading = false
+        pendingPrompt = null
+        pendingDocument = null
+        pendingImageRequest = null
+        if (chatMediaCoordinatorDelegate.isInitialized()) {
+            chatMediaCoordinator.clearPendingMedia()
+        }
+    }
+
     private fun cancelImageJob() {
         if (imageToolCoordinatorDelegate.isInitialized()) {
             imageToolCoordinator.cancelImageJob()
@@ -937,6 +966,7 @@ class MainActivity : AppCompatActivity() {
         // the new chat's input stays disabled until it finishes). The draw goes
         // with it: its result would otherwise land in the new conversation.
         cancelBottomSettleAnchor()
+        detachInlineSend()
         cancelActiveGeneration()
         cancelActiveImagePrefill()
         cancelImageJob()
@@ -1245,6 +1275,7 @@ class MainActivity : AppCompatActivity() {
             prepareDetachCurrent = {
                 // Detach and silence the doomed conversation immediately so
                 // neither onStop() nor openConversation() can re-save it.
+                detachInlineSend()
                 cancelActiveGeneration()
                 cancelActiveImagePrefill()
                 cancelImageJob()
@@ -1564,6 +1595,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun clearChatUI() {
+        detachInlineSend()
         cancelBottomSettleAnchor()
         messages.clear()
         val selectedModel = LlamaEngine.getSelectedModel(applicationContext)
@@ -1583,10 +1615,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun clearChat() {
+        val token = conversationLoadToken
         lifecycleScope.launch(Dispatchers.IO) {
             try {
                 engine.clearContext()
                 withContext(Dispatchers.Main) {
+                    if (token != conversationLoadToken) return@withContext
                     clearChatUI()
                     persistCurrentConversation()
                     Toast.makeText(this@MainActivity, R.string.clear_chat_toast, Toast.LENGTH_SHORT).show()
@@ -2410,15 +2444,15 @@ class MainActivity : AppCompatActivity() {
     private fun showDownloadPrompt(model: ModelInfo = LlamaEngine.getSelectedModel(applicationContext)) {
         removeDownloadPrompt()
         val id = messageIdCounter++
-        downloadPromptId = id
-        downloadModelId = model.id
+        val card = InlineDownload(id, model.id)
+        inlineDownload = card
         messages.add(ChatMessage.ModelDownloadPrompt(id = id, modelName = model.displayName))
         chatAdapter.submitList(messages.toList()) { scrollToBottom() }
         lifecycleScope.launch {
             val snapshot = withContext(Dispatchers.IO) {
                 LlamaEngine.partialDownloadProgress(applicationContext, model)
             }
-            if (downloadPromptId != id || isInlineDownloading) return@launch
+            if (inlineDownload !== card || isInlineDownloading) return@launch
             val paused = (ModelDownloadController.status.value as? ModelDownloadController.Status.Paused)
                 ?.takeIf { it.modelId == model.id }?.progress
             (snapshot ?: paused)?.let(::showPausedDownload)
@@ -2442,7 +2476,8 @@ class MainActivity : AppCompatActivity() {
         status: String? = null,
         paused: Boolean = false
     ) {
-        val index = messages.indexOfFirst { it.id == downloadPromptId }
+        val card = inlineDownload ?: return
+        val index = messages.indexOfFirst { it.id == card.id }
         if (index < 0) return
         val current = messages[index] as? ChatMessage.ModelDownloadPrompt ?: return
         messages[index] = current.copy(
@@ -2457,15 +2492,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun removeDownloadPrompt() {
-        if (downloadPromptId < 0) return
+        val card = inlineDownload ?: return
+        inlineDownload = null
         chatAdapter.clearActiveDownload()
-        removeMessage(downloadPromptId)
-        downloadPromptId = -1L
-        downloadModelId = null
+        removeMessage(card.id)
     }
 
     private fun cancelDownloadPrompt() {
-        if (isInlineDownloading) return
+        if (inlineDownload == null || isInlineDownloading) return
         removeDownloadPrompt()
         pendingPrompt?.let { etInput.setText(it) }
         pendingPrompt = null
@@ -2482,17 +2516,19 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startInlineDownload() {
-        val modelId = downloadModelId ?: return
+        val card = inlineDownload ?: return
+        val modelId = card.modelId
         if (ModelDownloadController.isRunning && ModelDownloadController.runningModelId() != modelId) {
             Toast.makeText(this, R.string.toast_downloading, Toast.LENGTH_SHORT).show()
             return
         }
-        if (inlinePreflightInProgress) return
-        inlinePreflightInProgress = true
-        val promptId = downloadPromptId
+        if (card.preflightInProgress) return
+        card.preflightInProgress = true
+        fun ownsCard() = !isDestroyed && !isFinishing && inlineDownload === card
         lifecycleScope.launch {
             try {
                 LlamaEngine.awaitBackendProbed()
+                if (!ownsCard()) return@launch
                 val resolved = ModelInfo.findModelFor(modelId, LlamaEngine.getActiveBackend())
                 if (resolved == null) {
                     if (!isDestroyed && !isFinishing) {
@@ -2507,18 +2543,13 @@ class MainActivity : AppCompatActivity() {
                 val spaceDecision = withContext(Dispatchers.IO) {
                     StoragePreflight.checkModelDownloadSpace(applicationContext, resolved)
                 }
-                if (isDestroyed || isFinishing || downloadPromptId != promptId || downloadModelId != modelId) {
-                    return@launch
-                }
+                if (!ownsCard()) return@launch
                 if (!spaceDecision.hasEnoughSpace) {
                     ChatDialogs.showInsufficientStorageDialog(this@MainActivity, resolved.displayName, spaceDecision)
                     return@launch
                 }
-                if (isDestroyed || isFinishing || downloadPromptId != promptId || downloadModelId != modelId) {
-                    return@launch
-                }
                 withDownloadNotification { proceed ->
-                    if (!proceed || downloadPromptId != promptId || downloadModelId != modelId) return@withDownloadNotification
+                    if (!proceed || !ownsCard()) return@withDownloadNotification
                     isInlineDownloading = true
                     updateDownloadPrompt(
                         downloading = true,
@@ -2526,7 +2557,7 @@ class MainActivity : AppCompatActivity() {
                         status = getString(R.string.download_preparing),
                         paused = false
                     )
-                    chatAdapter.setActiveDownload(downloadPromptId)
+                    chatAdapter.setActiveDownload(card.id)
                     enableInput(false)
                     ModelDownloadService.start(this@MainActivity, modelId)
                 }
@@ -2534,7 +2565,7 @@ class MainActivity : AppCompatActivity() {
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Download preflight failed for $modelId", e)
-                if (!isDestroyed && !isFinishing) {
+                if (ownsCard()) {
                     val msg = AppErrorFormatter.formatThrowable(
                         context = this@MainActivity,
                         throwable = e,
@@ -2544,7 +2575,7 @@ class MainActivity : AppCompatActivity() {
                     Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
                 }
             } finally {
-                inlinePreflightInProgress = false
+                card.preflightInProgress = false
             }
         }
     }
@@ -2558,23 +2589,23 @@ class MainActivity : AppCompatActivity() {
     /**
      * Mirrors the shared [ModelDownloadController] into the inline chat card.
      * Downloads started elsewhere (model manager) are ignored here because
-     * [downloadPromptId] is only set while a card exists.
+     * [inlineDownload] is only set while a card exists.
      */
     private fun observeDownloads() {
         lifecycleScope.launch {
             ModelDownloadController.status.collect { status ->
-                if (downloadPromptId < 0) return@collect
-                val modelId = downloadModelId ?: return@collect
+                val card = inlineDownload ?: return@collect
+                val modelId = card.modelId
                 when (status) {
                     is ModelDownloadController.Status.Idle -> Unit
                     is ModelDownloadController.Status.Running -> {
                         if (status.modelId == modelId) {
                             if (!isInlineDownloading) {
                                 isInlineDownloading = true
-                                chatAdapter.setActiveDownload(downloadPromptId)
+                                chatAdapter.setActiveDownload(card.id)
                             }
                             chatAdapter.updateDownloadProgress(
-                                downloadPromptId,
+                                card.id,
                                 status.fraction,
                                 status.message
                             )
@@ -2700,7 +2731,14 @@ class MainActivity : AppCompatActivity() {
             null
         }
 
-        lifecycleScope.launch(Dispatchers.IO) {
+        val token = conversationLoadToken
+        val sourceId = currentConversationId
+        val refresh = contextRefreshJob
+        val job = lifecycleScope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
+            val self = coroutineContext[Job]
+            // Only check UI ownership on Main, including in non-cancellable cleanup.
+            fun ownsSend() = inlineSendJob === self && token == conversationLoadToken &&
+                sourceId == currentConversationId && !isDestroyed && !isFinishing
             var placeholderId = -1L
             var imageMessageId: Long? = null
             try {
@@ -2712,6 +2750,7 @@ class MainActivity : AppCompatActivity() {
                 // The loading placeholder follows the user's turn so the chat
                 // order matches the already-loaded path.
                 withContext(Dispatchers.Main) {
+                    if (!ownsSend()) throw CancellationException("Conversation changed")
                     when {
                         pendingImage != null && preparedImage != null -> {
                             imageMessageId = chatMediaCoordinator.addImageUserMessage(
@@ -2751,7 +2790,8 @@ class MainActivity : AppCompatActivity() {
 
                 // Wait for any in-flight conversation context refresh before
                 // unloading/reloading so it cannot race with applyChatSystemPrompt().
-                contextRefreshJob?.join()
+                refresh?.join()
+                coroutineContext.ensureActive()
 
                 // A different model may still be loaded (selection is lazy), or a
                 // previous generation/load may have left the engine in Error with
@@ -2765,17 +2805,18 @@ class MainActivity : AppCompatActivity() {
                 }
                 val mmprojArg = mmprojFile?.takeIf { it.exists() }?.absolutePath
                 engine.loadModel(ggufFile.absolutePath, mmprojArg)
+                coroutineContext.ensureActive()
                 applyChatSystemPrompt()
 
                 // The lazy (re)load starts from an empty context. Replay the
                 // saved turns so follow-up messages keep the conversation
                 // context instead of silently forgetting it. Media also needs
                 // the history replayed before its image/audio prefill.
-                if (pendingText != null || pendingImage != null || pendingVideo != null) {
-                    restoreHistoryForCurrentConversation()
-                }
+                coroutineContext.ensureActive()
+                sourceId?.let { restoreConversationHistory(it) }
 
                 withContext(Dispatchers.Main) {
+                    if (!ownsSend()) return@withContext
                     isInlineModelLoad = false
                     chatAdapter.clearActiveAiMessage()
                     if (placeholderId >= 0) removeMessage(placeholderId)
@@ -2826,12 +2867,13 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
             } catch (e: CancellationException) {
-                isInlineModelLoad = false
                 throw e
             } catch (e: Exception) {
+                coroutineContext.ensureActive()
                 Log.e(TAG, "Inline model load failed", e)
                 runCatchingNonCancellation { engine.unloadModel() }
                 withContext(NonCancellable + Dispatchers.Main) {
+                    if (!ownsSend()) return@withContext
                     isInlineModelLoad = false
                     if (hadPendingRestore) pendingRestore = true
                     chatAdapter.clearActiveAiMessage()
@@ -2852,13 +2894,23 @@ class MainActivity : AppCompatActivity() {
                     showChatModelLoadError(e)
                 }
             } finally {
-                isInlineModelLoad = false
+                withContext(NonCancellable + Dispatchers.Main.immediate) {
+                    if (inlineSendJob === self) {
+                        inlineSendJob = null
+                        isInlineModelLoad = false
+                    }
+                }
             }
         }
+        inlineSendJob = job
+        job.start()
     }
 
     private suspend fun restoreHistoryForCurrentConversation() {
-        val id = currentConversationId ?: return
+        currentConversationId?.let { restoreConversationHistory(it) }
+    }
+
+    private suspend fun restoreConversationHistory(id: String) {
         // clearContext/restoreConversation require a ready engine. They are
         // called right after loadModel(), which sets that state on the llama
         // dispatcher - the StateFlow the UI collects has not caught up yet, so
@@ -3641,6 +3693,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        detachInlineSend()
         cancelBottomSettleAnchor()
         cancelActiveImagePrefill()
         clearStagedImage()
