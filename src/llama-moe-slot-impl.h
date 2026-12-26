@@ -2,15 +2,20 @@
 
 // Internal implementation header for llama_moe_slot_runtime.
 // Shared across the modular compilation units:
-//   - src/llama-moe-slot.cpp          (lifecycle, decode process(), public C++ API)
-//   - src/llama-moe-slot-io.cpp       (I/O thread pool, affinity, O_DIRECT/preadv, wave install)
-//   - src/llama-moe-slot-prefetch.cpp (background lookahead_expert_prefetch worker & queue)
-//   - src/llama-moe-slot-arena.cpp    (window arena, decode tensor binding, fixedva, resize, k8_reclaim)
-//   - src/llama-moe-slot-pool.cpp     (chunk_paging, chunk_pool_groups, global_pool)
-//   - src/llama-moe-slot-pf-delta.cpp (shared zero-evict Prefill/Decode routes, pf_delta_pool)
-//   - src/llama-moe-slot-pressure.cpp (pressure_step, slab_experiment, baseless_pool, release/restore)
-//   - src/llama-moe-slot-prefill.cpp  (prefill routing, install_pending_shared_pf, warm/pf workers, slot_manager)
-//   - src/llama-moe-slot-dsp.cpp      (DSP Stage-1/Stage-2 slot tables, full-resident identity preload/re-entry)
+//   - src/llama-moe-slot.cpp              (lifecycle, window resolution, map_custom callbacks, public C++ API)
+//   - src/llama-moe-slot-process.cpp      (per-layer demand slot planning, pending build/install, process())
+//   - src/llama-moe-slot-decode.cpp       (decode split-overlap Phase A/B, A2 deferred execution)
+//   - src/llama-moe-slot-prefill-exec.cpp (prefill split-overlap Phase A/B, chained prefill prefetch)
+//   - src/llama-moe-slot-lookahead.cpp    (L0 anchor/LUT/lookahead arming, momentum & prediction engine)
+//   - src/llama-moe-slot-step.cpp         (graph-step FIFO lifecycle, error rollback, spec_feedback, telemetry)
+//   - src/llama-moe-slot-io.cpp           (I/O thread pool, affinity, O_DIRECT/preadv, wave install)
+//   - src/llama-moe-slot-prefetch.cpp     (background lookahead_expert_prefetch worker & queue)
+//   - src/llama-moe-slot-arena.cpp        (window arena, decode tensor binding, fixedva, resize, k8_reclaim)
+//   - src/llama-moe-slot-pool.cpp         (chunk_paging, chunk_pool_groups, global_pool)
+//   - src/llama-moe-slot-pf-delta.cpp     (shared zero-evict Prefill/Decode routes, pf_delta_pool)
+//   - src/llama-moe-slot-pressure.cpp     (pressure_step, slab_experiment, baseless_pool, release/restore)
+//   - src/llama-moe-slot-prefill.cpp      (prefill routing, install_pending_shared_pf, warm/pf workers, slot_manager)
+//   - src/llama-moe-slot-dsp.cpp          (DSP Stage-1/Stage-2 slot tables, full-resident identity preload/re-entry)
 
 #include "llama-moe-slot.h"
 #include "llama.h"
@@ -2388,7 +2393,7 @@ struct llama_moe_slot_runtime::impl {
                                      const moe_handoff_context & trace_context);
     void process_enter_window_phase(int layer, layer_state & state);
     void process_clear_shared_decode(layer_state & state, int32_t n_rows);
-    inline void process_record_window_miss(layer_state & state);
+    void process_record_window_miss(layer_state & state);
     int process_build_demand_request(
         int layer, layer_state & state, bool window_mode, bool managed,
         llama_moe::shared_slot_cache * shared_decode, int32_t n_used,
@@ -2409,7 +2414,7 @@ struct llama_moe_slot_runtime::impl {
         moe_handoff_lock_scope & process_lock);
     void process_record_recall(int layer, const std::vector<uint8_t> & requested);
     void process_take_lookahead_hits(int layer, layer_state & state);
-    inline std::pair<int32_t, int32_t> process_compute_alloc_range(
+    std::pair<int32_t, int32_t> process_compute_alloc_range(
         const layer_state & state, bool window_mode, bool lookahead_step);
     bool process_prepare_keep_hints(int layer, layer_state & state, bool managed);
     bool process_record_recall_and_prepare_keep_hints(
@@ -2435,7 +2440,7 @@ struct llama_moe_slot_runtime::impl {
         const std::array<uint8_t, 512> * exp_min_row, int n_unique, int32_t n_rows, int32_t n_used,
         bool shared_decode, int32_t eff_pf_depth, size_t io_needed_count,
         const moe_handoff_context & trace_context, moe_handoff_lock_scope & process_lock);
-    inline void process_accumulate_pending_runs(const layer_state & state);
+    void process_accumulate_pending_runs(const layer_state & state);
     void process_lookahead_predictions(int layer, layer_state & state,
                                        const ggml_tensor * lookahead_pred, int32_t eff_pf_depth,
                                        int32_t n_rows, const moe_handoff_context & trace_context);
