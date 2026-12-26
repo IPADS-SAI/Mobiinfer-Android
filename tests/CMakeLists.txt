@@ -399,6 +399,11 @@ llama_build_and_test(test-mtmd-c-api.c)
 target_link_libraries(${LLAMA_TEST_NAME} PRIVATE mtmd)
 unset(LLAMA_TEST_NAME)
 
+set(LLAMA_TEST_NAME test-mtmd-image-preproc)
+llama_build_and_test(test-mtmd-image-preproc.cpp)
+target_link_libraries(${LLAMA_TEST_NAME} PRIVATE mtmd)
+unset(LLAMA_TEST_NAME)
+
 # GGUF model data fetcher library for tests that need real model metadata
 # Only compile when cpp-httplib has SSL support (CPPHTTPLIB_OPENSSL_SUPPORT)
 if (TARGET cpp-httplib)
@@ -443,6 +448,23 @@ add_executable(test-vulkan-pipeline test-vulkan-pipeline.cpp)
 target_link_libraries(test-vulkan-pipeline PRIVATE Threads::Threads)
 llama_test(test-vulkan-pipeline)
 set_tests_properties(test-vulkan-pipeline PROPERTIES TIMEOUT 30)
+
+add_executable(test-vulkan-uma test-vulkan-uma.cpp)
+target_compile_features(test-vulkan-uma PRIVATE cxx_std_17)
+llama_test(test-vulkan-uma)
+set_tests_properties(test-vulkan-uma PROPERTIES TIMEOUT 30)
+
+# Exercise actual pinned transfers and dispatches only with a linked Vulkan backend.
+if (TARGET ggml-vulkan AND NOT GGML_BACKEND_DL)
+    add_executable(test-vulkan-uma-async test-vulkan-uma-async.cpp)
+    target_compile_features(test-vulkan-uma-async PRIVATE cxx_std_17)
+    target_link_libraries(test-vulkan-uma-async PRIVATE ggml-vulkan ggml-base)
+    add_test(NAME test-vulkan-uma-async COMMAND test-vulkan-uma-async)
+    add_test(NAME test-vulkan-uma-transfer COMMAND test-vulkan-uma-async)
+    set_tests_properties(test-vulkan-uma-transfer PROPERTIES ENVIRONMENT "GGML_VK_ASYNC_USE_TRANSFER_QUEUE=1")
+    set_tests_properties(test-vulkan-uma-async test-vulkan-uma-transfer PROPERTIES
+        SKIP_RETURN_CODE 77 TIMEOUT 120 RESOURCE_LOCK vulkan)
+endif()
 
 add_executable(test-moe-ready test-moe-ready.cpp)
 target_link_libraries(test-moe-ready PRIVATE Threads::Threads)
@@ -1193,6 +1215,7 @@ set(MOBI_L0_CTESTS
     test-moe-step
     test-moe-unmap-state
     test-moe-wt3-opt
+    test-mtmd-image-preproc
     test-opbuf-mask
     test-paged-kv-cache
     test-perf-timer-mid-decode-sync
@@ -1227,6 +1250,9 @@ set(MOBI_L0_CTESTS
     test-spec-io-adaptive
     test-spec-runtime-config
     test-vulkan-pipeline
+    test-vulkan-uma
+    test-vulkan-uma-async
+    test-vulkan-uma-transfer
 )
 
 # Non-bug sanitizer-environment exclusions (all covered by non-ASAN `mobi-l0` host job):

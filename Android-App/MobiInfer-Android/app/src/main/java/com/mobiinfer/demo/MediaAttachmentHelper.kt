@@ -24,7 +24,16 @@ internal data class PreparedImage(
     val bitmap: Bitmap,
     val info: String,
     val preparationMs: Long,
-)
+    val rawRgbBytes: ByteArray? = null,
+    val rawRgbWidth: Int = 0,
+    val rawRgbHeight: Int = 0,
+) {
+    val hasRawRgb: Boolean
+        get() = rawRgbBytes != null &&
+            rawRgbWidth > 0 &&
+            rawRgbHeight > 0 &&
+            rawRgbBytes.size.toLong() == rawRgbWidth.toLong() * rawRgbHeight.toLong() * 3L
+}
 
 /**
  * Lightweight decoded preview and metadata for an image staged in the composer.
@@ -661,7 +670,79 @@ internal object MediaAttachmentHelper {
         return transformed
     }
 
-    fun prepareImage(context: Context, uri: Uri, prompt: String): PreparedImage {
+    private const val RGB_EXTRACT_STRIP_ROWS = 256
+
+    internal fun shouldExtractDirectRgb(action: ImageEncodeAction, preferRawRgb: Boolean): Boolean =
+        preferRawRgb && action == ImageEncodeAction.REENCODE_JPEG
+
+    internal fun packArgbRowSliceToRgb(
+        argbPixels: IntArray,
+        pixelCount: Int,
+        outRgb: ByteArray,
+        outByteOffset: Int,
+    ) {
+        var dst = outByteOffset
+        for (i in 0 until pixelCount) {
+            val px = argbPixels[i]
+            outRgb[dst] = ((px ushr 16) and 0xFF).toByte()
+            outRgb[dst + 1] = ((px ushr 8) and 0xFF).toByte()
+            outRgb[dst + 2] = (px and 0xFF).toByte()
+            dst += 3
+        }
+    }
+
+    internal fun packArgbToRgb(argbPixels: IntArray, width: Int, height: Int): ByteArray {
+        require(width > 0 && height > 0) { "Invalid dimensions: ${width}x${height}" }
+        val pixelCount = width.toLong() * height.toLong()
+        require(pixelCount <= argbPixels.size.toLong()) {
+            "Pixel buffer too small (${argbPixels.size}) for ${width}x${height}"
+        }
+        val out = ByteArray((pixelCount * 3L).toInt())
+        packArgbRowSliceToRgb(argbPixels, pixelCount.toInt(), out, 0)
+        return out
+    }
+
+    private fun extractRgbBytes(bitmap: Bitmap): ByteArray {
+        val w = bitmap.width
+        val h = bitmap.height
+        val totalBytes = w.toLong() * h.toLong() * 3L
+        require(w > 0 && h > 0 && totalBytes <= Int.MAX_VALUE) {
+            "Invalid bitmap dimensions for RGB extraction: ${w}x${h}"
+        }
+        val argbBitmap = if (bitmap.config == Bitmap.Config.ARGB_8888) {
+            bitmap
+        } else {
+            bitmap.copy(Bitmap.Config.ARGB_8888, false)
+                ?: throw RuntimeException("Failed to convert bitmap to ARGB_8888")
+        }
+        try {
+            val out = ByteArray(totalBytes.toInt())
+            val stripRows = minOf(h, RGB_EXTRACT_STRIP_ROWS)
+            val stripBuf = IntArray(w * stripRows)
+            var y = 0
+            var outOffset = 0
+            while (y < h) {
+                val rows = minOf(stripRows, h - y)
+                argbBitmap.getPixels(stripBuf, 0, w, 0, y, w, rows)
+                val count = w * rows
+                packArgbRowSliceToRgb(stripBuf, count, out, outOffset)
+                outOffset += count * 3
+                y += rows
+            }
+            return out
+        } finally {
+            if (argbBitmap !== bitmap && !argbBitmap.isRecycled) {
+                argbBitmap.recycle()
+            }
+        }
+    }
+
+    fun prepareImage(
+        context: Context,
+        uri: Uri,
+        prompt: String,
+        preferRawRgb: Boolean = false,
+    ): PreparedImage {
         val startNs = System.nanoTime()
         val rawBytes = readBoundedImageBytes(context, uri)
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -689,6 +770,9 @@ internal object MediaAttachmentHelper {
 
         val previewBitmap: Bitmap
         val outBytes: ByteArray
+        var rawRgbBytes: ByteArray? = null
+        var rawRgbWidth = 0
+        var rawRgbHeight = 0
         val srcWidth: Int
         val srcHeight: Int
         val outWidth: Int
@@ -727,12 +811,22 @@ internal object MediaAttachmentHelper {
                 } else {
                     Bitmap.createScaledBitmap(oriented, scaledWidth, scaledHeight, true)
                 }
-                val stream = ByteArrayOutputStream()
-                val compressed = modelBitmap.compress(Bitmap.CompressFormat.JPEG, plan.jpegQuality, stream)
-                if (!compressed) {
-                    throw RuntimeException(context.getString(R.string.error_decode_image))
+                val encoded: ByteArray
+                if (shouldExtractDirectRgb(plan.action, preferRawRgb)) {
+                    // Direct RGB24 handoff to JNI mtmd_bitmap_init(): avoids
+                    // Bitmap.compress(JPEG) + native JPEG re-decode round-trip.
+                    rawRgbBytes = extractRgbBytes(modelBitmap)
+                    rawRgbWidth = scaledWidth
+                    rawRgbHeight = scaledHeight
+                    encoded = ByteArray(0)
+                } else {
+                    val stream = ByteArrayOutputStream()
+                    val compressed = modelBitmap.compress(Bitmap.CompressFormat.JPEG, plan.jpegQuality, stream)
+                    if (!compressed) {
+                        throw RuntimeException(context.getString(R.string.error_decode_image))
+                    }
+                    encoded = stream.toByteArray()
                 }
-                val encoded = stream.toByteArray()
                 if (modelBitmap !== oriented) {
                     modelBitmap.recycle()
                 }
@@ -765,13 +859,14 @@ internal object MediaAttachmentHelper {
             }
         }
 
+        val payloadKB = ((rawRgbBytes?.size ?: outBytes.size) / 1024)
         val prepMs = (System.nanoTime() - startNs) / 1_000_000
         Log.i(
             TAG,
-            "prepareImage: action=${plan.action} reason=${plan.reason} " +
+            "prepareImage: action=${plan.action} directRgb=${rawRgbBytes != null} reason=${plan.reason} " +
                 "src=${srcWidth}x${srcHeight} out=${outWidth}x${outHeight} " +
                 "exif=${plan.exifOrientation} inKB=${rawBytes.size / 1024} " +
-                "outKB=${outBytes.size / 1024} prepMs=$prepMs",
+                "outKB=$payloadKB prepMs=$prepMs",
         )
         val imageInfo = context.getString(
             R.string.image_info_scaled,
@@ -779,7 +874,7 @@ internal object MediaAttachmentHelper {
             srcHeight,
             outWidth,
             outHeight,
-            outBytes.size / 1024,
+            payloadKB,
         )
         return PreparedImage(
             prompt = prompt,
@@ -787,6 +882,9 @@ internal object MediaAttachmentHelper {
             bitmap = previewBitmap,
             info = imageInfo,
             preparationMs = prepMs,
+            rawRgbBytes = rawRgbBytes,
+            rawRgbWidth = rawRgbWidth,
+            rawRgbHeight = rawRgbHeight,
         )
     }
 

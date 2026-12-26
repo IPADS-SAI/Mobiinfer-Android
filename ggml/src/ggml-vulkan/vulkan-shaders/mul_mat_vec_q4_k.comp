@@ -22,8 +22,8 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint v_im, 
 
         const uint32_t scale_0_4_l = (scale4_u32 << 16) | scale0_u32;
         const uint32_t scale_0_4_h = (scale_0_4_l & 0xC0C0C0C0) >> 2;
-        const vec4 scale_0_4_l_f = vec4(unpack8(scale_0_4_l & 0x3F3F3F3F));
-        const vec4 scale8_f = vec4(unpack8((((scale8_u32 << 12) | scale8_u32) & 0x0F0F0F0F) | scale_0_4_h));
+        const vec4 scale_0_4_l_f = vec4(ggml_unpack_u8x4(scale_0_4_l & 0x3F3F3F3F));
+        const vec4 scale8_f = vec4(ggml_unpack_u8x4((((scale8_u32 << 12) | scale8_u32) & 0x0F0F0F0F) | scale_0_4_h));
 
         const FLOAT_TYPE sc0 = scale_0_4_l_f.x;
         const FLOAT_TYPE sc1 = scale_0_4_l_f.y;
@@ -42,10 +42,10 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint v_im, 
         const uint32_t qs64_u32_lo4 = qs64_u32 & 0x0F0F0F0F;
         const uint32_t qs64_u32_hi4 = (qs64_u32 >> 4) & 0x0F0F0F0F;
 
-        const vec4 qs0_lo4 = vec4(unpack8(qs0_u32_lo4));
-        const vec4 qs64_lo4 = vec4(unpack8(qs64_u32_lo4));
-        const vec4 qs0_hi4 = vec4(unpack8(qs0_u32_hi4));
-        const vec4 qs64_hi4 = vec4(unpack8(qs64_u32_hi4));
+        const vec4 qs0_lo4 = vec4(ggml_unpack_u8x4(qs0_u32_lo4));
+        const vec4 qs64_lo4 = vec4(ggml_unpack_u8x4(qs64_u32_lo4));
+        const vec4 qs0_hi4 = vec4(ggml_unpack_u8x4(qs0_u32_hi4));
+        const vec4 qs64_hi4 = vec4(ggml_unpack_u8x4(qs64_u32_hi4));
 
         const FLOAT_TYPE q4_0  = qs0_lo4.x;
         const FLOAT_TYPE q4_1  = qs0_lo4.y;
@@ -64,23 +64,36 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint v_im, 
         const FLOAT_TYPE q4_14 = qs64_hi4.z;
         const FLOAT_TYPE q4_15 = qs64_hi4.w;
 
-        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
-            vec4 by10 =  vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y1_idx) / 4    ]);
-            vec4 by132 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y1_idx) / 4 + 8]);
-            vec4 by20 =  vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y2_idx) / 4    ]);
-            vec4 by232 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y2_idx) / 4 + 8]);
-
-            const FLOAT_TYPE sx = fma(FLOAT_TYPE(by10.x),      q4_0,  fma(FLOAT_TYPE(by10.y),  q4_1,  fma(FLOAT_TYPE(by10.z),  q4_2,  FLOAT_TYPE(by10.w) *  q4_3)));
-            const FLOAT_TYPE sy = fma(FLOAT_TYPE(by132.x),     q4_4,  fma(FLOAT_TYPE(by132.y), q4_5,  fma(FLOAT_TYPE(by132.z), q4_6,  FLOAT_TYPE(by132.w) * q4_7)));
-            const FLOAT_TYPE sz = fma(FLOAT_TYPE(by20.x),      q4_8,  fma(FLOAT_TYPE(by20.y),  q4_9,  fma(FLOAT_TYPE(by20.z),  q4_10, FLOAT_TYPE(by20.w) *  q4_11)));
-            const FLOAT_TYPE sw = fma(FLOAT_TYPE(by232.x),     q4_12, fma(FLOAT_TYPE(by232.y), q4_13, fma(FLOAT_TYPE(by232.z), q4_14, FLOAT_TYPE(by232.w) * q4_15)));
-            const FLOAT_TYPE smin =
-                fma(FLOAT_TYPE(by10.x), sc2, fma(FLOAT_TYPE(by132.x), sc3, fma(FLOAT_TYPE(by20.x), sc6, fma(FLOAT_TYPE(by232.x), sc7,
-                fma(FLOAT_TYPE(by10.y), sc2, fma(FLOAT_TYPE(by132.y), sc3, fma(FLOAT_TYPE(by20.y), sc6, fma(FLOAT_TYPE(by232.y), sc7,
-                fma(FLOAT_TYPE(by10.z), sc2, fma(FLOAT_TYPE(by132.z), sc3, fma(FLOAT_TYPE(by20.z), sc6, fma(FLOAT_TYPE(by232.z), sc7,
-                fma(FLOAT_TYPE(by10.w), sc2, fma(FLOAT_TYPE(by132.w), sc3, fma(FLOAT_TYPE(by20.w), sc6,     FLOAT_TYPE(by232.w) * sc7)))))))))))))));
-            temp[j][n] = fma(dm.x, fma(sx, sc0, fma(sy, sc1, fma(sz, sc4, sw * sc5))), fma(-dm.y, smin, temp[j][n]));
+        // Workaround for Qualcomm Adreno 830 proprietary drivers (e.g. E031.47.18.21):
+        // vkCreateComputePipelines fails with VK_ERROR_UNKNOWN when specializing
+        // `[[unroll]] for (uint j = 0; j < NUM_COLS; ++j)` with NUM_COLS == 1, while
+        // removing [[unroll]] breaks NUM_COLS in 4..7. Specializing NUM_COLS == 1
+        // without a loop keeps all NUM_COLS 1..8 compiling cleanly across wg={64,256}.
+#define Q4_K_ACCUM_COL(COL_IDX)                                                                         \
+        {                                                                                               \
+            vec4 by10 =  vec4(data_b_v4[((COL_IDX)*p.batch_stride_b + b_offset + y1_idx) / 4    ]);     \
+            vec4 by132 = vec4(data_b_v4[((COL_IDX)*p.batch_stride_b + b_offset + y1_idx) / 4 + 8]);     \
+            vec4 by20 =  vec4(data_b_v4[((COL_IDX)*p.batch_stride_b + b_offset + y2_idx) / 4    ]);     \
+            vec4 by232 = vec4(data_b_v4[((COL_IDX)*p.batch_stride_b + b_offset + y2_idx) / 4 + 8]);     \
+            const FLOAT_TYPE sx = fma(FLOAT_TYPE(by10.x),      q4_0,  fma(FLOAT_TYPE(by10.y),  q4_1,  fma(FLOAT_TYPE(by10.z),  q4_2,  FLOAT_TYPE(by10.w) *  q4_3)));  \
+            const FLOAT_TYPE sy = fma(FLOAT_TYPE(by132.x),     q4_4,  fma(FLOAT_TYPE(by132.y), q4_5,  fma(FLOAT_TYPE(by132.z), q4_6,  FLOAT_TYPE(by132.w) * q4_7)));  \
+            const FLOAT_TYPE sz = fma(FLOAT_TYPE(by20.x),      q4_8,  fma(FLOAT_TYPE(by20.y),  q4_9,  fma(FLOAT_TYPE(by20.z),  q4_10, FLOAT_TYPE(by20.w) *  q4_11))); \
+            const FLOAT_TYPE sw = fma(FLOAT_TYPE(by232.x),     q4_12, fma(FLOAT_TYPE(by232.y), q4_13, fma(FLOAT_TYPE(by232.z), q4_14, FLOAT_TYPE(by232.w) * q4_15))); \
+            const FLOAT_TYPE smin =                                                                     \
+                fma(FLOAT_TYPE(by10.x), sc2, fma(FLOAT_TYPE(by132.x), sc3, fma(FLOAT_TYPE(by20.x), sc6, fma(FLOAT_TYPE(by232.x), sc7, \
+                fma(FLOAT_TYPE(by10.y), sc2, fma(FLOAT_TYPE(by132.y), sc3, fma(FLOAT_TYPE(by20.y), sc6, fma(FLOAT_TYPE(by232.y), sc7, \
+                fma(FLOAT_TYPE(by10.z), sc2, fma(FLOAT_TYPE(by132.z), sc3, fma(FLOAT_TYPE(by20.z), sc6, fma(FLOAT_TYPE(by232.z), sc7, \
+                fma(FLOAT_TYPE(by10.w), sc2, fma(FLOAT_TYPE(by132.w), sc3, fma(FLOAT_TYPE(by20.w), sc6,     FLOAT_TYPE(by232.w) * sc7))))))))))))))); \
+            temp[(COL_IDX)][n] = fma(dm.x, fma(sx, sc0, fma(sy, sc1, fma(sz, sc4, sw * sc5))), fma(-dm.y, smin, temp[(COL_IDX)][n])); \
         }
+        if (NUM_COLS == 1) {
+            Q4_K_ACCUM_COL(0u);
+        } else {
+            [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+                Q4_K_ACCUM_COL(j);
+            }
+        }
+#undef Q4_K_ACCUM_COL
     }
 }
 
