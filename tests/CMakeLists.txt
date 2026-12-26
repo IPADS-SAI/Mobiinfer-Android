@@ -1191,6 +1191,7 @@ set(MOBI_L0_CTESTS
     test-moe-step
     test-moe-unmap-state
     test-moe-wt3-opt
+    test-mtmd-image-preproc
     test-opbuf-mask
     test-paged-kv-cache
     test-perf-timer-mid-decode-sync
