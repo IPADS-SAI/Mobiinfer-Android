@@ -37,7 +37,8 @@ void server_context_impl::handle_sleeping_state(bool new_state) {
         SRV_INF("%s", "server is exiting sleeping state\n");
         if (!load_model(params_base)) {
             SRV_ERR("%s", "failed to reload model after sleeping; terminating server queue\n");
-            queue_tasks.terminate();
+            // start_loop() holds queue_tasks.mutex_tasks while invoking on_sleeping_state(false).
+            queue_tasks.terminate_locked();
             queue_results.wakeup();
             return;
         }

@@ -112,13 +112,17 @@ void server_queue::wait_until_no_sleep() {
         }
         QUE_DBG("%s", "waiting until no sleep\n");
         condition_tasks.wait(lock, [&]{
-            return !sleeping;
+            return !sleeping || terminated;
         });
     }
 }
 
 void server_queue::terminate() {
     std::unique_lock<std::mutex> lock(mutex_tasks);
+    terminate_locked();
+}
+
+void server_queue::terminate_locked() {
     running = false;
     terminated = true;
     condition_tasks.notify_all();

@@ -67,6 +67,10 @@ public:
     // end the start_loop routine
     void terminate();
 
+    // end the start_loop routine when the caller already holds mutex_tasks
+    // (e.g., inside on_sleeping_state callbacks invoked by start_loop)
+    void terminate_locked();
+
     // wake an idle start_loop iteration so update_slots() runs on the worker thread
     void wakeup();
 
