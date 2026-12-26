@@ -9,6 +9,7 @@ import android.util.Log
 import java.io.File
 import java.io.FileOutputStream
 import java.io.PrintWriter
+import java.io.Reader
 import java.io.StringWriter
 import java.security.MessageDigest
 import java.text.SimpleDateFormat
@@ -44,10 +45,11 @@ object DebugLogStore {
     @Volatile
     private var collectorThread: Thread? = null
 
-    @JvmStatic
     @Volatile
     private var appContext: Context? = null
 
+    @JvmStatic
+    @Synchronized
     fun install(context: Context) {
         val app = context.applicationContext
         appContext = app
@@ -56,8 +58,10 @@ object DebugLogStore {
 
         val previousHandler = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, error ->
-            if (isEnabled(app)) {
-                appendCrash(app, thread, error)
+            try {
+                if (isEnabled(app)) appendCrash(app, thread, error)
+            } catch (_: Throwable) {
+                // A logging failure must never prevent the system handler from running.
             }
             if (previousHandler != null) {
                 previousHandler.uncaughtException(thread, error)
@@ -68,9 +72,6 @@ object DebugLogStore {
         }
 
         if (isEnabled(app)) {
-            appendSessionHeader(app)
-            captureExitInfo(app)
-            captureCrashBuffer(app)
             startCollector(app)
         }
     }
@@ -80,18 +81,16 @@ object DebugLogStore {
         prefs(context).getBoolean(KEY_ENABLED, false)
 
     @JvmStatic
+    @Synchronized
     fun setEnabled(context: Context, enabled: Boolean) {
         val app = context.applicationContext
         prefs(app).edit().putBoolean(KEY_ENABLED, enabled).commit()
         if (enabled) {
             append(app, "===== debug logging enabled =====")
-            appendSessionHeader(app)
-            captureExitInfo(app)
-            captureCrashBuffer(app)
             startCollector(app)
         } else {
-            append(app, "===== debug logging disabled =====")
             stopCollector()
+            append(app, "===== debug logging disabled =====", allowDisabled = true)
         }
     }
 
@@ -183,7 +182,7 @@ object DebugLogStore {
             )
             try {
                 exit.traceInputStream?.bufferedReader()?.use { reader ->
-                    val trace = reader.readText().take(MAX_TRACE_CHARS)
+                    val trace = readTracePrefix(reader)
                     if (trace.isNotBlank()) append(context, trace)
                 }
             } catch (error: Throwable) {
@@ -191,6 +190,17 @@ object DebugLogStore {
             }
         }
         prefs.edit().putLong(KEY_LAST_EXIT_TIMESTAMP, newestTimestamp).apply()
+    }
+
+    internal fun readTracePrefix(reader: Reader): String {
+        val chars = CharArray(MAX_TRACE_CHARS)
+        var length = 0
+        while (length < chars.size) {
+            val count = reader.read(chars, length, chars.size - length)
+            if (count <= 0) break
+            length += count
+        }
+        return String(chars, 0, length)
     }
 
     private fun captureCrashBuffer(context: Context) {
@@ -228,7 +238,7 @@ object DebugLogStore {
 
     private fun readLogcat(vararg args: String): String =
         try {
-            val process = ProcessBuilder("logcat", "-d", *args, "-v", "threadtime")
+            val process = ProcessBuilder("logcat", "-d", "-t", "512", *args, "-v", "threadtime")
                 .redirectErrorStream(true)
                 .start()
             val text = process.inputStream.bufferedReader().use { it.readText() }
@@ -285,11 +295,25 @@ object DebugLogStore {
         collectorThread = Thread(
             {
                 try {
+                    // Startup and the settings switch both run on the UI thread.
+                    // Collect process history and the crash buffer here instead.
+                    try {
+                        if (collectorProcess === process && isEnabled(context)) {
+                            appendSessionHeader(context)
+                            captureExitInfo(context)
+                            captureCrashBuffer(context)
+                        }
+                    } catch (error: Exception) {
+                        Log.w(TAG, "Unable to capture debug history", error)
+                    }
                     val fold = RepeatingLineFold()
                     process.inputStream.bufferedReader().useLines { lines ->
-                        lines.forEach { line -> fold.accept(line)?.let { append(context, it) } }
+                        for (line in lines) {
+                            if (collectorProcess !== process) break
+                            fold.accept(line)?.let { append(context, it) }
+                        }
                     }
-                    fold.flush()?.let { append(context, it) }
+                    if (collectorProcess === process) fold.flush()?.let { append(context, it) }
                 } catch (_: Throwable) {
                     // Process destruction during shutdown is expected.
                 } finally {
@@ -436,6 +460,7 @@ object DebugLogStore {
     @JvmStatic
     fun dump(tag: String, text: String) {
         val context = appContext ?: return
+        if (!isEnabled(context)) return
         append(context, buildString {
             appendLine()
             appendLine("---- [$tag] ${timestamp()} ----")
@@ -443,10 +468,11 @@ object DebugLogStore {
         })
     }
 
-    private fun append(context: Context, text: String) {
+    private fun append(context: Context, text: String, allowDisabled: Boolean = false) {
         if (text.isEmpty()) return
         synchronized(writeLock) {
             try {
+                if (!allowDisabled && !isEnabled(context)) return
                 val file = logFile(context)
                 file.parentFile?.mkdirs()
                 FileOutputStream(file, true).use { output ->

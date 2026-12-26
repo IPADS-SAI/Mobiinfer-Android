@@ -8,10 +8,14 @@
 
 #include <jni.h>
 #include <android/log.h>
+#include <cstdlib>
+#include <dlfcn.h>
 #include <memory>
 #include <string>
 #include <vector>
 
+#include "android_env_guard.h"
+#include "android_openmp.h"
 #include "jni_guard.h"
 #include "voxcpm2_runtime.h"
 #include "llama.h"
@@ -132,6 +136,19 @@ Java_com_mobiinfer_demo_TtsEngine_nativeInitOmni(
                 g_runtime = nullptr;
             }
 
+            // Initialize KMP_BLOCKTIME=0 (without locking OMP_WAIT_POLICY=PASSIVE
+            // unless explicitly overridden to "0") before VoxCPM2/libomp initializes,
+            // matching LlamaEngine_init so TTS-first cold start does not leave
+            // libomp's process-wide default at 20 ms for idle or HTP/MoE threads.
+            if (!std::getenv("KMP_BLOCKTIME")) {
+                const auto kmp_pol = mobiinfer::android_apply_kmp_blocktime_init_value(
+                    mobiinfer::android_prop_get("debug.mobiinfer.kmp_blocktime"));
+                if (auto set_bt = reinterpret_cast<mobiinfer::ScopedOpenmpBlocktime::SetFn>(
+                        dlsym(RTLD_DEFAULT, "kmp_set_blocktime"))) {
+                    set_bt(kmp_pol.blocktime_ms);
+                }
+            }
+
             auto rt = std::make_unique<VoxCPM2Runtime>();
             if (!rt->init(baseLm, acoustic, /*n_gpu_layers=*/-1, /*use_gpu_backend=*/false)) {
                 LOG_E("nativeInitOmni: init failed: %s", rt->last_error().c_str());
@@ -166,6 +183,23 @@ Java_com_mobiinfer_demo_TtsEngine_nativeTtsGenerate(
             params.cfg_value           = cfgValue;
             params.inference_timesteps = timesteps;
             params.max_steps           = 200;
+
+            // VoxCPM2 runs 100% on CPU; activate bounded OpenMP barrier spin for
+            // this synthesis call unless debug.mobiinfer.kmp_blocktime overrides it,
+            // and restore 0 ms immediately on exit so idle periods incur zero spin.
+            const auto kmp_pol = mobiinfer::android_resolve_kmp_blocktime_init_policy(
+                mobiinfer::android_prop_get("debug.mobiinfer.kmp_blocktime"));
+            const auto set_bt = reinterpret_cast<mobiinfer::ScopedOpenmpBlocktime::SetFn>(
+                dlsym(RTLD_DEFAULT, "kmp_set_blocktime"));
+            const auto get_bt = reinterpret_cast<mobiinfer::ScopedOpenmpBlocktime::GetFn>(
+                dlsym(RTLD_DEFAULT, "kmp_get_blocktime"));
+            const mobiinfer::ScopedOpenmpBlocktime omp_bt_guard(
+                mobiinfer::android_openmp_can_spin(kmp_pol.explicit_override,
+                    mobiinfer::android_env_get("OMP_WAIT_POLICY")),
+                mobiinfer::kAndroidTtsActiveKmpBlocktimeMs,
+                kmp_pol.blocktime_ms,
+                set_bt,
+                get_bt);
 
             std::vector<float> waveform;
 

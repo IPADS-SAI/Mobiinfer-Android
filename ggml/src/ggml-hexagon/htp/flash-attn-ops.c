@@ -5265,7 +5265,7 @@ static __attribute__((noinline)) void fa_softmax_general(
                 fa_sfm_load_softcap_rows(my_row_buf0, my_row_buf1, s_ld_base, r1 / 2, kv_rows, factx->logit_softcap);
             } else {
                 size_t c = 0;
-                for (; c + 64 < kv_rows; c += 128) {
+                for (; c + 128 <= kv_rows; c += 128) {
                     size_t             ci0       = c / 64;
                     size_t             ci1       = ci0 + 1;
                     const __fp16 *     in_dtile0 = s_ld_base + ci0 * HMX_FP16_TILE_N_ELMS * 2;
@@ -5349,7 +5349,7 @@ static __attribute__((noinline)) void fa_softmax_general(
                 }
             } else {
                 size_t c = 0;
-                for (; c + 64 < kv_rows; c += 128) {
+                for (; c + 128 <= kv_rows; c += 128) {
                     size_t ci0 = c / 64;
                     size_t ci1 = ci0 + 1;
                     v_s_rowmax0 = Q6_Vhf_vmax_VhfVhf(v_s_rowmax0, my_row_buf0[ci0]);

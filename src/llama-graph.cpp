@@ -979,6 +979,7 @@ void llm_graph_result::reset() {
     t_dspine_sel_cand  = nullptr;
     t_dspine_sel_unary = nullptr;
     t_dspine_sel_gate  = nullptr;
+    t_dspine_tail_tokens.clear();
     t_embd        = nullptr;
     t_embd_pooled = nullptr;
     t_h_pre_norm  = nullptr;
@@ -1057,6 +1058,11 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
     }
     if (t_dspine_h_raw != nullptr) {
         ggml_set_output(t_dspine_h_raw);
+    }
+    for (ggml_tensor * t : t_dspine_tail_tokens) {
+        if (t != nullptr) {
+            ggml_set_output(t);
+        }
     }
     if (t_embd != nullptr) {
         ggml_set_output(t_embd);

@@ -1,4 +1,5 @@
 #include "moe-memory-fixture.h"
+#include "moe_qwen3_static.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -1610,7 +1611,117 @@ static void test_draft_zero_kv_and_mix23_alignment() {
           plan_mix23.ubatch, plan_mix23.batch, plan_mix23.prefill_banks);
 }
 
+static void test_qwen3_static_banks() {
+    using namespace mobiinfer;
+
+    // The tiled Q4_K_M bundle has 24 Q6_K and 24 Q4_K down projections,
+    // with both types occurring on each side of a two-session split.
+    MoeMemoryProbe p{};
+    p.budget_mb = 12600;
+    p.context_size = 16384;
+    p.phys_ram_bytes = 16LL * kGiB;
+    p.n_active_layers = 48;
+    p.n_expert = 128;
+    p.n_expert_used = 8;
+    p.is_hybrid_gdn = p.phase_reuse = p.chunk_paging = false;
+    p.kv_q8_0 = true;
+    p.resident_dense_bytes = 997554176;
+    p.layer0_bytes = 408 * kMiB;
+    p.total_expert_bytes = 24 * (408 + 360) * kMiB;
+    nlohmann::json entries = nlohmann::json::array();
+    for (int il = 0; il < 48; ++il) {
+        for (const char * family : {"ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"}) {
+            const bool down = std::string(family) == "ffn_down_exps";
+            const bool q6 = down && il % 2 == 0;
+            entries.push_back({{"layer", il}, {"tensor_family", family}, {"quant_type", q6 ? "Q6_K" : "Q4_K"},
+                               {"shape", {down ? 768 : 2048, down ? 2048 : 768, 128}},
+                               {"bytes_per_expert", q6 ? 1290240 : 884736}});
+        }
+    }
+    const auto pack = [](void *, const void *, int type, int64_t ne0, int64_t ne1) -> size_t {
+        if (ne0 * ne1 != 2048 * 768) return 0;
+        return type == GGML_TYPE_Q6_K ? 1376256 : 983040;
+    };
+    int handles[2] = {};
+    const auto a = reinterpret_cast<ggml_backend_dev_t>(&handles[0]);
+    const auto b = reinterpret_cast<ggml_backend_dev_t>(&handles[1]);
+    const auto legacy = moe_plan_memory(p);
+    p.layout = qwen3_static_layout(p, entries, a, nullptr, pack);
+    CHECK(p.layout.groups.size() == 4 && moe_plan_memory(p).bank_bytes == 528 * kMiB,
+          "Qwen3 single HTP requires four prefill banks");
+    p.layout = qwen3_static_layout(p, entries, a, b, pack);
+    const auto dual = moe_plan_memory(p);
+    CHECK(p.layout.groups.size() == 8 && dual.bank_bytes == 1056 * kMiB &&
+          dual.bank_bytes - legacy.bank_bytes == 648 * kMiB && dual.slot_bytes == 144 * kMiB,
+          "Qwen3 mixed down matrices and both HTP devices must be charged");
+    CHECK(dual.total_slots < legacy.total_slots && dual.estimated_bytes <= p.budget_mb * kDecMB,
+          "Qwen3 fixed pool must fit after accounting for all physical banks");
+    CHECK(qwen3_static_budget_mb(12600, 10743, p.phys_ram_bytes) == 9377 &&
+          qwen3_static_budget_mb(7800, 10743, p.phys_ram_bytes) == 7800 &&
+          qwen3_static_budget_mb(12600, 1800, p.phys_ram_bytes) == 0 &&
+          qwen3_static_budget_mb(12600, -1, p.phys_ram_bytes) == kMoeMinBudgetMb &&
+          qwen3_static_budget_mb(15000, 19000, 24 * kGiB) == 15000,
+          "Qwen3 respect both available memory and the requested upper bound");
+    // On the P0110 dual HTP build, MemAvailable needed about 250 ms to
+    // recover after unload. A real shortfall must still clamp at the deadline.
+    const int transient = qwen3_static_budget_mb(7800, 5885, p.phys_ram_bytes);
+    const int settled = qwen3_static_budget_mb(7800, 10681, p.phys_ram_bytes);
+    CHECK(transient == 4283 && qwen3_release_poll_ms(42, 7800, transient) == 25 &&
+          settled == 7800 && qwen3_release_poll_ms(250, 7800, settled) == 0,
+          "re-read only while a recent unload limits the Qwen3 window");
+    CHECK(qwen3_release_poll_ms(-1, 7800, transient) == 0 &&
+          qwen3_release_poll_ms(499, 7800, transient) == 1 &&
+          qwen3_release_poll_ms(500, 7800, transient) == 0 &&
+          qwen3_release_poll_ms(900, 7800, transient) == 0,
+          "Qwen3 release check must stop at its original deadline");
+    p.budget_mb = qwen3_static_budget_mb(12600, 10743, p.phys_ram_bytes);
+    const auto bounded = moe_plan_memory(p);
+    CHECK(bounded.total_slots < dual.total_slots && bounded.estimated_bytes <= p.budget_mb * kDecMB &&
+          qwen3_static_fits(p, bounded, bounded.total_slots, bounded.bank, bounded.prefill_banks),
+          "Qwen3 static window must shrink before model allocation");
+    CHECK(!qwen3_static_fits(p, bounded, 64, bounded.bank, bounded.prefill_banks) &&
+          !qwen3_static_fits(p, bounded, bounded.total_slots, bounded.bank, 2),
+          "Qwen3 explicit cache and bank overrides must respect the memory ceiling");
+    p.low_ram_slimming = true;
+    p.budget_mb = 3800;
+    const auto floor = moe_plan_memory(p);
+    CHECK(floor.total_slots == 8 && floor.estimated_bytes > p.budget_mb * kDecMB &&
+          !qwen3_static_fits(p, floor, floor.total_slots, floor.bank, floor.prefill_banks),
+          "a valid top-k window alone does not guarantee enough memory");
+    auto invalid = entries;
+    invalid[0]["layer"] = 1ULL << 32;
+    CHECK(qwen3_static_layout(p, invalid, a, b, pack).groups.empty(),
+          "oversize layer numbers must not wrap to a valid Qwen3 layer");
+    invalid = entries;
+    invalid[0]["shape"][1] = 768.25;
+    CHECK(qwen3_static_layout(p, invalid, a, b, pack).groups.empty(),
+          "fractional shapes must not reach the packer");
+    invalid = entries;
+    invalid[0].erase("tensor_family");
+    CHECK(qwen3_static_layout(p, invalid, a, b, pack).groups.empty() &&
+          qwen3_static_layout(p, entries, a, b, nullptr).groups.empty(),
+          "incomplete manifests and a missing packer use legacy accounting");
+    ++p.total_expert_bytes;
+    CHECK(qwen3_static_layout(p, entries, a, b, pack).groups.empty(),
+          "Qwen3 manifest must agree with the on-disk file lengths");
+    --p.total_expert_bytes;
+    p.layout = {};
+    p.layer0_bytes = 0;
+    const auto fallback = moe_plan_memory(p);
+    p.budget_mb = int((fallback.estimated_bytes + kDecMB - 1) / kDecMB);
+    CHECK(qwen3_static_fits(p, fallback, fallback.total_slots, fallback.bank, fallback.prefill_banks) &&
+          !qwen3_static_fits(p, fallback, fallback.total_slots, fallback.bank * 2, fallback.prefill_banks),
+          "Qwen3 legacy estimates can only cover the bank width used by the planner");
+    --p.budget_mb;
+    CHECK(!qwen3_static_fits(p, fallback, fallback.total_slots, fallback.bank, fallback.prefill_banks),
+          "Qwen3 legacy estimates must still charge prefill when layer zero is absent");
+    entries[0] = entries[1];
+    CHECK(qwen3_static_layout(p, entries, a, b, pack).groups.empty(),
+          "duplicate family must not publish a partial Qwen3 layout");
+}
+
 int main() {
+    test_qwen3_static_banks();
     test_nonpaged_elastic_startup();
     test_16g_verified_profiles();
     test_12g_and_low_budgets();

@@ -152,9 +152,11 @@ for ARCH in $ARCHS; do
         -o "$BIN"
 
     echo ">>> [$ARCH] Running Split-K HVX FA simulator parity suite <<<"
+    # hexagon-sim may exit zero even when the guest main() returned failure.
+    # Require the final guest verdict before auditing the generated code.
     "$HBIN/hexagon-sim" -m"$ARCH" "$BIN" 2>&1 | tee "$BIN.log"
-    if ! grep -Fq "test-fa-hvx-splitk-sim ($ARCH): ALL PASS!" "$BIN.log" || grep -Fq "FAIL [" "$BIN.log"; then
-        echo "ERROR: [$ARCH] failed or incomplete HVX FA suite" >&2
+    if ! grep -Fxq "test-fa-hvx-splitk-sim ($ARCH): ALL PASS!" "$BIN.log"; then
+        echo "ERROR [$ARCH]: missing successful Split-K parity verdict" >&2
         exit 1
     fi
 

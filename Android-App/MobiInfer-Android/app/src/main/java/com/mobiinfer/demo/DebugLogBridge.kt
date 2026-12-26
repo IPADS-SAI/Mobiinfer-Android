@@ -79,9 +79,7 @@ object DebugLogBridge {
      * exists in the debug source set.
      */
     fun dump(tag: String, text: String) {
-        // Debug builds also print a short marker to logcat; the full text goes
-        // to the on-device store, which is not drowned by the DSP driver.
-        Log.i(TAG, "[$tag] ${text.take(200).replace('\n', ' ')}")
+        // Prompts and generated replies belong only in the opt-in debug store.
         try {
             // DebugLogStore.dump(tag: String, text: String): Unit
             invoke(
