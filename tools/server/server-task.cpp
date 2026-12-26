@@ -2078,7 +2078,7 @@ bool server_prompt_cache::save(const server_prompt & prompt, llama_context * ctx
         return false;
     }
     for (const auto & state : states) {
-        if (state.tokens.get_common_prefix(prompt.tokens) == (int) prompt.tokens.size()) {
+        if (state.tokens.get_common_prefix(prompt.tokens) == prompt.tokens.size()) {
             SRV_INF("%s", " - prompt is already in the cache, skipping\n");
             return true;
         }
@@ -2120,9 +2120,9 @@ bool server_prompt_cache::save(const server_prompt & prompt, llama_context * ctx
     // Keep shorter, usable prefixes until the replacement is complete.
     const auto added = std::prev(states.end());
     for (auto it = states.begin(); it != added;) {
-        const int len = it->tokens.get_common_prefix(prompt.tokens);
-        if (len == (int) it->tokens.size()) {
-            SRV_WRN(" - removing obsolete cached prompt with length %d\n", len);
+        const size_t len = it->tokens.get_common_prefix(prompt.tokens);
+        if (len == it->tokens.size()) {
+            SRV_WRN(" - removing obsolete cached prompt with length %zu\n", len);
             it = states.erase(it);
         } else {
             ++it;
