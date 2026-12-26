@@ -2259,6 +2259,32 @@ int main() {
         CHECK(chunk_pager::resolve_repay_budget(110, 132, 103, 2u * chunk_b, chunk_b) == 110);
     }
 
+    SECTION("a long media graph can consume prefill headroom after the first loan");
+    {
+        // Qwen4, W=92, base=3, one growth chunk per layer. At 82K
+        // history the 272-row graph needed ~208 MiB even though only
+        // (272 - 256) rows contributed to the upfront elastic loan.
+        constexpr int64_t chunk_kb = 23 * 1728;
+        constexpr int64_t floor_kb = 1024 * 1024;
+        const int32_t chunks = pf_delta_missing_chunks(9, 23, 272, 8, 0, 0);
+        CHECK(chunks == 9);
+        const int64_t bank_kb = chunks * chunk_kb;
+        int64_t available = 1051 * 1024;
+        const auto reclaim_chunks = [&]() {
+            const size_t deficit = pf_delta_reclaim_bytes(available, floor_kb, bank_kb);
+            return (int64_t) ((deficit + chunk_kb * 1024 - 1) / (chunk_kb * 1024));
+        };
+        CHECK(reclaim_chunks() == 9);
+        available += reclaim_chunks() * chunk_kb;
+        CHECK(pf_delta_prealloc_mem_allows(available, floor_kb, bank_kb));
+        available += chunk_kb - 208 * 1024;
+        CHECK(!pf_delta_prealloc_mem_allows(available, floor_kb, bank_kb));
+        CHECK(reclaim_chunks() == 4);
+        available += reclaim_chunks() * chunk_kb;
+        CHECK(pf_delta_prealloc_mem_allows(available, floor_kb, bank_kb));
+        CHECK(reclaim_chunks() == 0);
+    }
+
     SECTION("prefill headroom can only evict unprotected growth chunks");
     {
         auto config = cfg(40, 100, 25);
