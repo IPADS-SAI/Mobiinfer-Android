@@ -3,6 +3,7 @@
 #include "log.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdlib>
 #include <exception>
@@ -10,6 +11,109 @@
 #include <fstream>
 #include <memory>
 #include <utility>
+
+// An older target-only client could save an independent slot using a .dft
+// suffix. Before retiring a companion, compare the two sequence file headers
+// and their complete prompts without allocating storage for the full prefix.
+static bool slot_files_share_prompt(const std::string & target, const std::string & draft) {
+    std::ifstream a(target, std::ios::binary);
+    std::ifstream b(draft, std::ios::binary);
+    auto read_equal = [&](auto & x, auto & y, size_t count) {
+        const auto bytes = static_cast<std::streamsize>(count * sizeof(x[0]));
+        return a.read(reinterpret_cast<char *>(x.data()), bytes) &&
+               b.read(reinterpret_cast<char *>(y.data()), bytes) &&
+               std::equal(x.begin(), x.begin() + count, y.begin());
+    };
+    std::array<uint32_t, 3> header_a, header_b;
+    if (!read_equal(header_a, header_b, header_a.size()) ||
+        header_a[0] != LLAMA_STATE_SEQ_MAGIC || header_a[1] != LLAMA_STATE_SEQ_VERSION) {
+        return false;
+    }
+    std::array<llama_token, 256> tokens_a, tokens_b;
+    size_t remaining = header_a[2];
+    while (remaining) {
+        const size_t n = std::min(remaining, tokens_a.size());
+        if (!read_equal(tokens_a, tokens_b, n)) {
+            return false;
+        }
+        remaining -= n;
+    }
+    return a.peek() != std::char_traits<char>::eof() && b.peek() != std::char_traits<char>::eof();
+}
+
+// The sequence writer publishes a single file by rename. When a draft is
+// involved, keep the original target and draft recoverable until both writes
+// have succeeded. Slot actions are serialized by the server worker.
+static size_t save_slot_files(const server_slot & slot, const std::string & path, bool save_draft, bool require_draft) {
+    namespace fs = std::filesystem;
+    const auto & tokens = slot.prompt.tokens.get_tokens();
+    const auto write = [&](llama_context * ctx, const std::string & file) {
+        return llama_state_seq_save_file(ctx, file.c_str(), slot.id, tokens.data(), tokens.size());
+    };
+
+    const std::string draft = path + ".dft";
+    std::error_code ec;
+    const auto status = fs::symlink_status(draft, ec);
+    if (ec && ec != std::errc::no_such_file_or_directory) {
+        return 0;
+    }
+    const bool had_draft = fs::exists(status);
+    if (!save_draft && !had_draft) {
+        return write(slot.ctx_tgt, path);
+    }
+    if (had_draft && !fs::is_regular_file(status)) {
+        return 0;
+    }
+    if (had_draft && !slot.ctx_dft &&
+        (!fs::is_regular_file(path, ec) || !slot_files_share_prompt(path, draft))) {
+        return 0;
+    }
+
+    const auto dir = fs::path(path).parent_path() / (".slot-save-" + std::to_string(ggml_time_us()));
+    const auto staged = (dir / "target").string();
+    const auto previous = dir / "previous";
+    if (!fs::create_directory(dir, ec)) {
+        return 0;
+    }
+    const size_t bytes = write(slot.ctx_tgt, staged);
+    if (!bytes) {
+        fs::remove(dir, ec);
+        return 0;
+    }
+
+    if (had_draft) {
+        fs::rename(draft, previous, ec);
+        if (ec) {
+            fs::remove(staged, ec);
+            fs::remove(dir, ec);
+            return 0;
+        }
+    }
+    const bool wrote_draft = save_draft && write(slot.ctx_dft, draft) != 0;
+    bool published = false;
+    if (wrote_draft || !require_draft) {
+        fs::rename(staged, path, ec);
+        published = !ec;
+    }
+    if (published) {
+        if (had_draft) {
+            fs::remove(previous, ec);
+        }
+    } else {
+        if (wrote_draft) {
+            fs::remove(draft, ec);
+        }
+        if (had_draft) {
+            fs::rename(previous, draft, ec);
+            if (ec) {
+                SRV_ERR("could not restore previous draft from %s\n", previous.string().c_str());
+            }
+        }
+        fs::remove(staged, ec);
+    }
+    fs::remove(dir, ec); // keep the backup if rollback failed
+    return published ? bytes : 0;
+}
 
 void server_context_impl::process_single_task(server_task && task) {
     switch (task.type) {
@@ -170,24 +274,18 @@ void server_context_impl::process_single_task(server_task && task) {
                 std::string filename = task.slot_action.filename;
                 std::string filepath = task.slot_action.filepath;
 
-                const llama_tokens & tokens = slot->prompt.tokens.get_tokens();
-                const size_t nwrite = llama_state_seq_save_file(ctx_tgt, filepath.c_str(), slot->id, tokens.data(), token_count);
+                const bool stateful_draft = ctx_dft && !dft_is_dspine && llama_get_memory(ctx_dft.get());
+                const bool require_draft = stateful_draft && token_count > 0 && draft_requires_kv_snapshot(token_count);
+                const bool save_draft = stateful_draft && draft_state_ready_for_snapshot(*slot, token_count);
+                if (require_draft && !save_draft) {
+                    send_error(task, "Unable to save slot: required draft state is incomplete", ERROR_TYPE_SERVER);
+                    break;
+                }
+
+                const size_t nwrite = save_slot_files(*slot, filepath, save_draft, require_draft);
                 if (nwrite == 0) {
                     send_error(task, "Unable to save slot: failed to write the sequence state", ERROR_TYPE_SERVER);
                     break;
-                }
-                if (ctx_dft) {
-                    const std::string dft_path = filepath + ".dft";
-                    const bool dft_has_mem = !dft_is_dspine && llama_get_memory(ctx_dft.get()) != nullptr;
-                    if (dft_has_mem) {
-                        const size_t dft_nwrite = llama_state_seq_save_file(
-                                ctx_dft.get(), dft_path.c_str(), slot->id, tokens.data(), token_count);
-                        if (dft_nwrite == 0) {
-                            std::remove(dft_path.c_str());
-                        }
-                    } else {
-                        std::remove(dft_path.c_str());
-                    }
                 }
 
                 const int64_t t_end = ggml_time_us();
@@ -248,7 +346,26 @@ void server_context_impl::process_single_task(server_task && task) {
                 tokens.resize(slot->n_ctx);
                 size_t token_count = 0;
                 size_t nread = llama_state_seq_load_file(ctx_tgt, filepath.c_str(), slot->id, tokens.data(), tokens.size(), &token_count);
-                if (nread == 0) {
+                bool invalid_draft = false;
+                if (nread > 0 && ctx_dft && !dft_is_dspine && llama_get_memory(ctx_dft.get()) != nullptr) {
+                    const std::string dft_path = filepath + ".dft";
+                    std::error_code dft_ec;
+                    if (std::filesystem::is_regular_file(dft_path, dft_ec)) {
+                        llama_tokens dft_tokens(slot->n_ctx);
+                        size_t dft_token_count = 0;
+                        const size_t dft_nread = llama_state_seq_load_file(
+                                ctx_dft.get(), dft_path.c_str(), slot->id,
+                                dft_tokens.data(), dft_tokens.size(), &dft_token_count);
+                        // The target and draft are separate files. An interrupted save can
+                        // leave a valid draft for a different prompt of the same length.
+                        invalid_draft = dft_nread == 0 || dft_token_count != token_count ||
+                            !std::equal(tokens.begin(), tokens.begin() + token_count, dft_tokens.begin()) ||
+                            (token_count > 0 && !draft_state_ready_for_snapshot(*slot, token_count));
+                    } else {
+                        invalid_draft = token_count > 0 && draft_requires_kv_snapshot(token_count);
+                    }
+                }
+                if (nread == 0 || invalid_draft) {
                     common_context_seq_rm(ctx_tgt, slot->id, -1, -1);
                     if (ctx_dft) {
                         common_context_seq_rm(ctx_dft.get(), slot->id, -1, -1);
@@ -261,22 +378,11 @@ void server_context_impl::process_single_task(server_task && task) {
                     slot->spec_ckpt.clear();
                     slot->prompt_cacheable           = false;
                     slot->kv_snapshot_prefix_pending = false;
-                    send_error(task, "Unable to restore slot, no available space in KV cache or invalid slot save file", ERROR_TYPE_INVALID_REQUEST);
+                    send_error(task, invalid_draft
+                            ? "Unable to restore slot: missing or mismatched draft state"
+                            : "Unable to restore slot, no available space in KV cache or invalid slot save file",
+                            ERROR_TYPE_INVALID_REQUEST);
                     break;
-                }
-                if (ctx_dft && !dft_is_dspine && llama_get_memory(ctx_dft.get()) != nullptr) {
-                    const std::string dft_path = filepath + ".dft";
-                    std::error_code dft_ec;
-                    if (std::filesystem::is_regular_file(dft_path, dft_ec)) {
-                        llama_tokens dft_tokens(slot->n_ctx);
-                        size_t dft_token_count = 0;
-                        const size_t dft_nread = llama_state_seq_load_file(
-                                ctx_dft.get(), dft_path.c_str(), slot->id,
-                                dft_tokens.data(), dft_tokens.size(), &dft_token_count);
-                        if (dft_nread == 0 || dft_token_count != token_count) {
-                            common_context_seq_rm(ctx_dft.get(), slot->id, -1, -1);
-                        }
-                    }
                 }
                 if (spec) {
                     common_speculative_begin(spec.get(), slot->id, {});
