@@ -1,11 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <!-- Qwen4-35B-A3B Pure-NPU 5-tier zero-K-quant catalog descriptions -->
-    <string name="model_desc_qwen4_iq2_nl_g16">Pure-NPU IQ2_NL_G16 zero-K-quant tier (Hexagon-native dense backbone + 40-layer IQ2_NL_G16 experts + DFlash2 Q4_0 draft + vision projector, ~24.3 GB; fastest &amp; lowest memory).</string>
-    <string name="model_desc_qwen4_mix23">Pure-NPU Mix23 (IQ2+IQ3) hybrid zero-K-quant tier (28 IQ2_NL_G16 + 12 sensitive IQ3_NL_G16 expert layers + DFlash2 Q4_0 draft + vision projector, ~25.5 GB; compact hybrid IQ2+IQ3 tier).</string>
-    <string name="model_desc_qwen4_iq3_nl_g16">Pure-NPU IQ3_NL_G16 zero-K-quant tier (Hexagon-native dense backbone + 40-layer IQ3_NL_G16 experts + DFlash2 Q4_0 draft + vision projector, ~28.3 GB; recommended tier with FP16-class accuracy at 33–35 t/s).</string>
-    <string name="model_desc_qwen4_iq4_nl">Pure-NPU IQ4_NL zero-K-quant tier (Hexagon-native dense backbone + 40-layer IQ4_NL experts + DFlash2 Q4_0 draft + vision projector, ~32.3 GB; high precision, recommended for 16 GB+ RAM devices).</string>
-    <string name="model_desc_qwen4_iq5_nl_g16">Pure-NPU IQ5_NL_G16 flagship zero-K-quant tier (IQ5_NL_G16 PLE dense backbone + 40-layer IQ5_NL_G16 experts + DFlash2 Q4_0 draft + vision projector, ~38.9 GB; maximum intelligence, recommended for 16 GB+ RAM devices).</string>
+    <string name="model_desc_qwen4_iq2_nl_g16">Pure-NPU IQ2_NL_G16 zero-K-quant tier (Hexagon-native dense backbone + 40-layer IQ2_NL_G16 experts + DFlashSpine draft + vision projector, ~24.3 GB; fastest &amp; lowest memory).</string>
+    <string name="model_desc_qwen4_mix23">Pure-NPU Mix23 (IQ2+IQ3) hybrid zero-K-quant tier (28 IQ2_NL_G16 + 12 sensitive IQ3_NL_G16 expert layers + DFlashSpine draft + vision projector, ~25.5 GB; compact hybrid IQ2+IQ3 tier).</string>
+    <string name="model_desc_qwen4_iq3_nl_g16">Pure-NPU IQ3_NL_G16 zero-K-quant tier (Hexagon-native dense backbone + 40-layer IQ3_NL_G16 experts + DFlashSpine draft + vision projector, ~28.3 GB; recommended tier with FP16-class accuracy at 33–35 t/s).</string>
+    <string name="model_desc_qwen4_iq4_nl">Pure-NPU IQ4_NL zero-K-quant tier (Hexagon-native dense backbone + 40-layer IQ4_NL experts + DFlashSpine draft + vision projector, ~32.3 GB; high precision, recommended for 16 GB+ RAM devices).</string>
+    <string name="model_desc_qwen4_iq5_nl_g16">Pure-NPU IQ5_NL_G16 flagship zero-K-quant tier (IQ5_NL_G16 PLE dense backbone + 40-layer IQ5_NL_G16 experts + DFlashSpine draft + vision projector, ~38.9 GB; maximum intelligence, recommended for 16 GB+ RAM devices).</string>
 
     <!-- Pure-NPU quantization tier chip labels -->
     <string name="model_tier_iq2_pure_npu">IQ2 Fast</string>
