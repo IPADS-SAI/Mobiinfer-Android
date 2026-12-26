@@ -4,12 +4,15 @@ import android.os.SystemClock
 import android.view.inspector.WindowInspector
 import android.widget.Button
 import android.widget.EditText
+import androidx.lifecycle.Lifecycle
 import androidx.recyclerview.widget.RecyclerView
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.filters.SdkSuppress
 import androidx.test.platform.app.InstrumentationRegistry
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -35,6 +38,173 @@ class ConversationInlineSendTest {
     private val kept = (1L..4L).map { ChatMessage.UserMessage(it, "B $it") }
 
     @Test
+    fun backgroundCheckpointDoesNotReplayPendingTurn() = checkHistoryReplay(checkpoint = true)
+
+    @Test
+    fun clearingUiForModelSwitchDoesNotReuseSavedUserId() =
+        checkHistoryReplay(checkpoint = false, modelSwitch = true)
+
+    @Test
+    fun lazySwitchThenBackgroundCheckpointPreservesEarlierHistory() =
+        checkHistoryReplay(checkpoint = true, modelSwitch = true)
+
+    private fun checkHistoryReplay(checkpoint: Boolean, modelSwitch: Boolean = false) = withChats { scenario ->
+        // Repeat the previous text intentionally. Only the new turn must be excluded.
+        val prompt = "A 1"
+        val entered = CompletableDeferred<Unit>()
+        val resume = CompletableDeferred<Unit>()
+        val replay = CompletableDeferred<List<ChatHistoryTurn>>()
+        try {
+            if (modelSwitch) {
+                // Returning from the model manager consumes this flag in onResume.
+                scenario.moveToState(Lifecycle.State.STARTED)
+                LlamaEngine.markModelSwitched(app)
+                scenario.moveToState(Lifecycle.State.RESUMED)
+                scenario.onActivity { activity ->
+                    assertTrue(activity.messages().single() is ChatMessage.WelcomeCard)
+                    // Checkpointing just the welcome card must keep the earlier turns too.
+                    activity.call("persistCurrentConversation")
+                }
+                drainWrites()
+                assertEquals(listOf(1L), ConversationStore.load(app, a).map { it.id })
+            }
+            scenario.onActivity { activity ->
+                activity.modelSessionCoordinator.pendingPrompt = prompt
+                activity.modelSessionCoordinator.loadModelThenSend(
+                    loadWeights = { _, _ ->
+                        entered.complete(Unit)
+                        resume.await()
+                    },
+                    preparePrompt = {},
+                    replayHistory = { turns ->
+                        replay.complete(turns)
+                        awaitCancellation() // Opening B detaches this send before inference.
+                    },
+                )
+            }
+            runBlocking { withTimeout(10_000) { entered.await() } }
+            if (checkpoint) {
+                scenario.moveToState(Lifecycle.State.CREATED)
+                drainWrites()
+                scenario.moveToState(Lifecycle.State.RESUMED)
+                assertEquals(listOf(1L, 2L), ConversationStore.load(app, a).map { it.id })
+            } else {
+                assertEquals(listOf(1L), ConversationStore.load(app, a).map { it.id })
+                scenario.onActivity { activity ->
+                    assertEquals(2L, activity.messages().filterIsInstance<ChatMessage.UserMessage>().single().id)
+                }
+            }
+            resume.complete(Unit)
+            val turns = runBlocking { withTimeout(10_000) { replay.await() } }
+            val bridge = ServerFirstChatBridge()
+            bridge.restoreTurns(turns.map { it to emptyList<ByteArray>() })
+            val request = bridge.buildTurnRequest("test", prompt, 16, false, 0f).first
+            val users = request.messages.filterIsInstance<LocalServerChatClient.ChatMessage.User>()
+            assertEquals(listOf(prompt, prompt), users.map { it.text })
+            scenario.onActivity { it.call("openConversation", b, false, false) }
+            scenario.awaitChat(b)
+            drainWrites()
+            assertEquals(listOf(1L, 2L), ConversationStore.load(app, a).map { it.id })
+        } finally {
+            resume.complete(Unit)
+        }
+    }
+
+    @Test
+    fun retryAfterFailedLoadDoesNotReplayTheFailedQuestion() = withChats { scenario ->
+        // The user deliberately repeats an earlier question. Only the original
+        // belongs to the model's history when the next attempt starts.
+        val prompt = "A 1"
+        val entered = CompletableDeferred<Unit>()
+        val fail = CompletableDeferred<Unit>()
+        var first: Job? = null
+        try {
+            scenario.onActivity { activity ->
+                activity.modelSessionCoordinator.pendingPrompt = prompt
+                first = activity.modelSessionCoordinator.loadModelThenSend(
+                    loadWeights = { _, _ ->
+                        entered.complete(Unit)
+                        fail.await()
+                        error("Simulated load failure")
+                    },
+                    preparePrompt = {},
+                )
+            }
+            runBlocking { withTimeout(10_000) { entered.await() } }
+            scenario.moveToState(Lifecycle.State.CREATED)
+            drainWrites()
+            scenario.moveToState(Lifecycle.State.RESUMED)
+        } finally {
+            fail.complete(Unit)
+        }
+        runBlocking { withTimeout(10_000) { requireNotNull(first).join() } }
+        scenario.onActivity {
+            assertEquals(prompt, it.findViewById<EditText>(R.id.et_input).text.toString())
+        }
+        val replay = CompletableDeferred<List<ChatHistoryTurn>>()
+        scenario.onActivity { activity ->
+            activity.modelSessionCoordinator.pendingPrompt = prompt
+            activity.modelSessionCoordinator.loadModelThenSend(
+                loadWeights = { _, _ -> },
+                preparePrompt = {},
+                replayHistory = { turns ->
+                    replay.complete(turns)
+                    awaitCancellation()
+                },
+            )
+        }
+        val turns = runBlocking { withTimeout(10_000) { replay.await() } }
+        scenario.onActivity { it.call("openConversation", b, false, false) }
+        scenario.awaitChat(b)
+        assertEquals(listOf(prompt), turns.map { it.text })
+    }
+
+    @Test
+    fun welcomeCardAfterModelSwitchRestoresSameChatOnRecreation() =
+        checkWelcomeRecreation(WelcomeAction.KEEP)
+
+    @Test
+    fun explicitClearDoesNotRestoreHiddenHistory() =
+        checkWelcomeRecreation(WelcomeAction.CLEAR)
+
+    @Test
+    fun newDraftDoesNotInheritHiddenHistory() =
+        checkWelcomeRecreation(WelcomeAction.NEW_DRAFT)
+
+    private enum class WelcomeAction { KEEP, CLEAR, NEW_DRAFT }
+
+    private fun checkWelcomeRecreation(action: WelcomeAction) = withChats { scenario ->
+        scenario.moveToState(Lifecycle.State.STARTED)
+        LlamaEngine.markModelSwitched(app)
+        scenario.moveToState(Lifecycle.State.RESUMED)
+        scenario.onActivity { activity ->
+            assertTrue(activity.messages().single() is ChatMessage.WelcomeCard)
+            when (action) {
+                WelcomeAction.KEEP -> Unit
+                // Exercise the UI step after a successful engine clear without loading weights.
+                WelcomeAction.CLEAR -> activity.call("clearChatUI", false)
+                WelcomeAction.NEW_DRAFT -> activity.findViewById<Button>(R.id.btn_new_conversation).performClick()
+            }
+        }
+        scenario.recreate()
+        scenario.await("conversation recreation") { !field("isLoadingConversation").getBoolean(it) }
+        scenario.onActivity { activity ->
+            val current = field("currentConversationId").get(activity)
+            if (action == WelcomeAction.KEEP) {
+                assertEquals(a, current)
+                assertEquals(listOf(ChatMessage.UserMessage(1L, "A 1")), activity.messages())
+            } else {
+                assertTrue(current != null && current != a && current != b)
+                assertTrue(activity.messages().single() is ChatMessage.WelcomeCard)
+            }
+            activity.call("openConversation", b, false, false)
+        }
+        scenario.awaitChat(b)
+        drainWrites()
+        assertEquals(setOf(a, b), ConversationStore.list(app).map { it.id }.toSet())
+    }
+
+    @Test
     fun deletingDuringModelLoadCannotRemoveTheNextChatsMessage() = withChats { scenario ->
         // Hold the real refresh join after the UI inserts A's placeholder.
         // Its ID is also the ID of a real, unrelated message in B.
@@ -42,7 +212,7 @@ class ConversationInlineSendTest {
         try {
             scenario.onActivity {
                 field("contextRefreshJob").set(it, gate)
-                field("pendingPrompt").set(it, "Pending send from A")
+                it.modelSessionCoordinator.pendingPrompt = "Pending send from A"
                 it.loadModelThenSend()
             }
             scenario.await("loading placeholder in A") {
@@ -57,7 +227,7 @@ class ConversationInlineSendTest {
             }
             scenario.awaitChat(b)
             gate.complete()
-            scenario.await("load detached") { !field("isInlineModelLoad").getBoolean(it) }
+            scenario.await("load detached") { !it.modelSessionCoordinator.isInlineModelLoad }
             assertFalse(ConversationStore.list(app).any { it.id == a })
         } finally {
             gate.complete()
@@ -68,20 +238,20 @@ class ConversationInlineSendTest {
     fun switchingChatsDetachesTheDownloadCardAndItsPendingSend() = withChats { scenario ->
         lateinit var cancel: Button
         scenario.onActivity {
-            field("pendingPrompt").set(it, "Pending download in A")
+            it.modelSessionCoordinator.pendingPrompt = "Pending download in A"
             it.inlineDownloadCoordinator.showDownloadPrompt(LlamaEngine.getSelectedModel(app))
             cancel = it.bindCancelButton(expectedId = 2L)
             it.call("openConversation", b, false, false)
         }
         scenario.awaitChat(b)
         scenario.onActivity {
-            assertNull(field("pendingPrompt").get(it))
+            assertNull(it.modelSessionCoordinator.pendingPrompt)
             // A stale cancel action must never use card 2 to remove B's message 2
             // or disturb a subsequent send in B.
-            field("pendingPrompt").set(it, "Pending send from B")
+            it.modelSessionCoordinator.pendingPrompt = "Pending send from B"
             assertTrue(cancel.performClick())
-            assertEquals("Pending send from B", field("pendingPrompt").get(it))
-            field("pendingPrompt").set(it, null)
+            assertEquals("Pending send from B", it.modelSessionCoordinator.pendingPrompt)
+            it.modelSessionCoordinator.pendingPrompt = null
         }
     }
 
@@ -90,19 +260,19 @@ class ConversationInlineSendTest {
         val model = LlamaEngine.getSelectedModel(app)
         lateinit var cancelA: Button
         scenario.onActivity {
-            field("pendingPrompt").set(it, "Pending download in A")
+            it.modelSessionCoordinator.pendingPrompt = "Pending download in A"
             it.inlineDownloadCoordinator.showDownloadPrompt(model)
             cancelA = it.bindCancelButton(expectedId = 5L)
             it.call("openConversation", b, false, false)
         }
         scenario.awaitChat(b)
         scenario.onActivity {
-            field("pendingPrompt").set(it, "Draft in B")
+            it.modelSessionCoordinator.pendingPrompt = "Draft in B"
             it.inlineDownloadCoordinator.showDownloadPrompt(model)
             val cancelB = it.bindCancelButton(expectedId = 5L)
             assertTrue(cancelA.performClick())
             assertTrue("B's card was removed by A", it.inlineDownloadCoordinator.hasActiveCard)
-            assertEquals("Draft in B", field("pendingPrompt").get(it))
+            assertEquals("Draft in B", it.modelSessionCoordinator.pendingPrompt)
             assertTrue(cancelB.performClick())
             assertFalse(it.inlineDownloadCoordinator.hasActiveCard)
             assertEquals("Draft in B", it.findViewById<EditText>(R.id.et_input).text.toString())
@@ -135,7 +305,7 @@ class ConversationInlineSendTest {
                 scenario.awaitChat(a)
                 exercise(scenario)
                 scenario.onActivity {
-                    assertNull(field("pendingPrompt").get(it))
+                    assertNull(it.modelSessionCoordinator.pendingPrompt)
                     assertEquals(kept, it.messages())
                     it.call("persistCurrentConversation")
                 }

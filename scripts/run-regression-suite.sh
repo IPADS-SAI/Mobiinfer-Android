@@ -29,6 +29,7 @@ HEXAGON_HOST_TEST_SCRIPTS=(
     ggml/src/ggml-hexagon/tests/run-decode-mulmat-opt-test.sh
     ggml/src/ggml-hexagon/tests/run-dflash2-opt-test.sh
     ggml/src/ggml-hexagon/tests/run-fa-dispatch-kparams-test.sh
+    ggml/src/ggml-hexagon/tests/run-fa-qsa-gather-fusion-test.sh
     ggml/src/ggml-hexagon/tests/run-fusion-vtcm-quickwins-test.sh
     ggml/src/ggml-hexagon/tests/run-gallocr-fusion-coverage-test.sh
     ggml/src/ggml-hexagon/tests/run-gdn-gate-prep-test.sh

@@ -14,6 +14,12 @@ add_library(${TARGET} STATIC
     server-common.cpp
     server-common.h
     server-context.cpp
+    server-context-impl.h
+    server-context-kvsnap.cpp
+    server-context-lifecycle.cpp
+    server-context-routes.cpp
+    server-context-slot.cpp
+    server-context-tasks.cpp
     server-context.h
     q4-rs-probe.cpp
     q4-rs-probe.h
@@ -79,10 +85,43 @@ target_include_directories(${TARGET_VOXCPM2} PRIVATE ${CMAKE_SOURCE_DIR}/vendor/
 target_include_directories(${TARGET_VOXCPM2} PRIVATE ${CMAKE_SOURCE_DIR}/vendor)
 
 option(LLAMA_BUILD_ANDROID_SERVER "Build the Android loopback OpenAI-compatible llama-server" OFF)
+option(LLAMA_SERVER_EMBED_UI "Embed llama-ui web assets into host llama-server" OFF)
 if(ANDROID AND LLAMA_BUILD_ANDROID_SERVER)
     add_executable(llama-server server-android.cpp server-http.cpp)
     target_compile_definitions(llama-server PRIVATE LLAMA_HTTP_NO_UI)
     target_include_directories(llama-server PRIVATE ${CMAKE_SOURCE_DIR}/src)
     target_link_libraries(llama-server PRIVATE server-context llama-common cpp-httplib Threads::Threads)
     target_compile_features(llama-server PRIVATE cxx_std_17)
+elseif(NOT ANDROID)
+    set(TARGET_SERVER_IMPL llama-server-impl)
+
+    add_library(${TARGET_SERVER_IMPL} STATIC
+        server.cpp
+        server-route-registry.cpp
+        server-route-registry.h
+        server-http.cpp
+        server-http.h
+        server-models.cpp
+        server-models.h
+    )
+    set_target_properties(${TARGET_SERVER_IMPL} PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
+    if (BUILD_SHARED_LIBS)
+        set_target_properties(${TARGET_SERVER_IMPL} PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    endif()
+
+    target_include_directories(${TARGET_SERVER_IMPL} PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+    target_include_directories(${TARGET_SERVER_IMPL} PRIVATE ../mtmd ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/vendor)
+    target_link_libraries(${TARGET_SERVER_IMPL} PUBLIC server-context llama llama-common cpp-httplib ${CMAKE_THREAD_LIBS_INIT})
+    if (LLAMA_SERVER_EMBED_UI AND TARGET llama-ui)
+        target_link_libraries(${TARGET_SERVER_IMPL} PUBLIC llama-ui)
+    else()
+        target_compile_definitions(${TARGET_SERVER_IMPL} PRIVATE LLAMA_HTTP_NO_UI)
+    endif()
+    target_compile_features(${TARGET_SERVER_IMPL} PRIVATE cxx_std_17)
+
+    set(TARGET_SERVER llama-server)
+    add_executable(${TARGET_SERVER} main.cpp)
+    install(TARGETS ${TARGET_SERVER} RUNTIME)
+    target_link_libraries(${TARGET_SERVER} PRIVATE ${TARGET_SERVER_IMPL})
+    target_compile_features(${TARGET_SERVER} PRIVATE cxx_std_17)
 endif()
