@@ -256,9 +256,10 @@ std::vector<float> decode_and_get_logits(llama_context * ctx, const std::vector<
 }
 
 float max_abs_diff(const std::vector<float> & a, const std::vector<float> & b) {
-    REQUIRE(a.size() == b.size(), "logit size mismatch");
+    REQUIRE(!a.empty() && a.size() == b.size(), "empty logits or size mismatch");
     float m = 0.0f;
     for (size_t i = 0; i < a.size(); ++i) {
+        REQUIRE(std::isfinite(a[i]) && std::isfinite(b[i]), "non-finite logit");
         m = std::max(m, std::fabs(a[i] - b[i]));
     }
     return m;
@@ -268,11 +269,11 @@ int argmax_tok(const std::vector<float> & v) {
     return (int) (std::max_element(v.begin(), v.end()) - v.begin());
 }
 
-llama_context_ptr make_ctx(llama_model * model, bool paged_kv = false, uint32_t n_seq_max = 1) {
+llama_context_ptr make_ctx(llama_model * model, bool paged_kv = false, uint32_t n_seq_max = 1, uint32_t n_ubatch = 32) {
     llama_context_params cparams = llama_context_default_params();
     cparams.n_ctx      = 512;
     cparams.n_batch    = 64;
-    cparams.n_ubatch   = 32;
+    cparams.n_ubatch   = n_ubatch;
     cparams.n_seq_max  = n_seq_max;
     cparams.kv_unified = n_seq_max > 1;
     cparams.n_threads  = 2;
@@ -321,7 +322,60 @@ void test_ple_and_sampling_outputs() {
     CHECK(llama_get_embeddings_ith(ctx.get(), 0) && llama_get_embeddings_ith(ctx.get(), 1),
           "both tokens produce embeddings");
     CHECK(llama_get_sampled_token_ith(ctx.get(), -1) == expected, "greedy sample agrees with last-token logits");
+    CHECK(llama_get_sampled_token_ith(ctx.get(), 0) == LLAMA_TOKEN_NULL, "skip unrequested first row");
+
+    llama_memory_clear(llama_get_memory(reference.get()), true);
+    const auto first = argmax_tok(decode_and_get_logits(reference.get(), { tokens[0] }, 0));
+    REQUIRE(first != expected, "fixture distinguishes the two sampling rows");
+    auto check_rows = [&](int8_t a, int8_t b, bool implicit = false) {
+        llama_memory_clear(llama_get_memory(ctx.get()), true);
+        outputs[0] = a;
+        outputs[1] = b;
+        batch.logits = implicit ? nullptr : outputs;
+        REQUIRE(llama_decode(ctx.get(), batch) == 0, "decode with one or zero sample requests");
+        CHECK(llama_get_embeddings_ith(ctx.get(), 0) && llama_get_embeddings_ith(ctx.get(), 1),
+              "both embeddings remain available");
+        CHECK(llama_get_sampled_token_ith(ctx.get(), 0) == (a ? first : LLAMA_TOKEN_NULL), "first row sample");
+        CHECK(llama_get_sampled_token_ith(ctx.get(), 1) == (b ? expected : LLAMA_TOKEN_NULL), "last row sample");
+    };
+    check_rows(1, 0);
+    check_rows(0, 0);
+    check_rows(0, 1);
+    check_rows(1, 0);
+    check_rows(0, 1, /*implicit=*/ true);
     REQUIRE(llama_set_sampler(ctx.get(), 0, nullptr), "disable backend sampling");
+
+    // Splitting can regroup interleaved tokens by sequence. Alternate which
+    // row is selected in each, keeping all four embeddings in input order.
+    for (uint32_t limit : { 2u, 4u }) {
+        llama_sampler_ptr first_chain(llama_sampler_chain_init(llama_sampler_chain_default_params()));
+        llama_sampler_ptr second_chain(llama_sampler_chain_init(llama_sampler_chain_default_params()));
+        llama_sampler_chain_add(first_chain.get(), llama_sampler_init_greedy());
+        llama_sampler_chain_add(second_chain.get(), llama_sampler_init_greedy());
+        auto pair = make_ctx(model.get(), false, 2, limit);
+        REQUIRE(llama_set_sampler(pair.get(), 0, first_chain.get()), "first sampler");
+        REQUIRE(llama_set_sampler(pair.get(), 1, second_chain.get()), "second sampler");
+        llama_set_embeddings(pair.get(), true);
+        llama_token interleaved[] = { tokens[0], tokens[0], tokens[1], tokens[1] };
+        int32_t n_seqs[] = { 1, 1, 1, 1 };
+        llama_seq_id * seqs[] = { &ids[0], &ids[1], &ids[0], &ids[1] };
+        int8_t mask[] = { 1, 0, 0, 1 };
+        llama_batch mixed = { 4, interleaved, nullptr, nullptr, n_seqs, seqs, mask };
+        for (int pass = 0; pass < 2; ++pass) {
+            llama_memory_clear(llama_get_memory(pair.get()), true);
+            REQUIRE(llama_decode(pair.get(), mixed) == 0, "interleaved sample requests");
+            for (int i = 0; i < 4; ++i) {
+                const auto wanted = mask[i] ? (i < 2 ? first : expected) : LLAMA_TOKEN_NULL;
+                CHECK(llama_get_embeddings_ith(pair.get(), i) != nullptr, "interleaved embedding");
+                CHECK(llama_get_sampled_token_ith(pair.get(), i) == wanted, "interleaved sample");
+                CHECK(llama_get_sampled_logits_count_ith(pair.get(), i) == (mask[i] ? kSynthVocabSize : 0),
+                      "interleaved sampler logits");
+                mask[i] = !mask[i];
+            }
+        }
+        REQUIRE(llama_set_sampler(pair.get(), 0, nullptr), "remove first sampler");
+        REQUIRE(llama_set_sampler(pair.get(), 1, nullptr), "remove second sampler");
+    }
 }
 
 void test_runtime_boundaries() {

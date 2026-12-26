@@ -705,9 +705,10 @@ std::map<llama_seq_id, uint32_t> build_seq_to_output_row(const llama_ubatch & ub
             continue;
         }
 
-        const llama_seq_id seq_id = ubatch.seq_id[i][0];
-        // row_offset is the number of output tokens before this ubatch.
-        seq_to_row[seq_id] = row_offset + local;
+        // Embeddings occupy output rows even when no sample was requested.
+        if (ubatch.wants_sampling(i)) {
+            seq_to_row[ubatch.seq_id[i][0]] = row_offset + local;
+        }
         ++local;
     }
     return seq_to_row;

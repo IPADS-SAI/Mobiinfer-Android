@@ -175,6 +175,8 @@ bool llama_batch_allocr::init(
         if (warn) {
             LLAMA_LOG_WARN("%s: embeddings required but some input tokens were not marked as outputs -> overriding\n", __func__);
 
+            // Keep the caller's sampling requests separate from the expanded embedding rows.
+            sampling = batch.logits;
             output.resize(batch.n_tokens, true);
             batch.logits = output.data();
         }
@@ -704,6 +706,7 @@ void llama_batch_allocr::clear() {
     seq_id    .clear();
     seq_id_unq.clear();
     output    .clear();
+    sampling = nullptr;
 
     for (auto & cur : seq_pos) {
         cur.clear();
@@ -743,6 +746,9 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
     udata->seq_id_unq.resize(0);
     udata->seq_idx   .resize(LLAMA_MAX_SEQ, -1);
     udata->output    .resize(n_tokens);
+    if (sampling) {
+        udata->sampling.resize(n_tokens);
+    }
 
     udata->seq_id_data.reserve(n_tokens);
 
@@ -768,6 +774,9 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
 
         udata->n_seq_id[i] = batch.n_seq_id[idxs[i]];
         udata->output[i]   = batch.logits[idxs[i]];
+        if (sampling) {
+            udata->sampling[i] = sampling[idxs[i]];
+        }
 
         for (int s = 0; s < udata->n_seq_id[i]; ++s) {
             const llama_seq_id seq_id = batch.seq_id[idxs[i]][s];
