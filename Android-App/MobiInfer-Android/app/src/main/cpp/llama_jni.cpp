@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "android_env_guard.h"
+#include "android_openmp.h"
 #include "android_prop_bridge.h"
 #include "hexagon_arch.h"
 #include "logging.h"
@@ -499,7 +500,8 @@ static bool                 g_kmp_blocktime_explicit_override = false;
 
 static mobiinfer::ScopedOpenmpBlocktime make_cpu_openmp_blocktime_guard() {
     const bool active = (g_active_backend == RuntimeBackend::CPU) &&
-                        !g_kmp_blocktime_explicit_override;
+                        mobiinfer::android_openmp_can_spin(g_kmp_blocktime_explicit_override,
+                                mobiinfer::android_env_get("OMP_WAIT_POLICY"));
     return mobiinfer::ScopedOpenmpBlocktime(
         active,
         mobiinfer::kAndroidCpuActiveKmpBlocktimeMs,
@@ -928,12 +930,9 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
         const std::string kmp_affinity = mobiinfer::android_apply_kmp_affinity_init_value(
                 mobiinfer::android_prop_get("debug.mobiinfer.kmp_affinity"));
         LOGi("OpenMP affinity: KMP_AFFINITY=%s", kmp_affinity.c_str());
-        // Default OpenMP worker blocktime to 0 ms before libomp initializes WITHOUT
-        // forcing OMP_WAIT_POLICY=PASSIVE (unless explicitly overridden to "0").
-        // HTP+MoE / Vulkan / idle threads stay at 0 ms (zero busy-spin and zero
-        // MoE pread I/O starvation), while pure-CPU inference scopes and poll>0
-        // threadpools dynamically engage bounded 20 ms barrier spin via
-        // kmp_set_blocktime() to eliminate ~400 intra-graph futex sleeps/token.
+        // Default to sleeping workers for co-resident backends. Dense CPU
+        // inference opts into a short spin inside its compute scope. Keep
+        // explicit wait policies intact, including a requested zero.
         const auto kmp_pol = mobiinfer::android_apply_kmp_blocktime_init_value(
                 mobiinfer::android_prop_get("debug.mobiinfer.kmp_blocktime"));
         g_kmp_blocktime_default_ms = kmp_pol.blocktime_ms;

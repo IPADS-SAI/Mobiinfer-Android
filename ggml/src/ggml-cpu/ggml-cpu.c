@@ -41,6 +41,7 @@
 #ifdef GGML_USE_OPENMP
 #include <omp.h>
 #if defined(__ANDROID__)
+#include "ggml-openmp-policy.h"
 #include <dlfcn.h>
 #include <pthread.h>
 #endif
@@ -2853,46 +2854,25 @@ static void ggml_openmp_resolve_kmp_once(void) {
     ggml_openmp_kmp_get_fn = (ggml_kmp_get_blocktime_fn) dlsym(RTLD_DEFAULT, "kmp_get_blocktime");
 }
 
-static ggml_kmp_set_blocktime_fn ggml_openmp_resolve_set_blocktime(void) {
+// Set once by ggml_cpu_init under the global init lock. Android uses
+// KMP_BLOCKTIME=0 as the idle default. A positive user override wins.
+static bool ggml_openmp_fixed_blocktime = false;
+
+static int ggml_openmp_enter_graph(uint32_t poll) {
+    if (ggml_openmp_fixed_blocktime || ggml_openmp_wait_is_passive(getenv("OMP_WAIT_POLICY"))) {
+        return -1;
+    }
     pthread_once(&ggml_openmp_kmp_once, ggml_openmp_resolve_kmp_once);
-    return ggml_openmp_kmp_set_fn;
-}
-
-static ggml_kmp_get_blocktime_fn ggml_openmp_resolve_get_blocktime(void) {
-    pthread_once(&ggml_openmp_kmp_once, ggml_openmp_resolve_kmp_once);
-    return ggml_openmp_kmp_get_fn;
-}
-
-static bool ggml_openmp_wait_policy_is_passive(void) {
-    const char * wp = getenv("OMP_WAIT_POLICY");
-    if (!wp || !*wp) {
-        return false;
+    if (!ggml_openmp_kmp_set_fn || !ggml_openmp_kmp_get_fn) {
+        return -1;
     }
-    return strcmp(wp, "PASSIVE") == 0 || strcmp(wp, "passive") == 0 || strcmp(wp, "Passive") == 0;
-}
-
-static int ggml_openmp_poll_to_blocktime_ms(uint32_t poll) {
-    if (poll == 0) {
-        return 0;
+    const int prev = ggml_openmp_kmp_get_fn();
+    const int target = ggml_openmp_poll_to_blocktime_ms(poll);
+    if (prev < 0 || prev == target) {
+        return -1;
     }
-    // Map ggml threadpool poll level [1..100] to a bounded OpenMP barrier spin
-    // window in [1..40] ms (default poll=50 -> 20 ms). Keeps workers active across
-    // hundreds of intra-graph barriers (~20-100 us apart) while capping idle tail
-    // spin to 20 ms instead of libomp's 200 ms default.
-    int ms = (int) ((poll * 2u + 2u) / 5u);
-    return ms < 1 ? 1 : (ms > 40 ? 40 : ms);
-}
-
-static void ggml_openmp_apply_blocktime_ms(int target_ms) {
-    ggml_kmp_set_blocktime_fn set_fn = ggml_openmp_resolve_set_blocktime();
-    if (!set_fn) {
-        return;
-    }
-    ggml_kmp_get_blocktime_fn get_fn = ggml_openmp_resolve_get_blocktime();
-    if (get_fn && get_fn() == target_ms) {
-        return;
-    }
-    set_fn(target_ms);
+    ggml_openmp_kmp_set_fn(target);
+    return prev;
 }
 #endif
 
@@ -2905,9 +2885,6 @@ void ggml_threadpool_pause(struct ggml_threadpool * threadpool) {
     ggml_mutex_unlock(&threadpool->mutex);
 #else
     UNUSED(threadpool);
-#if defined(__ANDROID__)
-    ggml_openmp_apply_blocktime_ms(0);
-#endif
 #endif
 }
 
@@ -3510,12 +3487,9 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
 #ifdef GGML_USE_OPENMP
     if (n_threads > 1) {
 #if defined(__ANDROID__)
-        // Honor explicit attached threadpool->poll under OpenMP so pure-CPU
-        // threadpools (poll=50) avoid futex-sleeping at every intra-graph
-        // barrier while HTP/Vulkan co-resident pools (poll=0) stay passive.
-        if (!disposable_threadpool && !ggml_openmp_wait_policy_is_passive()) {
-            ggml_openmp_apply_blocktime_ms(ggml_openmp_poll_to_blocktime_ms(threadpool->poll));
-        }
+        // Limit the override to this attached graph. A later disposable
+        // graph on the same thread must inherit the caller's original policy.
+        const int saved_blocktime = disposable_threadpool ? -1 : ggml_openmp_enter_graph(threadpool->poll);
 #endif
         #pragma omp parallel num_threads(n_threads)
         {
@@ -3535,6 +3509,11 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
             }
             ggml_graph_compute_thread(&threadpool->workers[ith]);
         }
+#if defined(__ANDROID__)
+        if (saved_blocktime >= 0) {
+            ggml_openmp_kmp_set_fn(saved_blocktime);
+        }
+#endif
     } else {
         atomic_store_explicit(&threadpool->n_graph, 1, memory_order_relaxed);
         ggml_graph_compute_thread(&threadpool->workers[0]);
@@ -3990,7 +3969,11 @@ void ggml_cpu_init(void) {
             //    setenv("OMP_WAIT_POLICY", "active", 0)
             //}
 
-            if (!getenv("KMP_BLOCKTIME")) {
+            const char * blocktime = getenv("KMP_BLOCKTIME");
+#if defined(__ANDROID__)
+            ggml_openmp_fixed_blocktime = blocktime && *blocktime && strcmp(blocktime, "0") != 0;
+#endif
+            if (!blocktime) {
                 // set the time to wait before sleeping a thread
                 // this is less aggressive than setting the wait policy to active, but should achieve similar results in most cases
 #ifdef _WIN32

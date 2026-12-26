@@ -1,4 +1,5 @@
 #include "android_env_guard.h"
+#include "android_openmp.h"
 #include "android_prop_bridge.h"
 #include "local_api_status.h"
 #include "local_api_telemetry.h"
@@ -1481,11 +1482,11 @@ static void test_openmp_blocktime_and_dense_cpu_policy() {
     }
 
     // 2. Dense embedded-server CPU threadpool policy:
-    //    Pure CPU gets poll=50 and NEVER pins off Prime cores; HTP/Vulkan stay poll=0 + non-prime.
+    //    Pure CPU gets poll=3 and NEVER pins off Prime cores; HTP/Vulkan stay poll=0 + non-prime.
     {
         const auto cpu_pol = mobiinfer::android_resolve_dense_cpu_thread_policy("cpu", "");
-        CHECK(cpu_pol.n_threads == 4 && cpu_pol.poll == 50 && !cpu_pol.pin_non_prime,
-              "dense CPU defaults to poll=50 and allows Prime cores");
+        CHECK(cpu_pol.n_threads == 4 && cpu_pol.poll == 3 && !cpu_pol.pin_non_prime,
+              "dense CPU defaults to poll=3 and allows Prime cores");
 
         const auto htp_pol = mobiinfer::android_resolve_dense_cpu_thread_policy("hexagon", "");
         CHECK(htp_pol.n_threads == 4 && htp_pol.poll == 0 && htp_pol.pin_non_prime,
@@ -1498,6 +1499,34 @@ static void test_openmp_blocktime_and_dense_cpu_policy() {
         const auto cpu_override = mobiinfer::android_resolve_dense_cpu_thread_policy("cpu", "0");
         CHECK(cpu_override.poll == 0 && !cpu_override.pin_non_prime,
               "explicit debug.mobiinfer.cpu_poll=0 overrides CPU poll");
+
+        using mobiinfer::android_worker_blocktime_ms;
+        using mobiinfer::kAndroidCpuActiveKmpBlocktimeMs;
+        CHECK(android_worker_blocktime_ms(cpu_pol, false, nullptr) == 1,
+              "the embedded CPU worker uses a one millisecond wait");
+        CHECK(android_worker_blocktime_ms(cpu_override, false, nullptr) == 0,
+              "explicit cpu_poll=0 disables the embedded worker override");
+        CHECK(android_worker_blocktime_ms(cpu_pol, true, nullptr) == 0,
+              "an explicit process blocktime is preserved");
+        CHECK(android_worker_blocktime_ms(cpu_pol, false, "  pASsIVe\t") == 0 &&
+              !mobiinfer::android_openmp_can_spin(false, "PASSIVE"),
+              "passive policy disables the worker and legacy guards");
+        CHECK(android_worker_blocktime_ms(cpu_pol, false, nullptr) == kAndroidCpuActiveKmpBlocktimeMs &&
+              kAndroidCpuActiveKmpBlocktimeMs == 1,
+              "dense worker and JNI share a 1 ms default spin limit");
+        CHECK(android_worker_blocktime_ms(cpu_pol, false, "ACTIVE") == 1 &&
+              !ggml_openmp_wait_is_passive("passive-extra"),
+              "only a complete passive value disables the wait");
+        CHECK(android_worker_blocktime_ms(htp_pol, false, nullptr) == 0 &&
+              android_worker_blocktime_ms(vk_pol, false, nullptr) == 0 &&
+              android_worker_blocktime_ms(mobiinfer::android_resolve_dense_cpu_thread_policy(
+                  "hexagon", "50"), false, nullptr) == 0,
+              "co-resident workers do not opt in, even with a positive poll override");
+        CHECK(ggml_openmp_poll_to_blocktime_ms(0) == 0 &&
+              ggml_openmp_poll_to_blocktime_ms(1) == 1 &&
+              ggml_openmp_poll_to_blocktime_ms(50) == 20 &&
+              ggml_openmp_poll_to_blocktime_ms(UINT32_MAX) == 40,
+              "attached and embedded workers share a bounded poll conversion");
 
         const auto clamped_hi = mobiinfer::android_resolve_dense_cpu_thread_policy("cpu", "250");
         CHECK(clamped_hi.poll == 100, "cpu_poll clamped to 100");
@@ -1531,6 +1560,16 @@ static void test_openmp_blocktime_and_dense_cpu_policy() {
           g_mock_kmp_bt_log[0] == mobiinfer::kAndroidCpuActiveKmpBlocktimeMs &&
           g_mock_kmp_bt_log[1] == 0,
           "ScopedOpenmpBlocktime makes exactly one raise + one restore call");
+
+    // The server worker can inherit an existing per-thread override even
+    // when there is no Android system property or attached ggml threadpool.
+    g_mock_kmp_bt = 7;
+    g_mock_kmp_bt_log.clear();
+    {
+        mobiinfer::ScopedOpenmpBlocktime worker(true, 1, 0, mock_kmp_set_bt, mock_kmp_get_bt);
+        CHECK(!worker.engaged() && g_mock_kmp_bt == 7, "preserve inherited worker blocktime");
+    }
+    CHECK(g_mock_kmp_bt_log.empty(), "an inherited override needs no setter or restore");
 
     // Exception unwind also restores 0ms cleanly.
     g_mock_kmp_bt = 0;

@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "android_env_guard.h"
+#include "android_openmp.h"
 #include "jni_guard.h"
 #include "voxcpm2_runtime.h"
 #include "llama.h"
@@ -193,8 +194,9 @@ Java_com_mobiinfer_demo_TtsEngine_nativeTtsGenerate(
             const auto get_bt = reinterpret_cast<mobiinfer::ScopedOpenmpBlocktime::GetFn>(
                 dlsym(RTLD_DEFAULT, "kmp_get_blocktime"));
             const mobiinfer::ScopedOpenmpBlocktime omp_bt_guard(
-                !kmp_pol.explicit_override,
-                mobiinfer::kAndroidCpuActiveKmpBlocktimeMs,
+                mobiinfer::android_openmp_can_spin(kmp_pol.explicit_override,
+                    mobiinfer::android_env_get("OMP_WAIT_POLICY")),
+                mobiinfer::kAndroidTtsActiveKmpBlocktimeMs,
                 kmp_pol.blocktime_ms,
                 set_bt,
                 get_bt);

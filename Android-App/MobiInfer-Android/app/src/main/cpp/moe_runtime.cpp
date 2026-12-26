@@ -5,6 +5,7 @@
 #include "moe_kvsnap.h"
 #include "moe_pressure_bridge.h"
 #include "android_env_guard.h"
+#include "android_openmp.h"
 #include "android_prop_bridge.h"
 #include "src/llama-thread-affinity.h"
 #include "moe_memory.h"
@@ -41,6 +42,7 @@
 #include <unistd.h>
 
 #ifdef __ANDROID__
+#include <dlfcn.h>
 #include <pthread.h>
 #include <sched.h>
 #endif
@@ -2659,7 +2661,19 @@ bool MoeRuntime::start() {
     impl->worker = std::thread([this] {
 #ifdef __ANDROID__
         pthread_setname_np(pthread_self(), "mobiinfer-infer");
-        if (pin_non_prime_enabled()) {
+        // Resolve on the worker after any Vulkan/HTP fallback. The embedded
+        // server has no attached ggml threadpool, so cpuparams.poll alone
+        // cannot set libomp's per-thread wait policy.
+        const auto cpu_policy = mobiinfer::android_resolve_dense_cpu_thread_policy(
+            impl->backend_code, mobiinfer::android_prop_get("debug.mobiinfer.cpu_poll"));
+        const int blocktime_ms = mobiinfer::android_worker_blocktime_ms(
+            cpu_policy, !mobiinfer::android_prop_get("debug.mobiinfer.kmp_blocktime").empty(),
+            mobiinfer::android_env_get("OMP_WAIT_POLICY"));
+        const mobiinfer::ScopedOpenmpBlocktime worker_blocktime(
+            blocktime_ms > 0, blocktime_ms, 0,
+            reinterpret_cast<mobiinfer::ScopedOpenmpBlocktime::SetFn>(dlsym(RTLD_DEFAULT, "kmp_set_blocktime")),
+            reinterpret_cast<mobiinfer::ScopedOpenmpBlocktime::GetFn>(dlsym(RTLD_DEFAULT, "kmp_get_blocktime")));
+        if (cpu_policy.pin_non_prime && pin_non_prime_enabled()) {
             const auto & topo = get_non_prime_topology();
             if (topo.non_prime_count >= 4) {
                 cpu_set_t allowed;
