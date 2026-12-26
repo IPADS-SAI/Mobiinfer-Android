@@ -3916,8 +3916,8 @@ Java_com_mobiinfer_demo_LlamaEngine_nativeSetCacheDir(
 
 extern "C"
 JNIEXPORT void JNICALL
-Java_com_mobiinfer_demo_LlamaEngine_nativeSetFilesDir(
-        JNIEnv * env, jobject /*unused*/, jstring files_dir) {
+Java_com_mobiinfer_demo_LlamaEngineKt_nativeSetFilesDir(
+        JNIEnv * env, jclass /*unused*/, jstring files_dir) {
     jni_guard::jni_catch_all_void(
         [&]() {
             if (!files_dir) return;

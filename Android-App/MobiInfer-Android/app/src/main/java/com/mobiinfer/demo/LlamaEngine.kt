@@ -44,6 +44,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
+private external fun nativeSetFilesDir(filesDir: String)
+
 sealed class LlamaState {
     object Uninitialized : LlamaState()
     object Initializing : LlamaState()
@@ -1015,7 +1017,6 @@ class LlamaEngine private constructor(
     private external fun nativePressureHandledAtMs(): Long
     private external fun nativePressureCancel()
     private external fun nativeMoeStats(): String
-    private external fun nativeSetFilesDir(filesDir: String)
     private external fun nativeSetCacheDir(cacheDir: String)
     private external fun nativeConfigureKvSnapshots(snapshotDir: String, enabled: Boolean, maxBytes: Long)
     private external fun nativeGetKvSnapshotStats(): LongArray
