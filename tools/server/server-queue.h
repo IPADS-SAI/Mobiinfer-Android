@@ -2,6 +2,7 @@
 
 #include "server-task.h"
 
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <mutex>
@@ -165,6 +166,12 @@ public:
         const std::unordered_set<int> & id_tasks,
         int timeout,
         const uint64_t * expected_wakeup_gen = nullptr);
+
+    // Keep one deadline across notifications for other requests and stop polls.
+    server_task_result_ptr recv_until(
+        const std::unordered_set<int> & id_tasks,
+        std::chrono::steady_clock::time_point deadline,
+        const uint64_t * expected_wakeup_gen);
 
     // single-task version of recv()
     server_task_result_ptr recv(int id_task);
