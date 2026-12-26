@@ -108,6 +108,10 @@ object ModelPrefsStore {
     const val MAX_IMAGE_GEN_STEPS = 50
     const val DEFAULT_IMAGE_GEN_SIDE = 256
     const val DEFAULT_IMAGE_GEN_STEPS = 8
+    // The app has a 1–10 slider. Explicit HTTP generation requests have
+    // their own CFG range and do not go through these saved preferences.
+    const val MIN_IMAGE_GEN_CFG = 1f
+    const val MAX_IMAGE_GEN_CFG = 10f
     const val DEFAULT_IMAGE_GEN_CFG = 1.0f
     const val RANDOM_IMAGE_SEED = -1L
     const val IMAGE_SEED_MAX = 0xffffffffL
@@ -839,34 +843,38 @@ object ModelPrefsStore {
         preferences.edit().putBoolean(KEY_RESIDUAL_ADAPTER_ENABLED, enabled).apply()
     }
 
+    // Normalise old preferences as well as new writes. Material validates
+    // discrete slider values on draw, including after activity recreation.
+    internal fun normalizeImageSide(side: Int): Int {
+        val offset = side.coerceIn(MIN_IMAGE_GEN_SIDE, MAX_IMAGE_GEN_SIDE) - MIN_IMAGE_GEN_SIDE
+        val steps = (offset + IMAGE_GEN_SIDE_STEP / 2) / IMAGE_GEN_SIDE_STEP
+        return MIN_IMAGE_GEN_SIDE + steps * IMAGE_GEN_SIDE_STEP
+    }
+
     fun getImageGenWidth(context: Context): Int =
         getImageGenWidth(prefs(context))
 
     internal fun getImageGenWidth(preferences: SharedPreferences): Int =
-        preferences.getInt(KEY_IMAGE_WIDTH, DEFAULT_IMAGE_GEN_SIDE)
-            .coerceIn(MIN_IMAGE_GEN_SIDE, MAX_IMAGE_GEN_SIDE)
+        normalizeImageSide(preferences.getInt(KEY_IMAGE_WIDTH, DEFAULT_IMAGE_GEN_SIDE))
 
     fun setImageGenWidth(context: Context, width: Int) =
         setImageGenWidth(prefs(context), width)
 
     internal fun setImageGenWidth(preferences: SharedPreferences, width: Int) {
-        val clamped = width.coerceIn(MIN_IMAGE_GEN_SIDE, MAX_IMAGE_GEN_SIDE)
-        preferences.edit().putInt(KEY_IMAGE_WIDTH, clamped).apply()
+        preferences.edit().putInt(KEY_IMAGE_WIDTH, normalizeImageSide(width)).apply()
     }
 
     fun getImageGenHeight(context: Context): Int =
         getImageGenHeight(prefs(context))
 
     internal fun getImageGenHeight(preferences: SharedPreferences): Int =
-        preferences.getInt(KEY_IMAGE_HEIGHT, DEFAULT_IMAGE_GEN_SIDE)
-            .coerceIn(MIN_IMAGE_GEN_SIDE, MAX_IMAGE_GEN_SIDE)
+        normalizeImageSide(preferences.getInt(KEY_IMAGE_HEIGHT, DEFAULT_IMAGE_GEN_SIDE))
 
     fun setImageGenHeight(context: Context, height: Int) =
         setImageGenHeight(prefs(context), height)
 
     internal fun setImageGenHeight(preferences: SharedPreferences, height: Int) {
-        val clamped = height.coerceIn(MIN_IMAGE_GEN_SIDE, MAX_IMAGE_GEN_SIDE)
-        preferences.edit().putInt(KEY_IMAGE_HEIGHT, clamped).apply()
+        preferences.edit().putInt(KEY_IMAGE_HEIGHT, normalizeImageSide(height)).apply()
     }
 
     fun getImageGenSteps(context: Context, model: ModelInfo): Int =
@@ -946,15 +954,19 @@ object ModelPrefsStore {
         } else {
             preferences.getFloat(KEY_IMAGE_CFG, DEFAULT_IMAGE_GEN_CFG)
         }
-        return stored.coerceIn(1f, 15f)
+        val fallback = modelDefault?.takeIf { it.isFinite() } ?: DEFAULT_IMAGE_GEN_CFG
+        return normalizeImageCfg(if (stored.isFinite()) stored else fallback)
     }
+
+    private fun normalizeImageCfg(cfg: Float): Float =
+        (cfg.coerceIn(MIN_IMAGE_GEN_CFG, MAX_IMAGE_GEN_CFG) * 10).roundToInt() / 10f
 
     fun setImageGenCfg(context: Context, model: ModelInfo, cfg: Float) =
         setImageGenCfg(prefs(context), model, cfg)
 
     internal fun setImageGenCfg(preferences: SharedPreferences, model: ModelInfo, cfg: Float) {
-        // Keep one decimal place so the UI never shows 3.0000001.
-        val stepped = (cfg.coerceIn(1f, 15f) * 10).roundToInt() / 10f
+        if (!cfg.isFinite()) return
+        val stepped = normalizeImageCfg(cfg)
         if (model.defaultCfg == null) {
             preferences.edit().putFloat(KEY_IMAGE_CFG, stepped).apply()
             return
