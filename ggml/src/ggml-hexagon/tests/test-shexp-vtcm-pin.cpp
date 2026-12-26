@@ -791,6 +791,25 @@ static void test_vtcm_pin_planner_and_dcache_bypass() {
         htp_vtcm_pin_plan_pair(mma_tight_4m, 2, 0, tens, 8, vtcm_base, vtcm_4m, &empty_4m, &out_b);
         CHECK(out_b.count == 0,
               "4 MiB VTCM declines pin when MUL_MAT_ADD kp->vtcm_size + slack overflows");
+
+        // Negative P1 guard: HMX batched MUL_MAT_ADD must decline pinning (bias DMA OOB hazard)
+        htp_op_desc mma_batched_cons[2] = {
+            make_desc(HTP_OP_RMS_NORM,    {0}, {1}, 256 * 1024),
+            make_desc(HTP_OP_MUL_MAT_ADD, {3, 7, 1}, {2}, 1 * 1024 * 1024),
+        };
+        ((htp_mm_kernel_params *) mma_batched_cons[1].kernel_params)->kernel_type = HTP_MM_KERNEL_HMX_BATCHED;
+        htp_vtcm_pin_plan_pair(mma_batched_cons, 2, 0, tens, 8, vtcm_base, vtcm_size, &empty_b, &out_b);
+        CHECK(out_b.count == 0,
+              "declines pin into HMX_BATCHED MUL_MAT_ADD (bias DMA OOB guard)");
+
+        htp_op_desc mma_batched_prod[2] = {
+            make_desc(HTP_OP_MUL_MAT_ADD, {3, 7, 0}, {1}, 1 * 1024 * 1024),
+            make_desc(HTP_OP_ADD,         {1, 0}, {2}, 256 * 1024),
+        };
+        ((htp_mm_kernel_params *) mma_batched_prod[0].kernel_params)->kernel_type = HTP_MM_KERNEL_HMX_BATCHED;
+        htp_vtcm_pin_plan_pair(mma_batched_prod, 2, 0, tens, 8, vtcm_base, vtcm_size, &empty_b, &out_b);
+        CHECK(out_b.count == 0,
+              "declines pin out of HMX_BATCHED MUL_MAT_ADD");
     }
 
     // Positive 4 MiB VTCM sanity: small non-matmul kparams->vtcm_size DOES pin 48 KiB

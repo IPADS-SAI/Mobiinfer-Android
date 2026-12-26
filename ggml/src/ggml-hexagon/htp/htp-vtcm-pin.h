@@ -129,6 +129,11 @@ static inline size_t htp_vtcm_pin_op_vtcm_need(const struct htp_op_desc * op) {
             if (kp->vtcm_size <= 0) {
                 return SIZE_MAX;
             }
+            // HMX batched MUL_MAT_ADD advances cur_bias_addr per batch slice while DMAing
+            // full params->bias_bytes, which would read past a VTCM-pinned src2 at top of VTCM.
+            if (op->opcode == HTP_OP_MUL_MAT_ADD && kp->kernel_type == HTP_MM_KERNEL_HMX_BATCHED) {
+                return SIZE_MAX;
+            }
             return htp_vtcm_pin_add_slack((uint32_t) kp->vtcm_size);
         }
         case HTP_OP_ADD:

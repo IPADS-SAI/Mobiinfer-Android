@@ -683,20 +683,21 @@ static int test_nx_swiglu_nc0_and_k4096_parity(void) {
             htp_mm_hmx_vtcm_layout_build(&Ltmp, HTP_MM_KERNEL_HMX_2D, HTP_TYPE_Q4_0, K, 32, 1024, 1, 1, 8, ats, 0);
             const size_t off_dst2 = hex_align_up(Ltmp.total_bytes, HTP_MM_HMX_TILE_SIZE);
             const size_t pipe3_sz = off_dst2 + Ltmp.output_area_bytes;
-            if (Ltmp.total_bytes >= 8u * 1024u * 1024u && pipe3_sz > Ltmp.total_bytes) {
-                ctx.vtcm_size = Ltmp.total_bytes; // forces else (2-buffer fallback) while vtcm >= 8 MiB -> nc0=512!
-                memset(dopt, 0, (size_t) M * N_ff * sizeof(float));
-                g_hmx_job_count = 0; g_hmx_col_tiles_n = 0;
-                int rc_fb = hmx_mm_nx_swiglu_2d_f32(&octx, &kp);
-                CHECK(rc_fb == HTP_STATUS_OK, "%s 2-buf fallback rc=%d", cases[ci].name, rc_fb);
-                CHECK(dma0.head == dma0.tail, "%s 2-buf fallback DMA not drained", cases[ci].name);
-                CHECK(g_hmx_col_tiles_log[0] == 16u && g_hmx_col_tiles_log[1] == 16u,
-                      "%s 2-buf fallback expected ctiles=16, got [%lu,%lu]",
-                      cases[ci].name, (unsigned long) g_hmx_col_tiles_log[0], (unsigned long) g_hmx_col_tiles_log[1]);
-                for (uint32_t i = 0; i < M * N_ff; ++i) {
-                    CHECK(memcmp(&dref[i], &dopt[i], sizeof(float)) == 0,
-                          "%s 2-buf fallback mismatch at %lu", cases[ci].name, (unsigned long) i);
-                }
+            CHECK(Ltmp.total_bytes >= 8u * 1024u * 1024u && pipe3_sz > Ltmp.total_bytes,
+                  "%s expected Ltmp.total_bytes (%zu) >= 8 MiB and pipe3_sz (%zu) > Ltmp.total_bytes",
+                  cases[ci].name, Ltmp.total_bytes, pipe3_sz);
+            ctx.vtcm_size = Ltmp.total_bytes; // forces else (2-buffer fallback) while vtcm >= 8 MiB -> nc0=512!
+            memset(dopt, 0, (size_t) M * N_ff * sizeof(float));
+            g_hmx_job_count = 0; g_hmx_col_tiles_n = 0;
+            int rc_fb = hmx_mm_nx_swiglu_2d_f32(&octx, &kp);
+            CHECK(rc_fb == HTP_STATUS_OK, "%s 2-buf fallback rc=%d", cases[ci].name, rc_fb);
+            CHECK(dma0.head == dma0.tail, "%s 2-buf fallback DMA not drained", cases[ci].name);
+            CHECK(g_hmx_col_tiles_log[0] == 16u && g_hmx_col_tiles_log[1] == 16u,
+                  "%s 2-buf fallback expected ctiles=16, got [%lu,%lu]",
+                  cases[ci].name, (unsigned long) g_hmx_col_tiles_log[0], (unsigned long) g_hmx_col_tiles_log[1]);
+            for (uint32_t i = 0; i < M * N_ff; ++i) {
+                CHECK(memcmp(&dref[i], &dopt[i], sizeof(float)) == 0,
+                      "%s 2-buf fallback mismatch at %lu", cases[ci].name, (unsigned long) i);
             }
         }
 

@@ -1025,7 +1025,8 @@ static void htp_kparams_solve_hvx_mm(
     // e.g. slot_init_up [512, 2048, 6] x [512, 1, 6]), each weight slice is only
     // multiplied against ne11 rows (1-row matvec), so use rows_per_slice rather than
     // flattened src1_nrows to decide whether deep weight prefetch is needed.
-    const int rows_per_slice = (ne02 > 0 && ne03 > 0 && ne12 >= ne02 && ne13 >= ne03)
+    const int rows_per_slice = (ne02 > 0 && ne03 > 0 && ne12 >= ne02 && ne13 >= ne03 &&
+                                (ne12 % ne02) == 0 && (ne13 % ne03) == 0)
                              ? (ne11 * (ne12 / ne02) * (ne13 / ne03))
                              : src1_nrows;
 
@@ -1490,7 +1491,8 @@ bool htp_kparams_solve_mmnx(
 
     {
         const int    act_nrows      = ne11 * ne12 * ne13;
-        const int    rows_per_slice = (ne02 > 0 && ne03 > 0 && ne12 >= ne02 && ne13 >= ne03)
+        const int    rows_per_slice = (ne02 > 0 && ne03 > 0 && ne12 >= ne02 && ne13 >= ne03 &&
+                                       (ne12 % ne02) == 0 && (ne13 % ne03) == 0)
                                     ? (ne11 * (ne12 / ne02) * (ne13 / ne03))
                                     : act_nrows;
         const size_t act_row_size   = htp_mm_tiled_act_row_size(wtype, ne10);

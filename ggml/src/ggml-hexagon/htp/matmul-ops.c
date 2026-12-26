@@ -7017,11 +7017,11 @@ static int hmx_mm_nx_2d_f32(struct htp_ops_context * octx, const struct htp_mm_k
                     if (!_sw || !_ds || _sw->ne[1] == 0) { next_p++; next_nc = 0; continue; }          \
                     const size_t _n  = _sw->ne[1];                                                     \
                     const size_t _nc = next_nc;                                                        \
-                    const bool _shrink_nc0 = (_nc == 0) && ((push_step == 0) || (!used_nc0_shrink && _n >= 512u)); \
-                    if (_shrink_nc0 && _n >= 512u) { used_nc0_shrink = true; }                         \
-                    const size_t _n_cols = _shrink_nc0                                                 \
+                    const size_t _full_cols = hex_smin(_n - _nc, (size_t) n_chunk_n_cols);             \
+                    const size_t _n_cols = (_nc == 0 && (push_step == 0 || !used_nc0_shrink))          \
                         ? hmx_choose_nc0_cols(_n, (size_t) n_chunk_n_cols, m, k, vtcm_budget)          \
-                        : hex_smin(_n - _nc, (size_t) n_chunk_n_cols);                                 \
+                        : _full_cols;                                                                  \
+                    if (_n_cols < _full_cols) { used_nc0_shrink = true; }                              \
                     const size_t _wstride = _sw->nb[1];                                                \
                     const uint32_t _ts    = wmeta[next_p].tile_size;                                   \
                     const uint32_t _ps    = wmeta[next_p].aligned_tile;                                \
@@ -7053,8 +7053,9 @@ static int hmx_mm_nx_2d_f32(struct htp_ops_context * octx, const struct htp_mm_k
                     if (!_sw || !_ds || _sw->ne[1] == 0) { next_p++; next_nc = 0; continue; }
                     const size_t _n  = _sw->ne[1];
                     const size_t _nc = next_nc;
-                    if (_n >= 512u) { used_nc0_shrink = true; }
+                    const size_t _full_cols = hex_smin(_n, (size_t) n_chunk_n_cols);
                     const size_t _n_cols = hmx_choose_nc0_cols(_n, (size_t) n_chunk_n_cols, m, k, vtcm_budget);
+                    if (_n_cols < _full_cols) { used_nc0_shrink = true; }
                     const size_t _wstride = _sw->nb[1];
                     const uint32_t _ts    = wmeta[next_p].tile_size;
                     const uint32_t _ps    = wmeta[next_p].aligned_tile;
