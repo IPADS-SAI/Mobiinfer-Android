@@ -630,7 +630,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
                     for (; dim <= src_ss[0].axis; dim++) {
                         base_ne_in[0] *= tensor->src[0]->ne[dim];
                     }
-                    for (; dim <= GGML_MAX_DIMS; dim++) {
+                    for (; dim < GGML_MAX_DIMS; dim++) {
                         base_ne_in.push_back(base_ne_in.back() * tensor->src[0]->ne[dim]);
                     }
                 }
