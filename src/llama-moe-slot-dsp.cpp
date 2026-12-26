@@ -25,10 +25,10 @@ bool stage2_miss_trampoline(
         rt->add_process_ns(now_ns() - t0);
         return true;
     } catch (const std::exception & e) {
-        moe_log("dsp-slot-stage2: miss handler exception at layer=%d: %s", (int) layer, e.what());
+        rt->handle_custom_op_exception(layer, slot_ids, /*partial_scatter=*/true, "stage2_miss_trampoline", e.what());
         return false;
     } catch (...) {
-        moe_log("dsp-slot-stage2: miss handler unknown exception at layer=%d", (int) layer);
+        rt->handle_custom_op_exception(layer, slot_ids, /*partial_scatter=*/true, "stage2_miss_trampoline", "unknown exception");
         return false;
     }
 }
@@ -47,9 +47,17 @@ void map_custom_stage2_cpu_fallback(
         return;
     }
     auto * rt = static_cast<llama_moe_slot_runtime *>(desc->runtime_ctx);
-    const int64_t t0 = now_ns();
-    rt->process(desc->layer, dst->src[1], dst, /*deferred=*/false, /*lookahead_pred=*/nullptr);
-    rt->add_process_ns(now_ns() - t0);
+    try {
+        const int64_t t0 = now_ns();
+        rt->process(desc->layer, dst->src[1], dst, /*deferred=*/false, /*lookahead_pred=*/nullptr);
+        rt->add_process_ns(now_ns() - t0);
+    } catch (const std::exception & e) {
+        rt->handle_custom_op_exception(desc->layer, dst, /*partial_scatter=*/true,
+                                       "map_custom_stage2_cpu_fallback", e.what());
+    } catch (...) {
+        rt->handle_custom_op_exception(desc->layer, dst, /*partial_scatter=*/true,
+                                       "map_custom_stage2_cpu_fallback", "unknown exception");
+    }
 }
 
 } // namespace

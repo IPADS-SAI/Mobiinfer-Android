@@ -73,8 +73,8 @@ data class StoredMcpServer(
 data class AgentToolsConfig(
     val webFetchEnabled: Boolean = false,
     val webSearchEnabled: Boolean = false,
-    val webSearchProvider: WebSearchProviderType = WebSearchProviderType.BRAVE,
-    val webSearchEndpoint: String = WebSearchProviderType.BRAVE.defaultEndpointUrl.orEmpty(),
+    val webSearchProvider: WebSearchProviderType = WebSearchProviderType.EXA,
+    val webSearchEndpoint: String = webSearchProvider.defaultEndpointUrl.orEmpty(),
     val webSearchApiKey: String = "",
     val webSearchCustomMethod: CustomJsonHttpMethod = CustomJsonHttpMethod.GET,
     val mcpServers: List<StoredMcpServer> = emptyList(),
@@ -383,14 +383,18 @@ object AgentToolsPrefsStore {
     }
 
     internal fun parseProviderType(raw: String?): WebSearchProviderType {
-        if (raw.isNullOrBlank()) return WebSearchProviderType.BRAVE
+        if (raw.isNullOrBlank()) return WebSearchProviderType.EXA
         val normalized = raw.trim().uppercase(Locale.ROOT)
         return when (normalized) {
+            "EXA" -> WebSearchProviderType.EXA
+            "PARALLEL" -> WebSearchProviderType.PARALLEL
+            "TINYFISH" -> WebSearchProviderType.TINYFISH
+            "DEEPSEEK", "DEEPSEEK_WEBSEARCH" -> WebSearchProviderType.DEEPSEEK
             "BRAVE" -> WebSearchProviderType.BRAVE
             "TAVILY" -> WebSearchProviderType.TAVILY
             "SEARXNG" -> WebSearchProviderType.SEARXNG
             "CUSTOM", "CUSTOM_JSON" -> WebSearchProviderType.CUSTOM_JSON
-            else -> WebSearchProviderType.BRAVE
+            else -> WebSearchProviderType.EXA
         }
     }
 

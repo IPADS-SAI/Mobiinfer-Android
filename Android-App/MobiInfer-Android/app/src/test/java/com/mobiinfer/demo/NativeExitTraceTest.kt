@@ -77,4 +77,80 @@ class NativeExitTraceTest {
         assertTrue(result.contains("#3 pc 9999 unknown"))
         assertFalse(result.contains("libsecret"))
     }
+
+    @Test
+    fun extractsAllowlistedUncaughtVulkanAndStdExceptionsWithoutLeakingPrivateText() {
+        val frames = bytes(4, number(1, 0xffce8) + text(4, "abort_message") + text(6, "/data/app/libggml-base.so")) +
+            bytes(4, number(1, 0x1234) + text(4, "ggml_backend_vk_graph_compute") + text(6, "/data/app/libggml-vulkan.so"))
+        val base = number(6, 11) + thread(11, frames)
+
+        val deviceLost = read(
+            base + text(14, "terminating due to uncaught exception of type vk::DeviceLostError: vk::Queue::submit: ErrorDeviceLost secret_prompt")
+        )
+        assertEquals(
+            "native: uncaught vk::DeviceLostError (vk::Queue::submit / ErrorDeviceLost)",
+            deviceLost.lines().first()
+        )
+        assertFalse(deviceLost.contains("secret_prompt"))
+        assertTrue(deviceLost.contains("libggml-vulkan.so ggml_backend_vk_graph_compute"))
+
+        val oom = read(
+            base + text(14, "terminating with uncaught exception of type vk::OutOfDeviceMemoryError: Requested buffer size exceeds device buffer size limit")
+        )
+        assertEquals(
+            "native: uncaught vk::OutOfDeviceMemoryError (Requested buffer size exceeds device buffer size limit)",
+            oom.lines().first()
+        )
+
+        val ndkStd = read(
+            base + text(14, "terminating due to uncaught exception of type std::__ndk1::system_error: VK_ERROR_OUT_OF_POOL_MEMORY /sdcard/user_chat.txt")
+        )
+        assertEquals(
+            "native: uncaught std::system_error (VK_ERROR_OUT_OF_POOL_MEMORY)",
+            ndkStd.lines().first()
+        )
+        assertFalse(ndkStd.contains("user_chat"))
+
+        val shmem = read(
+            base + text(14, "terminating due to uncaught exception of type std::runtime_error: Shared memory size too small for matrix multiplication.")
+        )
+        assertEquals(
+            "native: uncaught std::runtime_error (Shared memory size too small)",
+            shmem.lines().first()
+        )
+
+        val allowlistedTypeWithPrivateMsg = read(
+            base + text(14, "terminating due to uncaught exception of type std::runtime_error: private user message 12345")
+        )
+        assertEquals("native: uncaught std::runtime_error", allowlistedTypeWithPrivateMsg.lines().first())
+        assertFalse(allowlistedTypeWithPrivateMsg.contains("private"))
+        assertFalse(allowlistedTypeWithPrivateMsg.contains("12345"))
+
+        val unlisted = read(
+            base + text(14, "terminating due to uncaught exception of type secret_ns::MyCustomError: user password xyz")
+        )
+        assertEquals("native: uncaught unlisted", unlisted.lines().first())
+        assertFalse(unlisted.contains("secret_ns"))
+        assertFalse(unlisted.contains("MyCustomError"))
+        assertFalse(unlisted.contains("password"))
+
+        val foreign = read(base + text(14, "terminating due to uncaught foreign exception"))
+        assertEquals("native: uncaught foreign exception", foreign.lines().first())
+    }
+
+    @Test
+    fun skipsAbortMessageFrameForSiteAndPreservesUncaughtExceptionOnTruncation() {
+        val frames = bytes(4, number(1, 0xffce8) + text(4, "abort_message") + text(6, "/data/app/libggml-base.so")) +
+            bytes(4, number(1, 0x4567) + text(4, "ggml_backend_vk_synchronize") + text(6, "/data/app/libggml-vulkan.so"))
+        val noAbortText = read(number(6, 5) + thread(5, frames))
+        assertEquals("native: libggml-vulkan.so+ggml_backend_vk_synchronize", noAbortText.lines().first())
+
+        val truncated = number(6, 5) +
+            text(14, "terminating due to uncaught exception of type vk::DeviceLostError: ErrorDeviceLost") +
+            byteArrayOf(10, 42)
+        assertEquals(
+            "native: uncaught vk::DeviceLostError (ErrorDeviceLost) (incomplete) (no crashing-thread frames)",
+            read(truncated)
+        )
+    }
 }

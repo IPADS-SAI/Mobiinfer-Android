@@ -7,8 +7,6 @@ import android.content.res.Configuration
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.os.Looper
-import android.os.SystemClock
 import android.text.Editable
 import android.text.TextWatcher
 import android.util.Log
@@ -27,11 +25,9 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.GravityCompat
-import androidx.core.view.OneShotPreDrawListener
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
-import androidx.core.view.doOnPreDraw
 import androidx.core.view.updatePadding
 import androidx.drawerlayout.widget.DrawerLayout
 import androidx.lifecycle.lifecycleScope
@@ -92,12 +88,23 @@ class MainActivity : AppCompatActivity() {
     private lateinit var imageApiStatusCapsule: ImageApiStatusCapsule
     private lateinit var drawerLayout: DrawerLayout
     private lateinit var recyclerConversations: RecyclerView
-    private lateinit var conversationAdapter: ConversationAdapter
+
+    private val conversationDrawerController: ConversationDrawerAndPersistenceController by lazy {
+        ConversationDrawerAndPersistenceController(
+            activity = this,
+            drawerLayout = drawerLayout,
+            recyclerConversations = recyclerConversations,
+            messages = messages,
+            currentConversationId = { currentConversationId },
+            isLoadingConversation = { isLoadingConversation },
+            advanceMessageIdCounter = { next -> messageIdCounter = maxOf(messageIdCounter, next) },
+            onOpenConversation = { id -> openConversation(id, restoreContext = true) },
+            onConfirmDeleteConversations = ::confirmDeleteConversations,
+        )
+    }
 
     private var currentConversationId: String? = null
     private var conversationLoadJob: Job? = null
-    private var conversationListJob: Job? = null
-    private var isDeletingConversations = false
     private var exportConversationJob: Job? = null
     private var conversationLoadToken = 0L
     private var isLoadingConversation = false
@@ -105,59 +112,11 @@ class MainActivity : AppCompatActivity() {
     // Set when the UI is showing a conversation whose history still needs to be
     // pushed into the engine (cold start, model reload, or conversation switch).
     private var pendingRestore = false
-    // Throttle for the in-flight streaming checkpoint (see [persistDuringStreaming]).
-    private var lastStreamPersistAt = 0L
-    // While the model streams, only keep the list pinned to the bottom when the
-    // user has not scrolled away. Scrolling up disables it until they return to
-    // the bottom (or send a new message).
-    private var autoFollowStreaming = true
-    private var streamingScroll: OneShotPreDrawListener? = null
-    private val bottomSettleAnchor = StreamingBottomAnchor()
-    private var bottomSettleListenerAttached = false
-    private var bottomSettlePinPosted = false
-    private var bottomSettleTimeoutRunnable: Runnable? = null
-
-    private val bottomSettlePinRunnable = Runnable {
-        bottomSettlePinPosted = false
-        if (bottomSettleAnchor.isArmed) {
-            pinChatToBottomNow(onlyIfFollowing = true)
-        }
-    }
-
-    private val bottomSettleLayoutListener = View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
-        if (!bottomSettleAnchor.isArmed) {
-            detachBottomSettleObservers()
-            return@OnLayoutChangeListener
-        }
-        val adapterCount = chatAdapter.itemCount
-        val layoutManager = recyclerChat.layoutManager as? LinearLayoutManager
-        val lastItemHeight = if (layoutManager != null && adapterCount > 0) {
-            layoutManager.findViewByPosition(adapterCount - 1)
-                ?.let { measureLastItemSpan(layoutManager, it) } ?: 0
-        } else {
-            0
-        }
-        val action = bottomSettleAnchor.onLayoutChanged(
-            nowMs = SystemClock.uptimeMillis(),
-            autoFollow = autoFollowStreaming,
-            itemCount = adapterCount,
-            lastItemHeight = lastItemHeight,
-            recyclerHeight = recyclerChat.height,
-            paddingTop = recyclerChat.paddingTop,
-            paddingBottom = recyclerChat.paddingBottom,
-            canScrollDown = recyclerChat.canScrollVertically(1),
-        )
-        when (action) {
-            StreamingBottomAnchor.LayoutAction.PIN_BOTTOM -> {
-                if (!bottomSettlePinPosted) {
-                    bottomSettlePinPosted = true
-                    recyclerChat.post(bottomSettlePinRunnable)
-                }
-            }
-            StreamingBottomAnchor.LayoutAction.DISARM -> detachBottomSettleObservers()
-            StreamingBottomAnchor.LayoutAction.NONE -> Unit
-        }
-    }
+    private val scrollAnchorController = ChatScrollAnchorController(
+        recyclerViewProvider = { if (::recyclerChat.isInitialized) recyclerChat else null },
+        chatAdapterProvider = { chatAdapter },
+        isHostAlive = { !isDestroyed && !isFinishing },
+    )
 
     private lateinit var engine: LlamaEngine
     private var generationJob: Job? = null
@@ -178,13 +137,8 @@ class MainActivity : AppCompatActivity() {
     private val loadedModelId: String?
         get() = LlamaEngine.loadedModelId
 
-    private class InlineDownload(val id: Long, val modelId: String) {
-        var preflightInProgress = false
-    }
-
     private var pendingPrompt: String? = null
     private var pendingDocument: DocumentTextExtractor.ExtractedDocument? = null
-    private var inlineDownload: InlineDownload? = null
     private var inlineSendJob: Job? = null
     private var pendingImageRequest: ImageRequest? = null
     private var onDownloadNotificationReady: ((Boolean) -> Unit)? = null
@@ -193,12 +147,10 @@ class MainActivity : AppCompatActivity() {
         onDownloadNotificationReady = null
         callback?.invoke(proceed)
     }
-    private var isInlineDownloading = false
     @Volatile
     private var isInlineModelLoad = false
     @Volatile
     private var isDefaultModelLoad = false
-    private var lastDownloadUiAt = 0L
     private var messageIdCounter = 1L
     private val messages = mutableListOf<ChatMessage>()
 
@@ -238,8 +190,41 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
-    private var xiaomiNpuNoticeDialog: AlertDialog? = null
-    private var legacySnapdragonNoticeDialog: AlertDialog? = null
+    private val deviceCompatibilityNotices: DeviceCompatibilityNoticeController by lazy {
+        DeviceCompatibilityNoticeController(activity = this)
+    }
+
+    private val inlineDownloadCoordinatorDelegate = lazy {
+        InlineDownloadCoordinator(
+            activity = this,
+            messages = messages,
+            chatAdapter = chatAdapter,
+            nextMessageId = { messageIdCounter++ },
+            removeMessage = ::removeMessage,
+            scrollToBottom = ::scrollToBottom,
+            enableInput = ::enableInput,
+            withDownloadNotification = ::withDownloadNotification,
+            onRestorePendingDraft = { clearImageRequest ->
+                pendingPrompt?.let { etInput.setText(it) }
+                pendingPrompt = null
+                pendingDocument?.let { doc ->
+                    documentAttachmentCoordinator.restoreAttachedDocument(doc)
+                }
+                pendingDocument = null
+                if (clearImageRequest) {
+                    pendingImageRequest = null
+                }
+                if (chatMediaCoordinatorDelegate.isInitialized()) {
+                    chatMediaCoordinator.restoreAndClearPendingMedia()
+                }
+            },
+            onDownloadCompleted = { modelId -> loadModelThenSend(modelId) },
+            onFocusInput = { etInput.requestFocus() },
+        )
+    }
+    private val inlineDownloadCoordinator: InlineDownloadCoordinator by inlineDownloadCoordinatorDelegate
+    private val isInlineDownloading: Boolean
+        get() = inlineDownloadCoordinatorDelegate.isInitialized() && inlineDownloadCoordinator.isDownloading
 
     private val crashReportCoordinator: CrashReportCoordinator by lazy {
         CrashReportCoordinator(activity = this)
@@ -368,8 +353,7 @@ class MainActivity : AppCompatActivity() {
                 (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager)
                     .hideSoftInputFromWindow(etInput.windowToken, 0)
                 collapseAppBar()
-                cancelBottomSettleAnchor()
-                autoFollowStreaming = true
+                scrollAnchorController.resetForNewOutgoingTurn()
             },
             onBeginModelFlow = { prompt, requestOverride ->
                 beginModelFlow(prompt, requestOverride)
@@ -593,70 +577,7 @@ class MainActivity : AppCompatActivity() {
         // before uploading the sanitized crash/diagnostic log.
         crashReportCoordinator.checkAndPromptOnLaunch()
 
-        if (!maybeShowLegacySnapdragonNotice()) {
-            maybeShowXiaomiNpuMmapNotice()
-        }
-    }
-
-    private fun maybeShowLegacySnapdragonNotice(): Boolean {
-        if (isFinishing || isDestroyed) return false
-        if (!ModelPrefsStore.shouldShowLegacySnapdragonNotice(this)) return false
-        val chip = ModelPrefsStore.detectLegacySnapdragonChip() ?: return false
-        if (legacySnapdragonNoticeDialog?.isShowing == true) return true
-        val chipNameRes = when (chip) {
-            ModelPrefsStore.LegacySnapdragonChip.SD_8_GEN_1 -> R.string.legacy_snapdragon_chip_8_gen_1
-            ModelPrefsStore.LegacySnapdragonChip.SD_8_PLUS_GEN_1 -> R.string.legacy_snapdragon_chip_8_plus_gen_1
-            ModelPrefsStore.LegacySnapdragonChip.SD_8_GEN_2 -> R.string.legacy_snapdragon_chip_8_gen_2
-            ModelPrefsStore.LegacySnapdragonChip.SD_8S_GEN_3 -> R.string.legacy_snapdragon_chip_8s_gen_3
-            ModelPrefsStore.LegacySnapdragonChip.SD_8_GEN_3 -> R.string.legacy_snapdragon_chip_8_gen_3
-        }
-        val chipLabel = getString(chipNameRes)
-        val deviceModel = Build.MODEL.orEmpty().trim()
-        val deviceLabel = if (deviceModel.isNotEmpty()) {
-            getString(R.string.legacy_snapdragon_device_with_model, deviceModel, chipLabel)
-        } else {
-            chipLabel
-        }
-        val dialog = AlertDialog.Builder(this)
-            .setTitle(R.string.legacy_snapdragon_notice_title)
-            .setMessage(getString(R.string.legacy_snapdragon_notice_message, deviceLabel))
-            .setPositiveButton(R.string.legacy_snapdragon_notice_ok) { _, _ ->
-                ModelPrefsStore.markLegacySnapdragonNoticeShown(this)
-            }
-            .setOnCancelListener {
-                ModelPrefsStore.markLegacySnapdragonNoticeShown(this)
-            }
-            .setOnDismissListener {
-                legacySnapdragonNoticeDialog = null
-                if (!isFinishing && !isDestroyed) {
-                    maybeShowXiaomiNpuMmapNotice()
-                }
-            }
-            .create()
-        legacySnapdragonNoticeDialog = dialog
-        dialog.show()
-        return true
-    }
-
-    private fun maybeShowXiaomiNpuMmapNotice() {
-        if (isFinishing || isDestroyed) return
-        if (!ModelPrefsStore.shouldShowXiaomiNpuMmapNotice(this)) return
-        if (xiaomiNpuNoticeDialog?.isShowing == true) return
-        val dialog = AlertDialog.Builder(this)
-            .setTitle(R.string.xiaomi_npu_mmap_notice_title)
-            .setMessage(R.string.xiaomi_npu_mmap_notice_message)
-            .setPositiveButton(R.string.xiaomi_npu_mmap_notice_ok) { _, _ ->
-                ModelPrefsStore.markXiaomiNpuMmapNoticeShown(this)
-            }
-            .setOnCancelListener {
-                ModelPrefsStore.markXiaomiNpuMmapNoticeShown(this)
-            }
-            .setOnDismissListener {
-                xiaomiNpuNoticeDialog = null
-            }
-            .create()
-        xiaomiNpuNoticeDialog = dialog
-        dialog.show()
+        deviceCompatibilityNotices.maybeShowNotices()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -809,18 +730,16 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, R.string.image_error_copied, Toast.LENGTH_SHORT).show()
         }
         chatAdapter.setOnDownloadConfirm {
-            startInlineDownload()
+            inlineDownloadCoordinator.startInlineDownload()
         }
         chatAdapter.setOnDownloadCancel {
-            cancelDownloadPrompt()
+            inlineDownloadCoordinator.cancelDownloadPrompt()
         }
         chatAdapter.setOnDownloadPause {
-            if (isInlineDownloading && inlineDownload?.modelId == ModelDownloadController.runningModelId()) {
-                ModelDownloadService.pause(this)
-            }
+            inlineDownloadCoordinator.pauseIfActive()
         }
         chatAdapter.setOnDownloadResume {
-            startInlineDownload()
+            inlineDownloadCoordinator.startInlineDownload()
         }
         chatAdapter.setOnSuggestionClick { suggestion ->
             if (isVideoProcessingActive()) {
@@ -848,33 +767,7 @@ class MainActivity : AppCompatActivity() {
         recyclerChat.layoutManager = LinearLayoutManager(this)
         recyclerChat.adapter = chatAdapter
         (recyclerChat.itemAnimator as? androidx.recyclerview.widget.SimpleItemAnimator)?.supportsChangeAnimations = false
-        recyclerChat.addOnScrollListener(object : RecyclerView.OnScrollListener() {
-            override fun onScrollStateChanged(view: RecyclerView, newState: Int) {
-                if (newState == RecyclerView.SCROLL_STATE_DRAGGING ||
-                    newState == RecyclerView.SCROLL_STATE_SETTLING
-                ) {
-                    // User initiated a drag or fling: immediately cancel any
-                    // post-stream settle anchor so we never fight their touch.
-                    cancelBottomSettleAnchor()
-                }
-                if (newState == RecyclerView.SCROLL_STATE_DRAGGING) {
-                    autoFollowStreaming = false
-                } else if (newState == RecyclerView.SCROLL_STATE_IDLE && isChatAtBottom()) {
-                    autoFollowStreaming = true
-                }
-            }
-
-            override fun onScrolled(view: RecyclerView, dx: Int, dy: Int) {
-                // During a user drag/fling follow the viewport; while idle only
-                // re-enable following, never disable it (layout changes from
-                // growing messages also emit onScrolled).
-                if (view.scrollState == RecyclerView.SCROLL_STATE_IDLE) {
-                    if (isChatAtBottom()) autoFollowStreaming = true
-                } else {
-                    autoFollowStreaming = isChatAtBottom()
-                }
-            }
-        })
+        scrollAnchorController.attachScrollListener(recyclerChat)
 
         cardInputBar.viewTreeObserver.addOnGlobalLayoutListener {
             recyclerChat.setPadding(
@@ -890,61 +783,9 @@ class MainActivity : AppCompatActivity() {
 
     // -------------------------------------------------------- conversation drawer
 
-    private fun setupConversationDrawer() {
-        conversationAdapter = ConversationAdapter(
-            onOpen = { meta ->
-                if (meta.id != currentConversationId) openConversation(meta.id, restoreContext = true)
-                drawerLayout.closeDrawers()
-            },
-            onDelete = { meta -> confirmDeleteConversations(setOf(meta.id)) },
-            onRename = { meta -> showRenameDialog(meta) },
-            onSelectionChanged = ::updateConversationSelectionControls,
-        )
-        recyclerConversations.layoutManager = LinearLayoutManager(this)
-        recyclerConversations.adapter = conversationAdapter
-        findViewById<View>(R.id.btn_conv_select_mode).setOnClickListener {
-            conversationAdapter.setSelecting(!conversationAdapter.isSelecting)
-        }
-        findViewById<View>(R.id.btn_conv_select_all).setOnClickListener { conversationAdapter.toggleAll() }
-        findViewById<View>(R.id.btn_conv_bulk_delete).setOnClickListener {
-            confirmDeleteConversations(conversationAdapter.checkedConversations())
-        }
-        drawerLayout.addDrawerListener(object : DrawerLayout.SimpleDrawerListener() {
-            override fun onDrawerClosed(drawerView: View) = conversationAdapter.setSelecting(false)
-        })
-        updateConversationSelectionControls()
-    }
+    private fun setupConversationDrawer() = conversationDrawerController.setup()
 
-    private fun updateConversationSelectionControls() {
-        val selecting = conversationAdapter.isSelecting
-        findViewById<View>(R.id.tv_recent_conversations).visibility = if (selecting) View.GONE else View.VISIBLE
-        findViewById<MaterialButton>(R.id.btn_conv_select_mode).apply {
-            setText(if (selecting) R.string.cancel else R.string.batch_delete_conversations)
-            isEnabled = conversationAdapter.itemCount > 0 && !isDeletingConversations
-        }
-        findViewById<MaterialButton>(R.id.btn_conv_select_all).apply {
-            visibility = if (selecting) View.VISIBLE else View.GONE
-            setText(if (conversationAdapter.allChecked) R.string.deselect_all_conversations else R.string.select_all_conversations)
-        }
-        findViewById<MaterialButton>(R.id.btn_conv_bulk_delete).apply {
-            visibility = if (selecting) View.VISIBLE else View.GONE
-            val count = conversationAdapter.checkedCount
-            text = getString(R.string.delete_conversations_count, count)
-            isEnabled = count > 0 && !isDeletingConversations
-        }
-    }
-
-    private fun refreshConversationList() {
-        val appCtx = applicationContext
-        conversationListJob?.cancel()
-        conversationListJob = lifecycleScope.launch {
-            val items = withContext(ConversationStore.ioDispatcher) {
-                ConversationStore.list(appCtx)
-            }
-            if (isDestroyed || isFinishing) return@launch
-            conversationAdapter.submit(items, currentConversationId)
-        }
-    }
+    private fun refreshConversationList() = conversationDrawerController.refreshList()
 
     private fun requestGenerationStop(job: Job? = generationJob) {
         if (job == null) return
@@ -973,15 +814,18 @@ class MainActivity : AppCompatActivity() {
     // pending send before replacing the list, leaving any service download alone.
     private fun detachInlineSend() {
         val job = inlineSendJob
-        if (job == null && inlineDownload == null) return
+        val hasInlineCard = inlineDownloadCoordinatorDelegate.isInitialized() &&
+            inlineDownloadCoordinator.hasActiveCard
+        if (job == null && !hasInlineCard) return
         if (job != null) {
             inlineSendJob = null
             job.cancel()
             isInlineModelLoad = false
             chatAdapter.clearActiveAiMessage()
         }
-        removeDownloadPrompt()
-        isInlineDownloading = false
+        if (inlineDownloadCoordinatorDelegate.isInitialized()) {
+            inlineDownloadCoordinator.detach()
+        }
         pendingPrompt = null
         pendingDocument = null
         pendingImageRequest = null
@@ -998,13 +842,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun showConversationStorageError() {
-        runOnUiThread {
-            if (!isDestroyed && !isFinishing) {
-                Toast.makeText(this, R.string.conversation_storage_error, Toast.LENGTH_LONG).show()
-            }
-        }
-    }
+    private fun showConversationStorageError() = conversationDrawerController.showStorageError()
 
     /** Opens [id] and optionally restores its messages into the model context. */
     private fun openConversation(
@@ -1066,7 +904,7 @@ class MainActivity : AppCompatActivity() {
                     ConversationStore.list(appCtx)
                 }
                 if (loadToken != conversationLoadToken || isDestroyed || isFinishing) return@launch
-                conversationAdapter.submit(list, currentConversationId)
+                conversationDrawerController.submitList(list, currentConversationId)
             }
             return
         }
@@ -1106,7 +944,7 @@ class MainActivity : AppCompatActivity() {
             imagesCompletedDuringLoad.forEach { addCompletedImage(it) }
             imagesCompletedDuringLoad.clear()
             chatAdapter.submitList(messages.toList())
-            conversationAdapter.submit(list, currentConversationId)
+            conversationDrawerController.submitList(list, currentConversationId)
 
             pendingRestore = restoreContext && loaded.isNotEmpty()
             if (pendingRestore &&
@@ -1130,85 +968,15 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun addCompletedImage(result: ChatMessage.ImageResult): Boolean {
-        if (messages.any { it is ChatMessage.ImageResult && it.pngPath == result.pngPath }) return false
-        val id = ConversationStore.availableMessageId(result.id, messages.mapTo(HashSet()) { it.id })
-        messages.add(result.copy(id = id))
-        messageIdCounter = maxOf(messageIdCounter, id + 1)
-        return true
-    }
+    private fun addCompletedImage(result: ChatMessage.ImageResult): Boolean =
+        conversationDrawerController.addCompletedImage(result)
 
-    /**
-     * Saves now, then runs [afterwards] in the same IO task. Ordering is what
-     * matters here, not blocking: image pruning must not read an older
-     * messages.json than the one that references the new PNG, or it deletes a
-     * picture that is already on screen. Sequencing them avoids that without
-     * freezing the main thread on disk I/O.
-     */
-    private fun persistCurrentConversationThen(afterwards: () -> Unit) {
-        val id = currentConversationId
-        if (id == null || isLoadingConversation) {
-            afterwards()
-            return
-        }
-        val appCtx = applicationContext
-        val snapshot = ArrayList<ChatMessage>(messages.size).apply { addAll(messages) }
-        ConversationStore.writeScope.launch {
-            try {
-                ConversationStore.save(appCtx, id, snapshot)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.w(TAG, "Conversation save failed", e)
-                showConversationStorageError()
-                return@launch
-            }
-            try {
-                afterwards()
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.w(TAG, "Post-save maintenance failed", e)
-            }
-        }
-    }
+    private fun persistCurrentConversationThen(afterwards: () -> Unit) =
+        conversationDrawerController.persistCurrentThen(afterwards)
 
-    private fun persistCurrentConversation() {
-        val id = currentConversationId ?: return
-        if (isLoadingConversation) return
-        // `messages` is only mutated on the main thread; snapshotting from an
-        // IO/Default coroutine could race (ConcurrentModificationException or a
-        // torn list), so marshal the snapshot to the main thread.
-        if (Looper.myLooper() != Looper.getMainLooper()) {
-            runOnUiThread { persistCurrentConversation() }
-            return
-        }
-        val appCtx = applicationContext
-        val snapshot = ArrayList<ChatMessage>(messages.size).apply { addAll(messages) }
-        ConversationStore.writeScope.launch {
-            try {
-                ConversationStore.save(appCtx, id, snapshot)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.w(TAG, "Conversation save failed", e)
-                showConversationStorageError()
-            }
-        }
-    }
+    private fun persistCurrentConversation() = conversationDrawerController.persistCurrent()
 
-    /**
-     * Checkpoints the conversation while the assistant answer is still
-     * streaming, throttled to [STREAM_PERSIST_INTERVAL_MS]. Without this a
-     * process kill mid-generation would leave the saved assistant bubble empty;
-     * now at most ~1s of tokens are lost.
-     */
-    private fun persistDuringStreaming() {
-        val now = System.currentTimeMillis()
-        if (now - lastStreamPersistAt < STREAM_PERSIST_INTERVAL_MS) return
-        lastStreamPersistAt = now
-        persistCurrentConversation()
-    }
+    private fun persistDuringStreaming() = conversationDrawerController.persistDuringStreaming()
 
     private fun restoreCurrentConversationHistory() {
         val id = currentConversationId ?: return
@@ -1330,11 +1098,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun confirmDeleteConversations(ids: Set<String>) {
-        if (ids.isEmpty() || isDeletingConversations) return
+        if (ids.isEmpty() || conversationDrawerController.isDeletingConversations) return
         ChatDialogs.showDeleteConversationDialog(this, ids.size) {
-            isDeletingConversations = true
-            conversationAdapter.setSelecting(false)
-            updateConversationSelectionControls()
+            conversationDrawerController.isDeletingConversations = true
+            conversationDrawerController.setSelecting(false)
+            conversationDrawerController.updateSelectionControls()
 
             val current = currentConversationId
             val deleteToken = if (current in ids) {
@@ -1369,8 +1137,8 @@ class MainActivity : AppCompatActivity() {
                     failed to next?.id
                 }
                 if (isDestroyed || isFinishing) return@launch
-                isDeletingConversations = false
-                updateConversationSelectionControls()
+                conversationDrawerController.isDeletingConversations = false
+                conversationDrawerController.updateSelectionControls()
                 if (failed.isNotEmpty()) showConversationStorageError()
                 if (deleteToken == conversationLoadToken) {
                     if (nextId != null) openConversation(nextId, restoreContext = true)
@@ -1380,10 +1148,6 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
-    }
-
-    private fun showRenameDialog(meta: ConversationMeta) {
-        ChatDialogs.showRenameConversationDialog(this, meta, onRenamed = ::refreshConversationList)
     }
 
     private fun setupClickListeners() {
@@ -1564,108 +1328,14 @@ class MainActivity : AppCompatActivity() {
         return prompt
     }
 
-    private fun isChatAtBottom(): Boolean = !recyclerChat.canScrollVertically(1)
+    private fun followStreamingIfAtBottom() = scrollAnchorController.followStreamingIfAtBottom()
 
-    /**
-     * Auto-scroll used by the streaming path: keeps the newest tokens visible
-     * only while the user is following along at the bottom.
-     */
-    private fun followStreamingIfAtBottom() {
-        if (!autoFollowStreaming || streamingScroll != null) return
-        streamingScroll = recyclerChat.doOnPreDraw {
-            streamingScroll = null
-            pinChatToBottomNow(onlyIfFollowing = true)
-        }
-    }
+    private fun scrollToBottom() = scrollAnchorController.scrollToBottom()
 
-    private fun measureLastItemSpan(layoutManager: LinearLayoutManager, view: View): Int {
-        val lp = view.layoutParams as? ViewGroup.MarginLayoutParams
-        val margins = if (lp != null) lp.topMargin + lp.bottomMargin else 0
-        val decorated = layoutManager.getDecoratedBottom(view) - layoutManager.getDecoratedTop(view)
-        val baseHeight = if (decorated > 0) decorated else view.height
-        return baseHeight + margins
-    }
+    private fun cancelBottomSettleAnchor() = scrollAnchorController.cancel()
 
-    private fun pinChatToBottomNow(onlyIfFollowing: Boolean) {
-        if (isDestroyed || isFinishing) return
-        if (onlyIfFollowing &&
-            (!autoFollowStreaming || recyclerChat.scrollState != RecyclerView.SCROLL_STATE_IDLE)
-        ) return
-        val adapterCount = chatAdapter.itemCount
-        if (adapterCount == 0) return
-        val layoutManager = recyclerChat.layoutManager as? LinearLayoutManager ?: return
-        val lastPos = adapterCount - 1
-        val lastView = layoutManager.findViewByPosition(lastPos)
-        if (lastView != null) {
-            val margin = (lastView.layoutParams as? ViewGroup.MarginLayoutParams)?.bottomMargin ?: 0
-            val bottom = layoutManager.getDecoratedBottom(lastView) + margin
-            val viewportBottom = recyclerChat.height - recyclerChat.paddingBottom
-            if (bottom > viewportBottom) recyclerChat.scrollBy(0, bottom - viewportBottom)
-        } else {
-            recyclerChat.scrollToPosition(lastPos)
-        }
-    }
-
-    private fun scrollToBottom() {
-        recyclerChat.post {
-            pinChatToBottomNow(onlyIfFollowing = false)
-        }
-    }
-
-    private fun attachBottomSettleObservers(token: Long) {
-        if (!bottomSettleListenerAttached) {
-            recyclerChat.addOnLayoutChangeListener(bottomSettleLayoutListener)
-            bottomSettleListenerAttached = true
-        }
-        bottomSettleTimeoutRunnable?.let { recyclerChat.removeCallbacks(it) }
-        val timeout = Runnable {
-            if (bottomSettleAnchor.onTimeout(token)) {
-                detachBottomSettleObservers()
-            }
-        }
-        bottomSettleTimeoutRunnable = timeout
-        recyclerChat.postDelayed(timeout, StreamingBottomAnchor.DEFAULT_SETTLE_WINDOW_MS)
-    }
-
-    private fun detachBottomSettleObservers() {
-        if (bottomSettleListenerAttached) {
-            recyclerChat.removeOnLayoutChangeListener(bottomSettleLayoutListener)
-            bottomSettleListenerAttached = false
-        }
-        bottomSettleTimeoutRunnable?.let { recyclerChat.removeCallbacks(it) }
-        bottomSettleTimeoutRunnable = null
-        if (bottomSettlePinPosted) {
-            recyclerChat.removeCallbacks(bottomSettlePinRunnable)
-            bottomSettlePinPosted = false
-        }
-    }
-
-    private fun cancelBottomSettleAnchor() {
-        streamingScroll?.removeListener()
-        streamingScroll = null
-        bottomSettleAnchor.cancel()
-        if (::recyclerChat.isInitialized) {
-            detachBottomSettleObservers()
-        }
-    }
-
-    /**
-     * Commits a stream-completion snapshot to [chatAdapter] and, when the user
-     * was following along at the bottom, pins the viewport after `DiffUtil`
-     * commits and keeps a bounded settle observer armed while Markwon's
-     * `TableRowsScheduler` finishes measuring any final `TableRowSpan` rows.
-     */
-    private fun submitCompletedStreamList(shouldFollowBottom: Boolean) {
-        val token = bottomSettleAnchor.beginPendingCommit(shouldFollowBottom)
-        detachBottomSettleObservers()
-        chatAdapter.submitList(messages.toList()) {
-            if (isDestroyed || isFinishing) return@submitList
-            if (bottomSettleAnchor.onCommit(token, SystemClock.uptimeMillis(), autoFollowStreaming)) {
-                attachBottomSettleObservers(token)
-                followStreamingIfAtBottom()
-            }
-        }
-    }
+    private fun submitCompletedStreamList() =
+        scrollAnchorController.submitCompletedStreamList(messages.toList())
 
     private fun showClearChatDialog() {
         ChatDialogs.showClearChatDialog(this, onConfirmed = ::clearChat)
@@ -1730,7 +1400,7 @@ class MainActivity : AppCompatActivity() {
             withContext(Dispatchers.Main) {
                 updateDmaPaceMode(resumed = isActivityResumed)
                 observeEngineState()
-                observeDownloads()
+                inlineDownloadCoordinator.observeDownloads()
             }
         }
     }
@@ -2143,7 +1813,7 @@ class MainActivity : AppCompatActivity() {
             followStreamingIfAtBottom()
         } else {
             chatAdapter.clearActiveAiMessage()
-            submitCompletedStreamList(autoFollowStreaming)
+            submitCompletedStreamList()
         }
     }
 
@@ -2167,7 +1837,7 @@ class MainActivity : AppCompatActivity() {
         val index = messages.indexOfFirst { it.id == id }
         val current = messages.getOrNull(index) as? ChatMessage.AiMessage ?: return
         messages[index] = current.copy(text = text, isGenerating = false, metrics = metrics, status = status)
-        if (submit && !isDestroyed && !isFinishing) submitCompletedStreamList(autoFollowStreaming)
+        if (submit && !isDestroyed && !isFinishing) submitCompletedStreamList()
     }
 
     /** Appends to the assistant text and pushes it to the bound holder. */
@@ -2180,7 +1850,7 @@ class MainActivity : AppCompatActivity() {
         chatAdapter.updateStreamingText(id, text)
         if (!isGenerating) {
             chatAdapter.clearActiveAiMessage()
-            submitCompletedStreamList(autoFollowStreaming)
+            submitCompletedStreamList()
         }
     }
 
@@ -2226,31 +1896,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showChatModelLoadError(error: Exception) {
-        if (error is DualStackBusyException) {
-            val msg = if (ImageLocalApiController.isBusy) {
-                getString(R.string.image_api_busy_interactive_conflict)
-            } else {
-                getString(R.string.chat_image_busy_conflict)
-            }
-            Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
-            return
-        }
-        val reason = AppErrorFormatter.formatThrowable(
-            context = this,
-            throwable = error,
-            fallbackRes = R.string.error_model_load_generic,
-            includeDetail = false,
-        )
-        val detail = getString(R.string.toast_model_load_failed, reason)
-        if (error is LlamaEngine.HtpLoadException) {
-            AlertDialog.Builder(this)
-                .setTitle(R.string.htp_load_rejected_title)
-                .setMessage(getString(R.string.htp_load_rejected_message, detail))
-                .setPositiveButton(android.R.string.ok, null)
-                .show()
-        } else {
-            Toast.makeText(this, detail, Toast.LENGTH_LONG).show()
-        }
+        ChatStreamErrorFormatter.showChatModelLoadError(this, error)
     }
 
     private fun loadDefaultModel() {
@@ -2318,29 +1964,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun promptDownloadModels(ggufMissing: Boolean, mmprojMissing: Boolean) {
-        val message = when {
-            ggufMissing && mmprojMissing ->
-                getString(R.string.download_prompt_all_missing)
-            mmprojMissing ->
-                getString(R.string.download_prompt_mmproj_missing)
-            else ->
-                getString(R.string.download_prompt_incomplete)
-        }
-        AlertDialog.Builder(this)
-            .setTitle(R.string.download_prompt_title)
-            .setMessage(message)
-            .setCancelable(false)
-            .setPositiveButton(R.string.go_download) { _, _ ->
-                startActivity(Intent(this, ModelManagerActivity::class.java))
-            }
-            .setNegativeButton(R.string.later) { _, _ ->
-                Toast.makeText(
-                    this,
-                    R.string.download_prompt_hint,
-                    Toast.LENGTH_LONG
-                ).show()
-            }
-            .show()
+        ChatStreamErrorFormatter.showMissingModelDownloadPrompt(this, ggufMissing, mmprojMissing)
     }
 
     private val getMedia = registerForActivityResult(
@@ -2546,229 +2170,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showDownloadPrompt(model: ModelInfo = LlamaEngine.getSelectedModel(applicationContext)) {
-        removeDownloadPrompt()
-        val id = messageIdCounter++
-        val card = InlineDownload(id, model.id)
-        inlineDownload = card
-        messages.add(ChatMessage.ModelDownloadPrompt(id = id, modelName = model.displayName))
-        chatAdapter.submitList(messages.toList()) { scrollToBottom() }
-        lifecycleScope.launch {
-            val snapshot = withContext(Dispatchers.IO) {
-                LlamaEngine.partialDownloadProgress(applicationContext, model)
-            }
-            if (inlineDownload !== card || isInlineDownloading) return@launch
-            val paused = (ModelDownloadController.status.value as? ModelDownloadController.Status.Paused)
-                ?.takeIf { it.modelId == model.id }?.progress
-            (snapshot ?: paused)?.let(::showPausedDownload)
-        }
-    }
-
-    private fun showPausedDownload(progress: LlamaEngine.Companion.DownloadProgress) {
-        isInlineDownloading = false
-        chatAdapter.clearActiveDownload()
-        updateDownloadPrompt(
-            downloading = true,
-            paused = true,
-            fraction = progress.fraction,
-            status = progress.message
-        )
-    }
-
-    private fun updateDownloadPrompt(
-        downloading: Boolean,
-        fraction: Float = 0f,
-        status: String? = null,
-        paused: Boolean = false
-    ) {
-        val card = inlineDownload ?: return
-        val index = messages.indexOfFirst { it.id == card.id }
-        if (index < 0) return
-        val current = messages[index] as? ChatMessage.ModelDownloadPrompt ?: return
-        messages[index] = current.copy(
-            downloading = downloading,
-            paused = paused,
-            fraction = fraction,
-            status = status
-        )
-        chatAdapter.submitList(messages.toList()) {
-            scrollToBottom()
-        }
-    }
-
-    private fun removeDownloadPrompt() {
-        val card = inlineDownload ?: return
-        inlineDownload = null
-        chatAdapter.clearActiveDownload()
-        removeMessage(card.id)
-    }
-
-    private fun cancelDownloadPrompt() {
-        if (inlineDownload == null || isInlineDownloading) return
-        removeDownloadPrompt()
-        pendingPrompt?.let { etInput.setText(it) }
-        pendingPrompt = null
-        pendingDocument?.let { doc ->
-            documentAttachmentCoordinator.restoreAttachedDocument(doc)
-        }
-        pendingDocument = null
-        pendingImageRequest = null
-        if (chatMediaCoordinatorDelegate.isInitialized()) {
-            chatMediaCoordinator.restoreAndClearPendingMedia()
-        }
-        enableInput(true)
-        etInput.requestFocus()
-    }
-
-    private fun startInlineDownload() {
-        val card = inlineDownload ?: return
-        val modelId = card.modelId
-        if (ModelDownloadController.isRunning && ModelDownloadController.runningModelId() != modelId) {
-            Toast.makeText(this, R.string.toast_downloading, Toast.LENGTH_SHORT).show()
-            return
-        }
-        if (card.preflightInProgress) return
-        card.preflightInProgress = true
-        fun ownsCard() = !isDestroyed && !isFinishing && inlineDownload === card
-        lifecycleScope.launch {
-            try {
-                LlamaEngine.awaitBackendProbed()
-                if (!ownsCard()) return@launch
-                val resolved = ModelInfo.findModelFor(modelId, LlamaEngine.getActiveBackend())
-                if (resolved == null) {
-                    if (!isDestroyed && !isFinishing) {
-                        Toast.makeText(
-                            this@MainActivity,
-                            R.string.model_retired_download_disabled,
-                            Toast.LENGTH_SHORT
-                        ).show()
-                    }
-                    return@launch
-                }
-                val spaceDecision = withContext(Dispatchers.IO) {
-                    StoragePreflight.checkModelDownloadSpace(applicationContext, resolved)
-                }
-                if (!ownsCard()) return@launch
-                if (!spaceDecision.hasEnoughSpace) {
-                    ChatDialogs.showInsufficientStorageDialog(this@MainActivity, resolved.displayName, spaceDecision)
-                    return@launch
-                }
-                withDownloadNotification { proceed ->
-                    if (!proceed || !ownsCard()) return@withDownloadNotification
-                    isInlineDownloading = true
-                    updateDownloadPrompt(
-                        downloading = true,
-                        fraction = 0f,
-                        status = getString(R.string.download_preparing),
-                        paused = false
-                    )
-                    chatAdapter.setActiveDownload(card.id)
-                    enableInput(false)
-                    ModelDownloadService.start(this@MainActivity, modelId)
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.e(TAG, "Download preflight failed for $modelId", e)
-                if (ownsCard()) {
-                    val msg = AppErrorFormatter.formatThrowable(
-                        context = this@MainActivity,
-                        throwable = e,
-                        fallbackRes = R.string.error_backend_preflight_failed,
-                        includeDetail = false,
-                    )
-                    Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
-                }
-            } finally {
-                card.preflightInProgress = false
-            }
-        }
+        inlineDownloadCoordinator.showDownloadPrompt(model)
     }
 
     private fun withDownloadNotification(onReady: (Boolean) -> Unit) {
         if (onDownloadNotificationReady != null) return
         onDownloadNotificationReady = onReady
         downloadNotificationPrompt.request()
-    }
-
-    /**
-     * Mirrors the shared [ModelDownloadController] into the inline chat card.
-     * Downloads started elsewhere (model manager) are ignored here because
-     * [inlineDownload] is only set while a card exists.
-     */
-    private fun observeDownloads() {
-        lifecycleScope.launch {
-            ModelDownloadController.status.collect { status ->
-                val card = inlineDownload ?: return@collect
-                val modelId = card.modelId
-                when (status) {
-                    is ModelDownloadController.Status.Idle -> Unit
-                    is ModelDownloadController.Status.Running -> {
-                        if (status.modelId == modelId) {
-                            if (!isInlineDownloading) {
-                                isInlineDownloading = true
-                                chatAdapter.setActiveDownload(card.id)
-                            }
-                            chatAdapter.updateDownloadProgress(
-                                card.id,
-                                status.fraction,
-                                status.message
-                            )
-                        }
-                    }
-                    is ModelDownloadController.Status.Paused -> {
-                        if (status.modelId == modelId) {
-                            showPausedDownload(status.progress)
-                            Toast.makeText(this@MainActivity, R.string.download_paused, Toast.LENGTH_SHORT).show()
-                        }
-                    }
-                    is ModelDownloadController.Status.Completed -> {
-                        if (status.modelId == modelId) {
-                            isInlineDownloading = false
-                            removeDownloadPrompt()
-                            ModelDownloadController.acknowledge()
-                            loadModelThenSend(modelId)
-                        }
-                    }
-                    is ModelDownloadController.Status.Failed -> {
-                        if (status.modelId == modelId) {
-                            isInlineDownloading = false
-                            updateDownloadPrompt(downloading = false)
-                            Toast.makeText(
-                                this@MainActivity,
-                                AppErrorFormatter.formatDownloadFailure(
-                                    context = this@MainActivity,
-                                    error = status.error,
-                                    fallbackMessage = status.message,
-                                ),
-                                Toast.LENGTH_LONG
-                            ).show()
-                            pendingPrompt?.let { etInput.setText(it) }
-                            pendingPrompt = null
-                            pendingDocument?.let { doc ->
-                                documentAttachmentCoordinator.restoreAttachedDocument(doc)
-                            }
-                            pendingDocument = null
-                            if (chatMediaCoordinatorDelegate.isInitialized()) {
-                                chatMediaCoordinator.restoreAndClearPendingMedia()
-                            }
-                            enableInput(true)
-                            ModelDownloadController.acknowledge()
-                        }
-                    }
-                    is ModelDownloadController.Status.Cancelled -> {
-                        if (status.modelId == modelId) {
-                            isInlineDownloading = false
-                            updateDownloadPrompt(downloading = false)
-                            enableInput(true)
-                            ModelDownloadController.acknowledge()
-                        }
-                    }
-                    // Published on busyEvents only, never on status; present
-                    // here so the when stays exhaustive.
-                    is ModelDownloadController.Status.Busy -> Unit
-                }
-            }
-        }
     }
 
     internal fun loadModelThenSend(
@@ -2802,8 +2210,7 @@ class MainActivity : AppCompatActivity() {
         if (isInlineModelLoad) return null
         val hadPendingRestore = pendingRestore
         pendingRestore = false
-        cancelBottomSettleAnchor()
-        autoFollowStreaming = true
+        scrollAnchorController.resetForNewOutgoingTurn()
         isInlineModelLoad = true
         enableInput(false)
         (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager)
@@ -3059,39 +2466,12 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun formatStreamErrorMessage(error: Throwable): String {
-        if (error is DualStackBusyException) {
-            return if (ImageLocalApiController.isBusy) {
-                getString(R.string.image_api_busy_interactive_conflict)
-            } else {
-                getString(R.string.chat_image_busy_conflict)
-            }
-        }
-        ServerFirstChatBridge.parsePrefillAllocationError(error)?.let {
-            if (it.availableMiB != null && it.reserveMiB != null && it.chunkMiB != null) {
-                return getString(
-                    R.string.moe_prefill_memory_limit, it.availableMiB, it.reserveMiB, it.chunkMiB,
-                    it.layer, it.group, it.requiredSlots,
-                )
-            }
-            return getString(R.string.moe_prefill_allocation_error, it.layer, it.group, it.requiredSlots)
-        }
-        if (ServerFirstChatBridge.isContextOverflowError(error)) {
-            val details = ServerFirstChatBridge.parseContextOverflowDetails(error)
-            val promptTokens = details?.promptTokens ?: 0
-            val effectiveLimit = details?.contextLimit?.takeIf { it > 0 }
-                ?: engine.getLoadedContextSize()?.takeIf { it > 0 }
-                ?: 0
-            return when {
-                promptTokens > 0 && effectiveLimit > 0 ->
-                    getString(R.string.context_overflow_prompt_with_usage, promptTokens, effectiveLimit)
-                effectiveLimit > 0 ->
-                    getString(R.string.context_overflow_prompt_with_limit, effectiveLimit)
-                else -> getString(R.string.context_overflow_prompt)
-            }
-        }
-        return error.message.orEmpty().ifBlank { getString(android.R.string.dialog_alert_title) }
-    }
+    private fun formatStreamErrorMessage(error: Throwable): String =
+        ChatStreamErrorFormatter.formatStreamErrorMessage(
+            context = this,
+            error = error,
+            loadedContextSize = if (::engine.isInitialized) engine.getLoadedContextSize() else null,
+        )
 
     private fun sendPrompt(
         userMsg: String,
@@ -3099,8 +2479,7 @@ class MainActivity : AppCompatActivity() {
         attachedDoc: DocumentTextExtractor.ExtractedDocument? = null,
         promptOverride: String? = null
     ) {
-        cancelBottomSettleAnchor()
-        autoFollowStreaming = true
+        scrollAnchorController.resetForNewOutgoingTurn()
         etInput.clearFocus()
         (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager)
             .hideSoftInputFromWindow(etInput.windowToken, 0)
@@ -3147,7 +2526,7 @@ class MainActivity : AppCompatActivity() {
         activeReplyUserMessageId = userMsgId
         chatAdapter.setActiveAiMessage(aiMsgId)
         chatAdapter.submitList(messages.toList()) { scrollToBottom() }
-        lastStreamPersistAt = 0L
+        conversationDrawerController.resetStreamingPersistThrottle()
 
         val isFirstUserTurn = messages.count { it is ChatMessage.UserMessage } <= 1
         val pendingRefresh = contextRefreshJob
@@ -3223,20 +2602,10 @@ class MainActivity : AppCompatActivity() {
                     totalMs = inferenceMs + (imageProcessingMs ?: 0),
                 )
                 val truncation = engine.lastGenerationTruncationInfo()
-                status = when {
-                    truncation.reason != TruncationReason.CONTEXT_LIMIT -> null
-                    truncation.contextLimit > 0 && truncation.usedTokens > 0 -> getString(
-                        R.string.context_limit_reached_with_usage, truncation.usedTokens, truncation.contextLimit,
-                    )
-                    truncation.contextLimit > 0 -> getString(
-                        R.string.context_limit_reached_with_limit, truncation.contextLimit,
-                    )
-                    else -> getString(R.string.context_limit_reached)
-                }
-                val notice = if (truncation.reason == TruncationReason.OUTPUT_TOKEN_LIMIT) {
-                    getString(R.string.output_limit_reached)
-                } else status
-                notice?.let { Toast.makeText(this@MainActivity, it, Toast.LENGTH_LONG).show() }
+                val (truncationStatus, truncationNotice) =
+                    ChatStreamErrorFormatter.formatTruncationNotices(this@MainActivity, truncation)
+                status = truncationStatus
+                truncationNotice?.let { Toast.makeText(this@MainActivity, it, Toast.LENGTH_LONG).show() }
 
                 if (LlamaEngine.isImageToolEnabled(applicationContext)) {
                     imageCall = ImageTool.parse(response.toString())
@@ -3576,26 +2945,6 @@ class MainActivity : AppCompatActivity() {
         return true
     }
 
-    private fun reloadAfterModelSwitch() {
-        enableInput(false)
-        lifecycleScope.launch(Dispatchers.IO) {
-            try {
-                if (engine.state.value is LlamaState.ModelReady ||
-                    engine.state.value is LlamaState.Error
-                ) {
-                    engine.unloadModel()
-                }
-            } catch (e: Exception) {
-                Log.w(TAG, "Error unloading during model switch", e)
-            }
-            withContext(Dispatchers.Main) {
-                clearChatUI()
-                pendingRestore = currentConversationId != null
-                loadDefaultModel()
-            }
-        }
-    }
-
     override fun onSaveInstanceState(outState: Bundle) {
         restorableConversationId()?.let { outState.putString(STATE_CURRENT_CONVERSATION, it) }
         super.onSaveInstanceState(outState)
@@ -3644,10 +2993,7 @@ class MainActivity : AppCompatActivity() {
         if (agentToolsCoordinatorDelegate.isInitialized()) {
             agentToolsCoordinator.onDestroy()
         }
-        xiaomiNpuNoticeDialog?.dismiss()
-        xiaomiNpuNoticeDialog = null
-        legacySnapdragonNoticeDialog?.dismiss()
-        legacySnapdragonNoticeDialog = null
+        deviceCompatibilityNotices.dismiss()
         if (::localApiStatusCapsule.isInitialized) {
             localApiStatusCapsule.dismissDialogs()
         }
@@ -3683,12 +3029,9 @@ class MainActivity : AppCompatActivity() {
     companion object {
         private val TAG = MainActivity::class.java.simpleName
         private var activeInstanceCount = 0
-        private const val STREAM_PERSIST_INTERVAL_MS = 1000L
         private const val STATE_CURRENT_CONVERSATION = "state_current_conversation"
         // Process-local handoff for trusted locale restarts (never read from external Intents).
         private val pendingLocaleRestoreConversationId =
             java.util.concurrent.atomic.AtomicReference<String?>(null)
-        private const val KEY_IMAGE_PROMPTS = "recent_image_prompts"
-        private const val MAX_IMAGE_PROMPTS = 10
     }
 }

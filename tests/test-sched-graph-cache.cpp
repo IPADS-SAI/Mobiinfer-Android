@@ -10,7 +10,9 @@
 #include "../ggml/src/ggml-backend-impl.h"
 #include "ggml-cpu.h"
 
+#include <algorithm>
 #include <cassert>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -294,11 +296,494 @@ static void test_graph_compute_sync_failure() {
     ggml_backend_free(cpu);
 }
 
+// When built with GGML_VULKAN=ON, verify the Vulkan registry exports
+// ggml_backend_synchronize_checked and executes cleanly on any available device.
+static void test_vulkan_reg_checked_sync() {
+    ggml_backend_reg_t vk_reg = ggml_backend_reg_by_name("Vulkan");
+    if (vk_reg == nullptr) {
+        return;
+    }
+    auto sync_checked = reinterpret_cast<ggml_backend_synchronize_checked_t>(
+        ggml_backend_reg_get_proc_address(vk_reg, "ggml_backend_synchronize_checked"));
+    assert(sync_checked != nullptr);
+    assert(ggml_backend_reg_get_proc_address(vk_reg, "ggml_backend_nonexistent_ext") == nullptr);
+
+    if (ggml_backend_reg_dev_count(vk_reg) == 0) {
+        return;
+    }
+    ggml_backend_dev_t dev = ggml_backend_reg_dev_get(vk_reg, 0);
+    assert(dev != nullptr);
+    ggml_backend_t vk = ggml_backend_dev_init(dev, nullptr);
+    assert(vk != nullptr);
+    assert(sync_checked(vk));
+
+    tiny_graph g;
+    g.build(4, 64);
+    ggml_gallocr_t allocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(vk));
+    assert(allocr != nullptr);
+    assert(ggml_gallocr_alloc_graph(allocr, g.gf));
+
+    const size_t n = 4 * 64;
+    std::vector<float> va(n), vb(n), vo(n);
+    for (size_t i = 0; i < n; ++i) {
+        va[i] = 1.0f + (float) i * 0.125f;
+        vb[i] = 0.5f;
+    }
+    ggml_backend_tensor_set(g.a, va.data(), 0, n * sizeof(float));
+    ggml_backend_tensor_set(g.b, vb.data(), 0, n * sizeof(float));
+
+    assert(ggml_backend_graph_compute(vk, g.gf) == GGML_STATUS_SUCCESS);
+    assert(sync_checked(vk));
+    ggml_backend_tensor_get(g.out, vo.data(), 0, n * sizeof(float));
+    for (size_t i = 0; i < n; ++i) {
+        assert(std::fabs(vo[i] - 2.0f * (va[i] + vb[i])) < 1e-4f);
+    }
+
+    // End-to-end fault injection across the Vulkan buffer/backend boundary:
+    // verify both non-DeviceLost (mode=1) and catch(...) unknown exceptions (mode=2)
+    // from buffer set/get (1D & 2D), memset, and clear propagate to
+    // ggml_backend_synchronize_checked() and ggml_backend_graph_compute().
+    using vk_inject_buffer_err_t = bool (*)(int);
+    auto inject_buffer_err = reinterpret_cast<vk_inject_buffer_err_t>(
+        ggml_backend_reg_get_proc_address(vk_reg, "ggml_backend_vk_test_inject_buffer_error_once"));
+    assert(inject_buffer_err != nullptr);
+    {
+        constexpr int kInjectNone           = 0;
+        constexpr int kInjectNonDeviceLost  = 1;
+        constexpr int kInjectUnknownExcept  = 2;
+
+        assert(!inject_buffer_err(-1));
+        assert(!inject_buffer_err(99));
+        assert(inject_buffer_err(kInjectNone));
+
+        const size_t row_bytes = 64 * sizeof(float);
+        std::vector<float> stale_va(n, -42.0f);
+        std::vector<float> vo_sentinel(n, -999.0f);
+
+        // 1. Non-DeviceLost buffer_set_tensor -> checked_sync fails, then recovers.
+        assert(inject_buffer_err(kInjectNonDeviceLost));
+        ggml_backend_tensor_set(g.a, stale_va.data(), 0, n * sizeof(float));
+        assert(!sync_checked(vk));
+        assert(sync_checked(vk));
+
+        // 2. Non-DeviceLost buffer_set_tensor -> graph_compute rejects stale weights.
+        assert(inject_buffer_err(kInjectNonDeviceLost));
+        ggml_backend_tensor_set(g.a, stale_va.data(), 0, n * sizeof(float));
+        assert(ggml_backend_graph_compute(vk, g.gf) == GGML_STATUS_FAILED);
+        assert(sync_checked(vk));
+
+        // 3. Non-DeviceLost buffer_set_tensor_2d -> checked_sync fails, then recovers.
+        assert(inject_buffer_err(kInjectNonDeviceLost));
+        ggml_backend_tensor_set_2d(g.a, stale_va.data(), 0, row_bytes, 4, row_bytes, row_bytes);
+        assert(!sync_checked(vk));
+        assert(sync_checked(vk));
+
+        // 4. Non-DeviceLost buffer_get_tensor -> output stays stale and checked_sync fails.
+        std::fill(vo_sentinel.begin(), vo_sentinel.end(), -999.0f);
+        assert(inject_buffer_err(kInjectNonDeviceLost));
+        ggml_backend_tensor_get(g.out, vo_sentinel.data(), 0, n * sizeof(float));
+        assert(vo_sentinel[0] == -999.0f);
+        assert(!sync_checked(vk));
+        assert(sync_checked(vk));
+
+        // 5. Non-DeviceLost buffer_get_tensor_2d -> checked_sync fails, then recovers.
+        assert(inject_buffer_err(kInjectNonDeviceLost));
+        ggml_backend_tensor_get_2d(g.out, vo_sentinel.data(), 0, row_bytes, 4, row_bytes, row_bytes);
+        assert(!sync_checked(vk));
+        assert(sync_checked(vk));
+
+        // 6. Non-DeviceLost buffer_memset_tensor & buffer_clear -> checked_sync fails.
+        assert(inject_buffer_err(kInjectNonDeviceLost));
+        ggml_backend_tensor_memset(g.a, 0, 0, n * sizeof(float));
+        assert(!sync_checked(vk));
+        assert(sync_checked(vk));
+
+        assert(inject_buffer_err(kInjectNonDeviceLost));
+        ggml_backend_buffer_clear(g.a->buffer, 0);
+        assert(!sync_checked(vk));
+        assert(sync_checked(vk));
+
+        // 7. catch(...) unknown exception across set/get (1D & 2D), memset, clear,
+        //    including void synchronize before checked_sync (must not swallow error).
+        assert(inject_buffer_err(kInjectUnknownExcept));
+        ggml_backend_tensor_set(g.a, stale_va.data(), 0, n * sizeof(float));
+        assert(!sync_checked(vk));
+        assert(sync_checked(vk));
+
+        assert(inject_buffer_err(kInjectUnknownExcept));
+        ggml_backend_tensor_set_2d(g.a, stale_va.data(), 0, row_bytes, 4, row_bytes, row_bytes);
+        assert(!sync_checked(vk));
+        assert(sync_checked(vk));
+
+        assert(inject_buffer_err(kInjectUnknownExcept));
+        ggml_backend_tensor_get(g.out, vo_sentinel.data(), 0, n * sizeof(float));
+        ggml_backend_synchronize(vk); // void sync must preserve pending fault
+        assert(!sync_checked(vk));
+        assert(sync_checked(vk));
+
+        assert(inject_buffer_err(kInjectUnknownExcept));
+        ggml_backend_tensor_get_2d(g.out, vo_sentinel.data(), 0, row_bytes, 4, row_bytes, row_bytes);
+        assert(!sync_checked(vk));
+        assert(sync_checked(vk));
+
+        assert(inject_buffer_err(kInjectUnknownExcept));
+        ggml_backend_tensor_memset(g.a, 0, 0, n * sizeof(float));
+        assert(!sync_checked(vk));
+        assert(sync_checked(vk));
+
+        assert(inject_buffer_err(kInjectUnknownExcept));
+        ggml_backend_buffer_clear(g.a->buffer, 0);
+        assert(!sync_checked(vk));
+        assert(sync_checked(vk));
+
+        // 8. Cross-context & pre-init propagation: an unconsumed buffer write
+        //    failure is detected by both a newly created context and an existing
+        //    context, while a fresh context created after consumption starts clean.
+        assert(inject_buffer_err(kInjectNonDeviceLost));
+        ggml_backend_tensor_set(g.a, stale_va.data(), 0, n * sizeof(float));
+        ggml_backend_t vk_preinit = ggml_backend_dev_init(dev, nullptr);
+        assert(vk_preinit != nullptr);
+        assert(!sync_checked(vk_preinit));
+        assert(sync_checked(vk_preinit));
+        assert(!sync_checked(vk));
+        assert(sync_checked(vk));
+        ggml_backend_t vk_fresh = ggml_backend_dev_init(dev, nullptr);
+        assert(vk_fresh != nullptr);
+        assert(sync_checked(vk_fresh));
+        ggml_backend_free(vk_fresh);
+        ggml_backend_free(vk_preinit);
+
+        // 9. Healthy recovery after recoverable buffer faults: upload clean data,
+        //    compute, checked_sync, and verify exact numerical output.
+        ggml_backend_tensor_set(g.a, va.data(), 0, n * sizeof(float));
+        ggml_backend_tensor_set(g.b, vb.data(), 0, n * sizeof(float));
+        assert(ggml_backend_graph_compute(vk, g.gf) == GGML_STATUS_SUCCESS);
+        assert(sync_checked(vk));
+        std::fill(vo.begin(), vo.end(), 0.0f);
+        ggml_backend_tensor_get(g.out, vo.data(), 0, n * sizeof(float));
+        assert(sync_checked(vk));
+        for (size_t i = 0; i < n; ++i) {
+            assert(std::fabs(vo[i] - 2.0f * (va[i] + vb[i])) < 1e-4f);
+        }
+    }
+
+    // End-to-end Failure Path #1: event_record transactional publish & ownership.
+    // Verify failing createEvent (on re-record), signal_semaphores growth, and submit
+    // keep event_synchronize bounded, surface a visible error via checked_sync, and
+    // release every VkEvent handle exactly once (0 validation errors / leaks).
+    using vk_inject_event_err_t = bool (*)(int);
+    auto inject_event_err = reinterpret_cast<vk_inject_event_err_t>(
+        ggml_backend_reg_get_proc_address(vk_reg, "ggml_backend_vk_test_inject_event_error_once"));
+    assert(inject_event_err != nullptr);
+    {
+        constexpr int kEventNone           = 0;
+        constexpr int kEventFailCreate     = 1;
+        constexpr int kEventFailSignalGrow = 2;
+        constexpr int kEventFailSubmit     = 3;
+
+        assert(!inject_event_err(-1));
+        assert(!inject_event_err(99));
+        assert(inject_event_err(kEventNone));
+
+        auto bounded_event_sync = [](ggml_backend_event_t ev) {
+            const auto t0 = std::chrono::steady_clock::now();
+            ggml_backend_event_synchronize(ev);
+            const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t0).count();
+            assert(elapsed_ms < 5000);
+        };
+
+        ggml_backend_event_t ev = ggml_backend_event_new(dev);
+        if (ev != nullptr) {
+            // 1a. First record fails at signal_semaphores grow -> bounded sync, visible error.
+            assert(inject_event_err(kEventFailSignalGrow));
+            ggml_backend_event_record(ev, vk);
+            bounded_event_sync(ev);
+            assert(!sync_checked(vk));
+            assert(sync_checked(vk));
+
+            // 1b. First record fails at submit -> newly created VkEvent destroyed once, bounded sync.
+            assert(inject_event_err(kEventFailSubmit));
+            ggml_backend_event_record(ev, vk);
+            bounded_event_sync(ev);
+            assert(!sync_checked(vk));
+            assert(sync_checked(vk));
+
+            // 1c. First record succeeds -> timeline advances to 1.
+            ggml_backend_event_record(ev, vk);
+            assert(sync_checked(vk));
+
+            // 1d. Re-record fails at createEvent -> previous VkEvent NOT duplicated, bounded sync.
+            assert(inject_event_err(kEventFailCreate));
+            ggml_backend_event_record(ev, vk);
+            bounded_event_sync(ev);
+            assert(!sync_checked(vk));
+            assert(sync_checked(vk));
+
+            // 1e. Re-record succeeds -> recycles old handle into events_submitted, then sync moves
+            //     it to events_free; next re-record reusing from events_free fails at submit.
+            ggml_backend_event_record(ev, vk);
+            bounded_event_sync(ev);
+            assert(sync_checked(vk));
+
+            assert(inject_event_err(kEventFailSubmit));
+            ggml_backend_event_record(ev, vk);
+            bounded_event_sync(ev);
+            assert(!sync_checked(vk));
+            assert(sync_checked(vk));
+
+            // 1f. Healthy final record + sync + free (0 double-destroy / leak validation errors).
+            ggml_backend_event_record(ev, vk);
+            bounded_event_sync(ev);
+            assert(sync_checked(vk));
+            ggml_backend_event_free(ev);
+        }
+    }
+
+    // End-to-end Failure Path #2: fail ONLY the second completion-fence submit
+    // while the first GPU submission is outstanding.
+    using vk_inject_sync_err_t = bool (*)(int);
+    auto inject_sync_err = reinterpret_cast<vk_inject_sync_err_t>(
+        ggml_backend_reg_get_proc_address(vk_reg, "ggml_backend_vk_test_inject_sync_error_once"));
+    assert(inject_sync_err != nullptr);
+    {
+        constexpr int kSyncNone               = 0;
+        constexpr int kSyncFailFenceRecover   = 1;
+        constexpr int kSyncFailFenceAndIdle   = 2;
+
+        assert(!inject_sync_err(-1));
+        assert(!inject_sync_err(99));
+        assert(inject_sync_err(kSyncNone));
+
+        // 2a. First submit outstanding; ONLY second completion-fence submit fails;
+        //     fallback waitIdle establishes completion before pool reset.
+        ggml_backend_tensor_set(g.a, va.data(), 0, n * sizeof(float));
+        ggml_backend_tensor_set(g.b, vb.data(), 0, n * sizeof(float));
+        assert(ggml_backend_graph_compute_async(vk, g.gf) == GGML_STATUS_SUCCESS);
+        assert(inject_sync_err(kSyncFailFenceRecover));
+        assert(!sync_checked(vk));
+        assert(sync_checked(vk));
+        // Verify the first submit genuinely completed via fallback waitIdle.
+        std::fill(vo.begin(), vo.end(), 0.0f);
+        ggml_backend_tensor_get(g.out, vo.data(), 0, n * sizeof(float));
+        assert(sync_checked(vk));
+        for (size_t i = 0; i < n; ++i) {
+            assert(std::fabs(vo[i] - 2.0f * (va[i] + vb[i])) < 1e-4f);
+        }
+
+        // Pool & mapped buffers are safe to reuse after verified completion.
+        ggml_backend_tensor_set(g.a, va.data(), 0, n * sizeof(float));
+        ggml_backend_tensor_set(g.b, vb.data(), 0, n * sizeof(float));
+        std::fill(vo.begin(), vo.end(), 0.0f);
+        assert(ggml_backend_graph_compute(vk, g.gf) == GGML_STATUS_SUCCESS);
+        assert(sync_checked(vk));
+        ggml_backend_tensor_get(g.out, vo.data(), 0, n * sizeof(float));
+        assert(sync_checked(vk));
+        for (size_t i = 0; i < n; ++i) {
+            assert(std::fabs(vo[i] - 2.0f * (va[i] + vb[i])) < 1e-4f);
+        }
+
+        // 2b. First submit outstanding; second submit AND fallback waitIdle fail ->
+        //     context is retired without resetting in-use pool; peer context stays healthy.
+        ggml_backend_t vk_retire = ggml_backend_dev_init(dev, nullptr);
+        assert(vk_retire != nullptr);
+        tiny_graph g_ret;
+        g_ret.build(4, 64);
+        ggml_gallocr_t ret_allocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(vk_retire));
+        assert(ret_allocr != nullptr);
+        assert(ggml_gallocr_alloc_graph(ret_allocr, g_ret.gf));
+        ggml_backend_tensor_set(g_ret.a, va.data(), 0, n * sizeof(float));
+        ggml_backend_tensor_set(g_ret.b, vb.data(), 0, n * sizeof(float));
+
+        assert(ggml_backend_graph_compute_async(vk_retire, g_ret.gf) == GGML_STATUS_SUCCESS);
+        assert(inject_sync_err(kSyncFailFenceAndIdle));
+        assert(!sync_checked(vk_retire));
+
+        // Retired context must reject subsequent syncs & graph computes stickily.
+        assert(!sync_checked(vk_retire));
+        assert(ggml_backend_graph_compute(vk_retire, g_ret.gf) == GGML_STATUS_FAILED);
+        assert(!sync_checked(vk_retire));
+
+        // Device was NOT falsely branded device_lost: peer context vk still runs cleanly.
+        ggml_backend_tensor_set(g.a, va.data(), 0, n * sizeof(float));
+        ggml_backend_tensor_set(g.b, vb.data(), 0, n * sizeof(float));
+        assert(ggml_backend_graph_compute(vk, g.gf) == GGML_STATUS_SUCCESS);
+        assert(sync_checked(vk));
+        std::fill(vo.begin(), vo.end(), 0.0f);
+        ggml_backend_tensor_get(g.out, vo.data(), 0, n * sizeof(float));
+        assert(sync_checked(vk));
+        for (size_t i = 0; i < n; ++i) {
+            assert(std::fabs(vo[i] - 2.0f * (va[i] + vb[i])) < 1e-4f);
+        }
+
+        ggml_backend_free(vk_retire);
+        ggml_gallocr_free(ret_allocr);
+    }
+
+    ggml_gallocr_free(allocr);
+    ggml_backend_free(vk);
+}
+
+static void test_parallel_event_sync_checked_failure(bool non_input_b) {
+    auto cpu = ggml_backend_cpu_init();
+    assert(cpu != nullptr);
+
+    struct mock_event_state {
+        int recorded = 0;
+        int checked_waits = 0;
+        int void_waits = 0;
+        int device_waits = 0;
+        bool fail_event_wait = false;
+        bool fail_non_input_wait = false;
+    };
+    static mock_event_state ev_state;
+    ev_state = {};
+
+    auto orig_dev  = cpu->device;
+    auto orig_iface = cpu->iface;
+    static ggml_backend_buffer_type custom_buft;
+    custom_buft = *ggml_backend_cpu_buffer_type();
+    auto dev  = *orig_dev;
+    auto reg  = *dev.reg;
+
+    custom_buft.device = &dev;
+    dev.iface.get_type = [](ggml_backend_dev_t) -> enum ggml_backend_dev_type {
+        return GGML_BACKEND_DEVICE_TYPE_ACCEL;
+    };
+    dev.iface.get_buffer_type = [](ggml_backend_dev_t) -> ggml_backend_buffer_type_t {
+        return &custom_buft;
+    };
+    dev.iface.supports_buft = [](ggml_backend_dev_t, ggml_backend_buffer_type_t buft) -> bool {
+        return buft == &custom_buft;
+    };
+    dev.iface.event_new = [](ggml_backend_dev_t d) -> ggml_backend_event_t {
+        auto * ev = new ggml_backend_event { d, &ev_state };
+        return ev;
+    };
+    dev.iface.event_free = [](ggml_backend_dev_t, ggml_backend_event_t ev) {
+        delete ev;
+    };
+    dev.iface.event_synchronize = [](ggml_backend_dev_t, ggml_backend_event_t) {
+        ++ev_state.void_waits;
+    };
+    cpu->iface.event_record = [](ggml_backend_t, ggml_backend_event_t) {
+        ++ev_state.recorded;
+    };
+    cpu->iface.event_wait = [](ggml_backend_t, ggml_backend_event_t) {
+        ++ev_state.device_waits;
+    };
+    cpu->iface.cpy_tensor_async = nullptr;
+
+    reg.iface.get_proc_address = [](ggml_backend_reg_t, const char * name) -> void * {
+        if (std::strcmp(name, "ggml_backend_synchronize_checked") == 0) {
+            const ggml_backend_synchronize_checked_t fn = [](ggml_backend_t) { return true; };
+            return reinterpret_cast<void *>(fn);
+        }
+        if (std::strcmp(name, "ggml_backend_event_synchronize_checked") == 0) {
+            const ggml_backend_event_synchronize_checked_t fn = [](ggml_backend_event_t ev) {
+                assert(ev != nullptr && ev->context == &ev_state);
+                ++ev_state.checked_waits;
+                // Only the non-input path calls event_wait before the host copy.
+                if (ev_state.fail_non_input_wait && ev_state.device_waits != 0) {
+                    assert(ev_state.checked_waits == 2);
+                    return false;
+                }
+                return !ev_state.fail_event_wait;
+            };
+            return reinterpret_cast<void *>(fn);
+        }
+        return nullptr;
+    };
+    dev.reg = &reg;
+    cpu->device = &dev;
+
+    // Two backends with distinct buffer types: peer (CPU) produces inputs for
+    // cpu (mock accel). Run the original two-input case and a mixed case
+    // where b must use the synchronous copy fallback (no cpy_tensor_async).
+    auto peer = ggml_backend_cpu_init();
+    assert(peer != nullptr);
+    ggml_backend_t backends[2] = { cpu, peer };
+    ggml_backend_buffer_type_t bufts[2] = { &custom_buft, ggml_backend_cpu_buffer_type() };
+    ggml_backend_sched_t sched = ggml_backend_sched_new(backends, bufts, 2, 256, /*parallel=*/true, /*op_offload=*/true);
+    assert(sched != nullptr);
+    assert(ggml_backend_sched_get_n_copies(sched) > 1);
+
+    tiny_graph g;
+    g.build(4, 64);
+    if (non_input_b) {
+        g.b->flags &= ~GGML_TENSOR_FLAG_INPUT;
+    }
+    ggml_backend_sched_set_tensor_backend(sched, g.a, peer);
+    ggml_backend_sched_set_tensor_backend(sched, g.b, peer);
+    ggml_backend_sched_set_tensor_backend(sched, g.out, cpu);
+    assert(ggml_backend_sched_alloc_graph(sched, g.gf));
+
+    const size_t n = 4 * 64;
+    std::vector<float> va(n, 1.0f), vb(n, 2.0f), vo(n, 0.0f);
+    ggml_backend_tensor_set(g.a, va.data(), 0, n * sizeof(float));
+    ggml_backend_tensor_set(g.b, vb.data(), 0, n * sizeof(float));
+
+    // 1. Both copies must use checked_event_sync, never void event_synchronize.
+    assert(ggml_backend_sched_graph_compute(sched, g.gf) == GGML_STATUS_SUCCESS);
+    assert(ev_state.checked_waits == 2);
+    assert(ev_state.device_waits == (non_input_b ? 1 : 0));
+    assert(ev_state.recorded == 1);
+    assert(ev_state.void_waits == 0);
+    ggml_backend_tensor_get(g.out, vo.data(), 0, n * sizeof(float));
+    for (size_t i = 0; i < n; ++i) {
+        assert(std::fabs(vo[i] - 6.0f) < 1e-5f);
+    }
+
+    // 2. Fail on a in the original case. In the mixed case let a succeed,
+    //    then fail only b's checked event wait, keeping backend sync healthy.
+    std::vector<float> va_poison(n, 99.0f), vb_poison(n, 99.0f);
+    ggml_backend_tensor_set(g.a, va_poison.data(), 0, n * sizeof(float));
+    ggml_backend_tensor_set(g.b, vb_poison.data(), 0, n * sizeof(float));
+    ev_state = {};
+    ev_state.fail_event_wait = !non_input_b;
+    ev_state.fail_non_input_wait = non_input_b;
+    assert(ggml_backend_sched_graph_compute_async(sched, g.gf) == GGML_STATUS_FAILED);
+    assert(ev_state.recorded == 0);
+    assert(ev_state.checked_waits == (non_input_b ? 2 : 1));
+    assert(ev_state.device_waits == (non_input_b ? 1 : 0));
+    assert(ev_state.void_waits == 0);
+    ggml_backend_tensor_get(g.out, vo.data(), 0, n * sizeof(float));
+    for (size_t i = 0; i < n; ++i) {
+        assert(std::fabs(vo[i] - 6.0f) < 1e-5f);
+    }
+
+    // 3. Use fresh values for both inputs so stale copies or a cached output fail the retry.
+    std::fill(va.begin(), va.end(), 3.0f);
+    std::fill(vb.begin(), vb.end(), 5.0f);
+    ggml_backend_tensor_set(g.a, va.data(), 0, n * sizeof(float));
+    ggml_backend_tensor_set(g.b, vb.data(), 0, n * sizeof(float));
+    ev_state = {};
+    assert(ggml_backend_sched_graph_compute(sched, g.gf) == GGML_STATUS_SUCCESS);
+    assert(ev_state.checked_waits == 2);
+    assert(ev_state.device_waits == (non_input_b ? 1 : 0));
+    assert(ev_state.recorded == 1);
+    assert(ev_state.void_waits == 0);
+    ggml_backend_tensor_get(g.out, vo.data(), 0, n * sizeof(float));
+    for (size_t i = 0; i < n; ++i) {
+        assert(std::fabs(vo[i] - 16.0f) < 1e-5f);
+    }
+
+    ggml_backend_sched_free(sched);
+    ggml_backend_free(peer);
+    cpu->device = orig_dev;
+    cpu->iface  = orig_iface;
+    ggml_backend_free(cpu);
+}
+
+
 } // namespace
 
 int main() {
     test_sync_failure();
     test_graph_compute_sync_failure();
+    test_vulkan_reg_checked_sync();
+    test_parallel_event_sync_checked_failure(/*non_input_b=*/false);
+    test_parallel_event_sync_checked_failure(/*non_input_b=*/true);
     ggml_backend_t cpu = ggml_backend_cpu_init();
     assert(cpu != nullptr);
 

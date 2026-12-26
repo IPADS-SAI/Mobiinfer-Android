@@ -33,7 +33,12 @@ inline bool use_qwen4_v75_dual_htp_defaults(std::string_view model, int budget_m
         return false;
     }
     // The tested layout is applied as a set when the caller uses layout defaults.
-    for (const char * key : {"cache_slots", "prefetch", "bank", "ubatch", "batch", "dspark", "draft",
+    // Dual-HTP splitting disables chunk paging. A caller who requests it
+    // should keep the existing single-session path.
+    if (config.contains("chunk_paging") && config["chunk_paging"] == true) {
+        return false;
+    }
+    for (const char * key : {"cache_slots", "prefetch", "bank", "moe_slot_bank", "ubatch", "batch", "dspark", "draft",
                              "draft_n_base", "draft_n_max", "draft_p_min", "speculative_type",
                              "vision_htp", "eager_mmproj", "spec_io_adaptive"}) {
         if (config.contains(key)) {
@@ -60,7 +65,8 @@ inline void apply_prefetch_all_rows(ScopedEnvGuard & guard, int rows) {
 }
 
 inline void apply_prefetch_all_rows(int rows) {
-    setenv("LLAMA_MOE_PREFILL_PREFETCH_ALL_ROWS", std::to_string(rows).c_str(), 1);
+    const std::string val = std::to_string(rows);
+    android_set_or_unset_env("LLAMA_MOE_PREFILL_PREFETCH_ALL_ROWS", true, val.c_str());
 }
 
 // Default 40-layer non-uniform decode window profile for Qwen4-35B-A3B Q2_K 16GB+
@@ -137,10 +143,10 @@ inline bool apply_layer_windows(ScopedEnvGuard & guard, const std::string & widt
 
 inline bool apply_layer_windows(const std::string & widths, bool chunk_paging) {
     if (widths.empty() || chunk_paging) {
-        unsetenv("LLAMA_MOE_LAYER_WINDOWS");
+        android_set_or_unset_env("LLAMA_MOE_LAYER_WINDOWS", false, nullptr);
         return false;
     }
-    setenv("LLAMA_MOE_LAYER_WINDOWS", widths.c_str(), 1);
+    android_set_or_unset_env("LLAMA_MOE_LAYER_WINDOWS", true, widths.c_str());
     return true;
 }
 
@@ -153,7 +159,7 @@ inline void reset_vision_layer_windows(ScopedEnvGuard & guard, bool custom) {
 
 inline void reset_vision_layer_windows(bool custom) {
     if (!custom) {
-        unsetenv("LLAMA_MOE_LAYER_WINDOWS");
+        android_set_or_unset_env("LLAMA_MOE_LAYER_WINDOWS", false, nullptr);
     }
 }
 

@@ -4,6 +4,7 @@
 #include "llama-ext.h"
 #include "llama-cparams.h"
 #include "llama-context-config.h"
+#include "llama-model-config.h"
 #include "llama-decode-progress.h"
 #include "llama-graph.h"
 #include "llama-adapter.h"
@@ -98,24 +99,9 @@ struct llama_dspine_step_state {
     const llama_model *     core_tgt_model = nullptr;
     ggml_type               core_type      = GGML_TYPE_COUNT;
 
-    // Cached environment-variable knobs (parsed once per draft context, avoiding per-step getenv)
-    struct env_config {
-        bool      loaded           = false;
-        int32_t   tail_steps_ovr   = -1;      // LLAMA_DSPINE_TAIL_STEPS (< 0 = unset)
-        int32_t   topk_cand_ovr    = 0;       // LLAMA_DSPINE_TOPK_CAND (<= 0 = unset)
-        bool      no_bridge_ovr    = false;   // LLAMA_DSPINE_NO_BRIDGE
-        bool      no_selector_ovr  = false;   // LLAMA_DSPINE_NO_SELECTOR
-        bool      no_minitail_ovr  = false;   // LLAMA_DSPINE_NO_MINITAIL
-        int32_t   mt_threads_ovr   = 0;       // LLAMA_DSPINE_MT_THREADS (<= 0 = auto)
-        bool      mt_lm_cache      = true;    // LLAMA_DSPINE_MT_LM_CACHE (0 = disable host lm_head row cache)
-        int32_t   sel_topk_ovr     = 0;       // LLAMA_DSPINE_SEL_TOPK (<= 0 = unset)
-        int32_t   qsa_fa_ovr       = -1;      // LLAMA_DSPINE_QSA_FA (< 0 = unset)
-        bool      qsa_bucket       = true;    // LLAMA_DSPINE_QSA_BUCKET
-        bool      core_cache_off   = false;   // LLAMA_DSPINE_CORE_TYPE=off|0
-        ggml_type core_type_ovr    = GGML_TYPE_COUNT; // LLAMA_DSPINE_CORE_TYPE=f16|q8_0|q4_0
-        bool      emb_on_dev       = true;    // LLAMA_DSPINE_EMB_ON_DEV
-        bool      profile_sel      = false;   // LLAMA_DSPINE_PROFILE_SEL
-    } env_cfg;
+    // Cached environment-variable knobs (parsed once per draft context via llama_dspine_env_config)
+    using env_config = llama_dspine_env_config;
+    env_config env_cfg;
 
     bool flash_stream_warned = false;
 
@@ -390,6 +376,8 @@ struct llama_context {
     void set_embeddings_layer_inp_tail_rows(uint32_t max_tail_rows);
     uint32_t get_embeddings_layer_inp_row_offset() const { return embd_layer_inp_row_offset; }
     void set_embeddings_layer_inp_skip(bool skip) { embeddings_layer_inp_skip = skip; }
+    void set_greedy_argmax(bool enable) { greedy_argmax_enabled = enable; }
+    bool get_greedy_argmax() const { return greedy_argmax_enabled; }
     bool get_embeddings_layer_inp_skip() const { return embeddings_layer_inp_skip; }
 
     void            set_qsa_topk_capture(uint32_t lid, bool enable);
@@ -489,6 +477,7 @@ struct llama_context {
     void    set_kv_offload_dir(const char * dir);
     void    set_pressure_idle(bool idle);
     llama_pressure_stats get_pressure_stats() const;
+    bool    can_restore_qsa_cache(int64_t headroom_kb) const;
     size_t  kv_flash_offload(bool idle_full_evict, bool already_synced = false);
     bool    kv_flash_restore(bool already_synced = false);
     bool    ensure_kv_resident_from_idle_offload();
@@ -851,6 +840,14 @@ private:
     dflash_sel_info dflash_sel;
     bool            dflash_fused_inject = false;
     bool            embeddings_layer_inp_skip = false;
+    bool            greedy_argmax_enabled = false;
+
+    struct greedy_argmax_info {
+        std::vector<llama_token> tokens;
+        bool valid         = false;
+        bool async_pending = false;
+    };
+    greedy_argmax_info greedy_argmax;
 
     struct dspark_sl_info {
         std::vector<llama_token> tokens;

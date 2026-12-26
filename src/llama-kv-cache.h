@@ -194,12 +194,23 @@ public:
     size_t estimate_flash_streaming_savings() const;
     size_t enable_flash_streaming(const std::string & backing_path);
     bool   disable_flash_streaming();
-    size_t flash_streaming_saved_bytes() const { return stream_saved_bytes.load(std::memory_order_acquire); }
-    size_t flash_streaming_host_bytes() const;
+    struct stream_usage {
+        size_t backend_saved = 0; // full FA allocation minus the single backend staging layer
+        size_t host          = 0; // live staging and QSA payload, excluding unused LRU capacity
+        size_t saved() const { return backend_saved > host ? backend_saved - host : 0; }
+    };
+    stream_usage flash_streaming_usage() const;
+    size_t flash_streaming_saved_bytes() const { return flash_streaming_usage().saved(); }
+    size_t flash_streaming_host_bytes() const { return flash_streaming_usage().host; }
+    size_t flash_streaming_restore_peak_bytes() const; // owner thread only
     size_t flash_streaming_qsa_cache_bytes() const;
+    size_t flash_streaming_qsa_cache_capacity_bytes() const;
+    size_t flash_streaming_qsa_cache_default_bytes() const;
+    size_t flash_streaming_qsa_cache_restore_bytes() const;
     uint32_t flash_streaming_staging_cap_tokens() const;
     size_t release_flash_qsa_cache();
-    llama_qwen4_kv_streamer::stats flash_streaming_stats() const;
+    size_t restore_flash_qsa_cache();
+    llama_qwen4_kv_streamer::stats flash_streaming_stats(stream_usage * usage = nullptr) const;
 
     bool has_layer_id(int32_t il) const { return map_layer_ids.find(il) != map_layer_ids.end(); }
     bool stream_is_b2_layer(int32_t il) const;
@@ -464,7 +475,10 @@ private:
     ggml_tensor *                            stream_v_view      = nullptr;
     uint32_t                                 stream_k_row_bytes = 0;
     uint32_t                                 stream_v_row_bytes = 0;
-    std::atomic<size_t>                      stream_saved_bytes{ 0 };
+    size_t                                   qsa_cache_default_bytes     = 0;
+    bool                                     qsa_cache_env_disabled      = false;
+    bool                                     qsa_cache_pressure_released = false;
+    size_t                                   stream_backend_saved = 0; // guarded by flash_streamer_mu
     llama_qwen4_kv_streamer::stats           accum_stream_stats{};
 
     // Saved original non-paged layer tensor pointers for clean disable_flash_streaming()
@@ -481,7 +495,8 @@ private:
         uint32_t pos = 0;
         uint32_t len = 0;
     };
-    uint32_t                     stream_active_n_live_before = 0;
+    uint32_t                     stream_active_n_live_before   = 0;
+    uint32_t                     stream_active_ubatch_n_tokens = 0;
     std::vector<stream_cell_run> stream_active_written_runs;
     std::vector<uint32_t>        stream_active_written_set;
     std::vector<bool>            stream_active_b2_layers;
@@ -495,6 +510,7 @@ private:
     bool                         stream_io_error = false;
 
     size_t stream_backend_bytes() const;
+    size_t compute_default_qsa_cache_bytes(uint32_t k_row, uint32_t v_row, uint32_t block_tokens) const;
     bool allocate_stream_staging(
             uint32_t                   alloc_cells,
             ggml_backend_buffer_type_t buft,

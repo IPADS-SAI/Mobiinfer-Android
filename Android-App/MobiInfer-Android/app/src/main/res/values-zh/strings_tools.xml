@@ -14,6 +14,10 @@
     <string name="agent_tools_web_search_title">网页搜索（Web Search）</string>
     <string name="agent_tools_web_search_desc">仅向已配置搜索服务发送精简检索词，绝不上传对话历史。</string>
     <string name="agent_tools_search_provider_label">搜索服务提供商</string>
+    <string name="agent_tools_search_provider_exa">Exa（免费）</string>
+    <string name="agent_tools_search_provider_parallel">Parallel（免费）</string>
+    <string name="agent_tools_search_provider_tinyfish">TinyFish（免费）</string>
+    <string name="agent_tools_search_provider_deepseek">DeepSeek 网页搜索</string>
     <string name="agent_tools_search_provider_brave">Brave Search</string>
     <string name="agent_tools_search_provider_tavily">Tavily</string>
     <string name="agent_tools_search_provider_searxng">SearXNG</string>

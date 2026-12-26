@@ -139,6 +139,7 @@ void test_defaults_via_lookup() {
     CHECK(std::fabs(cfg.prefill_pf_budget_mult - 1.15) < 1e-9);
     CHECK(cfg.prefill_adaptive_io == true);
     CHECK(cfg.prefill_delta_prealloc == true);
+    CHECK(cfg.prefill_delta_interleaved == false);
     CHECK(cfg.prefill_max_run_experts == 8);
     CHECK(cfg.prefill_max_run_mb == 8);
     CHECK(cfg.chunk_online_rebalance == true);
@@ -172,6 +173,7 @@ void test_overrides_and_clamping() {
             {"LLAMA_MOE_MERGE_SCRATCH_MB", "32"},
             {"LLAMA_MOE_DECODE_SPLIT_OVERLAP", "0"},
             {"LLAMA_MOE_PREFILL_PREFETCH", "1"},
+            {"LLAMA_MOE_PREFILL_DELTA_INTERLEAVED", "1"},
             {"LLAMA_MOE_PREFILL_PF_BUDGET", "2.5"},
             {"LLAMA_MOE_PREFILL_PREFETCH_ALL_ROWS", "256"},
             {"LLAMA_MOE_PREFILL_PREFETCH_TOPK", "12"},
@@ -202,6 +204,7 @@ void test_overrides_and_clamping() {
         CHECK(cfg.merge_scratch_bytes == 32u * 1024u * 1024u);
         CHECK(cfg.decode_split_overlap == llama_moe::decode_split::mode::off);
         CHECK(cfg.prefill_prefetch == true);
+        CHECK(cfg.prefill_delta_interleaved == true);
         CHECK(std::fabs(cfg.prefill_pf_budget_mult - 2.5) < 1e-9);
         CHECK(cfg.prefill_all_rows_present && cfg.prefill_all_rows_val == 256);
         CHECK(cfg.prefill_pf_topk_present && cfg.prefill_pf_topk_val == 12);

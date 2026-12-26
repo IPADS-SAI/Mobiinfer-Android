@@ -246,6 +246,9 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         add_executable(test-server-hybrid-multiturn-cache test-server-hybrid-multiturn-cache.cpp)
         target_include_directories(test-server-hybrid-multiturn-cache PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../tools/server)
         target_link_libraries(test-server-hybrid-multiturn-cache PRIVATE server-context llama llama-common Threads::Threads)
+        # Exercise short reads on both static and shared builds, including Android.
+        target_compile_definitions(llama-common PRIVATE LLAMA_TEST_PROMPT_RESTORE)
+        target_compile_definitions(test-server-hybrid-multiturn-cache PRIVATE LLAMA_TEST_PROMPT_RESTORE)
         llama_test(test-server-hybrid-multiturn-cache)
         set_tests_properties(test-server-hybrid-multiturn-cache PROPERTIES TIMEOUT 60)
 
@@ -273,6 +276,11 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-spec-io-adaptive.cpp)
     set_tests_properties(test-spec-io-adaptive PROPERTIES TIMEOUT 60)
     llama_build_and_test(test-sampling-248k-fast.cpp)
+    llama_build_and_test(test-greedy-argmax-gating.cpp)
+    target_include_directories(test-greedy-argmax-gating PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src
+        ${CMAKE_CURRENT_SOURCE_DIR}/../tools/server)
+    set_tests_properties(test-greedy-argmax-gating PROPERTIES TIMEOUT 60)
     set_tests_properties(test-sampling-248k-fast PROPERTIES TIMEOUT 60)
     llama_build_and_test(test-residual-proj.cpp)
     target_include_directories(test-residual-proj PRIVATE
@@ -404,6 +412,11 @@ llama_build_and_test(test-mtmd-image-preproc.cpp)
 target_link_libraries(${LLAMA_TEST_NAME} PRIVATE mtmd)
 unset(LLAMA_TEST_NAME)
 
+set(LLAMA_TEST_NAME test-clip-graph-cache)
+llama_build_and_test(test-clip-graph-cache.cpp)
+target_link_libraries(${LLAMA_TEST_NAME} PRIVATE mtmd)
+unset(LLAMA_TEST_NAME)
+
 # GGUF model data fetcher library for tests that need real model metadata
 # Only compile when cpp-httplib has SSL support (CPPHTTPLIB_OPENSSL_SUPPORT)
 if (TARGET cpp-httplib)
@@ -515,6 +528,13 @@ if (GGML_HEXAGON)
     if (LLAMA_TESTS_INSTALL)
         install(TARGETS test-hexagon-session-recovery RUNTIME)
     endif()
+
+    add_executable(test-hexagon-q5-paths test-hexagon-q5-paths.cpp)
+    target_link_libraries(test-hexagon-q5-paths PRIVATE ggml)
+    target_compile_features(test-hexagon-q5-paths PRIVATE cxx_std_17)
+    if (LLAMA_TESTS_INSTALL)
+        install(TARGETS test-hexagon-q5-paths RUNTIME)
+    endif()
 endif()
 # R4a 预读读合并：空 batch / 连续/间隔 run / run > max / 跨层拒绝 /
 # 部分读整段回退 / MERGE_PREFETCH=0|1|2 语义（纯函数，不需要模型/后端）。
@@ -580,7 +600,7 @@ target_compile_features(test-moe-compute PRIVATE cxx_std_17)
 llama_test(test-moe-compute)
 set_tests_properties(test-moe-compute PROPERTIES TIMEOUT 30)
 
-foreach(test IN ITEMS test-moe-fixture-a test-moe-fixture-b)
+foreach(test IN ITEMS test-moe-fixture-a test-moe-fixture-b test-moe-c-boundary-safety)
     add_executable(${test} ${test}.cpp)
     target_include_directories(${test} PRIVATE
         ${PROJECT_SOURCE_DIR}/src
@@ -1127,6 +1147,29 @@ endif()
 llama_test(test-gdn-ring-fp16snap)
 set_tests_properties(test-gdn-ring-fp16snap PROPERTIES TIMEOUT 60)
 
+# Pure-host HTP tiled partial-read, F16-activation matmul dispatch, and
+# row-offset tiled-view GET_ROWS contract tests (PR #603).
+add_executable(test-htp-repack-partial
+    test-htp-repack-partial.cpp
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon/htp-repack.cpp
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon/htp-kparams.cpp
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon/htp-opnode.cpp)
+target_compile_features(test-htp-repack-partial PRIVATE cxx_std_17)
+if (NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)")
+    target_compile_definitions(test-htp-repack-partial PRIVATE __fp16=uint16_t)
+endif()
+target_include_directories(test-htp-repack-partial PRIVATE
+    ${PROJECT_SOURCE_DIR}/ggml/include
+    ${PROJECT_SOURCE_DIR}/ggml/src
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon/htp)
+target_link_libraries(test-htp-repack-partial PRIVATE ggml Threads::Threads)
+if (UNIX AND NOT APPLE)
+    target_link_libraries(test-htp-repack-partial PRIVATE m)
+endif()
+llama_test(test-htp-repack-partial)
+set_tests_properties(test-htp-repack-partial PROPERTIES TIMEOUT 60)
+
 # -----------------------------------------------------------------------------
 # Single source of truth for MobiInfer offline host CI CTest labels:
 #   - mobi-l0   : run by `scripts/run-regression-suite.sh --tier L0` and Core CI `host`
@@ -1153,6 +1196,7 @@ set(MOBI_L0_CTESTS
     test-hexagon-wait
     test-htp-dcache
     test-htp-mmap-mask
+    test-htp-repack-partial
     test-htp-slab-table
     test-jni-c-abi-guard
     test-jni-utf8
@@ -1165,6 +1209,7 @@ set(MOBI_L0_CTESTS
     test-mlock-lifetime
     test-mobi-moe-bridge
     test-moe-adaptive-prefetch
+    test-moe-c-boundary-safety
     test-moe-chunk-pager
     test-moe-compute
     test-moe-config
@@ -1216,6 +1261,7 @@ set(MOBI_L0_CTESTS
     test-moe-unmap-state
     test-moe-wt3-opt
     test-mtmd-image-preproc
+    test-clip-graph-cache
     test-opbuf-mask
     test-paged-kv-cache
     test-perf-timer-mid-decode-sync
@@ -1230,6 +1276,7 @@ set(MOBI_L0_CTESTS
     test-qwen4-qsa-blk-cache
     test-residual-proj
     test-sampling-248k-fast
+    test-greedy-argmax-gating
     test-sched-graph-cache
     test-server-android-config
     test-server-anthropic

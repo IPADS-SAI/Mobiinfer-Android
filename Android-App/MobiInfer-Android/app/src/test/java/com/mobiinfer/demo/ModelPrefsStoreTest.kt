@@ -137,6 +137,37 @@ class ModelPrefsStoreTest {
     }
 
     @Test
+    fun legacyQwen4V75UsesTheSavedBudgetAndContext() {
+        val id = "qwen4-35b-a3b-q2k"
+        val model = requireNotNull(ModelInfo.findModelFor(id, RuntimeBackend.NPU_HEXAGON, includeRetired = true))
+        assertEquals(id, model.effectiveDirName)
+        assertEquals("models/qwen4-les-hexagon.gguf", model.ggufFileName)
+        assertEquals("models/Qwen4-35B-A3B-Dflash2-Q4_0.gguf", model.draftFileName)
+        assertTrue(model.draftOptionalForInference)
+
+        val prefs = FakeSharedPreferences()
+        // JNI can reserve HTP1 at 14 GiB. The slider still reserves 3,072 MB
+        // for the system and exposes only complete 100 MB steps.
+        assertEquals(11900, ModelPrefsStore.computeMaxMemoryBudgetMb(14L shl 30))
+        val ram = 15_072_000_000L
+        assertEquals(11900, ModelPrefsStore.computeMaxMemoryBudgetMb(ram - 1))
+        val maxMb = ModelPrefsStore.computeMaxMemoryBudgetMb(ram)
+        assertEquals(12000, maxMb)
+        val maxCtx = ModelPrefsStore.modelMaxContextSize(model)
+        ModelPrefsStore.seedDeviceDefaults(prefs, "SM8650", ram, "Xiaomi", "Xiaomi")
+        fun budget() = ModelPrefsStore.getEffectiveMemoryBudgetMb(prefs, maxMb, "Xiaomi", "Xiaomi", model)
+        assertFalse(ModelPrefsStore.isElasticResizeEnabled(prefs, "Xiaomi", "Xiaomi", model))
+        assertEquals(10200, budget())
+        assertEquals(16384, ModelPrefsStore.getContextSize(prefs, maxCtx))
+
+        ModelPrefsStore.setMemoryBudgetMb(prefs, maxMb, 12000)
+        ModelPrefsStore.setContextSize(prefs, maxCtx, 8192)
+        assertEquals(12000, budget())
+        assertEquals(8192, ModelPrefsStore.getContextSize(prefs, maxCtx))
+        assertTrue(prefs.getBoolean(ModelPrefsStore.KEY_RUNTIME_RELOAD, false))
+    }
+
+    @Test
     fun xiaomiFamilyDevicesDefaultElasticResizeOffAndMigrateOnce() {
         for ((mfr, brand) in listOf(
             "Xiaomi" to "Xiaomi",
@@ -522,6 +553,61 @@ class ModelPrefsStoreTest {
         assertTrue(ModelPrefsStore.consumeRuntimeReloadPending(prefs))
         assertEquals(12400, ModelPrefsStore.getEffectiveMemoryBudgetMb(prefs, maxMb = 12400))
         assertEquals(6000, ModelPrefsStore.getMemoryBudgetMb(prefs, maxMb = 12400))
+    }
+
+    @Test
+    fun imageDimensionsAlignToTheSliderOnReadAndWrite() {
+        val prefs = FakeSharedPreferences()
+        for ((raw, expected) in listOf(
+            Int.MIN_VALUE to 256, 256 to 256, 287 to 256, 288 to 320, 513 to 512,
+            767 to 768, 1024 to 1024, Int.MAX_VALUE to 1024,
+        )) {
+            prefs.edit().putInt(ModelPrefsStore.KEY_IMAGE_WIDTH, raw)
+                .putInt(ModelPrefsStore.KEY_IMAGE_HEIGHT, raw).apply()
+            assertEquals(expected, ModelPrefsStore.getImageGenWidth(prefs))
+            assertEquals(expected, ModelPrefsStore.getImageGenHeight(prefs))
+            ModelPrefsStore.setImageGenWidth(prefs, raw)
+            ModelPrefsStore.setImageGenHeight(prefs, raw)
+            assertEquals(expected, prefs.getInt(ModelPrefsStore.KEY_IMAGE_WIDTH, -1))
+            assertEquals(expected, prefs.getInt(ModelPrefsStore.KEY_IMAGE_HEIGHT, -1))
+        }
+    }
+
+    @Test
+    fun imageCfgUsesTheSliderGridAndKeepsModelOverridesSeparate() {
+        val prefs = FakeSharedPreferences()
+        val global = ModelInfo.AVAILABLE_MODELS.first { it.defaultCfg == null }
+        val model = global.copy(id = "cfg-test", defaultCfg = 4f)
+        prefs.edit().putFloat(ModelPrefsStore.KEY_IMAGE_CFG, 12f).apply()
+        assertEquals(10f, ModelPrefsStore.getImageGenCfg(prefs, global), 0f)
+        assertEquals(4f, ModelPrefsStore.getImageGenCfg(prefs, model), 0f)
+        ModelPrefsStore.setImageGenCfg(prefs, model, 4.26f)
+        assertEquals(4.3f, ModelPrefsStore.getImageGenCfg(prefs, model), 0f)
+        prefs.edit().putFloat("${ModelPrefsStore.KEY_IMAGE_CFG}.${model.id}", 8.34f).apply()
+        assertEquals(8.3f, ModelPrefsStore.getImageGenCfg(prefs, model), 0f)
+        ModelPrefsStore.setImageGenCfg(prefs, model, 15f)
+        assertEquals(10f, prefs.getFloat("${ModelPrefsStore.KEY_IMAGE_CFG}.${model.id}", -1f), 0f)
+        ModelPrefsStore.setImageGenCfg(prefs, global, -1f)
+        assertEquals(1f, ModelPrefsStore.getImageGenCfg(prefs, global), 0f)
+        ModelPrefsStore.resetImageGenSteps(prefs, model)
+        assertEquals(4f, ModelPrefsStore.getImageGenCfg(prefs, model), 0f)
+    }
+
+    @Test
+    fun nonFiniteImageCfgFallsBackOnReadAndCannotOverwriteAValidSetting() {
+        val prefs = FakeSharedPreferences()
+        val global = ModelInfo.AVAILABLE_MODELS.first { it.defaultCfg == null }
+        val model = global.copy(id = "cfg-test", defaultCfg = 4f)
+        ModelPrefsStore.setImageGenCfg(prefs, model, 2.5f)
+        for (bad in listOf(Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY)) {
+            ModelPrefsStore.setImageGenCfg(prefs, model, bad)
+            assertEquals(2.5f, ModelPrefsStore.getImageGenCfg(prefs, model), 0f)
+            prefs.edit().putFloat(ModelPrefsStore.KEY_IMAGE_CFG, bad)
+                .putFloat("${ModelPrefsStore.KEY_IMAGE_CFG}.${model.id}", bad).apply()
+            assertEquals(1f, ModelPrefsStore.getImageGenCfg(prefs, global), 0f)
+            assertEquals(4f, ModelPrefsStore.getImageGenCfg(prefs, model), 0f)
+            ModelPrefsStore.setImageGenCfg(prefs, model, 2.5f)
+        }
     }
 
     @Test

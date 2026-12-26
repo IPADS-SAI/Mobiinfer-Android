@@ -72,6 +72,44 @@ static void test_qwen4_target_sync_default() {
     CHECK(env_equals(scope, "2"), "honor explicit target sync override");
 }
 
+static void test_virtual_htp_init_overrides() {
+    constexpr const char * sessions = "MOBIINFER_HTP_SESSIONS";
+    constexpr const char * copy = "GGML_HEXAGON_SYNC_VIRTUAL_COPY";
+    constexpr const char * event = "GGML_HEXAGON_VIRTUAL_EVENT_SEQ";
+    mobiinfer::ScopedEnvGuard guard;
+    guard.unset(sessions);
+    guard.unset(copy);
+    guard.unset(event);
+    std::unordered_map<std::string, std::string> props;
+    const auto get = [&](const char * key) { return props[key]; };
+    CHECK(mobiinfer::read_android_htp_session_override(get) == 0, "no override keeps FastRPC detection");
+    for (const char * raw : {"0", "4", "-1", "2x"}) {
+        props["debug.mobiinfer.htp_sessions"] = raw;
+        CHECK(mobiinfer::read_android_htp_session_override(get) == 0, "ignore invalid HTP sessions %s", raw);
+    }
+    props["debug.mobiinfer.htp_sessions"] = "1";
+    CHECK(mobiinfer::read_android_htp_session_override(get) == 1, "force HTP0 without automatic HTP1");
+    guard.set(sessions, "2");
+    CHECK(mobiinfer::read_android_htp_session_override(get) == 2, "launcher session count wins");
+
+    mobiinfer::apply_android_virtual_htp_props(false, get);
+    CHECK(env_equals(copy, nullptr) && env_equals(event, nullptr), "no virtual defaults outside the profile");
+    mobiinfer::apply_android_virtual_htp_props(true, get);
+    CHECK(env_equals(copy, "2") && env_equals(event, "1"), "v75 enables producer copy and sequence events");
+    guard.set(copy, "1");
+    guard.set(event, "0");
+    for (const auto & bridge : mobiinfer::kJniInitDirectPropBridges) {
+        guard.track(bridge.env);
+    }
+    mobiinfer::android_bridge_props_to_env(mobiinfer::kJniInitDirectPropBridges, get);
+    mobiinfer::apply_android_virtual_htp_props(true, get);
+    CHECK(env_equals(copy, "1") && env_equals(event, "0"), "absent properties preserve explicit launcher settings");
+    props["debug.mobiinfer.hex_sync_virtual_copy"] = "0";
+    props["debug.mobiinfer.hex_virtual_event_seq"] = "1";
+    mobiinfer::apply_android_virtual_htp_props(false, get);
+    CHECK(env_equals(copy, "0") && env_equals(event, "1"), "explicit debug switches work outside the profile");
+}
+
 static void test_hexagon_htp_arch_detection() {
     using mobiinfer::HexagonHtpArch;
     using mobiinfer::decode_fastrpc_arch_ver;
@@ -156,6 +194,27 @@ static void test_hexagon_htp_arch_detection() {
           "explicit draft setting keeps existing layout defaults");
     CHECK(!use_qwen4_v75_dual_htp_defaults("/files/models/qwen4-q3/models/qwen4-les-hexagon.gguf", 12000, 8192, {}),
           "a different quantization bundle keeps existing defaults");
+
+    CHECK(use_qwen4_v75_dual_htp(75, 14LL << 30) &&
+          !use_qwen4_v75_dual_htp(75, (14LL << 30) - 1), "v75 uses the inclusive physical RAM boundary");
+    CHECK(!use_qwen4_v75_dual_htp_defaults(qwen4, 11999, 8192, {}) &&
+          !use_qwen4_v75_dual_htp_defaults(qwen4, 12000, 8193, {}), "both layout limits must be satisfied");
+    CHECK(!use_qwen4_v75_dual_htp_defaults(
+              "/files/models/qwen4-35b-a3b-iq2-nl-g16/models/qwen4-les-hexagon.gguf", 12000, 8192, {}),
+          "current IQ2 catalog entry shares a basename but must keep its own policy");
+    for (const char * key : {"cache_slots", "prefetch", "bank", "ubatch", "batch", "dspark", "draft",
+                             "draft_n_base", "draft_n_max", "draft_p_min", "speculative_type", "vision_htp",
+                             "eager_mmproj", "spec_io_adaptive"}) {
+        CHECK(!use_qwen4_v75_dual_htp_defaults(qwen4, 12000, 8192, {{key, 0}}),
+              "an explicit %s disables automatic layout even when zero", key);
+    }
+
+    CHECK(!use_qwen4_v75_dual_htp_defaults(qwen4, 12000, 8192, {{"moe_slot_bank", 64}}),
+          "legacy bank override must not be shadowed by an automatically injected bank");
+    CHECK(!use_qwen4_v75_dual_htp_defaults(qwen4, 12000, 8192, {{"chunk_paging", true}}),
+          "explicit paging must not be disabled by an automatic two-session split");
+    CHECK(use_qwen4_v75_dual_htp_defaults(qwen4, 12000, 8192, {{"chunk_paging", false}}),
+          "an explicitly non-paged configuration still supports a two-session split");
 
     // 6. v81 16 GB elastic Q2_K prefetch profile gating.
     CHECK(use_v81_16g_q2k_prefetch_profile(true, true, true, 11200, 4096, 81),
@@ -500,8 +559,21 @@ static void test_declarative_prop_bridge_tables_and_rollback() {
     std::set<std::string> jni_props;
     verify_table(mobiinfer::kJniInitDirectPropBridges,
                  std::size(mobiinfer::kJniInitDirectPropBridges), jni_props, "kJniInitDirectPropBridges");
+    verify_table(mobiinfer::kJniInitQ4ProbePropBridges,
+                 std::size(mobiinfer::kJniInitQ4ProbePropBridges), jni_props, "kJniInitQ4ProbePropBridges");
     verify_table(mobiinfer::kJniInitDmaPacePropBridges,
                  std::size(mobiinfer::kJniInitDmaPacePropBridges), jni_props, "kJniInitDmaPacePropBridges");
+    for (size_t i = 0; i < std::size(mobiinfer::kJniInitQ4DebugFlagProps); ++i) {
+        const auto & item = mobiinfer::kJniInitQ4DebugFlagProps[i];
+        CHECK(item.prop != nullptr && std::strncmp(item.prop, "debug.mobiinfer.", 16) == 0,
+              "kJniInitQ4DebugFlagProps[%zu] prop has debug.mobiinfer. prefix", i);
+        CHECK(item.env != nullptr && item.env[0] != '\0',
+              "kJniInitQ4DebugFlagProps[%zu] env is non-empty", i);
+        CHECK(item.label != nullptr && item.label[0] != '\0',
+              "kJniInitQ4DebugFlagProps[%zu] label is non-empty", i);
+        CHECK(jni_props.insert(item.prop).second,
+              "kJniInitQ4DebugFlagProps[%zu] duplicate prop %s", i, item.prop);
+    }
 
     std::set<std::string> moe_props;
     verify_table(mobiinfer::kMoePreSlabPropOverrides,
@@ -1605,8 +1677,111 @@ static void test_openmp_blocktime_and_dense_cpu_policy() {
     CHECK(caught && g_mock_kmp_bt == 0, "ScopedOpenmpBlocktime restores 0ms on exception unwind");
 }
 
+static void test_unified_prop_registry_snapshots() {
+    auto make_reader = [](const std::unordered_map<std::string, std::string> & kv) {
+        return [&kv](const char * prop) -> std::string {
+            const auto it = kv.find(prop);
+            return it != kv.end() ? it->second : std::string();
+        };
+    };
+
+    // 1. Common & MoE runtime overrides: valid values, bounds clamping/rejection, tri-bools.
+    {
+        const std::unordered_map<std::string, std::string> props = {
+            { mobiinfer::prop_keys::kUbatch,           "256" },
+            { mobiinfer::prop_keys::kKvType,           "q8_0" },
+            { mobiinfer::prop_keys::kKvsnap,           "false" },
+            { mobiinfer::prop_keys::kCacheRamMib,      "0" },
+            { mobiinfer::prop_keys::kDraftNMax,        "5" },
+            { mobiinfer::prop_keys::kDraftPMin,        "0.25" },
+            { mobiinfer::prop_keys::kCacheSlots,       "128" },
+            { mobiinfer::prop_keys::kDraftKvType,      "f16" },
+            { mobiinfer::prop_keys::kKvsnapMaxEntries, "6" },
+            { mobiinfer::prop_keys::kKvsnapMaxMb,      "512" },
+            { mobiinfer::prop_keys::kKvsnapDir,        "/tmp/snap" },
+            { mobiinfer::prop_keys::kDynamicWindow,    "unset" },
+        };
+        const auto moe = mobiinfer::read_android_moe_runtime_props(make_reader(props));
+        CHECK(moe.common.ubatch == 256, "registry ubatch=256 parsed");
+        CHECK(moe.common.kv_type == "q8_0", "registry kv_type parsed");
+        CHECK(moe.common.has_kvsnap && !moe.common.kvsnap, "registry kvsnap=false parsed");
+        CHECK(moe.common.cache_ram_mib == 0, "registry cache_ram_mib=0 accepted");
+        CHECK(moe.draft_n_max == 5, "registry draft_n_max=5 parsed");
+        CHECK(std::fabs(moe.draft_p_min - 0.25f) < 1e-6f, "registry draft_p_min=0.25 parsed");
+        CHECK(moe.cache_slots == 128, "registry cache_slots=128 parsed");
+        CHECK(moe.draft_kv_type == "f16", "registry draft_kv_type parsed");
+        CHECK(moe.kvsnap_max_entries == 6, "registry kvsnap_max_entries=6 parsed");
+        CHECK(moe.kvsnap_max_mb == 512, "registry kvsnap_max_mb=512 parsed");
+        CHECK(moe.kvsnap_dir == "/tmp/snap", "registry kvsnap_dir parsed");
+        CHECK(moe.has_dynamic_window && !moe.dynamic_window, "registry dynamic_window=unset disables");
+    }
+    // Out-of-range values fall back cleanly.
+    {
+        const std::unordered_map<std::string, std::string> props = {
+            { mobiinfer::prop_keys::kUbatch,           "4" },
+            { mobiinfer::prop_keys::kCacheRamMib,      "99999" },
+            { mobiinfer::prop_keys::kDraftNMax,        "99" },
+            { mobiinfer::prop_keys::kDraftPMin,        "-0.5" },
+            { mobiinfer::prop_keys::kCacheSlots,       "2" },
+            { mobiinfer::prop_keys::kKvsnapMaxEntries, "0" },
+            { mobiinfer::prop_keys::kKvsnapMaxMb,      "2048" },
+        };
+        const auto moe = mobiinfer::read_android_moe_runtime_props(make_reader(props));
+        CHECK(moe.common.ubatch == -1, "out-of-range ubatch ignored");
+        CHECK(moe.common.cache_ram_mib == -1, "out-of-range cache_ram_mib ignored");
+        CHECK(moe.draft_n_max == -1, "out-of-range draft_n_max ignored");
+        CHECK(moe.draft_p_min < 0.0f, "negative draft_p_min ignored");
+        CHECK(moe.cache_slots == -1, "out-of-range cache_slots ignored");
+        CHECK(moe.kvsnap_max_entries == 0, "out-of-range kvsnap_max_entries ignored");
+        CHECK(moe.kvsnap_max_mb == 0, "out-of-range kvsnap_max_mb ignored");
+    }
+
+    // 2. ImageGen init & VAE overrides: sd_hexagon_mbuf takes precedence over img_mbuf.
+    {
+        const std::unordered_map<std::string, std::string> both = {
+            { mobiinfer::prop_keys::kSdHexagonMbuf, "512M,1G,4G" },
+            { mobiinfer::prop_keys::kImgMbuf,       "256M,512M,2G" },
+            { mobiinfer::prop_keys::kImgOppoll,     "1" },
+            { mobiinfer::prop_keys::kImgProfile,    "2" },
+        };
+        const auto ig = mobiinfer::read_android_imagegen_init_props(make_reader(both));
+        CHECK(ig.mbuf == "512M,1G,4G", "sd_hexagon_mbuf wins over img_mbuf");
+        CHECK(ig.oppoll_raw == "1" && ig.profile_raw == "2", "img oppoll/profile read");
+
+        const std::unordered_map<std::string, std::string> fallback = {
+            { mobiinfer::prop_keys::kImgMbuf,          "256M,512M,2G" },
+            { mobiinfer::prop_keys::kImgVaeTiling,     "on" },
+            { mobiinfer::prop_keys::kImgVaeTileSize,   "384" },
+            { mobiinfer::prop_keys::kImgVaeTileOverlap,"0.25" },
+            { mobiinfer::prop_keys::kImgCutStride,     "16" },
+        };
+        const auto r = make_reader(fallback);
+        CHECK(mobiinfer::read_android_imagegen_init_props(r).mbuf == "256M,512M,2G",
+              "img_mbuf used when sd_hexagon_mbuf absent");
+        const auto vae = mobiinfer::read_android_imagegen_vae_props(r);
+        CHECK(vae.tiling_raw == "on" && vae.tile_size == 384 && vae.tile_overlap_raw == "0.25",
+              "imagegen VAE props parsed");
+        CHECK(mobiinfer::read_android_imagegen_cut_stride_prop(r) == "16",
+              "imagegen cut_stride prop read");
+    }
+
+    // 3. Pressure watermark prop overrides.
+    {
+        const std::unordered_map<std::string, std::string> props = {
+            { mobiinfer::prop_keys::kPressureLowMb,      "1800" },
+            { mobiinfer::prop_keys::kPressureHighMb,     "3200" },
+            { mobiinfer::prop_keys::kPressureNeedMb,     "0" },
+            { mobiinfer::prop_keys::kPressureCooldownMs, "750" },
+        };
+        const auto pw = mobiinfer::read_android_pressure_props(2500, 3800, 600, 500, make_reader(props));
+        CHECK(pw.low_mb == 1800 && pw.high_mb == 3200 && pw.need_mb == 0 && pw.cooldown_ms == 750,
+              "pressure watermark props parsed cleanly");
+    }
+}
+
 int main() {
     test_qwen4_target_sync_default();
+    test_virtual_htp_init_overrides();
     test_hexagon_htp_arch_detection();
     test_idle_snapshot_precision();
     test_set_and_restore_absent_env();
@@ -1631,6 +1806,7 @@ int main() {
     test_normalize_dense_backend_code();
     test_adsp_search_path_merge();
     test_openmp_blocktime_and_dense_cpu_policy();
+    test_unified_prop_registry_snapshots();
 
     std::printf("test-android-env-guard: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

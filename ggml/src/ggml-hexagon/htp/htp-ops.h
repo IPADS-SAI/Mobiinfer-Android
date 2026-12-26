@@ -24,6 +24,8 @@ enum htp_data_type {
     HTP_TYPE_F16    = 1,
     HTP_TYPE_Q4_0   = 2,
     HTP_TYPE_Q4_1   = 3,
+    HTP_TYPE_Q5_0   = 6,
+    HTP_TYPE_Q5_1   = 7,
     HTP_TYPE_Q8_0   = 8,
     HTP_TYPE_Q2_K   = 10,
     HTP_TYPE_Q3_K   = 11,
@@ -229,7 +231,8 @@ enum htp_op_flags {
 // Wire ABI version for host/skel pairing. Bump whenever *anything* about the
 // host<->skel wire contract changes (IDL methods, opcodes, descriptors, etc.).
 // Version 8: add HTP_TYPE_IQ2_NL_G16 (45), HTP_TYPE_IQ3_NL_G16 (46), HTP_TYPE_IQ5_NL_G16 (47).
-#define HTP_IFACE_ABI_VERSION 8
+// Version 9: add HTP_TYPE_Q5_0 (6) and HTP_TYPE_Q5_1 (7).
+#define HTP_IFACE_ABI_VERSION 9
 
 // stop() returns this when compute/queue teardown succeeded but one or more DSP
 // mappings could not be unmapped; the context is kept for a close() retry.
@@ -383,6 +386,40 @@ static inline int htp_opbatch_rsp_size_ok(uint32_t rsp_size, uint32_t n_dbufs) {
 
 static inline int htp_opbatch_rsp_magic_ok(uint32_t abi_magic) {
     return abi_magic == HTP_OPBATCH_ABI_MAGIC;
+}
+
+// Overflow-safe validation of an opbatch shared descriptor block size.
+// Computes total descriptor bytes in uint64_t so large counts cannot wrap
+// uint32_t and bypass dbuf->size checks on the DSP.
+static inline int htp_opbatch_mem_size_ok(
+        uint32_t dbuf_size,
+        uint32_t n_bufs,
+        uint32_t n_tens,
+        uint32_t n_ops,
+        uint32_t n_threads,
+        uint32_t n_traces,
+        uint64_t * out_req_size) {
+    const uint64_t b_size = (uint64_t) sizeof(struct htp_buf_desc)  * (uint64_t) n_bufs;
+    const uint64_t t_size = (uint64_t) sizeof(struct htp_tensor)    * (uint64_t) n_tens;
+    const uint64_t o_size = (uint64_t) sizeof(struct htp_op_desc)   * (uint64_t) n_ops;
+    const uint64_t p_size = (uint64_t) sizeof(struct htp_prof_desc) * (uint64_t) n_ops;
+    const uint64_t tr_per_thread = (uint64_t) sizeof(struct htp_trace_desc) * (uint64_t) n_traces;
+    if (n_threads > 0 && tr_per_thread > UINT64_MAX / (uint64_t) n_threads) {
+        if (out_req_size) *out_req_size = UINT64_MAX;
+        return 0;
+    }
+    const uint64_t tr_size = (uint64_t) n_threads * tr_per_thread;
+    uint64_t total = b_size;
+    if (total > UINT64_MAX - t_size) { if (out_req_size) *out_req_size = UINT64_MAX; return 0; }
+    total += t_size;
+    if (total > UINT64_MAX - o_size) { if (out_req_size) *out_req_size = UINT64_MAX; return 0; }
+    total += o_size;
+    if (total > UINT64_MAX - p_size) { if (out_req_size) *out_req_size = UINT64_MAX; return 0; }
+    total += p_size;
+    if (total > UINT64_MAX - tr_size) { if (out_req_size) *out_req_size = UINT64_MAX; return 0; }
+    total += tr_size;
+    if (out_req_size) *out_req_size = total;
+    return (uint64_t) dbuf_size >= total;
 }
 
 // Stage-2 HTP_STATUS_MOE_MISS packed response payload helpers:

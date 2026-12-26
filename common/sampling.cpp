@@ -917,6 +917,15 @@ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl) {
     return gsmpl->chain;
 }
 
+bool common_sampler_is_greedy_argmax_eligible(const struct common_sampler * gsmpl) {
+    return gsmpl != nullptr &&
+           gsmpl->fast_greedy &&
+           gsmpl->grmr == nullptr &&
+           gsmpl->rbudget == nullptr &&
+           gsmpl->params.n_probs == 0 &&
+           !q4_rs_rows_probe_enabled();
+}
+
 llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first) {
     llama_synchronize(ctx);
 
@@ -933,10 +942,18 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     const bool q4_rs_rows_probe = q4_rs_rows_probe_enabled();
 
     if (gsmpl->fast_greedy &&
+        !gsmpl->grmr &&
+        !gsmpl->rbudget &&
         !q4_rs_rows_probe &&
-        llama_get_sampled_token_ith(ctx, idx) == LLAMA_TOKEN_NULL &&
         llama_get_sampled_logits_ith(ctx, idx) == nullptr &&
         llama_get_sampled_probs_ith(ctx, idx) == nullptr) {
+        const llama_token backend_id = llama_get_sampled_token_ith(ctx, idx);
+        if (backend_id != LLAMA_TOKEN_NULL) {
+            gsmpl->cur.resize(1);
+            gsmpl->cur[0] = llama_token_data{ backend_id, 0.0f, 1.0f };
+            cur_p = { gsmpl->cur.data(), 1, 0, true };
+            return backend_id;
+        }
         const float * logits = llama_get_logits_ith(ctx, idx);
         GGML_ASSERT(logits != nullptr);
         const llama_model * model = llama_get_model(ctx);

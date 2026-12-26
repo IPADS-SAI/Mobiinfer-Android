@@ -74,9 +74,11 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y ccache ninja-build python3-numpy python3-yaml
           echo "/usr/bin" >> "$GITHUB_PATH"
+      # Each ccache save writes another large archive. PRs can read the base branch cache.
       - name: Configure ccache
         uses: hendrikmuhs/ccache-action@v1.2
         with:
+          save: ${{ github.event_name != 'pull_request' }}
           key: host-release
           max-size: 2G
       - name: Build and run the offline CTest suite
@@ -108,6 +110,7 @@ jobs:
       - name: Configure ccache
         uses: hendrikmuhs/ccache-action@v1.2
         with:
+          save: ${{ github.event_name != 'pull_request' }}
           key: host-asan-ubsan
           max-size: 2G
       - name: Build and run L0 host CTests under ASAN + UBSAN
@@ -182,27 +185,56 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
-          cache: 'gradle'
-          cache-dependency-path: |
-            Android-App/MobiInfer-Android/**/*.gradle*
-            Android-App/MobiInfer-Android/gradle/wrapper/gradle-wrapper.properties
-      - name: Resolve Android SDK path
-        run: echo "ANDROID_SDK_DIR=${ANDROID_HOME}" >> "$GITHUB_ENV"
-      - name: Cache Android toolchain (SDK, NDK 27, CMake 4.1.2)
-        id: android-toolchain-cache
-        uses: actions/cache@v4
+      # A build-script edit should still reuse unchanged plugins and dependencies.
+      # Gradle resolves new coordinates online and checks its own task cache keys.
+      - name: Cache Gradle wrapper, plugins and dependencies
+        uses: actions/cache@v5
         with:
           path: |
-            ${{ env.ANDROID_SDK_DIR }}/platforms/android-36.1
-            ${{ env.ANDROID_SDK_DIR }}/build-tools/36.0.0
-            ${{ env.ANDROID_SDK_DIR }}/ndk/27.0.12077973
-            ${{ env.ANDROID_SDK_DIR }}/cmake/4.1.2
-          key: android-toolchain-${{ runner.os }}-api36.1-bt36.0.0-ndk27.0.12077973-cmake4.1.2
-      - name: Install the Android toolchain
-        if: steps.android-toolchain-cache.outputs.cache-hit != 'true'
+            ~/.gradle/wrapper/dists
+            ~/.gradle/caches
+          key: gradle-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Android-App/MobiInfer-Android/gradle/wrapper/gradle-wrapper.properties') }}-${{ hashFiles('Android-App/MobiInfer-Android/**/*.gradle*', 'Android-App/MobiInfer-Android/gradle/*.toml', 'Android-App/MobiInfer-Android/gradle.properties', 'Android-App/MobiInfer-Android/gradle/*.properties') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Android-App/MobiInfer-Android/gradle/wrapper/gradle-wrapper.properties') }}-
+      # Runner-owned SDK directories cannot be safely overwritten by cache extraction.
+      - name: Identify missing Android packages
+        id: sdk
         run: |
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
-            "platforms;android-36.1" "build-tools;36.0.0" "ndk;27.0.12077973" "cmake;4.1.2"
+          packages=()
+          paths=()
+          can_cache=true
+          for package in 'platforms;android-36.1' 'build-tools;36.0.0' 'ndk;27.0.12077973' 'cmake;4.1.2'; do
+            dir="$ANDROID_HOME/${package%;*}/${package#*;}"
+            if [[ ! -e "$dir/package.xml" ]]; then
+              packages+=("$package")
+              paths+=("$dir")
+              if [[ -e "$dir" ]]; then can_cache=false; fi
+            fi
+          done
+          if (( ${#packages[@]} )); then
+            {
+              echo "packages=${packages[*]}"
+              if [[ "$can_cache" == true ]]; then
+                echo 'paths<<END'
+                printf '%s\n' "${paths[@]}"
+                echo END
+              fi
+            } >> "$GITHUB_OUTPUT"
+          fi
+      - name: Cache missing Android packages
+        if: steps.sdk.outputs.paths != ''
+        id: android-toolchain-cache
+        uses: actions/cache@v5
+        with:
+          path: ${{ steps.sdk.outputs.paths }}
+          key: android-sdk-${{ runner.os }}-${{ runner.arch }}-${{ steps.sdk.outputs.packages }}
+      - name: Install missing Android packages
+        if: steps.sdk.outputs.packages != '' && steps.android-toolchain-cache.outputs.cache-hit != 'true'
+        env:
+          PACKAGES: ${{ steps.sdk.outputs.packages }}
+        run: |
+          read -r -a packages <<< "$PACKAGES"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "${packages[@]}"
       - name: Install ccache for Android NDK builds
         run: |
           sudo apt-get update
@@ -210,6 +242,7 @@ jobs:
       - name: Configure ccache (Android NDK)
         uses: hendrikmuhs/ccache-action@v1.2
         with:
+          save: ${{ github.event_name != 'pull_request' }}
           key: android-ndk-arm64
           max-size: 2G
       - name: Run Android JVM tests

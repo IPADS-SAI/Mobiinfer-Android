@@ -48,7 +48,7 @@ internal class AgentToolsSettingsController(
     private val engine: LlamaEngine,
 ) {
     private var currentConfig: AgentToolsConfig = AgentToolsConfig()
-    private var selectedSearchProvider: WebSearchProviderType = WebSearchProviderType.BRAVE
+    private var selectedSearchProvider: WebSearchProviderType = WebSearchProviderType.EXA
     private var selectedCustomMethod: CustomJsonHttpMethod = CustomJsonHttpMethod.GET
     private var updatingSwitches: Boolean = false
 
@@ -184,9 +184,15 @@ internal class AgentToolsSettingsController(
         activity.findViewById<View>(R.id.row_agent_search_custom_method).isVisible = isCustom
         activity.findViewById<MaterialButton>(R.id.btn_agent_search_custom_method).text =
             selectedCustomMethod.wireMethod
+        activity.findViewById<View>(R.id.layout_agent_search_api_key).isVisible =
+            selectedSearchProvider.supportsApiKey
     }
 
     private fun providerLabel(type: WebSearchProviderType): String = when (type) {
+        WebSearchProviderType.EXA -> activity.getString(R.string.agent_tools_search_provider_exa)
+        WebSearchProviderType.PARALLEL -> activity.getString(R.string.agent_tools_search_provider_parallel)
+        WebSearchProviderType.TINYFISH -> activity.getString(R.string.agent_tools_search_provider_tinyfish)
+        WebSearchProviderType.DEEPSEEK -> activity.getString(R.string.agent_tools_search_provider_deepseek)
         WebSearchProviderType.BRAVE -> activity.getString(R.string.agent_tools_search_provider_brave)
         WebSearchProviderType.TAVILY -> activity.getString(R.string.agent_tools_search_provider_tavily)
         WebSearchProviderType.SEARXNG -> activity.getString(R.string.agent_tools_search_provider_searxng)
@@ -237,9 +243,7 @@ internal class AgentToolsSettingsController(
             is AgentToolsPrefsStore.UrlValidationResult.Valid -> Unit
         }
 
-        val requiresKey = selectedSearchProvider == WebSearchProviderType.BRAVE ||
-            selectedSearchProvider == WebSearchProviderType.TAVILY
-        if (requiresKey && apiKey.isEmpty()) {
+        if (selectedSearchProvider.requiresApiKey && apiKey.isEmpty()) {
             errorView.setText(R.string.agent_tools_search_key_required)
             errorView.isVisible = true
             return

@@ -1,5 +1,6 @@
 
 #include "server-context.h"
+#include "server-greedy-argmax.h"
 #include "server-chat.h"
 #include "server-common.h"
 #include "server-prompt-progress.h"
@@ -5283,31 +5284,31 @@ private:
                                         }
                                     );
 
-                                    bool do_reset = it == slot.prompt.checkpoints.rend();
-
-                                    if (!do_reset) {
-                                        // restore the context checkpoint
-                                        it->load_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-                                        if (ctx_dft) {
-                                            if (it->has_dft) {
-                                                it->load_dft(ctx_dft.get(), slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-                                            } else {
-                                                common_context_seq_rm(ctx_dft.get(), slot.id, -1, -1);
-                                            }
+                                    const bool found = it != slot.prompt.checkpoints.rend();
+                                    if (found && it->try_load_prompt(ctx_tgt, ctx_dft.get(), slot.id)) {
+                                        if (ctx_dft && !it->has_dft) {
+                                            common_context_seq_rm(ctx_dft.get(), slot.id, -1, -1);
                                         }
 
                                         pos_next = std::min(pos_next, std::max(it->pos_min + 1, it->pos_max));
                                         n_past   = std::min(slot.prompt.tokens.size_up_to_pos(pos_next), (size_t) it->n_tokens);
                                         SLT_WRN(slot, "restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB)\n", it->pos_min, it->pos_max, it->n_tokens, n_past, (float) it->size() / 1024 / 1024);
-                                    }
-
-                                    if (do_reset) {
-                                        SLT_WRN(slot, "forcing full prompt re-processing due to lack of cache data (likely due to SWA or hybrid/recurrent memory, see %s)\n",
-                                                "https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055");
+                                    } else {
+                                        if (found) {
+                                            // Even a failed load may have changed target or draft state.
+                                            // Discard this slot's history but allow new checkpoints on replay.
+                                            const bool cacheable = slot.prompt_cacheable;
+                                            slot.prompt_clear(/*allow_processing=*/ true);
+                                            slot.prompt_cacheable = cacheable;
+                                            SLT_WRN(slot, "%s", "failed to restore RAM checkpoint, replaying full prompt\n");
+                                        } else {
+                                            SLT_WRN(slot, "forcing full prompt re-processing due to lack of cache data (likely due to SWA or hybrid/recurrent memory, see %s)\n",
+                                                    "https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055");
+                                        }
                                         pos_next = 0;
                                         n_past = 0;
                                         slot.diag_slot_reset_forced = true;
-                                        slot.diag_slot_reset_reason = "no_usable_checkpoint";
+                                        slot.diag_slot_reset_reason = found ? "ram_ckpt_failed" : "no_usable_checkpoint";
                                     }
                                 }
                             }
@@ -5929,6 +5930,35 @@ private:
             } layer_inp_guard{ ctx_tgt, spec_prefill_skip_full };
             if (spec_prefill_skip_full) {
                 llama_set_embeddings_layer_inp_skip(ctx_tgt, true);
+            }
+            const bool greedy_argmax_batch_ok = server_batch_greedy_argmax_eligible(
+                runtime_cfg.q4_greedy_argmax && !runtime_cfg.q4_rs_rows_probe &&
+                    !common_speculative_need_target_logits(spec.get()),
+                batch_is_embd,
+                batch_view,
+                [&](llama_seq_id seq_id) -> bool {
+                    for (const auto & slot : slots) {
+                        if (slot.id == seq_id) {
+                            return slot.state != SLOT_STATE_IDLE &&
+                                   slot.task != nullptr &&
+                                   slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
+                                   slot.task->params.sampling.n_probs == 0 &&
+                                   common_sampler_is_greedy_argmax_eligible(slot.smpl.get());
+                        }
+                    }
+                    return false;
+                });
+            struct greedy_argmax_guard {
+                llama_context * ctx;
+                bool active;
+                ~greedy_argmax_guard() {
+                    if (active) {
+                        llama_set_greedy_argmax(ctx, false);
+                    }
+                }
+            } greedy_guard{ ctx_tgt, greedy_argmax_batch_ok };
+            if (greedy_argmax_batch_ok) {
+                llama_set_greedy_argmax(ctx_tgt, true);
             }
             const bool profile_target = runtime_cfg.profile_target;
             const bool q4_trace = q4trace::enabled();

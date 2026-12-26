@@ -89,6 +89,14 @@ struct MoeMemoryProbe {
     }
 };
 
+// Keep initial planning and deferred vision replanning on the geometry
+// that the runtime will actually submit. A manual cache size stays explicit.
+inline void moe_apply_qwen4_v75_layout(MoeMemoryProbe & probe, int bank, int ubatch, bool automatic_cache) {
+    probe.requested_bank = bank;
+    probe.requested_ubatch = ubatch;
+    probe.fixed_cache_cap = automatic_cache ? 96 : 0;
+}
+
 // Auto-enable native Hexagon Q8_0 target KV quantization at >= 8K context (8K-1M),
 // and at >= 4K for MiniCPM5 (28 full-attention layers with no GDN, where 4K-8K F16 KV
 // is 112-224 MiB vs 59.5-119 MiB Q8_0).
@@ -277,7 +285,10 @@ inline KvPagedPolicy moe_resolve_kv_paged_policy(
                    std::strcmp(env_kv_paged, "yes") == 0  || std::strcmp(env_kv_paged, "YES") == 0) {
             enabled = true;
         } else {
-            enabled = std::atoi(env_kv_paged) != 0;
+            errno = 0;
+            char * end = nullptr;
+            const long v = std::strtol(env_kv_paged, &end, 10);
+            enabled = (errno == 0 && end != env_kv_paged && v != 0);
         }
     }
 

@@ -130,12 +130,13 @@ static void test_16g_verified_profiles() {
     {
         auto probe = make_qwen4_q2k(12000, 16, /*elastic=*/false);
         probe.context_size = 8192;
-        probe.requested_ubatch = 4;
-        probe.requested_bank = 32;
         probe.draft_n_max = 3;
+        moe_apply_qwen4_v75_layout(probe, 32, 4, /*automatic_cache=*/false);
         const auto uncapped = moe_plan_memory(probe);
-        probe.fixed_cache_cap = 96;
+        moe_apply_qwen4_v75_layout(probe, 32, 4, /*automatic_cache=*/true);
         const auto initial = moe_plan_memory(probe);
+        CHECK(initial.bank == 32 && initial.ubatch == 4 && uncapped.bank == 32 && uncapped.ubatch == 4,
+              "v75 memory planning uses the submitted bank and ubatch geometry");
         CHECK(uncapped.cache_slots > 96 && initial.cache_slots == 96,
               "v75 automatic cap initial=%d uncapped=%d", initial.cache_slots, uncapped.cache_slots);
         CHECK(initial.total_slots == initial.cache_slots + initial.prefetch,
@@ -150,6 +151,17 @@ static void test_16g_verified_profiles() {
               baseline.cache_slots, vision.cache_slots);
         CHECK(vision.estimated_bytes <= 12000LL * kDecMB,
               "v75 vision plan must fit its budget");
+    }
+
+    {
+        auto probe = make_qwen4_q2k(12000, 16, /*elastic=*/true);
+        const auto baseline = moe_plan_memory(probe);
+        probe.fixed_cache_cap = 96;
+        const auto paged = moe_plan_memory(probe);
+        CHECK(probe.chunk_paging && baseline.cache_slots > 96 &&
+              paged.cache_slots == baseline.cache_slots && paged.prefetch == baseline.prefetch &&
+              paged.total_slots == baseline.total_slots && paged.estimated_bytes == baseline.estimated_bytes,
+              "a non-paged cache cap must not alter paged window geometry");
     }
 
     // Qwen4 Q2_K elastic: unlocks u1024/b1024/pb2 with elastic compute buffer (256-tok
