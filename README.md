@@ -57,7 +57,9 @@ MobiInfer-Android 引入完整的 **Qualcomm Hexagon NPU 后端**，在骁龙手
 仓库提供[Android 应用安装包](https://github.com/IPADS-SAI/Mobiinfer-Android/releases)和源码（`Android-App/`），安装后即可在手机上直接使用。
 
 **支持的设备**
-目前支持搭载 骁龙8 Elite、骁龙8 Elite Gen5 和 骁龙8 Elite Gen 6 （第四代至第六代骁龙芯片）的安卓手机
+
+- **骁龙 Hexagon NPU** 支持骁龙 8 Elite、8 Elite Gen 5 和 8 Elite Gen 6。下方的 NPU 跑分仅适用于相应设备。
+- **联发科天玑（实验性）** 使用标准 GGUF。应用识别到联发科设备后会跳过 Hexagon 探测，根据设备和模型选择 Vulkan GPU 或 CPU。目前未接入 NeuroPilot，尚无 MT6991 的性能和稳定性保证。
 
 <table align="center">
   <tr>
@@ -184,14 +186,16 @@ MobiInfer-Android 引入完整的 **Qualcomm Hexagon NPU 后端**，在骁龙手
 adb install -r MobiInfer-Android-<version>.apk
 ```
 
-### 2. 下载模型权重 (~24.8 GB)
+### 2. 下载模型权重
 
-打开 App → **模型管理 / Model Manager** → 默认推荐选择 **Qwen4-35B-A3B (Q2_K, NPU)** → **下载 / Download**。App 会从 ModelScope 拉取整包（主模型 + DFlash2 Q4_0 草稿 + 40 层 tiled 专家，约 **24.8 GB**），并按 `SHA256SUMS` 逐一校验。建议 Wi‑Fi，预留约 25 GB 可用空间（如需视觉多模态或更小体积，也可选 **Qwen3.5-35B-A3B** 或 **MiniCPM-V 4.7**）。
+打开 **模型管理**，选择与设备匹配的模型并点击 **下载**。建议使用 Wi-Fi，并按页面显示的下载大小预留额外空间。
 
+- **骁龙 Hexagon** 可选择 Qwen4-35B-A3B 的 NPU 整包。应用从 ModelScope 下载主模型、草稿模型和分层专家权重，并按 `SHA256SUMS` 校验。不同版本提供的量化档位可能不同。
+- **天玑** 建议先用默认的 **Qwen3-VL-4B (Q4_K_M)** 测试短对话。选择 Qwen4-35B-A3B 时，应用会下载 [Q2_K 标准单文件](https://modelscope.cn/models/fengerhu1/Qwen4-35B-A3B-gguf-q2k/files)（约 23.8 GB，仅文本）。在 16 GB 手机上，该文件超过 Vulkan 的内存预算，通常由 CPU 通过文件映射（`mmap`）读取，推理可能很慢。
 
 ### 3. 开跑
 
-下载完成后，在 **模型管理** 中选中该模型进入对话，直接输入文字，或附图提问。
+下载完成后，选中模型并开始对话。支持视觉输入的模型还可以附图提问。要确认实际使用的后端，请在模型加载完成后查看诊断日志中的 `Ready: … on CPU` 或 `Ready: … on GPU_VULKAN` 等记录。反馈兼容性问题时，请附上机型、应用版本、模型、实际后端、上下文长度和性能自测结果，隐去私人内容。
 
 ---
 
