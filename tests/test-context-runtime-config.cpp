@@ -375,6 +375,25 @@ int main() {
         // A 40-layer Qwen4 run can start with 8 chunks per bank, then
         // require 9 after reclaiming Decode chunks. Count late allocations.
         constexpr size_t unit = 40697856;
+        using llama_unified::pager_shortfall;
+        // At the 120-chunk floor the primary grows from 8 to 9 chunks.
+        // Subtract the common cap from both sides to fit 32-bit size_t.
+        const size_t debt = 2419986432u;
+        const size_t freed = (160 - 120) * unit;
+        const size_t over = debt - freed - 8 * unit;
+        CHECK(pager_shortfall(over, 0, 9, unit, 0, freed) == 832770048u,
+              "partial release must report the ninth primary chunk on the first denial");
+        CHECK(pager_shortfall(over, 0, 8, unit, 0, freed) == debt - freed,
+              "unchanged primary keeps the original logical remainder");
+        CHECK(pager_shortfall(100, 130, 9, 5, 80, 20) == 60,
+              "physical debt dominates without charging for logical bank growth");
+        CHECK(pager_shortfall(100, 130, 9, 5, 30, 20) == 15,
+              "repriced logical debt dominates the remaining physical debt");
+        CHECK(pager_shortfall(100, 130, 9, 5, 30, 0) == 30, "zero release preserves physical debt");
+        CHECK(!pager_shortfall(100, 145, 9, 5, 10, 20), "covered debts do not underflow");
+        CHECK(pager_shortfall(SIZE_MAX, 0, 1, 1, 0, 1) == SIZE_MAX, "committed sum cannot wrap");
+        CHECK(pager_shortfall(0, 0, 2, SIZE_MAX, 0, 1) == SIZE_MAX, "bank size cannot wrap");
+
         const size_t other = 137 * unit + 40108032 + 3538944;
         const auto tight = llama_unified::plan_banks(size_t(6000) << 20, other, 9 * unit);
         CHECK(tight.allows(8 * unit, unit, false), "ninth primary chunk fits after shrink");

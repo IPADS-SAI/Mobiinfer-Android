@@ -21,6 +21,16 @@ inline size_t pager_deficit(size_t used, size_t cap, size_t available, size_t fl
     return logical > physical ? logical : physical;
 }
 
+// Reprice only the required primary bank against the post-reclaim mappings.
+// The physical debt comes from the original watermark sample. Credit the
+// release once and never charge it for the increase in logical workspace.
+inline size_t pager_shortfall(size_t committed, size_t cap, size_t chunks, size_t unit,
+                              size_t physical_debt, size_t freed) {
+    if (chunks && unit > (SIZE_MAX - committed) / chunks) return SIZE_MAX;
+    const size_t used = committed + chunks * unit;
+    return std::max(used - std::min(used, cap), physical_debt - std::min(physical_debt, freed));
+}
+
 inline bool pager_repay(size_t used, size_t cap, size_t available, size_t floor, size_t unit) {
     return unit && used <= cap && available >= floor &&
            (cap-used)/unit >= 2 && (available-floor)/unit >= 2;

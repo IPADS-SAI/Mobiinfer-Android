@@ -3059,8 +3059,17 @@ bool llama_moe_slot_runtime::unified_window_step(size_t headroom, const llama_ub
             s.clamp_pager_budget();
             if (s.paging_quarantined_bytes) return false;
             if (freed < debt) {
-                moe_log("unified-pager denied debt=%zu freed=%zu", debt, freed);
-                return deny(debt - freed);
+                size_t remaining = debt - freed;
+                if (pf && freed) {
+                    // Even a partial release drained the ledgers and may have
+                    // increased the least-backed layer's primary bank target.
+                    const size_t chunks = std::max(1, s.compute_pf_delta_target_chunks().front());
+                    const size_t physical = floor - std::min(floor, available);
+                    remaining = llama_unified::pager_shortfall(non_bank + s.chunk_paging_mapped_bytes,
+                            s.window_budget, chunks, unit, physical, freed);
+                }
+                moe_log("unified-pager denied debt=%zu freed=%zu shortfall=%zu", debt, freed, remaining);
+                return deny(remaining);
             }
             if (pf && freed) {
                 // release_window_slabs drained the old ledgers. Losing a
