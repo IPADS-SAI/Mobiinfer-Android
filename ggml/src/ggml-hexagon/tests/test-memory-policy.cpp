@@ -4,13 +4,18 @@
 // fallback without requiring a Hexagon SDK or Android device.
 
 #include "ggml-hexagon-mem-policy.h"
+#include "ggml-hexagon-mmap-ledger.h"
 #include "ggml-hexagon-sd-config.h"
+#include "htp/htp-opbuf-mask.h"
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 namespace {
 
@@ -426,6 +431,222 @@ void test_moss_fusion_arch_gate() {
     }
 }
 
+void check_eq_int(const char * label, int actual, int expected) {
+    if (actual != expected) {
+        std::fprintf(stderr, "FAIL [%s]: actual=%d expected=%d\n", label, actual, expected);
+        ++g_failures;
+    }
+}
+
+void check_eq_u64(const char * label, uint64_t actual, uint64_t expected) {
+    if (actual != expected) {
+        std::fprintf(stderr, "FAIL [%s]: actual=%llu expected=%llu\n",
+                     label, (unsigned long long) actual, (unsigned long long) expected);
+        ++g_failures;
+    }
+}
+
+void test_te_cut_stride_clamping() {
+    // Tight 32-bit windows (v73=2304M, v75=2560M, boundary=2688M) -> cap at 8
+    check_eq_int("clamp.v73.24", ggml_hexagon_clamp_te_cut_stride(24, mib(2304)), 8);
+    check_eq_int("clamp.v75.24", ggml_hexagon_clamp_te_cut_stride(24, mib(2560)), 8);
+    check_eq_int("clamp.v75.12", ggml_hexagon_clamp_te_cut_stride(12, mib(2560)), 8);
+    check_eq_int("clamp.2688.24", ggml_hexagon_clamp_te_cut_stride(24, mib(2688)), 8);
+    // Respect smaller explicit stride
+    check_eq_int("clamp.v75.6", ggml_hexagon_clamp_te_cut_stride(6, mib(2560)), 6);
+    check_eq_int("clamp.v73.4", ggml_hexagon_clamp_te_cut_stride(4, mib(2304)), 4);
+
+    // Constrained mid budget (2689M..3583M) -> cap at 12
+    check_eq_int("clamp.2689.24", ggml_hexagon_clamp_te_cut_stride(24, mib(2689)), 12);
+    check_eq_int("clamp.3072.24", ggml_hexagon_clamp_te_cut_stride(24, mib(3072)), 12);
+    check_eq_int("clamp.3583.24", ggml_hexagon_clamp_te_cut_stride(24, mib(3583)), 12);
+    check_eq_int("clamp.3072.10", ggml_hexagon_clamp_te_cut_stride(10, mib(3072)), 10);
+
+    // High-tier budgets (>= 3584M: v79=4096M, v81+=4608M) -> unchanged
+    check_eq_int("clamp.3584.24", ggml_hexagon_clamp_te_cut_stride(24, mib(3584)), 24);
+    check_eq_int("clamp.v79.24", ggml_hexagon_clamp_te_cut_stride(24, mib(4096)), 24);
+    check_eq_int("clamp.v81.24", ggml_hexagon_clamp_te_cut_stride(24, mib(4608)), 24);
+
+    // Edge cases: unknown budget (0) or non-positive stride pass through safely
+    check_eq_int("clamp.zero_budget", ggml_hexagon_clamp_te_cut_stride(24, 0), 24);
+    check_eq_int("clamp.zero_stride", ggml_hexagon_clamp_te_cut_stride(0, mib(2560)), 0);
+}
+
+void test_mmap_ledger_and_unwind_fault_injection() {
+    ggml_hexagon_mmap_ledger ledger;
+    check_eq_bool("ledger.init_untainted", ledger.is_tainted(), false);
+    check_eq_size("ledger.init_bufs", ledger.current_bufs(), 0);
+    check_eq_u64("ledger.init_bytes", ledger.current_bytes(), 0);
+
+    // Track 6 mapped buffers (simulating TE segment 1 + weight blocks before failure).
+    for (int i = 0; i < 6; ++i) {
+        ledger.record_map(mib(128));
+    }
+    check_eq_size("ledger.mapped_bufs", ledger.current_bufs(), 6);
+    check_eq_u64("ledger.mapped_bytes", ledger.current_bytes(), mib(768));
+    check_eq_size("ledger.peak_bufs", ledger.max_bufs(), 6);
+    check_eq_u64("ledger.peak_bytes", ledger.max_bytes(), mib(768));
+
+    // Unmapping 2 buffers lowers active counters while preserving peaks.
+    ledger.record_unmap(mib(128));
+    ledger.record_unmap(mib(128));
+    check_eq_size("ledger.after_unmap_bufs", ledger.current_bufs(), 4);
+    check_eq_u64("ledger.after_unmap_bytes", ledger.current_bytes(), mib(512));
+    check_eq_size("ledger.peak_bufs_preserved", ledger.max_bufs(), 6);
+    check_eq_u64("ledger.peak_bytes_preserved", ledger.max_bytes(), mib(768));
+
+    // Fault-inject fastrpc_mmap failure (-EINVAL / 0x00000001) on node #3 of 6
+    // inside ggml_hexagon_run_graph_with_unwind using a fake session whose
+    // flush_sync() (which invokes flush_async()) is strictly separated from
+    // flush_pending().
+    struct FakeHexagonSession {
+        ggml_hexagon_mmap_ledger ledger;
+        int enqueued = 0;
+        int reset_calls = 0;
+        int drain_pending_calls = 0;
+        int flush_async_calls = 0;
+
+        void reset_batch() { ++reset_calls; }
+        void flush_pending_only() { ++drain_pending_calls; }
+        void flush_async() { ++flush_async_calls; }
+        void flush_sync() { flush_async(); flush_pending_only(); }
+    } fake_sess;
+    fake_sess.ledger.record_map(mib(128));
+
+    const std::vector<int> nodes = { 0, 1, 2, 3, 4, 5 };
+    const size_t kFailSize = 523550720u;  // ~499.3 MiB
+    std::string captured_err;
+
+    const bool ok = ggml_hexagon_run_graph_with_unwind(
+        nodes,
+        [&]() { return fake_sess.ledger.is_tainted(); },
+        [&](int node) {
+            if (node == 2) {
+                fake_sess.ledger.record_map_failure(kFailSize, 2 /* delayed */, 0x00000001u);
+                throw std::runtime_error("ggml-hex: fastrpc_mmap failed (injected -EINVAL)");
+            }
+            ++fake_sess.enqueued;
+        },
+        [&]() { fake_sess.reset_batch(); },
+        [&]() { fake_sess.flush_pending_only(); },
+        [&](const char * what) { captured_err = what ? what : ""; });
+
+    // Only healthy runs call flush_sync(); failed runs must never invoke flush_async().
+    if (ok) {
+        fake_sess.flush_sync();
+    }
+
+    check_eq_bool("unwind.failed_return", ok, false);
+    check_eq_bool("unwind.session_tainted", fake_sess.ledger.is_tainted(), true);
+    check_eq_int("unwind.enqueued_before_fault", fake_sess.enqueued, 2);
+    check_eq_int("unwind.reset_batch_called_once", fake_sess.reset_calls, 1);
+    check_eq_int("unwind.drain_pending_called_once", fake_sess.drain_pending_calls, 1);
+    check_eq_int("unwind.flush_async_never_called", fake_sess.flush_async_calls, 0);
+    check_eq_size("unwind.failed_count", fake_sess.ledger.failed_count.load(), 1);
+    check_eq_size("unwind.last_err", fake_sess.ledger.last_failed_err.load(), 0x00000001u);
+    check_eq_u64("unwind.last_bytes", fake_sess.ledger.last_failed_bytes.load(), kFailSize);
+    check_eq_bool("unwind.captured_msg", captured_err.find("fastrpc_mmap") != std::string::npos, true);
+
+    // Subsequent graph compute on tainted session must fail fast with zero enqueues.
+    int second_enqueued = 0;
+    const bool ok2 = ggml_hexagon_run_graph_with_unwind(
+        nodes,
+        [&]() { return fake_sess.ledger.is_tainted(); },
+        [&](int) { ++second_enqueued; },
+        [&]() { fake_sess.reset_batch(); },
+        [&]() { fake_sess.flush_pending_only(); },
+        [&](const char *) {});
+    check_eq_bool("unwind.fast_fail_when_tainted", ok2, false);
+    check_eq_int("unwind.fast_fail_zero_enqueues", second_enqueued, 0);
+    check_eq_int("unwind.fast_fail_no_extra_reset", fake_sess.reset_calls, 1);
+    check_eq_int("unwind.fast_fail_no_extra_drain", fake_sess.drain_pending_calls, 1);
+
+    // Healthy unwind path completes all nodes and calls flush_sync() -> flush_async().
+    FakeHexagonSession healthy_sess;
+    const bool ok_healthy = ggml_hexagon_run_graph_with_unwind(
+        nodes,
+        [&]() { return healthy_sess.ledger.is_tainted(); },
+        [&](int) { ++healthy_sess.enqueued; },
+        [&]() { healthy_sess.reset_batch(); },
+        [&]() { healthy_sess.flush_pending_only(); },
+        [&](const char *) {});
+    if (ok_healthy) {
+        healthy_sess.flush_sync();
+    }
+    check_eq_bool("unwind.healthy_return", ok_healthy, true);
+    check_eq_int("unwind.healthy_all_enqueued", healthy_sess.enqueued, 6);
+    check_eq_int("unwind.healthy_flush_async_called", healthy_sess.flush_async_calls, 1);
+    check_eq_int("unwind.healthy_zero_resets", healthy_sess.reset_calls, 0);
+
+    // Tainted-session reset gate: only safe when all backends, buffers, and events are 0.
+    check_eq_bool("reset.untainted_never_resets",
+                  ggml_hexagon_should_reset_tainted_session(false, 0, 0, 0), false);
+    check_eq_bool("reset.blocked_by_backend",
+                  ggml_hexagon_should_reset_tainted_session(true, 1, 0, 0), false);
+    check_eq_bool("reset.blocked_by_buffer",
+                  ggml_hexagon_should_reset_tainted_session(true, 0, 1, 0), false);
+    check_eq_bool("reset.blocked_by_event",
+                  ggml_hexagon_should_reset_tainted_session(true, 0, 0, 1), false);
+    check_eq_bool("reset.allowed_when_all_zero",
+                  ggml_hexagon_should_reset_tainted_session(true, 0, 0, 0), true);
+
+    // Saturating atomic decrement never underflows.
+    std::atomic<uint32_t> cnt{1};
+    check_eq_size("dec_sat.1_to_0", ggml_hexagon_atomic_dec_sat(cnt), 0);
+    check_eq_size("dec_sat.0_stays_0", ggml_hexagon_atomic_dec_sat(cnt), 0);
+    check_eq_size("dec_sat.final_0", cnt.load(), 0);
+
+    // Extra unmaps saturate safely at 0.
+    for (int i = 0; i < 10; ++i) {
+        ledger.record_unmap(mib(256));
+    }
+    check_eq_size("ledger.unmap_sat_bufs", ledger.current_bufs(), 0);
+    check_eq_u64("ledger.unmap_sat_bytes", ledger.current_bytes(), 0);
+
+    ledger.reset();
+    check_eq_bool("ledger.reset_untainted", ledger.is_tainted(), false);
+    check_eq_size("ledger.reset_peak_bufs", ledger.max_bufs(), 0);
+    check_eq_u64("ledger.reset_peak_bytes", ledger.max_bytes(), 0);
+}
+
+void test_vendored_htp_opbuf_mask_64bit() {
+    check_eq_size("mask.max_mmaps", HTP_MAX_MMAPS, 64);
+    check_eq_size("mask.bits", HTP_OPBUF_MASK_BITS, 64);
+
+    // Regression for 32-bit `1 << 32` UB aliasing slot 0 on x86 / dropping live
+    // slots 32..63 on Hexagon DSP.
+    uint64_t mask = 0;
+    htp_opbuf_mask_set(&mask, 32u);
+    check_eq_bool("mask.slot32_set", htp_opbuf_mask_test(mask, 32u), true);
+    check_eq_bool("mask.slot0_not_aliased", htp_opbuf_mask_test(mask, 0u), false);
+
+    // Test every slot 0..63 independently (including 31 and 63 MSB).
+    for (uint32_t i = 0; i < 64u; ++i) {
+        uint64_t single = 0;
+        htp_opbuf_mask_set(&single, i);
+        check_eq_bool("mask.single_self", htp_opbuf_mask_test(single, i), true);
+        if (i != 0u) {
+            check_eq_bool("mask.single_no_slot0", htp_opbuf_mask_test(single, 0u), false);
+        }
+        if (i != 63u) {
+            check_eq_bool("mask.single_no_slot63", htp_opbuf_mask_test(single, 63u), false);
+        }
+        htp_opbuf_mask_clear(&single, i);
+        check_eq_u64("mask.single_cleared", single, 0ull);
+    }
+
+    // Out-of-range and NULL inputs are safely ignored without UB.
+    mask = 0;
+    htp_opbuf_mask_set(nullptr, 0u);
+    htp_opbuf_mask_clear(nullptr, 0u);
+    htp_opbuf_mask_set(&mask, 64u);
+    htp_opbuf_mask_set(&mask, 100u);
+    htp_opbuf_mask_set(&mask, 0xffffffffu);
+    check_eq_u64("mask.oor_ignored", mask, 0ull);
+    check_eq_bool("mask.oor_test_64", htp_opbuf_mask_test(~0ull, 64u), false);
+    check_eq_bool("mask.oor_test_max", htp_opbuf_mask_test(~0ull, 0xffffffffu), false);
+}
+
 }  // namespace
 
 int main() {
@@ -435,6 +656,9 @@ int main() {
     test_malformed_inputs_fallback();
     test_sd_config_full_isolation_and_validation();
     test_moss_fusion_arch_gate();
+    test_te_cut_stride_clamping();
+    test_mmap_ledger_and_unwind_fault_injection();
+    test_vendored_htp_opbuf_mask_64bit();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "test-memory-policy: %d failure(s)\n", g_failures);

@@ -440,14 +440,11 @@ static imagegen_runtime_config_v1 build_android_runtime_config(
     cfg.hexagon_hostbuf       = 1;
     cfg.hexagon_conv2d        = 1;
     cfg.hexagon_parallel_load = 1;
-    // Headroom on the device budget: sdcpp's generic default is 512 MB, which
-    // on a 4 GiB DSP is larger than a whole DiT segment and causes per-step
-    // re-upload. 64 MB keeps all Q4 DiT segments resident while preserving
-    // scratch headroom; failed allocations still surface cleanly as errors.
-    cfg.capacity_margin_mb    = 64;
-    // Preferred TE cut stride (automatically clamped to 12 on < 3584 MiB
-    // Hexagon budgets inside sdcpp's LLM text encoder).
-    cfg.te_cut_stride         = 24;
+    // Headroom on the device budget and TE cut stride resolved by arch tier in
+    // image_policy.h: tight 32-bit windows (v73/v75) use 192 MiB margin and
+    // 8-layer TE segmentation; v79/v81+ keep 64 MiB margin and 24-layer stride.
+    cfg.capacity_margin_mb    = sel.policy.capacity_margin_mb;
+    cfg.te_cut_stride         = sel.policy.te_cut_stride;
     // Enables [seg] wstart/sched diagnostics without mutating process env.
     cfg.profile_segments      = 1;
     cfg.hexagon_oppoll        = sel.oppoll;
@@ -565,11 +562,12 @@ static jboolean init_imagegen_locked(
 
     const bool first_backend_init = !g_backend_env_latched.load(std::memory_order_acquire);
     if (first_backend_init) {
-        crit("imagegen runtime config: arch=%s ram=%lldMB MBUF=%s(%s) oppoll=%d(%s) profile=%d batch_stats=%d",
+        crit("imagegen runtime config: arch=%s ram=%lldMB MBUF=%s(%s) margin=%dMB te_stride=%d oppoll=%d(%s) profile=%d batch_stats=%d",
              arch.empty() ? "auto" : arch.c_str(),
              static_cast<long long>(totalPhysicalRamBytes() / imagegen_policy::kMiB),
              effective_mbuf.empty() ? "arch-default" : effective_mbuf.c_str(),
              rt_sel.policy.mbuf_overridden ? "override" : "auto",
+             rt_sel.policy.capacity_margin_mb, rt_sel.policy.te_cut_stride,
              rt_sel.oppoll, rt_sel.policy.oppoll_overridden ? "override" : "auto",
              rt_sel.profile, rt_sel.batch_stats);
     }

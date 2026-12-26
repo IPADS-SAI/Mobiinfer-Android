@@ -18,8 +18,10 @@ if [[ -z "${SDCPP_SOURCE_DIR:-}" ]]; then
 fi
 
 if [[ ! -f "$SDCPP_SOURCE_DIR/ggml/src/ggml-hexagon/ggml-hexagon-mem-policy.h" || \
-      ! -f "$SDCPP_SOURCE_DIR/ggml/src/ggml-hexagon/ggml-hexagon-sd-config.h" ]]; then
-    echo "run-memory-policy-test: missing policy/config headers under SDCPP_SOURCE_DIR=$SDCPP_SOURCE_DIR" >&2
+      ! -f "$SDCPP_SOURCE_DIR/ggml/src/ggml-hexagon/ggml-hexagon-mmap-ledger.h" || \
+      ! -f "$SDCPP_SOURCE_DIR/ggml/src/ggml-hexagon/ggml-hexagon-sd-config.h" || \
+      ! -f "$SDCPP_SOURCE_DIR/ggml/src/ggml-hexagon/htp/htp-opbuf-mask.h" ]]; then
+    echo "run-memory-policy-test: missing policy/ledger/config/mask headers under SDCPP_SOURCE_DIR=$SDCPP_SOURCE_DIR" >&2
     exit 1
 fi
 

@@ -110,8 +110,12 @@ class ImageEngine private constructor(
     private val context: Context?,
     private val autoInit: Boolean = true,
     private val onNativeFree: (() -> Unit)? = null,
+    private val onNativeInit: ((ImageModelSession, String) -> Boolean)? = null,
+    private val onNativeGenerate: ((String, String, Int, Int, Int, Float, Long, String) -> Long)? = null,
+    private val onNativeLastError: (() -> String)? = null,
+    private val onNativeModelVersion: (() -> String)? = null,
 ) {
-    private constructor(context: Context) : this(context, autoInit = true, onNativeFree = null)
+    private constructor(context: Context) : this(context, autoInit = true)
     companion object {
         private val TAG = ImageEngine::class.java.simpleName
 
@@ -198,18 +202,78 @@ class ImageEngine private constructor(
                     ?: factory().also { instance = it }
             }
 
+        internal fun rewriteBackendTeToCpu(backend: String): String? {
+            if (backend.isBlank()) return null
+            var changed = false
+            val parts = backend.split(',').map { rawPart ->
+                val part = rawPart.trim()
+                val eq = part.indexOf('=')
+                if (eq > 0) {
+                    val key = part.substring(0, eq).trim().lowercase(java.util.Locale.ROOT)
+                    val value = part.substring(eq + 1).trim()
+                    if (key == "te" && value.lowercase(java.util.Locale.ROOT).startsWith("htp")) {
+                        changed = true
+                        "te=CPU"
+                    } else {
+                        part
+                    }
+                } else {
+                    part
+                }
+            }
+            return if (changed) parts.joinToString(",") else null
+        }
+
+        internal fun isHtpTextEncodeMappingFailure(errorMsg: String?, samplingStarted: Boolean): Boolean {
+            if (samplingStarted || errorMsg.isNullOrBlank()) return false
+            val lower = errorMsg.lowercase(java.util.Locale.ROOT)
+            if (lower.contains("cancelled") || lower.contains("canceled")) return false
+            return lower.contains("fastrpc_mmap") ||
+                lower.contains("buffer mapping failed") ||
+                lower.contains("graph-compute failed") ||
+                lower.contains("ggml_status_alloc_failed") ||
+                lower.contains("session tainted") ||
+                lower.contains("mmap failed") ||
+                (lower.contains("failed to allocate") && (lower.contains("htp") || lower.contains("hexagon"))) ||
+                (lower.contains("ggml-hex") && (lower.contains("alloc") || lower.contains("map") || lower.contains("vmem")))
+        }
+
+        internal fun shouldAttemptTeCpuFallback(
+            activeBackend: String,
+            llmPath: String?,
+            samplingStarted: Boolean,
+            errorMsg: String?,
+            cancelled: Boolean,
+            alreadyTriedFallback: Boolean,
+        ): Boolean {
+            if (alreadyTriedFallback || cancelled || llmPath.isNullOrBlank() || samplingStarted) {
+                return false
+            }
+            return rewriteBackendTeToCpu(activeBackend) != null &&
+                isHtpTextEncodeMappingFailure(errorMsg, samplingStarted = false)
+        }
+
         internal fun createForTest(
             initiallyLoaded: Boolean = false,
             session: ImageModelSession? = null,
             onNativeFree: (() -> Unit)? = null,
+            onNativeInit: ((ImageModelSession, String) -> Boolean)? = null,
+            onNativeGenerate: ((String, String, Int, Int, Int, Float, Long, String) -> Long)? = null,
+            onNativeLastError: (() -> String)? = null,
+            onNativeModelVersion: (() -> String)? = null,
         ): ImageEngine = ImageEngine(
             context = null,
             autoInit = false,
             onNativeFree = onNativeFree,
+            onNativeInit = onNativeInit,
+            onNativeGenerate = onNativeGenerate,
+            onNativeLastError = onNativeLastError,
+            onNativeModelVersion = onNativeModelVersion,
         ).also { engine ->
             if (initiallyLoaded) {
                 engine.isLoaded = true
                 engine.loadedSession = session
+                engine.activeBackend = session?.backend
                 engine._state.value = ImageState.Ready
             }
         }
@@ -277,6 +341,25 @@ class ImageEngine private constructor(
     internal var loadedSession: ImageModelSession? = null
         private set
 
+    // Effective backend currently loaded in native g_ctx. Equals loadedSession.backend
+    // initially, or the rewritten te=CPU backend after a single-shot fallback.
+    @Volatile
+    internal var activeBackend: String? = null
+        private set
+
+    // True once the current loaded context has already fallen back to te=CPU.
+    // Prevents retry loops while allowing canReuse() to keep reusing the healthy
+    // session for subsequent prompts.
+    @Volatile
+    internal var teCpuFallbackActive: Boolean = false
+        private set
+
+    @Volatile
+    private var samplingSeenInCurrentRun: Boolean = false
+
+    @Volatile
+    private var cancelRequestedInCurrentRun: Boolean = false
+
     // ---- phase timings of the most recent draw -------------------------
     // Kept on the engine rather than in the UI: they describe the model and
     // the device, not one bubble. The tool flow prepares the engine minutes
@@ -309,10 +392,39 @@ class ImageEngine private constructor(
      * was then saved and made every later estimate jump straight to the end of
      * the encoding band.
      */
+    private fun safeElapsedRealtime(): Long =
+        try {
+            SystemClock.elapsedRealtime()
+        } catch (_: RuntimeException) {
+            System.nanoTime() / 1_000_000L
+        }
+
+    private fun safeLogInfo(msg: String) {
+        try {
+            Log.i(TAG, msg)
+        } catch (_: RuntimeException) {
+        }
+    }
+
+    private fun safeLogError(msg: String, tr: Throwable? = null) {
+        try {
+            if (tr != null) Log.e(TAG, msg, tr) else Log.e(TAG, msg)
+        } catch (_: RuntimeException) {
+        }
+    }
+
+    private fun safeCriticalLog(msg: String) {
+        try {
+            CriticalLog.log("imagegen", msg)
+        } catch (_: RuntimeException) {
+        }
+    }
+
     internal fun onNativeStep(stage: Int, step: Int, elapsedMs: Double) {
-        val now = SystemClock.elapsedRealtime()
+        val now = safeElapsedRealtime()
         when (stage) {
             STAGE_SAMPLING -> {
+                samplingSeenInCurrentRun = true
                 if (samplingStartedAt == 0L) samplingStartedAt = now
                 // Only a real step finishes the encode phase.
                 if (step > 0 && lastEncodeMs == 0L && encodeStartedAt > 0L) {
@@ -325,6 +437,7 @@ class ImageEngine private constructor(
                 if (elapsedMs > 0.0) lastStepMs = elapsedMs.toLong()
             }
             STAGE_DECODING -> {
+                samplingSeenInCurrentRun = true
                 if (decodeStartedAt == 0L) decodeStartedAt = now
             }
             STAGE_RELOADING -> Unit
@@ -500,7 +613,11 @@ class ImageEngine private constructor(
             // to the engine, and the listener is installed late (after a model
             // load) or removed right after a draw.
             current.onNativeStep(stage, step, elapsedMs)
-            return current.progressListener?.onStep(pass, stage, step, steps, elapsedMs) ?: true
+            val keepGoing = current.progressListener?.onStep(pass, stage, step, steps, elapsedMs) ?: true
+            if (!keepGoing) {
+                current.cancelRequestedInCurrentRun = true
+            }
+            return keepGoing
         }
 
         @Suppress("unused")  // called from native
@@ -533,13 +650,15 @@ class ImageEngine private constructor(
      * while a previous context is still alive.
      */
     suspend fun destroyIfLoaded() {
-        if (!isLoaded) return
+        // Also wait when a generation (including a te=CPU fallback teardown/re-init
+        // window where isLoaded is transiently false) is active on imageDispatcher.
+        if (!isLoaded && !isGenerating) return
         // Serialised on the native thread: if a generate is running there it
         // finishes first, because it occupies that same thread.
         withContext(imageDispatcher) { freeNative() }
     }
 
-    private fun freeNative() {
+    private fun freeNative(nextState: ImageState = ImageState.Uninitialized) {
         // A freed context has no meaningful error left; keeping it would show
         // a stale message on the next attempt.
         lastError = null
@@ -554,11 +673,10 @@ class ImageEngine private constructor(
         }
         isLoaded = false
         loadedSession = null
-        _state.value = ImageState.Uninitialized
-        try {
-            Log.i(TAG, "Image engine freed")
-        } catch (_: RuntimeException) {
-        }
+        activeBackend = null
+        teCpuFallbackActive = false
+        _state.value = nextState
+        safeLogInfo("Image engine freed")
     }
 
     private fun discoverShippedImageSkels(): Set<String> {
@@ -602,8 +720,47 @@ class ImageEngine private constructor(
 
     internal suspend fun loadModel(session: ImageModelSession): Boolean = session.loadOnImageThread()
 
+    private fun initNativeSession(session: ImageModelSession, effectiveBackend: String): Boolean {
+        onNativeInit?.let { return it(session, effectiveBackend) }
+        val normalizedMoeBackend = validateMoeConfig(session.moeMode, session.moeBackend, session.moeManifestPath)
+        val useExtInit = !session.connectorsPath.isNullOrBlank() ||
+            session.moeMode == MOE_MODE_REQUIRED ||
+            (session.moeMode == MOE_MODE_AUTO && !session.moeManifestPath.isNullOrBlank())
+        return if (useExtInit) {
+            nativeInitEx(
+                session.diffusionModelPath, session.llmPath ?: "", session.vaePath ?: "",
+                session.tokenizerPath ?: "", session.connectorsPath ?: "",
+                session.moeManifestPath ?: "", session.moeMode, normalizedMoeBackend, session.moeBudgetMb,
+                session.nThreads, effectiveBackend, resolvedHexagonArch ?: ""
+            )
+        } else {
+            nativeInit(
+                session.diffusionModelPath, session.llmPath ?: "", session.vaePath ?: "",
+                session.tokenizerPath ?: "", session.nThreads, effectiveBackend, resolvedHexagonArch ?: ""
+            )
+        }
+    }
+
+    private fun callNativeGenerate(
+        prompt: String,
+        negativePrompt: String,
+        width: Int,
+        height: Int,
+        steps: Int,
+        cfg: Float,
+        seed: Long,
+        outputPath: String,
+    ): Long = onNativeGenerate?.invoke(prompt, negativePrompt, width, height, steps, cfg, seed, outputPath)
+        ?: nativeGenerate(prompt, negativePrompt, width, height, steps, cfg, seed, outputPath)
+
+    private fun callNativeLastError(): String =
+        onNativeLastError?.invoke() ?: nativeLastError()
+
+    private fun callNativeModelVersion(): String =
+        onNativeModelVersion?.invoke() ?: nativeModelVersion()
+
     private suspend fun ImageModelSession.loadOnImageThread(): Boolean = withContext(imageDispatcher) {
-        CriticalLog.log("imagegen", "loadModel scheduled on the native thread")
+        safeCriticalLog("loadModel scheduled on the native thread")
         if (destroyed) {
             lastError = "Image engine was destroyed"
             return@withContext false
@@ -613,7 +770,7 @@ class ImageEngine private constructor(
             lastError = "Image engine was destroyed"
             return@withContext false
         }
-        val normalizedMoeBackend = validateMoeConfig(moeMode, moeBackend, moeManifestPath)
+        validateMoeConfig(moeMode, moeBackend, moeManifestPath)
         require(moeBudgetMb >= 0L) { "moeBudgetMb must be non-negative: $moeBudgetMb" }
         check(File(diffusionModelPath).exists()) { "Diffusion model not found: $diffusionModelPath" }
         if (!llmPath.isNullOrBlank()) {
@@ -640,50 +797,37 @@ class ImageEngine private constructor(
 
         try {
             _state.value = ImageState.LoadingModel
-            Log.i(TAG, "Initializing imagegen: dit=$diffusionModelPath te=${llmPath ?: "-"} vae=${vaePath ?: "-"} backend=$backend")
-            CriticalLog.log("imagegen", "new_sd_ctx start (footprint ${estimatedFootprintBytes / (1024 * 1024)} MB)")
-            val useExtInit = !connectorsPath.isNullOrBlank() ||
-                moeMode == MOE_MODE_REQUIRED ||
-                (moeMode == MOE_MODE_AUTO && !moeManifestPath.isNullOrBlank())
-            val ok = if (useExtInit) {
-                nativeInitEx(
-                    diffusionModelPath, llmPath ?: "", vaePath ?: "",
-                    tokenizerPath ?: "", connectorsPath ?: "",
-                    moeManifestPath ?: "", moeMode, normalizedMoeBackend, moeBudgetMb,
-                    nThreads, backend, resolvedHexagonArch ?: ""
-                )
-            } else {
-                nativeInit(
-                    diffusionModelPath, llmPath ?: "", vaePath ?: "",
-                    tokenizerPath ?: "", nThreads, backend, resolvedHexagonArch ?: ""
-                )
-            }
+            safeLogInfo("Initializing imagegen: dit=$diffusionModelPath te=${llmPath ?: "-"} vae=${vaePath ?: "-"} backend=$backend")
+            safeCriticalLog("new_sd_ctx start (footprint ${estimatedFootprintBytes / (1024 * 1024)} MB)")
+            val ok = initNativeSession(this@loadOnImageThread, backend)
             if (!ok) {
                 val hint = if (resolvedHexagonArch == null && hexagonArchReason.isNotEmpty()) {
                     " ($hexagonArchReason)"
                 } else {
                     ""
                 }
-                val e = RuntimeException("Imagegen init failed: ${nativeLastError()}$hint")
+                val e = RuntimeException("Imagegen init failed: ${callNativeLastError()}$hint")
                 lastError = e.message
                 _state.value = ImageState.Error(e)
                 return@withContext false
             }
             loadedSession = this@loadOnImageThread
+            activeBackend = backend
+            teCpuFallbackActive = false
             isLoaded = true
-            modelVersion = runCatchingNonCancellation { nativeModelVersion() }.getOrDefault("Unknown")
-            CriticalLog.log("imagegen", "new_sd_ctx done: $modelVersion")
+            modelVersion = runCatchingNonCancellation { callNativeModelVersion() }.getOrDefault("Unknown")
+            safeCriticalLog("new_sd_ctx done: $modelVersion")
             _state.value = ImageState.Ready
-            Log.i(TAG, "Imagegen ready ($modelVersion)")
+            safeLogInfo("Imagegen ready ($modelVersion)")
             return@withContext true
         } catch (e: kotlinx.coroutines.CancellationException) {
             // The caller went away mid-load. Rethrow so the cancellation
             // propagates instead of being reported as a load failure.
-            CriticalLog.log("imagegen", "loadModel cancelled")
+            safeCriticalLog("loadModel cancelled")
             throw e
         } catch (e: Exception) {
-            Log.e(TAG, "Error loading image model", e)
-            CriticalLog.log("imagegen", "loadModel failed: ${e.javaClass.simpleName}: ${e.message}")
+            safeLogError("Error loading image model", e)
+            safeCriticalLog("loadModel failed: ${e.javaClass.simpleName}: ${e.message}")
             lastError = e.message
             _state.value = ImageState.Error(e)
             return@withContext false
@@ -721,17 +865,41 @@ class ImageEngine private constructor(
         // line appears, the coroutine never reached the native thread, which
         // is a queue problem; if both appear and nothing follows, the
         // blocking native call itself is stuck.
-        CriticalLog.log("imagegen", "generate() entered, waiting for the native thread")
-        val queuedAt = SystemClock.elapsedRealtime()
+        safeCriticalLog("generate() entered, waiting for the native thread")
+        val queuedAt = safeElapsedRealtime()
         val result = withContext(imageDispatcher) {
-            CriticalLog.log(
-                "imagegen",
-                "generate() running on the native thread after ${SystemClock.elapsedRealtime() - queuedAt} ms"
+            safeCriticalLog(
+                "generate() running on the native thread after ${safeElapsedRealtime() - queuedAt} ms"
             )
             generateOnNativeThread(prompt, negativePrompt, width, height, steps, cfg, seed, outputPath)
         }
-        CriticalLog.log("imagegen", "generate() returned ${result ?: "null"}")
+        safeCriticalLog("generate() returned ${result ?: "null"}")
         return result
+    }
+
+    private fun resetGenerationTimers() {
+        lastEncodeMs = 0L
+        lastDecodeMs = 0L
+        lastStepMs = 0L
+        samplingStartedAt = 0L
+        decodeStartedAt = 0L
+        samplingSeenInCurrentRun = false
+        cancelRequestedInCurrentRun = false
+        encodeStartedAt = safeElapsedRealtime()
+    }
+
+    private fun runNativeGenerateOnce(
+        prompt: String,
+        negativePrompt: String,
+        width: Int,
+        height: Int,
+        steps: Int,
+        cfg: Float,
+        seed: Long,
+        outputPath: String,
+    ): Long {
+        resetGenerationTimers()
+        return callNativeGenerate(prompt, negativePrompt, width, height, steps, cfg, seed, outputPath)
     }
 
     /**
@@ -766,56 +934,102 @@ class ImageEngine private constructor(
             lastError = null
             _state.value = ImageState.Generating
 
-            CriticalLog.log(
-                "imagegen",
-                "generate(${width}x$height steps=$steps cfg=$cfg seed=$seed) -> native call"
-            )
+            safeCriticalLog("generate(${width}x$height steps=$steps cfg=$cfg seed=$seed) -> native call")
+            // Keep isGenerating == true continuously across primary execution,
+            // any single-shot te=CPU fallback teardown/re-init, and retry so
+            // external lifecycle callers (destroyIfLoaded / pruneUnusedImages /
+            // prepareImageEngine) never observe an idle window mid-fallback.
             isGenerating = true
-            // The remaining-time estimate is split by phase, so each timer
-            // starts at the moment its phase does. On the native thread and
-            // right before the native call, otherwise the queueing time would
-            // be counted as part of a phase that has not started.
-            lastEncodeMs = 0L
-            lastDecodeMs = 0L
-            lastStepMs = 0L
-            samplingStartedAt = 0L
-            decodeStartedAt = 0L
-            encodeStartedAt = SystemClock.elapsedRealtime()
-            val usedSeed = try {
-                nativeGenerate(prompt, negativePrompt, width, height, steps, cfg, seed, outputPath)
+            try {
+                var usedSeed = runNativeGenerateOnce(prompt, negativePrompt, width, height, steps, cfg, seed, outputPath)
+                var usedTeFallback = false
+
+                if (usedSeed < 0) {
+                    val firstErr = callNativeLastError()
+                    val session = loadedSession
+                    val currentBackend = activeBackend ?: session?.backend.orEmpty()
+                    val fallbackBackend = rewriteBackendTeToCpu(currentBackend)
+                    if (!destroyed &&
+                        session != null &&
+                        fallbackBackend != null &&
+                        shouldAttemptTeCpuFallback(
+                            activeBackend = currentBackend,
+                            llmPath = session.llmPath,
+                            samplingStarted = samplingSeenInCurrentRun,
+                            errorMsg = firstErr,
+                            cancelled = cancelRequestedInCurrentRun,
+                            alreadyTriedFallback = teCpuFallbackActive,
+                        )
+                    ) {
+                        safeCriticalLog(
+                            "HTP text-encode mapping failure ($firstErr); tearing down tainted HTP session and retrying once with backend=$fallbackBackend"
+                        )
+                        // Transition directly to LoadingModel without exposing a transient Uninitialized state.
+                        freeNative(nextState = ImageState.LoadingModel)
+                        val reinitOk = initNativeSession(session, fallbackBackend)
+                        if (destroyed) {
+                            if (reinitOk) {
+                                isLoaded = true
+                                freeNative()
+                            }
+                            outcome = "destroyed during te=CPU fallback"
+                            return null
+                        }
+                        if (!reinitOk) {
+                            val reinitErr = callNativeLastError()
+                            outcome = "te=CPU fallback init failed: $reinitErr (original: $firstErr)"
+                            _state.value = ImageState.Error(RuntimeException(outcome))
+                            lastError = outcome
+                            return null
+                        }
+                        loadedSession = session
+                        activeBackend = fallbackBackend
+                        teCpuFallbackActive = true
+                        isLoaded = true
+                        modelVersion = runCatchingNonCancellation { callNativeModelVersion() }.getOrDefault("Unknown")
+                        _state.value = ImageState.Generating
+                        usedSeed = runNativeGenerateOnce(prompt, negativePrompt, width, height, steps, cfg, seed, outputPath)
+                        usedTeFallback = true
+                        if (usedSeed < 0) {
+                            outcome = "native failure after te=CPU fallback: ${callNativeLastError()}"
+                            _state.value = ImageState.Error(RuntimeException(outcome))
+                            lastError = outcome
+                            return null
+                        }
+                    } else {
+                        // The context may be damaged (sampler stopped, HTP queue
+                        // wedged). The engine is marked Error so the next request
+                        // reloads instead of reusing a broken context - the second
+                        // picture in one conversation used to fail for that reason.
+                        outcome = "native failure: $firstErr"
+                        _state.value = ImageState.Error(RuntimeException(outcome))
+                        lastError = outcome
+                        return null
+                    }
+                }
+                outcome = if (usedTeFallback) "ok seed=$usedSeed (te=CPU fallback)" else "ok seed=$usedSeed"
+                // Settle the decode timer: the draw ends inside it and is never
+                // "left" the way the other phases are. Guarded, because the native
+                // side only announces the decode through the listener: if that
+                // listener was replaced mid-draw the start is still 0 and the
+                // subtraction would report the whole run as decode time.
+                if (decodeStartedAt > 0L) {
+                    lastDecodeMs = safeElapsedRealtime() - decodeStartedAt
+                }
+                _state.value = ImageState.Ready
+                safeLogInfo("Image generated with seed $usedSeed: $outputPath (${File(outputPath).length() / 1024} KB)")
+                return usedSeed
             } finally {
                 isGenerating = false
             }
-            if (usedSeed < 0) {
-                // The context may be damaged (sampler stopped, HTP queue
-                // wedged). The engine is marked Error so the next request
-                // reloads instead of reusing a broken context - the second
-                // picture in one conversation used to fail for that reason.
-                outcome = "native failure: ${nativeLastError()}"
-                _state.value = ImageState.Error(RuntimeException(outcome))
-                lastError = outcome
-                return null
-            }
-            outcome = "ok seed=$usedSeed"
-            // Settle the decode timer: the draw ends inside it and is never
-            // "left" the way the other phases are. Guarded, because the native
-            // side only announces the decode through the listener: if that
-            // listener was replaced mid-draw the start is still 0 and the
-            // subtraction would report the whole run as decode time.
-            if (decodeStartedAt > 0L) {
-                lastDecodeMs = SystemClock.elapsedRealtime() - decodeStartedAt
-            }
-            _state.value = ImageState.Ready
-            Log.i(TAG, "Image generated with seed $usedSeed: $outputPath (${File(outputPath).length() / 1024} KB)")
-            return usedSeed
         } catch (e: Exception) {
             outcome = "error: ${e.javaClass.simpleName}: ${e.message}"
             _state.value = ImageState.Error(e)
             lastError = e.message
-            Log.e(TAG, "Error during image generation", e)
+            safeLogError("Error during image generation", e)
             return null
         } finally {
-            CriticalLog.log("imagegen", "generate finished -> $outcome")
+            safeCriticalLog("generate finished -> $outcome")
         }
     }
 

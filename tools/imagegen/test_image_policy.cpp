@@ -114,6 +114,78 @@ static void test_arch_parsing() {
     CHECK(!is_high_vmem_hexagon_arch("v75"));
     CHECK(!is_high_vmem_hexagon_arch("v73"));
     CHECK(!is_high_vmem_hexagon_arch(""));
+
+    CHECK(is_tight_vmem_hexagon_arch("v73"));
+    CHECK(is_tight_vmem_hexagon_arch("v75"));
+    CHECK(is_tight_vmem_hexagon_arch("78"));
+    CHECK(!is_tight_vmem_hexagon_arch("v79"));
+    CHECK(!is_tight_vmem_hexagon_arch("v81"));
+    CHECK(!is_tight_vmem_hexagon_arch("v85"));
+    CHECK(!is_tight_vmem_hexagon_arch(""));
+    CHECK(!is_tight_vmem_hexagon_arch("auto"));
+}
+
+static void test_derive_default_params_backend() {
+    CHECK(derive_default_params_backend("diffusion=HTP0,te=HTP0,vae=HTP0") == "diffusion=disk,te=disk,vae=HTP0");
+    CHECK(derive_default_params_backend("diffusion=htp0, te = Htp1 , vae=htp0") == "diffusion=disk,te=disk,vae=HTP0");
+    CHECK(derive_default_params_backend("diffusion=HTP0,te=HTP0") == "diffusion=disk,te=disk,vae=HTP0");
+    CHECK(derive_default_params_backend("diffusion=HTP0,te=HTP0,vae=cpu") == "diffusion=disk,te=disk,vae=cpu");
+    CHECK(derive_default_params_backend("diffusion=HTP0,te=CPU,vae=HTP0") == "diffusion=disk,te=cpu,vae=HTP0");
+    CHECK(derive_default_params_backend("diffusion=htp0, te=cpu, vae=htp0") == "diffusion=disk,te=cpu,vae=HTP0");
+    CHECK(derive_default_params_backend("diffusion=HTP0,te=CPU,vae=cpu") == "diffusion=disk,te=cpu,vae=cpu");
+    CHECK(derive_default_params_backend("diffusion=CPU,te=CPU,vae=CPU").empty());
+    CHECK(derive_default_params_backend("").empty());
+}
+
+static void test_finalize_generation_outcome_stage_contract() {
+    // 1. Encoding failure (fastrpc_mmap): MUST NOT announce STAGE_DECODING.
+    {
+        int decode_announcements = 0;
+        const auto res = finalize_generation_outcome(
+            /*generated=*/false,
+            /*has_result=*/false,
+            /*cancel_requested=*/false,
+            "ggml-hex: HTP0 buffer mapping failed : error 0x00000001",
+            /*step_calls=*/0,
+            /*preview_calls=*/0,
+            [&]() { ++decode_announcements; });
+        CHECK(!res.ok);
+        CHECK(decode_announcements == 0);
+        CHECK(res.error.find("buffer mapping failed") != std::string::npos);
+        CHECK(res.error.find("steps seen=0, previews=0") != std::string::npos);
+    }
+
+    // 2. User cancellation: MUST NOT announce STAGE_DECODING, returns "cancelled".
+    {
+        int decode_announcements = 0;
+        const auto res = finalize_generation_outcome(
+            /*generated=*/false,
+            /*has_result=*/false,
+            /*cancel_requested=*/true,
+            "ggml-hex: HTP0 buffer mapping failed",
+            /*step_calls=*/0,
+            /*preview_calls=*/0,
+            [&]() { ++decode_announcements; });
+        CHECK(!res.ok);
+        CHECK(decode_announcements == 0);
+        CHECK(res.error == "cancelled");
+    }
+
+    // 3. Success with image result: announces STAGE_DECODING once.
+    {
+        int decode_announcements = 0;
+        const auto res = finalize_generation_outcome(
+            /*generated=*/true,
+            /*has_result=*/true,
+            /*cancel_requested=*/false,
+            "",
+            /*step_calls=*/8,
+            /*preview_calls=*/8,
+            [&]() { ++decode_announcements; });
+        CHECK(res.ok);
+        CHECK(decode_announcements == 1);
+        CHECK(res.error.empty());
+    }
 }
 
 static void test_size_token_parsing() {
@@ -181,19 +253,36 @@ static void test_mbuf_and_oppoll_policy() {
         CHECK(p.mbuf_dyn_bytes == 256LL * kMiB);
     }
     // v79 / v75 / v73 -> defer to arch-generation defaults (empty mbuf), preserving arch dyn caps
+    // and applying tight-window margin/TE stride exclusively to arch < 79 (v73/v75).
     {
         auto p16 = resolve_imagegen_hexagon_env(15LL * kGiB, "v79", "", "");
         CHECK(p16.mbuf.empty());
         CHECK(p16.mbuf_dyn_bytes == 512LL * kMiB);
+        CHECK(p16.capacity_margin_mb == 64);
+        CHECK(p16.te_cut_stride == 24);
         CHECK(p16.oppoll == "0");
 
         auto p8 = resolve_imagegen_hexagon_env(8LL * kGiB, "v75", "", "");
         CHECK(p8.mbuf.empty());
         CHECK(p8.mbuf_dyn_bytes == 256LL * kMiB);
+        CHECK(p8.capacity_margin_mb == 192);
+        CHECK(p8.te_cut_stride == 8);
 
         auto p73 = resolve_imagegen_hexagon_env(12LL * kGiB, "v73", "", "");
         CHECK(p73.mbuf.empty());
         CHECK(p73.mbuf_dyn_bytes == 256LL * kMiB);
+        CHECK(p73.capacity_margin_mb == 192);
+        CHECK(p73.te_cut_stride == 8);
+
+        // Explicit MBUF override on v75 keeps 192 MiB margin and lets llm.hpp clamp preferred 24.
+        auto p75_ov = resolve_imagegen_hexagon_env(12LL * kGiB, "v75", "256M,128M,3840M", "");
+        CHECK(p75_ov.mbuf_overridden);
+        CHECK(p75_ov.capacity_margin_mb == 192);
+        CHECK(p75_ov.te_cut_stride == 24);
+
+        auto p81 = resolve_imagegen_hexagon_env(15LL * kGiB, "v81", "", "");
+        CHECK(p81.capacity_margin_mb == 64);
+        CHECK(p81.te_cut_stride == 24);
     }
     // Explicit overrides win (including fractional sizes and unitless MiB overrides)
     {
@@ -470,6 +559,8 @@ static void test_arm64_cpu_capability_gate() {
 
 int main() {
     test_arch_parsing();
+    test_derive_default_params_backend();
+    test_finalize_generation_outcome_stage_contract();
     test_size_token_parsing();
     test_mbuf_and_oppoll_policy();
     test_vae_tiling_policy();
