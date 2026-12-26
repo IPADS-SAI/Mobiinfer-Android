@@ -47,32 +47,25 @@ void server_slot::prompt_save(server_prompt_cache & prompt_cache) const {
     SRV_WRN(" - saving prompt with length %d, total state size = %.3f MiB (draft: %.3f MiB)\n",
             (int) prompt.tokens.size(), cur_size / (1024.0 * 1024.0), cur_size_dft / (1024.0 * 1024.0));
 
-    auto * cur = prompt_cache.alloc(prompt, cur_size_tgt, cur_size_dft);
-    if (cur == nullptr) {
-        return;
-    }
-
-    llama_state_seq_get_data_ext(ctx_tgt, cur->data.main.data(), cur_size_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
-    if (ctx_dft) {
-        llama_state_seq_get_data_ext(ctx_dft, cur->data.drft.data(), cur_size_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE);
-    }
+    prompt_cache.save(prompt, ctx_tgt, ctx_dft, id, cur_size_tgt, cur_size_dft);
 }
 
 bool server_slot::prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens) {
-    bool res = prompt_cache.load(prompt, tokens, ctx_tgt, ctx_dft, id);
-    if (!res) {
+    const auto result = prompt_cache.load(prompt, tokens, ctx_tgt, ctx_dft, id);
+    diag_loaded_from_ram_prompt_cache = result == server_prompt_cache::load_result::restored;
+    if (result == server_prompt_cache::load_result::failed) {
         SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
-    } else {
+        return false;
+    }
+    if (diag_loaded_from_ram_prompt_cache) {
         if (spec) {
             common_speculative_begin(spec, id, {});
         }
         spec_ckpt.clear();
-        prompt_cacheable                  = true;
-        kv_snapshot_prefix_pending        = false;
-        diag_loaded_from_ram_prompt_cache = true;
+        prompt_cacheable           = true;
+        kv_snapshot_prefix_pending = false;
     }
-
-    return res;
+    return true;
 }
 
 void server_slot::prompt_clear(bool allow_processing) {
