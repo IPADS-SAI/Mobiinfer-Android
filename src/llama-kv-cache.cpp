@@ -1045,7 +1045,7 @@ bool llama_kv_cache::ensure_capacity_for_cells(uint32_t required_cells) {
     if (resize_storage(target_pages)) {
         return true;
     }
-    if (target_pages > needed_pages) {
+    if (!evicted && target_pages > needed_pages) {
         LLAMA_LOG_WARN("%s: quantized paged KV resize to %u pages failed; retrying exact %u pages\n",
                 __func__, target_pages, needed_pages);
         return resize_storage(needed_pages);
@@ -1081,7 +1081,7 @@ bool llama_kv_cache::ensure_capacity_for_restore(uint32_t cell_count) {
     if (resize_storage(target_pages, cell_count)) {
         return true;
     }
-    if (target_pages > needed_pages) {
+    if (!evicted && target_pages > needed_pages) {
         LLAMA_LOG_WARN("%s: quantized paged KV restore resize to %u pages failed; retrying exact %u pages\n",
                 __func__, target_pages, needed_pages);
         return resize_storage(needed_pages, cell_count);
