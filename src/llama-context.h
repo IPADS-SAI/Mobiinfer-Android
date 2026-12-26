@@ -491,6 +491,7 @@ struct llama_context {
     void    set_kv_offload_dir(const char * dir);
     void    set_pressure_idle(bool idle);
     llama_pressure_stats get_pressure_stats() const;
+    bool    can_restore_qsa_cache(int64_t headroom_kb) const;
     size_t  kv_flash_offload(bool idle_full_evict, bool already_synced = false);
     bool    kv_flash_restore(bool already_synced = false);
     bool    ensure_kv_resident_from_idle_offload();

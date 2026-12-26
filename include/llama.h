@@ -1242,6 +1242,9 @@ extern "C" {
     LLAMA_API void   llama_context_set_kv_offload_dir(struct llama_context * ctx, const char * dir);
     LLAMA_API void   llama_context_set_pressure_idle(struct llama_context * ctx, bool idle);
     LLAMA_API struct llama_pressure_stats llama_context_get_pressure_stats(const struct llama_context * ctx);
+    // True only for a pressure-released QSA cache that fits above the restore watermark.
+    // This query does not synchronize the backend or make the full KV cache resident.
+    LLAMA_API bool llama_context_can_restore_qsa_cache(const struct llama_context * ctx, int64_t headroom_kb);
     // Not thread-safe: must run on the sole llama_context owner thread (never concurrent with
     // llama_decode(), llama_encode(), or memory operations). Embedded server_context callers
     // running start_loop() must route offload via server_context::kv_flash_offload().

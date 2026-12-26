@@ -7513,7 +7513,7 @@ size_t llama_context::kv_flash_offload(bool idle_full_evict, bool already_synced
     if (!already_synced) {
         sync_backends_no_perf();
     }
-    const size_t live_prev_offloaded = sync_live_kv_offload_state();
+    (void) sync_live_kv_offload_state();
 
     const std::string dir = resolve_kv_offload_dir();
     const uint64_t seq    = g_kv_offload_file_seq.fetch_add(1, std::memory_order_relaxed);
@@ -7538,8 +7538,12 @@ size_t llama_context::kv_flash_offload(bool idle_full_evict, bool already_synced
             return 0;
         }
         llama_kv_cache * attn_kv = get_attn_kv_cache();
-        const size_t live_before = kv_memory_live_bytes(memory.get()) +
-                (attn_kv ? attn_kv->flash_streaming_host_bytes() : 0);
+        const auto usage = attn_kv ? attn_kv->flash_streaming_usage() : llama_kv_cache::stream_usage{};
+        const size_t backend_before = kv_memory_live_bytes(memory.get());
+        // Idle frees the current streaming footprint. The equivalent resident
+        // state excludes temporary host buffers, even when net savings hit zero.
+        const size_t live_before = backend_before + usage.host;
+        const size_t total_offloaded = backend_before + usage.backend_saved;
         if (live_before == 0) {
             return 0;
         }
@@ -7564,7 +7568,6 @@ size_t llama_context::kv_flash_offload(bool idle_full_evict, bool already_synced
             return 0;
         }
         std::string old_idle_path;
-        const size_t total_offloaded = live_prev_offloaded + live_before;
         {
             std::lock_guard<std::mutex> lk(pressure_stats_mu);
             if (!kv_pressure.idle_file_path.empty() && kv_pressure.idle_file_path != path) {
@@ -7715,6 +7718,15 @@ bool llama_context::kv_flash_restore(bool already_synced) {
     return true;
 }
 
+bool llama_context::can_restore_qsa_cache(int64_t headroom_kb) const {
+    if (headroom_kb <= 0) {
+        return false;
+    }
+    const auto * kv = get_attn_kv_cache();
+    const size_t bytes = kv ? kv->flash_streaming_qsa_cache_restore_bytes() : 0;
+    return bytes > 0 && (uint64_t) headroom_kb >= (bytes - 1) / 1024 + 1;
+}
+
 llama_pressure_stats llama_context::get_pressure_stats() const {
     llama_pressure_stats st{};
     llama_kv_offload_mode mode_snap = LLAMA_KV_OFFLOAD_MODE_NONE;
@@ -7752,10 +7764,12 @@ llama_pressure_stats llama_context::get_pressure_stats() const {
 
     const llama_kv_cache * attn_kv = get_attn_kv_cache();
     if (attn_kv) {
+        llama_kv_cache::stream_usage usage;
+        const auto sst = attn_kv->flash_streaming_stats(
+                mode_snap == LLAMA_KV_OFFLOAD_MODE_STREAMING ? &usage : nullptr);
         if (mode_snap == LLAMA_KV_OFFLOAD_MODE_STREAMING) {
             if (attn_kv->is_flash_streaming()) {
-                // Always report live post-growth savings while streaming is active.
-                st.kv_offloaded_bytes = attn_kv->flash_streaming_saved_bytes();
+                st.kv_offloaded_bytes = usage.saved();
             } else {
                 st.kv_offload_mode    = LLAMA_KV_OFFLOAD_MODE_NONE;
                 st.kv_offloaded_bytes = 0;
@@ -7764,7 +7778,6 @@ llama_pressure_stats llama_context::get_pressure_stats() const {
                 }
             }
         }
-        const auto sst = attn_kv->flash_streaming_stats();
         st.streamer_prefetch_io_us    = sst.prefetch_io_us;
         st.streamer_acquire_stall_us  = sst.acquire_stall_us;
         st.streamer_qsa_gather_us     = sst.qsa_gather_us;
@@ -8060,20 +8073,13 @@ int64_t llama_context::moe_pressure_step(int32_t low_mb, int32_t high_mb, int32_
         // Restore pressure-released QSA hot-block LRU capacity whenever streaming is active and
         // headroom covers the default QSA cache budget (including when streaming_pinned == true
         // and even when full resident KV restore cannot yet fit).
-        if (mode_cur == LLAMA_KV_OFFLOAD_MODE_STREAMING) {
-            if (llama_kv_cache * attn_kv = get_attn_kv_cache(); attn_kv && attn_kv->is_flash_streaming()) {
-                const size_t qsa_default_bytes = attn_kv->flash_streaming_qsa_cache_restore_bytes();
-                if (qsa_default_bytes > 0) {
-                    const int64_t qsa_default_kb = (int64_t) ((qsa_default_bytes + 1023) / 1024);
-                    if (avail_kb >= reserve_kb + qsa_default_kb) {
-                        attn_kv->restore_flash_qsa_cache();
-                    }
-                }
-            }
+        if (mode_cur == LLAMA_KV_OFFLOAD_MODE_STREAMING && can_restore_qsa_cache(avail_kb - reserve_kb)) {
+            get_attn_kv_cache()->restore_flash_qsa_cache();
         }
         if (mode_cur != LLAMA_KV_OFFLOAD_MODE_NONE && !streaming_pinned) {
-            const size_t restore_bytes = live_offloaded;
-            const int64_t need_kv_kb = (int64_t) ((restore_bytes + 1023) / 1024);
+            const auto * attn_kv = mode_cur == LLAMA_KV_OFFLOAD_MODE_STREAMING ? get_attn_kv_cache() : nullptr;
+            const size_t peak_bytes = attn_kv ? attn_kv->flash_streaming_restore_peak_bytes() : live_offloaded;
+            const int64_t need_kv_kb = (int64_t) ((peak_bytes + 1023) / 1024);
             if (avail_kb < reserve_kb + need_kv_kb) {
                 reset_kv_restore_timer();
                 return finish(0);
@@ -8104,7 +8110,7 @@ int64_t llama_context::moe_pressure_step(int32_t low_mb, int32_t high_mb, int32_
                 }
             }
             if (restored) {
-                return finish(-(int64_t) restore_bytes);
+                return finish(-(int64_t) live_offloaded);
             }
             return finish(0);
         }
@@ -8269,6 +8275,10 @@ void llama_context_set_pressure_idle(llama_context * ctx, bool idle) {
 
 llama_pressure_stats llama_context_get_pressure_stats(const llama_context * ctx) {
     return ctx ? ctx->get_pressure_stats() : llama_pressure_stats{};
+}
+
+bool llama_context_can_restore_qsa_cache(const llama_context * ctx, int64_t headroom_kb) {
+    return ctx && ctx->can_restore_qsa_cache(headroom_kb);
 }
 
 size_t llama_context_kv_flash_offload(llama_context * ctx, bool idle_full_evict) {
