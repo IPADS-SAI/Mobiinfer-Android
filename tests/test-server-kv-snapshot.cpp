@@ -761,7 +761,8 @@ int main() {
             // Use normal slot saves for two independent prompts, then swap the draft.
             const auto file_a = tmp.path / "prompt-a.bin";
             const auto file_b = tmp.path / "prompt-b.bin";
-            auto slot_action = [&](server_task_type type, const std::filesystem::path & path, bool reject = false) {
+            auto slot_action = [&](server_task_type type, const std::filesystem::path & path,
+                                   bool reject = false, size_t expected_tokens = 0) {
                 auto rd = ctx.get_response_reader();
                 server_task task(type);
                 task.id = rd.get_new_id();
@@ -772,13 +773,14 @@ int main() {
                 auto result = rd.next([]() { return false; });
                 if (reject) {
                     auto * err = dynamic_cast<server_task_result_error *>(result.get());
-                    CHECK_MSG(err && err->err_type == ERROR_TYPE_INVALID_REQUEST,
-                              "slot restore: expected an invalid slot file error");
+                    const auto expected = type == SERVER_TASK_TYPE_SLOT_SAVE ? ERROR_TYPE_SERVER : ERROR_TYPE_INVALID_REQUEST;
+                    CHECK_MSG(err && err->err_type == expected, "expected a failed slot action");
                     return;
                 }
-                REQUIRE(result && !result->is_error(), "slot restore: slot action failed");
+                REQUIRE(result && !result->is_error(), "slot action failed");
                 auto * saved = dynamic_cast<server_task_result_slot_save_load *>(result.get());
-                REQUIRE(saved && saved->n_tokens == doc_prefix.size(), "slot restore: unexpected slot size");
+                REQUIRE(saved && saved->n_tokens == (expected_tokens ? expected_tokens : doc_prefix.size()),
+                        "unexpected slot size");
             };
             ctx.configure_kv_snapshot_store(store, false, 0, 0, 0);
             (void) run_completion(ctx, doc_prefix, 1, /*cache_prompt=*/true);
@@ -815,6 +817,37 @@ int main() {
             CHECK_MSG(draft_pos() == -1, "slot restore: previous draft leaked after missing sidecar");
             slot_action(SERVER_TASK_TYPE_SLOT_RESTORE, file_b);
             CHECK_MSG(draft_pos() == (llama_pos) doc3_prefix.size() - 1, "slot restore: valid pair retry failed");
+
+            // The target is writable even though its required sidecar cannot be opened.
+            const auto failed = tmp.path / "blocked.bin";
+            if (require_draft) {
+                const auto blocked = failed.string() + ".dft";
+                std::filesystem::create_directory(blocked);
+                slot_action(SERVER_TASK_TYPE_SLOT_SAVE, failed, /*reject=*/true);
+                CHECK_MSG(std::filesystem::is_directory(blocked), "failed save removed a directory");
+                CHECK_MSG(draft_pos() == (llama_pos) doc3_prefix.size() - 1, "failed save modified live KV");
+            }
+
+            // Matching token metadata can still accompany an empty draft cache.
+            llama_memory_clear(llama_get_memory(dft_ctx), true);
+            if (require_draft) {
+                slot_action(SERVER_TASK_TYPE_SLOT_SAVE, tmp.path / "incomplete.bin", /*reject=*/true);
+                CHECK_MSG(!std::filesystem::exists(tmp.path / "incomplete.bin"), "incomplete state wrote a target");
+            }
+            REQUIRE(llama_state_seq_save_file(dft_ctx, (file_b.string() + ".dft").c_str(), 0,
+                        doc3_prefix.data(), doc3_prefix.size()) > 0, "empty draft setup");
+            slot_action(SERVER_TASK_TYPE_SLOT_RESTORE, file_b, /*reject=*/true);
+            CHECK_MSG(llama_memory_seq_pos_max(llama_get_memory(ctx.get_llama_context()), 0) == -1,
+                      "slot restore: empty matching draft must invalidate target");
+
+            // A regular save after decoding must still work, not just a prefill-only save.
+            const auto gen = run_completion(ctx, doc_plus_q2, kPredict, /*cache_prompt=*/false);
+            sync_server_idle(ctx);
+            const auto gen_file = tmp.path / "answer.bin";
+            const size_t n_saved = doc_plus_q2.size() + gen.tokens.size() - 1;
+            slot_action(SERVER_TASK_TYPE_SLOT_SAVE, gen_file, /*reject=*/false, n_saved);
+            slot_action(SERVER_TASK_TYPE_SLOT_RESTORE, gen_file, /*reject=*/false, n_saved);
+            CHECK_MSG(draft_pos() == (llama_pos) n_saved - 1, "draft must include decoded tokens");
         };
 
         // ── Scenario 4: Speculative decoding (ctx_dft attached) ──────────────

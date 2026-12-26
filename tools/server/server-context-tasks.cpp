@@ -170,6 +170,14 @@ void server_context_impl::process_single_task(server_task && task) {
                 std::string filename = task.slot_action.filename;
                 std::string filepath = task.slot_action.filepath;
 
+                const bool stateful_draft = ctx_dft && !dft_is_dspine && llama_get_memory(ctx_dft.get());
+                const bool require_draft = stateful_draft && token_count > 0 && draft_requires_kv_snapshot(token_count);
+                const bool save_draft = stateful_draft && draft_state_ready_for_snapshot(*slot, token_count);
+                if (require_draft && !save_draft) {
+                    send_error(task, "Unable to save slot: required draft state is incomplete", ERROR_TYPE_SERVER);
+                    break;
+                }
+
                 const llama_tokens & tokens = slot->prompt.tokens.get_tokens();
                 const size_t nwrite = llama_state_seq_save_file(ctx_tgt, filepath.c_str(), slot->id, tokens.data(), token_count);
                 if (nwrite == 0) {
@@ -178,15 +186,18 @@ void server_context_impl::process_single_task(server_task && task) {
                 }
                 if (ctx_dft) {
                     const std::string dft_path = filepath + ".dft";
-                    const bool dft_has_mem = !dft_is_dspine && llama_get_memory(ctx_dft.get()) != nullptr;
-                    if (dft_has_mem) {
-                        const size_t dft_nwrite = llama_state_seq_save_file(
-                                ctx_dft.get(), dft_path.c_str(), slot->id, tokens.data(), token_count);
-                        if (dft_nwrite == 0) {
-                            std::remove(dft_path.c_str());
+                    const bool wrote_draft = save_draft && llama_state_seq_save_file(
+                            ctx_dft.get(), dft_path.c_str(), slot->id, tokens.data(), token_count) > 0;
+                    if (!wrote_draft) {
+                        // An optional draft may be omitted, but a previous file beside
+                        // the new target would make this save unusable on restore.
+                        std::error_code ec;
+                        const bool stale = std::filesystem::is_regular_file(dft_path, ec) &&
+                                std::remove(dft_path.c_str()) != 0;
+                        if (require_draft || stale) {
+                            send_error(task, "Unable to save slot: failed to update the draft state", ERROR_TYPE_SERVER);
+                            break;
                         }
-                    } else {
-                        std::remove(dft_path.c_str());
                     }
                 }
 
@@ -261,7 +272,8 @@ void server_context_impl::process_single_task(server_task && task) {
                         // The target and draft are separate files. An interrupted save can
                         // leave a valid draft for a different prompt of the same length.
                         invalid_draft = dft_nread == 0 || dft_token_count != token_count ||
-                            !std::equal(tokens.begin(), tokens.begin() + token_count, dft_tokens.begin());
+                            !std::equal(tokens.begin(), tokens.begin() + token_count, dft_tokens.begin()) ||
+                            (token_count > 0 && !draft_state_ready_for_snapshot(*slot, token_count));
                     } else {
                         invalid_draft = token_count > 0 && draft_requires_kv_snapshot(token_count);
                     }
