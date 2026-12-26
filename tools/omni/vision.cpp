@@ -30,7 +30,7 @@
 #include <functional>
 
 
-struct omni_logger_state g_logger_state = {GGML_LOG_LEVEL_CONT, omni_log_callback_default, NULL};
+struct omni_logger_state g_omni_logger_state = {GGML_LOG_LEVEL_CONT, omni_log_callback_default, NULL};
 
 enum ffn_op_type {
     FFN_GELU,
@@ -1610,7 +1610,7 @@ struct vision_model_loader {
 };
 
 struct vision_ctx * vision_init(const char * fname, struct vision_context_params ctx_params) {
-    g_logger_state.verbosity_thold = ctx_params.verbosity;
+    g_omni_logger_state.verbosity_thold = ctx_params.verbosity;
     vision_ctx * ctx_vision = nullptr;
 
     try {
