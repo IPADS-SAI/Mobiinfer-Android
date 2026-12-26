@@ -48,6 +48,8 @@
 #include <sched.h>
 #endif
 
+static std::atomic<int64_t> last_moe_release_ms{0};
+
 static int64_t probe_gguf_resident_dense_bytes(const std::string & model_path, bool has_external_experts) {
     if (model_path.empty()) {
         return 0;
@@ -1380,10 +1382,21 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
         const auto pack = reg ? reinterpret_cast<mobiinfer::pack_expert_fn>(
             ggml_backend_reg_get_proc_address(reg, "ggml_backend_pack_moe_expert")) : nullptr;
         probe.layout = mobiinfer::qwen3_static_layout(probe, qwen3_entries, htp0, htp1, pack);
-        const int64_t available_mib = mobiinfer::read_proc_mem_available_mb();
-        const int startup_mb = mobiinfer::qwen3_static_budget_mb(memory_budget_mb, available_mib, phys_bytes);
-        LOGi("MoE runtime: static Qwen3 requested=%dMB available=%lldMiB budget=%dMB groups=%zu",
-             memory_budget_mb, (long long) available_mib, startup_mb, probe.layout.groups.size());
+        const int64_t released_ms = last_moe_release_ms.load(std::memory_order_relaxed);
+        int64_t available_mib = mobiinfer::read_proc_mem_available_mb();
+        int startup_mb = mobiinfer::qwen3_static_budget_mb(memory_budget_mb, available_mib, phys_bytes);
+        int polls = 0;
+        while (released_ms > 0 && available_mib >= 0) {
+            const int wait_ms = mobiinfer::qwen3_release_poll_ms(
+                    ggml_time_ms() - released_ms, memory_budget_mb, startup_mb);
+            if (wait_ms == 0) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(wait_ms));
+            available_mib = mobiinfer::read_proc_mem_available_mb();
+            startup_mb = mobiinfer::qwen3_static_budget_mb(memory_budget_mb, available_mib, phys_bytes);
+            ++polls;
+        }
+        LOGi("MoE runtime: static Qwen3 requested=%dMB available=%lldMiB budget=%dMB groups=%zu polls=%d",
+             memory_budget_mb, (long long) available_mib, startup_mb, probe.layout.groups.size(), polls);
         if (startup_mb < kLowRamSlimmingMinMb) {
             throw std::runtime_error("Out of memory: too little free RAM for the static Qwen3 expert window");
         }
@@ -2271,7 +2284,9 @@ MoeRuntime::~MoeRuntime() {
     if (impl->server) {
         impl->server->set_moe_pressure_owner_cb(nullptr);
     }
+    const bool released_moe = impl->is_moe && impl->server != nullptr;
     impl->reset_server_safely();
+    if (released_moe) last_moe_release_ms.store(ggml_time_ms(), std::memory_order_relaxed);
     impl->env_guard.restore();
 }
 

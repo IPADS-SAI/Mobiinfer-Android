@@ -1662,6 +1662,18 @@ static void test_qwen3_static_banks() {
           qwen3_static_budget_mb(12600, -1, p.phys_ram_bytes) == kMoeMinBudgetMb &&
           qwen3_static_budget_mb(15000, 19000, 24 * kGiB) == 15000,
           "Qwen3 respect both available memory and the requested upper bound");
+    // On the P0110 dual HTP build, MemAvailable needed about 250 ms to
+    // recover after unload. A real shortfall must still clamp at the deadline.
+    const int transient = qwen3_static_budget_mb(7800, 5885, p.phys_ram_bytes);
+    const int settled = qwen3_static_budget_mb(7800, 10681, p.phys_ram_bytes);
+    CHECK(transient == 4283 && qwen3_release_poll_ms(42, 7800, transient) == 25 &&
+          settled == 7800 && qwen3_release_poll_ms(250, 7800, settled) == 0,
+          "re-read only while a recent unload limits the Qwen3 window");
+    CHECK(qwen3_release_poll_ms(-1, 7800, transient) == 0 &&
+          qwen3_release_poll_ms(499, 7800, transient) == 1 &&
+          qwen3_release_poll_ms(500, 7800, transient) == 0 &&
+          qwen3_release_poll_ms(900, 7800, transient) == 0,
+          "Qwen3 release check must stop at its original deadline");
     p.budget_mb = qwen3_static_budget_mb(12600, 10743, p.phys_ram_bytes);
     const auto bounded = moe_plan_memory(p);
     CHECK(bounded.total_slots < dual.total_slots && bounded.estimated_bytes <= p.budget_mb * kDecMB &&

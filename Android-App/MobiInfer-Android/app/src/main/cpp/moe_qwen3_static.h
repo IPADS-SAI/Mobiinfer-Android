@@ -25,6 +25,15 @@ inline int qwen3_static_budget_mb(int requested_mb, int64_t available_mib, int64
     return (int) std::min<int64_t>(requested_mb, usable_mib * 1048576 / 1000000);
 }
 
+// HTP frees are not always reflected in MemAvailable when unload returns.
+// Only wait on a recent teardown that is still limiting the window. Never
+// credit the previous allocation or extend the deadline on a busy system.
+inline int qwen3_release_poll_ms(int64_t elapsed_ms, int requested_mb, int budget_mb) {
+    constexpr int grace_ms = 500;
+    if (elapsed_ms < 0 || elapsed_ms >= grace_ms || budget_mb >= requested_mb) return 0;
+    return std::min(25, grace_ms - (int) elapsed_ms);
+}
+
 using pack_expert_fn = size_t (*)(void *, const void *, int, int64_t, int64_t);
 
 // The split Q4_K_M bundle has both Q4_K and Q6_K down projections.
