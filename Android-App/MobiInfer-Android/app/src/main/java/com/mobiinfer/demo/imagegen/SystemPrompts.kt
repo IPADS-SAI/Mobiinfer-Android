@@ -2,7 +2,9 @@ package com.mobiinfer.demo.imagegen
 
 import android.app.ActivityManager
 import android.content.Context
+import com.mobiinfer.demo.ImageApiMemoryGuard
 import com.mobiinfer.demo.LocaleManager
+import java.io.File
 
 /**
  * Builds the system message a chat model is loaded with.
@@ -124,8 +126,51 @@ object SystemPrompts {
 /** Memory helpers around the two model stacks. */
 object MemoryBudget {
 
-    /** Advisory heap-ish headroom the system reports as "available". */
+    /**
+     * System / UI / bitmap / allocator reserve kept free above the image
+     * stack's weights and dynamic DiT/VAE compute buffers so Android lmkd
+     * and FastRPC/DMA-BUF mappings stay clear of low-memory exhaustion.
+     */
+    const val IMAGE_SYSTEM_RESERVE_BYTES: Long = 1536L * 1024L * 1024L
+
+    /**
+     * Minimum dynamic runtime compute headroom (DiT activation + VAE scratch)
+     * even at small resolutions such as 512x512.
+     */
+    const val IMAGE_MIN_RUNTIME_COMPUTE_BYTES: Long = 1024L * 1024L * 1024L
+
+    /**
+     * Measured untiled 1024x1024 conv2dhmx VAE compute buffer + safety margin
+     * (~2.80 GiB, matching `tools/imagegen/image_policy.h::kUntiledComputeBufGiB1024`).
+     */
+    const val UNTILED_VAE_COMPUTE_AT_1024_BYTES: Long = 2867L * 1024L * 1024L
+
+    /** Upper cap for runtime compute estimation to prevent overflow on extreme dimensions. */
+    const val MAX_RUNTIME_COMPUTE_BYTES: Long = 4096L * 1024L * 1024L
+
+    /**
+     * Minimum MemAvailable required to keep a warm idle [com.mobiinfer.demo.ImageEngine]
+     * resident while a non-MoE dense chat model loads or runs a turn.
+     */
+    const val MIN_FREE_FOR_DENSE_LLM_WITH_WARM_IMAGE_BYTES: Long = 4096L * 1024L * 1024L
+
+    /**
+     * Advisory available physical RAM matching native `image_jni.cpp` and
+     * `llama-moe-slot-pf-delta.cpp`: reads `/proc/meminfo` `MemAvailable`
+     * first and falls back to [ActivityManager.MemoryInfo.availMem].
+     */
     fun availableBytes(context: Context): Long {
+        val fromProc = try {
+            val file = File("/proc/meminfo")
+            if (file.isFile && file.canRead()) {
+                ImageApiMemoryGuard.parseProcMemAvailableBytes(file.readText(Charsets.UTF_8))
+            } else {
+                null
+            }
+        } catch (_: Exception) {
+            null
+        }
+        if (fromProc != null) return fromProc
         val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
         val info = ActivityManager.MemoryInfo()
         am.getMemoryInfo(info)
@@ -141,27 +186,96 @@ object MemoryBudget {
     }
 
     /**
-     * Whether the text-to-image stack of [imageFootprintBytes] can be loaded
-     * alongside the resident language model. Uses the user's configured
-     * runtime budget as the language model's share instead of guessing it from
-     * the GGUF size, because the expert/bundle layouts differ.
+     * Estimates dynamic HTP0/DMA-BUF runtime compute buffer demand for a draw
+     * of [width] x [height], scaling linearly from the measured 2.80 GiB
+     * 1024x1024 untiled VAE compute buffer with a 1.0 GiB floor.
+     */
+    fun estimatedImageRuntimeComputeBytes(width: Int, height: Int): Long {
+        val safeW = if (width > 0) width.toLong() else 512L
+        val safeH = if (height > 0) height.toLong() else 512L
+        val pixelRatio = (safeW.toDouble() * safeH.toDouble()) / (1024.0 * 1024.0)
+        val scaled = (UNTILED_VAE_COMPUTE_AT_1024_BYTES.toDouble() * pixelRatio).toLong()
+        return scaled.coerceIn(IMAGE_MIN_RUNTIME_COMPUTE_BYTES, MAX_RUNTIME_COMPUTE_BYTES)
+    }
+
+    /**
+     * Total MemAvailable required to cold-load an image stack of
+     * [imageFootprintBytes] and execute a [width] x [height] draw without
+     * starving the OS or a resident dense chat model.
+     */
+    fun requiredBytesForImage(
+        imageFootprintBytes: Long,
+        width: Int = 512,
+        height: Int = 512,
+    ): Long {
+        val weights = imageFootprintBytes.coerceAtLeast(0L)
+        val runtimeAndReserve = estimatedImageRuntimeComputeBytes(width, height) + IMAGE_SYSTEM_RESERVE_BYTES
+        return if (weights > Long.MAX_VALUE - runtimeAndReserve) {
+            Long.MAX_VALUE
+        } else {
+            weights + runtimeAndReserve
+        }
+    }
+
+    /**
+     * Incremental MemAvailable required to execute a [width] x [height] draw on
+     * an already-warm [com.mobiinfer.demo.ImageEngine] whose weights are already
+     * accounted for in `MemAvailable`.
+     */
+    fun requiredBytesForWarmImageDraw(
+        width: Int = 512,
+        height: Int = 512,
+    ): Long = estimatedImageRuntimeComputeBytes(width, height) + IMAGE_SYSTEM_RESERVE_BYTES
+
+    /**
+     * Pure JVM-testable coexistence check between the text-to-image stack and a
+     * resident language model.
+     *
+     * Hexagon NPU MoE chat models (`isLoadedLanguageModelMoe == true`) expand
+     * their shared prefill delta pool dynamically by gigabytes on HTP0 and must
+     * NEVER stay resident alongside `libimagegen.so`. Similarly, an externally
+     * exposed LLM Local API (`:8080`) can accept asynchronous C++ HTTP turns
+     * mid-draw and must be unloaded first. Idle dense chat models may stay
+     * resident only when [availableBytes] covers weights (for cold loads),
+     * dynamic DiT/VAE compute buffers, and the OS safety reserve.
+     */
+    fun fitsAlongsideLanguageModel(
+        availableBytes: Long,
+        imageFootprintBytes: Long,
+        width: Int = 512,
+        height: Int = 512,
+        isLoadedLanguageModelMoe: Boolean = false,
+        isLlmExternalApiExposed: Boolean = false,
+        imageAlreadyWarm: Boolean = false,
+    ): Boolean {
+        if (isLoadedLanguageModelMoe || isLlmExternalApiExposed) return false
+        if (availableBytes <= 0L) return false
+        val need = if (imageAlreadyWarm) {
+            requiredBytesForWarmImageDraw(width, height)
+        } else {
+            requiredBytesForImage(imageFootprintBytes, width, height)
+        }
+        return availableBytes >= need
+    }
+
+    /**
+     * Context-backed convenience overload for [fitsAlongsideLanguageModel].
      */
     fun fitsAlongsideLanguageModel(
         context: Context,
-        imageFootprintBytes: Long
-    ): Boolean {
-        // Keep a slice for the UI, the result bitmap and the allocator. The
-        // footprint passed in is the model files themselves; everything the draw
-        // allocates on top of them comes out of this reserve.
-        val reserve = 512L * 1024 * 1024
-        val need = imageFootprintBytes + reserve
-        val free = availableBytes(context)
-        // `free` already excludes whatever the language model holds right now,
-        // so subtracting its configured budget as well charged it twice - and
-        // that budget defaults to 8000 MB to leave room for a 35B checkpoint,
-        // while a resident qwen3-vl-4b measures 781 MB. On a device with room for
-        // both, that arithmetic came out negative and the chat model was evicted
-        // and reloaded on every single draw.
-        return free >= need
-    }
+        imageFootprintBytes: Long,
+        width: Int = 512,
+        height: Int = 512,
+        isLoadedLanguageModelMoe: Boolean = false,
+        isLlmExternalApiExposed: Boolean = false,
+        imageAlreadyWarm: Boolean = false,
+    ): Boolean = fitsAlongsideLanguageModel(
+        availableBytes = availableBytes(context),
+        imageFootprintBytes = imageFootprintBytes,
+        width = width,
+        height = height,
+        isLoadedLanguageModelMoe = isLoadedLanguageModelMoe,
+        isLlmExternalApiExposed = isLlmExternalApiExposed,
+        imageAlreadyWarm = imageAlreadyWarm,
+    )
 }

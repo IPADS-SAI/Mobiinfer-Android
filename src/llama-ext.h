@@ -136,6 +136,14 @@ LLAMA_API uint32_t llama_get_embeddings_layer_inp_row_offset(const struct llama_
 // without freeing the pre-allocated output buffers (used for lossless SWA-masked prompt prefixes).
 LLAMA_API void llama_set_embeddings_layer_inp_skip(struct llama_context * ctx, bool skip);
 
+// Enable only for pure greedy batches with no other consumers of full logits.
+// The setting persists until changed and defaults to false. When a decode skips
+// the full logits copy, read token IDs with llama_get_sampled_token_ith().
+// Both llama_get_logits() and llama_get_logits_ith() return nullptr for that
+// output, even if the setting has since been disabled.
+LLAMA_API void llama_set_greedy_argmax(struct llama_context * ctx, bool enable);
+LLAMA_API bool llama_get_greedy_argmax(const struct llama_context * ctx);
+
 // True iff every layer of the model uses standard sliding-window attention (n_swa > 0).
 LLAMA_API bool llama_model_is_all_swa(const struct llama_model * model);
 
@@ -356,6 +364,22 @@ LLAMA_API int32_t llama_dspine_draft_step(
         llama_token                   * out_tokens,
         int32_t                         max_out);
 
+// Run one batched multi-sequence DSpine2 draft step across n_seqs active sequences in a single
+// ggml graph pass (reading draft weights once across all sequences).
+// For each b in [0, n_seqs), writes up to max_out_per_seq[b] tokens into out_tokens[b], stores the
+// count written into out_counts[b], and optionally writes per-slot top-1 selector probabilities
+// into out_probs[b] (if out_probs != nullptr && out_probs[b] != nullptr).
+// When n_seqs == 1, routes directly to llama_dspine_draft_step() with zero overhead.
+// Returns n_seqs on success, or < 0 on fatal error.
+LLAMA_API int32_t llama_dspine_draft_batch(
+        struct llama_context          * ctx_dft,
+        int32_t                         n_seqs,
+        const llama_dspine_step_input * inps,
+        llama_token                  ** out_tokens,
+        const int32_t                 * max_out_per_seq,
+        int32_t                       * out_counts,
+        float                        ** out_probs);
+
 // Debug parity readback (valid after llama_dspine_draft_step with inp->capture_debug = true)
 LLAMA_API const float * llama_dspine_get_debug_h_raw    (const struct llama_context * ctx_dft, size_t * out_n);
 LLAMA_API const float * llama_dspine_get_debug_p1_logits(const struct llama_context * ctx_dft, size_t * out_n);
@@ -369,3 +393,6 @@ LLAMA_API const float * llama_dspine_get_last_probs     (const struct llama_cont
 // KV cell IDs for output rows whenever sparse QSA runs (returns nullptr with *out_width=0 in dense mode).
 LLAMA_API void            llama_set_qsa_topk_capture(struct llama_context * ctx, uint32_t lid, bool enable);
 LLAMA_API const int32_t * llama_get_qsa_topk_ith    (struct llama_context * ctx, uint32_t lid, int32_t i, uint32_t * out_width);
+
+// Query effective Walsh-Hadamard KV cache rotation matrix dimensions (0 when disabled).
+LLAMA_API void llama_kv_attn_rot_dims(const struct llama_context * ctx, int32_t * out_rot_k, int32_t * out_rot_v);

@@ -105,7 +105,7 @@ object BenchmarkRunner {
         } else {
             null
         }
-        val speculativeLabel = resolveSpeculativeLabel(appCtx, modelInfo)
+        val speculativeLabel = resolveSpeculativeLabel(engine.activeDraftFamilyFor(modelInfo.id))
         val metadata = RunMetadata(
             modelName = modelInfo.displayName,
             modelId = modelInfo.id,
@@ -222,17 +222,17 @@ object BenchmarkRunner {
         }
     }
 
-    internal fun resolveSpeculativeLabel(context: Context, model: ModelInfo): String? {
-        val draftName = model.draftFileName ?: return null
-        val draftFile = File(ModelStorage.modelDirFor(context, model), draftName)
-        if (!draftFile.isFile || draftFile.length() <= 0L) return null
-        val lower = draftName.lowercase()
-        return when {
-            lower.contains("dflash") -> "DFlash2"
-            lower.contains("dspark") -> "DSpark"
-            else -> "Draft"
+    internal fun resolveSpeculativeLabel(activeFamily: String?): String? =
+        when (activeFamily) {
+            "draft-dflashspine" -> "DFlashSpine"
+            "draft-dspine" -> "DSpine2"
+            "draft-dflash" -> "DFlash2"
+            "draft-dspark" -> "DSpark"
+            "draft-mtp" -> "MTP"
+            "draft-eagle3" -> "EAGLE3"
+            "draft-simple" -> "Draft"
+            else -> null
         }
-    }
 
     private fun readProcessPeakRamMb(context: Context): Int? {
         val procMb = runSafe {

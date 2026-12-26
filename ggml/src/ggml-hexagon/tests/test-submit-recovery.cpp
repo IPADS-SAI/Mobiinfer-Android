@@ -89,6 +89,22 @@ void test_events() {
     consumer.fail_link = true;
     assert(!ggml_hexagon_submit::wait_fence(&consumer, &e));
     assert(producer.completed == 4 && consumer.phys_peers.empty());
+
+    // Rejected / stale producer events (seq == 0, null sess, null event) must be
+    // rejected immediately without queuing a cross-device wait or dereferencing null.
+    consumer.flush_sync();
+    consumer.fail_link = false;
+    event stale{&producer, &producer, 0};
+    const int before_completed = producer.completed;
+    assert(!ggml_hexagon_submit::wait_fence(&consumer, &stale));
+    assert(producer.completed == before_completed && consumer.queue.pending == 0 && consumer.phys_peers.empty());
+    event no_sess{nullptr, &producer, 21};
+    assert(!ggml_hexagon_submit::wait_fence(&consumer, &no_sess));
+    assert(!ggml_hexagon_submit::wait_fence(&consumer, static_cast<event *>(nullptr)));
+    event no_fence_sess{&producer, nullptr, 22};
+    producer.queue.pending = 1;
+    assert(!ggml_hexagon_submit::wait_fence(&consumer, &no_fence_sess));
+    assert(producer.completed == before_completed + 1 && consumer.queue.pending == 0);
 }
 
 enum class failure { reject_op, allocate_op, link_peer };

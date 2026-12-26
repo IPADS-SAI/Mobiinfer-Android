@@ -119,7 +119,7 @@ index ffa0066..b0bb6d0 100644
 +    return res;
 +}
 diff --git a/ggml/src/ggml-hexagon/ggml-hexagon.cpp b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
-index 297dd5c..1194899 100644
+index b5429bd..079f35f 100644
 --- a/ggml/src/ggml-hexagon/ggml-hexagon.cpp
 +++ b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
 @@ -782,10 +782,10 @@ struct ggml_hexagon_session {
@@ -451,7 +451,7 @@ index 297dd5c..1194899 100644
          for (size_t j = 0; j < n_backends; j++) {
              if (r != j) {
                  sess->add_peer(static_cast<ggml_hexagon_session *>(comm_ctx->backends[j]->context));
-@@ -16532,7 +16599,8 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
+@@ -16536,7 +16603,8 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
          const ggml_hexagon_resolved_memory_policy mem_policy = ggml_hexagon_resolve_memory_policy(
              opt_arch,
              mbuf_override.empty() ? nullptr : mbuf_override.c_str(),
@@ -477,11 +477,93 @@ index 7e7f68b..d86f5fd 100644
  SD_API enum sample_method_t sd_get_default_sample_method(const sd_ctx_t* sd_ctx);
  SD_API enum scheduler_t sd_get_default_scheduler(const sd_ctx_t* sd_ctx, enum sample_method_t sample_method);
  
+diff --git a/src/core/ggml_runner.h b/src/core/ggml_runner.h
+index b41b1b1..8c7181d 100644
+--- a/src/core/ggml_runner.h
++++ b/src/core/ggml_runner.h
+@@ -159,6 +159,8 @@ protected:
+     typedef std::function<ggml_cgraph*()> get_graph_cb_t;
+     using GraphCutPlan = sd::ggml_graph_cut::Plan;
+ 
++    void set_last_compute_status(ggml_status status) { last_compute_status_ = status; }
++
+     ggml_backend_t runtime_backend = nullptr;
+ 
+     ggml_context* params_ctx = nullptr;
 diff --git a/src/model/vae/vae.hpp b/src/model/vae/vae.hpp
-index 3439b02..1b5d742 100644
+index 3439b02..9a38f1e 100644
 --- a/src/model/vae/vae.hpp
 +++ b/src/model/vae/vae.hpp
-@@ -368,6 +368,9 @@ public:
+@@ -149,6 +149,58 @@ protected:
+         sd::parallel_for(0, n, 65536, scale_range);
+     }
+ 
++    // Validate raw VAE decode outputs BEFORE scale_tensor_to_0_1(), whose
++    // clamp semantics map NaN -> 1.0 (white) and would otherwise mask a
++    // corrupted decode as a successful white/partial-white image. Legitimate
++    // finite near-uniform or saturated outputs (e.g. all +1.0 / -1.0) pass.
++    bool validate_raw_decode_output(const sd::Tensor<float>& tensor, const char* stage) {
++        const float* data = tensor.data();
++        const int64_t n   = tensor.numel();
++        int64_t first_bad = -1;
++        for (int64_t i = 0; i < n; ++i) {
++            if (!std::isfinite(data[i])) {
++                first_bad = i;
++                break;
++            }
++        }
++        if (first_bad < 0) {
++            return true;
++        }
++        size_t nan_count = 0;
++        size_t inf_count = 0;
++        float finite_min = std::numeric_limits<float>::infinity();
++        float finite_max = -std::numeric_limits<float>::infinity();
++        for (int64_t i = 0; i < n; ++i) {
++            const float v = data[i];
++            if (std::isfinite(v)) {
++                if (v < finite_min) {
++                    finite_min = v;
++                }
++                if (v > finite_max) {
++                    finite_max = v;
++                }
++            } else if (std::isnan(v)) {
++                ++nan_count;
++            } else {
++                ++inf_count;
++            }
++        }
++        const bool has_finite = finite_min <= finite_max;
++        LOG_ERROR("%s raw %s output contains non-finite values "
++                  "(nan=%zu, inf=%zu, total=%lld, first_idx=%lld, finite_range=[%.4g, %.4g]); "
++                  "aborting decode before normalization",
++                  get_desc().c_str(),
++                  stage,
++                  nan_count,
++                  inf_count,
++                  (long long)n,
++                  (long long)first_bad,
++                  has_finite ? finite_min : 0.0f,
++                  has_finite ? finite_max : 0.0f);
++        set_last_compute_status(GGML_STATUS_FAILED);
++        return false;
++    }
++
+     sd::Tensor<float> tiled_compute(const sd::Tensor<float>& input,
+                                     int n_threads,
+                                     int output_width,
+@@ -173,6 +225,9 @@ protected:
+                 LOG_ERROR("%s", error_message);
+                 return sd::Tensor<float>();
+             }
++            if (decode_graph && !validate_raw_decode_output(output_tile, "decode tile")) {
++                return sd::Tensor<float>();
++            }
+             return output_tile;
+         };
+         const bool original_circular_x = circular_x_enabled;
+@@ -368,6 +423,9 @@ public:
          sd::Tensor<float> input = x;
          sd::Tensor<float> output;
  
@@ -491,7 +573,7 @@ index 3439b02..1b5d742 100644
          if (tiling_params.enabled) {
              const int scale_factor = get_scale_factor();
              int64_t W              = input.shape()[0] * scale_factor;
-@@ -377,6 +380,8 @@ public:
+@@ -377,6 +435,8 @@ public:
              if (!get_tile_sizes(tile_size_w, tile_size_h, tile_overlap, tiling_params, input.shape()[0], input.shape()[1])) {
                  return {};
              }
@@ -500,7 +582,7 @@ index 3439b02..1b5d742 100644
              if (!silent) {
                  LOG_VERBOSE("VAE decode tile size: %dx%d pixels (%dx%d latent)",
                              tile_size_w * scale_factor, tile_size_h * scale_factor, tile_size_w, tile_size_h);
-@@ -403,6 +408,64 @@ public:
+@@ -403,6 +463,64 @@ public:
                                                    tiling_params);
          }
  
@@ -564,6 +646,16 @@ index 3439b02..1b5d742 100644
 +
          if (auto_end) {
              runner_end();
+         }
+@@ -411,6 +529,9 @@ public:
+             LOG_ERROR("vae decode compute failed");
+             return {};
+         }
++        if (!validate_raw_decode_output(output, "decode")) {
++            return {};
++        }
+         if (scale_input) {
+             scale_tensor_to_0_1(&output);
          }
 diff --git a/src/stable-diffusion.cpp b/src/stable-diffusion.cpp
 index 7171f86..a7c0142 100644

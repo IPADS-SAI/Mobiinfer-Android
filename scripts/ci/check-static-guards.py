@@ -7,7 +7,7 @@ Runs two categories of fast, deterministic checks (pure Python, zero external de
    - build.gradle.kts preserves `useLegacyPackaging = true` (required for FastRPC DSP skels)
    - AndroidManifest.xml: every <service> with android:foregroundServiceType has
      android:exported="false"
-   - strings.xml 3-locale parity across values/, values-en/, values-de/: valid XML,
+   - strings.xml locale parity across values/ and all values-*/ overlays: valid XML,
      no duplicate keys, exact key-set parity, and matching printf format specifiers
    - Kotlin JNI visibility (`app/src/main/java/**/*.kt`): zero `internal external fun`
      declarations (prevents Kotlin JNI name mangling)
@@ -22,17 +22,33 @@ Runs two categories of fast, deterministic checks (pure Python, zero external de
    - Sampling defaults parity: exact constant match across C++ `moe_config.h` and
      Kotlin `SamplingTemperature.kt` / `ServerFirstChatBridge.kt` (temperature bounds,
      greedy/interactive top_k, top_p, repeat_penalty, greedy seed, and no divergent min_p)
+   - Workflow YAML integrity (G1): reject multi-line folded non-block `run:` scalars
+     (missing `|` / `>`) and `|| true <cmd>` silent command swallowing in
+     `.github/workflows/*.{yml,yaml}`
+   - Gradle `buildGgmlCpu_v86` hygiene (G10): verify `buildGgmlCpu_v86` stages output
+     under `build/` (not `src/main/jniLibs/`), declares C++/CMake source inputs, and
+     forwards `KLEIDIAI_SRC` for offline builds
+
    - JNI UTF-8 / array safety (G3): forbid raw `NewStringUTF(` and bare
      `Get*ArrayElements(` outside `jni_guard.h` in `Android-App/.../app/src/main/cpp/`
+   - CTest & host test registration (G7): `tests/CMakeLists.txt`,
+     `scripts/run-regression-suite.sh`, and `.github/workflows/regression.yml` share
+     single-source CTest labels (`mobi-l0`/`mobi-asan`), zero orphan `tests/test-*.{cpp,c}`,
+     and all pure-host Hexagon & Android C++ scripts wired into L0
 
 2. Diff-ratchet checks (when --base <ref> or --diff-file <path> is provided; inspects
    ONLY newly added '+' lines so existing code stays green while regressions fail):
-   - No new bare setenv()/unsetenv() in Android-App/.../cpp/ or ggml/src/ggml-hexagon/
+   - No new bare setenv()/unsetenv() in Android cpp, ggml-hexagon, ggml-vulkan,
+     tools/{imagegen,mtmd,server}, src/, common/speculative.cpp, or patches/sdcpp/*.patch
      (require ScopedEnvGuard or explicit `// ci-allow-env` justification)
-   - No new GGML_ABORT() or bare abort() in ggml/src/ggml-hexagon/, tools/server/, or
-     Android-App/.../cpp/ (except inside tests/)
+   - No new raw getenv() across the 5 consolidated runtime trees outside the 8
+     authoritative config convergence modules (or explicit `// ci-allow-env`)
+   - No new atoi()/atol()/atoll() in non-test C/C++ runtime paths or patches/sdcpp/*.patch
+   - No new GGML_ABORT() or bare abort() in runtime paths or patches/sdcpp/*.patch
+     (except inside tests/)
    - No new io_uring_setup / liburing in Android-reachable paths and no unguarded
-     mallopt() without __ANDROID_API__ >= 26 or dlsym("mallopt")
+     mallopt() without active enclosing `#if` (`__ANDROID_API__ >= 26` / non-Android)
+     or local `dlsym("mallopt")`
    - No new this->synchronize() / synchronize() inside llama_context::process_ubatch
      (src/llama-context.cpp)
    - No new unchecked ggml_backend_sched_reserve() calls and no ggml_backend_sched_reserve()
@@ -44,6 +60,9 @@ Runs two categories of fast, deterministic checks (pure Python, zero external de
      `IMAGEGEN_API`, `MOBI_SD_MOE_EXPORT`, `ggml_map_custom*` callbacks, and
      `ggml-hexagon` vtable functions with throwing C++ constructs must have
      top-level `catch (...)` or a containment wrapper (`jni_catch_all*`/`c_abi_catch_all*`)
+   - No new Kotlin `catch (...: Exception|Throwable)` inside suspend/coroutine blocks
+     without rethrowing `CancellationException`, and no new unowned `CoroutineScope(`
+     in Activity/Service classes
 """
 from __future__ import annotations
 
@@ -85,22 +104,185 @@ ENV_PARSER_NO_ATOI_FILES = (
 )
 ATOI_CALL_RE = re.compile(r"(?<![A-Za-z0-9_.>])(?:std::|::)?ato(?:i|l|ll)\s*\(")
 
-KOTLIN_FUN_DECL_RE = re.compile(
-    r"^\s*(?:(?:private|internal|public|protected|override|inline|operator|tailrec|"
-    r"external|actual|expect|infix|open|final|abstract)\s+)*(suspend\s+)?fun\b"
+KOTLIN_CORO_BUILDERS = frozenset({
+    "launch",
+    "async",
+    "withContext",
+    "coroutineScope",
+    "supervisorScope",
+    "runBlocking",
+    "onCompletion",
+    "flow",
+    "channelFlow",
+    "callbackFlow",
+    "produce",
+})
+KOTLIN_FUN_MODIFIERS = frozenset({
+    "private",
+    "internal",
+    "public",
+    "protected",
+    "override",
+    "inline",
+    "noinline",
+    "crossinline",
+    "operator",
+    "tailrec",
+    "external",
+    "actual",
+    "expect",
+    "infix",
+    "open",
+    "final",
+    "abstract",
+    "suspend",
+    "reified",
+})
+KOTLIN_DECL_STARTERS = frozenset({
+    "fun",
+    "val",
+    "var",
+    "class",
+    "interface",
+    "object",
+    "init",
+    "companion",
+    "constructor",
+    "typealias",
+    "enum",
+    "sealed",
+    "data",
+    "annotation",
+    "abstract",
+    "open",
+    "final",
+    "private",
+    "internal",
+    "public",
+    "protected",
+    "override",
+    "suspend",
+    "inline",
+    "external",
+    "actual",
+    "expect",
+    "operator",
+    "infix",
+    "tailrec",
+})
+KOTLIN_EXPR_CONT_AFTER_RBRACE = frozenset({
+    "else",
+    "catch",
+    "finally",
+    ".",
+    "?.",
+    "?:",
+    "&&",
+    "||",
+    "+",
+    "-",
+    "*",
+    "/",
+    "%",
+    "in",
+    "as",
+    "is",
+    "to",
+    "and",
+    "or",
+    "xor",
+    "==",
+    "!=",
+    "===",
+    "!==",
+    "<",
+    ">",
+    "<=",
+    ">=",
+    "!!",
+    ")",
+    ",",
+})
+KOTLIN_EXPR_LINE_CONT_PREV = frozenset({
+    "=",
+    ".",
+    "?.",
+    "?:",
+    "(",
+    ",",
+    "&&",
+    "||",
+    "+",
+    "-",
+    "*",
+    "/",
+    "%",
+    "->",
+    "else",
+    "try",
+    "if",
+    "when",
+    "return",
+    "throw",
+})
+KOTLIN_EXPR_LINE_CONT_NEXT = frozenset({
+    ".",
+    "?.",
+    "?:",
+    "else",
+    "catch",
+    "finally",
+    "&&",
+    "||",
+    "{",
+    "(",
+    "+",
+    "-",
+    "*",
+    "/",
+    "%",
+})
+KOTLIN_TOKEN_RE = re.compile(
+    r"===|!==|==|!=|<=|>=|->|\?\.|\?:|\|\||&&|!!|[A-Za-z_][A-Za-z0-9_]*|[{}()\[\];=.<>@:,+\-*/%?]"
 )
-KOTLIN_CORO_BUILDER_RE = re.compile(
-    r"\b(?:launch|async|withContext|coroutineScope|supervisorScope|runBlocking|"
-    r"onCompletion|flow|channelFlow|callbackFlow|produce)\s*(?:<[^>]*>)?\s*(?:\(|(?=\{))"
+KOTLIN_BROAD_CATCH_RE = re.compile(
+    r"\bcatch\s*\(\s*[A-Za-z_][A-Za-z0-9_]*\s*:\s*(?:[A-Za-z0-9_.]+\.)?(?:Exception|Throwable)\b"
 )
-KOTLIN_BARE_RUN_CATCHING_RE = re.compile(
-    r"(?<![A-Za-z0-9_@])runCatching\s*(?:<[^>]*>)?\s*[\(\{]"
+KOTLIN_CANCEL_CATCH_RE = re.compile(
+    r"\bcatch\s*\(\s*[A-Za-z_][A-Za-z0-9_]*\s*:\s*(?:[A-Za-z0-9_.]+\.)?CancellationException\b"
+)
+ALLOW_CATCH_CANCEL_COMMENT_RE = re.compile(r"//[^\n]*\bci-allow-catch-cancellation\b")
+KOTLIN_COROUTINE_SCOPE_CTOR_RE = re.compile(
+    r"(?<![A-Za-z0-9_.])CoroutineScope\s*\("
+)
+ALLOW_CORO_SCOPE_COMMENT_RE = re.compile(r"//[^\n]*\bci-allow-coroutine-scope\b")
+KOTLIN_ACTIVITY_OR_SERVICE_CLASS_RE = re.compile(
+    r"\bclass\s+[A-Za-z_][A-Za-z0-9_]*(?:<[^>]*>)?\s*(?:\([^)]*\))?\s*:\s*[^\n{]*\b"
+    r"(?:AppCompatActivity|ComponentActivity|FragmentActivity|Activity|LifecycleService|Service)\b"
 )
 
 BARE_SETENV_RE = re.compile(
     r"(?<![A-Za-z0-9_.>])(?:std::|::)?(?:setenv|unsetenv)\s*\("
 )
+RAW_GETENV_RE = re.compile(
+    r"(?<![A-Za-z0-9_.>])(?:std::|::)?getenv\s*\("
+)
 ALLOW_ENV_COMMENT_RE = re.compile(r"//[^\n]*\bci-allow-env\b")
+
+# The 8 authoritative single-point config convergence modules across the 5 runtime trees
+# (see docs/runtime-env-reference.md).
+CONFIG_CONVERGENCE_GETENV_FILES = frozenset({
+    "ggml/src/ggml-hexagon/ggml-hexagon-config.h",
+    "ggml/src/ggml-hexagon/ggml-hexagon-config.cpp",
+    "src/llama-context-config.h",
+    "src/llama-kv-config.h",
+    "src/llama-moe-env.h",
+    "src/llama-moe-env.cpp",
+    "src/llama-model-config.h",
+    "Android-App/MobiInfer-Android/app/src/main/cpp/android_env_guard.h",
+    "tools/server/server-runtime-config.h",
+    "common/common-runtime-config.h",
+})
 
 NEW_ABORT_RE = re.compile(
     r"(?<![A-Za-z0-9_.>])(?:GGML_ABORT|(?:std::|::)?abort)\s*\("
@@ -110,13 +292,83 @@ IO_URING_RE = re.compile(
     r"\b(?:io_uring_setup|io_uring_queue_init)\s*\("
     r"|#\s*include\s*<(?:liburing|linux/io_uring)\.h>"
 )
-NON_ANDROID_GUARD_RE = re.compile(
-    r"#\s*(?:if\s+[^/\n]*!\s*defined\s*\(\s*__ANDROID__\s*\)|ifndef\s+__ANDROID__\b)"
-)
 
 MALLOPT_CALL_RE = re.compile(r"(?<![A-Za-z0-9_.>])(?:std::|::)?mallopt\s*\(")
-ANDROID_API26_GUARD_RE = re.compile(r"__ANDROID_API__\s*>=\s*26\b")
+ANDROID_API26_GUARD_RE = re.compile(
+    r"__ANDROID_API__\s*(?:>=\s*26|>\s*25)\b"
+)
 DLSYM_MALLOPT_RE = re.compile(r"\bdlsym\s*\([^;\n]*[\"']mallopt[\"']")
+
+PP_DIRECTIVE_RE = re.compile(r"^\s*#\s*(if|ifdef|ifndef|elif|else|endif)\b(.*)$")
+NOT_DEFINED_ANDROID_RE = re.compile(r"!\s*(?:defined\s*\(\s*__ANDROID__\s*\)|defined\s+__ANDROID__\b)")
+
+# Upstream llama.cpp tests registered in tests/CMakeLists.txt that are intentionally
+# outside MobiInfer's curated `mobi-l0` CTest suite (and not already labeled model/python
+# or gated by test-download-model fixtures). Any new MobiInfer CTest not in MOBI_L0_CTESTS
+# will fail G7 unless registered in MOBI_L0_CTESTS or explicitly labeled model/python.
+UPSTREAM_NON_L0_CTESTS = frozenset({
+    "test-alloc",
+    "test-arg-parser",
+    "test-backend-ops",
+    "test-barrier",
+    "test-c",
+    "test-chat-auto-parser",
+    "test-chat-peg-parser",
+    "test-chat-template",
+    "test-gguf",
+    "test-grammar-integration",
+    "test-grammar-llguidance",
+    "test-grammar-parser",
+    "test-jinja",
+    "test-json-partial",
+    "test-json-schema-to-grammar",
+    "test-llama-archs",
+    "test-llama-grammar",
+    "test-log",
+    "test-mtmd-c-api",
+    "test-opt",
+    "test-peg-parser",
+    "test-quantize-fns",
+    "test-quantize-perf",
+    "test-quantize-q1-0-weighted",
+    "test-reasoning-budget",
+    "test-regex-partial",
+    "test-rope",
+    "test-sampling",
+    "test-tokenizer-0-bert-bge",
+    "test-tokenizer-0-command-r",
+    "test-tokenizer-0-deepseek-coder",
+    "test-tokenizer-0-deepseek-llm",
+    "test-tokenizer-0-falcon",
+    "test-tokenizer-0-gemma-4",
+    "test-tokenizer-0-gpt-2",
+    "test-tokenizer-0-llama-bpe",
+    "test-tokenizer-0-llama-spm",
+    "test-tokenizer-0-mpt",
+    "test-tokenizer-0-phi-3",
+    "test-tokenizer-0-qwen2",
+    "test-tokenizer-0-qwen35",
+    "test-tokenizer-0-refact",
+    "test-tokenizer-0-starcoder",
+    "test-tokenizer-1-llama-spm",
+    "test-tokenizers-ggml-vocabs",
+})
+
+# Upstream-only dead/superseded or slow-disabled source files under tests/ intentionally not registered in CMake.
+UPSTREAM_UNWIRED_TEST_SOURCES = frozenset({
+    "test-chat-parser.cpp",
+    "test-double-float.cpp",
+})
+
+HEXAGON_SIM_SCRIPT_RE = re.compile(
+    r"hexagon-clang|hexagon-sim|HEXAGON_SDK|HEXAGON_TOOLS|QURT|hvx-sim"
+)
+SDCPP_SUBMODULE_SCRIPT_RE = re.compile(
+    r"prepare-sdcpp|stable-diffusion\.cpp"
+)
+HARDCODED_CTEST_REGEX_RE = re.compile(
+    r"""(?:DEFAULT_CTEST_REGEX|REGEX)\s*=\s*['"]\^test-\("""
+)
 
 CONTEXT_METHOD_HDR_RE = re.compile(
     r"^[^\s#/{}][^\n]*\bllama_context::([A-Za-z_][A-Za-z0-9_]*)\s*\("
@@ -138,6 +390,10 @@ CHECKED_PREV_LINE_END_RE = re.compile(
 QUANT_INT32_NB_RE = re.compile(
     r"\b(?:const\s+)?(?:(?:unsigned|signed)\s+)?(?:int|int32_t|uint32_t)\s+nb\s*=\s*[^;\n]*/\s*(?:qk|QK[A-Z0-9_]*)\b"
 )
+
+YAML_RUN_KEY_RE = re.compile(r"^(\s*)(?:-\s+)?run\s*:(.*)$")
+YAML_BLOCK_SCALAR_RE = re.compile(r"^[|>][-+]?\d*(?:\s+#.*)?$")
+YAML_OR_TRUE_SWALLOW_RE = re.compile(r"\|\|\s*true\s+(?![#;|&)\n])[^\s#;|&)]")
 
 RAW_NEW_STRING_UTF_RE = re.compile(r"\bNewStringUTF\s*\(")
 RAW_GET_ARRAY_ELEMENTS_RE = re.compile(
@@ -503,7 +759,13 @@ def _is_disallowed_recyclerview_tag(tag: str) -> bool:
 def check_layout_recyclerview_in_scrollview(repo_root: Path) -> List[Violation]:
     res_dir = repo_root / "Android-App/MobiInfer-Android/app/src/main/res"
     if not res_dir.is_dir():
-        return []
+        return [
+            Violation(
+                "layout_recyclerview_in_scrollview",
+                "Android-App/MobiInfer-Android/app/src/main/res",
+                "directory not found",
+            )
+        ]
 
     violations: List[Violation] = []
     height_attr = f"{ANDROID_NS}layout_height"
@@ -515,6 +777,14 @@ def check_layout_recyclerview_in_scrollview(repo_root: Path) -> List[Violation]:
         if d.is_dir() and (d.name == "layout" or d.name.startswith("layout-"))
         for p in d.glob("*.xml")
     )
+    if not layout_files:
+        return [
+            Violation(
+                "layout_recyclerview_in_scrollview",
+                "Android-App/MobiInfer-Android/app/src/main/res",
+                "no layout XML files found",
+            )
+        ]
 
     for path in layout_files:
         rel = path.relative_to(repo_root).as_posix()
@@ -570,6 +840,9 @@ def check_env_parser_no_atoi(repo_root: Path) -> List[Violation]:
     for rel in ENV_PARSER_NO_ATOI_FILES:
         path = repo_root / rel
         if not path.is_file():
+            violations.append(
+                Violation("env_parser_no_atoi", rel, "file not found")
+            )
             continue
         text = strip_c_like_comments_full(path.read_text(encoding="utf-8", errors="replace"))
         for lineno, line in enumerate(text.splitlines(), 1):
@@ -653,61 +926,362 @@ def _strip_kotlin_comments_and_strings(text: str) -> str:
     return "".join(out)
 
 
+def _tokenize_kotlin(cleaned: str) -> List[Tuple[int, str]]:
+    """Tokenize comment/string-stripped Kotlin text into (1-based lineno, token_text) pairs."""
+    tokens: List[Tuple[int, str]] = []
+    for lineno, line in enumerate(cleaned.splitlines(), 1):
+        for m in KOTLIN_TOKEN_RE.finditer(line):
+            tokens.append((lineno, m.group(0)))
+    return tokens
+
+
+def _skip_balanced_tokens(
+    tokens: Sequence[Tuple[int, str]], start_idx: int, open_tok: str, close_tok: str
+) -> Optional[int]:
+    """Return index of matching `close_tok` starting at `start_idx` (where tokens[start_idx][1] == open_tok)."""
+    n = len(tokens)
+    if start_idx >= n or tokens[start_idx][1] != open_tok:
+        return None
+    depth = 1
+    i = start_idx + 1
+    while i < n and depth > 0:
+        t = tokens[i][1]
+        if t == open_tok:
+            depth += 1
+        elif t == close_tok:
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return None
+
+
+def _is_fun_suspend(tokens: Sequence[Tuple[int, str]], fun_idx: int) -> bool:
+    """Walk backwards over modifiers and annotations preceding `fun` at `fun_idx`."""
+    i = fun_idx - 1
+    while i >= 0:
+        tok = tokens[i][1]
+        if tok == "suspend":
+            return True
+        if tok in KOTLIN_FUN_MODIFIERS:
+            i -= 1
+            continue
+        # Skip annotation arguments like `@Suppress("UNUSED")`
+        if tok == ")":
+            depth = 1
+            j = i - 1
+            while j >= 0 and depth > 0:
+                if tokens[j][1] == ")":
+                    depth += 1
+                elif tokens[j][1] == "(":
+                    depth -= 1
+                j -= 1
+            # Expect `@AnnName` immediately before `(`
+            if j >= 1 and tokens[j - 1][1] == "@":
+                i = j - 2
+                continue
+            break
+        # Skip bare annotation like `@JvmStatic` or `@OptIn`
+        if i >= 1 and tokens[i - 1][1] == "@":
+            i -= 2
+            continue
+        break
+    return False
+
+
+def _scan_kotlin_fun_body_start(
+    tokens: Sequence[Tuple[int, str]], fun_idx: int
+) -> Tuple[Optional[str], Optional[int]]:
+    """Classify the body start of `fun` at `fun_idx` as ('brace', idx), ('expr', idx), or (None, None).
+
+    Bodyless declarations (e.g., interface / abstract `suspend fun`) return (None, None)
+    without leaking scope past the declaration.
+    """
+    n = len(tokens)
+    if fun_idx + 1 < n and tokens[fun_idx + 1][1] == "interface":
+        return None, None
+
+    i = fun_idx + 1
+    seen_params = False
+    last_lineno = tokens[fun_idx][0]
+
+    # Skip optional generic type parameter list `<T : Foo>` before receiver/name.
+    if i < n and tokens[i][1] == "<":
+        end_ang = _skip_balanced_tokens(tokens, i, "<", ">")
+        if end_ang is None:
+            return None, None
+        last_lineno = tokens[end_ang][0]
+        i = end_ang + 1
+
+    while i < n:
+        ln, tok = tokens[i]
+        if tok == "(":
+            end_par = _skip_balanced_tokens(tokens, i, "(", ")")
+            if end_par is None:
+                return None, None
+            if not seen_params:
+                seen_params = True
+            last_lineno = tokens[end_par][0]
+            i = end_par + 1
+            continue
+        if tok == "<":
+            end_ang = _skip_balanced_tokens(tokens, i, "<", ">")
+            if end_ang is not None:
+                last_lineno = tokens[end_ang][0]
+                i = end_ang + 1
+                continue
+        if tok == "{":
+            if seen_params:
+                return "brace", i
+            return None, None
+        if tok == "=":
+            if seen_params:
+                return "expr", i
+            return None, None
+        if tok in ("}", ";"):
+            return None, None
+        if seen_params:
+            if tok in KOTLIN_DECL_STARTERS:
+                return None, None
+            if tok == "@" and ln > last_lineno:
+                return None, None
+        last_lineno = ln
+        i += 1
+    return None, None
+
+
+def _scan_kotlin_coro_builder_brace(
+    tokens: Sequence[Tuple[int, str]], builder_idx: int
+) -> Optional[int]:
+    """Return the token index of the trailing `{` owned by a coroutine builder call, or None.
+
+    Distinguishes coroutine builders with a trailing lambda (`scope.launch(...) { ... }`,
+    `scope.launch(CoroutineExceptionHandler { ... }) { ... }`) from plain calls without a
+    trailing block (e.g., `ActivityResultLauncher.launch(permission)`).
+    """
+    n = len(tokens)
+    if builder_idx > 0 and tokens[builder_idx - 1][1] in (
+        "@",
+        "fun",
+        "val",
+        "var",
+        "class",
+        "object",
+        "interface",
+        "typealias",
+    ):
+        return None
+
+    i = builder_idx + 1
+    # Skip optional generic type arguments `<T>`
+    if i < n and tokens[i][1] == "<":
+        end_ang = _skip_balanced_tokens(tokens, i, "<", ">")
+        if end_ang is None:
+            return None
+        i = end_ang + 1
+
+    if i < n and tokens[i][1] == "{":
+        return i
+    if i < n and tokens[i][1] == "(":
+        end_par = _skip_balanced_tokens(tokens, i, "(", ")")
+        if end_par is None:
+            return None
+        nxt = end_par + 1
+        if nxt < n and tokens[nxt][1] == "{":
+            return nxt
+    return None
+
+
+def _analyze_kotlin_coro_scopes_detailed(text: str) -> Tuple[List[int], set[int], set[int]]:
+    """Scan Kotlin source for coroutine scopes, bare runCatching calls, and coro catch lines.
+
+    Returns (bad_run_catching_lines, coro_scope_lines, coro_catch_lines) (all 1-based).
+    Uses a lookahead token pass so:
+      - plain non-block `.launch(arg)` calls (e.g., ActivityResultLauncher) never leak scope;
+      - bodyless interface/abstract `suspend fun` declarations never leak past `}` or into
+        subsequent classes;
+      - coroutine builders with lambdas inside `(...)` (e.g., CoroutineExceptionHandler { ... })
+        only mark the true trailing coroutine body `{ ... }`;
+      - multi-branch expression-body `suspend fun` (`= if/else`, `= try/catch/finally`, `= when`)
+        stays inside coroutine scope across all branches.
+    """
+    cleaned = _strip_kotlin_comments_and_strings(text)
+    tokens = _tokenize_kotlin(cleaned)
+    n = len(tokens)
+
+    # Pre-tag exact `{` and `=` token indices that introduce coroutine/non-coroutine scopes.
+    brace_scope_override: Dict[int, bool] = {}
+    expr_body_start: Dict[int, bool] = {}
+
+    for idx, (_, tok) in enumerate(tokens):
+        if tok == "fun":
+            kind, target_idx = _scan_kotlin_fun_body_start(tokens, idx)
+            if kind == "brace" and target_idx is not None:
+                brace_scope_override[target_idx] = _is_fun_suspend(tokens, idx)
+            elif kind == "expr" and target_idx is not None:
+                expr_body_start[target_idx] = _is_fun_suspend(tokens, idx)
+        elif tok in KOTLIN_CORO_BUILDERS:
+            brace_idx = _scan_kotlin_coro_builder_brace(tokens, idx)
+            if brace_idx is not None:
+                brace_scope_override[brace_idx] = True
+
+    bad_lines: List[int] = []
+    coro_lines: set[int] = set()
+    coro_catch_lines: set[int] = set()
+    # Unified LIFO scope stack:
+    #   ("brace", Optional[bool])
+    #   ("expr", base_brace_depth: int, base_paren_depth: int, is_coro: bool)
+    frames: List[Tuple[str, object]] = []
+    brace_depth = 0
+    paren_depth = 0
+    paren_is_cond_stack: List[bool] = []
+    prev_was_cond_rparen = False
+
+    def is_currently_coro() -> bool:
+        for fkind, fdata in reversed(frames):
+            if fkind == "brace":
+                if fdata is True:
+                    return True
+                if fdata is False:
+                    return False
+            else:
+                _, _, is_coro = fdata  # type: ignore[misc]
+                return bool(is_coro)
+        return False
+
+    def pop_finished_expr_frames_before(
+        cur_ln: int, prev_ln: int, prev_tok: str, cur_tok: str, after_cond_rparen: bool
+    ) -> None:
+        while frames and frames[-1][0] == "expr":
+            base_bd, base_pd, _ = frames[-1][1]  # type: ignore[misc]
+            if brace_depth > base_bd or paren_depth > base_pd:
+                break
+            if brace_depth < base_bd or cur_tok in ("}", ";"):
+                frames.pop()
+                continue
+            if cur_tok in KOTLIN_DECL_STARTERS:
+                frames.pop()
+                continue
+            if cur_ln > prev_ln:
+                if (
+                    not after_cond_rparen
+                    and prev_tok not in KOTLIN_EXPR_LINE_CONT_PREV
+                    and cur_tok not in KOTLIN_EXPR_LINE_CONT_NEXT
+                ):
+                    frames.pop()
+                    continue
+            break
+
+    prev_ln = 0
+    prev_tok = ""
+    for idx, (lineno, tok) in enumerate(tokens):
+        pop_finished_expr_frames_before(lineno, prev_ln, prev_tok, tok, prev_was_cond_rparen)
+        prev_was_cond_rparen = False
+
+        if idx in expr_body_start:
+            is_coro = expr_body_start[idx]
+            frames.append(("expr", (brace_depth, paren_depth, is_coro)))
+            if is_coro:
+                coro_lines.add(lineno)
+            prev_ln, prev_tok = lineno, tok
+            continue
+
+        if tok == "{":
+            brace_depth += 1
+            override = brace_scope_override.get(idx)
+            frames.append(("brace", override))
+            if override is True or (override is None and is_currently_coro()):
+                coro_lines.add(lineno)
+            prev_ln, prev_tok = lineno, tok
+            continue
+
+        if tok == "}":
+            # Pop any inner expr frames belonging to this brace level, then the brace frame itself.
+            while frames and frames[-1][0] == "expr":
+                frames.pop()
+            if frames and frames[-1][0] == "brace":
+                frames.pop()
+            brace_depth = max(0, brace_depth - 1)
+            # If closing this `{ ... }` returned to an outer expr-body's base depth, keep the expr
+            # frame alive ONLY if the immediately following token continues the expression
+            # (e.g., `else`, `catch`, `finally`, `.`, `?.`, `?:`, binary operator).
+            next_tok = tokens[idx + 1][1] if idx + 1 < n else ""
+            while frames and frames[-1][0] == "expr":
+                base_bd, base_pd, _ = frames[-1][1]  # type: ignore[misc]
+                if brace_depth == base_bd and paren_depth == base_pd:
+                    if next_tok not in KOTLIN_EXPR_CONT_AFTER_RBRACE:
+                        frames.pop()
+                        continue
+                break
+            prev_ln, prev_tok = lineno, tok
+            continue
+
+        if tok == "(":
+            paren_depth += 1
+            paren_is_cond_stack.append(prev_tok in ("if", "when", "while"))
+        elif tok == ")":
+            paren_depth = max(0, paren_depth - 1)
+            prev_was_cond_rparen = paren_is_cond_stack.pop() if paren_is_cond_stack else False
+
+        in_coro = is_currently_coro()
+        if in_coro:
+            coro_lines.add(lineno)
+            if tok == "catch":
+                coro_catch_lines.add(lineno)
+            if (
+                tok == "runCatching"
+                and (idx == 0 or tokens[idx - 1][1] != "@")
+            ):
+                # Check that `runCatching` is called (with optional `<...>` then `(` or `{`).
+                j = idx + 1
+                if j < n and tokens[j][1] == "<":
+                    end_ang = _skip_balanced_tokens(tokens, j, "<", ">")
+                    if end_ang is not None:
+                        j = end_ang + 1
+                if j < n and tokens[j][1] in ("(", "{"):
+                    if not bad_lines or bad_lines[-1] != lineno:
+                        bad_lines.append(lineno)
+
+        prev_ln, prev_tok = lineno, tok
+
+    return bad_lines, coro_lines, coro_catch_lines
+
+
+def _analyze_kotlin_coro_scopes(text: str) -> Tuple[List[int], set[int]]:
+    """Return (bad_run_catching_lines, coro_scope_lines) using 1-based line numbers."""
+    bad_lines, coro_lines, _ = _analyze_kotlin_coro_scopes_detailed(text)
+    return bad_lines, coro_lines
+
+
 def _find_kotlin_suspend_run_catching(text: str) -> List[int]:
     """Return 1-based line numbers of bare runCatching inside suspend/coroutine blocks."""
-    cleaned = _strip_kotlin_comments_and_strings(text)
-    bad_lines: List[int] = []
-    depth = 0
-    # Stack entries: (brace_depth, is_coro_scope: Optional[bool])
-    # True = suspend fun / coroutine builder; False = non-suspend fun; None = neutral block
-    stack: List[Tuple[int, Optional[bool]]] = []
-    pending_scope: Optional[bool] = None
-
-    for lineno, line in enumerate(cleaned.splitlines(), 1):
-        m_fun = KOTLIN_FUN_DECL_RE.match(line)
-        if m_fun:
-            pending_scope = bool(m_fun.group(1))
-        elif KOTLIN_CORO_BUILDER_RE.search(line):
-            pending_scope = True
-
-        if KOTLIN_BARE_RUN_CATCHING_RE.search(line):
-            in_coro = False
-            if m_fun:
-                in_coro = bool(m_fun.group(1))
-            else:
-                for _, is_coro in reversed(stack):
-                    if is_coro is True:
-                        in_coro = True
-                        break
-                    if is_coro is False:
-                        in_coro = False
-                        break
-            if in_coro:
-                bad_lines.append(lineno)
-
-        for ch in line:
-            if ch == "{":
-                depth += 1
-                stack.append((depth, pending_scope))
-                pending_scope = None
-            elif ch == "}":
-                while stack and stack[-1][0] >= depth:
-                    stack.pop()
-                depth = max(0, depth - 1)
-
-        if pending_scope is not None and "=" in line and "{" not in line and m_fun:
-            pending_scope = None
-
+    bad_lines, _ = _analyze_kotlin_coro_scopes(text)
     return bad_lines
 
 
 def check_kotlin_suspend_run_catching(repo_root: Path) -> List[Violation]:
     java_dir = repo_root / "Android-App/MobiInfer-Android/app/src/main/java"
     if not java_dir.is_dir():
-        return []
+        return [
+            Violation(
+                "kotlin_suspend_run_catching",
+                "Android-App/MobiInfer-Android/app/src/main/java",
+                "directory not found",
+            )
+        ]
+
+    kt_files = sorted(java_dir.rglob("*.kt"))
+    if not kt_files:
+        return [
+            Violation(
+                "kotlin_suspend_run_catching",
+                "Android-App/MobiInfer-Android/app/src/main/java",
+                "no Kotlin source files found",
+            )
+        ]
 
     violations: List[Violation] = []
-    for path in sorted(java_dir.rglob("*.kt")):
+    for path in kt_files:
         rel = path.relative_to(repo_root).as_posix()
         text = path.read_text(encoding="utf-8", errors="replace")
         for lineno in _find_kotlin_suspend_run_catching(text):
@@ -731,8 +1305,13 @@ def check_sampling_defaults_parity(repo_root: Path) -> List[Violation]:
     cpp_path = repo_root / cpp_rel
     temp_path = repo_root / temp_rel
     bridge_path = repo_root / bridge_rel
-    if not (cpp_path.is_file() and temp_path.is_file() and bridge_path.is_file()):
-        return []
+    missing = [
+        Violation("sampling_defaults_parity", rel, "file not found")
+        for rel, path in ((cpp_rel, cpp_path), (temp_rel, temp_path), (bridge_rel, bridge_path))
+        if not path.is_file()
+    ]
+    if missing:
+        return missing
 
     cpp_text = strip_c_like_comments_full(cpp_path.read_text(encoding="utf-8", errors="replace"))
     temp_text = strip_c_like_comments_full(temp_path.read_text(encoding="utf-8", errors="replace"))
@@ -802,6 +1381,634 @@ def check_sampling_defaults_parity(repo_root: Path) -> List[Violation]:
     return violations
 
 
+def _strip_cmake_comments(text: str) -> str:
+    """Strip CMake # line comments while preserving quoted strings and line counts."""
+    out_lines: List[str] = []
+    for line in text.splitlines():
+        in_dq = False
+        escaped = False
+        cut = len(line)
+        for idx, ch in enumerate(line):
+            if escaped:
+                escaped = False
+                continue
+            if ch == "\\" and in_dq:
+                escaped = True
+                continue
+            if ch == '"':
+                in_dq = not in_dq
+                continue
+            if not in_dq and ch == "#":
+                cut = idx
+                break
+        out_lines.append(line[:cut])
+    return "\n".join(out_lines)
+
+
+def _extract_cmake_calls(cmake_no_comments: str, func_names: Iterable[str]) -> List[Tuple[str, str]]:
+    """Return list of (func_name, raw_args_text) for balanced CMake function calls."""
+    names_pat = "|".join(re.escape(fn) for fn in func_names)
+    call_re = re.compile(rf"\b({names_pat})\s*\(")
+    calls: List[Tuple[str, str]] = []
+    n = len(cmake_no_comments)
+    pos = 0
+    while True:
+        m = call_re.search(cmake_no_comments, pos)
+        if not m:
+            break
+        fn_name = m.group(1)
+        start = m.end()
+        depth = 1
+        in_dq = False
+        escaped = False
+        i = start
+        while i < n and depth > 0:
+            ch = cmake_no_comments[i]
+            if escaped:
+                escaped = False
+            elif ch == "\\" and in_dq:
+                escaped = True
+            elif ch == '"':
+                in_dq = not in_dq
+            elif not in_dq:
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+            i += 1
+        calls.append((fn_name, cmake_no_comments[start : i - 1]))
+        pos = i
+    return calls
+
+
+def _cmake_tokens(raw_args: str) -> List[str]:
+    tokens = re.findall(r'"[^"]*"|\S+', raw_args)
+    return [t[1:-1] if len(t) >= 2 and t[0] == '"' and t[-1] == '"' else t for t in tokens]
+
+
+def _parse_cmake_list_var(cmake_no_comments: str, var_name: str) -> Optional[List[str]]:
+    """Return ordered tokens from `set(<var_name> ...)` plus `list(APPEND <var_name> ...)`."""
+    found = False
+    items: List[str] = []
+    for fn, raw_args in _extract_cmake_calls(cmake_no_comments, ("set", "list")):
+        toks = _cmake_tokens(raw_args)
+        if fn == "set" and toks and toks[0] == var_name:
+            found = True
+            items = toks[1:]
+        elif fn == "list" and len(toks) >= 2 and toks[0] == "APPEND" and toks[1] == var_name:
+            found = True
+            items.extend(toks[2:])
+    return items if found else None
+
+
+def _parse_registered_ctests(cmake_no_comments: str) -> Tuple[Dict[str, str], set[str]]:
+    """Parse registered CTest names -> label and fixture-gated CTest names from tests/CMakeLists.txt."""
+    body = re.sub(
+        r"\bfunction\s*\([^)]*\).*?\bendfunction\s*\([^)]*\)",
+        "",
+        cmake_no_comments,
+        flags=re.S | re.I,
+    )
+    tests: Dict[str, str] = {}
+    fixture_tests: set[str] = set()
+
+    # Track foreach expansions used in tests/CMakeLists.txt
+    moe_runtime_cases = _parse_cmake_list_var(body, "moe_runtime_cases") or []
+    foreach_vars: Dict[str, List[str]] = {}
+    for _, raw_args in _extract_cmake_calls(body, ("foreach",)):
+        toks = _cmake_tokens(raw_args)
+        if len(toks) >= 4 and toks[1] == "IN" and toks[2] == "ITEMS":
+            foreach_vars[toks[0]] = toks[3:]
+        elif len(toks) >= 2 and toks[1] != "IN":
+            foreach_vars[toks[0]] = toks[1:]
+
+    # Track one-off `set(LLAMA_TEST_NAME ...)` and `get_filename_component(TEST_TARGET ... NAME_WE)`
+    simple_vars: Dict[str, str] = {}
+    for fn, raw_args in _extract_cmake_calls(
+        body,
+        ("set", "get_filename_component", "llama_build_and_test", "llama_test", "llama_test_cmd", "add_test", "set_tests_properties"),
+    ):
+        toks = _cmake_tokens(raw_args)
+        if not toks:
+            continue
+        if fn == "set" and len(toks) == 2 and toks[0] in ("LLAMA_TEST_NAME", "TEST_TARGET"):
+            simple_vars[toks[0]] = toks[1]
+            continue
+        if fn == "get_filename_component" and len(toks) >= 3 and toks[0] == "TEST_TARGET" and toks[2] == "NAME_WE":
+            simple_vars["TEST_TARGET"] = Path(toks[1]).stem
+            continue
+        if fn == "set_tests_properties":
+            if "PROPERTIES" in toks:
+                pidx = toks.index("PROPERTIES")
+                prop_tokens = toks[pidx + 1 :]
+                if "FIXTURES_REQUIRED" in prop_tokens or "FIXTURES_SETUP" in prop_tokens:
+                    for tname in toks[:pidx]:
+                        fixture_tests.add(tname)
+            continue
+
+        label = "main"
+        if "LABEL" in toks:
+            lidx = toks.index("LABEL")
+            if lidx + 1 < len(toks):
+                label = toks[lidx + 1]
+
+        raw_name = ""
+        if fn == "add_test":
+            if "NAME" in toks:
+                nidx = toks.index("NAME")
+                if nidx + 1 < len(toks):
+                    raw_name = toks[nidx + 1]
+            else:
+                raw_name = toks[0]
+        elif "NAME" in toks:
+            nidx = toks.index("NAME")
+            if nidx + 1 < len(toks):
+                raw_name = toks[nidx + 1]
+        elif fn == "llama_build_and_test":
+            raw_name = simple_vars.pop("LLAMA_TEST_NAME", Path(toks[0]).stem)
+        elif fn == "llama_test":
+            raw_name = toks[0]
+
+        if not raw_name:
+            continue
+
+        # Expand known template variables (${probe}, ${test}, ${TEST_TARGET}, test-load-mode-${mode})
+        if raw_name == "${probe}":
+            for case in moe_runtime_cases:
+                tests[f"test-moe-{case}"] = label
+        elif raw_name == "${TEST_TARGET}" and "TEST_TARGET" in simple_vars:
+            tests[simple_vars["TEST_TARGET"]] = label
+        elif "${" in raw_name:
+            m_var = re.search(r"\$\{([A-Za-z0-9_]+)\}", raw_name)
+            if m_var and m_var.group(1) in foreach_vars:
+                vname = m_var.group(1)
+                for val in foreach_vars[vname]:
+                    tests[raw_name.replace(f"${{{vname}}}", val)] = label
+        else:
+            tests[raw_name] = label
+
+    return tests, fixture_tests
+
+
+def _parse_bash_array(script_text: str, array_name: str) -> Optional[List[str]]:
+    m = re.search(
+        rf"^\s*{re.escape(array_name)}=\((.*?)\n\s*\)",
+        script_text,
+        re.M | re.S,
+    )
+    if not m:
+        return None
+    items: List[str] = []
+    for raw_line in m.group(1).splitlines():
+        code = raw_line.split("#", 1)[0].strip()
+        if not code:
+            continue
+        for tok in code.split():
+            items.append(tok.strip("\"'"))
+    return items
+
+
+def check_ctest_and_host_test_registration(repo_root: Path) -> List[Violation]:
+    """G7: Enforce single-source CTest labels, zero orphan host CTests, and L0 host script wiring."""
+    violations: List[Violation] = []
+    cmake_rel = "tests/CMakeLists.txt"
+    reg_rel = "scripts/run-regression-suite.sh"
+    wf_rel = ".github/workflows/regression.yml"
+    sdcpp_wf_rel = ".github/workflows/sdcpp-imagegen.yml"
+
+    cmake_path = repo_root / cmake_rel
+    reg_path = repo_root / reg_rel
+    wf_path = repo_root / wf_rel
+    for rel, path in ((cmake_rel, cmake_path), (reg_rel, reg_path), (wf_rel, wf_path)):
+        if not path.is_file():
+            violations.append(Violation("ctest_and_host_test_registration", rel, "file not found"))
+    if violations:
+        return violations
+
+    cmake_raw = cmake_path.read_text(encoding="utf-8", errors="replace")
+    cmake_clean = _strip_cmake_comments(cmake_raw)
+    reg_text = reg_path.read_text(encoding="utf-8", errors="replace")
+    wf_text = wf_path.read_text(encoding="utf-8", errors="replace")
+
+    # 1. Verify single-source CTest label selector (no dual drifting ^test-(...) regexes).
+    if HARDCODED_CTEST_REGEX_RE.search(reg_text):
+        violations.append(
+            Violation(
+                "ctest_and_host_test_registration",
+                reg_rel,
+                "hardcoded `DEFAULT_CTEST_REGEX='^test-(...'` forbidden; use CTest label `mobi-l0`",
+            )
+        )
+    if "mobi-l0" not in reg_text or not re.search(r"DEFAULT_CTEST_LABEL\s*=\s*['\"]\^?mobi-l0\$?['\"]", reg_text):
+        violations.append(
+            Violation(
+                "ctest_and_host_test_registration",
+                reg_rel,
+                "missing `DEFAULT_CTEST_LABEL='^mobi-l0$'` single-source CTest label selector",
+            )
+        )
+    if HARDCODED_CTEST_REGEX_RE.search(wf_text):
+        violations.append(
+            Violation(
+                "ctest_and_host_test_registration",
+                wf_rel,
+                "hardcoded `REGEX='^test-(...'` forbidden; select ASan tests via CTest label `mobi-asan`",
+            )
+        )
+    if "mobi-asan" not in wf_text:
+        violations.append(
+            Violation(
+                "ctest_and_host_test_registration",
+                wf_rel,
+                "missing `mobi-asan` CTest label selector in host-asan-ubsan job",
+            )
+        )
+
+    # 2. Verify MOBI_L0_CTESTS & MOBI_L0_NO_ASAN_CTESTS integrity in tests/CMakeLists.txt.
+    l0_list = _parse_cmake_list_var(cmake_clean, "MOBI_L0_CTESTS")
+    no_asan_list = _parse_cmake_list_var(cmake_clean, "MOBI_L0_NO_ASAN_CTESTS")
+    if not l0_list:
+        violations.append(
+            Violation(
+                "ctest_and_host_test_registration",
+                cmake_rel,
+                "missing non-empty `set(MOBI_L0_CTESTS ...)` CTest label registry",
+            )
+        )
+        return violations
+    if "LABELS mobi-l0" not in cmake_clean or "LABELS mobi-asan" not in cmake_clean:
+        violations.append(
+            Violation(
+                "ctest_and_host_test_registration",
+                cmake_rel,
+                "tests/CMakeLists.txt must assign both `LABELS mobi-l0` and `LABELS mobi-asan`",
+            )
+        )
+
+    l0_seen: set[str] = set()
+    for name in l0_list:
+        if name in l0_seen:
+            violations.append(
+                Violation(
+                    "ctest_and_host_test_registration",
+                    cmake_rel,
+                    f"duplicate test `{name}` in MOBI_L0_CTESTS",
+                )
+            )
+        l0_seen.add(name)
+
+    if no_asan_list:
+        for name in no_asan_list:
+            if name not in l0_seen:
+                violations.append(
+                    Violation(
+                        "ctest_and_host_test_registration",
+                        cmake_rel,
+                        f"`{name}` in MOBI_L0_NO_ASAN_CTESTS is not listed in MOBI_L0_CTESTS",
+                    )
+                )
+
+    registered_tests, fixture_tests = _parse_registered_ctests(cmake_clean)
+    for name in sorted(l0_seen - set(registered_tests.keys())):
+        violations.append(
+            Violation(
+                "ctest_and_host_test_registration",
+                cmake_rel,
+                f"stale test `{name}` listed in MOBI_L0_CTESTS but not registered as a CTest",
+            )
+        )
+
+    for tname, label in sorted(registered_tests.items()):
+        if tname in l0_seen:
+            continue
+        if label in ("model", "python") or tname in fixture_tests:
+            continue
+        if tname in UPSTREAM_NON_L0_CTESTS:
+            continue
+        violations.append(
+            Violation(
+                "ctest_and_host_test_registration",
+                cmake_rel,
+                f"registered host CTest `{tname}` is not in MOBI_L0_CTESTS "
+                "(add it to MOBI_L0_CTESTS, or label it `model`/`python` if non-offline)",
+            )
+        )
+
+    # 3. Verify zero orphan tests/test-*.{cpp,c} files on disk.
+    tests_dir = repo_root / "tests"
+    if tests_dir.is_dir():
+        for src in sorted(tests_dir.iterdir()):
+            if not src.is_file() or not src.name.startswith("test-") or src.suffix not in (".cpp", ".c"):
+                continue
+            if src.name in UPSTREAM_UNWIRED_TEST_SOURCES:
+                continue
+            if src.name in cmake_clean or src.stem in registered_tests:
+                continue
+            violations.append(
+                Violation(
+                    "ctest_and_host_test_registration",
+                    f"tests/{src.name}",
+                    "orphan test source file not registered in tests/CMakeLists.txt",
+                )
+            )
+
+    # 4. Verify pure-host Hexagon and Android C++ scripts are wired into L0.
+    hex_dir = repo_root / "ggml/src/ggml-hexagon/tests"
+    hex_registered = _parse_bash_array(reg_text, "HEXAGON_HOST_TEST_SCRIPTS")
+    if hex_registered is None:
+        violations.append(
+            Violation(
+                "ctest_and_host_test_registration",
+                reg_rel,
+                "missing `HEXAGON_HOST_TEST_SCRIPTS=(...)` array",
+            )
+        )
+    elif not hex_dir.is_dir():
+        violations.append(
+            Violation(
+                "ctest_and_host_test_registration",
+                "ggml/src/ggml-hexagon/tests",
+                "directory not found",
+            )
+        )
+    else:
+        hex_reg_set = set(hex_registered)
+        for rel in sorted(hex_reg_set):
+            if not (repo_root / rel).is_file():
+                violations.append(
+                    Violation(
+                        "ctest_and_host_test_registration",
+                        reg_rel,
+                        f"HEXAGON_HOST_TEST_SCRIPTS references missing file `{rel}`",
+                    )
+                )
+        sdcpp_wf_text = (
+            (repo_root / sdcpp_wf_rel).read_text(encoding="utf-8", errors="replace")
+            if (repo_root / sdcpp_wf_rel).is_file()
+            else ""
+        )
+        hex_scripts = sorted(hex_dir.glob("run-*.sh"))
+        if not hex_scripts:
+            violations.append(
+                Violation(
+                    "ctest_and_host_test_registration",
+                    "ggml/src/ggml-hexagon/tests",
+                    "no run-*.sh test scripts found",
+                )
+            )
+        for script_path in hex_scripts:
+            rel = script_path.relative_to(repo_root).as_posix()
+            stxt = script_path.read_text(encoding="utf-8", errors="replace")
+            if HEXAGON_SIM_SCRIPT_RE.search(stxt):
+                continue
+            if SDCPP_SUBMODULE_SCRIPT_RE.search(stxt):
+                if script_path.name not in sdcpp_wf_text:
+                    violations.append(
+                        Violation(
+                            "ctest_and_host_test_registration",
+                            rel,
+                            f"sdcpp-dependent Hexagon host script not wired into {sdcpp_wf_rel}",
+                        )
+                    )
+                continue
+            if rel not in hex_reg_set:
+                violations.append(
+                    Violation(
+                        "ctest_and_host_test_registration",
+                        rel,
+                        "pure-host Hexagon test script missing from HEXAGON_HOST_TEST_SCRIPTS in "
+                        f"{reg_rel}",
+                    )
+                )
+
+    android_cpp_dir = repo_root / "Android-App/MobiInfer-Android/app/src/main/cpp/tests"
+    android_cpp_registered = _parse_bash_array(reg_text, "ANDROID_CPP_HOST_TEST_SCRIPTS")
+    if android_cpp_registered is None:
+        violations.append(
+            Violation(
+                "ctest_and_host_test_registration",
+                reg_rel,
+                "missing `ANDROID_CPP_HOST_TEST_SCRIPTS=(...)` array",
+            )
+        )
+    elif not android_cpp_dir.is_dir():
+        violations.append(
+            Violation(
+                "ctest_and_host_test_registration",
+                "Android-App/MobiInfer-Android/app/src/main/cpp/tests",
+                "directory not found",
+            )
+        )
+    else:
+        android_reg_set = set(android_cpp_registered)
+        for rel in sorted(android_reg_set):
+            if not (repo_root / rel).is_file():
+                violations.append(
+                    Violation(
+                        "ctest_and_host_test_registration",
+                        reg_rel,
+                        f"ANDROID_CPP_HOST_TEST_SCRIPTS references missing file `{rel}`",
+                    )
+                )
+        android_scripts = sorted(android_cpp_dir.glob("run-*.sh"))
+        if not android_scripts:
+            violations.append(
+                Violation(
+                    "ctest_and_host_test_registration",
+                    "Android-App/MobiInfer-Android/app/src/main/cpp/tests",
+                    "no run-*.sh test scripts found",
+                )
+            )
+        for script_path in android_scripts:
+            rel = script_path.relative_to(repo_root).as_posix()
+            if rel not in android_reg_set:
+                violations.append(
+                    Violation(
+                        "ctest_and_host_test_registration",
+                        rel,
+                        "pure-host Android C++ test script missing from ANDROID_CPP_HOST_TEST_SCRIPTS in "
+                        f"{reg_rel}",
+                    )
+                )
+
+    return violations
+
+
+def check_workflow_yaml_integrity(repo_root: Path) -> List[Violation]:
+    """G1: reject folded multi-line `run:` scalars (missing `|`) and `|| true <cmd>`."""
+    wf_dir = repo_root / ".github/workflows"
+    if not wf_dir.is_dir():
+        return []
+
+    violations: List[Violation] = []
+    wf_files = sorted(
+        list(wf_dir.glob("*.yml")) + list(wf_dir.glob("*.yaml"))
+    )
+    for path in wf_files:
+        rel = path.relative_to(repo_root).as_posix()
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        n = len(lines)
+        i = 0
+        while i < n:
+            raw = lines[i]
+            # Reject leading tabs in YAML indentation.
+            if raw.startswith("\t") or re.match(r"^ +\t", raw):
+                violations.append(
+                    Violation(
+                        "workflow_yaml_integrity",
+                        f"{rel}:{i + 1}",
+                        "tab character in YAML indentation is invalid",
+                    )
+                )
+            m = YAML_RUN_KEY_RE.match(raw)
+            if not m:
+                i += 1
+                continue
+
+            indent = len(m.group(1))
+            # If the line starts with `- run:`, effective key indent includes `- `.
+            stripped_lead = raw.lstrip(" ")
+            if stripped_lead.startswith("- "):
+                key_indent = indent + 2
+            else:
+                key_indent = indent
+            val = m.group(2).strip()
+
+            if not val:
+                # Empty value on `run:` line -> distinguish `defaults:\n  run:\n    working-directory: ...`
+                # (a valid GitHub Actions mapping) from an indented shell command missing `|`.
+                j = i + 1
+                while j < n and (not lines[j].strip() or lines[j].lstrip().startswith("#")):
+                    j += 1
+                if j < n:
+                    next_indent = len(lines[j]) - len(lines[j].lstrip(" "))
+                    if next_indent > key_indent and not re.match(
+                        r"^\s*(?:shell|working-directory)\s*:", lines[j]
+                    ):
+                        violations.append(
+                            Violation(
+                                "workflow_yaml_integrity",
+                                f"{rel}:{i + 1}",
+                                "`run:` spans indented lines without block scalar indicator (`|` or `>`)",
+                            )
+                        )
+                i += 1
+                continue
+
+            if YAML_BLOCK_SCALAR_RE.match(val):
+                # Inside a proper block scalar: scan its indented body for `|| true <cmd>`.
+                j = i + 1
+                while j < n:
+                    if not lines[j].strip():
+                        j += 1
+                        continue
+                    cur_indent = len(lines[j]) - len(lines[j].lstrip(" "))
+                    if cur_indent <= key_indent:
+                        break
+                    line_no_comment = re.sub(r"(^|\s)#.*$", "", lines[j])
+                    if YAML_OR_TRUE_SWALLOW_RE.search(line_no_comment):
+                        violations.append(
+                            Violation(
+                                "workflow_yaml_integrity",
+                                f"{rel}:{j + 1}",
+                                "suspicious `|| true <cmd>` silently swallows command after `true`",
+                            )
+                        )
+                    j += 1
+                i = j
+                continue
+
+            # Single-line plain/quoted scalar `run: <cmd>`:
+            if YAML_OR_TRUE_SWALLOW_RE.search(val):
+                violations.append(
+                    Violation(
+                        "workflow_yaml_integrity",
+                        f"{rel}:{i + 1}",
+                        "suspicious `|| true <cmd>` silently swallows command after `true`",
+                    )
+                )
+
+            # Check whether a more-indented line immediately follows a non-block `run:`:
+            # YAML silently folds that line onto the same command with a space!
+            j = i + 1
+            while j < n and not lines[j].strip():
+                j += 1
+            if j < n and not lines[j].lstrip().startswith("#"):
+                next_indent = len(lines[j]) - len(lines[j].lstrip(" "))
+                if next_indent > key_indent:
+                    violations.append(
+                        Violation(
+                            "workflow_yaml_integrity",
+                            f"{rel}:{i + 1}",
+                            "`run:` uses a non-block scalar folded across multiple lines (missing `|`); "
+                            f"line {j + 1} is silently appended to line {i + 1}",
+                        )
+                    )
+            i += 1
+
+    return violations
+
+
+def check_gradle_v86_inputs_and_kleidiai(repo_root: Path) -> List[Violation]:
+    """G10: verify buildGgmlCpu_v86 stages into build/, declares source inputs, and forwards KLEIDIAI_SRC."""
+    rel = "Android-App/MobiInfer-Android/app/build.gradle.kts"
+    path = repo_root / rel
+    if not path.is_file():
+        return []
+
+    text = strip_c_like_comments_full(path.read_text(encoding="utf-8", errors="replace"))
+    m = re.search(r'tasks\.register\s*\(\s*"buildGgmlCpu_v86"\s*\)\s*\{', text)
+    if not m:
+        return []
+
+    # Extract balanced task block starting at `{`.
+    start_idx = m.end() - 1
+    depth = 0
+    end_idx = len(text)
+    for pos in range(start_idx, len(text)):
+        ch = text[pos]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                end_idx = pos + 1
+                break
+    block = text[start_idx:end_idx]
+    task_line = text[: m.start()].count("\n") + 1
+
+    violations: List[Violation] = []
+    if re.search(r'src/main/jniLibs/[^\n"]*libggml-cpu-v86\.so', block):
+        violations.append(
+            Violation(
+                "gradle_v86_task_hygiene",
+                f"{rel}:{task_line}",
+                "buildGgmlCpu_v86 must stage output under build/ (not src/main/jniLibs/) "
+                "so `./gradlew clean` removes stale artifacts",
+            )
+        )
+    if not re.search(r"\binputs\.(?:dir|file|files)\s*\(", block):
+        violations.append(
+            Violation(
+                "gradle_v86_task_hygiene",
+                f"{rel}:{task_line}",
+                "buildGgmlCpu_v86 must declare C++/CMake source inputs (`inputs.dir`/`inputs.files`) "
+                "to prevent permanent UP-TO-DATE stale libggml-cpu-v86.so",
+            )
+        )
+    if "KLEIDIAI_SRC" not in block or "FETCHCONTENT_SOURCE_DIR_KLEIDIAI_DOWNLOAD" not in block:
+        violations.append(
+            Violation(
+                "gradle_v86_task_hygiene",
+                f"{rel}:{task_line}",
+                "buildGgmlCpu_v86 must forward `KLEIDIAI_SRC` via "
+                "`-DFETCHCONTENT_SOURCE_DIR_KLEIDIAI_DOWNLOAD=` for offline builds",
+            )
+        )
+
+    return violations
+
+
 def check_no_raw_newstringutf(repo_root: Path) -> List[Violation]:
     """G3: forbid raw NewStringUTF() and bare Get*ArrayElements() in Android JNI C++."""
     cpp_dir = repo_root / "Android-App/MobiInfer-Android/app/src/main/cpp"
@@ -851,7 +2058,11 @@ def run_repo_invariants(repo_root: Path) -> List[Violation]:
     violations.extend(check_env_parser_no_atoi(repo_root))
     violations.extend(check_kotlin_suspend_run_catching(repo_root))
     violations.extend(check_sampling_defaults_parity(repo_root))
+    violations.extend(check_workflow_yaml_integrity(repo_root))
+    violations.extend(check_gradle_v86_inputs_and_kleidiai(repo_root))
+
     violations.extend(check_no_raw_newstringutf(repo_root))
+    violations.extend(check_ctest_and_host_test_registration(repo_root))
     return violations
 
 
@@ -986,6 +2197,258 @@ def _has_line_or_prev_comment(
         if pattern.search(flines[prev_idx]):
             return True
     return False
+
+
+def _active_pp_conditions(stripped_flines: Sequence[str], line_no: int) -> List[Tuple[str, List[str]]]:
+    """Track active enclosing #if/#ifdef/#ifndef/#elif/#else/#endif frames at 1-based `line_no`."""
+    stack: List[Tuple[str, List[str]]] = []
+    limit = min(len(stripped_flines), max(0, line_no - 1))
+    i = 0
+    while i < limit:
+        raw = stripped_flines[i]
+        joined = raw
+        while joined.rstrip().endswith("\\") and i + 1 < limit:
+            i += 1
+            joined = joined.rstrip()[:-1] + " " + stripped_flines[i]
+        m = PP_DIRECTIVE_RE.match(joined)
+        if m:
+            kind = m.group(1)
+            expr = m.group(2).strip()
+            if kind == "if":
+                stack.append((expr, []))
+            elif kind == "ifdef":
+                sym = expr.split()[0] if expr else ""
+                stack.append((f"defined({sym})", []))
+            elif kind == "ifndef":
+                sym = expr.split()[0] if expr else ""
+                stack.append((f"!defined({sym})", []))
+            elif kind == "elif":
+                if stack:
+                    prev_active, priors = stack.pop()
+                    stack.append((expr, priors + ([prev_active] if prev_active else [])))
+                else:
+                    stack.append((expr, []))
+            elif kind == "else":
+                if stack:
+                    prev_active, priors = stack.pop()
+                    stack.append(("", priors + ([prev_active] if prev_active else [])))
+                else:
+                    stack.append(("", []))
+            elif kind == "endif":
+                if stack:
+                    stack.pop()
+        i += 1
+    return stack
+
+
+def _strip_outer_parens(expr: str) -> str:
+    s = expr.strip()
+    while s.startswith("(") and s.endswith(")"):
+        depth = 0
+        wraps_whole = True
+        for idx, ch in enumerate(s):
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0 and idx < len(s) - 1:
+                    wraps_whole = False
+                    break
+        if wraps_whole and depth == 0:
+            s = s[1:-1].strip()
+        else:
+            break
+    return s
+
+
+def _split_top_level_op(expr: str, op: str) -> List[str]:
+    """Split `expr` on top-level 2-char operator (`||` or `&&`) outside parentheses."""
+    parts: List[str] = []
+    depth = 0
+    start = 0
+    i = 0
+    n = len(expr)
+    while i < n:
+        ch = expr[i]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth = max(0, depth - 1)
+        elif depth == 0 and expr[i : i + len(op)] == op:
+            parts.append(expr[start:i].strip())
+            i += len(op)
+            start = i
+            continue
+        i += 1
+    parts.append(expr[start:].strip())
+    return parts
+
+
+def _pp_expr_satisfies(expr: str, leaf_pred) -> bool:
+    """Evaluate whether a C preprocessor `#if` expression guarantees `leaf_pred`.
+
+    Handles arbitrary nested parentheses, conjunction (`&&`: any branch suffices), and
+    disjunction (`||`: every branch must satisfy `leaf_pred`, preventing bypasses such as
+    `#if !defined(__ANDROID__) || defined(ENABLE_URING)`).
+    """
+    s = _strip_outer_parens(expr)
+    if not s:
+        return False
+    or_parts = _split_top_level_op(s, "||")
+    if len(or_parts) > 1:
+        return all(_pp_expr_satisfies(p, leaf_pred) for p in or_parts)
+    and_parts = _split_top_level_op(s, "&&")
+    if len(and_parts) > 1:
+        return any(_pp_expr_satisfies(p, leaf_pred) for p in and_parts)
+    return bool(leaf_pred(s))
+
+
+def _is_pure_android_cond(expr: str) -> bool:
+    s = _strip_outer_parens(expr)
+    return bool(re.fullmatch(r"(?:defined\s*\(\s*__ANDROID__\s*\)|defined\s+__ANDROID__)", s))
+
+
+def _is_non_android_pp_guarded(active_frames: Sequence[Tuple[str, List[str]]]) -> bool:
+    for active_expr, prior_exprs in active_frames:
+        if active_expr and _pp_expr_satisfies(
+            active_expr, lambda leaf: bool(NOT_DEFINED_ANDROID_RE.fullmatch(leaf))
+        ):
+            return True
+        if any(_is_pure_android_cond(p) for p in prior_exprs):
+            return True
+    return False
+
+
+def _is_android_api26_pp_guarded(active_frames: Sequence[Tuple[str, List[str]]]) -> bool:
+    if _is_non_android_pp_guarded(active_frames):
+        return True
+    for active_expr, _ in active_frames:
+        if active_expr and _pp_expr_satisfies(
+            active_expr,
+            lambda leaf: bool(
+                ANDROID_API26_GUARD_RE.search(leaf) or NOT_DEFINED_ANDROID_RE.fullmatch(leaf)
+            ),
+        ):
+            return True
+    return False
+
+
+def _local_function_window(stripped_flines: Sequence[str], line_no: int, before: int = 40, after: int = 5) -> str:
+    """Return local lines around `line_no`, stopping backwards at an enclosing top-level `}`."""
+    if not stripped_flines:
+        return ""
+    idx = max(0, min(len(stripped_flines) - 1, line_no - 1))
+    lo = max(0, idx - before)
+    start = idx
+    for k in range(idx - 1, lo - 1, -1):
+        if stripped_flines[k].startswith("}"):
+            break
+        start = k
+    hi = min(len(stripped_flines), idx + after + 1)
+    return "\n".join(stripped_flines[start:hi])
+
+
+def _kotlin_catch_handles_cancellation(cleaned_lines: Sequence[str], line_no: int) -> bool:
+    """Return True if a broad Kotlin catch at 1-based `line_no` preserves CancellationException."""
+    if not (1 <= line_no <= len(cleaned_lines)):
+        return False
+    idx = line_no - 1
+
+    # 1. Preceding sibling `catch (...: CancellationException)` on the same `try` statement.
+    for k in range(idx - 1, max(-1, idx - 25), -1):
+        prev = cleaned_lines[k]
+        if KOTLIN_CANCEL_CATCH_RE.search(prev):
+            return True
+        if re.search(r"\btry\s*\{", prev):
+            break
+
+    # 2. Scan the catch block body from its opening `{` to matching `}`.
+    catch_var = ""
+    m_var = re.search(r"\bcatch\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*:", cleaned_lines[idx])
+    if m_var:
+        catch_var = m_var.group(1)
+
+    body_parts: List[str] = []
+    started = False
+    depth = 0
+    for k in range(idx, min(len(cleaned_lines), idx + 60)):
+        seg = cleaned_lines[k]
+        if k == idx:
+            m_c = KOTLIN_BROAD_CATCH_RE.search(seg)
+            if m_c:
+                seg = seg[m_c.end() :]
+        for ch in seg:
+            if ch == "{":
+                depth += 1
+                started = True
+                body_parts.append(ch)
+            elif ch == "}":
+                depth -= 1
+                body_parts.append(ch)
+                if started and depth <= 0:
+                    break
+            elif started:
+                body_parts.append(ch)
+        body_parts.append("\n")
+        if started and depth <= 0:
+            break
+
+    body = "".join(body_parts)
+    if "CancellationException" in body:
+        return True
+    if catch_var and re.search(rf"\bthrow\s+{re.escape(catch_var)}\b", body):
+        return True
+    return False
+
+
+def _is_kotlin_activity_or_service(rel_path: str, cleaned_text: str) -> bool:
+    name = Path(rel_path).name
+    if re.search(r"(?:Activity|Service)\.kt$", name):
+        return True
+    return bool(KOTLIN_ACTIVITY_OR_SERVICE_CLASS_RE.search(cleaned_text))
+
+
+def _patch_section_context(flines: Sequence[str], line_no: int) -> Tuple[str, List[str], List[str]]:
+    """For a 1-based line inside a unified `.patch` file, return (target_path, raw_lines, stripped_lines).
+
+    Reconstructs the target C/C++ hunk context up to `line_no` (context ' ' + added '+' lines)
+    so comment stripping and `#if`/`#endif` preprocessor tracking work inside patches.
+    """
+    if not flines or not (1 <= line_no <= len(flines)):
+        return "", [], []
+
+    # Find enclosing `+++ b/<target>` header.
+    header_idx = -1
+    target_path = ""
+    for k in range(line_no - 1, -1, -1):
+        ln = flines[k]
+        if ln.startswith("+++ "):
+            p = ln[4:].strip().split("\t", 1)[0]
+            if p.startswith("b/"):
+                p = p[2:]
+            if p != "/dev/null":
+                target_path = p
+                header_idx = k
+            break
+        if ln.startswith("diff --git "):
+            break
+
+    if header_idx < 0 or not target_path:
+        return "", [], []
+
+    raw_recon: List[str] = []
+    for k in range(header_idx + 1, line_no):
+        ln = flines[k]
+        if ln.startswith("@@ "):
+            raw_recon.append("")
+        elif ln.startswith("+") and not ln.startswith("+++ "):
+            raw_recon.append(ln[1:])
+        elif ln.startswith(" "):
+            raw_recon.append(ln[1:])
+        # Removed '-' lines and '\ No newline' do not belong to the patched file.
+
+    stripped_recon = strip_c_like_comments_full("\n".join(raw_recon)).split("\n") if raw_recon else []
+    return target_path, raw_recon, stripped_recon
 
 
 def _find_boundary_functions(
@@ -1254,14 +2717,44 @@ def run_diff_ratchet(
     violations: List[Violation] = []
     cache: Dict[str, List[str]] = file_cache if file_cache is not None else {}
     stripped_cache: Dict[str, List[str]] = {}
+    kotlin_coro_cache: Dict[str, Tuple[List[str], set[int], str]] = {}
+    android_jni_cpp_prefix = "Android-App/MobiInfer-Android/app/src/main/cpp/"
 
     setenv_prefixes = (
         "Android-App/MobiInfer-Android/app/src/main/cpp/",
         "ggml/src/ggml-hexagon/",
+        "ggml/src/ggml-vulkan/",
+        "tools/imagegen/",
+        "tools/mtmd/",
+        "tools/server/",
+        "src/",
+        "common/speculative.cpp",
     )
     abort_prefixes = (
         "ggml/src/ggml-hexagon/",
+        "ggml/src/ggml-vulkan/",
         "tools/server/",
+        "tools/imagegen/",
+        "tools/mtmd/",
+        "Android-App/MobiInfer-Android/app/src/main/cpp/",
+        "src/",
+        "common/speculative.cpp",
+    )
+    atoi_prefixes = (
+        "src/",
+        "ggml/src/ggml-hexagon/",
+        "ggml/src/ggml-vulkan/",
+        "common/",
+        "tools/server/",
+        "tools/imagegen/",
+        "tools/mtmd/",
+        "Android-App/MobiInfer-Android/app/src/main/cpp/",
+    )
+    getenv_prefixes = (
+        "src/",
+        "ggml/src/ggml-hexagon/",
+        "tools/server/",
+        "common/",
         "Android-App/MobiInfer-Android/app/src/main/cpp/",
     )
     android_reachable_prefixes = (
@@ -1271,10 +2764,136 @@ def run_diff_ratchet(
         "common/",
         "tools/",
     )
-    android_jni_cpp_prefix = "Android-App/MobiInfer-Android/app/src/main/cpp/"
+    kotlin_app_prefix = "Android-App/MobiInfer-Android/app/src/main/java/"
 
     for dl in added_lines:
         path = dl.path.replace("\\", "/")
+        loc = f"{path}:{dl.line_no}"
+
+        # A. Diff ratchet inside patches/sdcpp/*.patch (newly added '+' lines within C/C++ hunks)
+        if path.startswith("patches/sdcpp/") and path.endswith(".patch"):
+            if not dl.text.startswith("+") or dl.text.startswith("+++ "):
+                continue
+            flines = _load_file_lines(repo_root, path, cache)
+            inner_target, raw_recon, stripped_recon = _patch_section_context(flines, dl.line_no)
+            if inner_target:
+                if not is_cpp_file(inner_target) or is_test_path(inner_target):
+                    continue
+                raw_inner = raw_recon[-1] if raw_recon else dl.text[1:]
+                code = strip_string_literals(stripped_recon[-1] if stripped_recon else strip_line_comments(raw_inner))
+                recon_lineno = len(stripped_recon)
+            elif flines:
+                # Patch file exists on disk, so this line is outside any non-/dev/null C++ hunk
+                # (e.g., git format-patch commit message prose before the first `diff --git`).
+                continue
+            else:
+                # Fallback only when full patch file is unavailable on disk (synthetic diff-only test).
+                raw_inner = dl.text[1:]
+                code = strip_string_literals(strip_line_comments(raw_inner))
+                recon_lineno = 0
+
+            if not code.strip():
+                continue
+
+            if NEW_ABORT_RE.search(code):
+                violations.append(
+                    Violation(
+                        "diff_no_new_abort",
+                        loc,
+                        "new GGML_ABORT()/abort() forbidden in patches/sdcpp/*.patch (propagate error status instead)",
+                    )
+                )
+            if BARE_SETENV_RE.search(code) and not _has_line_or_prev_comment(
+                raw_inner, raw_recon, recon_lineno, ALLOW_ENV_COMMENT_RE
+            ):
+                violations.append(
+                    Violation(
+                        "diff_no_bare_setenv",
+                        loc,
+                        "new bare setenv()/unsetenv() forbidden in patches/sdcpp/*.patch "
+                        "(use ScopedEnvGuard or add `// ci-allow-env` justification)",
+                    )
+                )
+            if ATOI_CALL_RE.search(code):
+                violations.append(
+                    Violation(
+                        "diff_no_new_atoi",
+                        loc,
+                        "new atoi/atol/atoll forbidden in patches/sdcpp/*.patch (use checked strtol/strtoll helper)",
+                    )
+                )
+            if IO_URING_RE.search(code):
+                active_pp = _active_pp_conditions(stripped_recon, recon_lineno)
+                if not _is_non_android_pp_guarded(active_pp):
+                    violations.append(
+                        Violation(
+                            "diff_no_android_io_uring",
+                            loc,
+                            "io_uring is blocked by Android seccomp (EACCES); do not use in patches/sdcpp/*.patch",
+                        )
+                    )
+            if MALLOPT_CALL_RE.search(code):
+                active_pp = _active_pp_conditions(stripped_recon, recon_lineno)
+                local_ctx = _local_function_window(stripped_recon, recon_lineno)
+                if not (_is_android_api26_pp_guarded(active_pp) or DLSYM_MALLOPT_RE.search(local_ctx)):
+                    violations.append(
+                        Violation(
+                            "diff_no_unguarded_mallopt",
+                            loc,
+                            "mallopt() in patches/sdcpp/*.patch requires active `__ANDROID_API__ >= 26` guard "
+                            "or `dlsym(..., \"mallopt\")`",
+                        )
+                    )
+            continue
+
+        # B. Kotlin coroutine safety diff ratchets (G9)
+        if path.startswith(kotlin_app_prefix) and path.endswith(".kt") and not is_test_path(path):
+            flines = _load_file_lines(repo_root, path, cache)
+            if path not in kotlin_coro_cache:
+                full_text = "\n".join(flines) if flines else dl.text
+                cleaned_text = _strip_kotlin_comments_and_strings(full_text)
+                _, _, coro_catch_lines = _analyze_kotlin_coro_scopes_detailed(full_text)
+                kotlin_coro_cache[path] = (cleaned_text.splitlines(), coro_catch_lines, cleaned_text)
+            cleaned_lines, coro_catch_lines, cleaned_text = kotlin_coro_cache[path]
+            if 1 <= dl.line_no <= len(cleaned_lines):
+                kt_code = cleaned_lines[dl.line_no - 1]
+            else:
+                kt_code = _strip_kotlin_comments_and_strings(dl.text)
+
+            if not kt_code.strip():
+                continue
+
+            if (
+                dl.line_no in coro_catch_lines
+                and KOTLIN_BROAD_CATCH_RE.search(kt_code)
+                and not _has_line_or_prev_comment(dl.text, flines, dl.line_no, ALLOW_CATCH_CANCEL_COMMENT_RE)
+                and not _kotlin_catch_handles_cancellation(cleaned_lines, dl.line_no)
+            ):
+                violations.append(
+                    Violation(
+                        "diff_kotlin_coro_catch_cancellation",
+                        loc,
+                        "broad `catch (...: Exception|Throwable)` in suspend/coroutine block must rethrow "
+                        "CancellationException (or catch CancellationException first)",
+                    )
+                )
+
+            if (
+                _is_kotlin_activity_or_service(path, cleaned_text)
+                and KOTLIN_COROUTINE_SCOPE_CTOR_RE.search(kt_code)
+                and not _has_line_or_prev_comment(dl.text, flines, dl.line_no, ALLOW_CORO_SCOPE_COMMENT_RE)
+            ):
+                violations.append(
+                    Violation(
+                        "diff_kotlin_unmanaged_coroutine_scope",
+                        loc,
+                        "new unowned `CoroutineScope(...)` in Activity/Service forbidden "
+                        "(use lifecycleScope, or add `// ci-allow-coroutine-scope` if cancelled in onDestroy)",
+                    )
+                )
+            continue
+
+        # C. C/C++ diff ratchets
         if not is_cpp_file(path):
             continue
 
@@ -1289,10 +2908,9 @@ def run_diff_ratchet(
         if not code.strip():
             continue
 
-        loc = f"{path}:{dl.line_no}"
         in_tests = is_test_path(path)
 
-        # 1. No new bare setenv()/unsetenv() in Android cpp or ggml-hexagon
+        # 1. No new bare setenv()/unsetenv() in runtime paths
         if (
             not in_tests
             and path.startswith(setenv_prefixes)
@@ -1308,6 +2926,33 @@ def run_diff_ratchet(
                 )
             )
 
+        # 1b. No new raw getenv() across the 5 runtime trees outside the 8 config convergence modules
+        if (
+            not in_tests
+            and path.startswith(getenv_prefixes)
+            and path not in CONFIG_CONVERGENCE_GETENV_FILES
+            and RAW_GETENV_RE.search(code)
+            and not _has_line_or_prev_comment(dl.text, flines, dl.line_no, ALLOW_ENV_COMMENT_RE)
+        ):
+            violations.append(
+                Violation(
+                    "diff_no_raw_getenv",
+                    loc,
+                    "new raw getenv() forbidden outside the 8 authoritative config convergence modules "
+                    "(route through the subsystem config header or add `// ci-allow-env` justification)",
+                )
+            )
+
+        # 1c. No new atoi()/atol()/atoll() in non-test runtime paths
+        if not in_tests and path.startswith(atoi_prefixes) and ATOI_CALL_RE.search(code):
+            violations.append(
+                Violation(
+                    "diff_no_new_atoi",
+                    loc,
+                    "new atoi/atol/atoll forbidden in runtime path (use checked strtol/strtoll helper)",
+                )
+            )
+
         # 2. No new GGML_ABORT() or bare abort() in runtime paths
         if not in_tests and path.startswith(abort_prefixes) and NEW_ABORT_RE.search(code):
             violations.append(
@@ -1318,10 +2963,10 @@ def run_diff_ratchet(
                 )
             )
 
-        # 3a. No new io_uring_setup / liburing in Android-reachable paths
+        # 3a. No new io_uring_setup / liburing in Android-reachable paths (active #if/#endif aware)
         if not in_tests and path.startswith(android_reachable_prefixes) and IO_URING_RE.search(code):
-            ctx_before = _context_window(stripped_flines, dl.line_no, before=40, after=0)
-            if path.startswith("Android-App/") or not NON_ANDROID_GUARD_RE.search(ctx_before):
+            active_pp = _active_pp_conditions(stripped_flines, dl.line_no)
+            if path.startswith("Android-App/") or not _is_non_android_pp_guarded(active_pp):
                 violations.append(
                     Violation(
                         "diff_no_android_io_uring",
@@ -1330,20 +2975,20 @@ def run_diff_ratchet(
                     )
                 )
 
-        # 3b. No new unguarded mallopt() without __ANDROID_API__ >= 26 or dlsym
+        # 3b. No new unguarded mallopt() without active __ANDROID_API__ >= 26 guard or local dlsym
         if not in_tests and path.startswith(android_reachable_prefixes) and MALLOPT_CALL_RE.search(code):
-            ctx = _context_window(stripped_flines, dl.line_no, before=40, after=5)
+            active_pp = _active_pp_conditions(stripped_flines, dl.line_no)
+            local_ctx = _local_function_window(stripped_flines, dl.line_no, before=40, after=5)
             guarded = bool(
-                ANDROID_API26_GUARD_RE.search(ctx)
-                or DLSYM_MALLOPT_RE.search(ctx)
-                or NON_ANDROID_GUARD_RE.search(ctx)
+                _is_android_api26_pp_guarded(active_pp)
+                or DLSYM_MALLOPT_RE.search(local_ctx)
             )
             if not guarded:
                 violations.append(
                     Violation(
                         "diff_no_unguarded_mallopt",
                         loc,
-                        "mallopt() requires `__ANDROID_API__ >= 26` guard or `dlsym(..., \"mallopt\")` (minSdk is 24)",
+                        "mallopt() requires active `__ANDROID_API__ >= 26` guard or `dlsym(..., \"mallopt\")` (minSdk is 24)",
                     )
                 )
 

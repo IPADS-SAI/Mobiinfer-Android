@@ -157,6 +157,11 @@ struct server_context {
     // must be set before load_model() is called
     void on_sleeping_changed(std::function<void(bool)> callback);
 
+    // Set before start_loop(). Limits only optional prompt history snapshots,
+    // leaving the active KV state and speculative rollback buffers untouched.
+    using checkpoint_budget_cb_t = std::function<size_t()>;
+    void set_checkpoint_budget_cb(checkpoint_budget_cb_t cb);
+
     // Per-instance decode-owner MoE pressure callback, consumed on the worker
     // thread at the top of update_slots(). `all_slots_idle` reports whether
     // every server slot is currently idle (no active or draining request).

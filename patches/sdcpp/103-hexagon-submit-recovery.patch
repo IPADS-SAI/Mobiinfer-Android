@@ -1,9 +1,9 @@
 diff --git a/ggml/src/ggml-hexagon/ggml-hexagon-submit.h b/ggml/src/ggml-hexagon/ggml-hexagon-submit.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..d3e06e91622bf4f5ffa67db32a9774f69dfcf5df
+index 0000000..0eee08e
 --- /dev/null
 +++ b/ggml/src/ggml-hexagon/ggml-hexagon-submit.h
-@@ -0,0 +1,71 @@
+@@ -0,0 +1,75 @@
 +#pragma once
 +
 +#include <cstddef>
@@ -25,7 +25,11 @@ index 0000000000000000000000000000000000000000..d3e06e91622bf4f5ffa67db32a9774f6
 +
 +template <class Session, class Event>
 +bool wait_fence(Session * session, Event * event) {
-+    if (session->clone_buffer(event->fence_sess->fence_buf) &&
++    if (session == nullptr || event == nullptr || event->sess == nullptr || event->seq == 0) {
++        return false;
++    }
++    if (event->fence_sess != nullptr &&
++            session->clone_buffer(event->fence_sess->fence_buf) &&
 +            session->enqueue_fence(&event->fence_tensor, event->seq, /*wait=*/true)) {
 +        try {
 +            session->add_peer(event->sess);
@@ -76,11 +80,10 @@ index 0000000000000000000000000000000000000000..d3e06e91622bf4f5ffa67db32a9774f6
 +
 +} // namespace ggml_hexagon_submit
 diff --git a/ggml/src/ggml-hexagon/ggml-hexagon.cpp b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
-index 11948994289a45f31e284c2c759960ab9c22f288..eda9e5cc3dfe48c04c8fb5c3c96febdb333966c0 100644
+index 079f35f..bbfc556 100644
 --- a/ggml/src/ggml-hexagon/ggml-hexagon.cpp
 +++ b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
-@@ -64,8 +64,9 @@
- #include "ggml-alloc.h"
+@@ -65,6 +65,7 @@
  #include "ggml-common.h"
  #include "ggml-hexagon.h"
  #include "ggml-hexagon-mem-policy.h"
@@ -88,25 +91,21 @@ index 11948994289a45f31e284c2c759960ab9c22f288..eda9e5cc3dfe48c04c8fb5c3c96febdb
  #include "ggml-hexagon-sd-config.h"
  #ifdef __ANDROID__
  #include "ggml-hexagon-image-skel.h"
- #endif
-@@ -15356,10 +15357,10 @@ static void ggml_backend_hexagon_event_record(ggml_backend_t backend, ggml_backe
-     if (++sess->fence_seq == 0) sess->fence_seq = 1;
+@@ -15357,8 +15358,8 @@ static void ggml_backend_hexagon_event_record(ggml_backend_t backend, ggml_backe
      hex_event->sess = sess;
      hex_event->seq  = sess->fence_seq;
-
+ 
 -    if (!sess->enqueue_fence(&hex_event->fence_tensor, hex_event->seq, /* wait = */ false)) {
 -        GGML_LOG_ERROR("ggml-hex: %s event-record enqueue_fence failed\n", sess->c_name());
 +    if (!ggml_hexagon_submit::record_fence(sess, hex_event)) {
 +        GGML_LOG_WARN("ggml-hex: %s event-record fell back to host synchronization\n", sess->c_name());
      }
-
+ 
      HEX_VERBOSE("ggml-hex: %s event-record : event %p seq 0x%x fence %p\n",
-                 sess->c_name(), (void *)hex_event, hex_event->seq, (void *)hex_event->fence_slot);
-@@ -15383,12 +15384,10 @@ static void ggml_backend_hexagon_event_wait(ggml_backend_t backend, ggml_backend
-         }
+@@ -15384,10 +15385,8 @@ static void ggml_backend_hexagon_event_wait(ggml_backend_t backend, ggml_backend
          return;
      }
-
+ 
 -    sess->clone_buffer(hex_event->fence_sess->fence_buf);
 -    sess->add_peer(hex_event->sess);
 -    if (!sess->enqueue_fence(&hex_event->fence_tensor, hex_event->seq, /* wait = */ true)) {
@@ -115,13 +114,11 @@ index 11948994289a45f31e284c2c759960ab9c22f288..eda9e5cc3dfe48c04c8fb5c3c96febdb
 +        GGML_LOG_WARN("ggml-hex: %s event-wait fell back to host synchronization\n", sess->c_name());
      }
  }
-
- static void ggml_backend_hexagon_set_tensor_async(ggml_backend_t backend, struct ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
-@@ -16220,23 +16219,18 @@ static bool ggml_backend_hexagon_comm_allreduce_tensor(void * comm_ctx_v, struct
-         data_tensors[i] = tensors[i];
+ 
+@@ -16221,21 +16220,16 @@ static bool ggml_backend_hexagon_comm_allreduce_tensor(void * comm_ctx_v, struct
          sync_tensors[i] = &comm_ctx->fence_tensors[i];
      }
-
+ 
 -    for (size_t r = 0; r < n_backends; r++) {
 -        auto sess = static_cast<ggml_hexagon_session *>(comm_ctx->backends[r]->context);
 -        if (!sess->enqueue_allreduce(tensors[r], data_tensors, sync_tensors, (uint32_t) r, (uint32_t) n_backends, fence_seq_entry, fence_seq_exit)) {
@@ -148,5 +145,4 @@ index 11948994289a45f31e284c2c759960ab9c22f288..eda9e5cc3dfe48c04c8fb5c3c96febdb
 -
      return true;
  }
-
- static ggml_backend_buffer_type_t ggml_backend_hexagon_split_buffer_type(int main_device, const float * tensor_split) {
+ 

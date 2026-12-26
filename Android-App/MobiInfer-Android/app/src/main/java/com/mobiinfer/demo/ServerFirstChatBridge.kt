@@ -326,8 +326,6 @@ internal class ServerFirstChatBridge {
     }
 
     companion object {
-        private const val THINK_OPEN = "<think>"
-        private const val THINK_CLOSE = "</think>"
         private const val BASE64_ALPHABET =
             "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
         internal const val CONTEXT_LIMIT_HEADROOM_TOKENS = 32
@@ -559,13 +557,18 @@ internal class ServerFirstChatBridge {
         }
 
         /**
-         * HTTP 4xx errors (e.g. `400 exceed_context_size_error`) and mid-stream context
-         * overflow rejections are request-scoped and leave the loaded model healthy;
-         * reserve `LlamaState.Error` for real 5xx/transport failures.
+         * Context limits, HTTP 4xx and the prefill memory guard reject one request.
+         * A failed backend allocation can also produce a 503, so require the
+         * guard's memory details before keeping the loaded model available.
          */
-        fun isRecoverableClientError(error: Throwable): Boolean =
-            (error is LocalServerChatClient.LocalServerHttpException && error.statusCode in 400..499) ||
-                isContextOverflowError(error)
+        fun isRecoverableClientError(error: Throwable): Boolean {
+            if (error is LocalServerChatClient.LocalServerHttpException && error.statusCode in 400..499) return true
+            val failure = parsePrefillAllocationError(error)
+            if (failure != null && failure.availableMiB != null && failure.reserveMiB != null && failure.chunkMiB != null) {
+                return failure.availableMiB.toLong() < failure.reserveMiB.toLong() + failure.chunkMiB
+            }
+            return isContextOverflowError(error)
+        }
 
         /**
          * Pure routing predicate determining whether the current turn should execute
@@ -709,17 +712,7 @@ internal class ServerFirstChatBridge {
             )
         }
 
-        fun stripThinkBlock(raw: String): String {
-            val start = raw.indexOf(THINK_OPEN)
-            if (start < 0) return raw
-            val end = raw.indexOf(THINK_CLOSE, start + THINK_OPEN.length)
-            if (end < 0) {
-                return raw.substring(0, start).trim()
-            }
-            val before = raw.substring(0, start)
-            val after = raw.substring(end + THINK_CLOSE.length).trimStart('\r', '\n')
-            return (before + after).trim()
-        }
+        fun stripThinkBlock(raw: String): String = AssistantReply.parse(raw).answer
 
         fun detectImageMimeType(bytes: ByteArray): String {
             if (bytes.size >= 8 &&

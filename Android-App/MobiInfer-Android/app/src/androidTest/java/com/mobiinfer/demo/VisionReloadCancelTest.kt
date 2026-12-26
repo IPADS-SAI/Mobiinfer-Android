@@ -37,9 +37,8 @@ import java.util.concurrent.atomic.AtomicInteger
 /**
  * T0045 / C14 + C17 device check for the first-image MoE vision reload path.
  *
- * The test observes the native first-image reload marker in this process and
- * cancels before the native mmproj model load starts, then
- * retries an image in the same process without unloading the engine. It fails
+ * Cancel between native milestones for the JNI reload or the server's
+ * on-demand projector load. Retry a different image without unloading. It fails
  * if cancellation is observed only after normal completion or after output
  * callbacks, and fails unless the retry yields non-empty text.
  *
@@ -95,7 +94,14 @@ class VisionReloadCancelTest {
     }
 
     @Test
-    fun firstImageReloadCancelThenSameProcessRetryProducesOutput() = runBlocking {
+    fun firstImageReloadCancelThenSameProcessRetryProducesOutput() = exerciseCancel(serverFirst = false)
+
+    @Test
+    fun cancelDuringLazyProjectorLoadThenRetryInSameProcess() = exerciseCancel(serverFirst = true)
+
+    private fun exerciseCancel(serverFirst: Boolean) = runVisionChatCase(serverFirst) {
+        val startMarker = if (serverFirst) LAZY_LOAD_START else RELOAD_START_MARKER
+        val endMarker = if (serverFirst) LAZY_LOAD_READY else MMPROJ_LOAD_MARKER
         val e = LlamaEngine.getInstance(context)
         engine = e
         val initialState = withTimeout(ENGINE_INIT_TIMEOUT_MS) {
@@ -183,10 +189,10 @@ class VisionReloadCancelTest {
                         if (line == armMarker) {
                             armed = true
                             logReady.complete(Unit)
-                        } else if (armed && line.contains(RELOAD_START_MARKER)) {
+                        } else if (armed && line.contains(startMarker)) {
                             reloadEvidence += line
-                            // This runs only after the native submit() reload
-                            // branch emitted its marker, before model loading.
+                            // Record cancellation in the same log stream to
+                            // distinguish it from a late post-load callback.
                             if (!cancelStates.isCompleted) {
                                 val before = e.state.value
                                 e.cancelGeneration()
@@ -195,7 +201,7 @@ class VisionReloadCancelTest {
                                 cancelStates.complete(before to after)
                             }
                         } else if (armed &&
-                            (line == cancelMarker || line.contains(MMPROJ_LOAD_MARKER))) {
+                            (line == cancelMarker || line.contains(endMarker))) {
                             reloadEvidence += line
                         }
                     }
@@ -205,8 +211,7 @@ class VisionReloadCancelTest {
             }
         }
         try {
-            // First image: prefill only attaches the image in MoeRuntime. The actual
-            // vision runtime reload happens synchronously inside the following submit.
+            // Attach the image. Native vision work starts with the next prompt.
             e.prefillImage(makePngBytes(32, 32, Color.RED))
             assertTrue(
                 "Engine must be ready after first image prefill",
@@ -234,32 +239,31 @@ class VisionReloadCancelTest {
             val (before, after) = cancelStates.await()
             withTimeout(LOG_OBSERVATION_TIMEOUT_MS) {
                 while (!reloadEvidence.contains(cancelMarker) ||
-                    reloadEvidence.none { it.contains(MMPROJ_LOAD_MARKER) }) {
+                    reloadEvidence.none { it.contains(endMarker) }) {
                     delay(10L)
                 }
             }
-            val startIndex = reloadEvidence.indexOfFirst { it.contains(RELOAD_START_MARKER) }
+            val startIndex = reloadEvidence.indexOfFirst { it.contains(startMarker) }
             val cancelIndex = reloadEvidence.indexOf(cancelMarker)
-            val loadIndex = reloadEvidence.indexOfFirst { it.contains(MMPROJ_LOAD_MARKER) }
+            val loadIndex = reloadEvidence.indexOfFirst { it.contains(endMarker) }
             assertTrue(
-                "Cancellation must occur after the actual first-image reload starts and " +
-                    "before its model load starts; a missed observation window must fail: $reloadEvidence",
+                "Cancellation must fall between $startMarker and $endMarker. Observed $reloadEvidence",
                 startIndex >= 0 && cancelIndex > startIndex && loadIndex > cancelIndex &&
-                    reloadEvidence.count { it.contains(RELOAD_START_MARKER) } == 1,
+                    reloadEvidence.count { it.contains(startMarker) } == 1,
             )
             cancelBefore = before
             cancelAfter = after
             pressureAfterCancel = MoeMemoryPressure.snapshot()
 
+            val expectedState = if (serverFirst) LlamaState.Generating else LlamaState.ProcessingUserPrompt
             assertTrue(
-                "Cancellation must be requested while first-image reload is still in " +
-                    "processUserPrompt (state=${before.javaClass.simpleName})",
-                before is LlamaState.ProcessingUserPrompt,
+                "Cancel requested outside the expected phase ($before instead of $expectedState)",
+                before === expectedState,
             )
+            // The server's stream job may already have unwound by the time cancelGeneration returns.
             assertTrue(
-                "Cancellation must take effect before submit returns (state after call=" +
-                    "${after.javaClass.simpleName}); otherwise reload finished first",
-                after is LlamaState.ProcessingUserPrompt,
+                "Unexpected state after cancellation: $after",
+                after === expectedState || (serverFirst && after is LlamaState.ModelReady),
             )
 
             when (val outcome = firstOutcome) {
@@ -319,11 +323,12 @@ class VisionReloadCancelTest {
                         outcome.tokens.isNotEmpty(),
                     )
                     assertTrue(
-                        "Retry output must be non-empty (token callbacks=${outcome.tokens.size})",
-                        retryText.isNotEmpty(),
+                        "Retry must describe the new blue image, got: $retryText",
+                        retryText.contains("blue", ignoreCase = true) || retryText.contains("蓝"),
                     )
                 }
             }
+            assertVisionChatRoute(e, serverFirst)
             assertTrue(
                 "Engine must be ModelReady after successful retry",
                 e.state.value is LlamaState.ModelReady,
@@ -421,6 +426,8 @@ class VisionReloadCancelTest {
         const val RETRY_TIMEOUT_MS = 300_000L
         const val LOG_OBSERVATION_TIMEOUT_MS = 10_000L
         const val LOG_STOP_TIMEOUT_MS = 3_000L
+        const val LAZY_LOAD_START = "clip_model_loader: has vision encoder"
+        const val LAZY_LOAD_READY = "MoE runtime: lazy mmproj ready on demand"
         const val RELOAD_START_MARKER =
             "MoE runtime: first image: switching to vision runtime; preserving chat history"
         const val MMPROJ_LOAD_MARKER = "MoE runtime: mmproj: loading"

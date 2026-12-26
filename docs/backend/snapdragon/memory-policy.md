@@ -104,7 +104,7 @@
 
 在 `arch >= 81`（启用 `DMA64` 扩展寻址）设备上，静态权重通过扩展映射脱离 32-bit VA 空间，因此 `reported_total` 可设为 `4608 MiB` 或 `6144 MiB`；但**动态计算缓冲与算子中间激活仍映射在单会话 32-bit 非扩展 VMEM 窗口内**（`opt_vmem` 默认 `3200 MiB`，批处理上限 `b_vmem_max = opt_vmem - shm_size`）。当上层估算的 `mbuf_dyn` 逼近或越过 `opt_vmem`，或 3D Causal VAE（如 `wan_vae`）整图计算图被 `ggml_dyn_tallocr` 拆分为多个 `<= mbuf_dyn`、总和 `<= reported_total` 的分块时，单个横跨多块的算子会在空批检查时触发 `extra_vmem > b_vmem_max`。
 
-外挂补丁 `101-hexagon-vmem-graceful-fail-and-vae-kind.patch` 与 `tools/imagegen/image_policy.h`、`image_jni.cpp` 协同提供三道防线（仅作用于外挂图像后端，不改变主仓库聊天引擎）：
+外挂补丁 `97-hexagon-vmem-graceful-fail-and-vae-kind.patch` 与 `tools/imagegen/image_policy.h`、`image_jni.cpp` 协同提供三道防线（仅作用于外挂图像后端，不改变主仓库聊天引擎）：
 
 1. **后端 VMEM 硬夹紧**：`ggml_hexagon_resolve_memory_policy(..., effective_vmem)` 强制将 `mbuf_dyn` 夹紧至 `effective_vmem`（默认 `profile.default_vmem`，显式 `SD_HEXAGON_VMEM` 时取其值），并在触发夹紧时记录告警且在 `source` 中附加 `+fallback`。
 2. **按模型 VAE 族的自适应空间分块**：新增只读 C ABI `sd_get_vae_kind_name()` / `imagegen_vae_kind()`，在每次 `nativeGenerate` 时从实时 `imagegen_ctx` 查询当前模型的 VAE 族（不跨模型进程级锁存），经 `imagegen_policy::resolve_vae_tiling_policy()` 结合 `min(mbuf_dyn, effective_vmem - 256 MiB)` 安全上界与可用 RAM 决议分块档位：
@@ -142,7 +142,7 @@
                                      | C API: imagegen_init_v2(&params, moe, &rt_cfg)
                                      v
 +-------------------------------------------------------------------------+
-| 外挂补丁增量层 (patches/sdcpp/90, 95, 96, ..., 101)                       |
+| 外挂补丁增量层 (patches/sdcpp/90, 95, 96, 97)                              |
 |                                                                         |
 |  [A] 公共 C API 透传与版本化配置 / VAE 族查询                             |
 |      imagegen_init_v2() -> sd_set_hexagon_mbuf() / sd_set_runtime_options()|

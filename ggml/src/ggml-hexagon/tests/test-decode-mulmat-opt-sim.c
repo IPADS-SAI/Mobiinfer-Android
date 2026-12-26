@@ -554,11 +554,210 @@ static int test_sigmoid_1row_burst(void) {
     return 0;
 }
 
+static int test_nx_swiglu_nc0_and_k4096_parity(void) {
+    // 1. Exhaustive hmx_choose_nc0_cols check for K >= 4096 on >8 MiB VTCM vs <=8 MiB VTCM
+    {
+        const size_t ns[]  = { 256, 384, 512, 1024, 2048 };
+        const size_t ncs[] = { 256, 352, 384, 512 };
+        for (size_t ni = 0; ni < sizeof(ns) / sizeof(ns[0]); ++ni) {
+            for (size_t ci = 0; ci < sizeof(ncs) / sizeof(ncs[0]); ++ci) {
+                const size_t n  = ns[ni];
+                const size_t nc = ncs[ci];
+                const size_t nc0_12m = hmx_choose_nc0_cols(n, nc, 6, 6144, 12u * 1024u * 1024u);
+                const size_t nc0_8m  = hmx_choose_nc0_cols(n, nc, 6, 6144, 8u * 1024u * 1024u);
+                CHECK((nc0_12m & 31u) == 0u && nc0_12m > 0u && nc0_12m <= hex_smin(n, nc),
+                      "nc0_12m invalid for n=%zu nc=%zu: %zu", n, nc, nc0_12m);
+                if (n > nc) {
+                    CHECK(nc0_12m == 128u, "expected 12M K=6144 nc0=128 for n=%zu nc=%zu, got %zu", n, nc, nc0_12m);
+                } else {
+                    CHECK(nc0_12m < n, "expected 12M K=6144 1-chunk split for n=%zu nc=%zu, got %zu", n, nc, nc0_12m);
+                }
+                if (nc < 512u) {
+                    CHECK(nc0_8m == hex_smin(n, nc), "8M K=6144 nc<512 must stay invariant (got %zu)", nc0_8m);
+                }
+                const int cnt = (n > nc0_12m) ? (1 + hmx_ceil_div(n - nc0_12m, nc)) : 1;
+                size_t covered = 0;
+                for (int i = 0; i < cnt; ++i) {
+                    const size_t st  = hmx_chunk_col_start(i, nc0_12m, nc);
+                    const size_t len = hmx_chunk_col_len(i, n, nc0_12m, nc);
+                    CHECK(st == covered && len > 0u && len <= nc,
+                          "nc0 coverage gap n=%zu nc=%zu nc0=%zu i=%d", n, nc, nc0_12m, i);
+                    covered += len;
+                }
+                CHECK(covered == n, "nc0 total coverage %zu != %zu", covered, n);
+            }
+        }
+    }
+
+    // 2. hmx_mm_nx_swiglu_2d_f32 bit-exact parity with hmx_choose_nc0_cols:
+    //    Case A: K=2048, N_ff=1024, n_chunk=1024 (12 MiB splits 1-chunk -> 2x512 pipe4 vs 4 MiB serial 1-chunk)
+    //    Case B: K=2048, N_ff=1536, n_chunk=512  (12 MiB nc0=256 -> 256+512+512+256 vs 4 MiB 512+512+512)
+    //    Case C: 2-buffer fallback path with nc0 < n_chunk (ctx.vtcm_size just below pipe3_total_bytes on 12 MiB?
+    //            Verify with K=2048, N_ff=1536, n_chunk=512 -> 12 MiB pipe4 matches 4 MiB pipe4 bit-exact!)
+    const struct {
+        const char * name;
+        uint32_t     K;
+        uint32_t     N_ff;
+        uint32_t     n_chunk;
+        uint32_t     expect_first_ctiles;
+    } cases[] = {
+        { "NX_SWIGLU K=2048 N=1024 nc=1024 (1->2 split)", 2048u, 1024u, 1024u, 16u },
+        { "NX_SWIGLU K=2048 N=1536 nc=512 (nc0=256)",     2048u, 1536u,  512u,  8u },
+    };
+    const uint32_t M = 6u;
+    const uint32_t ts  = htp_tensor_get_tile_size(HTP_TYPE_Q4_0);
+    const uint32_t ats = hex_round_up(ts, 128);
+
+    for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
+        const uint32_t K    = cases[ci].K;
+        const uint32_t N_ff = cases[ci].N_ff;
+        uint8_t * wg   = (uint8_t *) aligned_alloc(128, (size_t) (N_ff / 32u) * (K / 32u) * ts);
+        uint8_t * wu   = (uint8_t *) aligned_alloc(128, (size_t) (N_ff / 32u) * (K / 32u) * ts);
+        float   * act  = (float *)   aligned_alloc(128, (size_t) M * K * sizeof(float));
+        float   * dref = (float *)   aligned_alloc(128, (size_t) M * N_ff * sizeof(float));
+        float   * dopt = (float *)   aligned_alloc(128, (size_t) M * N_ff * sizeof(float));
+
+        fill_q4_0_tiled(wg, K, N_ff);
+        fill_q4_0_tiled(wu, K, N_ff);
+        for (uint32_t i = 0; i < M * K; ++i) act[i] = rand_f32(0.25f);
+
+        struct htp_tensor twg   = make_tiled(wg, HTP_TYPE_Q4_0, K, N_ff);
+        struct htp_tensor twu   = make_tiled(wu, HTP_TYPE_Q4_0, K, N_ff);
+        struct htp_tensor tact  = make_f32_2d(act, K, M);
+        struct htp_tensor tdref = make_f32_2d(dref, N_ff, M);
+        struct htp_tensor tdopt = make_f32_2d(dopt, N_ff, M);
+
+        dma_queue dma0 = {0};
+        struct htp_context ctx;
+        init_ctx(&ctx, &dma0);
+
+        struct htp_mm_kernel_params kp;
+        memset(&kp, 0, sizeof(kp));
+        kp.n_hmx = 1; kp.n_hvx = 8; kp.n_act_hvx = 8; kp.pipeline = 1; kp.n_weights = 2;
+        kp.m_chunk = 32; kp.n_chunk = (int32_t) cases[ci].n_chunk;
+        kp.tile_size = (int32_t) ts; kp.aligned_tile_size = (int32_t) ats;
+        kp.div_n_act_hvx = init_fastdiv_values(8);
+        kp.div_ne00_padded = init_fastdiv_values(K);
+
+        struct htp_ops_context octx;
+        memset(&octx, 0, sizeof(octx));
+        octx.ctx = &ctx; octx.op = HTP_OP_MUL_MAT_NX; octx.op_params[15] = HTP_MM_VARIANT_NX_SWIGLU;
+        octx.n_hvx = 8;
+        octx.src[0] = &twg; octx.src[1] = &twu; octx.src[2] = &tact;
+
+        // Reference: <8 MiB VTCM (no nc0 shrink; 7 MiB fits n_chunk=512, 11.5M? Wait: use n_chunk=256 ref so both fit cleanly!)
+        // For Case A (n_chunk=1024 needs ~11 MiB), compare 12 MiB (nc=1024, nc0=512) against 12 MiB (nc=256, no shrink)!
+        kp.n_chunk = 256;
+        ctx.vtcm_size = 12u * 1024u * 1024u;
+        octx.dsts[0] = &tdref;
+        memset(dref, 0, (size_t) M * N_ff * sizeof(float));
+        int rc_ref = hmx_mm_nx_swiglu_2d_f32(&octx, &kp);
+        CHECK(rc_ref == HTP_STATUS_OK, "%s ref rc=%d", cases[ci].name, rc_ref);
+        CHECK(dma0.head == dma0.tail, "%s ref DMA not drained", cases[ci].name);
+
+        // Candidate: 12 MiB VTCM with full n_chunk -> triggers hmx_choose_nc0_cols!
+        kp.n_chunk = (int32_t) cases[ci].n_chunk;
+        ctx.vtcm_size = 12u * 1024u * 1024u;
+        octx.dsts[0] = &tdopt;
+        memset(dopt, 0, (size_t) M * N_ff * sizeof(float));
+        g_hmx_job_count = 0; g_hmx_col_tiles_n = 0;
+        int rc_opt = hmx_mm_nx_swiglu_2d_f32(&octx, &kp);
+        CHECK(rc_opt == HTP_STATUS_OK, "%s opt rc=%d", cases[ci].name, rc_opt);
+        CHECK(dma0.head == dma0.tail, "%s opt DMA not drained", cases[ci].name);
+        CHECK(g_hmx_col_tiles_log[0] == cases[ci].expect_first_ctiles &&
+              g_hmx_col_tiles_log[1] == cases[ci].expect_first_ctiles,
+              "%s expected first gate+up ctiles=%lu, got [%lu, %lu]",
+              cases[ci].name, (unsigned long) cases[ci].expect_first_ctiles,
+              (unsigned long) g_hmx_col_tiles_log[0], (unsigned long) g_hmx_col_tiles_log[1]);
+
+        for (uint32_t i = 0; i < M * N_ff; ++i) {
+            CHECK(!isnan(dopt[i]) && !isinf(dopt[i]), "%s NaN/Inf at %lu", cases[ci].name, (unsigned long) i);
+            CHECK(memcmp(&dref[i], &dopt[i], sizeof(float)) == 0,
+                  "%s bit mismatch at %lu: %g vs %g", cases[ci].name, (unsigned long) i, dref[i], dopt[i]);
+        }
+
+        // Also exercise the 2-buffer fallback loop with nc0 < n_chunk by sizing ctx.vtcm_size
+        // strictly between L.total_bytes and pipe3_total_bytes (only possible when L.total_bytes >= 8 MiB)
+        if (cases[ci].n_chunk == 1024u) {
+            struct htp_mm_hmx_vtcm_layout Ltmp;
+            htp_mm_hmx_vtcm_layout_build(&Ltmp, HTP_MM_KERNEL_HMX_2D, HTP_TYPE_Q4_0, K, 32, 1024, 1, 1, 8, ats, 0);
+            const size_t off_dst2 = hex_align_up(Ltmp.total_bytes, HTP_MM_HMX_TILE_SIZE);
+            const size_t pipe3_sz = off_dst2 + Ltmp.output_area_bytes;
+            CHECK(Ltmp.total_bytes >= 8u * 1024u * 1024u && pipe3_sz > Ltmp.total_bytes,
+                  "%s expected Ltmp.total_bytes (%zu) >= 8 MiB and pipe3_sz (%zu) > Ltmp.total_bytes",
+                  cases[ci].name, Ltmp.total_bytes, pipe3_sz);
+            ctx.vtcm_size = Ltmp.total_bytes; // forces else (2-buffer fallback) while vtcm >= 8 MiB -> nc0=512!
+            memset(dopt, 0, (size_t) M * N_ff * sizeof(float));
+            g_hmx_job_count = 0; g_hmx_col_tiles_n = 0;
+            int rc_fb = hmx_mm_nx_swiglu_2d_f32(&octx, &kp);
+            CHECK(rc_fb == HTP_STATUS_OK, "%s 2-buf fallback rc=%d", cases[ci].name, rc_fb);
+            CHECK(dma0.head == dma0.tail, "%s 2-buf fallback DMA not drained", cases[ci].name);
+            CHECK(g_hmx_col_tiles_log[0] == 16u && g_hmx_col_tiles_log[1] == 16u,
+                  "%s 2-buf fallback expected ctiles=16, got [%lu,%lu]",
+                  cases[ci].name, (unsigned long) g_hmx_col_tiles_log[0], (unsigned long) g_hmx_col_tiles_log[1]);
+            for (uint32_t i = 0; i < M * N_ff; ++i) {
+                CHECK(memcmp(&dref[i], &dopt[i], sizeof(float)) == 0,
+                      "%s 2-buf fallback mismatch at %lu", cases[ci].name, (unsigned long) i);
+            }
+        }
+
+        printf("PASS %s (jobs=%lu first_ct=%lu det=0)\n",
+               cases[ci].name, (unsigned long) g_hmx_job_count, (unsigned long) g_hmx_col_tiles_log[0]);
+        free(wg); free(wu); free(act); free(dref); free(dopt);
+    }
+
+    // 3. Real hmx_mm_2d_f32_ex bit-exact parity for K=4096, N=512, n_chunk=256 (12 MiB nc0=128 vs 8 MiB nc0=256)
+    {
+        const uint32_t K = 4096u, N = 512u;
+        uint8_t * w    = (uint8_t *) aligned_alloc(128, (size_t) (N / 32u) * (K / 32u) * ts);
+        float   * act  = (float *)   aligned_alloc(128, (size_t) M * K * sizeof(float));
+        float   * d8m  = (float *)   aligned_alloc(128, (size_t) M * N * sizeof(float));
+        float   * d12m = (float *)   aligned_alloc(128, (size_t) M * N * sizeof(float));
+        fill_q4_0_tiled(w, K, N);
+        for (uint32_t i = 0; i < M * K; ++i) act[i] = rand_f32(0.25f);
+
+        dma_queue dma0 = {0};
+        struct htp_context ctx;
+        init_ctx(&ctx, &dma0);
+        const struct fastdiv_values div_8 = init_fastdiv_values(8);
+        const struct fastdiv_values div_k = init_fastdiv_values(K);
+        const int wstride = (int) htp_tensor_get_row_size(HTP_TYPE_Q4_0, K);
+
+        ctx.vtcm_size = 8u * 1024u * 1024u;
+        g_hmx_job_count = 0; g_hmx_col_tiles_n = 0;
+        int rc8 = hmx_mm_2d_f32_ex(&ctx, &dma0, d8m, 0, 0, (dma_addr_t) (uintptr_t) act, 0, 0,
+                                   (dma_addr_t) (uintptr_t) w, (int) M, (int) K, (int) N, (int) K,
+                                   sizeof(float), wstride, HTP_TYPE_Q4_0, (int) K, (int) N, 0, (int) N,
+                                   32, 256, 1, 8, 8, &div_8, &div_k, (int) ts, (int) ats, 0, false);
+        CHECK(rc8 == 0 && dma0.head == dma0.tail && g_hmx_col_tiles_log[0] == 8u,
+              "K=4096 8MiB rc=%d ct0=%lu", rc8, (unsigned long) g_hmx_col_tiles_log[0]);
+
+        ctx.vtcm_size = 12u * 1024u * 1024u;
+        g_hmx_job_count = 0; g_hmx_col_tiles_n = 0;
+        int rc12 = hmx_mm_2d_f32_ex(&ctx, &dma0, d12m, 0, 0, (dma_addr_t) (uintptr_t) act, 0, 0,
+                                    (dma_addr_t) (uintptr_t) w, (int) M, (int) K, (int) N, (int) K,
+                                    sizeof(float), wstride, HTP_TYPE_Q4_0, (int) K, (int) N, 0, (int) N,
+                                    32, 256, 1, 8, 8, &div_8, &div_k, (int) ts, (int) ats, 0, false);
+        CHECK(rc12 == 0 && dma0.head == dma0.tail && g_hmx_col_tiles_log[0] == 4u && g_hmx_job_count == 3u,
+              "K=4096 12MiB rc=%d ct0=%lu jobs=%lu", rc12, (unsigned long) g_hmx_col_tiles_log[0], (unsigned long) g_hmx_job_count);
+
+        for (uint32_t i = 0; i < M * N; ++i) {
+            CHECK(!isnan(d12m[i]) && memcmp(&d8m[i], &d12m[i], sizeof(float)) == 0,
+                  "K=4096 parity mismatch at %lu", (unsigned long) i);
+        }
+        printf("PASS K=4096 N=512 nc=256 (8M ct0=8 vs 12M ct0=4 jobs=3 det=0)\n");
+        free(w); free(act); free(d8m); free(d12m);
+    }
+
+    return 0;
+}
+
 int main(void) {
     if (test_ffn_swiglu_pipelined() != 0) return 1;
     if (test_nx_4way_nc0_shrink() != 0) return 1;
     if (test_nx_q2k_chunk64_parity() != 0) return 1;
     if (test_sigmoid_1row_burst() != 0) return 1;
+    if (test_nx_swiglu_nc0_and_k4096_parity() != 0) return 1;
     printf("PASS: test-decode-mulmat-opt-sim\n");
     return 0;
 }

@@ -307,4 +307,22 @@ class BenchmarkReportTest {
         assertTrue(unloadedEngine.thinkingHistory.isEmpty())
         assertEquals(0, unloadedEngine.clearCount)
     }
+
+    @Test
+    fun onlyAnAttachedDraftCanEnableTheReportLabel() {
+        fun label(stats: String?) = BenchmarkRunner.resolveSpeculativeLabel(
+            MemoryPressureController.parseActiveDraftFamily(stats)
+        )
+        for (raw in listOf(null, "{}", "malformed", """{"active_draft_family":""}""",
+                """{"active_draft_family":null}""", """{"active_draft_family":"none"}""")) {
+            assertEquals(null, label(raw))
+        }
+        assertEquals("DSpark", label("""{"active_draft_family":"draft-dspark"}"""))
+        assertEquals("DFlash2", label("""{"ready":true,"active_draft_family": "draft-dflash"}"""))
+        assertEquals("MTP", label("""{"active_draft_family":"draft-mtp"}"""))
+        assertEquals("DSpine2", label("""{"active_draft_family":"draft-dspine"}"""))
+        assertEquals("DFlashSpine", label("""{"active_draft_family":"draft-dflashspine"}"""))
+        assertEquals("EAGLE3", label("""{"active_draft_family":"draft-eagle3"}"""))
+        assertEquals("Draft", label("""{"active_draft_family":"draft-simple"}"""))
+    }
 }

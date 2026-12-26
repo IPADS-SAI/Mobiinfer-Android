@@ -68,6 +68,10 @@ class VisionReloadFailureTest {
         private val testPrefsName: String,
         private val testCacheDir: File,
     ) : ContextWrapper(base) {
+        // LlamaEngine stores the application context. Preserve the isolated
+        // preferences and cache when the singleton normalizes its argument.
+        override fun getApplicationContext(): Context = this
+
         override fun getSharedPreferences(name: String?, mode: Int): SharedPreferences {
             val mapped = if (name == ModelPrefsStore.PREFS_NAME) testPrefsName else name
             return super.getSharedPreferences(mapped, mode)
@@ -113,11 +117,13 @@ class VisionReloadFailureTest {
                     }
                 } finally {
                     engine.destroy()
+                    // destroy() queues native teardown on the shared dispatcher.
+                    runBlocking {
+                        withTimeout(CLEANUP_TIMEOUT_MS) {
+                            engine.state.first { it is LlamaState.Uninitialized }
+                        }
+                    }
                 }
-                assertTrue(
-                    "Isolated engine must be destroyed before removing its test files",
-                    engine.state.value is LlamaState.Uninitialized,
-                )
             }
         }.exceptionOrNull()
         if (::collectorScope.isInitialized) collectorScope.cancel()
@@ -154,8 +160,8 @@ class VisionReloadFailureTest {
                     "in state ${existing.state.value.javaClass.simpleName}",
                 existing.state.value is LlamaState.Initialized && LlamaEngine.loadedModelId == null,
             )
-            // destroy waits on the engine dispatcher and eventually takes the
-            // Companion monitor itself. Never hold that monitor while waiting.
+            // Release the singleton outside its monitor. Native teardown runs
+            // on the same dispatcher as initialization of the next engine.
             existing.destroy()
         }
         synchronized(LlamaEngine.Companion) {

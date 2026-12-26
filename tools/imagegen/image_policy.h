@@ -497,6 +497,23 @@ inline VaeTilingDecision resolve_vae_tiling_policy(
     return dec;
 }
 
+// Backwards-compatible 8-argument overload defaulting to 2D VAE profile (Flux2/KL).
+inline VaeTilingDecision resolve_vae_tiling_policy(
+        int width,
+        int height,
+        int64_t mem_avail_bytes,
+        int64_t mbuf_dyn_bytes,
+        const std::string & prop_tiling_override,
+        const std::string & env_tiling_override,
+        int prop_tile_size_override,
+        float prop_overlap_override) {
+    return resolve_vae_tiling_policy(
+        width, height, mem_avail_bytes, mbuf_dyn_bytes,
+        /*vmem_bytes=*/0, VaeFamily::Flux2Or2d,
+        prop_tiling_override, env_tiling_override,
+        prop_tile_size_override, prop_overlap_override);
+}
+
 // Canonical Linux/Android AArch64 ELF AT_HWCAP / AT_HWCAP2 bit definitions
 // (arch/arm64/include/uapi/asm/hwcap.h). Verified via static_assert against
 // <asm/hwcap.h> when compiling for Linux/Android AArch64.
@@ -776,23 +793,6 @@ inline bool check_arm64_cpu_compatibility(
         *reason_out = std::move(msg);
     }
     return false;
-}
-
-// Backwards-compatible 8-argument overload defaulting to 2D VAE profile (Flux2/KL).
-inline VaeTilingDecision resolve_vae_tiling_policy(
-        int width,
-        int height,
-        int64_t mem_avail_bytes,
-        int64_t mbuf_dyn_bytes,
-        const std::string & prop_tiling_override,
-        const std::string & env_tiling_override,
-        int prop_tile_size_override,
-        float prop_overlap_override) {
-    return resolve_vae_tiling_policy(
-        width, height, mem_avail_bytes, mbuf_dyn_bytes,
-        /*vmem_bytes=*/0, VaeFamily::Flux2Or2d,
-        prop_tiling_override, env_tiling_override,
-        prop_tile_size_override, prop_overlap_override);
 }
 
 } // namespace imagegen_policy

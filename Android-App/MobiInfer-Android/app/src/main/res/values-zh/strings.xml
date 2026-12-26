@@ -155,6 +155,12 @@
     <string name="rename_conversation_hint">会话名称</string>
     <string name="delete_conversation_title">删除会话</string>
     <string name="delete_conversation_confirm">确定要删除该会话及其记录吗？</string>
+    <string name="batch_delete_conversations">批量删除</string>
+    <string name="select_all_conversations">全选</string>
+    <string name="deselect_all_conversations">取消全选</string>
+    <string name="delete_conversations_count">删除（%1$d）</string>
+    <string name="delete_conversations_confirm">确定要删除选中的 %1$d 个会话及其记录吗？</string>
+    <string name="reply_stopped">已停止回复</string>
     <string name="default_conversation_title">新对话</string>
 
     <!-- Image slicing settings (chat-page popup) -->
@@ -380,7 +386,7 @@
     <string name="context_size_ultra_long_hint">超长上下文：已强制启用按需分页 + Q8_0 KV（启动仅约 4 MiB，满载 KV 峰值约 %1$.2f GiB）；超长输入预填充耗时较长，请保持电量与散热。</string>
     <string name="context_size_streaming_experimental_hint">提示：256K–1M 超长上下文为实验性功能，当前可能不稳定，将自动启用流式 KV 卸载（建议使用至少 16 GB 内存的设备）。</string>
     <string name="context_size_low_vmem_hint">当前芯片使用 32 位 NPU 内存映射窗口（连续 F16 KV），已自动将上下文长度限制为 %1$s，以免内存不足。</string>
-    <string name="prefill_progress_with_rate">正在读取提示词… %1$d / %2$d (%3$d tok/s)</string>
+    <string name="prefill_progress_with_rate">正在读取提示词… %1$d / %2$d (%3$.1f tok/s)</string>
     <string name="prefill_progress_no_rate">正在读取提示词… %1$d / %2$d</string>
     <string name="context_limit_reached">已达到上下文上限，回复被截断。可在“模型管理”里调大上下文长度。</string>
     <string name="context_limit_reached_with_usage">已达到上下文上限（%1$d / %2$d tokens），回复被截断。可在“模型管理”里调大上下文长度。</string>
@@ -394,10 +400,10 @@
     <string name="model_delete">删除</string>
     <string name="model_paused_progress">已暂停 · %1$d%%</string>
     <string name="model_ready_state">已下载</string>
-    <string name="model_retired_ready_state">已弃用 · 建议改用 Q4_0</string>
+    <string name="model_retired_ready_state">已弃用 · 建议改用纯 NPU 新档</string>
     <string name="model_retired_incomplete_state">已弃用 · 文件不完整（仅可删除释放空间）</string>
     <string name="model_retired_incomplete_toast">该旧版模型已弃用且本地文件不完整，请点击删除以释放空间</string>
-    <string name="model_retired_download_disabled">该模型档位已弃用，不再提供下载；请改用 Q4_0 或删除旧文件释放空间</string>
+    <string name="model_retired_download_disabled">该模型档位已弃用，不再提供下载；请改用纯 NPU 新档或删除旧文件释放空间</string>
     <string name="model_update_available_state">旧版权重可用（可更新或删除）</string>
     <string name="model_update_confirm">更新</string>
     <string name="model_not_downloaded_hint">该模型尚未下载，发送消息时会提示下载</string>
@@ -422,7 +428,7 @@
     <string name="model_desc_minicpm5_q3k">MiniCPM5 15B-A2.5B 轻量级端侧 MoE（Q4_K 稠密主干 + imatrix Q3_K Compact 27 层 Hexagon 专家 + DSpark Q4_0 投机草稿，约 7.1 GB，适配 8–16 GB 内存设备）。</string>
     <string name="model_desc_minicpm5_q40">MiniCPM5 15B-A2.5B Q4_0 高精度端侧 MoE（Q4_K 稠密主干 + imatrix Q4_0 27 层 Hexagon 专家 + DSpark Q4_0 投机草稿，约 8.9 GB，支持 12 GB+ 全驻留与 8 GB+ 弹性缓存）。</string>
     <string name="model_desc_minicpm5_q4km_std">MiniCPM5 15B-A2.5B Q4_K_M 标准单文件 GGUF（约 9.1 GB，适配非骁龙 Vulkan GPU / CPU 文件映射推理）。</string>
-    <string name="model_desc_qwen4_q4k_retired">已弃用（已由 Q4_0 替代）：已下载的本地权重可继续运行，或点击删除释放约 34.7 GB 空间。</string>
+    <string name="model_desc_qwen4_q4k_retired">已弃用（已由纯 NPU IQ4 / IQ5 替代）：已下载的本地权重可继续运行，或点击删除释放约 34.7 GB 空间。</string>
     <string name="model_desc_qwen4_q2k">Qwen4-35B-A3B Q2_K 端侧 MoE 低内存高速档（Fast-LES-Q4_0 稠密主干 + imatrix Q2_K 40 层专家 + DFlash2 Q4_0 草稿，约 25.0 GB）。</string>
     <string name="model_desc_qwen4_q2k_std">Qwen4 35B-A3B Q2_K 标准单文件 GGUF（约 23.8 GB，适配非骁龙 Vulkan GPU / CPU 文件映射推理）。</string>
     <string name="model_desc_qwen35_35b_q2k">Qwen3.5 35B-A3B 端侧 MoE 低内存档；主模型与专家为 Q2_K imatrix，一键下载主模型、视觉投影、DSpark 草稿和 41 层专家</string>

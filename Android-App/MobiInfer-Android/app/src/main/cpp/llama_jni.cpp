@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "android_env_guard.h"
+#include "android_openmp.h"
 #include "android_prop_bridge.h"
 #include "hexagon_arch.h"
 #include "logging.h"
@@ -490,6 +491,25 @@ static bool             g_allow_htp = true;
 static RuntimeBackend   g_active_backend = RuntimeBackend::CPU;
 static std::string      g_backend_description = "CPU";
 
+using kmp_set_blocktime_fn = void (*)(int);
+using kmp_get_blocktime_fn = int (*)();
+static kmp_set_blocktime_fn g_kmp_set_blocktime = nullptr;
+static kmp_get_blocktime_fn g_kmp_get_blocktime = nullptr;
+static int                  g_kmp_blocktime_default_ms = 0;
+static bool                 g_kmp_blocktime_explicit_override = false;
+
+static mobiinfer::ScopedOpenmpBlocktime make_cpu_openmp_blocktime_guard() {
+    const bool active = (g_active_backend == RuntimeBackend::CPU) &&
+                        mobiinfer::android_openmp_can_spin(g_kmp_blocktime_explicit_override,
+                                mobiinfer::android_env_get("OMP_WAIT_POLICY"));
+    return mobiinfer::ScopedOpenmpBlocktime(
+        active,
+        mobiinfer::kAndroidCpuActiveKmpBlocktimeMs,
+        g_kmp_blocktime_default_ms,
+        g_kmp_set_blocktime,
+        g_kmp_get_blocktime);
+}
+
 static const char * runtime_backend_code(RuntimeBackend b) {
     switch (b) {
         case RuntimeBackend::NPU_HEXAGON: return "NPU_HEXAGON";
@@ -910,21 +930,24 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
         const std::string kmp_affinity = mobiinfer::android_apply_kmp_affinity_init_value(
                 mobiinfer::android_prop_get("debug.mobiinfer.kmp_affinity"));
         LOGi("OpenMP affinity: KMP_AFFINITY=%s", kmp_affinity.c_str());
-        // Default OpenMP worker blocktime to 0 ms (passive wait) before libomp initializes.
-        // ggml-cpu otherwise defaults KMP_BLOCKTIME=200 ms, which makes 3 OpenMP worker threads
-        // busy-spin continuously across HTP+MoE decode (~1.6 CPU cores wasted), starving the
-        // MoE pread I/O pool and raising SoC thermals during co-resident workloads.
-        const std::string kmp_bt = mobiinfer::android_prop_get("debug.mobiinfer.kmp_blocktime");
-        const char * kmp_val = !kmp_bt.empty() ? kmp_bt.c_str() : "0";
-        setenv("KMP_BLOCKTIME", kmp_val, 1);
-        if (std::strcmp(kmp_val, "0") == 0) {
-            setenv("OMP_WAIT_POLICY", "PASSIVE", 1);
+        // Default to sleeping workers for co-resident backends. Dense CPU
+        // inference opts into a short spin inside its compute scope. Keep
+        // explicit wait policies intact, including a requested zero.
+        const auto kmp_pol = mobiinfer::android_apply_kmp_blocktime_init_value(
+                mobiinfer::android_prop_get("debug.mobiinfer.kmp_blocktime"));
+        g_kmp_blocktime_default_ms = kmp_pol.blocktime_ms;
+        g_kmp_blocktime_explicit_override = kmp_pol.explicit_override;
+        g_kmp_set_blocktime = reinterpret_cast<kmp_set_blocktime_fn>(
+                dlsym(RTLD_DEFAULT, "kmp_set_blocktime"));
+        g_kmp_get_blocktime = reinterpret_cast<kmp_get_blocktime_fn>(
+                dlsym(RTLD_DEFAULT, "kmp_get_blocktime"));
+        if (g_kmp_set_blocktime) {
+            g_kmp_set_blocktime(kmp_pol.blocktime_ms);
         }
-        using kmp_set_blocktime_fn = void (*)(int);
-        if (auto fn = reinterpret_cast<kmp_set_blocktime_fn>(dlsym(RTLD_DEFAULT, "kmp_set_blocktime"))) {
-            fn(mobiinfer::android_prop_parse_int(kmp_val, 0, /*allow_zero=*/true));
-        }
-        LOGi("OpenMP wait: KMP_BLOCKTIME=%s", kmp_val);
+        LOGi("OpenMP wait: KMP_BLOCKTIME=%s passive=%d override=%d",
+             kmp_pol.blocktime_env.c_str(),
+             kmp_pol.set_passive_wait_policy ? 1 : 0,
+             kmp_pol.explicit_override ? 1 : 0);
         // Default to polling via the dedicated nonblocking DSP queue API.
         // Read before backend registration, which caches this setting once.
         // adb shell setprop debug.mobiinfer.htp_poll 0 disables polling; restart the App.
@@ -1656,6 +1679,17 @@ try {
 }
 }
 
+static bool is_htp_dense_vlm_arch(const char * architecture) {
+    if (!architecture || architecture[0] == '\0') {
+        return false;
+    }
+    return std::strcmp(architecture, "qwen3vl")  == 0 ||
+           std::strcmp(architecture, "qwen35")   == 0 ||
+           std::strcmp(architecture, "qwen2vl")  == 0 ||
+           std::strcmp(architecture, "minicpmv") == 0 ||
+           std::strcmp(architecture, "internvl") == 0;
+}
+
 extern "C"
 JNIEXPORT jint JNICALL
 Java_com_mobiinfer_demo_LlamaEngine_loadMmproj(JNIEnv *env, jobject,
@@ -1703,7 +1737,8 @@ try {
     const bool tight_vmem = (active_backend == RuntimeBackend::NPU_HEXAGON) && tight_htp_vmem();
     mobiinfer::ScopedEnvGuard mtmd_env_guard;
     if (active_backend == RuntimeBackend::NPU_HEXAGON) {
-        mparams.use_gpu = (std::string(architecture) == "qwen3vl") && !tight_vmem;
+        const bool htp0_available = (ggml_backend_dev_by_name("HTP0") != nullptr);
+        mparams.use_gpu = is_htp_dense_vlm_arch(architecture) && !tight_vmem && htp0_available;
         mtmd_env_guard.set_or_unset("MTMD_BACKEND_DEVICE", mparams.use_gpu, "HTP0");
     } else if (active_backend == RuntimeBackend::GPU_VULKAN) {
         ggml_backend_dev_t vk0 = find_vulkan_gpu_device();
@@ -1747,8 +1782,11 @@ try {
     }
 
     g_ctx_vision = mtmd_init_from_file(mmproj_path, g_model, mparams);
-    if (!g_ctx_vision && mparams.use_gpu && active_backend == RuntimeBackend::GPU_VULKAN) {
-        LOGw("%s: Vulkan vision init failed; retrying mmproj on CPU", __func__);
+    if (!g_ctx_vision && mparams.use_gpu &&
+        (active_backend == RuntimeBackend::GPU_VULKAN ||
+         active_backend == RuntimeBackend::NPU_HEXAGON)) {
+        LOGw("%s: %s vision init failed; retrying mmproj on CPU",
+             __func__, runtime_backend_code(active_backend));
         mparams.use_gpu = false;
         mtmd_env_guard.unset("MTMD_BACKEND_DEVICE");
         g_ctx_vision = mtmd_init_from_file(mmproj_path, g_model, mparams);
@@ -2548,6 +2586,7 @@ static int apply_system_prompt(JNIEnv *env, jstring jsystem_prompt, bool keep_st
              __func__, (void *) g_context, (void *) g_chat_templates.get());
         return 3;
     }
+    const auto omp_bt_guard = make_cpu_openmp_blocktime_guard();
     ScopedJniUtfChars system_prompt_utf(env, jsystem_prompt);
     if (!system_prompt_utf) {
         return 1;
@@ -2783,6 +2822,82 @@ Java_com_mobiinfer_demo_LlamaEngine_chatTemplateNative(
         [](const char * msg) { LOGe("chatTemplateNative threw: %s", msg); });
 }
 
+static jint prefill_image_bitmap(mtmd_bitmap * bitmap, const char * caller) {
+    if (!bitmap) {
+        LOGe("%s: null bitmap", caller);
+        return 3;
+    }
+
+    mtmd_input_text text;
+    // 4.7's image embeddings belong inside the user turn, before its text.
+    // Keep the turn open until processUserPrompt appends the question.
+    const std::string image_prompt =
+        std::string(g_moe && !g_image_prefilled ? "<|im_start|>user\n" : "") + mtmd_default_marker();
+    text.text = image_prompt.c_str();
+    text.add_special = current_position == 0;
+    text.parse_special = true;
+
+    mtmd_input_chunks * chunks = mtmd_input_chunks_init();
+    const mtmd_bitmap * bitmaps_cptr[] = { bitmap };
+    int32_t res = mtmd_tokenize(g_ctx_vision, chunks, &text,
+                                bitmaps_cptr, 1);
+
+    mtmd_bitmap_free(bitmap);
+
+    if (res != 0) {
+        LOGe("%s: mtmd_tokenize failed with code %d", caller, res);
+        mtmd_input_chunks_free(chunks);
+        return 4;
+    }
+
+    // Tight-VMEM parts (Hexagon v73/v75) only get n_ctx=2048.  The text path
+    // guards against overrunning it with shift_context() inside
+    // decode_tokens_in_batches(), but the vision path calls
+    // mtmd_helper_eval_chunks() directly: a second image in the same
+    // conversation reuses M-RoPE positions that are already occupied in the
+    // KV cache and llama_decode() fails with "failed to find a memory slot
+    // for batch of size 256" (the turn is then silently dropped by the UI).
+    // Reclaim the conversation KV, keeping the system prompt, so every
+    // vision turn starts from a clean position range.
+    const bool tight_vmem = tight_htp_vmem();
+    auto reclaim_vision_context = [&]() {
+        LOGi("%s: reclaiming vision KV: position %d -> %d (n_ctx=%d)",
+             caller, (int) current_position, (int) system_prompt_position, g_n_ctx);
+        llama_memory_seq_rm(llama_get_memory(g_context), 0,
+                            system_prompt_position, -1);
+        current_position = system_prompt_position;
+    };
+    if (tight_vmem && current_position > system_prompt_position + 1) {
+        reclaim_vision_context();
+    }
+
+    llama_pos new_n_past;
+    bool eval_failed = mtmd_helper_eval_chunks(g_ctx_vision, g_context, chunks,
+                                               current_position, 0, g_batch_size,
+                                               false, &new_n_past);
+    if (eval_failed && tight_vmem) {
+        // Fallback for any position conflict the pre-check could not predict.
+        LOGw("%s: image eval failed; retrying once after a full KV reclaim", caller);
+        reclaim_vision_context();
+        eval_failed = mtmd_helper_eval_chunks(g_ctx_vision, g_context, chunks,
+                                              current_position, 0, g_batch_size,
+                                              false, &new_n_past);
+    }
+    if (eval_failed) {
+        LOGe("%s: mtmd_helper_eval_chunks failed!", caller);
+        mtmd_input_chunks_free(chunks);
+        return 5;
+    }
+
+    current_position = new_n_past;
+    mtmd_input_chunks_free(chunks);
+    g_image_prefilled = true;
+    g_vision_mode = true;
+
+    LOGi("%s: Image prefilled, current_position: %d", caller, current_position);
+    return 0;
+}
+
 extern "C"
 JNIEXPORT jint JNICALL
 Java_com_mobiinfer_demo_LlamaEngine_prefillImage(
@@ -2823,6 +2938,7 @@ Java_com_mobiinfer_demo_LlamaEngine_prefillImage(
                 LOGe("prefillImage: context not initialised!");
                 return 1;
             }
+            const auto omp_bt_guard = make_cpu_openmp_blocktime_guard();
 
             auto *bitmap = mtmd_helper_bitmap_init_from_buf(
                 g_ctx_vision,
@@ -2836,77 +2952,76 @@ Java_com_mobiinfer_demo_LlamaEngine_prefillImage(
                 return 3;
             }
 
-            mtmd_input_text text;
-            // 4.7's image embeddings belong inside the user turn, before its text.
-            // Keep the turn open until processUserPrompt appends the question.
-            const std::string image_prompt =
-                std::string(g_moe && !g_image_prefilled ? "<|im_start|>user\n" : "") + mtmd_default_marker();
-            text.text = image_prompt.c_str();
-            text.add_special = current_position == 0;
-            text.parse_special = true;
-
-            mtmd_input_chunks * chunks = mtmd_input_chunks_init();
-            const mtmd_bitmap * bitmaps_cptr[] = { bitmap };
-            int32_t res = mtmd_tokenize(g_ctx_vision, chunks, &text,
-                                        bitmaps_cptr, 1);
-
-            mtmd_bitmap_free(bitmap);
-
-            if (res != 0) {
-                LOGe("prefillImage: mtmd_tokenize failed with code %d", res);
-                mtmd_input_chunks_free(chunks);
-                return 4;
-            }
-
-            // Tight-VMEM parts (Hexagon v73/v75) only get n_ctx=2048.  The text path
-            // guards against overrunning it with shift_context() inside
-            // decode_tokens_in_batches(), but the vision path calls
-            // mtmd_helper_eval_chunks() directly: a second image in the same
-            // conversation reuses M-RoPE positions that are already occupied in the
-            // KV cache and llama_decode() fails with "failed to find a memory slot
-            // for batch of size 256" (the turn is then silently dropped by the UI).
-            // Reclaim the conversation KV, keeping the system prompt, so every
-            // vision turn starts from a clean position range.
-            const bool tight_vmem = tight_htp_vmem();
-            auto reclaim_vision_context = [&]() {
-                LOGi("prefillImage: reclaiming vision KV: position %d -> %d (n_ctx=%d)",
-                     (int) current_position, (int) system_prompt_position, g_n_ctx);
-                llama_memory_seq_rm(llama_get_memory(g_context), 0,
-                                    system_prompt_position, -1);
-                current_position = system_prompt_position;
-            };
-            if (tight_vmem && current_position > system_prompt_position + 1) {
-                reclaim_vision_context();
-            }
-
-            llama_pos new_n_past;
-            bool eval_failed = mtmd_helper_eval_chunks(g_ctx_vision, g_context, chunks,
-                                                       current_position, 0, g_batch_size,
-                                                       false, &new_n_past);
-            if (eval_failed && tight_vmem) {
-                // Fallback for any position conflict the pre-check could not predict.
-                LOGw("prefillImage: image eval failed; retrying once after a full KV reclaim");
-                reclaim_vision_context();
-                eval_failed = mtmd_helper_eval_chunks(g_ctx_vision, g_context, chunks,
-                                                      current_position, 0, g_batch_size,
-                                                      false, &new_n_past);
-            }
-            if (eval_failed) {
-                LOGe("prefillImage: mtmd_helper_eval_chunks failed!");
-                mtmd_input_chunks_free(chunks);
-                return 5;
-            }
-
-            current_position = new_n_past;
-            mtmd_input_chunks_free(chunks);
-            g_image_prefilled = true;
-            g_vision_mode = true;
-
-            LOGi("prefillImage: Image prefilled, current_position: %d", current_position);
-            return 0;
+            return prefill_image_bitmap(bitmap, "prefillImage");
         },
         static_cast<jint>(2),
         [](const char * msg) { LOGe("prefillImage threw: %s", msg); });
+}
+
+extern "C"
+JNIEXPORT jint JNICALL
+Java_com_mobiinfer_demo_LlamaEngine_prefillImageRgb(
+        JNIEnv *env,
+        jobject /*unused*/,
+        jbyteArray jrgb_data,
+        jint jwidth,
+        jint jheight
+) {
+    return jni_guard::jni_catch_all_or_throw(
+        env,
+        [&]() -> jint {
+            if (!env || !jrgb_data || jwidth <= 0 || jheight <= 0) {
+                LOGe("prefillImageRgb: invalid arguments (w=%d h=%d)",
+                     static_cast<int>(jwidth), static_cast<int>(jheight));
+                return 2;
+            }
+            ScopedJniByteArrayElements rgb_bytes(env, jrgb_data, JNI_ABORT);
+            if (!rgb_bytes) {
+                LOGe("prefillImageRgb: Failed to get RGB data from Java");
+                return 2;
+            }
+            constexpr uint64_t kMaxRgbPixels = 256ULL * 1024ULL * 1024ULL;
+            const uint64_t pixels = static_cast<uint64_t>(jwidth) * static_cast<uint64_t>(jheight);
+            const uint64_t expected_bytes = pixels * 3ULL;
+            if (pixels == 0 || pixels > kMaxRgbPixels ||
+                rgb_bytes.length() < 0 ||
+                static_cast<uint64_t>(rgb_bytes.length()) < expected_bytes) {
+                LOGe("prefillImageRgb: buffer size %d too small for %dx%d RGB (%llu bytes)",
+                     static_cast<int>(rgb_bytes.length()),
+                     static_cast<int>(jwidth), static_cast<int>(jheight),
+                     static_cast<unsigned long long>(expected_bytes));
+                return 2;
+            }
+
+            if (g_moe_runtime) {
+                LOGe("prefillImageRgb: unsupported under embedded MoE runtime (requires encoded bytes)");
+                return 1;
+            }
+            if (!g_ctx_vision) {
+                LOGe("prefillImageRgb: mmproj not loaded!");
+                return 1;
+            }
+            if (!g_context) {
+                LOGe("prefillImageRgb: context not initialised!");
+                return 1;
+            }
+
+            auto * bitmap = mtmd_bitmap_init(
+                static_cast<uint32_t>(jwidth),
+                static_cast<uint32_t>(jheight),
+                reinterpret_cast<const unsigned char *>(rgb_bytes.data()));
+            rgb_bytes.release();
+
+            if (!bitmap) {
+                LOGe("prefillImageRgb: mtmd_bitmap_init failed for %dx%d",
+                     static_cast<int>(jwidth), static_cast<int>(jheight));
+                return 3;
+            }
+
+            return prefill_image_bitmap(bitmap, "prefillImageRgb");
+        },
+        static_cast<jint>(2),
+        [](const char * msg) { LOGe("prefillImageRgb threw: %s", msg); });
 }
 
 extern "C"
@@ -3019,6 +3134,7 @@ try {
         env->ThrowNew(env->FindClass("java/lang/IllegalStateException"), "Model is not ready; reload before sending a prompt");
         return 1;
     }
+    const auto omp_bt_guard = make_cpu_openmp_blocktime_guard();
     const float desired_temp = g_sampling_temperature.load(std::memory_order_acquire);
     if (desired_temp != g_sampler_applied_temp) {
         common_sampler * updated = new_sampler(desired_temp);
@@ -3190,6 +3306,7 @@ static int generic_restore_prefill_image(const std::vector<uint8_t> & image) {
     if (!g_ctx_vision || image.empty()) {
         return 0;
     }
+    const auto omp_bt_guard = make_cpu_openmp_blocktime_guard();
 
     auto * bitmap = mtmd_helper_bitmap_init_from_buf(
         g_ctx_vision, image.data(), image.size());
@@ -3231,6 +3348,7 @@ static int generic_restore_eval_text(const std::string & formatted) {
     if (formatted.empty()) {
         return 0;
     }
+    const auto omp_bt_guard = make_cpu_openmp_blocktime_guard();
     if (g_ctx_vision) {
         mtmd_input_text text;
         text.text          = formatted.c_str();
@@ -3665,6 +3783,7 @@ Java_com_mobiinfer_demo_LlamaEngine_generateNextToken(
                      (void *) g_context, (void *) g_model, (void *) g_sampler);
                 return nullptr;
             }
+            const auto omp_bt_guard = make_cpu_openmp_blocktime_guard();
             if (current_position >= stop_generation_position) {
                 return nullptr;
             }

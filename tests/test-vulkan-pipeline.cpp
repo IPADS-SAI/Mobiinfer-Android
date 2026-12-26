@@ -5,6 +5,22 @@
 #include <string>
 #include <thread>
 
+static_assert(ggml_vk_adreno_matmul_work_scale(false, 128, 1) == 16, "dense prompt");
+static_assert(ggml_vk_adreno_matmul_work_scale(true, 1, 128) == 16, "broadcast MoE prompt");
+static_assert(ggml_vk_adreno_matmul_work_scale(true, 8, 128) == 16, "expanded MoE prompt");
+static_assert(ggml_vk_adreno_matmul_work_scale(true, 16, 1) == 1, "MoE decode");
+static_assert(ggml_vk_adreno_matmul_work_scale(false, 1, 32) == 1, "dense decode");
+static_assert(ggml_vk_adreno_matmul_work_scale(true, 8, 15) == 1, "short prompt");
+static_assert(ggml_vk_adreno_matmul_work_scale(true, 8, 16) == 2, "first budget increase");
+
+static_assert(ggml_vk_adreno_fa_rows(16, 64, 128, 128) == 8, "GQA prefill at 1024 keys");
+static_assert(ggml_vk_adreno_fa_rows(8, 64, 72, 72) == 4, "narrow D split");
+static_assert(ggml_vk_adreno_fa_rows(8, 64, 192, 128) == 8, "asymmetric heads");
+static_assert(ggml_vk_adreno_fa_rows(8, 64, 256, 256) == 4, "wide heads");
+static_assert(ggml_vk_adreno_fa_rows(1, 64, 128, 128) == 1, "one-row decode");
+static_assert(ggml_vk_adreno_fa_rows(16, 32, 128, 128) == 16, "other subgroup sizes");
+static_assert(ggml_vk_adreno_fa_rows(16, 32, 256, 256) == 8, "existing Qualcomm limit");
+
 struct mock_pipeline {
     std::string name = "test";
     std::atomic<bool> compiled{false};

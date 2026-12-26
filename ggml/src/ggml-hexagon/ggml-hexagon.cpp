@@ -1775,24 +1775,91 @@ static enum ggml_status ggml_backend_hexagon_buffer_init_tensor(ggml_backend_buf
     return GGML_STATUS_SUCCESS;
 }
 
+static bool ggml_hexagon_buffer_is_alloc_only(ggml_backend_buffer_t buffer) {
+    if (!buffer || !buffer->buft || !buffer->buft->context) {
+        return false;
+    }
+    auto * bt_ctx = static_cast<ggml_backend_hexagon_buffer_type_context *>(buffer->buft->context);
+    return bt_ctx && buffer->buft == &bt_ctx->dev_ctx->alloc_only_buffer_type;
+}
+
+static void ggml_hexagon_unpack_tensor_bytes(void * data, const ggml_tensor * tiled_base, size_t offset, size_t size) {
+    const uint32_t flags = ggml_hexagon_tensor_get_flags(tiled_base);
+    if (flags & HTP_TENSOR_Q3K_COMPACT) {
+        htp_unpack_q3k_compact(data, tiled_base, offset, size);
+    } else {
+        htp_unpack_tensor_tiled(data, tiled_base, offset, size);
+    }
+}
+
+static void ggml_hexagon_write_tensor_bytes(ggml_backend_buffer_t buffer,
+                                            ggml_tensor *         tensor,
+                                            const void *          data,
+                                            size_t                offset,
+                                            size_t                size) {
+    if (size == 0) {
+        return;
+    }
+    // Pre-tiled alloc-only MoE expert banks stay tiled across uploads so graph
+    // repacking never packs them a second time.
+    if (ggml_hexagon_buffer_is_alloc_only(buffer)) {
+        memcpy((char *) tensor->data + offset, data, size);
+        return;
+    }
+
+    size_t tiled_offs = 0;
+    ggml_tensor * tiled_base = const_cast<ggml_tensor *>(ggml_hexagon_tensor_find_tiled_base(tensor, &tiled_offs));
+    if (!tiled_base) {
+        memcpy((char *) tensor->data + offset, data, size);
+        return;
+    }
+
+    const size_t base_nbytes = ggml_nbytes(tiled_base);
+    if (tensor == tiled_base && offset == 0 && size == base_nbytes) {
+        // Full re-upload of a previously tiled weight: clear HTP_TENSOR_TILED and
+        // invalidate cached graphs so subsequent reads see raw bytes and the next
+        // MUL_MAT repacks cleanly once.
+        ggml_hexagon_tensor_clear_flags(tiled_base, HTP_TENSOR_TILED);
+        g_hexagon_buffer_gen.fetch_add(1, std::memory_order_release);
+        memcpy((char *) tiled_base->data, data, size);
+        return;
+    }
+
+    // Partial re-upload or write through a view over a tiled tensor: materialize
+    // logical bytes first, patch the target range, and return the base to raw layout.
+    GGML_ASSERT(tiled_offs + offset + size <= base_nbytes);
+    std::vector<uint8_t> raw(base_nbytes);
+    ggml_hexagon_unpack_tensor_bytes(raw.data(), tiled_base, 0, base_nbytes);
+    memcpy(raw.data() + tiled_offs + offset, data, size);
+    memcpy((char *) tiled_base->data, raw.data(), base_nbytes);
+    ggml_hexagon_tensor_clear_flags(tiled_base, HTP_TENSOR_TILED);
+    g_hexagon_buffer_gen.fetch_add(1, std::memory_order_release);
+}
+
 static void ggml_backend_hexagon_buffer_set_tensor(ggml_backend_buffer_t buffer,
                                                    ggml_tensor *         tensor,
                                                    const void *          data,
                                                    size_t                offset,
                                                    size_t                size) {
-    auto sbuf = (ggml_hexagon_shared_buffer *) buffer->context;
-    auto sess = sbuf->sess;
+    try {
+        auto sbuf = (ggml_hexagon_shared_buffer *) buffer->context;
+        auto sess = sbuf->sess;
 
-    sess->flush_sync_if_needed();
+        sess->flush_sync_if_needed();
 
-    if (ggml_backend_buffer_get_usage(buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
-        ggml_hexagon_tensor_set_flags(tensor, HTP_TENSOR_WEIGHT);
+        if (ggml_backend_buffer_get_usage(buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+            ggml_hexagon_tensor_set_flags(tensor, HTP_TENSOR_WEIGHT);
+        }
+
+        HEX_VERBOSE("ggml-hex: %s set-tensor %s : data %p offset %zu size %zu usage %d flags 0x%x\n",
+            sess->c_name(), tensor->name, data, offset, size, (int) buffer->usage, ggml_hexagon_tensor_get_flags(tensor));
+
+        ggml_hexagon_write_tensor_bytes(buffer, tensor, data, offset, size);
+    } catch (const std::exception & exc) {
+        GGML_LOG_ERROR("ggml-hex: buffer_set_tensor failed: %s\n", exc.what());
+    } catch (...) {
+        GGML_LOG_ERROR("ggml-hex: buffer_set_tensor failed: unknown exception\n");
     }
-
-    HEX_VERBOSE("ggml-hex: %s set-tensor %s : data %p offset %zu size %zu usage %d flags 0x%x\n",
-        sess->c_name(), tensor->name, data, offset, size, (int) buffer->usage, ggml_hexagon_tensor_get_flags(tensor));
-
-    memcpy((char *) tensor->data + offset, data, size);
 }
 
 static void ggml_backend_hexagon_buffer_get_tensor(ggml_backend_buffer_t buffer,
@@ -1800,25 +1867,29 @@ static void ggml_backend_hexagon_buffer_get_tensor(ggml_backend_buffer_t buffer,
                                                    void *                data,
                                                    size_t                offset,
                                                    size_t                size) {
-    auto sbuf = (ggml_hexagon_shared_buffer *) buffer->context;
-    auto sess = sbuf->sess;
+    try {
+        auto sbuf = (ggml_hexagon_shared_buffer *) buffer->context;
+        auto sess = sbuf->sess;
 
-    sess->flush_sync_if_needed();
+        sess->flush_sync_if_needed();
 
-    const uint32_t flags = ggml_hexagon_tensor_get_flags(tensor);
+        const uint32_t flags = ggml_hexagon_tensor_get_flags(tensor);
 
-    HEX_VERBOSE("ggml-hex: %s get-tensor %s : data %p offset %zu size %zu usage %d flags 0x%x\n",
-            sess->c_name(), tensor->name, data, offset, size, (int) buffer->usage, flags);
+        HEX_VERBOSE("ggml-hex: %s get-tensor %s : data %p offset %zu size %zu usage %d flags 0x%x\n",
+                sess->c_name(), tensor->name, data, offset, size, (int) buffer->usage, flags);
 
-    if ((flags & HTP_TENSOR_TILED) == 0) {
-        memcpy(data, (const char *) tensor->data + offset, size);
-        return;
-    }
+        size_t tiled_offs = 0;
+        const ggml_tensor * tiled_base = ggml_hexagon_tensor_find_tiled_base(tensor, &tiled_offs);
+        if (!tiled_base) {
+            memcpy(data, (const char *) tensor->data + offset, size);
+            return;
+        }
 
-    if (flags & HTP_TENSOR_Q3K_COMPACT) {
-        htp_unpack_q3k_compact(data, tensor, offset, size);
-    } else {
-        htp_unpack_tensor_tiled(data, tensor, offset, size);
+        ggml_hexagon_unpack_tensor_bytes(data, tiled_base, tiled_offs + offset, size);
+    } catch (const std::exception & exc) {
+        GGML_LOG_ERROR("ggml-hex: buffer_get_tensor failed: %s\n", exc.what());
+    } catch (...) {
+        GGML_LOG_ERROR("ggml-hex: buffer_get_tensor failed: unknown exception\n");
     }
 }
 
@@ -1841,20 +1912,53 @@ static void ggml_backend_hexagon_buffer_set_tensor_2d(ggml_backend_buffer_t buff
                                                       size_t                n_copies,
                                                       size_t                stride_tensor,
                                                       size_t                stride_data) {
-    auto sbuf = (ggml_hexagon_shared_buffer *) buffer->context;
-    auto sess = sbuf->sess;
+    try {
+        auto sbuf = (ggml_hexagon_shared_buffer *) buffer->context;
+        auto sess = sbuf->sess;
 
-    sess->flush_sync_if_needed();
+        sess->flush_sync_if_needed();
 
-    if (ggml_backend_buffer_get_usage(buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
-        ggml_hexagon_tensor_set_flags(tensor, HTP_TENSOR_WEIGHT);
-    }
+        if (ggml_backend_buffer_get_usage(buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+            ggml_hexagon_tensor_set_flags(tensor, HTP_TENSOR_WEIGHT);
+        }
 
-    HEX_VERBOSE("ggml-hex: %s set-tensor-2d %s : data %p offset %zu size %zu n_copies %zu stride_tensor %zu stride_data %zu usage %d flags 0x%x\n",
-                sess->c_name(), tensor->name, data, offset, size, n_copies, stride_tensor, stride_data, (int) buffer->usage, ggml_hexagon_tensor_get_flags(tensor));
+        HEX_VERBOSE("ggml-hex: %s set-tensor-2d %s : data %p offset %zu size %zu n_copies %zu stride_tensor %zu stride_data %zu usage %d flags 0x%x\n",
+                    sess->c_name(), tensor->name, data, offset, size, n_copies, stride_tensor, stride_data, (int) buffer->usage, ggml_hexagon_tensor_get_flags(tensor));
 
-    for (size_t i = 0; i < n_copies; i++) {
-        memcpy((uint8_t *) tensor->data + offset + i * stride_tensor, (const uint8_t *) data + i * stride_data, size);
+        if (n_copies == 0 || size == 0) {
+            return;
+        }
+
+        if (!ggml_hexagon_buffer_is_alloc_only(buffer)) {
+            size_t tiled_offs = 0;
+            ggml_tensor * tiled_base = const_cast<ggml_tensor *>(ggml_hexagon_tensor_find_tiled_base(tensor, &tiled_offs));
+            if (tiled_base) {
+                const size_t base_nbytes = ggml_nbytes(tiled_base);
+                const size_t span_end = tiled_offs + offset + (n_copies - 1) * stride_tensor + size;
+                GGML_ASSERT(span_end <= base_nbytes);
+                std::vector<uint8_t> raw(base_nbytes);
+                const bool full_overwrite = (tensor == tiled_base && offset == 0 &&
+                                             stride_tensor == size && n_copies * size == base_nbytes);
+                if (!full_overwrite) {
+                    ggml_hexagon_unpack_tensor_bytes(raw.data(), tiled_base, 0, base_nbytes);
+                }
+                for (size_t i = 0; i < n_copies; i++) {
+                    memcpy(raw.data() + tiled_offs + offset + i * stride_tensor, (const uint8_t *) data + i * stride_data, size);
+                }
+                memcpy((char *) tiled_base->data, raw.data(), base_nbytes);
+                ggml_hexagon_tensor_clear_flags(tiled_base, HTP_TENSOR_TILED);
+                g_hexagon_buffer_gen.fetch_add(1, std::memory_order_release);
+                return;
+            }
+        }
+
+        for (size_t i = 0; i < n_copies; i++) {
+            memcpy((uint8_t *) tensor->data + offset + i * stride_tensor, (const uint8_t *) data + i * stride_data, size);
+        }
+    } catch (const std::exception & exc) {
+        GGML_LOG_ERROR("ggml-hex: buffer_set_tensor_2d failed: %s\n", exc.what());
+    } catch (...) {
+        GGML_LOG_ERROR("ggml-hex: buffer_set_tensor_2d failed: unknown exception\n");
     }
 }
 
@@ -1866,41 +1970,50 @@ static void ggml_backend_hexagon_buffer_get_tensor_2d(ggml_backend_buffer_t buff
                                                       size_t                n_copies,
                                                       size_t                stride_tensor,
                                                       size_t                stride_data) {
-    auto sbuf = (ggml_hexagon_shared_buffer *) buffer->context;
-    auto sess = sbuf->sess;
+    try {
+        auto sbuf = (ggml_hexagon_shared_buffer *) buffer->context;
+        auto sess = sbuf->sess;
 
-    sess->flush_sync_if_needed();
+        sess->flush_sync_if_needed();
 
-    const uint32_t flags = ggml_hexagon_tensor_get_flags(tensor);
+        HEX_VERBOSE("ggml-hex: %s get-tensor-2d %s : data %p offset %zu size %zu n_copies %zu stride_tensor %zu stride_data %zu usage %d\n",
+                    sess->c_name(), tensor->name, data, offset, size, n_copies, stride_tensor, stride_data, (int) buffer->usage);
 
-    HEX_VERBOSE("ggml-hex: %s get-tensor-2d %s : data %p offset %zu size %zu n_copies %zu stride_tensor %zu stride_data %zu usage %d\n",
-                sess->c_name(), tensor->name, data, offset, size, n_copies, stride_tensor, stride_data, (int) buffer->usage);
-
-    if ((flags & HTP_TENSOR_TILED) == 0) {
-        for (size_t i = 0; i < n_copies; i++) {
-            memcpy((uint8_t *)data + i * stride_data, (const uint8_t *)tensor->data + offset + i * stride_tensor, size);
+        size_t tiled_offs = 0;
+        const ggml_tensor * tiled_base = ggml_hexagon_tensor_find_tiled_base(tensor, &tiled_offs);
+        if (!tiled_base) {
+            for (size_t i = 0; i < n_copies; i++) {
+                memcpy((uint8_t *)data + i * stride_data, (const uint8_t *)tensor->data + offset + i * stride_tensor, size);
+            }
+            return;
         }
-        return;
-    }
 
-    size_t temp_size      = n_copies > 0 ? (n_copies - 1) * stride_tensor + size : 0;
-    size_t slice_size     = tensor->ne[1] * ggml_row_size(tensor->type, tensor->ne[0]);
-    size_t slice_offset   = offset % slice_size;
-    size_t row_size_bytes = ggml_row_size(tensor->type, tensor->ne[0]);
+        if (n_copies == 0 || size == 0) {
+            return;
+        }
 
-    GGML_ASSERT((slice_offset % row_size_bytes) == 0 && "offset must be aligned to row boundary");
-    GGML_ASSERT((temp_size % row_size_bytes)    == 0 && "temp_size must be a multiple of row size");
-    GGML_ASSERT((offset + temp_size) <= ggml_nbytes(tensor));
+        const size_t temp_size     = (n_copies - 1) * stride_tensor + size;
+        const size_t logical_off   = tiled_offs + offset;
+        const uint32_t base_flags  = ggml_hexagon_tensor_get_flags(tiled_base);
+        GGML_ASSERT((logical_off + temp_size) <= ggml_nbytes(tiled_base));
+        if (base_flags & HTP_TENSOR_Q3K_COMPACT) {
+            const size_t row_size_bytes = ggml_row_size(tiled_base->type, tiled_base->ne[0]);
+            const size_t slice_size     = (size_t) tiled_base->ne[1] * row_size_bytes;
+            const size_t slice_offset   = logical_off % slice_size;
+            GGML_ASSERT((slice_offset % row_size_bytes) == 0 && "offset must be aligned to row boundary");
+            GGML_ASSERT((temp_size % row_size_bytes)    == 0 && "temp_size must be a multiple of row size");
+        }
 
-    std::vector<uint8_t> temp_buf(temp_size);
-    if (flags & HTP_TENSOR_Q3K_COMPACT) {
-        htp_unpack_q3k_compact(temp_buf.data(), tensor, offset, temp_size);
-    } else {
-        htp_unpack_tensor_tiled(temp_buf.data(), tensor, offset, temp_size);
-    }
+        std::vector<uint8_t> temp_buf(temp_size);
+        ggml_hexagon_unpack_tensor_bytes(temp_buf.data(), tiled_base, logical_off, temp_size);
 
-    for (size_t i = 0; i < n_copies; i++) {
-        memcpy((uint8_t *) data + i * stride_data, temp_buf.data() + i * stride_tensor, size);
+        for (size_t i = 0; i < n_copies; i++) {
+            memcpy((uint8_t *) data + i * stride_data, temp_buf.data() + i * stride_tensor, size);
+        }
+    } catch (const std::exception & exc) {
+        GGML_LOG_ERROR("ggml-hex: buffer_get_tensor_2d failed: %s\n", exc.what());
+    } catch (...) {
+        GGML_LOG_ERROR("ggml-hex: buffer_get_tensor_2d failed: unknown exception\n");
     }
 }
 
@@ -1910,20 +2023,26 @@ static void ggml_backend_hexagon_buffer_set_tensor_n(ggml_backend_buffer_t buffe
                                                      const size_t * offsets,
                                                      const size_t * sizes,
                                                      size_t n_tensors) {
-    const bool is_weights = ggml_backend_buffer_get_usage(buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
-    auto sbuf = (ggml_hexagon_shared_buffer *) buffer->context;
-    auto sess = sbuf->sess;
+    try {
+        const bool is_weights = ggml_backend_buffer_get_usage(buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
+        auto sbuf = (ggml_hexagon_shared_buffer *) buffer->context;
+        auto sess = sbuf->sess;
 
-    sess->flush_sync_if_needed();
+        sess->flush_sync_if_needed();
 
-    for (size_t i = 0; i < n_tensors; i++) {
-        if (sizes[i] == 0) {
-            continue;
+        for (size_t i = 0; i < n_tensors; i++) {
+            if (sizes[i] == 0) {
+                continue;
+            }
+            if (is_weights) {
+                ggml_hexagon_tensor_set_flags(tensors[i], HTP_TENSOR_WEIGHT);
+            }
+            ggml_hexagon_write_tensor_bytes(buffer, tensors[i], data[i], offsets[i], sizes[i]);
         }
-        if (is_weights) {
-            ggml_hexagon_tensor_set_flags(tensors[i], HTP_TENSOR_WEIGHT);
-        }
-        memcpy((char *) tensors[i]->data + offsets[i], data[i], sizes[i]);
+    } catch (const std::exception & exc) {
+        GGML_LOG_ERROR("ggml-hex: buffer_set_tensor_n failed: %s\n", exc.what());
+    } catch (...) {
+        GGML_LOG_ERROR("ggml-hex: buffer_set_tensor_n failed: unknown exception\n");
     }
 }
 
@@ -6426,6 +6545,7 @@ static bool ggml_backend_hexagon_device_supports_op(ggml_backend_dev_t dev, cons
                     continue;
                 }
                 if ((ggml_hexagon_tensor_is_q3k_compact(op->src[i]) && (i != 0 || op->op != GGML_OP_MUL_MAT_ID)) ||
+                        ggml_hexagon_tensor_has_tiled_base(op->src[i]) ||
                         ggml_backend_hexagon_buffer_type_get_alloc_size(&dev_ctx->buffer_type, op->src[i]) > sess->max_vmem) {
                     supp = false;
                 }
@@ -7956,6 +8076,10 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     static_assert((unsigned int) HTP_TYPE_Q4_0 == (unsigned int) GGML_TYPE_Q4_0,
                   "please update hexagon_type to match ggml_type");
     static_assert((unsigned int) HTP_TYPE_Q4_1 == (unsigned int) GGML_TYPE_Q4_1,
+                  "please update hexagon_type to match ggml_type");
+    static_assert((unsigned int) HTP_TYPE_Q5_0 == (unsigned int) GGML_TYPE_Q5_0,
+                  "please update hexagon_type to match ggml_type");
+    static_assert((unsigned int) HTP_TYPE_Q5_1 == (unsigned int) GGML_TYPE_Q5_1,
                   "please update hexagon_type to match ggml_type");
     static_assert((unsigned int) HTP_TYPE_Q8_0 == (unsigned int) GGML_TYPE_Q8_0,
                   "please update hexagon_type to match ggml_type");

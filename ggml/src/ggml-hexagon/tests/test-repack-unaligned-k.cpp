@@ -238,15 +238,14 @@ static void test_single_and_subtile_unpack(ggml_context * ctx, ggml_type qtype, 
               label);
     }
 
-    // 4. Unaligned sub-row read (e.g. partial block slice inside a row) for IQ2_NL / IQ3_NL
-    if ((qtype == GGML_TYPE_IQ2_NL || qtype == GGML_TYPE_IQ3_NL ||
-         qtype == GGML_TYPE_IQ2_NL_G16 || qtype == GGML_TYPE_IQ3_NL_G16 || qtype == GGML_TYPE_IQ5_NL_G16) && row_bytes > 24 && ne1 >= 35) {
+    // 4. Unaligned sub-row read (partial block slice inside a row) for all tested quant types
+    if (row_bytes > 24 && ne1 >= 35) {
         const size_t sub_off = (size_t) 33 * row_bytes + 7;
         const size_t sub_len = row_bytes - 13;
         std::vector<uint8_t> sub_bytes(sub_len, 0x99);
         htp_unpack_tensor_tiled(sub_bytes.data(), t, sub_off, sub_len);
         check(std::memcmp(sub_bytes.data(), full_unpacked.data() + sub_off, sub_len) == 0,
-              "IQ2/3_NL unaligned sub-row unpack bit-exact");
+              "unaligned sub-row unpack bit-exact");
     }
 }
 
@@ -309,6 +308,8 @@ int main() {
     test_single_and_subtile_unpack(ctx, GGML_TYPE_IQ5_NL_G16, 2048, 70, "IQ5_NL_G16 [2048, 70] single-row & cross-tile unpack");
     test_single_and_subtile_unpack(ctx, GGML_TYPE_Q3_K,   2048, 70, "Q3_K [2048, 70] single-row & cross-tile unpack");
     test_single_and_subtile_unpack(ctx, GGML_TYPE_Q4_1,   2048, 70, "Q4_1 [2048, 70] single-row & cross-tile unpack");
+    test_single_and_subtile_unpack(ctx, GGML_TYPE_Q5_0,   2048, 70, "Q5_0 [2048, 70] single-row & cross-tile unpack");
+    test_single_and_subtile_unpack(ctx, GGML_TYPE_Q5_1,   2048, 70, "Q5_1 [2048, 70] single-row & cross-tile unpack");
     test_single_and_subtile_unpack(ctx, GGML_TYPE_MXFP4,  2048, 70, "MXFP4 [2048, 70] single-row & cross-tile unpack");
     test_single_and_subtile_unpack(ctx, GGML_TYPE_Q8_0,   2048, 70, "Q8_0 [2048, 70] single-row & cross-tile unpack");
     test_single_and_subtile_unpack(ctx, GGML_TYPE_Q1_0,   2048, 70, "Q1_0 [2048, 70] single-row & cross-tile unpack");

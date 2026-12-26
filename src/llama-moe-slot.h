@@ -74,6 +74,10 @@ public:
     /// True when elastic_compute_grow should borrow chunk_paging slabs before
     /// growing the temporary wide-prefill compute buffer by `extra_bytes`.
     bool should_lend_for_elastic_compute(size_t extra_bytes) const;
+    /// Probe without changing mappings. Recheck after synchronizing backends,
+    /// before any graph binding, L0 prefetch, or elastic compute loan.
+    size_t prefill_reclaim_bytes(int32_t n_rows) const;
+    size_t reclaim_for_prefill(int32_t n_rows);
     /// Returns a device-resident [1, n_expert] I32 slot lookup table tensor when
     /// `layer` is eligible for zero-CPU-split DSP slot translation (all experts
     /// resident in the decode window for `n_rows`). Returns nullptr otherwise.

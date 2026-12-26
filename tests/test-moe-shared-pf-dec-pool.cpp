@@ -1713,6 +1713,37 @@ static void test_tail_prefill_warm_policy_and_32bit_vmem_defaults() {
           "explicit ownership_group=4 always honored");
 }
 
+static void test_pf_delta_prefill_headroom() {
+    using namespace llama_moe;
+    constexpr int64_t mb = 1024;  // KiB
+    const int64_t floor = pf_delta_sync_hard_floor_kb(0, 1536 * mb);
+    const int64_t chunk = 44 * mb;
+    // #574: the next allocation fails even though MemAvailable exceeds the floor.
+    CHECK(!pf_delta_prealloc_mem_allows(1051 * mb, floor, chunk), "27 MiB cannot back a 44 MiB chunk");
+    CHECK(pf_delta_reclaim_bytes(1051 * mb, floor, chunk) == 17 * kMiB,
+          "ask only for the missing 17 MiB; the pager rounds up");
+    CHECK(pf_delta_reclaim_bytes(895 * mb, floor, chunk) == 173 * kMiB,
+          "include the safety reserve when starting below it");
+    CHECK(pf_delta_reclaim_bytes(1068 * mb, floor, chunk) == 0, "exact fit keeps all Decode slots");
+    CHECK(pf_delta_reclaim_bytes(1068 * mb - 1, floor, chunk) == 1024, "one KiB short");
+    CHECK(pf_delta_reclaim_bytes(-1, floor, chunk) == 0 &&
+          pf_delta_reclaim_bytes(0, floor, chunk) == 0, "no eviction on an unavailable probe");
+    CHECK(pf_delta_reclaim_bytes(900 * mb, floor, 0) == 0, "already backed prefill needs no release");
+    CHECK(pf_delta_reclaim_bytes(1, floor, std::numeric_limits<int64_t>::max()) == 0,
+          "an invalid size must not evict the entire cache");
+
+    // 256 experts, 25 slots/chunk, 3 base chunks and 8 reserved for lookahead.
+    const int32_t target = compute_pf_delta_layer_target_chunks(256, 3 * 25 - 8, true, 25);
+    CHECK(target == 8, "size for the window after shrinking");
+    CHECK(pf_delta_missing_chunks(target, 25, 512, 8, 0, 0) == 8, "one bank, never both");
+    CHECK(pf_delta_missing_chunks(target, 25, 512, 8, 2, 3) == 3, "credit both reusable banks");
+    CHECK(pf_delta_missing_chunks(target, 25, 512, 8, 4, 4) == 0, "enough existing backing");
+    CHECK(pf_delta_missing_chunks(target, 25, 9, 8, 0, 0) == 3, "short tail selects at most 72 experts");
+    CHECK(pf_delta_missing_chunks(target, 25, 9, 8, 2, 4) == 0, "no over-release on a short follow-up");
+    CHECK(pf_delta_missing_chunks(target, 25, 0, 8, 0, 0) == 0 &&
+          pf_delta_missing_chunks(target, 0, 512, 8, 0, 0) == 0, "inactive geometry is a no-op");
+}
+
 static void test_pf_delta_sync_low_mem_floor_and_single_bank_collapse() {
     constexpr int64_t kMiB_KB = 1024;
     // 1. Hard sync floor is NEVER 0 and preserves ~256 MiB hysteresis below soft floor,
@@ -2384,6 +2415,7 @@ int main() {
     test_warm_from_prefill_zero_evict_preserves_decode_residents();
     test_mixed_quant_shared_delta_group_and_safety_floor();
     test_tail_prefill_warm_policy_and_32bit_vmem_defaults();
+    test_pf_delta_prefill_headroom();
     test_pf_delta_sync_low_mem_floor_and_single_bank_collapse();
     test_pf_delta_quiesced_pregraph_lifecycle_and_midgraph_safety();
     test_p1_1_multi_htp_sync_and_unmap_gate();

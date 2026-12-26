@@ -36,3 +36,10 @@ fi
     -o "$TMP/test-submit-recovery"
 
 "$TMP/test-submit-recovery"
+
+"$CXX" -std=c++17 -O2 -Wall -Wextra -Werror \
+    -I "$SDCPP_SOURCE_DIR/ggml/src/ggml-hexagon/htp" \
+    "$HERE/test-htp-mmap.cpp" \
+    -o "$TMP/test-htp-mmap"
+
+"$TMP/test-htp-mmap"

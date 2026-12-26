@@ -3,10 +3,13 @@
 //
 // Build & run via tools/imagegen CMake host target `test-vae-decode-fallback`.
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <string>
@@ -58,10 +61,16 @@ enum ggml_status hooked_graph_compute(ggml_backend_t backend, struct ggml_cgraph
 }
 
 struct MockKrea2WanVAE : public VAE {
-    explicit MockKrea2WanVAE(ggml_backend_t backend)
+    explicit MockKrea2WanVAE(ggml_backend_t backend, bool enable_scale = false)
         : VAE(VERSION_KREA2, backend) {
-        scale_input = false;
+        scale_input = enable_scale;
     }
+
+    void set_scale_input(bool v) { scale_input = v; }
+
+    // Optional deterministic raw output override (for pre-clamp NaN/Inf testing).
+    std::function<void(sd::Tensor<float> &, int)> raw_output_mutator;
+    int compute_calls = 0;
 
     std::string get_desc() override { return "mock_krea2_wan_vae"; }
     int get_encoder_output_channels(int input_channels) override { return input_channels; }
@@ -74,6 +83,7 @@ struct MockKrea2WanVAE : public VAE {
                                const sd::Tensor<float> & z,
                                bool decode_graph) override {
         SD_UNUSED(decode_graph);
+        const int call_idx = compute_calls++;
         const int sf = get_scale_factor();
         auto get_graph = [&]() -> ggml_cgraph * {
             ggml_cgraph * gf  = new_graph_custom(64);
@@ -85,6 +95,9 @@ struct MockKrea2WanVAE : public VAE {
         auto res = GGMLRunner::compute(get_graph, n_threads, false);
         if (!res.has_value()) {
             return {};
+        }
+        if (raw_output_mutator) {
+            raw_output_mutator(*res, call_idx);
         }
         return std::move(*res);
     }
@@ -201,6 +214,103 @@ int main() {
         CHECK(out.empty());
         CHECK(g_inj.calls == 2);
         CHECK(g_inj.seen_latent_w[0] == 128 && g_inj.seen_latent_w[1] == 32);
+    }
+
+    // Case 6: Direct raw VAE output with mixed NaN + finite -1.0f (reproducing
+    // the 261,633 white + 511 yellow pattern that scale_tensor_to_0_1 would
+    // silently turn into valid [0, 1] pixels) MUST fail before normalization.
+    {
+        reset_injector(/*fail_above_w=*/0, GGML_STATUS_SUCCESS);
+        vae.set_scale_input(true);
+        vae.compute_calls = 0;
+        vae.raw_output_mutator = [](sd::Tensor<float> & raw, int) {
+            const int64_t n = raw.numel();
+            for (int64_t i = 0; i < n; ++i) {
+                raw.data()[i] = std::numeric_limits<float>::quiet_NaN();
+            }
+            const int64_t tail = std::min<int64_t>(511, n);
+            for (int64_t i = n - tail; i < n; ++i) {
+                raw.data()[i] = -1.0f;
+            }
+        };
+        auto z   = make_constant_latent(64, 64, 0.0f);
+        auto out = vae.decode(/*n_threads=*/2, z, make_tiling(false, 0, 0.25f));
+        CHECK(out.empty());
+        CHECK(vae.last_compute_status() == GGML_STATUS_FAILED);
+        CHECK(g_inj.calls == 1);
+    }
+
+    // Case 7: Direct raw VAE output containing +Inf / -Inf MUST fail before normalization.
+    {
+        reset_injector(/*fail_above_w=*/0, GGML_STATUS_SUCCESS);
+        vae.set_scale_input(true);
+        vae.compute_calls = 0;
+        vae.raw_output_mutator = [](sd::Tensor<float> & raw, int) {
+            raw.data()[raw.numel() / 2] = std::numeric_limits<float>::infinity();
+            raw.data()[raw.numel() - 1] = -std::numeric_limits<float>::infinity();
+        };
+        auto z   = make_constant_latent(32, 32, 0.25f);
+        auto out = vae.decode(/*n_threads=*/2, z, make_tiling(false, 0, 0.25f));
+        CHECK(out.empty());
+        CHECK(vae.last_compute_status() == GGML_STATUS_FAILED);
+        CHECK(g_inj.calls == 1);
+    }
+
+    // Case 8: Tiled raw VAE output where tile 0 produces NaN MUST fail fast
+    // on tile 0 (no blending, no wasted remaining tiles, no fallback retry).
+    {
+        reset_injector(/*fail_above_w=*/0, GGML_STATUS_SUCCESS);
+        vae.set_scale_input(true);
+        vae.compute_calls = 0;
+        vae.raw_output_mutator = [](sd::Tensor<float> & raw, int call_idx) {
+            if (call_idx == 0) {
+                raw.data()[0] = std::numeric_limits<float>::quiet_NaN();
+            }
+        };
+        auto z   = make_constant_latent(64, 64, 0.0f);
+        auto out = vae.decode(/*n_threads=*/2, z, make_tiling(true, 384, 0.25f));
+        CHECK(out.empty());
+        CHECK(vae.last_compute_status() == GGML_STATUS_FAILED);
+        CHECK(g_inj.calls == 1);
+    }
+
+    // Case 9: Tiled raw VAE output where tile 1 produces a single +Inf MUST
+    // fail fast on tile 1 (exact 2 calls, no fallback retry).
+    {
+        reset_injector(/*fail_above_w=*/0, GGML_STATUS_SUCCESS);
+        vae.set_scale_input(true);
+        vae.compute_calls = 0;
+        vae.raw_output_mutator = [](sd::Tensor<float> & raw, int call_idx) {
+            if (call_idx == 1) {
+                raw.data()[raw.numel() - 1] = std::numeric_limits<float>::infinity();
+            }
+        };
+        auto z   = make_constant_latent(64, 64, 0.0f);
+        auto out = vae.decode(/*n_threads=*/2, z, make_tiling(true, 384, 0.25f));
+        CHECK(out.empty());
+        CHECK(vae.last_compute_status() == GGML_STATUS_FAILED);
+        CHECK(g_inj.calls == 2);
+    }
+
+    // Case 10: Positive tests — legitimate finite near-uniform / saturated
+    // images (near-white +0.99f, pure white +1.0f, pure black -1.0f) MUST pass
+    // cleanly on both direct and tiled decode with scale_input = true.
+    {
+        vae.set_scale_input(true);
+        vae.raw_output_mutator = nullptr;
+        for (float val : { 0.99f, 1.0f, -1.0f }) {
+            const float expected = std::max(0.0f, std::min(1.0f, (val + 1.0f) * 0.5f));
+            for (bool tiled : { false, true }) {
+                reset_injector(/*fail_above_w=*/0, GGML_STATUS_SUCCESS);
+                auto z   = make_constant_latent(64, 64, val);
+                auto out = vae.decode(/*n_threads=*/2, z, make_tiling(tiled, 384, 0.25f));
+                CHECK(!out.empty());
+                CHECK(vae.last_compute_status() == GGML_STATUS_SUCCESS);
+                CHECK(out.shape()[0] == 512 && out.shape()[1] == 512 && out.shape()[2] == 3);
+                CHECK(std::fabs(out.data()[0] - expected) < 1e-4f);
+                CHECK(std::fabs(out.data()[out.numel() - 1] - expected) < 1e-4f);
+            }
+        }
     }
 
     cpu->iface.graph_compute = g_inj.orig_graph_compute;
