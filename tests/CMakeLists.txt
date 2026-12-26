@@ -889,14 +889,16 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     add_executable(test-kv-config test-kv-config.cpp)
     target_compile_features(test-kv-config PRIVATE cxx_std_17)
     target_include_directories(test-kv-config PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src
+        ${CMAKE_CURRENT_SOURCE_DIR}/../ggml/include)
     llama_test(test-kv-config)
     set_tests_properties(test-kv-config PROPERTIES TIMEOUT 30)
 
     add_executable(test-qwen4-model-config test-qwen4-model-config.cpp)
     target_compile_features(test-qwen4-model-config PRIVATE cxx_std_17)
     target_include_directories(test-qwen4-model-config PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src
+        ${CMAKE_CURRENT_SOURCE_DIR}/../ggml/include)
     llama_test(test-qwen4-model-config)
     set_tests_properties(test-qwen4-model-config PROPERTIES TIMEOUT 30)
 
@@ -940,6 +942,18 @@ if (UNIX AND LLAMA_BUILD_SERVER AND LLAMA_BUILD_TOOLS AND (NOT WIN32 OR NOT BUIL
     target_link_libraries(test-server-e2e-smoke PRIVATE server-context llama llama-common cpp-httplib Threads::Threads)
     llama_test(test-server-e2e-smoke)
     set_tests_properties(test-server-e2e-smoke PROPERTIES TIMEOUT 30)
+
+    add_executable(test-dspine-multiseq
+        test-dspine-multiseq.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../tools/server/server-http.cpp)
+    target_compile_features(test-dspine-multiseq PRIVATE cxx_std_17)
+    target_compile_definitions(test-dspine-multiseq PRIVATE LLAMA_HTTP_NO_UI)
+    target_include_directories(test-dspine-multiseq PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../tools/server
+        ${CMAKE_CURRENT_SOURCE_DIR}/../vendor)
+    target_link_libraries(test-dspine-multiseq PRIVATE server-context llama llama-common cpp-httplib Threads::Threads)
+    llama_test(test-dspine-multiseq)
+    set_tests_properties(test-dspine-multiseq PROPERTIES TIMEOUT 360)
 
     add_executable(test-server-http-stop
         test-server-http-stop.cpp

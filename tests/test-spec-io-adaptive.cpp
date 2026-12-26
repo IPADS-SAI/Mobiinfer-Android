@@ -13,6 +13,7 @@
 
 #include "llama.h"
 #include "speculative-adaptive.h"
+#include "speculative-ngram.h"
 
 #include <cmath>
 #include <cstdint>
@@ -1364,6 +1365,209 @@ void test_dspine_conf_hit_rate_gate_cold_start_warmup() {
     }
 }
 
+void test_dspine_ngram_io_adapt_shield_and_k0_rescue() {
+    // Mirror draft-dspine's io_adapt (draft_overhead_frac=0.16) + LLAMA_SPEC_NGRAM_PREMATCH=1
+    // orchestration:
+    //  1. io_adapt contracts neural draft to k=0 under 0% acceptance + inflated compute;
+    //  2. N-gram pre-matcher rescues k=0 steps (ng_ctx.neural_bypassed_k0 == true -> n_k0_hits >= 1);
+    //  3. ngram_last_step gating shields io_adapt's t_draft_ms_ema, acc_samples, p_geo(),
+    //     n_updates, and obs_comp_ms_ema[] from 0 ms N-gram steps;
+    //  4. Subsequent neural draft steps resume cleanly when N-gram misses or enters cooldown.
+    common_speculative_io_adaptive_config io_cfg{};
+    io_cfg.draft_overhead_frac = 0.16f;
+    common_speculative_io_adaptive_state io_st{};
+    io_st.reset();
+
+    common_speculative_ngram_config ng_cfg{};
+    ng_cfg.enabled        = true;
+    ng_cfg.n_min          = 4;
+    ng_cfg.n_max_gram     = 8;
+    ng_cfg.min_draft      = 2;
+    ng_cfg.cooldown_steps = 2;
+    ng_cfg.fallback_on_k0 = true;
+
+    const std::vector<llama_token> prompt = {
+        100, 101, 102, 103, 104, 105, 106, 107, 108, 109,
+        200, 201, 202, 203, 204, 205,
+        100, 101, 102, 103, 104
+    };
+    common_speculative_ngram_state ng_st{};
+    ng_st.reset(ng_cfg, prompt);
+
+    // Phase 1: Drive io_adapt to k_cur == 0 with 0% neural acceptance at 8K context.
+    for (int step = 0; step < 24 && io_st.k_cur != 0; ++step) {
+        const int32_t k = io_st.plan_k(io_cfg, /*caller=*/6, /*W=*/160, /*max_rows=*/8);
+        common_speculative_io_adaptive_observation obs{};
+        obs.k_verified      = k;
+        obs.n_accepted      = 0;
+        obs.d_unique        = 432;
+        obs.d_miss          = 4;
+        obs.d_io_ms         = 1.5f;
+        obs.window_width    = 160;
+        obs.window_max_rows = 8;
+        obs.n_kv            = 8192;
+        obs.draft_ms        = (k > 0) ? 9.5f : 0.0f;
+        obs.step_ms         = 60.0f * (1.0f + 0.18f * static_cast<float>(k)) + obs.draft_ms + obs.d_io_ms;
+        io_st.observe(io_cfg, obs, 6);
+    }
+    CHECK_MSG(io_st.k_cur == 0, "Expected draft-dspine io_adapt to contract to k=0, got k=" + std::to_string(io_st.k_cur));
+
+    // Snapshot io_adapt state right before N-gram k=0 rescue steps.
+    const uint64_t snap_updates   = io_st.stats.n_updates;
+    const uint64_t snap_plans     = io_st.stats.n_plans;
+    const uint32_t snap_acc_cnt   = io_st.acc_samples;
+    const float    snap_p_geo     = io_st.p_geo();
+    const float    snap_draft_ms  = io_st.t_draft_ms_ema;
+    const float    snap_comp0     = io_st.obs_comp_ms_ema[0];
+
+    // Phase 2: N-gram pre-matcher runs BEFORE io_adapt::plan_k and rescues k=0 steps.
+    const int32_t k_win_cap = common_speculative_io_adaptive_state::compute_win_cap(io_cfg, 6, 160, 8);
+    CHECK(k_win_cap == 6);
+    common_speculative_ngram_context ng_ctx{};
+    ng_ctx.n_kv                 = 8192;
+    ng_ctx.compute_inflated     = io_st.compute_inflation_detected(io_cfg, k_win_cap) ||
+                                  (io_cfg.zero_bypass_min_n_kv > 0 && ng_ctx.n_kv >= io_cfg.zero_bypass_min_n_kv);
+    ng_ctx.neural_bypassed_k0   = (io_st.k_cur == 0) && (io_st.effective_min_draft(io_cfg, k_win_cap) == 0);
+    ng_ctx.verify_row_cost_frac = io_st.estimate_total_verify_row_cost_frac(io_cfg, ng_ctx.n_kv);
+    CHECK(ng_ctx.neural_bypassed_k0);
+
+    std::vector<llama_token> ng_out;
+    uint8_t ngram_last_step = 0;
+    const bool hit = ng_st.try_draft(ng_cfg, prompt, /*id_last=*/105, k_win_cap, ng_out, ng_ctx);
+    CHECK_MSG(hit, "Unambiguous 6-gram must rescue draft-dspine k=0 step");
+    CHECK(ng_out.size() >= 2 && ng_out[0] == 106 && ng_out[1] == 107);
+    CHECK(ng_st.stats.n_k0_hits == 1);
+    ngram_last_step = 1;
+
+    // Accept path gated on ngram_last_step: feeds ONLY ngram_state, never io_adapt_state!
+    if (ngram_last_step) {
+        ng_st.on_verified(static_cast<int32_t>(ng_out.size()));
+        ng_st.on_accept(ng_cfg, static_cast<int32_t>(ng_out.size()));
+        ngram_last_step = 0;
+    } else {
+        CHECK(false);
+    }
+    CHECK(io_st.stats.n_updates == snap_updates);
+    CHECK(io_st.stats.n_plans   == snap_plans);
+    CHECK(io_st.acc_samples     == snap_acc_cnt);
+    CHECK(std::fabs(io_st.p_geo() - snap_p_geo) < 1e-6f);
+    CHECK(std::fabs(io_st.t_draft_ms_ema - snap_draft_ms) < 1e-6f);
+    CHECK(std::fabs(io_st.obs_comp_ms_ema[0] - snap_comp0) < 1e-6f);
+
+    // Phase 3: N-gram miss -> neural draft (or k=0 periodic probe) resumes cleanly and updates io_adapt.
+    ng_out.clear();
+    const bool miss = ng_st.try_draft(ng_cfg, prompt, /*id_last=*/999, k_win_cap, ng_out, ng_ctx);
+    CHECK(!miss && ng_out.empty());
+    // Force a neural step at k=2 with high acceptance and confirm io_adapt resumes cleanly.
+    common_speculative_io_adaptive_observation neural_obs{};
+    neural_obs.k_verified      = 2;
+    neural_obs.n_accepted      = 2;
+    neural_obs.d_unique        = 432;
+    neural_obs.d_miss          = 4;
+    neural_obs.d_io_ms         = 1.5f;
+    neural_obs.window_width    = 160;
+    neural_obs.window_max_rows = 8;
+    neural_obs.n_kv            = 8192;
+    neural_obs.draft_ms        = 8.0f;
+    neural_obs.step_ms         = 60.0f * 1.12f + 8.0f + 1.5f;
+    io_st.observe(io_cfg, neural_obs, 6);
+    CHECK(io_st.stats.n_updates == snap_updates + 1);
+    CHECK(io_st.acc_samples     == snap_acc_cnt + 1);
+    CHECK(io_st.p_geo() > snap_p_geo);
+}
+
+void test_dflash_pruned_pos_prob_and_observe_acceptance_only() {
+    // 1. Verify common_speculative_adaptive_len_select() populates dec.pruned_pos_prob accurately
+    //    when truncating k_planned -> k_selected (both marginal and cumulative probability inputs),
+    //    and leaves it -1.0f when untruncated / disabled / bypassed / invalid.
+    common_speculative_adaptive_len_config lcfg{};
+    lcfg.enabled        = true;
+    lcfg.min_draft      = 2;
+    lcfg.p_surv_min     = 0.15f;
+    lcfg.row_cost_ratio = 0.10f;
+    lcfg.bypass_p_geo   = 0.80f;
+
+    // Marginal probs: [0.90, 0.85, 0.18, 0.10, 0.10]
+    // Cumulative surv: [0.90, 0.765, 0.1377 (< 0.15 -> truncated at k=2)]
+    // First pruned position is index 2 with marginal prob = 0.18.
+    const float marg_probs[5] = { 0.90f, 0.85f, 0.18f, 0.10f, 0.10f };
+    const auto d_marg = common_speculative_adaptive_len_select(
+            lcfg, marg_probs, 5, 5, /*probs_are_cumulative=*/false, /*obs_p_geo=*/0.60f);
+    CHECK(d_marg.truncated);
+    CHECK(d_marg.k_selected == 2);
+    CHECK_MSG(std::fabs(d_marg.pruned_pos_prob - 0.18f) < 1e-5f,
+              "Expected pruned_pos_prob == 0.18, got " + std::to_string(d_marg.pruned_pos_prob));
+
+    // Cumulative input matching the exact same distribution: surv[2]/surv[1] = 0.1377/0.765 = 0.18.
+    const float cum_probs[5] = { 0.90f, 0.765f, 0.1377f, 0.01377f, 0.001377f };
+    const auto d_cum = common_speculative_adaptive_len_select(
+            lcfg, cum_probs, 5, 5, /*probs_are_cumulative=*/true, /*obs_p_geo=*/0.60f);
+    CHECK(d_cum.truncated && d_cum.k_selected == 2);
+    CHECK_MSG(std::fabs(d_cum.pruned_pos_prob - 0.18f) < 1e-4f,
+              "Expected cumulative pruned_pos_prob ~0.18, got " + std::to_string(d_cum.pruned_pos_prob));
+
+    // Untruncated high-confidence chain -> pruned_pos_prob stays -1.0f.
+    const float hi_probs[5] = { 0.95f, 0.94f, 0.93f, 0.92f, 0.91f };
+    const auto d_full = common_speculative_adaptive_len_select(lcfg, hi_probs, 5, 5, false, 0.60f);
+    CHECK(!d_full.truncated && d_full.k_selected == 5);
+    CHECK(d_full.pruned_pos_prob < 0.0f);
+
+    // 2. Mirror draft-dflash's !io_step_active (non-MoE / n_seq > 1) loop:
+    //    observe_acceptance_only(k_ver, n_acc, k_planned, pruned_pos_prob) keeps p_geo() live
+    //    and injects the exact pruned_pos_prob at slot k_ver (preventing survivor bias).
+    common_speculative_io_adaptive_state st_non_moe{};
+    st_non_moe.reset();
+    // 5 pruned steps (k_planned=5 -> k_ver=2, all 2 accepted, pruned_pos_prob=0.18):
+    // Without pruned_pos_prob, p_geo would be 1.00 (survivor bias -> spurious bypass_p_geo!);
+    // with pruned_pos_prob=0.18, eff_succ=2.18 / eff_trials=3 -> p_geo ~ 0.727 < 0.80.
+    for (int s = 0; s < 5; ++s) {
+        st_non_moe.observe_acceptance_only(/*k_ver=*/d_marg.k_selected, /*n_acc=*/2,
+                                           /*k_planned=*/5, d_marg.pruned_pos_prob);
+    }
+    CHECK(st_non_moe.acc_samples == 5u);
+    CHECK_MSG(st_non_moe.p_geo() < lcfg.bypass_p_geo && st_non_moe.p_geo() > 0.65f,
+              "Expected pruned_pos_prob=0.18 to keep p_geo ~0.727 < 0.80, got " +
+              std::to_string(st_non_moe.p_geo()));
+    CHECK(st_non_moe.p_pos_den[2] > 0.0f);
+    const float p_slot2 = st_non_moe.p_pos_num[2] / st_non_moe.p_pos_den[2];
+    CHECK_MSG(std::fabs(p_slot2 - 0.18f) < 1e-4f,
+              "Expected slot 2 conditional prob == 0.18, got " + std::to_string(p_slot2));
+
+    // When acceptance genuinely climbs to 5/5 unpruned, observe_acceptance_only() drives
+    // p_geo() >= bypass_p_geo (0.80), symmetrically engaging LLAMA_SPEC_PRUNE_BYPASS_P_GEO!
+    for (int s = 0; s < 10; ++s) {
+        st_non_moe.observe_acceptance_only(/*k_ver=*/5, /*n_acc=*/5, /*k_planned=*/5, -1.0f);
+    }
+    CHECK(st_non_moe.p_geo() >= lcfg.bypass_p_geo);
+    const auto d_bypass = common_speculative_adaptive_len_select(
+            lcfg, marg_probs, 5, 5, /*probs_are_cumulative=*/false, st_non_moe.p_geo());
+    CHECK_MSG(!d_bypass.truncated && d_bypass.k_selected == 5 && d_bypass.pruned_pos_prob < 0.0f,
+              "Expected observe_acceptance_only p_geo >= 0.80 to trigger bypass_p_geo cleanly");
+
+    // 3. Mirror draft-dflash's io_step_active path: passing obs.pruned_pos_prob = dec.pruned_pos_prob
+    //    uses 0.18 instead of 0.20 fallback and does not poison obs_comp_ms_ema[k_ver].
+    common_speculative_io_adaptive_config io_cfg{};
+    common_speculative_io_adaptive_state  st_moe{};
+    st_moe.reset();
+    common_speculative_io_adaptive_observation obs{};
+    obs.k_verified      = d_marg.k_selected;
+    obs.n_accepted      = d_marg.k_selected;
+    obs.k_planned       = 5;
+    obs.pruned_pos_prob = d_marg.pruned_pos_prob;
+    obs.d_unique        = 432;
+    obs.d_miss          = 10;
+    obs.d_io_ms         = 4.0f;
+    obs.draft_ms        = 12.0f;
+    obs.step_ms         = 95.0f;
+    obs.window_width    = 160;
+    obs.window_max_rows = 8;
+    obs.n_kv            = 1024;
+    st_moe.observe(io_cfg, obs, 5);
+    CHECK(st_moe.obs_comp_cnt[2] == 0u);
+    CHECK(st_moe.p_pos_den[2] > 0.0f);
+    CHECK(std::fabs((st_moe.p_pos_num[2] / st_moe.p_pos_den[2]) - 0.18f) < 1e-4f);
+}
+
 } // namespace
 
 int main() {
@@ -1395,6 +1599,8 @@ int main() {
     test_dspine_conf_hit_rate_gate_explicit_overrides();
     test_dspine_conf_hit_rate_gate_non_moe_and_sanitization();
     test_dspine_conf_hit_rate_gate_cold_start_warmup();
+    test_dspine_ngram_io_adapt_shield_and_k0_rescue();
+    test_dflash_pruned_pos_prob_and_observe_acceptance_only();
 
     std::printf("test-spec-io-adaptive: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

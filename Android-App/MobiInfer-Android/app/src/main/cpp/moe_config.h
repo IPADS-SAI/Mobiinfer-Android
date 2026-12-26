@@ -435,6 +435,22 @@ inline ChunkWatermarks resolve_default_chunk_watermarks(
     return wm;
 }
 
+// A prompt checkpoint is an optional copy, separate from live KV and disk
+// snapshots. Preserve the pager's system reserve before making the copy.
+inline size_t prompt_checkpoint_budget_bytes(int64_t available_mib, int32_t reserve_mib) {
+    constexpr size_t mib = 1024 * 1024;
+    constexpr size_t unlimited = std::numeric_limits<size_t>::max();
+    if (available_mib < 0) {
+        return unlimited; // no usable reading: preserve existing behavior
+    }
+    reserve_mib = std::max<int32_t>(0, reserve_mib);
+    if (available_mib <= reserve_mib) {
+        return 0;
+    }
+    const uint64_t spare = uint64_t(available_mib - reserve_mib);
+    return spare > unlimited / mib ? unlimited : size_t(spare) * mib;
+}
+
 // Shared zero-evict Prefill/Decode expert pool (Design A+, LLAMA_MOE_SHARED_PF_DEC_POOL=1)
 // requires active single-HTP chunk_paging on a non-low-VMEM, non-baseless elastic arch.
 inline bool supports_shared_pf_dec_pool(
