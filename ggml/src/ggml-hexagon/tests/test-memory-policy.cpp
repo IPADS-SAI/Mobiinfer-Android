@@ -426,6 +426,83 @@ void test_moss_fusion_arch_gate() {
     }
 }
 
+void test_dynamic_mbuf_guard() {
+    const size_t floor_6g   = mib(6144);
+    const size_t reserve_25 = mib(2560);
+    const size_t step_256m  = mib(256);
+    const size_t cfg_8g     = mib(8192);
+
+    // 1. Pressure regression: 7168 MiB live, 0 pooled, 1536 MiB avail, 2560 MiB reserve.
+    // Deficit is 1024 MiB -> budget must shrink from 7168 MiB down to target 6144 MiB.
+    check_eq_size("guard.pressure_7168_1536",
+                  ggml_hexagon_apply_dynamic_mbuf_guard(
+                      cfg_8g, mib(7168), 0, mib(1536), floor_6g, reserve_25, step_256m),
+                  mib(6144));
+
+    // 2. Moderate pressure partial shrink & downward 256 MiB step quantization.
+    check_eq_size("guard.pressure_7680_2048",
+                  ggml_hexagon_apply_dynamic_mbuf_guard(
+                      cfg_8g, mib(7680), 0, mib(2048), floor_6g, reserve_25, step_256m),
+                  mib(7168));
+    check_eq_size("guard.pressure_quantize_down",
+                  ggml_hexagon_apply_dynamic_mbuf_guard(
+                      cfg_8g, mib(7680), 0, mib(2000), floor_6g, reserve_25, step_256m),
+                  mib(6912));
+
+    // 3. Policy floor vs guaranteed reserve under severe pressure (7168 + 512 - 2560 = 5120 MiB):
+    //    - With 6144 MiB policy floor: clamps at 6144 MiB (preserves 16 GB baseline).
+    //    - With policy_floor = 0 (strict guaranteed reserve): drops below 6144 MiB to 5120 MiB.
+    check_eq_size("guard.policy_floor_6144",
+                  ggml_hexagon_apply_dynamic_mbuf_guard(
+                      cfg_8g, mib(7168), 0, mib(512), floor_6g, reserve_25, step_256m),
+                  mib(6144));
+    check_eq_size("guard.guaranteed_reserve_no_floor",
+                  ggml_hexagon_apply_dynamic_mbuf_guard(
+                      cfg_8g, mib(7168), 0, mib(512), 0, reserve_25, step_256m),
+                  mib(5120));
+
+    // 4. Unused pooled buffers accounting: pooled slabs are inside live_bytes and
+    //    already subtracted from MemAvailable, but not counted in ModelManager's
+    //    active residency. Excluding them prevents over-reporting active budget.
+    check_eq_size("guard.pooled_1024_at_reserve",
+                  ggml_hexagon_apply_dynamic_mbuf_guard(
+                      cfg_8g, mib(7168), mib(1024), mib(2560), floor_6g, reserve_25, step_256m),
+                  mib(6144));
+    check_eq_size("guard.pooled_512_at_reserve",
+                  ggml_hexagon_apply_dynamic_mbuf_guard(
+                      cfg_8g, mib(7680), mib(512), mib(2560), floor_6g, reserve_25, step_256m),
+                  mib(7168));
+    check_eq_size("guard.pooled_1024_with_surplus",
+                  ggml_hexagon_apply_dynamic_mbuf_guard(
+                      cfg_8g, mib(7168), mib(1024), mib(3584), floor_6g, reserve_25, step_256m),
+                  mib(7168));
+    // Releasing those 1024 MiB pooled blocks back to OS restores full 8192 MiB ceiling.
+    check_eq_size("guard.pooled_released",
+                  ggml_hexagon_apply_dynamic_mbuf_guard(
+                      cfg_8g, mib(6144), 0, mib(4608), floor_6g, reserve_25, step_256m),
+                  mib(8192));
+    // Defensive saturation when pooled > live (no unsigned underflow).
+    check_eq_size("guard.pooled_gt_live_no_underflow",
+                  ggml_hexagon_apply_dynamic_mbuf_guard(
+                      cfg_8g, mib(512), mib(1024), mib(2560), floor_6g, reserve_25, step_256m),
+                  mib(6144));
+
+    // 5. Exact reserve boundary (zero self-eviction oscillation), configured <= floor
+    //    passthrough, and overflow saturation.
+    check_eq_size("guard.exact_reserve_no_oscillation",
+                  ggml_hexagon_apply_dynamic_mbuf_guard(
+                      cfg_8g, mib(7168), 0, mib(2560), floor_6g, reserve_25, step_256m),
+                  mib(7168));
+    check_eq_size("guard.below_floor_passthrough",
+                  ggml_hexagon_apply_dynamic_mbuf_guard(
+                      mib(5120), mib(4096), 0, mib(512), floor_6g, reserve_25, step_256m),
+                  mib(5120));
+    check_eq_size("guard.overflow_saturation",
+                  ggml_hexagon_apply_dynamic_mbuf_guard(
+                      cfg_8g, mib(7168), 0, SIZE_MAX, floor_6g, reserve_25, step_256m),
+                  cfg_8g);
+}
+
 }  // namespace
 
 int main() {
@@ -435,6 +512,7 @@ int main() {
     test_malformed_inputs_fallback();
     test_sd_config_full_isolation_and_validation();
     test_moss_fusion_arch_gate();
+    test_dynamic_mbuf_guard();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "test-memory-policy: %d failure(s)\n", g_failures);

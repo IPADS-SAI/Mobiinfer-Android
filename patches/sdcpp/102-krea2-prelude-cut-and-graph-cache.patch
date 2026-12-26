@@ -1,0 +1,777 @@
+diff --git a/ggml/src/ggml-hexagon/ggml-hexagon-mem-policy.h b/ggml/src/ggml-hexagon/ggml-hexagon-mem-policy.h
+index ffa0066..1fa2062 100644
+--- a/ggml/src/ggml-hexagon/ggml-hexagon-mem-policy.h
++++ b/ggml/src/ggml-hexagon/ggml-hexagon-mem-policy.h
+@@ -274,3 +274,63 @@ inline ggml_hexagon_resolved_memory_policy ggml_hexagon_resolve_memory_policy(
+     res.source         = had_fallback ? (base_source + "+fallback") : base_source;
+     return res;
+ }
++
++// Dynamic OS-headroom backstop constants for high-RAM (>= 16 GB) devices that
++// raise configured total MBUF above the 6144 MiB policy floor (up to 8192 MiB):
++//   - Policy floor (6144 MiB): preserves the baseline 16 GB v81+ cap (e.g.
++//     untiled 1024x1024 VAE). Because the guard clamps at this floor, 2560 MiB
++//     is an expansion reserve target that gates and rolls back optional
++//     > 6144 MiB residency, NOT a guaranteed OS reserve below 6144 MiB.
++//   - Callers wanting a strict guaranteed reserve without a floor can pass
++//     policy_floor_bytes = 0.
++inline constexpr size_t kGgmlHexagonDynamicGuardPolicyFloorBytes =
++    ggml_hexagon_mem_policy_detail::mib(6144);
++inline constexpr size_t kGgmlHexagonDynamicGuardReserveBytes =
++    ggml_hexagon_mem_policy_detail::mib(2560);
++inline constexpr size_t kGgmlHexagonDynamicGuardStepBytes =
++    ggml_hexagon_mem_policy_detail::mib(256);
++
++// Compute the effective reported Hexagon residency ceiling under live OS
++// MemAvailable pressure.
++//
++// Accounting:
++//   - `live_bytes` tracks all alive rpcmem allocations (active buffers plus
++//     unused slabs parked in rpcmem_pool), which Linux has already subtracted
++//     from `avail_bytes` (MemAvailable).
++//   - `pooled_bytes` tracks unused slabs sitting in rpcmem_pool. ModelManager
++//     only tracks active buffers, so excluding `pooled_bytes` from `active_live`
++//     prevents idle pooled slabs from inflating the reported active ceiling.
++//   - When `avail_bytes < reserve_bytes`, the reserve deficit is subtracted
++//     from `active_live` (rather than clamping `avail - reserve` to 0), pulling
++//     the reported cap down toward `policy_floor_bytes` (e.g. 7168 MiB live +
++//     1536 MiB avail - 2560 MiB reserve -> 6144 MiB).
++inline size_t ggml_hexagon_apply_dynamic_mbuf_guard(
++        size_t configured_total_bytes,
++        size_t live_bytes,
++        size_t pooled_bytes,
++        size_t avail_bytes,
++        size_t policy_floor_bytes = kGgmlHexagonDynamicGuardPolicyFloorBytes,
++        size_t reserve_bytes      = kGgmlHexagonDynamicGuardReserveBytes,
++        size_t step_bytes         = kGgmlHexagonDynamicGuardStepBytes) {
++    if (configured_total_bytes <= policy_floor_bytes) {
++        return configured_total_bytes;
++    }
++
++    const size_t active_live = live_bytes > pooled_bytes ? (live_bytes - pooled_bytes) : 0;
++
++    size_t safe_raw = 0;
++    if (avail_bytes >= reserve_bytes) {
++        const size_t surplus = avail_bytes - reserve_bytes;
++        safe_raw = surplus > SIZE_MAX - active_live ? SIZE_MAX : (active_live + surplus);
++    } else {
++        const size_t deficit = reserve_bytes - avail_bytes;
++        safe_raw = active_live > deficit ? (active_live - deficit) : 0;
++    }
++
++    const size_t quantized = step_bytes > 0 ? (safe_raw / step_bytes) * step_bytes : safe_raw;
++    size_t guarded = quantized < policy_floor_bytes ? policy_floor_bytes : quantized;
++    if (guarded > configured_total_bytes) {
++        guarded = configured_total_bytes;
++    }
++    return guarded;
++}
+diff --git a/ggml/src/ggml-hexagon/ggml-hexagon-sd-graph-cache.h b/ggml/src/ggml-hexagon/ggml-hexagon-sd-graph-cache.h
+new file mode 100644
+index 0000000..a3f03dd
+--- /dev/null
++++ b/ggml/src/ggml-hexagon/ggml-hexagon-sd-graph-cache.h
+@@ -0,0 +1,165 @@
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <list>
++#include <unordered_map>
++#include <utility>
++#include <vector>
++
++// Bounded per-session LRU cache for prepared Hexagon graph opnodes in sdcpp.
++//
++// Segmented diffusion and text-encoder runs execute 18-30 distinct subgraphs
++// per step. A single-slot cache thrashes on every segment (0% hit rate); this
++// LRU keeps all active segments hot in host RAM (~1.5-2.5 MiB total, 0 B VRAM)
++// while verifying the full tensor/buffer/layout signature on every lookup so
++// evicted or reallocated weight buffers can never replay stale pointers.
++inline constexpr size_t GGML_HEXAGON_SD_GRAPH_CACHE_DEFAULT_ENTRIES = 64;
++inline constexpr size_t GGML_HEXAGON_SD_GRAPH_CACHE_MIN_ENTRIES     = 1;
++inline constexpr size_t GGML_HEXAGON_SD_GRAPH_CACHE_MAX_ENTRIES     = 128;
++inline constexpr size_t GGML_HEXAGON_SD_GRAPH_CACHE_MAX_NODES       = 16384;
++inline constexpr size_t GGML_HEXAGON_SD_GRAPH_CACHE_MAX_SIG_BYTES   = 16ULL * 1024 * 1024;
++
++// Keep signature construction below the cache's hard byte cap. The serialized
++// tensor record is currently below 512 bytes even at GGML_MAX_NAME, so this
++// conservative bound rejects an ineligible graph before reserve() can grow the
++// session scratch vector past 16 MiB.
++inline constexpr size_t GGML_HEXAGON_SD_GRAPH_CACHE_MAX_SIG_ESTIMATE_BYTES_PER_ENTRY = 512;
++
++inline bool ggml_hexagon_sd_graph_cache_signature_eligible(size_t n_nodes, size_t n_leafs) {
++    if (n_nodes > GGML_HEXAGON_SD_GRAPH_CACHE_MAX_NODES) {
++        return false;
++    }
++    if (n_leafs > SIZE_MAX - n_nodes) {
++        return false;
++    }
++    const size_t entries = n_nodes + n_leafs;
++    return entries <= GGML_HEXAGON_SD_GRAPH_CACHE_MAX_SIG_BYTES /
++                         GGML_HEXAGON_SD_GRAPH_CACHE_MAX_SIG_ESTIMATE_BYTES_PER_ENTRY;
++}
++
++inline void ggml_hexagon_sd_graph_cache_trim_signature_scratch(std::vector<uint8_t> & scratch) {
++    scratch.clear();
++    if (scratch.capacity() > GGML_HEXAGON_SD_GRAPH_CACHE_MAX_SIG_BYTES) {
++        std::vector<uint8_t>().swap(scratch);
++    }
++}
++
++template <typename TNodes>
++class ggml_hexagon_sd_graph_cache {
++public:
++    struct entry {
++        uint64_t             uid = 0;
++        std::vector<uint8_t> signature;
++        TNodes               nodes;
++    };
++
++    explicit ggml_hexagon_sd_graph_cache(
++            size_t max_entries   = GGML_HEXAGON_SD_GRAPH_CACHE_DEFAULT_ENTRIES,
++            size_t max_nodes     = GGML_HEXAGON_SD_GRAPH_CACHE_MAX_NODES,
++            size_t max_sig_bytes = GGML_HEXAGON_SD_GRAPH_CACHE_MAX_SIG_BYTES)
++        : max_entries_(max_entries < GGML_HEXAGON_SD_GRAPH_CACHE_MIN_ENTRIES
++                           ? GGML_HEXAGON_SD_GRAPH_CACHE_MIN_ENTRIES
++                           : (max_entries > GGML_HEXAGON_SD_GRAPH_CACHE_MAX_ENTRIES
++                                  ? GGML_HEXAGON_SD_GRAPH_CACHE_MAX_ENTRIES
++                                  : max_entries)),
++          max_nodes_(max_nodes),
++          max_sig_bytes_(max_sig_bytes) {}
++
++    const TNodes * lookup(uint64_t uid, const std::vector<uint8_t> & signature) {
++        if (uid == 0) {
++            ++misses_;
++            return nullptr;
++        }
++        auto it = index_.find(uid);
++        if (it == index_.end() || it->second->signature != signature) {
++            ++misses_;
++            return nullptr;
++        }
++        lru_.splice(lru_.begin(), lru_, it->second);
++        ++hits_;
++        return &it->second->nodes;
++    }
++
++    // Inserts (uid, signature, nodes) into the bounded LRU cache and returns a
++    // pointer to the stored nodes. On rejection (uid == 0, nodes.size() > max_nodes_,
++    // or signature.size() > max_sig_bytes_), returns nullptr WITHOUT moving from
++    // `nodes` or mutating cache state, so the caller can safely fall back to
++    // executing `nodes` directly.
++    const TNodes * store(uint64_t uid, const std::vector<uint8_t> & signature, TNodes & nodes) {
++        if (uid == 0) {
++            return nullptr;
++        }
++        const size_t n_nodes   = nodes.size();
++        const size_t sig_bytes = signature.size();
++        if (n_nodes > max_nodes_ || sig_bytes > max_sig_bytes_) {
++            return nullptr;
++        }
++
++        // Copy signature before mutating the LRU or moving `nodes` so even an
++        // allocation failure leaves both the cache and caller's `nodes` intact.
++        std::vector<uint8_t> sig_copy(signature);
++
++        auto existing = index_.find(uid);
++        if (existing != index_.end()) {
++            total_nodes_     -= existing->second->nodes.size();
++            total_sig_bytes_ -= existing->second->signature.size();
++            lru_.erase(existing->second);
++            index_.erase(existing);
++        }
++
++        while (!lru_.empty() &&
++               (lru_.size() >= max_entries_ ||
++                total_nodes_ + n_nodes > max_nodes_ ||
++                total_sig_bytes_ + sig_bytes > max_sig_bytes_)) {
++            const auto & victim = lru_.back();
++            total_nodes_     -= victim.nodes.size();
++            total_sig_bytes_ -= victim.signature.size();
++            index_.erase(victim.uid);
++            lru_.pop_back();
++            ++evictions_;
++        }
++
++        lru_.push_front(entry{ uid, std::move(sig_copy), std::move(nodes) });
++        index_[uid] = lru_.begin();
++        total_nodes_     += n_nodes;
++        total_sig_bytes_ += sig_bytes;
++        return &lru_.front().nodes;
++    }
++
++    // Rvalue overload preserves the exact same non-destructive rejection
++    // contract: binding TNodes && does not move-construct, and `nodes` is only
++    // moved into the cache entry after all guards succeed.
++    const TNodes * store(uint64_t uid, const std::vector<uint8_t> & signature, TNodes && nodes) {
++        return store(uid, signature, nodes);
++    }
++
++    void clear() {
++        lru_.clear();
++        index_.clear();
++        total_nodes_     = 0;
++        total_sig_bytes_ = 0;
++    }
++
++    size_t   size() const { return lru_.size(); }
++    size_t   capacity() const { return max_entries_; }
++    size_t   total_nodes() const { return total_nodes_; }
++    size_t   total_sig_bytes() const { return total_sig_bytes_; }
++    uint64_t hits() const { return hits_; }
++    uint64_t misses() const { return misses_; }
++    uint64_t evictions() const { return evictions_; }
++
++private:
++    using list_t = std::list<entry>;
++
++    size_t                                               max_entries_;
++    size_t                                               max_nodes_;
++    size_t                                               max_sig_bytes_;
++    size_t                                               total_nodes_     = 0;
++    size_t                                               total_sig_bytes_ = 0;
++    uint64_t                                             hits_            = 0;
++    uint64_t                                             misses_          = 0;
++    uint64_t                                             evictions_       = 0;
++    list_t                                               lru_;
++    std::unordered_map<uint64_t, typename list_t::iterator> index_;
++};
+diff --git a/ggml/src/ggml-hexagon/ggml-hexagon.cpp b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+index b5429bd..af4bb35 100644
+--- a/ggml/src/ggml-hexagon/ggml-hexagon.cpp
++++ b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+@@ -73,6 +73,7 @@
+ #include "ggml-quants.h"
+ #include "htp-opnode.h"
+ #include "htp-ops.h"
++#include "ggml-hexagon-sd-graph-cache.h"
+ #include "htp/matmul-ops.h"
+ #include "htp/binary-ops.h"
+ #include "htp/flash-attn-ops.h"
+@@ -691,6 +692,26 @@ struct ggml_hexagon_event {
+     uint32_t               seq          = 0;
+ };
+ 
++static size_t ggml_hexagon_sd_graph_cache_default_entries() {
++    static const size_t cap = []() -> size_t {
++        const char * env = getenv("SD_HEXAGON_GRAPH_CACHE_ENTRIES");
++        if (env == nullptr || env[0] == '\0') {
++            return GGML_HEXAGON_SD_GRAPH_CACHE_DEFAULT_ENTRIES;
++        }
++        char * end = nullptr;
++        errno = 0;
++        const long v = strtol(env, &end, 10);
++        if (errno != 0 || end == env || *end != '\0' || v < (long) GGML_HEXAGON_SD_GRAPH_CACHE_MIN_ENTRIES) {
++            return GGML_HEXAGON_SD_GRAPH_CACHE_DEFAULT_ENTRIES;
++        }
++        if ((size_t) v > GGML_HEXAGON_SD_GRAPH_CACHE_MAX_ENTRIES) {
++            return GGML_HEXAGON_SD_GRAPH_CACHE_MAX_ENTRIES;
++        }
++        return (size_t) v;
++    }();
++    return cap;
++}
++
+ struct ggml_hexagon_session {
+     std::string      name;
+     remote_handle64  handle;
+@@ -730,11 +751,8 @@ struct ggml_hexagon_session {
+     uint64_t bs_buf_hits = 0;
+     std::atomic<uint32_t> last_error{HTP_STATUS_OK};
+ 
+-    uint64_t                cached_uid = 0;
+-    std::vector<htp_opnode> cached_nodes;
+-    std::vector<uint8_t>    cached_signature;
+-    uint64_t                cache_hits   = 0;
+-    uint64_t                cache_misses = 0;
++    ggml_hexagon_sd_graph_cache<std::vector<htp_opnode>> graph_cache{ggml_hexagon_sd_graph_cache_default_entries()};
++    std::vector<uint8_t>                                 cache_sig_scratch;
+ 
+     // A4: out-of-place SILU tensors that the structural HCW planner paired
+     // with a CONV_2D consumer are physically allocated at half size (only the
+@@ -983,6 +1001,8 @@ struct ggml_backend_hexagon_buffer_type_context {
+     std::string                           name;
+ };
+ 
++static std::atomic<size_t> g_rpcmem_live_bytes{0};
++
+ struct ggml_hexagon_rpcmem_block {
+     uint8_t * base = nullptr;
+     int       fd   = -1;
+@@ -1001,10 +1021,12 @@ struct ggml_hexagon_rpcmem_block {
+             throw std::runtime_error("ggml-hex: rpcmem_to_fd failed");
+         }
+         this->size = size;
++        g_rpcmem_live_bytes.fetch_add(size, std::memory_order_relaxed);
+     }
+ 
+     ~ggml_hexagon_rpcmem_block() {
+         if (base) {
++            g_rpcmem_live_bytes.fetch_sub(size, std::memory_order_relaxed);
+             rpcmem_free(base);
+         }
+     }
+@@ -1048,6 +1070,12 @@ static ggml_hexagon_rpcmem_pool_state & rpcmem_pool() {
+     return *pool;
+ }
+ 
++static size_t rpcmem_pool_current_bytes() {
++    auto & pool = rpcmem_pool();
++    std::lock_guard<std::mutex> lock(pool.mutex);
++    return pool.bytes;
++}
++
+ static constexpr size_t RPCMEM_POOL_HEADROOM_BYTES  = 512ULL * 1024 * 1024;
+ static constexpr size_t RPCMEM_POOL_MIN_SLACK_BYTES = 64ULL * 1024 * 1024;
+ static constexpr size_t RPCMEM_POOL_GUARD_BYTES     = 4096;
+@@ -3807,7 +3835,7 @@ static void ggml_hexagon_f16_require_row_major(const struct ggml_hexagon_session
+         ggml_hexagon_unrepack_f16_tiled_range(p, strip.data(), k, HTP_MM_HMX_TILE_N_ROWS);
+     }
+     __atomic_fetch_and(&extra->flags, ~((uint32_t) GGML_HEXAGON_TENSOR_REPACK), __ATOMIC_RELAXED);
+-    msess->cached_uid = 0;
++    msess->graph_cache.clear();
+ }
+ 
+ // A view of an F16 weight cannot be pre-tiled (the candidate predicate
+@@ -14214,11 +14242,22 @@ static void ggml_hexagon_cache_append_tensor(std::vector<uint8_t> & out, const g
+     ggml_hexagon_cache_append(out, t->name, GGML_MAX_NAME);
+ }
+ 
+-static std::vector<uint8_t> ggml_hexagon_graph_cache_signature(
++static bool ggml_hexagon_graph_cache_signature_into(
+         const ggml_cgraph * graph,
+-        const ggml_hexagon_hcw_config & cfg) {
+-    std::vector<uint8_t> sig;
+-    sig.reserve(((size_t) graph->n_nodes + (size_t) graph->n_leafs) * 336 + 128);
++        const ggml_hexagon_hcw_config & cfg,
++        std::vector<uint8_t> & sig) {
++    if (graph == nullptr || graph->n_nodes < 0 || graph->n_leafs < 0 ||
++        !ggml_hexagon_sd_graph_cache_signature_eligible(
++            (size_t) graph->n_nodes, (size_t) graph->n_leafs)) {
++        ggml_hexagon_sd_graph_cache_trim_signature_scratch(sig);
++        return false;
++    }
++    ggml_hexagon_sd_graph_cache_trim_signature_scratch(sig);
++    const size_t entries = (size_t) graph->n_nodes + (size_t) graph->n_leafs;
++    const size_t est = entries * 336 + 128;
++    if (sig.capacity() < est) {
++        sig.reserve(est);
++    }
+     ggml_hexagon_cache_append_value<int32_t>(sig, (int32_t) graph->n_nodes);
+     ggml_hexagon_cache_append_value<int32_t>(sig, (int32_t) graph->n_leafs);
+     ggml_hexagon_cache_append_value<int32_t>(sig, (int32_t) graph->order);
+@@ -14242,7 +14274,11 @@ static std::vector<uint8_t> ggml_hexagon_graph_cache_signature(
+     ggml_hexagon_cache_append_value<uint32_t>(sig, cfg.n_hmx);
+     ggml_hexagon_cache_append_value<int32_t>(sig, cfg.mm_select);
+     ggml_hexagon_cache_append_value<uint32_t>(sig, cfg.conv_act_dma);
+-    return sig;
++    if (sig.size() > GGML_HEXAGON_SD_GRAPH_CACHE_MAX_SIG_BYTES) {
++        ggml_hexagon_sd_graph_cache_trim_signature_scratch(sig);
++        return false;
++    }
++    return true;
+ }
+ 
+ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, ggml_cgraph * graph) {
+@@ -14318,36 +14349,39 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
+         }
+     };
+ 
+-    // Check for cache hit. The uid is a cheap first-level key; a full signature
+-    // check below guarantees we never reuse opnodes with stale pointers or
+-    // descriptors after a graph/layout/weight-buffer change.
+-    bool cache_hit = false;
+-    std::vector<uint8_t> cache_signature;
+-    if (graph->uid != 0) {
+-        cache_signature = ggml_hexagon_graph_cache_signature(graph, hcw_cfg);
+-        cache_hit = (sess->cached_uid == graph->uid && sess->cached_signature == cache_signature);
++    // Check for cache hit in the bounded per-session LRU. The uid is a cheap
++    // first-level key; a full signature check inside lookup() guarantees we
++    // never reuse opnodes with stale pointers or descriptors after a
++    // graph/layout/weight-buffer change.
++    const std::vector<htp_opnode> * cached_hit_nodes = nullptr;
++    const bool half_alloc_active =
++        ggml_hexagon_hcw_half_alloc_count(sess) > 0 ||
++        ggml_hexagon_graph_has_half_alloc(graph);
++    bool cache_eligible = graph->uid != 0 && graph->n_nodes >= 0 && graph->n_leafs >= 0 &&
++        !half_alloc_active && ggml_hexagon_sd_graph_cache_signature_eligible(
++            (size_t) graph->n_nodes, (size_t) graph->n_leafs);
++    if (cache_eligible) {
++        cache_eligible = ggml_hexagon_graph_cache_signature_into(
++            graph, hcw_cfg, sess->cache_sig_scratch);
++        if (cache_eligible) {
++            cached_hit_nodes = sess->graph_cache.lookup(graph->uid, sess->cache_sig_scratch);
++        }
++    } else {
++        ggml_hexagon_sd_graph_cache_trim_signature_scratch(sess->cache_sig_scratch);
+     }
+-    // A4 half-allocated SILU outputs require the planner to validate their HCW
+-    // contract on this run; do not replay a cached node list blindly.
+-    if (cache_hit && (ggml_hexagon_hcw_half_alloc_count(sess) > 0 ||
+-                      ggml_hexagon_graph_has_half_alloc(graph))) {
+-        cache_hit = false;
+-    }
++    const bool cache_hit = cached_hit_nodes != nullptr;
+     static const bool cache_stats = getenv("SD_HEXAGON_GRAPH_CACHE_STATS") != nullptr;
+     if (cache_stats) {
+-        if (cache_hit) {
+-            sess->cache_hits++;
+-        } else {
+-            sess->cache_misses++;
+-        }
+-        GGML_LOG_INFO("ggml-hex: %s graph-cache uid=%llu hit=%d sig=%zu nodes=%zu hits=%llu misses=%llu\n",
++        GGML_LOG_INFO("ggml-hex: %s graph-cache uid=%llu hit=%d sig=%zu nodes=%zu entries=%zu/%zu hits=%llu misses=%llu evictions=%llu\n",
+                       sess->c_name(), (unsigned long long) graph->uid, (int) cache_hit,
+-                      cache_signature.size(), (size_t) graph->n_nodes,
+-                      (unsigned long long) sess->cache_hits,
+-                      (unsigned long long) sess->cache_misses);
++                      sess->cache_sig_scratch.size(), (size_t) graph->n_nodes,
++                      sess->graph_cache.size(), sess->graph_cache.capacity(),
++                      (unsigned long long) sess->graph_cache.hits(),
++                      (unsigned long long) sess->graph_cache.misses(),
++                      (unsigned long long) sess->graph_cache.evictions());
+     }
+     if (cache_hit) {
+-        nodes_ptr = &sess->cached_nodes;
++        nodes_ptr = cached_hit_nodes;
+         // Runtime opbatch fusions read the FUSEABLE tag at enqueue time. The
+         // tag lives on freshly allocated tensor extras each step, so replay the
+         // tagging pass on a cache hit.
+@@ -14688,10 +14718,10 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
+         }
+ 
+         if (graph->uid != 0) {
+-            sess->cached_uid       = graph->uid;
+-            sess->cached_nodes     = std::move(computed_nodes);
+-            sess->cached_signature = std::move(cache_signature);
+-            nodes_ptr = &sess->cached_nodes;
++            const auto * stored = cache_eligible
++                ? sess->graph_cache.store(graph->uid, sess->cache_sig_scratch, computed_nodes)
++                : nullptr;
++            nodes_ptr = stored != nullptr ? stored : &computed_nodes;
+         } else {
+             nodes_ptr = &computed_nodes;
+         }
+@@ -15461,8 +15491,33 @@ static void ggml_backend_hexagon_device_get_memory(ggml_backend_dev_t dev, size_
+     // 1024 with bit-identical output and the VAE decode intact -- so report the
+     // device-addressable figure instead of the old 4 GiB approximation. The
+     // per-buffer caps above still reject a genuinely oversized allocation.
+-    *free  = opt_mbuf_total ? opt_mbuf_total : opt_mbuf_default_total;
+-    *total = *free;
++    size_t reported = opt_mbuf_total ? opt_mbuf_total : opt_mbuf_default_total;
++    // Dynamic OS-headroom backstop when high-RAM (>= 16 GB) devices raise
++    // opt_mbuf_total above the 6144 MiB policy floor (e.g. up to 8192 MiB): if
++    // live MemAvailable drops below the 2560 MiB expansion reserve target, pull
++    // the reported residency cap back down toward the 6144 MiB policy floor.
++    // Unused slabs parked in rpcmem_pool are excluded from active residency so
++    // they cannot inflate the reported ceiling. Note: 6144 MiB is a policy
++    // floor (preserving baseline 16 GB v81+ behavior), not a guaranteed OS
++    // reserve below 6144 MiB.
++    static const bool dynamic_guard_enabled = [] {
++        const char * env = getenv("SD_HEXAGON_MBUF_DYNAMIC_GUARD");
++        return !env || strcmp(env, "0") != 0;
++    }();
++    if (dynamic_guard_enabled && reported > kGgmlHexagonDynamicGuardPolicyFloorBytes) {
++        size_t avail = 0;
++        if (rpcmem_pool_mem_available(avail)) {
++            const size_t live   = g_rpcmem_live_bytes.load(std::memory_order_relaxed);
++            const size_t pooled = rpcmem_pool_current_bytes();
++            reported = ggml_hexagon_apply_dynamic_mbuf_guard(
++                reported, live, pooled, avail,
++                kGgmlHexagonDynamicGuardPolicyFloorBytes,
++                kGgmlHexagonDynamicGuardReserveBytes,
++                kGgmlHexagonDynamicGuardStepBytes);
++        }
++    }
++    *free  = reported;
++    *total = reported;
+ 
+     GGML_UNUSED(dev);
+ }
+diff --git a/src/core/ggml_runner.cpp b/src/core/ggml_runner.cpp
+index 1b274f8..bb9423a 100644
+--- a/src/core/ggml_runner.cpp
++++ b/src/core/ggml_runner.cpp
+@@ -1107,17 +1107,19 @@ bool GGMLRunner::fits(const std::vector<DeviceMemoryRequest>& requests,
+     return true;
+ }
+ 
+-uint64_t GGMLRunner::graph_cache_uid() {
++uint64_t GGMLRunner::graph_cache_uid(size_t segment_cache_slot) {
+     if (graph_cache_uid_ == 0) {
+         static std::atomic<uint64_t> next_uid{1};
+-        // Keep these uids disjoint from GGML's own small monotonic graph uids,
+-        // which the backend scheduler assigns to split graphs.
+-        graph_cache_uid_ = (1ULL << 63) | next_uid.fetch_add(1, std::memory_order_relaxed);
++        // Keep runner uids disjoint from GGML's own small monotonic graph uids
++        // (assigned by ggml_backend_sched to split graphs) and reserve the low
++        // 20 bits for per-segment slots (0 = monolithic, 1..N = segment idx+1)
++        // so multi-segment models populate distinct backend graph-cache slots.
++        graph_cache_uid_ = (1ULL << 63) | (next_uid.fetch_add(1, std::memory_order_relaxed) << 20);
+     }
+-    return graph_cache_uid_;
++    return graph_cache_uid_ | (static_cast<uint64_t>(segment_cache_slot) & ((1ULL << 20) - 1ULL));
+ }
+ 
+-bool GGMLRunner::execute_segment(ggml_cgraph* graph, int n_threads) {
++bool GGMLRunner::execute_segment(ggml_cgraph* graph, int n_threads, size_t segment_cache_slot) {
+     if (sd_backend_is_cpu(runtime_backend)) {
+         sd_backend_cpu_set_n_threads(runtime_backend, n_threads);
+     }
+@@ -1136,11 +1138,12 @@ bool GGMLRunner::execute_segment(ggml_cgraph* graph, int n_threads) {
+         const int64_t t_sched_end = PROFILE_SEGMENTS_NOW();
+         g_sched_compute_us += t_sched_end - t_sched_start;
+     } else {
+-        // Pin the graph's uid so the Hexagon backend can reuse its cached op
+-        // node descriptors across repeated executions (e.g. denoise steps).
+-        // Distinct weights/layouts/tensors produce a different backend-verified
++        // Pin the graph's uid per (runner, segment) so the Hexagon backend can
++        // reuse its cached op node descriptors across repeated executions (e.g.
++        // denoise steps) without thrashing between segments. Distinct weights,
++        // layouts, or tensor addresses produce a different backend-verified
+         // graph signature, so a stale cache entry is never reused.
+-        graph->uid = graph_cache_uid();
++        graph->uid = graph_cache_uid(segment_cache_slot);
+         const int64_t t_sched_start = PROFILE_SEGMENTS_NOW();
+         status = sd_backend_graph_compute_with_eval_callback(runtime_backend, graph,
+                                                              sd_get_backend_eval_callback(),
+@@ -1430,7 +1433,7 @@ std::optional<Tensor<float>> GGMLRunner::execute_graph(ggml_cgraph* graph, int n
+             if (segment_overlap_begin_) {
+                 segment_overlap_begin_(index, plan.segments.size());
+             }
+-            return execute_segment(segment_graph, n_threads);
++            return execute_segment(segment_graph, n_threads, segmented ? (index + 1) : 0);
+         }();
+         const int64_t t_seg_exec_end = PROFILE_SEGMENTS_NOW();
+         g_seg_exec_us += t_seg_exec_end - t_seg_exec_start;
+diff --git a/src/core/ggml_runner.h b/src/core/ggml_runner.h
+index b41b1b1..1725248 100644
+--- a/src/core/ggml_runner.h
++++ b/src/core/ggml_runner.h
+@@ -151,8 +151,8 @@ private:
+                                                      size_t pending_cache_bytes) const;
+     bool fits(const std::vector<DeviceMemoryRequest>& requests,
+               const std::vector<ggml_tensor*>& params) const;
+-    bool execute_segment(ggml_cgraph* graph, int n_threads);
+-    uint64_t graph_cache_uid();
++    bool execute_segment(ggml_cgraph* graph, int n_threads, size_t segment_cache_slot = 0);
++    uint64_t graph_cache_uid(size_t segment_cache_slot = 0);
+     std::optional<sd::Tensor<float>> execute_graph(ggml_cgraph* graph, int n_threads, bool no_return, const std::function<bool()>& read_outputs);
+ 
+ protected:
+diff --git a/src/model/diffusion/krea2.hpp b/src/model/diffusion/krea2.hpp
+index 1558e4e..6abe1c2 100644
+--- a/src/model/diffusion/krea2.hpp
++++ b/src/model/diffusion/krea2.hpp
+@@ -632,7 +632,9 @@ namespace Krea2 {
+                              ggml_tensor* context,
+                              ggml_tensor* pe,
+                              std::vector<ggml_tensor*> ref_latents = {},
+-                             bool zero_timestep_refs               = false) {
++                             bool zero_timestep_refs               = false,
++                             ggml_tensor* timestep_emb             = nullptr,
++                             ggml_tensor* timestep_emb_0           = nullptr) {
+             int64_t W = x->ne[0];
+             int64_t H = x->ne[1];
+             int64_t N = x->ne[3];
+@@ -656,19 +658,27 @@ namespace Krea2 {
+             int64_t ref_len = img->ne[1] - img_len;
+             img             = first->forward(ctx, img);
+ 
+-            auto t    = ggml_ext_timestep_embedding(ctx->ggml_ctx, timestep, static_cast<int>(config.timestep_dim), 10000, 1000.f);
+-            t         = tmlp->forward(ctx, t);
+-            t         = ggml_reshape_3d(ctx->ggml_ctx, t, t->ne[0], 1, t->ne[1]);
+-            auto tvec = tproj->forward(ctx, t);
++            // Use host-precomputed sinusoidal embedding when supplied so the
++            // entire DiT graph stays single-backend (no CPU-only TIMESTEP_EMBEDDING
++            // split forcing ggml_backend_sched across every segment).
++            auto t_in  = timestep_emb != nullptr
++                             ? timestep_emb
++                             : ggml_ext_timestep_embedding(ctx->ggml_ctx, timestep, static_cast<int>(config.timestep_dim), 10000, 1000.f);
++            auto t_raw = tmlp->forward(ctx, t_in);
++            auto t     = ggml_reshape_3d(ctx->ggml_ctx, t_raw, t_raw->ne[0], 1, t_raw->ne[1]);
++            auto tvec  = tproj->forward(ctx, t);
+ 
+             ggml_tensor* tvec_0 = nullptr;
+             if (ref_latents.size() > 0 && zero_timestep_refs) {
+                 // "index_timestep_zero" mode: use timestep = 0 for ref latents
+-                auto timestep_0 = ggml_scale(ctx->ggml_ctx, timestep, 0.0f);
+-                auto t_0        = ggml_ext_timestep_embedding(ctx->ggml_ctx, timestep_0, static_cast<int>(config.timestep_dim), 10000, 1000.f);
+-                t_0             = tmlp->forward(ctx, t_0);
+-                t_0             = ggml_reshape_3d(ctx->ggml_ctx, t_0, t_0->ne[0], 1, t_0->ne[1]);
+-                tvec_0          = tproj->forward(ctx, t_0);
++                ggml_tensor* t_0_in = timestep_emb_0;
++                if (t_0_in == nullptr) {
++                    auto timestep_0 = ggml_scale(ctx->ggml_ctx, timestep, 0.0f);
++                    t_0_in          = ggml_ext_timestep_embedding(ctx->ggml_ctx, timestep_0, static_cast<int>(config.timestep_dim), 10000, 1000.f);
++                }
++                auto t_0 = tmlp->forward(ctx, t_0_in);
++                t_0      = ggml_reshape_3d(ctx->ggml_ctx, t_0, t_0->ne[0], 1, t_0->ne[1]);
++                tvec_0   = tproj->forward(ctx, t_0);
+             }
+ 
+             auto txt        = txtfusion->forward(ctx, context);
+@@ -676,6 +686,16 @@ namespace Krea2 {
+             int64_t txt_len = txt->ne[1];
+ 
+             auto hidden_states = ggml_concat(ctx->ggml_ctx, txt, img, 1);
++            // Cut all prelude outputs together so segmented runs evaluate
++            // first/tmlp/tproj/txtfusion/txtmlp once instead of cloning tmlp+tproj
++            // (148 MB) into all 28 block segments and the final layer.
++            sd::ggml_graph_cut::mark_graph_cut(t_raw, "krea2.prelude", "t");
++            sd::ggml_graph_cut::mark_graph_cut(tvec, "krea2.prelude", "tvec");
++            if (tvec_0 != nullptr) {
++                sd::ggml_graph_cut::mark_graph_cut(tvec_0, "krea2.prelude", "tvec_0");
++            }
++            sd::ggml_graph_cut::mark_graph_cut(hidden_states, "krea2.prelude", "hidden_states");
++
+             int64_t ref_start  = hidden_states->ne[1] - ref_len;
+             for (int i = 0; i < config.layers; ++i) {
+                 auto block    = std::dynamic_pointer_cast<KreaSingleStreamBlock>(blocks["blocks." + std::to_string(i)]);
+@@ -684,7 +704,8 @@ namespace Krea2 {
+             }
+ 
+             hidden_states = ggml_ext_slice(ctx->ggml_ctx, hidden_states, 1, txt_len, txt_len + img_len);
+-            hidden_states = last->forward(ctx, hidden_states, t);
++            auto t_last   = ggml_reshape_3d(ctx->ggml_ctx, t_raw, t_raw->ne[0], 1, t_raw->ne[1]);
++            hidden_states = last->forward(ctx, hidden_states, t_last);
+             hidden_states = DiT::unpatchify_and_crop(ctx->ggml_ctx, hidden_states, H, W, config.patch_size, config.patch_size, true);
+             return hidden_states;
+         }
+@@ -714,8 +735,42 @@ namespace Krea2 {
+         return result;
+     }
+ 
++    // Matches ggml_ext_timestep_embedding() + ggml_compute_forward_timestep_embedding_f32()
++    // bit-for-bit in float32, removing the CPU-only GGML_OP_TIMESTEP_EMBEDDING op
++    // from the Krea 2 DiT graph.
++    __STATIC_INLINE__ sd::Tensor<float> compute_krea2_timestep_embedding(
++        const sd::Tensor<float>& timesteps,
++        int dim,
++        int max_period,
++        float time_factor,
++        bool zero_input) {
++        const int64_t n    = timesteps.shape().empty() ? 1 : timesteps.shape()[0];
++        const int     half = dim / 2;
++        std::vector<float> out(static_cast<size_t>(n) * static_cast<size_t>(dim), 0.0f);
++        const float* src_data = timesteps.data();
++        const float  log_max  = std::log(static_cast<float>(max_period));
++        for (int64_t i = 0; i < n; ++i) {
++            const float t_val = zero_input ? 0.0f : (src_data[i] * time_factor);
++            float* dst        = out.data() + static_cast<size_t>(i) * static_cast<size_t>(dim);
++            for (int j = 0; j < half; ++j) {
++                const float freq = std::exp(-log_max * static_cast<float>(j) / static_cast<float>(half));
++                const float arg  = t_val * freq;
++                dst[j]           = std::cos(arg);
++                dst[j + half]    = std::sin(arg);
++            }
++            if (dim % 2 != 0) {
++                dst[2 * half] = 0.0f;
++            }
++        }
++        return sd::Tensor<float>({dim, n}, std::move(out));
++    }
++
+     struct Krea2Runner : public DiffusionModelRunner {
+         sd::PECache pe_cache_;
++        sd::Tensor<float> timestep_emb_buf_;
++        sd::Tensor<float> timestep_emb_zero_buf_;
++        std::vector<ggml_tensor*> prefer_evict_prelude_params_;
++        ggml_context* prefer_evict_ctx_ = nullptr;
+         Krea2Config config;
+         Krea2Model model;
+ 
+@@ -729,6 +784,45 @@ namespace Krea2 {
+             model.init(params_ctx, tensor_storage_map, prefix);
+         }
+ 
++        static bool prefer_evict_first_enabled() {
++            static const bool enabled = [] {
++                // Default OFF: evicting segment 0 (544 MB prelude) first trades
++                // hidden background prefetch of middle blocks for exposed
++                // synchronous wstart stall (+0.7-1.2s in segmented mode).
++                // Set SD_EVICT_PREFER_FIRST=1 to opt in explicitly.
++                const char* env = getenv("SD_EVICT_PREFER_FIRST");
++                return env != nullptr && env[0] != '\0' && !(env[0] == '0' && env[1] == '\0');
++            }();
++            return enabled;
++        }
++
++        const std::vector<ggml_tensor*>& prefer_evict_prelude_params() {
++            if (prefer_evict_ctx_ != params_ctx) {
++                prefer_evict_prelude_params_.clear();
++                std::map<std::string, ggml_tensor*> params;
++                model.get_param_tensors(params, prefix);
++                const std::string p = prefix.empty() ? std::string() : prefix + ".";
++                auto has_prefix = [](const std::string& value, const std::string& head) {
++                    return value.size() >= head.size() && value.compare(0, head.size(), head) == 0;
++                };
++                for (const auto& pair : params) {
++                    if (pair.second == nullptr) {
++                        continue;
++                    }
++                    const std::string& name = pair.first;
++                    if (has_prefix(name, p + "txtfusion.") ||
++                        has_prefix(name, p + "txtmlp.") ||
++                        has_prefix(name, p + "tmlp.") ||
++                        has_prefix(name, p + "tproj.") ||
++                        has_prefix(name, p + "first.")) {
++                        prefer_evict_prelude_params_.push_back(pair.second);
++                    }
++                }
++                prefer_evict_ctx_ = params_ctx;
++            }
++            return prefer_evict_prelude_params_;
++        }
++
+         std::string get_desc() override {
+             return "krea2";
+         }
+@@ -742,13 +836,22 @@ namespace Krea2 {
+                                  const sd::Tensor<float>& context_tensor,
+                                  const std::vector<sd::Tensor<float>>& ref_latents_tensor = {},
+                                  const RefImageParams& ref_image_params                   = REF_IMAGE_PRESETS.at("krea2_ostris_edit")) {
+-            ggml_cgraph* gf        = new_graph_custom(KREA2_GRAPH_SIZE);
+-            ggml_tensor* x         = make_input(x_tensor);
+-            ggml_tensor* timesteps = make_input(timesteps_tensor);
++            ggml_cgraph* gf = new_graph_custom(KREA2_GRAPH_SIZE);
++            ggml_tensor* x  = make_input(x_tensor);
+             GGML_ASSERT(x->ne[3] == 1);
+             GGML_ASSERT(!context_tensor.empty());
+             ggml_tensor* context = make_input(context_tensor);
+ 
++            timestep_emb_buf_ = compute_krea2_timestep_embedding(
++                timesteps_tensor, static_cast<int>(config.timestep_dim), 10000, 1000.f, false);
++            ggml_tensor* timestep_emb   = make_input(timestep_emb_buf_);
++            ggml_tensor* timestep_emb_0 = nullptr;
++            if (!ref_latents_tensor.empty() && ref_image_params.force_ref_timestep_zero) {
++                timestep_emb_zero_buf_ = compute_krea2_timestep_embedding(
++                    timesteps_tensor, static_cast<int>(config.timestep_dim), 10000, 1000.f, true);
++                timestep_emb_0 = make_input(timestep_emb_zero_buf_);
++            }
++
+             std::vector<ggml_tensor*> ref_latents;
+             ref_latents.reserve(ref_latents_tensor.size());
+             for (const auto& ref_latent_tensor : ref_latents_tensor) {
+@@ -774,7 +877,9 @@ namespace Krea2 {
+             }));
+ 
+             auto runner_ctx  = get_context();
+-            ggml_tensor* out = model.forward(&runner_ctx, x, timesteps, context, pe, ref_latents, ref_image_params.force_ref_timestep_zero);
++            ggml_tensor* out = model.forward(&runner_ctx, x, nullptr, context, pe, ref_latents,
++                                             ref_image_params.force_ref_timestep_zero,
++                                             timestep_emb, timestep_emb_0);
+             ggml_build_forward_expand(gf, out);
+             return gf;
+         }
+@@ -788,6 +893,9 @@ namespace Krea2 {
+             auto get_graph = [&]() -> ggml_cgraph* {
+                 return build_graph(x, timesteps, context, ref_latents, ref_image_params);
+             };
++            if (prefer_evict_first_enabled()) {
++                set_prefer_evict_params(prefer_evict_prelude_params());
++            }
+             return restore_trailing_singleton_dims(GGMLRunner::compute(get_graph, n_threads, false), x.dim());
+         }
+ 

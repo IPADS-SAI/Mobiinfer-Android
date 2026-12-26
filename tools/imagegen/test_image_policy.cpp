@@ -338,6 +338,39 @@ static void test_mbuf_and_oppoll_policy() {
         CHECK(d.enabled);
         CHECK(d.tile_size == 576);
     }
+    // Live MemAvailable-guarded 16 GB v81/v85 expansion (2.5 GiB OS/HyperOS reserve)
+    {
+        // High headroom (>= 10.5 GiB avail) -> 8192M (full Krea 2 512² zero-eviction)
+        auto p_hi = resolve_imagegen_hexagon_env(15LL * kGiB, "v81", "", "", 11LL * kGiB);
+        CHECK(p_hi.mbuf == "3072M,1536M,8192M");
+        CHECK(p_hi.mbuf_dyn_bytes == 3072LL * kMiB);
+
+        // Exact 10.5 GiB boundary -> 8192M (10.5 - 2.5 = 8.0 GiB)
+        auto p_edge = resolve_imagegen_hexagon_env(15LL * kGiB, "v85", "", "",
+                                                   static_cast<int64_t>(10.5 * kGiB));
+        CHECK(p_edge.mbuf == "3072M,1536M,8192M");
+
+        // Moderate multitasking (9.5 GiB avail) -> 7168M (9.5 - 2.5 = 7.0 GiB)
+        auto p_mid = resolve_imagegen_hexagon_env(15LL * kGiB, "v81", "", "",
+                                                  static_cast<int64_t>(9.5 * kGiB));
+        CHECK(p_mid.mbuf == "3072M,1536M,7168M");
+
+        // Heavy HyperOS multitasking (7.5 GiB avail) -> stays at safe 6144M floor
+        auto p_low = resolve_imagegen_hexagon_env(15LL * kGiB, "v81", "", "",
+                                                  static_cast<int64_t>(7.5 * kGiB));
+        CHECK(p_low.mbuf == "3072M,1536M,6144M");
+
+        // 12 GB and v79 are unaffected even with high MemAvailable
+        auto p_12g = resolve_imagegen_hexagon_env(11LL * kGiB, "v81", "", "", 10LL * kGiB);
+        CHECK(p_12g.mbuf == "1536M,1536M,5120M");
+        auto p_v79 = resolve_imagegen_hexagon_env(15LL * kGiB, "v79", "", "", 12LL * kGiB);
+        CHECK(p_v79.mbuf.empty());
+
+        // Explicit user override still wins over live MemAvailable expansion
+        auto p_ovr = resolve_imagegen_hexagon_env(15LL * kGiB, "v81", "3072M,1536M,6144M", "", 12LL * kGiB);
+        CHECK(p_ovr.mbuf == "3072M,1536M,6144M");
+        CHECK(p_ovr.mbuf_overridden);
+    }
 }
 
 static void test_vae_tiling_policy() {
