@@ -4210,7 +4210,15 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
     void draft(common_speculative_draft_params_vec & dparams) override {
         auto * ctx_dft = this->params.ctx_dft;
         auto * ctx_tgt = this->params.ctx_tgt;
-        std::vector<llama_token> buf((size_t) num_proposals);
+
+        struct pending_slot {
+            size_t                  sid      = 0;
+            int32_t                 n_draft  = 0;
+            bool                    use_io   = false;
+            llama_dspine_step_input inp      = {};
+        };
+        std::vector<pending_slot> pending;
+        pending.reserve(dparams.size());
 
         for (size_t sid = 0; sid < dparams.size(); ++sid) {
             auto & dp = dparams[sid];
@@ -4286,7 +4294,7 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
             }
             n_draft = std::min(n_draft, num_proposals);
 
-            // Zero-cost prompt N-gram pre-matcher runs BEFORE llama_dspine_draft_step
+            // Zero-cost prompt N-gram pre-matcher runs BEFORE llama_dspine_draft_step / _batch
             // (and still runs as a zero-cost fallback when io_adapt contracts neural draft
             // to k=0). Respects MoE window_max_rows safety cap and long-context precision gating,
             // preserves process_rows() GDN boundary ring updates on verify batches, and keeps
@@ -4383,60 +4391,107 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
                 }
             }
 
-            llama_dspine_step_input inp = {};
-            inp.anc_tok    = dp.id_last;
-            inp.anc_pos    = dp.n_past;
-            inp.seq_id     = (llama_seq_id) sid;
-            inp.valid_prev = st.valid_prev;
-            inp.h_prev     = st.valid_prev ? st.h_prev.data() : nullptr;
-            inp.aux_prev   = st.valid_prev ? st.aux_prev.data() : nullptr;
-            inp.gdn_bnd_34 = st.gdn_bnd_34.data();
-            inp.gdn_bnd_38 = st.gdn_bnd_38.data();
+            pending_slot ps;
+            ps.sid     = sid;
+            ps.n_draft = n_draft;
+            ps.use_io  = use_io_adapt;
+            ps.inp.anc_tok    = dp.id_last;
+            ps.inp.anc_pos    = dp.n_past;
+            ps.inp.seq_id     = (llama_seq_id) sid;
+            ps.inp.valid_prev = st.valid_prev;
+            ps.inp.h_prev     = st.valid_prev ? st.h_prev.data() : nullptr;
+            ps.inp.aux_prev   = st.valid_prev ? st.aux_prev.data() : nullptr;
+            ps.inp.gdn_bnd_34 = st.gdn_bnd_34.data();
+            ps.inp.gdn_bnd_38 = st.gdn_bnd_38.data();
             for (int k = 0; k < 3; ++k) {
-                inp.gdn_bnd_valid[k] = st.gdn_bnd_valid[k];
+                ps.inp.gdn_bnd_valid[k] = st.gdn_bnd_valid[k];
             }
-            inp.qsa_n_kv      = st.qsa_n_kv;
+            ps.inp.qsa_n_kv = st.qsa_n_kv;
             if (st.qsa_n_kv > 0) {
                 for (size_t li = 0; li < qsa_lids.size(); ++li) {
-                    inp.qsa_sel_slots[li] = st.qsa_sel_slots[li].data();
+                    ps.inp.qsa_sel_slots[li] = st.qsa_sel_slots[li].data();
                 }
             }
-            inp.use_ext_clsm  = false;
-            inp.tail_steps    = -1; // default (or LLAMA_DSPINE_TAIL_STEPS env override)
-            inp.pass1_topk    = -1; // default (or LLAMA_DSPINE_TOPK_CAND env override)
-            inp.no_bridge     = false;
-            inp.capture_debug = false;
+            ps.inp.use_ext_clsm  = false;
+            ps.inp.tail_steps    = -1; // default (or LLAMA_DSPINE_TAIL_STEPS env override)
+            ps.inp.pass1_topk    = -1; // default (or LLAMA_DSPINE_TOPK_CAND env override)
+            ps.inp.no_bridge     = false;
+            ps.inp.capture_debug = false;
+            pending.push_back(ps);
+        }
 
-            const int64_t t_draft0 = use_io_adapt ? ggml_time_us() : 0;
-            const int32_t n_out = llama_dspine_draft_step(ctx_dft, &inp, buf.data(), n_draft);
-            if (use_io_adapt && t_draft0 > 0) {
-                io_step_draft_ms[sid] = std::max(0.0f, (float) (ggml_time_us() - t_draft0) / 1000.0f);
+        if (pending.empty()) {
+            return;
+        }
+
+        auto apply_conf_and_store = [&](size_t sid, int32_t n_draft, const llama_token * toks, int32_t n_out, const float * valid_probs) {
+            if (n_out <= 0) {
+                return;
+            }
+            auto & dp = dparams[sid];
+            const float obs_p_geo = (io_adapt_state[sid].acc_samples >= 3u)
+                    ? io_adapt_state[sid].p_geo()
+                    : -1.0f;
+            const bool gate_bypassed = (conf_cfg.mode == COMMON_SPEC_DSPINE_CONF_MODE_AUTO) &&
+                    !conf_gate_state[sid].should_apply(conf_cfg);
+            const float coupled_row_cost = common_speculative_coupled_row_cost_ratio(
+                    conf_cfg.row_cost_ratio, conf_cfg.row_cost_explicit,
+                    io_adapt_cfg, io_adapt_state[sid], std::max<int32_t>(0, (int32_t) dp.n_past));
+            const int32_t n_take = common_speculative_dspine_conf_truncate(
+                    conf_cfg, valid_probs, n_out, n_draft, obs_p_geo, &conf_gate_state[sid],
+                    coupled_row_cost);
+            if (valid_probs != nullptr && n_take >= 0 && n_take < n_out) {
+                const float p_cut = valid_probs[n_take];
+                if (std::isfinite(p_cut)) {
+                    io_step_pruned_prob[sid] = std::min(1.0f, std::max(0.0f, p_cut));
+                }
+            }
+            conf_stats.record(n_out, n_take, gate_bypassed);
+            if (n_take > 0) {
+                dp.result->assign(toks, toks + n_take);
+            }
+        };
+
+        // Fastpath: single active slot routes directly to llama_dspine_draft_step() (zero overhead for B == 1).
+        if (pending.size() == 1) {
+            const auto & ps = pending[0];
+            std::vector<llama_token> buf((size_t) num_proposals);
+            const int64_t t_draft0 = ps.use_io ? ggml_time_us() : 0;
+            const int32_t n_out = llama_dspine_draft_step(ctx_dft, &ps.inp, buf.data(), ps.n_draft);
+            if (ps.use_io && t_draft0 > 0) {
+                io_step_draft_ms[ps.sid] = std::max(0.0f, (float) (ggml_time_us() - t_draft0) / 1000.0f);
             }
             if (n_out > 0) {
                 size_t n_probs = 0;
                 const float * probs = llama_dspine_get_last_probs(ctx_dft, &n_probs);
                 const float * valid_probs = (probs != nullptr && n_probs >= (size_t) n_out) ? probs : nullptr;
-                const float obs_p_geo = (io_adapt_state[sid].acc_samples >= 3u)
-                        ? io_adapt_state[sid].p_geo()
-                        : -1.0f;
-                const bool gate_bypassed = (conf_cfg.mode == COMMON_SPEC_DSPINE_CONF_MODE_AUTO) &&
-                        !conf_gate_state[sid].should_apply(conf_cfg);
-                const float coupled_row_cost = common_speculative_coupled_row_cost_ratio(
-                        conf_cfg.row_cost_ratio, conf_cfg.row_cost_explicit,
-                        io_adapt_cfg, io_adapt_state[sid], std::max<int32_t>(0, (int32_t) dp.n_past));
-                const int32_t n_take = common_speculative_dspine_conf_truncate(
-                        conf_cfg, valid_probs, n_out, n_draft, obs_p_geo, &conf_gate_state[sid],
-                        coupled_row_cost);
-                if (valid_probs != nullptr && n_take >= 0 && n_take < n_out) {
-                    const float p_cut = valid_probs[n_take];
-                    if (std::isfinite(p_cut)) {
-                        io_step_pruned_prob[sid] = std::min(1.0f, std::max(0.0f, p_cut));
-                    }
-                }
-                conf_stats.record(n_out, n_take, gate_bypassed);
-                if (n_take > 0) {
-                    dp.result->assign(buf.begin(), buf.begin() + n_take);
-                }
+                apply_conf_and_store(ps.sid, ps.n_draft, buf.data(), n_out, valid_probs);
+            }
+            return;
+        }
+
+        // Batched multi-sequence path: execute all active slots in ONE batched ggml graph.
+        const int32_t n_active = (int32_t) pending.size();
+        std::vector<llama_dspine_step_input> inps((size_t) n_active);
+        std::vector<llama_token>             tok_storage((size_t) n_active * (size_t) num_proposals);
+        std::vector<float>                   prob_storage((size_t) n_active * (size_t) num_proposals, 1.0f);
+        std::vector<llama_token *>           tok_ptrs((size_t) n_active);
+        std::vector<float *>                 prob_ptrs((size_t) n_active);
+        std::vector<int32_t>                 max_outs((size_t) n_active);
+        std::vector<int32_t>                 out_counts((size_t) n_active, 0);
+
+        for (int32_t i = 0; i < n_active; ++i) {
+            inps[i]      = pending[i].inp;
+            tok_ptrs[i]  = tok_storage.data()  + (size_t) i * (size_t) num_proposals;
+            prob_ptrs[i] = prob_storage.data() + (size_t) i * (size_t) num_proposals;
+            max_outs[i]  = pending[i].n_draft;
+        }
+
+        const int32_t rc = llama_dspine_draft_batch(
+                ctx_dft, n_active, inps.data(), tok_ptrs.data(), max_outs.data(), out_counts.data(), prob_ptrs.data());
+        if (rc == n_active) {
+            for (int32_t i = 0; i < n_active; ++i) {
+                apply_conf_and_store(pending[i].sid, pending[i].n_draft, tok_ptrs[i], out_counts[i], prob_ptrs[i]);
             }
         }
     }

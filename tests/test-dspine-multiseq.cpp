@@ -316,7 +316,16 @@ struct gguf_builder {
     }
 };
 
-static void write_synth_dspine_gguf(const std::string & path, uint32_t seed) {
+enum synth_dspine_variant {
+    SYNTH_DSPINE_BASE = 0,
+    SYNTH_DSPINE_SELECTOR = 1,
+    SYNTH_DSPINE_MINIMAL_SPINE_TAIL = 2,
+};
+
+static void write_synth_dspine_gguf(
+        const std::string & path,
+        uint32_t seed,
+        synth_dspine_variant variant = SYNTH_DSPINE_BASE) {
     constexpr int32_t n_layer   = 2;
     constexpr int32_t H         = 2048;
     constexpr int32_t n_ff      = 128;
@@ -327,9 +336,12 @@ static void write_synth_dspine_gguf(const std::string & path, uint32_t seed) {
     constexpr int32_t n_vocab   = 128;
     constexpr int32_t n_sl      = 64;
 
+    const bool use_selector   = (variant == SYNTH_DSPINE_SELECTOR);
+    const bool use_min_spine  = (variant == SYNTH_DSPINE_MINIMAL_SPINE_TAIL);
+
     const std::vector<int32_t> qsa_layers = { 3, 7 };
     const std::vector<int32_t> gdn_layers = { 2, 6 };
-    const std::vector<int32_t> gdn_modes  = { 0, 2 };
+    const std::vector<int32_t> gdn_modes  = use_min_spine ? std::vector<int32_t>{ 1, 2 } : std::vector<int32_t>{ 0, 2 };
 
     gguf_builder b;
     gguf_set_val_str(b.ctx, "general.architecture", "dspine");
@@ -348,12 +360,28 @@ static void write_synth_dspine_gguf(const std::string & path, uint32_t seed) {
     gguf_set_val_u32(b.ctx, "dspine.block_size", B + 1);
     gguf_set_val_u32(b.ctx, "dspine.conv_kernel_size", 2);
     gguf_set_val_u32(b.ctx, "dspine.conv_group_size", 16);
-    gguf_set_val_u32(b.ctx, "dspine.bridge.hops", 0);
-    gguf_set_val_u32(b.ctx, "dspine.tail.steps", 0);
+    gguf_set_val_u32(b.ctx, "dspine.bridge.hops", use_min_spine ? 1u : 0u);
+    gguf_set_val_u32(b.ctx, "dspine.tail.steps",  use_min_spine ? (uint32_t) B : 0u);
     gguf_set_val_u32(b.ctx, "dspine.aux_fusion_rank", 64);
     gguf_set_val_u32(b.ctx, "dspine.ctx_slot_rank", 64);
     gguf_set_val_u32(b.ctx, "dspine.k_sel", 1024);
     gguf_set_val_u32(b.ctx, "dspine.w_loc", 256);
+    if (use_selector) {
+        gguf_set_val_u32(b.ctx, "dspine.selector_rank", 64);
+        gguf_set_val_u32(b.ctx, "dspine.selector.top_k", 16);
+    }
+    if (use_min_spine) {
+        gguf_set_val_u32(b.ctx, "dspine.qsp_core_k", 32);
+        gguf_set_val_u32(b.ctx, "dspine.qsp_num_clusters", 4);
+        gguf_set_val_u32(b.ctx, "dspine.qsp_cluster_cap", 8);
+        gguf_set_val_u32(b.ctx, "dspine.qsp_top_clusters", 2);
+        gguf_set_val_u32(b.ctx, "dspine.qsp_translator_rank", 32);
+        gguf_set_val_u32(b.ctx, "dspine.qsp_spine_dim", 128);
+        gguf_set_val_u32(b.ctx, "dspine.qsp_num_heads", 4);
+        gguf_set_val_u32(b.ctx, "dspine.tail_intermediate_size", 128);
+        gguf_set_val_u32(b.ctx, "dspine.tail_num_heads", 8);
+        gguf_set_val_u32(b.ctx, "dspine.pass1_topk_cand", 32);
+    }
 
     const int32_t tgt_lids[5] = { 0, 1, 2, 4, 5 };
     gguf_set_arr_data(b.ctx, "dspine.target_layers",     GGUF_TYPE_INT32, tgt_lids, 5);
@@ -374,10 +402,18 @@ static void write_synth_dspine_gguf(const std::string & path, uint32_t seed) {
         return v;
     };
 
-    std::vector<int32_t> sl_ids(n_sl);
-    for (int32_t i = 0; i < n_sl; ++i) sl_ids[i] = (i * 2) % n_vocab;
-    b.add_i32("dspine_shortlist.ids", { n_sl }, sl_ids);
-    b.add_f32("output.weight", { H, n_sl }, rvec((int64_t) H * n_sl, 0.12f));
+    if (!use_min_spine) {
+        std::vector<int32_t> sl_ids(n_sl);
+        for (int32_t i = 0; i < n_sl; ++i) sl_ids[i] = (i * 2) % n_vocab;
+        b.add_i32("dspine_shortlist.ids", { n_sl }, sl_ids);
+        b.add_f32("output.weight", { H, n_sl }, rvec((int64_t) H * n_sl, 0.12f));
+    }
+    if (use_selector) {
+        b.add_f32("selector_predecessor.weight", { 64, n_vocab }, rvec(64LL * n_vocab, 0.15f));
+        b.add_f32("selector_successor.weight",   { 64, n_vocab }, rvec(64LL * n_vocab, 0.15f));
+        b.add_f32("selector_hidden.weight",      { H, 64 },       rvec((int64_t) H * 64, 0.08f));
+        b.add_f32("selector_decay_logit",        { 64 },          rvec(64, 0.5f));
+    }
 
     b.add_f32("aux_fusion_norm.weight",   { H, 5 },         std::vector<float>(5 * H, 1.0f));
     b.add_f32("aux_fusion_down.weight",   { 5 * H, 64 },    rvec(5LL * H * 64));
@@ -432,18 +468,48 @@ static void write_synth_dspine_gguf(const std::string & path, uint32_t seed) {
             b.add_f32((p + "gdn_in_proj_z.weight").c_str(), { H, 4096 }, rvec((int64_t) H * 4096, 0.02f));
             b.add_f32((p + "gdn_norm.weight").c_str(),      { 128 },     std::vector<float>(128, 1.0f));
             b.add_f32((p + "gdn_out_proj.weight").c_str(),  { 4096, H }, rvec(4096LL * H, 0.02f));
-            b.add_f32((p + "gdn_kv_proj.weight").c_str(),   { H, 6144 }, rvec((int64_t) H * 6144, 0.02f));
-            b.add_f32((p + "gdn_conv_kv").c_str(),          { 4, 6144 }, rvec(4LL * 6144, 0.2f));
-            b.add_f32((p + "gdn_in_proj_a.weight").c_str(), { H, 32 },   rvec((int64_t) H * 32, 0.02f));
-            b.add_f32((p + "gdn_in_proj_b.weight").c_str(), { H, 32 },   rvec((int64_t) H * 32, 0.02f));
-            b.add_f32((p + "gdn_dt_bias").c_str(),          { 32 },      std::vector<float>(32, 0.0f));
-            b.add_f32((p + "gdn_a").c_str(),                { 32 },      std::vector<float>(32, -0.5f));
+            if (gdn_modes[i] == 2) {
+                b.add_f32((p + "gdn_kv_proj.weight").c_str(),   { H, 6144 }, rvec((int64_t) H * 6144, 0.02f));
+                b.add_f32((p + "gdn_conv_kv").c_str(),          { 4, 6144 }, rvec(4LL * 6144, 0.2f));
+                b.add_f32((p + "gdn_in_proj_a.weight").c_str(), { H, 32 },   rvec((int64_t) H * 32, 0.02f));
+                b.add_f32((p + "gdn_in_proj_b.weight").c_str(), { H, 32 },   rvec((int64_t) H * 32, 0.02f));
+                b.add_f32((p + "gdn_dt_bias").c_str(),          { 32 },      std::vector<float>(32, 0.0f));
+                b.add_f32((p + "gdn_a").c_str(),                { 32 },      std::vector<float>(32, -0.5f));
+            }
             b.add_f32((p + "clsm_base_scale").c_str(),      { H },       std::vector<float>(H, 0.25f));
-            b.add_f32((p + "clsm_h_down.weight").c_str(),   { H, 128 },  rvec((int64_t) H * 128));
-            b.add_f32((p + "clsm_s_down.weight").c_str(),   { 32, 128 }, rvec(32LL * 128, 0.25f));
-            b.add_f32((p + "clsm_s_down.bias").c_str(),     { 128 },     std::vector<float>(128, 0.0f));
-            b.add_f32((p + "clsm_gate_up.weight").c_str(),  { 128, H },  rvec(128LL * H, 0.15f));
+            if (!use_min_spine) {
+                b.add_f32((p + "clsm_h_down.weight").c_str(),   { H, 128 },  rvec((int64_t) H * 128));
+                b.add_f32((p + "clsm_s_down.weight").c_str(),   { 32, 128 }, rvec(32LL * 128, 0.25f));
+                b.add_f32((p + "clsm_s_down.bias").c_str(),     { 128 },     std::vector<float>(128, 0.0f));
+                b.add_f32((p + "clsm_gate_up.weight").c_str(),  { 128, H },  rvec(128LL * H, 0.15f));
+            }
         }
+        if (use_min_spine && i == 1) {
+            b.add_f32((p + "bridge_read_norm.weight").c_str(),  { H },      std::vector<float>(H, 1.0f));
+            b.add_f32((p + "bridge_read_gate.weight").c_str(),  { H, 32 },  rvec((int64_t) H * 32, 0.04f));
+            b.add_f32((p + "bridge_read_down.weight").c_str(),  { H, 32 },  rvec((int64_t) H * 32, 0.04f));
+            b.add_f32((p + "bridge_read_up.weight").c_str(),    { 32, H },  rvec(32LL * H, 0.04f));
+            b.add_f32((p + "bridge_emb_norm.weight").c_str(),   { H },      std::vector<float>(H, 1.0f));
+            b.add_f32((p + "bridge_state_norm.weight").c_str(), { H },      std::vector<float>(H, 1.0f));
+            b.add_f32((p + "bridge_write_proj.weight").c_str(), { 128, H }, rvec(128LL * H, 0.04f));
+        }
+    }
+    if (use_min_spine) {
+        std::vector<int32_t> core_ids(32);
+        for (int32_t i = 0; i < 32; ++i) core_ids[i] = (i * 3) % n_vocab;
+        b.add_i32("bridge_core_ids",         { 32 },      core_ids);
+        b.add_f32("bridge_pfx_q.weight",     { H, 128 },  rvec((int64_t) H * 128, 0.04f));
+        b.add_f32("bridge_pfx_k.weight",     { H, 128 },  rvec((int64_t) H * 128, 0.04f));
+        b.add_f32("bridge_pfx_v.weight",     { H, 128 },  rvec((int64_t) H * 128, 0.04f));
+        b.add_f32("bridge_raw_inv_temp",     { 1 },       { 0.3f });
+        b.add_f32("bridge_read_res_scales",  { 1 },       { 0.5f });
+        b.add_f32("bridge_write_scales",     { 1 },       { 0.3f });
+
+        b.add_f32("tail_h_norm.weight",      { H },           std::vector<float>(H, 1.0f));
+        b.add_f32("tail_embed_norm.weight",  { H },           std::vector<float>(H, 1.0f));
+        b.add_f32("tail_gate_proj.weight",   { 2 * H, 128 },  rvec(2LL * H * 128, 0.04f));
+        b.add_f32("tail_up_proj.weight",     { 2 * H, 128 },  rvec(2LL * H * 128, 0.04f));
+        b.add_f32("tail_down_proj.weight",   { 128, H },      rvec(128LL * H, 0.04f));
     }
     b.write(path);
 }
@@ -1296,6 +1362,313 @@ static void test_part_b2_server_multislot_e2e(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Part C: Batched Multi-Seq (`LLAMA_DSPINE_BATCH_MULTI_SEQ=1`) vs Serial (`=0`)
+//         exact numerical, probability, and server E2E parity tests
+// ---------------------------------------------------------------------------
+static void test_part_c_batched_multiseq_parity(
+        const llama_model * model_tgt,
+        const llama_model * model_dft_base,
+        const std::string & tgt_path,
+        const std::string & dft_base_path,
+        const std::string & tmp_dir) {
+    std::printf("[Part C] Batched multi-seq draft-dspine vs serial parity tests...\n");
+
+    constexpr int64_t H = 2048;
+    constexpr int32_t B = 7;
+    constexpr int32_t N = 4;
+
+    std::mt19937 gen(20261226);
+    auto rvec = [&](int64_t n, float stdv = 0.35f) {
+        std::normal_distribution<float> d(0.0f, stdv);
+        std::vector<float> v((size_t) n);
+        for (float & x : v) x = d(gen);
+        return v;
+    };
+
+    // Distinct per-slot target states, anc_pos, valid_prev, gdn_bnd_valid, and prompt lengths
+    std::vector<std::vector<float>> h_prev(N), aux_prev(N), bnd34(N), bnd38(N);
+    for (int32_t b = 0; b < N; ++b) {
+        h_prev[b]   = rvec(H);
+        aux_prev[b] = rvec(5 * H);
+        bnd34[b]    = rvec(3 * H);
+        bnd38[b]    = rvec(3 * H);
+    }
+
+    const std::vector<std::vector<llama_token>> prompts = {
+        { 5, 7, 9, 11 },                                                                              // 4 toks (will test explicit qsa_n_kv = 0!)
+        { 15, 17, 19, 21, 23, 25 },                                                                   // 6 toks
+        { 30, 32, 34, 36, 38, 40, 42, 44, 46, 48, 50, 52 },                                           // 12 toks
+        { 60, 62, 64, 66, 68, 70, 72, 74, 76, 78, 80, 82, 84, 86, 88, 90, 92, 94, 96, 98, 100, 102 }, // 22 toks
+    };
+    const llama_token anc_toks[N]  = { 13, 27, 54, 104 };
+    const int32_t     anc_pos[N]   = { 12, 37, 5, 104 };       // distinct RoPE positions per slot
+    const bool        valid_vp[N]  = { true, false, true, false }; // mixed valid_prev in ONE batch
+    const int32_t     bnd_v[N][3]  = {
+        { 1, 1, 1 },
+        { 0, 0, 0 },
+        { 0, 1, 1 },
+        { 0, 0, 1 },
+    };
+
+    auto run_direct_batch_vs_serial = [&](
+            const char        * label,
+            const llama_model * model_dft,
+            bool                kv_unified,
+            int                 qsa_fa_mode,
+            bool                use_selector,
+            int32_t             tail_steps_arg,
+            int64_t             v_head) {
+        const std::string fa_str = std::to_string(qsa_fa_mode);
+        ScopedEnv e_fa("LLAMA_DSPINE_QSA_FA", fa_str.c_str());
+
+        llama_context_params ct_p = llama_context_default_params();
+        ct_p.n_ctx           = 1024;
+        ct_p.n_batch         = 64;
+        ct_p.n_ubatch        = 64;
+        ct_p.n_seq_max       = N;
+        ct_p.kv_unified      = kv_unified;
+        ct_p.n_threads       = 4;
+        ct_p.n_threads_batch = 4;
+        ct_p.type_k          = GGML_TYPE_F16;
+        ct_p.type_v          = GGML_TYPE_F16;
+        ct_p.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        llama_context_ptr ctx_tgt(llama_init_from_model(const_cast<llama_model *>(model_tgt), ct_p));
+        CHECK(ctx_tgt != nullptr);
+
+        for (llama_seq_id sid = 0; sid < N; ++sid) {
+            decode_seq_prompt(ctx_tgt.get(), sid, prompts[(size_t) sid]);
+        }
+
+        llama_context_params cd_p = llama_context_default_params();
+        cd_p.n_ctx           = 256;
+        cd_p.n_batch         = 16;
+        cd_p.n_ubatch        = 16;
+        cd_p.n_threads       = 4;
+        cd_p.n_threads_batch = 4;
+        cd_p.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        cd_p.ctx_other       = ctx_tgt.get();
+        llama_context_ptr ctx_dft(llama_init_from_model(const_cast<llama_model *>(model_dft), cd_p));
+        CHECK(ctx_dft != nullptr);
+        CHECK(llama_dspine_warmup(ctx_dft.get()));
+
+        // Build 4 heterogeneous inputs: slot 0 forces explicit qsa_n_kv = 0 while slots 1..3 auto-collect (6, 12, 22)
+        std::vector<llama_dspine_step_input> inps(N);
+        for (int32_t b = 0; b < N; ++b) {
+            inps[b]               = {};
+            inps[b].anc_tok       = anc_toks[b];
+            inps[b].anc_pos       = anc_pos[b];
+            inps[b].seq_id        = (llama_seq_id) b;
+            inps[b].valid_prev    = valid_vp[b];
+            inps[b].h_prev        = valid_vp[b] ? h_prev[b].data() : nullptr;
+            inps[b].aux_prev      = valid_vp[b] ? aux_prev[b].data() : nullptr;
+            inps[b].gdn_bnd_34    = bnd34[b].data();
+            inps[b].gdn_bnd_38    = bnd38[b].data();
+            for (int t = 0; t < 3; ++t) inps[b].gdn_bnd_valid[t] = bnd_v[b][t];
+            inps[b].qsa_n_kv      = (b == 0) ? 0 : -1;
+            inps[b].use_ext_clsm  = false;
+            inps[b].no_selector   = !use_selector;
+            inps[b].tail_steps    = tail_steps_arg;
+            inps[b].capture_debug = true;
+        }
+
+        // 1. Serial reference (LLAMA_DSPINE_BATCH_MULTI_SEQ=0)
+        std::vector<std::vector<llama_token>> ser_toks(N, std::vector<llama_token>(B, -1));
+        std::vector<std::vector<float>>       ser_probs(N, std::vector<float>(B, -1.0f));
+        std::vector<std::vector<float>>       ser_h(N), ser_l(N);
+        {
+            ScopedEnv e_ser("LLAMA_DSPINE_BATCH_MULTI_SEQ", "0");
+            for (int32_t b = 0; b < N; ++b) {
+                CHECK(llama_dspine_draft_step(ctx_dft.get(), &inps[b], ser_toks[b].data(), B) == B);
+                size_t np = 0, nh = 0, nl = 0;
+                const float * p  = llama_dspine_get_last_probs(ctx_dft.get(), &np);
+                const float * hr = llama_dspine_get_debug_h_raw(ctx_dft.get(), &nh);
+                const float * pl = llama_dspine_get_debug_p1_logits(ctx_dft.get(), &nl);
+                CHECK(p != nullptr && np == (size_t) B);
+                CHECK(hr != nullptr && nh == (size_t) (B * H));
+                CHECK(pl != nullptr && nl == (size_t) (B * v_head));
+                ser_probs[b].assign(p, p + B);
+                ser_h[b].assign(hr, hr + nh);
+                ser_l[b].assign(pl, pl + nl);
+            }
+        }
+
+        // 2. Batched execution (LLAMA_DSPINE_BATCH_MULTI_SEQ=1) — run TWICE to verify graph-cache reuse!
+        std::vector<std::vector<llama_token>> bat_toks(N, std::vector<llama_token>(B, -1));
+        std::vector<std::vector<float>>       bat_probs(N, std::vector<float>(B, -1.0f));
+        std::vector<llama_token *>            tok_ptrs(N);
+        std::vector<float *>                  prob_ptrs(N);
+        std::vector<int32_t>                  max_outs(N, B);
+        std::vector<int32_t>                  out_counts(N, 0);
+        for (int32_t b = 0; b < N; ++b) {
+            tok_ptrs[b]  = bat_toks[b].data();
+            prob_ptrs[b] = bat_probs[b].data();
+        }
+
+        {
+            ScopedEnv e_bat("LLAMA_DSPINE_BATCH_MULTI_SEQ", "1");
+            for (int iter = 0; iter < 2; ++iter) {
+                CHECK(llama_dspine_draft_batch(
+                        ctx_dft.get(), N, inps.data(), tok_ptrs.data(),
+                        max_outs.data(), out_counts.data(), prob_ptrs.data()) == N);
+                size_t nh = 0, nl = 0;
+                const float * hr_all = llama_dspine_get_debug_h_raw(ctx_dft.get(), &nh);
+                const float * pl_all = llama_dspine_get_debug_p1_logits(ctx_dft.get(), &nl);
+                CHECK(hr_all != nullptr && nh == (size_t) (N * B * H));
+                CHECK(pl_all != nullptr && nl == (size_t) (N * B * v_head));
+
+                auto max_abs_val = [](const std::vector<float> & v) {
+                    float m = 1.0f;
+                    for (float x : v) m = std::max(m, std::fabs(x));
+                    return m;
+                };
+                float  max_rdh = 0.0f, max_rdl = 0.0f;
+                double min_ch = 1.0,  min_cl = 1.0;
+                for (int32_t b = 0; b < N; ++b) {
+                    CHECK(out_counts[b] == B);
+                    CHECK(bat_toks[b] == ser_toks[b]);
+                    CHECK(max_abs_diff(bat_probs[b], ser_probs[b]) < 1e-4f);
+
+                    std::vector<float> hb(hr_all + (size_t) b * B * H, hr_all + (size_t) (b + 1) * B * H);
+                    std::vector<float> lb(pl_all + (size_t) b * B * v_head, pl_all + (size_t) (b + 1) * B * v_head);
+                    const double ch  = cosine_sim(hb, ser_h[b]);
+                    const double cl  = cosine_sim(lb, ser_l[b]);
+                    const float  rdh = max_abs_diff(hb, ser_h[b]) / max_abs_val(ser_h[b]);
+                    const float  rdl = max_abs_diff(lb, ser_l[b]) / max_abs_val(ser_l[b]);
+                    min_ch  = std::min(min_ch, ch);
+                    min_cl  = std::min(min_cl, cl);
+                    max_rdh = std::max(max_rdh, rdh);
+                    max_rdl = std::max(max_rdl, rdl);
+                    if (!(ch > 0.999999 && cl > 0.999999 && rdh < 1e-3f && rdl < 1e-3f)) {
+                        std::fprintf(stderr, "  MISMATCH %s iter=%d b=%d: cos_h=%.8f cos_l=%.8f rel_dh=%.6e rel_dl=%.6e\n",
+                                label, iter, b, ch, cl, rdh, rdl);
+                    }
+                    CHECK(ch > 0.999999);
+                    CHECK(cl > 0.999999);
+                    CHECK(rdh < 1e-3f);
+                    CHECK(rdl < 1e-3f);
+                }
+                if (iter == 1) {
+                    std::printf("    [%s] min_cos_h=%.8f min_cos_l=%.8f max_rel_dh=%.3e max_rel_dl=%.3e\n",
+                            label, min_ch, min_cl, max_rdh, max_rdl);
+                }
+            }
+
+            // Also verify N == 1 fastpath through llama_dspine_draft_batch matches serial bit-for-bit!
+            std::vector<llama_token> one_tok(B, -1);
+            std::vector<float>       one_prob(B, -1.0f);
+            llama_token * one_tp = one_tok.data();
+            float *       one_pp = one_prob.data();
+            int32_t       one_mo = B;
+            int32_t       one_cnt = 0;
+            CHECK(llama_dspine_draft_batch(ctx_dft.get(), 1, &inps[2], &one_tp, &one_mo, &one_cnt, &one_pp) == 1);
+            CHECK(one_cnt == B);
+            CHECK(one_tok == ser_toks[2]);
+            CHECK(max_abs_diff(one_prob, ser_probs[2]) == 0.0f);
+        }
+
+        std::printf("  %s: PASS (4/4 mixed slots exact tokens + probs + h_raw/logits cos>0.99999, cache reuse + N=1 fastpath OK)\n", label);
+    };
+
+    // C1: Base DSpine (no bridge, no tail, no selector) across FA modes & KV layouts
+    run_direct_batch_vs_serial("C1a Base kv_unified=false QSA_FA=2", model_dft_base, false, 2, false, -1, 64);
+    run_direct_batch_vs_serial("C1b Base kv_unified=false QSA_FA=0", model_dft_base, false, 0, false, -1, 64);
+    run_direct_batch_vs_serial("C1c Base kv_unified=true  QSA_FA=2", model_dft_base, true,  2, false, -1, 64);
+
+    llama_model_params mp = llama_model_default_params();
+    mp.progress_callback = silent_progress;
+    ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    ggml_backend_dev_t devs[2] = { cpu_dev, nullptr };
+    mp.devices = devs;
+
+    // C2: MarkovR256 Recurrent Selector (DFlashSpine architecture)
+    {
+        const std::string sel_path = tmp_dir + "/synth_dspine_sel.gguf";
+        write_synth_dspine_gguf(sel_path, 7777, SYNTH_DSPINE_SELECTOR);
+        llama_model_ptr m_sel(llama_model_load_from_file(sel_path.c_str(), mp));
+        CHECK(m_sel != nullptr && llama_model_dspine_has_selector(m_sel.get()));
+        run_direct_batch_vs_serial("C2  MarkovR256 Selector kv_unified=false QSA_FA=0", m_sel.get(), false, 0, true, -1, 64);
+    }
+
+    // C3: Official DSpine2 v2 (Pre-MLP Top-16 Minimal Spine + static CLSM + single-E CausalTail, shared 128-vocab lm_head)
+    {
+        const std::string ms_path = tmp_dir + "/synth_dspine_minspine.gguf";
+        write_synth_dspine_gguf(ms_path, 8888, SYNTH_DSPINE_MINIMAL_SPINE_TAIL);
+        llama_model_ptr m_ms(llama_model_load_from_file(ms_path.c_str(), mp));
+        CHECK(m_ms != nullptr);
+        run_direct_batch_vs_serial("C3a Official DSpine2 v2 (MinimalSpine+Tail=7) QSA_FA=0", m_ms.get(), false, 0, false, -1, 128);
+        run_direct_batch_vs_serial("C3b Official DSpine2 v2 (MinimalSpine+Tail=3) QSA_FA=2", m_ms.get(), false, 2, false,  3, 128);
+    }
+
+    // C4: Real loopback HTTP llama-server --parallel 4 comparing LLAMA_DSPINE_BATCH_MULTI_SEQ=1 vs =0
+    {
+        ScopedEnv e_rs("LLAMA_QWEN4_RS", "6");
+        ScopedEnv e_io("LLAMA_DSPINE_IO_ADAPTIVE", "0");
+        ScopedEnv e_conf("LLAMA_DSPINE_CONF_MODE", "off");
+        ScopedEnv e_fa("LLAMA_DSPINE_QSA_FA", "2");
+
+        const std::vector<std::string> srv_prompts = {
+            "alpha beta gamma delta server context memory query ",
+            "hello world prefix cache token reply status health ",
+            "spec smoke client turn paged alpha delta world ",
+            "memory context server beta gamma hello query token ",
+        };
+        constexpr int kPredict = 10;
+
+        auto run_srv_p4 = [&](const char * batch_env_val) {
+            ScopedEnv e_b("LLAMA_DSPINE_BATCH_MULTI_SEQ", batch_env_val);
+            EmbeddedHttpServer srv({
+                "llama-server",
+                "-m", tgt_path,
+                "--spec-draft-model", dft_base_path,
+                "--spec-type", "draft-dspine",
+                "--spec-draft-n-max", "4",
+                "--spec-draft-n-min", "1",
+                "--spec-draft-p-min", "0.0",
+                "-c", "1024",
+                "--parallel", "4",
+                "--no-kv-unified",
+                "-b", "128",
+                "-ub", "128",
+                "-fa", "on",
+                "--no-warmup",
+                "-ngl", "0",
+                "-t", "4",
+            });
+
+            std::mutex mtx;
+            std::condition_variable cv;
+            int ready = 0;
+            std::vector<completion_res> results(4);
+            std::vector<std::thread> threads;
+            for (int s = 0; s < 4; ++s) {
+                threads.emplace_back([&, s]() {
+                    {
+                        std::unique_lock<std::mutex> lk(mtx);
+                        ++ready;
+                        if (ready == 4) cv.notify_all();
+                        else cv.wait(lk, [&]() { return ready == 4; });
+                    }
+                    results[(size_t) s] = post_completion(srv, srv_prompts[(size_t) s], kPredict, s);
+                });
+            }
+            for (auto & th : threads) th.join();
+            return results;
+        };
+
+        const auto res_ser = run_srv_p4("0");
+        const auto res_bat = run_srv_p4("1");
+        for (int s = 0; s < 4; ++s) {
+            CHECK(res_ser[s].status == 200 && res_bat[s].status == 200);
+            CHECK(res_bat[s].tokens    == res_ser[s].tokens);
+            CHECK(res_bat[s].draft_n   == res_ser[s].draft_n);
+            CHECK(res_bat[s].draft_acc == res_ser[s].draft_acc);
+            CHECK(res_bat[s].draft_n > 0);
+        }
+        std::printf("  C4  Server --parallel 4 BATCH=1 vs BATCH=0: PASS (4/4 slots exact tokens + exact draft_n/draft_acc)\n");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1324,6 +1697,7 @@ int main() {
     test_part_a_multistream_kv(model_tgt.get(), model_dft.get());
     test_part_b1_speculative_deferred_rows(model_tgt.get(), model_dft.get());
     test_part_b2_server_multislot_e2e(tgt_path, dft_path);
+    test_part_c_batched_multiseq_parity(model_tgt.get(), model_dft.get(), tgt_path, dft_path, tmp.path);
 
     llama_backend_free();
     std::printf("test-dspine-multiseq: ALL PASS\n");

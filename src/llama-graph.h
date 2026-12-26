@@ -713,6 +713,7 @@ struct llm_graph_params {
 
     // DSpine2 step topology parameters (participate in graph reuse)
     bool    dspine_active        = false;
+    int32_t dspine_n_seq         = 1;
     bool    dspine_valid_prev    = false;
     int32_t dspine_qsa_n_kv      = 0;
     int32_t dspine_tail_steps    = 0;
@@ -861,6 +862,7 @@ struct llm_graph_params {
             embeddings_layer_inp_skip == other.embeddings_layer_inp_skip &&
             embeddings_layer_inp_tail_rows == other.embeddings_layer_inp_tail_rows &&
             dspine_active == other.dspine_active &&
+            dspine_n_seq == other.dspine_n_seq &&
             dspine_valid_prev == other.dspine_valid_prev &&
             dspine_qsa_n_kv == other.dspine_qsa_n_kv &&
             dspine_tail_steps == other.dspine_tail_steps &&
@@ -911,6 +913,7 @@ public:
     ggml_tensor * get_dspine_sel_cand()  const { return t_dspine_sel_cand; }
     ggml_tensor * get_dspine_sel_unary() const { return t_dspine_sel_unary; }
     ggml_tensor * get_dspine_sel_gate()  const { return t_dspine_sel_gate; }
+    const std::vector<ggml_tensor *> & get_dspine_tail_tokens() const { return t_dspine_tail_tokens; }
     ggml_tensor * get_embd()        const { return t_embd; }
     // [诊断] 输入 embedding（token 路径是 get_rows(tok_embd)，embedding 路径就是喂进来的张量）。
     // 供 llama_model_token_embd() 的等值性测试取真值用，默认不参与任何正常路径。
@@ -961,9 +964,10 @@ public:
     ggml_tensor * t_dspine_tokens    = nullptr; // I32 [num_proposals] (DSpine2 drafted token IDs)
     ggml_tensor * t_dspine_h_raw     = nullptr; // F32 [n_embd, num_proposals] (optional parity debug)
     ggml_tensor * t_dspine_p1_logits = nullptr; // F32 [n_vocab_head, num_proposals] (optional parity debug)
-    ggml_tensor * t_dspine_sel_cand  = nullptr; // I32 [top_k, num_proposals] (CLSM-DFlash host Markov selector)
-    ggml_tensor * t_dspine_sel_unary = nullptr; // F32 [1, top_k, num_proposals]
-    ggml_tensor * t_dspine_sel_gate  = nullptr; // F32 [rank, num_proposals]
+    ggml_tensor * t_dspine_sel_cand  = nullptr; // I32 [top_k, num_proposals * n_seq] (CLSM-DFlash host Markov selector)
+    ggml_tensor * t_dspine_sel_unary = nullptr; // F32 [1, top_k, num_proposals * n_seq]
+    ggml_tensor * t_dspine_sel_gate  = nullptr; // F32 [rank, num_proposals * n_seq]
+    std::vector<ggml_tensor *> t_dspine_tail_tokens; // Per-step I32 [n_seq] outputs for batched CausalTail (avoids I32 concat splits)
     ggml_tensor * t_embd        = nullptr;
     ggml_tensor * t_embd_pooled = nullptr;
     ggml_tensor * t_h_pre_norm  = nullptr; // [n_embd, n_outputs] hidden state before final output norm
