@@ -127,7 +127,7 @@
                                      | C API: imagegen_init_v2(&params, moe, &rt_cfg)
                                      v
 +-------------------------------------------------------------------------+
-| 外挂补丁增量层 (patches/sdcpp/90, 95, 96)                                |
+| 外挂补丁增量层 (patches/sdcpp/90, 95, 96, 102)                           |
 |                                                                         |
 |  [A] 公共 C API 透传与版本化配置                                          |
 |      imagegen_init_v2() -> sd_set_hexagon_mbuf() / sd_set_runtime_options()|
@@ -138,12 +138,16 @@
 |      - ggml-hexagon-mem-policy.h（架构内存档位与 MBUF 解析）               |
 |      - ggml-hexagon-sd-config.h（全量 SD_HEXAGON_* 强校验解析 +            |
 |        屏蔽所有进程全局 GGML_HEXAGON_*）                                  |
+|      - ggml-hexagon-wait.h（HLOS 0xc / DSP 0x8000040c 看门狗超时判定 +     |
+|        会话恢复状态机）                                                   |
 |                                                                         |
-|  [C] ggml-hexagon.cpp 极薄 Hook + Host↔DSP ABI 握手                      |
+|  [C] ggml-hexagon.cpp 极薄 Hook + Host↔DSP ABI 握手 + 异常传播            |
 |      1. 线程安全覆盖层 + ggml_hexagon_init() 一次性决议并消除热路径 getenv |
 |      2. htp_iface_open() 后执行 htp_iface_abi_version() 握手校验           |
 |      3. ggml_backend_hexagon_device_get_memory():                        |
 |         返回 opt_mbuf_total ? opt_mbuf_total : opt_mbuf_default_total    |
+|      4. dspqueue 异步错误回调 + 看门狗超时 + ggml_backend_synchronize_checked|
+|         向上传播至 ggml_backend_sched / ComputeWorkspace / GGMLRunner    |
 +-------------------------------------------------------------------------+
 ```
 
@@ -168,8 +172,8 @@
 | `imagegen_init_v2()` / `imagegen_runtime_config_v1` | 追加式版本化 C 结构体（含 `abi_version`、`struct_bytes`、`hexagon_mbuf`、三态 `hexagon_hostbuf` / `hexagon_conv2d` / `hexagon_parallel_load` / `profile_segments` / `hexagon_oppoll` / `hexagon_profile` / `hexagon_batch_stats`，以及 `capacity_margin_mb` / `te_cut_stride`） | 仅当前进程内的外挂 `libimagegen` 后端实例 | `imagegen_init_v2()` 在 `new_sd_ctx()` 之前注入 `sd_set_hexagon_mbuf()` 与 `sd_set_runtime_options()` | `imagegen_runtime_config_v1_init()` 默认全部置为未覆写 | 校验 `abi_version` 与 `struct_bytes >= 8`；`capacity_margin_mb` 限 `1..65536`、`te_cut_stride` 限 `1..256`、`hexagon_oppoll` 限 `0..10000000`、`hexagon_profile` 限 `0..3`；非法值告警并回退默认 |
 | `imagegen_init_v2()` / `sd_set_hexagon_mbuf()`（含兼容入口 `imagegen_init_with_mbuf()`） | C 字符串 `"dyn,static,total"`（支持 `B`/`K`/`M`/`G` 后缀，无后缀默认按 MiB 解析；任一字段留空表示保持架构默认；`total=0` 表示使用架构默认上报值） | 仅当前进程内的外挂 `libimagegen` 后端实例 | `ggml_hexagon_init()`（后端首次注册前须完成设置） | `NULL`（未覆写） | 非法 token、负值、非数字后缀或超出下限（`< 16 MiB`，`total=0` 除外）均记录 `WARN` 并回退至该字段的架构默认值；当 `mbuf_total > 0` 且 `mbuf_dyn` 或 `mbuf_static` 大于 `mbuf_total` 时记录 `WARN` 并裁剪至 `mbuf_total` |
 | `debug.mobiinfer.sd_hexagon_mbuf` | Android 系统调试属性，格式同上 | Android App 图像引擎调试覆写（由 `image_jni.cpp` 读入并转交 `imagegen_init_v2()`） | 每次 `nativeInit` / `nativeInitEx` 传入参数前 | 未设置 | 空字符串视为未设置；非法值同上由解析器回退并告警 |
-| `SD_HEXAGON_*` | 图像引擎专属进程环境变量（如 `SD_HEXAGON_MBUF`、`SD_HEXAGON_VMEM`、`SD_HEXAGON_OPPOLL`、`SD_HEXAGON_HOSTBUF`、`SD_HEXAGON_CONV2D` 等） | 仅外挂 `sdcpp` 图像后端读取（供 CLI / 离线测试或 `ScopedEnvGuard` 调试使用；主聊天引擎不读取） | `ggml_hexagon_init()` 一次性解析并缓存（热路径零 `getenv`） | 按架构与功能默认 | 所有数值均经有界解析（`SD_HEXAGON_VMEM >= 512 MiB`，拒绝负值回绕与静默归零），非法值记录 `WARN` 并保持默认 |
-| `GGML_HEXAGON_*` | 进程环境变量（主聊天引擎既有配置族） | **仅主仓库聊天引擎**；外挂图像后端**全量显式忽略** | 主引擎 `ggml-hexagon-config` | — | 图像后端不读取、不写入、不修改该变量族；初始化时若检测到进程中存在上述变量会打印一条 `INFO` 提示已忽略 |
+| `SD_HEXAGON_*` | 图像引擎专属进程环境变量（如 `SD_HEXAGON_MBUF`、`SD_HEXAGON_VMEM`、`SD_HEXAGON_OPPOLL`、`SD_HEXAGON_HOSTBUF`、`SD_HEXAGON_CONV2D`、`SD_HEXAGON_WAIT_TIMEOUT_MS` 等） | 仅外挂 `sdcpp` 图像后端读取（供 CLI / 离线测试或 `ScopedEnvGuard` 调试使用；主聊天引擎不读取） | `ggml_hexagon_init()` 一次性解析并缓存（热路径零 `getenv`） | 按架构与功能默认（`SD_HEXAGON_WAIT_TIMEOUT_MS` 默认 `30000` ms） | 所有数值均经有界解析（`SD_HEXAGON_VMEM >= 512 MiB`，`SD_HEXAGON_WAIT_TIMEOUT_MS` 限 `1000..600000` ms，拒绝负值回绕与静默归零），非法值记录 `WARN` 并保持默认 |
+| `GGML_HEXAGON_*` | 进程环境变量（主聊天引擎既有配置族，含 `GGML_HEXAGON_MBUF`、`GGML_HEXAGON_WAIT_TIMEOUT_MS` 等） | **仅主仓库聊天引擎**；外挂图像后端**全量显式忽略** | 主引擎 `ggml-hexagon-config` | — | 图像后端不读取、不写入、不修改该变量族；初始化时若检测到进程中存在上述变量会打印一条 `INFO` 提示已忽略 |
 
 ### 5.2 覆盖优先级（由高到低）
 
@@ -195,7 +199,7 @@
 在 `ggml_hexagon_init()` 完成配置与内存策略决议后，固定输出一条单行信息日志（以及在存在字段回退或忽略遗留全局变量时输出对应的 `WARN`/`INFO` 日志）：
 
 ```text
-ggml-hex: mem-policy arch=v75 dma64=0 vmem=3200M mbuf_dyn=256M mbuf_static=128M mbuf_total=0M reported_total=2560M hostbuf=1 conv2d=1 parallel_load=1 source=arch_default
+ggml-hex: mem-policy arch=v75 dma64=0 vmem=3200M mbuf_dyn=256M mbuf_static=128M mbuf_total=0M reported_total=2560M hostbuf=1 conv2d=1 parallel_load=1 oppoll=0 wait_timeout_ms=30000 profile=0 batch_stats=0 source=arch_default
 ```
 
 在每个 HTP 会话 `htp_iface_open()` 成功后、分配任何 opqueue/缓冲前，Host 端立即调用 `htp_iface_abi_version()` 与 DSP 侧 `libggml-htp-img-v*.so` 进行线协议版本握手（`HTP_IMG_IFACE_ABI_VERSION`）；若版本不匹配或调用失败则记录明确错误并立即关闭会话，防止 Host/DSP 结构体错位引发静默损坏或 CDSP SSR。
@@ -205,6 +209,11 @@ ggml-hex: mem-policy arch=v75 dma64=0 vmem=3200M mbuf_dyn=256M mbuf_static=128M 
 - `env:SD_HEXAGON_MBUF`：由图像引擎专属环境变量覆写；
 - `param_override`：由 `sd_set_hexagon_mbuf` / `imagegen_init_v2()` 覆写；
 - `param_override+fallback` / `env:SD_HEXAGON_MBUF+fallback`：部分字段非法并已回退至架构默认。
+
+### 5.5 DSP 超时看门狗、受检同步与退化输出门禁（`102-hexagon-dsp-timeout-and-error-propagation.patch`）
+- **有界看门狗与双编码超时识别**：外挂图像后端的 `dspqueue_read` 与事件同步等待循环通过 `ggml-hexagon-wait.h` 同时识别 HLOS 侧 `0x0000000c`（`AEE_EEXPIRED`）、DSP 侧 `0x8000040c` 及 `AEE_EWOULDBLOCK`，并受 `SD_HEXAGON_WAIT_TIMEOUT_MS`（默认 `30000` ms，合法范围 `1000..600000` ms，与主引擎 `GGML_HEXAGON_WAIT_TIMEOUT_MS` 隔离）看门狗约束；`flush_pending()` 与 `drain_and_clear_nonfatal_error()` 两条响应排空路径统一对响应结构体与输出元数据清零初始化，并先校验 `rsp_size == sizeof(rsp) && n_dbufs == 1` 再读取 `rsp.seq` 并核验期望序号后执行 `op_queue->pop()`，避免短包/乱序包触发未初始化读或断言崩溃。超过看门狗或收到异步 `dspqueue` 错误回调 / FastRPC 致命错误时不再 `GGML_ABORT` 或无限重试，而是标记会话为致命失败（sticky fatal），并在下一次无活跃引用的会话重建窗口中通过 `htp_iface_stop()` 释放 DSP 线程与 VTCM、同时隔离未确认解绑的 `rpcmem`（避免跨核 UAF 与 `fd` 复用）后自动重建新会话。
+- **全链路受检同步（含事件驱动调度与陈旧事件拒绝）**：后端通过注册表导出 `ggml_backend_synchronize_checked`、`ggml_backend_event_synchronize_checked` 与 `ggml_backend_event_wait_checked`，`ggml_backend_sched`（含 `parallel=true` 事件驱动复制与切分同步）、`ComputeWorkspace`、`GGMLRunner::execute_segment`（含单后端 VAE/DiT 路径）、`RunnerCache`、`GraphCutTensorCache` 与 `sd_backend_graph_compute_with_eval_callback` 在切分边界与图执行结束时统一执行受检同步；事件等待失败时跳过张量拷贝并向上返回 `GGML_STATUS_FAILED`，且 `event_wait` 在提交跨设备围栏等待前校验并拒绝非致命恢复后残留的陈旧生产者事件（`recovery_gen` 不匹配）。
+- **归一化前原始 VAE 非有限值校验与纯色退化门禁**：采样 latent 与 VAE 解码输出在进入 `scale_tensor_to_0_1()` 归一化/钳位**之前**（同时覆盖 direct 与 tiled 两条返回路径及 pixel-space 旁路）校验全元素有限（拒绝 `NaN`/`Inf`，防止 `NaN` 被钳成 `1.0` 与少量有限像素混合后绕过下游检测）；`tools/imagegen` 在生成线程活跃期间捕获根因 `SD_LOG_ERROR`（允许致命 DSP 错误覆盖前置可恢复错误），并在 PNG 写出（`imagegen_write_png_stored()`）前通过 `validate_generated_image()` 拒绝空缓冲及像素数 `>= 64` 的零方差纯色图像（如未写入零缓冲经 `[-1, 1] -> [0, 255]` 映射形成的纯灰 `rgb=128,128,128`），同时放行合法低方差近纯色图像，向调用方返回明确失败原因而非静默落盘废图。
 
 ---
 
@@ -216,6 +225,7 @@ ggml-hex: mem-policy arch=v75 dma64=0 vmem=3200M mbuf_dyn=256M mbuf_static=128M 
 2. **优先级与部分覆写**：验证 `param_override > SD_HEXAGON_MBUF > arch_default`；验证 `",256M,"`、`"512M,,3G"`、`"256M,128M,0"` 等部分字段与单位解析（`K`/`M`/`G`/纯字节/空白裁剪）。
 3. **跨引擎环境变量隔离**：在进程环境预置 `GGML_HEXAGON_MBUF=512M,1536M,4G` 且未设置 `SD_HEXAGON_MBUF` 时，验证解析器完全忽略 `GGML_HEXAGON_MBUF`，各架构仍严格命中自身默认档位。
 4. **异常输入与边界回退**：空字符串、负数、超短下限（如 `1M`）、非法字符（如 `"abc,128M,xyz"`）、溢出值均不崩溃，合法字段生效、非法字段回退架构默认并产生结构化告警。
+5. **DSP 看门狗、短包响应校验、事件调度受检同步与归一化前 VAE 门禁**：在主机单测验证 `SD_HEXAGON_WAIT_TIMEOUT_MS` 范围校验与跨引擎隔离、`0x0000000c` / `0x8000040c` 超时看门狗与异步错误回调、两条响应排空路径（`flush_pending` / `drain_and_clear_nonfatal_error`）的清零初始化与短响应字节数前移校验、会话恢复与陈旧生产者事件拒绝、mock 异步后端（含真实事件回调 `parallel=true` 路径与无受检事件扩展回退路径）通过 `ggml_backend_sched` / `ComputeWorkspace` / `eval_callback` 跳过拷贝并传播 `GGML_STATUS_FAILED`、direct/tiled 两条 VAE 路径在 `scale_tensor_to_0_1()` 前拦截混合 `NaN` + 有限像素（`#547` 场景）与 `Inf` 并放行合法近纯色图像，以及 `validate_generated_image()` 拦截纯灰/纯白/纯黑退化图像。
 
 ### 6.2 Android 构建与真机验证
 1. **补丁重放校验**：确认 `patches/sdcpp/series` 与 `patches/sdcpp/source.lock` 校验通过，Android Debug/Release 构建成功产出 `libimagegen.so`。

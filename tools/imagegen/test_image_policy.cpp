@@ -348,6 +348,119 @@ static void test_runtime_config_init_defaults() {
     CHECK(cfg.hexagon_batch_stats == -1);
 }
 
+static void test_generated_image_validation() {
+    // 1. Null / zero-dimension / zero-channel buffers must be rejected.
+    {
+        auto v = validate_generated_image(nullptr, 256, 256, 3);
+        CHECK(!v.valid);
+        uint8_t dummy[12] = {0};
+        CHECK(!validate_generated_image(dummy, 0, 256, 3).valid);
+        CHECK(!validate_generated_image(dummy, 256, 0, 3).valid);
+        CHECK(!validate_generated_image(dummy, 256, 256, 0).valid);
+    }
+
+    // 2. Solid mid-grey 256x256x3 (128, 128, 128) — exact GitHub #436 symptom
+    //    when zeroed VAE float output is mapped via (0 + 1) * 0.5 -> 128.
+    {
+        std::string grey(256u * 256u * 3u, static_cast<char>(128));
+        auto v = validate_generated_image(reinterpret_cast<const uint8_t *>(grey.data()), 256, 256, 3);
+        CHECK(!v.valid);
+        CHECK(v.sample_rgb[0] == 128 && v.sample_rgb[1] == 128 && v.sample_rgb[2] == 128);
+        CHECK(std::strstr(v.reason, "degenerate") != nullptr);
+    }
+
+    // 3. Solid black 256x256x3 (0, 0, 0) from unwritten or NaN-clamped buffer -> rejected.
+    {
+        std::string black(256u * 256u * 3u, static_cast<char>(0));
+        auto v = validate_generated_image(reinterpret_cast<const uint8_t *>(black.data()), 256, 256, 3);
+        CHECK(!v.valid);
+        CHECK(v.sample_rgb[0] == 0 && v.sample_rgb[1] == 0 && v.sample_rgb[2] == 0);
+    }
+
+    // 4. RGBA constant RGB with varying alpha -> still rejected as degenerate RGB.
+    {
+        std::string rgba(64u * 64u * 4u, static_cast<char>(127));
+        for (size_t p = 0; p < 64u * 64u; ++p) {
+            rgba[p * 4u + 3u] = static_cast<char>(p & 0xFFu);
+        }
+        auto v = validate_generated_image(reinterpret_cast<const uint8_t *>(rgba.data()), 64, 64, 4);
+        CHECK(!v.valid);
+        CHECK(v.sample_rgb[0] == 127 && v.sample_rgb[1] == 127 && v.sample_rgb[2] == 127);
+    }
+
+    // 5. Real image differing by even 1 LSB on the very last pixel -> accepted.
+    {
+        std::string img(256u * 256u * 3u, static_cast<char>(128));
+        img.back() = static_cast<char>(129);
+        auto v = validate_generated_image(reinterpret_cast<const uint8_t *>(img.data()), 256, 256, 3);
+        CHECK(v.valid);
+    }
+
+    // 6. Legitimate near-uniform 512x512 scene (261,633 pixels at (240,240,240)
+    //    and 511 pixels at (240,240,239)) stays accepted by the exact-constant guard.
+    //    Mixed NaN + finite corruption (e.g. #547 white+yellow) is caught upstream
+    //    in VAE::decode() before scaling/clamping rather than loosening this guard.
+    {
+        std::vector<uint8_t> near_uniform(512u * 512u * 3u, 240u);
+        const size_t last_row = 511u * 512u * 3u;
+        for (size_t x = 0; x < 511u; ++x) {
+            near_uniform[last_row + x * 3u + 2u] = 239u;
+        }
+        auto v = validate_generated_image(near_uniform.data(), 512, 512, 3);
+        CHECK(v.valid);
+
+        // Pure solid white (all 255) is still rejected as degenerate.
+        std::vector<uint8_t> solid_white(512u * 512u * 3u, 255u);
+        auto vw = validate_generated_image(solid_white.data(), 512, 512, 3);
+        CHECK(!vw.valid);
+        CHECK(vw.sample_rgb[0] == 255 && vw.sample_rgb[1] == 255 && vw.sample_rgb[2] == 255);
+    }
+
+    // 7. Grayscale 1-channel constant rejected, non-constant accepted.
+    {
+        std::string g_const(16u * 16u, static_cast<char>(128));
+        CHECK(!validate_generated_image(reinterpret_cast<const uint8_t *>(g_const.data()), 16, 16, 1).valid);
+        g_const[10] = static_cast<char>(127);
+        CHECK(validate_generated_image(reinterpret_cast<const uint8_t *>(g_const.data()), 16, 16, 1).valid);
+    }
+
+    // 8. Tiny synthetic buffer (< 64 pixels) is allowed for unit fixtures.
+    {
+        std::string tiny(4u * 4u * 3u, static_cast<char>(128));
+        CHECK(validate_generated_image(reinterpret_cast<const uint8_t *>(tiny.data()), 4, 4, 3).valid);
+    }
+
+    // 9. Error line sanitizer folds newlines, trims, bounds length, and avoids mid-UTF-8 cuts.
+    {
+        CHECK(sanitize_single_line_error(nullptr).empty());
+        CHECK(sanitize_single_line_error("  \n ggml-hex:\tHTP0  timeout \r\n 0xc \n ", 64) ==
+              "ggml-hex: HTP0 timeout 0xc");
+        const std::string utf8_trunc = sanitize_single_line_error("abc\xE4\xB8\xAD\xE6\x96\x87", 5);
+        CHECK(utf8_trunc == "abc");
+        const std::string utf8_fit = sanitize_single_line_error("abc\xE4\xB8\xAD", 6);
+        CHECK(utf8_fit == "abc\xE4\xB8\xAD");
+    }
+
+    // 10. Root-cause SD_LOG_ERROR capture priority: latch first error, allow
+    //     fatal DSP timeout/error to override earlier recoverable error, and
+    //     preserve the first fatal DSP error once latched.
+    {
+        std::string cur;
+        CHECK(!should_capture_sd_error(cur, nullptr));
+        CHECK(!should_capture_sd_error(cur, "   \n\t "));
+        const char * rec1 = "vae untiled ALLOC_FAILED; retrying tiled";
+        CHECK(should_capture_sd_error(cur, rec1));
+        cur = sanitize_single_line_error(rec1);
+        CHECK(!should_capture_sd_error(cur, "secondary non-fatal warning/error"));
+
+        const char * fatal1 = "ggml-hex: HTP0 fatal DSP error 0x0000000c at flush_pending dspqueue_read timeout";
+        CHECK(should_capture_sd_error(cur, fatal1));
+        cur = sanitize_single_line_error(fatal1);
+        CHECK(!should_capture_sd_error(cur, "ggml-hex: HTP0 fatal DSP error 0x8000040d at cascading op"));
+        CHECK(!should_capture_sd_error(cur, "compute failed: failed"));
+    }
+}
+
 static void test_arm64_cpu_capability_gate() {
     const uint64_t hwcap_v82_dotprod_fp16 =
         kArm64HwcapCrc32 | kArm64HwcapAtomics | kArm64HwcapAsimdrdm |
@@ -475,6 +588,7 @@ int main() {
     test_vae_tiling_policy();
     test_scoped_env_restoration();
     test_runtime_config_init_defaults();
+    test_generated_image_validation();
     test_arm64_cpu_capability_gate();
     std::printf("test_image_policy: ALL PASS\n");
     return 0;
