@@ -98,7 +98,8 @@ internal class ImageToolCoordinator(
         activeWork === work && currentConversationId() == work.conversationId &&
             currentConversationLoadToken() == work.loadToken
 
-    private fun isHostDetached(): Boolean = hostDetached || activity.isFinishing || activity.isDestroyed
+    private fun isHostDetached(): Boolean =
+        hostDetached || activity.isFinishing || activity.isDestroyed || activity.isChangingConfigurations
 
     private fun canUpdateUi(work: ImageWork): Boolean = owns(work) && !isHostDetached()
 
@@ -123,19 +124,35 @@ internal class ImageToolCoordinator(
      * Stops an in-flight draw. Never call this from inside the image job: the
      * generate_image flow used to reach it through prepareImageEngine(), so a
      * tool call cancelled its own coroutine and reported a failure while the
-     * untouched surface was still starting up. Bumping the token invalidates
-     * every callback the old draw could still deliver.
+     * untouched surface was still starting up. Clearing the active work
+     * invalidates callbacks from the draw.
      */
     fun cancelImageJob() {
+        val job = imageJob ?: return
         activeWork = null
-        imageJob?.cancel()
         imageJob = null
+        job.cancel()
     }
 
     fun destroyIfIdle() {
         if (imageJob?.isActive != true) {
             imageWorkScope.cancel()
         }
+    }
+
+    internal fun launchImageJob(draw: suspend CoroutineScope.() -> Unit): Job {
+        val job = imageWorkScope.launch(start = CoroutineStart.LAZY) {
+            try {
+                draw()
+            } finally {
+                if (imageJob === coroutineContext[Job]) imageJob = null
+                imageStackCoordinator.releaseImageEngineIfPending()
+                onImageStackIdle()
+            }
+        }
+        imageJob = job
+        job.start()
+        return job
     }
 
     /**
@@ -225,8 +242,7 @@ internal class ImageToolCoordinator(
         val request = requestOverride ?: imageStackCoordinator.currentImageRequest(prompt, model)
         imageStackCoordinator.markDrawStarted()
         val outFile = ImageOutput.newOutputFile(ctx)
-        val job = imageWorkScope.launch(start = CoroutineStart.LAZY) {
-            val selfJob = coroutineContext[Job]
+        launchImageJob draw@{
             val startNs = SystemClock.elapsedRealtime()
             // Declared outside the try so the finally stops it on every exit
             // path: generate() returning null (the ordinary native failure) and
@@ -276,17 +292,17 @@ internal class ImageToolCoordinator(
                             resultId,
                             imageStackCoordinator.lastImagePreparationError ?: activity.getString(R.string.image_generate_failed),
                         )
-                        return@launch
+                        return@draw
                     }
                     is ImageStackLifecycleCoordinator.PreparedExecutionResult.Executed -> {
-                        outcome.value ?: return@launch
+                        outcome.value ?: return@draw
                     }
                 }
-                if (!owns(work)) return@launch
+                if (!owns(work)) return@draw
                 if (usedSeed == null) {
                     val appError = AppErrorFormatter.classifyImageGenError(imageEngine.lastError, isInit = false)
                     failImageResult(work, resultId, AppErrorFormatter.format(activity, appError, includeDetail = true))
-                    return@launch
+                    return@draw
                 }
 
                 // Only the measurement is success-gated; stopping the ticker
@@ -318,18 +334,8 @@ internal class ImageToolCoordinator(
                 ImageLocalApiController.endInteractiveEngineSession()
                 drawUi?.stop()
                 imageStackCoordinator.imageEngine?.setProgressListener(work.token, null)
-                // Closes pendingImageRelease: a release asked for during the
-                // draw (model switch, leaving an image conversation) had no
-                // place to run and left the stack resident for good.
-                if (imageJob === selfJob) {
-                    imageJob = null
-                }
-                imageStackCoordinator.releaseImageEngineIfPending()
-                onImageStackIdle()
             }
         }
-        imageJob = job
-        job.start()
     }
 
     /**
@@ -411,33 +417,15 @@ internal class ImageToolCoordinator(
      */
     fun launchToolFlow(aiMsgId: Long, call: ImageTool.Call) {
         val work = startImageWork() ?: return
-        val job = imageWorkScope.launch(start = CoroutineStart.LAZY) {
-            val selfJob = coroutineContext[Job]
-            try {
-                val ok = runImageGenerationForTool(work, aiMsgId, call)
-                Log.i(TAG, "Image tool finished: served=$ok")
-                CriticalLog.log("image", "tool flow finished: served=$ok")
-            } finally {
-                if (imageJob === selfJob) {
-                    imageJob = null
-                }
-                imageStackCoordinator.releaseImageEngineIfPending()
-                onImageStackIdle()
-            }
-        }.apply {
-            invokeOnCompletion { cause ->
-                // A cancellation here is routine: the streaming job
-                // that produced this call is cancelled on purpose once
-                // the tool fires, and leaving the screen cancels the
-                // image job as well. Only real failures are worth a
-                // line; the served= line above already records the rest.
-                if (cause != null && cause !is CancellationException) {
-                    CriticalLog.log("image", "tool flow failed: ${cause.javaClass.simpleName}: ${cause.message}")
-                }
+        launchImageJob {
+            val ok = runImageGenerationForTool(work, aiMsgId, call)
+            Log.i(TAG, "Image tool finished: served=$ok")
+            CriticalLog.log("image", "tool flow finished: served=$ok")
+        }.invokeOnCompletion { cause ->
+            if (cause != null && cause !is CancellationException) {
+                CriticalLog.log("image", "tool flow failed: ${cause.javaClass.simpleName}: ${cause.message}")
             }
         }
-        imageJob = job
-        job.start()
     }
 
     /**
@@ -448,7 +436,7 @@ internal class ImageToolCoordinator(
      * it so the picture comes first and the model's sentence lands underneath,
      * which is the order people read a generated picture in.
      */
-    private fun addImageResultPlaceholder(
+    internal fun addImageResultPlaceholder(
         prompt: String,
         requestedByModel: Boolean,
         beforeId: Long? = null,
@@ -476,60 +464,36 @@ internal class ImageToolCoordinator(
      * in memory, so the finished bubble is appended to the saved conversation
      * directly; otherwise the picture silently disappears from the history.
      */
-    private fun persistDetachedImageResult(
-        conversationId: String,
-        id: Long,
-        pngPath: String,
-        request: ImageRequest,
-        seed: Long,
-        elapsedMs: Long
-    ) {
+    private fun persistDetachedImageResult(conversationId: String, result: ChatMessage.ImageResult) {
         val appCtx = activity.applicationContext
         imageWorkScope.launch(ConversationStore.ioDispatcher + NonCancellable) {
             runCatchingNonCancellation {
-                val saved = ConversationStore.loadOrNull(appCtx, conversationId) ?: return@runCatchingNonCancellation
-                if (saved.any { it is ChatMessage.ImageResult && it.id == id }) return@runCatchingNonCancellation
-                val result = ChatMessage.ImageResult(
-                    id = id,
-                    prompt = request.prompt,
-                    pngPath = pngPath,
-                    paramsText = ImageOutput.paramsText(
-                        appCtx, request.width, request.height, request.steps, request.cfg, seed
-                    ),
-                    isGenerating = false,
-                    requestedByModel = false,
-                    seedUsed = seed,
-                    progress = 1f,
-                    elapsedMs = elapsedMs
-                )
-                ConversationStore.save(appCtx, conversationId, saved + result)
+                ConversationStore.appendDetachedImageResult(appCtx, conversationId, result)
             }.onFailure { Log.w(TAG, "Could not persist a detached image result", it) }
         }
     }
 
-    private fun finishImageResult(
+    internal suspend fun finishImageResult(
         work: ImageWork,
         id: Long,
         pngPath: String,
         request: ImageRequest,
         seed: Long,
-        elapsedMs: Long
+        elapsedMs: Long,
+        requestedByModel: Boolean = false,
     ) {
         if (!owns(work)) return
         val appCtx = activity.applicationContext
         LlamaEngine.setLastImageSeed(appCtx, seed)
-        val index = messages.indexOfFirst { it.id == id }
-        if (index < 0 || isHostDetached()) {
-            // The Activity that started this draw is gone (settings, or the
-            // system reclaimed it). The picture still exists on disk, so put
-            // it in the saved conversation instead of dropping it.
-            persistDetachedImageResult(work.conversationId, id, pngPath, request, seed, elapsedMs)
-            return
+        val index = if (isHostDetached()) -1 else messages.indexOfFirst { it.id == id }
+        val current = if (index < 0) {
+            ChatMessage.ImageResult(id, request.prompt, pngPath = null, paramsText = null, requestedByModel = requestedByModel)
+        } else {
+            messages[index] as? ChatMessage.ImageResult ?: return
         }
-        val current = messages[index] as? ChatMessage.ImageResult ?: return
         // A pinned seed keeps producing the same picture; a random one is
         // surfaced as "last seed" so the user can pin it from the config page.
-        messages[index] = current.copy(
+        val result = current.copy(
             pngPath = pngPath,
             paramsText = ImageOutput.paramsText(
                 appCtx, request.width, request.height, request.steps, request.cfg, seed
@@ -543,6 +507,11 @@ internal class ImageToolCoordinator(
             previewBitmap = null,
             elapsedMs = elapsedMs
         )
+        if (index < 0) {
+            persistDetachedImageResult(work.conversationId, result)
+            return
+        }
+        messages[index] = result
         onSubmitMessages(true)
         // Prune only after the save that references this PNG has landed:
         // pruning on a separate IO task could otherwise read the old
@@ -556,16 +525,14 @@ internal class ImageToolCoordinator(
         // generate_image call + tool result (see tool_history_append_image_turn).
         // Only while a language model is resident: the history it renders is
         // discarded when that model is unloaded.
-        if (isModelReady()) {
-            activity.lifecycleScope.launch(Dispatchers.IO) {
-                runCatchingNonCancellation {
-                    engineProvider().recordImageToolTurn(request.prompt, File(pngPath).name)
-                }.onFailure { Log.w(TAG, "recordImageToolTurn failed", it) }
-            }
+        if (canUpdateUi(work) && isModelReady()) {
+            runCatchingNonCancellation {
+                engineProvider().recordImageToolTurn(request.prompt, File(pngPath).name)
+            }.onFailure { Log.w(TAG, "recordImageToolTurn failed", it) }
         }
     }
 
-    private fun failImageResult(work: ImageWork, id: Long, reason: String) {
+    internal fun failImageResult(work: ImageWork, id: Long, reason: String) {
         if (!canUpdateUi(work)) return
         val index = messages.indexOfFirst { it.id == id }
         if (index < 0) return
@@ -712,7 +679,7 @@ internal class ImageToolCoordinator(
         val drawMs = SystemClock.elapsedRealtime() - startNs
         if (isHostDetached()) {
             if (usedSeed == null) return false
-            finishImageResult(work, resultId, outFile.absolutePath, request, usedSeed, drawMs)
+            finishImageResult(work, resultId, outFile.absolutePath, request, usedSeed, drawMs, requestedByModel = true)
             return true
         }
         // The draw is over; from here the model is the one that will be busy.
@@ -728,7 +695,8 @@ internal class ImageToolCoordinator(
             failImageResult(work, resultId, AppErrorFormatter.format(activity, appError, includeDetail = true))
             return false
         }
-        finishImageResult(work, resultId, outFile.absolutePath, request, usedSeed, drawMs)
+        finishImageResult(work, resultId, outFile.absolutePath, request, usedSeed, drawMs, requestedByModel = true)
+        if (!canUpdateUi(work)) return true
         // The picture is on screen; say so before the model reboot, which takes
         // a while on a 35B checkpoint and used to look like a hang.
         onUpdateAiStatus(aiMsgId, activity.getString(R.string.tool_image_done))
