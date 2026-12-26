@@ -8585,49 +8585,54 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
                   "please update hexagon_type to match ggml_type");
 
     // Step 1: Resolve Hexagon arch first since it determines vmem/dma64/device defaults.
-    // Any invalid GGML_HEXAGON_ARCH warning is reported once by Step 2 below.
-    bool arch_override = false;
-    int resolved_arch = ggml_hexagon_config_parse_arch_override(nullptr, &arch_override, nullptr);
-    if (!arch_override) {
-        GGML_LOG_INFO("htp-probe arch begin\n");
-        int err = htpdrv_get_arch(CDSP_DOMAIN_ID, &resolved_arch);
-        GGML_LOG_INFO("htp-probe arch rc=0x%x arch=v%d\n", (unsigned) err, resolved_arch);
-        if (err != 0) {
-            GGML_LOG_ERROR("ggml-hex: failed to query HTP version (err %d) defaulting to v73\n", err);
-            resolved_arch = 73;
-        } else {
-            const int raw_arch = resolved_arch;
-            if (resolved_arch < 73) {
-                GGML_LOG_WARN("ggml-hex: Hexagon arch v%d is under supported range, capping at v73\n", resolved_arch);
-                resolved_arch = 73;
-            } else if (resolved_arch > 85) {
-                GGML_LOG_WARN("ggml-hex: Hexagon arch v%d is over supported range, capping at v85\n", resolved_arch);
-                resolved_arch = 85;
-            }
-            const std::string lib_dir = htp_lib_dir();
-            const std::vector<int> avail_skels = ggml_hexagon_discover_skel_arches(lib_dir);
-            const int selected_arch = ggml_hexagon_select_skel_arch(resolved_arch, avail_skels);
-            if (selected_arch != resolved_arch) {
-                std::string avail_str;
-                for (size_t i = 0; i < avail_skels.size(); ++i) {
-                    if (i > 0) avail_str += ",";
-                    avail_str += "v" + std::to_string(avail_skels[i]);
-                }
-                GGML_LOG_WARN("ggml-hex: no skel for detected arch v%d (raw v%d) in '%s' (available: %s); falling back to v%d\n",
-                              resolved_arch, raw_arch, lib_dir.c_str(), avail_str.c_str(), selected_arch);
-                resolved_arch = selected_arch;
-            } else {
-                GGML_LOG_INFO("ggml-hex: detected Hexagon arch v%d (raw v%d)\n", resolved_arch, raw_arch);
-            }
-        }
-    }
-
-    // Step 2: Single-point environment parse into immutable-at-init ggml_hexagon_config.
 #if defined(__ANDROID__)
     constexpr bool kIsAndroid = true;
 #else
     constexpr bool kIsAndroid = false;
 #endif
+    // Any invalid GGML_HEXAGON_ARCH warning is reported once by Step 2 below.
+    bool arch_override = false;
+    const int requested = ggml_hexagon_config_parse_arch_override(nullptr, &arch_override, nullptr);
+    int raw_arch = 0;
+    auto probe_arch = [&]() {
+        GGML_LOG_INFO("htp-probe arch begin\n");
+        const int err = htpdrv_get_arch(CDSP_DOMAIN_ID, &raw_arch);
+        GGML_LOG_INFO("htp-probe arch rc=0x%x arch=v%d\n", (unsigned) err, raw_arch);
+        return err == 0 ? raw_arch : 0;
+    };
+    int resolved_arch = ggml_hexagon_resolve_arch(
+            kIsAndroid, arch_override ? std::make_optional(requested) : std::nullopt, probe_arch);
+    if (resolved_arch == 0) {
+        GGML_LOG_ERROR("ggml-hex: no compatible HTP architecture (raw v%d, requested v%d), disabling devices\n",
+                       raw_arch, requested);
+        // Keep registry functions available to offline tools without publishing HTP0.
+        opt_arch = 0;
+        opt_ndev = 0;
+        reg->context = new ggml_hexagon_registry(reg);
+        return;
+    }
+    if (!arch_override) {
+        if (raw_arch > resolved_arch) {
+            GGML_LOG_WARN("ggml-hex: Hexagon arch v%d is over supported range, capping at v%d\n", raw_arch, resolved_arch);
+        }
+        const std::string lib_dir = htp_lib_dir();
+        const std::vector<int> avail_skels = ggml_hexagon_discover_skel_arches(lib_dir);
+        const int selected_arch = ggml_hexagon_select_skel_arch(resolved_arch, avail_skels);
+        if (selected_arch != resolved_arch) {
+            std::string avail_str;
+            for (size_t i = 0; i < avail_skels.size(); ++i) {
+                if (i > 0) avail_str += ",";
+                avail_str += "v" + std::to_string(avail_skels[i]);
+            }
+            GGML_LOG_WARN("ggml-hex: no skel for detected arch v%d (raw v%d) in '%s' (available: %s); falling back to v%d\n",
+                          resolved_arch, raw_arch, lib_dir.c_str(), avail_str.c_str(), selected_arch);
+            resolved_arch = selected_arch;
+        } else {
+            GGML_LOG_INFO("ggml-hex: detected Hexagon arch v%d (raw v%d)\n", resolved_arch, raw_arch);
+        }
+    }
+
+    // Step 2: Single-point environment parse into immutable-at-init ggml_hexagon_config.
     g_hexagon_config = ggml_hexagon_config_parse(resolved_arch, nullptr, kIsAndroid);
     const ggml_hexagon_config & cfg = g_hexagon_config;
 
