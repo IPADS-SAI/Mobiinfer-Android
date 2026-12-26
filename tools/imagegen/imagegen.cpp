@@ -131,9 +131,12 @@ void imagegen_trace(const char * fmt, ...) {
 bool is_high_signal_htp_failure(const std::string & line) {
     return line.find("fastrpc_mmap") != std::string::npos ||
            line.find("buffer mapping failed") != std::string::npos ||
+           line.find("MMAP-FAILED") != std::string::npos ||
            line.find("graph-compute failed") != std::string::npos ||
            line.find("GGML_STATUS_ALLOC_FAILED") != std::string::npos ||
-           line.find("session tainted") != std::string::npos;
+           line.find("session tainted") != std::string::npos ||
+           line.find("fatal DSP error") != std::string::npos ||
+           line.find("synchronize failed") != std::string::npos;
 }
 
 std::string sanitize_error_snippet(const char * text, size_t max_len) {
@@ -315,12 +318,17 @@ void step_cb(int step, int steps, float /*secs*/, void * /*data*/) {
                 return;
             }
             const bool decoding = sd_progress_get_stage() == SD_PROGRESS_STAGE_DECODING;
+            const bool in_dit   = sd_exec_module_get_current() == SD_EXEC_MODULE_DIT;
             // The decode announces itself here, on its first tile, because the line
             // below the generate_image() call runs only after the whole decode is
             // done - announcing there made the phase look 11 ms long and dumped all of
-            // its real cost into denoising.
+            // its real cost into denoising. Similarly, announce SAMPLING as soon as
+            // DiT execution reports progress rather than waiting for the first preview.
             if (decoding) {
                 announce_stage(IMAGEGEN_STAGE_DECODING);
+            } else if (in_dit && !tls_sampling_seen) {
+                tls_sampling_seen = true;
+                announce_stage(IMAGEGEN_STAGE_SAMPLING);
             }
             // The real weight load happens in imagegen_init() and is forwarded through
             // on_load_step, so it never reaches this point. By the time a draw runs,
@@ -1052,11 +1060,16 @@ IMAGEGEN_API bool imagegen_generate(imagegen_ctx * ctx,
             // an encoding failure would falsely report STAGE_DECODING and suppress
             // te=CPU fallback).
             announce_stage(IMAGEGEN_STAGE_ENCODING);
+            sd_exec_module_reset_failure();
             sd_image_generation_result_t * raw_result = nullptr;
             const bool generated = generate_image(ctx->sd, &gp, &raw_result);
             std::unique_ptr<sd_image_generation_result_t, decltype(&free_sd_image_generation_result)>
                 result_guard(raw_result, &free_sd_image_generation_result);
             const bool has_result = (raw_result != nullptr && raw_result->count > 0);
+            const std::string failing_module =
+                (!generated || !has_result)
+                    ? std::string(sd_exec_module_name(sd_exec_module_get_last_failure()))
+                    : std::string();
             const auto finalized = imagegen_policy::finalize_generation_outcome(
                 generated,
                 has_result,
@@ -1064,7 +1077,8 @@ IMAGEGEN_API bool imagegen_generate(imagegen_ctx * ctx,
                 tls_last_failure,
                 g_step_calls.load(),
                 g_preview_calls.load(),
-                []() { announce_stage(IMAGEGEN_STAGE_DECODING); });
+                []() { announce_stage(IMAGEGEN_STAGE_DECODING); },
+                failing_module);
             if (!finalized.ok) {
                 tls_last_failure = finalized.error;
                 if (err != nullptr) { *err = tls_last_failure.c_str(); }

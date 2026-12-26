@@ -160,12 +160,46 @@ inline std::string derive_default_params_backend(const std::string & backend) {
 struct GenerationFinalizeResult {
     bool        ok = false;
     std::string error;
+    std::string failing_module;
 };
+
+// Extract the explicit module tag ("te", "dit", "vae", "unknown") from a
+// finalize_generation_outcome() error string (e.g. "generate_image failed (module=dit, ...)").
+// Returns empty string if absent or malformed.
+inline std::string extract_failing_module(const std::string & error_msg) {
+    const std::string prefix = "module=";
+    size_t pos = error_msg.find(prefix);
+    while (pos != std::string::npos) {
+        const bool boundary_ok = (pos == 0) ||
+            (!std::isalnum(static_cast<unsigned char>(error_msg[pos - 1])) &&
+             error_msg[pos - 1] != '_');
+        if (boundary_ok) {
+            size_t start = pos + prefix.size();
+            size_t end   = start;
+            while (end < error_msg.size() &&
+                   (std::isalnum(static_cast<unsigned char>(error_msg[end])) ||
+                    error_msg[end] == '_' || error_msg[end] == '-')) {
+                ++end;
+            }
+            if (end > start) {
+                std::string mod = error_msg.substr(start, end - start);
+                for (char & c : mod) {
+                    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                }
+                return mod;
+            }
+        }
+        pos = error_msg.find(prefix, pos + 1);
+    }
+    return {};
+}
 
 // Finalizes a generate_image() call:
 //   - On failure or empty result, NEVER announces STAGE_DECODING (announcing
 //     decoding after an encoding failure falsely marks sampling/decoding as
-//     reached and suppresses te=CPU fallback), and reports "cancelled" or a
+//     reached and suppresses te=CPU fallback), embeds the directly attributed
+//     failing module (`module=te|dit|vae|unknown`) so callers never have to
+//     infer the failing module from previews, and reports "cancelled" or a
 //     structured failure summary.
 //   - On success, invokes announce_decoding() once so non-tiled VAE decodes
 //     still record a decoding phase boundary.
@@ -177,7 +211,8 @@ inline GenerationFinalizeResult finalize_generation_outcome(
         const std::string &  captured_error,
         int                  step_calls,
         int                  preview_calls,
-        AnnounceDecodingFn && announce_decoding) {
+        AnnounceDecodingFn && announce_decoding,
+        const std::string &  failing_module = "unknown") {
     GenerationFinalizeResult out;
     if (!generated || !has_result) {
         out.ok = false;
@@ -185,7 +220,13 @@ inline GenerationFinalizeResult finalize_generation_outcome(
             out.error = "cancelled";
             return out;
         }
-        out.error = "generate_image failed (steps seen=" + std::to_string(step_calls) +
+        std::string norm_mod = failing_module.empty() ? std::string("unknown") : failing_module;
+        for (char & c : norm_mod) {
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        }
+        out.failing_module = norm_mod;
+        out.error = "generate_image failed (module=" + norm_mod +
+                    ", steps seen=" + std::to_string(step_calls) +
                     ", previews=" + std::to_string(preview_calls);
         if (!captured_error.empty()) {
             out.error += ", ";

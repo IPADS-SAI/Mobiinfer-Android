@@ -176,3 +176,17 @@ if(NOT ANDROID AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test_wan_vae_conv2d.cpp" 
         "${SDCPP_SOURCE_DIR}/thirdparty")
     target_link_libraries(test-wan-vae-conv2d PRIVATE stable-diffusion ggml)
 endif()
+
+if(NOT ANDROID AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test_mmap_resilience_propagation.cpp" AND TARGET ggml)
+    add_executable(test-mmap-resilience-propagation EXCLUDE_FROM_ALL test_mmap_resilience_propagation.cpp)
+    target_compile_definitions(test-mmap-resilience-propagation PRIVATE GGML_MAX_NAME=160)
+    target_include_directories(test-mmap-resilience-propagation PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}"
+        "${SDCPP_SOURCE_DIR}/include"
+        "${SDCPP_SOURCE_DIR}/src"
+        "${SDCPP_SOURCE_DIR}/thirdparty"
+        "${SDCPP_SOURCE_DIR}/ggml/include"
+        "${SDCPP_SOURCE_DIR}/ggml/src"
+        "${SDCPP_SOURCE_DIR}/ggml/src/ggml-hexagon")
+    target_link_libraries(test-mmap-resilience-propagation PRIVATE stable-diffusion ggml)
+endif()

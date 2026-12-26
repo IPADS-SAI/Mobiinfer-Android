@@ -24,6 +24,12 @@ class ImageEngineTeFallbackTest {
         backend = ImageEngine.DEFAULT_BACKEND,
     )
 
+    private val hostFastrpcMmapCause =
+        "ggml-hex: HTP0 buffer mapping failed : domain_id 3 size 523550720 fd 142 flags 2 error 0x00000001"
+
+    private val dspSecondMapCause =
+        "ggml-hex: HTP0 dspcall : dsp-rsp MMAP-FAILED (DSP buffer mapping failed after defragmentation)"
+
     @Test
     fun rewriteBackendTeToCpuOnlyRewritesHtpTextEncoder() {
         assertEquals(
@@ -41,14 +47,39 @@ class ImageEngineTeFallbackTest {
     }
 
     @Test
-    fun shouldAttemptTeCpuFallbackMatchesOnlyPreSamplingHtpMappingErrors() {
-        val mmapErr = "generate_image failed (steps seen=0, previews=0, ggml-hex: HTP0 buffer mapping failed : domain_id 3 size 523550720 fd 142 flags 2 error 0x00000001)"
+    fun extractFailingModuleParsesExplicitModuleTagOnly() {
+        assertEquals(
+            "te",
+            ImageEngine.extractFailingModule("generate_image failed (module=te, steps seen=0, previews=0, $hostFastrpcMmapCause)"),
+        )
+        assertEquals(
+            "dit",
+            ImageEngine.extractFailingModule("generate_image failed (module=dit, steps seen=0, previews=0, $dspSecondMapCause)"),
+        )
+        assertEquals(
+            "vae",
+            ImageEngine.extractFailingModule("generate_image failed (module=VAE, steps seen=8, previews=8, $dspSecondMapCause)"),
+        )
+        assertNull(ImageEngine.extractFailingModule("generate_image failed (steps seen=0, previews=0, $hostFastrpcMmapCause)"))
+        assertNull(ImageEngine.extractFailingModule("submodule=te"))
+        assertNull(ImageEngine.extractFailingModule(null))
+    }
+
+    @Test
+    fun shouldAttemptTeCpuFallbackMatchesOnlyExplicitTeMappingErrors() {
+        val teHostErr = "generate_image failed (module=te, steps seen=0, previews=0, $hostFastrpcMmapCause)"
+        val teDspErr = "generate_image failed (module=te, steps seen=0, previews=0, $dspSecondMapCause)"
+        val firstDitErr = "generate_image failed (module=dit, steps seen=0, previews=0, $hostFastrpcMmapCause)"
+        val vaeErr = "generate_image failed (module=vae, steps seen=0, previews=0, $hostFastrpcMmapCause)"
+        val untaggedErr = "generate_image failed (steps seen=0, previews=0, $hostFastrpcMmapCause)"
+
+        // Both host fastrpc_mmap and DSP second-map failures during TE qualify.
         assertTrue(
             ImageEngine.shouldAttemptTeCpuFallback(
                 activeBackend = ImageEngine.DEFAULT_BACKEND,
                 llmPath = mossSession.llmPath,
                 samplingStarted = false,
-                errorMsg = mmapErr,
+                errorMsg = teHostErr,
                 cancelled = false,
                 alreadyTriedFallback = false,
             ),
@@ -58,30 +89,62 @@ class ImageEngineTeFallbackTest {
                 activeBackend = ImageEngine.DEFAULT_BACKEND,
                 llmPath = mossSession.llmPath,
                 samplingStarted = false,
-                errorMsg = "generate_image failed (steps seen=0, previews=0, ggml-hex: HTP0 graph-compute failed: ggml-hex: fastrpc_mmap failed)",
+                errorMsg = teDspErr,
                 cancelled = false,
                 alreadyTriedFallback = false,
             ),
         )
 
-        // Must NOT trigger after sampling started (DiT/VAE failure)
-        assertFalse(
-            ImageEngine.shouldAttemptTeCpuFallback(
-                activeBackend = ImageEngine.DEFAULT_BACKEND,
-                llmPath = mossSession.llmPath,
-                samplingStarted = true,
-                errorMsg = mmapErr,
-                cancelled = false,
-                alreadyTriedFallback = false,
-            ),
-        )
-        // Must NOT trigger on cancellation
+        // Exact same error during first DiT call (steps=0, previews=0, samplingStarted=false) MUST NOT retry!
         assertFalse(
             ImageEngine.shouldAttemptTeCpuFallback(
                 activeBackend = ImageEngine.DEFAULT_BACKEND,
                 llmPath = mossSession.llmPath,
                 samplingStarted = false,
-                errorMsg = mmapErr,
+                errorMsg = firstDitErr,
+                cancelled = false,
+                alreadyTriedFallback = false,
+            ),
+        )
+        // Exact same error during VAE (even at steps=0, previews=0) MUST NOT retry!
+        assertFalse(
+            ImageEngine.shouldAttemptTeCpuFallback(
+                activeBackend = ImageEngine.DEFAULT_BACKEND,
+                llmPath = mossSession.llmPath,
+                samplingStarted = false,
+                errorMsg = vaeErr,
+                cancelled = false,
+                alreadyTriedFallback = false,
+            ),
+        )
+        // Fail-closed on missing/unknown module tag.
+        assertFalse(
+            ImageEngine.shouldAttemptTeCpuFallback(
+                activeBackend = ImageEngine.DEFAULT_BACKEND,
+                llmPath = mossSession.llmPath,
+                samplingStarted = false,
+                errorMsg = untaggedErr,
+                cancelled = false,
+                alreadyTriedFallback = false,
+            ),
+        )
+        // Must NOT trigger after sampling started, on cancel, if already tried, CPU TE, no LLM, or unrelated error.
+        assertFalse(
+            ImageEngine.shouldAttemptTeCpuFallback(
+                activeBackend = ImageEngine.DEFAULT_BACKEND,
+                llmPath = mossSession.llmPath,
+                samplingStarted = true,
+                errorMsg = teHostErr,
+                cancelled = false,
+                alreadyTriedFallback = false,
+            ),
+        )
+        assertFalse(
+            ImageEngine.shouldAttemptTeCpuFallback(
+                activeBackend = ImageEngine.DEFAULT_BACKEND,
+                llmPath = mossSession.llmPath,
+                samplingStarted = false,
+                errorMsg = teHostErr,
                 cancelled = true,
                 alreadyTriedFallback = false,
             ),
@@ -96,13 +159,12 @@ class ImageEngineTeFallbackTest {
                 alreadyTriedFallback = false,
             ),
         )
-        // Must NOT trigger if already tried, already on CPU TE, or no LLM TE
         assertFalse(
             ImageEngine.shouldAttemptTeCpuFallback(
                 activeBackend = ImageEngine.DEFAULT_BACKEND,
                 llmPath = mossSession.llmPath,
                 samplingStarted = false,
-                errorMsg = mmapErr,
+                errorMsg = teHostErr,
                 cancelled = false,
                 alreadyTriedFallback = true,
             ),
@@ -112,7 +174,7 @@ class ImageEngineTeFallbackTest {
                 activeBackend = "diffusion=HTP0,te=CPU,vae=HTP0",
                 llmPath = mossSession.llmPath,
                 samplingStarted = false,
-                errorMsg = mmapErr,
+                errorMsg = teHostErr,
                 cancelled = false,
                 alreadyTriedFallback = false,
             ),
@@ -122,22 +184,134 @@ class ImageEngineTeFallbackTest {
                 activeBackend = ImageEngine.DEFAULT_BACKEND,
                 llmPath = null,
                 samplingStarted = false,
-                errorMsg = mmapErr,
+                errorMsg = teHostErr,
                 cancelled = false,
                 alreadyTriedFallback = false,
             ),
         )
-        // Must NOT trigger on unrelated errors
         assertFalse(
             ImageEngine.shouldAttemptTeCpuFallback(
                 activeBackend = ImageEngine.DEFAULT_BACKEND,
                 llmPath = mossSession.llmPath,
                 samplingStarted = false,
-                errorMsg = "failed to write PNG",
+                errorMsg = "generate_image failed (module=te, steps seen=0, previews=0, failed to write PNG)",
                 cancelled = false,
                 alreadyTriedFallback = false,
             ),
         )
+    }
+
+    // PR #548 Review Item 2: inject the EXACT same error (both host fastrpc_mmap
+    // and DSP second-map HTP_STATUS_MMAP_FAILED) during TE, the very first DiT
+    // call BEFORE any preview (steps=0, previews=0, no STAGE_SAMPLING callback),
+    // and VAE. Verify ONLY TE rebuilds with te=CPU and retries.
+    @Test
+    fun sameErrorInTeFirstDitAndVaeRetriesOnlyForTe() = runBlocking {
+        for (cause in listOf(hostFastrpcMmapCause, dspSecondMapCause)) {
+            // 1. TE failure -> MUST retry once with te=CPU and succeed.
+            run {
+                val events = Collections.synchronizedList(mutableListOf<String>())
+                val genCalls = AtomicInteger(0)
+                var lastErr = ""
+                lateinit var engine: ImageEngine
+                engine = ImageEngine.createForTest(
+                    initiallyLoaded = true,
+                    session = mossSession,
+                    onNativeFree = { events.add("free") },
+                    onNativeInit = { _, backend ->
+                        events.add("init:$backend")
+                        true
+                    },
+                    onNativeGenerate = { _, _, _, _, _, _, _, _ ->
+                        val n = genCalls.incrementAndGet()
+                        events.add("gen:$n")
+                        engine.onNativeStep(ImageEngine.STAGE_ENCODING, 0, 0.0)
+                        if (n == 1) {
+                            lastErr = "generate_image failed (module=te, steps seen=0, previews=0, $cause)"
+                            -1L
+                        } else {
+                            engine.onNativeStep(ImageEngine.STAGE_SAMPLING, 1, 100.0)
+                            engine.onNativeStep(ImageEngine.STAGE_DECODING, 0, 0.0)
+                            77L
+                        }
+                    },
+                    onNativeLastError = { lastErr },
+                    onNativeModelVersion = { "MOSS-Image" },
+                )
+                val seed = engine.generate(prompt = "te fault", outputPath = "/tmp/te.png")
+                assertEquals("TE failure must recover via te=CPU retry ($cause)", 77L, seed)
+                assertTrue(engine.teCpuFallbackActive)
+                assertEquals("diffusion=HTP0,te=CPU,vae=HTP0", engine.activeBackend)
+                assertEquals(listOf("gen:1", "free", "init:diffusion=HTP0,te=CPU,vae=HTP0", "gen:2"), events.toList())
+            }
+
+            // 2. First DiT call failure BEFORE first preview (steps=0, previews=0,
+            //    ONLY STAGE_ENCODING callback ever arrived) -> MUST NOT retry or rebuild!
+            run {
+                val events = Collections.synchronizedList(mutableListOf<String>())
+                lateinit var engine: ImageEngine
+                engine = ImageEngine.createForTest(
+                    initiallyLoaded = true,
+                    session = mossSession,
+                    onNativeFree = { events.add("free") },
+                    onNativeInit = { _, backend ->
+                        events.add("init:$backend")
+                        true
+                    },
+                    onNativeGenerate = { _, _, _, _, _, _, _, _ ->
+                        events.add("gen:1")
+                        // Notice: NO STAGE_SAMPLING and NO preview emitted before first DiT op failed!
+                        engine.onNativeStep(ImageEngine.STAGE_ENCODING, 0, 0.0)
+                        -1L
+                    },
+                    onNativeLastError = {
+                        "generate_image failed (module=dit, steps seen=0, previews=0, $cause)"
+                    },
+                    onNativeModelVersion = { "MOSS-Image" },
+                )
+                val seed = engine.generate(prompt = "first dit fault", outputPath = "/tmp/dit.png")
+                assertNull("First DiT call failure must NOT retry with te=CPU ($cause)", seed)
+                assertTrue(engine.state.value is ImageState.Error)
+                assertFalse("First DiT failure must NOT retain teCpuFallbackActive", engine.teCpuFallbackActive)
+                assertEquals(ImageEngine.DEFAULT_BACKEND, engine.activeBackend)
+                assertEquals(listOf("gen:1"), events.toList())
+            }
+
+            // 3. VAE failure (both post-sampling decode AND pre-sampling img2img encode) -> MUST NOT retry!
+            for (emitSampling in listOf(false, true)) {
+                val events = Collections.synchronizedList(mutableListOf<String>())
+                lateinit var engine: ImageEngine
+                engine = ImageEngine.createForTest(
+                    initiallyLoaded = true,
+                    session = mossSession,
+                    onNativeFree = { events.add("free") },
+                    onNativeInit = { _, backend ->
+                        events.add("init:$backend")
+                        true
+                    },
+                    onNativeGenerate = { _, _, _, _, _, _, _, _ ->
+                        events.add("gen:1")
+                        engine.onNativeStep(ImageEngine.STAGE_ENCODING, 0, 0.0)
+                        if (emitSampling) {
+                            engine.onNativeStep(ImageEngine.STAGE_SAMPLING, 1, 100.0)
+                            engine.onNativeStep(ImageEngine.STAGE_DECODING, 0, 0.0)
+                        }
+                        -1L
+                    },
+                    onNativeLastError = {
+                        val steps = if (emitSampling) 8 else 0
+                        "generate_image failed (module=vae, steps seen=$steps, previews=$steps, $cause)"
+                    },
+                    onNativeModelVersion = { "MOSS-Image" },
+                )
+                val seed = engine.generate(prompt = "vae fault", outputPath = "/tmp/vae.png")
+                assertNull("VAE failure must NOT retry with te=CPU (emitSampling=$emitSampling, $cause)", seed)
+                assertTrue(engine.state.value is ImageState.Error)
+                assertFalse(engine.teCpuFallbackActive)
+                assertEquals(ImageEngine.DEFAULT_BACKEND, engine.activeBackend)
+                assertEquals(listOf("gen:1"), events.toList())
+            }
+        }
     }
 
     @Test
@@ -169,11 +343,9 @@ class ImageEngineTeFallbackTest {
             onNativeGenerate = { _, _, _, _, _, _, _, _ ->
                 val n = genCalls.incrementAndGet()
                 events.add("gen:$n")
-                // Mirror real imagegen.cpp sequence: STAGE_ENCODING announced at draw start.
                 engine.onNativeStep(ImageEngine.STAGE_ENCODING, 0, 0.0)
                 if (n == 1) {
-                    // On failure, imagegen.cpp MUST NOT announce STAGE_DECODING.
-                    lastNativeErr = "generate_image failed (steps seen=0, previews=0, ggml-hex: HTP0 buffer mapping failed : error 0x00000001)"
+                    lastNativeErr = "generate_image failed (module=te, steps seen=0, previews=0, $hostFastrpcMmapCause)"
                     -1L
                 } else {
                     engine.onNativeStep(ImageEngine.STAGE_SAMPLING, 1, 120.0)
@@ -239,7 +411,7 @@ class ImageEngineTeFallbackTest {
                 events.add("gen:$n")
                 engine.onNativeStep(ImageEngine.STAGE_ENCODING, 0, 0.0)
                 if (n == 1) {
-                    lastNativeErr = "generate_image failed (steps seen=0, previews=0, ggml-hex: fastrpc_mmap failed)"
+                    lastNativeErr = "generate_image failed (module=te, steps seen=0, previews=0, ggml-hex: fastrpc_mmap failed)"
                     -1L
                 } else {
                     100L
@@ -252,8 +424,6 @@ class ImageEngineTeFallbackTest {
         val genJob = async(Dispatchers.Default) { engine.generate(prompt = "mountain", outputPath = "/tmp/m.png") }
         try {
             assertTrue(reinitEntered.await(5, TimeUnit.SECONDS))
-            // During fallback re-init, isLoaded is transiently false, but isGenerating is true,
-            // so destroyIfLoaded() MUST wait on imageDispatcher until generate() finishes.
             val destroyJob = async(Dispatchers.Default) { engine.destroyIfLoaded() }
             Thread.sleep(50)
             assertFalse("destroyIfLoaded() must not return early while fallback re-init is active", destroyJob.isCompleted)
@@ -297,7 +467,7 @@ class ImageEngineTeFallbackTest {
                 val n = genCalls.incrementAndGet()
                 events.add("gen:$n")
                 engine.onNativeStep(ImageEngine.STAGE_ENCODING, 0, 0.0)
-                lastNativeErr = "generate_image failed (steps seen=0, previews=0, ggml-hex: fastrpc_mmap failed)"
+                lastNativeErr = "generate_image failed (module=te, steps seen=0, previews=0, ggml-hex: fastrpc_mmap failed)"
                 -1L
             },
             onNativeLastError = { lastNativeErr },
@@ -336,7 +506,10 @@ class ImageEngineTeFallbackTest {
                     engine.onNativeStep(stage, 1, 150.0)
                     -1L
                 },
-                onNativeLastError = { "generate_image failed (steps seen=1, previews=1, ggml-hex: fastrpc_mmap failed)" },
+                onNativeLastError = {
+                    val mod = if (stage == ImageEngine.STAGE_SAMPLING) "dit" else "vae"
+                    "generate_image failed (module=$mod, steps seen=1, previews=1, ggml-hex: fastrpc_mmap failed)"
+                },
             )
 
             val seed = engine.generate(prompt = "sunset", outputPath = "/tmp/out.png")
@@ -365,7 +538,7 @@ class ImageEngineTeFallbackTest {
             onNativeGenerate = { _, _, _, _, _, _, _, _ ->
                 events.add("gen")
                 engine.onNativeStep(ImageEngine.STAGE_ENCODING, 0, 0.0)
-                lastErr = "generate_image failed (steps seen=0, previews=0, ggml-hex: fastrpc_mmap failed)"
+                lastErr = "generate_image failed (module=te, steps seen=0, previews=0, ggml-hex: fastrpc_mmap failed)"
                 -1L
             },
             onNativeLastError = { lastErr },

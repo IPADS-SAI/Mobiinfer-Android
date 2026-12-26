@@ -263,40 +263,107 @@ static void test_derive_default_params_backend() {
 }
 
 static void test_finalize_generation_outcome_stage_contract() {
-    // 1. Encoding failure (fastrpc_mmap): MUST NOT announce STAGE_DECODING.
+    const std::string kHostMapErr = "ggml-hex: HTP0 buffer mapping failed : error 0x00000001";
+    const std::string kDspMapErr  = "ggml-hex: HTP0 dspcall : dsp-rsp MMAP-FAILED (DSP buffer mapping failed after defragmentation)";
+
+    // 1. TE encoding failure: MUST NOT announce STAGE_DECODING, tags module=te.
     {
         int decode_announcements = 0;
         const auto res = finalize_generation_outcome(
             /*generated=*/false,
             /*has_result=*/false,
             /*cancel_requested=*/false,
-            "ggml-hex: HTP0 buffer mapping failed : error 0x00000001",
+            kHostMapErr,
             /*step_calls=*/0,
             /*preview_calls=*/0,
-            [&]() { ++decode_announcements; });
+            [&]() { ++decode_announcements; },
+            /*failing_module=*/"te");
         CHECK(!res.ok);
         CHECK(decode_announcements == 0);
+        CHECK(res.failing_module == "te");
+        CHECK(extract_failing_module(res.error) == "te");
+        CHECK(res.error.find("module=te") != std::string::npos);
         CHECK(res.error.find("buffer mapping failed") != std::string::npos);
         CHECK(res.error.find("steps seen=0, previews=0") != std::string::npos);
     }
 
-    // 2. User cancellation: MUST NOT announce STAGE_DECODING, returns "cancelled".
+    // 2. First DiT compute failure BEFORE first preview (steps=0, previews=0):
+    //    MUST NOT announce STAGE_DECODING, tags module=dit so it is NEVER
+    //    mistaken for a TE failure.
+    {
+        int decode_announcements = 0;
+        const auto res = finalize_generation_outcome(
+            /*generated=*/false,
+            /*has_result=*/false,
+            /*cancel_requested=*/false,
+            kDspMapErr,
+            /*step_calls=*/0,
+            /*preview_calls=*/0,
+            [&]() { ++decode_announcements; },
+            /*failing_module=*/"dit");
+        CHECK(!res.ok);
+        CHECK(decode_announcements == 0);
+        CHECK(res.failing_module == "dit");
+        CHECK(extract_failing_module(res.error) == "dit");
+        CHECK(res.error.find("module=dit") != std::string::npos);
+        CHECK(res.error.find("MMAP-FAILED") != std::string::npos);
+    }
+
+    // 3. VAE failure with the exact same error tags module=vae.
+    {
+        int decode_announcements = 0;
+        const auto res = finalize_generation_outcome(
+            /*generated=*/false,
+            /*has_result=*/false,
+            /*cancel_requested=*/false,
+            kDspMapErr,
+            /*step_calls=*/8,
+            /*preview_calls=*/8,
+            [&]() { ++decode_announcements; },
+            /*failing_module=*/"vae");
+        CHECK(!res.ok);
+        CHECK(decode_announcements == 0);
+        CHECK(res.failing_module == "vae");
+        CHECK(extract_failing_module(res.error) == "vae");
+    }
+
+    // 4. Missing/empty failing_module normalizes to "unknown" (fail-closed).
+    {
+        int decode_announcements = 0;
+        const auto res = finalize_generation_outcome(
+            /*generated=*/false,
+            /*has_result=*/false,
+            /*cancel_requested=*/false,
+            kHostMapErr,
+            /*step_calls=*/0,
+            /*preview_calls=*/0,
+            [&]() { ++decode_announcements; },
+            /*failing_module=*/"");
+        CHECK(!res.ok);
+        CHECK(res.failing_module == "unknown");
+        CHECK(extract_failing_module(res.error) == "unknown");
+        CHECK(extract_failing_module("no module tag here").empty());
+        CHECK(extract_failing_module("submodule=te").empty());
+    }
+
+    // 5. User cancellation: MUST NOT announce STAGE_DECODING, returns "cancelled".
     {
         int decode_announcements = 0;
         const auto res = finalize_generation_outcome(
             /*generated=*/false,
             /*has_result=*/false,
             /*cancel_requested=*/true,
-            "ggml-hex: HTP0 buffer mapping failed",
+            kHostMapErr,
             /*step_calls=*/0,
             /*preview_calls=*/0,
-            [&]() { ++decode_announcements; });
+            [&]() { ++decode_announcements; },
+            /*failing_module=*/"te");
         CHECK(!res.ok);
         CHECK(decode_announcements == 0);
         CHECK(res.error == "cancelled");
     }
 
-    // 3. Success with image result: announces STAGE_DECODING once.
+    // 6. Success with image result: announces STAGE_DECODING once.
     {
         int decode_announcements = 0;
         const auto res = finalize_generation_outcome(

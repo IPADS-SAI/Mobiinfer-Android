@@ -224,18 +224,40 @@ class ImageEngine private constructor(
             return if (changed) parts.joinToString(",") else null
         }
 
-        internal fun isHtpTextEncodeMappingFailure(errorMsg: String?, samplingStarted: Boolean): Boolean {
-            if (samplingStarted || errorMsg.isNullOrBlank()) return false
+        private val FAILING_MODULE_REGEX = Regex("""(?<![A-Za-z0-9_])module=([A-Za-z0-9_-]+)""", RegexOption.IGNORE_CASE)
+
+        internal fun extractFailingModule(errorMsg: String?): String? {
+            if (errorMsg.isNullOrBlank()) return null
+            return FAILING_MODULE_REGEX.find(errorMsg)
+                ?.groupValues
+                ?.getOrNull(1)
+                ?.lowercase(java.util.Locale.ROOT)
+        }
+
+        internal fun isHtpMappingFailure(errorMsg: String?): Boolean {
+            if (errorMsg.isNullOrBlank()) return false
             val lower = errorMsg.lowercase(java.util.Locale.ROOT)
             if (lower.contains("cancelled") || lower.contains("canceled")) return false
             return lower.contains("fastrpc_mmap") ||
                 lower.contains("buffer mapping failed") ||
+                lower.contains("mmap-failed") ||
                 lower.contains("graph-compute failed") ||
                 lower.contains("ggml_status_alloc_failed") ||
                 lower.contains("session tainted") ||
                 lower.contains("mmap failed") ||
+                (lower.contains("synchronize failed") && (lower.contains("map") || lower.contains("tainted"))) ||
                 (lower.contains("failed to allocate") && (lower.contains("htp") || lower.contains("hexagon"))) ||
                 (lower.contains("ggml-hex") && (lower.contains("alloc") || lower.contains("map") || lower.contains("vmem")))
+        }
+
+        internal fun isHtpTextEncodeMappingFailure(errorMsg: String?, samplingStarted: Boolean): Boolean {
+            if (samplingStarted || errorMsg.isNullOrBlank()) return false
+            // Require explicit failing-module attribution from native imagegen
+            // ("module=te") so a first DiT op failure before the first preview
+            // ("module=dit") or a VAE failure ("module=vae") can never be
+            // mistaken for a text-encoder failure.
+            if (extractFailingModule(errorMsg) != "te") return false
+            return isHtpMappingFailure(errorMsg)
         }
 
         internal fun shouldAttemptTeCpuFallback(
