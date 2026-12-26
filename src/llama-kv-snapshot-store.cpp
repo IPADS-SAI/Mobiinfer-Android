@@ -8,13 +8,68 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <system_error>
 
+#if defined(_WIN32)
+#    include <fcntl.h>
+#    include <io.h>
+#else
+#    include <fcntl.h>
+#    include <unistd.h>
+#endif
+
 namespace {
+
+bool sync_file_to_disk(const std::string & path) {
+#if defined(_WIN32)
+    const int fd = ::_open(path.c_str(), _O_RDONLY | _O_BINARY);
+    if (fd < 0) {
+        return false;
+    }
+    const bool ok = ::_commit(fd) == 0;
+    ::_close(fd);
+    return ok;
+#else
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return false;
+    }
+    const bool ok = ::fsync(fd) == 0;
+    const int saved_errno = errno;
+    ::close(fd);
+    errno = saved_errno;
+    return ok;
+#endif
+}
+
+bool sync_directory_to_disk(const std::string & path) {
+#if defined(_WIN32)
+    // Windows does not expose a directory fsync equivalent. _commit() above
+    // covers the temporary file, while rename remains the platform boundary.
+    (void) path;
+    return true;
+#elif defined(__linux__) || defined(__ANDROID__)
+    const int fd = ::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) {
+        return false;
+    }
+    const bool ok = ::fsync(fd) == 0;
+    const int saved_errno = errno;
+    ::close(fd);
+    errno = saved_errno;
+    return ok;
+#else
+    // Some POSIX platforms reject fsync() on directory descriptors. The file
+    // fsync above still provides the supported durability guarantee there.
+    (void) path;
+    return true;
+#endif
+}
 
 // ---------------------------------------------------------------------------
 // Self-contained FIPS 180-4 SHA-256 (zero external dependencies)
@@ -561,7 +616,10 @@ llama_kv_snapshot_store::llama_kv_snapshot_store(const llama_kv_snapshot_store_c
     load_index_locked();
     sweep_orphans_locked();
     evict_to_budget_locked(max_bytes_, max_entries_, "");
-    persist_index_locked();
+    if (!persist_index_locked()) {
+        LLAMA_LOG_ERROR("%s: failed to persist initial snapshot index\n", __func__);
+        open_ = false;
+    }
 }
 
 bool llama_kv_snapshot_store::is_open() const {
@@ -817,9 +875,25 @@ bool llama_kv_snapshot_store::persist_index_locked() const {
         }
     }
 
+    if (!sync_file_to_disk(tmp_path)) {
+        const int saved_errno = errno;
+        LLAMA_LOG_ERROR("%s: failed to fsync temporary index '%s': %s\n",
+                        __func__, tmp_path.c_str(), std::strerror(saved_errno));
+        std::error_code ec;
+        std::filesystem::remove(tmp_path, ec);
+        return false;
+    }
+
     if (std::rename(tmp_path.c_str(), final_path.c_str()) != 0) {
         std::error_code ec;
         std::filesystem::remove(tmp_path, ec);
+        return false;
+    }
+
+    if (!sync_directory_to_disk(canonical_root_)) {
+        const int saved_errno = errno;
+        LLAMA_LOG_ERROR("%s: failed to fsync snapshot directory '%s': %s\n",
+                        __func__, canonical_root_.c_str(), std::strerror(saved_errno));
         return false;
     }
 
@@ -1189,14 +1263,18 @@ bool llama_kv_snapshot_store::save_session_snapshot(
     if (!resolve_safe_child_locked(snapshot_filename_for_key(key), snap_path) ||
         !resolve_safe_child_locked(draft_snapshot_filename_for_key(key), dft_path)) {
         cleanup_stages();
-        persist_index_locked();
+        if (!persist_index_locked()) {
+            open_ = false;
+        }
         return false;
     }
 
     if (std::rename(stage_path.c_str(), snap_path.c_str()) != 0) {
         LLAMA_LOG_ERROR("%s: failed to atomically commit staging snapshot for key %s\n", __func__, key.c_str());
         cleanup_stages();
-        persist_index_locked();
+        if (!persist_index_locked()) {
+            open_ = false;
+        }
         return false;
     }
 
@@ -1205,7 +1283,9 @@ bool llama_kv_snapshot_store::save_session_snapshot(
         LLAMA_LOG_ERROR("%s: post-commit validation failed for key %s\n", __func__, key.c_str());
         cleanup_stages();
         remove_entry_and_file_locked(key, /*count_as_corrupt=*/false);
-        persist_index_locked();
+        if (!persist_index_locked()) {
+            open_ = false;
+        }
         return false;
     }
 
@@ -1217,7 +1297,9 @@ bool llama_kv_snapshot_store::save_session_snapshot(
             LLAMA_LOG_ERROR("%s: failed to atomically commit draft snapshot for key %s\n", __func__, key.c_str());
             cleanup_stages();
             remove_entry_and_file_locked(key, /*count_as_corrupt=*/false);
-            persist_index_locked();
+            if (!persist_index_locked()) {
+                open_ = false;
+            }
             return false;
         }
     } else {
@@ -1268,7 +1350,14 @@ bool llama_kv_snapshot_store::save_session_snapshot(
     }
 
     evict_to_budget_locked(max_bytes_, max_entries_, key);
-    persist_index_locked();
+    if (!persist_index_locked()) {
+        LLAMA_LOG_ERROR("%s: failed to persist snapshot index for key %s, entering fail-closed state\n",
+                        __func__, key.c_str());
+        cleanup_stages();
+        remove_entry_and_file_locked(key, /*count_as_corrupt=*/false);
+        open_ = false;
+        return false;
+    }
     saves_++;
 
     if (out_key != nullptr) {
@@ -1377,7 +1466,9 @@ bool llama_kv_snapshot_store::load_session_snapshot(
         !verify_regular_contained_file_locked(snap_path, &disk_size)) {
         LLAMA_LOG_WARN("%s: snapshot %s failed path/symlink containment check, removing entry\n", __func__, key.c_str());
         remove_entry_and_file_locked(key, /*count_as_corrupt=*/true);
-        persist_index_locked();
+        if (!persist_index_locked()) {
+            open_ = false;
+        }
         misses_++;
         return false;
     }
@@ -1386,7 +1477,9 @@ bool llama_kv_snapshot_store::load_session_snapshot(
         LLAMA_LOG_WARN("%s: snapshot %s truncated/modified on disk (%llu != %llu), removing\n",
                        __func__, key.c_str(), (unsigned long long) disk_size, (unsigned long long) rec.size_bytes);
         remove_entry_and_file_locked(key, /*count_as_corrupt=*/true);
-        persist_index_locked();
+        if (!persist_index_locked()) {
+            open_ = false;
+        }
         misses_++;
         return false;
     }
@@ -1423,7 +1516,9 @@ bool llama_kv_snapshot_store::load_session_snapshot(
     if (!validate_header(snap_path, disk_size, loaded_tokens)) {
         LLAMA_LOG_WARN("%s: snapshot %s failed header integrity check, removing\n", __func__, key.c_str());
         remove_entry_and_file_locked(key, /*count_as_corrupt=*/true);
-        persist_index_locked();
+        if (!persist_index_locked()) {
+            open_ = false;
+        }
         misses_++;
         return false;
     }
@@ -1439,7 +1534,9 @@ bool llama_kv_snapshot_store::load_session_snapshot(
             !validate_header(dft_path, dft_disk_size, dft_loaded_tokens)) {
             LLAMA_LOG_WARN("%s: draft snapshot %s missing/truncated/corrupt, removing entry\n", __func__, key.c_str());
             remove_entry_and_file_locked(key, /*count_as_corrupt=*/true);
-            persist_index_locked();
+            if (!persist_index_locked()) {
+                open_ = false;
+            }
             misses_++;
             return false;
         }
@@ -1465,7 +1562,9 @@ bool llama_kv_snapshot_store::load_session_snapshot(
         LLAMA_LOG_WARN("%s: snapshot %s token payload mismatch after load, removing\n", __func__, key.c_str());
         llama_memory_seq_rm(llama_get_memory(ctx), seq_id, -1, -1);
         remove_entry_and_file_locked(key, /*count_as_corrupt=*/true);
-        persist_index_locked();
+        if (!persist_index_locked()) {
+            open_ = false;
+        }
         misses_++;
         return false;
     }
@@ -1490,7 +1589,9 @@ bool llama_kv_snapshot_store::load_session_snapshot(
                 // state, remove the corrupt entry, and return immediately (never use erased `it`).
                 llama_memory_seq_rm(llama_get_memory(ctx), seq_id, -1, -1);
                 remove_entry_and_file_locked(key, /*count_as_corrupt=*/true);
-                persist_index_locked();
+                if (!persist_index_locked()) {
+                    open_ = false;
+                }
                 misses_++;
                 return false;
             }
@@ -1506,9 +1607,19 @@ bool llama_kv_snapshot_store::load_session_snapshot(
         llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
     }
 
+    const uint64_t previous_last_used = it->second.last_used_epoch_ms;
     it->second.last_used_epoch_ms = next_timestamp_ms_locked();
+    if (!persist_index_locked()) {
+        it->second.last_used_epoch_ms = previous_last_used;
+        llama_memory_seq_rm(llama_get_memory(ctx), seq_id, -1, -1);
+        if (dft_restored && ctx_dft != nullptr) {
+            llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
+        }
+        open_ = false;
+        misses_++;
+        return false;
+    }
     hits_++;
-    persist_index_locked();
 
     if (out_tokens != nullptr) {
         *out_tokens = std::move(loaded_tokens);
@@ -1528,7 +1639,10 @@ bool llama_kv_snapshot_store::remove_snapshot(const std::string & key) {
         return false;
     }
     remove_entry_and_file_locked(key, /*count_as_corrupt=*/false);
-    persist_index_locked();
+    if (!persist_index_locked()) {
+        open_ = false;
+        return false;
+    }
     return true;
 }
 
@@ -1541,7 +1655,10 @@ size_t llama_kv_snapshot_store::evict_to_budget(uint64_t target_max_bytes, size_
     const size_t   eff_entries = (target_max_entries == (std::numeric_limits<size_t>::max)())   ? max_entries_ : target_max_entries;
     const size_t evicted = evict_to_budget_locked(eff_bytes, eff_entries, "");
     if (evicted > 0) {
-        persist_index_locked();
+        if (!persist_index_locked()) {
+            open_ = false;
+            return 0;
+        }
     }
     return evicted;
 }
@@ -1560,7 +1677,9 @@ void llama_kv_snapshot_store::clear_all() {
         remove_entry_and_file_locked(k, /*count_as_corrupt=*/false);
     }
     sweep_orphans_locked();
-    persist_index_locked();
+    if (!persist_index_locked()) {
+        open_ = false;
+    }
 }
 
 llama_kv_snapshot_stats llama_kv_snapshot_store::stats() const {
