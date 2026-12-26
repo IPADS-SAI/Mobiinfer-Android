@@ -881,17 +881,21 @@ int main() {
             slot_action(SERVER_TASK_TYPE_SLOT_SAVE, gen_file, false, doc_prefix.size(), &plain.ctx);
             const auto separate = tmp.path / "separate.bin";
             const auto neighbor = separate.string() + ".dft";
-            slot_action(SERVER_TASK_TYPE_SLOT_SAVE, separate, false, doc_prefix.size(), &plain.ctx);
+            auto adjacent = make_prompt(300, 7);
+            (void) run_completion(plain.ctx, adjacent, 1, /*cache_prompt=*/false);
+            sync_server_idle(plain.ctx);
+            slot_action(SERVER_TASK_TYPE_SLOT_SAVE, separate, false, adjacent.size(), &plain.ctx);
             const auto original = contents(separate);
             std::ofstream(neighbor) << "unrelated";
             slot_action(SERVER_TASK_TYPE_SLOT_SAVE, separate, /*reject=*/true, 0, &plain.ctx);
             CHECK_MSG(contents(neighbor) == "unrelated", "target-only save changed an unrelated file");
             CHECK_MSG(contents(separate) == original, "failed save changed the original target");
 
-            // Both names are legal target filenames, even with matching token counts.
-            (void) run_completion(plain.ctx, doc3_prefix, 1, /*cache_prompt=*/true);
+            // The first 256 tokens match, but token 257 differs in the independent slot.
+            adjacent[256] = adjacent[257];
+            (void) run_completion(plain.ctx, adjacent, 1, /*cache_prompt=*/false);
             sync_server_idle(plain.ctx);
-            slot_action(SERVER_TASK_TYPE_SLOT_SAVE, neighbor, false, doc3_prefix.size(), &plain.ctx);
+            slot_action(SERVER_TASK_TYPE_SLOT_SAVE, neighbor, false, adjacent.size(), &plain.ctx);
             const auto independent = contents(neighbor);
             REQUIRE(!independent.empty() && independent != original, "missing independent target");
             slot_action(SERVER_TASK_TYPE_SLOT_SAVE, separate, /*reject=*/true, 0, &plain.ctx);
