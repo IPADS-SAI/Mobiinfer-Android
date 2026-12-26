@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <dimen name="mobi_touch_target">48dp</dimen>
+    <dimen name="mobi_icon_size_compact">20dp</dimen>
+    <dimen name="settings_horizontal_padding">16dp</dimen>
+    <dimen name="settings_card_corner_radius">16dp</dimen>
+    <dimen name="settings_control_corner_radius">12dp</dimen>
+    <dimen name="settings_button_horizontal_padding">12dp</dimen>
+    <dimen name="settings_control_gap">8dp</dimen>
+    <dimen name="settings_state_slot_height">24dp</dimen>
+    <dimen name="monitor_endpoint_max_width">128dp</dimen>
+    <dimen name="monitor_metric_corner_radius">12dp</dimen>
+</resources>

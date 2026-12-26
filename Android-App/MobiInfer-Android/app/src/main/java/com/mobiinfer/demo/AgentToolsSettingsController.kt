@@ -291,6 +291,7 @@ internal class AgentToolsSettingsController(
         }
 
         val enabledSwitch = row.findViewById<MaterialSwitch>(R.id.switch_mcp_server_enabled)
+        enabledSwitch.contentDescription = server.name
         enabledSwitch.isChecked = server.enabled
         enabledSwitch.setOnCheckedChangeListener { _, checked ->
             val updated = currentConfig.mcpServers.map {
