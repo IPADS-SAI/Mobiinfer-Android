@@ -73,13 +73,24 @@ internal class InlineDownloadCoordinator(
         isDownloading = false
     }
 
-    fun pauseIfActive() {
+    fun onAction(prompt: ChatMessage.ModelDownloadPrompt, action: ChatAdapter.DownloadAction) {
+        // A previous holder can still dispatch clicks while the next list is diffing.
+        // Message IDs and even the selected model can match across conversations.
+        if (inlineDownload?.id != prompt.id || messages.none { it === prompt }) return
+        when (action) {
+            ChatAdapter.DownloadAction.START -> startInlineDownload()
+            ChatAdapter.DownloadAction.CANCEL -> cancelDownloadPrompt()
+            ChatAdapter.DownloadAction.PAUSE -> pauseIfActive()
+        }
+    }
+
+    private fun pauseIfActive() {
         if (isDownloading && inlineDownload?.modelId == ModelDownloadController.runningModelId()) {
             ModelDownloadService.pause(activity)
         }
     }
 
-    fun cancelDownloadPrompt() {
+    private fun cancelDownloadPrompt() {
         if (inlineDownload == null || isDownloading) return
         removeDownloadPrompt()
         onRestorePendingDraft(true)
@@ -87,7 +98,7 @@ internal class InlineDownloadCoordinator(
         onFocusInput()
     }
 
-    fun startInlineDownload() {
+    private fun startInlineDownload() {
         val card = inlineDownload ?: return
         val modelId = card.modelId
         if (ModelDownloadController.isRunning && ModelDownloadController.runningModelId() != modelId) {

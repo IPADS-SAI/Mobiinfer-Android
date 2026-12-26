@@ -3,6 +3,8 @@ package com.mobiinfer.demo
 import android.os.SystemClock
 import android.view.inspector.WindowInspector
 import android.widget.Button
+import android.widget.EditText
+import androidx.recyclerview.widget.RecyclerView
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.filters.SdkSuppress
@@ -64,10 +66,11 @@ class ConversationInlineSendTest {
 
     @Test
     fun switchingChatsDetachesTheDownloadCardAndItsPendingSend() = withChats { scenario ->
+        lateinit var cancel: Button
         scenario.onActivity {
             field("pendingPrompt").set(it, "Pending download in A")
-            it.call("showDownloadPrompt", LlamaEngine.getSelectedModel(app))
-            assertTrue(it.messages().any { m -> m is ChatMessage.ModelDownloadPrompt && m.id == 2L })
+            it.inlineDownloadCoordinator.showDownloadPrompt(LlamaEngine.getSelectedModel(app))
+            cancel = it.bindCancelButton(expectedId = 2L)
             it.call("openConversation", b, false, false)
         }
         scenario.awaitChat(b)
@@ -76,13 +79,48 @@ class ConversationInlineSendTest {
             // A stale cancel action must never use card 2 to remove B's message 2
             // or disturb a subsequent send in B.
             field("pendingPrompt").set(it, "Pending send from B")
-            it.call("cancelDownloadPrompt")
+            assertTrue(cancel.performClick())
             assertEquals("Pending send from B", field("pendingPrompt").get(it))
             field("pendingPrompt").set(it, null)
         }
     }
 
-    private fun withChats(exercise: (ActivityScenario<MainActivity>) -> Unit) {
+    @Test
+    fun staleCancelCannotDismissAnotherChatsIdenticalDownloadCard() = withChats(aSize = kept.size) { scenario ->
+        val model = LlamaEngine.getSelectedModel(app)
+        lateinit var cancelA: Button
+        scenario.onActivity {
+            field("pendingPrompt").set(it, "Pending download in A")
+            it.inlineDownloadCoordinator.showDownloadPrompt(model)
+            cancelA = it.bindCancelButton(expectedId = 5L)
+            it.call("openConversation", b, false, false)
+        }
+        scenario.awaitChat(b)
+        scenario.onActivity {
+            field("pendingPrompt").set(it, "Draft in B")
+            it.inlineDownloadCoordinator.showDownloadPrompt(model)
+            val cancelB = it.bindCancelButton(expectedId = 5L)
+            assertTrue(cancelA.performClick())
+            assertTrue("B's card was removed by A", it.inlineDownloadCoordinator.hasActiveCard)
+            assertEquals("Draft in B", field("pendingPrompt").get(it))
+            assertTrue(cancelB.performClick())
+            assertFalse(it.inlineDownloadCoordinator.hasActiveCard)
+            assertEquals("Draft in B", it.findViewById<EditText>(R.id.et_input).text.toString())
+        }
+    }
+
+    // Keep the actual bound callback alive across list updates, independent of holder recycling.
+    private fun MainActivity.bindCancelButton(expectedId: Long): Button {
+        val card = messages().filterIsInstance<ChatMessage.ModelDownloadPrompt>().single()
+        assertEquals(expectedId, card.id)
+        val list = findViewById<RecyclerView>(R.id.recycler_chat)
+        val adapter = list.adapter as ChatAdapter
+        val row = layoutInflater.inflate(R.layout.item_download_prompt, list, false)
+        adapter.DownloadPromptViewHolder(row).bind(card)
+        return row.findViewById(R.id.btn_download_cancel)
+    }
+
+    private fun withChats(aSize: Int = 1, exercise: (ActivityScenario<MainActivity>) -> Unit) {
         assumeTrue(InstrumentationRegistry.getArguments().getString("isolatedChatTest") == "true")
         assumeTrue(ConversationStore.list(app).isEmpty())
         LlamaEngine.getInstance(app)
@@ -91,7 +129,7 @@ class ConversationInlineSendTest {
         assumeTrue(!model.isImage && !model.isTts)
         try {
             ConversationStore.save(app, b, kept)
-            ConversationStore.save(app, a, listOf(ChatMessage.UserMessage(1L, "A")))
+            ConversationStore.save(app, a, (1..aSize).map { ChatMessage.UserMessage(it.toLong(), "A $it") })
             ActivityScenario.launch(MainActivity::class.java).use { scenario ->
                 scenario.onActivity { it.call("openConversation", a, false, false) }
                 scenario.awaitChat(a)
