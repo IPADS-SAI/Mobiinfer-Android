@@ -1,6 +1,7 @@
 #pragma once
 
 #include "android_env_guard.h"
+#include "android_prop_registry.h"
 #include "llama.h"
 #include "moe_runtime.h"
 
@@ -115,8 +116,9 @@ inline int32_t resolve_pressure_watermarks(
         // with `grow_thresh_mb` unless debug.mobiinfer.pressure_need_mb overrides it.
         need = 0;
     }
-    low  = android_prop_get_int("debug.mobiinfer.pressure_low_mb",  low);
-    high = android_prop_get_int("debug.mobiinfer.pressure_high_mb", high);
+    const auto prop_wm = read_android_pressure_props(low, high, need, cooldown);
+    low  = prop_wm.low_mb;
+    high = prop_wm.high_mb;
     if (high <= low) {
         if (env_shrink_low > 0 && env_grow_high <= 0) {
             high = low + 256;
@@ -127,8 +129,8 @@ inline int32_t resolve_pressure_watermarks(
     if (high <= low) {
         high = low + 256;
     }
-    need     = android_prop_get_int("debug.mobiinfer.pressure_need_mb",     need, /*allow_zero=*/true);
-    cooldown = android_prop_get_int("debug.mobiinfer.pressure_cooldown_ms", cooldown);
+    need     = prop_wm.need_mb;
+    cooldown = prop_wm.cooldown_ms;
     return high + std::max<int32_t>(0, need);
 }
 

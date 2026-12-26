@@ -1,29 +1,26 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
-#include <cstdio>
-#include <filesystem>
-#include <fstream>
-#include <functional>
-#include <mutex>
-#include <android/log.h>
-#include <jni.h>
-#include <dlfcn.h>
-#include <iomanip>
 #include <cmath>
-#include <cctype>
-#include <optional>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dlfcn.h>
+#include <filesystem>
+#include <functional>
+#include <jni.h>
+#include <mutex>
+#include <sstream>
 #include <string>
-#include <unistd.h>
 #include <vector>
+#include <android/log.h>
 
 #include "android_env_guard.h"
 #include "android_openmp.h"
 #include "android_prop_bridge.h"
 #include "hexagon_arch.h"
+#include "jni_dense_helpers.h"
+#include "jni_device_probe.h"
 #include "logging.h"
 #include "chat.h"
 #include "nlohmann/json.hpp"
@@ -33,8 +30,6 @@
 #include "sampling.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
-#include "q4-trace.h"
-#include "q4-diag.h"
 #include "moe_config.h"
 #include "moe_runtime.h"
 #include "local_api_telemetry.h"
@@ -51,18 +46,10 @@ using jni_guard::ScopedJniByteArrayElements;
 using jni_guard::ScopedJniIntArrayElements;
 using jni_guard::ScopedJniLocalRef;
 using jni_guard::ScopedJniUtfChars;
+using mobiinfer::RuntimeBackend;
+using mobiinfer::runtime_backend_code;
 
 } // namespace
-
-template<class T>
-static std::string join(const std::vector<T> &values, const std::string &delim) {
-    std::ostringstream str;
-    for (size_t i = 0; i < values.size(); i++) {
-        str << values[i];
-        if (i < values.size() - 1) { str << delim; }
-    }
-    return str.str();
-}
 
 // Number of Hexagon (HTP) sessions to open, decided once at init(). Two
 // sessions (layers split across HTP0 + HTP1) is the dual-NSP layout the 4.7
@@ -73,81 +60,6 @@ static std::string join(const std::vector<T> &values, const std::string &delim) 
 static int g_htp_sessions = 2;
 static std::atomic<int> g_probed_fastrpc_arch{0};
 
-// Minimal copies of the Hexagon SDK fastrpc structs (remote.h) needed to issue
-// FASTRPC_GET_DOMAINS and DSPRPC_GET_DSP_INFO(ARCH_VER). Kept local so this
-// file needs no SDK include path.
-namespace htp_probe {
-    constexpr int      MAX_DOMAIN_NAMELEN  = 30;
-    constexpr int      FASTRPC_GET_DOMAINS = 0;   // system_req_id
-    constexpr int      FASTRPC_NSP         = 1;   // fastrpc_domain_type
-    constexpr int      TYPE_POS            = 5;
-    constexpr uint32_t CDSP_DOMAIN_ID      = 3;   // remote.h CDSP_DOMAIN_ID
-    constexpr uint32_t ARCH_VER            = 6;   // remote_dsp_attributes::ARCH_VER
-    constexpr uint32_t DSPRPC_GET_DSP_INFO = 2;   // handle_control_req_id::DSPRPC_GET_DSP_INFO
-
-    struct dsp_capability {
-        uint32_t domain;
-        uint32_t attribute_ID;
-        uint32_t capability;
-    };
-
-    struct domain {
-        int          id;
-        int          instance_id;
-        char         name[MAX_DOMAIN_NAMELEN];
-        int          type;       // fastrpc_domain_type
-        int          status;     // 0 = down, non-zero = up
-        unsigned int card;
-        unsigned int soc_id;
-        unsigned int reserved[10];
-    };
-
-    struct domains_info {
-        domain *           domains;
-        int                max_domains;
-        int                num_domains;
-        unsigned long long flags;
-    };
-
-    struct system_req_payload {
-        int          id;
-        domains_info sys;
-    };
-
-    inline unsigned long long nsp_flag() {
-        return (unsigned long long) (FASTRPC_NSP & ((1 << TYPE_POS) - 1));
-    }
-} // namespace htp_probe
-
-// Guard the local copies against accidental divergence from the SDK ABI
-// (verified against remote.h: 12 / 96 / 24 / 32 bytes, sys at offset 8).
-static_assert(sizeof(htp_probe::dsp_capability)     == 12, "remote_dsp_capability ABI");
-static_assert(sizeof(htp_probe::domain)             == 96, "fastrpc_domain ABI");
-static_assert(sizeof(htp_probe::domains_info)       == 24, "fastrpc_domains_info ABI");
-static_assert(sizeof(htp_probe::system_req_payload) == 32, "system_req_payload ABI");
-
-// Safely query the hardware Hexagon HTP architecture via FastRPC
-// remote_handle_control(DSPRPC_GET_DSP_INFO, ARCH_VER) before ggml-hexagon
-// loads. Returns 0 when unavailable (non-Qualcomm or unsupported FastRPC).
-static int probe_fastrpc_hexagon_arch(void * lib) {
-    if (!lib) {
-        return 0;
-    }
-    using rhc_t = int (*)(uint32_t, void *, uint32_t);
-    rhc_t rhc = reinterpret_cast<rhc_t>(dlsym(lib, "remote_handle_control"));
-    if (!rhc) {
-        return 0;
-    }
-    htp_probe::dsp_capability cap = {};
-    cap.domain       = htp_probe::CDSP_DOMAIN_ID;
-    cap.attribute_ID = htp_probe::ARCH_VER;
-    cap.capability   = 0;
-    if (rhc(htp_probe::DSPRPC_GET_DSP_INFO, &cap, sizeof(cap)) != 0) {
-        return 0;
-    }
-    return mobiinfer::decode_fastrpc_arch_ver(cap.capability);
-}
-
 static int detect_htp_sessions(std::string & soc_out) {
     soc_out = mobiinfer::android_prop_get("ro.soc.model");
 
@@ -157,64 +69,19 @@ static int detect_htp_sessions(std::string & soc_out) {
     }
 
     int probed_arch = 0;
+    const int fastrpc_sessions = mobiinfer::probe_fastrpc_nsp_domains(probed_arch);
+    if (probed_arch > 0) {
+        g_probed_fastrpc_arch.store(probed_arch, std::memory_order_release);
+    }
+    if (fastrpc_sessions > 0) {
+        return fastrpc_sessions;
+    }
 
     // Conservative default when FastRPC domain enumeration is unavailable:
     // resolve HTP architecture (probed DSP arch first, SoC token fallback) and
     // enable two sessions only on dual-CDSP v79; >= v81 and legacy/unknown stay at one.
-    auto fallback = [&]() -> int {
-        const int arch = mobiinfer::detect_hexagon_htp_arch_version(probed_arch, soc_out);
-        return mobiinfer::default_htp_sessions_for_arch(arch);
-    };
-
-    // Measured path: ask the FastRPC driver how many NSP (CDSP / HTP) domains
-    // are up, and record the hardware DSP architecture via DSPRPC_GET_DSP_INFO.
-    void * lib = dlopen("libcdsprpc.so", RTLD_NOW);
-    if (!lib) {
-        LOGi("libcdsprpc.so not loadable - using fallback HTP sessions");
-        return fallback();
-    }
-
-    probed_arch = probe_fastrpc_hexagon_arch(lib);
-    if (probed_arch > 0) {
-        g_probed_fastrpc_arch.store(probed_arch, std::memory_order_release);
-    }
-
-    using rsr_t = int (*)(htp_probe::system_req_payload *);
-    rsr_t rsr = (rsr_t) dlsym(lib, "remote_system_request");
-    if (!rsr) {
-        LOGi("remote_system_request symbol absent - using fallback HTP sessions");
-        return fallback();
-    }
-
-    htp_probe::system_req_payload req = {};
-    req.id              = htp_probe::FASTRPC_GET_DOMAINS;
-    req.sys.domains     = nullptr;
-    req.sys.max_domains = 0;
-    req.sys.flags       = htp_probe::nsp_flag();
-
-    if (rsr(&req) != 0 || req.sys.num_domains <= 0) {
-        LOGw("FastRPC FASTRPC_GET_DOMAINS query failed - using fallback HTP sessions");
-        return fallback();
-    }
-
-    int active_nsp = 0;
-    std::vector<htp_probe::domain> domains((size_t) req.sys.num_domains);
-    req.sys.domains     = domains.data();
-    req.sys.max_domains = (int) domains.size();
-    if (rsr(&req) == 0) {
-        const int count = std::min(req.sys.num_domains, (int) domains.size());
-        for (int i = 0; i < count; ++i) {
-            if (domains[i].type == htp_probe::FASTRPC_NSP && domains[i].status != 0) {
-                ++active_nsp;
-            }
-        }
-        LOGi("FastRPC reports %d active NSP domain(s) (total=%d)", active_nsp, count);
-        return active_nsp >= 2 ? 2 : 1;
-    }
-
-    const int n = req.sys.num_domains;
-    LOGi("FastRPC reports %d NSP domain(s) (status detail unavailable)", n);
-    return n >= 2 ? 2 : 1;
+    const int arch = mobiinfer::detect_hexagon_htp_arch_version(probed_arch, soc_out);
+    return mobiinfer::default_htp_sessions_for_arch(arch);
 }
 
 static std::mutex  g_last_error_mutex;
@@ -222,8 +89,6 @@ static std::string g_last_error;
 static std::string g_last_log_error;
 static std::string g_last_backend_log_error;
 static std::string g_soc_model;
-
-static int query_hexagon_arch();
 
 static void clear_last_error() {
     std::lock_guard<std::mutex> lock(g_last_error_mutex);
@@ -249,23 +114,8 @@ static std::string format_last_error() {
         log_err     = g_last_log_error;
         soc         = g_soc_model;
     }
-    const std::string & effective_log = !backend_err.empty() ? backend_err : log_err;
-    const int arch = query_hexagon_arch();
-    std::ostringstream oss;
-    oss << "[soc=" << (soc.empty() ? "unknown" : soc)
-        << ", arch=" << (arch > 0 ? ("v" + std::to_string(arch)) : "unavailable")
-        << ", htp=" << g_htp_sessions << "] ";
-    if (!primary.empty()) {
-        oss << primary;
-        if (!effective_log.empty() && primary.find(effective_log) == std::string::npos) {
-            oss << " | " << effective_log;
-        }
-    } else if (!effective_log.empty()) {
-        oss << effective_log;
-    } else {
-        return {};
-    }
-    return oss.str();
+    return mobiinfer::format_jni_last_error(
+        primary, backend_err, log_err, soc, mobiinfer::query_hexagon_arch(), g_htp_sessions);
 }
 
 static void unload_native_state();
@@ -294,76 +144,7 @@ int hexagon_htp_arch() {
 }
 } // namespace mobiinfer
 
-// Ask the Hexagon backend which GDN select value its one-time init cached.
-// Returns -1 when the backend is missing, -2 when the proc is missing.
-static int query_hexagon_gdn_select() {
-    using get_gdn_fn = int (*)(ggml_backend_reg_t);
-    const auto reg = ggml_backend_reg_by_name("HTP");
-    if (!reg) {
-        return -1;
-    }
-    auto get_gdn = reinterpret_cast<get_gdn_fn>(
-            ggml_backend_reg_get_proc_address(reg, "ggml_backend_hexagon_gdn_select"));
-    if (!get_gdn) {
-        return -2;
-    }
-    return get_gdn(reg);
-}
-
-// Default-off speculative-decoder property bridge.  The property is read once
-// in JNI init and the parse/apply decision is shared with the host unit test
-// (common/q4-diag.h).  Only "1" enables; unset/empty/"0"/invalid -> unsetenv,
-// so an unset property is byte-for-byte the pre-bridge path.
-static bool apply_q4_debug_property(const char * property, const char * name,
-                                    const char * label) {
-    const std::string value = mobiinfer::android_prop_get(property);
-    const bool on = q4diag::apply_debug_flag(value.c_str(), name);
-    LOGi("%s: %s=%s -> %s=%s", label, property,
-         !value.empty() ? value.c_str() : "(unset)", name, on ? "1" : "(unset)");
-    return on;
-}
-
 static std::atomic<bool> g_dma_pace_prop_override{false};
-
-static void set_hexagon_dma_pace_mode(int mode) {
-    using set_mode_fn = void (*)(int);
-    const auto reg = ggml_backend_reg_by_name("HTP");
-    if (!reg) {
-        return;
-    }
-    auto fn = reinterpret_cast<set_mode_fn>(
-            ggml_backend_reg_get_proc_address(reg, "ggml_hexagon_set_dma_pace_mode"));
-    if (fn) {
-        fn(mode);
-    }
-}
-
-static int get_hexagon_dma_pace_mode() {
-    using get_mode_fn = int (*)(void);
-    const auto reg = ggml_backend_reg_by_name("HTP");
-    if (!reg) {
-        return 0;
-    }
-    auto fn = reinterpret_cast<get_mode_fn>(
-            ggml_backend_reg_get_proc_address(reg, "ggml_hexagon_get_dma_pace_mode"));
-    return fn ? fn() : 0;
-}
-
-// Ask the Hexagon backend for the DSP architecture. Returns <= 0 when the
-// backend (or the arch query proc) is not available yet.
-static int query_hexagon_arch() {
-    using get_arch_fn = int (*)(ggml_backend_reg_t);
-    const auto reg = ggml_backend_reg_by_name("HTP");
-    if (!reg) {
-        return -1;
-    }
-    auto get_arch = reinterpret_cast<get_arch_fn>(
-            ggml_backend_reg_get_proc_address(reg, "ggml_backend_hexagon_get_arch"));
-    if (!get_arch) {
-        return -1;
-    }
-    return get_arch(reg);
-}
 
 // Hexagon v73/v75 expose only ~3.34 GB of virtual address space per HTP
 // session, while v79+ has a larger window. The default layout reserves
@@ -384,7 +165,7 @@ static bool tight_htp_vmem() {
     if (const int override_v = mobiinfer::android_env_leading_nonzero("MOBIINFER_TIGHT_VMEM"); override_v >= 0) {
         return override_v != 0;
     }
-    const int arch = query_hexagon_arch();
+    const int arch = mobiinfer::query_hexagon_arch();
     if (arch <= 0) {
         LOGw("Hexagon arch unavailable; assuming a tight HTP mapping window");
         return true;
@@ -484,13 +265,6 @@ static mtmd_context                     * g_ctx_vision;
 // 46/460/461 = V-4.6 (instruct/thinking)
 static int                                g_minicpmv_version = 0;
 
-// Runtime accelerator selection: Qualcomm Hexagon NPU -> Mobile Vulkan GPU -> CPU.
-enum class RuntimeBackend {
-    NPU_HEXAGON,
-    GPU_VULKAN,
-    CPU,
-};
-
 static std::mutex       g_backend_mu;
 static bool             g_allow_htp = true;
 static RuntimeBackend   g_active_backend = RuntimeBackend::CPU;
@@ -513,15 +287,6 @@ static mobiinfer::ScopedOpenmpBlocktime make_cpu_openmp_blocktime_guard() {
         g_kmp_blocktime_default_ms,
         g_kmp_set_blocktime,
         g_kmp_get_blocktime);
-}
-
-static const char * runtime_backend_code(RuntimeBackend b) {
-    switch (b) {
-        case RuntimeBackend::NPU_HEXAGON: return "NPU_HEXAGON";
-        case RuntimeBackend::GPU_VULKAN:  return "GPU_VULKAN";
-        case RuntimeBackend::CPU:         return "CPU";
-    }
-    return "CPU";
 }
 
 static void reset_dense_diagnostics();
@@ -603,26 +368,10 @@ static std::shared_ptr<std::atomic<bool>>       g_session_kv_snap_enabled     = 
 static std::shared_ptr<llama_kv_snapshot_store> g_session_kv_snap_store;
 
 // Per-turn diagnostic state for Direct-JNI dense path (non-MoeRuntime).
-static int32_t g_dense_diag_prompt_tokens   = 0;
-static int32_t g_dense_diag_cached_tokens   = 0;
-static int32_t g_dense_diag_eval_tokens     = 0;
-static double  g_dense_diag_prefill_ms      = 0.0;
-static double  g_dense_diag_ttft_ms         = 0.0;
-static int64_t g_dense_diag_request_start_us = 0;
-static bool    g_dense_diag_first_tok_seen  = false;
-static bool    g_dense_diag_ctx_shifted     = false;
-static bool    g_dense_diag_has_turn        = false;
+static mobiinfer::DenseTurnDiagnostics g_dense_diag{};
 
 static void reset_dense_diagnostics() {
-    g_dense_diag_has_turn         = false;
-    g_dense_diag_ctx_shifted      = false;
-    g_dense_diag_first_tok_seen   = false;
-    g_dense_diag_cached_tokens    = 0;
-    g_dense_diag_eval_tokens      = 0;
-    g_dense_diag_prompt_tokens    = 0;
-    g_dense_diag_prefill_ms       = 0.0;
-    g_dense_diag_ttft_ms          = 0.0;
-    g_dense_diag_request_start_us = 0;
+    g_dense_diag.reset();
 }
 
 // Effective n_ctx used to create g_context.  Set by prepare(); reads by
@@ -632,176 +381,14 @@ static void reset_dense_diagnostics() {
 static int                                g_n_ctx = DEFAULT_CONTEXT_SIZE;
 static int                                g_requested_context_size = DEFAULT_CONTEXT_SIZE;
 
-static ggml_backend_dev_t find_vulkan_gpu_device() {
-    ggml_backend_dev_t vk0 = ggml_backend_dev_by_name("Vulkan0");
-    if (vk0) return vk0;
-    const size_t n = ggml_backend_dev_count();
-    for (size_t i = 0; i < n; ++i) {
-        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
-        if (!dev) continue;
-        const char * name = ggml_backend_dev_name(dev);
-        const auto type = ggml_backend_dev_type(dev);
-        if (name && strncmp(name, "Vulkan", 6) == 0 &&
-            (type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU)) {
-            return dev;
-        }
-    }
-    return nullptr;
-}
-
 static ggml_backend_dev_t g_cpu_only_devices[1] = { nullptr };
 static std::string g_loaded_model_path;
 static std::string g_loaded_mmproj_path;
 
-// Only the thread running the synchronous HTP init/probe records these fixed-format events.
-static thread_local FILE * htp_probe_file = nullptr;
-
-class ScopedHtpProbeFile {
-public:
-    explicit ScopedHtpProbeFile(const char * probe_path) {
-        if (!probe_path || !*probe_path) {
-            return;
-        }
-        path_ = probe_path;
-        done_path_ = path_ + ".done";
-        FILE * f = std::fopen(path_.c_str(), "w");
-        if (!f) {
-            path_.clear();
-            done_path_.clear();
-            return;
-        }
-        std::setvbuf(f, nullptr, _IONBF, 0);
-        std::fputs("HTP0 probe begin\n", f);
-        htp_probe_file = f;
-    }
-
-    ~ScopedHtpProbeFile() {
-        finalize("exception");
-    }
-
-    ScopedHtpProbeFile(const ScopedHtpProbeFile &) = delete;
-    ScopedHtpProbeFile & operator=(const ScopedHtpProbeFile &) = delete;
-
-    void finish(const char * backend_code) noexcept {
-        finalize(backend_code ? backend_code : "unknown");
-    }
-
-private:
-    void finalize(const char * outcome) noexcept {
-        if (!htp_probe_file) {
-            return;
-        }
-        std::fprintf(htp_probe_file, "HTP0 probe finish backend=%s\n", outcome);
-        std::fclose(htp_probe_file);
-        htp_probe_file = nullptr;
-        if (!path_.empty()) {
-            if (std::rename(path_.c_str(), done_path_.c_str()) != 0) {
-                LOGw("Failed to finalize HTP probe log");
-                std::remove(path_.c_str());
-            }
-            path_.clear();
-            done_path_.clear();
-        }
-    }
-
-    std::string path_;
-    std::string done_path_;
-};
-
-static bool probe_hexagon_session_usable(ggml_backend_dev_t htp0) {
-    if (!htp0) return false;
-    static std::mutex probe_mu;
-    static std::optional<bool> cached;
-    std::lock_guard<std::mutex> lk(probe_mu);
-    if (cached.has_value()) {
-        if (htp_probe_file) {
-            std::fprintf(htp_probe_file, "HTP0 usable=%d (cached)\n", *cached ? 1 : 0);
-        }
-        return *cached;
-    }
-    bool usable = false;
-    try {
-        ggml_backend_t b = ggml_backend_dev_init(htp0, nullptr);
-        if (b != nullptr) {
-            usable = true;
-            ggml_backend_free(b);
-        }
-    } catch (const std::exception & e) {
-        LOGw("Hexagon HTP0 session probe failed (%s); falling back to GPU/CPU", e.what());
-        usable = false;
-    } catch (...) {
-        LOGw("Hexagon HTP0 session probe failed (unknown exception); falling back to GPU/CPU");
-        usable = false;
-    }
-    if (htp_probe_file) {
-        std::fprintf(htp_probe_file, "HTP0 usable=%d\n", usable ? 1 : 0);
-    }
-    cached = usable;
-    return usable;
-}
-
-static RuntimeBackend resolve_runtime_backend_locked(std::string & desc_out) {
-    std::string force = mobiinfer::android_prop_get("debug.mobiinfer.force_backend");
-    std::transform(force.begin(), force.end(), force.begin(), [](unsigned char c) {
-        return (char) std::tolower(c);
-    });
-
-    ggml_backend_dev_t htp0 = g_allow_htp ? ggml_backend_dev_by_name("HTP0") : nullptr;
-    ggml_backend_dev_t vk0  = find_vulkan_gpu_device();
-
-    auto make_htp_desc = [&]() -> std::string {
-        const int arch = query_hexagon_arch();
-        const char * dev_desc = htp0 ? ggml_backend_dev_description(htp0) : nullptr;
-        if (arch > 0) {
-            return std::string("Hexagon NPU (v") + std::to_string(arch) + ")";
-        }
-        return (dev_desc && *dev_desc) ? std::string("Hexagon NPU (") + dev_desc + ")" : "Hexagon NPU";
-    };
-    auto make_vk_desc = [&]() -> std::string {
-        const char * dev_desc = vk0 ? ggml_backend_dev_description(vk0) : nullptr;
-        return (dev_desc && *dev_desc) ? std::string("Vulkan GPU (") + dev_desc + ")" : "Vulkan GPU";
-    };
-    auto make_cpu_desc = [&]() -> std::string {
-        return "CPU (ARM KleidiAI)";
-    };
-
-    if (force == "cpu") {
-        desc_out = make_cpu_desc();
-        return RuntimeBackend::CPU;
-    }
-    if (force == "vulkan" || force == "gpu") {
-        if (vk0) {
-            desc_out = make_vk_desc();
-            return RuntimeBackend::GPU_VULKAN;
-        }
-        LOGw("force_backend=%s requested, but no Vulkan GPU device is available; falling back to CPU", force.c_str());
-        desc_out = make_cpu_desc();
-        return RuntimeBackend::CPU;
-    }
-    if (force == "htp" || force == "npu") {
-        if (probe_hexagon_session_usable(htp0)) {
-            desc_out = make_htp_desc();
-            return RuntimeBackend::NPU_HEXAGON;
-        }
-        LOGw("force_backend=%s requested, but HTP0 session is unavailable; probing GPU/CPU", force.c_str());
-    }
-
-    if (probe_hexagon_session_usable(htp0)) {
-        desc_out = make_htp_desc();
-        return RuntimeBackend::NPU_HEXAGON;
-    }
-    if (vk0) {
-        desc_out = make_vk_desc();
-        return RuntimeBackend::GPU_VULKAN;
-    }
-    desc_out = make_cpu_desc();
-    return RuntimeBackend::CPU;
-}
-
 static RuntimeBackend refresh_runtime_backend() {
     std::lock_guard<std::mutex> lk(g_backend_mu);
     std::string desc;
-    g_active_backend = resolve_runtime_backend_locked(desc);
+    g_active_backend = mobiinfer::resolve_runtime_backend(g_allow_htp, desc);
     g_backend_description = desc;
     return g_active_backend;
 }
@@ -810,28 +397,14 @@ static RuntimeBackend refresh_runtime_backend() {
 // not a long <think> dump.
 static bool                               g_enable_thinking = false;
 
-static void apply_minicpm5_thinking_suffix(std::string &prompt) {
-    static const char kAss[] = "<|im_start|>assistant\n";
-    static const char kOpen[] = "<think>\n";
-    static const char kClosed[] = "<think>\n\n</think>\n\n";
-    const size_t assLen = sizeof(kAss) - 1;
-    const auto pos = prompt.rfind(kAss);
-    if (pos != std::string::npos) {
-        const std::string rest = prompt.substr(pos + assLen);
-        if (rest.empty() || rest == kOpen || rest == kClosed) {
-            prompt.resize(pos);
-        }
-    }
-    prompt += kAss;
-    prompt += g_enable_thinking ? kOpen : kClosed;
+static void apply_minicpm5_thinking_suffix(std::string & prompt) {
+    mobiinfer::apply_minicpm5_thinking_suffix(prompt, g_enable_thinking);
 }
 
 static std::atomic<bool> g_htp_load_rejected{false};
 
 static void llama_jni_log_callback(enum ggml_log_level level, const char * text, void * user) {
-    if (htp_probe_file && text && std::strncmp(text, "htp-probe ", 10) == 0) {
-        std::fputs(text, htp_probe_file);
-    }
+    mobiinfer::htp_probe_log_raw_if_prefixed(text);
     if (level == GGML_LOG_LEVEL_ERROR && text && *text) {
         if (std::strstr(text, "ggml-hex:") && std::strstr(text, "failed to open session") &&
             std::strstr(text, "0x80000406")) {
@@ -905,20 +478,16 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
         // Create the unbuffered probe marker before any call that can load or
         // invoke libcdsprpc.so (detect_htp_sessions, backend registration, and
         // HTP0 session probing).
-        ScopedHtpProbeFile htp_probe_guard(g_allow_htp ? probe_path : nullptr);
+        mobiinfer::ScopedHtpProbeFile htp_probe_guard(g_allow_htp ? probe_path : nullptr);
         // Register the HTP sessions before the backend's one-time registry
         // initialization. Two sessions on dual-CDSP v79; one on single-CDSP
         // >= v81 and legacy/unknown architectures. Dense models still
         // explicitly select only HTP0.
         std::string soc_model;
         if (g_allow_htp) {
-            if (htp_probe_file) {
-                std::fputs("htp-probe detect-sessions begin\n", htp_probe_file);
-            }
+            mobiinfer::htp_probe_log_detect_sessions_begin();
             g_htp_sessions = detect_htp_sessions(soc_model);
-            if (htp_probe_file) {
-                std::fprintf(htp_probe_file, "htp-probe detect-sessions done sessions=%d\n", g_htp_sessions);
-            }
+            mobiinfer::htp_probe_log_detect_sessions_done(g_htp_sessions);
         } else {
             soc_model = mobiinfer::android_prop_get("ro.soc.model");
             g_probed_fastrpc_arch.store(0, std::memory_order_release);
@@ -929,7 +498,7 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
             std::lock_guard<std::mutex> lock(g_last_error_mutex);
             g_soc_model = soc_model;
         }
-        setenv("GGML_HEXAGON_DEVICES", g_htp_sessions > 1 ? "2" : "1", 1);
+        mobiinfer::android_set_or_unset_env("GGML_HEXAGON_DEVICES", true, g_htp_sessions > 1 ? "2" : "1");
         const int detected_arch = mobiinfer::detect_hexagon_htp_arch_version(
                 g_probed_fastrpc_arch.load(std::memory_order_acquire), soc_model);
         LOGi("HTP sessions: %d (arch=v%d, ro.soc.model=%s)", g_htp_sessions, detected_arch, soc_model.c_str());
@@ -937,15 +506,15 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
         // libomp can abort in __kmp_aux_affinity_initialize on the first CPU graph
         // even during Hexagon inference. Disable topology discovery by default on
         // all Android devices before the first kmp call, unless explicitly
-        // overridden via debug.mobiinfer.kmp_affinity or a pre-existing env value.
+        // overridden via kmp_affinity property or a pre-existing env value.
         const std::string kmp_affinity = mobiinfer::android_apply_kmp_affinity_init_value(
-                mobiinfer::android_prop_get("debug.mobiinfer.kmp_affinity"));
+                mobiinfer::read_android_kmp_affinity_prop());
         LOGi("OpenMP affinity: KMP_AFFINITY=%s", kmp_affinity.c_str());
         // Default to sleeping workers for co-resident backends. Dense CPU
         // inference opts into a short spin inside its compute scope. Keep
         // explicit wait policies intact, including a requested zero.
         const auto kmp_pol = mobiinfer::android_apply_kmp_blocktime_init_value(
-                mobiinfer::android_prop_get("debug.mobiinfer.kmp_blocktime"));
+                mobiinfer::read_android_kmp_blocktime_prop());
         g_kmp_blocktime_default_ms = kmp_pol.blocktime_ms;
         g_kmp_blocktime_explicit_override = kmp_pol.explicit_override;
         g_kmp_set_blocktime = reinterpret_cast<kmp_set_blocktime_fn>(
@@ -959,170 +528,19 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
              kmp_pol.blocktime_env.c_str(),
              kmp_pol.set_passive_wait_policy ? 1 : 0,
              kmp_pol.explicit_override ? 1 : 0);
-        // Default to polling via the dedicated nonblocking DSP queue API.
-        // Read before backend registration, which caches this setting once.
-        // adb shell setprop debug.mobiinfer.htp_poll 0 disables polling; restart the App.
-        const bool poll = mobiinfer::android_prop_get("debug.mobiinfer.htp_poll") != "0";
-        setenv("GGML_HEXAGON_OPPOLL", poll ? "1" : "0", 1);
-        LOGi("HTP response wait: %s", poll ? "poll" : "blocking");
-        const bool profile = mobiinfer::android_prop_get("debug.mobiinfer.htp_profile") == "1";
-        setenv("GGML_HEXAGON_PROFILE", profile ? "1" : "0", 1);
-        setenv("LLAMA_PROFILE_TARGET", profile ? "1" : "0", 1);
-        // Qwen4 rollback experiment toggles.  Default: no property -> native
-        // llama_context forces n_rs_seq=0 (FULL-checkpoint path).  Set
-        //   adb shell setprop debug.mobiinfer.qwen4_rs 3
-        // and restart the App to select the bounded RS ring; 0 keeps the
-        // checkpoint path.  The native code also treats unset as 0.
-        const std::string q4_rs_property = mobiinfer::android_bridge_prop_to_env(
-                "debug.mobiinfer.qwen4_rs", "LLAMA_QWEN4_RS");
-        LOGi("Qwen4 RS switch: LLAMA_QWEN4_RS=%s", !q4_rs_property.empty() ? q4_rs_property.c_str() : "(unset)");
-        const std::string q4_ckpt_property = mobiinfer::android_bridge_prop_to_env(
-                "debug.mobiinfer.q4_ckpt_trace", "LLAMA_Q4_CKPT_TRACE");
-        LOGi("Qwen4 ckpt trace: LLAMA_Q4_CKPT_TRACE=%s", !q4_ckpt_property.empty() ? q4_ckpt_property.c_str() : "(unset)");
-        // Device-reachable graph/recompute/checkpoint accounting.  Off by
-        // default; the trace lines go to logcat with tag "Qwen4Trace".
-        const std::string q4_trace_property = mobiinfer::android_bridge_prop_to_env(
-                "debug.mobiinfer.q4_trace", "LLAMA_Q4_TRACE");
-        LOGi("Qwen4 trace: LLAMA_Q4_TRACE=%s", !q4_trace_property.empty() ? q4_trace_property.c_str() : "(unset)");
-        q4trace::init_from_env();
-        // Logits rollback probe & one-time process-init debug property bridges.
-        // Direct (prop -> env) bridges are declared centrally in kJniInitDirectPropBridges.
-        using mobiinfer::android_bridge_prop_to_env;
-        using mobiinfer::android_set_or_unset_env;
-        const std::string app_files_dir = mobiinfer::pressure_controller().get_files_dir();
-        const char * kAppFilesDir = app_files_dir.empty() ? nullptr : app_files_dir.c_str();
-        mobiinfer::android_bridge_props_to_env(mobiinfer::kJniInitDirectPropBridges);
-        const auto q4_target_sync = android_bridge_prop_to_env("debug.mobiinfer.q4_target_sync_scope", "LLAMA_Q4_TARGET_SYNC_SCOPE");
-        const bool q4_target_sync_on =
-            (q4_target_sync == "0" || q4_target_sync == "1" || q4_target_sync == "2" || q4_target_sync == "3") &&
-            !q4_trace_property.empty() && q4_trace_property[0] == '1';
-        android_set_or_unset_env("LLAMA_Q4_TARGET_SYNC_DIR", q4_target_sync_on, kAppFilesDir);
-        const auto q4_fa_num = android_bridge_prop_to_env("debug.mobiinfer.q4_fa_numerics", "LLAMA_Q4_FA_NUMERICS");
-        android_set_or_unset_env("LLAMA_Q4_FA_NUMERICS_DIR", q4_fa_num == "1" || q4_fa_num == "2", kAppFilesDir);
-        const auto q4_hc_dump = android_bridge_prop_to_env("debug.mobiinfer.q4_hc_norm_dump", "LLAMA_Q4_HC_NORM_DUMP");
-        android_set_or_unset_env("LLAMA_Q4_HC_NORM_DIR", q4_hc_dump == "1", kAppFilesDir);
-        const auto q4_indexer_num = android_bridge_prop_to_env("debug.mobiinfer.q4_indexer_numerics", "LLAMA_Q4_INDEXER_NUMERICS");
-        android_set_or_unset_env("LLAMA_Q4_INDEXER_NUMERICS_DIR", q4_indexer_num == "1" || q4_indexer_num == "2", kAppFilesDir);
-        const auto q4_state_dump = android_bridge_prop_to_env("debug.mobiinfer.q4_gdn_state_dump", "LLAMA_Q4_GDN_STATE_DUMP");
-        android_set_or_unset_env("LLAMA_Q4_GDN_STATE_DIR", q4_state_dump == "1", kAppFilesDir);
-        const std::string q4_dsp_profile_prop = mobiinfer::android_prop_get("debug.mobiinfer.q4_dsp_profile");
-        if (!q4_dsp_profile_prop.empty()) {
-            android_set_or_unset_env("GGML_HEXAGON_PROFILE", true, q4_dsp_profile_prop.c_str());
-        }
-        const std::string q4_ops_path = app_files_dir.empty()
-            ? std::string()
-            : app_files_dir + "/q4-ops.tsv";
-        android_set_or_unset_env("LLAMA_Q4_DSP_PROFILE_PATH", q4_dsp_profile_prop == "1",
-                                 q4_ops_path.c_str());
-        const std::string q4_probe       = android_bridge_prop_to_env("debug.mobiinfer.q4_probe",       "LLAMA_Q4_PROBE");
-        const std::string q4_probe_cases = android_bridge_prop_to_env("debug.mobiinfer.q4_probe_cases", "LLAMA_Q4_PROBE_CASES");
-        const std::string q4_probe_refs  = android_bridge_prop_to_env("debug.mobiinfer.q4_probe_refs",  "LLAMA_Q4_PROBE_REFS");
-        const std::string q4_probe_rep   = android_bridge_prop_to_env("debug.mobiinfer.q4_probe_repeat","LLAMA_Q4_PROBE_REPEAT");
-        const std::string q4_apk_sha     = android_bridge_prop_to_env("debug.mobiinfer.q4_apk_sha",     "LLAMA_Q4_APK_SHA256");
-        const std::string q4_model_sha   = android_bridge_prop_to_env("debug.mobiinfer.q4_model_sha",   "LLAMA_Q4_MODEL_SHA256");
-        LOGi("Qwen4 probe: LLAMA_Q4_PROBE=%s cases=%s refs=%s repeat=%s",
-             q4_probe.empty() ? "(unset)" : q4_probe.c_str(),
-             q4_probe_cases.empty() ? "(unset)" : q4_probe_cases.c_str(),
-             q4_probe_refs.empty() ? "(unset)" : q4_probe_refs.c_str(),
-             q4_probe_rep.empty() ? "(unset)" : q4_probe_rep.c_str());
-        if (!q4_apk_sha.empty()) {
-            LOGi("Qwen4 probe APK SHA-256: %s", q4_apk_sha.c_str());
-        }
-        if (!q4_model_sha.empty()) {
-            LOGi("Qwen4 probe model SHA-256: %s", q4_model_sha.c_str());
-        }
-        // Qwen4 rollback diagnostics.  All three switches are off by default.
-        // GDN select MUST be written to the environment before
-        // ggml_backend_load_all_from_path() below: ggml_hexagon_init() caches
-        // it once when the HTP backend registers.  Unset/invalid leaves the
-        // library default (2 = HMX -> HVX) in place.
-        const std::string q4_gdn_select_property = mobiinfer::android_prop_get("debug.mobiinfer.q4_gdn_select");
-        const q4diag::gdn_select_decision q4_gdn = q4diag::resolve_gdn_select(q4_gdn_select_property.c_str());
-        std::string q4_gdn_env = "(unset, library default 2)";
-        if (q4_gdn.set_env) {
-            q4_gdn_env = std::to_string(q4_gdn.effective);
-        }
-        android_set_or_unset_env("GGML_HEXAGON_GDN_SELECT", q4_gdn.set_env, q4_gdn_env.c_str());
-        LOGi("Qwen4 GDN select: debug.mobiinfer.q4_gdn_select=%s -> GGML_HEXAGON_GDN_SELECT=%s effective=%d (%s)%s",
-             !q4_gdn_select_property.empty() ? q4_gdn_select_property.c_str() : "(unset)",
-             q4_gdn_env.c_str(), q4_gdn.effective, q4diag::gdn_select_mode(q4_gdn.effective),
-             (!q4_gdn_select_property.empty() && !q4_gdn.valid) ? " [invalid value, using library default]" : "");
-        // HMX availability needs a live HTP session; ggml-hex logs it right
-        // after htp_iface_hwinfo() at session open (search "Q4 GDN select").
-        const std::string q4_force_ckpt_property = mobiinfer::android_prop_get("debug.mobiinfer.q4_force_ckpt");
-        const bool q4_force_ckpt = q4diag::parse_force_ckpt(q4_force_ckpt_property.c_str());
-        android_set_or_unset_env("LLAMA_Q4_FORCE_CKPT", q4_force_ckpt, "1");
-        LOGi("Qwen4 force checkpoint: debug.mobiinfer.q4_force_ckpt=%s -> LLAMA_Q4_FORCE_CKPT=%s",
-             !q4_force_ckpt_property.empty() ? q4_force_ckpt_property.c_str() : "(unset)",
-             q4_force_ckpt ? "1" : "(unset)");
-        // Default-off rollback-plane readback.  Native code reads the env once
-        // (src/q4-rs-dump.h); unset/0 leaves every dump path compiled but idle.
-        const std::string q4_rs_dump_property = mobiinfer::android_prop_get("debug.mobiinfer.q4_rs_dump");
-        const bool q4_rs_dump = !q4_rs_dump_property.empty() && q4_rs_dump_property != "0";
-        android_set_or_unset_env("LLAMA_Q4_RS_DUMP", q4_rs_dump, "1");
-        LOGi("Qwen4 RS dump: debug.mobiinfer.q4_rs_dump=%s -> LLAMA_Q4_RS_DUMP=%s",
-             !q4_rs_dump_property.empty() ? q4_rs_dump_property.c_str() : "(unset)",
-             q4_rs_dump ? "1" : "(unset)");
-        // Default-off speculative-decoder diagnostics.  The env vars are read
-        // lazily by common/speculative.cpp (function-local static), so they
-        // must be exported here, before the first draft()/accept().  The
-        // combined line mirrors the "Q4TRACE init ..." format so one logcat
-        // grep shows every decode-side switch in effect.
-        const bool q4_spec_margin = apply_q4_debug_property(
-                "debug.mobiinfer.q4_spec_margin", "LLAMA_SPEC_MARGIN_DBG", "Qwen4 spec margin");
-        const bool q4_a4_hash = apply_q4_debug_property(
-                "debug.mobiinfer.q4_a4_hash", "LLAMA_A4_STATE_HASH", "Qwen4 A4 state hash");
-        // RS-ring-only synchronization.  Unset/0/invalid unsets the env var, so
-        // the server keeps exactly the parent APK decode path.
-        apply_q4_debug_property("debug.mobiinfer.q4_pin_kv_width", "LLAMA_Q4_PIN_KV_WIDTH", "Qwen4 KV width");
-        apply_q4_debug_property("debug.mobiinfer.q4_rs_rows", "LLAMA_Q4_RS_ROWS", "Qwen4 RS input rows");
-        const bool q4_rs_sync = apply_q4_debug_property(
-                "debug.mobiinfer.q4_rs_sync", "LLAMA_Q4_RS_SYNC", "Qwen4 RS sync");
-        // A4 arm diagnostic request.  The App only logs whether it can arm;
-        // it never changes block_rows/pool_size or the selected speculator.
-        const bool q4_a4_force = apply_q4_debug_property(
-                "debug.mobiinfer.q4_a4_force", "LLAMA_Q4_A4_FORCE", "Qwen4 A4 force");
-        LOGi("Q4TRACE init trace=%d ckpt_trace=%d spec_margin=%d a4_hash=%d rs_sync=%d a4_force=%d",
-             q4trace::enabled() ? 1 : 0, q4trace::ckpt_enabled() ? 1 : 0,
-             q4_spec_margin ? 1 : 0, q4_a4_hash ? 1 : 0,
-             q4_rs_sync ? 1 : 0, q4_a4_force ? 1 : 0);
-        // Adaptive DMA transfer pacing (P1-I.1): foreground chat defaults to
-        // mode 0 (off, 0% speed regression); background / multi-window switches
-        // to mode 3 (hybrid). Setting debug.mobiinfer.dma_pace_mode pins the
-        // mode for benchmarking so Activity lifecycle callbacks do not override it.
-        const std::string dma_pace_prop = android_bridge_prop_to_env(
-                "debug.mobiinfer.dma_pace_mode", "GGML_HEXAGON_DMA_PACE_MODE");
-        g_dma_pace_prop_override.store(!dma_pace_prop.empty(), std::memory_order_release);
-        mobiinfer::android_bridge_props_to_env(mobiinfer::kJniInitDmaPacePropBridges);
-        LOGi("HTP adaptive DMA pacing: debug.mobiinfer.dma_pace_mode=%s (pinned=%d)",
-             !dma_pace_prop.empty() ? dma_pace_prop.c_str() : "(unset, lifecycle-managed)",
-             g_dma_pace_prop_override.load(std::memory_order_acquire) ? 1 : 0);
-        if (profile) {
+
+        const auto init_bridge = mobiinfer::apply_jni_init_env_and_props(
+                mobiinfer::pressure_controller().get_files_dir(),
+                mobiinfer::read_total_physical_ram_bytes(),
+                kRamTier12GbBytes);
+        g_dma_pace_prop_override.store(init_bridge.dma_pace_pinned, std::memory_order_release);
+        if (init_bridge.htp_profile) {
             // Keep detailed DSP records in common_log's runtime.log instead of
             // flooding logcat. Profiling runs are separate from speed runs.
             common_log_set_verbosity_thold(LOG_LEVEL_DEBUG);
             static int profiling_log;
             llama_log_set(llama_jni_log_callback, &profiling_log);
             LOGi("HTP profiling enabled; detailed records use runtime.log");
-        }
-        if (!mobiinfer::android_env_is_set("GGML_HEXAGON_MBUF")) {
-            const std::string mbuf_prop = mobiinfer::android_prop_get("debug.mobiinfer.hexagon_mbuf");
-            if (!mbuf_prop.empty()) {
-                setenv("GGML_HEXAGON_MBUF", mbuf_prop.c_str(), 1);
-            } else {
-                const long pages = sysconf(_SC_PHYS_PAGES);
-                const long page_size = sysconf(_SC_PAGESIZE);
-                const int64_t phys_bytes = (pages > 0 && page_size > 0)
-                    ? (int64_t) pages * (int64_t) page_size
-                    : 0;
-                // On 12 GB+ devices, raise opt_mbuf_static to 1536M so a 1M Q8_0 streaming KV
-                // staging layer (~1,088 MiB) fits in a single Hexagon static buffer plan, and
-                // opt_mbuf_dyn=512M matches ggml-hexagon's native default for long-context compute.
-                const char * default_mbuf = (phys_bytes >= kRamTier12GbBytes)
-                    ? "512M,1536M,4G"
-                    : "256M,512M,4G";
-                setenv("GGML_HEXAGON_MBUF", default_mbuf, 1);
-            }
         }
         const char * adsp_lib_path = mobiinfer::android_env_get("ADSP_LIBRARY_PATH");
         LOGi("ADSP_LIBRARY_PATH=%s", adsp_lib_path ? adsp_lib_path : "(null)");
@@ -1137,11 +555,11 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
 
         // Prove the property was written before backend registration: read the
         // value ggml_hexagon_init() cached.  A mismatch is diagnostic only.
-        const int q4_backend_gdn = query_hexagon_gdn_select();
+        const int q4_backend_gdn = mobiinfer::query_hexagon_gdn_select();
         if (q4_backend_gdn >= 0) {
             LOGi("Qwen4 GDN select: backend parsed=%d expected=%d%s",
-                 q4_backend_gdn, q4_gdn.effective,
-                 q4_backend_gdn == q4_gdn.effective ? " (match)" : " (MISMATCH)");
+                 q4_backend_gdn, init_bridge.q4_gdn_effective,
+                 q4_backend_gdn == init_bridge.q4_gdn_effective ? " (match)" : " (MISMATCH)");
         } else {
             LOGw("Qwen4 GDN select: backend query unavailable (%d)", q4_backend_gdn);
         }
@@ -1431,7 +849,7 @@ try {
     g_moe = !g_experts_path.empty();
     const bool dense_server_first = !g_moe && mobiinfer::resolve_dense_server_first_enabled(
         kotlin_dense_sf_opt_in,
-        mobiinfer::android_prop_get("debug.mobiinfer.dense_server_first"));
+        mobiinfer::read_android_dense_server_first_prop());
     g_requested_context_size = context_size > 0
         ? context_size
         : (g_moe ? kDefaultContextSize : DEFAULT_CONTEXT_SIZE);
@@ -1447,7 +865,7 @@ try {
     g_batch_size = g_moe ? 8 : (tight_vmem ? TIGHT_VMEM_BATCH_SIZE : BATCH_SIZE);
     LOGi("Runtime backend=%s (%s) tight_vmem=%d arch=v%d n_batch=%d n_ctx=%d moe_bundle=%d dense_sf=%d",
          runtime_backend_code(active_backend), g_backend_description.c_str(),
-         tight_vmem ? 1 : 0, query_hexagon_arch(), g_batch_size,
+         tight_vmem ? 1 : 0, mobiinfer::query_hexagon_arch(), g_batch_size,
          g_requested_context_size, g_moe ? 1 : 0, dense_server_first ? 1 : 0);
     g_minicpmv_version = 0;
 
@@ -1465,7 +883,7 @@ try {
         // switch leaves zero sticky MoE state in the process environment.
         LOGi("MoE expert bundle: %s; using MoE runtime", g_experts_path.c_str());
     } else {
-        unsetenv("LLAMA_MOE_HTP_PACKED_DIR");
+        mobiinfer::android_set_or_unset_env("LLAMA_MOE_HTP_PACKED_DIR", false, nullptr);
     }
 
     ScopedJniUtfChars model_path_utf(env, jmodel_path);
@@ -1490,12 +908,7 @@ try {
 
     ggml_backend_dev_t devices[3] = { nullptr, nullptr, nullptr };
     const float tensor_split[] = {1.0f, 1.0f};
-    uint64_t phys_ram = 0;
-    const long phys_pages = sysconf(_SC_PHYS_PAGES);
-    const long page_sz    = sysconf(_SC_PAGE_SIZE);
-    if (phys_pages > 0 && page_sz > 0) {
-        phys_ram = (uint64_t) phys_pages * (uint64_t) page_sz;
-    }
+    const uint64_t phys_ram = static_cast<uint64_t>(std::max<int64_t>(0, mobiinfer::read_total_physical_ram_bytes()));
     const bool large_file_mmap = phys_ram > 0 && file_size > 0 &&
         (uint64_t) file_size >= (phys_ram * 50ULL) / 100ULL;
 
@@ -1515,7 +928,7 @@ try {
 
     if (active_backend == RuntimeBackend::NPU_HEXAGON) {
         // v73 shares a narrow IOVA window between weights, KV and scratch.
-        const int arch = query_hexagon_arch();
+        const int arch = mobiinfer::query_hexagon_arch();
         const bool limit_dense_offload = !g_moe && arch > 0 && arch <= 73;
         model_params.n_gpu_layers = limit_dense_offload ? 16 : 99;
         if (limit_dense_offload) {
@@ -1540,7 +953,7 @@ try {
             model_params.tensor_split = tensor_split;
         }
     } else if (active_backend == RuntimeBackend::GPU_VULKAN) {
-        ggml_backend_dev_t vk0 = find_vulkan_gpu_device();
+        ggml_backend_dev_t vk0 = mobiinfer::find_vulkan_gpu_device();
         size_t free_mem = 0, total_mem = 0;
         if (vk0) {
             ggml_backend_dev_memory(vk0, &free_mem, &total_mem);
@@ -1692,17 +1105,6 @@ try {
 }
 }
 
-static bool is_htp_dense_vlm_arch(const char * architecture) {
-    if (!architecture || architecture[0] == '\0') {
-        return false;
-    }
-    return std::strcmp(architecture, "qwen3vl")  == 0 ||
-           std::strcmp(architecture, "qwen35")   == 0 ||
-           std::strcmp(architecture, "qwen2vl")  == 0 ||
-           std::strcmp(architecture, "minicpmv") == 0 ||
-           std::strcmp(architecture, "internvl") == 0;
-}
-
 extern "C"
 JNIEXPORT jint JNICALL
 Java_com_mobiinfer_demo_LlamaEngine_loadMmproj(JNIEnv *env, jobject,
@@ -1751,10 +1153,10 @@ try {
     mobiinfer::ScopedEnvGuard mtmd_env_guard;
     if (active_backend == RuntimeBackend::NPU_HEXAGON) {
         const bool htp0_available = (ggml_backend_dev_by_name("HTP0") != nullptr);
-        mparams.use_gpu = is_htp_dense_vlm_arch(architecture) && !tight_vmem && htp0_available;
+        mparams.use_gpu = mobiinfer::is_htp_dense_vlm_arch(architecture) && !tight_vmem && htp0_available;
         mtmd_env_guard.set_or_unset("MTMD_BACKEND_DEVICE", mparams.use_gpu, "HTP0");
     } else if (active_backend == RuntimeBackend::GPU_VULKAN) {
-        ggml_backend_dev_t vk0 = find_vulkan_gpu_device();
+        ggml_backend_dev_t vk0 = mobiinfer::find_vulkan_gpu_device();
         mparams.use_gpu = (vk0 != nullptr);
         mtmd_env_guard.set_or_unset("MTMD_BACKEND_DEVICE", vk0 != nullptr,
                                     vk0 ? ggml_backend_dev_name(vk0) : nullptr);
@@ -2057,7 +1459,7 @@ static llama_context *init_context(llama_model *model, const int n_ctx = DEFAULT
         ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
     }
     bool use_q8_kv = [&]() {
-        const std::string kv_prop = mobiinfer::android_prop_get("debug.mobiinfer.kv_type");
+        const std::string kv_prop = mobiinfer::read_android_kv_type_prop();
         if (!kv_prop.empty()) {
             return kv_prop == "q8_0" || kv_prop == "Q8_0" || kv_prop == "q8";
         }
@@ -2309,21 +1711,8 @@ static void reset_long_term_states(const bool clear_kv_cache = true) {
         llama_memory_clear(llama_get_memory(g_context), false);
 }
 
-// Mirror of iOS MBMtmd.mm prefill_text role="user":
-// MiniCPM-V-4.6 (46/460/461) follows g_enable_thinking, same as MiniCPM5.
-// v4.0 / v2.x use plain ChatML and have no thinking toggle.
 static const char * assistant_turn_prefix() {
-    switch (g_minicpmv_version) {
-        case 46:
-        case 460:
-        case 461:
-        case 47:
-            return g_enable_thinking
-                ? "<|im_start|>assistant\n<think>\n"
-                : "<|im_start|>assistant\n<think>\n\n</think>\n\n";
-        default:
-            return "<|im_start|>assistant\n";
-    }
+    return mobiinfer::assistant_turn_prefix(g_minicpmv_version, g_enable_thinking);
 }
 
 static bool shift_context(int required) {
@@ -2346,39 +1735,8 @@ static bool shift_context(int required) {
     return true;
 }
 
-static common_chat_params safe_chat_templates_apply(
-        const struct common_chat_templates * tmpls,
-        common_chat_templates_inputs inputs) {
-    try {
-        return common_chat_templates_apply(tmpls, inputs);
-    } catch (const std::exception & e) {
-        if (inputs.use_jinja) {
-            LOGw("common_chat_templates_apply(jinja) failed (%s); falling back to legacy template", e.what());
-            inputs.use_jinja = false;
-            inputs.tools.clear();
-            inputs.reasoning_format = COMMON_REASONING_FORMAT_NONE;
-            return common_chat_templates_apply(tmpls, inputs);
-        }
-        throw;
-    }
-}
-
-static std::string safe_chat_format_single(
-        const struct common_chat_templates * tmpls,
-        const std::vector<common_chat_msg> & past_msg,
-        const common_chat_msg & new_msg,
-        bool add_ass,
-        bool use_jinja) {
-    try {
-        return common_chat_format_single(tmpls, past_msg, new_msg, add_ass, use_jinja);
-    } catch (const std::exception & e) {
-        if (use_jinja) {
-            LOGw("common_chat_format_single(jinja) failed (%s); falling back to legacy template", e.what());
-            return common_chat_format_single(tmpls, past_msg, new_msg, add_ass, false);
-        }
-        throw;
-    }
-}
+using mobiinfer::safe_chat_format_single;
+using mobiinfer::safe_chat_templates_apply;
 
 static std::string chat_add_and_format(const std::string &role, const std::string &content,
                                        bool exclude_from_template = false) {
@@ -3229,10 +2587,10 @@ try {
 
     const int64_t dense_req_start_us = ggml_time_us();
     const int32_t dense_pos_before   = std::max<int32_t>(0, (int32_t) current_position);
-    g_dense_diag_request_start_us    = dense_req_start_us;
-    g_dense_diag_first_tok_seen      = false;
-    g_dense_diag_ctx_shifted         = false;
-    g_dense_diag_ttft_ms             = 0.0;
+    g_dense_diag.request_start_us    = dense_req_start_us;
+    g_dense_diag.first_tok_seen      = false;
+    g_dense_diag.ctx_shifted         = false;
+    g_dense_diag.ttft_ms             = 0.0;
 
     if (g_ctx_vision) {
         mtmd_input_text text;
@@ -3288,11 +2646,11 @@ try {
         generation_start_position = current_position;
     }
 
-    g_dense_diag_cached_tokens = dense_pos_before;
-    g_dense_diag_eval_tokens   = std::max<int32_t>(0, (int32_t) current_position - dense_pos_before);
-    g_dense_diag_prompt_tokens = std::max<int32_t>(0, (int32_t) current_position);
-    g_dense_diag_prefill_ms    = std::max(0.0, (ggml_time_us() - dense_req_start_us) / 1000.0);
-    g_dense_diag_has_turn      = true;
+    g_dense_diag.cached_tokens = dense_pos_before;
+    g_dense_diag.eval_tokens   = std::max<int32_t>(0, (int32_t) current_position - dense_pos_before);
+    g_dense_diag.prompt_tokens = std::max<int32_t>(0, (int32_t) current_position);
+    g_dense_diag.prefill_ms    = std::max(0.0, (ggml_time_us() - dense_req_start_us) / 1000.0);
+    g_dense_diag.has_turn      = true;
 
     stop_generation_position = current_position + n_predict;
     return 0;
@@ -3399,25 +2757,8 @@ static int generic_restore_eval_text(const std::string & formatted) {
     return 0;
 }
 
-// Appends a finished image turn to the template history (assistant tool call
-// plus tool result), so the next tool-aware prompt sees the canonical shape.
 static void tool_history_append_image_turn(const std::string & prompt, const std::string & file_name) {
-    common_chat_tool_call call;
-    call.id        = "call_live_" + std::to_string(g_tool_history.size());
-    call.name      = "generate_image";
-    call.arguments = nlohmann::ordered_json{{"prompt", prompt}}.dump();
-
-    common_chat_msg assistant;
-    assistant.role = ROLE_ASSISTANT;
-    assistant.tool_calls.push_back(call);
-    g_tool_history.push_back(assistant);
-
-    common_chat_msg result;
-    result.role         = "tool";
-    result.tool_call_id = call.id;
-    result.tool_name    = call.name;
-    result.content      = "The image \"" + file_name + "\" was generated and shown to the user.";
-    g_tool_history.push_back(result);
+    mobiinfer::append_image_tool_turn(g_tool_history, prompt, file_name);
 }
 
 extern "C"
@@ -3452,111 +2793,8 @@ Java_com_mobiinfer_demo_LlamaEngine_recordImageToolTurnNative(
         [](const char * msg) { LOGe("recordImageToolTurnNative threw: %s", msg); });
 }
 
-// ---- template history for tool-aware formatting -------------------------
-//
-// A tool-aware template renders the whole conversation at once, so the system
-// prompt prepends history. This mirrors generic_restore()'s loop into
-// g_tool_history, using the assistant's tool_calls message and the tool
-// result message the template renders as the canonical shape.
-// The assistant text the app stores for a finished image turn is produced by
-// ImagePromptMarker/image ack: "[image generated: <prompt>] (<file name>)".
-struct ImageAck {
-    std::string prompt;
-    std::string result;  // what a tool result message says
-};
-
-static std::optional<ImageAck> parse_image_acknowledgement(const std::string & text) {
-    // Machine form first: one JSON object holding the whole payload, so a
-    // prompt containing ']", quotes, backslashes or newlines cannot truncate
-    // it. The marker is versioned so the format can change without guessing.
-    static const std::string json_prefix = "\x01image-gen:v1:";
-    const size_t json_at = text.find(json_prefix);
-    if (json_at != std::string::npos) {
-        const size_t begin = json_at + json_prefix.size();
-        const size_t end   = text.find('\x01', begin);
-        const std::string payload =
-            text.substr(begin, end == std::string::npos ? std::string::npos : end - begin);
-        try {
-            const auto obj = nlohmann::ordered_json::parse(payload);
-            ImageAck ack;
-            ack.prompt = obj.value("prompt", std::string{});
-            ack.result = obj.value("result", std::string{"The image was generated and shown to the user."});
-            if (!ack.prompt.empty()) {
-                return ack;
-            }
-        } catch (const std::exception & e) {
-            LOGe("%s: bad image-gen payload: %s", __func__, e.what());
-        }
-    }
-
-    // Legacy text form, kept for conversations written before the JSON bridge.
-    static const std::string prefix = "[image generated: ";
-    const size_t at = text.rfind(prefix);
-    if (at == std::string::npos) {
-        return std::nullopt;
-    }
-    const size_t end = text.find(']', at + prefix.size());
-    if (end == std::string::npos) {
-        return std::nullopt;
-    }
-    ImageAck ack;
-    ack.prompt = text.substr(at + prefix.size(), end - at - prefix.size());
-    ack.result = "The image was generated and shown to the user.";
-    return ack;
-}
-
 static bool tool_history_begin(const std::vector<RestoreTurn> & turns) {
-    g_tool_history.clear();
-    int seq = 0;
-    for (const auto & turn : turns) {
-        if (turn.role == ROLE_SYSTEM) {
-            continue;  // the system prompt is prepended separately
-        }
-        common_chat_msg msg;
-        msg.role = turn.role;
-        const auto parsed = turn.role == ROLE_ASSISTANT
-            ? parse_image_acknowledgement(turn.text)
-            : std::nullopt;
-        if (turn.role == ROLE_ASSISTANT && parsed) {
-            common_chat_tool_call call;
-            ++seq;
-            call.id        = "call_img" + std::to_string(seq);
-            call.name      = "generate_image";
-            call.arguments = nlohmann::ordered_json{{"prompt", parsed->prompt}}.dump();
-            msg.tool_calls.push_back(call);
-            g_tool_history.push_back(msg);
-
-            common_chat_msg result;
-            result.role         = "tool";
-            result.tool_call_id = call.id;
-            result.tool_name    = call.name;
-            result.content      = parsed->result;
-            g_tool_history.push_back(result);
-            continue;
-        }
-        std::string content = turn.text;
-        if (turn.role == ROLE_ASSISTANT) {
-            // Split  thinking...</think> the same way the live path does, so the
-            // template can place reasoning_content where it expects it.
-            const size_t open = content.find("<think" ">");
-            const size_t close = content.find("</think" ">");
-            if (open != std::string::npos && close != std::string::npos && close > open) {
-                msg.reasoning_content = content.substr(open + 7, close - open - 7);
-                content = content.substr(close + 8);
-            }
-        }
-        if (turn.role == ROLE_USER) {
-            if (!turn.images.empty()) {
-                // The template handles text only; drop the picture but say it
-                // was part of the turn instead of replaying a question that
-                // looks self-contained.
-                content = "(a picture was attached) " + content;
-            }
-        }
-        msg.content = std::move(content);
-        g_tool_history.push_back(msg);
-    }
-    LOGi("%s: %zu template message(s) for the tool-aware prompt", __func__, g_tool_history.size());
+    mobiinfer::build_tool_history_from_restore_turns(turns, g_tool_history);
     return true;
 }
 
@@ -3810,14 +3048,14 @@ Java_com_mobiinfer_demo_LlamaEngine_generateNextToken(
                     g_context_truncated = true;
                     return nullptr;
                 }
-                g_dense_diag_ctx_shifted = true;
+                g_dense_diag.ctx_shifted = true;
                 stop_generation_position -= before - current_position;
             }
 
             const auto new_token_id = common_sampler_sample(g_sampler, g_context, -1);
-            if (!g_dense_diag_first_tok_seen && g_dense_diag_request_start_us > 0) {
-                g_dense_diag_first_tok_seen = true;
-                g_dense_diag_ttft_ms = std::max(0.0, (ggml_time_us() - g_dense_diag_request_start_us) / 1000.0);
+            if (!g_dense_diag.first_tok_seen && g_dense_diag.request_start_us > 0) {
+                g_dense_diag.first_tok_seen = true;
+                g_dense_diag.ttft_ms = std::max(0.0, (ggml_time_us() - g_dense_diag.request_start_us) / 1000.0);
             }
             common_sampler_accept(g_sampler, new_token_id, true);
 
@@ -4123,64 +3361,16 @@ Java_com_mobiinfer_demo_LlamaEngine_nativeReadLastRequestDiagnostics(
                     return jni_utf8::new_jstring(env, payload);
                 }
             }
-            if (!g_context || !g_dense_diag_has_turn) {
-                return jni_utf8::new_jstring(env, "{}");
-            }
-            const auto perf = llama_perf_context(g_context);
-            const double prefill_ms = perf.t_p_eval_ms > 0.0 ? perf.t_p_eval_ms : g_dense_diag_prefill_ms;
-            const double decode_ms  = perf.t_eval_ms >= 0.0 ? perf.t_eval_ms : 0.0;
-            const int32_t eval_tok  = g_dense_diag_eval_tokens > 0
-                ? g_dense_diag_eval_tokens
-                : std::max<int32_t>(0, perf.n_p_eval);
-            const int32_t cached_tok = std::max<int32_t>(0, g_dense_diag_cached_tokens);
-            const int32_t total_tok  = std::max<int32_t>(g_dense_diag_prompt_tokens, cached_tok + eval_tok);
-            const char * overflow = g_context_truncated
-                ? "context_limit_truncated"
-                : (g_dense_diag_ctx_shifted ? "context_shifted" : "none");
-            const auto pstats = llama_context_get_pressure_stats(g_context);
-            const char * offload_mode =
-                pstats.kv_offload_mode == LLAMA_KV_OFFLOAD_MODE_IDLE_EVICT ? "idle_evict" :
-                (pstats.kv_offload_mode == LLAMA_KV_OFFLOAD_MODE_STREAMING ? "streaming" : "resident");
-            const nlohmann::ordered_json j = {
-                {"prompt_tokens_total",    total_tok},
-                {"cached_tokens",          cached_tok},
-                {"eval_tokens",            eval_tok},
-                {"predicted_tokens",       std::max<int32_t>(0, perf.n_eval)},
-                {"prefill_ms",             prefill_ms},
-                {"prompt_eval_ms",         prefill_ms},
-                {"snapshot_restore_ms",    0.0},
-                {"snapshot_save_ms",       0.0},
-                {"ttft_ms",                g_dense_diag_ttft_ms > 0.0 ? g_dense_diag_ttft_ms : prefill_ms},
-                {"decode_ms",              decode_ms},
-                {"vision_encode_ms",       0.0},
-                {"prefix_cache_source",    cached_tok > 0 ? "ram_slot" : "none"},
-                {"kv_used_tokens",         std::max<int32_t>(0, (int32_t) current_position)},
-                {"kv_capacity_tokens",     std::max<int32_t>(0, g_n_ctx)},
-                {"kv_overflow",            overflow},
-                {"kv_offload_mode",        offload_mode},
-                {"cache_prompt_requested", true},
-                {"slot_kv_reused",         cached_tok > 0},
-                {"slot_reset_forced",      false},
-                {"slot_reset_reason",      "none"},
-                {"kv_snapshot", {
-                    {"enabled",         g_session_kv_snap_enabled && g_session_kv_snap_enabled->load(std::memory_order_acquire)},
-                    {"propagated",      false},
-                    {"min_tokens",      k_session_kv_snap_min_tokens},
-                    {"restore_status",  "skip_unattached"},
-                    {"restored_tokens", 0},
-                    {"restore_ms",      0.0},
-                    {"save_status",     "skip_unattached"},
-                    {"saved_tokens",    0},
-                    {"save_ms",         0.0},
-                    {"invalidation",    "none"},
-                    {"store_hits",      0},
-                    {"store_misses",    0},
-                    {"store_saves",     0},
-                    {"store_evictions", 0},
-                    {"store_corrupt",   0},
-                }},
-            };
-            const std::string payload = j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+            const bool snap_enabled =
+                g_session_kv_snap_enabled && g_session_kv_snap_enabled->load(std::memory_order_acquire);
+            const std::string payload = mobiinfer::format_dense_diagnostics_json(
+                g_context,
+                g_dense_diag,
+                g_context_truncated,
+                static_cast<int32_t>(current_position),
+                static_cast<int32_t>(g_n_ctx),
+                snap_enabled,
+                k_session_kv_snap_min_tokens);
             return jni_utf8::new_jstring(env, payload);
         },
         [&]() { return jni_utf8::new_jstring(env, "{}"); },
@@ -4338,7 +3528,7 @@ static void unload_native_state() {
     g_experts_path.clear();
     g_loaded_model_path.clear();
     g_loaded_mmproj_path.clear();
-    unsetenv("MTMD_BACKEND_DEVICE");
+    mobiinfer::android_set_or_unset_env("MTMD_BACKEND_DEVICE", false, nullptr);
 }
 
 extern "C"
@@ -4355,11 +3545,12 @@ Java_com_mobiinfer_demo_LlamaEngine_setDmaPaceModeNative(JNIEnv * /*env*/, jobje
     jni_guard::jni_catch_all_void(
         [mode]() {
             if (g_dma_pace_prop_override.load(std::memory_order_acquire)) {
-                LOGi("HTP adaptive DMA pacing: ignoring lifecycle mode=%d (pinned by debug.mobiinfer.dma_pace_mode)", (int) mode);
+                LOGi("HTP adaptive DMA pacing: ignoring lifecycle mode=%d (pinned by %s)",
+                     (int) mode, mobiinfer::prop_keys::kDmaPaceMode);
                 return;
             }
-            set_hexagon_dma_pace_mode((int) mode);
-            LOGi("HTP adaptive DMA pacing: lifecycle mode -> %d", get_hexagon_dma_pace_mode());
+            mobiinfer::set_hexagon_dma_pace_mode((int) mode);
+            LOGi("HTP adaptive DMA pacing: lifecycle mode -> %d", mobiinfer::get_hexagon_dma_pace_mode());
         },
         [](const char * msg) { LOGe("setDmaPaceModeNative threw: %s", msg); });
 }
@@ -4368,7 +3559,7 @@ extern "C"
 JNIEXPORT jint JNICALL
 Java_com_mobiinfer_demo_LlamaEngine_getDmaPaceModeNative(JNIEnv * /*env*/, jobject /*unused*/) {
     return jni_guard::jni_catch_all(
-        []() -> jint { return (jint) get_hexagon_dma_pace_mode(); },
+        []() -> jint { return (jint) mobiinfer::get_hexagon_dma_pace_mode(); },
         static_cast<jint>(0),
         [](const char * msg) { LOGe("getDmaPaceModeNative threw: %s", msg); });
 }

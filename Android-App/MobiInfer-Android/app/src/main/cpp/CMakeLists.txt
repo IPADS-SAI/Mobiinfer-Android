@@ -80,11 +80,15 @@ if(NOT DEFINED LLAMA_INSTALL_VERSION)
 endif()
 
 add_library(${CMAKE_PROJECT_NAME} SHARED
+        jni_dense_helpers.cpp
+        jni_device_probe.cpp
         llama_jni.cpp
         moe_kvsnap.cpp
         moe_local_api.cpp
         moe_pressure_controller.cpp
+        moe_probe.cpp
         moe_runtime.cpp
+        moe_runtime_session.cpp
         moe_sd_provider.cpp
         omni_jni.cpp)
 

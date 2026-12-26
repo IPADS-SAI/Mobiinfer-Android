@@ -584,6 +584,7 @@ val imageGenRepoRoot = file("../../..").absoluteFile
 val imageGenSrcDir = File(imageGenRepoRoot, "tools/imagegen")
 val imageGenJniFile = file("src/main/cpp/image_jni.cpp")
 val imageGenEnvGuardFile = file("src/main/cpp/android_env_guard.h")
+val imageGenPropRegistryFile = file("src/main/cpp/android_prop_registry.h")
 val imageGenJniUtf8File = file("src/main/cpp/jni_utf8.h")
 val imageGenLockFile = File(imageGenRepoRoot, "patches/sdcpp/source.lock")
 val imageGenPatchesDir = File(imageGenRepoRoot, "patches/sdcpp")
@@ -627,6 +628,7 @@ val imageGenBuildKey: String = run {
     }
     feedFile("image_jni.cpp", imageGenJniFile)
     feedFile("android_env_guard.h", imageGenEnvGuardFile)
+    feedFile("android_prop_registry.h", imageGenPropRegistryFile)
     feedFile("jni_utf8.h", imageGenJniUtf8File)
     digest.digest().joinToString("") { b -> "%02x".format(b) }.take(16)
 }
