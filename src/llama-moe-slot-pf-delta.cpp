@@ -561,6 +561,20 @@ bool llama_moe_slot_runtime::impl::ensure_pf_delta_one_chunk(
         }
         buft  = dg.buft;
         bytes = (size_t) pf_delta_chunk_slots * dg.expert_stride;
+        if (physical_mode) {
+            // pf_delta_alloc_mtx serializes the check through publication of
+            // the new chunk. Borrowed pager mappings need no extra charge.
+            size_t mapped = 0;
+            for (const auto & chunk : pf_delta_owned) {
+                if (chunk.buf) mapped += chunk.bytes;
+            }
+            if (!window_banks.allows(mapped, bytes, bank_id != 0)) {
+                if (mem_stopped) *mem_stopped = true;
+                moe_log("unified-bank denied bank=%d mapped=%zu chunk=%zu limit=%zu",
+                        bank_id, mapped, bytes, window_banks.capacity);
+                return false;
+            }
+        }
     }
 
     if (bytes == 0) {

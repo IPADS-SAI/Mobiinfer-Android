@@ -1113,6 +1113,8 @@ struct llama_moe_slot_runtime::impl {
     llama_physical::frame * capture_frame = nullptr;
     llama_physical::frame * return_frame = nullptr;
     size_t window_budget = 0;
+    // Published at a synchronized graph boundary under pf_delta_alloc_mtx.
+    llama_unified::bank_window window_banks;
     size_t window_unit = 0;
     int window_ceiling = 0;
     llama_kv_cache * unified_attn = nullptr;

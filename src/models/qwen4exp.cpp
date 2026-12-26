@@ -1,5 +1,6 @@
 #include "models.h"
 #include "llama-moe-slot.h"
+#include "llama-engram.h"
 #include "../llama-residual-proj.h"
 #include "llama-impl.h"
 #include "llama-memory-hybrid-idx.h"
@@ -2830,8 +2831,8 @@ public:
     q4_ple_madvise_pool      madvise_pool;
 };
 
-void llm_graph_input_ple::set_input(const llama_ubatch * ubatch) {
-    const auto & hp = pmodel.hparams;
+std::vector<int32_t> llama_qwen4_ple_indices(const llama_hparams & hp, const llama_ubatch * ubatch,
+        const llama_kv_cache_context * mctx, std::vector<int32_t> & prev) {
 
     // an image arrives as an embd batch, so ubatch->token is null, but every position still needs a row for ggml_get_rows
     // stand in the image token id that the reference hashes, or EOS if the file has no such key
@@ -2911,12 +2912,23 @@ void llm_graph_input_ple::set_input(const llama_ubatch * ubatch) {
         }
     }
 
+    return idx;
+}
+
+void llm_graph_input_ple::set_input(const llama_ubatch * ubatch) {
+    const auto & hp = pmodel.hparams;
+    const auto * prepared = slots ? slots->engram_indices() : nullptr;
+    std::vector<int32_t> local;
+    if (!prepared) {
+        local = llama_qwen4_ple_indices(hp, ubatch, mctx, prev);
+    }
+    const auto & idx = prepared ? *prepared : local;
+
     // The PLE table is a multi-GiB file mapping: each hash-selected row is a
     // random page and costs a synchronous major fault when GET_ROWS touches it.
     // Start those reads now, before the scheduler reaches the gather, so they
     // overlap the first HTP splits (or complete synchronously when hoisted on
     // prefill).  Same rows, same bytes, same values.
-    if (slots) slots->engram_record(idx);
     ple_prefetch_rows(pmodel.per_layer_tok_embd, idx, &madvise_pool, /*async_prefill=*/!sync_prefetch, prefetch_enabled);
 
     if (gathered) {

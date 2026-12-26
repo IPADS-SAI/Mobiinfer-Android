@@ -3,6 +3,7 @@
 
 #include "llama-moe-slot-impl.h"
 #include "llama-kv-cache.h"
+#include "llama-batch.h"
 #include "llama-moe-shared-pf-pool.h"
 #include "llama-moe-prefill-io.h"
 #include "llama-moe-prefill-error.h"
@@ -2916,7 +2917,8 @@ size_t llama_moe_slot_runtime::release_unused_frames(size_t target) {
 // Soft working-set budget at a synchronized target graph boundary. A
 // resize invalidates existing window bindings. Never rebuild for growth
 // during verification, or resize while an expert read still owns a slot.
-bool llama_moe_slot_runtime::unified_window_step(size_t headroom) {
+bool llama_moe_slot_runtime::unified_window_step(size_t headroom, const llama_ubatch & ubatch,
+        const llama_kv_cache_context * attn) {
     auto & s = *pimpl;
     const size_t kv = s.unified_attn->unified_bytes() + s.unified_idx->unified_bytes();
     const size_t fixed = kv + s.prefill_bank_bytes;
@@ -2924,7 +2926,14 @@ bool llama_moe_slot_runtime::unified_window_step(size_t headroom) {
         // Use the native Ready pager. Its free transaction checks pins and
         // pending reads, unmaps one cold backing and preserves the other slots.
         if (!s.pager || decode_in_flight() || s.paging_quarantined_bytes) return false;
-        const bool pf = s.engram.in_prefill;
+        if (!attn) return false;
+        const bool first = !s.engram.charge;
+        s.engram.indices = llama_qwen4_ple_indices(s.model.hparams, &ubatch, attn, s.engram.prev);
+        s.engram.record(s.engram.indices);
+        // Match begin_graph_step's actual routing. A one-token prompt tail
+        // can use Decode slots while still being part of the same prompt.
+        const bool pf = int(ubatch.n_tokens) > s.window_max_rows;
+        const bool decoding = !s.engram.in_prefill && !pf;
         const size_t unit = s.window_unit;
         // A single bank can need multiple chunks after a donor leaves
         // Decode. Size it from the least-backed layer. Optional overlap
@@ -2934,10 +2943,10 @@ bool llama_moe_slot_runtime::unified_window_step(size_t headroom) {
             reserve = unit * std::max(1, s.compute_pf_delta_target_chunks().front());
         }
         const bool bank_loans = s.model.moe_prefill_banks() == 2;
-        if (bank_loans && !pf && !s.engram.steps) s.release_pf_delta_pool(true);
+        if (!pf && s.pf_delta_in_use.load(std::memory_order_acquire)) s.release_pf_delta_pool(true);
         // Sample at the existing decode probe cadence. Do not interrupt
         // an active Prefill ledger to satisfy an optional system reserve.
-        const bool probe = headroom && s.physical_mode && !pf && s.engram.steps % 8 == 0;
+        const bool probe = headroom && s.physical_mode && decoding && s.engram.steps % 8 == 0;
         const long sample = probe ? pressure_read_avail_kb() : -1;
         const size_t deficit = sample < 0 ? 0 : llama_unified::pager_deficit(0, 0, size_t(sample)*1024, headroom);
         const size_t dropped = release_unused_frames(deficit);
@@ -2975,7 +2984,7 @@ bool llama_moe_slot_runtime::unified_window_step(size_t headroom) {
             const int target = int(reserve / unit);
             const auto soft = llama_moe::pf_delta_prealloc_safety_floor_kb(
                     s.chunk_paging_grow_floor_kb, s.chunk_paging_watermarks.shrink_low_kb);
-            if (!s.engram.charge) {
+            if (first) {
                 const auto hard = llama_moe::pf_delta_sync_hard_floor_kb(
                         s.chunk_paging_grow_floor_kb, s.chunk_paging_watermarks.shrink_low_kb);
                 size_t existing = 0;
@@ -2985,7 +2994,7 @@ bool llama_moe_slot_runtime::unified_window_step(size_t headroom) {
                         existing += std::min(reserve, ledger.chunks.size() * unit);
                     }
                 }
-                const bool must_drain = fixed + slack + std::max(existing, reserve) + s.chunk_paging_mapped_bytes > s.window_budget;
+                const bool must_drain = fixed + s.engram.charge + slack + std::max(existing, reserve) + s.chunk_paging_mapped_bytes > s.window_budget;
                 if (llama_moe::pf_delta_may_lend(pressure_read_avail_kb(), hard, soft,
                         (2 * reserve + 1023) / 1024, existing / 1024, must_drain)) {
                     s.lend_prefill_banks(target);
@@ -2995,6 +3004,7 @@ bool llama_moe_slot_runtime::unified_window_step(size_t headroom) {
         }
         if (s.paging_quarantined_bytes) return false;
         const int before = s.pager->resident_chunks();
+        size_t primary_needed = reserve;
         size_t missing = 0;
         if (pf) {
             std::lock_guard<std::mutex> lock(s.pf_delta_mutex);
@@ -3006,18 +3016,29 @@ bool llama_moe_slot_runtime::unified_window_step(size_t headroom) {
             reserve = llama_unified::bank_charge(reserve, primary, temporary);
             missing = reserve - temporary;
         }
-        const size_t demand = fixed + s.engram.charge + reserve + slack;
-        const bool transition = !pf && !s.engram.steps;
-        // Verify no longer needs the prompt's temporary mappings. Return
-        // them before sampling system headroom, but only on a repayment
-        // candidate; normal Decode already drains them on its own path.
+        const size_t non_bank = fixed + s.engram.charge + slack;
+        const bool transition = decoding && !s.engram.steps;
         const bool repay = transition && before + int(s.frames.size()) < s.window_ceiling && s.pager->budget() == before;
         if (repay) s.release_pf_delta_pool();
         if (s.paging_quarantined_bytes) return false;
-        const int64_t avail_kb = pf || repay ? pressure_read_avail_kb() : -1;
-        const size_t available = avail_kb < 0 ? SIZE_MAX : size_t(avail_kb)*1024;
-        const size_t floor = pf || transition ? 1024*size_t(llama_moe::pf_delta_sync_hard_floor_kb(
-                s.chunk_paging_grow_floor_kb, s.chunk_paging_watermarks.shrink_low_kb)) + missing : 0;
+        const size_t hard = pf || transition ? 1024 * size_t(llama_moe::pf_delta_sync_hard_floor_kb(
+                s.chunk_paging_grow_floor_kb, s.chunk_paging_watermarks.shrink_low_kb)) : 0;
+        const auto available_bytes = [](int64_t kib) { return kib < 0 ? SIZE_MAX : size_t(kib) * 1024; };
+        int64_t avail_kb = pf || repay ? pressure_read_avail_kb() : -1;
+        // Draining optional mappings can cover the entire debt even at the
+        // pager floor. The pager reports only freed Decode chunks, so settle
+        // these banks and resample RAM before asking it to evict experts.
+        const auto banks = llama_unified::plan_banks(
+                s.window_budget, non_bank + s.chunk_paging_mapped_bytes, primary_needed);
+        if (pf && banks.drop_optional(reserve, available_bytes(avail_kb), hard + missing)) {
+            s.release_pf_delta_pool();
+            if (s.paging_quarantined_bytes) return false;
+            missing = reserve = primary_needed;
+            avail_kb = pressure_read_avail_kb();
+        }
+        size_t demand = non_bank + reserve;
+        const size_t available = available_bytes(avail_kb);
+        const size_t floor = hard + missing;
         const size_t used = demand + s.chunk_paging_mapped_bytes;
         const size_t debt = llama_unified::pager_deficit(used, s.window_budget, available, pf ? floor : 0);
         const size_t external = deficit - std::min(deficit, dropped);
@@ -3029,6 +3050,22 @@ bool llama_moe_slot_runtime::unified_window_step(size_t headroom) {
             if (freed < debt || s.paging_quarantined_bytes) {
                 moe_log("unified-pager denied debt=%zu freed=%zu", debt, freed);
                 return false;
+            }
+            if (pf && freed) {
+                // release_window_slabs drained the old ledgers. Losing a
+                // Decode chunk can also increase the least-backed layer's
+                // workspace. Reprice before allowing the next async top-up.
+                for (;;) {
+                    primary_needed = unit * std::max(1, s.compute_pf_delta_target_chunks().front());
+                    reserve = primary_needed;
+                    demand = non_bank + reserve;
+                    const size_t next = demand + s.chunk_paging_mapped_bytes;
+                    if (next <= s.window_budget) break;
+                    const size_t more = s.release_window_slabs(next - s.window_budget);
+                    s.clamp_pager_budget();
+                    if (!more || s.paging_quarantined_bytes) return false;
+                    freed += more;
+                }
             }
         } else if (!dropped && repay && avail_kb >= 0 &&
                    llama_unified::pager_repay(used, s.window_budget, available, std::max(floor, headroom), unit)) {
@@ -3042,12 +3079,21 @@ bool llama_moe_slot_runtime::unified_window_step(size_t headroom) {
                     sample, deficit, dropped, freed, external-std::min(external, freed));
         }
         const size_t after = demand + s.chunk_paging_mapped_bytes;
+        if (after > s.window_budget) return false;
+        {
+            std::lock_guard<std::mutex> lock(s.pf_delta_alloc_mtx);
+            s.window_banks = llama_unified::plan_banks(
+                    s.window_budget, non_bank + s.chunk_paging_mapped_bytes, primary_needed);
+            if (pf && bank_loans && !s.window_banks.overlap()) {
+                s.pf_delta_single_bank_requested.store(true, std::memory_order_release);
+            }
+        }
         if (pf || before != s.pager->resident_chunks() || !s.engram.steps) {
             moe_log("unified-pager cap=%zu kv=%zu bank=%zu engram=%zu reserve=%zu used=%zu avail=%lld chunks=%d->%d",
                     s.window_budget, kv, s.prefill_bank_bytes, s.engram.charge, reserve, after,
                     (long long) avail_kb, before, s.pager->resident_chunks());
         }
-        return after <= s.window_budget;
+        return true;
     }
     return false;
 }
@@ -3056,8 +3102,8 @@ void llama_moe_slot_runtime::engram_begin_turn() {
     pimpl->engram.begin_turn();
 }
 
-void llama_moe_slot_runtime::engram_record(const std::vector<int32_t> & idx) {
-    if (pimpl->physical_mode) pimpl->engram.record(idx);
+const std::vector<int32_t> * llama_moe_slot_runtime::engram_indices() const {
+    return pimpl->physical_mode ? &pimpl->engram.indices : nullptr;
 }
 
 void llama_moe_slot_runtime::engram_barrier(bool prefill, bool after) {

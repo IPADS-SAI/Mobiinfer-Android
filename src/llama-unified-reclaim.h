@@ -41,4 +41,28 @@ inline size_t bank_charge(size_t primary_needed, size_t primary_mapped, size_t a
     return all_mapped + (primary_needed - std::min(primary_needed, primary_mapped));
 }
 
+// A graph boundary publishes the space left for temporary prefill mappings.
+// Both the async preallocator and synchronous top-ups spend this same limit.
+// Avoid starting an optional bank if only a partial second bank would fit.
+struct bank_window {
+    size_t capacity = 0;
+    size_t primary = 0;
+
+    bool overlap() const {
+        return primary && primary <= capacity / 2;
+    }
+
+    bool drop_optional(size_t charged, size_t available, size_t floor) const {
+        return charged > primary && (charged > capacity || available < floor);
+    }
+
+    bool allows(size_t mapped, size_t bytes, bool secondary) const {
+        return (!secondary || overlap()) && mapped <= capacity && bytes <= capacity - mapped;
+    }
+};
+
+inline bank_window plan_banks(size_t cap, size_t other, size_t primary) {
+    return {cap - std::min(cap, other), primary};
+}
+
 } // namespace llama_unified

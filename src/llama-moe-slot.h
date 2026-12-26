@@ -12,6 +12,8 @@
 #include <vector>
 
 class llama_kv_cache;
+class llama_kv_cache_context;
+struct llama_ubatch;
 struct llama_model;
 struct llama_moe_routed_views;
 
@@ -65,14 +67,14 @@ public:
     bool chunk_paging_needs_tick() const;
     int64_t chunk_paging_tick(int64_t sync_us = -1);
     void unified_window_init(llama_kv_cache * attn, llama_kv_cache * idx, size_t cap, bool verify);
-    bool unified_window_step(size_t headroom);
+    bool unified_window_step(size_t headroom, const llama_ubatch & ubatch, const llama_kv_cache_context * attn);
     size_t release_unused_frames(size_t target = SIZE_MAX);
     size_t shared_kv_bytes() const;
     std::shared_ptr<llama_physical::slice> physical_kv(ggml_backend_buffer_type_t bt, size_t bytes);
     bool physical_engram() const;
     void physical_gather(const ggml_tensor * src, const std::vector<int32_t> & idx, float * out);
     void engram_begin_turn();
-    void engram_record(const std::vector<int32_t> & idx);
+    const std::vector<int32_t> * engram_indices() const;
     void engram_barrier(bool prefill, bool after);
     size_t chunk_paging_mapped_bytes() const;
     int32_t chunk_paging_resident_chunks() const;

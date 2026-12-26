@@ -568,7 +568,7 @@ llama_context::llama_context(
 
     if (runtime_cfg.unified_window_mib) {
         auto * hybrid = dynamic_cast<llama_memory_hybrid_idx *>(memory.get());
-        if (!moe_slots || !hybrid || cparams.n_seq_max != 1) {
+        if (!moe_slots || !hybrid || cparams.n_seq_max != 1 || model.arch != LLM_ARCH_QWEN4EXP) {
             throw std::runtime_error("unified window requires single-sequence hybrid attention and expert slots");
         }
         moe_slots->unified_window_init(hybrid->get_mem_attn(), hybrid->get_mem_idx(),
@@ -576,7 +576,9 @@ llama_context::llama_context(
     }
     // Overlap Cold Chunk 0 ION delta-bank allocation + FastRPC mapping with post-load
     // startup / tokenization (safe after sched_reserve(); released on Decode Step 1).
-    if (moe_slots) {
+    // The unified window first needs to price KV and the resident experts.
+    // Its first-layer prefetch still starts async preallocation after that.
+    if (moe_slots && !runtime_cfg.unified_window_mib) {
         moe_slots->prealloc_pf_delta_pool_async();
     }
 }
@@ -2555,7 +2557,14 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     const uint32_t stream_n_live_before = kv_streaming_now ? stream_kv->get_used_cells_max_p1() : 0;
 
     if (mctx) {
-        if (cparams.pipeline_parallel) {
+        // A multi-ubatch prompt can change KV backing at every apply().
+        // Settle the preceding graph without flushing the decode perf counters.
+        if (runtime_cfg.unified_window_mib) {
+            if (!sync_backends_no_perf()) {
+                ret = GGML_STATUS_FAILED;
+                return nullptr;
+            }
+        } else if (cparams.pipeline_parallel) {
             ggml_backend_sched_synchronize(sched.get());
             if (moe_slots) {
                 settle_moe_steps(true);
@@ -2607,6 +2616,19 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             shrink_elastic_compute("decode/short", /*restore_chunks=*/true);
         }
     }
+
+    // Price each microbatch after KV apply and elastic compute transfers.
+    // A short tail may have just returned several chunks to the Ready pager.
+    // Do this before testing the graph layout or priming the first layer.
+    const auto admit_window = [&]() {
+        if (!mctx || !runtime_cfg.unified_window_mib) return true;
+        const auto * hybrid = static_cast<const llama_memory_hybrid_idx_context *>(mctx);
+        if (moe_slots->unified_window_step(size_t(runtime_cfg.unified_headroom_mib) << 20,
+                                           ubatch, hybrid->get_attn())) return true;
+        ret = GGML_STATUS_FAILED;
+        return false;
+    };
+    if (!admit_window()) return nullptr;
 
     // Single unified layout-epoch guard: catches any scheduler reallocation, KV/RS
     // buffer resize/eviction, MoE window change, Flash KV mode switch, or elastic
@@ -2792,6 +2814,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             // Dropped chunk mappings can invalidate views captured during
             // build_graph. Retain the scheduler arena and rebuild the views.
             graph_cache_invalidate();
+            // Reclaim may also have changed the required prefill bank size.
+            // Reprice the same rows without reapplying the memory context.
+            if (!admit_window()) return nullptr;
         }
 
         const llama_graph_layout_epoch post_epoch = current_layout_epoch();
@@ -3532,7 +3557,6 @@ int llama_context::decode(const llama_batch & batch_inp, llama_decode_progress_c
     if (runtime_cfg.unified_window_mib) {
         synchronize();
         moe_slots->engram_barrier(prompt, false);
-        if (!moe_slots->unified_window_step(size_t(runtime_cfg.unified_headroom_mib) << 20)) return -3;
     }
     const int ret = decode_run(batch_inp, armed_tree, callback, data);
     if (ret == 0) {

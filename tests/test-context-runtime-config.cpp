@@ -371,6 +371,29 @@ int main() {
         CHECK(llama_unified::bank_charge(128, 128, 256) == 256, "two native banks");
         CHECK(llama_unified::bank_charge(128, 64, 192) == 256, "partial primary plus secondary");
         CHECK(llama_unified::bank_charge(128, 0, 0) == 128, "single bank fallback");
+
+        // A 40-layer Qwen4 run can start with 8 chunks per bank, then
+        // require 9 after reclaiming Decode chunks. Count late allocations.
+        constexpr size_t unit = 40697856;
+        const size_t other = 137 * unit + 40108032 + 3538944;
+        const auto tight = llama_unified::plan_banks(size_t(6000) << 20, other, 9 * unit);
+        CHECK(tight.allows(8 * unit, unit, false), "ninth primary chunk fits after shrink");
+        CHECK(!tight.overlap(), "two full banks exceed the post-shrink cap");
+        CHECK(!tight.allows(9 * unit, unit, true), "do not start a partial secondary bank");
+        CHECK(!tight.allows(16 * unit, unit, false), "sync allocation respects the same cap");
+        const auto exact = llama_unified::plan_banks(19 * unit, unit, 9 * unit);
+        CHECK(exact.overlap() && exact.allows(17 * unit, unit, true), "exact two-bank boundary");
+        CHECK(!exact.allows(18 * unit, 1, true), "late async chunk would exceed the cap");
+        CHECK(!exact.drop_optional(18 * unit, 4096, 4096), "retain both banks at exact floor");
+        CHECK(exact.drop_optional(18 * unit, 4095, 4096), "release overlap under physical pressure");
+        CHECK(!exact.drop_optional(9 * unit, 4095, 4096), "primary-only needs expert reclaim");
+        const auto base = llama_unified::plan_banks(size_t(5400) << 20,
+                                                  120 * unit + 43646976 + (4u << 20), 9 * unit);
+        CHECK(base.drop_optional(18 * unit, SIZE_MAX, 0) && base.allows(0, 9 * unit, false),
+              "base pager can still proceed by shedding only the optional bank");
+        CHECK(!llama_unified::plan_banks(5, 6, 1).allows(0, 1, false), "no space left");
+        CHECK(!llama_unified::plan_banks(SIZE_MAX, 0, SIZE_MAX).overlap(), "no size wraparound");
+        CHECK(!exact.allows(SIZE_MAX, 1, false), "already over budget");
     }
     test_frame_churn();
     test_engram_pages();

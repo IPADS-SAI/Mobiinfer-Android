@@ -10,6 +10,15 @@
 #include <unistd.h>
 #endif
 
+class llama_kv_cache_context;
+struct llama_hparams;
+struct llama_ubatch;
+
+// Compute once after KV apply so admission and the PLE gather see identical
+// rows, including history across microbatches, media and tree verification.
+std::vector<int32_t> llama_qwen4_ple_indices(const llama_hparams & hp, const llama_ubatch * ubatch,
+        const llama_kv_cache_context * mctx, std::vector<int32_t> & prev);
+
 // Charge a page once per turn. This estimates requested working set,
 // not RSS. File-backed rows remain reclaimable by the OS.
 struct llama_engram_resource {
@@ -17,6 +26,7 @@ struct llama_engram_resource {
     bool in_prefill = false;
     size_t page = 0, stride = 0, width = 0, rows = 0, prefix = 0;
     std::vector<uint64_t> touched;
+    std::vector<int32_t> prev, indices;
 
     void init(const ggml_tensor * table) {
 #if defined(__linux__)
