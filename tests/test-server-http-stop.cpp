@@ -379,6 +379,59 @@ void test_reader_deadline_survives_notification(bool explicit_wakeup) {
     results.remove_waiting_task_id(other_id);
 }
 
+// Calling terminate_locked() from inside on_sleeping_state(false) (where start_loop()
+// already holds mutex_tasks) must not self-deadlock, must wake wait_until_no_sleep(),
+// and must exit start_loop() without invoking on_new_task/on_update_slots.
+void test_terminate_locked_from_sleep_exit_callback() {
+    server_queue queue_tasks;
+    server_response queue_results;
+
+    std::atomic<bool> entered_sleep{false};
+    std::atomic<bool> sleep_exit_failed{false};
+    std::atomic<int>  new_task_after_fail{0};
+    std::atomic<int>  update_slots_after_fail{0};
+
+    queue_tasks.on_new_task([&](server_task &&) {
+        if (sleep_exit_failed.load(std::memory_order_acquire)) {
+            new_task_after_fail.fetch_add(1, std::memory_order_relaxed);
+        }
+    });
+    queue_tasks.on_update_slots([&]() {
+        if (sleep_exit_failed.load(std::memory_order_acquire)) {
+            update_slots_after_fail.fetch_add(1, std::memory_order_relaxed);
+        }
+    });
+    queue_tasks.on_sleeping_state([&](bool is_sleeping) {
+        if (is_sleeping) {
+            entered_sleep.store(true, std::memory_order_release);
+        } else {
+            sleep_exit_failed.store(true, std::memory_order_release);
+            queue_tasks.terminate_locked();
+            queue_results.wakeup();
+        }
+    });
+
+    std::thread worker([&]() {
+        queue_tasks.start_loop(/*idle_sleep_ms=*/10);
+    });
+
+    CHECK(wait_for_flag(entered_sleep, 2000));
+
+    const auto t0 = std::chrono::steady_clock::now();
+    queue_tasks.wait_until_no_sleep();
+    if (worker.joinable()) {
+        worker.join();
+    }
+    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+
+    CHECK(sleep_exit_failed.load(std::memory_order_acquire));
+    CHECK(queue_tasks.is_terminated());
+    CHECK(new_task_after_fail.load(std::memory_order_relaxed) == 0);
+    CHECK(update_slots_after_fail.load(std::memory_order_relaxed) == 0);
+    CHECK(elapsed_ms < 1500);
+}
+
 } // namespace
 
 int main() {
@@ -390,6 +443,7 @@ int main() {
     test_reader_idle_timeout_keeps_waiting_task();
     test_reader_deadline_survives_notification(false);
     test_reader_deadline_survives_notification(true);
+    test_terminate_locked_from_sleep_exit_callback();
 
     std::printf("test-server-http-stop: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
