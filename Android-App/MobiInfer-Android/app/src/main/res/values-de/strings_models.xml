@@ -1,11 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <!-- Qwen4-35B-A3B Pure-NPU 5-Stufen Zero-K-Quant Modellbeschreibungen -->
-    <string name="model_desc_qwen4_iq2_nl_g16">Pure-NPU IQ2_NL_G16 Zero-K-Quant-Stufe (Hexagon-nativer dichter Backbone + 40-schichtige IQ2_NL_G16-Experten + DFlash2-Q4_0-Entwurf + Vision-Projektor, ~24,3 GB; am schnellsten &amp; geringster Speicherbedarf).</string>
-    <string name="model_desc_qwen4_mix23">Pure-NPU Mix23 (IQ2+IQ3) Hybrid-Zero-K-Quant-Stufe (28 IQ2_NL_G16- + 12 sensible IQ3_NL_G16-Expertenschichten + DFlash2-Q4_0-Entwurf + Vision-Projektor, ~25,5 GB; kompakte Hybridstufe aus IQ2+IQ3).</string>
-    <string name="model_desc_qwen4_iq3_nl_g16">Pure-NPU IQ3_NL_G16 empfohlene Zero-K-Quant-Stufe (Hexagon-nativer dichter Backbone + 40-schichtige IQ3_NL_G16-Experten + DFlash2-Q4_0-Entwurf + Vision-Projektor, ~28,3 GB; FP16-nahe Genauigkeit bei 33–35 t/s).</string>
-    <string name="model_desc_qwen4_iq4_nl">Pure-NPU IQ4_NL Zero-K-Quant-Stufe (Hexagon-nativer dichter Backbone + 40-schichtige IQ4_NL-Experten + DFlash2-Q4_0-Entwurf + Vision-Projektor, ~32,3 GB; hohe Präzision, empfohlen für Geräte mit 16 GB+ RAM).</string>
-    <string name="model_desc_qwen4_iq5_nl_g16">Pure-NPU IQ5_NL_G16 Flaggschiff-Zero-K-Quant-Stufe (dichter IQ5_NL_G16-PLE-Backbone + 40-schichtige IQ5_NL_G16-Experten + DFlash2-Q4_0-Entwurf + Vision-Projektor, ~38,9 GB; maximale Intelligenz, empfohlen für Geräte mit 16 GB+ RAM).</string>
+    <string name="model_desc_qwen4_iq2_nl_g16">Pure-NPU IQ2_NL_G16 Zero-K-Quant-Stufe (Hexagon-nativer dichter Backbone + 40-schichtige IQ2_NL_G16-Experten + DFlashSpine-Entwurf + Vision-Projektor, ~24,3 GB; am schnellsten &amp; geringster Speicherbedarf).</string>
+    <string name="model_desc_qwen4_mix23">Pure-NPU Mix23 (IQ2+IQ3) Hybrid-Zero-K-Quant-Stufe (28 IQ2_NL_G16- + 12 sensible IQ3_NL_G16-Expertenschichten + DFlashSpine-Entwurf + Vision-Projektor, ~25,5 GB; kompakte Hybridstufe aus IQ2+IQ3).</string>
+    <string name="model_desc_qwen4_iq3_nl_g16">Pure-NPU IQ3_NL_G16 empfohlene Zero-K-Quant-Stufe (Hexagon-nativer dichter Backbone + 40-schichtige IQ3_NL_G16-Experten + DFlashSpine-Entwurf + Vision-Projektor, ~28,3 GB; FP16-nahe Genauigkeit bei 33–35 t/s).</string>
+    <string name="model_desc_qwen4_iq4_nl">Pure-NPU IQ4_NL Zero-K-Quant-Stufe (Hexagon-nativer dichter Backbone + 40-schichtige IQ4_NL-Experten + DFlashSpine-Entwurf + Vision-Projektor, ~32,3 GB; hohe Präzision, empfohlen für Geräte mit 16 GB+ RAM).</string>
+    <string name="model_desc_qwen4_iq5_nl_g16">Pure-NPU IQ5_NL_G16 Flaggschiff-Zero-K-Quant-Stufe (dichter IQ5_NL_G16-PLE-Backbone + 40-schichtige IQ5_NL_G16-Experten + DFlashSpine-Entwurf + Vision-Projektor, ~38,9 GB; maximale Intelligenz, empfohlen für Geräte mit 16 GB+ RAM).</string>
 
     <!-- Pure-NPU Quantisierungsstufen-Labels -->
     <string name="model_tier_iq2_pure_npu">IQ2 Schnell</string>
