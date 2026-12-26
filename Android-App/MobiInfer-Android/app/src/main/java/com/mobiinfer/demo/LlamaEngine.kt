@@ -44,6 +44,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
+private external fun nativeSetFilesDir(filesDir: String)
+
 sealed class LlamaState {
     object Uninitialized : LlamaState()
     object Initializing : LlamaState()
@@ -1120,6 +1122,8 @@ class LlamaEngine private constructor(
                 CpuFeatures.preloadBestGgmlCpu()
 
                 System.loadLibrary("mobiinfer")
+                runCatchingNonCancellation { nativeSetFilesDir(context.filesDir.absolutePath) }
+                    .onFailure { Log.w(TAG, "Failed to register native files dir", it) }
                 runCatchingNonCancellation { nativeSetCacheDir(context.cacheDir.absolutePath) }
                     .onFailure { Log.w(TAG, "Failed to register native cache dir", it) }
 

@@ -10,6 +10,8 @@
         <exclude domain="file" path="kv_snapshots/" />
         <exclude domain="file" path="conversations/" />
         <exclude domain="file" path="generated_images/" />
+        <exclude domain="file" path="moe-trust/" />
+        <exclude domain="file" path="moe-profiles/" />
         <exclude domain="file" path="pipeline.log" />
     </cloud-backup>
     <device-transfer>
@@ -18,6 +20,8 @@
         <exclude domain="file" path="kv_snapshots/" />
         <exclude domain="file" path="conversations/" />
         <exclude domain="file" path="generated_images/" />
+        <exclude domain="file" path="moe-trust/" />
+        <exclude domain="file" path="moe-profiles/" />
         <exclude domain="file" path="pipeline.log" />
     </device-transfer>
 </data-extraction-rules>

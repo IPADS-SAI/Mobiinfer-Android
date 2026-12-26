@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import importlib.util
+import hashlib
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -28,7 +30,12 @@ def _make_clean_repo(root: Path) -> None:
         root,
         "Android-App/MobiInfer-Android/app/build.gradle.kts",
         """
+private val MOBI_NDK_VERSION = "26.1.1234567"
+private val MOBI_CMAKE_VERSION = "3.31.9"
+private val MOBI_HEXAGON_TOOLS_RELATIVE = "tools/HEXAGON_Tools"
+val hexagonToolsRoot = System.getenv("HEXAGON_TOOLS_ROOT")
 android {
+    ndkVersion = MOBI_NDK_VERSION
     packaging {
         jniLibs {
             useLegacyPackaging = true
@@ -96,6 +103,14 @@ class LlamaEngine {
     private external fun init(dir: String)
     private fun onPrefillProgressFromNative(done: Int, total: Int) {}
 }
+""",
+    )
+    _write(
+        root,
+        "Android-App/MobiInfer-Android/app/src/main/cpp/jni.cpp",
+        """
+JNIEXPORT void JNICALL
+Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *, jobject, jstring) {}
 """,
     )
     _write(
@@ -236,6 +251,32 @@ jobs:
         ".github/workflows/sdcpp-imagegen.yml",
         "name: ImageGen CI\n",
     )
+    _write(
+        root,
+        "tools/server/server.cpp",
+        """
+void configure(httplib::Server & server) {
+    server.set_exception_handler([](const httplib::Request &, httplib::Response &, const std::exception_ptr &) {});
+}
+""",
+    )
+    abi = "#pragma once\n"
+    patch = (
+        "diff --git a/include/sd_moe_provider.h b/include/sd_moe_provider.h\n"
+        "new file mode 100644\n"
+        "--- /dev/null\n"
+        "+++ b/include/sd_moe_provider.h\n"
+        "@@ -0,0 +1 @@\n"
+        "+#pragma once\n"
+    )
+    _write(root, "src/moe/sd_moe_abi.h", abi)
+    _write(root, "patches/sdcpp/60-sd-moe-context.patch", patch)
+    _write(root, "patches/sdcpp/series", "60-sd-moe-context.patch\n")
+    lock = {
+        "series_sha256": hashlib.sha256(b"60-sd-moe-context.patch\n").hexdigest(),
+        "patches": [{"name": "60-sd-moe-context.patch", "sha256": hashlib.sha256(patch.encode()).hexdigest()}],
+    }
+    _write(root, "patches/sdcpp/source.lock", json.dumps(lock, indent=2) + "\n")
 
 
 def _diff_for_added(rel_path: str, start_line: int, lines: list[str]) -> str:
@@ -615,6 +656,101 @@ class SyncStateAfterInterface {
             for ln in range(92, 126):
                 self.assertNotIn(ln, coro, f"ToolOrchestrator.kt:{ln} falsely marked as coroutine scope")
 
+    def test_sdcpp_patch_lock_integrity_g2(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_clean_repo(root)
+            self.assertEqual(guards.check_sdcpp_patch_lock_integrity(root), [])
+
+            _write(root, "patches/sdcpp/series", "60-sd-moe-context.patch\n61-orphan.patch\n")
+            hits = guards.check_sdcpp_patch_lock_integrity(root)
+            self.assertTrue(any(h.rule == "sdcpp_patch_lock_integrity" for h in hits))
+
+            _write(root, "patches/sdcpp/series", "60-sd-moe-context.patch\n")
+            _write(root, "src/moe/sd_moe_abi.h", "#pragma once\n/* drift */\n")
+            hits = guards.check_sdcpp_patch_lock_integrity(root)
+            self.assertTrue(any("byte-for-byte" in h.message for h in hits))
+
+    def test_kotlin_cpp_jni_symbol_parity_g4(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_clean_repo(root)
+            self.assertEqual(guards.check_kotlin_cpp_jni_symbol_parity(root), [])
+
+            _write(
+                root,
+                "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/LlamaEngine.kt",
+                "package com.mobiinfer.demo\nclass LlamaEngine {\n"
+                "    private external fun init(dir: String)\n"
+                "    private external fun native_init()\n}\n",
+            )
+            _write(
+                root,
+                "Android-App/MobiInfer-Android/app/src/main/cpp/jni.cpp",
+                "JNIEXPORT void JNICALL\n"
+                "Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *, jobject, jstring) {}\n"
+                "JNIEXPORT void JNICALL\n"
+                "Java_com_mobiinfer_demo_LlamaEngine_native_1init(JNIEnv *, jobject) {}\n",
+            )
+            self.assertEqual(guards.check_kotlin_cpp_jni_symbol_parity(root), [])
+
+            _write(
+                root,
+                "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/LlamaEngine.kt",
+                "package com.mobiinfer.demo\nclass LlamaEngine {\n    private external fun missing_name()\n}\n",
+            )
+            hits = guards.check_kotlin_cpp_jni_symbol_parity(root)
+            self.assertTrue(any(h.rule == "jni_symbol_parity" for h in hits))
+
+            _write(
+                root,
+                "Android-App/MobiInfer-Android/app/src/main/cpp/path.cpp",
+                'const char * bad = "/data/data/com.mobiinfer.demo/files";\n',
+            )
+            hits = guards.check_kotlin_cpp_jni_symbol_parity(root)
+            self.assertTrue(any(h.rule == "no_hardcoded_android_data_path" for h in hits))
+
+            _write(
+                root,
+                "Android-App/MobiInfer-Android/app/src/main/cpp/path.cpp",
+                'const char * allowed = "/data/data/"; // ci-allow-android-data-path: URI rejection prefix\n',
+            )
+            hits = guards.check_kotlin_cpp_jni_symbol_parity(root)
+            self.assertFalse(any(h.rule == "no_hardcoded_android_data_path" for h in hits))
+
+            _write(
+                root,
+                "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/Path.kt",
+                'package com.mobiinfer.demo\nclass Path {\n'
+                '    val bad = "/data/user/0/com.mobiinfer.demo/files"\n}\n',
+            )
+            hits = guards.check_kotlin_cpp_jni_symbol_parity(root)
+            self.assertTrue(any(h.rule == "no_hardcoded_android_data_path" for h in hits))
+
+    def test_g10_static_state_gradle_and_server_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_clean_repo(root)
+            self.assertEqual(guards.check_no_mutable_static_and_gradle_ssot(root), [])
+
+            gradle = root / "Android-App/MobiInfer-Android/app/build.gradle.kts"
+            clean = gradle.read_text(encoding="utf-8")
+            for regression in (
+                clean + 'val other = System.getenv("HEXAGON_TOOLS_ROOT")\n',
+                clean + 'val path = "$sdk/ndk/26.1.1234567"\n',
+                clean + 'val path = "$sdk/cmake/3.31.9/bin/cmake"\n',
+                clean.replace("tools/HEXAGON_Tools", "tools/HEXAGON_Tools/20.0.01"),
+            ):
+                with self.subTest(gradle=regression):
+                    gradle.write_text(regression, encoding="utf-8")
+                    hits = guards.check_no_mutable_static_and_gradle_ssot(root)
+                    self.assertEqual([h.rule for h in hits], ["gradle_toolchain_ssot"])
+            gradle.write_text(clean, encoding="utf-8")
+
+            _write(root, "tools/server/server.cpp", "httplib::Server server;\n")
+            hits = guards.check_no_mutable_static_and_gradle_ssot(root)
+            self.assertTrue(any(h.rule == "server_exception_handler" for h in hits))
+
     def test_missing_targets_fail_closed(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -727,6 +863,64 @@ class DiffRatchetTests(unittest.TestCase):
             # ScopedEnvGuard is permitted
             hits_guard = self._run_diff(root, rel, 'guard.set("FOO", "1");\n', 1, ['guard.set("FOO", "1");'])
             self.assertEqual(hits_guard, [])
+
+    def test_g10_static_container_and_getenv_ratchets(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            rel = "src/runtime-state.cpp"
+            hits = self._run_diff(
+                root,
+                rel,
+                "static std::vector<int> cache;\n",
+                1,
+                ["static std::vector<int> cache;"],
+            )
+            self.assertEqual([h.rule for h in hits], ["diff_no_mutable_static_container"])
+
+            hits_map = self._run_diff(
+                root,
+                "tools/server/server-state.cpp",
+                "static std::map<int, int> cache;\n",
+                1,
+                ["static std::map<int, int> cache;"],
+            )
+            self.assertEqual([h.rule for h in hits_map], ["diff_no_mutable_static_container"])
+
+            hits_getenv = self._run_diff(
+                root,
+                rel,
+                'static const char * mode = std::getenv("MODE");\n',
+                1,
+                ['static const char * mode = std::getenv("MODE");'],
+            )
+            self.assertIn("diff_no_static_getenv", [h.rule for h in hits_getenv])
+
+            for line in (
+                "static thread_local std::vector<int> cache;",
+                "thread_local static std::map<int, int> cache;",
+                "const static std::vector<int> limits = {1, 2};",
+                "static std::vector<int> const limits = {1, 2};",
+                "static std::map<llama_seq_id, uint32_t> build_seq_to_output_row(const llama_ubatch & ubatch, uint32_t row_offset) {",
+                "static std::vector<uint32_t> llama_memory_hybrid_idx_ns(const llama_kv_cache::slot_info_vec_t & sinfos) {",
+                "static void init_quantize_state_counters(quantize_state_impl & qs, std::vector<tensor_metadata> & metadata) {",
+                "static std::vector<std::string> split_csv(const std::string & s) {",
+                "static std::vector<ggml_backend_buffer_t> part_leaf_buffers(const moe_window_arena::part & p);",
+                "static std::vector<int> ids();",
+                "static std::vector<int> ids(int count);",
+            ):
+                with self.subTest(line=line):
+                    self.assertEqual(self._run_diff(root, rel, line + "\n", 1, [line]), [])
+
+            for line in (
+                "static std::vector<int> slots(8);",
+                "static std::vector<int> slots(8, 0);",
+                "static std::map<int, std::vector<int>> cache{};",
+                "static std::vector<const char *> labels = make_labels();",
+                "void update() { static std::vector<int> cache; }",
+            ):
+                with self.subTest(line=line):
+                    hits = self._run_diff(root, rel, line + "\n", 1, [line])
+                    self.assertEqual([h.rule for h in hits], ["diff_no_mutable_static_container"])
 
             # android_env_guard.h itself is exempt
             guard_hdr = "Android-App/MobiInfer-Android/app/src/main/cpp/android_env_guard.h"

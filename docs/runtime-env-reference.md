@@ -76,7 +76,7 @@ Mutability definitions:
 | `LLAMA_MOE_HTP_PACKED_DIR` | path | unset (sibling `experts-htp-tiled/`) | existing packed expert directory | `load_time` | `src/llama-moe-env.cpp` | Explicit directory containing repacked MoE expert shards and manifest. |
 | `LLAMA_MOE_DECODE_WINDOW` | int | auto from memory budget | `>= 1` resident expert slots per layer | `load_time` | `src/llama-moe-env.cpp` | Number of resident MoE expert slots per layer in decode cache. |
 | `LLAMA_MOE_O_DIRECT` | bool | `0` (App default `1`) | `0` or `1` | `load_time` | `src/llama-moe-env.cpp` | Opens MoE expert shards with `O_DIRECT` to bypass page cache bloat. |
-| `LLAMA_MOE_IO_THREADS` | int | auto (`4` on Android) | `1..16` | `load_time` | `src/llama-moe-env.cpp` | Worker thread count for asynchronous MoE expert storage I/O. |
+| `LLAMA_MOE_IO_THREADS` | int | auto (`4` on Android) | `1..64` | `load_time` | `src/llama-moe-env.cpp` | Worker thread count for asynchronous MoE expert storage I/O. |
 | `LLAMA_MOE_CHUNK_PAGING` | bool | `0` | `0` or `1` | `load_time` | `src/llama-moe-env.cpp` | Enables dynamic chunk-paged MoE expert residency pool. |
 | `LLAMA_KV_OFFLOAD_DIR` | path | unset (disabled) | writable directory path | `load_time` | `src/llama-context-config.h` | Storage directory for long-context KV cache streaming offload. |
 | `LLAMA_KV_STREAMING` | bool | `0` | `0` or `1` | `load_time` | `src/llama-context-config.h` | Enables streaming KV offload for long-context attention. |

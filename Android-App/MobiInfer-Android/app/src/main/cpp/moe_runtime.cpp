@@ -2178,10 +2178,15 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
         const auto ms=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
         nlohmann::json config={{"version",1},{"cache_slots",impl->cache_slots},{"prefetch",prefetch},
             {"io_threads",io_threads},{"ready",impl->ready},{"refresh",impl->refresh},{"configured_ms",ms},{"complete",true}};
-        const std::string trace_cfg_path = mobiinfer::pressure_controller().get_files_dir() + "/q4-expert-config.json";
-        std::ofstream config_file(trace_cfg_path, std::ios::trunc);
-        config_file << config.dump() << "\n";config_file.close();
-        if (!config_file)throw std::runtime_error("failed to persist traced expert configuration");
+        const std::string files_dir = mobiinfer::pressure_controller().get_files_dir();
+        if (files_dir.empty()) {
+            LOG_WRN("MoE trace output skipped because Context.filesDir was not injected");
+        } else {
+            const std::string trace_cfg_path = files_dir + "/q4-expert-config.json";
+            std::ofstream config_file(trace_cfg_path, std::ios::trunc);
+            config_file << config.dump() << "\n";config_file.close();
+            if (!config_file)throw std::runtime_error("failed to persist traced expert configuration");
+        }
     }
     env.set_int("LLAMA_MOE_PREFILL_WARM_ROWS", cfg_prefill_warm_rows);
     if (cfg_prefill_warm_rank_first) {
