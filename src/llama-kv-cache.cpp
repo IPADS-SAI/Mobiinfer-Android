@@ -858,10 +858,11 @@ llama_memory_context_ptr llama_kv_cache::init_update(llama_context * lctx, bool 
         return std::make_unique<llama_kv_cache_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
     }
 
-    return std::make_unique<llama_kv_cache_context>(this, lctx, do_shift, std::move(sc_info));
+    // A sibling can fail before this component is applied. Keep its copies queued until then.
+    return std::make_unique<llama_kv_cache_context>(this, lctx, do_shift, !sc_info.empty());
 }
 
-bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_copy_info & sc_info) {
+bool llama_kv_cache::update(llama_context * lctx, bool do_shift) {
     auto * sched = lctx->get_sched();
 
     if (!sc_info.empty()) {
@@ -892,6 +893,10 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
                 }
             }
         }
+
+        // A later shift failure must not replay an already completed chain of copies.
+        sc_info.ssrc.clear();
+        sc_info.sdst.clear();
     }
 
     if (do_shift) {

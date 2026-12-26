@@ -944,6 +944,40 @@ static void test_shift_split_ubatch_and_checkpoint_helpers() {
         }
     }
 
+    // A failed base shift short-circuits the SWA component after preparation.
+    // Its pending cross-stream copy must still run when decode retries.
+    {
+        auto model = make_synthetic_all_swa_model(4096, 2048, 0, 1337, 2);
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx = 4096;
+        cp.n_seq_max = 2;
+        cp.kv_unified = false;
+        cp.swa_full = true;
+        cp.n_threads = cp.n_threads_batch = 1;
+        auto run = [&](bool interrupt) {
+            llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+            CHECK(ctx != nullptr);
+            auto * mem = dynamic_cast<llama_kv_cache_iswa *>(llama_get_memory(ctx.get()));
+            CHECK(mem != nullptr && mem->get_can_shift());
+            CHECK(decode_pos_list(ctx.get(), { 0, 1, 2, 3, 4, 5, 6, 7 }, 0) == 0);
+            llama_memory_seq_cp(mem, 0, 1, 0, -1);
+            CHECK(llama_memory_seq_rm(mem, 1, 2, 4));
+            llama_memory_seq_add(mem, 1, 4, -1, -2);
+            if (interrupt) {
+                // Simulate destruction of the unused SWA context without a backend fault hook.
+                auto unused = mem->get_swa()->init_update(ctx.get(), false);
+                CHECK(unused->get_status() == LLAMA_MEMORY_STATUS_SUCCESS);
+            }
+            CHECK(decode_pos_list(ctx.get(), { 6 }, 1) == 0);
+            CHECK(mem->init_update(ctx.get(), false)->get_status() == LLAMA_MEMORY_STATUS_NO_UPDATE);
+            const float * logits = llama_get_logits(ctx.get());
+            CHECK(logits != nullptr);
+            return std::vector<float>(logits, logits + 64);
+        };
+        const auto control = run(false);
+        CHECK(run(true) == control);
+    }
+
     // 5b. Split-chunk-0 spanning multiple ubatches (n_batch = 1024, n_ubatch = 256, n_prompt = 2100)
     {
         const int32_t n_swa      = 2048;

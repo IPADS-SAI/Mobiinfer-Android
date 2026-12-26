@@ -733,8 +733,8 @@ llama_kv_cache_context::llama_kv_cache_context(
         llama_kv_cache * kv,
         llama_context * lctx,
         bool do_shift,
-        stream_copy_info sc_info) : status(LLAMA_MEMORY_STATUS_SUCCESS), kv(kv), lctx(lctx), do_shift(do_shift), sc_info(std::move(sc_info)) {
-    if (!do_shift && this->sc_info.empty()) {
+        bool has_copy) : status(LLAMA_MEMORY_STATUS_SUCCESS), kv(kv), lctx(lctx), do_shift(do_shift) {
+    if (!do_shift && !has_copy) {
         status = LLAMA_MEMORY_STATUS_NO_UPDATE;
     }
 }
@@ -762,7 +762,7 @@ bool llama_kv_cache_context::apply() {
 
     // no ubatches -> this is a KV cache update
     if (ubatches.empty()) {
-        return kv->update(lctx, do_shift, sc_info);
+        return kv->update(lctx, do_shift);
     }
 
     if (kv->is_paged()) {

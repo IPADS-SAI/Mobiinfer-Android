@@ -309,7 +309,7 @@ public:
     // return empty vector on failure
     slot_info_vec_t prepare(const std::vector<llama_ubatch> & ubatches);
 
-    bool update(llama_context * lctx, bool do_shift, const stream_copy_info & sc_info);
+    bool update(llama_context * lctx, bool do_shift);
 
     // find a slot of kv cells that can hold the ubatch
     // if cont == true, then the slot must be continuous
@@ -589,7 +589,6 @@ class llama_kv_cache_context : public llama_memory_context_i {
 public:
     // some shorthands
     using slot_info_vec_t  = llama_kv_cache::slot_info_vec_t;
-    using stream_copy_info = llama_kv_cache::stream_copy_info;
 
     // used for errors
     llama_kv_cache_context(llama_memory_status status);
@@ -603,7 +602,7 @@ public:
             llama_kv_cache * kv,
             llama_context * lctx,
             bool do_shift,
-            stream_copy_info sc_info);
+            bool has_copy);
 
     // used to create a batch processing context from a batch
     llama_kv_cache_context(
@@ -681,8 +680,6 @@ private:
     //
 
     bool do_shift = false;
-
-    stream_copy_info sc_info;
 
     //
     // batch processing context
