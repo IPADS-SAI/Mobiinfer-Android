@@ -616,7 +616,7 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
                 ng_ctx.n_kv = std::max<int32_t>(
                         std::max<int32_t>(0, (int32_t) dp.n_past),
                         static_cast<int32_t>(dp.prompt->size()));
-                io.populate_ngram_ctx(io_adapt_cfg, io_snap, moe_io_available, use_io_adapt,
+                io.populate_ngram_ctx(io_adapt_cfg, io_snap, moe_io_available, type,
                         sid, n_draft, ng_ctx, ngram_cap);
                 if (ngram_cap > 0 &&
                     ngram_state[sid].try_draft(ngram_cfg, *dp.prompt, dp.id_last, ngram_cap, *dp.result, ng_ctx)) {
