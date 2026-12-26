@@ -68,7 +68,7 @@ public:
     int64_t chunk_paging_tick(int64_t sync_us = -1);
     void unified_window_init(llama_kv_cache * attn, llama_kv_cache * idx, size_t cap, bool verify);
     bool unified_window_step(size_t headroom, const llama_ubatch & ubatch, const llama_kv_cache_context * attn,
-                             uint32_t staging_tokens);
+                             uint32_t staging_tokens, size_t & shortfall);
     size_t release_unused_frames(size_t target = SIZE_MAX);
     size_t shared_kv_bytes() const;
     std::shared_ptr<llama_physical::slice> physical_kv(ggml_backend_buffer_type_t bt, size_t bytes);

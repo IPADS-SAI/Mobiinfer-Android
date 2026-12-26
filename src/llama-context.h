@@ -467,6 +467,7 @@ struct llama_context {
     int32_t moe_prefill_warm_rows() const;
     void set_moe_prefill_final(bool value);
     llama_moe_prefill_error last_moe_prefill_error{};
+    size_t last_unified_window_shortfall = 0;
     int32_t moe_window_width() const;
     uint64_t moe_window_generation() const;
     size_t moe_window_bytes() const;

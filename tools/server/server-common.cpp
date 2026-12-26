@@ -23,6 +23,13 @@ std::string format_decode_failure(int ret, int32_t n_tokens, bool embeddings, bo
            ", any_slot_spec_verify=" + (any_slot_spec_verify ? "1" : "0") + ").";
 }
 
+std::string format_unified_window_failure(size_t shortfall) {
+    constexpr size_t mib = 1024 * 1024;
+    const size_t missing = shortfall / mib + (shortfall % mib != 0);
+    return "Unified memory window could not reclaim enough space for this batch. Shortfall was " +
+           std::to_string(missing) + " MiB (rounded up). Free memory or shorten the prompt, then retry.";
+}
+
 json format_error_response(const std::string & message, const enum error_type type) {
     std::string type_str;
     int code = 500;

@@ -2918,8 +2918,15 @@ size_t llama_moe_slot_runtime::release_unused_frames(size_t target) {
 // resize invalidates existing window bindings. Never rebuild for growth
 // during verification, or resize while an expert read still owns a slot.
 bool llama_moe_slot_runtime::unified_window_step(size_t headroom, const llama_ubatch & ubatch,
-        const llama_kv_cache_context * attn, uint32_t staging_tokens) {
+        const llama_kv_cache_context * attn, uint32_t staging_tokens, size_t & shortfall) {
     auto & s = *pimpl;
+    shortfall = 0;
+    // Only a measured deficit is a capacity error. A failed unmap leaves a
+    // quarantined mapping and must still surface as an execution failure.
+    const auto deny = [&](size_t bytes) {
+        if (!s.paging_quarantined_bytes) shortfall = bytes;
+        return false;
+    };
     size_t hot = 0;
     const size_t attn_bytes = s.unified_attn->unified_bytes(&hot, staging_tokens);
     // Price mandatory KV first. The QSA LRU is optional and can grow during gather.
@@ -3050,9 +3057,10 @@ bool llama_moe_slot_runtime::unified_window_step(size_t headroom, const llama_ub
         if (release) {
             freed = s.release_window_slabs(release);
             s.clamp_pager_budget();
-            if (freed < debt || s.paging_quarantined_bytes) {
+            if (s.paging_quarantined_bytes) return false;
+            if (freed < debt) {
                 moe_log("unified-pager denied debt=%zu freed=%zu", debt, freed);
-                return false;
+                return deny(debt - freed);
             }
             if (pf && freed) {
                 // release_window_slabs drained the old ledgers. Losing a
@@ -3066,7 +3074,8 @@ bool llama_moe_slot_runtime::unified_window_step(size_t headroom, const llama_ub
                     if (next <= s.window_budget) break;
                     const size_t more = s.release_window_slabs(next - s.window_budget);
                     s.clamp_pager_budget();
-                    if (!more || s.paging_quarantined_bytes) return false;
+                    if (s.paging_quarantined_bytes) return false;
+                    if (!more) return deny(next - s.window_budget);
                     freed += more;
                 }
             }
@@ -3082,7 +3091,7 @@ bool llama_moe_slot_runtime::unified_window_step(size_t headroom, const llama_ub
                     sample, deficit, dropped, freed, external-std::min(external, freed));
         }
         const size_t after = demand + s.chunk_paging_mapped_bytes;
-        if (after > s.window_budget) return false;
+        if (after > s.window_budget) return deny(after - s.window_budget);
         const size_t committed = non_bank + s.chunk_paging_mapped_bytes;
         const auto plan = llama_unified::plan_banks(s.window_budget, committed, primary_needed);
         const size_t qsa = s.unified_attn->set_unified_qsa_limit(plan.qsa_room(reserve, pf && bank_loans));

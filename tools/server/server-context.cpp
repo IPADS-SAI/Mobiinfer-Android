@@ -6069,6 +6069,9 @@ private:
                                         failure.available_mib, failure.reserve_mib, failure.chunk_mib);
                             }
                             err += "Free memory or shorten the prompt, then retry.";
+                        } else if (const auto shortfall = llama_get_unified_window_shortfall(ctx_tgt)) {
+                            err_type = ERROR_TYPE_UNAVAILABLE;
+                            err = format_unified_window_failure(shortfall);
                         } else {
                             err = format_decode_failure(ret, n_tokens, batch_is_embd, has_spec_verify);
                         }

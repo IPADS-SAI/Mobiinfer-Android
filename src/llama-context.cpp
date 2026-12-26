@@ -2657,7 +2657,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         const auto stage = llama_kv_cache::unified_staging_tokens(
                 stream_n_live_before, runtime_cfg.kv_offload_qsa_min_tokens);
         if (moe_slots->unified_window_step(size_t(runtime_cfg.unified_headroom_mib) << 20,
-                                           ubatch, hybrid->get_attn(), stage)) return true;
+                                           ubatch, hybrid->get_attn(), stage, last_unified_window_shortfall)) return true;
         ret = GGML_STATUS_FAILED;
         return false;
     };
@@ -3553,6 +3553,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
 int llama_context::decode(const llama_batch & batch_inp, llama_decode_progress_callback callback, void * data, int prompt_phase) {
     const bool prompt = prompt_phase < 0 ? batch_inp.n_tokens > 1 : prompt_phase != 0;
     last_moe_prefill_error = {};
+    last_unified_window_shortfall = 0;
     // MTP hook batches carry both token (next-token id) and embd (h_pre_norm row),
     // so accept either present rather than requiring exactly one.
     GGML_ASSERT(batch_inp.token || batch_inp.embd);
@@ -8152,6 +8153,10 @@ uint64_t llama_context::moe_layer_cache_digest(int32_t layer) const {
 
 llama_moe_prefill_error llama_get_moe_prefill_error(const llama_context * ctx) {
     return ctx ? ctx->last_moe_prefill_error : llama_moe_prefill_error{};
+}
+
+size_t llama_get_unified_window_shortfall(const llama_context * ctx) {
+    return ctx ? ctx->last_unified_window_shortfall : 0;
 }
 
 int32_t llama_moe_window_width(const llama_context * ctx) {

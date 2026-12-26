@@ -1166,6 +1166,10 @@ extern "C" {
     };
     LLAMA_API struct llama_moe_prefill_error llama_get_moe_prefill_error(const struct llama_context * ctx);
 
+    // Bytes the unified pager still needed to reclaim when it denied the most
+    // recent decode. Zero for successful calls and unrelated failures.
+    LLAMA_API size_t llama_get_unified_window_shortfall(const struct llama_context * ctx);
+
     // Dynamic decode-window arena (LLAMA_MOE_DYNAMIC_WINDOW=1).
     // Width is in slots per layer; 0 means bank-only (the arena's DMA-BUF is freed).
     LLAMA_API int32_t llama_moe_resize_window(struct llama_context * ctx, int32_t width);
