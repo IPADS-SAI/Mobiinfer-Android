@@ -9,6 +9,13 @@
 #include <stdexcept>
 #include <string>
 
+// mul_mm.comp partitions WM and WN by the matrix shape and stores WARP / TM
+// columns at a time. The same shape must also work for the smallest K tile.
+static constexpr bool ggml_vk_adreno_coopmat_fits(uint32_t m, uint32_t n, uint32_t k, uint32_t subgroup) {
+    const uint32_t wm = subgroup == 8 ? 8 : 32;
+    return m && n && k && subgroup && wm % m == 0 && subgroup % m == 0 && 32 % n == 0 && 16 % k == 0;
+}
+
 // Dense activations are [K, tokens, ...]. Indexed matmul uses [K, experts, tokens]
 // with the expert dimension optionally broadcast to all selected experts.
 static constexpr uint64_t ggml_vk_adreno_matmul_work_scale(bool indexed, int64_t ne11, int64_t ne12) {
