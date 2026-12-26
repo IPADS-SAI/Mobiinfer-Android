@@ -1,0 +1,96 @@
+diff --git a/ggml/src/ggml-hexagon/htp/flash-attn-ops.c b/ggml/src/ggml-hexagon/htp/flash-attn-ops.c
+index 74ca721..728776b 100644
+--- a/ggml/src/ggml-hexagon/htp/flash-attn-ops.c
++++ b/ggml/src/ggml-hexagon/htp/flash-attn-ops.c
+@@ -1090,6 +1090,28 @@ typedef struct {
+     struct fastdiv_values     thread_div;
+ } fa_softmax_args_t;
+ 
++static __attribute__((noinline)) void fa_sfm_load_softcap_rows(
++        HVX_Vector * restrict my_row_buf0,
++        HVX_Vector * restrict my_row_buf1,
++        const __fp16 *        s_ld_base,
++        uint32_t              r1_half,
++        size_t                kv_rows,
++        float                 logit_softcap) {
++    const HVX_Vector v_cap = hvx_vec_splat_f16(logit_softcap);
++    for (size_t c = 0; c < kv_rows; c += 64) {
++        size_t             ci       = c / 64;
++        const __fp16 *     in_dtile = s_ld_base + ci * HMX_FP16_TILE_N_ELMS * 2;
++        const HVX_Vector * pv_s_in0 = ((const HVX_Vector *) in_dtile) + r1_half;
++        const HVX_Vector * pv_s_in1 = pv_s_in0 + 16;
++
++        HVX_VectorPair vp_s_drow = Q6_W_vdeal_VVR(*pv_s_in1, *pv_s_in0, -2);
++        HVX_Vector     t0        = hvx_vec_tanh_f16(Q6_V_lo_W(vp_s_drow));
++        HVX_Vector     t1        = hvx_vec_tanh_f16(Q6_V_hi_W(vp_s_drow));
++        my_row_buf0[ci]          = hvx_vec_mul_f16_f16(t0, v_cap);
++        my_row_buf1[ci]          = hvx_vec_mul_f16_f16(t1, v_cap);
++    }
++}
++
+ static inline void fa_softmax_impl(
+     unsigned int n, unsigned int i, void * data,
+     const bool has_mask,
+@@ -1163,26 +1185,10 @@ static inline void fa_softmax_impl(
+             HVX_Vector v_s_rowmax0_fused = v_neg_inf;
+             HVX_Vector v_s_rowmax1_fused = v_neg_inf;
+             if (has_softcap) {
+-                const HVX_Vector v_cap = hvx_vec_splat_f16(factx->logit_softcap);
+-                for (size_t c = 0; c < kv_rows; c += 64) {
+-                    size_t             ci       = c / 64;
+-                    const __fp16 *     in_dtile = s_ld_base + ci * HMX_FP16_TILE_N_ELMS * 2;
+-                    const HVX_Vector * pv_s_in0 = ((const HVX_Vector *) in_dtile) + r1 / 2;
+-                    const HVX_Vector * pv_s_in1 = pv_s_in0 + 16;
+-
+-                    HVX_VectorPair vp_s_drow = Q6_W_vdeal_VVR(*pv_s_in1, *pv_s_in0, -2);
+-                    HVX_Vector     v_s_row0  = Q6_V_lo_W(vp_s_drow);
+-                    HVX_Vector     v_s_row1  = Q6_V_hi_W(vp_s_drow);
+-
+-                    HVX_Vector t0   = hvx_vec_tanh_f16(v_s_row0);
+-                    my_row_buf0[ci] = hvx_vec_mul_f16_f16(t0, v_cap);
+-
+-                    HVX_Vector t1   = hvx_vec_tanh_f16(v_s_row1);
+-                    my_row_buf1[ci] = hvx_vec_mul_f16_f16(t1, v_cap);
+-                }
++                fa_sfm_load_softcap_rows(my_row_buf0, my_row_buf1, s_ld_base, r1 / 2, kv_rows, factx->logit_softcap);
+             } else {
+                 size_t c = 0;
+-                for (; c + 64 < kv_rows; c += 128) {
++                for (; c + 128 <= kv_rows; c += 128) {
+                     size_t             ci0       = c / 64;
+                     size_t             ci1       = ci0 + 1;
+                     const __fp16 *     in_dtile0 = s_ld_base + ci0 * HMX_FP16_TILE_N_ELMS * 2;
+@@ -1319,7 +1325,7 @@ static inline void fa_softmax_impl(
+                 v_s_rowmax1 = v_s_rowmax1_fused;
+             } else {
+                 size_t c = 0;
+-                for (; c + 64 < kv_rows; c += 128) {
++                for (; c + 128 <= kv_rows; c += 128) {
+                     size_t ci0 = c / 64;
+                     size_t ci1 = ci0 + 1;
+                     v_s_rowmax0 = Q6_Vhf_vmax_VhfVhf(v_s_rowmax0, my_row_buf0[ci0]);
+@@ -1385,7 +1391,7 @@ static inline void fa_softmax_impl(
+             HVX_Vector       v_p_rowsum1 = v_zero;
+ 
+             size_t c = 0;
+-            for (; c + 64 < kv_rows; c += 128) {
++            for (; c + 128 <= kv_rows; c += 128) {
+                 size_t     ci0          = c / 64;
+                 size_t     ci1          = ci0 + 1;
+ 
+diff --git a/ggml/src/ggml-hexagon/htp/hvx-exp.h b/ggml/src/ggml-hexagon/htp/hvx-exp.h
+index 93ca8cf..e1fb2f3 100644
+--- a/ggml/src/ggml-hexagon/htp/hvx-exp.h
++++ b/ggml/src/ggml-hexagon/htp/hvx-exp.h
+@@ -230,7 +230,10 @@ static inline HVX_Vector hvx_vec_exp2_f16(HVX_Vector x_v) {
+     HVX_Vector x_qf16 = Q6_Vqf16_vsub_VhfVhf(x_v, f_v);        // fractional part in qf16
+ 
+     // Horner: y = ((((E5*x + E4)*x + E3)*x + E2)*x + E1)*x + E0
+-    HVX_Vector y = Q6_Vqf16_vmpy_Vqf16Vqf16(Q6_Vh_vsplat_R(0x5082), x_qf16); // E5*x
++    // Use IEEE fp16 E5 (0x0909 = 1.53661e-4 ~= ln(2)^6 / 720) with Vqf16*Vhf instead of
++    // raw qf16 0x5082 so -enable-xqf-gen on v79/v81/v85 cannot rewrite it into
++    // V6_vmpy_qf16_mix_hf(x.qf16, 0x5082.hf) (+36.0625).
++    HVX_Vector y = Q6_Vqf16_vmpy_Vqf16Vhf(x_qf16, Q6_Vh_vsplat_R(0x0909));   // E5*x
+     y            = Q6_Vqf16_vadd_Vqf16Vhf(y, Q6_Vh_vsplat_R(0x157d));        // + E4
+     y            = Q6_Vqf16_vmpy_Vqf16Vqf16(y, x_qf16);
+     y            = Q6_Vqf16_vadd_Vqf16Vhf(y, Q6_Vh_vsplat_R(0x20ed));        // + E3
