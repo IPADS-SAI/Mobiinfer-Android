@@ -3205,7 +3205,7 @@ class MainActivity : AppCompatActivity() {
                     engine.sendUserPrompt(promptOverride ?: userMsg).collect { token ->
                         prefillStatusJob.cancel()
                         response.append(token)
-                        val visible = AgentToolsProtocol.stripToolCalls(ImageTool.strip(response.toString()))
+                        val visible = AgentToolsProtocol.stripToolCalls(response.toString())
                         setAiText(aiMsgId, visible)
                         persistDuringStreaming()
                     }
