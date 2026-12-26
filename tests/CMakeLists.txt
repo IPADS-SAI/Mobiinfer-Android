@@ -454,6 +454,18 @@ target_compile_features(test-vulkan-uma PRIVATE cxx_std_17)
 llama_test(test-vulkan-uma)
 set_tests_properties(test-vulkan-uma PROPERTIES TIMEOUT 30)
 
+# Exercise actual pinned transfers and dispatches only with a linked Vulkan backend.
+if (TARGET ggml-vulkan AND NOT GGML_BACKEND_DL)
+    add_executable(test-vulkan-uma-async test-vulkan-uma-async.cpp)
+    target_compile_features(test-vulkan-uma-async PRIVATE cxx_std_17)
+    target_link_libraries(test-vulkan-uma-async PRIVATE ggml-vulkan ggml-base)
+    add_test(NAME test-vulkan-uma-async COMMAND test-vulkan-uma-async)
+    add_test(NAME test-vulkan-uma-transfer COMMAND test-vulkan-uma-async)
+    set_tests_properties(test-vulkan-uma-transfer PROPERTIES ENVIRONMENT "GGML_VK_ASYNC_USE_TRANSFER_QUEUE=1")
+    set_tests_properties(test-vulkan-uma-async test-vulkan-uma-transfer PROPERTIES
+        SKIP_RETURN_CODE 77 TIMEOUT 120 RESOURCE_LOCK vulkan)
+endif()
+
 add_executable(test-moe-ready test-moe-ready.cpp)
 target_link_libraries(test-moe-ready PRIVATE Threads::Threads)
 llama_test(test-moe-ready)
