@@ -13,6 +13,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -36,6 +37,78 @@ class ConversationInlineSendTest {
     private val a = ConversationStore.newDraftId()
     private val b = ConversationStore.newDraftId()
     private val kept = (1L..4L).map { ChatMessage.UserMessage(it, "B $it") }
+
+    @Test
+    fun switchingToOnlyExcludedMessagesClearsResidentContext() = checkEmptySwitch(fresh = false)
+
+    @Test
+    fun freshDraftClearsLateImageAfterCancelledPrefill() = checkEmptySwitch(fresh = true)
+
+    // The model must be staged in the isolated install. Pause the inline send
+    // after replay, with real A history but no active inference on the engine.
+    private fun checkEmptySwitch(fresh: Boolean) = withChats { scenario ->
+        val model = LlamaEngine.getSelectedModel(app)
+        assumeTrue(LlamaEngine.modelsExist(app, model))
+        val engine = LlamaEngine.getInstance(app)
+        val bridge = LlamaEngine::class.java.getDeclaredField("serverFirstBridge")
+            .apply { isAccessible = true }.get(engine) as ServerFirstChatBridge
+        val restored = CompletableDeferred<Unit>()
+        val cancelled = ConversationStore.newDraftId()
+        try {
+            if (!fresh) {
+                val excluded = ChatMessage.UserMessage(1L, "Never sent", excludeFromHistory = true)
+                ConversationStore.save(app, cancelled, listOf(excluded))
+                val loaded = ConversationStore.load(app, cancelled)
+                assertEquals(listOf(excluded), loaded)
+                assertTrue(ConversationStore.toHistoryTurns(loaded).isEmpty())
+            }
+            scenario.onActivity { activity ->
+                activity.modelSessionCoordinator.pendingPrompt = "Next turn"
+                activity.modelSessionCoordinator.loadModelThenSend(
+                    replayHistory = { turns ->
+                        engine.restoreConversation(turns)
+                        restored.complete(Unit)
+                        awaitCancellation()
+                    },
+                )
+            }
+            runBlocking { withTimeout(120_000) { restored.await() } }
+            assertTrue(bridge.hasCommittedTurns())
+            scenario.onActivity { activity ->
+                if (fresh) {
+                    // Simulate the native completion during one main-loop iteration.
+                    // StateFlow observers may see only ModelReady.
+                    @Suppress("UNCHECKED_CAST")
+                    val state = LlamaEngine::class.java.getDeclaredField("_state")
+                        .apply { isAccessible = true }.get(engine) as MutableStateFlow<LlamaState>
+                    assertTrue(engine.isReady)
+                    state.value = LlamaState.PrefillingImage
+                    try {
+                        activity.call("openConversation", cancelled, false, true)
+                        bridge.addPendingImage(byteArrayOf(1, 2, 3))
+                    } finally {
+                        state.value = LlamaState.ModelReady
+                    }
+                } else {
+                    bridge.addPendingImage(byteArrayOf(1, 2, 3))
+                    activity.call("openConversation", cancelled, true, false)
+                }
+            }
+            scenario.awaitChat(cancelled)
+            scenario.await("empty history reset") {
+                (field("conversationLoadJob").get(it) as? Job)?.isActive != true &&
+                    field("contextRefreshJob").get(it) == null && engine.isReady &&
+                    (field("etInput").get(it) as EditText).isEnabled
+            }
+            assertFalse(bridge.hasCommittedTurns())
+            assertFalse(bridge.hasPendingImages())
+        } finally {
+            scenario.onActivity { it.call("openConversation", b, false, false) }
+            scenario.awaitChat(b)
+            drainWrites()
+            if (!fresh) ConversationStore.delete(app, cancelled)
+        }
+    }
 
     @Test
     fun backgroundCheckpointDoesNotReplayPendingTurn() = checkHistoryReplay(checkpoint = true)

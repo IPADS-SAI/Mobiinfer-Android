@@ -719,23 +719,9 @@ class MainActivity : AppCompatActivity() {
                     !isBusy() &&
                     !isLoadingConversation
                 ) {
-                    if (isActivityResumed &&
-                        pendingRestore &&
-                        ::engine.isInitialized &&
-                        engine.isReady &&
-                        MainActivityLifecycleGuard.shouldRunObserverContextSync(
-                            engineIsReady = engine.isReady,
-                            engineLoadedModelId = loadedModelId,
-                            selectedModelId = LlamaEngine.getSelectedModel(applicationContext).id,
-                            isInlineModelLoad = isInlineModelLoadActive(),
-                            isQuietReload = isQuietReloadActive(),
-                            isDefaultModelLoad = isDefaultModelLoadActive(),
-                            navigatingInternalActivity = navigatingInternalActivity,
-                            settingsChatSetupPending = engine.hasPendingSettingsChatSetup,
-                        )
-                    ) {
-                        restoreCurrentConversationHistory()
-                    } else if (!etInput.isEnabled) {
+                    val restoring = isActivityResumed &&
+                        restorePendingConversationIfReady(LlamaEngine.getSelectedModel(applicationContext).id)
+                    if (!restoring && !etInput.isEnabled) {
                         enableInput(true)
                     }
                 }
@@ -918,11 +904,17 @@ class MainActivity : AppCompatActivity() {
             )
             messageIdCounter = 1L
             chatAdapter.submitList(messages.toList())
-            pendingRestore = false
-            if (::engine.isInitialized && engine.isReady) {
-                clearEngineContext()
-            } else if (!isBusy()) {
-                enableInput(true)
+            // Cancellation can return before a native turn finishes writing its state.
+            // Keep the reset pending until the resident model is ready again.
+            val state = if (::engine.isInitialized) engine.state.value else null
+            pendingRestore = state is LlamaState.PrefillingImage ||
+                state is LlamaState.ProcessingUserPrompt ||
+                state is LlamaState.Generating ||
+                state is LlamaState.ProcessingSystemPrompt
+            when {
+                pendingRestore -> enableInput(false)
+                state is LlamaState.ModelReady -> clearEngineContext()
+                !isBusy() -> enableInput(true)
             }
             conversationLoadJob = lifecycleScope.launch {
                 val list = withContext(ConversationStore.ioDispatcher) {
@@ -930,6 +922,8 @@ class MainActivity : AppCompatActivity() {
                 }
                 if (loadToken != conversationLoadToken || isDestroyed || isFinishing) return@launch
                 conversationDrawerController.submitList(list, currentConversationId)
+                // A short-lived busy state may be conflated by the state observer.
+                restorePendingConversationIfReady(selectedModel.id)
             }
             return
         }
@@ -971,23 +965,8 @@ class MainActivity : AppCompatActivity() {
             chatAdapter.submitList(messages.toList())
             conversationDrawerController.submitList(list, currentConversationId)
 
-            pendingRestore = restoreContext && loaded.isNotEmpty()
-            if (pendingRestore &&
-                ::engine.isInitialized &&
-                engine.state.value is LlamaState.ModelReady &&
-                MainActivityLifecycleGuard.shouldRunObserverContextSync(
-                    engineIsReady = engine.isReady,
-                    engineLoadedModelId = loadedModelId,
-                    selectedModelId = selectedModel.id,
-                    isInlineModelLoad = isInlineModelLoadActive(),
-                    isQuietReload = isQuietReloadActive(),
-                    isDefaultModelLoad = isDefaultModelLoadActive(),
-                    navigatingInternalActivity = navigatingInternalActivity,
-                    settingsChatSetupPending = engine.hasPendingSettingsChatSetup,
-                )
-            ) {
-                restoreCurrentConversationHistory()
-            } else if (!isBusy()) {
+            pendingRestore = restoreContext
+            if (!restorePendingConversationIfReady(selectedModel.id) && !isBusy()) {
                 enableInput(true)
             }
         }
@@ -1002,6 +981,23 @@ class MainActivity : AppCompatActivity() {
     private fun persistCurrentConversation() = conversationDrawerController.persistCurrent()
 
     private fun persistDuringStreaming() = conversationDrawerController.persistDuringStreaming()
+
+    private fun restorePendingConversationIfReady(selectedModelId: String): Boolean {
+        if (!pendingRestore || !::engine.isInitialized ||
+            !MainActivityLifecycleGuard.shouldRunObserverContextSync(
+                engineIsReady = engine.isReady,
+                engineLoadedModelId = loadedModelId,
+                selectedModelId = selectedModelId,
+                isInlineModelLoad = isInlineModelLoadActive(),
+                isQuietReload = isQuietReloadActive(),
+                isDefaultModelLoad = isDefaultModelLoadActive(),
+                navigatingInternalActivity = navigatingInternalActivity,
+                settingsChatSetupPending = engine.hasPendingSettingsChatSetup,
+            )
+        ) return false
+        restoreCurrentConversationHistory()
+        return true
+    }
 
     private fun restoreCurrentConversationHistory() {
         val id = currentConversationId ?: return
@@ -1025,12 +1021,9 @@ class MainActivity : AppCompatActivity() {
                 }
                 val toolSchemas = agentToolsCoordinator.composeToolSchemasJson(toolEnabled)
                 if (turns.isEmpty()) {
-                    val applied = engine.appliedSystemPrompt
-                    val expected = expectedChatSystemPrompt()
-                    if (applied != null && applied != expected) {
-                        engine.resetContextWithSystemPrompt(chatSystemPrompt(), toolEnabled, toolSchemas)
-                        CriticalLog.log("chat", "empty restore refreshed stale system prompt")
-                    }
+                    // A saved chat may contain only excluded turns. The previous chat's
+                    // messages and pending media must go even when the system prompt matches.
+                    engine.resetContextWithSystemPrompt(chatSystemPrompt(), toolEnabled, toolSchemas)
                     return@launch
                 }
                 engine.resetAndRestoreConversation(
@@ -2068,20 +2061,8 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
-        if (!prepareChatAfterSettingsLoad() &&
-            pendingRestore &&
-            MainActivityLifecycleGuard.shouldRunObserverContextSync(
-                engineIsReady = engine.isReady,
-                engineLoadedModelId = loadedModelId,
-                selectedModelId = selectedOnResume.id,
-                isInlineModelLoad = isInlineModelLoadActive(),
-                isQuietReload = isQuietReloadActive(),
-                isDefaultModelLoad = isDefaultModelLoadActive(),
-                navigatingInternalActivity = navigatingInternalActivity,
-                settingsChatSetupPending = engine.hasPendingSettingsChatSetup,
-            )
-        ) {
-            restoreCurrentConversationHistory()
+        if (!prepareChatAfterSettingsLoad()) {
+            restorePendingConversationIfReady(selectedOnResume.id)
         }
     }
 
