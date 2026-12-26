@@ -290,7 +290,8 @@ static int run_block_pick_emit_case(
         uint32_t n_batch,
         uint32_t t_rem,
         bool force_picks,
-        bool shape_3d_dst) {
+        bool shape_3d_dst,
+        uint32_t tile_cols_override) {
     const uint32_t n_blocks = (n_kv + r - 1u) / r;
     const uint32_t n_top    = (width + r - 1u) / r + 1u;
 
@@ -380,7 +381,7 @@ static int run_block_pick_emit_case(
     };
     const uint32_t kernel_type = force_picks ? HTP_TOP_K_MASK_KERNEL_PICKS : HTP_TOP_K_MASK_KERNEL_ROWS;
     const uint32_t kp_nhvx     = force_picks ? 4u : (n_batch < 4u ? n_batch : 4u);
-    const uint32_t tile_cols   = hex_round_up(n_kv, 64);
+    const uint32_t tile_cols   = tile_cols_override ? tile_cols_override : hex_round_up(n_kv, 64);
     struct htp_top_k_mask_vtcm_layout L;
     htp_top_k_mask_vtcm_layout_build(&L, &S, kernel_type, kp_nhvx, tile_cols);
 
@@ -556,10 +557,16 @@ int main(void) {
     fails += run_case("qwen4_tail_f16_rows",      true,  2300, 2051, 5, 1, 5, 1, 1024, false);
     fails += run_case("qwen4_tail_f16_picks",     true,  2300, 2051, 1, 1, 1, 1, 0,    true);
     // 6. BLOCK_PICK + EMIT_TOPK parity (ROWS + PICKS, t_rem=0..3, [1,w,B] & [w,B] dsts[1])
-    fails += run_block_pick_emit_case("bp_emit_rows_trem0_3d",  4096, 4, 2051, 7, 0, false, true);
-    fails += run_block_pick_emit_case("bp_emit_rows_trem2_3d",  4096, 4, 2051, 7, 2, false, true);
-    fails += run_block_pick_emit_case("bp_emit_picks_trem3_3d", 4096, 4, 2051, 1, 3, true,  true);
-    fails += run_block_pick_emit_case("bp_emit_rows_trem1_2d",  3072, 4, 2048, 6, 1, false, false);
+    fails += run_block_pick_emit_case("bp_emit_rows_trem0_3d",   4096,  4, 2051, 7, 0, false, true,  0);
+    fails += run_block_pick_emit_case("bp_emit_rows_trem2_3d",   4096,  4, 2051, 7, 2, false, true,  0);
+    fails += run_block_pick_emit_case("bp_emit_picks_trem3_3d",  4096,  4, 2051, 1, 3, true,  true,  0);
+    fails += run_block_pick_emit_case("bp_emit_rows_trem1_2d",   3072,  4, 2048, 6, 1, false, false, 0);
+    // 7. 16K/32K EMIT_TOPK (single-DMA VTCM staging) + column-tiled ct>0 + r=2 fallback
+    fails += run_block_pick_emit_case("bp_emit_16k_rows_trem3", 16384,  4, 2051, 7, 3, false, true,  0);
+    fails += run_block_pick_emit_case("bp_emit_32k_rows_trem1", 32768,  4, 2051, 7, 1, false, true,  0);
+    fails += run_block_pick_emit_case("bp_emit_32k_picks_tr2",  32768,  4, 2051, 1, 2, true,  true,  0);
+    fails += run_block_pick_emit_case("bp_emit_rows_tiled_ct",   4096,  4, 2051, 6, 2, false, true,  1024);
+    fails += run_block_pick_emit_case("bp_emit_r2_fallback",     2048,  2, 1025, 5, 1, false, true,  0);
 
     printf("\ntest-top-k-mask-sim: %s (%d failure(s))\n", fails ? "FAIL" : "PASS", fails);
     return fails ? 1 : 0;

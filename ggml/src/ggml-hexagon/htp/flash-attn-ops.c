@@ -1156,7 +1156,9 @@ static __attribute__((noinline)) uint32_t fa_scan_compact_sparse_runs(
         n_kv_blocks > 1u && n_kv_blocks <= FA_MAX_KV_BLOCKS &&
         ((Bc & 63u) == 0u) && max_stripe_cols >= Bc;
     if (can_emit_blocks) {
-        max_stripe_cols = (max_stripe_cols / Bc) * Bc;
+        if (nek1 > max_stripe_cols) {
+            max_stripe_cols = (max_stripe_cols / Bc) * Bc;
+        }
         memset(out_block_all_zero, 0, ((size_t) ((n_kv_blocks + 31u) >> 5)) * sizeof(uint32_t));
     }
 
@@ -6069,7 +6071,9 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
             // budget so 4K-23K dense/moderate-sparsity prefill stays 100% regression-free.
             const uint32_t target_sub_br     = hex_smin(macro_n_rows_q, hex_smax(4u, 128u / G));
             const uint32_t n_sub             = (macro_n_rows_q + target_sub_br - 1u) / target_sub_br;
-            const uint32_t budget_pct        = (n_sub <= 1u) ? 75u : ((n_sub == 2u) ? 45u : 35u);
+            // For sub-split wide prefill (n_sub > 1), keep n_sub * budget_pct <= ~84% so sparse
+            // sub-blocks strictly beat a single merged dense macro-block (zero KV amplification).
+            const uint32_t budget_pct        = (n_sub <= 1u) ? 75u : ((n_sub == 2u) ? 40u : ((n_sub == 3u) ? 28u : 20u));
             // Decode/verify gap bridging (100% lossless; bridged -inf mask entries stay -inf):
             // - < 6K: 0 so 2048-token QSA masks (~50%-67% active) never bloat past the 75% sparse budget.
             // - >= 6K: bridge 1 inactive block-4 (4 tokens) to cut LPDDR5X scatter-DMA descriptors
@@ -6087,7 +6091,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
                 uint32_t n_active_blocks = factx.n_kv_blocks;
                 if (try_sparse_macro) {
                     const uint32_t sub_rows_q       = hex_smin(target_sub_br, n_rows_q);
-                    const bool     same_q_span      = (sub_rows_q == n_rows_q) || (q_start > q_macro);
+                    const bool     same_q_span      = (sub_rows_q == n_rows_q);
                     size_t         chunk_mask_elems = 0;
                     __fp16 *       sparse_mask_base = NULL;
                     const uint32_t n_chunks         = fa_scan_compact_sparse_runs(
@@ -6117,9 +6121,8 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
                         q_start += sub_rows_q;
                         continue;
                     }
-                    if (q_start > q_macro) {
-                        n_rows_q = sub_rows_q;
-                    }
+                    // On bailout, keep n_rows_q = remaining macro-block rows so dense runs ONCE
+                    // instead of scanning all KV separately per sub-block.
                 }
 
                 if (mask_buf_dirty) {

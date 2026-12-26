@@ -2420,6 +2420,16 @@ bool MoeRuntime::start() {
         ++attempts;
         const auto attempt_tp = steady_clock::now();
         impl->server = std::make_unique<server_context>();
+        if (!impl->params.moe_experts.empty() && impl->params.n_ctx_checkpoints > 0) {
+            const auto & probe = impl->memory_probe;
+            const auto wm = mobiinfer::resolve_default_chunk_watermarks(probe.phys_ram_bytes, probe.kv_streaming);
+            const int32_t reserve = impl->chunk_paging_active
+                ? mobiinfer::android_env_get_int_bounded("LLAMA_MOE_CHUNK_SHRINK_LOW_MB", wm.shrink_low_mb, 1, 65536)
+                : wm.shrink_low_mb;
+            impl->server->set_checkpoint_budget_cb([reserve]() {
+                return mobiinfer::prompt_checkpoint_budget_bytes(mobiinfer::read_proc_mem_available_mb(), reserve);
+            });
+        }
         impl->server->set_kv_diag_log_cb([](const char * line) {
             if (line && line[0] != '\0') {
                 LOGi("%s", line);

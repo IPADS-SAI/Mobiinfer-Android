@@ -1293,6 +1293,11 @@ struct common_prompt_checkpoint {
             llama_pos pos_min,
             llama_pos pos_max);
 
+    // Opportunistic RAM history only. Mandatory speculative rollback uses
+    // update_tgt/update_dft and must never be silently skipped.
+    bool try_save_prompt(
+            llama_context * tgt, llama_context * dft, llama_seq_id seq_id, size_t max_bytes);
+
     void update_tgt(
             llama_context * ctx,
             llama_seq_id seq_id,

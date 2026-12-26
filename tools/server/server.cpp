@@ -6019,7 +6019,7 @@ int main(int argc, char ** argv) {
             
             // 3. 重置状态变量
             ctx_server.octx->n_past = 0;
-            ctx_server.octx->tts_all_generated_tokens.clear();
+            ctx_server.octx->clear_tts_history();
             ctx_server.octx->break_event = false;
             ctx_server.octx->current_turn_ended = false;
             ctx_server.octx->llm_generation_done = false;
@@ -6174,7 +6174,7 @@ int main(int argc, char ** argv) {
             // 4. 重置状态变量
             ctx_server.octx->n_past = 0;
             ctx_server.octx->n_keep = 0;
-            ctx_server.octx->tts_all_generated_tokens.clear();
+            ctx_server.octx->clear_tts_history();
             ctx_server.octx->break_event = false;
             ctx_server.octx->current_turn_ended = false;
             ctx_server.octx->llm_generation_done = false;

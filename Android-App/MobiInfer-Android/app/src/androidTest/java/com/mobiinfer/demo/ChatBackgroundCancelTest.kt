@@ -37,7 +37,8 @@ import java.util.concurrent.atomic.AtomicReference
  * - streaming generation cancelled by Activity background must unwind once,
  * - returning to foreground allows a clean resubmit without stale tokens or overlap,
  * - the split-screen callback is the control and must not cancel the stream,
- * - repeated cancel/destroy calls must remain no-ops rather than duplicate teardown.
+ * - activity recreation restores the interrupted and completed replies exactly once,
+ * - repeated cancel/destroy calls must remain no-ops.
  *
  * The streaming case needs an awake, unlocked display and installed app model weights.
  * Missing model weights skip the device case. Pressure queue lifecycle behavior
@@ -140,24 +141,23 @@ class ChatBackgroundCancelTest {
 
             // 2) Activity-driven stream: split-screen control, background cancel, foreground resubmit.
             scenario = ActivityScenario.launch(MainActivity::class.java)
-            waitFor(30_000L, "MainActivity ready with loaded engine") {
-                scenario!!.withActivity { activity ->
-                    engine.isReady &&
-                        activity.findViewById<View>(R.id.et_input).isEnabled
-                }
+            waitFor(30_000L, "MainActivity resumed with a loaded engine on an awake, unlocked device") {
+                scenario!!.state == Lifecycle.State.RESUMED &&
+                    scenario!!.withActivity { activity ->
+                        engine.isReady && activity.findViewById<View>(R.id.et_input).isEnabled
+                    }
             }
-            assertEquals(
-                "Wake and unlock the test device before starting the background cancellation case",
-                Lifecycle.State.RESUMED,
-                scenario!!.state,
-            )
-            val newId = checkNotNull(ConversationStore.currentId(context)) {
-                "Expected MainActivity to select its test conversation"
+            // The fresh draft lives in the activity until the first message.
+            // The persisted index may still refer to an unrelated older chat.
+            val newId = scenario!!.withActivity { activity ->
+                checkNotNull(readField(activity, "currentConversationId") as? String)
             }
-            check(newId !in existingIds && newId != originalId && ConversationStore.load(context, newId).isEmpty()) {
-                "Expected an empty, newly created test conversation"
+            check(ConversationStore.isValidConversationId(newId) && newId !in existingIds && newId != originalId) {
+                "Expected a new draft owned by this test"
             }
             testConversationId = newId
+            assertEquals("Empty draft must not replace history", originalId, ConversationStore.currentId(context))
+            assertTrue("Empty draft must not enter history", ConversationStore.list(context).none { it.id == newId })
             val aiBaseCount = aiMessages(scenario!!).size
             sendUiPrompt(
                 scenario!!,
@@ -198,6 +198,12 @@ class ChatBackgroundCancelTest {
             waitFor(30_000L, "background cancellation to complete") {
                 engine.state.value is LlamaState.ModelReady &&
                     !aiMessages(scenario!!).single { it.id == firstId }.isGenerating
+            }
+            // onStop queues a save. Read on the same dispatcher after it, then
+            // verify the interrupted turn belongs to this draft.
+            runBlocking(ConversationStore.ioDispatcher) {
+                assertEquals(newId, ConversationStore.currentId(context))
+                assertTrue(ConversationStore.load(context, newId).isNotEmpty())
             }
             val aiAfterCancel = aiMessages(scenario!!)
             assertEquals("background cancel must not add messages", aiBaseCount + 1, aiAfterCancel.size)
@@ -246,6 +252,21 @@ class ChatBackgroundCancelTest {
             assertEquals(LlamaState.ModelReady, engine.state.value)
 
             // Destroy once via Activity.onDestroy; repeated destroy must be a no-op.
+            // A configuration change must restore the same conversation, with
+            // neither a duplicate assistant row nor a stale generation job.
+            scenario!!.recreate()
+            waitFor(30_000L, "both replies restored after activity recreation") {
+                scenario!!.state == Lifecycle.State.RESUMED && engine.isReady &&
+                    aiMessages(scenario!!).size == secondBaseCount + 1 &&
+                    scenario!!.withActivity { it.findViewById<View>(R.id.et_input).isEnabled }
+            }
+            val restored = aiMessages(scenario!!)
+            assertEquals(newId, scenario!!.withActivity { readField(it, "currentConversationId") })
+            assertEquals(listOf(firstId, secondId), restored.map { it.id })
+            assertEquals(listOf(textAfterCancel, second.text), restored.map { it.text })
+            assertFalse(restored.any { it.isGenerating })
+            assertEquals("Restored history must keep the model usable", LlamaState.ModelReady, engine.state.value)
+
             scenario!!.withActivity { it.finish() }
             scenario!!.close()
             scenario = null
@@ -259,8 +280,12 @@ class ChatBackgroundCancelTest {
             scenario?.let { runCatching { it.close() } }
             stateScope.cancel()
             testConversationId?.let { id ->
-                ConversationStore.delete(context, id)
-                originalId?.let { ConversationStore.setCurrentId(context, it) }
+                // Finish pending writes before deletion so a late onStop save
+                // cannot recreate the test conversation after cleanup.
+                runBlocking(ConversationStore.ioDispatcher) {
+                    ConversationStore.delete(context, id)
+                    originalId?.let { ConversationStore.setCurrentId(context, it) }
+                }
             }
         }
     }
