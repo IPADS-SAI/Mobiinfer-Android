@@ -16,8 +16,9 @@ for both PR CI debug APKs and full release/debug channel APKs):
         segment and every PT_LOAD segment must have power-of-2 p_align >= 16384
         (0x4000, Android 15+ 16 KB page size).
       * Every Hexagon DSP skel (libggml-htp-*.so) must be ELF32 EM_QDSP6 (164),
-        ET_DYN=3, with valid program header table and matching low-byte e_flags ISA
-        (e.g. 0x81 for v81) whenever named with a version suffix.
+        ET_DYN=3, with valid program header table, matching low-byte e_flags ISA
+        (e.g. 0x81 for v81) whenever named with a version suffix, and matching
+        DT_SONAME == filename whenever ELF section headers are present.
 """
 from __future__ import annotations
 
@@ -69,7 +70,90 @@ ET_DYN = 3
 EM_QDSP6 = 164
 EM_AARCH64 = 183
 PT_LOAD = 1
+SHT_STRTAB = 3
+SHT_DYNAMIC = 6
+DT_NULL = 0
+DT_SONAME = 14
 DEFAULT_MIN_ALIGN = 16384  # 0x4000 (16 KB)
+
+
+def parse_elf32_soname(data: bytes) -> Tuple[Optional[str], bool, Optional[str]]:
+    """Parse DT_SONAME from an ELF32 binary's SHT_DYNAMIC section if section headers exist.
+
+    Returns (soname, has_section_headers, error_message).
+    When an ELF32 fixture/binary has e_shnum == 0 (no section headers), returns
+    (None, False, None) so minimal synthetic stubs remain compatible while real
+    built Hexagon DSP skeletons (which always carry section headers) are strictly
+    checked for DT_SONAME == filename.
+    """
+    if len(data) < 52 or data[:4] != ELF_MAGIC:
+        return None, False, "not a valid ELF binary"
+    if data[4] != ELFCLASS32:
+        return None, False, f"expected ELF32 for DT_SONAME parse, got class={data[4]}"
+    ei_data = data[5]
+    if ei_data == ELFDATA2LSB:
+        endian = "<"
+    elif ei_data == ELFDATA2MSB:
+        endian = ">"
+    else:
+        return None, False, f"invalid ELF endianness byte: {ei_data}"
+
+    e_shoff = struct.unpack_from(endian + "I", data, 32)[0]
+    e_shentsize, e_shnum = struct.unpack_from(endian + "HH", data, 46)
+    if e_shoff == 0 or e_shnum == 0:
+        return None, False, None
+    if e_shentsize < 40:
+        return None, True, f"unexpected ELF32 e_shentsize={e_shentsize} (< 40)"
+    sh_end = e_shoff + e_shentsize * e_shnum
+    if sh_end > len(data):
+        return None, True, f"section header table extends past EOF ({sh_end} > {len(data)})"
+
+    dyn_off: Optional[int] = None
+    dyn_sz: Optional[int] = None
+    dyn_link: Optional[int] = None
+    for i in range(e_shnum):
+        off = e_shoff + i * e_shentsize
+        sh_type, _flags, _addr, sh_offset, sh_size, sh_link = struct.unpack_from(
+            endian + "IIIIII", data, off + 4
+        )
+        if sh_type == SHT_DYNAMIC:
+            dyn_off, dyn_sz, dyn_link = sh_offset, sh_size, sh_link
+            break
+
+    if dyn_off is None or dyn_sz is None or dyn_link is None:
+        return None, True, "ELF32 shared object missing SHT_DYNAMIC section"
+    if dyn_sz < 8 or dyn_off + dyn_sz > len(data):
+        return None, True, f"invalid SHT_DYNAMIC bounds (off={dyn_off}, size={dyn_sz})"
+    if dyn_link >= e_shnum:
+        return None, True, f"SHT_DYNAMIC sh_link out of range ({dyn_link} >= {e_shnum})"
+
+    str_hdr = e_shoff + dyn_link * e_shentsize
+    str_type, _sflags, _saddr, str_off, str_sz = struct.unpack_from(
+        endian + "IIIII", data, str_hdr + 4
+    )
+    if str_type != SHT_STRTAB:
+        return None, True, f"SHT_DYNAMIC sh_link section is not SHT_STRTAB (sh_type={str_type})"
+    if str_sz == 0 or str_off + str_sz > len(data):
+        return None, True, f"invalid SHT_STRTAB bounds (off={str_off}, size={str_sz})"
+
+    soname_off: Optional[int] = None
+    for pos in range(dyn_off, dyn_off + dyn_sz - 7, 8):
+        tag, val = struct.unpack_from(endian + "II", data, pos)
+        if tag == DT_NULL:
+            break
+        if tag == DT_SONAME:
+            soname_off = val
+            break
+
+    if soname_off is None:
+        return None, True, "ELF32 shared object missing DT_SONAME entry"
+    if soname_off >= str_sz:
+        return None, True, f"DT_SONAME offset {soname_off} out of range (strtab size={str_sz})"
+
+    end = data.find(b"\x00", str_off + soname_off, str_off + str_sz)
+    if end <= str_off + soname_off:
+        return None, True, "empty or unterminated DT_SONAME string"
+    return data[str_off + soname_off : end].decode("utf-8", errors="replace"), True, None
 
 
 def parse_elf_details(
@@ -241,6 +325,16 @@ def validate_apk_packaging(
                         errors.append(
                             f"{name}: wrong Hexagon ISA e_flags low byte: "
                             f"0x{actual_isa:02x} (expected 0x{expected_isa:02x})"
+                        )
+                        continue
+                soname, has_shdrs, soname_err = parse_elf32_soname(raw)
+                if has_shdrs:
+                    if soname_err is not None:
+                        errors.append(f"{name}: {soname_err}")
+                        continue
+                    if soname != name:
+                        errors.append(
+                            f"{name}: DT_SONAME mismatch: {soname!r} (expected {name!r})"
                         )
                         continue
                 stats["dsp_skel_count"] += 1

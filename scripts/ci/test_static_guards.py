@@ -1596,6 +1596,93 @@ jbyte * raw = env->GetByteArrayElements(arr, nullptr);
                 [],
             )
 
+    def test_sdcpp_patch_raw_getenv_and_wire_protocol_abi_bump(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            patch_rel = "patches/sdcpp/102-test-getenv.patch"
+            patch_lines = [
+                "diff --git a/ggml/src/ggml-hexagon/ggml-hexagon.cpp b/ggml/src/ggml-hexagon/ggml-hexagon.cpp",
+                "--- a/ggml/src/ggml-hexagon/ggml-hexagon.cpp",
+                "+++ b/ggml/src/ggml-hexagon/ggml-hexagon.cpp",
+                "@@ -10,2 +10,8 @@",
+                " // context",
+                '+    const char * v = getenv("BAR");',
+                '+    // comment mentioning getenv("y")',
+                '+    const char * ok_v = getenv("OK_BAR"); // ci-allow-env: justified',
+                "diff --git a/ggml/src/ggml-hexagon/ggml-hexagon-sd-config.h b/ggml/src/ggml-hexagon/ggml-hexagon-sd-config.h",
+                "--- a/ggml/src/ggml-hexagon/ggml-hexagon-sd-config.h",
+                "+++ b/ggml/src/ggml-hexagon/ggml-hexagon-sd-config.h",
+                "@@ -1,1 +1,2 @@",
+                '+    const char * cfg = getenv("SD_CFG");',
+            ]
+            hits = self._run_diff(root, patch_rel, "\n".join(patch_lines) + "\n", 1, patch_lines)
+            self.assertEqual([h.rule for h in hits], ["diff_no_raw_getenv"])
+
+            wire_rel = "patches/sdcpp/102-test-wire.patch"
+            # Wire-protocol struct edit without ABI bump -> FAIL
+            bad_wire = [
+                "diff --git a/ggml/src/ggml-hexagon/htp/binary-ops.h b/ggml/src/ggml-hexagon/htp/binary-ops.h",
+                "--- a/ggml/src/ggml-hexagon/htp/binary-ops.h",
+                "+++ b/ggml/src/ggml-hexagon/htp/binary-ops.h",
+                "@@ -10,2 +10,3 @@",
+                " struct htp_binary_kernel_params {",
+                "+    uint32_t extra_field;",
+                " };",
+            ]
+            hits_bad = self._run_diff(root, wire_rel, "\n".join(bad_wire) + "\n", 1, bad_wire)
+            self.assertEqual([h.rule for h in hits_bad], ["diff_sdcpp_wire_abi_bump"])
+
+            # Same wire-protocol edit WITH ABI version bump 1u -> 2u -> PASS
+            good_wire = bad_wire + [
+                "diff --git a/ggml/src/ggml-hexagon/htp/htp-ops.h b/ggml/src/ggml-hexagon/htp/htp-ops.h",
+                "--- a/ggml/src/ggml-hexagon/htp/htp-ops.h",
+                "+++ b/ggml/src/ggml-hexagon/htp/htp-ops.h",
+                "@@ -299,3 +299,3 @@",
+                "-#define HTP_IMG_IFACE_ABI_VERSION 1u",
+                "+#define HTP_IMG_IFACE_ABI_VERSION 2u",
+            ]
+            self.assertEqual(
+                self._run_diff(root, wire_rel, "\n".join(good_wire) + "\n", 1, good_wire),
+                [],
+            )
+
+            # ABI version downgrade 2u -> 1u -> FAIL
+            downgrade = [
+                "diff --git a/ggml/src/ggml-hexagon/htp/htp-ops.h b/ggml/src/ggml-hexagon/htp/htp-ops.h",
+                "--- a/ggml/src/ggml-hexagon/htp/htp-ops.h",
+                "+++ b/ggml/src/ggml-hexagon/htp/htp-ops.h",
+                "@@ -299,3 +299,3 @@",
+                "-#define HTP_IMG_IFACE_ABI_VERSION 2u",
+                "+#define HTP_IMG_IFACE_ABI_VERSION 1u",
+            ]
+            hits_down = self._run_diff(root, wire_rel, "\n".join(downgrade) + "\n", 1, downgrade)
+            self.assertEqual([h.rule for h in hits_down], ["diff_sdcpp_wire_abi_bump"])
+
+            # Standalone ABI bump 1u -> 2u with no other wire changes -> PASS
+            bump_only = [
+                "diff --git a/ggml/src/ggml-hexagon/htp/htp-ops.h b/ggml/src/ggml-hexagon/htp/htp-ops.h",
+                "--- a/ggml/src/ggml-hexagon/htp/htp-ops.h",
+                "+++ b/ggml/src/ggml-hexagon/htp/htp-ops.h",
+                "@@ -299,3 +299,3 @@",
+                "-#define HTP_IMG_IFACE_ABI_VERSION 1u",
+                "+#define HTP_IMG_IFACE_ABI_VERSION 2u",
+            ]
+            self.assertEqual(
+                self._run_diff(root, wire_rel, "\n".join(bump_only) + "\n", 1, bump_only),
+                [],
+            )
+
+            # IDL modification without ABI bump -> FAIL
+            bad_idl = [
+                "diff --git a/ggml/src/ggml-hexagon/htp/htp_iface.idl b/ggml/src/ggml-hexagon/htp/htp_iface.idl",
+                "--- a/ggml/src/ggml-hexagon/htp/htp_iface.idl",
+                "+++ b/ggml/src/ggml-hexagon/htp/htp_iface.idl",
+                "@@ -10,1 +10,2 @@",
+                "+    AEEResult new_method(in uint32 arg);",
+            ]
+            hits_idl = self._run_diff(root, wire_rel, "\n".join(bad_idl) + "\n", 1, bad_idl)
+            self.assertEqual([h.rule for h in hits_idl], ["diff_sdcpp_wire_abi_bump"])
+
     def test_cli_main_passes_on_clean_repo(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

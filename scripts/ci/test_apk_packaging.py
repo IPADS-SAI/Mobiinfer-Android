@@ -74,6 +74,53 @@ def _make_elf32_qdsp6(isa: int = 0x85) -> bytes:
     return ehdr + phdr
 
 
+def _make_elf32_qdsp6_with_soname(isa: int, soname: str | None) -> bytes:
+    """Build an ELF32 Hexagon DSP skel with SHT_DYNAMIC + SHT_STRTAB and optional DT_SONAME."""
+    ehdr_size = 52
+    phentsize = 32
+    shentsize = 40
+    strtab = b"\x00" + (soname.encode("utf-8") + b"\x00" if soname is not None else b"unused\x00")
+    dyn_entries = []
+    if soname is not None:
+        dyn_entries.append(struct.pack("<II", apk_check.DT_SONAME, 1))
+    dyn_entries.append(struct.pack("<II", apk_check.DT_NULL, 0))
+    dyn = b"".join(dyn_entries)
+
+    ph_off = ehdr_size
+    str_off = ph_off + phentsize
+    dyn_off = str_off + len(strtab)
+    pad = (-dyn_off) % 4
+    dyn_off += pad
+    sh_off = dyn_off + len(dyn)
+
+    e_ident = bytes([0x7F, ord("E"), ord("L"), ord("F"), 1, 1, 1, 0]) + b"\x00" * 8
+    ehdr = e_ident + struct.pack(
+        "<HHIIIIIHHHHHH",
+        3,                   # e_type = ET_DYN
+        apk_check.EM_QDSP6,  # e_machine = EM_QDSP6 (164)
+        1,                   # e_version
+        0,                   # e_entry
+        ph_off,              # e_phoff
+        sh_off,              # e_shoff
+        isa,                 # e_flags
+        ehdr_size,           # e_ehsize
+        phentsize,           # e_phentsize
+        1,                   # e_phnum
+        shentsize,           # e_shentsize
+        3,                   # e_shnum (NULL, STRTAB, DYNAMIC)
+        0,                   # e_shstrndx
+    )
+    phdr = struct.pack("<IIIIIIII", apk_check.PT_LOAD, 0, 0, 0, sh_off, sh_off, 5, 4096)
+    sh_null = b"\x00" * shentsize
+    sh_strtab = struct.pack(
+        "<IIIIIIIIII", 0, apk_check.SHT_STRTAB, 0, 0, str_off, len(strtab), 0, 0, 1, 0
+    )
+    sh_dyn = struct.pack(
+        "<IIIIIIIIII", 0, apk_check.SHT_DYNAMIC, 0, 0, dyn_off, len(dyn), 1, 0, 4, 8
+    )
+    return ehdr + phdr + strtab + (b"\x00" * pad) + dyn + sh_null + sh_strtab + sh_dyn
+
+
 def _build_full_release_entries() -> dict[str, bytes]:
     entries = {
         f"lib/arm64-v8a/{name}": _make_elf64_aarch64([0x4000, 0x4000])
@@ -217,6 +264,43 @@ class ApkPackagingTests(unittest.TestCase):
             errors, _ = apk_check.validate_apk_packaging(apk)
             self.assertEqual(len(errors), 4)
             self.assertTrue(any("libggml-htp-v85.so" in e and "ELF32" in e for e in errors))
+
+    def test_htp_skel_dt_soname_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            # Matching DT_SONAME passes for both main and imagegen skels.
+            good_entries = _build_full_release_entries()
+            good_entries["lib/arm64-v8a/libggml-htp-v81.so"] = _make_elf32_qdsp6_with_soname(
+                0x81, "libggml-htp-v81.so"
+            )
+            good_entries["lib/arm64-v8a/libggml-htp-img-v81.so"] = _make_elf32_qdsp6_with_soname(
+                0x81, "libggml-htp-img-v81.so"
+            )
+            apk_good = _build_apk(Path(td) / "good-soname.apk", good_entries)
+            errs_good, _ = apk_check.validate_apk_packaging(apk_good, full_release=True)
+            self.assertEqual(errs_good, [])
+
+            # Renamed libggml-htp-v81.so packaged as libggml-htp-img-v81.so must FAIL!
+            bad_soname = dict(good_entries)
+            bad_soname["lib/arm64-v8a/libggml-htp-img-v81.so"] = _make_elf32_qdsp6_with_soname(
+                0x81, "libggml-htp-v81.so"
+            )
+            apk_bad = _build_apk(Path(td) / "bad-soname.apk", bad_soname)
+            errs_bad, _ = apk_check.validate_apk_packaging(apk_bad, full_release=True)
+            self.assertEqual(len(errs_bad), 1)
+            self.assertIn("libggml-htp-img-v81.so", errs_bad[0])
+            self.assertIn("DT_SONAME mismatch", errs_bad[0])
+            self.assertIn("libggml-htp-v81.so", errs_bad[0])
+
+            # SHT_DYNAMIC without DT_SONAME must FAIL!
+            missing_soname = dict(good_entries)
+            missing_soname["lib/arm64-v8a/libggml-htp-img-v79.so"] = _make_elf32_qdsp6_with_soname(
+                0x79, None
+            )
+            apk_missing = _build_apk(Path(td) / "missing-soname.apk", missing_soname)
+            errs_missing, _ = apk_check.validate_apk_packaging(apk_missing, full_release=True)
+            self.assertEqual(len(errs_missing), 1)
+            self.assertIn("libggml-htp-img-v79.so", errs_missing[0])
+            self.assertIn("missing DT_SONAME", errs_missing[0])
 
     def test_corrupt_zip_entry_handled_cleanly(self) -> None:
         with tempfile.TemporaryDirectory() as td:
