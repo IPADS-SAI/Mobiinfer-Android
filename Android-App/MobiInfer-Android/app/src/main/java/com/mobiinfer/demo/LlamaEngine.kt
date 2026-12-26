@@ -1015,6 +1015,7 @@ class LlamaEngine private constructor(
     private external fun nativePressureHandledAtMs(): Long
     private external fun nativePressureCancel()
     private external fun nativeMoeStats(): String
+    private external fun nativeSetFilesDir(filesDir: String)
     private external fun nativeSetCacheDir(cacheDir: String)
     private external fun nativeConfigureKvSnapshots(snapshotDir: String, enabled: Boolean, maxBytes: Long)
     private external fun nativeGetKvSnapshotStats(): LongArray
@@ -1120,6 +1121,8 @@ class LlamaEngine private constructor(
                 CpuFeatures.preloadBestGgmlCpu()
 
                 System.loadLibrary("mobiinfer")
+                runCatchingNonCancellation { nativeSetFilesDir(context.filesDir.absolutePath) }
+                    .onFailure { Log.w(TAG, "Failed to register native files dir", it) }
                 runCatchingNonCancellation { nativeSetCacheDir(context.cacheDir.absolutePath) }
                     .onFailure { Log.w(TAG, "Failed to register native cache dir", it) }
 

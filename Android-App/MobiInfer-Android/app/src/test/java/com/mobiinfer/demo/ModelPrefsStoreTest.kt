@@ -715,6 +715,7 @@ class ModelPrefsStoreTest {
             "nativePressureHandledAtMs" to emptyList(),
             "nativePressureCancel" to emptyList(),
             "nativeMoeStats" to emptyList(),
+            "nativeSetFilesDir" to listOf(String::class.java),
             "nativeSetCacheDir" to listOf(String::class.java),
             "nativeConfigureKvSnapshots" to listOf(String::class.java, Boolean::class.javaPrimitiveType, Long::class.javaPrimitiveType),
             "nativeGetKvSnapshotStats" to emptyList(),

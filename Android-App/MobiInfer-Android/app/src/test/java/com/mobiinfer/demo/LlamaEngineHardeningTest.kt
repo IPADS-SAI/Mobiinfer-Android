@@ -218,8 +218,8 @@ class LlamaEngineHardeningTest {
     }
 
     @Test
-    fun llamaEnginePreservesExact57NativeJniContract() {
+    fun llamaEnginePreservesExact58NativeJniContract() {
         val nativeCount = LlamaEngine::class.java.declaredMethods.count { Modifier.isNative(it.modifiers) }
-        assertEquals("LlamaEngine JNI external fun count must stay exactly 57", 57, nativeCount)
+        assertEquals("LlamaEngine JNI external fun count must stay exactly 58", 58, nativeCount)
     }
 }
