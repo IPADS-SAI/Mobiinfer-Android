@@ -1620,10 +1620,12 @@ ggml_tensor * llm_graph_context::build_expert_lookahead(const llama_model & mode
         return layer >= 0 && layer < eff_end && model.layers[(size_t) layer].ffn_gate_inp != nullptr;
     };
     const bool valid_source = router_input != nullptr && has_router(il);
+    const bool uncropped_cur = valid_source && router_input->ne[1] == (int64_t) ubatch.n_tokens;
+    const bool uncropped_all = (n_outputs == ubatch.n_tokens);
     const bool cur_layer_dsp_fastpath =
         moe_slots && (moe_slots->layer_full_resident_identity(il) ||
                       moe_slots->layer_dsp_slot_table(il, (int) ubatch.n_tokens) != nullptr ||
-                      moe_slots->layer_dsp_stage2_eligible(il, (int) ubatch.n_tokens));
+                      (uncropped_cur && moe_slots->layer_dsp_stage2_eligible(il, (int) ubatch.n_tokens)));
     if (valid_source && !cur_layer_dsp_fastpath && moe_slots && moe_slots->lookahead_prefetch_enabled() &&
         ubatch.n_tokens <= (uint32_t) moe_slots->lookahead_prefetch_max_rows()) {
         const bool use_momentum =
@@ -1641,9 +1643,10 @@ ggml_tensor * llm_graph_context::build_expert_lookahead(const llama_model & mode
         pf_weights.reserve((size_t) targets.count);
         for (int i = 0; i < targets.count; ++i) {
             const int32_t target = targets.layers[i];
+            const bool target_uncropped = uncropped_all || (target < eff_end - 1);
             if (!moe_slots->layer_full_resident_identity(target) &&
                 moe_slots->layer_dsp_slot_table(target, (int) ubatch.n_tokens) == nullptr &&
-                !moe_slots->layer_dsp_stage2_eligible(target, (int) ubatch.n_tokens)) {
+                !(target_uncropped && moe_slots->layer_dsp_stage2_eligible(target, (int) ubatch.n_tokens))) {
                 all_targets_fastpath = false;
             }
             pf_weights.push_back(model.layers[(size_t) target].ffn_gate_inp);
@@ -1998,6 +2001,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         ? moe_slots->layer_dsp_slot_table(il, (int) n_tokens)
         : nullptr;
     const bool dsp_stage2_eligible = use_slots && !prefill_split_overlap && layer_decode_window && !split_experts &&
+        n_tokens == (int64_t) ubatch.n_tokens &&
         dsp_slot_table == nullptr && moe_slots->layer_dsp_stage2_eligible(il, (int) n_tokens);
     const bool can_decode_split = llama_moe::route::decode_split_allowed(
         layer_decode_window, split_experts, split_layout, arch == LLM_ARCH_STEP35, has_loras);

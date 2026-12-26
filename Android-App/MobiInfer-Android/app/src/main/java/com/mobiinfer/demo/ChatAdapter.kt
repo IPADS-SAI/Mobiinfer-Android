@@ -95,10 +95,8 @@ class ChatAdapter(
     private var onSuggestionClick: ((String) -> Unit)? = null
     private var onSuggestionImageClick: (() -> Unit)? = null
     private var onStopClick: (() -> Unit)? = null
-    private var onDownloadConfirm: (() -> Unit)? = null
-    private var onDownloadCancel: (() -> Unit)? = null
-    private var onDownloadPause: (() -> Unit)? = null
-    private var onDownloadResume: (() -> Unit)? = null
+    internal enum class DownloadAction { START, CANCEL, PAUSE }
+    private var onDownloadAction: ((ChatMessage.ModelDownloadPrompt, DownloadAction) -> Unit)? = null
     private var onImageClick: ((String) -> Unit)? = null
     private var onImageLongClick: ((String) -> Unit)? = null
     private var onCopyResponse: ((String) -> Unit)? = null
@@ -145,20 +143,8 @@ class ChatAdapter(
         onStopClick = listener
     }
 
-    fun setOnDownloadConfirm(listener: () -> Unit) {
-        onDownloadConfirm = listener
-    }
-
-    fun setOnDownloadCancel(listener: () -> Unit) {
-        onDownloadCancel = listener
-    }
-
-    fun setOnDownloadPause(listener: () -> Unit) {
-        onDownloadPause = listener
-    }
-
-    fun setOnDownloadResume(listener: () -> Unit) {
-        onDownloadResume = listener
+    internal fun setOnDownloadAction(listener: (ChatMessage.ModelDownloadPrompt, DownloadAction) -> Unit) {
+        onDownloadAction = listener
     }
 
     /** Full-screen preview of a generated picture. */
@@ -601,10 +587,10 @@ class ChatAdapter(
             btnPause.visibility = if (item.downloading && !item.paused) View.VISIBLE else View.GONE
             btnResume.visibility = if (item.downloading && item.paused) View.VISIBLE else View.GONE
 
-            btnConfirm.setOnClickListener { onDownloadConfirm?.invoke() }
-            btnCancel.setOnClickListener { onDownloadCancel?.invoke() }
-            btnPause.setOnClickListener { onDownloadPause?.invoke() }
-            btnResume.setOnClickListener { onDownloadResume?.invoke() }
+            btnConfirm.setOnClickListener { onDownloadAction?.invoke(item, DownloadAction.START) }
+            btnCancel.setOnClickListener { onDownloadAction?.invoke(item, DownloadAction.CANCEL) }
+            btnPause.setOnClickListener { onDownloadAction?.invoke(item, DownloadAction.PAUSE) }
+            btnResume.setOnClickListener { onDownloadAction?.invoke(item, DownloadAction.START) }
         }
 
         /** In-place progress update; avoids rebinding / animation restart. */
@@ -1261,11 +1247,8 @@ class ChatAdapter(
                             oldItem.paramsText == newItem.paramsText &&
                             oldItem.elapsedMs == newItem.elapsedMs
                 oldItem is ChatMessage.ModelDownloadPrompt && newItem is ChatMessage.ModelDownloadPrompt ->
-                    oldItem.modelName == newItem.modelName &&
-                            oldItem.downloading == newItem.downloading &&
-                            oldItem.paused == newItem.paused &&
-                            oldItem.fraction == newItem.fraction &&
-                            oldItem.status == newItem.status
+                    // A replacement can have identical fields but needs its own click listeners.
+                    oldItem === newItem
                 else -> false
             }
         }

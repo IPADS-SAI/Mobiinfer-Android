@@ -781,9 +781,15 @@ ggml_hexagon_config ggml_hexagon_config_parse(
             cfg.pmu_evt.clear();
             cfg.warnings.push_back(std::string("ggml-hex: invalid GGML_HEXAGON_PROFILE='") + str_profile + "', disabling profiling");
         } else if (vals.size() == 1) {
-            cfg.profile = (int) vals[0];
-            if (cfg.profile == 1) {
+            if (htp_prof_mode_is_valid(vals[0])) {
+                cfg.profile = (int) vals[0];
+                if (cfg.profile == HTP_PROF_BASIC || cfg.profile == HTP_PROF_TRACE) {
+                    cfg.pmu_evt.clear();
+                }
+            } else {
+                cfg.profile = HTP_PROF_DISABLED;
                 cfg.pmu_evt.clear();
+                cfg.warnings.push_back(std::string("ggml-hex: unsupported GGML_HEXAGON_PROFILE='") + str_profile + "' (expected 0..3 or 8 PMU events), disabling profiling");
             }
         } else if (vals.size() == 8) {
             cfg.profile = 2;

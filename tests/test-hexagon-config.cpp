@@ -300,6 +300,23 @@ void test_devices_and_profile_parsing() {
         CHECK(cfg.devices.size() == GGML_HEXAGON_MAX_SESSIONS, "devices count clamped to MAX_SESSIONS");
         CHECK(cfg.profile == 1 && cfg.pmu_evt.empty(), "profile=1 clears default PMU list");
     }
+
+    // Trace mode (3) is valid and clears default pmu_evt; unknown modes (4, 99)
+    // must be rejected cleanly so unknown values cannot select uninitialized profiling data.
+    {
+        EnvMap env = { { "GGML_HEXAGON_PROFILE", "3" } };
+        const auto cfg = ggml_hexagon_config_parse(81, make_lookup(env), false);
+        CHECK(cfg.warnings.empty(), "profile=3 emits 0 warnings");
+        CHECK(cfg.profile == 3 && cfg.pmu_evt.empty(), "profile=3 valid and clears PMU list");
+    }
+    for (const char * bad_mode : { "4", "99", "4294967295" }) {
+        EnvMap env = { { "GGML_HEXAGON_PROFILE", bad_mode } };
+        const auto cfg = ggml_hexagon_config_parse(81, make_lookup(env), false);
+        CHECK(cfg.profile == 0 && cfg.pmu_evt.empty(),
+              "unknown GGML_HEXAGON_PROFILE='%s' disables profiling (got %d)", bad_mode, cfg.profile);
+        CHECK(has_warning_substr(cfg.warnings, "unsupported GGML_HEXAGON_PROFILE"),
+              "unknown GGML_HEXAGON_PROFILE='%s' emits warning", bad_mode);
+    }
 }
 
 void test_inline_resolvers_match_config() {

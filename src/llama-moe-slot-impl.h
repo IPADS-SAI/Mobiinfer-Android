@@ -1143,6 +1143,27 @@ struct llama_moe_slot_runtime::impl {
     static constexpr int32_t k_stage2_max_hit_log_ids = 1024;
     int32_t stage2_max_ids = 0;
     int32_t stage2_n_tables = 0;
+    int32_t stage2_auto_max_rows = 0;
+    std::atomic<int32_t> active_step_n_rows{0};
+
+    int32_t stage2_effective_max_rows() const {
+        if (window_max_rows <= 0) {
+            return 0;
+        }
+        return (stage2_auto_max_rows > 0)
+            ? std::min(window_max_rows, stage2_auto_max_rows)
+            : window_max_rows;
+    }
+
+    bool stage2_rows_allowed(int32_t n_rows) const {
+        const int32_t max_r = stage2_effective_max_rows();
+        if (n_rows <= 0 || max_r <= 0 || n_rows > max_r) {
+            return false;
+        }
+        const int64_t n_ids = (int64_t) model.hparams.n_expert_used * (int64_t) n_rows;
+        return n_ids > 0 && n_ids <= (int64_t) stage2_max_ids;
+    }
+
     bool    stage2_step_active = false;
     int32_t stage2_step_n_rows = 0;
     uint64_t stage2_steps_run = 0;
@@ -2017,8 +2038,11 @@ struct llama_moe_slot_runtime::impl {
     void sync_stage2_slot_table_locked(layer_state & st);
     void mark_stage2_table_dirty(layer_state & st);
     void mark_all_stage2_tables_dirty();
+    bool layer_stage2_bypasses_lookahead(const layer_state & st, int32_t step_n_rows) const;
+    bool probe_stage2_backend_custom_support(ggml_backend_dev_t dev, int32_t max_ids) const;
     void release_protected_layer_locked();
     void invalidate_dsp_fastpath_layer(layer_state & st);
+    void invalidate_dsp_stage1_preserve_stage2_layer(layer_state & st);
     void invalidate_all_dsp_fastpath();
     bool try_activate_dsp_fastpath_locked(layer_state & st, int layer);
     void init_shared_pf_routes();

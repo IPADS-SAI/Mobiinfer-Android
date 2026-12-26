@@ -436,4 +436,77 @@ static inline uint32_t htp_moe_unpack_miss_node_idx(uint32_t packed) {
     return packed & 0xFFFFu;
 }
 
+// Profiling mode & response-sync contract helpers (shared by DSP skel & host).
+static inline int htp_prof_mode_is_valid(uint32_t mode) {
+    return mode == HTP_PROF_DISABLED ||
+           mode == HTP_PROF_BASIC    ||
+           mode == HTP_PROF_PMU      ||
+           mode == HTP_PROF_TRACE;
+}
+
+static inline int htp_prof_mode_is_active(uint32_t mode) {
+    return mode == HTP_PROF_BASIC ||
+           mode == HTP_PROF_PMU   ||
+           mode == HTP_PROF_TRACE;
+}
+
+static inline uint32_t htp_prof_sanitize_mode(uint32_t mode) {
+    return htp_prof_mode_is_active(mode) ? mode : (uint32_t) HTP_PROF_DISABLED;
+}
+
+static inline int htp_prof_mode_has_pmu(uint32_t mode) {
+    return mode == HTP_PROF_PMU;
+}
+
+// Effective per-session profiler mode after htp_iface_profiler() RPC:
+// an RPC failure (rpc_err != 0) or unknown requested mode leaves DSP profiling
+// disabled, so host must not consume stale profiling entries from dbuf.
+static inline uint32_t htp_prof_session_mode_after_rpc(uint32_t requested_mode, int rpc_err) {
+    return (rpc_err == 0) ? htp_prof_sanitize_mode(requested_mode) : (uint32_t) HTP_PROF_DISABLED;
+}
+
+// Host gate before consuming htp_prof_desc[] / trace_events from response dbuf.
+static inline int htp_prof_should_consume_response(uint32_t session_prof_mode, uint32_t rsp_status, uint32_t n_ops) {
+    return n_ops > 0 &&
+           htp_prof_mode_is_active(session_prof_mode) &&
+           (rsp_status == HTP_STATUS_OK || rsp_status == HTP_STATUS_MOE_MISS);
+}
+
+// Populate one htp_prof_desc on DSP:
+// - Unknown or disabled modes return 0 and do not write uninitialized data.
+// - Basic and Trace modes do not collect PMU fields and always zero-fill dst->pmu.
+// - PMU counters are copied ONLY in HTP_PROF_PMU mode.
+static inline int htp_prof_write_desc(
+        uint32_t mode,
+        struct htp_prof_desc * dst,
+        uint32_t opcode_with_diag,
+        uint32_t usecs,
+        uint32_t cycles_start,
+        uint32_t cycles_stop,
+        const uint32_t * pmu_counters) {
+    if (!dst || !htp_prof_mode_is_active(mode)) {
+        return 0;
+    }
+    dst->opcode       = opcode_with_diag;
+    dst->usecs        = usecs;
+    dst->cycles_start = cycles_start;
+    dst->cycles_stop  = cycles_stop;
+    if (htp_prof_mode_has_pmu(mode) && pmu_counters != 0) {
+        for (int j = 0; j < HTP_PROF_PMU_NCNT; j++) {
+            dst->pmu[j] = pmu_counters[j];
+        }
+    } else {
+        for (int j = 0; j < HTP_PROF_PMU_NCNT; j++) {
+            dst->pmu[j] = 0u;
+        }
+    }
+    return 1;
+}
+
+// Response dbuf cache-sync flags: skip redundant sender flush & recipient
+// invalidate when profiling is disabled (or sanitized from an unknown mode).
+static inline uint32_t htp_prof_response_dbuf_flags(uint32_t mode, uint32_t sync_flags) {
+    return htp_prof_mode_is_active(mode) ? sync_flags : 0u;
+}
+
 #endif /* HTP_OPS_H */
