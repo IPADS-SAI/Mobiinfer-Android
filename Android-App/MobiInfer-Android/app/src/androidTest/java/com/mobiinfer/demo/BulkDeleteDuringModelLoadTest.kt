@@ -1,8 +1,12 @@
 package com.mobiinfer.demo
 
 import android.os.SystemClock
+import android.view.View
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.EditText
+import androidx.core.view.GravityCompat
+import androidx.drawerlayout.widget.DrawerLayout
+import androidx.recyclerview.widget.RecyclerView
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -16,6 +20,8 @@ import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
+import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 
@@ -23,6 +29,61 @@ import org.junit.runner.RunWith
 class BulkDeleteDuringModelLoadTest {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val app = instrumentation.targetContext
+
+    @Before
+    fun requireIsolatedInstall() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("isolatedChatTest") == "true")
+        assumeTrue(ConversationStore.list(app).isEmpty())
+    }
+
+    @Test
+    fun drawerSelectAllCanBeCancelledThenConfirmedWithoutRevivingTheActiveChat() {
+        val ids = List(3) { UUID.randomUUID().toString() }.toSet()
+        try {
+            ids.forEach { ConversationStore.save(app, it, listOf(ChatMessage.UserMessage(1L, "Chat $it"))) }
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                scenario.onActivity { it.openChat(ids.first()) }
+                await(scenario, "all three chats in the drawer") {
+                    currentId() == ids.first() &&
+                        findViewById<RecyclerView>(R.id.recycler_conversations).adapter?.itemCount == ids.size &&
+                        findViewById<View>(R.id.btn_conv_select_mode).isEnabled
+                }
+                scenario.onActivity { activity ->
+                    activity.findViewById<DrawerLayout>(R.id.drawer_layout).openDrawer(GravityCompat.START, false)
+                    val select = activity.findViewById<View>(R.id.btn_conv_select_mode)
+                    val all = activity.findViewById<View>(R.id.btn_conv_select_all)
+                    val delete = activity.findViewById<View>(R.id.btn_conv_bulk_delete)
+                    assertTrue(select.performClick())
+                    assertTrue(all.isShown && delete.isShown)
+                    assertFalse(delete.isEnabled)
+                    assertTrue(all.performClick())
+                    assertTrue(delete.isEnabled)
+                    assertTrue(all.performClick())
+                    assertFalse(delete.isEnabled)
+                    assertTrue(all.performClick())
+                    assertTrue(delete.performClick())
+                }
+                pressDialogButton("button2")
+                await(scenario, "the cancelled dialog to close") { hasWindowFocus() }
+                assertEquals(ids, ConversationStore.list(app).map { it.id }.toSet())
+                scenario.onActivity { activity ->
+                    val delete = activity.findViewById<View>(R.id.btn_conv_bulk_delete)
+                    assertTrue(delete.isEnabled && delete.performClick())
+                }
+                pressDialogButton("button1")
+                await(scenario, "a new empty draft after confirmation") {
+                    currentId() != null && currentId() !in ids &&
+                        findViewById<RecyclerView>(R.id.recycler_conversations).adapter?.itemCount == 0 &&
+                        !findViewById<View>(R.id.btn_conv_select_mode).isEnabled
+                }
+            }
+            runBlocking {
+                withContext(ConversationStore.ioDispatcher) { assertTrue(ConversationStore.list(app).isEmpty()) }
+            }
+        } finally {
+            runBlocking { withContext(ConversationStore.ioDispatcher) { ConversationStore.deleteAll(app, ids) } }
+        }
+    }
 
     @Test
     fun delayedSuccessDoesNotSendIntoOrRemoveMessagesFromAnotherChat() {
@@ -96,7 +157,7 @@ class BulkDeleteDuringModelLoadTest {
                     )
                     activity.call("confirmDeleteConversations", arrayOf(Set::class.java), setOf(a, c))
                 }
-                confirmDeleteDialog()
+                pressDialogButton("button1")
                 await(scenario, "the unselected chat B to open") {
                     currentId() == b && chatMessages() == bMessages
                 }
@@ -132,12 +193,12 @@ class BulkDeleteDuringModelLoadTest {
         }
     }
 
-    private fun confirmDeleteDialog() {
+    private fun pressDialogButton(id: String) {
         val automation = instrumentation.uiAutomation
         val deadline = SystemClock.uptimeMillis() + 5_000
         do {
             val button = automation.rootInActiveWindow
-                ?.findAccessibilityNodeInfosByViewId("android:id/button1")
+                ?.findAccessibilityNodeInfosByViewId("android:id/$id")
                 ?.firstOrNull()
             if (button?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true) return
             SystemClock.sleep(50)

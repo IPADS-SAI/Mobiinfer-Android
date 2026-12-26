@@ -626,14 +626,14 @@ object ConversationStore {
         }
 
         // The unsaved placeholder ID may have been handed out again after recreation.
-        val savedId = if (result.id in ids) {
-            val highest = ids.max()
-            if (highest < Long.MAX_VALUE) highest + 1 else (1L..Long.MAX_VALUE).first { it !in ids }
-        } else {
-            result.id
-        }
-        messages.put(imageResultJson(result.copy(id = savedId)))
+        messages.put(imageResultJson(result.copy(id = availableMessageId(result.id, ids))))
         replaceFile(base, file, messages.toString())
+    }
+
+    internal fun availableMessageId(preferred: Long, used: Set<Long>): Long {
+        if (preferred !in used) return preferred
+        val highest = used.max()
+        return if (highest < Long.MAX_VALUE) highest + 1 else (1L..Long.MAX_VALUE).first { it !in used }
     }
 
     private fun imageResultJson(result: ChatMessage.ImageResult): JSONObject = JSONObject().apply {

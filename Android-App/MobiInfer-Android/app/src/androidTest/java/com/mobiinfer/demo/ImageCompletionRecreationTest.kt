@@ -3,6 +3,7 @@ package com.mobiinfer.demo
 import android.graphics.Bitmap
 import android.os.SystemClock
 import android.view.accessibility.AccessibilityNodeInfo
+import androidx.lifecycle.Lifecycle
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -15,6 +16,7 @@ import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 
@@ -31,6 +33,48 @@ class ImageCompletionRecreationTest {
     @Test
     fun failedDrawDoesNotRecreateDeletedConversation() {
         verifyDeletedConversation(failDraw = true)
+    }
+
+    @Test
+    fun standaloneResultSurvivesBackgroundingTheRecreatedChat() {
+        verifyActiveConversation(requestedByModel = false)
+    }
+
+    @Test
+    fun toolResultSurvivesBackgroundingAndNewTextInTheRecreatedChat() {
+        verifyActiveConversation(requestedByModel = true)
+    }
+
+    private fun verifyActiveConversation(requestedByModel: Boolean) {
+        withRecreatedDraw(requestedByModel = requestedByModel) { scenario, fixture, draw ->
+            val expected = mutableListOf<ChatMessage>(fixture.firstMessage)
+            if (requestedByModel) {
+                // The replacement Activity can allocate the old placeholder ID before the result arrives.
+                val text = ChatMessage.UserMessage(draw.id, "New text from the recreated chat")
+                expected.add(text)
+                scenario.onActivity { activity ->
+                    activity.chatMessages().add(text)
+                    activity.call("persistCurrentConversation")
+                }
+            }
+            draw.finish()
+            fun assertSaved() = onDisk {
+                val saved = ConversationStore.load(app, fixture.a)
+                assertEquals(expected, saved.dropLast(1))
+                assertEquals(fixture.png.absolutePath, (saved.last() as ChatMessage.ImageResult).pngPath)
+                assertEquals((1L..saved.size.toLong()).toList(), saved.map { it.id })
+            }
+            assertSaved()
+            scenario.moveToState(Lifecycle.State.CREATED)
+            assertSaved()
+            scenario.moveToState(Lifecycle.State.RESUMED)
+            scenario.onActivity { activity ->
+                val shown = activity.chatMessages()
+                assertEquals(expected, shown.dropLast(1))
+                assertEquals(fixture.png.absolutePath, (shown.last() as ChatMessage.ImageResult).pngPath)
+                assertEquals(shown.last().id + 1, activity.field("messageIdCounter"))
+            }
+        }
     }
 
     @Test
@@ -116,6 +160,8 @@ class ImageCompletionRecreationTest {
         failDraw: Boolean = false,
         verify: (ActivityScenario<MainActivity>, Fixture, GatedDraw) -> Unit,
     ) {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("isolatedChatTest") == "true")
+        assumeTrue(ConversationStore.list(app).isEmpty())
         val prefix = UUID.randomUUID().toString()
         val png = File.createTempFile("late-draw-", ".png", app.cacheDir)
         val fixture = Fixture("$prefix-a", "$prefix-b", "$prefix-c", png)

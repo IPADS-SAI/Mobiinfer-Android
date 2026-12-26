@@ -101,6 +101,7 @@ class MainActivity : AppCompatActivity() {
     private var exportConversationJob: Job? = null
     private var conversationLoadToken = 0L
     private var isLoadingConversation = false
+    private val imagesCompletedDuringLoad = mutableListOf<ChatMessage.ImageResult>()
     // Set when the UI is showing a conversation whose history still needs to be
     // pushed into the engine (cold start, model reload, or conversation switch).
     private var pendingRestore = false
@@ -554,6 +555,16 @@ class MainActivity : AppCompatActivity() {
         initViews()
         syncSelectedModelUi()
         setupRecyclerView()
+        lifecycleScope.launch {
+            ImageToolCoordinator.detachedResults.collect { (id, result) ->
+                if (currentConversationId != id || isFinishing || isDestroyed) return@collect
+                if (isLoadingConversation) {
+                    imagesCompletedDuringLoad.add(result)
+                } else if (addCompletedImage(result)) {
+                    submitMessages(scrollToEnd = false)
+                }
+            }
+        }
 
         val restoredConversation = (
             savedInstanceState?.getString(STATE_CURRENT_CONVERSATION)
@@ -982,6 +993,8 @@ class MainActivity : AppCompatActivity() {
     private fun cancelImageJob() {
         if (imageToolCoordinatorDelegate.isInitialized()) {
             imageToolCoordinator.cancelImageJob()
+            // A tool continuation has no active text reply, but can still own this holder.
+            if (activeReplyMessageId == null) chatAdapter.clearActiveAiMessage()
         }
     }
 
@@ -1022,6 +1035,7 @@ class MainActivity : AppCompatActivity() {
             persistCurrentConversation()
         }
         currentConversationId = id
+        imagesCompletedDuringLoad.clear()
         if (chatMediaCoordinatorDelegate.isInitialized()) {
             chatMediaCoordinator.clearPrefillState()
         }
@@ -1089,6 +1103,8 @@ class MainActivity : AppCompatActivity() {
             }
             messages.addAll(loaded)
             messageIdCounter = (loaded.maxOfOrNull { it.id } ?: 0L) + 1L
+            imagesCompletedDuringLoad.forEach { addCompletedImage(it) }
+            imagesCompletedDuringLoad.clear()
             chatAdapter.submitList(messages.toList())
             conversationAdapter.submit(list, currentConversationId)
 
@@ -1112,6 +1128,14 @@ class MainActivity : AppCompatActivity() {
                 enableInput(true)
             }
         }
+    }
+
+    private fun addCompletedImage(result: ChatMessage.ImageResult): Boolean {
+        if (messages.any { it is ChatMessage.ImageResult && it.pngPath == result.pngPath }) return false
+        val id = ConversationStore.availableMessageId(result.id, messages.mapTo(HashSet()) { it.id })
+        messages.add(result.copy(id = id))
+        messageIdCounter = maxOf(messageIdCounter, id + 1)
+        return true
     }
 
     /**
@@ -2115,8 +2139,12 @@ class MainActivity : AppCompatActivity() {
         val current = messages.getOrNull(index) as? ChatMessage.AiMessage ?: return
         messages[index] = current.copy(text = text, isGenerating = isGenerating)
         chatAdapter.updateStreamingText(id, text)
-        if (isGenerating) followStreamingIfAtBottom()
-        else submitCompletedStreamList(autoFollowStreaming)
+        if (isGenerating) {
+            followStreamingIfAtBottom()
+        } else {
+            chatAdapter.clearActiveAiMessage()
+            submitCompletedStreamList(autoFollowStreaming)
+        }
     }
 
     private fun finishActiveReply(
@@ -2150,7 +2178,10 @@ class MainActivity : AppCompatActivity() {
         val text = if (current.text.isBlank()) extra else current.text.trimEnd() + "\n\n" + extra
         messages[index] = current.copy(text = text, isGenerating = isGenerating)
         chatAdapter.updateStreamingText(id, text)
-        if (!isGenerating) submitCompletedStreamList(autoFollowStreaming)
+        if (!isGenerating) {
+            chatAdapter.clearActiveAiMessage()
+            submitCompletedStreamList(autoFollowStreaming)
+        }
     }
 
     /** Shows (or clears, with null) the display-only status line of a bubble. */

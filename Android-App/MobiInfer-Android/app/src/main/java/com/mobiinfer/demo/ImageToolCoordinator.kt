@@ -15,6 +15,8 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -464,12 +466,18 @@ internal class ImageToolCoordinator(
      * in memory, so the finished bubble is appended to the saved conversation
      * directly; otherwise the picture silently disappears from the history.
      */
-    private fun persistDetachedImageResult(conversationId: String, result: ChatMessage.ImageResult) {
+    private suspend fun persistDetachedImageResult(conversationId: String, result: ChatMessage.ImageResult) {
         val appCtx = activity.applicationContext
-        imageWorkScope.launch(ConversationStore.ioDispatcher + NonCancellable) {
-            runCatchingNonCancellation {
-                ConversationStore.appendDetachedImageResult(appCtx, conversationId, result)
-            }.onFailure { Log.w(TAG, "Could not persist a detached image result", it) }
+        withContext(NonCancellable + Dispatchers.Main.immediate) {
+            // A replacement Activity can already have loaded this chat. Deliver to
+            // its in-memory snapshot before queuing the append, so a subsequent
+            // onStop/save cannot overwrite the result with a stale snapshot.
+            completedDraws.emit(CompletedDraw(conversationId, result))
+            ConversationStore.writeScope.launch {
+                runCatchingNonCancellation {
+                    ConversationStore.appendDetachedImageResult(appCtx, conversationId, result)
+                }.onFailure { Log.w(TAG, "Could not persist a detached image result", it) }
+            }
         }
     }
 
@@ -822,7 +830,12 @@ internal class ImageToolCoordinator(
         )
     }
 
+    internal data class CompletedDraw(val conversationId: String, val result: ChatMessage.ImageResult)
+
     companion object {
+        private val completedDraws = MutableSharedFlow<CompletedDraw>()
+        val detachedResults = completedDraws.asSharedFlow()
+
         private val TAG = MainActivity::class.java.simpleName
         private val lastImageGenerationToken = AtomicLong()
     }
