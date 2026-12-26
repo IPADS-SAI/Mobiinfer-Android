@@ -1,10 +1,6 @@
 package com.mobiinfer.demo
 
 import android.Manifest
-import android.app.ActivityManager
-import android.content.ActivityNotFoundException
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
@@ -24,8 +20,6 @@ import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.widget.Toolbar
 import androidx.core.content.ContextCompat
-import androidx.core.content.FileProvider
-import androidx.core.content.pm.PackageInfoCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -51,8 +45,6 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.text.SimpleDateFormat
-import java.util.Date
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -84,13 +76,16 @@ class ModelManagerActivity : AppCompatActivity() {
     private var lastRunningModelId: String? = null
     private var pendingDownloadModelId: String? = null
     private var downloadPreflightInProgress = false
-    private var diagnosticsExportInProgress = false
     private var refreshStatesJob: Job? = null
     private val residualAdapterJobs = HashMap<String, Job>()
     private val residualAdapterStates = HashMap<String, ResidualAdapterFamilyUi>()
-    private var benchmarkJob: Job? = null
-    private var benchmarkDialog: AlertDialog? = null
-    private var logViewerDialog: AlertDialog? = null
+    private val diagnosticsAndBenchmarkCoordinator: ModelDiagnosticsAndBenchmarkCoordinator by lazy {
+        ModelDiagnosticsAndBenchmarkCoordinator(
+            activity = this,
+            engineProvider = { engine },
+            localApiControllerProvider = { localApiController },
+        )
+    }
     private var orphanedStorageDialog: AlertDialog? = null
     private var latestOrphanedDirs: List<ModelStorage.OrphanedModelDir> = emptyList()
     private var orphanedCleanupInProgress = false
@@ -197,14 +192,14 @@ class ModelManagerActivity : AppCompatActivity() {
         localApiController = LocalApiSettingsController(
             activity = this,
             engine = engine,
-            onShowRuntimeLogs = ::showRuntimeLogViewerDialog,
+            onShowRuntimeLogs = { diagnosticsAndBenchmarkCoordinator.showRuntimeLogViewerDialog() },
             onRefreshKvSnapshotStats = ::refreshKvSnapshotStats,
             onRequestNotificationPermission = ::maybeRequestLocalApiNotificationPermission,
         )
         imageApiController = ImageApiSettingsController(
             activity = this,
             engine = engine,
-            onShowRuntimeLogs = ::showRuntimeLogViewerDialog,
+            onShowRuntimeLogs = { diagnosticsAndBenchmarkCoordinator.showRuntimeLogViewerDialog() },
             onRequestNotificationPermission = ::maybeRequestLocalApiNotificationPermission,
         )
         agentToolsController = AgentToolsSettingsController(
@@ -354,13 +349,14 @@ class ModelManagerActivity : AppCompatActivity() {
 
     private fun setupRuntimeLogs() {
         findViewById<MaterialButton>(R.id.btn_view_runtime_logs).setOnClickListener {
-            showRuntimeLogViewerDialog()
+            diagnosticsAndBenchmarkCoordinator.showRuntimeLogViewerDialog()
         }
         findViewById<MaterialButton>(R.id.btn_run_benchmark).setOnClickListener {
-            onRunBenchmarkClicked()
+            diagnosticsAndBenchmarkCoordinator.onRunBenchmarkClicked()
         }
-        findViewById<MaterialButton>(R.id.btn_export_diagnostics).setOnClickListener {
-            exportDiagnosticsReport()
+        val btnExport = findViewById<MaterialButton>(R.id.btn_export_diagnostics)
+        btnExport.setOnClickListener {
+            diagnosticsAndBenchmarkCoordinator.exportDiagnosticsReport(btnExport)
         }
         findViewById<MaterialButton>(R.id.btn_clean_incomplete_downloads).setOnClickListener {
             onCleanIncompleteDownloadsClicked()
@@ -452,443 +448,6 @@ class ModelManagerActivity : AppCompatActivity() {
                 .setNegativeButton(R.string.cancel, null)
                 .show()
         }
-    }
-
-    private fun exportDiagnosticsReport() {
-        if (isDestroyed || isFinishing || diagnosticsExportInProgress) return
-        diagnosticsExportInProgress = true
-        val btnExport = findViewById<MaterialButton>(R.id.btn_export_diagnostics)
-        btnExport.isEnabled = false
-        lifecycleScope.launch {
-            try {
-                val timestamp = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date())
-                val apiRunning = localApiController.isRunning
-                val (report, uri) = withContext(Dispatchers.IO) {
-                    val snapshot = collectDiagnosticSnapshot(timestamp, apiRunning)
-                    val logs = RuntimeLogBuffer.collectSnapshot(includeLogcat = true, header = "")
-                    val probe = HtpProbeLog(noBackupFilesDir).report()
-                    val exit = if (Build.VERSION.SDK_INT >= 30) {
-                        try {
-                            getSystemService(ActivityManager::class.java)
-                                ?.getHistoricalProcessExitReasons(packageName, 0, 10)
-                                ?.firstOrNull { it.processName == applicationInfo.processName }
-                                ?.let { "Last exit: reason=${it.reason} status=${it.status} timestampMs=${it.timestamp}\n" }
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (_: Exception) {
-                            null
-                        }
-                    } else {
-                        null
-                    }
-                    val device = "Firmware=${Build.DISPLAY} kernel=${System.getProperty("os.version")}\n"
-                    val built = DiagnosticReportBuilder.buildReport(snapshot, device + exit.orEmpty() + probe + logs)
-                    val stagedUri = try {
-                        val exportDir = File(cacheDir, "chat_exports").apply { mkdirs() }
-                        exportDir.listFiles()?.forEach { old ->
-                            if (old.isFile && old.name.startsWith("mobiinfer-diagnostics-")) {
-                                old.delete()
-                            }
-                        }
-                        val fileName = DiagnosticReportBuilder.buildSafeDiagnosticFileName(timestamp)
-                        val target = File(exportDir, fileName)
-                        target.writeText(built, Charsets.UTF_8)
-                        FileProvider.getUriForFile(
-                            applicationContext,
-                            "${packageName}.fileprovider",
-                            target
-                        )
-                    } catch (e: Exception) {
-                        Log.w(TAG, "Failed to stage diagnostic report file", e)
-                        null
-                    }
-                    built to stagedUri
-                }
-                if (isDestroyed || isFinishing) return@launch
-                if (uri == null) {
-                    copyDiagnosticsToClipboard(report)
-                    return@launch
-                }
-                val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                    type = "text/plain"
-                    putExtra(Intent.EXTRA_SUBJECT, getString(R.string.diagnostics_export_subject))
-                    putExtra(Intent.EXTRA_STREAM, uri)
-                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                }
-                try {
-                    startActivity(
-                        Intent.createChooser(
-                            shareIntent,
-                            getString(R.string.diagnostics_export_chooser_title)
-                        )
-                    )
-                } catch (_: ActivityNotFoundException) {
-                    copyDiagnosticsToClipboard(report)
-                } catch (_: RuntimeException) {
-                    copyDiagnosticsToClipboard(report)
-                }
-            } finally {
-                diagnosticsExportInProgress = false
-                if (!isDestroyed && !isFinishing) {
-                    btnExport.isEnabled = true
-                }
-            }
-        }
-    }
-
-    private fun collectDiagnosticSnapshot(
-        generatedAt: String,
-        localApiRunning: Boolean
-    ): DiagnosticReportBuilder.DiagnosticSnapshot {
-        val appCtx = applicationContext
-        val (versionName, versionCode) = try {
-            val info = packageManager.getPackageInfo(packageName, 0)
-            (info.versionName ?: "unknown") to PackageInfoCompat.getLongVersionCode(info)
-        } catch (_: Exception) {
-            "unknown" to 0L
-        }
-        val memInfo = ActivityManager.MemoryInfo()
-        val hasMem = try {
-            getSystemService(ActivityManager::class.java)?.getMemoryInfo(memInfo)
-            memInfo.totalMem > 0L
-        } catch (_: Exception) {
-            false
-        }
-        val selected = LlamaEngine.getSelectedModel(appCtx)
-        val loadedId = LlamaEngine.loadedModelId
-        val activeModel = loadedId?.let { id ->
-            ModelInfo.findModelFor(id, LlamaEngine.getActiveBackend(), includeRetired = true)
-                ?: ModelInfo.ALL_KNOWN_MODELS.firstOrNull { it.id == id }
-        } ?: selected
-        val backendDesc = LlamaEngine.getLoadedBackendDescription()
-            .ifBlank { LlamaEngine.getActiveBackendDescription() }
-            .ifBlank { LlamaEngine.getActiveBackend().name }
-        val kvStats = engine.readKvSnapshotStats()
-        val socName = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            Build.SOC_MODEL
-        } else {
-            Build.HARDWARE
-        }
-        val primaryAbi = Build.SUPPORTED_ABIS.firstOrNull().orEmpty().ifBlank { "unknown" }
-        return DiagnosticReportBuilder.DiagnosticSnapshot(
-            appVersionName = versionName,
-            appVersionCode = versionCode,
-            androidRelease = Build.VERSION.RELEASE ?: "unknown",
-            sdkInt = Build.VERSION.SDK_INT,
-            deviceManufacturer = Build.MANUFACTURER ?: "unknown",
-            deviceModel = Build.MODEL ?: "unknown",
-            socName = socName,
-            primaryAbi = primaryAbi,
-            totalRamBytes = if (hasMem) memInfo.totalMem else 0L,
-            availRamBytes = if (hasMem) memInfo.availMem else -1L,
-            runtimeBackend = backendDesc,
-            activeModelId = activeModel.id,
-            activeModelName = activeModel.displayName,
-            modelLoaded = engine.isModelLoaded,
-            contextSizeTokens = LlamaEngine.getContextSize(appCtx),
-            maxContextSizeTokens = LlamaEngine.getMaxContextSize(appCtx),
-            speculativeMode = BenchmarkRunner.resolveSpeculativeLabel(engine.activeDraftFamilyFor(activeModel.id)),
-            elasticResizeEnabled = LlamaEngine.isElasticResizeEnabled(appCtx),
-            kvSnapshotEnabled = LlamaEngine.isKvSnapshotEnabled(appCtx),
-            kvSnapshotEntryCount = kvStats.entryCount,
-            kvSnapshotTotalBytes = kvStats.totalBytes,
-            kvSnapshotMaxBytes = kvStats.maxBytes,
-            thermalStatus = BenchmarkRunner.readThermalStatusLabel(appCtx),
-            localApiRunning = localApiRunning,
-            localApiLanEnabled = LlamaEngine.isLocalApiLanEnabled(appCtx),
-            generatedAt = generatedAt,
-            recentRequestDiagnostics = engine.recentRequestDiagnosticsSnapshot()
-        )
-    }
-
-    private fun copyDiagnosticsToClipboard(report: String) {
-        if (isDestroyed || isFinishing) return
-        val clipboard = getSystemService(ClipboardManager::class.java)
-        if (clipboard == null) {
-            Toast.makeText(this, R.string.diagnostics_export_failed_toast, Toast.LENGTH_SHORT).show()
-            return
-        }
-        val (safeText, _) = ConversationMarkdownExporter.clampForBinderClipboard(
-            markdown = report,
-            truncatedNotice = getString(R.string.export_chat_truncated_notice)
-        )
-        val copied = try {
-            clipboard.setPrimaryClip(ClipData.newPlainText("MobiInfer Diagnostics", safeText))
-            true
-        } catch (e: RuntimeException) {
-            Log.w(TAG, "Clipboard copy failed for diagnostic report", e)
-            false
-        }
-        Toast.makeText(
-            this,
-            if (copied) R.string.diagnostics_copied_fallback_toast else R.string.diagnostics_export_failed_toast,
-            Toast.LENGTH_SHORT
-        ).show()
-    }
-
-    private fun onRunBenchmarkClicked() {
-        if (isDestroyed || isFinishing) return
-        if (benchmarkJob?.isActive == true || localApiController.isBusy) {
-            Toast.makeText(this, R.string.benchmark_engine_busy, Toast.LENGTH_SHORT).show()
-            return
-        }
-        val state = engine.state.value
-        val isBusy = state is LlamaState.Generating ||
-            state is LlamaState.ProcessingUserPrompt ||
-            state is LlamaState.ProcessingSystemPrompt ||
-            state is LlamaState.LoadingModel ||
-            state is LlamaState.UnloadingModel
-        if (isBusy) {
-            Toast.makeText(this, R.string.benchmark_engine_busy, Toast.LENGTH_SHORT).show()
-            return
-        }
-        if (!engine.isModelLoaded) {
-            Toast.makeText(this, R.string.benchmark_model_not_loaded, Toast.LENGTH_SHORT).show()
-            return
-        }
-        showBenchmarkDialog()
-    }
-
-    private fun showBenchmarkDialog() {
-        if (isDestroyed || isFinishing) return
-        val dp = resources.displayMetrics.density
-        val padH = (16 * dp).roundToInt()
-        val padV = (12 * dp).roundToInt()
-
-        val tvReport = TextView(this).apply {
-            typeface = Typeface.MONOSPACE
-            textSize = 12f
-            setTextIsSelectable(true)
-            setText(R.string.benchmark_status_preparing)
-            setPaddingRelative(padH, padV, padH, padV)
-        }
-        val scrollView = ScrollView(this).apply {
-            addView(tvReport)
-        }
-
-        val dialog = AlertDialog.Builder(this)
-            .setTitle(R.string.benchmark_title)
-            .setView(scrollView)
-            .setPositiveButton(R.string.benchmark_copy_report, null)
-            .setNeutralButton(R.string.benchmark_rerun, null)
-            .setNegativeButton(R.string.benchmark_stop, null)
-            .create()
-        benchmarkDialog = dialog
-
-        var latestReport: BenchmarkReport? = null
-        val displayLabels = BenchmarkReport.DisplayLabels(
-            model = getString(R.string.benchmark_label_model),
-            backend = getString(R.string.benchmark_label_backend),
-            device = getString(R.string.benchmark_label_device),
-            config = getString(R.string.benchmark_label_config),
-            prefill = getString(R.string.benchmark_label_prefill),
-            ttft = getString(R.string.benchmark_label_ttft),
-            decode = getString(R.string.benchmark_label_decode),
-            tokens = getString(R.string.benchmark_label_tokens),
-            totalTime = getString(R.string.benchmark_label_total_time),
-            unavailable = getString(R.string.benchmark_unavailable),
-            peakRam = getString(R.string.benchmark_label_peak_ram),
-            thermal = getString(R.string.benchmark_label_thermal),
-        )
-
-        fun setRunningUi(running: Boolean) {
-            if (isDestroyed || isFinishing || !dialog.isShowing) return
-            dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.isEnabled = !running && latestReport != null
-            dialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.isEnabled = !running
-            dialog.getButton(AlertDialog.BUTTON_NEGATIVE)?.setText(
-                if (running) R.string.benchmark_stop else R.string.benchmark_close
-            )
-        }
-
-        fun startRun() {
-            if (isDestroyed || isFinishing || !dialog.isShowing) return
-            if (!engine.isModelLoaded) {
-                Toast.makeText(this, R.string.benchmark_model_not_loaded, Toast.LENGTH_SHORT).show()
-                return
-            }
-            latestReport = null
-            tvReport.setText(R.string.benchmark_status_preparing)
-            setRunningUi(true)
-            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-
-            benchmarkJob?.cancel()
-            benchmarkJob = lifecycleScope.launch {
-                try {
-                    val report = BenchmarkRunner.run(applicationContext, engine) { progress ->
-                        runOnUiThread {
-                            if (isDestroyed || isFinishing || !dialog.isShowing) return@runOnUiThread
-                            tvReport.text = when (progress) {
-                                BenchmarkRunner.Progress.Preparing ->
-                                    getString(R.string.benchmark_status_preparing)
-                                BenchmarkRunner.Progress.Prefilling ->
-                                    getString(R.string.benchmark_status_prefilling)
-                                is BenchmarkRunner.Progress.Decoding ->
-                                    getString(
-                                        R.string.benchmark_status_decoding,
-                                        progress.emittedChunks,
-                                        progress.targetTokens,
-                                        progress.ttftMs
-                                    )
-                            }
-                        }
-                    }
-                    latestReport = report
-                    if (!isDestroyed && !isFinishing && dialog.isShowing) {
-                        tvReport.text = report.toDisplayText(displayLabels)
-                    }
-                } catch (e: CancellationException) {
-                    if (!isDestroyed && !isFinishing && dialog.isShowing) {
-                        tvReport.setText(R.string.benchmark_cancelled)
-                    }
-                    throw e
-                } catch (e: Exception) {
-                    Log.e(TAG, "In-app benchmark failed", e)
-                    if (!isDestroyed && !isFinishing && dialog.isShowing) {
-                        tvReport.text = getString(
-                            R.string.benchmark_failed,
-                            e.message ?: e.javaClass.simpleName
-                        )
-                    }
-                } finally {
-                    if (!isDestroyed && !isFinishing) {
-                        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                    }
-                    setRunningUi(false)
-                }
-            }
-        }
-
-        dialog.setOnDismissListener {
-            if (benchmarkJob?.isActive == true) {
-                engine.cancelGeneration()
-                benchmarkJob?.cancel()
-            }
-            benchmarkJob = null
-            if (!isDestroyed && !isFinishing) {
-                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-            }
-            if (benchmarkDialog === dialog) {
-                benchmarkDialog = null
-            }
-        }
-
-        dialog.show()
-        dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.setOnClickListener {
-            val report = latestReport ?: return@setOnClickListener
-            getSystemService(ClipboardManager::class.java)
-                ?.setPrimaryClip(ClipData.newPlainText("MobiInfer Benchmark", report.toMarkdownReport()))
-            if (!isDestroyed && !isFinishing) {
-                Toast.makeText(this, R.string.benchmark_report_copied, Toast.LENGTH_SHORT).show()
-            }
-        }
-        dialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.setOnClickListener {
-            startRun()
-        }
-        dialog.getButton(AlertDialog.BUTTON_NEGATIVE)?.setOnClickListener {
-            if (benchmarkJob?.isActive == true) {
-                engine.cancelGeneration()
-                benchmarkJob?.cancel()
-            } else {
-                dialog.dismiss()
-            }
-        }
-        startRun()
-    }
-
-    private fun showRuntimeLogViewerDialog() {
-        if (isDestroyed || isFinishing) return
-        val dp = resources.displayMetrics.density
-        val padH = (16 * dp).roundToInt()
-        val padV = (12 * dp).roundToInt()
-
-        val tvLogs = TextView(this).apply {
-            typeface = Typeface.MONOSPACE
-            textSize = 11f
-            setTextIsSelectable(true)
-            setText(R.string.runtime_logs_loading)
-            setPaddingRelative(padH, padV, padH, padV)
-        }
-        val scrollView = ScrollView(this).apply {
-            addView(tvLogs)
-        }
-
-        val dialog = AlertDialog.Builder(this)
-            .setTitle(R.string.runtime_logs_title)
-            .setView(scrollView)
-            .setPositiveButton(R.string.runtime_logs_copy, null)
-            .setNeutralButton(R.string.runtime_logs_refresh, null)
-            .setNegativeButton(R.string.runtime_logs_close, null)
-            .create()
-
-        var latestSnapshot: String? = null
-        var loadJob: Job? = null
-
-        fun reloadLogs() {
-            loadJob?.cancel()
-            latestSnapshot = null
-            tvLogs.setText(R.string.runtime_logs_loading)
-            val backendDesc = LlamaEngine.getLoadedBackendDescription()
-                .ifBlank { LlamaEngine.getActiveBackendDescription() }
-                .ifBlank { LlamaEngine.getActiveBackend().name }
-            val modelId = LlamaEngine.loadedModelId ?: LlamaEngine.getSelectedModel(this).id
-            val apiInfo = if (localApiController.isRunning) "${localApiController.bindHost}:${localApiController.port}" else "stopped"
-            val header = "device=${Build.MANUFACTURER} ${Build.MODEL} (SDK ${Build.VERSION.SDK_INT})\n" +
-                "backend=$backendDesc | model=$modelId | local_api=$apiInfo"
-            loadJob = lifecycleScope.launch {
-                val snapshot = withContext(Dispatchers.IO) {
-                    RuntimeLogBuffer.collectSnapshot(includeLogcat = true, header = header)
-                }
-                if (isDestroyed || isFinishing || !dialog.isShowing) return@launch
-                latestSnapshot = snapshot
-                tvLogs.text = snapshot
-                scrollView.post {
-                    if (!isDestroyed && !isFinishing && dialog.isShowing) {
-                        scrollView.fullScroll(View.FOCUS_DOWN)
-                    }
-                }
-            }
-        }
-
-        dialog.setOnDismissListener {
-            loadJob?.cancel()
-            loadJob = null
-            if (logViewerDialog === dialog) {
-                logViewerDialog = null
-            }
-        }
-
-        logViewerDialog?.dismiss()
-        logViewerDialog = dialog
-        dialog.show()
-        dialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.setOnClickListener {
-            reloadLogs()
-        }
-        dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.setOnClickListener {
-            val content = latestSnapshot ?: return@setOnClickListener
-            val clipboard = getSystemService(ClipboardManager::class.java)
-            val (safeLogs, _) = ConversationMarkdownExporter.clampForBinderClipboard(
-                markdown = content,
-                truncatedNotice = getString(R.string.export_chat_truncated_notice)
-            )
-            val copied = if (clipboard != null) {
-                try {
-                    clipboard.setPrimaryClip(ClipData.newPlainText("MobiInfer Runtime Logs", safeLogs))
-                    true
-                } catch (_: RuntimeException) {
-                    false
-                }
-            } else {
-                false
-            }
-            if (!isDestroyed && !isFinishing) {
-                Toast.makeText(
-                    this,
-                    if (copied) R.string.runtime_logs_copied else R.string.diagnostics_export_failed_toast,
-                    Toast.LENGTH_SHORT
-                ).show()
-            }
-        }
-        reloadLogs()
     }
 
     private fun setupDebugLogs() {
@@ -1518,7 +1077,7 @@ class ModelManagerActivity : AppCompatActivity() {
 
     private fun selectModel(model: ModelInfo) {
         val previous = LlamaEngine.getSelectedModel(this)
-        if (localApiController.isBusy || benchmarkJob?.isActive == true) {
+        if (localApiController.isBusy || diagnosticsAndBenchmarkCoordinator.isBenchmarkRunning) {
             modelAdapter.updateSelection(previous.id)
             Toast.makeText(this, R.string.toast_please_wait_model, Toast.LENGTH_SHORT).show()
             return
@@ -2288,7 +1847,7 @@ class ModelManagerActivity : AppCompatActivity() {
     }
 
     private fun confirmDelete(model: ModelInfo) {
-        if (benchmarkJob?.isActive == true) {
+        if (diagnosticsAndBenchmarkCoordinator.isBenchmarkRunning) {
             Toast.makeText(this, R.string.toast_please_wait_model, Toast.LENGTH_SHORT).show()
             return
         }
@@ -2413,15 +1972,7 @@ class ModelManagerActivity : AppCompatActivity() {
             job.cancel()
         }
         residualAdapterJobs.clear()
-        if (benchmarkJob?.isActive == true) {
-            engine.cancelGeneration()
-            benchmarkJob?.cancel()
-        }
-        benchmarkJob = null
-        benchmarkDialog?.dismiss()
-        benchmarkDialog = null
-        logViewerDialog?.dismiss()
-        logViewerDialog = null
+        diagnosticsAndBenchmarkCoordinator.onDestroy()
         orphanedStorageDialog?.dismiss()
         orphanedStorageDialog = null
         if (::localApiController.isInitialized) {
