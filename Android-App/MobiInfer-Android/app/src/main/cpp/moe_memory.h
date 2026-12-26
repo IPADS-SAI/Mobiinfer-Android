@@ -276,7 +276,10 @@ inline KvPagedPolicy moe_resolve_kv_paged_policy(
                    std::strcmp(env_kv_paged, "yes") == 0  || std::strcmp(env_kv_paged, "YES") == 0) {
             enabled = true;
         } else {
-            enabled = std::atoi(env_kv_paged) != 0;
+            errno = 0;
+            char * end = nullptr;
+            const long v = std::strtol(env_kv_paged, &end, 10);
+            enabled = (errno == 0 && end != env_kv_paged && v != 0);
         }
     }
 
