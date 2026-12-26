@@ -5,9 +5,9 @@
   "base_tree": "602498e78d1b02dc6cbaf634ed1fe3e4acf9b819",
   "compat_patch_count": 5,
   "compat_tree": "55d525b7ef347ac7d739548d36bcb9c8cf25e659",
-  "source_tree": "fb60f63aee7cb95f3cdf6ea72c7c0ab14461933d",
+  "source_tree": "e342df3ac3d24d675a927639aafcf5ed1a2955ac",
   "series_file": "series",
-  "series_sha256": "e26e163808b9df684d62b36394ed5d4f92f100025f2a68f95702502fa34f4710",
+  "series_sha256": "655f2b0c9bbab2e0a67bb6f237a435fddcebef132393b9077d31a919c6f86127",
   "patches": [
     {
       "name": "10-ggml-core.patch",
@@ -76,6 +76,10 @@
     {
       "name": "101-hexagon-unsupported-revision.patch",
       "sha256": "4b7ca726728eb4d20e96b749e3b67d16caefd73f21e154ece95ec183dbdbd4a5"
+    },
+    {
+      "name": "102-hexagon-rope-apply-interleaved-hvx.patch",
+      "sha256": "e8f69d0f46ee401d2a09be43b624ebe388065af8423609be86b44b9d99b43f08"
     }
   ],
   "features": {

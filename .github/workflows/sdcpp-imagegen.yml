@@ -102,6 +102,9 @@ jobs:
       - name: Run Hexagon image memory policy test against patched image ggml
         run: bash ggml/src/ggml-hexagon/tests/run-memory-policy-test.sh
 
+      - name: Run Hexagon ROPE_APPLY full-op test against patched image ggml
+        run: bash ggml/src/ggml-hexagon/tests/run-rope-apply-host-test.sh
+
       - name: Verify pure C11 compatibility of public imagegen and MoE C ABI headers
         run: |
           printf '#include "tools/imagegen/imagegen.h"\n#include "src/moe/sd_moe_abi.h"\n' \
