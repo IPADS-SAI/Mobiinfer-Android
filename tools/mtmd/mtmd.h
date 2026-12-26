@@ -140,7 +140,7 @@ MTMD_API bool mtmd_vision_unload(mtmd_context * ctx);
 // No-op returning true if the weights are already resident.
 MTMD_API bool mtmd_vision_reload(mtmd_context * ctx);
 
-// Whether the encoder weights are currently resident.
+// Whether vision or audio encoder weights are currently resident.
 MTMD_API bool mtmd_vision_loaded(const mtmd_context * ctx);
 
 // whether we need to set non-causal mask before llama_decode

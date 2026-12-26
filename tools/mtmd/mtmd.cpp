@@ -1,6 +1,7 @@
 #include "clip.h"
 #include "clip-impl.h"
 #include "mtmd.h"
+#include "mtmd-state.h"
 #include "mtmd-audio.h"
 #include "mtmd-encode-util.h"
 #include "mtmd-image.h"
@@ -291,6 +292,9 @@ struct mtmd_context {
     // Leaves ctx_v / ctx_a null on failure. Does NOT build the derived preprocessing
     // state -- callers run init_vision() / init_audio() once the encoders are loaded.
     bool load_clip_weights() {
+        if (mtmd_encoder_is_loaded(ctx_v, ctx_a)) {
+            return true;
+        }
         if (ms_load_fname.empty()) {
             LOG_ERR("%s: no mmproj filename recorded, cannot load CLIP weights\n", __func__);
             return false;
@@ -315,7 +319,7 @@ struct mtmd_context {
         ms_has_vision = ctx_v != nullptr;
         ms_has_audio  = ctx_a != nullptr;
 
-        return ctx_v != nullptr || ctx_a != nullptr;
+        return mtmd_encoder_is_loaded(ctx_v, ctx_a);
     }
 
     void init_vision() {
@@ -722,7 +726,7 @@ bool mtmd_vision_loaded(const mtmd_context * ctx) {
         return false;
     }
     std::lock_guard<std::recursive_mutex> lock(ctx->preproc_mtx);
-    return ctx->ctx_v != nullptr;
+    return mtmd_encoder_is_loaded(ctx->ctx_v, ctx->ctx_a);
 }
 
 bool mtmd_vision_unload(mtmd_context * ctx) {
@@ -756,7 +760,7 @@ bool mtmd_vision_reload(mtmd_context * ctx) {
         return false;
     }
     std::lock_guard<std::recursive_mutex> lock(ctx->preproc_mtx);
-    if (ctx->ctx_v) {
+    if (mtmd_encoder_is_loaded(ctx->ctx_v, ctx->ctx_a)) {
         return true;
     }
     if (!ctx->load_clip_weights()) {
@@ -769,7 +773,7 @@ bool mtmd_vision_reload(mtmd_context * ctx) {
     if (ctx->ctx_a) {
         ctx->init_audio();
     }
-    return ctx->ctx_v != nullptr;
+    return mtmd_encoder_is_loaded(ctx->ctx_v, ctx->ctx_a);
 }
 
 void mtmd_set_image_max_slice_nums(mtmd_context * ctx, int n) {

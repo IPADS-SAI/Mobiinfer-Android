@@ -157,15 +157,24 @@ static bool finite_vector(const std::vector<float> & data) {
 
 static std::vector<float> resample_mono_linear(const std::vector<float> & input, int source_rate, int target_rate) {
     if (input.empty() || source_rate <= 0 || target_rate <= 0 || source_rate == target_rate) {
-        return input;
+        return input.size() <= VOXCPM2_MAX_REFERENCE_AUDIO_SAMPLES ? input : std::vector<float>{};
     }
     if (input.size() == 1) {
         return input;
     }
 
-    const double ratio = static_cast<double>(target_rate) / static_cast<double>(source_rate);
-    const size_t n_out = std::max<size_t>(1, static_cast<size_t>(std::ceil(static_cast<double>(input.size()) * ratio)));
-    std::vector<float> output(n_out, 0.0f);
+    size_t n_out = 0;
+    if (!voxcpm2_resampled_sample_count(input.size(), source_rate, target_rate, n_out)) {
+        return {};
+    }
+
+    std::vector<float> output;
+    try {
+        output.assign(n_out, 0.0f);
+    } catch (const std::bad_alloc &) {
+        return {};
+    }
+
     const double       src_step = static_cast<double>(source_rate) / static_cast<double>(target_rate);
     for (size_t i = 0; i < n_out; ++i) {
         const double src_pos = static_cast<double>(i) * src_step;
@@ -1078,6 +1087,9 @@ std::vector<float> VoxCPM2Runtime::run_residual_fusion(const std::vector<float> 
 }
 
 bool VoxCPM2Runtime::ensure_decode_front_half_graph(int n_timesteps, float cfg_value) {
+    if (n_timesteps <= 0 || n_timesteps > VOXCPM2_MAX_INFERENCE_TIMESTEPS) {
+        return fail("inference_timesteps is outside the supported range");
+    }
     if (cached_front_half.graph && cached_front_half.cached_timesteps == n_timesteps &&
         cached_front_half.cached_cfg == cfg_value) {
         return true;
@@ -1213,6 +1225,11 @@ bool VoxCPM2Runtime::run_decode_front_half(const std::vector<float> &    noise,
 }
 
 VoxCPM2DecodeStepResult VoxCPM2Runtime::decode_step(const VoxCPM2GenerateParams & params) {
+    std::string params_error;
+    if (!voxcpm2_validate_generate_params(params, &params_error)) {
+        fail(params_error);
+        return {};
+    }
     if (params.seed != 0) {
         rng.seed(params.seed + static_cast<uint32_t>(current_position));
     }
@@ -1223,6 +1240,11 @@ VoxCPM2DecodeStepResult VoxCPM2Runtime::decode_step(const std::vector<float> &  
                                                     const VoxCPM2GenerateParams & params) {
     clear_error();
     VoxCPM2DecodeStepResult result;
+    std::string params_error;
+    if (!voxcpm2_validate_generate_params(params, &params_error)) {
+        fail(params_error);
+        return result;
+    }
     if (!is_initialized || !state_ready) {
         fail("decode_step requires initialized runtime and successful prefill");
         return result;
@@ -1282,6 +1304,11 @@ VoxCPM2DecodeStepResult VoxCPM2Runtime::decode_step(const std::vector<float> &  
 
 void VoxCPM2Runtime::decode_loop(const VoxCPM2GenerateParams &                                params,
                                  const std::function<void(const VoxCPM2DecodeStepResult &)> & callback) {
+    std::string params_error;
+    if (!voxcpm2_validate_generate_params(params, &params_error)) {
+        fail(params_error);
+        return;
+    }
     for (int i = 0; i < params.max_steps; ++i) {
         VoxCPM2DecodeStepResult step = decode_step(params);
         if (step.latent_patch.empty()) {
@@ -1471,6 +1498,10 @@ std::vector<float> VoxCPM2Runtime::encode_reference_audio(const std::vector<floa
 
     const int          actual_sample_rate = sample_rate > 0 ? sample_rate : audio_vae.config.sample_rate;
     std::vector<float> audio = resample_mono_linear(reference_wav, actual_sample_rate, audio_vae.config.sample_rate);
+    if (audio.empty()) {
+        fail("reference_audio exceeds the maximum supported resampled size");
+        return {};
+    }
     const int          audio_patch_len = patch_size() * audio_vae.config.hop_length();
     if (audio_patch_len <= 0) {
         fail("invalid AudioVAE hop length or patch size");
@@ -1729,6 +1760,11 @@ bool VoxCPM2Runtime::build_continuation_prefill_inputs(const std::vector<int32_t
 std::vector<float> VoxCPM2Runtime::generate_tokens(const std::vector<int32_t> &  token_ids,
                                                    const VoxCPM2GenerateParams & params) {
     clear_error();
+    std::string params_error;
+    if (!voxcpm2_validate_generate_params(params, &params_error)) {
+        fail(params_error);
+        return {};
+    }
     if (params.seed != 0) {
         rng.seed(params.seed);
     }
@@ -1771,6 +1807,11 @@ std::vector<float> VoxCPM2Runtime::generate(const std::string & text, const VoxC
 std::vector<float> VoxCPM2Runtime::generate_with_clone(const std::string &           text,
                                                        const std::vector<float> &    reference_wav,
                                                        const VoxCPM2GenerateParams & params) {
+    std::string params_error;
+    if (!voxcpm2_validate_generate_params(params, &params_error)) {
+        fail(params_error);
+        return {};
+    }
     std::vector<int32_t> token_ids = tokenize_text(text, false, true);
     if (token_ids.empty()) {
         if (last_error_msg.empty()) {
@@ -1806,6 +1847,11 @@ std::vector<float> VoxCPM2Runtime::generate_with_continuation(const std::string 
                                                              const std::string &           prompt_text,
                                                              const std::vector<float> &    prompt_wav,
                                                              const VoxCPM2GenerateParams & params) {
+    std::string params_error;
+    if (!voxcpm2_validate_generate_params(params, &params_error)) {
+        fail(params_error);
+        return {};
+    }
     // Continuation-mode voice cloning (Python voxcpm2.py:589-623 / 668-676).
     // Tokenize the CONCATENATED string (prompt_text + target_text) ONCE so that
     // CJK multi-char expansion applies to the joined string — do NOT tokenize the
@@ -1859,6 +1905,10 @@ std::vector<float> VoxCPM2Runtime::generate_with_continuation(const std::string 
 bool VoxCPM2Runtime::decode_streaming_from_ready_state(const VoxCPM2GenerateParams &     params,
                                                        const VoxCPM2AudioChunkCallback & callback) {
     clear_error();
+    std::string params_error;
+    if (!voxcpm2_validate_generate_params(params, &params_error)) {
+        return fail(params_error);
+    }
     if (!is_initialized || !state_ready) {
         return fail("streaming decode requires initialized runtime and successful prefill");
     }
@@ -1916,6 +1966,10 @@ bool VoxCPM2Runtime::generate_tokens_streaming(const std::vector<int32_t> &     
                                                const VoxCPM2AudioChunkCallback & callback,
                                                const VoxCPM2GenerateParams &     params) {
     clear_error();
+    std::string params_error;
+    if (!voxcpm2_validate_generate_params(params, &params_error)) {
+        return fail(params_error);
+    }
     if (params.seed != 0) {
         rng.seed(params.seed);
     }
@@ -1948,6 +2002,10 @@ bool VoxCPM2Runtime::generate_with_clone_streaming(const std::string &          
                                                    const VoxCPM2AudioChunkCallback & callback,
                                                    const VoxCPM2GenerateParams &     params) {
     clear_error();
+    std::string params_error;
+    if (!voxcpm2_validate_generate_params(params, &params_error)) {
+        return fail(params_error);
+    }
     std::vector<int32_t> token_ids = tokenize_text(text, false, true);
     if (token_ids.empty()) {
         if (last_error_msg.empty()) {
@@ -1981,6 +2039,10 @@ bool VoxCPM2Runtime::generate_with_continuation_streaming(const std::string &   
                                                           const VoxCPM2AudioChunkCallback & callback,
                                                           const VoxCPM2GenerateParams &     params) {
     clear_error();
+    std::string params_error;
+    if (!voxcpm2_validate_generate_params(params, &params_error)) {
+        return fail(params_error);
+    }
     // Same tokenize-once rule as generate_with_continuation (CJK expansion on joined string).
     const std::string    joined_text = prompt_text + target_text;
     std::vector<int32_t> token_ids   = tokenize_text(joined_text, false, true);
