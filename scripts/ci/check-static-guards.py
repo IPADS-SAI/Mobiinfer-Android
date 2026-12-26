@@ -45,7 +45,7 @@ Runs two categories of fast, deterministic checks (pure Python, zero external de
 2. Diff-ratchet checks (when --base <ref> or --diff-file <path> is provided; inspects
    ONLY newly added '+' lines so existing code stays green while regressions fail):
    - No new bare setenv()/unsetenv() in Android cpp, ggml-hexagon, ggml-vulkan,
-     tools/{imagegen,mtmd,server}, src/, common/speculative.cpp, or patches/sdcpp/*.patch
+     tools/{imagegen,mtmd,server}, src/, common/speculative*, or patches/sdcpp/*.patch
      (require ScopedEnvGuard or explicit `// ci-allow-env` justification)
    - No new raw getenv() across the 5 consolidated runtime trees outside the 8
      authoritative config convergence modules (or explicit `// ci-allow-env`)
@@ -3159,7 +3159,7 @@ def run_diff_ratchet(
         "tools/mtmd/",
         "tools/server/",
         "src/",
-        "common/speculative.cpp",
+        "common/speculative",
     )
     abort_prefixes = (
         "ggml/src/ggml-hexagon/",
@@ -3169,7 +3169,7 @@ def run_diff_ratchet(
         "tools/mtmd/",
         "Android-App/MobiInfer-Android/app/src/main/cpp/",
         "src/",
-        "common/speculative.cpp",
+        "common/speculative",
     )
     atoi_prefixes = (
         "src/",

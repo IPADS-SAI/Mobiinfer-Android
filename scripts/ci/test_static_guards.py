@@ -1034,16 +1034,37 @@ class DiffRatchetTests(unittest.TestCase):
     def test_expanded_abort_atoi_getenv_and_sdcpp_patch_ratchets(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            # Expanded abort coverage (tools/mtmd, tools/imagegen, ggml-vulkan, src, common/speculative.cpp)
+            # Expanded abort coverage (tools/mtmd, tools/imagegen, ggml-vulkan, src, common/speculative*)
             for rel in (
                 "tools/mtmd/clip.cpp",
                 "tools/imagegen/imagegen.cpp",
                 "ggml/src/ggml-vulkan/ggml-vulkan.cpp",
                 "src/llama-context.cpp",
                 "common/speculative.cpp",
+                "common/speculative-dflash.cpp",
+                "common/speculative-dspine.cpp",
+                "common/speculative-mtp.cpp",
+                "common/speculative-internal.h",
             ):
                 hits = self._run_diff(root, rel, 'GGML_ABORT("boom");\n', 1, ['GGML_ABORT("boom");'])
                 self.assertEqual([h.rule for h in hits], ["diff_no_new_abort"], rel)
+
+            # Expanded setenv coverage across split common/speculative* files
+            for rel in (
+                "common/speculative.cpp",
+                "common/speculative-dflash.cpp",
+                "common/speculative-dspine.cpp",
+                "common/speculative-mtp.cpp",
+                "common/speculative-internal.h",
+            ):
+                hits_setenv = self._run_diff(
+                    root,
+                    rel,
+                    'setenv("LLAMA_SPEC_TEST", "1", 1);\n',
+                    1,
+                    ['setenv("LLAMA_SPEC_TEST", "1", 1);'],
+                )
+                self.assertEqual([h.rule for h in hits_setenv], ["diff_no_bare_setenv"], rel)
 
             # diff_no_new_atoi blocks newly added atoi/atol/atoll in runtime paths, allows tests
             hits_atoi = self._run_diff(
