@@ -361,7 +361,8 @@ class LlamaEngine private constructor(
         // Preferences delegating facade (backed by ModelPrefsStore).
         fun getMaxMemoryBudgetMb(context: Context): Int = ModelPrefsStore.getMaxMemoryBudgetMb(context)
         fun getMemoryBudgetMb(context: Context): Int = ModelPrefsStore.getMemoryBudgetMb(context)
-        fun getEffectiveMemoryBudgetMb(context: Context): Int = ModelPrefsStore.getEffectiveMemoryBudgetMb(context)
+        fun getEffectiveMemoryBudgetMb(context: Context): Int =
+            ModelPrefsStore.getEffectiveMemoryBudgetMb(context, getSelectedModel(context))
         fun setMemoryBudgetMb(context: Context, value: Int) = ModelPrefsStore.setMemoryBudgetMb(context, value)
 
         fun getMaxContextSize(context: Context): Int =
@@ -371,7 +372,8 @@ class LlamaEngine private constructor(
         fun setContextSize(context: Context, value: Int) =
             ModelPrefsStore.setContextSize(context, getActiveBackend(), value, isLowVmemDevice())
 
-        fun isElasticResizeEnabled(context: Context): Boolean = ModelPrefsStore.isElasticResizeEnabled(context)
+        fun isElasticResizeEnabled(context: Context): Boolean =
+            ModelPrefsStore.isElasticResizeEnabled(context, getSelectedModel(context))
         fun setElasticResizeEnabled(context: Context, enabled: Boolean) = ModelPrefsStore.setElasticResizeEnabled(context, enabled)
 
         fun isForegroundDmaPacingEnabled(context: Context): Boolean = ModelPrefsStore.isForegroundDmaPacingEnabled(context)
@@ -1265,8 +1267,10 @@ class LlamaEngine private constructor(
                         "${modelInfo.displayName} vision weights are missing or unreadable"
                     }
                 }
-                val elasticEnabled = isElasticResizeEnabled(context)
-                val effectiveBudgetMb = getEffectiveMemoryBudgetMb(context)
+                // The caller may still be loading the previous selection.
+                // Size the actual bundle resolved from pathToModel.
+                val elasticEnabled = ModelPrefsStore.isElasticResizeEnabled(context, modelInfo)
+                val effectiveBudgetMb = ModelPrefsStore.getEffectiveMemoryBudgetMb(context, modelInfo)
                 val requestedContextSize = getContextSize(context)
                 RuntimeLogBuffer.log(
                     "model",
@@ -3070,9 +3074,9 @@ class LlamaEngine private constructor(
                     loadedContextSize = getLoadedContextSize(),
                     desiredContextSize = getContextSize(context),
                     loadedElasticResize = getLoadedElasticResize(),
-                    desiredElasticResize = isElasticResizeEnabled(context),
+                    desiredElasticResize = ModelPrefsStore.isElasticResizeEnabled(context, model),
                     loadedMemoryBudgetMb = getLoadedMemoryBudgetMb(),
-                    desiredMemoryBudgetMb = getEffectiveMemoryBudgetMb(context),
+                    desiredMemoryBudgetMb = ModelPrefsStore.getEffectiveMemoryBudgetMb(context, model),
                     loadedRequestedContextSize = getLoadedRequestedContextSize(),
                 )
                 if (isReady && loadedModelId == model.id && !reloadPending && !configStale) return@withContext

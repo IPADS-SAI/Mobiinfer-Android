@@ -1335,7 +1335,7 @@ class ModelManagerActivity : AppCompatActivity() {
 
     private fun setupElasticResize() {
         val toggle = findViewById<MaterialSwitch>(R.id.switch_elastic_resize)
-        toggle.isChecked = LlamaEngine.isElasticResizeEnabled(this)
+        toggle.isChecked = ModelPrefsStore.isElasticResizeEnabled(this)
         toggle.setOnCheckedChangeListener { _, enabled ->
             LlamaEngine.setElasticResizeEnabled(this, enabled)
             updateMemoryBudgetVisibility()
@@ -1480,7 +1480,7 @@ class ModelManagerActivity : AppCompatActivity() {
             selectedModel.expertsDirectory != null
         val elasticOn = LlamaEngine.isElasticResizeEnabled(this)
 
-        val elasticVisibility = if (isMoe) View.VISIBLE else View.GONE
+        val elasticVisibility = if (isMoe && !selectedModel.hasFixedExpertWindow) View.VISIBLE else View.GONE
         findViewById<View>(R.id.card_elastic_resize).visibility = elasticVisibility
         findViewById<View>(R.id.div_elastic_resize).visibility = elasticVisibility
 

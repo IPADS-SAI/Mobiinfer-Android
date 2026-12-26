@@ -780,6 +780,7 @@ endif()
 
 add_executable(test-moe-memory-plan test-moe-memory-plan.cpp)
 target_include_directories(test-moe-memory-plan PRIVATE
+    ${PROJECT_SOURCE_DIR}/vendor
     ${PROJECT_SOURCE_DIR}
     ${PROJECT_SOURCE_DIR}/ggml/include
     ${CMAKE_CURRENT_SOURCE_DIR}/../Android-App/MobiInfer-Android/app/src/main/cpp)
