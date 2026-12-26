@@ -136,6 +136,14 @@ void sdcpp_log_bridge(sd_log_level_t level, const char * text, void * /*data*/) 
         if (text == nullptr) {
             return;
         }
+        // Capture root-cause SD_LOG_ERROR during an active generation on this
+        // thread even if no trace hook is installed, so DSP timeouts / compute
+        // failures propagate into imagegen_generate(..., &err) rather than being lost.
+        // Fatal DSP errors supersede earlier recoverable errors (e.g. retried OOM).
+        if (level == SD_LOG_ERROR && g_active_ctx != nullptr &&
+            imagegen_policy::should_capture_sd_error(tls_last_failure, text)) {
+            tls_last_failure = imagegen_policy::sanitize_single_line_error(text, 180);
+        }
         imagegen_trace_cb cb   = nullptr;
         void *            data = nullptr;
         if (!load_trace_hook(cb, data)) {
@@ -1032,8 +1040,8 @@ IMAGEGEN_API bool imagegen_generate(imagegen_ctx * ctx,
             announce_stage(IMAGEGEN_STAGE_DECODING);
             gen_tls_guard.completed = true;
             if (!generated || raw_result == nullptr || raw_result->count <= 0) {
-                char detail[256];
-                char tail[200] = "";
+                char detail[384];
+                char tail[220] = "";
                 if (!tls_last_failure.empty()) {
                     std::snprintf(tail, sizeof(tail), ", %s", tls_last_failure.c_str());
                 }
@@ -1047,8 +1055,28 @@ IMAGEGEN_API bool imagegen_generate(imagegen_ctx * ctx,
 
             bool ok = false;
             const sd_image_t & img = raw_result->items[0].image;
-            if (img.data != nullptr && img.width > 0 && img.height > 0) {
-                const int comp = img.channel > 0 ? static_cast<int>(img.channel) : 3;
+            const int comp = img.channel > 0 ? static_cast<int>(img.channel) : 3;
+            const auto validation = imagegen_policy::validate_generated_image(
+                img.data, img.width, img.height, static_cast<uint32_t>(comp));
+            if (!validation.valid) {
+                char detail[384];
+                char tail[200] = "";
+                if (!tls_last_failure.empty()) {
+                    std::snprintf(tail, sizeof(tail), "; backend: %s", tls_last_failure.c_str());
+                }
+                std::snprintf(detail, sizeof(detail),
+                              "%s (%ux%u, rgb=%u,%u,%u%s)",
+                              validation.reason,
+                              img.width,
+                              img.height,
+                              static_cast<unsigned>(validation.sample_rgb[0]),
+                              static_cast<unsigned>(validation.sample_rgb[1]),
+                              static_cast<unsigned>(validation.sample_rgb[2]),
+                              tail);
+                imagegen_trace("rejecting generated image: %s", detail);
+                tls_last_failure.assign(detail);
+                if (err != nullptr) { *err = tls_last_failure.c_str(); }
+            } else {
                 ok = imagegen_write_png_stored(out_png_path,
                                                static_cast<int>(img.width),
                                                static_cast<int>(img.height),

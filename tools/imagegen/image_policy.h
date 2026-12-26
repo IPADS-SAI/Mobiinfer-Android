@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <string>
 #include <vector>
@@ -341,6 +342,145 @@ inline VaeTilingDecision resolve_vae_tiling_policy(
         }
     }
     return dec;
+}
+
+inline constexpr uint64_t kDegenerateCheckMinPixels = 64ULL;
+
+struct GeneratedImageValidation {
+    bool         valid         = false;
+    const char * reason        = "";
+    uint8_t      sample_rgb[3] = {0, 0, 0};
+};
+
+// Reject null/empty buffers and completely uniform (zero-variance) images across
+// all RGB channels (e.g. solid mid-grey 128,128,128 from zeroed VAE output or
+// solid black 0,0,0 from unwritten/NaN-clamped output). Exits on the first
+// differing pixel, so valid images incur O(1) cost.
+inline GeneratedImageValidation validate_generated_image(
+        const uint8_t * data,
+        uint32_t        width,
+        uint32_t        height,
+        uint32_t        channels) {
+    GeneratedImageValidation out;
+    if (data == nullptr || width == 0 || height == 0 || channels == 0) {
+        out.reason = "empty image buffer";
+        return out;
+    }
+    const uint64_t pixel_count = static_cast<uint64_t>(width) * static_cast<uint64_t>(height);
+    if (pixel_count == 0 ||
+        pixel_count > (std::numeric_limits<size_t>::max() / static_cast<size_t>(channels))) {
+        out.reason = "invalid image dimensions";
+        return out;
+    }
+
+    const uint32_t check_ch = std::min<uint32_t>(channels, 3u);
+    const uint8_t  r0       = data[0];
+    const uint8_t  g0       = (channels > 1u) ? data[1] : r0;
+    const uint8_t  b0       = (channels > 2u) ? data[2] : r0;
+    out.sample_rgb[0]       = r0;
+    out.sample_rgb[1]       = g0;
+    out.sample_rgb[2]       = b0;
+
+    if (pixel_count < kDegenerateCheckMinPixels) {
+        out.valid = true;
+        return out;
+    }
+
+    const uint8_t ref[3] = {r0, g0, b0};
+    for (uint64_t p = 1; p < pixel_count; ++p) {
+        const uint8_t * px = data + static_cast<size_t>(p) * static_cast<size_t>(channels);
+        for (uint32_t c = 0; c < check_ch; ++c) {
+            if (px[c] != ref[c]) {
+                out.valid = true;
+                return out;
+            }
+        }
+    }
+
+    out.valid  = false;
+    out.reason = "degenerate constant image output";
+    return out;
+}
+
+inline std::string sanitize_single_line_error(const char * raw, size_t max_len = 180) {
+    if (raw == nullptr || max_len == 0) {
+        return {};
+    }
+    std::string out;
+    out.reserve(std::min<size_t>(max_len, 180));
+    bool prev_space = true;
+    for (const unsigned char * p = reinterpret_cast<const unsigned char *>(raw); *p != '\0'; ++p) {
+        const bool is_ws = (*p == '\n' || *p == '\r' || *p == '\t' || *p == ' ');
+        if (is_ws) {
+            if (!prev_space) {
+                if (out.size() >= max_len) {
+                    break;
+                }
+                out.push_back(' ');
+                prev_space = true;
+            }
+            continue;
+        }
+        if (out.size() >= max_len) {
+            break;
+        }
+        out.push_back(static_cast<char>(*p));
+        prev_space = false;
+    }
+    while (!out.empty() && out.back() == ' ') {
+        out.pop_back();
+    }
+    // Trim any incomplete trailing UTF-8 multi-byte sequence if truncation cut mid-codepoint.
+    if (!out.empty()) {
+        size_t tail = out.size();
+        while (tail > 0 && (static_cast<unsigned char>(out[tail - 1]) & 0xC0u) == 0x80u) {
+            --tail;
+        }
+        if (tail > 0) {
+            const unsigned char lead = static_cast<unsigned char>(out[tail - 1]);
+            size_t expected_len = 1;
+            if ((lead & 0xE0u) == 0xC0u) {
+                expected_len = 2;
+            } else if ((lead & 0xF0u) == 0xE0u) {
+                expected_len = 3;
+            } else if ((lead & 0xF8u) == 0xF0u) {
+                expected_len = 4;
+            }
+            if (expected_len > 1 && (out.size() - (tail - 1)) < expected_len) {
+                out.resize(tail - 1);
+            }
+        }
+    }
+    return out;
+}
+
+inline bool is_fatal_dsp_error_text(const char * text) {
+    if (text == nullptr) {
+        return false;
+    }
+    return std::strstr(text, "fatal DSP error") != nullptr ||
+           std::strstr(text, "dspqueue_read timeout") != nullptr ||
+           std::strstr(text, "event_synchronize watchdog timeout") != nullptr;
+}
+
+// Latch the first root-cause SD_LOG_ERROR for the active generation, while
+// allowing a subsequent fatal DSP error (e.g. 0xc watchdog timeout) to
+// supersede an earlier recoverable error (such as an initial untiled
+// ALLOC_FAILED that was retried with tiling). Once a fatal DSP error is
+// latched, keep that first fatal root cause.
+inline bool should_capture_sd_error(const std::string & current, const char * candidate) {
+    if (candidate == nullptr) {
+        return false;
+    }
+    const std::string sanitized = sanitize_single_line_error(candidate, 180);
+    if (sanitized.empty()) {
+        return false;
+    }
+    if (current.empty()) {
+        return true;
+    }
+    return is_fatal_dsp_error_text(sanitized.c_str()) &&
+           !is_fatal_dsp_error_text(current.c_str());
 }
 
 // Canonical Linux/Android AArch64 ELF AT_HWCAP / AT_HWCAP2 bit definitions
