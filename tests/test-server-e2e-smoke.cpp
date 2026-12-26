@@ -2998,9 +2998,49 @@ void test_case10_speculative_process_failure_no_hang(
                              "application/json");
         REQUIRE(r_ok != nullptr && r_ok->status == 200,
                 "Case 10C follow-up request failed after deferred verify failure");
+
+        // 10D. Exercise the actual DFlash2 layer getter, bypassing the dispatcher fault hook.
+        // The fixture taps layers 0 and 2. Disable only the second tap to fail mid-gather,
+        // then retry the same uncached prompt on the same slot and compare greedy tokens.
+        const json req = {
+            {"prompt", "alpha beta gamma delta"}, {"n_predict", 8}, {"temperature", 0.0},
+            {"ignore_eos", true}, {"cache_prompt", false}, {"return_tokens", true}, {"id_slot", 0},
+        };
+        int status = 0;
+        const auto baseline = http_post_json(cli, "/completion", req, &status);
+        REQUIRE(status == 200 && baseline.at("timings").value("draft_n", 0) > 0,
+                "Case 10D expected a working DFlash2 draft");
+        const auto tokens = extract_tokens(baseline);
+        REQUIRE(tokens.size() == 8, "Case 10D incomplete baseline");
+        assert_all_slots_idle(srv, "Case 10D baseline");
+
+        // Mutate the context only on the server owner thread, once before each prefill.
+        static std::atomic<int> capture_layer_2{-1};
+        srv.ctx_server.set_moe_pressure_owner_cb([](llama_context * ctx, bool idle) {
+            if (!idle) {
+                const int enable = capture_layer_2.exchange(-1);
+                if (enable >= 0) {
+                    llama_set_embeddings_layer_inp(ctx, 2, enable != 0);
+                    llama_sched_reserve(ctx);
+                }
+            }
+        });
+        capture_layer_2.store(0);
+        const auto missing = http_post_json(cli, "/completion", req, &status);
+        REQUIRE(status == 500 && missing.dump().find("failed to process speculative draft batch") != std::string::npos,
+                "Case 10D expected missing layer to fail the request: " + missing.dump());
+        assert_all_slots_idle(srv, "Case 10D missing layer");
+
+        capture_layer_2.store(1);
+        const auto retry = http_post_json(cli, "/completion", req, &status);
+        srv.ctx_server.set_moe_pressure_owner_cb(nullptr);
+        REQUIRE(status == 200 && retry.at("timings").value("draft_n", 0) > 0,
+                "Case 10D expected drafting to resume after re-enabling layer 2");
+        CHECK_MSG(extract_tokens(retry) == tokens, "Case 10D recovered tokens diverged from baseline");
+        assert_all_slots_idle(srv, "Case 10D retry");
     }
 
-    std::printf("  Case 10 PASS: single-slot, multi-slot n=2, and deferred verify speculative failure recovery\n");
+    std::printf("  Case 10 PASS: single-slot, multi-slot n=2, deferred verify, and missing draft input recovery\n");
 }
 
 } // namespace

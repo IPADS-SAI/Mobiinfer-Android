@@ -153,8 +153,7 @@ LLAMA_API int32_t llama_model_n_swa_sink(const struct llama_model * model);
 // Flush any pending scheduler buffer reservation (e.g. after configuring layer_inp during init)
 LLAMA_API void llama_sched_reserve(struct llama_context * ctx);
 
-// mirrors:
-// LLAMA_API float * llama_get_embeddings(struct llama_context * ctx);
+// Returns nullptr if lid is out of range or no layer input buffer is available.
 LLAMA_API float * llama_get_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid);
 
 LLAMA_API llama_context * llama_get_ctx_other(struct llama_context * ctx);

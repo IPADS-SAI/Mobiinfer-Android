@@ -246,6 +246,9 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         add_executable(test-server-hybrid-multiturn-cache test-server-hybrid-multiturn-cache.cpp)
         target_include_directories(test-server-hybrid-multiturn-cache PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../tools/server)
         target_link_libraries(test-server-hybrid-multiturn-cache PRIVATE server-context llama llama-common Threads::Threads)
+        # Exercise short reads on both static and shared builds, including Android.
+        target_compile_definitions(llama-common PRIVATE LLAMA_TEST_PROMPT_RESTORE)
+        target_compile_definitions(test-server-hybrid-multiturn-cache PRIVATE LLAMA_TEST_PROMPT_RESTORE)
         llama_test(test-server-hybrid-multiturn-cache)
         set_tests_properties(test-server-hybrid-multiturn-cache PROPERTIES TIMEOUT 60)
 
@@ -590,7 +593,7 @@ target_compile_features(test-moe-compute PRIVATE cxx_std_17)
 llama_test(test-moe-compute)
 set_tests_properties(test-moe-compute PROPERTIES TIMEOUT 30)
 
-foreach(test IN ITEMS test-moe-fixture-a test-moe-fixture-b)
+foreach(test IN ITEMS test-moe-fixture-a test-moe-fixture-b test-moe-c-boundary-safety)
     add_executable(${test} ${test}.cpp)
     target_include_directories(${test} PRIVATE
         ${PROJECT_SOURCE_DIR}/src
@@ -1200,6 +1203,7 @@ set(MOBI_L0_CTESTS
     test-mlock-lifetime
     test-mobi-moe-bridge
     test-moe-adaptive-prefetch
+    test-moe-c-boundary-safety
     test-moe-chunk-pager
     test-moe-compute
     test-moe-config

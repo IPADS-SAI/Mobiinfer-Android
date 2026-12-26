@@ -629,7 +629,7 @@ size_t llama_moe_slot_runtime::prefill_reclaim_bytes(int32_t n_rows) const {
         return 0;
     }
     const int64_t hard_floor_kb = llama_moe::pf_delta_sync_hard_floor_kb(
-        rt.chunk_paging_grow_floor_kb, rt.chunk_paging_watermarks.shrink_low_kb);
+        rt.chunk_paging_grow_floor_kb, rt.effective_pf_delta_shrink_low_kb());
     return llama_moe::pf_delta_reclaim_bytes(pressure_read_avail_kb(), hard_floor_kb, missing_kb);
 }
 

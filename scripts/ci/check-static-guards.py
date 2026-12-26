@@ -25,9 +25,15 @@ Runs two categories of fast, deterministic checks (pure Python, zero external de
    - Workflow YAML integrity (G1): reject multi-line folded non-block `run:` scalars
      (missing `|` / `>`) and `|| true <cmd>` silent command swallowing in
      `.github/workflows/*.{yml,yaml}`
+   - sdcpp patch lock integrity (G2): keep `series`, `source.lock`, patch hashes,
+     and the mirrored MoE ABI header byte-for-byte synchronized
+   - Kotlin/C++ JNI symbol parity (G4): keep app `external fun` declarations and
+     `Java_com_mobiinfer_demo_*` exports one-to-one and reject hard-coded app data paths
    - Gradle `buildGgmlCpu_v86` hygiene (G10): verify `buildGgmlCpu_v86` stages output
      under `build/` (not `src/main/jniLibs/`), declares C++/CMake source inputs, and
      forwards `KLEIDIAI_SRC` for offline builds
+   - Mutable static and Gradle SSOT hygiene (G10): reject new mutable static
+     containers/static `getenv()` state and require one Android NDK/CMake/tool-root source
 
    - JNI UTF-8 / array safety (G3): forbid raw `NewStringUTF(` and bare
      `Get*ArrayElements(` outside `jni_guard.h` in `Android-App/.../app/src/main/cpp/`
@@ -39,7 +45,7 @@ Runs two categories of fast, deterministic checks (pure Python, zero external de
 2. Diff-ratchet checks (when --base <ref> or --diff-file <path> is provided; inspects
    ONLY newly added '+' lines so existing code stays green while regressions fail):
    - No new bare setenv()/unsetenv() in Android cpp, ggml-hexagon, ggml-vulkan,
-     tools/{imagegen,mtmd,server}, src/, common/speculative.cpp, or patches/sdcpp/*.patch
+     tools/{imagegen,mtmd,server}, src/, common/speculative*, or patches/sdcpp/*.patch
      (require ScopedEnvGuard or explicit `// ci-allow-env` justification)
    - No new raw getenv() across the 5 consolidated runtime trees outside the 8
      authoritative config convergence modules (or explicit `// ci-allow-env`)
@@ -69,6 +75,8 @@ from __future__ import annotations
 import argparse
 import collections
 import dataclasses
+import hashlib
+import json
 import os
 import re
 import subprocess
@@ -268,6 +276,7 @@ RAW_GETENV_RE = re.compile(
     r"(?<![A-Za-z0-9_.>])(?:std::|::)?getenv\s*\("
 )
 ALLOW_ENV_COMMENT_RE = re.compile(r"//[^\n]*\bci-allow-env\b")
+ALLOW_ANDROID_DATA_PATH_COMMENT_RE = re.compile(r"//[^\n]*\bci-allow-android-data-path\b")
 
 # The 8 authoritative single-point config convergence modules across the 5 runtime trees
 # (see docs/runtime-env-reference.md).
@@ -394,6 +403,12 @@ QUANT_INT32_NB_RE = re.compile(
 YAML_RUN_KEY_RE = re.compile(r"^(\s*)(?:-\s+)?run\s*:(.*)$")
 YAML_BLOCK_SCALAR_RE = re.compile(r"^[|>][-+]?\d*(?:\s+#.*)?$")
 YAML_OR_TRUE_SWALLOW_RE = re.compile(r"\|\|\s*true\s+(?![#;|&)\n])[^\s#;|&)]")
+STATIC_CONTAINER_RE = re.compile(
+    r"\b(?P<specifiers>(?:(?:static|inline|volatile|thread_local|const|constexpr|constinit)\s+)+)"
+    r"(?:std::)?(?:vector|map)\s*<[^;{}()]+>\s*(?:volatile\s+)?[A-Za-z_]\w*\s*"
+)
+STATIC_GETENV_RE = re.compile(r"(?<![A-Za-z0-9_.>])(?:std::|::)?getenv\s*\(")
+ANDROID_DATA_PATH_RE = re.compile(r"/data/(?:user/0|data)/")
 
 RAW_NEW_STRING_UTF_RE = re.compile(r"\bNewStringUTF\s*\(")
 RAW_GET_ARRAY_ELEMENTS_RE = re.compile(
@@ -920,6 +935,63 @@ def _strip_kotlin_comments_and_strings(text: str) -> str:
                     break
                 i += 1
             out.append('""' if quote == '"' else "''")
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _strip_kotlin_comments_preserving_strings(text: str) -> str:
+    """Remove Kotlin comments while retaining literals for policy scans."""
+    out: List[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if ch == "/" and nxt == "/":
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and nxt == "*":
+            depth = 1
+            i += 2
+            while i < n and depth > 0:
+                if text[i] == "/" and i + 1 < n and text[i + 1] == "*":
+                    depth += 1
+                    i += 2
+                    continue
+                if text[i] == "*" and i + 1 < n and text[i + 1] == "/":
+                    depth -= 1
+                    i += 2
+                    continue
+                if text[i] == "\n":
+                    out.append("\n")
+                i += 1
+            continue
+        if text[i : i + 3] == '"""':
+            end = text.find('"""', i + 3)
+            if end < 0:
+                out.append(text[i:])
+                break
+            out.append(text[i : end + 3])
+            i = end + 3
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+            start = i
+            i += 1
+            while i < n:
+                if text[i] == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if text[i] == quote:
+                    i += 1
+                    break
+                if text[i] == "\n":
+                    break
+                i += 1
+            out.append(text[start:i])
             continue
         out.append(ch)
         i += 1
@@ -1949,6 +2021,293 @@ def check_workflow_yaml_integrity(repo_root: Path) -> List[Violation]:
     return violations
 
 
+def _sha256_file(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _extract_patch_added_file(patch_path: Path, target: str) -> Optional[bytes]:
+    """Extract one newly-added file from a git-format patch without normalizing bytes."""
+    lines = patch_path.read_bytes().splitlines(keepends=True)
+    marker = f"+++ b/{target}".encode("utf-8")
+    start: Optional[int] = None
+    for index, line in enumerate(lines):
+        if line.rstrip(b"\r\n") == marker:
+            start = index + 1
+            break
+    if start is None:
+        return None
+
+    content: List[bytes] = []
+    for line in lines[start:]:
+        if line.startswith(b"diff --git "):
+            break
+        if line.startswith(b"@@ "):
+            continue
+        if line.startswith(b"+"):
+            content.append(line[1:])
+            continue
+        if line.startswith(b"\\ No newline"):
+            continue
+        # A new-file patch must not contain context or removed lines in this section.
+        break
+    return b"".join(content)
+
+
+def check_sdcpp_patch_lock_integrity(repo_root: Path) -> List[Violation]:
+    """G2: keep the sdcpp patch series, lock metadata, and mirrored ABI in sync."""
+    rel_series = "patches/sdcpp/series"
+    rel_lock = "patches/sdcpp/source.lock"
+    series_path = repo_root / rel_series
+    lock_path = repo_root / rel_lock
+    violations: List[Violation] = []
+    if not series_path.is_file():
+        return [Violation("sdcpp_patch_lock_integrity", rel_series, "file not found")]
+    if not lock_path.is_file():
+        return [Violation("sdcpp_patch_lock_integrity", rel_lock, "file not found")]
+
+    series_entries = [
+        line.strip()
+        for line in series_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    try:
+        source_lock = json.loads(lock_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return [Violation("sdcpp_patch_lock_integrity", rel_lock, f"invalid JSON: {exc}")]
+
+    locked_patches = source_lock.get("patches")
+    if not isinstance(locked_patches, list):
+        violations.append(
+            Violation("sdcpp_patch_lock_integrity", rel_lock, "`patches` must be an ordered JSON array")
+        )
+        locked_patches = []
+    locked_names = [item.get("name") for item in locked_patches if isinstance(item, dict)]
+    if locked_names != series_entries:
+        violations.append(
+            Violation(
+                "sdcpp_patch_lock_integrity",
+                rel_lock,
+                "source.lock patches do not exactly match patches/sdcpp/series order and names",
+            )
+        )
+
+    expected_series_sha = source_lock.get("series_sha256")
+    actual_series_sha = _sha256_file(series_path)
+    if expected_series_sha != actual_series_sha:
+        violations.append(
+            Violation(
+                "sdcpp_patch_lock_integrity",
+                rel_lock,
+                f"series_sha256 mismatch: lock={expected_series_sha!r}, actual={actual_series_sha}",
+            )
+        )
+
+    patch_dir = series_path.parent
+    listed_names = set(series_entries)
+    disk_names = {path.name for path in patch_dir.glob("*.patch")}
+    for orphan in sorted(disk_names - listed_names):
+        violations.append(
+            Violation(
+                "sdcpp_patch_lock_integrity",
+                f"{patch_dir.relative_to(repo_root).as_posix()}/{orphan}",
+                "patch file is not listed in patches/sdcpp/series",
+            )
+        )
+    for missing in sorted(listed_names - disk_names):
+        violations.append(
+            Violation(
+                "sdcpp_patch_lock_integrity",
+                rel_series,
+                f"series references missing patch `{missing}`",
+            )
+        )
+
+    if len(locked_patches) == len(series_entries):
+        for name, item in zip(series_entries, locked_patches):
+            if not isinstance(item, dict):
+                violations.append(
+                    Violation("sdcpp_patch_lock_integrity", rel_lock, f"patch entry for `{name}` is not an object")
+                )
+                continue
+            patch_path = patch_dir / name
+            if not patch_path.is_file():
+                continue
+            expected_sha = item.get("sha256")
+            actual_sha = _sha256_file(patch_path)
+            if expected_sha != actual_sha:
+                violations.append(
+                    Violation(
+                        "sdcpp_patch_lock_integrity",
+                        f"{rel_lock}:{name}",
+                        f"sha256 mismatch: lock={expected_sha!r}, actual={actual_sha}",
+                    )
+                )
+
+    abi_rel = "src/moe/sd_moe_abi.h"
+    abi_path = repo_root / abi_rel
+    patch_60 = patch_dir / "60-sd-moe-context.patch"
+    if not abi_path.is_file():
+        violations.append(Violation("sdcpp_patch_lock_integrity", abi_rel, "file not found"))
+    elif not patch_60.is_file():
+        violations.append(
+            Violation("sdcpp_patch_lock_integrity", "patches/sdcpp/60-sd-moe-context.patch", "file not found")
+        )
+    else:
+        mirrored = _extract_patch_added_file(patch_60, "include/sd_moe_provider.h")
+        if mirrored is None:
+            violations.append(
+                Violation(
+                    "sdcpp_patch_lock_integrity",
+                    "patches/sdcpp/60-sd-moe-context.patch",
+                    "missing added include/sd_moe_provider.h payload",
+                )
+            )
+        elif mirrored != abi_path.read_bytes():
+            violations.append(
+                Violation(
+                    "sdcpp_patch_lock_integrity",
+                    abi_rel,
+                    "src/moe/sd_moe_abi.h differs byte-for-byte from patch 60 include/sd_moe_provider.h",
+                )
+            )
+    return violations
+
+
+def _jni_encode_name(value: str) -> str:
+    encoded: List[str] = []
+    for char in value:
+        if char == ".":
+            encoded.append("_")
+        elif char == "_":
+            encoded.append("_1")
+        elif char == ";":
+            encoded.append("_2")
+        elif char == "[":
+            encoded.append("_3")
+        elif char.isascii() and (char.isalnum()):
+            encoded.append(char)
+        else:
+            encoded.append(f"_0{ord(char):04x}")
+    return "".join(encoded)
+
+
+def _kotlin_jni_symbols(path: Path, repo_root: Path) -> Tuple[set[str], List[Violation]]:
+    rel = path.relative_to(repo_root).as_posix()
+    package_match = re.search(r"^\s*package\s+([A-Za-z_][A-Za-z0-9_.]*)", path.read_text(encoding="utf-8", errors="replace"), re.MULTILINE)
+    package = package_match.group(1) if package_match else ""
+    cleaned = _strip_kotlin_comments_and_strings(path.read_text(encoding="utf-8", errors="replace"))
+    tokens = _tokenize_kotlin(cleaned)
+    class_opens: Dict[int, str] = {}
+    class_keywords = {"class", "interface", "object"}
+    identifiers = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+    for index, (_, token) in enumerate(tokens):
+        if token not in class_keywords:
+            continue
+        name: Optional[str] = None
+        depth = 0
+        for probe in range(index + 1, len(tokens)):
+            probe_token = tokens[probe][1]
+            if probe_token in ("(", "[", "<"):
+                depth += 1
+            elif probe_token in (")", "]", ">"):
+                depth = max(0, depth - 1)
+            elif probe_token == "{" and depth == 0:
+                if name is not None:
+                    class_opens[probe] = name
+                break
+            elif depth == 0 and identifiers.match(probe_token) and name is None:
+                # `companion object {}` has no binary class name at this scope.
+                if token == "object" and probe_token == "companion":
+                    continue
+                name = probe_token
+            elif depth == 0 and probe_token in (";", "="):
+                break
+
+    symbols: set[str] = set()
+    violations: List[Violation] = []
+    scopes: List[Optional[str]] = []
+    for index, (_, token) in enumerate(tokens):
+        if token == "{":
+            scopes.append(class_opens.get(index))
+        elif token == "}":
+            if scopes:
+                scopes.pop()
+        elif token == "external" and index + 2 < len(tokens) and tokens[index + 1][1] == "fun":
+            method = tokens[index + 2][1]
+            if not identifiers.match(method):
+                continue
+            class_names = [scope for scope in scopes if scope]
+            if not class_names:
+                class_names = [path.stem + "Kt"]
+            binary_name = "$".join(class_names)
+            qualified = f"{package}.{binary_name}" if package else binary_name
+            symbols.add(f"Java_{_jni_encode_name(qualified)}_{_jni_encode_name(method)}")
+    return symbols, violations
+
+
+def check_kotlin_cpp_jni_symbol_parity(repo_root: Path) -> List[Violation]:
+    """G4: keep Kotlin external methods and C++ JNI exports one-to-one."""
+    java_dir = repo_root / "Android-App/MobiInfer-Android/app/src/main/java"
+    cpp_dir = repo_root / "Android-App/MobiInfer-Android/app/src/main/cpp"
+    violations: List[Violation] = []
+    kotlin_symbols: set[str] = set()
+    if not java_dir.is_dir():
+        violations.append(Violation("jni_symbol_parity", java_dir.relative_to(repo_root).as_posix(), "directory not found"))
+    else:
+        for path in sorted(java_dir.rglob("*.kt")):
+            symbols, symbol_violations = _kotlin_jni_symbols(path, repo_root)
+            kotlin_symbols.update(symbols)
+            violations.extend(symbol_violations)
+
+    cpp_symbols: set[str] = set()
+    if not cpp_dir.is_dir():
+        violations.append(Violation("jni_symbol_parity", cpp_dir.relative_to(repo_root).as_posix(), "directory not found"))
+    else:
+        for path in sorted(cpp_dir.rglob("*")):
+            if not path.is_file() or not is_cpp_file(path.name):
+                continue
+            text = strip_c_like_comments_full(path.read_text(encoding="utf-8", errors="replace"))
+            code = strip_string_literals(text)
+            cpp_symbols.update(re.findall(r"\bJava_com_mobiinfer_demo_[A-Za-z0-9_]+(?=\s*\()", code))
+
+    for symbol in sorted(kotlin_symbols - cpp_symbols):
+        violations.append(
+            Violation("jni_symbol_parity", "Android-App/MobiInfer-Android/app/src/main", f"Kotlin external method has no C++ export `{symbol}`")
+        )
+    for symbol in sorted(cpp_symbols - kotlin_symbols):
+        violations.append(
+            Violation("jni_symbol_parity", "Android-App/MobiInfer-Android/app/src/main/cpp", f"C++ JNI export has no Kotlin external method `{symbol}`")
+        )
+
+    source_root = repo_root / "Android-App/MobiInfer-Android/app/src"
+    if source_root.is_dir():
+        for path in sorted(source_root.rglob("*")):
+            if not path.is_file() or path.suffix.lower() not in {".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".java", ".kt", ".xml"}:
+                continue
+            raw_text = path.read_text(encoding="utf-8", errors="replace")
+            raw_lines = raw_text.splitlines()
+            text = raw_text
+            if path.suffix.lower() in {".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx"}:
+                text = strip_c_like_comments_full(text)
+            elif path.suffix.lower() in {".java", ".kt"}:
+                if is_test_path(path.relative_to(repo_root).as_posix()):
+                    continue
+                text = _strip_kotlin_comments_preserving_strings(text)
+            for lineno, line in enumerate(text.splitlines(), 1):
+                raw_line = raw_lines[lineno - 1] if lineno <= len(raw_lines) else line
+                if ANDROID_DATA_PATH_RE.search(line) and not _has_line_or_prev_comment(
+                    raw_line, raw_lines, lineno, ALLOW_ANDROID_DATA_PATH_COMMENT_RE
+                ):
+                    violations.append(
+                        Violation(
+                            "no_hardcoded_android_data_path",
+                            f"{path.relative_to(repo_root).as_posix()}:{lineno}",
+                            "hard-coded /data/user/0/ or /data/data/ path, inject Context.filesDir instead",
+                        )
+                    )
+    return violations
+
+
 def check_gradle_v86_inputs_and_kleidiai(repo_root: Path) -> List[Violation]:
     """G10: verify buildGgmlCpu_v86 stages into build/, declares source inputs, and forwards KLEIDIAI_SRC."""
     rel = "Android-App/MobiInfer-Android/app/build.gradle.kts"
@@ -2009,6 +2368,57 @@ def check_gradle_v86_inputs_and_kleidiai(repo_root: Path) -> List[Violation]:
     return violations
 
 
+def check_no_mutable_static_and_gradle_ssot(repo_root: Path) -> List[Violation]:
+    """G10: enforce static-state ratchets and one Android toolchain source of truth."""
+    rel = "Android-App/MobiInfer-Android/app/build.gradle.kts"
+    path = repo_root / rel
+    violations: List[Violation] = []
+    if not path.is_file():
+        violations.append(Violation("gradle_toolchain_ssot", rel, "file not found"))
+    else:
+        text = strip_c_like_comments_full(path.read_text(encoding="utf-8", errors="replace"))
+        env_sources = re.findall(r"System\.getenv\s*\(\s*[\"']HEXAGON_TOOLS_ROOT[\"']\s*\)", text)
+        if len(env_sources) != 1:
+            violations.append(
+                Violation(
+                    "gradle_toolchain_ssot",
+                    rel,
+                    "HEXAGON_TOOLS_ROOT must have exactly one environment lookup",
+                )
+            )
+        # Read the selected versions from Gradle so an upgrade only edits one file.
+        for name, value_pattern in (
+            ("MOBI_NDK_VERSION", r"\d+(?:\.\d+)+"),
+            ("MOBI_CMAKE_VERSION", r"\d+(?:\.\d+)+"),
+            ("MOBI_HEXAGON_TOOLS_RELATIVE", r"tools/HEXAGON_Tools"),
+        ):
+            values = re.findall(
+                rf'\bprivate\s+(?:const\s+)?val\s+{name}\s*=\s*"({value_pattern})"', text
+            )
+            if len(values) != 1 or len(re.findall(rf"(?<![\w.]){re.escape(values[0])}(?![\w.])", text)) != 1:
+                violations.append(
+                    Violation("gradle_toolchain_ssot", rel, f"{name} must have exactly one literal source")
+                )
+        if not re.search(r"\bndkVersion\s*=\s*MOBI_NDK_VERSION\b", text):
+            violations.append(
+                Violation("gradle_toolchain_ssot", rel, "android.ndkVersion must consume MOBI_NDK_VERSION")
+            )
+
+    server_dir = repo_root / "tools/server"
+    if server_dir.is_dir():
+        for server_path in sorted(server_dir.glob("*.cpp")) + sorted(server_dir.glob("*.h")):
+            text = strip_c_like_comments_full(server_path.read_text(encoding="utf-8", errors="replace"))
+            if "httplib::Server" in text and "set_exception_handler" not in text:
+                violations.append(
+                    Violation(
+                        "server_exception_handler",
+                        server_path.relative_to(repo_root).as_posix(),
+                        "httplib::Server usage must register set_exception_handler",
+                    )
+                )
+    return violations
+
+
 def check_no_raw_newstringutf(repo_root: Path) -> List[Violation]:
     """G3: forbid raw NewStringUTF() and bare Get*ArrayElements() in Android JNI C++."""
     cpp_dir = repo_root / "Android-App/MobiInfer-Android/app/src/main/cpp"
@@ -2060,6 +2470,9 @@ def run_repo_invariants(repo_root: Path) -> List[Violation]:
     violations.extend(check_sampling_defaults_parity(repo_root))
     violations.extend(check_workflow_yaml_integrity(repo_root))
     violations.extend(check_gradle_v86_inputs_and_kleidiai(repo_root))
+    violations.extend(check_sdcpp_patch_lock_integrity(repo_root))
+    violations.extend(check_kotlin_cpp_jni_symbol_parity(repo_root))
+    violations.extend(check_no_mutable_static_and_gradle_ssot(repo_root))
 
     violations.extend(check_no_raw_newstringutf(repo_root))
     violations.extend(check_ctest_and_host_test_registration(repo_root))
@@ -2709,6 +3122,24 @@ def _check_diff_c_abi_exception_containment(
     return violations
 
 
+def _has_mutable_static_container(code: str) -> bool:
+    """Match the declared object, excluding function return and parameter types."""
+    if "static" not in code:
+        return False
+    for match in STATIC_CONTAINER_RE.finditer(code):
+        specifiers = set(match["specifiers"].split())
+        if "static" not in specifiers or specifiers.intersection({"thread_local", "const", "constexpr"}):
+            continue
+        tail = code[match.end():]
+        if not tail or tail.startswith((";", "=", "{", "[", ",")):
+            return True
+        # Parentheses can also introduce a function signature. Require an
+        # expression such as slots(8) or slots(buf.size()) for direct initialization.
+        if re.match(r"\(\s*(?:[\d'\"{+-]|\w+\s*[.(])", tail):
+            return True
+    return False
+
+
 def run_diff_ratchet(
     repo_root: Path,
     added_lines: Sequence[DiffLine],
@@ -2728,7 +3159,7 @@ def run_diff_ratchet(
         "tools/mtmd/",
         "tools/server/",
         "src/",
-        "common/speculative.cpp",
+        "common/speculative",
     )
     abort_prefixes = (
         "ggml/src/ggml-hexagon/",
@@ -2738,7 +3169,7 @@ def run_diff_ratchet(
         "tools/mtmd/",
         "Android-App/MobiInfer-Android/app/src/main/cpp/",
         "src/",
-        "common/speculative.cpp",
+        "common/speculative",
     )
     atoi_prefixes = (
         "src/",
@@ -2909,6 +3340,30 @@ def run_diff_ratchet(
             continue
 
         in_tests = is_test_path(path)
+
+        # G10: new process-wide mutable containers and static getenv() values make
+        # runtime configuration sticky and unsafe across co-resident sessions.
+        if not in_tests and (path.startswith("src/") or path.startswith("tools/server/")):
+            if _has_mutable_static_container(code):
+                violations.append(
+                    Violation(
+                        "diff_no_mutable_static_container",
+                        loc,
+                        "new mutable static std::vector/std::map is forbidden in runtime paths "
+                        "(use instance state or thread_local storage)",
+                    )
+                )
+            getenv_match = STATIC_GETENV_RE.search(code)
+            static_match = re.search(r"\bstatic\b", code)
+            if getenv_match and static_match and static_match.start() < getenv_match.start():
+                violations.append(
+                    Violation(
+                        "diff_no_static_getenv",
+                        loc,
+                        "static getenv() state is forbidden in src/ and tools/server/ "
+                        "(use the configuration convergence module)",
+                    )
+                )
 
         # 1. No new bare setenv()/unsetenv() in runtime paths
         if (

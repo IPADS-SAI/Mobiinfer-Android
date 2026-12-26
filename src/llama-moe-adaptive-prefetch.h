@@ -60,8 +60,9 @@ struct adaptive_lookahead_config {
     double   zero_any_res_self_pct       = 97.5;
 
     // Step-up recovery thresholds (with clean hysteresis deadbands)
-    double   up_from_zero_miss_pct   = 8.0;  // hit <= 92% (vs zero_self_hit >= 93.5% -> >= 1.5pp + 2-consec-step guard)
-    double   up_to_high_miss_pct     = 16.0; // hit <= 84%
+    double   up_from_zero_miss_pct        = 8.0;  // hit <= 92% (vs zero_self_hit >= 93.5% -> >= 1.5pp + 2-consec-step guard)
+    double   fast_up_from_zero_miss_pct   = 22.0; // 1-step severe cold-shift wake (e.g. domain switch hit <= 78%; strictly above 18% outlier)
+    double   up_to_high_miss_pct          = 16.0; // hit <= 84%
 
     // Per-expert packed byte size (0 = unset / legacy behavior) and initial
     // partial-layer residency % (0 = unset). High-byte packs (Q4_K ~1.79 MiB,
@@ -259,31 +260,21 @@ public:
 
         // 1. Check fast cold-shift / miss-spike recovery (step UP).
         // Require up_min_samples consecutive steps above the step-up miss
-        // threshold so a single-step outlier never triggers a spurious flip.
-        if (tier_idx_ > 0 &&
-            win_count_ >= (size_t) cfg_.up_min_samples &&
-            steps_since_change_ >= cfg_.up_cooldown) {
+        // threshold so a single-step outlier never triggers a spurious flip,
+        // except when parked at depth=0 and a single step suffers a severe
+        // cold-shift miss storm (>= fast_up_from_zero_miss_pct, e.g. >= 22%
+        // miss on prompt/language switch).
+        if (tier_idx_ > 0 && steps_since_change_ >= cfg_.up_cooldown) {
             const bool from_zero = (effective_depth() == 0);
-            const double up_thresh = from_zero ? cfg_.up_from_zero_miss_pct : cfg_.up_to_high_miss_pct;
-            uint64_t recent_unique = 0;
-            uint64_t recent_misses = 0;
-            bool all_above = true;
-            const size_t n_recent = (size_t) cfg_.up_min_samples;
-            for (size_t i = 0; i < n_recent; ++i) {
-                const auto & s = recent_sample(i);
-                const double step_miss_pct = s.unique_experts > 0
-                    ? (100.0 * (double) s.demand_misses / (double) s.unique_experts)
-                    : 0.0;
-                if (step_miss_pct < up_thresh) {
-                    all_above = false;
-                    break;
-                }
-                recent_unique += s.unique_experts;
-                recent_misses += s.demand_misses;
-            }
-            if (all_above && recent_unique > 0) {
-                const double miss_pct = 100.0 * (double) recent_misses / (double) recent_unique;
-                dec.win_hit_pct = 100.0 - miss_pct;
+            const auto & latest = recent_sample(0);
+            const double latest_miss_pct = latest.unique_experts > 0
+                ? (100.0 * (double) latest.demand_misses / (double) latest.unique_experts)
+                : 0.0;
+            const bool fast_cold_wake = from_zero &&
+                cfg_.fast_up_from_zero_miss_pct > 0.0 &&
+                latest_miss_pct >= cfg_.fast_up_from_zero_miss_pct;
+            if (fast_cold_wake) {
+                dec.win_hit_pct = 100.0 - latest_miss_pct;
                 --tier_idx_;
                 clear_window();
                 steps_since_change_ = 0;
@@ -292,8 +283,41 @@ public:
                 reset_uncached_caps(effective_depth());
                 dec.changed   = true;
                 dec.new_depth = effective_depth();
-                dec.reason    = from_zero ? "miss_spike_from_zero" : "miss_spike_to_high";
+                dec.reason    = "severe_miss_spike_from_zero";
                 return dec;
+            }
+            if (win_count_ >= (size_t) cfg_.up_min_samples) {
+                const double up_thresh = from_zero ? cfg_.up_from_zero_miss_pct : cfg_.up_to_high_miss_pct;
+                uint64_t recent_unique = 0;
+                uint64_t recent_misses = 0;
+                bool all_above = true;
+                const size_t n_recent = (size_t) cfg_.up_min_samples;
+                for (size_t i = 0; i < n_recent; ++i) {
+                    const auto & s = recent_sample(i);
+                    const double step_miss_pct = s.unique_experts > 0
+                        ? (100.0 * (double) s.demand_misses / (double) s.unique_experts)
+                        : 0.0;
+                    if (step_miss_pct < up_thresh) {
+                        all_above = false;
+                        break;
+                    }
+                    recent_unique += s.unique_experts;
+                    recent_misses += s.demand_misses;
+                }
+                if (all_above && recent_unique > 0) {
+                    const double miss_pct = 100.0 * (double) recent_misses / (double) recent_unique;
+                    dec.win_hit_pct = 100.0 - miss_pct;
+                    --tier_idx_;
+                    clear_window();
+                    steps_since_change_ = 0;
+                    ++stats_.transitions_up;
+                    stats_.effective_depth = effective_depth();
+                    reset_uncached_caps(effective_depth());
+                    dec.changed   = true;
+                    dec.new_depth = effective_depth();
+                    dec.reason    = from_zero ? "miss_spike_from_zero" : "miss_spike_to_high";
+                    return dec;
+                }
             }
         }
 
