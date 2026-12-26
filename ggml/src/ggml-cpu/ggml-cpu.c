@@ -3471,6 +3471,30 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
     int n_threads                               = cplan->n_threads;
     struct ggml_threadpool * threadpool = cplan->threadpool;
 
+    // Fast path for single-thread splits with no attached threadpool (e.g.
+    // per-layer CPU MAP_CUSTOM1 / selector / small host glue ops between NPU
+    // splits): avoid per-call heap allocations, mutex/cond init/destroy, and
+    // worker broadcast overhead by running on a stack-local state.
+    if (threadpool == NULL && n_threads == 1) {
+        struct ggml_threadpool    local_tp;
+        struct ggml_compute_state local_worker;
+        memset(&local_tp,     0, sizeof(local_tp));
+        memset(&local_worker, 0, sizeof(local_worker));
+        local_tp.cgraph         = cgraph;
+        local_tp.cplan          = cplan;
+        local_tp.n_graph        = 1;
+        local_tp.abort          = -1;
+        local_tp.n_threads      = 1;
+        local_tp.ec             = GGML_STATUS_SUCCESS;
+        local_tp.workers        = &local_worker;
+        local_worker.threadpool = &local_tp;
+        local_worker.ith        = 0;
+
+        ggml_graph_compute_thread(&local_worker);
+        clear_numa_thread_affinity();
+        return local_tp.ec;
+    }
+
     bool disposable_threadpool = false;
 
     if (threadpool == NULL) {

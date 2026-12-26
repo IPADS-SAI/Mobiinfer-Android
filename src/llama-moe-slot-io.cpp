@@ -401,8 +401,7 @@ int64_t llama_moe_slot_runtime::impl::read_managed_expert(layer_state & state, l
 
 lookahead_expert_prefetch::read_result llama_moe_slot_runtime::impl::install_managed_prefetch(int layer, int32_t expert, llama_moe::slot_manager::ticket request) {
     auto & st = layers[(size_t) layer];
-    if (st.stage2_hot.load(std::memory_order_acquire) ||
-        (env.dsp_slot_map_stage2 && env.dsp_slot_map_stage2_streak == 0)) {
+    if (layer_stage2_bypasses_lookahead(st, active_step_n_rows.load(std::memory_order_acquire))) {
         return lookahead_expert_prefetch::read_result::skipped;
     }
     auto context = handoff_request(handoff_thread.context, request);
@@ -463,8 +462,8 @@ lookahead_expert_prefetch::read_result llama_moe_slot_runtime::impl::install_pre
     }
     // P2 实验：被整组释放的层没有窗口，预读必须跳过；否则会 claim 一个
     // slot 再走 window 读路径 → 空 order 抛异常，worker 吞掉后遗留 pending。
-    if (st.slab_released || st.stage2_hot.load(std::memory_order_acquire) ||
-        (env.dsp_slot_map_stage2 && env.dsp_slot_map_stage2_streak == 0)) {
+    if (st.slab_released ||
+        layer_stage2_bypasses_lookahead(st, active_step_n_rows.load(std::memory_order_acquire))) {
         return lookahead_expert_prefetch::read_result::skipped;
     }
 

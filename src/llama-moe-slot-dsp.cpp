@@ -62,6 +62,59 @@ void map_custom_stage2_cpu_fallback(
 
 } // namespace
 
+bool llama_moe_slot_runtime::impl::layer_stage2_bypasses_lookahead(
+        const layer_state & st, int32_t step_n_rows) const {
+    if (!st.enabled || st.slab_released || !st.stage2_slot_table || !st.stage2_hit_log) {
+        return false;
+    }
+    return llama_moe::stage2_bypasses_lookahead(
+        env.dsp_slot_map_stage2,
+        stage2_n_tables > 0 && stage2_max_ids > 0 && decode_window > 0 &&
+            !shared_decode_cache && !direct_buft && matmul_split <= 0,
+        st.stage2_hot.load(std::memory_order_acquire),
+        env.dsp_slot_map_stage2_streak,
+        stage2_effective_max_rows(),
+        step_n_rows);
+}
+
+bool llama_moe_slot_runtime::impl::probe_stage2_backend_custom_support(
+        ggml_backend_dev_t dev, int32_t max_ids) const {
+    if (!dev || n_expert <= 0 || max_ids <= 0) {
+        return false;
+    }
+    const int32_t n_used = std::max<int32_t>(1, (int32_t) model.hparams.n_expert_used);
+    if (n_used > max_ids) {
+        return false;
+    }
+    ggml_context_ptr probe_ctx(ggml_init({ggml_tensor_overhead() * 8, nullptr, true}));
+    if (!probe_ctx) {
+        return false;
+    }
+    ggml_tensor * tbl16 = ggml_new_tensor_1d(probe_ctx.get(), GGML_TYPE_I16, n_expert);
+    ggml_tensor * ids   = ggml_new_tensor_2d(probe_ctx.get(), GGML_TYPE_I32, n_used, 1);
+    ggml_tensor * hlog  = ggml_new_tensor_1d(probe_ctx.get(), GGML_TYPE_I32, max_ids);
+    ggml_hexagon_moe_slot_map_desc desc{};
+    desc.magic       = GGML_HEXAGON_MOE_SLOT_MAP_MAGIC;
+    desc.layer       = 0;
+    desc.n_slots     = (uint32_t) std::max<int32_t>(1, decode_window);
+    desc.reserved    = 0;
+    desc.runtime_ctx = owner_runtime;
+    desc.on_miss     = &stage2_miss_trampoline;
+    ggml_tensor * args[3] = { tbl16, ids, hlog };
+    ggml_tensor * op = ggml_custom_4d(
+        probe_ctx.get(), GGML_TYPE_I32,
+        n_used, 1, 1, 1,
+        args, 3,
+        map_custom_stage2_cpu_fallback,
+        1,
+        &desc);
+    if (!op) {
+        return false;
+    }
+    op->op_params[15] = (int32_t) GGML_HEXAGON_MOE_SLOT_MAP_MAGIC;
+    return ggml_backend_dev_supports_op(dev, op);
+}
+
 void llama_moe_slot_runtime::impl::init_dsp_slot_tables() {
     const bool had_s2 = (stage2_n_tables > 0);
     invalidate_all_dsp_fastpath();
@@ -78,7 +131,7 @@ void llama_moe_slot_runtime::impl::init_dsp_slot_tables() {
     stage2_n_tables = 0;
 
     const bool want_s1 = env.dsp_slot_fastpath;
-    const bool want_s2 = env.dsp_slot_map_stage2;
+    bool       want_s2 = env.dsp_slot_map_stage2;
     if ((!want_s1 && !want_s2) || decode_window <= 0 || n_expert <= 0 ||
         shared_decode_cache || direct_buft || matmul_split > 0) {
         if (had_s2) {
@@ -90,6 +143,50 @@ void llama_moe_slot_runtime::impl::init_dsp_slot_tables() {
     const int32_t n_used = std::max<int32_t>(1, (int32_t) model.hparams.n_expert_used);
     const int32_t max_rows = std::max<int32_t>(1, window_max_rows);
     const int32_t max_ids = std::min<int32_t>(k_stage2_max_hit_log_ids, n_used * max_rows);
+
+    // Stage-2 requires a single backend session that natively supports
+    // GGML_OP_CUSTOM (dual-HTP sessions reject GGML_OP_CUSTOM and would
+    // otherwise silently fall back to the host CPU callback).
+    if (want_s2) {
+        ggml_backend_buffer_type_t s2_buft = nullptr;
+        ggml_backend_dev_t         s2_dev  = nullptr;
+        size_t                     s2_distinct_bufts = 0;
+        for (size_t il = 0; il < layers.size(); ++il) {
+            const auto & st = layers[il];
+            if (!st.enabled || st.window_width <= 0 || st.window_width > INT16_MAX ||
+                st.dec_bindings.empty()) {
+                continue;
+            }
+            const auto * wt = st.dec_bindings.front().tensor;
+            if (!wt || !wt->buffer) {
+                continue;
+            }
+            ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(wt->buffer);
+            ggml_backend_dev_t dev = buft ? ggml_backend_buft_get_device(buft) : nullptr;
+            ggml_backend_buffer_type_t target_buft = dev ? ggml_backend_dev_buffer_type(dev) : buft;
+            if (!target_buft) {
+                continue;
+            }
+            if (!s2_buft) {
+                s2_buft = target_buft;
+                s2_dev  = dev;
+                s2_distinct_bufts = 1;
+            } else if (target_buft != s2_buft) {
+                ++s2_distinct_bufts;
+                break;
+            }
+        }
+        if (s2_distinct_bufts > 1) {
+            want_s2 = false;
+            moe_log("dsp-slot-stage2: disabled (layers span %zu backend buffer types; multi-HTP rejects GGML_OP_CUSTOM)",
+                    s2_distinct_bufts);
+        } else if (s2_dev && !probe_stage2_backend_custom_support(s2_dev, max_ids)) {
+            want_s2 = false;
+            const char * dname = ggml_backend_dev_name(s2_dev);
+            moe_log("dsp-slot-stage2: disabled (backend '%s' rejects GGML_OP_CUSTOM MOE_MAP_SLOTS)",
+                    dname ? dname : "unknown");
+        }
+    }
 
     std::vector<llama_moe::dsp_slot_layer_req> reqs;
     reqs.reserve(layers.size());
@@ -277,6 +374,24 @@ void llama_moe_slot_runtime::impl::invalidate_dsp_fastpath_layer(layer_state & s
     st.stage2_want_hot.store(false, std::memory_order_release);
     st.stage2_hit_streak  = 0;
     st.stage2_miss_streak = 0;
+    if (changed) {
+        dsp_fastpath_gen.fetch_add(1, std::memory_order_release);
+    }
+    mark_stage2_table_dirty(st);
+}
+
+void llama_moe_slot_runtime::impl::invalidate_dsp_stage1_preserve_stage2_layer(layer_state & st) {
+    // Single-chunk paging release invalidates Stage-1 (which requires all n_expert
+    // slots resident), but Stage-2 safely maps unbacked/evicted slots to -1
+    // (HTP_MOE_SLOT_MISS) via sync_stage2_slot_table_locked() without dropping
+    // stage2_hot or triggering a 12-15 ms full graph rebuild.
+    bool changed = st.dsp_fastpath_ready.exchange(false, std::memory_order_acq_rel);
+    if (st.full_resident_identity_ready.exchange(false, std::memory_order_acq_rel)) {
+        changed = true;
+    }
+    if (full_resident_identity_active.exchange(false, std::memory_order_acq_rel)) {
+        changed = true;
+    }
     if (changed) {
         dsp_fastpath_gen.fetch_add(1, std::memory_order_release);
     }
@@ -889,15 +1004,12 @@ ggml_tensor * llama_moe_slot_runtime::layer_dsp_slot_table(int layer, int n_rows
 
 bool llama_moe_slot_runtime::layer_dsp_stage2_eligible(int layer, int n_rows) const {
     if (!pimpl || !pimpl->env.dsp_slot_map_stage2 ||
-        pimpl->decode_window <= 0 || n_rows <= 0 || n_rows > pimpl->window_max_rows ||
+        pimpl->decode_window <= 0 ||
         !pimpl->was_window.load(std::memory_order_acquire) ||
         pimpl->shared_decode_cache || pimpl->direct_buft || pimpl->matmul_split > 0 ||
         pimpl->stage2_n_tables <= 0 || pimpl->stage2_max_ids <= 0 ||
+        !pimpl->stage2_rows_allowed(n_rows) ||
         layer < 0 || layer >= (int) pimpl->layers.size()) {
-        return false;
-    }
-    const int64_t n_ids = (int64_t) pimpl->model.hparams.n_expert_used * (int64_t) n_rows;
-    if (n_ids <= 0 || n_ids > pimpl->stage2_max_ids) {
         return false;
     }
     const auto & st = pimpl->layers[(size_t) layer];
@@ -953,13 +1065,9 @@ ggml_tensor * llama_moe_slot_runtime::build_stage2_slot_ids_tensor(
 bool llama_moe_slot_runtime::begin_stage2_step(int n_rows) {
     if (!pimpl || !pimpl->env.dsp_slot_map_stage2 ||
         pimpl->stage2_n_tables <= 0 || pimpl->decode_window <= 0 ||
-        n_rows <= 0 || n_rows > pimpl->window_max_rows ||
         !pimpl->was_window.load(std::memory_order_acquire) ||
-        pimpl->shared_decode_cache || pimpl->direct_buft || pimpl->matmul_split > 0) {
-        return false;
-    }
-    const int64_t n_ids = (int64_t) pimpl->model.hparams.n_expert_used * (int64_t) n_rows;
-    if (n_ids <= 0 || n_ids > pimpl->stage2_max_ids) {
+        pimpl->shared_decode_cache || pimpl->direct_buft || pimpl->matmul_split > 0 ||
+        !pimpl->stage2_rows_allowed(n_rows)) {
         return false;
     }
 

@@ -593,7 +593,7 @@ target_compile_features(test-moe-compute PRIVATE cxx_std_17)
 llama_test(test-moe-compute)
 set_tests_properties(test-moe-compute PROPERTIES TIMEOUT 30)
 
-foreach(test IN ITEMS test-moe-fixture-a test-moe-fixture-b test-moe-c-boundary-safety)
+foreach(test IN ITEMS test-moe-fixture-a test-moe-fixture-b test-moe-c-boundary-safety test-moe-stage2-lifecycle)
     add_executable(${test} ${test}.cpp)
     target_include_directories(${test} PRIVATE
         ${PROJECT_SOURCE_DIR}/src
@@ -779,6 +779,13 @@ set_tests_properties(test-htp-slab-table PROPERTIES TIMEOUT 30)
 add_executable(test-htp-dcache test-htp-dcache.cpp)
 llama_test(test-htp-dcache)
 set_tests_properties(test-htp-dcache PROPERTIES TIMEOUT 30)
+
+add_executable(test-htp-prof-contract test-htp-prof-contract.cpp)
+target_compile_features(test-htp-prof-contract PRIVATE cxx_std_17)
+target_include_directories(test-htp-prof-contract PRIVATE
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon/htp)
+llama_test(test-htp-prof-contract)
+set_tests_properties(test-htp-prof-contract PROPERTIES TIMEOUT 30)
 
 # Elastic window / HTP slab device harnesses.
 llama_build(moe-window-resize.cpp)
@@ -1189,6 +1196,7 @@ set(MOBI_L0_CTESTS
     test-hexagon-wait
     test-htp-dcache
     test-htp-mmap-mask
+    test-htp-prof-contract
     test-htp-repack-partial
     test-htp-slab-table
     test-jni-c-abi-guard
@@ -1250,6 +1258,7 @@ set(MOBI_L0_CTESTS
     test-moe-route
     test-moe-runtime-config
     test-moe-shared-pf-dec-pool
+    test-moe-stage2-lifecycle
     test-moe-step
     test-moe-unmap-state
     test-moe-wt3-opt
