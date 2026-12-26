@@ -57,7 +57,9 @@ MobiInfer-Android brings a complete **Qualcomm Hexagon NPU backend**, enabling t
 The repository provides both the [Android APK](https://github.com/IPADS-SAI/Mobiinfer-Android/releases) and source code (`Android-App/`); install it and run directly on your phone.
 
 **Supported devices**
-Currently supports Android phones powered by **Snapdragon 8 Elite**, **Snapdragon 8 Elite Gen 5**, and **Snapdragon 8 Elite Gen 6** (4th- to 6th-generation flagship Snapdragon SoCs).
+
+- **Snapdragon Hexagon NPU** supports Snapdragon 8 Elite, 8 Elite Gen 5 and 8 Elite Gen 6. The NPU benchmarks below apply to the listed devices.
+- **MediaTek Dimensity (experimental)** uses standard GGUF weights. When the app detects MediaTek, it skips the Hexagon probe and selects Vulkan or CPU based on the device and model. The app does not integrate NeuroPilot. Performance and stability on MT6991 remain unverified.
 
 <table align="center">
   <tr>
@@ -180,13 +182,16 @@ Download the latest Android APK from [Releases](https://github.com/IPADS-SAI/Mob
 adb install -r MobiInfer-Android-<version>.apk
 ```
 
-### 2. Download the model weights (~24.8 GB)
+### 2. Download model weights
 
-Open the app → **Model Manager** → select the default **Qwen4-35B-A3B (Q2_K, NPU)** → **Download**. The app pulls the full bundle (main model + DFlash2 Q4_0 draft + 40-layer tiled experts, ~**24.8 GB**) from ModelScope and verifies every file against `SHA256SUMS`. Use Wi‑Fi and keep ~25 GB free (for vision/multimodal or a smaller footprint, you can also pick **Qwen3.5-35B-A3B** or **MiniCPM-V 4.7**).
+Open **Model Manager**, choose a model for your device and tap **Download**. Use Wi-Fi and leave extra space beyond the displayed download size.
+
+- **Snapdragon Hexagon** users can select a Qwen4-35B-A3B NPU bundle. The app downloads the main model, draft and per-layer experts from ModelScope and checks them against `SHA256SUMS`. Available quantizations vary by release.
+- **Dimensity** users should try a short chat with the default **Qwen3-VL-4B (Q4_K_M)** first. Selecting Qwen4-35B-A3B downloads a [standard Q2_K GGUF](https://modelscope.cn/models/fengerhu1/Qwen4-35B-A3B-gguf-q2k/files) (about 23.8 GB, text only). On a 16 GB phone the file exceeds the Vulkan memory budget, so the app normally uses CPU with file mapping (`mmap`). Inference may be slow.
 
 ### 3. Run
 
-Once the download completes, select the model in **Model Manager** and start chatting — text or image.
+Select the downloaded model and start chatting. Vision models also accept images. To check the backend actually used, look in the diagnostic log after loading for an entry such as `Ready: … on CPU` or `Ready: … on GPU_VULKAN`. When reporting compatibility issues, include the phone model, app version, model name, actual backend, context length and benchmark results. Remove private content.
 
 ---
 
