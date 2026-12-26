@@ -47,9 +47,7 @@ LABELS_FILE = ROADMAP_DIR / "labels.toml"
 
 ISSUE_TITLE = "[Roadmap] Community task list"  # the English title; see STRINGS for other languages
 
-# The community chats on the project's own Discord server. Kept here rather
-# than inline so the invite can be changed in one place.
-DISCORD_URL = "https://discord.com/invite/eYBZhN9SG"
+DEFAULT_REPO = "IPADS-SAI/Mobiinfer-Android"
 
 DIFFICULTIES = ("easy", "medium", "hard", "expert")
 
@@ -102,7 +100,7 @@ STRINGS = {
         "generated": (
             "> **Generated file - do not edit this description.** "
             "It is rendered from [`docs/contributing/roadmap/tasks.toml`]"
-            "(https://github.com/{repo}/blob/master/docs/contributing/roadmap/tasks.toml) "
+            "(https://github.com/{repo}/blob/{ref}/docs/contributing/roadmap/tasks.toml) "
             "and any manual edit here is overwritten on the next sync."
         ),
         "intro": "A list of things we want to get done, sorted by difficulty. "
@@ -123,10 +121,9 @@ STRINGS = {
                          "if you are stuck and we will help break it down.",
         "no_issue_yet": "If a task has no issue linked yet, comment on **this** issue and we "
                         "will open one for it.",
-        "discord": "Questions, or just want to chat? Join us on [Discord]({discord}). Note that "
-                   "decisions belong in the issue, not in chat - see the "
-                   "[contributing guide](https://github.com/{repo}/blob/master/"
-                   "docs/contributing/README.md#where-to-talk).",
+        "discussion": "Discuss the task in its GitHub issue. See the "
+                      "[contributing guide](https://github.com/{repo}/blob/{ref}/"
+                      "docs/contributing/README.md#where-to-talk).",
         "difficulty_heading": "## Difficulty",
         "difficulty_table_head": "| Level | What it means |",
         "level_name": {"easy": "Easy", "medium": "Medium", "hard": "Hard", "expert": "Expert"},
@@ -155,7 +152,7 @@ STRINGS = {
         "generated": (
             "> **这是生成文件，请勿直接编辑正文。** "
             "内容由 [`docs/contributing/roadmap/tasks.toml`]"
-            "(https://github.com/{repo}/blob/master/docs/contributing/roadmap/tasks.toml) "
+            "(https://github.com/{repo}/blob/{ref}/docs/contributing/roadmap/tasks.toml) "
             "渲染而来，任何手工修改都会在下次同步时被覆盖。"
         ),
         "intro": "这里列出我们想做的事情，按难度分组。想认领某一条，在评论里说一声。",
@@ -171,10 +168,9 @@ STRINGS = {
                          "我们会解除指派，任务回到清单里。这不是惩罚，只是避免任务被占着不动。"
                          "卡住了随时说，我们帮你拆小。",
         "no_issue_yet": "如果某个任务还没有对应的 issue，在 **本条** issue 下留言，我们会开一个。",
-        "discord": "有问题，或者只是想聊聊？来 [Discord]({discord})。注意：结论要写回 issue，"
-                   "不要只留在聊天里 —— 见"
-                   "[贡献指南](https://github.com/{repo}/blob/master/"
-                   "docs/contributing/README.md#where-to-talk)。",
+        "discussion": "请在相关 GitHub issue 中讨论任务，详见"
+                      "[贡献指南](https://github.com/{repo}/blob/{ref}/"
+                      "docs/contributing/README.md#where-to-talk)。",
         "difficulty_heading": "## 难度",
         "difficulty_table_head": "| 等级 | 含义 |",
         "level_name": {"easy": "简单", "medium": "中等", "hard": "困难", "expert": "专家"},
@@ -523,7 +519,8 @@ def render(tasks: list[dict], repo: str, states: dict[int, dict],
     out: list[str] = []
     out.append(f"# {s['issue_title']}")
     out.append("")
-    out.append(s["generated"].format(repo=repo))
+    ref = "dev" if repo.lower() == DEFAULT_REPO.lower() else "HEAD"
+    out.append(s["generated"].format(repo=repo, ref=ref))
     out.append("")
     out.append(s["intro"])
     out.append("")
@@ -539,7 +536,7 @@ def render(tasks: list[dict], repo: str, states: dict[int, dict],
     out.append("")
     out.append(s["no_issue_yet"])
     out.append("")
-    out.append(s["discord"].format(discord=DISCORD_URL, repo=repo))
+    out.append(s["discussion"].format(repo=repo, ref=ref))
     out.append("")
 
     out.append(s["difficulty_heading"])
@@ -681,7 +678,7 @@ def main() -> int:
                         help="write the rendered body to FILE instead of stdout")
     parser.add_argument("--github", action="store_true",
                         help="read live issue state via the gh CLI so closed tasks render as done")
-    parser.add_argument("--repo", default="tc-mb/llama.cpp-omni",
+    parser.add_argument("--repo", default=DEFAULT_REPO,
                         help="repository used for issue links and queries")
     parser.add_argument("--lang", default="en", choices=LANGS,
                         help="language of the rendered output (the public issue is always en)")
