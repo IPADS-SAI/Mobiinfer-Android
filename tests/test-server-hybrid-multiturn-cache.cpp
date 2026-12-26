@@ -1208,14 +1208,14 @@ int main() {
         }
 
         // Four sampled tokens leave zero, one, four or twelve verification
-        // rows. With only one spare row, the slots must take turns.
+        // rows. Share scarce rows in turns, even with a two-token minimum.
         for (int n_batch : { 4, 5, 8, 16 }) {
             constexpr int n_slots = 4;
             constexpr int predict = 12;
             server_harness srv;
             REQUIRE(srv.start({
                 "llama-server", "-m", llama_gguf, "--spec-draft-model", llama_gguf,
-                "--spec-draft-n-max", "3", "--spec-draft-n-min", "0", "--spec-draft-p-min", "0.0",
+                "--spec-draft-n-max", "3", "--spec-draft-n-min", n_batch == 8 ? "2" : "0", "--spec-draft-p-min", "0.0",
                 "-c", "2048", "--parallel", "4", "-b", std::to_string(n_batch), "-ub", "1", "--kv-unified",
                 "-fa", "on", "--no-warmup", "-ngl", "0", "-t", "1",
             }), "parallel speculative server start failed");

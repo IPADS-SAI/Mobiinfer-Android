@@ -357,8 +357,10 @@ void server_context_impl::update_slots() {
     if (!drafting.empty()) {
         int32_t available = std::max(0, n_batch - replay_rows - (int32_t) generating.size());
         const size_t n = drafting.size();
+        const int32_t minimum = std::max(1, params_base.speculative.draft.n_min);
         // Replay slots temporarily drop out of this list. Keep the cursor in
-        // slot IDs and only advance it when there are fresh rows to grant.
+        // slot IDs. If replay leaves less than a minimum draft, give this
+        // slot first choice again when all verification rows are free.
         size_t first = 0;
         if (available > 0) {
             while (first < n && drafting[first]->id < next_draft_slot) {
@@ -367,13 +369,17 @@ void server_context_impl::update_slots() {
             if (first == n) {
                 first = 0;
             }
-            next_draft_slot = drafting[first]->id + 1;
+            if (replay_rows == 0 || available >= minimum) {
+                next_draft_slot = drafting[first]->id + 1;
+            }
         }
         for (size_t j = 0; j < n; ++j) {
             auto * slot = drafting[(first + j) % n];
             auto & dp = common_speculative_get_draft_params(spec.get(), slot->id);
-            const int32_t remaining = (int32_t) (n - j);
-            const int32_t share = available / remaining + (available % remaining != 0);
+            // Rotate whole drafts if an even split would leave every slot
+            // below the draft model's configured minimum.
+            const int32_t shares = std::min((int32_t) (n - j), std::max(1, available / minimum));
+            const int32_t share = available / shares + (available % shares != 0);
             dp.n_max = std::min(dp.n_max, share);
             dp.drafting = dp.n_max > 0;
             available -= dp.n_max;
