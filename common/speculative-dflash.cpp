@@ -1458,7 +1458,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 ng_ctx.n_kv = std::max<int32_t>(
                         std::max<int32_t>(0, n),
                         static_cast<int32_t>(dp.prompt->size()));
-                io.populate_ngram_ctx(io_adapt_cfg, io_snap, have_io_telem, use_io_adapt,
+                io.populate_ngram_ctx(io_adapt_cfg, io_snap, have_io_telem, type,
                         (size_t) seq_id, raw_cap, ng_ctx, ngram_cap);
                 if (ngram_cap > 0 &&
                     ngram_state[seq_id].try_draft(ngram_cfg, *dp.prompt, dp.id_last, ngram_cap, *dp.result, ng_ctx)) {

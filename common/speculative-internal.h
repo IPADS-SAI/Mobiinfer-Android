@@ -202,7 +202,7 @@ struct common_speculative_io_tracker {
             const common_speculative_io_adaptive_config & cfg,
             const llama_moe_io_telemetry & io_snap,
             bool moe_io_available,
-            bool use_io_adapt,
+            common_speculative_type type,
             size_t sid,
             int32_t raw_cap,
             common_speculative_ngram_context & ng_ctx,
@@ -211,10 +211,16 @@ struct common_speculative_io_tracker {
         if (!cfg.enabled || !moe_io_available || raw_cap <= 0) {
             return;
         }
+        // DSpine also caps N-grams for multiple sequences. DFlash and DSpark
+        // only use the window when the single-sequence controller is active.
+        const bool single_seq = state.size() == 1;
+        if (!single_seq && type != COMMON_SPECULATIVE_TYPE_DRAFT_DSPINE) {
+            return;
+        }
         const int32_t k_win_cap = common_speculative_io_adaptive_state::compute_win_cap(
                 cfg, raw_cap, io_snap.window_width, io_snap.window_max_rows);
         ngram_cap = k_win_cap;
-        if (!use_io_adapt) {
+        if (!single_seq) {
             return;
         }
         const auto & io_st = state[sid];
