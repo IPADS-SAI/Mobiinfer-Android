@@ -1592,6 +1592,20 @@ static void test_hybrid_prefill_reuse_and_warm_gating() {
     std::printf("[PASS] test_hybrid_prefill_reuse_and_warm_gating (2-bank hybrid L0/L1, 1-bank guard, warm gating, 0-corruption)\n");
 }
 
+static void test_conversation_reset_reclaim_watermark() {
+    constexpr int64_t kGiB = 1024LL * 1024LL * 1024LL;
+    assert(mobiinfer::resolve_conversation_reset_reclaim_low_mb(false, 16LL * kGiB, false, false, 0) == 0);
+    assert(mobiinfer::resolve_conversation_reset_reclaim_low_mb(true, 16LL * kGiB, false, false, 0) ==
+           1200 + mobiinfer::kConversationResetPrefillHeadroomMb);
+    assert(mobiinfer::resolve_conversation_reset_reclaim_low_mb(true, 12LL * kGiB, false, false, 0) ==
+           950 + mobiinfer::kConversationResetPrefillHeadroomMb);
+    assert(mobiinfer::resolve_conversation_reset_reclaim_low_mb(true, 16LL * kGiB, true, false, 0) ==
+           1600 + mobiinfer::kConversationResetPrefillHeadroomMb);
+    assert(mobiinfer::resolve_conversation_reset_reclaim_low_mb(true, 16LL * kGiB, false, false, 1400) ==
+           1400 + mobiinfer::kConversationResetPrefillHeadroomMb);
+    std::printf("[PASS] test_conversation_reset_reclaim_watermark\n");
+}
+
 } // namespace
 
 int main() {
@@ -1609,6 +1623,7 @@ int main() {
     test_slot_manager_spec_demote();
     test_prefill_dec_ram_hit_unmanaged_p0();
     test_hybrid_prefill_reuse_and_warm_gating();
+    test_conversation_reset_reclaim_watermark();
     std::printf("ALL WT-3 HOST TESTS PASSED!\n");
     return 0;
 }

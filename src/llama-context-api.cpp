@@ -345,6 +345,10 @@ int64_t llama_moe_pressure_step(llama_context * ctx, int32_t low_mb, int32_t hig
     return ctx ? ctx->moe_pressure_step(low_mb, high_mb, need_mb, cooldown_ms) : 0;
 }
 
+size_t llama_moe_reclaim_growth(llama_context * ctx, int32_t low_mb) {
+    return ctx ? ctx->moe_reclaim_growth(low_mb) : 0;
+}
+
 bool llama_moe_progressive_boot_pending(const llama_context * ctx) {
     return ctx ? ctx->moe_progressive_boot_pending() : false;
 }
@@ -776,6 +780,18 @@ size_t llama_memory_trim(llama_memory_t mem) {
     }
 
     return mem->trim();
+}
+
+size_t llama_memory_size_bytes(llama_memory_t mem) {
+    if (!mem) {
+        return 0;
+    }
+
+    size_t total = 0;
+    for (const auto & kv : mem->memory_breakdown()) {
+        total += kv.second;
+    }
+    return total;
 }
 
 bool llama_memory_reserve(llama_memory_t mem, uint32_t min_cells) {

@@ -2271,6 +2271,11 @@ bool MoeRuntime::start() {
                 LOGi("MoE runtime: lazy mmproj ready on demand (vision=%s)",
                      actual_use_gpu ? "HTP" : "CPU");
             };
+            deferred.on_unloaded = [impl_ptr = impl.get()]() {
+                impl_ptr->vision_loaded.store(false, std::memory_order_release);
+                impl_ptr->slot_external_seq.fetch_add(1, std::memory_order_acq_rel);
+                LOGi("MoE runtime: deferred mmproj unloaded back to lazy mode on conversation reset");
+            };
             impl->server->set_deferred_mmproj(std::move(deferred));
             LOGi("MoE runtime: registered deferred mmproj for Local API (%s)", impl->vision_path.c_str());
         } else {

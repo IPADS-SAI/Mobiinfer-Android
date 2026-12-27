@@ -28,6 +28,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <memory>
 #include <random>
 #include <stdexcept>
@@ -807,6 +808,172 @@ static void test_server_context_prefill_upfront_reserve() {
     printf("  PASS: server_context upfront paged-KV reserve eliminated 53->1 resize storm with 0 copy bytes!\n");
 }
 
+static void test_server_context_reset_conversation() {
+    printf("[Test 6] Testing server_context::reset_conversation() clears KV/checkpoints/prompt-cache, trims paged KV, and keeps model hot...\n");
+
+    const std::string gguf_path = write_synthetic_gguf(2048);
+    struct FileCleanup {
+        std::string path;
+        ~FileCleanup() {
+            if (!path.empty()) {
+                std::remove(path.c_str());
+            }
+        }
+    } cleanup{gguf_path};
+
+    common_params p;
+    std::vector<std::string> argv = {
+        "llama-server", "-m", gguf_path, "-c", "2048", "--parallel", "1",
+        "--kv-unified", "--no-warmup", "-ngl", "0", "-t", "2",
+        "--kv-paged", "--kv-page-size", "256", "--kv-paged-init-pages", "1",
+        "--cache-ram", "32"
+    };
+    assert(common_params_parse((int) argv.size(), to_argv(argv).data(), p, LLAMA_EXAMPLE_SERVER));
+    p.fit_params = false;
+    p.n_ctx_checkpoints = 2;
+
+    server_context srv;
+    assert(srv.load_model(p));
+    int mmproj_load_count = 0;
+    int mmproj_unload_count = 0;
+    server_deferred_mmproj_config def_mmproj{};
+    def_mmproj.allow_image = true;
+    def_mmproj.custom_loader = [&](llama_context *, const std::string &, bool) {
+        ++mmproj_load_count;
+        server_deferred_mmproj_config::custom_load_result r{};
+        r.ok          = true;
+        r.allow_image = true;
+        return r;
+    };
+    def_mmproj.on_unloaded = [&]() {
+        ++mmproj_unload_count;
+    };
+    srv.set_deferred_mmproj(std::move(def_mmproj));
+    llama_context * lctx = srv.get_llama_context();
+    assert(lctx != nullptr);
+    const size_t kv_init = get_kv_bytes(lctx);
+    assert(kv_init > 0);
+
+    std::thread worker([&]() { srv.start_loop(); });
+    auto stop_worker = [&]() {
+        srv.terminate();
+        if (worker.joinable()) {
+            worker.join();
+        }
+    };
+
+    auto trigger_ensure_mmproj = [&]() {
+        auto rd = srv.get_response_reader();
+        server_task t(SERVER_TASK_TYPE_ENSURE_MMPROJ);
+        t.id = rd.get_new_id();
+        rd.post_task(std::move(t));
+        auto r = rd.next([]() { return false; });
+        assert(r != nullptr && !r->is_error());
+        auto * er = dynamic_cast<server_task_result_ensure_mmproj *>(r.get());
+        assert(er != nullptr && er->ok);
+    };
+
+    try {
+        // Conversation 1: 600-token prompt grows paged KV beyond 1 initial 256-cell page.
+        std::vector<llama_token> prompt(600);
+        for (size_t i = 0; i < prompt.size(); ++i) {
+            prompt[i] = (llama_token) (3 + ((i * 5 + 1) % 60));
+        }
+        const auto turn1 = run_completion_ex(srv, 0, prompt, 4);
+        sync_server_idle(srv);
+
+        const size_t kv_after_turn1 = get_kv_bytes(lctx);
+        assert(kv_after_turn1 > kv_init);
+        assert(llama_memory_seq_pos_max(llama_get_memory(lctx), 0) >= 599);
+
+        // Reset conversation: clears conversation state + trims paged KV back to init size.
+        const auto reset1 = srv.reset_conversation(/*reclaim_moe_low_mb=*/0, /*unload_mmproj_low_mb=*/0, /*wait_if_busy=*/true);
+        assert(reset1.ok);
+        assert(!reset1.skipped_busy);
+        assert(!reset1.mmproj_unloaded);
+        assert(reset1.erased_tokens >= prompt.size());
+        assert(reset1.kv_trimmed_bytes > 0);
+        assert(get_kv_bytes(lctx) == kv_init);
+        assert(llama_memory_seq_pos_max(llama_get_memory(lctx), 0) < 0);
+
+        // Second reset on already-empty server is a clean idempotent no-op.
+        const auto reset2 = srv.reset_conversation(/*reclaim_moe_low_mb=*/0, /*unload_mmproj_low_mb=*/0, /*wait_if_busy=*/false);
+        assert(reset2.ok);
+        assert(!reset2.skipped_busy);
+        assert(reset2.erased_tokens == 0);
+        assert(reset2.kv_trimmed_bytes == 0);
+
+        // Conversation 2 starts cleanly from pos 0 (zero stale KV reuse) with identical greedy output.
+        const auto turn2 = run_completion_ex(srv, 0, prompt, 4);
+        assert(turn2.n_prompt_tokens_cache == 0);
+        assert(turn2.tokens == turn1.tokens);
+
+#ifndef _WIN32
+        // Verify reset_conversation(reclaim_moe_low_mb > 0) discards stale IDLE_EVICT snapshots
+        // AND never re-triggers Tier-2 Flash KV offload (shrink-only MoE growth reclaim only).
+        {
+            const std::string offload_dir = "/tmp/llama_reset_offload_test_" + std::to_string((unsigned long long) getpid());
+            struct DirCleanup {
+                std::string dir;
+                ~DirCleanup() {
+                    std::error_code ec;
+                    std::filesystem::remove_all(dir, ec);
+                }
+            } dir_cleanup{offload_dir};
+            llama_context_set_kv_offload_dir(lctx, offload_dir.c_str());
+            (void) srv.kv_flash_offload(/*idle_full_evict=*/true);
+            sync_server_idle(srv);
+
+            const auto reset_after_evict = srv.reset_conversation(
+                    /*reclaim_moe_low_mb=*/(1 << 28),
+                    /*unload_mmproj_low_mb=*/0,
+                    /*wait_if_busy=*/true);
+            assert(reset_after_evict.ok);
+            assert(!reset_after_evict.skipped_busy);
+            const auto pstats_after = llama_context_get_pressure_stats(lctx);
+            assert(pstats_after.kv_offload_mode == LLAMA_KV_OFFLOAD_MODE_NONE);
+
+            const auto turn3 = run_completion_ex(srv, 0, prompt, 4);
+            assert(turn3.n_prompt_tokens_cache == 0);
+            assert(turn3.tokens == turn1.tokens);
+            sync_server_idle(srv);
+        }
+#endif
+
+        // Water-level deferred mmproj reclaim: kept when RAM plentiful (1 MiB floor),
+        // unloaded back to deferred mode when RAM is below watermark, then lazy-reloaded on demand.
+        trigger_ensure_mmproj();
+        assert(srv.is_mmproj_loaded());
+        assert(mmproj_load_count == 1);
+        assert(mmproj_unload_count == 0);
+
+        const auto keep_mmproj = srv.reset_conversation(/*reclaim_moe_low_mb=*/0, /*unload_mmproj_low_mb=*/1, /*wait_if_busy=*/true);
+        assert(keep_mmproj.ok);
+        assert(!keep_mmproj.mmproj_unloaded);
+        assert(srv.is_mmproj_loaded());
+        assert(mmproj_unload_count == 0);
+
+#if defined(__linux__)
+        const auto drop_mmproj = srv.reset_conversation(/*reclaim_moe_low_mb=*/0, /*unload_mmproj_low_mb=*/(1 << 28), /*wait_if_busy=*/true);
+        assert(drop_mmproj.ok);
+        assert(drop_mmproj.mmproj_unloaded);
+        assert(!srv.is_mmproj_loaded());
+        assert(srv.has_deferred_mmproj());
+        assert(mmproj_unload_count == 1);
+
+        trigger_ensure_mmproj();
+        assert(srv.is_mmproj_loaded());
+        assert(mmproj_load_count == 2);
+#endif
+    } catch (...) {
+        stop_worker();
+        throw;
+    }
+
+    stop_worker();
+    printf("  PASS: server_context::reset_conversation() reclaimed paged KV/checkpoints/prompt-cache cleanly\n");
+}
+
 int main() {
     ggml_backend_load_all();
     llama_backend_init();
@@ -817,6 +984,7 @@ int main() {
     test_server_context_idle_evict_resume_and_recovery();
 #endif
     test_server_context_prefill_upfront_reserve();
+    test_server_context_reset_conversation();
 
     llama_backend_free();
     printf("test-server-paged-kv: ALL TESTS PASSED\n");
