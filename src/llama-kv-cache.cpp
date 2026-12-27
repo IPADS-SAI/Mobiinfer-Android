@@ -464,6 +464,7 @@ llama_kv_cache::~llama_kv_cache() {
 
 void llama_kv_cache::clear(bool data) {
     ++clear_gen;
+    record_edit(-1, 0);
     n_pages_reserved = 0;
 
     last_tree_cells.clear();

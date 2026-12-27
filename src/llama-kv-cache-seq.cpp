@@ -209,6 +209,8 @@ bool llama_kv_cache::seq_commit_tree_ex(
         head = new_head;
     }
 
+    record_edit(seq_id, anchor_pos + 1);
+
     last_tree_cells.clear();
     last_tree_seq_id = -1;
     last_tree_anchor = -1;
@@ -323,6 +325,10 @@ bool llama_kv_cache::seq_rm_cells(llama_seq_id seq_id, llama_pos p0, llama_pos p
         n_pages_reserved = 0;
     }
 
+    if (rm_any_cell || rm_all) {
+        record_edit(seq_id, p0);
+    }
+
     if (paged_enabled && allow_reclaim && !in_prepare && (rm_any_cell || rm_all)) {
         reclaim_trailing_pages(/*min_free_pages_to_shrink=*/ 2);
     }
@@ -358,6 +364,8 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
         cells.for_each_seq_cell_in_pos_range(seq_id_src, p0, p1, [&](uint32_t i) {
             cells.seq_add(i, seq_id_dst);
         });
+
+        record_edit(seq_id_dst, p0);
 
         return;
     }
@@ -409,6 +417,7 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
     }
 
     v_heads[s1] = v_heads[s0];
+    record_edit(seq_id_dst, 0);
 }
 
 void llama_kv_cache::seq_keep(llama_seq_id seq_id) {
@@ -451,6 +460,7 @@ void llama_kv_cache::seq_keep(llama_seq_id seq_id) {
     }
 
     if (rm_any_cell) {
+        record_edit(-1, 0);
         n_pages_reserved = 0;
         if (paged_enabled) {
             reclaim_trailing_pages(/*min_free_pages_to_shrink=*/ 2);
@@ -505,6 +515,7 @@ void llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, ll
     // If we freed up a slot, set head to it so searching can start there.
     // Otherwise we just start the next search from the beginning.
     head = new_head != cells.size() ? new_head : 0;
+    record_edit(seq_id, shift < 0 ? std::max<llama_pos>(0, p0 + shift) : p0);
 }
 
 void llama_kv_cache::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, int d) {
@@ -543,6 +554,8 @@ void llama_kv_cache::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, in
             }
         }
     }
+
+    record_edit(seq_id, d > 0 ? p0 / d : 0);
 }
 
 llama_pos llama_kv_cache::seq_pos_min(llama_seq_id seq_id) const {

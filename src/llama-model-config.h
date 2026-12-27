@@ -320,7 +320,7 @@ struct llama_dspine_env_config {
     bool      emb_on_dev       = true;            // LLAMA_DSPINE_EMB_ON_DEV
     bool      profile_sel      = false;           // LLAMA_DSPINE_PROFILE_SEL
     int32_t   k_sel_ovr        = 0;               // LLAMA_DSPINE_K_SEL (<= 0 = model default)
-    int32_t   fallback_mode    = 0;               // LLAMA_DSPINE_FALLBACK_MODE (0=sink+local, 1=sink+stride+local)
+    int32_t   fallback_mode    = 0;               // LLAMA_DSPINE_FALLBACK_MODE (0=sink+local, 1=sink+stride+local, 2=block-mean key proxy ref layer, 3=block-mean key proxy per-layer)
     int32_t   fallback_wloc    = 0;               // LLAMA_DSPINE_FALLBACK_WLOC (<= 0 = default: half-k_sel without hybrid-idx, else model w_loc)
 
     // Default local-window size when explicit sparse QSA indices are absent:

@@ -150,6 +150,74 @@ struct llama_dspine_step_state {
     int64_t              step_calls     = 0;
     int64_t              step_us        = 0;
 
+    // Block-Mean Key Proxy Sparse Selector state (LLAMA_DSPINE_FALLBACK_MODE=2/3, 0 bytes when unused)
+    struct block_mean_proxy_state {
+        struct layer_q_cache {
+            const llama_model * tgt_model          = nullptr;
+            int32_t             tgt_lid            = -1;
+            int32_t             aux_tap_idx        = -1;
+            int32_t             n_embd             = 0;
+            int32_t             n_head             = 0;
+            int32_t             n_head_kv          = 0;
+            int32_t             n_hd               = 0;
+            int32_t             n_rot              = 0;
+            float               eps                = 1e-6f;
+            float               freq_base          = 5000000.0f;
+            bool                rope_neox          = true;
+            bool                has_q_norm         = false;
+            bool                valid              = false;
+            ggml_type           wq_type            = GGML_TYPE_COUNT;
+            size_t              wq_row_bytes       = 0;
+            std::vector<float>  attn_norm;
+            std::vector<float>  q_norm;
+            std::vector<float>  inv_freq; // [n_rot / 2] precomputed RoPE inverse frequencies
+            std::vector<uint8_t> wq_raw;  // [n_head * n_hd, wq_row_bytes] row-major quantized W_q (native or Q8_0)
+            std::vector<float>  wq;       // fallback row-major F32 when CPU vec_dot is unavailable
+        };
+        struct layer_k_cache {
+            const llama_kv_cache * tgt_kv          = nullptr;
+            ggml_type              k_type          = GGML_TYPE_COUNT;
+            llama_seq_id           seq_id            = -1;
+            uint64_t               kv_gen            = 0;
+            uint64_t               clear_gen         = 0;
+            uint64_t               edit_gen          = 0;
+            llama_pos              cached_mid_hi_pos = -1;
+            int32_t                tgt_lid           = -1;
+            int32_t                stream_off      = 0;
+            int32_t                last_anc_pos    = -1;
+            int32_t                cached_n_cells  = 0;
+            int32_t                cached_n_sink   = 0;
+            int32_t                cached_w_loc    = 0;
+            int32_t                sink_cell0      = -1;
+            int32_t                sink_cell_last  = -1;
+            int32_t                n_k_dim         = 0;
+            int32_t                n_full_blocks   = 0;
+            std::vector<float>     sink_mean;
+            std::vector<float>     blk_means; // [n_full_blocks * n_k_dim]
+            std::vector<int32_t>   blk_cell0; // [n_full_blocks]
+        };
+        std::array<layer_q_cache, 5> q_cache;
+        std::array<layer_k_cache, 5> k_cache;
+        std::vector<uint8_t>         raw_k_buf;
+        std::vector<float>           deq_k_buf;
+        std::vector<float>           x_norm_buf;
+        std::vector<uint8_t>         x_q_buf;
+        std::vector<float>           q_vec_buf;
+        std::vector<float>           cos_r_buf;
+        std::vector<float>           sin_r_buf;
+        std::vector<float>           loc_mean_buf;
+        std::vector<float>           tail_mean_buf;
+        std::vector<float>           block_scores_buf;
+        std::vector<float>           head_scores_buf; // [n_head * n_blocks] for lock-free parallel scoring
+        std::vector<int32_t>         order_buf;
+        std::vector<std::pair<int32_t, int32_t>> chosen_buf; // (block_idx, n_cells_to_take)
+        int64_t                      prof_calls   = 0;
+        int64_t                      prof_dma_us  = 0;
+        int64_t                      prof_q_us    = 0;
+        int64_t                      prof_sc_us   = 0;
+        int64_t                      prof_tot_us  = 0;
+    } bm_proxy;
+
     // Host MiniTail-GRU + lm_head reranker scratch buffers (zero per-step heap allocations)
     std::vector<float>   mt_h_raw;          // [n_embd * n_prop]
     std::vector<float>   mt_h_proj_all;     // [d_mt * n_prop]
