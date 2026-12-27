@@ -483,4 +483,17 @@ inline std::string android_ensure_adsp_library_path(const char * prepend_dir) {
     return merged;
 }
 
+
+// Resolves explicit HTP session count override for A/B testing (valid range [1, 2]).
+// Precedence: MOBIINFER_HTP_SESSIONS env var > debug.mobiinfer.htp_sessions prop > 0 (auto).
+inline int resolve_htp_sessions_override(int env_override, int prop_override) {
+    if (env_override >= 1 && env_override <= 2) {
+        return env_override;
+    }
+    if (prop_override >= 1 && prop_override <= 2) {
+        return prop_override;
+    }
+    return 0;
+}
+
 } // namespace mobiinfer

@@ -57,8 +57,13 @@ static std::atomic<int> g_probed_fastrpc_arch{0};
 static int detect_htp_sessions(std::string & soc_out) {
     soc_out = mobiinfer::android_prop_get("ro.soc.model");
 
-    if (const int override_n = mobiinfer::android_env_get_int_bounded("MOBIINFER_HTP_SESSIONS", 0, 1, 2);
+    const int env_n  = mobiinfer::android_env_get_int_bounded("MOBIINFER_HTP_SESSIONS", 0, 1, 2);
+    const int prop_n = mobiinfer::android_prop_get_int("debug.mobiinfer.htp_sessions", 0);
+    if (const int override_n = mobiinfer::resolve_htp_sessions_override(env_n, prop_n);
             override_n >= 1 && override_n <= 2) {
+        if (env_n < 1 || env_n > 2) {
+            LOGi("HTP sessions overridden by debug.mobiinfer.htp_sessions=%d", override_n);
+        }
         return override_n;
     }
 

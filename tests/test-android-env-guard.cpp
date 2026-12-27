@@ -1717,6 +1717,20 @@ static void test_unified_prop_registry_snapshots() {
     }
 }
 
+
+static void test_htp_sessions_override_policy() {
+    CHECK(mobiinfer::resolve_htp_sessions_override(0, 0) == 0, "unset env+prop returns auto (0)");
+    CHECK(mobiinfer::resolve_htp_sessions_override(1, 0) == 1, "env=1 overrides to 1");
+    CHECK(mobiinfer::resolve_htp_sessions_override(2, 0) == 2, "env=2 overrides to 2");
+    CHECK(mobiinfer::resolve_htp_sessions_override(0, 1) == 1, "prop=1 overrides to 1");
+    CHECK(mobiinfer::resolve_htp_sessions_override(0, 2) == 2, "prop=2 overrides to 2");
+    CHECK(mobiinfer::resolve_htp_sessions_override(1, 2) == 1, "env takes precedence over prop");
+    CHECK(mobiinfer::resolve_htp_sessions_override(2, 1) == 2, "env=2 takes precedence over prop=1");
+    CHECK(mobiinfer::resolve_htp_sessions_override(0, 3) == 0, "out-of-range prop=3 ignored");
+    CHECK(mobiinfer::resolve_htp_sessions_override(0, -1) == 0, "negative prop=-1 ignored");
+    CHECK(mobiinfer::resolve_htp_sessions_override(3, 1) == 1, "out-of-range env falls back to valid prop");
+}
+
 int main() {
     test_qwen4_target_sync_default();
     test_hexagon_htp_arch_detection();
@@ -1744,6 +1758,8 @@ int main() {
     test_adsp_search_path_merge();
     test_openmp_blocktime_and_dense_cpu_policy();
     test_unified_prop_registry_snapshots();
+
+    test_htp_sessions_override_policy();
 
     std::printf("test-android-env-guard: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
