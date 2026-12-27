@@ -1974,3 +1974,46 @@ bool htp_kparams_refresh_dynamic_tree(struct htp_opnode * nodes, size_t n_nodes)
     }
     return true;
 }
+
+bool htp_prepare_cpy_opnode(
+    const struct ggml_hexagon_session * sess,
+    const struct ggml_tensor * src,
+    struct ggml_tensor * dst,
+    const struct ggml_tensor * sync_tensor,
+    uint32_t fence_seq,
+    struct htp_opnode & out_node,
+    bool * out_skip_empty
+) {
+    if (out_skip_empty) {
+        *out_skip_empty = false;
+    }
+    if (!src || !dst) {
+        return false;
+    }
+    if (ggml_hexagon_tensor_find_tiled_base(src, nullptr) != nullptr ||
+        ggml_hexagon_tensor_find_tiled_base(dst, nullptr) != nullptr) {
+        return false;
+    }
+
+    const bool with_fence = sync_tensor != nullptr;
+    out_node = htp_opnode(with_fence ? HTP_OP_CPY_FENCE : HTP_OP_CPY);
+
+    ggml_tensor * node = out_node.add_dummy(*dst);
+    node->op     = GGML_OP_CPY;
+    node->src[0] = const_cast<ggml_tensor *>(src);
+    node->src[1] = with_fence ? out_node.add_dummy(*sync_tensor) : nullptr;
+    if (with_fence) {
+        node->op_params[0] = (int32_t) fence_seq;
+    }
+
+    out_node.init(node);
+    if (!htp_kparams_solve(sess, node, out_node.kernel_params)) {
+        return false;
+    }
+    if (!with_fence && out_node.kparams<htp_copy_kernel_params>()->total_elems == 0) {
+        if (out_skip_empty) {
+            *out_skip_empty = true;
+        }
+    }
+    return true;
+}

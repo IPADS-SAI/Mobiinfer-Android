@@ -543,6 +543,45 @@ bool htp_kparams_solve_cpy(
         return false;
     }
 
+    // Contiguous same-type Q8_0 -> Q8_0 copy (e.g. dual-HTP Q8_0 KV cache transfers
+    // between HTP0 and HTP1): cpy_1d_contig performs a pure byte-level DDR DMA copy of
+    // (total_elems * src0_type_size) bytes, so pack whole 34-byte Q8_0 blocks directly.
+    if (src0->type == GGML_TYPE_Q8_0 && dst->type == GGML_TYPE_Q8_0) {
+        if (ggml_hexagon_tensor_find_tiled_base(src0, nullptr) != nullptr ||
+            ggml_hexagon_tensor_find_tiled_base(dst, nullptr) != nullptr) {
+            return false;
+        }
+        for (int d = 0; d < GGML_MAX_DIMS; ++d) {
+            if (src0->ne[d] < 0 || dst->ne[d] < 0) {
+                return false;
+            }
+        }
+        const int64_t blck_size = ggml_blck_size(GGML_TYPE_Q8_0);
+        const size_t  type_size = ggml_type_size(GGML_TYPE_Q8_0);
+        const int64_t nelem_src = ggml_nelements(src0);
+        const int64_t nelem_dst = ggml_nelements(dst);
+        if (blck_size <= 0 || nelem_src != nelem_dst || nelem_src < 0) {
+            return false;
+        }
+        if ((src0->ne[0] % blck_size) != 0 || (dst->ne[0] % blck_size) != 0) {
+            return false;
+        }
+        if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(dst) ||
+            src0->nb[0] != type_size || dst->nb[0] != type_size) {
+            return false;
+        }
+        const uint64_t n_blocks = (uint64_t) nelem_src / (uint64_t) blck_size;
+        if (type_size == 0 || type_size > UINT8_MAX || n_blocks > UINT32_MAX ||
+            n_blocks > (uint64_t) UINT32_MAX / (uint64_t) type_size) {
+            return false;
+        }
+        kparams->src0_type_size = (uint8_t) type_size;
+        kparams->dst_type_size  = (uint8_t) type_size;
+        kparams->total_elems    = (uint32_t) n_blocks;
+        kparams->kernel_type    = HTP_COPY_KERNEL_1D_CONTIG;
+        return true;
+    }
+
     if (src0->type != GGML_TYPE_F32 && src0->type != GGML_TYPE_F16 && src0->type != GGML_TYPE_I32) {
         return false;
     }
