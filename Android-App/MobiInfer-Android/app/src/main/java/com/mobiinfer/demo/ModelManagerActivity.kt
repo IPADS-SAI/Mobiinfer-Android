@@ -1089,6 +1089,7 @@ class ModelManagerActivity : AppCompatActivity() {
         }
         if (model.id != previous.id) {
             LlamaEngine.setSelectedModel(this, model.id)
+            ImageIdleReleaseController.onModelSelectionChanged(model.id)
             lifecycleScope.launch {
                 engine.stopLocalApi()
                 localApiController.refresh()
