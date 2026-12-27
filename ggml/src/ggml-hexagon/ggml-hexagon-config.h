@@ -56,9 +56,12 @@ struct ggml_hexagon_int_hmx_config {
         return group_tiles | (uint32_t(automatic) << 8) | (uint32_t(fwht) << 9) | (uint32_t(projections) << 10);
     }
 
-    // A shared A8 cache pays off when multiple hot experts consume each row.
-    // Sparse routing across many experts leaves most work on the FP16 path.
+    // Budget at least one full HMX tile per logical expert on average.
+    // A single policy covers every selected expert, even on skewed routes.
     static bool auto_experts(int64_t tokens, int64_t routes, int64_t experts) {
+        if (experts <= 0 || routes <= 0 || tokens / 64 < experts / routes + (experts % routes != 0)) {
+            return false;
+        }
         return (tokens >= 512 && routes >= 8) ||
                (tokens >= 1024 && (routes >= 4 || (routes >= 2 && experts <= 16)));
     }

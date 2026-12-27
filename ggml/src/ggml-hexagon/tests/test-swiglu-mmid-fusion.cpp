@@ -35,6 +35,7 @@
 // Minimal host test stubs for globals & session hooks referenced by htp-fusion.cpp
 // -----------------------------------------------------------------------------
 
+int    opt_arch      = 81;
 int    opt_verbose   = 0;
 int    opt_ar_select = 0;
 uint64_t opt_opfusion  = 1;

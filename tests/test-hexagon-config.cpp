@@ -47,9 +47,16 @@ bool has_warning_substr(const std::vector<std::string> & warnings, const char * 
 void test_int_hmx() {
     using hmx_config = ggml_hexagon_int_hmx_config;
     CHECK(!hmx_config::auto_experts(511, 8, 256), "Too few rows for top-8");
-    CHECK(hmx_config::auto_experts(512, 8, 256), "Top-8 can share the activation cache");
+    CHECK(hmx_config::auto_experts(512, 8, 64), "Top-8 can share the activation cache");
+    CHECK(!hmx_config::auto_experts(512, 8, 256), "Too few tokens per expert");
+    CHECK(!hmx_config::auto_experts(2047, 8, 256), "Top-8 below one full tile per expert");
+    CHECK(hmx_config::auto_experts(2048, 8, 256), "Top-8 reaches one full tile per expert");
+    CHECK(!hmx_config::auto_experts(2048, 8, 257), "Count the last partial group of experts");
+    CHECK(!hmx_config::auto_experts(4096, 0, 256), "Reject missing routes");
+    CHECK(!hmx_config::auto_experts(4096, 8, 0), "Reject missing experts");
     CHECK(!hmx_config::auto_experts(512, 4, 16), "Too few rows for top-4");
-    CHECK(hmx_config::auto_experts(1024, 4, 256), "Large top-4 prefill");
+    CHECK(!hmx_config::auto_experts(1024, 4, 256), "Sparse top-4 stays on FP16");
+    CHECK(hmx_config::auto_experts(4096, 4, 256), "Large top-4 prefill");
     CHECK(!hmx_config::auto_experts(1024, 2, 64), "Sparse top-2 stays on FP16");
     CHECK(hmx_config::auto_experts(1024, 2, 16), "Small expert set with long top-2 prefill");
     CHECK(!hmx_config::auto_experts(2048, 1, 16), "One route cannot reuse A8 rows");

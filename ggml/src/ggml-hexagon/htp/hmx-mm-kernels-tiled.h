@@ -3880,9 +3880,9 @@ static void transfer_output_chunk_fp16_to_fp32_scattered(
 //   - On v79+: deg-4 Chebyshev 2^(-v*log2(e)) + 3-iter pure-Vqf32 NR (0 live predicates,
 //     pure IEEE Vsf polynomial constants -> 0 XQF32 hazards, 0 FP16 ULP vs glu-ops.c).
 //   - On <v79: rational Pade + 3-iter NR matching the <v79 hvx_vec_fast_sigmoid_f32_guard path.
-static inline void hvx_vec_swiglu_f32_x2_exact(
+static inline void hvx_vec_swiglu_f32_x2_impl(
         HVX_Vector g0, HVX_Vector u0, HVX_Vector g1, HVX_Vector u1,
-        HVX_Vector * out0, HVX_Vector * out1) {
+        HVX_Vector * out0, HVX_Vector * out1, bool match_glu) {
 #if __HVX_ARCH__ >= 79
     const HVX_Vector max_x    = hvx_vec_splat_f32(18.0f);
     const HVX_Vector min_x    = hvx_vec_splat_f32(-85.0f);
@@ -3912,8 +3912,12 @@ static inline void hvx_vec_swiglu_f32_x2_exact(
     const HVX_Vector f0_sf = Q6_Vsf_equals_Vqf32(f0);
     const HVX_Vector f1_sf = Q6_Vsf_equals_Vqf32(f1);
 
-    HVX_Vector p0 = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(f0_sf, v_c4), v_c3);
-    HVX_Vector p1 = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(f1_sf, v_c4), v_c3);
+    // A standalone F32 GLU keeps the first polynomial product in QF32.
+    const HVX_Vector c4_qf = Q6_Vqf32_vadd_VsfVsf(v_c4, v_zero);
+    HVX_Vector p0 = match_glu ? Q6_Vqf32_vmpy_Vqf32Vqf32(f0, c4_qf) : Q6_Vqf32_vmpy_VsfVsf(f0_sf, v_c4);
+    HVX_Vector p1 = match_glu ? Q6_Vqf32_vmpy_Vqf32Vqf32(f1, c4_qf) : Q6_Vqf32_vmpy_VsfVsf(f1_sf, v_c4);
+    p0            = Q6_Vqf32_vadd_Vqf32Vsf(p0, v_c3);
+    p1            = Q6_Vqf32_vadd_Vqf32Vsf(p1, v_c3);
     p0            = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_Vqf32Vqf32(p0, f0), v_c2);
     p1            = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_Vqf32Vqf32(p1, f1), v_c2);
     p0            = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_Vqf32Vqf32(p0, f0), v_c1);
@@ -3936,11 +3940,23 @@ static inline void hvx_vec_swiglu_f32_x2_exact(
 
     const HVX_Vector sig0  = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VsfVsf(g0, min_x), Q6_Vsf_equals_Vqf32(r0), v_zero);
     const HVX_Vector sig1  = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VsfVsf(g1, min_x), Q6_Vsf_equals_Vqf32(r1), v_zero);
+    if (match_glu) {
+        // Preserve (gate * up) * sigmoid(gate) without an intervening
+        // conversion to IEEE single precision, as in glu-ops.c.
+        const HVX_Vector gu0 = Q6_Vqf32_vmpy_VsfVsf(g0, u0);
+        const HVX_Vector gu1 = Q6_Vqf32_vmpy_VsfVsf(g1, u1);
+        const HVX_Vector y0 = Q6_Vqf32_vmpy_Vqf32Vqf32(gu0, Q6_Vqf32_vadd_VsfVsf(sig0, v_zero));
+        const HVX_Vector y1 = Q6_Vqf32_vmpy_Vqf32Vqf32(gu1, Q6_Vqf32_vadd_VsfVsf(sig1, v_zero));
+        *out0 = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VsfVsf(g0, min_x), Q6_Vsf_equals_Vqf32(y0), v_zero);
+        *out1 = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VsfVsf(g1, min_x), Q6_Vsf_equals_Vqf32(y1), v_zero);
+        return;
+    }
     const HVX_Vector silu0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(g0, sig0));
     const HVX_Vector silu1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(g1, sig1));
     *out0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(silu0, u0));
     *out1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(silu1, u1));
 #else
+    (void) match_glu;
     const HVX_Vector v_max_exp = hvx_vec_splat_f32(87.0f);
     const HVX_Vector v_min_exp = hvx_vec_splat_f32(-87.0f);
     const HVX_Vector v_one     = hvx_vec_splat_f32(1.0f);
@@ -4006,6 +4022,12 @@ static inline void hvx_vec_swiglu_f32_x2_exact(
     *out0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(silu0, u0));
     *out1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(silu1, u1));
 #endif
+}
+
+static inline void hvx_vec_swiglu_f32_x2_exact(
+        HVX_Vector g0, HVX_Vector u0, HVX_Vector g1, HVX_Vector u1,
+        HVX_Vector * out0, HVX_Vector * out1) {
+    hvx_vec_swiglu_f32_x2_impl(g0, u0, g1, u1, out0, out1, false);
 }
 
 // Compute SwiGLU directly on HMX FP16 output tiles in VTCM:

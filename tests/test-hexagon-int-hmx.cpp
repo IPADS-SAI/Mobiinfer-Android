@@ -12,7 +12,7 @@
 #include <vector>
 
 // On a profiled run, require the DSP to report every expected projection.
-// This also checks mixed batches where a cold expert takes the FP16 path.
+// Short expert routes must use the same arithmetic as full tiles.
 static ggml_log_callback     original_log;
 static void *                original_data;
 static std::atomic<unsigned> int_hits{ 0 };
@@ -39,7 +39,7 @@ static void count_hits(enum ggml_log_level level, const char * text, void * data
     original_log(level, text, data);
 }
 
-enum class routing { broadcast, down, swiglu_down, negative, update };
+enum class routing { broadcast, down, swiglu_down, negative, update, swiglu_pair };
 
 static bool check(ggml_backend_t htp,
                   ggml_type      type,
@@ -56,7 +56,8 @@ static bool check(ggml_backend_t htp,
     const bool                      down     = layout == routing::down || layout == routing::swiglu_down;
     const bool                      preserve = layout == routing::update;
     const int                       lanes    = down ? used : 1;
-    const bool                      glu      = paired && !routed;
+    const bool                      expert_glu = layout == routing::swiglu_pair;
+    const bool                      glu        = paired && (!routed || expert_glu);
     const int                       experts  = routed ? (paired ? 2 * used : (used == 1 ? 2 : used + 2)) : 1;
     std::mt19937                    rng(17);
     std::normal_distribution<float> sample(0, 0.15f);
@@ -71,11 +72,12 @@ static bool check(ggml_backend_t htp,
     std::fill_n(inputs.begin(), k * lanes, 0.f);
     for (int r = 0; r < m; ++r) {
         for (int i = 0; i < used; ++i) {
-            // Include cold experts alongside a variable number of full HMX tiles.
-            route[r * used + i] = paired && routed ? (r % 17 == 0 ? experts - used + i : (r + i) % (experts - 1)) :
-                                  used > 1         ? (r + i) % experts :
-                                                     routed && r % 4 == 1;
-            if ((preserve || layout == routing::negative) && r > 0 && (r + i) % 7 == 1) {
+            // Include partial expert tiles alongside full ones.
+            route[r * used + i] =
+                paired && routed ? (r % (expert_glu ? 127 : 17) == 0 ? experts - used + i : (r + i) % (experts - 1)) :
+                used > 1         ? (r + i) % experts :
+                                   routed && r % 4 == 1;
+            if ((preserve || expert_glu || layout == routing::negative) && r > 0 && (r + i) % 7 == 1) {
                 route[r * used + i] = -1;
             }
         }
@@ -128,7 +130,16 @@ static bool check(ggml_backend_t htp,
     if (precision != GGML_PREC_DEFAULT) {
         ggml_mul_mat_set_prec(y, precision);
     }
-    if (glu) {
+    ggml_tensor * control = nullptr;
+    if (expert_glu) {
+        y        = ggml_swiglu_split(gc, y, z);
+        z        = nullptr;
+        // The graph's no-fusion marker forces two ordinary MUL_MAT_ID
+        // projections and a standalone SwiGLU on exactly the same inputs.
+        auto * a = ggml_set_name(project(w), "gate/q4_nf");
+        auto * b = ggml_set_name(project(up), "up/q4_nf");
+        control  = ggml_set_name(ggml_swiglu_split(gc, a, b), "swiglu/q4_nf");
+    } else if (glu) {
         y = ggml_swiglu_split(gc, y, ggml_mul_mat(gc, up, x));
     }
     auto * graph = ggml_new_graph(gc);
@@ -143,7 +154,13 @@ static bool check(ggml_backend_t htp,
         ggml_free(wc);
         return false;
     }
-    if (fp16) {
+    if (expert_glu) {
+        // Replicate the graph allocator's reuse of the activation for the
+        // larger SwiGLU output, including a partial overlap on IQ2.
+        const size_t offset = type == GGML_TYPE_IQ2_NL_G16 ? 128 : 0;
+        GGML_ASSERT(x->buffer == y->buffer && ggml_nbytes(y) >= ggml_nbytes(x) + offset);
+        x->data = static_cast<uint8_t *>(y->data) + offset;
+    } else if (fp16) {
         std::vector<ggml_fp16_t> half(inputs.size());
         ggml_fp32_to_fp16_row(inputs.data(), half.data(), inputs.size());
         ggml_fp16_to_fp32_row(half.data(), inputs.data(), inputs.size());
@@ -163,7 +180,7 @@ static bool check(ggml_backend_t htp,
         ggml_backend_tensor_set(rhs, other.data(), 0, ggml_nbytes(rhs));
     }
     constexpr float sentinel = -7.25f;
-    if (preserve || layout == routing::negative) {
+    if (preserve || expert_glu || layout == routing::negative) {
         std::fill(got.begin(), got.end(), sentinel);
         ggml_backend_tensor_set(y, got.data(), 0, ggml_nbytes(y));
         if (z) {
@@ -174,15 +191,19 @@ static bool check(ggml_backend_t htp,
     // Compare the first and last dispatch byte-for-byte. Keep both reads
     // outside the timed iterations, including the up projection for MoE.
     std::vector<float> first(got.size() * (z ? 2 : 1));
-    int64_t            t = 0;
+    int64_t            elapsed = 0;
     int_hits             = 0;
     profiles             = 0;
     paired_ops = glu_ops = cached_ops = routed_glu_ops = ddr_ops = 0;
     for (int i = 0; i <= repeats && ok; i++) {
-        if (i == 1) {
-            t = ggml_time_us();
+        if (expert_glu) {
+            ggml_backend_tensor_set(x, inputs.data(), 0, ggml_nbytes(x));
         }
+        const int64_t start = ggml_time_us();
         ok = ggml_backend_graph_compute(htp, graph) == GGML_STATUS_SUCCESS;
+        if (i > 0) {
+            elapsed += ggml_time_us() - start;
+        }
         if (i == 0 && ok) {
             ggml_backend_tensor_get(y, first.data(), 0, ggml_nbytes(y));
             if (z) {
@@ -190,7 +211,7 @@ static bool check(ggml_backend_t htp,
             }
         }
     }
-    const double us  = ok ? (ggml_time_us() - t) / double(repeats) : -1;
+    const double us  = ok ? elapsed / double(repeats) : -1;
     double       err = 0, norm = 0, checksum = 0;
     for (int p = 0; p <= int(z != nullptr); ++p) {
         if (ok) {
@@ -207,17 +228,17 @@ static bool check(ggml_backend_t htp,
                 }
                 continue;
             }
-            for (int c = 0; c < n; c += std::max(1, n / 128)) {
+            for (int c = 0; c < n; c += std::max(1, n / (expert_glu ? 16 : 128))) {
                 const float * row = weights.data() + ((route[r] * n + c + p) % (experts * n)) * k;
                 float         ref = 0;
                 for (int i = 0; i < k; ++i) {
                     ref += row[i] * inputs[(down ? r : r / used) * k + i];
                 }
                 if (glu) {
-                    const float * other = weights.data() + ((c + 1) % n) * k;
+                    const float * other = weights.data() + ((route[r] * n + c + 1) % (experts * n)) * k;
                     float         u     = 0;
                     for (int i = 0; i < k; ++i) {
-                        u += other[i] * inputs[r * k + i];
+                        u += other[i] * inputs[(r / used) * k + i];
                     }
                     ref = u * ref / (1 + std::exp(-ref));
                 }
@@ -239,7 +260,8 @@ static bool check(ggml_backend_t htp,
     // A lower bound also catches a silent fallback on the W8A8 exercise.
     const char * mode  = std::getenv("GGML_HEXAGON_INT_HMX");
     const char * moe   = std::getenv("GGML_HEXAGON_INT_HMX_MOE");
-    const bool   reuse = (used >= 8 && m >= 512) || (m >= 1024 && (used >= 4 || (used >= 2 && experts <= 16)));
+    const bool   reuse = m / 64 >= (experts + used - 1) / used &&
+                       ((used >= 8 && m >= 512) || (m >= 1024 && (used >= 4 || (used >= 2 && experts <= 16))));
     const bool   auto_shape =
         k >= 1536 && k <= (routed ? 2048 : 4096) && n <= 32768 && (routed ? !down && reuse : m >= 768 && n >= 1024);
     const bool experts_only = moe && !std::strcmp(moe, "only");
@@ -255,8 +277,8 @@ static bool check(ggml_backend_t htp,
             ++rows[e];
         }
     }
-    const unsigned hot          = std::count_if(rows.begin(), rows.end(), [](int count) { return count >= 64; });
-    const unsigned hits_per_run = eligible ? hot * (paired ? 2 : 1) : 0;
+    const unsigned active       = std::count_if(rows.begin(), rows.end(), [](int count) { return count > 0; });
+    const unsigned hits_per_run = eligible ? active * (paired ? 2 : 1) : 0;
     // Small fixtures fit even on a 4 MiB device. Larger cases can use the
     // individual projection fallback if the fused VTCM plan does not fit.
     if (check_profiles && hits_per_run && k <= 640 && paired) {
@@ -273,6 +295,23 @@ static bool check(ggml_backend_t htp,
         std::fprintf(stderr, "INT HMX profiles=%u hits=%u expected=%u per run x %d runs\n", profiles.load(),
                      int_hits.load(), hits_per_run, repeats + 1);
         ok = false;
+    }
+    if (control && ok) {
+        const unsigned expected = repeats + 1;
+        ok = hits_per_run && paired_ops == expected && glu_ops == expected && cached_ops == expected;
+        ggml_backend_tensor_set(x, inputs.data(), 0, ggml_nbytes(x));
+        auto * separate = ggml_new_graph(gc);
+        ggml_build_forward_expand(separate, control);
+        int_hits = glu_ops = 0;
+        ok                 = ok && ggml_backend_graph_compute(htp, separate) == GGML_STATUS_SUCCESS;
+        if (ok) {
+            ggml_backend_tensor_get(control, got.data(), 0, ggml_nbytes(control));
+            ok = int_hits == hits_per_run && glu_ops == 0 &&
+                 std::memcmp(got.data(), first.data(), ggml_nbytes(control)) == 0;
+        }
+        if (!ok) {
+            std::fprintf(stderr, "Routed SwiGLU dispatch or bitwise comparison failed\n");
+        }
     }
     ok = ok && (hits_per_run ? rel > 0.001 && rel < 0.04 : rel < 0.001);
     std::printf("%s %s %s m=%d k=%d n=%d rel=%.6f sum=%.7f us=%.1f %s\n", ggml_type_name(type),
@@ -381,14 +420,15 @@ int main(int argc, char ** argv) {
     const bool run_sweep = argc == 2 && !std::strcmp(argv[1], "--sweep");
     const bool ddr       = argc == 2 && !std::strcmp(argv[1], "--check-ddr");
     const bool uncached  = argc == 2 && !std::strcmp(argv[1], "--check-uncached");
-    if (argc > 1 && !run_sweep && !ddr && !uncached) {
-        std::fprintf(stderr, "Usage: %s [--sweep|--check-ddr|--check-uncached]\n", argv[0]);
+    const bool swiglu    = argc == 2 && !std::strcmp(argv[1], "--check-swiglu");
+    if (argc > 1 && !run_sweep && !ddr && !uncached && !swiglu) {
+        std::fprintf(stderr, "Usage: %s [--sweep|--check-ddr|--check-uncached|--check-swiglu]\n", argv[0]);
         return 2;
     }
     const char * profile = std::getenv("GGML_HEXAGON_PROFILE");
     check_profiles       = profile && !std::strcmp(profile, "1");
-    if ((ddr || uncached) && !check_profiles) {
-        std::fprintf(stderr, "Cache checks require GGML_HEXAGON_PROFILE=1 and integer expert dispatch.\n");
+    if ((ddr || uncached || swiglu) && !check_profiles) {
+        std::fprintf(stderr, "Dispatch checks require GGML_HEXAGON_PROFILE=1 and integer expert dispatch.\n");
         return 2;
     }
     ggml_backend_load_all();
@@ -400,7 +440,15 @@ int main(int argc, char ** argv) {
         ggml_log_get(&original_log, &original_data);
         ggml_log_set(count_hits, original_data);
     }
-    const bool ok = ddr || uncached ? check_long_batch(htp, ddr, true) : run_sweep ? sweep(htp) : run_tests(htp);
+    bool ok = true;
+    if (swiglu) {
+        for (auto type : { GGML_TYPE_IQ2_NL_G16, GGML_TYPE_IQ3_NL_G16 }) {
+            const int tokens = type == GGML_TYPE_IQ2_NL_G16 ? 3073 : 4096;
+            ok &= check(htp, type, 2048, 512, tokens, true, false, 2, 8, true, GGML_PREC_DEFAULT, routing::swiglu_pair);
+        }
+    } else {
+        ok = ddr || uncached ? check_long_batch(htp, ddr, true) : run_sweep ? sweep(htp) : run_tests(htp);
+    }
     if (check_profiles) {
         ggml_log_set(original_log, original_data);
     }

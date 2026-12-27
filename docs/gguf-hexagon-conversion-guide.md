@@ -270,7 +270,7 @@ Automatic selection targets dense projections with at least 768 input rows,
 input width K from 1536 to 4096 and output width from 1024 to 32768. For
 routed gate and up projections, it requires K from 1536 to 2048 and output
 width up to 32768. It uses one K group per projection and selects the
-following batch sizes so that experts can reuse quantized activations.
+following minimum batch sizes for reusing quantized activations.
 
 | Experts selected per token | Minimum input tokens per batch |
 |---|---|
@@ -278,9 +278,15 @@ following batch sizes so that experts can reuse quantized activations.
 | 4 to 7 | 1024 |
 | 2 or 3 with up to 16 experts in the layer | 1024 |
 
-For sharded weights, the expert limit applies to the full set of routing
-slots. Split prefill preserves rows filled by an earlier pass. Other routing
-patterns and small experts within a mixed batch use the original pipeline.
+Automatic routing also requires at least one full 64-token tile per group
+of experts. Divide the number of logical experts by the number selected per
+token and round up to get the number of groups. For example, a 256-expert
+layer needs 2048 tokens for top-8 or 4096 tokens for top-4. Count all slots
+even when the weights are sharded.
+
+The same arithmetic applies to every active expert in the projection.
+The integer kernel pads short routes to a tile and writes only the selected
+rows. Split prefill preserves rows filled by an earlier pass.
 
 Use the actual microbatch size to check eligibility. A long prompt can be
 split into smaller graphs. For example, the Android server's dense path
@@ -290,7 +296,7 @@ larger graphs. Set `debug.mobiinfer.htp_profile=1` to check dispatch and
 disable it before measuring throughput.
 
 All modes require a supported HMX operation with default precision, at least
-64 rows per projection or expert, K and output width divisible by 64, K at
+64 input tokens per operation, K and output width divisible by 64, K at
 most 8192, aligned buffers and sufficient VTCM. Routed projections run on
 one HTP per operation. Layer placement across separate HTPs is supported.
 An operation split across a group of HTPs keeps the original routed kernel.
@@ -302,11 +308,19 @@ For a device check, set `GGML_HEXAGON_DEVICES=1` and
 off and on. The test checks sampled CPU reference outputs and DSP hit counts.
 Use `--sweep` to cover larger shapes. In a model trace, `int_hmx=N` counts
 projections, including each expert and each half of a gate/up pair.
-`int_pair=1` marks a routed gate/up pair, `int_glu=1` marks fused dense
-SwiGLU and `int_cache=1` marks activation reuse across routed experts.
+`int_pair=1` marks a routed gate/up pair, `int_glu=1` marks fused dense or
+routed SwiGLU and `int_cache=1` marks activation reuse across routed experts.
 For batches of 2049 to 4096 tokens with K = 2048, the paired kernel may
 use up to 8 MiB of temporary DSP memory for A8 rows (`int_ddr=1`).
-If the allocation fails, the kernel can still quantize per expert.
+If the allocation fails, the separate projections can still quantize per
+expert.
+
+On v79 and newer, the backend can fuse an IQ2 or IQ3 gate/up pair with
+SwiGLU for 3072 to 4096 tokens, K = 2048, output width 512, eight routes
+and a single K group. This requires two private intermediate buffers and
+a single contiguous expert set. The kernel packs all activations before
+writing the first output, reusing one intermediate for A8 storage when
+the batch exceeds VTCM. Split prefill keeps SwiGLU separate.
 
 To check both sides of the cache limit on a device with 8 MiB of VTCM,
 keep profiling enabled and set `GGML_HEXAGON_INT_HMX=auto` and
@@ -314,6 +328,9 @@ keep profiling enabled and set `GGML_HEXAGON_INT_HMX=auto` and
 4093 rows and `test-hexagon-int-hmx --check-uncached` for 4097 rows.
 Both require integer dispatch. The first also requires a successful DDR
 allocation, and the second checks that the kernel packs each expert separately.
+On a supported device, `--check-swiglu` also compares fused routed outputs
+byte for byte with two projections and a standalone SwiGLU, including
+skipped routes and overlapping input and output storage.
 
 The extra rounding can change logits and generated tokens. Compare quality and
 prefill time for the same prompts, batch sizes and model on the target device.

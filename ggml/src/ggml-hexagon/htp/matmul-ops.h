@@ -111,7 +111,7 @@ struct htp_q8_compact_b128 {
 #define HTP_MM_VARIANT_SWIGLU_MMID      1 // MUL_MAT_ID*: src0=down_exps, src1=gate, src2=ids, src3=up -> dst=down_exps @ swiglu(gate, up)
 #define HTP_MM_VARIANT_SWIGLU_MM        2 // MUL_MAT:     src0=down_w, src1=gate, src2=up -> dst=down_w @ swiglu(gate, up)
 #define HTP_MM_VARIANT_SIGMOID          3 // MUL_MAT:     src0=w, src1=act -> dst=sigmoid(w @ act)
-#define HTP_MM_VARIANT_NX_SWIGLU        4 // MUL_MAT_NX:  src0=gate_w, src1=up_w, src2=act -> dst=swiglu(gate_w@act, up_w@act)
+#define HTP_MM_VARIANT_NX_SWIGLU        4  // gate_w, up_w, act[, ids] -> swiglu(gate, up)[, A8 scratch]
 #define HTP_MM_VARIANT_FFN_SWIGLU       5 // MUL_MAT_NX:  src0=gate_w, src1=up_w, src2=down_w, src3=act -> dst=down_w @ swiglu(gate_w@act, up_w@act)
 #define HTP_MM_VARIANT_FFN_SWIGLU_SGATE 6 // MUL_MAT_NX:  src0..3 + src4=gate_inp_w -> dst0=ffn, dst1=sigmoid(gate_inp_w@act)
 #define HTP_MM_VARIANT_SLAB_NX_COLOCATED 7 // MUL_MAT_ID_SLAB_NX (K=2..8): src0=w0_a, src1=act, src2=ids, src3..3+K-2=peers_a; op_params[4..4+K-1]=int32 byte offset w_b[c]-w_a[c] within shared chunk buffer
@@ -336,6 +336,18 @@ static inline bool htp_mm_supports_int_hmx(int type, int64_t k, int64_t n) {
         default:
             return false;
     }
+}
+
+// Routed SwiGLU consumes two complete output tiles per column and
+// requires one K group. Keep shorter prefill on the separate GLU path.
+static inline bool htp_mm_w8_expert_swiglu(int     type,
+                                           int64_t k,
+                                           int64_t n,
+                                           int64_t tokens,
+                                           int64_t routes,
+                                           int     group_tiles) {
+    return (type == HTP_TYPE_IQ2_NL_G16 || type == HTP_TYPE_IQ3_NL_G16) && k == 2048 && n == 512 && tokens >= 3072 &&
+           tokens <= 4096 && routes == 8 && (group_tiles == 64 || group_tiles == 128);
 }
 
 // weight types whose tiles carry a per-block offset (x = d * q + m): the activations need block sums (q8_1)

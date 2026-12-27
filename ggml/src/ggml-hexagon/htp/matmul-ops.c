@@ -179,6 +179,7 @@ struct htp_mm_context {
     uint8_t * vtcm_act_raw_up;
     uint32_t  swiglu_slots_per_hvx;
     bool      defer_zero_skipped;
+    bool      w8_swiglu;
 
     // Cached strides
     uint32_t vtcm_src0_stride;
@@ -10160,23 +10161,25 @@ static int hmx_mm_op_matmul_id(
     }
     const bool expert_split = mdev_split && (n_active >= octx->ctx->mdev.count);
 
-    // Complete large experts before starting the FP16 pipeline. Its resident
-    // activation cache and asynchronous jobs own the same VTCM arena.
-    bool hot = kparams->w8a8_group_tiles && matrix_rows &&
-               octx->ctx->mdev.count <= 1 && mmctx->mapping_stride >= 64;
-    if (hot && !w8_projection_set(octx, mmctx, kparams, act, n_weights, 0, mmctx->mapping_stride, 0, true, NULL)) {
-        hot = false;
-    }
-    if (hot) {
+    // Choose one numerical path for the whole routed projection. A short
+    // route gets a padded final tile even when other experts have full tiles.
+    if (kparams->w8a8_group_tiles && matrix_rows && act->ne[2] >= 64 && octx->ctx->mdev.count <= 1 &&
+        w8_projection_set(octx, mmctx, kparams, act, n_weights, 0, mmctx->mapping_stride, 0, true, NULL)) {
         struct w8_cache cache = { 0 };
         const bool cached = w8_cache_experts(octx, mmctx, kparams, act, n_weights, &cache);
-        bool cold = false;
-        const bool ok = w8_run_experts(octx, mmctx, kparams, n_weights, cached ? &cache : NULL, &cold);
-        if (cache.ddr) {
+        if (mmctx->w8_swiglu && !cached) {
+            return HTP_STATUS_NO_SUPPORT;
+        }
+        const bool ok = w8_run_experts(octx, mmctx, kparams, n_weights, cached ? &cache : NULL);
+        if (!mmctx->w8_swiglu) {
             free(cache.ddr);
         }
-        if (!ok) return HTP_STATUS_INTERNAL_ERR;
-        if (!cold) return HTP_STATUS_OK;
+        return ok ? HTP_STATUS_OK : HTP_STATUS_INTERNAL_ERR;
+    }
+    // The second output is scratch. Never retry this as two independent
+    // projections, which would leave the first output without SwiGLU.
+    if (mmctx->w8_swiglu) {
+        return HTP_STATUS_NO_SUPPORT;
     }
 
     struct hmx_mmid_pipeline pipeline;
@@ -10189,7 +10192,9 @@ static int hmx_mm_op_matmul_id(
     uint32_t target_dev = 0;
     for (uint32_t cur_a = 0; cur_a < (uint32_t) n_as; ++cur_a) {
         const int32_t cne1 = matrix_row_counts[cur_a];
-        if (cne1 == 0 || (hot && cne1 >= 64)) continue;
+        if (cne1 == 0) {
+            continue;
+        }
 
         const int m_padded = hex_align_up(cne1, 32);
         int m_start = 0, m_end = m_padded;
@@ -10888,7 +10893,8 @@ int op_matmul_id_nx(struct htp_ops_context * octx) {
     mmctx->octx = octx;
     const bool colocated = (octx->op == HTP_OP_MUL_MAT_ID_SLAB_NX &&
                             octx->op_params[15] == HTP_MM_VARIANT_SLAB_NX_COLOCATED);
-    if (!colocated && octx->op_params[15] != HTP_MM_VARIANT_NONE) {
+    mmctx->w8_swiglu             = octx->op == HTP_OP_MUL_MAT_ID_NX && octx->op_params[15] == HTP_MM_VARIANT_NX_SWIGLU;
+    if (!colocated && !mmctx->w8_swiglu && octx->op_params[15] != HTP_MM_VARIANT_NONE) {
         return HTP_STATUS_NO_SUPPORT;
     }
 
@@ -10910,11 +10916,23 @@ int op_matmul_id_nx(struct htp_ops_context * octx) {
     if (htp_tensor_is_extended(ids) || htp_tensor_is_extended(act)) {
         return HTP_STATUS_NO_SUPPORT;
     }
-    for (uint32_t p = 0; p < n_weights; p++) {
-        if (htp_tensor_is_extended(octx->dsts[p])) {
+    const uint32_t n_outputs = mmctx->w8_swiglu ? 1 : n_weights;
+    for (uint32_t p = 0; p < n_outputs; p++) {
+        if (!octx->dsts[p] || htp_tensor_is_extended(octx->dsts[p])) {
             return HTP_STATUS_NO_SUPPORT;
         }
+    }
+    for (uint32_t p = 0; p < n_weights; p++) {
         mmctx->nx_src_w[p] = colocated ? src0 : octx->src[p];
+    }
+    if (mmctx->w8_swiglu &&
+        (n_weights != 2 || !kparams->n_hmx || kparams->slab_n_slots ||
+         !htp_mm_w8_expert_swiglu(src0->type, src0->ne[0], src0->ne[1], act->ne[2], ids->ne[0],
+                                  kparams->w8a8_group_tiles) ||
+         act->ne[1] != 1 || act->type != HTP_TYPE_F32 || octx->op_params[0] || octx->ctx->mdev.count > 1 ||
+         !octx->src[1] || !octx->dsts[1] || src0->type != octx->src[1]->type || src0->ne[1] != octx->src[1]->ne[1] ||
+         src0->ne[2] != octx->src[1]->ne[2] || octx->dsts[0]->nb[1] != 512 * sizeof(float))) {
+        return HTP_STATUS_INVAL_PARAMS;
     }
 
     mmctx->act = act;
@@ -10986,8 +11004,11 @@ int op_matmul_id_nx(struct htp_ops_context * octx) {
         return map_status;
     }
 
-    if (n_skipped > 0 && octx->op_params[0] == 0) {
-        for (uint32_t p = 0; p < n_weights; ++p) {
+    // A fused SwiGLU destination may reuse the activation. Preserve it
+    // until all selected rows are packed, including for negative IDs.
+    const bool defer_zero = mmctx->w8_swiglu && n_skipped && n_skipped < (uint32_t) n_ids * act_nrows;
+    if (n_skipped > 0 && octx->op_params[0] == 0 && !defer_zero) {
+        for (uint32_t p = 0; p < n_outputs; ++p) {
             const struct htp_tensor * restrict d = octx->dsts[p];
             if (d) {
                 zero_skipped_dst_rows(octx, ids, n_ids, d);
@@ -11027,6 +11048,9 @@ int op_matmul_id_nx(struct htp_ops_context * octx) {
         }
     }
 
+    if (defer_zero && s == HTP_STATUS_OK) {
+        zero_skipped_dst_rows(octx, ids, n_ids, octx->dsts[0]);
+    }
     if (mapping_buf != octx->ctx->ddr_spad_base) {
         free(mapping_buf);
     }

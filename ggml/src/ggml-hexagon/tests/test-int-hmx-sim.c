@@ -237,7 +237,52 @@ static int check_weight(int type, int fwht) {
     return 0;
 }
 
+// The routed epilogue replaces the four-vector F32 GLU in glu-ops.c. Even a
+// one-ULP change here can affect top-k routing in a later layer.
+#if __HVX_ARCH__ >= 79
+static int check_routed_swiglu(void) {
+    static const float edges[] = {-128, -85.01f, -85, -84.99f, -1, 0, 1, 17.99f, 18, 18.01f, 128};
+    float gate[128] ALIGNED, up[128] ALIGNED, result[128] ALIGNED, ref[128] ALIGNED;
+    const HVX_Vector zero = Q6_V_vzero();
+    const HVX_Vector min_x = hvx_vec_splat_f32(-85.0f);
+    uint32_t rng = 1;
+    for (int trial = 0; trial < 128; ++trial) {
+        for (int i = 0; i < 128; ++i) {
+            rng = rng * 1664525u + 1013904223u;
+            gate[i] = trial == 0 ? edges[i % (sizeof(edges) / sizeof(edges[0]))]
+                                 : ((int)(rng >> 8) - (1 << 23)) * (trial & 1 ? 0x1p-19f : 0x1p-16f);
+            rng = rng * 1664525u + 1013904223u;
+            up[i] = ((int)(rng >> 8) - (1 << 23)) * 0x1p-20f;
+        }
+        const HVX_Vector * g = (const HVX_Vector *) gate;
+        const HVX_Vector * u = (const HVX_Vector *) up;
+        HVX_Vector sig[4];
+        hvx_vec_sigmoid_f32x4(g[0], g[1], g[2], g[3], &sig[0], &sig[1], &sig[2], &sig[3]);
+        for (int i = 0; i < 4; ++i) {
+            HVX_Vector gu = Q6_Vqf32_vmpy_VsfVsf(g[i], u[i]);
+            HVX_Vector out = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_Vqf32Vqf32(gu, Q6_Vqf32_vadd_VsfVsf(sig[i], zero)));
+            hvx_vmem(ref + 32*i) = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VsfVsf(g[i], min_x), out, zero);
+        }
+        for (int i = 0; i < 4; i += 2) {
+            HVX_Vector a, b;
+            hvx_vec_swiglu_f32_x2_impl(g[i], u[i], g[i+1], u[i+1], &a, &b, true);
+            hvx_vmem(result + 32*i) = a;
+            hvx_vmem(result + 32*(i+1)) = b;
+        }
+        for (int i = 0; i < 128; ++i) {
+            EXPECT(memcmp(&result[i], &ref[i], sizeof(float)) == 0,
+                   "routed SwiGLU trial=%d lane=%d gate=%g got=%g want=%g\n",
+                   trial, i, (double) gate[i], (double) result[i], (double) ref[i]);
+        }
+    }
+    return 0;
+}
+#endif
+
 int main(void) {
+#if __HVX_ARCH__ >= 79
+    if (check_routed_swiglu()) return 1;
+#endif
     if (check_ratios() || check_fwht() || check_a8()) return 1;
     const int types[] = {HTP_TYPE_IQ3_NL_G16, HTP_TYPE_IQ2_NL_G16, HTP_TYPE_IQ5_NL_G16,
                          HTP_TYPE_IQ4_NL, HTP_TYPE_Q4_0, HTP_TYPE_Q8_0};
