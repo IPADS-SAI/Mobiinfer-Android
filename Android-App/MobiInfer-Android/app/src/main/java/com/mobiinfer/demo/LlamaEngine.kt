@@ -925,6 +925,9 @@ class LlamaEngine private constructor(
     var appliedSystemPrompt: String? = null
         private set
 
+    val hasCommittedConversationTurns: Boolean
+        get() = serverFirstBridge.hasCommittedTurns()
+
     private val dmaPaceLock = Any()
     @Volatile
     private var nativeLoaded = false

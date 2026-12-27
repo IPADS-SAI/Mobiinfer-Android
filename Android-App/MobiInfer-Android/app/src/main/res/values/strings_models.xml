@@ -1,11 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- Qwen4-35B-A3B Pure-NPU 5-tier zero-K-quant catalog descriptions -->
-    <string name="model_desc_qwen4_iq2_nl_g16">Pure-NPU HQ2_NL_G16 fast tier: zero K-quant + DFlashSpine draft + vision, fastest &amp; lowest RAM.</string>
-    <string name="model_desc_qwen4_mix23">Pure-NPU Mix23 hybrid: 28 HQ2 + 12 HQ3 expert layers + DFlashSpine draft + vision.</string>
-    <string name="model_desc_qwen4_iq3_nl_g16">Pure-NPU HQ3_NL_G16 recommended tier: zero K-quant + DFlashSpine draft + vision, FP16-class accuracy.</string>
-    <string name="model_desc_qwen4_iq4_nl">Pure-NPU HQ4_NL high-precision tier: zero K-quant + DFlashSpine draft + vision, ideal for 16 GB+ RAM.</string>
-    <string name="model_desc_qwen4_iq5_nl_g16">Pure-NPU HQ5_NL_G16 flagship tier: zero K-quant + DFlashSpine draft + vision, max IQ for 16 GB+ RAM.</string>
+    <!-- Qwen4-35B-A3B in-house H-Quant 5-tier catalog descriptions -->
+    <string name="model_desc_qwen4_iq2_nl_g16">In-house NPU-optimized H-Quant 2-bit quantization + in-house DFlashSpine speculative decoding + vision; fastest &amp; lowest RAM.</string>
+    <string name="model_desc_qwen4_mix23">In-house NPU-optimized H-Quant 2/3-bit hybrid (28 HQ2 + 12 HQ3 layers) + in-house DFlashSpine speculative decoding + vision.</string>
+    <string name="model_desc_qwen4_iq3_nl_g16">In-house NPU-optimized H-Quant 3-bit quantization + in-house DFlashSpine speculative decoding + vision; FP16-class accuracy.</string>
+    <string name="model_desc_qwen4_iq4_nl">In-house NPU-optimized H-Quant 4-bit quantization + in-house DFlashSpine speculative decoding + vision; ideal for 16 GB+ RAM.</string>
+    <string name="model_desc_qwen4_iq5_nl_g16">In-house NPU-optimized H-Quant 5-bit quantization + in-house DFlashSpine speculative decoding + vision; max IQ for 16 GB+ RAM.</string>
 
     <!-- Pure-NPU quantization tier chip labels -->
     <string name="model_tier_iq2_pure_npu">HQ2 Fast</string>
