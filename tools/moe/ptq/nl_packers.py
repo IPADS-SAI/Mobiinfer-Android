@@ -254,3 +254,30 @@ def pack_iq2_nl_g16_torch(d_u8, idx_u8):
             | (idx4[..., 3] << 6)
         )
         return out
+
+
+KVALUES_IQ4NL = np.array([
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+], dtype=np.float32)
+KVALUES_IQ5NL = np.array([
+    -127, -105, -90, -79, -70, -62, -54, -47, -41, -35, -29, -24, -18, -13, -8, -3,
+    3, 8, 13, 18, 24, 29, 35, 41, 47, 54, 62, 70, 79, 90, 105, 127,
+], dtype=np.float32)
+
+
+def pack_iq4_nl_torch(d, idx):
+    _require_torch()
+    assert d.dtype == torch.float16 and idx.dtype == torch.uint8
+    assert idx.shape == d.shape + (32,)
+    scale = d.contiguous().view(torch.uint8).reshape(*d.shape, 2)
+    return torch.cat((scale, idx[..., :16] | (idx[..., 16:] << 4)), -1)
+
+
+def pack_iq5_nl_g16_torch(d, idx):
+    _require_torch()
+    assert d.dtype == idx.dtype == torch.uint8
+    assert idx.shape == d.shape + (16,)
+    lo = (idx[..., ::2] & 15) | (idx[..., 1::2] << 4)
+    shifts = torch.arange(8, device=d.device, dtype=torch.uint8)
+    hi = ((idx.reshape(*d.shape, 2, 8) >> 4) << shifts).sum(-1).byte()
+    return torch.cat((d[..., None], lo, hi), -1)

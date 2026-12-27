@@ -212,3 +212,22 @@ No GPU or PyTorch installation is required to verify the packers and GGUF parser
 ```sh
 python3 -B -m unittest discover -s tools/moe/ptq -p 'test_*.py' -v
 ```
+
+## Optional W8A8-aware expert calibration
+
+Enable `GGML_HEXAGON_INT_HMX_MOE=1` at inference to use the integer expert path.
+Append `--int-hmx 512` to a `ptq_calibrate.py` invocation using
+`--fmt iq3_nl_g16` to target `GGML_HEXAGON_INT_HMX=512`. Other group sizes
+are 256, 1024 and 2048. Add `--int-hmx-fwht` only when targeting
+`GGML_HEXAGON_INT_HMX_FWHT=1`. The pass supports one expert format per run
+from `iq2_nl_g16`, `iq3_nl_g16`, `iq4_nl` and `iq5_nl_g16`. The base GGUF
+must already use the selected format.
+
+After the selected PTQ method, the pass replays up to 128 routed samples
+per expert for gate, up and down projections. It evaluates neighboring
+scales per output channel and accepts a change only if simulated integer
+squared error decreases and conventional dequantized squared error does
+not increase on those samples. Experts without samples are left unchanged.
+The output uses the original HQ layout. The simulation approximates v79+
+arithmetic. Validate on held-out data and the target DSP before deploying.
+Omit both flags to skip this additional work.

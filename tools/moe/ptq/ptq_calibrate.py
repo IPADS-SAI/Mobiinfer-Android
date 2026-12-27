@@ -52,6 +52,10 @@ if __package__:
     from .nl_packers import (
         KVALUES_IQ2NL,
         KVALUES_IQ3NL,
+        KVALUES_IQ4NL,
+        KVALUES_IQ5NL,
+        pack_iq4_nl_torch,
+        pack_iq5_nl_g16_torch,
         UE5M3_LUT_NP,
         fp32_to_ue5m3_torch,
         pack_iq2_nl,
@@ -72,6 +76,10 @@ else:
     from nl_packers import (  # type: ignore[no-redef]
         KVALUES_IQ2NL,
         KVALUES_IQ3NL,
+        KVALUES_IQ4NL,
+        KVALUES_IQ5NL,
+        pack_iq4_nl_torch,
+        pack_iq5_nl_g16_torch,
         UE5M3_LUT_NP,
         fp32_to_ue5m3_torch,
         pack_iq2_nl,
@@ -83,6 +91,14 @@ else:
     )
 
 FMT_SPECS = {
+    "iq4_nl": dict(
+        ggml_type=20, g=32, kvalues=KVALUES_IQ4NL, max_abs_lv=127.0,
+        rms_div=50.0, ue5m3=False, pack_torch_fn=pack_iq4_nl_torch, block_bytes=18,
+    ),
+    "iq5_nl_g16": dict(
+        ggml_type=47, g=16, kvalues=KVALUES_IQ5NL, max_abs_lv=127.0,
+        rms_div=38.905, ue5m3=True, pack_torch_fn=pack_iq5_nl_g16_torch, block_bytes=11,
+    ),
     "iq3_nl_g16": dict(
         ggml_type=46,
         g=16,
@@ -463,7 +479,7 @@ def compute_full_hessian_mse(Q: torch.Tensor, W: torch.Tensor, H: torch.Tensor) 
 def process_layer_subset(args_tuple):
     (
         layers, gpu_id, fmt, method, f16_gguf, hess_dir, out_tmp_dir,
-        damp, tau_in, batch_exp, f16_offsets
+        damp, tau_in, batch_exp, f16_offsets, int_group, int_fwht
     ) = args_tuple
     os.environ["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
     dev = torch.device("cuda:0")
@@ -596,6 +612,29 @@ def process_layer_subset(args_tuple):
             else:
                 raise ValueError(f"Unknown method {method}")
 
+            if int_group:
+                if __package__:
+                    from .int_hmx import refine
+                else:
+                    from int_hmx import refine
+
+                # Replay up to 128 routed activations per expert. Derive the down
+                # input in the same AWQ coordinate system as Wd_eff.
+                for bi, e in enumerate(range(e0, e1)):
+                    p0, p1 = offsets_cpu[e], offsets_cpu[e + 1]
+                    if p0 == p1:
+                        continue
+                    xe = X_gpu[sorted_tok[p0:min(p1, p0 + 128)]].float()
+                    hidden = torch.nn.functional.silu(xe @ Wg[bi].T) * (xe @ Wu_eff[bi].T)
+                    for samples, w, scales, ids, decoded in (
+                        (xe, Wg, dg, ig, Qg),
+                        (xe, Wu_eff, du, iu, Qu_eff),
+                        (hidden, Wd_eff, dd, idn, Qd_eff),
+                    ):
+                        scales[bi], ids[bi], decoded[bi] = refine(
+                            samples, w[bi], scales[bi], ids[bi], lv, ue5m3_lut, int_group, int_fwht
+                        )
+
             mse_gate_t += compute_full_hessian_mse_tensor(Qg, Wg, H_in_b)
             if s_awq is not None:
                 Qu_orig = Qu_eff * s_awq.unsqueeze(-1)
@@ -657,7 +696,14 @@ def main() -> int:
     ap.add_argument("--damp", type=float, default=0.25, help="Hessian Tikhonov damping factor (default: 0.25)")
     ap.add_argument("--tau-in", type=float, default=4096.0, help="Shrinkage pseudo-count toward layer Hessian")
     ap.add_argument("--batch-exp", type=int, default=32, help="Experts processed per GPU batch")
+    ap.add_argument("--int-hmx", type=int, choices=[256, 512, 1024, 2048],
+                    help="Refine HQ scales with simulated W8A8 at this K group size")
+    ap.add_argument("--int-hmx-fwht", action="store_true", help="Simulate signed FWHT-32")
     args = ap.parse_args()
+    if args.int_hmx_fwht and not args.int_hmx:
+        ap.error("--int-hmx-fwht requires --int-hmx")
+    if args.int_hmx and args.fmt == "iq2_nl":
+        ap.error("--int-hmx requires HQ2, HQ3, HQ4 or HQ5")
     _require_torch()
 
     t_all = time.time()
@@ -721,7 +767,7 @@ def main() -> int:
     jobs = [
         (
             layer_splits[i], gpus[i], args.fmt, args.method, args.f16_gguf, args.hess_dir, tmp_dir,
-            args.damp, args.tau_in, args.batch_exp, f16_offsets
+            args.damp, args.tau_in, args.batch_exp, f16_offsets, args.int_hmx, args.int_hmx_fwht
         )
         for i in range(len(gpus))
     ]
@@ -763,6 +809,8 @@ def main() -> int:
     summary = dict(
         fmt=args.fmt,
         method=args.method,
+        int_hmx=args.int_hmx,
+        int_hmx_fwht=args.int_hmx_fwht,
         damp=args.damp,
         tau_in=args.tau_in,
         out_gguf=args.out_gguf,
