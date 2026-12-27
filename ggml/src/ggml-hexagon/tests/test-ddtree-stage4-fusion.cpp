@@ -357,7 +357,48 @@ static void test_graph_cache_dynamic_tree_refresh() {
     ggml_free(ctx);
 }
 
+static void test_ssm_conv_prefill_budget() {
+    ggml_hexagon_session sess;
+    sess.n_hvx = 6;
+    ggml_context * ctx = ggml_init({ 1024 * 1024, nullptr, true });
+    auto * kernel = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, 8192);
+    for (uint32_t tokens : { 1u, 512u, 2048u, 3072u, 4096u }) {
+        auto * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, tokens + 3, 8192, 1);
+        auto * y = ggml_ssm_conv(ctx, x, kernel);
+        for (size_t mib : { 4u, 8u }) {
+            sess.vtcm_size = mib * 1024 * 1024;
+            htp_opnode node(HTP_OP_SSM_CONV, y);
+            const bool ok = htp_kparams_solve(&sess, node);
+            check(ok, "SSM convolution has an unfused plan");
+            if (!ok) {
+                continue;
+            }
+            const auto * kp = node.kparams<htp_ssm_conv_kernel_params>();
+            check(kp->n_hvx && kp->n_hvx <= sess.n_hvx, "legal worker count");
+            check(kp->d_inner_tile >= 32 && kp->d_inner_tile % 32 == 0, "legal channel tile");
+            if (kp->n_hvx == 0) {
+                continue;
+            }
+            htp_ssm_conv_vtcm_layout layout;
+            const auto channels = hex_round_up((8192 + kp->n_hvx - 1) / kp->n_hvx, 32);
+            htp_ssm_conv_vtcm_layout_build(&layout, channels, 4, tokens, kp->d_inner_tile, kp->n_hvx);
+            check(kp->vtcm_size == layout.total_bytes && layout.total_bytes <= sess.vtcm_size,
+                  "unfused plan matches the DSP allocation");
+            if (tokens <= 512 || (tokens == 2048 && mib == 8)) {
+                check(kp->n_hvx == sess.n_hvx, "preserve full width when it fits");
+            } else {
+                check(kp->n_hvx < sess.n_hvx, "reduce width for long prompts");
+            }
+        }
+        sess.vtcm_size = 1024;
+        htp_opnode node(HTP_OP_SSM_CONV, y);
+        check(!htp_kparams_solve(&sess, node), "reject when even one worker cannot fit");
+    }
+    ggml_free(ctx);
+}
+
 int main() {
+    test_ssm_conv_prefill_budget();
     const int8_t tp2[8] = { -1, 0, -1, -1, -1, -1, -1, -1 };
     const int8_t tp4[8] = { -1, 0, 1, 0, -1, -1, -1, -1 };
     const int8_t tp6[8] = { -1, 0, 1, 0, 3, 4, -1, -1 };

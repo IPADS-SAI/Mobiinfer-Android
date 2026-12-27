@@ -937,6 +937,21 @@ bool htp_kparams_solve_ssm_conv(
     struct htp_ssm_conv_vtcm_layout L;
     htp_ssm_conv_vtcm_layout_build(&L, d_inner_per_hvx, d_conv, n_t, kparams->d_inner_tile, n_hvx);
 
+    // Long prompts can exhaust VTCM even at the minimum 32-channel tile.
+    // A valid unfused plan keeps the op on the DSP so CONCAT + SSM_CONV +
+    // SiLU can use its own smaller layout. Keep existing plans unchanged.
+    if (n_t > 1 && !tree_verify && L.total_bytes > vtcm_size) {
+        kparams->d_inner_tile = 32;
+        for (uint32_t workers = n_hvx; workers > 0; --workers) {
+            const uint32_t channels = hex_round_up((d_inner + workers - 1) / workers, 32);
+            htp_ssm_conv_vtcm_layout_build(&L, channels, d_conv, n_t, kparams->d_inner_tile, workers);
+            if (L.total_bytes <= vtcm_size) {
+                kparams->n_hvx = workers;
+                break;
+            }
+        }
+    }
+
     kparams->vtcm_size        = (uint32_t) L.total_bytes;
     kparams->div_d_inner_tile = init_fastdiv_values(kparams->d_inner_tile);
 
