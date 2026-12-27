@@ -322,20 +322,25 @@ void ggml_hexagon_session::prepare_peer_dependency(ggml_hexagon_session * peer, 
     const bool self_has_open_batch = this->op_batch && !this->op_batch->empty();
     const bool peer_has_open_batch = peer->op_batch && !peer->op_batch->empty();
 
-    bool flush_self = false;
-    bool flush_peer = false;
+    bool flush_self       = false;
+    bool flush_peer       = false;
+    bool flush_peer_peers = false;
     ggml_hexagon_plan_peer_dependency_flushes(
         self_has_open_batch || self_has_peers,
-        peer_has_open_batch || peer_has_peers,
+        peer_has_open_batch,
+        peer_has_peers,
         flush_peer_batch,
         flush_self,
-        flush_peer);
+        flush_peer,
+        flush_peer_peers);
 
     if (flush_self) {
         this->flush_async();
     }
     if (flush_peer) {
         peer->flush_async();
+    } else if (flush_peer_peers) {
+        peer->flush_peers();
     }
 }
 

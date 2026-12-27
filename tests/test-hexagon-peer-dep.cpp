@@ -168,20 +168,25 @@ struct SimSession {
         const bool self_has_open_batch = !this->op_batch.empty();
         const bool peer_has_open_batch = !peer->op_batch.empty();
 
-        bool flush_self = false;
-        bool flush_peer = false;
+        bool flush_self       = false;
+        bool flush_peer       = false;
+        bool flush_peer_peers = false;
         ggml_hexagon_plan_peer_dependency_flushes(
             self_has_open_batch || self_has_peers,
-            peer_has_open_batch || peer_has_peers,
+            peer_has_open_batch,
+            peer_has_peers,
             flush_peer_batch,
             flush_self,
-            flush_peer);
+            flush_peer,
+            flush_peer_peers);
 
         if (flush_self) {
             this->flush_async();
         }
         if (flush_peer) {
             peer->flush_async();
+        } else if (flush_peer_peers) {
+            peer->flush_peers();
         }
     }
 
@@ -267,18 +272,29 @@ int index_of(const std::vector<std::string> & log, const std::string & label) {
 
 void test_truth_table() {
     for (int s = 0; s <= 1; ++s) {
-        for (int p = 0; p <= 1; ++p) {
-            for (int fp = 0; fp <= 1; ++fp) {
-                bool flush_self = true;
-                bool flush_peer = true;
-                ggml_hexagon_plan_peer_dependency_flushes(
-                    s != 0, p != 0, fp != 0, flush_self, flush_peer);
+        for (int pb = 0; pb <= 1; ++pb) {
+            for (int pp = 0; pp <= 1; ++pp) {
+                for (int fp = 0; fp <= 1; ++fp) {
+                    bool flush_self       = true;
+                    bool flush_peer       = true;
+                    bool flush_peer_peers = true;
+                    ggml_hexagon_plan_peer_dependency_flushes(
+                        s != 0, pb != 0, pp != 0, fp != 0,
+                        flush_self, flush_peer, flush_peer_peers);
 
-                const bool expect_self = (s != 0) && (p != 0);
-                const bool expect_peer = (fp != 0) && (p != 0);
-                CHECK(flush_self == expect_self && flush_peer == expect_peer,
-                      "truth table (self=%d peer=%d flush_peer_batch=%d): got (%d,%d), expected (%d,%d)",
-                      s, p, fp, (int) flush_self, (int) flush_peer, (int) expect_self, (int) expect_peer);
+                    const bool peer_pending     = (pb != 0) || (pp != 0);
+                    const bool expect_self      = (s != 0) && peer_pending;
+                    const bool expect_peer      = (fp != 0) && peer_pending;
+                    const bool expect_peer_only = !expect_peer && (pp != 0);
+                    CHECK(flush_self == expect_self &&
+                          flush_peer == expect_peer &&
+                          flush_peer_peers == expect_peer_only,
+                          "truth table (self=%d peer_batch=%d peer_peers=%d flush_peer_batch=%d): "
+                          "got (%d,%d,%d), expected (%d,%d,%d)",
+                          s, pb, pp, fp,
+                          (int) flush_self, (int) flush_peer, (int) flush_peer_peers,
+                          (int) expect_self, (int) expect_peer, (int) expect_peer_only);
+                }
             }
         }
     }
@@ -453,12 +469,12 @@ void test_cross_phys_fenced_order() {
     // first so B1+signal(f1) is submitted ahead of B's upcoming wait(f2), while
     // NOT prematurely flushing peer A so cpy_A_to_B+signal(f2) coalesces with A1.
     sim_cpy_phys(b, a, "cpy_A_to_B", /*use_prepare=*/ true);
-    CHECK(b.flush_async_calls == 1,
-          "cross-phys round-trip must flush self B when both sides have pending work");
-    CHECK(a.flush_async_calls == 0,
-          "cross-phys round-trip must not prematurely flush peer A");
     CHECK(b.batches_submitted == 1,
-          "B1 + cpy_B_to_A submitted as one coalesced batch");
+          "B1 + cpy_B_to_A submitted as one coalesced batch before wait(f2)");
+    CHECK(a.flush_async_calls == 0,
+          "cross-phys round-trip must not prematurely flush peer A's open batch");
+    CHECK(a.phys_peers.empty() && a.virt_peers.empty(),
+          "cross-phys round-trip drained peer A's pending peer sets to prevent cycles");
     CHECK(a.op_batch.size() == 3,
           "wait(f1), A1, and cpy_A_to_B coalesce in peer A's open batch");
 
@@ -466,10 +482,57 @@ void test_cross_phys_fenced_order() {
 
     // Step 3: Flush consumer B and drain both physical NPU queues.
     b.flush_async();
+    CHECK(!rt.cycle_detected,
+          "cross-phys fenced round-trip has zero peer recursion cycles");
     CHECK(rt.run_all_to_completion(),
           "cross-phys fenced round-trip finishes with zero hardware fence deadlock");
     CHECK(rt.exec_log == std::vector<std::string>({"B1", "cpy_B_to_A", "A1", "cpy_A_to_B", "B2"}),
           "cross-phys fenced round-trip preserves exact causal order B1 -> cpy -> A1 -> cpy -> B2");
+}
+
+void test_three_session_mixed_virt_phys_no_deadlock() {
+    // Mixed topology: B and B_v are virtual sessions on phys_idx 1; A is on phys_idx 0.
+    // Cycle without flush_peer_peers:
+    //   B_v --virt--> B, A --phys--> B_v, B --phys--> A
+    // When B later flushes synchronously, B -> A -> B_v -> B would deadlock
+    // waiting on fence f2 while A's batch producing f2 is still unsubmitted.
+    SimRuntime rt;
+    SimSession b  {"HTP_P1_V0", 1, &rt};
+    SimSession b_v{"HTP_P1_V1", 1, &rt};
+    SimSession a  {"HTP_P0",    0, &rt};
+
+    b.enqueue("B1");
+    sim_depend_virt(b_v, b, "Bv1", /*use_prepare=*/ true);
+    CHECK(b.op_batch.empty(), "B1 submitted before virtual consumer B_v");
+
+    sim_cpy_phys(a, b_v, "cpy_Bv_to_A", /*use_prepare=*/ true);
+    CHECK(b_v.virt_peers.empty(),
+          "prepare_peer_dependency drained B_v's virt_peers while keeping B_v open");
+    CHECK(b_v.op_batch.size() == 2,
+          "Bv1 and cpy_Bv_to_A coalesce in B_v's open batch");
+    a.enqueue("A1");
+
+    // Now B has an empty op_batch and empty peers; closing edge B --phys--> A
+    // must drain A->phys_peers ({B_v}) so B_v submits [Bv1, sig(f1)] and A's
+    // peer set is empty before adding B -> A.
+    sim_cpy_phys(b, a, "cpy_A_to_B", /*use_prepare=*/ true);
+    CHECK(a.phys_peers.empty() && a.virt_peers.empty(),
+          "A's pending peers drained before adding closing edge B -> A");
+    CHECK(b_v.op_batch.empty(),
+          "B_v's producer batch flushed when A's peers were drained");
+    CHECK(a.op_batch.size() == 3,
+          "wait(f1), A1, and cpy_A_to_B remain coalesced in A's open batch");
+    b.enqueue("B2");
+
+    // Synchronous flush of B (mirroring flush_sync / graph end) must not cycle or deadlock.
+    b.flush_sync();
+    CHECK(!rt.cycle_detected,
+          "mixed virt+phys 3-session ring has zero peer recursion cycles");
+    CHECK(rt.run_all_to_completion(),
+          "mixed virt+phys 3-session ring completes with zero fence deadlock");
+    CHECK(rt.exec_log == std::vector<std::string>(
+              {"B1", "Bv1", "cpy_Bv_to_A", "A1", "cpy_A_to_B", "B2"}),
+          "mixed virt+phys 3-session ring preserves exact causal order");
 }
 
 void test_self_has_peers_empty_batch_boundary() {
@@ -540,6 +603,7 @@ int main() {
     test_bidirectional_roundtrip_virt();
     test_three_session_chain_cycle_virt();
     test_cross_phys_fenced_order();
+    test_three_session_mixed_virt_phys_no_deadlock();
     test_self_has_peers_empty_batch_boundary();
 
     std::printf("test-hexagon-peer-dep: %d passed, %d failed\n", g_pass, g_fail);
