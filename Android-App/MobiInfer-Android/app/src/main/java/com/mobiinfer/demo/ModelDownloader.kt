@@ -434,15 +434,17 @@ object ModelDownloader {
                         )
                         continue
                     }
-                    ModelStorage.liveSharedDownloads.add(file.name)
+                    ModelStorage.markLiveSharedDownload(file.name, model.id)
+                    ModelPrefsStore.setSharedExtraTmpOwner(context, file.name, model.id)
                     try {
                         downloadFileMultiSource(
                             context, ModelStorage.sharedExtraDir(context), file.name, file.sources, file.md5, sink,
                             expectedBytes = file.bytes,
                         )
                         ModelPrefsStore.claimExtraFile(context, model, file.name)
+                        ModelPrefsStore.clearSharedExtraTmpOwner(context, file.name, expectedModelId = model.id)
                     } finally {
-                        ModelStorage.liveSharedDownloads.remove(file.name)
+                        ModelStorage.unmarkLiveSharedDownload(file.name, model.id)
                     }
                 }
 

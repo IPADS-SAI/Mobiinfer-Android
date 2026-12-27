@@ -75,6 +75,10 @@ object ModelPrefsStore {
     const val KEY_IMAGE_CHAT_TOOL = "image_gen_chat_tool"
     // Per (model id, file name) ownership of a shared accessory file.
     const val KEY_SHARED_EXTRA = "image_extra_owner"
+    // Owner model id of an in-progress (.tmp) shared accessory download so
+    // sibling variants sharing the same extra files never show a phantom
+    // paused progress bar while another variant is downloading or paused.
+    const val KEY_SHARED_EXTRA_TMP_OWNER = "image_extra_tmp_owner"
 
     const val MIN_MEMORY_BUDGET_MB = 3800
     const val DEFAULT_MEMORY_BUDGET_MB = 10200
@@ -1088,6 +1092,40 @@ object ModelPrefsStore {
         return ModelInfo.ALL_KNOWN_MODELS
             .filter { it.extraFiles.contains(name) && p.getBoolean(extraOwnerKey(it.id, name), false) }
             .map { it.id }
+    }
+
+    internal fun extraTmpOwnerKey(name: String): String =
+        "$KEY_SHARED_EXTRA_TMP_OWNER.$name"
+
+    internal fun getSharedExtraTmpOwner(context: Context, name: String): String? =
+        getSharedExtraTmpOwner(prefs(context), name)
+
+    internal fun getSharedExtraTmpOwner(preferences: SharedPreferences, name: String): String? =
+        preferences.getString(extraTmpOwnerKey(name), null)?.takeIf { it.isNotBlank() }
+
+    internal fun setSharedExtraTmpOwner(context: Context, name: String, modelId: String) =
+        setSharedExtraTmpOwner(prefs(context), name, modelId)
+
+    internal fun setSharedExtraTmpOwner(preferences: SharedPreferences, name: String, modelId: String) {
+        preferences.edit().putString(extraTmpOwnerKey(name), modelId).apply()
+    }
+
+    internal fun clearSharedExtraTmpOwner(
+        context: Context,
+        name: String,
+        expectedModelId: String? = null
+    ) = clearSharedExtraTmpOwner(prefs(context), name, expectedModelId)
+
+    internal fun clearSharedExtraTmpOwner(
+        preferences: SharedPreferences,
+        name: String,
+        expectedModelId: String? = null
+    ) {
+        val key = extraTmpOwnerKey(name)
+        if (expectedModelId != null && preferences.getString(key, null) != expectedModelId) {
+            return
+        }
+        preferences.edit().remove(key).apply()
     }
 
     fun isValidLocalApiPort(port: Int): Boolean =

@@ -331,4 +331,129 @@ class ModelStorageTest {
         assertFalse("Orphan digest entry must be pruned on deletion", store.entries.containsKey(orphanKey))
         assertTrue("Active model digest entry must remain intact", store.entries.containsKey(activeKey))
     }
+
+    @Test
+    fun mossImageQ4SharedDownloadDoesNotBleedPartialProgressIntoFp16() {
+        val q4 = requireNotNull(ModelInfo.findModelFor("sd-moss-image-q4", RuntimeBackend.NPU_HEXAGON))
+        val fp16 = requireNotNull(ModelInfo.findModelFor("sd-moss-image-fp16", RuntimeBackend.NPU_HEXAGON))
+        val sharedDir = tempFolder.newFolder("shared-moss")
+        val teName = "qwen3.5-9b-q4km.gguf"
+        val vaeName = "flux2-vae.safetensors"
+
+        try {
+            // Q4 is actively downloading the shared text encoder into shared/<name>.tmp.
+            File(sharedDir, "$teName.tmp").writeBytes(ByteArray(8192))
+            ModelStorage.markLiveSharedDownload(teName, q4.id)
+            val tmpOwners = mutableMapOf(teName to q4.id)
+            val owned = mutableSetOf<Pair<String, String>>()
+
+            val fp16DuringLive = ModelStorage.computePartialDisplayBytes(
+                model = fp16,
+                ownBytes = 0L,
+                sharedDir = sharedDir,
+                isExtraOwnedByModel = { name -> (fp16.id to name) in owned },
+                persistedTmpOwner = { name -> tmpOwners[name] },
+            )
+            assertEquals("FP16 must show 0 partial bytes while Q4 downloads shared TE", 0L, fp16DuringLive)
+
+            val q4DuringLive = ModelStorage.computePartialDisplayBytes(
+                model = q4,
+                ownBytes = 0L,
+                sharedDir = sharedDir,
+                isExtraOwnedByModel = { name -> (q4.id to name) in owned },
+                persistedTmpOwner = { name -> tmpOwners[name] },
+            )
+            assertEquals(8192L, q4DuringLive)
+
+            // Q4 pauses and app restarts (live map cleared, persisted tmpOwner remains).
+            ModelStorage.unmarkLiveSharedDownload(teName, q4.id)
+            assertFalse(ModelStorage.hasLiveSharedDownloads())
+
+            val fp16AfterRestart = ModelStorage.computePartialDisplayBytes(
+                model = fp16,
+                ownBytes = 0L,
+                sharedDir = sharedDir,
+                isExtraOwnedByModel = { name -> (fp16.id to name) in owned },
+                persistedTmpOwner = { name -> tmpOwners[name] },
+            )
+            assertEquals("FP16 must stay 0 after Q4 pauses and process restarts", 0L, fp16AfterRestart)
+
+            val q4AfterRestart = ModelStorage.computePartialDisplayBytes(
+                model = q4,
+                ownBytes = 0L,
+                sharedDir = sharedDir,
+                isExtraOwnedByModel = { name -> (q4.id to name) in owned },
+                persistedTmpOwner = { name -> tmpOwners[name] },
+            )
+            assertEquals("Q4 must preserve its paused shared TE progress across restart", 8192L, q4AfterRestart)
+
+            // Legacy unowned .tmp (upgraded from older build): untouched FP16 with 0 own bytes stays 0.
+            tmpOwners.clear()
+            val fp16LegacyUnowned = ModelStorage.computePartialDisplayBytes(
+                model = fp16,
+                ownBytes = 0L,
+                sharedDir = sharedDir,
+                isExtraOwnedByModel = { false },
+                persistedTmpOwner = { null },
+                pausedModelId = null,
+            )
+            assertEquals("Legacy unowned shared .tmp must not light up untouched FP16", 0L, fp16LegacyUnowned)
+
+            // If FP16 explicitly takes over downloading the shared file, Q4 drops to 0.
+            File(sharedDir, "$vaeName.tmp").writeBytes(ByteArray(4096))
+            tmpOwners[teName] = fp16.id
+            tmpOwners[vaeName] = fp16.id
+            val q4AfterTakeover = ModelStorage.computePartialDisplayBytes(
+                model = q4,
+                ownBytes = 0L,
+                sharedDir = sharedDir,
+                isExtraOwnedByModel = { false },
+                persistedTmpOwner = { name -> tmpOwners[name] },
+            )
+            assertEquals(0L, q4AfterTakeover)
+            val fp16AfterTakeover = ModelStorage.computePartialDisplayBytes(
+                model = fp16,
+                ownBytes = 0L,
+                sharedDir = sharedDir,
+                isExtraOwnedByModel = { false },
+                persistedTmpOwner = { name -> tmpOwners[name] },
+            )
+            assertEquals(8192L + 4096L, fp16AfterTakeover)
+        } finally {
+            ModelStorage.clearLiveSharedDownloadsForTest()
+        }
+    }
+
+    @Test
+    fun krea2TurboSharedDownloadDoesNotBleedIntoRaw() {
+        val turbo = requireNotNull(ModelInfo.findModelFor("sd-krea2-turbo-q4", RuntimeBackend.NPU_HEXAGON))
+        val raw = requireNotNull(ModelInfo.findModelFor("sd-krea2-raw-q4", RuntimeBackend.NPU_HEXAGON))
+        val sharedDir = tempFolder.newFolder("shared-krea2")
+        val teName = "Qwen3VL-4B-Instruct-Q4_K_M.gguf"
+
+        try {
+            File(sharedDir, "$teName.tmp").writeBytes(ByteArray(16384))
+            ModelStorage.markLiveSharedDownload(teName, turbo.id)
+
+            val rawPartial = ModelStorage.computePartialDisplayBytes(
+                model = raw,
+                ownBytes = 0L,
+                sharedDir = sharedDir,
+                isExtraOwnedByModel = { false },
+                persistedTmpOwner = { turbo.id },
+            )
+            assertEquals("Krea 2 Raw must not show Turbo's shared download progress", 0L, rawPartial)
+
+            val turboPartial = ModelStorage.computePartialDisplayBytes(
+                model = turbo,
+                ownBytes = 0L,
+                sharedDir = sharedDir,
+                isExtraOwnedByModel = { false },
+                persistedTmpOwner = { turbo.id },
+            )
+            assertEquals(16384L, turboPartial)
+        } finally {
+            ModelStorage.clearLiveSharedDownloadsForTest()
+        }
+    }
 }
