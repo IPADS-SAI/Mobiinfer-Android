@@ -923,6 +923,96 @@ class SafeHttpClientTest {
         assertTrue("Connection must be disconnected immediately on budget abort", connRef!!.disconnected)
     }
 
+    @Test
+    fun multiAddressFallback_retriesValidatedIpv4WhenPrimaryIpv6ConnectFails() {
+        val publicV6 = ipv6(0x2606, 0x4700, 0, 0, 0, 0, 0x6812, 0x0E3B)
+        val publicV4 = ipv4(104, 18, 14, 59)
+        val dns = SsrfGuard.DnsResolver { listOf(publicV6, publicV4) }
+
+        val attemptedUrls = mutableListOf<String>()
+        var lastFactory: PinnedIpSslSocketFactory? = null
+        val opener = ConnectionOpener { url, _ ->
+            attemptedUrls += url.toString()
+            if (url.host.contains(':')) {
+                object : FakeHttpsConnection(url) {
+                    override fun getOutputStream(): OutputStream {
+                        throw IOException("ENETUNREACH (Network is unreachable)")
+                    }
+                    override fun getResponseCode(): Int {
+                        throw IOException("ENETUNREACH (Network is unreachable)")
+                    }
+                }
+            } else {
+                object : FakeHttpsConnection(url, responseBody = """{"ok":true}""") {
+                    override fun getOutputStream(): OutputStream = ByteArrayOutputStream()
+                    override fun setSSLSocketFactory(sf: SSLSocketFactory?) {
+                        super.setSSLSocketFactory(sf)
+                        lastFactory = sf as? PinnedIpSslSocketFactory
+                    }
+                }
+            }
+        }
+
+        val client = SafeHttpClient(
+            defaultConfig = Config(),
+            dnsResolver = dns,
+            connectionOpener = opener,
+        )
+
+        val resp = assertSuccess(
+            client.request(
+                url = "https://dual.example.com/mcp",
+                method = "POST",
+                requestBody = """{"q":"news"}""".toByteArray(Charsets.UTF_8),
+            )
+        )
+        assertEquals("""{"ok":true}""", resp.body)
+        assertEquals(
+            listOf(
+                "https://[2606:4700:0:0:0:0:6812:e3b]/mcp",
+                "https://104.18.14.59/mcp",
+            ),
+            attemptedUrls,
+        )
+        assertNotNull(lastFactory)
+        assertEquals("dual.example.com", lastFactory!!.originalHost)
+        assertArrayEquals(publicV4.address, lastFactory!!.pinnedAddress.address)
+    }
+
+    @Test
+    fun multiAddressFallback_doesNotReplayPostAfterBodyWasWritten() {
+        val ip1 = ipv4(104, 18, 7, 160)
+        val ip2 = ipv4(104, 18, 6, 160)
+        val dns = SsrfGuard.DnsResolver { listOf(ip1, ip2) }
+
+        val attemptedUrls = mutableListOf<String>()
+        val opener = ConnectionOpener { url, _ ->
+            attemptedUrls += url.toString()
+            object : FakeHttpsConnection(url) {
+                override fun getOutputStream(): OutputStream = ByteArrayOutputStream()
+                override fun getResponseCode(): Int {
+                    throw IOException("Connection reset after POST write")
+                }
+            }
+        }
+
+        val client = SafeHttpClient(
+            defaultConfig = Config(),
+            dnsResolver = dns,
+            connectionOpener = opener,
+        )
+
+        assertFailure(
+            client.request(
+                url = "https://api.example.com/mcp",
+                method = "POST",
+                requestBody = """{"q":"news"}""".toByteArray(Charsets.UTF_8),
+            ),
+            ErrorCode.NETWORK_ERROR,
+        )
+        assertEquals(listOf("https://104.18.7.160/mcp"), attemptedUrls)
+    }
+
     // -------------------------------------------------------------------------
     // Ephemeral loopback HTTP/1.1 ServerSocket test harness
     // -------------------------------------------------------------------------
@@ -1085,7 +1175,7 @@ class SafeHttpClientTest {
     // Offline FakeHttpsConnection for verifying TLS + IP-literal wiring
     // -------------------------------------------------------------------------
 
-    private class FakeHttpsConnection(
+    private open class FakeHttpsConnection(
         url: URL,
         private val responseBody: String = "",
         private val rawBodyBytes: ByteArray? = null,
