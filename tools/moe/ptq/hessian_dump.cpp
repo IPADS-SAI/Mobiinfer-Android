@@ -169,13 +169,14 @@ struct Collector {
                 "  \"n_ff\": %d,\n"
                 "  \"n_topk\": %d,\n"
                 "  \"total_tok_L0\": %lld,\n"
+                "  \"total_tok_last_layer\": %lld,\n"
                 "  \"min_expert_tok\": %lld,\n"
                 "  \"max_expert_tok\": %lld,\n"
                 "  \"mean_expert_tok\": %.2f,\n"
                 "  \"zero_experts\": %lld\n"
                 "}\n",
                 N_LAYERS, N_EXPERTS, N_EMBD, N_FF, N_TOPK,
-                (long long) total_tok_gate[0], (long long) min_e, (long long) max_e,
+                (long long) total_tok_gate[0], (long long) total_tok_gate[N_LAYERS - 1], (long long) min_e, (long long) max_e,
                 sum_e / (N_LAYERS * N_EXPERTS), (long long) zero_e);
         const bool closed = (fclose(fm) == 0);
         if (n_printed < 0 || !closed) {
@@ -358,8 +359,12 @@ static int parse_positive_int(const char * s, int fallback) {
 }
 
 int main(int argc, char ** argv) {
-    if (argc < 4) {
-        fprintf(stderr, "Usage: %s <model.gguf> <calib.txt> <out_dir> [max_chunks=400] [chunk_len=512] [n_seq=4]\n", argv[0]);
+    const bool all_rows = argc > 1 && strcmp(argv[argc - 1], "--all-rows") == 0;
+    if (all_rows) {
+        --argc;
+    }
+    if (argc < 4 || argc > 7) {
+        fprintf(stderr, "Usage: %s <model.gguf> <calib.txt> <out_dir> [max_chunks=400] [chunk_len=512] [n_seq=4] [--all-rows]\n", argv[0]);
         return 1;
     }
     const char * model_path = argv[1];
@@ -448,7 +453,9 @@ int main(int argc, char ** argv) {
                 batch.pos[idx]       = p;
                 batch.n_seq_id[idx]  = 1;
                 batch.seq_id[idx][0] = s;
-                batch.logits[idx]    = (p == chunk_len - 1) ? 1 : 0;
+                // Qwen4 selects output rows before the final MoE. Requesting every
+                // logit keeps the last layer's calibration corpus at full size.
+                batch.logits[idx]    = all_rows || p == chunk_len - 1;
                 idx++;
             }
         }
@@ -468,6 +475,17 @@ int main(int argc, char ** argv) {
     }
 
     col.active = false;
+    if (all_rows) {
+        const int64_t expected = (int64_t) run_chunks * chunk_len;
+        for (int layer = 0; layer < N_LAYERS; ++layer) {
+            if (col.total_tok_gate[layer] != expected || col.total_tok_down[layer] != expected) {
+                fprintf(stderr, "Incomplete calibration at layer %d: gate=%lld down=%lld expected=%lld\n",
+                        layer, (long long) col.total_tok_gate[layer], (long long) col.total_tok_down[layer],
+                        (long long) expected);
+                return 1;
+            }
+        }
+    }
     printf("[SAVE] Finalizing and writing H_down + stats...\n");
     fflush(stdout);
     const bool ok = col.finalize();
