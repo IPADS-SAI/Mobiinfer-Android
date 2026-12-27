@@ -7,6 +7,9 @@
 #include <algorithm>
 #include <cstring>
 
+uint8_t opt_w8a8_group_tiles = 0;
+bool opt_w8a8_fwht = false;
+bool opt_w8a8_moe = false;
 bool opt_hmx_smallm_pipeline  = true;
 bool opt_disable_vec_dot_32x4 = false;
 int  opt_q4_fa_numerics       = 0;

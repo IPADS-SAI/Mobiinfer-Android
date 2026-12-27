@@ -210,6 +210,8 @@ struct htp_mm_kernel_params {
     uint32_t slab_n_local0_1;  // SLAB_NX local count; SLAB_N inactive-group mask
     uint32_t slab_n_weights;   // SLAB_N: merged weight count (N<=8)
     uint8_t  disable_vec_dot_32x4; // 1 = disable 4-row HVX tiled dot (GGML_HEXAGON_4ROW=0 or GGML_HEXAGON_Q2K_4ROW=0)
+    uint8_t  w8a8_group_tiles; // 0 disables INT HMX. Each tile spans 32 K.
+    uint8_t  w8a8_fwht;
     // Fused FFN_SWIGLU(_SGATE) down-projection parameters (zero wire-ABI impact; fits <=128B blob).
     int32_t  down_n_chunk;
     int32_t  down_tile_size;

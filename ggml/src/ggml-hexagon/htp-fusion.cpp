@@ -281,10 +281,17 @@ static bool fuse_mul_mat_nx(const ggml_hexagon_session * sess, htp_opnode & prev
         if (!is_supported_mul_mat_nx_kernel(&w_solve, &kparams)) return false;
         if (kparams.n_hmx != orig_kparams->n_hmx) return false;
 
+        // The NX solver sees no destination, so retain INT eligibility only
+        // when every contributing projection allows reduced precision.
+        if (orig_kparams->w8a8_group_tiles && cur_kparams->w8a8_group_tiles) {
+            kparams.w8a8_group_tiles = orig_kparams->w8a8_group_tiles;
+            kparams.w8a8_fwht = orig_kparams->w8a8_fwht;
+        }
         prev.set_kparams(kparams);
         prev.opcode = HTP_OP_MUL_MAT_NX;
     } else {
         orig_kparams->n_weights = curr_n + 1;
+        if (!cur_kparams->w8a8_group_tiles) orig_kparams->w8a8_group_tiles = 0;
     }
 
     prev.inputs.insert(prev.inputs.begin() + curr_n, w_in);

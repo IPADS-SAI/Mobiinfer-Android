@@ -784,6 +784,7 @@ static const uint8_t __attribute__((aligned(VLEN))) kvalues_mxfp4_lut[] = {
 #include "hvx-mm-kernels-tiled.h"
 #include "hvx-mm-kernels-float.h"
 #include "hmx-mm-kernels-tiled.h"
+#include "hmx-w8a8-kernels.h"
 
 static void hvx_mm_2d_tiled(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
     htp_matmul_preamble;
@@ -6596,6 +6597,8 @@ static void hmx_ws_nx_store_multi_dst_worker_fn(const htp_thread_t * th, unsigne
     htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_O_PROC, (uint16_t) (b_first * 32u));
 }
 
+#include "hmx-w8a8.h"
+
 static int hmx_mm_nx_2d_f32(struct htp_ops_context * octx, const struct htp_mm_kernel_params * kparams) {
     struct htp_context * ctx = octx->ctx;
     struct htp_thread_trace * tr = &ctx->trace[0];
@@ -6758,6 +6761,12 @@ static int hmx_mm_nx_2d_f32(struct htp_ops_context * octx, const struct htp_mm_k
          n_weights, m, m_start, m_start + m_rows, k, weight_type, m_chunk_n_rows, n_chunk_n_cols, L.total_bytes, vtcm_budget);
 
     htp_trace_event_stop(tr, HTP_TRACE_EVT_INIT, 0);
+
+    if (kparams->w8a8_group_tiles && act->ne[2] == 1 && act->ne[3] == 1 &&
+            w8_projection_set(octx, NULL, kparams, act, n_weights, m_start, m_rows, 0, true)) {
+        return w8_projection_set(octx, NULL, kparams, act, n_weights, m_start, m_rows, 0, false)
+                ? HTP_STATUS_OK : HTP_STATUS_INTERNAL_ERR;
+    }
 
     const size_t mr_end = (size_t)(m_start + m_rows);
 
@@ -9895,6 +9904,16 @@ static int hmx_mm_op_matmul(struct htp_ops_context * octx, const struct htp_mm_k
     const dma_addr_t act_up_addr   = act_up ? (act_up->data + (size_t) m_start * act_up->nb[1]) : 0;
     const int        act_up_stride = act_up ? (int) (act_up->nb[1] / sizeof(float)) : 0;
 
+    if (kparams->w8a8_group_tiles && !src2 && !is_gelu &&
+            kparams->kernel_type == HTP_MM_KERNEL_HMX_2D && act->ne[2] == 1 && act->ne[3] == 1) {
+        struct w8_job j;
+        int mc, nc;
+        if (w8_plan(octx->ctx, kparams, src0, act, dst, act_up, m_rows, &j, &mc, &nc)) {
+            return w8_run(octx->ctx, &j, mc, nc, m_start, m_rows, NULL, src0->data, n_hvx, false)
+                    ? HTP_STATUS_OK : HTP_STATUS_INTERNAL_ERR;
+        }
+    }
+
     if (kparams->kernel_type == HTP_MM_KERNEL_HMX_BATCHED) {
         if (is_gelu) {
             return HTP_STATUS_NO_SUPPORT;
@@ -10132,6 +10151,28 @@ static int hmx_mm_op_matmul_id(
     }
     const bool expert_split = mdev_split && (n_active >= octx->ctx->mdev.count);
 
+    // Complete large experts before starting the FP16 pipeline. Its resident
+    // activation cache and asynchronous jobs own the same VTCM arena.
+    bool hot = kparams->w8a8_group_tiles && matrix_rows &&
+               octx->ctx->mdev.count <= 1 && mmctx->mapping_stride >= 64;
+    if (hot && !w8_projection_set(octx, mmctx, kparams, act, n_weights, 0, mmctx->mapping_stride, 0, true)) {
+        hot = false;
+    }
+    if (hot) {
+        bool cold = false;
+        for (int e = 0; e < n_as; ++e) {
+            const int rows = matrix_row_counts[e];
+            if (rows < 64) {
+                cold |= rows > 0;
+                continue;
+            }
+            if (!w8_projection_set(octx, mmctx, kparams, act, n_weights, 0, rows, e, false)) {
+                return HTP_STATUS_INTERNAL_ERR;
+            }
+        }
+        if (!cold) return HTP_STATUS_OK;
+    }
+
     struct hmx_mmid_pipeline pipeline;
     const int schedule = hmx_mmid_pipeline_select(&pipeline, octx, mmctx, n_weights, kparams->pipeline);
     if (schedule < 0) {
@@ -10142,7 +10183,7 @@ static int hmx_mm_op_matmul_id(
     uint32_t target_dev = 0;
     for (uint32_t cur_a = 0; cur_a < (uint32_t) n_as; ++cur_a) {
         const int32_t cne1 = matrix_row_counts[cur_a];
-        if (cne1 == 0) continue;
+        if (cne1 == 0 || (hot && cne1 >= 64)) continue;
 
         const int m_padded = hex_align_up(cne1, 32);
         int m_start = 0, m_end = m_padded;

@@ -43,12 +43,25 @@ bool has_warning_substr(const std::vector<std::string> & warnings, const char * 
     return false;
 }
 
+void test_int_hmx() {
+    for (const auto & entry : std::map<std::string, int>{{"0", 0}, {"1", 64}, {"256", 8}, {"512", 16},
+                                                      {"1024", 32}, {"2048", 64}, {"512bad", 0}, {"32", 0}}) {
+        const EnvMap env = {{"GGML_HEXAGON_INT_HMX", entry.first}, {"GGML_HEXAGON_INT_HMX_FWHT", "1"},
+                            {"GGML_HEXAGON_INT_HMX_MOE", "1"}};
+        const auto cfg = ggml_hexagon_config_parse(81, make_lookup(env), false);
+        CHECK(cfg.w8a8_group_tiles == entry.second, "INT HMX group %s", entry.first.c_str());
+        CHECK(cfg.w8a8_fwht, "FWHT enabled");
+        CHECK(cfg.w8a8_moe, "Expert INT HMX enabled");
+    }
+}
+
 void test_arch_defaults() {
     const EnvMap empty;
     const auto lookup = make_lookup(empty);
 
     // v73: 3000 MiB vmem, dma64 off
     const auto c73 = ggml_hexagon_config_parse(73, lookup, false);
+    CHECK(!c73.w8a8_group_tiles && !c73.w8a8_fwht && !c73.w8a8_moe, "INT HMX defaults off");
     CHECK(c73.arch == 73, "v73 arch");
     CHECK(c73.vmem == 3000ul * 1024 * 1024, "v73 default vmem is 3000 MiB");
     CHECK(!c73.dma64, "v73 default dma64 is false");
@@ -477,6 +490,7 @@ void test_fault_injection_env_parsing() {
 } // namespace
 
 int main() {
+    test_int_hmx();
     test_arch_defaults();
     test_arch_override_parsing();
     test_arch_probe_policy();

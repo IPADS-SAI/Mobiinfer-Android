@@ -56,6 +56,9 @@ struct ggml_hexagon_config {
     // ---- Kernel selection & fusion ----
     int      mm_select                  = 2;     // GGML_HEXAGON_MM_SELECT
     bool     moe_hmx_pipeline           = true;  // GGML_HEXAGON_MOE_HMX_PIPELINE
+    uint8_t  w8a8_group_tiles = 0;
+    bool     w8a8_fwht = false;
+    bool     w8a8_moe = false;
     bool     moe_hmx_serial             = false; // GGML_HEXAGON_MOE_HMX_SERIAL
     bool     hmx_smallm_pipeline        = true;  // GGML_HEXAGON_HMX_SMALLM_PIPELINE
     bool     disable_vec_dot_32x4       = false; // GGML_HEXAGON_4ROW / GGML_HEXAGON_Q2K_4ROW

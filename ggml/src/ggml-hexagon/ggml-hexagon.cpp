@@ -1554,6 +1554,9 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     opt_vtcm_size                 = cfg.vtcm_size;
     opt_mm_select                 = cfg.mm_select;
     opt_moe_hmx_pipeline          = cfg.moe_hmx_pipeline;
+    opt_w8a8_group_tiles          = cfg.w8a8_group_tiles;
+    opt_w8a8_fwht                 = cfg.w8a8_fwht;
+    opt_w8a8_moe                  = cfg.w8a8_moe;
     opt_moe_hmx_serial            = cfg.moe_hmx_serial;
     opt_hmx_smallm_pipeline       = cfg.hmx_smallm_pipeline;
     opt_disable_vec_dot_32x4      = cfg.disable_vec_dot_32x4;

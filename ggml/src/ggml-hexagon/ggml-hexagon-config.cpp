@@ -607,6 +607,22 @@ ggml_hexagon_config ggml_hexagon_config_parse(
         note_override(cfg, "GGML_HEXAGON_MOE_HMX_PIPELINE", "0");
     }
 
+    if (const char * v = env("GGML_HEXAGON_INT_HMX")) {
+        if (!std::strcmp(v, "1") || !std::strcmp(v, "2048")) cfg.w8a8_group_tiles = 64;
+        if (!std::strcmp(v, "1024")) cfg.w8a8_group_tiles = 32;
+        if (!std::strcmp(v, "512"))  cfg.w8a8_group_tiles = 16;
+        if (!std::strcmp(v, "256"))  cfg.w8a8_group_tiles = 8;
+        if (cfg.w8a8_group_tiles) note_override(cfg, "GGML_HEXAGON_INT_HMX", v);
+    }
+    if (const char * v = env("GGML_HEXAGON_INT_HMX_MOE")) {
+        cfg.w8a8_moe = !std::strcmp(v, "1");
+        if (cfg.w8a8_moe) note_override(cfg, "GGML_HEXAGON_INT_HMX_MOE", "1");
+    }
+    if (const char * v = env("GGML_HEXAGON_INT_HMX_FWHT")) {
+        cfg.w8a8_fwht = !std::strcmp(v, "1");
+        if (cfg.w8a8_fwht) note_override(cfg, "GGML_HEXAGON_INT_HMX_FWHT", "1");
+    }
+
     if (const char * v = env("GGML_HEXAGON_MOE_HMX_SERIAL")) {
         cfg.moe_hmx_serial = (std::strcmp(v, "1") == 0);
         if (cfg.moe_hmx_serial) note_override(cfg, "GGML_HEXAGON_MOE_HMX_SERIAL", "1");

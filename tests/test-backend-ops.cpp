@@ -8597,6 +8597,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 16, 32, 32, { 1,  1}, {1, 1}, {0, 1, 2, 3}, 64, 3));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 64, 77, 77, {12,1}, {1,1}));
 
+    // G16 and nonlinear tiled prefill, including a partial 64-row activation tile.
+    for (ggml_type type : {GGML_TYPE_IQ2_NL_G16, GGML_TYPE_IQ3_NL_G16, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ5_NL_G16}) {
+        test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 128, 65, 576, {1,1}, {1,1}));
+        test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 2, 2, true, 128, 65, 576));
+    }
+
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, 576, 512, 576, {1,1}, {1,1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, 1, 2048, 8192, {1,  1}, {1, 1}));
     for (ggml_type type_a : all_types) {

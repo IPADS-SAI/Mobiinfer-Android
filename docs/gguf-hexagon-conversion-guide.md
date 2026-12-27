@@ -236,3 +236,36 @@ For **full-resident 1-split identity mode** (when `W == n_expert`, e.g., `MiniCP
 - [`tools/moe/ptq/README.md`](../tools/moe/ptq/README.md) — Hexagon NPU second-order PTQ calibration toolset (`hessian_dump`, `SwiGLU-AWQ + MoE-Reg GPTQ`, `Exact-CD`, fused CuPy NVRTC kernels).
 - [`docs/draft-quant-drift-alignment-guide.md`](draft-quant-drift-alignment-guide.md) — Aligning `DFlash2` / `DSpark` speculative drafts to quantized target GGUFs.
 - [`docs/residual-projection-extraction-guide.md`](residual-projection-extraction-guide.md) — Extracting zero-reload runtime residual projection adapters (`--residual-proj`).
+
+## Experimental integer HMX prefill
+
+Use the existing Hexagon tiled weights. No GGUF conversion is needed to switch
+between the standard HMX path and integer HMX for the same tiled model.
+
+```sh
+export GGML_HEXAGON_MM_SELECT=2
+export GGML_HEXAGON_INT_HMX=2048
+export GGML_HEXAGON_INT_HMX_MOE=0
+export GGML_HEXAGON_INT_HMX_FWHT=0
+```
+
+Set these before loading the backend. Integer HMX defaults to off. Valid K
+group sizes are 256, 512, 1024 and 2048. The value 1 selects 2048. Unset
+the variable or set it to 0 to restore the standard path. Set the FWHT flag
+to 1 to apply a signed 32-point Hadamard transform to both operands.
+
+The backend expands IQ2_NL_G16, IQ3_NL_G16, IQ4_NL, IQ5_NL_G16, Q4_0 and
+Q8_0 tiles into signed bytes in VTCM. It dynamically quantizes the activation
+per row and K group, corrects the unsigned zero point and combines group
+results in FP32. The model stays compressed in memory. This extra rounding
+can change outputs. Evaluate quality and latency on your workload.
+
+Routed experts require a separate opt-in with `GGML_HEXAGON_INT_HMX_MOE=1`
+in addition to the group size. Benchmark this separately on the target device.
+
+Eligible dense projections and single-device routed experts require at
+least 64 rows per projection or expert, K and output width divisible by 64,
+K at most 8192, aligned buffers and sufficient VTCM. Short experts and
+single-token decode retain the existing path. Some fused or batched
+operations also retain the existing path. Use `test-hexagon-int-hmx` with
+one HTP device for synthetic checks with the flag off and on.

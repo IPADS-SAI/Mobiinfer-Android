@@ -526,6 +526,9 @@ if (GGML_HEXAGON)
         install(TARGETS test-hexagon-session-recovery RUNTIME)
     endif()
 
+    add_executable(test-hexagon-int-hmx test-hexagon-int-hmx.cpp)
+    target_link_libraries(test-hexagon-int-hmx PRIVATE ggml)
+
     add_executable(test-hexagon-q5-paths test-hexagon-q5-paths.cpp)
     target_link_libraries(test-hexagon-q5-paths PRIVATE ggml)
     target_compile_features(test-hexagon-q5-paths PRIVATE cxx_std_17)

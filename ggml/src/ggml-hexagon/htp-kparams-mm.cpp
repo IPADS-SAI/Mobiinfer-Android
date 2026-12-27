@@ -225,6 +225,12 @@ static bool htp_kparams_solve_hmx_mm(
     kparams->n_hmx              = 1;
     const bool moe_hmx_pipe     = ggml_hexagon_cfg_resolve_moe_hmx_pipeline(opt_moe_hmx_pipeline);
     kparams->pipeline           = pipeline || (is_matmul_id && moe_hmx_pipe);
+    if (opt_w8a8_group_tiles && (!is_matmul_id || opt_w8a8_moe) && is_tiled && dst && !is_batched_val &&
+            ggml_get_op_params_i32(dst, 0) != GGML_PREC_F32 &&
+            ggml_get_op_params_i32(dst, 3) != GGML_PREC_F32) {
+        kparams->w8a8_group_tiles = opt_w8a8_group_tiles;
+        kparams->w8a8_fwht = opt_w8a8_fwht;
+    }
     // Opt-in only, default off: lets the DSP fall back to the legacy serial HMX
     // skeleton for compact Q3_K experts (GGML_HEXAGON_MOE_HMX_SERIAL=1).
     kparams->moe_hmx_serial     = (is_matmul_id && opt_moe_hmx_serial) ? 1 : 0;
