@@ -872,6 +872,7 @@ data class ModelInfo(
                 descriptionResName = "model_desc_krea2_turbo_q4",
                 ggufFileName = "Krea-2-Turbo-Q4_K_M.gguf",
                 ggufRemoteName = "TURBO/Krea-2-Turbo-Q4_K_M.gguf",
+                msRepo = "fengerhu1/KREA-2_GGUFs",
                 hfRepo = "realrebelai/KREA-2_GGUFs",
                 extraFiles = listOf(
                     "Qwen3VL-4B-Instruct-Q4_K_M.gguf",
@@ -891,6 +892,7 @@ data class ModelInfo(
                         remotePath = "Qwen3VL-4B-Instruct-Q4_K_M.gguf"
                     ),
                     "wan_2.1_vae.safetensors" to ExtraFileSource(
+                        msRepo = "Comfy-Org/Wan_2.1_ComfyUI_repackaged",
                         hfRepo = "Comfy-Org/Wan_2.1_ComfyUI_repackaged",
                         remotePath = "split_files/vae/wan_2.1_vae.safetensors"
                     )
@@ -904,6 +906,7 @@ data class ModelInfo(
                 descriptionResName = "model_desc_krea2_raw_q4",
                 ggufFileName = "Krea-2-Base-Q4_K_M.gguf",
                 ggufRemoteName = "BASE/Krea-2-Base-Q4_K_M.gguf",
+                msRepo = "fengerhu1/KREA-2_GGUFs",
                 hfRepo = "realrebelai/KREA-2_GGUFs",
                 extraFiles = listOf(
                     "Qwen3VL-4B-Instruct-Q4_K_M.gguf",
@@ -923,6 +926,7 @@ data class ModelInfo(
                         remotePath = "Qwen3VL-4B-Instruct-Q4_K_M.gguf"
                     ),
                     "wan_2.1_vae.safetensors" to ExtraFileSource(
+                        msRepo = "Comfy-Org/Wan_2.1_ComfyUI_repackaged",
                         hfRepo = "Comfy-Org/Wan_2.1_ComfyUI_repackaged",
                         remotePath = "split_files/vae/wan_2.1_vae.safetensors"
                     )
