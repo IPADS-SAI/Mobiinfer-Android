@@ -95,7 +95,7 @@ class ModelPrefsStoreTest {
         assertEquals("context_size_tokens", ModelPrefsStore.KEY_CONTEXT_SIZE)
         assertEquals("moe_elastic_resize_enabled", ModelPrefsStore.KEY_ELASTIC_RESIZE)
         assertEquals("xiaomi_elastic_default_v1_migrated", ModelPrefsStore.KEY_XIAOMI_ELASTIC_DEFAULT_MIGRATED)
-        assertEquals("xiaomi_npu_mmap_notice_shown", ModelPrefsStore.KEY_XIAOMI_NPU_MMAP_NOTICE_SHOWN)
+        assertEquals("xiaomi_npu_mmap_notice_v2_shown", ModelPrefsStore.KEY_XIAOMI_NPU_MMAP_NOTICE_SHOWN)
         assertEquals("legacy_snapdragon_compat_notice_shown", ModelPrefsStore.KEY_LEGACY_SNAPDRAGON_NOTICE_SHOWN)
         assertEquals("htp_dma_pacing_foreground_enabled", ModelPrefsStore.KEY_DMA_PACING)
         assertEquals("selected_model_id", ModelPrefsStore.KEY_SELECTED_MODEL)

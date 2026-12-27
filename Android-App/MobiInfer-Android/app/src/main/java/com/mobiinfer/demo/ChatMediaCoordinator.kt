@@ -456,6 +456,7 @@ internal class ChatMediaCoordinator(
                     }
                 }
 
+                onPrepareFirstTurnContextIfNeeded()
                 engine.resetPerformanceStats()
                 engine.prefillVideoFrames(extracted.frames) { current, total ->
                     withContext(Dispatchers.Main) {

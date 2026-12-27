@@ -734,8 +734,8 @@
     <string name="crash_upload_failed_toast">日誌上傳失敗：%1$s（下次啟動可重試）</string>
 
     <!-- One-time first-launch notice for Xiaomi / HyperOS devices -->
-    <string name="xiaomi_npu_mmap_notice_title">小米裝置使用提示</string>
-    <string name="xiaomi_npu_mmap_notice_message">小米系統對 NPU 記憶體對映大小有限制，使用過程中可能會閃退。\n\n已為您預設關閉「動態調整專家快取大小」以提升穩定性；如仍遇到閃退，可在模型管理中適當調低記憶體預算或上下文長度。</string>
+    <string name="xiaomi_npu_mmap_notice_title">小米 / 紅米裝置相容性提示</string>
+    <string name="xiaomi_npu_mmap_notice_message">偵測到目前為小米 / 紅米 / POCO（HyperOS / MIUI）裝置。\n\n由於小米系統底層對高通 NPU 記憶體對映（FastRPC / DMA 緩衝區）存在較嚴格限制，目前多數小米機型在執行端側 NPU 大模型時可能無法正常載入或頻繁閃退，暫時無法保證可用。\n\n我們正持續排查適配；如仍想嘗試，可優先體驗較小模型（如 MiniCPM5-15B 或 Qwen3-VL-4B），並在模型配置中適當調低記憶體預算與上下文長度。</string>
     <string name="xiaomi_npu_mmap_notice_ok">我知道了</string>
 
     <!-- One-time first-launch compatibility notice for Snapdragon 8 Gen 1 / 2 / 3 devices -->

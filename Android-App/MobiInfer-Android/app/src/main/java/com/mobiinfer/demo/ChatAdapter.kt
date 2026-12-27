@@ -1093,6 +1093,9 @@ class ChatAdapter(
             val thinkingWithTables = !isGenerating
             val thinkingMarkwon = if (thinkingWithTables) markwon else streamingMarkwon
             val thinking = parsed.thinking?.let { MarkdownEscape.normalizeResponseText(it) }
+            if (thinking != null) {
+                syncTextSelectability(tvThinkingText, isGenerating)
+            }
             if (thinking != lastRenderedThinking || thinkingWithTables != lastRenderedThinkingWithTables) {
                 renderMarkdownReply(
                     view = tvThinkingText,
@@ -1110,6 +1113,7 @@ class ChatAdapter(
                 ?.let { MarkdownEscape.normalizeResponseText(it) }
             if (answer != null) {
                 tvText.visibility = View.VISIBLE
+                syncTextSelectability(tvText, isGenerating)
                 val plan = StreamingTableMarkdown.plan(answer, isGenerating)
                 val responseMarkwon = if (plan.useTablePlugin) markwon else streamingMarkwon
                 if (plan.committedText != lastRenderedDisplay || plan.useTablePlugin != lastRenderedWithTables) {
@@ -1153,17 +1157,12 @@ class ChatAdapter(
             tvThinkingText.visibility = if (thinkingExpanded) View.VISIBLE else View.GONE
         }
 
-        private fun renderMarkdownReply(
-            view: TextView,
-            markdown: String?,
-            renderer: Markwon,
-            useTables: Boolean,
-            hadTables: Boolean,
-            isGenerating: Boolean,
-        ) {
+        private fun syncTextSelectability(view: TextView, isGenerating: Boolean) {
             // Keep selectable/focusable mode disabled while streaming so touching
             // the growing bubble to scroll never gives the TextView focus or triggers
-            // Editor.bringPointIntoView() scroll-hijacking on every 66ms update.
+            // Editor.bringPointIntoView() scroll-hijacking on every 66ms update,
+            // and always restore selectability when streaming finishes even when
+            // the final Markdown content matches the last committed streaming snapshot.
             if (isGenerating) {
                 if (view.isFocused) {
                     view.clearFocus()
@@ -1174,6 +1173,17 @@ class ChatAdapter(
             } else if (!view.isTextSelectable) {
                 view.setTextIsSelectable(true)
             }
+        }
+
+        private fun renderMarkdownReply(
+            view: TextView,
+            markdown: String?,
+            renderer: Markwon,
+            useTables: Boolean,
+            hadTables: Boolean,
+            isGenerating: Boolean,
+        ) {
+            syncTextSelectability(view, isGenerating)
             if (hadTables && (!useTables || markdown == null)) {
                 unscheduleTableRows(view)
             }

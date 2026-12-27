@@ -283,13 +283,16 @@ internal class ChatPromptExecutionCoordinator(
             var imageCall: ImageTool.Call? = null
             try {
                 pendingRefresh?.join()
+                val pendingRestoreBeforeTurn = isPendingRestore()
+                val hasCommittedTurnsBeforeTurn = engine.hasCommittedConversationTurns
+                val mustResetForIsolation = hasCommittedTurnsBeforeTurn || pendingRestoreBeforeTurn
                 if (engine.isReady && shouldResetContextBeforeFirstTurn(
                         isFirstUserTurn = isFirstUserTurn,
                         resetStatsForTextOnlyTurn = resetStatsForTextOnlyTurn,
                         appliedSystemPrompt = engine.appliedSystemPrompt,
                         expectedSystemPrompt = expectedChatSystemPrompt(),
-                        hasCommittedTurns = engine.hasCommittedConversationTurns,
-                        pendingRestore = isPendingRestore(),
+                        hasCommittedTurns = hasCommittedTurnsBeforeTurn,
+                        pendingRestore = pendingRestoreBeforeTurn,
                     )
                 ) {
                     try {
@@ -303,7 +306,11 @@ internal class ChatPromptExecutionCoordinator(
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
-                        Log.w(TAG, "Failed to reset/refresh context before first turn", e)
+                        if (mustResetForIsolation) {
+                            Log.e(TAG, "Aborting turn: required conversation isolation reset failed", e)
+                            throw e
+                        }
+                        Log.w(TAG, "Failed to refresh system prompt before first turn", e)
                     }
                 }
                 if (!engine.isReady) {

@@ -161,6 +161,16 @@ internal class ChatScrollAnchorController(
                 }
                 return false
             }
+
+            override fun onRequestDisallowInterceptTouchEvent(disallowIntercept: Boolean) {
+                if (disallowIntercept) {
+                    // If a child view (e.g., text-selection handle) takes over the
+                    // gesture, RecyclerView will not receive ACTION_UP/CANCEL in
+                    // onInterceptTouchEvent; release the touch hold so auto-follow
+                    // cannot remain permanently stuck.
+                    followState.onTouchUpOrCancel()
+                }
+            }
         })
         recyclerChat.addOnScrollListener(object : RecyclerView.OnScrollListener() {
             override fun onScrollStateChanged(view: RecyclerView, newState: Int) {
