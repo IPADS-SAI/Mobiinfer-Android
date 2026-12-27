@@ -192,6 +192,14 @@ class MainActivity : AppCompatActivity() {
         ChatExportCoordinator(this)
     }
 
+    private val rolePresetSheetControllerDelegate: Lazy<RolePresetSheetController> = lazy {
+        RolePresetSheetController(
+            activity = this,
+            onActiveRoleChanged = ::handleActiveRoleChanged,
+        )
+    }
+    private val rolePresetSheetController: RolePresetSheetController by rolePresetSheetControllerDelegate
+
     private val agentToolsCoordinatorDelegate = lazy {
         AgentToolsCoordinator(
             activity = this,
@@ -735,6 +743,10 @@ class MainActivity : AppCompatActivity() {
         }
         drawerLayout = findViewById(R.id.drawer_layout)
         recyclerConversations = findViewById(R.id.recycler_conversations)
+        rolePresetSheetController.bindDrawerViews(
+            icon = findViewById(R.id.iv_drawer_role_icon),
+            badge = findViewById(R.id.tv_drawer_active_role),
+        )
     }
 
     private fun showLoading(show: Boolean, textRes: Int = R.string.status_loading) {
@@ -1292,10 +1304,15 @@ class MainActivity : AppCompatActivity() {
         }
         findViewById<ImageButton>(R.id.btn_menu).setOnClickListener {
             refreshConversationList()
+            rolePresetSheetController.refreshDrawerBadge()
             drawerLayout.openDrawer(androidx.core.view.GravityCompat.START)
         }
         findViewById<com.google.android.material.button.MaterialButton>(R.id.btn_new_conversation)
             .setOnClickListener { startNewConversation() }
+        findViewById<View>(R.id.btn_role_presets).setOnClickListener {
+            drawerLayout.closeDrawers()
+            rolePresetSheetController.show()
+        }
         findViewById<View>(R.id.btn_export_conversation).setOnClickListener {
             drawerLayout.closeDrawers()
             if (exportConversationJob?.isActive == true) return@setOnClickListener
@@ -1332,6 +1349,29 @@ class MainActivity : AppCompatActivity() {
 
     private fun collapseAppBar() {
         appBarLayout.setExpanded(false, true)
+    }
+
+    private fun handleActiveRoleChanged(activeRole: RolePreset?) {
+        val hasActiveConversation = conversationDrawerController.hasPersistableHistory() ||
+            messages.any { it is ChatMessage.UserMessage || it is ChatMessage.AiMessage }
+        if (!hasActiveConversation) {
+            if (::engine.isInitialized && !isImageMode()) {
+                clearEngineContext()
+            }
+            val msg = if (activeRole != null) {
+                getString(R.string.role_switched_now_toast, activeRole.name)
+            } else {
+                getString(R.string.role_cleared_now_toast)
+            }
+            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+        } else {
+            val msg = if (activeRole != null) {
+                getString(R.string.role_switched_next_chat_toast, activeRole.name)
+            } else {
+                getString(R.string.role_cleared_next_chat_toast)
+            }
+            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+        }
     }
 
     private suspend fun applyChatSystemPrompt() =
@@ -2176,6 +2216,9 @@ class MainActivity : AppCompatActivity() {
         updateKeepScreenOn(false)
         otaUpdateCoordinator.dismissDialogs()
         crashReportCoordinator.dismissDialogs()
+        if (rolePresetSheetControllerDelegate.isInitialized()) {
+            rolePresetSheetController.dismiss()
+        }
         if (agentToolsCoordinatorDelegate.isInitialized()) {
             agentToolsCoordinator.onDestroy()
         }
