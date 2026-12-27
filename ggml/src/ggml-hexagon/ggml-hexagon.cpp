@@ -344,8 +344,11 @@ void ggml_hexagon_dump_op_prof(const char * sess_name, uint32_t prof_mode, const
     }
 
     float mhz = op_usec > 0 ? (float) op_cycles / op_usec : 0.0f;
-    GGML_LOG_DEBUG("ggml-hex: %s profile-op %s|usec %u cycles %u start %u mhz %.1f%s\n",
-                   sess_name, htp_format_op(node, HTP_OPFMT_PROF).c_str(), op_usec, op_cycles, pd.cycles_start, mhz, pmu_str);
+    const uint32_t int_hmx = (pd.opcode >> HTP_PROF_INT_HMX_SHIFT) & HTP_PROF_INT_HMX_MAX;
+    char int_hmx_str[32] = "";
+    if (int_hmx) snprintf(int_hmx_str, sizeof(int_hmx_str), " int_hmx=%u", int_hmx);
+    GGML_LOG_DEBUG("ggml-hex: %s profile-op %s|usec %u cycles %u start %u mhz %.1f%s%s\n",
+                   sess_name, htp_format_op(node, HTP_OPFMT_PROF).c_str(), op_usec, op_cycles, pd.cycles_start, mhz, pmu_str, int_hmx_str);
 }
 
 void ggml_hexagon_dump_batch_prof(const char * sess_name, uint32_t prof_mode, const htp_opbatch_rsp & rsp) {
@@ -1554,9 +1557,7 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     opt_vtcm_size                 = cfg.vtcm_size;
     opt_mm_select                 = cfg.mm_select;
     opt_moe_hmx_pipeline          = cfg.moe_hmx_pipeline;
-    opt_w8a8_group_tiles          = cfg.w8a8_group_tiles;
-    opt_w8a8_fwht                 = cfg.w8a8_fwht;
-    opt_w8a8_moe                  = cfg.w8a8_moe;
+    opt_int_hmx                   = cfg.int_hmx;
     opt_moe_hmx_serial            = cfg.moe_hmx_serial;
     opt_hmx_smallm_pipeline       = cfg.hmx_smallm_pipeline;
     opt_disable_vec_dot_32x4      = cfg.disable_vec_dot_32x4;

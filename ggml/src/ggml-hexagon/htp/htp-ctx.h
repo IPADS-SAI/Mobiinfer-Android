@@ -81,6 +81,7 @@ struct htp_ops_context {
     uint32_t              n_hvx;
     struct fastdiv_values n_hvx_div;
     int                   status;
+    uint32_t              int_hmx_count; // Completed projections in the current op, including individual experts.
 
     // Must stay last: not cleared by htp_ops_context_reset(), ops init the caches they use
     union {

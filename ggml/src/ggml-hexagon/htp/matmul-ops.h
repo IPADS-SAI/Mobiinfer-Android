@@ -316,6 +316,25 @@ next_nc:
     return 0;
 }
 
+// Both the host solver and DSP preflight use this allowlist. All supported
+// layouts provide one complete 64-K pair of tiles per deep HMX load.
+static inline bool htp_mm_supports_int_hmx(int type, int64_t k, int64_t n) {
+    if (k < 64 || k > 8192 || k % 64 || n < 64 || n % 64) {
+        return false;
+    }
+    switch (type) {
+        case HTP_TYPE_Q4_0:
+        case HTP_TYPE_Q8_0:
+        case HTP_TYPE_IQ4_NL:
+        case HTP_TYPE_IQ2_NL_G16:
+        case HTP_TYPE_IQ3_NL_G16:
+        case HTP_TYPE_IQ5_NL_G16:
+            return true;
+        default:
+            return false;
+    }
+}
+
 // weight types whose tiles carry a per-block offset (x = d * q + m): the activations need block sums (q8_1)
 // (Q2_K: per-16 k sums, q8_1_s16)
 static inline bool htp_mm_weight_has_offset(int weight_type) {

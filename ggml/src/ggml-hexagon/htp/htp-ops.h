@@ -219,6 +219,9 @@ struct htp_buf_desc {
 #define HTP_PROF_Q4_BOUNDARY_HMX (1U << 30)
 #define HTP_PROF_Q4_BOUNDARY_CACHE (1U << 29)
 #define HTP_PROF_Q4_BOUNDARY_RANGE (1U << 28)
+// Bits 16..27 count completed INT HMX projections (one per expert and weight).
+#define HTP_PROF_INT_HMX_SHIFT 16U
+#define HTP_PROF_INT_HMX_MAX 0xfffU
 
 enum htp_op_flags {
     HTP_OPFLAGS_STUB  = (1U << 0),

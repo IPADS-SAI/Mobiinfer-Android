@@ -115,6 +115,9 @@ inline constexpr PropEnvMapping kJniInitDirectPropBridges[] = {
     { "debug.mobiinfer.hex_fuse_qsa_expand_add", "GGML_HEXAGON_FUSE_QSA_EXPAND_ADD" },
     { "debug.mobiinfer.hex_4row",                "GGML_HEXAGON_4ROW" },
     { "debug.mobiinfer.hmx_smallm_pipe",         "GGML_HEXAGON_HMX_SMALLM_PIPELINE" },
+    { "debug.mobiinfer.int_hmx",                 "GGML_HEXAGON_INT_HMX" },
+    { "debug.mobiinfer.int_hmx_moe",             "GGML_HEXAGON_INT_HMX_MOE" },
+    { "debug.mobiinfer.int_hmx_fwht",            "GGML_HEXAGON_INT_HMX_FWHT" },
     { "debug.mobiinfer.q4_rs_replacement_step",  "LLAMA_Q4_RS_REPLACEMENT_STEP" },
 };
 

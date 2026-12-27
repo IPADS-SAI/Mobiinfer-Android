@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <cstring>
 
+ggml_hexagon_int_hmx_config opt_int_hmx;
+
 bool htp_matmul_can_collapse(const struct ggml_tensor * src0, const struct ggml_tensor * src1, const struct ggml_tensor * dst) {
     size_t s1, sd;
     return (dst->op == GGML_OP_MUL_MAT || dst->op == GGML_OP_ADD) &&
@@ -225,11 +227,18 @@ static bool htp_kparams_solve_hmx_mm(
     kparams->n_hmx              = 1;
     const bool moe_hmx_pipe     = ggml_hexagon_cfg_resolve_moe_hmx_pipeline(opt_moe_hmx_pipeline);
     kparams->pipeline           = pipeline || (is_matmul_id && moe_hmx_pipe);
-    if (opt_w8a8_group_tiles && (!is_matmul_id || opt_w8a8_moe) && is_tiled && dst && !is_batched_val &&
-            ggml_get_op_params_i32(dst, 0) != GGML_PREC_F32 &&
-            ggml_get_op_params_i32(dst, 3) != GGML_PREC_F32) {
-        kparams->w8a8_group_tiles = opt_w8a8_group_tiles;
-        kparams->w8a8_fwht = opt_w8a8_fwht;
+    // The group reduction is expensive for long K, and activation packing
+    // dominates short projections. Keep the explicit group sizes as overrides.
+    const bool auto_shape = ne10 >= 1536 && ne10 <= (is_matmul_id ? 2048 : 4096) && src0->ne[1] <= 32768 &&
+                            (is_matmul_id ? act->ne[1] == 1 && dst &&
+                                                opt_int_hmx.auto_experts(act->ne[2], dst->ne[1], src0->ne[2])
+                                          : m_for_solver >= 768 && src0->ne[1] >= 1024);
+    if (opt_int_hmx.enabled(is_matmul_id) && (!opt_int_hmx.automatic || auto_shape) &&
+            is_tiled && dst && !is_batched_val && htp_mm_supports_int_hmx(wtype, ne10, src0->ne[1]) &&
+            ggml_get_op_params_i32(dst, 0) == GGML_PREC_DEFAULT &&
+            ggml_get_op_params_i32(dst, 3) == GGML_PREC_DEFAULT) {
+        kparams->w8a8_group_tiles = opt_int_hmx.automatic && ne10 > 2048 ? 128 : opt_int_hmx.group_tiles;
+        kparams->w8a8_fwht        = opt_int_hmx.fwht;
     }
     // Opt-in only, default off: lets the DSP fall back to the legacy serial HMX
     // skeleton for compact Q3_K experts (GGML_HEXAGON_MOE_HMX_SERIAL=1).

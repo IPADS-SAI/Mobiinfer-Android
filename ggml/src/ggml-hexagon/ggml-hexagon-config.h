@@ -33,6 +33,28 @@ struct ggml_hexagon_device_config {
     std::vector<ggml_hexagon_device_config> mdev_group;
 };
 
+// Optional integer prefill. Keep the expert scope separate so it is possible
+// to measure changes to routed projections without also changing attention.
+struct ggml_hexagon_int_hmx_config {
+    enum class scope { dense, both, experts };
+
+    uint8_t group_tiles = 0;  // 32 K elements per tile, 0 disables the path
+    scope   projections = scope::dense;
+    bool    automatic   = false;
+    bool    fwht        = false;
+
+    bool enabled(bool routed) const {
+        return group_tiles && (routed ? projections != scope::dense : projections != scope::experts);
+    }
+
+    // A shared A8 cache pays off when multiple hot experts consume each row.
+    // Sparse routing across many experts leaves most work on the FP16 path.
+    static bool auto_experts(int64_t tokens, int64_t routes, int64_t experts) {
+        return (tokens >= 512 && routes >= 8) ||
+               (tokens >= 1024 && (routes >= 4 || (routes >= 2 && experts <= 16)));
+    }
+};
+
 // Single-point, immutable-at-init configuration for the Hexagon HTP backend.
 // Populated once at backend registration via ggml_hexagon_config_parse().
 struct ggml_hexagon_config {
@@ -56,9 +78,7 @@ struct ggml_hexagon_config {
     // ---- Kernel selection & fusion ----
     int      mm_select                  = 2;     // GGML_HEXAGON_MM_SELECT
     bool     moe_hmx_pipeline           = true;  // GGML_HEXAGON_MOE_HMX_PIPELINE
-    uint8_t  w8a8_group_tiles = 0;
-    bool     w8a8_fwht = false;
-    bool     w8a8_moe = false;
+    ggml_hexagon_int_hmx_config int_hmx;         // GGML_HEXAGON_INT_HMX{,_MOE,_FWHT}
     bool     moe_hmx_serial             = false; // GGML_HEXAGON_MOE_HMX_SERIAL
     bool     hmx_smallm_pipeline        = true;  // GGML_HEXAGON_HMX_SMALLM_PIPELINE
     bool     disable_vec_dot_32x4       = false; // GGML_HEXAGON_4ROW / GGML_HEXAGON_Q2K_4ROW

@@ -528,6 +528,10 @@ if (GGML_HEXAGON)
 
     add_executable(test-hexagon-int-hmx test-hexagon-int-hmx.cpp)
     target_link_libraries(test-hexagon-int-hmx PRIVATE ggml)
+    target_compile_features(test-hexagon-int-hmx PRIVATE cxx_std_17)
+    if (LLAMA_TESTS_INSTALL)
+        install(TARGETS test-hexagon-int-hmx RUNTIME)
+    endif()
 
     add_executable(test-hexagon-q5-paths test-hexagon-q5-paths.cpp)
     target_link_libraries(test-hexagon-q5-paths PRIVATE ggml)

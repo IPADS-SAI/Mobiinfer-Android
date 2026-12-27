@@ -230,42 +230,68 @@ For **full-resident 1-split identity mode** (when `W == n_expert`, e.g., `MiniCP
 
 ---
 
+## Experimental integer HMX prefill
+
+Integer HMX is off by default. To try it on tiled Hexagon weights, set the
+options before the backend loads. Use matching host and DSP libraries.
+
+```sh
+export GGML_HEXAGON_INT_HMX=auto
+export GGML_HEXAGON_INT_HMX_MOE=0
+export GGML_HEXAGON_INT_HMX_FWHT=0
+```
+
+| Variable | Values |
+|---|---|
+| `GGML_HEXAGON_INT_HMX` | `0` disables integer HMX. `auto` selects prefill shapes. `256`, `512`, `1024`, `2048` or `4096` override shape selection with a fixed K group size. `1` is an alias for `2048`. |
+| `GGML_HEXAGON_INT_HMX_MOE` | `0` selects dense projections, `1` includes routed experts, and `only` restricts integer HMX to routed experts. Requires the first option. |
+| `GGML_HEXAGON_INT_HMX_FWHT` | `1` applies a signed 32-point Walsh–Hadamard transform to both operands. The default is `0`. |
+
+The corresponding Android debug properties are `debug.mobiinfer.int_hmx`,
+`debug.mobiinfer.int_hmx_moe` and `debug.mobiinfer.int_hmx_fwht`.
+
+The DSP expands `IQ2_NL_G16`, `IQ3_NL_G16`, `IQ4_NL`, `IQ5_NL_G16`, `Q4_0`
+and `Q8_0` tiles directly to signed bytes in VTCM. It quantizes activations
+per row and K group, subtracts the unsigned zero point through the HMX
+bias and combines group results in FP32. The GGUF and packed expert files
+stay compressed. Existing models can use the feature without conversion.
+[W8A8-aware expert PTQ](../tools/moe/ptq/README.md#optional-w8a8-aware-expert-calibration)
+is optional.
+
+Automatic selection targets dense projections with at least 768 input rows,
+input width K from 1536 to 4096 and output width from 1024 to 32768. For
+routed gate and up projections, it requires K from 1536 to 2048 and output
+width up to 32768. It uses one K group per projection and selects the
+following batch sizes so that experts can reuse quantized activations.
+
+| Experts selected per token | Minimum input tokens per batch |
+|---|---|
+| 8 or more | 512 |
+| 4 to 7 | 1024 |
+| 2 or 3 with up to 16 experts in the layer | 1024 |
+
+Other routing patterns and small experts within a mixed batch continue
+through the original pipeline.
+
+All modes require a supported HMX operation with default precision, at least
+64 rows per projection or expert, K and output width divisible by 64, K at
+most 8192, aligned buffers and sufficient VTCM. Routed experts require a
+single device. Single-token decode, unsupported fusions and ineligible
+operations keep the existing path.
+
+For a device check, set `GGML_HEXAGON_DEVICES=1` and
+`GGML_HEXAGON_PROFILE=1` and run `test-hexagon-int-hmx` with the feature
+off and on. The test checks sampled CPU reference outputs and DSP hit counts.
+Use `--sweep` to cover larger shapes. In a model trace, `int_hmx=N` counts
+projections, including each expert and each half of a gate/up pair. The
+extra rounding can change logits and generated tokens. Compare quality and
+prefill time for the same prompts, batch sizes and model on the target device.
+
+---
+
 ## See Also
 
 - [`docs/gguf-imatrix-quantization-guide.md`](gguf-imatrix-quantization-guide.md) — Multi-domain MoE `imatrix` calibration, Pure-NPU Zero-K-Quant (`IQ4_NL` / `IQ{2,3,5}_NL_G16`) recipes, and mobile-tuned layered quantization (`Qwen4-35B-A3B`, `MiniCPM5-15B-A2.5B`).
 - [`tools/moe/ptq/README.md`](../tools/moe/ptq/README.md) — Hexagon NPU second-order PTQ calibration toolset (`hessian_dump`, `SwiGLU-AWQ + MoE-Reg GPTQ`, `Exact-CD`, fused CuPy NVRTC kernels).
 - [`docs/draft-quant-drift-alignment-guide.md`](draft-quant-drift-alignment-guide.md) — Aligning `DFlash2` / `DSpark` speculative drafts to quantized target GGUFs.
 - [`docs/residual-projection-extraction-guide.md`](residual-projection-extraction-guide.md) — Extracting zero-reload runtime residual projection adapters (`--residual-proj`).
-
-## Experimental integer HMX prefill
-
-Use the existing Hexagon tiled weights. No GGUF conversion is needed to switch
-between the standard HMX path and integer HMX for the same tiled model.
-
-```sh
-export GGML_HEXAGON_MM_SELECT=2
-export GGML_HEXAGON_INT_HMX=2048
-export GGML_HEXAGON_INT_HMX_MOE=0
-export GGML_HEXAGON_INT_HMX_FWHT=0
-```
-
-Set these before loading the backend. Integer HMX defaults to off. Valid K
-group sizes are 256, 512, 1024 and 2048. The value 1 selects 2048. Unset
-the variable or set it to 0 to restore the standard path. Set the FWHT flag
-to 1 to apply a signed 32-point Hadamard transform to both operands.
-
-The backend expands IQ2_NL_G16, IQ3_NL_G16, IQ4_NL, IQ5_NL_G16, Q4_0 and
-Q8_0 tiles into signed bytes in VTCM. It dynamically quantizes the activation
-per row and K group, corrects the unsigned zero point and combines group
-results in FP32. The model stays compressed in memory. This extra rounding
-can change outputs. Evaluate quality and latency on your workload.
-
-Routed experts require a separate opt-in with `GGML_HEXAGON_INT_HMX_MOE=1`
-in addition to the group size. Benchmark this separately on the target device.
-
-Eligible dense projections and single-device routed experts require at
-least 64 rows per projection or expert, K and output width divisible by 64,
-K at most 8192, aligned buffers and sufficient VTCM. Short experts and
-single-token decode retain the existing path. Some fused or batched
-operations also retain the existing path. Use `test-hexagon-int-hmx` with
-one HTP device for synthetic checks with the flag off and on.

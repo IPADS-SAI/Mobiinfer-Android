@@ -5772,6 +5772,8 @@ static inline void hmx_nx_swiglu_store_chunk(
     }
 }
 
+#include "hmx-w8a8.h"
+
 // HTP_MM_VARIANT_NX_SWIGLU: src0=gate_w, src1=up_w, src2=act -> dst0=swiglu(gate_w@act, up_w@act).
 static int hmx_mm_nx_swiglu_2d_f32(struct htp_ops_context * octx, const struct htp_mm_kernel_params * kparams) {
     struct htp_context * ctx = octx->ctx;
@@ -5836,6 +5838,15 @@ static int hmx_mm_nx_swiglu_2d_f32(struct htp_ops_context * octx, const struct h
         const struct htp_tensor_mdev_range range = htp_tensor_mdev_partition((uint32_t) m, can_split ? 1 : 0, ctx->mdev.idx, ctx->mdev.count, &ctx->mdev.count_div);
         m_start = (int) range.start;
         m_rows  = (int) range.count;
+    }
+
+    if (kparams->w8a8_group_tiles && act->ne[2] == 1 && act->ne[3] == 1) {
+        htp_trace_event_stop(tr, HTP_TRACE_EVT_INIT, 0);
+        const int result = w8_dense_swiglu(ctx, kparams, gate_w, up_w, act, dst, m_start, m_rows);
+        if (result != HTP_STATUS_NO_SUPPORT) {
+            return result;
+        }
+        htp_trace_event_start(tr, HTP_TRACE_EVT_INIT, 0);
     }
 
     const size_t off_dst2          = hex_align_up(L.total_bytes, HTP_MM_HMX_TILE_SIZE);
@@ -6597,8 +6608,6 @@ static void hmx_ws_nx_store_multi_dst_worker_fn(const htp_thread_t * th, unsigne
     htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_O_PROC, (uint16_t) (b_first * 32u));
 }
 
-#include "hmx-w8a8.h"
-
 static int hmx_mm_nx_2d_f32(struct htp_ops_context * octx, const struct htp_mm_kernel_params * kparams) {
     struct htp_context * ctx = octx->ctx;
     struct htp_thread_trace * tr = &ctx->trace[0];
@@ -6763,8 +6772,8 @@ static int hmx_mm_nx_2d_f32(struct htp_ops_context * octx, const struct htp_mm_k
     htp_trace_event_stop(tr, HTP_TRACE_EVT_INIT, 0);
 
     if (kparams->w8a8_group_tiles && act->ne[2] == 1 && act->ne[3] == 1 &&
-            w8_projection_set(octx, NULL, kparams, act, n_weights, m_start, m_rows, 0, true)) {
-        return w8_projection_set(octx, NULL, kparams, act, n_weights, m_start, m_rows, 0, false)
+            w8_projection_set(octx, NULL, kparams, act, n_weights, m_start, m_rows, 0, true, NULL)) {
+        return w8_projection_set(octx, NULL, kparams, act, n_weights, m_start, m_rows, 0, false, NULL)
                 ? HTP_STATUS_OK : HTP_STATUS_INTERNAL_ERR;
     }
 
@@ -9908,7 +9917,7 @@ static int hmx_mm_op_matmul(struct htp_ops_context * octx, const struct htp_mm_k
             kparams->kernel_type == HTP_MM_KERNEL_HMX_2D && act->ne[2] == 1 && act->ne[3] == 1) {
         struct w8_job j;
         int mc, nc;
-        if (w8_plan(octx->ctx, kparams, src0, act, dst, act_up, m_rows, &j, &mc, &nc)) {
+        if (w8_plan(octx->ctx, NULL, kparams, src0, act, dst, act_up, m_rows, W8_SINGLE, &j, &mc, &nc)) {
             return w8_run(octx->ctx, &j, mc, nc, m_start, m_rows, NULL, src0->data, n_hvx, false)
                     ? HTP_STATUS_OK : HTP_STATUS_INTERNAL_ERR;
         }
@@ -10155,10 +10164,14 @@ static int hmx_mm_op_matmul_id(
     // activation cache and asynchronous jobs own the same VTCM arena.
     bool hot = kparams->w8a8_group_tiles && matrix_rows &&
                octx->ctx->mdev.count <= 1 && mmctx->mapping_stride >= 64;
-    if (hot && !w8_projection_set(octx, mmctx, kparams, act, n_weights, 0, mmctx->mapping_stride, 0, true)) {
+    if (hot && !w8_projection_set(octx, mmctx, kparams, act, n_weights, 0, mmctx->mapping_stride, 0, true, NULL)) {
         hot = false;
     }
     if (hot) {
+        struct w8_cache cache;
+        const bool cached = w8_cache_experts(octx, mmctx, kparams, act, n_weights, &cache);
+        const int paired = n_weights == 2 ? w8_expert_pairs(octx, mmctx, kparams, cached ? &cache : NULL) : 0;
+        if (paired < 0) return HTP_STATUS_INTERNAL_ERR;
         bool cold = false;
         for (int e = 0; e < n_as; ++e) {
             const int rows = matrix_row_counts[e];
@@ -10166,7 +10179,8 @@ static int hmx_mm_op_matmul_id(
                 cold |= rows > 0;
                 continue;
             }
-            if (!w8_projection_set(octx, mmctx, kparams, act, n_weights, 0, rows, e, false)) {
+            if (rows <= paired) continue;
+            if (!w8_projection_set(octx, mmctx, kparams, act, n_weights, 0, rows, e, false, cached ? &cache : NULL)) {
                 return HTP_STATUS_INTERNAL_ERR;
             }
         }

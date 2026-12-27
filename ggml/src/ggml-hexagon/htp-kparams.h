@@ -38,9 +38,7 @@
 #include <utility>
 
 // Init-time kernel solver options populated from ggml_hexagon_config at backend init.
-extern uint8_t opt_w8a8_group_tiles;
-extern bool opt_w8a8_fwht;
-extern bool opt_w8a8_moe;
+extern struct ggml_hexagon_int_hmx_config opt_int_hmx;
 extern bool opt_hmx_smallm_pipeline;
 extern bool opt_disable_vec_dot_32x4;
 extern int  opt_q4_fa_numerics;

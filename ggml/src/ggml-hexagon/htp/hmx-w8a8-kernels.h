@@ -209,21 +209,17 @@ static __attribute__((always_inline)) inline void hmx_w8a8_fwht32_s345_store(
         HVX_Vector * restrict v_l1_w,
         int shift) {
     const HVX_Vector v_one_s8 = Q6_Vb_vsplat_R(1);
-#if __HVX_ARCH__ >= 79
     const HVX_Vector v_one_h  = Q6_Vh_vsplat_R(1);
-#endif
     hmx_w8a8_fwht8_i16_inplace(lo);
     hmx_w8a8_fwht8_i16_inplace(hi);
     #pragma unroll
     for (int t = 0; t < 8; ++t) {
-#if __HVX_ARCH__ >= 79
         // Alternate half-up (even t) and half-down (odd t) ties to avoid systematic rounding bias.
         HVX_Vector v_hi = (t & 1) ? Q6_Vh_vsub_VhVh(hi[t], v_one_h) : hi[t];
         HVX_Vector v_lo = (t & 1) ? Q6_Vh_vsub_VhVh(lo[t], v_one_h) : lo[t];
+#if __HVX_ARCH__ >= 79
         HVX_Vector v_W  = Q6_Vb_vasr_VhVhR_rnd_sat(v_hi, v_lo, shift);
 #else
-        HVX_Vector v_hi = hi[t];
-        HVX_Vector v_lo = lo[t];
         #pragma unroll
         for (int s = 0; s < 8 - shift; ++s) {
             v_hi = Q6_Vh_vadd_VhVh_sat(v_hi, v_hi);
@@ -268,29 +264,6 @@ static __attribute__((always_inline)) inline void hmx_w8a8_rescale_pair_wb_ex(
         Q6_Vh_vasr_VhR(Q6_V_lo_W(vp1), 4), Q6_Vh_vasr_VhR(Q6_V_hi_W(vp1), 4),
         &fwht_lo[2 * pair_idx + 1], &fwht_hi[2 * pair_idx + 1]);
 }
-
-#if __HVX_ARCH__ >= 81
-static inline void hmx_pack_hf_quad_to_u8_cm_pair(
-        uint8_t * restrict tile_base,
-        uint32_t kt,
-        uint32_t rg,
-        HVX_Vector hf0,
-        HVX_Vector hf1,
-        HVX_Vector hf2,
-        HVX_Vector hf3) {
-    const HVX_Vector v_zp_u8   = Q6_Vb_vsplat_R(0x80);
-    const HVX_Vector v_min_u8b = Q6_Vb_vsplat_R(1);
-
-    HVX_Vector     vb01 = Q6_Vb_vpack_VhVh_sat(Q6_Vh_equals_Vhf_rnd(hf1), Q6_Vh_equals_Vhf_rnd(hf0));
-    HVX_Vector     vb23 = Q6_Vb_vpack_VhVh_sat(Q6_Vh_equals_Vhf_rnd(hf3), Q6_Vh_equals_Vhf_rnd(hf2));
-    HVX_VectorPair w_u8 = Q6_W_vdeal_VVR(vb23, vb01, -32);
-
-    ((HVX_Vector *) (tile_base + (size_t) (kt + 0) * HTP_MM_HMX_TILE_SIZE))[rg] =
-        Q6_Vub_vmax_VubVub(Q6_V_vxor_VV(Q6_V_lo_W(w_u8), v_zp_u8), v_min_u8b);
-    ((HVX_Vector *) (tile_base + (size_t) (kt + 1) * HTP_MM_HMX_TILE_SIZE))[rg] =
-        Q6_Vub_vmax_VubVub(Q6_V_vxor_VV(Q6_V_hi_W(w_u8), v_zp_u8), v_min_u8b);
-}
-#endif
 
 // Quantize four aligned rows of an even number of 32-K tiles.
 static __attribute__((noinline)) void w8_quantize_quad(
@@ -356,25 +329,8 @@ static __attribute__((noinline)) void w8_quantize_quad(
     HVX_Vector v_inv2 = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VsfVsf(vmax2, v_eps), hvx_vec_mul_f32_f32(hvx_vec_inverse_f32(vmax2), v_127), Q6_V_vzero());
     HVX_Vector v_inv3 = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VsfVsf(vmax3, v_eps), hvx_vec_mul_f32_f32(hvx_vec_inverse_f32(vmax3), v_127), Q6_V_vzero());
 
-#if __HVX_ARCH__ >= 81
-    for (uint32_t step = 0; step < tiles / 2; ++step) {
-        const uint32_t off = step * 64;
-        HVX_Vector hf0 = Q6_Vh_vdeal_Vh(Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(
-            Q6_Vqf32_vmpy_VsfVsf(hvx_vmem(p0_base + off + 32), v_inv0),
-            Q6_Vqf32_vmpy_VsfVsf(hvx_vmem(p0_base + off + 0),  v_inv0))));
-        HVX_Vector hf1 = Q6_Vh_vdeal_Vh(Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(
-            Q6_Vqf32_vmpy_VsfVsf(hvx_vmem(p1_base + off + 32), v_inv1),
-            Q6_Vqf32_vmpy_VsfVsf(hvx_vmem(p1_base + off + 0),  v_inv1))));
-        HVX_Vector hf2 = Q6_Vh_vdeal_Vh(Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(
-            Q6_Vqf32_vmpy_VsfVsf(hvx_vmem(p2_base + off + 32), v_inv2),
-            Q6_Vqf32_vmpy_VsfVsf(hvx_vmem(p2_base + off + 0),  v_inv2))));
-        HVX_Vector hf3 = Q6_Vh_vdeal_Vh(Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(
-            Q6_Vqf32_vmpy_VsfVsf(hvx_vmem(p3_base + off + 32), v_inv3),
-            Q6_Vqf32_vmpy_VsfVsf(hvx_vmem(p3_base + off + 0),  v_inv3))));
-
-        hmx_pack_hf_quad_to_u8_cm_pair(tile_dst_base, step * 2, rg, hf0, hf1, hf2, hf3);
-    }
-#else
+    // Keep the product at full precision through the integer conversion.
+    // A half-precision intermediate can round across an A8 bin boundary.
     const HVX_Vector v_min_u8  = Q6_Vh_vsplat_R(1);
     const HVX_Vector v_max_u8  = Q6_Vh_vsplat_R(255);
 
@@ -396,17 +352,18 @@ static __attribute__((noinline)) void w8_quantize_quad(
 
         ((HVX_Vector *) (tile_dst_base + (size_t) kt * HTP_MM_HMX_TILE_SIZE))[rg] = v_u8;
     }
-#endif
 }
 
 static inline HVX_VectorPair hvx_w8a8_fwht_stage_pair(HVX_Vector v0, HVX_Vector v1, int32_t b) {
+    // Untyped shuffles must only see IEEE lanes. Materialize each butterfly
+    // before the next shuffle so HVX cannot lose the extended QF exponent.
     HVX_VectorPair p = Q6_W_vshuff_VVR(v1, v0, b);
-    HVX_Vector s = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(p), Q6_V_hi_W(p));
-    HVX_Vector d = Q6_Vqf32_vsub_Vqf32Vqf32(Q6_V_lo_W(p), Q6_V_hi_W(p));
+    HVX_Vector s = hvx_vec_add_f32_f32(Q6_V_lo_W(p), Q6_V_hi_W(p));
+    HVX_Vector d = hvx_vec_sub_f32_f32(Q6_V_lo_W(p), Q6_V_hi_W(p));
     return Q6_W_vshuff_VVR(d, s, b);
 }
 
-static inline HVX_VectorPair hvx_w8a8_fwht32_pair_qf(HVX_Vector v0, HVX_Vector v1) {
+static inline HVX_VectorPair hvx_w8a8_fwht32_pair_f32(HVX_Vector v0, HVX_Vector v1) {
     HVX_VectorPair p;
     p = hvx_w8a8_fwht_stage_pair(v0, v1, 4);
     p = hvx_w8a8_fwht_stage_pair(Q6_V_lo_W(p), Q6_V_hi_W(p), 8);
