@@ -299,12 +299,12 @@ object LocalServerChatClient {
         readTimeoutMs: Int = DEFAULT_STREAM_READ_TIMEOUT_MS,
         ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
         onEvent: suspend (StreamEvent) -> Unit,
-    ): StreamEvent.Completed {
+    ): StreamEvent.Completed = withCancellationRaceBoundary {
         val url = buildLoopbackUrl(host, port, PATH_CHAT_COMPLETIONS)
         val cleanToken = sanitizeHeaderValue(internalToken)
         val bodyBytes = serializeChatRequest(request).toByteArray(StandardCharsets.UTF_8)
 
-        return withContext(ioDispatcher) {
+        withContext(ioDispatcher) {
             currentCoroutineContext().ensureActive()
             val conn = (url.openConnection(Proxy.NO_PROXY) as HttpURLConnection).apply {
                 requestMethod = "POST"
@@ -385,7 +385,7 @@ object LocalServerChatClient {
                 }
             } catch (e: CancellationException) {
                 throw e
-            } catch (e: IOException) {
+            } catch (e: Exception) {
                 currentCoroutineContext().ensureActive()
                 throw e
             } finally {

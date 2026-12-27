@@ -3,9 +3,11 @@ package com.mobiinfer.demo
 import com.mobiinfer.demo.imagegen.ImageTool
 import com.sun.net.httpserver.HttpServer
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -311,6 +313,56 @@ class LocalServerChatClientTest {
     @Test
     fun imageContinuationRoundTripsEmojiAndJoinedSequence() {
         assertNull(checkEmojiContinuation("😳💕👩🏽‍💻", "data: [DONE]"))
+    }
+
+    @Test
+    fun sse500RaisedAfterParentCancellationBecomesCancellationAtFlowBoundary() = runBlocking {
+        val childJob = AtomicReference<Job?>()
+        val observed = AtomicReference<Throwable?>()
+        val reader = object : BufferedReader(
+            StringReader(
+                "event: error\n" +
+                    "data: {\"code\":500,\"message\":\"synthetic failure\"}\n\n"
+            )
+        ) {
+            override fun readLine(): String? {
+                val line = super.readLine()
+                if (line.isNullOrEmpty()) {
+                    childJob.get()?.cancel()
+                }
+                return line
+            }
+        }
+
+        val deferred = async(Dispatchers.Default) {
+            childJob.set(coroutineContext[Job])
+            try {
+                withCancellationRaceBoundary {
+                    LocalServerChatClient.parseSseStream(reader) {}
+                }
+            } catch (ce: CancellationException) {
+                observed.set(ce)
+                throw ce
+            } catch (failure: Exception) {
+                observed.set(failure)
+                throw failure
+            }
+        }
+
+        try {
+            deferred.await()
+            fail("Expected CancellationException from the cancelled SSE boundary")
+        } catch (e: CancellationException) {
+            val boundaryFailure = observed.get()
+            assertTrue(boundaryFailure is CancellationException)
+            assertTrue(boundaryFailure?.cause is LocalServerChatClient.LocalServerHttpException)
+            assertEquals(
+                500,
+                (boundaryFailure?.cause as LocalServerChatClient.LocalServerHttpException).statusCode,
+            )
+        } finally {
+            deferred.cancel()
+        }
     }
 
     private fun checkEmojiContinuation(
