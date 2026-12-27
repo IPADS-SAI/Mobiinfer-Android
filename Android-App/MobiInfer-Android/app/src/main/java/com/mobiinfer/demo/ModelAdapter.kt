@@ -529,6 +529,7 @@ class ModelAdapter(
                 val tierState = states[tier.id]?.state ?: ModelRowState.NOT_DOWNLOADED
                 val baseLabel = ModelFamilyGroup.resolveTierLabel(ctx, tier)
                 val isActive = tier.id == activeTier.id
+                val isSelectedTier = tier.id == currentSelectedId
                 val isWarnTier = tier.retired || tierState == ModelRowState.UPDATE_AVAILABLE
                 val isReadyTier = !tier.retired && tierState == ModelRowState.READY
 
@@ -548,7 +549,7 @@ class ModelAdapter(
                     textStartPadding = 2f * density
                     textEndPadding = 2f * density
                     when {
-                        isWarnTier && isActive -> {
+                        isWarnTier && isSelectedTier -> {
                             chipBackgroundColor = warnActiveBg
                             setTextColor(warnText)
                             chipStrokeColor = warnActiveStroke
@@ -560,9 +561,9 @@ class ModelAdapter(
                             setTextColor(warnText)
                             chipStrokeColor = warnInactiveStroke
                             chipStrokeWidth = kotlin.math.round(1f * density).coerceAtLeast(1f)
-                            setTypeface(null, Typeface.NORMAL)
+                            setTypeface(null, if (isActive) Typeface.BOLD else Typeface.NORMAL)
                         }
-                        isReadyTier && isActive -> {
+                        isReadyTier && isSelectedTier -> {
                             chipBackgroundColor = readyActiveBg
                             setTextColor(readyText)
                             chipStrokeColor = readyActiveStroke
@@ -574,13 +575,20 @@ class ModelAdapter(
                             setTextColor(readyText)
                             chipStrokeColor = readyInactiveStroke
                             chipStrokeWidth = kotlin.math.round(1f * density).coerceAtLeast(1f)
-                            setTypeface(null, Typeface.NORMAL)
+                            setTypeface(null, if (isActive) Typeface.BOLD else Typeface.NORMAL)
                         }
-                        isActive -> {
+                        isSelectedTier -> {
                             chipBackgroundColor = activeBg
                             setTextColor(activeText)
                             chipStrokeColor = activeStroke
                             chipStrokeWidth = kotlin.math.round(1.2f * density).coerceAtLeast(1f)
+                            setTypeface(null, Typeface.BOLD)
+                        }
+                        isActive -> {
+                            chipBackgroundColor = activeBg
+                            setTextColor(activeText)
+                            chipStrokeColor = inactiveStroke
+                            chipStrokeWidth = kotlin.math.round(1f * density).coerceAtLeast(1f)
                             setTypeface(null, Typeface.BOLD)
                         }
                         else -> {
