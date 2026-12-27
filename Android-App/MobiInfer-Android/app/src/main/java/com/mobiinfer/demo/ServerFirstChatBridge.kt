@@ -42,6 +42,8 @@ internal class ServerFirstChatBridge {
     private var systemPrompt: String? = null
     private var toolSchemasJson: String? = null
     private val history: MutableList<LocalServerChatClient.ChatMessage> = mutableListOf()
+    @Volatile
+    private var committedTurnsPresent: Boolean = false
     private val pendingImageDataUris: MutableList<String> = mutableListOf()
     private var nextToolCallSeq: Int = 1
 
@@ -71,7 +73,7 @@ internal class ServerFirstChatBridge {
         pendingImageDataUris.clear()
     }
 
-    fun hasCommittedTurns(): Boolean = history.isNotEmpty()
+    fun hasCommittedTurns(): Boolean = committedTurnsPresent
 
     fun hasAnyImagesInConversation(): Boolean =
         pendingImageDataUris.isNotEmpty() ||
@@ -81,6 +83,7 @@ internal class ServerFirstChatBridge {
         if (clearSystemPrompt) systemPrompt = null
         if (clearToolSchemas) toolSchemasJson = null
         history.clear()
+        committedTurnsPresent = false
         pendingImageDataUris.clear()
     }
 
@@ -90,6 +93,7 @@ internal class ServerFirstChatBridge {
      */
     fun restoreTurns(turns: List<Pair<ChatHistoryTurn, List<ByteArray>>>) {
         history.clear()
+        committedTurnsPresent = false
         pendingImageDataUris.clear()
         for ((turn, images) in turns) {
             when (turn.role) {
@@ -104,6 +108,7 @@ internal class ServerFirstChatBridge {
                 }
             }
         }
+        committedTurnsPresent = history.isNotEmpty()
     }
 
     /**
@@ -157,6 +162,7 @@ internal class ServerFirstChatBridge {
                 history.add(LocalServerChatClient.ChatMessage.Assistant(content = resultText))
             }
         }
+        committedTurnsPresent = history.isNotEmpty()
     }
 
     /**
@@ -248,6 +254,7 @@ internal class ServerFirstChatBridge {
                 toolCalls = toolCalls,
             )
         )
+        committedTurnsPresent = true
     }
 
     /**

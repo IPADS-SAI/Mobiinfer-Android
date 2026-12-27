@@ -1,11 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- Qwen4-35B-A3B Pure-NPU 5-Stufen Zero-K-Quant Modellbeschreibungen -->
-    <string name="model_desc_qwen4_iq2_nl_g16">Pure-NPU HQ2_NL_G16 schnell: Zero-K-Quant + DFlashSpine + Vision, geringster RAM-Bedarf.</string>
-    <string name="model_desc_qwen4_mix23">Pure-NPU Mix23 Hybrid: 28 HQ2- + 12 HQ3-Expertenschichten + DFlashSpine + Vision.</string>
-    <string name="model_desc_qwen4_iq3_nl_g16">Pure-NPU HQ3_NL_G16 empfohlen: Zero-K-Quant + DFlashSpine + Vision, FP16-nahe Präzision.</string>
-    <string name="model_desc_qwen4_iq4_nl">Pure-NPU HQ4_NL hoch: Zero-K-Quant + DFlashSpine + Vision, ideal für 16 GB+ RAM.</string>
-    <string name="model_desc_qwen4_iq5_nl_g16">Pure-NPU HQ5_NL_G16 Flaggschiff: Zero-K-Quant + DFlashSpine + Vision, Max IQ für 16 GB+ RAM.</string>
+    <!-- Qwen4-35B-A3B H-Quant 5-Stufen Modellbeschreibungen -->
+    <string name="model_desc_qwen4_iq2_nl_g16">Eigenentwickelte NPU-optimierte H-Quant-2-Bit-Quantisierung + eigenes DFlashSpine-Speculative-Decoding + Vision; am schnellsten &amp; RAM-sparendsten.</string>
+    <string name="model_desc_qwen4_mix23">Eigenentwickelter NPU-optimierter H-Quant-2/3-Bit-Hybrid (28 HQ2- + 12 HQ3-Schichten) + eigenes DFlashSpine-Speculative-Decoding + Vision.</string>
+    <string name="model_desc_qwen4_iq3_nl_g16">Eigenentwickelte NPU-optimierte H-Quant-3-Bit-Quantisierung + eigenes DFlashSpine-Speculative-Decoding + Vision; FP16-nahe Präzision.</string>
+    <string name="model_desc_qwen4_iq4_nl">Eigenentwickelte NPU-optimierte H-Quant-4-Bit-Quantisierung + eigenes DFlashSpine-Speculative-Decoding + Vision; ideal für 16 GB+ RAM.</string>
+    <string name="model_desc_qwen4_iq5_nl_g16">Eigenentwickelte NPU-optimierte H-Quant-5-Bit-Quantisierung + eigenes DFlashSpine-Speculative-Decoding + Vision; Max IQ für 16 GB+ RAM.</string>
 
     <!-- Pure-NPU Quantisierungsstufen-Labels -->
     <string name="model_tier_iq2_pure_npu">HQ2 Schnell</string>

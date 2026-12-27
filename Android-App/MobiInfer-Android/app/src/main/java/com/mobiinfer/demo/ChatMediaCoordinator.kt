@@ -55,6 +55,7 @@ internal class ChatMediaCoordinator(
     private val onRefreshSendButtonState: () -> Unit,
     private val onScrollToBottom: () -> Unit,
     private val onPersistConversation: () -> Unit,
+    private val onPrepareFirstTurnContextIfNeeded: suspend () -> Unit,
     private val onSendPrompt: (
         userMsg: String,
         userMessageAlreadyAdded: Boolean,
@@ -363,6 +364,7 @@ internal class ChatMediaCoordinator(
                     }
                 }
 
+                onPrepareFirstTurnContextIfNeeded()
                 engine.resetPerformanceStats()
                 val prefillStartNs = System.nanoTime()
                 engine.prefillImage(

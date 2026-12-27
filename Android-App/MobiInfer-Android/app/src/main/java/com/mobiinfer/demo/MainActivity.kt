@@ -365,6 +365,7 @@ class MainActivity : AppCompatActivity() {
             onRefreshSendButtonState = ::refreshSendButtonState,
             onScrollToBottom = { scrollToBottom() },
             onPersistConversation = ::persistCurrentConversation,
+            onPrepareFirstTurnContextIfNeeded = ::prepareFirstTurnContextBeforeImagePrefill,
             onSendPrompt = { userMsg, userMessageAlreadyAdded, attachedDoc, promptOverride ->
                 sendPrompt(
                     userMsg = userMsg,
@@ -395,6 +396,8 @@ class MainActivity : AppCompatActivity() {
             engineProvider = { engine },
             nextMessageId = { messageIdCounter++ },
             contextRefreshJobProvider = { contextRefreshJob },
+            isPendingRestore = { pendingRestore },
+            onClearPendingRestore = { pendingRestore = false },
             isImageMode = ::isImageMode,
             isBusy = ::isBusy,
             onEnableInput = ::enableInput,
@@ -1089,9 +1092,33 @@ class MainActivity : AppCompatActivity() {
         drawerLayout.closeDrawers()
     }
 
+    private suspend fun prepareFirstTurnContextBeforeImagePrefill() {
+        contextRefreshJob?.join()
+        if (!::engine.isInitialized || !engine.isReady) return
+        val isFirstUserTurn = withContext(Dispatchers.Main) {
+            messages.count { it is ChatMessage.UserMessage } <= 1
+        }
+        val needsReset = ChatPromptExecutionCoordinator.shouldResetContextBeforeFirstTurn(
+            isFirstUserTurn = isFirstUserTurn,
+            resetStatsForTextOnlyTurn = true,
+            appliedSystemPrompt = engine.appliedSystemPrompt,
+            expectedSystemPrompt = expectedChatSystemPrompt(),
+            hasCommittedTurns = engine.hasCommittedConversationTurns,
+            pendingRestore = pendingRestore,
+        )
+        if (!needsReset) return
+        val toolEnabled = LlamaEngine.isImageToolEnabled(applicationContext)
+        if (agentToolsCoordinator.isAnyToolEnabled()) {
+            agentToolsCoordinator.syncAndDiscoverEnabledMcpServers()
+        }
+        val toolSchemas = agentToolsCoordinator.composeToolSchemasJson(toolEnabled)
+        engine.resetContextWithSystemPrompt(chatSystemPrompt(), toolEnabled, toolSchemas)
+        withContext(Dispatchers.Main) { pendingRestore = false }
+    }
+
     private fun clearEngineContext() {
-        if (!::engine.isInitialized ||
-            engine.state.value !is LlamaState.ModelReady ||
+        if (!::engine.isInitialized) return
+        if (engine.state.value !is LlamaState.ModelReady ||
             !MainActivityLifecycleGuard.shouldRunObserverContextSync(
                 engineIsReady = engine.isReady,
                 engineLoadedModelId = loadedModelId,
@@ -1102,28 +1129,37 @@ class MainActivity : AppCompatActivity() {
                 navigatingInternalActivity = navigatingInternalActivity,
                 settingsChatSetupPending = engine.hasPendingSettingsChatSetup,
             )
-        ) return
+        ) {
+            pendingRestore = true
+            return
+        }
         val prev = contextRefreshJob
         enableInput(false)
         contextRefreshJob = lifecycleScope.launch(Dispatchers.IO) {
             val selfJob = coroutineContext[Job]
             try {
                 prev?.join()
-                if (!engine.isReady) return@launch
+                if (!engine.isReady) {
+                    withContext(NonCancellable + Dispatchers.Main) { pendingRestore = true }
+                    return@launch
+                }
                 val toolEnabled = LlamaEngine.isImageToolEnabled(applicationContext)
                 if (agentToolsCoordinator.isAnyToolEnabled()) {
                     agentToolsCoordinator.syncAndDiscoverEnabledMcpServers()
                 }
                 val toolSchemas = agentToolsCoordinator.composeToolSchemasJson(toolEnabled)
                 engine.resetContextWithSystemPrompt(chatSystemPrompt(), toolEnabled, toolSchemas)
+                withContext(NonCancellable + Dispatchers.Main) { pendingRestore = false }
                 CriticalLog.log("chat", "context cleared and system prompt re-applied")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: DualStackBusyException) {
                 Log.i(TAG, "Deferring clearContext while image stack is busy: ${e.message}")
+                withContext(NonCancellable + Dispatchers.Main) { pendingRestore = true }
             } catch (e: Exception) {
                 Log.w(TAG, "clearContext failed", e)
                 CriticalLog.log("chat", "clearContext failed: ${e.javaClass.simpleName}")
+                withContext(NonCancellable + Dispatchers.Main) { pendingRestore = true }
             } finally {
                 withContext(NonCancellable + Dispatchers.Main) {
                     if (contextRefreshJob === selfJob) {

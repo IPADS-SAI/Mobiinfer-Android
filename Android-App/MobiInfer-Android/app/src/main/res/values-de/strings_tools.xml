@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <!-- Section & status -->
-    <string name="agent_tools_title">Agenten-Tools (Web &amp; MCP)</string>
+    <string name="agent_tools_title">Agenten-Tools (Experimentell)</string>
     <string name="agent_tools_state_off">Aus</string>
     <string name="agent_tools_state_active">%1$d aktiv</string>
     <string name="agent_tools_intro">Alle Netzwerk- und MCP-Tools sind standardmäßig deaktiviert. Aktivieren Sie nur Benötigtes.</string>

@@ -41,6 +41,8 @@ internal class ChatPromptExecutionCoordinator(
     private val engineProvider: () -> LlamaEngine,
     private val nextMessageId: () -> Long,
     private val contextRefreshJobProvider: () -> Job?,
+    private val isPendingRestore: () -> Boolean,
+    private val onClearPendingRestore: () -> Unit,
     private val isImageMode: () -> Boolean,
     private val isBusy: () -> Boolean,
     private val onEnableInput: (Boolean) -> Unit,
@@ -74,6 +76,25 @@ internal class ChatPromptExecutionCoordinator(
 
         internal fun shouldExcludeUserOnError(responseEmpty: Boolean, error: Throwable): Boolean =
             responseEmpty || ServerFirstChatBridge.isContextOverflowError(error)
+
+        /**
+         * Determines whether the engine must perform a full conversation reset before
+         * sending the first turn of a new chat. Covers both stale system prompts and
+         * any deferred/skipped previous-conversation reset (`hasCommittedTurns` or
+         * `pendingRestore`) so prior conversation turns can never bleed into a fresh chat.
+         */
+        internal fun shouldResetContextBeforeFirstTurn(
+            isFirstUserTurn: Boolean,
+            resetStatsForTextOnlyTurn: Boolean,
+            appliedSystemPrompt: String?,
+            expectedSystemPrompt: String,
+            hasCommittedTurns: Boolean,
+            pendingRestore: Boolean,
+        ): Boolean {
+            if (!isFirstUserTurn) return false
+            if (hasCommittedTurns || pendingRestore) return true
+            return resetStatsForTextOnlyTurn && appliedSystemPrompt != expectedSystemPrompt
+        }
     }
 
     fun submitMessages(scrollToEnd: Boolean) {
@@ -262,21 +283,27 @@ internal class ChatPromptExecutionCoordinator(
             var imageCall: ImageTool.Call? = null
             try {
                 pendingRefresh?.join()
-                if (resetStatsForTextOnlyTurn && isFirstUserTurn && engine.isReady) {
-                    val expected = expectedChatSystemPrompt()
-                    if (engine.appliedSystemPrompt != expected) {
-                        try {
-                            val toolEnabled = LlamaEngine.isImageToolEnabled(appCtx)
-                            if (agentToolsCoordinator.isAnyToolEnabled()) {
-                                agentToolsCoordinator.syncAndDiscoverEnabledMcpServers()
-                            }
-                            val toolSchemas = agentToolsCoordinator.composeToolSchemasJson(toolEnabled)
-                            engine.resetContextWithSystemPrompt(chatSystemPrompt(), toolEnabled, toolSchemas)
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (e: Exception) {
-                            Log.w(TAG, "Failed to refresh stale system prompt before send", e)
+                if (engine.isReady && shouldResetContextBeforeFirstTurn(
+                        isFirstUserTurn = isFirstUserTurn,
+                        resetStatsForTextOnlyTurn = resetStatsForTextOnlyTurn,
+                        appliedSystemPrompt = engine.appliedSystemPrompt,
+                        expectedSystemPrompt = expectedChatSystemPrompt(),
+                        hasCommittedTurns = engine.hasCommittedConversationTurns,
+                        pendingRestore = isPendingRestore(),
+                    )
+                ) {
+                    try {
+                        val toolEnabled = LlamaEngine.isImageToolEnabled(appCtx)
+                        if (agentToolsCoordinator.isAnyToolEnabled()) {
+                            agentToolsCoordinator.syncAndDiscoverEnabledMcpServers()
                         }
+                        val toolSchemas = agentToolsCoordinator.composeToolSchemasJson(toolEnabled)
+                        engine.resetContextWithSystemPrompt(chatSystemPrompt(), toolEnabled, toolSchemas)
+                        withContext(Dispatchers.Main) { onClearPendingRestore() }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Failed to reset/refresh context before first turn", e)
                     }
                 }
                 if (!engine.isReady) {

@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <!-- Section & status -->
-    <string name="agent_tools_title">代理工具（網路與 MCP）</string>
+    <string name="agent_tools_title">代理工具（實驗性質）</string>
     <string name="agent_tools_state_off">已關閉</string>
     <string name="agent_tools_state_active">已啟用 %1$d 項</string>
     <string name="agent_tools_intro">所有網路與 MCP 工具預設關閉，僅依需求手動啟用。</string>

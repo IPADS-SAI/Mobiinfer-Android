@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <!-- Section & status -->
-    <string name="agent_tools_title">智能体工具（联网与 MCP）</string>
+    <string name="agent_tools_title">智能体工具（实验性质）</string>
     <string name="agent_tools_state_off">已关闭</string>
     <string name="agent_tools_state_active">已启用 %1$d 项</string>
     <string name="agent_tools_intro">所有联网与 MCP 工具默认关闭，仅按需手动开启。</string>

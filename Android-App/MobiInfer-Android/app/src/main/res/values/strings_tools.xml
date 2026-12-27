@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <!-- Section & status -->
-    <string name="agent_tools_title">Agent Tools (Web &amp; MCP)</string>
+    <string name="agent_tools_title">Agent Tools (Experimental)</string>
     <string name="agent_tools_state_off">Off</string>
     <string name="agent_tools_state_active">%1$d active</string>
     <string name="agent_tools_intro">All network and MCP tools are off by default. Enable only what you need.</string>
