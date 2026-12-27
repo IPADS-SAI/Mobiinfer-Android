@@ -30,7 +30,6 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
-import androidx.recyclerview.widget.SimpleItemAnimator
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.button.MaterialButtonToggleGroup
 import com.google.android.material.textfield.TextInputEditText
@@ -1255,7 +1254,9 @@ class ModelManagerActivity : AppCompatActivity() {
             override fun canScrollVertically(): Boolean = false
         }
         recyclerModels.adapter = modelAdapter
-        (recyclerModels.itemAnimator as? SimpleItemAnimator)?.supportsChangeAnimations = false
+        // ExpandedRecyclerView sits inside an outer ScrollView and renders a static
+        // catalog list; disabling item animations avoids residual move/change jitter.
+        recyclerModels.itemAnimator = null
         recyclerModels.isNestedScrollingEnabled = false
         recyclerModels.overScrollMode = View.OVER_SCROLL_NEVER
         recyclerModels.setHasFixedSize(false)

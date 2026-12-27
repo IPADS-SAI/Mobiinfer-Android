@@ -734,8 +734,8 @@
     <string name="crash_upload_failed_toast">日志上传失败：%1$s（下次启动可重试）</string>
 
     <!-- One-time first-launch notice for Xiaomi / HyperOS devices -->
-    <string name="xiaomi_npu_mmap_notice_title">小米设备使用提示</string>
-    <string name="xiaomi_npu_mmap_notice_message">小米系统对 NPU 内存映射大小有限制，使用过程中可能会闪退。\n\n已为您默认关闭“弹性扩缩容”以提升稳定性；如仍遇到闪退，可在模型管理中适当调低内存预算或上下文长度。</string>
+    <string name="xiaomi_npu_mmap_notice_title">小米 / 红米设备兼容性提示</string>
+    <string name="xiaomi_npu_mmap_notice_message">检测到当前为小米 / 红米 / POCO（HyperOS / MIUI）设备。\n\n由于小米系统底层对高通 NPU 内存映射（FastRPC / DMA 缓冲区）存在较严格限制，目前多数小米机型在运行端侧 NPU 大模型时可能无法正常加载或频繁闪退，暂时无法保证可用。\n\n我们正在持续排查适配；如仍想尝试，可优先体验较小模型（如 MiniCPM5-15B 或 Qwen3-VL-4B），并在模型配置中适当调低内存预算与上下文长度。</string>
     <string name="xiaomi_npu_mmap_notice_ok">我知道了</string>
 
     <!-- One-time first-launch compatibility notice for Snapdragon 8 Gen 1 / 2 / 3 devices -->
@@ -748,6 +748,11 @@
     <string name="legacy_snapdragon_chip_8_gen_2">骁龙 8 Gen 2 / SM8550</string>
     <string name="legacy_snapdragon_chip_8s_gen_3">骁龙 8s Gen 3 / SM8635</string>
     <string name="legacy_snapdragon_chip_8_gen_3">骁龙 8 Gen 3 / SM8650</string>
+
+    <!-- One-time first-launch notice for non-Snapdragon / non-HTP devices -->
+    <string name="non_npu_device_notice_title">非骁龙旗舰 NPU 设备提示</string>
+    <string name="non_npu_device_notice_message">当前设备（%1$s）未检测到受支持的高通 Hexagon NPU，应用将自动使用 Vulkan GPU / CPU 模式运行。\n\n推理速度会明显慢于骁龙旗舰 NPU 平台，且不支持 NPU 文生图；建议在模型配置中优先选择较小模型（如 Qwen3-VL-4B）以获得更流畅的体验。</string>
+    <string name="non_npu_device_notice_ok">我知道了</string>
 
     <!-- Text isolation, dynamic parameter hints, and structured engine errors -->
     <string name="language_toggle_label">中文</string>

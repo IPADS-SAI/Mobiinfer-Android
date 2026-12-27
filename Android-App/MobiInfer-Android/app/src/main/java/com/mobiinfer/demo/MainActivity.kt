@@ -757,9 +757,12 @@ class MainActivity : AppCompatActivity() {
                 LlamaEngine.backendProbedFlow,
                 LlamaEngine.htpLoadRejectedFlow,
                 LlamaEngine.htpProbeCrashedFallbackFlow,
-            ) { _, _, _ -> Unit }.collect {
+            ) { probed, _, _ -> probed }.collect { probed ->
                 val index = chatAdapter.currentList.indexOfFirst { it is ChatMessage.WelcomeCard }
                 if (index >= 0) chatAdapter.notifyItemChanged(index)
+                if (probed) {
+                    deviceCompatibilityNotices.maybeShowNotices()
+                }
             }
         }
         chatAdapter.setOnStopClick {
@@ -1093,10 +1096,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     private suspend fun prepareFirstTurnContextBeforeImagePrefill() {
-        contextRefreshJob?.join()
+        val pendingRefresh = withContext(Dispatchers.Main) { contextRefreshJob }
+        pendingRefresh?.join()
         if (!::engine.isInitialized || !engine.isReady) return
-        val isFirstUserTurn = withContext(Dispatchers.Main) {
-            messages.count { it is ChatMessage.UserMessage } <= 1
+        val (isFirstUserTurn, wasPendingRestore) = withContext(Dispatchers.Main) {
+            (messages.count { it is ChatMessage.UserMessage } <= 1) to pendingRestore
         }
         val needsReset = ChatPromptExecutionCoordinator.shouldResetContextBeforeFirstTurn(
             isFirstUserTurn = isFirstUserTurn,
@@ -1104,7 +1108,7 @@ class MainActivity : AppCompatActivity() {
             appliedSystemPrompt = engine.appliedSystemPrompt,
             expectedSystemPrompt = expectedChatSystemPrompt(),
             hasCommittedTurns = engine.hasCommittedConversationTurns,
-            pendingRestore = pendingRestore,
+            pendingRestore = wasPendingRestore,
         )
         if (!needsReset) return
         val toolEnabled = LlamaEngine.isImageToolEnabled(applicationContext)

@@ -334,4 +334,30 @@ class ModelFamilyGroupTest {
         assertEquals("CPU", ModelFamilyGroup.extractBackendBadge("Qwen3-VL-4B (Q4_K_M, CPU)"))
         assertNull(ModelFamilyGroup.extractBackendBadge("Qwen3-VL-4B (Q4_K_M)"))
     }
+
+    @Test
+    fun tierAndCardSelectionPolicyCommitsNonRetiredAndReadyRetiredModels() {
+        val activeModel = ModelInfo.availableModelsFor(RuntimeBackend.NPU_HEXAGON)
+            .first { !it.isImage && !it.retired }
+        val retiredModel = ModelInfo.availableModelsFor(
+            RuntimeBackend.NPU_HEXAGON,
+            includeInstalledRetired = { true },
+        ).first { !it.isImage && it.retired }
+
+        // Clicking any non-retired tier chip (downloaded or not) commits selection so
+        // the card and chip purple border consistently follow the user's tap.
+        for (state in ModelRowState.entries) {
+            assertTrue(
+                "Expected non-retired model in state $state to commit selection",
+                ModelAdapter.shouldCommitSelectionOnClick(activeModel, state),
+            )
+        }
+
+        // Retired tiers can only be selected when already fully present on disk.
+        assertTrue(ModelAdapter.shouldCommitSelectionOnClick(retiredModel, ModelRowState.READY))
+        assertFalse(ModelAdapter.shouldCommitSelectionOnClick(retiredModel, ModelRowState.NOT_DOWNLOADED))
+        assertFalse(ModelAdapter.shouldCommitSelectionOnClick(retiredModel, ModelRowState.PAUSED))
+        assertFalse(ModelAdapter.shouldCommitSelectionOnClick(retiredModel, ModelRowState.DOWNLOADING))
+        assertFalse(ModelAdapter.shouldCommitSelectionOnClick(retiredModel, ModelRowState.UPDATE_AVAILABLE))
+    }
 }

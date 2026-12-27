@@ -38,8 +38,9 @@ object ModelPrefsStore {
     // releases where elastic resize defaulted to true are switched off once without
     // clobbering a later manual opt-in.
     const val KEY_XIAOMI_ELASTIC_DEFAULT_MIGRATED = "xiaomi_elastic_default_v1_migrated"
-    const val KEY_XIAOMI_NPU_MMAP_NOTICE_SHOWN = "xiaomi_npu_mmap_notice_shown"
+    const val KEY_XIAOMI_NPU_MMAP_NOTICE_SHOWN = "xiaomi_npu_mmap_notice_v2_shown"
     const val KEY_LEGACY_SNAPDRAGON_NOTICE_SHOWN = "legacy_snapdragon_compat_notice_shown"
+    const val KEY_NON_NPU_NOTICE_SHOWN = "non_npu_compat_notice_shown"
     const val KEY_DMA_PACING = "htp_dma_pacing_foreground_enabled"
     const val KEY_KV_SNAPSHOT_ENABLED = "kv_snapshot_enabled"
     const val KEY_MODEL_SWITCHED = "model_switched"
@@ -215,6 +216,31 @@ object ModelPrefsStore {
 
     internal fun markLegacySnapdragonNoticeShown(preferences: SharedPreferences) {
         preferences.edit().putBoolean(KEY_LEGACY_SNAPDRAGON_NOTICE_SHOWN, true).apply()
+    }
+
+    fun shouldShowNonNpuDeviceNotice(context: Context): Boolean =
+        shouldShowNonNpuDeviceNotice(
+            preferences = prefs(context),
+            backendProbed = LlamaEngine.isBackendProbed(),
+            activeBackend = LlamaEngine.getActiveBackend(),
+        )
+
+    internal fun shouldShowNonNpuDeviceNotice(
+        preferences: SharedPreferences,
+        backendProbed: Boolean,
+        activeBackend: RuntimeBackend,
+        socModel: String = currentSocModel(),
+    ): Boolean =
+        backendProbed &&
+            !activeBackend.isHexagonNpu &&
+            detectLegacySnapdragonChip(socModel) == null &&
+            !preferences.getBoolean(KEY_NON_NPU_NOTICE_SHOWN, false)
+
+    fun markNonNpuDeviceNoticeShown(context: Context) =
+        markNonNpuDeviceNoticeShown(prefs(context))
+
+    internal fun markNonNpuDeviceNoticeShown(preferences: SharedPreferences) {
+        preferences.edit().putBoolean(KEY_NON_NPU_NOTICE_SHOWN, true).apply()
     }
 
     fun shouldShowXiaomiNpuMmapNotice(context: Context): Boolean =
