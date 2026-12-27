@@ -1717,6 +1717,37 @@ static void test_unified_prop_registry_snapshots() {
     }
 }
 
+
+static void test_decode_split_and_hybrid_stage2_defaults() {
+    // Exact 65% boundary for n_expert=256: 166/256 = 64.84% (<=65% ON) vs 167/256 = 65.23% (>65% hybrid Stage-2)
+    CHECK(mobiinfer::should_default_decode_split_io_overlap(true, 1, 166, 256, 8), "E=256 W=166 (64.8%%) enables decode split");
+    CHECK(!mobiinfer::should_default_hybrid_stage2_overlap(true, 1, 166, 256, 8), "E=256 W=166 keeps Stage-2 off");
+    CHECK(!mobiinfer::should_default_decode_split_io_overlap(true, 1, 167, 256, 8), "E=256 W=167 (65.2%%) disables partial decode split");
+    CHECK(mobiinfer::should_default_hybrid_stage2_overlap(true, 1, 167, 256, 8), "E=256 W=167 enables hybrid Stage-2");
+
+    // Partial-resident (W/E <= 65%, e.g. 16 GB SM8750 W=120..160)
+    CHECK(mobiinfer::should_default_decode_split_io_overlap(true, 1, 120, 256, 8), "W=120 enables decode split");
+    CHECK(mobiinfer::should_default_decode_split_io_overlap(true, 1, 160, 256, 8), "W=160 enables decode split");
+    CHECK(!mobiinfer::should_default_hybrid_stage2_overlap(true, 1, 120, 256, 8), "W=120 keeps Stage-2 off");
+
+    // High-residency (65% < W/E < 100%, e.g. 24 GB phones W=180..224)
+    CHECK(!mobiinfer::should_default_decode_split_io_overlap(true, 1, 180, 256, 8), "W=180 disables partial decode split");
+    CHECK(mobiinfer::should_default_hybrid_stage2_overlap(true, 1, 180, 256, 8), "W=180 enables hybrid Stage-2");
+    CHECK(mobiinfer::should_default_hybrid_stage2_overlap(true, 1, 224, 256, 8), "W=224 enables hybrid Stage-2");
+
+    // All-resident (W + prefetch >= E): neither
+    CHECK(!mobiinfer::should_default_decode_split_io_overlap(true, 1, 248, 256, 8), "all-resident disables decode split");
+    CHECK(!mobiinfer::should_default_hybrid_stage2_overlap(true, 1, 248, 256, 8), "all-resident disables hybrid Stage-2");
+
+    // Non-Qwen4 control, dual-HTP (n_htp=2), and prefetch=0: strictly disabled
+    CHECK(!mobiinfer::should_default_decode_split_io_overlap(false, 1, 166, 256, 8), "non-Qwen4 disables decode split");
+    CHECK(!mobiinfer::should_default_hybrid_stage2_overlap(false, 1, 167, 256, 8), "non-Qwen4 disables hybrid Stage-2");
+    CHECK(!mobiinfer::should_default_decode_split_io_overlap(true, 2, 166, 256, 8), "n_htp=2 disables decode split");
+    CHECK(!mobiinfer::should_default_hybrid_stage2_overlap(true, 2, 167, 256, 8), "n_htp=2 disables hybrid Stage-2");
+    CHECK(!mobiinfer::should_default_decode_split_io_overlap(true, 1, 166, 256, 0), "prefetch=0 disables decode split");
+    CHECK(!mobiinfer::should_default_hybrid_stage2_overlap(true, 1, 167, 256, 0), "prefetch=0 disables hybrid Stage-2");
+}
+
 int main() {
     test_qwen4_target_sync_default();
     test_hexagon_htp_arch_detection();
@@ -1744,6 +1775,8 @@ int main() {
     test_adsp_search_path_merge();
     test_openmp_blocktime_and_dense_cpu_policy();
     test_unified_prop_registry_snapshots();
+
+    test_decode_split_and_hybrid_stage2_defaults();
 
     std::printf("test-android-env-guard: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
