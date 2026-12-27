@@ -58,36 +58,19 @@ class MarkdownMathPlugin private constructor() : AbstractMarkwonPlugin() {
         // before slicing so unexpected listener orderings can never corrupt indices.
         if (builder.length != start + text.length) return
 
+        val widthHintPx = renderMaxWidthPx.get() ?: 0
         builder.removeFromEnd(start)
 
-        var cursor = 0
-        val n = text.length
-        while (cursor < n) {
-            val matchStart = text.indexOf(prefix, cursor)
-            if (matchStart < 0) {
-                builder.append(text, cursor, n)
-                break
-            }
-            if (matchStart > cursor) {
-                builder.append(text, cursor, matchStart)
-            }
-            val idStart = matchStart + prefix.length
-            val tokenEnd = text.indexOf('\uE001', idStart)
-            if (tokenEnd < 0) {
-                builder.append(text, matchStart, n)
-                break
-            }
-            val id = text.substring(idStart, tokenEnd).toIntOrNull()
-            val segment = if (id != null && id in extracted.segments.indices) {
-                extracted.segments[id]
-            } else {
-                null
-            }
-            if (segment != null) {
+        emitReplacedTokens(
+            text = text,
+            extracted = extracted,
+            appendPlain = { s, from, to -> builder.append(s, from, to) },
+            appendMath = { segment, isEndOfText ->
                 val spanStart = builder.length
-                // Keep original delimited LaTeX as the backing text so manual
-                // selection/copy and TalkBack read the real formula instead of PUA sentinels.
-                builder.append(segment.rawSource)
+                // Keep original delimited LaTeX as single-line backing text (strictly no \n/\r:
+                // Android StaticLayout splits paragraphs at every \n and would draw a ReplacementSpan
+                // once per embedded newline).
+                builder.append(sanitizeBackingText(segment.rawSource))
                 val spanEnd = builder.length
                 val ast = LatexMathParser.parse(segment.latex)
                 val span = LatexMathSpan(
@@ -95,9 +78,17 @@ class MarkdownMathPlugin private constructor() : AbstractMarkwonPlugin() {
                     node = ast,
                     isDisplay = segment.isDisplay,
                 )
+                if (widthHintPx > 0) {
+                    val effectiveMax = if (segment.inTable) {
+                        (widthHintPx * TABLE_CELL_WIDTH_RATIO).toInt().coerceAtLeast(MIN_TABLE_MATH_WIDTH_PX)
+                    } else {
+                        widthHintPx
+                    }
+                    span.setMaxWidthPx(effectiveMax)
+                }
                 builder.setSpan(span, spanStart, spanEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                 val isSoleParagraphLine = segment.standaloneParagraph &&
-                    tokenEnd + 1 == n &&
+                    isEndOfText &&
                     (spanStart == 0 || builder[spanStart - 1] == '\n')
                 if (isSoleParagraphLine) {
                     builder.setSpan(
@@ -107,15 +98,86 @@ class MarkdownMathPlugin private constructor() : AbstractMarkwonPlugin() {
                         Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
                     )
                 }
-            } else {
-                builder.append(text, matchStart, tokenEnd + 1)
-            }
-            cursor = tokenEnd + 1
-        }
+            },
+        )
     }
 
     companion object {
+        private const val TABLE_CELL_WIDTH_RATIO = 0.55f
+        private const val MIN_TABLE_MATH_WIDTH_PX = 96
+        private val NEWLINE_RUN_REGEX = Regex("[\\r\\n]+")
+        private val renderMaxWidthPx = ThreadLocal<Int?>()
+
         @JvmStatic
         fun create(): MarkdownMathPlugin = MarkdownMathPlugin()
+
+        /**
+         * Collapses embedded line breaks into single spaces so [LatexMathSpan]
+         * backing ranges never cross Android `StaticLayout` paragraph boundaries.
+         */
+        internal fun sanitizeBackingText(rawSource: String): String =
+            NEWLINE_RUN_REGEX.replace(rawSource, " ")
+
+        /**
+         * Scopes a max-width hint (in pixels) for the duration of a single
+         * `markwon.toMarkdown()` call so both top-level equations and table-cell
+         * equations are bounded even on initial ViewHolder bind (`textView.width == 0`).
+         */
+        internal fun <T> withRenderMaxWidth(maxWidthPx: Int, block: () -> T): T {
+            val prev = renderMaxWidthPx.get()
+            if (maxWidthPx > 0) {
+                renderMaxWidthPx.set(maxWidthPx)
+            } else {
+                renderMaxWidthPx.remove()
+            }
+            return try {
+                block()
+            } finally {
+                if (prev != null) {
+                    renderMaxWidthPx.set(prev)
+                } else {
+                    renderMaxWidthPx.remove()
+                }
+            }
+        }
+
+        internal fun emitReplacedTokens(
+            text: String,
+            extracted: MarkdownMathExtractor.ExtractedMarkdown,
+            appendPlain: (String, Int, Int) -> Unit,
+            appendMath: (MarkdownMathExtractor.MathSegment, Boolean) -> Unit,
+        ) {
+            val prefix = extracted.tokenPrefix
+            var cursor = 0
+            val n = text.length
+            while (cursor < n) {
+                val matchStart = text.indexOf(prefix, cursor)
+                if (matchStart < 0) {
+                    appendPlain(text, cursor, n)
+                    break
+                }
+                if (matchStart > cursor) {
+                    appendPlain(text, cursor, matchStart)
+                }
+                val idStart = matchStart + prefix.length
+                val tokenEnd = text.indexOf('\uE001', idStart)
+                if (tokenEnd < 0) {
+                    appendPlain(text, matchStart, n)
+                    break
+                }
+                val id = text.substring(idStart, tokenEnd).toIntOrNull()
+                val segment = if (id != null && id in extracted.segments.indices) {
+                    extracted.segments[id]
+                } else {
+                    null
+                }
+                if (segment != null) {
+                    appendMath(segment, tokenEnd + 1 == n)
+                } else {
+                    appendPlain(text, matchStart, tokenEnd + 1)
+                }
+                cursor = tokenEnd + 1
+            }
+        }
     }
 }

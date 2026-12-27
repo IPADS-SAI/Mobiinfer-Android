@@ -21,6 +21,7 @@ internal object MarkdownMathExtractor {
         val rawSource: String,
         val isDisplay: Boolean,
         val standaloneParagraph: Boolean,
+        val inTable: Boolean = false,
     )
 
     internal data class ExtractedMarkdown(
@@ -142,8 +143,9 @@ internal object MarkdownMathExtractor {
                             val latex = markdown.substring(i + 2, closeIdx).trim()
                             if (latex.isNotEmpty()) {
                                 val raw = markdown.substring(i, closeIdx + 2)
-                                val inContainer = isInsideMarkdownContainerLine(markdown, i)
-                                emitPlaceholder(out, segments, tokenPrefix, latex, raw, isDisplay = true, standaloneParagraph = !inContainer)
+                                val inTable = isTableRowLine(markdown, i)
+                                val inContainer = inTable || isInsideMarkdownContainerLine(markdown, i)
+                                emitPlaceholder(out, segments, tokenPrefix, latex, raw, isDisplay = true, standaloneParagraph = !inContainer, inTable = inTable)
                                 i = closeIdx + 2
                                 atLineStart = false
                                 continue
@@ -156,7 +158,8 @@ internal object MarkdownMathExtractor {
                             val latex = markdown.substring(i + 2, closeIdx).trim()
                             if (latex.isNotEmpty()) {
                                 val raw = markdown.substring(i, closeIdx + 2)
-                                emitPlaceholder(out, segments, tokenPrefix, latex, raw, isDisplay = false, standaloneParagraph = false)
+                                val inTable = isTableRowLine(markdown, i)
+                                emitPlaceholder(out, segments, tokenPrefix, latex, raw, isDisplay = false, standaloneParagraph = false, inTable = inTable)
                                 i = closeIdx + 2
                                 atLineStart = false
                                 continue
@@ -173,8 +176,9 @@ internal object MarkdownMathExtractor {
                     val latex = markdown.substring(i + 2, closeIdx).trim()
                     if (latex.isNotEmpty()) {
                         val raw = markdown.substring(i, closeIdx + 2)
-                        val inContainer = isInsideMarkdownContainerLine(markdown, i)
-                        emitPlaceholder(out, segments, tokenPrefix, latex, raw, isDisplay = true, standaloneParagraph = !inContainer)
+                        val inTable = isTableRowLine(markdown, i)
+                        val inContainer = inTable || isInsideMarkdownContainerLine(markdown, i)
+                        emitPlaceholder(out, segments, tokenPrefix, latex, raw, isDisplay = true, standaloneParagraph = !inContainer, inTable = inTable)
                         i = closeIdx + 2
                         atLineStart = false
                         continue
@@ -194,7 +198,8 @@ internal object MarkdownMathExtractor {
                     val latex = markdown.substring(i + 1, closeIdx)
                     if (latex.isNotBlank()) {
                         val raw = markdown.substring(i, closeIdx + 1)
-                        emitPlaceholder(out, segments, tokenPrefix, latex, raw, isDisplay = false, standaloneParagraph = false)
+                        val inTable = isTableRowLine(markdown, i)
+                        emitPlaceholder(out, segments, tokenPrefix, latex, raw, isDisplay = false, standaloneParagraph = false, inTable = inTable)
                         i = closeIdx + 1
                         atLineStart = false
                         continue
@@ -221,6 +226,7 @@ internal object MarkdownMathExtractor {
         rawSource: String,
         isDisplay: Boolean,
         standaloneParagraph: Boolean,
+        inTable: Boolean,
     ) {
         val id = segments.size
         segments.add(
@@ -230,6 +236,7 @@ internal object MarkdownMathExtractor {
                 rawSource = rawSource,
                 isDisplay = isDisplay,
                 standaloneParagraph = standaloneParagraph,
+                inTable = inTable,
             )
         )
         val token = buildToken(tokenPrefix, id)
@@ -246,8 +253,8 @@ internal object MarkdownMathExtractor {
         if (out.isEmpty()) return
         var trailingNewlines = 0
         var idx = out.length - 1
-        while (idx >= 0 && out[idx] == '\n') {
-            trailingNewlines++
+        while (idx >= 0 && (out[idx] == '\n' || out[idx] == '\r')) {
+            if (out[idx] == '\n') trailingNewlines++
             idx--
         }
         if (trailingNewlines == 0) {
@@ -315,11 +322,19 @@ internal object MarkdownMathExtractor {
         return true
     }
 
+    private fun isBlankLineAt(s: String, p: Int): Boolean {
+        if (s[p] != '\n') return false
+        val n = s.length
+        var q = p + 1
+        while (q < n && (s[q] == ' ' || s[q] == '\t' || s[q] == '\r')) q++
+        return q < n && s[q] == '\n'
+    }
+
     private fun findInlineCodeClose(s: String, start: Int, tickCount: Int): Int {
         val n = s.length
         var p = start
         while (p < n) {
-            if (s[p] == '\n' && p + 1 < n && s[p + 1] == '\n') {
+            if (isBlankLineAt(s, p)) {
                 return -1
             }
             if (s[p] == '`') {
@@ -360,7 +375,7 @@ internal object MarkdownMathExtractor {
         val n = s.length
         var p = start
         while (p + 1 < n) {
-            if (abortOnBlankLine && s[p] == '\n' && s[p + 1] == '\n') {
+            if (abortOnBlankLine && isBlankLineAt(s, p)) {
                 return -1
             }
             if (s[p] == '\\') {
@@ -379,6 +394,8 @@ internal object MarkdownMathExtractor {
      * Currency-safe single-line `$...$` matcher:
      * - Opening `$` cannot be followed by whitespace or `$`.
      * - Closing `$` cannot be preceded by whitespace or unescaped `\`.
+     * - An unescaped `$` preceded by whitespace aborts the candidate immediately
+     *   (so `"$5 when $x > 0$"` rejects `$5` and still matches `$x > 0$`).
      * - Closing `$` cannot be immediately followed by an ASCII digit (`$5 and $10`).
      * - Does not span newlines (prevents stray `$5` from pairing across lines).
      */
@@ -402,8 +419,7 @@ internal object MarkdownMathExtractor {
                 if (p + 1 < n && s[p + 1] == '$') return -1
                 val prev = s[p - 1]
                 if (prev == ' ' || prev == '\t') {
-                    p++
-                    continue
+                    return -1
                 }
                 if (p + 1 < n && s[p + 1] in '0'..'9') {
                     return -1
@@ -415,10 +431,29 @@ internal object MarkdownMathExtractor {
         return -1
     }
 
+    private fun isTableRowLine(s: String, index: Int): Boolean {
+        var lineStart = index
+        while (lineStart > 0 && s[lineStart - 1] != '\n') lineStart--
+        var lineEnd = index
+        while (lineEnd < s.length && s[lineEnd] != '\n') lineEnd++
+        var p = lineStart
+        while (p < lineEnd && (s[p] == ' ' || s[p] == '\t')) p++
+        if (p >= lineEnd) return false
+        if (s[p] == '|') return true
+        var pipes = 0
+        for (k in p until lineEnd) {
+            if (s[k] == '|' && (k == p || s[k - 1] != '\\')) {
+                pipes++
+                if (pipes >= 2) return true
+            }
+        }
+        return false
+    }
+
     /**
-     * Returns true when `index` lies inside a Markdown container line (table row,
-     * blockquote, heading, or list item) where injecting `\n\n` around display math
-     * would break the enclosing Markdown block structure.
+     * Returns true when `index` lies inside a Markdown container line (blockquote,
+     * heading, or list item) where injecting `\n\n` around display math would break
+     * the enclosing Markdown block structure.
      */
     private fun isInsideMarkdownContainerLine(s: String, index: Int): Boolean {
         var lineStart = index
@@ -430,26 +465,15 @@ internal object MarkdownMathExtractor {
         if (p >= lineEnd) return false
 
         val first = s[p]
-        // Table row, blockquote, ATX heading
-        if (first == '|' || first == '>' || first == '#') return true
-        // Unordered list item (`- `, `* `, `+ `)
+        if (first == '>' || first == '#') return true
         if ((first == '-' || first == '*' || first == '+') && p + 1 < lineEnd && (s[p + 1] == ' ' || s[p + 1] == '\t')) {
             return true
         }
-        // Ordered list item (`1. `, `1) `)
         if (first in '0'..'9') {
             var q = p
             while (q < lineEnd && s[q] in '0'..'9') q++
             if (q < lineEnd && (s[q] == '.' || s[q] == ')') && q + 1 < lineEnd && (s[q + 1] == ' ' || s[q + 1] == '\t')) {
                 return true
-            }
-        }
-        // Pipe-delimited table row without leading pipe (at least two unescaped pipes on the line).
-        var pipes = 0
-        for (k in p until lineEnd) {
-            if (s[k] == '|' && (k == p || s[k - 1] != '\\')) {
-                pipes++
-                if (pipes >= 2) return true
             }
         }
         return false

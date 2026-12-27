@@ -6,6 +6,7 @@ import com.mobiinfer.demo.math.LatexMathParser.FontStyle
 import com.mobiinfer.demo.math.LatexMathParser.MathNode
 import com.mobiinfer.demo.math.LatexMathSpan
 import com.mobiinfer.demo.math.MarkdownMathExtractor
+import com.mobiinfer.demo.math.MarkdownMathPlugin
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -228,6 +229,111 @@ class MarkdownMathTest {
         assertEquals(0.75f, LatexMathSpan.computeFitScale(boxWidth = 800f, maxWidthPx = 600), 1e-4f)
         assertEquals(0.55f, LatexMathSpan.computeFitScale(boxWidth = 3000f, maxWidthPx = 600), 1e-4f)
         assertEquals(1f, LatexMathSpan.computeFitScale(boxWidth = 800f, maxWidthPx = 0), 1e-4f)
+    }
+
+    @Test
+    fun currencyBeforeInlineMathOnSameLineDoesNotCorruptFormula() {
+        val d = "$"
+        val t1 = "The fee is ${d}5 when ${d}x > 0${d}."
+        val r1 = MarkdownMathExtractor.extract(t1)
+        assertEquals(1, r1.segments.size)
+        assertEquals("x > 0", r1.segments[0].latex)
+        assertTrue(r1.markdown.contains("The fee is ${d}5 when "))
+
+        val t2 = "Price is ${d}5, not ${d}10, so ${d}x = 5${d}."
+        val r2 = MarkdownMathExtractor.extract(t2)
+        assertEquals(1, r2.segments.size)
+        assertEquals("x = 5", r2.segments[0].latex)
+        assertTrue(r2.markdown.contains("Price is ${d}5, not ${d}10, so "))
+    }
+
+    @Test
+    fun handlesCrlfBlankLinesWithoutScanningAcrossParagraphs() {
+        val md = "Unclosed \\(x + 1\r\n\r\nNext paragraph \\(y = 2\\)."
+        val extracted = MarkdownMathExtractor.extract(md)
+        assertEquals(1, extracted.segments.size)
+        assertEquals("y = 2", extracted.segments[0].latex)
+    }
+
+    @Test
+    fun pluginSanitizesMultilineBackingTextAndEmitsCleanReplacements() {
+        val d = "$"
+        val md = "Before\n${d}${d}\n\\begin{pmatrix}\na & b \\\\\nc & d\n\\end{pmatrix}\n${d}${d}\nAfter"
+        val extracted = MarkdownMathExtractor.extract(md)
+        assertEquals(1, extracted.segments.size)
+        val seg = extracted.segments[0]
+        assertTrue(seg.rawSource.contains('\n'))
+
+        val sanitized = MarkdownMathPlugin.sanitizeBackingText(seg.rawSource)
+        assertFalse("Backing text must not contain \\n", sanitized.contains('\n'))
+        assertFalse("Backing text must not contain \\r", sanitized.contains('\r'))
+        assertTrue(sanitized.contains("\\begin{pmatrix}"))
+
+        val token = MarkdownMathExtractor.buildToken(extracted.tokenPrefix, seg.id)
+        val emitted = StringBuilder()
+        var mathCount = 0
+        var endOfTextSeen = false
+        MarkdownMathPlugin.emitReplacedTokens(
+            text = token,
+            extracted = extracted,
+            appendPlain = { s, a, b -> emitted.append(s, a, b) },
+            appendMath = { m, isEnd ->
+                mathCount++
+                endOfTextSeen = isEnd
+                emitted.append(MarkdownMathPlugin.sanitizeBackingText(m.rawSource))
+            },
+        )
+        assertEquals(1, mathCount)
+        assertTrue(endOfTextSeen)
+        assertFalse(emitted.toString().contains('\n'))
+    }
+
+    @Test
+    fun lineBreakDoesNotSwallowBracketedMathInterval() {
+        val withInterval = LatexMathParser.parse("""a = b \\ [0, 1] \subset \mathbb{R}""")
+        assertTrue(withInterval is MathNode.Matrix)
+        val symbols = collectNodes<MathNode.Symbol>(withInterval).map { it.text }
+        assertTrue("[", "[" in symbols)
+        assertTrue("]", "]" in symbols)
+        assertTrue("0" in symbols)
+        assertTrue("1" in symbols)
+
+        val withDim = LatexMathParser.parse("""a = b \\[6pt] c = d""")
+        assertTrue(withDim is MathNode.Matrix)
+        val dimSymbols = collectNodes<MathNode.Symbol>(withDim).map { it.text }
+        assertFalse("6" in dimSymbols)
+        assertTrue("c" in dimSymbols)
+    }
+
+    @Test
+    fun optionalBracketArgsShareGlobalNodeBudget() {
+        // Adversarial repeated \sqrt[...]{x}: must stay bounded under MAX_NODES without OOM.
+        val chunk = """\sqrt[a+b+c+d+e+f+g+h]{x+y}"""
+        val adversarial = chunk.repeat(400)
+        val ast = LatexMathParser.parse(adversarial)
+        assertTrue(flattenNodes(ast).size <= LatexMathParser.MAX_NODES * 2)
+    }
+
+    @Test
+    fun resolveMathMaxWidthFallsBackWhenViewIsNotYetMeasured() {
+        val measured = MarkdownTablePrewarmer.resolveMathMaxWidthPx(
+            layoutWidth = 0, viewWidth = 800, parentWidth = 900, displayWidthPx = 1080,
+            totalPaddingLeft = 20, totalPaddingRight = 20,
+        )
+        assertEquals(((800 - 40) * 0.96f).toInt(), measured)
+
+        // First RecyclerView bind: viewWidth == 0, layoutWidth == 0 -> uses parent or display width.
+        val fallbackParent = MarkdownTablePrewarmer.resolveMathMaxWidthPx(
+            layoutWidth = 0, viewWidth = 0, parentWidth = 900, displayWidthPx = 1080,
+            totalPaddingLeft = 20, totalPaddingRight = 20,
+        )
+        assertEquals(((900 - 40) * 0.96f).toInt(), fallbackParent)
+
+        val fallbackDisplay = MarkdownTablePrewarmer.resolveMathMaxWidthPx(
+            layoutWidth = 0, viewWidth = 0, parentWidth = 0, displayWidthPx = 1080,
+            totalPaddingLeft = 20, totalPaddingRight = 20,
+        )
+        assertEquals((((1080 * 0.80f).toInt() - 40) * 0.96f).toInt(), fallbackDisplay)
     }
 
     private inline fun <reified T : MathNode> containsNode(root: MathNode): Boolean =

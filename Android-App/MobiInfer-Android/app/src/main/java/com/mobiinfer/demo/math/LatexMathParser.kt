@@ -103,14 +103,21 @@ internal object LatexMathParser {
         ) : MathNode()
     }
 
+    private val TEX_DIMENSION_REGEX =
+        Regex("""^[+-]?(?:\d+(?:\.\d*)?|\.\d+)\s*(?:pt|em|ex|px|mm|cm|in|mu|sp|bp|dd|cc|pc)$""")
+
     internal fun parse(latex: String): MathNode {
         val state = ParserState(latex)
         return state.parseTopLevel()
     }
 
-    private class ParserState(private val s: String) {
+    private class ParserState(
+        private val s: String,
+        private val nodeCounter: IntArray = IntArray(1),
+    ) {
         var pos = 0
-        var nodeCount = 0
+
+        private val nodeCount: Int get() = nodeCounter[0]
 
         fun parseTopLevel(): MathNode {
             val rows = ArrayList<List<MathNode>>()
@@ -127,7 +134,7 @@ internal object LatexMathParser {
                     val cmd = peekCommand()
                     if (cmd == "\\" || cmd == "cr") {
                         consumeCommand()
-                        parseOptionalBracketArg(1)
+                        skipOptionalDimensionBracketArg()
                         continue
                     }
                 }
@@ -147,8 +154,8 @@ internal object LatexMathParser {
         }
 
         fun bumpNode(): Boolean {
-            nodeCount++
-            return nodeCount <= MAX_NODES
+            nodeCounter[0]++
+            return nodeCounter[0] <= MAX_NODES
         }
 
         fun skipSpaces() {
@@ -355,7 +362,7 @@ internal object LatexMathParser {
                 else if (ch == ']' && braceDepth == 0) {
                     val inner = s.substring(start, pos)
                     pos++
-                    val subParser = ParserState(inner)
+                    val subParser = ParserState(inner, nodeCounter)
                     return subParser.parseSequence(emptySet(), stopOnRight = false, stopOnBrace = false, depth = depth + 1)
                 }
                 pos++
@@ -363,6 +370,31 @@ internal object LatexMathParser {
             // Unclosed `[` -> rewind
             pos = start - 1
             return null
+        }
+
+        /**
+         * Consumes an optional TeX row-spacing dimension like `\\[6pt]` or `\\[-0.5em]`,
+         * while preserving genuine bracketed math intervals such as `a = b \\ [0, 1]`.
+         */
+        private fun skipOptionalDimensionBracketArg() {
+            val saved = pos
+            skipSpaces()
+            if (pos >= s.length || s[pos] != '[') {
+                pos = saved
+                return
+            }
+            val start = pos + 1
+            val close = s.indexOf(']', start)
+            if (close < 0) {
+                pos = saved
+                return
+            }
+            val candidate = s.substring(start, close).trim()
+            if (TEX_DIMENSION_REGEX.matches(candidate)) {
+                pos = close + 1
+            } else {
+                pos = saved
+            }
         }
 
         private fun readRawBraceGroup(): String {
@@ -655,8 +687,8 @@ internal object LatexMathParser {
                     return MathNode.Space(0.4f)
                 }
                 "\\" , "cr", "newline" -> {
-                    // Optional spacing arg like `\\[4pt]`
-                    parseOptionalBracketArg(depth + 1)
+                    // Optional spacing arg like `\\[4pt]` (never eats `[0, 1]`)
+                    skipOptionalDimensionBracketArg()
                     return MathNode.Space(0.6f)
                 }
                 "pmod" -> {
@@ -742,7 +774,7 @@ internal object LatexMathParser {
                     val cmd = peekCommand()
                     if (cmd == "\\" || cmd == "cr") {
                         consumeCommand()
-                        parseOptionalBracketArg(depth + 1) // e.g. \\[6pt]
+                        skipOptionalDimensionBracketArg() // e.g. \\[6pt]
                         rows.add(currentRow)
                         currentRow = ArrayList()
                         continue

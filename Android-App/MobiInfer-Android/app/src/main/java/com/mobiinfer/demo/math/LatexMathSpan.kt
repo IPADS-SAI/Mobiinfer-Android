@@ -58,17 +58,12 @@ internal class LatexMathSpan(
             val padBottom = if (isDisplay) (baseSize * 0.34f).roundToInt() else (baseSize * 0.08f).roundToInt()
             val reqAscent = -(ceil(scaledAscent).toInt() + padTop)
             val reqDescent = ceil(scaledDescent).toInt() + padBottom
-            if (isDisplay) {
-                fm.ascent = reqAscent
-                fm.top = reqAscent
-                fm.descent = reqDescent
-                fm.bottom = reqDescent
-            } else {
-                fm.ascent = min(fm.ascent, reqAscent)
-                fm.top = min(fm.top, reqAscent)
-                fm.descent = max(fm.descent, reqDescent)
-                fm.bottom = max(fm.bottom, reqDescent)
-            }
+            // Expand font metrics without ever shrinking below surrounding glyphs
+            // (protects container lines like headings, list items, and table cells).
+            fm.ascent = min(fm.ascent, reqAscent)
+            fm.top = min(fm.top, reqAscent)
+            fm.descent = max(fm.descent, reqDescent)
+            fm.bottom = max(fm.bottom, reqDescent)
         }
         return ceil(scaledWidth).toInt().coerceAtLeast(1)
     }
@@ -436,8 +431,9 @@ internal class LatexMathSpan(
             val contentX = startX + signW + textSize * 0.06f
             val totalW = contentX + radBox.width + textSize * 0.08f
             val idxAscent = if (idxBox != null) {
-                val midY = (radTop + radBottom) * 0.5f - textSize * 0.08f
-                -(midY - idxBox.ascent)
+                val midY = (radTop + radBottom) * 0.5f + textSize * 0.04f
+                val idxBaselineY = midY - textSize * 0.10f - idxBox.descent
+                -(idxBaselineY - idxBox.ascent)
             } else 0f
             val ascent = max(radBox.ascent + topGap + strokeW, idxAscent)
             val descent = max(radBox.descent, textSize * 0.18f)
