@@ -18,7 +18,10 @@
 #include "../ggml/src/ggml-backend-impl.h"
 #include "../src/llama-arch.h"
 #include "../src/llama-context.h"
+#include "../src/llama-io.h"
 #include "../src/llama-kv-cache.h"
+#include "../src/llama-kv-cache-iswa.h"
+#include "../src/llama-memory-hybrid-iswa.h"
 #include "../src/llama-memory-hybrid-idx.h"
 #include "../src/llama-memory-recurrent.h"
 #include "../src/llama-model-saver.h"
@@ -256,9 +259,10 @@ std::vector<float> decode_and_get_logits(llama_context * ctx, const std::vector<
 }
 
 float max_abs_diff(const std::vector<float> & a, const std::vector<float> & b) {
-    REQUIRE(a.size() == b.size(), "logit size mismatch");
+    REQUIRE(!a.empty() && a.size() == b.size(), "empty logits or size mismatch");
     float m = 0.0f;
     for (size_t i = 0; i < a.size(); ++i) {
+        REQUIRE(std::isfinite(a[i]) && std::isfinite(b[i]), "non-finite logit");
         m = std::max(m, std::fabs(a[i] - b[i]));
     }
     return m;
@@ -268,12 +272,13 @@ int argmax_tok(const std::vector<float> & v) {
     return (int) (std::max_element(v.begin(), v.end()) - v.begin());
 }
 
-llama_context_ptr make_ctx(llama_model * model, bool paged_kv = false) {
+llama_context_ptr make_ctx(llama_model * model, bool paged_kv = false, uint32_t n_seq_max = 1, uint32_t n_ubatch = 32) {
     llama_context_params cparams = llama_context_default_params();
     cparams.n_ctx      = 512;
     cparams.n_batch    = 64;
-    cparams.n_ubatch   = 32;
-    cparams.n_seq_max  = 1;
+    cparams.n_ubatch   = n_ubatch;
+    cparams.n_seq_max  = n_seq_max;
+    cparams.kv_unified = n_seq_max > 1;
     cparams.n_threads  = 2;
     cparams.n_threads_batch = 2;
     cparams.kv_paged   = paged_kv;
@@ -283,6 +288,311 @@ llama_context_ptr make_ctx(llama_model * model, bool paged_kv = false) {
     llama_context_ptr ctx(llama_init_from_model(model, cparams));
     REQUIRE(ctx != nullptr, "llama_init_from_model failed");
     return ctx;
+}
+
+void test_ple_and_sampling_outputs() {
+    auto model = make_synthetic_qwen4_model(/*n_layer=*/ 8, /*n_ctx_train=*/ 512, /*seed=*/ 20261216, /*with_ple=*/ true);
+    llama_token tokens[] = { 1, 7 };
+
+    // Independent PLE rows are valid even though a shared token is not.
+    auto multi = make_ctx(model.get(), /*paged_kv=*/ false, /*n_seq_max=*/ 2);
+    llama_seq_id ids[] = { 0, 1 };
+    int32_t counts[] = { 1, 1 };
+    llama_seq_id * rows[] = { &ids[0], &ids[1] };
+    int8_t outputs[] = { 1, 1 };
+    llama_batch independent = { 2, tokens, nullptr, nullptr, counts, rows, outputs };
+    REQUIRE(llama_decode(multi.get(), independent) == 0, "independent PLE rows decode together");
+    for (int i = 0; i < 2; ++i) {
+        auto single = make_ctx(model.get());
+        const auto expected = decode_and_get_logits(single.get(), { tokens[i] }, 0);
+        const float * row = llama_get_logits_ith(multi.get(), i);
+        REQUIRE(row != nullptr, "independent PLE row returned");
+        CHECK(max_abs_diff(expected, std::vector<float>(row, row + kSynthVocabSize)) < 1e-5f,
+              "independent PLE logits agree with separate decodes");
+    }
+
+    auto reference = make_ctx(model.get());
+    const auto first = argmax_tok(decode_and_get_logits(reference.get(), { tokens[0] }, 0));
+    // Synthetic weights depend on the standard library. Find a pair that
+    // actually distinguishes the requested rows on this build.
+    int expected = first;
+    for (uint32_t i = 0; i < kSynthVocabSize && expected == first; ++i) {
+        tokens[1] = (7 + i) % kSynthVocabSize;
+        llama_memory_clear(llama_get_memory(reference.get()), true);
+        expected = argmax_tok(decode_and_get_logits(reference.get(), { tokens[0], tokens[1] }, 0));
+    }
+    REQUIRE(first != expected, "fixture distinguishes the two sampling rows");
+    llama_sampler_ptr chain(llama_sampler_chain_init(llama_sampler_chain_default_params()));
+    llama_sampler_chain_add(chain.get(), llama_sampler_init_greedy());
+    auto ctx = make_ctx(model.get());
+    REQUIRE(llama_set_sampler(ctx.get(), 0, chain.get()), "enable backend sampling");
+    llama_set_embeddings(ctx.get(), true);
+    llama_batch batch = { 2, tokens, nullptr, nullptr, nullptr, nullptr, outputs };
+    CHECK(llama_decode(ctx.get(), batch) == -1, "reject two explicit sampling outputs for one sequence");
+    outputs[0] = 0;
+    REQUIRE(llama_decode(ctx.get(), batch) == 0, "one sampling output with embeddings enabled");
+    CHECK(llama_get_embeddings_ith(ctx.get(), 0) && llama_get_embeddings_ith(ctx.get(), 1),
+          "both tokens produce embeddings");
+    CHECK(llama_get_sampled_token_ith(ctx.get(), -1) == expected, "greedy sample agrees with last-token logits");
+    CHECK(llama_get_sampled_token_ith(ctx.get(), 0) == LLAMA_TOKEN_NULL, "skip unrequested first row");
+
+    auto check_rows = [&](int8_t a, int8_t b, bool implicit = false) {
+        llama_memory_clear(llama_get_memory(ctx.get()), true);
+        outputs[0] = a;
+        outputs[1] = b;
+        batch.logits = implicit ? nullptr : outputs;
+        REQUIRE(llama_decode(ctx.get(), batch) == 0, "decode with one or zero sample requests");
+        CHECK(llama_get_embeddings_ith(ctx.get(), 0) && llama_get_embeddings_ith(ctx.get(), 1),
+              "both embeddings remain available");
+        CHECK(llama_get_sampled_token_ith(ctx.get(), 0) == (a ? first : LLAMA_TOKEN_NULL), "first row sample");
+        CHECK(llama_get_sampled_token_ith(ctx.get(), 1) == (b ? expected : LLAMA_TOKEN_NULL), "last row sample");
+    };
+    check_rows(1, 0);
+    check_rows(0, 0);
+    check_rows(0, 1);
+    check_rows(1, 0);
+    check_rows(0, 1, /*implicit=*/ true);
+    REQUIRE(llama_set_sampler(ctx.get(), 0, nullptr), "disable backend sampling");
+
+    // Splitting can regroup interleaved tokens by sequence. Alternate which
+    // row is selected in each, keeping all four embeddings in input order.
+    for (uint32_t limit : { 2u, 4u }) {
+        llama_sampler_ptr first_chain(llama_sampler_chain_init(llama_sampler_chain_default_params()));
+        llama_sampler_ptr second_chain(llama_sampler_chain_init(llama_sampler_chain_default_params()));
+        llama_sampler_chain_add(first_chain.get(), llama_sampler_init_greedy());
+        llama_sampler_chain_add(second_chain.get(), llama_sampler_init_greedy());
+        auto pair = make_ctx(model.get(), false, 2, limit);
+        REQUIRE(llama_set_sampler(pair.get(), 0, first_chain.get()), "first sampler");
+        REQUIRE(llama_set_sampler(pair.get(), 1, second_chain.get()), "second sampler");
+        llama_set_embeddings(pair.get(), true);
+        llama_token interleaved[] = { tokens[0], tokens[0], tokens[1], tokens[1] };
+        int32_t n_seqs[] = { 1, 1, 1, 1 };
+        llama_seq_id * seqs[] = { &ids[0], &ids[1], &ids[0], &ids[1] };
+        int8_t mask[] = { 1, 0, 0, 1 };
+        llama_batch mixed = { 4, interleaved, nullptr, nullptr, n_seqs, seqs, mask };
+        for (int pass = 0; pass < 2; ++pass) {
+            llama_memory_clear(llama_get_memory(pair.get()), true);
+            REQUIRE(llama_decode(pair.get(), mixed) == 0, "interleaved sample requests");
+            for (int i = 0; i < 4; ++i) {
+                const auto wanted = mask[i] ? (i < 2 ? first : expected) : LLAMA_TOKEN_NULL;
+                CHECK(llama_get_embeddings_ith(pair.get(), i) != nullptr, "interleaved embedding");
+                CHECK(llama_get_sampled_token_ith(pair.get(), i) == wanted, "interleaved sample");
+                CHECK(llama_get_sampled_logits_count_ith(pair.get(), i) == (mask[i] ? kSynthVocabSize : 0),
+                      "interleaved sampler logits");
+                mask[i] = !mask[i];
+            }
+        }
+        REQUIRE(llama_set_sampler(pair.get(), 0, nullptr), "remove first sampler");
+        REQUIRE(llama_set_sampler(pair.get(), 1, nullptr), "remove second sampler");
+    }
+}
+
+void test_interrupted_hybrid_read() {
+    // In an ordinary hybrid partial checkpoint the recurrent state comes
+    // first. An iSWA hybrid also restores the sliding window on a partial read.
+    struct byte_counter : llama_io_write_i {
+        size_t bytes = 0;
+        void write(const void *, size_t n) override { bytes += n; }
+        void write_tensor(ggml_tensor *, size_t, size_t n) override { bytes += n; }
+        size_t n_bytes() override { return bytes; }
+    };
+    for (bool swa : { false, true }) {
+        gguf_context_ptr gguf(gguf_init_empty());
+        llama_model_saver ms(LLM_ARCH_LFM2, gguf.get());
+        ms.add_kv(LLM_KV_GENERAL_ARCHITECTURE, llm_arch_name(LLM_ARCH_LFM2));
+        populate_tiny_vocab(gguf.get(), ms);
+        ms.add_kv(LLM_KV_CONTEXT_LENGTH, 1024u);
+        ms.add_kv(LLM_KV_EMBEDDING_LENGTH, 128u);
+        ms.add_kv(LLM_KV_BLOCK_COUNT, 2u);
+        ms.add_kv(LLM_KV_FEED_FORWARD_LENGTH, 256u);
+        ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT, 4u);
+        ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV, std::vector<uint32_t>{0, 2});
+        ms.add_kv(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, 1e-5f);
+        ms.add_kv(LLM_KV_SHORTCONV_L_CACHE, 3u);
+        if (swa) {
+            ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW, 768u);
+        }
+        auto mp = llama_model_default_params();
+        mp.progress_callback = silent_progress;
+        mp.n_gpu_layers = 0;
+        size_t seed = 521;
+        llama_model_ptr model(llama_model_init_from_user(gguf.get(), set_tensor_data_det, &seed, mp));
+        REQUIRE(model != nullptr, "synthetic LFM2 model");
+
+        auto params = llama_context_default_params();
+        params.n_ctx = 1024;
+        params.n_batch = 768;
+        params.n_ubatch = 128;
+        params.n_threads = params.n_threads_batch = 2;
+        params.n_seq_max = 2;
+        params.kv_unified = true;
+        params.kv_paged_explicit = params.kv_paged = true;
+        params.kv_page_size = 256;
+        params.kv_paged_init_pages = 1;
+        llama_context_ptr ctx(llama_init_from_model(model.get(), params));
+        REQUIRE(ctx != nullptr, "synthetic LFM2 context");
+        auto * mem = llama_get_memory(ctx.get());
+        auto * plain = dynamic_cast<llama_memory_hybrid *>(mem);
+        auto * window = dynamic_cast<llama_memory_hybrid_iswa *>(mem);
+        REQUIRE(swa ? window != nullptr : plain != nullptr, "hybrid memory type");
+        auto * recurrent = swa ? window->get_mem_recr() : plain->get_mem_recr();
+        auto * attention = swa ? window->get_mem_attn()->get_swa() : plain->get_mem_attn();
+        auto save = [&](llama_seq_id id, llama_state_seq_flags flags) {
+            std::vector<uint8_t> data(llama_state_seq_get_size_ext(ctx.get(), id, flags));
+            REQUIRE(!data.empty(), "save size");
+            REQUIRE(llama_state_seq_get_data_ext(ctx.get(), data.data(), data.size(), id, flags) == data.size(), "save state");
+            return data;
+        };
+        for (bool partial : { false, true }) {
+            const auto flags = partial ? LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY : LLAMA_STATE_SEQ_FLAGS_NONE;
+            llama_memory_clear(mem, true);
+            decode_and_get_logits(ctx.get(), std::vector<llama_token>(600, 9), 0);
+            auto replacement = save(0, flags);
+            byte_counter counter;
+            recurrent->state_write(counter, 0, flags);
+            REQUIRE(replacement.size() > counter.bytes && counter.bytes > 0, "recurrent state present");
+
+            llama_memory_clear(mem, true);
+            decode_and_get_logits(ctx.get(), { 1, 3, 5, 7 }, 0);
+            llama_memory_seq_cp(mem, 0, 1, -1, -1);
+            const auto peer = save(1, 0);
+            const auto old = save(0, 0);
+
+            // Simulate an interrupted read just before the recurrent count.
+            const auto n = llama_state_seq_set_data_ext(ctx.get(), replacement.data(),
+                    replacement.size() - counter.bytes, 0, flags);
+            CHECK(n == 0, "interrupted restore fails");
+            if (partial && !swa) {
+                CHECK(save(0, 0) == old, "early partial failure preserves unchanged sequence");
+            } else {
+                CHECK(attention->seq_pos_max(0) == -1, "drop partially restored attention");
+                CHECK(recurrent->seq_pos_max(0) == -1, "drop stale recurrent state");
+            }
+            CHECK(save(1, 0) == peer, "preserve other sequence");
+            REQUIRE(llama_state_seq_set_data_ext(ctx.get(), replacement.data(), replacement.size(), 0, flags)
+                    == replacement.size(), "a complete retry succeeds");
+            CHECK(save(0, flags) == replacement, "retry restores the requested components");
+            CHECK(save(1, 0) == peer, "retry preserves the peer");
+        }
+    }
+}
+
+
+void test_runtime_boundaries() {
+    auto model = make_synthetic_qwen4_model(/*n_layer=*/ 8, /*n_ctx_train=*/ 512, /*seed=*/ 20261216, /*with_ple=*/ true);
+    auto ctx = make_ctx(model.get(), /*paged_kv=*/ true);
+
+    llama_token token = 1;
+    llama_seq_id seq_id = 0;
+    llama_seq_id * valid_seq_rows[] = { &seq_id };
+
+    // A single sequence row remains valid when n_seq_id is omitted.
+    llama_batch missing_n_seq_id = {
+        1, &token, nullptr, nullptr, nullptr, valid_seq_rows, nullptr,
+    };
+    CHECK(llama_decode(ctx.get(), missing_n_seq_id) == 0,
+          "decode accepts a valid single sequence row without n_seq_id");
+
+    // A non-zero sequence count never permits a null row, through either public entry point.
+    int32_t n_seq_id[] = { 1 };
+    llama_seq_id * null_seq_rows[] = { nullptr };
+    llama_batch null_seq_row = {
+        1, &token, nullptr, nullptr, n_seq_id, null_seq_rows, nullptr,
+    };
+    CHECK(llama_decode(ctx.get(), null_seq_row) == -1,
+          "decode rejects a null sequence row");
+    CHECK(llama_encode(ctx.get(), null_seq_row) == -1,
+          "encode rejects a null sequence row");
+
+    llama_seq_id repeated_ids[] = { 0, 0 };
+    llama_seq_id * rows[] = { repeated_ids };
+    for (int32_t count : { -1, 0, 2 }) {
+        llama_batch invalid_count = { 1, &token, nullptr, nullptr, &count, rows, nullptr };
+        CHECK(llama_decode(ctx.get(), invalid_count) == -1, "reject count outside [1, n_seq_max]");
+        invalid_count.seq_id = nullptr;
+        CHECK(llama_decode(ctx.get(), invalid_count) == -1, "implicit sequence requires a count of one");
+    }
+
+    llama_memory_clear(ctx->get_memory(), true);
+    const std::vector<llama_token> prompt = { 1, 7, 13 };
+    REQUIRE(!decode_and_get_logits(ctx.get(), prompt, 0).empty(), "runtime boundary prompt decoded");
+
+    auto * hybrid = dynamic_cast<llama_memory_hybrid *>(ctx->get_memory());
+    REQUIRE(hybrid != nullptr, "expected hybrid memory");
+    auto * recurrent = hybrid->get_mem_recr();
+    REQUIRE(recurrent != nullptr, "expected recurrent memory");
+
+    constexpr llama_state_seq_flags flags = LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY;
+    const size_t state_size = llama_state_seq_get_size_ext(ctx.get(), 0, flags);
+    REQUIRE(state_size > sizeof(uint32_t) * 3, "recurrent sequence state has a cell count");
+    std::vector<uint8_t> state(state_size);
+    REQUIRE(llama_state_seq_get_data_ext(ctx.get(), state.data(), state.size(), 0, flags) == state_size,
+            "recurrent sequence state saved");
+
+    const llama_pos original_pos = llama_memory_seq_pos_max(ctx->get_memory(), 0);
+    const size_t cell_count_offset = sizeof(uint32_t) * 2;
+    auto check_rejected_count = [&](uint32_t cell_count, const char * description) {
+        std::vector<uint8_t> corrupted = state;
+        std::memcpy(corrupted.data() + cell_count_offset, &cell_count, sizeof(cell_count));
+        CHECK(llama_state_seq_set_data_ext(ctx.get(), corrupted.data(), corrupted.size(), 0, flags) == 0,
+              description);
+        CHECK(llama_memory_seq_pos_max(ctx->get_memory(), 0) == original_pos,
+              "rejected recurrent state preserves the existing sequence");
+    };
+
+    check_rejected_count(recurrent->size + 1, "state with one cell beyond the cache is rejected");
+    check_rejected_count(UINT32_MAX, "state with an oversized cell count is rejected");
+
+    auto multi = make_ctx(model.get(), /*paged_kv=*/ false, /*n_seq_max=*/ 2);
+    int32_t shared_count = 2;
+    llama_seq_id pair[] = { 0, 1 };
+    llama_seq_id * pair_rows[] = { pair };
+    llama_batch shared = { 1, &token, nullptr, nullptr, &shared_count, pair_rows, nullptr };
+    CHECK(llama_decode(multi.get(), shared) == -1, "PLE rejects a token shared by two sequences");
+    CHECK(llama_memory_seq_pos_max(multi->get_memory(), 0) == -1 &&
+          llama_memory_seq_pos_max(multi->get_memory(), 1) == -1, "rejected batch leaves both sequences empty");
+    REQUIRE(!decode_and_get_logits(multi.get(), prompt, 0).empty(), "multi-sequence prompt decoded");
+    auto * multi_hybrid = dynamic_cast<llama_memory_hybrid_idx *>(multi->get_memory());
+    REQUIRE(multi_hybrid && multi_hybrid->get_mem_recr()->size >= 2, "two recurrent slots available");
+
+    // Each sequence still has one recurrent tail, even in a context with spare slots.
+    std::vector<uint8_t> invalid = state;
+    const uint32_t two = 2;
+    std::memcpy(invalid.data() + cell_count_offset, &two, sizeof(two));
+    CHECK(llama_state_seq_set_data_ext(multi.get(), invalid.data(), invalid.size(), 0, flags) == 0,
+          "reject multiple recurrent tails for one sequence");
+    CHECK(llama_memory_seq_pos_max(multi->get_memory(), 0) == original_pos, "spare slots do not change failure semantics");
+
+    CHECK(llama_state_seq_set_data_ext(ctx.get(), state.data(), cell_count_offset, 0, flags) == 0,
+          "missing cell count rejected");
+    CHECK(llama_memory_seq_pos_max(ctx->get_memory(), 0) == original_pos, "missing cell count leaves original sequence intact");
+
+    std::vector<uint8_t> after(state_size);
+    CHECK(llama_state_seq_get_data_ext(ctx.get(), after.data(), after.size(), 0, flags) == state_size && after == state,
+          "rejected preflight leaves recurrent state byte-identical");
+    CHECK(llama_state_seq_set_data_ext(ctx.get(), state.data(), state.size(), 0, flags) == state_size,
+          "valid state still restores after rejected preflight");
+
+    // Once restoration has started, a late failure must still invalidate the partially updated caches.
+    CHECK(llama_state_seq_set_data_ext(multi.get(), state.data(), state.size() - 1, 0, flags) == 0,
+          "truncated tensor rejected");
+    CHECK(multi_hybrid->get_mem_recr()->seq_pos_max(0) == -1 && multi_hybrid->get_mem_attn()->seq_pos_max(0) == -1,
+          "late failure drops both recurrent and attention state");
+
+    llama_sampler_ptr chain(llama_sampler_chain_init(llama_sampler_chain_default_params()));
+    llama_sampler_chain_add(chain.get(), llama_sampler_init_greedy());
+    REQUIRE(llama_set_sampler(ctx.get(), 0, chain.get()), "enable backend sampling");
+    int8_t output = 1;
+    null_seq_row.logits = &output;
+    CHECK(llama_decode(ctx.get(), null_seq_row) == -1, "backend sampling rejects a null sequence row");
+    missing_n_seq_id.logits = &output;
+    seq_id = -1;
+    CHECK(llama_decode(ctx.get(), missing_n_seq_id) == -1, "backend sampling rejects invalid sequence ids");
+    seq_id = 1;
+    CHECK(llama_decode(ctx.get(), missing_n_seq_id) == -1, "backend sampling rejects the first out-of-range id");
+    seq_id = 0;
+    CHECK(llama_decode(ctx.get(), missing_n_seq_id) == 0, "valid sampling input with implicit count");
+    REQUIRE(llama_set_sampler(ctx.get(), 0, nullptr), "disable backend sampling");
 }
 
 void test_deferred_commit_exact_parity() {
@@ -475,6 +785,9 @@ void test_deferred_commit_exact_parity() {
 
 int main() {
     ggml_backend_load_all();
+    test_ple_and_sampling_outputs();
+    test_interrupted_hybrid_read();
+    test_runtime_boundaries();
     test_deferred_commit_exact_parity();
     std::printf("test-gdn-deferred-commit: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

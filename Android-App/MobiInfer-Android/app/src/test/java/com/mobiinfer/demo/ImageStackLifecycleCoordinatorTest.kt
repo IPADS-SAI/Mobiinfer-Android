@@ -34,6 +34,8 @@ class ImageStackLifecycleCoordinatorTest {
 
     @Test
     fun imageLoadRequiresConfirmedChatReleaseUnderMemoryPressure() = runBlocking {
+        class UnloadRejectedForTest : RuntimeException("unload-failed")
+        val lease = DualStackArbitrator.LeaseEngine()
         val events = mutableListOf<String>()
         suspend fun prepare(
             state: LlamaState,
@@ -41,12 +43,25 @@ class ImageStackLifecycleCoordinatorTest {
             required: Boolean = true,
             unload: suspend () -> Unit = {},
         ) {
-            val canLoad = ImageStackLifecycleCoordinator.prepareChatForImage(
-                needsRelease = required,
-                release = { ChatModelRelease.confirm(unload, { state }, { id }) },
-                onReleased = { events += "released" },
-            )
-            if (canLoad) events += "load"
+            try {
+                lease.withImageLease(
+                    evaluateAdmission = {
+                        if (required) {
+                            DualStackArbitrator.ImageAdmissionAction.UNLOAD_LLM_FIRST
+                        } else {
+                            DualStackArbitrator.ImageAdmissionAction.PROCEED
+                        }
+                    },
+                    unloadLlm = { ChatModelRelease.confirm(unload, { state }, { id }) },
+                    onLlmUnloaded = { events += "released" },
+                    onBusy = { throw AssertionError("unexpected busy") },
+                    onUnloadFailed = { throw UnloadRejectedForTest() },
+                ) {
+                    events += "load"
+                }
+            } catch (_: UnloadRejectedForTest) {
+                // Expected when chat model release is not confirmed.
+            }
         }
 
         prepare(LlamaState.Initialized, null) { error("native failure") }
@@ -67,6 +82,7 @@ class ImageStackLifecycleCoordinatorTest {
         events.clear()
         prepare(LlamaState.ModelReady, "chat", required = false) { events += "unexpected" }
         assertEquals(listOf("load"), events)
+        assertEquals(DualStackArbitrator.ActiveStack.IDLE, lease.activeStackFlow.value)
     }
 
     @Test

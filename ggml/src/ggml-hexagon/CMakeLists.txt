@@ -73,6 +73,11 @@ endif()
 set(TARGET_NAME ggml-hexagon)
 ggml_add_backend_library(${TARGET_NAME}
     ggml-hexagon.cpp
+    ggml-hexagon-buffer.cpp
+    ggml-hexagon-session.cpp
+    ggml-hexagon-graph.cpp
+    ggml-hexagon-procs.cpp
+    ggml-hexagon-internal.h
     ggml-hexagon-config.cpp
     ggml-hexagon-config.h
     ggml-hexagon-graph-cache.h
@@ -80,12 +85,23 @@ ggml_add_backend_library(${TARGET_NAME}
     ggml-hexagon-elastic.h
     htp-common.h
     htp-kparams.cpp
+    htp-kparams-mm.cpp
+    htp-kparams-attn.cpp
+    htp-kparams-conv.cpp
+    htp-kparams-internal.h
     htp-kparams.h
     htp-opnode.cpp
     htp-opnode.h
     htp-fusion.cpp
+    htp-fusion-moe.cpp
+    htp-fusion-attn.cpp
+    htp-fusion-qsa.cpp
+    htp-fusion-gdn.cpp
+    htp-fusion-internal.h
     htp-fusion.h
     htp-repack.cpp
+    htp-repack-kquant-iq.cpp
+    htp-repack-internal.h
     htp-repack.h
     htp-drv.cpp
     htp-drv.h

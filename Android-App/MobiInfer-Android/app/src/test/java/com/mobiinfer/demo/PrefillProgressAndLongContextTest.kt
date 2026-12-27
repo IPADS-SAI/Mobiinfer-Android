@@ -1,5 +1,6 @@
 package com.mobiinfer.demo
 
+import java.util.Locale
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -13,9 +14,11 @@ class PrefillProgressAndLongContextTest {
         val modelsById = ModelInfo.AVAILABLE_MODELS.associateBy { it.id }
 
         val ultraLongIds = listOf(
-            "qwen4-35b-a3b-q2k",
-            "qwen4-35b-a3b",
-            "qwen4-35b-a3b-q40",
+            "qwen4-35b-a3b-iq2-nl-g16",
+            "qwen4-35b-a3b-mix23",
+            "qwen4-35b-a3b-iq3-nl-g16",
+            "qwen4-35b-a3b-iq4-nl",
+            "qwen4-35b-a3b-iq5-nl-g16",
             "qwen35-35b-a3b",
             "qwen35-35b-a3b-q2k",
             "qwen35-35b-a3b-q3km"
@@ -149,7 +152,13 @@ class PrefillProgressAndLongContextTest {
     fun qwen4UnlocksExperimental1mStreamingWhileQwen35Stays128kAndRamTiersGateSafely() {
         val modelsById = ModelInfo.AVAILABLE_MODELS.associateBy { it.id }
 
-        val qwen4Ids = listOf("qwen4-35b-a3b-q2k", "qwen4-35b-a3b", "qwen4-35b-a3b-q40")
+        val qwen4Ids = listOf(
+            "qwen4-35b-a3b-iq2-nl-g16",
+            "qwen4-35b-a3b-mix23",
+            "qwen4-35b-a3b-iq3-nl-g16",
+            "qwen4-35b-a3b-iq4-nl",
+            "qwen4-35b-a3b-iq5-nl-g16",
+        )
         for (id in qwen4Ids) {
             val m = requireNotNull(modelsById[id]) { "Missing model $id" }
             assertTrue("$id should unlock streaming 1M context", ModelPrefsStore.supportsStreamingMillionContext(m))
@@ -219,7 +228,15 @@ class PrefillProgressAndLongContextTest {
         val modelsById = ModelInfo.AVAILABLE_MODELS.associateBy { it.id }
 
         // Hybrid GDN Qwen4 / Qwen3.5 unlock up to 32K on low_vmem (v73/v75), preventing 128K-1M OOM.
-        for (id in listOf("qwen4-35b-a3b-q2k", "qwen4-35b-a3b", "qwen4-35b-a3b-q40", "qwen35-35b-a3b", "qwen35-35b-a3b-q2k")) {
+        for (id in listOf(
+            "qwen4-35b-a3b-iq2-nl-g16",
+            "qwen4-35b-a3b-mix23",
+            "qwen4-35b-a3b-iq3-nl-g16",
+            "qwen4-35b-a3b-iq4-nl",
+            "qwen4-35b-a3b-iq5-nl-g16",
+            "qwen35-35b-a3b",
+            "qwen35-35b-a3b-q2k",
+        )) {
             val m = requireNotNull(modelsById[id]) { "Missing model $id" }
             assertEquals(32_768, ModelPrefsStore.effectiveMaxContextSizeFor(m, 16_000L, lowVmem = true))
             assertEquals(32_768, ModelPrefsStore.effectiveMaxContextSizeFor(m, 12_000L, lowVmem = true))
@@ -262,12 +279,12 @@ class PrefillProgressAndLongContextTest {
     fun slowShortPromptDisplaysOnceElapsedThresholdReached() {
         val p = PrefillProgress(processed = 64, total = 128, cached = 0, elapsedMs = 640L)
         assertTrue(p.shouldDisplay())
-        assertEquals(100, p.tokensPerSecond)
+        assertEquals(100.0, p.tokensPerSecond)
         val label = p.formatLabel(
             formatWithRate = { cur, tot, rate -> "Reading prompt… $cur / $tot ($rate tok/s)" },
             formatWithoutRate = { cur, tot -> "Reading prompt… $cur / $tot" }
         )
-        assertEquals("Reading prompt… 64 / 128 (100 tok/s)", label)
+        assertEquals("Reading prompt… 64 / 128 (100.0 tok/s)", label)
     }
 
     @Test
@@ -284,11 +301,13 @@ class PrefillProgressAndLongContextTest {
         )
 
         val mid = PrefillProgress(processed = 2048, total = 3072, cached = 0, elapsedMs = 4267L)
-        assertEquals(480, mid.tokensPerSecond)
+        assertEquals(480.0, requireNotNull(mid.tokensPerSecond), 0.1)
         assertEquals(
-            "Reading prompt… 2048 / 3072 (480 tok/s)",
+            "Reading prompt… 2048 / 3072 (480.0 tok/s)",
             mid.formatLabel(
-                formatWithRate = { cur, tot, rate -> "Reading prompt… $cur / $tot ($rate tok/s)" },
+                formatWithRate = { cur, tot, rate ->
+                    String.format(Locale.US, "Reading prompt… %d / %d (%.1f tok/s)", cur, tot, rate)
+                },
                 formatWithoutRate = { cur, tot -> "Reading prompt… $cur / $tot" }
             )
         )
@@ -300,14 +319,22 @@ class PrefillProgressAndLongContextTest {
         val p = PrefillProgress(processed = 3072, total = 4096, cached = 2048, elapsedMs = 2000L)
         assertEquals(1024, p.evaluatedNew)
         assertEquals(2048, p.totalNew)
-        assertEquals(512, p.tokensPerSecond)
+        assertEquals(512.0, p.tokensPerSecond)
         assertEquals(
-            "Reading prompt… 3072 / 4096 (512 tok/s)",
+            "Reading prompt… 3072 / 4096 (512.0 tok/s)",
             p.formatLabel(
                 formatWithRate = { cur, tot, rate -> "Reading prompt… $cur / $tot ($rate tok/s)" },
                 formatWithoutRate = { cur, tot -> "Reading prompt… $cur / $tot" }
             )
         )
+    }
+
+    @Test
+    fun rateAppearsAfterUncachedTokensAndKeepsFractionalPrecision() {
+        val resumed = PrefillProgress(processed = 240, total = 540, cached = 240, elapsedMs = 500L)
+        assertNull(resumed.tokensPerSecond)
+        assertEquals(0.8, resumed.copy(processed = 242, elapsedMs = 2500L).tokensPerSecond)
+        assertEquals(1.5, resumed.copy(processed = 246, elapsedMs = 4000L).tokensPerSecond)
     }
 
     @Test

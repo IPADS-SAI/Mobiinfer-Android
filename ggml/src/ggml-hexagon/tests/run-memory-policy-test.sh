@@ -17,8 +17,9 @@ if [[ -z "${SDCPP_SOURCE_DIR:-}" ]]; then
         --format path)
 fi
 
-if [[ ! -f "$SDCPP_SOURCE_DIR/ggml/src/ggml-hexagon/ggml-hexagon-mem-policy.h" ]]; then
-    echo "run-memory-policy-test: missing ggml-hexagon-mem-policy.h under SDCPP_SOURCE_DIR=$SDCPP_SOURCE_DIR" >&2
+if [[ ! -f "$SDCPP_SOURCE_DIR/ggml/src/ggml-hexagon/ggml-hexagon-mem-policy.h" || \
+      ! -f "$SDCPP_SOURCE_DIR/ggml/src/ggml-hexagon/ggml-hexagon-sd-config.h" ]]; then
+    echo "run-memory-policy-test: missing policy/config headers under SDCPP_SOURCE_DIR=$SDCPP_SOURCE_DIR" >&2
     exit 1
 fi
 

@@ -29,10 +29,14 @@
 #include <unordered_map>
 #include <vector>
 
+static constexpr uint64_t k_llama_kv_snapshot_default_max_bytes   = 2560ULL * 1024ULL * 1024ULL; // 2.5 GiB default
+static constexpr size_t   k_llama_kv_snapshot_default_max_entries = 8;
+static constexpr uint32_t k_llama_kv_snapshot_default_min_tokens  = 4096;
+
 struct llama_kv_snapshot_store_config {
     std::string snapshot_dir;
-    uint64_t    max_bytes   = 2560ULL * 1024ULL * 1024ULL; // 2.5 GiB default
-    size_t      max_entries = 8;
+    uint64_t    max_bytes   = k_llama_kv_snapshot_default_max_bytes;
+    size_t      max_entries = k_llama_kv_snapshot_default_max_entries;
 };
 
 struct llama_kv_snapshot_context_spec {

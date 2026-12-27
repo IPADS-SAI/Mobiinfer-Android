@@ -118,7 +118,11 @@ struct htp_context {
 struct htp_ops_context {
     struct htp_context *      ctx;
     const struct htp_tensor * src[10];
-    const struct htp_tensor * dst;
+    union {
+        const struct htp_tensor * dst;
+        const struct htp_tensor * dsts[4];
+    };
+#define HTP_OPS_CONTEXT_HAS_DSTS 1
     uint32_t                  n_hvx;
     struct fastdiv_values     n_hvx_div;
     uint32_t                  kernel_params[32];

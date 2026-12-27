@@ -9,14 +9,14 @@ class ModelCardUncensoredStateTest {
 
     @Test
     fun visibleOnlyOnInstalledSupportedHexagonNpuModels() {
-        val qwen4Q2k = requireNotNull(ModelInfo.findModelFor("qwen4-35b-a3b-q2k", RuntimeBackend.NPU_HEXAGON))
-        val qwen4Q40 = requireNotNull(ModelInfo.findModelFor("qwen4-35b-a3b-q40", RuntimeBackend.NPU_HEXAGON))
+        val qwen4Iq2 = requireNotNull(ModelInfo.findModelFor("qwen4-35b-a3b-iq2-nl-g16", RuntimeBackend.NPU_HEXAGON))
+        val qwen4Iq4 = requireNotNull(ModelInfo.findModelFor("qwen4-35b-a3b-iq4-nl", RuntimeBackend.NPU_HEXAGON))
         val minicpm5 = requireNotNull(ModelInfo.findModelFor("minicpm5-15b-a2.5b-q3k-compact", RuntimeBackend.NPU_HEXAGON))
         val qwen35 = requireNotNull(ModelInfo.findModelFor("qwen35-35b-a3b-q2k", RuntimeBackend.NPU_HEXAGON))
         val minicpmV47 = requireNotNull(ModelInfo.findModelFor("minicpm-v-4_7", RuntimeBackend.NPU_HEXAGON))
 
         // Ready or update-available on Hexagon NPU -> visible (OFF by default).
-        for (model in listOf(qwen4Q2k, qwen4Q40, minicpm5, qwen35, minicpmV47)) {
+        for (model in listOf(qwen4Iq2, qwen4Iq4, minicpm5, qwen35, minicpmV47)) {
             assertEquals(
                 "${model.id} READY on NPU should show OFF pill",
                 UncensoredPillVisualState.OFF,
@@ -40,7 +40,7 @@ class ModelCardUncensoredStateTest {
         }
 
         // Not downloaded / downloading / paused on supported NPU models -> muted DISABLED_NOT_DOWNLOADED.
-        for (model in listOf(qwen4Q2k, minicpm5, qwen35, minicpmV47)) {
+        for (model in listOf(qwen4Iq2, minicpm5, qwen35, minicpmV47)) {
             for (state in listOf(ModelRowState.NOT_DOWNLOADED, ModelRowState.DOWNLOADING, ModelRowState.PAUSED)) {
                 assertEquals(
                     "${model.id} state=$state must show muted DISABLED_NOT_DOWNLOADED switch",
@@ -61,7 +61,7 @@ class ModelCardUncensoredStateTest {
                 "backend=$backend must hide pill",
                 UncensoredPillVisualState.HIDDEN,
                 ModelCardUncensoredState.resolveVisualState(
-                    model = qwen4Q2k,
+                    model = qwen4Iq2,
                     backend = backend,
                     rowState = ModelRowState.READY,
                     familyStates = mapOf(ResidualAdapterManager.QWEN4.key to ResidualAdapterFamilyUi(enabled = true)),
@@ -97,8 +97,8 @@ class ModelCardUncensoredStateTest {
 
     @Test
     fun perFamilyStatesAreIsolatedAndSharedAcrossQuantTiersOfSameFamily() {
-        val qwen4Q2k = requireNotNull(ModelInfo.findModelFor("qwen4-35b-a3b-q2k", RuntimeBackend.NPU_HEXAGON))
-        val qwen4Q40 = requireNotNull(ModelInfo.findModelFor("qwen4-35b-a3b-q40", RuntimeBackend.NPU_HEXAGON))
+        val qwen4Iq2 = requireNotNull(ModelInfo.findModelFor("qwen4-35b-a3b-iq2-nl-g16", RuntimeBackend.NPU_HEXAGON))
+        val qwen4Iq4 = requireNotNull(ModelInfo.findModelFor("qwen4-35b-a3b-iq4-nl", RuntimeBackend.NPU_HEXAGON))
         val minicpm5Q3k = requireNotNull(ModelInfo.findModelFor("minicpm5-15b-a2.5b-q3k-compact", RuntimeBackend.NPU_HEXAGON))
         val minicpm5Q40 = requireNotNull(ModelInfo.findModelFor("minicpm5-15b-a2.5b-q40", RuntimeBackend.NPU_HEXAGON))
         val qwen35 = requireNotNull(ModelInfo.findModelFor("qwen35-35b-a3b-q2k", RuntimeBackend.NPU_HEXAGON))
@@ -112,11 +112,11 @@ class ModelCardUncensoredStateTest {
         // Both Qwen4 quant tiers reflect ON; MiniCPM5 reflects LOADING; Qwen3.5 reflects OFF.
         assertEquals(
             UncensoredPillVisualState.ON,
-            ModelCardUncensoredState.resolveVisualState(qwen4Q2k, RuntimeBackend.NPU_HEXAGON, ModelRowState.READY, familyStates)
+            ModelCardUncensoredState.resolveVisualState(qwen4Iq2, RuntimeBackend.NPU_HEXAGON, ModelRowState.READY, familyStates)
         )
         assertEquals(
             UncensoredPillVisualState.ON,
-            ModelCardUncensoredState.resolveVisualState(qwen4Q40, RuntimeBackend.NPU_HEXAGON, ModelRowState.READY, familyStates)
+            ModelCardUncensoredState.resolveVisualState(qwen4Iq4, RuntimeBackend.NPU_HEXAGON, ModelRowState.READY, familyStates)
         )
         assertEquals(
             UncensoredPillVisualState.LOADING,
@@ -134,7 +134,7 @@ class ModelCardUncensoredStateTest {
         // Switching to a NOT_DOWNLOADED sibling tier on Qwen4 shows muted DISABLED_NOT_DOWNLOADED without touching family state.
         assertEquals(
             UncensoredPillVisualState.DISABLED_NOT_DOWNLOADED,
-            ModelCardUncensoredState.resolveVisualState(qwen4Q40, RuntimeBackend.NPU_HEXAGON, ModelRowState.NOT_DOWNLOADED, familyStates)
+            ModelCardUncensoredState.resolveVisualState(qwen4Iq4, RuntimeBackend.NPU_HEXAGON, ModelRowState.NOT_DOWNLOADED, familyStates)
         )
         assertEquals(
             UncensoredPillVisualState.DISABLED_NOT_DOWNLOADED,

@@ -10,6 +10,8 @@
 #include "speculative.h"
 #include "server-common.h"
 
+#include <iterator>
+
 using json = nlohmann::ordered_json;
 
 //
@@ -644,11 +646,60 @@ json result_timings::to_json() const {
         base["draft_n_accepted"] = draft_n_accepted;
     }
 
+    if (prompt_restore_ms > 0.0) {
+        base["prompt_restore_ms"] = prompt_restore_ms;
+    }
+
     if (vision_encode_ms > 0.0) {
         base["vision_encode_ms"] = vision_encode_ms;
     }
 
     return base;
+}
+
+//
+// result_mobi_diagnostics
+//
+json result_mobi_diagnostics::to_json() const {
+    return json {
+        {"prompt_tokens_total",    prompt_tokens_total},
+        {"cached_tokens",          cached_tokens},
+        {"eval_tokens",            eval_tokens},
+        {"predicted_tokens",       predicted_tokens},
+        {"prefill_ms",             prefill_ms},
+        {"prompt_eval_ms",         prompt_eval_ms},
+        {"snapshot_restore_ms",    snapshot_restore_ms},
+        {"snapshot_save_ms",       snapshot_save_ms},
+        {"ttft_ms",                ttft_ms},
+        {"decode_ms",              decode_ms},
+        {"vision_encode_ms",       vision_encode_ms},
+        {"prefix_cache_source",    prefix_cache_source},
+        {"kv_used_tokens",         kv_used_tokens},
+        {"kv_capacity_tokens",     kv_capacity_tokens},
+        {"kv_overflow",            kv_overflow},
+        {"kv_offload_mode",        kv_offload_mode},
+        {"cache_prompt_requested", cache_prompt_requested},
+        {"slot_kv_reused",         slot_kv_reused},
+        {"slot_reset_forced",      slot_reset_forced},
+        {"slot_reset_reason",      slot_reset_reason},
+        {"kv_snapshot", json {
+            {"enabled",         kv_snap_enabled},
+            {"propagated",      kv_snap_propagated},
+            {"min_tokens",      kv_snap_min_tokens},
+            {"restore_status",  kv_snap_restore_status},
+            {"restored_tokens", kv_snap_restored_tokens},
+            {"restore_ms",      snapshot_restore_ms},
+            {"save_status",     kv_snap_save_status},
+            {"saved_tokens",    kv_snap_saved_tokens},
+            {"save_ms",         snapshot_save_ms},
+            {"invalidation",    kv_snap_invalidation},
+            {"store_hits",      kv_snap_store_hits},
+            {"store_misses",    kv_snap_store_misses},
+            {"store_saves",     kv_snap_store_saves},
+            {"store_evictions", kv_snap_store_evictions},
+            {"store_corrupt",   kv_snap_store_corrupt},
+        }},
+    };
 }
 
 //
@@ -771,6 +822,9 @@ json server_task_result_cmpl_final::to_json_non_oaicompat() {
         {"tokens_cached",       n_tokens_cached},
         {"timings",             timings.to_json()},
     };
+    if (emit_mobi_diagnostics && mobi_diag.present) {
+        res["mobi_diagnostics"] = mobi_diag.to_json();
+    }
     if (!stream && !probs_output.empty()) {
         res["completion_probabilities"] = completion_token_output::probs_vector_to_json(probs_output, post_sampling_probs);
     }
@@ -870,6 +924,9 @@ json server_task_result_cmpl_final::to_json_oaicompat_chat() {
     if (timings.prompt_n >= 0) {
         res.push_back({"timings", timings.to_json()});
     }
+    if (emit_mobi_diagnostics && mobi_diag.present) {
+        res.push_back({"mobi_diagnostics", mobi_diag.to_json()});
+    }
 
     return res;
 }
@@ -930,6 +987,9 @@ json server_task_result_cmpl_final::to_json_oaicompat_chat_stream() {
 
     if (timings.prompt_n >= 0) {
         deltas.back().push_back({"timings", timings.to_json()});
+    }
+    if (emit_mobi_diagnostics && mobi_diag.present && !deltas.empty()) {
+        deltas.back().push_back({"mobi_diagnostics", mobi_diag.to_json()});
     }
 
     // extra fields for debugging purposes
@@ -1980,6 +2040,33 @@ json server_task_result_set_image_token_limits::to_json() {
 }
 
 //
+// server_task_result_kv_flash_offload
+//
+
+json server_task_result_kv_flash_offload::to_json() {
+    return json {
+        { "freed_bytes", freed_bytes },
+    };
+}
+
+//
+// server_task_result_reset_conversation
+//
+
+json server_task_result_reset_conversation::to_json() {
+    return json {
+        { "success",                      ok },
+        { "skipped_busy",                 skipped_busy },
+        { "mmproj_unloaded",              mmproj_unloaded },
+        { "erased_tokens",                erased_tokens },
+        { "cleared_checkpoints",          cleared_checkpoints },
+        { "cleared_prompt_cache_entries", cleared_prompt_cache_entries },
+        { "kv_trimmed_bytes",             kv_trimmed_bytes },
+        { "moe_freed_bytes",              moe_freed_bytes },
+    };
+}
+
+//
 // server_prompt_cache
 //
 size_t server_prompt_cache::size() const {
@@ -2002,62 +2089,67 @@ size_t server_prompt_cache::n_tokens() const {
     return res;
 }
 
-server_prompt * server_prompt_cache::alloc(const server_prompt & prompt, size_t state_size_tgt, size_t state_size_dft) {
-    // first check if the current state is contained fully in the cache
-    for (auto it = states.begin(); it != states.end(); ++it) {
-        const int cur_lcp_len = it->tokens.get_common_prefix(prompt.tokens);
-
-        if (cur_lcp_len == (int) prompt.tokens.size()) {
+bool server_prompt_cache::save(const server_prompt & prompt, llama_context * ctx_tgt, llama_context * ctx_dft,
+                               int32_t id_slot, size_t size_tgt, size_t size_dft) {
+    if (prompt.tokens.empty()) {
+        return false;
+    }
+    for (const auto & state : states) {
+        if (state.tokens.get_common_prefix(prompt.tokens) == prompt.tokens.size()) {
             SRV_INF("%s", " - prompt is already in the cache, skipping\n");
-            return nullptr;
+            return true;
         }
     }
 
-    // next, remove any cached prompts that are fully contained in the current prompt
-    for (auto it = states.begin(); it != states.end();) {
-        const int len = it->tokens.get_common_prefix(prompt.tokens);
+    // A size probe is an upper bound. Only publish the bytes the state writer
+    // actually produced, after both contexts and the checkpoints are available.
+    auto capture = [id_slot](llama_context * ctx, size_t capacity, std::vector<uint8_t> & data) {
+        if (!capacity) {
+            return false;
+        }
+        data.resize(capacity);
+        const size_t written = llama_state_seq_get_data(ctx, data.data(), capacity, id_slot);
+        if (written == 0 || written > capacity) {
+            return false;
+        }
+        data.resize(written);
+        return true;
+    };
 
-        if (len == (int) it->tokens.size()) {
-            SRV_WRN(" - removing obsolete cached prompt with length %d\n", len);
+    try {
+        server_prompt_data data;
+        if (!capture(ctx_tgt, size_tgt, data.main) || (ctx_dft && !capture(ctx_dft, size_dft, data.drft))) {
+            SRV_WRN("%s", "failed to serialize prompt for RAM cache\n");
+            return false;
+        }
+        states.push_back({prompt.tokens.clone(), std::move(data), prompt.checkpoints});
+    } catch (const std::bad_alloc & e) {
+        SRV_ERR("failed to allocate memory for prompt cache state: %s\n", e.what());
+        limit_size = std::max<size_t>(1, 0.4*size());
+        SRV_WRN(" - cache size limit reduced to %.3f MiB\n", limit_size / (1024.0 * 1024.0));
+        update();
+        return false;
+    } catch (const std::exception & e) {
+        SRV_ERR("failed to save prompt cache state: %s\n", e.what());
+        return false;
+    }
 
+    // Keep shorter, usable prefixes until the replacement is complete.
+    const auto added = std::prev(states.end());
+    for (auto it = states.begin(); it != added;) {
+        const size_t len = it->tokens.get_common_prefix(prompt.tokens);
+        if (len == it->tokens.size()) {
+            SRV_WRN(" - removing obsolete cached prompt with length %zu\n", len);
             it = states.erase(it);
         } else {
             ++it;
         }
     }
-
-    std::vector<uint8_t> state_data_tgt;
-    std::vector<uint8_t> state_data_dft;
-
-    // check if we can allocate enough memory for the new state
-    try {
-        state_data_tgt.resize(state_size_tgt);
-        state_data_dft.resize(state_size_dft);
-    } catch (const std::bad_alloc & e) {
-        SRV_ERR("failed to allocate memory for prompt cache state: %s\n", e.what());
-
-        limit_size = std::max<size_t>(1, 0.4*size());
-
-        SRV_WRN(" - cache size limit reduced to %.3f MiB\n", limit_size / (1024.0 * 1024.0));
-
-        update();
-
-        return nullptr;
-    }
-
-    states.push_back({
-        /*.tokens      =*/ prompt.tokens.clone(),
-        /*.data        =*/ {
-            /*.main =*/ std::move(state_data_tgt),
-            /*.drft =*/ std::move(state_data_dft),
-        },
-        /*.checkpoints =*/ prompt.checkpoints,
-    });
-
-    return &states.back();
+    return true;
 }
 
-bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot) {
+server_prompt_cache::load_result server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new,
+                                                           llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot) {
     const int lcp_best = prompt.tokens.get_common_prefix(tokens_new);
 
     float f_keep_best = prompt.tokens.size() > 0 ? float(lcp_best) / prompt.tokens.size() : -1.0f; // empty slot: any cache entry wins
@@ -2087,49 +2179,35 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         }
     }
 
-    if (it_best != states.end()) {
-        SRV_INF(" - found better prompt with f_keep = %.3f, sim = %.3f\n", f_keep_best, sim_best);
+    if (it_best == states.end()) {
+        return load_result::miss;
+    }
+    SRV_INF(" - found better prompt with f_keep = %.3f, sim = %.3f\n", f_keep_best, sim_best);
 
-        {
-            auto & data = it_best->data.main;
+    const auto restore = [id_slot](llama_context * ctx, const std::vector<uint8_t> & data) {
+        return !data.empty() && llama_state_seq_set_data(ctx, data.data(), data.size(), id_slot) == data.size();
+    };
 
-            const size_t size = data.size();
-            const size_t n = llama_state_seq_set_data_ext(ctx_tgt, data.data(), size, id_slot, 0);
-            if (n != size) {
-                SRV_ERR("failed to restore state with size %zu\n", size);
-
-                return false;
-            }
-
-            data.clear();
-            data.shrink_to_fit();
-        }
-
-        {
-            auto & data = it_best->data.drft;
-
-            if (!data.empty()) {
-                GGML_ASSERT(ctx_dft);
-
-                const size_t size = data.size();
-                const size_t n = llama_state_seq_set_data_ext(ctx_dft, data.data(), size, id_slot, 0);
-                if (n != size) {
-                    SRV_WRN("failed to restore state with size %zu\n", size);
-
-                    return false;
-                }
-
-                data.clear();
-                data.shrink_to_fit();
-            }
-        }
-
-        prompt = std::move(*it_best);
-
+    // The caller clears the slot on failure. Retire the failed entry as well:
+    // a damaged longer prefix would prevent a fresh replacement from being saved.
+    bool ok = false;
+    try {
+        const auto & data = it_best->data;
+        const bool has_draft = !data.drft.empty();
+        ok = has_draft == (ctx_dft != nullptr) &&
+             restore(ctx_tgt, data.main) && (!ctx_dft || restore(ctx_dft, data.drft));
+    } catch (const std::exception & e) {
+        SRV_ERR("failed to restore prompt cache state: %s\n", e.what());
+    }
+    if (!ok) {
         states.erase(it_best);
+        return load_result::failed;
     }
 
-    return true;
+    it_best->data = {};
+    prompt = std::move(*it_best);
+    states.erase(it_best);
+    return load_result::restored;
 }
 
 void server_prompt_cache::update() {

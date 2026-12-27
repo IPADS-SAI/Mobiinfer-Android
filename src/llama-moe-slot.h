@@ -74,6 +74,10 @@ public:
     /// True when elastic_compute_grow should borrow chunk_paging slabs before
     /// growing the temporary wide-prefill compute buffer by `extra_bytes`.
     bool should_lend_for_elastic_compute(size_t extra_bytes) const;
+    /// Probe without changing mappings. Recheck after synchronizing backends,
+    /// before any graph binding, L0 prefetch, or elastic compute loan.
+    size_t prefill_reclaim_bytes(int32_t n_rows) const;
+    size_t reclaim_for_prefill(int32_t n_rows);
     /// Returns a device-resident [1, n_expert] I32 slot lookup table tensor when
     /// `layer` is eligible for zero-CPU-split DSP slot translation (all experts
     /// resident in the decode window for `n_rows`). Returns nullptr otherwise.
@@ -95,6 +99,10 @@ public:
     bool has_step_error() const;
     void clear_step_error();
     std::string step_error_message() const;
+    // C-ABI exception containment hook for all ggml_map_custom* / Stage-2 miss
+    // trampolines (invoked across pure-C ggml-cpu.c without C++ unwind tables).
+    void handle_custom_op_exception(int layer, ggml_tensor * dst, bool partial_scatter,
+                                    const char * op_name, const char * what) noexcept;
 
     /// Stage-2 decode-step lifecycle hooks around graph compute.
     bool begin_stage2_step(int n_rows);
@@ -112,6 +120,7 @@ public:
     size_t release_window_slabs(size_t target_bytes);
     size_t restore_window_slabs(size_t target_bytes);
     int64_t pressure_step(int32_t low_mb, int32_t high_mb, int32_t need_mb, int32_t cooldown_ms);
+    size_t  reclaim_growth_for_reset(int32_t low_mb);
     bool    progressive_boot_pending() const;
     int64_t progressive_boot_step(int32_t max_chunks, int32_t max_ms);
     bool decode_in_flight() const;

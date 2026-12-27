@@ -84,7 +84,7 @@ void apply_android_runtime_defaults(const common_params & params) {
         bool is_dspine = has_spec_type(params, COMMON_SPECULATIVE_TYPE_DRAFT_DSPINE);
         int  dft_n_max = params.speculative.draft.n_max_explicit && params.speculative.draft.n_max > 0
                              ? params.speculative.draft.n_max
-                             : 7;
+                             : 6;
         if (params.speculative.has_dft()) {
             gguf_init_params gparams = { /*.no_alloc =*/ true, /*.ctx =*/ nullptr };
             gguf_context * dft_gguf = gguf_init_from_file(params.speculative.draft.mparams.path.c_str(), gparams);
@@ -99,7 +99,7 @@ void apply_android_runtime_defaults(const common_params & params) {
                             if (bs_kid >= 0 && gguf_get_kv_type(dft_gguf, bs_kid) == GGUF_TYPE_UINT32) {
                                 const uint32_t bs = gguf_get_val_u32(dft_gguf, bs_kid);
                                 if (bs >= 2) {
-                                    dft_n_max = (int) (bs - 1);
+                                    dft_n_max = std::min<int>((int) (bs - 1), 6);
                                 }
                             }
                         }

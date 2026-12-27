@@ -10,6 +10,7 @@
 #include "dma-queue.h"
 #include "hvx-utils.h"
 #include "hvx-norm.h"
+#include "hvx-hadamard.h"
 
 #define GGML_COMMON_DECL_C
 #include "ggml-common.h"
@@ -112,6 +113,7 @@ struct htp_glu_context {
     const float *            vtcm_weight;
     float                    rms_eps;
     float                    rms_scale;
+    uint32_t                 src1_hadamard_n;
 };
 
 #define htp_glu_op_preamble                                            \
@@ -685,6 +687,13 @@ static void sigglu_f32(const float * restrict src0,
                        const uint32_t num_rows,
                        const struct htp_glu_context * gctx) {
     htp_glu_op_preamble;
+
+    if (gctx->src1_hadamard_n) {
+        for (uint32_t ib = 0; ib < num_rows; ib++) {
+            uint8_t * s1_ptr = (uint8_t *) src1 + (ib * src1_row_size_aligned);
+            hvx_fwht_blocks_f32_inplace(s1_ptr, (uint32_t) nc, gctx->src1_hadamard_n);
+        }
+    }
 
     const uint32_t epv = 128 / sizeof(float);
     if ((nc & (epv - 1)) == 0 &&
@@ -1460,6 +1469,19 @@ static int execute_op_glu_f32(struct htp_ops_context * octx) {
     gctx.vtcm_weight = NULL;
     gctx.rms_eps     = 0.0f;
     gctx.rms_scale   = 0.0f;
+    gctx.src1_hadamard_n = kparams->src1_hadamard_n;
+    if (gctx.src1_hadamard_n != 0u) {
+        if (octx->op != HTP_OP_GLU_SIGMOID ||
+            (octx->op_params[15] != HTP_GLU_VARIANT_NONE &&
+             octx->op_params[15] != HTP_GLU_VARIANT_STRIDED_3D) ||
+            !src1 ||
+            gctx.src1_hadamard_n < 32u ||
+            (gctx.src1_hadamard_n & (gctx.src1_hadamard_n - 1u)) != 0u ||
+            (dst->ne[0] & 31u) != 0u ||
+            (dst->ne[0] % gctx.src1_hadamard_n) != 0u) {
+            return HTP_STATUS_INVAL_PARAMS;
+        }
+    }
 
     if ((octx->op == HTP_OP_GLU_SIGMOID || octx->op == HTP_OP_GLU_SWIGLU) &&
         octx->op_params[15] == HTP_GLU_VARIANT_RMS_SIGMOID) {
@@ -1535,6 +1557,11 @@ static int execute_op_glu_f32(struct htp_ops_context * octx) {
         if (octx->op == HTP_OP_GLU_SWIGLU) {
             hvx_swiglu_f32_vec((HVX_Vector *) vtcm_d, (const HVX_Vector *) vtcm_s0, (const HVX_Vector *) vtcm_s1, total_vecs);
         } else {
+            if (gctx.src1_hadamard_n) {
+                for (uint32_t r = 0; r < nrows; ++r) {
+                    hvx_fwht_blocks_f32_inplace(vtcm_s1 + (size_t) r * dst_row_size, (uint32_t) gctx.nc, gctx.src1_hadamard_n);
+                }
+            }
             hvx_sigglu_f32_vec((HVX_Vector *) vtcm_d, (const HVX_Vector *) vtcm_s0, (const HVX_Vector *) vtcm_s1, total_vecs);
         }
         dma_queue_push(dma0, dma_make_data(dst->data + (size_t) row_start * dst_row_size, vtcm_d),
@@ -1592,6 +1619,9 @@ static int execute_op_glu_f16(struct htp_ops_context * octx) {
     }
 
     const struct htp_glu_kernel_params * kparams = (const struct htp_glu_kernel_params *) octx->kernel_params;
+    if (kparams->src1_hadamard_n != 0u) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
 
     if (!htp_ops_context_set_n_hvx(octx, kparams->n_hvx)) {
         return HTP_STATUS_INVAL_PARAMS;

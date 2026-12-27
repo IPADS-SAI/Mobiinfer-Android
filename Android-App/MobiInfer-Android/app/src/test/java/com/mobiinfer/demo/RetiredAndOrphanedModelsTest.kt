@@ -122,6 +122,28 @@ class RetiredAndOrphanedModelsTest {
         // Unsupported on non-NPU backends even when includeRetired = true.
         assertNull(ModelInfo.findModelFor("qwen4-35b-a3b-q4k", RuntimeBackend.GPU_VULKAN, includeRetired = true))
         assertNull(ModelInfo.findModelFor("qwen4-35b-a3b-q4k", RuntimeBackend.CPU, includeRetired = true))
+
+        // Retired legacy K-quant Qwen4 tiers stay resolvable on NPU (and q2k-std on GPU/CPU) with downloads disabled.
+        for (legacyId in listOf("qwen4-35b-a3b-q2k", "qwen4-35b-a3b", "qwen4-35b-a3b-q40", "qwen4-35b-a3b-gsq-rco-q3k")) {
+            assertNull(ModelInfo.findModelFor(legacyId, RuntimeBackend.NPU_HEXAGON))
+            val retired = requireNotNull(ModelInfo.findModelFor(legacyId, RuntimeBackend.NPU_HEXAGON, includeRetired = true))
+            assertTrue(retired.retired)
+            assertFalse(retired.hasRemoteSources)
+            assertEquals("models/qwen4-les-hexagon.gguf", retired.ggufFileName)
+            assertEquals("experts-htp-tiled", retired.expertsDirectory)
+            assertEquals(40, retired.expertsLayerCount)
+            assertEquals("models/mmproj-Qwen4-35B-A3B-Q8_0-pad4320.gguf", retired.mmprojFileName)
+            assertTrue(retired.mmprojOptionalForInference)
+            assertTrue(retired.draftOptionalForInference)
+            assertTrue(retired.isHybridGdn)
+            assertTrue(retired.supportsUltraLongContext)
+            assertTrue(retired.supportsThinking)
+        }
+        val retiredQ2kGpu = requireNotNull(ModelInfo.findModelFor("qwen4-35b-a3b-q2k", RuntimeBackend.GPU_VULKAN, includeRetired = true))
+        assertTrue(retiredQ2kGpu.retired)
+        assertFalse(retiredQ2kGpu.hasRemoteSources)
+        assertEquals("qwen4-35b-a3b-q2k-std", retiredQ2kGpu.effectiveDirName)
+        assertEquals("Qwen4-35B-A3B-Q2_K.gguf", retiredQ2kGpu.ggufFileName)
     }
 
     @Test
@@ -178,13 +200,13 @@ class RetiredAndOrphanedModelsTest {
         )
         assertEquals("qwen4-35b-a3b-q4k", prefs.getString(ModelPrefsStore.KEY_SELECTED_MODEL, null))
 
-        // Deleted from disk -> falls back cleanly to default Q2_K.
+        // Deleted from disk -> falls back cleanly to default Pure-NPU IQ2.
         val fallback = ModelPrefsStore.getSelectedModel(
             preferences = prefs,
             activeBackend = RuntimeBackend.NPU_HEXAGON,
             hasLocalFilesCheck = { false }
         )
-        assertEquals("qwen4-35b-a3b-q2k", fallback.id)
+        assertEquals("qwen4-35b-a3b-iq2-nl-g16", fallback.id)
 
         // applyDefaultModelIfNeeded rolls incomplete/missing retired selection forward to default.
         ModelPrefsStore.applyDefaultModelIfNeeded(
@@ -192,21 +214,38 @@ class RetiredAndOrphanedModelsTest {
             activeBackend = RuntimeBackend.NPU_HEXAGON,
             modelsExistCheck = { false }
         )
-        assertEquals("qwen4-35b-a3b-q2k", prefs.getString(ModelPrefsStore.KEY_SELECTED_MODEL, null))
+        assertEquals("qwen4-35b-a3b-iq2-nl-g16", prefs.getString(ModelPrefsStore.KEY_SELECTED_MODEL, null))
+
+        // Existing upgraders who installed legacy qwen4-35b-a3b-q2k or qwen4-35b-a3b-q40 keep their selection.
+        for (legacyId in listOf("qwen4-35b-a3b-q2k", "qwen4-35b-a3b", "qwen4-35b-a3b-q40", "qwen4-35b-a3b-gsq-rco-q3k")) {
+            val legacyPrefs = FakeSharedPreferences()
+            ModelPrefsStore.setSelectedModel(legacyPrefs, legacyId)
+            assertEquals(
+                legacyId,
+                ModelPrefsStore.getSelectedModel(legacyPrefs, RuntimeBackend.NPU_HEXAGON) { it.id == legacyId }.id
+            )
+            ModelPrefsStore.applyDefaultModelIfNeeded(legacyPrefs, RuntimeBackend.NPU_HEXAGON) { it.id == legacyId }
+            assertEquals(legacyId, legacyPrefs.getString(ModelPrefsStore.KEY_SELECTED_MODEL, null))
+        }
     }
 
     @Test
     fun orphanScannerIgnoresKnownActiveReservedAndShownRetiredDirs() {
         val modelsRoot = tempFolder.newFolder("models")
-        // Active NPU model
-        File(modelsRoot, "qwen4-35b-a3b-q40/models/qwen4-les-hexagon.gguf").apply {
+        // Active Pure-NPU model
+        File(modelsRoot, "qwen4-35b-a3b-iq4-nl/models/qwen4-les-hexagon.gguf").apply {
             parentFile?.mkdirs()
             writeBytes(ByteArray(1000))
         }
         // Active standard variant dir
-        File(modelsRoot, "qwen4-35b-a3b-q2k-std/Qwen4-35B-A3B-Q2_K.gguf").apply {
+        File(modelsRoot, "qwen4-35b-a3b-iq2-nl-g16-std/Qwen4-35B-A3B-Q2_K.gguf").apply {
             parentFile?.mkdirs()
             writeBytes(ByteArray(900))
+        }
+        // Retired standard variant dir (preserved for GPU/CPU upgraders)
+        File(modelsRoot, "qwen4-35b-a3b-q2k-std/Qwen4-35B-A3B-Q2_K.gguf").apply {
+            parentFile?.mkdirs()
+            writeBytes(ByteArray(850))
         }
         // Reserved shared accessory dir
         File(modelsRoot, "shared/tokenizer.json").apply {
@@ -243,10 +282,12 @@ class RetiredAndOrphanedModelsTest {
         assertEquals(512L, orphansNpu[1].sizeBytes)
         assertEquals(1, orphansNpu[1].fileCount)
 
-        // On GPU_VULKAN where NPU-only retired Q4_K cannot run and has no card, it IS reclaimable as orphan.
+        // On GPU_VULKAN where NPU-only retired Q4_K cannot run and has no card, it IS reclaimable as orphan,
+        // whereas retired q2k-std IS still recognized on GPU_VULKAN.
         val knownGpu = ModelInfo.knownStorageDirNames(RuntimeBackend.GPU_VULKAN)
         val orphansGpu = ModelStorage.findOrphanedModelDirs(modelsRoot, knownGpu)
         assertTrue(orphansGpu.any { it.dirName == "qwen4-35b-a3b-q4k" && it.sizeBytes == 2000L })
+        assertFalse(orphansGpu.any { it.dirName == "qwen4-35b-a3b-q2k-std" })
     }
 
     @Test

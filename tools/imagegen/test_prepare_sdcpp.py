@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Host-side unit tests for prepare-sdcpp and check_apk_image_libs.py."""
+"""Host-side unit tests for prepare-sdcpp and unified APK imagegen packaging checks."""
 from __future__ import annotations
 
+import importlib.util
 import json
 import runpy
 import shutil
@@ -18,17 +19,36 @@ HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[1]
 PREPARE = HERE / "prepare-sdcpp"
 
-sys.path.insert(0, str(HERE))
-import check_apk_image_libs  # noqa: E402
+_APK_PACKAGING_PATH = REPO_ROOT / "scripts/ci/check-apk-packaging.py"
+_APK_SPEC = importlib.util.spec_from_file_location("check_apk_packaging_unified", _APK_PACKAGING_PATH)
+assert _APK_SPEC is not None and _APK_SPEC.loader is not None
+apk_packaging = importlib.util.module_from_spec(_APK_SPEC)
+sys.modules["check_apk_packaging_unified"] = apk_packaging
+_APK_SPEC.loader.exec_module(apk_packaging)
 
 
-def make_elf_stub(machine: int) -> bytes:
-    header = bytearray(64)
+def make_elf64_stub(machine: int, pt_load_align: int = 0x4000) -> bytes:
+    header = bytearray(128)
     header[0:4] = b"\x7fELF"
     header[4] = 2  # ELFCLASS64
     header[5] = 1  # ELFDATA2LSB
-    struct.pack_into("<H", header, 16, 3)  # ET_DYN
-    struct.pack_into("<H", header, 18, machine)
+    struct.pack_into("<HH", header, 16, 3, machine)  # ET_DYN
+    struct.pack_into("<Q", header, 32, 64)  # e_phoff
+    struct.pack_into("<HH", header, 54, 56, 1)  # e_phentsize, e_phnum
+    struct.pack_into("<IIQQQQQQ", header, 64, 1, 5, 0, 0, 0, 64, 64, pt_load_align)
+    return bytes(header)
+
+
+def make_elf32_skel_stub(isa: int) -> bytes:
+    header = bytearray(128)
+    header[0:4] = b"\x7fELF"
+    header[4] = 1  # ELFCLASS32
+    header[5] = 1  # ELFDATA2LSB
+    struct.pack_into("<HH", header, 16, 3, apk_packaging.EM_QDSP6)
+    struct.pack_into("<I", header, 28, 52)
+    header[36] = isa
+    struct.pack_into("<HH", header, 42, 32, 1)
+    struct.pack_into("<IIIIIIII", header, 52, 1, 0, 0, 0, 64, 64, 5, 4096)
     return bytes(header)
 
 
@@ -47,52 +67,64 @@ class TestCheckApkImageLibs(unittest.TestCase):
 
     def _valid_entries(self) -> dict[str, bytes]:
         entries = {
-            "lib/arm64-v8a/libimagegen.so": make_elf_stub(check_apk_image_libs.EM_AARCH64),
-            "lib/arm64-v8a/libstable-diffusion.so": make_elf_stub(check_apk_image_libs.EM_AARCH64),
-            "lib/arm64-v8a/libggml-htp-v79.so": make_elf_stub(check_apk_image_libs.EM_QDSP6),
-            "lib/arm64-v8a/libomp.so": make_elf_stub(check_apk_image_libs.EM_AARCH64),
+            "lib/arm64-v8a/libmobiinfer.so": make_elf64_stub(apk_packaging.EM_AARCH64),
+            "lib/arm64-v8a/libllama.so": make_elf64_stub(apk_packaging.EM_AARCH64),
+            "lib/arm64-v8a/libimagegen.so": make_elf64_stub(apk_packaging.EM_AARCH64),
+            "lib/arm64-v8a/libstable-diffusion.so": make_elf64_stub(apk_packaging.EM_AARCH64),
+            "lib/arm64-v8a/libggml-htp-v79.so": make_elf32_skel_stub(0x79),
+            "lib/arm64-v8a/libomp.so": make_elf64_stub(apk_packaging.EM_AARCH64),
         }
-        for v in check_apk_image_libs.SKEL_VERSIONS:
-            entries[f"lib/arm64-v8a/libggml-htp-img-v{v}.so"] = make_elf_stub(check_apk_image_libs.EM_QDSP6)
+        for v in apk_packaging.SKEL_VERSIONS:
+            entries[f"lib/arm64-v8a/libggml-htp-img-v{v}.so"] = make_elf32_skel_stub(int(str(v), 16))
         return entries
 
     def test_valid_apk(self) -> None:
         apk = self.tmp / "valid.apk"
         make_apk(apk, self._valid_entries())
-        self.assertEqual(check_apk_image_libs.check_apk(apk), [])
+        errs, _ = apk_packaging.validate_apk_packaging(apk, require_imagegen_skels=True)
+        self.assertEqual(errs, [])
 
     def test_missing_skel_rejected(self) -> None:
         entries = self._valid_entries()
         del entries["lib/arm64-v8a/libggml-htp-img-v85.so"]
         apk = self.tmp / "missing.apk"
         make_apk(apk, entries)
-        errs = check_apk_image_libs.check_apk(apk)
-        self.assertTrue(errs)
+        errs, _ = apk_packaging.validate_apk_packaging(apk, require_imagegen_skels=True)
+        self.assertTrue(any("libggml-htp-img-v85.so" in e for e in errs))
 
     def test_wrong_skel_arch_rejected(self) -> None:
         entries = self._valid_entries()
-        entries["lib/arm64-v8a/libggml-htp-img-v81.so"] = make_elf_stub(check_apk_image_libs.EM_AARCH64)
+        entries["lib/arm64-v8a/libggml-htp-img-v81.so"] = make_elf64_stub(apk_packaging.EM_AARCH64)
         apk = self.tmp / "wrong-arch.apk"
         make_apk(apk, entries)
-        errs = check_apk_image_libs.check_apk(apk)
-        self.assertTrue(any("ELF machine" in e for e in errs))
+        errs, _ = apk_packaging.validate_apk_packaging(apk, require_imagegen_skels=True)
+        self.assertTrue(any("Hexagon DSP skel" in e for e in errs))
 
     def test_empty_lib_rejected(self) -> None:
         entries = self._valid_entries()
         entries["lib/arm64-v8a/libimagegen.so"] = b""
         apk = self.tmp / "empty.apk"
         make_apk(apk, entries)
-        errs = check_apk_image_libs.check_apk(apk)
+        errs, _ = apk_packaging.validate_apk_packaging(apk, require_imagegen_skels=True)
         self.assertTrue(any("empty" in e for e in errs))
 
     def test_expect_absent(self) -> None:
         apk_clean = self.tmp / "clean.apk"
-        make_apk(apk_clean, {"lib/arm64-v8a/libggml-htp-v79.so": make_elf_stub(check_apk_image_libs.EM_QDSP6)})
-        self.assertEqual(check_apk_image_libs.check_apk(apk_clean, expect_absent=True), [])
+        make_apk(
+            apk_clean,
+            {
+                "lib/arm64-v8a/libmobiinfer.so": make_elf64_stub(apk_packaging.EM_AARCH64),
+                "lib/arm64-v8a/libllama.so": make_elf64_stub(apk_packaging.EM_AARCH64),
+                "lib/arm64-v8a/libggml-htp-v79.so": make_elf32_skel_stub(0x79),
+            },
+        )
+        errs_clean, _ = apk_packaging.validate_apk_packaging(apk_clean, expect_no_imagegen=True)
+        self.assertEqual(errs_clean, [])
 
         apk_dirty = self.tmp / "dirty.apk"
         make_apk(apk_dirty, self._valid_entries())
-        self.assertTrue(check_apk_image_libs.check_apk(apk_dirty, expect_absent=True))
+        errs_dirty, _ = apk_packaging.validate_apk_packaging(apk_dirty, expect_no_imagegen=True)
+        self.assertTrue(errs_dirty)
 
 
 class TestPrepareSdCpp(unittest.TestCase):
@@ -163,8 +195,13 @@ class TestPrepareSdCpp(unittest.TestCase):
         self.assertIn("git submodule update", res.stderr)
 
     def test_subdirectory_not_checkout_root_rejected(self) -> None:
+        # Source archives and remote build workspaces do not include the parent .git.
+        checkout = self.tmp / "checkout"
+        subdir = checkout / "nested"
+        subdir.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(checkout)], check=True)
         res = self._run(
-            "--sd-dir", str(REPO_ROOT / "tools"),
+            "--sd-dir", str(subdir),
             "--out-dir", str(self.tmp / "out"),
         )
         self.assertNotEqual(res.returncode, 0)

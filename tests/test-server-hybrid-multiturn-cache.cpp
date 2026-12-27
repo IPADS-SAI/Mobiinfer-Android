@@ -35,6 +35,7 @@
 #include "../src/llama-ext.h"
 #include "../src/llama-model-saver.h"
 
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -43,11 +44,36 @@
 #include <cstring>
 #include <filesystem>
 #include <memory>
+#include <new>
 #include <random>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
+
+#ifdef LLAMA_TEST_PROMPT_RESTORE
+// Only the worker reads from the optional history. Speculative rollback
+// always uses the regular state API, including when a failure is pending.
+struct restore_fault {
+    llama_context * ctx;
+    bool            fail_alloc;
+};
+static std::atomic<const restore_fault *> pending_restore_fault{nullptr};
+
+static size_t read_prompt_history(llama_context * ctx, const uint8_t * src, size_t size,
+                                  llama_seq_id seq_id, llama_state_seq_flags flags) {
+    const auto * fault = pending_restore_fault.load();
+    if (fault && flags == LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY && ctx == fault->ctx) {
+        pending_restore_fault.store(nullptr);
+        if (fault->fail_alloc) {
+            throw std::bad_alloc(); // target already restored, draft reader allocation fails
+        }
+        GGML_ASSERT(size > 1);
+        --size; // let the real reader partially consume the target state
+    }
+    return llama_state_seq_set_data_ext(ctx, src, size, seq_id, flags);
+}
+#endif
 
 namespace {
 
@@ -262,7 +288,12 @@ struct server_harness {
         if (!ctx.load_model(params)) {
             return false;
         }
-        worker = std::thread([this]() { ctx.start_loop(); });
+        worker = std::thread([this]() {
+#ifdef LLAMA_TEST_PROMPT_RESTORE
+            common_test_set_prompt_reader(read_prompt_history);
+#endif
+            ctx.start_loop();
+        });
         running = true;
         return true;
     }
@@ -451,6 +482,112 @@ int main() {
                         r2.n_prompt_tokens_cache, r3.n_prompt_tokens_cache, rs2.n_prompt_tokens_cache);
             srv.stop();
         }
+
+        // Optional history snapshots are disposable. A denial or a failed
+        // allocation must not poison the current request or the next turn.
+        for (const bool fail_allocation : { false, true }) {
+            std::atomic<int> probes{0};
+            server_harness srv;
+            srv.ctx.set_checkpoint_budget_cb([&]() -> size_t {
+                if (++probes == 1) {
+                    if (fail_allocation) {
+                        throw std::bad_alloc();
+                    }
+                    return 1; // smaller than even a single state header
+                }
+                return SIZE_MAX;
+            });
+            REQUIRE(srv.start({
+                "llama-server", "-m", qwen4_gguf,
+                "-c", "512", "--parallel", "1",
+                "-b", "128", "-ub", "128", "-fa", "on",
+                "--ctx-checkpoints", "1", "--checkpoint-min-step", "256",
+                "--no-warmup", "-ngl", "0", "-t", "1",
+            }), "checkpoint pressure server start failed");
+
+            const auto r1 = run_completion(srv.ctx, turn1_prompt, kThinkGen, true, 16);
+            sync_server_idle(srv.ctx);
+            CHECK(probes == 1);
+            CHECK(r1.tokens.size() >= kPredict && llama_tokens(r1.tokens.begin(), r1.tokens.begin() + kPredict) == ref_turn1);
+            const auto r2 = run_completion(srv.ctx, turn2_prompt, kThinkGen, true, 228);
+            sync_server_idle(srv.ctx);
+            CHECK(r2.n_prompt_tokens_cache == 0);
+            CHECK(r2.tokens.size() >= kPredict && llama_tokens(r2.tokens.begin(), r2.tokens.begin() + kPredict) == ref_turn2);
+            const auto r3 = run_completion(srv.ctx, turn3_prompt, kPredict, true, 270);
+            sync_server_idle(srv.ctx);
+            CHECK(r3.n_prompt_tokens_cache == (int32_t) turn2_prompt.size());
+            CHECK(r3.tokens == ref_turn3);
+            srv.stop();
+
+            // After joining the sole worker, serialize the same state twice to
+            // exercise the two-buffer limit without a separate draft fixture.
+            auto * ctx = srv.ctx.get_llama_context();
+            REQUIRE(ctx != nullptr, "missing checkpoint test context");
+            const size_t bytes = llama_state_seq_get_size_ext(ctx, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            REQUIRE(bytes > 0 && bytes <= SIZE_MAX / 2, "invalid checkpoint size");
+            common_prompt_checkpoint ckpt{};
+            CHECK(!ckpt.try_save_prompt(ctx, ctx, 0, 2 * bytes - 1));
+            CHECK(ckpt.empty() && !ckpt.has_dft);
+            CHECK(ckpt.try_save_prompt(ctx, ctx, 0, 2 * bytes));
+            CHECK(ckpt.has_dft && ckpt.size() == 2 * bytes);
+            CHECK(ckpt.try_save_prompt(ctx, nullptr, 0, bytes));
+            CHECK(!ckpt.has_dft && ckpt.size() == bytes);
+            CHECK(ckpt.try_load_prompt(ctx, nullptr, 0));
+
+            // A partial read on either side must invalidate the whole checkpoint.
+            REQUIRE(ckpt.try_save_prompt(ctx, ctx, 0, 2 * bytes), "failed to save paired checkpoint");
+            CHECK(ckpt.try_load_prompt(ctx, ctx, 0));
+            ckpt.data_dft.pop_back();
+            CHECK(!ckpt.try_load_prompt(ctx, ctx, 0));
+            ckpt.data_tgt.pop_back();
+            CHECK(!ckpt.try_load_prompt(ctx, nullptr, 0));
+        }
+
+#ifdef LLAMA_TEST_PROMPT_RESTORE
+        // A partial target read or a draft allocation failure after restoring
+        // the target must replay this prompt and allow fresh reuse next turn.
+        for (const bool draft : { true, false }) {
+            restore_fault fault{nullptr, draft};
+            server_harness srv;
+            std::vector<std::string> args = {
+                "llama-server", "-m", qwen4_gguf,
+                "-c", "512", "--parallel", "1",
+                "-b", "128", "-ub", "128", "-fa", "on",
+                "--ctx-checkpoints", draft ? "1" : "5", "--checkpoint-min-step", "256",
+                "--no-warmup", "-ngl", "0", "-t", "1",
+            };
+            if (draft) {
+                args.insert(args.end(), {"--spec-draft-model", llama_gguf, "--spec-draft-n-max", "4",
+                                         "--spec-draft-n-min", "0", "--spec-draft-p-min", "0.0"});
+            }
+            REQUIRE(srv.start(args), "checkpoint restore server start failed");
+            (void) run_completion(srv.ctx, turn1_prompt, kThinkGen, true, 16);
+            sync_server_idle(srv.ctx);
+            fault.ctx = draft ? srv.ctx.get_draft_context() : srv.ctx.get_llama_context();
+            REQUIRE(fault.ctx, "missing checkpoint context");
+            pending_restore_fault.store(&fault);
+            const auto r2 = run_completion(srv.ctx, turn2_prompt, kThinkGen, true, 228);
+            sync_server_idle(srv.ctx);
+            CHECK(pending_restore_fault.exchange(nullptr) == nullptr);
+            const auto diag = srv.ctx.get_last_request_diagnostics();
+            CHECK(diag.slot_reset_forced && diag.slot_reset_reason == "ram_ckpt_failed");
+            CHECK(r2.n_prompt_tokens_cache == 0);
+            CHECK(r2.tokens.size() >= kPredict && llama_tokens(r2.tokens.begin(), r2.tokens.begin() + kPredict) == ref_turn2);
+            const auto r3 = run_completion(srv.ctx, turn3_prompt, kPredict, true, 270);
+            sync_server_idle(srv.ctx);
+            CHECK(r3.n_prompt_tokens_cache == (int32_t) turn2_prompt.size());
+            CHECK(r3.tokens == ref_turn3);
+            if (!draft) {
+                // Enough history slots to retain the old 16-token checkpoint
+                // unless the failed restore discarded all stale entries.
+                const auto edited = run_completion(srv.ctx, edited_prompt, kPredict, true, 16);
+                sync_server_idle(srv.ctx);
+                CHECK(edited.n_prompt_tokens_cache == 0);
+                CHECK(edited.tokens == ref_edited);
+            }
+            srv.stop();
+        }
+#endif
 
         // ── Scenario 2: n_ctx_checkpoints = 2 (edit/regenerate + <think>-strip) ─
         {
@@ -796,8 +933,8 @@ int main() {
                 (void) run_completion(srv1.ctx, session_a, kPredict, true, /*n_before_user=*/128);
                 sync_server_idle(srv1.ctx);
                 const auto st1 = srv1.ctx.get_kv_snapshot_stats();
-                CHECK_MSG(st1.saves >= 1u && st1.entry_count >= 1u,
-                          "Scenario 9 Session 1 should save [system + tools] prefix snapshot");
+                CHECK_MSG(st1.saves == 1u && st1.entry_count == 1u,
+                          "Scenario 9 Session 1 should save only the [system + tools] prefix snapshot");
                 srv1.stop();
             }
 
@@ -832,6 +969,162 @@ int main() {
             }
         }
 
+        // A small follow-up must not evict another conversation by saving both
+        // the pre-user boundary and the end of the same short prompt.
+        {
+            const std::string snap_dir = (tmp.path / "snaps_two_chats").string();
+            const auto doc_a = make_prompt(128, 411);
+            const auto doc_b = make_prompt(128, 412);
+            const auto suffix = make_prompt(32, 413);
+            auto restart = [&](const llama_tokens & doc, bool followup, size_t expected_entries) {
+                server_harness srv;
+                REQUIRE(srv.start({
+                    "llama-server", "-m", qwen4_gguf,
+                    "-c", "512", "--parallel", "1",
+                    "-b", "128", "-ub", "128", "-fa", "on",
+                    "--ctx-checkpoints", "1", "--checkpoint-min-step", "256",
+                    "--no-warmup", "-ngl", "0", "-t", "1",
+                }), "two-chat server start failed");
+                srv.ctx.configure_kv_snapshot_store(
+                    snap_dir, true, 64ull * 1024ull * 1024ull, /*max_entries=*/2u, /*min_tokens=*/64u);
+                const auto prompt = followup ? concat_tokens(doc, suffix) : doc;
+                const auto result = run_completion(srv.ctx, prompt, kPredict, true,
+                    /*n_before_user=*/followup ? 140 : -1);
+                sync_server_idle(srv.ctx);
+                const auto stats = srv.ctx.get_kv_snapshot_stats();
+                CHECK_MSG(stats.entry_count == expected_entries, "short continuation wrote redundant snapshots");
+                CHECK_MSG(result.n_prompt_tokens_cache == (followup ? 128 : 0), "unexpected prefix reuse after restart");
+                CHECK_MSG(stats.saves == (followup ? 0u : 1u), "unexpected disk writes on restart");
+                srv.stop();
+                return result.tokens;
+            };
+            restart(doc_a, false, 1);
+            const auto a = restart(doc_a, true, 1);
+            restart(doc_b, false, 2);
+            restart(doc_b, true, 2);
+            CHECK_MSG(restart(doc_a, true, 2) == a, "returning to the first chat changed greedy tokens");
+        }
+
+        // A clear while the slot stays hot must allow the next small turn to save.
+        // The delta is cumulative, including a new turn at exactly 2048 tokens.
+        {
+            const auto long_gguf = write_synthetic_llama_gguf(
+                (tmp.path / "tiny-llama-long.gguf").string(), /*n_ctx_train=*/3072, /*seed=*/77);
+            server_harness srv;
+            REQUIRE(srv.start({
+                "llama-server", "-m", long_gguf,
+                "-c", "3072", "--parallel", "1",
+                "-b", "256", "-ub", "256", "-fa", "on",
+                "--ctx-checkpoints", "0", "--no-warmup", "-ngl", "0", "-t", "1",
+            }), "snapshot delta server start failed");
+            srv.ctx.configure_kv_snapshot_store(
+                (tmp.path / "snaps_delta").string(), true, 64ull * 1024ull * 1024ull, 8u, 64u);
+            auto turn = [&](const llama_tokens & prompt, int32_t n_before_user, size_t expected_saves) {
+                const auto before = srv.ctx.get_kv_snapshot_stats();
+                (void) run_completion(srv.ctx, prompt, 1, true, n_before_user);
+                sync_server_idle(srv.ctx);
+                CHECK_MSG(srv.ctx.get_kv_snapshot_stats().saves == before.saves + expected_saves,
+                          "unexpected resave count at " + std::to_string(prompt.size()) + " tokens");
+            };
+            const auto initial = make_prompt(128, 414);
+            const auto next    = concat_tokens(initial, make_prompt(32, 415));
+            const auto almost  = concat_tokens(next, make_prompt(2047, 416));
+            const auto exact   = concat_tokens(almost, make_prompt(1, 417));
+            turn(initial, -1, 1);
+            srv.ctx.clear_kv_snapshots();
+            turn(next, -1, 1);
+            turn(almost, 172, 0);
+            turn(exact, 2207, 1);
+            turn(make_prompt(192, 418), 128, 1);
+            srv.stop();
+        }
+
+        {
+            const llama_tokens prompt = make_prompt(96, 703);
+            server_harness srv;
+            REQUIRE(srv.start({
+                "llama-server", "-m", llama_gguf, "--spec-draft-model", llama_gguf,
+                "--spec-draft-n-max", "4", "--spec-draft-n-min", "0", "--spec-draft-p-min", "0.0",
+                "-c", "512", "--parallel", "1", "-b", "128", "-ub", "128", "-fa", "on",
+                "--no-warmup", "-ngl", "0", "-t", "1",
+            }), "RAM prompt restore server start failed");
+            (void) run_completion(srv.ctx, prompt, 1, true, -1);
+            sync_server_idle(srv.ctx);
+            srv.stop();
+
+            auto * main = srv.ctx.get_llama_context();
+            auto * draft = srv.ctx.get_draft_context();
+            REQUIRE(main && draft, "missing paired contexts");
+            auto capture = [](llama_context * ctx) {
+                const size_t size = llama_state_seq_get_size(ctx, 0);
+                REQUIRE(size > 1, "invalid state size");
+                std::vector<uint8_t> bytes(size);
+                REQUIRE(llama_state_seq_get_data(ctx, bytes.data(), size, 0) == size, "state write failed");
+                return bytes;
+            };
+            server_prompt valid{server_tokens(prompt, false), {capture(main), capture(draft)}, {}};
+            const server_tokens request(prompt, false);
+            {
+                const size_t m = valid.data.main.size();
+                const size_t d = valid.data.drft.size();
+                server_prompt_cache cache(64, 1024);
+                server_prompt prefix;
+                prefix.tokens.insert(llama_tokens(prompt.begin(), prompt.begin() + 40));
+                CHECK(!cache.save(server_prompt{}, main, draft, 0, m, d));
+                CHECK(cache.states.empty());
+                REQUIRE(llama_memory_seq_rm(llama_get_memory(main), 0, 40, -1), "could not shorten target");
+                REQUIRE(llama_memory_seq_rm(llama_get_memory(draft), 0, 40, -1), "could not shorten draft");
+                REQUIRE(cache.save(prefix, main, draft, 0, m, d), "shorter RAM prefix");
+                const auto saved_main = capture(main);
+                const auto saved_draft = capture(draft);
+                REQUIRE(llama_state_seq_set_data(main, valid.data.main.data(), m, 0) == m, "reset target");
+                REQUIRE(llama_state_seq_set_data(draft, valid.data.drft.data(), d, 0) == d, "reset draft");
+
+                CHECK(!cache.save(valid, main, draft, 0, m - 1, d));
+                CHECK(!cache.save(valid, main, draft, 0, m, d - 1));
+                CHECK(!cache.save(valid, main, draft, 0, 0, d));
+                CHECK(!cache.save(valid, main, draft, 0, m, 0));
+                REQUIRE(cache.states.size() == 1, "failed writes lost a shorter prefix");
+                CHECK(cache.states.front().tokens.size() == 40);
+                CHECK(cache.states.front().data.main == saved_main);
+                CHECK(cache.states.front().data.drft == saved_draft);
+                REQUIRE(cache.save(valid, main, draft, 0, m + 64, d + 64), "RAM prompt save retry");
+                REQUIRE(cache.states.size() == 1, "shorter prefix was not superseded");
+                CHECK(cache.states.front().data.main == valid.data.main);
+                CHECK(cache.states.front().data.drft == valid.data.drft);
+            }
+            using ram_load = server_prompt_cache::load_result;
+            for (int failure = 0; failure < 4; ++failure) {
+                server_prompt_cache cache(64, 1024);
+                auto bad = valid.clone();
+                if (failure == 0) bad.data.main.pop_back();
+                if (failure == 1) bad.data.drft.pop_back();
+                if (failure == 2) bad.data.main.clear();
+                if (failure == 3) bad.data.drft.clear();
+                cache.states.emplace_back(std::move(bad));
+                server_prompt current;
+                const auto what = "RAM prompt failure " + std::to_string(failure);
+                CHECK_MSG(cache.load(current, request, main, draft, 0) == ram_load::failed,
+                          what + " was accepted");
+                CHECK_MSG(cache.states.empty(), what + " left an unusable cache entry");
+                CHECK_MSG(current.tokens.size() == 0, what + " published unverified tokens");
+
+                // Simulate the slot's cold fallback. The next valid entry for the
+                // same prefix must be selectable even after a failed draft read.
+                llama_memory_clear(llama_get_memory(main), true);
+                llama_memory_clear(llama_get_memory(draft), true);
+                cache.states.emplace_back(valid.clone());
+                server_prompt retry;
+                CHECK_MSG(cache.load(retry, request, main, draft, 0) == ram_load::restored,
+                          what + " blocked a retry");
+                CHECK_MSG(retry.tokens.size() == prompt.size() && cache.states.empty(), what + " left a bad prefix");
+                CHECK_MSG(llama_memory_seq_pos_max(llama_get_memory(main), 0) == (llama_pos) prompt.size() - 1,
+                          what + " retry lost target state");
+                CHECK_MSG(llama_memory_seq_pos_max(llama_get_memory(draft), 0) == (llama_pos) prompt.size() - 1,
+                          what + " retry lost draft state");
+            }
+        }
+
         // ── Scenario 10: server_prompt_cache respects cache_prompt=false ────
         // Even when --cache-ram > 0 is explicitly enabled, a slot whose last
         // task passed cache_prompt=false MUST NOT be serialized into
@@ -846,7 +1139,7 @@ int main() {
                 "llama-server", "-m", llama_gguf,
                 "-c", "512", "--parallel", "1",
                 "-b", "128", "-ub", "128", "-fa", "on",
-                "--cache-ram", "64",
+                "--cache-ram", "64", "--slot-prompt-similarity", "0",
                 "--no-warmup", "-ngl", "0", "-t", "1",
             }), "scenario 10 server start failed");
 
@@ -875,6 +1168,15 @@ int main() {
                       "Scenario 10 control: cache_prompt=true slot must save & reload from prompt_cache, got cached=" +
                       std::to_string(r_cached_hit.n_prompt_tokens_cache));
 
+            CHECK_MSG(srv.ctx.get_last_request_diagnostics().prefix_cache_source == "ram_prompt_cache",
+                      "recovered prompt should report its RAM cache entry");
+            const auto live = run_completion(srv.ctx, prompt_a, 2, true, -1, -1);
+            sync_server_idle(srv.ctx);
+            CHECK_MSG(live.n_prompt_tokens_cache > 0 && live.tokens == r_cached_hit.tokens,
+                      "a lookup miss must preserve live slot KV");
+            CHECK_MSG(srv.ctx.get_last_request_diagnostics().prefix_cache_source == "ram_slot",
+                      "a lookup that kept the current slot is not a RAM cache restore");
+
             // 4. Request with cache_prompt=false must NOT load from prompt_cache either.
             const auto r_nocache_load = run_completion(srv.ctx, prompt_b, 2, /*cache_prompt=*/false, -1, /*id_slot=*/-1);
             sync_server_idle(srv.ctx);
@@ -884,6 +1186,57 @@ int main() {
 
             std::printf("[Scenario 10] PASS: server_prompt_cache respects cache_prompt=false (nocache=%d, control_hit=%d)\n",
                         r_nocache_check.n_prompt_tokens_cache, r_cached_hit.n_prompt_tokens_cache);
+
+            // The RAM cache can move A back into a slot that last served B.
+            srv.ctx.configure_kv_snapshot_store(
+                (tmp.path / "snaps_ram").string(), true, 64ull * 1024ull * 1024ull, 2u, 64u);
+            const auto doc_a = make_prompt(128, 503);
+            const auto doc_b = make_prompt(128, 504);
+            (void) run_completion(srv.ctx, doc_a, 1, true, -1, -1);
+            sync_server_idle(srv.ctx);
+            (void) run_completion(srv.ctx, doc_b, 1, true, -1, -1);
+            sync_server_idle(srv.ctx);
+            const auto before = srv.ctx.get_kv_snapshot_stats();
+            CHECK_MSG(before.entry_count == 2u, "expected both A and B on disk");
+            const auto again = run_completion(srv.ctx, concat_tokens(doc_a, make_prompt(32, 505)), 1, true, 140, -1);
+            sync_server_idle(srv.ctx);
+            const auto after = srv.ctx.get_kv_snapshot_stats();
+            CHECK_MSG(again.n_prompt_tokens_cache == 128 && after.hits == before.hits, "expected A from RAM");
+            CHECK_MSG(after.saves == before.saves, "a RAM hit wrote a redundant snapshot");
+            srv.stop();
+        }
+
+        // Child slots share the parent's prefill. A short suffix must not trigger
+        // another save when generating multiple completions from one prompt.
+        {
+            server_harness srv;
+            REQUIRE(srv.start({
+                "llama-server", "-m", llama_gguf, "-c", "1024", "--parallel", "2",
+                "-b", "128", "-ub", "128", "-fa", "on", "--no-warmup", "-ngl", "0", "-t", "1",
+            }), "multi-completion snapshot server start failed");
+            srv.ctx.configure_kv_snapshot_store(
+                (tmp.path / "snaps_multi").string(), true, 64ull * 1024ull * 1024ull, 2u, 64u);
+            auto rd = srv.ctx.get_response_reader();
+            std::vector<server_task> tasks;
+            auto & task = tasks.emplace_back(SERVER_TASK_TYPE_COMPLETION);
+            task.id = rd.get_new_id();
+            task.params.n_cmpl = 2;
+            task.params.n_predict = 1;
+            task.params.cache_prompt = true;
+            task.params.n_before_user = 128;
+            task.params.stream = false;
+            task.params.sampling.ignore_eos = true;
+            task.params.sampling.temp = 0.0f;
+            task.tokens.insert(make_prompt(160, 506));
+            task.add_child(task.id, rd.get_new_id());
+            rd.post_tasks(std::move(tasks));
+            for (int i = 0; i < 2; ++i) {
+                const auto res = rd.next([]() { return false; }, 10);
+                REQUIRE(res && !res->is_error(), "multi-completion request failed");
+            }
+            sync_server_idle(srv.ctx);
+            const auto stats = srv.ctx.get_kv_snapshot_stats();
+            CHECK_MSG(stats.saves == 1u && stats.entry_count == 1u, "child saved a redundant snapshot");
             srv.stop();
         }
     } catch (const std::exception & e) {

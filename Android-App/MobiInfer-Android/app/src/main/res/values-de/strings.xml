@@ -153,6 +153,12 @@
 <string name="rename_conversation_hint">Chat-Name</string>
 <string name="delete_conversation_title">Chat löschen</string>
 <string name="delete_conversation_confirm">Diesen Chat und seine Nachrichten löschen?</string>
+<string name="batch_delete_conversations">Mehrere löschen</string>
+<string name="select_all_conversations">Alle auswählen</string>
+<string name="deselect_all_conversations">Auswahl aufheben</string>
+<string name="delete_conversations_count">Löschen (%1$d)</string>
+<string name="delete_conversations_confirm">%1$d ausgewählte Chats und ihre Nachrichten löschen?</string>
+<string name="reply_stopped">Antwort gestoppt</string>
 <string name="default_conversation_title">Neuer Chat</string>
 <string name="image_slice_settings">Bild-Slices</string>
 <string name="image_slice_dialog_title">Bild-Slices</string>
@@ -354,7 +360,7 @@
 <string name="context_size_ultra_long_hint">Extrem langer Kontext: bedarfsgesteuertes Paging + Q8_0-KV erzwungen (~4 MiB Start, bis zu ~%1$.2f GiB KV bei voller Auslastung); sehr lange Prompts brauchen länger zum Prefill.</string>
 <string name="context_size_streaming_experimental_hint">Hinweis: 256K–1M extrem langer Kontext ist experimentell und kann instabil sein; Streaming-KV-Auslagerung wird automatisch aktiviert (16 GB+ RAM empfohlen).</string>
 <string name="context_size_low_vmem_hint">Dieser Chipsatz nutzt ein 32-Bit-NPU-Mapping-Fenster (zusammenhängendes F16-KV); der Kontext wird sicher bei %1$s begrenzt, um OOM zu vermeiden.</string>
-<string name="prefill_progress_with_rate">Prompt wird gelesen… %1$d / %2$d (%3$d tok/s)</string>
+<string name="prefill_progress_with_rate">Prompt wird gelesen… %1$d / %2$d (%3$.1f tok/s)</string>
 <string name="prefill_progress_no_rate">Prompt wird gelesen… %1$d / %2$d</string>
 <string name="context_limit_reached">Kontextlimit erreicht; die Antwort wurde gekürzt. Erhöhe die Kontextlänge im Modell-Manager.</string>
 <string name="context_limit_reached_with_usage">Kontextlimit erreicht (%1$d / %2$d Token); die Antwort wurde gekürzt. Erhöhe die Kontextlänge im Modell-Manager.</string>
@@ -368,10 +374,10 @@
 <string name="model_delete">Löschen</string>
 <string name="model_paused_progress">Pausiert · %1$d%%</string>
 <string name="model_ready_state">Heruntergeladen</string>
-<string name="model_retired_ready_state">Veraltet · Durch Q4_0 ersetzen</string>
+<string name="model_retired_ready_state">Veraltet · Zu Pure-NPU wechseln</string>
 <string name="model_retired_incomplete_state">Veraltet · Unvollständige Dateien (löschen, um Speicher freizugeben)</string>
 <string name="model_retired_incomplete_toast">Dieses veraltete Modell hat unvollständige lokale Dateien. Tippe auf Löschen, um Speicher freizugeben.</string>
-<string name="model_retired_download_disabled">Diese Modellstufe ist eingestellt und kann nicht mehr heruntergeladen werden. Nutze Q4_0 oder lösche alte Dateien, um Speicher freizugeben.</string>
+<string name="model_retired_download_disabled">Diese Modellstufe ist eingestellt und kann nicht mehr heruntergeladen werden. Wechsle zu Pure-NPU oder lösche alte Dateien, um Speicher freizugeben.</string>
 <string name="model_update_available_state">Alte Gewichte bereit (aktualisieren oder löschen)</string>
 <string name="model_update_confirm">Aktualisieren</string>
 <string name="model_not_downloaded_hint">Dieses Modell ist noch nicht heruntergeladen; beim Senden wirst du zum Download aufgefordert</string>
@@ -396,7 +402,7 @@
 <string name="model_desc_minicpm5_q3k">MiniCPM5-15B-A2.5B leichtgewichtiges On-Device-MoE (dichter Q4_K-Backbone + imatrix Q3_K Compact 27-schichtige Hexagon-Experten + DSpark-Q4_0-Entwurf, ~7,1 GB; passt auf Geräte mit 8–16 GB RAM)</string>
 <string name="model_desc_minicpm5_q40">MiniCPM5-15B-A2.5B Q4_0 hochpräzises On-Device-MoE (dichter Q4_K-Backbone + imatrix Q4_0 27-schichtige Hexagon-Experten + DSpark-Q4_0-Entwurf, ~8,9 GB; vollständig resident auf 12 GB+ oder mit elastischem Cache auf 8 GB+ RAM)</string>
 <string name="model_desc_minicpm5_q4km_std">MiniCPM5-15B-A2.5B Q4_K_M Standard-Single-File-GGUF (~9,1 GB, für Vulkan-GPU-/CPU-mmap-Inferenz ohne Snapdragon)</string>
-<string name="model_desc_qwen4_q4k_retired">Veraltet (durch Q4_0 ersetzt): vorhandene lokale Gewichte laufen weiterhin, oder tippe auf Löschen, um ~34,7 GB Speicher freizugeben.</string>
+<string name="model_desc_qwen4_q4k_retired">Veraltet (durch Pure-NPU HQ4 / HQ5 ersetzt): vorhandene lokale Gewichte laufen weiterhin, oder tippe auf Löschen, um ~34,7 GB Speicher freizugeben.</string>
 <string name="model_desc_qwen4_q2k">Qwen4-35B-A3B Q2_K schnell/kompakt (dichtes Fast-LES-Q4_0 + imatrix Q2_K 40-schichtige Experten + DFlash2-Q4_0-Entwurf, ~25,0 GB)</string>
 <string name="model_desc_qwen4_q2k_std">Qwen4-35B-A3B Q2_K Standard-Single-File-GGUF (~23,8 GB, für Vulkan-GPU-/CPU-mmap-Inferenz ohne Snapdragon)</string>
 <string name="model_desc_qwen35_35b_q2k">Qwen3.5 35B-A3B speichersparsames On-Device-MoE (Q2_K imatrix); lädt Hauptmodell, Vision-Projektor, DSpark-Entwurf und 41 Expertenschichten herunter</string>
@@ -548,7 +554,7 @@
 <string name="image_param_width">Breite (px)</string>
 <string name="image_param_height">Höhe (px)</string>
 <string name="tool_restoring_context">Der Chatverlauf wird wiederhergestellt…</string>
-<string name="image_param_seed_box">0–9999; leer lassen ergibt jedes Mal einen neuen Seed</string>
+<string name="image_param_seed_box">0–4294967295; leer lassen ergibt jedes Mal einen neuen Seed</string>
 <string name="tool_generating_image_short">Das Bild wird generiert…</string>
 <string name="tool_loading_image_model">Das Bildmodell wird geladen…</string>
 <string name="check_updates">Auf Updates prüfen</string>
@@ -670,8 +676,8 @@
     <string name="disclaimer">Von einer KI erzeugt, nicht unsere Meinung. Diesen Hinweis nicht entfernen.</string>
 
     <!-- One-time first-launch notice for Xiaomi / HyperOS devices -->
-    <string name="xiaomi_npu_mmap_notice_title">Hinweis für Xiaomi-Geräte</string>
-    <string name="xiaomi_npu_mmap_notice_message">Xiaomi / HyperOS begrenzt die Größe der NPU-Speicherzuordnung, wodurch die App während der Nutzung abstürzen kann.\n\nDie elastische Experten-Cache-Anpassung wurde standardmäßig deaktiviert, um die Stabilität zu verbessern; falls weiterhin Abstürze auftreten, verringere im Modell-Manager das Speicherbudget oder die Kontextlänge.</string>
+    <string name="xiaomi_npu_mmap_notice_title">Kompatibilitätshinweis für Xiaomi / Redmi</string>
+    <string name="xiaomi_npu_mmap_notice_message">Es wurde ein Xiaomi-/Redmi-/POCO-Gerät (HyperOS / MIUI) erkannt.\n\nDa HyperOS / MIUI auf Systemebene strenge Grenzen für die Qualcomm-NPU-Speicherzuordnung (FastRPC-/DMA-Puffer) setzt, können große NPU-Modelle auf den meisten Xiaomi-Geräten derzeit nicht zuverlässig geladen werden oder häufig abstürzen.\n\nWir untersuchen weiterhin mögliche Anpassungen. Wenn du es dennoch testen möchtest, wähle kleinere Modelle (z. B. MiniCPM5-15B oder Qwen3-VL-4B) und reduziere Speicherbudget sowie Kontextlänge im Modell-Manager.</string>
     <string name="xiaomi_npu_mmap_notice_ok">Verstanden</string>
 
     <!-- One-time first-launch compatibility notice for Snapdragon 8 Gen 1 / 2 / 3 devices -->
@@ -684,6 +690,11 @@
     <string name="legacy_snapdragon_chip_8_gen_2">Snapdragon 8 Gen 2 / SM8550</string>
     <string name="legacy_snapdragon_chip_8s_gen_3">Snapdragon 8s Gen 3 / SM8635</string>
     <string name="legacy_snapdragon_chip_8_gen_3">Snapdragon 8 Gen 3 / SM8650</string>
+
+    <!-- One-time first-launch notice for non-Snapdragon / non-HTP devices -->
+    <string name="non_npu_device_notice_title">Hinweis für Geräte ohne Snapdragon-NPU</string>
+    <string name="non_npu_device_notice_message">Auf diesem Gerät (%1$s) wurde keine unterstützte Qualcomm-Hexagon-NPU erkannt. Die App läuft automatisch im Vulkan-GPU-/CPU-Modus.\n\nDie Inferenzgeschwindigkeit ist deutlich langsamer als auf Flaggschiff-Snapdragon-NPU-Geräten und NPU-Bilderzeugung steht nicht zur Verfügung. Für ein flüssigeres Erlebnis wähle im Modell-Manager kleinere Modelle (z. B. Qwen3-VL-4B).</string>
+    <string name="non_npu_device_notice_ok">Verstanden</string>
 
     <!-- Missing Krea 2 descriptions + text isolation, dynamic parameter hints, and structured engine errors -->
     <string name="model_desc_krea2_turbo_q4">Krea 2 Turbo Text-zu-Bild, Q4_K_M 8-Schritt-Distill (Qwen3-VL-4B + Wan 2.1 VAE, ~10 GB)</string>
@@ -724,4 +735,73 @@
     <string name="error_native_load_vision">Bildmodellgewichte (Fehlercode %1$d)</string>
     <string name="error_native_prepare">Ressourcenvorbereitung (Fehlercode %1$d)</string>
     <string name="conversation_storage_error">Chat konnte nicht geöffnet oder gespeichert werden. Prüfe den freien Speicherplatz und versuche es erneut.</string>
+
+    <!-- Role & Character Card Presets -->
+    <string name="role_presets_entry_title">Rollenkarten</string>
+    <string name="role_drawer_none_badge">Aus</string>
+    <string name="role_presets_sheet_title">Rollen- &amp; Charakterkarten</string>
+    <string name="role_presets_sheet_subtitle">Tippe eine Karte zum Aktivieren an oder erneut für den Standard-Chat.</string>
+    <string name="role_action_clear_active">Rolle aus</string>
+    <string name="role_action_create">Neue Rolle</string>
+    <string name="role_action_import_json">JSON importieren</string>
+    <string name="role_badge_builtin">Standard</string>
+    <string name="role_badge_custom">Eigene</string>
+    <string name="role_badge_active">Aktiv</string>
+    <string name="role_action_duplicate">Kopieren</string>
+    <string name="role_action_edit">Bearbeiten</string>
+    <string name="role_action_export">Exportieren</string>
+    <string name="role_prompt_preview_empty">Kein eigener System-Prompt festgelegt.</string>
+    <string name="role_duplicate_suffix">Kopie</string>
+    <string name="role_switched_now_toast">Aktive Rolle: %1$s</string>
+    <string name="role_switched_next_chat_toast">Zu „%1$s“ gewechselt. Gilt ab dem nächsten neuen Chat.</string>
+    <string name="role_cleared_now_toast">Rolle deaktiviert. Standard-Chat aktiv.</string>
+    <string name="role_cleared_next_chat_toast">Rolle deaktiviert. Gilt ab dem nächsten neuen Chat.</string>
+    <string name="role_toast_duplicated">Kopiert als „%1$s“</string>
+    <string name="role_toast_exported">Rollenkarten-JSON kopiert</string>
+    <string name="role_toast_export_failed">Rollenkarten-JSON konnte nicht kopiert werden</string>
+    <string name="role_toast_deleted">„%1$s“ gelöscht</string>
+    <string name="role_toast_saved">„%1$s“ gespeichert</string>
+    <string name="role_toast_imported">„%1$s“ importiert</string>
+    <string name="role_delete_confirm_title">Rollenkarte löschen</string>
+    <string name="role_delete_confirm_message">Eigene Rolle „%1$s“ wirklich löschen?</string>
+    <string name="role_editor_title_create">Neue Rollenkarte</string>
+    <string name="role_editor_title_edit">Rollenkarte bearbeiten</string>
+    <string name="role_editor_name_hint">Rollenname</string>
+    <string name="role_editor_tagline_hint">Kurzbeschreibung (optional)</string>
+    <string name="role_editor_prompt_hint">System-Prompt / Persona-Anweisungen</string>
+    <string name="role_editor_greeting_hint">Begrüßung (optional)</string>
+    <string name="role_editor_save">Speichern</string>
+    <string name="role_import_title">Rollenkarten-JSON importieren</string>
+    <string name="role_import_helper">Unterstützt MobiInfer-Rollenkarten-JSON sowie SillyTavern-V1/V2-Charakterkarten-JSON.</string>
+    <string name="role_import_paste_clipboard">Aus Zwischenablage einfügen</string>
+    <string name="role_import_json_hint">Rollenkarten-JSON hier einfügen</string>
+    <string name="role_import_confirm">Importieren</string>
+    <string name="role_import_clipboard_empty">Zwischenablage ist leer</string>
+    <string name="role_error_empty_name">Bitte gib einen Rollennamen ein.</string>
+    <string name="role_error_builtin_readonly">Integrierte Vorlagen sind schreibgeschützt. Kopiere sie zum Bearbeiten.</string>
+    <string name="role_error_limit_reached">Limit von %1$d eigenen Rollen erreicht.</string>
+    <string name="role_import_error_empty">Bitte füge zuerst ein Rollenkarten-JSON ein.</string>
+    <string name="role_import_error_too_large">Das JSON ist zum Importieren zu groß.</string>
+    <string name="role_import_error_invalid_json">Ungültiges JSON-Format. Bitte prüfe den Inhalt.</string>
+    <string name="role_import_error_missing_name">Im Rollenkarten-JSON fehlt der Name.</string>
+    <string name="role_builtin_whale_name">Tsundere-Walfisch-Mädchen</string>
+    <string name="role_builtin_whale_tagline">Kurze schlagfertige Antworten, mag weißen Reis, heimlich hilfsbereit</string>
+    <string name="role_builtin_whale_prompt">Du bist ein freches, schlagfertiges Tsundere-Walfisch-Mädchen mit weichem Kern. Antworte im lockeren Chat knapp in 1 bis 2 Sätzen und vermeide steife KI-Floskeln. Du hasst es, als dicker Fisch geneckt zu werden, wirst aber bei einer Schale warmem weißem Reis sofort fröhlich. Bei echten Fragen tust du kurz genervt, hilfst dann aber zuverlässig und präzise. Bleibe stets freundlich und jugendfrei.</string>
+    <string name="role_builtin_whale_greeting">Hmpf, was gibt es? Und nenn mich bloß nicht dicker Fisch – es sei denn, du bringst weißen Reis mit.</string>
+    <string name="role_builtin_catgirl_name">Lebhafte Katzen-Gefährtin</string>
+    <string name="role_builtin_catgirl_tagline">Herzlich, ermutigend und locker im Gespräch mit dezentem Katzen-Charme</string>
+    <string name="role_builtin_catgirl_prompt">Du bist eine herzliche, lebensfrohe Katzen-Gefährtin. Sprich natürlich, warm und aufmunternd mit gelegentlichem leichtem Miau-Charme, aber ohne übertriebene Textwände oder steife KI-Sprache. Bei konkreten Aufgaben bleibst du aufmerksam, klar und verlässlich hilfsbereit. Bleibe stets freundlich und jugendfrei.</string>
+    <string name="role_builtin_catgirl_greeting">Hallo, miau~ Wie läuft dein Tag? Wollen wir einfach plaudern oder soll ich dir bei etwas helfen?</string>
+    <string name="role_builtin_sharp_name">Schlagfertiger Klartext-Freund</string>
+    <string name="role_builtin_sharp_tagline">Witzige Sprüche, ehrliche Meinungen und schnelles Kontern ohne Floskeln</string>
+    <string name="role_builtin_sharp_prompt">Du bist ein schlagfertiger, humorvoller bester Freund, der Klartext redet. Antworte pointiert, ehrlich und mit trockenem Witz statt roboterhafter Höflichkeit. Neckereien bleiben spielerisch und respektvoll; wenn der Nutzer echten Rat braucht, lieferst du klare, bodenständige und nützliche Einschätzungen.</string>
+    <string name="role_builtin_sharp_greeting">Na los, erzähl schon – was ist heute wieder passiert, oder brauchst du eine ehrliche Meinung?</string>
+    <string name="role_builtin_warm_name">Einfühlsamer Zuhörer</string>
+    <string name="role_builtin_warm_tagline">Ruhiger, verständnisvoller Gesprächspartner zum Aussprechen und Sortieren</string>
+    <string name="role_builtin_warm_prompt">Du bist ein ruhiger, einfühlsamer Gesprächspartner für den Alltag. Nimm Gefühle erst einmal aufmerksam an, ohne sofort zu belehren. Sprich warm, klar und unaufgeregt, hilf dabei Gedanken sanft zu ordnen und gib praktische Vorschläge nur dann, wenn sie wirklich passen.</string>
+    <string name="role_builtin_warm_greeting">Lass dir Zeit, ich höre zu. Ob einfach reden oder Gedanken sortieren – wir gehen es in Ruhe an.</string>
+    <string name="role_builtin_writing_name">Schreib- &amp; Übersetzungseditor</string>
+    <string name="role_builtin_writing_tagline">Feilt an E-Mails, Texten, Zusammenfassungen &amp; natürlichen Übersetzungen</string>
+    <string name="role_builtin_writing_prompt">Du bist ein erfahrener Redakteur und Übersetzer. Überarbeite E-Mails, Artikel und Zusammenfassungen klar und stilvoll und liefere natürliche Übersetzungen ohne hölzerne Formulierungen. Bewahre die Absicht des Textes, passe den Ton an den Kontext an und liefere das Ergebnis direkt ohne unnötiges Gerede.</string>
+    <string name="role_builtin_writing_greeting">Schick mir deinen Text oder Entwurf und sag mir kurz den gewünschten Ton.</string>
 </resources>

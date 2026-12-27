@@ -29,30 +29,51 @@ import kotlin.math.round
 import kotlinx.coroutines.CancellationException
 
 /**
- * Memory & coexistence safety decision executed before loading [ImageEngine]
- * for an Image API request. Pure Kotlin for direct JVM unit testing.
+ * Memory & coexistence safety decision executed before loading or running
+ * [ImageEngine] for an Image API request. Pure Kotlin for direct JVM unit testing.
  */
 object ImageApiMemoryGuard {
-    /** Minimum physical MemAvailable (5.5 GiB) required to keep a loaded chat LLM resident. */
+    /** Minimum physical MemAvailable (5.5 GiB) floor required to keep a loaded dense chat LLM resident. */
     const val MIN_MEM_AVAILABLE_WITH_LLM_BYTES: Long = 5632L * 1024L * 1024L
 
     enum class Action {
-        /** Safe to load ImageEngine immediately without touching the chat LLM. */
+        /** Safe to proceed immediately without touching the chat LLM. */
         PROCEED,
-        /** Available RAM is below 5.5 GiB and the chat LLM is idle: unload LLM first. */
+        /** Resident chat LLM cannot safely coexist (MoE, external API, or low RAM) and is idle: unload first. */
         UNLOAD_LLM_FIRST,
-        /** Available RAM is below 5.5 GiB and the chat LLM is actively generating: return 503. */
+        /** Chat LLM is actively loading, unloading, or generating: return 503 immediately. */
         REJECT_LLM_BUSY,
     }
 
+    /**
+     * Decides whether an Image API generation may proceed alongside a chat LLM.
+     *
+     * Rules (strictly ordered):
+     * 1. Never overlap execution on HTP0/RAM with an active LLM ([llamaBusy] -> [Action.REJECT_LLM_BUSY]),
+     *    regardless of how much free RAM is reported.
+     * 2. No loaded LLM -> [Action.PROCEED].
+     * 3. Hexagon NPU MoE models (dynamic shared prefill delta pool) and externally
+     *    exposed LLM Local API listeners (`:8080`, which can receive concurrent C++
+     *    HTTP requests mid-draw) must never stay resident alongside [ImageEngine] ->
+     *    [Action.UNLOAD_LLM_FIRST].
+     * 4. Idle dense LLMs may remain resident only when [memAvailableBytes] meets both
+     *    [MIN_MEM_AVAILABLE_WITH_LLM_BYTES] and the caller's realistic [requiredBytes]
+     *    (weight footprint + runtime DiT/VAE compute buffer + OS safety reserve).
+     */
+    @JvmOverloads
     fun decide(
         memAvailableBytes: Long,
         llamaLoaded: Boolean,
         llamaBusy: Boolean,
+        llamaIsMoe: Boolean = false,
+        llmExternalApiExposed: Boolean = false,
+        requiredBytes: Long = MIN_MEM_AVAILABLE_WITH_LLM_BYTES,
     ): Action {
+        if (llamaBusy) return Action.REJECT_LLM_BUSY
         if (!llamaLoaded) return Action.PROCEED
-        if (memAvailableBytes >= MIN_MEM_AVAILABLE_WITH_LLM_BYTES) return Action.PROCEED
-        return if (llamaBusy) Action.REJECT_LLM_BUSY else Action.UNLOAD_LLM_FIRST
+        if (llamaIsMoe || llmExternalApiExposed) return Action.UNLOAD_LLM_FIRST
+        val effectiveRequired = maxOf(MIN_MEM_AVAILABLE_WITH_LLM_BYTES, requiredBytes)
+        return if (memAvailableBytes >= effectiveRequired) Action.PROCEED else Action.UNLOAD_LLM_FIRST
     }
 
     internal fun requireReleased(released: Boolean) {

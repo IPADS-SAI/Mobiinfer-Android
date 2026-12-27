@@ -1,4 +1,5 @@
 #include "common.h"
+#include "common-runtime-config.h"
 #include "server-http.h"
 #include "server-common.h"
 #ifndef LLAMA_HTTP_NO_UI
@@ -176,22 +177,10 @@ struct gcp_params {
 
     // Ref: https://docs.cloud.google.com/vertex-ai/docs/predictions/custom-container-requirements#aip-variables
     gcp_params() {
-        enabled = getenv("AIP_MODE", "") == "PREDICTION";
-        path_health = getenv("AIP_HEALTH_ROUTE", "", true); // default: using the route defined in server.cpp
-        path_predict = getenv("AIP_PREDICT_ROUTE", "/predict", true);
-        port = std::stoi(getenv("AIP_HTTP_PORT", "8080"));
-    }
-
-    static std::string getenv(const char * name, const std::string & default_value, bool ensure_leading_slash = false) {
-        const auto * value = std::getenv(name);
-        if (value == nullptr || value[0] == '\0') {
-            return default_value;
-        }
-        std::string val = value;
-        if (ensure_leading_slash && !val.empty() && val[0] != '/') {
-            val.insert(val.begin(), '/');
-        }
-        return val;
+        enabled = common_runtime_config::read_non_empty_env("AIP_MODE", "") == "PREDICTION";
+        path_health = common_runtime_config::read_non_empty_env("AIP_HEALTH_ROUTE", "", true); // default: using the route defined in server.cpp
+        path_predict = common_runtime_config::read_non_empty_env("AIP_PREDICT_ROUTE", "/predict", true);
+        port = std::stoi(common_runtime_config::read_non_empty_env("AIP_HTTP_PORT", "8080"));
     }
 };
 

@@ -505,29 +505,69 @@ class ImageLocalApiServerTest {
         val threshold = ImageApiMemoryGuard.MIN_MEM_AVAILABLE_WITH_LLM_BYTES
         assertEquals(5632L * 1024L * 1024L, threshold)
 
-        // No LLM loaded -> always proceed regardless of free RAM.
+        // No LLM loaded & idle -> always proceed regardless of free RAM.
         assertEquals(
             ImageApiMemoryGuard.Action.PROCEED,
             ImageApiMemoryGuard.decide(2L * 1024L * 1024L * 1024L, llamaLoaded = false, llamaBusy = false),
         )
-        // LLM loaded with >= 5.5 GiB available -> keep LLM resident.
+        // Idle dense LLM with >= 5.5 GiB available -> keep dense LLM resident.
         assertEquals(
             ImageApiMemoryGuard.Action.PROCEED,
             ImageApiMemoryGuard.decide(threshold, llamaLoaded = true, llamaBusy = false),
         )
+        // Busy LLM MUST ALWAYS be rejected regardless of MemAvailable (zero HTP0 overlap).
         assertEquals(
-            ImageApiMemoryGuard.Action.PROCEED,
-            ImageApiMemoryGuard.decide(threshold + 1024L, llamaLoaded = true, llamaBusy = true),
+            ImageApiMemoryGuard.Action.REJECT_LLM_BUSY,
+            ImageApiMemoryGuard.decide(threshold + 16L * 1024L * 1024L * 1024L, llamaLoaded = true, llamaBusy = true),
         )
-        // LLM loaded & idle with < 5.5 GiB -> gracefully unload LLM first.
+        assertEquals(
+            ImageApiMemoryGuard.Action.REJECT_LLM_BUSY,
+            ImageApiMemoryGuard.decide(threshold - 1L, llamaLoaded = true, llamaBusy = true),
+        )
+        // Idle Hexagon MoE LLM MUST ALWAYS be unloaded regardless of MemAvailable.
+        assertEquals(
+            ImageApiMemoryGuard.Action.UNLOAD_LLM_FIRST,
+            ImageApiMemoryGuard.decide(
+                24L * 1024L * 1024L * 1024L,
+                llamaLoaded = true,
+                llamaBusy = false,
+                llamaIsMoe = true,
+            ),
+        )
+        // Idle LLM with external :8080 Local API exposed MUST be unloaded so async C++ HTTP
+        // requests cannot race into HTP0 mid-draw.
+        assertEquals(
+            ImageApiMemoryGuard.Action.UNLOAD_LLM_FIRST,
+            ImageApiMemoryGuard.decide(
+                24L * 1024L * 1024L * 1024L,
+                llamaLoaded = true,
+                llamaBusy = false,
+                llmExternalApiExposed = true,
+            ),
+        )
+        // Idle dense LLM with < max(5.5 GiB, requiredBytes) -> gracefully unload LLM first.
         assertEquals(
             ImageApiMemoryGuard.Action.UNLOAD_LLM_FIRST,
             ImageApiMemoryGuard.decide(threshold - 1L, llamaLoaded = true, llamaBusy = false),
         )
-        // LLM loaded & busy with < 5.5 GiB -> reject with 503.
+        val largeImageNeed = 13L * 1024L * 1024L * 1024L
         assertEquals(
-            ImageApiMemoryGuard.Action.REJECT_LLM_BUSY,
-            ImageApiMemoryGuard.decide(threshold - 1L, llamaLoaded = true, llamaBusy = true),
+            ImageApiMemoryGuard.Action.UNLOAD_LLM_FIRST,
+            ImageApiMemoryGuard.decide(
+                largeImageNeed - 1L,
+                llamaLoaded = true,
+                llamaBusy = false,
+                requiredBytes = largeImageNeed,
+            ),
+        )
+        assertEquals(
+            ImageApiMemoryGuard.Action.PROCEED,
+            ImageApiMemoryGuard.decide(
+                largeImageNeed,
+                llamaLoaded = true,
+                llamaBusy = false,
+                requiredBytes = largeImageNeed,
+            ),
         )
 
         // /proc/meminfo parsing.

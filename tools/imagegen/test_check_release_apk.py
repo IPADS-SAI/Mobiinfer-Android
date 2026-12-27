@@ -15,7 +15,7 @@ sys.path.insert(0, str(HERE))
 from check_release_apk import check_release_apk  # noqa: E402
 
 
-def elf(isa: int = 0) -> bytes:
+def elf(isa: int = 0, pt_load_align: int = 0x4000) -> bytes:
     data = bytearray(128)
     data[:7] = b"\x7fELF\x01\x01\x01" if isa else b"\x7fELF\x02\x01\x01"
     struct.pack_into("<HH", data, 16, 3, 164 if isa else 183)
@@ -23,9 +23,11 @@ def elf(isa: int = 0) -> bytes:
         struct.pack_into("<I", data, 28, 52)
         data[36] = isa
         struct.pack_into("<HH", data, 42, 32, 1)
+        struct.pack_into("<IIIIIIII", data, 52, 1, 0, 0, 0, 64, 64, 5, 4096)
     else:
         struct.pack_into("<Q", data, 32, 64)
         struct.pack_into("<HH", data, 54, 56, 1)
+        struct.pack_into("<IIQQQQQQ", data, 64, 1, 5, 0, 0, 0, 64, 64, pt_load_align)
     return bytes(data)
 
 
@@ -55,27 +57,28 @@ class ReleaseApkTest(unittest.TestCase):
         for omitted in self.libs:
             with self.subTest(omitted=omitted):
                 self.write((k, v) for k, v in self.libs.items() if k != omitted)
-                self.assertIn("missing lib/arm64-v8a/" + omitted, check_release_apk(self.apk))
+                self.assertIn("missing required library: lib/arm64-v8a/" + omitted, check_release_apk(self.apk))
 
     def test_duplicate_and_invalid_libs(self):
         self.libs["libimagegen.so"] = b""
         self.libs["libggml-htp-img-v81.so"] = elf(0x73)
         self.libs["libggml-htp-v79.so"] = elf()
         self.libs["libggml-hexagon.so"] = elf()[:64]
+        self.libs["libggml-cpu-v86.so"] = elf(pt_load_align=0x1000)
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", UserWarning)
             self.write([*self.libs.items(), ("libmobiinfer.so", elf())])
         errors = check_release_apk(self.apk)
-        self.assertEqual(5, len(errors))
-        for name in ("libimagegen", "img-v81", "htp-v79", "ggml-hexagon", "libmobiinfer"):
-            self.assertTrue(any(name in error for error in errors))
+        self.assertEqual(6, len(errors))
+        for name in ("libimagegen", "img-v81", "htp-v79", "ggml-hexagon", "libggml-cpu-v86", "libmobiinfer"):
+            self.assertTrue(any(name in error for error in errors), f"expected error mentioning {name}: {errors}")
 
     def test_cli_rejects_cpu_only_release(self):
         self.write([("libmobiinfer.so", elf())])
         result = subprocess.run([sys.executable, str(HERE / "check_release_apk.py"), str(self.apk)],
                                 capture_output=True, text=True)
         self.assertEqual(1, result.returncode)
-        self.assertIn("missing lib/arm64-v8a/libimagegen.so", result.stderr)
+        self.assertIn("lib/arm64-v8a/libimagegen.so", result.stderr)
 
 
 if __name__ == "__main__":

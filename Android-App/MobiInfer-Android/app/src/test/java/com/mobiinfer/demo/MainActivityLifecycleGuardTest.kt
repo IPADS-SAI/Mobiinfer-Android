@@ -338,7 +338,7 @@ class MainActivityLifecycleGuardTest {
 
     @Test
     fun resolveModelForPathMatchesActualGgufEvenIfSelectionRaced() {
-        val qwen4 = requireNotNull(ModelInfo.findModelFor("qwen4-35b-a3b-q40", RuntimeBackend.NPU_HEXAGON))
+        val qwen4 = requireNotNull(ModelInfo.findModelFor("qwen4-35b-a3b-iq4-nl", RuntimeBackend.NPU_HEXAGON))
         val minicpm5 = requireNotNull(ModelInfo.findModelFor("minicpm5-15b-a2.5b-q3k-compact", RuntimeBackend.NPU_HEXAGON))
         val pathFor: (ModelInfo) -> String = { "/data/files/models/${it.id}/${it.ggufFileName}" }
 

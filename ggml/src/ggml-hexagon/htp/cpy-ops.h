@@ -22,6 +22,7 @@ struct htp_copy_convert_params {
     uint32_t              blk_rows;         // rows moved per DMA descriptor
     struct fastdiv_values div_ne01;
     struct fastdiv_values div_ne02_ne01;
+    uint32_t              hadamard_n;       // optional in-place block FWHT on F32 src0 before F16 convert (0 = disabled)
 };
 
 struct htp_copy_reshape_params {
@@ -92,6 +93,10 @@ struct htp_copy_convert_vtcm_layout {
     uint32_t spad1_size_per_hvx;
 };
 
+static inline uint32_t htp_copy_row_size_bytes(uint32_t ne00, uint32_t type_size) {
+    return (type_size == 34u) ? ((ne00 / 32u) * 34u) : (ne00 * type_size);
+}
+
 static inline void htp_copy_convert_vtcm_layout_build(
     struct htp_copy_convert_vtcm_layout * L,
     uint32_t ne00,
@@ -100,8 +105,8 @@ static inline void htp_copy_convert_vtcm_layout_build(
     uint32_t blk_rows,
     uint32_t n_hvx) {
 
-    const uint32_t src0_row_stride = hex_round_up(ne00 * src_type_size, 256);
-    const uint32_t dst_row_stride  = hex_round_up(ne00 * dst_type_size, 256);
+    const uint32_t src0_row_stride = hex_round_up(htp_copy_row_size_bytes(ne00, src_type_size), 256);
+    const uint32_t dst_row_stride  = hex_round_up(htp_copy_row_size_bytes(ne00, dst_type_size), 256);
 
     L->src0_row_stride       = src0_row_stride;
     L->dst_row_stride        = dst_row_stride;
@@ -126,8 +131,8 @@ static inline void htp_copy_convert_solve_layout(
     uint32_t dst_type_size,
     uint32_t n_hvx) {
 
-    const uint32_t src0_row_stride = hex_round_up(ne00 * src_type_size, 256);
-    const uint32_t dst_row_stride  = hex_round_up(ne00 * dst_type_size, 256);
+    const uint32_t src0_row_stride = hex_round_up(htp_copy_row_size_bytes(ne00, src_type_size), 256);
+    const uint32_t dst_row_stride  = hex_round_up(htp_copy_row_size_bytes(ne00, dst_type_size), 256);
 
     const uint32_t max_row = src0_row_stride > dst_row_stride ? src0_row_stride : dst_row_stride;
     uint32_t blk_rows = HTP_COPY_VTCM_BLK_BYTES / max_row;

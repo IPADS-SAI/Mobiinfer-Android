@@ -40,6 +40,11 @@
 
 #ifdef GGML_USE_OPENMP
 #include <omp.h>
+#if defined(__ANDROID__)
+#include "ggml-openmp-policy.h"
+#include <dlfcn.h>
+#include <pthread.h>
+#endif
 #endif
 
 #if defined(__ARM_FEATURE_SVE) || defined(__ARM_FEATURE_MATMUL_INT8)
@@ -1655,9 +1660,14 @@ static void ggml_compute_forward_mul_mat_id(
             for (int id = 0; id < n_ids; ++id) {
                 const int32_t i02 = *(const int32_t *) ((const char *) ids->data + iid1*ids->nb[1] + id*ids->nb[0]);
 
-                // Partial scatter leaves masked rows for the other prefill phase.
+                // Partial scatter leaves masked rows (< 0); MoE custom-op error
+                // containment also masks failed slots with -1 so downstream CPU
+                // MUL_MAT_ID skips unpopulated experts cleanly without aborting.
                 if (i02 < 0) {
-                    GGML_ASSERT(dst->op_params[0] == 1);
+                    GGML_ASSERT(dst->op_params[0] == 1 || i02 == -1);
+                    if (dst->op_params[0] == 0) {
+                        memset((char *) dst->data + (int64_t) id*nb1 + iid1*nb2, 0, (size_t) ne0*sizeof(float));
+                    }
                     continue;
                 }
                 assert(i02 < n_as);
@@ -2836,6 +2846,41 @@ static void ggml_threadpool_resume_locked(struct ggml_threadpool * threadpool) {
 }
 #endif
 
+#if defined(GGML_USE_OPENMP) && defined(__ANDROID__)
+typedef void (*ggml_kmp_set_blocktime_fn)(int);
+typedef int  (*ggml_kmp_get_blocktime_fn)(void);
+
+static pthread_once_t            ggml_openmp_kmp_once   = PTHREAD_ONCE_INIT;
+static ggml_kmp_set_blocktime_fn ggml_openmp_kmp_set_fn = NULL;
+static ggml_kmp_get_blocktime_fn ggml_openmp_kmp_get_fn = NULL;
+
+static void ggml_openmp_resolve_kmp_once(void) {
+    ggml_openmp_kmp_set_fn = (ggml_kmp_set_blocktime_fn) dlsym(RTLD_DEFAULT, "kmp_set_blocktime");
+    ggml_openmp_kmp_get_fn = (ggml_kmp_get_blocktime_fn) dlsym(RTLD_DEFAULT, "kmp_get_blocktime");
+}
+
+// Set once by ggml_cpu_init under the global init lock. Android uses
+// KMP_BLOCKTIME=0 as the idle default. A positive user override wins.
+static bool ggml_openmp_fixed_blocktime = false;
+
+static int ggml_openmp_enter_graph(uint32_t poll) {
+    if (ggml_openmp_fixed_blocktime || ggml_openmp_wait_is_passive(getenv("OMP_WAIT_POLICY"))) {
+        return -1;
+    }
+    pthread_once(&ggml_openmp_kmp_once, ggml_openmp_resolve_kmp_once);
+    if (!ggml_openmp_kmp_set_fn || !ggml_openmp_kmp_get_fn) {
+        return -1;
+    }
+    const int prev = ggml_openmp_kmp_get_fn();
+    const int target = ggml_openmp_poll_to_blocktime_ms(poll);
+    if (prev < 0 || prev == target) {
+        return -1;
+    }
+    ggml_openmp_kmp_set_fn(target);
+    return prev;
+}
+#endif
+
 void ggml_threadpool_pause(struct ggml_threadpool * threadpool) {
 #ifndef GGML_USE_OPENMP
     ggml_mutex_lock(&threadpool->mutex);
@@ -3426,6 +3471,30 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
     int n_threads                               = cplan->n_threads;
     struct ggml_threadpool * threadpool = cplan->threadpool;
 
+    // Fast path for single-thread splits with no attached threadpool (e.g.
+    // per-layer CPU MAP_CUSTOM1 / selector / small host glue ops between NPU
+    // splits): avoid per-call heap allocations, mutex/cond init/destroy, and
+    // worker broadcast overhead by running on a stack-local state.
+    if (threadpool == NULL && n_threads == 1) {
+        struct ggml_threadpool    local_tp;
+        struct ggml_compute_state local_worker;
+        memset(&local_tp,     0, sizeof(local_tp));
+        memset(&local_worker, 0, sizeof(local_worker));
+        local_tp.cgraph         = cgraph;
+        local_tp.cplan          = cplan;
+        local_tp.n_graph        = 1;
+        local_tp.abort          = -1;
+        local_tp.n_threads      = 1;
+        local_tp.ec             = GGML_STATUS_SUCCESS;
+        local_tp.workers        = &local_worker;
+        local_worker.threadpool = &local_tp;
+        local_worker.ith        = 0;
+
+        ggml_graph_compute_thread(&local_worker);
+        clear_numa_thread_affinity();
+        return local_tp.ec;
+    }
+
     bool disposable_threadpool = false;
 
     if (threadpool == NULL) {
@@ -3446,6 +3515,11 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
 
 #ifdef GGML_USE_OPENMP
     if (n_threads > 1) {
+#if defined(__ANDROID__)
+        // Limit the override to this attached graph. A later disposable
+        // graph on the same thread must inherit the caller's original policy.
+        const int saved_blocktime = disposable_threadpool ? -1 : ggml_openmp_enter_graph(threadpool->poll);
+#endif
         #pragma omp parallel num_threads(n_threads)
         {
             #pragma omp single
@@ -3464,6 +3538,11 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
             }
             ggml_graph_compute_thread(&threadpool->workers[ith]);
         }
+#if defined(__ANDROID__)
+        if (saved_blocktime >= 0) {
+            ggml_openmp_kmp_set_fn(saved_blocktime);
+        }
+#endif
     } else {
         atomic_store_explicit(&threadpool->n_graph, 1, memory_order_relaxed);
         ggml_graph_compute_thread(&threadpool->workers[0]);
@@ -3919,11 +3998,19 @@ void ggml_cpu_init(void) {
             //    setenv("OMP_WAIT_POLICY", "active", 0)
             //}
 
-            if (!getenv("KMP_BLOCKTIME")) {
+            const char * blocktime = getenv("KMP_BLOCKTIME");
+#if defined(__ANDROID__)
+            ggml_openmp_fixed_blocktime = blocktime && *blocktime && strcmp(blocktime, "0") != 0;
+#endif
+            if (!blocktime) {
                 // set the time to wait before sleeping a thread
                 // this is less aggressive than setting the wait policy to active, but should achieve similar results in most cases
 #ifdef _WIN32
                 _putenv_s("KMP_BLOCKTIME", "200"); // 200ms
+#elif defined(__ANDROID__)
+                // Bound idle OpenMP tail spin on battery-powered Android devices while
+                // keeping workers hot across intra-graph barriers (~20-100 us apart).
+                setenv("KMP_BLOCKTIME", "20", 0); // 20ms
 #else
                 setenv("KMP_BLOCKTIME", "200", 0); // 200ms
 #endif

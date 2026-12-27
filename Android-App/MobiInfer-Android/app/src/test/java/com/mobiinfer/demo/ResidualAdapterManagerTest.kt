@@ -49,10 +49,11 @@ class ResidualAdapterManagerTest {
     @Test
     fun applicabilityMatchesSupportedHexagonMoeFamiliesOnly() {
         val supportedFamilies = listOf(
-            "qwen4-35b-a3b-q2k",
-            "qwen4-35b-a3b",
-            "qwen4-35b-a3b-q40",
-            "qwen4-35b-a3b-gsq-rco-q3k",
+            "qwen4-35b-a3b-iq2-nl-g16",
+            "qwen4-35b-a3b-mix23",
+            "qwen4-35b-a3b-iq3-nl-g16",
+            "qwen4-35b-a3b-iq4-nl",
+            "qwen4-35b-a3b-iq5-nl-g16",
             "qwen35-35b-a3b-q2k",
             "qwen35-35b-a3b-q3km",
             "qwen35-35b-a3b",

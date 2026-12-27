@@ -38,8 +38,9 @@ object ModelPrefsStore {
     // releases where elastic resize defaulted to true are switched off once without
     // clobbering a later manual opt-in.
     const val KEY_XIAOMI_ELASTIC_DEFAULT_MIGRATED = "xiaomi_elastic_default_v1_migrated"
-    const val KEY_XIAOMI_NPU_MMAP_NOTICE_SHOWN = "xiaomi_npu_mmap_notice_shown"
+    const val KEY_XIAOMI_NPU_MMAP_NOTICE_SHOWN = "xiaomi_npu_mmap_notice_v2_shown"
     const val KEY_LEGACY_SNAPDRAGON_NOTICE_SHOWN = "legacy_snapdragon_compat_notice_shown"
+    const val KEY_NON_NPU_NOTICE_SHOWN = "non_npu_compat_notice_shown"
     const val KEY_DMA_PACING = "htp_dma_pacing_foreground_enabled"
     const val KEY_KV_SNAPSHOT_ENABLED = "kv_snapshot_enabled"
     const val KEY_MODEL_SWITCHED = "model_switched"
@@ -75,6 +76,10 @@ object ModelPrefsStore {
     const val KEY_IMAGE_CHAT_TOOL = "image_gen_chat_tool"
     // Per (model id, file name) ownership of a shared accessory file.
     const val KEY_SHARED_EXTRA = "image_extra_owner"
+    // Owner model id of an in-progress (.tmp) shared accessory download so
+    // sibling variants sharing the same extra files never show a phantom
+    // paused progress bar while another variant is downloading or paused.
+    const val KEY_SHARED_EXTRA_TMP_OWNER = "image_extra_tmp_owner"
 
     const val MIN_MEMORY_BUDGET_MB = 3800
     const val DEFAULT_MEMORY_BUDGET_MB = 10200
@@ -108,9 +113,13 @@ object ModelPrefsStore {
     const val MAX_IMAGE_GEN_STEPS = 50
     const val DEFAULT_IMAGE_GEN_SIDE = 256
     const val DEFAULT_IMAGE_GEN_STEPS = 8
+    // The app has a 1–10 slider. Explicit HTTP generation requests have
+    // their own CFG range and do not go through these saved preferences.
+    const val MIN_IMAGE_GEN_CFG = 1f
+    const val MAX_IMAGE_GEN_CFG = 10f
     const val DEFAULT_IMAGE_GEN_CFG = 1.0f
     const val RANDOM_IMAGE_SEED = -1L
-    const val IMAGE_SEED_MAX = 9999L
+    const val IMAGE_SEED_MAX = 0xffffffffL
 
     const val MIN_IMAGE_SLICE = 1
     const val MAX_IMAGE_SLICE = 9
@@ -207,6 +216,31 @@ object ModelPrefsStore {
 
     internal fun markLegacySnapdragonNoticeShown(preferences: SharedPreferences) {
         preferences.edit().putBoolean(KEY_LEGACY_SNAPDRAGON_NOTICE_SHOWN, true).apply()
+    }
+
+    fun shouldShowNonNpuDeviceNotice(context: Context): Boolean =
+        shouldShowNonNpuDeviceNotice(
+            preferences = prefs(context),
+            backendProbed = LlamaEngine.isBackendProbed(),
+            activeBackend = LlamaEngine.getActiveBackend(),
+        )
+
+    internal fun shouldShowNonNpuDeviceNotice(
+        preferences: SharedPreferences,
+        backendProbed: Boolean,
+        activeBackend: RuntimeBackend,
+        socModel: String = currentSocModel(),
+    ): Boolean =
+        backendProbed &&
+            !activeBackend.isHexagonNpu &&
+            detectLegacySnapdragonChip(socModel) == null &&
+            !preferences.getBoolean(KEY_NON_NPU_NOTICE_SHOWN, false)
+
+    fun markNonNpuDeviceNoticeShown(context: Context) =
+        markNonNpuDeviceNoticeShown(prefs(context))
+
+    internal fun markNonNpuDeviceNoticeShown(preferences: SharedPreferences) {
+        preferences.edit().putBoolean(KEY_NON_NPU_NOTICE_SHOWN, true).apply()
     }
 
     fun shouldShowXiaomiNpuMmapNotice(context: Context): Boolean =
@@ -367,16 +401,17 @@ object ModelPrefsStore {
         return computeMaxMemoryBudgetMb(info.totalMem)
     }
 
-    fun getEffectiveMemoryBudgetMb(context: Context): Int =
-        getEffectiveMemoryBudgetMb(prefs(context), getMaxMemoryBudgetMb(context))
+    fun getEffectiveMemoryBudgetMb(context: Context, model: ModelInfo): Int =
+        getEffectiveMemoryBudgetMb(prefs(context), getMaxMemoryBudgetMb(context), model = model)
 
     internal fun getEffectiveMemoryBudgetMb(
         preferences: SharedPreferences,
         maxMb: Int,
         manufacturer: String = Build.MANUFACTURER.orEmpty(),
         brand: String = Build.BRAND.orEmpty(),
+        model: ModelInfo? = null,
     ): Int =
-        if (isElasticResizeEnabled(preferences, manufacturer, brand)) {
+        if (isElasticResizeEnabled(preferences, manufacturer, brand, model)) {
             alignMaxMemoryBudgetMb(maxMb)
         } else {
             getMemoryBudgetMb(preferences, maxMb)
@@ -512,15 +547,19 @@ object ModelPrefsStore {
         editor.apply()
     }
 
-    fun isElasticResizeEnabled(context: Context): Boolean =
-        isElasticResizeEnabled(prefs(context))
+    // Without a model this reads the saved switch, including while the
+    // switch is hidden. Selecting a fixed-window model must not overwrite it.
+    fun isElasticResizeEnabled(context: Context, model: ModelInfo? = null): Boolean =
+        isElasticResizeEnabled(prefs(context), model = model)
 
     internal fun isElasticResizeEnabled(
         preferences: SharedPreferences,
         manufacturer: String = Build.MANUFACTURER.orEmpty(),
         brand: String = Build.BRAND.orEmpty(),
+        model: ModelInfo? = null,
     ): Boolean =
-        preferences.getBoolean(KEY_ELASTIC_RESIZE, defaultElasticResizeEnabled(manufacturer, brand))
+        model?.hasFixedExpertWindow != true &&
+            preferences.getBoolean(KEY_ELASTIC_RESIZE, defaultElasticResizeEnabled(manufacturer, brand))
 
     fun setElasticResizeEnabled(context: Context, enabled: Boolean) =
         setElasticResizeEnabled(prefs(context), enabled)
@@ -834,34 +873,38 @@ object ModelPrefsStore {
         preferences.edit().putBoolean(KEY_RESIDUAL_ADAPTER_ENABLED, enabled).apply()
     }
 
+    // Normalise old preferences as well as new writes. Material validates
+    // discrete slider values on draw, including after activity recreation.
+    internal fun normalizeImageSide(side: Int): Int {
+        val offset = side.coerceIn(MIN_IMAGE_GEN_SIDE, MAX_IMAGE_GEN_SIDE) - MIN_IMAGE_GEN_SIDE
+        val steps = (offset + IMAGE_GEN_SIDE_STEP / 2) / IMAGE_GEN_SIDE_STEP
+        return MIN_IMAGE_GEN_SIDE + steps * IMAGE_GEN_SIDE_STEP
+    }
+
     fun getImageGenWidth(context: Context): Int =
         getImageGenWidth(prefs(context))
 
     internal fun getImageGenWidth(preferences: SharedPreferences): Int =
-        preferences.getInt(KEY_IMAGE_WIDTH, DEFAULT_IMAGE_GEN_SIDE)
-            .coerceIn(MIN_IMAGE_GEN_SIDE, MAX_IMAGE_GEN_SIDE)
+        normalizeImageSide(preferences.getInt(KEY_IMAGE_WIDTH, DEFAULT_IMAGE_GEN_SIDE))
 
     fun setImageGenWidth(context: Context, width: Int) =
         setImageGenWidth(prefs(context), width)
 
     internal fun setImageGenWidth(preferences: SharedPreferences, width: Int) {
-        val clamped = width.coerceIn(MIN_IMAGE_GEN_SIDE, MAX_IMAGE_GEN_SIDE)
-        preferences.edit().putInt(KEY_IMAGE_WIDTH, clamped).apply()
+        preferences.edit().putInt(KEY_IMAGE_WIDTH, normalizeImageSide(width)).apply()
     }
 
     fun getImageGenHeight(context: Context): Int =
         getImageGenHeight(prefs(context))
 
     internal fun getImageGenHeight(preferences: SharedPreferences): Int =
-        preferences.getInt(KEY_IMAGE_HEIGHT, DEFAULT_IMAGE_GEN_SIDE)
-            .coerceIn(MIN_IMAGE_GEN_SIDE, MAX_IMAGE_GEN_SIDE)
+        normalizeImageSide(preferences.getInt(KEY_IMAGE_HEIGHT, DEFAULT_IMAGE_GEN_SIDE))
 
     fun setImageGenHeight(context: Context, height: Int) =
         setImageGenHeight(prefs(context), height)
 
     internal fun setImageGenHeight(preferences: SharedPreferences, height: Int) {
-        val clamped = height.coerceIn(MIN_IMAGE_GEN_SIDE, MAX_IMAGE_GEN_SIDE)
-        preferences.edit().putInt(KEY_IMAGE_HEIGHT, clamped).apply()
+        preferences.edit().putInt(KEY_IMAGE_HEIGHT, normalizeImageSide(height)).apply()
     }
 
     fun getImageGenSteps(context: Context, model: ModelInfo): Int =
@@ -941,15 +984,19 @@ object ModelPrefsStore {
         } else {
             preferences.getFloat(KEY_IMAGE_CFG, DEFAULT_IMAGE_GEN_CFG)
         }
-        return stored.coerceIn(1f, 15f)
+        val fallback = modelDefault?.takeIf { it.isFinite() } ?: DEFAULT_IMAGE_GEN_CFG
+        return normalizeImageCfg(if (stored.isFinite()) stored else fallback)
     }
+
+    private fun normalizeImageCfg(cfg: Float): Float =
+        (cfg.coerceIn(MIN_IMAGE_GEN_CFG, MAX_IMAGE_GEN_CFG) * 10).roundToInt() / 10f
 
     fun setImageGenCfg(context: Context, model: ModelInfo, cfg: Float) =
         setImageGenCfg(prefs(context), model, cfg)
 
     internal fun setImageGenCfg(preferences: SharedPreferences, model: ModelInfo, cfg: Float) {
-        // Keep one decimal place so the UI never shows 3.0000001.
-        val stepped = (cfg.coerceIn(1f, 15f) * 10).roundToInt() / 10f
+        if (!cfg.isFinite()) return
+        val stepped = normalizeImageCfg(cfg)
         if (model.defaultCfg == null) {
             preferences.edit().putFloat(KEY_IMAGE_CFG, stepped).apply()
             return
@@ -1071,6 +1118,40 @@ object ModelPrefsStore {
         return ModelInfo.ALL_KNOWN_MODELS
             .filter { it.extraFiles.contains(name) && p.getBoolean(extraOwnerKey(it.id, name), false) }
             .map { it.id }
+    }
+
+    internal fun extraTmpOwnerKey(name: String): String =
+        "$KEY_SHARED_EXTRA_TMP_OWNER.$name"
+
+    internal fun getSharedExtraTmpOwner(context: Context, name: String): String? =
+        getSharedExtraTmpOwner(prefs(context), name)
+
+    internal fun getSharedExtraTmpOwner(preferences: SharedPreferences, name: String): String? =
+        preferences.getString(extraTmpOwnerKey(name), null)?.takeIf { it.isNotBlank() }
+
+    internal fun setSharedExtraTmpOwner(context: Context, name: String, modelId: String) =
+        setSharedExtraTmpOwner(prefs(context), name, modelId)
+
+    internal fun setSharedExtraTmpOwner(preferences: SharedPreferences, name: String, modelId: String) {
+        preferences.edit().putString(extraTmpOwnerKey(name), modelId).apply()
+    }
+
+    internal fun clearSharedExtraTmpOwner(
+        context: Context,
+        name: String,
+        expectedModelId: String? = null
+    ) = clearSharedExtraTmpOwner(prefs(context), name, expectedModelId)
+
+    internal fun clearSharedExtraTmpOwner(
+        preferences: SharedPreferences,
+        name: String,
+        expectedModelId: String? = null
+    ) {
+        val key = extraTmpOwnerKey(name)
+        if (expectedModelId != null && preferences.getString(key, null) != expectedModelId) {
+            return
+        }
+        preferences.edit().remove(key).apply()
     }
 
     fun isValidLocalApiPort(port: Int): Boolean =

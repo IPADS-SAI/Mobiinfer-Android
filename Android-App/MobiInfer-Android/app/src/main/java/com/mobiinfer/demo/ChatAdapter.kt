@@ -34,7 +34,8 @@ import java.util.concurrent.Executors
 
 class ChatAdapter(
     private val markwon: Markwon,
-    private val streamingMarkwon: Markwon = markwon
+    private val streamingMarkwon: Markwon = markwon,
+    private val onStreamingRender: () -> Unit = {},
 ) : ListAdapter<ChatMessage, RecyclerView.ViewHolder>(DiffCallback()) {
 
     private val tablePlugin: TablePlugin? = markwon.getPlugin(TablePlugin::class.java)
@@ -55,8 +56,7 @@ class ChatAdapter(
         // Minimum gap between forced rebinds of an unbound image row. Matches
         // the Activity's preview throttle: frames do not arrive faster anyway.
         private const val REBIND_INTERVAL_MS = 500L
-        // Throttle streaming Markdown re-parses to ~15 FPS so high-rate token
-        // emission doesn't burn main-thread CPU during co-resident workloads.
+        // Coalesce bursts of tokens into a single text layout.
         private const val STREAM_RENDER_INTERVAL_MS = 66L
 
         internal fun resolveChipsetLabel(
@@ -96,10 +96,8 @@ class ChatAdapter(
     private var onSuggestionClick: ((String) -> Unit)? = null
     private var onSuggestionImageClick: (() -> Unit)? = null
     private var onStopClick: (() -> Unit)? = null
-    private var onDownloadConfirm: (() -> Unit)? = null
-    private var onDownloadCancel: (() -> Unit)? = null
-    private var onDownloadPause: (() -> Unit)? = null
-    private var onDownloadResume: (() -> Unit)? = null
+    internal enum class DownloadAction { START, CANCEL, PAUSE }
+    private var onDownloadAction: ((ChatMessage.ModelDownloadPrompt, DownloadAction) -> Unit)? = null
     private var onImageClick: ((String) -> Unit)? = null
     private var onImageLongClick: ((String) -> Unit)? = null
     private var onCopyResponse: ((String) -> Unit)? = null
@@ -110,15 +108,17 @@ class ChatAdapter(
     private var activeAiId: Long = -1L
     private val streamRenderHandler = Handler(Looper.getMainLooper())
     private var lastStreamRenderAt = 0L
-    private var pendingStreamId = -1L
-    private var pendingStreamText: String? = null
+    private var latestStreamText: String? = null
+    private var latestPrefillStatus: String? = null
+    private var streamRenderScheduled = false
     private val flushStreamRender = Runnable {
-        val text = pendingStreamText
-        val id = pendingStreamId
-        pendingStreamText = null
-        if (text != null && id == activeAiId) {
+        streamRenderScheduled = false
+        val text = latestStreamText
+        val holder = activeAiHolder
+        if (text != null && holder != null) {
             lastStreamRenderAt = SystemClock.elapsedRealtime()
-            activeAiHolder?.updateText(text)
+            holder.updateText(text)
+            onStreamingRender()
         }
     }
     private var activeDownloadHolder: DownloadPromptViewHolder? = null
@@ -144,20 +144,8 @@ class ChatAdapter(
         onStopClick = listener
     }
 
-    fun setOnDownloadConfirm(listener: () -> Unit) {
-        onDownloadConfirm = listener
-    }
-
-    fun setOnDownloadCancel(listener: () -> Unit) {
-        onDownloadCancel = listener
-    }
-
-    fun setOnDownloadPause(listener: () -> Unit) {
-        onDownloadPause = listener
-    }
-
-    fun setOnDownloadResume(listener: () -> Unit) {
-        onDownloadResume = listener
+    internal fun setOnDownloadAction(listener: (ChatMessage.ModelDownloadPrompt, DownloadAction) -> Unit) {
+        onDownloadAction = listener
     }
 
     /** Full-screen preview of a generated picture. */
@@ -185,17 +173,16 @@ class ChatAdapter(
     }
 
     fun setActiveAiMessage(id: Long) {
-        streamRenderHandler.removeCallbacks(flushStreamRender)
-        pendingStreamText = null
-        pendingStreamId = -1L
-        lastStreamRenderAt = 0L
+        if (id == activeAiId) return
+        clearActiveAiMessage()
         activeAiId = id
     }
 
     fun clearActiveAiMessage() {
         streamRenderHandler.removeCallbacks(flushStreamRender)
-        pendingStreamText = null
-        pendingStreamId = -1L
+        latestStreamText = null
+        latestPrefillStatus = null
+        streamRenderScheduled = false
         lastStreamRenderAt = 0L
         activeAiId = -1L
         activeAiHolder = null
@@ -326,37 +313,28 @@ class ChatAdapter(
     }
 
     fun updateStreamingText(id: Long, text: String) {
-        if (id != activeAiId) return
+        if (id != activeAiId || text == latestStreamText) return
+        latestStreamText = text
+        if (activeAiHolder == null || streamRenderScheduled) return
         val now = SystemClock.elapsedRealtime()
         val elapsed = now - lastStreamRenderAt
         if (lastStreamRenderAt == 0L || elapsed >= STREAM_RENDER_INTERVAL_MS) {
-            streamRenderHandler.removeCallbacks(flushStreamRender)
-            pendingStreamText = null
-            pendingStreamId = -1L
-            lastStreamRenderAt = now
-            activeAiHolder?.updateText(text)
+            flushStreamRender.run()
         } else {
-            val wasPending = pendingStreamText != null
-            pendingStreamId = id
-            pendingStreamText = text
-            if (!wasPending) {
-                streamRenderHandler.postDelayed(flushStreamRender, STREAM_RENDER_INTERVAL_MS - elapsed)
-            }
+            streamRenderScheduled = true
+            streamRenderHandler.postDelayed(flushStreamRender, STREAM_RENDER_INTERVAL_MS - elapsed)
         }
     }
 
     /**
-     * Shows the "reply is coming" spinner on the bubble that [updateStreamingText]
-     * will feed. Falls back to a rebind when the row is not bound yet (the
-     * picture was just inserted/removed around it), because [updateStreamingText]
-     * silently drops updates while there is no holder and the bubble would stay
-     * frozen until the stream ends.
+     * Shows the "reply is coming" spinner on the bubble that [updateStreamingText] will feed.
      */
     fun showPendingReply(id: Long, waiting: Boolean) {
         if (id != activeAiId) return
         val holder = activeAiHolder
         if (holder == null) {
-            notifyItemChanged(indexOf(id))
+            val position = indexOf(id)
+            if (position >= 0) notifyItemChanged(position)
             return
         }
         holder.showPending(waiting)
@@ -372,13 +350,8 @@ class ChatAdapter(
 
     fun updatePrefillStatus(id: Long, status: String?) {
         if (id != activeAiId) return
+        latestPrefillStatus = status
         activeAiHolder?.updatePrefillStatus(status)
-    }
-
-    fun setGeneratingDone(id: Long) {
-        if (id == activeAiId) {
-            activeAiHolder?.setStopButtonVisible(false)
-        }
     }
 
     override fun getItemViewType(position: Int): Int {
@@ -428,16 +401,15 @@ class ChatAdapter(
             is ChatMessage.UserMessage -> (holder as UserMessageViewHolder).bind(item)
             is ChatMessage.AiMessage -> {
                 val aiHolder = holder as AiMessageViewHolder
-                aiHolder.bind(item)
-                if (item.id == activeAiId) {
+                if (item.id == activeAiId && item.isGenerating) {
                     activeAiHolder = aiHolder
-                } else if (aiHolder == activeAiHolder) {
-                    // The row was rebound with a newer copy of the streaming
-                    // bubble (the code below the image tool replaces the whole
-                    // message, so its id no longer matched). Dropping it left
-                    // updateStreamingText() with nothing to update and the
-                    // reply stayed invisible until the stream finished.
-                    activeAiId = item.id
+                    val text = latestStreamText
+                    aiHolder.bind(if (text == null) item else item.copy(text = text))
+                    if (text != null) onStreamingRender()
+                    else latestPrefillStatus?.let(aiHolder::updatePrefillStatus)
+                } else {
+                    if (aiHolder == activeAiHolder) activeAiHolder = null
+                    aiHolder.bind(item)
                 }
             }
             is ChatMessage.ModelDownloadPrompt -> {
@@ -493,8 +465,7 @@ class ChatAdapter(
 
     override fun onDetachedFromRecyclerView(recyclerView: RecyclerView) {
         super.onDetachedFromRecyclerView(recyclerView)
-        streamRenderHandler.removeCallbacksAndMessages(null)
-        activeAiHolder = null
+        clearActiveAiMessage()
         activeDownloadHolder = null
         activeImageHolder = null
         activeImageId = -1L
@@ -617,10 +588,10 @@ class ChatAdapter(
             btnPause.visibility = if (item.downloading && !item.paused) View.VISIBLE else View.GONE
             btnResume.visibility = if (item.downloading && item.paused) View.VISIBLE else View.GONE
 
-            btnConfirm.setOnClickListener { onDownloadConfirm?.invoke() }
-            btnCancel.setOnClickListener { onDownloadCancel?.invoke() }
-            btnPause.setOnClickListener { onDownloadPause?.invoke() }
-            btnResume.setOnClickListener { onDownloadResume?.invoke() }
+            btnConfirm.setOnClickListener { onDownloadAction?.invoke(item, DownloadAction.START) }
+            btnCancel.setOnClickListener { onDownloadAction?.invoke(item, DownloadAction.CANCEL) }
+            btnPause.setOnClickListener { onDownloadAction?.invoke(item, DownloadAction.PAUSE) }
+            btnResume.setOnClickListener { onDownloadAction?.invoke(item, DownloadAction.START) }
         }
 
         /** In-place progress update; avoids rebinding / animation restart. */
@@ -886,11 +857,20 @@ class ChatAdapter(
         private val tvThinkingLabel: TextView = itemView.findViewById(R.id.tv_thinking_label)
         private val tvThinkingText: TextView = itemView.findViewById(R.id.tv_thinking_text)
         private val dividerThinking: View = itemView.findViewById(R.id.divider_thinking)
+        private val layoutToolActivity: View = itemView.findViewById(R.id.layout_tool_activity)
+        private val layoutToolActivityHeader: View = itemView.findViewById(R.id.layout_tool_activity_header)
+        private val tvToolActivityArrow: TextView = itemView.findViewById(R.id.tv_tool_activity_arrow)
+        private val tvToolActivityLabel: TextView = itemView.findViewById(R.id.tv_tool_activity_label)
+        private val tvToolActivityDetails: TextView = itemView.findViewById(R.id.tv_tool_activity_details)
 
         private val prefillStatus: View = itemView.findViewById(R.id.layout_prefill_status)
         private val tvPrefillStatus: TextView = itemView.findViewById(R.id.tv_prefill_status)
         private var thinkingExpanded = false
+        private var toolActivityExpanded = false
+        private var boundToolMessageId: Long = -1L
         private var streamingMinWidth = 0
+        private var boundMessageId: Long? = null
+        private var hasShownLiveThinking = false
         private var lastRenderedDisplay: String? = null
         private var lastRenderedWithTables = false
         private var lastRenderedPendingTail: String? = null
@@ -900,6 +880,11 @@ class ChatAdapter(
         private var lastExtractedCodeBlocks: List<MarkdownCodeBlockExtractor.CodeBlock> = emptyList()
 
         fun bind(item: ChatMessage.AiMessage) {
+            if (boundMessageId != item.id) {
+                boundMessageId = item.id
+                thinkingExpanded = false
+                hasShownLiveThinking = false
+            }
             // A tool turn leaves the assistant bubble empty while the image is
             // being drawn: showing it would stack a second model header with no
             // content above the picture.
@@ -933,6 +918,28 @@ class ChatAdapter(
                 tvStatus.visibility = View.VISIBLE
             } else {
                 tvStatus.visibility = View.GONE
+            }
+            if (boundToolMessageId != item.id) {
+                boundToolMessageId = item.id
+                toolActivityExpanded = false
+            }
+            if (!item.toolSummary.isNullOrBlank()) {
+                layoutToolActivity.visibility = View.VISIBLE
+                tvToolActivityLabel.text = item.toolSummary
+                val detailsText = item.toolDetails.orEmpty()
+                val hasDetails = detailsText.isNotBlank()
+                tvToolActivityDetails.text = detailsText
+                tvToolActivityDetails.visibility = if (hasDetails && toolActivityExpanded) View.VISIBLE else View.GONE
+                tvToolActivityArrow.text = if (hasDetails && toolActivityExpanded) "▾" else "▸"
+                layoutToolActivityHeader.setOnClickListener {
+                    if (!hasDetails) return@setOnClickListener
+                    toolActivityExpanded = !toolActivityExpanded
+                    tvToolActivityDetails.visibility = if (toolActivityExpanded) View.VISIBLE else View.GONE
+                    tvToolActivityArrow.text = if (toolActivityExpanded) "▾" else "▸"
+                }
+            } else {
+                layoutToolActivity.visibility = View.GONE
+                tvToolActivityDetails.visibility = View.GONE
             }
             if (!item.isGenerating) {
                 streamingMinWidth = 0
@@ -1031,6 +1038,9 @@ class ChatAdapter(
         }
 
         fun onRecycled() {
+            boundMessageId = null
+            streamingMinWidth = 0
+            (tvText.parent as? ViewGroup)?.minimumWidth = 0
             clearCopyActions()
             if (lastRenderedWithTables) {
                 unscheduleTableRows(tvText)
@@ -1053,84 +1063,70 @@ class ChatAdapter(
             }
         }
 
-        fun setStopButtonVisible(visible: Boolean) {
-            btnStop.visibility = if (visible) View.VISIBLE else View.GONE
-            if (!visible) prefillStatus.visibility = View.GONE
-        }
-
         private fun renderWithThinking(raw: String, isGenerating: Boolean) {
-            // The prefill spinner only makes sense for a plain token stream; a
-            // status line (e.g. image tool progress) replaces it.
+            val parsed = AssistantReply.parse(raw, isGenerating)
+            val hasThinking = parsed.thinking != null
             prefillStatus.visibility =
-                if (isGenerating && raw.isEmpty() && tvStatus.visibility != View.VISIBLE) View.VISIBLE else View.GONE
-            val parsed = parseThinkingBlock(raw, isGenerating)
+                if (isGenerating && !hasThinking && parsed.answer.isBlank() && tvStatus.visibility != View.VISIBLE) {
+                    View.VISIBLE
+                } else View.GONE
 
-            val thinkingMarkwon = if (isGenerating) streamingMarkwon else markwon
-            val thinkingWithTables = !isGenerating
-
-            if (parsed.thinkingText != null) {
-                layoutThinking.visibility = View.VISIBLE
-
-                if (parsed.isThinking) {
-                    tvThinkingLabel.text = itemView.context.getString(R.string.thinking_in_progress)
+            layoutThinking.visibility = if (hasThinking) View.VISIBLE else View.GONE
+            if (hasThinking) {
+                if (parsed.isThinking && !hasShownLiveThinking) {
                     thinkingExpanded = true
-                } else {
-                    tvThinkingLabel.text = itemView.context.getString(R.string.thinking_process)
+                    hasShownLiveThinking = true
                 }
-
-                tvThinkingArrow.text = if (thinkingExpanded) "▾" else "▸"
-                tvThinkingText.visibility = if (thinkingExpanded) View.VISIBLE else View.GONE
-                dividerThinking.visibility = if (!parsed.isThinking) View.VISIBLE else View.GONE
-
-                val normalizedThinking = MarkdownEscape.normalizeResponseText(parsed.thinkingText)
-                if (normalizedThinking != lastRenderedThinking || thinkingWithTables != lastRenderedThinkingWithTables) {
-                    if (lastRenderedThinkingWithTables && !thinkingWithTables) {
-                        unscheduleTableRows(tvThinkingText)
-                    }
-                    lastRenderedThinking = normalizedThinking
-                    lastRenderedThinkingWithTables = thinkingWithTables
-                    MarkdownTablePrewarmer.setMarkdownWithPrewarmedTables(
-                        markwon = thinkingMarkwon,
-                        textView = tvThinkingText,
-                        markdown = normalizedThinking,
-                        prewarmTables = thinkingWithTables,
-                    )
-                }
-
+                val label = itemView.context.getText(
+                    if (parsed.isThinking) R.string.thinking_in_progress else R.string.thinking_process,
+                )
+                if (tvThinkingLabel.text != label) tvThinkingLabel.text = label
+                updateThinkingVisibility()
+                dividerThinking.visibility = if (parsed.answer.isBlank()) View.GONE else View.VISIBLE
                 layoutThinkingHeader.setOnClickListener {
                     thinkingExpanded = !thinkingExpanded
-                    tvThinkingArrow.text = if (thinkingExpanded) "▾" else "▸"
-                    tvThinkingText.visibility = if (thinkingExpanded) View.VISIBLE else View.GONE
+                    updateThinkingVisibility()
+                    if (isGenerating) onStreamingRender()
                 }
-            } else {
-                if (lastRenderedThinkingWithTables) {
-                    unscheduleTableRows(tvThinkingText)
-                }
-                lastRenderedThinking = null
-                lastRenderedThinkingWithTables = false
-                layoutThinking.visibility = View.GONE
             }
 
-            val display = parsed.responseText
-            var normalizedDisplayForCopy: String? = null
-            if (display.isNotEmpty()) {
+            val thinkingWithTables = !isGenerating
+            val thinkingMarkwon = if (thinkingWithTables) markwon else streamingMarkwon
+            val thinking = parsed.thinking?.let { MarkdownEscape.normalizeResponseText(it) }
+            if (thinking != null) {
+                syncTextSelectability(tvThinkingText, isGenerating)
+            }
+            if (thinking != lastRenderedThinking || thinkingWithTables != lastRenderedThinkingWithTables) {
+                renderMarkdownReply(
+                    view = tvThinkingText,
+                    markdown = thinking,
+                    renderer = thinkingMarkwon,
+                    useTables = thinkingWithTables,
+                    hadTables = lastRenderedThinkingWithTables,
+                    isGenerating = isGenerating,
+                )
+                lastRenderedThinking = thinking
+                lastRenderedThinkingWithTables = thinkingWithTables
+            }
+
+            val answer = parsed.answer.takeIf { it.isNotBlank() }
+                ?.let { MarkdownEscape.normalizeResponseText(it) }
+            if (answer != null) {
                 tvText.visibility = View.VISIBLE
-                val normalizedDisplay = MarkdownEscape.normalizeResponseText(display)
-                normalizedDisplayForCopy = normalizedDisplay
-                val plan = StreamingTableMarkdown.plan(normalizedDisplay, isGenerating)
+                syncTextSelectability(tvText, isGenerating)
+                val plan = StreamingTableMarkdown.plan(answer, isGenerating)
                 val responseMarkwon = if (plan.useTablePlugin) markwon else streamingMarkwon
                 if (plan.committedText != lastRenderedDisplay || plan.useTablePlugin != lastRenderedWithTables) {
-                    if (lastRenderedWithTables && !plan.useTablePlugin) {
-                        unscheduleTableRows(tvText)
-                    }
+                    renderMarkdownReply(
+                        view = tvText,
+                        markdown = plan.committedText,
+                        renderer = responseMarkwon,
+                        useTables = plan.useTablePlugin,
+                        hadTables = lastRenderedWithTables,
+                        isGenerating = isGenerating,
+                    )
                     lastRenderedDisplay = plan.committedText
                     lastRenderedWithTables = plan.useTablePlugin
-                    MarkdownTablePrewarmer.setMarkdownWithPrewarmedTables(
-                        markwon = responseMarkwon,
-                        textView = tvText,
-                        markdown = plan.committedText,
-                        prewarmTables = plan.useTablePlugin,
-                    )
                 }
                 val pendingTail = plan.pendingTailText
                 if (pendingTail != null) {
@@ -1149,9 +1145,57 @@ class ChatAdapter(
                 lastRenderedDisplay = null
                 lastRenderedWithTables = false
                 clearPendingTail()
+                tvText.text = ""
                 tvText.visibility = View.GONE
             }
-            updateCopyActions(normalizedDisplayForCopy, isGenerating)
+            updateCopyActions(answer, isGenerating)
+        }
+
+        private fun updateThinkingVisibility() {
+            val arrow = if (thinkingExpanded) "▾" else "▸"
+            if (tvThinkingArrow.text != arrow) tvThinkingArrow.text = arrow
+            tvThinkingText.visibility = if (thinkingExpanded) View.VISIBLE else View.GONE
+        }
+
+        private fun syncTextSelectability(view: TextView, isGenerating: Boolean) {
+            // Keep selectable/focusable mode disabled while streaming so touching
+            // the growing bubble to scroll never gives the TextView focus or triggers
+            // Editor.bringPointIntoView() scroll-hijacking on every 66ms update,
+            // and always restore selectability when streaming finishes even when
+            // the final Markdown content matches the last committed streaming snapshot.
+            if (isGenerating) {
+                if (view.isFocused) {
+                    view.clearFocus()
+                }
+                if (view.isTextSelectable) {
+                    view.setTextIsSelectable(false)
+                }
+            } else if (!view.isTextSelectable) {
+                view.setTextIsSelectable(true)
+            }
+        }
+
+        private fun renderMarkdownReply(
+            view: TextView,
+            markdown: String?,
+            renderer: Markwon,
+            useTables: Boolean,
+            hadTables: Boolean,
+            isGenerating: Boolean,
+        ) {
+            syncTextSelectability(view, isGenerating)
+            if (hadTables && (!useTables || markdown == null)) {
+                unscheduleTableRows(view)
+            }
+            if (markdown == null) {
+                view.text = ""
+                return
+            }
+            MarkdownTablePrewarmer.setMarkdownWithPrewarmedTables(
+                markwon = renderer,
+                textView = view,
+                markdown = markdown,
+            )
         }
 
         private fun clearCopyActions() {
@@ -1242,39 +1286,7 @@ class ChatAdapter(
             return current as? Activity
         }
 
-        private fun parseThinkingBlock(text: String, isGenerating: Boolean): ParsedThinking {
-            val thinkStart = text.indexOf("<think>")
-            if (thinkStart < 0) {
-                return ParsedThinking(null, text, false)
-            }
-
-            val contentAfterTag = text.substring(thinkStart + "<think>".length)
-            val thinkEnd = contentAfterTag.indexOf("</think>")
-
-            return if (thinkEnd < 0) {
-                if (!isGenerating) {
-                    return ParsedThinking(null, contentAfterTag.trimStart(), false)
-                }
-                ParsedThinking(
-                    thinkingText = contentAfterTag.trim(),
-                    responseText = "",
-                    isThinking = true
-                )
-            } else {
-                ParsedThinking(
-                    thinkingText = contentAfterTag.substring(0, thinkEnd).trim(),
-                    responseText = contentAfterTag.substring(thinkEnd + "</think>".length).trimStart('\n'),
-                    isThinking = false
-                )
-            }
-        }
     }
-
-    private data class ParsedThinking(
-        val thinkingText: String?,
-        val responseText: String,
-        val isThinking: Boolean
-    )
 
     class DiffCallback : DiffUtil.ItemCallback<ChatMessage>() {
         override fun areItemsTheSame(oldItem: ChatMessage, newItem: ChatMessage): Boolean {
@@ -1297,6 +1309,7 @@ class ChatAdapter(
                     // "same content" and never rebound, so the spinner the
                     // model's turn needs never appeared after the picture.
                     oldItem.isGenerating == newItem.isGenerating &&
+                            oldItem.isLoadingPlaceholder == newItem.isLoadingPlaceholder &&
                             oldItem.waitingForImage == newItem.waitingForImage &&
                             oldItem.status == newItem.status &&
                             (oldItem.isGenerating || (oldItem.text == newItem.text && oldItem.metrics == newItem.metrics))
@@ -1319,11 +1332,8 @@ class ChatAdapter(
                             oldItem.paramsText == newItem.paramsText &&
                             oldItem.elapsedMs == newItem.elapsedMs
                 oldItem is ChatMessage.ModelDownloadPrompt && newItem is ChatMessage.ModelDownloadPrompt ->
-                    oldItem.modelName == newItem.modelName &&
-                            oldItem.downloading == newItem.downloading &&
-                            oldItem.paused == newItem.paused &&
-                            oldItem.fraction == newItem.fraction &&
-                            oldItem.status == newItem.status
+                    // A replacement can have identical fields but needs its own click listeners.
+                    oldItem === newItem
                 else -> false
             }
         }

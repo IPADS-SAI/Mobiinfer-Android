@@ -87,6 +87,7 @@ void test_defaults_and_empty_summary() {
     CHECK(cfg.slots_debug == 0);
     CHECK(!cfg.spec_probe);
     CHECK(!cfg.profile_target);
+    CHECK(!cfg.q4_greedy_argmax);
     CHECK(!cfg.q4_rs_rows_probe);
     CHECK(!cfg.q4_rs_replacement_step);
     CHECK(cfg.draft_max_ctx == 32768u);
@@ -123,6 +124,7 @@ void test_valid_overrides_and_clamping() {
         {"LLAMA_SERVER_SLOTS_DEBUG", "3"},
         {"LLAMA_SPEC_PROBE", "1"},
         {"LLAMA_PROFILE_TARGET", "1"},
+        {"LLAMA_Q4_GREEDY_ARGMAX", "1"},
         {"LLAMA_Q4_RS_ROWS", "1"},
         {"LLAMA_Q4_RS_REPLACEMENT_STEP", "1"},
         {"LLAMA_DRAFT_MAX_CTX", "65536"},
@@ -157,6 +159,7 @@ void test_valid_overrides_and_clamping() {
     CHECK(cfg.slots_debug == 3);
     CHECK(cfg.spec_probe);
     CHECK(cfg.profile_target);
+    CHECK(cfg.q4_greedy_argmax);
     CHECK(cfg.q4_rs_rows_probe);
     CHECK(cfg.q4_rs_replacement_step);
     CHECK(cfg.draft_max_ctx == 65536u);
@@ -200,6 +203,7 @@ void test_valid_overrides_and_clamping() {
     CHECK(s1.find("slots_debug=3") != std::string::npos);
     CHECK(s1.find("spec_probe=1") != std::string::npos);
     CHECK(s1.find("profile_target=1") != std::string::npos);
+    CHECK(s1.find("q4_greedy_argmax=1") != std::string::npos);
     CHECK(s1.find("draft_max_ctx=65536") != std::string::npos);
     CHECK(s1.find("media_embd_batch=1") != std::string::npos);
     CHECK(s1.find("moe_prefill_warm_rows=512") != std::string::npos);
@@ -217,6 +221,7 @@ void test_invalid_values_and_overflow_fallbacks() {
         {"LLAMA_TRACE", "not-an-int"},
         {"LLAMA_SERVER_SLOTS_DEBUG", "12abc"},
         {"LLAMA_PROFILE_TARGET", "2"},         // exact "1" required
+        {"LLAMA_Q4_GREEDY_ARGMAX", "1trailing"},
         {"LLAMA_Q4_RS_ROWS", "0"},
         {"LLAMA_Q4_RS_REPLACEMENT_STEP", "2"}, // leading '1' required
         {"LLAMA_DRAFT_MAX_CTX", "-100"},
@@ -235,6 +240,7 @@ void test_invalid_values_and_overflow_fallbacks() {
     CHECK(cfg.trace == 0);
     CHECK(cfg.slots_debug == 0);
     CHECK(!cfg.profile_target);
+    CHECK(!cfg.q4_greedy_argmax);
     CHECK(!cfg.q4_rs_rows_probe);
     CHECK(!cfg.q4_rs_replacement_step);
     CHECK(cfg.draft_max_ctx == 32768u);

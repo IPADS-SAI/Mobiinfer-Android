@@ -78,6 +78,12 @@ bool         htp_session_tensor_is_extended(const struct ggml_hexagon_session *,
 
 bool ggml_hexagon_tensor_extra_is_owned(const struct ggml_tensor *) { return true; }
 bool ggml_hexagon_tensor_is_pending_compact(const struct ggml_tensor *) { return false; }
+bool ggml_hexagon_slab_meta_get(const struct ggml_tensor *, struct ggml_hexagon_slab_meta *);
+bool ggml_hexagon_slab_nx_fuse_enabled();
+void ggml_hexagon_slab_note_nx_fusion(bool);
+bool ggml_hexagon_slab_meta_get(const struct ggml_tensor *, struct ggml_hexagon_slab_meta *) { return false; }
+bool ggml_hexagon_slab_nx_fuse_enabled() { return true; }
+void ggml_hexagon_slab_note_nx_fusion(bool) {}
 bool htp_repack_can_tile(enum ggml_type, const int64_t *, int, size_t) { return false; }
 
 extern "C" {
@@ -545,7 +551,8 @@ static void test_direct_ring_slot_elision_and_kparams() {
 
         const size_t snap_off = tail_off + (size_t) D * sizeof(float);
 
-        // Regression proof: flat [D=524288, 1, 6] F32->F16 CPY overflows 8 MiB VTCM (48 MiB) in htp_kparams_solve_cpy!
+        // Regression proof: flat [D=524288, 1, 6] F32->F16 CPY blows 8-thread VTCM (48 MiB > 8 MiB),
+        // so htp_kparams_solve_cpy either rejects it or degrades all the way down to n_hvx == 1 (> 4 MiB VTCM).
         ggml_tensor src_snaps_flat = make_tensor(GGML_TYPE_F32, D, 1, K - 1, 1, GGML_OP_VIEW,
                                                  (uint8_t *) p_gdn + snap_off, "src_snaps_flat");
         src_snaps_flat.view_src  = &gdn;
@@ -557,8 +564,10 @@ static void test_direct_ring_slot_elision_and_kparams() {
         cpy2_flat.src[0] = &src_snaps_flat;
         cpy2_flat.src[1] = &dst_snaps_flat;
         htp_opnode cpy2_flat_op(HTP_OP_CPY, &cpy2_flat);
-        check(!htp_kparams_solve(&sess, cpy2_flat_op),
-              "blocker1: flat [D=524288,1,6] F32->F16 CPY exceeds 8 MiB VTCM (would split to CPU)");
+        const bool flat_solved = htp_kparams_solve(&sess, cpy2_flat_op);
+        const auto * flat_kp   = flat_solved ? cpy2_flat_op.kparams<htp_copy_kernel_params>() : nullptr;
+        check(!flat_solved || (flat_kp->n_hvx == 1 && flat_kp->vtcm_size > 4u * 1024u * 1024u),
+              "blocker1: flat [D=524288,1,6] F32->F16 CPY cannot run multi-HVX in 8 MiB VTCM");
 
         // Fix: [S_v=128, S_v*H=4096, 6] contiguous F32->F16 CPY passes real htp_kparams_solve_cpy (1.5 MiB <= 8 MiB)!
         ggml_tensor src_snaps = make_tensor(GGML_TYPE_F32, S_v, S_v * H, K - 1, 1, GGML_OP_VIEW,
@@ -578,8 +587,9 @@ static void test_direct_ring_slot_elision_and_kparams() {
         check(htp_kparams_solve(&sess, cpy2_op), "blocker1: [S_v,S_v*H,6] F32->F16 CPY solves on HTP (vtcm <= 8 MiB)");
         const auto * cpy2_kp = cpy2_op.kparams<htp_copy_kernel_params>();
         check(cpy2_kp->kernel_type == HTP_COPY_KERNEL_SAMESHAPE_CONVERT &&
+              cpy2_kp->n_hvx == sess.n_hvx &&
               cpy2_kp->vtcm_size > 0 && cpy2_kp->vtcm_size <= 2u * 1024u * 1024u,
-              "blocker1: [S_v,S_v*H,6] F32->F16 CPY uses SAMESHAPE_CONVERT with <= 2 MiB VTCM");
+              "blocker1: [S_v,S_v*H,6] F32->F16 CPY uses full-HVX SAMESHAPE_CONVERT with <= 2 MiB VTCM");
 
         check(htp_fusion_try_fuse(&sess, post_node, cpy1_op), "fuse_gdn_cpy: CPY 1 (slot 0 F32) fuses");
         check(post_node.outputs.size() == 2 && post_node.outputs[1] == &cpy1,

@@ -2,6 +2,7 @@
 // Adapted from server-omni.cpp pattern
 
 #include "voxcpm2_runtime.h"
+#include "voxcpm2_wav.h"
 #include "llama.h"
 #include "common.h"
 #include "log.h"
@@ -16,6 +17,9 @@
 #include <cstring>
 #include <atomic>
 #include <signal.h>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 #include "httplib.h"
 #include <nlohmann/json.hpp>
@@ -59,11 +63,11 @@ static inline raw_buffer base64_decode(const std::string & encoded_string) {
         }
     }
     if (i) {
+        for (int j = 0; j < i; j++) {
+            char_array_4[j] = base64_chars.find(char_array_4[j]);
+        }
         for (int j = i; j < 4; j++) {
             char_array_4[j] = 0;
-        }
-        for (int j = 0; j < 4; j++) {
-            char_array_4[j] = base64_chars.find(char_array_4[j]);
         }
         char_array_3[0] = ((char_array_4[0]      ) << 2) + ((char_array_4[1] & 0x30) >> 4);
         char_array_3[1] = ((char_array_4[1] & 0xf) << 4) + ((char_array_4[2] & 0x3c) >> 2);
@@ -77,8 +81,14 @@ static inline raw_buffer base64_decode(const std::string & encoded_string) {
 
 // ─── JSON helpers ─────────────────────────────────────────────────────────
 
-static json format_error_response(const std::string & message, const std::string & type = "invalid_request_error") {
-    return json{{"error", {{"message", message}, {"type", type}}}};
+static json format_error_response(const std::string & message,
+                                  const std::string & type = "invalid_request_error",
+                                  int                         code = 500) {
+    json response = {{"error", {{"message", message}, {"type", type}}}};
+    if (code != 500) {
+        response["code"] = code;
+    }
+    return response;
 }
 
 template<typename T>
@@ -129,46 +139,50 @@ static std::string voxcpm2_encode_wav(const std::vector<float> & pcm, int sample
     return buf;
 }
 
-static std::vector<float> voxcpm2_load_wav_from_memory(const std::vector<uint8_t> & data, int & out_sr) {
-    if (data.size() < 44) return {};
-    const auto * p = data.data();
-    if (memcmp(p, "RIFF", 4) != 0 || memcmp(p + 8, "WAVE", 4) != 0) return {};
-
-    int16_t audio_format = 0, num_channels = 0, bits_per_sample = 0;
-    int32_t sample_rate = 0, data_size = 0;
-    size_t offset = 12;
-    while (offset + 8 <= data.size()) {
-        char id[4]; int32_t size;
-        memcpy(id, p + offset, 4); offset += 4;
-        memcpy(&size, p + offset, 4); offset += 4;
-        if (memcmp(id, "fmt ", 4) == 0) {
-            if (offset + 16 > data.size()) return {};
-            memcpy(&audio_format, p + offset, 2);
-            memcpy(&num_channels, p + offset + 2, 2);
-            memcpy(&sample_rate, p + offset + 4, 4);
-            memcpy(&bits_per_sample, p + offset + 14, 2);
-            offset += size;
-        } else if (memcmp(id, "data", 4) == 0) {
-            data_size = size;
-            break;
-        } else {
-            offset += size;
-        }
+static std::vector<float> voxcpm2_load_wav_from_memory(const std::vector<uint8_t> & data,
+                                                       int &                     out_sr,
+                                                       bool *                    over_limit = nullptr) {
+    if (over_limit) {
+        *over_limit = false;
     }
-    if (audio_format != 1 || data_size <= 0 || num_channels < 1) return {};
-
-    out_sr = sample_rate;
-    int n_samples = data_size / (bits_per_sample / 8);
-    const auto * raw = reinterpret_cast<const int16_t *>(p + offset);
-    std::vector<float> pcm(n_samples / num_channels);
-    for (int i = 0; i < n_samples / num_channels; ++i) {
-        float sum = 0.0f;
-        for (int ch = 0; ch < num_channels; ++ch) {
-            sum += static_cast<float>(raw[i * num_channels + ch]) / 32768.0f;
-        }
-        pcm[i] = sum / static_cast<float>(num_channels);
+    auto parsed = voxcpm2::parse_wav_pcm16_memory(data);
+    if (!parsed.ok()) {
+        LOG_WRN("voxcpm2_load_wav_from_memory: %s\n", parsed.error.c_str());
+        out_sr = 0;
+        return {};
     }
-    return pcm;
+    if (!voxcpm2_reference_audio_duration_within_limit(parsed.pcm.size(), parsed.sample_rate)) {
+        if (over_limit) {
+            *over_limit = true;
+        }
+        out_sr = 0;
+        return {};
+    }
+    out_sr = parsed.sample_rate;
+    return std::move(parsed.pcm);
+}
+
+static bool voxcpm2_validate_reference_audio_size(const std::vector<float> & reference_audio,
+                                                   int                         source_rate,
+                                                   int                         target_rate,
+                                                   httplib::Response &         res) {
+    size_t output_samples = 0;
+    if (voxcpm2_resampled_sample_count(reference_audio.size(), source_rate, target_rate, output_samples)) {
+        return true;
+    }
+    res_error(res, format_error_response(
+                         "reference_audio exceeds the maximum supported resampled size",
+                         "invalid_request_error", 413));
+    return false;
+}
+
+static bool voxcpm2_validate_generate_request(const VoxCPM2GenerateParams & params, httplib::Response & res) {
+    std::string error;
+    if (voxcpm2_validate_generate_params(params, &error)) {
+        return true;
+    }
+    res_error(res, format_error_response(error, "invalid_request_error", 400));
+    return false;
 }
 
 // ─── Server state ─────────────────────────────────────────────────────────
@@ -179,17 +193,20 @@ struct voxcpm2_server_state {
     std::mutex mutex;
 };
 
-// ─── Static signal handling ───────────────────────────────────────────────
+// ─── Async-signal-safe shutdown flag ──────────────────────────────────────
 
-static std::function<void(int)> shutdown_handler;
-static std::atomic_flag is_terminating = ATOMIC_FLAG_INIT;
+static volatile sig_atomic_t g_shutdown_requested = 0;
 
-static inline void signal_handler(int signal) {
-    if (is_terminating.test_and_set()) {
-        fprintf(stderr, "Received second interrupt, terminating immediately.\n");
-        exit(1);
+static void signal_handler(int /*signal*/) {
+    if (g_shutdown_requested != 0) {
+#ifndef _WIN32
+        static const char msg[] = "Received second interrupt, terminating immediately.\n";
+        const ssize_t written = write(STDERR_FILENO, msg, sizeof(msg) - 1);
+        (void) written;
+#endif
+        _exit(1);
     }
-    shutdown_handler(signal);
+    g_shutdown_requested = 1;
 }
 
 // ─── main ─────────────────────────────────────────────────────────────────
@@ -295,6 +312,10 @@ int main(int argc, char ** argv) {
         gen_params.max_steps           = json_value(data, "max_steps", 200);
         gen_params.temperature         = json_value(data, "temperature", 1.0f);
 
+        if (!voxcpm2_validate_generate_request(gen_params, res)) {
+            return;
+        }
+
         std::lock_guard<std::mutex> lock(state.mutex);
         const auto & rt = state.runtime;
         if (!rt || !rt->initialized()) {
@@ -312,11 +333,26 @@ int main(int argc, char ** argv) {
         if (data.contains("reference_audio") && data.at("reference_audio").is_string()) {
             std::string ref_b64 = data.at("reference_audio").get<std::string>();
             if (!ref_b64.empty()) {
+                constexpr size_t kMaxRefB64Bytes = (voxcpm2::kMaxWavBytes / 3u) * 4u + 16u;
+                if (ref_b64.size() > kMaxRefB64Bytes) {
+                    res_error(res, format_error_response("Invalid reference_audio WAV data"));
+                    return;
+                }
                 std::vector<uint8_t> ref_bytes = base64_decode(ref_b64);
                 int ref_sr = 0;
-                std::vector<float> ref_pcm = voxcpm2_load_wav_from_memory(ref_bytes, ref_sr);
+                bool reference_audio_over_limit = false;
+                std::vector<float> ref_pcm = voxcpm2_load_wav_from_memory(ref_bytes, ref_sr, &reference_audio_over_limit);
                 if (ref_pcm.empty()) {
+                    if (reference_audio_over_limit) {
+                        res_error(res, format_error_response(
+                                             "reference_audio exceeds the maximum supported duration",
+                                             "invalid_request_error", 413));
+                        return;
+                    }
                     res_error(res, format_error_response("Invalid reference_audio WAV data"));
+                    return;
+                }
+                if (!voxcpm2_validate_reference_audio_size(ref_pcm, ref_sr, rt->reference_sample_rate(), res)) {
                     return;
                 }
                 gen_params.reference_sample_rate = ref_sr;
@@ -375,6 +411,41 @@ int main(int argc, char ** argv) {
         gen_params.max_steps           = json_value(data, "max_steps", 200);
         gen_params.temperature         = json_value(data, "temperature", 1.0f);
 
+        if (!voxcpm2_validate_generate_request(gen_params, res)) {
+            return;
+        }
+
+        bool has_clone = data.contains("reference_audio") && data.at("reference_audio").is_string()
+                         && !data.at("reference_audio").get<std::string>().empty();
+        std::string prompt_text = json_value(data, "prompt_text", std::string(""));
+        if (prompt_text.empty()) prompt_text = json_value(data, "reference_text", std::string(""));
+        if (prompt_text.empty()) prompt_text = json_value(data, "ref_text", std::string(""));
+
+        std::vector<float> ref_pcm;
+        if (has_clone) {
+            std::string ref_b64 = data.at("reference_audio").get<std::string>();
+            constexpr size_t kMaxRefB64Bytes = (voxcpm2::kMaxWavBytes / 3u) * 4u + 16u;
+            if (ref_b64.size() > kMaxRefB64Bytes) {
+                res_error(res, format_error_response("Invalid reference_audio WAV data"));
+                return;
+            }
+            std::vector<uint8_t> ref_bytes = base64_decode(ref_b64);
+            int ref_sr = 0;
+            bool reference_audio_over_limit = false;
+            ref_pcm = voxcpm2_load_wav_from_memory(ref_bytes, ref_sr, &reference_audio_over_limit);
+            if (ref_pcm.empty()) {
+                if (reference_audio_over_limit) {
+                    res_error(res, format_error_response(
+                                         "reference_audio exceeds the maximum supported duration",
+                                         "invalid_request_error", 413));
+                    return;
+                }
+                res_error(res, format_error_response("Invalid reference_audio WAV data"));
+                return;
+            }
+            gen_params.reference_sample_rate = ref_sr;
+        }
+
         std::lock_guard<std::mutex> lock(state.mutex);
         const auto rt = state.runtime;
         if (!rt || !rt->initialized()) {
@@ -384,9 +455,15 @@ int main(int argc, char ** argv) {
 
         int sr = rt->sample_rate();
 
+        if (has_clone && !voxcpm2_validate_reference_audio_size(
+                ref_pcm, gen_params.reference_sample_rate, rt->reference_sample_rate(), res)) {
+            return;
+        }
+
         res.set_chunked_content_provider(
             "audio/wav",
-            [&state, rt, input, gen_params, sr, data](size_t /*offset*/, httplib::DataSink & sink) -> bool {
+            [&state, rt, input, gen_params, sr, has_clone, prompt_text = std::move(prompt_text),
+             ref_pcm = std::move(ref_pcm)](size_t /*offset*/, httplib::DataSink & sink) -> bool {
                 // A client can issue its next request before a disconnected stream unwinds.
                 std::lock_guard<std::mutex> generation_lock(state.mutex);
                 // Write WAV header first (with unknown data size)
@@ -404,12 +481,6 @@ int main(int argc, char ** argv) {
                     }
                 }
 
-                bool has_clone = data.contains("reference_audio") && data.at("reference_audio").is_string()
-                                 && !data.at("reference_audio").get<std::string>().empty();
-                std::string prompt_text = json_value(data, "prompt_text", std::string(""));
-                if (prompt_text.empty()) prompt_text = json_value(data, "reference_text", std::string(""));
-                if (prompt_text.empty()) prompt_text = json_value(data, "ref_text", std::string(""));
-
                 // Return false to cancel decode when the HTTP client disconnects.
                 auto chunk_callback = [&sink](const std::vector<float> & chunk, bool /*is_final*/) -> bool {
                     if (chunk.empty()) return sink.is_writable();
@@ -426,19 +497,10 @@ int main(int argc, char ** argv) {
                 // Clone uses the same prefill as generate_with_* then patch-wise
                 // decode_streaming_from_ready_state for early TTFA (was: full decode + 100ms fake chunks).
                 if (has_clone) {
-                    std::string ref_b64 = data.at("reference_audio").get<std::string>();
-                    std::vector<uint8_t> ref_bytes = base64_decode(ref_b64);
-                    int ref_sr = 0;
-                    std::vector<float> ref_pcm = voxcpm2_load_wav_from_memory(ref_bytes, ref_sr);
-                    if (ref_pcm.empty()) {
-                        return false;
-                    }
-                    auto p = gen_params;
-                    p.reference_sample_rate = ref_sr;
                     const bool ok = prompt_text.empty()
-                        ? rt->generate_with_clone_streaming(input, ref_pcm, chunk_callback, p)
+                        ? rt->generate_with_clone_streaming(input, ref_pcm, chunk_callback, gen_params)
                         : rt->generate_with_continuation_streaming(
-                              input, prompt_text, ref_pcm, chunk_callback, p);
+                              input, prompt_text, ref_pcm, chunk_callback, gen_params);
                     if (!ok) {
                         return false;
                     }
@@ -537,11 +599,7 @@ int main(int argc, char ** argv) {
 
     // ── Signal handling ───────────────────────────────────────────────────
 
-    std::atomic<bool> running{true};
-    shutdown_handler = [&](int) {
-        running.store(false);
-        svr.stop();
-    };
+    g_shutdown_requested = 0;
 
 #if defined (__unix__) || (defined (__APPLE__) && defined (__MACH__))
     struct sigaction sigint_action;
@@ -558,11 +616,12 @@ int main(int argc, char ** argv) {
 #endif
 
     // Block until shutdown
-    while (running.load()) {
-        std::this_thread::sleep_for(std::chrono::seconds(1));
+    while (g_shutdown_requested == 0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
 
     LOG_INF("Shutting down...\n");
+    svr.stop();
 
     if (http_thread.joinable()) {
         http_thread.join();

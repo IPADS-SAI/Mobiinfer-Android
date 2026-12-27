@@ -276,7 +276,7 @@
                             android:layout_width="0dp"
                             android:layout_height="wrap_content"
                             android:layout_weight="1"
-                            android:valueFrom="0"
+                            android:valueFrom="1"
                             android:valueTo="20"
                             android:value="5"
                             android:stepSize="1" />

@@ -272,6 +272,129 @@ static void test_narrow_n_large_k_chunk64() {
     ggml_free(ctx);
 }
 
+static void test_v85_smallm_hmx_budget_cap() {
+    auto solve_one = [](size_t vtcm_mb, int arch, ggml_type wtype, int64_t K, int64_t N, int64_t M) {
+        opt_arch = arch;
+        ggml_hexagon_session sess;
+        sess.vtcm_size = vtcm_mb * 1024u * 1024u;
+        std::vector<uint8_t> mem(2u * 1024u * 1024u);
+        struct ggml_init_params ip = { mem.size(), mem.data(), true };
+        ggml_context * ctx = ggml_init(ip);
+
+        ggml_tensor * w   = ggml_new_tensor_2d(ctx, wtype, K, N);
+        ggml_tensor * act = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, M);
+        ggml_hexagon_tensor_set_flags(w, HTP_TENSOR_WEIGHT | HTP_TENSOR_TILED);
+        ggml_tensor * out = ggml_mul_mat(ctx, w, act);
+
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, out);
+        assign_mock_addrs(gf);
+
+        htp_opnode node(HTP_OP_MUL_MAT, out);
+        const bool ok = htp_kparams_solve(&sess, node);
+        htp_mm_kernel_params kp {};
+        if (ok) kp = *node.kparams<htp_mm_kernel_params>();
+        ggml_free(ctx);
+        return std::pair<bool, htp_mm_kernel_params>(ok, kp);
+    };
+
+    // 1. ffn_down [6144, 2048] Q4_0 M=6 on 12 MiB v85: capped to <=6 MiB (n_chunk <= 192, not 352)
+    {
+        auto [ok, kp] = solve_one(12, 85, GGML_TYPE_Q4_0, 6144, 2048, 6);
+        check(ok && kp.n_hmx == 1 && kp.pipeline == 1 &&
+              kp.n_chunk > 0 && kp.n_chunk <= 192 &&
+              (size_t) kp.vtcm_size <= 6u * 1024u * 1024u,
+              "v85 12MiB ffn_down Q4_0 [6144,2048] M=6 caps to <=6 MiB (n_chunk<=192, frees >=6 MiB for pin)");
+    }
+    // 2. K=4096 [4096, 2048] Q4_0 M=6 on 12 MiB v85: capped to <=6 MiB (n_chunk <= 256)
+    {
+        auto [ok, kp] = solve_one(12, 85, GGML_TYPE_Q4_0, 4096, 2048, 6);
+        check(ok && kp.n_hmx == 1 && kp.pipeline == 1 &&
+              kp.n_chunk > 0 && kp.n_chunk <= 256 &&
+              (size_t) kp.vtcm_size <= 6u * 1024u * 1024u,
+              "v85 12MiB Q4_0 [4096,2048] M=6 caps to <=6 MiB (n_chunk<=256)");
+    }
+    // 3. K=2048 [2048, 6144] Q4_0 M=6 on 12 MiB v85: capped to <=6 MiB (n_chunk <= 576)
+    {
+        auto [ok, kp] = solve_one(12, 85, GGML_TYPE_Q4_0, 2048, 6144, 6);
+        check(ok && kp.n_hmx == 1 && kp.pipeline == 1 &&
+              kp.n_chunk >= 512 && kp.n_chunk <= 576 &&
+              (size_t) kp.vtcm_size <= 6u * 1024u * 1024u,
+              "v85 12MiB Q4_0 [2048,6144] M=6 caps to <=6 MiB (n_chunk in [512,576])");
+    }
+    // 4. lm_head [2048, 248320] Q4_0 M=6 on 12 MiB v85: N > 16384 stays uncapped (>8 MiB, n_chunk >= 960)
+    {
+        auto [ok, kp] = solve_one(12, 85, GGML_TYPE_Q4_0, 2048, 248320, 6);
+        check(ok && kp.n_hmx == 1 && kp.pipeline == 1 &&
+              kp.n_chunk >= 960 &&
+              (size_t) kp.vtcm_size > 8u * 1024u * 1024u,
+              "v85 12MiB lm_head [2048,248320] M=6 stays uncapped at full 12 MiB steady-state throughput");
+    }
+    // 5. v81 8 MiB invariance: [6144, 2048] Q4_0 M=6 keeps full 8 MiB budget (n_chunk > 192)
+    {
+        auto [ok, kp] = solve_one(8, 81, GGML_TYPE_Q4_0, 6144, 2048, 6);
+        check(ok && kp.n_hmx == 1 && kp.pipeline == 1 &&
+              kp.n_chunk > 192 &&
+              (size_t) kp.vtcm_size <= 8u * 1024u * 1024u,
+              "v81 8MiB ffn_down Q4_0 [6144,2048] M=6 remains strictly invariant");
+    }
+    opt_arch = 85;
+}
+
+static void test_slot_init_up_batched_hvx_prefetch() {
+    auto solve_3d = [](size_t vtcm_mb, int arch, int64_t ne02, int64_t ne11, int64_t ne12) {
+        opt_arch = arch;
+        ggml_hexagon_session sess;
+        sess.vtcm_size = vtcm_mb * 1024u * 1024u;
+        std::vector<uint8_t> mem(2u * 1024u * 1024u);
+        struct ggml_init_params ip = { mem.size(), mem.data(), true };
+        ggml_context * ctx = ggml_init(ip);
+
+        ggml_tensor * w   = ggml_new_tensor_3d(ctx, GGML_TYPE_Q4_0, 512, 2048, ne02);
+        ggml_tensor * act = ggml_new_tensor_3d(ctx, GGML_TYPE_F32,  512, ne11, ne12);
+        ggml_hexagon_tensor_set_flags(w, HTP_TENSOR_WEIGHT | HTP_TENSOR_TILED);
+        ggml_tensor * out = ggml_mul_mat(ctx, w, act);
+
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, out);
+        assign_mock_addrs(gf);
+
+        htp_opnode node(HTP_OP_MUL_MAT, out);
+        const bool ok = htp_kparams_solve(&sess, node);
+        htp_mm_kernel_params kp {};
+        if (ok) kp = *node.kparams<htp_mm_kernel_params>();
+        ggml_free(ctx);
+        return std::pair<bool, htp_mm_kernel_params>(ok, kp);
+    };
+
+    // 1. slot_init_up [512, 2048, 6] x [512, 1, 6] on v81 (8 MiB): recovers full 16-deep prefetch
+    {
+        auto [ok, kp] = solve_3d(8, 81, 6, 1, 6);
+        check(ok && kp.n_hmx == 0 && kp.n_prefetch == 16,
+              "v81 8MiB slot_init_up [512,2048,6]x[512,1,6] recovers n_prefetch == 16 (not 2)");
+    }
+    // 2. slot_init_up [512, 2048, 6] x [512, 1, 6] on v85 (12 MiB): recovers full 32-deep prefetch with >=1 MiB headroom
+    {
+        auto [ok, kp] = solve_3d(12, 85, 6, 1, 6);
+        check(ok && kp.n_hmx == 0 && kp.n_prefetch == 32 &&
+              (size_t) kp.vtcm_size + (1u << 20) <= 12u * 1024u * 1024u,
+              "v85 12MiB slot_init_up [512,2048,6]x[512,1,6] recovers n_prefetch == 32 with >=1 MiB headroom");
+    }
+    // 3. Negative guard: per-batch ne11=6 > HTP_MM_HMX_MIN_NROWS stays clamped at n_prefetch == 2
+    {
+        auto [ok, kp] = solve_3d(12, 85, 6, 6, 6);
+        check(ok && kp.n_hmx == 0 && kp.n_prefetch == 2,
+              "batched 3D [512,2048,6]x[512,6,6] (ne11=6 > 4) keeps n_prefetch == 2");
+    }
+    // 4. Negative guard: grouped weight-broadcast [512,2048,2]x[512,1,10] (rows_per_slice=5 > 4) stays at n_prefetch == 2
+    {
+        auto [ok, kp] = solve_3d(12, 85, 2, 1, 10);
+        check(ok && kp.n_hmx == 0 && kp.n_prefetch == 2,
+              "grouped 3D [512,2048,2]x[512,1,10] (rows_per_slice=5 > 4) keeps n_prefetch == 2");
+    }
+    opt_arch = 85;
+}
+
 int main() {
     std::printf("=== Decode MUL_MAT host kparams & fusion contract tests ===\n");
     test_cut_b_shexp_end_to_end(6, true, false, 12);
@@ -281,6 +404,8 @@ int main() {
     test_cut_b_shexp_end_to_end(512, false, true, 12);
     test_cut_b_non_fuseable_sigmoid_still_collapses();
     test_narrow_n_large_k_chunk64();
+    test_v85_smallm_hmx_budget_cap();
+    test_slot_init_up_batched_hvx_prefetch();
 
     if (g_failures != 0) {
         std::printf("FAIL: test-decode-mulmat-opt (%d failures)\n", g_failures);

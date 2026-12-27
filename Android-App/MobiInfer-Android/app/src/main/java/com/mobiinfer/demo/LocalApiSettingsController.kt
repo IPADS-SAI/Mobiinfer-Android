@@ -1,0 +1,618 @@
+package com.mobiinfer.demo
+
+import android.content.ClipData
+import android.content.ClipDescription
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.res.ColorStateList
+import android.os.Build
+import android.os.PersistableBundle
+import android.util.Log
+import android.view.View
+import android.widget.EditText
+import android.widget.TextView
+import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.isVisible
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
+import com.google.android.material.button.MaterialButton
+import com.google.android.material.color.MaterialColors
+import com.google.android.material.materialswitch.MaterialSwitch
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+/**
+ * UI and lifecycle controller for the Chat Local API settings card inside
+ * [ModelManagerActivity].
+ */
+internal class LocalApiSettingsController(
+    private val activity: AppCompatActivity,
+    private val engine: LlamaEngine,
+    private val onShowRuntimeLogs: () -> Unit,
+    private val onRefreshKvSnapshotStats: () -> Unit,
+    private val onRequestNotificationPermission: () -> Unit,
+) {
+    var port: Int = 0
+        private set
+    var bindHost: String = LlamaEngine.LOCAL_API_BIND_LOOPBACK
+        private set
+    var isBusy: Boolean = false
+        private set
+
+    val isRunning: Boolean
+        get() = port > 0
+
+    private var localApiLanEndpoints: List<LocalNetworkAddress.LanEndpoint> = emptyList()
+    private var localApiStarting = false
+    private var localApiStartingKey: String? = null
+    private var updatingLocalApiLanSwitch = false
+    private var updatingLocalApiThinkingSwitch = false
+    private var localApiConfigDialog: AlertDialog? = null
+
+    fun setup() {
+        val panel = activity.findViewById<View>(R.id.settings_local_api_panel)
+        val details = activity.findViewById<View>(R.id.local_api_connect_details)
+        val portField = activity.findViewById<EditText>(R.id.local_api_port)
+        val keyField = activity.findViewById<EditText>(R.id.local_api_key)
+        val lanSwitch = activity.findViewById<MaterialSwitch>(R.id.local_api_lan_switch)
+        val thinkingSwitch = activity.findViewById<MaterialSwitch>(R.id.local_api_thinking_switch)
+        portField.setText(LlamaEngine.getLocalApiPort(activity).toString())
+        keyField.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: android.text.Editable?) {
+                updateLocalApiLanWarningHint()
+            }
+        })
+        updateLocalApiLanWarningHint()
+        updatingLocalApiLanSwitch = true
+        lanSwitch.isChecked = LlamaEngine.isLocalApiLanEnabled(activity)
+        updatingLocalApiLanSwitch = false
+        lanSwitch.setOnCheckedChangeListener { _, enabled ->
+            if (!updatingLocalApiLanSwitch) {
+                onLocalApiLanToggled(enabled)
+            }
+        }
+        updatingLocalApiThinkingSwitch = true
+        thinkingSwitch.isChecked = LlamaEngine.getEnableThinking(activity)
+        updatingLocalApiThinkingSwitch = false
+        thinkingSwitch.setOnCheckedChangeListener { _, enabled ->
+            if (!updatingLocalApiThinkingSwitch) {
+                engine.setEnableThinking(enabled)
+                RuntimeLogBuffer.log("local-api", "Thinking mode set to $enabled")
+            }
+        }
+
+        activity.findViewById<View>(R.id.settings_local_api).setOnClickListener {
+            panel.isVisible = !panel.isVisible
+            activity.findViewById<View>(R.id.settings_local_api_arrow).rotation = if (panel.isVisible) 180f else 0f
+            if (panel.isVisible) {
+                refresh()
+            } else {
+                onRefreshKvSnapshotStats()
+            }
+        }
+        activity.findViewById<View>(R.id.local_api_connect_computer).setOnClickListener {
+            details.isVisible = !details.isVisible
+        }
+        activity.findViewById<View>(R.id.local_api_copy_address).setOnClickListener {
+            val address = primaryLocalApiAddress(
+                port,
+                bindHost,
+                localApiLanEndpoints.firstOrNull()?.host,
+            )
+            if (address.isNotEmpty()) {
+                val copied = copyLocalApiTextToClipboard(
+                    context = activity,
+                    label = "Base URL",
+                    content = address,
+                    sensitive = false,
+                )
+                Toast.makeText(
+                    activity,
+                    if (copied) R.string.local_api_address_copied else R.string.local_api_config_copy_failed,
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+        activity.findViewById<View>(R.id.local_api_copy_config).setOnClickListener {
+            showLocalApiConfigCopyDialog()
+        }
+        activity.findViewById<View>(R.id.local_api_action).setOnClickListener { toggleLocalApi() }
+        activity.findViewById<View>(R.id.local_api_view_logs).setOnClickListener { onShowRuntimeLogs() }
+
+        activity.lifecycleScope.launch {
+            activity.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                engine.state.collect { refresh() }
+            }
+        }
+        activity.lifecycleScope.launch {
+            activity.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                combine(engine.localApiPortFlow, engine.localApiBindHostFlow) { nextPort, host ->
+                    nextPort to host
+                }.collect { (nextPort, host) ->
+                    if (!isBusy) {
+                        val lanEndpoints = discoverLanEndpointsIfNeeded(nextPort, host)
+                        if (!isBusy) renderLocalApi(nextPort, bindHost = host, lanEndpoints = lanEndpoints)
+                    }
+                }
+            }
+        }
+    }
+
+    fun refresh() {
+        if (isBusy) return
+        activity.lifecycleScope.launch {
+            val nextPort = engine.localApiPort()
+            val nextBindHost = engine.localApiBindHostFlow.value
+            val lanEndpoints = discoverLanEndpointsIfNeeded(nextPort, nextBindHost)
+            if (!isBusy) renderLocalApi(nextPort, bindHost = nextBindHost, lanEndpoints = lanEndpoints)
+        }
+    }
+
+    fun dismissDialogs() {
+        localApiConfigDialog?.dismiss()
+        localApiConfigDialog = null
+    }
+
+    private suspend fun discoverLanEndpointsIfNeeded(
+        port: Int,
+        bindHost: String,
+    ): List<LocalNetworkAddress.LanEndpoint> =
+        if (port > 0 && bindHost == LlamaEngine.LOCAL_API_BIND_LAN) {
+            withContext(Dispatchers.IO) { LocalNetworkAddress.findAllLanEndpoints(port) }
+        } else {
+            emptyList()
+        }
+
+    private fun primaryLocalApiAddress(port: Int, bindHost: String, lanIp: String?): String {
+        if (port <= 0) return ""
+        return if (bindHost == LlamaEngine.LOCAL_API_BIND_LAN && !lanIp.isNullOrBlank()) {
+            LocalNetworkAddress.formatLanEndpoint(lanIp, port)
+        } else {
+            LocalNetworkAddress.formatLoopbackEndpoint(port)
+        }
+    }
+
+    private fun showLocalApiConfigCopyDialog() {
+        if (activity.isDestroyed || activity.isFinishing || port <= 0) return
+        val baseUrl = primaryLocalApiAddress(
+            port,
+            bindHost,
+            localApiLanEndpoints.firstOrNull()?.host,
+        )
+        if (baseUrl.isEmpty()) return
+
+        val presets = listOf(
+            LocalApiSnippetBuilder.ClientPreset.OPENCODE to activity.getString(R.string.local_api_preset_opencode),
+            LocalApiSnippetBuilder.ClientPreset.OPENAI_COMPATIBLE to activity.getString(R.string.local_api_preset_openai_compat),
+            LocalApiSnippetBuilder.ClientPreset.CURL to activity.getString(R.string.local_api_preset_curl),
+        )
+
+        localApiConfigDialog?.dismiss()
+        val pickerDialog = AlertDialog.Builder(activity)
+            .setTitle(R.string.local_api_copy_config_title)
+            .setItems(presets.map { it.second }.toTypedArray()) { dialog, which ->
+                dialog.dismiss()
+                val (preset, label) = presets[which]
+                if (engine.hasActiveLocalApiKey()) {
+                    showLocalApiKeyIncludeDialog(preset, label, baseUrl)
+                } else {
+                    copyLocalApiSnippet(preset, label, baseUrl, includeRealApiKey = false)
+                }
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .create()
+        pickerDialog.setOnDismissListener {
+            if (localApiConfigDialog === pickerDialog) localApiConfigDialog = null
+        }
+        localApiConfigDialog = pickerDialog
+        pickerDialog.show()
+    }
+
+    private fun showLocalApiKeyIncludeDialog(
+        preset: LocalApiSnippetBuilder.ClientPreset,
+        presetLabel: String,
+        baseUrl: String,
+    ) {
+        if (activity.isDestroyed || activity.isFinishing) return
+        localApiConfigDialog?.dismiss()
+        val confirmDialog = AlertDialog.Builder(activity)
+            .setTitle(R.string.local_api_copy_key_confirm_title)
+            .setMessage(R.string.local_api_copy_key_confirm_message)
+            .setPositiveButton(R.string.local_api_copy_with_placeholder) { _, _ ->
+                copyLocalApiSnippet(preset, presetLabel, baseUrl, includeRealApiKey = false)
+            }
+            .setNeutralButton(R.string.local_api_copy_with_real_key) { _, _ ->
+                copyLocalApiSnippet(preset, presetLabel, baseUrl, includeRealApiKey = true)
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .create()
+        confirmDialog.setOnDismissListener {
+            if (localApiConfigDialog === confirmDialog) localApiConfigDialog = null
+        }
+        localApiConfigDialog = confirmDialog
+        confirmDialog.show()
+    }
+
+    private fun copyLocalApiSnippet(
+        preset: LocalApiSnippetBuilder.ClientPreset,
+        presetLabel: String,
+        baseUrl: String,
+        includeRealApiKey: Boolean,
+    ) {
+        if (activity.isDestroyed || activity.isFinishing) return
+        val model = LlamaEngine.resolveLoadedOrSelectedModel(activity)
+        val modelId = LlamaEngine.loadedModelId ?: model.id
+        val authEnabled = engine.hasActiveLocalApiKey()
+        val apiKey = if (includeRealApiKey && authEnabled) engine.activeLocalApiKey() else null
+        val spec = LocalApiSnippetBuilder.ConfigSpec(
+            baseUrl = baseUrl,
+            modelId = modelId,
+            modelDisplayName = model.displayName,
+            supportsThinking = model.supportsThinking && LlamaEngine.getEnableThinking(activity),
+            contextLimit = LlamaEngine.getContextSize(activity.applicationContext),
+            authEnabled = authEnabled,
+            apiKey = apiKey,
+            includeRealApiKey = includeRealApiKey,
+        )
+        val snippet = LocalApiSnippetBuilder.buildSnippet(preset, spec)
+        val copied = copyLocalApiTextToClipboard(
+            context = activity,
+            label = "MobiInfer $presetLabel",
+            content = snippet,
+            sensitive = includeRealApiKey && authEnabled,
+        )
+        Toast.makeText(
+            activity,
+            if (copied) activity.getString(R.string.local_api_config_copied, presetLabel)
+            else activity.getString(R.string.local_api_config_copy_failed),
+            Toast.LENGTH_SHORT,
+        ).show()
+    }
+
+    private fun onLocalApiLanToggled(enabled: Boolean) {
+        if (isBusy) return
+        LlamaEngine.setLocalApiLanEnabled(activity, enabled)
+        if (port <= 0) {
+            renderLocalApi(0, bindHost = LlamaEngine.localApiBindHost(enabled), lanEndpoints = emptyList())
+            return
+        }
+        isBusy = true
+        localApiStartingKey = if (engine.hasActiveLocalApiKey()) "set" else null
+        activity.findViewById<View>(R.id.local_api_action).isEnabled = false
+        activity.findViewById<EditText>(R.id.local_api_port).isEnabled = false
+        activity.findViewById<EditText>(R.id.local_api_key).isEnabled = false
+        activity.findViewById<MaterialSwitch>(R.id.local_api_lan_switch).isEnabled = false
+        activity.findViewById<MaterialSwitch>(R.id.local_api_thinking_switch).isEnabled = false
+        val previousPort = port
+        activity.lifecycleScope.launch {
+            var nextPort = 0
+            var nextBindHost = LlamaEngine.localApiBindHost(enabled)
+            var lanEndpoints: List<LocalNetworkAddress.LanEndpoint> = emptyList()
+            var message: String? = null
+            try {
+                renderLocalApi(0, starting = true, bindHost = nextBindHost, lanEndpoints = emptyList())
+                nextPort = engine.restartLocalApiForLanChange(enabled)
+                nextBindHost = engine.localApiBindHostFlow.value
+                if (nextPort > 0) {
+                    lanEndpoints = discoverLanEndpointsIfNeeded(nextPort, nextBindHost)
+                } else {
+                    message = activity.getString(R.string.local_api_start_failed, previousPort)
+                    if (nextPort < 0) nextPort = 0
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: DualStackBusyException) {
+                Log.w(TAG, "Local API LAN restart deferred while image stack is busy: ${e.message}")
+                message = activity.getString(
+                    if (ImageLocalApiController.isBusy) {
+                        R.string.image_api_busy_interactive_conflict
+                    } else {
+                        R.string.chat_image_busy_conflict
+                    }
+                )
+                val liveInfo = engine.localApiRunningInfoFlow.value
+                if (liveInfo.exposed && liveInfo.port > 0) {
+                    nextPort = liveInfo.port
+                    nextBindHost = liveInfo.bindHost
+                    lanEndpoints = discoverLanEndpointsIfNeeded(nextPort, nextBindHost)
+                } else {
+                    nextPort = 0
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to restart local API after LAN toggle", e)
+                message = activity.getString(R.string.local_api_start_failed, previousPort)
+                nextPort = 0
+            } finally {
+                isBusy = false
+                localApiStartingKey = null
+                if (!activity.isDestroyed && !activity.isFinishing) {
+                    renderLocalApi(nextPort, message, bindHost = nextBindHost, lanEndpoints = lanEndpoints)
+                    if (nextPort == 0) {
+                        onRefreshKvSnapshotStats()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun renderLocalApi(
+        port: Int,
+        message: String? = null,
+        starting: Boolean = false,
+        bindHost: String = this.bindHost,
+        lanEndpoints: List<LocalNetworkAddress.LanEndpoint> = localApiLanEndpoints,
+    ) {
+        this.port = port
+        localApiStarting = starting
+        this.bindHost = bindHost
+        localApiLanEndpoints = lanEndpoints
+        val lanIp = lanEndpoints.firstOrNull()?.host
+        val running = port > 0
+        val lanBound = running && bindHost == LlamaEngine.LOCAL_API_BIND_LAN
+        val model = LlamaEngine.getSelectedModel(activity)
+        activity.findViewById<TextView>(R.id.local_api_model).text = model.displayName
+        activity.findViewById<View>(R.id.local_api_thinking_row).isVisible = model.supportsThinking
+        activity.findViewById<MaterialSwitch>(R.id.local_api_thinking_switch).apply {
+            val persistedThinking = LlamaEngine.getEnableThinking(activity)
+            if (isChecked != persistedThinking) {
+                updatingLocalApiThinkingSwitch = true
+                isChecked = persistedThinking
+                updatingLocalApiThinkingSwitch = false
+            }
+            isEnabled = !isBusy
+        }
+        activity.findViewById<MaterialSwitch>(R.id.local_api_lan_switch).apply {
+            val persistedLan = LlamaEngine.isLocalApiLanEnabled(activity)
+            if (isChecked != persistedLan) {
+                updatingLocalApiLanSwitch = true
+                isChecked = persistedLan
+                updatingLocalApiLanSwitch = false
+            }
+            isEnabled = !isBusy
+        }
+        activity.findViewById<View>(R.id.settings_local_api_dot)?.let { dot ->
+            val dotColor = when {
+                running -> activity.getColor(R.color.welcome_chipset_supported)
+                starting -> activity.getColor(R.color.primary)
+                else -> activity.getColor(R.color.settings_dot_inactive)
+            }
+            ViewCompat.setBackgroundTintList(dot, ColorStateList.valueOf(dotColor))
+        }
+        activity.findViewById<TextView>(R.id.settings_local_api_state).apply {
+            setText(
+                when {
+                    starting -> R.string.local_api_starting
+                    running -> R.string.local_api_running
+                    else -> R.string.local_api_stopped
+                }
+            )
+            val color = if (running) {
+                activity.getColor(R.color.welcome_chipset_supported)
+            } else {
+                MaterialColors.getColor(this, com.google.android.material.R.attr.colorOnSurfaceVariant)
+            }
+            setTextColor(color)
+        }
+        activity.findViewById<TextView>(R.id.local_api_status).apply {
+            val error = if (starting) null else message
+            isVisible = error != null || running
+            if (isVisible) {
+                text = when {
+                    error != null -> error
+                    lanBound && !lanIp.isNullOrBlank() -> activity.getString(R.string.local_api_scope_lan)
+                    lanBound -> activity.getString(R.string.local_api_scope_lan_no_ip)
+                    else -> activity.getString(R.string.local_api_scope)
+                }
+            }
+            val color = when {
+                error != null -> MaterialColors.getColor(this, com.google.android.material.R.attr.colorError)
+                lanBound -> activity.getColor(R.color.local_api_lan_warning)
+                else -> MaterialColors.getColor(this, com.google.android.material.R.attr.colorOnSurfaceVariant)
+            }
+            setTextColor(color)
+        }
+        activity.findViewById<TextView>(R.id.local_api_address).apply {
+            text = when {
+                !running -> ""
+                lanBound && lanEndpoints.isNotEmpty() -> {
+                    val lines = lanEndpoints.map { it.labeledUrl } +
+                        "${activity.getString(R.string.local_api_loopback_label)}: ${LocalNetworkAddress.formatLoopbackEndpoint(port)}"
+                    lines.joinToString("\n")
+                }
+                else -> LocalNetworkAddress.formatLoopbackEndpoint(port)
+            }
+            isVisible = running
+        }
+        activity.findViewById<TextView>(R.id.local_api_connect_details).apply {
+            if (running) {
+                val portStr = port.toString()
+                text = if (lanBound && !lanIp.isNullOrBlank()) {
+                    activity.getString(R.string.local_api_connect_details_lan, lanIp, portStr)
+                } else {
+                    activity.getString(R.string.local_api_connect_details, portStr)
+                }
+            } else {
+                isVisible = false
+            }
+        }
+        val fieldsEditable = !running && !starting && !isBusy
+        activity.findViewById<View>(R.id.local_api_port_container).isVisible = !running
+        activity.findViewById<View>(R.id.local_api_key_container).isVisible = !running
+        activity.findViewById<EditText>(R.id.local_api_port).isEnabled = fieldsEditable
+        activity.findViewById<EditText>(R.id.local_api_key).isEnabled = fieldsEditable
+        activity.findViewById<View>(R.id.local_api_connect_computer).isVisible = running
+        activity.findViewById<View>(R.id.local_api_copy_address).isVisible = running
+        activity.findViewById<View>(R.id.local_api_copy_config).isVisible = running
+        activity.findViewById<MaterialButton>(R.id.local_api_action).apply {
+            setText(if (running) R.string.local_api_stop else R.string.local_api_start)
+            isEnabled = !isBusy
+        }
+        updateLocalApiLanWarningHint(running = running, starting = starting)
+    }
+
+    private fun updateLocalApiLanWarningHint(
+        running: Boolean = port > 0,
+        starting: Boolean = localApiStarting,
+    ) {
+        val warningView = activity.findViewById<TextView?>(R.id.local_api_lan_warning) ?: return
+        val activeKey = when {
+            starting -> localApiStartingKey
+            running -> if (engine.hasActiveLocalApiKey()) "set" else null
+            else -> activity.findViewById<EditText?>(R.id.local_api_key)?.text?.toString()
+        }
+        val hint = SettingsHintPolicy.resolveLocalApiLanWarning(activeKey)
+        warningView.setText(SettingsHintPolicy.stringRes(hint))
+    }
+
+    private fun toggleLocalApi() {
+        if (isBusy) return
+        isBusy = true
+        val portField = activity.findViewById<EditText>(R.id.local_api_port)
+        val keyField = activity.findViewById<EditText>(R.id.local_api_key)
+        val portInput = portField.text.toString()
+        val key = keyField.text.toString()
+        localApiStartingKey = key.trim().takeIf { it.isNotEmpty() }
+        ViewCompat.getWindowInsetsController(keyField)?.hide(WindowInsetsCompat.Type.ime())
+        portField.isEnabled = false
+        keyField.isEnabled = false
+        activity.findViewById<View>(R.id.local_api_action).isEnabled = false
+        activity.findViewById<MaterialSwitch>(R.id.local_api_lan_switch).isEnabled = false
+        activity.findViewById<MaterialSwitch>(R.id.local_api_thinking_switch).isEnabled = false
+        activity.lifecycleScope.launch {
+            var nextPort = port
+            var nextBindHost = bindHost
+            var lanEndpoints = localApiLanEndpoints
+            var message: String? = null
+            var requestedPort = LlamaEngine.getLocalApiPort(activity)
+            try {
+                nextPort = engine.localApiPort()
+                if (nextPort > 0) {
+                    engine.stopLocalApi()
+                    nextPort = 0
+                    nextBindHost = LlamaEngine.LOCAL_API_BIND_LOOPBACK
+                    lanEndpoints = emptyList()
+                    return@launch
+                }
+                val parsedPort = LlamaEngine.parseValidLocalApiPort(portInput)
+                if (parsedPort == null) {
+                    message = activity.getString(R.string.local_api_invalid_port)
+                    return@launch
+                }
+                val runningImageInfo = ImageLocalApiController.runningInfoFlow.value
+                val runningImagePort = if (runningImageInfo.running) runningImageInfo.port else 0
+                val configuredImagePort = ModelPrefsStore.getImageApiPort(activity)
+                val conflictPort = ModelPrefsStore.llmPortConflictsWithImageApi(
+                    candidateLlmPort = parsedPort,
+                    configuredImagePort = configuredImagePort,
+                    runningImagePort = runningImagePort,
+                )
+                if (conflictPort != null) {
+                    message = activity.getString(R.string.local_api_port_collision, conflictPort)
+                    return@launch
+                }
+                requestedPort = parsedPort
+                LlamaEngine.setLocalApiPort(activity, requestedPort)
+                portField.setText(requestedPort.toString())
+
+                LlamaEngine.awaitBackendProbed()
+                val model = LlamaEngine.getSelectedModel(activity)
+                val localApiEligible =
+                    (model.expertsDirectory != null && LlamaEngine.getActiveBackend().isHexagonNpu) ||
+                        (model.expertsDirectory == null && !model.isImage && !model.isTts &&
+                            (LlamaEngine.denseServerFirstEnabled || engine.isDenseUsingEmbeddedServer))
+                if (!localApiEligible) {
+                    message = activity.getString(R.string.local_api_unsupported)
+                    return@launch
+                }
+                if (!withContext(Dispatchers.IO) { LlamaEngine.modelsExist(activity.applicationContext, model) }) {
+                    message = activity.getString(R.string.local_api_model_missing)
+                    return@launch
+                }
+                val lanEnabled = LlamaEngine.isLocalApiLanEnabled(activity)
+                nextBindHost = LlamaEngine.localApiBindHost(lanEnabled)
+                renderLocalApi(0, starting = true, bindHost = nextBindHost, lanEndpoints = emptyList())
+                message = activity.getString(R.string.local_api_load_failed)
+                engine.prepareLocalApiModel(model)
+                message = activity.getString(R.string.local_api_start_failed, requestedPort)
+                nextPort = engine.startLocalApi(requestedPort, key, lanEnabled = lanEnabled)
+                nextBindHost = engine.localApiBindHostFlow.value
+                lanEndpoints = discoverLanEndpointsIfNeeded(nextPort, nextBindHost)
+                if (nextPort > 0 && !activity.isDestroyed && !activity.isFinishing) {
+                    onRequestNotificationPermission()
+                }
+                message = when {
+                    nextPort > 0 -> null
+                    nextPort == LlamaEngine.LOCAL_API_ERR_INVALID_PORT -> activity.getString(R.string.local_api_invalid_port)
+                    nextPort == LlamaEngine.LOCAL_API_ERR_UNSUPPORTED -> activity.getString(R.string.local_api_unsupported)
+                    else -> activity.getString(R.string.local_api_start_failed, requestedPort)
+                }
+                if (nextPort < 0) nextPort = 0
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: DualStackBusyException) {
+                Log.w(TAG, "Local API start deferred while image stack is busy: ${e.message}")
+                message = activity.getString(
+                    if (ImageLocalApiController.isBusy) {
+                        R.string.image_api_busy_interactive_conflict
+                    } else {
+                        R.string.chat_image_busy_conflict
+                    }
+                )
+                if (nextPort < 0) nextPort = 0
+            } catch (e: Exception) {
+                Log.e(TAG, "Local API settings operation failed", e)
+                if (message == null) message = activity.getString(R.string.local_api_start_failed, requestedPort)
+                if (nextPort < 0) nextPort = 0
+            } finally {
+                isBusy = false
+                localApiStartingKey = null
+                if (!activity.isDestroyed && !activity.isFinishing) {
+                    renderLocalApi(nextPort, message, bindHost = nextBindHost, lanEndpoints = lanEndpoints)
+                    if (nextPort == 0) {
+                        onRefreshKvSnapshotStats()
+                    }
+                }
+            }
+        }
+    }
+
+    private companion object {
+        private const val TAG = "ModelManagerActivity"
+    }
+}
+
+internal fun copyLocalApiTextToClipboard(
+    context: Context,
+    label: String,
+    content: String,
+    sensitive: Boolean,
+): Boolean {
+    val clipboard = context.getSystemService(ClipboardManager::class.java) ?: return false
+    val (safeText, _) = ConversationMarkdownExporter.clampForBinderClipboard(
+        markdown = content,
+        truncatedNotice = context.getString(R.string.export_chat_truncated_notice),
+    )
+    return try {
+        val clip = ClipData.newPlainText(label, safeText)
+        if (sensitive && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            clip.description.extras = PersistableBundle().apply {
+                putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+            }
+        }
+        clipboard.setPrimaryClip(clip)
+        true
+    } catch (e: RuntimeException) {
+        Log.w("ModelManagerActivity", "Clipboard copy failed for Local API snippet", e)
+        false
+    }
+}

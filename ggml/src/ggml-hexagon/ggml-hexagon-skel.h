@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cctype>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -37,6 +38,24 @@ static inline int ggml_hexagon_parse_skel_filename(const std::string & filename)
         }
     }
     return arch > 0 ? arch : -1;
+}
+
+// A failed probe returns zero. Android overrides may select an older ISA but
+// must not bypass the DSP capability check. Desktop tools can force a target
+// without a local DSP, e.g. for offline packing.
+template <typename Probe>
+static inline int ggml_hexagon_resolve_arch(bool is_android, std::optional<int> requested, Probe probe) {
+    if (requested && !is_android) {
+        return *requested;
+    }
+    const int raw_arch = probe();
+    if (raw_arch < 73) {
+        return 0;
+    }
+    if (requested) {
+        return *requested >= 73 && *requested <= raw_arch ? *requested : 0;
+    }
+    return std::min(raw_arch, 85);
 }
 
 // Select the best available skel arch for a detected DSP arch.

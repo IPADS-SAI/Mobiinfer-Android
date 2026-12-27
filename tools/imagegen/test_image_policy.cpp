@@ -1,6 +1,7 @@
 #include "image_policy.h"
 #include "imagegen.h"
 #include "../../Android-App/MobiInfer-Android/app/src/main/cpp/android_env_guard.h"
+#include "../../src/moe/sd_moe_abi.h"
 
 #include <cmath>
 #include <cstddef>
@@ -48,6 +49,167 @@ static_assert(offsetof(imagegen_gen_params, vae_tile_size) == 80);
 static_assert(offsetof(imagegen_gen_params, vae_tile_overlap) == 84);
 static_assert(sizeof(imagegen_gen_params) == 88,
               "imagegen_gen_params LP64 ABI size changed; update ABI tests if intentionally extended");
+#endif
+
+// Freeze the public imagegen initialization ABI. These structures cross the
+// JNI shared-library boundary and may only grow through an explicitly versioned
+// entrypoint or an append-only tail extension.
+static_assert(std::is_standard_layout_v<imagegen_params>);
+static_assert(std::is_trivially_copyable_v<imagegen_params>);
+static_assert(offsetof(imagegen_params, diffusion_model_path) == 0);
+static_assert(offsetof(imagegen_params, llm_path) > offsetof(imagegen_params, diffusion_model_path));
+static_assert(offsetof(imagegen_params, vae_path) > offsetof(imagegen_params, llm_path));
+static_assert(offsetof(imagegen_params, tokenizer) > offsetof(imagegen_params, vae_path));
+static_assert(offsetof(imagegen_params, n_threads) > offsetof(imagegen_params, tokenizer));
+static_assert(offsetof(imagegen_params, wtype) > offsetof(imagegen_params, n_threads));
+static_assert(offsetof(imagegen_params, backend) > offsetof(imagegen_params, wtype));
+static_assert(offsetof(imagegen_params, enable_mmap) > offsetof(imagegen_params, backend));
+static_assert(offsetof(imagegen_params, conv_direct_mode) > offsetof(imagegen_params, enable_mmap));
+static_assert(offsetof(imagegen_params, release_te_after_encode) > offsetof(imagegen_params, conv_direct_mode));
+static_assert(offsetof(imagegen_params, keep_te_after_encode) > offsetof(imagegen_params, release_te_after_encode));
+static_assert(offsetof(imagegen_params, params_backend) > offsetof(imagegen_params, keep_te_after_encode));
+static_assert(offsetof(imagegen_params, hexagon_arch) > offsetof(imagegen_params, params_backend));
+static_assert(offsetof(imagegen_params, on_load_step) > offsetof(imagegen_params, hexagon_arch));
+static_assert(offsetof(imagegen_params, on_load_step_user_data) > offsetof(imagegen_params, on_load_step));
+
+static_assert(std::is_standard_layout_v<imagegen_moe_params>);
+static_assert(std::is_trivially_copyable_v<imagegen_moe_params>);
+static_assert(offsetof(imagegen_moe_params, embeddings_connectors_path) == 0);
+static_assert(offsetof(imagegen_moe_params, moe_mode) == 8);
+static_assert(offsetof(imagegen_moe_params, reserved) == 12);
+static_assert(offsetof(imagegen_moe_params, moe_provider) == 16);
+static_assert(offsetof(imagegen_moe_params, moe_session) == 24);
+
+static_assert(std::is_standard_layout_v<sd_moe_layer_v1>);
+static_assert(std::is_trivially_copyable_v<sd_moe_layer_v1>);
+static_assert(offsetof(sd_moe_layer_v1, abi_version) == 0);
+static_assert(offsetof(sd_moe_layer_v1, struct_bytes) == 4);
+static_assert(offsetof(sd_moe_layer_v1, generation) == 8);
+static_assert(offsetof(sd_moe_layer_v1, component) == 16);
+static_assert(offsetof(sd_moe_layer_v1, component_len) == 24);
+static_assert(offsetof(sd_moe_layer_v1, layer_path) == 32);
+static_assert(offsetof(sd_moe_layer_v1, layer_path_len) == 40);
+static_assert(offsetof(sd_moe_layer_v1, pack_id) == 48);
+static_assert(offsetof(sd_moe_layer_v1, pack_id_len) == 56);
+static_assert(offsetof(sd_moe_layer_v1, gate_tensor_name) == 64);
+static_assert(offsetof(sd_moe_layer_v1, gate_tensor_name_len) == 72);
+static_assert(offsetof(sd_moe_layer_v1, up_tensor_name) == 80);
+static_assert(offsetof(sd_moe_layer_v1, up_tensor_name_len) == 88);
+static_assert(offsetof(sd_moe_layer_v1, down_tensor_name) == 96);
+static_assert(offsetof(sd_moe_layer_v1, down_tensor_name_len) == 104);
+static_assert(offsetof(sd_moe_layer_v1, hidden) == 108);
+static_assert(offsetof(sd_moe_layer_v1, intermediate) == 112);
+static_assert(offsetof(sd_moe_layer_v1, num_experts) == 116);
+static_assert(offsetof(sd_moe_layer_v1, top_k) == 120);
+static_assert(offsetof(sd_moe_layer_v1, layout) == 124);
+static_assert(offsetof(sd_moe_layer_v1, activation) == 128);
+static_assert(offsetof(sd_moe_layer_v1, weight_apply) == 132);
+static_assert(offsetof(sd_moe_layer_v1, gate_dtype) == 136);
+static_assert(offsetof(sd_moe_layer_v1, up_dtype) == 140);
+static_assert(offsetof(sd_moe_layer_v1, down_dtype) == 144);
+static_assert(offsetof(sd_moe_layer_v1, flags) == 148);
+
+static_assert(std::is_standard_layout_v<sd_moe_call_v1>);
+static_assert(std::is_trivially_copyable_v<sd_moe_call_v1>);
+static_assert(offsetof(sd_moe_call_v1, abi_version) == 0);
+static_assert(offsetof(sd_moe_call_v1, struct_bytes) == 4);
+static_assert(offsetof(sd_moe_call_v1, request_id) == 8);
+static_assert(offsetof(sd_moe_call_v1, generation) == 16);
+static_assert(offsetof(sd_moe_call_v1, layer_handle) == 24);
+static_assert(offsetof(sd_moe_call_v1, rows) == 32);
+static_assert(offsetof(sd_moe_call_v1, hidden) == 36);
+static_assert(offsetof(sd_moe_call_v1, top_k) == 40);
+static_assert(offsetof(sd_moe_call_v1, reserved) == 44);
+static_assert(offsetof(sd_moe_call_v1, x) == 48);
+static_assert(offsetof(sd_moe_call_v1, logical_ids) == 56);
+static_assert(offsetof(sd_moe_call_v1, weights) == 64);
+static_assert(offsetof(sd_moe_call_v1, y) == 72);
+static_assert(offsetof(sd_moe_call_v1, x_bytes) == 80);
+static_assert(offsetof(sd_moe_call_v1, ids_bytes) == 88);
+static_assert(offsetof(sd_moe_call_v1, weights_bytes) == 96);
+static_assert(offsetof(sd_moe_call_v1, y_bytes) == 104);
+
+static_assert(std::is_standard_layout_v<sd_moe_provider_v1>);
+static_assert(std::is_trivially_copyable_v<sd_moe_provider_v1>);
+static_assert(offsetof(sd_moe_provider_v1, abi_version) == 0);
+static_assert(offsetof(sd_moe_provider_v1, struct_bytes) == 4);
+static_assert(offsetof(sd_moe_provider_v1, prepare) == 8);
+static_assert(offsetof(sd_moe_provider_v1, run) == 16);
+static_assert(offsetof(sd_moe_provider_v1, cancel) == 24);
+static_assert(offsetof(sd_moe_provider_v1, drain) == 32);
+static_assert(offsetof(sd_moe_provider_v1, release) == 40);
+
+static_assert(std::is_standard_layout_v<sd_moe_config_t>);
+static_assert(std::is_trivially_copyable_v<sd_moe_config_t>);
+static_assert(offsetof(sd_moe_config_t, mode) == 0);
+static_assert(offsetof(sd_moe_config_t, reserved) == 4);
+static_assert(offsetof(sd_moe_config_t, provider) == 8);
+static_assert(offsetof(sd_moe_config_t, session) == 16);
+
+#if defined(__LP64__)
+static_assert(offsetof(imagegen_params, diffusion_model_path) == 0);
+static_assert(offsetof(imagegen_params, llm_path) == 8);
+static_assert(offsetof(imagegen_params, vae_path) == 16);
+static_assert(offsetof(imagegen_params, tokenizer) == 24);
+static_assert(offsetof(imagegen_params, n_threads) == 32);
+static_assert(offsetof(imagegen_params, wtype) == 40);
+static_assert(offsetof(imagegen_params, backend) == 48);
+static_assert(offsetof(imagegen_params, enable_mmap) == 56);
+static_assert(offsetof(imagegen_params, conv_direct_mode) == 64);
+static_assert(offsetof(imagegen_params, release_te_after_encode) == 72);
+static_assert(offsetof(imagegen_params, keep_te_after_encode) == 73);
+static_assert(offsetof(imagegen_params, params_backend) == 80);
+static_assert(offsetof(imagegen_params, hexagon_arch) == 88);
+static_assert(offsetof(imagegen_params, on_load_step) == 96);
+static_assert(offsetof(imagegen_params, on_load_step_user_data) == 104);
+static_assert(offsetof(imagegen_moe_params, embeddings_connectors_path) == 0);
+static_assert(offsetof(imagegen_moe_params, moe_mode) == 8);
+static_assert(offsetof(imagegen_moe_params, reserved) == 12);
+static_assert(offsetof(imagegen_moe_params, moe_provider) == 16);
+static_assert(offsetof(imagegen_moe_params, moe_session) == 24);
+static_assert(sizeof(imagegen_params) == 112);
+static_assert(sizeof(imagegen_moe_params) == 32);
+static_assert(sizeof(sd_moe_layer_v1) == 152);
+static_assert(sizeof(sd_moe_call_v1) == 112);
+static_assert(sizeof(sd_moe_provider_v1) == 48);
+static_assert(sizeof(sd_moe_config_t) == 24);
+#endif
+
+// C ABI layout freeze for imagegen_runtime_config_v1: append-only so older
+// callers passing a smaller struct_bytes remain binary-compatible.
+static_assert(std::is_standard_layout_v<imagegen_runtime_config_v1>,
+              "imagegen_runtime_config_v1 must remain standard-layout for C ABI");
+static_assert(std::is_trivially_copyable_v<imagegen_runtime_config_v1>,
+              "imagegen_runtime_config_v1 must remain trivially copyable for C ABI");
+static_assert(offsetof(imagegen_runtime_config_v1, abi_version) == 0,
+              "imagegen_runtime_config_v1.abi_version must stay at offset 0");
+static_assert(offsetof(imagegen_runtime_config_v1, struct_bytes) == 4,
+              "imagegen_runtime_config_v1.struct_bytes must stay at offset 4");
+static_assert(offsetof(imagegen_runtime_config_v1, hexagon_mbuf) > offsetof(imagegen_runtime_config_v1, struct_bytes));
+static_assert(offsetof(imagegen_runtime_config_v1, hexagon_hostbuf) > offsetof(imagegen_runtime_config_v1, hexagon_mbuf));
+static_assert(offsetof(imagegen_runtime_config_v1, hexagon_conv2d) > offsetof(imagegen_runtime_config_v1, hexagon_hostbuf));
+static_assert(offsetof(imagegen_runtime_config_v1, hexagon_parallel_load) > offsetof(imagegen_runtime_config_v1, hexagon_conv2d));
+static_assert(offsetof(imagegen_runtime_config_v1, capacity_margin_mb) > offsetof(imagegen_runtime_config_v1, hexagon_parallel_load));
+static_assert(offsetof(imagegen_runtime_config_v1, te_cut_stride) > offsetof(imagegen_runtime_config_v1, capacity_margin_mb));
+static_assert(offsetof(imagegen_runtime_config_v1, profile_segments) > offsetof(imagegen_runtime_config_v1, te_cut_stride));
+static_assert(offsetof(imagegen_runtime_config_v1, hexagon_oppoll) > offsetof(imagegen_runtime_config_v1, profile_segments));
+static_assert(offsetof(imagegen_runtime_config_v1, hexagon_profile) > offsetof(imagegen_runtime_config_v1, hexagon_oppoll));
+static_assert(offsetof(imagegen_runtime_config_v1, hexagon_batch_stats) > offsetof(imagegen_runtime_config_v1, hexagon_profile));
+#if defined(__LP64__)
+static_assert(offsetof(imagegen_runtime_config_v1, abi_version) == 0);
+static_assert(offsetof(imagegen_runtime_config_v1, struct_bytes) == 4);
+static_assert(offsetof(imagegen_runtime_config_v1, hexagon_mbuf) == 8);
+static_assert(offsetof(imagegen_runtime_config_v1, hexagon_hostbuf) == 16);
+static_assert(offsetof(imagegen_runtime_config_v1, hexagon_conv2d) == 20);
+static_assert(offsetof(imagegen_runtime_config_v1, hexagon_parallel_load) == 24);
+static_assert(offsetof(imagegen_runtime_config_v1, capacity_margin_mb) == 28);
+static_assert(offsetof(imagegen_runtime_config_v1, te_cut_stride) == 32);
+static_assert(offsetof(imagegen_runtime_config_v1, profile_segments) == 36);
+static_assert(offsetof(imagegen_runtime_config_v1, hexagon_oppoll) == 40);
+static_assert(offsetof(imagegen_runtime_config_v1, hexagon_profile) == 44);
+static_assert(offsetof(imagegen_runtime_config_v1, hexagon_batch_stats) == 48);
+static_assert(sizeof(imagegen_runtime_config_v1) == 56,
+              "imagegen_runtime_config_v1 LP64 ABI size changed; update ABI tests if intentionally extended");
 #endif
 
 using namespace imagegen_policy;
@@ -294,12 +456,151 @@ static void test_scoped_env_restoration() {
     CHECK(!mobiinfer::android_env_is_set("SD_CUT_STRIDE"));
 }
 
+static void test_runtime_config_init_defaults() {
+    imagegen_runtime_config_v1 cfg;
+    imagegen_runtime_config_v1_init(&cfg);
+    CHECK(cfg.abi_version == IMAGEGEN_RUNTIME_CONFIG_ABI_VERSION);
+    CHECK(cfg.struct_bytes == sizeof(imagegen_runtime_config_v1));
+    CHECK(cfg.hexagon_mbuf == nullptr);
+    CHECK(cfg.hexagon_hostbuf == -1);
+    CHECK(cfg.hexagon_conv2d == -1);
+    CHECK(cfg.hexagon_parallel_load == -1);
+    CHECK(cfg.capacity_margin_mb == 0);
+    CHECK(cfg.te_cut_stride == 0);
+    CHECK(cfg.profile_segments == -1);
+    CHECK(cfg.hexagon_oppoll == -1);
+    CHECK(cfg.hexagon_profile == -1);
+    CHECK(cfg.hexagon_batch_stats == -1);
+}
+
+static void test_arm64_cpu_capability_gate() {
+    const uint64_t hwcap_v82_dotprod_fp16 =
+        kArm64HwcapCrc32 | kArm64HwcapAtomics | kArm64HwcapAsimdrdm |
+        kArm64HwcapAsimddp | kArm64HwcapFphp | kArm64HwcapAsimdhp;
+
+    // 1. Baseline opt-out ("", "armv8-a", "armv8.0-a") allows legacy ARMv8.0 CPUs with zero optional HWCAP bits.
+    {
+        const auto zero_cpu = arm64_cpu_features_from_hwcap(0, 0);
+        std::string reason = "sentinel";
+        CHECK(check_arm64_cpu_compatibility("", zero_cpu, &reason));
+        CHECK(reason.empty());
+        CHECK(check_arm64_cpu_compatibility("armv8-a", zero_cpu, &reason));
+        CHECK(reason.empty());
+        CHECK(check_arm64_cpu_compatibility("armv8.0-a", zero_cpu, &reason));
+        CHECK(reason.empty());
+    }
+
+    // 2. Supported branch: armv8.2-a+dotprod+fp16 on Snapdragon HTP-class ARMv8.2+ CPU passes.
+    {
+        const auto supported_cpu = arm64_cpu_features_from_hwcap(hwcap_v82_dotprod_fp16, 0);
+        CHECK(supported_cpu.crc32 && supported_cpu.atomics && supported_cpu.asimdrdm);
+        CHECK(supported_cpu.dotprod && supported_cpu.has_fp16());
+        std::string reason = "sentinel";
+        CHECK(check_arm64_cpu_compatibility("armv8.2-a+dotprod+fp16", supported_cpu, &reason));
+        CHECK(reason.empty());
+        // Case-insensitive and whitespace-tolerant parsing.
+        CHECK(check_arm64_cpu_compatibility(" ARMv8.2-A+DOTPROD+FP16 ", supported_cpu, &reason));
+        CHECK(reason.empty());
+    }
+
+    // 3. Unsupported branch: legacy ARMv8.0 CPU (e.g. Cortex-A53 / SD820) rejected cleanly before SIGILL.
+    {
+        const auto legacy_v80 = arm64_cpu_features_from_hwcap(kArm64HwcapCrc32, 0);
+        std::string reason;
+        CHECK(!check_arm64_cpu_compatibility("armv8.2-a+dotprod+fp16", legacy_v80, &reason));
+        CHECK(reason.find("armv8.2-a+dotprod+fp16") != std::string::npos);
+        CHECK(reason.find("atomics") != std::string::npos);
+        CHECK(reason.find("asimdrdm") != std::string::npos);
+        CHECK(reason.find("asimddp") != std::string::npos);
+        CHECK(reason.find("fphp") != std::string::npos);
+        CHECK(reason.find("asimdhp") != std::string::npos);
+    }
+
+    // 4. Unsupported branch: missing ASIMDDP (dotprod) only.
+    {
+        const auto no_dotprod = arm64_cpu_features_from_hwcap(
+            hwcap_v82_dotprod_fp16 & ~kArm64HwcapAsimddp, 0);
+        std::string reason;
+        CHECK(!check_arm64_cpu_compatibility("armv8.2-a+dotprod+fp16", no_dotprod, &reason));
+        CHECK(reason.find("asimddp") != std::string::npos);
+        CHECK(reason.find("fphp") == std::string::npos);
+        CHECK(reason.find("asimdhp") == std::string::npos);
+    }
+
+    // 5. Unsupported branch: missing FPHP (scalar FP16) or ASIMDHP (vector FP16) independently.
+    {
+        const auto no_fphp = arm64_cpu_features_from_hwcap(
+            hwcap_v82_dotprod_fp16 & ~kArm64HwcapFphp, 0);
+        std::string reason;
+        CHECK(!check_arm64_cpu_compatibility("armv8.2-a+dotprod+fp16", no_fphp, &reason));
+        CHECK(reason.find("fphp") != std::string::npos);
+        CHECK(reason.find("asimdhp") == std::string::npos);
+
+        const auto no_asimdhp = arm64_cpu_features_from_hwcap(
+            hwcap_v82_dotprod_fp16 & ~kArm64HwcapAsimdhp, 0);
+        CHECK(!check_arm64_cpu_compatibility("armv8.2-a+dotprod+fp16", no_asimdhp, &reason));
+        CHECK(reason.find("asimdhp") != std::string::npos);
+        CHECK(reason.find("fphp") == std::string::npos);
+    }
+
+    // 6. Unsupported branch: missing ARMv8.1 LSE atomics or RDMA or CRC32.
+    {
+        std::string reason;
+        const auto no_lse = arm64_cpu_features_from_hwcap(
+            hwcap_v82_dotprod_fp16 & ~kArm64HwcapAtomics, 0);
+        CHECK(!check_arm64_cpu_compatibility("armv8.2-a+dotprod+fp16", no_lse, &reason));
+        CHECK(reason.find("atomics") != std::string::npos);
+
+        const auto no_rdm = arm64_cpu_features_from_hwcap(
+            hwcap_v82_dotprod_fp16 & ~kArm64HwcapAsimdrdm, 0);
+        CHECK(!check_arm64_cpu_compatibility("armv8.2-a+dotprod+fp16", no_rdm, &reason));
+        CHECK(reason.find("asimdrdm") != std::string::npos);
+
+        const auto no_crc = arm64_cpu_features_from_hwcap(
+            hwcap_v82_dotprod_fp16 & ~kArm64HwcapCrc32, 0);
+        CHECK(!check_arm64_cpu_compatibility("armv8.2-a+dotprod+fp16", no_crc, &reason));
+        CHECK(reason.find("crc32") != std::string::npos);
+    }
+
+    // 7. Higher arch levels (armv8.6-a, armv9-a) and +no* negation overrides.
+    {
+        const auto v82_only = arm64_cpu_features_from_hwcap(hwcap_v82_dotprod_fp16, 0);
+        std::string reason;
+        CHECK(!check_arm64_cpu_compatibility("armv8.6-a+fp16", v82_only, &reason));
+        CHECK(reason.find("i8mm") != std::string::npos);
+        CHECK(reason.find("bf16") != std::string::npos);
+
+        const auto v86_cpu = arm64_cpu_features_from_hwcap(
+            hwcap_v82_dotprod_fp16, kArm64Hwcap2I8mm | kArm64Hwcap2Bf16);
+        CHECK(check_arm64_cpu_compatibility("armv8.6-a+fp16", v86_cpu, &reason));
+        CHECK(!check_arm64_cpu_compatibility("armv9-a", v86_cpu, &reason));
+        CHECK(reason.find("sve2") != std::string::npos);
+
+        // Negating dotprod/fp16 relaxes those specific requirements.
+        const auto v81_only = arm64_cpu_features_from_hwcap(
+            kArm64HwcapCrc32 | kArm64HwcapAtomics | kArm64HwcapAsimdrdm, 0);
+        CHECK(check_arm64_cpu_compatibility(
+            "armv8.2-a+dotprod+fp16+nodotprod+nofp16", v81_only, &reason));
+        CHECK(check_arm64_cpu_compatibility("armv8.6-a+noi8mm+nobf16+nodotprod", v81_only, &reason));
+    }
+
+    // 8. Null reason_out is accepted cleanly on both supported and unsupported paths.
+    {
+        const auto zero_cpu = arm64_cpu_features_from_hwcap(0, 0);
+        CHECK(!check_arm64_cpu_compatibility("armv8.2-a+dotprod+fp16", zero_cpu, nullptr));
+        const auto ok_cpu = arm64_cpu_features_from_hwcap(hwcap_v82_dotprod_fp16, 0);
+        CHECK(check_arm64_cpu_compatibility("armv8.2-a+dotprod+fp16", ok_cpu, nullptr));
+    }
+}
+
 int main() {
     test_arch_parsing();
     test_size_token_parsing();
     test_mbuf_and_oppoll_policy();
     test_vae_tiling_policy();
     test_scoped_env_restoration();
+    test_runtime_config_init_defaults();
+    test_arm64_cpu_capability_gate();
     std::printf("test_image_policy: ALL PASS\n");
     return 0;
 }

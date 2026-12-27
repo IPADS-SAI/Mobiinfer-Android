@@ -4,6 +4,7 @@ import android.content.ContextWrapper
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -13,6 +14,35 @@ import java.util.UUID
 
 @RunWith(AndroidJUnit4::class)
 class ConversationReadFailureTest {
+    @Test
+    fun batchDeleteRemovesSelectedChatsAndKeepsAnyThatCouldNotBeDeleted() {
+        val app = InstrumentationRegistry.getInstrumentation().targetContext
+        val root = File(app.cacheDir, "conversation-delete-${UUID.randomUUID()}")
+        val isolated = object : ContextWrapper(app) {
+            override fun getFilesDir(): File = root
+        }
+        ConversationStore.invalidateIndexCacheForTest()
+        try {
+            assertTrue(root.mkdirs())
+            for (id in listOf("active", "temporary", "blocked", "keep")) {
+                ConversationStore.save(isolated, id, listOf(ChatMessage.UserMessage(1, id)))
+            }
+            ConversationStore.setCurrentId(isolated, "active")
+            File(root, "conversations/blocked/unrelated.txt").writeText("Keep this file")
+
+            val failed = ConversationStore.deleteAll(isolated, setOf("active", "temporary", "blocked"))
+            assertEquals(setOf("blocked"), failed)
+            assertEquals(setOf("blocked", "keep"), ConversationStore.list(isolated).map { it.id }.toSet())
+            assertTrue(ConversationStore.currentId(isolated) in setOf("blocked", "keep"))
+            assertFalse(File(root, "conversations/active").exists())
+            assertFalse(File(root, "conversations/temporary").exists())
+            assertEquals("Keep this file", File(root, "conversations/blocked/unrelated.txt").readText())
+        } finally {
+            ConversationStore.invalidateIndexCacheForTest()
+            root.deleteRecursively()
+        }
+    }
+
     @Test
     fun damagedMiddleTurnCannotBecomeAPartialCheckpoint() {
         val app = InstrumentationRegistry.getInstrumentation().targetContext

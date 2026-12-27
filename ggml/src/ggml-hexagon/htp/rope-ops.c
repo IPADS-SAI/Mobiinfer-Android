@@ -14,6 +14,7 @@
 #include "hvx-norm.h"
 #include "hvx-copy.h"
 #include "hvx-quant.h"
+#include "hvx-hadamard.h"
 #include "hex-fastdiv.h"
 
 #define GGML_COMMON_DECL_C
@@ -97,6 +98,11 @@ struct htp_rope_context {
     const float * rms_weight;
     float         rms_eps;
     float         rms_scale;
+
+    // Fused post-scale epilogue: x[d, h, t] *= post_scale[d, h] (NULL when unfused)
+    const float * post_scale;
+    // Fused in-place block FWHT epilogue (0 when unfused)
+    uint32_t      hadamard_n;
 
     // Fused SET_ROWS epilogue (NULL when unfused)
     const struct htp_tensor * row_idx;
@@ -692,6 +698,19 @@ static __attribute__((noinline)) void rope_rms_norm_mul_f32_inplace(
         (int) ne00, rctx->rms_eps, rctx->rms_scale);
 }
 
+static __attribute__((noinline)) void rope_post_scale_f32_inplace(
+        const float * restrict scale_base, uint8_t * buf,
+        uint32_t cnr, uint32_t start_head, uint32_t ne00, size_t row_stride) {
+    const uint32_t nvec = ne00 / VLEN_FP32;
+    for (uint32_t i = 0; i < cnr; ++i) {
+        HVX_Vector * v_row = (HVX_Vector *) (buf + (size_t) i * row_stride);
+        const HVX_Vector * restrict v_sw = (const HVX_Vector *) (scale_base + (size_t) (start_head + i) * ne00);
+        for (uint32_t v = 0; v < nvec; ++v) {
+            v_row[v] = hvx_vec_mul_f32_f32(v_row[v], v_sw[v]);
+        }
+    }
+}
+
 static __attribute__((noinline)) void rope_set_rows_pack_f32(
         uint8_t * restrict dst, const uint8_t * restrict src,
         uint32_t ne00, uint32_t ne01, size_t src_stride, size_t head_dst_bytes) {
@@ -855,6 +874,14 @@ static void rope_job_f32(const htp_thread_t * th, unsigned int nth, unsigned int
                     } else {
                         rope_basic_f32_inplace(rctx, cur_spad, cnr, theta_cache);
                     }
+                    if (rctx->post_scale) {
+                        rope_post_scale_f32_inplace(rctx->post_scale, cur_spad, cnr, cur_i1, ne00, rctx->src0_row_size_aligned);
+                    }
+                    if (rctx->hadamard_n) {
+                        for (uint32_t i = 0; i < cnr; ++i) {
+                            hvx_fwht_blocks_f32_inplace(cur_spad + (size_t) i * rctx->src0_row_size_aligned, ne00, rctx->hadamard_n);
+                        }
+                    }
                     htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, cur_ir);
 
                     const dma_addr_t dst_data = dst->data + i3 * nb3 + i2 * nb2 + cur_i1 * nb1;
@@ -1002,6 +1029,11 @@ static void rope_set_rows_job_f32(const htp_thread_t * th, unsigned int nth, uns
             } else {
                 rope_basic_f32_inplace(rctx, cur_src, ne01, theta_cache);
             }
+            if (rctx->hadamard_n) {
+                for (uint32_t h = 0; h < ne01; ++h) {
+                    hvx_fwht_blocks_f32_inplace(cur_src + (size_t) h * src0_row_size_aligned, ne00, rctx->hadamard_n);
+                }
+            }
             switch (dst->type) {
                 case HTP_TYPE_F32:
                     rope_set_rows_pack_f32(cur_dst, cur_src, ne00, ne01, src0_row_size_aligned, head_dst_bytes);
@@ -1089,6 +1121,9 @@ static __attribute__((noinline)) void rope_token_block_rotate_f32(
                 hvx_rope_neox_f32_uu(s + n_offs, s + n_offs, ne, theta_cache);
             } else {
                 hvx_rope_f32_uu(s + n_offs, s + n_offs, ne, theta_cache);
+            }
+            if (rctx->hadamard_n) {
+                hvx_fwht_blocks_f32_inplace((uint8_t *) s, ne00, rctx->hadamard_n);
             }
         }
     }
@@ -1201,6 +1236,9 @@ static __attribute__((noinline)) void rope_permute_f16_block_compute(
             } else {
                 hvx_rope_f32_uu(s + n_offs, s + n_offs, ne, theta_cache);
             }
+            if (rctx->hadamard_n) {
+                hvx_fwht_blocks_f32_inplace((uint8_t *) s, ne00, rctx->hadamard_n);
+            }
             uint8_t * d = cur_dst + (size_t) h * dst_head_bytes + (size_t) t * head_f16_bytes;
             hvx_copy_f16_f32_uu(d, (const uint8_t *) s, ne00);
         }
@@ -1303,13 +1341,41 @@ static int execute_op_rope_f32(struct htp_ops_context * octx) {
         return HTP_STATUS_NO_SUPPORT;
     }
 
-    const uint32_t fuse_flags = kparams->fuse_flags;
-    const bool     has_rms    = (fuse_flags & HTP_ROPE_FUSE_RMS_NORM_MUL) != 0;
-    const bool     has_sr     = (fuse_flags & HTP_ROPE_FUSE_SET_ROWS) != 0;
-    const bool     has_pf16   = (fuse_flags & HTP_ROPE_FUSE_PERMUTE_F16) != 0;
+    const uint32_t fuse_flags     = kparams->fuse_flags;
+    const bool     has_rms        = (fuse_flags & HTP_ROPE_FUSE_RMS_NORM_MUL) != 0;
+    const bool     has_sr         = (fuse_flags & HTP_ROPE_FUSE_SET_ROWS) != 0;
+    const bool     has_pf16       = (fuse_flags & HTP_ROPE_FUSE_PERMUTE_F16) != 0;
+    const bool     has_post_scale = (fuse_flags & HTP_ROPE_FUSE_POST_SCALE) != 0;
+    const bool     has_hadamard   = (fuse_flags & HTP_ROPE_FUSE_HADAMARD) != 0;
     const struct htp_tensor * src_ff = (fuse_flags == 0u || (fuse_flags & HTP_ROPE_FUSE_HAS_FF)) ? octx->src[2] : NULL;
-    if (has_sr && has_pf16) {
+    if ((has_sr && has_pf16) || (has_post_scale && (has_sr || has_pf16))) {
         return HTP_STATUS_INVAL_PARAMS;
+    }
+
+    uint32_t hadamard_n = 0u;
+    if (has_hadamard) {
+        hadamard_n = kparams->hadamard_n;
+        if (hadamard_n < 32u || (hadamard_n & (hadamard_n - 1u)) != 0u ||
+            (src0->ne[0] & 31u) != 0u || (src0->ne[0] % hadamard_n) != 0u) {
+            return HTP_STATUS_INVAL_PARAMS;
+        }
+    }
+
+    const struct htp_tensor * src_post_scale = NULL;
+    size_t post_scale_bytes = 0u;
+    if (has_post_scale) {
+        if (kparams->post_scale_slot >= HTP_OP_MAX_INPUTS) {
+            return HTP_STATUS_INVAL_PARAMS;
+        }
+        src_post_scale = octx->src[kparams->post_scale_slot];
+        if (!src_post_scale || src_post_scale->type != HTP_TYPE_F32 ||
+            src_post_scale->ne[0] != src0->ne[0] || src_post_scale->ne[1] != src0->ne[1] ||
+            src_post_scale->ne[2] != 1u || src_post_scale->ne[3] != 1u ||
+            (src0->ne[0] & 31u) != 0u ||
+            !htp_tensor_is_contiguous(src_post_scale, sizeof(float))) {
+            return HTP_STATUS_NO_SUPPORT;
+        }
+        post_scale_bytes = (size_t) src0->ne[0] * (size_t) src0->ne[1] * sizeof(float);
     }
 
     const struct htp_tensor * src_rms_w = NULL;
@@ -1367,7 +1433,8 @@ static int execute_op_rope_f32(struct htp_ops_context * octx) {
 
     struct htp_rope_context rctx;
     memset(&rctx, 0, sizeof(struct htp_rope_context));
-    rctx.octx = octx;
+    rctx.octx       = octx;
+    rctx.hadamard_n = hadamard_n;
 
     const int32_t * op_params = &octx->op_params[0];
     rctx.n_dims     = ((const int32_t *) op_params)[1];
@@ -1562,7 +1629,7 @@ static int execute_op_rope_f32(struct htp_ops_context * octx) {
 
     // Fast path for contiguous-head multi-token F32 ROPE (e.g. ViT Qcur [72,16,4032]):
     // cross-token DMA pipelining with batched 2D reads and 1D/2D writes.
-    if (octx->ctx->mdev.count <= 1 && src0->ne[3] == 1u && src0->ne[2] >= n_hvx * 2u && src0->ne[1] <= 32u &&
+    if (!has_post_scale && octx->ctx->mdev.count <= 1 && src0->ne[3] == 1u && src0->ne[2] >= n_hvx * 2u && src0->ne[1] <= 32u &&
         src0->nb[0] == sizeof(float) && src0->nb[1] == src0_row_size &&
         src0->nb[2] >= (size_t) src0->ne[1] * src0_row_size &&
         dst->nb[0] == sizeof(float) && dst->nb[1] == dst_row_size &&
@@ -1611,7 +1678,7 @@ static int execute_op_rope_f32(struct htp_ops_context * octx) {
     }
 
     struct htp_rope_vtcm_layout layout;
-    htp_rope_vtcm_layout_build_ex(&layout, src0->ne[0], n_hvx, src_ff ? src_ff->ne[0] : 0u, has_rms);
+    htp_rope_vtcm_layout_build_ex2(&layout, src0->ne[0], n_hvx, src_ff ? src_ff->ne[0] : 0u, has_rms, post_scale_bytes);
     if (octx->ctx->vtcm_size < layout.total_bytes || octx->ctx->vtcm_size < kparams->vtcm_size) {
         return HTP_STATUS_VTCM_TOO_SMALL;
     }
@@ -1636,7 +1703,13 @@ static int execute_op_rope_f32(struct htp_ops_context * octx) {
         rctx.rms_eps    = kparams->rms_eps;
         rctx.rms_scale  = kparams->rms_scale;
     }
-    if (src_ff || has_rms) {
+    if (has_post_scale) {
+        float * vtcm_ps = VTCM_LAYOUT_PTR(float, octx->ctx->vtcm_base, layout.off_post_scale);
+        dma_queue_push(dma_q, dma_make_data(vtcm_ps, src_post_scale->data),
+                       layout.post_scale_size_aligned, post_scale_bytes, post_scale_bytes, 1);
+        rctx.post_scale = vtcm_ps;
+    }
+    if (src_ff || has_rms || has_post_scale) {
         dma_queue_flush(dma_q);
     }
 

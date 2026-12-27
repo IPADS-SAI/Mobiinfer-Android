@@ -56,9 +56,13 @@ extern uint64_t opt_opfusion;
 extern int      opt_vtcm_pin;
 extern int      opt_rt_repack;
 
-// Host-only flag stored in ggml_tensor::extra (never sent verbatim on wire; mapped to
-// HTP_TENSOR_FUSEABLE in htp_tensor::flags only when opt_vtcm_pin != 0 on single-HTP).
-#define HTP_TENSOR_HOST_PINNABLE (1U << 29)
+// Host-only flags stored in ggml_tensor::extra (never sent verbatim on wire).
+// HTP_TENSOR_HOST_PINNABLE maps to HTP_TENSOR_FUSEABLE in htp_tensor::flags only when
+// opt_vtcm_pin != 0 on single-HTP.
+// HTP_TENSOR_HOST_DUAL_FA_ONLY marks K/V intermediates consumed exclusively by the two
+// FLASH_ATTN_EXT nodes (O_sk_fa, O_kv_fa) of a single FA_QSA_STATS chain.
+#define HTP_TENSOR_HOST_DUAL_FA_ONLY (1U << 28)
+#define HTP_TENSOR_HOST_PINNABLE     (1U << 29)
 
 #ifndef HEX_VERBOSE
 #define HEX_VERBOSE(...) \
@@ -81,6 +85,10 @@ static inline bool ggml_hexagon_tensor_is_fuseable(const struct ggml_tensor * t)
     return (ggml_hexagon_tensor_get_flags(t) & HTP_TENSOR_FUSEABLE) != 0;
 }
 
+static inline bool ggml_hexagon_tensor_is_dual_fa_only(const struct ggml_tensor * t) {
+    return (ggml_hexagon_tensor_get_flags(t) & HTP_TENSOR_HOST_DUAL_FA_ONLY) != 0;
+}
+
 static inline bool ggml_hexagon_tensor_is_tiled(const struct ggml_tensor * t) {
     return (ggml_hexagon_tensor_get_flags(t) & HTP_TENSOR_TILED) != 0;
 }
@@ -94,6 +102,44 @@ bool ggml_hexagon_tensor_extra_is_owned(const struct ggml_tensor * t);
 bool ggml_hexagon_tensor_is_pending_compact(const struct ggml_tensor * t);
 void ggml_hexagon_tensor_mark_pending_compact(struct ggml_tensor * t);
 void ggml_hexagon_tensor_forget_pending_compact(struct ggml_tensor * t);
+
+// Resolve the tiled backing tensor for a tensor or view chain.
+// If `t` itself is tiled (including pre-tiled alloc-only expert views whose
+// `data` pointer was already adjusted in buffer_init_tensor), returns `t` with
+// `*view_offs_out = 0`. Otherwise walks `view_src` accumulating logical
+// `view_offs` until hitting a tiled ancestor.
+static inline const struct ggml_tensor * ggml_hexagon_tensor_find_tiled_base(
+        const struct ggml_tensor * t, size_t * view_offs_out) {
+    size_t offs = 0;
+    const struct ggml_tensor * cur = t;
+    while (cur) {
+        if (ggml_hexagon_tensor_extra_is_owned(cur) && ggml_hexagon_tensor_is_tiled(cur)) {
+            if (view_offs_out) {
+                *view_offs_out = offs;
+            }
+            return cur;
+        }
+        if (!cur->view_src) {
+            break;
+        }
+        offs += cur->view_offs;
+        cur = cur->view_src;
+    }
+    if (view_offs_out) {
+        *view_offs_out = 0;
+    }
+    return nullptr;
+}
+
+// True when `t` is an untiled view over a tiled ancestor tensor (whose storage
+// is physically tiled, so `t->data = base->data + view_offs` is NOT a valid
+// flat row/byte layout).
+static inline bool ggml_hexagon_tensor_has_tiled_base(const struct ggml_tensor * t) {
+    if (!t || (ggml_hexagon_tensor_extra_is_owned(t) && ggml_hexagon_tensor_is_tiled(t))) {
+        return false;
+    }
+    return ggml_hexagon_tensor_find_tiled_base(t, nullptr) != nullptr;
+}
 
 static inline bool ggml_hexagon_tensor_is_q3k_compact(const struct ggml_tensor * t) {
     if (!t || t->type != GGML_TYPE_Q3_K) {
@@ -114,7 +160,7 @@ static inline bool ggml_hexagon_tensor_is_q3k_compact(const struct ggml_tensor *
     const uintptr_t flags = (uintptr_t) bank->extra;
     constexpr uintptr_t allowed = HTP_TENSOR_WEIGHT | HTP_TENSOR_TILED | HTP_TENSOR_FENCE |
                                   HTP_TENSOR_FUSEABLE | HTP_TENSOR_Q3K_COMPACT |
-                                  HTP_TENSOR_HOST_PINNABLE;
+                                  HTP_TENSOR_HOST_DUAL_FA_ONLY | HTP_TENSOR_HOST_PINNABLE;
     if ((flags & HTP_TENSOR_Q3K_COMPACT) == 0) {
         return false;
     }

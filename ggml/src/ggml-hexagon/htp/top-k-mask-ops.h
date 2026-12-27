@@ -22,6 +22,7 @@ enum htp_top_k_mask_kernel {
 #define HTP_TOP_K_MASK_HAS_EXTRA     (1u << 3)
 #define HTP_TOP_K_MASK_MASK_RESIDENT (1u << 4) // mask has exactly 1 row
 #define HTP_TOP_K_MASK_BLOCK_PICK    (1u << 5) // fused QSA block_topk: src1=top_blk, src2=score, src3=blk_cells, src4=pick_idx, n_extra=width
+#define HTP_TOP_K_MASK_EMIT_TOPK     (1u << 6) // BLOCK_PICK: also emit resolved width cell IDs to dsts[1]
 
 #define HTP_TOP_K_MASK_UNIT 128 // unit of the compact u16 sizes in kernel_params
 

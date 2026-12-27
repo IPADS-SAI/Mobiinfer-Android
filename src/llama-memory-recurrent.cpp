@@ -92,11 +92,11 @@ llama_memory_recurrent::llama_memory_recurrent(
     used = 0;
 
     this->n_rs_seq = n_rs_seq;
-    // QWEN4EXP / QWEN35MOE: prefill graphs (T > K) write only slot 0, so rollback after a
-    // prefill must be refused instead of reading a stale snapshot.  Other
+    // QWEN4EXP / QWEN35 / QWEN35MOE: prefill graphs (T > K) write only slot 0, so rollback
+    // after a prefill must be refused instead of reading a stale snapshot.  Other
     // archs still write all K slots in every graph.
     this->strict_snapshots = n_rs_seq > 0 &&
-        (model.arch == LLM_ARCH_QWEN4EXP || model.arch == LLM_ARCH_QWEN35MOE);
+        (model.arch == LLM_ARCH_QWEN4EXP || model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE);
     rs_idx.assign(n_seq_max, 0);
 
     cells.clear();
@@ -1076,7 +1076,7 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
         } else if (cell.tree_snapshots) {
             cell.n_snapshots = std::min<uint32_t>(n_seq_tokens, n_rs_seq + 1);
         } else if (strict_snapshots && n_seq_tokens > n_rs_seq + 1) {
-            // Strict-snapshot archs (QWEN4EXP / QWEN35MOE) keep the K=1 prefill graph and write only slot 0.
+            // Strict-snapshot archs (QWEN4EXP / QWEN35 / QWEN35MOE) keep the K=1 prefill graph and write only slot 0.
             cell.n_snapshots = 1;
         } else {
             // Verify-sized graphs write slots 0..min(T,K)-1.
@@ -1290,9 +1290,18 @@ void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq
 }
 
 void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    // Reading the count can itself fail. A partial restore has not touched any cache yet.
+    state_read_rejected_without_mutation_ = true;
+
     uint32_t cell_count;
     io.read(&cell_count, sizeof(cell_count));
 
+    // A recurrent sequence has at most one tail, even in a multi-sequence context.
+    if (seq_id != -1 && (seq_id < 0 || (uint32_t) seq_id >= size || cell_count > 1)) {
+        throw std::runtime_error("invalid recurrent sequence id or cell count");
+    }
+
+    state_read_rejected_without_mutation_ = false;
     bool res = true;
 
     res = res && state_read_meta(io, cell_count, seq_id);

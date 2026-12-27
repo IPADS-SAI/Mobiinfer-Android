@@ -1077,9 +1077,9 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
 
     const int64_t D = S_v * S_v * H_v;
 
-    // For strict-snapshot archs (QWEN35MOE), prefill graphs (T > K) keep only slot 0
+    // For strict-snapshot archs (QWEN35 / QWEN35MOE), prefill graphs (T > K) keep only slot 0
     // (K_eff = 1), unlocking HMX chunked GDN prefill and skipping K-1 unused snapshots.
-    const int64_t K_eff = (!tree_verify && arch == LLM_ARCH_QWEN35MOE && n_seq_tokens > K) ? 1 : K;
+    const int64_t K_eff = (!tree_verify && (arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_QWEN35) && n_seq_tokens > K) ? 1 : K;
 
     // state s is 4D [S_v, S_v, H_v, n_seqs]; K_eff snapshot slots are written into the output.
     ggml_tensor * gdn_out = ggml_gated_delta_net(ctx0, q, k, v, g, b, s, K_eff);

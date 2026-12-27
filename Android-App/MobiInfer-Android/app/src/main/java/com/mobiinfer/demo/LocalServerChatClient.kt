@@ -1,5 +1,7 @@
 package com.mobiinfer.demo
 
+import com.mobiinfer.demo.diagnostics.RequestDiagnosticsFormatter
+import com.mobiinfer.demo.diagnostics.ServerRequestDiagnostics
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -128,6 +130,7 @@ object LocalServerChatClient {
         val cacheN: Int = 0,
         val promptN: Int = 0,
         val promptMs: Double = 0.0,
+        val promptRestoreMs: Double = 0.0,
         val promptPerSecond: Double = 0.0,
         val predictedN: Int = 0,
         val predictedMs: Double = 0.0,
@@ -169,6 +172,7 @@ object LocalServerChatClient {
             val toolCalls: List<ToolCall> = emptyList(),
             val timings: ServerTimings? = null,
             val usage: ServerUsage? = null,
+            val diagnostics: ServerRequestDiagnostics? = null,
         ) : StreamEvent()
     }
 
@@ -617,6 +621,7 @@ object LocalServerChatClient {
         var finishReason: String? = null
         var timings: ServerTimings? = null
         var usage: ServerUsage? = null
+        var diagnostics: ServerRequestDiagnostics? = null
         var doneSeen = false
 
         suspend fun flushEvent() {
@@ -664,12 +669,13 @@ object LocalServerChatClient {
                 }
             }
 
-            // 2. Final/partial timings and usage metadata.
+            // 2. Final/partial timings, usage, and optional request diagnostics metadata.
             (root["timings"] as? Map<*, *>)?.let { t ->
                 timings = ServerTimings(
                     cacheN = t["cache_n"].asIntOrDefault(0),
                     promptN = t["prompt_n"].asIntOrDefault(0),
                     promptMs = t["prompt_ms"].asDoubleOrDefault(0.0),
+                    promptRestoreMs = t["prompt_restore_ms"].asDoubleOrDefault(0.0),
                     promptPerSecond = t["prompt_per_second"].asDoubleOrDefault(0.0),
                     predictedN = t["predicted_n"].asIntOrDefault(0),
                     predictedMs = t["predicted_ms"].asDoubleOrDefault(0.0),
@@ -678,6 +684,10 @@ object LocalServerChatClient {
                     draftNAccepted = t["draft_n_accepted"].asIntOrDefault(0),
                     visionEncodeMs = t["vision_encode_ms"].asDoubleOrDefault(0.0),
                 )
+            }
+
+            (root["mobi_diagnostics"] as? Map<*, *>)?.let { d ->
+                diagnostics = RequestDiagnosticsFormatter.parseServerDiagnosticsMap(d)
             }
 
             (root["usage"] as? Map<*, *>)?.let { u ->
@@ -782,6 +792,7 @@ object LocalServerChatClient {
             toolCalls = finalToolCalls,
             timings = timings,
             usage = usage,
+            diagnostics = diagnostics,
         )
         onEvent(completed)
         return completed

@@ -5,7 +5,9 @@
 #include <cstring>
 
 std::vector<float> UnifiedCFMSolver::build_timesteps(int n_steps, float sway_sampling_coef) {
-    GGML_ASSERT(n_steps > 0);
+    if (n_steps <= 0 || n_steps > VOXCPM2_MAX_INFERENCE_TIMESTEPS) {
+        return {};
+    }
 
     constexpr float    pi_half = 1.57079632679489661923f;
     std::vector<float> t_span(static_cast<size_t>(n_steps) + 1);
@@ -105,7 +107,9 @@ ggml_tensor * UnifiedCFMSolver::solve(ggml_context *      ctx,
     GGML_ASSERT(noise->ne[0] == dit_model.config.feat_dim);
     GGML_ASSERT(cond->ne[0] == dit_model.config.feat_dim);
     GGML_ASSERT(mu->ne[0] % dit_model.config.transformer.hidden_size == 0);
-    GGML_ASSERT(n_steps > 0);
+    if (n_steps <= 0 || n_steps > VOXCPM2_MAX_INFERENCE_TIMESTEPS) {
+        return nullptr;
+    }
 
     ggml_tensor *            x               = (temperature == 1.0f) ? noise : ggml_scale(ctx, noise, temperature);
     const std::vector<float> t_span          = build_timesteps(n_steps, sway_sampling_coef);
@@ -220,8 +224,8 @@ std::vector<float> UnifiedCFMSolver::solve_per_step(ggml_backend_t             b
     if (static_cast<int>(noise.size()) != patch_elems) {
         return {};
     }
-    if (n_steps <= 0) {
-        return noise;
+    if (n_steps <= 0 || n_steps > VOXCPM2_MAX_INFERENCE_TIMESTEPS) {
+        return {};
     }
 
     const auto t_span          = build_timesteps(n_steps, sway_sampling_coef);

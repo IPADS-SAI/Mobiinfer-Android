@@ -252,8 +252,10 @@ if [[ -n "$CERT_SHA256" ]]; then
         || die "APK signer $apk_cert != pinned $CERT_SHA256 (wrong keystore?)"
 fi
 
-# Check the signed artifact itself, including externally supplied --apk builds.
-python3 "$ROOT/tools/imagegen/check_release_apk.py" "$APK" || die "incomplete native release APK"
+# Check the signed artifact itself, including externally supplied --apk builds:
+# enforces full release library/skel completeness, Hexagon ISA e_flags, and 16 KB ELF alignment.
+python3 -B "$ROOT/scripts/ci/check-apk-packaging.py" --full-release "$APK" \
+    || die "release APK failed packaging/16KB/ABI validation"
 
 mkdir -p "$DIST"
 DIST_APK="$DIST/MobiInfer-Android-v$VERSION_NAME.apk"
@@ -356,6 +358,8 @@ if (( DO_DEBUG )); then
         || die "debug APK versionName $debug_name != $VERSION_NAME-debug"
     "$APKSIGNER" verify --verbose "$src_debug" >/dev/null 2>&1 \
         || die "debug APK signature invalid"
+    python3 -B "$ROOT/scripts/ci/check-apk-packaging.py" --full-release "$src_debug" \
+        || die "debug APK failed packaging/16KB/ABI validation"
 
     DEBUG_APK="$DIST/MobiInfer-Android-v$VERSION_NAME-debug.apk"
     [[ "$src_debug" -ef "$DEBUG_APK" ]] || cp -f "$src_debug" "$DEBUG_APK"

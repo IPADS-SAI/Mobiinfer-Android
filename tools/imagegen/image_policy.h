@@ -8,6 +8,12 @@
 #include <cstdlib>
 #include <limits>
 #include <string>
+#include <vector>
+
+#if defined(__aarch64__) && (defined(__linux__) || defined(__ANDROID__))
+#include <asm/hwcap.h>
+#include <sys/auxv.h>
+#endif
 
 namespace imagegen_policy {
 
@@ -335,6 +341,287 @@ inline VaeTilingDecision resolve_vae_tiling_policy(
         }
     }
     return dec;
+}
+
+// Canonical Linux/Android AArch64 ELF AT_HWCAP / AT_HWCAP2 bit definitions
+// (arch/arm64/include/uapi/asm/hwcap.h). Verified via static_assert against
+// <asm/hwcap.h> when compiling for Linux/Android AArch64.
+inline constexpr uint64_t kArm64HwcapCrc32    = 1ULL << 7;   // HWCAP_CRC32
+inline constexpr uint64_t kArm64HwcapAtomics  = 1ULL << 8;   // HWCAP_ATOMICS (LSE)
+inline constexpr uint64_t kArm64HwcapFphp     = 1ULL << 9;   // HWCAP_FPHP
+inline constexpr uint64_t kArm64HwcapAsimdhp  = 1ULL << 10;  // HWCAP_ASIMDHP
+inline constexpr uint64_t kArm64HwcapAsimdrdm = 1ULL << 12;  // HWCAP_ASIMDRDM
+inline constexpr uint64_t kArm64HwcapAsimddp  = 1ULL << 20;  // HWCAP_ASIMDDP
+inline constexpr uint64_t kArm64HwcapSve      = 1ULL << 22;  // HWCAP_SVE
+inline constexpr uint64_t kArm64Hwcap2Sve2    = 1ULL << 1;   // HWCAP2_SVE2
+inline constexpr uint64_t kArm64Hwcap2I8mm    = 1ULL << 13;  // HWCAP2_I8MM
+inline constexpr uint64_t kArm64Hwcap2Bf16    = 1ULL << 14;  // HWCAP2_BF16
+
+#if defined(__aarch64__) && (defined(__linux__) || defined(__ANDROID__))
+#ifdef HWCAP_CRC32
+static_assert(kArm64HwcapCrc32 == static_cast<uint64_t>(HWCAP_CRC32), "HWCAP_CRC32 mismatch");
+#endif
+#ifdef HWCAP_ATOMICS
+static_assert(kArm64HwcapAtomics == static_cast<uint64_t>(HWCAP_ATOMICS), "HWCAP_ATOMICS mismatch");
+#endif
+#ifdef HWCAP_FPHP
+static_assert(kArm64HwcapFphp == static_cast<uint64_t>(HWCAP_FPHP), "HWCAP_FPHP mismatch");
+#endif
+#ifdef HWCAP_ASIMDHP
+static_assert(kArm64HwcapAsimdhp == static_cast<uint64_t>(HWCAP_ASIMDHP), "HWCAP_ASIMDHP mismatch");
+#endif
+#ifdef HWCAP_ASIMDRDM
+static_assert(kArm64HwcapAsimdrdm == static_cast<uint64_t>(HWCAP_ASIMDRDM), "HWCAP_ASIMDRDM mismatch");
+#endif
+#ifdef HWCAP_ASIMDDP
+static_assert(kArm64HwcapAsimddp == static_cast<uint64_t>(HWCAP_ASIMDDP), "HWCAP_ASIMDDP mismatch");
+#endif
+#ifdef HWCAP_SVE
+static_assert(kArm64HwcapSve == static_cast<uint64_t>(HWCAP_SVE), "HWCAP_SVE mismatch");
+#endif
+#ifdef HWCAP2_SVE2
+static_assert(kArm64Hwcap2Sve2 == static_cast<uint64_t>(HWCAP2_SVE2), "HWCAP2_SVE2 mismatch");
+#endif
+#ifdef HWCAP2_I8MM
+static_assert(kArm64Hwcap2I8mm == static_cast<uint64_t>(HWCAP2_I8MM), "HWCAP2_I8MM mismatch");
+#endif
+#ifdef HWCAP2_BF16
+static_assert(kArm64Hwcap2Bf16 == static_cast<uint64_t>(HWCAP2_BF16), "HWCAP2_BF16 mismatch");
+#endif
+#endif
+
+struct Arm64CpuRequirements {
+    bool crc32    = false;
+    bool atomics  = false;  // LSE (mandatory from armv8.1-a+)
+    bool asimdrdm = false;  // RDMA (mandatory from armv8.1-a+)
+    bool dotprod  = false;  // ASIMDDP (+dotprod / armv8.4-a+)
+    bool fp16     = false;  // FPHP + ASIMDHP (+fp16 / armv9-a+)
+    bool i8mm     = false;  // I8MM (+i8mm / armv8.6-a+)
+    bool bf16     = false;  // BF16 (+bf16 / armv8.6-a+)
+    bool sve      = false;  // SVE (+sve / armv9-a+)
+    bool sve2     = false;  // SVE2 (+sve2 / armv9-a+)
+
+    bool any_required() const {
+        return crc32 || atomics || asimdrdm || dotprod || fp16 || i8mm || bf16 || sve || sve2;
+    }
+};
+
+struct Arm64CpuFeatures {
+    bool crc32       = false;
+    bool atomics     = false;
+    bool asimdrdm    = false;
+    bool dotprod     = false;
+    bool fp16_scalar = false;  // HWCAP_FPHP
+    bool fp16_asimd  = false;  // HWCAP_ASIMDHP
+    bool i8mm        = false;
+    bool bf16        = false;
+    bool sve         = false;
+    bool sve2        = false;
+
+    bool has_fp16() const { return fp16_scalar && fp16_asimd; }
+};
+
+inline Arm64CpuFeatures arm64_cpu_features_from_hwcap(uint64_t hwcap, uint64_t hwcap2) {
+    Arm64CpuFeatures f;
+    f.crc32       = (hwcap & kArm64HwcapCrc32) != 0;
+    f.atomics     = (hwcap & kArm64HwcapAtomics) != 0;
+    f.asimdrdm    = (hwcap & kArm64HwcapAsimdrdm) != 0;
+    f.dotprod     = (hwcap & kArm64HwcapAsimddp) != 0;
+    f.fp16_scalar = (hwcap & kArm64HwcapFphp) != 0;
+    f.fp16_asimd  = (hwcap & kArm64HwcapAsimdhp) != 0;
+    f.sve         = (hwcap & kArm64HwcapSve) != 0;
+    f.sve2        = (hwcap2 & kArm64Hwcap2Sve2) != 0;
+    f.i8mm        = (hwcap2 & kArm64Hwcap2I8mm) != 0;
+    f.bf16        = (hwcap2 & kArm64Hwcap2Bf16) != 0;
+    return f;
+}
+
+#if defined(__aarch64__) && (defined(__linux__) || defined(__ANDROID__))
+inline Arm64CpuFeatures probe_arm64_cpu_features() {
+    const uint64_t hwcap  = static_cast<uint64_t>(getauxval(AT_HWCAP));
+#ifdef AT_HWCAP2
+    const uint64_t hwcap2 = static_cast<uint64_t>(getauxval(AT_HWCAP2));
+#else
+    const uint64_t hwcap2 = 0;
+#endif
+    return arm64_cpu_features_from_hwcap(hwcap, hwcap2);
+}
+#endif
+
+// Parse an ARM64 -march specification (such as "armv8.2-a+dotprod+fp16" or
+// "armv8-a") into the hardware CPU feature requirements needed to execute
+// compiled ggml-cpu code without SIGILL.
+inline Arm64CpuRequirements parse_arm64_cpu_requirements(const std::string & raw_arch) {
+    Arm64CpuRequirements req;
+    size_t b = 0;
+    size_t e = raw_arch.size();
+    while (b < e && std::isspace(static_cast<unsigned char>(raw_arch[b]))) ++b;
+    while (e > b && std::isspace(static_cast<unsigned char>(raw_arch[e - 1]))) --e;
+    if (b >= e) {
+        return req;
+    }
+
+    std::string norm;
+    norm.reserve(e - b);
+    for (size_t i = b; i < e; ++i) {
+        norm.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(raw_arch[i]))));
+    }
+
+    size_t pos = 0;
+    bool first_token = true;
+    while (pos <= norm.size()) {
+        const size_t plus = norm.find('+', pos);
+        const std::string tok =
+            (plus == std::string::npos) ? norm.substr(pos) : norm.substr(pos, plus - pos);
+        if (first_token) {
+            first_token = false;
+            // Base architecture token: armv<major>[.<minor>]-a
+            if (tok.rfind("armv", 0) == 0 && tok.size() >= 5 &&
+                std::isdigit(static_cast<unsigned char>(tok[4]))) {
+                size_t idx = 4;
+                int major = 0;
+                while (idx < tok.size() && std::isdigit(static_cast<unsigned char>(tok[idx]))) {
+                    major = major * 10 + (tok[idx] - '0');
+                    ++idx;
+                }
+                int minor = 0;
+                if (idx < tok.size() && tok[idx] == '.') {
+                    ++idx;
+                    while (idx < tok.size() && std::isdigit(static_cast<unsigned char>(tok[idx]))) {
+                        minor = minor * 10 + (tok[idx] - '0');
+                        ++idx;
+                    }
+                }
+                if (major >= 9 || (major == 8 && minor >= 1)) {
+                    req.crc32    = true;
+                    req.atomics  = true;
+                    req.asimdrdm = true;
+                }
+                if (major >= 9 || (major == 8 && minor >= 4)) {
+                    req.dotprod = true;
+                }
+                if (major >= 9 || (major == 8 && minor >= 6)) {
+                    req.i8mm = true;
+                    req.bf16 = true;
+                }
+                if (major >= 9) {
+                    req.fp16 = true;
+                    req.sve  = true;
+                    req.sve2 = true;
+                }
+            }
+        } else if (!tok.empty()) {
+            if (tok == "crc" || tok == "crc32") {
+                req.crc32 = true;
+            } else if (tok == "nocrc" || tok == "nocrc32") {
+                req.crc32 = false;
+            } else if (tok == "lse" || tok == "atomics") {
+                req.atomics = true;
+            } else if (tok == "nolse" || tok == "noatomics") {
+                req.atomics = false;
+            } else if (tok == "rdma" || tok == "rdm" || tok == "asimdrdm") {
+                req.asimdrdm = true;
+            } else if (tok == "nordma" || tok == "nordm" || tok == "noasimdrdm") {
+                req.asimdrdm = false;
+            } else if (tok == "dotprod") {
+                req.dotprod = true;
+            } else if (tok == "nodotprod") {
+                req.dotprod = false;
+            } else if (tok == "fp16" || tok == "fullfp16" || tok == "fp16fml") {
+                req.fp16 = true;
+            } else if (tok == "nofp16" || tok == "nofullfp16") {
+                req.fp16 = false;
+            } else if (tok == "i8mm") {
+                req.i8mm = true;
+            } else if (tok == "noi8mm") {
+                req.i8mm = false;
+            } else if (tok == "bf16") {
+                req.bf16 = true;
+            } else if (tok == "nobf16") {
+                req.bf16 = false;
+            } else if (tok == "sve") {
+                req.sve  = true;
+                req.fp16 = true;
+            } else if (tok == "nosve") {
+                req.sve  = false;
+                req.sve2 = false;
+            } else if (tok == "sve2") {
+                req.sve2 = true;
+                req.sve  = true;
+                req.fp16 = true;
+            } else if (tok == "nosve2") {
+                req.sve2 = false;
+            }
+        }
+        if (plus == std::string::npos) {
+            break;
+        }
+        pos = plus + 1;
+    }
+    return req;
+}
+
+inline bool check_arm64_cpu_compatibility(
+        const std::string & compiled_arm_arch,
+        const Arm64CpuFeatures & actual,
+        std::string * reason_out = nullptr) {
+    if (reason_out != nullptr) {
+        reason_out->clear();
+    }
+    const Arm64CpuRequirements req = parse_arm64_cpu_requirements(compiled_arm_arch);
+    if (!req.any_required()) {
+        return true;
+    }
+
+    std::vector<const char *> missing;
+    if (req.crc32 && !actual.crc32) {
+        missing.push_back("crc32");
+    }
+    if (req.atomics && !actual.atomics) {
+        missing.push_back("atomics (LSE)");
+    }
+    if (req.asimdrdm && !actual.asimdrdm) {
+        missing.push_back("asimdrdm");
+    }
+    if (req.dotprod && !actual.dotprod) {
+        missing.push_back("asimddp (dotprod)");
+    }
+    if (req.fp16) {
+        if (!actual.fp16_scalar) {
+            missing.push_back("fphp (fp16 scalar)");
+        }
+        if (!actual.fp16_asimd) {
+            missing.push_back("asimdhp (fp16 vector)");
+        }
+    }
+    if (req.i8mm && !actual.i8mm) {
+        missing.push_back("i8mm");
+    }
+    if (req.bf16 && !actual.bf16) {
+        missing.push_back("bf16");
+    }
+    if (req.sve && !actual.sve) {
+        missing.push_back("sve");
+    }
+    if (req.sve2 && !actual.sve2) {
+        missing.push_back("sve2");
+    }
+
+    if (missing.empty()) {
+        return true;
+    }
+    if (reason_out != nullptr) {
+        std::string msg = "ImageGen CPU backend compiled for '" + compiled_arm_arch +
+                          "' requires unsupported ARM64 CPU features: ";
+        for (size_t i = 0; i < missing.size(); ++i) {
+            if (i > 0) {
+                msg += ", ";
+            }
+            msg += missing[i];
+        }
+        *reason_out = std::move(msg);
+    }
+    return false;
 }
 
 } // namespace imagegen_policy

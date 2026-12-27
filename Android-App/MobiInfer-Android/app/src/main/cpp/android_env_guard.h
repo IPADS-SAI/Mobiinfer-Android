@@ -409,4 +409,78 @@ inline std::string android_apply_kmp_affinity_init_value(const std::string & pro
     return "disabled";
 }
 
+// Merge a semicolon-delimited search path (such as ADSP_LIBRARY_PATH) cleanly:
+//   - Always places `prepend_dir` first (when non-empty) so skel discovery
+//     finds the app's nativeLibraryDir as the primary entry.
+//   - Preserves existing unique entries in order.
+//   - Appends unique default fallback directories at the tail.
+inline std::string android_merge_search_path(
+        const std::string & prepend_dir,
+        const std::string & existing_path,
+        const std::vector<std::string> & default_fallbacks = {
+            "/vendor/lib/rfsa/adsp",
+            "/system/lib/rfsa/adsp",
+            "/system/vendor/lib/rfsa/adsp",
+        }) {
+    auto trim = [](const std::string & s) -> std::string {
+        size_t b = 0;
+        size_t e = s.size();
+        while (b < e && std::isspace(static_cast<unsigned char>(s[b]))) ++b;
+        while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1]))) --e;
+        return s.substr(b, e - b);
+    };
+
+    std::vector<std::string> entries;
+    auto push_unique = [&](const std::string & raw) {
+        const std::string t = trim(raw);
+        if (t.empty()) {
+            return;
+        }
+        for (const auto & cur : entries) {
+            if (cur == t) {
+                return;
+            }
+        }
+        entries.push_back(t);
+    };
+
+    push_unique(prepend_dir);
+
+    size_t pos = 0;
+    while (pos < existing_path.size()) {
+        const size_t sep = existing_path.find(';', pos);
+        if (sep == std::string::npos) {
+            push_unique(existing_path.substr(pos));
+            break;
+        }
+        push_unique(existing_path.substr(pos, sep - pos));
+        pos = sep + 1;
+    }
+
+    for (const auto & fallback : default_fallbacks) {
+        push_unique(fallback);
+    }
+
+    std::string out;
+    for (size_t i = 0; i < entries.size(); ++i) {
+        if (i > 0) {
+            out.push_back(';');
+        }
+        out += entries[i];
+    }
+    return out;
+}
+
+// Idempotently update process ADSP_LIBRARY_PATH so co-resident engines
+// (LlamaEngine and ImageEngine) never clobber each other's search entries.
+inline std::string android_ensure_adsp_library_path(const char * prepend_dir) {
+    const std::string prepend = (prepend_dir && *prepend_dir) ? std::string(prepend_dir) : std::string();
+    const std::string existing = android_env_get_string("ADSP_LIBRARY_PATH");
+    const std::string merged = android_merge_search_path(prepend, existing);
+    if (!merged.empty() && merged != existing) {
+        ::setenv("ADSP_LIBRARY_PATH", merged.c_str(), 1);
+    }
+    return merged;
+}
+
 } // namespace mobiinfer

@@ -1,7 +1,5 @@
 package com.mobiinfer.demo
 
-import kotlin.math.roundToInt
-
 /**
  * Snapshot of prompt prefill progress emitted between native prompt batches.
  *
@@ -25,9 +23,9 @@ data class PrefillProgress(
     val fraction: Float
         get() = if (total > 0) (processed.toFloat() / total.toFloat()).coerceIn(0f, 1f) else 0f
 
-    val tokensPerSecond: Int?
+    val tokensPerSecond: Double?
         get() = if (evaluatedNew > 0 && elapsedMs >= MIN_RATE_ELAPSED_MS) {
-            (evaluatedNew * 1000.0 / elapsedMs).roundToInt().coerceAtLeast(1)
+            evaluatedNew * 1000.0 / elapsedMs
         } else {
             null
         }
@@ -44,7 +42,7 @@ data class PrefillProgress(
 
     /** Formats a localized bubble status line, or null when below the display threshold. */
     fun formatLabel(
-        formatWithRate: (processed: Int, total: Int, tokPerSec: Int) -> String,
+        formatWithRate: (processed: Int, total: Int, tokPerSec: Double) -> String,
         formatWithoutRate: (processed: Int, total: Int) -> String,
         minNewTokens: Int = DEFAULT_MIN_DISPLAY_TOKENS,
         minElapsedMs: Long = DEFAULT_MIN_DISPLAY_ELAPSED_MS

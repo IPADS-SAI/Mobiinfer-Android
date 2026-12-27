@@ -7,6 +7,25 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
 #extension GL_EXT_shader_16bit_storage : require
 
+// Workaround for Qualcomm Adreno 830 proprietary drivers (e.g. E031.47.18.21)
+// miscompiling SPIR-V OpBitcast to 8-bit vectors (GLSL unpack8()), where lanes
+// read bytes [0, 2, 2, 2] instead of [0, 1, 2, 3] and signed vec4(unpack8(int32_t))
+// loses sign extension. Explicit 32-bit bit extraction avoids OpBitcast %v4uchar/%v4char.
+uvec4 ggml_unpack_u8x4(uint32_t v) {
+    return uvec4(v & 0xFFu, (v >> 8) & 0xFFu, (v >> 16) & 0xFFu, v >> 24);
+}
+ivec4 ggml_unpack_i8x4(int32_t v) {
+    return ivec4(
+        bitfieldExtract(v, 0, 8),
+        bitfieldExtract(v, 8, 8),
+        bitfieldExtract(v, 16, 8),
+        bitfieldExtract(v, 24, 8)
+    );
+}
+uint32_t ggml_pack_u8x4(uint32_t b0, uint32_t b1, uint32_t b2, uint32_t b3) {
+    return (b0 & 0xFFu) | ((b1 & 0xFFu) << 8) | ((b2 & 0xFFu) << 16) | ((b3 & 0xFFu) << 24);
+}
+
 #if defined(DATA_A_F32)
 #define QUANT_K 1
 #define QUANT_R 1

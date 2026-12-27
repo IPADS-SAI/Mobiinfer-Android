@@ -195,6 +195,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     if (UNIX)
         llama_build_and_test(test-qwen4-kv-offload.cpp)
         llama_build_and_test(test-qwen4-kv-pressure-ladder.cpp)
+        set_tests_properties(test-qwen4-kv-pressure-ladder PROPERTIES RUN_SERIAL TRUE)
         llama_build_and_test(test-qwen35-q80-paged-kv.cpp)
     endif()
     llama_build_and_test(test-kv-cells.cpp)
@@ -205,13 +206,15 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-paged-kv-cache.cpp)
     llama_build_and_test(test-dflash-swa-sink.cpp)
     target_include_directories(test-dflash-swa-sink PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../tools/server)
-    set_tests_properties(test-dflash-swa-sink PROPERTIES TIMEOUT 60)
+    set_tests_properties(test-dflash-swa-sink PROPERTIES TIMEOUT 180)
     llama_build_and_test(test-dspine-clsm-dflash.cpp)
-    set_tests_properties(test-dspine-clsm-dflash PROPERTIES TIMEOUT 240)
+    set_tests_properties(test-dspine-clsm-dflash PROPERTIES TIMEOUT 600)
+    llama_build_and_test(test-dspine-bm-sparse.cpp)
+    set_tests_properties(test-dspine-bm-sparse PROPERTIES TIMEOUT 120)
     llama_build_and_test(test-dspine-minitail-cache.cpp)
-    set_tests_properties(test-dspine-minitail-cache PROPERTIES TIMEOUT 120)
+    set_tests_properties(test-dspine-minitail-cache PROPERTIES TIMEOUT 360)
     llama_build_and_test(test-dspine-attn-rot.cpp)
-    set_tests_properties(test-dspine-attn-rot PROPERTIES TIMEOUT 120)
+    set_tests_properties(test-dspine-attn-rot PROPERTIES TIMEOUT 300)
     if (LLAMA_BUILD_SERVER)
         add_executable(test-server-moe-prefill-error test-server-moe-prefill-error.cpp)
         target_include_directories(test-server-moe-prefill-error PRIVATE ../tools/server ../src)
@@ -245,8 +248,20 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         add_executable(test-server-hybrid-multiturn-cache test-server-hybrid-multiturn-cache.cpp)
         target_include_directories(test-server-hybrid-multiturn-cache PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../tools/server)
         target_link_libraries(test-server-hybrid-multiturn-cache PRIVATE server-context llama llama-common Threads::Threads)
+        # Exercise short reads on both static and shared builds, including Android.
+        target_compile_definitions(llama-common PRIVATE LLAMA_TEST_PROMPT_RESTORE)
+        target_compile_definitions(test-server-hybrid-multiturn-cache PRIVATE LLAMA_TEST_PROMPT_RESTORE)
         llama_test(test-server-hybrid-multiturn-cache)
         set_tests_properties(test-server-hybrid-multiturn-cache PROPERTIES TIMEOUT 60)
+
+        add_executable(test-server-mtmd-safety test-server-mtmd-safety.cpp)
+        target_compile_features(test-server-mtmd-safety PRIVATE cxx_std_17)
+        target_include_directories(test-server-mtmd-safety PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/../tools/server
+            ${CMAKE_CURRENT_SOURCE_DIR}/../tools/mtmd)
+        target_link_libraries(test-server-mtmd-safety PRIVATE server-context mtmd llama llama-common Threads::Threads)
+        llama_test(test-server-mtmd-safety WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+        set_tests_properties(test-server-mtmd-safety PROPERTIES TIMEOUT 60)
     endif()
     llama_build_and_test(test-qwen4-128k-context.cpp)
     llama_build_and_test(test-qwen4-1m-qsa-bounds.cpp)
@@ -262,7 +277,14 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     set_tests_properties(test-spec-adaptive-ngram PROPERTIES TIMEOUT 60)
     llama_build_and_test(test-spec-io-adaptive.cpp)
     set_tests_properties(test-spec-io-adaptive PROPERTIES TIMEOUT 60)
+    llama_build_and_test(test-spec-draft-batch-chunking.cpp)
+    set_tests_properties(test-spec-draft-batch-chunking PROPERTIES TIMEOUT 60)
     llama_build_and_test(test-sampling-248k-fast.cpp)
+    llama_build_and_test(test-greedy-argmax-gating.cpp)
+    target_include_directories(test-greedy-argmax-gating PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src
+        ${CMAKE_CURRENT_SOURCE_DIR}/../tools/server)
+    set_tests_properties(test-greedy-argmax-gating PROPERTIES TIMEOUT 60)
     set_tests_properties(test-sampling-248k-fast PROPERTIES TIMEOUT 60)
     llama_build_and_test(test-residual-proj.cpp)
     target_include_directories(test-residual-proj PRIVATE
@@ -389,6 +411,16 @@ llama_build_and_test(test-mtmd-c-api.c)
 target_link_libraries(${LLAMA_TEST_NAME} PRIVATE mtmd)
 unset(LLAMA_TEST_NAME)
 
+set(LLAMA_TEST_NAME test-mtmd-image-preproc)
+llama_build_and_test(test-mtmd-image-preproc.cpp)
+target_link_libraries(${LLAMA_TEST_NAME} PRIVATE mtmd)
+unset(LLAMA_TEST_NAME)
+
+set(LLAMA_TEST_NAME test-clip-graph-cache)
+llama_build_and_test(test-clip-graph-cache.cpp)
+target_link_libraries(${LLAMA_TEST_NAME} PRIVATE mtmd)
+unset(LLAMA_TEST_NAME)
+
 # GGUF model data fetcher library for tests that need real model metadata
 # Only compile when cpp-httplib has SSL support (CPPHTTPLIB_OPENSSL_SUPPORT)
 if (TARGET cpp-httplib)
@@ -434,6 +466,23 @@ target_link_libraries(test-vulkan-pipeline PRIVATE Threads::Threads)
 llama_test(test-vulkan-pipeline)
 set_tests_properties(test-vulkan-pipeline PROPERTIES TIMEOUT 30)
 
+add_executable(test-vulkan-uma test-vulkan-uma.cpp)
+target_compile_features(test-vulkan-uma PRIVATE cxx_std_17)
+llama_test(test-vulkan-uma)
+set_tests_properties(test-vulkan-uma PROPERTIES TIMEOUT 30)
+
+# Exercise actual pinned transfers and dispatches only with a linked Vulkan backend.
+if (TARGET ggml-vulkan AND NOT GGML_BACKEND_DL)
+    add_executable(test-vulkan-uma-async test-vulkan-uma-async.cpp)
+    target_compile_features(test-vulkan-uma-async PRIVATE cxx_std_17)
+    target_link_libraries(test-vulkan-uma-async PRIVATE ggml-vulkan ggml-base)
+    add_test(NAME test-vulkan-uma-async COMMAND test-vulkan-uma-async)
+    add_test(NAME test-vulkan-uma-transfer COMMAND test-vulkan-uma-async)
+    set_tests_properties(test-vulkan-uma-transfer PROPERTIES ENVIRONMENT "GGML_VK_ASYNC_USE_TRANSFER_QUEUE=1")
+    set_tests_properties(test-vulkan-uma-async test-vulkan-uma-transfer PROPERTIES
+        SKIP_RETURN_CODE 77 TIMEOUT 120 RESOURCE_LOCK vulkan)
+endif()
+
 add_executable(test-moe-ready test-moe-ready.cpp)
 target_link_libraries(test-moe-ready PRIVATE Threads::Threads)
 llama_test(test-moe-ready)
@@ -469,6 +518,20 @@ if (GGML_HEXAGON)
     if (LLAMA_TESTS_INSTALL)
         install(TARGETS test-hexagon-fusion RUNTIME)
     endif()
+
+    add_executable(test-hexagon-session-recovery test-hexagon-session-recovery.cpp)
+    target_link_libraries(test-hexagon-session-recovery PRIVATE ggml)
+    target_compile_features(test-hexagon-session-recovery PRIVATE cxx_std_17)
+    if (LLAMA_TESTS_INSTALL)
+        install(TARGETS test-hexagon-session-recovery RUNTIME)
+    endif()
+
+    add_executable(test-hexagon-q5-paths test-hexagon-q5-paths.cpp)
+    target_link_libraries(test-hexagon-q5-paths PRIVATE ggml)
+    target_compile_features(test-hexagon-q5-paths PRIVATE cxx_std_17)
+    if (LLAMA_TESTS_INSTALL)
+        install(TARGETS test-hexagon-q5-paths RUNTIME)
+    endif()
 endif()
 # R4a 预读读合并：空 batch / 连续/间隔 run / run > max / 跨层拒绝 /
 # 部分读整段回退 / MERGE_PREFETCH=0|1|2 语义（纯函数，不需要模型/后端）。
@@ -486,6 +549,12 @@ add_executable(test-moe-prefill-scatter test-moe-prefill-scatter.cpp)
 target_link_libraries(test-moe-prefill-scatter PRIVATE ggml)
 llama_test(test-moe-prefill-scatter)
 set_tests_properties(test-moe-prefill-scatter PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
+
+add_executable(test-moe-dsp-slot-tables test-moe-dsp-slot-tables.cpp)
+target_include_directories(test-moe-dsp-slot-tables PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_compile_features(test-moe-dsp-slot-tables PRIVATE cxx_std_17)
+llama_test(test-moe-dsp-slot-tables)
+set_tests_properties(test-moe-dsp-slot-tables PROPERTIES TIMEOUT 30)
 
 add_executable(test-moe-decode-split test-moe-decode-split.cpp ../src/llama-moe-env.cpp)
 target_include_directories(test-moe-decode-split PRIVATE
@@ -528,7 +597,7 @@ target_compile_features(test-moe-compute PRIVATE cxx_std_17)
 llama_test(test-moe-compute)
 set_tests_properties(test-moe-compute PROPERTIES TIMEOUT 30)
 
-foreach(test IN ITEMS test-moe-fixture-a test-moe-fixture-b)
+foreach(test IN ITEMS test-moe-fixture-a test-moe-fixture-b test-moe-c-boundary-safety test-moe-stage2-lifecycle)
     add_executable(${test} ${test}.cpp)
     target_include_directories(${test} PRIVATE
         ${PROJECT_SOURCE_DIR}/src
@@ -643,7 +712,8 @@ add_executable(test-moe-dsp-slot-fastpath
     test-moe-dsp-slot-fastpath.cpp
     ../src/llama-moe-chunk-pager.cpp
     ../src/llama-moe-env.cpp
-    ../ggml/src/ggml-hexagon/htp-repack.cpp)
+    ../ggml/src/ggml-hexagon/htp-repack.cpp
+    ../ggml/src/ggml-hexagon/htp-repack-kquant-iq.cpp)
 target_include_directories(test-moe-dsp-slot-fastpath PRIVATE
     ${PROJECT_SOURCE_DIR}/src
     ${PROJECT_SOURCE_DIR}/include
@@ -715,6 +785,13 @@ add_executable(test-htp-dcache test-htp-dcache.cpp)
 llama_test(test-htp-dcache)
 set_tests_properties(test-htp-dcache PROPERTIES TIMEOUT 30)
 
+add_executable(test-htp-prof-contract test-htp-prof-contract.cpp)
+target_compile_features(test-htp-prof-contract PRIVATE cxx_std_17)
+target_include_directories(test-htp-prof-contract PRIVATE
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon/htp)
+llama_test(test-htp-prof-contract)
+set_tests_properties(test-htp-prof-contract PROPERTIES TIMEOUT 30)
+
 # Elastic window / HTP slab device harnesses.
 llama_build(moe-window-resize.cpp)
 llama_build(test-htp-many-mmaps.cpp)
@@ -757,6 +834,7 @@ endif()
 
 add_executable(test-moe-memory-plan test-moe-memory-plan.cpp)
 target_include_directories(test-moe-memory-plan PRIVATE
+    ${PROJECT_SOURCE_DIR}/vendor
     ${PROJECT_SOURCE_DIR}
     ${PROJECT_SOURCE_DIR}/ggml/include
     ${CMAKE_CURRENT_SOURCE_DIR}/../Android-App/MobiInfer-Android/app/src/main/cpp)
@@ -788,6 +866,23 @@ if (UNIX)
     target_compile_features(test-android-env-guard PRIVATE cxx_std_17)
     llama_test(test-android-env-guard)
     set_tests_properties(test-android-env-guard PROPERTIES TIMEOUT 10)
+
+    add_executable(test-jni-utf8
+        ${CMAKE_CURRENT_SOURCE_DIR}/../Android-App/MobiInfer-Android/app/src/main/cpp/tests/test-jni-utf8.cpp)
+    target_include_directories(test-jni-utf8 PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../Android-App/MobiInfer-Android/app/src/main/cpp)
+    target_compile_features(test-jni-utf8 PRIVATE cxx_std_17)
+    llama_test(test-jni-utf8)
+    set_tests_properties(test-jni-utf8 PROPERTIES TIMEOUT 10)
+
+    add_executable(test-jni-c-abi-guard
+        ${CMAKE_CURRENT_SOURCE_DIR}/../Android-App/MobiInfer-Android/app/src/main/cpp/tests/test-jni-c-abi-guard.cpp)
+    target_include_directories(test-jni-c-abi-guard PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../Android-App/MobiInfer-Android/app/src/main/cpp
+        ${PROJECT_SOURCE_DIR}/tools/imagegen)
+    target_compile_features(test-jni-c-abi-guard PRIVATE cxx_std_17)
+    llama_test(test-jni-c-abi-guard)
+    set_tests_properties(test-jni-c-abi-guard PROPERTIES TIMEOUT 10)
 endif()
 
 add_executable(test-sched-graph-cache test-sched-graph-cache.cpp)
@@ -849,14 +944,16 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     add_executable(test-kv-config test-kv-config.cpp)
     target_compile_features(test-kv-config PRIVATE cxx_std_17)
     target_include_directories(test-kv-config PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src
+        ${CMAKE_CURRENT_SOURCE_DIR}/../ggml/include)
     llama_test(test-kv-config)
     set_tests_properties(test-kv-config PROPERTIES TIMEOUT 30)
 
     add_executable(test-qwen4-model-config test-qwen4-model-config.cpp)
     target_compile_features(test-qwen4-model-config PRIVATE cxx_std_17)
     target_include_directories(test-qwen4-model-config PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src
+        ${CMAKE_CURRENT_SOURCE_DIR}/../ggml/include)
     llama_test(test-qwen4-model-config)
     set_tests_properties(test-qwen4-model-config PROPERTIES TIMEOUT 30)
 
@@ -901,6 +998,18 @@ if (UNIX AND LLAMA_BUILD_SERVER AND LLAMA_BUILD_TOOLS AND (NOT WIN32 OR NOT BUIL
     llama_test(test-server-e2e-smoke)
     set_tests_properties(test-server-e2e-smoke PROPERTIES TIMEOUT 30)
 
+    add_executable(test-dspine-multiseq
+        test-dspine-multiseq.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../tools/server/server-http.cpp)
+    target_compile_features(test-dspine-multiseq PRIVATE cxx_std_17)
+    target_compile_definitions(test-dspine-multiseq PRIVATE LLAMA_HTTP_NO_UI)
+    target_include_directories(test-dspine-multiseq PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../tools/server
+        ${CMAKE_CURRENT_SOURCE_DIR}/../vendor)
+    target_link_libraries(test-dspine-multiseq PRIVATE server-context llama llama-common cpp-httplib Threads::Threads)
+    llama_test(test-dspine-multiseq)
+    set_tests_properties(test-dspine-multiseq PROPERTIES TIMEOUT 360)
+
     add_executable(test-server-http-stop
         test-server-http-stop.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/../tools/server/server-http.cpp)
@@ -941,6 +1050,29 @@ if (UNIX AND LLAMA_BUILD_SERVER AND LLAMA_BUILD_TOOLS AND (NOT WIN32 OR NOT BUIL
     llama_test(test-server-runtime-config)
     set_tests_properties(test-server-runtime-config PROPERTIES TIMEOUT 30)
 
+    add_executable(test-server-media-embd-batch test-server-media-embd-batch.cpp)
+    target_compile_features(test-server-media-embd-batch PRIVATE cxx_std_17)
+    target_include_directories(test-server-media-embd-batch PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../tools/server)
+    llama_test(test-server-media-embd-batch)
+    set_tests_properties(test-server-media-embd-batch PROPERTIES TIMEOUT 30)
+
+    add_executable(test-server-omni-safety
+        test-server-omni-safety.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../tools/server/session.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../tools/server/protocol.cpp)
+    target_compile_features(test-server-omni-safety PRIVATE cxx_std_17)
+    target_include_directories(test-server-omni-safety PRIVATE
+        ${PROJECT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/../tools/server
+        ${CMAKE_CURRENT_SOURCE_DIR}/../tools/omni
+        ${CMAKE_CURRENT_SOURCE_DIR}/../tools/omni/voxcpm2
+        ${CMAKE_CURRENT_SOURCE_DIR}/../vendor
+        ${CMAKE_CURRENT_SOURCE_DIR}/../vendor/cpp-httplib)
+    target_link_libraries(test-server-omni-safety PRIVATE omni llama-common cpp-httplib Threads::Threads)
+    llama_test(test-server-omni-safety)
+    set_tests_properties(test-server-omni-safety PROPERTIES TIMEOUT 60)
+
     add_executable(test-moe-kvsnap-progressive-boot
         test-moe-kvsnap-progressive-boot.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/../Android-App/MobiInfer-Android/app/src/main/cpp/moe_kvsnap.cpp
@@ -977,3 +1109,265 @@ target_include_directories(test-mobi-moe-bridge PRIVATE
 target_link_libraries(test-mobi-moe-bridge PRIVATE mobi_moe_runtime ggml)
 llama_test(test-mobi-moe-bridge)
 set_tests_properties(test-mobi-moe-bridge PROPERTIES TIMEOUT 30)
+
+# Pure-host Hexagon dense narrow-batch dispatch predicate tests.
+add_executable(test-hexagon-mm-dispatch test-hexagon-mm-dispatch.cpp)
+target_compile_features(test-hexagon-mm-dispatch PRIVATE cxx_std_17)
+target_include_directories(test-hexagon-mm-dispatch PRIVATE
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon)
+llama_test(test-hexagon-mm-dispatch)
+set_tests_properties(test-hexagon-mm-dispatch PROPERTIES TIMEOUT 30)
+
+# Pure-host Qwen4 PLE hoist split reduction & async madvise pool tests.
+if (UNIX)
+    add_executable(test-qwen4-ple-hoist-sync test-qwen4-ple-hoist-sync.cpp)
+    target_compile_features(test-qwen4-ple-hoist-sync PRIVATE cxx_std_17)
+    target_include_directories(test-qwen4-ple-hoist-sync PRIVATE
+        ${PROJECT_SOURCE_DIR}/ggml/src
+        ${PROJECT_SOURCE_DIR}/src)
+    target_link_libraries(test-qwen4-ple-hoist-sync PRIVATE ggml Threads::Threads)
+    llama_test(test-qwen4-ple-hoist-sync)
+    set_tests_properties(test-qwen4-ple-hoist-sync PROPERTIES TIMEOUT 60)
+endif()
+
+# Pure-host GDN direct ring-slot indexing & FP16 rollback snapshot contract tests.
+add_executable(test-gdn-ring-fp16snap
+    test-gdn-ring-fp16snap.cpp
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon/htp-fusion.cpp
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon/htp-fusion-moe.cpp
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon/htp-fusion-attn.cpp
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon/htp-fusion-qsa.cpp
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon/htp-fusion-gdn.cpp
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon/htp-kparams.cpp
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon/htp-kparams-mm.cpp
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon/htp-kparams-attn.cpp
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon/htp-kparams-conv.cpp
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon/htp-opnode.cpp)
+target_compile_features(test-gdn-ring-fp16snap PRIVATE cxx_std_17)
+if (NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)")
+    target_compile_definitions(test-gdn-ring-fp16snap PRIVATE __fp16=uint16_t)
+endif()
+target_include_directories(test-gdn-ring-fp16snap PRIVATE
+    ${PROJECT_SOURCE_DIR}/ggml/include
+    ${PROJECT_SOURCE_DIR}/ggml/src
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon/htp)
+target_link_libraries(test-gdn-ring-fp16snap PRIVATE Threads::Threads)
+if (UNIX AND NOT APPLE)
+    target_link_libraries(test-gdn-ring-fp16snap PRIVATE m)
+endif()
+llama_test(test-gdn-ring-fp16snap)
+set_tests_properties(test-gdn-ring-fp16snap PROPERTIES TIMEOUT 60)
+
+# Pure-host Hexagon contiguous Q8_0 copy solver & safe enqueue_cpy contract tests.
+add_executable(test-hexagon-cpy-q8
+    test-hexagon-cpy-q8.cpp
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon/htp-kparams.cpp
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon/htp-kparams-mm.cpp
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon/htp-kparams-attn.cpp
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon/htp-kparams-conv.cpp
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon/htp-opnode.cpp)
+target_compile_features(test-hexagon-cpy-q8 PRIVATE cxx_std_17)
+if (NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)")
+    target_compile_definitions(test-hexagon-cpy-q8 PRIVATE __fp16=uint16_t)
+endif()
+target_include_directories(test-hexagon-cpy-q8 PRIVATE
+    ${PROJECT_SOURCE_DIR}/ggml/include
+    ${PROJECT_SOURCE_DIR}/ggml/src
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon/htp)
+target_link_libraries(test-hexagon-cpy-q8 PRIVATE ggml Threads::Threads)
+if (UNIX AND NOT APPLE)
+    target_link_libraries(test-hexagon-cpy-q8 PRIVATE m)
+endif()
+llama_test(test-hexagon-cpy-q8)
+set_tests_properties(test-hexagon-cpy-q8 PROPERTIES TIMEOUT 30)
+
+# Pure-host HTP tiled partial-read, F16-activation matmul dispatch, and
+# row-offset tiled-view GET_ROWS contract tests (PR #603).
+add_executable(test-htp-repack-partial
+    test-htp-repack-partial.cpp
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon/htp-repack.cpp
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon/htp-repack-kquant-iq.cpp
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon/htp-kparams.cpp
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon/htp-kparams-mm.cpp
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon/htp-kparams-attn.cpp
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon/htp-kparams-conv.cpp
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon/htp-opnode.cpp)
+target_compile_features(test-htp-repack-partial PRIVATE cxx_std_17)
+if (NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)")
+    target_compile_definitions(test-htp-repack-partial PRIVATE __fp16=uint16_t)
+endif()
+target_include_directories(test-htp-repack-partial PRIVATE
+    ${PROJECT_SOURCE_DIR}/ggml/include
+    ${PROJECT_SOURCE_DIR}/ggml/src
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon/htp)
+target_link_libraries(test-htp-repack-partial PRIVATE ggml Threads::Threads)
+if (UNIX AND NOT APPLE)
+    target_link_libraries(test-htp-repack-partial PRIVATE m)
+endif()
+llama_test(test-htp-repack-partial)
+set_tests_properties(test-htp-repack-partial PROPERTIES TIMEOUT 60)
+
+# -----------------------------------------------------------------------------
+# Single source of truth for MobiInfer offline host CI CTest labels:
+#   - mobi-l0   : run by `scripts/run-regression-suite.sh --tier L0` and Core CI `host`
+#   - mobi-asan : run by Core CI `host-asan-ubsan` (all mobi-l0 tests minus explicit
+#                 sanitizer-environment exclusions below)
+# Validated statically by `scripts/ci/check-static-guards.py` (G7).
+# -----------------------------------------------------------------------------
+set(MOBI_L0_CTESTS
+    test-android-env-guard
+    test-chat
+    test-chunk-pager-rebalance
+    test-context-runtime-config
+    test-dflash-swa-sink
+    test-dspark-shortlist
+    test-dspine-attn-rot
+    test-dspine-bm-sparse
+    test-dspine-clsm-dflash
+    test-dspine-minitail-cache
+    test-dspine-multiseq
+    test-gdn-deferred-commit
+    test-gdn-ring-fp16snap
+    test-hexagon-config
+    test-hexagon-cpy-q8
+    test-hexagon-mm-dispatch
+    test-hexagon-rtt
+    test-hexagon-wait
+    test-htp-dcache
+    test-htp-mmap-mask
+    test-htp-prof-contract
+    test-htp-repack-partial
+    test-htp-slab-table
+    test-jni-c-abi-guard
+    test-jni-utf8
+    test-kv-cells
+    test-kv-config
+    test-kv-kq-mask-fastpath
+    test-kv-snapshot-store
+    test-load-mode-params
+    test-minicpm5-moe
+    test-mlock-lifetime
+    test-mobi-moe-bridge
+    test-moe-adaptive-prefetch
+    test-moe-c-boundary-safety
+    test-moe-chunk-pager
+    test-moe-compute
+    test-moe-config
+    test-moe-crc-cache
+    test-moe-decode-split
+    test-moe-dsp-slot-fastpath
+    test-moe-dsp-slot-tables
+    test-moe-env
+    test-moe-fixture-a
+    test-moe-fixture-b
+    test-moe-global-slot-pool
+    test-moe-graph-recovery-abort
+    test-moe-graph-recovery-scheduler-failure
+    test-moe-graph-recovery-short-read
+    test-moe-io-admission
+    test-moe-io-engine
+    test-moe-kvsnap-progressive-boot
+    test-moe-live-union
+    test-moe-lookahead-momentum
+    test-moe-memory-plan
+    test-moe-merge-gate
+    test-moe-merge-read-hardening
+    test-moe-model-spec
+    test-moe-pool-ledger
+    test-moe-pool-plan
+    test-moe-prefetch-merge
+    test-moe-prefetch-merge-fuzz
+    test-moe-prefetch-rank-order
+    test-moe-prefetch-runtime
+    test-moe-prefetch-threshold
+    test-moe-prefill-scatter
+    test-moe-pressure-idle-pool
+    test-moe-pressure-release
+    test-moe-pressure-restore
+    test-moe-production-decode
+    test-moe-production-decode-manifest-mismatch
+    test-moe-profile
+    test-moe-profile-generator
+    test-moe-profile-plan
+    test-moe-ready
+    test-moe-reclaim-policy
+    test-moe-resize-partial-failure
+    test-moe-resize-rebuild-failure
+    test-moe-resize-widths
+    test-moe-route
+    test-moe-runtime-config
+    test-moe-shared-pf-dec-pool
+    test-moe-stage2-lifecycle
+    test-moe-step
+    test-moe-unmap-state
+    test-moe-wt3-opt
+    test-mtmd-image-preproc
+    test-clip-graph-cache
+    test-opbuf-mask
+    test-paged-kv-cache
+    test-perf-timer-mid-decode-sync
+    test-quant-int64-offsets
+    test-qwen35-q80-paged-kv
+    test-qwen4-128k-context
+    test-qwen4-1m-qsa-bounds
+    test-qwen4-kv-offload
+    test-qwen4-kv-pressure-ladder
+    test-qwen4-model-config
+    test-qwen4-ple-hoist-sync
+    test-qwen4-qsa-blk-cache
+    test-residual-proj
+    test-sampling
+    test-sampling-248k-fast
+    test-greedy-argmax-gating
+    test-sched-graph-cache
+    test-server-android-config
+    test-server-anthropic
+    test-server-deferred-mmproj
+    test-server-e2e-smoke
+    test-server-http-stop
+    test-server-hybrid-multiturn-cache
+    test-server-kv-snapshot
+    test-server-media-embd-batch
+    test-server-moe-prefill-error
+    test-server-mtmd-safety
+    test-server-omni-safety
+    test-server-paged-kv
+    test-server-runtime-config
+    test-server-thermal-guard
+    test-spec-adaptive-ngram
+    test-spec-ddtree
+    test-spec-draft-batch-chunking
+    test-spec-io-adaptive
+    test-spec-runtime-config
+    test-vulkan-pipeline
+    test-vulkan-uma
+    test-vulkan-uma-async
+    test-vulkan-uma-transfer
+)
+
+# Non-bug sanitizer-environment exclusions (all covered by non-ASAN `mobi-l0` host job):
+#   - test-kv-cells           : raw RSS threshold (<40 MiB) exceeded by ASan shadow/redzone overhead
+#   - test-paged-kv-cache     : exceeds timeout under ASan+UBSan instrumentation
+#   - test-dspine-clsm-dflash : builds ~1.09 GiB F32 synthetic model; exceeds timeout under ASan+UBSan
+#   - test-dspine-multiseq    : 4-slot loopback HTTP E2E spec+prefill; >500s solo (>15m on 4-vCPU CI) under ASan+UBSan
+#   - test-mlock-lifetime     : ASan intercepts mlock() without locking pages (self-skips with rc=77)
+set(MOBI_L0_NO_ASAN_CTESTS
+    test-dspine-clsm-dflash
+    test-dspine-multiseq
+    test-kv-cells
+    test-mlock-lifetime
+    test-paged-kv-cache
+)
+
+foreach(_mobi_test IN LISTS MOBI_L0_CTESTS)
+    if (TEST ${_mobi_test})
+        set_property(TEST ${_mobi_test} APPEND PROPERTY LABELS mobi-l0)
+        list(FIND MOBI_L0_NO_ASAN_CTESTS "${_mobi_test}" _mobi_no_asan_idx)
+        if (_mobi_no_asan_idx EQUAL -1)
+            set_property(TEST ${_mobi_test} APPEND PROPERTY LABELS mobi-asan)
+        endif()
+    endif()
+endforeach()

@@ -25,11 +25,16 @@ trap 'rm -rf "$TMP"' EXIT
     -I "$GGML_INC" -I "$GGML_SRC" -I "$HEX_DIR" -I "$HEX_DIR/htp" \
     -c "$HEX_DIR/htp-repack.cpp" -o "$TMP/htp-repack.o"
 
+"$CXX" -std=c++17 -O2 -Wall -Wextra -Werror -Wno-unused-function \
+    -DGGML_VERSION=\"test\" -DGGML_COMMIT=\"test\" -D__fp16=uint16_t \
+    -I "$GGML_INC" -I "$GGML_SRC" -I "$HEX_DIR" -I "$HEX_DIR/htp" \
+    -c "$HEX_DIR/htp-repack-kquant-iq.cpp" -o "$TMP/htp-repack-kquant-iq.o"
+
 "$CXX" -std=c++17 -O2 -Wall -Wextra -Werror \
     -DGGML_VERSION=\"test\" -DGGML_COMMIT=\"test\" -D__fp16=uint16_t \
     -I "$GGML_INC" -I "$GGML_SRC" -I "$HEX_DIR" -I "$HEX_DIR/htp" \
     "$HERE/test-repack-unaligned-k.cpp" \
-    "$TMP/htp-repack.o" "$TMP/ggml.o" "$TMP/ggml-quants.o" \
+    "$TMP/htp-repack.o" "$TMP/htp-repack-kquant-iq.o" "$TMP/ggml.o" "$TMP/ggml-quants.o" \
     -lm -lpthread \
     -o "$TMP/test-repack-unaligned-k"
 

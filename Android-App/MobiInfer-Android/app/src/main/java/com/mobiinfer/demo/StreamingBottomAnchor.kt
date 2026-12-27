@@ -159,38 +159,5 @@ internal class StreamingBottomAnchor(
         const val NO_TOKEN: Long = 0L
         const val DEFAULT_SETTLE_WINDOW_MS: Long = 600L
         const val DEFAULT_MAX_PINS_PER_WINDOW: Int = 16
-
-        /**
-         * Computes the `LinearLayoutManager.scrollToPositionWithOffset` offset
-         * that aligns the bottom of the last item flush with the RecyclerView's
-         * bottom content edge (`recyclerHeight - paddingBottom`).
-         *
-         * `LinearLayoutManager` places the item's top at `paddingTop + offset`:
-         * - When `lastItemHeight > availableHeight`, `offset < 0` so the tail
-         *   of a tall bubble sits flush with the bottom edge.
-         * - When `lastItemHeight < availableHeight`, `offset > 0` so the bottom
-         *   of a shorter bubble sits flush with the bottom edge while earlier
-         *   messages fill the viewport above (and if total content is shorter
-         *   than the viewport, `LinearLayoutManager.fixLayoutStartGap` clamps
-         *   item 0 cleanly to `paddingTop` with no top gap).
-         *
-         * Positive offsets must NOT be clamped to `0`: clamping to `0` snaps
-         * any item shorter than the viewport (including a Markdown table during
-         * its 1-frame `TableRowSpan` re-measure) up to the top of the screen.
-         *
-         * Returns `null` when either the viewport or the last item has not been
-         * measured yet (`<= 0`), signaling callers to fall back to
-         * `scrollToPosition(lastIndex)`.
-         */
-        fun computeBottomAnchorOffset(
-            recyclerHeight: Int,
-            paddingTop: Int,
-            paddingBottom: Int,
-            lastItemHeight: Int,
-        ): Int? {
-            val availableHeight = recyclerHeight - paddingTop - paddingBottom
-            if (availableHeight <= 0 || lastItemHeight <= 0) return null
-            return availableHeight - lastItemHeight
-        }
     }
 }

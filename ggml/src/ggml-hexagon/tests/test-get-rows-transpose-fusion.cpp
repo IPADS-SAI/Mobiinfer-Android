@@ -498,6 +498,35 @@ static int test_head_split_f16_and_concat_fusion() {
         }
     }
 
+    // 2b. Positive: Native Q8_0 GET_ROWS(Q8_0) -> RESHAPE -> PERMUTE(0,2,1,3) -> CPY(Q8_0) -> CONCAT(Q8_0, dim=1)
+    {
+        ggml_init_params p = { 4u * 1024u * 1024u, nullptr, true };
+        ggml_context * ctx = ggml_init(p);
+
+        ggml_tensor * k_raw = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 512, 8192);
+        ggml_tensor * cells = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 2048);
+        ggml_tensor * k_blk = ggml_new_tensor_3d(ctx, GGML_TYPE_Q8_0, 256, 7, 2);
+        ggml_tensor * gr    = ggml_get_rows(ctx, k_raw, cells);
+        ggml_tensor * k3    = ggml_reshape_3d(ctx, gr, 256, 2, 2048);
+        ggml_tensor * kp    = ggml_permute(ctx, k3, 0, 2, 1, 3);
+        ggml_tensor * kq8   = ggml_cast(ctx, kp, GGML_TYPE_Q8_0);
+        ggml_tensor * kcat  = ggml_concat(ctx, kq8, k_blk, 1);
+
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, kcat);
+
+        auto batch = solve_and_fuse(sess, gf);
+        CHECK(batch.size() == 1, "head-split-q8_0+concat should fuse 3->1 (got %zu)", batch.size());
+        const auto * kpar = batch[0].kparams<htp_get_rows_kernel_params>();
+        CHECK(kpar->kernel_type == HTP_GET_ROWS_KERNEL_HEAD_SPLIT_Q8_0, "expected HEAD_SPLIT_Q8_0 kernel");
+        CHECK((kpar->flags & HTP_GET_ROWS_FLAG_HEAD_SPLIT_CONCAT) != 0u, "expected CONCAT flag set");
+        CHECK(batch[0].inputs.size() == 3 && batch[0].inputs[2] == k_blk && batch[0].dst() == kcat,
+              "3-input fused Q8_0 concat wiring mismatch");
+        std::printf("  PASS: head-split-q8_0+concat fused 3->1 (nhvx=%u, chunk=%u)\n",
+                    kpar->n_hvx, kpar->pool_ratio);
+        ggml_free(ctx);
+    }
+
     // 3. Negative guards: multi-use kf16 must NOT absorb CONCAT; overlap with src_tail/src0 must NOT fuse; wrong concat dim; bitmask off
     {
         ggml_init_params p = { 4u * 1024u * 1024u, nullptr, true };

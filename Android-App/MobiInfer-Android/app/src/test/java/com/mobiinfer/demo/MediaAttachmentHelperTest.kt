@@ -557,4 +557,65 @@ class MediaAttachmentHelperTest {
         assertTrue(planHeicRotated.needsTransform)
         assertEquals(MediaAttachmentHelper.EXIF_ORIENTATION_ROTATE_270, planHeicRotated.exifOrientation)
     }
+
+    @Test
+    fun packArgbToRgbPreservesExactChannelOrderAndDropsAlpha() {
+        val pixels = intArrayOf(
+            0xFF112233.toInt(),
+            0x00445566,
+            0x80AABBCC.toInt(),
+            0x7F01FE80,
+            0xFF000000.toInt(),
+            0xFFFFFFFF.toInt(),
+        )
+        val rgb = MediaAttachmentHelper.packArgbToRgb(pixels, width = 3, height = 2)
+        val expected = byteArrayOf(
+            0x11, 0x22, 0x33,
+            0x44, 0x55, 0x66,
+            0xAA.toByte(), 0xBB.toByte(), 0xCC.toByte(),
+            0x01, 0xFE.toByte(), 0x80.toByte(),
+            0x00, 0x00, 0x00,
+            0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(),
+        )
+        assertEquals(expected.size, rgb.size)
+        for (i in expected.indices) {
+            assertEquals("RGB byte mismatch at index $i", expected[i], rgb[i])
+        }
+
+        // Strip-wise packing matches single-shot packing byte-for-byte.
+        val striped = ByteArray(expected.size)
+        MediaAttachmentHelper.packArgbRowSliceToRgb(pixels.copyOfRange(0, 3), 3, striped, 0)
+        MediaAttachmentHelper.packArgbRowSliceToRgb(pixels.copyOfRange(3, 6), 3, striped, 9)
+        for (i in expected.indices) {
+            assertEquals("Striped RGB mismatch at index $i", expected[i], striped[i])
+        }
+    }
+
+    @Test
+    fun directRgbPolicyActivatesOnlyForReencodeWithDirectPreference() {
+        assertTrue(
+            MediaAttachmentHelper.shouldExtractDirectRgb(
+                MediaAttachmentHelper.ImageEncodeAction.REENCODE_JPEG,
+                preferRawRgb = true,
+            ),
+        )
+        assertFalse(
+            MediaAttachmentHelper.shouldExtractDirectRgb(
+                MediaAttachmentHelper.ImageEncodeAction.REENCODE_JPEG,
+                preferRawRgb = false,
+            ),
+        )
+        assertFalse(
+            MediaAttachmentHelper.shouldExtractDirectRgb(
+                MediaAttachmentHelper.ImageEncodeAction.PASSTHROUGH_RAW,
+                preferRawRgb = true,
+            ),
+        )
+        assertFalse(
+            MediaAttachmentHelper.shouldExtractDirectRgb(
+                MediaAttachmentHelper.ImageEncodeAction.PASSTHROUGH_RAW,
+                preferRawRgb = false,
+            ),
+        )
+    }
 }

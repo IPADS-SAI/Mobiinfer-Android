@@ -42,6 +42,9 @@ class ModelAdapter(
 
     companion object {
         private const val PAYLOAD_UNCENSORED_STATE = "uncensored_state"
+
+        internal fun shouldCommitSelectionOnClick(model: ModelInfo, rowState: ModelRowState): Boolean =
+            !model.retired || rowState == ModelRowState.READY
     }
 
     private var families: List<ModelFamilyGroup> = emptyList()
@@ -73,6 +76,9 @@ class ModelAdapter(
         val btnResume: MaterialButton = itemView.findViewById(R.id.btn_model_resume)
         val btnDelete: MaterialButton = itemView.findViewById(R.id.btn_model_delete)
         var boundModelId: String? = null
+        var boundChipFamilyId: String? = null
+        var boundTierIds: List<String> = emptyList()
+        val tierChipViews = ArrayList<Chip>()
         var activeUncensoredContainer: View? = null
         var activeUncensoredLabel: TextView? = null
         var activeUncensoredTrack: View? = null
@@ -164,18 +170,29 @@ class ModelAdapter(
         bindTierChips(holder, group, activeTier, pillState)
 
         val isSelected = activeTier.id == currentSelectedId
+        val isReadyActive = !activeTier.retired && ui.state == ModelRowState.READY
         holder.card.isSelected = isSelected
-        val bgColor = ContextCompat.getColor(
-            ctx,
-            if (isSelected) R.color.settings_card_selected_surface else R.color.settings_card_surface,
-        )
-        val strokeColor = ContextCompat.getColor(
-            ctx,
-            if (isSelected) R.color.primary else R.color.settings_card_stroke,
-        )
-        holder.card.setCardBackgroundColor(bgColor)
-        holder.card.strokeColor = strokeColor
-        holder.card.strokeWidth = ((if (isSelected) 1.5f else 1f) * density).toInt().coerceAtLeast(1)
+        // Keep downloaded and deprecated cards on the clean neutral card surface
+        // (never flood the whole card green or yellow); distinguish downloaded models
+        // with a soft lavender border and compact lavender badge harmonized with @color/primary.
+        val bgColorRes = if (isSelected) {
+            R.color.settings_card_selected_surface
+        } else {
+            R.color.settings_card_surface
+        }
+        val strokeColorRes = when {
+            isSelected -> R.color.primary
+            isReadyActive -> R.color.settings_card_ready_stroke
+            else -> R.color.settings_card_stroke
+        }
+        val strokeWidthDp = when {
+            isSelected -> 1.5f
+            isReadyActive -> 1.2f
+            else -> 1f
+        }
+        holder.card.setCardBackgroundColor(ContextCompat.getColor(ctx, bgColorRes))
+        holder.card.strokeColor = ContextCompat.getColor(ctx, strokeColorRes)
+        holder.card.strokeWidth = (strokeWidthDp * density).toInt().coerceAtLeast(1)
         holder.ivSelected.setImageResource(
             if (isSelected) R.drawable.ic_radio_on else R.drawable.ic_radio_off
         )
@@ -203,6 +220,7 @@ class ModelAdapter(
             } else {
                 ctx.getString(R.string.model_retired_incomplete_state)
             }
+            applyStateBadgeStyle(holder.tvState, StateBadgeStyle.WARN)
             holder.btnDownload.visibility = View.GONE
             holder.btnPause.visibility = View.GONE
             holder.btnResume.visibility = View.GONE
@@ -212,6 +230,7 @@ class ModelAdapter(
                 ModelRowState.NOT_DOWNLOADED -> {
                     holder.tvState.text = ""
                     holder.tvState.visibility = View.INVISIBLE
+                    applyStateBadgeStyle(holder.tvState, StateBadgeStyle.PLAIN)
                     holder.btnDownload.setText(R.string.model_download_confirm)
                     holder.btnDownload.visibility = View.VISIBLE
                     holder.btnPause.visibility = View.GONE
@@ -221,6 +240,7 @@ class ModelAdapter(
                 ModelRowState.DOWNLOADING -> {
                     holder.tvState.visibility = View.VISIBLE
                     holder.tvState.text = ui.message ?: ctx.getString(R.string.status_downloading)
+                    applyStateBadgeStyle(holder.tvState, StateBadgeStyle.PLAIN)
                     holder.btnDownload.visibility = View.GONE
                     holder.btnPause.visibility = View.VISIBLE
                     holder.btnResume.visibility = View.GONE
@@ -232,6 +252,7 @@ class ModelAdapter(
                         R.string.model_paused_progress,
                         (ui.fraction * 100f).toInt().coerceIn(0, 100)
                     )
+                    applyStateBadgeStyle(holder.tvState, StateBadgeStyle.PLAIN)
                     holder.btnDownload.visibility = View.GONE
                     holder.btnPause.visibility = View.GONE
                     holder.btnResume.visibility = View.VISIBLE
@@ -239,7 +260,8 @@ class ModelAdapter(
                 }
                 ModelRowState.READY -> {
                     holder.tvState.visibility = View.VISIBLE
-                    holder.tvState.text = ctx.getString(R.string.model_ready_state)
+                    holder.tvState.text = "\u2713 ${ctx.getString(R.string.model_ready_state)}"
+                    applyStateBadgeStyle(holder.tvState, StateBadgeStyle.READY)
                     holder.btnDownload.visibility = View.GONE
                     holder.btnPause.visibility = View.GONE
                     holder.btnResume.visibility = View.GONE
@@ -248,6 +270,7 @@ class ModelAdapter(
                 ModelRowState.UPDATE_AVAILABLE -> {
                     holder.tvState.visibility = View.VISIBLE
                     holder.tvState.text = ctx.getString(R.string.model_update_available_state)
+                    applyStateBadgeStyle(holder.tvState, StateBadgeStyle.WARN)
                     holder.btnDownload.setText(R.string.model_update_confirm)
                     holder.btnDownload.visibility = View.VISIBLE
                     holder.btnPause.visibility = View.GONE
@@ -264,19 +287,12 @@ class ModelAdapter(
         holder.itemView.setOnClickListener {
             val clickedPos = holder.bindingAdapterPosition
             if (clickedPos == RecyclerView.NO_POSITION) return@setOnClickListener
-            if (activeTier.retired && ui.state != ModelRowState.READY) {
+            if (!shouldCommitSelectionOnClick(activeTier, ui.state)) {
                 onModelSelected(activeTier)
                 return@setOnClickListener
             }
             if (activeTier.id != currentSelectedId) {
-                val oldFamilyIdx = familyIndexOf(currentSelectedId)
-                currentSelectedId = activeTier.id
-                userPinnedTierByFamily[group.familyId] = activeTier.id
-                if (oldFamilyIdx >= 0 && oldFamilyIdx != clickedPos) {
-                    notifyItemChanged(oldFamilyIdx)
-                }
-                notifyItemChanged(clickedPos)
-                onModelSelected(activeTier)
+                selectTierAtPosition(clickedPos, group, activeTier)
             }
         }
 
@@ -471,14 +487,8 @@ class ModelAdapter(
         pillState: UncensoredPillVisualState,
     ) {
         val chipGroup = holder.chipGroupTiers
-        holder.activeUncensoredThumb?.animate()?.cancel()
-        holder.activeUncensoredContainer = null
-        holder.activeUncensoredLabel = null
-        holder.activeUncensoredTrack = null
-        holder.activeUncensoredThumb = null
-        chipGroup.removeAllViews()
-
         if (!ModelCardUncensoredState.shouldShowTierChipGroup(group.isMultiTier, pillState)) {
+            clearTierChips(holder)
             chipGroup.visibility = View.GONE
             holder.lastUncensoredFamilyKey = null
             holder.lastUncensoredState = UncensoredPillVisualState.HIDDEN
@@ -486,74 +496,97 @@ class ModelAdapter(
         }
         chipGroup.visibility = View.VISIBLE
 
-        if (group.isMultiTier) {
-            val ctx = holder.itemView.context
-            val density = ctx.resources.displayMetrics.density
-            val activeBg = ColorStateList.valueOf(ContextCompat.getColor(ctx, R.color.primary_container))
-            val activeText = ContextCompat.getColor(ctx, R.color.settings_uncensored_on_text)
-            val activeStroke = ColorStateList.valueOf(ContextCompat.getColor(ctx, R.color.primary))
-            val inactiveBg = ColorStateList.valueOf(ContextCompat.getColor(ctx, R.color.settings_card_surface))
-            val inactiveText = ContextCompat.getColor(ctx, R.color.settings_text_secondary)
-            val inactiveStroke = ColorStateList.valueOf(ContextCompat.getColor(ctx, R.color.settings_chip_stroke))
+        val ctx = holder.itemView.context
+        val density = ctx.resources.displayMetrics.density
+        val palette = ChipPalette.fromContext(ctx)
+        val wantChips = group.isMultiTier
+        val wantPill = pillState != UncensoredPillVisualState.HIDDEN
+        val tierIds = if (wantChips) group.tiers.map { it.id } else emptyList()
 
-            for (tier in group.tiers) {
-                val tierState = states[tier.id]?.state ?: ModelRowState.NOT_DOWNLOADED
-                val baseLabel = ModelFamilyGroup.resolveTierLabel(ctx, tier)
-                val isActive = tier.id == activeTier.id
+        // Reuse existing Chip views and the inline Uncensored mini-switch in place
+        // whenever the bound family/tier structure is unchanged. Destroying and
+        // re-adding Material Chips via removeAllViews() triggers a 1-frame over-wide
+        // remeasurement/wrap jitter inside ChipGroup on every selection tap.
+        val canReuseChips = if (wantChips) {
+            holder.boundChipFamilyId == group.familyId &&
+                holder.boundTierIds == tierIds &&
+                holder.tierChipViews.size == group.tiers.size &&
+                holder.tierChipViews.all { it.parent === chipGroup }
+        } else {
+            holder.boundChipFamilyId == group.familyId &&
+                holder.boundTierIds.isEmpty() &&
+                holder.tierChipViews.isEmpty()
+        }
 
-                val chip = Chip(ctx).apply {
-                    text = ModelFamilyGroup.formatChipLabel(baseLabel, tierState)
-                    textSize = 11.5f
-                    isCheckable = false
-                    isCloseIconVisible = false
-                    setEnsureMinTouchTargetSize(false)
-                    includeFontPadding = false
-                    chipMinHeight = kotlin.math.round(32f * density)
-                    shapeAppearanceModel = shapeAppearanceModel.toBuilder()
-                        .setAllCornerSizes(9f * density)
-                        .build()
-                    chipStartPadding = 9f * density
-                    chipEndPadding = 9f * density
-                    textStartPadding = 2f * density
-                    textEndPadding = 2f * density
-                    if (isActive) {
-                        chipBackgroundColor = activeBg
-                        setTextColor(activeText)
-                        chipStrokeColor = activeStroke
-                        chipStrokeWidth = kotlin.math.round(1.2f * density).coerceAtLeast(1f)
-                        setTypeface(typeface, Typeface.BOLD)
-                    } else {
-                        chipBackgroundColor = inactiveBg
-                        setTextColor(inactiveText)
-                        chipStrokeColor = inactiveStroke
-                        chipStrokeWidth = kotlin.math.round(1f * density).coerceAtLeast(1f)
-                        setTypeface(null, Typeface.NORMAL)
-                    }
-                    setOnClickListener {
-                        val clickedPos = holder.bindingAdapterPosition
-                        if (clickedPos == RecyclerView.NO_POSITION) return@setOnClickListener
-                        val clickedState = states[tier.id]?.state ?: ModelRowState.NOT_DOWNLOADED
-                        userPinnedTierByFamily[group.familyId] = tier.id
-                        val isInstalled = clickedState == ModelRowState.READY ||
-                            clickedState == ModelRowState.UPDATE_AVAILABLE
-                        if (isInstalled && tier.id != currentSelectedId) {
-                            val oldFamilyIdx = familyIndexOf(currentSelectedId)
-                            currentSelectedId = tier.id
-                            if (oldFamilyIdx >= 0 && oldFamilyIdx != clickedPos) {
-                                notifyItemChanged(oldFamilyIdx)
-                            }
-                            notifyItemChanged(clickedPos)
-                            onModelSelected(tier)
-                        } else if (tier.id != activeTier.id) {
-                            notifyItemChanged(clickedPos)
-                        }
-                    }
+        if (canReuseChips) {
+            if (wantChips) {
+                group.tiers.forEachIndexed { index, tier ->
+                    bindTierChip(
+                        chip = holder.tierChipViews[index],
+                        holder = holder,
+                        group = group,
+                        tier = tier,
+                        activeTier = activeTier,
+                        density = density,
+                        palette = palette,
+                    )
                 }
+            }
+            if (wantPill) {
+                val container = holder.activeUncensoredContainer
+                val label = holder.activeUncensoredLabel
+                val track = holder.activeUncensoredTrack
+                val thumb = holder.activeUncensoredThumb
+                if (container != null &&
+                    label != null &&
+                    track != null &&
+                    thumb != null &&
+                    container.parent === chipGroup
+                ) {
+                    bindUncensoredMiniSwitchViews(
+                        holder = holder,
+                        container = container,
+                        label = label,
+                        track = track,
+                        thumb = thumb,
+                        group = group,
+                        activeTier = activeTier,
+                        pillState = pillState,
+                        isInPlace = true,
+                    )
+                } else {
+                    appendUncensoredMiniSwitch(holder, chipGroup, group, activeTier, pillState)
+                }
+            } else {
+                removeUncensoredMiniSwitch(holder)
+                holder.lastUncensoredFamilyKey = null
+                holder.lastUncensoredState = UncensoredPillVisualState.HIDDEN
+            }
+            return
+        }
+
+        clearTierChips(holder)
+        holder.boundChipFamilyId = group.familyId
+        holder.boundTierIds = tierIds
+
+        if (wantChips) {
+            for (tier in group.tiers) {
+                val chip = createTierChip(ctx, density)
+                bindTierChip(
+                    chip = chip,
+                    holder = holder,
+                    group = group,
+                    tier = tier,
+                    activeTier = activeTier,
+                    density = density,
+                    palette = palette,
+                )
+                holder.tierChipViews.add(chip)
                 chipGroup.addView(chip)
             }
         }
 
-        if (pillState != UncensoredPillVisualState.HIDDEN) {
+        if (wantPill) {
             appendUncensoredMiniSwitch(holder, chipGroup, group, activeTier, pillState)
         } else {
             holder.lastUncensoredFamilyKey = null
@@ -561,13 +594,195 @@ class ModelAdapter(
         }
     }
 
-    override fun onViewRecycled(holder: ViewHolder) {
-        if (holder === progressHolder) progressHolder = null
+    private class ChipPalette(
+        val activeBg: ColorStateList,
+        val activeText: Int,
+        val activeStroke: ColorStateList,
+        val inactiveBg: ColorStateList,
+        val inactiveText: Int,
+        val inactiveStroke: ColorStateList,
+        val readyActiveBg: ColorStateList,
+        val readyInactiveBg: ColorStateList,
+        val readyText: Int,
+        val readyActiveStroke: ColorStateList,
+        val readyInactiveStroke: ColorStateList,
+        val warnActiveBg: ColorStateList,
+        val warnInactiveBg: ColorStateList,
+        val warnText: Int,
+        val warnActiveStroke: ColorStateList,
+        val warnInactiveStroke: ColorStateList,
+    ) {
+        companion object {
+            fun fromContext(ctx: android.content.Context): ChipPalette = ChipPalette(
+                activeBg = ColorStateList.valueOf(ContextCompat.getColor(ctx, R.color.primary_container)),
+                activeText = ContextCompat.getColor(ctx, R.color.settings_uncensored_on_text),
+                activeStroke = ColorStateList.valueOf(ContextCompat.getColor(ctx, R.color.primary)),
+                inactiveBg = ColorStateList.valueOf(ContextCompat.getColor(ctx, R.color.settings_card_surface)),
+                inactiveText = ContextCompat.getColor(ctx, R.color.settings_text_secondary),
+                inactiveStroke = ColorStateList.valueOf(ContextCompat.getColor(ctx, R.color.settings_chip_stroke)),
+                readyActiveBg = ColorStateList.valueOf(ContextCompat.getColor(ctx, R.color.settings_ready_chip_active_bg)),
+                readyInactiveBg = ColorStateList.valueOf(ContextCompat.getColor(ctx, R.color.settings_ready_badge_bg)),
+                readyText = ContextCompat.getColor(ctx, R.color.settings_ready_badge_text),
+                readyActiveStroke = ColorStateList.valueOf(ContextCompat.getColor(ctx, R.color.settings_ready_chip_active_stroke)),
+                readyInactiveStroke = ColorStateList.valueOf(ContextCompat.getColor(ctx, R.color.settings_ready_badge_stroke)),
+                warnActiveBg = ColorStateList.valueOf(ContextCompat.getColor(ctx, R.color.settings_retired_chip_active_bg)),
+                warnInactiveBg = ColorStateList.valueOf(ContextCompat.getColor(ctx, R.color.settings_retired_badge_bg)),
+                warnText = ContextCompat.getColor(ctx, R.color.settings_retired_badge_text),
+                warnActiveStroke = ColorStateList.valueOf(ContextCompat.getColor(ctx, R.color.settings_retired_chip_active_stroke)),
+                warnInactiveStroke = ColorStateList.valueOf(ContextCompat.getColor(ctx, R.color.settings_retired_badge_stroke)),
+            )
+        }
+    }
+
+    private fun createTierChip(ctx: android.content.Context, density: Float): Chip =
+        Chip(ctx).apply {
+            isCheckable = false
+            isCloseIconVisible = false
+            setEnsureMinTouchTargetSize(false)
+            includeFontPadding = false
+            chipMinHeight = kotlin.math.round(32f * density)
+            shapeAppearanceModel = shapeAppearanceModel.toBuilder()
+                .setAllCornerSizes(9f * density)
+                .build()
+            chipStartPadding = 9f * density
+            chipEndPadding = 9f * density
+            textStartPadding = 2f * density
+            textEndPadding = 2f * density
+            textSize = 11.5f
+        }
+
+    private fun bindTierChip(
+        chip: Chip,
+        holder: ViewHolder,
+        group: ModelFamilyGroup,
+        tier: ModelInfo,
+        activeTier: ModelInfo,
+        density: Float,
+        palette: ChipPalette,
+    ) {
+        val ctx = holder.itemView.context
+        val tierState = states[tier.id]?.state ?: ModelRowState.NOT_DOWNLOADED
+        val baseLabel = ModelFamilyGroup.resolveTierLabel(ctx, tier)
+        val formattedLabel = ModelFamilyGroup.formatChipLabel(baseLabel, tierState)
+        val isActive = tier.id == activeTier.id
+        val isSelectedTier = tier.id == currentSelectedId
+        val isWarnTier = tier.retired || tierState == ModelRowState.UPDATE_AVAILABLE
+        val isReadyTier = !tier.retired && tierState == ModelRowState.READY
+
+        if (chip.text?.toString() != formattedLabel) {
+            chip.text = formattedLabel
+        }
+        when {
+            isWarnTier && isSelectedTier -> {
+                chip.chipBackgroundColor = palette.warnActiveBg
+                chip.setTextColor(palette.warnText)
+                chip.chipStrokeColor = palette.warnActiveStroke
+                chip.chipStrokeWidth = kotlin.math.round(1.4f * density).coerceAtLeast(1f)
+                chip.setTypeface(null, Typeface.BOLD)
+            }
+            isWarnTier -> {
+                chip.chipBackgroundColor = palette.warnInactiveBg
+                chip.setTextColor(palette.warnText)
+                chip.chipStrokeColor = palette.warnInactiveStroke
+                chip.chipStrokeWidth = kotlin.math.round(1f * density).coerceAtLeast(1f)
+                chip.setTypeface(null, if (isActive) Typeface.BOLD else Typeface.NORMAL)
+            }
+            isReadyTier && isSelectedTier -> {
+                chip.chipBackgroundColor = palette.readyActiveBg
+                chip.setTextColor(palette.readyText)
+                chip.chipStrokeColor = palette.readyActiveStroke
+                chip.chipStrokeWidth = kotlin.math.round(1.4f * density).coerceAtLeast(1f)
+                chip.setTypeface(null, Typeface.BOLD)
+            }
+            isReadyTier -> {
+                chip.chipBackgroundColor = palette.readyInactiveBg
+                chip.setTextColor(palette.readyText)
+                chip.chipStrokeColor = palette.readyInactiveStroke
+                chip.chipStrokeWidth = kotlin.math.round(1f * density).coerceAtLeast(1f)
+                chip.setTypeface(null, if (isActive) Typeface.BOLD else Typeface.NORMAL)
+            }
+            isSelectedTier -> {
+                chip.chipBackgroundColor = palette.activeBg
+                chip.setTextColor(palette.activeText)
+                chip.chipStrokeColor = palette.activeStroke
+                chip.chipStrokeWidth = kotlin.math.round(1.2f * density).coerceAtLeast(1f)
+                chip.setTypeface(null, Typeface.BOLD)
+            }
+            isActive -> {
+                chip.chipBackgroundColor = palette.activeBg
+                chip.setTextColor(palette.activeText)
+                chip.chipStrokeColor = palette.inactiveStroke
+                chip.chipStrokeWidth = kotlin.math.round(1f * density).coerceAtLeast(1f)
+                chip.setTypeface(null, Typeface.BOLD)
+            }
+            else -> {
+                chip.chipBackgroundColor = palette.inactiveBg
+                chip.setTextColor(palette.inactiveText)
+                chip.chipStrokeColor = palette.inactiveStroke
+                chip.chipStrokeWidth = kotlin.math.round(1f * density).coerceAtLeast(1f)
+                chip.setTypeface(null, Typeface.NORMAL)
+            }
+        }
+        chip.setOnClickListener {
+            val clickedPos = holder.bindingAdapterPosition
+            if (clickedPos == RecyclerView.NO_POSITION) return@setOnClickListener
+            val clickedState = states[tier.id]?.state ?: ModelRowState.NOT_DOWNLOADED
+            if (!shouldCommitSelectionOnClick(tier, clickedState)) {
+                userPinnedTierByFamily[group.familyId] = tier.id
+                if (tier.id != activeTier.id) {
+                    notifyItemChanged(clickedPos)
+                }
+                onModelSelected(tier)
+                return@setOnClickListener
+            }
+            if (tier.id != currentSelectedId) {
+                selectTierAtPosition(clickedPos, group, tier)
+            } else if (tier.id != activeTier.id) {
+                userPinnedTierByFamily[group.familyId] = tier.id
+                notifyItemChanged(clickedPos)
+            }
+        }
+    }
+
+    private fun selectTierAtPosition(clickedPos: Int, group: ModelFamilyGroup, tier: ModelInfo) {
+        val oldFamilyIdx = familyIndexOf(currentSelectedId)
+        currentSelectedId = tier.id
+        userPinnedTierByFamily[group.familyId] = tier.id
+        if (oldFamilyIdx >= 0 && oldFamilyIdx != clickedPos) {
+            notifyItemChanged(oldFamilyIdx)
+        }
+        notifyItemChanged(clickedPos)
+        onModelSelected(tier)
+    }
+
+    private fun removeUncensoredMiniSwitch(holder: ViewHolder) {
+        holder.activeUncensoredThumb?.animate()?.cancel()
+        holder.activeUncensoredContainer?.let { container ->
+            if (container.parent === holder.chipGroupTiers) {
+                holder.chipGroupTiers.removeView(container)
+            }
+        }
+        holder.activeUncensoredContainer = null
+        holder.activeUncensoredLabel = null
+        holder.activeUncensoredTrack = null
+        holder.activeUncensoredThumb = null
+    }
+
+    private fun clearTierChips(holder: ViewHolder) {
         holder.activeUncensoredThumb?.animate()?.cancel()
         holder.activeUncensoredContainer = null
         holder.activeUncensoredLabel = null
         holder.activeUncensoredTrack = null
         holder.activeUncensoredThumb = null
+        holder.tierChipViews.clear()
+        holder.boundChipFamilyId = null
+        holder.boundTierIds = emptyList()
+        holder.chipGroupTiers.removeAllViews()
+    }
+
+    override fun onViewRecycled(holder: ViewHolder) {
+        if (holder === progressHolder) progressHolder = null
+        clearTierChips(holder)
         holder.boundModelId = null
         holder.lastUncensoredFamilyKey = null
         holder.lastUncensoredState = null
@@ -685,6 +900,38 @@ class ModelAdapter(
                 holder.progress.setProgressCompat((fraction * 100f).toInt().coerceIn(0, 100), false)
                 holder.tvState.visibility = View.VISIBLE
                 holder.tvState.text = message ?: holder.itemView.context.getString(R.string.status_downloading)
+                applyStateBadgeStyle(holder.tvState, StateBadgeStyle.PLAIN)
+            }
+        }
+    }
+
+    private enum class StateBadgeStyle { PLAIN, READY, WARN }
+
+    private fun applyStateBadgeStyle(tv: TextView, style: StateBadgeStyle) {
+        val ctx = tv.context
+        val density = ctx.resources.displayMetrics.density
+        when (style) {
+            StateBadgeStyle.PLAIN -> {
+                tv.background = null
+                tv.setPadding(0, 0, 0, 0)
+                tv.setTextColor(ContextCompat.getColor(ctx, R.color.settings_text_secondary))
+                tv.setTypeface(null, Typeface.NORMAL)
+            }
+            StateBadgeStyle.READY -> {
+                val padH = kotlin.math.round(9f * density).toInt()
+                val padV = kotlin.math.round(3.5f * density).toInt()
+                tv.setBackgroundResource(R.drawable.bg_ready_badge)
+                tv.setPadding(padH, padV, padH, padV)
+                tv.setTextColor(ContextCompat.getColor(ctx, R.color.settings_ready_badge_text))
+                tv.setTypeface(null, Typeface.BOLD)
+            }
+            StateBadgeStyle.WARN -> {
+                val padH = kotlin.math.round(9f * density).toInt()
+                val padV = kotlin.math.round(3.5f * density).toInt()
+                tv.setBackgroundResource(R.drawable.bg_warn_badge)
+                tv.setPadding(padH, padV, padH, padV)
+                tv.setTextColor(ContextCompat.getColor(ctx, R.color.settings_retired_badge_text))
+                tv.setTypeface(null, Typeface.BOLD)
             }
         }
     }
