@@ -7,6 +7,8 @@
 #include "llama-memory.h"
 #include "llama-qwen4-kv-streamer.h"
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <mutex>
 #include <string>
@@ -294,6 +296,27 @@ public:
     int32_t       get_attn_rot_v_n() const;
     const float * get_attn_rot_hadamard(int64_t n_rot) const;
     uint32_t      get_kv_alloc_size() const { return get_alloc_size(); }
+    uint64_t      get_edit_gen() const { return edit_gen; }
+    // True iff any KV mutation since `since_gen` could have modified or removed cells
+    // belonging to `seq_id` at positions <= `max_pos` (conservative on ring overflow).
+    bool          has_edit_since(uint64_t since_gen, llama_seq_id seq_id, llama_pos max_pos) const {
+        if (edit_gen == since_gen) {
+            return false;
+        }
+        if (edit_gen < since_gen || (edit_gen - since_gen) > k_edit_ring_size) {
+            return true;
+        }
+        for (uint64_t g = since_gen + 1; g <= edit_gen; ++g) {
+            const auto & ev = edit_ring[(size_t) (g % k_edit_ring_size)];
+            if (ev.gen != g) {
+                return true;
+            }
+            if ((ev.seq_id < 0 || ev.seq_id == seq_id) && ev.p0 <= max_pos) {
+                return true;
+            }
+        }
+        return false;
+    }
     uint32_t      get_seq_stream(llama_seq_id seq_id) const {
         return (seq_id >= 0 && (size_t) seq_id < seq_to_stream.size()) ? seq_to_stream[seq_id] : 0u;
     }
@@ -458,6 +481,20 @@ private:
     bool     evicted   = false;
     uint64_t buf_gen   = 0;
     uint64_t clear_gen = 0;
+
+    struct kv_edit_event {
+        uint64_t     gen    = 0;
+        llama_seq_id seq_id = -1; // -1 = all sequences
+        llama_pos    p0     = 0;  // lowest affected position
+    };
+    static constexpr size_t                     k_edit_ring_size = 64;
+    uint64_t                                    edit_gen         = 0;
+    std::array<kv_edit_event, k_edit_ring_size> edit_ring        = {};
+
+    void record_edit(llama_seq_id seq_id, llama_pos p0) {
+        const uint64_t g = ++edit_gen;
+        edit_ring[(size_t) (g % k_edit_ring_size)] = { g, seq_id, std::max<llama_pos>(0, p0) };
+    }
 
     // Active Flash KV Streaming state (1 shared backend staging layer split into K + V buffers
     // so each stays <= 544 MiB at 1M Q8_0 below Hexagon's 1 GiB static mbuf ceiling,

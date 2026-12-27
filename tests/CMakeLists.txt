@@ -209,6 +209,8 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     set_tests_properties(test-dflash-swa-sink PROPERTIES TIMEOUT 180)
     llama_build_and_test(test-dspine-clsm-dflash.cpp)
     set_tests_properties(test-dspine-clsm-dflash PROPERTIES TIMEOUT 600)
+    llama_build_and_test(test-dspine-bm-sparse.cpp)
+    set_tests_properties(test-dspine-bm-sparse PROPERTIES TIMEOUT 120)
     llama_build_and_test(test-dspine-minitail-cache.cpp)
     set_tests_properties(test-dspine-minitail-cache PROPERTIES TIMEOUT 360)
     llama_build_and_test(test-dspine-attn-rot.cpp)
@@ -1199,6 +1201,7 @@ set(MOBI_L0_CTESTS
     test-dflash-swa-sink
     test-dspark-shortlist
     test-dspine-attn-rot
+    test-dspine-bm-sparse
     test-dspine-clsm-dflash
     test-dspine-minitail-cache
     test-dspine-multiseq

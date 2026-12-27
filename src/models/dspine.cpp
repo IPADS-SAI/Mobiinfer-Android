@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <vector>
 
@@ -195,6 +196,81 @@ int32_t resolve_dspine_gdn_lid0(const std::vector<int32_t> & gdn_target_layers) 
     }
     return 34;
 }
+
+bool dspine_model_uses_gdn(const llama_model & model) {
+    for (int32_t m : model.dspine.gdn_modes) {
+        if (m > 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void dspine_resolve_target_memory(
+        const llama_memory_i          * mem,
+        const llama_kv_cache         *& out_kv,
+        const llama_memory_recurrent *& out_recr,
+        bool                          & out_has_hybrid_idx) {
+    out_kv             = nullptr;
+    out_recr           = nullptr;
+    out_has_hybrid_idx = false;
+    if (mem == nullptr) {
+        return;
+    }
+    if (auto * mem_hyb = dynamic_cast<const llama_memory_hybrid *>(mem)) {
+        out_has_hybrid_idx = (dynamic_cast<const llama_memory_hybrid_idx *>(mem_hyb) != nullptr);
+        out_kv   = mem_hyb->get_mem_attn();
+        out_recr = mem_hyb->get_mem_recr();
+    } else if (auto * mem_kv = dynamic_cast<const llama_kv_cache *>(mem)) {
+        out_kv   = mem_kv;
+        out_recr = nullptr;
+    }
+}
+
+bool dspine_dequant_tensor_to_f32(const ggml_tensor * t, std::vector<float> & dst) {
+    if (t == nullptr || t->ne[0] <= 0 || t->ne[1] <= 0) {
+        return false;
+    }
+    const int64_t ne0 = t->ne[0];
+    const int64_t ne1 = t->ne[1];
+    const size_t  n_el = (size_t) ne0 * (size_t) ne1;
+    dst.resize(n_el);
+    if (t->type == GGML_TYPE_F32) {
+        ggml_backend_tensor_get(t, dst.data(), 0, n_el * sizeof(float));
+        return true;
+    }
+    const auto * traits = ggml_get_type_traits(t->type);
+    if (traits == nullptr || traits->to_float == nullptr) {
+        dst.clear();
+        return false;
+    }
+    const size_t row_bytes = ggml_row_size(t->type, ne0);
+    std::vector<uint8_t> raw(row_bytes * (size_t) ne1);
+    ggml_backend_tensor_get(t, raw.data(), 0, raw.size());
+    for (int64_t r = 0; r < ne1; ++r) {
+        traits->to_float(raw.data() + (size_t) r * row_bytes, dst.data() + (size_t) r * (size_t) ne0, ne0);
+    }
+    return true;
+}
+
+// Forward declaration so Block-Mean Key Proxy Sparse Selector can reuse the persistent micro-pool.
+bool dspine_select_block_mean_kv_cells(
+        const llama_model          & model_dft,
+        const llama_model          * model_tgt,
+        const llama_kv_cache       * tgt_kv,
+        llama_dspine_step_state    & st,
+        int32_t                      slot_idx,
+        int32_t                      tgt_lid,
+        llama_seq_id                 seq_id,
+        int32_t                      kv_stream_off,
+        int32_t                      anc_pos,
+        const float                * aux_prev,
+        bool                         valid_prev,
+        const std::vector<int32_t> & cells_in,
+        int32_t                      k_sel,
+        int32_t                      env_fallback_wloc,
+        int32_t                      n_threads,
+        std::vector<int32_t>       & out_cells);
 
 bool dspine_host_table_readable(const ggml_tensor * t) {
     if (t == nullptr || t->data == nullptr || t->extra != nullptr) {
@@ -1267,7 +1343,7 @@ struct dspine_mt_walk_guard {
     int32_t n_threads = 1;
 
     dspine_mt_walk_guard(llama_dspine_step_state & st, int32_t want_threads) {
-        n_threads = std::clamp<int32_t>(want_threads, 1, 4);
+        n_threads = std::min<int32_t>(8, std::max<int32_t>(1, want_threads));
         if (n_threads <= 1) {
             return;
         }
@@ -1279,59 +1355,63 @@ struct dspine_mt_walk_guard {
         if (pool->n_workers < want_workers) {
             const uint64_t init_gen = pool->gen.load(std::memory_order_acquire);
             for (int32_t wid = pool->n_workers; wid < want_workers; ++wid) {
-                pool->workers.emplace_back([p = pool, init_gen]() {
-                    uint64_t seen_gen = init_gen;
-                    for (;;) {
-                        {
-                            std::unique_lock<std::mutex> lock(p->mtx);
-                            p->cv.wait(lock, [&]() {
-                                return p->stop.load(std::memory_order_acquire) ||
-                                       p->in_walk.load(std::memory_order_acquire);
-                            });
-                            if (p->stop.load(std::memory_order_acquire)) {
-                                return;
-                            }
-                        }
-                        while (p->in_walk.load(std::memory_order_acquire) &&
-                               !p->stop.load(std::memory_order_acquire)) {
-                            const uint64_t cur_gen = p->gen.load(std::memory_order_acquire);
-                            if (cur_gen != seen_gen) {
-                                seen_gen = cur_gen;
-                                // Non-blocking gate entry: only participate if the task is still open.
-                                // Prevents any convoy if this worker woke late or was preempted.
-                                uint32_t s = p->gate_state.load(std::memory_order_acquire);
-                                bool entered = false;
-                                while (s & 1u) {
-                                    if (p->gate_state.compare_exchange_weak(
-                                            s, s + 2u, std::memory_order_acq_rel, std::memory_order_acquire)) {
-                                        entered = true;
-                                        break;
-                                    }
+                try {
+                    pool->workers.emplace_back([p = pool, init_gen]() {
+                        uint64_t seen_gen = init_gen;
+                        for (;;) {
+                            {
+                                std::unique_lock<std::mutex> lock(p->mtx);
+                                p->cv.wait(lock, [&]() {
+                                    return p->stop.load(std::memory_order_acquire) ||
+                                           p->in_walk.load(std::memory_order_acquire);
+                                });
+                                if (p->stop.load(std::memory_order_acquire)) {
+                                    return;
                                 }
-                                if (entered) {
-                                    try {
-                                        const int32_t n     = p->n_items;
-                                        const int32_t chunk = p->chunk_rows;
-                                        if (p->task_fn != nullptr) {
-                                            for (;;) {
-                                                const int32_t r0 = p->next_row.fetch_add(chunk, std::memory_order_relaxed);
-                                                if (r0 >= n) {
-                                                    break;
-                                                }
-                                                p->task_fn(p->task_ctx, r0, std::min<int32_t>(r0 + chunk, n));
-                                            }
+                            }
+                            while (p->in_walk.load(std::memory_order_acquire) &&
+                                   !p->stop.load(std::memory_order_acquire)) {
+                                const uint64_t cur_gen = p->gen.load(std::memory_order_acquire);
+                                if (cur_gen != seen_gen) {
+                                    seen_gen = cur_gen;
+                                    // Non-blocking gate entry: only participate if the task is still open.
+                                    // Prevents any convoy if this worker woke late or was preempted.
+                                    uint32_t s = p->gate_state.load(std::memory_order_acquire);
+                                    bool entered = false;
+                                    while (s & 1u) {
+                                        if (p->gate_state.compare_exchange_weak(
+                                                s, s + 2u, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                                            entered = true;
+                                            break;
                                         }
-                                    } catch (...) {
                                     }
-                                    p->gate_state.fetch_sub(2u, std::memory_order_release);
+                                    if (entered) {
+                                        try {
+                                            const int32_t n     = p->n_items;
+                                            const int32_t chunk = p->chunk_rows;
+                                            if (p->task_fn != nullptr) {
+                                                for (;;) {
+                                                    const int32_t r0 = p->next_row.fetch_add(chunk, std::memory_order_relaxed);
+                                                    if (r0 >= n) {
+                                                        break;
+                                                    }
+                                                    p->task_fn(p->task_ctx, r0, std::min<int32_t>(r0 + chunk, n));
+                                                }
+                                            }
+                                        } catch (...) {
+                                        }
+                                        p->gate_state.fetch_sub(2u, std::memory_order_release);
+                                    }
+                                } else {
+                                    dspine_mt_cpu_relax();
                                 }
-                            } else {
-                                dspine_mt_cpu_relax();
                             }
                         }
-                    }
-                });
-                pool->n_workers = wid + 1;
+                    });
+                    pool->n_workers = wid + 1;
+                } catch (...) {
+                    break;
+                }
             }
         }
         {
@@ -1371,6 +1451,8 @@ struct dspine_mt_walk_guard {
                 while ((p->gate_state.load(std::memory_order_acquire) >> 1) != 0) {
                     dspine_mt_cpu_relax();
                 }
+                p->task_fn  = nullptr;
+                p->task_ctx = nullptr;
             }
         } close_guard{ pool };
 
@@ -1396,6 +1478,725 @@ struct dspine_mt_walk_guard {
         }
     }
 };
+
+bool dspine_ensure_bm_q_cache(
+        const llama_model       & model_dft,
+        const llama_model       * model_tgt,
+        llama_dspine_step_state & st,
+        int32_t                   slot_idx,
+        int32_t                   tgt_lid) {
+    if (slot_idx < 0 || (size_t) slot_idx >= st.bm_proxy.q_cache.size()) {
+        return false;
+    }
+    auto & qc = st.bm_proxy.q_cache[(size_t) slot_idx];
+    if (qc.tgt_model == model_tgt && qc.tgt_lid == tgt_lid) {
+        return qc.valid;
+    }
+    qc = {};
+    qc.tgt_model = model_tgt;
+    qc.tgt_lid   = tgt_lid;
+    if (model_tgt == nullptr || tgt_lid < 0 || (size_t) tgt_lid >= model_tgt->layers.size()) {
+        return false;
+    }
+    int32_t tap_idx = -1;
+    for (size_t t = 0; t < model_dft.target_layer_ids.size() && t < 5; ++t) {
+        if (model_dft.target_layer_ids[t] == tgt_lid) {
+            tap_idx = (int32_t) t;
+            break;
+        }
+    }
+    const auto & tl = model_tgt->layers[(size_t) tgt_lid];
+    if (tap_idx < 0 || tl.attn_norm == nullptr || tl.wq == nullptr) {
+        return false;
+    }
+    const int32_t n_embd    = (int32_t) model_tgt->hparams.n_embd;
+    const int32_t n_head    = (int32_t) model_tgt->hparams.n_head((uint32_t) tgt_lid);
+    const int32_t n_head_kv = (int32_t) model_tgt->hparams.n_head_kv((uint32_t) tgt_lid);
+    const int32_t n_hd      = (int32_t) model_tgt->hparams.n_embd_head_k();
+    if (n_embd <= 0 || n_head <= 0 || n_head_kv <= 0 || n_hd <= 0) {
+        return false;
+    }
+    const int64_t q_dim64 = (int64_t) n_head * (int64_t) n_hd;
+    if (q_dim64 <= 0 || q_dim64 > (int64_t) INT32_MAX / 2) {
+        return false;
+    }
+    const int32_t q_dim = (int32_t) q_dim64;
+    if (tl.wq->ne[0] != n_embd || (tl.wq->ne[1] != q_dim && tl.wq->ne[1] != 2 * q_dim)) {
+        return false;
+    }
+    if (tl.attn_norm->ne[0] != n_embd) {
+        return false;
+    }
+
+    qc.aux_tap_idx = tap_idx;
+    qc.n_embd      = n_embd;
+    qc.n_head      = n_head;
+    qc.n_head_kv   = n_head_kv;
+    qc.n_hd        = n_hd;
+    qc.n_rot       = std::min<int32_t>(std::max<int32_t>(0, (int32_t) model_tgt->hparams.n_rot((uint32_t) tgt_lid)), n_hd);
+    qc.eps         = model_tgt->hparams.f_norm_rms_eps;
+    const bool is_swa = model_tgt->hparams.is_swa((uint32_t) tgt_lid);
+    const float fb    = is_swa ? model_tgt->hparams.rope_freq_base_train_swa : model_tgt->hparams.rope_freq_base_train;
+    qc.freq_base      = (fb > 0.0f) ? fb : 10000.0f;
+    qc.rope_neox      = (llama_model_rope_type(model_tgt) != LLAMA_ROPE_TYPE_NORM);
+
+    // Precompute RoPE inv_freq once (eliminates per-step std::pow)
+    const int32_t half_rot = qc.n_rot / 2;
+    qc.inv_freq.resize((size_t) half_rot);
+    for (int32_t i = 0; i < half_rot; ++i) {
+        qc.inv_freq[(size_t) i] = std::pow(qc.freq_base, -2.0f * (float) i / (float) qc.n_rot);
+    }
+
+    if (!dspine_dequant_tensor_to_f32(tl.attn_norm, qc.attn_norm) || (int32_t) qc.attn_norm.size() < n_embd) {
+        qc.attn_norm.clear();
+        return false;
+    }
+    if (tl.attn_q_norm != nullptr && tl.attn_q_norm->ne[0] == n_hd) {
+        if (dspine_dequant_tensor_to_f32(tl.attn_q_norm, qc.q_norm) && (int32_t) qc.q_norm.size() >= n_hd) {
+            qc.has_q_norm = true;
+        } else {
+            qc.q_norm.clear();
+            qc.has_q_norm = false;
+        }
+    }
+
+    // Fast compact host cache for W_q:
+    // 1. Prefer exact native quantized rows from tl.wq when a CPU SIMD vec_dot exists and buffer is not opaque-repacked.
+    // 2. Otherwise quantize dequantized Q rows into compact Q8_0 (4x smaller than F32, SIMD vec_dot on x86/ARM64).
+    // 3. Final fallback: F32.
+    const auto * native_tc = (tl.wq->extra == nullptr) ? ggml_get_type_traits_cpu(tl.wq->type) : nullptr;
+    const int64_t native_blck = ggml_blck_size(tl.wq->type);
+    const ggml_type native_vtype = (native_tc != nullptr) ? native_tc->vec_dot_type : GGML_TYPE_COUNT;
+    const auto * native_vtc = (native_tc != nullptr && native_vtype != GGML_TYPE_F32)
+            ? ggml_get_type_traits_cpu(native_vtype)
+            : nullptr;
+    const bool native_ok = (native_tc != nullptr && native_tc->vec_dot != nullptr &&
+            native_blck > 0 && (n_embd % native_blck) == 0 &&
+            (native_vtype == GGML_TYPE_F32 ||
+             (native_vtc != nullptr && native_vtc->from_float != nullptr &&
+              ggml_blck_size(native_vtype) > 0 && (n_embd % ggml_blck_size(native_vtype)) == 0)));
+
+    if (native_ok) {
+        const size_t row_bytes = ggml_row_size(tl.wq->type, n_embd);
+        qc.wq_type      = tl.wq->type;
+        qc.wq_row_bytes = row_bytes;
+        if (tl.wq->ne[1] == q_dim) {
+            qc.wq_raw.resize((size_t) q_dim * row_bytes);
+            ggml_backend_tensor_get(tl.wq, qc.wq_raw.data(), 0, qc.wq_raw.size());
+        } else {
+            // Interleaved [Q, gate] per head -> extract Q rows in raw quantized format
+            std::vector<uint8_t> raw_all((size_t) tl.wq->ne[1] * row_bytes);
+            ggml_backend_tensor_get(tl.wq, raw_all.data(), 0, raw_all.size());
+            qc.wq_raw.resize((size_t) q_dim * row_bytes);
+            for (int32_t h = 0; h < n_head; ++h) {
+                const size_t src_row0 = (size_t) h * (size_t) (2 * n_hd);
+                const size_t dst_row0 = (size_t) h * (size_t) n_hd;
+                std::memcpy(
+                        qc.wq_raw.data() + dst_row0 * row_bytes,
+                        raw_all.data() + src_row0 * row_bytes,
+                        (size_t) n_hd * row_bytes);
+            }
+        }
+    } else {
+        std::vector<float> wq_all;
+        if (!dspine_dequant_tensor_to_f32(tl.wq, wq_all)) {
+            return false;
+        }
+        std::vector<float> wq_f32;
+        if (tl.wq->ne[1] == q_dim) {
+            wq_f32.swap(wq_all);
+        } else {
+            wq_f32.resize((size_t) q_dim * (size_t) n_embd);
+            for (int32_t h = 0; h < n_head; ++h) {
+                const size_t src_row0 = (size_t) h * (size_t) (2 * n_hd);
+                const size_t dst_row0 = (size_t) h * (size_t) n_hd;
+                std::memcpy(
+                        wq_f32.data() + dst_row0 * (size_t) n_embd,
+                        wq_all.data() + src_row0 * (size_t) n_embd,
+                        (size_t) n_hd * (size_t) n_embd * sizeof(float));
+            }
+        }
+        const auto * q8_tc = ggml_get_type_traits_cpu(GGML_TYPE_Q8_0);
+        if (q8_tc != nullptr && q8_tc->from_float != nullptr && q8_tc->vec_dot != nullptr && (n_embd % 32) == 0) {
+            const size_t row_bytes = ggml_row_size(GGML_TYPE_Q8_0, n_embd);
+            qc.wq_type      = GGML_TYPE_Q8_0;
+            qc.wq_row_bytes = row_bytes;
+            qc.wq_raw.resize((size_t) q_dim * row_bytes);
+            for (int32_t r = 0; r < q_dim; ++r) {
+                q8_tc->from_float(wq_f32.data() + (size_t) r * (size_t) n_embd,
+                                  qc.wq_raw.data() + (size_t) r * row_bytes, n_embd);
+            }
+        } else {
+            qc.wq_type = GGML_TYPE_F32;
+            qc.wq.swap(wq_f32);
+        }
+    }
+
+    qc.valid = true;
+    const double wq_mib = !qc.wq_raw.empty()
+            ? (double) qc.wq_raw.size() / (1024.0 * 1024.0)
+            : (double) (qc.wq.size() * sizeof(float)) / (1024.0 * 1024.0);
+    LLAMA_LOG_INFO("%s: cached host target blk.%d wq (%dx%d %s, %.2f MiB) + attn_norm for Fast Block-Mean Key Proxy (tap=%d)\n",
+            __func__, tgt_lid, q_dim, n_embd, ggml_type_name(qc.wq_type), wq_mib, tap_idx);
+    return true;
+}
+
+// Fast Block-Mean Key Proxy Sparse Selector (LLAMA_DSPINE_FALLBACK_MODE=2/3, block_size=64, zero target weight edits):
+// Uses compact native-quantized W_q + SIMD vec_dot + persistent micro-pool parallel Q projection & head scoring.
+bool dspine_select_block_mean_kv_cells(
+        const llama_model          & model_dft,
+        const llama_model          * model_tgt,
+        const llama_kv_cache       * tgt_kv,
+        llama_dspine_step_state    & st,
+        int32_t                      slot_idx,
+        int32_t                      tgt_lid,
+        llama_seq_id                 seq_id,
+        int32_t                      kv_stream_off,
+        int32_t                      anc_pos,
+        const float                * aux_prev,
+        bool                         valid_prev,
+        const std::vector<int32_t> & cells_in,
+        int32_t                      k_sel,
+        int32_t                      env_fallback_wloc,
+        int32_t                      n_threads,
+        std::vector<int32_t>       & out_cells) {
+    constexpr int32_t k_blk  = 64;
+    constexpr int32_t k_sink = 64;
+    const int32_t N = (int32_t) cells_in.size();
+    if (tgt_kv == nullptr || k_sel <= 0 || N <= k_sel) {
+        out_cells = cells_in;
+        return false;
+    }
+    const int32_t w_loc_raw = (env_fallback_wloc > 0) ? env_fallback_wloc : 512;
+    if (slot_idx < 0 || (size_t) slot_idx >= st.bm_proxy.q_cache.size() || k_sel <= k_sink) {
+        const int32_t w_loc_fb = std::min<int32_t>(std::max<int32_t>(0, w_loc_raw), k_sel);
+        out_cells = cells_in;
+        llama_dspine_env_config::select_fallback_kv_cells(out_cells, k_sel, w_loc_fb, 0);
+        return false;
+    }
+    const int32_t w_loc      = std::min<int32_t>(std::max<int32_t>(0, w_loc_raw), k_sel - k_sink);
+    const int32_t mid_budget = k_sel - k_sink - w_loc;
+    if (mid_budget < k_blk || N <= k_sink + w_loc) {
+        out_cells = cells_in;
+        llama_dspine_env_config::select_fallback_kv_cells(out_cells, k_sel, w_loc, 0);
+        return false;
+    }
+
+    ggml_tensor * k_raw = tgt_kv->get_k_raw(tgt_lid);
+    if (k_raw == nullptr || kv_stream_off < 0 || k_raw->ne[0] <= 0 || k_raw->ne[1] <= 0 || k_raw->nb[1] == 0 ||
+        (k_raw->ne[2] > 1 && k_raw->nb[2] != k_raw->nb[1] * (size_t) k_raw->ne[1])) {
+        out_cells = cells_in;
+        llama_dspine_env_config::select_fallback_kv_cells(out_cells, k_sel, w_loc, 0);
+        return false;
+    }
+    const auto * k_traits = ggml_get_type_traits(k_raw->type);
+    if (k_raw->type != GGML_TYPE_F16 && k_raw->type != GGML_TYPE_F32 &&
+        (k_traits == nullptr || k_traits->to_float == nullptr)) {
+        out_cells = cells_in;
+        llama_dspine_env_config::select_fallback_kv_cells(out_cells, k_sel, w_loc, 0);
+        return false;
+    }
+
+    const int32_t n_k_dim = (int32_t) k_raw->ne[0];
+    int32_t n_head_kv = 0;
+    if (model_tgt != nullptr && tgt_lid >= 0 && (uint32_t) tgt_lid < model_tgt->hparams.n_layer) {
+        n_head_kv = (int32_t) model_tgt->hparams.n_head_kv((uint32_t) tgt_lid);
+    } else if (model_dft.hparams.n_layer > 0) {
+        const int32_t dft_lid = std::min<int32_t>(slot_idx, (int32_t) model_dft.hparams.n_layer - 1);
+        n_head_kv = (int32_t) model_dft.hparams.n_head_kv((uint32_t) dft_lid);
+    }
+    const int32_t n_hd = (n_head_kv > 0 && (n_k_dim % n_head_kv) == 0) ? (n_k_dim / n_head_kv) : 0;
+    if (n_head_kv <= 0 || n_hd <= 0 || n_head_kv * n_hd != n_k_dim) {
+        out_cells = cells_in;
+        llama_dspine_env_config::select_fallback_kv_cells(out_cells, k_sel, w_loc, 0);
+        return false;
+    }
+
+    const int64_t k_raw_total_rows = k_raw->ne[1] * std::max<int64_t>(1, k_raw->ne[2]);
+    for (int32_t c : cells_in) {
+        if (c < 0 || (int64_t) kv_stream_off + (int64_t) c >= k_raw_total_rows) {
+            out_cells = cells_in;
+            llama_dspine_env_config::select_fallback_kv_cells(out_cells, k_sel, w_loc, 0);
+            return false;
+        }
+    }
+
+    const bool prof = st.env_cfg.profile_sel;
+    const int64_t t0_us = prof ? ggml_time_us() : 0;
+    const size_t  row_nb = k_raw->nb[1];
+    const int32_t bm_threads = std::min<int32_t>(8, std::max<int32_t>(1, n_threads > 0 ? n_threads : 4));
+
+    const int32_t mid_lo   = k_sink;
+    const int32_t mid_hi   = N - w_loc;
+    const int32_t mid_len  = mid_hi - mid_lo;
+    const int32_t n_full   = mid_len / k_blk;
+    const int32_t tail_len = mid_len % k_blk;
+    const int32_t n_blocks = n_full + (tail_len > 0 ? 1 : 0);
+
+    auto & bm = st.bm_proxy;
+    auto & kc = bm.k_cache[(size_t) slot_idx];
+    const uint64_t kv_gen    = tgt_kv->get_storage_gen();
+    const uint64_t clear_gen = tgt_kv->clear_generation();
+
+    bool cache_ok = (kc.tgt_kv == tgt_kv &&
+                     kc.k_type == k_raw->type &&
+                     kc.seq_id == seq_id &&
+                     kc.kv_gen == kv_gen &&
+                     kc.clear_gen == clear_gen &&
+                     kc.cached_mid_hi_pos >= 0 &&
+                     !tgt_kv->has_edit_since(kc.edit_gen, seq_id, kc.cached_mid_hi_pos) &&
+                     kc.tgt_lid == tgt_lid &&
+                     kc.stream_off == kv_stream_off &&
+                     kc.cached_n_sink == k_sink &&
+                     kc.cached_w_loc == w_loc &&
+                     kc.n_k_dim == n_k_dim &&
+                     kc.sink_cell0 == cells_in[0] &&
+                     kc.sink_cell_last == cells_in[(size_t) (k_sink - 1)] &&
+                     anc_pos > kc.last_anc_pos &&
+                     anc_pos <= kc.last_anc_pos + 16 &&
+                     N >= kc.cached_n_cells &&
+                     N <= kc.cached_n_cells + 16 &&
+                     kc.n_full_blocks <= n_full &&
+                     kc.blk_cell0.size() == (size_t) kc.n_full_blocks);
+    if (cache_ok && kc.n_full_blocks > 0) {
+        for (int32_t b = 0; b < kc.n_full_blocks; ++b) {
+            if (cells_in[(size_t) (mid_lo + b * k_blk)] != kc.blk_cell0[(size_t) b]) {
+                cache_ok = false;
+                break;
+            }
+        }
+    }
+
+    if (!cache_ok) {
+        kc.n_full_blocks = 0;
+        kc.blk_means.clear();
+        kc.blk_cell0.clear();
+        kc.sink_mean.assign((size_t) n_k_dim, 0.0f);
+    }
+
+    const int32_t loc_lo  = std::max<int32_t>(0, N - k_blk);
+    const int32_t b_start = kc.n_full_blocks;
+
+    bm.deq_k_buf.resize((size_t) n_k_dim);
+
+    auto accum_mean_from_buf = [&](int32_t i0, int32_t i1, int32_t buf_min_c, float * dst) {
+        std::fill(dst, dst + n_k_dim, 0.0f);
+        const int32_t cnt = i1 - i0;
+        if (cnt <= 0) {
+            return;
+        }
+        for (int32_t i = i0; i < i1; ++i) {
+            const int32_t c = cells_in[(size_t) i];
+            const uint8_t * row_p = bm.raw_k_buf.data() + (size_t) (c - buf_min_c) * row_nb;
+            if (k_raw->type == GGML_TYPE_F16) {
+                const ggml_fp16_t * hp = reinterpret_cast<const ggml_fp16_t *>(row_p);
+                for (int32_t d = 0; d < n_k_dim; ++d) {
+                    dst[d] += ggml_fp16_to_fp32(hp[d]);
+                }
+            } else if (k_raw->type == GGML_TYPE_F32) {
+                const float * fp = reinterpret_cast<const float *>(row_p);
+                for (int32_t d = 0; d < n_k_dim; ++d) {
+                    dst[d] += fp[d];
+                }
+            } else {
+                k_traits->to_float(row_p, bm.deq_k_buf.data(), n_k_dim);
+                for (int32_t d = 0; d < n_k_dim; ++d) {
+                    dst[d] += bm.deq_k_buf[(size_t) d];
+                }
+            }
+        }
+        const float inv = 1.0f / (float) cnt;
+        for (int32_t d = 0; d < n_k_dim; ++d) {
+            dst[d] *= inv;
+        }
+    };
+
+    auto dma_span = [&](int32_t i0, int32_t i1) -> int32_t {
+        if (i1 <= i0) {
+            return 0;
+        }
+        int32_t lo = INT32_MAX;
+        int32_t hi = -1;
+        for (int32_t i = i0; i < i1; ++i) {
+            const int32_t c = cells_in[(size_t) i];
+            if (c < lo) lo = c;
+            if (c > hi) hi = c;
+        }
+        const size_t rows = (hi >= lo) ? (size_t) (hi - lo + 1) : 0u;
+        bm.raw_k_buf.resize(rows * row_nb);
+        if (rows > 0) {
+            ggml_backend_tensor_get(
+                    k_raw,
+                    bm.raw_k_buf.data(),
+                    (size_t) (kv_stream_off + lo) * row_nb,
+                    rows * row_nb);
+        }
+        return lo;
+    };
+
+    bm.tail_mean_buf.resize((size_t) n_k_dim);
+    bm.loc_mean_buf.resize((size_t) n_k_dim);
+
+    if (!cache_ok) {
+        // Cold start: single bulk DMA covering [0 .. N)
+        const int32_t min_c = dma_span(0, N);
+        accum_mean_from_buf(0, k_sink, min_c, kc.sink_mean.data());
+        if (n_full > 0) {
+            kc.blk_means.resize((size_t) n_full * (size_t) n_k_dim);
+            kc.blk_cell0.resize((size_t) n_full);
+            for (int32_t b = 0; b < n_full; ++b) {
+                const int32_t p0 = mid_lo + b * k_blk;
+                accum_mean_from_buf(p0, p0 + k_blk, min_c, kc.blk_means.data() + (size_t) b * (size_t) n_k_dim);
+                kc.blk_cell0[(size_t) b] = cells_in[(size_t) p0];
+            }
+            kc.n_full_blocks = n_full;
+        }
+        if (tail_len > 0) {
+            accum_mean_from_buf(mid_lo + n_full * k_blk, mid_hi, min_c, bm.tail_mean_buf.data());
+        }
+        accum_mean_from_buf(loc_lo, N, min_c, bm.loc_mean_buf.data());
+    } else {
+        // Warm steady-state: two tiny <=32KB DMAs (mid-new/tail and local-64) instead of spanning w_loc=512
+        const int32_t mid_fetch_lo = mid_lo + b_start * k_blk;
+        if (mid_fetch_lo < mid_hi) {
+            const int32_t min_mid = dma_span(mid_fetch_lo, mid_hi);
+            if (b_start < n_full) {
+                kc.blk_means.resize((size_t) n_full * (size_t) n_k_dim);
+                kc.blk_cell0.resize((size_t) n_full);
+                for (int32_t b = b_start; b < n_full; ++b) {
+                    const int32_t p0 = mid_lo + b * k_blk;
+                    accum_mean_from_buf(p0, p0 + k_blk, min_mid, kc.blk_means.data() + (size_t) b * (size_t) n_k_dim);
+                    kc.blk_cell0[(size_t) b] = cells_in[(size_t) p0];
+                }
+                kc.n_full_blocks = n_full;
+            }
+            if (tail_len > 0) {
+                accum_mean_from_buf(mid_lo + n_full * k_blk, mid_hi, min_mid, bm.tail_mean_buf.data());
+            }
+        }
+        const int32_t min_loc = dma_span(loc_lo, N);
+        accum_mean_from_buf(loc_lo, N, min_loc, bm.loc_mean_buf.data());
+    }
+
+    const int32_t last_cached_idx  = (kc.n_full_blocks > 0) ? (mid_lo + kc.n_full_blocks * k_blk - 1) : (k_sink - 1);
+    const int32_t last_cached_cell = cells_in[(size_t) last_cached_idx];
+    const auto &  kv_cells_seq     = tgt_kv->get_cells(seq_id);
+    const llama_pos cached_hi_pos  = ((uint32_t) last_cached_cell < kv_cells_seq.size())
+            ? kv_cells_seq.pos_get((uint32_t) last_cached_cell)
+            : (llama_pos) std::max<int32_t>(0, anc_pos);
+
+    kc.tgt_kv            = tgt_kv;
+    kc.k_type            = k_raw->type;
+    kc.seq_id            = seq_id;
+    kc.kv_gen            = kv_gen;
+    kc.clear_gen         = clear_gen;
+    kc.edit_gen          = tgt_kv->get_edit_gen();
+    kc.cached_mid_hi_pos = cached_hi_pos;
+    kc.tgt_lid           = tgt_lid;
+    kc.stream_off     = kv_stream_off;
+    kc.last_anc_pos   = anc_pos;
+    kc.cached_n_cells = N;
+    kc.cached_n_sink  = k_sink;
+    kc.cached_w_loc   = w_loc;
+    kc.sink_cell0     = cells_in[0];
+    kc.sink_cell_last = cells_in[(size_t) (k_sink - 1)];
+    kc.n_k_dim        = n_k_dim;
+
+    const int64_t t1_us = prof ? ggml_time_us() : 0;
+
+    auto block_mean_ptr = [&](int32_t b) -> const float * {
+        return (b < n_full)
+                ? (kc.blk_means.data() + (size_t) b * (size_t) n_k_dim)
+                : bm.tail_mean_buf.data();
+    };
+
+    bm.block_scores_buf.assign((size_t) n_blocks, 0.0f);
+
+    // When target K is Hadamard-rotated (attn_rot_k_n > 0), k_raw stores H_k * K;
+    // skip unrotated target Q projection and use the orthogonal-invariant K_loc · K_blk cosine proxy.
+    bool use_tgt_q = valid_prev && aux_prev != nullptr &&
+                     tgt_kv->get_attn_rot_k_n() == 0 &&
+                     dspine_ensure_bm_q_cache(model_dft, model_tgt, st, slot_idx, tgt_lid);
+    if (use_tgt_q) {
+        const auto & qc = bm.q_cache[(size_t) slot_idx];
+        if (qc.aux_tap_idx < 0 || qc.aux_tap_idx >= 5 ||
+            qc.n_embd != (int32_t) model_dft.hparams.n_embd ||
+            qc.n_head <= 0 || qc.n_head_kv != n_head_kv || qc.n_hd != n_hd) {
+            use_tgt_q = false;
+        }
+    }
+    int64_t t2_us = t1_us;
+    if (use_tgt_q) {
+        const auto & qc = bm.q_cache[(size_t) slot_idx];
+        const int32_t H = qc.n_embd;
+        const float * x_in = aux_prev + (size_t) qc.aux_tap_idx * (size_t) H;
+
+        // 1. RMSNorm(x_in) * attn_norm
+        double ss = 0.0;
+        for (int32_t i = 0; i < H; ++i) {
+            ss += (double) x_in[i] * (double) x_in[i];
+        }
+        const float inv_rms = 1.0f / std::sqrt((float) (ss / (double) H) + qc.eps);
+        bm.x_norm_buf.resize((size_t) H);
+        for (int32_t i = 0; i < H; ++i) {
+            bm.x_norm_buf[(size_t) i] = x_in[i] * inv_rms * qc.attn_norm[(size_t) i];
+        }
+
+        // 2. Fast parallel SIMD Q = W_q @ x_norm ([n_head * n_hd])
+        const int32_t q_dim = qc.n_head * qc.n_hd;
+        bm.q_vec_buf.resize((size_t) q_dim);
+        const float * xn    = bm.x_norm_buf.data();
+        float       * q_out = bm.q_vec_buf.data();
+
+        dspine_mt_walk_guard pool(st, bm_threads);
+
+        bool q_computed = false;
+        if (!qc.wq_raw.empty()) {
+            const auto * tc = ggml_get_type_traits_cpu(qc.wq_type);
+            if (tc != nullptr && tc->vec_dot != nullptr) {
+                const ggml_type vtype = tc->vec_dot_type;
+                const void * x_ptr = nullptr;
+                if (vtype == GGML_TYPE_F32) {
+                    x_ptr = (const void *) xn;
+                } else {
+                    const auto * x_tc = ggml_get_type_traits_cpu(vtype);
+                    if (x_tc != nullptr && x_tc->from_float != nullptr) {
+                        bm.x_q_buf.resize(ggml_row_size(vtype, H));
+                        x_tc->from_float(xn, bm.x_q_buf.data(), H);
+                        x_ptr = bm.x_q_buf.data();
+                    }
+                }
+                if (x_ptr != nullptr) {
+                    const uint8_t * w_base   = qc.wq_raw.data();
+                    const size_t    row_nb_q = qc.wq_row_bytes;
+                    const ggml_vec_dot_t dot_fn = tc->vec_dot;
+                    pool.parallel_rows(q_dim, [&](int32_t r0, int32_t r1) {
+#if defined(__aarch64__) && (defined(__ARM_FEATURE_DOTPROD) || defined(DSPINE_ARM64_DOTPROD_RUNTIME))
+                        if (qc.wq_type == GGML_TYPE_Q8_0 && vtype == GGML_TYPE_Q8_0 && (H & 31) == 0 && dspine_arm64_has_dotprod()) {
+                            dspine_mt_matvec_q8_0_q8_0_neon(
+                                    q_out + r0, w_base + (size_t) r0 * row_nb_q, row_nb_q,
+                                    (const uint8_t *) x_ptr, H, r1 - r0, nullptr);
+                            return;
+                        }
+#endif
+                        for (int32_t r = r0; r < r1; ++r) {
+                            dot_fn(H, q_out + r, 0, w_base + (size_t) r * row_nb_q, 0, x_ptr, 0, 1);
+                        }
+                    });
+                    q_computed = true;
+                }
+            }
+        }
+        if (!q_computed && !qc.wq.empty()) {
+            const float * w_f32 = qc.wq.data();
+            pool.parallel_rows(q_dim, [&](int32_t r0, int32_t r1) {
+                for (int32_t r = r0; r < r1; ++r) {
+                    q_out[r] = dspine_sel_dot_f32(w_f32 + (size_t) r * (size_t) H, xn, H);
+                }
+            });
+            q_computed = true;
+        }
+        t2_us = prof ? ggml_time_us() : 0;
+
+        if (q_computed) {
+            // 3. Optional per-head Q-norm + RoPE (NEOX or NORM) + parallel multi-head softmax block scoring
+            const int32_t half_rot = qc.n_rot / 2;
+            const float   pos_f    = (float) std::max<int32_t>(0, anc_pos);
+            const float   kq_scale = 1.0f / std::sqrt((float) qc.n_hd);
+            const int32_t gqa_grp  = std::max<int32_t>(1, qc.n_head / std::max<int32_t>(1, qc.n_head_kv));
+
+            bm.cos_r_buf.resize((size_t) half_rot);
+            bm.sin_r_buf.resize((size_t) half_rot);
+            for (int32_t i = 0; i < half_rot; ++i) {
+                const float ang = pos_f * qc.inv_freq[(size_t) i];
+                bm.cos_r_buf[(size_t) i] = std::cos(ang);
+                bm.sin_r_buf[(size_t) i] = std::sin(ang);
+            }
+
+            bm.head_scores_buf.resize((size_t) qc.n_head * (size_t) n_blocks);
+            const float * cos_r  = bm.cos_r_buf.data();
+            const float * sin_r  = bm.sin_r_buf.data();
+            const float * sink_p = kc.sink_mean.data();
+            const float * loc_p  = bm.loc_mean_buf.data();
+
+            const auto * f32_tc = ggml_get_type_traits_cpu(GGML_TYPE_F32);
+            const ggml_vec_dot_t f32_dot = (f32_tc != nullptr) ? f32_tc->vec_dot : nullptr;
+
+            pool.parallel_items(qc.n_head, 8, 4, [&](int32_t h0, int32_t h1) {
+                for (int32_t h = h0; h < h1; ++h) {
+                    float * qh = q_out + (size_t) h * (size_t) qc.n_hd;
+                    if (qc.has_q_norm) {
+                        double hss = 0.0;
+                        for (int32_t d = 0; d < qc.n_hd; ++d) {
+                            hss += (double) qh[d] * (double) qh[d];
+                        }
+                        const float hinv = 1.0f / std::sqrt((float) (hss / (double) qc.n_hd) + qc.eps);
+                        for (int32_t d = 0; d < qc.n_hd; ++d) {
+                            qh[d] = qh[d] * hinv * qc.q_norm[(size_t) d];
+                        }
+                    }
+                    if (qc.rope_neox) {
+                        for (int32_t i = 0; i < half_rot; ++i) {
+                            const float x0 = qh[i];
+                            const float x1 = qh[i + half_rot];
+                            const float c  = cos_r[i];
+                            const float s  = sin_r[i];
+                            qh[i]            = x0 * c - x1 * s;
+                            qh[i + half_rot] = x0 * s + x1 * c;
+                        }
+                    } else {
+                        for (int32_t i = 0; i < half_rot; ++i) {
+                            const float x0 = qh[2 * i];
+                            const float x1 = qh[2 * i + 1];
+                            const float c  = cos_r[i];
+                            const float s  = sin_r[i];
+                            qh[2 * i]     = x0 * c - x1 * s;
+                            qh[2 * i + 1] = x0 * s + x1 * c;
+                        }
+                    }
+
+                    const int32_t kh    = std::min<int32_t>(h / gqa_grp, n_head_kv - 1);
+                    const size_t  k_off = (size_t) kh * (size_t) n_hd;
+
+                    auto dot_hd = [&](const float * kp) -> float {
+                        float v = 0.0f;
+                        if (f32_dot != nullptr) {
+                            f32_dot(qc.n_hd, &v, 0, qh, 0, kp, 0, 1);
+                        } else {
+                            v = dspine_sel_dot_f32(qh, kp, qc.n_hd);
+                        }
+                        v *= kq_scale;
+                        return std::isfinite(v) ? v : -1.0e30f;
+                    };
+
+                    float * hs = bm.head_scores_buf.data() + (size_t) h * (size_t) n_blocks;
+                    const float s_sink = dot_hd(sink_p + k_off);
+                    const float s_loc  = dot_hd(loc_p + k_off);
+                    float max_l = std::max(s_sink, s_loc);
+                    for (int32_t b = 0; b < n_blocks; ++b) {
+                        const float l = dot_hd(block_mean_ptr(b) + k_off);
+                        hs[b] = l;
+                        if (l > max_l) max_l = l;
+                    }
+                    float denom = std::exp(s_sink - max_l) + std::exp(s_loc - max_l);
+                    for (int32_t b = 0; b < n_blocks; ++b) {
+                        const float w = std::exp(hs[b] - max_l);
+                        hs[b] = w;
+                        denom += w;
+                    }
+                    const float inv_z = (std::isfinite(denom) && denom > 0.0f) ? (1.0f / denom) : 0.0f;
+                    for (int32_t b = 0; b < n_blocks; ++b) {
+                        hs[b] *= inv_z;
+                    }
+                }
+            });
+
+            for (int32_t h = 0; h < qc.n_head; ++h) {
+                const float * hs = bm.head_scores_buf.data() + (size_t) h * (size_t) n_blocks;
+                for (int32_t b = 0; b < n_blocks; ++b) {
+                    bm.block_scores_buf[(size_t) b] += hs[b];
+                }
+            }
+        } else {
+            use_tgt_q = false;
+        }
+    }
+    if (!use_tgt_q) {
+        for (int32_t kh = 0; kh < n_head_kv; ++kh) {
+            const float * ql = bm.loc_mean_buf.data() + (size_t) kh * (size_t) n_hd;
+            float nq = 1e-6f;
+            for (int32_t d = 0; d < n_hd; ++d) {
+                nq += ql[d] * ql[d];
+            }
+            const float inv_nq = 1.0f / std::sqrt(nq);
+            for (int32_t b = 0; b < n_blocks; ++b) {
+                const float * kb = block_mean_ptr(b) + (size_t) kh * (size_t) n_hd;
+                float dot = 0.0f;
+                float nk  = 1e-6f;
+                for (int32_t d = 0; d < n_hd; ++d) {
+                    dot += ql[d] * kb[d];
+                    nk  += kb[d] * kb[d];
+                }
+                const float sim = dot * inv_nq / std::sqrt(nk);
+                bm.block_scores_buf[(size_t) b] += std::isfinite(sim) ? sim : 0.0f;
+            }
+        }
+    }
+
+    // Sanitize scores so std::partial_sort always sees a strict weak ordering even under non-finite inputs.
+    for (int32_t b = 0; b < n_blocks; ++b) {
+        if (!std::isfinite(bm.block_scores_buf[(size_t) b])) {
+            bm.block_scores_buf[(size_t) b] = -std::numeric_limits<float>::max();
+        }
+    }
+
+    // Select top blocks by descending score (deterministic recency tie-break: higher block index wins)
+    // until mid_budget cells are filled, then restore strictly ascending block order.
+    const int32_t n_need_sort = std::min<int32_t>(
+            n_blocks,
+            (mid_budget + k_blk - 1) / k_blk + (tail_len > 0 ? 1 : 0));
+    bm.order_buf.resize((size_t) n_blocks);
+    for (int32_t b = 0; b < n_blocks; ++b) {
+        bm.order_buf[(size_t) b] = b;
+    }
+    std::partial_sort(
+            bm.order_buf.begin(), bm.order_buf.begin() + n_need_sort, bm.order_buf.end(),
+            [&](int32_t a, int32_t b) {
+                const float sa = bm.block_scores_buf[(size_t) a];
+                const float sb = bm.block_scores_buf[(size_t) b];
+                if (sa != sb) {
+                    return sa > sb;
+                }
+                return a > b;
+            });
+
+    bm.chosen_buf.clear();
+    bm.chosen_buf.reserve((size_t) n_need_sort);
+    int32_t mid_taken = 0;
+    for (int32_t i = 0; i < n_need_sort && mid_taken < mid_budget; ++i) {
+        const int32_t b     = bm.order_buf[(size_t) i];
+        const int32_t p0    = mid_lo + b * k_blk;
+        const int32_t p1    = std::min<int32_t>(mid_hi, p0 + k_blk);
+        const int32_t avail = std::min<int32_t>(p1 - p0, mid_budget - mid_taken);
+        if (avail > 0) {
+            bm.chosen_buf.emplace_back(b, avail);
+            mid_taken += avail;
+        }
+    }
+    std::sort(bm.chosen_buf.begin(), bm.chosen_buf.end(),
+              [](const std::pair<int32_t, int32_t> & a, const std::pair<int32_t, int32_t> & b) {
+                  return a.first < b.first;
+              });
+
+    out_cells.clear();
+    out_cells.reserve((size_t) k_sel);
+    out_cells.insert(out_cells.end(), cells_in.begin(), cells_in.begin() + k_sink);
+    for (const auto & item : bm.chosen_buf) {
+        const int32_t p0 = mid_lo + item.first * k_blk;
+        out_cells.insert(out_cells.end(), cells_in.begin() + p0, cells_in.begin() + p0 + item.second);
+    }
+    out_cells.insert(out_cells.end(), cells_in.end() - w_loc, cells_in.end());
+
+    if (prof) {
+        const int64_t t3_us = ggml_time_us();
+        bm.prof_calls  += 1;
+        bm.prof_dma_us += (t1_us - t0_us);
+        bm.prof_q_us   += (t2_us - t1_us);
+        bm.prof_sc_us  += (t3_us - t2_us);
+        bm.prof_tot_us += (t3_us - t0_us);
+        if (bm.prof_calls == 1 || (bm.prof_calls % 200) == 0) {
+            const double inv_c = 1.0 / (1000.0 * (double) bm.prof_calls);
+            LLAMA_LOG_INFO("[bm-proxy] calls=%lld avg_tot=%.3f ms (dma=%.3f, q_proj=%.3f, score=%.3f) n_kv=%d n_blk=%d thr=%d\n",
+                    (long long) bm.prof_calls,
+                    (double) bm.prof_tot_us * inv_c,
+                    (double) bm.prof_dma_us * inv_c,
+                    (double) bm.prof_q_us   * inv_c,
+                    (double) bm.prof_sc_us  * inv_c,
+                    N, n_blocks, bm_threads);
+        }
+    }
+    return true;
+}
 
 // Generic host matvec: dst[0..n_out-1] = W @ x (+ optional bias).
 // Quantizes x once to W's native vec_dot_type (e.g. Q8_0/F16/F32) and dispatches to
@@ -3407,15 +4208,16 @@ llama_model_dspine::graph::graph(const llama_model & model, const llm_graph_para
     ggml_tensor * lm_head_p1   = model.output != nullptr ? model.output : lm_head_full;
     ggml_tensor * sl_ids       = ds.shortlist_ids;
 
-    // Target CLSM memory pools (live mode: supports both hybrid-idx Qwen4Exp and hybrid Qwen35MoE)
+    // Target CLSM memory pools (live mode: supports hybrid-idx Qwen4Exp, hybrid Qwen35MoE, and pure KV cache MiniCPM5)
     const llama_kv_cache         * tgt_kv   = nullptr;
     const llama_memory_recurrent * tgt_recr = nullptr;
     if (!use_ext) {
-        auto * mem_hyb = dynamic_cast<const llama_memory_hybrid *>(cparams.ctx_other->get_memory());
-        GGML_ASSERT(mem_hyb != nullptr && "DSpine2 live CLSM requires hybrid target memory (Qwen4Exp / Qwen35MoE)");
-        tgt_kv   = mem_hyb->get_mem_attn();
-        tgt_recr = mem_hyb->get_mem_recr();
-        GGML_ASSERT(tgt_kv != nullptr && tgt_recr != nullptr);
+        bool has_hybrid_idx_unused = false;
+        dspine_resolve_target_memory(cparams.ctx_other->get_memory(), tgt_kv, tgt_recr, has_hybrid_idx_unused);
+        GGML_ASSERT(tgt_kv != nullptr && "DSpine2 live CLSM requires target KV cache (hybrid or pure KV)");
+        if (dspine_model_uses_gdn(model)) {
+            GGML_ASSERT(tgt_recr != nullptr && "DSpine2 with GDN readers requires hybrid target memory");
+        }
     }
 
     const int64_t N = params.dspine_n_seq;
@@ -3426,14 +4228,14 @@ llama_model_dspine::graph::graph(const llama_model & model, const llm_graph_para
         // preserving strict per-sequence isolation (RoPE pos, KV stream, QSA mask,
         // valid_prev, GDN boundary/state, bridge, tail/selector).
         // ===================================================================
-        GGML_ASSERT(!use_ext && tgt_kv != nullptr && tgt_recr != nullptr);
+        GGML_ASSERT(!use_ext && tgt_kv != nullptr);
         const int64_t M = B * N;
         const bool all_gdn_graph = params.dspine_valid_prev;
-        const bool any_gdn_state = params.dspine_has_gdn_state;
+        const bool any_gdn_state = params.dspine_has_gdn_state && tgt_recr != nullptr;
         const bool use_host_res_ctx = st.layer_fusion_probs_loaded &&
                                       st.layer_fusion_probs_host.size() == (size_t) (6 * n_layer);
         const int32_t gdn_lid_0 = resolve_dspine_gdn_lid0(ds.gdn_target_layers);
-        const ggml_tensor * s0_ref = (any_gdn_state && (size_t) gdn_lid_0 < tgt_recr->s_l.size())
+        const ggml_tensor * s0_ref = (any_gdn_state && tgt_recr != nullptr && (size_t) gdn_lid_0 < tgt_recr->s_l.size())
                 ? tgt_recr->s_l[gdn_lid_0]
                 : nullptr;
         const int32_t gdn_snap_base = (s0_ref != nullptr) ? (int32_t) s0_ref->ne[1] : 1;
@@ -4739,20 +5541,31 @@ llama_model_dspine::graph::graph(const llama_model & model, const llm_graph_para
             const ggml_type qsa_kv_type = use_qsa_kv_q8 ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
 
             ggml_tensor * Q_c = Q_p;
-            ggml_tensor * K_blk_kv = ggml_cast(ctx0, ggml_permute(ctx0, K_blk, 0, 2, 1, 3), qsa_kv_type);
-            ggml_tensor * V_blk_kv = ggml_cast(ctx0, ggml_permute(ctx0, V_blk, 0, 2, 1, 3), qsa_kv_type);
-            ggml_tensor * K_f16 = K_blk_kv;
-            ggml_tensor * V_f16 = V_blk_kv;
-            if (qsa_n_kv > 0) {
-                // Expand tiny current-block K/V projections first so each
-                // GET_ROWS -> RESHAPE -> PERMUTE -> CPY(F16|Q8_0) -> CONCAT(dim=1) chain
-                // stays strictly adjacent for single-pass HTP_GET_ROWS_KERNEL_HEAD_SPLIT_{F16,Q8_0} fusion.
-                ggml_build_forward_expand(gf, K_blk_kv);
-                ggml_build_forward_expand(gf, V_blk_kv);
-                ggml_tensor * K_pre_kv = ggml_cast(ctx0, ggml_permute(ctx0, K_pre, 0, 2, 1, 3), qsa_kv_type);
-                ggml_tensor * V_pre_kv = ggml_cast(ctx0, ggml_permute(ctx0, V_pre, 0, 2, 1, 3), qsa_kv_type);
-                K_f16 = ggml_concat(ctx0, K_pre_kv, K_blk_kv, 1); // [n_hd, n_tot_kv, n_head_kv]
-                V_f16 = ggml_concat(ctx0, V_pre_kv, V_blk_kv, 1); // [n_hd, n_tot_kv, n_head_kv]
+            ggml_tensor * K_f16 = nullptr;
+            ggml_tensor * V_f16 = nullptr;
+            const bool htp_kv_concat = dspine_same_htp_dev(model.layers[li].wq, model.layers[li].wq);
+            if (htp_kv_concat || qsa_n_kv == 0) {
+                ggml_tensor * K_blk_kv = ggml_cast(ctx0, ggml_permute(ctx0, K_blk, 0, 2, 1, 3), qsa_kv_type);
+                ggml_tensor * V_blk_kv = ggml_cast(ctx0, ggml_permute(ctx0, V_blk, 0, 2, 1, 3), qsa_kv_type);
+                K_f16 = K_blk_kv;
+                V_f16 = V_blk_kv;
+                if (qsa_n_kv > 0) {
+                    // Expand tiny current-block K/V projections first so each
+                    // GET_ROWS -> RESHAPE -> PERMUTE -> CPY(F16|Q8_0) -> CONCAT(dim=1) chain
+                    // stays strictly adjacent for single-pass HTP_GET_ROWS_KERNEL_HEAD_SPLIT_{F16,Q8_0} fusion.
+                    ggml_build_forward_expand(gf, K_blk_kv);
+                    ggml_build_forward_expand(gf, V_blk_kv);
+                    ggml_tensor * K_pre_kv = ggml_cast(ctx0, ggml_permute(ctx0, K_pre, 0, 2, 1, 3), qsa_kv_type);
+                    ggml_tensor * V_pre_kv = ggml_cast(ctx0, ggml_permute(ctx0, V_pre, 0, 2, 1, 3), qsa_kv_type);
+                    K_f16 = ggml_concat(ctx0, K_pre_kv, K_blk_kv, 1); // [n_hd, n_tot_kv, n_head_kv]
+                    V_f16 = ggml_concat(ctx0, V_pre_kv, V_blk_kv, 1); // [n_hd, n_tot_kv, n_head_kv]
+                }
+            } else {
+                // Non-HTP backends (e.g., CUDA ggml_cuda_op_concat) require F32 inputs to ggml_concat.
+                ggml_tensor * K_all = ggml_concat(ctx0, K_pre, K_blk, 2); // [n_hd, n_head_kv, n_tot_kv]
+                ggml_tensor * V_all = ggml_concat(ctx0, V_pre, V_blk, 2);
+                K_f16 = ggml_cast(ctx0, ggml_permute(ctx0, K_all, 0, 2, 1, 3), GGML_TYPE_F16);
+                V_f16 = ggml_cast(ctx0, ggml_permute(ctx0, V_all, 0, 2, 1, 3), GGML_TYPE_F16);
             }
 
             if (gmode == 0 || dl.clsm_h_down == nullptr) {
@@ -6019,11 +6832,15 @@ int32_t llama_context::dspine_draft_step(
         }
         cparams.ctx_other->synchronize();
 
-        auto * mem_hyb = dynamic_cast<const llama_memory_hybrid *>(cparams.ctx_other->get_memory());
-        GGML_ASSERT(mem_hyb != nullptr);
-        const bool has_hybrid_idx = (dynamic_cast<const llama_memory_hybrid_idx *>(mem_hyb) != nullptr);
-        const auto * tgt_kv   = mem_hyb->get_mem_attn();
-        const auto * tgt_recr = mem_hyb->get_mem_recr();
+        const llama_kv_cache         * tgt_kv         = nullptr;
+        const llama_memory_recurrent * tgt_recr       = nullptr;
+        bool                           has_hybrid_idx = false;
+        dspine_resolve_target_memory(cparams.ctx_other->get_memory(), tgt_kv, tgt_recr, has_hybrid_idx);
+        const bool uses_gdn = dspine_model_uses_gdn(model);
+        if (tgt_kv == nullptr || (uses_gdn && tgt_recr == nullptr)) {
+            st.active = false;
+            return 0;
+        }
         if (tgt_kv->is_flash_streaming()) {
             // Tier-2 Active Flash KV Streaming keeps KV pages on disk rather than resident in
             // device RAM, so raw target K/V tensor pointers are unsafe for live CLSM reads.
@@ -6042,7 +6859,7 @@ int32_t llama_context::dspine_draft_step(
         st.qsa_rot_k_n  = tgt_kv->get_attn_rot_k_n();
         st.qsa_rot_v_n  = tgt_kv->get_attn_rot_v_n();
         st.tgt_kv_gen      = tgt_kv->get_storage_gen();
-        st.tgt_recr_gen    = tgt_recr->buffer_generation();
+        st.tgt_recr_gen    = tgt_recr ? tgt_recr->buffer_generation() : 0;
         st.tgt_kv_alloc    = tgt_kv->get_kv_alloc_size();
         st.tgt_kv_n_stream = std::max<uint32_t>(1u, tgt_kv->get_n_stream());
 
@@ -6078,33 +6895,88 @@ int32_t llama_context::dspine_draft_step(
             const int32_t k_sel = st.env_cfg.k_sel_ovr > 0
                     ? st.env_cfg.k_sel_ovr
                     : (int32_t) model.hparams.dspine_k_sel;
-            const int32_t w_loc = llama_dspine_env_config::resolve_fallback_w_loc(
-                    k_sel,
-                    (int32_t) model.hparams.dspine_w_loc,
-                    st.env_cfg.fallback_wloc,
-                    has_hybrid_idx);
-            llama_dspine_env_config::select_fallback_kv_cells(
-                    cells, k_sel, w_loc, st.env_cfg.fallback_mode);
-            for (int32_t & c_idx : cells) {
-                GGML_ASSERT(c_idx >= 0 && (uint32_t) c_idx < st.tgt_kv_alloc);
-                c_idx += kv_stream_off;
-            }
-            st.qsa_n_kv = (int32_t) cells.size();
-            for (int li = 0; li < n_layer; ++li) {
-                st.qsa_sel_slots[li] = cells;
+            if ((st.env_cfg.fallback_mode == 2 || st.env_cfg.fallback_mode == 3) &&
+                k_sel > 0 && (int32_t) cells.size() > k_sel && !model.dspine.qsa_target_layers.empty()) {
+                const llama_model * model_tgt = llama_get_model(cparams.ctx_other);
+                if (st.env_cfg.fallback_mode == 3) {
+                    int32_t min_sz = INT32_MAX;
+                    for (int li = 0; li < n_layer; ++li) {
+                        std::vector<int32_t> sel;
+                        dspine_select_block_mean_kv_cells(
+                                model, model_tgt, tgt_kv, st, li, model.dspine.qsa_target_layers[li],
+                                inp->seq_id, kv_stream_off, (int32_t) inp->anc_pos,
+                                inp->aux_prev, inp->valid_prev, cells, k_sel, st.env_cfg.fallback_wloc,
+                                (int32_t) cparams.n_threads, sel);
+                        for (int32_t & c_idx : sel) {
+                            GGML_ASSERT(c_idx >= 0 && (uint32_t) c_idx < st.tgt_kv_alloc);
+                            c_idx += kv_stream_off;
+                        }
+                        min_sz = std::min<int32_t>(min_sz, (int32_t) sel.size());
+                        st.qsa_sel_slots[li].swap(sel);
+                    }
+                    st.qsa_n_kv = (min_sz == INT32_MAX) ? 0 : min_sz;
+                    for (int li = 0; li < n_layer; ++li) {
+                        if ((int32_t) st.qsa_sel_slots[li].size() > st.qsa_n_kv) {
+                            const int32_t drop = (int32_t) st.qsa_sel_slots[li].size() - st.qsa_n_kv;
+                            // Preserve the sink prefix and local tail if sizes ever diverge.
+                            const int32_t erase_pos = std::min<int32_t>(64, st.qsa_n_kv);
+                            st.qsa_sel_slots[li].erase(
+                                    st.qsa_sel_slots[li].begin() + erase_pos,
+                                    st.qsa_sel_slots[li].begin() + erase_pos + drop);
+                        }
+                    }
+                } else {
+                    const int32_t ref_lid = model.dspine.qsa_target_layers.back();
+                    std::vector<int32_t> sel;
+                    dspine_select_block_mean_kv_cells(
+                            model, model_tgt, tgt_kv, st, 0, ref_lid,
+                            inp->seq_id, kv_stream_off, (int32_t) inp->anc_pos,
+                            inp->aux_prev, inp->valid_prev, cells, k_sel, st.env_cfg.fallback_wloc,
+                            (int32_t) cparams.n_threads, sel);
+                    for (int32_t & c_idx : sel) {
+                        GGML_ASSERT(c_idx >= 0 && (uint32_t) c_idx < st.tgt_kv_alloc);
+                        c_idx += kv_stream_off;
+                    }
+                    st.qsa_n_kv = (int32_t) sel.size();
+                    for (int li = 0; li < n_layer; ++li) {
+                        st.qsa_sel_slots[li] = sel;
+                    }
+                }
+            } else {
+                const int32_t w_loc = llama_dspine_env_config::resolve_fallback_w_loc(
+                        k_sel,
+                        (int32_t) model.hparams.dspine_w_loc,
+                        st.env_cfg.fallback_wloc,
+                        has_hybrid_idx);
+                llama_dspine_env_config::select_fallback_kv_cells(
+                        cells, k_sel, w_loc, st.env_cfg.fallback_mode);
+                for (int32_t & c_idx : cells) {
+                    GGML_ASSERT(c_idx >= 0 && (uint32_t) c_idx < st.tgt_kv_alloc);
+                    c_idx += kv_stream_off;
+                }
+                st.qsa_n_kv = (int32_t) cells.size();
+                for (int li = 0; li < n_layer; ++li) {
+                    st.qsa_sel_slots[li] = cells;
+                }
             }
         }
 
-        const int32_t gdn_lid_0 = resolve_dspine_gdn_lid0(model.dspine.gdn_target_layers);
-        st.gdn_cell      = tgt_recr->find_seq_cell(inp->seq_id);
-        st.has_gdn_state = (st.gdn_cell >= 0 && inp->valid_prev);
-        ggml_tensor * s0_all  = ((size_t) gdn_lid_0 < tgt_recr->s_l.size())      ? tgt_recr->s_l[gdn_lid_0]      : nullptr;
-        ggml_tensor * s0_snap = ((size_t) gdn_lid_0 < tgt_recr->s_snap_l.size()) ? tgt_recr->s_snap_l[gdn_lid_0] : nullptr;
-        const bool direct_slot = st.has_gdn_state && s0_all != nullptr &&
-                                 dspine_same_htp_dev(model.layers[0].wq, s0_all);
-        // When HTP direct-slot GDN is active, a single runtime slot tensor selects both FP32 s_l[0]
-        // and FP16 s_snap_l[slot-1] without changing graph topology between call 1 and call 2.
-        st.gdn_from_snap = !direct_slot && (st.has_gdn_state && st.gdn_cell > 0 && s0_snap != nullptr);
+        if (uses_gdn && tgt_recr != nullptr) {
+            const int32_t gdn_lid_0 = resolve_dspine_gdn_lid0(model.dspine.gdn_target_layers);
+            st.gdn_cell      = tgt_recr->find_seq_cell(inp->seq_id);
+            st.has_gdn_state = (st.gdn_cell >= 0 && inp->valid_prev);
+            ggml_tensor * s0_all  = ((size_t) gdn_lid_0 < tgt_recr->s_l.size())      ? tgt_recr->s_l[gdn_lid_0]      : nullptr;
+            ggml_tensor * s0_snap = ((size_t) gdn_lid_0 < tgt_recr->s_snap_l.size()) ? tgt_recr->s_snap_l[gdn_lid_0] : nullptr;
+            const bool direct_slot = st.has_gdn_state && s0_all != nullptr &&
+                                     dspine_same_htp_dev(model.layers[0].wq, s0_all);
+            // When HTP direct-slot GDN is active, a single runtime slot tensor selects both FP32 s_l[0]
+            // and FP16 s_snap_l[slot-1] without changing graph topology between call 1 and call 2.
+            st.gdn_from_snap = !direct_slot && (st.has_gdn_state && st.gdn_cell > 0 && s0_snap != nullptr);
+        } else {
+            st.gdn_cell      = -1;
+            st.has_gdn_state = false;
+            st.gdn_from_snap = false;
+        }
     }
 
     const bool can_shrink_b = st.no_bridge && (st.tail_steps == 0) && !st.capture_debug;
@@ -6439,14 +7311,12 @@ int32_t llama_context::dspine_draft_batch(
     }
     cparams.ctx_other->synchronize();
 
-    auto * mem_hyb = dynamic_cast<const llama_memory_hybrid *>(cparams.ctx_other->get_memory());
-    if (mem_hyb == nullptr) {
-        return run_serial_fallback();
-    }
-    const bool has_hybrid_idx = (dynamic_cast<const llama_memory_hybrid_idx *>(mem_hyb) != nullptr);
-    const auto * tgt_kv   = mem_hyb->get_mem_attn();
-    const auto * tgt_recr = mem_hyb->get_mem_recr();
-    if (tgt_kv == nullptr || tgt_recr == nullptr) {
+    const llama_kv_cache         * tgt_kv         = nullptr;
+    const llama_memory_recurrent * tgt_recr       = nullptr;
+    bool                           has_hybrid_idx = false;
+    dspine_resolve_target_memory(cparams.ctx_other->get_memory(), tgt_kv, tgt_recr, has_hybrid_idx);
+    const bool uses_gdn = dspine_model_uses_gdn(model);
+    if (tgt_kv == nullptr || (uses_gdn && tgt_recr == nullptr) || st.env_cfg.fallback_mode >= 2) {
         return run_serial_fallback();
     }
     if (tgt_kv->is_flash_streaming()) {
@@ -6466,8 +7336,8 @@ int32_t llama_context::dspine_draft_batch(
 
     const llama_model * model_tgt = llama_get_model(cparams.ctx_other);
     const int32_t gdn_lid_0 = resolve_dspine_gdn_lid0(model.dspine.gdn_target_layers);
-    ggml_tensor * s0_all  = ((size_t) gdn_lid_0 < tgt_recr->s_l.size())      ? tgt_recr->s_l[gdn_lid_0]      : nullptr;
-    ggml_tensor * s0_snap = ((size_t) gdn_lid_0 < tgt_recr->s_snap_l.size()) ? tgt_recr->s_snap_l[gdn_lid_0] : nullptr;
+    ggml_tensor * s0_all  = (uses_gdn && tgt_recr != nullptr && (size_t) gdn_lid_0 < tgt_recr->s_l.size())      ? tgt_recr->s_l[gdn_lid_0]      : nullptr;
+    ggml_tensor * s0_snap = (uses_gdn && tgt_recr != nullptr && (size_t) gdn_lid_0 < tgt_recr->s_snap_l.size()) ? tgt_recr->s_snap_l[gdn_lid_0] : nullptr;
     const int32_t gdn_snap_base = (s0_all != nullptr) ? (int32_t) s0_all->ne[1] : 1;
 
     // Stage per-sequence metadata & check for mixed s_l / s_snap_l GDN state planes.
@@ -6557,15 +7427,21 @@ int32_t llama_context::dspine_draft_batch(
         }
         max_qsa_n_kv = std::max(max_qsa_n_kv, dst.qsa_n_kv);
 
-        dst.gdn_cell      = tgt_recr->find_seq_cell(src.seq_id);
-        dst.has_gdn_state = (dst.gdn_cell >= 0 && src.valid_prev);
-        if (dst.has_gdn_state) {
-            any_gdn = true;
-            const bool is_snap = (s0_snap != nullptr && dst.gdn_cell >= gdn_snap_base);
-            if (is_snap) any_gdn_snap = true;
-            else         any_gdn_main = true;
+        if (uses_gdn && tgt_recr != nullptr) {
+            dst.gdn_cell      = tgt_recr->find_seq_cell(src.seq_id);
+            dst.has_gdn_state = (dst.gdn_cell >= 0 && src.valid_prev);
+            if (dst.has_gdn_state) {
+                any_gdn = true;
+                const bool is_snap = (s0_snap != nullptr && dst.gdn_cell >= gdn_snap_base);
+                if (is_snap) any_gdn_snap = true;
+                else         any_gdn_main = true;
+            } else {
+                all_gdn = false;
+            }
         } else {
-            all_gdn = false;
+            dst.gdn_cell      = -1;
+            dst.has_gdn_state = false;
+            all_gdn           = false;
         }
     }
 
@@ -6667,7 +7543,7 @@ int32_t llama_context::dspine_draft_batch(
     st.qsa_rot_k_n     = tgt_kv->get_attn_rot_k_n();
     st.qsa_rot_v_n     = tgt_kv->get_attn_rot_v_n();
     st.tgt_kv_gen      = tgt_kv->get_storage_gen();
-    st.tgt_recr_gen    = tgt_recr->buffer_generation();
+    st.tgt_recr_gen    = tgt_recr ? tgt_recr->buffer_generation() : 0;
     st.tgt_kv_alloc    = kv_alloc;
     st.tgt_kv_n_stream = kv_n_stream;
     st.n_prop_active   = n_prop;
@@ -6973,8 +7849,12 @@ bool llama_dspine_warmup(struct llama_context * ctx_dft) {
 
     // Pre-stage QSA Hadamard rotation matrices if target uses quantized KV with attn_rot enabled
     // (0 bytes when disabled).
-    if (auto * mem_hyb = dynamic_cast<const llama_memory_hybrid *>(cp.ctx_other->get_memory())) {
-        if (const auto * tgt_kv = mem_hyb->get_mem_attn()) {
+    {
+        const llama_kv_cache         * tgt_kv = nullptr;
+        const llama_memory_recurrent * tgt_recr_unused = nullptr;
+        bool has_hyb_unused = false;
+        dspine_resolve_target_memory(cp.ctx_other->get_memory(), tgt_kv, tgt_recr_unused, has_hyb_unused);
+        if (tgt_kv != nullptr) {
             ctx_dft->dspine_ensure_qsa_rot_tensors(tgt_kv);
         }
     }

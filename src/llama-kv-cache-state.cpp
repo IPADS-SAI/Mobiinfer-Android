@@ -165,6 +165,9 @@ const slot_info_vec_t *   sinfos_in) {
         if (sinfos_out) {
             (*sinfos_out)[s] = sinfo;
         }
+        if (seq_id >= 0) {
+            record_edit(seq_id, 0);
+        }
     }
 }
 
