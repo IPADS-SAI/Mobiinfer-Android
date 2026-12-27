@@ -526,6 +526,26 @@ static void test_declarative_prop_bridge_tables_and_rollback() {
     CHECK(env_equals("MOBIINFER_TEST_BRIDGE_B", nullptr), "empty prop clears stale env");
     ::unsetenv("MOBIINFER_TEST_BRIDGE_A");
 
+    // Exercise the actual JNI registration table, including a fresh start with
+    // all three properties unset after an expert-only run.
+    const std::unordered_map<std::string, std::string> hmx_props = {
+        { "debug.mobiinfer.int_hmx", "auto" },
+        { "debug.mobiinfer.int_hmx_moe", "only" },
+        { "debug.mobiinfer.int_hmx_fwht", "1" },
+    };
+    const auto hmx_reader = [&](const char * prop) -> std::string {
+        const auto it = hmx_props.find(prop);
+        return it != hmx_props.end() ? it->second : std::string();
+    };
+    const auto & direct = mobiinfer::kJniInitDirectPropBridges;
+    CHECK(mobiinfer::android_bridge_props_to_env(direct, hmx_reader) == 3, "INT HMX settings registered");
+    CHECK(env_equals("GGML_HEXAGON_INT_HMX", "auto"), "INT HMX mode forwarded");
+    CHECK(env_equals("GGML_HEXAGON_INT_HMX_MOE", "only"), "INT HMX scope forwarded");
+    CHECK(env_equals("GGML_HEXAGON_INT_HMX_FWHT", "1"), "INT HMX FWHT forwarded");
+    mobiinfer::android_bridge_props_to_env(direct, [](const char *) { return std::string(); });
+    CHECK(env_equals("GGML_HEXAGON_INT_HMX", nullptr) && env_equals("GGML_HEXAGON_INT_HMX_MOE", nullptr) &&
+          env_equals("GGML_HEXAGON_INT_HMX_FWHT", nullptr), "No stale INT HMX values after reset");
+
     // 2. Scoped table override + guarded moe_config helpers restore cleanly on MoE -> dense switch.
     ::unsetenv("LLAMA_MOE_CHUNK_PAGING");
     ::setenv("LLAMA_MOE_OWNERSHIP_GROUP", "keep_outer", 1);

@@ -202,6 +202,9 @@ struct server_context {
     using moe_pressure_owner_cb_t = void (*)(llama_context * ctx, bool all_slots_idle);
     void set_moe_pressure_owner_cb(moe_pressure_owner_cb_t cb);
 
+    // Shared by the server's persisted metadata and Android's prompt lookup key.
+    static std::string kv_snapshot_backend_suffix(const llama_context * ctx);
+
     // Configure disk-backed LRU session KV snapshot persistence for long prompts.
     void configure_kv_snapshot_store(
             const std::string & snapshot_dir,

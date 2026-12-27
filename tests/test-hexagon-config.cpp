@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <map>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -63,8 +64,25 @@ void test_int_hmx() {
         CHECK(hmx.fwht, "FWHT enabled");
         CHECK(hmx.enabled(true) == (entry.second != 0), "Expert INT HMX requires a valid group");
         CHECK(hmx.enabled(false) == (entry.second != 0), "Dense INT HMX requires a valid group");
+        CHECK((hmx.snapshot_id() != 0) == (entry.second != 0), "Only active modes change the snapshot key");
         CHECK(has_warning_substr(cfg.warnings, "invalid GGML_HEXAGON_INT_HMX") ==
               (entry.second == 0 && entry.first != "0"), "INT HMX warning %s", entry.first.c_str());
+    }
+    std::set<uint32_t> ids;
+    for (const char * group : {"256", "512", "1024", "2048", "4096", "auto"}) {
+        for (const char * scope : {"0", "1", "only"}) {
+            for (const char * fwht : {"0", "1"}) {
+                EnvMap config = {{"GGML_HEXAGON_INT_HMX", group}, {"GGML_HEXAGON_INT_HMX_MOE", scope},
+                                 {"GGML_HEXAGON_INT_HMX_FWHT", fwht}};
+                const auto id = ggml_hexagon_config_parse(79, make_lookup(config), false).int_hmx.snapshot_id();
+                CHECK(id && ids.insert(id).second, "Separate KV snapshot for group=%s scope=%s fwht=%s", group, scope, fwht);
+                if (std::string(group) == "2048") {
+                    config["GGML_HEXAGON_INT_HMX"] = "1";
+                    CHECK(ggml_hexagon_config_parse(79, make_lookup(config), false).int_hmx.snapshot_id() == id,
+                          "Numeric aliases share a snapshot key");
+                }
+            }
+        }
     }
     EnvMap env = {{"GGML_HEXAGON_INT_HMX", "auto"}};
     auto cfg = ggml_hexagon_config_parse(79, make_lookup(env), false);

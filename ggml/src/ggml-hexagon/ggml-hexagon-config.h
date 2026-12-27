@@ -36,7 +36,7 @@ struct ggml_hexagon_device_config {
 // Optional integer prefill. Keep the expert scope separate so it is possible
 // to measure changes to routed projections without also changing attention.
 struct ggml_hexagon_int_hmx_config {
-    enum class scope { dense, both, experts };
+    enum class scope { dense = 0, both = 1, experts = 2 };
 
     uint8_t group_tiles = 0;  // 32 K elements per tile, 0 disables the path
     scope   projections = scope::dense;
@@ -45,6 +45,15 @@ struct ggml_hexagon_int_hmx_config {
 
     bool enabled(bool routed) const {
         return group_tiles && (routed ? projections != scope::dense : projections != scope::experts);
+    }
+
+    // Encode the resolved settings, so aliases share a namespace and disabled
+    // configurations remain compatible with pre-existing FP16 KV snapshots.
+    uint32_t snapshot_id() const {
+        if (!group_tiles) {
+            return 0;
+        }
+        return group_tiles | (uint32_t(automatic) << 8) | (uint32_t(fwht) << 9) | (uint32_t(projections) << 10);
     }
 
     // A shared A8 cache pays off when multiple hot experts consume each row.

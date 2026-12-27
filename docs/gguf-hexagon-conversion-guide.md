@@ -248,7 +248,12 @@ export GGML_HEXAGON_INT_HMX_FWHT=0
 | `GGML_HEXAGON_INT_HMX_FWHT` | `1` applies a signed 32-point Walsh–Hadamard transform to both operands. The default is `0`. |
 
 The corresponding Android debug properties are `debug.mobiinfer.int_hmx`,
-`debug.mobiinfer.int_hmx_moe` and `debug.mobiinfer.int_hmx_fwht`.
+`debug.mobiinfer.int_hmx_moe` and `debug.mobiinfer.int_hmx_fwht`. Set these
+before starting the app and restart the process after changing them. The
+backend reads the settings once. Disk KV snapshots created with integer
+prefill are separated by the resolved mode, expert scope, transform, batch
+size and microbatch size. Disabling integer prefill preserves the original
+snapshot keys.
 
 The DSP expands `IQ2_NL_G16`, `IQ3_NL_G16`, `IQ4_NL`, `IQ5_NL_G16`, `Q4_0`
 and `Q8_0` tiles directly to signed bytes in VTCM. It quantizes activations
@@ -273,11 +278,20 @@ following batch sizes so that experts can reuse quantized activations.
 Other routing patterns and small experts within a mixed batch continue
 through the original pipeline.
 
+Use the actual microbatch size to check eligibility. A long prompt can be
+split into smaller graphs. For example, the Android server's dense path
+defaults to at most 512 rows per microbatch. On a device with enough memory
+and a batch size of at least 1024, set `debug.mobiinfer.ubatch=1024` to test
+larger graphs. Set `debug.mobiinfer.htp_profile=1` to check dispatch and
+disable it before measuring throughput.
+
 All modes require a supported HMX operation with default precision, at least
 64 rows per projection or expert, K and output width divisible by 64, K at
-most 8192, aligned buffers and sufficient VTCM. Routed experts require a
-single device. Single-token decode, unsupported fusions and ineligible
-operations keep the existing path.
+most 8192, aligned buffers and sufficient VTCM. Routed projections run on
+one HTP per operation. Layer placement across separate HTPs is supported.
+An operation split across a group of HTPs keeps the original routed kernel.
+Single-token decode, unsupported fusions and ineligible operations keep
+the existing path.
 
 For a device check, set `GGML_HEXAGON_DEVICES=1` and
 `GGML_HEXAGON_PROFILE=1` and run `test-hexagon-int-hmx` with the feature

@@ -385,6 +385,7 @@ struct MoeRuntime::Impl {
             }
         }
 
+        spec_sig.append(server_context::kv_snapshot_backend_suffix(ctx));
         mobiinfer::KvSnapFingerprint fp{};
         fp.model_path = params.model.path;
         fp.model_size = model_file_size;
