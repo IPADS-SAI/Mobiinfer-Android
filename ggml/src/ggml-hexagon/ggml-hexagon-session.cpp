@@ -1013,6 +1013,9 @@ void ggml_hexagon_session::enqueue_mdev_group() {
 }
 
 bool ggml_hexagon_session::enqueue_cpy(const ggml_tensor * src, ggml_tensor * dst, const ggml_tensor * sync_tensor, uint32_t fence_seq) {
+    if (this->has_error()) {
+        return false;
+    }
     htp_opnode cpy_node(sync_tensor ? HTP_OP_CPY_FENCE : HTP_OP_CPY);
     bool skip_empty = false;
     if (!htp_prepare_cpy_opnode(this, src, dst, sync_tensor, fence_seq, cpy_node, &skip_empty)) {
@@ -1022,7 +1025,7 @@ bool ggml_hexagon_session::enqueue_cpy(const ggml_tensor * src, ggml_tensor * ds
         return true;
     }
     this->enqueue_op(cpy_node);
-    return true;
+    return !this->has_error();
 }
 
 void ggml_hexagon_session::enqueue_fence(const ggml_tensor * sync_tensor, uint32_t fence_seq, bool wait) {

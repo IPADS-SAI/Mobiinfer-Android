@@ -527,6 +527,11 @@ static bool ggml_hexagon_cpy_tensor_async_phys(ggml_backend_t backend_src, ggml_
     auto sess_src = static_cast<ggml_hexagon_session *>(backend_src->context);
     auto sess_dst = static_cast<ggml_hexagon_session *>(backend_dst->context);
 
+    htp_opnode probe_node(HTP_OP_CPY);
+    if (!htp_prepare_cpy_opnode(sess_src, src, dst, nullptr, 0, probe_node, nullptr)) {
+        return false;
+    }
+
     sess_src->mmap_tensor(src);
     auto sbuf_dst = sess_dst->mmap_tensor(dst);
 
@@ -560,6 +565,11 @@ static bool ggml_hexagon_cpy_tensor_async_phys(ggml_backend_t backend_src, ggml_
 static bool ggml_hexagon_cpy_tensor_async_virt(ggml_backend_t backend_src, ggml_backend_t backend_dst, const ggml_tensor * src, ggml_tensor * dst) {
     auto sess_src = static_cast<ggml_hexagon_session *>(backend_src->context);
     auto sess_dst = static_cast<ggml_hexagon_session *>(backend_dst->context);
+
+    htp_opnode probe_node(HTP_OP_CPY);
+    if (!htp_prepare_cpy_opnode(sess_dst, src, dst, nullptr, 0, probe_node, nullptr)) {
+        return false;
+    }
 
     auto sbuf_src = sess_src->mmap_tensor(src);
     sess_dst->mmap_tensor(dst);
