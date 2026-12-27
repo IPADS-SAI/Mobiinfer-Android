@@ -18,6 +18,7 @@ static void *                original_data;
 static std::atomic<unsigned> int_hits{ 0 };
 static std::atomic<unsigned> profiles{ 0 };
 static std::atomic<unsigned> paired_ops{ 0 }, glu_ops{ 0 }, cached_ops{ 0 }, routed_glu_ops{ 0 };
+static std::atomic<unsigned> ddr_ops{ 0 };
 static bool                  check_profiles = false;
 
 static void count_hits(enum ggml_log_level level, const char * text, void * data) {
@@ -32,6 +33,7 @@ static void count_hits(enum ggml_log_level level, const char * text, void * data
             paired_ops += std::strstr(hit, " int_pair=1") != nullptr;
             glu_ops += std::strstr(hit, " int_glu=1") != nullptr;
             cached_ops += std::strstr(hit, " int_cache=1") != nullptr;
+            ddr_ops += std::strstr(hit, " int_ddr=1") != nullptr;
         }
     }
     original_log(level, text, data);
@@ -175,7 +177,7 @@ static bool check(ggml_backend_t htp,
     int64_t            t = 0;
     int_hits             = 0;
     profiles             = 0;
-    paired_ops = glu_ops = cached_ops = routed_glu_ops = 0;
+    paired_ops = glu_ops = cached_ops = routed_glu_ops = ddr_ops = 0;
     for (int i = 0; i <= repeats && ok; i++) {
         if (i == 1) {
             t = ggml_time_us();
@@ -290,6 +292,24 @@ static bool check(ggml_backend_t htp,
     return ok;
 }
 
+static bool check_long_batch(ggml_backend_t htp, bool use_cache, bool require_profile = false) {
+    // A8 exceeds an 8 MiB VTCM arena once scales and weight slots are
+    // included. The final staging chunk ends with an incomplete quad.
+    constexpr unsigned repeats = 3;
+    // At 4097 rows the 8 MiB cache limit forces per-expert packing.
+    const int          rows    = use_cache ? 4093 : 4097;
+    bool               ok      = check(htp, GGML_TYPE_IQ3_NL_G16, 2048, 64, rows, true, false, repeats, 2, true);
+    if (require_profile) {
+        const unsigned expected = use_cache ? repeats + 1 : 0;
+        std::printf("Long batch integer hits=%u cache=%u DDR=%u expected cache and DDR=%u\n", int_hits.load(),
+                    cached_ops.load(), ddr_ops.load(), expected);
+        ok = ok && int_hits && cached_ops == expected && ddr_ops == expected;
+    } else if (check_profiles && !use_cache) {
+        ok = ok && cached_ops == 0 && ddr_ops == 0;
+    }
+    return ok;
+}
+
 static bool run_tests(ggml_backend_t htp) {
     bool ok = true;
     for (auto type : { GGML_TYPE_IQ3_NL_G16, GGML_TYPE_IQ2_NL_G16, GGML_TYPE_IQ5_NL_G16, GGML_TYPE_IQ4_NL,
@@ -316,9 +336,8 @@ static bool run_tests(ggml_backend_t htp) {
     ok &= check(htp, GGML_TYPE_IQ3_NL_G16, 2048, 512, 512, true, false, 3, 4, true);
     ok &= check(htp, GGML_TYPE_IQ3_NL_G16, 2048, 512, 1024, true, false, 3, 4, true);
     ok &= check(htp, GGML_TYPE_IQ2_NL_G16, 2048, 512, 1024, true, false, 3, 2, true);
-    // A8 exceeds an 8 MiB VTCM arena once scales and weight slots are
-    // included. The final staging chunk ends with an incomplete quad.
-    ok &= check(htp, GGML_TYPE_IQ3_NL_G16, 2048, 64, 4093, true, false, 3, 2, true);
+    ok &= check_long_batch(htp, true);
+    ok &= check_long_batch(htp, false);
     for (auto layout : { routing::negative, routing::update }) {
         ok &= check(htp, GGML_TYPE_IQ3_NL_G16, 1536, 128, 1024, true, false, 3, 2, true, GGML_PREC_DEFAULT, layout);
     }
@@ -360,8 +379,16 @@ static bool sweep(ggml_backend_t htp) {
 
 int main(int argc, char ** argv) {
     const bool run_sweep = argc == 2 && !std::strcmp(argv[1], "--sweep");
-    if (argc > 1 && !run_sweep) {
-        std::fprintf(stderr, "Usage: %s [--sweep]\n", argv[0]);
+    const bool ddr       = argc == 2 && !std::strcmp(argv[1], "--check-ddr");
+    const bool uncached  = argc == 2 && !std::strcmp(argv[1], "--check-uncached");
+    if (argc > 1 && !run_sweep && !ddr && !uncached) {
+        std::fprintf(stderr, "Usage: %s [--sweep|--check-ddr|--check-uncached]\n", argv[0]);
+        return 2;
+    }
+    const char * profile = std::getenv("GGML_HEXAGON_PROFILE");
+    check_profiles       = profile && !std::strcmp(profile, "1");
+    if ((ddr || uncached) && !check_profiles) {
+        std::fprintf(stderr, "Cache checks require GGML_HEXAGON_PROFILE=1 and integer expert dispatch.\n");
         return 2;
     }
     ggml_backend_load_all();
@@ -369,13 +396,11 @@ int main(int argc, char ** argv) {
     if (!htp) {
         return 2;
     }
-    const char * profile = std::getenv("GGML_HEXAGON_PROFILE");
-    check_profiles       = profile && !std::strcmp(profile, "1");
     if (check_profiles) {
         ggml_log_get(&original_log, &original_data);
         ggml_log_set(count_hits, original_data);
     }
-    const bool ok = run_sweep ? sweep(htp) : run_tests(htp);
+    const bool ok = ddr || uncached ? check_long_batch(htp, ddr, true) : run_sweep ? sweep(htp) : run_tests(htp);
     if (check_profiles) {
         ggml_log_set(original_log, original_data);
     }

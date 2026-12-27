@@ -305,6 +305,14 @@ SwiGLU and `int_cache=1` marks activation reuse across routed experts.
 For batches of 2049 to 4096 tokens with K = 2048, the paired kernel may
 use up to 8 MiB of temporary DSP memory for A8 rows (`int_ddr=1`).
 If the allocation fails, the kernel can still quantize per expert.
+
+To check both sides of the cache limit on a device with 8 MiB of VTCM,
+keep profiling enabled and set `GGML_HEXAGON_INT_HMX=auto` and
+`GGML_HEXAGON_INT_HMX_MOE=1`. Run `test-hexagon-int-hmx --check-ddr` for
+4093 rows and `test-hexagon-int-hmx --check-uncached` for 4097 rows.
+Both require integer dispatch. The first also requires a successful DDR
+allocation, and the second checks that the kernel packs each expert separately.
+
 The extra rounding can change logits and generated tokens. Compare quality and
 prefill time for the same prompts, batch sizes and model on the target device.
 
