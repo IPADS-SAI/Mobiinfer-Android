@@ -280,6 +280,10 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-spec-draft-batch-chunking.cpp)
     set_tests_properties(test-spec-draft-batch-chunking PROPERTIES TIMEOUT 60)
     llama_build_and_test(test-sampling-248k-fast.cpp)
+    llama_build_and_test(test-dflash-fused-inject-denoise.cpp)
+    target_include_directories(test-dflash-fused-inject-denoise PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+    set_tests_properties(test-dflash-fused-inject-denoise PROPERTIES TIMEOUT 30)
     llama_build_and_test(test-greedy-argmax-gating.cpp)
     target_include_directories(test-greedy-argmax-gating PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/../src

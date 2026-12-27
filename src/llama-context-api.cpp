@@ -651,6 +651,15 @@ void llama_dflash_set_fused_inject(struct llama_context * ctx, bool enable) {
     }
 }
 
+void llama_dflash_set_fused_inject_denoise(
+        struct llama_context * ctx,
+        const float          * features,
+        int32_t                n_inject) {
+    if (ctx != nullptr) {
+        ctx->set_dflash_fused_inject_denoise(features, n_inject);
+    }
+}
+
 uint32_t llama_n_aux_rows(const llama_context * ctx) {
     return ctx->n_aux_rows();
 }
