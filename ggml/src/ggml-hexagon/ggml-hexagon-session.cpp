@@ -1012,24 +1012,17 @@ void ggml_hexagon_session::enqueue_mdev_group() {
     op_batch->add_op(group_node);
 }
 
-void ggml_hexagon_session::enqueue_cpy(const ggml_tensor * src, ggml_tensor * dst, const ggml_tensor * sync_tensor, uint32_t fence_seq) {
-    const bool with_fence = sync_tensor != nullptr;
-    htp_opnode cpy_node(with_fence ? HTP_OP_CPY_FENCE : HTP_OP_CPY);
-
-    ggml_tensor* node = cpy_node.add_dummy(*dst);
-    node->op     = GGML_OP_CPY;
-    node->src[0] = const_cast<ggml_tensor *>(src);
-    node->src[1] = with_fence ? cpy_node.add_dummy(*sync_tensor) : nullptr;
-    if (with_fence) {
-        node->op_params[0] = (int32_t) fence_seq;
+bool ggml_hexagon_session::enqueue_cpy(const ggml_tensor * src, ggml_tensor * dst, const ggml_tensor * sync_tensor, uint32_t fence_seq) {
+    htp_opnode cpy_node(sync_tensor ? HTP_OP_CPY_FENCE : HTP_OP_CPY);
+    bool skip_empty = false;
+    if (!htp_prepare_cpy_opnode(this, src, dst, sync_tensor, fence_seq, cpy_node, &skip_empty)) {
+        return false;
     }
-
-    cpy_node.init(node);
-    const bool ok = htp_kparams_solve(this, node, cpy_node.kernel_params);
-    if (ok && !with_fence && cpy_node.kparams<htp_copy_kernel_params>()->total_elems == 0) {
-        return;
+    if (skip_empty) {
+        return true;
     }
     this->enqueue_op(cpy_node);
+    return true;
 }
 
 void ggml_hexagon_session::enqueue_fence(const ggml_tensor * sync_tensor, uint32_t fence_seq, bool wait) {
