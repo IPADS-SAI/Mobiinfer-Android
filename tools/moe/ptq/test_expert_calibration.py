@@ -3,6 +3,7 @@
 import argparse
 import contextlib
 import io
+import json
 import sys
 import tempfile
 import unittest
@@ -67,6 +68,21 @@ class ExpertCalibrationTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "must differ"):
                     calibration.run(args, {}, None)
             self.assertEqual(src.read_bytes(), b"full precision source")
+
+    def test_stats_do_not_truncate_the_model_or_a_previous_report(self):
+        with tempfile.TemporaryDirectory() as directory:
+            model = Path(directory) / "out.gguf"
+            stats = Path(str(model) + ".ptq_stats.json")
+            stats.symlink_to(model)
+            model.write_bytes(b"calibrated weights")
+            calibration.write_stats(model, {"layers": []})
+            self.assertEqual(model.read_bytes(), b"calibrated weights")
+            self.assertFalse(stats.is_symlink())
+            self.assertEqual(json.loads(stats.read_text()), {"layers": []})
+            before = stats.read_bytes()
+            with self.assertRaises(ValueError):
+                calibration.write_stats(model, {"sse": float("nan")})
+            self.assertEqual(stats.read_bytes(), before)
 
     def test_mixed_layout(self):
         tensors, source = {}, {}

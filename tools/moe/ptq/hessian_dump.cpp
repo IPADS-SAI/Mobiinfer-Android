@@ -9,6 +9,7 @@
 #include <sstream>
 #include <chrono>
 #include <algorithm>
+#include <limits>
 #include <mutex>
 #include <omp.h>
 
@@ -373,6 +374,10 @@ int main(int argc, char ** argv) {
     const int max_chunks    = (argc > 4) ? parse_positive_int(argv[4], 400) : 400;
     const int chunk_len     = (argc > 5) ? parse_positive_int(argv[5], 512) : 512;
     const int n_seq         = (argc > 6) ? parse_positive_int(argv[6], 4)   : 4;
+    if (chunk_len > std::numeric_limits<int>::max() / n_seq) {
+        fprintf(stderr, "Calibration batch is too large\n");
+        return 1;
+    }
 
     const char * omp_env = getenv("OMP_NUM_THREADS");
     int n_omp = parse_positive_int(omp_env, 16);
@@ -387,6 +392,11 @@ int main(int argc, char ** argv) {
     ss << ifs.rdbuf();
     std::string text = ss.str();
     printf("[INIT] Loaded calib text: %zu bytes\n", text.size());
+    if (text.empty() || text.size() > (size_t) std::numeric_limits<int>::max() - 16) {
+        fprintf(stderr, "Empty or oversized calibration text\n");
+        llama_backend_free();
+        return 1;
+    }
 
     // Load model onto visible GPUs (split equally across all visible devices via CUDA_VISIBLE_DEVICES)
     auto mparams = llama_model_default_params();
@@ -404,9 +414,18 @@ int main(int argc, char ** argv) {
     const llama_vocab * vocab = llama_model_get_vocab(model);
     std::vector<llama_token> tokens(text.size() + 16);
     int n_tok_total = llama_tokenize(vocab, text.c_str(), (int) text.size(), tokens.data(), (int) tokens.size(), true, false);
-    if (n_tok_total < 0) {
-        tokens.resize(-n_tok_total + 16);
+    if (n_tok_total < 0 && n_tok_total != std::numeric_limits<int>::min()) {
+        tokens.resize(-n_tok_total);
         n_tok_total = llama_tokenize(vocab, text.c_str(), (int) text.size(), tokens.data(), (int) tokens.size(), true, false);
+    }
+    // Collector::init opens output files for writing. Reject a failed or
+    // incomplete corpus before it can replace a previous calibration.
+    if (n_tok_total < chunk_len) {
+        fprintf(stderr, "Need a complete calibration chunk of %d tokens (tokenizer returned %d)\n",
+                chunk_len, n_tok_total);
+        llama_model_free(model);
+        llama_backend_free();
+        return 1;
     }
     tokens.resize(n_tok_total);
     int total_chunks = n_tok_total / chunk_len;

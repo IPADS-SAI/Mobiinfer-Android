@@ -1,5 +1,6 @@
 """GGUF and activation handling shared by the Qwen4 expert calibrators."""
 
+import json
 import shutil
 import tempfile
 from concurrent.futures import ProcessPoolExecutor
@@ -196,6 +197,16 @@ def record_replay(summary, args):
         )
     }
     print(f"[INT HMX] {summary['int_hmx_coverage']}", flush=True)
+
+
+def write_stats(model, summary):
+    """Publish the report without following a link to a model or truncating it."""
+    path = Path(str(model) + ".ptq_stats.json")
+    with tempfile.TemporaryDirectory(prefix=".ptq-stats-", dir=path.parent) as tmp:
+        staged = Path(tmp) / "stats.json"
+        with staged.open("w", encoding="utf-8") as f:
+            json.dump(summary, f, indent=2, allow_nan=False)
+        staged.replace(path)
 
 
 def patch_experts(args, tensors, tmp_dir):

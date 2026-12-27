@@ -12,7 +12,6 @@ Guaranteed monotonic descent on Tr((Q - W) H_reg (Q - W)^T) with zero inference 
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import sys
 import time
@@ -387,8 +386,7 @@ def main() -> int:
         "layers": all_stats,
     }
     calibration.record_replay(summary, args)
-    with open(args.out_gguf + ".ptq_stats.json", "w", encoding="utf-8") as fm:
-        json.dump(summary, fm, indent=2)
+    calibration.write_stats(args.out_gguf, summary)
     print(
         f"[COMPLETE] {args.out_gguf} in {summary['elapsed_s']}s | "
         f"gate {tot_g0:.1f}->{tot_g1:.1f} ({(1 - tot_g1 / max(tot_g0, 1e-12)) * 100:+.1f}%) | "

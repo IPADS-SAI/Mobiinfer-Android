@@ -23,7 +23,6 @@ tensors untouched.
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import sys
 import time
@@ -690,9 +689,7 @@ def main() -> int:
         "layers": all_stats,
     }
     calibration.record_replay(summary, args)
-    meta_path = args.out_gguf + ".ptq_stats.json"
-    with open(meta_path, "w", encoding="utf-8") as fm:
-        json.dump(summary, fm, indent=2)
+    calibration.write_stats(args.out_gguf, summary)
     print(
         f"[COMPLETE] {args.out_gguf} in {summary['elapsed_s']}s | "
         f"MSE gate={tot_g:.2f} up={tot_u:.2f} down={tot_d:.2f}",
