@@ -5,6 +5,7 @@
   MobiInfer · Android
 </h1>
 
+<a href="https://trendshift.io/repositories/314691?utm_source=repository-badge&amp;utm_medium=badge&amp;utm_campaign=badge-repository-314691" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/repositories/314691" alt="IPADS-SAI/Mobiinfer-Android | Trendshift" width="250" height="55"/></a>
 
 **Running a 35B-class MoE locally on a phone**
 

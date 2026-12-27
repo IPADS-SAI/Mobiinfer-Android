@@ -5,6 +5,7 @@
   MobiInfer · Android
 </h1>
 
+<a href="https://trendshift.io/repositories/314691?utm_source=repository-badge&amp;utm_medium=badge&amp;utm_campaign=badge-repository-314691" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/repositories/314691" alt="IPADS-SAI/Mobiinfer-Android | Trendshift" width="250" height="55"/></a>
 
 **在手机上本地运行 35B 级 MoE 大模型**
 
@@ -15,6 +16,7 @@
 [![License](https://img.shields.io/badge/license-Apache--2.0%20%2B%20commercial%20terms-lightgrey)](LICENSE)
 
 中文 | [English](README_EN.md)
+
 
 </div>
 
@@ -196,6 +198,11 @@ adb install -r MobiInfer-Android-<version>.apk
 ### 3. 开跑
 
 下载完成后，选中模型并开始对话。支持视觉输入的模型还可以附图提问。要确认实际使用的后端，请在模型加载完成后查看诊断日志中的 `Ready: … on CPU` 或 `Ready: … on GPU_VULKAN` 等记录。反馈兼容性问题时，请附上机型、应用版本、模型、实际后端、上下文长度和性能自测结果，隐去私人内容。
+
+### 交流与问题反馈
+MobiInfer正在持续迭代中，欢迎大家加入**内测微信群**向我们反馈问题，也欢迎大家交流端侧技术。
+
+<img width="450" height="680" alt="image" src="https://github.com/user-attachments/assets/390f8f47-2312-4228-871b-9fb71e28e210" />
 
 ---
 
