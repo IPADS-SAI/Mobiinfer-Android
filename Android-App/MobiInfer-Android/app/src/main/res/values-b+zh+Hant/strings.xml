@@ -428,7 +428,7 @@
     <string name="model_desc_minicpm5_q3k">MiniCPM5 15B-A2.5B 輕量級裝置端 MoE（Q4_K 稠密主幹 + imatrix Q3_K Compact 27 層 Hexagon 專家 + DSpark Q4_0 投機草稿，約 7.1 GB，適配 8–16 GB 記憶體裝置）。</string>
     <string name="model_desc_minicpm5_q40">MiniCPM5 15B-A2.5B Q4_0 高精度裝置端 MoE（Q4_K 稠密主幹 + imatrix Q4_0 27 層 Hexagon 專家 + DSpark Q4_0 投機草稿，約 8.9 GB，支援 12 GB+ 全駐留與 8 GB+ 彈性快取）。</string>
     <string name="model_desc_minicpm5_q4km_std">MiniCPM5 15B-A2.5B Q4_K_M 標準單檔案 GGUF（約 9.1 GB，適配非驍龍 Vulkan GPU / CPU 檔案對映推理）。</string>
-    <string name="model_desc_qwen4_q4k_retired">已棄用（已由純 NPU IQ4 / IQ5 替代）：已下載的本地權重可繼續執行，或點選刪除釋放約 34.7 GB 空間。</string>
+    <string name="model_desc_qwen4_q4k_retired">已棄用（已由純 NPU HQ4 / HQ5 替代）：已下載的本地權重可繼續執行，或點選刪除釋放約 34.7 GB 空間。</string>
     <string name="model_desc_qwen4_q2k">Qwen4-35B-A3B Q2_K 裝置端 MoE 低記憶體高速檔（Fast-LES-Q4_0 稠密主幹 + imatrix Q2_K 40 層專家 + DFlash2 Q4_0 草稿，約 25.0 GB）。</string>
     <string name="model_desc_qwen4_q2k_std">Qwen4 35B-A3B Q2_K 標準單檔案 GGUF（約 23.8 GB，適配非驍龍 Vulkan GPU / CPU 檔案對映推理）。</string>
     <string name="model_desc_qwen35_35b_q2k">Qwen3.5 35B-A3B 裝置端 MoE 低記憶體檔；主模型與專家為 Q2_K imatrix，一鍵下載主模型、視覺投影、DSpark 草稿和 41 層專家</string>
