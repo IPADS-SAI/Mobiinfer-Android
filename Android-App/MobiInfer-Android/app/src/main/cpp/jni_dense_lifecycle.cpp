@@ -481,6 +481,8 @@ bool DenseSession::full_reset(std::string & out_error) {
         out_error = "Model is not loaded; reload before resetting the conversation";
         return false;
     }
+    cancel_requested_.store(false, std::memory_order_release);
+    native_reload_required_.store(false, std::memory_order_release);
     // Synchronize the backend before clearing KV/recurrent buffers in place so
     // model weights, HTP/Vulkan sessions, and llama_context remain hot without
     // risking fragmentation OOM from tearing down and recreating llama_context.
@@ -526,15 +528,13 @@ bool DenseSession::full_reset(std::string & out_error) {
 }
 
 void DenseSession::cancel_generation() {
-    common_sampler_reset(sampler_);
-    assistant_ss_.str("");
-    assistant_ss_.clear();
-    cached_token_chars_.clear();
-    LOGi("nativeCancelGeneration: Generation cancelled, sampler reset, KV cache preserved at position %d",
-         current_position_);
+    cancel_requested_.store(true, std::memory_order_release);
+    LOGi("nativeCancelGeneration: cancellation requested at position %d", current_position_);
 }
 
 void DenseSession::unload() {
+    cancel_requested_.store(false, std::memory_order_release);
+    native_reload_required_.store(false, std::memory_order_release);
     reset_long_term_states();
     reset_short_term_states();
     reset_dense_diagnostics();

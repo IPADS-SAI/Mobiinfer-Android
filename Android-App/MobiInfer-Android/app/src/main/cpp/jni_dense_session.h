@@ -18,6 +18,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <atomic>
 #include <functional>
 #include <sstream>
 #include <string>
@@ -119,6 +120,9 @@ public:
     bool full_reset(std::string & out_error);
 
     void cancel_generation();
+    bool conversation_needs_reload() const {
+        return native_reload_required_.load(std::memory_order_acquire);
+    }
     void unload();
 
     // Apply residual projection adapter directly to loaded dense model.
@@ -156,6 +160,9 @@ private:
     void         reset_dense_diagnostics();
     void         reset_long_term_states(bool clear_kv_cache = true);
     void         reset_short_term_states();
+    void         begin_dense_turn_transaction();
+    bool         rollback_dense_turn_transaction();
+    void         commit_dense_partial_assistant_turn();
     const char * assistant_turn_prefix() const;
     bool         shift_context(int required);
     std::string  chat_add_and_format(
@@ -166,7 +173,8 @@ private:
             const llama_tokens & tokens,
             llama_pos start_pos,
             bool compute_last_logit = false,
-            const std::function<void(int32_t, int32_t, int64_t)> & on_progress = {});
+            const std::function<void(int32_t, int32_t, int64_t)> & on_progress = {},
+            bool check_cancel = false);
     int          prefill_image_bitmap(mtmd_bitmap * bitmap, const char * caller);
     int          generic_restore_prefill_image(const std::vector<uint8_t> & image);
     int          generic_restore_eval_text(const std::string & formatted);
@@ -210,6 +218,14 @@ private:
     bool                       context_truncated_         = false;
     bool                       image_prefilled_           = false;
     bool                       vision_mode_               = false;
+    std::atomic<bool>          cancel_requested_{false};
+    std::atomic<bool>          native_reload_required_{false};
+    bool                       dense_turn_active_         = false;
+    bool                       dense_turn_kv_written_     = false;
+    bool                       dense_turn_context_shifted_ = false;
+    size_t                     dense_turn_chat_msgs_before_ = 0;
+    llama_pos                  dense_turn_prefix_position_ = 0;
+    bool                       dense_turn_image_prefilled_before_ = false;
     std::string                cached_token_chars_;
     std::ostringstream         assistant_ss_;
 

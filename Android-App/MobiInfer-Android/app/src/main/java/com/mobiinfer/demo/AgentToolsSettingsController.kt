@@ -588,10 +588,9 @@ internal class AgentToolsSettingsController(
 
     private fun resolveBlockedLocalPorts(): Set<Int> {
         val ports = LinkedHashSet<Int>(4)
-        ports.addAll(engine.activeLocalServerPorts())
-        val imgInfo = ImageLocalApiController.runningInfoFlow.value
-        if (imgInfo.running && imgInfo.port in 1..65_535) {
-            ports.add(imgInfo.port)
+        ports.addAll(AgentToolsRuntime.currentBlockedLocalPorts())
+        engine.activeLocalServerPorts().forEach { port ->
+            if (port in 1..65_535) ports.add(port)
         }
         return ports
     }

@@ -250,7 +250,14 @@ struct MoeRuntime::Impl {
     int32_t kvsnap_preloaded_tokens = 0;
     double kvsnap_preloaded_load_ms = 0.0;
 
+    mutable std::mutex server_wakeup_mtx;
+    server_context * wakeup_server = nullptr;
+
     void reset_server_safely() {
+        {
+            std::lock_guard<std::mutex> lock(server_wakeup_mtx);
+            wakeup_server = nullptr;
+        }
         {
             std::lock_guard<std::mutex> lock(kv_snapshot_mtx);
             kv_snap_server = nullptr;

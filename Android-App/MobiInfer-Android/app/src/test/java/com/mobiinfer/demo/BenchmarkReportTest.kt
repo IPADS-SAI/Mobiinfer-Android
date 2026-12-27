@@ -306,6 +306,19 @@ class BenchmarkReportTest {
         assertTrue(caughtUnloaded)
         assertTrue(unloadedEngine.thinkingHistory.isEmpty())
         assertEquals(0, unloadedEngine.clearCount)
+
+        // 5) CancellationException inside runSafe telemetry readers propagates instead of being swallowed
+        val telemetryCancelEngine = FakeEngine(isModelLoaded = true, mode = "ok")
+        val cancelTelemetryMeta = okMeta.copy(
+            readThermalStatus = { throw CancellationException("thermal reader cancelled") },
+        )
+        var caughtTelemetryCancel = false
+        try {
+            BenchmarkRunner.runWithEngine(telemetryCancelEngine, cancelTelemetryMeta)
+        } catch (ce: CancellationException) {
+            caughtTelemetryCancel = ce.message == "thermal reader cancelled"
+        }
+        assertTrue("runSafe must rethrow CancellationException", caughtTelemetryCancel)
     }
 
     @Test

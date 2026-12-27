@@ -1312,10 +1312,17 @@ JNIEXPORT void JNICALL
 Java_com_mobiinfer_demo_LlamaEngine_nativeCancelGeneration(JNIEnv *, jobject) {
     jni_guard::jni_catch_all_void(
         []() {
-            if (g_moe_runtime) { g_moe_runtime->cancel(); return; }
+            if (g_moe_runtime) { g_moe_runtime->requestCancel(); return; }
             dense_session().cancel_generation();
         },
         [](const char * msg) { LOGe("nativeCancelGeneration threw: %s", msg); });
+}
+
+extern "C"
+JNIEXPORT jboolean JNICALL
+Java_com_mobiinfer_demo_LlamaEngine_nativeConversationNeedsReload(JNIEnv *, jobject) {
+    return (!g_moe_runtime && dense_session().conversation_needs_reload())
+        ? JNI_TRUE : JNI_FALSE;
 }
 
 extern "C"

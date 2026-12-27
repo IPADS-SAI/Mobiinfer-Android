@@ -63,6 +63,7 @@ internal class LlamaGenerationCoordinator(
     private val processUserPromptNative: (String, Int) -> Int,
     private val generateNextTokenNative: () -> String?,
     private val cancelGenerationNative: () -> Unit,
+    private val nativeConversationNeedsReload: () -> Boolean,
     private val readPerformanceStatsNative: () -> DoubleArray,
     private val wasContextTruncatedNative: () -> Boolean,
     private val nativeErrorSuffix: () -> String,
@@ -360,10 +361,13 @@ internal class LlamaGenerationCoordinator(
                 lifecycle = lifecycleDelta,
                 serverDiag = completedRef.get()?.diagnostics,
             )
-            serverFirstBridge.commitTurn(
-                userMessage = userMessage,
-                assistantContent = formatter.accumulatedContent(),
-            )
+            val partialReply = formatter.accumulatedContent()
+            if (LlamaEngine.shouldCommitCancelledNativeTurn(partialReply)) {
+                serverFirstBridge.commitTurn(
+                    userMessage = userMessage,
+                    assistantContent = partialReply,
+                )
+            }
             setNativeHistorySyncedWithBridge(false)
             setState(LlamaState.ModelReady)
             throw e
@@ -452,7 +456,7 @@ internal class LlamaGenerationCoordinator(
             clearReadyForSystemPrompt()
             setState(LlamaState.ProcessingUserPrompt)
 
-            if (usesEmbeddedServer && !isNativeHistorySyncedWithBridge() && serverFirstBridge.hasCommittedTurns()) {
+            if (usesEmbeddedServer && !isNativeHistorySyncedWithBridge()) {
                 syncBridgeHistoryToNativeLocked()
                 for (imgBytes in pendingNativeImages) {
                     val imgRc = prefillNativeImage(imgBytes)
@@ -466,8 +470,20 @@ internal class LlamaGenerationCoordinator(
             pendingNativeImages.clear()
             setPendingNativeVideoPrefill(false)
 
+            if (isCancelRequested()) {
+                throw CancellationException("Generation cancelled")
+            }
             enteredNativePrompt = true
             processUserPromptNative(message, effectivePredictLength).let { result ->
+                if (result == 4 || nativeConversationNeedsReload()) {
+                    setNativeHistorySyncedWithBridge(false)
+                    throw IllegalStateException(
+                        "Native prompt cancellation rollback failed. Reload the model before continuing${nativeErrorSuffix()}"
+                    )
+                }
+                if (result == 3 || isCancelRequested()) {
+                    throw CancellationException("Generation cancelled")
+                }
                 if (result != 0) {
                     val detail = nativeErrorSuffix()
                     Log.e(TAG, "Failed to process user prompt: $result$detail")
@@ -532,6 +548,17 @@ internal class LlamaGenerationCoordinator(
         } catch (e: CancellationException) {
             Log.i(TAG, "Assistant generation's flow collection cancelled.")
             cancelGenerationNative()
+            runCatchingNonCancellation { generateNextTokenNative() }
+            val nativeReloadRequired = enteredNativePrompt &&
+                runCatchingNonCancellation { nativeConversationNeedsReload() }.getOrDefault(false)
+            if (nativeReloadRequired) {
+                setNativeHistorySyncedWithBridge(false)
+                val reloadError = IllegalStateException(
+                    "Native KV rollback failed during cancellation. Reload the model before continuing${nativeErrorSuffix()}"
+                )
+                setState(LlamaState.Error(reloadError))
+                throw reloadError
+            }
             requestDiagnosticsStore.recordTurn(
                 requestSeq = reqSeq,
                 path = jniExecPath,
@@ -545,8 +572,11 @@ internal class LlamaGenerationCoordinator(
                 lifecycle = lifecycleDelta,
                 serverDiag = if (enteredNativePrompt) readNativeDiagnosticsSafe() else null,
             )
-            serverFirstBridge.commitTurn(jniUserMessage, jniReplyBuf.toString())
-            setNativeHistorySyncedWithBridge(true)
+            val visibleReply = jniReplyBuf.toString()
+            if (LlamaEngine.shouldCommitCancelledNativeTurn(visibleReply)) {
+                serverFirstBridge.commitTurn(jniUserMessage, visibleReply)
+            }
+            setNativeHistorySyncedWithBridge(!usesEmbeddedServer)
             setState(LlamaState.ModelReady)
             if (needsVisionReloadRestore) {
                 setVisionLoadedOnServer(true)
@@ -573,6 +603,7 @@ internal class LlamaGenerationCoordinator(
             )
             try {
                 cancelGenerationNative()
+                runCatchingNonCancellation { generateNextTokenNative() }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (_: Throwable) {

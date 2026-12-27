@@ -308,7 +308,12 @@ internal class LlamaSessionCoordinator(
     fun syncBridgeHistoryToNativeLocked() {
         val textTurns = serverFirstBridge.snapshotTextTurnsForNativeSync()
         if (textTurns.isEmpty()) {
-            setNativeHistorySyncedWithBridge(true)
+            val rc = restoreHistoryNative(emptyArray(), emptyArray(), IntArray(0), emptyArray())
+            if (rc != 0) {
+                Log.w(TAG, "Failed to clear native history while syncing empty bridge history (code=$rc)")
+            } else {
+                setNativeHistorySyncedWithBridge(true)
+            }
             return
         }
         val roles = Array(textTurns.size) { textTurns[it].first }

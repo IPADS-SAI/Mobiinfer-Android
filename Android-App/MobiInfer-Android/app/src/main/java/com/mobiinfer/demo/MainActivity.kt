@@ -2134,11 +2134,15 @@ class MainActivity : AppCompatActivity() {
         }
         val remaining = (activeInstanceCount - 1).coerceAtLeast(0)
         activeInstanceCount = remaining
+        val hasActiveExternalLocalApi =
+            (::engine.isInitialized && engine.isExternalLocalApiActive) ||
+                LocalApiForegroundService.isForegroundActive
         val shouldDestroySharedEngines = MainActivityLifecycleGuard.shouldDestroySharedEngineOnMainDestroy(
             activeInstancesAfterDecrement = remaining,
             isFinishing = isFinishing,
             isChangingConfigurations = isChangingConfigurations,
             isLocaleRestart = localeSync.isLocaleRestart,
+            hasActiveExternalLocalApi = hasActiveExternalLocalApi,
         )
         // Never let the image stack go away underneath a running draw, active
         // HTP0 IMAGE lease, live Image API server, or Activity recreation
@@ -2150,12 +2154,16 @@ class MainActivity : AppCompatActivity() {
             if (shouldDestroySharedEngines) {
                 imageStackCoordinator.releaseImageEngine()
             }
-            if (imageToolCoordinatorDelegate.isInitialized()) {
-                imageToolCoordinator.destroyIfIdle()
-            }
+        }
+        if (imageToolCoordinatorDelegate.isInitialized()) {
+            imageToolCoordinator.onHostDestroy()
         }
         if (shouldDestroySharedEngines && ::engine.isInitialized) {
             engine.destroy()
+        } else if (hasActiveExternalLocalApi && remaining <= 0 && isFinishing &&
+            !isChangingConfigurations && !localeSync.isLocaleRestart
+        ) {
+            CriticalLog.log("local-api", "onDestroy during active Local API: keeping LlamaEngine alive")
         }
         super.onDestroy()
     }

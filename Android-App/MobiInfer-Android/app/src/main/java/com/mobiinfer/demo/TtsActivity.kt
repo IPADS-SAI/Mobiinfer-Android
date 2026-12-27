@@ -25,8 +25,10 @@ import com.google.android.material.button.MaterialButton
 import com.google.android.material.progressindicator.LinearProgressIndicator
 import com.google.android.material.slider.Slider
 import com.google.android.material.textfield.TextInputEditText
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -226,6 +228,8 @@ class TtsActivity : AppCompatActivity() {
                         }
                     }
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Error in loadTtsModels", e)
             }
@@ -367,6 +371,8 @@ class TtsActivity : AppCompatActivity() {
                     btnPresetFemale.isChecked = isFemale
                     btnPresetMale.isChecked = !isFemale
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to copy preset: $assetName", e)
                 withContext(Dispatchers.Main) {
@@ -399,12 +405,16 @@ class TtsActivity : AppCompatActivity() {
                 withContext(Dispatchers.Main) {
                     onGenerationComplete(ok, outputFile)
                 }
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                // User cancelled; engine state will be reset by cancelGeneration
-                withContext(Dispatchers.Main) {
-                    progressGenerate.visibility = View.GONE
-                    tvStatus.setText(R.string.tts_cancelled)
+            } catch (e: CancellationException) {
+                // User cancelled; reset UI under NonCancellable then rethrow
+                // so structured coroutine cancellation propagates cleanly.
+                withContext(NonCancellable + Dispatchers.Main) {
+                    if (!isDestroyed && !isFinishing) {
+                        progressGenerate.visibility = View.GONE
+                        tvStatus.setText(R.string.tts_cancelled)
+                    }
                 }
+                throw e
             }
         }
     }
@@ -575,6 +585,8 @@ class TtsActivity : AppCompatActivity() {
                 playbackHandler.postDelayed({
                     stopPlayback()
                 }, maxOf(totalDuration, 500))
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Log.e(TAG, "playWavFile failed", e)
                 withContext(Dispatchers.Main) {

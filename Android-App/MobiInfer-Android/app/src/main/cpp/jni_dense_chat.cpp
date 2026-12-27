@@ -25,6 +25,10 @@ void DenseSession::reset_long_term_states(bool clear_kv_cache) {
     context_truncated_ = false;
     image_prefilled_ = false;
     vision_mode_ = false;
+    dense_turn_active_ = false;
+    dense_turn_kv_written_ = false;
+    dense_turn_context_shifted_ = false;
+    native_reload_required_.store(false, std::memory_order_release);
 
     if (clear_kv_cache && context_) {
         llama_memory_clear(llama_get_memory(context_), false);
@@ -35,6 +39,93 @@ void DenseSession::reset_short_term_states() {
     stop_generation_position_ = 0;
     cached_token_chars_.clear();
     assistant_ss_.str("");
+    assistant_ss_.clear();
+}
+
+namespace {
+
+std::string dense_visible_answer(const std::string & raw) {
+    const size_t open = raw.find("<think>");
+    if (open == std::string::npos) {
+        return raw;
+    }
+    const size_t close = raw.find("</think>", open + 7);
+    if (close == std::string::npos) {
+        return {};
+    }
+    std::string answer = raw.substr(0, open) + raw.substr(close + 8);
+    while (!answer.empty() && (answer.front() == '\n' || answer.front() == '\r')) {
+        answer.erase(answer.begin());
+    }
+    return answer;
+}
+
+} // namespace
+
+void DenseSession::begin_dense_turn_transaction() {
+    dense_turn_active_ = true;
+    dense_turn_kv_written_ = false;
+    dense_turn_context_shifted_ = false;
+    dense_turn_chat_msgs_before_ = chat_msgs_.size();
+    dense_turn_prefix_position_ = current_position_;
+    dense_turn_image_prefilled_before_ = image_prefilled_;
+    native_reload_required_.store(false, std::memory_order_release);
+}
+
+bool DenseSession::rollback_dense_turn_transaction() {
+    if (!dense_turn_active_) {
+        return true;
+    }
+    if (dense_turn_context_shifted_) {
+        LOGe("%s: cancellation followed context compaction; model reload required", __func__);
+        native_reload_required_.store(true, std::memory_order_release);
+        return false;
+    }
+    if (dense_turn_kv_written_) {
+        llama_memory_t memory = context_ ? llama_get_memory(context_) : nullptr;
+        if (!memory || !llama_memory_seq_rm(memory, 0, dense_turn_prefix_position_, -1)) {
+            LOGe("%s: KV rollback rejected at prefix %d; model reload required",
+                 __func__, static_cast<int>(dense_turn_prefix_position_));
+            native_reload_required_.store(true, std::memory_order_release);
+            return false;
+        }
+        current_position_ = dense_turn_prefix_position_;
+    }
+    if (chat_msgs_.size() > dense_turn_chat_msgs_before_) {
+        chat_msgs_.resize(dense_turn_chat_msgs_before_);
+    }
+    cached_token_chars_.clear();
+    assistant_ss_.str("");
+    assistant_ss_.clear();
+    image_prefilled_ = dense_turn_image_prefilled_before_;
+    generation_start_position_ = current_position_;
+    stop_generation_position_ = current_position_;
+    dense_turn_active_ = false;
+    dense_turn_kv_written_ = false;
+    dense_turn_context_shifted_ = false;
+    return true;
+}
+
+void DenseSession::commit_dense_partial_assistant_turn() {
+    if (!dense_turn_active_) {
+        return;
+    }
+    if (dense_turn_context_shifted_) {
+        LOGe("%s: partial answer followed context compaction; model reload required", __func__);
+        native_reload_required_.store(true, std::memory_order_release);
+        return;
+    }
+    const std::string assistant_content = dense_visible_answer(assistant_ss_.str());
+    if (assistant_content.empty()) {
+        rollback_dense_turn_transaction();
+        return;
+    }
+    chat_add_and_format(kRoleAssistant, assistant_content);
+    cached_token_chars_.clear();
+    assistant_ss_.str("");
+    assistant_ss_.clear();
+    dense_turn_active_ = false;
+    dense_turn_kv_written_ = false;
 }
 
 const char * DenseSession::assistant_turn_prefix() const {
@@ -151,7 +242,8 @@ int DenseSession::decode_tokens_in_batches(
         const llama_tokens & tokens,
         llama_pos start_pos,
         bool compute_last_logit,
-        const std::function<void(int32_t, int32_t, int64_t)> & on_progress) {
+        const std::function<void(int32_t, int32_t, int64_t)> & on_progress,
+        bool check_cancel) {
     const int total_tokens = static_cast<int>(tokens.size());
     const int required = start_pos + total_tokens - (n_ctx_ - kOverflowHeadroom);
     if (required > 0) {
@@ -159,6 +251,9 @@ int DenseSession::decode_tokens_in_batches(
             return 1;
         }
         start_pos = current_position_;
+        if (dense_turn_active_) {
+            dense_turn_context_shifted_ = true;
+        }
     }
     const int step_size = (on_progress && total_tokens > 512)
         ? std::min(batch_size_, 512)
@@ -166,9 +261,15 @@ int DenseSession::decode_tokens_in_batches(
     const auto t_start = std::chrono::steady_clock::now();
     if (on_progress && total_tokens > 0) {
         on_progress(0, total_tokens, 0);
+        if (check_cancel && cancel_requested_.load(std::memory_order_acquire)) {
+            return 3;
+        }
     }
     LOGd("%s: Decode %d tokens starting at position %d", __func__, total_tokens, start_pos);
     for (int i = 0; i < total_tokens; i += step_size) {
+        if (check_cancel && cancel_requested_.load(std::memory_order_acquire)) {
+            return 3;
+        }
         const int cur_batch_size = std::min(total_tokens - i, step_size);
         common_batch_clear(batch_);
         LOGv("%s: Preparing a batch size of %d starting at: %d", __func__, cur_batch_size, i);
@@ -185,10 +286,16 @@ int DenseSession::decode_tokens_in_batches(
             LOGe("%s: llama_decode failed w/ %d", __func__, decode_result);
             return 1;
         }
+        dense_turn_kv_written_ = dense_turn_active_;
         if (on_progress) {
             const int64_t elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now() - t_start).count();
             on_progress(i + cur_batch_size, total_tokens, elapsed_ms);
+            if (check_cancel && cancel_requested_.load(std::memory_order_acquire)) {
+                LOGi("%s: cancellation observed after progress callback at %d/%d",
+                     __func__, i + cur_batch_size, total_tokens);
+                return 3;
+            }
         }
     }
     return 0;
@@ -462,6 +569,7 @@ int DenseSession::process_user_prompt(
     LOGd("%s: User prompt received: \n%s", __func__, prompt.c_str());
 
     std::string content_for_format = prompt.empty() ? std::string(" ") : prompt;
+    begin_dense_turn_transaction();
 
     std::string formatted_user_prompt;
     const bool tool_turn = !tool_schemas_json_.empty() || !tool_schemas_pending_json_.empty();
@@ -520,7 +628,7 @@ int DenseSession::process_user_prompt(
         if (res != 0) {
             LOGe("%s: mtmd_tokenize failed with code %d", __func__, res);
             mtmd_input_chunks_free(chunks);
-            return 2;
+            return rollback_dense_turn_transaction() ? 2 : 4;
         }
 
         llama_pos new_n_past;
@@ -529,9 +637,10 @@ int DenseSession::process_user_prompt(
                                     true, &new_n_past)) {
             LOGe("%s: mtmd_helper_eval_chunks failed!", __func__);
             mtmd_input_chunks_free(chunks);
-            return 2;
+            return rollback_dense_turn_transaction() ? 2 : 4;
         }
 
+        dense_turn_kv_written_ = true;
         current_position_ = new_n_past;
         generation_start_position_ = current_position_;
         mtmd_input_chunks_free(chunks);
@@ -550,15 +659,20 @@ int DenseSession::process_user_prompt(
         }
 
         const int base_pos = static_cast<int>(current_position_);
-        if (decode_tokens_in_batches(
+        const int decode_rc = decode_tokens_in_batches(
                 user_tokens, current_position_, true,
                 [&](int32_t evaluated, int32_t total, int64_t elapsed_ms) {
                     if (on_progress) {
                         on_progress(base_pos + evaluated, base_pos + total, base_pos, elapsed_ms);
                     }
-                })) {
+                }, true);
+        if (decode_rc != 0) {
+            if (decode_rc == 3) {
+                LOGi("%s: prompt cancelled during prefill", __func__);
+                return rollback_dense_turn_transaction() ? 3 : 4;
+            }
             LOGe("%s: llama_decode() failed!", __func__);
-            return 2;
+            return rollback_dense_turn_transaction() ? 2 : 4;
         }
 
         current_position_ += static_cast<int>(user_tokens.size());
@@ -576,6 +690,19 @@ int DenseSession::process_user_prompt(
 }
 
 DenseTokenStep DenseSession::generate_next_token() {
+    if (cancel_requested_.exchange(false, std::memory_order_acq_rel)) {
+        if (dense_turn_active_) {
+            if (!assistant_ss_.str().empty()) {
+                commit_dense_partial_assistant_turn();
+            } else {
+                rollback_dense_turn_transaction();
+            }
+        }
+        if (sampler_) {
+            common_sampler_reset(sampler_);
+        }
+        return { true, {} };
+    }
     if (!context_ || !model_ || !sampler_ || !batch_.token) {
         LOGe("generateNextToken: engine not ready (context=%p model=%p sampler=%p); stopping",
              (void *) context_, (void *) model_, (void *) sampler_);
@@ -625,6 +752,9 @@ DenseTokenStep DenseSession::generate_next_token() {
             }
         }
         chat_add_and_format(kRoleAssistant, assistant_content);
+        dense_turn_active_ = false;
+        dense_turn_kv_written_ = false;
+        dense_turn_context_shifted_ = false;
         return { true, {} };
     }
 

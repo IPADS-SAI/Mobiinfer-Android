@@ -109,9 +109,11 @@ sealed class ImageState {
 class ImageEngine private constructor(
     private val context: Context?,
     private val autoInit: Boolean = true,
+    private val onNativeInit: ((ImageModelSession) -> Boolean)? = null,
+    private val onNativeGenerate: ((String, String, Int, Int, Int, Float, Long, String) -> Long)? = null,
     private val onNativeFree: (() -> Unit)? = null,
 ) {
-    private constructor(context: Context) : this(context, autoInit = true, onNativeFree = null)
+    private constructor(context: Context) : this(context, autoInit = true)
     companion object {
         private val TAG = ImageEngine::class.java.simpleName
 
@@ -202,9 +204,13 @@ class ImageEngine private constructor(
             initiallyLoaded: Boolean = false,
             session: ImageModelSession? = null,
             onNativeFree: (() -> Unit)? = null,
+            onNativeInit: ((ImageModelSession) -> Boolean)? = null,
+            onNativeGenerate: ((String, String, Int, Int, Int, Float, Long, String) -> Long)? = null,
         ): ImageEngine = ImageEngine(
             context = null,
             autoInit = false,
+            onNativeInit = onNativeInit,
+            onNativeGenerate = onNativeGenerate,
             onNativeFree = onNativeFree,
         ).also { engine ->
             if (initiallyLoaded) {
@@ -539,6 +545,34 @@ class ImageEngine private constructor(
         withContext(imageDispatcher) { freeNative() }
     }
 
+    private fun elapsedRealtimeSafe(): Long =
+        try {
+            SystemClock.elapsedRealtime()
+        } catch (_: RuntimeException) {
+            System.nanoTime() / 1_000_000L
+        }
+
+    private fun critLogSafe(message: String) {
+        try {
+            CriticalLog.log("imagegen", message)
+        } catch (_: RuntimeException) {
+        }
+    }
+
+    private fun logInfoSafe(message: String) {
+        try {
+            Log.i(TAG, message)
+        } catch (_: RuntimeException) {
+        }
+    }
+
+    private fun logErrorSafe(message: String, t: Throwable) {
+        try {
+            Log.e(TAG, message, t)
+        } catch (_: RuntimeException) {
+        }
+    }
+
     private fun freeNative() {
         // A freed context has no meaningful error left; keeping it would show
         // a stale message on the next attempt.
@@ -546,19 +580,19 @@ class ImageEngine private constructor(
         if (!isLoaded) return
         try {
             onNativeFree?.invoke() ?: nativeFree()
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (t: Throwable) {
             try {
                 Log.w(TAG, "nativeFree failed", t)
             } catch (_: RuntimeException) {
             }
+        } finally {
+            isLoaded = false
+            loadedSession = null
+            _state.value = ImageState.Uninitialized
         }
-        isLoaded = false
-        loadedSession = null
-        _state.value = ImageState.Uninitialized
-        try {
-            Log.i(TAG, "Image engine freed")
-        } catch (_: RuntimeException) {
-        }
+        logInfoSafe("Image engine freed")
     }
 
     private fun discoverShippedImageSkels(): Set<String> {
@@ -603,7 +637,7 @@ class ImageEngine private constructor(
     internal suspend fun loadModel(session: ImageModelSession): Boolean = session.loadOnImageThread()
 
     private suspend fun ImageModelSession.loadOnImageThread(): Boolean = withContext(imageDispatcher) {
-        CriticalLog.log("imagegen", "loadModel scheduled on the native thread")
+        critLogSafe("loadModel scheduled on the native thread")
         if (destroyed) {
             lastError = "Image engine was destroyed"
             return@withContext false
@@ -640,12 +674,12 @@ class ImageEngine private constructor(
 
         try {
             _state.value = ImageState.LoadingModel
-            Log.i(TAG, "Initializing imagegen: dit=$diffusionModelPath te=${llmPath ?: "-"} vae=${vaePath ?: "-"} backend=$backend")
-            CriticalLog.log("imagegen", "new_sd_ctx start (footprint ${estimatedFootprintBytes / (1024 * 1024)} MB)")
+            logInfoSafe("Initializing imagegen: dit=$diffusionModelPath te=${llmPath ?: "-"} vae=${vaePath ?: "-"} backend=$backend")
+            critLogSafe("new_sd_ctx start (footprint ${estimatedFootprintBytes / (1024 * 1024)} MB)")
             val useExtInit = !connectorsPath.isNullOrBlank() ||
                 moeMode == MOE_MODE_REQUIRED ||
                 (moeMode == MOE_MODE_AUTO && !moeManifestPath.isNullOrBlank())
-            val ok = if (useExtInit) {
+            val ok = onNativeInit?.invoke(this@loadOnImageThread) ?: if (useExtInit) {
                 nativeInitEx(
                     diffusionModelPath, llmPath ?: "", vaePath ?: "",
                     tokenizerPath ?: "", connectorsPath ?: "",
@@ -664,26 +698,33 @@ class ImageEngine private constructor(
                 } else {
                     ""
                 }
-                val e = RuntimeException("Imagegen init failed: ${nativeLastError()}$hint")
+                val errDetail = if (onNativeInit != null) "test init failed" else nativeLastError()
+                val e = RuntimeException("Imagegen init failed: $errDetail$hint")
                 lastError = e.message
                 _state.value = ImageState.Error(e)
                 return@withContext false
             }
             loadedSession = this@loadOnImageThread
             isLoaded = true
-            modelVersion = runCatchingNonCancellation { nativeModelVersion() }.getOrDefault("Unknown")
-            CriticalLog.log("imagegen", "new_sd_ctx done: $modelVersion")
+            modelVersion = if (onNativeInit != null) {
+                "TestModel"
+            } else {
+                runCatchingNonCancellation { nativeModelVersion() }.getOrDefault("Unknown")
+            }
+            critLogSafe("new_sd_ctx done: $modelVersion")
             _state.value = ImageState.Ready
-            Log.i(TAG, "Imagegen ready ($modelVersion)")
+            logInfoSafe("Imagegen ready ($modelVersion)")
             return@withContext true
         } catch (e: kotlinx.coroutines.CancellationException) {
-            // The caller went away mid-load. Rethrow so the cancellation
-            // propagates instead of being reported as a load failure.
-            CriticalLog.log("imagegen", "loadModel cancelled")
+            // Restore state so a subsequent load/generate is not wedged in LoadingModel.
+            if (_state.value is ImageState.LoadingModel) {
+                _state.value = if (isLoaded) ImageState.Ready else ImageState.Uninitialized
+            }
+            critLogSafe("loadModel cancelled")
             throw e
         } catch (e: Exception) {
-            Log.e(TAG, "Error loading image model", e)
-            CriticalLog.log("imagegen", "loadModel failed: ${e.javaClass.simpleName}: ${e.message}")
+            logErrorSafe("Error loading image model", e)
+            critLogSafe("loadModel failed: ${e.javaClass.simpleName}: ${e.message}")
             lastError = e.message
             _state.value = ImageState.Error(e)
             return@withContext false
@@ -721,16 +762,15 @@ class ImageEngine private constructor(
         // line appears, the coroutine never reached the native thread, which
         // is a queue problem; if both appear and nothing follows, the
         // blocking native call itself is stuck.
-        CriticalLog.log("imagegen", "generate() entered, waiting for the native thread")
-        val queuedAt = SystemClock.elapsedRealtime()
+        critLogSafe("generate() entered, waiting for the native thread")
+        val queuedAt = elapsedRealtimeSafe()
         val result = withContext(imageDispatcher) {
-            CriticalLog.log(
-                "imagegen",
-                "generate() running on the native thread after ${SystemClock.elapsedRealtime() - queuedAt} ms"
+            critLogSafe(
+                "generate() running on the native thread after ${elapsedRealtimeSafe() - queuedAt} ms"
             )
             generateOnNativeThread(prompt, negativePrompt, width, height, steps, cfg, seed, outputPath)
         }
-        CriticalLog.log("imagegen", "generate() returned ${result ?: "null"}")
+        critLogSafe("generate() returned ${result ?: "null"}")
         return result
     }
 
@@ -766,8 +806,7 @@ class ImageEngine private constructor(
             lastError = null
             _state.value = ImageState.Generating
 
-            CriticalLog.log(
-                "imagegen",
+            critLogSafe(
                 "generate(${width}x$height steps=$steps cfg=$cfg seed=$seed) -> native call"
             )
             isGenerating = true
@@ -780,9 +819,10 @@ class ImageEngine private constructor(
             lastStepMs = 0L
             samplingStartedAt = 0L
             decodeStartedAt = 0L
-            encodeStartedAt = SystemClock.elapsedRealtime()
+            encodeStartedAt = elapsedRealtimeSafe()
             val usedSeed = try {
-                nativeGenerate(prompt, negativePrompt, width, height, steps, cfg, seed, outputPath)
+                onNativeGenerate?.invoke(prompt, negativePrompt, width, height, steps, cfg, seed, outputPath)
+                    ?: nativeGenerate(prompt, negativePrompt, width, height, steps, cfg, seed, outputPath)
             } finally {
                 isGenerating = false
             }
@@ -791,7 +831,8 @@ class ImageEngine private constructor(
                 // wedged). The engine is marked Error so the next request
                 // reloads instead of reusing a broken context - the second
                 // picture in one conversation used to fail for that reason.
-                outcome = "native failure: ${nativeLastError()}"
+                val errDetail = if (onNativeGenerate != null) "test native error" else nativeLastError()
+                outcome = "native failure: $errDetail"
                 _state.value = ImageState.Error(RuntimeException(outcome))
                 lastError = outcome
                 return null
@@ -803,19 +844,27 @@ class ImageEngine private constructor(
             // listener was replaced mid-draw the start is still 0 and the
             // subtraction would report the whole run as decode time.
             if (decodeStartedAt > 0L) {
-                lastDecodeMs = SystemClock.elapsedRealtime() - decodeStartedAt
+                lastDecodeMs = elapsedRealtimeSafe() - decodeStartedAt
             }
             _state.value = ImageState.Ready
-            Log.i(TAG, "Image generated with seed $usedSeed: $outputPath (${File(outputPath).length() / 1024} KB)")
+            logInfoSafe("Image generated with seed $usedSeed: $outputPath (${File(outputPath).length() / 1024} KB)")
             return usedSeed
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            outcome = "cancelled"
+            // Restore Ready/Uninitialized so the engine is not permanently wedged
+            // in Generating and subsequent draws can proceed.
+            if (_state.value is ImageState.Generating) {
+                _state.value = if (isLoaded) ImageState.Ready else ImageState.Uninitialized
+            }
+            throw e
         } catch (e: Exception) {
             outcome = "error: ${e.javaClass.simpleName}: ${e.message}"
             _state.value = ImageState.Error(e)
             lastError = e.message
-            Log.e(TAG, "Error during image generation", e)
+            logErrorSafe("Error during image generation", e)
             return null
         } finally {
-            CriticalLog.log("imagegen", "generate finished -> $outcome")
+            critLogSafe("generate finished -> $outcome")
         }
     }
 

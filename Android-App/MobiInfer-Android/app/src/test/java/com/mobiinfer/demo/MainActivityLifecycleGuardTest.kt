@@ -58,6 +58,29 @@ class MainActivityLifecycleGuardTest {
                 isLocaleRestart = false,
             )
         )
+
+        // Final user exit while external Local API (:8080 / FGS) is active must
+        // keep LlamaEngine alive so the background server is never killed.
+        assertFalse(
+            MainActivityLifecycleGuard.shouldDestroySharedEngineOnMainDestroy(
+                activeInstancesAfterDecrement = 0,
+                isFinishing = true,
+                isChangingConfigurations = false,
+                isLocaleRestart = false,
+                hasActiveExternalLocalApi = true,
+            )
+        )
+
+        // Once the external Local API is stopped, final user exit destroys cleanly.
+        assertTrue(
+            MainActivityLifecycleGuard.shouldDestroySharedEngineOnMainDestroy(
+                activeInstancesAfterDecrement = 0,
+                isFinishing = true,
+                isChangingConfigurations = false,
+                isLocaleRestart = false,
+                hasActiveExternalLocalApi = false,
+            )
+        )
     }
 
     @Test

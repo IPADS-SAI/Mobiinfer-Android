@@ -82,13 +82,20 @@ internal class ImageToolCoordinator(
     // Image work must not die with the Activity: leaving the screen (settings,
     // rotation fallback) used to cancel the job and report a failure even
     // though the native draw was still running. See MainActivity.onStop().
+    // Once onHostDestroy() runs, the scope is cancelled immediately if idle,
+    // or deterministically when the in-flight draw completes.
     private val imageWorkScope: CoroutineScope =
         CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     internal data class ImageWork(val conversationId: String, val loadToken: Long, val token: Long)
 
     private var activeWork: ImageWork? = null
-    private var hostDetached = false
+
+    @Volatile
+    private var hostDetached: Boolean = false
+
+    @Volatile
+    private var hostDestroyed: Boolean = false
 
     internal fun startImageWork(): ImageWork? {
         val id = currentConversationId() ?: return null
@@ -100,8 +107,11 @@ internal class ImageToolCoordinator(
         activeWork === work && currentConversationId() == work.conversationId &&
             currentConversationLoadToken() == work.loadToken
 
+    private fun isHostAlive(): Boolean =
+        !hostDestroyed && !hostDetached && !activity.isFinishing && !activity.isDestroyed
+
     private fun isHostDetached(): Boolean =
-        hostDetached || activity.isFinishing || activity.isDestroyed || activity.isChangingConfigurations
+        !isHostAlive() || activity.isChangingConfigurations
 
     private fun canUpdateUi(work: ImageWork): Boolean = owns(work) && !isHostDetached()
 
@@ -153,12 +163,33 @@ internal class ImageToolCoordinator(
                 if (imageJob === coroutineContext[Job]) imageJob = null
                 imageStackCoordinator.releaseImageEngineIfPending()
                 ImageIdleReleaseController.onDrawFinished(armIdleTtl = isStandaloneDraw)
-                onImageStackIdle()
+                if (!isHostDetached()) {
+                    onImageStackIdle()
+                }
+                cancelScopeIfHostDestroyed()
             }
         }
         imageJob = job
         job.start()
         return job
+    }
+
+    /**
+     * Marks the owning Activity destroyed and cancels [imageWorkScope]
+     * immediately when idle, or guarantees cancellation in the active draw's
+     * completion handler once the native draw finishes and persists its output
+     * on [ConversationStore.writeScope].
+     */
+    fun onHostDestroy() {
+        hostDestroyed = true
+        hostDetached = true
+        destroyIfIdle()
+    }
+
+    private fun cancelScopeIfHostDestroyed() {
+        if (hostDestroyed) {
+            imageWorkScope.cancel()
+        }
     }
 
     /**
@@ -200,6 +231,7 @@ internal class ImageToolCoordinator(
         requestOverride: ImageRequest? = null,
         model: ModelInfo = requestOverride?.model ?: LlamaEngine.getSelectedModel(activity.applicationContext)
     ) {
+        if (!isHostAlive()) return
         val ctx = activity.applicationContext
         if (!LlamaEngine.modelsExist(ctx, model)) {
             onBeginModelFlow(prompt, requestOverride)
@@ -372,7 +404,7 @@ internal class ImageToolCoordinator(
         },
         context = activity.applicationContext,
         scope = activity.lifecycleScope,
-        isHostActive = { isCurrent() && !activity.isChangingConfigurations },
+        isHostActive = { isCurrent() && !isHostDetached() },
         runOnUi = { block -> activity.runOnUiThread(block) },
         imageEngineProvider = { imageStackCoordinator.imageEngine },
         isMessageGenerating = { id ->
@@ -408,6 +440,7 @@ internal class ImageToolCoordinator(
 
     /** Switches the assistant bubble between "thinking" and "drawing". */
     fun markAssistantWaitingForImage(id: Long, waiting: Boolean) {
+        if (!isHostAlive()) return
         val index = messages.indexOfFirst { it.id == id }
         if (index < 0) return
         val current = messages[index] as? ChatMessage.AiMessage ?: return
@@ -430,6 +463,11 @@ internal class ImageToolCoordinator(
             Log.i(TAG, "Image tool finished: served=$ok")
             CriticalLog.log("image", "tool flow finished: served=$ok")
         }.invokeOnCompletion { cause ->
+            // A cancellation here is routine: the streaming job
+            // that produced this call is cancelled on purpose once
+            // the tool fires, and leaving the screen cancels the
+            // image job as well. Only real failures are worth a
+            // line; the served= line above already records the rest.
             if (cause != null && cause !is CancellationException) {
                 CriticalLog.log("image", "tool flow failed: ${cause.javaClass.simpleName}: ${cause.message}")
             }
@@ -479,7 +517,9 @@ internal class ImageToolCoordinator(
             // its in-memory snapshot before queuing the append, so a subsequent
             // onStop/save cannot overwrite the result with a stale snapshot.
             completedDraws.emit(CompletedDraw(conversationId, result))
-            ConversationStore.writeScope.launch {
+            // Run on process-lived ConversationStore.writeScope without capturing
+            // Activity/adapter references so imageWorkScope can be cancelled cleanly.
+            ConversationStore.writeScope.launch(NonCancellable) {
                 runCatchingNonCancellation {
                     ConversationStore.appendDetachedImageResult(appCtx, conversationId, result)
                 }.onFailure { Log.w(TAG, "Could not persist a detached image result", it) }
@@ -532,7 +572,11 @@ internal class ImageToolCoordinator(
         // messages.json, treat the fresh file as unreferenced and delete it -
         // the history then loses the picture even though the bubble was shown.
         onPersistConversationThen {
-            activity.runOnUiThread { onRefreshConversationList() }
+            if (isHostAlive()) {
+                activity.runOnUiThread {
+                    if (isHostAlive()) onRefreshConversationList()
+                }
+            }
             imageStackCoordinator.pruneUnusedImages()
         }
         // Tell the native side, so the next prompt sees this turn as a real
@@ -606,7 +650,6 @@ internal class ImageToolCoordinator(
         // runs inside it.
         onCancelActiveGeneration()
         ImageLocalApiController.beginInteractiveEngineSession()
-        var cancelledInDraw = false
         val drawResult: Pair<ImageEngine, Long?>? = try {
             val outcome = try {
                 // Preparation and generation run detached under one continuous
@@ -661,8 +704,7 @@ internal class ImageToolCoordinator(
                 // failed", and only the log can tell them apart.
                 CriticalLog.log("image", "tool preparation cancelled: ${e.message}")
                 drawUi.stop()
-                cancelledInDraw = true
-                null
+                throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Image tool: preparation failed", e)
                 CriticalLog.log("image", "tool preparation failed: ${e.javaClass.simpleName}: ${e.message}")
@@ -696,7 +738,6 @@ internal class ImageToolCoordinator(
                     forceEvenIfApiRunning = false,
                 )
             }
-            if (cancelledInDraw) return false
             return false
         }
         val (imageEngine, usedSeed) = drawResult
@@ -770,6 +811,7 @@ internal class ImageToolCoordinator(
             // stacks do not remain co-resident during the rest of the chat.
             releaseToolImageContextIfAllowed(imageEngine, forceEvenIfApiRunning = false)
         }
+        if (!canUpdateUi(work)) return true
         val reply = ImageTool.formatImageReply(prompt, outFile.name)
         onAppendAiText(aiMsgId, reply, true)
         CriticalLog.log("image", "tool continuation: history has ${messages.size} messages")
@@ -791,6 +833,7 @@ internal class ImageToolCoordinator(
     }
 
     private fun setImageReloadStatus(text: String) {
+        if (!isHostAlive()) return
         val id = reloadStatusMessageId ?: return
         onUpdateAiStatus(id, text)
     }

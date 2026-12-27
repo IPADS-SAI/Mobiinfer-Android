@@ -11,12 +11,17 @@ import java.net.Socket
 import java.net.UnknownHostException
 import java.util.Locale
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -481,6 +486,65 @@ class WebFetchToolTest {
             fail("Expected CancellationException to propagate")
         } catch (ce: CancellationException) {
             assertEquals("fetch cancelled", ce.message)
+        }
+    }
+
+    @Test
+    fun cancellingInFlightWebFetchDisconnectsBlockingSocketPromptly() = runBlocking {
+        val requestArrived = CompletableDeferred<Unit>()
+        val releaseServer = CountDownLatch(1)
+        LoopbackHttpServer { _ ->
+            requestArrived.complete(Unit)
+            releaseServer.await(20, TimeUnit.SECONDS)
+            RawHttpResponse(
+                status = 200,
+                headers = mapOf("Content-Type" to "text/plain"),
+                body = "too-late".toByteArray(Charsets.UTF_8),
+            )
+        }.use { server ->
+            try {
+                val slowClient = SafeHttpClient(
+                    defaultConfig = SafeHttpClient.Config(
+                        ssrfPolicy = SsrfGuard.Policy.explicitLoopback(),
+                        connectTimeoutMs = 10_000,
+                        readTimeoutMs = 15_000,
+                        totalBudgetMs = 25_000L,
+                    ),
+                    dnsResolver = loopbackDns(),
+                )
+                val tool = WebFetchTool(httpClient = slowClient, ioDispatcher = Dispatchers.IO)
+                val caughtCancellation = AtomicBoolean(false)
+                val returnedNormally = AtomicBoolean(false)
+
+                val job = launch(Dispatchers.Default) {
+                    try {
+                        tool.fetch(
+                            request = WebFetchTool.WebFetchRequest("http://127.0.0.1:${server.port}/hang"),
+                            remainingBudgetMs = 25_000L,
+                        )
+                        returnedNormally.set(true)
+                    } catch (ce: CancellationException) {
+                        caughtCancellation.set(true)
+                        throw ce
+                    }
+                }
+
+                withTimeout(5_000L) { requestArrived.await() }
+                val cancelStartMs = System.nanoTime() / 1_000_000L
+                job.cancel()
+                job.join()
+                val elapsedMs = (System.nanoTime() / 1_000_000L) - cancelStartMs
+
+                assertTrue("Job must be cancelled", job.isCancelled)
+                assertTrue("CancellationException must propagate", caughtCancellation.get())
+                assertFalse("Cancelled fetch must not return normally", returnedNormally.get())
+                assertTrue(
+                    "In-flight WebFetch socket should abort promptly on cancel (took ${elapsedMs}ms)",
+                    elapsedMs < 3_000L,
+                )
+            } finally {
+                releaseServer.countDown()
+            }
         }
     }
 

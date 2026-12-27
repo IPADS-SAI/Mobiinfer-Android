@@ -174,25 +174,26 @@ class WebFetchTool(
             .coerceIn(1, config.maxOutputCharsCap)
 
         val outcomeAttempt = runCatchingNonCancellation {
-            withContext(ioDispatcher) {
-                val baseCfg = config.httpConfigOverride ?: httpClient.defaultConfig
-                val effectiveBudget = if (remainingBudgetMs != null) {
-                    minOf(baseCfg.totalBudgetMs, remainingBudgetMs).coerceAtLeast(1L)
-                } else {
-                    baseCfg.totalBudgetMs
-                }
-                val httpResult = httpClient.get(
-                    url = request.url,
-                    config = baseCfg.copy(totalBudgetMs = effectiveBudget),
+            val baseCfg = config.httpConfigOverride ?: httpClient.defaultConfig
+            val effectiveBudget = if (remainingBudgetMs != null) {
+                minOf(baseCfg.totalBudgetMs, remainingBudgetMs).coerceAtLeast(1L)
+            } else {
+                baseCfg.totalBudgetMs
+            }
+            val httpResult = httpClient.getCancellable(
+                url = request.url,
+                config = baseCfg.copy(totalBudgetMs = effectiveBudget),
+                ioDispatcher = ioDispatcher,
+            )
+            when (httpResult) {
+                is SafeHttpClient.Result.Failure -> FetchOutcome.Failure(
+                    safeMessage = mapErrorToSafeMessage(httpResult),
+                    errorCode = httpResult.code,
+                    httpStatus = httpResult.httpStatus,
                 )
-                when (httpResult) {
-                    is SafeHttpClient.Result.Failure -> FetchOutcome.Failure(
-                        safeMessage = mapErrorToSafeMessage(httpResult),
-                        errorCode = httpResult.code,
-                        httpStatus = httpResult.httpStatus,
-                    )
 
-                    is SafeHttpClient.Result.Success -> processResponse(
+                is SafeHttpClient.Result.Success -> withContext(ioDispatcher) {
+                    processResponse(
                         response = httpResult.response,
                         maxOutputChars = effectiveMaxChars,
                         nonce = nonce,

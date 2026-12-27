@@ -16,7 +16,6 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
-import java.lang.ref.WeakReference
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.resume
 
@@ -25,29 +24,62 @@ import kotlin.coroutines.resume
  * Settings discovery (`ModelManagerActivity`) and active chat tool execution
  * (`MainActivity`) so discovered MCP tools are immediately usable without
  * redundant handshakes.
+ *
+ * SSRF self-port protection reads directly from process-scoped singletons
+ * ([LlamaEngine] and [ImageLocalApiController]) rather than an Activity-owned
+ * `WeakReference`, so local API ports remain blocked even before `MainActivity`
+ * initializes tools or after `MainActivity` is destroyed.
  */
 object AgentToolsRuntime {
 
-    private val dynamicBlockedPortsProvider = AtomicReference<WeakReference<() -> Set<Int>>?>(null)
+    private val extraBlockedPortsProvider = AtomicReference<(() -> Set<Int>)?>(null)
+
+    @Volatile
+    internal var processBlockedPortsReader: () -> Set<Int> = ::resolveProcessBlockedLocalPorts
 
     val mcpClientManager: McpClientManager = McpClientManager(
         blockedLocalPortsProvider = { currentBlockedLocalPorts() },
     )
 
     fun registerBlockedLocalPortsProvider(provider: () -> Set<Int>) {
-        dynamicBlockedPortsProvider.set(WeakReference(provider))
+        extraBlockedPortsProvider.set(provider)
     }
 
     fun unregisterBlockedLocalPortsProvider(provider: () -> Set<Int>) {
-        val current = dynamicBlockedPortsProvider.get()
-        if (current?.get() === provider) {
-            dynamicBlockedPortsProvider.compareAndSet(current, null)
+        extraBlockedPortsProvider.compareAndSet(provider, null)
+    }
+
+    internal fun resolveProcessBlockedLocalPorts(
+        llamaPortsProvider: () -> Set<Int> = {
+            LlamaEngine.getInstanceOrNull()?.activeLocalServerPorts().orEmpty()
+        },
+        imageApiInfoProvider: () -> ImageLocalApiController.RunningInfo = {
+            ImageLocalApiController.runningInfoFlow.value
+        },
+    ): Set<Int> {
+        val ports = LinkedHashSet<Int>(4)
+        runCatching { llamaPortsProvider() }.getOrNull()?.forEach { port ->
+            if (port in 1..65_535) ports.add(port)
         }
+        runCatching { imageApiInfoProvider() }.getOrNull()?.let { imgInfo ->
+            if (imgInfo.running && imgInfo.port in 1..65_535) {
+                ports.add(imgInfo.port)
+            }
+        }
+        return ports
     }
 
     fun currentBlockedLocalPorts(): Set<Int> {
-        val provider = dynamicBlockedPortsProvider.get()?.get() ?: return emptySet()
-        return runCatching { provider.invoke() }.getOrDefault(emptySet())
+        val ports = LinkedHashSet<Int>(4)
+        runCatching { processBlockedPortsReader.invoke() }.getOrNull()?.forEach { port ->
+            if (port in 1..65_535) ports.add(port)
+        }
+        extraBlockedPortsProvider.get()?.let { provider ->
+            runCatching { provider.invoke() }.getOrNull()?.forEach { port ->
+                if (port in 1..65_535) ports.add(port)
+            }
+        }
+        return ports
     }
 }
 
@@ -178,16 +210,19 @@ class AgentToolsEngine(
         val cfg = activeConfig()
         val enabledServers = cfg.enabledMcpServerConfigs(blockedLocalPortsProvider())
         val enabledIds = enabledServers.mapTo(HashSet()) { it.serverId }
-        val registeredServerIds = mcpClientManager.getRegisteredTools().mapTo(HashSet()) { it.serverId }
+        val discoveredById = mcpClientManager.getDiscoveredServerConfigs()
 
-        for (staleId in registeredServerIds) {
+        for (staleId in discoveredById.keys) {
             if (staleId !in enabledIds) {
                 mcpClientManager.removeServer(staleId)
             }
         }
         if (enabledServers.isEmpty()) return
 
-        val missingServers = enabledServers.filter { it.serverId !in registeredServerIds }
+        val missingServers = enabledServers.filter { desired ->
+            val existing = discoveredById[desired.serverId]
+            existing == null || !McpClientManager.isSameDiscoveryIdentity(existing, desired)
+        }
         if (missingServers.isEmpty()) return
 
         val attempt = runCatchingNonCancellation {
@@ -403,17 +438,12 @@ internal class AgentToolsCoordinator(
     private val engineProvider: () -> LlamaEngine?,
 ) {
     private var activeConsentDialog: AlertDialog? = null
-    private val blockedLocalPortsCallback: () -> Set<Int> = ::resolveBlockedLocalPorts
 
     private val engine: AgentToolsEngine = AgentToolsEngine(
         prefsProvider = { AgentToolsPrefsStore.prefs(activity.applicationContext) },
         mcpClientManager = AgentToolsRuntime.mcpClientManager,
-        blockedLocalPortsProvider = blockedLocalPortsCallback,
+        blockedLocalPortsProvider = ::resolveBlockedLocalPorts,
     )
-
-    init {
-        AgentToolsRuntime.registerBlockedLocalPortsProvider(blockedLocalPortsCallback)
-    }
 
     fun isAnyToolEnabled(): Boolean = engine.isAnyToolEnabled()
 
@@ -472,7 +502,6 @@ internal class AgentToolsCoordinator(
 
     fun onDestroy() {
         dismissDialogs()
-        AgentToolsRuntime.unregisterBlockedLocalPortsProvider(blockedLocalPortsCallback)
     }
 
     private fun dismissDialogSafely(dialog: AlertDialog?) {
@@ -488,11 +517,8 @@ internal class AgentToolsCoordinator(
 
     private fun resolveBlockedLocalPorts(): Set<Int> {
         val ports = LinkedHashSet<Int>(4)
+        ports.addAll(AgentToolsRuntime.currentBlockedLocalPorts())
         engineProvider()?.activeLocalServerPorts()?.let { ports.addAll(it) }
-        val imgInfo = ImageLocalApiController.runningInfoFlow.value
-        if (imgInfo.running && imgInfo.port in 1..65_535) {
-            ports.add(imgInfo.port)
-        }
         return ports
     }
 

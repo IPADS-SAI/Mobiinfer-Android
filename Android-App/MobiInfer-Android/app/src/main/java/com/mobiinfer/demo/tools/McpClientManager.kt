@@ -49,6 +49,21 @@ class McpClientManager(
         const val DEFAULT_CANCEL_NOTIFICATION_TIMEOUT_MS: Long = 1_500L
 
         private const val NANOS_PER_MS: Long = 1_000_000L
+
+        /**
+         * Returns `true` when two [McpServerConfig] snapshots share the same
+         * endpoint, auth, and tool-visibility identity (ignoring dynamic
+         * runtime SSRF `blockedLocalPorts`, which [McpHttpTransport] already
+         * resolves fresh on every request).
+         */
+        internal fun isSameDiscoveryIdentity(a: McpServerConfig, b: McpServerConfig): Boolean =
+            a.serverId == b.serverId &&
+                a.slug == b.slug &&
+                a.endpointUrl == b.endpointUrl &&
+                a.allowLoopback == b.allowLoopback &&
+                a.allowWriteTools == b.allowWriteTools &&
+                a.authBearerToken == b.authBearerToken &&
+                a.customHeaders == b.customHeaders
     }
 
     fun interface TransportFactory {
@@ -328,6 +343,21 @@ class McpClientManager(
             toolSnapshot = emptyMap()
         }
     }
+
+    /**
+     * Returns an immutable snapshot of all currently discovered server IDs
+     * mapped to their discovered [McpServerConfig], including servers whose
+     * discovery succeeded with zero visible tools (for example, an empty
+     * server or one whose write tools are hidden by `allowWriteTools = false`).
+     */
+    fun getDiscoveredServerConfigs(): Map<String, McpServerConfig> =
+        synchronized(registryLock) {
+            val map = LinkedHashMap<String, McpServerConfig>(serversById.size)
+            for ((serverId, entry) in serversById) {
+                map[serverId] = entry.serverConfig
+            }
+            java.util.Collections.unmodifiableMap(map)
+        }
 
     /**
      * Returns an immutable snapshot of all currently registered visible MCP
