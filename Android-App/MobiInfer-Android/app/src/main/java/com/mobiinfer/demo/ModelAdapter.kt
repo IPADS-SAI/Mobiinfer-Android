@@ -165,24 +165,23 @@ class ModelAdapter(
 
         val isSelected = activeTier.id == currentSelectedId
         val isReadyActive = !activeTier.retired && ui.state == ModelRowState.READY
-        val isWarnActive = activeTier.retired || ui.state == ModelRowState.UPDATE_AVAILABLE
         holder.card.isSelected = isSelected
-        val bgColorRes = when {
-            isSelected -> R.color.settings_card_selected_surface
-            isReadyActive -> R.color.settings_card_ready_surface
-            isWarnActive -> R.color.settings_warning_surface
-            else -> R.color.settings_card_surface
+        // Keep downloaded and deprecated cards on the clean neutral card surface
+        // (never flood the whole card green or yellow); distinguish downloaded models
+        // with a soft lavender border and compact lavender badge harmonized with @color/primary.
+        val bgColorRes = if (isSelected) {
+            R.color.settings_card_selected_surface
+        } else {
+            R.color.settings_card_surface
         }
         val strokeColorRes = when {
             isSelected -> R.color.primary
             isReadyActive -> R.color.settings_card_ready_stroke
-            isWarnActive -> R.color.settings_warning_stroke
             else -> R.color.settings_card_stroke
         }
         val strokeWidthDp = when {
             isSelected -> 1.5f
             isReadyActive -> 1.2f
-            isWarnActive -> 1.1f
             else -> 1f
         }
         holder.card.setCardBackgroundColor(ContextCompat.getColor(ctx, bgColorRes))
@@ -515,16 +514,16 @@ class ModelAdapter(
             val inactiveStroke = ColorStateList.valueOf(ContextCompat.getColor(ctx, R.color.settings_chip_stroke))
 
             val readyActiveBg = ColorStateList.valueOf(ContextCompat.getColor(ctx, R.color.settings_ready_chip_active_bg))
-            val readyInactiveBg = ColorStateList.valueOf(ContextCompat.getColor(ctx, R.color.settings_running_bg))
-            val readyText = ContextCompat.getColor(ctx, R.color.settings_running_text)
+            val readyInactiveBg = ColorStateList.valueOf(ContextCompat.getColor(ctx, R.color.settings_ready_badge_bg))
+            val readyText = ContextCompat.getColor(ctx, R.color.settings_ready_badge_text)
             val readyActiveStroke = ColorStateList.valueOf(ContextCompat.getColor(ctx, R.color.settings_ready_chip_active_stroke))
             val readyInactiveStroke = ColorStateList.valueOf(ContextCompat.getColor(ctx, R.color.settings_ready_badge_stroke))
 
-            val warnActiveBg = ColorStateList.valueOf(ContextCompat.getColor(ctx, R.color.monitor_badge_warn_bg))
-            val warnInactiveBg = ColorStateList.valueOf(ContextCompat.getColor(ctx, R.color.settings_warning_surface))
-            val warnText = ContextCompat.getColor(ctx, R.color.monitor_badge_warn_text)
+            val warnActiveBg = ColorStateList.valueOf(ContextCompat.getColor(ctx, R.color.settings_retired_chip_active_bg))
+            val warnInactiveBg = ColorStateList.valueOf(ContextCompat.getColor(ctx, R.color.settings_retired_badge_bg))
+            val warnText = ContextCompat.getColor(ctx, R.color.settings_retired_badge_text)
             val warnActiveStroke = ColorStateList.valueOf(ContextCompat.getColor(ctx, R.color.settings_retired_chip_active_stroke))
-            val warnInactiveStroke = ColorStateList.valueOf(ContextCompat.getColor(ctx, R.color.settings_warning_stroke))
+            val warnInactiveStroke = ColorStateList.valueOf(ContextCompat.getColor(ctx, R.color.settings_retired_badge_stroke))
 
             for (tier in group.tiers) {
                 val tierState = states[tier.id]?.state ?: ModelRowState.NOT_DOWNLOADED
@@ -770,7 +769,7 @@ class ModelAdapter(
                 val padV = kotlin.math.round(3.5f * density).toInt()
                 tv.setBackgroundResource(R.drawable.bg_ready_badge)
                 tv.setPadding(padH, padV, padH, padV)
-                tv.setTextColor(ContextCompat.getColor(ctx, R.color.settings_running_text))
+                tv.setTextColor(ContextCompat.getColor(ctx, R.color.settings_ready_badge_text))
                 tv.setTypeface(null, Typeface.BOLD)
             }
             StateBadgeStyle.WARN -> {
@@ -778,7 +777,7 @@ class ModelAdapter(
                 val padV = kotlin.math.round(3.5f * density).toInt()
                 tv.setBackgroundResource(R.drawable.bg_warn_badge)
                 tv.setPadding(padH, padV, padH, padV)
-                tv.setTextColor(ContextCompat.getColor(ctx, R.color.monitor_badge_warn_text))
+                tv.setTextColor(ContextCompat.getColor(ctx, R.color.settings_retired_badge_text))
                 tv.setTypeface(null, Typeface.BOLD)
             }
         }
