@@ -10168,22 +10168,14 @@ static int hmx_mm_op_matmul_id(
         hot = false;
     }
     if (hot) {
-        struct w8_cache cache;
+        struct w8_cache cache = { 0 };
         const bool cached = w8_cache_experts(octx, mmctx, kparams, act, n_weights, &cache);
-        const int paired = n_weights == 2 ? w8_expert_pairs(octx, mmctx, kparams, cached ? &cache : NULL) : 0;
-        if (paired < 0) return HTP_STATUS_INTERNAL_ERR;
         bool cold = false;
-        for (int e = 0; e < n_as; ++e) {
-            const int rows = matrix_row_counts[e];
-            if (rows < 64) {
-                cold |= rows > 0;
-                continue;
-            }
-            if (rows <= paired) continue;
-            if (!w8_projection_set(octx, mmctx, kparams, act, n_weights, 0, rows, e, false, cached ? &cache : NULL)) {
-                return HTP_STATUS_INTERNAL_ERR;
-            }
+        const bool ok = w8_run_experts(octx, mmctx, kparams, n_weights, cached ? &cache : NULL, &cold);
+        if (cache.ddr) {
+            free(cache.ddr);
         }
+        if (!ok) return HTP_STATUS_INTERNAL_ERR;
         if (!cold) return HTP_STATUS_OK;
     }
 

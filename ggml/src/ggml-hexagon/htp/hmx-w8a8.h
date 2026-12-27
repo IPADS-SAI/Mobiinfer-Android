@@ -85,9 +85,11 @@ static void w8_activation(const htp_thread_t * th, unsigned nth, unsigned ith, v
 }
 
 // Routed gate and up projections see the same activation for each token.
-// Keep the quantized rows at the high end of the unpinned VTCM arena.
+// Keep scales in VTCM. If the token batch crowds out the paired weights,
+// use a temporary row-major A8 buffer in DSP memory for the duration of the op.
 struct w8_cache {
     uint8_t * a;
+    uint8_t * ddr;
     float *   da;
     size_t    budget;
 };
@@ -144,7 +146,8 @@ static void w8_activation_dma(const htp_thread_t * th, unsigned nth, unsigned it
     htp_trace_event_stop(th->trace, HTP_TRACE_EVT_HVX_A_QUANT, 0);
 }
 
-// Transpose four 32-byte row fragments into one vector per token in place.
+// Transpose four 32-byte row fragments into one vector per token. The VTCM
+// layout can be transposed in place. In DDR, keep each token contiguous.
 static void w8_make_cache(const htp_thread_t * th, unsigned nth, unsigned ith, void * data) {
     struct w8_job * j = data;
     if (w8_stage_activation(j, nth, j->cache->budget)) {
@@ -159,10 +162,12 @@ static void w8_make_cache(const htp_thread_t * th, unsigned nth, unsigned ith, v
             HVX_VectorPair y   = Q6_W_vdeal_VVR(hvx_vmem(p + 6144), hvx_vmem(p + 4096), -32);
             HVX_VectorPair ac  = Q6_W_vdeal_VVR(Q6_V_lo_W(y), Q6_V_lo_W(x), -32);
             HVX_VectorPair bd  = Q6_W_vdeal_VVR(Q6_V_hi_W(y), Q6_V_hi_W(x), -32);
-            hvx_vmem(p)        = Q6_V_lo_W(ac);
-            hvx_vmem(p + 2048) = Q6_V_lo_W(bd);
-            hvx_vmem(p + 4096) = Q6_V_hi_W(ac);
-            hvx_vmem(p + 6144) = Q6_V_hi_W(bd);
+            uint8_t * dst = j->cache->ddr ? j->cache->ddr + (j->mr + r) * j->k + i : p;
+            const int stride = j->cache->ddr ? j->k : 2048;
+            hvx_vmem(dst)              = Q6_V_lo_W(ac);
+            hvx_vmem(dst + stride)     = Q6_V_lo_W(bd);
+            hvx_vmem(dst + 2 * stride) = Q6_V_hi_W(ac);
+            hvx_vmem(dst + 3 * stride) = Q6_V_hi_W(bd);
         }
     }
 }
@@ -174,14 +179,19 @@ static void w8_gather(const htp_thread_t * th, unsigned nth, unsigned ith, void 
         const uint8_t * src[4];
         for (int u = 0; u < 4; ++u) {
             const int row = j->map[j->mr + MIN(r + u, j->rows - 1)].i2;
-            src[u]        = w8_cache_row(j->cache->a, j->k, row);
+            if (j->cache->ddr) {
+                src[u] = j->cache->ddr + row * j->k;
+                hex_l2fetch_block(src[u], j->k);
+            } else {
+                src[u] = w8_cache_row(j->cache->a, j->k, row);
+            }
             for (int g = 0; g < j->ng; ++g) {
                 j->da[r * j->ng + 4 * g + u] = j->cache->da[(row & ~3) * j->ng + 4 * g + row % 4];
             }
         }
         uint8_t * p = j->a + (r / 64) * 64 * j->k + (r % 64 / 4) * 128;
         for (int i = 0; i < j->k; i += 128, p += 8192) {
-            const int      off = i * 64;
+            const int      off = j->cache->ddr ? i : i * 64;
             HVX_VectorPair ac  = Q6_W_vshuff_VVR(hvx_vmem(src[2] + off), hvx_vmem(src[0] + off), -32);
             HVX_VectorPair bd  = Q6_W_vshuff_VVR(hvx_vmem(src[3] + off), hvx_vmem(src[1] + off), -32);
             HVX_VectorPair x   = Q6_W_vshuff_VVR(Q6_V_lo_W(bd), Q6_V_lo_W(ac), -32);
@@ -538,7 +548,23 @@ static bool w8_projection_set(const struct htp_ops_context *      octx,
     return true;
 }
 
-// A failed VTCM preflight leaves the per-expert W8A8 plan available.
+static bool w8_plan_pair(const struct htp_ops_context * octx, const struct htp_mm_context * mm,
+                         const struct htp_mm_kernel_params * kp, const struct w8_cache * cache,
+                         struct w8_job * job, int * mc) {
+    const struct htp_tensor * gate = htp_mm_nx_weight_tensor(octx, mm, 0);
+    const struct htp_tensor * up   = htp_mm_nx_weight_tensor(octx, mm, 1);
+    int nc;
+    // Both tensors have already passed the per-projection preflight.
+    if (mm->act_up || gate->type != up->type || gate->ne[1] != up->ne[1] ||
+        !w8_plan(octx->ctx, cache, kp, gate, mm->act, octx->dsts[0], NULL, mm->mapping_stride,
+                 W8_EXPERT_PAIR, job, mc, &nc) || nc != gate->ne[1]) {
+        return false;
+    }
+    job->cols = nc;
+    return true;
+}
+
+// A failed cache preflight leaves the per-expert W8A8 plan available.
 static bool w8_cache_experts(const struct htp_ops_context *      octx,
                              const struct htp_mm_context *       mm,
                              const struct htp_mm_kernel_params * kp,
@@ -563,29 +589,55 @@ static bool w8_cache_experts(const struct htp_ops_context *      octx,
     }
     const int    group = kp->w8a8_group_tiles * 32, ng = (k + group - 1) / group;
     const size_t m     = hex_align_up(tokens, 64);
-    const size_t bytes = m * k + hex_align_up(m * ng * sizeof(float), 2048);
-    if (bytes >= ctx->vtcm_size) {
-        return false;
+    const size_t scales = hex_align_up(m * ng * sizeof(float), 2048);
+    const size_t arena  = ctx->vtcm_size & ~(size_t) 2047;
+    const bool   large  = count == 2 && k == 2048 && tokens > 2048 && hot_rows >= 2u * tokens;
+    int chunk = tokens;
+    cache->budget = arena > scales + m * k ? arena - scales - m * k : 0;
+    bool resident = cache->budget && w8_projection_set(octx, mm, kp, x, count, 0, mm->mapping_stride, 0, true, cache);
+    if (resident && large) {
+        struct w8_job pair;
+        int mc;
+        resident = w8_plan_pair(octx, mm, kp, cache, &pair, &mc);
     }
-    cache->budget = (ctx->vtcm_size - bytes) & ~(size_t) 2047;
-    cache->a      = (uint8_t *) ctx->vtcm_base + cache->budget;
-    cache->da     = (float *) (cache->a + m * k);
-    if (!w8_projection_set(octx, mm, kp, x, count, 0, mm->mapping_stride, 0, true, cache)) {
-        return false;
+    if (resident) {
+        cache->a = (uint8_t *) ctx->vtcm_base + cache->budget;
+    } else {
+        // Bound temporary storage to 8 MiB. Stage 1024 rows above the
+        // double-buffered DMA scratch, below the full batch of scales.
+        chunk = 1024;
+        const size_t scratch = hex_align_up((size_t) kp->n_hvx * 32 * k, 2048);
+        if (!large || arena < scales + scratch + (size_t) chunk * k) {
+            return false;
+        }
+        cache->budget = arena - scales;
+        if (!w8_projection_set(octx, mm, kp, x, count, 0, mm->mapping_stride, 0, true, cache)) {
+            return false;
+        }
+        cache->ddr = memalign(128, m * k);
+        if (!cache->ddr) {
+            return false;
+        }
+        cache->a = (uint8_t *) ctx->vtcm_base + scratch;
+        ctx->octx.int_hmx_flags |= HTP_PROF_INT_HMX_DDR;
     }
+    cache->da = (float *) ((uint8_t *) ctx->vtcm_base + arena - scales);
     struct htp_tensor flat = *x;
     flat.nb[1]             = x->nb[2];
     struct w8_job j        = { .cache   = cache,
                                .act     = &flat,
                                .a       = cache->a,
-                               .da      = cache->da,
                                .scratch = (float *) ctx->vtcm_base,
                                .k       = k,
                                .group   = group,
                                .ng      = ng,
-                               .rows    = tokens,
                                .fwht    = kp->w8a8_fwht };
-    work_queue_run(ctx->hvx_queue, w8_make_cache, &j, kp->n_hvx);
+    for (int start = 0; start < tokens; start += chunk) {
+        j.mr   = start;
+        j.rows = MIN(tokens - start, chunk);
+        j.da   = cache->da + start * ng;
+        work_queue_run(ctx->hvx_queue, w8_make_cache, &j, kp->n_hvx);
+    }
     ctx->octx.int_hmx_flags |= HTP_PROF_INT_HMX_CACHE;
     return true;
 }
@@ -620,24 +672,18 @@ static int w8_expert_pairs(const struct htp_ops_context * octx, const struct htp
     dma_queue * dma = ctx->dma[0];
     const struct htp_tensor * gate = htp_mm_nx_weight_tensor(octx, mm, 0);
     const struct htp_tensor * up   = htp_mm_nx_weight_tensor(octx, mm, 1);
-    if (mm->act_up || gate->type != up->type || gate->ne[1] != up->ne[1] || !dma_queue_empty(dma)) {
-        return 0;
-    }
-    // Both tensors have already passed the per-projection preflight.
-    int mc, nc;
+    int mc;
     struct w8_job g;
-    if (!w8_plan(ctx, cache, kp, gate, mm->act, octx->dsts[0], NULL, mm->mapping_stride, W8_EXPERT_PAIR, &g, &mc, &nc) ||
-        nc != gate->ne[1]) {
+    if (!dma_queue_empty(dma) || !w8_plan_pair(octx, mm, kp, cache, &g, &mc)) {
         return 0;
     }
     unsigned e = w8_next_expert(mm, 0, mc);
     if (e == mm->n_as) {
         return 0;
     }
-    g.cols = nc;
     struct w8_job u = w8_second_slot(&g);
     u.dst = octx->dsts[1];
-    u.raw += (nc / 32) * (g.k / htp_tensor_get_tile_k(g.type)) * htp_tensor_get_tile_padded_size(g.type);
+    u.raw += (g.cols / 32) * (g.k / htp_tensor_get_tile_k(g.type)) * htp_tensor_get_tile_padded_size(g.type);
     if (!w8_expert_dma(dma, mm, gate, &g, e, 0)) {
         return -1;
     }
@@ -676,6 +722,26 @@ static int w8_expert_pairs(const struct htp_ops_context * octx, const struct htp
         e = next;
     }
     return mc;
+}
+
+static bool w8_run_experts(const struct htp_ops_context * octx, const struct htp_mm_context * mm,
+                           const struct htp_mm_kernel_params * kp, unsigned count,
+                           const struct w8_cache * cache, bool * cold) {
+    const int paired = count == 2 ? w8_expert_pairs(octx, mm, kp, cache) : 0;
+    if (paired < 0) {
+        return false;
+    }
+    for (unsigned e = 0; e < mm->n_as; ++e) {
+        const int rows = mm->matrix_row_counts[e];
+        if (rows < 64) {
+            *cold |= rows > 0;
+            continue;
+        }
+        if (rows > paired && !w8_projection_set(octx, mm, kp, mm->act, count, 0, rows, e, false, cache)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 // Evaluation of the common one-group epilogue. Move scalar VTCM reads

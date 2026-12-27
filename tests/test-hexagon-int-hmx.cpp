@@ -316,6 +316,9 @@ static bool run_tests(ggml_backend_t htp) {
     ok &= check(htp, GGML_TYPE_IQ3_NL_G16, 2048, 512, 512, true, false, 3, 4, true);
     ok &= check(htp, GGML_TYPE_IQ3_NL_G16, 2048, 512, 1024, true, false, 3, 4, true);
     ok &= check(htp, GGML_TYPE_IQ2_NL_G16, 2048, 512, 1024, true, false, 3, 2, true);
+    // A8 exceeds an 8 MiB VTCM arena once scales and weight slots are
+    // included. The final staging chunk ends with an incomplete quad.
+    ok &= check(htp, GGML_TYPE_IQ3_NL_G16, 2048, 64, 4093, true, false, 3, 2, true);
     for (auto layout : { routing::negative, routing::update }) {
         ok &= check(htp, GGML_TYPE_IQ3_NL_G16, 1536, 128, 1024, true, false, 3, 2, true, GGML_PREC_DEFAULT, layout);
     }

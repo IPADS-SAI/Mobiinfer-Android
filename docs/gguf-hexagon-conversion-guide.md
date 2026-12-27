@@ -301,6 +301,9 @@ Use `--sweep` to cover larger shapes. In a model trace, `int_hmx=N` counts
 projections, including each expert and each half of a gate/up pair.
 `int_pair=1` marks a routed gate/up pair, `int_glu=1` marks fused dense
 SwiGLU and `int_cache=1` marks activation reuse across routed experts.
+For batches of 2049 to 4096 tokens with K = 2048, the paired kernel may
+use up to 8 MiB of temporary DSP memory for A8 rows (`int_ddr=1`).
+If the allocation fails, the kernel can still quantize per expert.
 The extra rounding can change logits and generated tokens. Compare quality and
 prefill time for the same prompts, batch sizes and model on the target device.
 

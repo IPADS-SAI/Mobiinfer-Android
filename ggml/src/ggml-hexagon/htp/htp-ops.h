@@ -226,6 +226,7 @@ struct htp_buf_desc {
 #define HTP_PROF_INT_HMX_PAIR  (1U << 15)
 #define HTP_PROF_INT_HMX_GLU   (1U << 14)
 #define HTP_PROF_INT_HMX_CACHE (1U << 13)
+#define HTP_PROF_INT_HMX_DDR   (1U << 12)
 
 enum htp_op_flags {
     HTP_OPFLAGS_STUB  = (1U << 0),
