@@ -531,6 +531,7 @@ object ImageLocalApiController {
                 return
             }
             try {
+                ImageIdleReleaseController.onExplicitRelease()
                 if (engine.isLoaded) {
                     engine.destroyIfLoaded()
                 }
@@ -649,6 +650,7 @@ object ImageLocalApiController {
             }
 
             val engine = ImageEngine.getInstance(appContext)
+            ImageIdleReleaseController.onDrawStarted()
             // Reject an unavailable build before memory arbitration can evict chat.
             if (!engine.awaitInitialized()) {
                 throw ImageLocalApiServer.HttpError(

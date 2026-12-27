@@ -1946,6 +1946,7 @@ class MainActivity : AppCompatActivity() {
         if (::engine.isInitialized) {
             engine.onForeground()
         }
+        ImageIdleReleaseController.onForeground()
         if (::localApiStatusCapsule.isInitialized) {
             localApiStatusCapsule.setActivityResumed(true)
         }

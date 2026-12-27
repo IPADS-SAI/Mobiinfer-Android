@@ -121,7 +121,8 @@ internal class ImageStackLifecycleCoordinator(
             return
         }
         pendingImageRelease = false
-        val destroyed = imageEngine
+        ImageIdleReleaseController.onExplicitRelease()
+        val destroyed = imageEngine?.takeUnless { it.isDestroyed } ?: ImageEngine.getInstanceOrNull()
         imageEngine = null
         if (destroyed != null) {
             DualStackArbitrator.destroyImageEngineAsync(destroyed)
@@ -149,7 +150,9 @@ internal class ImageStackLifecycleCoordinator(
     suspend fun releaseLoadedContextForToolReload(engine: ImageEngine?) {
         try {
             val released = DualStackArbitrator.releaseIdleImageEngineIfUnowned(engine)
-            if (!released && engine?.isLoaded == true && !engine.isDestroyed) {
+            if (released) {
+                ImageIdleReleaseController.onExplicitRelease()
+            } else if (engine?.isLoaded == true && !engine.isDestroyed) {
                 CriticalLog.log("image", "skipping tool-reload image release: image stack is actively owned")
             }
         } catch (e: CancellationException) {
@@ -183,6 +186,7 @@ internal class ImageStackLifecycleCoordinator(
         block: suspend (ImageEngine) -> T,
     ): PreparedExecutionResult<T> {
         if (!isCurrent()) return PreparedExecutionResult.PreparationFailed
+        ImageIdleReleaseController.onDrawStarted()
         lastImagePreparationError = null
         val ctx = activity.applicationContext
 
