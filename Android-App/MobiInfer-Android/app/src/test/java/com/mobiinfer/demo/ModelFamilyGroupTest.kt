@@ -240,6 +240,7 @@ class ModelFamilyGroupTest {
         assertEquals("满血高智 ↑", ModelFamilyGroup.formatChipLabel("满血高智", ModelRowState.UPDATE_AVAILABLE))
         assertEquals("满血高智 ↓", ModelFamilyGroup.formatChipLabel("满血高智", ModelRowState.DOWNLOADING))
         assertEquals("满血高智 ⏸", ModelFamilyGroup.formatChipLabel("满血高智", ModelRowState.PAUSED))
+        assertEquals("满血高智 …", ModelFamilyGroup.formatChipLabel("满血高智", ModelRowState.MOVING))
 
         assertEquals("NPU", ModelFamilyGroup.extractBackendBadge("Qwen4-35B-A3B (Q2_K, NPU)"))
         assertEquals("GPU", ModelFamilyGroup.extractBackendBadge("Qwen4-35B-A3B (Q2_K, GPU)"))

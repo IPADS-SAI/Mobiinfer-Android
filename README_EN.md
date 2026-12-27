@@ -55,7 +55,8 @@ MobiInfer-Android brings a complete **Qualcomm Hexagon NPU backend**, enabling t
 The repository provides both the [Android APK](https://github.com/IPADS-SAI/Mobiinfer-Android/releases) and source code (`Android-App/`); install it and run directly on your phone.
 
 **Supported devices**
-Currently supports Android phones powered by **Snapdragon 8 Elite**, **Snapdragon 8 Elite Gen 5**, and **Snapdragon 8 Elite Gen 6** (4th- to 6th-generation flagship Snapdragon SoCs).
+Currently supports Android phones powered by **Snapdragon 8 Elite**, **Snapdragon 8 Elite Gen 5**, and **Snapdragon 8 Elite Gen 6** (4th- to 6th-generation flagship Snapdragon SoCs). **Snapdragon 8s Gen 4 (SM8735)** probes as Hexagon v73 on device (`htp-probe arch rc=0x0 raw v73`, not v79); the text path runs the v73 low-vmem layout automatically and the image-generation skel mapping also targets v73.
+
 
 <table align="center">
   <tr>

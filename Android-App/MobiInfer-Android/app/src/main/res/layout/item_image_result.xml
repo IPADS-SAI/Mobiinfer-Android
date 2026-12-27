@@ -66,15 +66,32 @@
                     android:accessibilityLiveRegion="polite" />
             </LinearLayout>
 
-            <ImageView
-                android:id="@+id/iv_image_result"
+            <FrameLayout
+                android:id="@+id/fl_image_result_container"
                 android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:adjustViewBounds="true"
-                android:maxHeight="420dp"
-                android:scaleType="fitCenter"
-                android:contentDescription="@string/image_result_desc"
-                android:visibility="gone" />
+                android:layout_height="wrap_content">
+
+                <ImageView
+                    android:id="@+id/iv_image_result"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:adjustViewBounds="true"
+                    android:maxHeight="420dp"
+                    android:scaleType="fitCenter"
+                    android:contentDescription="@string/image_result_desc"
+                    android:visibility="gone" />
+
+                <ImageView
+                    android:id="@+id/iv_video_result_play"
+                    android:layout_width="56dp"
+                    android:layout_height="56dp"
+                    android:layout_gravity="center"
+                    android:visibility="gone"
+                    android:background="@drawable/bg_video_play_badge"
+                    android:padding="12dp"
+                    android:src="@drawable/ic_play_arrow"
+                    android:contentDescription="@string/video_result_hint" />
+            </FrameLayout>
 
             <!-- Tap to open full screen; long-press to save (same handler). -->
             <TextView

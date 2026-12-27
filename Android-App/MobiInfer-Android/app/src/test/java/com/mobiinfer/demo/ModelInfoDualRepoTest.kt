@@ -281,7 +281,7 @@ class ModelInfoDualRepoTest {
                 "qwen4-35b-a3b",
                 "qwen4-35b-a3b-q40",
                 "qwen4-35b-a3b-gsq-rco-q3k",
-                "qwen35-35b-a3b-q2k",
+                                "qwen35-35b-a3b-q2k",
                 "qwen35-35b-a3b-q3km",
                 "qwen35-35b-a3b",
                 "minicpm5-15b-a2.5b-q3k-compact",

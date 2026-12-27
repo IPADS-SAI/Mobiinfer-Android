@@ -189,6 +189,27 @@ data class ModelInfo(
      */
     val extraFiles: List<String> = emptyList(),
     /**
+     * Per-file HuggingFace source overrides for [extraFiles], keyed by the
+     * on-disk file name. Each value is `"owner/repo|path/in/repo"` (or
+     * `"owner/repo"` when the file sits at the repo root). Image models whose
+     * DiT, text encoder, VAE, tokenizer and vision tower live in different
+     * repos use this; files without an entry come from [hfRepo] / [msRepo].
+     */
+    val extraFileRepos: Map<String, String> = emptyMap(),
+    /**
+     * Per-file ModelScope source overrides for [extraFiles], keyed by the
+     * on-disk file name. Same `"owner/repo|path/in/repo"` format as
+     * [extraFileRepos]. When both maps have an entry for a file the
+     * downloader races HuggingFace and ModelScope, ordered by locale.
+     */
+    val extraFileMsRepos: Map<String, String> = emptyMap(),
+    /**
+     * Direct per-file download URLs for [extraFiles] (keyed by on-disk name),
+     * used when a mirror file is not hosted on ModelScope (e.g. hf-mirror.com
+     * links raced alongside the repo source).
+     */
+    val extraFileDirectUrls: Map<String, String> = emptyMap(),
+    /**
      * Exact byte lengths for [extraFiles] (keyed by file name). Pinning the
      * size lets the downloader skip files that are already complete instead of
      * re-fetching them on every run.
@@ -225,6 +246,15 @@ data class ModelInfo(
      * exist on disk and never allow fresh downloads.
      */
     val retired: Boolean = false,
+    /**
+     * True for image/video checkpoints whose output has been validated on
+     * Hexagon arch <= v73 devices (8s Gen 4 / 8 Gen 2 and older), where the
+     * FP16 HMX kernels are unusable and only the INT8-HMX (W8A8) / HVX path
+     * runs. On those devices every other catalog image entry is hidden so
+     * users cannot download or select a checkpoint that renders garbage or
+     * takes tens of minutes.
+     */
+    val adaptedForHexV73: Boolean = false,
 ) {
     /** Effective subdirectory name under `files/models/`. */
     val effectiveDirName: String
@@ -232,9 +262,24 @@ data class ModelInfo(
 
     /** True when this model can run on [backend] (either natively or via [standardVariant]). */
     fun isSupportedOn(backend: RuntimeBackend): Boolean {
-        if (backend.isHexagonNpu) return true
+        if (backend.isHexagonNpu) {
+            if (!isImage) return true
+            return isImageOfferedOnHexArch(deviceHexArchNumber())
+        }
         if (isImage) return false
         return expertsDirectory == null || standardVariant != null
+    }
+
+    /**
+     * Whether an image checkpoint is offered on a device whose Hexagon arch
+     * is [hexArch]: arch <= v73 has no usable FP16 HMX, so only entries marked
+     * [adaptedForHexV73] are shown there. Null/unknown arch leaves the full
+     * catalog visible (e.g. in unit tests).
+     */
+    internal fun isImageOfferedOnHexArch(hexArch: Int?): Boolean {
+        if (!isImage) return true
+        val arch = hexArch ?: return true
+        return arch > 73 || adaptedForHexV73
     }
 
     /**
@@ -327,6 +372,10 @@ data class ModelInfo(
      */
     val isImage: Boolean
         get() = id.startsWith("sd-") || id.contains("stable-diffusion")
+
+    /** Wan text/image-to-video checkpoints handled by the video generation screen. */
+    val isVideoModel: Boolean
+        get() = id == "sd-wan2.1-t2v-1.3b" || id == "sd-wan2.2-ti2v-5b-turbo"
 
     /** Only the MiniCPM-V 4.7 bundle has the multi-frame video path. */
     val supportsVideo: Boolean
@@ -457,7 +506,22 @@ data class ModelInfo(
          * model has been picked yet: the smallest MOSS-Image build, so a chat
          * model asking for a picture does not pull ~16 GB over a phone link.
          */
-        const val DEFAULT_IMAGE_MODEL_ID = "sd-moss-image-q4"
+        const val DEFAULT_IMAGE_MODEL_ID = "sd-moss-image-q40"
+
+        /**
+         * Hexagon arch number of this phone (e.g. 73 for SM8735 / 8s Gen 4),
+         * or null when the SoC is unknown or the API predates Build.SOC_MODEL.
+         */
+        internal fun deviceHexArchNumber(): Int? {
+            val soc = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+                runCatching { android.os.Build.SOC_MODEL }.getOrNull().orEmpty()
+            } else {
+                ""
+            }
+            if (soc.isBlank()) return null
+            val arch = ImageEngine.resolveHexagonArch(soc).first ?: return null
+            return arch.removePrefix("v").toIntOrNull()
+        }
 
         // This NPU branch ships the Qwen3-VL-4B demo model plus the Hexagon
         // MoE bundles (Qwen4-35B-A3B, MiniCPM-V 4.7, Qwen3.5-35B-A3B,
@@ -577,7 +641,7 @@ data class ModelInfo(
                 imageMaxTokens = 1024,
                 defaultImageScaleFactor = 1.0f
             ),
-            // Qwen3.5-35B-A3B Hexagon bundle at the low-memory tier: Q2_K
+                        // Qwen3.5-35B-A3B Hexagon bundle at the low-memory tier: Q2_K
             // dense weights and Q2_K/Q3_K experts, imatrix-weighted, paired with
             // the fine-tuned Q4_0 DSpark draft. 41 tiled layers (40 + MTP).
             ModelInfo(
@@ -832,11 +896,515 @@ data class ModelInfo(
                 ggufBytes = 3_600_669_568L,
                 defaultSteps = 8,
                 defaultCfg = 1.0f,
+                adaptedForHexV73 = true,
                 extraFileBytes = mapOf(
                     "qwen3.5-9b-q4km.gguf" to 5_680_522_464L,
                     "flux2-vae.safetensors" to 336_211_292L,
                     "tokenizer.json" to 19_989_325L
                 )
+            ),
+            // MOSS-Image Q4_0 8-step (Hexagon-compatible tensor layout from
+            // nightmare-mobile). Q4_0 is the weight type the v73 INT8 HMX
+            // (W8A8) matmul path accepts, so this checkpoint can exercise it.
+            // There is no ModelScope copy of this exact file yet, so the DiT
+            // is fetched from hf-mirror.com (domestic mirror, raced with the
+            // HuggingFace URL as fallback); the TE/VAE/tokenizer are the same
+            // shared files as the other MOSS entries and come from ModelScope.
+            ModelInfo(
+                id = "sd-moss-image-q40",
+                displayName = "MOSS-Image Q4_0 (8-step)",
+                descriptionResName = "model_desc_moss_q40",
+                ggufFileName = "moss-image-turbo-q4_0-molbal.gguf",
+                ggufRemoteName = "moss-image-turbo-q4_0-molbal.gguf",
+                hfRepo = "AbrahamPJ/nightmare-moss-image",
+                directGgufUrl = "https://hf-mirror.com/AbrahamPJ/nightmare-moss-image/resolve/main/moss-image-turbo-q4_0-molbal.gguf",
+                extraFiles = listOf(
+                    "qwen3.5-9b-q4km.gguf",
+                    "flux2-vae.safetensors",
+                    "tokenizer.json"
+                ),
+                extraFileMsRepos = mapOf(
+                    "qwen3.5-9b-q4km.gguf" to "fengerhu1/moss-image-hexagon|qwen3.5-9b-q4km.gguf",
+                    "flux2-vae.safetensors" to "fengerhu1/moss-image-hexagon|flux2-vae.safetensors",
+                    "tokenizer.json" to "fengerhu1/moss-image-hexagon|tokenizer.json"
+                ),
+                ggufBytes = 3_328_170_880L,
+                defaultSteps = 8,
+                defaultCfg = 1.0f,
+                adaptedForHexV73 = true,
+                extraFileBytes = mapOf(
+                    "qwen3.5-9b-q4km.gguf" to 5_680_522_464L,
+                    "flux2-vae.safetensors" to 336_211_292L,
+                    "tokenizer.json" to 19_989_325L
+                )
+            ),
+            // DiT edit models ported from Local Dream's DiT stack (same sdcpp
+            // model families). Extra files are ordered as
+            // [text encoder, VAE, tokenizer, vision tower?]; each one names its
+            // own HuggingFace repo/path via extraFileRepos. All are CFG-free
+            // distilled checkpoints (cfg 1.0, sampler euler).
+            ModelInfo(
+                id = "sd-z-image-turbo",
+                displayName = "Z-Image Turbo (FP8)",
+                descriptionResName = "model_desc_z_image_turbo",
+                ggufFileName = "z-image-turbo-fp8.safetensors",
+                hfRepo = "Kijai/Z-Image_comfy_fp8_scaled",
+                msRepo = "Kijai/Z-Image_comfy_fp8_scaled",
+                ggufRemoteName = "z-image-turbo_fp8_scaled_e4m3fn_KJ.safetensors",
+                ggufBytes = 6_158_115_074L,
+                extraFiles = listOf(
+                    "zimage-turbo-te.gguf",
+                    "zimage-turbo-vae.safetensors",
+                    "zimage-turbo-tokenizer.json"
+                ),
+                extraFileRepos = mapOf(
+                    "zimage-turbo-te.gguf" to "bartowski/Qwen_Qwen3-4B-GGUF|Qwen_Qwen3-4B-Q4_0.gguf",
+                    "zimage-turbo-vae.safetensors" to "Comfy-Org/z_image_turbo|split_files/vae/ae.safetensors",
+                    "zimage-turbo-tokenizer.json" to "Qwen/Qwen3-4B|tokenizer.json"
+                ),
+                extraFileMsRepos = mapOf(
+                    "zimage-turbo-te.gguf" to "bartowski/Qwen_Qwen3-4B-GGUF|Qwen_Qwen3-4B-Q4_0.gguf",
+                    "zimage-turbo-vae.safetensors" to "Comfy-Org/z_image_turbo|split_files/vae/ae.safetensors",
+                    "zimage-turbo-tokenizer.json" to "Qwen/Qwen3-4B|tokenizer.json"
+                ),
+                extraFileBytes = mapOf(
+                    "zimage-turbo-te.gguf" to 2_375_773_120L,
+                    "zimage-turbo-vae.safetensors" to 335_304_388L,
+                    "zimage-turbo-tokenizer.json" to 11_422_654L
+                ),
+                defaultSteps = 8,
+                defaultCfg = 1.0f
+            ),
+            // Z-Image Turbo Q4_0 GGUF (leejet). Runs on the Hexagon v73 INT8
+            // HMX (W8A8) matmul; our fork already carries the Z-Image quantized
+            // out_proj 1/16 scale fix (equivalent to nightmare dit/025). The
+            // Qwen3-4B text encoder / flux VAE / tokenizer are shared with the
+            // hidden FP8 entry above.
+            ModelInfo(
+                id = "sd-z-image-turbo-q40",
+                displayName = "Z-Image Turbo (Q4_0)",
+                descriptionResName = "model_desc_z_image_turbo_q40",
+                ggufFileName = "z-image-turbo-Q4_0.gguf",
+                ggufRemoteName = "z_image_turbo-Q4_0.gguf",
+                hfRepo = "leejet/Z-Image-Turbo-GGUF",
+                msRepo = "leejet/Z-Image-Turbo-GGUF",
+                ggufBytes = 3_683_370_944L,
+                extraFiles = listOf(
+                    "zimage-turbo-te.gguf",
+                    "zimage-turbo-vae.safetensors",
+                    "zimage-turbo-tokenizer.json"
+                ),
+                extraFileRepos = mapOf(
+                    "zimage-turbo-te.gguf" to "bartowski/Qwen_Qwen3-4B-GGUF|Qwen_Qwen3-4B-Q4_0.gguf",
+                    "zimage-turbo-vae.safetensors" to "Comfy-Org/z_image_turbo|split_files/vae/ae.safetensors",
+                    "zimage-turbo-tokenizer.json" to "Qwen/Qwen3-4B|tokenizer.json"
+                ),
+                extraFileMsRepos = mapOf(
+                    "zimage-turbo-te.gguf" to "bartowski/Qwen_Qwen3-4B-GGUF|Qwen_Qwen3-4B-Q4_0.gguf",
+                    "zimage-turbo-vae.safetensors" to "Comfy-Org/z_image_turbo|split_files/vae/ae.safetensors",
+                    "zimage-turbo-tokenizer.json" to "Qwen/Qwen3-4B|tokenizer.json"
+                ),
+                extraFileBytes = mapOf(
+                    "zimage-turbo-te.gguf" to 2_375_773_120L,
+                    "zimage-turbo-vae.safetensors" to 335_304_388L,
+                    "zimage-turbo-tokenizer.json" to 11_422_654L
+                ),
+                defaultSteps = 8,
+                defaultCfg = 1.0f,
+                adaptedForHexV73 = true
+            ),
+            // NitroFusion 2 Q4_0 (AbrahamPJ/nightmare-nitrofusion2, 1-2 step
+            // Z-Image Turbo distill). Same lumina2/z_image tensor layout as
+            // Z-Image Turbo, so the engine loads it as VERSION_Z_IMAGE and it
+            // reuses the Z-Image companion files. A single step starts at
+            // sigma 1 regardless of flow shift, so 1 step works out of the box
+            // with our image path (which doesn't pass a flow shift). Only
+            // mirrored on HF, so the DiT goes through hf-mirror.
+            ModelInfo(
+                id = "sd-nitrofusion-2-q40",
+                displayName = "NitroFusion 2 (Q4_0)",
+                descriptionResName = "model_desc_nitrofusion_2_q40",
+                ggufFileName = "nitrofusion2-Q4_0.gguf",
+                ggufRemoteName = "nf2-Q4_0.gguf",
+                hfRepo = "AbrahamPJ/nightmare-nitrofusion2",
+                directGgufUrl = "https://hf-mirror.com/AbrahamPJ/nightmare-nitrofusion2/resolve/main/nf2-Q4_0.gguf",
+                ggufBytes = 3_506_423_872L,
+                extraFiles = listOf(
+                    "zimage-turbo-te.gguf",
+                    "zimage-turbo-vae.safetensors",
+                    "zimage-turbo-tokenizer.json"
+                ),
+                extraFileRepos = mapOf(
+                    "zimage-turbo-te.gguf" to "bartowski/Qwen_Qwen3-4B-GGUF|Qwen_Qwen3-4B-Q4_0.gguf",
+                    "zimage-turbo-vae.safetensors" to "Comfy-Org/z_image_turbo|split_files/vae/ae.safetensors",
+                    "zimage-turbo-tokenizer.json" to "Qwen/Qwen3-4B|tokenizer.json"
+                ),
+                extraFileMsRepos = mapOf(
+                    "zimage-turbo-te.gguf" to "bartowski/Qwen_Qwen3-4B-GGUF|Qwen_Qwen3-4B-Q4_0.gguf",
+                    "zimage-turbo-vae.safetensors" to "Comfy-Org/z_image_turbo|split_files/vae/ae.safetensors",
+                    "zimage-turbo-tokenizer.json" to "Qwen/Qwen3-4B|tokenizer.json"
+                ),
+                extraFileBytes = mapOf(
+                    "zimage-turbo-te.gguf" to 2_375_773_120L,
+                    "zimage-turbo-vae.safetensors" to 335_304_388L,
+                    "zimage-turbo-tokenizer.json" to 11_422_654L
+                ),
+                defaultSteps = 1,
+                defaultCfg = 1.0f,
+                adaptedForHexV73 = true
+            ),
+            // FLUX.2 Klein 4B Q4_0 GGUF (leejet). Q4_0 is the weight type the
+            // Hexagon arch <= v73 INT8 HMX (W8A8) matmul accepts, and this is
+            // the checkpoint nightmare-mobile runs on 8s Gen 4 (v73). The DiT
+            // is mirrored on ModelScope (leejet/FLUX.2-klein-4B-GGUF); the text
+            // encoder/tokenizer reuse the FP8 entry's Qwen3-4B files, while the
+            // VAE shares the already-installed `flux2-vae.safetensors` from the
+            // MOSS entries (byte-identical file, sha256 868fe7b3...ce8f3).
+            ModelInfo(
+                id = "sd-flux2-klein-4b-q40",
+                displayName = "FLUX.2 Klein 4B (Q4_0)",
+                descriptionResName = "model_desc_flux2_klein_4b_q40",
+                ggufFileName = "flux2-klein-4b-Q4_0.gguf",
+                ggufRemoteName = "flux-2-klein-4b-Q4_0.gguf",
+                hfRepo = "leejet/FLUX.2-klein-4B-GGUF",
+                msRepo = "leejet/FLUX.2-klein-4B-GGUF",
+                ggufBytes = 2_460_378_560L,
+                extraFiles = listOf(
+                    "flux2-klein-te.gguf",
+                    "flux2-vae.safetensors",
+                    "qwen3-4b-tokenizer.json"
+                ),
+                extraFileRepos = mapOf(
+                    "flux2-klein-te.gguf" to "bartowski/Qwen_Qwen3-4B-GGUF|Qwen_Qwen3-4B-Q4_0.gguf",
+                    "flux2-vae.safetensors" to "Comfy-Org/flux2-klein-9B|split_files/vae/flux2-vae.safetensors",
+                    "qwen3-4b-tokenizer.json" to "Qwen/Qwen3-4B|tokenizer.json"
+                ),
+                extraFileMsRepos = mapOf(
+                    "flux2-klein-te.gguf" to "bartowski/Qwen_Qwen3-4B-GGUF|Qwen_Qwen3-4B-Q4_0.gguf",
+                    "flux2-vae.safetensors" to "fengerhu1/moss-image-hexagon|flux2-vae.safetensors",
+                    "qwen3-4b-tokenizer.json" to "Qwen/Qwen3-4B|tokenizer.json"
+                ),
+                extraFileBytes = mapOf(
+                    "flux2-klein-te.gguf" to 2_375_773_120L,
+                    "flux2-vae.safetensors" to 336_211_292L,
+                    "qwen3-4b-tokenizer.json" to 11_422_654L
+                ),
+                defaultSteps = 4,
+                defaultCfg = 1.0f,
+                adaptedForHexV73 = true
+            ),
+            ModelInfo(
+                id = "sd-flux2-klein-4b",
+                displayName = "FLUX.2 Klein 4B (FP8)",
+                descriptionResName = "model_desc_flux2_klein_4b",
+                ggufFileName = "flux2-klein-4b-fp8.safetensors",
+                hfRepo = "black-forest-labs/FLUX.2-klein-4b-fp8",
+                msRepo = "black-forest-labs/FLUX.2-klein-4b-fp8",
+                ggufRemoteName = "flux-2-klein-4b-fp8.safetensors",
+                ggufBytes = 4_070_624_520L,
+                extraFiles = listOf(
+                    "flux2-klein-te.gguf",
+                    "flux2-klein-vae.safetensors",
+                    "qwen3-4b-tokenizer.json"
+                ),
+                extraFileRepos = mapOf(
+                    "flux2-klein-te.gguf" to "bartowski/Qwen_Qwen3-4B-GGUF|Qwen_Qwen3-4B-Q4_0.gguf",
+                    "flux2-klein-vae.safetensors" to "Comfy-Org/flux2-klein-9B|split_files/vae/flux2-vae.safetensors",
+                    "qwen3-4b-tokenizer.json" to "Qwen/Qwen3-4B|tokenizer.json"
+                ),
+                extraFileMsRepos = mapOf(
+                    "flux2-klein-te.gguf" to "bartowski/Qwen_Qwen3-4B-GGUF|Qwen_Qwen3-4B-Q4_0.gguf",
+                    "flux2-klein-vae.safetensors" to "Comfy-Org/flux2-klein-9B|split_files/vae/flux2-vae.safetensors",
+                    "qwen3-4b-tokenizer.json" to "Qwen/Qwen3-4B|tokenizer.json"
+                ),
+                extraFileBytes = mapOf(
+                    "flux2-klein-te.gguf" to 2_375_773_120L,
+                    "flux2-klein-vae.safetensors" to 336_211_292L,
+                    "qwen3-4b-tokenizer.json" to 11_422_654L
+                ),
+                defaultSteps = 4,
+                defaultCfg = 1.0f
+            ),
+            ModelInfo(
+                id = "sd-flux2-klein-9b",
+                displayName = "FLUX.2 Klein 9B (Q4_0)",
+                descriptionResName = "model_desc_flux2_klein_9b",
+                ggufFileName = "flux2-klein-9b-Q4_0.gguf",
+                hfRepo = "leejet/FLUX.2-klein-9B-GGUF",
+                msRepo = "leejet/FLUX.2-klein-9B-GGUF",
+                ggufRemoteName = "flux-2-klein-9b-Q4_0.gguf",
+                ggufBytes = 5_616_208_032L,
+                extraFiles = listOf(
+                    "qwen3-8b-q4_0.gguf",
+                    "flux2-klein-vae.safetensors",
+                    "qwen3-8b-tokenizer.json"
+                ),
+                extraFileRepos = mapOf(
+                    "qwen3-8b-q4_0.gguf" to "bartowski/Qwen_Qwen3-8B-GGUF|Qwen_Qwen3-8B-Q4_0.gguf",
+                    "flux2-klein-vae.safetensors" to "Comfy-Org/flux2-klein-9B|split_files/vae/flux2-vae.safetensors",
+                    "qwen3-8b-tokenizer.json" to "Qwen/Qwen3-8B|tokenizer.json"
+                ),
+                extraFileMsRepos = mapOf(
+                    "qwen3-8b-q4_0.gguf" to "bartowski/Qwen_Qwen3-8B-GGUF|Qwen_Qwen3-8B-Q4_0.gguf",
+                    "flux2-klein-vae.safetensors" to "Comfy-Org/flux2-klein-9B|split_files/vae/flux2-vae.safetensors",
+                    "qwen3-8b-tokenizer.json" to "Qwen/Qwen3-8B|tokenizer.json"
+                ),
+                extraFileBytes = mapOf(
+                    "qwen3-8b-q4_0.gguf" to 4_787_332_640L,
+                    "flux2-klein-vae.safetensors" to 336_211_292L,
+                    "qwen3-8b-tokenizer.json" to 11_422_654L
+                ),
+                defaultSteps = 4,
+                defaultCfg = 1.0f
+            ),
+            // FLUX.3 Image Klein Q4_0 GGUF (leejet). Our fork already carries
+            // the FLUX.3 Qwen3-VL conditioner (dit/042) and graph-cut support
+            // (dit/055); jl.24 also ports nightmare dit/045, the HTP matmul
+            // input scale (txt_in / mlp_out × 1/32) that stops FLUX.3's
+            // matmul results from overflowing fp16 on the NPU. The VAE shares
+            // the already-installed `flux2-vae.safetensors` from the MOSS
+            // entries; text encoder/tokenizer are the Qwen3-VL-4B files.
+            ModelInfo(
+                id = "sd-flux3-image-klein-q40",
+                displayName = "FLUX.3 Image Klein (Q4_0)",
+                descriptionResName = "model_desc_flux3_image_klein_q40",
+                ggufFileName = "flux3-image-klein-Q4_0.gguf",
+                ggufRemoteName = "flux3-image-klein-Q4_0.gguf",
+                hfRepo = "leejet/flux-3-image-klein-GGUF",
+                msRepo = "leejet/flux-3-image-klein-GGUF",
+                ggufBytes = 3_514_023_104L,
+                extraFiles = listOf(
+                    "qwen3-vl-4b-q4_0.gguf",
+                    "flux2-vae.safetensors",
+                    "qwen3-vl-4b-tokenizer.json"
+                ),
+                extraFileRepos = mapOf(
+                    "qwen3-vl-4b-q4_0.gguf" to "bartowski/Qwen_Qwen3-VL-4B-Instruct-GGUF|Qwen_Qwen3-VL-4B-Instruct-Q4_0.gguf",
+                    "flux2-vae.safetensors" to "Comfy-Org/flux2-klein-9B|split_files/vae/flux2-vae.safetensors",
+                    "qwen3-vl-4b-tokenizer.json" to "Qwen/Qwen3-VL-4B-Instruct|tokenizer.json"
+                ),
+                extraFileMsRepos = mapOf(
+                    "qwen3-vl-4b-q4_0.gguf" to "bartowski/Qwen_Qwen3-VL-4B-Instruct-GGUF|Qwen_Qwen3-VL-4B-Instruct-Q4_0.gguf",
+                    "flux2-vae.safetensors" to "fengerhu1/moss-image-hexagon|flux2-vae.safetensors",
+                    "qwen3-vl-4b-tokenizer.json" to "Qwen/Qwen3-VL-4B-Instruct|tokenizer.json"
+                ),
+                extraFileBytes = mapOf(
+                    "qwen3-vl-4b-q4_0.gguf" to 2_375_774_112L,
+                    "flux2-vae.safetensors" to 336_211_292L,
+                    "qwen3-vl-4b-tokenizer.json" to 7_032_403L
+                ),
+                defaultSteps = 16,
+                defaultCfg = 1.0f,
+                adaptedForHexV73 = true
+            ),
+            ModelInfo(
+                id = "sd-flux3-image-klein",
+                displayName = "FLUX.3 Image Klein (FP8)",
+                descriptionResName = "model_desc_flux3_image_klein",
+                ggufFileName = "flux3-image-klein-fp8.safetensors",
+                hfRepo = "unsloth/flux-3-image-klein",
+                msRepo = "unsloth/flux-3-image-klein",
+                ggufRemoteName = "variants/fp8r/model.safetensors",
+                ggufBytes = 6_270_949_144L,
+                extraFiles = listOf(
+                    "qwen3-vl-4b-q4_0.gguf",
+                    "flux2-klein-vae.safetensors",
+                    "qwen3-vl-4b-tokenizer.json"
+                ),
+                extraFileRepos = mapOf(
+                    "qwen3-vl-4b-q4_0.gguf" to "bartowski/Qwen_Qwen3-VL-4B-Instruct-GGUF|Qwen_Qwen3-VL-4B-Instruct-Q4_0.gguf",
+                    "flux2-klein-vae.safetensors" to "Comfy-Org/flux2-klein-9B|split_files/vae/flux2-vae.safetensors",
+                    "qwen3-vl-4b-tokenizer.json" to "Qwen/Qwen3-VL-4B-Instruct|tokenizer.json"
+                ),
+                extraFileMsRepos = mapOf(
+                    "qwen3-vl-4b-q4_0.gguf" to "bartowski/Qwen_Qwen3-VL-4B-Instruct-GGUF|Qwen_Qwen3-VL-4B-Instruct-Q4_0.gguf",
+                    "flux2-klein-vae.safetensors" to "Comfy-Org/flux2-klein-9B|split_files/vae/flux2-vae.safetensors",
+                    "qwen3-vl-4b-tokenizer.json" to "Qwen/Qwen3-VL-4B-Instruct|tokenizer.json"
+                ),
+                extraFileBytes = mapOf(
+                    "qwen3-vl-4b-q4_0.gguf" to 2_375_774_112L,
+                    "flux2-klein-vae.safetensors" to 336_211_292L,
+                    "qwen3-vl-4b-tokenizer.json" to 7_032_403L
+                ),
+                defaultSteps = 16,
+                defaultCfg = 1.0f
+            ),
+            ModelInfo(
+                id = "sd-qwen-image-2-1",
+                displayName = "Qwen-Image 2.1 (FP8)",
+                descriptionResName = "model_desc_qwen_image_2_1",
+                ggufFileName = "qwen-image-2.1-fp8.safetensors",
+                hfRepo = "unsloth/Qwen-Image-2.1-FP8",
+                msRepo = "unsloth/Qwen-Image-2.1-FP8",
+                ggufRemoteName = "Qwen-Image-2.1-FP8.safetensors",
+                ggufBytes = 7_122_877_560L,
+                extraFiles = listOf(
+                    "qwen3-vl-8b-q4_0.gguf",
+                    "qwen-image-2.1-vae.safetensors",
+                    "qwen3-vl-8b-tokenizer.json",
+                    "qwen3-vl-8b-mmproj-f16.gguf"
+                ),
+                extraFileRepos = mapOf(
+                    "qwen3-vl-8b-q4_0.gguf" to "bartowski/Qwen_Qwen3-VL-8B-Instruct-GGUF|Qwen_Qwen3-VL-8B-Instruct-Q4_0.gguf",
+                    "qwen-image-2.1-vae.safetensors" to "Comfy-Org/Qwen-Image-2.1|vae/qwen_image_2.1_vae_bf16.safetensors",
+                    "qwen3-vl-8b-tokenizer.json" to "Qwen/Qwen3-VL-8B-Instruct|tokenizer.json",
+                    "qwen3-vl-8b-mmproj-f16.gguf" to "bartowski/Qwen_Qwen3-VL-8B-Instruct-GGUF|mmproj-Qwen_Qwen3-VL-8B-Instruct-f16.gguf"
+                ),
+                extraFileMsRepos = mapOf(
+                    "qwen3-vl-8b-q4_0.gguf" to "bartowski/Qwen_Qwen3-VL-8B-Instruct-GGUF|Qwen_Qwen3-VL-8B-Instruct-Q4_0.gguf",
+                    "qwen-image-2.1-vae.safetensors" to "Comfy-Org/Qwen-Image-2.1|vae/qwen_image_2.1_vae_bf16.safetensors",
+                    "qwen3-vl-8b-tokenizer.json" to "Qwen/Qwen3-VL-8B-Instruct|tokenizer.json",
+                    "qwen3-vl-8b-mmproj-f16.gguf" to "bartowski/Qwen_Qwen3-VL-8B-Instruct-GGUF|mmproj-Qwen_Qwen3-VL-8B-Instruct-f16.gguf"
+                ),
+                extraFileBytes = mapOf(
+                    "qwen3-vl-8b-q4_0.gguf" to 4_787_333_600L,
+                    "qwen-image-2.1-vae.safetensors" to 675_509_688L,
+                    "qwen3-vl-8b-tokenizer.json" to 7_032_403L,
+                    "qwen3-vl-8b-mmproj-f16.gguf" to 1_159_029_920L
+                ),
+                defaultSteps = 20,
+                defaultCfg = 1.0f
+            ),
+            ModelInfo(
+                id = "sd-qwen-image-2-1-turbo",
+                displayName = "Qwen-Image 2.1 Turbo (FP8)",
+                descriptionResName = "model_desc_qwen_image_2_1_turbo",
+                ggufFileName = "qwen-image-2.1-turbo-fp8.safetensors",
+                hfRepo = "unsloth/Qwen-Image-2.1-Turbo-FP8",
+                msRepo = "unsloth/Qwen-Image-2.1-Turbo-FP8",
+                ggufRemoteName = "Qwen-Image-2.1-Turbo-FP8.safetensors",
+                ggufBytes = 7_122_899_992L,
+                extraFiles = listOf(
+                    "qwen3-vl-8b-q4_0.gguf",
+                    "qwen-image-2.1-vae.safetensors",
+                    "qwen3-vl-8b-tokenizer.json",
+                    "qwen3-vl-8b-mmproj-f16.gguf"
+                ),
+                extraFileRepos = mapOf(
+                    "qwen3-vl-8b-q4_0.gguf" to "bartowski/Qwen_Qwen3-VL-8B-Instruct-GGUF|Qwen_Qwen3-VL-8B-Instruct-Q4_0.gguf",
+                    "qwen-image-2.1-vae.safetensors" to "Comfy-Org/Qwen-Image-2.1|vae/qwen_image_2.1_vae_bf16.safetensors",
+                    "qwen3-vl-8b-tokenizer.json" to "Qwen/Qwen3-VL-8B-Instruct|tokenizer.json",
+                    "qwen3-vl-8b-mmproj-f16.gguf" to "bartowski/Qwen_Qwen3-VL-8B-Instruct-GGUF|mmproj-Qwen_Qwen3-VL-8B-Instruct-f16.gguf"
+                ),
+                extraFileMsRepos = mapOf(
+                    "qwen3-vl-8b-q4_0.gguf" to "bartowski/Qwen_Qwen3-VL-8B-Instruct-GGUF|Qwen_Qwen3-VL-8B-Instruct-Q4_0.gguf",
+                    "qwen-image-2.1-vae.safetensors" to "Comfy-Org/Qwen-Image-2.1|vae/qwen_image_2.1_vae_bf16.safetensors",
+                    "qwen3-vl-8b-tokenizer.json" to "Qwen/Qwen3-VL-8B-Instruct|tokenizer.json",
+                    "qwen3-vl-8b-mmproj-f16.gguf" to "bartowski/Qwen_Qwen3-VL-8B-Instruct-GGUF|mmproj-Qwen_Qwen3-VL-8B-Instruct-f16.gguf"
+                ),
+                extraFileBytes = mapOf(
+                    "qwen3-vl-8b-q4_0.gguf" to 4_787_333_600L,
+                    "qwen-image-2.1-vae.safetensors" to 675_509_688L,
+                    "qwen3-vl-8b-tokenizer.json" to 7_032_403L,
+                    "qwen3-vl-8b-mmproj-f16.gguf" to 1_159_029_920L
+                ),
+                defaultSteps = 8,
+                defaultCfg = 1.0f
+            ),
+            ModelInfo(
+                id = "sd-krea-2-turbo",
+                displayName = "Krea 2 Turbo (MXFP4)",
+                descriptionResName = "model_desc_krea_2_turbo",
+                ggufFileName = "krea2-turbo-mxfp4-moe.gguf",
+                hfRepo = "gguf-org/krea-2-gguf",
+                msRepo = "gguf-org/krea-2-gguf",
+                ggufRemoteName = "krea2_turbo-mxfp4_moe.gguf",
+                ggufBytes = 6_837_146_720L,
+                extraFiles = listOf(
+                    "qwen3-vl-4b-q4_0.gguf",
+                    "wan-2.1-vae.safetensors",
+                    "qwen3-vl-4b-tokenizer.json",
+                    "qwen3-vl-4b-mmproj-f16.gguf"
+                ),
+                extraFileRepos = mapOf(
+                    "qwen3-vl-4b-q4_0.gguf" to "bartowski/Qwen_Qwen3-VL-4B-Instruct-GGUF|Qwen_Qwen3-VL-4B-Instruct-Q4_0.gguf",
+                    "wan-2.1-vae.safetensors" to "Comfy-Org/Wan_2.1_ComfyUI_repackaged|split_files/vae/wan_2.1_vae.safetensors",
+                    "qwen3-vl-4b-tokenizer.json" to "Qwen/Qwen3-VL-4B-Instruct|tokenizer.json",
+                    "qwen3-vl-4b-mmproj-f16.gguf" to "bartowski/Qwen_Qwen3-VL-4B-Instruct-GGUF|mmproj-Qwen_Qwen3-VL-4B-Instruct-f16.gguf"
+                ),
+                extraFileMsRepos = mapOf(
+                    "qwen3-vl-4b-q4_0.gguf" to "bartowski/Qwen_Qwen3-VL-4B-Instruct-GGUF|Qwen_Qwen3-VL-4B-Instruct-Q4_0.gguf",
+                    "wan-2.1-vae.safetensors" to "Comfy-Org/Wan_2.1_ComfyUI_repackaged|split_files/vae/wan_2.1_vae.safetensors",
+                    "qwen3-vl-4b-tokenizer.json" to "Qwen/Qwen3-VL-4B-Instruct|tokenizer.json",
+                    "qwen3-vl-4b-mmproj-f16.gguf" to "bartowski/Qwen_Qwen3-VL-4B-Instruct-GGUF|mmproj-Qwen_Qwen3-VL-4B-Instruct-f16.gguf"
+                ),
+                extraFileBytes = mapOf(
+                    "qwen3-vl-4b-q4_0.gguf" to 2_375_774_112L,
+                    "wan-2.1-vae.safetensors" to 253_815_318L,
+                    "qwen3-vl-4b-tokenizer.json" to 7_032_403L,
+                    "qwen3-vl-4b-mmproj-f16.gguf" to 836_180_256L
+                ),
+                defaultSteps = 8,
+                defaultCfg = 1.0f
+            ),
+            // Wan2.1 T2V 1.3B video generation (stable-diffusion.cpp video
+            // pipeline). extraFiles = [UMT5 text encoder, Wan2.1 VAE]; the VAE
+            // is shared with Krea 2 Turbo under the same on-disk name.
+            ModelInfo(
+                id = "sd-wan2.1-t2v-1.3b",
+                displayName = "Wan2.1 T2V 1.3B (Q4_K_M)",
+                descriptionResName = "model_desc_wan21_t2v_1_3b",
+                ggufFileName = "wan2.1-t2v-1.3b-q4_k_m.gguf",
+                hfRepo = "calcuis/wan-1.3b-gguf",
+                msRepo = "calcuis/wan-1.3b-gguf",
+                ggufRemoteName = "wan2.1_t2v_1.3b-q4_k_m.gguf",
+                ggufBytes = 1_034_031_328L,
+                extraFiles = listOf(
+                    "umt5-xxl-encoder-q4_k_m.gguf",
+                    "wan-2.1-vae.safetensors"
+                ),
+                extraFileRepos = mapOf(
+                    "umt5-xxl-encoder-q4_k_m.gguf" to "city96/umt5-xxl-encoder-gguf|umt5-xxl-encoder-Q4_K_M.gguf",
+                    "wan-2.1-vae.safetensors" to "Comfy-Org/Wan_2.1_ComfyUI_repackaged|split_files/vae/wan_2.1_vae.safetensors"
+                ),
+                extraFileMsRepos = mapOf(
+                    "umt5-xxl-encoder-q4_k_m.gguf" to "city96/umt5-xxl-encoder-gguf|umt5-xxl-encoder-Q4_K_M.gguf",
+                    "wan-2.1-vae.safetensors" to "Comfy-Org/Wan_2.1_ComfyUI_repackaged|split_files/vae/wan_2.1_vae.safetensors"
+                ),
+                extraFileBytes = mapOf(
+                    "umt5-xxl-encoder-q4_k_m.gguf" to 3_655_145_312L,
+                    "wan-2.1-vae.safetensors" to 253_815_318L
+                ),
+                defaultSteps = 20,
+                defaultCfg = 6.0f,
+                adaptedForHexV73 = true
+            ),
+            // Wan2.2 TI2V 5B Turbo video generation (Self-Forcing DMD 4-step
+            // build, 24 fps, flow shift 5.0). extraFiles = [UMT5 text encoder,
+            // TAEHV lightweight video decoder]; the UMT5 encoder is shared with
+            // Wan2.1 under the same on-disk name. The TAEHV decoder is not
+            // hosted on ModelScope, so it also races an hf-mirror direct URL.
+            ModelInfo(
+                id = "sd-wan2.2-ti2v-5b-turbo",
+                displayName = "Wan2.2 TI2V 5B Turbo (Q4_0)",
+                descriptionResName = "model_desc_wan22_ti2v_5b_turbo",
+                ggufFileName = "wan2.2-ti2v-5b-turbo-q4_0.gguf",
+                hfRepo = "hum-ma/Wan2.2-TI2V-5B-Turbo-GGUF",
+                ggufRemoteName = "Wan2_2-TI2V-5B-Turbo-Q4_0.gguf",
+                directGgufUrl = "https://hf-mirror.com/hum-ma/Wan2.2-TI2V-5B-Turbo-GGUF/resolve/main/Wan2_2-TI2V-5B-Turbo-Q4_0.gguf",
+                ggufBytes = 3_033_897_696L,
+                extraFiles = listOf(
+                    "umt5-xxl-encoder-q4_k_m.gguf",
+                    "wan-2.2-taehv.safetensors"
+                ),
+                extraFileRepos = mapOf(
+                    "umt5-xxl-encoder-q4_k_m.gguf" to "city96/umt5-xxl-encoder-gguf|umt5-xxl-encoder-Q4_K_M.gguf",
+                    "wan-2.2-taehv.safetensors" to "AbrahamPJ/nightmare-dit-engine|taehv/taew2_2.safetensors"
+                ),
+                extraFileMsRepos = mapOf(
+                    "umt5-xxl-encoder-q4_k_m.gguf" to "city96/umt5-xxl-encoder-gguf|umt5-xxl-encoder-Q4_K_M.gguf"
+                ),
+                extraFileDirectUrls = mapOf(
+                    "umt5-xxl-encoder-q4_k_m.gguf" to "https://hf-mirror.com/city96/umt5-xxl-encoder-gguf/resolve/main/umt5-xxl-encoder-Q4_K_M.gguf",
+                    "wan-2.2-taehv.safetensors" to "https://hf-mirror.com/AbrahamPJ/nightmare-dit-engine/resolve/main/taehv/taew2_2.safetensors"
+                ),
+                extraFileBytes = mapOf(
+                    "umt5-xxl-encoder-q4_k_m.gguf" to 3_655_145_312L,
+                    "wan-2.2-taehv.safetensors" to 22_848_048L
+                ),
+                defaultSteps = 4,
+                defaultCfg = 1.0f,
+                adaptedForHexV73 = true
             )
         )
 

@@ -414,9 +414,26 @@ object ConversationStore {
                     }
                     "image" -> {
                         val pngPath = o.optString("pngPath", "").takeIf { it.isNotBlank() }
+                        val videoPath = o.optString("videoPath", "").takeIf { it.isNotBlank() }
+                        val pngOk = pngPath != null && File(pngPath).exists()
+                        val videoOk = videoPath != null && File(videoPath).exists()
                         // Drop results whose file was cleaned up so the cell
                         // never shows a permanently blank frame.
-                        if (pngPath == null || File(pngPath).exists()) {
+                        if (videoPath != null) {
+                            if (pngOk && videoOk) {
+                                out.add(
+                                    ChatMessage.ImageResult(
+                                        id = o.getLong("id"),
+                                        prompt = o.optString("prompt", ""),
+                                        pngPath = pngPath,
+                                        paramsText = o.optString("params", "").takeIf { it.isNotBlank() },
+                                        elapsedMs = if (o.has("elapsedMs")) o.getLong("elapsedMs") else null,
+                                        videoPath = videoPath,
+                                        videoModelId = o.optString("videoModelId", "").takeIf { it.isNotBlank() }
+                                    )
+                                )
+                            }
+                        } else if (pngOk) {
                             out.add(
                                 ChatMessage.ImageResult(
                                     id = o.getLong("id"),
@@ -480,15 +497,17 @@ object ConversationStore {
                 is ChatMessage.ImageResult -> {
                     // Only persist finished results; an in-flight generation has
                     // no file yet and would come back as a blank frame.
-                    if (!m.isGenerating && m.pngPath != null) {
+                    if (!m.isGenerating && (m.pngPath != null || m.videoPath != null)) {
                         arr.put(
                             JSONObject().apply {
                                 put("type", "image")
                                 put("id", m.id)
                                 put("prompt", m.prompt)
-                                put("pngPath", m.pngPath)
+                                m.pngPath?.let { put("pngPath", it) }
                                 m.paramsText?.let { put("params", it) }
                                 m.elapsedMs?.let { put("elapsedMs", it) }
+                                m.videoPath?.let { put("videoPath", it) }
+                                m.videoModelId?.let { put("videoModelId", it) }
                             }
                         )
                     }
@@ -502,7 +521,7 @@ object ConversationStore {
         val hasContent = messages.any { m ->
             (m is ChatMessage.UserMessage && (m.text.isNotBlank() || m.imageUri != null || m.documentName != null)) ||
             (m is ChatMessage.AiMessage && !m.isLoadingPlaceholder && m.text.isNotBlank()) ||
-            (m is ChatMessage.ImageResult && !m.isGenerating && m.pngPath != null) ||
+            (m is ChatMessage.ImageResult && !m.isGenerating && (m.pngPath != null || m.videoPath != null)) ||
             (m is ChatMessage.UserMessage && m.isImagePrompt)
         }
         if (!hasContent) return

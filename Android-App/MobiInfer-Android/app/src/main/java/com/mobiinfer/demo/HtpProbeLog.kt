@@ -15,13 +15,23 @@ internal data class HtpInitDecision(
  * bypass HTP (falling back safely to Vulkan GPU / CPU) while preserving the trace for
  * diagnostics export and crash reporting.
  */
-internal class HtpProbeLog(dir: File) {
+internal class HtpProbeLog(dir: File, private val buildStamp: Long = 0L) {
     val pending = File(dir, "htp-probe.pending")
     private val completed = File(dir, pending.name + ".done")
+    private val attempted = File(dir, "htp-probe.attempted.stamp")
 
     fun hasInterruptedProbe(): Boolean = pending.isFile
 
-    fun shouldDefer(mediaTek: Boolean): Boolean = !mediaTek && pending.isFile
+    fun shouldDefer(mediaTek: Boolean): Boolean {
+        if (mediaTek) return true
+        if (!pending.isFile) return false
+        val prev = runCatching { attempted.takeIf { it.isFile }?.readText()?.trim() }.getOrNull()
+        return prev == buildStamp.toString()
+    }
+
+    fun markAttempt() {
+        runCatching { attempted.writeText(buildStamp.toString()) }
+    }
 
     /**
      * Resolves the startup HTP probe decision without mutating on-disk markers.
@@ -36,6 +46,7 @@ internal class HtpProbeLog(dir: File) {
         if (shouldDefer(mediaTek = false)) {
             return HtpInitDecision(allowHtp = false, probePath = "", crashedFallback = true)
         }
+        markAttempt()
         return HtpInitDecision(
             allowHtp = true,
             probePath = pending.absolutePath,

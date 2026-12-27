@@ -56,7 +56,8 @@ MobiInfer-Android 引入完整的 **Qualcomm Hexagon NPU 后端**，在骁龙手
 仓库提供[Android 应用安装包](https://github.com/IPADS-SAI/Mobiinfer-Android/releases)和源码（`Android-App/`），安装后即可在手机上直接使用。
 
 **支持的设备**
-目前支持搭载 骁龙8 Elite、骁龙8 Elite Gen5 和 骁龙8 Elite Gen 6 （第四代至第六代骁龙芯片）的安卓手机
+目前支持搭载 骁龙8 Elite、骁龙8 Elite Gen5 和 骁龙8 Elite Gen 6 （第四代至第六代骁龙芯片）的安卓手机；**第四代骁龙8s（SM8735）** 实机 HTP 探测为 Hexagon v73（`htp-probe arch rc=0x0 raw v73`，非 v79），文本路径自动走 v73（low-vmem 布局），图片生成 skel 映射同样按 v73 处理。
+
 
 <table align="center">
   <tr>

@@ -23,6 +23,8 @@
 #include "hex-utils.h"
 #include "dma-queue.h"
 #include "hmx-queue.h"
+#include "hmx-utils.h"
+#include <qurt_hvx.h>
 
 #define GGML_COMMON_DECL_C
 #include "ggml-common.h"
@@ -623,6 +625,7 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
         }
     }
 
+if (n_hmx) {
 #if __HVX_ARCH__ >= 75
     {
         // Power on HMX and set HMX clock
@@ -660,6 +663,7 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
         }
     }
 #endif
+}
 
     ctx->hmx_enabled = n_hmx;
     ctx->hmx_queue   = NULL;
@@ -763,8 +767,59 @@ AEEResult htp_iface_stop(remote_handle64 handle) {
     return AEE_SUCCESS;
 }
 
+// HMX FP16 probe: one FP16 tile of ones times one tile of ones must give 32.0.
+// Runs on the HMX thread (no HVX context there), so the tiles are filled with scalar stores.
+struct htp_hmx_probe {
+    uint8_t * vtcm;
+    int       ok;
+};
+
+static void htp_hmx_fp16_probe_fn(void * data) {
+    struct htp_hmx_probe * p = (struct htp_hmx_probe *) data;
+    volatile uint16_t * act = (volatile uint16_t *) (p->vtcm);
+    volatile uint16_t * wt  = (volatile uint16_t *) (p->vtcm + 2048);
+    volatile uint16_t * out = (volatile uint16_t *) (p->vtcm + 4096);
+    volatile uint32_t * sc  = (volatile uint32_t *) (p->vtcm + 6144);
+
+    #pragma clang loop vectorize(disable) unroll(disable)
+    for (int i = 0; i < 1024; i++) { act[i] = 0x3c00; wt[i] = 0x3c00; out[i] = 0x5555; }
+    #pragma clang loop vectorize(disable) unroll(disable)
+    for (int i = 0; i < 64; i++) { sc[i] = i < 32 ? 0x3c00 : 0; }
+
+    asm volatile(HMX_SET_BIAS("%0") :: "r"((unsigned int) sc));
+    asm volatile(HMX_CLRACC_F16());
+    asm volatile(HMX_LOAD_MPY_F16("%1", "%2", "%0") :: "r"(2047), "r"(act), "r"(wt) : "memory");
+    asm volatile(HMX_STORE_AFTER_F16("%0", "%1") :: "r"(out), "r"(0) : "memory");
+
+    p->ok = out[0] == 0x5000 && out[511] == 0x5000 && out[1023] == 0x5000;
+}
+
+AEEResult htp_iface_hmx_probe(remote_handle64 handle, int32_t force, uint32_t * fp16) {
+    struct htp_handle * h = (struct htp_handle *) handle;
+    if (!h || !h->ctx || !fp16) {
+        return AEE_EBADPARM;
+    }
+    struct htp_context * ctx = h->ctx;
+
+    int ok = force >= 0 ? (force != 0) : 1;
+    if (force < 0 && ctx->hmx_enabled && ctx->hmx_queue) {
+        struct htp_hmx_probe p = { ctx->vtcm_base, 0 };
+        vtcm_acquire(ctx);
+        hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(htp_hmx_fp16_probe_fn, &p));
+        hmx_queue_pop(ctx->hmx_queue);
+        hmx_queue_suspend(ctx->hmx_queue);
+        hmx_queue_flush(ctx->hmx_queue);
+        vtcm_release(ctx);
+        ok = p.ok;
+    }
+    FARF(HIGH, "ggml-hex: HMX FP16 probe: %s (force %d), INT8 HMX may still be used", ok ? "ok" : "not supported", (int) force);
+    // HMX stays enabled: the host decides whether to use INT8 (W8A8) HMX when fp16 is wrong.
+    *fp16 = ok;
+    return AEE_SUCCESS;
+}
+
 AEEResult htp_iface_hwinfo(remote_handle64 handle, uint32_t * n_threads, uint32_t * n_hvx, uint32_t * n_hmx, uint64_t * vtcm_size) {
-    (void)handle;
+    struct htp_handle * h = (struct htp_handle *) handle;
     if (!n_threads || !n_hvx || !n_hmx || !vtcm_size) {
         return AEE_EBADPARM;
     }
@@ -784,7 +839,7 @@ AEEResult htp_iface_hwinfo(remote_handle64 handle, uint32_t * n_threads, uint32_
     // for now we force n_threads == n_hvx
     *n_threads = n_hvx_val;
     *n_hvx     = n_hvx_val;
-    *n_hmx     = 1;
+    *n_hmx     = (h && h->ctx) ? (h->ctx->hmx_enabled ? 1u : 0u) : 1u;
 
     uint32_t vtcm_sz = 8 * 1024 * 1024; // 8MB default fallback
     HAP_compute_res_query_VTCM(0, (unsigned int *)&vtcm_sz, NULL, NULL, NULL);

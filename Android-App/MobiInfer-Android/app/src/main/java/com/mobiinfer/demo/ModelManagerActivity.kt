@@ -11,6 +11,7 @@ import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.PersistableBundle
@@ -102,6 +103,7 @@ class ModelManagerActivity : AppCompatActivity() {
     private var localApiConfigDialog: AlertDialog? = null
     private var latestOrphanedDirs: List<ModelStorage.OrphanedModelDir> = emptyList()
     private var orphanedCleanupInProgress = false
+    private var pendingMoveModelId: String? = null
 
     // Which family the page is showing. Persisted so a return visit lands on
     // the same tab the user left.
@@ -125,9 +127,24 @@ class ModelManagerActivity : AppCompatActivity() {
             }
         }
 
+    private val moveTreeLauncher = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        val modelId = pendingMoveModelId
+        pendingMoveModelId = null
+        if (uri == null || modelId == null) return@registerForActivityResult
+        runCatching {
+            contentResolver.takePersistableUriPermission(
+                uri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+            )
+        }
+        val model = modelsForMode().firstOrNull { it.id == modelId } ?: return@registerForActivityResult
+        startMoveExternal(model, uri)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         pendingDownloadModelId = savedInstanceState?.getString(KEY_PENDING_DOWNLOAD_MODEL_ID)
+        pendingMoveModelId = savedInstanceState?.getString(KEY_PENDING_MOVE_MODEL_ID)
         setContentView(R.layout.activity_model_manager)
         WindowCompat.setDecorFitsSystemWindows(window, false)
         @Suppress("DEPRECATION")
@@ -182,6 +199,9 @@ class ModelManagerActivity : AppCompatActivity() {
         setupLocalApiSettings()
         setupModelList()
         setupOrphanedModelStorage()
+        findViewById<MaterialButton>(R.id.btn_open_video).setOnClickListener {
+            startActivity(Intent(this, VideoActivity::class.java))
+        }
         setupImageScale()
         setupMemoryBudget()
         setupElasticResize()
@@ -205,6 +225,7 @@ class ModelManagerActivity : AppCompatActivity() {
         applyMode(persist = false)
         refreshImageToolSwitch()
         observeDownloads()
+        observeExternalMoves()
         observeBackendChanges(toolbar)
     }
 
@@ -1563,6 +1584,14 @@ class ModelManagerActivity : AppCompatActivity() {
         }
     }
 
+    private fun refreshVideoEntry(readyOverride: Boolean? = null) {
+        val ready = readyOverride ?: ModelInfo.ALL_KNOWN_MODELS.any {
+            it.isVideoModel && LlamaEngine.modelsExist(applicationContext, it)
+        }
+        findViewById<View>(R.id.btn_open_video).visibility =
+            if (imageMode && ready) View.VISIBLE else View.GONE
+    }
+
     private fun updateModeToggleStyles(isImage: Boolean) {
         val btnLlm = findViewById<MaterialButton>(R.id.btn_mode_llm)
         val btnImage = findViewById<MaterialButton>(R.id.btn_mode_image)
@@ -2055,6 +2084,7 @@ class ModelManagerActivity : AppCompatActivity() {
             onPause = { ModelDownloadService.pause(this) },
             onResume = { model -> requestDownload(model) },
             onDelete = { model -> confirmDelete(model) },
+            onMoveExternal = ::confirmMoveExternal,
             onToggleUncensored = ::onToggleModelUncensored,
         )
         modelAdapter.setActiveBackend(if (LlamaEngine.isBackendProbed()) LlamaEngine.getActiveBackend() else null)
@@ -2084,6 +2114,7 @@ class ModelManagerActivity : AppCompatActivity() {
             onPause = { ModelDownloadService.pause(this) },
             onResume = { model -> requestDownload(model) },
             onDelete = { model -> confirmDelete(model) },
+            onMoveExternal = ::confirmMoveExternal,
             onToggleUncensored = ::onToggleModelUncensored,
         )
         modelAdapter.setActiveBackend(if (LlamaEngine.isBackendProbed()) LlamaEngine.getActiveBackend() else null)
@@ -2114,6 +2145,7 @@ class ModelManagerActivity : AppCompatActivity() {
         updateModeToggleStyles(imageMode)
         rebuildModelList()
         refreshImageParameters()
+        refreshVideoEntry()
         if (!imageMode) {
             refreshKvSnapshotStats()
         }
@@ -2321,6 +2353,7 @@ class ModelManagerActivity : AppCompatActivity() {
         val status = ModelDownloadController.status.value
         val running = status as? ModelDownloadController.Status.Running
         val paused = status as? ModelDownloadController.Status.Paused
+        val moving = ModelExternalMoveController.status.value as? ModelExternalMoveController.Status.Running
         val probed = LlamaEngine.isBackendProbed()
         val activeBackend = LlamaEngine.getActiveBackend()
         val currentImageMode = imageMode
@@ -2346,7 +2379,9 @@ class ModelManagerActivity : AppCompatActivity() {
                     ).filter { it.isImage == currentImageMode }
                 }
                 val initialStates = resolvedModels.associate { model ->
-                    val ui = if (model.retired) {
+                    val ui = if (moving != null && moving.modelId == model.id) {
+                        ModelRowUi(ModelRowState.MOVING, moving.fraction, moving.message)
+                    } else if (model.retired) {
                         if (LlamaEngine.modelsExist(applicationContext, model)) {
                             ModelRowUi(ModelRowState.READY)
                         } else {
@@ -2383,6 +2418,7 @@ class ModelManagerActivity : AppCompatActivity() {
                 selectedId = fast.selectedId,
                 newStates = fast.states
             )
+            refreshVideoEntry(fast.models.any { it.isVideoModel && fast.states[it.id]?.state == ModelRowState.READY })
 
             // Phase 2: async bundle-update digest check (backed by persistent
             // SHA-256 fingerprint cache), per-family residual adapter verification,
@@ -2617,6 +2653,111 @@ class ModelManagerActivity : AppCompatActivity() {
         }
     }
 
+    private fun confirmMoveExternal(model: ModelInfo) {
+        if (benchmarkJob?.isActive == true ||
+            ModelStorage.isAnyDownloadActive() ||
+            ModelExternalMoveController.runningModelId() != null
+        ) {
+            Toast.makeText(this, R.string.toast_please_wait_model, Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (modelAdapter.stateOf(model.id) != ModelRowState.READY) {
+            Toast.makeText(this, R.string.move_external_not_installed, Toast.LENGTH_SHORT).show()
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle(R.string.move_external_dialog_title)
+            .setMessage(
+                getString(
+                    R.string.move_external_dialog_message,
+                    model.displayName,
+                    model.effectiveDirName,
+                )
+            )
+            .setPositiveButton(R.string.model_move_external) { _, _ ->
+                pendingMoveModelId = model.id
+                moveTreeLauncher.launch(null)
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .show()
+    }
+
+    private fun startMoveExternal(model: ModelInfo, treeUri: Uri) {
+        lifecycleScope.launch {
+            if (LlamaEngine.loadedModelId == model.id && engine.state.value is LlamaState.ModelReady) {
+                withContext(Dispatchers.IO) {
+                    runCatching { engine.unloadModel() }
+                }
+            }
+            val started = withContext(Dispatchers.IO) {
+                ModelExternalMoveController.start(applicationContext, model, treeUri)
+            }
+            if (!started) {
+                Toast.makeText(
+                    this@ModelManagerActivity,
+                    R.string.move_external_not_installed,
+                    Toast.LENGTH_SHORT,
+                ).show()
+            }
+        }
+    }
+
+    private fun observeExternalMoves() {
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                ModelExternalMoveController.status.collect { status ->
+                    if (isDestroyed || isFinishing) return@collect
+                    when (status) {
+                        is ModelExternalMoveController.Status.Idle -> {
+                            modelAdapter.setProgressTarget(null)
+                            refreshStates()
+                        }
+                        is ModelExternalMoveController.Status.Running -> {
+                            modelAdapter.setProgressTarget(status.modelId)
+                            if (modelAdapter.stateOf(status.modelId) == ModelRowState.MOVING) {
+                                modelAdapter.updateMoveProgress(
+                                    status.modelId,
+                                    status.fraction,
+                                    status.message,
+                                )
+                            } else {
+                                modelAdapter.updateRow(
+                                    status.modelId,
+                                    ModelRowUi(
+                                        state = ModelRowState.MOVING,
+                                        fraction = status.fraction,
+                                        message = status.message,
+                                        running = LlamaEngine.loadedModelId == status.modelId,
+                                    ),
+                                )
+                            }
+                        }
+                        is ModelExternalMoveController.Status.Completed -> {
+                            modelAdapter.setProgressTarget(null)
+                            refreshStates()
+                            Toast.makeText(
+                                this@ModelManagerActivity,
+                                getString(R.string.move_external_done, status.location),
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                            ModelExternalMoveController.acknowledge()
+                        }
+                        is ModelExternalMoveController.Status.Failed -> {
+                            modelAdapter.setProgressTarget(null)
+                            refreshStates()
+                            Toast.makeText(
+                                this@ModelManagerActivity,
+                                getString(R.string.move_external_failed, status.message),
+                                Toast.LENGTH_LONG,
+                            ).show()
+                            ModelExternalMoveController.acknowledge()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     private fun confirmDelete(model: ModelInfo) {
         if (benchmarkJob?.isActive == true) {
             Toast.makeText(this, R.string.toast_please_wait_model, Toast.LENGTH_SHORT).show()
@@ -2740,6 +2881,7 @@ class ModelManagerActivity : AppCompatActivity() {
         if (downloadNotificationPrompt.awaitingSystemResult) {
             pendingDownloadModelId?.let { outState.putString(KEY_PENDING_DOWNLOAD_MODEL_ID, it) }
         }
+        pendingMoveModelId?.let { outState.putString(KEY_PENDING_MOVE_MODEL_ID, it) }
     }
 
     companion object {
@@ -2752,5 +2894,6 @@ class ModelManagerActivity : AppCompatActivity() {
         private val TAG = ModelManagerActivity::class.java.simpleName
         private const val KEY_CONFIG_MODE_IMAGE = "config_mode_image"
         private const val KEY_PENDING_DOWNLOAD_MODEL_ID = "pending_download_model_id"
+        private const val KEY_PENDING_MOVE_MODEL_ID = "pending_move_model_id"
     }
 }

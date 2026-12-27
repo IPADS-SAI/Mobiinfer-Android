@@ -80,7 +80,12 @@ sealed class ChatMessage {
         // Display name of the checkpoint that actually draws the picture. With
         // the tool flow the selected model is the *language* model, so the
         // card used to be labelled "Qwen3-VL" while MOSS-Image was drawing.
-        val imageModelName: String? = null
+        val imageModelName: String? = null,
+        // Chat-mode video results reuse this card: [pngPath] is the poster
+        // frame, [videoPath] the playable MP4, and [videoModelId] marks the row
+        // as a video (non-null while the clip is still generating).
+        val videoPath: String? = null,
+        val videoModelId: String? = null
     ) : ChatMessage()
 
     data class WelcomeCard(

@@ -27,6 +27,35 @@ sealed class ImageState {
     data class Error(val exception: Exception) : ImageState()
 }
 
+/** Packed RGB8 image for img2img / reference inputs (rgb.size == width * height * 3). */
+class ImageInput(val rgb: ByteArray, val width: Int, val height: Int)
+
+/**
+ * Optional inputs for edit-capable models (img2img, inpaint, reference-guided
+ * editing). Defaults keep the plain text-to-image path.
+ */
+data class ImageGenerateOptions(
+    val initImage: ImageInput? = null,
+    val mask: ByteArray? = null,
+    val denoiseStrength: Float = 0f,
+    val references: List<ImageInput> = emptyList(),
+    val referenceArgs: String? = null,
+    val sampleMethod: String? = null,
+    val guidance: Float = 0f,
+    val vaeTileSize: Int = 0,
+    val vaeTileOverlap: Float = 0f
+)
+
+/** Metadata for a generated clip; RGB frames live in [rawPath]. */
+data class VideoGenerationResult(
+    val seed: Long,
+    val width: Int,
+    val height: Int,
+    val frameCount: Int,
+    val fps: Int,
+    val rawPath: String
+)
+
 /**
  * Text-to-image engine backed by stable-diffusion.cpp.
  *
@@ -95,6 +124,7 @@ class ImageEngine private constructor(
                 soc.contains("SM8975", true) -> "v85"   // Snapdragon 8 Elite Gen 6
                 soc.contains("SM8850", true) -> "v81"   // 8 Elite Gen 5
                 soc.contains("SM8750", true) -> "v79"   // 8 Elite
+                soc.contains("SM8735", true) -> "v73"   // 8s Gen 4 (probed HTP arch on device)
                 soc.contains("SM8650", true) -> "v75"   // 8 Gen 3
                 soc.contains("SM8635", true) -> "v75"   // 8s Gen 3
                 soc.contains("SM7675", true) -> "v75"   // 7+ Gen 3
@@ -213,8 +243,9 @@ class ImageEngine private constructor(
 
     private external fun nativeSetenv(key: String, value: String)
     private external fun nativeInit(
-        diffusionModelPath: String, llmPath: String, vaePath: String,
-        tokenizerPath: String, nThreads: Int, backend: String, hexagonArch: String
+        diffusionModelPath: String, llmPath: String, llmVisionPath: String, vaePath: String,
+        tokenizerPath: String, t5xxlPath: String, taesdPath: String, nThreads: Int, backend: String,
+        hexagonArch: String, flashAttn: Int
     ): Boolean
     // Returns the seed the image was drawn with (>= 0), or -1 on failure.
     private external fun nativeGenerate(
@@ -222,7 +253,30 @@ class ImageEngine private constructor(
         width: Int, height: Int, steps: Int, cfg: Float,
         seed: Long, outPngPath: String
     ): Long
+    // Extended entry point: optional img2img / inpaint / reference-edit inputs.
+    // Returns the seed used (>= 0) or -1 on failure (see nativeLastError()).
+    private external fun nativeGenerateEx(
+        prompt: String, negative: String,
+        width: Int, height: Int, steps: Int, cfg: Float,
+        seed: Long, guidance: Float,
+        sampleMethod: String, refArgs: String,
+        denoiseStrength: Float,
+        initRgb: ByteArray?, initWidth: Int, initHeight: Int,
+        mask: ByteArray?, maskWidth: Int, maskHeight: Int,
+        refsRgb: Array<ByteArray>?, refsWidths: IntArray?, refsHeights: IntArray?,
+        vaeTileSize: Int, vaeTileOverlap: Float,
+        outPngPath: String
+    ): Long
     private external fun nativeLastError(): String
+    private external fun nativeSupportsVideo(): Boolean
+    // Writes packed RGB24 frames to outRawPath; returns
+    // [seed, width, height, frameCount, fps] or null on failure.
+    private external fun nativeGenerateVideo(
+        prompt: String, negative: String,
+        width: Int, height: Int, frames: Int, fps: Int, steps: Int,
+        cfg: Float, flowShift: Float, seed: Long,
+        sampleMethod: String, vaeTiling: Boolean, outRawPath: String
+    ): LongArray?
     // Receives onStep/onPreview from the native generation thread.
     private external fun nativeSetProgressListener(listener: Any?)
     private external fun nativeModelVersion(): String
@@ -311,6 +365,12 @@ class ImageEngine private constructor(
                 val (hexArch, archReason) = hexagonArchForDevice()
                 resolvedHexagonArch = hexArch
                 hexagonArchReason = archReason
+                val archNum = hexArch?.removePrefix("v")?.toIntOrNull()
+                if (archNum != null && archNum <= 73) {
+                    nativeSetenv("GGML_HEXAGON_W8A8", "1")
+                    nativeSetenv("GGML_HEXAGON_HMX_I8ONLY", "1")
+                    Log.i(TAG, "arch v$archNum: INT8 HMX (W8A8) path enabled, fp16 HMX kernels disabled")
+                }
                 // Headroom on the device budget: the residency planner keeps this
                 // much headroom for scratch the graph does not declare. sdcpp's
                 // generic default is 512 MB, which on a 4 GiB DSP is more than
@@ -330,6 +390,7 @@ class ImageEngine private constructor(
                 // sched (DSP work); its counters only accumulate when this is
                 // set, otherwise the line prints zeros.
                 nativeSetenv("SD_PROFILE_SEGMENTS", "1")
+                DebugProps.applyEnvOverrides { key, value -> nativeSetenv(key, value) }
                 nativeSetenv("ADSP_LIBRARY_PATH",
                     "${context.applicationInfo.nativeLibraryDir};/vendor/lib/rfsa/adsp;/system/lib/rfsa/adsp;/system/vendor/lib/rfsa/adsp")
                 nativeSetProgressListener(bridge)
@@ -441,16 +502,36 @@ class ImageEngine private constructor(
         vaePath: String? = null,
         tokenizerPath: String? = null,
         nThreads: Int = 0,
-        backend: String = "diffusion=HTP0,te=cpu,vae=HTP0"
+        backend: String = "diffusion=HTP0,te=cpu,vae=HTP0",
+        llmVisionPath: String? = null,
+        flashAttn: Int = -1,
+        t5xxlPath: String? = null,
+        taesdPath: String? = null
     ): Boolean = withContext(imageDispatcher) {
         CriticalLog.log("imagegen", "loadModel scheduled on the native thread")
         awaitInitialized()
-        check(File(diffusionModelPath).exists()) { "Diffusion model not found: $diffusionModelPath" }
+        var ditPath = diffusionModelPath
+        DebugProps.getprop("debug.mobiinfer.dit_path")?.takeIf { it.isNotBlank() }?.let { p ->
+            if (File(p).exists()) {
+                Log.i(TAG, "dit override: $p (was $diffusionModelPath)")
+                ditPath = p
+            }
+        }
+        check(File(ditPath).exists()) { "Diffusion model not found: $ditPath" }
         if (!llmPath.isNullOrBlank()) {
             check(File(llmPath).exists()) { "Text encoder not found: $llmPath" }
         }
+        if (!llmVisionPath.isNullOrBlank()) {
+            check(File(llmVisionPath).exists()) { "Vision encoder not found: $llmVisionPath" }
+        }
         if (!vaePath.isNullOrBlank()) {
             check(File(vaePath).exists()) { "VAE not found: $vaePath" }
+        }
+        if (!t5xxlPath.isNullOrBlank()) {
+            check(File(t5xxlPath).exists()) { "T5 text encoder not found: $t5xxlPath" }
+        }
+        if (!taesdPath.isNullOrBlank()) {
+            check(File(taesdPath).exists()) { "TAE decoder not found: $taesdPath" }
         }
         if (!tokenizerPath.isNullOrBlank()) {
             check(File(tokenizerPath).exists()) { "Tokenizer not found: $tokenizerPath" }
@@ -461,16 +542,19 @@ class ImageEngine private constructor(
         // file sizes are a good enough upper bound for deciding whether the
         // language model must be unloaded first.
         estimatedFootprintBytes = listOfNotNull(
-            File(diffusionModelPath), llmPath?.let { File(it) }, vaePath?.let { File(it) }, tokenizerPath?.let { File(it) }
+            File(ditPath), llmPath?.let { File(it) }, llmVisionPath?.let { File(it) },
+            vaePath?.let { File(it) }, tokenizerPath?.let { File(it) }, t5xxlPath?.let { File(it) },
+            taesdPath?.let { File(it) }
         ).sumOf { it.length() }
 
         try {
             _state.value = ImageState.LoadingModel
-            Log.i(TAG, "Initializing imagegen: dit=$diffusionModelPath te=${llmPath ?: "-"} vae=${vaePath ?: "-"} backend=$backend")
+            Log.i(TAG, "Initializing imagegen: dit=$ditPath te=${llmPath ?: "-"} vision=${llmVisionPath ?: "-"} vae=${vaePath ?: "-"} taesd=${taesdPath ?: "-"} backend=$backend")
             CriticalLog.log("imagegen", "new_sd_ctx start (footprint ${estimatedFootprintBytes / (1024 * 1024)} MB)")
             val ok = nativeInit(
-                diffusionModelPath, llmPath ?: "", vaePath ?: "",
-                tokenizerPath ?: "", nThreads, backend, resolvedHexagonArch ?: ""
+                ditPath, llmPath ?: "", llmVisionPath ?: "", vaePath ?: "",
+                tokenizerPath ?: "", t5xxlPath ?: "", taesdPath ?: "", nThreads, backend,
+                resolvedHexagonArch ?: "", flashAttn
             )
             if (!ok) {
                 val hint = if (resolvedHexagonArch == null && hexagonArchReason.isNotEmpty()) {
@@ -528,6 +612,7 @@ class ImageEngine private constructor(
         steps: Int = LlamaEngine.DEFAULT_IMAGE_GEN_STEPS,
         cfg: Float = LlamaEngine.DEFAULT_IMAGE_GEN_CFG,
         seed: Long = LlamaEngine.RANDOM_IMAGE_SEED,
+        options: ImageGenerateOptions = ImageGenerateOptions(),
         outputPath: String
     ): Long? {
         // Logged before and after entering the dispatcher: if only the first
@@ -541,7 +626,9 @@ class ImageEngine private constructor(
                 "imagegen",
                 "generate() running on the native thread after ${SystemClock.elapsedRealtime() - queuedAt} ms"
             )
-            generateOnNativeThread(prompt, negativePrompt, width, height, steps, cfg, seed, outputPath)
+            generateOnNativeThread(
+                prompt, negativePrompt, width, height, steps, cfg, seed, options, outputPath
+            )
         }
         CriticalLog.log("imagegen", "generate() returned ${result ?: "null"}")
         return result
@@ -560,6 +647,7 @@ class ImageEngine private constructor(
         steps: Int,
         cfg: Float,
         seed: Long,
+        options: ImageGenerateOptions,
         outputPath: String
     ): Long? {
         var outcome = "not started"
@@ -593,8 +681,43 @@ class ImageEngine private constructor(
             samplingStartedAt = 0L
             decodeStartedAt = 0L
             encodeStartedAt = SystemClock.elapsedRealtime()
+            val hasExtras = options.initImage != null || options.mask != null ||
+                options.references.isNotEmpty() || !options.sampleMethod.isNullOrBlank() ||
+                options.referenceArgs != null || options.guidance > 0f ||
+                options.vaeTileSize > 0 || options.vaeTileOverlap > 0f
             val usedSeed = try {
-                nativeGenerate(prompt, negativePrompt, width, height, steps, cfg, seed, outputPath)
+                if (!hasExtras) {
+                    nativeGenerate(prompt, negativePrompt, width, height, steps, cfg, seed, outputPath)
+                } else {
+                    val init = options.initImage
+                    val mask = options.mask
+                    check(mask == null || init != null) { "Mask requires an init image" }
+                    if (init != null) {
+                        check(init.width > 0 && init.height > 0 && init.rgb.size == init.width * init.height * 3) {
+                            "Init image size mismatch"
+                        }
+                    }
+                    if (mask != null && init != null) {
+                        check(mask.size == init.width * init.height) { "Mask size must match init image" }
+                    }
+                    for (ref in options.references) {
+                        check(ref.width > 0 && ref.height > 0 && ref.rgb.size == ref.width * ref.height * 3) {
+                            "Reference image size mismatch"
+                        }
+                    }
+                    nativeGenerateEx(
+                        prompt, negativePrompt, width, height, steps, cfg, seed,
+                        options.guidance, options.sampleMethod ?: "", options.referenceArgs ?: "",
+                        options.denoiseStrength,
+                        init?.rgb, init?.width ?: 0, init?.height ?: 0,
+                        mask, init?.width ?: 0, init?.height ?: 0,
+                        if (options.references.isEmpty()) null else Array(options.references.size) { options.references[it].rgb },
+                        if (options.references.isEmpty()) null else IntArray(options.references.size) { options.references[it].width },
+                        if (options.references.isEmpty()) null else IntArray(options.references.size) { options.references[it].height },
+                        options.vaeTileSize, options.vaeTileOverlap,
+                        outputPath
+                    )
+                }
             } finally {
                 isGenerating = false
             }
@@ -618,7 +741,11 @@ class ImageEngine private constructor(
                 lastDecodeMs = SystemClock.elapsedRealtime() - decodeStartedAt
             }
             _state.value = ImageState.Ready
-            Log.i(TAG, "Image generated with seed $usedSeed: $outputPath (${File(outputPath).length() / 1024} KB)")
+            Log.i(
+                TAG,
+                "Image generated with seed $usedSeed: $outputPath (${File(outputPath).length() / 1024} KB) " +
+                    "timings encode=${lastEncodeMs}ms step=${lastStepMs}ms decode=${lastDecodeMs}ms steps=$steps"
+            )
             return usedSeed
         } catch (e: Exception) {
             outcome = "error: ${e.javaClass.simpleName}: ${e.message}"
@@ -628,6 +755,73 @@ class ImageEngine private constructor(
             return null
         } finally {
             CriticalLog.log("imagegen", "generate finished -> $outcome")
+        }
+    }
+
+    /** True when the currently loaded checkpoint supports video generation. */
+    fun supportsVideo(): Boolean = isLoaded && runCatching { nativeSupportsVideo() }.getOrDefault(false)
+
+    /**
+     * Generates a video clip (Wan2.1 T2V) and writes packed RGB24 frames to
+     * [rawPath]. The caller encodes [rawPath] into MP4. Returns null on failure
+     * (details in [lastError]).
+     */
+    suspend fun generateVideo(
+        prompt: String,
+        negativePrompt: String = "",
+        width: Int,
+        height: Int,
+        frameCount: Int,
+        fps: Int = 16,
+        steps: Int = 20,
+        cfg: Float = 6.0f,
+        flowShift: Float = 3.0f,
+        seed: Long = -1L,
+        sampleMethod: String = "euler",
+        vaeTiling: Boolean = true,
+        rawPath: String
+    ): VideoGenerationResult? = withContext(imageDispatcher) {
+        var outcome = "not started"
+        try {
+            check(initialized.isCompleted && initialized.getCompleted()) { "Imagegen native library is not ready" }
+            check(isLoaded) { "Image engine not loaded" }
+            check(prompt.isNotBlank()) { "Prompt must not be empty" }
+            lastError = null
+            _state.value = ImageState.Generating
+            isGenerating = true
+            CriticalLog.log("imagegen", "generateVideo(${width}x$height frames=$frameCount fps=$fps steps=$steps cfg=$cfg flow=$flowShift) -> native call")
+            val meta = try {
+                nativeGenerateVideo(
+                    prompt, negativePrompt, width, height, frameCount, fps, steps,
+                    cfg, flowShift, seed, sampleMethod, vaeTiling, rawPath
+                )
+            } finally {
+                isGenerating = false
+            }
+            if (meta == null || meta.size < 5) {
+                outcome = "native failure: ${nativeLastError()}"
+                _state.value = ImageState.Error(RuntimeException(outcome))
+                lastError = outcome
+                return@withContext null
+            }
+            outcome = "ok seed=${meta[0]} frames=${meta[3]} fps=${meta[4]}"
+            _state.value = ImageState.Ready
+            VideoGenerationResult(
+                seed = meta[0],
+                width = meta[1].toInt(),
+                height = meta[2].toInt(),
+                frameCount = meta[3].toInt(),
+                fps = meta[4].toInt(),
+                rawPath = rawPath
+            )
+        } catch (e: Exception) {
+            outcome = "error: ${e.javaClass.simpleName}: ${e.message}"
+            _state.value = ImageState.Error(e)
+            lastError = e.message
+            Log.e(TAG, "Error during video generation", e)
+            null
+        } finally {
+            CriticalLog.log("imagegen", "generateVideo finished -> $outcome")
         }
     }
 

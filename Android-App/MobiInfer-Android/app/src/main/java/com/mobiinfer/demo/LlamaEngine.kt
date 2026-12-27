@@ -407,6 +407,7 @@ class LlamaEngine private constructor(
         fun imageTextEncoderPath(context: Context, model: ModelInfo): String? = ModelStorage.imageTextEncoderPath(context, model)
         fun imageVaePath(context: Context, model: ModelInfo): String? = ModelStorage.imageVaePath(context, model)
         fun imageTokenizerPath(context: Context, model: ModelInfo): String? = ModelStorage.imageTokenizerPath(context, model)
+        fun imageVisionPath(context: Context, model: ModelInfo): String? = ModelStorage.imageVisionPath(context, model)
         fun extraFilePath(context: Context, name: String): File = ModelStorage.extraFilePath(context, name)
         fun hasExtraFile(context: Context, name: String): Boolean = ModelStorage.hasExtraFile(context, name)
         fun hasExtraFile(context: Context, model: ModelInfo, name: String): Boolean = ModelStorage.hasExtraFile(context, model, name)
@@ -816,7 +817,11 @@ class LlamaEngine private constructor(
                         model = model,
                         relativePath = name,
                         preferGlobal = preferGlobalMirrors,
-                    ).map { FileSource(it.label, URL(it.url)) }
+                        localName = name,
+                    ).map { FileSource(it.label, URL(it.url)) }.toMutableList()
+                    model.extraFileDirectUrls[name]?.takeIf { it.isNotBlank() }?.let {
+                        extraSources.add(FileSource(context.getString(R.string.source_direct), URL(it)))
+                    }
                     if (extraSources.isEmpty()) {
                         throw RuntimeException("Model ${model.id} has extraFile $name but no valid remote repo")
                     }
@@ -1993,7 +1998,12 @@ class LlamaEngine private constructor(
         return if (detail.isNotEmpty()) ": $detail" else ""
     }
 
-    private val probeLog by lazy { HtpProbeLog(context.noBackupFilesDir) }
+    private val probeLog by lazy {
+        val stamp = runCatching {
+            context.packageManager.getPackageInfo(context.packageName, 0).longVersionCode
+        }.getOrDefault(0L)
+        HtpProbeLog(context.noBackupFilesDir, stamp)
+    }
 
     private fun formatBackendDescription(probedDesc: String, probeCrashedFallback: Boolean): String {
         if (!probeCrashedFallback) return probedDesc

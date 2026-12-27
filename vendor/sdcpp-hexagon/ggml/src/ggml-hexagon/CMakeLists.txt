@@ -56,6 +56,9 @@ ggml_add_backend_library(${TARGET_NAME}
     ../../include/ggml-hexagon.h)
 
 target_link_libraries(${TARGET_NAME} PRIVATE htp_iface)
+if (CMAKE_SYSTEM_NAME MATCHES Android)
+    target_link_libraries(${TARGET_NAME} PRIVATE "-Wl,--whole-archive" "c++_static" "-Wl,--no-whole-archive")
+endif()
 target_include_directories(${TARGET_NAME} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/htp ${CMAKE_CURRENT_BINARY_DIR})
 
 # Build HTP skels

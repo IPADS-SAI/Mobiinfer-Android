@@ -55,10 +55,33 @@ object ModelDownloadMirrors {
         hfBranch: String = "main",
         relativePath: String,
         preferGlobal: Boolean,
+    ): List<RemoteMirrorSource> = buildFileSourcesForPaths(
+        msRepo = msRepo,
+        msBranch = msBranch,
+        msRelativePath = relativePath,
+        hfRepo = hfRepo,
+        hfBranch = hfBranch,
+        hfRelativePath = relativePath,
+        preferGlobal = preferGlobal,
+    )
+
+    /**
+     * Same as [buildFileSources] but allows the ModelScope and HuggingFace
+     * mirrors to use different in-repo paths for the same local artifact.
+     */
+    fun buildFileSourcesForPaths(
+        msRepo: String?,
+        msBranch: String = "master",
+        msRelativePath: String,
+        hfRepo: String?,
+        hfBranch: String = "main",
+        hfRelativePath: String,
+        preferGlobal: Boolean,
     ): List<RemoteMirrorSource> {
-        val encodedPath = encodeRelativePath(relativePath) ?: return emptyList()
-        val hfUrl = buildHfUrl(hfRepo, hfBranch, encodedPath)
-        val msUrl = buildMsUrl(msRepo, msBranch, encodedPath)
+        val hfEncodedPath = encodeRelativePath(hfRelativePath) ?: return emptyList()
+        val msEncodedPath = encodeRelativePath(msRelativePath) ?: return emptyList()
+        val hfUrl = buildHfUrl(hfRepo, hfBranch, hfEncodedPath)
+        val msUrl = buildMsUrl(msRepo, msBranch, msEncodedPath)
 
         val ordered = if (preferGlobal) {
             listOfNotNull(
@@ -82,6 +105,16 @@ object ModelDownloadMirrors {
         return deduped
     }
 
+    private fun parseRepoOverride(value: String?, fallbackPath: String): Pair<String, String>? {
+        val raw = value?.trim().orEmpty()
+        if (raw.isEmpty()) return null
+        val sep = raw.indexOf('|')
+        val repo = (if (sep > 0) raw.substring(0, sep) else raw).trim()
+        val path = (if (sep > 0) raw.substring(sep + 1) else fallbackPath).trim()
+        if (repo.isEmpty() || path.isEmpty()) return null
+        return repo to path
+    }
+
     /**
      * Convenience overload taking a [ModelInfo] directly for bundle manifests,
      * bundle payload shards, supplemental drafts, and shared `extraFiles`.
@@ -90,14 +123,30 @@ object ModelDownloadMirrors {
         model: ModelInfo,
         relativePath: String,
         preferGlobal: Boolean,
-    ): List<RemoteMirrorSource> = buildFileSources(
-        msRepo = model.msRepo,
-        msBranch = model.msBranch,
-        hfRepo = model.hfRepo,
-        hfBranch = model.hfBranch,
-        relativePath = relativePath,
-        preferGlobal = preferGlobal,
-    )
+        localName: String = relativePath,
+    ): List<RemoteMirrorSource> {
+        val hfOverride = parseRepoOverride(model.extraFileRepos[localName], relativePath)
+        val msOverride = parseRepoOverride(model.extraFileMsRepos[localName], relativePath)
+        if (hfOverride != null || msOverride != null) {
+            return buildFileSourcesForPaths(
+                msRepo = msOverride?.first,
+                msBranch = "master",
+                msRelativePath = msOverride?.second ?: relativePath,
+                hfRepo = hfOverride?.first,
+                hfBranch = "main",
+                hfRelativePath = hfOverride?.second ?: relativePath,
+                preferGlobal = preferGlobal,
+            )
+        }
+        return buildFileSources(
+            msRepo = model.msRepo,
+            msBranch = model.msBranch,
+            hfRepo = model.hfRepo,
+            hfBranch = model.hfBranch,
+            relativePath = relativePath,
+            preferGlobal = preferGlobal,
+        )
+    }
 
     /**
      * Tries each ordered manifest mirror source sequentially until one yields

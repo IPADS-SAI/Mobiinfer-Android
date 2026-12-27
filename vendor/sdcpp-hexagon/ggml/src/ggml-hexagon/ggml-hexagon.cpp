@@ -27,6 +27,10 @@
 #include <cmath>
 #include <initializer_list>
 
+static volatile long long ggml_hexagon_chrono_anchor __attribute__((used)) =
+    (long long) std::chrono::system_clock::now().time_since_epoch().count() +
+    (long long) std::chrono::steady_clock::now().time_since_epoch().count();
+
 #ifndef M_LOG2E
 #    define M_LOG2E 1.44269504088896340736
 #endif
@@ -109,6 +113,18 @@ static size_t opt_ndev    = 1;
 static size_t opt_nhvx    = 0; // use all
 static int    opt_group_norm_scalar = 0; // debug: force scalar group-norm kernel
 static int    opt_nhmx    = 1; // when set, enable HMX; when 0, use HVX only
+
+// INT8 HMX (W8A8) matmul: eligible Q4_0/Q8_0 2D MUL_MATs run as u8 x s8 -> int32 on the matrix unit.
+// GGML_HEXAGON_W8A8=1 enables it; GGML_HEXAGON_HMX_I8ONLY=1 keeps HMX powered but disables every fp16 HMX kernel
+// (for chips whose fp16 HMX is wrong, e.g. 8s Gen 3 / 8s Gen 4).
+static int    opt_w8a8       = 0;
+static int    opt_hmx_i8only = 0;
+static std::atomic<int> nm_w8a8_force{0};
+static std::atomic<int> nm_w8a8_routed{0};
+
+static inline bool ggml_hexagon_w8a8_on() {
+    return opt_w8a8 != 0 || opt_hmx_i8only != 0 || nm_w8a8_force.load() != 0;
+}
 static size_t opt_vmem    = HTP_OP_MAX_VMEM_DEFAULT;  // max available va space for buffer mappings
 static int    opt_etm     = 0;
 static int    opt_verbose = 0;
@@ -5227,6 +5243,35 @@ void ggml_hexagon_session::allocate(const ggml_hexagon_device_config & config) n
         throw std::runtime_error("ggml-hex: iface start failed (see log for details)");
     }
     this->valid_iface = true;
+
+    if (opt_nhmx != 0) {
+        const char * str_hmx_fp16 = getenv("GGML_HEXAGON_HMX_FP16");
+        int32_t force = str_hmx_fp16 ? atoi(str_hmx_fp16) : -1;
+        uint32_t fp16 = 1;
+        err = htp_iface_hmx_probe(this->handle, force, &fp16);
+        unsigned int q_threads = 0, q_hvx = 0, q_hmx = 0;
+        unsigned long long q_vtcm = 0;
+        htp_iface_hwinfo(this->handle, &q_threads, &q_hvx, &q_hmx, &q_vtcm);
+        const bool fp16_ok = (err == 0) && (fp16 != 0);
+        if (err != 0) {
+            GGML_LOG_WARN("ggml-hex: %s HMX FP16 probe call failed (0x%08x)\n", this->c_name(), (unsigned) err);
+        } else if (fp16_ok) {
+            GGML_LOG_INFO("ggml-hex: %s HMX FP16 probe passed\n", this->c_name());
+        } else {
+            GGML_LOG_WARN("ggml-hex: %s HMX FP16 probe failed on this device\n", this->c_name());
+        }
+        if (fp16_ok) {
+            this->n_hmx = q_hmx ? 1 : 0;
+        } else if (ggml_hexagon_w8a8_on() && q_hmx) {
+            // fp16 HMX is wrong on this chip; keep HMX on for INT8 (W8A8) matmuls only
+            this->n_hmx = 1;
+            opt_hmx_i8only = 1;
+            GGML_LOG_INFO("ggml-hex: %s HMX kept for INT8 (W8A8) only\n", this->c_name());
+        } else {
+            this->n_hmx = 0;
+            GGML_LOG_WARN("ggml-hex: %s falling back to HVX\n", this->c_name());
+        }
+    }
     GGML_LOG_INFO("ggml-hex: %s power mode: %s\n", this->c_name(), htp_power_mode_to_str(opt_power_mode));
 
     if (opt_profile) {
@@ -5335,7 +5380,7 @@ static bool ggml_hexagon_flash_attn_is_hmx_eligible(
     const struct ggml_tensor * v,
     const struct ggml_tensor * sinks
 ) {
-    if (sess->n_hmx == 0) {
+    if (sess->n_hmx == 0 || opt_hmx_i8only) {
         return false;
     }
 
@@ -5652,7 +5697,7 @@ static bool ggml_hexagon_supported_gated_delta_net(const struct ggml_hexagon_ses
     const uint32_t n_threads  = (std::min)((uint32_t) sess->n_threads, total_rows);
 
     const bool can_use_hmx = (opt_gdn_select >= 2) &&
-                             (sess->n_hmx > 0) &&
+                             (sess->n_hmx > 0) && !opt_hmx_i8only &&
                              (S_v % 64 == 0) &&
                              (n_tokens >= HTP_GDN_MIN_TOKENS) &&
                              (g->ne[0] == 1) &&
@@ -5986,6 +6031,68 @@ static void ggml_hexagon_precompute_hvx_mm_params(
     }
 }
 
+static bool ggml_hexagon_mul_mat_w8a8_shape_ok(const struct ggml_tensor * src0, const struct ggml_tensor * src1) {
+    if (!src0 || !src1 || src1->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (!htp_mm_w8a8_weight_type((int) src0->type)) {
+        return false;
+    }
+    if (src0->ne[2] * src0->ne[3] != 1 || src1->ne[2] * src1->ne[3] != 1) {
+        return false;
+    }
+    if (src0->ne[0] % 64 != 0 || src0->ne[1] % 32 != 0 || src1->ne[0] != src0->ne[0]) {
+        return false;
+    }
+    if (src1->nb[0] != sizeof(float) || src1->nb[1] % 128 != 0 || src0->nb[0] > src0->nb[1]) {
+        return false;
+    }
+    if (src1->ne[1] <= HTP_MM_HMX_MIN_NROWS) {
+        return false;
+    }
+    return true;
+}
+
+static bool ggml_hexagon_precompute_w8a8_mm_params(
+    const struct ggml_hexagon_session * sess,
+    const struct ggml_tensor * src0,
+    const struct ggml_tensor * src1,
+    size_t vtcm_budget,
+    struct htp_mm_kernel_params * kparams
+) {
+    if (!ggml_hexagon_mul_mat_w8a8_shape_ok(src0, src1)) {
+        return false;
+    }
+    const int      wtype = (int) src0->type;
+    const uint32_t k     = (uint32_t) src0->ne[0];
+    const uint32_t n     = (uint32_t) src0->ne[1];
+    const uint32_t m     = (uint32_t) src1->ne[1];
+    const uint32_t ats   = htp_mm_get_weight_aligned_tile_size(wtype);
+    uint32_t mc = 0, nc = 0;
+    bool     pipeline = false;
+    size_t   total    = 0;
+    if (!htp_mm_w8a8_solve(k, m, n, ats, sess->n_threads, vtcm_budget, &mc, &nc, &pipeline, &total)) {
+        return false;
+    }
+    kparams->kernel_type       = HTP_MM_KERNEL_HMX_W8A8_2D;
+    kparams->n_hmx             = 1;
+    kparams->pipeline          = pipeline ? 1 : 0;
+    kparams->m_chunk           = (int32_t) mc;
+    kparams->n_chunk           = (int32_t) nc;
+    kparams->n_threads         = (uint8_t) sess->n_threads;
+    kparams->n_act_threads     = (uint8_t) sess->n_threads;
+    kparams->n_prefetch        = 0;
+    kparams->tile_size         = (int32_t) htp_mm_get_weight_tile_size(wtype);
+    kparams->aligned_tile_size = (int32_t) ats;
+    kparams->vtcm_size         = (int32_t) total;
+    kparams->div_n_act_threads = init_fastdiv_values(sess->n_threads);
+    kparams->div_ne00_padded   = init_fastdiv_values(k);
+    nm_w8a8_routed.fetch_add(1);
+    HEX_VERBOSE("ggml-hex: %s W8A8 MUL_MAT %s m %u k %u n %u mc %u nc %u pipe %d vtcm %zu\n", sess->c_name(),
+                ggml_type_name(src0->type), m, k, n, mc, nc, (int) pipeline, total);
+    return true;
+}
+
 static void ggml_hexagon_precompute_matmul_params_impl(
     const struct ggml_hexagon_session * sess,
     const struct ggml_tensor * src0,
@@ -5993,7 +6100,8 @@ static void ggml_hexagon_precompute_matmul_params_impl(
     const struct ggml_tensor * dst,
     const size_t src2_row_size,
     const size_t src2_size,
-    struct htp_mm_kernel_params * kparams
+    struct htp_mm_kernel_params * kparams,
+    bool allow_w8a8 = true
 ) {
     memset(kparams, 0, sizeof(*kparams));
 
@@ -6023,6 +6131,14 @@ static void ggml_hexagon_precompute_matmul_params_impl(
 
     // Check HMX eligibility and try precomputing HMX parameters
     bool hmx_enabled = (sess->n_hmx > 0) && (opt_mm_select >= 2);
+    if (hmx_enabled && allow_w8a8 && ggml_hexagon_w8a8_on() && !is_matmul_id &&
+        ggml_hexagon_matmul_is_hmx_eligible(src0, src1, dst, ne01_padded, is_matmul_id, is_batched) &&
+        ggml_hexagon_precompute_w8a8_mm_params(sess, src0, src1, vtcm_budget, kparams)) {
+        goto finalize;
+    }
+    if (opt_hmx_i8only || nm_w8a8_force.load()) {
+        hmx_enabled = false;
+    }
     if (hmx_enabled && ggml_hexagon_matmul_is_hmx_eligible(src0, src1, dst, ne01_padded, is_matmul_id, is_batched)) {
         if (ggml_hexagon_precompute_hmx_mm_params(sess, src0, src1, dst, wtype, ne00_padded, ne01_tiled, ne02, ne11, ne12, ne11_padded, is_matmul_id, is_batched, src2_size, vtcm_budget, kparams)) {
             goto finalize;
@@ -6716,7 +6832,7 @@ static void ggml_hexagon_precompute_gated_delta_net_params(
     const uint32_t n_threads  = (std::min)((uint32_t) sess->n_threads, total_rows);
 
     const bool can_use_hmx = (opt_gdn_select >= 2) &&
-                             (sess->n_hmx > 0) &&
+                             (sess->n_hmx > 0) && !opt_hmx_i8only &&
                              (S_v % 64 == 0) &&
                              (n_tokens >= HTP_GDN_MIN_TOKENS) &&
                              (g->ne[0] == 1) &&
@@ -7189,7 +7305,7 @@ static void ggml_hexagon_precompute_fused_mmnx_params(
     const size_t vtcm_budget = sess->vtcm_size;
     const bool is_batched = (ne02 * ne03 > 1 || ne12 * ne13 > 1);
 
-    bool hmx_enabled = (sess->n_hmx > 0) && (opt_mm_select >= 2);
+    bool hmx_enabled = (sess->n_hmx > 0) && (opt_mm_select >= 2) && !opt_hmx_i8only;
     if (hmx_enabled && ggml_hexagon_matmul_is_hmx_eligible(src0, act, nullptr, ne01_padded, false, is_batched)) {
         if (ggml_hexagon_precompute_hmx_mm_params(sess, src0, act, nullptr, wtype, ne00_padded, ne01_tiled, ne02, ne11, ne12, ne11_padded, false, is_batched, 0, vtcm_budget, kparams)) {
             kparams->n_weights = n_weights;
@@ -7266,7 +7382,7 @@ static void ggml_hexagon_precompute_fused_mmidnx_params(
     int32_t n_weights,
     struct htp_mm_kernel_params * kparams
 ) {
-    ggml_hexagon_precompute_matmul_params_impl(sess, src0, act, dst, 0, 0, kparams);
+    ggml_hexagon_precompute_matmul_params_impl(sess, src0, act, dst, 0, 0, kparams, false);
     kparams->n_weights = n_weights;
 }
 
@@ -8132,7 +8248,7 @@ static bool ggml_hexagon_supported_conv2d(const struct ggml_hexagon_session * se
     if (a->type != GGML_TYPE_F32 && a->type != GGML_TYPE_F16) {
         return false;
     }
-    if (sess->n_hmx <= 0 || opt_mm_select < 2) {
+    if (sess->n_hmx <= 0 || opt_hmx_i8only || opt_mm_select < 2) {
         return false;
     }
 
@@ -9065,7 +9181,7 @@ static inline bool op_is_compute(ggml_tensor *node)
 }
 
 static bool mm_is_hmx_eligible(const ggml_tensor * t) {
-    if (opt_nhmx == 0) { return false; }
+    if (opt_nhmx == 0 || opt_hmx_i8only) { return false; }
 
     const ggml_tensor * src0 = t->src[0];
     const ggml_tensor * src1 = t->src[1];
@@ -9118,6 +9234,7 @@ static bool is_mergeable_mul_mat(const ggml_tensor * t) {
     const ggml_tensor * src0 = t->src[0];
     const ggml_tensor * src1 = t->src[1];
     if (src0->ne[2] != 1 || src0->ne[3] != 1) return false;
+    if ((opt_w8a8 || opt_hmx_i8only) && opt_nhmx != 0 && ggml_hexagon_mul_mat_w8a8_shape_ok(src0, src1)) return false;
 
     if (mm_is_hmx_eligible(t)) {
         return ggml_hexagon_is_hmx_weight_type(src0->type);
@@ -10252,16 +10369,152 @@ bool ggml_backend_is_hexagon(ggml_backend_t backend) {
 
 // device interface
 
+struct nm_hmx_selftest_result {
+    int    status = 0;   // 0 computed, -1 no buffer, -2 compute failed, -3 the INT8 test's matmul was not routed to INT8
+    double rel    = 0.0;
+    double ratio  = 0.0;
+    double maxerr = 0.0;
+};
+
+static nm_hmx_selftest_result nm_hmx_selftest_run(ggml_backend_t backend, ggml_backend_dev_t dev, ggml_type wtype, bool w8a8) {
+    nm_hmx_selftest_result r;
+    const int64_t K = 256, M = 256, N = 64;
+    ggml_init_params pw = { ggml_tensor_overhead(), nullptr, true };
+    ggml_init_params pa = { 4 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+    ggml_context *   cw = ggml_init(pw);
+    ggml_context *   ca = ggml_init(pa);
+    ggml_tensor *    w  = ggml_new_tensor_2d(cw, wtype, K, M);
+    ggml_tensor *    x  = ggml_new_tensor_2d(ca, GGML_TYPE_F32, K, N);
+    ggml_tensor *    y  = ggml_mul_mat(ca, w, x);  // [M, N]
+    ggml_cgraph *    gf = ggml_new_graph(ca);
+    ggml_build_forward_expand(gf, y);
+
+    ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(dev);
+    ggml_backend_buffer_t      bw   = ggml_backend_alloc_ctx_tensors_from_buft(cw, buft);
+    ggml_backend_buffer_t      ba   = bw ? ggml_backend_alloc_ctx_tensors_from_buft(ca, buft) : nullptr;
+    if (!bw || !ba) {
+        r.status = -1;
+    } else {
+        ggml_backend_buffer_set_usage(bw, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        std::vector<float> wf(K * M), xf(K * N);
+        uint32_t seed = 12345;
+        auto rnd = [&seed]() {
+            seed = seed * 1664525u + 1013904223u;
+            return (float) ((seed >> 8) & 0xffff) / 32768.0f - 1.0f;
+        };
+        for (auto & v : wf) { v = rnd(); }
+        for (auto & v : xf) { v = rnd(); }
+        std::vector<uint8_t> wq(ggml_row_size(wtype, K) * M);
+        ggml_quantize_chunk(wtype, wf.data(), wq.data(), 0, M, K, nullptr);
+        ggml_backend_tensor_set(w, wq.data(), 0, wq.size());
+        ggml_backend_tensor_set(x, xf.data(), 0, xf.size() * sizeof(float));
+
+        const int routed0 = nm_w8a8_routed.load();
+        if (w8a8) {
+            nm_w8a8_force.store(1);
+        }
+        const ggml_status st = ggml_backend_graph_compute(backend, gf);
+        if (w8a8) {
+            nm_w8a8_force.store(0);
+        }
+        std::vector<float> yf(M * N, 0.0f);
+        if (st == GGML_STATUS_SUCCESS) {
+            ggml_backend_tensor_get(y, yf.data(), 0, yf.size() * sizeof(float));
+        }
+
+        std::vector<float> wd(K * M);
+        ggml_get_type_traits(wtype)->to_float(wq.data(), wd.data(), K * M);
+        double err2 = 0.0, ref2 = 0.0, out2 = 0.0, maxerr = 0.0;
+        for (int64_t n = 0; n < N; n++) {
+            for (int64_t m = 0; m < M; m++) {
+                double ref = 0.0;
+                for (int64_t k = 0; k < K; k++) {
+                    ref += (double) wd[m * K + k] * (double) xf[n * K + k];
+                }
+                const double out = yf[n * M + m];
+                err2 += (out - ref) * (out - ref);
+                ref2 += ref * ref;
+                out2 += out * out;
+                maxerr = std::max(maxerr, std::fabs(out - ref));
+            }
+        }
+        r.rel    = std::sqrt(err2 / std::max(ref2, 1e-30));
+        r.ratio  = std::sqrt(out2 / std::max(ref2, 1e-30));
+        r.maxerr = maxerr;
+        r.status = st != GGML_STATUS_SUCCESS ? -2 : (w8a8 && nm_w8a8_routed.load() == routed0) ? -3 : 0;
+    }
+    if (ba) { ggml_backend_buffer_free(ba); }
+    if (bw) { ggml_backend_buffer_free(bw); }
+    ggml_free(ca);
+    ggml_free(cw);
+    return r;
+}
+
+static const char * nm_hmx_selftest_verdict(const nm_hmx_selftest_result & r) {
+    return r.status == -2  ? "FAILED"
+         : r.status == -3  ? "NOT ROUTED"
+         : r.rel < 0.05    ? "ok"
+         : r.ratio < 0.01  ? "WRONG (zeros)"
+                           : "WRONG";
+}
+
+static void ggml_hexagon_hmx_selftest(ggml_backend_t backend, ggml_backend_dev_t dev, ggml_hexagon_session * sess) {
+    static std::mutex                               mtx;
+    static std::unordered_set<ggml_hexagon_session *> done;
+    {
+        std::lock_guard<std::mutex> lock(mtx);
+        if (!done.insert(sess).second) {
+            return;
+        }
+    }
+    const char * env = getenv("NM_HMX_SELFTEST");
+    if (sess->n_hmx == 0 || (env && atoi(env) == 0)) {
+        GGML_LOG_INFO("ggml-hex: %s HMX self-test: skipped (%s)\n", sess->c_name(),
+                      sess->n_hmx == 0 ? "HMX off" : "NM_HMX_SELFTEST=0");
+    } else if (opt_hmx_i8only) {
+        GGML_LOG_INFO("ggml-hex: %s HMX self-test: skipped (HMX_I8ONLY)\n", sess->c_name());
+    } else {
+        const nm_hmx_selftest_result r = nm_hmx_selftest_run(backend, dev, GGML_TYPE_Q4_0, false);
+        if (r.status == -1) {
+            GGML_LOG_WARN("ggml-hex: %s HMX self-test: no buffer\n", sess->c_name());
+        } else {
+            GGML_LOG_INFO("ggml-hex: %s HMX self-test: %s, rel-err %.4f, out/ref %.3f, max-err %.3g\n", sess->c_name(),
+                          nm_hmx_selftest_verdict(r), r.rel, r.ratio, r.maxerr);
+        }
+    }
+
+    const char * env8 = getenv("NM_HMX_I8_SELFTEST");
+    const bool   want8 = env8 ? atoi(env8) != 0 : (opt_w8a8 != 0 || opt_hmx_i8only != 0);
+    if (!want8) {
+        return;
+    }
+    if (opt_arch < 73) {
+        GGML_LOG_INFO("ggml-hex: %s HMX int8 self-test: skipped (v%d has no INT8 HMX kernel)\n", sess->c_name(), opt_arch);
+        return;
+    }
+    const nm_hmx_selftest_result r4 = nm_hmx_selftest_run(backend, dev, GGML_TYPE_Q4_0, true);
+    const nm_hmx_selftest_result r8 = nm_hmx_selftest_run(backend, dev, GGML_TYPE_Q8_0, true);
+    if (r4.status == -1 || r8.status == -1) {
+        GGML_LOG_WARN("ggml-hex: %s HMX int8 self-test: no buffer\n", sess->c_name());
+        return;
+    }
+    const nm_hmx_selftest_result & w = (r4.status != 0) ? r4 : (r8.status != 0) ? r8 : (r8.rel > r4.rel ? r8 : r4);
+    GGML_LOG_INFO("ggml-hex: %s HMX int8 self-test: %s, rel-err %.4f, out/ref %.3f, max-err %.3g, q4_0 %.4f, q8_0 %.4f\n",
+                  sess->c_name(), nm_hmx_selftest_verdict(w), w.rel, w.ratio, w.maxerr, r4.rel, r8.rel);
+}
+
 static ggml_backend_t ggml_backend_hexagon_device_init(ggml_backend_dev_t dev, const char * params) {
     auto dev_ctx = static_cast<ggml_backend_hexagon_device_context *>(dev->context);
     auto sess    = dev_ctx->session();
 
-    return new ggml_backend{
+    ggml_backend_t backend = new ggml_backend{
         /* .guid      = */ ggml_backend_hexagon_guid(),
         /* .interface = */ hexagon_backend_i,
         /* .device    = */ dev,
         /* .context   = */ sess,
     };
+    ggml_hexagon_hmx_selftest(backend, dev, sess);
+    return backend;
 
     GGML_UNUSED(params);
 }
@@ -11166,6 +11419,15 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     opt_nhvx      = str_nhvx     ? strtoul(str_nhvx, NULL, 0)             : opt_nhvx;
     opt_group_norm_scalar = str_gn_scalar ? atoi(str_gn_scalar) : opt_group_norm_scalar;
     opt_nhmx      = str_nhmx     ? atoi(str_nhmx)                         : opt_nhmx;
+    {
+        const char * str_w8a8   = getenv("GGML_HEXAGON_W8A8");
+        const char * str_i8only = getenv("GGML_HEXAGON_HMX_I8ONLY");
+        opt_w8a8       = str_w8a8   ? atoi(str_w8a8)   : opt_w8a8;
+        opt_hmx_i8only = str_i8only ? atoi(str_i8only) : opt_hmx_i8only;
+        if (opt_w8a8 || opt_hmx_i8only) {
+            GGML_LOG_INFO("ggml-hex: INT8 HMX (W8A8) on: w8a8 %d i8only %d\n", opt_w8a8, opt_hmx_i8only);
+        }
+    }
     opt_mm_select = str_mm_select ? atoi(str_mm_select)                   : opt_mm_select;
     opt_fa_select = str_fa_select ? atoi(str_fa_select)                   : opt_fa_select;
     opt_fa_head_split = str_fa_head_split ? atoi(str_fa_head_split)       : opt_fa_head_split;

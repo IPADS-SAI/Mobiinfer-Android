@@ -788,6 +788,9 @@ void convert_f16_weight_to_fp16_tiles_task(
         }
         ++t; ++kt;
     }
+    if (start_tile < end_tile) {
+        hvx_gather_sync(state->dst + start_tile * HTP_MM_HMX_TILE_N_ELMS);
+    }
 }
 
 static __attribute__((noinline))
@@ -834,6 +837,9 @@ void quantize_f32_weight_to_fp16_tiles_task(
             }
         }
         ++t; ++kt;
+    }
+    if (start_tile < end_tile) {
+        hvx_gather_sync(state->dst + start_tile * HTP_MM_HMX_TILE_N_ELMS);
     }
 }
 

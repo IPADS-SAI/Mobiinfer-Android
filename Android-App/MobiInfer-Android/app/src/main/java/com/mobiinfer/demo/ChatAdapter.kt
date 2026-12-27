@@ -30,6 +30,7 @@ import com.google.android.material.color.MaterialColors
 import com.google.android.material.progressindicator.LinearProgressIndicator
 import io.noties.markwon.Markwon
 import io.noties.markwon.ext.tables.TablePlugin
+import java.io.File
 import java.util.concurrent.Executors
 
 class ChatAdapter(
@@ -90,6 +91,7 @@ class ChatAdapter(
     private var onImageLongClick: ((String) -> Unit)? = null
     private var onImageErrorClick: ((String) -> Unit)? = null
     private var onImageReseed: ((Long) -> Unit)? = null
+    private var onVideoClick: ((String) -> Unit)? = null
 
     private var activeAiHolder: AiMessageViewHolder? = null
     private var activeAiId: Long = -1L
@@ -148,6 +150,11 @@ class ChatAdapter(
     /** Full-screen preview of a generated picture. */
     fun setOnImageClick(listener: (String) -> Unit) {
         onImageClick = listener
+    }
+
+    /** Full-screen playback of a generated video. */
+    fun setOnVideoClick(listener: (String) -> Unit) {
+        onVideoClick = listener
     }
 
     /** Save a generated picture to the gallery. */
@@ -496,6 +503,7 @@ class ChatAdapter(
                 "SM8550" -> "Snapdragon 8 Gen 2"
                 "SM8650" -> "Snapdragon 8 Gen 3"
                 "SM8750" -> "Snapdragon 8 Elite"
+                "SM8735" -> "Snapdragon 8s Gen 4"
                 "SM8850" -> "Snapdragon 8 Elite Gen 5"
                 "SM8975" -> soc
                 else -> if (LlamaEngine.isMediaTekDevice()) soc.ifBlank { "MediaTek" } else null
@@ -631,6 +639,7 @@ class ChatAdapter(
         private val layoutProgress: View = itemView.findViewById(R.id.layout_image_progress)
         private val tvProgress: TextView = itemView.findViewById(R.id.tv_image_progress)
         private val ivResult: ImageView = itemView.findViewById(R.id.iv_image_result)
+        private val ivVideoPlay: ImageView = itemView.findViewById(R.id.iv_video_result_play)
         private val tvError: TextView = itemView.findViewById(R.id.tv_image_error)
         private val tvParams: TextView = itemView.findViewById(R.id.tv_image_params)
         private val tvHint: TextView = itemView.findViewById(R.id.tv_image_hint)
@@ -653,24 +662,36 @@ class ChatAdapter(
         }
 
         private fun applyFinishedImageUi(item: ChatMessage.ImageResult, path: String, bitmap: Bitmap?) {
+            val videoPath = item.videoPath
+            val isVideo = videoPath != null
+            val available = bitmap != null && (!isVideo || File(videoPath!!).exists())
             ivResult.setImageBitmap(bitmap)
-            val available = bitmap != null
             ivResult.visibility = if (available) View.VISIBLE else View.GONE
+            ivVideoPlay.visibility = if (available && isVideo) View.VISIBLE else View.GONE
             tvHint.visibility = if (available) View.VISIBLE else View.GONE
-            // Only a finished picture can be redrawn, and only for a
-            // draw the user asked for: a tool call belongs to the model
+            tvHint.text = itemView.context.getString(
+                if (isVideo) R.string.video_result_hint else R.string.image_result_hint
+            )
+            // Only a finished result can be redrawn, and only for a
+            // generation the user asked for: a tool call belongs to the model
             // turn that asked for it.
             tvReseed.visibility =
                 if (available && !item.requestedByModel && onImageReseed != null) View.VISIBLE else View.GONE
             tvReseed.setOnClickListener { onImageReseed?.invoke(item.id) }
-            // Tap opens the picture full screen, long-press offers to
-            // save it; both are also reachable from the viewer.
-            ivResult.setOnClickListener { if (available) onImageClick?.invoke(path) }
-            ivResult.setOnLongClickListener {
-                if (available) onImageLongClick?.invoke(path)
-                available
+            // Tap opens the picture full screen (or plays the clip); long-press
+            // offers to save a picture.
+            val open: () -> Unit = {
+                if (available) {
+                    if (videoPath != null) onVideoClick?.invoke(videoPath) else onImageClick?.invoke(path)
+                }
             }
-            tvHint.setOnClickListener { if (available) onImageClick?.invoke(path) }
+            ivResult.setOnClickListener { open() }
+            ivVideoPlay.setOnClickListener { open() }
+            ivResult.setOnLongClickListener {
+                if (available && videoPath == null) onImageLongClick?.invoke(path)
+                available && videoPath == null
+            }
+            tvHint.setOnClickListener { open() }
         }
 
         fun bind(item: ChatMessage.ImageResult) {
@@ -705,6 +726,7 @@ class ChatAdapter(
                     tvError.visibility = View.GONE
                     tvHint.visibility = View.GONE
                     tvReseed.visibility = View.GONE
+                    ivVideoPlay.visibility = View.GONE
                     updateProgress(item.id, item.progress, item.stage)
                     val preview = item.previewBitmap
                     if (preview != null) {
@@ -726,6 +748,7 @@ class ChatAdapter(
                     boundPath = null
                     layoutProgress.visibility = View.GONE
                     ivResult.visibility = View.GONE
+                    ivVideoPlay.visibility = View.GONE
                     tvHint.visibility = View.GONE
                     tvReseed.visibility = View.GONE
                     tvError.visibility = View.VISIBLE
@@ -744,6 +767,7 @@ class ChatAdapter(
                         boundPath = null
                         ivResult.setImageDrawable(null)
                         ivResult.visibility = View.GONE
+                        ivVideoPlay.visibility = View.GONE
                         tvHint.visibility = View.GONE
                         tvReseed.visibility = View.GONE
                         return
@@ -758,6 +782,7 @@ class ChatAdapter(
                         boundPath = path
                         ivResult.setImageDrawable(null)
                         ivResult.visibility = View.GONE
+                        ivVideoPlay.visibility = View.GONE
                         tvHint.visibility = View.GONE
                         tvReseed.visibility = View.GONE
                         imageDecodeExecutor.execute {
@@ -1295,6 +1320,7 @@ class ChatAdapter(
                             // disappears (which decides GONE vs VISIBLE).
                             (oldItem.previewBitmap != null) == (newItem.previewBitmap != null) &&
                             oldItem.pngPath == newItem.pngPath &&
+                            oldItem.videoPath == newItem.videoPath &&
                             oldItem.error == newItem.error &&
                             oldItem.paramsText == newItem.paramsText &&
                             oldItem.elapsedMs == newItem.elapsedMs

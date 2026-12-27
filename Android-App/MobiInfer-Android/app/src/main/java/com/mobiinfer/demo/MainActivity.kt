@@ -4,9 +4,12 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
 import android.content.res.Configuration
+import android.graphics.Bitmap
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.os.Looper
 import android.os.SystemClock
 import android.text.Editable
@@ -56,6 +59,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.FileOutputStream
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : AppCompatActivity() {
@@ -538,6 +543,7 @@ class MainActivity : AppCompatActivity() {
             cancelImageJob()
         }
         chatAdapter.setOnImageClick { path -> ImageViewer.show(this, path) }
+        chatAdapter.setOnVideoClick { path -> VideoPlayerActivity.show(this, path) }
         chatAdapter.setOnImageLongClick { path -> ImageViewer.saveToGallery(this, path) }
         chatAdapter.setOnImageReseed { id -> reseedImageGeneration(id) }
         chatAdapter.setOnImageErrorClick { message ->
@@ -1628,8 +1634,9 @@ class MainActivity : AppCompatActivity() {
             btnDocument.isEnabled = false
             clearAttachedDocument()
             clearStagedImage()
-            etInput.setHint(R.string.image_prompt_hint)
-            etInput.contentDescription = getString(R.string.image_prompt_hint)
+            val hintRes = if (model.isVideoModel) R.string.video_prompt_hint else R.string.image_prompt_hint
+            etInput.setHint(hintRes)
+            etInput.contentDescription = getString(hintRes)
         } else {
             btnDocument.visibility = View.VISIBLE
             btnDocument.isEnabled = etInput.isEnabled
@@ -1654,11 +1661,25 @@ class MainActivity : AppCompatActivity() {
     private fun reseedImageGeneration(itemId: Long) {
         val previous = messages.firstOrNull { it.id == itemId } as? ChatMessage.ImageResult ?: return
         val ctx = applicationContext
-        val model = LlamaEngine.getSelectedModel(ctx)
         if (imageJob?.isActive == true) {
             Toast.makeText(this, R.string.image_generating, Toast.LENGTH_SHORT).show()
             return
         }
+        val previousVideoModelId = previous.videoModelId
+        if (previous.videoPath != null || previousVideoModelId != null) {
+            val videoModel = previousVideoModelId?.let {
+                ModelInfo.findModelFor(it, LlamaEngine.getActiveBackend(), includeRetired = true)
+            } ?: LlamaEngine.getSelectedModel(ctx)
+            if (!videoModel.isVideoModel) return
+            val newSeed = (previous.seedUsed ?: System.nanoTime()).let { old ->
+                var s = old
+                while (s == old) s = (Math.random() * 1_000_000_000L).toLong()
+                s
+            }
+            beginVideoGeneration(previous.prompt, videoModel, seed = newSeed, addUserMessage = false)
+            return
+        }
+        val model = LlamaEngine.getSelectedModel(ctx)
         val fresh = imageStackCoordinator.currentImageRequest(previous.prompt, model)
         beginImageGeneration(
             previous.prompt,
@@ -1672,6 +1693,15 @@ class MainActivity : AppCompatActivity() {
         model: ModelInfo = requestOverride?.model ?: LlamaEngine.getSelectedModel(applicationContext)
     ) {
         val ctx = applicationContext
+        if (model.isVideoModel) {
+            beginVideoGeneration(
+                prompt = prompt,
+                model = model,
+                seed = requestOverride?.seed ?: -1L,
+                addUserMessage = requestOverride == null,
+            )
+            return
+        }
         if (!LlamaEngine.modelsExist(ctx, model)) {
             beginModelFlow(prompt, requestOverride)
             return
@@ -1810,7 +1840,8 @@ class MainActivity : AppCompatActivity() {
         prompt: String,
         requestedByModel: Boolean,
         beforeId: Long? = null,
-        imageModelName: String? = null
+        imageModelName: String? = null,
+        videoModelId: String? = null
     ): Long {
         val id = messageIdCounter++
         val result = ChatMessage.ImageResult(
@@ -1822,7 +1853,8 @@ class MainActivity : AppCompatActivity() {
             requestedByModel = requestedByModel,
             progress = 0f,
             stage = getString(R.string.image_stage_loading),
-            imageModelName = imageModelName
+            imageModelName = imageModelName,
+            videoModelId = videoModelId
         )
         val at = beforeId?.let { anchor -> messages.indexOfFirst { it.id == anchor } } ?: -1
         if (at >= 0) messages.add(at, result) else messages.add(result)
@@ -1987,6 +2019,371 @@ class MainActivity : AppCompatActivity() {
         messages[index] = current.copy(isGenerating = false, error = reason, previewBitmap = null)
         submitMessages(scrollToEnd = true)
         persistCurrentConversation()
+    }
+
+    // ------------------------------------------------------------------
+    // Chat-mode video generation (selected model is a Wan checkpoint)
+    // ------------------------------------------------------------------
+
+    private fun beginVideoGeneration(
+        prompt: String,
+        model: ModelInfo,
+        seed: Long = -1L,
+        addUserMessage: Boolean = true,
+    ) {
+        val ctx = applicationContext
+        if (!LlamaEngine.modelsExist(ctx, model)) {
+            beginModelFlow(prompt)
+            return
+        }
+        if (isInlineDownloading || isInlineModelLoad) {
+            Toast.makeText(this, R.string.toast_please_wait_model, Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (imageJob?.isActive == true) {
+            Toast.makeText(this, R.string.image_generating, Toast.LENGTH_SHORT).show()
+            return
+        }
+        val spec = runCatching { ChatVideoSpecs.forModel(model) }.getOrNull() ?: return
+        val ditPath = ModelStorage.modelPath(ctx, model)
+        val t5Path = ModelStorage.imageTextEncoderPath(ctx, model)
+        val decoderPath = ModelStorage.imageVaePath(ctx, model)
+        if (t5Path == null || decoderPath == null) {
+            Toast.makeText(this, getString(R.string.video_failed, "model accessory files missing"), Toast.LENGTH_LONG).show()
+            return
+        }
+
+        etInput.text = null
+        etInput.clearFocus()
+        (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager)
+            .hideSoftInputFromWindow(etInput.windowToken, 0)
+        collapseAppBar()
+        cancelBottomSettleAnchor()
+        autoFollowStreaming = true
+        cancelActiveGeneration()
+
+        if (addUserMessage) {
+            val userMsgId = messageIdCounter++
+            messages.add(
+                ChatMessage.UserMessage(
+                    id = userMsgId,
+                    text = prompt,
+                    isImagePrompt = true
+                )
+            )
+        }
+        val resultId = addImageResultPlaceholder(
+            prompt = prompt,
+            requestedByModel = false,
+            imageModelName = model.displayName,
+            videoModelId = model.id,
+        )
+        submitMessages(scrollToEnd = true)
+        persistCurrentConversation()
+        enableInput(false)
+
+        val vaePath = if (spec.usesTae) null else decoderPath
+        val taesdPath = if (spec.usesTae) decoderPath else null
+        val useNpu = ModelInfo.deviceHexArchNumber() != null || LlamaEngine.getActiveBackend().isHexagonNpu
+        val computeLabel = if (useNpu) "NPU" else "CPU"
+        val token = ++imageGenerationToken
+        imageJob = imageWorkScope.launch {
+            val startNs = SystemClock.elapsedRealtime()
+            var engine: ImageEngine? = null
+            var completed = false
+            try {
+                val imgEngine = ImageEngine.getInstance(ctx)
+                engine = imgEngine
+                val reusable = imageStackCoordinator.loadedImageModelId == model.id &&
+                    imgEngine.isLoaded && imgEngine.state.value !is ImageState.Error
+                if (!reusable) {
+                    withContext(Dispatchers.IO) {
+                        LlamaEngine.getInstanceOrNull()?.let { llama ->
+                            if (llama.isModelLoaded) {
+                                withContext(NonCancellable) { llama.unloadModel() }
+                            }
+                        }
+                        imgEngine.destroyIfLoaded()
+                    }
+                    if (token != imageGenerationToken) return@launch
+                } else {
+                    CriticalLog.log("video", "chat video: reusing resident engine for ${model.id}")
+                }
+
+                updateImageResultProgress(
+                    resultId, 0.02f,
+                    "${getString(if (reusable) R.string.video_generating else R.string.video_stage_loading)} · $computeLabel"
+                )
+                val backendBase = if (useNpu) {
+                    if (spec.usesTae) "diffusion=HTP0,te=cpu,vae=cpu" else "diffusion=HTP0,te=cpu,vae=HTP0"
+                } else "cpu"
+                val backend = DebugProps.backendOverride(backendBase)
+                val negative = getString(R.string.video_default_negative)
+                CriticalLog.log(
+                    "video",
+                    "chat generate start: model=${model.id} prompt_len=${prompt.length} " +
+                        "${spec.defaultWidth}x${spec.defaultHeight} frames=${spec.frames} fps=${spec.fps} " +
+                        "steps=${spec.steps} cfg=${spec.cfg} shift=${spec.flowShift} seed=$seed backend=$backend"
+                )
+                imgEngine.setProgressListener(token, object : ImageEngine.ProgressListener {
+                    override fun onStep(samplePass: Int, stage: Int, step: Int, steps: Int, elapsedMs: Double): Boolean {
+                        if (token != imageGenerationToken) return true
+                        val ratio = if (steps > 0) (step.toFloat() / steps).coerceIn(0f, 1f) else 0f
+                        val (fraction, label) = when (stage) {
+                            ImageEngine.STAGE_LOADING -> 0.02f to getString(R.string.video_stage_loading)
+                            ImageEngine.STAGE_ENCODING -> if (samplePass == 0) {
+                                (0.05f + 0.12f * ratio) to getString(R.string.video_stage_text)
+                            } else {
+                                (0.18f + 0.07f * ratio) to getString(R.string.video_stage_weights)
+                            }
+                            ImageEngine.STAGE_RELOADING -> 0.10f to getString(R.string.video_stage_text)
+                            ImageEngine.STAGE_SAMPLING -> if (steps in 1..64) {
+                                (0.25f + 0.55f * ratio) to
+                                    "${getString(R.string.video_stage_sampling)} ${step.coerceAtMost(steps)}/$steps"
+                            } else {
+                                0.85f to getString(R.string.video_stage_vae)
+                            }
+                            ImageEngine.STAGE_DECODING -> 0.90f to getString(R.string.video_stage_vae)
+                            else -> 0.25f to getString(R.string.video_generating)
+                        }
+                        runOnUiThread {
+                            if (token == imageGenerationToken) {
+                                updateImageResultProgress(resultId, fraction, label)
+                            }
+                        }
+                        return true
+                    }
+
+                    override fun onPreview(samplePass: Int, step: Int, width: Int, height: Int, rgb: ByteArray) = Unit
+                })
+
+                val loadStart = SystemClock.elapsedRealtime()
+                if (!reusable) {
+                    val loaded = withContext(Dispatchers.IO) {
+                        imgEngine.loadModel(
+                            diffusionModelPath = ditPath,
+                            vaePath = vaePath,
+                            taesdPath = taesdPath,
+                            t5xxlPath = t5Path,
+                            backend = backend
+                        )
+                    }
+                    if (token != imageGenerationToken) return@launch
+                    if (!loaded) {
+                        failImageResult(resultId, getString(R.string.video_failed, imgEngine.lastError ?: "loadModel failed"))
+                        return@launch
+                    }
+                    imageStackCoordinator.adoptLoadedEngine(imgEngine, model.id)
+                    CriticalLog.log("video", "chat video model loaded in ${SystemClock.elapsedRealtime() - loadStart} ms (backend=$backend)")
+                }
+
+                val rawFile = File(ctx.cacheDir, "${spec.filePrefix}_${resultId}_frames.rgb")
+                val genStart = SystemClock.elapsedRealtime()
+                val result = withContext(NonCancellable) {
+                    imgEngine.generateVideo(
+                        prompt = prompt,
+                        negativePrompt = negative,
+                        width = spec.defaultWidth,
+                        height = spec.defaultHeight,
+                        frameCount = spec.frames,
+                        fps = spec.fps,
+                        steps = spec.steps,
+                        cfg = spec.cfg,
+                        flowShift = spec.flowShift,
+                        seed = seed,
+                        sampleMethod = spec.sampleMethod,
+                        vaeTiling = !spec.usesTae,
+                        rawPath = rawFile.absolutePath
+                    )
+                }
+                if (token != imageGenerationToken) {
+                    rawFile.delete()
+                    return@launch
+                }
+                if (result == null) {
+                    rawFile.delete()
+                    failImageResult(resultId, getString(R.string.video_failed, imgEngine.lastError ?: "generateVideo failed"))
+                    return@launch
+                }
+                CriticalLog.log(
+                    "video",
+                    "chat Wan frames generated in ${SystemClock.elapsedRealtime() - genStart} ms: " +
+                        "${result.width}x${result.height} x${result.frameCount} seed=${result.seed}"
+                )
+                updateImageResultProgress(resultId, 0.95f, getString(R.string.video_stage_mp4))
+                val movieDir = ctx.getExternalFilesDir(Environment.DIRECTORY_MOVIES) ?: ctx.filesDir
+                val mp4 = File(movieDir, "${spec.filePrefix}_${System.currentTimeMillis()}.mp4")
+                val encoded = withContext(Dispatchers.IO) {
+                    VideoMp4Encoder.encode(
+                        result.rawPath, result.width, result.height, result.frameCount, result.fps, mp4.absolutePath
+                    )
+                }
+                val thumbPath = withContext(Dispatchers.IO) {
+                    saveVideoThumbnail(ctx, mp4.absolutePath, result.rawPath, result.width, result.height)
+                }
+                rawFile.delete()
+                if (token != imageGenerationToken) return@launch
+                if (!encoded || !mp4.isFile || mp4.length() == 0L) {
+                    failImageResult(resultId, getString(R.string.video_failed, "MP4 encode failed"))
+                    return@launch
+                }
+                val drawMs = SystemClock.elapsedRealtime() - startNs
+                finishVideoResult(resultId, mp4.absolutePath, thumbPath, spec, result.seed, drawMs)
+                completed = true
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Video generation failed", e)
+                if (token == imageGenerationToken) {
+                    failImageResult(resultId, getString(R.string.video_failed, e.message ?: e.javaClass.simpleName))
+                }
+            } finally {
+                engine?.setProgressListener(token, null)
+                if (token == imageGenerationToken) {
+                    enableInput(true)
+                }
+                imageJob = null
+                if (!completed) {
+                    // A failed or cancelled draw leaves the resident checkpoint
+                    // in an unknown state; drop it so the next attempt reloads.
+                    withContext(NonCancellable + Dispatchers.IO) {
+                        runCatching { engine?.destroyIfLoaded() }
+                    }
+                    imageStackCoordinator.releaseImageEngine()
+                }
+                imageStackCoordinator.releaseImageEngineIfPending()
+            }
+        }
+    }
+
+    private fun updateImageResultProgress(id: Long, fraction: Float, label: String) {
+        val index = messages.indexOfFirst { it.id == id }
+        if (index < 0) return
+        val current = messages[index] as? ChatMessage.ImageResult ?: return
+        if (!current.isGenerating) return
+        if (current.stage == label && current.progress == fraction) return
+        val updated = current.copy(progress = fraction, stage = label)
+        messages[index] = updated
+        chatAdapter.updateImageItem(updated, messages.toList())
+    }
+
+    private fun saveVideoThumbnail(
+        ctx: android.content.Context,
+        mp4Path: String,
+        rawPath: String,
+        width: Int,
+        height: Int,
+    ): String? {
+        val out = ImageOutput.newOutputFile(ctx)
+        try {
+            val retriever = MediaMetadataRetriever()
+            try {
+                retriever.setDataSource(mp4Path)
+                val frame = retriever.getFrameAtTime(0L) ?: retriever.frameAtTime
+                if (frame != null) {
+                    FileOutputStream(out).use { stream ->
+                        frame.compress(Bitmap.CompressFormat.PNG, 100, stream)
+                    }
+                    return out.absolutePath
+                }
+            } finally {
+                runCatching { retriever.release() }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "MediaMetadataRetriever thumbnail failed", e)
+        }
+        // Fallback: build the poster from the raw RGB24 first frame.
+        return try {
+            val raw = File(rawPath)
+            val frameBytes = width * height * 3
+            if (!raw.isFile || raw.length() < frameBytes) {
+                runCatching { out.delete() }
+                return null
+            }
+            val bytes = ByteArray(frameBytes)
+            raw.inputStream().use { it.read(bytes) }
+            val pixels = IntArray(width * height)
+            var p = 0
+            for (i in pixels.indices) {
+                val r = bytes[p++].toInt() and 0xFF
+                val g = bytes[p++].toInt() and 0xFF
+                val b = bytes[p++].toInt() and 0xFF
+                pixels[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+            }
+            val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+            bitmap.setPixels(pixels, 0, width, 0, 0, width, height)
+            FileOutputStream(out).use { stream ->
+                bitmap.compress(Bitmap.CompressFormat.PNG, 100, stream)
+            }
+            bitmap.recycle()
+            out.absolutePath
+        } catch (e: Exception) {
+            Log.w(TAG, "Raw-frame thumbnail failed", e)
+            runCatching { out.delete() }
+            null
+        }
+    }
+
+    private fun finishVideoResult(
+        id: Long,
+        mp4Path: String,
+        thumbPath: String?,
+        spec: ChatVideoSpec,
+        seed: Long,
+        elapsedMs: Long,
+    ) {
+        val cfgStr = String.format(Locale.US, "%.1f", spec.cfg)
+        val paramsText = getString(
+            R.string.video_result_params,
+            spec.defaultWidth,
+            spec.defaultHeight,
+            spec.frames,
+            spec.fps,
+            spec.steps,
+            cfgStr,
+            seed,
+        )
+        val index = messages.indexOfFirst { it.id == id }
+        if (index < 0) {
+            val conversationId = currentConversationId ?: return
+            imageWorkScope.launch(ConversationStore.ioDispatcher + NonCancellable) {
+                runCatching {
+                    val saved = ConversationStore.load(applicationContext, conversationId)
+                    if (saved.any { it is ChatMessage.ImageResult && it.id == id }) return@runCatching
+                    val result = ChatMessage.ImageResult(
+                        id = id,
+                        prompt = "",
+                        pngPath = thumbPath,
+                        paramsText = paramsText,
+                        isGenerating = false,
+                        requestedByModel = false,
+                        seedUsed = seed,
+                        progress = 1f,
+                        elapsedMs = elapsedMs,
+                        videoPath = mp4Path,
+                        videoModelId = spec.modelId,
+                    )
+                    ConversationStore.save(applicationContext, conversationId, saved + result)
+                }
+            }
+            return
+        }
+        val current = messages[index] as? ChatMessage.ImageResult ?: return
+        messages[index] = current.copy(
+            pngPath = thumbPath,
+            videoPath = mp4Path,
+            paramsText = paramsText,
+            isGenerating = false,
+            error = null,
+            seedUsed = seed,
+            previewBitmap = null,
+            elapsedMs = elapsedMs,
+        )
+        submitMessages(scrollToEnd = true)
+        persistCurrentConversationThen {
+            runOnUiThread { refreshConversationList() }
+            imageStackCoordinator.pruneUnusedImages()
+        }
     }
 
     // ------------------------------------------------------------------

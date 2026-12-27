@@ -25,6 +25,12 @@
 #include "matmul-ops.h"
 #include "htp-vtcm.h"
 
+// nightmare (dit/115): the INT8 HMX 2D matmul (matmul-w8a8.c)
+int hmx_w8a8_mm_2d_f32(struct htp_context * ctx, float * dst, const float * bias, uint32_t bias_stride,
+                       const float * act, const uint8_t * weight, int m, int k, int n, int act_stride,
+                       int weight_stride, int weight_type, int dst_stride, int dst_cols,
+                       const struct htp_mm_kernel_params * kparams, float output_scale, const float * channel_scales);
+
 typedef struct {
     float        *dst;
     dma_addr_t    bias_addr;
@@ -3839,6 +3845,19 @@ static int hmx_mm_op_matmul(struct htp_ops_context * octx, const struct htp_mm_k
     float       * dst_ptr = (float *) dst->data + m_start * dst_stride;
     // byte offset, act_stride is in activation elements (F16 or F32)
     const dma_addr_t act_addr = act->data + (size_t) m_start * act_stride * act_elem_size;
+
+    if (kparams->kernel_type == HTP_MM_KERNEL_HMX_W8A8_2D) {
+        const int r = hmx_w8a8_mm_2d_f32(octx->ctx, dst_ptr,
+                                         src2 ? (const float *) (uintptr_t) src2_addr : NULL, src2_stride,
+                                         (const float *) (uintptr_t) act_addr, (const uint8_t *) src0->data,
+                                         m_rows, k, n, act_stride, (int) src0->nb[1], (int) src0->type, dst_stride,
+                                         (int) dst->ne[0], kparams, 1.0f, NULL);
+        if (r != 0) {
+            FARF(ERROR, "HMX W8A8 matmul failed (ret=%d)\n", r);
+            return HTP_STATUS_INTERNAL_ERR;
+        }
+        return HTP_STATUS_OK;
+    }
 
     int ret = -1;
     const int n_threads = kparams->n_threads;

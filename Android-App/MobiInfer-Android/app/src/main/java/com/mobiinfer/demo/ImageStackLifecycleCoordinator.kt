@@ -70,6 +70,13 @@ internal class ImageStackLifecycleCoordinator(
     val isGenerating: Boolean
         get() = imageEngine?.isGenerating == true
 
+    /** Records an engine+checkpoint loaded outside [prepareImageEngine] (chat video mode). */
+    fun adoptLoadedEngine(engine: ImageEngine, modelId: String) {
+        imageEngine = engine
+        isImageModelLoaded = true
+        loadedImageModelId = modelId
+    }
+
     fun markDrawStarted() {
         lastImageStartAt = SystemClock.elapsedRealtime()
     }
@@ -88,11 +95,16 @@ internal class ImageStackLifecycleCoordinator(
         )
     }
 
-    /** Image checkpoint the tool uses: the selected one if image, else the default Q4 model. */
+    /** Image checkpoint the tool uses: the selected one if image, else the default Q4_0 model. */
     fun imageModelForTool(): ModelInfo {
-        val selected = LlamaEngine.getSelectedModel(activity.applicationContext)
+        val ctx = activity.applicationContext
+        val selected = LlamaEngine.getSelectedModel(ctx)
         if (selected.isImage) return selected
-        return ModelInfo.AVAILABLE_MODELS.firstOrNull { it.id == ModelInfo.DEFAULT_IMAGE_MODEL_ID }
+        val offered = ModelInfo.availableModelsFor(LlamaEngine.getActiveBackend())
+            .filter { it.isImage && !it.isVideoModel }
+        return offered.firstOrNull { it.id == ModelInfo.DEFAULT_IMAGE_MODEL_ID }
+            ?: offered.firstOrNull()
+            ?: ModelInfo.AVAILABLE_MODELS.firstOrNull { it.id == ModelInfo.DEFAULT_IMAGE_MODEL_ID }
             ?: ModelInfo.AVAILABLE_MODELS.first { it.isImage }
     }
 
@@ -207,7 +219,8 @@ internal class ImageStackLifecycleCoordinator(
                     vaePath = LlamaEngine.imageVaePath(ctx, imageModel),
                     tokenizerPath = LlamaEngine.imageTokenizerPath(ctx, imageModel),
                     nThreads = 0,
-                    backend = "diffusion=HTP0,te=HTP0,vae=HTP0",
+                    backend = DebugProps.backendOverride("diffusion=HTP0,te=HTP0,vae=HTP0"),
+                    llmVisionPath = LlamaEngine.imageVisionPath(ctx, imageModel),
                 )
             }
         } finally {

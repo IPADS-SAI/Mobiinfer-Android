@@ -227,6 +227,9 @@ object ModelStorage {
     fun imageTokenizerPath(context: Context, model: ModelInfo): String? =
         imageExtraPath(context, model, 2)
 
+    fun imageVisionPath(context: Context, model: ModelInfo): String? =
+        imageExtraPath(context, model, 3)
+
     private fun imageExtraPath(context: Context, model: ModelInfo, index: Int): String? {
         val name = model.extraFiles.getOrNull(index) ?: return null
         return extraFilePath(context, name).absolutePath
