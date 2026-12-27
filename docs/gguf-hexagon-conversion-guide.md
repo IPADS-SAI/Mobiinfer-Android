@@ -233,7 +233,9 @@ For **full-resident 1-split identity mode** (when `W == n_expert`, e.g., `MiniCP
 ## Experimental integer HMX prefill
 
 Integer HMX is off by default. To try it on tiled Hexagon weights, set the
-options before the backend loads. Use matching host and DSP libraries.
+options before the backend loads. Deploy the Android host library and DSP
+libraries together. Both must support Hexagon interface ABI version 10, even
+when integer HMX is disabled. The GGUF and tiled weight formats are unchanged.
 
 ```sh
 export GGML_HEXAGON_INT_HMX=auto

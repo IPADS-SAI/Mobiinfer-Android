@@ -240,7 +240,9 @@ enum htp_op_flags {
 // host<->skel wire contract changes (IDL methods, opcodes, descriptors, etc.).
 // Version 8: add HTP_TYPE_IQ2_NL_G16 (45), HTP_TYPE_IQ3_NL_G16 (46), HTP_TYPE_IQ5_NL_G16 (47).
 // Version 9: add HTP_TYPE_Q5_0 (6) and HTP_TYPE_Q5_1 (7).
-#define HTP_IFACE_ABI_VERSION 9
+// Version 10: matmul uses two former padding bytes for INT HMX and FWHT.
+// A v9 DSP would silently execute FP16 under an integer KV snapshot key.
+#define HTP_IFACE_ABI_VERSION 10
 
 // stop() returns this when compute/queue teardown succeeded but one or more DSP
 // mappings could not be unmapped; the context is kept for a close() retry.
