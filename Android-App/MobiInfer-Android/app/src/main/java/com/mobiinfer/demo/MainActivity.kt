@@ -745,7 +745,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun setupRecyclerView() {
         chatAdapter = ChatAdapter(
-            MarkdownRenderer.create(this),
+            markwon = MarkdownRenderer.create(this),
+            streamingMarkwon = MarkdownRenderer.createStreaming(this),
             onStreamingRender = ::followStreamingIfAtBottom,
         )
         lifecycleScope.launch {
@@ -808,7 +809,24 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        recyclerChat.layoutManager = LinearLayoutManager(this)
+        // Prevent focused selectable TextViews inside chat bubbles from hijacking
+        // RecyclerView scroll position via bringPointIntoView() during token updates.
+        recyclerChat.layoutManager = object : LinearLayoutManager(this) {
+            override fun requestChildRectangleOnScreen(
+                parent: RecyclerView,
+                child: View,
+                rect: android.graphics.Rect,
+                immediate: Boolean,
+                focusedChildVisible: Boolean,
+            ): Boolean = false
+
+            override fun requestChildRectangleOnScreen(
+                parent: RecyclerView,
+                child: View,
+                rect: android.graphics.Rect,
+                immediate: Boolean,
+            ): Boolean = false
+        }
         recyclerChat.adapter = chatAdapter
         (recyclerChat.itemAnimator as? androidx.recyclerview.widget.SimpleItemAnimator)?.supportsChangeAnimations = false
         scrollAnchorController.attachScrollListener(recyclerChat)
