@@ -48,6 +48,9 @@ object LocalServerChatClient {
     const val PATH_VISION_PREWARM = "/v1/internal/vision/prewarm"
     const val HEADER_CLIENT = "X-MobiInfer-Client"
     const val CLIENT_APP_VALUE = "app"
+    const val TOOL_CHOICE_NONE = "none"
+    const val TOOL_CHOICE_AUTO = "auto"
+    const val TOOL_CHOICE_REQUIRED = "required"
 
     const val DEFAULT_CONNECT_TIMEOUT_MS = 3_000
     const val DEFAULT_STREAM_READ_TIMEOUT_MS = 120_000
@@ -121,6 +124,7 @@ object LocalServerChatClient {
         val maxTokens: Int? = null,
         val enableThinking: Boolean? = null,
         val toolsRawJson: String? = null,
+        val toolChoice: String? = null,
         val sampling: SamplingOptions = SamplingOptions(),
         val includeUsage: Boolean = true,
         val mobiProgress: Boolean = true,
@@ -253,6 +257,18 @@ object LocalServerChatClient {
             val parsedTools = MinimalJson.parse(toolsJson)
             require(parsedTools is List<*>) { "toolsRawJson must be a valid JSON array" }
             sb.append(",\"tools\":").append(toolsJson)
+        }
+
+        val toolChoice = request.toolChoice?.trim()?.takeIf { it.isNotEmpty() }
+        if (toolChoice != null) {
+            require(
+                toolChoice == TOOL_CHOICE_NONE ||
+                    toolChoice == TOOL_CHOICE_AUTO ||
+                    toolChoice == TOOL_CHOICE_REQUIRED
+            ) {
+                "Unsupported toolChoice '$toolChoice' (expected none, auto, or required)"
+            }
+            appendJsonField(sb, "tool_choice", toolChoice)
         }
 
         val thinking = request.enableThinking

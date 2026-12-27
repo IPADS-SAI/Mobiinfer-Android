@@ -37,7 +37,7 @@ internal class LlamaVisionPrefillCoordinator(
     private val hasPendingNativeVideoPrefill: () -> Boolean,
     private val setPendingNativeVideoPrefill: (Boolean) -> Unit,
     private val isNativeHistorySyncedWithBridge: () -> Boolean,
-    private val syncBridgeHistoryToNativeLocked: () -> Unit,
+    private val syncBridgeHistoryToNativeLocked: (Boolean) -> Boolean,
     private val setImageTokenLimitsNative: (Int, Int) -> Unit,
     private val setImageMaxSliceNumsNative: (Int) -> Unit,
     private val prefillImageNative: (ByteArray, Int) -> Int,
@@ -121,6 +121,7 @@ internal class LlamaVisionPrefillCoordinator(
         rawRgbBytes: ByteArray?,
         rawRgbWidth: Int,
         rawRgbHeight: Int,
+        replayableImageData: ByteArray? = null,
     ) = withContext(llamaDispatcher) {
         check(isMmprojLoaded()) { "Vision model not loaded!" }
         val state = currentState()
@@ -159,7 +160,23 @@ internal class LlamaVisionPrefillCoordinator(
         Log.i(TAG, "Prefilling image...")
         setState(LlamaState.PrefillingImage)
 
+        if (!skipNativePrefill &&
+            !loadedMoe &&
+            !denseEmbedded &&
+            !isNativeHistorySyncedWithBridge() &&
+            serverFirstBridge.hasCommittedTurns() &&
+            isNativeLoaded() &&
+            !isNativeCallTimedOut()
+        ) {
+            syncBridgeHistoryToNativeLocked(true)
+        }
+
         if (useDirectRgb) {
+            val replayBytes = replayableImageData?.takeIf { it.isNotEmpty() }
+                ?: imageData.takeIf { it.isNotEmpty() }
+            if (replayBytes != null) {
+                serverFirstBridge.addPendingImage(replayBytes)
+            }
             val result = prefillImageRgbNative(rawRgbBytes!!, rawRgbWidth, rawRgbHeight)
             if (result != 0) {
                 serverFirstBridge.clearPendingImages()
@@ -212,7 +229,7 @@ internal class LlamaVisionPrefillCoordinator(
                 !isNativeHistorySyncedWithBridge() &&
                 serverFirstBridge.hasCommittedTurns()
             ) {
-                syncBridgeHistoryToNativeLocked()
+                syncBridgeHistoryToNativeLocked(false)
             }
             if (needSliceOverride) {
                 Log.i(TAG, "Temporarily forcing image_max_slice_nums=1 for video frames")

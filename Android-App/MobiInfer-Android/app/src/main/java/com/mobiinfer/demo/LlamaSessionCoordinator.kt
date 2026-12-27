@@ -292,20 +292,56 @@ internal class LlamaSessionCoordinator(
         Log.i(TAG, "Restored conversation: ${turns.size} turns, ${payload.images.size} images")
     }
 
-    fun syncBridgeHistoryToNativeLocked() {
-        val textTurns = serverFirstBridge.snapshotTextTurnsForNativeSync()
-        if (textTurns.isEmpty()) {
+    fun syncBridgeHistoryToNativeLocked(forceEmptySync: Boolean = false): Boolean {
+        val snapshot = serverFirstBridge.snapshotTurnsForNativeSync()
+        if (snapshot.roles.isEmpty() && !forceEmptySync) {
             setNativeHistorySyncedWithBridge(true)
-            return
+            return false
         }
-        val roles = Array(textTurns.size) { textTurns[it].first }
-        val texts = Array(textTurns.size) { textTurns[it].second }
-        val counts = IntArray(textTurns.size) { 0 }
-        val rc = restoreHistoryNative(roles, texts, counts, emptyArray())
+        if (snapshot.skippedImageCount > 0) {
+            Log.w(
+                TAG,
+                "syncBridgeHistoryToNativeLocked: skipped ${snapshot.skippedImageCount} image(s) due to decode/budget bounds",
+            )
+        }
+        val rc = try {
+            restoreHistoryNative(snapshot.roles, snapshot.texts, snapshot.imageCounts, snapshot.images)
+        } catch (e: OutOfMemoryError) {
+            Log.e(
+                TAG,
+                "syncBridgeHistoryToNativeLocked: OOM syncing ${snapshot.images.size} image(s); retrying text-only fallback",
+                e,
+            )
+            if (snapshot.images.isNotEmpty()) {
+                try {
+                    restoreHistoryNative(
+                        snapshot.roles,
+                        snapshot.texts,
+                        IntArray(snapshot.roles.size),
+                        emptyArray(),
+                    )
+                } catch (fallbackErr: RuntimeException) {
+                    Log.e(TAG, "syncBridgeHistoryToNativeLocked: text-only fallback also failed", fallbackErr)
+                    -1
+                } catch (fallbackOom: OutOfMemoryError) {
+                    Log.e(TAG, "syncBridgeHistoryToNativeLocked: text-only fallback OOM", fallbackOom)
+                    -1
+                }
+            } else {
+                -1
+            }
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "syncBridgeHistoryToNativeLocked: restoreHistory threw", e)
+            -1
+        }
         if (rc != 0) {
-            Log.w(TAG, "Failed to sync bridge text history back to native (code=$rc)")
-        } else {
-            setNativeHistorySyncedWithBridge(true)
+            Log.w(
+                TAG,
+                "Failed to sync bridge history back to native (code=$rc, turns=${snapshot.roles.size}, images=${snapshot.images.size})",
+            )
+            return false
         }
+        setNativeHistorySyncedWithBridge(true)
+        return true
     }
 }

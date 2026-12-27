@@ -22,6 +22,7 @@ import java.util.concurrent.atomic.AtomicReference
  */
 internal class LlamaGenerationCoordinator(
     private val serverFirstBridge: ServerFirstChatBridge,
+    private val nativeHistorySyncState: ServerFirstChatBridge.NativeHistorySyncState,
     private val activeServerStreamJob: AtomicReference<Job?>,
     private val pendingNativeImages: MutableList<ByteArray>,
     private val lifecycleTracker: SessionLifecycleTracker,
@@ -58,7 +59,7 @@ internal class LlamaGenerationCoordinator(
     private val setLastServerTurnMetrics: (ServerFirstChatBridge.TurnPerformanceMetrics?) -> Unit,
     private val readNativeDiagnosticsSafe: () -> ServerRequestDiagnostics?,
     private val syncVisionTokenLimitsIfNeeded: suspend () -> Unit,
-    private val syncBridgeHistoryToNativeLocked: () -> Unit,
+    private val syncBridgeHistoryToNativeLocked: (Boolean) -> Boolean,
     private val prefillNativeImage: (ByteArray) -> Int,
     private val processUserPromptNative: (String, Int) -> Int,
     private val generateNextTokenNative: () -> String?,
@@ -344,6 +345,7 @@ internal class LlamaGenerationCoordinator(
                 toolCalls = completed?.toolCalls.orEmpty(),
             )
             setNativeHistorySyncedWithBridge(false)
+            nativeHistorySyncState.onServerFirstTurnCommitted()
             setState(LlamaState.ModelReady)
         } catch (e: CancellationException) {
             Log.i(TAG, "Loopback SSE generation cancelled.")
@@ -365,6 +367,7 @@ internal class LlamaGenerationCoordinator(
                 assistantContent = formatter.accumulatedContent(),
             )
             setNativeHistorySyncedWithBridge(false)
+            nativeHistorySyncState.onServerFirstTurnCommitted()
             setState(LlamaState.ModelReady)
             throw e
         } catch (e: Exception) {
@@ -396,6 +399,150 @@ internal class LlamaGenerationCoordinator(
             } else {
                 Log.e(TAG, "Error during loopback SSE generation!", e)
                 CriticalLog.log("llama", "loopback generation failed (model=$modelId): ${e.message}")
+                setState(LlamaState.Error(e))
+            }
+            throw e
+        } finally {
+            adpfHint.endInference()
+            setPrefillProgress(null)
+            onInferenceFinished()
+            localApiCoordinator.consumePendingSilentLoopbackDowngradeLocked()
+        }
+    }
+
+    suspend fun streamToolResultTurn(
+        collector: FlowCollector<String>,
+        toolResults: List<ServerFirstChatBridge.ToolResultEntry>,
+        forceFinalSynthesis: Boolean,
+        predictLength: Int,
+    ) {
+        val activeContextSize = activeContextSize()
+        val effectivePredictLength = ServerFirstChatBridge.resolveChatMaxTokens(
+            contextSize = activeContextSize,
+            explicitPredictLength = predictLength.takeIf { it > 0 },
+        )
+        val modelId = activeModelId()
+        val prepared = serverFirstBridge.buildToolResultTurnRequest(
+            modelId = modelId,
+            toolResults = toolResults,
+            maxTokens = effectivePredictLength,
+            enableThinking = isThinkingEnabled(),
+            temperature = samplingTemperature(),
+            forceFinalSynthesis = forceFinalSynthesis,
+        )
+        val reqSeq = requestDiagnosticsStore.nextSequence()
+        val reqStartNs = System.nanoTime()
+        val lifecycleDelta = lifecycleTracker.consumeForRequest()
+        val kvSnapEnabledPref = isKvSnapshotEnabled()
+        val formatter = ServerFirstChatBridge.StreamChunkFormatter()
+        val completedRef = AtomicReference<LocalServerChatClient.StreamEvent.Completed?>(null)
+        var firstTokenNs = 0L
+        try {
+            onInferenceStarted()
+            adpfHint.beginInference()
+            clearCancelRequested()
+            setPrefillProgress(null)
+            clearReadyForSystemPrompt()
+            setLastServerTurnMetrics(null)
+            setState(LlamaState.Generating)
+            Log.i(TAG, "Streaming structured tool result turn (${toolResults.size} result(s), forceFinal=$forceFinalSynthesis)")
+
+            generateViaLocalServer(
+                port = localApiCoordinator.internalLoopbackPort,
+                token = localApiCoordinator.internalLoopbackToken,
+                request = prepared.request,
+                formatter = formatter,
+                completedOut = completedRef,
+            ).collect { chunk ->
+                if (serverFirstBridge.hasAnyImagesInConversation() && !isVisionLoadedOnServer()) {
+                    setVisionLoadedOnServer(true)
+                }
+                adpfHint.onInferenceProgress()
+                if (isCancelRequested()) throw CancellationException("Generation cancelled")
+                if (firstTokenNs == 0L && chunk.isNotEmpty()) firstTokenNs = System.nanoTime()
+                collector.emit(chunk)
+            }
+            if (isCancelRequested()) throw CancellationException("Generation cancelled")
+
+            val completed = completedRef.get()
+            val metrics = completed?.let {
+                ServerFirstChatBridge.toPerformanceMetrics(
+                    completed = it,
+                    requestedMaxTokens = effectivePredictLength,
+                    contextLimit = activeContextSize,
+                ).also { parsed -> setLastServerTurnMetrics(parsed) }
+            }
+            requestDiagnosticsStore.recordTurn(
+                requestSeq = reqSeq,
+                path = ExecutionPath.SERVER_FIRST,
+                outcome = RequestOutcome.OK,
+                modelId = modelId,
+                backend = activeBackendName(),
+                reqStartNs = reqStartNs,
+                firstTokenNs = firstTokenNs,
+                contextLimit = activeContextSize,
+                kvSnapshotEnabledFallback = kvSnapEnabledPref,
+                lifecycle = lifecycleDelta,
+                serverDiag = completed?.diagnostics ?: readNativeDiagnosticsSafe(),
+                fallbackPromptTotal = metrics?.promptTokensTotal ?: 0,
+                fallbackCachedTokens = metrics?.cachedTokens ?: 0,
+                fallbackEvalTokens = metrics?.prefillTokens ?: 0,
+                fallbackPrefillMs = metrics?.prefillMs ?: 0.0,
+                fallbackDecodeTokens = metrics?.decodeTokens ?: 0,
+                fallbackDecodeMs = metrics?.decodeMs ?: 0.0,
+                fallbackVisionMs = metrics?.visionEncodeMs ?: 0.0,
+                truncationReason = metrics?.truncationReason ?: TruncationReason.NONE,
+            )
+            serverFirstBridge.commitToolResultTurn(
+                prepared = prepared,
+                assistantContent = formatter.accumulatedContent(),
+                toolCalls = completed?.toolCalls.orEmpty(),
+            )
+            setNativeHistorySyncedWithBridge(false)
+            nativeHistorySyncState.onServerFirstTurnCommitted()
+            setState(LlamaState.ModelReady)
+        } catch (e: CancellationException) {
+            requestDiagnosticsStore.recordTurn(
+                requestSeq = reqSeq,
+                path = ExecutionPath.SERVER_FIRST,
+                outcome = RequestOutcome.CANCELLED,
+                modelId = modelId,
+                backend = activeBackendName(),
+                reqStartNs = reqStartNs,
+                firstTokenNs = firstTokenNs,
+                contextLimit = activeContextSize,
+                kvSnapshotEnabledFallback = kvSnapEnabledPref,
+                lifecycle = lifecycleDelta,
+                serverDiag = completedRef.get()?.diagnostics,
+            )
+            serverFirstBridge.commitToolResultTurn(
+                prepared = prepared,
+                assistantContent = formatter.accumulatedContent(),
+            )
+            setNativeHistorySyncedWithBridge(false)
+            nativeHistorySyncState.onServerFirstTurnCommitted()
+            setState(LlamaState.ModelReady)
+            throw e
+        } catch (e: Exception) {
+            val isOverflow = ServerFirstChatBridge.isContextOverflowError(e)
+            val overflowDetails = if (isOverflow) ServerFirstChatBridge.parseContextOverflowDetails(e) else null
+            requestDiagnosticsStore.recordTurn(
+                requestSeq = reqSeq,
+                path = ExecutionPath.SERVER_FIRST,
+                outcome = if (isOverflow) RequestOutcome.CONTEXT_OVERFLOW else RequestOutcome.ERROR,
+                modelId = modelId,
+                backend = activeBackendName(),
+                reqStartNs = reqStartNs,
+                firstTokenNs = firstTokenNs,
+                contextLimit = overflowDetails?.contextLimit ?: activeContextSize,
+                kvSnapshotEnabledFallback = kvSnapEnabledPref,
+                lifecycle = lifecycleDelta,
+                serverDiag = readNativeDiagnosticsSafe(),
+                fallbackPromptTotal = overflowDetails?.promptTokens ?: 0,
+            )
+            if (ServerFirstChatBridge.isRecoverableClientError(e)) {
+                setState(LlamaState.ModelReady)
+            } else {
                 setState(LlamaState.Error(e))
             }
             throw e
@@ -452,8 +599,10 @@ internal class LlamaGenerationCoordinator(
             clearReadyForSystemPrompt()
             setState(LlamaState.ProcessingUserPrompt)
 
-            if (usesEmbeddedServer && !isNativeHistorySyncedWithBridge() && serverFirstBridge.hasCommittedTurns()) {
-                syncBridgeHistoryToNativeLocked()
+            val shouldSyncHistory = nativeHistorySyncState.pendingToolLoopReconcile ||
+                (usesEmbeddedServer && !isNativeHistorySyncedWithBridge() && serverFirstBridge.hasCommittedTurns())
+            if (shouldSyncHistory) {
+                syncBridgeHistoryToNativeLocked(nativeHistorySyncState.pendingToolLoopReconcile)
                 for (imgBytes in pendingNativeImages) {
                     val imgRc = prefillNativeImage(imgBytes)
                     if (imgRc != 0) {
@@ -523,6 +672,7 @@ internal class LlamaGenerationCoordinator(
             )
             serverFirstBridge.commitTurn(jniUserMessage, jniReplyBuf.toString())
             setNativeHistorySyncedWithBridge(true)
+            nativeHistorySyncState.onLegacyJniTurnCommitted()
             setState(LlamaState.ModelReady)
             if (needsVisionReloadRestore) {
                 setVisionLoadedOnServer(true)
@@ -547,6 +697,7 @@ internal class LlamaGenerationCoordinator(
             )
             serverFirstBridge.commitTurn(jniUserMessage, jniReplyBuf.toString())
             setNativeHistorySyncedWithBridge(true)
+            nativeHistorySyncState.onLegacyJniTurnCommitted()
             setState(LlamaState.ModelReady)
             if (needsVisionReloadRestore) {
                 setVisionLoadedOnServer(true)

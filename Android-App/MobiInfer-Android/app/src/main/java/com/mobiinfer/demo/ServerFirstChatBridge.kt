@@ -44,6 +44,142 @@ internal class ServerFirstChatBridge {
     private val history: MutableList<LocalServerChatClient.ChatMessage> = mutableListOf()
     private val pendingImageDataUris: MutableList<String> = mutableListOf()
     private var nextToolCallSeq: Int = 1
+    private var activeToolTurnStartIndex: Int? = null
+    @Volatile
+    private var historyGeneration: Long = 0L
+
+    fun currentHistoryGeneration(): Long = historyGeneration
+
+    /**
+     * Pure JVM-testable state machine coordinating bridge-to-native history sync
+     * across Server-First, Legacy MoE JNI, and Dense JNI paths.
+     *
+     * Invariants:
+     * - In-progress Legacy JNI tool rounds keep [nativeInSyncWithBridge] = `true`
+     *   so multi-round tool loops never call `MoeRuntime::restore()` mid-loop
+     *   (which would wipe KV cache and replay incomplete `role:"tool"` turns).
+     * - Once a tool loop finishes and collapses in [ServerFirstChatBridge],
+     *   [onToolLoopFinalized] raises [pendingToolLoopReconcile] so the next user
+     *   turn on EITHER embedded-server JNI OR Dense JNI (`usesEmbeddedServer == false`)
+     *   restores the clean collapsed history (or clears native state on rollback),
+     *   purging transient `<tool_response>` / `<untrusted_data>` payloads.
+     */
+    internal class NativeHistorySyncState {
+        @Volatile
+        var nativeInSyncWithBridge: Boolean = true
+            private set
+
+        @Volatile
+        var pendingToolLoopReconcile: Boolean = false
+            private set
+
+        fun markClean() {
+            nativeInSyncWithBridge = true
+            pendingToolLoopReconcile = false
+        }
+
+        fun onServerFirstTurnCommitted() {
+            nativeInSyncWithBridge = false
+        }
+
+        fun onLegacyJniTurnCommitted() {
+            nativeInSyncWithBridge = true
+        }
+
+        fun onToolLoopFinalized(reconciled: Boolean) {
+            if (!reconciled) return
+            nativeInSyncWithBridge = false
+            pendingToolLoopReconcile = true
+        }
+
+        fun needsSyncBeforeJniUserTurn(
+            usesEmbeddedServer: Boolean,
+            hasCommittedTurns: Boolean,
+        ): Boolean {
+            if (pendingToolLoopReconcile) return true
+            return usesEmbeddedServer && !nativeInSyncWithBridge && hasCommittedTurns
+        }
+
+        fun needsSyncBeforeJniToolTurn(
+            usesEmbeddedServer: Boolean,
+            hasCommittedTurns: Boolean,
+        ): Boolean {
+            return usesEmbeddedServer && !nativeInSyncWithBridge && hasCommittedTurns
+        }
+
+        fun needsSyncBeforeVideoPrefill(
+            usesEmbeddedServer: Boolean,
+            hasCommittedTurns: Boolean,
+        ): Boolean {
+            if (pendingToolLoopReconcile) return true
+            return usesEmbeddedServer && !nativeInSyncWithBridge && hasCommittedTurns
+        }
+
+        fun onNativeSyncSucceeded() {
+            nativeInSyncWithBridge = true
+            pendingToolLoopReconcile = false
+        }
+    }
+
+    /**
+     * Thread-safe transient thinking-mode override shared by both Server-First
+     * HTTP requests and native JNI calls (e.g., [BenchmarkRunner] disabling
+     * thinking temporarily without mutating persisted SharedPreferences).
+     */
+    internal class ThinkingModeState {
+        @Volatile
+        private var transientOverride: Boolean? = null
+
+        fun effective(persistedThinking: Boolean): Boolean =
+            transientOverride ?: persistedThinking
+
+        fun setTransient(enable: Boolean): Boolean {
+            transientOverride = enable
+            return enable
+        }
+
+        fun clearTransient(persistedThinking: Boolean): Boolean {
+            transientOverride = null
+            return persistedThinking
+        }
+
+        fun onPersistedChanged(enable: Boolean): Boolean {
+            transientOverride = null
+            return enable
+        }
+
+        fun resetTransient() {
+            transientOverride = null
+        }
+
+        fun hasTransientOverride(): Boolean = transientOverride != null
+    }
+
+    /** Single tool result fed back into [buildToolResultTurnRequest]. */
+    data class ToolResultEntry(
+        val callId: String,
+        val toolName: String,
+        val argumentsJson: String = "{}",
+        val content: String,
+        val isError: Boolean = false,
+    )
+
+    /** Prepared tool-result follow-up request and messages for [commitToolResultTurn]. */
+    data class PreparedToolResultTurn(
+        val request: LocalServerChatClient.ChatCompletionRequest,
+        val normalizedPrecedingAssistant: LocalServerChatClient.ChatMessage.Assistant?,
+        val toolMessages: List<LocalServerChatClient.ChatMessage.Tool>,
+        val forceFinalSynthesis: Boolean,
+    )
+
+    /** Multimodal history snapshot structured for native `restoreHistory(...)`. */
+    class NativeHistorySyncSnapshot(
+        val roles: Array<String>,
+        val texts: Array<String>,
+        val imageCounts: IntArray,
+        val images: Array<ByteArray>,
+        val skippedImageCount: Int = 0,
+    )
 
     fun setSystemPrompt(prompt: String?) {
         systemPrompt = prompt?.takeIf { it.isNotBlank() }
@@ -82,7 +218,11 @@ internal class ServerFirstChatBridge {
         if (clearToolSchemas) toolSchemasJson = null
         history.clear()
         pendingImageDataUris.clear()
+        activeToolTurnStartIndex = null
+        historyGeneration++
     }
+
+    internal fun historySnapshot(): List<LocalServerChatClient.ChatMessage> = history.toList()
 
     /**
      * Restores a saved conversation into the bridge's deterministic message list.
@@ -91,6 +231,8 @@ internal class ServerFirstChatBridge {
     fun restoreTurns(turns: List<Pair<ChatHistoryTurn, List<ByteArray>>>) {
         history.clear()
         pendingImageDataUris.clear()
+        activeToolTurnStartIndex = null
+        historyGeneration++
         for ((turn, images) in turns) {
             when (turn.role) {
                 "system" -> setSystemPrompt(turn.text)
@@ -160,29 +302,142 @@ internal class ServerFirstChatBridge {
     }
 
     /**
-     * Snapshots committed text turns (system + history) for syncing back into
-     * native `restoreHistory` if a turn falls back to JNI (e.g., first deferred
-     * vision reload mid-conversation).
+     * Snapshots committed turns (system + history, INCLUDING decoded image payloads
+     * and exact per-turn image counts) for syncing back into native `restoreHistory`
+     * when a turn falls back to JNI or enters native video prefill.
+     *
+     * Memory & exception safety:
+     * - Enforces both a per-image cap ([maxImageBytes]) and a cumulative cap
+     *   ([maxTotalImageBytes]) before allocating decoded byte arrays, prioritizing
+     *   the most recent images if a long history exceeds the cumulative budget.
+     * - Corrupt/oversized/OOM images are isolated and skipped while keeping
+     *   `imageCounts.sum() == images.size` strictly invariant.
      */
-    fun snapshotTextTurnsForNativeSync(): List<Pair<String, String>> {
-        val out = ArrayList<Pair<String, String>>(history.size + 1)
-        systemPrompt?.let { out.add("system" to it) }
+    fun snapshotTurnsForNativeSync(
+        maxImageBytes: Int = DEFAULT_MAX_NATIVE_SYNC_IMAGE_BYTES,
+        maxTotalImageBytes: Long = DEFAULT_MAX_NATIVE_SYNC_TOTAL_IMAGE_BYTES,
+    ): NativeHistorySyncSnapshot {
+        data class RawSyncTurn(
+            val role: String,
+            val text: String,
+            val imageDataUris: List<String> = emptyList(),
+        )
+
+        val rawTurns = ArrayList<RawSyncTurn>(history.size + 1)
+        systemPrompt?.let { rawTurns.add(RawSyncTurn("system", it)) }
         for (msg in history) {
             when (msg) {
-                is LocalServerChatClient.ChatMessage.System -> out.add("system" to msg.content)
-                is LocalServerChatClient.ChatMessage.User -> out.add("user" to msg.text)
+                is LocalServerChatClient.ChatMessage.System ->
+                    rawTurns.add(RawSyncTurn("system", msg.content))
+                is LocalServerChatClient.ChatMessage.User ->
+                    rawTurns.add(RawSyncTurn("user", msg.text, msg.imageDataUris))
                 is LocalServerChatClient.ChatMessage.Assistant -> {
-                    val text = msg.content
-                        ?: msg.toolCalls.firstOrNull()?.let { formatToolCallTag(it) }
-                        ?: ""
-                    if (text.isNotEmpty()) out.add("assistant" to text)
+                    val parts = ArrayList<String>(1 + msg.toolCalls.size)
+                    msg.content?.takeIf { it.isNotEmpty() }?.let { parts.add(it) }
+                    for (tc in msg.toolCalls) {
+                        parts.add(formatToolCallTag(tc))
+                    }
+                    val text = parts.joinToString("\n")
+                    if (text.isNotEmpty()) {
+                        rawTurns.add(RawSyncTurn("assistant", text))
+                    }
                 }
                 is LocalServerChatClient.ChatMessage.Tool -> {
-                    if (msg.content.isNotEmpty()) out.add("user" to msg.content)
+                    if (msg.content.isNotEmpty()) {
+                        rawTurns.add(RawSyncTurn("tool", msg.content))
+                    }
                 }
             }
         }
-        return out
+
+        if (rawTurns.isEmpty()) {
+            return NativeHistorySyncSnapshot(
+                roles = emptyArray(),
+                texts = emptyArray(),
+                imageCounts = IntArray(0),
+                images = emptyArray(),
+                skippedImageCount = 0,
+            )
+        }
+
+        // Pass 1 (zero allocation): select images fitting within per-image and
+        // cumulative budgets, prioritizing the newest turns/images first.
+        val effectivePerImageCap = maxImageBytes.coerceAtLeast(0)
+        var remainingTotalBudget = maxTotalImageBytes.coerceAtLeast(0L)
+        val selectedKeys = HashSet<Long>()
+        var skippedImages = 0
+        for (turnIdx in rawTurns.lastIndex downTo 0) {
+            val uris = rawTurns[turnIdx].imageDataUris
+            for (imgIdx in uris.lastIndex downTo 0) {
+                val estBytes = estimateImageDataUriDecodedBytes(uris[imgIdx])
+                if (estBytes == null ||
+                    estBytes <= 0 ||
+                    estBytes > effectivePerImageCap ||
+                    estBytes.toLong() > remainingTotalBudget
+                ) {
+                    skippedImages++
+                } else {
+                    selectedKeys.add(packTurnImageKey(turnIdx, imgIdx))
+                    remainingTotalBudget -= estBytes.toLong()
+                }
+            }
+        }
+
+        // Pass 2 (chronological order): materialize selected images with strict
+        // OOM and malformed-payload isolation.
+        val roles = Array(rawTurns.size) { "" }
+        val texts = Array(rawTurns.size) { "" }
+        val counts = IntArray(rawTurns.size)
+        val images = ArrayList<ByteArray>(selectedKeys.size)
+        var oomReached = false
+        for (turnIdx in rawTurns.indices) {
+            val turn = rawTurns[turnIdx]
+            roles[turnIdx] = turn.role
+            texts[turnIdx] = turn.text
+            var attached = 0
+            for (imgIdx in turn.imageDataUris.indices) {
+                if (!selectedKeys.contains(packTurnImageKey(turnIdx, imgIdx))) {
+                    continue
+                }
+                if (oomReached) {
+                    skippedImages++
+                    continue
+                }
+                val decoded = try {
+                    decodeImageDataUri(turn.imageDataUris[imgIdx], maxBytes = effectivePerImageCap)
+                } catch (_: OutOfMemoryError) {
+                    oomReached = true
+                    null
+                } catch (_: IllegalArgumentException) {
+                    null
+                }
+                if (decoded != null) {
+                    images.add(decoded)
+                    attached++
+                } else {
+                    skippedImages++
+                }
+            }
+            counts[turnIdx] = attached
+        }
+
+        return NativeHistorySyncSnapshot(
+            roles = roles,
+            texts = texts,
+            imageCounts = counts,
+            images = images.toTypedArray(),
+            skippedImageCount = skippedImages,
+        )
+    }
+
+    /**
+     * Snapshots committed text turns (system + history) for callers that only
+     * inspect roles and texts. Native fallback sync should prefer
+     * [snapshotTurnsForNativeSync] so visual history is preserved.
+     */
+    fun snapshotTextTurnsForNativeSync(): List<Pair<String, String>> {
+        val snap = snapshotTurnsForNativeSync(maxImageBytes = 0, maxTotalImageBytes = 0L)
+        return List(snap.roles.size) { idx -> snap.roles[idx] to snap.texts[idx] }
     }
 
     /**
@@ -197,6 +452,12 @@ internal class ServerFirstChatBridge {
         temperature: Float,
         consumePendingImages: Boolean = true,
     ): Pair<LocalServerChatClient.ChatCompletionRequest, LocalServerChatClient.ChatMessage.User> {
+        // Guard against an unfinalized tool loop leaking intermediate tool traces
+        // into the next user turn's history.
+        if (activeToolTurnStartIndex != null) {
+            val lastAssistantText = (history.lastOrNull() as? LocalServerChatClient.ChatMessage.Assistant)?.content
+            finalizeToolLoopTurn(lastAssistantText)
+        }
         val images = if (consumePendingImages) {
             val copy = pendingImageDataUris.toList()
             pendingImageDataUris.clear()
@@ -227,6 +488,204 @@ internal class ServerFirstChatBridge {
     }
 
     /**
+     * Builds a structured OpenAI follow-up request injecting tool execution results
+     * strictly as `role: "tool"` messages (NEVER `role: "user"`), and setting
+     * `tool_choice: "none"` whenever [forceFinalSynthesis] is `true`.
+     *
+     * Does not mutate [history] until [commitToolResultTurn] is called.
+     */
+    fun buildToolResultTurnRequest(
+        modelId: String,
+        toolResults: List<ToolResultEntry>,
+        maxTokens: Int,
+        enableThinking: Boolean,
+        temperature: Float,
+        forceFinalSynthesis: Boolean,
+    ): PreparedToolResultTurn {
+        require(toolResults.isNotEmpty()) { "Tool results must not be empty" }
+
+        val lastAssistant = history.lastOrNull() as? LocalServerChatClient.ChatMessage.Assistant
+        val normalizedPrecedingAssistant: LocalServerChatClient.ChatMessage.Assistant?
+        val resolvedIds = ArrayList<String>(toolResults.size)
+
+        if (lastAssistant != null && lastAssistant.toolCalls.isNotEmpty()) {
+            // Preserve the exact existing Assistant(tool_calls) message in history for
+            // 100% KV prefix reuse, matching each result 1-to-1 to its tool_call_id.
+            val usedIndices = BooleanArray(lastAssistant.toolCalls.size)
+            for (entry in toolResults) {
+                var matchedIdx = lastAssistant.toolCalls.indexOfFirst { tc ->
+                    tc.id == entry.callId
+                }.takeIf { it >= 0 && !usedIndices[it] } ?: -1
+                if (matchedIdx < 0) {
+                    matchedIdx = lastAssistant.toolCalls.indices.firstOrNull { i ->
+                        !usedIndices[i] && lastAssistant.toolCalls[i].name.equals(entry.toolName, ignoreCase = true)
+                    } ?: -1
+                }
+                if (matchedIdx >= 0) {
+                    usedIndices[matchedIdx] = true
+                    resolvedIds.add(lastAssistant.toolCalls[matchedIdx].id)
+                } else {
+                    resolvedIds.add(entry.callId.ifBlank { "call_tool_${nextToolCallSeq++}" })
+                }
+            }
+            normalizedPrecedingAssistant = null
+        } else {
+            // Model emitted inline `<tool_call>` markup in text rather than structured
+            // `delta.tool_calls`; normalize the preceding assistant turn to OpenAI
+            // `tool_calls` shape so every `role: "tool"` message has a matching call ID.
+            val synthesizedCalls = ArrayList<LocalServerChatClient.ToolCall>(toolResults.size)
+            for (entry in toolResults) {
+                val callId = entry.callId.ifBlank { "call_tool_${nextToolCallSeq++}" }
+                resolvedIds.add(callId)
+                synthesizedCalls.add(
+                    LocalServerChatClient.ToolCall(
+                        id = callId,
+                        name = entry.toolName,
+                        arguments = entry.argumentsJson.ifBlank { "{}" },
+                    )
+                )
+            }
+            val visiblePrefix = lastAssistant?.content
+                ?.let { ImageTool.strip(it) }
+                ?.takeIf { it.isNotBlank() }
+            normalizedPrecedingAssistant = LocalServerChatClient.ChatMessage.Assistant(
+                content = visiblePrefix,
+                toolCalls = synthesizedCalls,
+            )
+        }
+
+        val toolMessages = toolResults.mapIndexed { idx, entry ->
+            val isLast = idx == toolResults.lastIndex
+            LocalServerChatClient.ChatMessage.Tool(
+                toolCallId = resolvedIds[idx],
+                name = entry.toolName,
+                content = formatToolRoleContent(entry, appendForceFinalNotice = forceFinalSynthesis && isLast),
+            )
+        }
+
+        val allMessages = ArrayList<LocalServerChatClient.ChatMessage>(history.size + toolMessages.size + 2)
+        systemPrompt?.let { allMessages.add(LocalServerChatClient.ChatMessage.System(it)) }
+        if (normalizedPrecedingAssistant != null && lastAssistant != null) {
+            for (i in 0 until history.lastIndex) {
+                allMessages.add(history[i])
+            }
+            allMessages.add(normalizedPrecedingAssistant)
+        } else {
+            allMessages.addAll(history)
+            if (normalizedPrecedingAssistant != null) {
+                allMessages.add(normalizedPrecedingAssistant)
+            }
+        }
+        allMessages.addAll(toolMessages)
+
+        val request = LocalServerChatClient.ChatCompletionRequest(
+            model = modelId,
+            messages = allMessages,
+            maxTokens = maxTokens.takeIf { it > 0 },
+            enableThinking = enableThinking,
+            toolsRawJson = toolSchemasJson,
+            toolChoice = if (forceFinalSynthesis) LocalServerChatClient.TOOL_CHOICE_NONE else null,
+            sampling = buildSamplingOptions(temperature),
+            includeUsage = true,
+            mobiProgress = true,
+        )
+        return PreparedToolResultTurn(
+            request = request,
+            normalizedPrecedingAssistant = normalizedPrecedingAssistant,
+            toolMessages = toolMessages,
+            forceFinalSynthesis = forceFinalSynthesis,
+        )
+    }
+
+    /**
+     * Commits one completed (or partially-streamed) tool-result round into the
+     * active tool exchange in [history]. Intermediate tool messages remain in
+     * [history] while the multi-round loop continues for KV prefix reuse, and are
+     * collapsed cleanly to `(User, Final Assistant)` by [finalizeToolLoopTurn].
+     */
+    fun commitToolResultTurn(
+        prepared: PreparedToolResultTurn,
+        assistantContent: String,
+        toolCalls: List<LocalServerChatClient.ToolCall> = emptyList(),
+    ) {
+        if (activeToolTurnStartIndex == null) {
+            val initiatingUserIdx = history.indexOfLast { it is LocalServerChatClient.ChatMessage.User }
+            activeToolTurnStartIndex = if (initiatingUserIdx >= 0) initiatingUserIdx else 0
+        }
+        if (prepared.normalizedPrecedingAssistant != null) {
+            if (history.lastOrNull() is LocalServerChatClient.ChatMessage.Assistant) {
+                history[history.lastIndex] = prepared.normalizedPrecedingAssistant
+            } else {
+                history.add(prepared.normalizedPrecedingAssistant)
+            }
+        }
+        history.addAll(prepared.toolMessages)
+        val cleanContent = stripThinkBlock(assistantContent)
+        if (cleanContent.isNotEmpty() || toolCalls.isNotEmpty()) {
+            history.add(
+                LocalServerChatClient.ChatMessage.Assistant(
+                    content = cleanContent.ifEmpty { if (toolCalls.isEmpty()) "" else null },
+                    toolCalls = toolCalls,
+                )
+            )
+        }
+    }
+
+    /**
+     * Reconciles in-memory [history] with [ConversationStore] once an agent tool
+     * loop completes, hits a cap, fails, or is cancelled: replaces all transient
+     * intermediate `Assistant(tool_calls)` / `Tool` turns since the initiating
+     * user prompt with a single cleaned `Assistant` reply (or removes the
+     * orphaned user turn if no visible non-thinking reply was produced).
+     *
+     * When [expectedGeneration] is provided and no longer matches
+     * [currentHistoryGeneration] (e.g. the user switched chats or started a new
+     * turn before this `finally` ran), returns `false` without mutating [history].
+     *
+     * @return `true` if an active/pending tool turn was reconciled, `false` on no-op.
+     */
+    fun finalizeToolLoopTurn(
+        finalAssistantText: String?,
+        expectedGeneration: Long? = null,
+    ): Boolean {
+        if (expectedGeneration != null && expectedGeneration != historyGeneration) {
+            return false
+        }
+        val explicitStart = activeToolTurnStartIndex
+        val userIdx = if (explicitStart != null) {
+            explicitStart
+        } else {
+            val lastAsst = history.lastOrNull() as? LocalServerChatClient.ChatMessage.Assistant
+            val hasPendingToolCall = lastAsst != null && (
+                lastAsst.toolCalls.isNotEmpty() ||
+                    lastAsst.content?.contains(ImageTool.OPEN) == true
+                )
+            if (!hasPendingToolCall) {
+                return false
+            }
+            history.indexOfLast { it is LocalServerChatClient.ChatMessage.User }
+        }
+        activeToolTurnStartIndex = null
+        if (userIdx !in history.indices) return false
+        if (history[userIdx] !is LocalServerChatClient.ChatMessage.User) return false
+
+        val cleanFinal = finalAssistantText
+            ?.let { ImageTool.strip(stripThinkBlock(it)) }
+            ?.trim()
+            .orEmpty()
+
+        while (history.size > userIdx + 1) {
+            history.removeAt(history.lastIndex)
+        }
+        if (cleanFinal.isNotEmpty()) {
+            history.add(LocalServerChatClient.ChatMessage.Assistant(content = cleanFinal))
+        } else {
+            history.removeAt(userIdx)
+        }
+        return true
+    }
+
+    /**
      * Commits a finished (or partially-streamed) turn into [history].
      * If [assistantContent] is blank and [toolCalls] is empty (e.g. cancelled before
      * any token arrived), neither the user nor assistant message is committed so
@@ -248,6 +707,7 @@ internal class ServerFirstChatBridge {
                 toolCalls = toolCalls,
             )
         )
+        historyGeneration++
     }
 
     /**
@@ -328,6 +788,15 @@ internal class ServerFirstChatBridge {
     companion object {
         private const val BASE64_ALPHABET =
             "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        private val BASE64_DECODE_TABLE = IntArray(128) { -1 }.apply {
+            for (i in BASE64_ALPHABET.indices) {
+                this[BASE64_ALPHABET[i].code] = i
+            }
+        }
+        internal const val DEFAULT_MAX_NATIVE_SYNC_IMAGE_BYTES = LlamaEngine.MAX_URI_READ_BYTES
+        internal const val DEFAULT_MAX_NATIVE_SYNC_TOTAL_IMAGE_BYTES = 64L * 1024L * 1024L
+        internal const val FORCE_FINAL_SYNTHESIS_TOOL_NOTICE =
+            "[Tool limit reached. Do not call any more tools. Provide your final answer now based on the tool results above.]"
         internal const val CONTEXT_LIMIT_HEADROOM_TOKENS = 32
         internal const val MIN_AUTO_CHAT_MAX_TOKENS = 512
         internal const val MAX_AUTO_CHAT_MAX_TOKENS = 16_384
@@ -521,6 +990,15 @@ internal class ServerFirstChatBridge {
         }
 
         /**
+         * Failed turns are persisted only when they contain a visible answer and
+         * did not fail because the context window was exhausted. The visible
+         * bubble is authoritative because the raw response may contain a tool
+         * call or hidden thinking that the UI and bridge already removed.
+         */
+        fun shouldExcludeUserFromFailedTurn(visibleReply: String, error: Throwable): Boolean =
+            AssistantReply.parse(visibleReply).answer.isBlank() || isContextOverflowError(error)
+
+        /**
          * Extracts `n_prompt_tokens` and `n_ctx` from a server context-overflow error
          * payload when present, or `null` if [error] is not a context-overflow error.
          */
@@ -651,7 +1129,8 @@ internal class ServerFirstChatBridge {
 
         /**
          * Formats a structured OpenAI [LocalServerChatClient.ToolCall] into the
-         * `<tool_call>{"name":...,"arguments":...}</tool_call>` tag consumed by [ImageTool].
+         * `<tool_call>{"name":...,"arguments":...,"id":...}</tool_call>` tag
+         * consumed by [ImageTool] and [com.mobiinfer.demo.tools.AgentToolsProtocol].
          */
         fun formatToolCallTag(tc: LocalServerChatClient.ToolCall): String {
             val trimmedArgs = tc.arguments.trim()
@@ -660,7 +1139,12 @@ internal class ServerFirstChatBridge {
             } else {
                 LocalApiSnippetBuilder.jsonString(trimmedArgs)
             }
-            return "${ImageTool.OPEN}{\"name\":${LocalApiSnippetBuilder.jsonString(tc.name)},\"arguments\":$argsFragment}${ImageTool.CLOSE}"
+            val idSuffix = if (tc.id.isNotBlank()) {
+                ",\"id\":${LocalApiSnippetBuilder.jsonString(tc.id)}"
+            } else {
+                ""
+            }
+            return "${ImageTool.OPEN}{\"name\":${LocalApiSnippetBuilder.jsonString(tc.name)},\"arguments\":$argsFragment$idSuffix}${ImageTool.CLOSE}"
         }
 
         fun toPerformanceMetrics(
@@ -747,6 +1231,131 @@ internal class ServerFirstChatBridge {
 
         fun encodeImageDataUri(bytes: ByteArray): String =
             "data:${detectImageMimeType(bytes)};base64,${encodeBase64(bytes)}"
+
+        /**
+         * Extracts the raw base64 payload from a `data:image/...;base64,...`
+         * RFC-2397 data URI, or returns `null` if [uri] is not a valid
+         * base64-encoded image data URI.
+         */
+        private fun extractImageDataUriBase64(uri: String): String? {
+            if (!uri.startsWith("data:image/", ignoreCase = true)) return null
+            val markerIdx = uri.indexOf(";base64,", startIndex = "data:image/".length, ignoreCase = true)
+            if (markerIdx < 0) return null
+            val payloadStart = markerIdx + ";base64,".length
+            if (payloadStart >= uri.length) return null
+            return uri.substring(payloadStart)
+        }
+
+        /**
+         * Validates RFC-4648 base64 syntax and computes the exact decoded byte
+         * size of a `data:image/...;base64,...` URI without allocating any byte
+         * array. Returns `null` if malformed so invalid URIs never deduct budget
+         * from earlier valid images during Pass 1 selection.
+         */
+        internal fun estimateImageDataUriDecodedBytes(uri: String): Int? {
+            val b64 = extractImageDataUriBase64(uri) ?: return null
+            val len = b64.length
+            if (len < 4 || (len and 3) != 0) return null
+            val pad1 = b64[len - 1] == '='
+            val pad2 = b64[len - 2] == '='
+            if (pad2 && !pad1) return null
+            val padding = if (pad2) 2 else if (pad1) 1 else 0
+            val decodedLong = (len.toLong() / 4L) * 3L - padding
+            if (decodedLong <= 0L || decodedLong > Int.MAX_VALUE.toLong()) return null
+
+            val dataEnd = len - padding
+            for (i in 0 until dataEnd) {
+                val code = b64[i].code
+                if (code >= 128 || BASE64_DECODE_TABLE[code] < 0) return null
+            }
+            return decodedLong.toInt()
+        }
+
+        /**
+         * Decodes a `data:image/...;base64,...` URI back into raw image bytes while
+         * strictly enforcing [maxBytes] BEFORE allocation. Returns `null` on malformed
+         * or oversized input without throwing.
+         */
+        fun decodeImageDataUri(
+            uri: String,
+            maxBytes: Int = DEFAULT_MAX_NATIVE_SYNC_IMAGE_BYTES,
+        ): ByteArray? {
+            val b64 = extractImageDataUriBase64(uri) ?: return null
+            return decodeBase64(b64, maxBytes = maxBytes)
+        }
+
+        /**
+         * Pure RFC-4648 base64 decoder safe on minSdk 24 and pure JVM tests.
+         * Checks decoded size against [maxBytes] before allocation and returns
+         * `null` on malformed input or invalid padding.
+         */
+        internal fun decodeBase64(
+            b64: String,
+            maxBytes: Int = DEFAULT_MAX_NATIVE_SYNC_IMAGE_BYTES,
+        ): ByteArray? {
+            if (b64.isEmpty()) return ByteArray(0)
+            val len = b64.length
+            if ((len and 3) != 0 || maxBytes < 0) return null
+            val pad1 = b64[len - 1] == '='
+            val pad2 = b64[len - 2] == '='
+            if (pad2 && !pad1) return null
+            val padding = if (pad2) 2 else if (pad1) 1 else 0
+            val decodedLong = (len.toLong() / 4L) * 3L - padding
+            if (decodedLong < 0L || decodedLong > maxBytes.toLong()) return null
+
+            val out = ByteArray(decodedLong.toInt())
+            var inPos = 0
+            var outPos = 0
+            while (inPos < len) {
+                val c0 = b64[inPos].code
+                val c1 = b64[inPos + 1].code
+                val c2 = b64[inPos + 2].code
+                val c3 = b64[inPos + 3].code
+                val isLastQuartet = inPos + 4 == len
+                if (c0 >= 128 || c1 >= 128 || c2 >= 128 || c3 >= 128) return null
+                val v0 = BASE64_DECODE_TABLE[c0]
+                val v1 = BASE64_DECODE_TABLE[c1]
+                if (v0 < 0 || v1 < 0) return null
+
+                val c2IsPad = c2 == '='.code
+                val c3IsPad = c3 == '='.code
+                if ((c2IsPad || c3IsPad) && !isLastQuartet) return null
+                if (c2IsPad && !c3IsPad) return null
+
+                val v2 = if (c2IsPad) 0 else BASE64_DECODE_TABLE[c2]
+                val v3 = if (c3IsPad) 0 else BASE64_DECODE_TABLE[c3]
+                if ((!c2IsPad && v2 < 0) || (!c3IsPad && v3 < 0)) return null
+
+                val triple = (v0 shl 18) or (v1 shl 12) or (v2 shl 6) or v3
+                out[outPos++] = ((triple ushr 16) and 0xFF).toByte()
+                if (!c2IsPad) {
+                    out[outPos++] = ((triple ushr 8) and 0xFF).toByte()
+                }
+                if (!c3IsPad) {
+                    out[outPos++] = (triple and 0xFF).toByte()
+                }
+                inPos += 4
+            }
+            return out
+        }
+
+        private fun packTurnImageKey(turnIdx: Int, imgIdx: Int): Long =
+            (turnIdx.toLong() shl 32) or (imgIdx.toLong() and 0xFFFF_FFFFL)
+
+        private fun formatToolRoleContent(
+            entry: ToolResultEntry,
+            appendForceFinalNotice: Boolean,
+        ): String {
+            val base = entry.content.ifBlank {
+                if (entry.isError) "Tool '${entry.toolName}' failed during execution." else ""
+            }
+            if (!appendForceFinalNotice) return base
+            return if (base.isEmpty()) {
+                FORCE_FINAL_SYNTHESIS_TOOL_NOTICE
+            } else {
+                "$base\n\n$FORCE_FINAL_SYNTHESIS_TOOL_NOTICE"
+            }
+        }
 
         /** Pure RFC-4648 base64 encoder safe on minSdk 24 and pure JVM tests. */
         internal fun encodeBase64(bytes: ByteArray): String {

@@ -616,7 +616,9 @@ class LlamaEngine private constructor(
             hasPendingNativeVideoPrefill = { pendingNativeVideoPrefill },
             setPendingNativeVideoPrefill = { pendingNativeVideoPrefill = it },
             isNativeHistorySyncedWithBridge = { nativeHistorySyncedWithBridge },
-            syncBridgeHistoryToNativeLocked = { sessionCoordinator.syncBridgeHistoryToNativeLocked() },
+            syncBridgeHistoryToNativeLocked = { forceEmptySync ->
+                sessionCoordinator.syncBridgeHistoryToNativeLocked(forceEmptySync)
+            },
             setImageTokenLimitsNative = ::setImageTokenLimitsNative,
             setImageMaxSliceNumsNative = ::setImageMaxSliceNumsNative,
             prefillImageNative = ::prefillImage,
@@ -641,7 +643,10 @@ class LlamaEngine private constructor(
             setAppliedSystemPrompt = { appliedSystemPrompt = it },
             setPendingNativeVideoPrefill = { pendingNativeVideoPrefill = it },
             setLastServerTurnMetrics = { lastServerTurnMetrics = it },
-            setNativeHistorySyncedWithBridge = { nativeHistorySyncedWithBridge = it },
+            setNativeHistorySyncedWithBridge = {
+                nativeHistorySyncedWithBridge = it
+                if (it) nativeHistorySyncState.onNativeSyncSucceeded()
+            },
             readUriBytes = { visionPrefillCoordinator.readUriBytes(it) },
             nativeConfigureKvSnapshots = ::nativeConfigureKvSnapshots,
             nativeGetKvSnapshotStats = ::nativeGetKvSnapshotStats,
@@ -695,7 +700,10 @@ class LlamaEngine private constructor(
             setLastServerTurnMetrics = { lastServerTurnMetrics = it },
             readNativeDiagnosticsSafe = ::readNativeDiagnosticsSafe,
             syncVisionTokenLimitsIfNeeded = { visionPrefillCoordinator.syncVisionTokenLimitsIfNeeded() },
-            syncBridgeHistoryToNativeLocked = { sessionCoordinator.syncBridgeHistoryToNativeLocked() },
+            nativeHistorySyncState = nativeHistorySyncState,
+            syncBridgeHistoryToNativeLocked = { forceEmptySync ->
+                sessionCoordinator.syncBridgeHistoryToNativeLocked(forceEmptySync)
+            },
             prefillNativeImage = { bytes -> prefillImage(bytes, bytes.size) },
             processUserPromptNative = ::processUserPrompt,
             generateNextTokenNative = ::generateNextToken,
@@ -877,6 +885,7 @@ class LlamaEngine private constructor(
 
     // Server-First Phase 1b state (owned by llamaDispatcher; volatiles read for fast checks).
     private val serverFirstBridge = ServerFirstChatBridge()
+    private val nativeHistorySyncState = ServerFirstChatBridge.NativeHistorySyncState()
     private val activeServerStreamJob = AtomicReference<Job?>(null)
     private val pendingNativeImages = mutableListOf<ByteArray>()
     @Volatile
@@ -1669,6 +1678,12 @@ class LlamaEngine private constructor(
         }
     }
 
+    suspend fun clearEnableThinkingTransient() = withContext(llamaDispatcher) {
+        if (nativeLoaded && !_nativeCallTimedOut) {
+            setEnableThinkingNative(getEnableThinking(context))
+        }
+    }
+
     /**
      * Declares the tools the model may call. Has to run right before the
      * system prompt is processed: the prompt it applies to is the only one
@@ -1726,11 +1741,35 @@ class LlamaEngine private constructor(
     internal fun prefersDirectRgbImagePrefill(): Boolean =
         !loadedModelIsMoe && !loadedDenseUsingEmbeddedServer
 
+    /**
+     * Legacy JNI prompt submission only accepts a new user turn. Agent tool
+     * follow-ups therefore require the Server-First request path, which can
+     * render role:tool and set tool_choice:none for final synthesis.
+     */
+    internal fun supportsStructuredAgentToolFollowUp(): Boolean =
+        isReady && shouldUseServerFirstForCurrentTurn(serverFirstBridge.hasAnyImagesInConversation())
+
+    private fun shouldUseServerFirstForCurrentTurn(hasAnyImages: Boolean): Boolean =
+        ServerFirstChatBridge.shouldUseServerFirst(
+            flagEnabled = serverFirstChatEnabled,
+            isHexagonNpuMoe = loadedModelIsMoe && getLoadedBackend()?.isHexagonNpu == true,
+            loopbackPort = localApiCoordinator.internalLoopbackPort,
+            internalToken = localApiCoordinator.internalLoopbackToken,
+            hasBenchmarkRuntimeOverride = hasBenchmarkRuntimeOverride,
+            hasPendingOrHistoryImages = hasAnyImages,
+            visionLoadedOnServer = visionLoadedOnServer,
+            hasDeferredVisionOnServer = deferredVisionRegisteredOnServer,
+            hasPendingVideoPrefill = pendingNativeVideoPrefill,
+            denseServerFirstEnabled = denseServerFirstEnabled || loadedDenseUsingEmbeddedServer,
+            isDenseUsingEmbeddedServer = loadedDenseUsingEmbeddedServer,
+        )
+
     suspend fun prefillImage(
         imageData: ByteArray,
         rawRgbBytes: ByteArray? = null,
         rawRgbWidth: Int = 0,
         rawRgbHeight: Int = 0,
+        replayableImageData: ByteArray? = null,
     ) =
         withDualStackLlmLease(
             isTargetMoe = loadedModelIsMoe,
@@ -1741,6 +1780,7 @@ class LlamaEngine private constructor(
                 rawRgbBytes = rawRgbBytes,
                 rawRgbWidth = rawRgbWidth,
                 rawRgbHeight = rawRgbHeight,
+                replayableImageData = replayableImageData,
             )
         }
 
@@ -1946,6 +1986,46 @@ class LlamaEngine private constructor(
             generationCoordinator.streamTurn(this@flow, message, predictLength)
         }
     }.flowOn(llamaDispatcher)
+
+    internal fun sendToolResultTurn(
+        toolResults: List<ServerFirstChatBridge.ToolResultEntry>,
+        forceFinalSynthesis: Boolean,
+        predictLength: Int = AUTO_PREDICT_LENGTH,
+    ): Flow<String> = flow {
+        require(toolResults.isNotEmpty()) { "Tool results must not be empty!" }
+        check(_state.value is LlamaState.ModelReady) {
+            "Tool result turn discarded due to: ${_state.value.javaClass.simpleName}"
+        }
+        check(supportsStructuredAgentToolFollowUp()) {
+            "Structured agent tool follow-up is unavailable on the active JNI backend."
+        }
+        withDualStackLlmLease(
+            isTargetMoe = loadedModelIsMoe,
+            exposingExternalApi = localApiCoordinator.isUserExposed,
+        ) {
+            generationCoordinator.streamToolResultTurn(
+                collector = this@flow,
+                toolResults = toolResults,
+                forceFinalSynthesis = forceFinalSynthesis,
+                predictLength = predictLength,
+            )
+        }
+    }.flowOn(llamaDispatcher)
+
+    internal fun currentHistoryGeneration(): Long = serverFirstBridge.currentHistoryGeneration()
+
+    internal suspend fun finalizeToolLoopTurn(
+        finalAssistantText: String?,
+        expectedGeneration: Long? = null,
+    ) = withContext(llamaDispatcher) {
+        if (destroyed.get()) return@withContext
+        val reconciled = serverFirstBridge.finalizeToolLoopTurn(
+            finalAssistantText = finalAssistantText,
+            expectedGeneration = expectedGeneration,
+        )
+        nativeHistorySyncState.onToolLoopFinalized(reconciled)
+        if (reconciled) nativeHistorySyncedWithBridge = false
+    }
 
     fun cancelGeneration() {
         _cancelGeneration = true

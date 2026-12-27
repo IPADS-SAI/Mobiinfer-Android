@@ -1020,14 +1020,22 @@ class MainActivity : AppCompatActivity() {
                     }
                 )
                 val toolEnabled = LlamaEngine.isImageToolEnabled(applicationContext)
-                if (agentToolsCoordinator.isAnyToolEnabled()) {
+                val allowExternalAgentTools = engine.supportsStructuredAgentToolFollowUp()
+                if (allowExternalAgentTools && agentToolsCoordinator.isAnyToolEnabled()) {
                     agentToolsCoordinator.syncAndDiscoverEnabledMcpServers()
                 }
-                val toolSchemas = agentToolsCoordinator.composeToolSchemasJson(toolEnabled)
+                val toolSchemas = agentToolsCoordinator.composeToolSchemasJson(
+                    toolEnabled,
+                    allowExternalAgentTools,
+                )
                 if (turns.isEmpty()) {
                     // A saved chat may contain only excluded turns. The previous chat's
                     // messages and pending media must go even when the system prompt matches.
-                    engine.resetContextWithSystemPrompt(chatSystemPrompt(), toolEnabled, toolSchemas)
+                    engine.resetContextWithSystemPrompt(
+                        chatSystemPrompt(),
+                        toolEnabled,
+                        toolSchemas,
+                    )
                     return@launch
                 }
                 engine.resetAndRestoreConversation(

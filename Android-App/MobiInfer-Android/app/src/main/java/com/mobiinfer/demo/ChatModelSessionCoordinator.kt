@@ -154,13 +154,17 @@ internal class ChatModelSessionCoordinator(
     suspend fun applyChatSystemPrompt() {
         val appCtx = activity.applicationContext
         val engine = engineProvider()
+        val allowExternalAgentTools = engine.supportsStructuredAgentToolFollowUp()
         val toolEnabled = LlamaEngine.isImageToolEnabled(appCtx)
-        if (agentToolsCoordinator.isAnyToolEnabled()) {
+        if (allowExternalAgentTools && agentToolsCoordinator.isAnyToolEnabled()) {
             agentToolsCoordinator.syncAndDiscoverEnabledMcpServers()
         }
         val template = engine.chatTemplate()
         val templateKnowsTools = SystemPrompts.templateSupportsTools(template)
-        val composedSchemas = agentToolsCoordinator.composeToolSchemasJson(toolEnabled)
+        val composedSchemas = agentToolsCoordinator.composeToolSchemasJson(
+            toolEnabled,
+            allowExternalAgentTools,
+        )
         engine.setToolSchemas(
             if (templateKnowsTools) composedSchemas else null
         )
@@ -170,10 +174,15 @@ internal class ChatModelSessionCoordinator(
                 "agentTools=${agentToolsCoordinator.isAnyToolEnabled()}\n--- template (head) ---\n" +
                 template?.take(600)
         )
-        engine.setSystemPrompt(chatSystemPrompt())
+        engine.setSystemPrompt(chatSystemPrompt(allowExternalAgentTools))
     }
 
-    fun expectedChatSystemPrompt(): String {
+    private fun canAdvertiseExternalAgentTools(): Boolean =
+        isEngineInitialized() && engineProvider().isReady && engineProvider().supportsStructuredAgentToolFollowUp()
+
+    fun expectedChatSystemPrompt(
+        allowExternalAgentTools: Boolean = canAdvertiseExternalAgentTools(),
+    ): String {
         val ctx = activity.applicationContext
         val language = LocaleManager.currentLanguage(ctx)
         val base = SystemPrompts.chatSystemMessage(
@@ -184,23 +193,25 @@ internal class ChatModelSessionCoordinator(
             defaultSteps = LlamaEngine.getImageGenSteps(ctx),
             defaultCfg = LlamaEngine.getImageGenCfg(ctx),
         )
-        return agentToolsCoordinator.composeSystemPrompt(base, language)
+        return agentToolsCoordinator.composeSystemPrompt(base, language, allowExternalAgentTools)
     }
 
-    fun chatSystemPrompt(): String {
+    fun chatSystemPrompt(
+        allowExternalAgentTools: Boolean = canAdvertiseExternalAgentTools(),
+    ): String {
         val ctx = activity.applicationContext
         val locale = LocaleManager.currentLanguage(ctx).tag
         val toolEnabled = LlamaEngine.isImageToolEnabled(ctx)
         lastSystemPromptHadImageTool = toolEnabled
-        lastAgentToolsPromptFingerprint = agentToolsCoordinator.promptFingerprint()
-        val prompt = expectedChatSystemPrompt()
+        lastAgentToolsPromptFingerprint = agentToolsCoordinator.promptFingerprint(allowExternalAgentTools)
+        val prompt = expectedChatSystemPrompt(allowExternalAgentTools)
         DebugLogBridge.dump("system-prompt", prompt)
         CriticalLog.log(
             "chat",
             "system prompt built: locale=$locale toolEnabled=$toolEnabled " +
                 "agentTools=${agentToolsCoordinator.isAnyToolEnabled()} " +
                 "hasToolSection=${prompt.contains(ImageTool.NAME)} " +
-                "toolsJson=${agentToolsCoordinator.composeToolSchemasJson(toolEnabled) != null} " +
+                "toolsJson=${agentToolsCoordinator.composeToolSchemasJson(toolEnabled, allowExternalAgentTools) != null} " +
                 "chars=${prompt.length}"
         )
         return prompt
@@ -289,7 +300,7 @@ internal class ChatModelSessionCoordinator(
             appliedImageTool = lastSystemPromptHadImageTool,
             currentImageTool = LlamaEngine.isImageToolEnabled(appCtx),
             appliedAgentFingerprint = lastAgentToolsPromptFingerprint,
-            currentAgentFingerprint = agentToolsCoordinator.promptFingerprint(),
+            currentAgentFingerprint = agentToolsCoordinator.promptFingerprint(canAdvertiseExternalAgentTools()),
         )
         CriticalLog.log(
             "chat",

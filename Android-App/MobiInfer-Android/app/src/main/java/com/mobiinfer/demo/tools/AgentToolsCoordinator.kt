@@ -83,6 +83,19 @@ class AgentToolsEngine(
     },
 ) {
 
+    /**
+     * Structured payload passed to the caller on each tool follow-up round so
+     * callers can inject tool outputs strictly as `role: "tool"` messages and
+     * enforce `tool_choice: "none"` when [forceFinalSynthesis] is `true`.
+     */
+    data class ToolFollowUpTurn(
+        val roundIndex: Int,
+        val requests: List<ToolCallRequest>,
+        val results: List<ToolExecutionResult>,
+        val forceFinalSynthesis: Boolean,
+        val fallbackPrompt: String,
+    )
+
     sealed class LoopOutcome {
         /** All agent tools are disabled; caller must keep exact legacy behavior. */
         data object PassThrough : LoopOutcome()
@@ -110,7 +123,8 @@ class AgentToolsEngine(
      * Secret-free fingerprint of active agent tools + currently registered MCP
      * tools. Returns `""` when all tools are OFF.
      */
-    fun promptFingerprint(): String {
+    fun promptFingerprint(allowExternalAgentTools: Boolean = true): String {
+        if (!allowExternalAgentTools) return ""
         val cfg = activeConfig()
         if (!cfg.hasAnyEnabledTool) return ""
         val registeredNames = activeMcpTools(cfg).map { it.namespacedName }
@@ -133,9 +147,12 @@ class AgentToolsEngine(
             .map { it.descriptor }
     }
 
-    fun composeToolSchemasJson(imageToolEnabled: Boolean): String? {
+    fun composeToolSchemasJson(
+        imageToolEnabled: Boolean,
+        allowExternalAgentTools: Boolean = true,
+    ): String? {
         val cfg = activeConfig()
-        if (!cfg.hasAnyEnabledTool) {
+        if (!allowExternalAgentTools || !cfg.hasAnyEnabledTool) {
             return AgentToolsProtocol.composeToolSchemasJson(
                 imageToolEnabled = imageToolEnabled,
                 webFetchEnabled = false,
@@ -154,9 +171,10 @@ class AgentToolsEngine(
     fun composeSystemPrompt(
         baseSystemPrompt: String,
         language: LocaleManager.AppLanguage,
+        allowExternalAgentTools: Boolean = true,
     ): String {
         val cfg = activeConfig()
-        if (!cfg.hasAnyEnabledTool) return baseSystemPrompt
+        if (!allowExternalAgentTools || !cfg.hasAnyEnabledTool) return baseSystemPrompt
         return AgentToolsProtocol.composeSystemPrompt(
             basePrompt = baseSystemPrompt,
             language = language,
@@ -237,16 +255,11 @@ class AgentToolsEngine(
     }
 
     /**
-     * Runs the bounded multi-round agent tool loop for a single user turn.
-     *
-     * @param rawUserMessage The user's original message (used only to derive the
-     *   immutable user-pasted URL host allowlist for `fetch_url`).
-     * @param initialModelOutput The raw response produced by the initial LLM turn.
-     * @param consentPrompter Fail-closed prompter for mutating/unknown/tainted/unpasted calls.
-     * @param onStatusUpdate Optional UI callback invoked before tool execution.
-     * @param onTraceUpdated Optional UI callback invoked after each tool round.
-     * @param runFollowUpModelTurn Streams the follow-up LLM turn given the formatted
-     *   `<tool_response>` prompt and returns the model's raw output (or `null` if aborted).
+     * Runs the bounded multi-round agent tool loop for a single user turn,
+     * passing only the formatted fallback prompt text to [runFollowUpModelTurn].
+     * Prefer [executeToolLoop] when wiring a chat engine so tool outputs ride on
+     * `role: "tool"` and [ToolFollowUpTurn.forceFinalSynthesis] enforces
+     * `tool_choice: "none"`.
      */
     suspend fun runToolLoop(
         rawUserMessage: String,
@@ -255,6 +268,28 @@ class AgentToolsEngine(
         onStatusUpdate: suspend (toolNames: List<String>) -> Unit = {},
         onTraceUpdated: suspend (List<AgentToolsProtocol.AgentToolTraceEntry>) -> Unit = {},
         runFollowUpModelTurn: suspend (followUpPrompt: String) -> String?,
+    ): LoopOutcome = executeToolLoop(
+        rawUserMessage = rawUserMessage,
+        initialModelOutput = initialModelOutput,
+        consentPrompter = consentPrompter,
+        onStatusUpdate = onStatusUpdate,
+        onTraceUpdated = onTraceUpdated,
+        runFollowUpTurn = { turn -> runFollowUpModelTurn(turn.fallbackPrompt) },
+    )
+
+    /**
+     * Runs the bounded multi-round agent tool loop for a single user turn and
+     * supplies each round's structured [ToolFollowUpTurn] (individual tool
+     * execution results + `forceFinalSynthesis` flag + legacy fallback prompt)
+     * to [runFollowUpTurn].
+     */
+    suspend fun executeToolLoop(
+        rawUserMessage: String,
+        initialModelOutput: String,
+        consentPrompter: ToolConsentPrompter?,
+        onStatusUpdate: suspend (toolNames: List<String>) -> Unit = {},
+        onTraceUpdated: suspend (List<AgentToolsProtocol.AgentToolTraceEntry>) -> Unit = {},
+        runFollowUpTurn: suspend (ToolFollowUpTurn) -> String?,
     ): LoopOutcome {
         val cfg = activeConfig()
         if (!cfg.hasAnyEnabledTool) {
@@ -320,9 +355,16 @@ class AgentToolsEngine(
                 results = outcome.results,
                 forceFinalSynthesis = outcome.forceFinalSynthesis,
             )
+            val followUpTurn = ToolFollowUpTurn(
+                roundIndex = outcome.roundIndex,
+                requests = requests,
+                results = outcome.results,
+                forceFinalSynthesis = outcome.forceFinalSynthesis,
+                fallbackPrompt = followUpPrompt,
+            )
 
             currentCoroutineContext().ensureActive()
-            val nextOutput = runFollowUpModelTurn(followUpPrompt) ?: break
+            val nextOutput = runFollowUpTurn(followUpTurn) ?: break
             currentOutput = nextOutput
 
             if (outcome.forceFinalSynthesis) {
@@ -417,15 +459,19 @@ internal class AgentToolsCoordinator(
 
     fun isAnyToolEnabled(): Boolean = engine.isAnyToolEnabled()
 
-    fun promptFingerprint(): String = engine.promptFingerprint()
+    fun promptFingerprint(allowExternalAgentTools: Boolean = true): String =
+        engine.promptFingerprint(allowExternalAgentTools)
 
-    fun composeToolSchemasJson(imageToolEnabled: Boolean): String? =
-        engine.composeToolSchemasJson(imageToolEnabled)
+    fun composeToolSchemasJson(
+        imageToolEnabled: Boolean,
+        allowExternalAgentTools: Boolean = true,
+    ): String? = engine.composeToolSchemasJson(imageToolEnabled, allowExternalAgentTools)
 
     fun composeSystemPrompt(
         baseSystemPrompt: String,
         language: LocaleManager.AppLanguage,
-    ): String = engine.composeSystemPrompt(baseSystemPrompt, language)
+        allowExternalAgentTools: Boolean = true,
+    ): String = engine.composeSystemPrompt(baseSystemPrompt, language, allowExternalAgentTools)
 
     suspend fun syncAndDiscoverEnabledMcpServers() {
         engine.syncAndDiscoverEnabledMcpServers()
@@ -436,8 +482,8 @@ internal class AgentToolsCoordinator(
         initialModelOutput: String,
         onStatusUpdate: suspend (String) -> Unit,
         onTraceUpdated: suspend (summary: String, details: String) -> Unit,
-        runFollowUpModelTurn: suspend (followUpPrompt: String) -> String?,
-    ): AgentToolsEngine.LoopOutcome = engine.runToolLoop(
+        runFollowUpTurn: suspend (AgentToolsEngine.ToolFollowUpTurn) -> String?,
+    ): AgentToolsEngine.LoopOutcome = engine.executeToolLoop(
         rawUserMessage = rawUserMessage,
         initialModelOutput = initialModelOutput,
         consentPrompter = ToolConsentPrompter { request, reason ->
@@ -462,7 +508,7 @@ internal class AgentToolsCoordinator(
                 onTraceUpdated(summary, details)
             }
         },
-        runFollowUpModelTurn = runFollowUpModelTurn,
+        runFollowUpTurn = runFollowUpTurn,
     )
 
     fun dismissDialogs() {

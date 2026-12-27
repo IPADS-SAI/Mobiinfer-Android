@@ -47,6 +47,9 @@ object BenchmarkRunner {
         val currentLoadedContextSize: Int
         suspend fun clearContext()
         suspend fun setEnableThinkingTransient(enable: Boolean)
+        suspend fun restoreEnableThinking(savedThinking: Boolean) {
+            setEnableThinkingTransient(savedThinking)
+        }
         suspend fun resetPerformanceStats()
         fun sendUserPrompt(message: String, predictLength: Int): Flow<String>
         suspend fun readPerformanceStatsSnapshot(): LlamaEngine.NativePerformanceStats
@@ -73,6 +76,8 @@ object BenchmarkRunner {
         override suspend fun clearContext() = engine.clearContext()
         override suspend fun setEnableThinkingTransient(enable: Boolean) =
             engine.setEnableThinkingTransient(enable)
+        override suspend fun restoreEnableThinking(savedThinking: Boolean) =
+            engine.clearEnableThinkingTransient()
         override suspend fun resetPerformanceStats() = engine.resetPerformanceStats()
         override fun sendUserPrompt(message: String, predictLength: Int): Flow<String> =
             engine.sendUserPrompt(message, predictLength)
@@ -206,7 +211,7 @@ object BenchmarkRunner {
         } finally {
             withContext(NonCancellable) {
                 try {
-                    engine.setEnableThinkingTransient(metadata.savedThinking)
+                    engine.restoreEnableThinking(metadata.savedThinking)
                 } catch (_: Throwable) {
                     // Best-effort restore.
                 }
