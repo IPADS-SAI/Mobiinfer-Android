@@ -517,7 +517,7 @@ class SsrfGuardTest {
         )
 
         // 1. createSocket(host, port) pins to pinnedIp and sets SNI + HTTPS endpoint id
-        val s1 = factory.createSocket("rebound.evil.test", 443) as RecordingSslSocket
+        val s1 = factory.createSocket("rebound.evil.test", 443) as SSLSocket
         assertEquals(1, connectedEndpoints.size)
         assertArrayEquals(pinnedIp.address, connectedEndpoints[0].address.address)
         assertEquals(443, connectedEndpoints[0].port)
@@ -526,7 +526,7 @@ class SsrfGuardTest {
         assertEquals(listOf(SNIHostName("api.example.com")), s1.sslParameters.serverNames)
 
         // 2. createSocket(wrongInetAddress, port) ignores wrongInetAddress and connects to pinnedIp
-        val s2 = factory.createSocket(decoyIp, 8443) as RecordingSslSocket
+        val s2 = factory.createSocket(decoyIp, 8443) as SSLSocket
         assertEquals(2, connectedEndpoints.size)
         assertArrayEquals(pinnedIp.address, connectedEndpoints[1].address.address)
         assertEquals(8443, connectedEndpoints[1].port)
@@ -625,10 +625,25 @@ class SsrfGuardTest {
         // Pre-connected socket to primary or secondary allowed CDN IP on pinned port -> succeeds
         for (allowedIp in listOf(pinnedIp, secondaryCdnIp)) {
             val validSocket = RecordingPlainSocket(mutableListOf(), preConnectedAddress = allowedIp, preConnectedPort = 443)
-            val wrapped = factory.createSocket(validSocket, "ignored.host", 443, true) as RecordingSslSocket
+            val wrapped = factory.createSocket(validSocket, "93.184.216.34", 443, true) as SSLSocket
+            assertFalse(
+                "Returned SSLSocket must be wrapped so platform HTTP stack cannot call reflective setHostname(<ip>)",
+                wrapped is RecordingSslSocket,
+            )
             assertEquals("api.example.com", delegate.lastWrappedHost)
             assertEquals("HTTPS", wrapped.sslParameters.endpointIdentificationAlgorithm)
             assertEquals(listOf(SNIHostName("api.example.com")), wrapped.sslParameters.serverNames)
+
+            // Attempting to clear SNI / endpoint ID via setSSLParameters must not weaken pinning.
+            wrapped.sslParameters = SSLParameters()
+            assertEquals("HTTPS", wrapped.sslParameters.endpointIdentificationAlgorithm)
+            assertEquals(listOf(SNIHostName("api.example.com")), wrapped.sslParameters.serverNames)
+
+            // Mutating the underlying socket directly must still be re-pinned by startHandshake().
+            delegate.lastCreatedSocket!!.sslParameters = SSLParameters()
+            wrapped.startHandshake()
+            assertEquals("HTTPS", delegate.lastCreatedSocket!!.sslParameters.endpointIdentificationAlgorithm)
+            assertEquals(listOf(SNIHostName("api.example.com")), delegate.lastCreatedSocket!!.sslParameters.serverNames)
         }
 
         // createHostnameVerifier always passes originalHost to delegate regardless of URL host
@@ -650,7 +665,7 @@ class SsrfGuardTest {
             pinnedAddress = pinnedIp,
             plainSocketSupplier = { RecordingPlainSocket(mutableListOf()) },
         )
-        val ipSocket = ipFactory.createSocket("93.184.216.34", 443) as RecordingSslSocket
+        val ipSocket = ipFactory.createSocket("93.184.216.34", 443) as SSLSocket
         assertEquals("HTTPS", ipSocket.sslParameters.endpointIdentificationAlgorithm)
         assertEquals(emptyList<SNIHostName>(), ipSocket.sslParameters.serverNames)
     }
@@ -711,15 +726,16 @@ class SsrfGuardTest {
     private class RecordingSslSocketFactory : SSLSocketFactory() {
         var lastWrappedHost: String? = null
         var lastWrappedPort: Int = -1
+        var lastCreatedSocket: RecordingSslSocket? = null
 
         override fun getDefaultCipherSuites(): Array<String> = emptyArray()
         override fun getSupportedCipherSuites(): Array<String> = emptyArray()
-        override fun createSocket(): Socket = RecordingSslSocket()
+        override fun createSocket(): Socket = RecordingSslSocket().also { lastCreatedSocket = it }
 
         override fun createSocket(s: Socket, host: String, port: Int, autoClose: Boolean): Socket {
             lastWrappedHost = host
             lastWrappedPort = port
-            return RecordingSslSocket()
+            return RecordingSslSocket().also { lastCreatedSocket = it }
         }
 
         override fun createSocket(host: String, port: Int): Socket = RecordingSslSocket()

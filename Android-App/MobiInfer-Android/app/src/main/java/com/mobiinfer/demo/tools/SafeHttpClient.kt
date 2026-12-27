@@ -4,6 +4,7 @@ import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.net.HttpURLConnection
+import java.net.InetAddress
 import java.net.Proxy
 import java.net.SocketTimeoutException
 import java.net.URI
@@ -344,220 +345,278 @@ class SafeHttpClient(
         var redirectsFollowed = 0
 
         while (true) {
-            val remainingMs = remainingBudgetMs(deadlineNanos)
-            if (remainingMs <= 0L) {
-                return Result.Failure(
-                    code = ErrorCode.TIMEOUT,
-                    message = "Total wall-clock budget (${config.totalBudgetMs} ms) exceeded",
-                )
-            }
+            val candidateAddresses = buildCandidateAddresses(currentTarget)
+            var candidateIndex = 0
+            var redirectNextTarget: SsrfGuard.ValidatedTarget? = null
 
-            val hopConnectTimeoutMs = minOf(config.connectTimeoutMs.toLong(), remainingMs)
-                .toInt()
-                .coerceAtLeast(1)
-            val hopReadTimeoutMs = minOf(config.readTimeoutMs.toLong(), remainingMs)
-                .toInt()
-                .coerceAtLeast(1)
+            while (candidateIndex < candidateAddresses.size) {
+                val attemptTarget = if (candidateIndex == 0) {
+                    currentTarget
+                } else {
+                    currentTarget.copy(pinnedAddress = candidateAddresses[candidateIndex])
+                }
+                val hasMoreCandidates = candidateIndex + 1 < candidateAddresses.size
 
-            var connection: HttpURLConnection? = null
-            try {
-                val pinnedUrl = buildPinnedIpUrl(currentTarget)
-                connection = connectionOpener.open(pinnedUrl, currentTarget)
-                configureConnection(
-                    connection = connection,
-                    target = currentTarget,
-                    method = activeMethod,
-                    headers = activeHeaders,
-                    body = activeBody,
-                    connectTimeoutMs = hopConnectTimeoutMs,
-                    readTimeoutMs = hopReadTimeoutMs,
-                    config = config,
-                )
-
-                if (activeBody != null) {
-                    connection.doOutput = true
-                    connection.setFixedLengthStreamingMode(activeBody.size)
-                    connection.outputStream.use { out ->
-                        out.write(activeBody)
-                    }
+                val remainingMs = remainingBudgetMs(deadlineNanos)
+                if (remainingMs <= 0L) {
+                    return Result.Failure(
+                        code = ErrorCode.TIMEOUT,
+                        message = "Total wall-clock budget (${config.totalBudgetMs} ms) exceeded",
+                    )
                 }
 
-                val statusCode = connection.responseCode
-                val responseHeaders = copyResponseHeaders(connection)
-                if (statusCode in REDIRECT_STATUS_CODES) {
-                    val location = parseSingleRedirectLocation(connection, responseHeaders)
-                        ?: return Result.Failure(
-                            code = ErrorCode.INVALID_REDIRECT,
-                            message = "Redirect response ($statusCode) must contain exactly one non-blank Location header",
-                            httpStatus = statusCode,
-                        )
-                    if (redirectsFollowed >= config.maxRedirects) {
-                        return Result.Failure(
-                            code = ErrorCode.TOO_MANY_REDIRECTS,
-                            message = "Exceeded maximum redirect limit (${config.maxRedirects})",
-                            httpStatus = statusCode,
-                        )
-                    }
+                val hopConnectTimeoutMs = minOf(config.connectTimeoutMs.toLong(), remainingMs)
+                    .toInt()
+                    .coerceAtLeast(1)
+                val hopReadTimeoutMs = minOf(config.readTimeoutMs.toLong(), remainingMs)
+                    .toInt()
+                    .coerceAtLeast(1)
 
-                    val redirectValidation = SsrfGuard.validateRedirect(
-                        currentUri = ensureNonEmptyPath(currentTarget.uri),
-                        locationHeader = location,
-                        policy = config.ssrfPolicy,
-                        dnsResolver = dnsResolver,
+                var connection: HttpURLConnection? = null
+                var requestSentOrResponded = false
+                try {
+                    val pinnedUrl = buildPinnedIpUrl(attemptTarget)
+                    connection = connectionOpener.open(pinnedUrl, attemptTarget)
+                    configureConnection(
+                        connection = connection,
+                        target = attemptTarget,
+                        method = activeMethod,
+                        headers = activeHeaders,
+                        body = activeBody,
+                        connectTimeoutMs = hopConnectTimeoutMs,
+                        readTimeoutMs = hopReadTimeoutMs,
+                        config = config,
                     )
-                    val nextTarget = when (redirectValidation) {
-                        is SsrfGuard.ValidationResult.Allowed -> redirectValidation.target
-                        is SsrfGuard.ValidationResult.Rejected -> {
-                            return Result.Failure(
-                                code = ErrorCode.SSRF_BLOCKED,
-                                message = "Redirect blocked by SSRF guard: ${redirectValidation.reason}",
-                                httpStatus = statusCode,
-                                ssrfCode = redirectValidation.code,
-                            )
+
+                    if (activeBody != null) {
+                        connection.doOutput = true
+                        connection.setFixedLengthStreamingMode(activeBody.size)
+                        connection.outputStream.use { out ->
+                            out.write(activeBody)
+                            requestSentOrResponded = true
                         }
                     }
 
-                    if (currentTarget.scheme == "https" && nextTarget.scheme != "https") {
-                        return Result.Failure(
-                            code = ErrorCode.INVALID_REDIRECT,
-                            message = "Refusing scheme downgrade redirect (${currentTarget.scheme} -> ${nextTarget.scheme})",
-                            httpStatus = statusCode,
+                    val statusCode = connection.responseCode
+                    requestSentOrResponded = true
+                    val responseHeaders = copyResponseHeaders(connection)
+                    if (statusCode in REDIRECT_STATUS_CODES) {
+                        val location = parseSingleRedirectLocation(connection, responseHeaders)
+                            ?: return Result.Failure(
+                                code = ErrorCode.INVALID_REDIRECT,
+                                message = "Redirect response ($statusCode) must contain exactly one non-blank Location header",
+                                httpStatus = statusCode,
+                            )
+                        if (redirectsFollowed >= config.maxRedirects) {
+                            return Result.Failure(
+                                code = ErrorCode.TOO_MANY_REDIRECTS,
+                                message = "Exceeded maximum redirect limit (${config.maxRedirects})",
+                                httpStatus = statusCode,
+                            )
+                        }
+
+                        val redirectValidation = SsrfGuard.validateRedirect(
+                            currentUri = ensureNonEmptyPath(currentTarget.uri),
+                            locationHeader = location,
+                            policy = config.ssrfPolicy,
+                            dnsResolver = dnsResolver,
                         )
-                    }
+                        val nextTarget = when (redirectValidation) {
+                            is SsrfGuard.ValidationResult.Allowed -> redirectValidation.target
+                            is SsrfGuard.ValidationResult.Rejected -> {
+                                return Result.Failure(
+                                    code = ErrorCode.SSRF_BLOCKED,
+                                    message = "Redirect blocked by SSRF guard: ${redirectValidation.reason}",
+                                    httpStatus = statusCode,
+                                    ssrfCode = redirectValidation.code,
+                                )
+                            }
+                        }
 
-                    if ((statusCode == 303 && activeMethod != "HEAD") ||
-                        ((statusCode == 301 || statusCode == 302) && activeMethod == "POST")
-                    ) {
-                        activeMethod = "GET"
-                        activeBody = null
-                        removeHeadersCaseInsensitive(activeHeaders, setOf("content-type", "content-length"))
-                    }
-
-                    if (!isSameOrigin(currentTarget, nextTarget)) {
-                        if (activeBody != null) {
+                        if (currentTarget.scheme == "https" && nextTarget.scheme != "https") {
                             return Result.Failure(
                                 code = ErrorCode.INVALID_REDIRECT,
-                                message = "Refusing cross-origin redirect ($statusCode) carrying a request body",
+                                message = "Refusing scheme downgrade redirect (${currentTarget.scheme} -> ${nextTarget.scheme})",
                                 httpStatus = statusCode,
                             )
                         }
-                        stripCrossOriginSensitiveHeaders(activeHeaders)
+
+                        if ((statusCode == 303 && activeMethod != "HEAD") ||
+                            ((statusCode == 301 || statusCode == 302) && activeMethod == "POST")
+                        ) {
+                            activeMethod = "GET"
+                            activeBody = null
+                            removeHeadersCaseInsensitive(activeHeaders, setOf("content-type", "content-length"))
+                        }
+
+                        if (!isSameOrigin(currentTarget, nextTarget)) {
+                            if (activeBody != null) {
+                                return Result.Failure(
+                                    code = ErrorCode.INVALID_REDIRECT,
+                                    message = "Refusing cross-origin redirect ($statusCode) carrying a request body",
+                                    httpStatus = statusCode,
+                                )
+                            }
+                            stripCrossOriginSensitiveHeaders(activeHeaders)
+                        }
+
+                        redirectNextTarget = nextTarget
+                        redirectsFollowed++
+                        break
                     }
 
-                    currentTarget = nextTarget
-                    redirectsFollowed++
-                    continue
-                }
-
-                if (statusCode !in 200..299) {
-                    return Result.Failure(
-                        code = ErrorCode.HTTP_ERROR,
-                        message = "HTTP request failed with status $statusCode",
-                        httpStatus = statusCode,
-                    )
-                }
-
-                val rawContentTypes = extractHeaderValues(connection, responseHeaders, "Content-Type")
-                if (rawContentTypes.size > 1) {
-                    return Result.Failure(
-                        code = ErrorCode.DISALLOWED_CONTENT_TYPE,
-                        message = "Response contains multiple Content-Type headers",
-                        httpStatus = statusCode,
-                    )
-                }
-
-                if (activeMethod == "HEAD" || statusCode == 204 || statusCode == 205) {
-                    val parsedCt = parseContentType(rawContentTypes.firstOrNull())
-                    return Result.Success(
-                        Response(
-                            statusCode = statusCode,
-                            finalUrl = currentTarget.uri.toString(),
-                            contentType = parsedCt?.mediaType ?: "",
-                            charsetName = (parsedCt?.charset ?: Charsets.UTF_8).name(),
-                            body = "",
-                            wireBytesRead = 0L,
-                            decompressedBytesRead = 0L,
-                            redirectCount = redirectsFollowed,
-                            headers = responseHeaders,
+                    if (statusCode !in 200..299) {
+                        return Result.Failure(
+                            code = ErrorCode.HTTP_ERROR,
+                            message = "HTTP request failed with status $statusCode",
+                            httpStatus = statusCode,
                         )
-                    )
-                }
+                    }
 
-                val rawContentType = rawContentTypes.firstOrNull()
-                val parsedContentType = parseContentType(rawContentType)
-                if (parsedContentType == null ||
-                    !isContentTypeAllowed(parsedContentType.mediaType, config)
-                ) {
+                    val rawContentTypes = extractHeaderValues(connection, responseHeaders, "Content-Type")
+                    if (rawContentTypes.size > 1) {
+                        return Result.Failure(
+                            code = ErrorCode.DISALLOWED_CONTENT_TYPE,
+                            message = "Response contains multiple Content-Type headers",
+                            httpStatus = statusCode,
+                        )
+                    }
+
+                    if (activeMethod == "HEAD" || statusCode == 204 || statusCode == 205) {
+                        val parsedCt = parseContentType(rawContentTypes.firstOrNull())
+                        return Result.Success(
+                            Response(
+                                statusCode = statusCode,
+                                finalUrl = currentTarget.uri.toString(),
+                                contentType = parsedCt?.mediaType ?: "",
+                                charsetName = (parsedCt?.charset ?: Charsets.UTF_8).name(),
+                                body = "",
+                                wireBytesRead = 0L,
+                                decompressedBytesRead = 0L,
+                                redirectCount = redirectsFollowed,
+                                headers = responseHeaders,
+                            )
+                        )
+                    }
+
+                    val rawContentType = rawContentTypes.firstOrNull()
+                    val parsedContentType = parseContentType(rawContentType)
+                    if (parsedContentType == null ||
+                        !isContentTypeAllowed(parsedContentType.mediaType, config)
+                    ) {
+                        return Result.Failure(
+                            code = ErrorCode.DISALLOWED_CONTENT_TYPE,
+                            message = "Disallowed or missing Content-Type: '${rawContentType ?: ""}'",
+                            httpStatus = statusCode,
+                        )
+                    }
+
+                    val encoding = parseContentEncoding(connection, responseHeaders)
+                        ?: return Result.Failure(
+                            code = ErrorCode.UNSUPPORTED_CONTENT_ENCODING,
+                            message = "Unsupported or nested Content-Encoding",
+                            httpStatus = statusCode,
+                        )
+
+                    val declaredLength = connection.getHeaderField("Content-Length")
+                        ?.trim()
+                        ?.toLongOrNull()
+                    if (declaredLength != null && declaredLength > config.maxWireBytes) {
+                        return Result.Failure(
+                            code = ErrorCode.WIRE_SIZE_LIMIT_EXCEEDED,
+                            message = "Declared Content-Length ($declaredLength) exceeds wire cap (${config.maxWireBytes} bytes)",
+                            httpStatus = statusCode,
+                        )
+                    }
+
+                    return readBoundedResponse(
+                        connection = connection,
+                        statusCode = statusCode,
+                        finalUrl = currentTarget.uri.toString(),
+                        parsedContentType = parsedContentType,
+                        encoding = encoding,
+                        redirectsFollowed = redirectsFollowed,
+                        responseHeaders = responseHeaders,
+                        config = config,
+                        deadlineNanos = deadlineNanos,
+                    )
+                } catch (e: BudgetExceededException) {
                     return Result.Failure(
-                        code = ErrorCode.DISALLOWED_CONTENT_TYPE,
-                        message = "Disallowed or missing Content-Type: '${rawContentType ?: ""}'",
-                        httpStatus = statusCode,
+                        code = ErrorCode.TIMEOUT,
+                        message = e.message ?: "Request wall-clock budget exceeded",
                     )
-                }
-
-                val encoding = parseContentEncoding(connection, responseHeaders)
-                    ?: return Result.Failure(
-                        code = ErrorCode.UNSUPPORTED_CONTENT_ENCODING,
-                        message = "Unsupported or nested Content-Encoding",
-                        httpStatus = statusCode,
+                } catch (e: SocketTimeoutException) {
+                    if (hasMoreCandidates && !requestSentOrResponded && remainingBudgetMs(deadlineNanos) > 0L) {
+                        candidateIndex++
+                        continue
+                    }
+                    return Result.Failure(
+                        code = ErrorCode.TIMEOUT,
+                        message = "Network timeout: ${e.message ?: "timed out"}",
                     )
-
-                val declaredLength = connection.getHeaderField("Content-Length")
-                    ?.trim()
-                    ?.toLongOrNull()
-                if (declaredLength != null && declaredLength > config.maxWireBytes) {
+                } catch (e: WireLimitExceededException) {
                     return Result.Failure(
                         code = ErrorCode.WIRE_SIZE_LIMIT_EXCEEDED,
-                        message = "Declared Content-Length ($declaredLength) exceeds wire cap (${config.maxWireBytes} bytes)",
-                        httpStatus = statusCode,
+                        message = e.message ?: "Wire byte limit exceeded",
                     )
+                } catch (e: DecompressedLimitExceededException) {
+                    return Result.Failure(
+                        code = ErrorCode.DECOMPRESSED_SIZE_LIMIT_EXCEEDED,
+                        message = e.message ?: "Decompressed byte limit exceeded",
+                    )
+                } catch (e: SSLException) {
+                    if (hasMoreCandidates && !requestSentOrResponded && remainingBudgetMs(deadlineNanos) > 0L) {
+                        candidateIndex++
+                        continue
+                    }
+                    return Result.Failure(
+                        code = ErrorCode.NETWORK_ERROR,
+                        message = "TLS error: ${e.message ?: "TLS handshake failed"}",
+                    )
+                } catch (e: IOException) {
+                    if (hasMoreCandidates && !requestSentOrResponded && remainingBudgetMs(deadlineNanos) > 0L) {
+                        candidateIndex++
+                        continue
+                    }
+                    return Result.Failure(
+                        code = ErrorCode.NETWORK_ERROR,
+                        message = "I/O error: ${e.message ?: e.javaClass.simpleName}",
+                    )
+                } finally {
+                    connection?.disconnect()
                 }
+            }
 
-                return readBoundedResponse(
-                    connection = connection,
-                    statusCode = statusCode,
-                    finalUrl = currentTarget.uri.toString(),
-                    parsedContentType = parsedContentType,
-                    encoding = encoding,
-                    redirectsFollowed = redirectsFollowed,
-                    responseHeaders = responseHeaders,
-                    config = config,
-                    deadlineNanos = deadlineNanos,
-                )
-            } catch (e: BudgetExceededException) {
-                return Result.Failure(
-                    code = ErrorCode.TIMEOUT,
-                    message = e.message ?: "Request wall-clock budget exceeded",
-                )
-            } catch (e: SocketTimeoutException) {
-                return Result.Failure(
-                    code = ErrorCode.TIMEOUT,
-                    message = "Network timeout: ${e.message ?: "timed out"}",
-                )
-            } catch (e: WireLimitExceededException) {
-                return Result.Failure(
-                    code = ErrorCode.WIRE_SIZE_LIMIT_EXCEEDED,
-                    message = e.message ?: "Wire byte limit exceeded",
-                )
-            } catch (e: DecompressedLimitExceededException) {
-                return Result.Failure(
-                    code = ErrorCode.DECOMPRESSED_SIZE_LIMIT_EXCEEDED,
-                    message = e.message ?: "Decompressed byte limit exceeded",
-                )
-            } catch (e: SSLException) {
-                return Result.Failure(
-                    code = ErrorCode.NETWORK_ERROR,
-                    message = "TLS error: ${e.message ?: "TLS handshake failed"}",
-                )
-            } catch (e: IOException) {
-                return Result.Failure(
-                    code = ErrorCode.NETWORK_ERROR,
-                    message = "I/O error: ${e.message ?: e.javaClass.simpleName}",
-                )
-            } finally {
-                connection?.disconnect()
+            currentTarget = redirectNextTarget ?: return Result.Failure(
+                code = ErrorCode.NETWORK_ERROR,
+                message = "Failed to connect to any validated address",
+            )
+        }
+    }
+
+    /**
+     * Orders already-SSRF-validated addresses for bounded connection fallback:
+     * keeps [SsrfGuard.ValidatedTarget.pinnedAddress] first, then prioritizes
+     * an opposite address family (e.g., IPv4 fallback when the primary IPv6
+     * record is unreachable on IPv4-only Wi-Fi), followed by remaining unique
+     * validated addresses.
+     */
+    private fun buildCandidateAddresses(target: SsrfGuard.ValidatedTarget): List<InetAddress> {
+        val unique = ArrayList<InetAddress>(target.resolvedAddresses.size + 1)
+        fun addIfNew(addr: InetAddress) {
+            if (unique.none { it.address.contentEquals(addr.address) }) {
+                unique.add(addr)
             }
         }
+        addIfNew(target.pinnedAddress)
+        val primaryLen = target.pinnedAddress.address.size
+        for (addr in target.resolvedAddresses) {
+            if (addr.address.size != primaryLen) addIfNew(addr)
+        }
+        for (addr in target.resolvedAddresses) {
+            addIfNew(addr)
+        }
+        return unique
     }
 
     private fun configureConnection(
