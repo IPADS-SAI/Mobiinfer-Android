@@ -128,6 +128,9 @@ void server_context_impl::set_deferred_mmproj(server_deferred_mmproj_config conf
 }
 
 void server_context_impl::destroy() {
+    if (ctx_tgt) {
+        llama_context_set_kv_restore_priority(ctx_tgt, false);
+    }
     spec.reset();
     ctx_dft.reset();
     model_dft.reset();
@@ -773,6 +776,10 @@ bool server_context_impl::load_model(common_params & params, std::chrono::steady
         dft_is_dflash_non_a4 = false;
         dft_is_dspine = false;
         dft_is_feature_draft = false;
+    }
+
+    if (ctx_tgt) {
+        llama_context_set_kv_restore_priority(ctx_tgt, spec != nullptr && ctx_dft != nullptr);
     }
 
     for (int i = 0; i < params_base.n_parallel; i++) {

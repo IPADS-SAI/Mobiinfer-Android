@@ -546,11 +546,13 @@ struct llama_context {
     int64_t moe_progressive_boot_step(int32_t max_chunks, int32_t max_ms);
     void    set_kv_offload_dir(const char * dir);
     void    set_pressure_idle(bool idle);
+    void    set_kv_restore_priority(bool prioritize_over_moe);
     llama_pressure_stats get_pressure_stats() const;
     bool    can_restore_qsa_cache(int64_t headroom_kb) const;
     size_t  kv_flash_offload(bool idle_full_evict, bool already_synced = false);
     bool    kv_flash_restore(bool already_synced = false);
     bool    ensure_kv_resident_from_idle_offload();
+    bool    kv_restore_streaming_if_unpinned(bool already_synced = false);
 
     // Internal/test-only hook: when moe_slots is absent (host unit tests without packed experts),
     // tests can attach a Tier-3 MoE delegate to verify strict Tier 1->2->3 ordering and reverse restore.
@@ -861,8 +863,9 @@ private:
     struct kv_pressure_state {
         std::string           offload_dir;
         std::string           idle_file_path;
-        llama_kv_offload_mode mode                     = LLAMA_KV_OFFLOAD_MODE_NONE;
-        bool                  pressure_idle            = false;
+        llama_kv_offload_mode mode                           = LLAMA_KV_OFFLOAD_MODE_NONE;
+        bool                  pressure_idle                  = false;
+        bool                  prioritize_kv_restore_over_moe = false;
         size_t                offloaded_bytes          = 0;
         uint64_t              offload_clear_gen        = 0;
         int32_t               last_tier                = LLAMA_PRESSURE_TIER_NONE;

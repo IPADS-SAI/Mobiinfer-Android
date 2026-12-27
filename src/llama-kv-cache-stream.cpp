@@ -445,7 +445,12 @@ bool llama_kv_cache::disable_flash_streaming() {
     const uint32_t n_live = get_used_cells_max_p1();
     uint32_t alloc_cells  = get_alloc_size();
     uint32_t restore_pages = n_pages_alloc;
-    if (paged_enabled && alloc_cells == 0) {
+    if (paged_enabled && n_live == 0 && n_pages_alloc > n_pages_min) {
+        // When restoring an empty paged KV cache (e.g. conversation reset), only
+        // allocate the minimal base pages instead of re-allocating peak growth.
+        restore_pages = n_pages_min;
+        alloc_cells   = std::min(kv_size_max, restore_pages * page_size);
+    } else if (paged_enabled && alloc_cells == 0) {
         // Recover cleanly if a prior double-OOM during streaming resize left n_pages_alloc == 0.
         restore_pages = std::max(n_pages_min, (n_live + page_size - 1) / page_size);
         alloc_cells   = std::min(kv_size_max, restore_pages * page_size);
