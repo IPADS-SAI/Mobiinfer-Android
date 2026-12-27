@@ -186,7 +186,6 @@ internal class ImageStackLifecycleCoordinator(
         block: suspend (ImageEngine) -> T,
     ): PreparedExecutionResult<T> {
         if (!isCurrent()) return PreparedExecutionResult.PreparationFailed
-        ImageIdleReleaseController.onDrawStarted()
         lastImagePreparationError = null
         val ctx = activity.applicationContext
 
@@ -240,6 +239,16 @@ internal class ImageStackLifecycleCoordinator(
                     lastImagePreparationError = activity.getString(R.string.image_llm_busy_conflict)
                     return PreparedExecutionResult.PreparationFailed
                 }
+            }
+        } else if (DualStackArbitrator.isLlmActive) {
+            // An asynchronous idle image teardown transition (EVICTING_IMAGE_FOR_LLM)
+            // may still be completing even when no LLM instance exists; wait briefly
+            // rather than immediately surfacing a misleading chat-busy error.
+            val drained = DualStackArbitrator.awaitLlmIdle(timeoutMs = CHAT_DRAIN_TIMEOUT_MS)
+            if (!drained) {
+                CriticalLog.log("image", "prepareImageEngine aborted: stack transition did not settle within ${CHAT_DRAIN_TIMEOUT_MS} ms")
+                lastImagePreparationError = activity.getString(R.string.image_llm_busy_conflict)
+                return PreparedExecutionResult.PreparationFailed
             }
         }
 

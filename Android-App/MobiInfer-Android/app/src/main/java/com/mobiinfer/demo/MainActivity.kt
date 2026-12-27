@@ -2132,27 +2132,29 @@ class MainActivity : AppCompatActivity() {
         if (::imageApiStatusCapsule.isInitialized) {
             imageApiStatusCapsule.dismissDialogs()
         }
+        val remaining = (activeInstanceCount - 1).coerceAtLeast(0)
+        activeInstanceCount = remaining
+        val shouldDestroySharedEngines = MainActivityLifecycleGuard.shouldDestroySharedEngineOnMainDestroy(
+            activeInstancesAfterDecrement = remaining,
+            isFinishing = isFinishing,
+            isChangingConfigurations = isChangingConfigurations,
+            isLocaleRestart = localeSync.isLocaleRestart,
+        )
         // Never let the image stack go away underneath a running draw, active
-        // HTP0 IMAGE lease, or live Image API server; the job outlives this
-        // Activity and finishes on the native thread it owns.
+        // HTP0 IMAGE lease, live Image API server, or Activity recreation
+        // (rotation / locale restart / overlapping replacement Activity).
         val imageBusy = isImageStackBusy() || ImageLocalApiController.isRunning
         if (imageBusy) {
             CriticalLog.log("image", "onDestroy during image generation or Image API: keeping the engine alive")
         } else {
-            imageStackCoordinator.releaseImageEngine()
+            if (shouldDestroySharedEngines) {
+                imageStackCoordinator.releaseImageEngine()
+            }
             if (imageToolCoordinatorDelegate.isInitialized()) {
                 imageToolCoordinator.destroyIfIdle()
             }
         }
-        val remaining = (activeInstanceCount - 1).coerceAtLeast(0)
-        activeInstanceCount = remaining
-        if (MainActivityLifecycleGuard.shouldDestroySharedEngineOnMainDestroy(
-                activeInstancesAfterDecrement = remaining,
-                isFinishing = isFinishing,
-                isChangingConfigurations = isChangingConfigurations,
-                isLocaleRestart = localeSync.isLocaleRestart,
-            ) && ::engine.isInitialized
-        ) {
+        if (shouldDestroySharedEngines && ::engine.isInitialized) {
             engine.destroy()
         }
         super.onDestroy()

@@ -29,7 +29,7 @@ class ImageIdleReleaseControllerTest {
         ImageEngine.resetSingletonForTest()
     }
 
-    private fun awaitCondition(timeoutMs: Long = 2_000L, predicate: () -> Boolean): Boolean {
+    private fun awaitCondition(timeoutMs: Long = 3_000L, predicate: () -> Boolean): Boolean {
         val deadline = System.nanoTime() + timeoutMs * 1_000_000L
         while (System.nanoTime() < deadline) {
             if (predicate()) return true
@@ -47,8 +47,9 @@ class ImageIdleReleaseControllerTest {
             val reasons = Collections.synchronizedList(mutableListOf<String>())
             val controller = ImageIdleReleaseController.Controller(
                 scope = scope,
-                idleTtlMs = 120L,
-                backgroundDelayMs = 40L,
+                idleTtlMs = 250L,
+                backgroundDelayMs = 80L,
+                retryDelayMs = 40L,
                 isImageApiRunning = { false },
                 isImageBusy = { busy.get() },
                 isImageLoaded = { loaded.get() },
@@ -64,14 +65,14 @@ class ImageIdleReleaseControllerTest {
             controller.onDrawStarted()
             controller.onStandaloneDrawFinished()
             assertEquals(ImageIdleReleaseController.ScheduleKind.IDLE_TTL, controller.activeScheduleKind)
-            delay(40L)
+            delay(50L)
             assertTrue("Engine must stay warm during consecutive draw window", loaded.get())
             assertTrue(reasons.isEmpty())
 
-            // Draw #2 starts within TTL -> cancels timer; engine stays warm.
+            // Draw #2 starts within TTL -> cancels timer; engine stays warm past draw #1 TTL.
             controller.onDrawStarted()
             assertNull(controller.activeScheduleKind)
-            delay(140L)
+            delay(300L)
             assertTrue("Active draw #2 must never be unloaded by stale timer from draw #1", loaded.get())
             assertTrue(reasons.isEmpty())
 
@@ -79,7 +80,7 @@ class ImageIdleReleaseControllerTest {
             controller.onStandaloneDrawFinished()
             assertTrue(
                 "Engine must unload after idle TTL expires",
-                awaitCondition(1_500L) { !loaded.get() && reasons.size == 1 },
+                awaitCondition(2_000L) { !loaded.get() && reasons.size == 1 },
             )
             assertEquals(listOf("idle_ttl"), reasons.toList())
         } finally {
@@ -96,8 +97,9 @@ class ImageIdleReleaseControllerTest {
             val reasons = Collections.synchronizedList(mutableListOf<String>())
             val controller = ImageIdleReleaseController.Controller(
                 scope = scope,
-                idleTtlMs = 5_000L,
-                backgroundDelayMs = 60L,
+                idleTtlMs = 10_000L,
+                backgroundDelayMs = 80L,
+                retryDelayMs = 40L,
                 isImageApiRunning = { apiRunning.get() },
                 isImageBusy = { false },
                 isImageLoaded = { loaded.get() },
@@ -113,11 +115,11 @@ class ImageIdleReleaseControllerTest {
             apiRunning.set(true)
             controller.onStandaloneDrawFinished()
             controller.onBackground()
-            delay(120L)
+            delay(160L)
             assertTrue("Warm model must stay loaded while Image Local API is running", loaded.get())
             assertTrue(reasons.isEmpty())
 
-            // Image API stopped -> foreground draw arms 5s TTL, then backgrounding supersedes with 60ms debounce.
+            // Image API stopped -> foreground draw arms long TTL, then backgrounding supersedes with 80ms debounce.
             apiRunning.set(false)
             controller.onForeground()
             controller.onStandaloneDrawFinished()
@@ -127,7 +129,7 @@ class ImageIdleReleaseControllerTest {
             assertEquals(ImageIdleReleaseController.ScheduleKind.BACKGROUND_DEBOUNCE, controller.activeScheduleKind)
             assertTrue(
                 "Background debounce must unload without waiting for 60s idle TTL",
-                awaitCondition(1_000L) { !loaded.get() && reasons.size == 1 },
+                awaitCondition(2_000L) { !loaded.get() && reasons.size == 1 },
             )
             assertEquals(listOf("background"), reasons.toList())
         } finally {
@@ -143,8 +145,9 @@ class ImageIdleReleaseControllerTest {
             val reasons = Collections.synchronizedList(mutableListOf<String>())
             val controller = ImageIdleReleaseController.Controller(
                 scope = scope,
-                idleTtlMs = 150L,
-                backgroundDelayMs = 80L,
+                idleTtlMs = 350L,
+                backgroundDelayMs = 150L,
+                retryDelayMs = 40L,
                 isImageApiRunning = { false },
                 isImageBusy = { false },
                 isImageLoaded = { loaded.get() },
@@ -158,19 +161,19 @@ class ImageIdleReleaseControllerTest {
 
             controller.onBackground()
             assertEquals(ImageIdleReleaseController.ScheduleKind.BACKGROUND_DEBOUNCE, controller.activeScheduleKind)
-            delay(25L)
+            delay(30L)
             controller.onForeground()
             assertEquals(ImageIdleReleaseController.ScheduleKind.IDLE_TTL, controller.activeScheduleKind)
 
-            // Past original background debounce (80ms) engine must still be warm.
-            delay(75L)
+            // Past original background debounce (150ms) engine must still be warm.
+            delay(160L)
             assertTrue("Foreground return must cancel background release", loaded.get())
             assertTrue(reasons.isEmpty())
 
             // Once the re-armed idle TTL finishes, engine must still release.
             assertTrue(
                 "Re-armed idle TTL must still unload when user stops drawing",
-                awaitCondition(1_500L) { !loaded.get() && reasons.size == 1 },
+                awaitCondition(2_000L) { !loaded.get() && reasons.size == 1 },
             )
             assertEquals(listOf("idle_ttl_after_foreground"), reasons.toList())
         } finally {
@@ -187,8 +190,9 @@ class ImageIdleReleaseControllerTest {
             val reasons = Collections.synchronizedList(mutableListOf<String>())
             val controller = ImageIdleReleaseController.Controller(
                 scope = scope,
-                idleTtlMs = 5_000L,
-                backgroundDelayMs = 50L,
+                idleTtlMs = 10_000L,
+                backgroundDelayMs = 60L,
+                retryDelayMs = 40L,
                 isImageApiRunning = { false },
                 isImageBusy = { busy.get() },
                 isImageLoaded = { loaded.get() },
@@ -202,7 +206,7 @@ class ImageIdleReleaseControllerTest {
 
             controller.onDrawStarted()
             controller.onBackground()
-            delay(100L)
+            delay(140L)
             assertTrue("In-flight draw must never be unloaded when app goes to background", loaded.get())
             assertTrue(reasons.isEmpty())
 
@@ -211,7 +215,7 @@ class ImageIdleReleaseControllerTest {
             assertEquals(ImageIdleReleaseController.ScheduleKind.BACKGROUND_DEBOUNCE, controller.activeScheduleKind)
             assertTrue(
                 "Backgrounded draw must unload shortly after finishing",
-                awaitCondition(1_000L) { !loaded.get() && reasons.size == 1 },
+                awaitCondition(2_000L) { !loaded.get() && reasons.size == 1 },
             )
             assertEquals(listOf("background_after_draw"), reasons.toList())
         } finally {
@@ -255,8 +259,9 @@ class ImageIdleReleaseControllerTest {
             val reasons = Collections.synchronizedList(mutableListOf<String>())
             val controller = ImageIdleReleaseController.Controller(
                 scope = scope,
-                idleTtlMs = 5_000L,
-                backgroundDelayMs = 5_000L,
+                idleTtlMs = 10_000L,
+                backgroundDelayMs = 10_000L,
+                retryDelayMs = 40L,
                 isImageApiRunning = { apiRunning.get() },
                 isImageBusy = { busy.get() },
                 isImageLoaded = { loaded.get() },
@@ -268,20 +273,21 @@ class ImageIdleReleaseControllerTest {
                 log = {},
             )
 
-            // Memory pressure while drawing must defer until draw ends.
+            // Critical pressure while drawing must defer and MUST NOT be downgraded by later API-respecting events.
             controller.onDrawStarted()
             controller.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL)
+            controller.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_BACKGROUND)
             assertTrue(controller.isPendingImmediateAfterDraw)
-            delay(50L)
+            delay(60L)
             assertTrue("Active draw must not be freed under memory pressure", loaded.get())
             assertTrue(reasons.isEmpty())
 
-            // Finishing the draw immediately triggers the deferred critical release even if API flag is true.
+            // Even non-standalone (:8081 API / tool) draw completion must drain deferred critical pressure.
             busy.set(false)
-            controller.onStandaloneDrawFinished()
+            controller.onNonStandaloneDrawFinished()
             assertTrue(
-                "Deferred memory-pressure release must run immediately after draw finishes",
-                awaitCondition(1_000L) { !loaded.get() && reasons.size == 1 },
+                "Deferred critical release must drain after non-standalone draw finishes",
+                awaitCondition(2_000L) { !loaded.get() && reasons.size == 1 },
             )
             assertEquals(listOf("trim_memory_${ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL}"), reasons.toList())
 
@@ -291,7 +297,92 @@ class ImageIdleReleaseControllerTest {
             controller.onLowMemory()
             assertTrue(
                 "onLowMemory must immediately release idle image model",
-                awaitCondition(1_000L) { !loaded.get() && reasons.size == 1 },
+                awaitCondition(2_000L) { !loaded.get() && reasons.size == 1 },
+            )
+            assertEquals(listOf("on_low_memory"), reasons.toList())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun skippedReleaseRetriesUntilOppositeStackLeaseFinishes() = runBlocking {
+        val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        try {
+            val loaded = AtomicBoolean(true)
+            val llmHoldingLease = AtomicBoolean(true)
+            val attempts = AtomicInteger(0)
+            val controller = ImageIdleReleaseController.Controller(
+                scope = scope,
+                idleTtlMs = 40L,
+                backgroundDelayMs = 40L,
+                retryDelayMs = 40L,
+                isImageApiRunning = { false },
+                isImageBusy = { false },
+                isImageLoaded = { loaded.get() },
+                releaseIdleImage = {
+                    attempts.incrementAndGet()
+                    if (llmHoldingLease.get()) {
+                        false
+                    } else {
+                        loaded.set(false)
+                        true
+                    }
+                },
+                log = {},
+            )
+
+            controller.onStandaloneDrawFinished()
+            // Wait for at least one blocked attempt while LLM holds the lease.
+            assertTrue("Expected initial release attempt while LLM busy", awaitCondition(2_000L) { attempts.get() >= 1 })
+            assertTrue("Engine must remain loaded while LLM blocks release", loaded.get())
+
+            // Release LLM lease -> retry loop must succeed automatically without dropping the schedule.
+            llmHoldingLease.set(false)
+            assertTrue(
+                "Retry must unload idle engine once LLM lease clears",
+                awaitCondition(2_000L) { !loaded.get() && attempts.get() >= 2 },
+            )
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun deferredApiRespectingReleaseUpgradesToCriticalWithoutDowngrade() = runBlocking {
+        val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        try {
+            val loaded = AtomicBoolean(true)
+            val busy = AtomicBoolean(true)
+            val apiRunning = AtomicBoolean(false)
+            val reasons = Collections.synchronizedList(mutableListOf<String>())
+            val controller = ImageIdleReleaseController.Controller(
+                scope = scope,
+                idleTtlMs = 10_000L,
+                backgroundDelayMs = 10_000L,
+                retryDelayMs = 40L,
+                isImageApiRunning = { apiRunning.get() },
+                isImageBusy = { busy.get() },
+                isImageLoaded = { loaded.get() },
+                loadedModelId = { "sd-moss-image-q4" },
+                releaseIdleImage = { reason ->
+                    reasons.add(reason)
+                    loaded.set(false)
+                    true
+                },
+                log = {},
+            )
+
+            // API-respecting deferral first, then upgraded by onLowMemory(), then API turns on before finish.
+            controller.onDrawStarted()
+            controller.onModelSelectionChanged("qwen4-35b-a3b-q40")
+            controller.onLowMemory()
+            apiRunning.set(true)
+            busy.set(false)
+            controller.onNonStandaloneDrawFinished()
+            assertTrue(
+                "Upgraded onLowMemory deferral must still unload even if Image API started mid-draw",
+                awaitCondition(2_000L) { !loaded.get() && reasons.size == 1 },
             )
             assertEquals(listOf("on_low_memory"), reasons.toList())
         } finally {
@@ -309,6 +400,7 @@ class ImageIdleReleaseControllerTest {
             val reasons = Collections.synchronizedList(mutableListOf<String>())
             val controller = ImageIdleReleaseController.Controller(
                 scope = scope,
+                retryDelayMs = 40L,
                 isImageApiRunning = { apiRunning.get() },
                 isImageBusy = { false },
                 isImageLoaded = { loaded.get() },
@@ -324,14 +416,14 @@ class ImageIdleReleaseControllerTest {
 
             // Selecting the same model keeps it warm.
             controller.onModelSelectionChanged("sd-moss-image-q4")
-            delay(40L)
+            delay(50L)
             assertTrue(loaded.get())
             assertTrue(reasons.isEmpty())
 
             // Switching while Image Local API is running keeps it warm for API traffic.
             apiRunning.set(true)
             controller.onModelSelectionChanged("qwen4-35b-a3b-q40")
-            delay(40L)
+            delay(50L)
             assertTrue(loaded.get())
             assertTrue(reasons.isEmpty())
 
@@ -340,7 +432,7 @@ class ImageIdleReleaseControllerTest {
             controller.onModelSelectionChanged("qwen4-35b-a3b-q40")
             assertTrue(
                 "Switching away from loaded image model must release immediately",
-                awaitCondition(1_000L) { !loaded.get() && reasons.size == 1 },
+                awaitCondition(2_000L) { !loaded.get() && reasons.size == 1 },
             )
             assertEquals(listOf("model_switched:sd-moss-image-q4->qwen4-35b-a3b-q40"), reasons.toList())
         } finally {
@@ -349,7 +441,7 @@ class ImageIdleReleaseControllerTest {
     }
 
     @Test
-    fun processForegroundTrackerIgnoresIntraAppNavigationAndConfigChanges() {
+    fun processForegroundTrackerHandlesMultiActivityConfigChangesAndBackgroundRecovery() {
         val events = mutableListOf<String>()
         val tracker = ImageIdleReleaseController.ProcessForegroundTracker(
             onProcessForeground = { events += "fg" },
@@ -365,17 +457,23 @@ class ImageIdleReleaseControllerTest {
         tracker.onActivityStopped(isChangingConfigurations = false)
         assertTrue("Intra-app Activity transition must not fire background", events.isEmpty())
 
-        // Returning to MainActivity (1 -> 2 -> 1) stays in foreground.
+        // Multi-Activity config change: B starts (1->2), B stops changingConfig (2->1),
+        // then A truly backgrounds (1->0) and later resumes (0->1) -> MUST fire both bg and fg.
         tracker.onActivityStarted()
-        tracker.onActivityStopped(isChangingConfigurations = false)
+        tracker.onActivityStopped(isChangingConfigurations = true)
         assertTrue(events.isEmpty())
+        tracker.onActivityStopped(isChangingConfigurations = false)
+        assertEquals(listOf("bg"), events)
+        tracker.onActivityStarted()
+        assertEquals(listOf("bg", "fg"), events)
 
-        // Configuration change recreation (1 -> 0 with changingConfig -> 1) must not fire bg/fg.
+        // Single-Activity config change (1 -> 0 with changingConfig -> 1) must NOT fire bg/fg.
+        events.clear()
         tracker.onActivityStopped(isChangingConfigurations = true)
         tracker.onActivityStarted()
         assertTrue("Configuration change must not trigger background unload", events.isEmpty())
 
-        // Leaving app (1 -> 0) triggers background; returning (0 -> 1) triggers foreground.
+        // Normal app background (1 -> 0) and return (0 -> 1).
         tracker.onActivityStopped(isChangingConfigurations = false)
         assertEquals(listOf("bg"), events)
         tracker.onActivityStarted()
@@ -405,6 +503,7 @@ class ImageIdleReleaseControllerTest {
                 scope = scope,
                 idleTtlMs = 50L,
                 backgroundDelayMs = 20L,
+                retryDelayMs = 20L,
                 isImageApiRunning = { false },
                 isImageBusy = { DualStackArbitrator.isProcessImageBusy() },
                 isImageLoaded = { DualStackArbitrator.isProcessImageLoaded() },

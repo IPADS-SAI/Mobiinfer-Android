@@ -152,9 +152,7 @@ internal class ImageToolCoordinator(
             } finally {
                 if (imageJob === coroutineContext[Job]) imageJob = null
                 imageStackCoordinator.releaseImageEngineIfPending()
-                if (isStandaloneDraw) {
-                    ImageIdleReleaseController.onStandaloneDrawFinished()
-                }
+                ImageIdleReleaseController.onDrawFinished(armIdleTtl = isStandaloneDraw)
                 onImageStackIdle()
             }
         }
@@ -608,6 +606,7 @@ internal class ImageToolCoordinator(
         // runs inside it.
         onCancelActiveGeneration()
         ImageLocalApiController.beginInteractiveEngineSession()
+        var cancelledInDraw = false
         val drawResult: Pair<ImageEngine, Long?>? = try {
             val outcome = try {
                 // Preparation and generation run detached under one continuous
@@ -662,13 +661,15 @@ internal class ImageToolCoordinator(
                 // failed", and only the log can tell them apart.
                 CriticalLog.log("image", "tool preparation cancelled: ${e.message}")
                 drawUi.stop()
-                return false
+                cancelledInDraw = true
+                null
             } catch (e: Exception) {
                 Log.e(TAG, "Image tool: preparation failed", e)
                 CriticalLog.log("image", "tool preparation failed: ${e.javaClass.simpleName}: ${e.message}")
                 ImageStackLifecycleCoordinator.PreparedExecutionResult.PreparationFailed
             }
             when (outcome) {
+                null -> null
                 is ImageStackLifecycleCoordinator.PreparedExecutionResult.PreparationFailed -> {
                     // The ticker is already running (it was started before preparation,
                     // so the wait was visible). Nothing else will stop it on this path.
@@ -689,10 +690,13 @@ internal class ImageToolCoordinator(
             ImageLocalApiController.endInteractiveEngineSession()
         }
         if (drawResult == null) {
-            releaseToolImageContextIfAllowed(
-                imageStackCoordinator.imageEngine ?: ImageEngine.getInstanceOrNull(),
-                forceEvenIfApiRunning = false,
-            )
+            withContext(NonCancellable) {
+                releaseToolImageContextIfAllowed(
+                    imageStackCoordinator.imageEngine ?: ImageEngine.getInstanceOrNull(),
+                    forceEvenIfApiRunning = false,
+                )
+            }
+            if (cancelledInDraw) return false
             return false
         }
         val (imageEngine, usedSeed) = drawResult

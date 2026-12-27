@@ -37,12 +37,16 @@ import kotlinx.coroutines.launch
  * - Never blocks the main thread; all native releases execute asynchronously
  *   through [DualStackArbitrator.releaseIdleImageEngineIfUnowned], which
  *   strictly refuses to free a context while an IMAGE or LLM lease is active.
+ * - If an active opposite-stack lease temporarily blocks release, the
+ *   controller retries on [RETRY_DELAY_MS] while the engine remains loaded so
+ *   scheduled or critical releases are never silently dropped.
  */
 object ImageIdleReleaseController {
     private const val TAG = "ImageIdleRelease"
 
     internal const val IDLE_TTL_MS = 60_000L
     internal const val BACKGROUND_RELEASE_DELAY_MS = 5_000L
+    internal const val RETRY_DELAY_MS = 1_500L
 
     internal enum class ScheduleKind {
         IDLE_TTL,
@@ -119,9 +123,12 @@ object ImageIdleReleaseController {
                     startedCount--
                 }
                 if (isChangingConfigurations) {
-                    changingConfigurations = true
+                    if (startedCount == 0) {
+                        changingConfigurations = true
+                    }
                     false
                 } else if (startedCount == 0) {
+                    changingConfigurations = false
                     inBackground = true
                     true
                 } else {
@@ -150,6 +157,7 @@ object ImageIdleReleaseController {
         private val scope: CoroutineScope,
         private val idleTtlMs: Long = IDLE_TTL_MS,
         private val backgroundDelayMs: Long = BACKGROUND_RELEASE_DELAY_MS,
+        private val retryDelayMs: Long = RETRY_DELAY_MS,
         private val isImageApiRunning: () -> Boolean,
         private val isImageBusy: () -> Boolean,
         private val isImageLoaded: () -> Boolean,
@@ -164,6 +172,7 @@ object ImageIdleReleaseController {
         private var pendingImmediateRespectApi = false
         private var scheduledJob: Job? = null
         private var scheduledKind: ScheduleKind? = null
+        private var scheduledRespectApi = true
         private var generation = 0L
 
         internal val activeScheduleKind: ScheduleKind?
@@ -187,10 +196,15 @@ object ImageIdleReleaseController {
             }
         }
 
-        fun onStandaloneDrawFinished() {
-            if (!isImageLoaded()) return
-            val apiRunningNow = isImageApiRunning()
+        fun onStandaloneDrawFinished() = onDrawFinished(armIdleTtl = true)
+
+        fun onNonStandaloneDrawFinished() = onDrawFinished(armIdleTtl = false)
+
+        fun onDrawFinished(armIdleTtl: Boolean) {
+            var logMsg: String? = null
             synchronized(lock) {
+                if (!isImageLoaded()) return
+                val apiRunningNow = isImageApiRunning()
                 if (pendingImmediateRelease) {
                     val reason = pendingImmediateReason ?: "memory_pressure_after_draw"
                     val respectApi = pendingImmediateRespectApi
@@ -198,43 +212,53 @@ object ImageIdleReleaseController {
                     pendingImmediateReason = null
                     pendingImmediateRespectApi = false
                     if (!respectApi || !apiRunningNow) {
-                        scheduleLocked(ScheduleKind.IMMEDIATE, 0L, reason)
+                        logMsg = scheduleLocked(ScheduleKind.IMMEDIATE, 0L, reason, respectApi)
                     }
-                    return
-                }
-                if (apiRunningNow) {
-                    return
-                }
-                if (inBackground) {
-                    scheduleLocked(ScheduleKind.BACKGROUND_DEBOUNCE, backgroundDelayMs, "background_after_draw")
-                } else {
-                    scheduleLocked(ScheduleKind.IDLE_TTL, idleTtlMs, "idle_ttl")
+                } else if (armIdleTtl && !apiRunningNow) {
+                    logMsg = if (inBackground) {
+                        scheduleLocked(
+                            ScheduleKind.BACKGROUND_DEBOUNCE,
+                            backgroundDelayMs,
+                            "background_after_draw",
+                            respectApiServer = true,
+                        )
+                    } else {
+                        scheduleLocked(
+                            ScheduleKind.IDLE_TTL,
+                            idleTtlMs,
+                            "idle_ttl",
+                            respectApiServer = true,
+                        )
+                    }
                 }
             }
+            logMsg?.let(log)
         }
 
         fun onForeground() {
-            val loadedNow = isImageLoaded()
-            val busyNow = isImageBusy()
-            val apiRunningNow = isImageApiRunning()
+            var logMsg: String? = null
             synchronized(lock) {
                 inBackground = false
                 if (scheduledKind == ScheduleKind.BACKGROUND_DEBOUNCE) {
                     cancelScheduledLocked()
-                    if (loadedNow && !busyNow && !apiRunningNow) {
-                        scheduleLocked(ScheduleKind.IDLE_TTL, idleTtlMs, "idle_ttl_after_foreground")
+                    if (isImageLoaded() && !isImageBusy() && !isImageApiRunning()) {
+                        logMsg = scheduleLocked(
+                            ScheduleKind.IDLE_TTL,
+                            idleTtlMs,
+                            "idle_ttl_after_foreground",
+                            respectApiServer = true,
+                        )
                     }
                 }
             }
+            logMsg?.let(log)
         }
 
         fun onBackground() {
-            val loadedNow = isImageLoaded()
-            val busyNow = isImageBusy()
-            val apiRunningNow = isImageApiRunning()
+            var logMsg: String? = null
             synchronized(lock) {
                 inBackground = true
-                if (apiRunningNow || !loadedNow || busyNow) {
+                if (isImageApiRunning() || !isImageLoaded() || isImageBusy()) {
                     return
                 }
                 if (scheduledJob?.isActive == true &&
@@ -242,8 +266,14 @@ object ImageIdleReleaseController {
                 ) {
                     return
                 }
-                scheduleLocked(ScheduleKind.BACKGROUND_DEBOUNCE, backgroundDelayMs, "background")
+                logMsg = scheduleLocked(
+                    ScheduleKind.BACKGROUND_DEBOUNCE,
+                    backgroundDelayMs,
+                    "background",
+                    respectApiServer = true,
+                )
             }
+            logMsg?.let(log)
         }
 
         fun onModelSelectionChanged(selectedModelId: String) {
@@ -279,21 +309,33 @@ object ImageIdleReleaseController {
         }
 
         private fun requestImmediateRelease(reason: String, respectApiServer: Boolean) {
-            if (respectApiServer && isImageApiRunning()) return
-            if (!isImageLoaded()) return
-            val busyNow = isImageBusy()
+            var logMsg: String? = null
             synchronized(lock) {
-                if (busyNow) {
-                    pendingImmediateRelease = true
-                    pendingImmediateReason = reason
-                    pendingImmediateRespectApi = respectApiServer
-                    log("deferring immediate release ($reason): draw is in progress")
-                    return
+                if (respectApiServer && isImageApiRunning()) return
+                if (!isImageLoaded()) return
+                if (isImageBusy()) {
+                    recordDeferredImmediateLocked(reason, respectApiServer)
+                    logMsg = "deferring immediate release ($reason): draw is in progress"
+                } else {
+                    val alreadyImmediate = scheduledJob?.isActive == true && scheduledKind == ScheduleKind.IMMEDIATE
+                    if (alreadyImmediate && (respectApiServer || !scheduledRespectApi)) {
+                        return
+                    }
+                    logMsg = scheduleLocked(ScheduleKind.IMMEDIATE, 0L, reason, respectApiServer)
                 }
-                if (scheduledJob?.isActive == true && scheduledKind == ScheduleKind.IMMEDIATE) {
-                    return
-                }
-                scheduleLocked(ScheduleKind.IMMEDIATE, 0L, reason)
+            }
+            logMsg?.let(log)
+        }
+
+        private fun recordDeferredImmediateLocked(reason: String, respectApiServer: Boolean) {
+            if (!pendingImmediateRelease) {
+                pendingImmediateRelease = true
+                pendingImmediateReason = reason
+                pendingImmediateRespectApi = respectApiServer
+            } else if (!respectApiServer && pendingImmediateRespectApi) {
+                // Monotonically upgrade: critical pressure overrides API-respecting deferral.
+                pendingImmediateRespectApi = false
+                pendingImmediateReason = reason
             }
         }
 
@@ -301,18 +343,20 @@ object ImageIdleReleaseController {
             scheduledJob?.cancel()
             scheduledJob = null
             scheduledKind = null
+            scheduledRespectApi = true
         }
 
-        private fun scheduleLocked(kind: ScheduleKind, delayMs: Long, reason: String) {
+        private fun scheduleLocked(
+            kind: ScheduleKind,
+            delayMs: Long,
+            reason: String,
+            respectApiServer: Boolean,
+        ): String {
             cancelScheduledLocked()
             val expectedGen = ++generation
             scheduledKind = kind
+            scheduledRespectApi = respectApiServer
             val safeDelayMs = delayMs.coerceAtLeast(0L)
-            if (safeDelayMs > 0L) {
-                log("scheduled $kind release in ${safeDelayMs}ms ($reason)")
-            } else {
-                log("scheduled immediate release ($reason)")
-            }
             val job = scope.launch(start = CoroutineStart.LAZY) {
                 val selfJob = coroutineContext[Job]
                 try {
@@ -328,12 +372,13 @@ object ImageIdleReleaseController {
                             if (scheduledJob === selfJob) {
                                 scheduledJob = null
                                 scheduledKind = null
+                                scheduledRespectApi = true
                             }
                             true
                         }
                     }
                     if (!proceed) return@launch
-                    if (kind != ScheduleKind.IMMEDIATE && isImageApiRunning()) {
+                    if (respectApiServer && isImageApiRunning()) {
                         log("skipping $kind release ($reason): Image Local API is running")
                         return@launch
                     }
@@ -342,8 +387,7 @@ object ImageIdleReleaseController {
                         if (kind == ScheduleKind.IMMEDIATE) {
                             synchronized(lock) {
                                 if (generation == expectedGen) {
-                                    pendingImmediateRelease = true
-                                    pendingImmediateReason = reason
+                                    recordDeferredImmediateLocked(reason, respectApiServer)
                                 }
                             }
                         }
@@ -362,17 +406,43 @@ object ImageIdleReleaseController {
                         false
                     }
                     log("release ($reason) -> ${if (released) "freed" else "skipped"}")
+                    if (!released && isImageLoaded()) {
+                        // Opposite stack (e.g. an active LLM lease) temporarily blocked
+                        // releaseIdleImageEngineIfUnowned: retry while still loaded.
+                        var retryLog: String? = null
+                        synchronized(lock) {
+                            val stillValid = generation == expectedGen &&
+                                (kind != ScheduleKind.BACKGROUND_DEBOUNCE || inBackground) &&
+                                (!respectApiServer || !isImageApiRunning())
+                            if (stillValid && isImageLoaded()) {
+                                if (isImageBusy()) {
+                                    if (kind == ScheduleKind.IMMEDIATE) {
+                                        recordDeferredImmediateLocked(reason, respectApiServer)
+                                    }
+                                } else {
+                                    retryLog = scheduleLocked(kind, retryDelayMs, reason, respectApiServer)
+                                }
+                            }
+                        }
+                        retryLog?.let(log)
+                    }
                 } finally {
                     synchronized(lock) {
                         if (scheduledJob === selfJob) {
                             scheduledJob = null
                             scheduledKind = null
+                            scheduledRespectApi = true
                         }
                     }
                 }
             }
             scheduledJob = job
             job.start()
+            return if (safeDelayMs > 0L) {
+                "scheduled $kind release in ${safeDelayMs}ms ($reason)"
+            } else {
+                "scheduled immediate release ($reason)"
+            }
         }
 
         internal fun resetForTest() {
@@ -394,6 +464,7 @@ object ImageIdleReleaseController {
         scope = controllerScope,
         idleTtlMs = IDLE_TTL_MS,
         backgroundDelayMs = BACKGROUND_RELEASE_DELAY_MS,
+        retryDelayMs = RETRY_DELAY_MS,
         isImageApiRunning = { ImageLocalApiController.isRunning },
         isImageBusy = { DualStackArbitrator.isProcessImageBusy() },
         isImageLoaded = { DualStackArbitrator.isProcessImageLoaded() },
@@ -433,6 +504,10 @@ object ImageIdleReleaseController {
     fun onDrawStarted() = controller.onDrawStarted()
 
     fun onStandaloneDrawFinished() = controller.onStandaloneDrawFinished()
+
+    fun onNonStandaloneDrawFinished() = controller.onNonStandaloneDrawFinished()
+
+    fun onDrawFinished(armIdleTtl: Boolean) = controller.onDrawFinished(armIdleTtl)
 
     fun onForeground() = controller.onForeground()
 

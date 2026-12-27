@@ -624,6 +624,8 @@ object ImageLocalApiController {
                     )
                     if (action.shouldRelease) {
                         releaseLoadedImageEngineAsync(appContext, expectedEpoch = action.expectedEpoch)
+                    } else {
+                        ImageIdleReleaseController.onNonStandaloneDrawFinished()
                     }
                 }
             }
@@ -650,7 +652,6 @@ object ImageLocalApiController {
             }
 
             val engine = ImageEngine.getInstance(appContext)
-            ImageIdleReleaseController.onDrawStarted()
             // Reject an unavailable build before memory arbitration can evict chat.
             if (!engine.awaitInitialized()) {
                 throw ImageLocalApiServer.HttpError(
@@ -723,6 +724,7 @@ object ImageLocalApiController {
                     error("unreachable")
                 },
             ) {
+                ImageIdleReleaseController.onDrawStarted()
                 var loadMs = 0L
                 if (!engine.canReuse(session)) {
                     if (engine.isLoaded) {
