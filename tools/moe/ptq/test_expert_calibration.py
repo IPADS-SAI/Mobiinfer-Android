@@ -29,6 +29,9 @@ class ExpertCalibrationTests(unittest.TestCase):
             parser = argparse.ArgumentParser()
             parser.add_argument("--fmt", default="mix23")
             parser.add_argument("--batch-exp", type=int, default=8)
+            parser.add_argument("--tau-in", type=float, default=4096.0)
+            parser.add_argument("--damp", type=float, default=0.25)
+            parser.add_argument("--damp-down", type=float, default=0.08)
             parser.add_argument("--gpus", default="0")
             with mock.patch.object(sys, "argv", ["calibration", *values]):
                 return calibration.parse_args(parser)
@@ -44,6 +47,10 @@ class ExpertCalibrationTests(unittest.TestCase):
             ("--gpus", "-1"),
             ("--gpus", "0,bad"),
             ("--batch-exp", "0"),
+            ("--tau-in", "nan"),
+            ("--tau-in", "-1"),
+            ("--damp", "inf"),
+            ("--damp-down", "nan"),
             ("--int-hmx", "64"),
             ("--int-hmx-fwht",),
             ("--fmt", "iq2_nl", "--int-hmx", "auto"),
@@ -54,6 +61,42 @@ class ExpertCalibrationTests(unittest.TestCase):
                 self.assertRaises(SystemExit),
             ):
                 parse(*argv)
+
+    def test_reject_bad_worker_results_before_publication(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            args = SimpleNamespace(
+                base_gguf=root / "base.gguf",
+                f16_gguf=root / "f16.gguf",
+                out_gguf=root / "out.gguf",
+                gpus=[0],
+                fmt="mix23",
+            )
+            for path in (args.base_gguf, args.f16_gguf, args.out_gguf):
+                path.write_bytes(b"original")
+            stats = [{"layer": i} for i in range(40)]
+            for invalid in (
+                stats[:-1],
+                stats + [stats[-1]],
+                [*stats[:-1], {"layer": 39, "mse_gate": float("nan")}],
+                [*stats[:-1], {"layer": 39, "int_hmx_replay": {"sse": float("inf")}}],
+            ):
+                with (
+                    mock.patch.object(
+                        calibration, "parse_gguf", return_value=(0, {})
+                    ) as parse,
+                    mock.patch.object(
+                        calibration, "validate_tensors", return_value=([], {})
+                    ),
+                    mock.patch.object(calibration, "patch_experts") as patch,
+                    self.assertRaises(ValueError),
+                ):
+                    calibration.run(args, {}, mock.Mock(return_value=invalid))
+                parse.assert_any_call(args.base_gguf, validate_layout=True)
+                parse.assert_any_call(args.f16_gguf, validate_layout=True)
+                patch.assert_not_called()
+                self.assertEqual(args.out_gguf.read_bytes(), b"original")
+                self.assertFalse(list(root.glob(".ptq-layers-*")))
 
     def test_reject_alias_before_copy(self):
         with tempfile.TemporaryDirectory() as d:
@@ -129,6 +172,12 @@ class ExpertCalibrationTests(unittest.TestCase):
             a, b = calibration.load_inputs(root, 39, counts)
             np.testing.assert_array_equal(x, a)
             np.testing.assert_array_equal(ids, b)
+            x[1, -1] = np.nan
+            x.tofile(root / "X_L39.fp16")
+            with self.assertRaisesRegex(ValueError, "Non-finite"):
+                calibration.load_inputs(root, 39, counts)
+            x.fill(0)
+            x.tofile(root / "X_L39.fp16")
             for bad in (ids[:1], ids[::-1] + 1, -ids, ids + 256, ids[:0]):
                 bad.tofile(path)
                 with self.assertRaisesRegex(ValueError, "layer 39"):

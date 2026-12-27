@@ -1,6 +1,7 @@
 """GGUF and activation handling shared by the Qwen4 expert calibrators."""
 
 import json
+import math
 import shutil
 import tempfile
 from concurrent.futures import ProcessPoolExecutor
@@ -39,6 +40,10 @@ def parse_args(parser):
         parser.error("--int-hmx requires HQ2, HQ3, HQ4, HQ5 or Mix23")
     if args.batch_exp <= 0:
         parser.error("--batch-exp must be positive")
+    for name in ("damp", "damp_down", "tau_in"):
+        value = getattr(args, name, 0)
+        if not math.isfinite(value) or value < 0:
+            parser.error(f"--{name.replace('_', '-')} must be finite and nonnegative")
     try:
         args.gpus = [int(x) for x in args.gpus.split(",")]
     except ValueError:
@@ -93,11 +98,27 @@ def validate_tensors(fmt, specs, base, f16):
     return formats, offsets
 
 
+def read_finite(path, dtype, shape, offset=0):
+    data = np.fromfile(path, dtype=dtype, count=math.prod(shape), offset=offset)
+    # Bound the temporary mask for multi-hundred-MiB expert tensors.
+    step = 8 << 20
+    for start in range(0, len(data), step):
+        if not np.isfinite(data[start : start + step]).all():
+            raise ValueError(f"Non-finite data in {path} at tensor offset {offset}")
+    return data.reshape(shape)
+
+
+def read_down_hessian(directory, layer):
+    path = Path(directory) / f"H_down_L{layer:02d}.f32"
+    shape = (256, 512, 512)
+    if path.stat().st_size != math.prod(shape) * np.dtype(np.float32).itemsize:
+        raise ValueError(f"Inconsistent Hessian size at layer {layer}")
+    return read_finite(path, np.float32, shape)
+
+
 def read_weights(path, offsets, layer):
     def read(name, dims):
-        return np.fromfile(
-            path, dtype=np.float16, count=int(np.prod(dims)), offset=offsets[name]
-        ).reshape(dims[::-1])
+        return read_finite(path, np.float16, dims[::-1], offsets[name])
 
     return tuple(
         read(f"blk.{layer}.ffn_{kind}_exps.weight", dims)
@@ -120,15 +141,9 @@ def run(args, specs, worker):
             destination.samefile(p) for p in (args.base_gguf, args.f16_gguf)
         ):
             raise ValueError("Calibration output must differ from both input GGUFs")
-    _, f16 = parse_gguf(args.f16_gguf)
-    _, base = parse_gguf(args.base_gguf)
+    _, f16 = parse_gguf(args.f16_gguf, validate_layout=True)
+    _, base = parse_gguf(args.base_gguf, validate_layout=True)
     formats, offsets = validate_tensors(args.fmt, specs, base, f16)
-    for path, tensors in ((args.f16_gguf, f16), (args.base_gguf, base)):
-        size = Path(path).stat().st_size
-        for name in offsets:
-            t = tensors[name]
-            if t.abs_offset + t.n_bytes() > size:
-                raise ValueError(f"Truncated expert tensor {name} in {path}")
     out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".ptq-layers-", dir=out.parent) as tmp:
         n = len(args.gpus)
@@ -142,6 +157,10 @@ def run(args, specs, worker):
             with ProcessPoolExecutor(max_workers=n) as pool:
                 stats = [s for part in pool.map(worker, jobs) for s in part]
         stats.sort(key=lambda layer: layer["layer"])
+        if [item["layer"] for item in stats] != list(range(40)):
+            raise ValueError("Expected exactly one calibration result per layer")
+        # Check nested replay metrics as well, before replacing a working model.
+        json.dumps(stats, allow_nan=False)
         patch_experts(args, base, tmp)
     return stats
 
@@ -169,7 +188,7 @@ def load_inputs(directory, layer, counts):
         raise ValueError(
             f"Inconsistent calibration rows or routing counts at layer {layer}"
         )
-    x = np.fromfile(x_path, dtype=np.float16).reshape(-1, 2048)
+    x = read_finite(x_path, np.float16, (n, 2048))
     return x, ids
 
 

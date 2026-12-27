@@ -197,9 +197,7 @@ def process_layer_subset_cd(args_tuple):
             H_layer.addmm_(xc.T, xc)
         H_layer /= float(T)
 
-        H_down_np = np.fromfile(
-            os.path.join(hess_dir, f"H_down_L{L:02d}.f32"), dtype=np.float32
-        ).reshape(256, 512, 512)
+        H_down_np = calibration.read_down_hessian(hess_dir, L)
         nt_L = n_tok_all[L]
 
         W_gate_np, W_up_np, W_down_np = calibration.read_weights(args.f16_gguf, f16_offsets, L)

@@ -105,6 +105,15 @@ class TestDenseCalibration(unittest.TestCase):
                     self.assertEqual(got[sl], blob[sl])
             self.assertEqual(self.args.base_gguf.read_bytes(), blob)
 
+    def test_single_activation_row(self):
+        def run(dims):
+            rows = [(name, dims, kind, x[:1]) for name, _, kind, x in self.samples]
+            write_gguf(self.args.samples, rows)
+            report = dense.calibrate(self.args)
+            return report, self.args.out_gguf.read_bytes()
+
+        self.assertEqual(run((64,)), run((64, 1)))
+
     def test_auto_selection(self):
         for k, n, want in [
             (1536, 1024, 2048),

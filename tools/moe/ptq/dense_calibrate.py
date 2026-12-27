@@ -78,9 +78,9 @@ def calibrate(args):
         if (
             x is None
             or x.ggml_type != 0
-            or len(x.dims) != 2
+            or len(x.dims) not in (1, 2)
             or x.dims[0] != t.dims[0]
-            or x.dims[1] <= 0
+            or x.dims[-1] <= 0
         ):
             raise ValueError(f"Expected F32 activation rows for {name}")
         plan.append((name, t, weight, x, group))
@@ -104,7 +104,10 @@ def calibrate(args):
                     args.device,
                 )
                 weight = read(args.f16_gguf, w, "<f2", (n, k), args.device)
-                x = read(args.samples, act, "<f4", act.dims[::-1], args.device)
+                # GGUF omits the trailing unit dimension for --dense-rows 1.
+                x = read(args.samples, act, "<f4", act.dims[::-1], args.device).reshape(
+                    -1, k
+                )
                 levels = torch.as_tensor(spec["kvalues"], device=args.device)
                 h = x.T @ x / len(x)
                 if not torch.isfinite(h).all() or not torch.isfinite(weight).all():
