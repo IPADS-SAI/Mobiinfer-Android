@@ -475,7 +475,7 @@ data class ModelInfo(
             // non-Snapdragon Vulkan GPU / CPU devices.
             ModelInfo(
                 id = "qwen4-35b-a3b-iq2-nl-g16",
-                displayName = "Qwen4-35B-A3B (Pure-NPU HQ2, NPU)",
+                displayName = "Qwen4-35B-A3B (HQ2, NPU)",
                 descriptionResName = "model_desc_qwen4_iq2_nl_g16",
                 ggufFileName = "models/qwen4-les-hexagon.gguf",
                 mmprojFileName = "models/mmproj-Qwen4-35B-A3B-Q8_0-pad4320.gguf",
@@ -510,7 +510,7 @@ data class ModelInfo(
             // live ModelScope repo slug `...-iq2-iq3-mix12`.
             ModelInfo(
                 id = "qwen4-35b-a3b-mix23",
-                displayName = "Qwen4-35B-A3B (Pure-NPU Mix23 · HQ2+HQ3, NPU)",
+                displayName = "Qwen4-35B-A3B (Mix23 · HQ2+HQ3, NPU)",
                 descriptionResName = "model_desc_qwen4_mix23",
                 ggufFileName = "models/qwen4-les-hexagon.gguf",
                 mmprojFileName = "models/mmproj-Qwen4-35B-A3B-Q8_0-pad4320.gguf",
@@ -534,7 +534,7 @@ data class ModelInfo(
             // Q8_0 vision projector, ~28.3 GB / 26.33 GiB).
             ModelInfo(
                 id = "qwen4-35b-a3b-iq3-nl-g16",
-                displayName = "Qwen4-35B-A3B (Pure-NPU HQ3, NPU)",
+                displayName = "Qwen4-35B-A3B (HQ3, NPU)",
                 descriptionResName = "model_desc_qwen4_iq3_nl_g16",
                 ggufFileName = "models/qwen4-les-hexagon.gguf",
                 mmprojFileName = "models/mmproj-Qwen4-35B-A3B-Q8_0-pad4320.gguf",
@@ -558,7 +558,7 @@ data class ModelInfo(
             // Q8_0 vision projector, ~32.3 GB / 30.08 GiB; recommended for 16 GB+ RAM).
             ModelInfo(
                 id = "qwen4-35b-a3b-iq4-nl",
-                displayName = "Qwen4-35B-A3B (Pure-NPU HQ4, NPU)",
+                displayName = "Qwen4-35B-A3B (HQ4, NPU)",
                 descriptionResName = "model_desc_qwen4_iq4_nl",
                 ggufFileName = "models/qwen4-les-hexagon.gguf",
                 mmprojFileName = "models/mmproj-Qwen4-35B-A3B-Q8_0-pad4320.gguf",
@@ -582,7 +582,7 @@ data class ModelInfo(
             // Q8_0 vision projector, ~38.9 GB / 36.22 GiB; recommended for 16 GB+ RAM).
             ModelInfo(
                 id = "qwen4-35b-a3b-iq5-nl-g16",
-                displayName = "Qwen4-35B-A3B (Pure-NPU HQ5, NPU)",
+                displayName = "Qwen4-35B-A3B (HQ5, NPU)",
                 descriptionResName = "model_desc_qwen4_iq5_nl_g16",
                 ggufFileName = "models/qwen4-les-hexagon.gguf",
                 mmprojFileName = "models/mmproj-Qwen4-35B-A3B-Q8_0-pad4320.gguf",
