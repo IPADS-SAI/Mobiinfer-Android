@@ -1,6 +1,7 @@
 package com.mobiinfer.demo
 
 import android.os.SystemClock
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import androidx.core.view.OneShotPreDrawListener
@@ -20,8 +21,79 @@ internal class ChatScrollAnchorController(
     private val chatAdapterProvider: () -> ChatAdapter,
     private val isHostAlive: () -> Boolean,
 ) {
-    var autoFollowStreaming: Boolean = true
-        private set
+    /**
+     * Pure state machine governing whether live streaming tokens should
+     * auto-follow the bottom of the chat list.
+     *
+     * Rules:
+     * - Touch-down immediately suspends pinning so auto-scroll never fights
+     *   a finger before touch slop enters [RecyclerView.SCROLL_STATE_DRAGGING].
+     * - Any drag or upward scroll (`dy < 0`) disengages auto-follow and keeps
+     *   it disengaged across idle layout passes (`onScrolled` while `IDLE`).
+     * - Auto-follow only re-engages when the user actively scrolls downward
+     *   (`dy > 0`) back to the bottom, settles at the bottom after a non-upward
+     *   gesture, or starts a new outgoing turn.
+     */
+    internal class AutoFollowStateMachine {
+        var autoFollow: Boolean = true
+            private set
+        var isTouchDown: Boolean = false
+            private set
+        private var draggedUpward: Boolean = false
+
+        fun canAutoPin(scrollState: Int): Boolean =
+            autoFollow && !isTouchDown && scrollState == RecyclerView.SCROLL_STATE_IDLE
+
+        fun onTouchDown() {
+            isTouchDown = true
+        }
+
+        fun onTouchUpOrCancel() {
+            isTouchDown = false
+        }
+
+        fun onScrollStateChanged(newState: Int, atBottom: Boolean) {
+            when (newState) {
+                RecyclerView.SCROLL_STATE_DRAGGING -> {
+                    autoFollow = false
+                    draggedUpward = false
+                }
+                RecyclerView.SCROLL_STATE_IDLE -> {
+                    if (!draggedUpward && atBottom) {
+                        autoFollow = true
+                    }
+                    draggedUpward = false
+                }
+            }
+        }
+
+        fun onScrolled(scrollState: Int, dy: Int, atBottom: Boolean) {
+            // Never re-enable auto-follow during IDLE layout passes: growing
+            // streaming bubbles emit synthetic onScrolled(0, 0) events.
+            if (scrollState == RecyclerView.SCROLL_STATE_IDLE) return
+            when {
+                dy < 0 -> {
+                    draggedUpward = true
+                    autoFollow = false
+                }
+                dy > 0 -> {
+                    draggedUpward = false
+                    if (atBottom) autoFollow = true
+                }
+            }
+        }
+
+        fun resetForNewOutgoingTurn() {
+            isTouchDown = false
+            draggedUpward = false
+            autoFollow = true
+        }
+    }
+
+    private val followState = AutoFollowStateMachine()
+
+    val autoFollowStreaming: Boolean
+        get() = followState.autoFollow
 
     private var streamingScroll: OneShotPreDrawListener? = null
     private val bottomSettleAnchor = StreamingBottomAnchor()
@@ -52,7 +124,7 @@ internal class ChatScrollAnchorController(
         }
         val action = bottomSettleAnchor.onLayoutChanged(
             nowMs = SystemClock.uptimeMillis(),
-            autoFollow = autoFollowStreaming,
+            autoFollow = autoFollowStreaming && !followState.isTouchDown,
             itemCount = adapterCount,
             lastItemHeight = lastItemHeight,
             recyclerHeight = recyclerChat.height,
@@ -73,6 +145,23 @@ internal class ChatScrollAnchorController(
     }
 
     fun attachScrollListener(recyclerChat: RecyclerView) {
+        recyclerChat.addOnItemTouchListener(object : RecyclerView.SimpleOnItemTouchListener() {
+            override fun onInterceptTouchEvent(rv: RecyclerView, e: MotionEvent): Boolean {
+                when (e.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        followState.onTouchDown()
+                        // Cancel any pending pre-draw pin immediately so streaming
+                        // tokens never yank the list under the user's finger.
+                        cancel()
+                    }
+                    MotionEvent.ACTION_UP,
+                    MotionEvent.ACTION_CANCEL -> {
+                        followState.onTouchUpOrCancel()
+                    }
+                }
+                return false
+            }
+        })
         recyclerChat.addOnScrollListener(object : RecyclerView.OnScrollListener() {
             override fun onScrollStateChanged(view: RecyclerView, newState: Int) {
                 if (newState == RecyclerView.SCROLL_STATE_DRAGGING ||
@@ -82,29 +171,18 @@ internal class ChatScrollAnchorController(
                     // post-stream settle anchor so we never fight their touch.
                     cancel()
                 }
-                if (newState == RecyclerView.SCROLL_STATE_DRAGGING) {
-                    autoFollowStreaming = false
-                } else if (newState == RecyclerView.SCROLL_STATE_IDLE && isChatAtBottom()) {
-                    autoFollowStreaming = true
-                }
+                followState.onScrollStateChanged(newState, isChatAtBottom())
             }
 
             override fun onScrolled(view: RecyclerView, dx: Int, dy: Int) {
-                // During a user drag/fling follow the viewport; while idle only
-                // re-enable following, never disable it (layout changes from
-                // growing messages also emit onScrolled).
-                if (view.scrollState == RecyclerView.SCROLL_STATE_IDLE) {
-                    if (isChatAtBottom()) autoFollowStreaming = true
-                } else {
-                    autoFollowStreaming = isChatAtBottom()
-                }
+                followState.onScrolled(view.scrollState, dy, isChatAtBottom())
             }
         })
     }
 
     fun resetForNewOutgoingTurn() {
         cancel()
-        autoFollowStreaming = true
+        followState.resetForNewOutgoingTurn()
     }
 
     fun isChatAtBottom(): Boolean {
@@ -114,11 +192,11 @@ internal class ChatScrollAnchorController(
 
     /**
      * Auto-scroll used by the streaming path: keeps the newest tokens visible
-     * only while the user is following along at the bottom.
+     * only while the user is following along at the bottom and not touching.
      */
     fun followStreamingIfAtBottom() {
         val recyclerChat = recyclerViewProvider() ?: return
-        if (!autoFollowStreaming || streamingScroll != null) return
+        if (!followState.canAutoPin(recyclerChat.scrollState) || streamingScroll != null) return
         streamingScroll = recyclerChat.doOnPreDraw {
             streamingScroll = null
             pinChatToBottomNow(onlyIfFollowing = true)
@@ -128,9 +206,7 @@ internal class ChatScrollAnchorController(
     fun pinChatToBottomNow(onlyIfFollowing: Boolean) {
         if (!isHostAlive()) return
         val recyclerChat = recyclerViewProvider() ?: return
-        if (onlyIfFollowing &&
-            (!autoFollowStreaming || recyclerChat.scrollState != RecyclerView.SCROLL_STATE_IDLE)
-        ) return
+        if (onlyIfFollowing && !followState.canAutoPin(recyclerChat.scrollState)) return
         val adapterCount = chatAdapterProvider().itemCount
         if (adapterCount == 0) return
         val layoutManager = recyclerChat.layoutManager as? LinearLayoutManager ?: return

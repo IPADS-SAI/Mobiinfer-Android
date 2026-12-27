@@ -34,6 +34,7 @@ import java.util.concurrent.Executors
 
 class ChatAdapter(
     private val markwon: Markwon,
+    private val streamingMarkwon: Markwon = markwon,
     private val onStreamingRender: () -> Unit = {},
 ) : ListAdapter<ChatMessage, RecyclerView.ViewHolder>(DiffCallback()) {
 
@@ -843,6 +844,7 @@ class ChatAdapter(
     inner class AiMessageViewHolder(itemView: View) : RecyclerView.ViewHolder(itemView) {
         private val tvAiModel: TextView = itemView.findViewById(R.id.tv_ai_model)
         private val tvText: TextView = itemView.findViewById(R.id.tv_ai_text)
+        private val tvPendingTail: TextView = itemView.findViewById(R.id.tv_ai_pending_tail)
         private val tvStatus: TextView = itemView.findViewById(R.id.tv_ai_status)
         private val tvMetrics: TextView = itemView.findViewById(R.id.tv_ai_metrics)
         private val layoutActions: View = itemView.findViewById(R.id.layout_ai_actions)
@@ -871,6 +873,7 @@ class ChatAdapter(
         private var hasShownLiveThinking = false
         private var lastRenderedDisplay: String? = null
         private var lastRenderedWithTables = false
+        private var lastRenderedPendingTail: String? = null
         private var lastRenderedThinking: String? = null
         private var lastRenderedThinkingWithTables = false
         private var lastCodeBlockSource: String? = null
@@ -897,6 +900,7 @@ class ChatAdapter(
                     lastRenderedThinkingWithTables = false
                 }
                 lastRenderedDisplay = null
+                clearPendingTail()
                 lastRenderedThinking = null
                 lastCodeBlockSource = null
                 lastExtractedCodeBlocks = emptyList()
@@ -995,6 +999,7 @@ class ChatAdapter(
             unscheduleTableRows(tvThinkingText)
             lastRenderedDisplay = null
             lastRenderedWithTables = false
+            clearPendingTail()
             lastRenderedThinking = null
             lastRenderedThinkingWithTables = false
             lastCodeBlockSource = null
@@ -1045,8 +1050,17 @@ class ChatAdapter(
             }
             lastRenderedDisplay = null
             lastRenderedWithTables = false
+            clearPendingTail()
             lastRenderedThinking = null
             lastRenderedThinkingWithTables = false
+        }
+
+        private fun clearPendingTail() {
+            if (lastRenderedPendingTail != null || tvPendingTail.visibility != View.GONE) {
+                tvPendingTail.visibility = View.GONE
+                tvPendingTail.text = ""
+                lastRenderedPendingTail = null
+            }
         }
 
         private fun renderWithThinking(raw: String, isGenerating: Boolean) {
@@ -1076,21 +1090,59 @@ class ChatAdapter(
                 }
             }
 
-            val useMarkdown = !isGenerating
-            val thinking = parsed.thinking?.let { if (useMarkdown) MarkdownEscape.normalizeResponseText(it) else it }
-            if (thinking != lastRenderedThinking || useMarkdown != lastRenderedThinkingWithTables) {
-                renderReplyText(tvThinkingText, thinking, useMarkdown, lastRenderedThinkingWithTables)
+            val thinkingWithTables = !isGenerating
+            val thinkingMarkwon = if (thinkingWithTables) markwon else streamingMarkwon
+            val thinking = parsed.thinking?.let { MarkdownEscape.normalizeResponseText(it) }
+            if (thinking != lastRenderedThinking || thinkingWithTables != lastRenderedThinkingWithTables) {
+                renderMarkdownReply(
+                    view = tvThinkingText,
+                    markdown = thinking,
+                    renderer = thinkingMarkwon,
+                    useTables = thinkingWithTables,
+                    hadTables = lastRenderedThinkingWithTables,
+                    isGenerating = isGenerating,
+                )
                 lastRenderedThinking = thinking
-                lastRenderedThinkingWithTables = useMarkdown
+                lastRenderedThinkingWithTables = thinkingWithTables
             }
 
             val answer = parsed.answer.takeIf { it.isNotBlank() }
-                ?.let { if (useMarkdown) MarkdownEscape.normalizeResponseText(it) else it }
-            tvText.visibility = if (answer != null) View.VISIBLE else View.GONE
-            if (answer != lastRenderedDisplay || useMarkdown != lastRenderedWithTables) {
-                renderReplyText(tvText, answer, useMarkdown, lastRenderedWithTables)
-                lastRenderedDisplay = answer
-                lastRenderedWithTables = useMarkdown
+                ?.let { MarkdownEscape.normalizeResponseText(it) }
+            if (answer != null) {
+                tvText.visibility = View.VISIBLE
+                val plan = StreamingTableMarkdown.plan(answer, isGenerating)
+                val responseMarkwon = if (plan.useTablePlugin) markwon else streamingMarkwon
+                if (plan.committedText != lastRenderedDisplay || plan.useTablePlugin != lastRenderedWithTables) {
+                    renderMarkdownReply(
+                        view = tvText,
+                        markdown = plan.committedText,
+                        renderer = responseMarkwon,
+                        useTables = plan.useTablePlugin,
+                        hadTables = lastRenderedWithTables,
+                        isGenerating = isGenerating,
+                    )
+                    lastRenderedDisplay = plan.committedText
+                    lastRenderedWithTables = plan.useTablePlugin
+                }
+                val pendingTail = plan.pendingTailText
+                if (pendingTail != null) {
+                    tvPendingTail.visibility = View.VISIBLE
+                    if (pendingTail != lastRenderedPendingTail) {
+                        tvPendingTail.text = pendingTail
+                        lastRenderedPendingTail = pendingTail
+                    }
+                } else {
+                    clearPendingTail()
+                }
+            } else {
+                if (lastRenderedWithTables) {
+                    unscheduleTableRows(tvText)
+                }
+                lastRenderedDisplay = null
+                lastRenderedWithTables = false
+                clearPendingTail()
+                tvText.text = ""
+                tvText.visibility = View.GONE
             }
             updateCopyActions(answer, isGenerating)
         }
@@ -1101,16 +1153,39 @@ class ChatAdapter(
             tvThinkingText.visibility = if (thinkingExpanded) View.VISIBLE else View.GONE
         }
 
-        private fun renderReplyText(view: TextView, text: String?, useMarkdown: Boolean, hadTables: Boolean) {
-            // While the source is incomplete, formatting can change the layout of lines
-            // that are already visible. Render text as it arrives and format it once the
-            // stream ends, so table spans cannot repeatedly invalidate the viewport.
-            if (useMarkdown && text != null) {
-                MarkdownTablePrewarmer.setMarkdownWithPrewarmedTables(markwon, view, text)
-            } else {
-                if (hadTables) unscheduleTableRows(view)
-                view.text = text.orEmpty()
+        private fun renderMarkdownReply(
+            view: TextView,
+            markdown: String?,
+            renderer: Markwon,
+            useTables: Boolean,
+            hadTables: Boolean,
+            isGenerating: Boolean,
+        ) {
+            // Keep selectable/focusable mode disabled while streaming so touching
+            // the growing bubble to scroll never gives the TextView focus or triggers
+            // Editor.bringPointIntoView() scroll-hijacking on every 66ms update.
+            if (isGenerating) {
+                if (view.isFocused) {
+                    view.clearFocus()
+                }
+                if (view.isTextSelectable) {
+                    view.setTextIsSelectable(false)
+                }
+            } else if (!view.isTextSelectable) {
+                view.setTextIsSelectable(true)
             }
+            if (hadTables && (!useTables || markdown == null)) {
+                unscheduleTableRows(view)
+            }
+            if (markdown == null) {
+                view.text = ""
+                return
+            }
+            MarkdownTablePrewarmer.setMarkdownWithPrewarmedTables(
+                markwon = renderer,
+                textView = view,
+                markdown = markdown,
+            )
         }
 
         private fun clearCopyActions() {

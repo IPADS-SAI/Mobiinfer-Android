@@ -27,7 +27,7 @@ public final class MarkdownRenderer {
         return SyntaxHighlightPlugin.create(new Prism4j(new PythonGrammarLocator()), theme);
     }
 
-    /** Full Markdown renderer with native table formatting for completed messages. */
+    /** Full Markdown renderer with native table formatting for completed messages and committed table rows. */
     public static Markwon create(Context context) {
         float density = context.getResources().getDisplayMetrics().density;
         int cellPadding = Math.round(4f * density);
@@ -39,6 +39,18 @@ public final class MarkdownRenderer {
         return Markwon.builder(context)
                 .usePlugin(MarkdownMathPlugin.create())
                 .usePlugin(TablePlugin.create(tableTheme))
+                .usePlugin(syntaxPlugin(context))
+                .build();
+    }
+
+    /**
+     * Streaming Markdown renderer without TablePlugin so non-table content and
+     * incomplete table headers render rich Markdown/math/code live without
+     * mid-line table layout churn; committed table rows switch to [create].
+     */
+    public static Markwon createStreaming(Context context) {
+        return Markwon.builder(context)
+                .usePlugin(MarkdownMathPlugin.create())
                 .usePlugin(syntaxPlugin(context))
                 .build();
     }
