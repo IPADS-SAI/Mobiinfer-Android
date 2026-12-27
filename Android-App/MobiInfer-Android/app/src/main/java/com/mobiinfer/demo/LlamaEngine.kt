@@ -654,6 +654,8 @@ class LlamaEngine private constructor(
             restoreHistoryNative = ::restoreHistory,
             nativeErrorSuffix = ::nativeErrorSuffix,
             consumePendingPressure = ::consumePendingPressure,
+            nativeMoeStats = ::nativeMoeStats,
+            setVisionLoadedOnServer = { visionLoadedOnServer = it },
         )
     }
     private val generationCoordinator: LlamaGenerationCoordinator by lazy {

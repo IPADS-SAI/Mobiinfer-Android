@@ -1051,6 +1051,31 @@ int64_t llama_context::moe_pressure_step(int32_t low_mb, int32_t high_mb, int32_
     return finish(0);
 }
 
+size_t llama_context::moe_reclaim_growth(int32_t low_mb) {
+    if (low_mb <= 0) {
+        return 0;
+    }
+    if (moe_slots && moe_slots->decode_in_flight()) {
+        return 0;
+    }
+    if (!elastic_compute_grown && !moe_slots) {
+        return 0;
+    }
+    const long avail_kb = kv_pressure_read_avail_kb();
+    if (avail_kb < 0 || avail_kb >= (int64_t) low_mb * 1024) {
+        return 0;
+    }
+    synchronize();
+    size_t freed = 0;
+    if (elastic_compute_grown) {
+        freed += shrink_elastic_compute("conversation_reset", /*restore_chunks=*/false, /*already_synced=*/true);
+    }
+    if (moe_slots) {
+        freed += moe_slots->reclaim_growth_for_reset(low_mb);
+    }
+    return freed;
+}
+
 uint64_t llama_context::moe_layer_generation(int32_t layer) const {
     return moe_slots ? moe_slots->layer_generation(layer) : 0;
 }

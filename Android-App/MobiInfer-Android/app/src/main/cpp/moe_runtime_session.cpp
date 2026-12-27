@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <fstream>
 #include <iterator>
@@ -733,6 +734,8 @@ MoeWindowStats MoeRuntime::moeWindowStats() const {
         stats = mobiinfer::populate_moe_window_stats(nullptr, {});
     }
     stats.active_draft_family = impl->active_draft_family;
+    stats.mmproj_loaded = impl->vision_loaded.load(std::memory_order_acquire) ||
+                          (impl->server && impl->server->is_mmproj_loaded());
     if (stats.context_size <= 0 && impl->params.n_ctx > 0) {
         stats.context_size = impl->params.n_ctx;
     }

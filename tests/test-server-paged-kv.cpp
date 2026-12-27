@@ -28,6 +28,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <memory>
 #include <random>
 #include <stdexcept>
@@ -834,6 +835,7 @@ static void test_server_context_reset_conversation() {
     server_context srv;
     assert(srv.load_model(p));
     int mmproj_load_count = 0;
+    int mmproj_unload_count = 0;
     server_deferred_mmproj_config def_mmproj{};
     def_mmproj.allow_image = true;
     def_mmproj.custom_loader = [&](llama_context *, const std::string &, bool) {
@@ -842,6 +844,9 @@ static void test_server_context_reset_conversation() {
         r.ok          = true;
         r.allow_image = true;
         return r;
+    };
+    def_mmproj.on_unloaded = [&]() {
+        ++mmproj_unload_count;
     };
     srv.set_deferred_mmproj(std::move(def_mmproj));
     llama_context * lctx = srv.get_llama_context();
@@ -887,6 +892,7 @@ static void test_server_context_reset_conversation() {
         assert(!reset1.skipped_busy);
         assert(!reset1.mmproj_unloaded);
         assert(reset1.erased_tokens >= prompt.size());
+        assert(reset1.kv_trimmed_bytes > 0);
         assert(get_kv_bytes(lctx) == kv_init);
         assert(llama_memory_seq_pos_max(llama_get_memory(lctx), 0) < 0);
 
@@ -902,16 +908,50 @@ static void test_server_context_reset_conversation() {
         assert(turn2.n_prompt_tokens_cache == 0);
         assert(turn2.tokens == turn1.tokens);
 
+#ifndef _WIN32
+        // Verify reset_conversation(reclaim_moe_low_mb > 0) discards stale IDLE_EVICT snapshots
+        // AND never re-triggers Tier-2 Flash KV offload (shrink-only MoE growth reclaim only).
+        {
+            const std::string offload_dir = "/tmp/llama_reset_offload_test_" + std::to_string((unsigned long long) getpid());
+            struct DirCleanup {
+                std::string dir;
+                ~DirCleanup() {
+                    std::error_code ec;
+                    std::filesystem::remove_all(dir, ec);
+                }
+            } dir_cleanup{offload_dir};
+            llama_context_set_kv_offload_dir(lctx, offload_dir.c_str());
+            (void) srv.kv_flash_offload(/*idle_full_evict=*/true);
+            sync_server_idle(srv);
+
+            const auto reset_after_evict = srv.reset_conversation(
+                    /*reclaim_moe_low_mb=*/(1 << 28),
+                    /*unload_mmproj_low_mb=*/0,
+                    /*wait_if_busy=*/true);
+            assert(reset_after_evict.ok);
+            assert(!reset_after_evict.skipped_busy);
+            const auto pstats_after = llama_context_get_pressure_stats(lctx);
+            assert(pstats_after.kv_offload_mode == LLAMA_KV_OFFLOAD_MODE_NONE);
+
+            const auto turn3 = run_completion_ex(srv, 0, prompt, 4);
+            assert(turn3.n_prompt_tokens_cache == 0);
+            assert(turn3.tokens == turn1.tokens);
+            sync_server_idle(srv);
+        }
+#endif
+
         // Water-level deferred mmproj reclaim: kept when RAM plentiful (1 MiB floor),
         // unloaded back to deferred mode when RAM is below watermark, then lazy-reloaded on demand.
         trigger_ensure_mmproj();
         assert(srv.is_mmproj_loaded());
         assert(mmproj_load_count == 1);
+        assert(mmproj_unload_count == 0);
 
         const auto keep_mmproj = srv.reset_conversation(/*reclaim_moe_low_mb=*/0, /*unload_mmproj_low_mb=*/1, /*wait_if_busy=*/true);
         assert(keep_mmproj.ok);
         assert(!keep_mmproj.mmproj_unloaded);
         assert(srv.is_mmproj_loaded());
+        assert(mmproj_unload_count == 0);
 
 #if defined(__linux__)
         const auto drop_mmproj = srv.reset_conversation(/*reclaim_moe_low_mb=*/0, /*unload_mmproj_low_mb=*/(1 << 28), /*wait_if_busy=*/true);
@@ -919,6 +959,7 @@ static void test_server_context_reset_conversation() {
         assert(drop_mmproj.mmproj_unloaded);
         assert(!srv.is_mmproj_loaded());
         assert(srv.has_deferred_mmproj());
+        assert(mmproj_unload_count == 1);
 
         trigger_ensure_mmproj();
         assert(srv.is_mmproj_loaded());

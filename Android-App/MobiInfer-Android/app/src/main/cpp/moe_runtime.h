@@ -27,6 +27,7 @@ struct RestoreTurn {
 struct MoeWindowStats {
     bool     has_context = false;
     bool     dynamic_window_env = false;
+    bool     mmproj_loaded = false;
     int32_t  context_size = 0;
     std::string active_draft_family;
     int32_t  width = 0;

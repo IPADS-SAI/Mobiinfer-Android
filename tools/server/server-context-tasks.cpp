@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
@@ -851,6 +852,14 @@ void server_context_impl::process_single_task(server_task && task) {
                     llama_synchronize(ctx_dft.get());
                 }
 
+                size_t kv_bytes_before = 0;
+                if (ctx_tgt) {
+                    kv_bytes_before += llama_memory_size_bytes(llama_get_memory(ctx_tgt));
+                }
+                if (ctx_dft) {
+                    kv_bytes_before += llama_memory_size_bytes(llama_get_memory(ctx_dft.get()));
+                }
+
                 size_t erased_tokens       = 0;
                 size_t cleared_checkpoints = 0;
                 for (auto & slot : slots) {
@@ -867,11 +876,18 @@ void server_context_impl::process_single_task(server_task && task) {
                     prompt_cache->states.clear();
                 }
 
-                // Drop any stale IDLE_EVICT flash snapshot without reading it back.
+                // Clear any remaining KV/recurrent/flash-streaming backing storage across all
+                // sequences, then discard any stale IDLE_EVICT flash snapshot without reading it back.
                 if (ctx_tgt) {
+                    if (llama_memory_t mem = llama_get_memory(ctx_tgt)) {
+                        llama_memory_clear(mem, false);
+                    }
                     (void) llama_context_kv_ensure_resident(ctx_tgt);
                 }
                 if (ctx_dft) {
+                    if (llama_memory_t mem = llama_get_memory(ctx_dft.get())) {
+                        llama_memory_clear(mem, false);
+                    }
                     (void) llama_context_kv_ensure_resident(ctx_dft.get());
                 }
 
@@ -883,21 +899,29 @@ void server_context_impl::process_single_task(server_task && task) {
                 if (ctx_dft) {
                     kv_trimmed += llama_memory_trim(llama_get_memory(ctx_dft.get()));
                 }
+                size_t kv_bytes_after = 0;
+                if (ctx_tgt) {
+                    kv_bytes_after += llama_memory_size_bytes(llama_get_memory(ctx_tgt));
+                }
+                if (ctx_dft) {
+                    kv_bytes_after += llama_memory_size_bytes(llama_get_memory(ctx_dft.get()));
+                }
+                if (kv_bytes_before > kv_bytes_after) {
+                    kv_trimmed = std::max(kv_trimmed, kv_bytes_before - kv_bytes_after);
+                }
+
+                auto is_abandoned = [&]() {
+                    return task.reset_conversation.abandoned &&
+                           task.reset_conversation.abandoned->load(std::memory_order_acquire);
+                };
 
                 size_t moe_freed = 0;
                 const int32_t reclaim_low_mb = task.reset_conversation.reclaim_moe_low_mb;
-                if (reclaim_low_mb > 0 && ctx_tgt) {
-                    // Shrink-only watermark pass: high_mb is set far above any real
-                    // MemAvailable so this only reclaims excess MoE decode growth
-                    // slabs when memory is below reclaim_low_mb (never grows).
-                    constexpr int32_t kNoGrowHighMb = 1 << 28;
-                    const int32_t high_mb = std::max(kNoGrowHighMb, reclaim_low_mb + 1);
-                    llama_context_set_pressure_idle(ctx_tgt, true);
-                    const int64_t delta = llama_moe_pressure_step(
-                            ctx_tgt, reclaim_low_mb, high_mb, /*need_mb=*/0, /*cooldown_ms=*/0);
-                    if (delta > 0) {
-                        moe_freed = static_cast<size_t>(delta);
-                    }
+                if (reclaim_low_mb > 0 && ctx_tgt && !is_abandoned()) {
+                    // Dedicated shrink-only watermark reclaim: shrinks elastic compute and
+                    // excess chunk-paging decode growth slabs above base without ever growing,
+                    // touching non-paging base windows, or triggering Tier-2 Flash KV offload.
+                    moe_freed = llama_moe_reclaim_growth(ctx_tgt, reclaim_low_mb);
                 }
 
                 // Water-level release of lazily loaded mmproj back to deferred mode:
@@ -906,9 +930,9 @@ void server_context_impl::process_single_task(server_task && task) {
                 bool mmproj_unloaded = false;
                 const int32_t unload_mmproj_low_mb = task.reset_conversation.unload_mmproj_low_mb;
                 if (unload_mmproj_low_mb > 0 &&
+                    !is_abandoned() &&
                     deferred_mmproj_configured.load(std::memory_order_acquire) &&
-                    mtmd_ready.load(std::memory_order_acquire) &&
-                    !queue_tasks.has_pending_tasks()) {
+                    mtmd_ready.load(std::memory_order_acquire)) {
                     int32_t avail_mb = -1;
 #if defined(__linux__)
                     if (FILE * f = std::fopen("/proc/meminfo", "r")) {
@@ -927,7 +951,12 @@ void server_context_impl::process_single_task(server_task && task) {
                         std::shared_ptr<mtmd_context> old_mctx;
                         {
                             std::lock_guard<std::mutex> lock(mctx_mtx);
-                            if (!mctx_shared || mctx_shared.use_count() == 1) {
+                            // Check queue_tasks.has_pending_tasks() while holding mctx_mtx so
+                            // an HTTP handler that pinned mctx_shared across rd.post_tasks()
+                            // is guaranteed to be observed either via use_count() > 1 or via
+                            // the enqueued task.
+                            if (!queue_tasks.has_pending_tasks() &&
+                                (!mctx_shared || mctx_shared.use_count() == 1)) {
                                 old_mctx = std::move(mctx_shared);
                                 mctx = nullptr;
                                 mctx_atomic.store(nullptr, std::memory_order_release);
@@ -943,6 +972,9 @@ void server_context_impl::process_single_task(server_task && task) {
                             }
                         }
                         old_mctx.reset();
+                        if (mmproj_unloaded && deferred_mmproj.on_unloaded) {
+                            deferred_mmproj.on_unloaded();
+                        }
                     }
                 }
 

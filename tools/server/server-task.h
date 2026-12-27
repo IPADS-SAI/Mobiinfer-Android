@@ -3,10 +3,12 @@
 #include "common.h"
 #include "llama.h"
 
-#include <string>
-#include <unordered_set>
+#include <atomic>
 #include <list>
 #include <map>
+#include <memory>
+#include <string>
+#include <unordered_set>
 
 // TODO: prevent including the whole server-common.h as we only use server_tokens
 #include "server-common.h"

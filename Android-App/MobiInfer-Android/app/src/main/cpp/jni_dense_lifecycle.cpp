@@ -487,9 +487,15 @@ bool DenseSession::full_reset(std::string & out_error) {
     llama_synchronize(context_);
     size_t kv_trimmed = 0;
     if (llama_memory_t mem = llama_get_memory(context_)) {
+        const size_t kv_before = llama_memory_size_bytes(mem);
         llama_memory_clear(mem, true);
         kv_trimmed = llama_memory_trim(mem);
+        const size_t kv_after = llama_memory_size_bytes(mem);
+        if (kv_before > kv_after) {
+            kv_trimmed = std::max(kv_trimmed, kv_before - kv_after);
+        }
     }
+    llama_perf_context_reset(context_);
 
     reset_long_term_states(/*clear_kv_cache=*/false);
     reset_short_term_states();

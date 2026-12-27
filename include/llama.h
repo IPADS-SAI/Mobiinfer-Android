@@ -789,6 +789,10 @@ extern "C" {
     LLAMA_API size_t llama_memory_trim(
             llama_memory_t mem);
 
+    // Return total currently allocated backing buffer bytes across all backend buffer types.
+    LLAMA_API size_t llama_memory_size_bytes(
+            llama_memory_t mem);
+
     // Best-effort upfront reservation of physical paged-KV capacity for at least min_cells
     // cells per stream (automatically clamped to each cache's max capacity / SWA window).
     // Allocates the exact page-aligned capacity in a single resize to eliminate repeated O(N^2)
@@ -1169,6 +1173,11 @@ extern "C" {
     LLAMA_API int32_t llama_moe_chunk_resident_chunks(const struct llama_context * ctx);
     LLAMA_API int64_t llama_moe_pressure_step(struct llama_context * ctx, int32_t low_mb,
                                               int32_t high_mb, int32_t need_mb, int32_t cooldown_ms);
+    // Shrink-only watermark reclaim for conversation reset: when live MemAvailable is below
+    // low_mb, shrinks temporary elastic compute buffers and excess chunk-paging MoE decode
+    // growth slabs (plus excess idle fallback pool entries) while strictly preserving base
+    // windows/chunks, never growing, and never triggering Tier-2 Flash KV offload.
+    LLAMA_API size_t  llama_moe_reclaim_growth(struct llama_context * ctx, int32_t low_mb);
     LLAMA_API bool    llama_moe_progressive_boot_pending(const struct llama_context * ctx);
     LLAMA_API int64_t llama_moe_progressive_boot_step(struct llama_context * ctx,
                                                       int32_t max_chunks, int32_t max_ms);

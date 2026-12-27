@@ -97,6 +97,12 @@ struct server_deferred_mmproj_config {
     // lazy mmproj initialization succeeds, receiving the effective use_gpu flag.
     std::function<void(bool actual_use_gpu)> on_loaded;
 
+    // Optional hook invoked on the inference worker thread immediately after
+    // a deferred mmproj is unloaded back to lazy mode (e.g. during low-memory
+    // conversation reset), so embedded runtimes stay synchronized even if the
+    // reset caller timed out waiting for the reply.
+    std::function<void()> on_unloaded;
+
     // Optional custom loader override (primarily for host unit tests without a
     // real mmproj GGUF). When unset, server_context loads `path` via mtmd_init_from_file().
     struct custom_load_result {
@@ -273,17 +279,20 @@ private:
     bool ensure_mmproj_loaded(
             const std::function<bool()> & should_stop,
             std::string & err_msg,
-            error_type & err_kind);
+            error_type & err_kind,
+            std::shared_ptr<mtmd_context> * out_mctx = nullptr);
     bool ensure_mmproj_for_chat_body(
             const json & body,
             const std::function<bool()> & should_stop,
-            std::unique_ptr<server_res_generator> & res);
+            std::unique_ptr<server_res_generator> & res,
+            std::shared_ptr<mtmd_context> * out_mctx = nullptr);
     std::unique_ptr<server_res_generator> handle_completions_impl(
             const server_http_req & req,
             server_task_type type,
             const json & data,
             const std::vector<raw_buffer> & files,
-            task_response_type res_type);
+            task_response_type res_type,
+            std::shared_ptr<mtmd_context> pinned_mctx = nullptr);
     std::unique_ptr<server_res_generator> handle_slots_save(const server_http_req & req, int id_slot);
     std::unique_ptr<server_res_generator> handle_slots_restore(const server_http_req & req, int id_slot);
     std::unique_ptr<server_res_generator> handle_slots_erase(const server_http_req &, int id_slot);
