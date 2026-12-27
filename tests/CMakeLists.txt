@@ -758,6 +758,12 @@ target_link_libraries(test-hexagon-wait PRIVATE Threads::Threads)
 llama_test(test-hexagon-wait)
 set_tests_properties(test-hexagon-wait PROPERTIES TIMEOUT 30)
 
+add_executable(test-hexagon-peer-dep test-hexagon-peer-dep.cpp)
+target_compile_features(test-hexagon-peer-dep PRIVATE cxx_std_17)
+target_include_directories(test-hexagon-peer-dep PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon)
+llama_test(test-hexagon-peer-dep)
+set_tests_properties(test-hexagon-peer-dep PROPERTIES TIMEOUT 30)
+
 # R4a 合并门控真值表（纯函数）：MERGE_READS × MERGE_PREFETCH × io_budget ×
 # read_mode × managed，n>1 的 162 组 + n==1 的 162 组；reason 优先级固定。
 add_executable(test-moe-merge-gate test-moe-merge-gate.cpp)
@@ -1234,6 +1240,7 @@ set(MOBI_L0_CTESTS
     test-hexagon-config
     test-hexagon-cpy-q8
     test-hexagon-mm-dispatch
+    test-hexagon-peer-dep
     test-hexagon-rtt
     test-hexagon-wait
     test-htp-dcache

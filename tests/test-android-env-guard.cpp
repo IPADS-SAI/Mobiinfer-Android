@@ -1717,6 +1717,18 @@ static void test_unified_prop_registry_snapshots() {
     }
 }
 
+static void test_dspine_draft_upper_htp_pin_policy() {
+    // Only pin DFlashSpine draft to HTP1 when running a dual/multi-HTP split with a valid HTP1 device.
+    CHECK(mobiinfer::should_pin_dspine_draft_to_upper_htp(/*is_dspine=*/true,  /*n_htp=*/2, /*has_htp1=*/true),
+          "dspine on 2-HTP with valid HTP1 pins draft to HTP1");
+    CHECK(!mobiinfer::should_pin_dspine_draft_to_upper_htp(/*is_dspine=*/true,  /*n_htp=*/1, /*has_htp1=*/true),
+          "dspine on 1-HTP stays on default device list");
+    CHECK(!mobiinfer::should_pin_dspine_draft_to_upper_htp(/*is_dspine=*/true,  /*n_htp=*/2, /*has_htp1=*/false),
+          "dspine without HTP1 stays on default device list");
+    CHECK(!mobiinfer::should_pin_dspine_draft_to_upper_htp(/*is_dspine=*/false, /*n_htp=*/2, /*has_htp1=*/true),
+          "non-dspine draft (DFlash/DSpark/EAGLE3) stays on default device list");
+}
+
 int main() {
     test_qwen4_target_sync_default();
     test_hexagon_htp_arch_detection();
@@ -1744,6 +1756,7 @@ int main() {
     test_adsp_search_path_merge();
     test_openmp_blocktime_and_dense_cpu_policy();
     test_unified_prop_registry_snapshots();
+    test_dspine_draft_upper_htp_pin_policy();
 
     std::printf("test-android-env-guard: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

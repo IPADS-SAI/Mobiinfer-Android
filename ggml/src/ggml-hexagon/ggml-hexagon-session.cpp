@@ -298,6 +298,52 @@ void ggml_hexagon_session::write_primary_opbatch(htp_opbatch_req & req, dspqueue
 }
 
 
+// Before adding a new dependency edge `this -> peer`, break any unflushed
+// open-batch or pending-peer chain that could turn a dual-HTP round-trip
+// (e.g. HTP1[B1] -> HTP0[A1] -> HTP1[B2]) into a cyclic or inverted batch
+// submission. Lock snapshots are taken independently and released before
+// flushing so no two `peers_mtx` locks are ever held simultaneously.
+void ggml_hexagon_session::prepare_peer_dependency(ggml_hexagon_session * peer, bool flush_peer_batch) {
+    if (!peer || peer == this) {
+        return;
+    }
+
+    bool self_has_peers = false;
+    {
+        std::lock_guard<std::mutex> lk(this->peers_mtx);
+        self_has_peers = !this->virt_peers.empty() || !this->phys_peers.empty();
+    }
+    bool peer_has_peers = false;
+    {
+        std::lock_guard<std::mutex> lk(peer->peers_mtx);
+        peer_has_peers = !peer->virt_peers.empty() || !peer->phys_peers.empty();
+    }
+
+    const bool self_has_open_batch = this->op_batch && !this->op_batch->empty();
+    const bool peer_has_open_batch = peer->op_batch && !peer->op_batch->empty();
+
+    bool flush_self       = false;
+    bool flush_peer       = false;
+    bool flush_peer_peers = false;
+    ggml_hexagon_plan_peer_dependency_flushes(
+        self_has_open_batch || self_has_peers,
+        peer_has_open_batch,
+        peer_has_peers,
+        flush_peer_batch,
+        flush_self,
+        flush_peer,
+        flush_peer_peers);
+
+    if (flush_self) {
+        this->flush_async();
+    }
+    if (flush_peer) {
+        peer->flush_async();
+    } else if (flush_peer_peers) {
+        peer->flush_peers();
+    }
+}
+
 void ggml_hexagon_session::flush_peers() {
     std::unordered_set<ggml_hexagon_session *> vpeers;
     std::unordered_set<ggml_hexagon_session *> ppeers;

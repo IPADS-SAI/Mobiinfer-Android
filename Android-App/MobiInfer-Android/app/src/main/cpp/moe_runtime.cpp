@@ -1434,7 +1434,13 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
             }
             p.speculative.draft.mparams.path = resolved_draft_path;
             p.speculative.draft.n_gpu_layers = 99;
-            p.speculative.draft.devices = p.devices;
+            if (mobiinfer::should_pin_dspine_draft_to_upper_htp(
+                    spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPINE, n_htp, htp1 != nullptr)) {
+                p.speculative.draft.devices = {htp1, nullptr};
+                LOGi("MoE runtime: pinning draft-dspine to HTP1 (single-device fastpath on %d-HTP split)", n_htp);
+            } else {
+                p.speculative.draft.devices = p.devices;
+            }
             p.speculative.draft.cache_type_k = resolved_draft_kv_k;
             p.speculative.draft.cache_type_v = resolved_draft_kv_v;
             p.speculative.draft.cache_type_k_explicit = true;

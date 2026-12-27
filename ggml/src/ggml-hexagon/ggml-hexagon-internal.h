@@ -36,6 +36,7 @@
 #include "htp-drv.h"
 #include "ggml-hexagon-oppoll.h"
 #include "ggml-hexagon-wait.h"
+#include "ggml-hexagon-sync.h"
 #include "ggml-hexagon-rtt.h"
 #include "ggml-hexagon-config.h"
 #include "ggml-hexagon-graph-cache.h"
@@ -565,6 +566,10 @@ struct ggml_hexagon_session {
             phys_peers.insert(peer);
         }
     }
+
+    // Break open-batch / pending-peer cycles before adding a new dependency
+    // edge `this -> peer` (consumer depends on producer).
+    void prepare_peer_dependency(ggml_hexagon_session * peer, bool flush_peer_batch = true);
 
     // Drain any remaining queued DSP responses and clear sticky non-fatal
     // error state once no ggml_backend handle is active on this session.
