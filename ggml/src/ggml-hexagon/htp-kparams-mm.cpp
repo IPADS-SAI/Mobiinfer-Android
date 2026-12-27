@@ -129,7 +129,8 @@ static bool htp_kparams_solve_hmx_mm(
     bool is_batched,
     size_t src2_size,
     size_t vtcm_budget,
-    struct htp_mm_kernel_params * kparams
+    struct htp_mm_kernel_params * kparams,
+    uint32_t registry_slots = 0
 ) {
     const bool     is_tiled          = ggml_hexagon_tensor_will_tile(src0);
     const int      aligned_tile_size = is_tiled ? htp_tensor_get_tile_padded_size(wtype) : 0;
@@ -229,14 +230,17 @@ static bool htp_kparams_solve_hmx_mm(
     kparams->pipeline           = pipeline || (is_matmul_id && moe_hmx_pipe);
     // The group reduction is expensive for long K, and activation packing
     // dominates short projections. Keep the explicit group sizes as overrides.
+    // For a slab the anchor may expose only a fraction of the routing space.
+    // Use the logical capacity for selection without resizing the FP16 plan.
+    const int64_t experts = std::max<int64_t>(ne02, registry_slots);
     const bool auto_shape = ne10 >= 1536 && ne10 <= (is_matmul_id ? 2048 : 4096) && src0->ne[1] <= 32768 &&
                             (is_matmul_id ? act->ne[1] == 1 && dst &&
-                                                opt_int_hmx.auto_experts(act->ne[2], dst->ne[1], src0->ne[2])
+                                                opt_int_hmx.auto_experts(act->ne[2], dst->ne[1], experts)
                                           : m_for_solver >= 768 && src0->ne[1] >= 1024);
+    // MUL_MAT_ID uses parameter 0 to preserve skipped rows during split prefill.
     if (opt_int_hmx.enabled(is_matmul_id) && (!opt_int_hmx.automatic || auto_shape) &&
             is_tiled && dst && !is_batched_val && htp_mm_supports_int_hmx(wtype, ne10, src0->ne[1]) &&
-            ggml_get_op_params_i32(dst, 0) == GGML_PREC_DEFAULT &&
-            ggml_get_op_params_i32(dst, 3) == GGML_PREC_DEFAULT) {
+            ggml_get_op_params_i32(dst, is_matmul_id ? 3 : 0) == GGML_PREC_DEFAULT) {
         kparams->w8a8_group_tiles = opt_int_hmx.automatic && ne10 > 2048 ? 128 : opt_int_hmx.group_tiles;
         kparams->w8a8_fwht        = opt_int_hmx.fwht;
     }
@@ -516,13 +520,16 @@ bool htp_kparams_solve_matmul_impl(
 
     if (hmx_eligible) {
         int hmx_ne02 = ne02;
+        uint32_t registry_slots = 0;
         if (is_matmul_id) {
             ggml_hexagon_slab_meta slab_meta;
-            if (ggml_hexagon_slab_meta_get(src0, &slab_meta) && (int) slab_meta.n_slots > hmx_ne02) {
-                hmx_ne02 = (int) slab_meta.n_slots;
+            if (ggml_hexagon_slab_meta_get(src0, &slab_meta)) {
+                hmx_ne02 = std::max(hmx_ne02, (int) slab_meta.n_slots);
+                registry_slots = slab_meta.registry_slots;
             }
         }
-        if (htp_kparams_solve_hmx_mm(sess, src0, src1, dst, wtype, ne00_padded, ne01_tiled, hmx_ne02, ne11, ne12, ne11_padded, is_matmul_id, is_batched, src2_size, vtcm_budget, kparams)) {
+        if (htp_kparams_solve_hmx_mm(sess, src0, src1, dst, wtype, ne00_padded, ne01_tiled, hmx_ne02, ne11, ne12,
+                                    ne11_padded, is_matmul_id, is_batched, src2_size, vtcm_budget, kparams, registry_slots)) {
             goto finalize;
         }
     }

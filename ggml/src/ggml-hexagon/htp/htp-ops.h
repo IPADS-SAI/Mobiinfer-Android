@@ -222,6 +222,10 @@ struct htp_buf_desc {
 // Bits 16..27 count completed INT HMX projections (one per expert and weight).
 #define HTP_PROF_INT_HMX_SHIFT 16U
 #define HTP_PROF_INT_HMX_MAX 0xfffU
+// Execution evidence for fused kernels, independent of the host graph shape.
+#define HTP_PROF_INT_HMX_PAIR  (1U << 15)
+#define HTP_PROF_INT_HMX_GLU   (1U << 14)
+#define HTP_PROF_INT_HMX_CACHE (1U << 13)
 
 enum htp_op_flags {
     HTP_OPFLAGS_STUB  = (1U << 0),

@@ -586,6 +586,7 @@ static bool w8_cache_experts(const struct htp_ops_context *      octx,
                                .rows    = tokens,
                                .fwht    = kp->w8a8_fwht };
     work_queue_run(ctx->hvx_queue, w8_make_cache, &j, kp->n_hvx);
+    ctx->octx.int_hmx_flags |= HTP_PROF_INT_HMX_CACHE;
     return true;
 }
 
@@ -671,6 +672,7 @@ static int w8_expert_pairs(const struct htp_ops_context * octx, const struct htp
         hmx_queue_pop(ctx->hmx_queue);
         work_queue_run(ctx->hvx_queue, w8_store, &u, kp->n_hvx);
         ctx->octx.int_hmx_count += 2;
+        ctx->octx.int_hmx_flags |= HTP_PROF_INT_HMX_PAIR;
         e = next;
     }
     return mc;
@@ -831,6 +833,7 @@ static int w8_dense_swiglu(struct htp_context *ctx, const struct htp_mm_kernel_p
         work_queue_run(ctx->hvx_queue, w8_store_swiglu, prev, kp->n_hvx);
     }
     ctx->octx.int_hmx_count += 2;
+    ctx->octx.int_hmx_flags |= HTP_PROF_INT_HMX_GLU;
     return HTP_STATUS_OK;
 error:
     dma_queue_flush(dma);

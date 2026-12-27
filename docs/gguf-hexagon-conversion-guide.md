@@ -275,8 +275,9 @@ following batch sizes so that experts can reuse quantized activations.
 | 4 to 7 | 1024 |
 | 2 or 3 with up to 16 experts in the layer | 1024 |
 
-Other routing patterns and small experts within a mixed batch continue
-through the original pipeline.
+For sharded weights, the expert limit applies to the full set of routing
+slots. Split prefill preserves rows filled by an earlier pass. Other routing
+patterns and small experts within a mixed batch use the original pipeline.
 
 Use the actual microbatch size to check eligibility. A long prompt can be
 split into smaller graphs. For example, the Android server's dense path
@@ -297,8 +298,10 @@ For a device check, set `GGML_HEXAGON_DEVICES=1` and
 `GGML_HEXAGON_PROFILE=1` and run `test-hexagon-int-hmx` with the feature
 off and on. The test checks sampled CPU reference outputs and DSP hit counts.
 Use `--sweep` to cover larger shapes. In a model trace, `int_hmx=N` counts
-projections, including each expert and each half of a gate/up pair. The
-extra rounding can change logits and generated tokens. Compare quality and
+projections, including each expert and each half of a gate/up pair.
+`int_pair=1` marks a routed gate/up pair, `int_glu=1` marks fused dense
+SwiGLU and `int_cache=1` marks activation reuse across routed experts.
+The extra rounding can change logits and generated tokens. Compare quality and
 prefill time for the same prompts, batch sizes and model on the target device.
 
 ---

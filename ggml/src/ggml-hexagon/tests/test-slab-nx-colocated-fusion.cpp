@@ -332,10 +332,55 @@ static void test_k8_negative_guards(const ggml_hexagon_session * sess) {
     });
 }
 
+static void test_int_hmx_slot_count(const ggml_hexagon_session * sess) {
+    g_slab_meta.clear();
+    auto w = make_tensor(GGML_TYPE_IQ3_NL_G16, 1536, 512, 8, (void *) 0x10000000ULL, nullptr, HTP_TENSOR_TILED);
+    auto x = make_tensor(GGML_TYPE_F32, 1536, 1, 1024, (void *) 0x20000000ULL, nullptr, 0);
+    auto ids = make_tensor(GGML_TYPE_I32, 2, 1024, 1, (void *) 0x30000000ULL, nullptr, 0);
+    auto y = make_tensor(GGML_TYPE_F32, 512, 2, 1024, (void *) 0x40000000ULL, nullptr, 0);
+    y.op = GGML_OP_MUL_MAT_ID;
+    y.src[0] = &w;
+    y.src[1] = &x;
+    y.src[2] = &ids;
+    const auto saved = opt_int_hmx;
+    opt_int_hmx.group_tiles = 64;
+    opt_int_hmx.projections = ggml_hexagon_int_hmx_config::scope::experts;
+    opt_int_hmx.automatic = true;
+
+    auto check_int = [&](bool expect, const char * label) {
+        htp_mm_kernel_params kp {};
+        CHECK(htp_kparams_solve_mmidnx(sess, &w, &x, &y, 2, &kp) && kp.n_hmx, "%s HMX plan", label);
+        CHECK((kp.w8a8_group_tiles != 0) == expect, "%s integer selection", label);
+    };
+    check_int(true, "eight local experts");
+    y.op_params[0] = 1;
+    check_int(true, "split prefill preserves skipped rows");
+    y.op_params[3] = GGML_PREC_F32;
+    check_int(false, "routed precision override");
+    y.op_params[3] = GGML_PREC_DEFAULT;
+    auto & meta = g_slab_meta[&w];
+    meta.n_local0 = 8;
+    meta.n_slots = 16;
+    check_int(true, "two slabs at the top-2 limit");
+    meta.n_slots = 64;
+    check_int(false, "slabs exceed top-2 limit");
+    meta.chunk_routes = &ids;
+    check_int(false, "routed chunks exceed top-2 limit");
+    meta.n_slots = 8;
+    meta.registry_slots = 64;
+    check_int(false, "registry exceeds top-2 limit");
+    opt_int_hmx.automatic = false;
+    check_int(true, "fixed group override with registry");
+    opt_int_hmx = saved;
+    g_slab_meta.clear();
+}
+
 int main() {
     const ggml_hexagon_session sess_v79 { "HTP0-v79", 6, 1, 8u * 1024u * 1024u };
     const ggml_hexagon_session sess_v85 { "HTP0-v85", 8, 1, 12u * 1024u * 1024u };
 
+    test_int_hmx_slot_count(&sess_v79);
+    test_int_hmx_slot_count(&sess_v85);
     test_k8_colocated_positive(&sess_v79, GGML_TYPE_Q2_K, false, 2048, 512, 1,  0xE0u, false, 0, "v79 Q2_K B=1");
     test_k8_colocated_positive(&sess_v79, GGML_TYPE_Q2_K, false, 2048, 512, 6,  0xC0u, false, 1, "v79 Q2_K B=6 split");
     test_k8_colocated_positive(&sess_v79, GGML_TYPE_Q3_K, true,  2048, 512, 6,  0x80u, true,  1, "v79 Q3_K_COMPACT B=6 neg");
