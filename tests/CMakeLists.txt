@@ -1159,6 +1159,30 @@ endif()
 llama_test(test-gdn-ring-fp16snap)
 set_tests_properties(test-gdn-ring-fp16snap PROPERTIES TIMEOUT 60)
 
+# Pure-host Hexagon contiguous Q8_0 copy solver & safe enqueue_cpy contract tests.
+add_executable(test-hexagon-cpy-q8
+    test-hexagon-cpy-q8.cpp
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon/htp-kparams.cpp
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon/htp-kparams-mm.cpp
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon/htp-kparams-attn.cpp
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon/htp-kparams-conv.cpp
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon/htp-opnode.cpp)
+target_compile_features(test-hexagon-cpy-q8 PRIVATE cxx_std_17)
+if (NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)")
+    target_compile_definitions(test-hexagon-cpy-q8 PRIVATE __fp16=uint16_t)
+endif()
+target_include_directories(test-hexagon-cpy-q8 PRIVATE
+    ${PROJECT_SOURCE_DIR}/ggml/include
+    ${PROJECT_SOURCE_DIR}/ggml/src
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon/htp)
+target_link_libraries(test-hexagon-cpy-q8 PRIVATE ggml Threads::Threads)
+if (UNIX AND NOT APPLE)
+    target_link_libraries(test-hexagon-cpy-q8 PRIVATE m)
+endif()
+llama_test(test-hexagon-cpy-q8)
+set_tests_properties(test-hexagon-cpy-q8 PROPERTIES TIMEOUT 30)
+
 # Pure-host HTP tiled partial-read, F16-activation matmul dispatch, and
 # row-offset tiled-view GET_ROWS contract tests (PR #603).
 add_executable(test-htp-repack-partial
@@ -1208,6 +1232,7 @@ set(MOBI_L0_CTESTS
     test-gdn-deferred-commit
     test-gdn-ring-fp16snap
     test-hexagon-config
+    test-hexagon-cpy-q8
     test-hexagon-mm-dispatch
     test-hexagon-rtt
     test-hexagon-wait
