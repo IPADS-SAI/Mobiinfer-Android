@@ -397,6 +397,20 @@ bool llama_context_kv_ensure_resident(llama_context * ctx) {
     return ctx ? ctx->ensure_kv_resident_from_idle_offload() : false;
 }
 
+bool llama_context_kv_restore_streaming_if_unpinned(llama_context * ctx) {
+    if (!ctx) {
+        return false;
+    }
+    ctx->synchronize();
+    return ctx->kv_restore_streaming_if_unpinned(/*already_synced=*/true);
+}
+
+void llama_context_set_kv_restore_priority(llama_context * ctx, bool prioritize_over_moe) {
+    if (ctx) {
+        ctx->set_kv_restore_priority(prioritize_over_moe);
+    }
+}
+
 void llama_set_embeddings(llama_context * ctx, bool embeddings) {
     ctx->set_embeddings(embeddings);
 }

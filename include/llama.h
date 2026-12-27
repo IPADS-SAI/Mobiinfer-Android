@@ -1254,6 +1254,15 @@ extern "C" {
     // Preserves LLAMA_KV_OFFLOAD_MODE_STREAMING; returns true if already resident or restored,
     // false if reloading the idle Flash snapshot failed.
     LLAMA_API bool   llama_context_kv_ensure_resident(struct llama_context * ctx);
+    // Restore KV memory from LLAMA_KV_OFFLOAD_MODE_STREAMING back to resident RAM when
+    // streaming is not auto-pinned (e.g. n_ctx <= 128K and LLAMA_KV_STREAMING != 1).
+    // Returns true if already resident, pinned, or successfully restored; false on restore error.
+    LLAMA_API bool   llama_context_kv_restore_streaming_if_unpinned(struct llama_context * ctx);
+    // Hint the pressure-ladder restore path to restore unpinned Flash KV streaming back to
+    // resident RAM before growing MoE slots to 100% (e.g. when a speculative draft model such
+    // as DSpine2/DFlash is disabled under flash-streaming and restoring resident KV recovers
+    // far more decode throughput than reaching 100% MoE capacity).
+    LLAMA_API void   llama_context_set_kv_restore_priority(struct llama_context * ctx, bool prioritize_over_moe);
 
     // Set whether the context outputs embeddings or not
     // TODO: rename to avoid confusion with llama_get_embeddings()

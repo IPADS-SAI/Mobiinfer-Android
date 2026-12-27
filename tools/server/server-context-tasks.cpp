@@ -877,18 +877,22 @@ void server_context_impl::process_single_task(server_task && task) {
                 }
 
                 // Clear any remaining KV/recurrent/flash-streaming backing storage across all
-                // sequences, then discard any stale IDLE_EVICT flash snapshot without reading it back.
+                // sequences, discard any stale IDLE_EVICT flash snapshot without reading it back,
+                // and exit pressure-triggered Flash KV streaming (keeping 1M auto-streaming pinned)
+                // so subsequent conversations regain full resident KV + speculative decoding speed.
                 if (ctx_tgt) {
                     if (llama_memory_t mem = llama_get_memory(ctx_tgt)) {
                         llama_memory_clear(mem, false);
                     }
                     (void) llama_context_kv_ensure_resident(ctx_tgt);
+                    (void) llama_context_kv_restore_streaming_if_unpinned(ctx_tgt);
                 }
                 if (ctx_dft) {
                     if (llama_memory_t mem = llama_get_memory(ctx_dft.get())) {
                         llama_memory_clear(mem, false);
                     }
                     (void) llama_context_kv_ensure_resident(ctx_dft.get());
+                    (void) llama_context_kv_restore_streaming_if_unpinned(ctx_dft.get());
                 }
 
                 size_t kv_trimmed = 0;

@@ -320,6 +320,32 @@ void llama_context::set_pressure_idle(bool idle) {
     kv_pressure.pressure_idle = idle;
 }
 
+void llama_context::set_kv_restore_priority(bool prioritize_over_moe) {
+    std::lock_guard<std::mutex> lk(pressure_stats_mu);
+    kv_pressure.prioritize_kv_restore_over_moe = prioritize_over_moe;
+}
+
+bool llama_context::kv_restore_streaming_if_unpinned(bool already_synced) {
+    (void) sync_live_kv_offload_state();
+    llama_kv_offload_mode mode_cur = LLAMA_KV_OFFLOAD_MODE_NONE;
+    {
+        std::lock_guard<std::mutex> lk(pressure_stats_mu);
+        mode_cur = kv_pressure.mode;
+    }
+    if (mode_cur != LLAMA_KV_OFFLOAD_MODE_STREAMING) {
+        return true;
+    }
+    if (should_auto_enable_kv_streaming()) {
+        return true;
+    }
+    const bool restored = kv_flash_restore(already_synced);
+    if (restored) {
+        std::lock_guard<std::mutex> lk(pressure_stats_mu);
+        kv_pressure.kv_restore_high_since_us = 0;
+    }
+    return restored;
+}
+
 void llama_context::set_moe_pressure_test_delegate(moe_pressure_test_delegate delegate) {
     std::lock_guard<std::mutex> lk(pressure_stats_mu);
     kv_pressure.moe_test_delegate = std::move(delegate);
@@ -863,25 +889,48 @@ int64_t llama_context::moe_pressure_step(int32_t low_mb, int32_t high_mb, int32_
             }
         }
 
-        // Tier 2: Hybrid GDN (Qwen4 / Qwen3.5) Flash KV priority offload (STRICTLY BEFORE MoE expert slot shrink!)
+        // Tier 2: Hybrid GDN (Qwen4 / Qwen3.5) Flash KV priority offload.
+        // Default order: Tier 2 BEFORE Tier 3 MoE expert slot shrink.
+        // Exception: when prioritize_kv_restore_over_moe is set (speculative draft
+        // model such as DSpine2 is active and disabled under flash-streaming) and we
+        // are NOT doing IDLE_EVICT, shrink MoE expert chunks FIRST (~55 MiB/chunk at
+        // <2% decode cost) and only fall back to active STREAMING (~77% decode drop)
+        // once MoE can no longer free RAM.
+        bool prioritize_kv_over_moe = false;
+        bool want_idle_evict = false;
+        llama_kv_offload_mode mode_cur = LLAMA_KV_OFFLOAD_MODE_NONE;
+        {
+            std::lock_guard<std::mutex> lk(pressure_stats_mu);
+            prioritize_kv_over_moe = kv_pressure.prioritize_kv_restore_over_moe;
+            want_idle_evict        = kv_pressure.pressure_idle;
+            mode_cur               = kv_pressure.mode;
+        }
+        if (runtime_cfg.kv_offload_force_mode == llama_kv_offload_force_mode::idle) {
+            want_idle_evict = true;
+        } else if (runtime_cfg.kv_offload_force_mode == llama_kv_offload_force_mode::streaming) {
+            want_idle_evict = false;
+        }
+
+        bool tier3_already_tried = false;
+        if (prioritize_kv_over_moe && has_tier3 && !want_idle_evict &&
+            mode_cur == LLAMA_KV_OFFLOAD_MODE_NONE) {
+            tier3_already_tried = true;
+            const int64_t moe_rc = run_tier3_moe_step(low_mb, high_mb, need_mb, cooldown_ms);
+            if (moe_rc > 0) {
+                {
+                    std::lock_guard<std::mutex> lk(pressure_stats_mu);
+                    kv_pressure.last_moe_freed = (uint64_t) moe_rc;
+                    kv_pressure.last_tier      = LLAMA_PRESSURE_TIER_MOE_EXPERT_SHRINK;
+                }
+                return finish((int64_t) (tier1_freed + tier2_qsa_cache_freed) + moe_rc);
+            }
+        }
+
         const bool arch_eligible = (model.arch == LLM_ARCH_QWEN4EXP) ||
                 (model.arch == LLM_ARCH_QWEN35MOE) ||
                 (model.arch == LLM_ARCH_QWEN35) ||
                 runtime_cfg.kv_offload_all_arch;
         if (arch_eligible && memory && !memory->is_evicted()) {
-            bool want_idle_evict = false;
-            llama_kv_offload_mode mode_cur = LLAMA_KV_OFFLOAD_MODE_NONE;
-            {
-                std::lock_guard<std::mutex> lk(pressure_stats_mu);
-                want_idle_evict = kv_pressure.pressure_idle;
-                mode_cur        = kv_pressure.mode;
-            }
-            if (runtime_cfg.kv_offload_force_mode == llama_kv_offload_force_mode::idle) {
-                want_idle_evict = true;
-            } else if (runtime_cfg.kv_offload_force_mode == llama_kv_offload_force_mode::streaming) {
-                want_idle_evict = false;
-            }
-
             const bool can_try_tier2 = want_idle_evict
                 ? (mode_cur != LLAMA_KV_OFFLOAD_MODE_IDLE_EVICT)
                 : (mode_cur == LLAMA_KV_OFFLOAD_MODE_NONE);
@@ -930,7 +979,9 @@ int64_t llama_context::moe_pressure_step(int32_t low_mb, int32_t high_mb, int32_
         }
 
         // Tier 3: MoE expert slot shrink (LAST RESORT when Tier 1 + Tier 2 are exhausted/ineligible/failed)
-        const int64_t moe_rc = has_tier3 ? run_tier3_moe_step(low_mb, high_mb, need_mb, cooldown_ms) : 0;
+        const int64_t moe_rc = (has_tier3 && !tier3_already_tried)
+            ? run_tier3_moe_step(low_mb, high_mb, need_mb, cooldown_ms)
+            : 0;
         if (moe_rc > 0) {
             std::lock_guard<std::mutex> lk(pressure_stats_mu);
             kv_pressure.last_moe_freed = (uint64_t) moe_rc;
@@ -941,7 +992,12 @@ int64_t llama_context::moe_pressure_step(int32_t low_mb, int32_t high_mb, int32_
 
     // ------------------------------------------------------------------
     // RESTORE PATH (avail_mb >= high_mb + need_mb):
-    // Strict reverse order: MoE expert slots FIRST, Flash KV SECOND!
+    // Default order: MoE expert slots FIRST, Flash KV SECOND.
+    // Exception: when prioritize_kv_restore_over_moe is set (e.g. a
+    // speculative draft model such as DSpine2 is active and disabled under
+    // flash-streaming), restore unpinned Flash KV streaming FIRST once
+    // headroom covers need_kv_kb so 16 GB devices whose MoE window never
+    // reaches 100% capacity do not stay permanently trapped in streaming.
     // ------------------------------------------------------------------
     if (avail_mb >= restore_high_mb) {
         bool synced = false;
@@ -952,7 +1008,82 @@ int64_t llama_context::moe_pressure_step(int32_t low_mb, int32_t high_mb, int32_
             }
         };
 
-        // Step R1: Restore MoE expert slots FIRST (largest decode tok/s recovery)
+        llama_kv_offload_mode mode_cur = LLAMA_KV_OFFLOAD_MODE_NONE;
+        bool prioritize_kv_over_moe = false;
+        {
+            std::lock_guard<std::mutex> lk(pressure_stats_mu);
+            mode_cur               = kv_pressure.mode;
+            prioritize_kv_over_moe = kv_pressure.prioritize_kv_restore_over_moe;
+        }
+        const bool streaming_pinned =
+            (mode_cur == LLAMA_KV_OFFLOAD_MODE_STREAMING) && should_auto_enable_kv_streaming();
+        const int64_t reserve_kb = restore_high_mb * 1024;
+
+        enum class kv_restore_attempt {
+            not_applicable,
+            insufficient_headroom,
+            cooldown_pending,
+            restored,
+            failed,
+        };
+        auto attempt_kv_restore = [&]() -> kv_restore_attempt {
+            if (mode_cur == LLAMA_KV_OFFLOAD_MODE_NONE || streaming_pinned) {
+                return kv_restore_attempt::not_applicable;
+            }
+            const auto * attn_kv = mode_cur == LLAMA_KV_OFFLOAD_MODE_STREAMING ? get_attn_kv_cache() : nullptr;
+            const size_t peak_bytes = attn_kv ? attn_kv->flash_streaming_restore_peak_bytes() : live_offloaded;
+            const int64_t need_kv_kb = (int64_t) ((peak_bytes + 1023) / 1024);
+            if (avail_kb < reserve_kb + need_kv_kb) {
+                reset_kv_restore_timer();
+                return kv_restore_attempt::insufficient_headroom;
+            }
+            const int64_t cooldown_us = (int64_t) std::max(0, cooldown_ms) * 1000;
+            if (cooldown_us > 0) {
+                bool cooldown_pending = false;
+                {
+                    std::lock_guard<std::mutex> lk(pressure_stats_mu);
+                    if (kv_pressure.kv_restore_high_since_us == 0) {
+                        kv_pressure.kv_restore_high_since_us = now_us;
+                        cooldown_pending = true;
+                    } else if (now_us - kv_pressure.kv_restore_high_since_us < cooldown_us) {
+                        cooldown_pending = true;
+                    }
+                }
+                if (cooldown_pending) {
+                    return kv_restore_attempt::cooldown_pending;
+                }
+            }
+            ensure_synced();
+            const bool restored = kv_flash_restore(/*already_synced=*/true);
+            const bool moe_still_shrunk = restored && is_tier3_moe_shrunk();
+            {
+                std::lock_guard<std::mutex> lk(pressure_stats_mu);
+                kv_pressure.kv_restore_high_since_us = 0;
+                if (restored) {
+                    kv_pressure.last_tier = moe_still_shrunk
+                        ? LLAMA_PRESSURE_TIER_MOE_EXPERT_SHRINK
+                        : LLAMA_PRESSURE_TIER_NONE;
+                }
+            }
+            return restored ? kv_restore_attempt::restored : kv_restore_attempt::failed;
+        };
+
+        // Speculative-priority fast path: restore unpinned STREAMING KV before MoE
+        // consumes all free headroom below 100% MoE capacity.
+        if (prioritize_kv_over_moe && mode_cur == LLAMA_KV_OFFLOAD_MODE_STREAMING && !streaming_pinned) {
+            const auto kv_rc = attempt_kv_restore();
+            if (kv_rc == kv_restore_attempt::restored) {
+                return finish(-(int64_t) live_offloaded);
+            }
+            if (kv_rc == kv_restore_attempt::cooldown_pending ||
+                kv_rc == kv_restore_attempt::insufficient_headroom) {
+                // Hold headroom while waiting for restore headroom or cooldown so MoE
+                // growth does not repeatedly consume 55 MiB chunks and starve KV restore.
+                return finish(0);
+            }
+        }
+
+        // Step R1: Restore MoE expert slots FIRST (largest decode tok/s recovery when KV restore is not prioritized)
         const bool moe_shrunk_before = is_tier3_moe_shrunk();
         if (has_tier3) {
             ensure_synced();
@@ -982,14 +1113,6 @@ int64_t llama_context::moe_pressure_step(int32_t low_mb, int32_t high_mb, int32_
         // Step R2: MoE slots are at 100% full capacity — now restore Flash KV back into RAM if headroom allows.
         // Keep streaming pinned when auto-enabled for ultra-long contexts (>128K) or LLAMA_KV_STREAMING=1
         // so background pressure polls never pull a multi-GB 1M KV cache back into RAM.
-        llama_kv_offload_mode mode_cur = LLAMA_KV_OFFLOAD_MODE_NONE;
-        {
-            std::lock_guard<std::mutex> lk(pressure_stats_mu);
-            mode_cur = kv_pressure.mode;
-        }
-        const bool streaming_pinned =
-            (mode_cur == LLAMA_KV_OFFLOAD_MODE_STREAMING) && should_auto_enable_kv_streaming();
-        const int64_t reserve_kb = restore_high_mb * 1024;
         // Restore pressure-released QSA hot-block LRU capacity whenever streaming is active and
         // headroom covers the default QSA cache budget (including when streaming_pinned == true
         // and even when full resident KV restore cannot yet fit).
@@ -997,39 +1120,8 @@ int64_t llama_context::moe_pressure_step(int32_t low_mb, int32_t high_mb, int32_
             get_attn_kv_cache()->restore_flash_qsa_cache();
         }
         if (mode_cur != LLAMA_KV_OFFLOAD_MODE_NONE && !streaming_pinned) {
-            const auto * attn_kv = mode_cur == LLAMA_KV_OFFLOAD_MODE_STREAMING ? get_attn_kv_cache() : nullptr;
-            const size_t peak_bytes = attn_kv ? attn_kv->flash_streaming_restore_peak_bytes() : live_offloaded;
-            const int64_t need_kv_kb = (int64_t) ((peak_bytes + 1023) / 1024);
-            if (avail_kb < reserve_kb + need_kv_kb) {
-                reset_kv_restore_timer();
-                return finish(0);
-            }
-            const int64_t cooldown_us = (int64_t) std::max(0, cooldown_ms) * 1000;
-            if (cooldown_us > 0) {
-                bool cooldown_pending = false;
-                {
-                    std::lock_guard<std::mutex> lk(pressure_stats_mu);
-                    if (kv_pressure.kv_restore_high_since_us == 0) {
-                        kv_pressure.kv_restore_high_since_us = now_us;
-                        cooldown_pending = true;
-                    } else if (now_us - kv_pressure.kv_restore_high_since_us < cooldown_us) {
-                        cooldown_pending = true;
-                    }
-                }
-                if (cooldown_pending) {
-                    return finish(0);
-                }
-            }
-            ensure_synced();
-            const bool restored = kv_flash_restore(/*already_synced=*/true);
-            {
-                std::lock_guard<std::mutex> lk(pressure_stats_mu);
-                kv_pressure.kv_restore_high_since_us = 0;
-                if (restored) {
-                    kv_pressure.last_tier = LLAMA_PRESSURE_TIER_NONE;
-                }
-            }
-            if (restored) {
+            const auto kv_rc = attempt_kv_restore();
+            if (kv_rc == kv_restore_attempt::restored) {
                 return finish(-(int64_t) live_offloaded);
             }
             return finish(0);
