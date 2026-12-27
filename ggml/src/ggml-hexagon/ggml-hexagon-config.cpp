@@ -645,6 +645,12 @@ ggml_hexagon_config ggml_hexagon_config_parse(
         }
     }
 
+    // Keep the KV snapshot namespace in sync with the matmul dispatch gate.
+    if (hmx.group_tiles && (cfg.nhmx <= 0 || cfg.mm_select < 2)) {
+        hmx = {};
+        cfg.warnings.emplace_back("ggml-hex: HMX matmul disabled, ignoring GGML_HEXAGON_INT_HMX");
+    }
+
     if (const char * v = env("GGML_HEXAGON_MOE_HMX_SERIAL")) {
         cfg.moe_hmx_serial = (std::strcmp(v, "1") == 0);
         if (cfg.moe_hmx_serial) note_override(cfg, "GGML_HEXAGON_MOE_HMX_SERIAL", "1");

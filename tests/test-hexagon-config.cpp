@@ -90,6 +90,16 @@ void test_int_hmx() {
     env["GGML_HEXAGON_INT_HMX_MOE"] = "only";
     cfg = ggml_hexagon_config_parse(79, make_lookup(env), false);
     CHECK(!cfg.int_hmx.enabled(false) && cfg.int_hmx.enabled(true), "Expert-only scope leaves attention unchanged");
+    for (const auto & disable : EnvMap{{"GGML_HEXAGON_NHMX", "0"}, {"GGML_HEXAGON_MM_SELECT", "1"}}) {
+        auto forced = env;
+        forced.insert(disable);
+        forced["GGML_HEXAGON_INT_HMX_MOE"] = "1";
+        forced["GGML_HEXAGON_INT_HMX_FWHT"] = "1";
+        const auto off = ggml_hexagon_config_parse(79, make_lookup(forced), false);
+        CHECK(!off.int_hmx.enabled(false) && !off.int_hmx.enabled(true) && off.int_hmx.snapshot_id() == 0,
+              "Forced-off HMX leaves integer projections and KV suffix disabled");
+        CHECK(has_warning_substr(off.warnings, "HMX matmul disabled"), "Explain the inactive INT HMX switch");
+    }
     env["GGML_HEXAGON_INT_HMX_MOE"] = "only1";
     env["GGML_HEXAGON_INT_HMX_FWHT"] = "1foo";
     cfg = ggml_hexagon_config_parse(79, make_lookup(env), false);
