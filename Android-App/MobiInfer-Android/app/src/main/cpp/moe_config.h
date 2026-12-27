@@ -871,4 +871,14 @@ inline std::string normalize_dense_backend_code(std::string_view code) {
     return "cpu";
 }
 
+// Pin compact DFlashSpine draft models (~226 MiB) to the upper-half HTP
+// session (HTP1) on dual-HTP layer splits instead of inheriting the target's
+// {HTP0, HTP1} device list. On Qwen4 dual-HTP splits, upper layers and all
+// CLSM KV/GDN target layers reside on HTP1; keeping the draft on HTP1 avoids
+// splitting it across HTP0/HTP1 (15 splits -> 1 split) and keeps single-device
+// HTP fastpaths (Q8_0 QSA KV and direct HTP GDN) enabled.
+inline bool should_pin_dspine_draft_to_upper_htp(bool is_dspine, int n_htp, bool has_htp1) {
+    return is_dspine && n_htp > 1 && has_htp1;
+}
+
 } // namespace mobiinfer

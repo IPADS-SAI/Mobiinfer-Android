@@ -78,6 +78,7 @@ ggml_add_backend_library(${TARGET_NAME}
     ggml-hexagon-graph.cpp
     ggml-hexagon-procs.cpp
     ggml-hexagon-internal.h
+    ggml-hexagon-sync.h
     ggml-hexagon-config.cpp
     ggml-hexagon-config.h
     ggml-hexagon-graph-cache.h
