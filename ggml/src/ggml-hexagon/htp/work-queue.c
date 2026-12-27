@@ -81,13 +81,11 @@ static void work_queue_thread(void * context) {
             unsigned int n = task->n_threads;
             if (id < n) {
                 task->func(&me->th, n, id, task->data);
-
-                atomic_fetch_sub_explicit(&task->barrier, 1, memory_order_release);
-            } else {
-                while (atomic_load_explicit(&task->barrier, memory_order_relaxed) > 0) {
-                    hex_pause();
-                }
             }
+
+            // All workers must retire this sequence before the producer
+            // reuses its queue indices, including workers outside the job.
+            atomic_fetch_sub_explicit(&task->barrier, 1, memory_order_release);
 
             ir = (ir + 1) & q->idx_mask;
         }
@@ -119,7 +117,7 @@ bool work_queue_run(work_queue_t q, work_queue_func_t func, void * data, unsigne
     task->func      = func;
     task->data      = data;
     task->n_threads = n;
-    atomic_store_explicit(&task->barrier, n, memory_order_relaxed);
+    atomic_store_explicit(&task->barrier, q->n_threads, memory_order_relaxed);
 
     atomic_store_explicit(&q->idx_write, (iw + 1) & q->idx_mask, memory_order_relaxed);
 
