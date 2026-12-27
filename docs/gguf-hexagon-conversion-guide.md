@@ -260,8 +260,9 @@ and `Q8_0` tiles directly to signed bytes in VTCM. It quantizes activations
 per row and K group, subtracts the unsigned zero point through the HMX
 bias and combines group results in FP32. The GGUF and packed expert files
 stay compressed. Existing models can use the feature without conversion.
-[W8A8-aware expert PTQ](../tools/moe/ptq/README.md#optional-w8a8-aware-expert-calibration)
-is optional.
+For optional W8A8-aware PTQ, see
+[routed experts](../tools/moe/ptq/README.md#optional-w8a8-aware-expert-calibration)
+and [dense projections](../tools/moe/ptq/README.md#optional-w8a8-aware-dense-calibration).
 
 Automatic selection targets dense projections with at least 768 input rows,
 input width K from 1536 to 4096 and output width from 1024 to 32768. For

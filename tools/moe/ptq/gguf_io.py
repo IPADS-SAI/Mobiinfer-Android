@@ -117,7 +117,7 @@ def _skip_val(f, vtype: int) -> None:
         raise ValueError(f"Unknown GGUF value type {vtype}")
 
 
-def parse_gguf(path: str | os.PathLike[str]) -> Tuple[int, Dict[str, TensorInfo]]:
+def parse_gguf(path: str | os.PathLike[str], *, validate_layout: bool = False) -> Tuple[int, Dict[str, TensorInfo]]:
     """Parse a GGUF v2/v3 header and return (data_offset, {tensor_name: TensorInfo})."""
     with open(path, "rb") as f:
         magic = f.read(4)
@@ -136,10 +136,14 @@ def parse_gguf(path: str | os.PathLike[str]) -> Tuple[int, Dict[str, TensorInfo]
                 alignment = _read_u32(f)
             else:
                 _skip_val(f, vtype)
+        if not alignment or alignment & (alignment - 1):
+            raise ValueError(f"Invalid GGUF alignment {alignment} in {path}")
         raw_tensors = []
         for _ in range(n_tensors):
             name = _read_str(f)
             nd = _read_u32(f)
+            if validate_layout and not 1 <= nd <= 4:
+                raise ValueError(f"Invalid dimension count for {name} in {path}")
             dims = tuple(_read_u64(f) for _ in range(nd))
             gtype = _read_u32(f)
             rel_off = _read_u64(f)
@@ -148,7 +152,19 @@ def parse_gguf(path: str | os.PathLike[str]) -> Tuple[int, Dict[str, TensorInfo]
         data_offset = (pos + alignment - 1) // alignment * alignment
         tensors: Dict[str, TensorInfo] = {}
         for name, dims, gtype, rel_off in raw_tensors:
+            if validate_layout and (not name or name in tensors or not all(dims) or rel_off % alignment):
+                raise ValueError(f"Invalid or duplicate tensor {name!r} in {path}")
             tensors[name] = TensorInfo(name, dims, gtype, rel_off, data_offset + rel_off)
+        if validate_layout:
+            # A patch to one named projection must never overwrite an unrelated tensor.
+            end = data_offset
+            file_size = os.fstat(f.fileno()).st_size
+            for t in sorted(tensors.values(), key=lambda t: t.abs_offset):
+                if t.abs_offset < end:
+                    raise ValueError(f"Overlapping tensor {t.name} in {path}")
+                end = t.abs_offset + t.n_bytes()
+                if end > file_size:
+                    raise ValueError(f"Truncated tensor {t.name} in {path}")
         return data_offset, tensors
 
 

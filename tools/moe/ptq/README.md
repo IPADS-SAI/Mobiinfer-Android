@@ -262,3 +262,39 @@ held-out data and the target device before deploying.
 Omit both INT HMX flags to skip the pass. The replay tests use CPU PyTorch
 and run with the unit test command above. They are skipped if PyTorch is
 unavailable.
+
+## Optional W8A8-aware dense calibration
+
+Use the F16 model and its matching HQ GGUF. First capture a bounded number
+of evenly spaced F32 input rows per dense projection. Use a new file for the
+samples. The example processes up to eight 512-token chunks in one sequence
+at a time and keeps 256 rows per projection.
+
+```sh
+./build/bin/hessian_dump model-f16.gguf calibration.txt inputs.gguf \
+    8 512 1 --dense-rows 256
+python3 tools/moe/ptq/dense_calibrate.py \
+    --base-gguf model-hq.gguf --f16-gguf model-f16.gguf \
+    --samples inputs.gguf --out-gguf model-hq-int.gguf \
+    --int-hmx auto --device cuda > dense-report.json
+```
+
+The capture requests all output rows, which increases memory use. Lower
+the chunk length or sequence count if needed. Keep at least as many input
+tokens as requested rows. Use a separate corpus to check model quality.
+
+The patcher accepts HQ2, HQ3 and HQ5 with 16 weights per block and
+`IQ4_NL` with 32. It copies the GGUF and rewrites eligible 2D
+`blk.*.weight` tensors, leaving embeddings, output weights and routed
+expert tensors unchanged. It requires a matching matrix of samples for
+every selected projection. Missing inputs, inconsistent shapes and
+invalid scales abort the patch before publication.
+
+Use `--device cpu` for CPU replay. Select `--int-hmx auto` to match
+automatic dense shape selection or specify the same fixed group size as
+the runtime. Add `--int-hmx-fwht` when evaluating with signed FWHT-32.
+The resulting GGUF can also run with integer HMX disabled.
+The report gives simulated squared error before and after refinement
+and the number of channels changed for each tensor. These measurements
+describe the calibration rows. Check perplexity, logits and prefill
+throughput on the target device with the intended runtime settings.

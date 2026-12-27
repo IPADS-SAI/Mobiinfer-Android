@@ -10,12 +10,14 @@
 #include <chrono>
 #include <algorithm>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <omp.h>
 
 #include "llama.h"
 #include "ggml.h"
 #include "ggml-backend.h"
+#include "gguf.h"
 
 static constexpr int N_LAYERS  = 40;
 static constexpr int N_EXPERTS = 256;
@@ -349,6 +351,91 @@ static bool eval_cb(struct ggml_tensor * t, bool ask, void * user_data) {
     return true;
 }
 
+// Collect dense inputs in their native coordinates for W8A8 replay. Keep a
+// bounded, evenly spaced sample across all chunks for each weight tensor.
+struct DenseSamples {
+    struct Rows {
+        int64_t width = 0;
+        int64_t seen  = 0;
+        std::vector<float> data;
+    };
+
+    int64_t total = 0;
+    int64_t limit = 0;
+    std::map<std::string, Rows> samples;
+    std::vector<uint8_t> scratch;
+
+    static bool collect(ggml_tensor * t, bool ask, void * user) {
+        auto & self = *static_cast<DenseSamples *>(user);
+        if (t->op != GGML_OP_MUL_MAT || !self.total) {
+            return false;
+        }
+        const auto * w = t->src[0];
+        const auto * x = t->src[1];
+        const char * suffix = strrchr(w->name, '.');
+        if (!ggml_is_matrix(w) || !ggml_is_matrix(x) || x->type != GGML_TYPE_F32 ||
+            w->ne[0] % 64 || w->ne[1] % 64 || w->ne[0] > 8192 || !ggml_is_contiguous_rows(x) ||
+            strncmp(w->name, "blk.", 4) || !suffix || strcmp(suffix, ".weight") != 0) {
+            return false;
+        }
+        if (ask) {
+            return true;
+        }
+        auto & rows = self.samples[w->name];
+        rows.width = x->ne[0];
+        self.scratch.resize(ggml_nbytes(x));
+        ggml_backend_tensor_get(x, self.scratch.data(), 0, self.scratch.size());
+        for (int64_t i = 0; i < x->ne[1]; ++i, ++rows.seen) {
+            if (rows.seen >= self.total ||
+                (rows.seen + 1) * self.limit / self.total == rows.seen * self.limit / self.total) {
+                continue;
+            }
+            const size_t first = rows.data.size();
+            rows.data.resize(first + rows.width);
+            memcpy(rows.data.data() + first, self.scratch.data() + i * x->nb[1], rows.width * sizeof(float));
+        }
+        return true;
+    }
+
+    bool save(const char * path) {
+        if (samples.empty()) {
+            fprintf(stderr, "No dense projections found\n");
+            return false;
+        }
+        for (const auto & kv : samples) {
+            const Rows & rows = kv.second;
+            if (rows.seen != total || rows.data.size() != size_t(rows.width * limit) ||
+                !std::all_of(rows.data.begin(), rows.data.end(), [](float v) { return std::isfinite(v); })) {
+                fprintf(stderr, "Incomplete or non-finite dense inputs for %s\n", kv.first.c_str());
+                return false;
+            }
+        }
+        auto * ctx = ggml_init({ ggml_tensor_overhead() * samples.size(), nullptr, true });
+        auto * file = gguf_init_empty();
+        for (auto & kv : samples) {
+            auto * t = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kv.second.width, limit);
+            ggml_set_name(t, kv.first.c_str());
+            t->data = kv.second.data.data();
+            gguf_add_tensor(file, t);
+        }
+        FILE * f = fopen(path, "wbx");
+        const bool created = f != nullptr;
+        bool ok = created && gguf_write_to_file_ptr(file, f, false);
+        if (f && fclose(f) != 0) {
+            ok = false;
+        }
+        gguf_free(file);
+        ggml_free(ctx);
+        if (!ok) {
+            if (created) {
+                std::remove(path);
+            }
+            fprintf(stderr, "Cannot create %s (provide a new output path)\n", path);
+        }
+        return ok;
+    }
+};
+
 static int parse_positive_int(const char * s, int fallback) {
     if (!s || !*s) return fallback;
     char * end = nullptr;
@@ -364,16 +451,23 @@ int main(int argc, char ** argv) {
     if (all_rows) {
         --argc;
     }
-    if (argc < 4 || argc > 7) {
-        fprintf(stderr, "Usage: %s <model.gguf> <calib.txt> <out_dir> [max_chunks=400] [chunk_len=512] [n_seq=4] [--all-rows]\n", argv[0]);
+    const bool dense = argc >= 3 && !strcmp(argv[argc - 2], "--dense-rows");
+    DenseSamples samples;
+    if (dense) {
+        samples.limit = parse_positive_int(argv[argc - 1], 0);
+        argc -= 2;
+    }
+    const int max_chunks = argc > 4 ? parse_positive_int(argv[4], 0) : 400;
+    const int chunk_len  = argc > 5 ? parse_positive_int(argv[5], 0) : 512;
+    const int n_seq      = argc > 6 ? parse_positive_int(argv[6], 0) : 4;
+    if (argc < 4 || argc > 7 || (dense && (!samples.limit || all_rows)) || !max_chunks || !chunk_len || !n_seq) {
+        fprintf(stderr, "Usage: %s <model.gguf> <calib.txt> <out_dir|samples.gguf> "
+                        "[max_chunks=400] [chunk_len=512] [n_seq=4] [--all-rows | --dense-rows N]\n", argv[0]);
         return 1;
     }
     const char * model_path = argv[1];
     const char * calib_path = argv[2];
     const char * out_dir    = argv[3];
-    const int max_chunks    = (argc > 4) ? parse_positive_int(argv[4], 400) : 400;
-    const int chunk_len     = (argc > 5) ? parse_positive_int(argv[5], 512) : 512;
-    const int n_seq         = (argc > 6) ? parse_positive_int(argv[6], 4)   : 4;
     if (chunk_len > std::numeric_limits<int>::max() / n_seq) {
         fprintf(stderr, "Calibration batch is too large\n");
         return 1;
@@ -435,7 +529,13 @@ int main(int argc, char ** argv) {
     fflush(stdout);
 
     Collector col;
-    if (!col.init(out_dir)) {
+    if (dense && samples.limit > (int64_t) run_chunks * chunk_len) {
+        fprintf(stderr, "Need at least as many calibration tokens as requested rows\n");
+        llama_model_free(model);
+        llama_backend_free();
+        return 1;
+    }
+    if (!dense && !col.init(out_dir)) {
         llama_model_free(model);
         llama_backend_free();
         return 1;
@@ -448,8 +548,8 @@ int main(int argc, char ** argv) {
     cparams.n_seq_max = (uint32_t) n_seq;
     cparams.n_threads = n_omp;
     cparams.n_threads_batch = n_omp;
-    cparams.cb_eval = eval_cb;
-    cparams.cb_eval_user_data = &col;
+    cparams.cb_eval = dense ? DenseSamples::collect : eval_cb;
+    cparams.cb_eval_user_data = dense ? static_cast<void *>(&samples) : static_cast<void *>(&col);
     cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
 
     llama_context * ctx = llama_init_from_model(model, cparams);
@@ -457,7 +557,8 @@ int main(int argc, char ** argv) {
 
     llama_batch batch = llama_batch_init(chunk_len * n_seq, 0, 1);
 
-    col.active = true;
+    col.active = !dense;
+    samples.total = (int64_t) run_chunks * chunk_len;
     auto t_start = std::chrono::steady_clock::now();
 
     for (int c = 0; c < run_chunks; c += n_seq) {
@@ -474,7 +575,7 @@ int main(int argc, char ** argv) {
                 batch.seq_id[idx][0] = s;
                 // Qwen4 selects output rows before the final MoE. Requesting every
                 // logit keeps the last layer's calibration corpus at full size.
-                batch.logits[idx]    = all_rows || p == chunk_len - 1;
+                batch.logits[idx]    = dense || all_rows || p == chunk_len - 1;
                 idx++;
             }
         }
@@ -484,7 +585,7 @@ int main(int argc, char ** argv) {
             return 1;
         }
         int done = c + cur_seq;
-        if (done % (n_seq * 5) == 0 || done == run_chunks) {
+        if (done % (int64_t(n_seq) * 5) == 0 || done == run_chunks) {
             double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
             double eta = elapsed * (run_chunks - done) / std::max(done, 1);
             printf("[PROG] %d/%d chunks (%d tok) | %.1fs elapsed | ETA %.1fs\n",
@@ -505,9 +606,9 @@ int main(int argc, char ** argv) {
             }
         }
     }
-    printf("[SAVE] Finalizing and writing H_down + stats...\n");
+    printf("[SAVE] Writing calibration data...\n");
     fflush(stdout);
-    const bool ok = col.finalize();
+    const bool ok = dense ? samples.save(out_dir) : col.finalize();
 
     llama_batch_free(batch);
     llama_free(ctx);
