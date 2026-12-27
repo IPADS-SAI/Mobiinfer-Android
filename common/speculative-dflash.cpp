@@ -530,7 +530,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         use_fused_inject_cfg = !rt_cfg.q4_rs_rows && rt_cfg.dflash_fused_inject;
         defer_process_cfg    = rt_cfg.dflash_defer_process;
         {
-            const char * v = std::getenv("LLAMA_DFLASH_FUSED_INJECT_DENOISE");
+            const char * v = std::getenv("LLAMA_DFLASH_FUSED_INJECT_DENOISE"); // ci-allow-env: opt-in fused inject+denoise flag cached once at draft construction
             fused_inject_denoise_cfg = use_fused_inject_cfg && v && v[0] == '1' && v[1] == '\0';
         }
         pending_inject.resize(n_seq);

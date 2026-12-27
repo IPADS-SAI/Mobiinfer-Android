@@ -1202,6 +1202,7 @@ set(MOBI_L0_CTESTS
     test-chat
     test-chunk-pager-rebalance
     test-context-runtime-config
+    test-dflash-fused-inject-denoise
     test-dflash-swa-sink
     test-dspark-shortlist
     test-dspine-attn-rot
