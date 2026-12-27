@@ -757,9 +757,12 @@ class MainActivity : AppCompatActivity() {
                 LlamaEngine.backendProbedFlow,
                 LlamaEngine.htpLoadRejectedFlow,
                 LlamaEngine.htpProbeCrashedFallbackFlow,
-            ) { _, _, _ -> Unit }.collect {
+            ) { probed, _, _ -> probed }.collect { probed ->
                 val index = chatAdapter.currentList.indexOfFirst { it is ChatMessage.WelcomeCard }
                 if (index >= 0) chatAdapter.notifyItemChanged(index)
+                if (probed) {
+                    deviceCompatibilityNotices.maybeShowNotices()
+                }
             }
         }
         chatAdapter.setOnStopClick {

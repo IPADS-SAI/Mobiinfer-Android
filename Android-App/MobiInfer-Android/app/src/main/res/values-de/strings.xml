@@ -691,6 +691,11 @@
     <string name="legacy_snapdragon_chip_8s_gen_3">Snapdragon 8s Gen 3 / SM8635</string>
     <string name="legacy_snapdragon_chip_8_gen_3">Snapdragon 8 Gen 3 / SM8650</string>
 
+    <!-- One-time first-launch notice for non-Snapdragon / non-HTP devices -->
+    <string name="non_npu_device_notice_title">Hinweis für Geräte ohne Snapdragon-NPU</string>
+    <string name="non_npu_device_notice_message">Auf diesem Gerät (%1$s) wurde keine unterstützte Qualcomm-Hexagon-NPU erkannt. Die App läuft automatisch im Vulkan-GPU-/CPU-Modus.\n\nDie Inferenzgeschwindigkeit ist deutlich langsamer als auf Flaggschiff-Snapdragon-NPU-Geräten und NPU-Bilderzeugung steht nicht zur Verfügung. Für ein flüssigeres Erlebnis wähle im Modell-Manager kleinere Modelle (z. B. Qwen3-VL-4B).</string>
+    <string name="non_npu_device_notice_ok">Verstanden</string>
+
     <!-- Missing Krea 2 descriptions + text isolation, dynamic parameter hints, and structured engine errors -->
     <string name="model_desc_krea2_turbo_q4">Krea 2 Turbo Text-zu-Bild, Q4_K_M 8-Schritt-Distill (Qwen3-VL-4B + Wan 2.1 VAE, ~10 GB)</string>
     <string name="model_desc_krea2_raw_q4">Krea 2 Raw Text-zu-Bild, Q4_K_M 28 Schritte (höhere Qualität, ~10 GB)</string>

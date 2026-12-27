@@ -749,6 +749,11 @@
     <string name="legacy_snapdragon_chip_8s_gen_3">骁龙 8s Gen 3 / SM8635</string>
     <string name="legacy_snapdragon_chip_8_gen_3">骁龙 8 Gen 3 / SM8650</string>
 
+    <!-- One-time first-launch notice for non-Snapdragon / non-HTP devices -->
+    <string name="non_npu_device_notice_title">非骁龙旗舰 NPU 设备提示</string>
+    <string name="non_npu_device_notice_message">当前设备（%1$s）未检测到受支持的高通 Hexagon NPU，应用将自动使用 Vulkan GPU / CPU 模式运行。\n\n推理速度会明显慢于骁龙旗舰 NPU 平台，且不支持 NPU 文生图；建议在模型配置中优先选择较小模型（如 Qwen3-VL-4B）以获得更流畅的体验。</string>
+    <string name="non_npu_device_notice_ok">我知道了</string>
+
     <!-- Text isolation, dynamic parameter hints, and structured engine errors -->
     <string name="language_toggle_label">中文</string>
     <string name="image_param_size_hint">生成耗时与内存占用随画布面积（宽 × 高）增长，默认 512 × 512 较均衡。</string>
