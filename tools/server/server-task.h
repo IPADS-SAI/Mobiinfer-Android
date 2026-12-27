@@ -31,6 +31,7 @@ enum server_task_type {
     SERVER_TASK_TYPE_ENSURE_MMPROJ,
     SERVER_TASK_TYPE_SET_IMAGE_TOKEN_LIMITS,
     SERVER_TASK_TYPE_KV_FLASH_OFFLOAD,
+    SERVER_TASK_TYPE_RESET_CONVERSATION,
 };
 
 // TODO: change this to more generic "response_format" to replace the "format_response_*" in server-common
@@ -214,6 +215,15 @@ struct server_task {
         bool idle_full_evict = true;
     };
     kv_flash_offload_action kv_flash_offload;
+
+    // used by SERVER_TASK_TYPE_RESET_CONVERSATION
+    struct reset_conversation_action {
+        int32_t reclaim_moe_low_mb   = 0;
+        int32_t unload_mmproj_low_mb = 0;
+        bool    wait_if_busy         = true;
+        std::shared_ptr<std::atomic<bool>> abandoned;
+    };
+    reset_conversation_action reset_conversation;
 
     server_task() = default;
 
@@ -688,6 +698,19 @@ struct server_task_result_set_image_token_limits : server_task_result {
 
 struct server_task_result_kv_flash_offload : server_task_result {
     size_t freed_bytes = 0;
+
+    virtual json to_json() override;
+};
+
+struct server_task_result_reset_conversation : server_task_result {
+    bool   ok                           = false;
+    bool   skipped_busy                 = false;
+    bool   mmproj_unloaded              = false;
+    size_t erased_tokens                = 0;
+    size_t cleared_checkpoints          = 0;
+    size_t cleared_prompt_cache_entries = 0;
+    size_t kv_trimmed_bytes             = 0;
+    size_t moe_freed_bytes              = 0;
 
     virtual json to_json() override;
 };

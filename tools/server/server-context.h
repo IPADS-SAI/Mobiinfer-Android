@@ -28,6 +28,17 @@ struct server_kv_snapshot_stats {
     uint64_t corrupt_removed = 0;
 };
 
+struct server_reset_conversation_result {
+    bool   ok                           = false;
+    bool   skipped_busy                 = false;
+    bool   mmproj_unloaded              = false;
+    size_t erased_tokens                = 0;
+    size_t cleared_checkpoints          = 0;
+    size_t cleared_prompt_cache_entries = 0;
+    size_t kv_trimmed_bytes             = 0;
+    size_t moe_freed_bytes              = 0;
+};
+
 struct server_context_meta {
     std::string build_info;
     std::string model_name;
@@ -141,6 +152,22 @@ struct server_context {
     // pending cancel tasks), drains pending idle trims, and returns bytes freed
     // (or 0 if stopped/terminated or nothing was evicted).
     size_t kv_flash_offload(bool idle_full_evict, const std::function<bool()> & should_stop = {});
+
+    // Clear all conversation-scoped state (slot KV/recurrent state, prompt
+    // checkpoints, speculative rollback buffers, RAM prompt cache, stale
+    // IDLE_EVICT flash snapshots) and immediately trim paged KV pages on the
+    // sole start_loop() owner thread while preserving model weights, HTP/DSP
+    // sessions, and MoE base windows. When reclaim_moe_low_mb > 0 and live
+    // MemAvailable is below that watermark, also reclaims excess MoE decode
+    // growth slabs (shrink-only; never grows or evicts base chunks). When
+    // unload_mmproj_low_mb > 0, deferred mmproj is configured, no HTTP thread
+    // or queued task holds the projector, and live MemAvailable is below that
+    // watermark, unloads the lazy mmproj back to deferred mode for on-demand reload.
+    server_reset_conversation_result reset_conversation(
+            int32_t                       reclaim_moe_low_mb   = 0,
+            int32_t                       unload_mmproj_low_mb = 0,
+            bool                          wait_if_busy         = true,
+            const std::function<bool()> & should_stop          = {});
 
     // get the underlying draft llama_context (if speculative draft is attached), or nullptr
     // not thread-safe, should only be used from the main thread

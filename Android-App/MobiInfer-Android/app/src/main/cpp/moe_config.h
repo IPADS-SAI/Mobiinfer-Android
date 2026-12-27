@@ -436,6 +436,27 @@ inline ChunkWatermarks resolve_default_chunk_watermarks(
     return wm;
 }
 
+// Extra headroom above the chunk-pager shrink floor when reclaiming excess
+// MoE decode growth chunks on a fresh conversation reset, leaving room for
+// the next conversation's initial prefill delta bank without evicting base
+// chunks or touching chunks when plenty of RAM is available.
+inline constexpr int32_t kConversationResetPrefillHeadroomMb = 384;
+
+inline int32_t resolve_conversation_reset_reclaim_low_mb(
+        bool    elastic_active,
+        int64_t phys_ram_bytes,
+        bool    kv_streaming,
+        bool    reserve_q3k_prefill,
+        int32_t configured_shrink_low_mb = 0) {
+    if (!elastic_active) {
+        return 0;
+    }
+    const int32_t base_low_mb = configured_shrink_low_mb > 0
+        ? configured_shrink_low_mb
+        : resolve_default_chunk_watermarks(phys_ram_bytes, kv_streaming, reserve_q3k_prefill).shrink_low_mb;
+    return base_low_mb + kConversationResetPrefillHeadroomMb;
+}
+
 // A prompt checkpoint is an optional copy, separate from live KV and disk
 // snapshots. Preserve the pager's system reserve before making the copy.
 inline size_t prompt_checkpoint_budget_bytes(int64_t available_mib, int32_t reserve_mib) {

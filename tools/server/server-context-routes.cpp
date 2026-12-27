@@ -239,7 +239,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
 
         // process prompt
         std::vector<server_tokens> inputs;
-        mtmd_context * cur_mctx = ctx_server.get_mctx();
+        auto mctx_guard = ctx_server.get_mctx_shared();
+        mtmd_context * cur_mctx = mctx_guard.get();
 
         if (res_type != TASK_RESPONSE_TYPE_NONE && cur_mctx != nullptr) {
             // This is the case used by OAI compatible chat path with MTMD. TODO It can be moved to the path below.
@@ -808,7 +809,8 @@ void server_routes::init_routes() {
         data["input_extra"] = input_extra; // default to empty array if it's not exist
 
         std::string prompt = json_value(data, "prompt", std::string());
-        std::vector<server_tokens> tokenized_prompts = tokenize_input_prompts(ctx_server.vocab, ctx_server.get_mctx(), prompt, false, true);
+        auto mctx_guard = ctx_server.get_mctx_shared();
+        std::vector<server_tokens> tokenized_prompts = tokenize_input_prompts(ctx_server.vocab, mctx_guard.get(), prompt, false, true);
         SRV_DBG("creating infill tasks, n_prompts = %d\n", (int) tokenized_prompts.size());
         data["prompt"] = format_prompt_infill(
             ctx_server.vocab,
@@ -1133,8 +1135,9 @@ void server_routes::init_routes() {
         {
             std::vector<server_task> tasks;
             tasks.reserve(documents.size());
+            auto mctx_guard = ctx_server.get_mctx_shared();
             for (size_t i = 0; i < documents.size(); i++) {
-                auto tmp = format_prompt_rerank(ctx_server.model_tgt, ctx_server.vocab, ctx_server.get_mctx(), query, documents[i]);
+                auto tmp = format_prompt_rerank(ctx_server.model_tgt, ctx_server.vocab, mctx_guard.get(), query, documents[i]);
                 server_task task = server_task(SERVER_TASK_TYPE_RERANK);
                 task.id     = rd.get_new_id();
                 task.tokens = std::move(tmp);
@@ -1403,7 +1406,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_embeddings_impl(cons
         }
     }
 
-    auto tokenized_prompts = tokenize_input_prompts(ctx_server.vocab, ctx_server.get_mctx(), prompt, true, true);
+    auto mctx_guard = ctx_server.get_mctx_shared();
+    auto tokenized_prompts = tokenize_input_prompts(ctx_server.vocab, mctx_guard.get(), prompt, true, true);
     for (const auto & tokens : tokenized_prompts) {
         // this check is necessary for models that do not add BOS token to the input
         if (tokens.empty()) {

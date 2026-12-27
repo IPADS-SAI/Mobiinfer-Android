@@ -481,35 +481,41 @@ bool DenseSession::full_reset(std::string & out_error) {
         out_error = "Model is not loaded; reload before resetting the conversation";
         return false;
     }
-    reset_long_term_states();
+    // Synchronize the backend before clearing KV/recurrent buffers in place so
+    // model weights, HTP/Vulkan sessions, and llama_context remain hot without
+    // risking fragmentation OOM from tearing down and recreating llama_context.
+    llama_synchronize(context_);
+    size_t kv_trimmed = 0;
+    if (llama_memory_t mem = llama_get_memory(context_)) {
+        llama_memory_clear(mem, true);
+        kv_trimmed = llama_memory_trim(mem);
+    }
+
+    reset_long_term_states(/*clear_kv_cache=*/false);
     reset_short_term_states();
     reset_dense_diagnostics();
 
-    common_sampler_free(sampler_);
-    sampler_ = nullptr;
-    chat_templates_.reset();
+    std::vector<common_chat_msg>().swap(chat_msgs_);
     // The tool schema is NOT conversation state: it describes the model's
     // capabilities and stays valid across a reset.
-    tool_history_.clear();
-    llama_batch_free(batch_);
-    batch_ = {};
-    llama_free(context_);
-    context_ = nullptr;
+    std::vector<common_chat_msg>().swap(tool_history_);
+    std::string().swap(system_prompt_text_);
+    std::string().swap(cached_token_chars_);
+    assistant_ss_.str("");
+    assistant_ss_.clear();
+    generation_start_position_ = 0;
 
-    auto * context = init_context(model_, n_ctx_);
-    if (!context) {
-        LOGe("fullReset: Failed to reinitialize context!");
-        out_error = "Failed to recreate model context; reload the model";
-        return false;
+    common_batch_clear(batch_);
+    if (!chat_templates_) {
+        chat_templates_ = common_chat_templates_init(model_, "");
     }
-    context_ = context;
-    batch_ = llama_batch_init(batch_size_, 0, 1);
-    chat_templates_ = common_chat_templates_init(model_, "");
+    common_sampler_free(sampler_);
     const float reset_temp = callbacks_.get_sampling_temperature();
     sampler_ = new_sampler(reset_temp);
     sampler_applied_temp_ = reset_temp;
 
-    LOGi("fullReset: Full reset complete - context recreated, KV cache fresh, sampler reinitialized");
+    LOGi("fullReset: In-place conversation reset complete (kv_trimmed=%.2f MiB, context preserved)",
+         (double) kv_trimmed / (1024.0 * 1024.0));
     return true;
 }
 
