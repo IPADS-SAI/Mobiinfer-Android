@@ -3,6 +3,7 @@ package com.mobiinfer.demo
 import android.graphics.Picture
 import android.text.Spanned
 import android.widget.TextView
+import com.mobiinfer.demo.math.LatexMathSpan
 import io.noties.markwon.Markwon
 import io.noties.markwon.ext.tables.TableRowSpan
 
@@ -66,8 +67,28 @@ object MarkdownTablePrewarmer {
         markdown: String,
     ) {
         val spanned = markwon.toMarkdown(markdown)
+        configureMathSpanMaxWidths(spanned, textView)
         prewarmTableRowSpans(spanned, textView)
         markwon.setParsedMarkdown(textView, spanned)
+    }
+
+    /**
+     * Bounds [LatexMathSpan] layout width to the [TextView]'s content width so wide
+     * display equations scale down cleanly instead of clipping off the right edge.
+     */
+    internal fun configureMathSpanMaxWidths(spanned: Spanned, textView: TextView) {
+        val spans = spanned.getSpans(0, spanned.length, LatexMathSpan::class.java)
+        if (spans.isNullOrEmpty()) return
+        val targetWidth = resolveTargetWidthPx(
+            layoutWidth = textView.layout?.width ?: 0,
+            viewWidth = textView.width,
+            totalPaddingLeft = textView.totalPaddingLeft,
+            totalPaddingRight = textView.totalPaddingRight,
+        ) ?: return
+        val maxMathWidth = (targetWidth * 0.96f).toInt().coerceAtLeast(MIN_PREWARM_WIDTH_PX)
+        for (span in spans) {
+            span.setMaxWidthPx(maxMathWidth)
+        }
     }
 
     /**
