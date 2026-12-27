@@ -4,8 +4,8 @@
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
     android:orientation="vertical"
-    android:paddingHorizontal="16dp"
-    android:paddingTop="4dp"
+    android:paddingHorizontal="@dimen/settings_horizontal_padding"
+    android:paddingTop="@dimen/settings_control_gap"
     android:paddingBottom="14dp">
 
     <TextView
@@ -22,7 +22,7 @@
         android:layout_marginTop="12dp"
         android:gravity="center_vertical"
         android:orientation="horizontal"
-        android:paddingVertical="4dp">
+        android:paddingVertical="@dimen/settings_control_gap">
 
         <LinearLayout
             android:layout_width="0dp"
@@ -52,7 +52,9 @@
             android:id="@+id/switch_agent_web_fetch"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:contentDescription="@string/agent_tools_web_fetch_title" />
+            android:contentDescription="@string/agent_tools_web_fetch_title"
+            android:minHeight="@dimen/mobi_touch_target"
+            android:minWidth="@dimen/mobi_touch_target" />
     </LinearLayout>
 
     <View
@@ -67,7 +69,7 @@
         android:layout_height="wrap_content"
         android:gravity="center_vertical"
         android:orientation="horizontal"
-        android:paddingVertical="4dp">
+        android:paddingVertical="@dimen/settings_control_gap">
 
         <LinearLayout
             android:layout_width="0dp"
@@ -97,7 +99,9 @@
             android:id="@+id/switch_agent_web_search"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:contentDescription="@string/agent_tools_web_search_title" />
+            android:contentDescription="@string/agent_tools_web_search_title"
+            android:minHeight="@dimen/mobi_touch_target"
+            android:minWidth="@dimen/mobi_touch_target" />
     </LinearLayout>
 
     <LinearLayout
@@ -124,16 +128,16 @@
 
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/btn_agent_search_provider"
-                style="@style/Widget.Material3.Button.OutlinedButton"
+                style="@style/Widget.MobiInfer.SettingsOutlinedButton"
                 android:layout_width="wrap_content"
-                android:layout_height="36dp"
+                android:layout_height="wrap_content"
                 android:insetTop="0dp"
                 android:insetBottom="0dp"
-                android:minHeight="36dp"
+                android:minHeight="@dimen/mobi_touch_target"
                 android:paddingHorizontal="12dp"
                 android:text="@string/agent_tools_search_provider_exa"
                 android:textSize="12.5sp"
-                app:cornerRadius="10dp"
+                app:cornerRadius="@dimen/settings_control_corner_radius"
                 app:strokeColor="@color/settings_card_stroke" />
         </LinearLayout>
 
@@ -156,15 +160,15 @@
 
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/btn_agent_search_custom_method"
-                style="@style/Widget.Material3.Button.OutlinedButton"
+                style="@style/Widget.MobiInfer.SettingsOutlinedButton"
                 android:layout_width="wrap_content"
-                android:layout_height="34dp"
+                android:layout_height="wrap_content"
                 android:insetTop="0dp"
                 android:insetBottom="0dp"
-                android:minHeight="34dp"
+                android:minHeight="@dimen/mobi_touch_target"
                 android:paddingHorizontal="12dp"
                 android:textSize="12sp"
-                app:cornerRadius="10dp"
+                app:cornerRadius="@dimen/settings_control_corner_radius"
                 app:strokeColor="@color/settings_card_stroke" />
         </LinearLayout>
 
@@ -174,10 +178,10 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="8dp"
             android:hint="@string/agent_tools_search_endpoint_hint"
-            app:boxCornerRadiusBottomEnd="10dp"
-            app:boxCornerRadiusBottomStart="10dp"
-            app:boxCornerRadiusTopEnd="10dp"
-            app:boxCornerRadiusTopStart="10dp"
+            app:boxCornerRadiusBottomEnd="@dimen/settings_control_corner_radius"
+            app:boxCornerRadiusBottomStart="@dimen/settings_control_corner_radius"
+            app:boxCornerRadiusTopEnd="@dimen/settings_control_corner_radius"
+            app:boxCornerRadiusTopStart="@dimen/settings_control_corner_radius"
             app:boxStrokeColor="@color/settings_card_stroke">
 
             <com.google.android.material.textfield.TextInputEditText
@@ -199,10 +203,10 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="8dp"
             android:hint="@string/agent_tools_search_api_key_hint"
-            app:boxCornerRadiusBottomEnd="10dp"
-            app:boxCornerRadiusBottomStart="10dp"
-            app:boxCornerRadiusTopEnd="10dp"
-            app:boxCornerRadiusTopStart="10dp"
+            app:boxCornerRadiusBottomEnd="@dimen/settings_control_corner_radius"
+            app:boxCornerRadiusBottomStart="@dimen/settings_control_corner_radius"
+            app:boxCornerRadiusTopEnd="@dimen/settings_control_corner_radius"
+            app:boxCornerRadiusTopStart="@dimen/settings_control_corner_radius"
             app:boxStrokeColor="@color/settings_card_stroke"
             app:endIconMode="password_toggle">
 
@@ -224,24 +228,27 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="4dp"
+            android:accessibilityLiveRegion="assertive"
+            android:importantForAccessibility="yes"
+            android:maxLines="4"
             android:textColor="?attr/colorError"
             android:textSize="12sp"
             android:visibility="gone" />
 
         <com.google.android.material.button.MaterialButton
             android:id="@+id/btn_agent_search_save"
-            style="@style/Widget.Material3.Button.TonalButton"
+            style="@style/Widget.MobiInfer.SettingsTonalButton"
             android:layout_width="wrap_content"
-            android:layout_height="38dp"
+            android:layout_height="wrap_content"
             android:layout_marginTop="8dp"
             android:fontFamily="sans-serif-medium"
             android:insetTop="0dp"
             android:insetBottom="0dp"
-            android:minHeight="38dp"
+            android:minHeight="@dimen/mobi_touch_target"
             android:paddingHorizontal="14dp"
             android:text="@string/agent_tools_search_save"
             android:textSize="12.5sp"
-            app:cornerRadius="10dp" />
+            app:cornerRadius="@dimen/settings_control_corner_radius" />
     </LinearLayout>
 
     <View
@@ -283,16 +290,16 @@
 
         <com.google.android.material.button.MaterialButton
             android:id="@+id/btn_agent_mcp_add"
-            style="@style/Widget.Material3.Button.OutlinedButton"
+            style="@style/Widget.MobiInfer.SettingsOutlinedButton"
             android:layout_width="wrap_content"
-            android:layout_height="36dp"
+            android:layout_height="wrap_content"
             android:insetTop="0dp"
             android:insetBottom="0dp"
-            android:minHeight="36dp"
+            android:minHeight="@dimen/mobi_touch_target"
             android:paddingHorizontal="12dp"
             android:text="@string/agent_tools_mcp_add"
             android:textSize="12sp"
-            app:cornerRadius="10dp"
+            app:cornerRadius="@dimen/settings_control_corner_radius"
             app:icon="@drawable/ic_add"
             app:iconPadding="4dp"
             app:iconSize="16dp"
@@ -304,6 +311,7 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_marginTop="8dp"
+        android:importantForAccessibility="yes"
         android:text="@string/agent_tools_mcp_empty"
         android:textColor="@color/settings_text_secondary"
         android:textSize="12sp" />

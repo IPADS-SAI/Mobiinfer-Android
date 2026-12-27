@@ -4,15 +4,17 @@
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
     android:orientation="vertical"
-    android:paddingHorizontal="16dp"
-    android:paddingTop="4dp"
+    android:paddingHorizontal="@dimen/settings_horizontal_padding"
+    android:paddingTop="@dimen/settings_control_gap"
     android:paddingBottom="14dp">
 
     <TextView
         android:id="@+id/local_api_model"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
+        android:ellipsize="end"
         android:fontFamily="sans-serif-medium"
+        android:maxLines="2"
         android:textColor="@color/settings_text_secondary"
         android:textSize="12.5sp" />
 
@@ -22,6 +24,8 @@
         android:layout_height="wrap_content"
         android:layout_marginTop="4dp"
         android:accessibilityLiveRegion="polite"
+        android:importantForAccessibility="yes"
+        android:minHeight="@dimen/settings_state_slot_height"
         android:textSize="12.5sp"
         android:visibility="gone" />
 
@@ -32,10 +36,10 @@
         android:layout_height="wrap_content"
         android:layout_marginTop="12dp"
         android:hint="@string/local_api_port_hint"
-        app:boxCornerRadiusBottomEnd="10dp"
-        app:boxCornerRadiusBottomStart="10dp"
-        app:boxCornerRadiusTopEnd="10dp"
-        app:boxCornerRadiusTopStart="10dp"
+        app:boxCornerRadiusBottomEnd="@dimen/settings_control_corner_radius"
+        app:boxCornerRadiusBottomStart="@dimen/settings_control_corner_radius"
+        app:boxCornerRadiusTopEnd="@dimen/settings_control_corner_radius"
+        app:boxCornerRadiusTopStart="@dimen/settings_control_corner_radius"
         app:boxStrokeColor="@color/settings_card_stroke">
 
         <com.google.android.material.textfield.TextInputEditText
@@ -60,10 +64,10 @@
         android:layout_height="wrap_content"
         android:layout_marginTop="8dp"
         android:hint="@string/local_api_key_optional"
-        app:boxCornerRadiusBottomEnd="10dp"
-        app:boxCornerRadiusBottomStart="10dp"
-        app:boxCornerRadiusTopEnd="10dp"
-        app:boxCornerRadiusTopStart="10dp"
+        app:boxCornerRadiusBottomEnd="@dimen/settings_control_corner_radius"
+        app:boxCornerRadiusBottomStart="@dimen/settings_control_corner_radius"
+        app:boxCornerRadiusTopEnd="@dimen/settings_control_corner_radius"
+        app:boxCornerRadiusTopStart="@dimen/settings_control_corner_radius"
         app:boxStrokeColor="@color/settings_card_stroke">
 
         <com.google.android.material.textfield.TextInputEditText
@@ -87,7 +91,7 @@
         android:layout_marginTop="10dp"
         android:gravity="center_vertical"
         android:orientation="horizontal"
-        android:paddingVertical="4dp"
+        android:paddingVertical="@dimen/settings_control_gap"
         android:visibility="gone">
 
         <LinearLayout
@@ -121,7 +125,9 @@
             android:id="@+id/local_api_thinking_switch"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:contentDescription="@string/local_api_thinking_title" />
+            android:contentDescription="@string/local_api_thinking_title"
+            android:minHeight="@dimen/mobi_touch_target"
+            android:minWidth="@dimen/mobi_touch_target" />
 
     </LinearLayout>
 
@@ -132,7 +138,7 @@
         android:layout_marginTop="8dp"
         android:gravity="center_vertical"
         android:orientation="horizontal"
-        android:paddingVertical="4dp">
+        android:paddingVertical="@dimen/settings_control_gap">
 
         <LinearLayout
             android:layout_width="0dp"
@@ -156,7 +162,7 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="2dp"
                 android:text="@string/local_api_lan_warning"
-                android:textColor="@color/local_api_lan_warning"
+                android:textColor="@color/state_warning"
                 android:textSize="12sp" />
 
         </LinearLayout>
@@ -165,7 +171,9 @@
             android:id="@+id/local_api_lan_switch"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:contentDescription="@string/local_api_lan_title" />
+            android:contentDescription="@string/local_api_lan_title"
+            android:minHeight="@dimen/mobi_touch_target"
+            android:minWidth="@dimen/mobi_touch_target" />
 
     </LinearLayout>
 
@@ -192,29 +200,29 @@
 
         <com.google.android.material.button.MaterialButton
             android:id="@+id/local_api_action"
-            style="@style/Widget.Material3.Button.TonalButton"
+            style="@style/Widget.MobiInfer.SettingsTonalButton"
             android:layout_width="wrap_content"
-            android:layout_height="40dp"
+            android:layout_height="wrap_content"
             android:fontFamily="sans-serif-medium"
             android:insetTop="0dp"
             android:insetBottom="0dp"
-            android:minHeight="40dp"
-            android:paddingHorizontal="16dp"
+            android:minHeight="@dimen/mobi_touch_target"
+            android:paddingHorizontal="@dimen/settings_button_horizontal_padding"
             android:text="@string/local_api_start"
             android:textSize="13sp"
-            app:cornerRadius="10dp" />
+            app:cornerRadius="@dimen/settings_control_corner_radius" />
 
         <com.google.android.material.button.MaterialButton
             android:id="@+id/local_api_copy_address"
-            style="@style/Widget.Material3.Button.TextButton"
+            style="@style/Widget.MobiInfer.SettingsTextButton"
             android:layout_width="wrap_content"
-            android:layout_height="40dp"
+            android:layout_height="wrap_content"
             android:layout_marginStart="8dp"
             android:insetTop="0dp"
             android:insetBottom="0dp"
-            android:minHeight="40dp"
+            android:minHeight="@dimen/mobi_touch_target"
             android:text="@string/local_api_copy_address"
-            android:textColor="@color/settings_text_secondary"
+            android:textColor="@color/on_surface_variant"
             android:textSize="12.5sp"
             android:visibility="gone" />
 
@@ -222,31 +230,31 @@
 
     <com.google.android.material.button.MaterialButton
         android:id="@+id/local_api_copy_config"
-        style="@style/Widget.Material3.Button.OutlinedButton"
+        style="@style/Widget.MobiInfer.SettingsOutlinedButton"
         android:layout_width="wrap_content"
-        android:layout_height="40dp"
+        android:layout_height="wrap_content"
         android:layout_marginTop="8dp"
         android:insetTop="0dp"
         android:insetBottom="0dp"
-        android:minHeight="40dp"
+        android:minHeight="@dimen/mobi_touch_target"
         android:text="@string/local_api_copy_config"
         android:textSize="12.5sp"
         android:visibility="gone"
-        app:cornerRadius="10dp"
+        app:cornerRadius="@dimen/settings_control_corner_radius"
         app:strokeColor="@color/settings_card_stroke" />
 
     <com.google.android.material.button.MaterialButton
         android:id="@+id/local_api_connect_computer"
-        style="@style/Widget.Material3.Button.TextButton"
+        style="@style/Widget.MobiInfer.SettingsTextButton"
         android:layout_width="wrap_content"
-        android:layout_height="40dp"
+        android:layout_height="wrap_content"
         android:layout_marginTop="6dp"
         android:insetTop="0dp"
         android:insetBottom="0dp"
-        android:minHeight="40dp"
+        android:minHeight="@dimen/mobi_touch_target"
         android:paddingStart="0dp"
         android:text="@string/local_api_connect_computer"
-        android:textColor="@color/settings_text_secondary"
+        android:textColor="@color/on_surface_variant"
         android:textSize="12.5sp"
         android:visibility="gone" />
 
@@ -265,13 +273,13 @@
 
     <com.google.android.material.button.MaterialButton
         android:id="@+id/local_api_view_logs"
-        style="@style/Widget.Material3.Button.TextButton"
+        style="@style/Widget.MobiInfer.SettingsTextButton"
         android:layout_width="wrap_content"
-        android:layout_height="38dp"
+        android:layout_height="wrap_content"
         android:layout_marginTop="4dp"
         android:insetTop="0dp"
         android:insetBottom="0dp"
-        android:minHeight="38dp"
+        android:minHeight="@dimen/mobi_touch_target"
         android:paddingStart="0dp"
         android:paddingEnd="8dp"
         android:text="@string/runtime_logs_view"
