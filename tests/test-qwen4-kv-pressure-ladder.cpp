@@ -2115,10 +2115,11 @@ static void test_speculative_priority_kv_restore_and_reset_unpinned(const std::s
     llama_context_set_pressure_idle(ctx.get(), false);
     llama_context_set_kv_restore_priority(ctx.get(), true);
 
-    // Simulate a 16 GB phone whose MoE window is permanently below 100% (175/220 slots).
+    // Simulate a 16 GB phone whose MoE window is below 100% (124/220 slots, floor=120).
     struct CappedMoe {
-        int32_t slots_cur = 175;
+        int32_t slots_cur = 124;
         int32_t slots_max = 220;
+        int     shrink_calls = 0;
         int     grow_calls = 0;
     } moe;
 
@@ -2130,6 +2131,7 @@ static void test_speculative_priority_kv_restore_and_reset_unpinned(const std::s
         const int64_t avail_mb = avail_kb / 1024;
         if (avail_mb < low_mb && moe.slots_cur > 120) {
             moe.slots_cur -= 4;
+            ++moe.shrink_calls;
             return 55LL * 1024 * 1024;
         }
         if (avail_mb >= high_mb + need_mb && moe.slots_cur < moe.slots_max) {
@@ -2151,14 +2153,31 @@ static void test_speculative_priority_kv_restore_and_reset_unpinned(const std::s
         check(dm == 0.0f, "Test 17 baseline logits match");
     }
 
-    // Trigger Tier 2 Flash KV streaming via brief memory dip (avail = 900 MB < low = 1200 MB).
+    // Test 17A: Under speculative priority, a brief dip shrinks MoE chunks FIRST
+    // (~55 MiB at <2% cost) while keeping KV resident so DSpine2 stays active!
     setenv("LLAMA_MOE_TEST_MEMAVAIL_KB", "921600", 1);
     setenv("LLAMA_MOE_TEST_NOW_MS", "1000", 1);
+    const int64_t rc_moe_shrink = llama_moe_pressure_step(ctx.get(), 1200, 1550, 0, 500);
+    check(rc_moe_shrink > 0 && moe.shrink_calls == 1 &&
+          llama_context_get_pressure_stats(ctx.get()).kv_offload_mode == LLAMA_KV_OFFLOAD_MODE_NONE,
+          "Test 17A speculative-priority shrinks MoE before active STREAMING");
+
+    // Once MoE hits its floor (120 slots), continued pressure falls back to Tier 2 STREAMING.
+    setenv("LLAMA_MOE_TEST_NOW_MS", "1600", 1);
     const int64_t rc_off = llama_moe_pressure_step(ctx.get(), 1200, 1550, 0, 500);
     check(rc_off > 0 && llama_context_get_pressure_stats(ctx.get()).kv_offload_mode == LLAMA_KV_OFFLOAD_MODE_STREAMING,
-          "Test 17A brief dip entered STREAMING mode");
+          "Test 17A falls back to active STREAMING once MoE cannot shrink further");
 
-    // Memory recovers above high=1550 MB while MoE is still 175/220 (< 100%).
+    // Insufficient restore headroom above high=1550 MB (only +10 KiB) must NOT let MoE grow
+    // and starve KV restore.
+    setenv("LLAMA_MOE_TEST_MEMAVAIL_KB", std::to_string(1550 * 1024 + 10).c_str(), 1);
+    setenv("LLAMA_MOE_TEST_NOW_MS", "1800", 1);
+    const int64_t rc_hold = llama_moe_pressure_step(ctx.get(), 1200, 1550, 0, 500);
+    check(rc_hold == 0 && moe.grow_calls == 0 &&
+          llama_context_get_pressure_stats(ctx.get()).kv_offload_mode == LLAMA_KV_OFFLOAD_MODE_STREAMING,
+          "Test 17A insufficient restore headroom blocks MoE growth from starving KV restore");
+
+    // Memory recovers above high=1550 MB + peak restore bytes while MoE is still 120/220 (< 100%).
     // Cooldown arming step must hold headroom and NOT grow MoE ahead of KV restore.
     setenv("LLAMA_MOE_TEST_MEMAVAIL_KB", "1800000", 1);
     setenv("LLAMA_MOE_TEST_NOW_MS", "2000", 1);
@@ -2190,6 +2209,8 @@ static void test_speculative_priority_kv_restore_and_reset_unpinned(const std::s
 
     // Test 17B: Conversation reset clears KV to 0 tokens and exits unpinned STREAMING immediately,
     // shrinking paged allocation back to n_pages_min with zero disk readback.
+    // Force MoE at floor (120) so dip enters STREAMING cleanly.
+    moe.slots_cur = 120;
     setenv("LLAMA_MOE_TEST_MEMAVAIL_KB", "921600", 1);
     setenv("LLAMA_MOE_TEST_NOW_MS", "4000", 1);
     check(llama_moe_pressure_step(ctx.get(), 1200, 1550, 0, 500) > 0, "Test 17B re-entered STREAMING");
