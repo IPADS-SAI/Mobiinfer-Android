@@ -474,6 +474,56 @@ static FILE * get_handcrafted_file(const unsigned int seed, const enum handcraft
     return file;
 }
 
+static bool test_zero_dim_tensor() {
+    FILE * file = tmpfile();
+    if (!file) {
+        return false;
+    }
+
+    helper_write(file, GGUF_MAGIC, 4);
+    const uint32_t version = GGUF_VERSION;
+    helper_write(file, version);
+    const uint64_t n_tensors = 1;
+    const uint64_t n_kv = 0;
+    helper_write(file, n_tensors);
+    helper_write(file, n_kv);
+
+    const char name[] = "zero_dim";
+    const uint64_t name_size = sizeof(name) - 1;
+    helper_write(file, name_size);
+    helper_write(file, name, name_size);
+
+    const uint32_t n_dims = 2;
+    const int64_t shape[] = { 1, 0 };
+    const int32_t type = GGML_TYPE_F32;
+    const uint64_t offset = 0;
+    helper_write(file, n_dims);
+    helper_write(file, shape, sizeof(shape));
+    helper_write(file, type);
+    helper_write(file, offset);
+
+    while (ftell(file) % GGUF_DEFAULT_ALIGNMENT != 0) {
+        const char pad = 0;
+        helper_write(file, pad);
+    }
+    rewind(file);
+
+    ggml_context * ctx = nullptr;
+    gguf_init_params params = {
+        /* no_alloc = */ false,
+        /* ctx      = */ &ctx,
+    };
+    gguf_context * gguf_ctx = gguf_init_from_file_ptr(file, params);
+    const bool ok = gguf_ctx != nullptr && ctx != nullptr &&
+        gguf_get_n_tensors(gguf_ctx) == 1 &&
+        gguf_get_tensor_size(gguf_ctx, 0) == 0;
+
+    gguf_free(gguf_ctx);
+    ggml_free(ctx);
+    fclose(file);
+    return ok;
+}
+
 static bool handcrafted_check_header(const gguf_context * gguf_ctx, const unsigned int seed, const bool has_kv, const bool has_tensors, const bool alignment_defined) {
     if (!gguf_ctx) {
         return false;
@@ -721,6 +771,15 @@ static bool handcrafted_check_tensor_data(const gguf_context * gguf_ctx, const u
 static std::pair<int, int> test_handcrafted_file(const unsigned int seed) {
     int npass = 0;
     int ntest = 0;
+
+    printf("%s: zero_dim_tensor: ", __func__);
+    if (test_zero_dim_tensor()) {
+        printf("\033[1;32mOK\033[0m\n");
+        npass++;
+    } else {
+        printf("\033[1;31mFAIL\033[0m\n");
+    }
+    ntest++;
 
     const std::vector<handcrafted_file_type> hfts = {
         HANDCRAFTED_HEADER_BAD_MAGIC,
