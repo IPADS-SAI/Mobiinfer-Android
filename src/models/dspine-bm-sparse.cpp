@@ -784,6 +784,394 @@ bool dspine_select_block_mean_kv_cells(
     return true;
 }
 
+bool dspine_select_quest_kv_cells(
+        const llama_model          & model_dft,
+        const llama_model          * model_tgt,
+        const llama_kv_cache       * tgt_kv,
+        llama_dspine_step_state    & st,
+        int32_t                      slot_idx,
+        int32_t                      tgt_lid,
+        llama_seq_id                 seq_id,
+        int32_t                      kv_stream_off,
+        int32_t                      anc_pos,
+        const float                * aux_prev,
+        bool                         valid_prev,
+        const std::vector<int32_t> & cells_in,
+        int32_t                      k_sel,
+        int32_t                      env_fallback_wloc,
+        int32_t                      n_threads,
+        std::vector<int32_t>       & out_cells) {
+    constexpr int32_t k_blk  = 64;
+    constexpr int32_t k_sink = 64;
+    const int32_t N = (int32_t) cells_in.size();
+    if (tgt_kv == nullptr || k_sel <= 0 || N <= k_sel) {
+        out_cells = cells_in;
+        return false;
+    }
+    const int32_t w_loc_raw = (env_fallback_wloc > 0) ? env_fallback_wloc : 512;
+    if (slot_idx < 0 || (size_t) slot_idx >= st.bm_proxy.quest_index.size() || k_sel <= k_sink) {
+        const int32_t w_loc_fb = std::min<int32_t>(std::max<int32_t>(0, w_loc_raw), k_sel);
+        out_cells = cells_in;
+        llama_dspine_env_config::select_fallback_kv_cells(out_cells, k_sel, w_loc_fb, 0);
+        return false;
+    }
+    const int32_t w_loc      = std::min<int32_t>(std::max<int32_t>(0, w_loc_raw), k_sel - k_sink);
+    const int32_t mid_budget = k_sel - k_sink - w_loc;
+    if (mid_budget < k_blk || N <= k_sink + w_loc) {
+        out_cells = cells_in;
+        llama_dspine_env_config::select_fallback_kv_cells(out_cells, k_sel, w_loc, 0);
+        return false;
+    }
+
+    ggml_tensor * k_raw = tgt_kv->get_k_raw(tgt_lid);
+    if (k_raw == nullptr || k_raw->ne[0] <= 0) {
+        out_cells = cells_in;
+        llama_dspine_env_config::select_fallback_kv_cells(out_cells, k_sel, w_loc, 0);
+        return false;
+    }
+
+    const int32_t n_k_dim = (int32_t) k_raw->ne[0];
+    int32_t n_head_kv = 0;
+    if (model_tgt != nullptr && tgt_lid >= 0 && (uint32_t) tgt_lid < model_tgt->hparams.n_layer) {
+        n_head_kv = (int32_t) model_tgt->hparams.n_head_kv((uint32_t) tgt_lid);
+    } else if (model_dft.hparams.n_layer > 0) {
+        const int32_t dft_lid = std::min<int32_t>(slot_idx, (int32_t) model_dft.hparams.n_layer - 1);
+        n_head_kv = (int32_t) model_dft.hparams.n_head_kv((uint32_t) dft_lid);
+    }
+    const int32_t n_hd = (n_head_kv > 0 && (n_k_dim % n_head_kv) == 0) ? (n_k_dim / n_head_kv) : 0;
+    if (n_head_kv <= 0 || n_hd <= 0 || n_head_kv * n_hd != n_k_dim) {
+        out_cells = cells_in;
+        llama_dspine_env_config::select_fallback_kv_cells(out_cells, k_sel, w_loc, 0);
+        return false;
+    }
+
+    const bool    prof       = st.env_cfg.profile_sel;
+    const int64_t t0_us      = prof ? ggml_time_us() : 0;
+    const int32_t bm_threads = std::min<int32_t>(8, std::max<int32_t>(1, n_threads > 0 ? n_threads : 4));
+    const int32_t rot_k_n    = tgt_kv->get_attn_rot_k_n();
+    const bool    rot_ok     = (rot_k_n == 0) || llama_kv_block_index::is_valid_rot_n(n_hd, rot_k_n);
+
+    auto & bm   = st.bm_proxy;
+    auto & qidx = bm.quest_index[(size_t) slot_idx];
+    if (qidx.n_k_dim() != n_k_dim || qidx.config().n_head_kv != n_head_kv || qidx.config().n_hd != n_hd ||
+        qidx.config().block_size != k_blk) {
+        llama_kv_block_index_config cfg;
+        cfg.block_size   = k_blk;
+        cfg.n_head_kv    = n_head_kv;
+        cfg.n_hd         = n_hd;
+        cfg.attn_rot_k_n = rot_ok ? rot_k_n : 0;
+        cfg.dtype        = LLAMA_KV_BLOCK_DTYPE_F16;
+        cfg.score_mode   = LLAMA_KV_BLOCK_SCORE_QUEST;
+        cfg.agg_mode     = LLAMA_KV_BLOCK_AGG_SOFTMAX;
+        qidx.configure(cfg);
+    }
+
+    if (!qidx.sync_from_kv_cache(tgt_kv, tgt_lid, seq_id, kv_stream_off, cells_in, k_sink, w_loc, anc_pos)) {
+        out_cells = cells_in;
+        llama_dspine_env_config::select_fallback_kv_cells(out_cells, k_sel, w_loc, 0);
+        return false;
+    }
+
+    const int64_t t1_us    = prof ? ggml_time_us() : 0;
+    const int32_t mid_lo   = k_sink;
+    const int32_t mid_hi   = N - w_loc;
+    const int32_t tail_len = (mid_hi - mid_lo) % k_blk;
+    const int32_t n_blocks = qidx.n_blocks();
+    if (n_blocks <= 0) {
+        out_cells = cells_in;
+        llama_dspine_env_config::select_fallback_kv_cells(out_cells, k_sel, w_loc, 0);
+        return false;
+    }
+
+    bm.block_scores_buf.assign((size_t) n_blocks, 0.0f);
+
+    // Unlike legacy Block-Mean (mode=2/3), Quest (mode=4/5) supports Hadamard-rotated KV
+    // directly by applying an exact in-place orthonormal FWHT to every projected Q head.
+    bool use_tgt_q = valid_prev && aux_prev != nullptr && rot_ok &&
+                     dspine_ensure_bm_q_cache(model_dft, model_tgt, st, slot_idx, tgt_lid);
+    if (use_tgt_q) {
+        const auto & qc = bm.q_cache[(size_t) slot_idx];
+        if (qc.aux_tap_idx < 0 || qc.aux_tap_idx >= 5 ||
+            qc.n_embd != (int32_t) model_dft.hparams.n_embd ||
+            qc.n_head <= 0 || qc.n_head_kv != n_head_kv || qc.n_hd != n_hd) {
+            use_tgt_q = false;
+        }
+    }
+
+    int64_t t2_us = t1_us;
+    if (use_tgt_q) {
+        const auto & qc    = bm.q_cache[(size_t) slot_idx];
+        const int32_t H    = qc.n_embd;
+        const float * x_in = aux_prev + (size_t) qc.aux_tap_idx * (size_t) H;
+
+        // 1. RMSNorm(x_in) * attn_norm
+        double ss = 0.0;
+        for (int32_t i = 0; i < H; ++i) {
+            ss += (double) x_in[i] * (double) x_in[i];
+        }
+        const float inv_rms = 1.0f / std::sqrt((float) (ss / (double) H) + qc.eps);
+        bm.x_norm_buf.resize((size_t) H);
+        for (int32_t i = 0; i < H; ++i) {
+            bm.x_norm_buf[(size_t) i] = x_in[i] * inv_rms * qc.attn_norm[(size_t) i];
+        }
+
+        // 2. Parallel SIMD Q = W_q @ x_norm ([n_head * n_hd])
+        const int32_t q_dim = qc.n_head * qc.n_hd;
+        bm.q_vec_buf.resize((size_t) q_dim);
+        const float * xn    = bm.x_norm_buf.data();
+        float       * q_out = bm.q_vec_buf.data();
+
+        dspine_mt_walk_guard pool(st, bm_threads);
+
+        bool q_computed = false;
+        if (!qc.wq_raw.empty()) {
+            const auto * tc = ggml_get_type_traits_cpu(qc.wq_type);
+            if (tc != nullptr && tc->vec_dot != nullptr) {
+                const ggml_type vtype = tc->vec_dot_type;
+                const void * x_ptr = nullptr;
+                if (vtype == GGML_TYPE_F32) {
+                    x_ptr = (const void *) xn;
+                } else {
+                    const auto * x_tc = ggml_get_type_traits_cpu(vtype);
+                    if (x_tc != nullptr && x_tc->from_float != nullptr) {
+                        bm.x_q_buf.resize(ggml_row_size(vtype, H));
+                        x_tc->from_float(xn, bm.x_q_buf.data(), H);
+                        x_ptr = bm.x_q_buf.data();
+                    }
+                }
+                if (x_ptr != nullptr) {
+                    const uint8_t * w_base   = qc.wq_raw.data();
+                    const size_t    row_nb_q = qc.wq_row_bytes;
+                    const ggml_vec_dot_t dot_fn = tc->vec_dot;
+                    pool.parallel_rows(q_dim, [&](int32_t r0, int32_t r1) {
+#if defined(__aarch64__) && (defined(__ARM_FEATURE_DOTPROD) || defined(DSPINE_ARM64_DOTPROD_RUNTIME))
+                        if (qc.wq_type == GGML_TYPE_Q8_0 && vtype == GGML_TYPE_Q8_0 && (H & 31) == 0 && dspine_arm64_has_dotprod()) {
+                            dspine_mt_matvec_q8_0_q8_0_neon(
+                                    q_out + r0, w_base + (size_t) r0 * row_nb_q, row_nb_q,
+                                    (const uint8_t *) x_ptr, H, r1 - r0, nullptr);
+                            return;
+                        }
+#endif
+                        for (int32_t r = r0; r < r1; ++r) {
+                            dot_fn(H, q_out + r, 0, w_base + (size_t) r * row_nb_q, 0, x_ptr, 0, 1);
+                        }
+                    });
+                    q_computed = true;
+                }
+            }
+        }
+        if (!q_computed && !qc.wq.empty()) {
+            const float * w_f32 = qc.wq.data();
+            pool.parallel_rows(q_dim, [&](int32_t r0, int32_t r1) {
+                for (int32_t r = r0; r < r1; ++r) {
+                    q_out[r] = dspine_sel_dot_f32(w_f32 + (size_t) r * (size_t) H, xn, H);
+                }
+            });
+            q_computed = true;
+        }
+        t2_us = prof ? ggml_time_us() : 0;
+
+        if (q_computed) {
+            // 3. Optional Q-norm + RoPE + optional FWHT rotation + parallel Quest upper-bound softmax scoring
+            const int32_t half_rot = qc.n_rot / 2;
+            const float   pos_f    = (float) std::max<int32_t>(0, anc_pos);
+            const float   kq_scale = 1.0f / std::sqrt((float) qc.n_hd);
+            const int32_t gqa_grp  = std::max<int32_t>(1, qc.n_head / std::max<int32_t>(1, qc.n_head_kv));
+
+            bm.cos_r_buf.resize((size_t) half_rot);
+            bm.sin_r_buf.resize((size_t) half_rot);
+            for (int32_t i = 0; i < half_rot; ++i) {
+                const float ang = pos_f * qc.inv_freq[(size_t) i];
+                bm.cos_r_buf[(size_t) i] = std::cos(ang);
+                bm.sin_r_buf[(size_t) i] = std::sin(ang);
+            }
+
+            bm.head_scores_buf.resize((size_t) qc.n_head * (size_t) n_blocks);
+            const float * cos_r     = bm.cos_r_buf.data();
+            const float * sin_r     = bm.sin_r_buf.data();
+            const float * sink_min  = qidx.sink_min().data();
+            const float * sink_max  = qidx.sink_max().data();
+            const float * sink_mean = qidx.sink_mean().data();
+            const float * loc_min   = qidx.loc_min().data();
+            const float * loc_max   = qidx.loc_max().data();
+            const float * loc_mean  = qidx.loc_mean().data();
+
+            pool.parallel_items(qc.n_head, 8, 4, [&](int32_t h0, int32_t h1) {
+                for (int32_t h = h0; h < h1; ++h) {
+                    float * qh = q_out + (size_t) h * (size_t) qc.n_hd;
+                    if (qc.has_q_norm) {
+                        double hss = 0.0;
+                        for (int32_t d = 0; d < qc.n_hd; ++d) {
+                            hss += (double) qh[d] * (double) qh[d];
+                        }
+                        const float hinv = 1.0f / std::sqrt((float) (hss / (double) qc.n_hd) + qc.eps);
+                        for (int32_t d = 0; d < qc.n_hd; ++d) {
+                            qh[d] = qh[d] * hinv * qc.q_norm[(size_t) d];
+                        }
+                    }
+                    if (qc.rope_neox) {
+                        for (int32_t i = 0; i < half_rot; ++i) {
+                            const float x0 = qh[i];
+                            const float x1 = qh[i + half_rot];
+                            const float c  = cos_r[i];
+                            const float s  = sin_r[i];
+                            qh[i]            = x0 * c - x1 * s;
+                            qh[i + half_rot] = x0 * s + x1 * c;
+                        }
+                    } else {
+                        for (int32_t i = 0; i < half_rot; ++i) {
+                            const float x0 = qh[2 * i];
+                            const float x1 = qh[2 * i + 1];
+                            const float c  = cos_r[i];
+                            const float s  = sin_r[i];
+                            qh[2 * i]     = x0 * c - x1 * s;
+                            qh[2 * i + 1] = x0 * s + x1 * c;
+                        }
+                    }
+
+                    // Align Q into the target KV Hadamard-rotated domain before Quest scoring.
+                    if (rot_k_n > 1) {
+                        llama_kv_block_index::apply_fwht_inplace(qh, qc.n_hd, rot_k_n);
+                    }
+
+                    const int32_t kh    = std::min<int32_t>(h / gqa_grp, n_head_kv - 1);
+                    const size_t  k_off = (size_t) kh * (size_t) n_hd;
+
+                    float s_sink = llama_kv_block_index::score_envelope_f32(
+                            qh, sink_min + k_off, sink_max + k_off, sink_mean + k_off,
+                            qc.n_hd, LLAMA_KV_BLOCK_SCORE_QUEST) * kq_scale;
+                    float s_loc  = llama_kv_block_index::score_envelope_f32(
+                            qh, loc_min + k_off, loc_max + k_off, loc_mean + k_off,
+                            qc.n_hd, LLAMA_KV_BLOCK_SCORE_QUEST) * kq_scale;
+                    if (!std::isfinite(s_sink)) s_sink = -1.0e30f;
+                    if (!std::isfinite(s_loc))  s_loc  = -1.0e30f;
+
+                    float * hs = bm.head_scores_buf.data() + (size_t) h * (size_t) n_blocks;
+                    float max_l = std::max(s_sink, s_loc);
+                    for (int32_t b = 0; b < n_blocks; ++b) {
+                        float l = qidx.score_block_head(b, kh, qh, LLAMA_KV_BLOCK_SCORE_QUEST) * kq_scale;
+                        if (!std::isfinite(l)) l = -1.0e30f;
+                        hs[b] = l;
+                        if (l > max_l) max_l = l;
+                    }
+                    float denom = std::exp(s_sink - max_l) + std::exp(s_loc - max_l);
+                    for (int32_t b = 0; b < n_blocks; ++b) {
+                        const float w = std::exp(hs[b] - max_l);
+                        hs[b] = w;
+                        denom += w;
+                    }
+                    const float inv_z = (std::isfinite(denom) && denom > 0.0f) ? (1.0f / denom) : 0.0f;
+                    for (int32_t b = 0; b < n_blocks; ++b) {
+                        hs[b] *= inv_z;
+                    }
+                }
+            });
+
+            for (int32_t h = 0; h < qc.n_head; ++h) {
+                const float * hs = bm.head_scores_buf.data() + (size_t) h * (size_t) n_blocks;
+                for (int32_t b = 0; b < n_blocks; ++b) {
+                    bm.block_scores_buf[(size_t) b] += hs[b];
+                }
+            }
+        } else {
+            use_tgt_q = false;
+        }
+    }
+
+    if (!use_tgt_q) {
+        // Fallback when aux_prev/W_q is unavailable: use unit-normalized local mean K as query
+        // (already in the same rotated or unrotated domain as k_raw) with Quest upper-bound scoring.
+        std::vector<float> q_hat((size_t) n_hd);
+        const float * loc_mean = qidx.loc_mean().data();
+        for (int32_t kh = 0; kh < n_head_kv; ++kh) {
+            const float * ql = loc_mean + (size_t) kh * (size_t) n_hd;
+            float nq = 1e-6f;
+            for (int32_t d = 0; d < n_hd; ++d) {
+                nq += ql[d] * ql[d];
+            }
+            const float inv_nq = 1.0f / std::sqrt(nq);
+            for (int32_t d = 0; d < n_hd; ++d) {
+                q_hat[(size_t) d] = ql[d] * inv_nq;
+            }
+            for (int32_t b = 0; b < n_blocks; ++b) {
+                const float sc = qidx.score_block_head(b, kh, q_hat.data(), LLAMA_KV_BLOCK_SCORE_QUEST);
+                bm.block_scores_buf[(size_t) b] += std::isfinite(sc) ? sc : 0.0f;
+            }
+        }
+    }
+
+    for (int32_t b = 0; b < n_blocks; ++b) {
+        if (!std::isfinite(bm.block_scores_buf[(size_t) b])) {
+            bm.block_scores_buf[(size_t) b] = -std::numeric_limits<float>::max();
+        }
+    }
+
+    const int32_t n_need_sort = std::min<int32_t>(
+            n_blocks,
+            (mid_budget + k_blk - 1) / k_blk + (tail_len > 0 ? 1 : 0));
+    bm.order_buf.resize((size_t) n_blocks);
+    for (int32_t b = 0; b < n_blocks; ++b) {
+        bm.order_buf[(size_t) b] = b;
+    }
+    std::partial_sort(
+            bm.order_buf.begin(), bm.order_buf.begin() + n_need_sort, bm.order_buf.end(),
+            [&](int32_t a, int32_t b) {
+                const float sa = bm.block_scores_buf[(size_t) a];
+                const float sb = bm.block_scores_buf[(size_t) b];
+                if (sa != sb) {
+                    return sa > sb;
+                }
+                return a > b;
+            });
+
+    bm.chosen_buf.clear();
+    bm.chosen_buf.reserve((size_t) n_need_sort);
+    int32_t mid_taken = 0;
+    for (int32_t i = 0; i < n_need_sort && mid_taken < mid_budget; ++i) {
+        const int32_t b     = bm.order_buf[(size_t) i];
+        const int32_t p0    = mid_lo + b * k_blk;
+        const int32_t p1    = std::min<int32_t>(mid_hi, p0 + k_blk);
+        const int32_t avail = std::min<int32_t>(p1 - p0, mid_budget - mid_taken);
+        if (avail > 0) {
+            bm.chosen_buf.emplace_back(b, avail);
+            mid_taken += avail;
+        }
+    }
+    std::sort(bm.chosen_buf.begin(), bm.chosen_buf.end(),
+              [](const std::pair<int32_t, int32_t> & a, const std::pair<int32_t, int32_t> & b) {
+                  return a.first < b.first;
+              });
+
+    out_cells.clear();
+    out_cells.reserve((size_t) k_sel);
+    out_cells.insert(out_cells.end(), cells_in.begin(), cells_in.begin() + k_sink);
+    for (const auto & item : bm.chosen_buf) {
+        const int32_t p0 = mid_lo + item.first * k_blk;
+        out_cells.insert(out_cells.end(), cells_in.begin() + p0, cells_in.begin() + p0 + item.second);
+    }
+    out_cells.insert(out_cells.end(), cells_in.end() - w_loc, cells_in.end());
+
+    if (prof) {
+        const int64_t t3_us = ggml_time_us();
+        bm.prof_calls  += 1;
+        bm.prof_dma_us += (t1_us - t0_us);
+        bm.prof_q_us   += (t2_us - t1_us);
+        bm.prof_sc_us  += (t3_us - t2_us);
+        bm.prof_tot_us += (t3_us - t0_us);
+        if (bm.prof_calls == 1 || (bm.prof_calls % 200) == 0) {
+            const double inv_c = 1.0 / (1000.0 * (double) bm.prof_calls);
+            LLAMA_LOG_INFO("[quest-proxy] calls=%lld avg_tot=%.3f ms (dma=%.3f, q_proj=%.3f, score=%.3f) n_kv=%d n_blk=%d rot=%d thr=%d\n",
+                    (long long) bm.prof_calls,
+                    (double) bm.prof_tot_us * inv_c,
+                    (double) bm.prof_dma_us * inv_c,
+                    (double) bm.prof_q_us   * inv_c,
+                    (double) bm.prof_sc_us  * inv_c,
+                    N, n_blocks, rot_k_n, bm_threads);
+        }
+    }
+    return true;
+}
+
 void llm_graph_input_dspine::set_input(const llama_ubatch * ubatch) {
     GGML_UNUSED(ubatch);
     GGML_ASSERT(state != nullptr && state->active);

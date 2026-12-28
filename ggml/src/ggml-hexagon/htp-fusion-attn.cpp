@@ -586,13 +586,20 @@ bool fuse_rope_set_rows(const ggml_hexagon_session * sess, htp_opnode & prev, co
     if (sr_idx->nb[0] < ggml_type_size(sr_idx->type)) return false;
     if (htp_session_tensor_is_extended(sess, sr_idx)) return false;
 
-    if (sr_dst->type != GGML_TYPE_F32 && sr_dst->type != GGML_TYPE_F16 && sr_dst->type != GGML_TYPE_Q8_0) {
+    if (sr_dst->type != GGML_TYPE_F32 && sr_dst->type != GGML_TYPE_F16 &&
+        sr_dst->type != GGML_TYPE_Q8_0 && sr_dst->type != GGML_TYPE_Q4_0 &&
+        sr_dst->type != GGML_TYPE_TQ4_0 && sr_dst->type != GGML_TYPE_TQ3_0) {
         return false;
     }
     if (sr_dst->ne[0] != sr_src0->ne[0] || sr_dst->ne[1] <= 0 || sr_dst->ne[2] != 1 || sr_dst->ne[3] != 1) {
         return false;
     }
-    if (sr_dst->type == GGML_TYPE_Q8_0 && (rope_out->ne[0] < 32 || (rope_out->ne[0] % 32) != 0)) {
+    if ((sr_dst->type == GGML_TYPE_Q8_0 || sr_dst->type == GGML_TYPE_Q4_0) &&
+        (rope_out->ne[0] < 32 || (rope_out->ne[0] % 32) != 0)) {
+        return false;
+    }
+    if ((sr_dst->type == GGML_TYPE_TQ4_0 || sr_dst->type == GGML_TYPE_TQ3_0) &&
+        (rope_out->ne[0] < 128 || (rope_out->ne[0] % 128) != 0)) {
         return false;
     }
     const size_t dst_row_bytes = htp_tensor_get_row_size((int) sr_dst->type, (uint32_t) sr_dst->ne[0]);
@@ -846,7 +853,7 @@ bool fuse_rope_hadamard(const ggml_hexagon_session * sess, htp_opnode & prev, co
     return true;
 }
 
-// Fuse HADAMARD + [RESHAPE/PERMUTE] + CPY(F32->F16|Q8_0) into a single HTP_OP_CPY with in-VTCM block FWHT.
+// Fuse HADAMARD + [RESHAPE/PERMUTE] + CPY(F32->F16|Q8_0|Q4_0|TQ4_0|TQ3_0) into a single HTP_OP_CPY with in-VTCM block FWHT.
 bool fuse_hadamard_cpy_f16(const ggml_hexagon_session * sess, htp_opnode & prev, const htp_opnode & cur) {
     GGML_UNUSED(sess);
     if (prev.opcode != HTP_OP_HADAMARD || cur.opcode != HTP_OP_CPY) return false;
@@ -866,7 +873,8 @@ bool fuse_hadamard_cpy_f16(const ggml_hexagon_session * sess, htp_opnode & prev,
     if (!ggml_hexagon_tensor_is_fuseable(had_out)) return false;
     if (had_in->type != GGML_TYPE_F32 || had_out->type != GGML_TYPE_F32 ||
         cpy_src->type != GGML_TYPE_F32 ||
-        (cpy_dst->type != GGML_TYPE_F16 && cpy_dst->type != GGML_TYPE_Q8_0)) {
+        (cpy_dst->type != GGML_TYPE_F16 && cpy_dst->type != GGML_TYPE_Q8_0 && cpy_dst->type != GGML_TYPE_Q4_0 &&
+         cpy_dst->type != GGML_TYPE_TQ4_0 && cpy_dst->type != GGML_TYPE_TQ3_0)) {
         return false;
     }
     if (!ggml_is_contiguous(had_in) || !ggml_is_contiguous(had_out)) return false;

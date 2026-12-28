@@ -5,7 +5,7 @@
   "base_tree": "602498e78d1b02dc6cbaf634ed1fe3e4acf9b819",
   "compat_patch_count": 5,
   "compat_tree": "55d525b7ef347ac7d739548d36bcb9c8cf25e659",
-  "source_tree": "3f39a0d1f7c9b23c71e6b8c06d25f9d1290462ed",
+  "source_tree": "1e91e34aa4fd56938f1e0584a29f9e21fcb0f599",
   "series_file": "series",
   "series_sha256": "5160bdbb97f302e1db5ed9d4addce24f1b1867a185676f3e2274ed7114a2c0f1",
   "patches": [
@@ -75,7 +75,7 @@
     },
     {
       "name": "101-hexagon-unsupported-revision.patch",
-      "sha256": "4b7ca726728eb4d20e96b749e3b67d16caefd73f21e154ece95ec183dbdbd4a5"
+      "sha256": "d04eba6e6d1708e21598ee99b572bddc94d7be8f8215d85c11e4842dd7a9f4be"
     },
     {
       "name": "102-sdcpp-android-arm64-physical-cores.patch",

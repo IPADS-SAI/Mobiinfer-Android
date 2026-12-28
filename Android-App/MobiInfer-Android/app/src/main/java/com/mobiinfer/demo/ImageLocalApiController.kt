@@ -531,6 +531,7 @@ object ImageLocalApiController {
                 return
             }
             try {
+                ImageIdleReleaseController.onExplicitRelease()
                 if (engine.isLoaded) {
                     engine.destroyIfLoaded()
                 }
@@ -623,6 +624,8 @@ object ImageLocalApiController {
                     )
                     if (action.shouldRelease) {
                         releaseLoadedImageEngineAsync(appContext, expectedEpoch = action.expectedEpoch)
+                    } else {
+                        ImageIdleReleaseController.onNonStandaloneDrawFinished()
                     }
                 }
             }
@@ -721,6 +724,7 @@ object ImageLocalApiController {
                     error("unreachable")
                 },
             ) {
+                ImageIdleReleaseController.onDrawStarted()
                 var loadMs = 0L
                 if (!engine.canReuse(session)) {
                     if (engine.isLoaded) {

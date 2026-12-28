@@ -1126,18 +1126,31 @@ int32_t llama_context::dspine_draft_step(
             const int32_t k_sel = st.env_cfg.k_sel_ovr > 0
                     ? st.env_cfg.k_sel_ovr
                     : (int32_t) model.hparams.dspine_k_sel;
-            if ((st.env_cfg.fallback_mode == 2 || st.env_cfg.fallback_mode == 3) &&
+            if ((st.env_cfg.fallback_mode >= 2 && st.env_cfg.fallback_mode <= 5) &&
                 k_sel > 0 && (int32_t) cells.size() > k_sel && !model.dspine.qsa_target_layers.empty()) {
                 const llama_model * model_tgt = llama_get_model(cparams.ctx_other);
-                if (st.env_cfg.fallback_mode == 3) {
-                    int32_t min_sz = INT32_MAX;
-                    for (int li = 0; li < n_layer; ++li) {
-                        std::vector<int32_t> sel;
-                        dspine_select_block_mean_kv_cells(
-                                model, model_tgt, tgt_kv, st, li, model.dspine.qsa_target_layers[li],
+                const bool use_quest = (st.env_cfg.fallback_mode == 4 || st.env_cfg.fallback_mode == 5);
+                const bool per_layer = (st.env_cfg.fallback_mode == 3 || st.env_cfg.fallback_mode == 5);
+                auto run_sparse_sel = [&](int32_t slot_idx, int32_t tgt_lid, std::vector<int32_t> & sel) {
+                    if (use_quest) {
+                        dspine_select_quest_kv_cells(
+                                model, model_tgt, tgt_kv, st, slot_idx, tgt_lid,
                                 inp->seq_id, kv_stream_off, (int32_t) inp->anc_pos,
                                 inp->aux_prev, inp->valid_prev, cells, k_sel, st.env_cfg.fallback_wloc,
                                 (int32_t) cparams.n_threads, sel);
+                    } else {
+                        dspine_select_block_mean_kv_cells(
+                                model, model_tgt, tgt_kv, st, slot_idx, tgt_lid,
+                                inp->seq_id, kv_stream_off, (int32_t) inp->anc_pos,
+                                inp->aux_prev, inp->valid_prev, cells, k_sel, st.env_cfg.fallback_wloc,
+                                (int32_t) cparams.n_threads, sel);
+                    }
+                };
+                if (per_layer) {
+                    int32_t min_sz = INT32_MAX;
+                    for (int li = 0; li < n_layer; ++li) {
+                        std::vector<int32_t> sel;
+                        run_sparse_sel(li, model.dspine.qsa_target_layers[li], sel);
                         for (int32_t & c_idx : sel) {
                             GGML_ASSERT(c_idx >= 0 && (uint32_t) c_idx < st.tgt_kv_alloc);
                             c_idx += kv_stream_off;
@@ -1159,11 +1172,7 @@ int32_t llama_context::dspine_draft_step(
                 } else {
                     const int32_t ref_lid = model.dspine.qsa_target_layers.back();
                     std::vector<int32_t> sel;
-                    dspine_select_block_mean_kv_cells(
-                            model, model_tgt, tgt_kv, st, 0, ref_lid,
-                            inp->seq_id, kv_stream_off, (int32_t) inp->anc_pos,
-                            inp->aux_prev, inp->valid_prev, cells, k_sel, st.env_cfg.fallback_wloc,
-                            (int32_t) cparams.n_threads, sel);
+                    run_sparse_sel(0, ref_lid, sel);
                     for (int32_t & c_idx : sel) {
                         GGML_ASSERT(c_idx >= 0 && (uint32_t) c_idx < st.tgt_kv_alloc);
                         c_idx += kv_stream_off;
