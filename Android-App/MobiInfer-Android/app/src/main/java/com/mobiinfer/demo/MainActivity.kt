@@ -26,6 +26,7 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.updatePadding
 import androidx.drawerlayout.widget.DrawerLayout
+import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
@@ -193,6 +194,21 @@ class MainActivity : AppCompatActivity() {
 
     private val chatExportCoordinator: ChatExportCoordinator by lazy {
         ChatExportCoordinator(this)
+    }
+
+    private val createReplyDocument = registerForActivityResult(
+        ActivityResultContracts.CreateDocument(ReplyFileExport.MIME)
+    ) { uri -> replyFileCoordinator.onDocumentChosen(uri) }
+
+    private val replyFileCoordinator: ReplyFileCoordinator by lazy {
+        ReplyFileCoordinator(
+            activity = this,
+            save = ViewModelProvider(this)[PendingReplySave::class.java],
+            launchDocument = { name -> createReplyDocument.launch(name) },
+            currentConversation = { currentConversationId },
+            loadToken = { conversationLoadToken },
+            messages = messages,
+        )
     }
 
     private val rolePresetSheetControllerDelegate: Lazy<RolePresetSheetController> = lazy {
@@ -816,6 +832,7 @@ class MainActivity : AppCompatActivity() {
         chatAdapter.setOnImageClick { path -> ImageViewer.show(this, path) }
         chatAdapter.setOnImageLongClick { path -> ImageViewer.saveToGallery(this, path) }
         chatAdapter.imageReseedAction = { item -> imageToolCoordinator.imageReseedAction(item) }
+        chatAdapter.onReplyFile = { anchor, row -> replyFileCoordinator.show(anchor, row) }
         chatAdapter.setOnCopyResponse { response ->
             val message = try {
                 val clipboard = checkNotNull(getSystemService(ClipboardManager::class.java))
@@ -1861,8 +1878,8 @@ class MainActivity : AppCompatActivity() {
     private fun submitMessages(scrollToEnd: Boolean) =
         promptExecutionCoordinator.submitMessages(scrollToEnd)
 
-    private fun setAiText(id: Long, text: String, isGenerating: Boolean = true) =
-        promptExecutionCoordinator.setAiText(id, text, isGenerating)
+    private fun setAiText(id: Long, text: String, isGenerating: Boolean, replyComplete: Boolean) =
+        promptExecutionCoordinator.setAiText(id, text, isGenerating, replyComplete)
 
     private fun appendAiText(id: Long, extra: String, isGenerating: Boolean = false) =
         promptExecutionCoordinator.appendAiText(id, extra, isGenerating)

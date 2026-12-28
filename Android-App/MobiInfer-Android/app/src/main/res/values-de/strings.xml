@@ -770,6 +770,13 @@
     <string name="vision_res_hint_fast">Schnell (~3,5× schneller): ideal für schnelle Szenenerkennung und Fragen</string>
     <string name="vision_res_hint_balanced">Ausgewogen (~2× schneller): schnell und klar für Alltagsfotos und Diagramme</string>
     <string name="vision_res_hint_high">HD OCR (Standard): maximale Details für Dokumente, Screenshots und kleinen Text</string>
+    <string name="reply_file_actions">Antwort als Markdown teilen oder speichern</string>
+    <string name="reply_share_markdown">Markdown-Datei teilen</string>
+    <string name="reply_save_markdown">Als Markdown speichern</string>
+    <string name="reply_saved">Markdown-Datei gespeichert</string>
+    <string name="reply_share_failed">Datei kann nicht geteilt werden. Versuche, sie zu speichern.</string>
+    <string name="reply_save_failed">Antwort konnte nicht gespeichert werden. Bitte erneut versuchen.</string>
+    <string name="reply_save_expired">Speicheranfrage abgelaufen. Bitte die Antwort erneut auswählen.</string>
     <string name="copy_response">Antwort kopieren</string>
     <string name="response_copied">Antwort kopiert</string>
     <string name="response_copy_failed">Kopieren der Antwort fehlgeschlagen</string>

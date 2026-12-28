@@ -832,6 +832,13 @@
     <string name="vision_res_hint_fast">极速模式（约 3.5× 更快）：适合场景识别与快速问答</string>
     <string name="vision_res_hint_balanced">均衡模式（约 2× 更快）：日常看图、图表与常规文字兼顾速度与清晰度</string>
     <string name="vision_res_hint_high">高清 OCR（默认）：保留最大视觉细节，推荐用于文档、截图与密集小字</string>
+    <string name="reply_file_actions">分享或保存此条回复为 Markdown</string>
+    <string name="reply_share_markdown">分享 Markdown 文件</string>
+    <string name="reply_save_markdown">保存为 Markdown</string>
+    <string name="reply_saved">Markdown 文件已保存</string>
+    <string name="reply_share_failed">无法分享此文件，请尝试保存。</string>
+    <string name="reply_save_failed">回复保存失败，请重试。</string>
+    <string name="reply_save_expired">保存请求已过期，请重新选择回复。</string>
     <string name="copy_response">复制回复</string>
     <string name="response_copied">已复制回复</string>
     <string name="response_copy_failed">无法复制回复</string>

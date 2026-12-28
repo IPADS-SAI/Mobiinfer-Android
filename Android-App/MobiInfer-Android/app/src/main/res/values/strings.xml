@@ -834,6 +834,13 @@
     <string name="vision_res_hint_fast">Fast (~3.5× faster): best for quick scene recognition and Q&amp;A</string>
     <string name="vision_res_hint_balanced">Balanced (~2× faster): fast and clear for everyday photos and charts</string>
     <string name="vision_res_hint_high">High-Res OCR (default): maximum visual detail for documents, screenshots, and small text</string>
+    <string name="reply_file_actions">Share or save this reply as Markdown</string>
+    <string name="reply_share_markdown">Share Markdown file</string>
+    <string name="reply_save_markdown">Save as Markdown</string>
+    <string name="reply_saved">Markdown file saved</string>
+    <string name="reply_share_failed">Cannot share this file. Try saving it instead.</string>
+    <string name="reply_save_failed">Cannot save this reply. Please try again.</string>
+    <string name="reply_save_expired">Save request expired. Choose the reply again.</string>
     <string name="copy_response">Copy reply</string>
     <string name="response_copied">Reply copied</string>
     <string name="response_copy_failed">Could not copy reply</string>

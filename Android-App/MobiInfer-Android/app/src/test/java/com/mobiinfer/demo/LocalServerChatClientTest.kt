@@ -177,6 +177,55 @@ class LocalServerChatClientTest {
     }
 
     @Test
+    fun onlyAnExplicitStopWithoutUnresolvedCallsCompletesTheCurrentReply() {
+        // The legacy JNI done flag lacks a stop reason.
+        assertFalse(ReplyCompletion().confirmed)
+        for (outcome in listOf("eof", "done", "length", "unknown", "tool_calls", "stop-with-call", "stop")) {
+            val body = buildString {
+                append("data: " + """{"choices":[{"delta":{"content":"reply"}}]}""" + "\n\n")
+                if (outcome == "stop-with-call") {
+                    append("data: " + """{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"fn","arguments":"{}"}}]}}]}""" + "\n\n")
+                }
+                if (outcome != "eof" && outcome != "done") {
+                    val reason = if (outcome == "stop-with-call") "stop" else outcome
+                    append("data: " + """{"choices":[{"delta":{},"finish_reason":"$reason"}]}""" + "\n\n")
+                }
+                if (outcome != "eof") append("data: [DONE]\n\n")
+            }
+            withLoopbackServer(
+                configure = { server ->
+                    server.createContext("/v1/chat/completions") { exchange ->
+                        exchange.requestBody.use { it.readBytes() }
+                        exchange.responseHeaders.add("Content-Type", "text/event-stream")
+                        exchange.sendResponseHeaders(200, 0)
+                        exchange.responseBody.use { it.write(body.toByteArray()) }
+                    }
+                },
+            ) { port ->
+                val visible = StringBuilder()
+                val event = LocalServerChatClient.streamChatCompletion(
+                    port = port,
+                    internalToken = "test-loopback",
+                    request = LocalServerChatClient.ChatCompletionRequest(
+                        model = "test",
+                        messages = listOf(LocalServerChatClient.ChatMessage.User("test")),
+                        sampling = LocalServerChatClient.SamplingOptions(temperature = 0.6f),
+                    ),
+                ) { if (it is LocalServerChatClient.StreamEvent.ContentDelta) visible.append(it.text) }
+                assertEquals("reply", visible.toString())
+                if (outcome == "eof" || outcome == "done") {
+                    assertNull(event.finishReason)
+                    assertEquals(TruncationReason.NONE, ServerFirstChatBridge.toPerformanceMetrics(event).truncationReason)
+                }
+                val completion = ReplyCompletion().apply { record(event) }
+                val row = ChatMessage.AiMessage(1, visible.toString(), replyComplete = completion.confirmed)
+                assertEquals(outcome, if (outcome == "stop") "reply" else null, ReplyMarkdown.extract(row))
+                assertFalse(ReplyCompletion().confirmed)
+            }
+        }
+    }
+
+    @Test
     fun streamChatCompletionSendsAuthHeadersAndParsesProgressReasoningContentToolCallsUtf8AndTimings() {
         val capturedAuth = AtomicReference<String?>()
         val capturedClient = AtomicReference<String?>()
