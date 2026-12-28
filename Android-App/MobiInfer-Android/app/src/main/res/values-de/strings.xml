@@ -407,7 +407,7 @@
 <string name="model_desc_qwen4_q2k_std">Qwen4-35B-A3B Q2_K Standard-Single-File-GGUF (~23,8 GB, für Vulkan-GPU-/CPU-mmap-Inferenz ohne Snapdragon)</string>
 <string name="model_desc_qwen35_35b_q2k">Qwen3.5 35B-A3B speichersparsames On-Device-MoE (Q2_K imatrix); lädt Hauptmodell, Vision-Projektor, DSpark-Entwurf und 41 Expertenschichten herunter</string>
 <string name="model_desc_qwen35_35b_q2k_std">Qwen3.5-35B-A3B Q2_K Standard-Single-File-GGUF (~13,2 GB, für Vulkan-GPU-/CPU-mmap-Inferenz ohne Snapdragon)</string>
-<string name="model_desc_qwen35_35b_q3km">Qwen3.5 35B-A3B On-Device-MoE der mittleren Präzisionsstufe; Hauptmodell und Experten in Q3_K_M (imatrix-gewichtet), ~33 % größer als Q2_K; lädt Hauptmodell, Vision-Projektor, DSpark-Entwurf und 41 Expertenschichten herunter</string>
+<string name="model_desc_qwen35_35b_q3km">Qwen3.5 35B-A3B On-Device-MoE der mittleren Präzisionsstufe; Hauptmodell und Experten in Q3_K_M (imatrix-gewichtet), etwa 33 Prozent größer als Q2_K; lädt Hauptmodell, Vision-Projektor, DSpark-Entwurf und 41 Expertenschichten herunter</string>
 <string name="model_desc_qwen3_30b">Qwen3-30B-A3B On-Device-MoE-Modell (qwen3moe); lädt Hauptmodell und 48 Expertenschichten herunter</string>
 <string name="model_desc_sage_a1_5">Sage-A1.5 35B-A3B On-Device-MoE (qwen35moe); lädt Hauptmodell, DSpark-Entwurf, Vision-Projektor und 41 Expertenschichten herunter</string>
 <string name="eta_hours_minutes">%1$dh %2$dm</string>
