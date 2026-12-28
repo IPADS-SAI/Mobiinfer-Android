@@ -1181,6 +1181,12 @@ static ggml_status hexagon_session_compute_graph(ggml_hexagon_session * sess, gg
             sess->cur_graph_prep_ns = rtt_prep_ns;
             sess->rtt_prep_ns      += rtt_prep_ns;
         }
+    } else if (!entry_ptr->nodes.empty()) {
+        // Raw cached nodes fuse again during enqueue. Their tensor objects
+        // can be shared by graphs with different readers, so tensor->extra
+        // may describe a different graph. Sealed batches release the nodes
+        // and replay their existing wire descriptors without this scan.
+        htp_fusion_tag_graph(graph);
     }
 
     const std::vector<htp_opnode> * nodes_ptr = &entry_ptr->nodes;

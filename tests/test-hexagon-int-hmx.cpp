@@ -1,6 +1,7 @@
 // Run on device with and without GGML_HEXAGON_INT_HMX using identical inputs.
 #include "ggml-backend.h"
 #include "ggml.h"
+#include "../ggml/src/ggml-impl.h"
 
 #include <algorithm>
 #include <atomic>
@@ -329,24 +330,37 @@ static bool check(ggml_backend_t htp,
     }
     if (via_view && ok) {
         // The control graph used separate, unfused gate and up projections.
-        ggml_backend_tensor_get(control->src[0], first.data(), 0, ggml_nbytes(public_gate));
         auto * observed = ggml_new_graph(gc);
         ggml_build_forward_expand(observed, via_view);
         ggml_build_forward_expand(observed, public_gate);
-        ggml_backend_tensor_set(x, inputs.data(), 0, ggml_nbytes(x));
-        int_hits = glu_ops = 0;
-        ok = ggml_backend_graph_compute(htp, observed) == GGML_STATUS_SUCCESS;
-        if (ok) {
-            ggml_backend_tensor_get(public_gate, got.data(), 0, ggml_nbytes(public_gate));
-            ok = int_hits == hits_per_run && glu_ops == 0 &&
-                 std::memcmp(got.data(), first.data(), ggml_nbytes(public_gate)) == 0;
-            ggml_backend_tensor_get(control, first.data(), 0, ggml_nbytes(control));
-            ggml_backend_tensor_get(via_view, got.data(), 0, ggml_nbytes(via_view));
-            ok = ok && std::memcmp(got.data(), first.data(), ggml_nbytes(via_view)) == 0;
-        }
-        if (!ok) {
-            std::fprintf(stderr, "Public gate view or routed SwiGLU output changed\n");
-        }
+        const auto same = [&](ggml_tensor * result, ggml_tensor * reference) {
+            ggml_backend_tensor_get(reference, first.data(), 0, ggml_nbytes(reference));
+            ggml_backend_tensor_get(result, got.data(), 0, ggml_nbytes(result));
+            return std::memcmp(got.data(), first.data(), ggml_nbytes(result)) == 0;
+        };
+        const auto verify = [&](ggml_cgraph * g, ggml_tensor * result, bool fuse, const char * label) {
+            ggml_backend_tensor_set(x, inputs.data(), 0, ggml_nbytes(x));
+            int_hits = glu_ops = 0;
+            if (ggml_backend_graph_compute(htp, g) != GGML_STATUS_SUCCESS ||
+                int_hits != hits_per_run || glu_ops != unsigned(fuse) ||
+                (!fuse && !same(public_gate, control->src[0])) || !same(result, control)) {
+                std::fprintf(stderr, "Routed SwiGLU %s failed (integer hits=%u, fused=%u)\n",
+                             label, int_hits.load(), glu_ops.load());
+                return false;
+            }
+            return true;
+        };
+        ok = verify(observed, via_view, false, "indirect gate");
+
+        // The two cached graphs share gate/up and the direct GLU. Only one
+        // also exports the gate. Profiling exercises replay of raw opnodes.
+        auto * shared = ggml_new_graph(gc);
+        ggml_build_forward_expand(shared, y);
+        ggml_build_forward_expand(shared, public_gate);
+        shared->uid = ggml_graph_next_uid();
+        graph->uid  = ggml_graph_next_uid();
+        ok = ok && verify(shared, y, false, "shared gate") && verify(graph, y, true, "private gate") &&
+             verify(shared, y, false, "cached shared gate") && verify(graph, y, true, "cached private gate");
     }
     ok = ok && (hits_per_run ? rel > 0.001 && rel < 0.04 : rel < 0.001);
     std::printf("%s %s %s m=%d k=%d n=%d rel=%.6f sum=%.7f us=%.1f %s\n", ggml_type_name(type),
