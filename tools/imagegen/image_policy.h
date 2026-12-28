@@ -855,15 +855,10 @@ inline uint32_t resolve_capability_policy_v1(
         // Hard safety gate: never clamp v68/v69 (or any < v73) upward to v73.
         notes |= IMAGEGEN_POLICY_NOTE_HEXAGON_REJECTED_LOW_ARCH;
         allow_hex = false;
-    } else if (cfg->hexagon_status == IMAGEGEN_BACKEND_STATUS_NOT_PRESENT ||
-               cfg->hexagon_status == IMAGEGEN_BACKEND_STATUS_UNSUPPORTED ||
-               cfg->hexagon_status == IMAGEGEN_BACKEND_STATUS_FAILED) {
-        allow_hex = false;
-    } else if (cfg->hexagon_status == IMAGEGEN_BACKEND_STATUS_READY) {
-        allow_hex = true;
     } else {
-        // UNKNOWN or PENDING: conservative default allows Hexagon only when arch >= v73.
-        allow_hex = (cfg->hexagon_arch >= kMinSupportedHexagonArch);
+        // An architecture hint cannot replace the successful probe for this backend.
+        allow_hex = cfg->hexagon_status == IMAGEGEN_BACKEND_STATUS_READY &&
+                    cfg->hexagon_arch >= kMinSupportedHexagonArch;
     }
 
     bool allow_vk = false;
@@ -878,29 +873,8 @@ inline uint32_t resolve_capability_policy_v1(
 
     uint32_t effective_vmem = IMAGEGEN_VMEM_TIER_NONE;
     if (allow_hex) {
-        uint32_t hw_ceiling = IMAGEGEN_VMEM_TIER_NONE;
-        if (cfg->hexagon_arch == 0 && cfg->ram_tier == IMAGEGEN_RAM_TIER_UNKNOWN &&
-            cfg->hexagon_status == IMAGEGEN_BACKEND_STATUS_READY) {
-            // Caller certified Hexagon READY without passing arch/RAM; respect explicit tier
-            // (defaulting to CONSTRAINED) while still enforcing HyperOS and low-memory clamps.
-            hw_ceiling = (cfg->vmem_tier != IMAGEGEN_VMEM_TIER_NONE)
-                             ? cfg->vmem_tier
-                             : static_cast<uint32_t>(IMAGEGEN_VMEM_TIER_CONSTRAINED);
-            if (hyperos_cap && hw_ceiling > IMAGEGEN_VMEM_TIER_CONSTRAINED) {
-                hw_ceiling = IMAGEGEN_VMEM_TIER_CONSTRAINED;
-            }
-            if (low_mem) {
-                if (hw_ceiling == IMAGEGEN_VMEM_TIER_HIGH) {
-                    hw_ceiling = IMAGEGEN_VMEM_TIER_STANDARD;
-                } else if (hw_ceiling == IMAGEGEN_VMEM_TIER_STANDARD) {
-                    hw_ceiling = IMAGEGEN_VMEM_TIER_CONSTRAINED;
-                }
-            }
-        } else {
-            hw_ceiling = static_cast<uint32_t>(
-                derive_vmem_tier(cfg->hexagon_arch, cfg->ram_tier, known_flags));
-        }
-
+        const uint32_t hw_ceiling = static_cast<uint32_t>(
+            derive_vmem_tier(cfg->hexagon_arch, cfg->ram_tier, known_flags));
         if (cfg->vmem_tier == IMAGEGEN_VMEM_TIER_NONE) {
             effective_vmem = hw_ceiling;
             if (effective_vmem != IMAGEGEN_VMEM_TIER_NONE) {

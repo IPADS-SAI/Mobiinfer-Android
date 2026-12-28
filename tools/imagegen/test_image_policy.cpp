@@ -757,6 +757,24 @@ static void test_capability_v68_v69_rejection_and_vmem_tiers() {
     imagegen_capability_config_v1 cfg;
     imagegen_policy_resolution_v1 res;
 
+    // A stale architecture alone, or a READY flag without an architecture, is insufficient.
+    // The independently tested Vulkan backend remains eligible in either case.
+    for (auto status : {IMAGEGEN_BACKEND_STATUS_READY, IMAGEGEN_BACKEND_STATUS_PENDING,
+                        IMAGEGEN_BACKEND_STATUS_UNKNOWN, IMAGEGEN_BACKEND_STATUS_FAILED}) {
+        imagegen_capability_config_v1_init(&cfg);
+        cfg.hexagon_arch = status == IMAGEGEN_BACKEND_STATUS_READY ? 0 : 79;
+        cfg.ram_tier = cfg.hexagon_arch ? IMAGEGEN_RAM_TIER_16G : IMAGEGEN_RAM_TIER_UNKNOWN;
+        cfg.hexagon_status = status;
+        cfg.vulkan_status = IMAGEGEN_BACKEND_STATUS_READY;
+        cfg.vmem_tier = IMAGEGEN_VMEM_TIER_HIGH;
+        imagegen_policy_resolution_v1_init(&res);
+        CHECK(resolve_capability_policy_v1(&cfg, &res) == IMAGEGEN_POLICY_OK);
+        CHECK(!res.allow_hexagon && res.allow_vulkan);
+        CHECK(res.preferred_backend == IMAGEGEN_BACKEND_VULKAN);
+        CHECK(res.effective_vmem_tier == IMAGEGEN_VMEM_TIER_NONE);
+        CHECK(res.recommended_htp_sessions == 0u);
+    }
+
     // 1. v68 (SM8350) and v69 (SM8450/SM8475) MUST be rejected with zero upward clamping,
     // even if a caller erroneously marks hexagon_status=READY and requests VMEM_TIER_HIGH.
     for (int low_arch : {68, 69, 72}) {
