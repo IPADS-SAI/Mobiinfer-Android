@@ -75,9 +75,9 @@ sealed class ChatMessage {
         val isGenerating: Boolean = false,
         val error: String? = null,
         val elapsedMs: Long? = null,
-        // Set when the image was requested by the language model through the
-        // generate_image tool rather than by the image-mode switch.
-        val requestedByModel: Boolean = false,
+        // true for generate_image, false for a direct draw. Older records
+        // without an explicit source must remain unknown after another save.
+        val requestedByModel: Boolean? = null,
         // The seed that actually produced this picture, kept so a redraw can be
         // made under a different one instead of repeating the same image.
         val seedUsed: Long? = null,
@@ -91,7 +91,9 @@ sealed class ChatMessage {
         // Display name of the checkpoint that actually draws the picture. With
         // the tool flow the selected model is the *language* model, so the
         // card used to be labelled "Qwen3-VL" while MOSS-Image was drawing.
-        val imageModelName: String? = null
+        val imageModelName: String? = null,
+        // Stable checkpoint identity for redraws. A display name is not an ID.
+        val imageModelId: String? = null,
     ) : ChatMessage()
 
     data class WelcomeCard(
