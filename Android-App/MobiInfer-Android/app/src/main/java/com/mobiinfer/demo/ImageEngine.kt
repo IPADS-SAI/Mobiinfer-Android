@@ -1,6 +1,7 @@
 package com.mobiinfer.demo
 
 import android.content.Context
+import android.os.Build
 import android.os.SystemClock
 import android.util.Log
 import kotlinx.coroutines.CompletableDeferred
@@ -18,6 +19,9 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 // Debug APKs may intentionally omit the optional imagegen bundle. Keep
 // linker diagnostics in the cause, not in the UI or API response.
@@ -35,7 +39,7 @@ internal inline fun imageNativeInitError(unavailable: () -> String, initNative: 
 
 /**
  * Runs ImageGen native initialization behind a two-stage ARM64 CPU capability gate:
- * 1. Pre-`dlopen` check against `/proc/cpuinfo` so unsupported CPUs fail cleanly
+ * 1. Check the standalone ARM64 probe (with a `/proc/cpuinfo` fallback)
  *    before `System.loadLibrary("imagegen")` is even attempted.
  * 2. Authoritative post-`dlopen` kernel `getauxval(AT_HWCAP)` check inside
  *    baseline-compiled `libimagegen.so` before runtime setup or `sdcpp` init.
@@ -56,6 +60,43 @@ internal inline fun imageNativeInitWithCpuGate(
     }
     configureRuntime()
 } ?: ImageState.Initialized
+
+internal fun imageNativeUnsupportedDeviceReason(
+    sdkInt: Int,
+    socModel: String,
+    backendDescription: String = "",
+): String? {
+    if (sdkInt < 29) {
+        return "Image generation requires Android 10 (API 29) or newer"
+    }
+    val probedArch = HexagonArch.archVersionFromBackendDescription(backendDescription)
+    // A backend may describe its selected Skel. A known legacy SoC must
+    // still block loading if that description contradicts the device.
+    val unsupportedArch = probedArch?.takeIf { it < HexagonArch.V73.version }
+        ?: HexagonArch.knownUnsupportedSocArch(socModel)
+    return unsupportedArch?.let {
+        "Image generation requires Hexagon v73 or newer, but this device reports Hexagon v$it"
+    }
+}
+
+internal inline fun imageNativeInitWithDeviceGate(
+    sdkInt: Int,
+    socModel: String,
+    backendDescription: String,
+    unavailable: () -> String,
+    preLoadCpuUnsupportedReason: () -> String?,
+    loadLibrary: () -> Unit,
+    nativeCpuUnsupportedReason: () -> String?,
+    configureRuntime: () -> Unit,
+): ImageState = imageNativeInitWithCpuGate(
+    unavailable = unavailable,
+    preLoadCpuUnsupportedReason = {
+        imageNativeUnsupportedDeviceReason(sdkInt, socModel, backendDescription) ?: preLoadCpuUnsupportedReason()
+    },
+    loadLibrary = loadLibrary,
+    nativeCpuUnsupportedReason = nativeCpuUnsupportedReason,
+    configureRuntime = configureRuntime,
+)
 
 /** Every input to native initialization belongs to the shared engine, not its last caller. */
 internal data class ImageModelSession(
@@ -217,6 +258,38 @@ class ImageEngine private constructor(
         internal fun resetSingletonForTest() {
             synchronized(this) {
                 instance = null
+                lastDestroyLatch.set(null)
+            }
+        }
+
+        private val lastDestroyLatch = AtomicReference<CountDownLatch?>(null)
+
+        /**
+         * Bounded synchronous teardown of an idle [ImageEngine] (or awaiting
+         * an already-in-flight `destroy()`) for `onTaskRemoved`. Never frees
+         * an actively loading/initializing/generating engine to avoid native
+         * UAF, and routes teardown through [DualStackArbitrator.destroyImageEngineAsync]
+         * so the FIFO teardown generation fence is preserved on timeout.
+         */
+        internal fun tearDownIdleForTaskRemovalBounded(timeoutMs: Long): Boolean {
+            val live = getInstanceOrNull()
+            val latch = if (live != null) {
+                if (DualStackArbitrator.isProcessImageBusy()) {
+                    return false
+                }
+                if (!live.isLoaded) {
+                    return true
+                }
+                DualStackArbitrator.destroyImageEngineAsync(live)
+                live.destroyCompleted
+            } else {
+                lastDestroyLatch.get() ?: return true
+            }
+            return try {
+                latch.await(timeoutMs.coerceAtLeast(0L), TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                false
             }
         }
 
@@ -436,7 +509,12 @@ class ImageEngine private constructor(
         } else {
             val appCtx = requireNotNull(context)
             imageScope.launch {
-                val result = imageNativeInitWithCpuGate(
+                val soc = LlamaEngine.deviceSocModel
+                val backend = LlamaEngine.getActiveBackendDescription()
+                val result = imageNativeInitWithDeviceGate(
+                    sdkInt = Build.VERSION.SDK_INT,
+                    socModel = soc,
+                    backendDescription = backend,
                     unavailable = { appCtx.getString(R.string.imagegen_native_unavailable) },
                     preLoadCpuUnsupportedReason = {
                         check(_state.value is ImageState.Uninitialized)
@@ -455,7 +533,7 @@ class ImageEngine private constructor(
                     },
                     nativeCpuUnsupportedReason = { nativeCheckCpuSupport() },
                     configureRuntime = {
-                        val (hexArch, archReason) = hexagonArchForDevice()
+                        val (hexArch, archReason) = hexagonArchForDevice(soc, backend)
                         resolvedHexagonArch = hexArch
                         hexagonArchReason = archReason
                         // Configure runtime log path and idempotently merge ADSP_LIBRARY_PATH
@@ -555,6 +633,7 @@ class ImageEngine private constructor(
         isLoaded = false
         loadedSession = null
         _state.value = ImageState.Uninitialized
+        HtpLifecycleDefenseManager.onEngineUnloadedOrDestroyed()
         try {
             Log.i(TAG, "Image engine freed")
         } catch (_: RuntimeException) {
@@ -579,9 +658,7 @@ class ImageEngine private constructor(
 
     // Resolves which DSP skel imagegen's stable-diffusion.cpp backend should
     // load, or null to let it auto-detect via htpdrv_get_arch().
-    private fun hexagonArchForDevice(): Pair<String?, String> {
-        val soc = LlamaEngine.deviceSocModel
-        val backendDesc = LlamaEngine.getActiveBackendDescription()
+    private fun hexagonArchForDevice(soc: String, backendDesc: String): Pair<String?, String> {
         val availableSkels = discoverShippedImageSkels()
         val result = resolveHexagonArch(soc, availableSkels, backendDesc)
         CriticalLog.log("imagegen", result.second)
@@ -646,6 +723,10 @@ class ImageEngine private constructor(
                 moeMode == MOE_MODE_REQUIRED ||
                 (moeMode == MOE_MODE_AUTO && !moeManifestPath.isNullOrBlank())
             val ok = if (useExtInit) {
+                // The MoE provider can dlopen libmobiinfer.so before either chat or TTS starts.
+                if (moeMode != MOE_MODE_OFF && !moeManifestPath.isNullOrEmpty()) {
+                    CpuFeatures.preloadBestGgmlCpu()
+                }
                 nativeInitEx(
                     diffusionModelPath, llmPath ?: "", vaePath ?: "",
                     tokenizerPath ?: "", connectorsPath ?: "",
@@ -674,6 +755,7 @@ class ImageEngine private constructor(
             modelVersion = runCatchingNonCancellation { nativeModelVersion() }.getOrDefault("Unknown")
             CriticalLog.log("imagegen", "new_sd_ctx done: $modelVersion")
             _state.value = ImageState.Ready
+            HtpLifecycleDefenseManager.onEngineLoaded()
             Log.i(TAG, "Imagegen ready ($modelVersion)")
             return@withContext true
         } catch (e: kotlinx.coroutines.CancellationException) {
@@ -827,11 +909,13 @@ class ImageEngine private constructor(
      */
     @Volatile
     private var destroyed = false
+    private val destroyCompleted = CountDownLatch(1)
 
     fun destroy() {
         synchronized(Companion) {
             if (destroyed) return
             destroyed = true
+            lastDestroyLatch.set(destroyCompleted)
             imageScope.launch(NonCancellable) {
                 try {
                     freeNative()
@@ -840,6 +924,8 @@ class ImageEngine private constructor(
                     } catch (_: RuntimeException) {
                     }
                 } finally {
+                    destroyCompleted.countDown()
+                    HtpLifecycleDefenseManager.onEngineUnloadedOrDestroyed()
                     imageScope.cancel()
                 }
             }

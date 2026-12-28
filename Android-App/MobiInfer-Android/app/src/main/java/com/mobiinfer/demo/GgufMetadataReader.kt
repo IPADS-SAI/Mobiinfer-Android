@@ -41,7 +41,7 @@ object GgufMetadataReader {
     private const val TYPE_FLOAT64 = 12
 
     private const val MAX_KEY_LENGTH = 4096L
-    private const val MAX_STRING_VALUE_LENGTH = 16L * 1024 * 1024
+    private const val MAX_STRING_VALUE_LENGTH = 4096L
     private const val MAX_METADATA_KV = 100_000L
     private const val MAX_ARRAY_ITEMS = 50_000_000L
     private const val MAX_SKIP_BYTES = 512L * 1024 * 1024
@@ -50,12 +50,15 @@ object GgufMetadataReader {
         val architecture: String? = null,
         val name: String? = null,
         val basename: String? = null,
-        val chatTemplate: String? = null,
+        val supportsThinking: Boolean = false,
         val fileType: Int? = null,
-    ) {
-        val supportsThinking: Boolean
-            get() = chatTemplate?.contains("enable_thinking", ignoreCase = true) == true
-    }
+        val type: String? = null,
+        val tensorCount: Long = 0L,
+        val splitIndex: Int? = null,
+        val splitCount: Int? = null,
+        val totalTensors: Long? = null,
+        val alignment: Long = 32L,
+    )
 
     fun read(file: File): Metadata? {
         if (!file.isFile || !file.canRead() || file.length() < 4L) return null
@@ -63,7 +66,9 @@ object GgufMetadataReader {
             BufferedInputStream(FileInputStream(file), 64 * 1024).use { input ->
                 read(input)
             }
-        } catch (_: Throwable) {
+        } catch (_: java.io.IOException) {
+            null
+        } catch (_: SecurityException) {
             null
         }
     }
@@ -83,8 +88,13 @@ object GgufMetadataReader {
         var architecture: String? = null
         var name: String? = null
         var basename: String? = null
-        var chatTemplate: String? = null
+        var supportsThinking = false
         var fileType: Int? = null
+        var type: String? = null
+        var splitIndex: Int? = null
+        var splitCount: Int? = null
+        var totalTensors: Long? = null
+        var alignment = 32L
 
         for (i in 0 until kvCount) {
             val keyLen = readUInt64(input)
@@ -92,6 +102,17 @@ object GgufMetadataReader {
             val key = readStringBytes(input, keyLen.toInt())
             val valueType = readUInt32(input).toInt()
             when (key) {
+                "general.alignment" -> {
+                    alignment = readWantedUint32(input, valueType) ?: return null
+                    if (alignment <= 0 || alignment and (alignment - 1) != 0L) return null
+                }
+                "general.type" -> type = readWantedString(input, valueType)
+                "split.no", "split.count" -> {
+                    if (valueType != TYPE_UINT16) return null
+                    val number = readByte(input) or (readByte(input) shl 8)
+                    if (key == "split.no") splitIndex = number else splitCount = number
+                }
+                "split.tensors.count" -> totalTensors = readWantedUint32(input, valueType) ?: return null
                 "general.architecture" -> {
                     val value = readWantedString(input, valueType)
                     if (value != null) architecture = value
@@ -109,8 +130,8 @@ object GgufMetadataReader {
                     if (value != null && value in 0L..Int.MAX_VALUE.toLong()) fileType = value.toInt()
                 }
                 "tokenizer.chat_template" -> {
-                    val value = readWantedString(input, valueType)
-                    if (value != null) chatTemplate = value
+                    val value = readWantedString(input, valueType, 1024L * 1024)
+                    supportsThinking = value?.contains("enable_thinking", ignoreCase = true) == true
                 }
                 else -> skipValue(input, valueType)
             }
@@ -119,19 +140,87 @@ object GgufMetadataReader {
             architecture = architecture?.trim()?.takeIf { it.isNotEmpty() },
             name = name?.trim()?.takeIf { it.isNotEmpty() },
             basename = basename?.trim()?.takeIf { it.isNotEmpty() },
-            chatTemplate = chatTemplate?.takeIf { it.isNotEmpty() },
+            supportsThinking = supportsThinking,
             fileType = fileType,
+            type = type?.trim(),
+            tensorCount = tensorCount,
+            splitIndex = splitIndex,
+            splitCount = splitCount,
+            totalTensors = totalTensors,
+            alignment = alignment,
         )
     }
 
-    private fun readWantedString(input: InputStream, valueType: Int): String? {
+    private class HeaderStream(private val source: FileInputStream) : BufferedInputStream(source, 64 * 1024) {
+        val offset: Long get() = source.channel.position() - (count - pos)
+    }
+
+    /**
+     * Check the tensor table before publishing a newly imported file. The native
+     * loader validates the exact quantization layout when the model is opened.
+     */
+    internal fun hasTensorData(file: File, checkCancelled: () -> Unit = {}): Boolean {
+        val length = file.length()
+        return try {
+            HeaderStream(FileInputStream(file)).use { input ->
+                val metadata = read(input) ?: return false
+                // gguf-split --no-tensor-first-split can put just metadata
+                // in the first shard. LocalGgufParts verifies the complete set.
+                if (metadata.tensorCount == 0L) {
+                    return metadata.splitIndex == 0 && (metadata.splitCount ?: 0) > 1 &&
+                        (metadata.totalTensors ?: 0L) > 0L && input.offset <= length
+                }
+                if (metadata.tensorCount !in 1L..1_000_000L) return false
+                var required = 0L
+                repeat(metadata.tensorCount.toInt()) {
+                    checkCancelled()
+                    val nameLength = readUInt64(input)
+                    if (nameLength !in 1..MAX_KEY_LENGTH) return false
+                    skipFully(input, nameLength)
+                    val dimensions = readUInt32(input)
+                    if (dimensions !in 1..4) return false
+                    var elements = 1L
+                    repeat(dimensions.toInt()) {
+                        val size = readUInt64(input)
+                        if (size <= 0L || size > Long.MAX_VALUE / elements) return false
+                        elements *= size
+                    }
+                    val type = readUInt32(input)
+                    // ggml_type values supported by this build (ggml.h).
+                    if (type !in 0L..49L || type in 4L..5L || type in 31L..33L || type in 36L..38L) return false
+                    val offset = readUInt64(input)
+                    if (offset < 0L || offset % metadata.alignment != 0L) return false
+                    val bytes = when (type) {
+                        0L, 26L -> Math.multiplyExact(elements, 4L) // F32, I32
+                        1L, 25L, 30L -> Math.multiplyExact(elements, 2L) // F16, I16, BF16
+                        24L -> elements // I8
+                        27L, 28L -> Math.multiplyExact(elements, 8L) // I64, F64
+                        else -> (elements - 1) / 8 + 1 // lower bound for packed weights
+                    }
+                    required = maxOf(required, Math.addExact(offset, bytes))
+                }
+                val dataStart = (input.offset + metadata.alignment - 1) and -metadata.alignment
+                dataStart <= length && required <= length - dataStart
+            }
+        } catch (_: java.io.IOException) {
+            false
+        } catch (_: SecurityException) {
+            false
+        } catch (_: ArithmeticException) {
+            false
+        }
+    }
+
+    private fun readWantedString(
+        input: InputStream, valueType: Int, limit: Long = MAX_STRING_VALUE_LENGTH,
+    ): String? {
         if (valueType != TYPE_STRING) {
             skipValue(input, valueType)
             return null
         }
         val len = readUInt64(input)
-        if (len < 0L) return null
-        if (len > MAX_STRING_VALUE_LENGTH) {
+        if (len < 0L || len > MAX_SKIP_BYTES) throw EOFException("Invalid metadata string length")
+        if (len > limit) {
             skipFully(input, len)
             return null
         }
@@ -228,17 +317,14 @@ object GgufMetadataReader {
 
     private fun skipFully(input: InputStream, count: Long) {
         var remaining = count
-        val buffer = ByteArray(16 * 1024)
         while (remaining > 0L) {
             val skipped = input.skip(remaining)
             if (skipped > 0L) {
                 remaining -= skipped
                 continue
             }
-            val chunk = minOf(buffer.size.toLong(), remaining).toInt()
-            val read = input.read(buffer, 0, chunk)
-            if (read < 0) throw EOFException("Unexpected end of GGUF metadata")
-            remaining -= read.toLong()
+            if (input.read() < 0) throw EOFException("Unexpected end of GGUF metadata")
+            remaining--
         }
     }
 }

@@ -37,8 +37,13 @@ data class ToolExecutionResult(
     val content: String,
     val isError: Boolean = false,
     val taintsTurn: Boolean = false,
+    val taintsTurnWithLocalData: Boolean = false,
     val citations: List<SourceCitation> = emptyList(),
-)
+    val shellStatus: ShellStatus? = null,
+) {
+    /** Set only for a command that actually ran. A null code means the timed wait expired. */
+    data class ShellStatus(val exitCode: Int?)
+}
 
 /**
  * User decision returned by [ToolConsentPrompter] for gated tool calls.
@@ -122,6 +127,17 @@ class ToolLoopState(
     val taintedByUntrustedData: Boolean
         get() = synchronized(stateLock) { _taintedByUntrustedData }
 
+    /**
+     * Monotonic sticky latch: once ANY executed tool accesses local shell/data
+     * (`taintsTurnWithLocalData == true` or `linux_shell` executes), this
+     * remains `true` for the rest of the turn and revokes silent auto-allow
+     * for outbound built-in web tools (`web_search`, `fetch_url`) to prevent
+     * silent local-data exfiltration.
+     */
+    private var _taintedByLocalData: Boolean = false
+    val taintedByLocalData: Boolean
+        get() = synchronized(stateLock) { _taintedByLocalData }
+
     private val citationsByUrl = LinkedHashMap<String, SourceCitation>()
 
     val citations: List<SourceCitation>
@@ -136,6 +152,12 @@ class ToolLoopState(
     internal fun markTainted() {
         synchronized(stateLock) {
             _taintedByUntrustedData = true
+        }
+    }
+
+    internal fun markLocalDataTainted() {
+        synchronized(stateLock) {
+            _taintedByLocalData = true
         }
     }
 
@@ -160,10 +182,38 @@ class ToolLoopState(
         }
     }
 
-    fun elapsedMs(nowNanos: Long = System.nanoTime()): Long {
-        val diff = nowNanos - startedAtNanos
-        if (diff <= 0L) return 0L
-        return diff / ToolOrchestrator.NANOS_PER_MS
+    private var _pausedAtNanos: Long? = null
+    private var _accumulatedPausedNanos: Long = 0L
+
+    /**
+     * Pauses the tool execution wall-clock timer (for example while on-device
+     * LLM prefill/decode runs between tool rounds). Idempotent if already paused.
+     */
+    fun pauseWallClock(nowNanos: Long = System.nanoTime()) {
+        synchronized(stateLock) {
+            if (_pausedAtNanos == null) {
+                _pausedAtNanos = nowNanos
+            }
+        }
+    }
+
+    /**
+     * Resumes the tool execution wall-clock timer after [pauseWallClock].
+     * Idempotent if not currently paused.
+     */
+    fun resumeWallClock(nowNanos: Long = System.nanoTime()) {
+        synchronized(stateLock) {
+            val pausedAt = _pausedAtNanos ?: return
+            val delta = (nowNanos - pausedAt).coerceAtLeast(0L)
+            _accumulatedPausedNanos += delta
+            _pausedAtNanos = null
+        }
+    }
+
+    fun elapsedMs(nowNanos: Long = System.nanoTime()): Long = synchronized(stateLock) {
+        val effectiveNow = _pausedAtNanos ?: nowNanos
+        val activeNanos = (effectiveNow - startedAtNanos) - _accumulatedPausedNanos
+        if (activeNanos <= 0L) 0L else activeNanos / ToolOrchestrator.NANOS_PER_MS
     }
 
     fun remainingBudgetMs(
@@ -191,11 +241,17 @@ class ToolLoopState(
  *   [ToolLoopState.taintedByUntrustedData] latches to `true` immediately
  *   (including before subsequent calls in the same round) and never clears.
  * - Strictly fail-closed consent: never silently executes (a) any
- *   [McpToolClassifier.ToolRisk.MUTATING_OR_SENSITIVE] tool, (b) any tool once
- *   `taintedByUntrustedData == true`, or (c) any `fetch_url` call that is not
- *   both explicitly user-provided AND targeting a host in
- *   [ToolLoopState.allowedUserPastedHosts]. Missing/throwing/denying
- *   [ToolConsentPrompter] always denies execution.
+ *   [McpToolClassifier.ToolRisk.MUTATING_OR_SENSITIVE] tool, (b) any non-exempt
+ *   tool once `taintedByUntrustedData == true`, or (c) any non-exempt
+ *   `fetch_url` call that is not both explicitly user-provided AND targeting a
+ *   host in [ToolLoopState.allowedUserPastedHosts]. Callers may explicitly opt
+ *   built-in read-only web tools ([BUILTIN_READ_ONLY_WEB_TOOLS]) into silent
+ *   execution via [Config.autoAllowReadOnlyTools] while preserving monotonic
+ *   taint containment for all MCP and mutating tools; once local shell/data
+ *   executes in the turn ([ToolLoopState.taintedByLocalData]), that silent
+ *   web auto-allow is immediately revoked for the remainder of the turn so
+ *   outbound web calls require explicit user confirmation. Missing/throwing/
+ *   denying [ToolConsentPrompter] always denies execution.
  * - Structured coroutine cancellation (`CancellationException`) is NEVER
  *   swallowed (`runCatchingNonCancellation`).
  */
@@ -211,6 +267,11 @@ class ToolOrchestrator(
         const val MAX_TOOL_CALLS_PER_ROUND: Int = 3
         const val MAX_TURN_TOOL_WALL_MS: Long = 45_000L
         const val FETCH_URL_TOOL_NAME: String = "fetch_url"
+        const val WEB_SEARCH_TOOL_NAME: String = "web_search"
+        const val LINUX_SHELL_TOOL_NAME: String = "linux_shell"
+        val BUILTIN_READ_ONLY_WEB_TOOLS: Set<String> = java.util.Collections.unmodifiableSet(
+            linkedSetOf(WEB_SEARCH_TOOL_NAME, FETCH_URL_TOOL_NAME),
+        )
 
         internal const val NANOS_PER_MS: Long = 1_000_000L
 
@@ -306,6 +367,20 @@ class ToolOrchestrator(
         val maxRoundsPerTurn: Int = MAX_TOOL_ROUNDS_PER_TURN,
         val maxCallsPerRound: Int = MAX_TOOL_CALLS_PER_ROUND,
         val maxTurnWallMs: Long = MAX_TURN_TOOL_WALL_MS,
+        /**
+         * Optional subset of [BUILTIN_READ_ONLY_WEB_TOOLS] (`web_search`,
+         * `fetch_url`) permitted to run without interactive consent dialogs
+         * when classified as [McpToolClassifier.ToolRisk.READ_ONLY] and the
+         * turn has not accessed local shell/data ([ToolLoopState.taintedByLocalData]),
+         * even after prior web observations latch [ToolLoopState.taintedByUntrustedData]
+         * or when `fetch_url` targets a search-discovered URL.
+         *
+         * Any tool name outside [BUILTIN_READ_ONLY_WEB_TOOLS] (including all
+         * MCP tools) is ignored here so third-party and mutating tools remain
+         * strictly fail-closed. Once [ToolLoopState.taintedByLocalData] is
+         * latched, this auto-allow is revoked for the rest of the turn.
+         */
+        val autoAllowReadOnlyTools: Set<String> = emptySet(),
     ) {
         init {
             require(maxRoundsPerTurn >= 1) {
@@ -332,6 +407,7 @@ class ToolOrchestrator(
         val stopReason: StopReason? = null,
         val taintedByUntrustedData: Boolean,
         val citations: List<SourceCitation>,
+        val taintedByLocalData: Boolean = false,
     )
 
     /**
@@ -370,6 +446,7 @@ class ToolOrchestrator(
                 stopReason = StopReason.WALL_CLOCK_BUDGET_EXCEEDED,
                 taintedByUntrustedData = state.taintedByUntrustedData,
                 citations = state.citations,
+                taintedByLocalData = state.taintedByLocalData,
             )
         }
 
@@ -386,6 +463,7 @@ class ToolOrchestrator(
                 stopReason = StopReason.MAX_ROUNDS_EXCEEDED,
                 taintedByUntrustedData = state.taintedByUntrustedData,
                 citations = state.citations,
+                taintedByLocalData = state.taintedByLocalData,
             )
         }
 
@@ -397,6 +475,7 @@ class ToolOrchestrator(
                 stopReason = null,
                 taintedByUntrustedData = state.taintedByUntrustedData,
                 citations = state.citations,
+                taintedByLocalData = state.taintedByLocalData,
             )
         }
 
@@ -509,10 +588,20 @@ class ToolOrchestrator(
                 },
             )
 
-            // Monotonic sticky taint latch: takes effect immediately before
+            // Monotonic sticky taint latches: take effect immediately before
             // evaluating the next call in this round or any future round.
-            // Defense-in-depth: any successful fetch_url call always taints the
-            // turn even if a custom handler omits taintsTurn = true.
+            // Defense-in-depth:
+            // 1) Any successful fetch_url call always taints the turn.
+            // 2) Any local-data tool (or executed linux_shell call, even on
+            //    non-zero exit where stdout/stderr may contain local data)
+            //    latches BOTH local-data taint and untrusted taint so silent
+            //    outbound web auto-allow is revoked for the rest of the turn.
+            if (normalizedResult.taintsTurnWithLocalData ||
+                (isLocalShellTool(call.toolName) && (normalizedResult.shellStatus != null || !normalizedResult.isError))
+            ) {
+                state.markLocalDataTainted()
+                state.markTainted()
+            }
             if (normalizedResult.taintsTurn ||
                 (!normalizedResult.isError && isFetchUrlTool(call.toolName))
             ) {
@@ -542,8 +631,14 @@ class ToolOrchestrator(
             stopReason = stopReason,
             taintedByUntrustedData = state.taintedByUntrustedData,
             citations = state.citations,
+            taintedByLocalData = state.taintedByLocalData,
         )
     }
+
+    private val normalizedAutoAllowReadOnlyTools: Set<String> = config.autoAllowReadOnlyTools
+        .map { it.trim().lowercase(Locale.ROOT) }
+        .filter { it in BUILTIN_READ_ONLY_WEB_TOOLS }
+        .toSet()
 
     /**
      * Evaluates whether [request] requires explicit user consent under [state].
@@ -554,10 +649,21 @@ class ToolOrchestrator(
         request: ToolCallRequest,
         state: ToolLoopState,
     ): String? {
-        val reasons = ArrayList<String>(3)
+        if (request.risk == McpToolClassifier.ToolRisk.READ_ONLY &&
+            isAutoAllowedBuiltInReadOnlyTool(request.toolName) &&
+            !state.taintedByLocalData
+        ) {
+            return null
+        }
+
+        val reasons = ArrayList<String>(4)
 
         if (request.risk == McpToolClassifier.ToolRisk.MUTATING_OR_SENSITIVE) {
             reasons.add("tool is mutating or sensitive")
+        }
+
+        if (state.taintedByLocalData) {
+            reasons.add("turn has accessed local shell data")
         }
 
         if (state.taintedByUntrustedData) {
@@ -617,6 +723,12 @@ class ToolOrchestrator(
 
     private fun isFetchUrlTool(toolName: String): Boolean =
         toolName.trim().equals(FETCH_URL_TOOL_NAME, ignoreCase = true)
+
+    private fun isLocalShellTool(toolName: String): Boolean =
+        toolName.trim().equals(LINUX_SHELL_TOOL_NAME, ignoreCase = true)
+
+    private fun isAutoAllowedBuiltInReadOnlyTool(toolName: String): Boolean =
+        toolName.trim().lowercase(Locale.ROOT) in normalizedAutoAllowReadOnlyTools
 
     private fun errorResult(request: ToolCallRequest, message: String): ToolExecutionResult =
         ToolExecutionResult(

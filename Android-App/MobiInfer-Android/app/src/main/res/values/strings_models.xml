@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<resources>
+<resources xmlns:tools="http://schemas.android.com/tools" tools:locale="en">
     <!-- Qwen4-35B-A3B in-house H-Quant 5-tier catalog descriptions -->
     <string name="model_desc_qwen4_iq2_nl_g16">In-house NPU-optimized H-Quant 2-bit quantization + in-house DFlashSpine speculative decoding + vision; fastest &amp; lowest RAM.</string>
     <string name="model_desc_qwen4_mix23">In-house NPU-optimized H-Quant 2/3-bit hybrid (28 HQ2 + 12 HQ3 layers) + in-house DFlashSpine speculative decoding + vision.</string>

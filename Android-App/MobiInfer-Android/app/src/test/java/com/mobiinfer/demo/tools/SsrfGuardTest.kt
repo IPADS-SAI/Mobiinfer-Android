@@ -63,6 +63,87 @@ class SsrfGuardTest {
     private fun ipv6Addr(vararg words: Int): InetAddress =
         InetAddress.getByAddress(ipv6Bytes(*words))
 
+    @Test
+    fun vpnFakeIpAllowedStrictlyForTrustedSearchHostsWhilePrivateAndUntrustedRemainBlocked() {
+        val fakeIpv4 = ipv4(198, 18, 0, 42)
+        val fakeIpv6 = ipv6Addr(0xFC00, 0, 0, 0, 0, 0, 0, 1)
+        val vpnPolicy = Policy.remote(allowVpnFakeIpForTrustedHosts = true)
+
+        val dns = fakeDns(
+            "search.parallel.ai" to listOf(fakeIpv4),
+            "mcp.exa.ai" to listOf(fakeIpv6),
+            "evil.example.com" to listOf(fakeIpv4),
+            "evil6.example.com" to listOf(fakeIpv6),
+        )
+
+        // 1. Default policy (VPN fake-IP OFF) STILL blocks 198.18/15 and fc00::/7 even for trusted hosts.
+        assertRejected(
+            SsrfGuard.validateUrl("https://search.parallel.ai/mcp", Policy.remote(), dns),
+            RejectionCode.UNSAFE_IP_ADDRESS,
+        )
+        assertRejected(
+            SsrfGuard.validateUrl("https://mcp.exa.ai/mcp", Policy.remote(), dns),
+            RejectionCode.UNSAFE_IP_ADDRESS,
+        )
+
+        // 2. VPN policy ALLOWS 198.18/15 and fc00::/7 for hardcoded trusted search hosts.
+        val parallelOk = SsrfGuard.validateUrl("https://search.parallel.ai/mcp", vpnPolicy, dns)
+        assertTrue("Expected trusted search host with 198.18/15 allowed under VPN, got $parallelOk", parallelOk is ValidationResult.Allowed)
+        val exaOk = SsrfGuard.validateUrl("https://mcp.exa.ai/mcp", vpnPolicy, dns)
+        assertTrue("Expected trusted search host with fc00::/7 allowed under VPN, got $exaOk", exaOk is ValidationResult.Allowed)
+
+        // 3. Untrusted hosts remain strictly blocked even under VPN policy (and even if injected into trustedVpnFakeIpHosts).
+        val tamperedPolicy = vpnPolicy.copy(trustedVpnFakeIpHosts = vpnPolicy.trustedVpnFakeIpHosts + "evil.example.com")
+        assertRejected(
+            SsrfGuard.validateUrl("https://evil.example.com/secret", tamperedPolicy, dns),
+            RejectionCode.UNSAFE_IP_ADDRESS,
+        )
+        assertRejected(
+            SsrfGuard.validateUrl("https://evil6.example.com/secret", vpnPolicy, dns),
+            RejectionCode.UNSAFE_IP_ADDRESS,
+        )
+
+        // 4. Private/loopback/metadata/link-local IPs remain 100% blocked even for trusted hosts under VPN!
+        val dangerousIps = listOf(
+            ipv4(127, 0, 0, 1),
+            ipv4(10, 0, 0, 1),
+            ipv4(172, 16, 0, 1),
+            ipv4(192, 168, 1, 1),
+            ipv4(169, 254, 169, 254),
+            ipv6Addr(0, 0, 0, 0, 0, 0, 0, 1),
+            ipv6Addr(0xFE80, 0, 0, 0, 0, 0, 0, 1),
+        )
+        for (badIp in dangerousIps) {
+            val poisonDns = fakeDns("search.parallel.ai" to listOf(badIp))
+            assertRejected(
+                SsrfGuard.validateUrl("https://search.parallel.ai/mcp", vpnPolicy, poisonDns),
+                RejectionCode.UNSAFE_IP_ADDRESS,
+            )
+        }
+    }
+
+    @Test
+    fun validateTrustedProxyUrlAcceptsOnlyHttps443HardcodedSearchHosts() {
+        assertNotNull(SsrfGuard.validateTrustedProxyUrl("https://search.parallel.ai/mcp"))
+        assertNotNull(SsrfGuard.validateTrustedProxyUrl("https://mcp.exa.ai/mcp"))
+        assertNotNull(SsrfGuard.validateTrustedProxyUrl("https://agent.tinyfish.ai/mcp"))
+        assertNotNull(SsrfGuard.validateTrustedProxyUrl("https://api.deepseek.com/v1/tools/search"))
+        assertNotNull(SsrfGuard.validateTrustedProxyUrl("https://api.tavily.com/search"))
+        assertNotNull(SsrfGuard.validateTrustedProxyUrl("https://api.search.brave.com/res/v1/web/search"))
+
+        assertNull(SsrfGuard.validateTrustedProxyUrl("http://search.parallel.ai/mcp"))
+        assertNull(SsrfGuard.validateTrustedProxyUrl("https://search.parallel.ai:8443/mcp"))
+        assertNull(SsrfGuard.validateTrustedProxyUrl("https://user:pass@search.parallel.ai/mcp"))
+        assertNull(SsrfGuard.validateTrustedProxyUrl("https://evil.example.com/mcp"))
+        assertNull(SsrfGuard.validateTrustedProxyUrl("https://127.0.0.1/mcp"))
+        assertNull(
+            SsrfGuard.validateTrustedProxyUrl(
+                "https://search.parallel.ai/mcp",
+                Policy.explicitLoopback(),
+            )
+        )
+    }
+
     private fun fakeDns(vararg entries: Pair<String, List<InetAddress>>): DnsResolver {
         val map = entries.toMap()
         return DnsResolver { host ->

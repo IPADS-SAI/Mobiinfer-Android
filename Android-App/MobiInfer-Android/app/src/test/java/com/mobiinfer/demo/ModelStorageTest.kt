@@ -11,6 +11,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.nio.file.Files
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
@@ -32,6 +33,36 @@ class ModelStorageTest {
         override fun removeKeys(keys: Collection<String>) {
             for (k in keys) entries.remove(k)
         }
+    }
+
+    @Test
+    fun resumablePayloadExcludesLegacyReadmeLogsAndEmptyFiles() {
+        val root = tempFolder.newFolder("mix23-without-model-files")
+        File(root, "README.md").writeBytes(ByteArray(5250))
+        File(root, ".download.lock").createNewFile()
+        val models = File(root, "models").apply { mkdir() }
+        File(models, "runtime.log").writeText("previous run")
+        File(models, "benchmark.jsonl").writeText("{}")
+        File(models, "qwen4-les-hexagon.gguf.tmp").createNewFile()
+        File(root, "SHA256SUMS").writeText("checksums")
+        File(root, "experts-htp-tiled").apply { mkdir() }
+            .resolve("manifest.json").writeText("{}")
+
+        assertEquals(0L, ModelStorage.resumablePayloadBytes(root))
+    }
+
+    @Test
+    fun resumablePayloadCountsFinishedExpertShardsAndPartialGgufFiles() {
+        val root = tempFolder.newFolder("mix23-with-model-files")
+        val layer = File(root, "experts-htp-tiled").apply { mkdir() }
+            .resolve("layer_000.bin").apply { writeBytes(ByteArray(32)) }
+        val weight = File(root, "models").apply { mkdir() }
+            .resolve("qwen4-les-hexagon.gguf.tmp").apply { writeBytes(ByteArray(18)) }
+        File(root, "README.md").writeBytes(ByteArray(5250))
+
+        assertTrue(ModelStorage.isResumableModelPayload(layer))
+        assertTrue(ModelStorage.isResumableModelPayload(weight))
+        assertEquals(50L, ModelStorage.resumablePayloadBytes(root))
     }
 
     @Test
@@ -184,6 +215,40 @@ class ModelStorageTest {
         val afterRestart = requireNotNull(ModelStorage.cachedSha256(draft))
         assertEquals(first, afterRestart)
         assertEquals("Persisted fingerprint match must perform ZERO re-hashing", 0, ModelStorage.sha256ComputeCount.get())
+    }
+
+    @Test
+    fun stagedSha256CacheReusesHardLinksAndFollowsCommittedDirectory() {
+        val store = FakeDigestPersistence()
+        ModelStorage.resetDigestCacheForTest()
+        ModelStorage.attachDigestCacheStore(store, replaceExisting = true)
+        val root = tempFolder.newFolder("staged-digests")
+        val installed = File(root, "installed").apply { mkdir() }
+        val staged = File(root, "staged").apply { mkdir() }
+        val oldWeights = File(installed, "weights.gguf").apply { writeText("unchanged") }
+        val oldManifest = File(installed, "manifest.json").apply { writeText("old manifest") }
+        val weightsDigest = ModelStorage.cachedSha256(oldWeights)
+        val oldManifestDigest = ModelStorage.cachedSha256(oldManifest)
+
+        val stagedWeights = File(staged, oldWeights.name)
+        Files.createLink(stagedWeights.toPath(), oldWeights.toPath())
+        ModelStorage.reuseLinkedSha256(oldWeights, stagedWeights)
+        assertEquals(weightsDigest, ModelStorage.cachedSha256(stagedWeights))
+        assertEquals(2, ModelStorage.sha256ComputeCount.get())
+        val stagedManifest = File(staged, oldManifest.name).apply { writeText("new manifest") }
+        val newManifestDigest = ModelStorage.cachedSha256(stagedManifest)
+        assertNotEquals(oldManifestDigest, newManifestDigest)
+
+        Files.move(installed.toPath(), File(root, "backup").toPath())
+        Files.move(staged.toPath(), installed.toPath())
+        ModelStorage.publishStagedSha256(staged, installed)
+        assertFalse(store.entries.keys.any { it.startsWith(staged.canonicalPath + File.separator) })
+
+        ModelStorage.resetDigestCacheForTest()
+        ModelStorage.attachDigestCacheStore(store, replaceExisting = true)
+        assertEquals(weightsDigest, ModelStorage.cachedSha256(oldWeights))
+        assertEquals(newManifestDigest, ModelStorage.cachedSha256(oldManifest))
+        assertEquals(0, ModelStorage.sha256ComputeCount.get())
     }
 
     @Test
@@ -455,40 +520,6 @@ class ModelStorageTest {
         } finally {
             ModelStorage.clearLiveSharedDownloadsForTest()
         }
-    }
-
-    @Test
-    fun downloadsModelDirIsUsedOnlyWhenOptedInGrantedAndMounted() {
-        assertFalse(
-            ModelStorage.shouldUseDownloadsDir(
-                requestedMode = ModelPrefsStore.MODEL_STORAGE_MODE_INTERNAL,
-                accessGranted = true,
-                externalStorageMounted = true,
-            )
-        )
-        assertTrue(
-            ModelStorage.shouldUseDownloadsDir(
-                requestedMode = ModelPrefsStore.MODEL_STORAGE_MODE_DOWNLOADS,
-                accessGranted = true,
-                externalStorageMounted = true,
-            )
-        )
-        assertFalse(
-            "Missing storage permission must fall back to internal storage",
-            ModelStorage.shouldUseDownloadsDir(
-                requestedMode = ModelPrefsStore.MODEL_STORAGE_MODE_DOWNLOADS,
-                accessGranted = false,
-                externalStorageMounted = true,
-            )
-        )
-        assertFalse(
-            "Unmounted external storage must fall back to internal storage",
-            ModelStorage.shouldUseDownloadsDir(
-                requestedMode = ModelPrefsStore.MODEL_STORAGE_MODE_DOWNLOADS,
-                accessGranted = true,
-                externalStorageMounted = false,
-            )
-        )
     }
 
     @Test

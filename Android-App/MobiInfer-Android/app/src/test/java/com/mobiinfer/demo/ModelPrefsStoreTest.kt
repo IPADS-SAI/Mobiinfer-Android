@@ -106,27 +106,6 @@ class ModelPrefsStoreTest {
         assertEquals("image_max_slice_nums", ModelPrefsStore.KEY_IMAGE_MAX_SLICE)
         assertEquals("image_scale_factor", ModelPrefsStore.KEY_IMAGE_SCALE_FACTOR)
         assertEquals("image_extra_owner", ModelPrefsStore.KEY_SHARED_EXTRA)
-        assertEquals("model_storage_mode", ModelPrefsStore.KEY_MODEL_STORAGE_MODE)
-    }
-
-    @Test
-    fun modelStorageModeDefaultsToInternalAndNormalizesUnknownValues() {
-        val prefs = FakeSharedPreferences()
-        assertEquals(
-            ModelPrefsStore.MODEL_STORAGE_MODE_INTERNAL,
-            ModelPrefsStore.getModelStorageMode(prefs)
-        )
-        ModelPrefsStore.setModelStorageMode(prefs, ModelPrefsStore.MODEL_STORAGE_MODE_DOWNLOADS)
-        assertEquals("downloads", prefs.data[ModelPrefsStore.KEY_MODEL_STORAGE_MODE])
-        assertEquals(
-            ModelPrefsStore.MODEL_STORAGE_MODE_DOWNLOADS,
-            ModelPrefsStore.getModelStorageMode(prefs)
-        )
-        prefs.data[ModelPrefsStore.KEY_MODEL_STORAGE_MODE] = "unexpected"
-        assertEquals(
-            ModelPrefsStore.MODEL_STORAGE_MODE_INTERNAL,
-            ModelPrefsStore.getModelStorageMode(prefs)
-        )
     }
 
     @Test

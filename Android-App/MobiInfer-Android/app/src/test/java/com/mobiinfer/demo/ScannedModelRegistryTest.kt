@@ -1,6 +1,5 @@
 package com.mobiinfer.demo
 
-import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.file.Files
 import org.junit.Assert.assertEquals
@@ -349,13 +348,18 @@ class ScannedModelRegistryTest {
 
             val layer1 = File(bundleDir, "experts-htp-tiled/layer_001.bin")
             val layer1Size = layer1.length()
+            val layer1Time = layer1.lastModified()
             assertTrue(layer1.delete())
             assertFalse(ModelStorage.localModelsExistInRoot(root, bundle))
             assertEquals(layer1, ModelStorage.missingExpertFile(bundleDir, bundle))
             assertTrue(ModelStorage.bundlePayloadBytes(bundleDir, bundle) < fullBytes)
 
             layer1.writeBytes(ByteArray(layer1Size.toInt().coerceAtLeast(1)) { 1 })
-            assertTrue(ModelStorage.localModelsExistInRoot(root, bundle))
+            assertTrue(layer1.setLastModified(layer1Time + 5000L))
+            // Replacing a shard invalidates the old registration, even at the same size.
+            assertFalse(ModelStorage.localModelsExistInRoot(root, bundle))
+            val refreshed = ScannedModelRegistry.scanRoot(root).single()
+            assertTrue(ModelStorage.localModelsExistInRoot(root, refreshed))
         } finally {
             root.deleteRecursively()
         }
@@ -529,74 +533,6 @@ class ScannedModelRegistryTest {
         for (i in 0 until layerCount) {
             File(expertsDir, "layer_%03d.bin".format(java.util.Locale.ROOT, i))
                 .writeBytes(byteArrayOf(i.toByte(), 1, 2, 3))
-        }
-    }
-
-    /** Tiny little-endian GGUF v3 header/metadata writer for unit tests. */
-    private class GgufBuilder {
-        private val kvs = ArrayList<(ByteArrayOutputStream) -> Unit>()
-
-        fun addString(key: String, value: String) = apply {
-            kvs += { out ->
-                writeString(out, key)
-                writeUInt32(out, 8u)
-                writeString(out, value)
-            }
-        }
-
-        fun addStringArray(key: String, values: List<String>) = apply {
-            kvs += { out ->
-                writeString(out, key)
-                writeUInt32(out, 9u)
-                writeUInt32(out, 8u)
-                writeUInt64(out, values.size.toLong())
-                for (value in values) writeString(out, value)
-            }
-        }
-
-        fun addUint32(key: String, value: UInt) = apply {
-            kvs += { out ->
-                writeString(out, key)
-                writeUInt32(out, 4u)
-                writeUInt32(out, value)
-            }
-        }
-
-        fun addInt64(key: String, value: Long) = apply {
-            kvs += { out ->
-                writeString(out, key)
-                writeUInt32(out, 11u)
-                writeUInt64(out, value)
-            }
-        }
-
-        fun build(): ByteArray {
-            val out = ByteArrayOutputStream()
-            out.write("GGUF".toByteArray(Charsets.US_ASCII))
-            writeUInt32(out, 3u)
-            writeUInt64(out, 0L)
-            writeUInt64(out, kvs.size.toLong())
-            for (kv in kvs) kv(out)
-            return out.toByteArray()
-        }
-
-        private fun writeString(out: ByteArrayOutputStream, value: String) {
-            val bytes = value.toByteArray(Charsets.UTF_8)
-            writeUInt64(out, bytes.size.toLong())
-            out.write(bytes)
-        }
-
-        private fun writeUInt32(out: ByteArrayOutputStream, value: UInt) {
-            out.write((value and 0xFFu).toInt())
-            out.write(((value shr 8) and 0xFFu).toInt())
-            out.write(((value shr 16) and 0xFFu).toInt())
-            out.write(((value shr 24) and 0xFFu).toInt())
-        }
-
-        private fun writeUInt64(out: ByteArrayOutputStream, value: Long) {
-            for (shift in 0 until 8) {
-                out.write(((value shr (shift * 8)) and 0xFFL).toInt())
-            }
         }
     }
 }

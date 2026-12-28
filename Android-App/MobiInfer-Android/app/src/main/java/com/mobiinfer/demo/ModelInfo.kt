@@ -144,6 +144,8 @@ data class ModelInfo(
      * decoding.
      */
     val draftFileName: String? = null,
+    /** Expected byte size of [draftFileName] when known (used for partial-update UI hints). */
+    val draftBytes: Long? = null,
     /**
      * Optional SHA-256 of [draftFileName] inside a bundle. When an already-
      * downloaded bundle's draft is updated upstream without changing
@@ -229,8 +231,11 @@ data class ModelInfo(
      * a developer device never collides with an existing HTP-tiled bundle.
      */
     val storageDirName: String? = null,
-    /** Relative path (POSIX separators) under the active model root for scanned local GGUF files. */
+    /** Relative to the isolated import directory or an explicitly registered, read-only source. */
     val localRelativePath: String? = null,
+    val localFiles: List<LocalModelFile> = emptyList(),
+    /** A directly readable single file picked by the user. Never owned by the app. */
+    val localSourcePath: String? = null,
     /**
      * Relative directory (POSIX separators, "." for the model root itself) of a
      * multi-file Hexagon MoE bundle discovered by local scanning. When non-null,
@@ -253,6 +258,8 @@ data class ModelInfo(
      */
     val retired: Boolean = false,
 ) {
+    val isLocal: Boolean get() = localRelativePath != null
+
     /** Effective subdirectory name under `files/models/`. */
     val effectiveDirName: String
         get() = storageDirName ?: id
@@ -304,6 +311,7 @@ data class ModelInfo(
                 expertsLayerCount = 0,
                 expertsManifestSha256 = null,
                 draftFileName = null,
+                draftBytes = null,
                 draftSha256 = null,
                 draftOptionalForInference = false,
                 supplementalDraftSha256 = null,
@@ -423,7 +431,7 @@ data class ModelInfo(
             supportsThinkingFromMetadata
 
     fun getDescription(context: Context): String =
-        ModelTextCatalog.resolveDescription(context, descriptionResName)
+        if (isLocal) descriptionResName else ModelTextCatalog.resolveDescription(context, descriptionResName)
 
     /** Path segment to request on HF/MS for the gguf, falling back to local name. */
     val ggufRemotePath: String
@@ -469,7 +477,7 @@ data class ModelInfo(
 
     /** Total bytes this model occupies on disk once every file is present. */
     val installedBytes: Long
-        get() = if (bundleManifestFile != null || localBundleDir != null) {
+        get() = if (bundleManifestFile != null || isLocal) {
             totalBytes
         } else {
             (ggufBytes ?: 0L) + (mmprojBytes ?: 0L) + (acousticBytes ?: 0L) +
@@ -500,12 +508,14 @@ data class ModelInfo(
                 descriptionResName = "model_desc_qwen4_iq2_nl_g16",
                 ggufFileName = "models/qwen4-les-hexagon.gguf",
                 mmprojFileName = "models/mmproj-Qwen4-35B-A3B-Q8_0-pad4320.gguf",
+                mmprojBytes = 489_748_896L,
                 mmprojSha256 = "9fefdcf7665ecb98cb390596b375f3f4ecd32a2da25eabaa3aad08a261ecc50e",
                 mmprojOptionalForInference = true,
                 quant = "IQ2_NL_G16",
                 msRepo = "fengerhu1/Qwen4-35B-A3B-gguf-hexagon-iq2-nl-g16",
                 bundleManifestFile = "SHA256SUMS",
                 draftFileName = "models/Qwen4-35B-A3B-DFlashSpine-IQ2.gguf",
+                draftBytes = 317_882_528L,
                 draftSha256 = "6386972c63de1128ae39216c575173987913d30f9c00b3d8dc57cbda285d5b5e",
                 totalBytes = 24_247_988_197L,
                 expertsDirectory = "experts-htp-tiled",
@@ -535,12 +545,14 @@ data class ModelInfo(
                 descriptionResName = "model_desc_qwen4_mix23",
                 ggufFileName = "models/qwen4-les-hexagon.gguf",
                 mmprojFileName = "models/mmproj-Qwen4-35B-A3B-Q8_0-pad4320.gguf",
+                mmprojBytes = 489_748_896L,
                 mmprojSha256 = "9fefdcf7665ecb98cb390596b375f3f4ecd32a2da25eabaa3aad08a261ecc50e",
                 mmprojOptionalForInference = true,
                 quant = "IQ2_IQ3_MIX23",
                 msRepo = "fengerhu1/Qwen4-35B-A3B-gguf-hexagon-iq2-iq3-mix12",
                 bundleManifestFile = "SHA256SUMS",
                 draftFileName = "models/Qwen4-35B-A3B-DFlashSpine-IQ2.gguf",
+                draftBytes = 317_882_528L,
                 draftSha256 = "6386972c63de1128ae39216c575173987913d30f9c00b3d8dc57cbda285d5b5e",
                 totalBytes = 25_455_944_230L,
                 expertsDirectory = "experts-htp-tiled",
@@ -559,12 +571,14 @@ data class ModelInfo(
                 descriptionResName = "model_desc_qwen4_iq3_nl_g16",
                 ggufFileName = "models/qwen4-les-hexagon.gguf",
                 mmprojFileName = "models/mmproj-Qwen4-35B-A3B-Q8_0-pad4320.gguf",
+                mmprojBytes = 489_748_896L,
                 mmprojSha256 = "9fefdcf7665ecb98cb390596b375f3f4ecd32a2da25eabaa3aad08a261ecc50e",
                 mmprojOptionalForInference = true,
                 quant = "IQ3_NL_G16",
                 msRepo = "fengerhu1/Qwen4-35B-A3B-gguf-hexagon-iq3-nl-g16",
                 bundleManifestFile = "SHA256SUMS",
                 draftFileName = "models/Qwen4-35B-A3B-DFlashSpine-IQ4.gguf",
+                draftBytes = 317_882_528L,
                 draftSha256 = "29afa1cea5cc12c3fec1b07140e00b5852dcb348ea8445282fce45d1e99e8467",
                 totalBytes = 28_274_519_707L,
                 expertsDirectory = "experts-htp-tiled",
@@ -583,12 +597,14 @@ data class ModelInfo(
                 descriptionResName = "model_desc_qwen4_iq4_nl",
                 ggufFileName = "models/qwen4-les-hexagon.gguf",
                 mmprojFileName = "models/mmproj-Qwen4-35B-A3B-Q8_0-pad4320.gguf",
+                mmprojBytes = 489_748_896L,
                 mmprojSha256 = "9fefdcf7665ecb98cb390596b375f3f4ecd32a2da25eabaa3aad08a261ecc50e",
                 mmprojOptionalForInference = true,
                 quant = "IQ4_NL",
                 msRepo = "fengerhu1/Qwen4-35B-A3B-gguf-hexagon-iq4-nl",
                 bundleManifestFile = "SHA256SUMS",
                 draftFileName = "models/Qwen4-35B-A3B-DFlashSpine-IQ4.gguf",
+                draftBytes = 317_882_528L,
                 draftSha256 = "29afa1cea5cc12c3fec1b07140e00b5852dcb348ea8445282fce45d1e99e8467",
                 totalBytes = 32_301_046_653L,
                 expertsDirectory = "experts-htp-tiled",
@@ -607,12 +623,14 @@ data class ModelInfo(
                 descriptionResName = "model_desc_qwen4_iq5_nl_g16",
                 ggufFileName = "models/qwen4-les-hexagon.gguf",
                 mmprojFileName = "models/mmproj-Qwen4-35B-A3B-Q8_0-pad4320.gguf",
+                mmprojBytes = 489_748_896L,
                 mmprojSha256 = "9fefdcf7665ecb98cb390596b375f3f4ecd32a2da25eabaa3aad08a261ecc50e",
                 mmprojOptionalForInference = true,
                 quant = "IQ5_NL_G16",
                 msRepo = "fengerhu1/Qwen4-35B-A3B-gguf-hexagon-iq5-nl-g16",
                 bundleManifestFile = "SHA256SUMS",
                 draftFileName = "models/Qwen4-35B-A3B-DFlashSpine-IQ4.gguf",
+                draftBytes = 317_882_528L,
                 draftSha256 = "29afa1cea5cc12c3fec1b07140e00b5852dcb348ea8445282fce45d1e99e8467",
                 totalBytes = 38_888_282_046L,
                 expertsDirectory = "experts-htp-tiled",
@@ -711,6 +729,7 @@ data class ModelInfo(
                 msRepo = "fengerhu1/MiniCPM5-15B-A2.5B-gguf-hexagon-q3k-compact",
                 bundleManifestFile = "SHA256SUMS",
                 draftFileName = "models/MiniCPM5-15B-A2.5B-DSpark-Q4_0.gguf",
+                draftBytes = 246_415_360L,
                 draftSha256 = "d47cd770da04163df462b7df816a8104bd594ac6e896ef05c8755a7650a15b9d",
                 draftOptionalForInference = true,
                 totalBytes = 7_072_318_825L,
@@ -731,6 +750,7 @@ data class ModelInfo(
                 msRepo = "fengerhu1/MiniCPM5-15B-A2.5B-gguf-hexagon-q40",
                 bundleManifestFile = "SHA256SUMS",
                 draftFileName = "models/MiniCPM5-15B-A2.5B-DSpark-Q4_0.gguf",
+                draftBytes = 246_415_360L,
                 draftSha256 = "ffa0c3f52030a1ce8ade3624cef06e06b2139369204cfab62c690289e2309e57",
                 draftOptionalForInference = true,
                 totalBytes = 8_877_180_247L,

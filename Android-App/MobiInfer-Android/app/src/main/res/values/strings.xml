@@ -1,4 +1,4 @@
-<resources>
+<resources xmlns:tools="http://schemas.android.com/tools" tools:locale="en">
     <string name="htp_probe_crashed_fallback">Previous NPU probe crashed; fell back to GPU/CPU</string>
     <string name="local_api_title">Local API Server (Experimental)</string>
     <string name="local_api_port_hint">Port (1024–65535, default 8080)</string>
@@ -143,6 +143,11 @@
     <string name="metric_prefill">Prefill %.1f tok/s</string>
     <string name="metric_decode">Decode %.1f tok/s</string>
     <string name="metric_total">Total %1$s</string>
+    <string name="metric_prefill_tokens">Prefill: %1$d tokens</string>
+    <string name="metric_decode_tokens">Decode: %1$d tokens</string>
+    <string name="metric_context_folded_saved">✦ Context auto-compacted (~%1$d tokens saved)</string>
+    <string name="context_folding_in_progress">Compacting context…</string>
+    <string name="context_folding_done_prefilling">Context compacted (~%1$d tokens saved) · Reading…</string>
     <string name="metric_separator"> · </string>
     <string name="image_desc">Image</string>
     <string name="clear_chat">Clear Chat</string>
@@ -236,6 +241,17 @@
     <string name="download_complete_status">Download complete! Tap Load Model</string>
     <string name="download_complete_toast">Download complete!</string>
     <string name="download_cancelled">Download cancelled</string>
+    <string name="download_cancel_task">Cancel download</string>
+    <string name="download_stop_dialog_title">Cancel the download for %1$s?</string>
+    <string name="download_stop_back">Go back</string>
+    <string name="download_discard_task_message">The files from this download will be deleted. Installed model files will be kept.</string>
+    <string name="download_discard_task_files">Delete files from this download</string>
+    <string name="model_download_discarding">Deleting files from this download…</string>
+    <string name="model_download_installing">Installing model files…</string>
+    <string name="model_download_stopping">Stopping download…</string>
+    <string name="model_download_discard_failed">Could not delete all files from this download</string>
+    <string name="model_download_discarded">Files from this download deleted</string>
+    <string name="model_delete_residual_files">Some model files could not be deleted</string>
     <string name="download_failed">Download failed: %1$s</string>
     <string name="toast_notification_denied">Notification permission denied. Download will continue, but you won\'t see progress notifications.</string>
     <string name="delete_dialog_title">Delete Model Files</string>
@@ -405,7 +421,13 @@
     <string name="model_retired_incomplete_state">Deprecated · Incomplete files (delete to free space)</string>
     <string name="model_retired_incomplete_toast">This deprecated model has incomplete local files. Tap Delete to reclaim space.</string>
     <string name="model_retired_download_disabled">This model tier has been retired and can no longer be downloaded. Switch to a Pure-NPU tier or delete old files to free space.</string>
-    <string name="model_update_available_state">Legacy weights ready (update or delete)</string>
+    <string name="model_update_available_state">Update available</string>
+    <string name="model_update_component_draft">draft model</string>
+    <string name="model_update_component_vision">vision module</string>
+    <string name="model_update_component_experts">expert weights</string>
+    <string name="model_update_component_separator">", "</string>
+    <string name="model_update_available_components">Update %1$s</string>
+    <string name="model_update_available_components_size">Update %1$s · %2$s</string>
     <string name="model_update_confirm">Update</string>
     <string name="model_not_downloaded_hint">This model is not downloaded yet; you will be prompted when sending</string>
     <string name="advanced_settings">Advanced settings</string>
@@ -563,6 +585,7 @@
     <string name="image_param_seed_use_last">Use the last seed (%1$d)</string>
     <string name="image_result_seed">seed %1$d</string>
     <string name="config_reload_for_prompt">The image tool setting changed; the language model reloads on your next message.</string>
+    <string name="config_reload_for_tools">Tool settings changed; the language model reloads on your next message.</string>
     <string name="tool_download_image_model_short">Downloading image model %1$s</string>
     <string name="image_model_download_failed">The image model download did not finish</string>
     <string name="image_model_paused_hint">Image model download is paused; tap Resume to continue</string>
@@ -656,6 +679,31 @@
     <string name="kv_snapshot_enabled_toast">Long-document KV snapshot cache enabled (active immediately)</string>
     <string name="kv_snapshot_disabled_toast">Long-document KV snapshot cache disabled (active immediately)</string>
 
+    <!-- Multi-turn & Tool-Output Context Folding -->
+    <string name="context_folding_title">Smart Context Folding</string>
+    <string name="context_folding_toggle">Enable smart context folding</string>
+    <string name="context_folding_description">Automatically compacts older web-search/tool outputs and folds distant middle turns when nearing context capacity, keeping the system prompt, recent turns, and current message verbatim to speed up Prefill and prevent overflow. On by default.</string>
+    <string name="context_folding_enabled_toast">Smart context folding enabled (active on next turn)</string>
+    <string name="context_folding_disabled_toast">Smart context folding disabled (active on next turn)</string>
+
+    <!-- KV Cache Precision Selector -->
+    <string name="kv_cache_precision_title">KV Cache Precision</string>
+    <string name="kv_cache_precision_description">Choose KV cache quantization precision. Auto uses F16 for short chats and Q8_0 for long context; changes apply after model reload.</string>
+    <string name="kv_cache_precision_auto">Auto</string>
+    <string name="kv_cache_precision_f16">F16</string>
+    <string name="kv_cache_precision_q8">Q8_0</string>
+    <string name="kv_cache_precision_tq4_short">TQ4_0 Exp</string>
+    <string name="kv_cache_precision_tq4_full">TQ4_0 (Experimental)</string>
+    <string name="kv_cache_precision_tq4_hint">Experimental TurboQuant 4-bit rotated KV cache (~75% less KV RAM vs F16). Supported on models with 128-aligned head dim (e.g. Qwen4, Qwen3.5, MiniCPM5).</string>
+    <string name="kv_cache_precision_changed_toast">KV cache set to %1$s (applies on next reload)</string>
+
+    <!-- Per-Message Metrics Summary (Line 2) -->
+    <string name="diag_footer_ram_delta">Peak RAM %1$s</string>
+    <string name="diag_footer_rss_fallback">Peak RAM %1$s</string>
+    <string name="diag_footer_context">Context %1$s / %2$s (%3$d%%)</string>
+    <string name="diag_footer_n_ctx">n_ctx %1$s</string>
+    <string name="diag_footer_n_ctx_clamped">n_ctx %1$s (req %2$s)</string>
+
     <!-- Share-sheet (ACTION_SEND) import -->
     <string name="share_text_imported_toast">Imported shared text into chat input</string>
     <string name="share_text_truncated_toast">Shared text was truncated to the safety limit</string>
@@ -708,10 +756,10 @@
     <string name="download_failed_out_of_space">Not enough free storage space. Free up space and try again.</string>
     <string name="clean_incomplete_downloads">Clean Incomplete Downloads</string>
     <string name="clean_incomplete_downloads_busy">A download is currently active. Pause or wait for it to finish first.</string>
-    <string name="clean_incomplete_downloads_empty">No incomplete download temporary files found</string>
+    <string name="clean_incomplete_downloads_empty">No leftover download files or folders to clean</string>
     <string name="clean_incomplete_downloads_confirm_title">Clean Incomplete Downloads</string>
-    <string name="clean_incomplete_downloads_confirm_message">Found %1$d incomplete temporary file(s) using %2$s. Installed models will not be affected. Clean now?</string>
-    <string name="clean_incomplete_downloads_done">Cleaned %1$d temporary file(s), freed %2$s</string>
+    <string name="clean_incomplete_downloads_confirm_message">Found %1$d leftover download items using %2$s. Installed models and files that can be resumed will be kept. Clean now?</string>
+    <string name="clean_incomplete_downloads_done">Removed %1$d leftover download items, freed %2$s</string>
 
     <!-- Orphaned / legacy model storage cleanup -->
     <string name="orphaned_models_title">Legacy unused model files found (%1$s)</string>
@@ -862,20 +910,13 @@
     <string name="role_builtin_writing_tagline">Polishes emails, articles, summaries, and natural CN-EN translation</string>
     <string name="role_builtin_writing_prompt">You are a skilled writing editor and bilingual translator. Polish emails, articles, and summaries for clarity and flow, and produce natural, idiomatic translations without stiff machine phrasing. Preserve the author\'s intent, match the requested tone, and deliver clean output directly without filler.</string>
     <string name="role_builtin_writing_greeting">Paste the text you want to polish or translate and tell me the tone you prefer.</string>
-
-    <string name="delete_dialog_message_local_bundle">Delete local model bundle files for %1$s?\n\nThis removes the bundle\'s main GGUF, expert shard directory, draft model, and vision projector (files outside the bundle are left untouched).\n\nBundle folder: %2$s</string>
-    <string name="model_local_bundle_missing_hint">This local model bundle is not downloaded from the app. Make sure the expert shards (%1$s) and model files are fully copied into %2$s</string>
-    <string name="model_storage_location_title">Model storage directory</string>
-    <string name="model_storage_location_description">Uses app-private storage by default. Switch to public Download/models to place GGUF files directly via USB or a file manager. The app automatically scans the active model directory recursively for all standalone GGUF files (skipping helper files such as mmproj) and lists them as local models; Android 11+ requires “All files access”. Reload models after switching; existing files are not migrated automatically.</string>
-    <string name="model_storage_location_change">Change</string>
-    <string name="model_storage_location_dialog_title">Choose model storage directory</string>
-    <string name="model_storage_location_internal">App-private storage</string>
-    <string name="model_storage_location_downloads">Public Download/models</string>
-    <string name="model_storage_location_current_format">Current: %1$s\n%2$s</string>
-    <string name="model_storage_location_switched">Switched to %1$s, refreshing model list</string>
-    <string name="model_storage_location_permission_denied">Storage access not granted; staying on app-private storage</string>
-    <string name="model_storage_location_permission_required">Grant “All files access” to use public Download/models</string>
-    <string name="model_storage_location_current_fallback_format">Current: %1$s (All files access is not granted, so the public Download/models directory cannot be read)\n%2$s</string>
-    <string name="model_storage_location_unavailable">External storage is unavailable; cannot switch to public Download/models</string>
-    <string name="model_local_gguf_missing_hint">This local model entry has no online download. Put %1$s in %2$s</string>
+    <string name="thermal_critical_unload_notice">Device temperature is critical. Model unloaded to protect hardware; it will reload automatically on your next message.</string>
+    <string name="model_option_text">Text</string>
+    <string name="model_option_vision">Text &amp; images</string>
+    <string name="model_option_image_generation">Image generation</string>
+    <string name="model_option_video">Video understanding</string>
+    <string name="model_option_video_unavailable">Video unavailable</string>
+    <string name="model_option_speech">Speech synthesis</string>
+    <string name="model_option_not_downloaded">Not downloaded</string>
+    <string name="model_option_current">Current model</string>
 </resources>

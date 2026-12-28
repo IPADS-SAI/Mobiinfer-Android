@@ -322,14 +322,10 @@ static size_t ggml_backend_meta_buffer_type_get_alloc_size(ggml_backend_buffer_t
     return max_alloc_size;
 }
 
-static bool ggml_backend_meta_buffer_type_is_host(ggml_backend_buffer_type_t buft) {
-    const size_t n_simple_bufts = ggml_backend_meta_buft_n_bufts(buft);
-    for (size_t i = 0; i < n_simple_bufts; i++) {
-        if (!ggml_backend_buft_is_host(ggml_backend_meta_buft_simple_buft(buft, i))) {
-            return false;
-        }
-    }
-    return true;
+static bool ggml_backend_meta_buffer_type_is_host(ggml_backend_buffer_type_t /*buft*/) {
+    // Even when all underlying slices are on CPU, a Meta tensor has a
+    // placeholder data pointer. Only the per-device tensors own storage.
+    return false;
 }
 
 static const struct ggml_backend_buffer_type_i ggml_backend_meta_buffer_type_iface = {
@@ -634,7 +630,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
                     for (; dim <= src_ss[0].axis; dim++) {
                         base_ne_in[0] *= tensor->src[0]->ne[dim];
                     }
-                    for (; dim <= GGML_MAX_DIMS; dim++) {
+                    for (; dim < GGML_MAX_DIMS; dim++) {
                         base_ne_in.push_back(base_ne_in.back() * tensor->src[0]->ne[dim]);
                     }
                 }

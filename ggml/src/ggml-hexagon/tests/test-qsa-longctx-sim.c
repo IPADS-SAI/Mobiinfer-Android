@@ -818,6 +818,14 @@ static void run_bulk4_get_rows_case(
     dma_check_balanced(label);
     CHECK(rc == HTP_STATUS_OK, "%s: op_get_rows rc=%d", label, rc);
 
+    // The per-index DDR path produces identical values. Check the transfer
+    // count so these bulk gather cases cannot silently exercise that path.
+    uint32_t dma_ops = 0;
+    for (uint32_t i = 0; i < g_ctx.n_hvx; ++i) {
+        dma_ops += g_dma[i].tail;
+    }
+    CHECK(dma_ops < total_tasks, "%s: %u DMAs for %u indices", label, (unsigned) dma_ops, (unsigned) total_tasks);
+
     uint32_t mism = 0;
     for (size_t i = 0; i < dst_elems; ++i) {
         if (dst[i] != ref[i]) {

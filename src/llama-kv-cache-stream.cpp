@@ -266,9 +266,9 @@ size_t llama_kv_cache::enable_flash_streaming(const std::string & backing_path) 
     cfg.unlink_on_open     = true;
     cfg.unlink_on_close    = true;
     // Match interleaved block granularity to fine-grained QSA compression ratios (e.g. Qwen4 r=4):
-    // 64-token blocks (68 KiB) cause 16x read amplification on scattered r=4 QSA gathers and blow
-    // up the 10-layer working set (~238 MiB > 96 MiB LRU -> 0% thrashing); 8-token blocks (8.5 KiB
-    // RAM / 12 KiB aligned on disk) cut read amp 5.7x and fit ~2.2-3x inside the 96 MiB LRU!
+    // 64-token blocks (68 KiB Q8_0 / 52 KiB K8V4 / 36 KiB Q4_0 & TQ4+TQ4 / 32 KiB TQ4+TQ3, all 4 KiB-aligned)
+    // cause 16x read amplification on scattered r=4 QSA gathers; 8-token blocks (12 KiB Q8_0 / 8 KiB K8V4,
+    // Q4_0, TQ4+TQ4 / 4 KiB single-page TQ4+TQ3 on disk) cut read amp and fit cleanly in LRU.
     uint32_t min_qsa_r = 0;
     for (const auto & layer : layers) {
         const uint32_t il = layer.il;
@@ -735,7 +735,7 @@ void llama_kv_cache::stream_begin_ubatch(
         uint32_t          n_live_before,
         const ggml_cgraph * gf,
         uint32_t          ubatch_n_tokens,
-        uint32_t          qsa_min_tokens,
+        bool              qsa_stream_topk,
         const llama_hparams & hp) {
     stream_io_error = false;
     stream_active_n_live_before   = n_live_before;
@@ -768,11 +768,11 @@ void llama_kv_cache::stream_begin_ubatch(
     }
 
     // Mode B2 (QSA Block-Sparse Top-K Gather): active for decode (B=1), speculative verify (B>1),
-    // AND long-context prefill (ubatch>1) whenever live history exceeds qsa_min_tokens and the built
+    // AND long-context prefill (ubatch>1) whenever live history exceeds the configured threshold and the built
     // graph contains "indexer_top_k-<il>" for layer il. Reading only the union of top-k historical
     // cells avoids O(N^2) multi-terabyte dense sweeps across 16K..1M prefill and keeps host staging
     // bounded to <= 34 MiB instead of 2.13 GiB.
-    if (ubatch_n_tokens >= 1 && n_live_before > qsa_min_tokens && gf != nullptr) {
+    if (qsa_stream_topk && gf != nullptr) {
         constexpr const char * kPrefix = "indexer_top_k-";
         constexpr size_t kPrefixLen = 14;
         auto * gf_mut = const_cast<ggml_cgraph *>(gf);

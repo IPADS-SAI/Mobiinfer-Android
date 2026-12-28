@@ -3,9 +3,7 @@ package com.mobiinfer.demo
 import android.content.Context.INPUT_METHOD_SERVICE
 import android.util.Log
 import android.view.View
-import android.view.ViewGroup
 import android.view.inputmethod.InputMethodManager
-import android.widget.ArrayAdapter
 import android.widget.ListPopupWindow
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
@@ -23,6 +21,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import kotlin.math.roundToInt
 
 /**
  * Coordinates lazy chat model loading, inline load-then-send flows, system
@@ -93,9 +92,33 @@ internal class ChatModelSessionCoordinator(
 
     private var hasAutoLoaded: Boolean = false
     private var activeModelSelectorPopup: ListPopupWindow? = null
+    private var modelSelectorJob: Job? = null
+
+    internal enum class ToolPromptReloadReason {
+        NONE,
+        IMAGE_TOOL_ONLY,
+        AGENT_TOOLS,
+    }
 
     companion object {
         private const val TAG = "MainActivity"
+
+        internal fun resolveToolPromptReloadReason(
+            includeToolPromptCheck: Boolean,
+            appliedImageTool: Boolean?,
+            currentImageTool: Boolean,
+            appliedAgentFingerprint: String?,
+            currentAgentFingerprint: String,
+        ): ToolPromptReloadReason {
+            if (!includeToolPromptCheck) return ToolPromptReloadReason.NONE
+            val imageToolStale = appliedImageTool != null && appliedImageTool != currentImageTool
+            val agentPromptStale = appliedAgentFingerprint != null && appliedAgentFingerprint != currentAgentFingerprint
+            return when {
+                agentPromptStale -> ToolPromptReloadReason.AGENT_TOOLS
+                imageToolStale -> ToolPromptReloadReason.IMAGE_TOOL_ONLY
+                else -> ToolPromptReloadReason.NONE
+            }
+        }
 
         internal fun isToolPromptStale(
             includeToolPromptCheck: Boolean,
@@ -103,12 +126,13 @@ internal class ChatModelSessionCoordinator(
             currentImageTool: Boolean,
             appliedAgentFingerprint: String?,
             currentAgentFingerprint: String,
-        ): Boolean {
-            if (!includeToolPromptCheck) return false
-            val imageToolStale = appliedImageTool != null && appliedImageTool != currentImageTool
-            val agentPromptStale = appliedAgentFingerprint != null && appliedAgentFingerprint != currentAgentFingerprint
-            return imageToolStale || agentPromptStale
-        }
+        ): Boolean = resolveToolPromptReloadReason(
+            includeToolPromptCheck = includeToolPromptCheck,
+            appliedImageTool = appliedImageTool,
+            currentImageTool = currentImageTool,
+            appliedAgentFingerprint = appliedAgentFingerprint,
+            currentAgentFingerprint = currentAgentFingerprint,
+        ) != ToolPromptReloadReason.NONE
     }
 
     fun resetAppliedPromptFingerprints() {
@@ -215,27 +239,50 @@ internal class ChatModelSessionCoordinator(
     }
 
     fun showModelSelector(anchorView: View) {
-        val models = ModelInfo.availableModelsFor(LlamaEngine.getActiveBackend())
-        val selectedId = LlamaEngine.getSelectedModel(activity).id
-        val labels = models.map { it.displayName }
+        modelSelectorJob?.cancel()
+        activeModelSelectorPopup?.dismiss()
+        modelSelectorJob = activity.lifecycleScope.launch {
+            try {
+                LlamaEngine.awaitBackendProbed()
+            } catch (error: IllegalStateException) {
+                Log.w(TAG, "Using the fallback catalog for the model selector", error)
+            }
+            val backend = LlamaEngine.getActiveBackend()
+            val residentId = LlamaEngine.loadedModelId.takeIf { isEngineInitialized() && isModelReady() }
+            val residentVision = residentId != null && engineProvider().isVisionSupported
+            val residentVideo = residentVision && engineProvider().isVideoUnderstandingSupported
+            val context = activity.applicationContext
+            val choices = withContext(Dispatchers.IO) {
+                chatModelChoices(
+                    // The same completeness check filters retired tiers and ranks the visible rows.
+                    models = ModelInfo.availableModelsFor(backend) { true },
+                    isInstalled = { LlamaEngine.modelsExist(context, it) },
+                    hasDiskVision = { LlamaEngine.hasVisionSupport(context, it) },
+                    residentModelId = residentId,
+                    residentVision = residentVision,
+                    residentVideo = residentVideo,
+                )
+            }
+            if (!anchorView.isAttachedToWindow || !isActivityResumed() || activity.isFinishing) return@launch
+            showModelChoices(anchorView, choices)
+        }
+    }
+
+    private fun showModelChoices(anchorView: View, choices: List<ChatModelChoice>) {
+        if (choices.isEmpty()) return
         val popup = ListPopupWindow(activity)
         popup.anchorView = anchorView
-        val popupAdapter = object : ArrayAdapter<String>(
-            activity, R.layout.item_model_option, R.id.tv_option_text, labels
-        ) {
-            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
-                val view = super.getView(position, convertView, parent)
-                view.findViewById<View>(R.id.iv_option_check).visibility =
-                    if (models[position].id == selectedId) View.VISIBLE else View.INVISIBLE
-                return view
-            }
-        }
+        val popupAdapter = ChatModelChoiceAdapter(activity, choices, LlamaEngine.getSelectedModel(activity).id)
         popup.setAdapter(popupAdapter)
         popup.isModal = true
-        popup.width = (activity.resources.displayMetrics.widthPixels * 0.8f).toInt()
+        val density = anchorView.resources.displayMetrics.density
+        val availableWidth = (anchorView.width - (24 * density).roundToInt()).coerceAtLeast(1)
+        popup.width = minOf((480 * density).roundToInt(), availableWidth)
+        popup.horizontalOffset = (anchorView.width - popup.width) / 2
         popup.setOnItemClickListener { _, _, position, _ ->
             popup.dismiss()
-            val model = models[position]
+            val choice = popupAdapter.getItem(position)
+            val model = choice.model
             if (model.id == LlamaEngine.getSelectedModel(activity).id) return@setOnItemClickListener
             if (isEngineInitialized()) {
                 activity.lifecycleScope.launch { engineProvider().stopLocalApi() }
@@ -243,7 +290,7 @@ internal class ChatModelSessionCoordinator(
             LlamaEngine.setSelectedModel(activity, model.id)
             onToolbarModelSelected()
             onUpdateUIForModelType()
-            if (!LlamaEngine.modelsExist(activity, model)) {
+            if (!choice.installed) {
                 Toast.makeText(activity, R.string.model_not_downloaded_hint, Toast.LENGTH_SHORT).show()
             } else if (isModelReady() && LlamaEngine.loadedModelId != model.id) {
                 Toast.makeText(
@@ -253,7 +300,6 @@ internal class ChatModelSessionCoordinator(
                 ).show()
             }
         }
-        activeModelSelectorPopup?.dismiss()
         activeModelSelectorPopup = popup
         popup.setOnDismissListener {
             if (activeModelSelectorPopup === popup) {
@@ -719,6 +765,7 @@ internal class ChatModelSessionCoordinator(
 
     fun onDestroy() {
         detachInlineSend()
+        modelSelectorJob?.cancel()
         activeModelSelectorPopup?.dismiss()
         activeModelSelectorPopup = null
     }

@@ -141,6 +141,11 @@
     <string name="metric_prefill">Prefill %.1f tok/s</string>
     <string name="metric_decode">Decode %.1f tok/s</string>
     <string name="metric_total">总耗时 %1$s</string>
+    <string name="metric_prefill_tokens">Prefill: %1$d tokens</string>
+    <string name="metric_decode_tokens">Decode: %1$d tokens</string>
+    <string name="metric_context_folded_saved">✦ 已自动压缩上下文（省 ~%1$d tokens）</string>
+    <string name="context_folding_in_progress">正在压缩上下文…</string>
+    <string name="context_folding_done_prefilling">上下文已压缩（省 ~%1$d tokens）· 读取中…</string>
     <string name="metric_separator"> · </string>
     <string name="image_desc">图片</string>
     <string name="disclaimer">由 AI 生成，不代表我们的观点。请勿删除此声明。</string>
@@ -235,6 +240,17 @@
     <string name="download_complete_status">下载完成! 请点击加载模型</string>
     <string name="download_complete_toast">下载完成!</string>
     <string name="download_cancelled">已取消下载</string>
+    <string name="download_cancel_task">取消下载</string>
+    <string name="download_stop_dialog_title">取消 %1$s 的下载？</string>
+    <string name="download_stop_back">返回</string>
+    <string name="download_discard_task_message">本次下载的文件将被删除，已安装的模型文件会保留。</string>
+    <string name="download_discard_task_files">删除本次下载的文件</string>
+    <string name="model_download_discarding">正在删除本次下载的文件…</string>
+    <string name="model_download_installing">正在安装模型文件…</string>
+    <string name="model_download_stopping">正在停止下载…</string>
+    <string name="model_download_discard_failed">未能删除本次下载的全部文件</string>
+    <string name="model_download_discarded">本次下载的文件已删除</string>
+    <string name="model_delete_residual_files">部分模型文件未能删除</string>
     <string name="download_failed">下载失败: %1$s</string>
     <string name="toast_notification_denied">未授权通知权限，下载会继续，但你将看不到进度通知</string>
     <string name="delete_dialog_title">删除模型文件</string>
@@ -404,7 +420,13 @@
     <string name="model_retired_incomplete_state">已弃用 · 文件不完整（仅可删除释放空间）</string>
     <string name="model_retired_incomplete_toast">该旧版模型已弃用且本地文件不完整，请点击删除以释放空间</string>
     <string name="model_retired_download_disabled">该模型档位已弃用，不再提供下载；请改用纯 NPU 新档或删除旧文件释放空间</string>
-    <string name="model_update_available_state">旧版权重可用（可更新或删除）</string>
+    <string name="model_update_available_state">有可用更新</string>
+    <string name="model_update_component_draft">草稿模型</string>
+    <string name="model_update_component_vision">视觉组件</string>
+    <string name="model_update_component_experts">专家权重</string>
+    <string name="model_update_component_separator">、</string>
+    <string name="model_update_available_components">可更新%1$s</string>
+    <string name="model_update_available_components_size">可更新%1$s，需下载 %2$s</string>
     <string name="model_update_confirm">更新</string>
     <string name="model_not_downloaded_hint">该模型尚未下载，发送消息时会提示下载</string>
     <string name="advanced_settings">高级设置</string>
@@ -562,6 +584,7 @@
     <string name="image_param_seed_use_last">用上一张的种子（%1$d）</string>
     <string name="image_result_seed">种子 %1$d</string>
     <string name="config_reload_for_prompt">已切换生成图片工具，语言模型将在下次对话时重新加载。</string>
+    <string name="config_reload_for_tools">工具设置已更新，语言模型将在下次对话时重新加载。</string>
     <string name="tool_download_image_model_short">正在下载文生图模型 %1$s</string>
     <string name="image_model_download_failed">文生图模型下载没有完成</string>
     <string name="image_model_paused_hint">文生图模型下载已暂停，点「继续」后再试</string>
@@ -655,6 +678,31 @@
     <string name="kv_snapshot_enabled_toast">已开启长文档 KV 快照秒恢复（立即生效）</string>
     <string name="kv_snapshot_disabled_toast">已关闭长文档 KV 快照秒恢复（立即生效）</string>
 
+    <!-- Multi-turn & Tool-Output Context Folding -->
+    <string name="context_folding_title">智能长对话上下文折叠</string>
+    <string name="context_folding_toggle">启用智能长对话上下文折叠</string>
+    <string name="context_folding_description">自动压缩早期网页搜索与工具输出，并在长对话接近上下文上限时将较早轮次折叠为紧凑摘要，同时完整保留系统提示词、最近几轮对话与当前提问，降低预填充延迟并防止上下文溢出。默认开启。</string>
+    <string name="context_folding_enabled_toast">已开启智能长对话上下文折叠（下轮对话生效）</string>
+    <string name="context_folding_disabled_toast">已关闭智能长对话上下文折叠（下轮对话生效）</string>
+
+    <!-- KV Cache Precision Selector -->
+    <string name="kv_cache_precision_title">KV Cache 精度</string>
+    <string name="kv_cache_precision_description">选择 KV Cache 量化精度。自动模式下短对话用 F16、长上下文自动切 Q8_0；切换后将在下次重载模型时生效。</string>
+    <string name="kv_cache_precision_auto">自动</string>
+    <string name="kv_cache_precision_f16">F16</string>
+    <string name="kv_cache_precision_q8">Q8_0</string>
+    <string name="kv_cache_precision_tq4_short">TQ4_0 实验</string>
+    <string name="kv_cache_precision_tq4_full">TQ4_0（实验性）</string>
+    <string name="kv_cache_precision_tq4_hint">实验性 TurboQuant 4-bit 旋转 KV 量化（相比 F16 节省约 75% KV 内存）。适用于 head_dim 为 128 倍数的模型（如 Qwen4 / Qwen3.5 / MiniCPM5）。</string>
+    <string name="kv_cache_precision_changed_toast">KV Cache 精度已切换为 %1$s（下次重载生效）</string>
+
+    <!-- Per-Message Metrics Summary (Line 2) -->
+    <string name="diag_footer_ram_delta">峰值内存 %1$s</string>
+    <string name="diag_footer_rss_fallback">峰值内存 %1$s</string>
+    <string name="diag_footer_context">上下文 %1$s / %2$s (%3$d%%)</string>
+    <string name="diag_footer_n_ctx">n_ctx %1$s</string>
+    <string name="diag_footer_n_ctx_clamped">n_ctx %1$s（请求 %2$s）</string>
+
     <!-- Share-sheet (ACTION_SEND) import -->
     <string name="share_text_imported_toast">已导入分享的文本内容</string>
     <string name="share_text_truncated_toast">分享的文本过长，已自动截断至安全上限</string>
@@ -707,10 +755,10 @@
     <string name="download_failed_out_of_space">设备存储空间不足，请清理空间后重试</string>
     <string name="clean_incomplete_downloads">清理未完成下载缓存</string>
     <string name="clean_incomplete_downloads_busy">模型正在下载中，请暂停或等待完成后再清理</string>
-    <string name="clean_incomplete_downloads_empty">当前没有未完成的下载临时文件</string>
+    <string name="clean_incomplete_downloads_empty">没有可清理的下载残留</string>
     <string name="clean_incomplete_downloads_confirm_title">清理未完成下载缓存</string>
-    <string name="clean_incomplete_downloads_confirm_message">检测到 %1$d 个未完成的下载临时文件（共 %2$s）。清理不会影响已完整安装的模型，确定清理吗？</string>
-    <string name="clean_incomplete_downloads_done">已清理 %1$d 个临时文件，释放 %2$s</string>
+    <string name="clean_incomplete_downloads_confirm_message">发现 %1$d 项可清理的下载残留（共 %2$s）。已安装模型和可续传文件会保留。确定清理吗？</string>
+    <string name="clean_incomplete_downloads_done">已清理 %1$d 项下载残留，释放 %2$s</string>
 
     <!-- Orphaned / legacy model storage cleanup -->
     <string name="orphaned_models_title">发现旧版残留模型文件（%1$s）</string>
@@ -860,20 +908,13 @@
     <string name="role_builtin_writing_tagline">润色邮件、文章与纪要，中英互译自然流畅无翻译腔</string>
     <string name="role_builtin_writing_prompt">你是一位专业的写作润色与中英翻译编辑。帮助用户改写邮件、文章、总结和汇报，去除生硬的翻译腔与冗余套话，保留原意并根据场景调整语气（正式、自然或简洁）。翻译时优先地道表达，直接给出成品结果，仅在关键处附简短修改说明。</string>
     <string name="role_builtin_writing_greeting">把需要润色或翻译的文字发给我，顺便告诉我期望的语气即可。</string>
-
-    <string name="delete_dialog_message_local_bundle">确定要删除 %1$s 的本地模型包文件吗？\n\n将删除该模型包的主模型 GGUF、专家分片目录、草稿模型与视觉投影文件（不删除包外其他文件）。\n\n模型包目录：%2$s</string>
-    <string name="model_local_bundle_missing_hint">本地模型包不提供在线下载。请确认专家分片（%1$s）和模型文件已完整复制到 %2$s</string>
-    <string name="model_storage_location_title">模型存储目录</string>
-    <string name="model_storage_location_description">默认使用应用内部存储。切换为公共 Download/models 后，可通过 USB 或文件管理器直接放入 GGUF，应用会自动递归扫描当前模型目录下的所有 GGUF（跳过 mmproj 等辅助文件）并加入模型列表；Android 11+ 需要授予“所有文件访问权限”。切换后需重新加载模型，已下载文件不会自动迁移。</string>
-    <string name="model_storage_location_change">更改</string>
-    <string name="model_storage_location_dialog_title">选择模型存储目录</string>
-    <string name="model_storage_location_internal">应用内部存储</string>
-    <string name="model_storage_location_downloads">公共 Download/models</string>
-    <string name="model_storage_location_current_format">当前：%1$s\n%2$s</string>
-    <string name="model_storage_location_switched">已切换至 %1$s，正在刷新模型列表</string>
-    <string name="model_storage_location_permission_denied">未获得存储权限，仍使用应用内部存储</string>
-    <string name="model_storage_location_permission_required">需要授予“所有文件访问权限”才能使用公共 Download/models 目录</string>
-    <string name="model_storage_location_current_fallback_format">当前：%1$s（尚未授予“所有文件访问权限”，无法读取公共 Download/models）\n%2$s</string>
-    <string name="model_storage_location_unavailable">外部存储不可用，无法切换至公共 Download/models</string>
-    <string name="model_local_gguf_missing_hint">本地模型条目不提供在线下载。请将 %1$s 放到 %2$s</string>
+    <string name="thermal_critical_unload_notice">设备温度过高，已自动卸载模型以保护硬件；下次发送消息时将自动重新加载。</string>
+    <string name="model_option_text">文字</string>
+    <string name="model_option_vision">图文</string>
+    <string name="model_option_image_generation">生图</string>
+    <string name="model_option_video">视频理解</string>
+    <string name="model_option_video_unavailable">视频暂不可用</string>
+    <string name="model_option_speech">语音合成</string>
+    <string name="model_option_not_downloaded">未下载</string>
+    <string name="model_option_current">当前模型</string>
 </resources>

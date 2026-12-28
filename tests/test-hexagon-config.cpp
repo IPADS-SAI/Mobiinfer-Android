@@ -3,9 +3,11 @@
 
 #include "ggml-hexagon-config.h"
 #include "ggml-hexagon-skel.h"
+#include "ggml-backend.h"
 
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -86,6 +88,38 @@ void test_arch_defaults() {
     CHECK(s81.find("power=burst") != std::string::npos, "summary includes power=burst");
     CHECK(s81.find("overrides=none") != std::string::npos, "summary includes overrides=none");
     CHECK(s81.find('\n') == std::string::npos, "summary is strictly single-line");
+}
+
+bool set_vulkan_disabled_env(bool disabled) {
+#if defined(_WIN32)
+    return _putenv_s("GGML_DISABLE_VULKAN", disabled ? "1" : "") == 0;
+#else
+    return disabled ? setenv("GGML_DISABLE_VULKAN", "", 1) == 0
+                    : unsetenv("GGML_DISABLE_VULKAN") == 0;
+#endif
+}
+
+void test_vulkan_loading_guards(const char * probe_path) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    CHECK(fs::exists(probe_path, ec) && !ec,
+          "the loadable Vulkan-shaped test backend exists at %s", probe_path);
+    if (ec || !fs::exists(probe_path)) {
+        return;
+    }
+
+    CHECK(set_vulkan_disabled_env(false), "clear GGML_DISABLE_VULKAN");
+    const auto loaded = ggml_backend_load(probe_path);
+    CHECK(loaded != nullptr,
+          "without GGML_DISABLE_VULKAN a real Vulkan-shaped library is attempted");
+    if (loaded != nullptr) {
+        ggml_backend_unload(loaded);
+    }
+
+    CHECK(set_vulkan_disabled_env(true), "set GGML_DISABLE_VULKAN");
+    CHECK(ggml_backend_load(probe_path) == nullptr,
+          "GGML_DISABLE_VULKAN skips a real Vulkan-shaped shared object");
+    CHECK(set_vulkan_disabled_env(false), "clear GGML_DISABLE_VULKAN after test");
 }
 
 void test_arch_override_parsing() {
@@ -478,6 +512,10 @@ void test_fault_injection_env_parsing() {
 
 int main() {
     test_arch_defaults();
+    test_vulkan_loading_guards(TEST_VULKAN_PROBE_PATH);
+#ifdef TEST_VULKAN_PROBE_LINK
+    test_vulkan_loading_guards(TEST_VULKAN_PROBE_LINK);
+#endif
     test_arch_override_parsing();
     test_arch_probe_policy();
     test_valid_overrides();

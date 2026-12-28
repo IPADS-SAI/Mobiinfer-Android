@@ -9,6 +9,7 @@
 #include <limits>
 #include <string>
 #include <vector>
+#include "../../common/ram_tier.h"
 
 #if defined(__aarch64__) && (defined(__linux__) || defined(__ANDROID__))
 #include <asm/hwcap.h>
@@ -20,9 +21,6 @@ namespace imagegen_policy {
 inline constexpr int64_t kMiB                = 1024LL * 1024LL;
 inline constexpr int64_t kGiB                = 1024LL * 1024LL * 1024LL;
 // Matches Android-App/MobiInfer-Android/app/src/main/cpp/moe_memory.h RAM tiers.
-inline constexpr int64_t kRamTier12GbBytes   = 11000000000LL;
-inline constexpr int64_t kRamTier16GbBytes   = 14000000000LL;
-
 // Measured conv2dhmx VAE decode compute buffers at 1024x1024 (and tile sizes):
 //   Untiled 1024x1024: ~2.75 GiB compute buffer -> 8.28 s (4.12x vs 49-tile)
 //   576px, overlap=0.25 (2x2 = 4 tiles):  ~892 MiB -> 10.32 s (3.31x)
@@ -208,10 +206,10 @@ inline ImagegenHexagonEnvPolicy resolve_imagegen_hexagon_env(
         const int64_t parsed_dyn = parse_mbuf_dyn_bytes(out.mbuf);
         out.mbuf_dyn_bytes = parsed_dyn > 0 ? parsed_dyn : default_arch_mbuf_dyn_bytes(hexagon_arch);
     } else if (is_high_vmem_hexagon_arch(hexagon_arch)) {
-        if (phys_ram_bytes >= kRamTier16GbBytes) {
+        if (phys_ram_bytes >= static_cast<int64_t>(mobiinfer::kRamTier16GbBytes)) {
             out.mbuf = "3072M,1536M,6144M";
             out.mbuf_dyn_bytes = 3072LL * kMiB;
-        } else if (phys_ram_bytes >= kRamTier12GbBytes) {
+        } else if (phys_ram_bytes >= static_cast<int64_t>(mobiinfer::kRamTier12GbBytes)) {
             out.mbuf = "1536M,1536M,5120M";
             out.mbuf_dyn_bytes = 1536LL * kMiB;
         } else {

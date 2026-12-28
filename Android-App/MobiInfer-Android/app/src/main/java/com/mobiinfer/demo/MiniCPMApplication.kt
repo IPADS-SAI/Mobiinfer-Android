@@ -1,8 +1,12 @@
 package com.mobiinfer.demo
 
+import android.app.Activity
 import android.app.Application
 import android.content.ComponentCallbacks2
+import android.os.Bundle
 import android.util.Log
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 /**
  * Process-level memory callback entry point.
@@ -12,6 +16,12 @@ import android.util.Log
  * serialized on LlamaEngine's single-threaded dispatcher at safe points.
  */
 class MiniCPMApplication : Application() {
+    private val _isInBackground = MutableStateFlow(false)
+    internal val isInBackground = _isInBackground.asStateFlow()
+    private var visibleModelManagers = 0
+    internal val isModelManagerVisible: Boolean
+        get() = visibleModelManagers > 0
+
     override fun onCreate() {
         super.onCreate()
         LocaleManager.applyOnAppStart(this)
@@ -29,8 +39,38 @@ class MiniCPMApplication : Application() {
         // Persist sanitized uncaught-exception diagnostics so the next launch
         // can ask the user for explicit consent to upload the crash log.
         CrashReportStore.installUncaughtExceptionHandler(this)
-        // Track process-wide foreground/background transitions for image stack idle release.
-        ImageIdleReleaseController.install(this)
+        trackForegroundActivities()
+        // Install HTP / DMA-BUF graceful teardown defense lines (swipe-away,
+        // background idle/trim unload, and thermal critical pre-emptive unload).
+        HtpLifecycleDefenseManager.install(this)
+    }
+
+    private fun trackForegroundActivities() {
+        val tracker = ImageIdleReleaseController.ProcessForegroundTracker(
+            onProcessForeground = {
+                ImageIdleReleaseController.onForeground()
+                _isInBackground.value = false
+            },
+            onProcessBackground = {
+                ImageIdleReleaseController.onBackground()
+                _isInBackground.value = true
+            },
+        )
+        registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
+            override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
+            override fun onActivityStarted(activity: Activity) {
+                if (activity is ModelManagerActivity) visibleModelManagers++
+                tracker.onActivityStarted()
+            }
+            override fun onActivityResumed(activity: Activity) = Unit
+            override fun onActivityPaused(activity: Activity) = Unit
+            override fun onActivityStopped(activity: Activity) {
+                if (activity is ModelManagerActivity) visibleModelManagers--
+                tracker.onActivityStopped(activity.isChangingConfigurations)
+            }
+            override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
+            override fun onActivityDestroyed(activity: Activity) = Unit
+        })
     }
 
     @Suppress("DEPRECATION")
@@ -38,6 +78,7 @@ class MiniCPMApplication : Application() {
         super.onTrimMemory(level)
         MoeMemoryPressure.onTrimMemory(level)
         ImageIdleReleaseController.onTrimMemory(level)
+        HtpLifecycleDefenseManager.onTrimMemory(level)
         if (level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
             level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW
         ) {
@@ -49,6 +90,7 @@ class MiniCPMApplication : Application() {
         super.onLowMemory()
         MoeMemoryPressure.onLowMemory()
         ImageIdleReleaseController.onLowMemory()
+        HtpLifecycleDefenseManager.onLowMemory()
         Log.i(TAG, "onLowMemory enqueued; snapshot=${MoeMemoryPressure.snapshot()}")
     }
 

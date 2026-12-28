@@ -28,11 +28,7 @@
          older devices working without asking for broad storage access. -->
     <uses-permission
         android:name="android.permission.WRITE_EXTERNAL_STORAGE"
-        android:maxSdkVersion="29" />
-    <!-- Optional direct filesystem access to models under public Download/models. -->
-    <uses-permission
-        android:name="android.permission.MANAGE_EXTERNAL_STORAGE"
-        tools:ignore="ScopedStorage" />
+        android:maxSdkVersion="28" />
 
     <!-- Self-update: lets the app hand a downloaded APK to the system installer.
          Android 8+ additionally requires the user to allow "install unknown
@@ -42,7 +38,6 @@
     <application
         android:name=".MiniCPMApplication"
         android:allowBackup="true"
-        android:requestLegacyExternalStorage="true"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:fullBackupContent="@xml/backup_rules"
         android:icon="@mipmap/ic_launcher"
@@ -115,6 +110,15 @@
             android:parentActivityName=".MainActivity"
             android:windowSoftInputMode="adjustResize" />
 
+        <activity
+            android:name=".LinuxShellActivity"
+            android:enabled="@bool/linux_shell_available"
+            tools:targetApi="26"
+            android:exported="false"
+            android:label="@string/linux_shell_title"
+            android:parentActivityName=".ModelManagerActivity"
+            android:windowSoftInputMode="adjustResize" />
+
         <!-- Full-screen preview of a generated picture. Local only. -->
         <activity
             android:name=".ImageViewerActivity"
@@ -156,6 +160,11 @@
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Local OpenAI-compatible on-device image generation HTTP API server" />
         </service>
+
+        <service
+            android:name=".HtpLifecycleGuardService"
+            android:exported="false"
+            android:stopWithTask="false" />
 
         <service
             android:name="androidx.appcompat.app.AppLocalesMetadataHolderService"
