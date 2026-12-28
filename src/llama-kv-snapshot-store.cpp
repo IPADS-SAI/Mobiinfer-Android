@@ -311,6 +311,12 @@ std::string llama_kv_snapshot_store::backend_suffix(const llama_context * ctx) {
     };
     const auto & model = ctx->get_model();
     sha256_ctx placement;
+    using get_policy_fn = const char * (*)(ggml_backend_reg_t);
+    auto get_policy = reinterpret_cast<get_policy_fn>(
+            ggml_backend_reg_get_proc_address(reg, "ggml_backend_hexagon_get_int_hmx_policy"));
+    if (get_policy) {
+        placement.update_str(get_policy(reg));
+    }
     bool active = false;
     auto device_id = [get_count](ggml_backend_dev_t dev) {
         return std::string(ggml_backend_dev_name(dev)) + "#" + std::to_string(get_count ? get_count(dev) : 1);

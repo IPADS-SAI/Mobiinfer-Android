@@ -94,9 +94,35 @@ void test_int_hmx() {
     EnvMap env = {{"GGML_HEXAGON_INT_HMX", "auto"}};
     auto cfg = ggml_hexagon_config_parse(79, make_lookup(env), false);
     CHECK(cfg.int_hmx.enabled(false) && !cfg.int_hmx.enabled(true), "Auto only changes dense projections by default");
+    EnvMap dynamic;
+    const auto model_key = [&](bool repack, int rows = 0, bool pipeline = true) {
+        return ggml_hexagon_cfg_int_hmx_snapshot_id(cfg.int_hmx, repack, rows, pipeline, make_lookup(dynamic));
+    };
+    CHECK(model_key(false) != model_key(true), "Disabling runtime repack can prevent integer prefill");
+    const auto policy = ggml_hexagon_config_int_hmx_policy(cfg);
+    cfg.opfusion = 0;
+    CHECK(ggml_hexagon_config_int_hmx_policy(cfg) != policy, "Unfused projections can select a different path");
+    cfg.opfusion = (1ULL << 32) | 1;
+    CHECK(ggml_hexagon_config_int_hmx_policy(cfg) != policy, "Include the high bits of the fusion mask");
+    cfg.opfusion = 1;
+    cfg.opfilter = "MUL_MAT";
+    CHECK(ggml_hexagon_config_int_hmx_policy(cfg) != policy, "An operator filter can force CPU fallback");
+    CHECK(model_key(true, 4096, false) == model_key(true), "Expert dispatch cannot affect dense-only settings");
     env["GGML_HEXAGON_INT_HMX_MOE"] = "only";
     cfg = ggml_hexagon_config_parse(79, make_lookup(env), false);
     CHECK(!cfg.int_hmx.enabled(false) && cfg.int_hmx.enabled(true), "Expert-only scope leaves attention unchanged");
+    const auto expert_key = model_key(true);
+    CHECK(model_key(true, 32) == expert_key, "HVX window below the integer kernel minimum");
+    CHECK(model_key(true, 64) != expert_key, "HVX can now replace a 64-row integer projection");
+    CHECK(model_key(true, 4096) != model_key(true, 64), "Keep the full HVX override range");
+    dynamic["GGML_HEXAGON_MOE_HVX_FIRST_MAX_NROWS"] = "64";
+    CHECK(model_key(true) != expert_key, "Re-read the model-specific HVX override");
+    dynamic["GGML_HEXAGON_MOE_HVX_FIRST_MAX_NROWS"] = "4097";
+    CHECK(model_key(true) == expert_key, "Ignore invalid HVX windows like the solver");
+    dynamic["GGML_HEXAGON_MOE_HMX_PIPELINE"] = "0";
+    CHECK(model_key(true) != expert_key, "Separate the serial and pipelined expert paths");
+    cfg.int_hmx = {};
+    CHECK(model_key(false, 4096, false) == 0, "Preserve the original namespace when integer HMX is off");
     for (const auto & disable : EnvMap{{"GGML_HEXAGON_NHMX", "0"}, {"GGML_HEXAGON_MM_SELECT", "1"}}) {
         auto forced = env;
         forced.insert(disable);

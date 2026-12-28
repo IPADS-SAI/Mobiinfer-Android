@@ -338,7 +338,17 @@ static int ggml_backend_hexagon_get_arch(ggml_backend_reg_t reg) {
 
 static uint32_t ggml_backend_hexagon_get_int_hmx_config(ggml_backend_reg_t reg) {
     GGML_UNUSED(reg);
-    return opt_int_hmx.snapshot_id();
+    return ggml_hexagon_cfg_int_hmx_snapshot_id(opt_int_hmx, opt_rt_repack != 0,
+                                                opt_mm_moe_hvx_first_max_nrows, opt_moe_hmx_pipeline);
+}
+
+// A fusion mask can combine a qualifying projection with a narrower one,
+// sending both through the FP16 fallback. Keep the full mask and the other
+// immutable placement constraints separate from the per-model settings.
+static const char * ggml_backend_hexagon_get_int_hmx_policy(ggml_backend_reg_t reg) {
+    GGML_UNUSED(reg);
+    static const std::string key = ggml_hexagon_config_int_hmx_policy(g_hexagon_config);
+    return key.c_str();
 }
 
 // A grouped device can have the same name as a standalone HTP. Its routed
@@ -1251,6 +1261,9 @@ void * ggml_backend_hexagon_get_proc_address(ggml_backend_reg_t reg, const char 
     }
     if (strcmp(name, "ggml_backend_hexagon_get_int_hmx_config") == 0) {
         return (void *) ggml_backend_hexagon_get_int_hmx_config;
+    }
+    if (strcmp(name, "ggml_backend_hexagon_get_int_hmx_policy") == 0) {
+        return (void *) ggml_backend_hexagon_get_int_hmx_policy;
     }
     if (strcmp(name, "ggml_backend_hexagon_get_mdev_count") == 0) {
         return (void *) ggml_backend_hexagon_get_mdev_count;

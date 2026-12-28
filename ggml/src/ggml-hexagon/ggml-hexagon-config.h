@@ -171,6 +171,11 @@ ggml_hexagon_config ggml_hexagon_config_parse(
 // (key active values + any non-default overrides).
 std::string ggml_hexagon_config_format_summary(const ggml_hexagon_config & cfg);
 
+static inline std::string ggml_hexagon_config_int_hmx_policy(const ggml_hexagon_config & cfg) {
+    return std::to_string(cfg.arch) + "," + std::to_string(cfg.nhvx) + "," + std::to_string(cfg.vtcm_size) +
+           "," + std::to_string(cfg.opfusion) + "," + cfg.opfilter;
+}
+
 // ---- Single-source inline helpers for dynamic per-model / test-mutable overrides ----
 // Placed inline in the header so standalone unit tests linking htp-kparams.cpp or
 // htp-fusion.cpp without ggml-hexagon-config.cpp stay link-compatible while sharing
@@ -215,6 +220,26 @@ static inline int ggml_hexagon_cfg_resolve_moe_hvx_first_max_nrows(
         }
     }
     return fallback;
+}
+
+// The gate/up solver re-reads per-model overrides after backend registration.
+// Use the same lookup here. Bits 0..11 describe the integer mode, bit 12
+// distinguishes untiled weights and bits 13..26 describe the expert path.
+static inline uint32_t ggml_hexagon_cfg_int_hmx_snapshot_id(
+        const ggml_hexagon_int_hmx_config & hmx, bool repack, int moe_hvx_rows, bool moe_pipeline,
+        const ggml_hexagon_env_lookup_fn & lookup = nullptr) {
+    uint32_t id = hmx.snapshot_id();
+    if (!id) {
+        return 0;
+    }
+    id |= uint32_t(!repack) << 12;
+    if (hmx.enabled(true)) {
+        const int rows = ggml_hexagon_cfg_resolve_moe_hvx_first_max_nrows(moe_hvx_rows, lookup);
+        id |= uint32_t(!ggml_hexagon_cfg_resolve_moe_hmx_pipeline(moe_pipeline, lookup)) << 13;
+        // Fewer than 64 routed tokens cannot enter the integer kernel.
+        id |= uint32_t(rows >= 64 ? rows : 0) << 14;
+    }
+    return id;
 }
 
 static inline bool ggml_hexagon_cfg_resolve_fuse_swiglu_mmid_hmx(

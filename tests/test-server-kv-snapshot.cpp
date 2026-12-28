@@ -485,6 +485,8 @@ std::vector<llama_token> concat_tokens(const std::vector<llama_token> & a, const
     return out;
 }
 
+const char * mock_htp_policy = "default";
+
 // Exercise -ngl 0 with per-tensor HTP placement without allocating a DSP or
 // scheduling any work on the mock device. This model is never used for inference.
 void check_htp_placement(const std::string & path, ggml_backend_reg_t reg) {
@@ -521,6 +523,10 @@ void check_htp_placement(const std::string & path, ggml_backend_reg_t reg) {
     weights.emplace_back("blk.0.attn_q.weight", &weight);
     const auto single = key();
     CHECK(single != cpu);
+    mock_htp_policy = "unfused";
+    CHECK(key() != single);
+    mock_htp_policy = "default";
+    CHECK(key() == single);
     count = 2;
     CHECK(key() != single);
     count = 1;
@@ -554,6 +560,9 @@ int main() {
         htp.iface.get_proc_address = [](ggml_backend_reg_t, const char * name) -> void * {
             if (std::strcmp(name, "ggml_backend_hexagon_get_int_hmx_config") == 0) {
                 return reinterpret_cast<void *>(+[](ggml_backend_reg_t) -> uint32_t { return 1; });
+            }
+            if (std::strcmp(name, "ggml_backend_hexagon_get_int_hmx_policy") == 0) {
+                return reinterpret_cast<void *>(+[](ggml_backend_reg_t) { return mock_htp_policy; });
             }
             if (std::strcmp(name, "ggml_backend_hexagon_get_mdev_count") == 0) {
                 return reinterpret_cast<void *>(+[](ggml_backend_dev_t dev) {
