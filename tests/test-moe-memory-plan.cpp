@@ -1791,7 +1791,46 @@ static void test_qwen3_static_banks() {
           "duplicate family must not publish a partial Qwen3 layout");
 }
 
+static void test_low_vmem_static_window_estimate() {
+    auto probe = make_qwen4_q2k(8400, 16, false);
+    probe.low_vmem = true;
+    probe.context_size = 4096;
+    probe.draft_n_max = 0;
+    const auto plan = moe_plan_memory(probe);
+
+    const auto baseline = moe_low_vmem_window_estimate(plan, 8, 0, 16);
+    CHECK(baseline.pool_bytes == 315 * kMiB && baseline.estimated_bytes == plan.estimated_bytes &&
+          baseline.decode_estimated_bytes == plan.decode_estimated_bytes,
+          "explicit eight slots match the automatic low-VMEM estimate");
+    const auto wide = moe_low_vmem_window_estimate(plan, 96, 0, 32);
+    CHECK(wide.pool_bytes == 3780 * kMiB && wide.estimated_bytes == 8613617280LL &&
+          wide.decode_estimated_bytes == wide.estimated_bytes && plan.cache_slots == 8,
+          "report the wider window without changing the automatic plan");
+    const auto fit = moe_low_vmem_window_estimate(plan, 96, 4, 16);
+    const auto disabled = moe_low_vmem_window_estimate(plan, 96, 5, 16);
+    CHECK(fit.prefetch == 4 && fit.pool_bytes == 100 * plan.slot_bytes &&
+          disabled.prefetch == 0 && disabled.pool_bytes == wide.pool_bytes,
+          "include only prefetch staging slots that fit the selected bank");
+    const auto full = moe_low_vmem_window_estimate(plan, 240, 16, 64);
+    CHECK(full.pool_bytes == probe.total_expert_bytes, "full window includes every slot exactly once");
+
+    probe.context_size = 16384;
+    const auto longer = moe_plan_memory(probe);
+    CHECK(moe_low_vmem_window_estimate(longer, 96, 0, 16).estimated_bytes ==
+              wide.estimated_bytes + longer.extra_ctx_bytes, "keep the extra context charge");
+    auto large = plan;
+    constexpr int64_t limit = std::numeric_limits<int64_t>::max();
+    large.slot_bytes = limit / 96;
+    const auto sum = moe_low_vmem_window_estimate(large, 96, 0, 16);
+    CHECK(sum.pool_bytes < limit && sum.estimated_bytes == limit, "saturate the diagnostic sum");
+    ++large.slot_bytes;
+    const auto product = moe_low_vmem_window_estimate(large, 96, 0, 16);
+    CHECK(product.pool_bytes == limit && product.decode_estimated_bytes == limit,
+          "saturate the diagnostic product");
+}
+
 int main() {
+    test_low_vmem_static_window_estimate();
     test_qwen3_static_banks();
     test_nonpaged_elastic_startup();
     test_ram_tier_boundaries();

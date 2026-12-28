@@ -1,5 +1,6 @@
 #pragma once
 
+#include "src/llama-moe-config.h"
 #include "src/llama-moe-layout.h"
 #if __has_include("common/ram_tier.h")
 #include "common/ram_tier.h"
@@ -426,6 +427,26 @@ struct MoeMemoryPlan {
     MoeChunkGeometry chunk{};
     int budget_chunks = 0;               // Physical cap for a nonuniform virtual window (0 = uniform)
 };
+
+// Report a validated, uniform static window using the low-VMEM planner's
+// fixed baseline. The model normalizes prefetch against the selected bank.
+// Saturate diagnostic byte counts so logging cannot reject an override.
+struct MoeWindowEstimate {
+    int prefetch;
+    int64_t pool_bytes;
+    int64_t estimated_bytes;
+    int64_t decode_estimated_bytes;
+};
+
+inline MoeWindowEstimate moe_low_vmem_window_estimate(
+        const MoeMemoryPlan & plan, int cache_slots, int requested_prefetch, int bank) {
+    const int prefetch = llama_moe::config::normalize_prefetch_depth(bank, requested_prefetch);
+    const int64_t width = int64_t(cache_slots) + prefetch;
+    constexpr int64_t limit = std::numeric_limits<int64_t>::max();
+    const int64_t pool = width > 0 && plan.slot_bytes > limit / width ? limit : width * plan.slot_bytes;
+    const int64_t total = pool > limit - plan.fixed_bytes ? limit : plan.fixed_bytes + pool;
+    return {prefetch, pool, total, total};
+}
 
 // Select a safe chunk_paging geometry (K, chunk_slots) that divides window_width,
 // satisfies MUL_MAT_ID_SLAB_NX fusion (K <= 4 preferred -> 2*K + 2 <= HTP_OP_MAX_INPUTS=10),
