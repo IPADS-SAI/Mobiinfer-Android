@@ -605,6 +605,24 @@ int main() {
                 }
                 ggml_free(ctx);
             }
+
+            // A CONCAT-separated pick from a wide ubatch must fit VTCM even with fusion off.
+            ggml_hexagon_session sess;
+            sess.vtcm_size = 7680u * 1024u;
+            ggml_context * ctx = ggml_init({ 4u * 1024u * 1024u, nullptr, true });
+            auto * cand = ggml_new_tensor_3d(ctx, GGML_TYPE_I32, 1, 514 * 4, 512);
+            auto * base = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 2051, 2048);
+            ggml_set_name(base, "qsa_block_pick_idx");
+            auto * pick = ggml_view_2d(ctx, base, 2051, 512, base->nb[1], 1536 * base->nb[1]);
+            auto * gr = ggml_get_rows(ctx, cand, pick);
+            for (int enabled : { 0, 1 }) {
+                opt_opfusion = enabled;
+                htp_get_rows_kernel_params kp = {};
+                check(htp_kparams_solve_repeat_get_rows(&sess, cand, pick, gr, &kp) &&
+                      kp.n_hvx > 0 && kp.vtcm_size > 0 && kp.vtcm_size <= sess.vtcm_size,
+                      enabled ? "sliced pick stages in VTCM with fusion" : "sliced pick stages in VTCM without fusion");
+            }
+            ggml_free(ctx);
             opt_opfusion = 1;
         }
 

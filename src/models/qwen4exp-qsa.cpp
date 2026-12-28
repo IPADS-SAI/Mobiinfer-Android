@@ -1420,15 +1420,16 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
 
     ggml_tensor * top_k = nullptr;
     if (block_topk) {
-        // Keep ubatch <= 1024 unsliced so the 5-op block_topk chain stays strictly adjacent to
-        // TOP_K_MASK for HTP_TOP_K_MASK_BLOCK_PICK fusion (which streams only r ints/row instead
-        // of staging full pick_idx [width, s_len] in VTCM). Slicing at 512 breaks fusion via CONCAT.
-        constexpr int64_t k_blk_topk_max_rows = 1024;
-        if (n_tps <= k_blk_topk_max_rows) {
+        // An unsliced block_topk can fuse with TOP_K_MASK and stream only r indices per row.
+        constexpr int64_t k_blk_topk_fused_rows = 1024;
+        if (n_tps <= k_blk_topk_fused_rows) {
             top_k = run_block_topk(score, 0, n_tps);
         } else {
-            for (int64_t t0 = 0; t0 < n_tps; t0 += k_blk_topk_max_rows) {
-                const int64_t s_len = std::min<int64_t>(k_blk_topk_max_rows, n_tps - t0);
+            // CONCAT prevents that fusion. Keep each [2051, 512] I32 pick view small enough
+            // for the standalone VTCM bulk gather instead of issuing one 4-byte DMA per index.
+            constexpr int64_t k_blk_topk_slice_rows = 512;
+            for (int64_t t0 = 0; t0 < n_tps; t0 += k_blk_topk_slice_rows) {
+                const int64_t s_len = std::min<int64_t>(k_blk_topk_slice_rows, n_tps - t0);
                 ggml_tensor * sc_s = ggml_view_3d(
                         ctx0, score, n_blocks, s_len, 1,
                         score->nb[1], (size_t) s_len * score->nb[1],
