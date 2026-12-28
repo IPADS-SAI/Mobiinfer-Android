@@ -3799,6 +3799,41 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
                     tok) != formatted.preserved_tokens.end();
                 assert_equals(true, found);
             }
+
+            // <tool_sep> inline placeholder must also emit <function> exactly once (no double emission).
+            {
+                common_chat_templates_inputs sep_inputs;
+                sep_inputs.use_jinja = true;
+                sep_inputs.enable_thinking = false;
+                sep_inputs.tools = { get_time_tool };
+                common_chat_msg sep_call;
+                sep_call.role = "assistant";
+                sep_call.content = "Checking:<tool_sep> done";
+                sep_call.tool_calls = { { "get_time", R"({"city": "Tokyo"})", "call_sep" } };
+                common_chat_msg user_tool_resp;
+                user_tool_resp.role = "user";
+                user_tool_resp.content = "<tool_response name=\"get_time\" status=\"ok\">\n14:00 JST\n</tool_response>";
+                sep_inputs.messages = { message_user, sep_call, user_tool_resp };
+                auto sep_formatted = common_chat_templates_apply(tmpls.get(), sep_inputs);
+                const size_t sep_first = sep_formatted.prompt.find(expected_xml);
+                assert_equals(true, sep_first != std::string::npos);
+                assert_equals(std::string::npos, sep_formatted.prompt.find(expected_xml, sep_first + expected_xml.size()));
+                assert_equals(true, sep_formatted.prompt.find("Checking:" + expected_xml + " done") != std::string::npos);
+            }
+
+            // Non-object string arguments in assistant history must NOT throw in Minja (.items() guard).
+            {
+                common_chat_templates_inputs str_arg_inputs;
+                str_arg_inputs.use_jinja = true;
+                str_arg_inputs.enable_thinking = false;
+                str_arg_inputs.tools = { get_time_tool };
+                common_chat_msg str_arg_call;
+                str_arg_call.role = "assistant";
+                str_arg_call.tool_calls = { { "get_time", R"("raw-string-args")", "call_raw" } };
+                str_arg_inputs.messages = { message_user, str_arg_call, tool_resp };
+                auto str_arg_formatted = common_chat_templates_apply(tmpls.get(), str_arg_inputs);
+                assert_equals(true, str_arg_formatted.prompt.find("<function name=\"get_time\">raw-string-args</function>") != std::string::npos);
+            }
         }
     }
 

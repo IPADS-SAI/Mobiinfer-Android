@@ -29,10 +29,22 @@ object AgentToolsProtocol {
     const val TOOL_CALL_CLOSE: String = ImageTool.CLOSE
     const val TOOL_RESPONSE_OPEN: String = "<tool_response"
     const val TOOL_RESPONSE_CLOSE: String = "</tool_response>"
+    private const val THINK_OPEN: String = "<think>"
+    private const val THINK_CLOSE: String = "</think>"
+    private const val MINICPM5_FUNC_OPEN_PREFIX: String = "<function"
+    private const val MINICPM5_FUNC_CLOSE: String = "</function>"
+    private const val MINICPM5_PARAM_OPEN_PREFIX: String = "<param"
+    private const val MINICPM5_PARAM_CLOSE: String = "</param>"
+    private const val CDATA_OPEN: String = "<![CDATA["
+    private const val CDATA_CLOSE: String = "]]>"
+    private const val MINICPMV_CALL_START: String = "<|tool_call_start|>"
+    private const val MINICPMV_CALL_END: String = "<|tool_call_end|>"
 
     private const val MAX_PARSED_CALLS_PER_TURN: Int = 8
     private const val MAX_ARGS_PREVIEW_CHARS: Int = 240
+    private const val MAX_ERROR_SUMMARY_CHARS: Int = 80
     private val URL_EXTRACT_REGEX = Regex("""https?://[^\s<>"'`]+""", RegexOption.IGNORE_CASE)
+    private val HTTP_STATUS_REGEX = Regex("""\bHTTP\s+(\d{3})\b""", RegexOption.IGNORE_CASE)
     private val TRAILING_URL_PUNCTUATION = setOf('.', ',', ';', ':', '!', '?', ')', ']', '}', '\'', '"')
 
     data class ParsedAgentToolCall(
@@ -54,6 +66,7 @@ object AgentToolsProtocol {
         val status: TraceStatus,
         val durationMs: Long,
         val citations: List<SourceCitation> = emptyList(),
+        val errorSummary: String? = null,
     )
 
     /**
@@ -119,7 +132,8 @@ object AgentToolsProtocol {
         mcpTools: List<McpProtocol.McpToolDescriptor>,
     ): String = buildString {
         appendLine("## Optional Agent Tools")
-        appendLine("You may invoke enabled tools by emitting one or more tool call lines:")
+        appendLine("When tools are provided in your tool definitions, use your native function-calling format to invoke them.")
+        appendLine("If no native function-calling format is defined, you may invoke tools using:")
         appendLine("""$TOOL_CALL_OPEN{"name":"<tool_name>","arguments":{...}}$TOOL_CALL_CLOSE""")
         appendLine("Available tools:")
         if (webFetchEnabled) {
@@ -179,15 +193,74 @@ object AgentToolsProtocol {
     }
 
     /**
-     * Extracts all non-`generate_image` tool calls emitted inside
-     * `<tool_call>...</tool_call>` tags (or a trailing unclosed `<tool_call>`
-     * tag with a complete JSON object).
+     * Extracts all non-`generate_image` tool calls emitted outside `<think>`
+     * blocks. Supports:
+     * 1. Standard `<tool_call>...</tool_call>` JSON tags (including markdown
+     *    fences, trailing commas, full-width delimiters, and unclosed tags).
+     * 2. Fallback MiniCPM5 XML `<function name="..."><param name="...">...</param></function>`
+     *    (with optional `<![CDATA[...]]>` values).
+     * 3. Fallback MiniCPM-V `<|tool_call_start|>[fn(k="v")]<|tool_call_end|>`
+     *    pythonic call syntax.
      */
     fun parseAgentToolCalls(
         text: String,
         roundIndex: Int = 0,
     ): List<ParsedAgentToolCall> {
-        if (text.isBlank() || !text.contains(TOOL_CALL_OPEN)) return emptyList()
+        if (text.isBlank()) return emptyList()
+        val visible = stripThinkBlocksForParsing(text)
+        if (visible.isBlank()) return emptyList()
+
+        if (visible.contains(TOOL_CALL_OPEN)) {
+            val xmlJsonCalls = parseStandardToolCallTags(visible, roundIndex)
+            if (xmlJsonCalls.isNotEmpty()) return xmlJsonCalls
+        }
+
+        if (visible.contains(MINICPM5_FUNC_OPEN_PREFIX)) {
+            val minicpm5Calls = parseMiniCpm5FunctionCalls(visible, roundIndex)
+            if (minicpm5Calls.isNotEmpty()) return minicpm5Calls
+        }
+
+        if (visible.contains(MINICPMV_CALL_START)) {
+            val minicpmVCalls = parseMiniCpmVToolCalls(visible, roundIndex)
+            if (minicpmVCalls.isNotEmpty()) return minicpmVCalls
+        }
+
+        return emptyList()
+    }
+
+    internal fun stripThinkBlocksForParsing(text: String): String {
+        if (!text.contains(THINK_OPEN) && !text.contains(THINK_CLOSE)) return text
+        val sb = StringBuilder(text.length)
+        var cursor = 0
+        while (cursor < text.length) {
+            val open = text.indexOf(THINK_OPEN, cursor)
+            if (open < 0) {
+                sb.append(text, cursor, text.length)
+                break
+            }
+            sb.append(text, cursor, open)
+            val close = text.indexOf(THINK_CLOSE, open + THINK_OPEN.length)
+            if (close < 0) {
+                // Unclosed <think> block: ignore trailing reasoning until closed.
+                break
+            }
+            cursor = close + THINK_CLOSE.length
+        }
+        val remaining = sb.toString()
+        // Handle forced-open thinking templates where prompt already opened <think>
+        // and model output starts directly with reasoning followed by </think>.
+        val strayClose = remaining.lastIndexOf(THINK_CLOSE)
+        return if (strayClose >= 0) {
+            remaining.substring(strayClose + THINK_CLOSE.length)
+        } else {
+            remaining
+        }
+    }
+
+    private fun parseStandardToolCallTags(
+        text: String,
+        roundIndex: Int,
+    ): List<ParsedAgentToolCall> {
         val calls = ArrayList<ParsedAgentToolCall>(4)
         var cursor = 0
         var seq = 1
@@ -220,13 +293,14 @@ object AgentToolsProtocol {
         rawBody: String,
         fallbackCallId: String,
     ): ParsedAgentToolCall? {
-        val trimmed = rawBody.trim()
+        val trimmed = stripCodeFence(rawBody.trim())
         if (trimmed.isEmpty()) return null
         // Parse strict JSON first so Chinese curly quotes (“...”) inside valid string
-        // values are preserved; only fall back to punctuation normalization if strict
-        // parsing fails (e.g., full-width structural delimiters from small models).
+        // values are preserved; only fall back to trailing-comma stripping and
+        // punctuation normalization if strict parsing fails.
         val root = parseJsonObjectCandidate(trimmed)
-            ?: parseJsonObjectCandidate(ImageTool.normalizePunctuation(trimmed))
+            ?: parseJsonObjectCandidate(stripTrailingCommas(trimmed))
+            ?: parseJsonObjectCandidate(stripTrailingCommas(ImageTool.normalizePunctuation(trimmed)))
             ?: return null
 
         val rawName = ((root["name"] as? String) ?: (root["tool"] as? String))?.trim().orEmpty()
@@ -255,6 +329,58 @@ object AgentToolsProtocol {
         )
     }
 
+    private fun stripCodeFence(text: String): String {
+        if (!text.startsWith("```")) return text
+        val firstNewline = text.indexOf('\n')
+        if (firstNewline < 0) return text
+        val inner = text.substring(firstNewline + 1)
+        val closingFence = inner.lastIndexOf("```")
+        return if (closingFence >= 0) inner.substring(0, closingFence).trim() else inner.trim()
+    }
+
+    /**
+     * Removes trailing commas immediately before `}` or `]` outside JSON string
+     * literals so minor small-model JSON slips still parse cleanly.
+     */
+    internal fun stripTrailingCommas(json: String): String {
+        val sb = StringBuilder(json.length)
+        var inString = false
+        var escaped = false
+        var i = 0
+        while (i < json.length) {
+            val ch = json[i]
+            if (inString) {
+                sb.append(ch)
+                if (escaped) {
+                    escaped = false
+                } else if (ch == '\\') {
+                    escaped = true
+                } else if (ch == '"') {
+                    inString = false
+                }
+                i++
+                continue
+            }
+            if (ch == '"') {
+                inString = true
+                sb.append(ch)
+                i++
+                continue
+            }
+            if (ch == ',') {
+                var j = i + 1
+                while (j < json.length && json[j].isWhitespace()) j++
+                if (j < json.length && (json[j] == '}' || json[j] == ']')) {
+                    i++
+                    continue
+                }
+            }
+            sb.append(ch)
+            i++
+        }
+        return sb.toString()
+    }
+
     private fun parseJsonObjectCandidate(text: String): Map<*, *>? {
         val jsonStart = text.indexOf('{')
         val jsonEnd = text.lastIndexOf('}')
@@ -267,11 +393,493 @@ object AgentToolsProtocol {
         }
     }
 
+    private fun parseMiniCpm5FunctionCalls(
+        text: String,
+        roundIndex: Int,
+    ): List<ParsedAgentToolCall> {
+        val calls = ArrayList<ParsedAgentToolCall>(4)
+        var cursor = 0
+        var seq = 1
+
+        while (cursor < text.length && calls.size < MAX_PARSED_CALLS_PER_TURN) {
+            val openStart = text.indexOf(MINICPM5_FUNC_OPEN_PREFIX, cursor)
+            if (openStart < 0) break
+            val afterTag = openStart + MINICPM5_FUNC_OPEN_PREFIX.length
+            if (afterTag >= text.length || !text[afterTag].isWhitespace()) {
+                cursor = afterTag
+                continue
+            }
+            val openEnd = text.indexOf('>', afterTag)
+            if (openEnd < 0) break
+            val headerAttrs = text.substring(afterTag, openEnd)
+            val fnName = extractXmlAttribute(headerAttrs, "name")?.trim().orEmpty()
+            val closeStart = findMiniCpm5TagClose(text, openEnd + 1, MINICPM5_FUNC_CLOSE)
+            if (closeStart < 0) {
+                cursor = openEnd + 1
+                continue
+            }
+            val body = text.substring(openEnd + 1, closeStart)
+            cursor = closeStart + MINICPM5_FUNC_CLOSE.length
+
+            if (fnName.isEmpty() || fnName.equals(ImageTool.NAME, ignoreCase = true)) {
+                continue
+            }
+            val params = parseMiniCpm5Params(body)
+            calls.add(
+                ParsedAgentToolCall(
+                    callId = "call_r${roundIndex}_${seq}",
+                    toolName = fnName,
+                    argumentsJson = serializeJsonValue(params),
+                )
+            )
+            seq++
+        }
+        return calls
+    }
+
+    private fun findMiniCpm5TagClose(text: String, start: Int, closeTag: String): Int {
+        var idx = start
+        while (idx < text.length) {
+            val cdataPos = text.indexOf(CDATA_OPEN, idx)
+            val closePos = text.indexOf(closeTag, idx)
+            if (closePos < 0) return -1
+            if (cdataPos >= 0 && cdataPos < closePos) {
+                val cdataEnd = text.indexOf(CDATA_CLOSE, cdataPos + CDATA_OPEN.length)
+                if (cdataEnd < 0) return -1
+                idx = cdataEnd + CDATA_CLOSE.length
+            } else {
+                return closePos
+            }
+        }
+        return -1
+    }
+
+    private fun parseMiniCpm5Params(body: String): Map<String, Any?> {
+        val params = LinkedHashMap<String, Any?>()
+        var cursor = 0
+        while (cursor < body.length) {
+            val openStart = body.indexOf(MINICPM5_PARAM_OPEN_PREFIX, cursor)
+            if (openStart < 0) break
+            val afterTag = openStart + MINICPM5_PARAM_OPEN_PREFIX.length
+            if (afterTag >= body.length || !body[afterTag].isWhitespace()) {
+                cursor = afterTag
+                continue
+            }
+            val openEnd = body.indexOf('>', afterTag)
+            if (openEnd < 0) break
+            val paramName = extractXmlAttribute(body.substring(afterTag, openEnd), "name")?.trim().orEmpty()
+            val valueStart = openEnd + 1
+            val trimmedStart = skipWhitespace(body, valueStart)
+            val rawValue: String
+            val wasCdata: Boolean
+            val closeEnd: Int
+            if (body.startsWith(CDATA_OPEN, trimmedStart)) {
+                val cdataBodyStart = trimmedStart + CDATA_OPEN.length
+                val cdataEnd = body.indexOf(CDATA_CLOSE, cdataBodyStart)
+                if (cdataEnd < 0) break
+                rawValue = body.substring(cdataBodyStart, cdataEnd)
+                wasCdata = true
+                val closeTagPos = body.indexOf(MINICPM5_PARAM_CLOSE, cdataEnd + CDATA_CLOSE.length)
+                if (closeTagPos < 0) break
+                closeEnd = closeTagPos + MINICPM5_PARAM_CLOSE.length
+            } else {
+                val closeTagPos = body.indexOf(MINICPM5_PARAM_CLOSE, valueStart)
+                if (closeTagPos < 0) break
+                rawValue = body.substring(valueStart, closeTagPos)
+                wasCdata = false
+                closeEnd = closeTagPos + MINICPM5_PARAM_CLOSE.length
+            }
+            cursor = closeEnd
+            if (paramName.isNotEmpty()) {
+                params[paramName] = coerceXmlParamValue(rawValue, wasCdata)
+            }
+        }
+        return params
+    }
+
+    private fun coerceXmlParamValue(raw: String, wasCdata: Boolean): Any? {
+        if (wasCdata) return raw
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return ""
+        if (trimmed == "true") return true
+        if (trimmed == "false") return false
+        if (trimmed == "null") return null
+        if ((trimmed.startsWith('{') && trimmed.endsWith('}')) ||
+            (trimmed.startsWith('[') && trimmed.endsWith(']'))
+        ) {
+            try {
+                return LocalServerChatClient.MinimalJson.parse(trimmed)
+            } catch (_: IllegalArgumentException) {
+                return raw
+            }
+        }
+        if (isJsonNumberLiteral(trimmed)) {
+            trimmed.toLongOrNull()?.let { return it }
+            trimmed.toDoubleOrNull()?.takeIf { it.isFinite() }?.let { return it }
+        }
+        return raw
+    }
+
+    private fun isJsonNumberLiteral(s: String): Boolean {
+        if (s.isEmpty()) return false
+        var i = 0
+        if (s[i] == '-') {
+            i++
+            if (i >= s.length) return false
+        }
+        if (s[i] == '0') {
+            i++
+            if (i < s.length && s[i] in '0'..'9') return false // Preserve leading-zero strings like "0123"
+        } else if (s[i] in '1'..'9') {
+            while (i < s.length && s[i] in '0'..'9') i++
+        } else {
+            return false
+        }
+        if (i < s.length && s[i] == '.') {
+            i++
+            if (i >= s.length || s[i] !in '0'..'9') return false
+            while (i < s.length && s[i] in '0'..'9') i++
+        }
+        if (i < s.length && (s[i] == 'e' || s[i] == 'E')) {
+            i++
+            if (i < s.length && (s[i] == '+' || s[i] == '-')) i++
+            if (i >= s.length || s[i] !in '0'..'9') return false
+            while (i < s.length && s[i] in '0'..'9') i++
+        }
+        return i == s.length
+    }
+
+    private fun extractXmlAttribute(attrs: String, attrName: String): String? {
+        var i = 0
+        while (i < attrs.length) {
+            i = skipWhitespace(attrs, i)
+            if (i >= attrs.length) break
+            val nameStart = i
+            while (i < attrs.length && !attrs[i].isWhitespace() && attrs[i] != '=') i++
+            val name = attrs.substring(nameStart, i)
+            i = skipWhitespace(attrs, i)
+            if (i >= attrs.length || attrs[i] != '=') {
+                i++
+                continue
+            }
+            i = skipWhitespace(attrs, i + 1)
+            if (i >= attrs.length) break
+            val quote = attrs[i]
+            if (quote == '"' || quote == '\'') {
+                val valStart = i + 1
+                val valEnd = attrs.indexOf(quote, valStart)
+                if (valEnd < 0) break
+                val value = attrs.substring(valStart, valEnd)
+                if (name.equals(attrName, ignoreCase = true)) return value
+                i = valEnd + 1
+            } else {
+                val valStart = i
+                while (i < attrs.length && !attrs[i].isWhitespace()) i++
+                val value = attrs.substring(valStart, i)
+                if (name.equals(attrName, ignoreCase = true)) return value
+            }
+        }
+        return null
+    }
+
+    private fun parseMiniCpmVToolCalls(
+        text: String,
+        roundIndex: Int,
+    ): List<ParsedAgentToolCall> {
+        val calls = ArrayList<ParsedAgentToolCall>(4)
+        var cursor = 0
+        var seq = 1
+
+        while (cursor < text.length && calls.size < MAX_PARSED_CALLS_PER_TURN) {
+            val open = text.indexOf(MINICPMV_CALL_START, cursor)
+            if (open < 0) break
+            val contentStart = open + MINICPMV_CALL_START.length
+            val close = text.indexOf(MINICPMV_CALL_END, contentStart)
+            val body = if (close >= 0) {
+                cursor = close + MINICPMV_CALL_END.length
+                text.substring(contentStart, close).trim()
+            } else {
+                cursor = text.length
+                text.substring(contentStart).trim()
+            }
+            if (body.isEmpty()) continue
+            if (body.startsWith('{')) {
+                val parsed = parseSingleToolCallBody(body, "call_r${roundIndex}_${seq}")
+                if (parsed != null && !parsed.toolName.equals(ImageTool.NAME, ignoreCase = true)) {
+                    calls.add(parsed)
+                    seq++
+                }
+                continue
+            }
+            val parsedList = parsePythonicToolCallList(body, roundIndex, seq)
+            for (parsed in parsedList) {
+                if (calls.size >= MAX_PARSED_CALLS_PER_TURN) break
+                if (!parsed.toolName.equals(ImageTool.NAME, ignoreCase = true)) {
+                    calls.add(parsed)
+                    seq++
+                }
+            }
+        }
+        return calls
+    }
+
+    private fun parsePythonicToolCallList(
+        raw: String,
+        roundIndex: Int,
+        startSeq: Int,
+    ): List<ParsedAgentToolCall> {
+        val inner = raw.trim().let { s ->
+            if (s.startsWith('[') && s.endsWith(']')) s.substring(1, s.length - 1).trim() else s
+        }
+        if (inner.isEmpty()) return emptyList()
+
+        val out = ArrayList<ParsedAgentToolCall>(4)
+        var i = 0
+        var seq = startSeq
+        while (i < inner.length && out.size < MAX_PARSED_CALLS_PER_TURN) {
+            i = skipWhitespace(inner, i)
+            if (i < inner.length && inner[i] == ',') {
+                i++
+                continue
+            }
+            if (i >= inner.length) break
+            val nameStart = i
+            while (i < inner.length && isIdentChar(inner[i])) i++
+            val fnName = inner.substring(nameStart, i).trim()
+            i = skipWhitespace(inner, i)
+            if (fnName.isEmpty() || i >= inner.length || inner[i] != '(') break
+            i++ // consume '('
+
+            val args = LinkedHashMap<String, Any?>()
+            var closed = false
+            while (i < inner.length) {
+                i = skipWhitespace(inner, i)
+                if (i >= inner.length) break
+                if (inner[i] == ')') {
+                    i++
+                    closed = true
+                    break
+                }
+                if (inner[i] == ',') {
+                    i++
+                    continue
+                }
+                val keyStart = i
+                while (i < inner.length && isIdentChar(inner[i])) i++
+                val key = inner.substring(keyStart, i).trim()
+                i = skipWhitespace(inner, i)
+                if (key.isEmpty() || i >= inner.length || inner[i] != '=') break
+                i = skipWhitespace(inner, i + 1)
+                if (i >= inner.length) break
+
+                val (value, nextIdx) = parsePythonicValue(inner, i) ?: break
+                args[key] = value
+                i = nextIdx
+            }
+            if (!closed) break
+            out.add(
+                ParsedAgentToolCall(
+                    callId = "call_r${roundIndex}_${seq}",
+                    toolName = fnName,
+                    argumentsJson = serializeJsonValue(args),
+                )
+            )
+            seq++
+        }
+        return out
+    }
+
+    private fun parsePythonicValue(src: String, start: Int): Pair<Any?, Int>? {
+        val ch = src[start]
+        if (ch == '"' || ch == '\'') {
+            val sb = StringBuilder()
+            var i = start + 1
+            while (i < src.length) {
+                val c = src[i]
+                if (c == '\\' && i + 1 < src.length) {
+                    val next = src[i + 1]
+                    when (next) {
+                        'n' -> sb.append('\n')
+                        'r' -> sb.append('\r')
+                        't' -> sb.append('\t')
+                        '\\' -> sb.append('\\')
+                        '"' -> sb.append('"')
+                        '\'' -> sb.append('\'')
+                        'u' -> {
+                            if (i + 5 < src.length) {
+                                val hex = src.substring(i + 2, i + 6).toIntOrNull(16)
+                                if (hex != null) {
+                                    sb.append(hex.toChar())
+                                    i += 6
+                                    continue
+                                }
+                            }
+                            sb.append(next)
+                        }
+                        else -> sb.append(next)
+                    }
+                    i += 2
+                    continue
+                }
+                if (c == ch) {
+                    return sb.toString() to (i + 1)
+                }
+                sb.append(c)
+                i++
+            }
+            return null
+        }
+
+        if (ch == '[' || ch == '{') {
+            val openChar = ch
+            val closeChar = if (ch == '[') ']' else '}'
+            var depth = 0
+            var quote: Char? = null
+            var escaped = false
+            var i = start
+            while (i < src.length) {
+                val c = src[i]
+                if (quote != null) {
+                    if (escaped) {
+                        escaped = false
+                    } else if (c == '\\') {
+                        escaped = true
+                    } else if (c == quote) {
+                        quote = null
+                    }
+                } else {
+                    when (c) {
+                        '"', '\'' -> quote = c
+                        openChar -> depth++
+                        closeChar -> {
+                            depth--
+                            if (depth == 0) {
+                                val literal = src.substring(start, i + 1)
+                                val parsed = try {
+                                    LocalServerChatClient.MinimalJson.parse(literal)
+                                } catch (_: IllegalArgumentException) {
+                                    literal
+                                }
+                                return parsed to (i + 1)
+                            }
+                        }
+                    }
+                }
+                i++
+            }
+            return null
+        }
+
+        var i = start
+        while (i < src.length && src[i] != ',' && src[i] != ')') i++
+        val token = src.substring(start, i).trim()
+        val value: Any? = when {
+            token.equals("true", ignoreCase = true) -> true
+            token.equals("false", ignoreCase = true) -> false
+            token.equals("none", ignoreCase = true) || token.equals("null", ignoreCase = true) -> null
+            isJsonNumberLiteral(token) -> token.toLongOrNull() ?: token.toDoubleOrNull() ?: token
+            else -> token
+        }
+        return value to i
+    }
+
+    private fun skipWhitespace(s: String, start: Int): Int {
+        var i = start
+        while (i < s.length && s[i].isWhitespace()) i++
+        return i
+    }
+
+    private fun isIdentChar(ch: Char): Boolean =
+        ch in 'a'..'z' || ch in 'A'..'Z' || ch in '0'..'9' || ch == '_' || ch == '-' || ch == '.'
+
     /**
-     * Strips all `<tool_call>...</tool_call>` blocks (including trailing partial
-     * tags during streaming) while preserving visible assistant text.
+     * Strips all tool-call markup (`<tool_call>...</tool_call>`, MiniCPM5
+     * `<function name="...">...</function>`, and MiniCPM-V
+     * `<|tool_call_start|>...<|tool_call_end|>`, including trailing partial
+     * tags during streaming) outside `<think>...</think>` blocks while
+     * preserving `<think>...</think>` and visible assistant text.
      */
-    fun stripToolCalls(text: String): String = ImageTool.strip(text)
+    fun stripToolCalls(text: String): String {
+        if (!text.contains(TOOL_CALL_OPEN) &&
+            !text.contains("{\"name\"") &&
+            !text.contains(MINICPM5_FUNC_OPEN_PREFIX) &&
+            !text.contains(MINICPMV_CALL_START)
+        ) {
+            return text
+        }
+        val thinkStart = text.indexOf(THINK_OPEN)
+        if (thinkStart >= 0) {
+            val thinkEnd = text.indexOf(THINK_CLOSE, thinkStart + THINK_OPEN.length)
+            if (thinkEnd < 0) {
+                return text
+            }
+            val afterThink = thinkEnd + THINK_CLOSE.length
+            val prefix = text.substring(0, afterThink)
+            val suffix = stripToolCallsOutsideThink(text.substring(afterThink))
+            return if (suffix.isEmpty()) prefix else "$prefix\n$suffix"
+        }
+        val forcedClose = text.indexOf(THINK_CLOSE)
+        if (forcedClose >= 0) {
+            val afterThink = forcedClose + THINK_CLOSE.length
+            val prefix = text.substring(0, afterThink)
+            val suffix = stripToolCallsOutsideThink(text.substring(afterThink))
+            return if (suffix.isEmpty()) prefix else "$prefix\n$suffix"
+        }
+        return stripToolCallsOutsideThink(text)
+    }
+
+    private fun stripToolCallsOutsideThink(text: String): String {
+        var out = ImageTool.strip(text)
+        out = stripTagRanges(out, MINICPMV_CALL_START, MINICPMV_CALL_END)
+        out = stripMiniCpm5FunctionBlocks(out)
+        return out.trim()
+    }
+
+    private fun stripTagRanges(text: String, openTag: String, closeTag: String): String {
+        if (!text.contains(openTag)) return text
+        var out = text
+        while (true) {
+            val open = out.indexOf(openTag)
+            if (open < 0) break
+            val close = out.indexOf(closeTag, open + openTag.length)
+            out = if (close >= 0) {
+                out.removeRange(open, close + closeTag.length)
+            } else {
+                out.substring(0, open)
+            }
+        }
+        return out
+    }
+
+    private fun stripMiniCpm5FunctionBlocks(text: String): String {
+        if (!text.contains(MINICPM5_FUNC_OPEN_PREFIX)) return text
+        val sb = StringBuilder(text.length)
+        var cursor = 0
+        while (cursor < text.length) {
+            val open = text.indexOf(MINICPM5_FUNC_OPEN_PREFIX, cursor)
+            if (open < 0) {
+                sb.append(text, cursor, text.length)
+                break
+            }
+            val after = open + MINICPM5_FUNC_OPEN_PREFIX.length
+            val isFuncCall = after < text.length &&
+                text[after].isWhitespace() &&
+                text.substring(after, minOf(text.length, after + 64)).contains("name=")
+            if (!isFuncCall) {
+                sb.append(text, cursor, after)
+                cursor = after
+                continue
+            }
+            sb.append(text, cursor, open)
+            val close = findMiniCpm5TagClose(text, after, MINICPM5_FUNC_CLOSE)
+            if (close < 0) {
+                // Partial streaming <function name="..."> block: hide tail until complete.
+                break
+            }
+            cursor = close + MINICPM5_FUNC_CLOSE.length
+        }
+        return sb.toString()
+    }
 
     /**
      * Extracts literal `http://` / `https://` URLs explicitly written by the
@@ -339,6 +947,46 @@ object AgentToolsProtocol {
     }
 
     /**
+     * Produces a concise, sanitized failure reason for UI badges and trace
+     * details. Never exposes raw secrets, tokens, or internal IP addresses.
+     */
+    fun summarizeToolError(rawContent: String, status: TraceStatus): String? {
+        if (status == TraceStatus.SUCCESS) return null
+        if (status == TraceStatus.DENIED) return "denied by user"
+        val lower = rawContent.lowercase(Locale.ROOT)
+        return when {
+            lower.contains("rate limit") || lower.contains("too many requests") || lower.contains("http 429") ->
+                "rate-limited"
+            lower.contains("timed out") || lower.contains("timeout") || lower.contains("wall-clock budget") ->
+                "timed out"
+            lower.contains("private or non-public") || lower.contains("private, local, or non-public") ->
+                "blocked (VPN / private IP)"
+            lower.contains("could not be resolved") ->
+                "DNS failed"
+            lower.contains("requires an api key") || lower.contains("authentication") ||
+                lower.contains("http 401") || lower.contains("http 403") ->
+                "auth / API key error"
+            lower.contains("network") || lower.contains("tls") || lower.contains("connection") ->
+                "network error"
+            lower.contains("malformed response") || lower.contains("did not return json") ->
+                "invalid provider response"
+            lower.contains("invalid ") && lower.contains("arguments") ->
+                "invalid arguments"
+            lower.contains("unavailable") ->
+                "tool unavailable"
+            else -> {
+                val httpMatch = HTTP_STATUS_REGEX.find(rawContent)
+                if (httpMatch != null) {
+                    "HTTP ${httpMatch.groupValues[1]}"
+                } else {
+                    val sanitized = safeArgumentsPreview(rawContent, MAX_ERROR_SUMMARY_CHARS)
+                    if (sanitized == "{}") "tool error" else sanitized
+                }
+            }
+        }
+    }
+
+    /**
      * Formats collapsible tool-activity details for the assistant chat bubble.
      * Never includes raw API keys or auth headers.
      */
@@ -355,6 +1003,9 @@ object AgentToolsProtocol {
                 append("• ").append(entry.toolName)
                 append(" [").append(statusLabel).append(" · ")
                 append(entry.durationMs.coerceAtLeast(0L)).append("ms]")
+                if (entry.status != TraceStatus.SUCCESS && !entry.errorSummary.isNullOrBlank()) {
+                    append(" — ").append(entry.errorSummary)
+                }
                 for (citation in entry.citations.take(3)) {
                     append("\n  ↳ ")
                     val title = citation.title?.trim()?.takeIf { it.isNotEmpty() }

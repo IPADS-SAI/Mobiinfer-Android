@@ -1,6 +1,9 @@
 package com.mobiinfer.demo.tools
 
+import android.content.Context
 import android.content.SharedPreferences
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.util.Log
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
@@ -311,6 +314,7 @@ class AgentToolsEngine(
                         status = status,
                         durationMs = roundDurationMs,
                         citations = result.citations,
+                        errorSummary = AgentToolsProtocol.summarizeToolError(result.content, status),
                     )
                 )
             }
@@ -322,7 +326,15 @@ class AgentToolsEngine(
             )
 
             currentCoroutineContext().ensureActive()
-            val nextOutput = runFollowUpModelTurn(followUpPrompt) ?: break
+            // Pause the tool execution wall-clock timer during on-device LLM
+            // prefill/decode so slow 35B MoE Thinking inference does not burn
+            // the 45s tool budget before Round 2 executes.
+            turnState.pauseWallClock(clockNanos())
+            val nextOutput = try {
+                runFollowUpModelTurn(followUpPrompt)
+            } finally {
+                turnState.resumeWallClock(clockNanos())
+            } ?: break
             currentOutput = nextOutput
 
             if (outcome.forceFinalSynthesis) {
@@ -405,9 +417,15 @@ internal class AgentToolsCoordinator(
     private var activeConsentDialog: AlertDialog? = null
     private val blockedLocalPortsCallback: () -> Set<Int> = ::resolveBlockedLocalPorts
 
+    private val appContext: Context = activity.applicationContext
+
     private val engine: AgentToolsEngine = AgentToolsEngine(
-        prefsProvider = { AgentToolsPrefsStore.prefs(activity.applicationContext) },
+        prefsProvider = { AgentToolsPrefsStore.prefs(appContext) },
         mcpClientManager = AgentToolsRuntime.mcpClientManager,
+        httpClient = SafeHttpClient(
+            vpnActiveProvider = { isAndroidVpnActive(appContext) },
+            systemProxyActiveProvider = { isAndroidSystemProxyActive(appContext) },
+        ),
         blockedLocalPortsProvider = blockedLocalPortsCallback,
     )
 
@@ -453,10 +471,19 @@ internal class AgentToolsCoordinator(
         },
         onTraceUpdated = { traces ->
             if (traces.isNotEmpty()) {
-                val summary = if (traces.size == 1) {
-                    activity.getString(R.string.agent_tools_chip_single, traces.first().toolName)
-                } else {
-                    activity.getString(R.string.agent_tools_chip_multi, traces.size)
+                val failedCount = traces.count { it.status != AgentToolsProtocol.TraceStatus.SUCCESS }
+                val summary = when {
+                    traces.size == 1 && failedCount == 1 -> {
+                        val first = traces.first()
+                        val reason = first.errorSummary?.takeIf { it.isNotBlank() } ?: first.status.name
+                        activity.getString(R.string.agent_tools_chip_single_failed, first.toolName, reason)
+                    }
+                    traces.size == 1 ->
+                        activity.getString(R.string.agent_tools_chip_single, traces.first().toolName)
+                    failedCount > 0 ->
+                        activity.getString(R.string.agent_tools_chip_multi_with_errors, traces.size, failedCount)
+                    else ->
+                        activity.getString(R.string.agent_tools_chip_multi, traces.size)
                 }
                 val details = AgentToolsProtocol.formatTraceDetails(traces)
                 onTraceUpdated(summary, details)
@@ -563,5 +590,22 @@ internal class AgentToolsCoordinator(
 
     private companion object {
         private const val TAG = "AgentToolsCoordinator"
+
+        private fun isAndroidVpnActive(context: Context): Boolean = runCatching {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                ?: return false
+            val active = cm.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(active) ?: return false
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+        }.getOrDefault(false)
+
+        private fun isAndroidSystemProxyActive(context: Context): Boolean = runCatching {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            val proxy = cm?.defaultProxy
+            if (proxy != null && !proxy.host.isNullOrBlank() && proxy.port > 0) {
+                return@runCatching true
+            }
+            SafeHttpClient.isJvmSystemHttpProxyConfigured()
+        }.getOrDefault(false)
     }
 }

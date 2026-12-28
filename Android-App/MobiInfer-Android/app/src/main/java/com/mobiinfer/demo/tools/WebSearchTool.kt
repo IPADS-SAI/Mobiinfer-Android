@@ -125,6 +125,13 @@ interface WebSearchProvider {
 
     fun parseResponse(responseBody: String, maxResults: Int): List<WebSearchResultItem>?
 
+    /**
+     * Optional hook allowing providers to classify a non-parseable HTTP 200
+     * body (such as an MCP JSON-RPC `isError: true` rate-limit payload) into a
+     * specific [WebSearchTool.SearchErrorCode].
+     */
+    fun detectErrorCode(responseBody: String): WebSearchTool.SearchErrorCode? = null
+
     companion object {
         fun fromConfig(config: WebSearchProviderConfig): WebSearchProvider =
             ConfigurableWebSearchProvider(config)
@@ -618,6 +625,77 @@ class ConfigurableWebSearchProvider(
         }.takeIf { it.isNotEmpty() }
     }
 
+    override fun detectErrorCode(responseBody: String): WebSearchTool.SearchErrorCode? {
+        val root = parseJsonRpcEnvelope(responseBody) as? Map<*, *> ?: return null
+
+        // 1. Check MCP / Exa _meta rate-limit flags at root or result level.
+        val result = root["result"] as? Map<*, *>
+        val rootMeta = root["_meta"] as? Map<*, *>
+        val resultMeta = result?.get("_meta") as? Map<*, *>
+        if (hasRateLimitMetaFlag(rootMeta) || hasRateLimitMetaFlag(resultMeta)) {
+            return WebSearchTool.SearchErrorCode.RATE_LIMITED
+        }
+
+        // 2. Check MCP result with isError == true and inspect text blocks for rate limits.
+        if (result != null && result["isError"] == true) {
+            val texts = extractAnyMcpTextBlocks(result)
+            if (texts.any(::containsRateLimitSignal)) {
+                return WebSearchTool.SearchErrorCode.RATE_LIMITED
+            }
+        }
+
+        // 3. Check JSON-RPC error object or REST error message.
+        val rpcError = root["error"]
+        when (rpcError) {
+            is Map<*, *> -> {
+                val code = (rpcError["code"] as? Number)?.toInt()
+                val msg = (rpcError["message"] as? String).orEmpty()
+                if (code == 429 || code == -32029 || containsRateLimitSignal(msg)) {
+                    return WebSearchTool.SearchErrorCode.RATE_LIMITED
+                }
+            }
+            is String -> if (containsRateLimitSignal(rpcError)) {
+                return WebSearchTool.SearchErrorCode.RATE_LIMITED
+            }
+        }
+        val topMessage = (root["message"] as? String).orEmpty()
+        if (containsRateLimitSignal(topMessage)) {
+            return WebSearchTool.SearchErrorCode.RATE_LIMITED
+        }
+        return null
+    }
+
+    private fun hasRateLimitMetaFlag(meta: Map<*, *>?): Boolean {
+        if (meta == null) return false
+        if (meta["ai.exa/rateLimited"] == true) return true
+        return meta.entries.any { (k, v) ->
+            val key = k as? String ?: return@any false
+            key.contains("ratelimit", ignoreCase = true) &&
+                (v == true || (v as? String).equals("true", ignoreCase = true))
+        }
+    }
+
+    private fun extractAnyMcpTextBlocks(result: Map<*, *>): List<String> {
+        val content = result["content"] as? List<*> ?: return emptyList()
+        return content.mapNotNull { entry ->
+            val block = entry as? Map<*, *> ?: return@mapNotNull null
+            (block["text"] as? String)?.takeIf { it.isNotBlank() }
+        }
+    }
+
+    private fun containsRateLimitSignal(text: String): Boolean {
+        if (text.isBlank()) return false
+        val lower = text.lowercase(Locale.ROOT)
+        return lower.contains("rate limit") ||
+            lower.contains("rate-limit") ||
+            lower.contains("ratelimit") ||
+            lower.contains("too many requests") ||
+            lower.contains("quota exceeded") ||
+            lower.contains("limit exceeded") ||
+            lower.contains("http 429") ||
+            lower.contains("status 429")
+    }
+
     private fun parseMcpTextResults(responseBody: String): List<*>? {
         val blocks = mcpTextBlocks(responseBody) ?: return null
         val batches = blocks.mapNotNull { text ->
@@ -713,6 +791,8 @@ class WebSearchTool(
     private val config: Config = Config(),
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val nonceProvider: () -> String = { UntrustedContentEnvelope.generateNonce() },
+    private val fallbackProviders: List<WebSearchProvider> = emptyList(),
+    private val clockNanos: () -> Long = System::nanoTime,
 ) : ToolHandler {
 
     constructor(
@@ -721,12 +801,16 @@ class WebSearchTool(
         config: Config = Config(),
         ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
         nonceProvider: () -> String = { UntrustedContentEnvelope.generateNonce() },
+        fallbackProviders: List<WebSearchProvider> = defaultKeylessFallbacksFor(providerConfig),
+        clockNanos: () -> Long = System::nanoTime,
     ) : this(
         provider = WebSearchProvider.fromConfig(providerConfig),
         httpClient = httpClient,
         config = config,
         ioDispatcher = ioDispatcher,
         nonceProvider = nonceProvider,
+        fallbackProviders = fallbackProviders,
+        clockNanos = clockNanos,
     )
 
     companion object {
@@ -736,6 +820,38 @@ class WebSearchTool(
         const val DEFAULT_MAX_RESULTS: Int = 5
         const val MAX_RESULTS_CAP: Int = 10
         const val DEFAULT_MAX_OUTPUT_CHARS: Int = UntrustedContentEnvelope.DEFAULT_MAX_CHARS
+        const val DEFAULT_MAX_TRANSIENT_RETRIES: Int = 1
+
+        private const val NANOS_PER_MS: Long = 1_000_000L
+        private const val MIN_RETRY_BUDGET_MS: Long = 2_000L
+        private const val MULTI_PROVIDER_PER_ATTEMPT_CAP_MS: Long = 10_000L
+
+        internal val KEYLESS_FALLBACK_ORDER: List<WebSearchProviderType> = listOf(
+            WebSearchProviderType.PARALLEL,
+            WebSearchProviderType.TINYFISH,
+            WebSearchProviderType.EXA,
+        )
+
+        /**
+         * Returns the ordered remaining built-in keyless fallback providers when
+         * [providerConfig] targets one of the default keyless endpoints
+         * (`PARALLEL`, `TINYFISH`, `EXA`). Custom/loopback endpoints keep an
+         * empty fallback list so custom deployments and loopback tests stay
+         * strictly scoped to the configured endpoint.
+         */
+        fun defaultKeylessFallbacksFor(providerConfig: WebSearchProviderConfig): List<WebSearchProvider> {
+            val type = providerConfig.type
+            if (type !in KEYLESS_FALLBACK_ORDER) return emptyList()
+            val defaultUrl = type.defaultEndpointUrl ?: return emptyList()
+            if (!providerConfig.endpointUrl.trim().equals(defaultUrl, ignoreCase = true)) {
+                return emptyList()
+            }
+            return KEYLESS_FALLBACK_ORDER
+                .filter { it != type }
+                .map { fallbackType ->
+                    WebSearchProvider.fromConfig(WebSearchProviderConfig(type = fallbackType))
+                }
+        }
 
         private val JSON_CONTENT_TYPES: Set<String> = setOf("application/json", "text/event-stream")
 
@@ -814,6 +930,7 @@ class WebSearchTool(
          */
         val maxRedirects: Int = 0,
         val httpConfigOverride: SafeHttpClient.Config? = null,
+        val maxTransientRetries: Int = DEFAULT_MAX_TRANSIENT_RETRIES,
     ) {
         init {
             require(defaultMaxResults in MIN_MAX_RESULTS..MAX_RESULTS_CAP) {
@@ -824,6 +941,9 @@ class WebSearchTool(
             }
             require(maxRedirects >= 0) {
                 "maxRedirects must be non-negative, got $maxRedirects"
+            }
+            require(maxTransientRetries >= 0) {
+                "maxTransientRetries must be non-negative, got $maxTransientRetries"
             }
         }
     }
@@ -843,6 +963,7 @@ class WebSearchTool(
     enum class SearchErrorCode {
         INVALID_QUERY,
         MISCONFIGURED,
+        RATE_LIMITED,
         INVALID_RESPONSE,
         HTTP_FAILURE,
     }
@@ -922,7 +1043,9 @@ class WebSearchTool(
     }
 
     /**
-     * Executes a single privacy-scoped web search via [provider] and [httpClient].
+     * Executes a single privacy-scoped web search via [provider] (with bounded
+     * transient retry and automatic failover across [fallbackProviders] for
+     * built-in keyless providers) over [httpClient].
      */
     suspend fun search(
         request: WebSearchRequest,
@@ -944,23 +1067,100 @@ class WebSearchTool(
             )
         val effectiveMaxResults = request.maxResults.coerceIn(MIN_MAX_RESULTS, MAX_RESULTS_CAP)
 
-        val prepared = try {
-            provider.buildRequest(sanitizedQuery, effectiveMaxResults)
-        } catch (e: WebSearchConfigurationException) {
-            return SearchOutcome.Failure(
-                safeMessage = "Web search is not properly configured: ${e.message ?: "invalid configuration"}",
-                errorCode = SearchErrorCode.MISCONFIGURED,
-            )
+        val candidates = ArrayList<WebSearchProvider>(1 + fallbackProviders.size).apply {
+            add(provider)
+            addAll(fallbackProviders)
+        }
+        val baseCfg = config.httpConfigOverride ?: httpClient.defaultConfig
+        val totalBudgetMs = if (remainingBudgetMs != null) {
+            minOf(baseCfg.totalBudgetMs, remainingBudgetMs).coerceAtLeast(1L)
+        } else {
+            baseCfg.totalBudgetMs
+        }
+        val deadlineNanos = clockNanos() + totalBudgetMs * NANOS_PER_MS
+
+        var lastFailure: SearchOutcome.Failure? = null
+
+        for ((providerIdx, activeProvider) in candidates.withIndex()) {
+            val hasMoreProviders = providerIdx + 1 < candidates.size
+            val prepared = try {
+                activeProvider.buildRequest(sanitizedQuery, effectiveMaxResults)
+            } catch (e: WebSearchConfigurationException) {
+                val cfgFailure = SearchOutcome.Failure(
+                    safeMessage = "Web search is not properly configured: ${e.message ?: "invalid configuration"}",
+                    errorCode = SearchErrorCode.MISCONFIGURED,
+                )
+                if (!hasMoreProviders) return cfgFailure
+                lastFailure = cfgFailure
+                continue
+            }
+
+            var attempt = 0
+            while (true) {
+                val remainingMs = remainingBudgetFromDeadline(deadlineNanos)
+                if (remainingMs <= 0L) {
+                    return lastFailure ?: SearchOutcome.Failure(
+                        safeMessage = "Web search failed: request timed out.",
+                        errorCode = SearchErrorCode.HTTP_FAILURE,
+                        httpErrorCode = SafeHttpClient.ErrorCode.TIMEOUT,
+                    )
+                }
+
+                val perAttemptBudgetMs = if (hasMoreProviders) {
+                    minOf(remainingMs, MULTI_PROVIDER_PER_ATTEMPT_CAP_MS).coerceAtLeast(1L)
+                } else {
+                    remainingMs
+                }
+
+                val outcome = executeSingleProviderAttempt(
+                    activeProvider = activeProvider,
+                    prepared = prepared,
+                    sanitizedQuery = sanitizedQuery,
+                    maxResults = effectiveMaxResults,
+                    nonce = nonce,
+                    baseCfg = baseCfg,
+                    attemptBudgetMs = perAttemptBudgetMs,
+                )
+                if (outcome is SearchOutcome.Success) {
+                    return outcome
+                }
+                val failure = outcome as SearchOutcome.Failure
+                lastFailure = failure
+
+                val remainingAfterAttemptMs = remainingBudgetFromDeadline(deadlineNanos)
+                val shouldRetrySameProvider = attempt < config.maxTransientRetries &&
+                    isRetryableTransientFailure(failure) &&
+                    remainingAfterAttemptMs >= MIN_RETRY_BUDGET_MS
+                if (shouldRetrySameProvider) {
+                    attempt++
+                    continue
+                }
+
+                if (hasMoreProviders && shouldFallbackToNextProvider(failure) && remainingAfterAttemptMs > 0L) {
+                    break
+                }
+                return failure
+            }
         }
 
+        return lastFailure ?: SearchOutcome.Failure(
+            safeMessage = "Web search failed: unexpected client error.",
+            errorCode = SearchErrorCode.HTTP_FAILURE,
+            httpErrorCode = SafeHttpClient.ErrorCode.NETWORK_ERROR,
+        )
+    }
+
+    private suspend fun executeSingleProviderAttempt(
+        activeProvider: WebSearchProvider,
+        prepared: PreparedSearchRequest,
+        sanitizedQuery: String,
+        maxResults: Int,
+        nonce: String,
+        baseCfg: SafeHttpClient.Config,
+        attemptBudgetMs: Long,
+    ): SearchOutcome {
         val outcomeAttempt = runCatchingNonCancellation {
             withContext(ioDispatcher) {
-                val baseCfg = config.httpConfigOverride ?: httpClient.defaultConfig
-                val effectiveBudget = if (remainingBudgetMs != null) {
-                    minOf(baseCfg.totalBudgetMs, remainingBudgetMs).coerceAtLeast(1L)
-                } else {
-                    baseCfg.totalBudgetMs
-                }
                 val hasCustomRedirectUnsafeHeader = prepared.headers.keys.any { key ->
                     key.lowercase(Locale.ROOT) !in REDIRECT_SAFE_OR_STRIPPED_HEADERS
                 }
@@ -975,24 +1175,37 @@ class WebSearchTool(
                     headers = prepared.headers,
                     requestBody = prepared.body,
                     config = baseCfg.copy(
-                        totalBudgetMs = effectiveBudget,
+                        totalBudgetMs = attemptBudgetMs,
                         maxRedirects = effectiveRedirects,
                         allowedContentTypes = JSON_CONTENT_TYPES,
                         allowJsonSuffixMediaTypes = true,
+                        allowVpnFakeIp = true,
+                        useSystemProxyIfTrusted = true,
                     ),
                 )
                 when (httpResult) {
-                    is SafeHttpClient.Result.Failure -> SearchOutcome.Failure(
-                        safeMessage = mapHttpErrorToSafeMessage(httpResult),
-                        errorCode = SearchErrorCode.HTTP_FAILURE,
-                        httpErrorCode = httpResult.code,
-                        httpStatus = httpResult.httpStatus,
-                    )
+                    is SafeHttpClient.Result.Failure -> {
+                        val errorCode = if (
+                            httpResult.code == SafeHttpClient.ErrorCode.HTTP_ERROR &&
+                            httpResult.httpStatus == 429
+                        ) {
+                            SearchErrorCode.RATE_LIMITED
+                        } else {
+                            SearchErrorCode.HTTP_FAILURE
+                        }
+                        SearchOutcome.Failure(
+                            safeMessage = mapHttpErrorToSafeMessage(httpResult),
+                            errorCode = errorCode,
+                            httpErrorCode = httpResult.code,
+                            httpStatus = httpResult.httpStatus,
+                        )
+                    }
 
                     is SafeHttpClient.Result.Success -> processSearchResponse(
+                        activeProvider = activeProvider,
                         sanitizedQuery = sanitizedQuery,
                         responseBody = httpResult.response.body,
-                        maxResults = effectiveMaxResults,
+                        maxResults = maxResults,
                         nonce = nonce,
                     )
                 }
@@ -1010,10 +1223,44 @@ class WebSearchTool(
         }
     }
 
+    private fun remainingBudgetFromDeadline(deadlineNanos: Long): Long {
+        val diff = deadlineNanos - clockNanos()
+        if (diff <= 0L) return 0L
+        return (diff + NANOS_PER_MS - 1L) / NANOS_PER_MS
+    }
+
+    private fun isRetryableTransientFailure(failure: SearchOutcome.Failure): Boolean {
+        if (failure.errorCode != SearchErrorCode.HTTP_FAILURE) return false
+        return failure.httpErrorCode == SafeHttpClient.ErrorCode.NETWORK_ERROR ||
+            failure.httpErrorCode == SafeHttpClient.ErrorCode.TIMEOUT
+    }
+
+    private fun shouldFallbackToNextProvider(failure: SearchOutcome.Failure): Boolean =
+        when (failure.errorCode) {
+            SearchErrorCode.RATE_LIMITED,
+            SearchErrorCode.INVALID_RESPONSE -> true
+            SearchErrorCode.HTTP_FAILURE -> when (failure.httpErrorCode) {
+                SafeHttpClient.ErrorCode.TIMEOUT,
+                SafeHttpClient.ErrorCode.NETWORK_ERROR,
+                SafeHttpClient.ErrorCode.DISALLOWED_CONTENT_TYPE -> true
+                SafeHttpClient.ErrorCode.HTTP_ERROR -> {
+                    val status = failure.httpStatus
+                    status == 429 || (status != null && status in 500..599)
+                }
+                SafeHttpClient.ErrorCode.SSRF_BLOCKED ->
+                    failure.safeMessage.contains("could not be resolved", ignoreCase = true)
+                else -> false
+            }
+            SearchErrorCode.INVALID_QUERY,
+            SearchErrorCode.MISCONFIGURED -> false
+        }
+
     /**
      * Parses `web_search` JSON arguments (`{"query": "...", "max_results": 5}`).
-     * Strictly ignores any extra keys (never forwards conversation history or
-     * metadata). Returns `null` when malformed or missing a non-blank `query`.
+     * Accepts common query aliases (`q`, `search_query`) and numeric strings
+     * (e.g. `"5"` -> `5`) for `max_results`, while strictly ignoring extra keys
+     * (never forwarding conversation history or metadata). Returns `null` when
+     * malformed or missing a non-blank query.
      */
     internal fun parseArgumentsJson(argumentsJson: String): WebSearchRequest? {
         if (argumentsJson.isBlank()) return null
@@ -1023,19 +1270,18 @@ class WebSearchTool(
             null
         } ?: return null
 
-        val sanitizedQuery = sanitizeQuery(parsed["query"] as? String) ?: return null
+        val rawQuery = (parsed["query"] as? String)
+            ?: (parsed["q"] as? String)
+            ?: (parsed["search_query"] as? String)
+        val sanitizedQuery = sanitizeQuery(rawQuery) ?: return null
 
         val rawMaxResults = parsed["max_results"] ?: parsed["maxResults"]
         val maxResults = when (rawMaxResults) {
             null -> config.defaultMaxResults
-            is Number -> {
-                val asDouble = rawMaxResults.toDouble()
-                if (!asDouble.isFinite() || asDouble < MIN_MAX_RESULTS.toDouble()) return null
-                if (asDouble >= MAX_RESULTS_CAP.toDouble()) {
-                    MAX_RESULTS_CAP
-                } else {
-                    asDouble.toInt().coerceIn(MIN_MAX_RESULTS, MAX_RESULTS_CAP)
-                }
+            is Number -> parseBoundedInt(rawMaxResults.toDouble()) ?: return null
+            is String -> {
+                val asDouble = rawMaxResults.trim().toDoubleOrNull() ?: return null
+                parseBoundedInt(asDouble) ?: return null
             }
             else -> return null
         }
@@ -1046,17 +1292,36 @@ class WebSearchTool(
         )
     }
 
+    private fun parseBoundedInt(asDouble: Double): Int? {
+        if (!asDouble.isFinite() || asDouble < MIN_MAX_RESULTS.toDouble()) return null
+        return if (asDouble >= MAX_RESULTS_CAP.toDouble()) {
+            MAX_RESULTS_CAP
+        } else {
+            asDouble.toInt().coerceIn(MIN_MAX_RESULTS, MAX_RESULTS_CAP)
+        }
+    }
+
     private fun processSearchResponse(
+        activeProvider: WebSearchProvider,
         sanitizedQuery: String,
         responseBody: String,
         maxResults: Int,
         nonce: String,
     ): SearchOutcome {
-        val rawItems = provider.parseResponse(responseBody, maxResults)
-            ?: return SearchOutcome.Failure(
+        val rawItems = activeProvider.parseResponse(responseBody, maxResults)
+        if (rawItems == null) {
+            val detected = activeProvider.detectErrorCode(responseBody)
+            if (detected == SearchErrorCode.RATE_LIMITED) {
+                return SearchOutcome.Failure(
+                    safeMessage = "Web search failed: provider rate limit exceeded.",
+                    errorCode = SearchErrorCode.RATE_LIMITED,
+                )
+            }
+            return SearchOutcome.Failure(
                 safeMessage = "Web search failed: provider returned a malformed response.",
                 errorCode = SearchErrorCode.INVALID_RESPONSE,
             )
+        }
 
         // Defense-in-depth URL, host, title, and snippet normalization + deduplication
         // for both built-in and custom WebSearchProvider implementations.
@@ -1089,7 +1354,7 @@ class WebSearchTool(
         val items = validItems.values.toList()
         val formatted = formatSearchResults(items)
         val wrapped = UntrustedContentEnvelope.wrapDetailed(
-            source = "web_search:${provider.providerName}",
+            source = "web_search:${activeProvider.providerName}",
             rawContent = formatted,
             maxChars = config.maxOutputChars,
             nonce = nonce,

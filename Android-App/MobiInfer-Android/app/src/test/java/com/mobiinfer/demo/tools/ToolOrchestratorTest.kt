@@ -728,4 +728,26 @@ class ToolOrchestratorTest {
         )
         assertEquals(setOf("docs.example.com", "localhost"), extracted)
     }
+
+    @Test
+    fun pauseAndResumeWallClockExcludesPausedTimeFromToolBudget() {
+        val clock = FakeClock()
+        val state = ToolLoopState(startedAtNanos = clock.nanos())
+
+        // 2s of active tool execution.
+        clock.advanceMs(2_000L)
+        assertEquals(2_000L, state.elapsedMs(clock.nanos()))
+        assertEquals(ToolOrchestrator.MAX_TURN_TOOL_WALL_MS - 2_000L, state.remainingBudgetMs(nowNanos = clock.nanos()))
+
+        // Pause for 90s of on-device LLM inference -> must NOT consume tool budget!
+        state.pauseWallClock(clock.nanos())
+        clock.advanceMs(90_000L)
+        assertEquals(2_000L, state.elapsedMs(clock.nanos()))
+        state.resumeWallClock(clock.nanos())
+
+        // 3s more active tool execution -> total elapsed is 5s, not 95s.
+        clock.advanceMs(3_000L)
+        assertEquals(5_000L, state.elapsedMs(clock.nanos()))
+        assertEquals(ToolOrchestrator.MAX_TURN_TOOL_WALL_MS - 5_000L, state.remainingBudgetMs(nowNanos = clock.nanos()))
+    }
 }
