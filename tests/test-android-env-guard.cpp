@@ -1768,6 +1768,19 @@ static void test_unified_prop_registry_snapshots() {
     }
 }
 
+static void test_htp_sessions_property() {
+    const auto read = [](const char * value) {
+        return mobiinfer::read_android_htp_sessions_prop([value](const char * key) {
+            return std::string(std::strcmp(key, "debug.mobiinfer.htp_sessions") == 0 ? value : "");
+        });
+    };
+    CHECK(read("1") == 1, "HTP property selects one session");
+    CHECK(read("2") == 2, "HTP property selects two sessions");
+    for (const char * raw : { "", "0", "-1", "3", "garbage", "1x", "2.0", "2147483648", "999999999999999999999999" }) {
+        CHECK(read(raw) == 0, "HTP property '%s' leaves session count on automatic", raw);
+    }
+}
+
 static void test_dspine_draft_upper_htp_pin_policy() {
     // Pin compact DFlashSpine and DFlash2 drafts to HTP1 when running a dual/multi-HTP split
     // with a valid HTP1 device, while keeping oversized or non-pin drafts on the default device list.
@@ -1825,6 +1838,7 @@ int main() {
     test_adsp_search_path_merge();
     test_openmp_blocktime_and_dense_cpu_policy();
     test_unified_prop_registry_snapshots();
+    test_htp_sessions_property();
     test_dspine_draft_upper_htp_pin_policy();
 
     std::printf("test-android-env-guard: %d passed, %d failed\n", g_pass, g_fail);
