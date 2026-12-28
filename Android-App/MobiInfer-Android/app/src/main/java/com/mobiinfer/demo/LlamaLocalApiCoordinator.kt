@@ -56,10 +56,9 @@ internal class LlamaLocalApiCoordinator(
     val localApiRunningInfoFlow: StateFlow<LlamaEngine.LocalApiRunningInfo> =
         _localApiRunningInfo.asStateFlow()
 
-    // Kept strictly in memory (never persisted to SharedPreferences) so toggling
-    // LAN access while the API is running preserves the session's active API key.
+    // Retain only a handle to the encrypted record, never the user's key.
     @Volatile
-    private var activeLocalApiKey: String = ""
+    private var activeCredential: LocalApiKeyStore.Selection? = null
 
     @Volatile
     var internalLoopbackPort: Int = 0
@@ -76,9 +75,12 @@ internal class LlamaLocalApiCoordinator(
     @Volatile
     private var pendingSilentLoopbackDowngrade: Boolean = false
 
-    fun hasActiveLocalApiKey(): Boolean = activeLocalApiKey.isNotEmpty()
+    fun hasActiveLocalApiKey(): Boolean = activeCredential?.requiresKey == true
 
-    fun activeLocalApiKey(): String = activeLocalApiKey
+    fun readKeyForExplicitCopy(): String? {
+        val credential = activeCredential?.takeIf { it.requiresKey } ?: return null
+        return credential.read()?.takeIf { activeCredential === credential }
+    }
 
     fun currentExposedPort(): Int = _localApiPort.value
 
@@ -99,7 +101,7 @@ internal class LlamaLocalApiCoordinator(
 
     fun startLocalApiOnDispatcher(
         port: Int,
-        key: String,
+        credential: LocalApiKeyStore.Selection,
         lanEnabled: Boolean,
     ): Int {
         if (!ModelPrefsStore.isValidLocalApiPort(port)) {
@@ -113,7 +115,7 @@ internal class LlamaLocalApiCoordinator(
         return performBindOrRebindLocked(
             lanEnabled = lanEnabled,
             port = port,
-            key = key,
+            credential = credential,
             successVerb = "Listening",
             failureVerb = "Start",
         )
@@ -122,8 +124,8 @@ internal class LlamaLocalApiCoordinator(
     fun rebindLocalApiOnDispatcher(
         lanEnabled: Boolean,
         port: Int,
-        key: String,
     ): Int {
+        val credential = activeCredential ?: return 0
         when (
             LocalApiLifecyclePolicy.resolveRebindAction(
                 portValid = ModelPrefsStore.isValidLocalApiPort(port),
@@ -146,7 +148,7 @@ internal class LlamaLocalApiCoordinator(
         return performBindOrRebindLocked(
             lanEnabled = lanEnabled,
             port = port,
-            key = key,
+            credential = credential,
             successVerb = "Rebound",
             failureVerb = "Rebind",
         )
@@ -155,17 +157,21 @@ internal class LlamaLocalApiCoordinator(
     private fun performBindOrRebindLocked(
         lanEnabled: Boolean,
         port: Int,
-        key: String,
+        credential: LocalApiKeyStore.Selection,
         successVerb: String,
         failureVerb: String,
     ): Int {
-        val trimmedKey = key.trim()
         val bindHost = ModelPrefsStore.localApiBindHost(lanEnabled)
-        val boundPort = rebindLocalApiNative(bindHost, port, trimmedKey)
+        val boundPort = credential.read()?.let { rebindLocalApiNative(bindHost, port, it) }
+            ?: run {
+                // Never rebind with an empty key, or leave a LAN listener up after a failed downgrade.
+                if (isUserExposed) stopLocalApiOnDispatcher()
+                return LlamaEngine.LOCAL_API_ERR_KEY_UNAVAILABLE
+            }
         if (boundPort > 0) {
             setUserExposed(true)
             pendingSilentLoopbackDowngrade = false
-            activeLocalApiKey = trimmedKey
+            activeCredential = credential
             internalLoopbackPort = boundPort
             internalLoopbackToken = try {
                 localApiInternalTokenNative().trim()
@@ -176,7 +182,7 @@ internal class LlamaLocalApiCoordinator(
             }
             publishRunningState(boundPort, bindHost)
             logRuntime(
-                "$successVerb on http://$bindHost:$boundPort/v1 (lan=$lanEnabled, auth=${trimmedKey.isNotEmpty()})"
+                "$successVerb on http://$bindHost:$boundPort/v1 (lan=$lanEnabled, auth=${credential.requiresKey})"
             )
         } else {
             setUserExposed(false)
@@ -200,7 +206,6 @@ internal class LlamaLocalApiCoordinator(
         return rebindLocalApiOnDispatcher(
             lanEnabled = lanEnabled,
             port = currentPort,
-            key = activeLocalApiKey,
         )
     }
 
@@ -269,7 +274,7 @@ internal class LlamaLocalApiCoordinator(
     }
 
     fun resetState(stopService: Boolean) {
-        activeLocalApiKey = ""
+        activeCredential = null
         setUserExposed(false)
         pendingSilentLoopbackDowngrade = false
         internalLoopbackPort = 0
@@ -425,7 +430,7 @@ internal class LlamaLocalApiCoordinator(
             internalLoopbackPort = boundPort
             setUserExposed(false)
             pendingSilentLoopbackDowngrade = false
-            activeLocalApiKey = ""
+            activeCredential = null
             _localApiPort.value = 0
             _localApiBindHost.value = ModelPrefsStore.LOCAL_API_BIND_LOOPBACK
             _localApiRunningInfo.value = LocalApiLifecyclePolicy.hiddenRunningInfo(boundPort)
@@ -486,7 +491,7 @@ internal class LlamaLocalApiCoordinator(
                 ?: preferredLocalApiPort()
             val lanEnabled = prevHost == ModelPrefsStore.LOCAL_API_BIND_LAN
             // rebindLocalApiOnDispatcher() already falls back to ensureSilentLoopbackListenerLocked() on failure.
-            rebindLocalApiOnDispatcher(lanEnabled, prevPort, activeLocalApiKey)
+            rebindLocalApiOnDispatcher(lanEnabled, prevPort)
         } else {
             ensureSilentLoopbackListenerLocked()
         }
@@ -495,7 +500,7 @@ internal class LlamaLocalApiCoordinator(
     fun stopLocalApiOnDispatcher() {
         val wasExposed = isUserExposed || _localApiPort.value > 0
         setUserExposed(false)
-        activeLocalApiKey = ""
+        activeCredential = null
         _localApiPort.value = 0
         _localApiBindHost.value = ModelPrefsStore.LOCAL_API_BIND_LOOPBACK
         stopForegroundService()

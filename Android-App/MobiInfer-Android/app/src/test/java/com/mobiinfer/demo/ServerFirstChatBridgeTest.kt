@@ -1013,4 +1013,23 @@ class ServerFirstChatBridgeTest {
         assertEquals("assistant", turns[3].role)
         assertEquals("Continuing cleanly.", turns[3].text)
     }
+
+    @Test
+    fun streamChunkFormatterEmitsStructuredToolCallsEvenWhenProseMentionsToolCallTag() {
+        val formatter = ServerFirstChatBridge.StreamChunkFormatter()
+        formatter.onContentDelta("Note: do not print literal <tool_call> prose; calling search now.")
+        val tc = LocalServerChatClient.ToolCall(
+            id = "call_ws_1",
+            name = "web_search",
+            arguments = """{"query":"kotlin 2.1"}""",
+        )
+        val tail = formatter.onCompleted(listOf(tc))
+        assertTrue("Structured tool call must NOT be suppressed by literal prose mention", tail.contains("\"web_search\""))
+
+        // Conversely, when rawContent ALREADY contains a valid parsed <tool_call>, do NOT duplicate it.
+        val dedupFormatter = ServerFirstChatBridge.StreamChunkFormatter()
+        dedupFormatter.onContentDelta("""<tool_call>{"name":"web_search","arguments":{"query":"kotlin 2.1"}}</tool_call>""")
+        val dedupTail = dedupFormatter.onCompleted(listOf(tc))
+        assertEquals("", dedupTail)
+    }
 }

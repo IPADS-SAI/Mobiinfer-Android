@@ -38,7 +38,7 @@ void MoeRuntime::Impl::stop_api_http_locked(bool reset_routes) {
     }
     api_port.store(0, std::memory_order_release);
     api_bind_host.clear();
-    api_key_active.clear();
+    active_key_verifier = {};
     if (reset_routes) {
         api_routes.reset();
         api_routes_owner = nullptr;
@@ -46,15 +46,15 @@ void MoeRuntime::Impl::stop_api_http_locked(bool reset_routes) {
     }
 }
 
-int MoeRuntime::startLocalApi(int port, const std::string & api_key) {
-    return rebindLocalApi(kLocalApiLoopbackHost, port, api_key);
+int MoeRuntime::startLocalApi(int port, const mobiinfer::LocalApiKeyVerifier & key_verifier) {
+    return rebindLocalApi(kLocalApiLoopbackHost, port, key_verifier);
 }
 
-int MoeRuntime::startLocalApi(int port, const std::string & api_key, const std::string & bind_host) {
-    return rebindLocalApi(bind_host, port, api_key);
+int MoeRuntime::startLocalApi(int port, const mobiinfer::LocalApiKeyVerifier & key_verifier, const std::string & bind_host) {
+    return rebindLocalApi(bind_host, port, key_verifier);
 }
 
-int MoeRuntime::rebindLocalApi(const std::string & bind_host, int port, const std::string & api_key) {
+int MoeRuntime::rebindLocalApi(const std::string & bind_host, int port, const mobiinfer::LocalApiKeyVerifier & key_verifier) {
     std::lock_guard<std::mutex> lock(impl->api_mutex);
     impl->check_worker();
     if (!impl->server || !impl->worker.joinable()) return 0;
@@ -71,7 +71,7 @@ int MoeRuntime::rebindLocalApi(const std::string & bind_host, int port, const st
     if (impl->api_http) {
         if ((ephemeral_loopback || impl->api_http->port == port) &&
             impl->api_bind_host == bind_host &&
-            impl->api_key_active == api_key) {
+            impl->active_key_verifier == key_verifier) {
             return impl->api_http->port;
         }
         // Zero-reload listener swap: stop ONLY the HTTP server socket while
@@ -149,7 +149,7 @@ int MoeRuntime::rebindLocalApi(const std::string & bind_host, int port, const st
         return res;
     };
 
-    auto wrap_handler = [this, api_key, internal_token, loopback_only, make_unauthorized_res](
+    auto wrap_handler = [this, key_verifier, internal_token, loopback_only, make_unauthorized_res](
                             const server_http_context::handler_t & handler,
                             const char * method,
                             const char * route_path,
@@ -158,13 +158,13 @@ int MoeRuntime::rebindLocalApi(const std::string & bind_host, int port, const st
         const std::string method_str = method ? method : "GET";
         const std::string fallback_path = route_path ? route_path : "/";
         return [this, handler, method_str, fallback_path, require_auth, track_telemetry,
-                api_key, internal_token, loopback_only,
+                key_verifier, internal_token, loopback_only,
                 make_unauthorized_res](const server_http_req & req) -> server_http_res_ptr {
             const std::string req_path = req.path.empty() ? fallback_path : req.path;
             bool record_external = false;
             if (require_auth) {
                 const auto verdict = mobiinfer::classify_http_request_auth(
-                    req.headers, req.remote_addr, api_key, internal_token, loopback_only);
+                    req.headers, req.remote_addr, key_verifier, internal_token, loopback_only);
                 if (!verdict.authorized) {
                     if (track_telemetry) {
                         mobiinfer::LocalApiRequestRecord rec;
@@ -271,18 +271,18 @@ int MoeRuntime::rebindLocalApi(const std::string & bind_host, int port, const st
     };
 
     auto wrap_chat_handler = [this, wrap_handler, template_supports_thinking,
-                              server_default_thinking, api_key, internal_token,
+                              server_default_thinking, key_verifier, internal_token,
                               loopback_only, make_unauthorized_res](
                                  const server_http_context::handler_t & handler,
                                  const char * route_path) -> server_http_context::handler_t {
         const std::string fallback_path = route_path ? route_path : "/v1/chat/completions";
         auto wrapped = wrap_handler(handler, "POST", fallback_path.c_str(), /*require_auth=*/false, /*track_telemetry=*/false);
         return [this, wrapped, fallback_path, template_supports_thinking, server_default_thinking,
-                api_key, internal_token, loopback_only, make_unauthorized_res](
+                key_verifier, internal_token, loopback_only, make_unauthorized_res](
                    const server_http_req & req) -> server_http_res_ptr {
             const std::string req_path = req.path.empty() ? fallback_path : req.path;
             const auto auth = mobiinfer::classify_http_request_auth(
-                req.headers, req.remote_addr, api_key, internal_token, loopback_only);
+                req.headers, req.remote_addr, key_verifier, internal_token, loopback_only);
             if (!auth.authorized) {
                 mobiinfer::LocalApiRequestRecord rec;
                 rec.method = "POST";
@@ -612,7 +612,7 @@ int MoeRuntime::rebindLocalApi(const std::string & bind_host, int port, const st
 
     const int bound_port = http->port;
     const bool is_silent_internal_loopback =
-        loopback_only && !internal_token.empty() && mobiinfer::constant_time_equals(api_key, internal_token);
+        loopback_only && !internal_token.empty() && key_verifier.matches(internal_token);
     if (is_silent_internal_loopback) {
         impl->api_telemetry.mark_stopped();
     } else {
@@ -620,14 +620,14 @@ int MoeRuntime::rebindLocalApi(const std::string & bind_host, int port, const st
     }
     impl->api_http = std::move(http);
     impl->api_bind_host = bind_host;
-    impl->api_key_active = api_key;
+    impl->active_key_verifier = key_verifier;
     impl->api_model_id = status_model_id;
     impl->api_port.store(bound_port, std::memory_order_release);
     LOGi("MoE runtime: local OpenAI API listening on http://%s:%d/v1 (lan=%d, auth=%d, thinking=%d)",
          bind_host.c_str(),
          bound_port,
          loopback_only ? 0 : 1,
-         api_key.empty() ? 0 : 1,
+         key_verifier.empty() ? 0 : 1,
          (template_supports_thinking && impl->thinking.load(std::memory_order_acquire)) ? 1 : 0);
     return bound_port;
 }

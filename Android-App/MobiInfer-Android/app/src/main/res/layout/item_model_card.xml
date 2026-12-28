@@ -180,7 +180,7 @@
                     android:layout_height="wrap_content"
                     android:ellipsize="end"
                     android:fontFeatureSettings="tnum"
-                    android:maxLines="1"
+                    android:maxLines="2"
                     android:textColor="@color/settings_text_secondary"
                     android:textSize="11.5sp"
                     android:visibility="invisible"

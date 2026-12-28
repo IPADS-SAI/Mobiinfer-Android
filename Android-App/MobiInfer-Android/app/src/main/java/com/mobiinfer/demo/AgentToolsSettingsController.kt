@@ -20,6 +20,7 @@ import com.mobiinfer.demo.tools.AgentToolsConfig
 import com.mobiinfer.demo.tools.AgentToolsPrefsStore
 import com.mobiinfer.demo.tools.AgentToolsRuntime
 import com.mobiinfer.demo.tools.CustomJsonHttpMethod
+import com.mobiinfer.demo.tools.LinuxShellTool
 import com.mobiinfer.demo.tools.McpClientManager
 import com.mobiinfer.demo.tools.McpProtocol
 import com.mobiinfer.demo.tools.McpToolClassifier
@@ -48,7 +49,7 @@ internal class AgentToolsSettingsController(
     private val engine: LlamaEngine,
 ) {
     private var currentConfig: AgentToolsConfig = AgentToolsConfig()
-    private var selectedSearchProvider: WebSearchProviderType = WebSearchProviderType.EXA
+    private var selectedSearchProvider: WebSearchProviderType = WebSearchProviderType.PARALLEL
     private var selectedCustomMethod: CustomJsonHttpMethod = CustomJsonHttpMethod.GET
     private var updatingSwitches: Boolean = false
 
@@ -153,7 +154,7 @@ internal class AgentToolsSettingsController(
     }
 
     private fun renderHeaderSummary() {
-        val activeCount = currentConfig.enabledFeatureCount
+        val activeCount = currentConfig.enabledFeatureCount + if (LinuxShellTool.active(activity) != null) 1 else 0
         val dot = activity.findViewById<View>(R.id.settings_agent_tools_dot)
         val dotColor = if (activeCount > 0) {
             activity.getColor(R.color.welcome_chipset_supported)
@@ -216,8 +217,23 @@ internal class AgentToolsSettingsController(
                 renderSearchProviderControls()
                 val endpointField = activity.findViewById<EditText>(R.id.et_agent_search_endpoint)
                 val currentText = endpointField.text?.toString().orEmpty().trim()
-                if (currentText.isEmpty() || currentText == previousDefault) {
-                    endpointField.setText(next.defaultEndpointUrl.orEmpty())
+                val nextDefault = next.defaultEndpointUrl.orEmpty()
+                val isBuiltInKeyless = !next.requiresApiKey && !next.supportsApiKey && nextDefault.isNotEmpty()
+                if (isBuiltInKeyless || currentText.isEmpty() || currentText == previousDefault) {
+                    endpointField.setText(nextDefault)
+                }
+                // Auto-persist built-in keyless provider switches immediately so
+                // navigating back never silently reverts to the previous provider.
+                if (isBuiltInKeyless) {
+                    AgentToolsPrefsStore.updateWebSearchSettings(
+                        context = activity.applicationContext,
+                        provider = next,
+                        endpoint = nextDefault,
+                        apiKey = currentConfig.webSearchApiKey,
+                        customMethod = selectedCustomMethod,
+                    )
+                    currentConfig = AgentToolsPrefsStore.load(activity.applicationContext)
+                    activity.findViewById<TextView>(R.id.tv_agent_search_error).isVisible = false
                 }
             }
             .setNegativeButton(R.string.cancel, null)
