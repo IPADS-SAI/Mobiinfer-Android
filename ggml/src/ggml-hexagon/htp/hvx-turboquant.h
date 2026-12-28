@@ -9,7 +9,10 @@
 // targeting Snapdragon Hexagon HVX v73..v85 with ZERO per-32-block scale overhead and
 // ZERO scalar VTCM loads (100% HVX vector loads + vdelta scale splat / vextract).
 //
-// Payload-first HVX-native memory layouts (n must be a multiple of 128, e.g. d=128, 256):
+// Payload-first HVX-native memory layouts:
+//   - TQ4_0 / TQ3_0: n must be a multiple of 128 (e.g. d=128, 256, 384, 512).
+//   - TQ3_QJL / TQ4_QJL quantizers: n must be a power of 2 >= 128 (e.g. d=128, 256, 512)
+//     because residual projection applies an in-place n-point FWHT (hvx_fwht_blocks_f32_inplace).
 //
 // 1. TurboQuant-4bit (TQ4_0): n/2 + 2 bytes (66 B @ d=128 = 4.125 b/v; 130 B @ d=256 = 4.0625 b/v)
 //      [0 .. n/2-1]     : packed 4-bit sign-magnitude Lloyd-Max codes (code = (sign<<3) | mag)
@@ -1039,8 +1042,11 @@ static __attribute__((noinline, unused)) float hvx_tq_qjl_dot_f16(
 static __attribute__((noinline, unused)) void hvx_tq3_qjl_quantize_row_f32(
         uint8_t * restrict dst, const float * restrict src,
         const uint32_t * restrict qjl_sign_mask, float * restrict scratch_f32, uint32_t n) {
-    assert((n & 127u) == 0u && n >= 128u);
+    assert(n >= 128u && (n & (n - 1u)) == 0u);
     assert((((uintptr_t) scratch_f32) & 127u) == 0u);
+    if (n < 128u || (n & (n - 1u)) != 0u) {
+        return;
+    }
 
     uint16_t sig_u16 = 0u;
     const float inv  = hvx_tq_row_rms_f32(src, n, &sig_u16);
@@ -1258,8 +1264,11 @@ static __attribute__((noinline, unused)) float hvx_tq3_qjl_dot_f16(
 static __attribute__((noinline, unused)) void hvx_tq4_qjl_quantize_row_f32(
         uint8_t * restrict dst, const float * restrict src,
         const uint32_t * restrict qjl_sign_mask, float * restrict scratch_f32, uint32_t n) {
-    assert((n & 127u) == 0u && n >= 128u);
+    assert(n >= 128u && (n & (n - 1u)) == 0u);
     assert((((uintptr_t) scratch_f32) & 127u) == 0u);
+    if (n < 128u || (n & (n - 1u)) != 0u) {
+        return;
+    }
 
     uint16_t sig_u16 = 0u;
     const float inv  = hvx_tq_row_rms_f32(src, n, &sig_u16);

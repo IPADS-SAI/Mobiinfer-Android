@@ -357,6 +357,41 @@ static float ref_tq3_qjl_mse_dot_exact(const __fp16 * q_rot, const uint8_t * src
     return (float) (acc * (double) sigma);
 }
 
+static float ref_tq4_qjl_mse_dot_exact(const __fp16 * q_rot, const uint8_t * src, uint32_t n, float * out_qk_scale) {
+    const float sigma = hvx_tq_fp16_bits_to_f32(hvx_tq_load_u16(src + (n >> 1)));
+    if (sigma == 0.0f) {
+        *out_qk_scale = 0.0f;
+        return 0.0f;
+    }
+    const uint8_t * lo2 = src;
+    const uint8_t * hi1 = src + (n >> 2);
+    double acc = 0.0;
+    double sc  = 0.0;
+    for (uint32_t base = 0u; base < n; base += 128u) {
+        const uint8_t * cl = lo2 + (base >> 2);
+        const uint8_t * ch = hi1 + (base >> 3);
+        for (uint32_t j = 0u; j < 64u; ++j) {
+            uint32_t k   = j & 31u;
+            uint32_t sh0 = (j < 32u) ? 0u : 4u;
+            uint32_t sh1 = (j < 32u) ? 2u : 6u;
+            uint8_t m0 = (cl[k] >> sh0) & 3u;
+            uint8_t m1 = (cl[k] >> sh1) & 3u;
+            uint32_t idx0 = 2u * j;
+            uint32_t idx1 = 2u * j + 1u;
+            uint8_t s0 = (ch[idx0 >> 3] >> (idx0 & 7u)) & 1u;
+            uint8_t s1 = (ch[idx1 >> 3] >> (idx1 & 7u)) & 1u;
+            double v0 = (double) hvx_tq_fp16_bits_to_f32(hvx_tq3_lloyd_fp16_lut[2u * (m0 | (s0 << 2))]);
+            double v1 = (double) hvx_tq_fp16_bits_to_f32(hvx_tq3_lloyd_fp16_lut[2u * (m1 | (s1 << 2))]);
+            double q0 = (double) (float) q_rot[base + j];
+            double q1 = (double) (float) q_rot[base + 64u + j];
+            acc += q0 * v0 + q1 * v1;
+            sc  += fabs(q0 * v0 * (double) sigma) + fabs(q1 * v1 * (double) sigma);
+        }
+    }
+    *out_qk_scale = (float) sc;
+    return (float) (acc * (double) sigma);
+}
+
 static float ref_qjl_dot(const __fp16 * q_qjl, const uint8_t * bits, uint16_t gamma_u16, uint32_t n) {
     const float g = hvx_tq_fp16_bits_to_f32(gamma_u16);
     float acc = 0.0f;
@@ -504,8 +539,92 @@ static void run_parity_case(const char * name, uint32_t n, uint32_t off) {
         g_tq4_qjl_quant(dst, g_y, g_qjl_signs, g_scratch, vn);
         check_guards(g_qbuf, off, nb, "tq4_qjl_quant");
 
-        float dot_hvx = g_tq4_qjl_dot(g_q_rot, g_q_qjl, dst, vn);
+        uint16_t gamma_u16 = hvx_tq_load_u16(dst + (n >> 1) + 2u);
+        float qjl_ref  = ref_qjl_dot(g_q_qjl, dst + (3u * n >> 3), gamma_u16, n);
+        float qk_scale = 0.0f;
+        float mse_ref  = ref_tq4_qjl_mse_dot_exact(g_q_rot, dst, n, &qk_scale);
+        float dot_ref  = mse_ref + qjl_ref;
+        float dot_hvx  = g_tq4_qjl_dot(g_q_rot, g_q_qjl, dst, vn);
         CHECK(!is_nonfinite_f32(dot_hvx), "%s tq4_qjl_dot non-finite", name);
+        CHECK(fabsf(dot_hvx - dot_ref) <= 2e-3f * fmaxf(1.0f, qk_scale + fabsf(qjl_ref)),
+              "%s tq4_qjl_dot mismatch: hvx=%g ref=%g", name, dot_hvx, dot_ref);
+    }
+}
+
+// Multi-row parity test for hvx_tq4_dequantize_block_f16 and hvx_tq3_dequantize_block_f16:
+// covers nrows=5 (2x paired loop + odd-row tail), both 128B-aligned and unaligned src_stride,
+// for d=128 and d=256, plus -DNDEBUG runtime non-pow2 guard check on QJL quantizers.
+static void test_block_dequant_and_pow2_guards(void) {
+    static uint8_t blk_src[8 * 256 + 256] __attribute__((aligned(128)));
+    static uint8_t blk_dst[8 * 512 + 256] __attribute__((aligned(128)));
+    const uint32_t dims[]  = { 128u, 256u };
+    const uint32_t nrows   = 5u;
+
+    for (size_t di = 0; di < sizeof(dims) / sizeof(dims[0]); ++di) {
+        const uint32_t d        = dims[di];
+        volatile uint32_t vd    = d;
+        const size_t dst_stride = hex_round_up((size_t) d * sizeof(__fp16), 128u);
+
+        const size_t tq4_strides[2] = { 256u, (size_t) HVX_TQ4_ROW_BYTES(d) };
+        const size_t tq3_strides[2] = { 128u, (size_t) HVX_TQ3_ROW_BYTES(d) };
+
+        for (int mode = 0; mode < 2; ++mode) {
+            // TQ4 block dequant parity (aligned & unaligned src_stride)
+            const size_t s4 = tq4_strides[mode];
+            memset(blk_src, 0, sizeof(blk_src));
+            memset(blk_dst, SENTINEL_U8, sizeof(blk_dst));
+            for (uint32_t r = 0u; r < nrows; ++r) {
+                for (uint32_t i = 0u; i < d; ++i) g_y[i] = next_f32(-3.0f, 3.0f);
+                g_tq4_quant(blk_src + r * s4, g_y, vd);
+            }
+            g_tq4_blk_dq(blk_dst, dst_stride, blk_src, s4, nrows, vd);
+            for (uint32_t r = 0u; r < nrows; ++r) {
+                ref_tq4_dequant(g_dq_ref, blk_src + r * s4, d);
+                verify_f16_parity((const __fp16 *) (blk_dst + r * dst_stride), g_dq_ref, d,
+                                  mode == 0 ? "tq4_blk_aligned" : "tq4_blk_unaligned");
+            }
+            for (size_t k = nrows * dst_stride; k < nrows * dst_stride + 128u; ++k) {
+                CHECK(blk_dst[k] == SENTINEL_U8, "tq4_blk tail guard corrupted at %zu", k);
+            }
+
+            // TQ3 block dequant parity (aligned & unaligned src_stride)
+            const size_t s3 = tq3_strides[mode];
+            memset(blk_src, 0, sizeof(blk_src));
+            memset(blk_dst, SENTINEL_U8, sizeof(blk_dst));
+            for (uint32_t r = 0u; r < nrows; ++r) {
+                for (uint32_t i = 0u; i < d; ++i) g_y[i] = next_f32(-3.0f, 3.0f);
+                g_tq3_quant(blk_src + r * s3, g_y, vd);
+            }
+            g_tq3_blk_dq(blk_dst, dst_stride, blk_src, s3, nrows, vd);
+            for (uint32_t r = 0u; r < nrows; ++r) {
+                ref_tq3_dequant(g_dq_ref, blk_src + r * s3, d);
+                verify_f16_parity((const __fp16 *) (blk_dst + r * dst_stride), g_dq_ref, d,
+                                  mode == 0 ? "tq3_blk_aligned" : "tq3_blk_unaligned");
+            }
+            for (size_t k = nrows * dst_stride; k < nrows * dst_stride + 128u; ++k) {
+                CHECK(blk_dst[k] == SENTINEL_U8, "tq3_blk tail guard corrupted at %zu", k);
+            }
+        }
+    }
+
+    // Verify -DNDEBUG runtime non-pow2 guard in QJL quantizers (n=384 must early-return untouched)
+    volatile uint32_t bad_n = 384u;
+    memset(g_qbuf, SENTINEL_U8, sizeof(g_qbuf));
+    memset(g_scratch, SENTINEL_U8, sizeof(g_scratch));
+    g_tq3_qjl_quant(g_qbuf + GUARD_B, g_y, g_qjl_signs, g_scratch, bad_n);
+    g_tq4_qjl_quant(g_qbuf + GUARD_B, g_y, g_qjl_signs, g_scratch, bad_n);
+    for (size_t k = 0; k < sizeof(g_qbuf); ++k) {
+        if (g_qbuf[k] != SENTINEL_U8) {
+            CHECK(false, "non-pow2 QJL guard failed: dst mutated at byte %zu", k);
+            break;
+        }
+    }
+    const uint8_t * scr_b = (const uint8_t *) g_scratch;
+    for (size_t k = 0; k < sizeof(g_scratch); ++k) {
+        if (scr_b[k] != SENTINEL_U8) {
+            CHECK(false, "non-pow2 QJL guard failed: scratch mutated at byte %zu", k);
+            break;
+        }
     }
 }
 
@@ -589,7 +708,8 @@ static void test_parity_and_edges(void) {
            n_trials, true_dot, mean_tq3_mse, mean_tq3_qjl, bias_tq3_qjl, mean_tq4_qjl, bias_tq4_qjl);
     CHECK(bias_tq3_qjl < 0.03, "tq3_qjl empirical bias too large: %.4f", bias_tq3_qjl);
     CHECK(bias_tq4_qjl < 0.02, "tq4_qjl empirical bias too large: %.4f", bias_tq4_qjl);
-    printf("[1] Parity, edge cases, sentinels & QJL unbiasedness: OK\n");
+    test_block_dequant_and_pow2_guards();
+    printf("[1] Parity, block-dequant, non-pow2 guards, sentinels & QJL unbiasedness: OK\n");
 }
 
 // ============================================================================
@@ -654,12 +774,15 @@ static void bench_vtcm(uint8_t * vtcm, bool use_hw_vtcm) {
         }
         fill_q4_0_rows(vtcm_q4, q4_str, BENCH_ROWS, D);
 
-        // --- A. Dequantize-to-FP16 (64 rows in VTCM, warm I-cache before timing) ---
-        // Warmup all dequant kernels once so steady-state VTCM cycles have zero cold I-cache jitter.
+        // --- A. Dequantize-to-FP16 (64 rows in VTCM, symmetric warmup before timing) ---
         g_q8_blk_dq((uint8_t *) vtcm_fp16_out, fp16_str, vtcm_q8, q8_str, BENCH_ROWS, vD);
         g_q4_blk_dq((uint8_t *) vtcm_fp16_out, fp16_str, vtcm_q4, q4_str, BENCH_ROWS, vD);
         g_tq4_blk_dq((uint8_t *) vtcm_fp16_out, fp16_str, vtcm_tq4, tq_str, BENCH_ROWS, vD);
         g_tq3_blk_dq((uint8_t *) vtcm_fp16_out, fp16_str, vtcm_tq3, tq_str, BENCH_ROWS, vD);
+        for (uint32_t r = 0u; r < 2u; ++r) {
+            g_tq3_qjl_dq((__fp16 *) ((uint8_t *) vtcm_fp16_out + (size_t) r * fp16_str),
+                         vtcm_tq3_qjl + (size_t) r * tq_str, vD);
+        }
         for (uint32_t r = 0u; r < BENCH_ROWS; ++r) {
             memcpy((uint8_t *) vtcm_fp16_out + (size_t) r * fp16_str,
                    vtcm_q8 + (size_t) r * q8_str, (D / QK8_0) * sizeof(block_q8_0));
@@ -696,9 +819,15 @@ static void bench_vtcm(uint8_t * vtcm, bool use_hw_vtcm) {
         }
         uint64_t c_dq_tq3_qjl = hexagon_sim_read_pcycles() - t0;
 
-        // --- B. Fused <Q, K> Attention Score Dot-Product (64 rows in VTCM) ---
+        // --- B. Fused <Q, K> Attention Score Dot-Product (64 rows in VTCM, symmetric warmup) ---
         volatile float sink = 0.0f;
         float acc = 0.0f;
+        acc += g_q8_dot(vtcm_q_rot, vtcm_q8, vD);
+        acc += g_q4_dot(vtcm_q_rot, vtcm_q4, vD);
+        acc += g_tq4_dot(vtcm_q_rot, vtcm_tq4, vD);
+        acc += g_tq3_dot(vtcm_q_rot, vtcm_tq3, vD);
+        acc += g_tq3_qjl_dot(vtcm_q_rot, vtcm_q_qjl, vtcm_tq3_qjl, vD);
+        acc += g_tq4_qjl_dot(vtcm_q_rot, vtcm_q_qjl, vtcm_tq4_qjl, vD);
 
         t0 = hexagon_sim_read_pcycles();
         for (uint32_t r = 0u; r < BENCH_ROWS; ++r) acc += g_q8_dot(vtcm_q_rot, vtcm_q8 + (size_t) r * q8_str, vD);
@@ -727,7 +856,12 @@ static void bench_vtcm(uint8_t * vtcm, bool use_hw_vtcm) {
         sink = acc;
         (void) sink;
 
-        // --- C. Quantize F32 -> KV (64 rows in VTCM) ---
+        // --- C. Quantize F32 -> KV (64 rows in VTCM, symmetric warmup) ---
+        g_q8_quant(vtcm_q8, vtcm_f32, (int) vD);
+        g_tq4_quant(vtcm_tq4, vtcm_f32, vD);
+        g_tq3_quant(vtcm_tq3, vtcm_f32, vD);
+        g_tq3_qjl_quant(vtcm_tq3_qjl, vtcm_f32, vtcm_signs, vtcm_scratch, vD);
+
         t0 = hexagon_sim_read_pcycles();
         for (uint32_t r = 0u; r < BENCH_ROWS; ++r) g_q8_quant(vtcm_q8 + (size_t) r * q8_str, vtcm_f32 + (size_t) r * D, (int) vD);
         uint64_t c_q_q8 = hexagon_sim_read_pcycles() - t0;

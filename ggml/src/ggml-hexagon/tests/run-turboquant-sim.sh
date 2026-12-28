@@ -72,6 +72,9 @@ import re, subprocess, sys
 
 arch, objdump, elf = sys.argv[1], sys.argv[2], sys.argv[3]
 syms = (
+    "hvx_tq_row_rms_scalar_f32",
+    "hvx_tq_row_rms_f32",
+    "hvx_fwht_blocks_f32_inplace",
     "hvx_tq_apply_signs_f32",
     "hvx_tq4_quantize_row_f32",
     "hvx_tq4_dequantize_row_f16",
@@ -223,7 +226,7 @@ for sym in syms:
         raise SystemExit(f"ERROR [{arch}]: {sym} has cur_qf32={cur_qf32}")
     if pred_spill != 0:
         raise SystemExit(f"ERROR [{arch}]: {sym} has HVX-PRED-SPILL (frame={af})")
-    if sp != 0 or loop_sp != 0:
+    if loop_sp != 0 or (sym != "hvx_fwht_blocks_f32_inplace" and sp != 0):
         for line in dis.splitlines():
             if "vmem(r29" in line or "vmem(r30" in line:
                 print(f"        {line.strip()}")
@@ -234,7 +237,7 @@ for sym in syms:
         raise SystemExit(f"ERROR [{arch}]: {sym} has {len(xqf_hits)} XQF32 hazard(s)")
 EOF
 
-    # Skip running v75 sim if simulator only supports v73/v79/v81/v85 (compile+audit already passed)
+    # Run cycle-accurate timing simulation on $ARCH
     SIM_LOG="$TMP/sim-$ARCH.log"
     "$HBIN/hexagon-sim" "-m$ARCH" --timing "$ELF" | tee "$SIM_LOG"
     if ! grep -q "^PASS: all turboquant HVX tests passed$" "$SIM_LOG"; then
