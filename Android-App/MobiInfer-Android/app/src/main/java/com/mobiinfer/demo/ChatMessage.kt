@@ -59,6 +59,9 @@ sealed class ChatMessage {
         // Per-message memory / KV / n_ctx diagnostics snapshot rendered as the
         // always-on expandable 2nd metrics line on completed assistant turns.
         val diagnostics: MessageDiagnosticsSnapshot? = null,
+        // Only a successful terminal event can prove a reply is complete.
+        // Legacy rows and streaming checkpoints still support normal reading and copying.
+        val replyComplete: Boolean = false,
     ) : ChatMessage()
 
     /**

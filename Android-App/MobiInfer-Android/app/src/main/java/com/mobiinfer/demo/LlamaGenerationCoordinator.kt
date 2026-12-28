@@ -180,6 +180,7 @@ internal class LlamaGenerationCoordinator(
         collector: FlowCollector<String>,
         message: String,
         predictLength: Int,
+        completion: ReplyCompletion?,
     ) {
         val ctxSize = activeContextSize()
         val effectivePredictLength = ServerFirstChatBridge.resolveChatMaxTokens(
@@ -219,6 +220,7 @@ internal class LlamaGenerationCoordinator(
         if (useServerFirst) {
             streamServerFirstTurn(
                 collector = collector,
+                completion = completion,
                 port = loopbackPort,
                 token = loopbackToken,
                 message = message,
@@ -253,6 +255,7 @@ internal class LlamaGenerationCoordinator(
 
     private suspend fun streamServerFirstTurn(
         collector: FlowCollector<String>,
+        completion: ReplyCompletion?,
         port: Int,
         token: String,
         message: String,
@@ -488,6 +491,7 @@ internal class LlamaGenerationCoordinator(
             )
             setNativeHistorySyncedWithBridge(false)
             setState(LlamaState.ModelReady)
+            completion?.record(completed, formatter)
         } catch (e: CancellationException) {
             Log.i(TAG, "Loopback SSE generation cancelled.")
             requestDiagnosticsStore.recordTurn(

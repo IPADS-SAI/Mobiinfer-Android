@@ -385,9 +385,14 @@ internal class ServerFirstChatBridge {
         private var reasoningStarted = false
         private var reasoningClosed = false
         private val rawContent = StringBuilder()
+        internal var hasReasoningAfterContent = false
+            private set
 
         fun onReasoningDelta(delta: String): String {
             if (delta.isEmpty()) return ""
+            // Some templates alternate analysis and visible commentary. Preserve
+            // display behavior, but a single thinking block cannot separate them.
+            if (rawContent.isNotEmpty()) hasReasoningAfterContent = true
             val out = if (!reasoningStarted) {
                 reasoningStarted = true
                 "<think>\n$delta"

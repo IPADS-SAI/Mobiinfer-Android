@@ -123,7 +123,7 @@ internal class ImageToolCoordinator(
     private val onEnableInput: (Boolean) -> Unit,
     private val onScrollToBottom: () -> Unit,
     private val onSubmitMessages: (scrollToEnd: Boolean) -> Unit,
-    private val onSetAiText: (id: Long, text: String, isGenerating: Boolean) -> Unit,
+    private val onSetAiText: (id: Long, text: String, isGenerating: Boolean, replyComplete: Boolean) -> Unit,
     private val onAppendAiText: (id: Long, extra: String, isGenerating: Boolean) -> Unit,
     private val onUpdateAiStatus: (id: Long, status: String?) -> Unit,
     private val onPersistConversation: () -> Unit,
@@ -549,7 +549,7 @@ internal class ImageToolCoordinator(
         if (!canUpdateUi(work)) return
         val message = activity.getString(R.string.imagegen_backend_unavailable)
         val reply = closePendingImageReply(messages, id, message) ?: return
-        onSetAiText(id, reply.text, false)
+        onSetAiText(id, reply.text, false, false)
         onPersistConversation()
         onRefreshConversationList()
     }
@@ -823,7 +823,7 @@ internal class ImageToolCoordinator(
         // Put the bubble on screen now, before the reload: the chat model may
         // have been unloaded to make room for the image stack, and reloading it
         // takes tens of seconds during which the reply used to be invisible.
-        onSetAiText(aiMsgId, "", true)
+        onSetAiText(aiMsgId, "", true, false)
         chatAdapter.showPendingReply(aiMsgId, waiting = false)
         CriticalLog.log("image", "tool generate end: seed=$usedSeed, native heap ${ImageStackLifecycleCoordinator.nativeHeapMb()} MB")
         if (usedSeed == null) {
@@ -946,15 +946,19 @@ internal class ImageToolCoordinator(
             activity.lifecycleScope.launch(Dispatchers.Default) {
                 val selfJob = coroutineContext[Job]
                 val text = StringBuilder()
+                val completion = ReplyCompletion()
+                var completed = false
                 try {
-                    val failure = engineProvider().sendUserPrompt(prompt, predictLength = 160)
+                    val failure = engineProvider().streamChatPrompt(prompt, predictLength = 160, completion = completion)
                         .collectImageContinuation { token ->
                             text.append(token)
                             withContext(Dispatchers.Main) {
-                                if (canUpdateUi(work)) onSetAiText(aiMsgId, ImageTool.strip(text.toString()), true)
+                                if (canUpdateUi(work)) onSetAiText(aiMsgId, ImageTool.strip(text.toString()), true, false)
                             }
                         }
-                    if (failure != null) {
+                    if (failure == null) {
+                        completed = completion.confirmed
+                    } else {
                         Log.e(TAG, "Continuation failed", failure)
                         withContext(Dispatchers.Main) {
                             if (generationJobProvider() === selfJob && canUpdateUi(work)) {
@@ -968,8 +972,9 @@ internal class ImageToolCoordinator(
                         if (generationJobProvider() !== selfJob || !canUpdateUi(work)) return@withContext
                         setGenerationJob(null)
                         onUpdateAiStatus(aiMsgId, null)
-                        val reply = ImageTool.strip(text.toString()).ifBlank { activity.getString(R.string.tool_image_done_no_reply) }
-                        onSetAiText(aiMsgId, reply, false)
+                        val answer = ImageTool.strip(text.toString())
+                        val reply = answer.ifBlank { activity.getString(R.string.tool_image_done_no_reply) }
+                        onSetAiText(aiMsgId, reply, false, completed && selfJob?.isActive == true && answer.isNotBlank())
                         onEnableInput(true)
                         onPersistConversation()
                         onRefreshConversationList()

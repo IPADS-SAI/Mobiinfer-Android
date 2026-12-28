@@ -201,6 +201,7 @@ class ChatAdapter(
     private var onImageClick: ((String) -> Unit)? = null
     private var onImageLongClick: ((String) -> Unit)? = null
     private var onCopyResponse: ((String) -> Unit)? = null
+    internal var onReplyFile: ((View, ChatMessage.AiMessage) -> Unit)? = null
     private var onImageErrorClick: ((String) -> Unit)? = null
     internal var imageReseedAction: ((ChatMessage.ImageResult) -> (() -> Unit)?)? = null
 
@@ -964,6 +965,7 @@ class ChatAdapter(
         private val layoutActions: View = itemView.findViewById(R.id.layout_ai_actions)
         private val btnCopyResponse: MaterialButton = itemView.findViewById(R.id.btn_copy_response)
         private val btnCopyCode: MaterialButton = itemView.findViewById(R.id.btn_copy_code)
+        private val btnReplyFile: View = itemView.findViewById(R.id.btn_reply_file)
         private val btnStop: MaterialButton = itemView.findViewById(R.id.btn_stop_generating)
         private val layoutThinking: View = itemView.findViewById(R.id.layout_thinking)
         private val layoutThinkingHeader: View = itemView.findViewById(R.id.layout_thinking_header)
@@ -1078,7 +1080,7 @@ class ChatAdapter(
                     }
                 )
             }
-            renderWithThinking(item.text, item.isGenerating)
+            renderWithThinking(item.text, item.isGenerating, item)
             val ctx = itemView.context
             val sep = ctx.getString(R.string.metric_separator)
             val renderedMetrics = formatAiMetricsLayout(
@@ -1229,7 +1231,7 @@ class ChatAdapter(
             }
         }
 
-        private fun renderWithThinking(raw: String, isGenerating: Boolean) {
+        private fun renderWithThinking(raw: String, isGenerating: Boolean, row: ChatMessage.AiMessage? = null) {
             val parsed = AssistantReply.parse(raw, isGenerating)
             val hasThinking = parsed.thinking != null
             prefillStatus.visibility =
@@ -1315,6 +1317,15 @@ class ChatAdapter(
                 tvText.visibility = View.GONE
             }
             updateCopyActions(answer, isGenerating)
+            if (row != null && answer != null && onReplyFile != null && ReplyMarkdown.safeToExport(row, answer)) {
+                btnReplyFile.tag = row
+                btnReplyFile.visibility = View.VISIBLE
+                btnReplyFile.setOnClickListener { anchor ->
+                    if (anchor.tag === row) onReplyFile?.invoke(anchor, row)
+                }
+            } else {
+                clearReplyFileAction()
+            }
         }
 
         private fun updateThinkingVisibility() {
@@ -1364,7 +1375,14 @@ class ChatAdapter(
             )
         }
 
+        private fun clearReplyFileAction() {
+            btnReplyFile.tag = null
+            btnReplyFile.visibility = View.GONE
+            btnReplyFile.setOnClickListener(null)
+        }
+
         private fun clearCopyActions() {
+            clearReplyFileAction()
             layoutActions.visibility = View.GONE
             btnCopyResponse.setOnClickListener(null)
             btnCopyCode.visibility = View.GONE
@@ -1474,7 +1492,10 @@ class ChatAdapter(
                     // submitList() that only changed them was treated as
                     // "same content" and never rebound, so the spinner the
                     // model's turn needs never appeared after the picture.
-                    oldItem.isGenerating == newItem.isGenerating &&
+                    // Completed replies own their file action. Rebind an identical
+                    // looking row from a different load, even if ids are reused.
+                    (oldItem === newItem || !oldItem.replyComplete && !newItem.replyComplete) &&
+                            oldItem.isGenerating == newItem.isGenerating &&
                             oldItem.isLoadingPlaceholder == newItem.isLoadingPlaceholder &&
                             oldItem.waitingForImage == newItem.waitingForImage &&
                             oldItem.status == newItem.status &&

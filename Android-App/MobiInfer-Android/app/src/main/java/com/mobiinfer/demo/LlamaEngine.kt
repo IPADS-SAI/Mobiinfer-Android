@@ -2113,6 +2113,12 @@ class LlamaEngine private constructor(
     fun sendUserPrompt(
         message: String,
         predictLength: Int = AUTO_PREDICT_LENGTH
+    ): Flow<String> = streamChatPrompt(message, predictLength, completion = null)
+
+    internal fun streamChatPrompt(
+        message: String,
+        predictLength: Int = AUTO_PREDICT_LENGTH,
+        completion: ReplyCompletion?,
     ): Flow<String> = flow {
         require(message.isNotEmpty()) { "User prompt must not be empty!" }
         check(_state.value is LlamaState.ModelReady) {
@@ -2122,7 +2128,7 @@ class LlamaEngine private constructor(
             isTargetMoe = loadedModelIsMoe,
             exposingExternalApi = localApiCoordinator.isUserExposed,
         ) {
-            generationCoordinator.streamTurn(this@flow, message, predictLength)
+            generationCoordinator.streamTurn(this@flow, message, predictLength, completion)
         }
     }.flowOn(llamaDispatcher)
 

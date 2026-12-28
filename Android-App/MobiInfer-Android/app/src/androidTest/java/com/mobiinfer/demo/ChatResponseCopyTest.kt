@@ -18,6 +18,94 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class ChatResponseCopyTest {
     @Test
+    fun replyFileActionsRespectCompletionRebindingAndSmallScreenLargeText() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        instrumentation.runOnMainSync {
+            val base = instrumentation.targetContext
+            val config = android.content.res.Configuration(base.resources.configuration).apply {
+                setLocale(java.util.Locale.GERMAN)
+                fontScale = 1.4f
+            }
+            val context = ContextThemeWrapper(base.createConfigurationContext(config), R.style.Theme_MiniCPMVdemo)
+            val adapter = ChatAdapter(MarkdownRenderer.create(context))
+            val row = LayoutInflater.from(context).inflate(R.layout.item_ai_message, null)
+            val holder = adapter.AiMessageViewHolder(row)
+            val files = row.findViewById<View>(R.id.btn_reply_file)
+            val copy = row.findViewById<View>(R.id.btn_copy_response)
+            val code = row.findViewById<View>(R.id.btn_copy_code)
+            val item = ChatMessage.AiMessage(
+                id = 1L, text = "<think>private</think>\n```kt\n1\n```\n\n```kt\n2\n```", replyComplete = true,
+            )
+            val selected = mutableListOf<ChatMessage.AiMessage>()
+            fun hidden() {
+                assertEquals(View.GONE, files.visibility)
+                assertFalse(files.hasOnClickListeners())
+                assertTrue(files.tag == null)
+            }
+            holder.bind(item)
+            hidden()
+            adapter.onReplyFile = { _, reply -> selected.add(reply) }
+            holder.bind(item)
+            val width = (320 * context.resources.displayMetrics.density).toInt()
+            row.measure(
+                View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
+            )
+            row.layout(0, 0, width, row.measuredHeight)
+            for (button in listOf(copy, code, files)) {
+                assertEquals(View.VISIBLE, button.visibility)
+                assertTrue(button.width > 0)
+                assertTrue(button.left >= 0 && button.right <= (button.parent as View).width)
+            }
+            assertTrue(files.contentDescription.isNotBlank())
+            assertTrue(files.performClick())
+            assertTrue(selected.single() === item)
+            holder.showPending(waiting = true)
+            hidden()
+            holder.bind(item)
+            holder.updateText("partial")
+            hidden()
+            for (invalid in listOf(
+                item.copy(replyComplete = false), item.copy(status = "Stopped"), item.copy(isGenerating = true),
+                item.copy(isLoadingPlaceholder = true), item.copy(waitingForImage = true), item.copy(text = ""),
+            )) {
+                holder.bind(invalid)
+                hidden()
+            }
+            val fresh = item.copy()
+            holder.bind(fresh)
+            assertTrue(files.performClick())
+            assertTrue(selected.last() === fresh)
+            holder.onRecycled()
+            hidden()
+        }
+    }
+
+    @Test
+    fun replyShareIntentGrantsOneReadOnlyFileAndDoesNotContainTheBody() {
+        val app = InstrumentationRegistry.getInstrumentation().targetContext
+        val dir = java.io.File(app.cacheDir, "chat_exports/tests-" + java.util.UUID.randomUUID())
+        try {
+            val body = "markdown-😀".repeat(70_000)
+            val file = ReplyFileExport.stage(dir, body)
+            val uri = androidx.core.content.FileProvider.getUriForFile(app, "${app.packageName}.fileprovider", file)
+            val intent = ReplyFileCoordinator.shareIntent(uri)
+            assertEquals(android.content.Intent.ACTION_SEND, intent.action)
+            assertEquals("text/markdown", intent.type)
+            assertEquals(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION, intent.flags)
+            assertEquals(setOf(android.content.Intent.EXTRA_STREAM), intent.extras?.keySet())
+            assertEquals(uri, androidx.core.content.IntentCompat.getParcelableExtra(
+                intent, android.content.Intent.EXTRA_STREAM, android.net.Uri::class.java,
+            ))
+            assertEquals(1, intent.clipData?.itemCount)
+            assertEquals(uri, intent.clipData?.getItemAt(0)?.uri)
+            assertEquals(body, app.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() })
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun restoredAnswersCopyMarkdownAndRecycledRowsForgetTheirListeners() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         instrumentation.runOnMainSync {

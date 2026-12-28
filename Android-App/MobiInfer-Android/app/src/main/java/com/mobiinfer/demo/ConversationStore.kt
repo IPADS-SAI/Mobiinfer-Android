@@ -615,7 +615,8 @@ object ConversationStore {
                                 id = o.getLong("id"),
                                 text = o.optString("text", ""),
                                 metrics = metrics,
-                                status = o.optString("status", "").takeIf { it.isNotBlank() }
+                                status = o.optString("status", "").takeIf { it.isNotBlank() },
+                                replyComplete = o.opt("replyComplete") == true,
                             )
                         )
                     }
@@ -756,6 +757,7 @@ object ConversationStore {
                                 put("type", "ai")
                                 put("id", m.id)
                                 put("text", m.text)
+                                if (m.hasCompletedReply()) put("replyComplete", true)
                                 if (!m.isGenerating && !m.status.isNullOrBlank()) {
                                     put("status", m.status)
                                 }

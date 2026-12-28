@@ -177,6 +177,95 @@ class LocalServerChatClientTest {
     }
 
     @Test
+    fun lateReasoningNeverBecomesShareableEvenAfterAnExplicitStop() = runBlocking {
+        suspend fun reply(vararg deltas: String, finish: String = "stop"): ChatMessage.AiMessage {
+            val wire = deltas.joinToString("") { "data: {\"choices\":[{\"delta\":{$it}}]}\n\n" } +
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"$finish\"}]}\n\ndata: [DONE]\n\n"
+            val formatter = ServerFirstChatBridge.StreamChunkFormatter()
+            val text = StringBuilder()
+            val event = LocalServerChatClient.parseSseStream(wire.reader().buffered()) { part ->
+                when (part) {
+                    is LocalServerChatClient.StreamEvent.ReasoningDelta -> text.append(formatter.onReasoningDelta(part.text))
+                    is LocalServerChatClient.StreamEvent.ContentDelta -> text.append(formatter.onContentDelta(part.text))
+                    is LocalServerChatClient.StreamEvent.Completed -> text.append(formatter.onCompleted(part.toolCalls))
+                    else -> Unit
+                }
+            }
+            val completion = ReplyCompletion().apply { record(event, formatter) }
+            return ChatMessage.AiMessage(1, text.toString(), replyComplete = completion.confirmed)
+        }
+
+        val early = """"reasoning_content":"first""""
+        val commentary = """"content":"commentary""""
+        val late = """"reasoning_content":"private-late""""
+        val answer = """"content":"answer""""
+        // GPT-OSS can alternate analysis, commentary, analysis and final.
+        val mixed = reply(early, commentary, late, answer)
+        assertEquals("<think>\nfirst\n</think>\ncommentaryprivate-lateanswer", mixed.text)
+        assertNull(ReplyMarkdown.extract(mixed))
+        assertFalse(ConversationStore.messagesJson(listOf(mixed)).getJSONObject(0).has("replyComplete"))
+        assertNull(ReplyMarkdown.extract(reply(commentary, late, answer)))
+        assertNull(ReplyMarkdown.extract(reply(early, commentary, "$late,$answer")))
+        // Within one delta the parser delivers reasoning before content.
+        assertEquals("answer", ReplyMarkdown.extract(reply("$early,$answer")))
+        assertEquals("answer", ReplyMarkdown.extract(reply("$answer,$early")))
+        assertEquals("answer", ReplyMarkdown.extract(reply(early, late, answer)))
+        val tool = """"tool_calls":[{"index":0,"function":{"name":"fn","arguments":"{}"}}]"""
+        assertNull(ReplyMarkdown.extract(reply(early, tool, finish = "tool_calls")))
+        assertEquals("answer", ReplyMarkdown.extract(reply(early, answer)))
+    }
+
+    @Test
+    fun onlyAnExplicitStopWithoutUnresolvedCallsCompletesTheCurrentReply() {
+        // The legacy JNI done flag lacks a stop reason.
+        assertFalse(ReplyCompletion().confirmed)
+        for (outcome in listOf("eof", "done", "length", "unknown", "tool_calls", "stop-with-call", "stop")) {
+            val body = buildString {
+                append("data: " + """{"choices":[{"delta":{"content":"reply"}}]}""" + "\n\n")
+                if (outcome == "stop-with-call") {
+                    append("data: " + """{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"fn","arguments":"{}"}}]}}]}""" + "\n\n")
+                }
+                if (outcome != "eof" && outcome != "done") {
+                    val reason = if (outcome == "stop-with-call") "stop" else outcome
+                    append("data: " + """{"choices":[{"delta":{},"finish_reason":"$reason"}]}""" + "\n\n")
+                }
+                if (outcome != "eof") append("data: [DONE]\n\n")
+            }
+            withLoopbackServer(
+                configure = { server ->
+                    server.createContext("/v1/chat/completions") { exchange ->
+                        exchange.requestBody.use { it.readBytes() }
+                        exchange.responseHeaders.add("Content-Type", "text/event-stream")
+                        exchange.sendResponseHeaders(200, 0)
+                        exchange.responseBody.use { it.write(body.toByteArray()) }
+                    }
+                },
+            ) { port ->
+                val visible = StringBuilder()
+                val formatter = ServerFirstChatBridge.StreamChunkFormatter()
+                val event = LocalServerChatClient.streamChatCompletion(
+                    port = port,
+                    internalToken = "test-loopback",
+                    request = LocalServerChatClient.ChatCompletionRequest(
+                        model = "test",
+                        messages = listOf(LocalServerChatClient.ChatMessage.User("test")),
+                        sampling = LocalServerChatClient.SamplingOptions(temperature = 0.6f),
+                    ),
+                ) { if (it is LocalServerChatClient.StreamEvent.ContentDelta) visible.append(formatter.onContentDelta(it.text)) }
+                assertEquals("reply", visible.toString())
+                if (outcome == "eof" || outcome == "done") {
+                    assertNull(event.finishReason)
+                    assertEquals(TruncationReason.NONE, ServerFirstChatBridge.toPerformanceMetrics(event).truncationReason)
+                }
+                val completion = ReplyCompletion().apply { record(event, formatter) }
+                val row = ChatMessage.AiMessage(1, visible.toString(), replyComplete = completion.confirmed)
+                assertEquals(outcome, if (outcome == "stop") "reply" else null, ReplyMarkdown.extract(row))
+                assertFalse(ReplyCompletion().confirmed)
+            }
+        }
+    }
+
+    @Test
     fun streamChatCompletionSendsAuthHeadersAndParsesProgressReasoningContentToolCallsUtf8AndTimings() {
         val capturedAuth = AtomicReference<String?>()
         val capturedClient = AtomicReference<String?>()

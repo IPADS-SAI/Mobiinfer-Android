@@ -35,6 +35,14 @@
          apps" for this package; ApkUpdater checks and sends them there. -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
+    <!-- Check for an external Markdown receiver before opening the share sheet. -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.SEND" />
+            <data android:mimeType="text/markdown" />
+        </intent>
+    </queries>
+
     <application
         android:name=".MiniCPMApplication"
         android:allowBackup="true"
