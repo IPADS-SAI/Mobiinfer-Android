@@ -917,4 +917,24 @@
     <string name="model_option_speech">語音合成</string>
     <string name="model_option_not_downloaded">未下載</string>
     <string name="model_option_current">目前模型</string>
+
+    <string name="local_import_title">從裝置儲存空間匯入</string>
+    <string name="local_import_file">選擇 GGUF 檔案</string>
+    <string name="local_import_folder">選擇單一模型資料夾（含所有分片）</string>
+    <string name="local_import_confirm">匯入</string>
+    <string name="local_import_checking">正在檢查模型檔案…</string>
+    <string name="local_import_progress">正在複製並驗證檔案… %1$d%%</string>
+    <string name="local_import_complete">已新增模型，在清單中選取即可使用。</string>
+    <string name="local_import_copy">%1$s\n\n將驗證模型並複製到應用程式專用目錄，預計佔用 %2$s。原始檔案保持不變。</string>
+    <string name="local_import_reference">%1$s（%2$s）\n\n將驗證並直接讀取原始檔案，無需額外複製。請保留原始檔案和路徑。</string>
+    <string name="local_import_space">匯入需預留 %1$s（含安全餘量），目前僅剩 %2$s。</string>
+    <string name="local_import_invalid">無法匯入。請選擇可讀取的 GGUF 檔案，或包含單一完整模型及所有分片的資料夾。</string>
+    <string name="local_import_backend">此專家套件需要 Hexagon NPU。</string>
+    <string name="local_import_picker_missing">系統檔案選擇器無法使用。</string>
+    <string name="local_import_unavailable">本機模型無法使用，請檢查檔案後重新匯入。</string>
+    <string name="local_import_missing">檔案無法使用</string>
+    <string name="local_import_remove">從清單移除 %1$s？將保留原始檔案。</string>
+    <string name="local_import_delete">刪除 %1$s 的匯入副本？將保留原始檔案。</string>
+    <string name="local_import_removed">已移除本機模型</string>
+    <string name="local_import_label">本機</string>
 </resources>

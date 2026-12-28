@@ -919,4 +919,24 @@
     <string name="model_option_speech">Speech synthesis</string>
     <string name="model_option_not_downloaded">Not downloaded</string>
     <string name="model_option_current">Current model</string>
+
+    <string name="local_import_title">Import from device</string>
+    <string name="local_import_file">Choose a GGUF file</string>
+    <string name="local_import_folder">Choose one model folder (including all parts)</string>
+    <string name="local_import_confirm">Import</string>
+    <string name="local_import_checking">Checking model files…</string>
+    <string name="local_import_progress">Copying and checking files… %1$d%%</string>
+    <string name="local_import_complete">Model added. Select it in the list to use it.</string>
+    <string name="local_import_copy">%1$s\n\nThe app will check and copy this model into private storage (%2$s). The original files will stay where they are.</string>
+    <string name="local_import_reference">%1$s (%2$s)\n\nThe app will check and read this file in place without making a copy. Keep it at its current location.</string>
+    <string name="local_import_space">Import requires %1$s including a safety margin. Only %2$s is free.</string>
+    <string name="local_import_invalid">Could not import this model. Choose a readable GGUF file or a folder with one complete model and all its parts.</string>
+    <string name="local_import_backend">This expert package requires a Hexagon NPU.</string>
+    <string name="local_import_picker_missing">No system file picker available.</string>
+    <string name="local_import_unavailable">Local model unavailable. Check its files and import it again.</string>
+    <string name="local_import_missing">File unavailable</string>
+    <string name="local_import_remove">Remove %1$s from the list? The original file will be kept.</string>
+    <string name="local_import_delete">Delete the imported copy of %1$s? The original files will be kept.</string>
+    <string name="local_import_removed">Local model removed</string>
+    <string name="local_import_label">Local</string>
 </resources>

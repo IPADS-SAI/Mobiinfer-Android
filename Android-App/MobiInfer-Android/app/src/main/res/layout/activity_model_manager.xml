@@ -100,6 +100,15 @@
                 android:textColor="@color/settings_section_header"
                 android:textSize="12sp" />
 
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btn_import_model"
+                style="@style/Widget.Material3.Button.OutlinedButton"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginBottom="8dp"
+                android:minHeight="48dp"
+                android:text="@string/local_import_title" />
+
             <com.mobiinfer.demo.ExpandedRecyclerView
                 android:id="@+id/recycler_models"
                 android:layout_width="match_parent"

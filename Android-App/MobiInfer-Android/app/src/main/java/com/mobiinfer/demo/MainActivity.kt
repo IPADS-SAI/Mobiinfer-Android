@@ -1337,7 +1337,8 @@ class MainActivity : AppCompatActivity() {
             if (exportConversationJob?.isActive == true) return@setOnClickListener
             val conversationId = currentConversationId
             val messagesSnapshot = messages.toList()
-            val modelName = LlamaEngine.getSelectedModel(applicationContext).displayName
+            val model = LlamaEngine.getSelectedModel(applicationContext)
+        val modelName = if (model.isLocal) ModelFamilyGroup.localizedDisplayName(this, model) else model.displayName
             val appCtx = applicationContext
             exportConversationJob = lifecycleScope.launch {
                 val storedMeta = withContext(ConversationStore.ioDispatcher) {
@@ -1781,7 +1782,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun syncSelectedModelUi() {
-        val modelName = LlamaEngine.getSelectedModel(applicationContext).displayName
+        val model = LlamaEngine.getSelectedModel(applicationContext)
+        val modelName = if (model.isLocal) ModelFamilyGroup.localizedDisplayName(this, model) else model.displayName
         val switchHint = getString(R.string.select_model_named, modelName)
         tvTitleModel.text = getString(R.string.model_label, modelName)
         tvTitleModel.contentDescription = switchHint
@@ -2074,6 +2076,15 @@ class MainActivity : AppCompatActivity() {
             return
         }
         otaUpdateCoordinator.retryPendingInstall()
+        if (ScannedModelRegistry.models().any { it.localSourcePath != null }) {
+            lifecycleScope.launch {
+                withContext(Dispatchers.IO) { ScannedModelRegistry.refresh(applicationContext) }
+                if (isActivityResumed && !isFinishing && !isDestroyed) {
+                    syncSelectedModelUi()
+                    updateUIForModelType()
+                }
+            }
+        }
         if (!::engine.isInitialized) return
         // The image model / generation parameters may have changed in the
         // configuration page while we were in the background.

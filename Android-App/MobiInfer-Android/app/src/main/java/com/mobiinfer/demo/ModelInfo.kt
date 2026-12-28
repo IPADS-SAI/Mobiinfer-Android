@@ -431,7 +431,13 @@ data class ModelInfo(
             supportsThinkingFromMetadata
 
     fun getDescription(context: Context): String =
-        if (isLocal) descriptionResName else ModelTextCatalog.resolveDescription(context, descriptionResName)
+        if (isLocal) {
+            listOfNotNull(
+                if (expertsDirectory != null) "Hexagon" else "GGUF", architecture, quant.takeIf { it.isNotBlank() },
+                draftFileName?.let { "DSpark" }, mmprojFileName?.let { "mmproj" },
+                formatApproxStorageSize(installedBytes),
+            ).joinToString(" · ")
+        } else ModelTextCatalog.resolveDescription(context, descriptionResName)
 
     /** Path segment to request on HF/MS for the gguf, falling back to local name. */
     val ggufRemotePath: String

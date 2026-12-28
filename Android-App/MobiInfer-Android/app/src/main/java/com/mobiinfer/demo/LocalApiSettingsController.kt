@@ -570,7 +570,9 @@ internal class LocalApiSettingsController(
                     return@launch
                 }
                 if (!withContext(Dispatchers.IO) { LlamaEngine.modelsExist(activity.applicationContext, model) }) {
-                    message = activity.getString(R.string.local_api_model_missing)
+                    message = activity.getString(
+                        if (model.isLocal) R.string.local_import_unavailable else R.string.local_api_model_missing,
+                    )
                     return@launch
                 }
                 val lanEnabled = LlamaEngine.isLocalApiLanEnabled(activity)
