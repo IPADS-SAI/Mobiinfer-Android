@@ -383,11 +383,6 @@ object LocalServerChatClient {
                 reader.use { br ->
                     parseSseStream(br, onEvent)
                 }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                currentCoroutineContext().ensureActive()
-                throw e
             } finally {
                 cancelHandle?.dispose()
                 try {
