@@ -412,8 +412,8 @@ internal class ChatPromptExecutionCoordinator(
                 } finally {
                     prefillStatusJob.cancel()
                     foldStatusJob.cancel()
-                    if (appliedFoldStats == null) {
-                        appliedFoldStats = engine.contextFoldStats.value?.takeIf { !it.inProgress && it.didFold }
+                    engine.contextFoldStats.value?.takeIf { !it.inProgress && it.didFold }?.let {
+                        appliedFoldStats = it
                     }
                     engine.clearContextFoldStats()
                 }

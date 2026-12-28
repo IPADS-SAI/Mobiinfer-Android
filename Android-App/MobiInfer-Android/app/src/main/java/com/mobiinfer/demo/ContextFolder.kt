@@ -270,7 +270,7 @@ object ContextFolder {
 
         for (keepRecent in startRecent downTo 0) {
             val olderCount = (turns.size - keepRecent).coerceAtLeast(0)
-            if (olderCount <= 0 && validCheckpoint == null) continue
+            if (olderCount <= 0) continue
             val olderTurns = turns.subList(0, olderCount)
             val recentTurns = turns.subList(olderCount, turns.size)
 
@@ -305,7 +305,8 @@ object ContextFolder {
 
             chosenTurns = foldable
             chosenCharCap = charCap
-            val approxTotal = fixedEst + ackTokens + (charCap / 2) + MESSAGE_FRAMING_EST_TOKENS
+            val approxSummaryTokens = scaleTokens((charCap / 2) + MESSAGE_FRAMING_EST_TOKENS, tokenScaleFactor)
+            val approxTotal = fixedEst + ackTokens + approxSummaryTokens
             if (approxTotal <= hardSafeBudgetTokens) {
                 break
             }
@@ -420,7 +421,7 @@ object ContextFolder {
             val turns = groupIntoTurns(sourceHistory)
             val recentCount = requestedRecent.coerceIn(0, turns.size)
             val olderCount = (turns.size - recentCount).coerceAtLeast(0)
-            if (olderCount <= 0 && validCheckpoint == null) return null
+            if (olderCount <= 0) return null
 
             val olderTurns = turns.subList(0, olderCount)
             val recentTurns = turns.subList(olderCount, turns.size)

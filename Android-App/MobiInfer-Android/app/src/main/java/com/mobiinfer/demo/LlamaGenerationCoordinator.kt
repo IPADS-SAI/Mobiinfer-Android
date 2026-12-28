@@ -277,6 +277,7 @@ internal class LlamaGenerationCoordinator(
         val completedRef = AtomicReference<LocalServerChatClient.StreamEvent.Completed?>(null)
         var firstTokenNs = 0L
         var builtUserMessage: LocalServerChatClient.ChatMessage.User? = null
+        var overflowAlreadyCalibrated = false
         try {
             onInferenceStarted()
             adpfHint.beginInference()
@@ -290,6 +291,7 @@ internal class LlamaGenerationCoordinator(
             // frozen-checkpoint reuse turns), run a bounded local-LLM structured
             // handoff summary with seamless deterministic fallback.
             var precomputedSummary: String? = null
+            var precomputedTurnCount = 0
             if (foldingPolicy.enabled) {
                 val plan = serverFirstBridge.planLandmarkCompaction(
                     userText = message,
@@ -321,12 +323,19 @@ internal class LlamaGenerationCoordinator(
                         contextSize = activeContextSize,
                         isCancelRequested = isCancelRequested,
                         activeServerStreamJob = activeServerStreamJob,
+                        tokenScaleFactor = serverFirstBridge.tokenCalibrationScale,
                     )
+                    precomputedTurnCount = plan.turnsToSummarize.size
                 }
             }
 
             val summarizerHook = precomputedSummary?.let { summary ->
-                ContextFolder.TurnSummarizer { _, _ -> summary }
+                ContextFolder.TurnSummarizer { requestedTurns, _ ->
+                    // Guard against silent turn loss if progressive shrink folded more
+                    // turns than the planner summarized; return null to fall back cleanly
+                    // to deterministic summarization covering all requestedTurns.
+                    if (requestedTurns.size == precomputedTurnCount) summary else null
+                }
             }
             var (request, userMessage) = serverFirstBridge.buildTurnRequest(
                 modelId = modelId,
@@ -395,6 +404,7 @@ internal class LlamaGenerationCoordinator(
                     val details = ServerFirstChatBridge.parseContextOverflowDetails(e)
                     if (details != null && details.promptTokens > 0) {
                         serverFirstBridge.recordActualPromptTokens(details.promptTokens)
+                        overflowAlreadyCalibrated = true
                     }
                     val (retryReq, _) = serverFirstBridge.buildTurnRequest(
                         modelId = modelId,
@@ -417,6 +427,7 @@ internal class LlamaGenerationCoordinator(
                         )
                         request = retryReq
                         completedRef.set(null)
+                        overflowAlreadyCalibrated = false
                         publishFoldStats(serverFirstBridge.lastFoldStats, "Emergency overflow compaction applied")
                         runStreamOnce(request)
                     } else {
@@ -492,19 +503,24 @@ internal class LlamaGenerationCoordinator(
                 lifecycle = lifecycleDelta,
                 serverDiag = completedRef.get()?.diagnostics,
             )
-            builtUserMessage?.let { msg ->
+            if (builtUserMessage != null) {
                 serverFirstBridge.commitTurn(
-                    userMessage = msg,
+                    userMessage = builtUserMessage,
                     assistantContent = formatter.accumulatedContent(),
                 )
+            } else {
+                serverFirstBridge.clearPendingImages()
             }
             setNativeHistorySyncedWithBridge(false)
             setState(LlamaState.ModelReady)
             throw e
         } catch (e: Exception) {
+            if (builtUserMessage == null) {
+                serverFirstBridge.clearPendingImages()
+            }
             val isOverflow = ServerFirstChatBridge.isContextOverflowError(e)
             val overflowDetails = if (isOverflow) ServerFirstChatBridge.parseContextOverflowDetails(e) else null
-            if (overflowDetails != null && overflowDetails.promptTokens > 0) {
+            if (!overflowAlreadyCalibrated && overflowDetails != null && overflowDetails.promptTokens > 0) {
                 serverFirstBridge.recordActualPromptTokens(overflowDetails.promptTokens)
             }
             val nativeOverflowDiag = if (isOverflow) {

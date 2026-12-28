@@ -43,18 +43,22 @@ internal object LocalLlmContextSummarizer {
         turns: List<ContextFolder.ConversationTurn>,
         maxSummaryChars: Int,
         contextSize: Int,
+        tokenScaleFactor: Float = 1.0f,
     ): LocalServerChatClient.ChatCompletionRequest? {
         if (turns.isEmpty()) return null
         val maxOutputTokens = (maxSummaryChars / 2)
             .coerceIn(MIN_SUMMARY_MAX_TOKENS, MAX_SUMMARY_MAX_TOKENS)
         // Reserve system prompt + output tokens + safety margin so the summarization
-        // call itself can never trigger HTTP 400 exceed_context_size_error even at 4K n_ctx.
+        // call itself can never trigger HTTP 400 exceed_context_size_error even on
+        // 4K dense CJK/JSON conversations.
         val safeInputTokens = if (contextSize > 0) {
-            (contextSize - maxOutputTokens - 384).coerceAtLeast(512)
+            (contextSize - maxOutputTokens - 448).coerceAtLeast(512)
         } else {
             2_400
         }
-        val transcriptCharCap = (safeInputTokens * 2.0).toInt().coerceIn(1_200, 14_000)
+        val clampedScale = if (tokenScaleFactor.isFinite()) tokenScaleFactor.coerceIn(0.75f, 1.85f) else 1.0f
+        val charsPerToken = (1.5 / clampedScale.toDouble()).coerceIn(0.9, 1.8)
+        val transcriptCharCap = (safeInputTokens * charsPerToken).toInt().coerceIn(900, 12_000)
         val transcript = formatTranscript(turns, transcriptCharCap)
         if (transcript.isBlank()) return null
 
@@ -169,6 +173,7 @@ internal object LocalLlmContextSummarizer {
         contextSize: Int,
         isCancelRequested: () -> Boolean,
         activeServerStreamJob: AtomicReference<Job?>? = null,
+        tokenScaleFactor: Float = 1.0f,
         timeoutMs: Long = DEFAULT_TIMEOUT_MS,
     ): String? {
         if (isCancelRequested()) throw CancellationException("Compaction cancelled")
@@ -177,6 +182,7 @@ internal object LocalLlmContextSummarizer {
             turns = turns,
             maxSummaryChars = maxSummaryChars,
             contextSize = contextSize,
+            tokenScaleFactor = tokenScaleFactor,
         ) ?: return null
 
         val result = try {
