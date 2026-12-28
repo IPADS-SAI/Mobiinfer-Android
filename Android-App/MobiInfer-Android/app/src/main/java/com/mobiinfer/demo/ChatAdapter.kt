@@ -202,7 +202,7 @@ class ChatAdapter(
     private var onImageLongClick: ((String) -> Unit)? = null
     private var onCopyResponse: ((String) -> Unit)? = null
     private var onImageErrorClick: ((String) -> Unit)? = null
-    private var onImageReseed: ((Long) -> Unit)? = null
+    internal var imageReseedAction: ((ChatMessage.ImageResult) -> (() -> Unit)?)? = null
 
     private var activeAiHolder: AiMessageViewHolder? = null
     private var activeAiId: Long = -1L
@@ -268,9 +268,11 @@ class ChatAdapter(
         onImageErrorClick = listener
     }
 
-    /** Draw the same prompt again under a fresh seed, as a new row. */
-    fun setOnImageReseed(listener: (Long) -> Unit) {
-        onImageReseed = listener
+    /** Selection or installed weights can change without changing any message. */
+    internal fun refreshImageReseedActions() {
+        currentList.forEachIndexed { index, item ->
+            if (item is ChatMessage.ImageResult && !item.isGenerating) notifyItemChanged(index)
+        }
     }
 
     fun setActiveAiMessage(id: Long) {
@@ -732,10 +734,7 @@ class ChatAdapter(
         private val tvHint: TextView = itemView.findViewById(R.id.tv_image_hint)
         private val tvReseed: TextView = itemView.findViewById(R.id.tv_image_reseed)
         private val progressBar: LinearProgressIndicator = itemView.findViewById(R.id.progress_image_gen)
-        // The model that drew this picture is recorded on the message itself
-        // (the selection may have changed since), but ImageResult carries no
-        // model name; the label is therefore only shown while generating.
-        private var boundPath: String? = null
+        private var boundItem: ChatMessage.ImageResult? = null
         // Id of the draw this row is showing, and the furthest the bar has got.
         // bind() receives whatever copy of the item the list holds, and the
         // progress label and the preview frames are written by two different
@@ -745,7 +744,8 @@ class ChatAdapter(
         private var maxProgress: Float = 0f
 
         fun clearPendingDecode() {
-            boundPath = null
+            boundItem = null
+            tvReseed.setOnClickListener(null)
         }
 
         private fun applyFinishedImageUi(item: ChatMessage.ImageResult, path: String, bitmap: Bitmap?) {
@@ -753,12 +753,13 @@ class ChatAdapter(
             val available = bitmap != null
             ivResult.visibility = if (available) View.VISIBLE else View.GONE
             tvHint.visibility = if (available) View.VISIBLE else View.GONE
-            // Only a finished picture can be redrawn, and only for a
-            // draw the user asked for: a tool call belongs to the model
-            // turn that asked for it.
-            tvReseed.visibility =
-                if (available && !item.requestedByModel && onImageReseed != null) View.VISIBLE else View.GONE
-            tvReseed.setOnClickListener { onImageReseed?.invoke(item.id) }
+            val redraw = if (available) imageReseedAction?.invoke(item) else null
+            tvReseed.visibility = if (redraw != null) View.VISIBLE else View.GONE
+            if (redraw != null) {
+                tvReseed.setOnClickListener {
+                    if (boundItem === item && currentList.getOrNull(bindingAdapterPosition) === item) redraw()
+                }
+            }
             // Tap opens the picture full screen, long-press offers to
             // save it; both are also reachable from the viewer.
             ivResult.setOnClickListener { if (available) onImageClick?.invoke(path) }
@@ -779,8 +780,9 @@ class ChatAdapter(
             }
             // The card names the checkpoint that draws the picture, not the
             // selection: during a tool turn the selection is the language model.
-            tvModel.text = item.imageModelName
-                ?: modelNameOrNull(itemView)?.takeIf { it.isNotEmpty() }
+            tvModel.text = item.imageModelName ?: ctx.getString(R.string.image_result_desc)
+            tvReseed.setOnClickListener(null)
+            tvReseed.visibility = View.GONE
 
             val params = mutableListOf<String>()
             item.paramsText?.let { params += it }
@@ -796,7 +798,7 @@ class ChatAdapter(
 
             when {
                 item.isGenerating -> {
-                    boundPath = null
+                    boundItem = null
                     layoutProgress.visibility = View.VISIBLE
                     tvError.visibility = View.GONE
                     tvHint.visibility = View.GONE
@@ -819,7 +821,7 @@ class ChatAdapter(
                     }
                 }
                 item.error != null -> {
-                    boundPath = null
+                    boundItem = null
                     layoutProgress.visibility = View.GONE
                     ivResult.visibility = View.GONE
                     tvHint.visibility = View.GONE
@@ -837,7 +839,7 @@ class ChatAdapter(
                     tvError.visibility = View.GONE
                     val path = item.pngPath
                     if (path == null) {
-                        boundPath = null
+                        boundItem = null
                         ivResult.setImageDrawable(null)
                         ivResult.visibility = View.GONE
                         tvHint.visibility = View.GONE
@@ -846,12 +848,13 @@ class ChatAdapter(
                     }
                     val cached = bitmapCache[path]
                     if (cached != null) {
-                        boundPath = path
+                        boundItem = item
                         applyFinishedImageUi(item, path, cached)
-                    } else if (boundPath != path) {
+                    } else {
+                        // The same row can be rebound after its bitmap was evicted.
                         // Decode off the main thread to avoid jank/ANR while
                         // scrolling or opening conversations with generated PNGs.
-                        boundPath = path
+                        boundItem = item
                         ivResult.setImageDrawable(null)
                         ivResult.visibility = View.GONE
                         tvHint.visibility = View.GONE
@@ -861,7 +864,7 @@ class ChatAdapter(
                                 ImageOutput.decodeForDisplay(path)
                             }.getOrNull()?.also { bitmapCache.put(path, it) }
                             streamRenderHandler.post {
-                                if (boundPath == path) {
+                                if (boundItem === item) {
                                     applyFinishedImageUi(item, path, decoded)
                                 }
                             }
@@ -1482,7 +1485,13 @@ class ChatAdapter(
                     oldItem.isTextOnly == newItem.isTextOnly &&
                             oldItem.isImageMode == newItem.isImageMode
                 oldItem is ChatMessage.ImageResult && newItem is ChatMessage.ImageResult ->
-                    oldItem.isGenerating == newItem.isGenerating &&
+                    // Finished rows hold callbacks bound to this exact item.
+                    // Rebind even for an identical-looking row in a reloaded chat.
+                    if (!oldItem.isGenerating || !newItem.isGenerating) oldItem === newItem
+                    else oldItem.prompt == newItem.prompt &&
+                            oldItem.imageModelName == newItem.imageModelName &&
+                            oldItem.imageModelId == newItem.imageModelId &&
+                            oldItem.requestedByModel == newItem.requestedByModel &&
                             oldItem.progress == newItem.progress &&
                             oldItem.stage == newItem.stage &&
                             // Presence, not identity: every step brings a new

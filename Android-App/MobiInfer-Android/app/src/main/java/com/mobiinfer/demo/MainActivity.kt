@@ -97,7 +97,7 @@ class MainActivity : AppCompatActivity() {
     private var exportConversationJob: Job? = null
     private var conversationLoadToken = 0L
     private var isLoadingConversation = false
-    private val imagesCompletedDuringLoad = mutableListOf<ChatMessage.ImageResult>()
+    private val imagesCompletedDuringLoad = mutableListOf<ImageToolCoordinator.CompletedDraw>()
     // Set when the UI is showing a conversation whose history still needs to be
     // pushed into the engine (cold start, model reload, or conversation switch).
     private var pendingRestore = false
@@ -312,6 +312,10 @@ class MainActivity : AppCompatActivity() {
             isPendingRestore = { pendingRestore },
             setPendingRestore = { pendingRestore = it },
             isInlineBusy = { isInlineDownloading || isInlineModelLoadActive() },
+            isReseedBusy = {
+                isBusy() || isInlineDownloading || isVideoProcessingActive() || isDocumentExtracting() ||
+                    DualStackArbitrator.isLlmActive
+            },
             contextRefreshJobProvider = { contextRefreshJob },
             generationJobProvider = { promptExecutionCoordinatorIfReady()?.generationJob },
             setGenerationJob = { promptExecutionCoordinator.generationJob = it },
@@ -630,11 +634,11 @@ class MainActivity : AppCompatActivity() {
         syncSelectedModelUi()
         setupRecyclerView()
         lifecycleScope.launch {
-            ImageToolCoordinator.detachedResults.collect { (id, result) ->
-                if (currentConversationId != id || isFinishing || isDestroyed) return@collect
+            ImageToolCoordinator.detachedResults.collect { draw ->
+                if (currentConversationId != draw.conversationId || isFinishing || isDestroyed) return@collect
                 if (isLoadingConversation) {
-                    imagesCompletedDuringLoad.add(result)
-                } else if (addCompletedImage(result)) {
+                    imagesCompletedDuringLoad.add(draw)
+                } else if (addCompletedImage(draw)) {
                     submitMessages(scrollToEnd = false)
                 }
             }
@@ -802,7 +806,7 @@ class MainActivity : AppCompatActivity() {
         }
         chatAdapter.setOnImageClick { path -> ImageViewer.show(this, path) }
         chatAdapter.setOnImageLongClick { path -> ImageViewer.saveToGallery(this, path) }
-        chatAdapter.setOnImageReseed { id -> imageToolCoordinator.reseedImageGeneration(id) }
+        chatAdapter.imageReseedAction = { item -> imageToolCoordinator.imageReseedAction(item) }
         chatAdapter.setOnCopyResponse { response ->
             val message = try {
                 val clipboard = checkNotNull(getSystemService(ClipboardManager::class.java))
@@ -1029,8 +1033,8 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun addCompletedImage(result: ChatMessage.ImageResult): Boolean =
-        conversationDrawerController.addCompletedImage(result)
+    private fun addCompletedImage(draw: ImageToolCoordinator.CompletedDraw): Boolean =
+        conversationDrawerController.addCompletedImage(draw.result, draw.beforeAiId)
 
     private fun persistCurrentConversationThen(afterwards: () -> Unit) =
         conversationDrawerController.persistCurrentThen(afterwards)
@@ -1814,6 +1818,7 @@ class MainActivity : AppCompatActivity() {
      * model reaches the same engine through the generate_image tool.
      */
     private fun refreshImageModeUi() {
+        if (::chatAdapter.isInitialized) chatAdapter.refreshImageReseedActions()
         val model = LlamaEngine.getSelectedModel(applicationContext)
         val imageModel = model.isImage
         if (imageModel) {

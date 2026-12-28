@@ -37,6 +37,14 @@ object ImageOutput {
     fun timestampOf(path: String): Long? =
         fileNameRegex.find(File(path).name)?.groupValues?.getOrNull(1)?.toLongOrNull()
 
+    internal fun isReadablePng(path: String): Boolean = try {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(path, bounds)
+        bounds.outWidth > 0 && bounds.outHeight > 0 && bounds.outMimeType == "image/png"
+    } catch (_: Exception) {
+        false
+    }
+
     /** Decodes a result for display, sampling large images down. */
     fun decodeForDisplay(path: String, maxDim: Int = 1536): Bitmap? = try {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }

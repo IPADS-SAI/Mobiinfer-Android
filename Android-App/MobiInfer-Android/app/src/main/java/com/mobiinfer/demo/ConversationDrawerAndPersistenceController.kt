@@ -157,11 +157,19 @@ internal class ConversationDrawerAndPersistenceController(
         hiddenHistory = emptyList()
     }
 
-    fun addCompletedImage(result: ChatMessage.ImageResult): Boolean {
+    fun addCompletedImage(result: ChatMessage.ImageResult, beforeAiId: Long?): Boolean {
         val rows = hiddenHistory + messages
         if (rows.any { it is ChatMessage.ImageResult && it.pngPath == result.pngPath }) return false
         val id = ConversationStore.availableMessageId(result.id, rows.mapTo(HashSet()) { it.id })
-        messages.add(result.copy(id = id))
+        val item = result.copy(id = id)
+        val anchor = rows.indexOfFirst {
+            result.requestedByModel == true && it is ChatMessage.AiMessage && it.id == beforeAiId
+        }
+        when {
+            anchor < 0 -> messages.add(item)
+            anchor < hiddenHistory.size -> hiddenHistory = hiddenHistory.toMutableList().apply { add(anchor, item) }
+            else -> messages.add(anchor - hiddenHistory.size, item)
+        }
         advanceMessageIdCounter(id + 1)
         return true
     }
