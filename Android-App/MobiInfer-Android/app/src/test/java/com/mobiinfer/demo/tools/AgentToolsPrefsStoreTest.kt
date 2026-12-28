@@ -81,8 +81,8 @@ class AgentToolsPrefsStoreTest {
 
         assertFalse(cfg.webFetchEnabled)
         assertFalse(cfg.webSearchEnabled)
-        assertEquals(WebSearchProviderType.EXA, cfg.webSearchProvider)
-        assertEquals(WebSearchProviderType.EXA.defaultEndpointUrl, cfg.webSearchEndpoint)
+        assertEquals(WebSearchProviderType.PARALLEL, cfg.webSearchProvider)
+        assertEquals(WebSearchProviderType.PARALLEL.defaultEndpointUrl, cfg.webSearchEndpoint)
         assertEquals("", cfg.webSearchApiKey)
         assertEquals(CustomJsonHttpMethod.GET, cfg.webSearchCustomMethod)
         assertTrue(cfg.mcpServers.isEmpty())
@@ -93,9 +93,9 @@ class AgentToolsPrefsStoreTest {
 
     @Test
     fun freeAndDeepSeekProviderTypesParseAndExposeKeyRequirements() {
-        assertEquals(WebSearchProviderType.EXA, AgentToolsPrefsStore.parseProviderType(null))
-        assertEquals(WebSearchProviderType.EXA, AgentToolsPrefsStore.parseProviderType(""))
-        assertEquals(WebSearchProviderType.EXA, AgentToolsPrefsStore.parseProviderType("unknown-provider"))
+        assertEquals(WebSearchProviderType.PARALLEL, AgentToolsPrefsStore.parseProviderType(null))
+        assertEquals(WebSearchProviderType.PARALLEL, AgentToolsPrefsStore.parseProviderType(""))
+        assertEquals(WebSearchProviderType.PARALLEL, AgentToolsPrefsStore.parseProviderType("unknown-provider"))
         assertEquals(WebSearchProviderType.EXA, AgentToolsPrefsStore.parseProviderType("exa"))
         assertEquals(WebSearchProviderType.PARALLEL, AgentToolsPrefsStore.parseProviderType("parallel"))
         assertEquals(WebSearchProviderType.TINYFISH, AgentToolsPrefsStore.parseProviderType("tinyfish"))

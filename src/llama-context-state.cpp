@@ -10,11 +10,20 @@
 #include <algorithm>
 #include <atomic>
 #include <cinttypes>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <system_error>
 #include <thread>
+
+#if !defined(_WIN32)
+#include <cerrno>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 //
 // state save/load
@@ -27,6 +36,10 @@ public:
     bool is_counting() const override { return true; }
 
     void write(const void * /* src */, size_t size) override {
+        size_written += size;
+    }
+
+    void write_count(size_t size) override {
         size_written += size;
     }
 
@@ -61,6 +74,9 @@ public:
     }
 
     void write(const void * src, size_t size) override {
+        if (in_random_region) {
+            throw std::runtime_error("sequential write during active random-write region");
+        }
         if (size > buf_size) {
             throw std::runtime_error("unexpectedly reached end of buffer");
         }
@@ -71,6 +87,9 @@ public:
     }
 
     void write_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
+        if (in_random_region) {
+            throw std::runtime_error("sequential write_tensor during active random-write region");
+        }
         if (size > buf_size) {
             throw std::runtime_error("unexpectedly reached end of buffer");
         }
@@ -83,6 +102,55 @@ public:
         buf_size -= size;
     }
 
+    bool can_write_at() const override {
+        return true;
+    }
+
+    void begin_random_write_region(size_t size) override {
+        if (in_random_region) {
+            throw std::runtime_error("nested random-write region not supported");
+        }
+        if (size > buf_size) {
+            throw std::runtime_error("unexpectedly reached end of buffer");
+        }
+        region_base_ptr     = ptr;
+        region_base_rel_off = size_written;
+        region_size         = size;
+        in_random_region    = true;
+    }
+
+    void write_at(size_t offset, const void * src, size_t size) override {
+        if (size == 0) {
+            return;
+        }
+        if (!in_random_region) {
+            throw std::runtime_error("write_at outside random-write region");
+        }
+        if (src == nullptr) {
+            throw std::invalid_argument("write_at: null source");
+        }
+        if (offset < region_base_rel_off) {
+            throw std::out_of_range("write_at: offset precedes active region");
+        }
+        const size_t local = offset - region_base_rel_off;
+        if (local > region_size || size > region_size - local) {
+            throw std::out_of_range("write_at: write exceeds active region");
+        }
+        std::memcpy(region_base_ptr + local, src, size);
+    }
+
+    void end_random_write_region() override {
+        if (!in_random_region) {
+            return;
+        }
+        ptr              += region_size;
+        size_written     += region_size;
+        buf_size         -= region_size;
+        region_base_ptr   = nullptr;
+        region_size       = 0;
+        in_random_region  = false;
+    }
+
     size_t n_bytes() override {
         return size_written;
     }
@@ -91,6 +159,11 @@ private:
     uint8_t * ptr;
     size_t buf_size = 0;
     size_t size_written = 0;
+
+    bool      in_random_region    = false;
+    uint8_t * region_base_ptr     = nullptr;
+    size_t    region_base_rel_off = 0;
+    size_t    region_size         = 0;
 
     struct write_info {
         ggml_tensor * tensor;
@@ -103,7 +176,7 @@ private:
 
 class llama_io_read_host : public llama_io_read_i {
 public:
-    llama_io_read_host(const uint8_t * p, size_t len) : ptr(p), buf_size(len) {}
+    llama_io_read_host(const uint8_t * p, size_t len) : base_ptr(p), total_len(len), ptr(p), buf_size(len) {}
 
     // The caller flushes on success or before a backing buffer resize.
     // A failed restore can release tensors while unwinding. Discard its
@@ -138,11 +211,42 @@ public:
         buf_size -= size;
     }
 
+    bool can_read_at() const override {
+        return true;
+    }
+
+    void skip(size_t size) override {
+        if (size > buf_size) {
+            throw std::runtime_error("unexpectedly reached end of buffer");
+        }
+        ptr += size;
+        size_read += size;
+        buf_size -= size;
+    }
+
+    void read_ranges_at(const llama_io_read_range * ranges, size_t n_ranges) override {
+        for (size_t i = 0; i < n_ranges; ++i) {
+            const auto & r = ranges[i];
+            if (r.size == 0) {
+                continue;
+            }
+            if (r.dst == nullptr) {
+                throw std::invalid_argument("read_ranges_at: null destination");
+            }
+            if (r.offset > total_len || r.size > total_len - r.offset) {
+                throw std::runtime_error("unexpectedly reached end of buffer");
+            }
+            std::memcpy(r.dst, base_ptr + r.offset, r.size);
+        }
+    }
+
     size_t n_bytes() override {
         return size_read;
     }
 
 private:
+    const uint8_t * base_ptr = nullptr;
+    size_t total_len = 0;
     const uint8_t * ptr;
     size_t buf_size = 0;
     size_t size_read = 0;
@@ -178,14 +282,30 @@ static size_t state_io_thread_count(size_t n_slices, size_t total_bytes, int32_t
 
 class llama_io_write_file : public llama_io_write_i {
 public:
-    llama_io_write_file(llama_file * f) : file(f) {}
+    llama_io_write_file(llama_file * f) : file(f) {
+#if !defined(_WIN32)
+        if (file != nullptr && !file->has_direct_io()) {
+            const int fd = file->file_id();
+            struct stat st{};
+            if (fd >= 0 && ::fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
+                random_write_fd = fd;
+            }
+        }
+#endif
+    }
 
     void write(const void * src, size_t size) override {
+        if (in_random_region) {
+            throw std::runtime_error("sequential write during active random-write region");
+        }
         file->write_raw(src, size);
         size_written += size;
     }
 
     void write_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
+        if (in_random_region) {
+            throw std::runtime_error("sequential write_tensor during active random-write region");
+        }
         if (size == 0) {
             return;
         }
@@ -210,12 +330,94 @@ public:
         }
     }
 
+    bool can_write_at() const override {
+        return random_write_fd >= 0;
+    }
+
+    void begin_random_write_region(size_t size) override {
+        if (random_write_fd < 0) {
+            throw std::runtime_error("random-access file write not supported");
+        }
+        if (in_random_region) {
+            throw std::runtime_error("nested random-write region not supported");
+        }
+        if (size > (std::numeric_limits<size_t>::max)() - size_written) {
+            throw std::overflow_error("random-write region overflows stream size");
+        }
+        file->flush();
+        const size_t base_file_off = file->tell();
+#if !defined(_WIN32)
+        const size_t max_off = (size_t) (std::numeric_limits<off_t>::max)();
+        if (base_file_off > max_off || size > max_off - base_file_off) {
+            throw std::overflow_error("random-write region exceeds off_t");
+        }
+#endif
+        region_base_file_off = base_file_off;
+        region_base_rel_off  = size_written;
+        region_size          = size;
+        in_random_region     = true;
+    }
+
+    void write_at(size_t offset, const void * src, size_t size) override {
+        if (size == 0) {
+            return;
+        }
+        if (!in_random_region || random_write_fd < 0) {
+            throw std::runtime_error("write_at outside active random-write region");
+        }
+        if (src == nullptr) {
+            throw std::invalid_argument("write_at: null source");
+        }
+        if (offset < region_base_rel_off) {
+            throw std::out_of_range("write_at: offset precedes active region");
+        }
+        const size_t local = offset - region_base_rel_off;
+        if (local > region_size || size > region_size - local) {
+            throw std::out_of_range("write_at: write exceeds active region");
+        }
+#if !defined(_WIN32)
+        const uint8_t * p = static_cast<const uint8_t *>(src);
+        const size_t file_off = region_base_file_off + local;
+        size_t done = 0;
+        while (done < size) {
+            const ssize_t n = ::pwrite(random_write_fd, p + done, size - done, (off_t) (file_off + done));
+            if (n < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                throw std::runtime_error(format("write_at pwrite error: %s", std::strerror(errno)));
+            }
+            if (n == 0) {
+                throw std::runtime_error("write_at pwrite made zero progress");
+            }
+            done += (size_t) n;
+        }
+#else
+        throw std::runtime_error("random-access file write not supported");
+#endif
+    }
+
+    void end_random_write_region() override {
+        if (!in_random_region) {
+            return;
+        }
+        file->seek(region_base_file_off + region_size, SEEK_SET);
+        size_written    += region_size;
+        region_size      = 0;
+        in_random_region = false;
+    }
+
     size_t n_bytes() override {
         return size_written;
     }
 
 private:
     llama_file * file;
+    int    random_write_fd      = -1;
+    bool   in_random_region     = false;
+    size_t region_base_file_off = 0;
+    size_t region_base_rel_off  = 0;
+    size_t region_size          = 0;
     size_t size_written = 0;
     std::vector<uint8_t> temp_buffer;
 };
@@ -227,11 +429,17 @@ public:
         if (cursor > file->size()) {
             throw std::runtime_error("state data starts past end of file");
         }
-        remaining = file->size() - cursor;
-        use_pread = file->pread_supported() && !file->has_direct_io();
+        start_off  = cursor;
+        remaining  = file->size() - cursor;
+        file_avail = remaining;
+        use_pread  = file->pread_supported() && !file->has_direct_io();
         if (use_pread) {
             file->advise_sequential();
         }
+    }
+
+    ~llama_io_read_file() override {
+        pool.shutdown();
     }
 
     void read(void * dst, size_t size) override {
@@ -323,6 +531,67 @@ public:
         }
     }
 
+    bool can_read_at() const override {
+        return use_pread;
+    }
+
+    void skip(size_t size) override {
+        if (size == 0) {
+            return;
+        }
+        if (size > remaining) {
+            throw std::runtime_error("unexpected end of state file");
+        }
+        if (!use_pread) {
+            llama_io_read_i::skip(size);
+            return;
+        }
+        cursor      += size;
+        remaining   -= size;
+        size_read   += size;
+        meta_len     = 0;
+        meta_window  = 4096u;
+    }
+
+    void read_ranges_at(const llama_io_read_range * ranges, size_t n_ranges) override {
+        if (!use_pread) {
+            throw std::runtime_error("random-access read_ranges_at not supported");
+        }
+        if (n_ranges == 0) {
+            return;
+        }
+        constexpr size_t kSliceBytes = 1u * 1024u * 1024u;
+        std::vector<pending_read> slices;
+        slices.reserve(n_ranges * 4u);
+        size_t total_bytes = 0;
+        for (size_t i = 0; i < n_ranges; ++i) {
+            const auto & r = ranges[i];
+            if (r.size == 0) {
+                continue;
+            }
+            if (r.dst == nullptr) {
+                throw std::invalid_argument("read_ranges_at: null destination");
+            }
+            if (r.offset > file_avail || r.size > file_avail - r.offset) {
+                throw std::runtime_error("unexpected end of state file");
+            }
+            const size_t base_file_off = start_off + r.offset;
+            uint8_t * dst = static_cast<uint8_t *>(r.dst);
+            size_t off = 0;
+            while (off < r.size) {
+                const size_t cur = std::min(kSliceBytes, r.size - off);
+                slices.push_back({ base_file_off + off, dst + off, cur });
+                off += cur;
+            }
+            total_bytes += r.size;
+        }
+        if (slices.empty()) {
+            return;
+        }
+        const size_t n_threads = state_io_thread_count(slices.size(), total_bytes, configured_io_threads);
+        pool.run(file, slices.data(), slices.size(), n_threads);
+    }
+
     void flush() override {
         if (pending_reads.empty()) {
             return;
@@ -338,47 +607,12 @@ public:
                 off += cur;
             }
         }
-        const size_t n_threads = state_io_thread_count(slices.size(), pending_bytes, configured_io_threads);
+        const size_t total_bytes = pending_bytes;
+        const size_t n_threads = state_io_thread_count(slices.size(), total_bytes, configured_io_threads);
         pending_reads.clear();
         pending_bytes = 0;
 
-        std::atomic<size_t> next_idx{ 0 };
-        std::atomic<bool>   failed{ false };
-        auto worker = [&]() {
-            while (!failed.load(std::memory_order_relaxed)) {
-                const size_t i = next_idx.fetch_add(1u, std::memory_order_relaxed);
-                if (i >= slices.size()) {
-                    break;
-                }
-                const auto & s = slices[i];
-                if (!file->pread_raw(s.dst, s.size, s.file_off)) {
-                    failed.store(true, std::memory_order_release);
-                    break;
-                }
-            }
-        };
-
-        if (n_threads <= 1u) {
-            worker();
-        } else {
-            std::vector<std::thread> workers;
-            workers.reserve(n_threads - 1u);
-            for (size_t t = 1u; t < n_threads; ++t) {
-                try {
-                    workers.emplace_back(worker);
-                } catch (const std::system_error &) {
-                    break;
-                }
-            }
-            worker();
-            for (auto & th : workers) {
-                th.join();
-            }
-        }
-
-        if (failed.load(std::memory_order_acquire)) {
-            throw std::runtime_error("parallel pread failed while restoring state tensors");
-        }
+        pool.run(file, slices.data(), slices.size(), n_threads);
     }
 
     void finish() {
@@ -399,8 +633,150 @@ private:
         size_t    size;
     };
 
+    // Scoped reusable worker pool for parallel pread across chunked restore & deferred flush().
+    // Lives strictly for the duration of llama_io_read_file (0 idle threads after load finishes).
+    struct pread_pool {
+        std::mutex               run_mu;
+        std::mutex               mu;
+        std::condition_variable  cv_work;
+        std::condition_variable  cv_done;
+        std::vector<std::thread> workers;
+
+        const llama_file   * file       = nullptr;
+        const pending_read * slices     = nullptr;
+        size_t               n_slices   = 0;
+        std::atomic<size_t>  next_idx{ 0 };
+        std::atomic<bool>    failed{ false };
+        uint64_t             generation = 0;
+        size_t               active     = 0;
+        bool                 stop       = false;
+
+        ~pread_pool() {
+            shutdown();
+        }
+
+        void shutdown() noexcept {
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                stop = true;
+                ++generation;
+            }
+            cv_work.notify_all();
+            for (auto & th : workers) {
+                if (th.joinable()) {
+                    th.join();
+                }
+            }
+            workers.clear();
+        }
+
+        void run(const llama_file * f, const pending_read * sl, size_t count, size_t n_threads) {
+            if (count == 0) {
+                return;
+            }
+            if (n_threads <= 1u || count <= 1u) {
+                for (size_t i = 0; i < count; ++i) {
+                    if (!f->pread_raw(sl[i].dst, sl[i].size, sl[i].file_off)) {
+                        throw std::runtime_error("parallel pread failed while restoring state tensors");
+                    }
+                }
+                return;
+            }
+
+            std::lock_guard<std::mutex> call_lk(run_mu);
+            std::unique_lock<std::mutex> lk(mu);
+            const size_t want_helpers = n_threads - 1u;
+            const uint64_t init_gen = generation;
+            while (workers.size() < want_helpers) {
+                try {
+                    workers.emplace_back([this, init_gen]() { worker_loop(init_gen); });
+                } catch (const std::system_error &) {
+                    break;
+                }
+            }
+            if (workers.empty()) {
+                lk.unlock();
+                for (size_t i = 0; i < count; ++i) {
+                    if (!f->pread_raw(sl[i].dst, sl[i].size, sl[i].file_off)) {
+                        throw std::runtime_error("parallel pread failed while restoring state tensors");
+                    }
+                }
+                return;
+            }
+
+            file     = f;
+            slices   = sl;
+            n_slices = count;
+            next_idx.store(0u, std::memory_order_relaxed);
+            failed.store(false, std::memory_order_relaxed);
+            active   = workers.size();
+            ++generation;
+            lk.unlock();
+            cv_work.notify_all();
+
+            while (!failed.load(std::memory_order_relaxed)) {
+                const size_t i = next_idx.fetch_add(1u, std::memory_order_relaxed);
+                if (i >= count) {
+                    break;
+                }
+                const auto & s = sl[i];
+                if (!f->pread_raw(s.dst, s.size, s.file_off)) {
+                    failed.store(true, std::memory_order_release);
+                    break;
+                }
+            }
+
+            lk.lock();
+            cv_done.wait(lk, [this]() { return active == 0u; });
+            const bool had_error = failed.load(std::memory_order_acquire);
+            file     = nullptr;
+            slices   = nullptr;
+            n_slices = 0;
+            lk.unlock();
+
+            if (had_error) {
+                throw std::runtime_error("parallel pread failed while restoring state tensors");
+            }
+        }
+
+    private:
+        void worker_loop(uint64_t seen_gen) {
+            std::unique_lock<std::mutex> lk(mu);
+            while (true) {
+                cv_work.wait(lk, [this, seen_gen]() { return stop || generation != seen_gen; });
+                if (stop) {
+                    return;
+                }
+                seen_gen = generation;
+                const llama_file   * f     = file;
+                const pending_read * sl    = slices;
+                const size_t         count = n_slices;
+                lk.unlock();
+
+                while (!failed.load(std::memory_order_relaxed)) {
+                    const size_t i = next_idx.fetch_add(1u, std::memory_order_relaxed);
+                    if (i >= count) {
+                        break;
+                    }
+                    const auto & s = sl[i];
+                    if (!f->pread_raw(s.dst, s.size, s.file_off)) {
+                        failed.store(true, std::memory_order_release);
+                        break;
+                    }
+                }
+
+                lk.lock();
+                if (--active == 0u) {
+                    cv_done.notify_one();
+                }
+            }
+        }
+    };
+
     llama_file * file;
     int32_t configured_io_threads = 0;
+    size_t start_off   = 0;
+    size_t file_avail  = 0;
     size_t cursor      = 0;
     size_t remaining   = 0;
     size_t size_read   = 0;
@@ -413,6 +789,7 @@ private:
     std::vector<pending_read> pending_reads;
     size_t                    pending_bytes = 0;
     std::vector<uint8_t>      temp_buffer;
+    pread_pool                pool;
 };
 
 // ggml_type_size is the byte size of a whole block for quantized KV.
