@@ -104,9 +104,8 @@ sealed class ChatMessage {
 
     /**
      * Inline card shown in the chat stream when the user sends a request but the
-     * selected model has not been downloaded yet.  It never uses a dialog: the
-     * card itself offers the download confirmation and, once accepted, turns
-     * into a progress indicator in place.
+     * selected model has not been downloaded yet. The card confirms the
+     * download and then shows its progress in place.
      */
     data class ModelDownloadPrompt(
         override val id: Long,
@@ -114,7 +113,8 @@ sealed class ChatMessage {
         val downloading: Boolean = false,
         val paused: Boolean = false,
         val fraction: Float = 0f,
-        val status: String? = null
+        val status: String? = null,
+        val canStop: Boolean = true,
     ) : ChatMessage()
 }
 

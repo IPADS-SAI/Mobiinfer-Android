@@ -3,15 +3,23 @@ package com.mobiinfer.demo
 import com.mobiinfer.demo.imagegen.ImageTool
 import com.sun.net.httpserver.HttpServer
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
@@ -26,6 +34,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.coroutines.CoroutineContext
 
 class LocalServerChatClientTest {
 
@@ -311,6 +320,194 @@ class LocalServerChatClientTest {
     @Test
     fun imageContinuationRoundTripsEmojiAndJoinedSequence() {
         assertNull(checkEmojiContinuation("😳💕👩🏽‍💻", "data: [DONE]"))
+    }
+
+    @Test
+    fun sse500RaisedAfterParentCancellationBecomesCancellationAtFlowBoundary() = runBlocking {
+        val childJob = AtomicReference<Job?>()
+        val observed = AtomicReference<Throwable?>()
+        val reader = object : BufferedReader(
+            StringReader(
+                "event: error\n" +
+                    "data: {\"code\":500,\"message\":\"synthetic failure\"}\n\n"
+            )
+        ) {
+            override fun readLine(): String? {
+                val line = super.readLine()
+                if (line.isNullOrEmpty()) {
+                    childJob.get()?.cancel()
+                }
+                return line
+            }
+        }
+
+        val deferred = async(Dispatchers.Default) {
+            childJob.set(coroutineContext[Job])
+            try {
+                withCancellationRaceBoundary {
+                    LocalServerChatClient.parseSseStream(reader) {}
+                }
+            } catch (ce: CancellationException) {
+                observed.set(ce)
+                throw ce
+            } catch (failure: Exception) {
+                observed.set(failure)
+                throw failure
+            }
+        }
+
+        try {
+            deferred.await()
+            fail("Expected CancellationException from the cancelled SSE boundary")
+        } catch (e: CancellationException) {
+            val boundaryFailure = observed.get()
+            assertTrue(boundaryFailure is CancellationException)
+            assertTrue(boundaryFailure?.cause is LocalServerChatClient.LocalServerHttpException)
+            assertEquals(
+                500,
+                (boundaryFailure?.cause as LocalServerChatClient.LocalServerHttpException).statusCode,
+            )
+        } finally {
+            deferred.cancel()
+        }
+    }
+
+    private class CallbackBug : RuntimeException()
+
+    @Test
+    fun cancelledStreamingCallbackPreservesOriginalHttpFailure() {
+        val original = LocalServerChatClient.LocalServerHttpException(500, "callback failed")
+        val observed = streamingCallbackFailureAfterCancellation(original)
+        assertTrue(observed is CancellationException)
+        assertSame("The stream failure must survive cancellation", original, observed.cause)
+    }
+
+    @Test
+    fun cancelledStreamingCallbackStillReportsProgrammingErrors() {
+        val original = CallbackBug()
+        assertSame(original, streamingCallbackFailureAfterCancellation(original))
+    }
+
+    private fun streamingCallbackFailureAfterCancellation(original: Exception): Throwable {
+        val observed = AtomicReference<Throwable>()
+        withLoopbackServer(
+            configure = { server ->
+                server.createContext(LocalServerChatClient.PATH_CHAT_COMPLETIONS) { exchange ->
+                    exchange.requestBody.readBytes()
+                    val body = """data: {"choices":[{"delta":{"content":"partial"}}]}""" + "\n\n"
+                    exchange.responseHeaders.add("Content-Type", "text/event-stream")
+                    exchange.sendResponseHeaders(200, 0)
+                    exchange.responseBody.use { it.write(body.toByteArray()) }
+                }
+            },
+        ) { port ->
+            val request = launch {
+                val caller = requireNotNull(coroutineContext[Job])
+                try {
+                    LocalServerChatClient.streamChatCompletion(
+                        port, "test", LocalServerChatClient.ChatCompletionRequest(
+                            model = "test",
+                            messages = listOf(LocalServerChatClient.ChatMessage.User("hi")),
+                        ),
+                    ) {
+                        assertTrue(it is LocalServerChatClient.StreamEvent.ContentDelta)
+                        caller.cancel()
+                        throw original
+                    }
+                    fail("The callback must fail")
+                } catch (ce: CancellationException) {
+                    observed.set(ce)
+                    throw ce
+                } catch (bug: CallbackBug) {
+                    observed.set(bug)
+                }
+            }
+            request.join()
+            assertTrue(request.isCancelled)
+        }
+        return requireNotNull(observed.get())
+    }
+
+    @Test
+    fun ioFailureOnSameDispatcherPreservesWithTimeoutOrNullOwnership() = runBlocking(Dispatchers.IO) {
+        val original = IOException("read failed during timeout")
+        var observed: TimeoutCancellationException? = null
+        val result = withTimeoutOrNull<Unit>(100) {
+            // A child with no running body completes immediately when its parent
+            // times out. Model blocking IO without suspending or relying on sleeps.
+            val cancelled = CountDownLatch(1)
+            val marker = Job(coroutineContext[Job])
+            marker.invokeOnCompletion { cancelled.countDown() }
+            try {
+                withCancellationRaceBoundary<Unit> {
+                    withContext(Dispatchers.IO) {
+                        assertTrue("timeout did not fire", cancelled.await(5, TimeUnit.SECONDS))
+                        throw original
+                    }
+                }
+            } catch (timeout: TimeoutCancellationException) {
+                observed = timeout
+                throw timeout
+            } finally {
+                marker.cancel()
+            }
+        }
+        assertNull(result)
+        // Coroutine stack-trace recovery may copy a plain IOException and
+        // retain the original as its cause when crossing withContext.
+        assertTrue(requireNotNull(observed).suppressed.any { it === original || it.cause === original })
+    }
+
+    @Test
+    fun cancellationWhileSse500ReturnsFromIoPreservesParsedFailure() {
+        val release = CountDownLatch(1)
+        val returned = CountDownLatch(1)
+        val observed = AtomicReference<CancellationException>()
+        val io = object : CoroutineDispatcher() {
+            override fun dispatch(context: CoroutineContext, block: Runnable) {
+                Dispatchers.IO.dispatch(context) {
+                    block.run()
+                    returned.countDown()
+                }
+            }
+        }
+        withLoopbackServer(
+            configure = { server ->
+                server.createContext(LocalServerChatClient.PATH_CHAT_COMPLETIONS) { exchange ->
+                    exchange.requestBody.readBytes()
+                    release.await(5, TimeUnit.SECONDS)
+                    exchange.responseHeaders.add("Content-Type", "text/event-stream")
+                    exchange.sendResponseHeaders(200, 0)
+                    val body = "event: error\ndata: {\"code\":500,\"message\":\"worker failed\"}\n\n"
+                    exchange.responseBody.use { it.write(body.toByteArray()) }
+                }
+            },
+        ) { port ->
+            val request = launch(start = CoroutineStart.UNDISPATCHED) {
+                try {
+                    LocalServerChatClient.streamChatCompletion(
+                        port, "test", LocalServerChatClient.ChatCompletionRequest(
+                            model = "test",
+                            messages = listOf(LocalServerChatClient.ChatMessage.User("hi")),
+                        ),
+                        ioDispatcher = io,
+                    ) { fail("An SSE error must not deliver an event") }
+                    fail("Expected a streaming error")
+                } catch (ce: CancellationException) {
+                    observed.set(ce)
+                    throw ce
+                }
+            }
+            // Queue the real parser failure on this runBlocking event loop. Cancel
+            // the caller before allowing that continuation to run.
+            release.countDown()
+            assertTrue("IO did not return", returned.await(5, TimeUnit.SECONDS))
+            request.cancel()
+            request.join()
+            val cause = observed.get()?.cause as? LocalServerChatClient.LocalServerHttpException
+            assertEquals(500, cause?.statusCode)
+            assertTrue(requireNotNull(cause).errorBody.contains("worker failed"))
+        }
     }
 
     private fun checkEmojiContinuation(

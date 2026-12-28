@@ -3,6 +3,8 @@
 #include "ggml-backend-dl.h"
 #include "ggml-impl.h"
 #include <algorithm>
+#include <cctype>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <memory>
@@ -103,6 +105,42 @@ static std::string path_str(const fs::path & path) {
     }
 }
 
+static bool ggml_backend_vulkan_disabled() {
+    // The presence of the flag disables Vulkan, including an explicitly empty value.
+    return std::getenv("GGML_DISABLE_VULKAN") != nullptr; // ci-allow-env
+}
+
+static bool ggml_backend_name_is_vulkan(const char * name) {
+    if (name == nullptr) {
+        return false;
+    }
+    std::string normalized(name);
+    std::transform(normalized.begin(), normalized.end(), normalized.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    return normalized == "vulkan";
+}
+
+static bool ggml_backend_path_is_vulkan(const fs::path & path) {
+    std::string filename = path_str(path.filename());
+    std::transform(filename.begin(), filename.end(), filename.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    const bool named_vulkan = filename.rfind("libggml-vulkan", 0) == 0 ||
+                              filename.rfind("ggml-vulkan", 0) == 0;
+    const auto has_suffix = [&filename](const char * suffix) {
+        const size_t suffix_size = std::strlen(suffix);
+        return filename.size() >= suffix_size &&
+               filename.compare(filename.size() - suffix_size, suffix_size, suffix) == 0;
+    };
+    // An explicit GGML_BACKEND_PATH may name the versioned ELF object
+    // directly (libggml-vulkan.so.1), bypassing the unversioned symlink.
+    const auto version = filename.rfind(".so.");
+    const bool versioned_so = version != std::string::npos && version + 4 < filename.size() &&
+                              filename.find_first_not_of("0123456789.", version + 4) == std::string::npos;
+    return named_vulkan && (has_suffix(".so") || versioned_so || has_suffix(".dll") || has_suffix(".dylib"));
+}
+
 struct ggml_backend_reg_entry {
     ggml_backend_reg_t reg;
     dl_handle_ptr handle;
@@ -123,8 +161,7 @@ struct ggml_backend_registry {
         register_backend(ggml_backend_sycl_reg());
 #endif
 #ifdef GGML_USE_VULKAN
-    // Add runtime disable check
-    if (getenv("GGML_DISABLE_VULKAN") == nullptr) {
+    if (!ggml_backend_vulkan_disabled()) {
         register_backend(ggml_backend_vk_reg());
     } else {
         GGML_LOG_DEBUG("Vulkan backend disabled by GGML_DISABLE_VULKAN environment variable\n");
@@ -215,6 +252,12 @@ struct ggml_backend_registry {
     }
 
     ggml_backend_reg_t load_backend(const fs::path & path, bool silent) {
+        if (ggml_backend_vulkan_disabled() && ggml_backend_path_is_vulkan(path)) {
+            if (!silent) {
+                GGML_LOG_INFO("%s: Vulkan backend disabled by GGML_DISABLE_VULKAN environment variable\n", __func__);
+            }
+            return nullptr;
+        }
         dl_handle_ptr handle { dl_load_library(path) };
         if (!handle) {
             if (!silent) {
@@ -475,6 +518,12 @@ static fs::path backend_filename_extension() {
 }
 
 static ggml_backend_reg_t ggml_backend_load_best(const char * name, bool silent, const char * user_search_path) {
+    if (ggml_backend_vulkan_disabled() && ggml_backend_name_is_vulkan(name)) {
+        if (!silent) {
+            GGML_LOG_INFO("%s: Vulkan backend disabled by GGML_DISABLE_VULKAN environment variable\n", __func__);
+        }
+        return nullptr;
+    }
     try {
         // enumerate all the files that match [lib]ggml-name-*.[so|dll] in the search paths
         const fs::path name_path = fs::u8path(name);

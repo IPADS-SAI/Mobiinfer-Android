@@ -223,6 +223,7 @@ class ChatAdapter(
     }
     private var activeDownloadHolder: DownloadPromptViewHolder? = null
     private var activeDownloadId: Long = -1L
+    private var latestDownloadProgress: Pair<Float, String?>? = null
     // Row currently showing an in-flight image; progress and preview frames
     // are pushed straight into it instead of re-submitting the list.
     private var activeImageHolder: ImageResultViewHolder? = null
@@ -289,13 +290,14 @@ class ChatAdapter(
     }
 
     fun setActiveDownload(id: Long) {
+        clearActiveDownload()
         activeDownloadId = id
-        activeDownloadHolder = null
     }
 
     fun clearActiveDownload() {
         activeDownloadId = -1L
         activeDownloadHolder = null
+        latestDownloadProgress = null
     }
 
     /**
@@ -305,6 +307,7 @@ class ChatAdapter(
      */
     fun updateDownloadProgress(id: Long, fraction: Float, status: String?) {
         if (id == activeDownloadId) {
+            latestDownloadProgress = fraction to status
             activeDownloadHolder?.updateProgress(fraction, status)
         }
     }
@@ -515,8 +518,13 @@ class ChatAdapter(
             is ChatMessage.ModelDownloadPrompt -> {
                 val promptHolder = holder as DownloadPromptViewHolder
                 promptHolder.bind(item)
-                if (item.id == activeDownloadId) {
+                if (item.id == activeDownloadId && item.downloading && !item.paused) {
                     activeDownloadHolder = promptHolder
+                    latestDownloadProgress?.let { (fraction, status) ->
+                        promptHolder.updateProgress(fraction, status)
+                    }
+                } else if (activeDownloadHolder === promptHolder) {
+                    activeDownloadHolder = null
                 }
             }
             is ChatMessage.ImageResult -> {
@@ -600,6 +608,7 @@ class ChatAdapter(
                 probing -> R.string.home_chipset_checking
                 htpProbeCrashed -> R.string.htp_probe_crashed_fallback
                 htpRejected -> R.string.home_chipset_htp_rejected
+                LlamaEngine.willRetryHtpProbeOnRestart() -> R.string.home_chipset_temporary_fallback
                 standard -> R.string.home_chipset_standard
                 else -> R.string.home_chipset_htp
             })
@@ -684,8 +693,9 @@ class ChatAdapter(
                 tvStatus.visibility = View.GONE
             }
             btnConfirm.visibility = if (!item.downloading) View.VISIBLE else View.GONE
-            btnCancel.visibility = if (!item.downloading || item.paused) View.VISIBLE else View.GONE
-            btnPause.visibility = if (item.downloading && !item.paused) View.VISIBLE else View.GONE
+            btnCancel.visibility = if (!item.downloading || item.paused || item.canStop) View.VISIBLE else View.GONE
+            btnCancel.setText(if (item.downloading) R.string.download_cancel_task else R.string.model_download_cancel)
+            btnPause.visibility = if (item.downloading && !item.paused && item.canStop) View.VISIBLE else View.GONE
             btnResume.visibility = if (item.downloading && item.paused) View.VISIBLE else View.GONE
 
             btnConfirm.setOnClickListener { onDownloadAction?.invoke(item, DownloadAction.START) }

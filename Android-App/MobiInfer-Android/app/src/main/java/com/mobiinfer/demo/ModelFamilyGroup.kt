@@ -263,9 +263,17 @@ data class ModelFamilyGroup(
          * for status toasts when a model belongs to a multi-tier family.
          */
         fun localizedDisplayName(context: Context, model: ModelInfo): String {
+            if (model.isLocal) {
+                return model.displayName.replaceLastLocalLabel(context.getString(R.string.local_import_label))
+            }
             val meta = familyMetaFor(model) ?: return model.displayName
             val tierLabel = resolveTierLabel(context, model)
             return "${meta.familyTitle} ($tierLabel)"
+        }
+
+        private fun String.replaceLastLocalLabel(label: String): String {
+            val index = lastIndexOf("Local")
+            return if (index < 0) this else replaceRange(index, index + "Local".length, label)
         }
 
         internal fun extractBackendBadge(displayName: String): String? = when {

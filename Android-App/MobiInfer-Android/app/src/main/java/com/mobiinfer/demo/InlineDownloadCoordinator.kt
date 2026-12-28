@@ -2,6 +2,7 @@ package com.mobiinfer.demo
 
 import android.util.Log
 import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.CancellationException
@@ -12,7 +13,7 @@ import kotlinx.coroutines.withContext
 /**
  * Coordinates the inline model-download prompt card in the chat stream for
  * [MainActivity]: creating/updating/removing the card, storage & notification
- * preflight, and mirroring [ModelDownloadController.status] events.
+ * preflight, and mirroring [ModelDownloadController.statuses] events.
  */
 internal class InlineDownloadCoordinator(
     private val activity: AppCompatActivity,
@@ -26,12 +27,16 @@ internal class InlineDownloadCoordinator(
     private val onRestorePendingDraft: (clearImageRequest: Boolean) -> Unit,
     private val onDownloadCompleted: (modelId: String) -> Unit,
     private val onFocusInput: () -> Unit,
+    private val selectedModelId: () -> String,
 ) {
-    private class InlineDownload(val id: Long, val modelId: String) {
+    private class InlineDownload(val id: Long, val model: ModelInfo) {
+        val modelId: String get() = model.id
         var preflightInProgress = false
+        var lastStatus: ModelDownloadController.Status? = null
     }
 
     private var inlineDownload: InlineDownload? = null
+    private var stopDialog: AlertDialog? = null
 
     var isDownloading: Boolean = false
         private set
@@ -42,26 +47,27 @@ internal class InlineDownloadCoordinator(
     val activeModelId: String?
         get() = inlineDownload?.modelId
 
-    fun showDownloadPrompt(model: ModelInfo = LlamaEngine.getSelectedModel(activity.applicationContext)) {
-        removeDownloadPrompt()
+    fun showDownloadPrompt(model: ModelInfo) {
+        if (model.isLocal) return
+        detach()
         val id = nextMessageId()
-        val card = InlineDownload(id, model.id)
+        val card = InlineDownload(id, model)
         inlineDownload = card
         messages.add(ChatMessage.ModelDownloadPrompt(id = id, modelName = model.displayName))
         chatAdapter.submitList(messages.toList()) { scrollToBottom() }
-        val appCtx = activity.applicationContext
         activity.lifecycleScope.launch {
-            val snapshot = withContext(Dispatchers.IO) {
-                LlamaEngine.partialDownloadProgress(appCtx, model)
-            }
+            val snapshot = resumableProgress(card)
             if (inlineDownload !== card || isDownloading) return@launch
-            val paused = (ModelDownloadController.status.value as? ModelDownloadController.Status.Paused)
-                ?.takeIf { it.modelId == model.id }?.progress
-            (snapshot ?: paused)?.let(::showPausedDownload)
+            when (ModelDownloadController.statusFor(model.id)) {
+                is ModelDownloadController.Status.Running, is ModelDownloadController.Status.Completed -> Unit
+                else -> snapshot?.let(::showPausedDownload)
+            }
         }
     }
 
     fun removeDownloadPrompt() {
+        stopDialog?.dismiss()
+        stopDialog = null
         val card = inlineDownload ?: return
         inlineDownload = null
         chatAdapter.clearActiveDownload()
@@ -73,22 +79,55 @@ internal class InlineDownloadCoordinator(
         isDownloading = false
     }
 
+    fun onModelSelectionChanged(selectedModelId: String) {
+        val card = inlineDownload ?: return
+        if (card.modelId == selectedModelId) return
+        detach()
+        onRestorePendingDraft(true)
+        enableInput(true)
+    }
+
     fun onAction(prompt: ChatMessage.ModelDownloadPrompt, action: ChatAdapter.DownloadAction) {
         // A previous holder can still dispatch clicks while the next list is diffing.
         // Message IDs and even the selected model can match across conversations.
         if (inlineDownload?.id != prompt.id || messages.none { it === prompt }) return
+        onModelSelectionChanged(selectedModelId())
+        if (!hasActiveCard) return
         when (action) {
             ChatAdapter.DownloadAction.START -> startInlineDownload()
-            ChatAdapter.DownloadAction.CANCEL -> cancelDownloadPrompt()
-            ChatAdapter.DownloadAction.PAUSE -> pauseIfActive()
+            ChatAdapter.DownloadAction.CANCEL -> {
+                if (prompt.downloading) confirmDiscard(prompt) else cancelDownloadPrompt()
+            }
+            ChatAdapter.DownloadAction.PAUSE -> {
+                val card = inlineDownload ?: return
+                if (isDownloading && canStopRunningDownload(card.modelId)) {
+                    ModelDownloadService.pause(activity, card.modelId)
+                }
+            }
         }
     }
 
-    private fun pauseIfActive() {
-        if (isDownloading && inlineDownload?.modelId == ModelDownloadController.runningModelId()) {
-            ModelDownloadService.pause(activity)
-        }
+    private fun confirmDiscard(prompt: ChatMessage.ModelDownloadPrompt) {
+        val card = inlineDownload ?: return
+        val modelId = card.modelId
+        if (!prompt.paused && !canStopRunningDownload(modelId)) return
+        stopDialog?.dismiss()
+        stopDialog = DownloadStopDialog.confirmDiscard(
+            activity,
+            prompt.modelName,
+            onDiscard = {
+                if (inlineDownload === card && selectedModelId() == modelId &&
+                    (!isDownloading || canStopRunningDownload(modelId)) &&
+                    ModelDownloadService.discard(activity, modelId) && !isDownloading
+                ) {
+                    cancelDownloadPrompt()
+                }
+            },
+        )
     }
+
+    private fun canStopRunningDownload(modelId: String): Boolean =
+        (ModelDownloadController.statusFor(modelId) as? ModelDownloadController.Status.Running)?.canStop == true
 
     private fun cancelDownloadPrompt() {
         if (inlineDownload == null || isDownloading) return
@@ -101,19 +140,17 @@ internal class InlineDownloadCoordinator(
     private fun startInlineDownload() {
         val card = inlineDownload ?: return
         val modelId = card.modelId
-        if (ModelDownloadController.isRunning && ModelDownloadController.runningModelId() != modelId) {
-            Toast.makeText(activity, R.string.toast_downloading, Toast.LENGTH_SHORT).show()
-            return
-        }
         if (card.preflightInProgress) return
         card.preflightInProgress = true
-        fun ownsCard() = !activity.isDestroyed && !activity.isFinishing && inlineDownload === card
+        fun ownsCard() = !activity.isDestroyed && !activity.isFinishing &&
+            inlineDownload === card && selectedModelId() == modelId
         val appCtx = activity.applicationContext
         activity.lifecycleScope.launch {
             try {
                 LlamaEngine.awaitBackendProbed()
                 if (!ownsCard()) return@launch
-                val resolved = ModelInfo.findModelFor(modelId, LlamaEngine.getActiveBackend())
+                val backend = LlamaEngine.getActiveBackend()
+                val resolved = ModelInfo.findModelFor(modelId, backend)
                 if (resolved == null) {
                     if (!activity.isDestroyed && !activity.isFinishing) {
                         Toast.makeText(
@@ -124,26 +161,31 @@ internal class InlineDownloadCoordinator(
                     }
                     return@launch
                 }
+                if (attachToRunningDownload(card)) return@launch
+                val modelExists = withContext(Dispatchers.IO) {
+                    LlamaEngine.modelsExist(appCtx, resolved)
+                }
+                if (!ownsCard()) return@launch
+                if (attachToRunningDownload(card)) return@launch
+                if (modelExists) {
+                    removeDownloadPrompt()
+                    onDownloadCompleted(modelId)
+                    return@launch
+                }
                 val spaceDecision = withContext(Dispatchers.IO) {
                     StoragePreflight.checkModelDownloadSpace(appCtx, resolved)
                 }
                 if (!ownsCard()) return@launch
+                if (attachToRunningDownload(card)) return@launch
                 if (!spaceDecision.hasEnoughSpace) {
                     ChatDialogs.showInsufficientStorageDialog(activity, resolved.displayName, spaceDecision)
                     return@launch
                 }
                 withDownloadNotification { proceed ->
                     if (!proceed || !ownsCard()) return@withDownloadNotification
-                    isDownloading = true
-                    updateDownloadPrompt(
-                        downloading = true,
-                        fraction = 0f,
-                        status = activity.getString(R.string.download_preparing),
-                        paused = false
-                    )
-                    chatAdapter.setActiveDownload(card.id)
-                    enableInput(false)
-                    ModelDownloadService.start(activity, modelId)
+                    if (attachToRunningDownload(card)) return@withDownloadNotification
+                    showRunningDownload(card, 0f, activity.getString(R.string.download_preparing))
+                    ModelDownloadService.start(activity, modelId, backend)
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -164,77 +206,110 @@ internal class InlineDownloadCoordinator(
         }
     }
 
+    private fun attachToRunningDownload(card: InlineDownload): Boolean {
+        val status = ModelDownloadController.statusFor(card.modelId) as? ModelDownloadController.Status.Running
+            ?: return false
+        showRunningDownload(card, status.fraction, status.message, status.canStop)
+        return true
+    }
+
+    private fun showRunningDownload(card: InlineDownload, fraction: Float, status: String?, canStop: Boolean = true) {
+        card.lastStatus = null
+        isDownloading = true
+        chatAdapter.setActiveDownload(card.id)
+        updateDownloadPrompt(downloading = true, fraction = fraction, status = status, canStop = canStop)
+        enableInput(false)
+    }
+
     /**
      * Mirrors the shared [ModelDownloadController] into the inline chat card.
-     * Downloads started elsewhere (model manager) are ignored here because
-     * [inlineDownload] is only set while a card exists.
+     * A prompt alone does not subscribe to a transfer. The chat must start or
+     * attach to the matching transfer through its download action.
      */
     fun observeDownloads() {
         activity.lifecycleScope.launch {
-            ModelDownloadController.status.collect { status ->
+            ModelDownloadController.statuses.collect { statuses ->
                 val card = inlineDownload ?: return@collect
+                val selectedId = selectedModelId()
+                if (card.modelId != selectedId) {
+                    onModelSelectionChanged(selectedId)
+                    return@collect
+                }
                 val modelId = card.modelId
+                val status = statuses[modelId] ?: ModelDownloadController.Status.Idle
+                val previousStatus = card.lastStatus
+                if (previousStatus == status) return@collect
+                card.lastStatus = status
+                if (!isDownloading) {
+                    if (previousStatus is ModelDownloadController.Status.Running &&
+                        status is ModelDownloadController.Status.Completed
+                    ) {
+                        detach()
+                        onRestorePendingDraft(false)
+                        enableInput(true)
+                    }
+                    return@collect
+                }
                 when (status) {
                     is ModelDownloadController.Status.Idle -> Unit
                     is ModelDownloadController.Status.Running -> {
-                        if (status.modelId == modelId) {
-                            if (!isDownloading) {
-                                isDownloading = true
-                                chatAdapter.setActiveDownload(card.id)
-                            }
-                            chatAdapter.updateDownloadProgress(
-                                card.id,
-                                status.fraction,
-                                status.message
+                        val wasStoppable = (previousStatus as? ModelDownloadController.Status.Running)?.canStop ?: true
+                        if (status.canStop != wasStoppable) {
+                            stopDialog?.dismiss()
+                            updateDownloadPrompt(
+                                downloading = true,
+                                fraction = status.fraction,
+                                status = status.message,
+                                canStop = status.canStop,
                             )
                         }
+                        chatAdapter.updateDownloadProgress(card.id, status.fraction, status.message)
                     }
                     is ModelDownloadController.Status.Paused -> {
-                        if (status.modelId == modelId) {
-                            showPausedDownload(status.progress)
+                        val snapshot = resumableProgress(card)
+                        if (inlineDownload !== card || ModelDownloadController.statusFor(modelId) != status) return@collect
+                        if (snapshot == null) {
+                            finishRunningDownload()
+                        } else {
+                            showPausedDownload(snapshot)
                             Toast.makeText(activity, R.string.download_paused, Toast.LENGTH_SHORT).show()
                         }
                     }
                     is ModelDownloadController.Status.Completed -> {
-                        if (status.modelId == modelId) {
-                            isDownloading = false
-                            removeDownloadPrompt()
-                            ModelDownloadController.acknowledge()
-                            onDownloadCompleted(modelId)
-                        }
+                        detach()
+                        onDownloadCompleted(modelId)
                     }
                     is ModelDownloadController.Status.Failed -> {
-                        if (status.modelId == modelId) {
-                            isDownloading = false
-                            updateDownloadPrompt(downloading = false)
-                            Toast.makeText(
-                                activity,
-                                AppErrorFormatter.formatDownloadFailure(
-                                    context = activity,
-                                    error = status.error,
-                                    fallbackMessage = status.message,
-                                ),
-                                Toast.LENGTH_LONG
-                            ).show()
-                            onRestorePendingDraft(false)
-                            enableInput(true)
-                            ModelDownloadController.acknowledge()
-                        }
+                        finishRunningDownload()
+                        Toast.makeText(
+                            activity,
+                            AppErrorFormatter.formatDownloadFailure(
+                                context = activity,
+                                error = status.error,
+                                fallbackMessage = status.message,
+                            ),
+                            Toast.LENGTH_LONG
+                        ).show()
+                        onRestorePendingDraft(false)
                     }
                     is ModelDownloadController.Status.Cancelled -> {
-                        if (status.modelId == modelId) {
-                            isDownloading = false
-                            updateDownloadPrompt(downloading = false)
-                            enableInput(true)
-                            ModelDownloadController.acknowledge()
-                        }
+                        detach()
+                        onRestorePendingDraft(true)
+                        enableInput(true)
                     }
-                    // Published on busyEvents only, never on status; present
-                    // here so the when stays exhaustive.
-                    is ModelDownloadController.Status.Busy -> Unit
                 }
             }
         }
+    }
+
+    private suspend fun resumableProgress(card: InlineDownload): LlamaEngine.Companion.DownloadProgress? =
+        withContext(Dispatchers.IO) { LlamaEngine.partialDownloadProgress(activity.applicationContext, card.model) }
+
+    private fun finishRunningDownload() {
+        isDownloading = false
+        chatAdapter.clearActiveDownload()
+        updateDownloadPrompt(downloading = false)
+        enableInput(true)
     }
 
     private fun showPausedDownload(progress: LlamaEngine.Companion.DownloadProgress) {
@@ -252,7 +327,8 @@ internal class InlineDownloadCoordinator(
         downloading: Boolean,
         fraction: Float = 0f,
         status: String? = null,
-        paused: Boolean = false
+        paused: Boolean = false,
+        canStop: Boolean = true,
     ) {
         val card = inlineDownload ?: return
         val index = messages.indexOfFirst { it.id == card.id }
@@ -262,7 +338,8 @@ internal class InlineDownloadCoordinator(
             downloading = downloading,
             paused = paused,
             fraction = fraction,
-            status = status
+            status = status,
+            canStop = canStop,
         )
         chatAdapter.submitList(messages.toList()) {
             scrollToBottom()

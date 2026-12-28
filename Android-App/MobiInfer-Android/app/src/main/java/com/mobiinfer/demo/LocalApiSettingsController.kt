@@ -440,7 +440,9 @@ internal class LocalApiSettingsController(
         }
         activity.findViewById<TextView>(R.id.local_api_status).apply {
             val error = if (starting) null else message
-            isVisible = error != null || running
+            // Keep the reserved status slot in the layout so starting/stopping the
+            // server does not move the controls below it.
+            visibility = if (error != null || running) View.VISIBLE else View.INVISIBLE
             if (isVisible) {
                 text = when {
                     error != null -> error
@@ -570,7 +572,9 @@ internal class LocalApiSettingsController(
                     return@launch
                 }
                 if (!withContext(Dispatchers.IO) { LlamaEngine.modelsExist(activity.applicationContext, model) }) {
-                    message = activity.getString(R.string.local_api_model_missing)
+                    message = activity.getString(
+                        if (model.isLocal) R.string.local_import_unavailable else R.string.local_api_model_missing,
+                    )
                     return@launch
                 }
                 val lanEnabled = LlamaEngine.isLocalApiLanEnabled(activity)

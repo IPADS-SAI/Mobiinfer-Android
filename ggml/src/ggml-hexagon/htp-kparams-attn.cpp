@@ -1,6 +1,7 @@
 #define _USE_MATH_DEFINES
 
 #include "htp-kparams-internal.h"
+#include "htp-fusion.h"
 #include "ggml-impl.h"
 
 #include <algorithm>
@@ -583,10 +584,33 @@ bool htp_kparams_solve_repeat_get_rows(
     }
 
     if (kparams->n_hvx == 0 && total_tasks > 0) {
-        htp_get_rows_vtcm_layout_build(&vtcm_layout, kparams->kernel_type, wtype, ne00, total_tasks, src1->type, 1);
+        const ggml_tensor * pick_root = (src1 && src1->view_src) ? src1->view_src : src1;
+        const bool is_qsa_block_pick_ddr =
+            htp_fusion_enabled(HTP_FUSE_TOP_K_MASK) &&
+            kparams->kernel_type == HTP_GET_ROWS_KERNEL_SAMETYPE &&
+            src0->type == GGML_TYPE_I32 &&
+            src1->type == GGML_TYPE_I32 &&
+            ne00 == 1u &&
+            (uint64_t) total_tasks * sizeof(int32_t) <= UINT32_MAX &&
+            pick_root != nullptr &&
+            std::strcmp(pick_root->name, "qsa_block_pick_idx") == 0 &&
+            !htp_session_tensor_is_extended(sess, src1) &&
+            ggml_is_contiguous(src1);
+        if (is_qsa_block_pick_ddr) {
+            // Keep oversized qsa_block_pick_idx (e.g. ub=1024 [2051, 1024] I32 = 8.01 MiB > 7.5 MiB VTCM)
+            // on HTP by reading src1 directly from DDR so HTP_TOP_K_MASK_BLOCK_PICK fusion can fire.
+            // Scoped to qsa_block_pick_idx while TOP_K_MASK fusion is enabled so generic oversized
+            // SAMETYPE GET_ROWS ops do not fall back to per-row 4-byte DDR DMAs.
+            kparams->n_hvx     = (std::min)(htp_session_n_hvx(sess), max_hvx);
+            kparams->flags     = HTP_GET_ROWS_FLAG_SAMETYPE_DDR_SRC1;
+            kparams->vtcm_size = 0;
+        } else {
+            htp_get_rows_vtcm_layout_build(&vtcm_layout, kparams->kernel_type, wtype, ne00, total_tasks, src1->type, 1);
+            kparams->vtcm_size = vtcm_layout.total_bytes;
+        }
+    } else {
+        kparams->vtcm_size = (total_tasks == 0) ? 0 : vtcm_layout.total_bytes;
     }
-
-    kparams->vtcm_size   = (total_tasks == 0) ? 0 : vtcm_layout.total_bytes;
     kparams->total_tasks = total_tasks;
 
     kparams->div_ne10      = ne10 > 0 ? init_fastdiv_values(ne10) : fastdiv_values{0, 0};

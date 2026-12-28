@@ -81,6 +81,11 @@ public:
 
     // state write/load
 
+    uint32_t state_seq_min_kv_cells(llama_seq_id seq_id) const override {
+        const uint32_t n_attn = llama_memory_hybrid::state_seq_min_kv_cells(seq_id);
+        return mem_idx ? std::min(n_attn, mem_idx->state_seq_min_kv_cells(seq_id)) : n_attn;
+    }
+
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0)       override;
 

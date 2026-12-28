@@ -32,6 +32,7 @@ struct MoeWindowStats {
     bool     dynamic_window_env = false;
     bool     mmproj_loaded = false;
     int32_t  context_size = 0;
+    int32_t  startup_budget_mb = 0; // MoE planner input after startup limits, in decimal MB.
     std::string active_draft_family;
     int32_t  width = 0;
     size_t   window_bytes = 0;

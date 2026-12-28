@@ -891,7 +891,12 @@ static int test_get_rows_tiled_grouped_and_fused_transpose(void) {
         kpst->div_ne03      = init_fastdiv_values(1);
 
         memset(st_dst, 0xA5, (size_t) st_tasks * st_D * sizeof(int32_t));
+        g_sim_dma_read_bytes = 0;
         int st_rc = op_get_rows(&octx_st);
+        if (g_sim_dma_read_bytes != st_tasks * sizeof(int32_t)) {
+            fprintf(stderr, "FAIL [sametype_vtcm_i32_t512]: expected I32 indices to be staged in VTCM\n");
+            errs++;
+        }
         if (st_rc != HTP_STATUS_OK) {
             fprintf(stderr, "FAIL [sametype_vtcm_i32_t512]: st=%d\n", st_rc);
             errs++;
@@ -920,7 +925,12 @@ static int test_get_rows_tiled_grouped_and_fused_transpose(void) {
         // A4b: SAMETYPE I64 valid (off up to 4096 bytes) + OOB high-word at idx=67 (>32)
         init_tensor_2d(&s1_t, st_idx64, HTP_TYPE_I64, st_tasks, 1u, 8u, st_tasks * 8u);
         memset(st_dst, 0xA5, (size_t) st_tasks * st_D * sizeof(int32_t));
+        g_sim_dma_read_bytes = 0;
         st_rc = op_get_rows(&octx_st);
+        if (g_sim_dma_read_bytes != st_tasks * sizeof(int64_t)) {
+            fprintf(stderr, "FAIL [sametype_vtcm_i64_t512]: expected I64 indices to be staged in VTCM\n");
+            errs++;
+        }
         if (st_rc != HTP_STATUS_OK) {
             fprintf(stderr, "FAIL [sametype_vtcm_i64_t512]: st=%d\n", st_rc);
             errs++;
@@ -958,8 +968,10 @@ static int test_get_rows_tiled_grouped_and_fused_transpose(void) {
         st_idx64[67] = saved_idx64_67;
 
         // Also verify last 64-bit lane of a 128B vector: idx=31 -> off=248, lane=120, hi at byte 124
+        const int64_t saved_idx64_31 = st_idx64[31];
         st_idx64[31] = ((int64_t) 1 << 32) | 5;
         st_rc = op_get_rows(&octx_st);
+        st_idx64[31] = saved_idx64_31;
         if (st_rc != HTP_STATUS_INVAL_PARAMS) {
             fprintf(stderr, "FAIL [sametype_vtcm_i64_oob_hi_lane120]: expected INVAL_PARAMS got %d\n", st_rc);
             errs++;
@@ -1007,6 +1019,146 @@ static int test_get_rows_tiled_grouped_and_fused_transpose(void) {
             free(fl_idx); free(fl_dst); free(fl_ref);
         }
         ctx.ddr_spad_base = saved_ddr_spad;
+
+        // A4d: SAMETYPE direct-DDR src1 path explicitly selected for oversized
+        //      contiguous non-extended index tensors (e.g. ub=1024 qsa_block_pick_idx > VTCM)
+        //      bypass VTCM staging. Cover ne00=1, ne00=4 (must bypass bulk4), ne00=16, I64,
+        //      OOB rejection (INVAL_PARAMS), non-contiguous rejection, and extended rejection.
+        {
+            struct {
+                const char * name;
+                uint32_t     d;
+                uint32_t     idx_type;
+            } ddr_cases[] = {
+                { "sametype_ddr_src1_i32_d1_t512",  1u,  HTP_TYPE_I32 },
+                { "sametype_ddr_src1_i32_d4_t512",  4u,  HTP_TYPE_I32 },
+                { "sametype_ddr_src1_i32_d16_t512", 16u, HTP_TYPE_I32 },
+                { "sametype_ddr_src1_i64_d16_t512", 16u, HTP_TYPE_I64 },
+            };
+            for (int dc = 0; dc < (int) (sizeof(ddr_cases) / sizeof(ddr_cases[0])); ++dc) {
+                const uint32_t d_w = ddr_cases[dc].d;
+                const bool is_i64  = (ddr_cases[dc].idx_type == HTP_TYPE_I64);
+                struct htp_tensor ds0, ds1, dd;
+                init_tensor_2d(&ds0, st_src0, HTP_TYPE_I32, d_w, st_V, 4u, d_w * 4u);
+                init_tensor_2d(&ds1, is_i64 ? (void *) st_idx64 : (void *) st_idx32,
+                               ddr_cases[dc].idx_type, st_tasks, 1u, is_i64 ? 8u : 4u, st_tasks * (is_i64 ? 8u : 4u));
+                init_tensor_2d(&dd,  st_dst,  HTP_TYPE_I32, d_w, st_tasks, 4u, d_w * 4u);
+
+                struct htp_ops_context octx_d;
+                memset(&octx_d, 0, sizeof(octx_d));
+                octx_d.ctx = &ctx; octx_d.op = HTP_OP_GET_ROWS;
+                octx_d.src[0] = &ds0; octx_d.src[1] = &ds1; octx_d.dst = &dd;
+                struct htp_get_rows_kernel_params * kpd = (struct htp_get_rows_kernel_params *) octx_d.kernel_params;
+                kpd->kernel_type   = HTP_GET_ROWS_KERNEL_SAMETYPE;
+                kpd->n_hvx         = 4;
+                kpd->flags         = HTP_GET_ROWS_FLAG_SAMETYPE_DDR_SRC1;
+                kpd->vtcm_size     = 0;
+                kpd->total_tasks   = st_tasks;
+                kpd->div_ne10      = init_fastdiv_values(st_tasks);
+                kpd->div_ne10_ne11 = init_fastdiv_values(st_tasks);
+                kpd->div_ne02      = init_fastdiv_values(1);
+                kpd->div_ne03      = init_fastdiv_values(1);
+
+                memset(st_dst, 0xA5, (size_t) st_tasks * d_w * sizeof(int32_t));
+                g_sim_dma_read_bytes = 0;
+                const int d_rc = op_get_rows(&octx_d);
+                if (g_sim_dma_read_bytes != 0) {
+                    fprintf(stderr, "FAIL [%s]: direct DDR gather staged data in VTCM\n", ddr_cases[dc].name);
+                    errs++;
+                }
+                if (d_rc != HTP_STATUS_OK) {
+                    fprintf(stderr, "FAIL [%s]: st=%d\n", ddr_cases[dc].name, d_rc);
+                    errs++;
+                } else {
+                    int bad = 0;
+                    for (uint32_t i = 0; i < st_tasks && bad < 4; ++i) {
+                        const uint32_t row = is_i64 ? (uint32_t) st_idx64[i] : (uint32_t) st_idx32[i];
+                        for (uint32_t c = 0; c < d_w; ++c) {
+                            const int32_t got = st_dst[(size_t) i * d_w + c];
+                            const int32_t exp = st_src0[(size_t) row * d_w + c];
+                            if (got != exp) {
+                                fprintf(stderr, "FAIL [%s] i=%u c=%u got=%d exp=%d\n",
+                                        ddr_cases[dc].name, (unsigned) i, (unsigned) c, (int) got, (int) exp);
+                                bad++;
+                                break;
+                            }
+                        }
+                    }
+                    if (bad > 0) {
+                        errs++;
+                    } else {
+                        printf("  [v%d] %-36s   n=%6u bit-exact PASS\n",
+                               __HVX_ARCH__, ddr_cases[dc].name, (unsigned) (st_tasks * d_w));
+                    }
+                }
+            }
+
+            // OOB checks under direct-DDR src1 (I32 row>=ne01, I64 hi!=0)
+            {
+                struct htp_tensor ds0, ds1, dd;
+                struct htp_ops_context octx_d;
+                struct htp_get_rows_kernel_params * kpd = (struct htp_get_rows_kernel_params *) octx_d.kernel_params;
+
+                init_tensor_2d(&ds0, st_src0, HTP_TYPE_I32, st_D, st_V, 4u, st_D * 4u);
+                init_tensor_2d(&dd,  st_dst,  HTP_TYPE_I32, st_D, st_tasks, 4u, st_D * 4u);
+
+                // I32 OOB
+                const int32_t saved_i32 = st_idx32[73];
+                st_idx32[73] = (int32_t) st_V;
+                init_tensor_2d(&ds1, st_idx32, HTP_TYPE_I32, st_tasks, 1u, 4u, st_tasks * 4u);
+                memset(&octx_d, 0, sizeof(octx_d));
+                octx_d.ctx = &ctx; octx_d.op = HTP_OP_GET_ROWS;
+                octx_d.src[0] = &ds0; octx_d.src[1] = &ds1; octx_d.dst = &dd;
+                kpd->kernel_type = HTP_GET_ROWS_KERNEL_SAMETYPE;
+                kpd->flags = HTP_GET_ROWS_FLAG_SAMETYPE_DDR_SRC1;
+                kpd->n_hvx = 4; kpd->vtcm_size = 0; kpd->total_tasks = st_tasks;
+                kpd->div_ne10 = init_fastdiv_values(st_tasks);
+                kpd->div_ne10_ne11 = init_fastdiv_values(st_tasks);
+                kpd->div_ne02 = init_fastdiv_values(1); kpd->div_ne03 = init_fastdiv_values(1);
+                int r_rc = op_get_rows(&octx_d);
+                st_idx32[73] = saved_i32;
+                if (r_rc != HTP_STATUS_INVAL_PARAMS) {
+                    fprintf(stderr, "FAIL [sametype_ddr_src1_i32_oob]: expected INVAL_PARAMS got %d\n", r_rc);
+                    errs++;
+                } else {
+                    printf("  [v%d] %-36s   INVAL_PARAMS PASS\n", __HVX_ARCH__, "sametype_ddr_src1_i32_oob");
+                }
+
+                // I64 high-word OOB
+                const int64_t saved_i64 = st_idx64[67];
+                st_idx64[67] = ((int64_t) 1 << 32) | 3;
+                init_tensor_2d(&ds1, st_idx64, HTP_TYPE_I64, st_tasks, 1u, 8u, st_tasks * 8u);
+                r_rc = op_get_rows(&octx_d);
+                st_idx64[67] = saved_i64;
+                if (r_rc != HTP_STATUS_INVAL_PARAMS) {
+                    fprintf(stderr, "FAIL [sametype_ddr_src1_i64_oob_hi]: expected INVAL_PARAMS got %d\n", r_rc);
+                    errs++;
+                } else {
+                    printf("  [v%d] %-36s   INVAL_PARAMS PASS\n", __HVX_ARCH__, "sametype_ddr_src1_i64_oob_hi");
+                }
+
+                // Non-contiguous src1 must return NO_SUPPORT
+                init_tensor_2d(&ds1, st_idx32, HTP_TYPE_I32, st_tasks, 1u, 8u, st_tasks * 8u);
+                r_rc = op_get_rows(&octx_d);
+                if (r_rc != HTP_STATUS_NO_SUPPORT) {
+                    fprintf(stderr, "FAIL [sametype_ddr_src1_noncontig]: expected NO_SUPPORT got %d\n", r_rc);
+                    errs++;
+                } else {
+                    printf("  [v%d] %-36s   NO_SUPPORT PASS\n", __HVX_ARCH__, "sametype_ddr_src1_noncontig");
+                }
+
+                // Extended (>4 GiB) src1 must return NO_SUPPORT without dereferencing
+                init_tensor_2d(&ds1, st_idx32, HTP_TYPE_I32, st_tasks, 1u, 4u, st_tasks * 4u);
+                ds1.data = (1ULL << 32) | (uint64_t) (uintptr_t) st_idx32;
+                r_rc = op_get_rows(&octx_d);
+                if (r_rc != HTP_STATUS_NO_SUPPORT) {
+                    fprintf(stderr, "FAIL [sametype_ddr_src1_extended]: expected NO_SUPPORT got %d\n", r_rc);
+                    errs++;
+                } else {
+                    printf("  [v%d] %-36s   NO_SUPPORT PASS\n", __HVX_ARCH__, "sametype_ddr_src1_extended");
+                }
+            }
+        }
 
         free(st_src0); free(st_idx32); free(st_idx64); free(st_dst);
     }

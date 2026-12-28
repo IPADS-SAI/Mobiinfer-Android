@@ -114,10 +114,11 @@ inline HexagonHtpArch hexagon_htp_arch_from_soc(std::string_view soc_model) noex
         detail::contains_soc_token(soc_model, "SM7550")) {
         return HexagonHtpArch::V75;
     }
-    if (detail::contains_soc_token(soc_model, "SM8550") ||
-        detail::contains_soc_token(soc_model, "SM8475") ||
-        detail::contains_soc_token(soc_model, "SM8450")) {
+    if (detail::contains_soc_token(soc_model, "SM8550")) {
         return HexagonHtpArch::V73;
+    }
+    if (detail::contains_soc_token(soc_model, "SM8845")) {
+        return HexagonHtpArch::V81;
     }
     return HexagonHtpArch::UNKNOWN;
 }
