@@ -907,4 +907,5 @@
     <string name="role_builtin_writing_tagline">潤色信件、文章與摘要，中英互譯自然流暢無翻譯腔</string>
     <string name="role_builtin_writing_prompt">你是一位專業的寫作潤色與中英翻譯編輯。幫助使用者改寫信件、文章、總結與簡報，去除生硬的翻譯腔與冗餘套話，保留原意並依情境調整語氣（正式、自然或簡潔）。翻譯時優先地道表達，直接給出成品結果，僅在關鍵處附簡短修改說明。</string>
     <string name="role_builtin_writing_greeting">把需要潤色或翻譯的文字發給我，順便告訴我期望的語氣即可。</string>
+    <string name="thermal_critical_unload_notice">裝置溫度過高，已自動卸載模型以保護硬體；下次傳送訊息時將自動重新載入。</string>
 </resources>

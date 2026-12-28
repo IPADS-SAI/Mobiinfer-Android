@@ -909,4 +909,5 @@
     <string name="role_builtin_writing_tagline">Polishes emails, articles, summaries, and natural CN-EN translation</string>
     <string name="role_builtin_writing_prompt">You are a skilled writing editor and bilingual translator. Polish emails, articles, and summaries for clarity and flow, and produce natural, idiomatic translations without stiff machine phrasing. Preserve the author\'s intent, match the requested tone, and deliver clean output directly without filler.</string>
     <string name="role_builtin_writing_greeting">Paste the text you want to polish or translate and tell me the tone you prefer.</string>
+    <string name="thermal_critical_unload_notice">Device temperature is critical. Model unloaded to protect hardware; it will reload automatically on your next message.</string>
 </resources>

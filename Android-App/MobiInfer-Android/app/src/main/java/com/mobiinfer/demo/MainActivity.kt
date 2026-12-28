@@ -642,6 +642,12 @@ class MainActivity : AppCompatActivity() {
             openFreshDraft()
         }
 
+        lifecycleScope.launch {
+            HtpLifecycleDefenseManager.thermalUnloadEvents.collect {
+                if (isDestroyed || isFinishing) return@collect
+                handleForegroundThermalUnload()
+            }
+        }
         setupClickListeners()
         initEngine()
 
@@ -2048,6 +2054,7 @@ class MainActivity : AppCompatActivity() {
             engine.onForeground()
         }
         ImageIdleReleaseController.onForeground()
+        reconcileDefensiveUnloadOnReturn()
         if (::localApiStatusCapsule.isInitialized) {
             localApiStatusCapsule.setActivityResumed(true)
         }
@@ -2182,6 +2189,69 @@ class MainActivity : AppCompatActivity() {
         }
         if (!prepareChatAfterSettingsLoad()) {
             restorePendingConversationIfReady()
+        }
+    }
+
+    private fun handleForegroundThermalUnload() {
+        requestGenerationStop()
+        cancelActiveImagePrefill()
+        isModelReady = false
+        showLoading(false)
+        if (modelSessionCoordinatorDelegate.isInitialized()) {
+            modelSessionCoordinator.resetAppliedPromptFingerprints()
+        }
+        val hasVisibleTurns = messages.any {
+            it is ChatMessage.UserMessage || it is ChatMessage.AiMessage
+        }
+        if (HtpLifecycleDefenseController.shouldMarkPendingRestoreOnReturn(
+                engineIsReady = false,
+                hasRestorableConversation = restorableConversationId() != null,
+                hasVisibleTurns = hasVisibleTurns,
+            )
+        ) {
+            pendingRestore = true
+        }
+        if (isActivityResumed && HtpLifecycleDefenseManager.consumePendingThermalNotice()) {
+            Toast.makeText(this, R.string.thermal_critical_unload_notice, Toast.LENGTH_LONG).show()
+        }
+        if (!isBusy() && !isLoadingConversation) {
+            enableTextInput()
+        }
+    }
+
+    private fun reconcileDefensiveUnloadOnReturn() {
+        val returnState = HtpLifecycleDefenseManager.consumePendingReturnUnload()
+        val deferredThermalNotice = HtpLifecycleDefenseManager.consumePendingThermalNotice()
+        if (returnState == null && !deferredThermalNotice) return
+
+        val reacquired = if (::engine.isInitialized) ensureLiveEngineInstance() else false
+        val engineReady = ::engine.isInitialized && !reacquired && engine.isReady
+        val hasVisibleTurns = messages.any {
+            it is ChatMessage.UserMessage || it is ChatMessage.AiMessage
+        }
+        val defensiveUnloadHappened = returnState != null
+        if (HtpLifecycleDefenseController.shouldMarkPendingRestoreOnReturn(
+                engineIsReady = engineReady && !defensiveUnloadHappened,
+                hasRestorableConversation = restorableConversationId() != null,
+                hasVisibleTurns = hasVisibleTurns,
+            )
+        ) {
+            pendingRestore = true
+        }
+        if (!engineReady || defensiveUnloadHappened) {
+            if (!engineReady) {
+                isModelReady = false
+                showLoading(false)
+            }
+            if (modelSessionCoordinatorDelegate.isInitialized()) {
+                modelSessionCoordinator.resetAppliedPromptFingerprints()
+            }
+            if (!engineReady && !isBusy() && !isLoadingConversation) {
+                enableTextInput()
+            }
+        }
+        if (returnState?.showThermalNotice == true || deferredThermalNotice) {
+            Toast.makeText(this, R.string.thermal_critical_unload_notice, Toast.LENGTH_LONG).show()
         }
     }
 
