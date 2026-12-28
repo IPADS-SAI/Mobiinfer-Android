@@ -163,6 +163,32 @@ inline constexpr int kLowRamSlimmingMaxBudgetMb = 7500;
 inline constexpr int kLowRamElasticComputeCap   = 16;
 inline constexpr int kNonpaged16gSweetSpotMaxMb = 8400;
 
+// Coarse picker guard shared with VisionPrewarmPolicy. The actual load must
+// meet the projector-specific watermark for the chosen device on each attempt.
+inline constexpr int32_t kVisionPrewarmMinAvailMiB = 1024;
+
+inline int32_t moe_mmproj_low_watermark_mib(int32_t projector_mib, bool cpu_headroom) {
+    return cpu_headroom
+        ? std::max<int32_t>(2048, projector_mib * 2 + 1024)
+        : std::max<int32_t>(1856, projector_mib + 1408);
+}
+
+template<typename ReadAvailable, typename ReclaimGrowth>
+inline bool moe_can_prewarm_mmproj(int32_t low_mib, bool can_reclaim,
+                                   ReadAvailable read_available, ReclaimGrowth reclaim_growth) {
+    const int64_t available = read_available();
+    if (available >= low_mib) {
+        return true;
+    }
+    if (available < kVisionPrewarmMinAvailMiB || !can_reclaim) {
+        return false;
+    }
+    // A release may be partial, delayed or consumed by the picker. Only a
+    // fresh MemAvailable reading can admit a speculative load.
+    reclaim_growth(low_mib);
+    return read_available() >= low_mib;
+}
+
 // Without chunk paging, the dynamic expert window is backed at startup.
 // On < 14 GB devices (or unknown phys_ram_bytes == 0), target 2 GiB of system
 // headroom plus 512 MiB of startup scratch, subject to the 3.8 GB planner floor.

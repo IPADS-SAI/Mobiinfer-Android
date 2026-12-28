@@ -227,7 +227,7 @@ class ImageStackLifecycleCoordinatorTest {
             calls++
             7L
         }
-        assertEquals(7L, exhausted)
+        assertNotEquals(7L, exhausted)
         assertEquals("Loop must stop after initial draw + 8 retries", 9, calls)
 
         assertEquals(

@@ -84,6 +84,7 @@ class MainActivity : AppCompatActivity() {
             recyclerConversations = recyclerConversations,
             messages = messages,
             currentConversationId = { currentConversationId },
+            currentConversationLoadToken = { conversationLoadToken },
             isLoadingConversation = { isLoadingConversation },
             advanceMessageIdCounter = { next -> messageIdCounter = maxOf(messageIdCounter, next) },
             onOpenConversation = { id -> openConversation(id, restoreContext = true) },
@@ -96,7 +97,7 @@ class MainActivity : AppCompatActivity() {
     private var exportConversationJob: Job? = null
     private var conversationLoadToken = 0L
     private var isLoadingConversation = false
-    private val imagesCompletedDuringLoad = mutableListOf<ChatMessage.ImageResult>()
+    private val imagesCompletedDuringLoad = mutableListOf<ImageToolCoordinator.CompletedDraw>()
     // Set when the UI is showing a conversation whose history still needs to be
     // pushed into the engine (cold start, model reload, or conversation switch).
     private var pendingRestore = false
@@ -311,6 +312,10 @@ class MainActivity : AppCompatActivity() {
             isPendingRestore = { pendingRestore },
             setPendingRestore = { pendingRestore = it },
             isInlineBusy = { isInlineDownloading || isInlineModelLoadActive() },
+            isReseedBusy = {
+                isBusy() || isInlineDownloading || isVideoProcessingActive() || isDocumentExtracting() ||
+                    DualStackArbitrator.isLlmActive
+            },
             contextRefreshJobProvider = { contextRefreshJob },
             generationJobProvider = { promptExecutionCoordinatorIfReady()?.generationJob },
             setGenerationJob = { promptExecutionCoordinator.generationJob = it },
@@ -434,6 +439,7 @@ class MainActivity : AppCompatActivity() {
     private val modelSessionCoordinatorDelegate: Lazy<ChatModelSessionCoordinator> = lazy {
         ChatModelSessionCoordinator(
             activity = this,
+            historyReplay = conversationDrawerController.historyReplay,
             etInput = etInput,
             messages = messages,
             chatAdapter = chatAdapter,
@@ -628,11 +634,11 @@ class MainActivity : AppCompatActivity() {
         syncSelectedModelUi()
         setupRecyclerView()
         lifecycleScope.launch {
-            ImageToolCoordinator.detachedResults.collect { (id, result) ->
-                if (currentConversationId != id || isFinishing || isDestroyed) return@collect
+            ImageToolCoordinator.detachedResults.collect { draw ->
+                if (currentConversationId != draw.conversationId || isFinishing || isDestroyed) return@collect
                 if (isLoadingConversation) {
-                    imagesCompletedDuringLoad.add(result)
-                } else if (addCompletedImage(result)) {
+                    imagesCompletedDuringLoad.add(draw)
+                } else if (addCompletedImage(draw)) {
                     submitMessages(scrollToEnd = false)
                 }
             }
@@ -800,7 +806,7 @@ class MainActivity : AppCompatActivity() {
         }
         chatAdapter.setOnImageClick { path -> ImageViewer.show(this, path) }
         chatAdapter.setOnImageLongClick { path -> ImageViewer.saveToGallery(this, path) }
-        chatAdapter.setOnImageReseed { id -> imageToolCoordinator.reseedImageGeneration(id) }
+        chatAdapter.imageReseedAction = { item -> imageToolCoordinator.imageReseedAction(item) }
         chatAdapter.setOnCopyResponse { response ->
             val message = try {
                 val clipboard = checkNotNull(getSystemService(ClipboardManager::class.java))
@@ -1027,8 +1033,8 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun addCompletedImage(result: ChatMessage.ImageResult): Boolean =
-        conversationDrawerController.addCompletedImage(result)
+    private fun addCompletedImage(draw: ImageToolCoordinator.CompletedDraw): Boolean =
+        conversationDrawerController.addCompletedImage(draw.result, draw.beforeAiId)
 
     private fun persistCurrentConversationThen(afterwards: () -> Unit) =
         conversationDrawerController.persistCurrentThen(afterwards)
@@ -1055,50 +1061,51 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun restoreCurrentConversationHistory() {
-        val id = currentConversationId ?: return
+        val replay = conversationDrawerController.historyReplay
+        val target = replay.capture() ?: return
         pendingRestore = false
         if (!::engine.isInitialized) return
         val prev = contextRefreshJob
         enableInput(false)
-        contextRefreshJob = lifecycleScope.launch(Dispatchers.IO) {
+        contextRefreshJob = lifecycleScope.launch(Dispatchers.Main) {
             val selfJob = coroutineContext[Job]
             try {
                 prev?.join()
-                if (!engine.isReady) return@launch
-                val turns = ConversationStore.toHistoryTurns(
-                    withContext(ConversationStore.ioDispatcher) {
-                        ConversationStore.load(applicationContext, id)
-                    }
-                )
-                val toolEnabled = LlamaEngine.isImageToolEnabled(applicationContext)
-                if (agentToolsCoordinator.isAnyToolEnabled()) {
-                    agentToolsCoordinator.syncAndDiscoverEnabledMcpServers()
-                }
-                val toolSchemas = agentToolsCoordinator.composeToolSchemasJson(toolEnabled)
-                if (turns.isEmpty()) {
-                    // A saved chat may contain only excluded turns. The previous chat's
-                    // messages and pending media must go even when the system prompt matches.
-                    engine.resetContextWithSystemPrompt(chatSystemPrompt(), toolEnabled, toolSchemas)
+                if (!engine.isReady) {
+                    if (replay.isCurrent(target)) pendingRestore = true
                     return@launch
                 }
-                engine.resetAndRestoreConversation(
-                    turns = turns,
-                    systemPrompt = chatSystemPrompt(),
-                    toolEnabled = toolEnabled,
-                    toolSchemasOverride = toolSchemas,
-                )
-                withContext(Dispatchers.Main) { refreshConversationList() }
+                replay.restore(target) { turns ->
+                    val toolEnabled = LlamaEngine.isImageToolEnabled(applicationContext)
+                    if (agentToolsCoordinator.isAnyToolEnabled()) {
+                        agentToolsCoordinator.syncAndDiscoverEnabledMcpServers()
+                    }
+                    val toolSchemas = agentToolsCoordinator.composeToolSchemasJson(toolEnabled)
+                    if (turns.isEmpty()) {
+                        // A draft or an all-excluded history still needs to discard the old session.
+                        engine.resetContextWithSystemPrompt(chatSystemPrompt(), toolEnabled, toolSchemas)
+                    } else {
+                        engine.resetAndRestoreConversation(
+                            turns = turns,
+                            systemPrompt = chatSystemPrompt(),
+                            toolEnabled = toolEnabled,
+                            toolSchemasOverride = toolSchemas,
+                        )
+                    }
+                }
+                refreshConversationList()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: DualStackBusyException) {
                 Log.i(TAG, "Deferring conversation history restore while image stack is busy: ${e.message}")
-                withContext(NonCancellable + Dispatchers.Main) {
-                    if (currentConversationId == id) {
-                        pendingRestore = true
-                    }
-                }
+                if (replay.isCurrent(target)) pendingRestore = true
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to restore conversation history", e)
+                if (replay.isCurrent(target)) {
+                    pendingRestore = true
+                    if (e is java.io.IOException) showConversationStorageError()
+                    else ChatStreamErrorFormatter.showChatModelLoadError(this@MainActivity, e)
+                }
             } finally {
                 withContext(NonCancellable + Dispatchers.Main) {
                     if (contextRefreshJob === selfJob) {
@@ -1127,7 +1134,7 @@ class MainActivity : AppCompatActivity() {
         pendingRefresh?.join()
         if (!::engine.isInitialized || !engine.isReady) return
         val (isFirstUserTurn, wasPendingRestore) = withContext(Dispatchers.Main) {
-            (messages.count { it is ChatMessage.UserMessage } <= 1) to pendingRestore
+            conversationDrawerController.historyReplay.isFirstUserTurn(pendingRestore) to pendingRestore
         }
         val needsReset = ChatPromptExecutionCoordinator.shouldResetContextBeforeFirstTurn(
             isFirstUserTurn = isFirstUserTurn,
@@ -1811,6 +1818,7 @@ class MainActivity : AppCompatActivity() {
      * model reaches the same engine through the generate_image tool.
      */
     private fun refreshImageModeUi() {
+        if (::chatAdapter.isInitialized) chatAdapter.refreshImageReseedActions()
         val model = LlamaEngine.getSelectedModel(applicationContext)
         val imageModel = model.isImage
         if (imageModel) {

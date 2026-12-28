@@ -4,6 +4,7 @@ import android.os.SystemClock
 import android.util.Log
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import com.mobiinfer.demo.imagegen.ImageTool
 import kotlinx.coroutines.CancellationException
@@ -34,6 +35,60 @@ internal suspend fun Flow<String>.collectImageContinuation(onToken: suspend (Str
     return failure
 }
 
+/** The immutable request owns the actual drawing model, even after host recreation. */
+internal fun ImageRequest.imageResult(id: Long, requestedByModel: Boolean) = ChatMessage.ImageResult(
+    id = id,
+    prompt = prompt,
+    pngPath = null,
+    paramsText = null,
+    imageModelId = model.id,
+    imageModelName = model.displayName,
+    requestedByModel = requestedByModel,
+)
+
+/** A late cancellation must not replace the original picture or a completed redraw. */
+internal fun failPendingImage(messages: MutableList<ChatMessage>, id: Long, reason: String): Boolean {
+    val index = messages.indexOfFirst { it.id == id }
+    val pending = messages.getOrNull(index) as? ChatMessage.ImageResult ?: return false
+    if (!pending.isGenerating) return false
+    messages[index] = pending.copy(isGenerating = false, error = reason, previewBitmap = null)
+    return true
+}
+
+/** Row IDs can be reused after loading a different conversation or recreating a host. */
+internal class ImageReseedTarget(
+    val item: ChatMessage.ImageResult,
+    private val conversationId: String,
+    private val loadToken: Long,
+) {
+    fun matches(
+        currentId: String?,
+        currentToken: Long,
+        messages: List<ChatMessage>,
+        selected: ModelInfo,
+        backend: RuntimeBackend,
+    ): Boolean =
+        currentId == conversationId && currentToken == loadToken &&
+            item.requestedByModel == false && !item.isGenerating && item.error == null &&
+            !item.pngPath.isNullOrBlank() && item.prompt.isNotBlank() && (item.seedUsed ?: -1) >= 0 &&
+            selected.isImage && selected.isSupportedOn(backend) && selected.id == item.imageModelId &&
+            messages.any { it === item }
+
+    /** File and local API checks can suspend. Never reuse the pre-check selection. */
+    suspend fun prepare(
+        activeModel: () -> ModelInfo?,
+        resourcesReady: suspend (String, ModelInfo) -> Boolean,
+        currentSettings: (String, ModelInfo) -> ImageRequest,
+    ): ImageRequest? {
+        val model = activeModel() ?: return null
+        if (!resourcesReady(item.pngPath ?: return null, model)) return null
+        val current = activeModel()?.takeIf { it.id == model.id } ?: return null
+        return currentSettings(item.prompt, current).copy(
+            seed = ImageStackLifecycleCoordinator.newSeedDistinctFrom(item.seedUsed),
+        )
+    }
+}
+
 /**
  * Coordinates interactive text-to-image draws, reseed redraws, the language
  * model's `generate_image` tool flow, and the post-draw chat-model reload and
@@ -57,6 +112,7 @@ internal class ImageToolCoordinator(
     private val isPendingRestore: () -> Boolean,
     private val setPendingRestore: (Boolean) -> Unit,
     private val isInlineBusy: () -> Boolean,
+    private val isReseedBusy: () -> Boolean,
     private val contextRefreshJobProvider: () -> Job?,
     private val generationJobProvider: () -> Job?,
     private val setGenerationJob: (Job?) -> Unit,
@@ -161,31 +217,44 @@ internal class ImageToolCoordinator(
         return job
     }
 
-    /**
-     * Draws the same prompt again under a new seed, as an additional picture.
-     *
-     * Only the seed changes: the size, step count and CFG of the row that asked
-     * for it are reused, so the new picture is comparable to the one on screen.
-     * The original stays where it is - this appends rather than replaces - and
-     * no user message is added, because the prompt was already said once.
-     */
-    fun reseedImageGeneration(itemId: Long) {
-        val previous = messages.firstOrNull { it.id == itemId } as? ChatMessage.ImageResult ?: return
-        val ctx = activity.applicationContext
-        val model = LlamaEngine.getSelectedModel(ctx)
-        if (isImageGenerationBusy()) {
-            Toast.makeText(
-                activity,
-                if (ImageLocalApiController.isBusy) R.string.image_api_busy_interactive_conflict else R.string.image_generating,
-                Toast.LENGTH_SHORT,
-            ).show()
-            return
+    // Capture the bound row and conversation, never just the reusable numeric ID.
+    fun imageReseedAction(item: ChatMessage.ImageResult): (() -> Unit)? {
+        if (item.requestedByModel != false) return null
+        val target = ImageReseedTarget(item, currentConversationId() ?: return null, currentConversationLoadToken())
+        val model = currentReseedModel(target) ?: return null
+        if (!File(item.pngPath ?: return null).isFile ||
+            !File(LlamaEngine.modelPath(activity.applicationContext, model)).isFile
+        ) return null
+        return { reseedImageGeneration(target) }
+    }
+
+    private fun currentReseedModel(target: ImageReseedTarget): ModelInfo? {
+        if (isHostDetached()) return null
+        val selected = LlamaEngine.getSelectedModel(activity.applicationContext)
+        return selected.takeIf {
+            target.matches(currentConversationId(), currentConversationLoadToken(), messages, it, LlamaEngine.getActiveBackend())
         }
-        val fresh = imageStackCoordinator.currentImageRequest(previous.prompt, model)
-        beginImageGeneration(
-            previous.prompt,
-            fresh.copy(seed = ImageStackLifecycleCoordinator.newSeedDistinctFrom(previous.seedUsed)),
-        )
+    }
+
+    /** Append the same prompt with a fresh seed and the current settings of the original checkpoint. */
+    private fun reseedImageGeneration(target: ImageReseedTarget) {
+        activity.lifecycleScope.launch {
+            val request = target.prepare(
+                activeModel = {
+                    if (isReseedBusy() || !activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) null
+                    else currentReseedModel(target)
+                },
+                resourcesReady = { path, model ->
+                    // A cached bitmap can outlive its file. No download on redraw.
+                    withContext(Dispatchers.IO) {
+                        ImageOutput.isReadablePng(path) &&
+                            imageStackCoordinator.hasRedrawWeights(model)
+                    } && LlamaEngine.getInstanceOrNull()?.isActivelyBusyForImageArbitration() != true
+                },
+                currentSettings = imageStackCoordinator::currentImageRequest,
+            ) ?: return@launch
+            beginImageGeneration(request.prompt, request)
+        }
     }
 
     private fun isImageGenerationBusy(): Boolean =
@@ -214,8 +283,14 @@ internal class ImageToolCoordinator(
     ) {
         if (!checkImageActivation()) return
         val ctx = activity.applicationContext
+        if (!model.isImage || !model.isSupportedOn(LlamaEngine.getActiveBackend())) return
+        if (requestOverride != null) {
+            if (requestOverride.model.id != model.id || model.id != LlamaEngine.getSelectedModel(ctx).id) return
+            if (isReseedBusy()) return
+        }
         if (!LlamaEngine.modelsExist(ctx, model)) {
-            onBeginModelFlow(prompt, requestOverride)
+            // A redraw never starts a download if its checkpoint disappeared.
+            if (requestOverride == null) onBeginModelFlow(prompt, null)
             return
         }
         if (isInlineBusy()) {
@@ -232,18 +307,12 @@ internal class ImageToolCoordinator(
         }
 
         val work = startImageWork() ?: return
-        onPrepareComposerForImageDraw()
-
-        // A chat stream may still be running (the user can send while the
-        // model is answering). It owns the llama context that prepareImageEngine
-        // unloads when memory is tight, so it has to stop first. Called here,
-        // on the main thread and before the draw is launched: calling it from
-        // inside the image job would cancel the job itself.
-        onCancelActiveGeneration()
-
-        // A redraw keeps the prompt already on screen: adding it a second time
-        // would read as if the user had asked twice.
+        // A redraw keeps the existing prompt and any draft. Only a fresh send
+        // consumes the composer and can stop a previous chat stream. Cancel on
+        // the main thread before launching the draw, never inside the image job.
         if (requestOverride == null) {
+            onPrepareComposerForImageDraw()
+            onCancelActiveGeneration()
             val userMsgId = nextMessageId()
             messages.add(
                 ChatMessage.UserMessage(
@@ -253,12 +322,12 @@ internal class ImageToolCoordinator(
                 )
             )
         }
-        val resultId = addImageResultPlaceholder(prompt, requestedByModel = false)
+        val request = requestOverride ?: imageStackCoordinator.currentImageRequest(prompt, model)
+        val resultId = addImageResultPlaceholder(request, requestedByModel = false)
         chatAdapter.submitList(messages.toList()) { onScrollToBottom() }
         onPersistConversation()
         onEnableInput(false)
 
-        val request = requestOverride ?: imageStackCoordinator.currentImageRequest(prompt, model)
         imageStackCoordinator.markDrawStarted()
         ImageIdleReleaseController.onDrawStarted()
         val outFile = ImageOutput.newOutputFile(ctx)
@@ -276,7 +345,12 @@ internal class ImageToolCoordinator(
                     height = request.height,
                     statusMessageId = resultId,
                     loadToken = work.token,
-                    isCurrent = { canUpdateUi(work) },
+                    isReseed = requestOverride != null,
+                    isCurrent = {
+                        canUpdateUi(work) && (requestOverride == null ||
+                            (model.id == LlamaEngine.getSelectedModel(ctx).id &&
+                                model.isSupportedOn(LlamaEngine.getActiveBackend())))
+                    },
                 ) { imageEngine ->
                     if (!canUpdateUi(work)) return@withPreparedImageEngine null
 
@@ -333,8 +407,16 @@ internal class ImageToolCoordinator(
                 // Stopped before finishImageResult(): that shows the picture and
                 // saves the conversation, and none of that is drawing time.
                 val drawMs = SystemClock.elapsedRealtime() - startNs
-                finishImageResult(work, resultId, outFile.absolutePath, request, usedSeed, drawMs)
+                finishImageResult(
+                    work, resultId, outFile.absolutePath, request, usedSeed, drawMs,
+                    requestedByModel = false, isReseed = requestOverride != null,
+                )
             } catch (e: CancellationException) {
+                // Selecting another model during preparation invalidates this
+                // redraw without necessarily leaving its conversation.
+                if (requestOverride != null && canUpdateUi(work)) {
+                    failImageResult(work, resultId, activity.getString(R.string.error_image_generation_cancelled))
+                }
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Image generation failed", e)
@@ -477,22 +559,15 @@ internal class ImageToolCoordinator(
      * which is the order people read a generated picture in.
      */
     internal fun addImageResultPlaceholder(
-        prompt: String,
+        request: ImageRequest,
         requestedByModel: Boolean,
         beforeId: Long? = null,
-        imageModelName: String? = null
     ): Long {
         val id = nextMessageId()
-        val result = ChatMessage.ImageResult(
-            id = id,
-            prompt = prompt,
-            pngPath = null,
-            paramsText = null,
+        val result = request.imageResult(id, requestedByModel).copy(
             isGenerating = true,
-            requestedByModel = requestedByModel,
             progress = 0f,
             stage = activity.getString(R.string.image_stage_loading),
-            imageModelName = imageModelName
         )
         val at = beforeId?.let { anchor -> messages.indexOfFirst { it.id == anchor } } ?: -1
         if (at >= 0) messages.add(at, result) else messages.add(result)
@@ -504,16 +579,16 @@ internal class ImageToolCoordinator(
      * in memory, so the finished bubble is appended to the saved conversation
      * directly; otherwise the picture silently disappears from the history.
      */
-    private suspend fun persistDetachedImageResult(conversationId: String, result: ChatMessage.ImageResult) {
+    private suspend fun persistDetachedImageResult(draw: CompletedDraw) {
         val appCtx = activity.applicationContext
         withContext(NonCancellable + Dispatchers.Main.immediate) {
             // A replacement Activity can already have loaded this chat. Deliver to
             // its in-memory snapshot before queuing the append, so a subsequent
             // onStop/save cannot overwrite the result with a stale snapshot.
-            completedDraws.emit(CompletedDraw(conversationId, result))
+            completedDraws.emit(draw)
             ConversationStore.writeScope.launch {
                 runCatchingNonCancellation {
-                    ConversationStore.appendDetachedImageResult(appCtx, conversationId, result)
+                    ConversationStore.appendDetachedImageResult(appCtx, draw.conversationId, draw.result, draw.beforeAiId)
                 }.onFailure { Log.w(TAG, "Could not persist a detached image result", it) }
             }
         }
@@ -526,35 +601,29 @@ internal class ImageToolCoordinator(
         request: ImageRequest,
         seed: Long,
         elapsedMs: Long,
-        requestedByModel: Boolean = false,
+        requestedByModel: Boolean,
+        beforeAiId: Long? = null,
+        isReseed: Boolean = false,
     ) {
         if (!owns(work)) return
         val appCtx = activity.applicationContext
         LlamaEngine.setLastImageSeed(appCtx, seed)
         val index = if (isHostDetached()) -1 else messages.indexOfFirst { it.id == id }
-        val current = if (index < 0) {
-            ChatMessage.ImageResult(id, request.prompt, pngPath = null, paramsText = null, requestedByModel = requestedByModel)
-        } else {
-            messages[index] as? ChatMessage.ImageResult ?: return
-        }
-        // A pinned seed keeps producing the same picture; a random one is
-        // surfaced as "last seed" so the user can pin it from the config page.
-        val result = current.copy(
+        if (index >= 0 && messages[index] !is ChatMessage.ImageResult) return
+        // Build both paths from the same request. A detached host no longer
+        // has a placeholder, and preview frames must stay off disk.
+        // The assistant reply can be absent after recreation. Its optional placement
+        // anchor does not determine whether the model requested the picture.
+        val result = request.imageResult(id, requestedByModel).copy(
             pngPath = pngPath,
             paramsText = ImageOutput.paramsText(
                 appCtx, request.width, request.height, request.steps, request.cfg, seed
             ),
-            isGenerating = false,
-            error = null,
             seedUsed = seed,
-            // Dropped, not recycled: the last frame may still be the bitmap an
-            // ImageView or a pending diff is showing. The reference is all this
-            // needs to release - the finished picture comes from pngPath.
-            previewBitmap = null,
-            elapsedMs = elapsedMs
+            elapsedMs = elapsedMs,
         )
         if (index < 0) {
-            persistDetachedImageResult(work.conversationId, result)
+            persistDetachedImageResult(CompletedDraw(work.conversationId, result, beforeAiId))
             return
         }
         messages[index] = result
@@ -571,7 +640,8 @@ internal class ImageToolCoordinator(
         // generate_image call + tool result (see tool_history_append_image_turn).
         // Only while a language model is resident: the history it renders is
         // discarded when that model is unloaded.
-        if (canUpdateUi(work) && isModelReady()) {
+        // Redraws add a picture to the UI, not another model turn.
+        if (!isReseed && canUpdateUi(work) && isModelReady()) {
             runCatchingNonCancellation {
                 engineProvider().recordImageToolTurn(request.prompt, File(pngPath).name)
             }.onFailure { Log.w(TAG, "recordImageToolTurn failed", it) }
@@ -579,12 +649,7 @@ internal class ImageToolCoordinator(
     }
 
     internal fun failImageResult(work: ImageWork, id: Long, reason: String) {
-        if (!canUpdateUi(work)) return
-        val index = messages.indexOfFirst { it.id == id }
-        if (index < 0) return
-        val current = messages[index] as? ChatMessage.ImageResult ?: return
-        // Same as the success path: drop the transient frame reference.
-        messages[index] = current.copy(isGenerating = false, error = reason, previewBitmap = null)
+        if (!canUpdateUi(work) || !failPendingImage(messages, id, reason)) return
         onSubmitMessages(true)
         onPersistConversation()
     }
@@ -610,16 +675,11 @@ internal class ImageToolCoordinator(
         markAssistantWaitingForImage(aiMsgId, true)
         // Picture first, the model's sentence under it: the bubble is inserted
         // ahead of the assistant message that asked for it.
-        val resultId = addImageResultPlaceholder(
-            prompt,
-            requestedByModel = true,
-            beforeId = aiMsgId,
-            imageModelName = imageModel.displayName
-        )
+        val request = imageStackCoordinator.currentImageRequest(prompt, imageModel)
+        val resultId = addImageResultPlaceholder(request, requestedByModel = true, beforeId = aiMsgId)
         onSubmitMessages(true)
 
         val startNs = SystemClock.elapsedRealtime()
-        val request = imageStackCoordinator.currentImageRequest(prompt, imageModel)
         imageStackCoordinator.markDrawStarted()
         val outFile = ImageOutput.newOutputFile(ctx)
         // Started before prepareImageEngine(), like the image-mode path: preparing
@@ -743,7 +803,10 @@ internal class ImageToolCoordinator(
                 releaseToolImageContextIfAllowed(imageEngine, forceEvenIfApiRunning = false)
                 return false
             }
-            finishImageResult(work, resultId, outFile.absolutePath, request, usedSeed, drawMs, requestedByModel = true)
+            finishImageResult(
+                work, resultId, outFile.absolutePath, request, usedSeed, drawMs,
+                requestedByModel = true, beforeAiId = aiMsgId,
+            )
             releaseToolImageContextIfAllowed(imageEngine, forceEvenIfApiRunning = false)
             return true
         }
@@ -761,7 +824,10 @@ internal class ImageToolCoordinator(
             releaseToolImageContextIfAllowed(imageEngine, forceEvenIfApiRunning = false)
             return false
         }
-        finishImageResult(work, resultId, outFile.absolutePath, request, usedSeed, drawMs, requestedByModel = true)
+        finishImageResult(
+            work, resultId, outFile.absolutePath, request, usedSeed, drawMs,
+            requestedByModel = true, beforeAiId = aiMsgId,
+        )
         if (!canUpdateUi(work)) {
             releaseToolImageContextIfAllowed(imageEngine, forceEvenIfApiRunning = false)
             return true
@@ -905,7 +971,12 @@ internal class ImageToolCoordinator(
         )
     }
 
-    internal data class CompletedDraw(val conversationId: String, val result: ChatMessage.ImageResult)
+    internal data class CompletedDraw(
+        val conversationId: String,
+        val result: ChatMessage.ImageResult,
+        // Transient anchor for the assistant bubble that requested this tool draw.
+        val beforeAiId: Long?,
+    )
 
     companion object {
         private val completedDraws = MutableSharedFlow<CompletedDraw>()
