@@ -54,7 +54,7 @@ using mobiinfer::runtime_backend_code;
 // tiled-expert MoE path was built for. Detected via FastRPC when possible;
 // otherwise derived from the Hexagon HTP architecture (v79 dual-CDSP gets 2;
 // >= v81 and legacy/unknown architectures stay at 1). Overridable with
-// MOBIINFER_HTP_SESSIONS.
+// MOBIINFER_HTP_SESSIONS or, at lower priority, debug.mobiinfer.htp_sessions.
 static int g_htp_sessions = 2;
 static std::atomic<int> g_probed_fastrpc_arch{0};
 
@@ -70,6 +70,12 @@ static int detect_htp_sessions(std::string & soc_out) {
     const int fastrpc_sessions = mobiinfer::probe_fastrpc_nsp_domains(probed_arch);
     if (probed_arch > 0) {
         g_probed_fastrpc_arch.store(probed_arch, std::memory_order_release);
+    }
+    // The debug property changes only the count. Keep the probed DSP
+    // architecture for backend selection even when the count is overridden.
+    if (const int sessions = mobiinfer::read_android_htp_sessions_prop(); sessions > 0) {
+        LOGi("HTP sessions overridden by %s=%d", mobiinfer::prop_keys::kHtpSessions, sessions);
+        return sessions;
     }
     if (fastrpc_sessions > 0) {
         return fastrpc_sessions;
