@@ -427,7 +427,8 @@ Java_com_mobiinfer_demo_LlamaEngine_consumeHtpLoadRejection(JNIEnv *, jobject) {
 
 extern "C"
 JNIEXPORT void JNICALL
-Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstring nativeLibDir, jboolean allowHtp, jstring probePath) {
+Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstring nativeLibDir,
+                                         jboolean allowHtp, jstring probePath) {
     g_allow_htp = allowHtp == JNI_TRUE;
     g_htp_load_rejected.store(false);
     llama_log_set(llama_jni_log_callback, nullptr);
@@ -439,14 +440,21 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
         const std::string backend_path = native_path.str();
         native_path.release();
         std::string probe_path_str;
+        bool disable_vulkan = false;
         if (probePath != nullptr) {
             ScopedJniUtfChars probe_chars(env, probePath);
             if (!probe_chars) {
                 if (env->ExceptionCheck()) return;
             } else if (probe_chars.c_str()[0] != '\0') {
+                constexpr const char * kDisableVulkanPrefix = "mobiinfer:disable-vulkan:";
                 probe_path_str = probe_chars.str();
+                if (probe_path_str.rfind(kDisableVulkanPrefix, 0) == 0) {
+                    disable_vulkan = true;
+                    probe_path_str.erase(0, std::strlen(kDisableVulkanPrefix));
+                }
             }
         }
+        mobiinfer::android_set_or_unset_env("GGML_DISABLE_VULKAN", disable_vulkan, "1");
         const char * probe_path = probe_path_str.empty() ? nullptr : probe_path_str.c_str();
         const auto * path_to_backend = backend_path.c_str();
         LOGi("Loading backends from %s", path_to_backend);

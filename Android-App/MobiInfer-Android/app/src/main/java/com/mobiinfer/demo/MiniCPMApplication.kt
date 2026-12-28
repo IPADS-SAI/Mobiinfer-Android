@@ -2,7 +2,9 @@ package com.mobiinfer.demo
 
 import android.app.Application
 import android.content.ComponentCallbacks2
+import android.os.Build
 import android.util.Log
+import java.io.FileInputStream
 
 /**
  * Process-level memory callback entry point.
@@ -12,8 +14,12 @@ import android.util.Log
  * serialized on LlamaEngine's single-threaded dispatcher at safe points.
  */
 class MiniCPMApplication : Application() {
+    private var probeProcess = false
+
     override fun onCreate() {
         super.onCreate()
+        probeProcess = isProbeProcess()
+        if (probeProcess) return
         LocaleManager.applyOnAppStart(this)
         ModelPrefsStore.seedDeviceDefaults(this)
         DebugLogBridge.install(this)
@@ -36,6 +42,7 @@ class MiniCPMApplication : Application() {
     @Suppress("DEPRECATION")
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
+        if (probeProcess) return
         MoeMemoryPressure.onTrimMemory(level)
         ImageIdleReleaseController.onTrimMemory(level)
         HtpLifecycleDefenseManager.onTrimMemory(level)
@@ -48,6 +55,7 @@ class MiniCPMApplication : Application() {
 
     override fun onLowMemory() {
         super.onLowMemory()
+        if (probeProcess) return
         MoeMemoryPressure.onLowMemory()
         ImageIdleReleaseController.onLowMemory()
         HtpLifecycleDefenseManager.onLowMemory()
@@ -56,5 +64,24 @@ class MiniCPMApplication : Application() {
 
     companion object {
         private val TAG = MiniCPMApplication::class.java.simpleName
+
+        internal fun isProbeProcessName(processName: String?): Boolean {
+            val name = processName.orEmpty()
+            return name.endsWith(":probe_htp") || name.endsWith(":probe_vk")
+        }
+    }
+
+    private fun isProbeProcess(): Boolean {
+        val processName = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            getProcessName()
+        } else {
+            runCatching {
+                FileInputStream("/proc/self/cmdline").use { input ->
+                    val bytes = input.readBytes()
+                    bytes.takeWhile { it.toInt() != 0 }.toByteArray().toString(Charsets.UTF_8)
+                }
+            }.getOrDefault("")
+        }
+        return isProbeProcessName(processName)
     }
 }

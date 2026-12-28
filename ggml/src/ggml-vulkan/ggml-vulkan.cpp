@@ -92,6 +92,7 @@ typedef struct VkPhysicalDeviceCooperativeMatrixDecodeVectorFeaturesNV {
 
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
+#include "ggml-vulkan-probe.h"
 
 #include "ggml-vulkan-shaders.hpp"
 
@@ -17344,6 +17345,31 @@ static ggml_backend_buffer_type_t ggml_backend_vk_device_get_host_buffer_type(gg
     return nullptr;
 }
 
+static bool ggml_backend_vk_get_probe_info(ggml_backend_dev_t dev,
+                                           ggml_backend_vk_probe_info * out) try {
+    if (!dev || !out || out->struct_size < sizeof(ggml_backend_vk_probe_info)) {
+        return false;
+    }
+    const auto * ctx = static_cast<const ggml_backend_vk_device_context *>(dev->context);
+    if (!ctx || ctx->device >= GGML_VK_MAX_DEVICES) {
+        return false;
+    }
+    const vk_device & device = ggml_vk_get_device(ctx->device);
+    // ggml_vk_get_device() already queried the supported property chain and
+    // cached the base properties and driver id.  Reusing those values avoids
+    // attaching PhysicalDeviceDriverProperties when the extension is absent.
+    const auto extensions = device->physical_device.enumerateDeviceExtensionProperties();
+    out->api_version = device->properties.apiVersion;
+    out->driver_version = device->properties.driverVersion;
+    out->vendor_id = device->properties.vendorID;
+    out->device_id = device->properties.deviceID;
+    out->driver_id = static_cast<uint32_t>(device->driver_id);
+    out->extension_count = static_cast<uint32_t>(extensions.size());
+    return true;
+} catch (...) {
+    return false;
+}
+
 static enum ggml_backend_dev_type ggml_backend_vk_device_get_type(ggml_backend_dev_t dev) {
     ggml_backend_vk_device_context * ctx = (ggml_backend_vk_device_context *)dev->context;
 
@@ -18193,6 +18219,9 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     UNUSED(reg);
     if (name && strcmp(name, "ggml_backend_synchronize_checked") == 0) {
         return (void *) ggml_backend_vk_synchronize_checked;
+    }
+    if (name && strcmp(name, "ggml_backend_vk_get_probe_info") == 0) {
+        return (void *) ggml_backend_vk_get_probe_info;
     }
 #ifdef GGML_VULKAN_ENABLE_TEST_PROCS
     if (name && strcmp(name, "ggml_backend_vk_test_inject_buffer_error_once") == 0) {

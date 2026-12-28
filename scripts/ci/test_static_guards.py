@@ -58,6 +58,14 @@ android {
             android:name=".LocalApiForegroundService"
             android:exported="false"
             android:foregroundServiceType="specialUse" />
+        <service
+            android:name=".CapabilityProbeHexagonService"
+            android:process=":probe_htp"
+            android:exported="false" />
+        <service
+            android:name=".CapabilityProbeVulkanService"
+            android:process=":probe_vk"
+            android:exported="false" />
     </application>
 </manifest>
 """,
@@ -102,6 +110,29 @@ android {
 class LlamaEngine {
     private external fun init(dir: String)
     private fun onPrefillProgressFromNative(done: Int, total: Int) {}
+}
+""",
+    )
+    _write(
+        root,
+        "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/MiniCPMApplication.kt",
+        """package com.mobiinfer.demo
+class MiniCPMApplication : android.app.Application() {
+    private var probeProcess = false
+    override fun onCreate() {
+        super.onCreate()
+        probeProcess = isProbeProcess()
+        if (probeProcess) return
+        LocaleManager.applyOnAppStart(this)
+    }
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (probeProcess) return
+    }
+    override fun onLowMemory() {
+        super.onLowMemory()
+        if (probeProcess) return
+    }
 }
 """,
     )
@@ -328,6 +359,21 @@ class RepoInvariantTests(unittest.TestCase):
                 len([hit for hit in hits if hit.rule == "no_hexagon_arch_upward_clamp"]),
                 4,
             )
+
+    def test_probe_process_guard_rejects_exported_service_and_late_return(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_clean_repo(root)
+            self.assertEqual(guards.check_probe_process_guards(root), [])
+            manifest = root / "Android-App/MobiInfer-Android/app/src/main/AndroidManifest.xml"
+            manifest.write_text(
+                manifest.read_text(encoding="utf-8").replace(
+                    'android:name=".CapabilityProbeHexagonService"\n            android:process=":probe_htp"\n            android:exported="false"',
+                    'android:name=".CapabilityProbeHexagonService"\n            android:process=":probe_htp"\n            android:exported="true"',
+                ),
+                encoding="utf-8",
+            )
+            self.assertTrue(guards.check_probe_process_guards(root))
 
     def test_build_gradle_missing_legacy_packaging_fails(self) -> None:
         with tempfile.TemporaryDirectory() as td:

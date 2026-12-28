@@ -629,6 +629,71 @@ def check_manifest_fgs_exported(repo_root: Path) -> List[Violation]:
     return violations
 
 
+def check_probe_process_guards(repo_root: Path) -> List[Violation]:
+    """Keep the Tier 1 service isolated and keep probe callbacks out of app setup."""
+    manifest_rel = "Android-App/MobiInfer-Android/app/src/main/AndroidManifest.xml"
+    app_rel = "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/MiniCPMApplication.kt"
+    manifest = repo_root / manifest_rel
+    app = repo_root / app_rel
+    violations: List[Violation] = []
+    if not manifest.is_file():
+        violations.append(Violation("probe_process_guards", manifest_rel, "file not found"))
+    else:
+        try:
+            services = ET.parse(manifest).getroot().findall(".//service")
+            expected_services = {
+                ".CapabilityProbeHexagonService": ":probe_htp",
+                ".CapabilityProbeVulkanService": ":probe_vk",
+            }
+            for service_name, process_name in expected_services.items():
+                probe = next(
+                    (item for item in services if item.attrib.get(f"{ANDROID_NS}name") == service_name),
+                    None,
+                )
+                if probe is None:
+                    violations.append(Violation(
+                        "probe_process_guards", manifest_rel,
+                        f"missing isolated capability service {service_name}",
+                    ))
+                    continue
+                expected = {
+                    f"{ANDROID_NS}process": process_name,
+                    f"{ANDROID_NS}exported": "false",
+                }
+                for key, value in expected.items():
+                    if probe.attrib.get(key) != value:
+                        violations.append(Violation(
+                            "probe_process_guards", manifest_rel,
+                            f"{service_name} must declare {key}={value!r}",
+                        ))
+        except ET.ParseError as exc:
+            violations.append(Violation("probe_process_guards", manifest_rel, f"invalid XML: {exc}"))
+    if not app.is_file():
+        violations.append(Violation("probe_process_guards", app_rel, "file not found"))
+    else:
+        text = app.read_text(encoding="utf-8", errors="replace")
+        if not re.search(
+                r"override\s+fun\s+onCreate\(\)\s*\{\s*"
+                r"super\.onCreate\(\)\s*"
+                r"probeProcess\s*=\s*isProbeProcess\(\)\s*"
+                r"if\s*\(probeProcess\)\s*return",
+                text,
+                re.S,
+        ):
+            violations.append(Violation(
+                "probe_process_guards", app_rel,
+                "onCreate must call super then return before main-process initialization in :probe",
+            ))
+        for method in ("onTrimMemory", "onLowMemory"):
+            match = re.search(rf"override\s+fun\s+{method}\b.*?\{{(.*?)\n\s*\}}", text, re.S)
+            if not match or not re.search(r"if\s*\(probeProcess\)\s*return", match.group(1)):
+                violations.append(Violation(
+                    "probe_process_guards", app_rel,
+                    f"{method} must return immediately in :probe",
+                ))
+    return violations
+
+
 def _extract_printf_specs(text: str) -> List[str]:
     return [m.group(0) for m in PRINTF_FMT_RE.finditer(text) if m.group(0) != "%%"]
 
@@ -2537,6 +2602,7 @@ def run_repo_invariants(repo_root: Path) -> List[Violation]:
     violations: List[Violation] = []
     violations.extend(check_build_gradle_legacy_packaging(repo_root))
     violations.extend(check_manifest_fgs_exported(repo_root))
+    violations.extend(check_probe_process_guards(repo_root))
     violations.extend(check_strings_xml_parity(repo_root))
     violations.extend(check_kotlin_jni_visibility(repo_root))
     violations.extend(check_layout_recyclerview_in_scrollview(repo_root))

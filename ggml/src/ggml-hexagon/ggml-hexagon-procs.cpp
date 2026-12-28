@@ -336,6 +336,36 @@ static int ggml_backend_hexagon_get_arch(ggml_backend_reg_t reg) {
     return opt_arch;
 }
 
+static bool ggml_backend_hexagon_get_hwinfo(ggml_backend_t backend,
+                                            uint32_t * n_hvx,
+                                            uint32_t * n_hmx,
+                                            uint64_t * vtcm_bytes,
+                                            uint32_t * capabilities_mask) {
+    if (!ggml_backend_is_hexagon(backend) || !backend->device ||
+        !n_hvx || !n_hmx || !vtcm_bytes || !capabilities_mask) {
+        return false;
+    }
+    auto * dev_ctx = static_cast<ggml_backend_hexagon_device_context *>(backend->device->context);
+    if (!dev_ctx || !dev_ctx->sess) {
+        return false;
+    }
+    const auto * session = dev_ctx->sess.get();
+    if (!ggml_hexagon_session_handshake_ready(
+            session->virt_idx,
+            session->valid_session,
+            session->valid_handle,
+            session->valid_queue,
+            session->valid_iface) ||
+        session->is_dsp_fatal()) {
+        return false;
+    }
+    *n_hvx = session->n_hvx;
+    *n_hmx = session->n_hmx;
+    *vtcm_bytes = session->vtcm_size;
+    *capabilities_mask = session->query_capabilities();
+    return true;
+}
+
 // Extended buffer preparation is registered on all architectures, but requires
 // DMA64. Report the resolved setting, including any runtime opt-out.
 static bool ggml_backend_hexagon_has_dma64(ggml_backend_reg_t reg) {
@@ -1235,6 +1265,9 @@ void * ggml_backend_hexagon_get_proc_address(ggml_backend_reg_t reg, const char 
     }
     if (strcmp(name, "ggml_backend_hexagon_get_arch") == 0) {
         return (void *) ggml_backend_hexagon_get_arch;
+    }
+    if (strcmp(name, "ggml_backend_hexagon_get_hwinfo") == 0) {
+        return (void *) ggml_backend_hexagon_get_hwinfo;
     }
     if (strcmp(name, "ggml_backend_hexagon_has_dma64") == 0) {
         return (void *) ggml_backend_hexagon_has_dma64;

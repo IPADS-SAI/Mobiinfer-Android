@@ -1135,6 +1135,16 @@ class LlamaEngine private constructor(
                 Log.i(TAG, CpuFeatures.summary())
                 CpuFeatures.preloadBestGgmlCpu()
 
+                // Complete the isolated backend handshake before loading the main
+                // library, whose registry construction may initialize a backend.
+                var capabilityProfile: DeviceCapabilityProfile? = null
+                try {
+                    capabilityProfile = CapabilityProbeCoordinator.ensureProfile(context)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    Log.w(TAG, "Capability probe unavailable, continuing with safe backend fallback", e)
+                }
                 System.loadLibrary("mobiinfer")
                 runCatchingNonCancellation { nativeSetFilesDir(context.filesDir.absolutePath) }
                     .onFailure { Log.w(TAG, "Failed to register native files dir", it) }
@@ -1156,8 +1166,12 @@ class LlamaEngine private constructor(
                 }
                 init(
                     nativeLibDir,
-                    allowHtp = initDecision.allowHtp,
-                    probePath = initDecision.probePath,
+                    allowHtp = initDecision.allowHtp &&
+                        CapabilityProbePolicy.allowHtp(capabilityProfile, initDecision.allowHtp),
+                    probePath = CapabilityProbePolicy.encodeProbePath(
+                        initDecision.probePath,
+                        CapabilityProbePolicy.disableVulkan(capabilityProfile),
+                    ),
                 )
                 try {
                     nativeConfigureKvSnapshots(
