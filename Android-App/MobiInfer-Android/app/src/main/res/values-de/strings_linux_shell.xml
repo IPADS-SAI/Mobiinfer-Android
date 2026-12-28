@@ -32,4 +32,14 @@
     <string name="linux_shell_warning_title">Mit App-Rechten ausführen?</string>
     <string name="linux_shell_warning">Diese Shell kann auf das Netzwerk zugreifen und MobiInfer-Daten wie Chats, Modelle und gespeicherte Einstellungen lesen, ändern oder löschen. Eingefügte Befehle sorgfältig prüfen.\n\nDieser Hinweis erscheint einmal pro Besuch.</string>
     <string name="linux_shell_hint">Probiere pwd oder ls -la aus.\n\nJeder Befehl startet in einer neuen Shell in /workspace. Dateien bleiben erhalten. Nach 60 Sekunden oder beim Verlassen der Seite wird der Befehl beendet.</string>
+    <string name="linux_shell_agent">Agent darf das Terminal verwenden</string>
+    <string name="linux_shell_automatic">Gefahrenmodus · Alle Befehle erlauben</string>
+    <string name="linux_shell_agent_off">Mit Zugriff kann der Chat-Agent Befehle ausführen und deren Ausgabe lesen.</string>
+    <string name="linux_shell_agent_on">Jeden Befehl einzeln bestätigen. Das Chatmodell erhält die Ausgabe.</string>
+    <string name="linux_shell_automatic_on">Alle Agent-Befehle laufen ohne Rückfrage, bis Sie den Modus deaktivieren oder der App-Prozess endet.</string>
+    <string name="linux_shell_automatic_title">Alle Agent-Befehle erlauben?</string>
+    <string name="linux_shell_automatic_warning">Der Agent kann in allen Chats Linux-Befehle ohne Rückfrage ausführen. Diese können das Netzwerk nutzen und Chats, Modelle und Einstellungen lesen, ändern oder löschen. Die Ausgabe geht an das Chatmodell.\n\nWebseiten oder Dateien können den Agenten zu schädlichen Befehlen verleiten. Nur für vertrauenswürdige Aufgaben aktivieren. Der Modus endet mit dem App-Prozess.</string>
+    <string name="linux_shell_allow_all">Alle erlauben</string>
+    <string name="linux_shell_agent_confirm">Diesen Befehl in /workspace ausführen? Er kann das Netzwerk nutzen und App-Daten lesen, ändern oder löschen. Die Ausgabe geht an das Chatmodell.\n\n%1$s</string>
+    <string name="linux_shell_busy">Ein anderer Befehl läuft. Versuchen Sie es danach erneut.</string>
 </resources>

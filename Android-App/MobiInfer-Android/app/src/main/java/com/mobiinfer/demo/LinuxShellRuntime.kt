@@ -3,9 +3,13 @@ package com.mobiinfer.demo
 import android.content.Context
 import androidx.annotation.RequiresApi
 import androidx.core.content.edit
+import com.mobiinfer.demo.tools.LinuxShellTool
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -22,7 +26,7 @@ import java.nio.file.attribute.BasicFileAttributes
 import java.util.TimeZone
 import java.util.zip.GZIPInputStream
 
-/** The guest has the application's UID. Only the local, user-confirmed terminal may launch it. */
+/** Manual and in-app agent commands share the same app UID, workspace and single execution slot. */
 @RequiresApi(26)
 internal object LinuxShellRuntime {
     private fun base(context: Context) = context.noBackupFilesDir.toPath().resolve("linux-shell")
@@ -34,8 +38,86 @@ internal object LinuxShellRuntime {
 
     fun enabled(context: Context) = prefs(context).getBoolean("enabled", false)
 
+    // The ordinary grant is tied to this image. Automatic approval lives only in memory.
+    // Each change invalidates the exact grant held by a pending dialog or multi-round turn.
+    private var grant: LinuxShellTool? = null
+    private var running: Job? = null
+    private var runningForAgent = false
+
+    @Synchronized
     fun setEnabled(context: Context, enabled: Boolean) {
-        prefs(context).edit { putBoolean("enabled", enabled) }
+        prefs(context).edit {
+            putBoolean("enabled", enabled)
+            if (!enabled) remove("agentImage")
+        }
+        if (!enabled) {
+            grant = null
+            running?.cancel()
+        }
+    }
+
+    @Synchronized
+    fun agentTool(context: Context): LinuxShellTool? {
+        grant?.let { return it }
+        val version = prefs(context).getString("agentImage", null) ?: return null
+        if (!enabled(context) || version != image(context).version || !installed(context)) return null
+        return newGrant(context, automatic = false)
+    }
+
+    @Synchronized
+    fun setAgentEnabled(context: Context, enabled: Boolean) {
+        if (enabled && (!enabled(context) || !installed(context))) return
+        if (runningForAgent) running?.cancel()
+        grant = null
+        prefs(context).edit {
+            if (enabled) putString("agentImage", image(context).version) else remove("agentImage")
+        }
+    }
+
+    @Synchronized
+    fun setAutomatic(context: Context, enabled: Boolean) {
+        val current = agentTool(context) ?: return
+        if (current.automatic == enabled) return
+        if (runningForAgent) running?.cancel()
+        newGrant(context, enabled)
+    }
+
+    private fun newGrant(context: Context, automatic: Boolean): LinuxShellTool {
+        val app = context.applicationContext
+        return LinuxShellTool(automatic) { command, timeoutMs ->
+            execute(app, command, timeoutMs, this)
+        }.also { grant = it }
+    }
+
+    suspend fun execute(
+        context: Context,
+        command: String,
+        timeoutMs: Long = LinuxShellCommand.TIMEOUT_SECONDS * 1000L,
+        agent: LinuxShellTool? = null,
+        onOutput: (LinuxShellCommand.Output) -> Unit = {},
+    ): LinuxShellCommand.Result? = coroutineScope {
+        val job = coroutineContext.job
+        synchronized(this@LinuxShellRuntime) {
+            if (running != null || !enabled(context) || (agent != null && agent !== grant)) {
+                return@coroutineScope null
+            }
+            running = job
+            runningForAgent = agent != null
+        }
+        try {
+            LinuxShellCommand.run(command, {
+                // Serialize launch with revocation, including the dispatch to the IO thread.
+                synchronized(this@LinuxShellRuntime) {
+                    job.ensureActive()
+                    start(context, it)
+                }
+            }, timeoutMs, onOutput)
+        } finally {
+            synchronized(this@LinuxShellRuntime) {
+                running = null
+                runningForAgent = false
+            }
+        }
     }
 
     private fun complete(root: Path) = Files.isDirectory(root, NOFOLLOW_LINKS) &&

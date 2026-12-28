@@ -15,7 +15,6 @@ import java.nio.charset.CodingErrorAction
 import java.util.concurrent.TimeUnit
 
 /** One non-interactive invocation. The runtime owns the process tree and merges stderr into stdout. */
-@RequiresApi(26)
 internal object LinuxShellCommand {
     const val MAX_COMMAND_BYTES = 16 * 1024
     const val MAX_OUTPUT_BYTES = 64 * 1024
@@ -28,6 +27,7 @@ internal object LinuxShellCommand {
         command.isNotBlank() && '\u0000' !in command &&
             command.length <= MAX_COMMAND_BYTES && command.toByteArray().size <= MAX_COMMAND_BYTES
 
+    @RequiresApi(26)
     suspend fun run(
         command: String,
         start: (String) -> Process,

@@ -65,6 +65,50 @@
             android:saveEnabled="false" />
     </LinearLayout>
 
+    <LinearLayout
+        android:id="@+id/shell_agent_controls"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:paddingHorizontal="16dp"
+        android:paddingBottom="10dp">
+
+        <com.google.android.material.materialswitch.MaterialSwitch
+            android:id="@+id/shell_agent"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:enabled="false"
+            android:filterTouchesWhenObscured="true"
+            android:gravity="center_vertical"
+            android:minHeight="48dp"
+            android:saveEnabled="false"
+            android:text="@string/linux_shell_agent"
+            android:textSize="14sp"
+            app:switchPadding="12dp" />
+
+        <com.google.android.material.materialswitch.MaterialSwitch
+            android:id="@+id/shell_automatic"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:enabled="false"
+            android:filterTouchesWhenObscured="true"
+            android:gravity="center_vertical"
+            android:minHeight="48dp"
+            android:saveEnabled="false"
+            android:text="@string/linux_shell_automatic"
+            android:textSize="14sp"
+            app:switchPadding="12dp" />
+
+        <TextView
+            android:id="@+id/shell_agent_hint"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:accessibilityLiveRegion="polite"
+            android:text="@string/linux_shell_agent_off"
+            android:textColor="@color/settings_text_secondary"
+            android:textSize="12sp" />
+    </LinearLayout>
+
     <com.google.android.material.card.MaterialCardView
         android:layout_width="match_parent"
         android:layout_height="0dp"

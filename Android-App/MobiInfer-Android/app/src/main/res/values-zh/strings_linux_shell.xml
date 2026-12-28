@@ -32,4 +32,14 @@
     <string name="linux_shell_warning_title">允许使用应用权限运行命令？</string>
     <string name="linux_shell_warning">此终端可访问网络，也能读取、修改或删除 MobiInfer 的聊天记录、模型和已保存的设置。请仔细检查粘贴的命令。\n\n本次进入终端仅提示一次。</string>
     <string name="linux_shell_hint">试试 pwd 或 ls -la。\n\n每次运行都会在 /workspace 启动新的 Shell，文件会保留。命令运行 60 秒或离开此页后自动停止。</string>
+    <string name="linux_shell_agent">允许 Agent 使用终端</string>
+    <string name="linux_shell_automatic">危险模式 · 全部允许</string>
+    <string name="linux_shell_agent_off">开启后，聊天中的 Agent 可以执行命令并读取输出。</string>
+    <string name="linux_shell_agent_on">每条命令都需你确认，输出会返回给聊天模型。</string>
+    <string name="linux_shell_automatic_on">Agent 将自动执行所有终端命令，直到你关闭此模式或应用进程结束。</string>
+    <string name="linux_shell_automatic_title">允许 Agent 自动执行所有命令？</string>
+    <string name="linux_shell_automatic_warning">所有聊天中的 Agent 都可以直接执行 Linux 命令，不再逐条询问。命令可以联网，读取、修改或删除聊天记录、模型和设置。输出会返回给聊天模型。\n\n网页或文件中的内容可能诱导 Agent 执行有害命令。仅在任务可信时开启。应用进程结束后，此模式自动关闭。</string>
+    <string name="linux_shell_allow_all">全部允许</string>
+    <string name="linux_shell_agent_confirm">允许在 /workspace 中运行以下命令？命令可联网并读写或删除应用数据。输出会返回给聊天模型。\n\n%1$s</string>
+    <string name="linux_shell_busy">有其他命令正在运行，请在结束后重试。</string>
 </resources>

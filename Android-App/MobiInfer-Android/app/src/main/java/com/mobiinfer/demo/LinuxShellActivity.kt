@@ -17,6 +17,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewModelScope
+import com.google.android.material.color.MaterialColors
 import com.mobiinfer.demo.databinding.ActivityLinuxShellBinding
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -26,12 +27,13 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-/** Manual commands only. Never take a command from an Intent, chat, or tool call. */
+/** Manual input and agent permission settings. Never take commands from an Intent. */
 @RequiresApi(26)
 class LinuxShellActivity : AppCompatActivity() {
     private val shell: LinuxShellViewModel by viewModels()
     private lateinit var binding: ActivityLinuxShellBinding
     private var warning: AlertDialog? = null
+    private var syncingSwitches = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -52,6 +54,8 @@ class LinuxShellActivity : AppCompatActivity() {
         binding.root.addOnLayoutChangeListener { _, _, top, _, bottom, _, _, _, _ ->
             val heightDp = (bottom - top) / resources.displayMetrics.density
             binding.toolbar.isVisible = heightDp >= 260
+            val ime = ViewCompat.getRootWindowInsets(binding.root)?.isVisible(WindowInsetsCompat.Type.ime()) == true
+            binding.shellAgentControls.isVisible = !ime || heightDp >= 480
             val lines = when {
                 heightDp < 260 -> 1
                 heightDp < 360 -> 2
@@ -70,8 +74,21 @@ class LinuxShellActivity : AppCompatActivity() {
             binding.shellInputLayout.error = null
             updateAction(shell.state.value.phase)
         }
-        binding.shellEnable.setOnClickListener {
-            if (binding.shellEnable.isChecked) shell.enable() else shell.disable()
+        // A thumb drag can toggle a MaterialSwitch without dispatching a click.
+        binding.shellEnable.setOnCheckedChangeListener { _, enabled ->
+            if (syncingSwitches) return@setOnCheckedChangeListener
+            if (enabled) shell.enable() else shell.disable()
+        }
+        binding.shellAgent.setOnCheckedChangeListener { _, enabled ->
+            if (syncingSwitches) return@setOnCheckedChangeListener
+            LinuxShellRuntime.setAgentEnabled(this, enabled)
+            renderSwitches()
+        }
+        binding.shellAutomatic.setOnCheckedChangeListener { _, enabled ->
+            if (syncingSwitches) return@setOnCheckedChangeListener
+            if (!enabled) LinuxShellRuntime.setAutomatic(this, false)
+            renderSwitches()
+            if (enabled) requestAutomatic()
         }
         binding.shellAction.setOnClickListener {
             when (shell.state.value.phase) {
@@ -87,6 +104,49 @@ class LinuxShellActivity : AppCompatActivity() {
                 shell.state.collect(::render)
             }
         }
+    }
+
+    private fun renderSwitches(state: ShellState = shell.state.value) = with(binding) {
+        val ready = state.enabled && state.phase != ShellPhase.PREPARING
+        val tool = if (ready) LinuxShellRuntime.agentTool(this@LinuxShellActivity) else null
+        shellEnable.isEnabled = state.phase != ShellPhase.CHECKING && state.phase != ShellPhase.DISABLING
+        shellAgent.isEnabled = ready
+        shellAutomatic.isEnabled = tool != null
+        syncingSwitches = true
+        try {
+            shellEnable.isChecked = state.enabled
+            shellAgent.isChecked = tool != null
+            shellAutomatic.isChecked = tool?.automatic == true
+        } finally {
+            syncingSwitches = false
+        }
+        shellAgentHint.setText(when {
+            tool == null -> R.string.linux_shell_agent_off
+            tool.automatic -> R.string.linux_shell_automatic_on
+            else -> R.string.linux_shell_agent_on
+        })
+        shellAgentHint.setTextColor(
+            if (tool?.automatic == true) MaterialColors.getColor(shellAgentHint, com.google.android.material.R.attr.colorError)
+            else getColor(R.color.settings_text_secondary),
+        )
+    }
+
+    private fun requestAutomatic() {
+        if (warning?.isShowing == true) return
+        val current = LinuxShellRuntime.agentTool(this) ?: return
+        warning = AlertDialog.Builder(this)
+            .setTitle(R.string.linux_shell_automatic_title)
+            .setMessage(R.string.linux_shell_automatic_warning)
+            .setNegativeButton(R.string.cancel, null)
+            .setPositiveButton(R.string.linux_shell_allow_all) { _, _ ->
+                if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
+                    LinuxShellRuntime.agentTool(this) === current
+                ) {
+                    LinuxShellRuntime.setAutomatic(this, true)
+                    renderSwitches()
+                }
+            }.show()
+        warning?.getButton(AlertDialog.BUTTON_POSITIVE)?.filterTouchesWhenObscured = true
     }
 
     private fun requestRun() {
@@ -130,8 +190,7 @@ class LinuxShellActivity : AppCompatActivity() {
 
     private fun render(state: ShellState) = with(binding) {
         updateAction(state.phase)
-        shellEnable.isEnabled = state.phase != ShellPhase.CHECKING && state.phase != ShellPhase.DISABLING
-        shellEnable.isChecked = state.enabled
+        renderSwitches(state)
         shellInput.isEnabled = state.enabled && !state.busy
         shellClear.isVisible = state.enabled && state.phase != ShellPhase.PREPARING
         shellClear.isEnabled = !state.busy && state.phase != ShellPhase.READY
@@ -255,9 +314,9 @@ internal class LinuxShellViewModel(private val app: Application) : AndroidViewMo
         state.value = ShellState(ShellPhase.RUNNING)
         task = viewModelScope.launch {
             try {
-                val result = LinuxShellCommand.run(command, { LinuxShellRuntime.start(app, it) }) { output ->
+                val result = LinuxShellRuntime.execute(app, command) { output ->
                     state.update { it.copy(output = output) }
-                }
+                } ?: error(app.getString(R.string.linux_shell_busy))
                 val phase = if (result.exitCode == null) ShellPhase.TIMED_OUT else ShellPhase.FINISHED
                 state.value = ShellState(phase, result.output, result.exitCode)
             } catch (cancelled: CancellationException) {
