@@ -40,6 +40,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <random>
@@ -47,6 +48,32 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+// Pure KV snapshot gating helpers exported by `server-context` (`server-context-kvsnap.cpp`).
+size_t server_kv_snapshot_parse_resave_delta_override(const char * raw);
+size_t server_kv_snapshot_effective_resave_delta(
+        size_t n_tokens,
+        size_t base_delta,
+        size_t override_delta);
+size_t server_kv_snapshot_resolve_resave_delta(size_t n_tokens, size_t base_delta);
+uint64_t server_kv_snapshot_min_bytes_from_geometry(
+        size_t    n_tokens,
+        size_t    live_kv_cells,
+        uint32_t  n_kv_layers,
+        uint32_t  n_head_kv,
+        uint32_t  head_dim_k,
+        uint32_t  head_dim_v,
+        ggml_type type_k,
+        ggml_type type_v,
+        uint32_t  n_idx_layers,
+        uint32_t  indexer_head_size);
+uint64_t server_kv_snapshot_estimate_context_min_bytes(
+        const llama_context * ctx,
+        llama_seq_id          seq_id,
+        size_t                n_tokens,
+        ggml_type             type_k,
+        ggml_type             type_v,
+        bool                  allow_kv_payload);
 
 namespace {
 
@@ -413,13 +440,16 @@ completion_outcome run_completion(
         bool cache_prompt,
         bool mark_input_mtmd = false,
         bool return_progress = false,
-        task_response_type res_type = TASK_RESPONSE_TYPE_NONE) {
+        task_response_type res_type = TASK_RESPONSE_TYPE_NONE,
+        int32_t n_before_user = 0,
+        int id_slot = 0) {
     auto rd = ctx_server.get_response_reader();
     server_task task(SERVER_TASK_TYPE_COMPLETION);
     task.id                     = rd.get_new_id();
-    task.id_slot                = 0;
+    task.id_slot                = id_slot;
     task.params.n_predict           = n_predict;
     task.params.cache_prompt        = cache_prompt;
+    task.params.n_before_user       = n_before_user;
     task.params.stream              = false;
     task.params.return_tokens       = true;
     task.params.return_progress     = return_progress;
@@ -1764,6 +1794,657 @@ int main() {
             }
 
             std::printf("[Scenario 10] PASS: draft-dspine + paged Q8_0 Hadamard KV SLOT_SAVE/RESTORE & kv_snapshot_store parity + rotation mismatch guard + P0-1 paged-growth/evict ASan guard\n");
+        }
+
+        // ── Scenario 11: Adaptive resave delta (pure matrix, env override, saved_prefix, multi-slot, LRU) ─
+        {
+            struct scoped_env_11 {
+                std::string k;
+                bool had = false;
+                std::string prev;
+                scoped_env_11(const char * key, const char * val) : k(key) {
+                    if (const char * old = std::getenv(key)) { had = true; prev = old; }
+                    if (val) setenv(key, val, 1); else unsetenv(key);
+                }
+                ~scoped_env_11() {
+                    if (had) setenv(k.c_str(), prev.c_str(), 1); else unsetenv(k.c_str());
+                }
+            };
+
+            // 11.0: Deterministic pure-function matrix for effective_resave_delta & env parsing
+            {
+                // <= 16K tokens: strictly unchanged 2048 (zero short-context behavior change)
+                CHECK_MSG(server_kv_snapshot_effective_resave_delta(0u,     2048u, 0u) == 2048u, "0 tok -> 2048");
+                CHECK_MSG(server_kv_snapshot_effective_resave_delta(1u,     2048u, 0u) == 2048u, "1 tok -> 2048");
+                CHECK_MSG(server_kv_snapshot_effective_resave_delta(4096u,  2048u, 0u) == 2048u, "4K tok -> 2048");
+                CHECK_MSG(server_kv_snapshot_effective_resave_delta(8192u,  2048u, 0u) == 2048u, "8K tok -> 2048");
+                CHECK_MSG(server_kv_snapshot_effective_resave_delta(16383u, 2048u, 0u) == 2048u, "16K-1 -> 2048");
+                CHECK_MSG(server_kv_snapshot_effective_resave_delta(16384u, 2048u, 0u) == 2048u, "16K -> 2048");
+
+                // Smooth ramp above 16K: 32K -> 4K, 64K -> 8K, 128K -> 16K, 256K -> 32K, 1M -> 128K
+                CHECK_MSG(server_kv_snapshot_effective_resave_delta(16392u,  2048u, 0u) == 2049u,   "16K+8 -> 2049");
+                CHECK_MSG(server_kv_snapshot_effective_resave_delta(32768u,  2048u, 0u) == 4096u,   "32K -> 4096");
+                CHECK_MSG(server_kv_snapshot_effective_resave_delta(65536u,  2048u, 0u) == 8192u,   "64K -> 8192");
+                CHECK_MSG(server_kv_snapshot_effective_resave_delta(131072u, 2048u, 0u) == 16384u,  "128K -> 16384");
+                CHECK_MSG(server_kv_snapshot_effective_resave_delta(262144u, 2048u, 0u) == 32768u,  "256K -> 32768");
+                CHECK_MSG(server_kv_snapshot_effective_resave_delta(1048576u,2048u, 0u) == 131072u, "1M -> 131072");
+                CHECK_MSG(server_kv_snapshot_effective_resave_delta(
+                              (std::numeric_limits<size_t>::max)(), 2048u, 0u) ==
+                              ((std::numeric_limits<size_t>::max)() / 8u),
+                          "SIZE_MAX must not overflow");
+
+                // Explicit override takes precedence (allows pinning to legacy 2048 or custom delta)
+                CHECK_MSG(server_kv_snapshot_effective_resave_delta(131072u, 2048u, 2048u) == 2048u, "override 2048");
+                CHECK_MSG(server_kv_snapshot_effective_resave_delta(4096u,   2048u, 32u)   == 32u,   "override 32");
+
+                // Simulated multi-turn resave frequency reduction: 128K..256K & 256K..384K (+2048 tok/turn)
+                auto count_resaves = [](size_t start_tok, size_t turns, size_t step_tok, size_t fixed_override) {
+                    size_t last_saved = start_tok;
+                    size_t resaves = 0;
+                    for (size_t t = 1; t <= turns; ++t) {
+                        const size_t cur = start_tok + t * step_tok;
+                        const size_t delta = server_kv_snapshot_effective_resave_delta(cur, 2048u, fixed_override);
+                        if (cur - last_saved >= delta) {
+                            ++resaves;
+                            last_saved = cur;
+                        }
+                    }
+                    return resaves;
+                };
+                const size_t legacy_128k   = count_resaves(131072u, 64u, 2048u, 2048u);
+                const size_t adaptive_128k = count_resaves(131072u, 64u, 2048u, 0u);
+                const size_t legacy_256k   = count_resaves(262144u, 64u, 2048u, 2048u);
+                const size_t adaptive_256k = count_resaves(262144u, 64u, 2048u, 0u);
+                CHECK_MSG(legacy_128k == 64u && adaptive_128k > 0u && adaptive_128k * 8u <= legacy_128k,
+                          "128K-256K multi-turn resaves must drop >= 8x (legacy=" +
+                          std::to_string(legacy_128k) + ", adaptive=" + std::to_string(adaptive_128k) + ")");
+                CHECK_MSG(legacy_256k == 64u && adaptive_256k > 0u && adaptive_256k * 16u <= legacy_256k,
+                          "256K-384K multi-turn resaves must drop >= 16x (legacy=" +
+                          std::to_string(legacy_256k) + ", adaptive=" + std::to_string(adaptive_256k) + ")");
+
+                // Env parser boundary protection
+                CHECK_MSG(server_kv_snapshot_parse_resave_delta_override(nullptr) == 0u, "nullptr -> 0");
+                CHECK_MSG(server_kv_snapshot_parse_resave_delta_override("") == 0u, "empty -> 0");
+                CHECK_MSG(server_kv_snapshot_parse_resave_delta_override("   \t ") == 0u, "spaces -> 0");
+                CHECK_MSG(server_kv_snapshot_parse_resave_delta_override("0") == 0u, "0 -> 0");
+                CHECK_MSG(server_kv_snapshot_parse_resave_delta_override("-1") == 0u, "-1 -> 0");
+                CHECK_MSG(server_kv_snapshot_parse_resave_delta_override("-2048") == 0u, "-2048 -> 0");
+                CHECK_MSG(server_kv_snapshot_parse_resave_delta_override("abc") == 0u, "alpha -> 0");
+                CHECK_MSG(server_kv_snapshot_parse_resave_delta_override("1024ms") == 0u, "trailing suffix -> 0");
+                CHECK_MSG(server_kv_snapshot_parse_resave_delta_override("2048 4096") == 0u, "two ints -> 0");
+                CHECK_MSG(server_kv_snapshot_parse_resave_delta_override("-99999999999999999999999") == 0u, "underflow -> 0");
+                CHECK_MSG(server_kv_snapshot_parse_resave_delta_override("99999999999999999999999") == 1048576u, "overflow clamps to 1M");
+                CHECK_MSG(server_kv_snapshot_parse_resave_delta_override("2000000") == 1048576u, "above cap clamps to 1M");
+                CHECK_MSG(server_kv_snapshot_parse_resave_delta_override("1") == 1u, "1 -> 1");
+                CHECK_MSG(server_kv_snapshot_parse_resave_delta_override(" 4096 ") == 4096u, "trimmed 4096 -> 4096");
+
+                // Live resolve_resave_delta tracks process env dynamically (no static caching)
+                {
+                    scoped_env_11 env_unset("LLAMA_KV_SNAPSHOT_RESAVE_DELTA", nullptr);
+                    CHECK_MSG(server_kv_snapshot_resolve_resave_delta(131072u, 2048u) == 16384u, "unset env -> adaptive 16384");
+                }
+                {
+                    scoped_env_11 env_pin("LLAMA_KV_SNAPSHOT_RESAVE_DELTA", "2048");
+                    CHECK_MSG(server_kv_snapshot_resolve_resave_delta(131072u, 2048u) == 2048u, "env=2048 -> 2048");
+                }
+                {
+                    scoped_env_11 env_bad("LLAMA_KV_SNAPSHOT_RESAVE_DELTA", "not_a_number");
+                    CHECK_MSG(server_kv_snapshot_resolve_resave_delta(131072u, 2048u) == 16384u, "invalid env -> adaptive 16384");
+                }
+            }
+
+            const std::string adapt_snap_dir = (tmp.path / "kv_snapshots_adaptive").string();
+            const auto t1_96  = make_prompt(96, 1101);
+            const auto t2_112 = concat_tokens(t1_96,  make_prompt(16, 1102));
+            const auto t3_128 = concat_tokens(t2_112, make_prompt(16, 1103));
+            const auto t4_152 = concat_tokens(t3_128, make_prompt(24, 1104));
+            const auto reopen_128_q = concat_tokens(t3_128, make_prompt(12, 1105));
+            const auto conv_b_112   = make_prompt(112, 1109);
+
+            // Reference greedy continuation for reopen_128_q on draft_gguf
+            llama_tokens ref_128_q;
+            {
+                server_harness ref_11;
+                REQUIRE(ref_11.start({
+                    "llama-server", "-m", draft_gguf,
+                    "-c", "512", "--parallel", "1",
+                    "-b", "128", "-ub", "128", "-fa", "on",
+                    "--no-warmup", "-ngl", "0", "-t", "1",
+                }), "Scenario 11 ref start failed");
+                ref_128_q = run_completion(ref_11.ctx, reopen_128_q, 6, /*cache_prompt=*/false).tokens;
+                ref_11.stop();
+            }
+
+            // 11A: Multi-turn with LLAMA_KV_SNAPSHOT_RESAVE_DELTA=32 + saved_prefix + multi-slot + LRU
+            {
+                scoped_env_11 env_delta("LLAMA_KV_SNAPSHOT_RESAVE_DELTA", "32");
+                server_harness srv11;
+                REQUIRE(srv11.start({
+                    "llama-server", "-m", draft_gguf,
+                    "-c", "1024", "--parallel", "2",
+                    "-b", "128", "-ub", "128", "-fa", "on",
+                    "--no-warmup", "-ngl", "0", "-t", "1",
+                }), "Scenario 11A server start failed");
+                srv11.ctx.configure_kv_snapshot_store(
+                    adapt_snap_dir, true, 64ull * 1024ull * 1024ull, /*max_entries=*/3u, /*min_tokens=*/64u);
+
+                // Turn 1: 96 tokens -> cold save
+                const auto r1 = run_completion(srv11.ctx, t1_96, 2, /*cache_prompt=*/true, false, false, TASK_RESPONSE_TYPE_NONE, 0, 0);
+                sync_server_idle(srv11.ctx);
+                CHECK_MSG(r1.mobi_diag.kv_snap_save_status == "saved",
+                          "Scenario 11A Turn 1 must save (got " + r1.mobi_diag.kv_snap_save_status + ")");
+                CHECK_MSG(srv11.ctx.get_kv_snapshot_stats().saves == 1u, "Scenario 11A Turn 1 saves == 1");
+
+                // Turn 2: +16 tok (112 < 96 + 32) -> skip_resave_delta
+                const auto r2 = run_completion(srv11.ctx, t2_112, 2, /*cache_prompt=*/true, false, false, TASK_RESPONSE_TYPE_NONE, 0, 0);
+                sync_server_idle(srv11.ctx);
+                CHECK_MSG(r2.mobi_diag.kv_snap_save_status == "skip_resave_delta",
+                          "Scenario 11A Turn 2 (+16 < 32) must skip_resave_delta (got " + r2.mobi_diag.kv_snap_save_status + ")");
+                CHECK_MSG(srv11.ctx.get_kv_snapshot_stats().saves == 1u, "Scenario 11A Turn 2 saves still 1");
+
+                // Turn 3: +32 tok (128 == 96 + 32) -> MUST resave!
+                const auto r3 = run_completion(srv11.ctx, t3_128, 2, /*cache_prompt=*/true, false, false, TASK_RESPONSE_TYPE_NONE, 0, 0);
+                sync_server_idle(srv11.ctx);
+                CHECK_MSG(r3.mobi_diag.kv_snap_save_status == "saved",
+                          "Scenario 11A Turn 3 (+32 >= 32) must resave (got " + r3.mobi_diag.kv_snap_save_status + ")");
+                CHECK_MSG(srv11.ctx.get_kv_snapshot_stats().saves == 2u, "Scenario 11A Turn 3 saves == 2");
+
+                // Turn 4: +24 tok (152 < 128 + 32) -> skip_resave_delta
+                const auto r4 = run_completion(srv11.ctx, t4_152, 2, /*cache_prompt=*/true, false, false, TASK_RESPONSE_TYPE_NONE, 0, 0);
+                sync_server_idle(srv11.ctx);
+                CHECK_MSG(r4.mobi_diag.kv_snap_save_status == "skip_resave_delta",
+                          "Scenario 11A Turn 4 (+24 < 32) must skip_resave_delta (got " + r4.mobi_diag.kv_snap_save_status + ")");
+                CHECK_MSG(srv11.ctx.get_kv_snapshot_stats().saves == 2u, "Scenario 11A Turn 4 saves still 2");
+
+                // Reopen on slot 1 with cache_prompt=false -> hits the 128-tok snapshot bit-exact!
+                const auto r_reopen = run_completion(srv11.ctx, reopen_128_q, 6, /*cache_prompt=*/false, false, false, TASK_RESPONSE_TYPE_NONE, 0, 1);
+                sync_server_idle(srv11.ctx);
+                CHECK_MSG(r_reopen.mobi_diag.kv_snap_restore_status == "hit",
+                          "Scenario 11A reopen must HIT 128-tok snapshot");
+                CHECK_MSG(r_reopen.n_prompt_tokens_cache == (int32_t) t3_128.size(),
+                          "Scenario 11A reopen must skip full 128-tok prefix");
+                CHECK_MSG(r_reopen.tokens == ref_128_q,
+                          "Scenario 11A reopen must produce bit-exact greedy tokens");
+
+                // Different conversation of length 112 on slot 1 -> NOT suppressed by Conv A's entries!
+                const auto r_other = run_completion(srv11.ctx, conv_b_112, 2, /*cache_prompt=*/false, false, false, TASK_RESPONSE_TYPE_NONE, 0, 1);
+                sync_server_idle(srv11.ctx);
+                CHECK_MSG(r_other.mobi_diag.kv_snap_save_status == "saved",
+                          "Scenario 11A independent conversation must save cleanly (got " + r_other.mobi_diag.kv_snap_save_status + ")");
+                CHECK_MSG(srv11.ctx.get_kv_snapshot_stats().saves == 3u, "Scenario 11A Conv B saves == 3");
+
+                // 11B: saved_prefix (n_before_user) + full prompt observe the exact same resave_delta=32
+                srv11.ctx.clear_kv_snapshots();
+                const auto pfx_96  = make_prompt(96, 1120);
+                const auto pfx_112 = concat_tokens(pfx_96,  make_prompt(16, 1121));
+                const auto pfx_120 = concat_tokens(pfx_112, make_prompt(8,  1122));
+                const auto pfx_128 = concat_tokens(pfx_120, make_prompt(8,  1123));
+                const auto pfx_144 = concat_tokens(pfx_128, make_prompt(16, 1124));
+
+                const auto st_p0 = srv11.ctx.get_kv_snapshot_stats();
+                // Turn P1: n_before_user=96, total=112 (+16 < 32) -> saved_prefix only, skips redundant full save
+                const auto rp1 = run_completion(srv11.ctx, pfx_112, 2, /*cache_prompt=*/true, false, false, TASK_RESPONSE_TYPE_NONE, /*n_before_user=*/96, 0);
+                sync_server_idle(srv11.ctx);
+                CHECK_MSG(rp1.mobi_diag.kv_snap_save_status == "saved_prefix",
+                          "Scenario 11B Turn P1 must report saved_prefix (got " + rp1.mobi_diag.kv_snap_save_status + ")");
+                CHECK_MSG(rp1.mobi_diag.kv_snap_saved_tokens == 96, "Scenario 11B Turn P1 saved_tokens == 96");
+                CHECK_MSG(srv11.ctx.get_kv_snapshot_stats().saves == st_p0.saves + 1u,
+                          "Scenario 11B Turn P1 must save prefix once without redundant full save");
+
+                // Turn P2: n_before_user=112 (+16 < 32), total=120 (+24 < 32) -> skip both prefix & full
+                const auto rp2 = run_completion(srv11.ctx, pfx_120, 2, /*cache_prompt=*/true, false, false, TASK_RESPONSE_TYPE_NONE, /*n_before_user=*/112, 0);
+                sync_server_idle(srv11.ctx);
+                CHECK_MSG(rp2.mobi_diag.kv_snap_save_status == "skip_resave_delta",
+                          "Scenario 11B Turn P2 must skip_resave_delta (got " + rp2.mobi_diag.kv_snap_save_status + ")");
+                CHECK_MSG(srv11.ctx.get_kv_snapshot_stats().saves == st_p0.saves + 1u,
+                          "Scenario 11B Turn P2 must not rewrite prefix or full snapshot");
+
+                // Turn P3: n_before_user=128 (+32 >= 32), total=144 (+16 < 32) -> saves new 128 prefix!
+                const auto rp3 = run_completion(srv11.ctx, pfx_144, 2, /*cache_prompt=*/true, false, false, TASK_RESPONSE_TYPE_NONE, /*n_before_user=*/128, 0);
+                sync_server_idle(srv11.ctx);
+                CHECK_MSG(rp3.mobi_diag.kv_snap_save_status == "saved_prefix",
+                          "Scenario 11B Turn P3 (+32 prefix) must report saved_prefix (got " + rp3.mobi_diag.kv_snap_save_status + ")");
+                CHECK_MSG(rp3.mobi_diag.kv_snap_saved_tokens == 128, "Scenario 11B Turn P3 saved_tokens == 128");
+                CHECK_MSG(srv11.ctx.get_kv_snapshot_stats().saves == st_p0.saves + 2u,
+                          "Scenario 11B Turn P3 must save updated 128 prefix once");
+
+                // 11C: Invalid env falls back safely to default 2048 (<=16K behavior unchanged)
+                {
+                    scoped_env_11 env_bad("LLAMA_KV_SNAPSHOT_RESAVE_DELTA", "-42");
+                    const auto pfx_180 = concat_tokens(pfx_144, make_prompt(36, 1125));
+                    const auto rp_bad = run_completion(srv11.ctx, pfx_180, 2, /*cache_prompt=*/true, false, false, TASK_RESPONSE_TYPE_NONE, 0, 0);
+                    sync_server_idle(srv11.ctx);
+                    CHECK_MSG(rp_bad.mobi_diag.kv_snap_save_status == "skip_resave_delta",
+                              "Scenario 11C invalid env must fall back to default 2048 and skip +52 delta (got " + rp_bad.mobi_diag.kv_snap_save_status + ")");
+                }
+
+                // 11D: LRU eviction compatibility — once earlier snapshot is evicted, re-running
+                // a small extension of it MUST re-save cleanly (never fooled by stale state).
+                {
+                    srv11.ctx.clear_kv_snapshots();
+                    const auto lru_a  = make_prompt(96, 1140);
+                    const auto lru_a2 = concat_tokens(lru_a, make_prompt(16, 1141));
+                    const auto lru_b  = make_prompt(96, 1142);
+                    const auto lru_c  = make_prompt(96, 1143);
+                    const auto lru_d  = make_prompt(96, 1144);
+                    // max_entries=3: save A, B, C, D -> A is evicted by LRU
+                    (void) run_completion(srv11.ctx, lru_a, 2, /*cache_prompt=*/false, false, false, TASK_RESPONSE_TYPE_NONE, 0, 0);
+                    sync_server_idle(srv11.ctx);
+                    (void) run_completion(srv11.ctx, lru_b, 2, /*cache_prompt=*/false, false, false, TASK_RESPONSE_TYPE_NONE, 0, 0);
+                    sync_server_idle(srv11.ctx);
+                    (void) run_completion(srv11.ctx, lru_c, 2, /*cache_prompt=*/false, false, false, TASK_RESPONSE_TYPE_NONE, 0, 0);
+                    sync_server_idle(srv11.ctx);
+                    (void) run_completion(srv11.ctx, lru_d, 2, /*cache_prompt=*/false, false, false, TASK_RESPONSE_TYPE_NONE, 0, 0);
+                    sync_server_idle(srv11.ctx);
+                    CHECK_MSG(srv11.ctx.get_kv_snapshot_stats().evictions >= 1u,
+                              "Scenario 11D LRU eviction triggered at max_entries=3");
+
+                    // Now lru_a2 (+16 < 32) arrives: since lru_a was evicted, it MUST save cleanly!
+                    const auto r_lru_resave = run_completion(srv11.ctx, lru_a2, 2, /*cache_prompt=*/false, false, false, TASK_RESPONSE_TYPE_NONE, 0, 0);
+                    sync_server_idle(srv11.ctx);
+                    CHECK_MSG(r_lru_resave.mobi_diag.kv_snap_save_status == "saved",
+                              "Scenario 11D evicted prefix must re-save cleanly despite small delta (got " + r_lru_resave.mobi_diag.kv_snap_save_status + ")");
+                }
+
+                srv11.stop();
+            }
+
+            std::printf("[Scenario 11] PASS: adaptive resave delta, env override/fallback, saved_prefix, multi-slot & LRU parity\n");
+        }
+
+        // ── Scenario 12: Zero-IO pre-budget fast reject (skip_over_budget) ───
+        {
+            // 12.0: Pure geometry lower-bound matrix across Qwen4-35B-A3B & 32L Transformer x quant types
+            {
+                constexpr uint64_t kBudget2560MiB = 2560ULL * 1024ULL * 1024ULL;
+                // Qwen4-35B-A3B: 10 FA layers (n_head_kv=2, hd=256) + 10 QSA Indexer-K layers (hd=128)
+                const uint64_t q4_256k_q8 = server_kv_snapshot_min_bytes_from_geometry(
+                    262144u, 262144u, 10u, 2u, 256u, 256u, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 10u, 128u);
+                const uint64_t q4_128k_q8 = server_kv_snapshot_min_bytes_from_geometry(
+                    131072u, 131072u, 10u, 2u, 256u, 256u, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 10u, 128u);
+                const uint64_t q4_128k_f16 = server_kv_snapshot_min_bytes_from_geometry(
+                    131072u, 131072u, 10u, 2u, 256u, 256u, GGML_TYPE_F16, GGML_TYPE_F16, 10u, 128u);
+                const uint64_t q4_256k_k8v4 = server_kv_snapshot_min_bytes_from_geometry(
+                    262144u, 262144u, 10u, 2u, 256u, 256u, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, 10u, 128u);
+                const uint64_t q4_256k_q4 = server_kv_snapshot_min_bytes_from_geometry(
+                    262144u, 262144u, 10u, 2u, 256u, 256u, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0, 10u, 128u);
+                CHECK_MSG(q4_256k_q8  > kBudget2560MiB, "Qwen4 256K Q8_0 min bound must exceed 2560 MiB");
+                CHECK_MSG(q4_128k_q8  < kBudget2560MiB, "Qwen4 128K Q8_0 min bound must fit 2560 MiB");
+                CHECK_MSG(q4_128k_f16 > kBudget2560MiB, "Qwen4 128K F16 min bound must exceed 2560 MiB");
+                CHECK_MSG(q4_256k_k8v4 < kBudget2560MiB, "Qwen4 256K K8V4 min bound must fit 2560 MiB (no false reject)");
+                CHECK_MSG(q4_256k_q4  < q4_256k_k8v4 && q4_256k_k8v4 < q4_256k_q8, "quant ordering Q4_0 < K8V4 < Q8_0");
+
+                // 32L Standard Transformer (n_head_kv=8, hd=128)
+                const uint64_t tf_64k_q8 = server_kv_snapshot_min_bytes_from_geometry(
+                    65536u, 65536u, 32u, 8u, 128u, 128u, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 0u, 0u);
+                const uint64_t tf_32k_q8 = server_kv_snapshot_min_bytes_from_geometry(
+                    32768u, 32768u, 32u, 8u, 128u, 128u, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 0u, 0u);
+                CHECK_MSG(tf_64k_q8 > kBudget2560MiB && tf_32k_q8 < kBudget2560MiB,
+                          "32L Transformer 64K Q8_0 exceeds 2560 MiB while 32K fits");
+
+                // Edge cases: non-block-aligned ne (must not assert), invalid ggml_type, zero cells, overflow saturation
+                const uint64_t unaligned_q8 = server_kv_snapshot_min_bytes_from_geometry(
+                    100u, 100u, 4u, 1u, 17u, 17u, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 0u, 0u);
+                CHECK_MSG(unaligned_q8 == 12ULL + 100ULL * sizeof(llama_token),
+                          "non-block-aligned Q8_0 dim falls back cleanly to header+tokens");
+                const uint64_t invalid_type = server_kv_snapshot_min_bytes_from_geometry(
+                    100u, 100u, 4u, 2u, 64u, 64u, GGML_TYPE_COUNT, GGML_TYPE_COUNT, 0u, 0u);
+                CHECK_MSG(invalid_type == 12ULL + 100ULL * sizeof(llama_token),
+                          "invalid ggml_type falls back cleanly to header+tokens");
+                const uint64_t sat_max = server_kv_snapshot_min_bytes_from_geometry(
+                    (std::numeric_limits<size_t>::max)() / 2u,
+                    (std::numeric_limits<size_t>::max)() / 2u,
+                    64u, 8u, 128u, 128u, GGML_TYPE_F16, GGML_TYPE_F16, 0u, 0u);
+                CHECK_MSG(sat_max == (std::numeric_limits<uint64_t>::max)(),
+                          "huge geometry saturates uint64_t without wraparound");
+                CHECK_MSG(server_kv_snapshot_estimate_context_min_bytes(
+                              nullptr, 0, 100u, GGML_TYPE_F16, GGML_TYPE_F16, true) ==
+                              12ULL + 100ULL * sizeof(llama_token),
+                          "null ctx returns header+tokens lower bound safely");
+            }
+
+            const std::string budget_snap_dir = (tmp.path / "kv_snapshots_budget").string();
+            const auto p_96  = make_prompt(96, 1201);
+            const auto p_160 = concat_tokens(p_96, make_prompt(64, 1202));
+
+            // 12A: Standard Transformer (F16) exact boundary & pre-budget fast-reject without touching disk
+            {
+                server_harness b_srv;
+                REQUIRE(b_srv.start({
+                    "llama-server", "-m", draft_gguf,
+                    "-c", "512", "--parallel", "1",
+                    "-b", "128", "-ub", "128", "-fa", "on",
+                    "--no-warmup", "-ngl", "0", "-t", "1",
+                }), "Scenario 12A server start failed");
+
+                std::mutex log_mtx;
+                std::vector<std::string> logs;
+                b_srv.ctx.set_kv_diag_log_cb([&](const char * line) {
+                    if (line && line[0] != '\0') {
+                        std::lock_guard<std::mutex> lk(log_mtx);
+                        logs.emplace_back(line);
+                    }
+                });
+
+                // Measure actual saved size + verify live lower bound <= actual saved size
+                b_srv.ctx.configure_kv_snapshot_store(budget_snap_dir, true, 64ull * 1024ull * 1024ull, 8u, 64u);
+                const auto r_ok = run_completion(b_srv.ctx, p_96, 4, /*cache_prompt=*/false);
+                sync_server_idle(b_srv.ctx);
+                const uint64_t exact_96_bytes = b_srv.ctx.get_kv_snapshot_stats().total_bytes;
+                const uint64_t min_est_96 = server_kv_snapshot_estimate_context_min_bytes(
+                    b_srv.ctx.get_llama_context(), 0, p_96.size(), GGML_TYPE_F16, GGML_TYPE_F16, true);
+                REQUIRE(exact_96_bytes > 0u, "Scenario 12A exact 96-tok size must be > 0");
+                CHECK_MSG(min_est_96 > 12ULL + p_96.size() * sizeof(llama_token) &&
+                          min_est_96 <= exact_96_bytes,
+                          "Scenario 12A live F16 min_est (" + std::to_string(min_est_96) +
+                          ") must include KV payload and stay <= exact (" + std::to_string(exact_96_bytes) + ")");
+
+                // Configure tight over-budget store at min_est_96 - 1 (tests tightest possible fast-reject!)
+                const std::string tight_dir = (tmp.path / "kv_snapshots_tight").string();
+                b_srv.ctx.configure_kv_snapshot_store(tight_dir, true, /*max_bytes=*/min_est_96 - 1ULL, 8u, 64u);
+                const auto r_skip = run_completion(b_srv.ctx, p_96, 4, /*cache_prompt=*/false);
+                sync_server_idle(b_srv.ctx);
+                CHECK_MSG(r_skip.mobi_diag.kv_snap_save_status == "skip_over_budget",
+                          "Scenario 12A over-budget prompt must report skip_over_budget (got " + r_skip.mobi_diag.kv_snap_save_status + ")");
+                CHECK_MSG(r_skip.mobi_diag.snapshot_save_ms == 0.0,
+                          "Scenario 12A fast-rejected save must not spend time in save_session_snapshot");
+                CHECK_MSG(r_skip.tokens == r_ok.tokens,
+                          "Scenario 12A fast-rejected turn must produce bit-exact greedy tokens");
+                CHECK_MSG(b_srv.ctx.get_kv_snapshot_stats().saves == 0u &&
+                          b_srv.ctx.get_kv_snapshot_stats().entry_count == 0u,
+                          "Scenario 12A fast-rejected store must record 0 saves and 0 entries");
+
+                // Confirm zero snap_*.bin or *.tmp files were written to tight_dir
+                int snap_or_tmp_files = 0;
+                for (const auto & item : std::filesystem::directory_iterator(tight_dir)) {
+                    const std::string fn = item.path().filename().string();
+                    if (fn.rfind("snap_", 0) == 0 || (fn.size() >= 4u && fn.compare(fn.size() - 4u, 4u, ".tmp") == 0)) {
+                        ++snap_or_tmp_files;
+                    }
+                }
+                CHECK_MSG(snap_or_tmp_files == 0,
+                          "Scenario 12A fast-reject must not create any snap_* or *.tmp files on disk");
+
+                // Prefix over-budget fast-reject (try_save_kv_snapshot_prefix): n_before_user=96 also exceeds min_est_96 - 1
+                const auto r_pfx_over = run_completion(
+                    b_srv.ctx, p_160, 2, /*cache_prompt=*/false, false, false, TASK_RESPONSE_TYPE_NONE, /*n_before_user=*/96, 0);
+                sync_server_idle(b_srv.ctx);
+                CHECK_MSG(r_pfx_over.mobi_diag.kv_snap_save_status == "skip_over_budget",
+                          "Scenario 12A over-budget prefix+full must report skip_over_budget");
+                CHECK_MSG(b_srv.ctx.get_kv_snapshot_stats().saves == 0u,
+                          "Scenario 12A over-budget prefix+full must record 0 saves");
+
+                // Verify diagnostic log recorded SKIP over budget & SKIP prefix over budget (and NEVER SAVE FAILED)
+                {
+                    std::lock_guard<std::mutex> lk(log_mtx);
+                    bool saw_skip_budget = false;
+                    bool saw_skip_prefix = false;
+                    bool saw_save_failed = false;
+                    for (const auto & l : logs) {
+                        if (l.find("[kv-snapshot] SKIP over budget ") != std::string::npos) saw_skip_budget = true;
+                        if (l.find("[kv-snapshot] SKIP prefix over budget ") != std::string::npos) saw_skip_prefix = true;
+                        if (l.find("[kv-snapshot] SAVE FAILED ") != std::string::npos) saw_save_failed = true;
+                    }
+                    CHECK_MSG(saw_skip_budget && saw_skip_prefix && !saw_save_failed,
+                              "Scenario 12A log callback must emit SKIP over budget + SKIP prefix over budget and never SAVE FAILED");
+                }
+
+                // Exact-budget boundary: save_session_snapshot checks state_seq_get_size + 12 + tok_bytes
+                // (= exact_96_bytes + 8 due to state_seq_get_size's 8B io_magic+seq_id header).
+                const uint64_t exact_96_budget = exact_96_bytes + 8ULL;
+                const std::string exact_dir = (tmp.path / "kv_snapshots_exact").string();
+                b_srv.ctx.configure_kv_snapshot_store(exact_dir, true, exact_96_budget, 8u, 64u);
+                const auto r_exact = run_completion(b_srv.ctx, p_96, 4, /*cache_prompt=*/false);
+                sync_server_idle(b_srv.ctx);
+                CHECK_MSG(r_exact.mobi_diag.kv_snap_save_status == "saved",
+                          "Scenario 12A exact-budget boundary must save cleanly without false reject (got " + r_exact.mobi_diag.kv_snap_save_status + ")");
+                CHECK_MSG(b_srv.ctx.get_kv_snapshot_stats().entry_count == 1u,
+                          "Scenario 12A exact-budget entry_count == 1");
+
+                // Run an independent 160-tok prompt against exact_96_budget:
+                // - Existing 96-tok entry must remain intact (zero eviction!)
+                // - 160-tok prompt must fast-reject with skip_over_budget!
+                const auto p_other_160 = make_prompt(160, 1255);
+                const auto r_160_skip = run_completion(b_srv.ctx, p_other_160, 4, /*cache_prompt=*/false);
+                sync_server_idle(b_srv.ctx);
+                CHECK_MSG(r_160_skip.mobi_diag.kv_snap_save_status == "skip_over_budget",
+                          "Scenario 12A independent 160-tok prompt must fast-reject with skip_over_budget (got " + r_160_skip.mobi_diag.kv_snap_save_status + ")");
+                CHECK_MSG(b_srv.ctx.get_kv_snapshot_stats().entry_count == 1u &&
+                          b_srv.ctx.get_kv_snapshot_stats().evictions == 0u,
+                          "Scenario 12A over-budget fast-reject must preserve existing entries without evicting");
+
+                // Clear exact_dir, run 160-tok prompt with n_before_user=96:
+                // 96-tok prefix fits exact_96_budget -> saved_prefix; 160-tok full exceeds -> fast-reject preserves saved_prefix!
+                b_srv.ctx.clear_kv_snapshots();
+                const auto r_pfx_ok_full_over = run_completion(
+                    b_srv.ctx, p_160, 4, /*cache_prompt=*/false, false, false, TASK_RESPONSE_TYPE_NONE, /*n_before_user=*/96, 0);
+                sync_server_idle(b_srv.ctx);
+                CHECK_MSG(r_pfx_ok_full_over.mobi_diag.kv_snap_save_status == "saved_prefix",
+                          "Scenario 12A saved_prefix must be preserved when full prompt exceeds budget (got " + r_pfx_ok_full_over.mobi_diag.kv_snap_save_status + ")");
+                CHECK_MSG(b_srv.ctx.get_kv_snapshot_stats().entry_count == 1u,
+                          "Scenario 12A saved_prefix entry retained when full prompt fast-rejected");
+
+                // Zero max_bytes / zero max_entries fast-reject cleanly
+                b_srv.ctx.configure_kv_snapshot_store(tight_dir, true, /*max_bytes=*/0u, 8u, 64u);
+                const auto r_zero_b = run_completion(b_srv.ctx, p_96, 2, /*cache_prompt=*/false);
+                sync_server_idle(b_srv.ctx);
+                CHECK_MSG(r_zero_b.mobi_diag.kv_snap_save_status == "skip_over_budget",
+                          "Scenario 12A max_bytes=0 must fast-reject with skip_over_budget");
+
+                b_srv.ctx.configure_kv_snapshot_store(tight_dir, true, 64ull * 1024ull * 1024ull, /*max_entries=*/0u, 64u);
+                const auto r_zero_e = run_completion(b_srv.ctx, p_96, 2, /*cache_prompt=*/false);
+                sync_server_idle(b_srv.ctx);
+                CHECK_MSG(r_zero_e.mobi_diag.kv_snap_save_status == "skip_over_budget",
+                          "Scenario 12A max_entries=0 must fast-reject with skip_over_budget");
+
+                b_srv.stop();
+            }
+
+            // 12B: Heterogeneous quant config (Q8_0 K + Q4_0 V) on Standard Transformer (head_dim=64)
+            {
+                const std::string llama64_gguf = (tmp.path / "tiny-llama-hd64.gguf").string();
+                {
+                    gguf_context_ptr g(gguf_init_empty());
+                    llama_model_saver ms(LLM_ARCH_LLAMA, g.get());
+                    ms.add_kv(LLM_KV_GENERAL_ARCHITECTURE,        llm_arch_name(LLM_ARCH_LLAMA));
+                    ms.add_kv(LLM_KV_CONTEXT_LENGTH,              uint32_t(512));
+                    ms.add_kv(LLM_KV_EMBEDDING_LENGTH,            uint32_t(128));
+                    ms.add_kv(LLM_KV_BLOCK_COUNT,                 uint32_t(2));
+                    ms.add_kv(LLM_KV_FEED_FORWARD_LENGTH,         uint32_t(128));
+                    ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT,        uint32_t(2));
+                    ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV,     uint32_t(2));
+                    ms.add_kv(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, 1e-5f);
+                    ms.add_kv(LLM_KV_ROPE_FREQ_BASE,              10000.0f);
+                    populate_vocab(g.get(), ms);
+                    llama_model_ptr m = init_cpu_model(g.get(), 1208);
+                    REQUIRE(m != nullptr, "Scenario 12B synthetic Llama hd64 init failed");
+                    llama_model_save_to_file(m.get(), llama64_gguf.c_str());
+                }
+
+                const std::string q8q4_dir = (tmp.path / "kv_snapshots_q8q4").string();
+                server_harness q_srv;
+                REQUIRE(q_srv.start({
+                    "llama-server", "-m", llama64_gguf,
+                    "-c", "512", "--parallel", "1",
+                    "-ctk", "q8_0", "-ctv", "q4_0",
+                    "-b", "128", "-ub", "128", "-fa", "on",
+                    "--no-warmup", "-ngl", "0", "-t", "1",
+                }), "Scenario 12B Q8_0/Q4_0 server start failed");
+
+                q_srv.ctx.configure_kv_snapshot_store(q8q4_dir, true, 64ull * 1024ull * 1024ull, 8u, 64u);
+                (void) run_completion(q_srv.ctx, p_96, 2, /*cache_prompt=*/false);
+                sync_server_idle(q_srv.ctx);
+                const uint64_t exact_q8q4 = q_srv.ctx.get_kv_snapshot_stats().total_bytes;
+                const uint64_t min_q8q4 = server_kv_snapshot_estimate_context_min_bytes(
+                    q_srv.ctx.get_llama_context(), 0, p_96.size(), GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, true);
+                CHECK_MSG(min_q8q4 > 12ULL + p_96.size() * sizeof(llama_token) && min_q8q4 <= exact_q8q4,
+                          "Scenario 12B Q8_0/Q4_0 min_est (" + std::to_string(min_q8q4) +
+                          ") <= exact (" + std::to_string(exact_q8q4) + ")");
+
+                const std::string q8q4_tight = (tmp.path / "kv_snapshots_q8q4_tight").string();
+                q_srv.ctx.configure_kv_snapshot_store(q8q4_tight, true, min_q8q4 - 1ULL, 8u, 64u);
+                const auto r_q_skip = run_completion(q_srv.ctx, p_96, 2, /*cache_prompt=*/false);
+                sync_server_idle(q_srv.ctx);
+                CHECK_MSG(r_q_skip.mobi_diag.kv_snap_save_status == "skip_over_budget",
+                          "Scenario 12B Q8_0/Q4_0 min_est-1 must fast-reject (got " + r_q_skip.mobi_diag.kv_snap_save_status + ")");
+
+                q_srv.ctx.configure_kv_snapshot_store(q8q4_tight, true, exact_q8q4 + 8ULL, 8u, 64u);
+                const auto r_q_ok = run_completion(q_srv.ctx, p_96, 2, /*cache_prompt=*/false);
+                sync_server_idle(q_srv.ctx);
+                CHECK_MSG(r_q_ok.mobi_diag.kv_snap_save_status == "saved",
+                          "Scenario 12B Q8_0/Q4_0 exact budget must save cleanly (got " + r_q_ok.mobi_diag.kv_snap_save_status + ")");
+                q_srv.stop();
+            }
+
+            // 12C: Qwen4 Hybrid (Full-Attn + GDN + QSA Indexer-K, head_dim=64) with scalar full_attention_interval=4
+            //      AND fallback Qwen4 Hybrid without scalar full_attention_interval (zero false reject)
+            {
+                const std::string qwen4_interval_gguf = (tmp.path / "tiny-qwen4-interval.gguf").string();
+                {
+                    gguf_context_ptr gguf(gguf_init_empty());
+                    llama_model_saver ms(LLM_ARCH_QWEN4EXP, gguf.get());
+                    const uint32_t n_layer = 4, n_embd = 128, n_head = 2, n_head_kv = 2, n_hd = 64, n_ff = 64;
+                    ms.add_kv(LLM_KV_GENERAL_ARCHITECTURE,         llm_arch_name(LLM_ARCH_QWEN4EXP));
+                    ms.add_kv(LLM_KV_CONTEXT_LENGTH,               uint32_t(512));
+                    ms.add_kv(LLM_KV_EMBEDDING_LENGTH,             n_embd);
+                    ms.add_kv(LLM_KV_BLOCK_COUNT,                  n_layer);
+                    ms.add_kv(LLM_KV_FEED_FORWARD_LENGTH,          n_ff);
+                    ms.add_kv(LLM_KV_FULL_ATTENTION_INTERVAL,      uint32_t(4));
+                    ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT,         n_head);
+                    ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV,      n_head_kv);
+                    ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH,         n_hd);
+                    ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH,       n_hd);
+                    ms.add_kv(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,  1e-5f);
+                    ms.add_kv(LLM_KV_ROPE_DIMENSION_COUNT,         n_hd);
+                    ms.add_kv(LLM_KV_ROPE_DIMENSION_SECTIONS,      std::vector<uint32_t>({16, 16, 16, 16}));
+                    populate_vocab(gguf.get(), ms);
+                    ms.add_kv(LLM_KV_HYPER_CONNECTION_COUNT,       uint32_t(2));
+                    ms.add_kv(LLM_KV_HYPER_CONNECTION_LOW_RANK,    uint32_t(4));
+                    ms.add_kv(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT, uint32_t(2));
+                    ms.add_kv(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH, uint32_t(64));
+                    ms.add_kv(LLM_KV_ATTENTION_INDEXER_TOP_K,      uint32_t(8));
+                    ms.add_kv(LLM_KV_ATTENTION_COMPRESS_RATIOS,    std::vector<uint32_t>({0, 0, 0, 4}));
+                    ms.add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH,        n_ff);
+                    ms.add_kv(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, n_ff);
+                    ms.add_kv(LLM_KV_EXPERT_COUNT,                      uint32_t(2));
+                    ms.add_kv(LLM_KV_EXPERT_USED_COUNT,                 uint32_t(1));
+                    ms.add_kv(LLM_KV_SSM_CONV_KERNEL,    uint32_t(4));
+                    ms.add_kv(LLM_KV_SSM_STATE_SIZE,     uint32_t(16));
+                    ms.add_kv(LLM_KV_SSM_TIME_STEP_RANK, uint32_t(4));
+                    ms.add_kv(LLM_KV_SSM_INNER_SIZE,     uint32_t(64));
+                    ms.add_kv(LLM_KV_SSM_GROUP_COUNT,    uint32_t(2));
+                    llama_model_ptr m = init_cpu_model(gguf.get(), 1209);
+                    REQUIRE(m != nullptr, "Scenario 12C synthetic Qwen4 hd64 init failed");
+                    llama_model_saver out_saver(m.get());
+                    out_saver.add_kv_from_model();
+                    out_saver.add_kv(LLM_KV_FULL_ATTENTION_INTERVAL, uint32_t(4));
+                    out_saver.add_tensors_from_model();
+                    out_saver.save(qwen4_interval_gguf);
+                }
+
+                // Qwen4 Hybrid with full_attention_interval=4 + Q8_0 KV + QSA Indexer-K
+                {
+                    server_harness q4_srv;
+                    REQUIRE(q4_srv.start({
+                        "llama-server", "-m", qwen4_interval_gguf,
+                        "-c", "512", "--parallel", "1",
+                        "-ctk", "q8_0", "-ctv", "q8_0", "--kv-paged",
+                        "-b", "128", "-ub", "128", "-fa", "on",
+                        "--no-warmup", "-ngl", "0", "-t", "1",
+                    }), "Scenario 12C Qwen4 interval server start failed");
+
+                    const std::string q4_dir = (tmp.path / "kv_snapshots_q4_int").string();
+                    q4_srv.ctx.configure_kv_snapshot_store(q4_dir, true, 64ull * 1024ull * 1024ull, 8u, 64u);
+                    (void) run_completion(q4_srv.ctx, p_96, 2, /*cache_prompt=*/false);
+                    sync_server_idle(q4_srv.ctx);
+                    const uint64_t exact_q4 = q4_srv.ctx.get_kv_snapshot_stats().total_bytes;
+                    const uint64_t min_q4 = server_kv_snapshot_estimate_context_min_bytes(
+                        q4_srv.ctx.get_llama_context(), 0, p_96.size(), GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, true);
+                    CHECK_MSG(min_q4 > 12ULL + p_96.size() * sizeof(llama_token) && min_q4 <= exact_q4,
+                              "Scenario 12C Qwen4 hybrid min_est (" + std::to_string(min_q4) +
+                              ") must cover FA+Idx KV and stay <= exact (" + std::to_string(exact_q4) + ")");
+
+                    const std::string q4_tight = (tmp.path / "kv_snapshots_q4_tight").string();
+                    q4_srv.ctx.configure_kv_snapshot_store(q4_tight, true, min_q4 - 1ULL, 8u, 64u);
+                    const auto r_q4_skip = run_completion(q4_srv.ctx, p_96, 2, /*cache_prompt=*/false);
+                    sync_server_idle(q4_srv.ctx);
+                    CHECK_MSG(r_q4_skip.mobi_diag.kv_snap_save_status == "skip_over_budget",
+                              "Scenario 12C Qwen4 hybrid over-budget must fast-reject (got " + r_q4_skip.mobi_diag.kv_snap_save_status + ")");
+                    CHECK_MSG(r_q4_skip.mobi_diag.snapshot_save_ms == 0.0,
+                              "Scenario 12C Qwen4 hybrid fast-reject must not invoke save_session_snapshot");
+
+                    q4_srv.ctx.configure_kv_snapshot_store(q4_tight, true, exact_q4 + 8ULL, 8u, 64u);
+                    const auto r_q4_ok = run_completion(q4_srv.ctx, p_96, 2, /*cache_prompt=*/false);
+                    sync_server_idle(q4_srv.ctx);
+                    CHECK_MSG(r_q4_ok.mobi_diag.kv_snap_save_status == "saved",
+                              "Scenario 12C Qwen4 hybrid exact budget must save cleanly (got " + r_q4_ok.mobi_diag.kv_snap_save_status + ")");
+                    q4_srv.stop();
+                }
+
+                // Fallback hybrid without scalar full_attention_interval (tiny-qwen4-hybrid.gguf):
+                // conservative lower bound == header+tokens -> never false-rejects, still fast-rejects < header+tokens
+                {
+                    server_harness fb_srv;
+                    REQUIRE(fb_srv.start({
+                        "llama-server", "-m", qwen4_gguf,
+                        "-c", "512", "--parallel", "1",
+                        "-b", "128", "-ub", "128", "-fa", "on",
+                        "--no-warmup", "-ngl", "0", "-t", "1",
+                    }), "Scenario 12C fallback hybrid server start failed");
+
+                    const std::string fb_dir = (tmp.path / "kv_snapshots_fb").string();
+                    fb_srv.ctx.configure_kv_snapshot_store(fb_dir, true, 64ull * 1024ull * 1024ull, 8u, 64u);
+                    (void) run_completion(fb_srv.ctx, p_96, 2, /*cache_prompt=*/false);
+                    sync_server_idle(fb_srv.ctx);
+                    const uint64_t min_fb = server_kv_snapshot_estimate_context_min_bytes(
+                        fb_srv.ctx.get_llama_context(), 0, p_96.size(), GGML_TYPE_F16, GGML_TYPE_F16, true);
+                    CHECK_MSG(min_fb == 12ULL + p_96.size() * sizeof(llama_token),
+                              "Scenario 12C fallback hybrid without full_attention_interval stays conservative");
+
+                    fb_srv.ctx.configure_kv_snapshot_store(fb_dir, true, /*max_bytes=*/64ULL, 8u, 64u);
+                    const auto r_fb_skip = run_completion(fb_srv.ctx, p_96, 2, /*cache_prompt=*/false);
+                    sync_server_idle(fb_srv.ctx);
+                    CHECK_MSG(r_fb_skip.mobi_diag.kv_snap_save_status == "skip_over_budget",
+                              "Scenario 12C fallback hybrid still fast-rejects below header+tokens");
+                    fb_srv.stop();
+                }
+
+                // 12D: Target + Draft combined budget pre-check (when target fits alone, but target+draft exceeds)
+                {
+                    server_harness td_srv;
+                    REQUIRE(td_srv.start({
+                        "llama-server", "-m", draft_gguf,
+                        "--spec-draft-model", draft_gguf,
+                        "--spec-draft-n-max", "4", "--spec-draft-n-min", "0", "--spec-draft-p-min", "0.0",
+                        "-c", "512", "--parallel", "1",
+                        "-b", "128", "-ub", "128", "-fa", "on",
+                        "--no-warmup", "-ngl", "0", "-t", "1",
+                    }), "Scenario 12D target+draft server start failed");
+
+                    const std::string td_dir = (tmp.path / "kv_snapshots_td").string();
+                    td_srv.ctx.configure_kv_snapshot_store(td_dir, true, 64ull * 1024ull * 1024ull, 8u, 64u);
+                    (void) run_completion(td_srv.ctx, p_96, 2, /*cache_prompt=*/false);
+                    sync_server_idle(td_srv.ctx);
+                    const uint64_t tgt_min = server_kv_snapshot_estimate_context_min_bytes(
+                        td_srv.ctx.get_llama_context(), 0, p_96.size(), GGML_TYPE_F16, GGML_TYPE_F16, true);
+                    const uint64_t dft_min = server_kv_snapshot_estimate_context_min_bytes(
+                        td_srv.ctx.get_draft_context(), 0, p_96.size(), GGML_TYPE_F16, GGML_TYPE_F16, true);
+                    REQUIRE(tgt_min > 0u && dft_min > 0u, "Scenario 12D target and draft min_est positive");
+
+                    // Set budget strictly between tgt_min and tgt_min + dft_min: target alone fits, pair exceeds!
+                    const std::string td_tight = (tmp.path / "kv_snapshots_td_tight").string();
+                    td_srv.ctx.configure_kv_snapshot_store(td_tight, true, tgt_min + dft_min / 2ULL, 8u, 64u);
+                    const auto r_td_skip = run_completion(td_srv.ctx, p_96, 2, /*cache_prompt=*/false);
+                    sync_server_idle(td_srv.ctx);
+                    CHECK_MSG(r_td_skip.mobi_diag.kv_snap_save_status == "skip_over_budget",
+                              "Scenario 12D target+draft combined budget must fast-reject (got " + r_td_skip.mobi_diag.kv_snap_save_status + ")");
+                    CHECK_MSG(td_srv.ctx.get_kv_snapshot_stats().saves == 0u,
+                              "Scenario 12D combined budget fast-reject records 0 saves");
+                    td_srv.stop();
+                }
+            }
+
+            std::printf("[Scenario 12] PASS: zero-IO pre-budget fast-reject across F16/Q8_0/Q4_0, Transformer/Qwen4-Hybrid/Fallback & Target+Draft\n");
         }
     } catch (const std::exception & e) {
         std::fprintf(stderr, "UNCAUGHT EXCEPTION: %s\n", e.what());
