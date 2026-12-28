@@ -1963,6 +1963,8 @@ class LlamaEngine private constructor(
         loadedDraftFamily = null
         loadedContextSize = 0
         loadedRequestedContextSize = 0
+        preLoadMemAvailableMb = null
+        lastPressureTier = 0
     }
 
     fun sendUserPrompt(

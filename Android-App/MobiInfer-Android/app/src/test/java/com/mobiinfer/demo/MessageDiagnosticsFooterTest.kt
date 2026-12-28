@@ -293,4 +293,37 @@ class MessageDiagnosticsFooterTest {
         assertTrue(clipboard.contains("[request] seq=7 "))
         assertTrue(clipboard.contains("path=server_first"))
     }
+
+    @Test
+    fun pruneExpandedDiagnosticsIds_dropsStaleIdsOnNewChatAndConversationSwitch() {
+        val diagA = MessageDiagnosticsSnapshot(ramDeltaMb = 4096, kvUsedTokens = 512, kvCapacityTokens = 4096)
+        val diagB = MessageDiagnosticsSnapshot(ramDeltaMb = 5120, kvUsedTokens = 1024, kvCapacityTokens = 8192)
+        val msgA = ChatMessage.AiMessage(id = 2L, text = "hello", diagnostics = diagA)
+        val msgFollowUp = ChatMessage.AiMessage(id = 4L, text = "world", isGenerating = true, diagnostics = null)
+
+        // Same chat follow-up keeps existing expanded turn ID intact.
+        val expanded = hashSetOf(2L)
+        ChatAdapter.pruneExpandedDiagnosticsIds(expanded, listOf(msgA), listOf(msgA, msgFollowUp))
+        assertEquals(setOf(2L), expanded)
+
+        // New Chat clears to WelcomeCard -> prunes stale ID so next chat's id=2L starts collapsed.
+        ChatAdapter.pruneExpandedDiagnosticsIds(
+            expanded,
+            listOf(msgA, msgFollowUp),
+            listOf(ChatMessage.WelcomeCard()),
+        )
+        assertTrue(expanded.isEmpty())
+
+        // Direct switch to restored conversation where id=2L has diagnostics=null -> prunes stale ID.
+        expanded.add(2L)
+        val restored = ChatMessage.AiMessage(id = 2L, text = "restored", diagnostics = null)
+        ChatAdapter.pruneExpandedDiagnosticsIds(expanded, listOf(msgA), listOf(restored))
+        assertTrue(expanded.isEmpty())
+
+        // Direct switch replacing id=2L with a different diagnostics snapshot -> prunes stale ID.
+        expanded.add(2L)
+        val swapped = ChatMessage.AiMessage(id = 2L, text = "other chat", diagnostics = diagB)
+        ChatAdapter.pruneExpandedDiagnosticsIds(expanded, listOf(msgA), listOf(swapped))
+        assertTrue(expanded.isEmpty())
+    }
 }

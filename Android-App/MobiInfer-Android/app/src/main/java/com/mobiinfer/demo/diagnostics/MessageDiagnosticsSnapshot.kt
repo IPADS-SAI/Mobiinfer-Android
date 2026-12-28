@@ -1,6 +1,5 @@
 package com.mobiinfer.demo.diagnostics
 
-import com.mobiinfer.demo.BenchmarkReport
 import com.mobiinfer.demo.ContextTruncationInfo
 import com.mobiinfer.demo.DiagnosticReportBuilder
 import com.mobiinfer.demo.InferenceMetrics
@@ -361,9 +360,6 @@ data class MessageDiagnosticsSnapshot(
             }
             return DiagnosticReportBuilder.sanitizeDiagnosticText(raw)
         }
-
-        /** Convenience helper reusing [BenchmarkReport.readPeakRamMb] for `/proc/self/status` `VmHWM`. */
-        fun readPeakVmHwmMb(): Int? = BenchmarkReport.readPeakRamMb()
 
         private fun formatKvTypePair(typeK: String?, typeV: String?): String? {
             val k = typeK?.trim()?.takeIf { it.isNotEmpty() }

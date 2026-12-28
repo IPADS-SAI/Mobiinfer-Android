@@ -73,6 +73,35 @@ class ChatAdapter(
                 else -> null
             }
         }
+
+        /**
+         * Prunes stale expanded-footer IDs whenever the submitted message list changes
+         * (New Chat, conversation switch, or message removal), preventing recycled
+         * relative IDs (e.g. `id = 2L`) from rendering pre-expanded on fresh turns.
+         */
+        internal fun pruneExpandedDiagnosticsIds(
+            expandedIds: MutableSet<Long>,
+            previousList: List<ChatMessage>,
+            currentList: List<ChatMessage>,
+        ) {
+            if (expandedIds.isEmpty()) return
+            val prevDiagById = HashMap<Long, MessageDiagnosticsSnapshot?>(previousList.size)
+            for (item in previousList) {
+                if (item is ChatMessage.AiMessage) {
+                    prevDiagById[item.id] = item.diagnostics
+                }
+            }
+            val liveIds = HashSet<Long>(currentList.size)
+            for (item in currentList) {
+                if (item is ChatMessage.AiMessage && item.diagnostics != null) {
+                    val prevDiag = prevDiagById[item.id]
+                    if (prevDiag == null || prevDiag == item.diagnostics) {
+                        liveIds.add(item.id)
+                    }
+                }
+            }
+            expandedIds.retainAll(liveIds)
+        }
         // Decoded results are cached by path: ListAdapter rebinds every time the
         // list is submitted, and re-decoding a 1-2 MB PNG on the main thread on
         // each pass would stutter while the next image streams in.
@@ -482,9 +511,18 @@ class ChatAdapter(
         }
     }
 
+    override fun onCurrentListChanged(
+        previousList: MutableList<ChatMessage>,
+        currentList: MutableList<ChatMessage>,
+    ) {
+        super.onCurrentListChanged(previousList, currentList)
+        pruneExpandedDiagnosticsIds(expandedDiagnosticsIds, previousList, currentList)
+    }
+
     override fun onDetachedFromRecyclerView(recyclerView: RecyclerView) {
         super.onDetachedFromRecyclerView(recyclerView)
         clearActiveAiMessage()
+        expandedDiagnosticsIds.clear()
         activeDownloadHolder = null
         activeImageHolder = null
         activeImageId = -1L
