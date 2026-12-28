@@ -1,4 +1,4 @@
-// Pure-host unit tests for Hexagon contiguous Q8_0 -> Q8_0 copy solving and
+// Pure-host unit tests for Hexagon contiguous quantized copy solving and
 // safe htp_prepare_cpy_opnode failure handling (dual-HTP cpy_tensor_async).
 
 #include "ggml.h"
@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 
 // Minimal host stubs for symbols referenced by htp-kparams*.cpp
 int      opt_arch                       = 79;
@@ -221,6 +222,46 @@ static void test_q8_0_contiguous_success(const ggml_hexagon_session & sess) {
     }
 }
 
+static void test_quantized_kv_copies(const ggml_hexagon_session & sess) {
+    // The raw copy kernel counts whole quantization blocks, not scalar elements.
+    const struct {
+        ggml_type type;
+        int64_t   width;
+        uint32_t  blocks;
+        uint32_t  bytes_per_block;
+    } cases[] = {
+        { GGML_TYPE_Q4_0,   64, 8, 18 },
+        { GGML_TYPE_TQ4_0, 128, 4, 66 },
+        { GGML_TYPE_TQ3_0, 128, 4, 50 },
+    };
+    for (const auto & c : cases) {
+        const char * name = ggml_type_name(c.type);
+        ggml_tensor src = make_contig_tensor(c.type, c.width, 4);
+        ggml_tensor dst = make_contig_tensor(c.type, c.width, 4);
+        ggml_tensor fence = make_fence_sync_tensor();
+        for (bool fenced : { false, true }) {
+            htp_opnode node(HTP_OP_CPY);
+            bool skip_empty = true;
+            const uint32_t seq = fenced ? 42u : 0u;
+            const bool ok = htp_prepare_cpy_opnode(&sess, &src, &dst, fenced ? &fence : nullptr, seq, node, &skip_empty);
+            CHECK(ok && !skip_empty, "%s fenced=%d should prepare a copy", name, fenced);
+            if (!ok) {
+                continue;
+            }
+            const auto * kp = node.kparams<htp_copy_kernel_params>();
+            CHECK(node.opcode == (fenced ? HTP_OP_CPY_FENCE : HTP_OP_CPY), "%s fenced=%d wrong opcode", name, fenced);
+            CHECK(kp->kernel_type == HTP_COPY_KERNEL_1D_CONTIG, "%s should use 1D_CONTIG", name);
+            CHECK(kp->total_elems == c.blocks, "%s expected %u blocks, got %u", name, c.blocks, kp->total_elems);
+            CHECK(kp->src0_type_size == c.bytes_per_block && kp->dst_type_size == c.bytes_per_block,
+                  "%s expected %u bytes per block", name, c.bytes_per_block);
+            if (fenced) {
+                CHECK(node.node && node.node->src[1] && (uint32_t) node.node->op_params[0] == seq,
+                      "%s should preserve the fence and its sequence", name);
+            }
+        }
+    }
+}
+
 static void test_q8_0_and_unsupported_rejections(const ggml_hexagon_session & sess) {
     auto expect_reject = [&](const char * label, const ggml_tensor * src, ggml_tensor * dst,
                              const ggml_tensor * fence = nullptr) {
@@ -344,10 +385,13 @@ static void test_q8_0_and_unsupported_rejections(const ggml_hexagon_session & se
         expect_reject("Q8_0 -> F16",          &q8, &f16);
         expect_reject("F16 -> Q8_0",          &f16, &q8);
 
-        ggml_tensor q4_a = make_contig_tensor(GGML_TYPE_Q4_0, 64, 4);
-        ggml_tensor q4_b = make_contig_tensor(GGML_TYPE_Q4_0, 64, 4);
-        expect_reject("Q4_0 -> Q4_0 unfenced", &q4_a, &q4_b);
-        expect_reject("Q4_0 -> Q4_0 fenced",   &q4_a, &q4_b, &fence);
+        ggml_tensor q4 = make_contig_tensor(GGML_TYPE_Q4_0, 64, 4);
+        expect_reject("Q4_0 -> Q8_0 unfenced", &q4, &q8);
+        expect_reject("Q4_0 -> Q8_0 fenced",   &q4, &q8, &fence);
+        ggml_tensor tq3 = make_contig_tensor(GGML_TYPE_TQ3_0, 128, 4);
+        ggml_tensor tq4 = make_contig_tensor(GGML_TYPE_TQ4_0, 128, 4);
+        expect_reject("TQ3_0 -> TQ4_0 unfenced", &tq3, &tq4);
+        expect_reject("TQ3_0 -> TQ4_0 fenced",   &tq3, &tq4, &fence);
 
         ggml_tensor i64_a = make_contig_tensor(GGML_TYPE_I64, 16, 2);
         ggml_tensor i64_b = make_contig_tensor(GGML_TYPE_I64, 16, 2);
@@ -421,6 +465,7 @@ int main() {
     ggml_hexagon_session sess{};
 
     test_q8_0_contiguous_success(sess);
+    test_quantized_kv_copies(sess);
     test_q8_0_and_unsupported_rejections(sess);
     test_existing_copy_regressions(sess);
 
