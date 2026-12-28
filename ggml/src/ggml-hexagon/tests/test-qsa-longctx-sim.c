@@ -898,6 +898,11 @@ int main(int argc, char ** argv) {
         run_bulk4_get_rows_case("Bulk4_PerRow_F32_e1_b2048_k514_s16",  HTP_TYPE_F32, HTP_TYPE_I32, 1, 2048, 16,  514, 16);
         run_bulk4_get_rows_case("Bulk4_Shared_I32_r3_I64idx_s8",       HTP_TYPE_I32, HTP_TYPE_I64, 3,  256,  1,   64,  8);
         run_bulk4_get_rows_case("Bulk4_PerRow_I32_singleRow_decode",   HTP_TYPE_I32, HTP_TYPE_I32, 1, 2056,  1, 2051,  1);
+        run_bulk4_get_rows_case("Bulk4_PerRow_I32_e4_n2048_w514_s8",     HTP_TYPE_I32, HTP_TYPE_I32, 4, 2048,  8,  514,  8);
+        run_bulk4_get_rows_case("Bulk4_PerRow_I32_e1_n2056_w161_4way",   HTP_TYPE_I32, HTP_TYPE_I32, 1, 2056,  8,  161,  8);
+        run_bulk4_get_rows_case("Bulk4_1D_I32_r1_b8448_k16389_4way",     HTP_TYPE_I32, HTP_TYPE_I32, 1, 8448,  1, 16389, 1);
+        run_bulk4_get_rows_case("Bulk4_1D_I32_r4_b8448_k115136",         HTP_TYPE_I32, HTP_TYPE_I32, 4, 8448,  1, 115136, 1);
+        run_bulk4_get_rows_case("Bulk4_1D_I32_r4_b1024_k263168",         HTP_TYPE_I32, HTP_TYPE_I32, 4, 1024,  1, 263168, 1);
     }
 
     if (do_bench) {
@@ -909,6 +914,11 @@ int main(int argc, char ** argv) {
         run_mean_pool_case("BENCH_MeanPool_F16_D128_r8_b64",   HTP_TYPE_F16,  128, 512,  8, 64, 1);
         run_expand_add_case("BENCH_ExpandAdd_F16mask_4096_t1", HTP_TYPE_F16, 1024, 4096, 1, 1, 0);
         run_expand_add_case("BENCH_ExpandAdd_F32mask_4096_t4", HTP_TYPE_F32, 1024, 4096, 4, 1, 1);
+#if __HVX_ARCH__ >= 75
+        run_bulk4_get_rows_case("BENCH_Bulk4_1D_r4_b8448_k16384", HTP_TYPE_I32, HTP_TYPE_I32, 4, 8448, 1, 16384, 1);
+        run_bulk4_get_rows_case("BENCH_Bulk4_PerRow_e1_n2056_w2051_s16", HTP_TYPE_I32, HTP_TYPE_I32, 1, 2056, 16, 2051, 16);
+        run_bulk4_get_rows_case("BENCH_Bulk4_PerRow_e1_n8448_w514_s16", HTP_TYPE_F32, HTP_TYPE_I32, 1, 8448, 16, 514, 16);
+#endif
     }
 
     if (g_failures > 0) {

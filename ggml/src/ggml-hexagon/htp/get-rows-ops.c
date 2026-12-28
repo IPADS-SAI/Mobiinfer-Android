@@ -179,8 +179,125 @@ static void get_rows_thread_sametype(const htp_thread_t * th, unsigned int nth, 
 #define DMA_SAFE_CHUNK_SIZE 0x00F00000u
 #endif
 
+static inline uint32_t get_rows_vec_any_nz(HVX_Vector v) {
+    v = Q6_V_vor_VV(v, Q6_V_vror_VR(v, 64));
+    v = Q6_V_vor_VV(v, Q6_V_vror_VR(v, 32));
+    v = Q6_V_vor_VV(v, Q6_V_vror_VR(v, 16));
+    v = Q6_V_vor_VV(v, Q6_V_vror_VR(v,  8));
+    v = Q6_V_vor_VV(v, Q6_V_vror_VR(v,  4));
+    return (uint32_t) Q6_R_vextract_VR(v, 0) != 0u;
+}
+
+// HVX VTCM gather for 32-bit SAMETYPE I32/F32 rows (I32 indices, ne00 in {1, 4}).
+// Caller guarantees src_u/dst_u/idx_u are 128 B aligned, tmp_v holds 4 HVX vectors (512 B)
+// in VTCM, ne01 >= 1, and s0_row_bytes = ne01 * ne00 * 4 <= 2 MiB.
+static inline bool get_rows_bulk4_gather_hvx_i32(
+    HVX_Vector * restrict     tmp_v,
+    uint32_t * restrict       dst_u,
+    const uint32_t * restrict src_u,
+    const uint32_t * restrict idx_u,
+    uint32_t ne00,
+    uint32_t ne01,
+    uint32_t len,
+    uint32_t mu
+) {
+    const HVX_Vector v_lim  = Q6_V_vsplat_R((int32_t) (ne01 - 1u));
+    const HVX_Vector v_zero = Q6_V_vzero();
+    const HVX_Vector v_one  = Q6_V_vsplat_R(1);
+    HVX_Vector v_oob = v_zero;
+    uint32_t i = 0u;
+
+    if (ne00 == 4u) {
+        const HVX_Vector v_4  = Q6_V_vsplat_R(4);
+        const HVX_Vector v_8  = Q6_V_vsplat_R(8);
+        const HVX_Vector v_12 = Q6_V_vsplat_R(12);
+        for (; i + 32u <= len; i += 32u) {
+            const HVX_Vector     vr     = *(const HVX_Vector *) (idx_u + i);
+            const HVX_VectorPred q_oob  = Q6_Q_vcmp_gt_VuwVuw(vr, v_lim);
+            const HVX_Vector     v_safe = Q6_V_vmux_QVV(q_oob, v_zero, vr);
+            v_oob = Q6_V_vor_VV(v_oob, Q6_V_vmux_QVV(q_oob, v_one, v_zero));
+            const HVX_Vector v_off = Q6_Vw_vasl_VwR(v_safe, 4);
+            // vgather-bounds-ok: v_safe <= ne01-1 and s0_row_bytes <= 2 MiB (ne00*4=16 B/row)
+            Q6_vgather_ARMVw(tmp_v + 0, (size_t) src_u, mu, v_off);
+            Q6_vgather_ARMVw(tmp_v + 1, (size_t) src_u, mu, Q6_Vw_vadd_VwVw(v_off, v_4));
+            Q6_vgather_ARMVw(tmp_v + 2, (size_t) src_u, mu, Q6_Vw_vadd_VwVw(v_off, v_8));
+            Q6_vgather_ARMVw(tmp_v + 3, (size_t) src_u, mu, Q6_Vw_vadd_VwVw(v_off, v_12));
+            hvx_gather_sync(tmp_v + 3);
+            const HVX_Vector w0 = tmp_v[0];
+            const HVX_Vector w1 = tmp_v[1];
+            const HVX_Vector w2 = tmp_v[2];
+            const HVX_Vector w3 = tmp_v[3];
+            const HVX_VectorPair vp01 = Q6_W_vshuff_VVR(w1, w0, -4);
+            const HVX_VectorPair vp23 = Q6_W_vshuff_VVR(w3, w2, -4);
+            const HVX_VectorPair q01  = Q6_W_vshuff_VVR(Q6_V_lo_W(vp23), Q6_V_lo_W(vp01), -8);
+            const HVX_VectorPair q23  = Q6_W_vshuff_VVR(Q6_V_hi_W(vp23), Q6_V_hi_W(vp01), -8);
+            HVX_Vector * vd = (HVX_Vector *) (dst_u + (size_t) i * 4u);
+            vd[0] = Q6_V_lo_W(q01);
+            vd[1] = Q6_V_hi_W(q01);
+            vd[2] = Q6_V_lo_W(q23);
+            vd[3] = Q6_V_hi_W(q23);
+        }
+    } else {
+        // ne00 == 1u: batch up to 4 gathers in flight to hide VTCM gather latency
+        for (; i + 128u <= len; i += 128u) {
+            const HVX_Vector * vi = (const HVX_Vector *) (idx_u + i);
+            const HVX_Vector vr0 = vi[0], vr1 = vi[1], vr2 = vi[2], vr3 = vi[3];
+            const HVX_VectorPred q0 = Q6_Q_vcmp_gt_VuwVuw(vr0, v_lim);
+            const HVX_VectorPred q1 = Q6_Q_vcmp_gt_VuwVuw(vr1, v_lim);
+            const HVX_VectorPred q2 = Q6_Q_vcmp_gt_VuwVuw(vr2, v_lim);
+            const HVX_VectorPred q3 = Q6_Q_vcmp_gt_VuwVuw(vr3, v_lim);
+            const HVX_Vector s0 = Q6_V_vmux_QVV(q0, v_zero, vr0);
+            const HVX_Vector s1 = Q6_V_vmux_QVV(q1, v_zero, vr1);
+            const HVX_Vector s2 = Q6_V_vmux_QVV(q2, v_zero, vr2);
+            const HVX_Vector s3 = Q6_V_vmux_QVV(q3, v_zero, vr3);
+            v_oob = Q6_V_vor_VV(v_oob, Q6_V_vmux_QVV(q0, v_one, v_zero));
+            v_oob = Q6_V_vor_VV(v_oob, Q6_V_vmux_QVV(q1, v_one, v_zero));
+            v_oob = Q6_V_vor_VV(v_oob, Q6_V_vmux_QVV(q2, v_one, v_zero));
+            v_oob = Q6_V_vor_VV(v_oob, Q6_V_vmux_QVV(q3, v_one, v_zero));
+            // vgather-bounds-ok: s0..s3 <= ne01-1 and s0_row_bytes <= 2 MiB (ne00*4=4 B/row)
+            Q6_vgather_ARMVw(tmp_v + 0, (size_t) src_u, mu, Q6_Vw_vasl_VwR(s0, 2));
+            Q6_vgather_ARMVw(tmp_v + 1, (size_t) src_u, mu, Q6_Vw_vasl_VwR(s1, 2));
+            Q6_vgather_ARMVw(tmp_v + 2, (size_t) src_u, mu, Q6_Vw_vasl_VwR(s2, 2));
+            Q6_vgather_ARMVw(tmp_v + 3, (size_t) src_u, mu, Q6_Vw_vasl_VwR(s3, 2));
+            hvx_gather_sync(tmp_v + 3);
+            HVX_Vector * vd = (HVX_Vector *) (dst_u + i);
+            vd[0] = tmp_v[0];
+            vd[1] = tmp_v[1];
+            vd[2] = tmp_v[2];
+            vd[3] = tmp_v[3];
+        }
+        for (; i + 32u <= len; i += 32u) {
+            const HVX_Vector     vr     = *(const HVX_Vector *) (idx_u + i);
+            const HVX_VectorPred q_oob  = Q6_Q_vcmp_gt_VuwVuw(vr, v_lim);
+            const HVX_Vector     v_safe = Q6_V_vmux_QVV(q_oob, v_zero, vr);
+            v_oob = Q6_V_vor_VV(v_oob, Q6_V_vmux_QVV(q_oob, v_one, v_zero));
+            // vgather-bounds-ok: v_safe <= ne01-1 and s0_row_bytes <= 2 MiB (ne00*4=4 B/row)
+            Q6_vgather_ARMVw(tmp_v + 0, (size_t) src_u, mu, Q6_Vw_vasl_VwR(v_safe, 2));
+            hvx_gather_sync(tmp_v + 0);
+            *(HVX_Vector *) (dst_u + i) = tmp_v[0];
+        }
+    }
+
+    if (__builtin_expect(get_rows_vec_any_nz(v_oob) != 0u, 0)) {
+        return true;
+    }
+    for (; i < len; ++i) {
+        const uint32_t row = idx_u[i];
+        if (__builtin_expect(row >= ne01, 0)) {
+            return true;
+        }
+        const uint32_t * restrict sp = src_u + (size_t) row * ne00;
+        uint32_t * restrict       dp = dst_u + (size_t) i * ne00;
+        for (uint32_t e = 0; e < ne00; ++e) {
+            dp[e] = sp[e];
+        }
+    }
+    return false;
+}
+
 struct get_rows_bulk4_context {
     struct htp_ops_context * octx;
+    uint8_t * vtcm_tmp;      // n_hvx * 512 B at VTCM offset 0 (NULL when scalar)
     uint8_t * vtcm_table;    // non-NULL iff shared table (ne02 == 1)
     uint8_t * vtcm_threads;
     uint32_t  ne00;
@@ -195,6 +312,7 @@ struct get_rows_bulk4_context {
     size_t    dst_slot_bytes;
     size_t    hvx_stride_bytes;
     bool      is_i64;
+    bool      use_hvx_vgather;
     atomic_uint oob_flag;
 };
 
@@ -262,7 +380,13 @@ static void get_rows_thread_bulk4(const htp_thread_t * th, unsigned int nth, uns
         const uint8_t * restrict  idx_b = v_s1[s];
         bool oob = false;
 
-        if (!is_i64) {
+        const bool use_hvx_vgather = bctx->use_hvx_vgather;
+        HVX_Vector * tmp_v = use_hvx_vgather ? (HVX_Vector *) (bctx->vtcm_tmp + (size_t) ith * 512u) : NULL;
+
+        if (use_hvx_vgather) {
+            oob = get_rows_bulk4_gather_hvx_i32(tmp_v, dst_u, src_u, (const uint32_t *) idx_b,
+                                                ne00, ne01, ne10, bctx->s0_row_bytes - 1u);
+        } else if (!is_i64) {
             const uint32_t * restrict idx_u = (const uint32_t *) idx_b;
             if (ne00 == 1u) {
                 for (uint32_t i = 0; i < ne10; ++i) {
@@ -327,7 +451,137 @@ static void get_rows_thread_bulk4(const htp_thread_t * th, unsigned int nth, uns
     dma_queue_flush(dma_q);
 }
 
+struct get_rows_bulk4_1d_context {
+    struct htp_ops_context * octx;
+    uint8_t * vtcm_tmp;     // n_hvx * 512 B at VTCM offset 0 (NULL when scalar)
+    uint8_t * vtcm_table;   // shared table (ne02 == 1)
+    uint8_t * vtcm_threads;
+    uint32_t  ne00;
+    uint32_t  ne01;
+    uint32_t  ne10;
+    uint32_t  tile_n;       // chunk length in indices, multiple of 32
+    uint32_t  elem_size;    // 4 (I32) or 8 (I64)
+    uint32_t  s0_row_bytes;
+    size_t    s1_slot_bytes;
+    size_t    dst_slot_bytes;
+    size_t    hvx_stride_bytes;
+    bool      is_i64;
+    bool      use_hvx_vgather;
+    atomic_uint oob_flag;
+};
 
+// Multi-threaded ne10-chunked fast path for shared-table (ne02==1, ne11==1) SAMETYPE I32/F32 GET_ROWS.
+// Fixes two defects in bulk4: (1) bulk_n_hvx=min(ne11,n_hvx) dropped ne11==1 to 1/8 threads with
+// uncached scalar VTCM loads (~8x slower than 8T fallback on SM8850), and (2) unchunked double-buffered
+// s1/dst exceeded 7.5 MiB VTCM for ne10>=200K. Uses HVX Q6_vgather_ARMVw for I32 ne00 in {1,4} when
+// s0_row_bytes <= 2 MiB (vgather-bounds-ok), and chunked multi-thread scalar gather otherwise.
+static void get_rows_thread_bulk4_1d(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
+    struct get_rows_bulk4_1d_context * bctx = (struct get_rows_bulk4_1d_context *) data;
+    struct htp_ops_context           * octx = bctx->octx;
+
+    const uint32_t ne00      = bctx->ne00;
+    const uint32_t ne01      = bctx->ne01;
+    const uint32_t ne10      = bctx->ne10;
+    const uint32_t tile_n    = bctx->tile_n;
+    const uint32_t elem_size = bctx->elem_size;
+    const uint32_t row_bytes = ne00 * 4u;
+
+    const uint32_t n_vec32     = (ne10 + 31u) >> 5;
+    const uint32_t v32_per_hvx = (n_vec32 + nth - 1u) / nth;
+    const uint32_t i0          = (v32_per_hvx * ith) << 5;
+    if (i0 >= ne10) {
+        return;
+    }
+    const uint32_t i1       = MIN(i0 + (v32_per_hvx << 5), ne10);
+    const uint32_t n_rows   = i1 - i0;
+    const uint32_t n_chunks = (n_rows + tile_n - 1u) / tile_n;
+
+    dma_queue * dma_q = th->dma_q;
+    uint8_t * hbase    = bctx->vtcm_threads + (size_t) ith * bctx->hvx_stride_bytes;
+    uint8_t * v_s1[2]  = { hbase, hbase + bctx->s1_slot_bytes };
+    uint8_t * v_dst[2] = {
+        hbase + 2u * bctx->s1_slot_bytes,
+        hbase + 2u * bctx->s1_slot_bytes + bctx->dst_slot_bytes
+    };
+
+    const dma_addr_t src1_base = octx->src[1]->data + (uint64_t) i0 * elem_size;
+    const dma_addr_t dst_base  = octx->dst->data    + (uint64_t) i0 * row_bytes;
+    const uint32_t * restrict src_u = (const uint32_t *) bctx->vtcm_table;
+    const bool is_i64          = bctx->is_i64;
+    const bool use_hvx_vgather = bctx->use_hvx_vgather;
+
+    HVX_Vector * tmp_v = use_hvx_vgather ? (HVX_Vector *) (bctx->vtcm_tmp + (size_t) ith * 512u) : NULL;
+    const uint32_t mu  = bctx->s0_row_bytes - 1u;
+
+    // Prologue: prefetch up to 2 index chunks
+    for (uint32_t p = 0; p < n_chunks && p < 2u; ++p) {
+        const uint32_t off   = p * tile_n;
+        const uint32_t c_len = MIN(tile_n, n_rows - off);
+        const uint32_t s1_b  = c_len * elem_size;
+        dma_queue_push(dma_q, dma_make_data(v_s1[p], src1_base + (uint64_t) off * elem_size),
+                       bctx->s1_slot_bytes, s1_b, s1_b, 1);
+    }
+
+    for (uint32_t k = 0; k < n_chunks; ++k) {
+        const uint32_t s     = k & 1u;
+        const uint32_t off   = k * tile_n;
+        const uint32_t c_len = MIN(tile_n, n_rows - off);
+
+        if (k >= 2u) {
+            dma_queue_pop(dma_q); // wait for W_{k-2}, freeing v_dst[s]
+        }
+        dma_queue_pop(dma_q);     // wait for R_k, filling v_s1[s]
+
+        uint32_t * restrict dst_u = (uint32_t *) v_dst[s];
+        bool oob = false;
+
+        if (use_hvx_vgather) {
+            oob = get_rows_bulk4_gather_hvx_i32(tmp_v, dst_u, src_u, (const uint32_t *) v_s1[s],
+                                                ne00, ne01, c_len, mu);
+        } else if (!is_i64) {
+            const uint32_t * restrict idx_u = (const uint32_t *) v_s1[s];
+            for (uint32_t i = 0; i < c_len; ++i) {
+                const uint32_t row = idx_u[i];
+                if (__builtin_expect(row >= ne01, 0)) { oob = true; break; }
+                const uint32_t * restrict sp = src_u + (size_t) row * ne00;
+                uint32_t * restrict       dp = dst_u + (size_t) i * ne00;
+                for (uint32_t e = 0; e < ne00; ++e) {
+                    dp[e] = sp[e];
+                }
+            }
+        } else {
+            const uint64_t * restrict idx_u = (const uint64_t *) v_s1[s];
+            for (uint32_t i = 0; i < c_len; ++i) {
+                const uint64_t row = idx_u[i];
+                if (__builtin_expect(row >= (uint64_t) ne01, 0)) { oob = true; break; }
+                const uint32_t * restrict sp = src_u + (size_t) row * ne00;
+                uint32_t * restrict       dp = dst_u + (size_t) i * ne00;
+                for (uint32_t e = 0; e < ne00; ++e) {
+                    dp[e] = sp[e];
+                }
+            }
+        }
+
+        if (__builtin_expect(oob, 0)) {
+            atomic_store_explicit(&bctx->oob_flag, 1u, memory_order_relaxed);
+            break;
+        }
+
+        const uint32_t dst_b = c_len * row_bytes;
+        dma_queue_push(dma_q, dma_make_data(dst_base + (uint64_t) off * row_bytes, v_dst[s]),
+                       dst_b, bctx->dst_slot_bytes, dst_b, 1);
+
+        if (k + 2u < n_chunks) {
+            const uint32_t p_off = (k + 2u) * tile_n;
+            const uint32_t p_len = MIN(tile_n, n_rows - p_off);
+            const uint32_t p_b   = p_len * elem_size;
+            dma_queue_push(dma_q, dma_make_data(v_s1[s], src1_base + (uint64_t) p_off * elem_size),
+                           bctx->s1_slot_bytes, p_b, p_b, 1);
+        }
+    }
+
+    dma_queue_flush(dma_q);
+}
 
 struct get_rows_flat_task {
     dma_addr_t src0_data;
@@ -3013,28 +3267,125 @@ int op_get_rows(struct htp_ops_context * octx) {
             const uint64_t s0_row_bytes64  = (uint64_t) ne01 * ne00 * 4u;
             const uint64_t s1_row_bytes64  = (uint64_t) ne10 * elem_size;
             const uint64_t dst_row_bytes64 = (uint64_t) ne10 * ne00 * 4u;
+            const bool     shared          = (ne02 == 1u);
+
+            // Multi-threaded ne10-chunked path for shared-table ne11==1 (fixes bulk4 1T slowdown
+            // and VTCM overflow when ne10>=200K, using HVX Q6_vgather_ARMVw for I32 ne00 in {1,4}).
+            if (shared && ne11 == 1u && ne10 >= 128u && s0_row_bytes64 <= DMA_MAX_2D_ROW_SIZE) {
+                const size_t   table_al        = hex_round_up((size_t) s0_row_bytes64, 256u);
+                const bool     hvx_ok_base     = (grctx.idx_type == HTP_TYPE_I32) &&
+                                                 (ne00 == 1u || ne00 == 4u) &&
+                                                 (s0_row_bytes64 <= (2u << 20));
+                const uint32_t max_hvx_1d      = MIN(n_hvx, (ne10 + 127u) / 128u);
+                uint32_t       bulk_n_hvx      = max_hvx_1d;
+                uint32_t       tile_n          = 4096u;
+                size_t         tmp_all         = 0u;
+                size_t         s1_slot_bytes   = 0u;
+                size_t         dst_slot_bytes  = 0u;
+                size_t         hvx_stride      = 0u;
+                bool           use_hvx_vgather = false;
+                bool           fit_1d          = false;
+
+                while (bulk_n_hvx >= 1u && !fit_1d) {
+                    tile_n = 4096u;
+                    while (tile_n >= 256u) {
+                        const uint64_t c_s1_b  = (uint64_t) tile_n * elem_size;
+                        const uint64_t c_dst_b = (uint64_t) tile_n * ne00 * 4u;
+                        if (c_s1_b <= DMA_MAX_2D_ROW_SIZE && c_dst_b <= DMA_MAX_2D_ROW_SIZE) {
+                            s1_slot_bytes   = hex_round_up((size_t) c_s1_b, 256u);
+                            dst_slot_bytes  = hex_round_up((size_t) c_dst_b, 256u);
+                            hvx_stride      = 2u * s1_slot_bytes + 2u * dst_slot_bytes;
+                            tmp_all         = hvx_ok_base ? (size_t) bulk_n_hvx * 512u : 0u;
+                            use_hvx_vgather = hvx_ok_base && (tmp_all + table_al <= (2u << 20));
+                            if (!use_hvx_vgather) {
+                                tmp_all = 0u;
+                            }
+                            if (tmp_all + table_al + (size_t) bulk_n_hvx * hvx_stride <= octx->ctx->vtcm_size) {
+                                fit_1d = true;
+                                break;
+                            }
+                        }
+                        tile_n >>= 1;
+                    }
+                    if (!fit_1d) {
+                        bulk_n_hvx--;
+                    }
+                }
+
+                if (fit_1d) {
+                    struct get_rows_bulk4_1d_context b1ctx;
+                    b1ctx.octx             = octx;
+                    b1ctx.vtcm_tmp         = use_hvx_vgather ? grctx.vtcm_base : NULL;
+                    b1ctx.vtcm_table       = grctx.vtcm_base + tmp_all;
+                    b1ctx.vtcm_threads     = b1ctx.vtcm_table + table_al;
+                    b1ctx.ne00             = ne00;
+                    b1ctx.ne01             = ne01;
+                    b1ctx.ne10             = ne10;
+                    b1ctx.tile_n           = tile_n;
+                    b1ctx.elem_size        = elem_size;
+                    b1ctx.s0_row_bytes     = (uint32_t) s0_row_bytes64;
+                    b1ctx.s1_slot_bytes    = s1_slot_bytes;
+                    b1ctx.dst_slot_bytes   = dst_slot_bytes;
+                    b1ctx.hvx_stride_bytes = hvx_stride;
+                    b1ctx.is_i64           = (grctx.idx_type == HTP_TYPE_I64);
+                    b1ctx.use_hvx_vgather  = use_hvx_vgather;
+                    atomic_init(&b1ctx.oob_flag, 0u);
+
+                    dma_queue * dma0 = octx->ctx->dma[0];
+                    dma_queue_push(dma0, dma_make_data(b1ctx.vtcm_table, octx->src[0]->data),
+                                   b1ctx.s0_row_bytes, b1ctx.s0_row_bytes, b1ctx.s0_row_bytes, 1);
+                    dma_queue_pop(dma0);
+
+                    work_queue_run(octx->ctx->hvx_queue, get_rows_thread_bulk4_1d, &b1ctx, bulk_n_hvx);
+                    if (__builtin_expect(atomic_load_explicit(&b1ctx.oob_flag, memory_order_relaxed) != 0u, 0)) {
+                        FARF(ERROR, "get-rows: out-of-bounds row index (ne01=%u, total_tasks=%u)\n",
+                             octx->src[0]->ne[1], total_tasks);
+                        return HTP_STATUS_INVAL_PARAMS;
+                    }
+                    return HTP_STATUS_OK;
+                }
+            }
+
             if (s0_row_bytes64 <= DMA_MAX_2D_ROW_SIZE &&
                 s1_row_bytes64 <= DMA_MAX_2D_ROW_SIZE &&
                 dst_row_bytes64 <= DMA_MAX_2D_ROW_SIZE) {
-                const bool   shared         = (ne02 == 1u);
                 const size_t table_al       = shared ? hex_round_up((size_t) s0_row_bytes64, 256u) : 0u;
                 const size_t s0_slot_bytes  = shared ? 0u : hex_round_up((size_t) s0_row_bytes64, 256u);
                 const size_t s1_slot_bytes  = hex_round_up((size_t) s1_row_bytes64, 256u);
                 const size_t dst_slot_bytes = hex_round_up((size_t) dst_row_bytes64, 256u);
                 const size_t hvx_stride     = 2u * s1_slot_bytes + 2u * dst_slot_bytes + 2u * s0_slot_bytes;
+                const bool   hvx_ok_base    = (grctx.idx_type == HTP_TYPE_I32) &&
+                                              (ne00 == 1u || ne00 == 4u) &&
+                                              (s0_row_bytes64 <= (2u << 20)) &&
+                                              (!shared || table_al <= (2u << 20));
 
-                uint32_t bulk_n_hvx = (ne11 < n_hvx) ? ne11 : n_hvx;
-                while (bulk_n_hvx > 1u &&
-                       table_al + (size_t) bulk_n_hvx * hvx_stride > octx->ctx->vtcm_size) {
+                uint32_t bulk_n_hvx      = (ne11 < n_hvx) ? ne11 : n_hvx;
+                bool     use_hvx_vgather = false;
+                size_t   tmp_all         = 0u;
+                while (bulk_n_hvx >= 1u) {
+                    tmp_all         = hvx_ok_base ? (size_t) bulk_n_hvx * 512u : 0u;
+                    use_hvx_vgather = hvx_ok_base && (!shared || tmp_all + table_al <= (2u << 20));
+                    if (!use_hvx_vgather) {
+                        tmp_all = 0u;
+                    }
+                    if (tmp_all + table_al + (size_t) bulk_n_hvx * hvx_stride <= octx->ctx->vtcm_size) {
+                        break;
+                    }
+                    if (use_hvx_vgather && table_al + (size_t) bulk_n_hvx * hvx_stride <= octx->ctx->vtcm_size) {
+                        use_hvx_vgather = false;
+                        tmp_all         = 0u;
+                        break;
+                    }
                     bulk_n_hvx--;
                 }
 
                 if (bulk_n_hvx >= 1u &&
-                    table_al + (size_t) bulk_n_hvx * hvx_stride <= octx->ctx->vtcm_size) {
+                    tmp_all + table_al + (size_t) bulk_n_hvx * hvx_stride <= octx->ctx->vtcm_size) {
                     struct get_rows_bulk4_context bctx;
                     bctx.octx             = octx;
-                    bctx.vtcm_table       = shared ? grctx.vtcm_base : NULL;
-                    bctx.vtcm_threads     = grctx.vtcm_base + table_al;
+                    bctx.vtcm_tmp         = use_hvx_vgather ? grctx.vtcm_base : NULL;
+                    bctx.vtcm_table       = shared ? (grctx.vtcm_base + tmp_all) : NULL;
+                    bctx.vtcm_threads     = grctx.vtcm_base + tmp_all + table_al;
                     bctx.ne00             = ne00;
                     bctx.ne01             = ne01;
                     bctx.ne10             = ne10;
@@ -3047,6 +3398,7 @@ int op_get_rows(struct htp_ops_context * octx) {
                     bctx.dst_slot_bytes   = dst_slot_bytes;
                     bctx.hvx_stride_bytes = hvx_stride;
                     bctx.is_i64           = (grctx.idx_type == HTP_TYPE_I64);
+                    bctx.use_hvx_vgather  = use_hvx_vgather;
                     atomic_init(&bctx.oob_flag, 0u);
 
                     if (shared) {
