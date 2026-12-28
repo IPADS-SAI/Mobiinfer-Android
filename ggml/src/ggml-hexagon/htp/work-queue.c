@@ -129,10 +129,13 @@ bool work_queue_run(work_queue_t q, work_queue_func_t func, void * data, unsigne
 
     atomic_fetch_sub_explicit(&task->barrier, 1, memory_order_release);
 
-    while (atomic_load_explicit(&task->barrier, memory_order_relaxed) > 0) {
+    // Acquire the last worker's release directly so host race detectors
+    // can track when the caller may reuse the task and its arguments.
+    while (atomic_load_explicit(&task->barrier, memory_order_acquire) > 0) {
         hex_pause();
     }
 
+    // Hexagon lowers the acquire load to memw. Keep the DSP barrier.
     atomic_thread_fence(memory_order_acquire);
 
     atomic_store_explicit(&q->idx_read, (ir + 1) & q->idx_mask, memory_order_relaxed);
