@@ -2,7 +2,10 @@ package com.mobiinfer.demo
 
 import android.graphics.Picture
 import android.text.Spanned
+import android.view.View
 import android.widget.TextView
+import com.mobiinfer.demo.math.LatexMathSpan
+import com.mobiinfer.demo.math.MarkdownMathPlugin
 import io.noties.markwon.Markwon
 import io.noties.markwon.ext.tables.TableRowSpan
 
@@ -65,9 +68,61 @@ object MarkdownTablePrewarmer {
         textView: TextView,
         markdown: String,
     ) {
-        val spanned = markwon.toMarkdown(markdown)
+        val maxMathWidth = resolveMathMaxWidthPx(textView)
+        val spanned = MarkdownMathPlugin.withRenderMaxWidth(maxMathWidth) {
+            markwon.toMarkdown(markdown)
+        }
+        configureMathSpanMaxWidths(spanned, maxMathWidth)
         prewarmTableRowSpans(spanned, textView)
         markwon.setParsedMarkdown(textView, spanned)
+    }
+
+    internal fun resolveMathMaxWidthPx(
+        layoutWidth: Int,
+        viewWidth: Int,
+        parentWidth: Int,
+        displayWidthPx: Int,
+        totalPaddingLeft: Int,
+        totalPaddingRight: Int,
+    ): Int {
+        val direct = resolveTargetWidthPx(
+            layoutWidth = layoutWidth,
+            viewWidth = viewWidth,
+            totalPaddingLeft = totalPaddingLeft,
+            totalPaddingRight = totalPaddingRight,
+        )
+        val baseWidth = when {
+            direct != null -> direct
+            parentWidth - totalPaddingLeft - totalPaddingRight >= MIN_PREWARM_WIDTH_PX ->
+                parentWidth - totalPaddingLeft - totalPaddingRight
+            displayWidthPx > 0 ->
+                (displayWidthPx * 0.80f).toInt() - totalPaddingLeft - totalPaddingRight
+            else -> return 0
+        }
+        return (baseWidth * 0.96f).toInt().coerceAtLeast(MIN_PREWARM_WIDTH_PX)
+    }
+
+    private fun resolveMathMaxWidthPx(textView: TextView): Int =
+        resolveMathMaxWidthPx(
+            layoutWidth = textView.layout?.width ?: 0,
+            viewWidth = textView.width,
+            parentWidth = (textView.parent as? View)?.width ?: 0,
+            displayWidthPx = textView.resources?.displayMetrics?.widthPixels ?: 0,
+            totalPaddingLeft = textView.totalPaddingLeft,
+            totalPaddingRight = textView.totalPaddingRight,
+        )
+
+    /**
+     * Bounds [LatexMathSpan] layout width to the [TextView]'s content width so wide
+     * display equations scale down cleanly instead of clipping off the right edge.
+     */
+    internal fun configureMathSpanMaxWidths(spanned: Spanned, maxMathWidth: Int) {
+        if (maxMathWidth <= 0) return
+        val spans = spanned.getSpans(0, spanned.length, LatexMathSpan::class.java)
+        if (spans.isNullOrEmpty()) return
+        for (span in spans) {
+            span.setMaxWidthPx(maxMathWidth)
+        }
     }
 
     /**

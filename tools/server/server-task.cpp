@@ -2050,6 +2050,23 @@ json server_task_result_kv_flash_offload::to_json() {
 }
 
 //
+// server_task_result_reset_conversation
+//
+
+json server_task_result_reset_conversation::to_json() {
+    return json {
+        { "success",                      ok },
+        { "skipped_busy",                 skipped_busy },
+        { "mmproj_unloaded",              mmproj_unloaded },
+        { "erased_tokens",                erased_tokens },
+        { "cleared_checkpoints",          cleared_checkpoints },
+        { "cleared_prompt_cache_entries", cleared_prompt_cache_entries },
+        { "kv_trimmed_bytes",             kv_trimmed_bytes },
+        { "moe_freed_bytes",              moe_freed_bytes },
+    };
+}
+
+//
 // server_prompt_cache
 //
 size_t server_prompt_cache::size() const {

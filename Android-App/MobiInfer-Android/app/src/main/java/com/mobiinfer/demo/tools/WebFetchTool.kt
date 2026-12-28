@@ -229,14 +229,10 @@ class WebFetchTool(
         val rawMaxChars = parsed["max_chars"] ?: parsed["maxOutputChars"]
         val maxOutputChars = when (rawMaxChars) {
             null -> config.defaultMaxOutputChars
-            is Number -> {
-                val asDouble = rawMaxChars.toDouble()
-                if (!asDouble.isFinite() || asDouble < 1.0) return null
-                if (asDouble >= config.maxOutputCharsCap.toDouble()) {
-                    config.maxOutputCharsCap
-                } else {
-                    asDouble.toInt().coerceIn(1, config.maxOutputCharsCap)
-                }
+            is Number -> parseBoundedMaxChars(rawMaxChars.toDouble()) ?: return null
+            is String -> {
+                val asDouble = rawMaxChars.trim().toDoubleOrNull() ?: return null
+                parseBoundedMaxChars(asDouble) ?: return null
             }
             else -> return null
         }
@@ -245,6 +241,15 @@ class WebFetchTool(
             url = rawUrl,
             maxOutputChars = maxOutputChars,
         )
+    }
+
+    private fun parseBoundedMaxChars(asDouble: Double): Int? {
+        if (!asDouble.isFinite() || asDouble < 1.0) return null
+        return if (asDouble >= config.maxOutputCharsCap.toDouble()) {
+            config.maxOutputCharsCap
+        } else {
+            asDouble.toInt().coerceIn(1, config.maxOutputCharsCap)
+        }
     }
 
     private fun processResponse(

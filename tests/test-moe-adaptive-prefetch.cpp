@@ -833,6 +833,60 @@ static void test_high_precision_pf_retention_and_severe_cold_wake() {
     EXPECT_EQ(ctrl.effective_depth(), 4);
 }
 
+static void test_graph_flip_hysteresis_and_dwell_cooldown() {
+    llama_moe::adaptive_lookahead_config cfg;
+
+    // 1. Wide 5.0 pp deadband (enter 0 at >= 95.0% self-hit vs exit 0 at <= 90.0% hit):
+    //    noisy prose fluctuating between 90.5% and 94.5% hit rate must trigger ZERO graph flips.
+    {
+        llama_moe::adaptive_lookahead_controller ctrl;
+        ctrl.configure(4, cfg);
+        for (int i = 0; i < 4; ++i) {
+            ctrl.observe_decode_step(make_sample(1200, 36, 10, 2, /*res_slots=*/192, 256)); // 96.8% self-hit -> 0
+        }
+        EXPECT_EQ(ctrl.effective_depth(), 0);
+        uint64_t flips = 0;
+        for (int step = 0; step < 120; ++step) {
+            // Alternating 90.8% hit (9.2% miss < 10.0%) and 94.2% hit (5.8% miss)
+            const uint32_t misses = (step % 4 < 2) ? 110u : 70u;
+            const auto dec = ctrl.observe_decode_step(make_sample(1200, misses, 0, 0, /*res_slots=*/192, 256));
+            if (dec.changed && ((dec.prev_depth == 0) != (dec.new_depth == 0))) {
+                ++flips;
+            }
+        }
+        EXPECT_EQ(flips, 0);
+        EXPECT_EQ(ctrl.effective_depth(), 0);
+    }
+
+    // 2. Adversarial 500-step alternating 96.5% / 88.0% workload (historically caused >100
+    //    4<->0 HTP graph_flip=1 rebuilds): dwell cooldown + exponential backoff must keep
+    //    graph flips <= 12 (>90% reduction vs legacy ~121 flips).
+    {
+        llama_moe::adaptive_lookahead_controller ctrl;
+        ctrl.configure(16, cfg);
+        uint64_t graph_flips = 0;
+        for (int step = 0; step < 500; ++step) {
+            const bool warm_burst = ((step / 6) % 2) == 0;
+            const uint32_t misses = warm_burst ? 42u : 144u; // 96.5% vs 88.0% hit
+            const uint32_t pf_pub = ctrl.effective_depth() > 0 ? 20u : 0u;
+            const uint32_t pf_use = ctrl.effective_depth() > 0 ? 4u  : 0u;
+            const auto dec = ctrl.observe_decode_step(make_sample(1200, misses, pf_pub, pf_use, /*res_slots=*/192, 256));
+            if (dec.changed && ((dec.prev_depth == 0) != (dec.new_depth == 0))) {
+                ++graph_flips;
+            }
+        }
+        EXPECT_TRUE(graph_flips <= 12);
+
+        // Long prefill resets exponential dwell backoff so a new prompt converges promptly.
+        ctrl.on_prefill(512, 8);
+        EXPECT_EQ(ctrl.effective_depth(), 16);
+        for (int i = 0; i < 4; ++i) ctrl.observe_decode_step(make_sample(1200, 36, 400, 80, /*res_slots=*/192, 256));
+        EXPECT_EQ(ctrl.effective_depth(), 4);
+        for (int i = 0; i < 4; ++i) ctrl.observe_decode_step(make_sample(1200, 36, 20, 4, /*res_slots=*/192, 256));
+        EXPECT_EQ(ctrl.effective_depth(), 0);
+    }
+}
+
 int main() {
     test_cold_stays_deep();
     test_warm_high_residency_steps_16_to_4_to_0();
@@ -851,6 +905,7 @@ int main() {
     test_configure_initial_residency_and_zero_pub_guard();
     test_phase_b_demand_gate_concurrency_and_unwind();
     test_high_precision_pf_retention_and_severe_cold_wake();
+    test_graph_flip_hysteresis_and_dwell_cooldown();
 
     if (g_failures == 0) {
         std::printf("ALL test-moe-adaptive-prefetch checks PASSED\n");

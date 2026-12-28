@@ -192,6 +192,14 @@ class MainActivity : AppCompatActivity() {
         ChatExportCoordinator(this)
     }
 
+    private val rolePresetSheetControllerDelegate: Lazy<RolePresetSheetController> = lazy {
+        RolePresetSheetController(
+            activity = this,
+            onActiveRoleChanged = ::handleActiveRoleChanged,
+        )
+    }
+    private val rolePresetSheetController: RolePresetSheetController by rolePresetSheetControllerDelegate
+
     private val agentToolsCoordinatorDelegate = lazy {
         AgentToolsCoordinator(
             activity = this,
@@ -365,6 +373,7 @@ class MainActivity : AppCompatActivity() {
             onRefreshSendButtonState = ::refreshSendButtonState,
             onScrollToBottom = { scrollToBottom() },
             onPersistConversation = ::persistCurrentConversation,
+            onPrepareFirstTurnContextIfNeeded = ::prepareFirstTurnContextBeforeImagePrefill,
             onSendPrompt = { userMsg, userMessageAlreadyAdded, attachedDoc, promptOverride ->
                 sendPrompt(
                     userMsg = userMsg,
@@ -395,6 +404,8 @@ class MainActivity : AppCompatActivity() {
             engineProvider = { engine },
             nextMessageId = { messageIdCounter++ },
             contextRefreshJobProvider = { contextRefreshJob },
+            isPendingRestore = { pendingRestore },
+            onClearPendingRestore = { pendingRestore = false },
             isImageMode = ::isImageMode,
             isBusy = ::isBusy,
             onEnableInput = ::enableInput,
@@ -631,6 +642,12 @@ class MainActivity : AppCompatActivity() {
             openFreshDraft()
         }
 
+        lifecycleScope.launch {
+            HtpLifecycleDefenseManager.thermalUnloadEvents.collect {
+                if (isDestroyed || isFinishing) return@collect
+                handleForegroundThermalUnload()
+            }
+        }
         setupClickListeners()
         initEngine()
 
@@ -732,6 +749,10 @@ class MainActivity : AppCompatActivity() {
         }
         drawerLayout = findViewById(R.id.drawer_layout)
         recyclerConversations = findViewById(R.id.recycler_conversations)
+        rolePresetSheetController.bindDrawerViews(
+            icon = findViewById(R.id.iv_drawer_role_icon),
+            badge = findViewById(R.id.tv_drawer_active_role),
+        )
     }
 
     private fun showLoading(show: Boolean, textRes: Int = R.string.status_loading) {
@@ -745,7 +766,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun setupRecyclerView() {
         chatAdapter = ChatAdapter(
-            MarkdownRenderer.create(this),
+            markwon = MarkdownRenderer.create(this),
+            streamingMarkwon = MarkdownRenderer.createStreaming(this),
             onStreamingRender = ::followStreamingIfAtBottom,
         )
         lifecycleScope.launch {
@@ -753,9 +775,12 @@ class MainActivity : AppCompatActivity() {
                 LlamaEngine.backendProbedFlow,
                 LlamaEngine.htpLoadRejectedFlow,
                 LlamaEngine.htpProbeCrashedFallbackFlow,
-            ) { _, _, _ -> Unit }.collect {
+            ) { probed, _, _ -> probed }.collect { probed ->
                 val index = chatAdapter.currentList.indexOfFirst { it is ChatMessage.WelcomeCard }
                 if (index >= 0) chatAdapter.notifyItemChanged(index)
+                if (probed) {
+                    deviceCompatibilityNotices.maybeShowNotices()
+                }
             }
         }
         chatAdapter.setOnStopClick {
@@ -808,7 +833,24 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        recyclerChat.layoutManager = LinearLayoutManager(this)
+        // Prevent focused selectable TextViews inside chat bubbles from hijacking
+        // RecyclerView scroll position via bringPointIntoView() during token updates.
+        recyclerChat.layoutManager = object : LinearLayoutManager(this) {
+            override fun requestChildRectangleOnScreen(
+                parent: RecyclerView,
+                child: View,
+                rect: android.graphics.Rect,
+                immediate: Boolean,
+                focusedChildVisible: Boolean,
+            ): Boolean = false
+
+            override fun requestChildRectangleOnScreen(
+                parent: RecyclerView,
+                child: View,
+                rect: android.graphics.Rect,
+                immediate: Boolean,
+            ): Boolean = false
+        }
         recyclerChat.adapter = chatAdapter
         (recyclerChat.itemAnimator as? androidx.recyclerview.widget.SimpleItemAnimator)?.supportsChangeAnimations = false
         scrollAnchorController.attachScrollListener(recyclerChat)
@@ -1071,9 +1113,34 @@ class MainActivity : AppCompatActivity() {
         drawerLayout.closeDrawers()
     }
 
+    private suspend fun prepareFirstTurnContextBeforeImagePrefill() {
+        val pendingRefresh = withContext(Dispatchers.Main) { contextRefreshJob }
+        pendingRefresh?.join()
+        if (!::engine.isInitialized || !engine.isReady) return
+        val (isFirstUserTurn, wasPendingRestore) = withContext(Dispatchers.Main) {
+            (messages.count { it is ChatMessage.UserMessage } <= 1) to pendingRestore
+        }
+        val needsReset = ChatPromptExecutionCoordinator.shouldResetContextBeforeFirstTurn(
+            isFirstUserTurn = isFirstUserTurn,
+            resetStatsForTextOnlyTurn = true,
+            appliedSystemPrompt = engine.appliedSystemPrompt,
+            expectedSystemPrompt = expectedChatSystemPrompt(),
+            hasCommittedTurns = engine.hasCommittedConversationTurns,
+            pendingRestore = wasPendingRestore,
+        )
+        if (!needsReset) return
+        val toolEnabled = LlamaEngine.isImageToolEnabled(applicationContext)
+        if (agentToolsCoordinator.isAnyToolEnabled()) {
+            agentToolsCoordinator.syncAndDiscoverEnabledMcpServers()
+        }
+        val toolSchemas = agentToolsCoordinator.composeToolSchemasJson(toolEnabled)
+        engine.resetContextWithSystemPrompt(chatSystemPrompt(), toolEnabled, toolSchemas)
+        withContext(Dispatchers.Main) { pendingRestore = false }
+    }
+
     private fun clearEngineContext() {
-        if (!::engine.isInitialized ||
-            engine.state.value !is LlamaState.ModelReady ||
+        if (!::engine.isInitialized) return
+        if (engine.state.value !is LlamaState.ModelReady ||
             !MainActivityLifecycleGuard.shouldRunObserverContextSync(
                 engineIsReady = engine.isReady,
                 engineLoadedModelId = loadedModelId,
@@ -1084,28 +1151,37 @@ class MainActivity : AppCompatActivity() {
                 navigatingInternalActivity = navigatingInternalActivity,
                 settingsChatSetupPending = engine.hasPendingSettingsChatSetup,
             )
-        ) return
+        ) {
+            pendingRestore = true
+            return
+        }
         val prev = contextRefreshJob
         enableInput(false)
         contextRefreshJob = lifecycleScope.launch(Dispatchers.IO) {
             val selfJob = coroutineContext[Job]
             try {
                 prev?.join()
-                if (!engine.isReady) return@launch
+                if (!engine.isReady) {
+                    withContext(NonCancellable + Dispatchers.Main) { pendingRestore = true }
+                    return@launch
+                }
                 val toolEnabled = LlamaEngine.isImageToolEnabled(applicationContext)
                 if (agentToolsCoordinator.isAnyToolEnabled()) {
                     agentToolsCoordinator.syncAndDiscoverEnabledMcpServers()
                 }
                 val toolSchemas = agentToolsCoordinator.composeToolSchemasJson(toolEnabled)
                 engine.resetContextWithSystemPrompt(chatSystemPrompt(), toolEnabled, toolSchemas)
+                withContext(NonCancellable + Dispatchers.Main) { pendingRestore = false }
                 CriticalLog.log("chat", "context cleared and system prompt re-applied")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: DualStackBusyException) {
                 Log.i(TAG, "Deferring clearContext while image stack is busy: ${e.message}")
+                withContext(NonCancellable + Dispatchers.Main) { pendingRestore = true }
             } catch (e: Exception) {
                 Log.w(TAG, "clearContext failed", e)
                 CriticalLog.log("chat", "clearContext failed: ${e.javaClass.simpleName}")
+                withContext(NonCancellable + Dispatchers.Main) { pendingRestore = true }
             } finally {
                 withContext(NonCancellable + Dispatchers.Main) {
                     if (contextRefreshJob === selfJob) {
@@ -1238,10 +1314,15 @@ class MainActivity : AppCompatActivity() {
         }
         findViewById<ImageButton>(R.id.btn_menu).setOnClickListener {
             refreshConversationList()
+            rolePresetSheetController.refreshDrawerBadge()
             drawerLayout.openDrawer(androidx.core.view.GravityCompat.START)
         }
         findViewById<com.google.android.material.button.MaterialButton>(R.id.btn_new_conversation)
             .setOnClickListener { startNewConversation() }
+        findViewById<View>(R.id.btn_role_presets).setOnClickListener {
+            drawerLayout.closeDrawers()
+            rolePresetSheetController.show()
+        }
         findViewById<View>(R.id.btn_export_conversation).setOnClickListener {
             drawerLayout.closeDrawers()
             if (exportConversationJob?.isActive == true) return@setOnClickListener
@@ -1278,6 +1359,29 @@ class MainActivity : AppCompatActivity() {
 
     private fun collapseAppBar() {
         appBarLayout.setExpanded(false, true)
+    }
+
+    private fun handleActiveRoleChanged(activeRole: RolePreset?) {
+        val hasActiveConversation = conversationDrawerController.hasPersistableHistory() ||
+            messages.any { it is ChatMessage.UserMessage || it is ChatMessage.AiMessage }
+        if (!hasActiveConversation) {
+            if (::engine.isInitialized && !isImageMode()) {
+                clearEngineContext()
+            }
+            val msg = if (activeRole != null) {
+                getString(R.string.role_switched_now_toast, activeRole.name)
+            } else {
+                getString(R.string.role_cleared_now_toast)
+            }
+            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+        } else {
+            val msg = if (activeRole != null) {
+                getString(R.string.role_switched_next_chat_toast, activeRole.name)
+            } else {
+                getString(R.string.role_cleared_next_chat_toast)
+            }
+            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+        }
     }
 
     private suspend fun applyChatSystemPrompt() =
@@ -1946,6 +2050,8 @@ class MainActivity : AppCompatActivity() {
         if (::engine.isInitialized) {
             engine.onForeground()
         }
+        ImageIdleReleaseController.onForeground()
+        val defensiveUnloadInProgress = reconcileDefensiveUnloadOnReturn()
         if (::localApiStatusCapsule.isInitialized) {
             localApiStatusCapsule.setActivityResumed(true)
         }
@@ -1984,14 +2090,22 @@ class MainActivity : AppCompatActivity() {
             } else {
                 null
             }
-            if (ChatModelSessionCoordinator.isToolPromptStale(
-                    includeToolPromptCheck = true,
-                    appliedImageTool = appliedTool,
-                    currentImageTool = LlamaEngine.isImageToolEnabled(applicationContext),
-                    appliedAgentFingerprint = appliedAgentFingerprint,
-                    currentAgentFingerprint = agentToolsCoordinator.promptFingerprint(),
-                )
-            ) {
+            val reloadReason = ChatModelSessionCoordinator.resolveToolPromptReloadReason(
+                includeToolPromptCheck = true,
+                appliedImageTool = appliedTool,
+                currentImageTool = LlamaEngine.isImageToolEnabled(applicationContext),
+                appliedAgentFingerprint = appliedAgentFingerprint,
+                currentAgentFingerprint = agentToolsCoordinator.promptFingerprint(),
+            )
+            if (reloadReason != ChatModelSessionCoordinator.ToolPromptReloadReason.NONE) {
+                val toastRes = when (reloadReason) {
+                    ChatModelSessionCoordinator.ToolPromptReloadReason.IMAGE_TOOL_ONLY ->
+                        R.string.config_reload_for_prompt
+                    ChatModelSessionCoordinator.ToolPromptReloadReason.AGENT_TOOLS ->
+                        R.string.config_reload_for_tools
+                    ChatModelSessionCoordinator.ToolPromptReloadReason.NONE ->
+                        R.string.config_reload_for_tools
+                }
                 lifecycleScope.launch {
                     runCatchingNonCancellation { engine.unloadModel() }
                     isModelReady = false
@@ -2000,7 +2114,7 @@ class MainActivity : AppCompatActivity() {
                     }
                     Toast.makeText(
                         this@MainActivity,
-                        R.string.config_reload_for_prompt,
+                        toastRes,
                         Toast.LENGTH_SHORT
                     ).show()
                 }
@@ -2065,9 +2179,71 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
-        if (!prepareChatAfterSettingsLoad()) {
+        if (!defensiveUnloadInProgress && !prepareChatAfterSettingsLoad()) {
             restorePendingConversationIfReady()
         }
+    }
+
+    private fun handleForegroundThermalUnload() {
+        requestGenerationStop()
+        cancelActiveImagePrefill()
+        isModelReady = false
+        showLoading(false)
+        if (modelSessionCoordinatorDelegate.isInitialized()) {
+            modelSessionCoordinator.resetAppliedPromptFingerprints()
+        }
+        val hasVisibleTurns = messages.any {
+            it is ChatMessage.UserMessage || it is ChatMessage.AiMessage
+        }
+        if (HtpLifecycleDefenseController.shouldMarkPendingRestoreOnReturn(
+                engineIsReady = false,
+                hasRestorableConversation = restorableConversationId() != null,
+                hasVisibleTurns = hasVisibleTurns,
+            )
+        ) {
+            pendingRestore = true
+        }
+        if (isActivityResumed && HtpLifecycleDefenseManager.consumePendingThermalNotice()) {
+            Toast.makeText(this, R.string.thermal_critical_unload_notice, Toast.LENGTH_LONG).show()
+        }
+        if (!isBusy() && !isLoadingConversation) {
+            enableTextInput()
+        }
+    }
+
+    private fun reconcileDefensiveUnloadOnReturn(): Boolean {
+        val returnState = HtpLifecycleDefenseManager.consumePendingReturnUnload()
+        val deferredThermalNotice = HtpLifecycleDefenseManager.consumePendingThermalNotice()
+        if (returnState == null && !deferredThermalNotice) return false
+
+        val reacquired = if (::engine.isInitialized) ensureLiveEngineInstance() else false
+        val engineReady = ::engine.isInitialized && !reacquired && engine.isReady
+        val hasVisibleTurns = messages.any {
+            it is ChatMessage.UserMessage || it is ChatMessage.AiMessage
+        }
+        val defensiveUnloadHappened = returnState != null
+        if (HtpLifecycleDefenseController.shouldMarkPendingRestoreOnReturn(
+                engineIsReady = engineReady && !defensiveUnloadHappened,
+                hasRestorableConversation = restorableConversationId() != null,
+                hasVisibleTurns = hasVisibleTurns,
+            )
+        ) {
+            pendingRestore = true
+        }
+        if (!engineReady || defensiveUnloadHappened) {
+            isModelReady = false
+            showLoading(false)
+            if (modelSessionCoordinatorDelegate.isInitialized()) {
+                modelSessionCoordinator.resetAppliedPromptFingerprints()
+            }
+            if (!engineReady && !isBusy() && !isLoadingConversation) {
+                enableTextInput()
+            }
+        }
+        if (returnState?.showThermalNotice == true || deferredThermalNotice) {
+            Toast.makeText(this, R.string.thermal_critical_unload_notice, Toast.LENGTH_LONG).show()
+        }
+        return defensiveUnloadHappened
     }
 
     private fun prepareChatAfterSettingsLoad(): Boolean =
@@ -2121,6 +2297,9 @@ class MainActivity : AppCompatActivity() {
         updateKeepScreenOn(false)
         otaUpdateCoordinator.dismissDialogs()
         crashReportCoordinator.dismissDialogs()
+        if (rolePresetSheetControllerDelegate.isInitialized()) {
+            rolePresetSheetController.dismiss()
+        }
         if (agentToolsCoordinatorDelegate.isInitialized()) {
             agentToolsCoordinator.onDestroy()
         }
@@ -2131,27 +2310,29 @@ class MainActivity : AppCompatActivity() {
         if (::imageApiStatusCapsule.isInitialized) {
             imageApiStatusCapsule.dismissDialogs()
         }
+        val remaining = (activeInstanceCount - 1).coerceAtLeast(0)
+        activeInstanceCount = remaining
+        val shouldDestroySharedEngines = MainActivityLifecycleGuard.shouldDestroySharedEngineOnMainDestroy(
+            activeInstancesAfterDecrement = remaining,
+            isFinishing = isFinishing,
+            isChangingConfigurations = isChangingConfigurations,
+            isLocaleRestart = localeSync.isLocaleRestart,
+        )
         // Never let the image stack go away underneath a running draw, active
-        // HTP0 IMAGE lease, or live Image API server; the job outlives this
-        // Activity and finishes on the native thread it owns.
+        // HTP0 IMAGE lease, live Image API server, or Activity recreation
+        // (rotation / locale restart / overlapping replacement Activity).
         val imageBusy = isImageStackBusy() || ImageLocalApiController.isRunning
         if (imageBusy) {
             CriticalLog.log("image", "onDestroy during image generation or Image API: keeping the engine alive")
         } else {
-            imageStackCoordinator.releaseImageEngine()
+            if (shouldDestroySharedEngines) {
+                imageStackCoordinator.releaseImageEngine()
+            }
             if (imageToolCoordinatorDelegate.isInitialized()) {
                 imageToolCoordinator.destroyIfIdle()
             }
         }
-        val remaining = (activeInstanceCount - 1).coerceAtLeast(0)
-        activeInstanceCount = remaining
-        if (MainActivityLifecycleGuard.shouldDestroySharedEngineOnMainDestroy(
-                activeInstancesAfterDecrement = remaining,
-                isFinishing = isFinishing,
-                isChangingConfigurations = isChangingConfigurations,
-                isLocaleRestart = localeSync.isLocaleRestart,
-            ) && ::engine.isInitialized
-        ) {
+        if (shouldDestroySharedEngines && ::engine.isInitialized) {
             engine.destroy()
         }
         super.onDestroy()

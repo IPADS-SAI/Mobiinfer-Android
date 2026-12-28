@@ -126,6 +126,7 @@ class LocalApiVisionTest {
         val preset = LlamaEngine.getVisionResolutionPreset(context)
         val originalContext = LlamaEngine.getContextSize(context)
         val key = UUID.randomUUID().toString()
+        val isolated = IsolatedLocalApiKey()
         try {
             if (contextSize != null) {
                 LlamaEngine.setContextSize(context, contextSize)
@@ -133,7 +134,8 @@ class LocalApiVisionTest {
             }
             LlamaEngine.setVisionResolutionPreset(context, resolution)
             engine.prepareLocalApiModel(model)
-            val port = engine.startLocalApi(19574, key, lanEnabled = false)
+            val credential = isolated.store().prepareForStart(key, useSavedKey = false)
+            val port = engine.startLocalApi(19574, credential, lanEnabled = false)
             assertTrue("Local API failed to bind: $port", port > 0)
             exercise(Api(port, key, model.id, LlamaEngine.getContextSize(context)))
         } finally {
@@ -144,6 +146,7 @@ class LocalApiVisionTest {
                     engine.unloadModel()
                 }
             } finally {
+                isolated.close()
                 LlamaEngine.setVisionResolutionPreset(context, preset)
                 if (contextSize != null) LlamaEngine.setContextSize(context, originalContext)
             }

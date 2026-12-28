@@ -120,6 +120,7 @@ public:
     size_t release_window_slabs(size_t target_bytes);
     size_t restore_window_slabs(size_t target_bytes);
     int64_t pressure_step(int32_t low_mb, int32_t high_mb, int32_t need_mb, int32_t cooldown_ms);
+    size_t  reclaim_growth_for_reset(int32_t low_mb);
     bool    progressive_boot_pending() const;
     int64_t progressive_boot_step(int32_t max_chunks, int32_t max_ms);
     bool decode_in_flight() const;

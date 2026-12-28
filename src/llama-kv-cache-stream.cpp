@@ -266,9 +266,9 @@ size_t llama_kv_cache::enable_flash_streaming(const std::string & backing_path) 
     cfg.unlink_on_open     = true;
     cfg.unlink_on_close    = true;
     // Match interleaved block granularity to fine-grained QSA compression ratios (e.g. Qwen4 r=4):
-    // 64-token blocks (68 KiB) cause 16x read amplification on scattered r=4 QSA gathers and blow
-    // up the 10-layer working set (~238 MiB > 96 MiB LRU -> 0% thrashing); 8-token blocks (8.5 KiB
-    // RAM / 12 KiB aligned on disk) cut read amp 5.7x and fit ~2.2-3x inside the 96 MiB LRU!
+    // 64-token blocks (68 KiB Q8_0 / 52 KiB K8V4 / 36 KiB Q4_0 & TQ4+TQ4 / 32 KiB TQ4+TQ3, all 4 KiB-aligned)
+    // cause 16x read amplification on scattered r=4 QSA gathers; 8-token blocks (12 KiB Q8_0 / 8 KiB K8V4,
+    // Q4_0, TQ4+TQ4 / 4 KiB single-page TQ4+TQ3 on disk) cut read amp and fit cleanly in LRU.
     uint32_t min_qsa_r = 0;
     for (const auto & layer : layers) {
         const uint32_t il = layer.il;
@@ -445,7 +445,12 @@ bool llama_kv_cache::disable_flash_streaming() {
     const uint32_t n_live = get_used_cells_max_p1();
     uint32_t alloc_cells  = get_alloc_size();
     uint32_t restore_pages = n_pages_alloc;
-    if (paged_enabled && alloc_cells == 0) {
+    if (paged_enabled && n_live == 0 && n_pages_alloc > n_pages_min) {
+        // When restoring an empty paged KV cache (e.g. conversation reset), only
+        // allocate the minimal base pages instead of re-allocating peak growth.
+        restore_pages = n_pages_min;
+        alloc_cells   = std::min(kv_size_max, restore_pages * page_size);
+    } else if (paged_enabled && alloc_cells == 0) {
         // Recover cleanly if a prior double-OOM during streaming resize left n_pages_alloc == 0.
         restore_pages = std::max(n_pages_min, (n_live + page_size - 1) / page_size);
         alloc_cells   = std::min(kv_size_max, restore_pages * page_size);

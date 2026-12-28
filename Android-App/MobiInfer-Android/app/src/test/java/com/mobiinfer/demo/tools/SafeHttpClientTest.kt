@@ -923,6 +923,163 @@ class SafeHttpClientTest {
         assertTrue("Connection must be disconnected immediately on budget abort", connRef!!.disconnected)
     }
 
+    @Test
+    fun multiAddressFallback_prefersIpv4FirstCapsConnectTimeoutAndFallsBackToIpv6() {
+        val publicV6 = ipv6(0x2606, 0x4700, 0, 0, 0, 0, 0x6812, 0x0E3B)
+        val publicV4 = ipv4(104, 18, 14, 59)
+        val dns = SsrfGuard.DnsResolver { listOf(publicV6, publicV4) }
+
+        // 1. When DNS returns [IPv6, IPv4], IPv4 is tried FIRST so a blackholed IPv6 AAAA does not stall.
+        val attemptedFirstRun = mutableListOf<String>()
+        val capturedTimeouts = mutableListOf<Int>()
+        val openerIpv4Ok = ConnectionOpener { url, _ ->
+            attemptedFirstRun += url.toString()
+            object : FakeHttpsConnection(url, responseBody = """{"ok":true}""") {
+                override fun getOutputStream(): OutputStream = ByteArrayOutputStream()
+                override fun setConnectTimeout(timeout: Int) {
+                    super.setConnectTimeout(timeout)
+                    capturedTimeouts += timeout
+                }
+            }
+        }
+        val client1 = SafeHttpClient(
+            defaultConfig = Config(connectTimeoutMs = 10_000),
+            dnsResolver = dns,
+            connectionOpener = openerIpv4Ok,
+        )
+        val resp1 = assertSuccess(
+            client1.request(
+                url = "https://dual.example.com/mcp",
+                method = "POST",
+                requestBody = """{"q":"news"}""".toByteArray(Charsets.UTF_8),
+            )
+        )
+        assertEquals("""{"ok":true}""", resp1.body)
+        assertEquals(listOf("https://104.18.14.59/mcp"), attemptedFirstRun)
+        assertEquals(listOf(SafeHttpClient.MULTI_CANDIDATE_CONNECT_TIMEOUT_CAP_MS), capturedTimeouts)
+
+        // 2. When primary IPv4 connect fails, falls back cleanly to validated IPv6 with pinned TLS factory.
+        val attemptedUrls = mutableListOf<String>()
+        var lastFactory: PinnedIpSslSocketFactory? = null
+        val opener = ConnectionOpener { url, _ ->
+            attemptedUrls += url.toString()
+            if (!url.host.contains(':')) {
+                object : FakeHttpsConnection(url) {
+                    override fun getOutputStream(): OutputStream {
+                        throw IOException("ENETUNREACH (IPv4 unreachable)")
+                    }
+                    override fun getResponseCode(): Int {
+                        throw IOException("ENETUNREACH (IPv4 unreachable)")
+                    }
+                }
+            } else {
+                object : FakeHttpsConnection(url, responseBody = """{"ok":"v6"}""") {
+                    override fun getOutputStream(): OutputStream = ByteArrayOutputStream()
+                    override fun setSSLSocketFactory(sf: SSLSocketFactory?) {
+                        super.setSSLSocketFactory(sf)
+                        lastFactory = sf as? PinnedIpSslSocketFactory
+                    }
+                }
+            }
+        }
+
+        val client2 = SafeHttpClient(
+            defaultConfig = Config(),
+            dnsResolver = dns,
+            connectionOpener = opener,
+        )
+
+        val resp2 = assertSuccess(
+            client2.request(
+                url = "https://dual.example.com/mcp",
+                method = "POST",
+                requestBody = """{"q":"news"}""".toByteArray(Charsets.UTF_8),
+            )
+        )
+        assertEquals("""{"ok":"v6"}""", resp2.body)
+        assertEquals(
+            listOf(
+                "https://104.18.14.59/mcp",
+                "https://[2606:4700:0:0:0:0:6812:e3b]/mcp",
+            ),
+            attemptedUrls,
+        )
+        assertNotNull(lastFactory)
+        assertEquals("dual.example.com", lastFactory!!.originalHost)
+        assertArrayEquals(publicV6.address, lastFactory!!.pinnedAddress.address)
+    }
+
+    @Test
+    fun vpnFakeIpAndSystemProxyApplyOnlyToTrustedSearchHosts() {
+        val fakeIp = ipv4(198, 18, 0, 55)
+        val dns = SsrfGuard.DnsResolver { listOf(fakeIp) }
+
+        val vpnClient = SafeHttpClient(
+            defaultConfig = Config(allowVpnFakeIp = true),
+            dnsResolver = dns,
+            connectionOpener = ConnectionOpener { url, _ ->
+                FakeHttpsConnection(url, responseBody = """{"ok":"vpn"}""")
+            },
+            vpnActiveProvider = { true },
+            systemProxyActiveProvider = { false },
+        )
+        assertEquals("""{"ok":"vpn"}""", assertSuccess(vpnClient.get("https://search.parallel.ai/mcp")).body)
+        // Untrusted host must remain SSRF_BLOCKED even with allowVpnFakeIp=true and active VPN.
+        assertFailure(vpnClient.get("https://untrusted.example.com/page"), ErrorCode.SSRF_BLOCKED)
+
+        // System proxy routes ONLY trusted search hosts when enabled and active; untrusted hosts stay on strict DNS SSRF guard.
+        val proxiedHosts = mutableListOf<String>()
+        val proxyClient = SafeHttpClient(
+            defaultConfig = Config(useSystemProxyIfTrusted = true),
+            dnsResolver = SsrfGuard.DnsResolver { throw java.net.UnknownHostException("proxy-only DNS") },
+            connectionOpener = ConnectionOpener { url, _ -> FakeHttpsConnection(url) },
+            vpnActiveProvider = { false },
+            systemProxyActiveProvider = { true },
+            proxyConnectionOpener = SafeHttpClient.ProxyConnectionOpener { url, target ->
+                proxiedHosts += target.host
+                FakeHttpsConnection(url, responseBody = """{"ok":"proxy"}""")
+            },
+        )
+        assertEquals("""{"ok":"proxy"}""", assertSuccess(proxyClient.get("https://mcp.exa.ai/mcp")).body)
+        assertEquals(listOf("mcp.exa.ai"), proxiedHosts)
+        assertFailure(proxyClient.get("https://untrusted.example.com/page"), ErrorCode.SSRF_BLOCKED)
+        assertEquals(listOf("mcp.exa.ai"), proxiedHosts)
+    }
+
+    @Test
+    fun multiAddressFallback_doesNotReplayPostAfterBodyWasWritten() {
+        val ip1 = ipv4(104, 18, 7, 160)
+        val ip2 = ipv4(104, 18, 6, 160)
+        val dns = SsrfGuard.DnsResolver { listOf(ip1, ip2) }
+
+        val attemptedUrls = mutableListOf<String>()
+        val opener = ConnectionOpener { url, _ ->
+            attemptedUrls += url.toString()
+            object : FakeHttpsConnection(url) {
+                override fun getOutputStream(): OutputStream = ByteArrayOutputStream()
+                override fun getResponseCode(): Int {
+                    throw IOException("Connection reset after POST write")
+                }
+            }
+        }
+
+        val client = SafeHttpClient(
+            defaultConfig = Config(),
+            dnsResolver = dns,
+            connectionOpener = opener,
+        )
+
+        assertFailure(
+            client.request(
+                url = "https://api.example.com/mcp",
+                method = "POST",
+                requestBody = """{"q":"news"}""".toByteArray(Charsets.UTF_8),
+            ),
+            ErrorCode.NETWORK_ERROR,
+        )
+        assertEquals(listOf("https://104.18.7.160/mcp"), attemptedUrls)
+    }
+
     // -------------------------------------------------------------------------
     // Ephemeral loopback HTTP/1.1 ServerSocket test harness
     // -------------------------------------------------------------------------
@@ -1085,7 +1242,7 @@ class SafeHttpClientTest {
     // Offline FakeHttpsConnection for verifying TLS + IP-literal wiring
     // -------------------------------------------------------------------------
 
-    private class FakeHttpsConnection(
+    private open class FakeHttpsConnection(
         url: URL,
         private val responseBody: String = "",
         private val rawBodyBytes: ByteArray? = null,

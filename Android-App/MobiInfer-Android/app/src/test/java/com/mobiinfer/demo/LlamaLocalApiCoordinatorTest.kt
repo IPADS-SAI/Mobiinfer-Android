@@ -4,8 +4,15 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.junit.Rule
+import org.junit.rules.TemporaryFolder
+import org.junit.Assert.assertNull
 
 class LlamaLocalApiCoordinatorTest {
+    @get:Rule val dir = TemporaryFolder()
+    private val wrappingKey = TestWrappingKey()
+    private fun store() = LocalApiKeyStore({ dir.root }, wrappingKey)
+    private fun select(input: String) = store().prepareForStart(input, store().hasSavedKey())
 
     private class Harness {
         var nativeLoaded = true
@@ -98,11 +105,11 @@ class LlamaLocalApiCoordinatorTest {
     fun startAndLanTogglePreserveKeyAndUpdateFlows() {
         val h = Harness()
 
-        val bound = h.coordinator.startLocalApiOnDispatcher(port = 8080, key = "  my-key  ", lanEnabled = false)
+        val bound = h.coordinator.startLocalApiOnDispatcher(port = 8080, credential = select("  my-key  "), lanEnabled = false)
         assertEquals(8080, bound)
         assertTrue(h.coordinator.isUserExposed)
         assertTrue(h.coordinator.hasActiveLocalApiKey())
-        assertEquals("my-key", h.coordinator.activeLocalApiKey())
+        assertEquals("my-key", h.coordinator.readKeyForExplicitCopy())
         assertEquals(8080, h.coordinator.localApiPortFlow.value)
         assertEquals(ModelPrefsStore.LOCAL_API_BIND_LOOPBACK, h.coordinator.localApiBindHostFlow.value)
         assertEquals("http://127.0.0.1:8080/v1", h.coordinator.localApiRunningInfoFlow.value.displayUrl)
@@ -113,8 +120,53 @@ class LlamaLocalApiCoordinatorTest {
         assertEquals(8080, lanPort)
         assertEquals(ModelPrefsStore.LOCAL_API_BIND_LAN, h.coordinator.localApiBindHostFlow.value)
         assertEquals("http://198.51.100.42:8080/v1", h.coordinator.localApiRunningInfoFlow.value.displayUrl)
-        assertEquals("my-key", h.coordinator.activeLocalApiKey())
+        assertEquals("my-key", h.coordinator.readKeyForExplicitCopy())
         assertEquals(Triple(ModelPrefsStore.LOCAL_API_BIND_LAN, 8080, "my-key"), h.rebindCalls.last())
+    }
+
+    @Test
+    fun startAutomaticallySavesAndReusesTheKeyAcrossStopAndProcessRecreation() {
+        fun start(h: Harness, input: String, expected: String) {
+            assertEquals(8080, h.coordinator.startLocalApiOnDispatcher(8080, select(input), lanEnabled = false))
+            assertEquals(expected, h.rebindCalls.last().third)
+        }
+        val h = Harness()
+        start(h, "saved-key", "saved-key")
+        h.coordinator.stopLocalApiOnDispatcher()
+        assertFalse(h.coordinator.hasActiveLocalApiKey())
+        assertNull(h.coordinator.readKeyForExplicitCopy())
+        assertEquals(h.nativeInternalToken, h.rebindCalls.last().third)
+        start(h, "", "saved-key")
+        h.coordinator.stopLocalApiOnDispatcher()
+        start(Harness(), "", "saved-key")
+        start(Harness(), "replacement", "replacement")
+        store().forget()
+        start(Harness(), "", "")
+    }
+
+    @Test
+    fun unreadableKeyBlocksStartAndStopsExposedListenerOnLanOrVisionRebind() {
+        val required = select("saved-key")
+        val fresh = Harness()
+        wrappingKey.available = false
+        assertEquals(LlamaEngine.LOCAL_API_ERR_KEY_UNAVAILABLE,
+            fresh.coordinator.startLocalApiOnDispatcher(8080, required, lanEnabled = true))
+        assertTrue(fresh.rebindCalls.isEmpty())
+        for (vision in listOf(true, false)) {
+            wrappingKey.available = true
+            val h = Harness()
+            h.coordinator.startLocalApiOnDispatcher(8080, required, lanEnabled = true)
+            wrappingKey.available = false
+            assertNull(h.coordinator.readKeyForExplicitCopy())
+            if (vision) h.coordinator.restoreListenerAfterVisionReloadLocked()
+            else assertEquals(LlamaEngine.LOCAL_API_ERR_KEY_UNAVAILABLE,
+                h.coordinator.restartLocalApiForLanChangeOnDispatcher(lanEnabled = false))
+            assertFalse(h.coordinator.isUserExposed)
+            assertFalse(h.coordinator.hasActiveLocalApiKey())
+            assertEquals(Triple(ModelPrefsStore.LOCAL_API_BIND_LOOPBACK, 8080, h.nativeInternalToken),
+                h.rebindCalls.last())
+            assertTrue(h.rebindCalls.none { it.third.isEmpty() })
+        }
     }
 
     @Test
@@ -122,13 +174,13 @@ class LlamaLocalApiCoordinatorTest {
         val h = Harness()
         assertEquals(
             LlamaEngine.LOCAL_API_ERR_INVALID_PORT,
-            h.coordinator.startLocalApiOnDispatcher(port = 80, key = "", lanEnabled = false),
+            h.coordinator.startLocalApiOnDispatcher(port = 80, credential = select(""), lanEnabled = false),
         )
 
         h.loadedModelId = "other-model"
         assertEquals(
             LlamaEngine.LOCAL_API_ERR_UNSUPPORTED,
-            h.coordinator.startLocalApiOnDispatcher(port = 8080, key = "", lanEnabled = false),
+            h.coordinator.startLocalApiOnDispatcher(port = 8080, credential = select(""), lanEnabled = false),
         )
     }
 
@@ -139,7 +191,7 @@ class LlamaLocalApiCoordinatorTest {
             if (host == ModelPrefsStore.LOCAL_API_BIND_LAN) -1 else if (port == 0) 45123 else -1
         }
 
-        val rc = h.coordinator.startLocalApiOnDispatcher(port = 8080, key = "k", lanEnabled = true)
+        val rc = h.coordinator.startLocalApiOnDispatcher(port = 8080, credential = select("k"), lanEnabled = true)
         assertEquals(-1, rc)
         assertFalse(h.coordinator.isUserExposed)
         assertEquals(0, h.coordinator.localApiPortFlow.value)
@@ -151,7 +203,7 @@ class LlamaLocalApiCoordinatorTest {
     @Test
     fun stopDuringGenerationDefersSilentDowngradeUntilTurnEnds() {
         val h = Harness()
-        assertEquals(8080, h.coordinator.startLocalApiOnDispatcher(8080, "secret", lanEnabled = false))
+        assertEquals(8080, h.coordinator.startLocalApiOnDispatcher(8080, select("secret"), lanEnabled = false))
 
         h.state = LlamaState.Generating
         h.coordinator.stopLocalApiOnDispatcher()
@@ -176,7 +228,7 @@ class LlamaLocalApiCoordinatorTest {
     @Test
     fun stopDuringGenerationTearsDownWhenTurnEndsInError() {
         val h = Harness()
-        assertEquals(8080, h.coordinator.startLocalApiOnDispatcher(8080, "secret", lanEnabled = false))
+        assertEquals(8080, h.coordinator.startLocalApiOnDispatcher(8080, select("secret"), lanEnabled = false))
 
         h.state = LlamaState.Generating
         h.coordinator.stopLocalApiOnDispatcher()
@@ -192,7 +244,7 @@ class LlamaLocalApiCoordinatorTest {
     @Test
     fun restoreListenerAfterVisionReloadRestoresExposedOrSilentMode() {
         val h = Harness()
-        h.coordinator.startLocalApiOnDispatcher(9090, "api-key", lanEnabled = true)
+        h.coordinator.startLocalApiOnDispatcher(9090, select("api-key"), lanEnabled = true)
         h.rebindCalls.clear()
 
         h.coordinator.restoreListenerAfterVisionReloadLocked()
