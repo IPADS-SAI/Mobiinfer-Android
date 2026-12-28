@@ -502,6 +502,24 @@ object ModelDownloader {
             }
         }
 
+    internal fun cleanLegacyDownloadResidue(
+        modelsRoot: File,
+        dirName: String,
+    ): DownloadCleanupHelper.CleanupResult.Cleaned? {
+        val lockFile = modelLockFile(modelsRoot, dirName)
+        val mutex = sessionLock(lockFile)
+        if (!mutex.tryLock()) return null
+        try {
+            val lockDir = lockFile.parentFile!!
+            if (!lockDir.isDirectory && !lockDir.mkdirs()) return null
+            return acquireDownloadLock(lockFile)?.use {
+                DownloadCleanupHelper.findLegacyModelResidue(modelsRoot, dirName)?.delete()
+            }
+        } finally {
+            mutex.unlock()
+        }
+    }
+
     private suspend fun <T> withModelLock(
         context: Context,
         model: ModelInfo,

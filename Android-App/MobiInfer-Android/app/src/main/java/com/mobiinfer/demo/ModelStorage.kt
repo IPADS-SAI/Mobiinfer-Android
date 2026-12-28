@@ -725,28 +725,47 @@ object ModelStorage {
         return reclaimed
     }
 
-    /** Directories scanned for orphaned `.tmp`/`.part` incomplete download staging files. */
-    fun incompleteDownloadRoots(context: Context): List<File> = listOf(
-        File(modelDir(context)),
-        File(context.cacheDir, "updates")
-    )
+    private fun incompleteApkDownloadRoots(context: Context): List<File> =
+        listOf(File(context.cacheDir, "updates"))
 
     fun hasLiveSharedDownloads(): Boolean = liveSharedDownloadOwners.isNotEmpty()
 
     fun isAnyDownloadActive(): Boolean =
         ModelDownloadController.isRunning || hasLiveSharedDownloads() || ApkUpdater.isDownloading
 
-    fun scanIncompleteDownloads(context: Context): DownloadCleanupHelper.IncompleteDownloadStats =
-        DownloadCleanupHelper.scanIncompleteFiles(incompleteDownloadRoots(context))
-
-    fun cleanIncompleteDownloads(
-        context: Context,
-        isDownloadActive: Boolean = isAnyDownloadActive()
-    ): DownloadCleanupHelper.CleanupResult =
-        DownloadCleanupHelper.cleanIncompleteFiles(
-            roots = incompleteDownloadRoots(context),
-            isDownloadActive = isDownloadActive
+    fun scanIncompleteDownloads(context: Context): DownloadCleanupHelper.IncompleteDownloadStats {
+        val modelsRoot = File(modelDir(context))
+        val apk = DownloadCleanupHelper.scanIncompleteFiles(incompleteApkDownloadRoots(context))
+        val modelResidue = ModelInfo.knownStorageDirNames().mapNotNull { name ->
+            DownloadCleanupHelper.findLegacyModelResidue(modelsRoot, name)?.stats
+        }
+        return DownloadCleanupHelper.IncompleteDownloadStats(
+            fileCount = apk.fileCount + modelResidue.sumOf { it.fileCount },
+            totalBytes = apk.totalBytes + modelResidue.sumOf { it.totalBytes },
+            directoryCount = modelResidue.sumOf { it.directoryCount },
         )
+    }
+
+    fun cleanIncompleteDownloads(context: Context): DownloadCleanupHelper.CleanupResult {
+        val apk = DownloadCleanupHelper.cleanIncompleteFiles(
+            roots = incompleteApkDownloadRoots(context),
+            isDownloadActive = isAnyDownloadActive(),
+        )
+        if (apk !is DownloadCleanupHelper.CleanupResult.Cleaned) return apk
+        val modelsRoot = File(modelDir(context))
+        var files = apk.deletedFiles
+        var bytes = apk.reclaimedBytes
+        var directories = 0
+        for (name in ModelInfo.knownStorageDirNames()) {
+            if (isAnyDownloadActive()) break
+            if (DownloadCleanupHelper.findLegacyModelResidue(modelsRoot, name) == null) continue
+            val cleaned = ModelDownloader.cleanLegacyDownloadResidue(modelsRoot, name) ?: continue
+            files += cleaned.deletedFiles
+            bytes += cleaned.reclaimedBytes
+            directories += cleaned.deletedDirectories
+        }
+        return DownloadCleanupHelper.CleanupResult.Cleaned(files, bytes, directories)
+    }
 
     /**
      * Returns true when a shared accessory `.tmp` staging file should be

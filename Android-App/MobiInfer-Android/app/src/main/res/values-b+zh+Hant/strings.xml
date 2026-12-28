@@ -748,10 +748,10 @@
     <string name="download_failed_out_of_space">裝置儲存空間不足，請清理空間後重試</string>
     <string name="clean_incomplete_downloads">清理未完成下載快取</string>
     <string name="clean_incomplete_downloads_busy">模型正在下載中，請暫停或等待完成後再清理</string>
-    <string name="clean_incomplete_downloads_empty">目前沒有未完成的下載臨時檔案</string>
+    <string name="clean_incomplete_downloads_empty">沒有可清理的下載殘留</string>
     <string name="clean_incomplete_downloads_confirm_title">清理未完成下載快取</string>
-    <string name="clean_incomplete_downloads_confirm_message">檢測到 %1$d 個未完成的下載臨時檔案（共 %2$s）。清理不會影響已完整安裝的模型，確定清理嗎？</string>
-    <string name="clean_incomplete_downloads_done">已清理 %1$d 個臨時檔案，釋放 %2$s</string>
+    <string name="clean_incomplete_downloads_confirm_message">發現 %1$d 項可清理的下載殘留（共 %2$s）。已安裝模型和可續傳檔案會保留。確定清理嗎？</string>
+    <string name="clean_incomplete_downloads_done">已清理 %1$d 項下載殘留，釋放 %2$s</string>
 
     <!-- Orphaned / legacy model storage cleanup -->
     <string name="orphaned_models_title">發現舊版殘留模型檔案（%1$s）</string>

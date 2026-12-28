@@ -749,10 +749,10 @@
     <string name="download_failed_out_of_space">Not enough free storage space. Free up space and try again.</string>
     <string name="clean_incomplete_downloads">Clean Incomplete Downloads</string>
     <string name="clean_incomplete_downloads_busy">A download is currently active. Pause or wait for it to finish first.</string>
-    <string name="clean_incomplete_downloads_empty">No incomplete download temporary files found</string>
+    <string name="clean_incomplete_downloads_empty">No leftover download files or folders to clean</string>
     <string name="clean_incomplete_downloads_confirm_title">Clean Incomplete Downloads</string>
-    <string name="clean_incomplete_downloads_confirm_message">Found %1$d incomplete temporary file(s) using %2$s. Installed models will not be affected. Clean now?</string>
-    <string name="clean_incomplete_downloads_done">Cleaned %1$d temporary file(s), freed %2$s</string>
+    <string name="clean_incomplete_downloads_confirm_message">Found %1$d leftover download items using %2$s. Installed models and files that can be resumed will be kept. Clean now?</string>
+    <string name="clean_incomplete_downloads_done">Removed %1$d leftover download items, freed %2$s</string>
 
     <!-- Orphaned / legacy model storage cleanup -->
     <string name="orphaned_models_title">Legacy unused model files found (%1$s)</string>

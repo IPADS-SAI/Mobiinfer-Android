@@ -392,7 +392,7 @@ class ModelManagerActivity : AppCompatActivity() {
                 }
             }
             if (isDestroyed || isFinishing) return@launch
-            if (!stats.hasFiles) {
+            if (stats.entryCount == 0) {
                 Toast.makeText(this@ModelManagerActivity, R.string.clean_incomplete_downloads_empty, Toast.LENGTH_SHORT).show()
                 return@launch
             }
@@ -401,7 +401,7 @@ class ModelManagerActivity : AppCompatActivity() {
                 .setMessage(
                     getString(
                         R.string.clean_incomplete_downloads_confirm_message,
-                        stats.fileCount,
+                        stats.entryCount,
                         StoragePreflight.formatStorageSize(stats.totalBytes)
                     )
                 )
@@ -418,10 +418,7 @@ class ModelManagerActivity : AppCompatActivity() {
                     lifecycleScope.launch {
                         val result = try {
                             withContext(Dispatchers.IO) {
-                                ModelStorage.cleanIncompleteDownloads(
-                                    applicationContext,
-                                    isDownloadActive = ModelStorage.isAnyDownloadActive()
-                                )
+                                ModelStorage.cleanIncompleteDownloads(applicationContext)
                             }
                         } finally {
                             if (!isDestroyed && !isFinishing) {
@@ -438,15 +435,12 @@ class ModelManagerActivity : AppCompatActivity() {
                                 ).show()
                             }
                             is DownloadCleanupHelper.CleanupResult.Cleaned -> {
-                                if (ModelDownloadController.status.value is ModelDownloadController.Status.Paused) {
-                                    ModelDownloadController.acknowledge()
-                                }
                                 refreshStates()
                                 Toast.makeText(
                                     this@ModelManagerActivity,
                                     getString(
                                         R.string.clean_incomplete_downloads_done,
-                                        result.deletedFiles,
+                                        result.deletedEntries,
                                         StoragePreflight.formatStorageSize(result.reclaimedBytes)
                                     ),
                                     Toast.LENGTH_SHORT
