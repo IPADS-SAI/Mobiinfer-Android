@@ -8,10 +8,13 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -369,10 +372,24 @@ class LocalServerChatClientTest {
         }
     }
 
+    private class CallbackBug : RuntimeException()
+
     @Test
     fun cancelledStreamingCallbackPreservesOriginalHttpFailure() {
         val original = LocalServerChatClient.LocalServerHttpException(500, "callback failed")
-        val observed = AtomicReference<CancellationException>()
+        val observed = streamingCallbackFailureAfterCancellation(original)
+        assertTrue(observed is CancellationException)
+        assertSame("The stream failure must survive cancellation", original, observed.cause)
+    }
+
+    @Test
+    fun cancelledStreamingCallbackStillReportsProgrammingErrors() {
+        val original = CallbackBug()
+        assertSame(original, streamingCallbackFailureAfterCancellation(original))
+    }
+
+    private fun streamingCallbackFailureAfterCancellation(original: Exception): Throwable {
+        val observed = AtomicReference<Throwable>()
         withLoopbackServer(
             configure = { server ->
                 server.createContext(LocalServerChatClient.PATH_CHAT_COMPLETIONS) { exchange ->
@@ -401,12 +418,44 @@ class LocalServerChatClientTest {
                 } catch (ce: CancellationException) {
                     observed.set(ce)
                     throw ce
+                } catch (bug: CallbackBug) {
+                    observed.set(bug)
                 }
             }
             request.join()
             assertTrue(request.isCancelled)
-            assertSame("The stream failure must survive cancellation", original, observed.get()?.cause)
         }
+        return requireNotNull(observed.get())
+    }
+
+    @Test
+    fun ioFailureOnSameDispatcherPreservesWithTimeoutOrNullOwnership() = runBlocking(Dispatchers.IO) {
+        val original = IOException("read failed during timeout")
+        var observed: TimeoutCancellationException? = null
+        val result = withTimeoutOrNull<Unit>(100) {
+            // A child with no running body completes immediately when its parent
+            // times out. Model blocking IO without suspending or relying on sleeps.
+            val cancelled = CountDownLatch(1)
+            val marker = Job(coroutineContext[Job])
+            marker.invokeOnCompletion { cancelled.countDown() }
+            try {
+                withCancellationRaceBoundary<Unit> {
+                    withContext(Dispatchers.IO) {
+                        assertTrue("timeout did not fire", cancelled.await(5, TimeUnit.SECONDS))
+                        throw original
+                    }
+                }
+            } catch (timeout: TimeoutCancellationException) {
+                observed = timeout
+                throw timeout
+            } finally {
+                marker.cancel()
+            }
+        }
+        assertNull(result)
+        // Coroutine stack-trace recovery may copy a plain IOException and
+        // retain the original as its cause when crossing withContext.
+        assertTrue(requireNotNull(observed).suppressed.any { it === original || it.cause === original })
     }
 
     @Test
