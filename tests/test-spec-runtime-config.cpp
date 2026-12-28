@@ -350,6 +350,14 @@ void test_subsystem_apply_lookup_helpers() {
             {"LLAMA_SPEC_NGRAM_COOLDOWN",     "4"},
             {"LLAMA_SPEC_NGRAM_MAX_COOLDOWN", "16"},
             {"LLAMA_SPEC_NGRAM_UNIQUE",       "0"},
+            {"LLAMA_SPEC_NGRAM_LONG_CTX_KV",        "4096"},
+            {"LLAMA_SPEC_NGRAM_LONG_CTX_MIN",       "6"},
+            {"LLAMA_SPEC_NGRAM_LONG_CTX_AMBIG_MIN", "8"},
+            {"LLAMA_SPEC_NGRAM_INFLATED_MAX_DRAFT", "3"},
+            {"LLAMA_SPEC_NGRAM_K0_FALLBACK",        "0"},
+            {"LLAMA_SPEC_NGRAM_NEURAL_HI_PGEO",     "0.75"},
+            {"LLAMA_SPEC_NGRAM_NEURAL_HI_MIN",      "7"},
+            {"LLAMA_SPEC_NGRAM_NEURAL_HI_AMBIG_MIN","9"},
         };
         const auto cfg = common_speculative_ngram_apply_lookup(
             common_speculative_ngram_config{}, make_lookup(m));
@@ -363,6 +371,250 @@ void test_subsystem_apply_lookup_helpers() {
         ASSERT_EQ(cfg.cooldown_steps, 4);
         ASSERT_EQ(cfg.max_cooldown_steps, 16);
         ASSERT_TRUE(!cfg.require_unique);
+        ASSERT_EQ(cfg.long_ctx_n_kv, 4096);
+        ASSERT_EQ(cfg.long_ctx_n_min, 6);
+        ASSERT_EQ(cfg.long_ctx_ambig_min, 8);
+        ASSERT_EQ(cfg.inflated_max_draft, 3);
+        ASSERT_TRUE(!cfg.fallback_on_k0);
+        ASSERT_NEAR(cfg.neural_hi_p_geo, 0.75f, 1e-6);
+        ASSERT_EQ(cfg.neural_hi_n_min, 7);
+        ASSERT_EQ(cfg.neural_hi_ambig_min, 9);
+    }
+
+    // 5. DSpine conf-cutoff & hit-rate gate
+    {
+        const env_map m = {
+            {"LLAMA_DSPINE_CONF_CUTOFF",              "on"},
+            {"LLAMA_DSPINE_CONF_MIN_P",               "0.30"},
+            {"LLAMA_DSPINE_CONF_MIN_CUM",             "0.20"},
+            {"LLAMA_DSPINE_CONF_MIN_KEEP",            "3"},
+            {"LLAMA_DSPINE_CONF_BYPASS_P_GEO",        "0.82"},
+            {"LLAMA_DSPINE_CONF_HIT_ENABLE",          "0.90"},
+            {"LLAMA_DSPINE_CONF_HIT_DISABLE",         "0.95"},
+            {"LLAMA_DSPINE_CONF_HIT_MIN_UPDATES",     "10"},
+            {"LLAMA_DSPINE_CONF_LOW_RESIDENCY_RATIO", "0.45"},
+        };
+        const auto cfg = common_speculative_dspine_conf_apply_lookup(
+            common_speculative_dspine_conf_config{}, make_lookup(m));
+        ASSERT_EQ(cfg.mode, COMMON_SPEC_DSPINE_CONF_MODE_FORCE_ON);
+        ASSERT_NEAR(cfg.p_min_tok, 0.30f, 1e-6);
+        ASSERT_NEAR(cfg.p_min_cum, 0.20f, 1e-6);
+        ASSERT_EQ(cfg.min_keep, 3);
+        ASSERT_NEAR(cfg.bypass_p_geo, 0.82f, 1e-6);
+        ASSERT_NEAR(cfg.hit_gate_enable, 0.90f, 1e-6);
+        ASSERT_NEAR(cfg.hit_gate_disable, 0.95f, 1e-6);
+        ASSERT_EQ(cfg.hit_gate_min_updates, 10u);
+        ASSERT_NEAR(cfg.hit_gate_low_residency_ratio, 0.45f, 1e-6);
+
+        // Bounds clamping / invalid values for cold-start warmup envs.
+        const env_map m_clamp = {
+            {"LLAMA_DSPINE_CONF_HIT_MIN_UPDATES",     "999"},
+            {"LLAMA_DSPINE_CONF_LOW_RESIDENCY_RATIO", "1.5"},
+        };
+        const auto cfg_clamp = common_speculative_dspine_conf_apply_lookup(
+            common_speculative_dspine_conf_config{}, make_lookup(m_clamp));
+        ASSERT_EQ(cfg_clamp.hit_gate_min_updates, 64u);
+        ASSERT_NEAR(cfg_clamp.hit_gate_low_residency_ratio, 0.55f, 1e-6);
+
+        const env_map m_zero = {
+            {"LLAMA_DSPINE_CONF_HIT_MIN_UPDATES",     "0"},
+            {"LLAMA_DSPINE_CONF_LOW_RESIDENCY_RATIO", "0.0"},
+        };
+        const auto cfg_zero = common_speculative_dspine_conf_apply_lookup(
+            common_speculative_dspine_conf_config{}, make_lookup(m_zero));
+        ASSERT_EQ(cfg_zero.hit_gate_min_updates, 0u);
+        ASSERT_NEAR(cfg_zero.hit_gate_low_residency_ratio, 0.0f, 1e-6);
+
+        // Single-sided threshold override clamps cleanly so enable <= disable.
+        const env_map m_hi_only = {
+            {"LLAMA_DSPINE_CONF_CUTOFF",      "auto"},
+            {"LLAMA_DSPINE_CONF_HIT_DISABLE", "0.88"},
+        };
+        const auto cfg_hi = common_speculative_dspine_conf_apply_lookup(
+            common_speculative_dspine_conf_config{}, make_lookup(m_hi_only));
+        ASSERT_EQ(cfg_hi.mode, COMMON_SPEC_DSPINE_CONF_MODE_AUTO);
+        ASSERT_NEAR(cfg_hi.hit_gate_enable, 0.88f, 1e-6);
+        ASSERT_NEAR(cfg_hi.hit_gate_disable, 0.88f, 1e-6);
+
+        const env_map m_lo_only = {
+            {"LLAMA_DSPINE_CONF_CUTOFF",     "false"},
+            {"LLAMA_DSPINE_CONF_HIT_ENABLE", "0.96"},
+        };
+        const auto cfg_lo = common_speculative_dspine_conf_apply_lookup(
+            common_speculative_dspine_conf_config{}, make_lookup(m_lo_only));
+        ASSERT_EQ(cfg_lo.mode, COMMON_SPEC_DSPINE_CONF_MODE_FORCE_OFF);
+        ASSERT_NEAR(cfg_lo.hit_gate_enable, 0.96f, 1e-6);
+        ASSERT_NEAR(cfg_lo.hit_gate_disable, 0.96f, 1e-6);
+    }
+
+    // 6. Unified 2-Layer Env Surface: Outer (LLAMA_SPEC_DEPTH_*) & Inner (LLAMA_SPEC_PRUNE_*)
+    //    Strict precedence: new unified > legacy alias > default.
+    {
+        // 6a. Outer LLAMA_SPEC_DEPTH_* beats legacy LLAMA_SPEC_IO_ADAPTIVE* when both set
+        const env_map m_depth_both = {
+            {"LLAMA_SPEC_DEPTH_MODE",           "legacy"},
+            {"LLAMA_SPEC_IO_ADAPTIVE",          "1"},
+            {"LLAMA_SPEC_DEPTH_MIN",            "3"},
+            {"LLAMA_SPEC_IO_ADAPTIVE_MIN",      "1"},
+            {"LLAMA_SPEC_DEPTH_WIN_CAP",        "0"},
+            {"LLAMA_SPEC_IO_ADAPTIVE_WIN_CAP",  "1"},
+            {"LLAMA_SPEC_DEPTH_LONG_CTX_KV",    "8192"},
+            {"LLAMA_SPEC_DEPTH_HYST",           "0.11"},
+            {"LLAMA_SPEC_IO_ADAPTIVE_HYST",     "0.05"},
+            {"LLAMA_SPEC_DEPTH_COOLDOWN",       "7"},
+            {"LLAMA_SPEC_IO_ADAPTIVE_COOLDOWN", "2"},
+            {"LLAMA_SPEC_DEPTH_HIGH_HIT",       "0.97"},
+            {"LLAMA_SPEC_IO_ADAPTIVE_HIGH_HIT", "0.88"},
+            {"LLAMA_SPEC_DEPTH_MISS_EXP",       "0.70"},
+            {"LLAMA_SPEC_IO_ADAPTIVE_MISS_EXP", "0.95"},
+        };
+        const auto d_both = common_speculative_io_adaptive_apply_lookup(
+            common_speculative_io_adaptive_config{}, make_lookup(m_depth_both));
+        ASSERT_EQ(d_both.depth_mode, COMMON_SPEC_DEPTH_MODE_LEGACY);
+        ASSERT_TRUE(d_both.depth_mode_explicit);
+        ASSERT_TRUE(!d_both.enabled);
+        ASSERT_EQ(d_both.min_draft, 3);
+        ASSERT_TRUE(!d_both.win_cap_enabled);
+        ASSERT_EQ(d_both.zero_bypass_min_n_kv, 8192);
+        ASSERT_NEAR(d_both.hysteresis, 0.11f, 1e-6);
+        ASSERT_EQ(d_both.cooldown_steps, 7);
+        ASSERT_NEAR(d_both.high_hit_bypass, 0.97f, 1e-6);
+        ASSERT_NEAR(d_both.miss_exp, 0.70f, 1e-6);
+
+        // All 4 LLAMA_SPEC_DEPTH_MODE values: auto, io, legacy, off
+        const auto d_auto = common_speculative_io_adaptive_apply_lookup(
+            common_speculative_io_adaptive_config{}, make_lookup({{"LLAMA_SPEC_DEPTH_MODE", "auto"}, {"LLAMA_SPEC_IO_ADAPTIVE", "0"}}));
+        ASSERT_EQ(d_auto.depth_mode, COMMON_SPEC_DEPTH_MODE_AUTO);
+        ASSERT_TRUE(d_auto.enabled);
+
+        const auto d_io = common_speculative_io_adaptive_apply_lookup(
+            common_speculative_io_adaptive_config{}, make_lookup({{"LLAMA_SPEC_DEPTH_MODE", "io"}, {"LLAMA_SPEC_IO_ADAPTIVE", "0"}}));
+        ASSERT_EQ(d_io.depth_mode, COMMON_SPEC_DEPTH_MODE_IO);
+        ASSERT_TRUE(d_io.enabled);
+
+        const auto d_off = common_speculative_io_adaptive_apply_lookup(
+            common_speculative_io_adaptive_config{}, make_lookup({{"LLAMA_SPEC_DEPTH_MODE", "off"}, {"LLAMA_SPEC_IO_ADAPTIVE", "1"}}));
+        ASSERT_EQ(d_off.depth_mode, COMMON_SPEC_DEPTH_MODE_OFF);
+        ASSERT_TRUE(!d_off.enabled);
+
+        // Invalid unified value falls back cleanly to legacy alias
+        const auto d_inv_fb = common_speculative_io_adaptive_apply_lookup(
+            common_speculative_io_adaptive_config{}, make_lookup({
+                {"LLAMA_SPEC_DEPTH_MODE",      "bogus"},
+                {"LLAMA_SPEC_IO_ADAPTIVE",     "0"},
+                {"LLAMA_SPEC_DEPTH_MIN",       "not_an_int"},
+                {"LLAMA_SPEC_IO_ADAPTIVE_MIN", "2"},
+            }));
+        ASSERT_TRUE(!d_inv_fb.depth_mode_explicit);
+        ASSERT_TRUE(!d_inv_fb.enabled);
+        ASSERT_EQ(d_inv_fb.min_draft, 2);
+        ASSERT_EQ(d_inv_fb.zero_bypass_min_n_kv, 4096); // default 4096
+
+        // 6b. Inner LLAMA_SPEC_PRUNE_* beats legacy LLAMA_DSPINE_CONF_* when both set
+        const env_map m_prune_dspine = {
+            {"LLAMA_SPEC_PRUNE_MODE",         "utility"},
+            {"LLAMA_DSPINE_CONF_CUTOFF",      "off"},
+            {"LLAMA_SPEC_PRUNE_MIN_KEEP",     "3"},
+            {"LLAMA_DSPINE_CONF_MIN_KEEP",    "1"},
+            {"LLAMA_SPEC_PRUNE_MIN_P",        "0.33"},
+            {"LLAMA_DSPINE_CONF_MIN_P",       "0.10"},
+            {"LLAMA_SPEC_PRUNE_MIN_CUM",      "0.22"},
+            {"LLAMA_DSPINE_CONF_MIN_CUM",     "0.05"},
+            {"LLAMA_SPEC_PRUNE_ROW_COST",     "0.18"},
+            {"LLAMA_SPEC_PRUNE_BYPASS_P_GEO", "0.84"},
+            {"LLAMA_DSPINE_CONF_BYPASS_P_GEO","0.60"},
+        };
+        const auto p_dsp = common_speculative_dspine_conf_apply_lookup(
+            common_speculative_dspine_conf_config{}, make_lookup(m_prune_dspine));
+        ASSERT_EQ(p_dsp.mode, COMMON_SPEC_DSPINE_CONF_MODE_UTILITY);
+        ASSERT_EQ(p_dsp.min_keep, 3);
+        ASSERT_NEAR(p_dsp.p_min_tok, 0.33f, 1e-6);
+        ASSERT_NEAR(p_dsp.p_min_cum, 0.22f, 1e-6);
+        ASSERT_TRUE(p_dsp.row_cost_explicit);
+        ASSERT_NEAR(p_dsp.row_cost_ratio, 0.18f, 1e-6);
+        ASSERT_NEAR(p_dsp.bypass_p_geo, 0.84f, 1e-6);
+
+        // 6c. Inner LLAMA_SPEC_PRUNE_* beats legacy LLAMA_SPEC_ADAPTIVE_LEN* when both set
+        const env_map m_prune_alen = {
+            {"LLAMA_SPEC_PRUNE_MODE",            "auto"},
+            {"LLAMA_SPEC_ADAPTIVE_LEN",          "0"},
+            {"LLAMA_SPEC_PRUNE_MIN_KEEP",        "4"},
+            {"LLAMA_SPEC_ADAPTIVE_LEN_MIN",      "1"},
+            {"LLAMA_SPEC_PRUNE_MIN_CUM",         "0.19"},
+            {"LLAMA_SPEC_ADAPTIVE_LEN_P_MIN",    "0.04"},
+            {"LLAMA_SPEC_PRUNE_ROW_COST",        "0.14"},
+            {"LLAMA_SPEC_ADAPTIVE_LEN_ROW_COST", "0.30"},
+            {"LLAMA_SPEC_PRUNE_BYPASS_P_GEO",    "0.81"},
+        };
+        const auto p_al = common_speculative_adaptive_len_apply_lookup(
+            common_speculative_adaptive_len_config{}, make_lookup(m_prune_alen));
+        ASSERT_TRUE(p_al.enabled);
+        ASSERT_TRUE(p_al.couple_outer_row_cost);
+        ASSERT_EQ(p_al.min_draft, 4);
+        ASSERT_NEAR(p_al.p_surv_min, 0.19f, 1e-6);
+        ASSERT_TRUE(p_al.row_cost_explicit);
+        ASSERT_NEAR(p_al.row_cost_ratio, 0.14f, 1e-6);
+        ASSERT_NEAR(p_al.bypass_p_geo, 0.81f, 1e-6);
+    }
+}
+
+void test_common_utility_env_helpers() {
+    // NO_COLOR (https://no-color.org/): only non-empty disables colors.
+    ASSERT_TRUE(!common_runtime_config::is_no_color_env(nullptr));
+    ASSERT_TRUE(!common_runtime_config::is_no_color_env(""));
+    ASSERT_TRUE(common_runtime_config::is_no_color_env("1"));
+    ASSERT_TRUE(common_runtime_config::is_no_color_env("0"));
+
+    // TERM: only exact "dumb" disables colors.
+    ASSERT_TRUE(!common_runtime_config::is_dumb_term_env(nullptr));
+    ASSERT_TRUE(!common_runtime_config::is_dumb_term_env(""));
+    ASSERT_TRUE(!common_runtime_config::is_dumb_term_env("xterm-256color"));
+    ASSERT_TRUE(common_runtime_config::is_dumb_term_env("dumb"));
+
+    // MODEL_ENDPOINT / HF_ENDPOINT resolution & trailing slash normalization.
+    ASSERT_EQ(common_runtime_config::resolve_model_endpoint(nullptr, nullptr),
+              std::string("https://huggingface.co/"));
+    ASSERT_EQ(common_runtime_config::resolve_model_endpoint(nullptr, "https://hf-mirror.com"),
+              std::string("https://hf-mirror.com/"));
+    ASSERT_EQ(common_runtime_config::resolve_model_endpoint(nullptr, "https://hf-mirror.com/"),
+              std::string("https://hf-mirror.com/"));
+    ASSERT_EQ(common_runtime_config::resolve_model_endpoint("https://models.example.com", "https://hf-mirror.com"),
+              std::string("https://models.example.com/"));
+    // Empty string is safe (no UB on .back()) and preserves non-null precedence.
+    ASSERT_EQ(common_runtime_config::resolve_model_endpoint("", "https://hf-mirror.com"),
+              std::string(""));
+
+    // Non-empty string env parsing (used by server-http GCP AIP_* vars).
+    ASSERT_EQ(common_runtime_config::parse_non_empty_env(nullptr, "8080"),
+              std::string("8080"));
+    ASSERT_EQ(common_runtime_config::parse_non_empty_env("", "8080"),
+              std::string("8080"));
+    ASSERT_EQ(common_runtime_config::parse_non_empty_env("9090", "8080"),
+              std::string("9090"));
+    ASSERT_EQ(common_runtime_config::parse_non_empty_env("predict", "/predict", true),
+              std::string("/predict"));
+    ASSERT_EQ(common_runtime_config::parse_non_empty_env("/custom", "/predict", true),
+              std::string("/custom"));
+    ASSERT_EQ(common_runtime_config::parse_non_empty_env("", "", true),
+              std::string(""));
+
+    // Live env lookup via read_non_empty_env (no static caching).
+    {
+        ScopedEnv e_mode("AIP_MODE", nullptr);
+        ScopedEnv e_route("AIP_PREDICT_ROUTE", nullptr);
+        ASSERT_EQ(common_runtime_config::read_non_empty_env("AIP_MODE", ""), std::string(""));
+        ASSERT_EQ(common_runtime_config::read_non_empty_env("AIP_PREDICT_ROUTE", "/predict", true),
+                  std::string("/predict"));
+
+        e_mode.set("PREDICTION");
+        e_route.set("v1/predict");
+        ASSERT_EQ(common_runtime_config::read_non_empty_env("AIP_MODE", ""), std::string("PREDICTION"));
+        ASSERT_EQ(common_runtime_config::read_non_empty_env("AIP_PREDICT_ROUTE", "/predict", true),
+                  std::string("/v1/predict"));
+
+        e_route.set("");
+        ASSERT_EQ(common_runtime_config::read_non_empty_env("AIP_PREDICT_ROUTE", "/predict", true),
+                  std::string("/predict"));
     }
 }
 
@@ -373,6 +625,7 @@ int main() {
     test_overrides_and_parsing_edge_cases();
     test_dynamic_env_reread_and_single_var_helpers();
     test_subsystem_apply_lookup_helpers();
+    test_common_utility_env_helpers();
     std::printf("test-spec-runtime-config: ALL PASSED\n");
     return 0;
 }

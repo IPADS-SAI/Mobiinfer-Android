@@ -199,6 +199,28 @@ int main(void) {
     for (uint32_t i = 0; i < 4096; ++i) g_orig[i] = (i < 3800) ? 10.0f : -10.0f;
     fails += verify_case("dense_all1_4096", 4096, 3800, true, NULL);
 
+    // 6. Qwen4 QSA block-4 TOP_K(k=514) shapes at 4K/8K/16K (n_blk = 1024, 2048, 4096)
+    fill_qsa(1024, 1024);
+    fails += verify_case("qsa_blk4_4k_k514", 1024, 514, true, NULL);
+    fill_qsa(2048, 2048);
+    fails += verify_case("qsa_blk4_8k_k514", 2048, 514, true, NULL);
+    fill_qsa(4096, 4096);
+    fails += verify_case("qsa_blk4_16k_k514", 4096, 514, true, NULL);
+
+    // Verify single-row large-k TOP_K keeps n_chunks == 1 (avoids Stage-1/2 bitonic merge).
+    {
+        const uint32_t qsa_ns[4] = { 1024u, 2048u, 4096u, 16384u };
+        for (int i = 0; i < 4; ++i) {
+            struct htp_sort_vtcm_layout lay;
+            const bool ok = htp_sort_solve_layout(&lay, qsa_ns[i], 1u, 514u, 8u, 4u * 1024u * 1024u, true);
+            if (!ok || lay.n_chunks != 1u) {
+                printf("FAIL layout n=%u k=514 M=1: ok=%d n_chunks=%u (expected 1)\n",
+                       (unsigned) qsa_ns[i], (int) ok, (unsigned) lay.n_chunks);
+                fails++;
+            }
+        }
+    }
+
     if (fails > 0) {
         printf("RESULT: FAIL (%d mismatches)\n", fails);
         return 1;

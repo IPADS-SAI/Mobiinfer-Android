@@ -12,24 +12,30 @@ During autoregressive decode (`T = 1`–`6` tokens/step), mobile LLMs are strict
 
 Desktop GGUF presets (`Q2_K`, `Q3_K_S`, `Q3_K_M`, `Q4_K_M`, `IQ3_XXS`) break down on mobile NPUs for three reasons:
 
-1. **Hexagon HTP fast-path formats vs. lookup-table (`IQ*`) formats**:
-   - On Hexagon HTP, **`Q4_0`**, **`Q3_K_COMPACT`**, **`Q2_K`**, **`Q4_K`**, and **`Q6_K`** run on dedicated compact L1D scalar-broadcast HVX `vrmpy` / `vdmpy` decode kernels and HMX tiled prefill pipelines with zero LUT indirection.
-   - Lookup-table formats (`IQ3_XXS`, `IQ2_*`, `IQ1_*`) require per-block codebook gathers that inflate HVX cycle count and are unsupported by the Hexagon tiled expert packer (`tools/moe/pack_hexagon.py`).
+1. **Hexagon HTP native formats (scalar/K-quants & 16-entry `vlut16` `IQ*_NL*`) vs. unsupported desktop multi-codebook `IQ*` formats**:
+   - On Hexagon HTP, **`Q4_0`**, **`Q3_K_COMPACT`**, **`Q2_K`**, **`Q4_K`**, and **`Q6_K`** run on dedicated compact L1D scalar-broadcast HVX `vrmpy` / `vdmpy` decode kernels and HMX tiled prefill pipelines.
+   - In addition, Hexagon HTP natively accelerates **16-entry `vlut16` nonlinear Lloyd-Max formats** — **`IQ4_NL`** (`4.50 bpw`, `QK=32`), **`IQ5_NL_G16`** (`5.50 bpw`, `QK=16`, UE5M3 scale), **`IQ3_NL_G16`** (`3.50 bpw`, `QK=16`, UE5M3 scale), and **`IQ2_NL_G16`** (`2.50 bpw`, `QK=16`, UE5M3 scale) — with 0-spill HVX `vlut16` decode kernels, software-pipelined HMX prefill dequantizers, pure-HVX `GET_ROWS`, and **`1.000×` zero-bloat** tiled packing in `tools/moe/pack_hexagon.py`. These formats enable **Pure-NPU Zero-K-Quant** builds (`IQ5_NL_G16` + `IQ4_NL` dense backbone + `IQ3_NL_G16` or `IQ2_NL_G16` routed experts) with zero K-quant tensors anywhere in the GGUF.
+   - By contrast, desktop multi-codebook lookup-table formats (**`IQ3_XXS`**, **`IQ2_XXS`**, **`IQ2_XS`**, **`IQ2_S`**, **`IQ1_S`**, **`IQ1_M`**, **`IQ3_S`**, **`IQ4_XS`**) rely on large multi-entry codebook gathers that inflate HVX cycle count and are **not supported** by the Hexagon tiled expert packer (`tools/moe/pack_hexagon.py`).
 2. **Dense backbone vs. routed expert asymmetry**:
    - In a sparse MoE model, **100% of dense weights** (attention/GDN projections, shared experts, hyper-connections, `output.weight`) are read on **every single token**, yet account for only **~10–15% of total model size** (excluding lookup-only embeddings).
    - Quantizing the dense backbone down to `Q2_K` or `Q3_K_M` saves almost no storage (`~0.25 GiB`), yet causes catastrophic perplexity collapse (`+2.0` to `+3.6` PPL!). Conversely, over-promoting dense projections to `Q5_K`/`Q8_0` (as desktop `Q3_K_S` does) silently inflates per-token DRAM reads by `+15%`.
-   - **Rule of thumb**: Keep the **dense backbone** at crisp, HTP-fast 4-bit (`Q4_0` or `Q4_K_M`) with `output.weight` at `Q6_K` and `per_layer_token_embd.weight` (PLE) at `Q4_0`, while aggressively compressing the **routed experts** (`ffn_{gate,up,down}_exps`) to `imatrix`-calibrated `Q2_K`, `Q3_K` (`Q3_K_COMPACT`), or `Q4_0`.
-3. **Zero-inflation Hexagon packing (`Q3_K_COMPACT`)**:
+   - **Rule of thumb**: Keep the **dense backbone** at crisp, HTP-fast 4-bit/5-bit (**Pure-NPU `IQ4_NL` + `IQ5_NL_G16`**, or `Q4_0`/`Q4_K_M` + `Q6_K` `output.weight`) with `per_layer_token_embd.weight` (PLE) at `IQ4_NL` or `Q4_0`, while compressing the **routed experts** (`ffn_{gate,up,down}_exps`) to PTQ/imatrix-calibrated `IQ3_NL_G16`, `IQ2_NL_G16`, `Q3_K` (`Q3_K_COMPACT`), `Q2_K`, or `IQ4_NL`/`Q4_0`.
+3. **Zero-inflation Hexagon packing (`1.000×`)**:
+   - All Hexagon NPU-native `IQ*_NL*` formats (`IQ4_NL`, `IQ5_NL_G16`, `IQ3_NL_G16`, `IQ2_NL_G16`, plus group-32 `IQ3_NL`/`IQ2_NL`) pack into `1.000×` zero-padding tiles (`576 B` / `32×32` for `IQ4_NL`; `1408 B` / `896 B` / `640 B` per `32×64` tile for `IQ5`/`IQ3`/`IQ2`).
    - Standard GGUF `Q3_K` packs 110 bytes per 256-weight superblock (`3.4375 bpw`). Using `tools/moe/pack_hexagon.py --compact-q3k` repacks `Q3_K` routed experts into `Q3_K_COMPACT` (`1.000×` size inflation, `4096 B` `O_DIRECT`-aligned) with native HVX unpacking — saving `~14%` HTP RAM versus padded `Q3_K` tiles.
 
-| Format | Bits / Weight (Eff.) | Hexagon HTP Decode Fast Path | Best Role in Mobile MoE |
-|---|---:|---|---|
-| **`Q4_0`** | `4.50` | Fastest scalar-broadcast `vrmpy` (`QK=32`) | Dense backbone, PLE (`per_layer_token_embd`), fast 4-bit routed experts |
-| **`Q4_K`** | `4.50`–`4.85` | Fast fused-scale HVX `vrmpy` (`QK=256`) | High-accuracy dense backbone (`Q4_K_M`), 4-bit routed experts |
-| **`Q3_K` / `Q3_K_COMPACT`** | `3.44` | Compact pipelined 32×4 HVX (`1.00×` RAM) | Best quality-per-byte routed experts for 12–16 GB phones |
-| **`Q2_K`** | `2.63` | Packed `vdmpy` HVX (`QK=256`) | Ultra-compact routed experts for 8–12 GB phones or wide cache windows |
-| **`Q6_K`** | `6.56` | High-precision IEEE-sf HVX (`QK=256`) | `output.weight` (`lm_head`) and sensitive attention/down projections |
-| **`IQ3_XXS` / `IQ2_*`** | `2.0`–`3.1` | LUT-heavy (not supported in tiled MoE pack) | Avoid for mobile Hexagon MoE routed experts |
+| Format | Bits / Weight (Eff.) | Block Size (`QK`) | Hexagon HTP Fast Path | Best Role in Mobile MoE |
+|---|---:|---:|---|---|
+| **`IQ4_NL`** | `4.50` | `32` | Native HVX `vlut16` + HMX + `GET_ROWS` (`1.000×` tile) | `token_embd`, `per_layer_token_embd` (PLE), Pure-NPU dense backbone, 4-bit routed experts |
+| **`IQ5_NL_G16`** | `5.50` | `16` | Native HVX `vlut16` + HMX (`UE5M3` scale, `1.000×` tile) | Zero-K-quant replacement for `Q5_K`/`Q6_K` on `output.weight`, `attn_v`, `attn_qkv`, `attn_output`, `ffn_down_shexp`, `ssm_out` |
+| **`IQ3_NL_G16`** | `3.50` | `16` | Native HVX `vlut16` + HMX (`UE5M3` scale, `1.000×` tile) | Primary Pure-NPU 3.5-bit routed experts (`SwiGLU-AWQ + MoE-Reg GPTQ`) |
+| **`IQ2_NL_G16`** | `2.50` | `16` | Native HVX `vlut16` + HMX (`UE5M3` scale, `1.000×` tile) | Ultra-compact Pure-NPU 2.5-bit routed experts (`AWQ + GPTQ + Exact-CD`) |
+| **`Q4_0`** | `4.50` | `32` | Scalar-broadcast `vrmpy` + HMX + `GET_ROWS` (`1.000×` tile) | Classic dense backbone, PLE (`per_layer_token_embd`), fast 4-bit routed experts |
+| **`Q4_K`** | `4.50`–`4.85` | `256` | Fused-scale HVX `vrmpy` (`1.111×` tile) | High-accuracy K-quant dense backbone (`Q4_K_M`), 4-bit routed experts |
+| **`Q3_K` / `Q3_K_COMPACT`** | `3.44` | `256` | Compact pipelined 32×4 HVX (`1.000×` compact RAM) | K-quant routed experts for 12–16 GB phones |
+| **`Q2_K`** | `2.63` | `256` | Packed `vdmpy` HVX (`1.000×` tile) | K-quant 2-bit routed experts for 8–12 GB phones |
+| **`Q6_K`** | `6.56` | `256` | High-precision IEEE-sf HVX (`1.067×` tile) | K-quant `output.weight` (`lm_head`) and sensitive projections |
+| **`IQ3_XXS`, `IQ2_XXS`, `IQ2_S`, `IQ1_S`, `IQ1_M`, `IQ3_S`, `IQ4_XS`** | `1.5`–`4.25` | `256` | Multi-codebook desktop LUT (**unsupported** in Hexagon tiled MoE pack) | Avoid for mobile Hexagon MoE — use `IQ{2,3,4,5}_NL*` instead |
 
 ---
 
@@ -247,9 +253,60 @@ In SwiGLU MoE blocks, `ffn_down_exps` multiplies the high-dynamic-range `SiLU(ga
 
 ---
 
-## 5. Advanced Offline Optimizations Compatible with Standard GGUF
+## 5. Pure-NPU Zero-K-Quant Recipes & Hessian PTQ Calibration (`tools/moe/ptq/`)
 
-`imatrix` adjusts quantization **block scales** while leaving underlying weights unchanged. For even tighter 2-bit and 3-bit targets, three offline weight-optimization families can be applied **before** packing into standard `Q4_0` / `Q3_K_COMPACT` / `Q2_K` GGUF tensors — delivering **zero extra runtime cost** on Hexagon HTP:
+While `imatrix` improves per-block scale selection, combining Hexagon's **16-entry `vlut16` nonlinear formats** (`IQ4_NL`, `IQ5_NL_G16`, `IQ3_NL_G16`, `IQ2_NL_G16`) with second-order offline PTQ (**SwiGLU-AWQ + MoE-Regularized GPTQ + Exact-CD**) achieves near-FP16 accuracy at `3.50 bpw` (and strong 2.5-bit recovery at `2.50 bpw`) with **zero K-quant tensors** and **zero inference tax** on Hexagon HTP.
+
+### 5.1 Pure-NPU Zero-K-Quant Base Quantization
+
+Build a strict Zero-K-Quant base GGUF directly from `F16` using `IQ4_NL` as the base type, `IQ5_NL_G16` for sensitive dense projections and `output.weight`, and `IQ3_NL_G16` (or `IQ2_NL_G16`) for routed experts:
+
+```sh
+./build-cuda/bin/llama-quantize \
+    --imatrix ./model-f16-imatrix.gguf \
+    --token-embedding-type iq4_nl \
+    --output-tensor-type iq5_nl_g16 \
+    --tensor-type "attn_v\.weight=iq5_nl_g16" \
+    --tensor-type "attn_qkv\.weight=iq5_nl_g16" \
+    --tensor-type "attn_output\.weight=iq5_nl_g16" \
+    --tensor-type "ffn_down_shexp\.weight=iq5_nl_g16" \
+    --tensor-type "ssm_out\.weight=iq5_nl_g16" \
+    --tensor-type "ffn_.*_exps\.weight=iq3_nl_g16" \
+    /path/to/Model-F16.gguf \
+    ./Model-PureNPU-IQ5G16-IQ4NL-expIQ3G16-imatrix.gguf \
+    IQ4_NL 16
+```
+
+*(For 2.5-bit routed experts, replace `iq3_nl_g16` with `iq2_nl_g16`.)*
+
+**Two critical flags to watch**:
+1. **Prevent silent K-quant promotion (`--output-tensor-type iq5_nl_g16` and `--tensor-type "attn_qkv\.weight=iq5_nl_g16"`)**:
+   - In `src/llama-quant.cpp`, `output.weight` defaults to `Q6_K` unless `--output-tensor-type` is specified.
+   - `category_is_attn_v()` groups both `attn_v.weight` and `attn_qkv.weight` together and auto-promotes them to `Q5_K` under `LLAMA_FTYPE_MOSTLY_IQ4_NL` whenever `n_gqa >= 4`. Including both `--tensor-type "attn_v\.weight=iq5_nl_g16"` and `--tensor-type "attn_qkv\.weight=iq5_nl_g16"` guarantees **zero K-quant tensors** in the output GGUF.
+2. **`per_layer_token_embd.weight` (PLE) 64-bit / `IQ4_NL` / `Q4_0` handling**:
+   - On Qwen4-35B-A3B, `per_layer_token_embd.weight` is ~`10.7 GiB` at `4.50 bpw` (exceeding 4 GiB, so Hexagon HTP uses 64-bit byte-offset addressing in `GET_ROWS` together with `GGML_HEXAGON_DMA64=1`).
+   - In `src/llama-quant.cpp`, `per_layer_token_embd.weight` follows `--token-embedding-type` by default — so `--token-embedding-type iq4_nl` quantizes both `token_embd.weight` and `per_layer_token_embd.weight` into HTP-native `IQ4_NL` (with pure-HVX `GET_ROWS` parity with `Q4_0`). If you instead want to pin PLE independently (for example, keeping `Q4_0` PLE under a K-quant recipe), pass an explicit `--tensor-type '^per_layer_token_embd\.weight$=q4_0'` (or `=iq4_nl`).
+
+### 5.2 Second-Order Hessian PTQ Calibration (`tools/moe/ptq/`)
+
+After producing the quantized base GGUF above, run the offline GPU PTQ pipeline in [`tools/moe/ptq/`](../tools/moe/ptq/README.md) to replace only the routed expert tensors (`blk.*.ffn_{gate,up,down}_exps.weight`) with second-order calibrated weights while keeping the Pure-NPU dense backbone byte-for-byte identical:
+
+1. **Capture per-expert Hessians** (`tools/moe/ptq/hessian_dump.cpp`):
+   Collects per-layer input activations `X_L*.fp16`, routing IDs `ids_L*.i16`, and per-expert FP64 down-projection Hessians `H_down_L*.f32` from the original `F16` GGUF.
+2. **SwiGLU-AWQ + MoE-Regularized GPU-GPTQ** (`tools/moe/ptq/ptq_calibrate.py`):
+   Solves per-expert algebraic SwiGLU smoothing scales ($W_{\text{up}}' = S^{-1} W_{\text{up}}$, $W_{\text{down}}' = W_{\text{down}} S$, $H_{\text{down}}' = S^{-1} H_{\text{down}} S^{-1}$) followed by shrinkage-regularized full-Hessian GPTQ (`--damp 0.25 --tau-in 4096`) with 3-candidate discrete scale polish.
+3. **Exact Full-Hessian Discrete Coordinate Descent (`Exact-CD`)** (`tools/moe/ptq/cd_polish_calibrate.py`):
+   Applies 5 alternating sweeps of exact column codebook argmin + exact 16-column UE5M3 scale argmin (strongly recommended for 2.5-bit `IQ2_NL_G16`).
+4. **Pack to Zero-Bloat Hexagon LES** (`tools/moe/convert_gguf_hexagon.py` / `tools/moe/pack_hexagon.py`):
+   Produces a `1.000×` zero-bloat, `4096 B` `O_DIRECT`-aligned Hexagon LES bundle with per-expert IEEE CRC32 checksums.
+
+See [`tools/moe/ptq/README.md`](../tools/moe/ptq/README.md) for complete build instructions, CLI invocations, fused CuPy NVRTC kernel options (`PTQ_DISABLE_FUSED_CUDA=1` fallback), and CPU unit tests.
+
+---
+
+## 6. Other Offline Optimizations Compatible with Standard GGUF
+
+`imatrix` adjusts quantization **block scales** while leaving underlying weights unchanged. Beyond the built-in `tools/moe/ptq/` pipeline for `IQ{2,3}_NL_G16`, three offline weight-optimization families also target standard `Q4_0` / `Q3_K_COMPACT` / `Q2_K` GGUF tensors at zero runtime cost on Hexagon HTP:
 
 | Technique | Core Mechanism | Compatibility with Mobile Hexagon HTP |
 |---|---|---|
@@ -259,7 +316,7 @@ In SwiGLU MoE blocks, `ffn_down_exps` multiplies the high-dynamic-range `SiLU(ga
 
 ---
 
-## 6. End-to-End Pipeline & Quality Gate
+## 7. End-to-End Pipeline & Quality Gate
 
 Always verify every newly quantized GGUF through a strict three-stage pipeline before shipping to Android devices:
 
@@ -300,6 +357,7 @@ Quantizing the target MoE model shifts intermediate hidden states (`htap`) and v
 
 ## See Also
 
-- [`docs/gguf-hexagon-conversion-guide.md`](gguf-hexagon-conversion-guide.md) — Converting & packing quantized MoE GGUFs (`--compact-q3k`, IEEE CRC32, Android deployment).
+- [`tools/moe/ptq/README.md`](../tools/moe/ptq/README.md) — Hexagon NPU Zero-K-Quant PTQ calibration toolset (`hessian_dump`, `SwiGLU-AWQ + MoE-Reg GPTQ`, `Exact-CD`, fused CuPy NVRTC kernels).
+- [`docs/gguf-hexagon-conversion-guide.md`](gguf-hexagon-conversion-guide.md) — Converting & packing quantized MoE GGUFs (`IQ*_NL*`, `--compact-q3k`, IEEE CRC32, Android deployment).
 - [`docs/draft-quant-drift-alignment-guide.md`](draft-quant-drift-alignment-guide.md) — Aligning `DFlash2` / `DSpark` speculative drafts to quantized target GGUFs.
 - [`docs/residual-projection-extraction-guide.md`](residual-projection-extraction-guide.md) — Extracting zero-reload runtime residual projection adapters (`--residual-proj`).

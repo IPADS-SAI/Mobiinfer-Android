@@ -236,12 +236,18 @@ std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen35::graph::build_qkvz(
     const int64_t n_seqs       = ubatch.n_seqs;
     const int64_t n_seq_tokens = ubatch.n_seq_tokens;
 
-    ggml_tensor * qkv_mixed = build_lora_mm(model.layers[il].wqkv, input, model.layers[il].wqkv_s);
-    qkv_mixed = ggml_reshape_3d(ctx0, qkv_mixed, qkv_mixed->ne[0], n_seq_tokens, n_seqs);
-    cb(qkv_mixed, "linear_attn_qkv_mixed", il);
-
-    ggml_tensor * z = build_lora_mm(model.layers[il].wqkv_gate, input, model.layers[il].wqkv_gate_s);
+    ggml_tensor * qkv_mm = build_lora_mm(model.layers[il].wqkv, input, model.layers[il].wqkv_s);
+    ggml_tensor * z      = build_lora_mm(model.layers[il].wqkv_gate, input, model.layers[il].wqkv_gate_s);
     cb(z, "z", il);
+
+    // Emit qkv_mm and z back-to-back on the shared attn_norm input so HTP can fuse
+    // (wqkv, wqkv_gate) -> MUL_MAT_NX when quant types match and z is already materialized
+    // before build_norm_gated(), unlocking fused RMS_NORM+MUL + SILU+MUL (rms-swiglu-f32).
+    ggml_build_forward_expand(gf, qkv_mm);
+    ggml_build_forward_expand(gf, z);
+
+    ggml_tensor * qkv_mixed = ggml_reshape_3d(ctx0, qkv_mm, qkv_mm->ne[0], n_seq_tokens, n_seqs);
+    cb(qkv_mixed, "linear_attn_qkv_mixed", il);
 
     return { qkv_mixed, z };
 }
@@ -399,24 +405,25 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
         conv_output_proper = build_conv_tree_and_snaps(inp, conv_states_all, qkv_mixed, conv_kernel,
                 conv_kernel_size - 1, /*dilation=*/ 1, conv_channels, il, &deferred_conv_cpys);
     } else {
-        ggml_tensor * conv_input = build_conv_state(inp, conv_states_all, qkv_mixed, conv_kernel_size, conv_channels, il);
+        ggml_tensor * conv_input = build_conv_state(inp, conv_states_all, qkv_mixed,
+                conv_kernel_size, conv_channels, il, &deferred_conv_cpys);
         conv_output_proper = ggml_ssm_conv(ctx0, conv_input, conv_kernel);
     }
-
-    ggml_tensor * state = build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs);
-    state = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim, num_v_heads, n_seqs);
-    cb(state, "state_predelta", il);
-
     cb(conv_output_proper, "conv_output_raw", il);
 
-    ggml_tensor * conv_output_silu = ggml_silu(ctx0, conv_output_proper);
+    ggml_tensor * conv_output_silu = ggml_silu_inplace(ctx0, conv_output_proper);
     cb(conv_output_silu, "conv_output_silu", il);
+
     if (!deferred_conv_cpys.empty()) {
         ggml_build_forward_expand(gf, conv_output_silu);
         for (ggml_tensor * cpy : deferred_conv_cpys) {
             ggml_build_forward_expand(gf, cpy);
         }
     }
+
+    ggml_tensor * state = build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs);
+    state = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim, num_v_heads, n_seqs);
+    cb(state, "state_predelta", il);
 
     ggml_tensor * conv_qkv_mix = conv_output_silu;
 

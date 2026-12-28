@@ -297,6 +297,73 @@ class PackHexagonTests(unittest.TestCase):
                         "--compact-q3k",
                     ])
 
+    def test_pack_npu_native_iq_nl_types_tile_sizes_and_crc32(self) -> None:
+        """Verify pack_hexagon.py supports all 6 NPU-native IQ_NL types with exact zero-inflation tile sizes."""
+        # Expected 32x64 (or 2x 32x32 for IQ4_NL) tile sizes for shape [ne0=256, ne1=64, experts=2]:
+        #   IQ4_NL:     (256/32)*18 * 64 =  9,216 B  (576 B / 32x32 tile)
+        #   IQ2_NL:     (256/32)*10 * 64 =  5,120 B  (640 B / 32x64 tile)
+        #   IQ3_NL:     (256/32)*14 * 64 =  7,168 B  (896 B / 32x64 tile)
+        #   IQ2_NL_G16: (256/16)*5  * 64 =  5,120 B  (640 B / 32x64 tile)
+        #   IQ3_NL_G16: (256/16)*7  * 64 =  7,168 B  (896 B / 32x64 tile)
+        #   IQ5_NL_G16: (256/16)*11 * 64 = 11,264 B (1408 B / 32x64 tile)
+        npu_types = [
+            (GGMLQuantizationType.IQ4_NL,      9216),
+            (GGMLQuantizationType.IQ2_NL,      5120),
+            (GGMLQuantizationType.IQ3_NL,      7168),
+            (GGMLQuantizationType.IQ2_NL_G16,  5120),
+            (GGMLQuantizationType.IQ3_NL_G16,  7168),
+            (GGMLQuantizationType.IQ5_NL_G16, 11264),
+        ]
+        expert_count = 2
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            model = root / "tiny-npu-iqnl.gguf"
+            arch = "qwen4exp"
+            w = GGUFWriter(model, arch)
+            w.add_uint32(f"{arch}.block_count", len(npu_types))
+            w.add_uint32(f"{arch}.expert_count", expert_count)
+            w.add_uint32(f"{arch}.expert_used_count", 2)
+            embd = np.arange(32 * 64, dtype=np.float32).reshape((64, 32))
+            w.add_tensor("token_embd.weight", embd)
+
+            for layer, (qt, expected_bytes) in enumerate(npu_types):
+                for idx, fam in enumerate(("ffn_gate_exps", "ffn_up_exps", "ffn_down_exps")):
+                    arr = _make_raw_tensor_bytes(qt, 256, 64, expert_count, seed=100 + layer * 10 + idx)
+                    self.assertEqual(arr.nbytes // expert_count, expected_bytes)
+                    w.add_tensor(f"blk.{layer}.{fam}.weight", arr, raw_shape=arr.shape, raw_dtype=qt)
+
+            w.write_header_to_file()
+            w.write_kv_data_to_file()
+            w.write_tensors_to_file()
+            w.close()
+
+            raw_dir = root / "experts-raw"
+            experts_tool.main(["extract", "--model", str(model), "--out-dir", str(raw_dir)])
+            experts_tool.main(["verify", "--model", str(model), "--experts", str(raw_dir)])
+
+            tiled_dir = root / "experts-tiled"
+            pack_hexagon.main([
+                "--experts", str(raw_dir),
+                "--out-dir", str(tiled_dir),
+                "--lib-dir", str(self.lib_dir),
+                "--workers", "2",
+            ])
+            manifest = json.loads((tiled_dir / "manifest.json").read_text())
+            self.assertEqual(manifest["backend_layout"], "hexagon-tiled-v1")
+            ec = manifest["hexagon_conversion"]["expert_checksums"]
+            for layer, (qt, expected_bytes) in enumerate(npu_types):
+                fname = f"layer_{layer:03d}.bin"
+                expected_stride = 3 * expected_bytes
+                self.assertEqual(ec[fname]["stride"], expected_stride, f"stride mismatch for {qt.name}")
+                raw_size = (raw_dir / fname).stat().st_size
+                tiled_size = (tiled_dir / fname).stat().st_size
+                self.assertEqual(tiled_size, expected_stride * expert_count, f"file size mismatch for {qt.name}")
+                self.assertEqual(tiled_size, raw_size, f"expected zero inflation for {qt.name}")
+                data = (tiled_dir / fname).read_bytes()
+                for e in range(expert_count):
+                    chunk = data[e * expected_stride : (e + 1) * expected_stride]
+                    self.assertEqual(zlib.crc32(chunk) & 0xFFFFFFFF, ec[fname]["crc32"][e])
+
 
 if __name__ == "__main__":
     unittest.main()

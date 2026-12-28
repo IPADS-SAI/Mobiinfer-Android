@@ -10,6 +10,23 @@ import java.util.Locale
  * active downloads.
  */
 object DownloadCleanupHelper {
+    internal data class FailureText(val notification: String, val detail: String)
+
+    // The terminal notification can appear on the lock screen. Never interpolate
+    // exception messages there. Even in the app, extract only known diagnostics
+    // because transport exceptions can contain signed URLs and local paths.
+    internal fun failureText(error: Exception, notification: String, outOfSpace: String): FailureText {
+        val message = error.message.orEmpty()
+        val status = Regex("""\b(?:HTTP|returned)\s+([4-5][0-9]{2})\b""", RegexOption.IGNORE_CASE).find(message)
+        val detail = when {
+            isOutOfSpaceError(error) -> outOfSpace
+            status != null -> "HTTP ${status.groupValues[1]}"
+            message.contains("SHA-256", ignoreCase = true) -> "SHA-256"
+            message.contains("MD5", ignoreCase = true) -> "MD5"
+            else -> error.javaClass.simpleName.ifBlank { "Exception" }
+        }
+        return FailureText(notification, detail)
+    }
 
     enum class Range416Action {
         /** Local `.tmp` exactly matches server total size; safe to finalize and verify checksum. */

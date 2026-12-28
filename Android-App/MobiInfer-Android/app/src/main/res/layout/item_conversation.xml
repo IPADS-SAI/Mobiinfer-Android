@@ -41,6 +41,12 @@
             android:textSize="11.5sp" />
     </LinearLayout>
 
+    <CheckBox
+        android:id="@+id/cb_conv_select"
+        android:layout_width="48dp"
+        android:layout_height="48dp"
+        android:visibility="gone" />
+
     <ImageButton
         android:id="@+id/btn_conv_delete"
         android:layout_width="32dp"

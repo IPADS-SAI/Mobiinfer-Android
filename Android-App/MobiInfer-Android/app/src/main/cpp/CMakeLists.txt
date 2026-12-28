@@ -66,6 +66,11 @@ add_library(moe_server_core STATIC
         ${SERVER_CORE}/server-queue.cpp
         ${SERVER_CORE}/server-common.cpp
         ${SERVER_CORE}/server-context.cpp
+        ${SERVER_CORE}/server-context-kvsnap.cpp
+        ${SERVER_CORE}/server-context-lifecycle.cpp
+        ${SERVER_CORE}/server-context-routes.cpp
+        ${SERVER_CORE}/server-context-slot.cpp
+        ${SERVER_CORE}/server-context-tasks.cpp
         ${SERVER_CORE}/server-http.cpp
         ${SERVER_CORE}/q4-rs-probe.cpp)
 target_compile_definitions(moe_server_core PRIVATE LLAMA_HTTP_NO_UI CPPHTTPLIB_TCP_NODELAY=1)
@@ -80,9 +85,19 @@ if(NOT DEFINED LLAMA_INSTALL_VERSION)
 endif()
 
 add_library(${CMAKE_PROJECT_NAME} SHARED
+        jni_dense_chat.cpp
+        jni_dense_helpers.cpp
+        jni_dense_lifecycle.cpp
+        jni_device_probe.cpp
+        jni_kv_snapshot.cpp
         llama_jni.cpp
         moe_kvsnap.cpp
+        moe_local_api.cpp
+        moe_pressure_controller.cpp
+        moe_probe.cpp
         moe_runtime.cpp
+        moe_runtime_session.cpp
+        moe_sd_provider.cpp
         omni_jni.cpp)
 
 target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE
@@ -100,6 +115,7 @@ target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
         ${LLAMA_SRC}/tools/mtmd
         ${LLAMA_SRC}/tools/omni
         ${LLAMA_SRC}/tools/omni/voxcpm2
+        ${LLAMA_SRC}/src/moe
         # llama-common/peg-parser pulls in <nlohmann/json_fwd.hpp> via chat.h.
         # The vendored nlohmann headers live under llama.cpp-omni/vendor.
         ${LLAMA_SRC}/vendor)
@@ -107,6 +123,7 @@ target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
 target_link_libraries(${CMAKE_PROJECT_NAME}
         llama
         moe_server_core
+        mobi_moe_runtime
         llama-common
         mtmd
         voxcpm2_runtime

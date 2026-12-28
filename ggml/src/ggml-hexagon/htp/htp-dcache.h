@@ -6,7 +6,7 @@
 #include "hex-common.h"
 #include "htp-ops.h"
 
-#define HTP_MAX_DIRTY_RANGES           64
+#define HTP_MAX_DIRTY_RANGES           256
 #define HTP_DCACHE_BLOCK_SIZE          (HEX_L2_LINE_SIZE * 4) // flush granularity (chunks per thread)
 #define HTP_DCACHE_FLUSH_WQ_THRESHOLD  (4 * 1024)
 #define HTP_DCACHE_FLUSH_ALL_THRESHOLD (4 * 1024 * 1024)
@@ -15,6 +15,20 @@
 struct htp_dirty_range {
     uint32_t start;
     uint32_t end;
+};
+
+struct htp_l2flush_range {
+    uint32_t start;       // line-aligned start address
+    uint32_t end;         // line-aligned end address
+    uint32_t block_first; // global block index of this range's first block
+    uint32_t n_blocks;    // number of HTP_DCACHE_BLOCK_SIZE chunks (last may be partial)
+};
+
+struct htp_l2flush_multi_task {
+    struct htp_l2flush_range  ranges[HTP_MAX_DIRTY_RANGES];
+    uint32_t                  n_ranges;
+    uint32_t                  total_blocks;
+    uint32_t                  blocks_per_hvx;
 };
 
 // DSP-local internal flag (bit 31, never sent over wire) for VTCM-pinned transient tensors.
@@ -235,6 +249,264 @@ static inline int htp_dcache_scope_set_rows_dst(
 
 struct htp_context;
 
+// Insert/coalesce [t_start, t_end) into a strictly sorted, non-adjacent array
+// ranges[0 .. *n_dirty - 1] (0 < start < end, ranges[i].end < ranges[i+1].start).
+// Returns false iff *n_dirty == cap and the interval does not touch any existing range.
+static inline bool htp_dcache_ranges_merge_into_sorted(
+        struct htp_dirty_range * ranges,
+        uint32_t * n_dirty,
+        uint32_t cap,
+        uint32_t t_start,
+        uint32_t t_end) {
+    if (t_start == 0 || t_end <= t_start) {
+        return true;
+    }
+    const uint32_t n = *n_dirty;
+    uint32_t lo = 0;
+    uint32_t hi = n;
+    while (lo < hi) {
+        const uint32_t mid = lo + ((hi - lo) >> 1);
+        if (ranges[mid].end < t_start) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
+    }
+
+    uint32_t end_idx = lo;
+    while (end_idx < n && ranges[end_idx].start <= t_end) {
+        ++end_idx;
+    }
+
+    if (lo < end_idx) {
+        if (ranges[lo].start < t_start) {
+            t_start = ranges[lo].start;
+        }
+        if (ranges[end_idx - 1u].end > t_end) {
+            t_end = ranges[end_idx - 1u].end;
+        }
+        ranges[lo].start = t_start;
+        ranges[lo].end   = t_end;
+        const uint32_t drop = (end_idx - lo) - 1u;
+        if (drop > 0u) {
+            const uint32_t tail = n - end_idx;
+            if (tail > 0u) {
+                memmove(&ranges[lo + 1u], &ranges[end_idx], (size_t) tail * sizeof(ranges[0]));
+            }
+            *n_dirty = n - drop;
+        }
+        return true;
+    }
+
+    if (n >= cap) {
+        return false;
+    }
+    const uint32_t tail = n - lo;
+    if (tail > 0u) {
+        memmove(&ranges[lo + 1u], &ranges[lo], (size_t) tail * sizeof(ranges[0]));
+    }
+    ranges[lo].start = t_start;
+    ranges[lo].end   = t_end;
+    *n_dirty = n + 1u;
+    return true;
+}
+
+// Collect, align, sort, and coalesce the tracked ranges for tensors[0..n-1].
+static inline uint32_t htp_dcache_prepare_tensor_adds(
+        const struct htp_tensor * const * tensors,
+        uint32_t n,
+        struct htp_dirty_range out_adds[HTP_DCACHE_MAX_BATCH_TENSORS]) {
+    if (n > HTP_DCACHE_MAX_BATCH_TENSORS) {
+        n = HTP_DCACHE_MAX_BATCH_TENSORS;
+    }
+    uint32_t n_adds = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t t_start = 0;
+        uint32_t t_end   = 0;
+        if (!htp_dcache_tensor_range(tensors[i], &t_start, &t_end)) {
+            continue;
+        }
+        (void) htp_dcache_ranges_merge_into_sorted(out_adds, &n_adds, HTP_DCACHE_MAX_BATCH_TENSORS, t_start, t_end);
+    }
+    return n_adds;
+}
+
+// Sound upper-bound check: returns true if inserting adds[0..n_adds-1] could exceed `cap`.
+// Callers flush pre-existing dirty ranges BEFORE inserting any of `adds` so no output of
+// the current op can ever be evicted/dropped prior to execute_op().
+static inline bool htp_dcache_ranges_need_flush(
+        const struct htp_dirty_range * ranges,
+        uint32_t n_dirty,
+        uint32_t cap,
+        const struct htp_dirty_range * adds,
+        uint32_t n_adds) {
+    if (n_dirty + n_adds <= cap) {
+        return false;
+    }
+    uint32_t extra = 0;
+    for (uint32_t i = 0; i < n_adds; i++) {
+        const uint32_t ts = adds[i].start;
+        const uint32_t te = adds[i].end;
+        uint32_t lo = 0;
+        uint32_t hi = n_dirty;
+        while (lo < hi) {
+            const uint32_t mid = lo + ((hi - lo) >> 1);
+            if (ranges[mid].end < ts) {
+                lo = mid + 1u;
+            } else {
+                hi = mid;
+            }
+        }
+        if (lo == n_dirty || ranges[lo].start > te) {
+            ++extra;
+        }
+    }
+    return (n_dirty + extra) > cap;
+}
+
+// Subtract [t_start, t_end) from the sorted, non-adjacent dirty range array.
+static inline void htp_dcache_ranges_clean(
+        struct htp_dirty_range * ranges,
+        uint32_t * n_dirty,
+        uint32_t cap,
+        uint32_t t_start,
+        uint32_t t_end) {
+    if (t_end <= t_start || *n_dirty == 0) {
+        return;
+    }
+    uint32_t n = *n_dirty;
+    uint32_t lo = 0;
+    uint32_t hi = n;
+    while (lo < hi) {
+        const uint32_t mid = lo + ((hi - lo) >> 1);
+        if (ranges[mid].end <= t_start) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
+    }
+
+    uint32_t i = lo;
+    while (i < n && ranges[i].start < t_end) {
+        if (t_start <= ranges[i].start && ranges[i].end <= t_end) {
+            const uint32_t tail = n - (i + 1u);
+            if (tail > 0u) {
+                memmove(&ranges[i], &ranges[i + 1u], (size_t) tail * sizeof(ranges[0]));
+            }
+            --n;
+        } else if (t_start <= ranges[i].start) {
+            ranges[i].start = t_end;
+            ++i;
+        } else if (ranges[i].end <= t_end) {
+            ranges[i].end = t_start;
+            ++i;
+        } else {
+            // Strictly interior clean: split into [r.start, t_start) and [t_end, r.end)
+            // when a slot is available; otherwise conservatively keep the whole range dirty.
+            if (n < cap) {
+                const uint32_t tail = n - (i + 1u);
+                if (tail > 0u) {
+                    memmove(&ranges[i + 2u], &ranges[i + 1u], (size_t) tail * sizeof(ranges[0]));
+                }
+                ranges[i + 1u].start = t_end;
+                ranges[i + 1u].end   = ranges[i].end;
+                ranges[i].end        = t_start;
+                ++n;
+            }
+            break;
+        }
+    }
+
+    *n_dirty = n;
+}
+
+// Fast O(log R + k) overlap collector over a sorted, non-adjacent dirty range array.
+static inline uint32_t htp_dcache_collect_overlaps_sorted(
+        const struct htp_dirty_range * dirty_ranges,
+        uint32_t n_dirty,
+        const struct htp_tensor * const * tensors,
+        uint32_t n,
+        struct htp_dirty_range * out_ranges,
+        uint64_t * total_dirty_out) {
+    if (n_dirty == 0) {
+        *total_dirty_out = 0;
+        return 0;
+    }
+
+    struct htp_dirty_range tranges[HTP_DCACHE_MAX_BATCH_TENSORS];
+    uint32_t n_tranges = 0;
+    uint32_t min_start = 0xffffffffu;
+    uint32_t max_end   = 0u;
+
+    if (n > HTP_DCACHE_MAX_BATCH_TENSORS) {
+        n = HTP_DCACHE_MAX_BATCH_TENSORS;
+    }
+
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t t_start = 0;
+        uint32_t t_end   = 0;
+        if (htp_dcache_tensor_range(tensors[i], &t_start, &t_end)) {
+            tranges[n_tranges].start = t_start;
+            tranges[n_tranges].end   = t_end;
+            if (t_start < min_start) {
+                min_start = t_start;
+            }
+            if (t_end > max_end) {
+                max_end = t_end;
+            }
+            n_tranges++;
+        }
+    }
+
+    if (n_tranges == 0) {
+        *total_dirty_out = 0;
+        return 0;
+    }
+
+    uint32_t d = 0;
+    uint32_t hi = n_dirty;
+    while (d < hi) {
+        const uint32_t mid = d + ((hi - d) >> 1);
+        if (dirty_ranges[mid].end <= min_start) {
+            d = mid + 1u;
+        } else {
+            hi = mid;
+        }
+    }
+
+    uint32_t n_out       = 0;
+    uint64_t total_dirty = 0;
+    for (; d < n_dirty && dirty_ranges[d].start < max_end; d++) {
+        const struct htp_dirty_range r = dirty_ranges[d];
+        uint32_t lo_ov = 0xffffffffu;
+        uint32_t hi_ov = 0u;
+        bool     hit   = false;
+        for (uint32_t t = 0; t < n_tranges; t++) {
+            if (r.start < tranges[t].end && tranges[t].start < r.end) {
+                const uint32_t ov_s = (r.start > tranges[t].start) ? r.start : tranges[t].start;
+                const uint32_t ov_e = (r.end   < tranges[t].end)   ? r.end   : tranges[t].end;
+                if (!hit || ov_s < lo_ov) {
+                    lo_ov = ov_s;
+                }
+                if (!hit || ov_e > hi_ov) {
+                    hi_ov = ov_e;
+                }
+                hit = true;
+            }
+        }
+        if (hit && lo_ov < hi_ov) {
+            out_ranges[n_out].start = lo_ov;
+            out_ranges[n_out].end   = hi_ov;
+            n_out++;
+            total_dirty += (uint64_t) (hi_ov - lo_ov);
+        }
+    }
+
+    *total_dirty_out = total_dirty;
+    return n_out;
+}
+
+void htp_dcache_reset(struct htp_context * ctx);
 void htp_dcache_flush_dirty_ranges(struct htp_context * ctx);
 void htp_dcache_flush_dirty_tensors(struct htp_context * ctx, const struct htp_tensor * const * tensors, uint32_t n);
 void htp_dcache_mark_dirty_tensors(struct htp_context * ctx, const struct htp_tensor * const * tensors, uint32_t n);

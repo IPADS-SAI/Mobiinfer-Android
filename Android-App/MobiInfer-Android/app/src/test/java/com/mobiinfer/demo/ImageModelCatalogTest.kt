@@ -10,6 +10,8 @@ class ImageModelCatalogTest {
     private val expectedImageIds = listOf(
         "sd-moss-image-fp16",
         "sd-moss-image-q4",
+        "sd-krea2-turbo-q4",
+        "sd-krea2-raw-q4",
         "sd-moss-image-q40",
         "sd-z-image-turbo",
         "sd-z-image-turbo-q40",
@@ -21,7 +23,6 @@ class ImageModelCatalogTest {
         "sd-flux3-image-klein",
         "sd-qwen-image-2-1",
         "sd-qwen-image-2-1-turbo",
-        "sd-krea-2-turbo",
         "sd-wan2.1-t2v-1.3b",
         "sd-wan2.2-ti2v-5b-turbo",
     )
@@ -40,16 +41,20 @@ class ImageModelCatalogTest {
                 it.id != "sd-flux2-klein-4b-q40" && it.id != "sd-z-image-turbo-q40" &&
                 it.id != "sd-nitrofusion-2-q40" && it.id != "sd-flux3-image-klein-q40"
         }
-        assertEquals(7, ditModels.size)
+        assertEquals(8, ditModels.size)
         for (model in ditModels) {
             assertNotNull("${model.id} needs hfRepo", model.hfRepo)
             assertNotNull("${model.id} needs ggufBytes", model.ggufBytes)
             assertTrue("${model.id} needs a DiT remote path", model.ggufRemotePath != model.ggufFileName)
             assertNotNull("${model.id} needs a description string", model.descriptionResName)
             assertTrue("${model.id} needs steps", (model.defaultSteps ?: 0) > 0)
-            assertTrue("${model.id} needs 3 or 4 extra files", model.extraFiles.size in 3..4)
+            assertTrue("${model.id} needs 2 to 4 extra files", model.extraFiles.size in 2..4)
             for (name in model.extraFiles) {
-                assertNotNull("${model.id} missing repo override for $name", model.extraFileRepos[name])
+                val src = model.extraFileSources[name]
+                assertNotNull(
+                    "${model.id} missing repo override for $name",
+                    model.extraFileRepos[name] ?: src?.hfRepo,
+                )
                 assertNotNull("${model.id} missing byte size for $name", model.extraFileBytes[name])
             }
             assertEquals(model.extraFiles.size == 4, model.extraFiles.getOrNull(3) != null)
@@ -64,21 +69,24 @@ class ImageModelCatalogTest {
                 it.id != "sd-flux2-klein-4b-q40" && it.id != "sd-z-image-turbo-q40" &&
                 it.id != "sd-nitrofusion-2-q40" && it.id != "sd-flux3-image-klein-q40"
         }
-        assertEquals(7, ditModels.size)
+        assertEquals(8, ditModels.size)
         for (model in ditModels) {
-            assertEquals("${model.id} needs a matching ModelScope repo", model.hfRepo, model.msRepo)
+            assertNotNull("${model.id} needs a ModelScope repo", model.msRepo)
+            if (!model.id.startsWith("sd-krea2-")) assertEquals("${model.id} needs a matching ModelScope repo", model.hfRepo, model.msRepo)
             for (name in model.extraFiles) {
-                val hfSource = model.extraFileRepos[name]
-                val msSource = model.extraFileMsRepos[name]
+                val src = model.extraFileSources[name]
+                val hfSource = model.extraFileRepos[name] ?: src?.let { "${it.hfRepo}|${it.remotePath}" }
+                val msSource = model.extraFileMsRepos[name] ?: src?.let { "${it.msRepo}|${it.remotePath}" }
                 assertNotNull("${model.id} missing HF source for $name", hfSource)
                 assertNotNull("${model.id} missing ModelScope source for $name", msSource)
-                assertEquals("${model.id} HF/MS sources should share bytes", hfSource, msSource)
+                assertEquals("${model.id} HF/MS sources should share path", hfSource, msSource)
                 assertTrue("${model.id} needs byte size for $name", (model.extraFileBytes[name] ?: 0L) > 0L)
             }
+            val msKeys = if (model.extraFileMsRepos.isNotEmpty()) model.extraFileMsRepos.keys else model.extraFileSources.keys
             assertEquals(
-                "${model.id} extraFileMsRepos must match extraFiles",
+                "${model.id} ModelScope source keys must match extraFiles",
                 model.extraFiles.toSet(),
-                model.extraFileMsRepos.keys,
+                msKeys,
             )
         }
     }

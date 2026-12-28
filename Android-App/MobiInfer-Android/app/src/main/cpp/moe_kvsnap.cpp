@@ -9,16 +9,194 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
+#include <new>
 #include <sstream>
 #include <unordered_set>
+#include <vector>
 #include <unistd.h>
+
+#if defined(__unix__) || defined(__APPLE__) || defined(__ANDROID__)
+#include <fcntl.h>
+#include <sys/stat.h>
+#endif
+
+#if defined(__aarch64__) && (defined(__clang__) || defined(__GNUC__))
+#include <arm_neon.h>
+#if defined(__linux__) || defined(__ANDROID__)
+#include <sys/auxv.h>
+#if defined(__has_include)
+#if __has_include(<asm/hwcap.h>)
+#include <asm/hwcap.h>
+#endif
+#endif
+#ifndef HWCAP_SHA2
+#define HWCAP_SHA2 (1UL << 6)
+#endif
+#endif
+#endif
 
 namespace mobiinfer {
 namespace {
 
 constexpr int kMetaVersion = 1;
 
-// Self-contained FIPS 180-4 SHA-256 (zero external OpenSSL dependency).
+alignas(16) constexpr uint32_t kSha256K[64] = {
+    0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u,
+    0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+    0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u,
+    0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+    0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu,
+    0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+    0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u,
+    0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+    0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u,
+    0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+    0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u,
+    0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+    0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u,
+    0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+    0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u,
+    0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u,
+};
+
+inline uint32_t sha256_rotr(uint32_t x, uint32_t n) {
+    return (x >> n) | (x << (32u - n));
+}
+
+void sha256_transform_scalar(uint32_t state[8], const uint8_t * blocks, size_t n_blocks) {
+    for (size_t blk = 0; blk < n_blocks; ++blk) {
+        const uint8_t * block = blocks + blk * 64;
+        uint32_t w[64];
+        for (int i = 0; i < 16; ++i) {
+            w[i] = (static_cast<uint32_t>(block[i * 4 + 0]) << 24) |
+                   (static_cast<uint32_t>(block[i * 4 + 1]) << 16) |
+                   (static_cast<uint32_t>(block[i * 4 + 2]) << 8)  |
+                   (static_cast<uint32_t>(block[i * 4 + 3]));
+        }
+        for (int i = 16; i < 64; ++i) {
+            const uint32_t s0 = sha256_rotr(w[i - 15], 7) ^ sha256_rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+            const uint32_t s1 = sha256_rotr(w[i - 2], 17) ^ sha256_rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+
+        uint32_t a = state[0];
+        uint32_t b = state[1];
+        uint32_t c = state[2];
+        uint32_t d = state[3];
+        uint32_t e = state[4];
+        uint32_t f = state[5];
+        uint32_t g = state[6];
+        uint32_t h = state[7];
+
+        for (int i = 0; i < 64; ++i) {
+            const uint32_t s1 = sha256_rotr(e, 6) ^ sha256_rotr(e, 11) ^ sha256_rotr(e, 25);
+            const uint32_t ch = (e & f) ^ ((~e) & g);
+            const uint32_t temp1 = h + s1 + ch + kSha256K[i] + w[i];
+            const uint32_t s0 = sha256_rotr(a, 2) ^ sha256_rotr(a, 13) ^ sha256_rotr(a, 22);
+            const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+            const uint32_t temp2 = s0 + maj;
+
+            h = g;
+            g = f;
+            f = e;
+            e = d + temp1;
+            d = c;
+            c = b;
+            b = a;
+            a = temp1 + temp2;
+        }
+
+        state[0] += a;
+        state[1] += b;
+        state[2] += c;
+        state[3] += d;
+        state[4] += e;
+        state[5] += f;
+        state[6] += g;
+        state[7] += h;
+    }
+}
+
+#if defined(__aarch64__) && (defined(__clang__) || defined(__GNUC__))
+bool cpu_has_arm64_sha256() {
+#if defined(__ARM_FEATURE_SHA2) || defined(__ARM_FEATURE_CRYPTO)
+    return true;
+#elif defined(__linux__) || defined(__ANDROID__)
+    static const bool supported = (getauxval(AT_HWCAP) & HWCAP_SHA2) != 0;
+    return supported;
+#else
+    return false;
+#endif
+}
+
+__attribute__((target("sha2")))
+void sha256_transform_arm64_crypto(uint32_t state[8], const uint8_t * blocks, size_t n_blocks) {
+    uint32x4_t s0 = vld1q_u32(state);
+    uint32x4_t s1 = vld1q_u32(state + 4);
+
+#define KVSNAP_SHA256_ROUND_SCHED(M0, M1, M2, M3, K_IDX) \
+    do { \
+        const uint32x4_t wk = vaddq_u32((M0), vld1q_u32(&kSha256K[(K_IDX)])); \
+        const uint32x4_t s0_prev = s0; \
+        s0 = vsha256hq_u32(s0, s1, wk); \
+        s1 = vsha256h2q_u32(s1, s0_prev, wk); \
+        (M0) = vsha256su0q_u32((M0), (M1)); \
+        (M0) = vsha256su1q_u32((M0), (M2), (M3)); \
+    } while (0)
+
+#define KVSNAP_SHA256_ROUND_ONLY(M0, K_IDX) \
+    do { \
+        const uint32x4_t wk = vaddq_u32((M0), vld1q_u32(&kSha256K[(K_IDX)])); \
+        const uint32x4_t s0_prev = s0; \
+        s0 = vsha256hq_u32(s0, s1, wk); \
+        s1 = vsha256h2q_u32(s1, s0_prev, wk); \
+    } while (0)
+
+    for (size_t blk = 0; blk < n_blocks; ++blk) {
+        const uint8_t * p = blocks + blk * 64;
+        const uint32x4_t s0_save = s0;
+        const uint32x4_t s1_save = s1;
+
+        uint32x4_t m0 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p + 0)));
+        uint32x4_t m1 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p + 16)));
+        uint32x4_t m2 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p + 32)));
+        uint32x4_t m3 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p + 48)));
+
+        KVSNAP_SHA256_ROUND_SCHED(m0, m1, m2, m3, 0);
+        KVSNAP_SHA256_ROUND_SCHED(m1, m2, m3, m0, 4);
+        KVSNAP_SHA256_ROUND_SCHED(m2, m3, m0, m1, 8);
+        KVSNAP_SHA256_ROUND_SCHED(m3, m0, m1, m2, 12);
+
+        KVSNAP_SHA256_ROUND_SCHED(m0, m1, m2, m3, 16);
+        KVSNAP_SHA256_ROUND_SCHED(m1, m2, m3, m0, 20);
+        KVSNAP_SHA256_ROUND_SCHED(m2, m3, m0, m1, 24);
+        KVSNAP_SHA256_ROUND_SCHED(m3, m0, m1, m2, 28);
+
+        KVSNAP_SHA256_ROUND_SCHED(m0, m1, m2, m3, 32);
+        KVSNAP_SHA256_ROUND_SCHED(m1, m2, m3, m0, 36);
+        KVSNAP_SHA256_ROUND_SCHED(m2, m3, m0, m1, 40);
+        KVSNAP_SHA256_ROUND_SCHED(m3, m0, m1, m2, 44);
+
+        KVSNAP_SHA256_ROUND_ONLY(m0, 48);
+        KVSNAP_SHA256_ROUND_ONLY(m1, 52);
+        KVSNAP_SHA256_ROUND_ONLY(m2, 56);
+        KVSNAP_SHA256_ROUND_ONLY(m3, 60);
+
+        s0 = vaddq_u32(s0, s0_save);
+        s1 = vaddq_u32(s1, s1_save);
+    }
+
+#undef KVSNAP_SHA256_ROUND_SCHED
+#undef KVSNAP_SHA256_ROUND_ONLY
+
+    vst1q_u32(state, s0);
+    vst1q_u32(state + 4, s1);
+}
+#endif
+
+// Self-contained FIPS 180-4 SHA-256 (zero external OpenSSL dependency;
+// uses ARMv8 Crypto SHA-256 instructions when available at runtime).
 class Sha256 {
 public:
     Sha256() { reset(); }
@@ -43,22 +221,27 @@ public:
         const auto * bytes = static_cast<const uint8_t *>(data);
         size_t i = 0;
         if (buf_len_ > 0) {
-            while (i < len && buf_len_ < 64) {
-                buf_[buf_len_++] = bytes[i++];
-            }
+            const size_t need = 64 - buf_len_;
+            const size_t take = std::min(need, len);
+            std::memcpy(buf_ + buf_len_, bytes, take);
+            buf_len_ += take;
+            i += take;
             if (buf_len_ == 64) {
-                transform(buf_);
+                transform_blocks(buf_, 1);
                 bit_len_ += 512;
                 buf_len_ = 0;
             }
         }
-        while (i + 64 <= len) {
-            transform(bytes + i);
-            bit_len_ += 512;
-            i += 64;
+        const size_t full_blocks = (len - i) / 64;
+        if (full_blocks > 0) {
+            transform_blocks(bytes + i, full_blocks);
+            bit_len_ += static_cast<uint64_t>(full_blocks) * 512u;
+            i += full_blocks * 64;
         }
-        while (i < len) {
-            buf_[buf_len_++] = bytes[i++];
+        const size_t rem = len - i;
+        if (rem > 0) {
+            std::memcpy(buf_ + buf_len_, bytes + i, rem);
+            buf_len_ += rem;
         }
     }
 
@@ -81,19 +264,15 @@ public:
         const uint64_t total_bits = bit_len_ + static_cast<uint64_t>(buf_len_) * 8u;
         buf_[buf_len_++] = 0x80u;
         if (buf_len_ > 56) {
-            while (buf_len_ < 64) {
-                buf_[buf_len_++] = 0x00u;
-            }
-            transform(buf_);
+            std::memset(buf_ + buf_len_, 0, 64 - buf_len_);
+            transform_blocks(buf_, 1);
             buf_len_ = 0;
         }
-        while (buf_len_ < 56) {
-            buf_[buf_len_++] = 0x00u;
-        }
+        std::memset(buf_ + buf_len_, 0, 56 - buf_len_);
         for (int i = 0; i < 8; ++i) {
             buf_[56 + i] = static_cast<uint8_t>((total_bits >> ((7 - i) * 8)) & 0xffu);
         }
-        transform(buf_);
+        transform_blocks(buf_, 1);
 
         static constexpr char kHex[] = "0123456789abcdef";
         std::string out(64, '0');
@@ -112,78 +291,14 @@ public:
     }
 
 private:
-    static inline uint32_t rotr(uint32_t x, uint32_t n) {
-        return (x >> n) | (x << (32u - n));
-    }
-
-    void transform(const uint8_t block[64]) {
-        static constexpr uint32_t kK[64] = {
-            0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u,
-            0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
-            0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u,
-            0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
-            0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu,
-            0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
-            0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u,
-            0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
-            0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u,
-            0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
-            0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u,
-            0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
-            0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u,
-            0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
-            0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u,
-            0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u,
-        };
-
-        uint32_t w[64];
-        for (int i = 0; i < 16; ++i) {
-            w[i] = (static_cast<uint32_t>(block[i * 4 + 0]) << 24) |
-                   (static_cast<uint32_t>(block[i * 4 + 1]) << 16) |
-                   (static_cast<uint32_t>(block[i * 4 + 2]) << 8)  |
-                   (static_cast<uint32_t>(block[i * 4 + 3]));
+    void transform_blocks(const uint8_t * blocks, size_t n_blocks) {
+#if defined(__aarch64__) && (defined(__clang__) || defined(__GNUC__))
+        if (cpu_has_arm64_sha256()) {
+            sha256_transform_arm64_crypto(state_, blocks, n_blocks);
+            return;
         }
-        for (int i = 16; i < 64; ++i) {
-            const uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
-            const uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
-        }
-
-        uint32_t a = state_[0];
-        uint32_t b = state_[1];
-        uint32_t c = state_[2];
-        uint32_t d = state_[3];
-        uint32_t e = state_[4];
-        uint32_t f = state_[5];
-        uint32_t g = state_[6];
-        uint32_t h = state_[7];
-
-        for (int i = 0; i < 64; ++i) {
-            const uint32_t s1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
-            const uint32_t ch = (e & f) ^ ((~e) & g);
-            const uint32_t temp1 = h + s1 + ch + kK[i] + w[i];
-            const uint32_t s0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
-            const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
-            const uint32_t temp2 = s0 + maj;
-
-            h = g;
-            g = f;
-            f = e;
-            e = d + temp1;
-            d = c;
-            c = b;
-            b = a;
-            a = temp1 + temp2;
-        }
-
-        state_[0] += a;
-        state_[1] += b;
-        state_[2] += c;
-        state_[3] += d;
-        state_[4] += e;
-        state_[5] += f;
-        state_[6] += g;
-        state_[7] += h;
+#endif
+        sha256_transform_scalar(state_, blocks, n_blocks);
     }
 
     uint32_t state_[8] = {};
@@ -238,12 +353,73 @@ std::string kvsnap_sha256_hex(const std::string & text) {
 }
 
 std::string kvsnap_sha256_file(const std::string & path, uint64_t * out_size) {
+#if defined(__unix__) || defined(__APPLE__) || defined(__ANDROID__)
+    int flags = O_RDONLY;
+#ifdef O_CLOEXEC
+    flags |= O_CLOEXEC;
+#endif
+    const int fd = ::open(path.c_str(), flags);
+    if (fd < 0) {
+        return {};
+    }
+    struct fd_guard {
+        int fd;
+        ~fd_guard() { ::close(fd); }
+    } guard{fd};
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        return {};
+    }
+#if defined(__linux__) || defined(__ANDROID__)
+    if (st.st_size > 0) {
+        (void) ::posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+        (void) ::posix_fadvise(fd, 0, 0, POSIX_FADV_WILLNEED);
+    }
+#endif
+    constexpr size_t kMinReadBuf = 4096;
+    constexpr size_t kMaxReadBuf = 1024 * 1024; // 1 MiB streaming chunks reduce syscalls and keep ARMv8 SHA-256 hot
+    size_t buf_size = kMaxReadBuf;
+    if (st.st_size >= 0) {
+        const uint64_t sz = static_cast<uint64_t>(st.st_size);
+        if (sz < kMaxReadBuf) {
+            buf_size = std::max<size_t>(kMinReadBuf, static_cast<size_t>(sz));
+        }
+    }
+    // The larger buffer is only a throughput optimization. A failed
+    // allocation must not invalidate a good snapshot or leak its descriptor.
+    std::array<uint8_t, kMinReadBuf> small;
+    std::unique_ptr<uint8_t[]> large;
+    if (buf_size > small.size()) {
+        large.reset(new (std::nothrow) uint8_t[buf_size]);
+    }
+    uint8_t * const buf = large ? large.get() : small.data();
+    const size_t capacity = large ? buf_size : small.size();
+    Sha256 h;
+    uint64_t total = 0;
+    for (;;) {
+        const ssize_t got = ::read(fd, buf, capacity);
+        if (got > 0) {
+            h.update(buf, static_cast<size_t>(got));
+            total += static_cast<uint64_t>(got);
+        } else if (got == 0) {
+            break;
+        } else if (errno == EINTR) {
+            continue;
+        } else {
+            return {};
+        }
+    }
+    if (out_size) {
+        *out_size = total;
+    }
+    return h.final_hex();
+#else
     std::ifstream ifs(path, std::ios::binary);
     if (!ifs) {
         return {};
     }
     Sha256 h;
-    std::array<char, 65536> buf{};
+    std::vector<char> buf(1024 * 1024);
     uint64_t total = 0;
     while (ifs) {
         ifs.read(buf.data(), static_cast<std::streamsize>(buf.size()));
@@ -260,11 +436,12 @@ std::string kvsnap_sha256_file(const std::string & path, uint64_t * out_size) {
         *out_size = total;
     }
     return h.final_hex();
+#endif
 }
 
 std::string KvSnapFingerprint::compute_key() const {
     Sha256 h;
-    h.update_field("kvsnap-v2");
+    h.update_field("kvsnap-v3");
     h.update_field(model_path);
     h.update_u64_le(model_size);
     h.update_u64_le(static_cast<uint64_t>(model_mtime_ns));
@@ -276,6 +453,8 @@ std::string KvSnapFingerprint::compute_key() const {
     h.update_field(kv_type_k);
     h.update_field(kv_type_v);
     h.update_u64_le(kv_paged ? 1u : 0u);
+    h.update_u64_le(static_cast<uint64_t>(static_cast<uint32_t>(attn_rot_k)));
+    h.update_u64_le(static_cast<uint64_t>(static_cast<uint32_t>(attn_rot_v)));
     h.update_field(system_prompt);
     h.update_field(chat_template_hash);
     return h.final_hex();

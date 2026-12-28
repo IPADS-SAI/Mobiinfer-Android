@@ -23,10 +23,10 @@ internal class HtpProbeLog(dir: File, private val buildStamp: Long = 0L) {
     fun hasInterruptedProbe(): Boolean = pending.isFile
 
     fun shouldDefer(mediaTek: Boolean): Boolean {
-        if (mediaTek) return true
+        if (mediaTek) return false
         if (!pending.isFile) return false
         val prev = runCatching { attempted.takeIf { it.isFile }?.readText()?.trim() }.getOrNull()
-        return prev == buildStamp.toString()
+        return prev == null || prev == buildStamp.toString()
     }
 
     fun markAttempt() {

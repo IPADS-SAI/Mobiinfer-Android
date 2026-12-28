@@ -1,0 +1,779 @@
+diff --git a/ggml/src/ggml-hexagon/ggml-hexagon.cpp b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+index 5133617..85336d6 100644
+--- a/ggml/src/ggml-hexagon/ggml-hexagon.cpp
++++ b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+@@ -635,9 +635,6 @@ struct ggml_hexagon_session {
+     uint64_t bs_sum_bufs = 0;
+     uint64_t bs_buf_hits = 0;
+     std::atomic<uint32_t> last_error{HTP_STATUS_OK};
+-    // fds of weight buffers used as direct-conv kernels: these must not use an
+-    // extended (64-bit) mapping, which the DSP cannot dereference directly.
+-    std::unordered_set<int> conv_kernel_fds;
+ 
+     uint64_t                cached_uid = 0;
+     std::vector<htp_opnode> cached_nodes;
+@@ -3478,7 +3475,17 @@ struct ggml_hexagon_opbatch {
+ 
+         auto outputs = node.get_outputs();
+         for (unsigned int i=0; i < HTP_OP_MAX_OUTPUTS; i++) {
+-            o.dst[i] = (i < outputs.size() && outputs[i]) ? add_tensor(outputs[i]) : 0xffff;
++            if (i < outputs.size() && outputs[i]) {
++                int ti = add_tensor(outputs[i]);
++                if (ti == 0xffff) {
++                    GGML_ABORT("ggml-hex: %s op %s output %s is not in a Hexagon buffer (buf=%s)\n",
++                               sess->c_name(), node.op_name().c_str(), outputs[i]->name,
++                               outputs[i]->buffer ? ggml_backend_buffer_name(outputs[i]->buffer) : "NONE");
++                }
++                o.dst[i] = ti;
++            } else {
++                o.dst[i] = 0xffff;
++            }
+         }
+     }
+ 
+@@ -4923,17 +4930,28 @@ ggml_hexagon_shared_buffer * ggml_hexagon_session::mmap_tensor(const ggml_tensor
+ 
+     if (!sbuf->mapped) {
+         const bool is_weight = ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
+-        // conv2d-hmx reads its kernel directly from DSP memory, so an extended
+-        // mapping is unusable there; a buffer that holds a conv kernel therefore
+-        // stays on the ordinary mapping for good.
+-        const bool holds_conv_kernel =
+-            is_weight && (this->conv_kernel_fds.count(sbuf->fd()) > 0);
+-        const bool extended  = opt_dma64 && is_weight && !holds_conv_kernel;
++        const bool extended  = opt_dma64 && is_weight;
+         sbuf->mmap(extended);
+     }
+     return sbuf;
+ }
+ 
++static bool htp_session_tensor_is_extended(const struct ggml_hexagon_session * sess, const struct ggml_tensor * t) {
++    if (!sess || !t) {
++        return false;
++    }
++    const struct ggml_tensor * base = t->view_src ? t->view_src : t;
++    if (!base->buffer || !base->buffer->context || !ggml_backend_buffer_is_hexagon(base->buffer)) {
++        return false;
++    }
++    const auto * sbuf = static_cast<const ggml_hexagon_shared_buffer *>(base->buffer->context);
++    if (sbuf->mapped) {
++        return sbuf->extended;
++    }
++    const bool is_weight = ggml_backend_buffer_get_usage(base->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
++    return opt_dma64 && !sbuf->pinned && is_weight;
++}
++
+ bool ggml_hexagon_session::clone_buffer(const ggml_hexagon_shared_buffer * sbuf)
+ {
+     GGML_ASSERT(sbuf && sbuf->mem);
+@@ -9577,9 +9595,7 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
+                 i += 1;
+                 continue;
+             }
+-            // The affine kernel reads its tables directly. DMA64 buffers may
+-            // be mapped only for DMA, so keep the separate ops in that mode.
+-            if (!opt_dma64 && !opt_group_norm_scalar && n->op == GGML_OP_GROUP_NORM &&
++            if (!opt_group_norm_scalar && n->op == GGML_OP_GROUP_NORM &&
+                 ggml_hexagon_is_fusion_enabled(GGML_HEXAGON_FUSE_GROUP_NORM_AFFINE)) {
+                 const int last = ggml_hexagon_fuse_group_norm_affine(graph, i, node);
+                 if (last >= 0) {
+@@ -10416,6 +10432,124 @@ static bool ggml_hexagon_supported_roll(const struct ggml_hexagon_session * sess
+     return true;
+ }
+ 
++// Mirrors every DSP kernel's extended-addressing (DMA64) contract in one place:
++// returns false if any operand that the DSP op accesses via a 32-bit pointer
++// (rather than 40-bit 2D DMA) resides in an extended DMA64 buffer.
++static bool ggml_hexagon_op_supports_extended(const struct ggml_hexagon_session * sess, const struct ggml_tensor * op) {
++    if (!opt_dma64) {
++        return true;
++    }
++    auto ext = [sess](const struct ggml_tensor * t) {
++        return htp_session_tensor_is_extended(sess, t);
++    };
++    switch (op->op) {
++        // Full 40-bit DMA-backed ops (src and dst accessed through 2D DMA):
++        case GGML_OP_NONE:
++        case GGML_OP_RESHAPE:
++        case GGML_OP_VIEW:
++        case GGML_OP_PERMUTE:
++        case GGML_OP_TRANSPOSE:
++        case GGML_OP_MUL:
++        case GGML_OP_ADD:
++        case GGML_OP_SUB:
++        case GGML_OP_DIV:
++        case GGML_OP_ADD_ID:
++        case GGML_OP_NORM:
++        case GGML_OP_L2_NORM:
++        case GGML_OP_RMS_NORM:
++        case GGML_OP_SCALE:
++        case GGML_OP_CLAMP:
++        case GGML_OP_LEAKY_RELU:
++        case GGML_OP_SQR:
++        case GGML_OP_SQRT:
++        case GGML_OP_LOG:
++        case GGML_OP_UNARY:
++        case GGML_OP_GLU:
++        case GGML_OP_SOFT_MAX:
++        case GGML_OP_DUP:
++        case GGML_OP_CPY:
++        case GGML_OP_CONT:
++        case GGML_OP_CONCAT:
++        case GGML_OP_REPEAT:
++        case GGML_OP_POOL_1D:
++        case GGML_OP_POOL_2D:
++        case GGML_OP_SSM_CONV:
++        case GGML_OP_IM2COL:
++        case GGML_OP_IM2COL_3D:
++            return true;
++
++        // Weight/src0 via 40-bit DMA; activation/index/dst via 32-bit pointers:
++        case GGML_OP_MUL_MAT:
++            return !ext(op->src[1]) && !ext(op);
++        case GGML_OP_MUL_MAT_ID:
++            return !ext(op->src[1]) && !ext(op->src[2]) && !ext(op);
++        case GGML_OP_CONV_2D:
++            return !ext(op->src[1]) && !ext(op);
++        case GGML_OP_GET_ROWS:
++        case GGML_OP_SET_ROWS:
++        case GGML_OP_ROPE:
++        case GGML_OP_ROPE_APPLY:
++            return !ext(op->src[1]);
++        case GGML_OP_FLASH_ATTN_EXT:
++        case GGML_OP_FILL:
++            return !ext(op);
++
++        // DMA path used when ne00 >= 512 and fits VTCM; direct pointer otherwise:
++        case GGML_OP_PAD: {
++            const struct ggml_tensor * src0 = op->src[0];
++            if (!ext(src0) && !ext(op)) {
++                return true;
++            }
++            const size_t type_size = ggml_type_size(src0->type);
++            const size_t src_row = (size_t) src0->ne[0] * type_size;
++            const size_t dst_row = (size_t) op->ne[0] * type_size;
++            const size_t vtcm_needed = (size_t) sess->n_threads * 2 * (hex_round_up(src_row, 128) + hex_round_up(dst_row, 128));
++            return (src0->nb[0] == type_size) && (src0->ne[0] >= 512) && (sess->vtcm_size >= vtcm_needed);
++        }
++
++        // DMA path when VTCM holds 4 aligned rows per thread; direct pointer otherwise:
++        case GGML_OP_GROUP_NORM: {
++            if (!ext(op->src[0]) && !ext(op)) {
++                return true;
++            }
++            if (opt_group_norm_scalar) {
++                return false;
++            }
++            const size_t row_al = hex_round_up((size_t) op->src[0]->ne[0] * sizeof(float), 128);
++            const size_t per_thread = sess->vtcm_size > 128
++                ? (((sess->vtcm_size - 128) / std::max<uint32_t>(1, sess->n_threads)) & ~(size_t) 127)
++                : 0;
++            return row_al > 0 && per_thread >= 4 * row_al;
++        }
++
++        case GGML_OP_SUM:
++        case GGML_OP_SUM_ROWS:
++        case GGML_OP_ARGMAX:
++        case GGML_OP_ARGSORT:
++        case GGML_OP_TOP_K:
++        case GGML_OP_CUMSUM:
++        case GGML_OP_DIAG:
++        case GGML_OP_TRI:
++        case GGML_OP_ROLL:
++        case GGML_OP_UPSCALE:
++            return !ext(op->src[0]) && !ext(op);
++
++        case GGML_OP_SOLVE_TRI:
++            return !ext(op->src[0]) && !ext(op->src[1]) && !ext(op);
++
++        case GGML_OP_GATED_DELTA_NET:
++            for (int i = 0; i < GGML_MAX_SRC; ++i) {
++                if (op->src[i] && ext(op->src[i])) {
++                    return false;
++                }
++            }
++            return !ext(op);
++
++        default:
++            return true;
++    }
++}
++
+ static bool ggml_backend_hexagon_device_supports_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
+     auto dev_ctx = static_cast<ggml_backend_hexagon_device_context *>(dev->context);
+     auto sess    = dev_ctx->session();
+@@ -10604,15 +10738,6 @@ static bool ggml_backend_hexagon_device_supports_op(ggml_backend_dev_t dev, cons
+ 
+         case GGML_OP_CONV_2D:
+             supp = ggml_hexagon_supported_conv2d(sess, op);
+-            if (supp) {
+-                // Remember this kernel's buffer while the graph is being built, i.e.
+-                // before enqueue maps anything: the mapping mode is decided once.
+-                const ggml_tensor * ker = op->src[0];
+-                if (ker && ker->buffer && ggml_backend_buffer_is_hexagon(ker->buffer) && ker->buffer->context) {
+-                    auto kb = static_cast<ggml_hexagon_shared_buffer *>(ker->buffer->context);
+-                    const_cast<ggml_hexagon_session *>(sess)->conv_kernel_fds.insert(kb->fd());
+-                }
+-            }
+             break;
+ 
+         case GGML_OP_CONCAT:
+@@ -10659,6 +10784,10 @@ static bool ggml_backend_hexagon_device_supports_op(ggml_backend_dev_t dev, cons
+             break;
+     }
+ 
++    if (supp && !ggml_hexagon_op_supports_extended(sess, op)) {
++        supp = false;
++    }
++
+     ggml_hexagon_dump_op_supp(sess->name, op, supp);
+     return supp;
+ }
+diff --git a/ggml/src/ggml-hexagon/htp/conv2dhmx-ops.c b/ggml/src/ggml-hexagon/htp/conv2dhmx-ops.c
+index 8cba48d..d061911 100644
+--- a/ggml/src/ggml-hexagon/htp/conv2dhmx-ops.c
++++ b/ggml/src/ggml-hexagon/htp/conv2dhmx-ops.c
+@@ -35,8 +35,10 @@
+ struct htp_conv2dhmx_ctx {
+     const struct htp_conv2dhmx_kernel_params * kp;
+     const float *  src;    // [W][H][IC]
+-    const float *  wf32;   // weight when f32
+-    const __fp16 * w16;    // weight when f16
++    const float *  wf32;   // weight when f32 (32-bit VA only; NULL when extended)
++    const __fp16 * w16;    // weight when f16 (32-bit VA only; NULL when extended)
++    dma_addr_t     w_addr; // full 32/40-bit DMA address of weight tensor
++    bool           w_is_f16;
+     float *        dst;    // [OW][OH][OC]
+ 
+     uint8_t * vtcm_act;    // [n_dot_tiles][1024] fp16 patch tiles
+@@ -90,7 +92,7 @@ static inline float cv_input_at(const struct htp_conv2dhmx_ctx * c,
+ // with IC=512/256/128/64 satisfies) all three strides are equal, so this lands on
+ // dma_queue_push's contiguous fast path. F32 weights cannot use DMA: the hardware
+ // does not convert types, so that case stays on the CPU.
+-static void cv_copy_weight_rows_dma(dma_queue * dma_q,
++static bool cv_copy_weight_rows_dma(dma_queue * dma_q,
+                                     __fp16 * restrict stage,
+                                     const struct htp_conv2dhmx_ctx * c,
+                                     const struct htp_conv2dhmx_kernel_params * kp,
+@@ -113,12 +115,19 @@ static void cv_copy_weight_rows_dma(dma_queue * dma_q,
+     // dma-copy.h uses.
+     // Bound the retry: a ring that keeps refusing would otherwise spin here with
+     // the HMX queue stalled, which reads on the host as a dead session.
++    bool queued = true;
+     uint32_t retries = 0;
++    const dma_addr_t w_base = c->w_addr + (dma_addr_t) oc0 * kv * sizeof(__fp16);
+     while (!dma_queue_push(dma_q,
+-                           dma_make_data(stage, c->w16 + (size_t) oc0 * kv),
++                           dma_make_data(stage, w_base),
+                            dst_stride, row_bytes, row_bytes, n_lanes)) {
+         dma_queue_flush(dma_q);
+         if (++retries > 1024) {
++            // Extended weights have no CPU address. Never consume stale staging rows.
++            if (!c->w16) {
++                return false;
++            }
++            queued = false;
+             for (uint32_t lane = 0; lane < n_lanes; lane++) {
+                 memcpy(stage + (size_t) lane * kp->patch_stride,
+                        c->w16 + (size_t) (oc0 + lane) * kv, row_bytes);
+@@ -135,11 +144,18 @@ static void cv_copy_weight_rows_dma(dma_queue * dma_q,
+                    (size_t) (kp->patch_stride - kv) * sizeof(__fp16));
+         }
+     }
+-    dma_queue_pop(dma_q);
++    if (queued) {
++        dma_queue_pop(dma_q);
++    }
++    return true;
+ }
+ 
+ // Build [n_col_tiles][n_dot_tiles][1024] fp16 weight tiles for oc0..oc0+31.
+-static void cv_build_weight_tiles(__fp16 * restrict tiles,
++// Stages F32 weights through VTCM via DMA when the kernel resides in an
++// extended (DMA64) buffer so 40-bit addresses are never dereferenced directly.
++static void cv_build_weight_tiles(dma_queue * dma_q,
++                                  __fp16 * restrict tiles,
++                                  float * restrict f32_scratch,
+                                   const struct htp_conv2dhmx_ctx * c,
+                                   const struct htp_conv2dhmx_kernel_params * kp,
+                                   uint32_t oc0) {
+@@ -154,16 +170,27 @@ static void cv_build_weight_tiles(__fp16 * restrict tiles,
+         // The weight rows in DRAM are packed at the real K (k_valid), so the
+         // padded tail of the staging row must be zeroed explicitly.
+         const uint32_t kv = kp->k_valid;
+-        if (c->w16) {
+-            memcpy(dst, c->w16 + (size_t) oc * kv, (size_t) kv * sizeof(__fp16));
++        if (c->w_is_f16) {
++            if (c->w16) {
++                memcpy(dst, c->w16 + (size_t) oc * kv, (size_t) kv * sizeof(__fp16));
++            } else {
++                dma_sync_read(dma_q, dst, c->w_addr + (dma_addr_t) oc * kv * sizeof(__fp16), (size_t) kv * sizeof(__fp16));
++            }
+             if (kp->patch_stride > kv) {
+                 memset(dst + kv, 0, (size_t) (kp->patch_stride - kv) * sizeof(__fp16));
+             }
+             continue;
+         }
+         for (uint32_t k = 0; k < kv; k += 64) {
+-            const float * src = c->wf32 + (size_t) oc * kv + k;
+             const uint32_t n = MIN(64u, kv - k);
++            const float * src;
++            if (c->wf32) {
++                src = c->wf32 + (size_t) oc * kv + k;
++            } else {
++                const dma_addr_t addr = c->w_addr + ((dma_addr_t) oc * kv + k) * sizeof(float);
++                dma_sync_read(dma_q, f32_scratch, addr, (size_t) n * sizeof(float));
++                src = f32_scratch;
++            }
+             if (n == 64) {
+                 hvx_vmem(dst + k) = hvx_vec_f32_to_f16(hvx_vmemu(src), hvx_vmemu(src + 32));
+             } else {
+@@ -577,7 +604,6 @@ static void conv2d_hmx_thread(unsigned int nth, unsigned int ith, void * data) {
+
+         if (!c->dump_tiles) {
+             struct cv_pack_job pack = { c, act, batch, rt_n };
+-            ((volatile float *) c->dst)[0] = 21.0f;   /* before activation pack */
+             if (!work_queue_run(c->ctx->work_queue, cv_pack_worker, &pack, MIN(c->n_pack_threads, rt_n))) {
+                 c->failed = true;
+                 return;
+@@ -620,15 +646,12 @@ static void conv2d_hmx_thread(unsigned int nth, unsigned int ith, void * data) {
+             // nothing. Ignoring that would leave otile holding the previous
+             // tile's results while the write-back below happily consumes them,
+             // so a full queue must fail the op instead of producing garbage.
+-            ((volatile float *) c->dst)[0] = 31.0f;   /* before hmx push */
+             if (!hmx_queue_push(c->hmx_q, hmx_queue_make_desc(conv2d_hmx_dot_worker, &job))) {
+                 FARF(ERROR, "conv2d-hmx: hmx queue full, aborting op\n");
+                 c->failed = true;
+                 return;
+             }
+-            ((volatile float *) c->dst)[0] = 32.0f;   /* pushed, waiting for HMX */
+             hmx_queue_pop(c->hmx_q);
+-            ((volatile float *) c->dst)[0] = 33.0f;   /* HMX job completed */
+
+             if (c->dump_tiles == 7) {
+                 for (uint32_t i = 0; i < CV_TILE_ELMS; i++) {
+@@ -771,12 +794,7 @@ static void conv2d_hmx_thread(unsigned int nth, unsigned int ith, void * data) {
+                 return;
+             }
+
+-            // Drain this col tile's results across the work queue. The same
+-            // store body, unchanged and writing disjoint dst rows. The HMX
+-            // dot above is the single producer; joining here restores the
+-            // original happens-before for every element except dst[0], which
+-            // conv2d_hmx_thread treats as a progress marker (re-stamped 33.0f
+-            // after all workers join).
++            // Join all stores before the next HMX job reuses otile.
+             struct cv_store_job store = { c, otile, batch, rt_n, oc0 };
+             if (!work_queue_run(c->ctx->work_queue, cv_store_worker, &store,
+                                 MIN(c->n_store_threads, rt_n))) {
+@@ -785,15 +803,6 @@ static void conv2d_hmx_thread(unsigned int nth, unsigned int ith, void * data) {
+             }
+         }
+     }
+-    // Only the col-0 store touches dst[0] (writing the real conv value); the
+-    // last (row batch, col tile) iteration re-stamps the "HMX job completed"
+-    // marker afterwards, so the shipped element 0 is 33.0f whenever the op runs
+-    // more than one such iteration. With the store now parallel that ordering
+-    // is not implied, so restore the marker explicitly. A single iteration
+-    // leaves the real value untouched, as before.
+-    if ((tile_end - tile_begin > max_rt) || (n_col > 1)) {
+-        ((volatile float *) c->dst)[0] = 33.0f;
+-    }
+ }
+
+ int op_conv_2d_hmx(struct htp_ops_context * octx) {
+@@ -891,10 +900,19 @@ int op_conv_2d_hmx(struct htp_ops_context * octx) {
+     // serial to keep the result race-free.
+     c.n_store_threads = (kp->dump_tiles || ((uint64_t) kp->OH * kp->OW) % 32) ? 1
+                         : MIN(6u, octx->ctx->n_threads);
+-    c.src    = (const float *) octx->src[1]->data;
+-    c.wf32   = kp->kernel_type == HTP_TYPE_F16 ? NULL : (const float *) octx->src[0]->data;
+-    c.w16    = kp->kernel_type == HTP_TYPE_F16 ? (const __fp16 *) octx->src[0]->data : NULL;
+-    c.dst    = (float *) octx->dst->data;
++    if (htp_tensor_is_extended(octx->src[1]) || htp_tensor_is_extended(octx->dst)) {
++        return HTP_STATUS_NO_SUPPORT;
++    }
++    if (kp->dump_tiles && htp_tensor_is_extended(octx->src[0])) {
++        return HTP_STATUS_NO_SUPPORT;
++    }
++
++    c.src      = (const float *) (uintptr_t) octx->src[1]->data;
++    c.w_addr   = (dma_addr_t) octx->src[0]->data;
++    c.w_is_f16 = (kp->kernel_type == HTP_TYPE_F16);
++    c.wf32     = (!c.w_is_f16 && !htp_tensor_is_extended(octx->src[0])) ? (const float *) (uintptr_t) octx->src[0]->data : NULL;
++    c.w16      = (c.w_is_f16  && !htp_tensor_is_extended(octx->src[0])) ? (const __fp16 *) (uintptr_t) octx->src[0]->data : NULL;
++    c.dst      = (float *) (uintptr_t) octx->dst->data;
+     // The DSP's getenv() does not observe the host environment, so a dump
+     // request has to arrive through kernel_params like every other value.
+     c.dump_tiles = kp->dump_tiles;
+@@ -920,14 +938,19 @@ int op_conv_2d_hmx(struct htp_ops_context * octx) {
+         // Built before work_queue_run(), so worker 0's slab is still free to use
+         // as the staging buffer.
+         __fp16 * stage_w   = (__fp16 *) ((uint8_t *) c.vtcm_act + wall_bytes);
++        // per_thread >= stage_bytes + 256 + per_rt, so 256 B right after stage_w
++        // is always within VTCM during serial weight preparation.
++        float * f32_scratch = (float *) ((uint8_t *) stage_w + stage_bytes);
+         dma_queue * wdma = octx->ctx->dma[0];
+         for (uint32_t ct = 0; ct < kp->n_col_tiles; ct++) {
+-            if (c.w16) {
++            if (c.w_is_f16) {
+                 // DMA path: cv_copy_weight_rows_dma pops the descriptor before
+                 // returning, so the staging rows are complete when it is done.
+-                cv_copy_weight_rows_dma(wdma, stage_w, &c, kp, ct * CV_TILE_COLS);
++                if (!cv_copy_weight_rows_dma(wdma, stage_w, &c, kp, ct * CV_TILE_COLS)) {
++                    return HTP_STATUS_INTERNAL_ERR;
++                }
+             } else {
+-                cv_build_weight_tiles(stage_w, &c, kp, ct * CV_TILE_COLS);
++                cv_build_weight_tiles(wdma, stage_w, f32_scratch, &c, kp, ct * CV_TILE_COLS);
+             }
+             // Weights are the HMX A operand: 32 cout rows x k -> [pixel-major] tiles
+             // via the row-pair column interleave (no per-row-tile transpose).
+diff --git a/ggml/src/ggml-hexagon/htp/group-norm-ops.c b/ggml/src/ggml-hexagon/htp/group-norm-ops.c
+index 25e1b2d..e623a02 100644
+--- a/ggml/src/ggml-hexagon/htp/group-norm-ops.c
++++ b/ggml/src/ggml-hexagon/htp/group-norm-ops.c
+@@ -463,7 +463,7 @@ static void group_norm_thread(unsigned int nth, unsigned int ith, void * data) {
+ }
+ 
+ // Decide whether the VTCM-staged path is usable and fill in its geometry.
+-static bool group_norm_setup_dma(struct htp_group_norm_context * gctx) {
++static bool group_norm_setup_dma(struct htp_group_norm_context * gctx, uint8_t * vtcm_base, size_t vtcm) {
+     struct htp_ops_context * octx = gctx->octx;
+     const struct htp_tensor * src = octx->src[0];
+ 
+@@ -476,7 +476,6 @@ static bool group_norm_setup_dma(struct htp_group_norm_context * gctx) {
+ 
+     const uint32_t ne0 = src->ne[0];
+     const uint32_t n_threads = octx->n_threads;
+-    const size_t vtcm = octx->ctx->vtcm_size;
+ 
+     const uint32_t row_bytes = ne0 * (uint32_t) sizeof(float);
+     const uint32_t row_al    = hex_round_up(row_bytes, VLEN);
+@@ -485,7 +484,7 @@ static bool group_norm_setup_dma(struct htp_group_norm_context * gctx) {
+     }
+ 
+     // Reserve a small tail for scratch.
+-    if (vtcm <= 128) {
++    if (!vtcm_base || vtcm <= 128) {
+         return false;
+     }
+     const uint32_t per_thread = (uint32_t) hex_align_down((vtcm - 128) / n_threads, VLEN);
+@@ -499,7 +498,7 @@ static bool group_norm_setup_dma(struct htp_group_norm_context * gctx) {
+     const uint32_t rows_per_block = half / row_al;
+ 
+     gctx->use_dma        = true;
+-    gctx->vtcm_base      = octx->ctx->vtcm_base;
++    gctx->vtcm_base      = vtcm_base;
+     gctx->per_thread     = per_thread;
+     gctx->src_half       = half;
+     gctx->dst_half       = half;
+@@ -557,7 +556,10 @@ static int group_norm_common(struct htp_ops_context * octx) {
+     gctx.groups_per_thread = fastdiv(gctx.total_groups + octx->n_threads - 1, &octx->n_threads_div);
+     gctx.group_start       = 0;
+ 
+-    group_norm_setup_dma(&gctx);
++    group_norm_setup_dma(&gctx, octx->ctx->vtcm_base, octx->ctx->vtcm_size);
++    if (!gctx.use_dma && (htp_tensor_is_extended(src) || htp_tensor_is_extended(dst))) {
++        return HTP_STATUS_NO_SUPPORT;
++    }
+ 
+     FARF(HIGH, "group_norm: (%ux%ux%ux%u) groups=%u cpg=%u eps=%f type=%u dma=%d rows/block=%u\n",
+          src->ne[0], src->ne[1], src->ne[2], src->ne[3], n_groups, gctx.cpg, eps, dst->type,
+@@ -581,8 +583,7 @@ int op_group_norm_affine(struct htp_ops_context * octx) {
+     const struct htp_tensor * w    = octx->src[1];
+     const struct htp_tensor * b    = octx->src[2];
+ 
+-    if (!w || !b || w->type != HTP_TYPE_F32 || b->type != HTP_TYPE_F32 ||
+-        htp_tensor_is_extended(w) || htp_tensor_is_extended(b)) {
++    if (!w || !b || w->type != HTP_TYPE_F32 || b->type != HTP_TYPE_F32) {
+         return HTP_STATUS_NO_SUPPORT;
+     }
+     if (src->type != HTP_TYPE_F32 || dst->type != HTP_TYPE_F32 || src->nb[0] != sizeof(float)) {
+@@ -607,14 +608,36 @@ int op_group_norm_affine(struct htp_ops_context * octx) {
+         return HTP_STATUS_NO_SUPPORT;
+     }
+ 
++    uint8_t * vtcm_base = octx->ctx->vtcm_base;
++    size_t    vtcm_size = octx->ctx->vtcm_size;
++    const float * weight_ptr = (const float *) (uintptr_t) w->data;
++    const float * bias_ptr   = (const float *) (uintptr_t) b->data;
++
++    if (htp_tensor_is_extended(w) || htp_tensor_is_extended(b)) {
++        const size_t table_raw   = (size_t) ne2 * sizeof(float);
++        const size_t table_bytes = hex_round_up(table_raw, VLEN);
++        const size_t reserve     = 2u * table_bytes;
++        if (!vtcm_base || vtcm_size <= reserve + 128u || table_raw > DMA_MAX_2D_ROW_SIZE) {
++            return HTP_STATUS_NO_SUPPORT;
++        }
++        float * vtcm_w = (float *) vtcm_base;
++        float * vtcm_b = (float *) (vtcm_base + table_bytes);
++        dma_sync_read(octx->ctx->dma[0], vtcm_w, (dma_addr_t) w->data, table_raw);
++        dma_sync_read(octx->ctx->dma[0], vtcm_b, (dma_addr_t) b->data, table_raw);
++        weight_ptr = vtcm_w;
++        bias_ptr   = vtcm_b;
++        vtcm_base += reserve;
++        vtcm_size -= reserve;
++    }
++
+     struct htp_group_norm_context gctx = {
+         .octx         = octx,
+         .n_groups     = n_groups,
+         .cpg          = ne2 / n_groups,
+         .eps          = eps,
+         .total_groups = n_groups * src->ne[3],
+-        .weight       = (const float *) w->data,
+-        .bias         = (const float *) b->data,
++        .weight       = weight_ptr,
++        .bias         = bias_ptr,
+     };
+     gctx.group_elems = src->ne[0] * src->ne[1] * gctx.cpg;
+ 
+@@ -625,7 +648,10 @@ int op_group_norm_affine(struct htp_ops_context * octx) {
+     gctx.groups_per_thread = fastdiv(gctx.total_groups + octx->n_threads - 1, &octx->n_threads_div);
+     gctx.group_start       = 0;
+ 
+-    group_norm_setup_dma(&gctx);
++    group_norm_setup_dma(&gctx, vtcm_base, vtcm_size);
++    if (!gctx.use_dma && (htp_tensor_is_extended(src) || htp_tensor_is_extended(dst))) {
++        return HTP_STATUS_NO_SUPPORT;
++    }
+ 
+     FARF(HIGH, "group_norm_affine: (%ux%ux%ux%u) groups=%u cpg=%u eps=%f dma=%d rows/block=%u\n",
+          src->ne[0], src->ne[1], src->ne[2], src->ne[3], n_groups, gctx.cpg, eps,
+diff --git a/ggml/src/ggml-hexagon/htp/htp-tensor.c b/ggml/src/ggml-hexagon/htp/htp-tensor.c
+index 03b0070..9223b27 100644
+--- a/ggml/src/ggml-hexagon/htp/htp-tensor.c
++++ b/ggml/src/ggml-hexagon/htp/htp-tensor.c
+@@ -100,7 +100,7 @@ void htp_tensor_dirty_all(struct htp_context * ctx, const struct htp_tensor * co
+ 
+     for (uint32_t i = 0; i < n; i++) {
+         const struct htp_tensor * t = tensors[i];
+-        if (!t || (t->flags & (HTP_TENSOR_WEIGHT | HTP_TENSOR_FENCE))) {
++        if (!t || (t->flags & (HTP_TENSOR_WEIGHT | HTP_TENSOR_FENCE)) || htp_tensor_is_extended(t)) {
+             continue;
+         }
+ 
+@@ -226,7 +226,7 @@ void htp_tensor_dirty_all(struct htp_context * ctx, const struct htp_tensor * co
+ }
+ 
+ static void make_tensor_clean(struct htp_context * ctx, const struct htp_tensor * t) {
+-    if (!t || (t->flags & (HTP_TENSOR_WEIGHT | HTP_TENSOR_FENCE))) {
++    if (!t || (t->flags & (HTP_TENSOR_WEIGHT | HTP_TENSOR_FENCE)) || htp_tensor_is_extended(t)) {
+         return;
+     }
+ 
+@@ -251,7 +251,7 @@ static void make_tensor_clean(struct htp_context * ctx, const struct htp_tensor
+ }
+ 
+ static inline bool is_tensor_dirty(struct htp_context * ctx, const struct htp_tensor * t) {
+-    if (!t || (t->flags & (HTP_TENSOR_WEIGHT | HTP_TENSOR_FENCE))) {
++    if (!t || (t->flags & (HTP_TENSOR_WEIGHT | HTP_TENSOR_FENCE)) || htp_tensor_is_extended(t)) {
+         return false;
+     }
+ 
+diff --git a/ggml/src/ggml-hexagon/htp/repeat-ops.c b/ggml/src/ggml-hexagon/htp/repeat-ops.c
+index 772aadb..be94ac0 100644
+--- a/ggml/src/ggml-hexagon/htp/repeat-ops.c
++++ b/ggml/src/ggml-hexagon/htp/repeat-ops.c
+@@ -7,6 +7,7 @@
+ 
+ #include <string.h>
+ 
++#include "dma-queue.h"
+ #include "hvx-utils.h"
+ 
+ #define GGML_COMMON_DECL_C
+@@ -30,6 +31,7 @@ struct htp_repeat_context {
+     uint32_t row_start;
+ 
+     size_t   type_size;
++    size_t   vtcm_per_thread;
+ };
+ 
+ // Fill one destination row of nr0 tiled copies of the (possibly shorter) source
+@@ -130,6 +132,99 @@ static void repeat_job_per_thread(unsigned int nth, unsigned int ith, void * dat
+          row_start, row_end);
+ }
+ 
++static void repeat_job_dma_per_thread(unsigned int nth, unsigned int ith, void * data) {
++    const struct htp_repeat_context * rctx = (const struct htp_repeat_context *) data;
++    struct htp_ops_context * octx = rctx->octx;
++    const struct htp_tensor * src = octx->src[0];
++    const struct htp_tensor * dst = octx->dst;
++
++    const uint32_t ne00 = src->ne[0];
++    const uint32_t ne01 = src->ne[1];
++    const uint32_t ne02 = src->ne[2];
++    const uint32_t ne03 = src->ne[3];
++
++    const uint32_t nb01 = src->nb[1];
++    const uint32_t nb02 = src->nb[2];
++    const uint32_t nb03 = src->nb[3];
++
++    const uint32_t ne1 = dst->ne[1];
++    const uint32_t ne2 = dst->ne[2];
++
++    const uint32_t nb0 = dst->nb[0];
++    const uint32_t nb1 = dst->nb[1];
++    const uint32_t nb2 = dst->nb[2];
++    const uint32_t nb3 = dst->nb[3];
++
++    const uint32_t nr0 = rctx->nr0;
++    const size_t row_bytes = (size_t) ne00 * rctx->type_size;
++    const size_t vtcm_bytes = rctx->vtcm_per_thread;
++
++    const uint32_t row_start = rctx->row_start + rctx->nrows_per_thread * ith;
++    const uint32_t row_end   = MIN(row_start + rctx->nrows_per_thread, rctx->row_start + rctx->total_dst_rows);
++    if (row_start >= row_end) {
++        return;
++    }
++
++    uint8_t * const vtcm_buf = (uint8_t *) octx->ctx->vtcm_base + (size_t) ith * vtcm_bytes;
++    dma_queue * const dma_q  = octx->ctx->dma[ith];
++
++    struct htp_thread_trace * tr = &octx->ctx->trace[ith];
++    htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, row_start);
++
++    for (uint32_t dst_row = row_start; dst_row < row_end; dst_row++) {
++        const uint32_t i1 = dst_row % ne1;
++        const uint32_t i2 = (dst_row / ne1) % ne2;
++        const uint32_t i3 = dst_row / (ne1 * ne2);
++
++        const uint32_t k1 = i1 % ne01;
++        const uint32_t k2 = i2 % ne02;
++        const uint32_t k3 = i3 % ne03;
++
++        const dma_addr_t src_row  = (dma_addr_t) src->data + (dma_addr_t) k1 * nb01 + (dma_addr_t) k2 * nb02 + (dma_addr_t) k3 * nb03;
++        const dma_addr_t dst_base = (dma_addr_t) dst->data + (dma_addr_t) i1 * nb1  + (dma_addr_t) i2 * nb2  + (dma_addr_t) i3 * nb3;
++
++        if (nr0 > 1 && rctx->type_size == 4 && nb0 == 4 && row_bytes == 4) {
++            dma_sync_read(dma_q, vtcm_buf, src_row, sizeof(float));
++            const float val = *(const float *) vtcm_buf;
++            const HVX_Vector v = hvx_vec_splat_f32(val);
++            const size_t total_bytes = (size_t) nr0 * sizeof(float);
++            const size_t slab_bytes  = MIN(total_bytes, vtcm_bytes);
++            const size_t n_vecs      = (slab_bytes + VLEN - 1u) / VLEN;
++            HVX_Vector * restrict vdst = (HVX_Vector *) vtcm_buf;
++            for (size_t vi = 0; vi < n_vecs; ++vi) {
++                vdst[vi] = v;
++            }
++            for (size_t off = 0; off < total_bytes; off += slab_bytes) {
++                const size_t step = MIN(slab_bytes, total_bytes - off);
++                while (!dma_queue_push(dma_q, dma_make_data(dst_base + off, vtcm_buf), step, step, step, 1u)) {
++                    dma_queue_pop(dma_q);
++                }
++            }
++            dma_queue_flush(dma_q);
++            continue;
++        }
++
++        for (size_t off = 0; off < row_bytes; off += vtcm_bytes) {
++            const size_t step = MIN(vtcm_bytes, row_bytes - off);
++            dma_sync_read(dma_q, vtcm_buf, src_row + off, step);
++            for (uint32_t i0 = 0; i0 < nr0; ++i0) {
++                const dma_addr_t daddr = dst_base + (dma_addr_t) i0 * ne00 * nb0 + off;
++                while (!dma_queue_push(dma_q, dma_make_data(daddr, vtcm_buf), step, step, step, 1u)) {
++                    dma_queue_pop(dma_q);
++                }
++            }
++            dma_queue_flush(dma_q);
++        }
++    }
++
++    htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, row_start);
++
++    FARF(HIGH, "repeat-dma %d/%d: (%ux%ux%ux%u) -> (%ux%ux%ux%u) rows %u:%u\n",
++         ith, nth, src->ne[0], src->ne[1], src->ne[2], src->ne[3],
++         dst->ne[0], dst->ne[1], dst->ne[2], dst->ne[3],
++         row_start, row_end);
++}
++
+ int op_repeat(struct htp_ops_context * octx) {
+     const struct htp_tensor * src0 = octx->src[0];
+     const struct htp_tensor * dst  = octx->dst;
+@@ -152,9 +247,7 @@ int op_repeat(struct htp_ops_context * octx) {
+             return HTP_STATUS_NO_SUPPORT;
+     }
+ 
+-    if (htp_tensor_is_extended(src0) || htp_tensor_is_extended(dst)) {
+-        return HTP_STATUS_NO_SUPPORT;
+-    }
++    const bool use_dma = htp_tensor_is_extended(src0) || htp_tensor_is_extended(dst);
+ 
+     const uint32_t total_dst_rows  = dst->ne[1] * dst->ne[2] * dst->ne[3];
+     const size_t dst_row_size = dst->ne[0] * type_size;
+@@ -175,6 +268,19 @@ int op_repeat(struct htp_ops_context * octx) {
+     }
+ 
+     const uint32_t n_threads = octx->n_threads;
++    size_t vtcm_per_thread = 0;
++    if (use_dma) {
++        if (!octx->ctx->vtcm_base || n_threads == 0) {
++            return HTP_STATUS_NO_SUPPORT;
++        }
++        vtcm_per_thread = hex_align_down(octx->ctx->vtcm_size / n_threads, VLEN);
++        if (vtcm_per_thread > DMA_MAX_2D_ROW_SIZE) {
++            vtcm_per_thread = hex_align_down(DMA_MAX_2D_ROW_SIZE, VLEN);
++        }
++        if (vtcm_per_thread < VLEN) {
++            return HTP_STATUS_NO_SUPPORT;
++        }
++    }
+ 
+     struct htp_repeat_context rctx = {
+         .octx             = octx,
+@@ -186,14 +292,16 @@ int op_repeat(struct htp_ops_context * octx) {
+         .total_dst_rows   = nrows,
+         .row_start        = row_start,
+         .type_size        = type_size,
++        .vtcm_per_thread  = vtcm_per_thread,
+     };
+ 
+-    FARF(HIGH, "repeat: (%ux%ux%ux%u) -> (%ux%ux%ux%u) nr=(%u,%u,%u,%u)\n",
++    FARF(HIGH, "repeat%s: (%ux%ux%ux%u) -> (%ux%ux%ux%u) nr=(%u,%u,%u,%u)\n",
++         use_dma ? "-dma" : "",
+          src0->ne[0], src0->ne[1], src0->ne[2], src0->ne[3],
+          dst->ne[0], dst->ne[1], dst->ne[2], dst->ne[3],
+          rctx.nr0, rctx.nr1, rctx.nr2, rctx.nr3);
+ 
+-    work_queue_run(octx->ctx->work_queue, repeat_job_per_thread, &rctx, n_threads);
++    work_queue_run(octx->ctx->work_queue, use_dma ? repeat_job_dma_per_thread : repeat_job_per_thread, &rctx, n_threads);
+ 
+     return HTP_STATUS_OK;
+ }
+diff --git a/ggml/src/ggml-hexagon/htp/rope-apply-ops.c b/ggml/src/ggml-hexagon/htp/rope-apply-ops.c
+index 1348d9c..7b44d73 100644
+--- a/ggml/src/ggml-hexagon/htp/rope-apply-ops.c
++++ b/ggml/src/ggml-hexagon/htp/rope-apply-ops.c
+@@ -222,6 +222,9 @@ int op_rope_apply(struct htp_ops_context * octx) {
+     if (src0->type != HTP_TYPE_F32 || pe->type != HTP_TYPE_F32 || dst->type != HTP_TYPE_F32) {
+         return HTP_STATUS_NO_SUPPORT;
+     }
++    if (htp_tensor_is_extended(pe)) {
++        return HTP_STATUS_NO_SUPPORT;
++    }
+ 
+     const struct htp_rope_apply_kernel_params * kparams =
+         (const struct htp_rope_apply_kernel_params *) octx->kernel_params;
+@@ -261,6 +264,5 @@ int op_rope_apply(struct htp_ops_context * octx) {
+ 
+     work_queue_run(octx->ctx->work_queue, rope_apply_thread, &rctx, octx->n_threads);
+ 
+-    octx->status = HTP_STATUS_OK;
+     return HTP_STATUS_OK;
+ }
+diff --git a/ggml/src/ggml-hexagon/htp/upscale-ops.c b/ggml/src/ggml-hexagon/htp/upscale-ops.c
+index d4c86fb..58e365f 100644
+--- a/ggml/src/ggml-hexagon/htp/upscale-ops.c
++++ b/ggml/src/ggml-hexagon/htp/upscale-ops.c
+@@ -159,6 +159,9 @@ int op_upscale(struct htp_ops_context * octx) {
+     if (src->type != dst->type) {
+         return HTP_STATUS_NO_SUPPORT;
+     }
++    if (htp_tensor_is_extended(src) || htp_tensor_is_extended(dst)) {
++        return HTP_STATUS_NO_SUPPORT;
++    }
+ 
+     // Only nearest-neighbour with an exact integer ratio is supported; ggml's
+     // scale mode is packed into the low byte of op_params[0].

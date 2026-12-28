@@ -61,20 +61,27 @@ files/models/minicpm-v-4_7/
 
 ## 从源码构建
 
-依赖：Android Studio（Giraffe+）、Android SDK + NDK `27.0.12077973`、CMake `3.22.1`、Hexagon SDK `6.6.0.0`（tools `19.0.07`）。
+依赖：Android Studio（Giraffe+）、Android SDK + NDK `27.0.12077973`、CMake `4.1.2`（SDK）、Python 3、Hexagon SDK（`HEXAGON_SDK_ROOT` / `HEXAGON_TOOLS_ROOT`）。
+
+启用文生图构建前，请先初始化图像引擎子模块及其锁定的内层 `ggml`：
 
 ```bash
+git submodule sync -- third_party/stable-diffusion.cpp
+git submodule update --init --checkout -- third_party/stable-diffusion.cpp
+git -C third_party/stable-diffusion.cpp submodule sync -- ggml
+git -C third_party/stable-diffusion.cpp submodule update --init --checkout -- ggml
+
 # 在 Android-App/MobiInfer-Android 下
-export HEXAGON_SDK_ROOT=/path/to/hexagon-sdk-6.6.0.0/6.6.0.0
-export HEXAGON_TOOLS_ROOT=$HEXAGON_SDK_ROOT/tools/HEXAGON_Tools/19.0.07
+export HEXAGON_SDK_ROOT=/path/to/hexagon-sdk/6.7.0.0
+export HEXAGON_TOOLS_ROOT=$HEXAGON_SDK_ROOT/tools/HEXAGON_Tools/21.0.04
 ./gradlew :app:assembleDebug
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
-推理引擎位于父仓库根目录，各端通过相对路径（`-DLLAMA_SRC`）直接引用，**不再使用 submodule 或软链**，无需 `git submodule update`。
+聊天 / MoE 推理引擎位于父仓库根目录，通过相对路径（`-DLLAMA_SRC`）直接引用。只有图像引擎（`third_party/stable-diffusion.cpp` 及其内层 `ggml`）使用 git 子模块；构建时 `tools/imagegen/prepare-sdcpp` 会将 `patches/sdcpp/` 重放到 `app/build/imagegen-source/` 下的独立副本，不改动子模块工作树。仅调试聊天 / MoE 时可传 `-PskipImageGen=1` 跳过图像引擎编译。
 
 - Application ID / 包名：**`com.mobiinfer.demo`**
-- 原生库：`libmobiinfer.so`（宿主侧 Hexagon 驱动 + `libggml-htp-v73/v75/v79/v81.so` DSP skel；可用 `-PhtpSkels=v79` 只构建指定版本）
+- 原生库：`libmobiinfer.so`（聊天/MoE 宿主驱动 + `libggml-htp-v*.so` DSP skel；可用 `-PhtpSkels=v79` 选择版本）及 `libimagegen.so` + `libstable-diffusion.so`（`libggml-htp-img-v73/v75/v79/v81/v85.so` DSP skel）
 
 ## 仓库结构
 

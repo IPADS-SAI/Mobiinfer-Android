@@ -25,6 +25,7 @@ cxx=${CXX:-g++}
     -I "$root/ggml/src/ggml-hexagon/htp" \
     "$root/tools/moe/host_pack.cpp" \
     "$root/ggml/src/ggml-hexagon/htp-repack.cpp" \
+    "$root/ggml/src/ggml-hexagon/htp-repack-kquant-iq.cpp" \
     -o "$build/bin/libggml-hexagon.so" \
     -L "$build/bin" -lggml-base -Wl,-rpath,'$ORIGIN'
 

@@ -22,6 +22,7 @@ struct htp_copy_convert_params {
     uint32_t              blk_rows;         // rows moved per DMA descriptor
     struct fastdiv_values div_ne01;
     struct fastdiv_values div_ne02_ne01;
+    uint32_t              hadamard_n;       // optional in-place block FWHT on F32 src0 before F16 convert (0 = disabled)
 };
 
 struct htp_copy_reshape_params {
@@ -92,6 +93,10 @@ struct htp_copy_convert_vtcm_layout {
     uint32_t spad1_size_per_hvx;
 };
 
+static inline uint32_t htp_copy_row_size_bytes(uint32_t ne00, uint32_t type_size) {
+    return (type_size == 34u) ? ((ne00 / 32u) * 34u) : (ne00 * type_size);
+}
+
 static inline void htp_copy_convert_vtcm_layout_build(
     struct htp_copy_convert_vtcm_layout * L,
     uint32_t ne00,
@@ -100,8 +105,8 @@ static inline void htp_copy_convert_vtcm_layout_build(
     uint32_t blk_rows,
     uint32_t n_hvx) {
 
-    const uint32_t src0_row_stride = hex_round_up(ne00 * src_type_size, 256);
-    const uint32_t dst_row_stride  = hex_round_up(ne00 * dst_type_size, 256);
+    const uint32_t src0_row_stride = hex_round_up(htp_copy_row_size_bytes(ne00, src_type_size), 256);
+    const uint32_t dst_row_stride  = hex_round_up(htp_copy_row_size_bytes(ne00, dst_type_size), 256);
 
     L->src0_row_stride       = src0_row_stride;
     L->dst_row_stride        = dst_row_stride;
@@ -126,8 +131,8 @@ static inline void htp_copy_convert_solve_layout(
     uint32_t dst_type_size,
     uint32_t n_hvx) {
 
-    const uint32_t src0_row_stride = hex_round_up(ne00 * src_type_size, 256);
-    const uint32_t dst_row_stride  = hex_round_up(ne00 * dst_type_size, 256);
+    const uint32_t src0_row_stride = hex_round_up(htp_copy_row_size_bytes(ne00, src_type_size), 256);
+    const uint32_t dst_row_stride  = hex_round_up(htp_copy_row_size_bytes(ne00, dst_type_size), 256);
 
     const uint32_t max_row = src0_row_stride > dst_row_stride ? src0_row_stride : dst_row_stride;
     uint32_t blk_rows = HTP_COPY_VTCM_BLK_BYTES / max_row;
@@ -141,7 +146,7 @@ static inline void htp_copy_convert_solve_layout(
     htp_copy_convert_vtcm_layout_build(layout, ne00, src_type_size, dst_type_size, blk_rows, n_hvx);
 }
 
-#define HTP_COPY_TRANSPOSE_BLK_BYTES (64 * 1024)
+#define HTP_COPY_TRANSPOSE_BLK_BYTES (256 * 1024)
 
 static inline bool htp_copy_transpose_layout_build(struct htp_copy_transpose_params * tp, uint32_t blk_bytes) {
     const uint32_t ne0  = tp->ne[0];
@@ -155,8 +160,18 @@ static inline bool htp_copy_transpose_layout_build(struct htp_copy_transpose_par
         // Packed: vector holds epv / ne0 whole dst rows
         blk0 = ne0;
         blkk = blk_bytes / (ne0 * es);
-        if (es == 2 && blkk > 16384 / ne0 - 64) {
-            blkk = 16384 / ne0 - 64;
+        if (es == 2) {
+            const uint32_t max_blkk = 16384u / ne0 - 64u;
+            if (blkk > max_blkk) {
+                blkk = max_blkk;
+            }
+        } else if (ne0 > 1u) {
+            // Keep packed_mu = (ne0 - 1) * (blkk * es + 4) + 127 <= 65535 (16-bit vgather region limit)
+            const uint32_t max_in_stride = (65535u - 127u) / (ne0 - 1u);
+            const uint32_t max_blkk      = (max_in_stride > 4u) ? ((max_in_stride - 4u) / es) : 0u;
+            if (blkk > max_blkk) {
+                blkk = max_blkk;
+            }
         }
         if (blkk > nek) {
             blkk = nek;
@@ -182,8 +197,18 @@ static inline bool htp_copy_transpose_layout_build(struct htp_copy_transpose_par
         }
         blkk = blk_bytes / (blk0 * es);
         blkk -= blkk % epv;
-        // Cap f16 blkk to 256 for 16-bit gather offsets
-        const uint32_t max_blkk = (es == 2 ? 512 : 4096) / es;
+        // Keep vgather region mu = (epv - 1) * (blkk * es + pad) + es - 1 <= 65535
+        // (and signed 16-bit offsets <= 32767 for es == 2 -> max_blkk = 256).
+        uint32_t max_blkk;
+        if (es == 2u) {
+            max_blkk = 256u;
+        } else if (epv > 1u) {
+            const uint32_t max_in_stride = (65535u - (es - 1u)) / (epv - 1u);
+            max_blkk = (max_in_stride > 4u) ? ((max_in_stride - 4u) / es) : 0u;
+            max_blkk -= max_blkk % epv;
+        } else {
+            max_blkk = 4096u / es;
+        }
         if (blkk > max_blkk) {
             blkk = max_blkk;
         }
@@ -199,9 +224,8 @@ static inline bool htp_copy_transpose_layout_build(struct htp_copy_transpose_par
     tp->blkk         = blkk;
     tp->n0b          = (ne0 + blk0 - 1) / blk0;
     tp->nkb          = (nek + blkk - 1) / blkk;
-    // Pad row pitch by 1 element to avoid VTCM bank conflicts
-    const uint32_t pad = (es == 2) ? 2 : 4;
-    tp->in_stride    = blkk * es + pad;
+    // Pad row pitch by 1 element to avoid VTCM bank conflicts on vgather
+    tp->in_stride    = blkk * es + (es == 2 ? 2 : 4);
     tp->out_stride   = blk0 * es;
     // Extra vector for packed gather overhang
     tp->in_buf_size  = hex_round_up(blk0 * tp->in_stride + (tp->packed ? 128 : 0), 128);

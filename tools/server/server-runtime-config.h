@@ -48,6 +48,7 @@ struct server_runtime_config {
     int32_t  slots_debug            = 0;     // LLAMA_SERVER_SLOTS_DEBUG
     bool     spec_probe             = false; // LLAMA_SPEC_PROBE
     bool     profile_target         = false; // LLAMA_PROFILE_TARGET
+    bool     q4_greedy_argmax       = false; // LLAMA_Q4_GREEDY_ARGMAX (exact "1" only)
     bool     q4_rs_rows_probe       = false; // LLAMA_Q4_RS_ROWS
     bool     q4_rs_replacement_step = false; // LLAMA_Q4_RS_REPLACEMENT_STEP
 
@@ -107,6 +108,7 @@ struct server_runtime_config {
         cfg.slots_debug            = parse_int32_exact(get("LLAMA_SERVER_SLOTS_DEBUG"), 0);
         cfg.spec_probe             = parse_nonzero_flag(get("LLAMA_SPEC_PROBE"), false);
         cfg.profile_target         = parse_exact_one(get("LLAMA_PROFILE_TARGET"));
+        cfg.q4_greedy_argmax       = parse_exact_one(get("LLAMA_Q4_GREEDY_ARGMAX"));
         cfg.q4_rs_rows_probe       = parse_leading_one(get("LLAMA_Q4_RS_ROWS"));
         cfg.q4_rs_replacement_step = parse_leading_one(get("LLAMA_Q4_RS_REPLACEMENT_STEP"));
 
@@ -208,6 +210,9 @@ struct server_runtime_config {
         }
         if (profile_target) {
             append("profile_target=1");
+        }
+        if (q4_greedy_argmax) {
+            append("q4_greedy_argmax=1");
         }
         if (q4_rs_rows_probe) {
             append("q4_rs_rows=1");

@@ -2,7 +2,10 @@ package com.mobiinfer.demo
 
 import android.graphics.Picture
 import android.text.Spanned
+import android.view.View
 import android.widget.TextView
+import com.mobiinfer.demo.math.LatexMathSpan
+import com.mobiinfer.demo.math.MarkdownMathPlugin
 import io.noties.markwon.Markwon
 import io.noties.markwon.ext.tables.TableRowSpan
 
@@ -12,11 +15,9 @@ import io.noties.markwon.ext.tables.TableRowSpan
  *
  * Why this is necessary:
  * Markwon 4.6.2's `TableRowSpan` constructs with `layouts = []` and `width = 0`
- * and computes cell `StaticLayout`s lazily on the first `draw()`. During
- * streaming Markdown tables, every newline re-parses the table into fresh
- * `TableRowSpan` instances whose initial `getSize()` collapses to single-line
- * height (`width = 0`, no `FontMetricsInt`), snapping the `RecyclerView` upward
- * until `TableRowsScheduler` re-measures 1-2 frames later and snaps it back down.
+ * and computes cell `StaticLayout`s lazily on the first `draw()`. A newly
+ * formatted reply initially measures each table row as a single line, then
+ * expands when `TableRowsScheduler` re-measures, which shifts the chat viewport.
  *
  * Pre-warming each `TableRowSpan` against a zero-bitmap `Picture` recording
  * canvas at the `TextView`'s exact content width populates `span.width` and
@@ -59,22 +60,69 @@ object MarkdownTablePrewarmer {
 
     /**
      * Renders [markdown] into [textView], pre-warming any `TableRowSpan`s
-     * synchronously when [prewarmTables] is true so multi-line table rows report
+     * synchronously so multi-line table rows report
      * their exact height on the very first measure pass.
      */
     fun setMarkdownWithPrewarmedTables(
         markwon: Markwon,
         textView: TextView,
         markdown: String,
-        prewarmTables: Boolean,
     ) {
-        if (!prewarmTables) {
-            markwon.setMarkdown(textView, markdown)
-            return
+        val maxMathWidth = resolveMathMaxWidthPx(textView)
+        val spanned = MarkdownMathPlugin.withRenderMaxWidth(maxMathWidth) {
+            markwon.toMarkdown(markdown)
         }
-        val spanned = markwon.toMarkdown(markdown)
+        configureMathSpanMaxWidths(spanned, maxMathWidth)
         prewarmTableRowSpans(spanned, textView)
         markwon.setParsedMarkdown(textView, spanned)
+    }
+
+    internal fun resolveMathMaxWidthPx(
+        layoutWidth: Int,
+        viewWidth: Int,
+        parentWidth: Int,
+        displayWidthPx: Int,
+        totalPaddingLeft: Int,
+        totalPaddingRight: Int,
+    ): Int {
+        val direct = resolveTargetWidthPx(
+            layoutWidth = layoutWidth,
+            viewWidth = viewWidth,
+            totalPaddingLeft = totalPaddingLeft,
+            totalPaddingRight = totalPaddingRight,
+        )
+        val baseWidth = when {
+            direct != null -> direct
+            parentWidth - totalPaddingLeft - totalPaddingRight >= MIN_PREWARM_WIDTH_PX ->
+                parentWidth - totalPaddingLeft - totalPaddingRight
+            displayWidthPx > 0 ->
+                (displayWidthPx * 0.80f).toInt() - totalPaddingLeft - totalPaddingRight
+            else -> return 0
+        }
+        return (baseWidth * 0.96f).toInt().coerceAtLeast(MIN_PREWARM_WIDTH_PX)
+    }
+
+    private fun resolveMathMaxWidthPx(textView: TextView): Int =
+        resolveMathMaxWidthPx(
+            layoutWidth = textView.layout?.width ?: 0,
+            viewWidth = textView.width,
+            parentWidth = (textView.parent as? View)?.width ?: 0,
+            displayWidthPx = textView.resources?.displayMetrics?.widthPixels ?: 0,
+            totalPaddingLeft = textView.totalPaddingLeft,
+            totalPaddingRight = textView.totalPaddingRight,
+        )
+
+    /**
+     * Bounds [LatexMathSpan] layout width to the [TextView]'s content width so wide
+     * display equations scale down cleanly instead of clipping off the right edge.
+     */
+    internal fun configureMathSpanMaxWidths(spanned: Spanned, maxMathWidth: Int) {
+        if (maxMathWidth <= 0) return
+        val spans = spanned.getSpans(0, spanned.length, LatexMathSpan::class.java)
+        if (spans.isNullOrEmpty()) return
+        for (span in spans) {
+            span.setMaxWidthPx(maxMathWidth)
+        }
     }
 
     /**

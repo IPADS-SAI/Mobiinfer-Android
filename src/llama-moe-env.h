@@ -49,7 +49,8 @@ bool flag(const char * name, bool default_val);
 // Unset / empty -> default_val; anything other than "0" or "1" throws std::runtime_error.
 bool parse_strict_bool(const char * name, const std::string & raw, bool default_val);
 
-// Clamped integer parser (std::atoi semantics with [min_val, max_val] clamp).
+// Clamped integer parser (checked std::strtol with [min_val, max_val] clamp;
+// returns default_val on unset, empty, non-integer, trailing garbage, or overflow).
 int int_clamped(const char * name, int default_val, int min_val, int max_val);
 
 // Strict integer parser on a pre-captured raw string using std::strtol with full consumption
@@ -78,6 +79,7 @@ bool    live_test_fail_bind();
 bool    live_test_fail_chunk_map();
 bool    live_test_fail_k8_map();
 bool    live_test_fail_pool_unmap();
+bool    live_test_fail_defer_alloc();
 bool    live_test_force_chunk_shortage();
 bool    live_test_no_tick_grow();
 int     live_test_unmap_passes();
@@ -134,6 +136,7 @@ struct llama_moe_env_config {
     int         prefetch_max_rows        = 1;     // LLAMA_MOE_PREFETCH_MAX_ROWS
     bool        prefetch_unified         = true;  // LLAMA_MOE_PREFETCH_UNIFIED
     int         matmul_split             = 0;     // LLAMA_MOE_MATMUL_SPLIT
+    bool        ownership_group_present  = false; // LLAMA_MOE_OWNERSHIP_GROUP explicitly set
     int32_t     ownership_group          = 0;     // LLAMA_MOE_OWNERSHIP_GROUP (0 = all layers)
     bool        park_window              = true;  // LLAMA_MOE_PARK_WINDOW
     std::string prewarm_path;                     // LLAMA_MOE_PREWARM
@@ -150,8 +153,11 @@ struct llama_moe_env_config {
     bool        drop_cached_expert_pages = false; // LLAMA_MOE_DROP_CACHED_EXPERT_PAGES
     bool        dsp_slot_fastpath        = true;  // LLAMA_MOE_DSP_SLOT_FASTPATH (all-resident DSP table lookup)
     bool        dsp_slot_map_stage2      = false; // LLAMA_MOE_DSP_SLOT_MAP_STAGE2 (HTP_OP_MOE_MAP_SLOTS + miss resume)
+    bool        dsp_slot_map_stage2_explicit = false; // true when LLAMA_MOE_DSP_SLOT_MAP_STAGE2 / prop explicitly set
     int32_t     dsp_slot_map_stage2_streak = 6;   // LLAMA_MOE_DSP_STAGE2_STREAK (0=immediate, 1..32=0-miss streak to graduate)
+    bool        dsp_slot_map_stage2_streak_explicit = false;
     bool        dsp_slot_map_stage2_warm_promote = false; // LLAMA_MOE_DSP_STAGE2_WARM_PROMOTE (opt-in: promote partial layers when adaptive depth hits 0)
+    bool        dsp_slot_map_stage2_warm_promote_explicit = false;
     llama_moe::decode_split::mode decode_split_overlap = llama_moe::decode_split::mode::auto_mode; // LLAMA_MOE_DECODE_SPLIT_OVERLAP (0=off, 1=on, auto)
     bool        decode_split_defer_lookahead = true;  // LLAMA_MOE_DECODE_SPLIT_DEFER_LOOKAHEAD (1=overlap lookahead pred with Phase B UFS wait)
     bool        decode_split_profile         = false; // LLAMA_MOE_DECODE_SPLIT_PROFILE (opt-in per-phase breakdown summary)
@@ -165,6 +171,7 @@ struct llama_moe_env_config {
     bool        prefill_profile           = false; // LLAMA_MOE_PREFILL_PROFILE (opt-in per-layer UFS/HTP overlap trace)
     bool        prefill_adaptive_io       = true;  // LLAMA_MOE_PREFILL_ADAPTIVE_IO (UFS-aware all_rows/topk + early L0)
     bool        prefill_delta_prealloc    = true;  // LLAMA_MOE_PREFILL_DELTA_PREALLOC (async ION delta-bank prealloc)
+    bool        prefill_delta_interleaved = false; // LLAMA_MOE_PREFILL_DELTA_INTERLEAVED (opt-in interleaved target-bounded dual-bank prealloc)
     bool        prefill_all_rows_present  = false; // LLAMA_MOE_PREFILL_PREFETCH_ALL_ROWS explicit override
     int         prefill_all_rows_val      = 512;
     bool        prefill_pf_topk_present   = false; // LLAMA_MOE_PREFILL_PREFETCH_TOPK explicit override
@@ -204,8 +211,6 @@ struct llama_moe_env_config {
     bool        chunk_pool_trim_present  = false;  // LLAMA_MOE_CHUNK_POOL_TRIM
     bool        chunk_pool_trim          = false;
     std::string chunk_pool_floor_raw;              // LLAMA_MOE_CHUNK_POOL_FLOOR
-    bool        chunk_pool_release_compact_plan    = false; // LLAMA_MOE_CHUNK_POOL_RELEASE_COMPACT_PLAN
-    int         chunk_pool_release_compact_budget  = 4;     // LLAMA_MOE_CHUNK_POOL_RELEASE_COMPACT_BUDGET
     int64_t     chunk_pool_release_compact_hot_age = 64;    // LLAMA_MOE_CHUNK_POOL_RELEASE_COMPACT_HOT_AGE
     bool        chunk_pool_debug         = false;  // LLAMA_MOE_CHUNK_POOL_DEBUG
     bool        chunk_pool_churn         = true;   // LLAMA_MOE_CHUNK_POOL_CHURN
@@ -279,9 +284,6 @@ struct llama_moe_env_config {
     bool        test_busy                = false;  // LLAMA_MOE_TEST_BUSY
     bool        test_live_trim           = false;  // LLAMA_MOE_TEST_LIVE_TRIM
     int32_t     test_fail_pool_publish   = 0;      // LLAMA_MOE_TEST_FAIL_POOL_PUBLISH
-    bool        test_reclaim_mode_present = false; // LLAMA_MOE_TEST_RECLAIM_MODE
-    std::string test_reclaim_mode;
-    std::string test_classes_path;                 // LLAMA_MOE_TEST_CLASSES
 
     using lookup_fn      = std::function<const char *(const char *)>;
     using prop_lookup_fn = std::function<std::string(const char *)>;

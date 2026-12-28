@@ -44,5 +44,6 @@ for ARCH in $ARCHS; do
         echo "FAIL ($ARCH): found raw qf16 constant #0x5082 in disassembly" >&2
         exit 1
     fi
-    "$HBIN/hexagon-sim" -m"$ARCH" "$ELF"
+    "$HBIN/hexagon-sim" -m"$ARCH" "$ELF" | tee "$TMP/sim-$ARCH.out"
+    grep -q "test-hvx-exp2-f16-sim (arch=$ARCH): PASS" "$TMP/sim-$ARCH.out"
 done

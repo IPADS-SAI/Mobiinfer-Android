@@ -213,6 +213,8 @@ struct htp_context {
     struct work_queue *   hvx_queue;
     hmx_queue_t           hmx_queue;
     dma_queue *           dma[8];
+    void *                ddr_spad_base;
+    size_t                ddr_spad_size;
 };
 
 struct htp_ops_context {

@@ -104,7 +104,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument("--repo", default="tc-mb/llama.cpp-omni")
+    parser.add_argument("--repo", default="IPADS-SAI/Mobiinfer-Android")
     parser.add_argument("--apply", action="store_true",
                         help="actually create labels (default is a dry run)")
     parser.add_argument("--update-existing", action="store_true",

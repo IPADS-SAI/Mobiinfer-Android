@@ -27,7 +27,7 @@ class ChatVideoSpecTest {
         assertEquals(320 to 320, ChatVideoSpecs.sanitizeSize(320, 320))
         assertEquals(256 to 256, ChatVideoSpecs.sanitizeSize(100, 100))
         assertEquals(512 to 512, ChatVideoSpecs.sanitizeSize(500, 500))
-        assertEquals(1104 to 800, ChatVideoSpecs.sanitizeSize(2000, 900))
+        assertEquals(1120 to 800, ChatVideoSpecs.sanitizeSize(2000, 900))
     }
 
     @Test

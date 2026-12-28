@@ -230,6 +230,30 @@ inline HttpRequestAuthVerdict classify_http_request_auth(
     return {true, loopback_only && loopback_peer && client_app};
 }
 
+// Strict authentication gate for internal-app-only endpoints (e.g. /v1/internal/vision/prewarm).
+// Requires an explicit constant-time match against the per-runtime internal_token plus a loopback
+// peer/host — never falls back to X-MobiInfer-Client or empty user_api_key.
+inline bool is_authorized_internal_token_request(
+        const std::map<std::string, std::string> & headers,
+        const std::string & remote_addr,
+        const std::string & internal_token,
+        bool loopback_only) {
+    if (internal_token.empty()) {
+        return false;
+    }
+    const std::string presented = extract_bearer_or_api_key(headers);
+    if (!constant_time_equals(presented, internal_token)) {
+        return false;
+    }
+    if (!is_loopback_remote_addr(remote_addr)) {
+        return false;
+    }
+    if (!loopback_only && !is_loopback_host_header(find_header_ci(headers, "host"))) {
+        return false;
+    }
+    return true;
+}
+
 inline std::string build_local_api_status_json(const LocalApiStatusSnapshot & snap) {
     const bool busy = snap.app_request_active || snap.http_app_active > 0 || snap.http_external_active > 0;
     const char * active_source = "none";

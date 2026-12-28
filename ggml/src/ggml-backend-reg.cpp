@@ -475,85 +475,116 @@ static fs::path backend_filename_extension() {
 }
 
 static ggml_backend_reg_t ggml_backend_load_best(const char * name, bool silent, const char * user_search_path) {
-    // enumerate all the files that match [lib]ggml-name-*.[so|dll] in the search paths
-    const fs::path name_path = fs::u8path(name);
-    const fs::path file_prefix = backend_filename_prefix().native() + name_path.native() + fs::u8path("-").native();
-    const fs::path file_extension = backend_filename_extension();
+    try {
+        // enumerate all the files that match [lib]ggml-name-*.[so|dll] in the search paths
+        const fs::path name_path = fs::u8path(name);
+        const fs::path file_prefix = backend_filename_prefix().native() + name_path.native() + fs::u8path("-").native();
+        const fs::path file_extension = backend_filename_extension();
 
-    std::vector<fs::path> search_paths;
-    if (user_search_path == nullptr) {
+        std::vector<fs::path> search_paths;
+        if (user_search_path == nullptr) {
 #ifdef GGML_BACKEND_DIR
-        search_paths.push_back(fs::u8path(GGML_BACKEND_DIR));
+            search_paths.push_back(fs::u8path(GGML_BACKEND_DIR));
 #endif
-        // default search paths: executable directory, current directory
-        search_paths.push_back(get_executable_path());
-        search_paths.push_back(fs::current_path());
-    } else {
-        search_paths.push_back(fs::u8path(user_search_path));
-    }
-
-    int best_score = 0;
-    fs::path best_path;
-    std::error_code ec;
-
-    for (const auto & search_path : search_paths) {
-        if (!fs::exists(search_path, ec)) {
-            if (ec) {
-                GGML_LOG_DEBUG("%s: posix_stat(%s) failure, error-message: %s\n", __func__, path_str(search_path).c_str(), ec.message().c_str());
+            // default search paths: executable directory, current directory
+            search_paths.push_back(get_executable_path());
+            std::error_code cwd_ec;
+            fs::path cwd = fs::current_path(cwd_ec);
+            if (!cwd_ec) {
+                search_paths.push_back(std::move(cwd));
             } else {
-                GGML_LOG_DEBUG("%s: search path %s does not exist\n", __func__, path_str(search_path).c_str());
+                GGML_LOG_DEBUG("%s: current_path failure, error-message: %s\n", __func__, cwd_ec.message().c_str());
             }
-            continue;
+        } else {
+            search_paths.push_back(fs::u8path(user_search_path));
         }
-        fs::directory_iterator dir_it(search_path, fs::directory_options::skip_permission_denied);
-        for (const auto & entry : dir_it) {
-            if (entry.is_regular_file(ec)) {
-                auto filename = entry.path().filename();
-                auto ext = entry.path().extension();
-                if (filename.native().find(file_prefix) == 0 && ext == file_extension) {
-                    dl_handle_ptr handle { dl_load_library(entry) };
-                    if (!handle && !silent) {
-                        GGML_LOG_ERROR("%s: failed to load %s: %s\n", __func__, path_str(entry.path()).c_str(), dl_error());
-                    }
-                    if (handle) {
-                        auto score_fn = (ggml_backend_score_t) dl_get_sym(handle.get(), "ggml_backend_score");
-                        if (score_fn) {
-                            int s = score_fn();
+
+        int best_score = 0;
+        fs::path best_path;
+        std::error_code ec;
+
+        for (const auto & search_path : search_paths) {
+            ec.clear();
+            if (!fs::exists(search_path, ec)) {
+                if (ec) {
+                    GGML_LOG_DEBUG("%s: posix_stat(%s) failure, error-message: %s\n", __func__, path_str(search_path).c_str(), ec.message().c_str());
+                } else {
+                    GGML_LOG_DEBUG("%s: search path %s does not exist\n", __func__, path_str(search_path).c_str());
+                }
+                continue;
+            }
+            ec.clear();
+            fs::directory_iterator dir_it(search_path, fs::directory_options::skip_permission_denied, ec);
+            if (ec) {
+                GGML_LOG_DEBUG("%s: directory_iterator(%s) failure, error-message: %s\n", __func__, path_str(search_path).c_str(), ec.message().c_str());
+                continue;
+            }
+            const fs::directory_iterator end_it;
+            for (; dir_it != end_it; dir_it.increment(ec)) {
+                if (ec) {
+                    GGML_LOG_DEBUG("%s: directory_iterator increment(%s) failure, error-message: %s\n", __func__, path_str(search_path).c_str(), ec.message().c_str());
+                    break;
+                }
+                const auto & entry = *dir_it;
+                std::error_code entry_ec;
+                if (entry.is_regular_file(entry_ec) && !entry_ec) {
+                    auto filename = entry.path().filename();
+                    auto ext = entry.path().extension();
+                    if (filename.native().find(file_prefix) == 0 && ext == file_extension) {
+                        dl_handle_ptr handle { dl_load_library(entry) };
+                        if (!handle && !silent) {
+                            GGML_LOG_ERROR("%s: failed to load %s: %s\n", __func__, path_str(entry.path()).c_str(), dl_error());
+                        }
+                        if (handle) {
+                            auto score_fn = (ggml_backend_score_t) dl_get_sym(handle.get(), "ggml_backend_score");
+                            if (score_fn) {
+                                int s = score_fn();
 #ifndef NDEBUG
-                            GGML_LOG_DEBUG("%s: %s score: %d\n", __func__, path_str(entry.path()).c_str(), s);
+                                GGML_LOG_DEBUG("%s: %s score: %d\n", __func__, path_str(entry.path()).c_str(), s);
 #endif
-                            if (s > best_score) {
-                                best_score = s;
-                                best_path = entry.path();
-                            }
-                        } else {
-                            if (!silent) {
-                                GGML_LOG_INFO("%s: failed to find ggml_backend_score in %s\n", __func__, path_str(entry.path()).c_str());
+                                if (s > best_score) {
+                                    best_score = s;
+                                    best_path = entry.path();
+                                }
+                            } else {
+                                if (!silent) {
+                                    GGML_LOG_INFO("%s: failed to find ggml_backend_score in %s\n", __func__, path_str(entry.path()).c_str());
+                                }
                             }
                         }
                     }
                 }
             }
         }
-    }
 
-    if (best_score == 0) {
-        // try to load the base backend
-        for (const auto & search_path : search_paths) {
-            fs::path filename = backend_filename_prefix().native() + name_path.native() + backend_filename_extension().native();
-            fs::path path = search_path / filename;
-            if (std::error_code ec; fs::exists(path, ec)) {
-                return get_reg().load_backend(path, silent);
-            } else {
-                if (ec) {
-                    GGML_LOG_DEBUG("%s: posix_stat(%s) failure, error-message: %s\n", __func__, path_str(path).c_str(), ec.message().c_str());
+        if (best_score == 0) {
+            // try to load the base backend
+            for (const auto & search_path : search_paths) {
+                fs::path filename = backend_filename_prefix().native() + name_path.native() + backend_filename_extension().native();
+                fs::path path = search_path / filename;
+                if (std::error_code base_ec; fs::exists(path, base_ec)) {
+                    return get_reg().load_backend(path, silent);
+                } else {
+                    if (base_ec) {
+                        GGML_LOG_DEBUG("%s: posix_stat(%s) failure, error-message: %s\n", __func__, path_str(path).c_str(), base_ec.message().c_str());
+                    }
                 }
             }
+            return nullptr;
+        }
+
+        return get_reg().load_backend(best_path, silent);
+    } catch (const std::exception & e) {
+        if (!silent) {
+            GGML_LOG_ERROR("%s: exception while searching for backend %s: %s\n", __func__, name ? name : "(null)", e.what());
+        }
+        return nullptr;
+    } catch (...) {
+        if (!silent) {
+            GGML_LOG_ERROR("%s: unknown exception while searching for backend %s\n", __func__, name ? name : "(null)");
         }
         return nullptr;
     }
-
-    return get_reg().load_backend(best_path, silent);
 }
 
 void ggml_backend_load_all() {

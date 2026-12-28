@@ -26,6 +26,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.roundToInt
 
 /**
@@ -49,6 +52,7 @@ class ModelDownloadService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     private var currentModelId: String? = null
     private var activeStartId: Int? = null
+    private var foregroundId: Int? = null
     private var lastProgress = LlamaEngine.Companion.DownloadProgress("", 0L, 0L)
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -60,31 +64,17 @@ class ModelDownloadService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val action = intent?.action ?: ACTION_START
+        // A queued PendingIntent from a paused or finished notification must
+        // never cancel a later download, even when the model is the same.
+        if (action == ACTION_CANCEL && intent?.hasExtra(EXTRA_NOTIFICATION_ID) == true &&
+            intent.getIntExtra(EXTRA_NOTIFICATION_ID, 0) != foregroundId
+        ) {
+            if (foregroundId == null) stopSelf(startId)
+            return START_NOT_STICKY
+        }
 
         if (action == ACTION_PAUSE || action == ACTION_CANCEL) {
-            val modelId = currentModelId ?: ModelDownloadController.runningModelId()
-            Log.i(TAG, "Pause/cancel requested (model=$modelId)")
-            // Flag the stop *before* cancelling: the job may already be past
-            // every suspension point (inside a blocking socket read), and the
-            // flag is what keeps it from resuming or reporting completion.
-            if (modelId != null) {
-                LlamaEngine.flagDownloadStop(modelId)
-            }
-            activeStartId = null
-            currentModelId = null
-            downloadJob?.cancel()
-            if (modelId != null) {
-                if (action == ACTION_CANCEL) {
-                    ModelDownloadController.markCancelled(modelId)
-                } else {
-                    ModelDownloadController.markPaused(modelId, LlamaEngine.pausedDownloadProgress(
-                        this, lastProgress.downloadedBytes, lastProgress.totalBytes
-                    ))
-                }
-            }
-            releaseWakeLock()
-            stopForegroundCompat()
-            stopSelf()
+            stopDownload(cancel = action == ACTION_CANCEL)
             return START_NOT_STICKY
         }
 
@@ -98,7 +88,7 @@ class ModelDownloadService : Service() {
         // One download at a time. Same model -> re-attach; different -> ignore.
         if (downloadJob?.isActive == true) {
             if (currentModelId == modelId) {
-                startForegroundWithNotification(buildNotification(getString(R.string.status_downloading)))
+                startForegroundWithNotification(getString(R.string.status_downloading))
             } else {
                 // Tell the user instead of dropping the request silently: the
                 // UI would otherwise show "not downloaded" as if the tap did
@@ -120,38 +110,52 @@ class ModelDownloadService : Service() {
         currentModelId = modelId
         activeStartId = startId
         lastProgress = LlamaEngine.Companion.DownloadProgress("", 0L, 0L)
-        startForegroundWithNotification(buildNotification(getString(R.string.download_preparing)))
+        val notificationId = nextNotificationId.getAndIncrement()
+        foregroundId = notificationId
+        startForegroundWithNotification(getString(R.string.download_preparing))
+        notifications.start(notificationId) { notificationManager()?.cancel(RESULT_NOTIFICATION_ID) }
         acquireWakeLock()
         ModelDownloadController.markStarted(modelId)
 
         downloadJob = scope.launch {
+            var result: String? = null
             try {
                 LlamaEngine.downloadModels(applicationContext, modelId) { progress ->
                     scope.launch {
                         if (activeStartId != startId) return@launch
                         lastProgress = progress
                         ModelDownloadController.publishProgress(modelId, progress.message, progress.fraction)
-                        updateNotification(progress.message, progress.fraction)
+                        notifications.progress(notificationId) {
+                            notificationManager()?.notify(notificationId,
+                                buildNotification(progress.message, progress.fraction, notificationId))
+                        }
                     }
                 }
                 if (activeStartId == startId) {
                     ModelDownloadController.markCompleted(modelId)
-                    updateNotification(getString(R.string.download_complete_short))
+                    result = LocaleManager.localizedContext(this@ModelDownloadService).getString(R.string.download_complete_short)
                 }
             } catch (e: CancellationException) {
                 // Pause/cancel path already updated the controller; keep .tmp
                 // so the next start() resumes via HTTP Range.
                 Log.i(TAG, "Download paused/cancelled: $modelId")
             } catch (e: Exception) {
-                Log.e(TAG, "Download failed", e)
+                val locCtx = LocaleManager.localizedContext(this@ModelDownloadService)
+                val failure = DownloadCleanupHelper.failureText(
+                    e,
+                    notification = locCtx.getString(R.string.update_download_failed),
+                    outOfSpace = locCtx.getString(R.string.download_failed_out_of_space),
+                )
+                Log.e(TAG, "Download failed: ${failure.detail}")
                 if (activeStartId == startId) {
-                    val reason = if (DownloadCleanupHelper.isOutOfSpaceError(e)) {
-                        getString(R.string.download_failed_out_of_space)
-                    } else {
-                        e.message ?: e::class.java.simpleName
+                    val appError = when {
+                        DownloadCleanupHelper.isOutOfSpaceError(e) -> AppError.DownloadOutOfSpace
+                        AppErrorFormatter.findAppError(e) == AppError.DownloadLockedByOtherProcess ->
+                            AppError.DownloadLockedByOtherProcess
+                        else -> AppError.DownloadFailed(failure.detail)
                     }
-                    ModelDownloadController.markFailed(modelId, reason)
-                    updateNotification(getString(R.string.download_failed, reason))
+                    ModelDownloadController.markFailed(modelId, failure.detail, appError)
+                    result = failure.notification
                 }
             } finally {
                 // A paused job can finish after a new start for the same ID.
@@ -160,7 +164,7 @@ class ModelDownloadService : Service() {
                     activeStartId = null
                     currentModelId = null
                     releaseWakeLock()
-                    stopForegroundCompat()
+                    stopForegroundCompat(result)
                     stopSelf()
                 }
             }
@@ -168,42 +172,73 @@ class ModelDownloadService : Service() {
         return START_NOT_STICKY
     }
 
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        Log.w(TAG, "Download service timed out (startId=$startId, type=$fgsType)")
+        // Stop within the OS grace period, without waiting for blocking network I/O.
+        stopDownload(cancel = false)
+    }
+
+    private fun stopDownload(cancel: Boolean) {
+        val modelId = currentModelId ?: ModelDownloadController.runningModelId()
+        Log.i(TAG, "Pause/cancel requested (model=$modelId)")
+        // Flag the stop *before* cancelling: the job may already be past
+        // every suspension point (inside a blocking socket read), and the
+        // flag is what keeps it from resuming or reporting completion.
+        if (modelId != null) {
+            LlamaEngine.flagDownloadStop(modelId)
+        }
+        activeStartId = null
+        currentModelId = null
+        downloadJob?.cancel()
+        if (modelId != null) {
+            if (cancel) {
+                ModelDownloadController.markCancelled(modelId)
+            } else {
+                ModelDownloadController.markPaused(modelId, LlamaEngine.pausedDownloadProgress(
+                    this, lastProgress.downloadedBytes, lastProgress.totalBytes
+                ))
+            }
+        }
+        releaseWakeLock()
+        stopForegroundCompat()
+        stopSelf()
+    }
+
     override fun onDestroy() {
         activeStartId = null
         downloadJob?.cancel()
         releaseWakeLock()
+        stopForegroundCompat()
         scope.coroutineContext[Job]?.cancel()
         super.onDestroy()
     }
 
-    private fun startForegroundWithNotification(notification: Notification) {
+    private fun startForegroundWithNotification(message: String) {
+        val id = checkNotNull(foregroundId)
+        val notification = buildNotification(message, null, id)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-            )
+            startForeground(id, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
         } else {
-            startForeground(NOTIFICATION_ID, notification)
+            startForeground(id, notification)
         }
     }
 
-    private fun stopForegroundCompat() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            stopForeground(STOP_FOREGROUND_DETACH)
-        } else {
-            @Suppress("DEPRECATION")
-            stopForeground(false)
+    private fun stopForegroundCompat(result: String? = null) {
+        val id = foregroundId ?: return
+        foregroundId = null
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        notifications.stop(id) {
+            val manager = notificationManager() ?: return@stop
+            manager.cancel(id)
+            if (result != null) {
+                manager.notify(RESULT_NOTIFICATION_ID, buildNotification(result, null, null))
+            }
         }
     }
 
-    private fun updateNotification(message: String, fraction: Float? = null) {
-        val nm = ContextCompat.getSystemService(this, NotificationManager::class.java)
-            ?: return
-        nm.notify(NOTIFICATION_ID, buildNotification(message, fraction))
-    }
+    private fun notificationManager() = ContextCompat.getSystemService(this, NotificationManager::class.java)
 
-    private fun buildNotification(message: String, fraction: Float? = null): Notification {
+    private fun buildNotification(message: String, fraction: Float?, id: Int?): Notification {
         val openIntent = Intent(this, ModelManagerActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
         }
@@ -214,28 +249,34 @@ class ModelDownloadService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val cancelPi = PendingIntent.getService(
-            this,
-            1,
-            Intent(this, ModelDownloadService::class.java).apply { action = ACTION_CANCEL },
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-
         val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle(getString(R.string.notification_download_title))
             .setContentText(message)
             .setStyle(NotificationCompat.BigTextStyle().bigText(message))
             .setSmallIcon(android.R.drawable.stat_sys_download)
-            .setOngoing(true)
+            .setOngoing(id != null)
+            .setAutoCancel(id == null)
             .setOnlyAlertOnce(true)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setContentIntent(contentPi)
-            .addAction(
+
+        if (id != null) {
+            val cancelPi = PendingIntent.getService(
+                this,
+                id,
+                Intent(this, ModelDownloadService::class.java).apply {
+                    action = ACTION_CANCEL
+                    putExtra(EXTRA_NOTIFICATION_ID, id)
+                },
+                PendingIntent.FLAG_IMMUTABLE
+            )
+            builder.addAction(
                 android.R.drawable.ic_menu_close_clear_cancel,
                 getString(R.string.cancel),
                 cancelPi
             )
+        }
 
         // Determinate bar once we know the overall fraction; indeterminate
         // (no bar) for the preparing / terminal states where fraction is null.
@@ -275,7 +316,21 @@ class ModelDownloadService : Service() {
     companion object {
         private const val TAG = "ModelDownloadService"
         private const val CHANNEL_ID = "model_download"
-        private const val NOTIFICATION_ID = 0xD0_C1
+        private const val RESULT_NOTIFICATION_ID = 0xD0_C1
+        private const val EXTRA_NOTIFICATION_ID = "download_notification_id"
+        // Unique across service recreation. Keep progress IDs separate from
+        // the reusable, dismissible completion/failure notification.
+        private val nextNotificationId = AtomicInteger(kotlin.random.Random.nextInt(0x2000_0000, 0x4000_0000))
+        private val notificationWorker = Executors.newSingleThreadScheduledExecutor()
+        private val notifications = DownloadNotificationQueue { delayMs, task ->
+            notificationWorker.schedule({
+                try {
+                    task()
+                } catch (e: RuntimeException) {
+                    Log.w(TAG, "Could not update download notification", e)
+                }
+            }, delayMs, TimeUnit.MILLISECONDS)
+        }
 
         const val ACTION_START = "com.mobiinfer.demo.action.DOWNLOAD_START"
         const val ACTION_CANCEL = "com.mobiinfer.demo.action.DOWNLOAD_CANCEL"
@@ -343,7 +398,11 @@ object ModelDownloadController {
         data class Paused(val modelId: String, val progress: LlamaEngine.Companion.DownloadProgress) : Status()
         data class Completed(val modelId: String) : Status()
         data class Cancelled(val modelId: String) : Status()
-        data class Failed(val modelId: String, val message: String) : Status()
+        data class Failed(
+            val modelId: String,
+            val message: String,
+            val error: AppError? = null,
+        ) : Status()
 
         /**
          * A start request was dropped because [runningModelId] is already
@@ -382,8 +441,8 @@ object ModelDownloadController {
         _status.value = Status.Completed(modelId)
     }
 
-    internal fun markFailed(modelId: String, reason: String) {
-        _status.value = Status.Failed(modelId, reason)
+    internal fun markFailed(modelId: String, reason: String, error: AppError? = null) {
+        _status.value = Status.Failed(modelId, reason, error)
     }
 
     internal fun markPaused(modelId: String, progress: LlamaEngine.Companion.DownloadProgress) {

@@ -2,6 +2,7 @@
 // (ggml/src/ggml-hexagon/ggml-hexagon-config.{h,cpp}).
 
 #include "ggml-hexagon-config.h"
+#include "ggml-hexagon-skel.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -107,6 +108,38 @@ void test_arch_override_parsing() {
     check_arch("v",     0, false, true);
     check_arch("abc",   0, false, true);
     check_arch("81x",   0, false, true);
+}
+
+void test_arch_probe_policy() {
+    auto check = [](int raw, std::optional<int> requested, int expected, bool android = true) {
+        int probes = 0;
+        const int arch = ggml_hexagon_resolve_arch(android, requested, [&]() {
+            ++probes;
+            return raw;
+        });
+        CHECK(arch == expected, "raw=%d requested=%d android=%d -> v%d (got v%d)",
+              raw, requested.value_or(0), (int) android, expected, arch);
+        CHECK(probes == (android || !requested ? 1 : 0), "probe count=%d (android=%d)", probes, (int) android);
+    };
+
+    for (int raw : { 0, 68, 69, 72 }) {
+        check(raw, std::nullopt, 0);
+        check(raw, 73, 0);
+        check(raw, std::nullopt, 0, false);
+    }
+    for (int raw : { 73, 75, 79, 81, 85 }) {
+        check(raw, std::nullopt, raw);
+        check(raw, raw, raw);
+    }
+    check(81, 79, 79);
+    check(81, 69, 0);
+    check(73, 75, 0);
+    check(87, std::nullopt, 85);
+    check(0, 81, 81, false);
+
+    const int arch = ggml_hexagon_resolve_arch(true, std::nullopt, []() { return 85; });
+    CHECK(ggml_hexagon_select_skel_arch(arch, { 79, 81 }) == 81, "fall back to an older packaged skel");
+    CHECK(ggml_hexagon_select_skel_arch(73, { 79, 81 }) == 73, "do not force a newer packaged skel");
 }
 
 void test_valid_overrides() {
@@ -300,6 +333,23 @@ void test_devices_and_profile_parsing() {
         CHECK(cfg.devices.size() == GGML_HEXAGON_MAX_SESSIONS, "devices count clamped to MAX_SESSIONS");
         CHECK(cfg.profile == 1 && cfg.pmu_evt.empty(), "profile=1 clears default PMU list");
     }
+
+    // Trace mode (3) is valid and clears default pmu_evt; unknown modes (4, 99)
+    // must be rejected cleanly so unknown values cannot select uninitialized profiling data.
+    {
+        EnvMap env = { { "GGML_HEXAGON_PROFILE", "3" } };
+        const auto cfg = ggml_hexagon_config_parse(81, make_lookup(env), false);
+        CHECK(cfg.warnings.empty(), "profile=3 emits 0 warnings");
+        CHECK(cfg.profile == 3 && cfg.pmu_evt.empty(), "profile=3 valid and clears PMU list");
+    }
+    for (const char * bad_mode : { "4", "99", "4294967295" }) {
+        EnvMap env = { { "GGML_HEXAGON_PROFILE", bad_mode } };
+        const auto cfg = ggml_hexagon_config_parse(81, make_lookup(env), false);
+        CHECK(cfg.profile == 0 && cfg.pmu_evt.empty(),
+              "unknown GGML_HEXAGON_PROFILE='%s' disables profiling (got %d)", bad_mode, cfg.profile);
+        CHECK(has_warning_substr(cfg.warnings, "unsupported GGML_HEXAGON_PROFILE"),
+              "unknown GGML_HEXAGON_PROFILE='%s' emits warning", bad_mode);
+    }
 }
 
 void test_inline_resolvers_match_config() {
@@ -386,16 +436,56 @@ void test_size_and_queue_parsing_guards() {
     }
 }
 
+void test_fault_injection_env_parsing() {
+    // Default (unset) and explicit "0" stay completely dormant with 0 warnings/overrides.
+    {
+        EnvMap empty;
+        const auto c_def = ggml_hexagon_config_parse(81, make_lookup(empty), false);
+        CHECK(c_def.test_inject_error_once == 0u, "unset TEST_INJECT_ERROR_ONCE defaults to 0");
+        CHECK(c_def.warnings.empty(), "unset TEST_INJECT_ERROR_ONCE emits 0 warnings");
+
+        EnvMap zero = {{ "GGML_HEXAGON_TEST_INJECT_ERROR_ONCE", "0" }};
+        const auto c_zero = ggml_hexagon_config_parse(81, make_lookup(zero), false);
+        CHECK(c_zero.test_inject_error_once == 0u, "TEST_INJECT_ERROR_ONCE=0 stays dormant");
+        CHECK(c_zero.warnings.empty(), "TEST_INJECT_ERROR_ONCE=0 emits 0 warnings");
+        CHECK(c_zero.non_default_overrides.empty(), "TEST_INJECT_ERROR_ONCE=0 records 0 overrides");
+    }
+
+    // Valid non-fatal HTP_STATUS error codes (2..15 excluding HTP_STATUS_MOE_MISS=6).
+    for (uint32_t code : { 2u, 3u, 4u, 5u, 7u, 15u }) {
+        EnvMap env = {{ "GGML_HEXAGON_TEST_INJECT_ERROR_ONCE", " " + std::to_string(code) + " " }};
+        const auto cfg = ggml_hexagon_config_parse(81, make_lookup(env), false);
+        CHECK(cfg.test_inject_error_once == code,
+              "TEST_INJECT_ERROR_ONCE=%u parsed (got %u)", code, cfg.test_inject_error_once);
+        CHECK(cfg.warnings.empty(), "valid TEST_INJECT_ERROR_ONCE=%u emits 0 warnings", code);
+        CHECK(ggml_hexagon_config_format_summary(cfg).find("GGML_HEXAGON_TEST_INJECT_ERROR_ONCE=" + std::to_string(code)) != std::string::npos,
+              "valid TEST_INJECT_ERROR_ONCE=%u recorded in overrides summary", code);
+    }
+
+    // Invalid values (HTP_STATUS_OK=1, HTP_STATUS_MOE_MISS=6, negative, >15, ERANGE overflow,
+    // whitespace-only, non-integer) stay dormant + warn.
+    for (const char * bad : { "1", "6", "-1", "16", "999", "999999999999999999999999999", "   ", "abc", "5x", "0x5" }) {
+        EnvMap env = {{ "GGML_HEXAGON_TEST_INJECT_ERROR_ONCE", bad }};
+        const auto cfg = ggml_hexagon_config_parse(81, make_lookup(env), false);
+        CHECK(cfg.test_inject_error_once == 0u,
+              "invalid TEST_INJECT_ERROR_ONCE='%s' stays dormant (got %u)", bad, cfg.test_inject_error_once);
+        CHECK(has_warning_substr(cfg.warnings, "GGML_HEXAGON_TEST_INJECT_ERROR_ONCE"),
+              "invalid TEST_INJECT_ERROR_ONCE='%s' emits warning", bad);
+    }
+}
+
 } // namespace
 
 int main() {
     test_arch_defaults();
     test_arch_override_parsing();
+    test_arch_probe_policy();
     test_valid_overrides();
     test_invalid_clamping_and_deprecation();
     test_devices_and_profile_parsing();
     test_inline_resolvers_match_config();
     test_size_and_queue_parsing_guards();
+    test_fault_injection_env_parsing();
 
     if (g_fail > 0) {
         std::fprintf(stderr, "FAILED: test-hexagon-config (%d passed, %d failed)\n", g_pass, g_fail);

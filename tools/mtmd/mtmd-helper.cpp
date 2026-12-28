@@ -9,11 +9,20 @@
 
 #include "mtmd.h"
 #include "mtmd-helper.h"
+#include "mtmd-pixel-pack.h"
 #include "llama.h"
 
 #include <algorithm>
 #include <cinttypes>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
 #include <vector>
+
+#if defined(__ANDROID__)
+#include <dlfcn.h>
+#endif
 
 //#define MTMD_AUDIO_DEBUG
 
@@ -494,6 +503,175 @@ static bool decode_audio_from_buf(const unsigned char * buf_in, size_t len, int 
 
 } // namespace audio_helpers
 
+#if defined(__ANDROID__)
+namespace android_image_decoder {
+
+struct AImageDecoder;
+struct AImageDecoderHeaderInfo;
+
+constexpr int     kAndroidImageDecoderSuccess = 0;
+constexpr int32_t kAndroidBitmapFormatRgba8888 = 1;
+constexpr int     kAndroidBitmapFlagsAlphaOpaque = 1;
+constexpr uint64_t kMaxDecodedPixels = 256ULL * 1024ULL * 1024ULL;
+
+struct Api {
+    using CreateFromBufferFn   = int (*)(const void *, size_t, AImageDecoder **);
+    using DeleteFn             = void (*)(AImageDecoder *);
+    using GetHeaderInfoFn      = const AImageDecoderHeaderInfo * (*)(const AImageDecoder *);
+    using HeaderGetWidthFn     = int32_t (*)(const AImageDecoderHeaderInfo *);
+    using HeaderGetHeightFn    = int32_t (*)(const AImageDecoderHeaderInfo *);
+    using HeaderGetAlphaFn     = int (*)(const AImageDecoderHeaderInfo *);
+    using SetFormatFn          = int (*)(AImageDecoder *, int32_t);
+    using SetUnpremulFn        = int (*)(AImageDecoder *, bool);
+    using ComputeSampledSizeFn = int (*)(const AImageDecoder *, int, int32_t *, int32_t *);
+    using SetTargetSizeFn      = int (*)(AImageDecoder *, int32_t, int32_t);
+    using GetMinStrideFn       = size_t (*)(AImageDecoder *);
+    using DecodeImageFn        = int (*)(AImageDecoder *, void *, size_t, size_t);
+
+    CreateFromBufferFn   create_from_buffer   = nullptr;
+    DeleteFn             destroy              = nullptr;
+    GetHeaderInfoFn      get_header_info      = nullptr;
+    HeaderGetWidthFn     get_width            = nullptr;
+    HeaderGetHeightFn    get_height           = nullptr;
+    HeaderGetAlphaFn     get_alpha_flags      = nullptr;
+    SetFormatFn          set_format           = nullptr;
+    SetUnpremulFn        set_unpremul         = nullptr;
+    ComputeSampledSizeFn compute_sampled_size = nullptr;
+    SetTargetSizeFn      set_target_size      = nullptr;
+    GetMinStrideFn       get_min_stride       = nullptr;
+    DecodeImageFn        decode_image         = nullptr;
+    bool                 available            = false;
+
+    Api() {
+        // Dynamically resolve API 30+ AImageDecoder symbols from libjnigraphics.so
+        // so builds with minSdk < 30 still link and gracefully fall back to stbi.
+        void * handle = dlopen("libjnigraphics.so", RTLD_NOW | RTLD_LOCAL);
+        if (!handle) {
+            return;
+        }
+        create_from_buffer   = reinterpret_cast<CreateFromBufferFn>(dlsym(handle, "AImageDecoder_createFromBuffer"));
+        destroy              = reinterpret_cast<DeleteFn>(dlsym(handle, "AImageDecoder_delete"));
+        get_header_info      = reinterpret_cast<GetHeaderInfoFn>(dlsym(handle, "AImageDecoder_getHeaderInfo"));
+        get_width            = reinterpret_cast<HeaderGetWidthFn>(dlsym(handle, "AImageDecoderHeaderInfo_getWidth"));
+        get_height           = reinterpret_cast<HeaderGetHeightFn>(dlsym(handle, "AImageDecoderHeaderInfo_getHeight"));
+        get_alpha_flags      = reinterpret_cast<HeaderGetAlphaFn>(dlsym(handle, "AImageDecoderHeaderInfo_getAlphaFlags"));
+        set_format           = reinterpret_cast<SetFormatFn>(dlsym(handle, "AImageDecoder_setAndroidBitmapFormat"));
+        set_unpremul         = reinterpret_cast<SetUnpremulFn>(dlsym(handle, "AImageDecoder_setUnpremultipliedRequired"));
+        compute_sampled_size = reinterpret_cast<ComputeSampledSizeFn>(dlsym(handle, "AImageDecoder_computeSampledSize"));
+        set_target_size      = reinterpret_cast<SetTargetSizeFn>(dlsym(handle, "AImageDecoder_setTargetSize"));
+        get_min_stride       = reinterpret_cast<GetMinStrideFn>(dlsym(handle, "AImageDecoder_getMinimumStride"));
+        decode_image         = reinterpret_cast<DecodeImageFn>(dlsym(handle, "AImageDecoder_decodeImage"));
+
+        available = create_from_buffer && destroy && get_header_info &&
+                    get_width && get_height && set_format &&
+                    set_unpremul && get_min_stride && decode_image;
+    }
+};
+
+static const Api & get_api() {
+    static const Api api;
+    return api;
+}
+
+static bool try_decode_rgb(
+        const mtmd_context *   ctx,
+        const unsigned char *  buf,
+        size_t                 len,
+        int &                  out_w,
+        int &                  out_h,
+        std::vector<uint8_t> & out_rgb) {
+    if (!buf || len == 0) {
+        return false;
+    }
+    const char * disable = std::getenv("MTMD_DISABLE_ANDROID_IMAGE_DECODER");
+    if (disable && disable[0] == '1') {
+        return false;
+    }
+    const Api & api = get_api();
+    if (!api.available) {
+        return false;
+    }
+
+    AImageDecoder * raw_decoder = nullptr;
+    if (api.create_from_buffer(buf, len, &raw_decoder) != kAndroidImageDecoderSuccess || !raw_decoder) {
+        return false;
+    }
+    struct Guard {
+        const Api &     api;
+        AImageDecoder * dec;
+        ~Guard() { api.destroy(dec); }
+    } guard{api, raw_decoder};
+
+    const AImageDecoderHeaderInfo * info = api.get_header_info(raw_decoder);
+    if (!info) {
+        return false;
+    }
+    int32_t w = api.get_width(info);
+    int32_t h = api.get_height(info);
+    if (w <= 0 || h <= 0) {
+        return false;
+    }
+
+    if (api.set_format(raw_decoder, kAndroidBitmapFormatRgba8888) != kAndroidImageDecoderSuccess) {
+        return false;
+    }
+
+    // For opaque high-resolution images (e.g. 12MP camera JPEGs), use Android's
+    // DCT-domain subsampling when the vision encoder's max pixel budget allows
+    // >= 2x pixel oversampling. Keep unpremultiplied mode for non-opaque images
+    // (Android forbids combining setTargetSize with setUnpremultipliedRequired).
+    const bool is_opaque = api.get_alpha_flags &&
+        (api.get_alpha_flags(info) == kAndroidBitmapFlagsAlphaOpaque);
+    bool subsampled = false;
+    if (is_opaque && api.compute_sampled_size && api.set_target_size && ctx) {
+        const int64_t max_pixels = mtmd_get_image_max_pixels(ctx);
+        const int sample_size = mtmd_choose_decode_sample_size(w, h, max_pixels);
+        if (sample_size > 1) {
+            int32_t sw = 0, sh = 0;
+            if (api.compute_sampled_size(raw_decoder, sample_size, &sw, &sh) == kAndroidImageDecoderSuccess &&
+                sw > 0 && sh > 0 &&
+                api.set_target_size(raw_decoder, sw, sh) == kAndroidImageDecoderSuccess) {
+                w = sw;
+                h = sh;
+                subsampled = true;
+            }
+        }
+    }
+
+    const uint64_t pixels = static_cast<uint64_t>(w) * static_cast<uint64_t>(h);
+    if (pixels > kMaxDecodedPixels) {
+        return false;
+    }
+
+    if (!subsampled) {
+        // Preserve unpremultiplied RGB values on transparent PNG/WebP to match stbi_load(..., 3).
+        if (api.set_unpremul(raw_decoder, true) != kAndroidImageDecoderSuccess) {
+            return false;
+        }
+    }
+
+    const size_t stride = api.get_min_stride(raw_decoder);
+    const size_t min_row_bytes = static_cast<size_t>(w) * 4u;
+    if (stride < min_row_bytes ||
+        static_cast<size_t>(h) > std::numeric_limits<size_t>::max() / stride) {
+        return false;
+    }
+    const size_t rgba_size = stride * static_cast<size_t>(h);
+    std::vector<uint8_t> rgba(rgba_size);
+    if (api.decode_image(raw_decoder, rgba.data(), stride, rgba.size()) != kAndroidImageDecoderSuccess) {
+        return false;
+    }
+
+    out_rgb.resize(static_cast<size_t>(pixels) * 3u);
+    mtmd_rgba_to_rgb_packed(rgba.data(), stride, out_rgb.data(), w, h);
+    out_w = static_cast<int>(w);
+    out_h = static_cast<int>(h);
+    return true;
+}
+
+} // namespace android_image_decoder
+#endif // __ANDROID__
+
 mtmd_bitmap * mtmd_helper_bitmap_init_from_buf(mtmd_context * ctx, const unsigned char * buf, size_t len) {
     if (audio_helpers::is_audio_file((const char *)buf, len)) {
         std::vector<float> pcmf32;
@@ -511,6 +689,15 @@ mtmd_bitmap * mtmd_helper_bitmap_init_from_buf(mtmd_context * ctx, const unsigne
 
     // otherwise, we assume it's an image
     mtmd_bitmap * result = nullptr;
+#if defined(__ANDROID__)
+    {
+        int nx = 0, ny = 0;
+        std::vector<uint8_t> rgb;
+        if (android_image_decoder::try_decode_rgb(ctx, buf, len, nx, ny, rgb)) {
+            return mtmd_bitmap_init(static_cast<uint32_t>(nx), static_cast<uint32_t>(ny), rgb.data());
+        }
+    }
+#endif
     {
         int nx, ny, nc;
         auto * data = stbi_load_from_memory(buf, len, &nx, &ny, &nc, 3);

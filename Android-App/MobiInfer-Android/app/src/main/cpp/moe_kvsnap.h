@@ -30,6 +30,8 @@ struct KvSnapFingerprint {
     std::string kv_type_k;
     std::string kv_type_v;
     bool        kv_paged = false;
+    int32_t     attn_rot_k = 0;
+    int32_t     attn_rot_v = 0;
     std::string system_prompt;
     std::string chat_template_hash;
 

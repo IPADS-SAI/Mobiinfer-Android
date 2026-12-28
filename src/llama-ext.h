@@ -100,6 +100,10 @@ LLAMA_API size_t   llama_moe_restore_window_slabs(struct llama_context * ctx, si
 LLAMA_API int64_t  llama_moe_pressure_step(struct llama_context * ctx, int32_t low_mb,
                                            int32_t high_mb, int32_t need_mb, int32_t cooldown_ms);
 
+// Set whether the context outputs post-norm embeddings only for tokens with batch.logits != 0
+// (unlike llama_set_embeddings, this does NOT force output_all = true across intermediate prefill chunks).
+LLAMA_API void llama_set_embeddings_masked(struct llama_context * ctx, bool value);
+
 //
 // pre-norm embeddings (hidden state before the final output norm)
 //
@@ -120,18 +124,36 @@ LLAMA_API bool    llama_pre_norm_valid             (const struct llama_context *
 // Set whether the context outputs the input embeddings of a specific layer
 LLAMA_API void llama_set_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid, bool value);
 
+// Capture post-hc_attn_mix activations (instead of pre-HC stream mean) in t_layer_inp (for Qwen4 DSpine2)
+LLAMA_API void llama_set_embeddings_layer_inp_post_hc(struct llama_context * ctx, bool value);
+
+// Cap embeddings_layer_inp and qsa_topk_capture to only the last max_tail_rows rows of each decode batch
+// (0 = full batch). Eliminates full-ubatch compute/output ION bloat for zero-KV DSpine2/CLSM-DFlash.
+LLAMA_API void     llama_set_embeddings_layer_inp_tail_rows (struct llama_context * ctx, uint32_t max_tail_rows);
+LLAMA_API uint32_t llama_get_embeddings_layer_inp_row_offset(const struct llama_context * ctx);
+
 // Temporarily skip building & extracting embeddings_layer_inp tensors for a decode batch
 // without freeing the pre-allocated output buffers (used for lossless SWA-masked prompt prefixes).
 LLAMA_API void llama_set_embeddings_layer_inp_skip(struct llama_context * ctx, bool skip);
 
+// Enable only for pure greedy batches with no other consumers of full logits.
+// The setting persists until changed and defaults to false. When a decode skips
+// the full logits copy, read token IDs with llama_get_sampled_token_ith().
+// Both llama_get_logits() and llama_get_logits_ith() return nullptr for that
+// output, even if the setting has since been disabled.
+LLAMA_API void llama_set_greedy_argmax(struct llama_context * ctx, bool enable);
+LLAMA_API bool llama_get_greedy_argmax(const struct llama_context * ctx);
+
 // True iff every layer of the model uses standard sliding-window attention (n_swa > 0).
 LLAMA_API bool llama_model_is_all_swa(const struct llama_model * model);
+
+// Number of attention-sink prefix tokens permanently retained by standard SWA (0 = disabled).
+LLAMA_API int32_t llama_model_n_swa_sink(const struct llama_model * model);
 
 // Flush any pending scheduler buffer reservation (e.g. after configuring layer_inp during init)
 LLAMA_API void llama_sched_reserve(struct llama_context * ctx);
 
-// mirrors:
-// LLAMA_API float * llama_get_embeddings(struct llama_context * ctx);
+// Returns nullptr if lid is out of range or no layer input buffer is available.
 LLAMA_API float * llama_get_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid);
 
 LLAMA_API llama_context * llama_get_ctx_other(struct llama_context * ctx);
@@ -292,3 +314,84 @@ LLAMA_API void llama_moe_prefetch_anchor(
 LLAMA_API const int32_t * llama_model_target_layer_ids  (const struct llama_model * model);
 // returns the number of extracted layers from target model
 LLAMA_API uint32_t        llama_model_target_layer_ids_n(const struct llama_model * model);
+
+//
+// DSpine2 (CLSM + QSP-Bridge + CausalTailCorrector) draft execution API
+//
+LLAMA_API bool    llama_model_is_dspine          (const struct llama_model * model);
+LLAMA_API bool    llama_model_dspine_has_selector(const struct llama_model * model);
+LLAMA_API bool    llama_model_dspine_has_minitail(const struct llama_model * model);
+LLAMA_API int32_t llama_model_dspine_num_proposals(const struct llama_model * model);
+LLAMA_API const int32_t * llama_model_dspine_qsa_target_layers(const struct llama_model * model, uint32_t * out_n);
+LLAMA_API const int32_t * llama_model_dspine_gdn_target_layers(const struct llama_model * model, uint32_t * out_n);
+// Eagerly stage persistent device-resident token_embd mirror and QSP-Bridge core tables at init.
+LLAMA_API bool    llama_dspine_warmup            (struct llama_context * ctx_dft);
+
+struct llama_dspine_step_input {
+    llama_token  anc_tok        = 0;
+    llama_pos    anc_pos        = 0;
+    llama_seq_id seq_id         = 0;
+    bool         valid_prev     = true;
+    int32_t      tail_steps     = -1;    // -1 = model default (num_proposals); 0..num_proposals overrides tail walk
+    bool         no_bridge      = false; // ablation knob: bypass inter-layer QSP-Bridge hops
+    bool         no_selector    = false; // ablation knob: bypass DFlash2 Markov selector walk
+    int32_t      pass1_topk     = 0;     // 0 = model default (1024)
+    bool         capture_debug  = false; // also copy back h_raw [7*H] and p1_logits [7*V]
+
+    const float * h_prev        = nullptr; // [H] target final hidden at anc_pos-1
+    const float * aux_prev      = nullptr; // [5*H] target post-HC taps at anc_pos-1
+    const float * gdn_bnd_34    = nullptr; // [3*H] target layer-34 pre-GDN activations (oldest..newest)
+    const float * gdn_bnd_38    = nullptr; // [3*H] target layer-38 pre-GDN activations (oldest..newest)
+    int32_t       gdn_bnd_valid[3] = { 0, 0, 0 };
+
+    // Optional explicit prefix KV cell lists per QSA layer (nullptr => auto-collect from target KV cache)
+    int32_t         qsa_n_kv       = -1; // -1 = auto from target KV cache; >=0 = explicit count
+    const int32_t * qsa_sel_slots[5] = { nullptr, nullptr, nullptr, nullptr, nullptr };
+
+    // Optional external raw CLSM buffers for standalone parity verification without a target context
+    bool          use_ext_clsm   = false;
+    const float * qsa_k_ext[5]   = { nullptr, nullptr, nullptr, nullptr, nullptr }; // each [256*2*qsa_n_kv]
+    const float * qsa_v_ext[5]   = { nullptr, nullptr, nullptr, nullptr, nullptr }; // each [256*2*qsa_n_kv]
+    const float * gdn_s_ext[2]   = { nullptr, nullptr }; // [0]=layer34, [1]=layer38, each [128*128*32] GGML K-last tiled
+};
+
+// Run one DSpine2 draft step (5-layer CLSM backbone + 4x QSP-Bridge + Pass-1 + TailCorrector).
+// Writes up to max_out drafted tokens into out_tokens and returns the number written (< 0 on error).
+LLAMA_API int32_t llama_dspine_draft_step(
+        struct llama_context          * ctx_dft,
+        const llama_dspine_step_input * inp,
+        llama_token                   * out_tokens,
+        int32_t                         max_out);
+
+// Run one batched multi-sequence DSpine2 draft step across n_seqs active sequences in a single
+// ggml graph pass (reading draft weights once across all sequences).
+// For each b in [0, n_seqs), writes up to max_out_per_seq[b] tokens into out_tokens[b], stores the
+// count written into out_counts[b], and optionally writes per-slot top-1 selector probabilities
+// into out_probs[b] (if out_probs != nullptr && out_probs[b] != nullptr).
+// When n_seqs == 1, routes directly to llama_dspine_draft_step() with zero overhead.
+// Returns n_seqs on success, or < 0 on fatal error.
+LLAMA_API int32_t llama_dspine_draft_batch(
+        struct llama_context          * ctx_dft,
+        int32_t                         n_seqs,
+        const llama_dspine_step_input * inps,
+        llama_token                  ** out_tokens,
+        const int32_t                 * max_out_per_seq,
+        int32_t                       * out_counts,
+        float                        ** out_probs);
+
+// Debug parity readback (valid after llama_dspine_draft_step with inp->capture_debug = true)
+LLAMA_API const float * llama_dspine_get_debug_h_raw    (const struct llama_context * ctx_dft, size_t * out_n);
+LLAMA_API const float * llama_dspine_get_debug_p1_logits(const struct llama_context * ctx_dft, size_t * out_n);
+
+// Per-slot top-1 selector probabilities from the most recent llama_dspine_draft_step()
+// (normalized over the top-k selector candidates; 1.0f fallback when selector is bypassed).
+LLAMA_API const float * llama_dspine_get_last_probs     (const struct llama_context * ctx_dft, size_t * out_n);
+
+// Target QSA indexer top-k cell index capture (for DSpine2 long-context L_c > 2048 CLSM QSA readers).
+// When enabled on target QSA layers (e.g. 23, 27, 31, 35, 39), captures the sparse indexer top-k
+// KV cell IDs for output rows whenever sparse QSA runs (returns nullptr with *out_width=0 in dense mode).
+LLAMA_API void            llama_set_qsa_topk_capture(struct llama_context * ctx, uint32_t lid, bool enable);
+LLAMA_API const int32_t * llama_get_qsa_topk_ith    (struct llama_context * ctx, uint32_t lid, int32_t i, uint32_t * out_width);
+
+// Query effective Walsh-Hadamard KV cache rotation matrix dimensions (0 when disabled).
+LLAMA_API void llama_kv_attn_rot_dims(const struct llama_context * ctx, int32_t * out_rot_k, int32_t * out_rot_v);

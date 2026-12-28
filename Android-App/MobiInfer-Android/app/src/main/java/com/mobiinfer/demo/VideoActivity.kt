@@ -486,13 +486,15 @@ class VideoActivity : AppCompatActivity() {
                 genStageIndex = 0
                 genOverall = 10
                 CriticalLog.log("video", "loadModel start model=${selectedModel.id} backend=$backend vae=${vaePath ?: "-"} tae=${taesdPath ?: "-"}")
-                val loaded = engine.loadModel(
+                val base = ImageModelSession.forModel(context, selectedModel)
+                val session = base.copy(
                     diffusionModelPath = ditPath,
                     vaePath = vaePath,
                     taesdPath = taesdPath,
                     t5xxlPath = t5Path,
                     backend = backend
                 )
+                val loaded = engine.loadModel(session)
                 if (!loaded) {
                     outcome = getString(R.string.video_failed, engine.lastError ?: "loadModel failed")
                     return@launch

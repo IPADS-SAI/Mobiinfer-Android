@@ -1,6 +1,7 @@
 #pragma once
 
 #include "android_env_guard.h"
+#include "android_prop_registry.h"
 #include "llama.h"
 #include "moe_runtime.h"
 
@@ -19,7 +20,6 @@
 namespace mobiinfer {
 
 inline constexpr int32_t kPressureBgIdleKvOffloadSentinel = -1;
-inline constexpr const char * kDefaultFallbackAppFilesDir = "/data/user/0/com.mobiinfer.demo/files";
 
 // Single source of truth for populating MoeWindowStats from a live llama_context
 // and llama_pressure_stats snapshot (shared by llama_jni.cpp and moe_runtime.cpp).
@@ -71,7 +71,9 @@ inline nlohmann::json moe_window_stats_to_json(const MoeWindowStats & stats) {
     return nlohmann::json{
         { "ready",                     stats.has_context },
         { "dynamic_env",               stats.dynamic_window_env },
+        { "mmproj_loaded",             stats.mmproj_loaded },
         { "context_size",              stats.context_size },
+        { "active_draft_family",         stats.active_draft_family },
         { "width",                     stats.width },
         { "window_bytes",              stats.window_bytes },
         { "full_bytes",                stats.full_bytes },
@@ -115,8 +117,9 @@ inline int32_t resolve_pressure_watermarks(
         // with `grow_thresh_mb` unless debug.mobiinfer.pressure_need_mb overrides it.
         need = 0;
     }
-    low  = android_prop_get_int("debug.mobiinfer.pressure_low_mb",  low);
-    high = android_prop_get_int("debug.mobiinfer.pressure_high_mb", high);
+    const auto prop_wm = read_android_pressure_props(low, high, need, cooldown);
+    low  = prop_wm.low_mb;
+    high = prop_wm.high_mb;
     if (high <= low) {
         if (env_shrink_low > 0 && env_grow_high <= 0) {
             high = low + 256;
@@ -127,8 +130,8 @@ inline int32_t resolve_pressure_watermarks(
     if (high <= low) {
         high = low + 256;
     }
-    need     = android_prop_get_int("debug.mobiinfer.pressure_need_mb",     need, /*allow_zero=*/true);
-    cooldown = android_prop_get_int("debug.mobiinfer.pressure_cooldown_ms", cooldown);
+    need     = prop_wm.need_mb;
+    cooldown = prop_wm.cooldown_ms;
     return high + std::max<int32_t>(0, need);
 }
 
@@ -144,6 +147,7 @@ struct PressureSyncRequest {
 struct PressureSyncResult {
     int64_t        delta_bytes = 0;
     MoeWindowStats stats{};
+    bool           busy        = false;
 };
 
 // Encapsulates the decode-owner pressure hand-off state, app cache/files dirs,
@@ -169,22 +173,25 @@ public:
                          int64_t requested_at_ms);
     bool wait_sync(uint64_t seq, int32_t timeout_ms,
                    int64_t * out_delta_bytes,
-                   MoeWindowStats * out_stats);
+                   MoeWindowStats * out_stats,
+                   bool * out_busy = nullptr);
 
     // Executed EXCLUSIVELY on server_context's sole owner thread (impl->worker).
-    int worker_step(llama_context * ctx);
+    // `all_slots_idle` indicates whether every server slot is currently idle.
+    int worker_step(llama_context * ctx, bool all_slots_idle = true);
 
     void kick_progressive_boot() {
         progressive_boot_kick_.store(true, std::memory_order_release);
     }
 
     // App storage directories shared with MoeRuntime and KV offload / snapshot stores.
+    // files_dir_ is injected by Context.filesDir. An unset value is intentional
+    // and keeps diagnostics fail-closed instead of guessing an Android package path.
     void set_cache_dir(const std::string & dir);
     std::string get_cache_dir() const;
     void apply_kv_offload_dir(llama_context * ctx) const;
 
     void set_files_dir(const std::string & dir);
-    void set_files_dir_if_unset(const std::string & dir);
     std::string get_files_dir() const;
 
     // Resolves the system-prompt `.kvsnap` directory (LLAMA_KVSNAP_DIR env or `<cache_dir>/kvsnap`).
@@ -219,9 +226,11 @@ private:
     std::string        files_dir_;
 };
 
-// Process-wide bridge accessors defined in llama_jni.cpp.
+// Process-wide bridge accessors (pressure_controller() in moe_pressure_controller.cpp;
+// remaining hardware probes in llama_jni.cpp).
 PressureControllerState & pressure_controller();
 int  htp_session_count();
+int  hexagon_htp_arch();
 bool low_vmem_required();
 
 } // namespace mobiinfer

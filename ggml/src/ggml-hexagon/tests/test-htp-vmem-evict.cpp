@@ -220,36 +220,53 @@ static void test_slot0_pingpong_and_invariants() {
 
     // 1a. Slot 0 has small hot scratch (4 MiB, reused), slot 1 has extended dma64 (512 MiB),
     //     slot 2 has reserved (512 MiB), slot 3 has leaked (512 MiB), slot 4 has active m_reuse (417 MiB),
-    //     slot 5 has probation large lm_head (417 MiB), slot 6 has stale small buf (age > 256).
+    //     slot 5 has mature probation large (200 MiB), slot 6 has stale small buf (age > 256),
+    //     slot 10 has freshly-mapped large (170 MiB, age <= 4), slot 11 has non-stale huge lm_head (510 MiB),
+    //     slot 12 has stale huge prefill buf (510 MiB, age > 256 -> Tier 0!).
     const uint64_t cur_seq = 500;
-    table[0] = { 4 * MiB,   10, 0,           { 499, 100, 100 } }; // hot small scratch
-    table[1] = { 512 * MiB, 11, FL_EXTENDED, { 1,   0,   0   } }; // v81/v85 extended (immune!)
-    table[2] = { 512 * MiB, 12, FL_RESERVED, { 1,   0,   0   } }; // in-flight unmap (immune!)
-    table[3] = { 512 * MiB, 13, FL_LEAKED,   { 1,   0,   0   } }; // leaked (immune!)
-    table[4] = { 417 * MiB, 14, 0,           { 500, 0,   0   } }; // active in m_reuse (immune!)
-    table[5] = { 417 * MiB, 15, 0,           { 498, 0,   0   } }; // probation large
-    table[6] = { 8 * MiB,   16, 0,           { 100, 50,  0   } }; // stale (age=400 > 256 -> Tier 0!)
-    table[7] = { 256 * MiB, 17, 0,           { 499, 20,  5   } }; // hot-looping large (Tier 4)
-    table[8] = { 256 * MiB, 18, 0,           { 490, 5,   0   } }; // cyclic non-hot XL (Tier 2.0)
-    table[9] = { 76 * MiB,  19, 0,           { 495, 5,   0   } }; // cyclic non-hot large (Tier 2.1)
+    table[0]  = { 4 * MiB,   10, 0,           { 499, 100, 100 } }; // hot small scratch
+    table[1]  = { 512 * MiB, 11, FL_EXTENDED, { 1,   0,   0   } }; // v81/v85 extended (immune!)
+    table[2]  = { 512 * MiB, 12, FL_RESERVED, { 1,   0,   0   } }; // in-flight unmap (immune!)
+    table[3]  = { 512 * MiB, 13, FL_LEAKED,   { 1,   0,   0   } }; // leaked (immune!)
+    table[4]  = { 417 * MiB, 14, 0,           { 500, 0,   0   } }; // active in m_reuse (immune!)
+    table[5]  = { 200 * MiB, 15, 0,           { 490, 0,   0   } }; // mature probation large (age=10 > 4 -> Tier 1)
+    table[6]  = { 8 * MiB,   16, 0,           { 100, 50,  0   } }; // stale small (age=400 > 256 -> Tier 0)
+    table[7]  = { 256 * MiB, 17, 0,           { 499, 20,  5   } }; // hot-looping large (Tier 4)
+    table[8]  = { 256 * MiB, 18, 0,           { 490, 5,   0   } }; // mature cyclic non-hot XL (Tier 2.0)
+    table[9]  = { 76 * MiB,  19, 0,           { 495, 5,   0   } }; // mature cyclic non-hot large (Tier 2.1)
+    table[10] = { 170 * MiB, 20, 0,           { 499, 0,   0   } }; // freshly mapped large (age=1 <= 4 -> Tier 2.2 grace!)
+    table[11] = { 510 * MiB, 21, 0,           { 480, 0,   0   } }; // non-stale huge lm_head (>= 384 MiB -> Tier 2.2 anti-defrag!)
+    table[12] = { 510 * MiB, 22, 0,           { 100, 5,   0   } }; // stale huge prefill buf (age=400 > 256 -> Tier 0 largest first!)
     htp_mmap_mask_set(m_skip, 4);
 
     // Exact tier eviction order check:
+    const int32_t v0a = pick_victim_prod(table, m_skip, cur_seq);
+    CHECK(v0a == 12, "Tier 0 stale huge should be evicted first (got %d)", v0a);
+    htp_mmap_mask_set(m_skip, (uint32_t) v0a);
+
     const int32_t v0 = pick_victim_prod(table, m_skip, cur_seq);
-    CHECK(v0 == 6, "Tier 0 stale should be evicted first (got %d)", v0);
+    CHECK(v0 == 6, "Tier 0 stale small should be evicted second (got %d)", v0);
     htp_mmap_mask_set(m_skip, (uint32_t) v0);
 
     const int32_t v1 = pick_victim_prod(table, m_skip, cur_seq);
-    CHECK(v1 == 5, "Tier 1 probation large should be evicted second (got %d)", v1);
+    CHECK(v1 == 5, "Tier 1 mature probation large should be evicted third (got %d)", v1);
     htp_mmap_mask_set(m_skip, (uint32_t) v1);
 
     const int32_t v2 = pick_victim_prod(table, m_skip, cur_seq);
-    CHECK(v2 == 8, "Tier 2.0 cyclic XL should be evicted third (got %d)", v2);
+    CHECK(v2 == 8, "Tier 2.0 mature cyclic XL should be evicted fourth (got %d)", v2);
     htp_mmap_mask_set(m_skip, (uint32_t) v2);
 
     const int32_t v3 = pick_victim_prod(table, m_skip, cur_seq);
-    CHECK(v3 == 9, "Tier 2.1 cyclic large should be evicted fourth (got %d)", v3);
+    CHECK(v3 == 9, "Tier 2.1 mature cyclic large should be evicted fifth (got %d)", v3);
     htp_mmap_mask_set(m_skip, (uint32_t) v3);
+
+    const int32_t v3a = pick_victim_prod(table, m_skip, cur_seq);
+    CHECK(v3a == 11, "Tier 2.2 non-stale huge (older last=480) should be evicted only after mature Tier 1/2.0/2.1 (got %d)", v3a);
+    htp_mmap_mask_set(m_skip, (uint32_t) v3a);
+
+    const int32_t v3b = pick_victim_prod(table, m_skip, cur_seq);
+    CHECK(v3b == 10, "Tier 2.2 freshly mapped large (age<=4 grace, last=499) should be evicted after older Tier 2.2 (got %d)", v3b);
+    htp_mmap_mask_set(m_skip, (uint32_t) v3b);
 
     const int32_t v4 = pick_victim_prod(table, m_skip, cur_seq);
     CHECK(v4 == 0, "Tier 3 small scratch should only be evicted after Tier 0/1/2 (got %d)", v4);
@@ -459,6 +476,39 @@ static std::vector<std::vector<BufDesc>> make_zipf_trace() {
     return batches;
 }
 
+static std::vector<std::vector<BufDesc>> make_decode_split_disjoint_dense_trace(int n_tok) {
+    // Mirrors real SM8750/v79 Qwen4 decode_split_overlap with OwnGrp=1 W=80:
+    // Attention/GDN uses dense[g], MoE Phase A & Phase B use only scratch + moe[l]
+    // (dense[g] is NOT in MoE batches!), then Shared Expert reuses dense[g].
+    // Without HTP_VMEM_GRACE_AGE, Phase A immediately self-evicts freshly-mapped dense[g].
+    uint32_t fd = 1;
+    BufDesc scratch = { fd++, 4 * MiB, 0 };
+    std::vector<BufDesc> kvs, gdns, denses, moes;
+    for (int i = 0; i < 10; ++i) kvs.push_back({ fd++, 20 * MiB, 0 });
+    for (int i = 0; i < 30; ++i) gdns.push_back({ fd++, 4 * MiB, 0 });
+    denses.push_back({ fd++, 462 * MiB, 0 });
+    for (int i = 1; i < 6; ++i)  denses.push_back({ fd++, 170 * MiB, 0 });
+    for (int i = 0; i < 40; ++i) moes.push_back({ fd++, 143 * MiB, 0 });
+    BufDesc lm_head = { fd++, 417 * MiB, 0 };
+
+    std::vector<std::vector<BufDesc>> batches;
+    for (int tok = 0; tok < n_tok; ++tok) {
+        for (int l = 0; l < 40; ++l) {
+            const BufDesc & d  = denses[std::min(l / 7, 5)];
+            const BufDesc & st = (l % 4 == 3) ? kvs[l / 4] : gdns[l - l / 4];
+            const BufDesc & m  = moes[l];
+            batches.push_back({ scratch, d, st });
+            batches.push_back({ scratch, m });
+            if ((l & 1) == 0) {
+                batches.push_back({ scratch, m });
+            }
+            batches.push_back({ scratch, d });
+        }
+        batches.push_back({ scratch, lm_head });
+    }
+    return batches;
+}
+
 static void test_trace_replays() {
     std::printf("\n=== [2] 40-Layer Qwen4 & Workload Trace Replay (Baseline slot0 vs Pure LRU vs Production) ===\n");
     struct Case {
@@ -474,6 +524,7 @@ static void test_trace_replays() {
     cases.push_back({ "C:  Spec DFlash2 + Target",       make_spec_dflash_trace(16),    true,  true });
     cases.push_back({ "D:  Prefill->Decode Dead Bufs",   make_prefill_to_decode_trace(), true, true });
     cases.push_back({ "E:  Zipf Skewed Hot+Cold",        make_zipf_trace(),             true,  false });
+    cases.push_back({ "F:  Split-Overlap OwnGrp1 W=80",  make_decode_split_disjoint_dense_trace(16), true, true });
 
     for (const auto & c : cases) {
         const SimStats s0  = replay_trace(c.batches, Policy::Slot0);

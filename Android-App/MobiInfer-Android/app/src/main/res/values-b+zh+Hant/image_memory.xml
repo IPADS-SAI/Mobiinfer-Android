@@ -1,0 +1,5 @@
+<resources>
+    <string name="image_chat_release_failed">記憶體不足，無法卸載聊天模型，已停止生成圖片。請重新啟動應用程式後再試。</string>
+    <string name="image_llm_busy_conflict">對話模型正在生成中，請等待對話完成後再開始生成圖片。</string>
+    <string name="chat_image_busy_conflict">圖片生成任務仍在 NPU 上收尾，請稍後再試。</string>
+</resources>

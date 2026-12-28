@@ -76,6 +76,10 @@ public:
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) override;
 
+    bool state_read_rejected_without_mutation() const {
+        return state_read_rejected_without_mutation_;
+    }
+
     uint32_t head = 0; // the location where the batch will be placed in the cache (see find_slot())
     uint32_t size = 0; // total number of cells, shared across all sequences
     uint32_t used = 0; // used cells (i.e. at least one seq_id)
@@ -109,6 +113,25 @@ public:
     std::vector<uint32_t> rs_idx;
 
     void set_rs_idx(llama_seq_id seq_id, uint32_t idx);
+
+    // Find the live state cell index for seq_id in s_l (or -1 if absent).
+    int32_t find_seq_cell(llama_seq_id seq_id) const {
+        if (deferred_gdn_commit) {
+            for (uint32_t i = 0; i < cells.size(); ++i) {
+                if (cells[i].has_seq_id(seq_id)) {
+                    return 0;
+                }
+            }
+            return -1;
+        }
+        const uint32_t base = (seq_id >= 0 && (size_t) seq_id < rs_idx.size()) ? rs_idx[seq_id] * size : 0;
+        for (uint32_t i = 0; i < cells.size(); ++i) {
+            if (cells[i].has_seq_id(seq_id)) {
+                return (int32_t) (base + i);
+            }
+        }
+        return -1;
+    }
 
     // computed before each graph build
     uint32_t n = 0;
@@ -163,6 +186,7 @@ public:
     std::vector<ggml_tensor *> p_l;
 
 private:
+    bool     state_read_rejected_without_mutation_ = false;
     bool     pending_gdn_commit        = false;
     uint32_t pending_gdn_total_tokens  = 0;
     uint32_t pending_gdn_commit_tokens = 0;

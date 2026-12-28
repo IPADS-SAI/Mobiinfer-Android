@@ -1,0 +1,220 @@
+package com.mobiinfer.demo
+
+import android.content.SharedPreferences
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class HexagonArchTest {
+
+    private class FakeSharedPreferences : SharedPreferences {
+        val data = LinkedHashMap<String, Any?>()
+
+        override fun getAll(): MutableMap<String, *> = LinkedHashMap(data)
+        override fun getString(key: String?, defValue: String?): String? =
+            if (key != null && data.containsKey(key)) data[key] as? String else defValue
+        @Suppress("UNCHECKED_CAST")
+        override fun getStringSet(key: String?, defValues: MutableSet<String>?): MutableSet<String>? =
+            if (key != null && data.containsKey(key)) data[key] as? MutableSet<String> else defValues
+        override fun getInt(key: String?, defValue: Int): Int =
+            if (key != null && data.containsKey(key)) (data[key] as? Int) ?: defValue else defValue
+        override fun getLong(key: String?, defValue: Long): Long =
+            if (key != null && data.containsKey(key)) (data[key] as? Long) ?: defValue else defValue
+        override fun getFloat(key: String?, defValue: Float): Float =
+            if (key != null && data.containsKey(key)) (data[key] as? Float) ?: defValue else defValue
+        override fun getBoolean(key: String?, defValue: Boolean): Boolean =
+            if (key != null && data.containsKey(key)) (data[key] as? Boolean) ?: defValue else defValue
+        override fun contains(key: String?): Boolean = key != null && data.containsKey(key)
+        override fun edit(): SharedPreferences.Editor = EditorImpl()
+        override fun registerOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) {}
+        override fun unregisterOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) {}
+
+        private inner class EditorImpl : SharedPreferences.Editor {
+            private val updates = LinkedHashMap<String, Any?>()
+            private val removals = LinkedHashSet<String>()
+            private var clearAll = false
+
+            override fun putString(key: String?, value: String?): SharedPreferences.Editor = apply {
+                if (key != null) {
+                    if (value == null) removals += key else updates[key] = value
+                }
+            }
+            override fun putStringSet(key: String?, values: MutableSet<String>?): SharedPreferences.Editor = apply {
+                if (key != null) {
+                    if (values == null) removals += key else updates[key] = LinkedHashSet(values)
+                }
+            }
+            override fun putInt(key: String?, value: Int): SharedPreferences.Editor = apply {
+                if (key != null) updates[key] = value
+            }
+            override fun putLong(key: String?, value: Long): SharedPreferences.Editor = apply {
+                if (key != null) updates[key] = value
+            }
+            override fun putFloat(key: String?, value: Float): SharedPreferences.Editor = apply {
+                if (key != null) updates[key] = value
+            }
+            override fun putBoolean(key: String?, value: Boolean): SharedPreferences.Editor = apply {
+                if (key != null) updates[key] = value
+            }
+            override fun remove(key: String?): SharedPreferences.Editor = apply {
+                if (key != null) removals += key
+            }
+            override fun clear(): SharedPreferences.Editor = apply {
+                clearAll = true
+            }
+            override fun commit(): Boolean {
+                apply()
+                return true
+            }
+            override fun apply() {
+                if (clearAll) data.clear()
+                removals.forEach { data.remove(it) }
+                data.putAll(updates)
+            }
+        }
+    }
+
+    @Test
+    fun fromArchVersionMapsSupportedVersionsOnly() {
+        assertEquals(HexagonArch.V73, HexagonArch.fromArchVersion(73))
+        assertEquals(HexagonArch.V75, HexagonArch.fromArchVersion(75))
+        assertEquals(HexagonArch.V79, HexagonArch.fromArchVersion(79))
+        assertEquals(HexagonArch.V81, HexagonArch.fromArchVersion(81))
+        assertEquals(HexagonArch.V85, HexagonArch.fromArchVersion(85))
+        assertNull(HexagonArch.fromArchVersion(0))
+        assertNull(HexagonArch.fromArchVersion(-1))
+        assertNull(HexagonArch.fromArchVersion(70))
+        assertNull(HexagonArch.fromArchVersion(99))
+    }
+
+    @Test
+    fun fromSocModelResolvesAllVariantsAndRejectsFalseMatches() {
+        assertEquals(HexagonArch.V85, HexagonArch.fromSocModel("SM8975"))
+        assertEquals(HexagonArch.V85, HexagonArch.fromSocModel("SM8975P"))
+        assertEquals(HexagonArch.V81, HexagonArch.fromSocModel("SM8850"))
+        assertEquals(HexagonArch.V81, HexagonArch.fromSocModel("SM8850P"))
+        assertEquals(HexagonArch.V81, HexagonArch.fromSocModel("SM8850-AB"))
+        assertEquals(HexagonArch.V81, HexagonArch.fromSocModel("SM8850-AC"))
+        assertEquals(HexagonArch.V81, HexagonArch.fromSocModel("sm8850p"))
+        assertEquals(HexagonArch.V81, HexagonArch.fromSocModel("QTI SM8850-AC"))
+        assertEquals(HexagonArch.V79, HexagonArch.fromSocModel("SM8750"))
+        assertEquals(HexagonArch.V79, HexagonArch.fromSocModel("SM8750-AB"))
+        assertEquals(HexagonArch.V75, HexagonArch.fromSocModel("SM8650"))
+        assertEquals(HexagonArch.V75, HexagonArch.fromSocModel("SM8650-AB"))
+        assertEquals(HexagonArch.V75, HexagonArch.fromSocModel("SM8635"))
+        assertEquals(HexagonArch.V75, HexagonArch.fromSocModel("SM7675"))
+        assertEquals(HexagonArch.V75, HexagonArch.fromSocModel("SM7550"))
+        assertEquals(HexagonArch.V73, HexagonArch.fromSocModel("SM8550"))
+        assertEquals(HexagonArch.V73, HexagonArch.fromSocModel("SM8550-AC"))
+        assertEquals(HexagonArch.V73, HexagonArch.fromSocModel("SM8475"))
+        assertEquals(HexagonArch.V73, HexagonArch.fromSocModel("SM8450"))
+
+        for (nonMatch in listOf("", "   ", "SM85500", "SM88500", "XSM8650", "MT6991", "Exynos 2400", "Tensor G4")) {
+            assertNull("Unexpected arch match for '$nonMatch'", HexagonArch.fromSocModel(nonMatch))
+        }
+    }
+
+    @Test
+    fun fromBackendDescriptionParsesHardwareProbedArchAndTakesPriority() {
+        assertEquals(HexagonArch.V81, HexagonArch.fromBackendDescription("HTP0 (v81)"))
+        assertEquals(HexagonArch.V81, HexagonArch.fromBackendDescription("Hexagon NPU (v81)"))
+        assertEquals(HexagonArch.V85, HexagonArch.fromBackendDescription("Hexagon NPU (v85)"))
+        assertEquals(HexagonArch.V79, HexagonArch.fromBackendDescription("v79"))
+        assertEquals(HexagonArch.V75, HexagonArch.fromBackendDescription("Hexagon NPU (HTP0 V75)"))
+        assertEquals(HexagonArch.V73, HexagonArch.fromBackendDescription("HTP0 (v73)"))
+
+        for (nonHtp in listOf("", "Vulkan GPU (Adreno 830)", "CPU (ARM KleidiAI)", "v810", "rev81")) {
+            assertNull("Unexpected backend match for '$nonHtp'", HexagonArch.fromBackendDescription(nonHtp))
+        }
+
+        // Hardware-probed backend description overrides unknown or conflicting SoC string.
+        assertEquals(HexagonArch.V81, HexagonArch.resolve("HTP0 (v81)", "UNKNOWN_SOC"))
+        assertEquals(HexagonArch.V79, HexagonArch.resolve("Hexagon NPU (v79)", "SM8850"))
+        // Falls back cleanly to SoC string before native backend probing completes.
+        assertEquals(HexagonArch.V81, HexagonArch.resolve("", "SM8850P"))
+        assertEquals(HexagonArch.V79, HexagonArch.resolve("Vulkan GPU (Adreno)", "SM8750-AB"))
+    }
+
+    @Test
+    fun displayNameFormatsBaseCodesCleanlyAndPreservesVariantSuffixInParentheses() {
+        // Exact base SoC codes -> clean marketing name
+        assertEquals("Snapdragon 8 Elite Gen 5", HexagonArch.displayName("SM8850"))
+        assertEquals("Snapdragon 8 Elite Gen 5", HexagonArch.displayName("sm8850"))
+        assertEquals("Snapdragon 8 Elite Gen 5", HexagonArch.displayName("QTI SM8850"))
+        assertEquals("Snapdragon 8 Elite", HexagonArch.displayName("SM8750"))
+        assertEquals("Snapdragon 8 Gen 3", HexagonArch.displayName("SM8650"))
+        assertEquals("Snapdragon 8s Gen 3", HexagonArch.displayName("SM8635"))
+        assertEquals("Snapdragon 8 Gen 2", HexagonArch.displayName("SM8550"))
+        assertEquals("Snapdragon 8+ Gen 1", HexagonArch.displayName("SM8475"))
+        assertEquals("Snapdragon 8 Gen 1", HexagonArch.displayName("SM8450"))
+
+        // Suffixed variants -> preserve suffixed SoC code in parentheses
+        assertEquals("Snapdragon 8 Elite Gen 5 (SM8850-AC)", HexagonArch.displayName("SM8850-AC"))
+        assertEquals("Snapdragon 8 Elite Gen 5 (SM8850P)", HexagonArch.displayName("SM8850P"))
+        assertEquals("Snapdragon 8 Elite (SM8750-AB)", HexagonArch.displayName("SM8750-AB"))
+        assertEquals("Snapdragon 8 Gen 3 (SM8650-AC)", HexagonArch.displayName("SM8650-AC"))
+        assertEquals("Snapdragon 8 Gen 2 (SM8550-AC)", HexagonArch.displayName("SM8550-AC"))
+        assertEquals("Snapdragon 8 Elite Gen 5 (SM8850-AC)", HexagonArch.displayName("QTI SM8850-AC"))
+
+        // Raw-display / unknown SoCs preserve trimmed raw input
+        assertEquals("SM8975", HexagonArch.displayName("SM8975"))
+        assertEquals("SM8975P", HexagonArch.displayName("SM8975P"))
+        assertEquals("Exynos 2400", HexagonArch.displayName("Exynos 2400"))
+        assertEquals("", HexagonArch.displayName("   "))
+    }
+
+    @Test
+    fun modelPrefsStoreSeedsV81DefaultsForSm8850VariantsAndProbedV81() {
+        val ram16g = 16L * 1024 * 1024 * 1024
+        for (soc in listOf("SM8850", "SM8850P", "SM8850-AC")) {
+            val prefs = FakeSharedPreferences()
+            ModelPrefsStore.seedDeviceDefaults(prefs, soc, ram16g, manufacturer = "OnePlus", brand = "OnePlus")
+            assertEquals("Expected 11200 budget for $soc", 11200, ModelPrefsStore.getMemoryBudgetMb(prefs, 12800))
+            assertTrue("Expected elastic resize default on $soc", ModelPrefsStore.isElasticResizeEnabled(prefs, "OnePlus", "OnePlus"))
+        }
+
+        // Probed v81 backend description seeds defaults even for an unrecognized SoC string.
+        val probedPrefs = FakeSharedPreferences()
+        ModelPrefsStore.seedDeviceDefaults(
+            prefs = probedPrefs,
+            soc = "UNKNOWN_V81",
+            totalBytes = ram16g,
+            manufacturer = "OnePlus",
+            brand = "OnePlus",
+            backendDescription = "Hexagon NPU (v81)",
+        )
+        assertEquals(11200, ModelPrefsStore.getMemoryBudgetMb(probedPrefs, 12800))
+
+        // Non-v81 architectures do not get seeded.
+        for (soc in listOf("SM8750-AB", "SM8975P", "SM8650")) {
+            val prefs = FakeSharedPreferences()
+            ModelPrefsStore.seedDeviceDefaults(prefs, soc, ram16g, manufacturer = "OnePlus", brand = "OnePlus")
+            assertTrue("Expected empty prefs for $soc", prefs.data.isEmpty())
+        }
+    }
+
+    @Test
+    fun imageEngineResolvesSkelForSuffixedSocsAndProbedBackend() {
+        assertEquals("v81", ImageEngine.resolveHexagonArch("SM8850P").first)
+        assertEquals("v81", ImageEngine.resolveHexagonArch("SM8850-AC").first)
+        assertEquals("v79", ImageEngine.resolveHexagonArch("SM8750-AB").first)
+        assertEquals("v85", ImageEngine.resolveHexagonArch("SM8975P").first)
+        assertEquals("v81", ImageEngine.resolveHexagonArch("UNKNOWN_SOC", backendDescription = "HTP0 (v81)").first)
+    }
+
+    @Test
+    fun chatAdapterChipsetLabelFormatsVariantsAndHandlesNonQualcommDevices() {
+        assertEquals("Snapdragon 8 Elite Gen 5", ChatAdapter.resolveChipsetLabel("SM8850"))
+        assertEquals("Snapdragon 8 Elite Gen 5 (SM8850P)", ChatAdapter.resolveChipsetLabel("SM8850P"))
+        assertEquals("Snapdragon 8 Elite Gen 5 (SM8850-AC)", ChatAdapter.resolveChipsetLabel("SM8850-AC"))
+        assertEquals("Snapdragon 8 Elite (SM8750-AB)", ChatAdapter.resolveChipsetLabel("SM8750-AB"))
+        assertEquals("SM8975P", ChatAdapter.resolveChipsetLabel("SM8975P"))
+        assertEquals("UNKNOWN_QCOM", ChatAdapter.resolveChipsetLabel("UNKNOWN_QCOM", backendDescription = "Hexagon NPU (v81)"))
+        assertEquals("Hexagon v81", ChatAdapter.resolveChipsetLabel("", backendDescription = "Hexagon NPU (v81)"))
+        assertEquals("MT6991", ChatAdapter.resolveChipsetLabel("MT6991", isMediaTek = true))
+        assertEquals("MediaTek", ChatAdapter.resolveChipsetLabel("", isMediaTek = true))
+        assertNull(ChatAdapter.resolveChipsetLabel("Exynos 2400"))
+        assertNull(ChatAdapter.resolveChipsetLabel(""))
+    }
+}

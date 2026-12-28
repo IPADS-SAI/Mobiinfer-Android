@@ -475,7 +475,7 @@ void llm_graph_input_attn_no_cache::set_input(const llama_ubatch * ubatch) {
     const int64_t n_kv     = ubatch->n_tokens;
     const int64_t n_tokens = ubatch->n_tokens;
 
-    const auto fill_mask = [&](auto * data, int64_t ne, int n_swa, llama_swa_type swa_type) {
+    const auto fill_mask = [&](auto * data, int64_t ne, int n_swa, llama_swa_type swa_type, uint32_t n_swa_sink) {
         using T = std::remove_reference_t<decltype(*data)>;
         std::fill(data, data + ne, llama_cast<T>(-INFINITY));
 
@@ -500,7 +500,7 @@ void llm_graph_input_attn_no_cache::set_input(const llama_ubatch * ubatch) {
                 }
 
                 // apply SWA if any
-                if (llama_hparams::is_masked_swa(n_swa, swa_type, p0, p1)) {
+                if (llama_hparams::is_masked_swa(n_swa, swa_type, p0, p1, n_swa_sink)) {
                     continue;
                 }
 
@@ -516,18 +516,18 @@ void llm_graph_input_attn_no_cache::set_input(const llama_ubatch * ubatch) {
     GGML_ASSERT(self_kq_mask);
     GGML_ASSERT(ggml_backend_buffer_is_host(self_kq_mask->buffer));
     if (self_kq_mask->type == GGML_TYPE_F16) {
-        fill_mask((ggml_fp16_t *) self_kq_mask->data, ggml_nelements(self_kq_mask), 0, LLAMA_SWA_TYPE_NONE);
+        fill_mask((ggml_fp16_t *) self_kq_mask->data, ggml_nelements(self_kq_mask), 0, LLAMA_SWA_TYPE_NONE, 0);
     } else {
-        fill_mask((float       *) self_kq_mask->data, ggml_nelements(self_kq_mask), 0, LLAMA_SWA_TYPE_NONE);
+        fill_mask((float       *) self_kq_mask->data, ggml_nelements(self_kq_mask), 0, LLAMA_SWA_TYPE_NONE, 0);
     }
 
     if (hparams.swa_type != LLAMA_SWA_TYPE_NONE) {
         GGML_ASSERT(self_kq_mask_swa);
         GGML_ASSERT(ggml_backend_buffer_is_host(self_kq_mask_swa->buffer));
         if (self_kq_mask_swa->type == GGML_TYPE_F16) {
-            fill_mask((ggml_fp16_t *) self_kq_mask_swa->data, ggml_nelements(self_kq_mask_swa), hparams.n_swa, hparams.swa_type);
+            fill_mask((ggml_fp16_t *) self_kq_mask_swa->data, ggml_nelements(self_kq_mask_swa), hparams.n_swa, hparams.swa_type, hparams.n_swa_sink);
         } else {
-            fill_mask((float       *) self_kq_mask_swa->data, ggml_nelements(self_kq_mask_swa), hparams.n_swa, hparams.swa_type);
+            fill_mask((float       *) self_kq_mask_swa->data, ggml_nelements(self_kq_mask_swa), hparams.n_swa, hparams.swa_type, hparams.n_swa_sink);
         }
     }
 }
@@ -910,7 +910,7 @@ void llm_graph_input_sampling::set_input(const llama_ubatch * ubatch) {
     // set the inputs only for the active samplers in the current ubatch
     std::unordered_set<llama_seq_id> active_samplers;
     for (uint32_t i = 0; i < ubatch->n_tokens; i++) {
-        if (ubatch->output[i]) {
+        if (ubatch->wants_sampling(i)) {
             llama_seq_id seq_id = ubatch->seq_id[i][0];
             active_samplers.insert(seq_id);
         }
@@ -962,6 +962,7 @@ void llm_graph_result::reset() {
     t_inp_tokens  = nullptr;
     t_inp_embd    = nullptr;
     t_logits      = nullptr;
+    t_argmax      = nullptr;
     t_aux_logits  = nullptr;
     t_aux_top_k_ids  = nullptr;
     t_aux_top_k_vals = nullptr;
@@ -973,12 +974,22 @@ void llm_graph_result::reset() {
     dflash_sel_logit_scale = 0.0f;
     t_dspark_sl_tokens = nullptr;
     t_dspark_sl_logits = nullptr;
+    t_dspine_tokens    = nullptr;
+    t_dspine_h_raw     = nullptr;
+    t_dspine_p1_logits = nullptr;
+    t_dspine_sel_cand  = nullptr;
+    t_dspine_sel_unary = nullptr;
+    t_dspine_sel_gate  = nullptr;
+    t_dspine_tail_tokens.clear();
     t_embd        = nullptr;
     t_embd_pooled = nullptr;
     t_h_pre_norm  = nullptr;
 
     t_layer_inp.resize(LLAMA_MAX_LAYERS);
     std::fill(t_layer_inp.begin(), t_layer_inp.end(), nullptr);
+
+    t_qsa_topk.resize(LLAMA_MAX_LAYERS);
+    std::fill(t_qsa_topk.begin(), t_qsa_topk.end(), nullptr);
 
     t_sampled.clear();
     t_sampled_probs.clear();
@@ -1037,6 +1048,23 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
     if (t_dspark_sl_logits != nullptr) {
         ggml_set_output(t_dspark_sl_logits);
     }
+    if (t_dspine_sel_cand != nullptr) {
+        ggml_set_output(t_dspine_sel_cand);
+    }
+    if (t_dspine_sel_unary != nullptr) {
+        ggml_set_output(t_dspine_sel_unary);
+    }
+    if (t_dspine_sel_gate != nullptr) {
+        ggml_set_output(t_dspine_sel_gate);
+    }
+    if (t_dspine_h_raw != nullptr) {
+        ggml_set_output(t_dspine_h_raw);
+    }
+    for (ggml_tensor * t : t_dspine_tail_tokens) {
+        if (t != nullptr) {
+            ggml_set_output(t);
+        }
+    }
     if (t_embd != nullptr) {
         ggml_set_output(t_embd);
     }
@@ -1052,6 +1080,14 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
             if (embeddings_layer_inp[il]) {
                 GGML_ASSERT(t_layer_inp[il] != nullptr && "layer input tensor is null");
                 ggml_set_output(t_layer_inp[il]);
+            }
+        }
+        if (params.n_outputs > 0) {
+            const auto & qsa_topk_cap = params.cparams.qsa_topk_capture;
+            for (size_t il = 0; il < qsa_topk_cap.size(); ++il) {
+                if (qsa_topk_cap[il] && t_qsa_topk[il] != nullptr) {
+                    ggml_set_output(t_qsa_topk[il]);
+                }
             }
         }
     }
@@ -1182,6 +1218,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     moe_prefill_pf_topk     (params.moe_prefill_pf_topk),
     cross            (params.cross),
     samplers         (params.samplers),
+    greedy_argmax    (params.greedy_argmax),
     cb_func          (params.cb),
     res              (params.res),
     ctx0             (res->get_ctx()),
@@ -1583,10 +1620,12 @@ ggml_tensor * llm_graph_context::build_expert_lookahead(const llama_model & mode
         return layer >= 0 && layer < eff_end && model.layers[(size_t) layer].ffn_gate_inp != nullptr;
     };
     const bool valid_source = router_input != nullptr && has_router(il);
+    const bool uncropped_cur = valid_source && router_input->ne[1] == (int64_t) ubatch.n_tokens;
+    const bool uncropped_all = (n_outputs == ubatch.n_tokens);
     const bool cur_layer_dsp_fastpath =
         moe_slots && (moe_slots->layer_full_resident_identity(il) ||
                       moe_slots->layer_dsp_slot_table(il, (int) ubatch.n_tokens) != nullptr ||
-                      moe_slots->layer_dsp_stage2_eligible(il, (int) ubatch.n_tokens));
+                      (uncropped_cur && moe_slots->layer_dsp_stage2_eligible(il, (int) ubatch.n_tokens)));
     if (valid_source && !cur_layer_dsp_fastpath && moe_slots && moe_slots->lookahead_prefetch_enabled() &&
         ubatch.n_tokens <= (uint32_t) moe_slots->lookahead_prefetch_max_rows()) {
         const bool use_momentum =
@@ -1604,9 +1643,10 @@ ggml_tensor * llm_graph_context::build_expert_lookahead(const llama_model & mode
         pf_weights.reserve((size_t) targets.count);
         for (int i = 0; i < targets.count; ++i) {
             const int32_t target = targets.layers[i];
+            const bool target_uncropped = uncropped_all || (target < eff_end - 1);
             if (!moe_slots->layer_full_resident_identity(target) &&
                 moe_slots->layer_dsp_slot_table(target, (int) ubatch.n_tokens) == nullptr &&
-                !moe_slots->layer_dsp_stage2_eligible(target, (int) ubatch.n_tokens)) {
+                !(target_uncropped && moe_slots->layer_dsp_stage2_eligible(target, (int) ubatch.n_tokens))) {
                 all_targets_fastpath = false;
             }
             pf_weights.push_back(model.layers[(size_t) target].ffn_gate_inp);
@@ -1961,6 +2001,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         ? moe_slots->layer_dsp_slot_table(il, (int) n_tokens)
         : nullptr;
     const bool dsp_stage2_eligible = use_slots && !prefill_split_overlap && layer_decode_window && !split_experts &&
+        n_tokens == (int64_t) ubatch.n_tokens &&
         dsp_slot_table == nullptr && moe_slots->layer_dsp_stage2_eligible(il, (int) n_tokens);
     const bool can_decode_split = llama_moe::route::decode_split_allowed(
         layer_decode_window, split_experts, split_layout, arch == LLM_ARCH_STEP35, has_loras);
@@ -3593,7 +3634,15 @@ void llm_graph_context::build_pooling(
 }
 
 void llm_graph_context::build_sampling() const {
-    if (samplers.empty() || !res->t_logits) {
+    if (samplers.empty()) {
+        if (greedy_argmax && res->t_logits != nullptr) {
+            res->t_argmax = ggml_argmax(ctx0, res->t_logits);
+            ggml_set_output(res->t_argmax);
+            ggml_build_forward_expand(gf, res->t_argmax);
+        }
+        return;
+    }
+    if (!res->t_logits) {
         return;
     }
 
@@ -3608,8 +3657,9 @@ void llm_graph_context::build_sampling() const {
 
     for (uint32_t i = 0; i < ubatch.n_tokens; i++) {
         if (ubatch.output[i]) {
-            llama_seq_id seq_id = ubatch.seq_id[i][0];
-            seq_to_logit_row[seq_id] = logit_row_idx;
+            if (ubatch.wants_sampling(i)) {
+                seq_to_logit_row[ubatch.seq_id[i][0]] = logit_row_idx;
+            }
             logit_row_idx++;
         }
     }

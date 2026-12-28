@@ -30,7 +30,10 @@ sealed class ChatMessage {
         // so the bubble stays compact instead of rendering tens of thousands of chars.
         val documentName: String? = null,
         val documentMeta: String? = null,
-        val promptText: String? = null
+        val promptText: String? = null,
+        // Pending model loads and turns that failed before producing a valid
+        // reply can be visible in the UI without belonging to replay history.
+        val excludeFromHistory: Boolean = false
     ) : ChatMessage()
 
     data class AiMessage(
@@ -47,7 +50,11 @@ sealed class ChatMessage {
         val waitingForImage: Boolean = false,
         // Display-only status line (e.g. "generating image: …"). It is never
         // part of the text sent back to the model.
-        val status: String? = null
+        val status: String? = null,
+        // Subtle collapsible tool-call chip shown only when optional v0.6 agent
+        // tools executed during this turn. Null when all tools are off.
+        val toolSummary: String? = null,
+        val toolDetails: String? = null
     ) : ChatMessage()
 
     /**

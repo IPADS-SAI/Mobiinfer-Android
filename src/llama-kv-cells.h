@@ -56,6 +56,8 @@ public:
         used_max_cached = 0;
         used_min_dirty  = false;
         used_max_dirty  = false;
+        id_prefix_seq   = -1;
+        id_prefix_cells = 0;
 
         std::vector<llama_pos>().swap(pos);
         std::vector<uint64_t>().swap(seq_lo);
@@ -154,6 +156,19 @@ public:
         return has_shift;
     }
 
+    // Incremental single-sequence identity-prefix watermark:
+    // For every j in [0, id_prefix_cells), cell j is guaranteed non-empty,
+    // has pos[j] == (llama_pos) j, and exclusively belongs to id_prefix_seq
+    // (seq_count(j) == 1 && seq_has(j, id_prefix_seq)).
+    // When id_prefix_cells == 0, id_prefix_seq == -1.
+    llama_seq_id id_prefix_seq_get() const {
+        return id_prefix_seq;
+    }
+
+    uint32_t id_prefix_size() const {
+        return id_prefix_cells;
+    }
+
     // copy the state of cells [i, i + n) (used for save/restore the state of the cells)
     llama_kv_cells cp(uint32_t i, uint32_t n) const {
         assert(i <= n_cells && n <= n_cells - i);
@@ -215,6 +230,7 @@ public:
         clear_ext_and_shift(i);
 
         used_erase(i);
+        id_prefix_truncate(i);
     }
 
     // note: call only if the cell has seq_id
@@ -237,6 +253,8 @@ public:
 
         seq_pos_dec(seq_id, i, pos[i]);
 
+        id_prefix_truncate(i);
+
         if (!seq_any(i)) {
             pos[i] = -1;
             clear_ext_and_shift(i);
@@ -258,6 +276,9 @@ public:
         }
 
         if (seq_has(i, seq_id)) {
+            if (i < id_prefix_cells && seq_id != id_prefix_seq) {
+                id_prefix_truncate(i);
+            }
             const uint64_t keep_lo = (seq_id >= 0 && seq_id < 64) ? (uint64_t(1) << seq_id) : 0ULL;
             uint64_t rm_lo = seq_lo[i] & ~keep_lo;
             while (rm_lo) {
@@ -479,6 +500,19 @@ public:
         }
 
         seq_pos_inc(seq_id, i, pos[i]);
+
+        if (i < id_prefix_cells) {
+            // Cell i already held id_prefix_seq exclusively; adding another seq
+            // breaks single-sequence exclusivity at i.
+            id_prefix_truncate(i);
+        } else if (i == id_prefix_cells && pos[i] == (llama_pos) i && seq_count(i) == 1) {
+            if (id_prefix_cells == 0) {
+                id_prefix_seq   = seq_id;
+                id_prefix_cells = 1;
+            } else if (seq_id == id_prefix_seq) {
+                id_prefix_cells = i + 1;
+            }
+        }
     }
 
     // return the sequence id of this cell
@@ -606,6 +640,7 @@ public:
         pos[i] = p;
 
         used_insert(i);
+        id_prefix_truncate(i);
     }
 
     void ext_set(uint32_t i, llama_kv_cell_ext p) {
@@ -635,6 +670,10 @@ public:
         shift[i] += d;
 
         has_shift = true;
+
+        if (d != 0) {
+            id_prefix_truncate(i);
+        }
 
         if (pos[i] < 0) {
             seq_lo[i] = 0;
@@ -672,6 +711,10 @@ public:
         seq_pos_add(i);
 
         has_shift = true;
+
+        if (d != 1) {
+            id_prefix_truncate(i);
+        }
     }
 
 private:
@@ -749,6 +792,20 @@ private:
 
     uint32_t n_cells   = 0;
     bool     has_shift = false;
+
+    // Incremental identity-prefix watermark: cells [0, id_prefix_cells) are
+    // non-empty, have pos[j] == j, and exclusively belong to id_prefix_seq.
+    llama_seq_id id_prefix_seq   = -1;
+    uint32_t     id_prefix_cells = 0;
+
+    void id_prefix_truncate(uint32_t idx) {
+        if (idx < id_prefix_cells) {
+            id_prefix_cells = idx;
+            if (id_prefix_cells == 0) {
+                id_prefix_seq = -1;
+            }
+        }
+    }
 
     // 2-level bitset of used cells (pos[i] != -1, allowed to have no seq_id)
     uint32_t              n_used          = 0;
@@ -983,6 +1040,7 @@ private:
                 ext_xy[idx] = oxy;
             }
             used_erase(idx);
+            id_prefix_truncate(idx);
             return;
         }
 
@@ -1009,6 +1067,20 @@ private:
             used_insert(idx);
         }
         seq_pos_add(idx);
+
+        if (idx < id_prefix_cells) {
+            if (pos[idx] != (llama_pos) idx || seq_count(idx) != 1 || !seq_has(idx, id_prefix_seq)) {
+                id_prefix_truncate(idx);
+            }
+        } else if (idx == id_prefix_cells && pos[idx] == (llama_pos) idx && seq_count(idx) == 1) {
+            const llama_seq_id s = seq_get(idx);
+            if (id_prefix_cells == 0) {
+                id_prefix_seq   = s;
+                id_prefix_cells = 1;
+            } else if (s == id_prefix_seq) {
+                id_prefix_cells = idx + 1;
+            }
+        }
     }
 
     seq_pos_tracker & seq_pos_get_or_create(llama_seq_id s) {

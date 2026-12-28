@@ -46,14 +46,23 @@ struct adaptive_lookahead_config {
     // Step-down thresholds (mid -> 0): gated on true self-sufficient hit rate
     // (excluding prefetch hits) AND low prefetch utility/contribution so we
     // never disable an active high-utility prefetcher or oscillate 4 <-> 0.
-    double   zero_self_hit_pct       = 93.5;
-    double   zero_pf_hit_cap_pct     = 35.0;
-    double   zero_pf_share_cap_pct   = 1.5;
-    double   zero_any_res_self_pct   = 97.5;
+    // `zero_pf_saved_share_cap_pct` measures the rescued fraction of
+    // non-resident demand experts: pf_used / (pf_used + demand_misses), NOT
+    // pf_used / unique (which divides by all resident hits and falsely drops
+    // to 0 whenever self_hit >= 95% even when prefetch rescues 25-50% of
+    // synchronous UFS misses). `zero_pf_min_saved_per_step` handles the
+    // ultra-warm corner (e.g. 99.8% self_hit, 1 miss + 1 pf_used -> 50% saved
+    // share) where absolute rescued volume cannot amortize lookahead overhead.
+    double   zero_self_hit_pct           = 93.5;
+    double   zero_pf_hit_cap_pct         = 35.0;
+    double   zero_pf_saved_share_cap_pct = 10.0;
+    double   zero_pf_min_saved_per_step  = 2.0;
+    double   zero_any_res_self_pct       = 97.5;
 
     // Step-up recovery thresholds (with clean hysteresis deadbands)
-    double   up_from_zero_miss_pct   = 8.0;  // hit <= 92% (vs zero_self_hit >= 93.5% -> >= 1.5pp + 2-consec-step guard)
-    double   up_to_high_miss_pct     = 16.0; // hit <= 84%
+    double   up_from_zero_miss_pct        = 8.0;  // hit <= 92% (vs zero_self_hit >= 93.5% -> >= 1.5pp + 2-consec-step guard)
+    double   fast_up_from_zero_miss_pct   = 22.0; // 1-step severe cold-shift wake (e.g. domain switch hit <= 78%; strictly above 18% outlier)
+    double   up_to_high_miss_pct          = 16.0; // hit <= 84%
 
     // Per-expert packed byte size (0 = unset / legacy behavior) and initial
     // partial-layer residency % (0 = unset). High-byte packs (Q4_K ~1.79 MiB,
@@ -75,14 +84,15 @@ struct adaptive_lookahead_sample {
 };
 
 struct adaptive_lookahead_decision {
-    bool         changed         = false;
-    int32_t      prev_depth      = 0;
-    int32_t      new_depth       = 0;
-    double       win_hit_pct     = 0.0;
-    double       win_self_hit_pct = 0.0;
-    double       win_pf_hit_pct  = 0.0;
-    double       residency_pct   = 0.0;
-    const char * reason          = "steady";
+    bool         changed                = false;
+    int32_t      prev_depth             = 0;
+    int32_t      new_depth              = 0;
+    double       win_hit_pct            = 0.0;
+    double       win_self_hit_pct       = 0.0;
+    double       win_pf_hit_pct         = 0.0;
+    double       win_pf_saved_share_pct = 0.0;
+    double       residency_pct          = 0.0;
+    const char * reason                 = "steady";
 };
 
 class adaptive_lookahead_controller {
@@ -250,31 +260,21 @@ public:
 
         // 1. Check fast cold-shift / miss-spike recovery (step UP).
         // Require up_min_samples consecutive steps above the step-up miss
-        // threshold so a single-step outlier never triggers a spurious flip.
-        if (tier_idx_ > 0 &&
-            win_count_ >= (size_t) cfg_.up_min_samples &&
-            steps_since_change_ >= cfg_.up_cooldown) {
+        // threshold so a single-step outlier never triggers a spurious flip,
+        // except when parked at depth=0 and a single step suffers a severe
+        // cold-shift miss storm (>= fast_up_from_zero_miss_pct, e.g. >= 22%
+        // miss on prompt/language switch).
+        if (tier_idx_ > 0 && steps_since_change_ >= cfg_.up_cooldown) {
             const bool from_zero = (effective_depth() == 0);
-            const double up_thresh = from_zero ? cfg_.up_from_zero_miss_pct : cfg_.up_to_high_miss_pct;
-            uint64_t recent_unique = 0;
-            uint64_t recent_misses = 0;
-            bool all_above = true;
-            const size_t n_recent = (size_t) cfg_.up_min_samples;
-            for (size_t i = 0; i < n_recent; ++i) {
-                const auto & s = recent_sample(i);
-                const double step_miss_pct = s.unique_experts > 0
-                    ? (100.0 * (double) s.demand_misses / (double) s.unique_experts)
-                    : 0.0;
-                if (step_miss_pct < up_thresh) {
-                    all_above = false;
-                    break;
-                }
-                recent_unique += s.unique_experts;
-                recent_misses += s.demand_misses;
-            }
-            if (all_above && recent_unique > 0) {
-                const double miss_pct = 100.0 * (double) recent_misses / (double) recent_unique;
-                dec.win_hit_pct = 100.0 - miss_pct;
+            const auto & latest = recent_sample(0);
+            const double latest_miss_pct = latest.unique_experts > 0
+                ? (100.0 * (double) latest.demand_misses / (double) latest.unique_experts)
+                : 0.0;
+            const bool fast_cold_wake = from_zero &&
+                cfg_.fast_up_from_zero_miss_pct > 0.0 &&
+                latest_miss_pct >= cfg_.fast_up_from_zero_miss_pct;
+            if (fast_cold_wake) {
+                dec.win_hit_pct = 100.0 - latest_miss_pct;
                 --tier_idx_;
                 clear_window();
                 steps_since_change_ = 0;
@@ -283,8 +283,41 @@ public:
                 reset_uncached_caps(effective_depth());
                 dec.changed   = true;
                 dec.new_depth = effective_depth();
-                dec.reason    = from_zero ? "miss_spike_from_zero" : "miss_spike_to_high";
+                dec.reason    = "severe_miss_spike_from_zero";
                 return dec;
+            }
+            if (win_count_ >= (size_t) cfg_.up_min_samples) {
+                const double up_thresh = from_zero ? cfg_.up_from_zero_miss_pct : cfg_.up_to_high_miss_pct;
+                uint64_t recent_unique = 0;
+                uint64_t recent_misses = 0;
+                bool all_above = true;
+                const size_t n_recent = (size_t) cfg_.up_min_samples;
+                for (size_t i = 0; i < n_recent; ++i) {
+                    const auto & s = recent_sample(i);
+                    const double step_miss_pct = s.unique_experts > 0
+                        ? (100.0 * (double) s.demand_misses / (double) s.unique_experts)
+                        : 0.0;
+                    if (step_miss_pct < up_thresh) {
+                        all_above = false;
+                        break;
+                    }
+                    recent_unique += s.unique_experts;
+                    recent_misses += s.demand_misses;
+                }
+                if (all_above && recent_unique > 0) {
+                    const double miss_pct = 100.0 * (double) recent_misses / (double) recent_unique;
+                    dec.win_hit_pct = 100.0 - miss_pct;
+                    --tier_idx_;
+                    clear_window();
+                    steps_since_change_ = 0;
+                    ++stats_.transitions_up;
+                    stats_.effective_depth = effective_depth();
+                    reset_uncached_caps(effective_depth());
+                    dec.changed   = true;
+                    dec.new_depth = effective_depth();
+                    dec.reason    = from_zero ? "miss_spike_from_zero" : "miss_spike_to_high";
+                    return dec;
+                }
             }
         }
 
@@ -330,10 +363,17 @@ public:
         const uint64_t non_self = sum_misses + sum_pf_use;
         const double self_hit_pct = 100.0 * (double) (sum_unique > non_self ? (sum_unique - non_self) : 0) / (double) sum_unique;
         const double pf_hit_pct = sum_pf_pub > 0 ? (100.0 * (double) std::min(sum_pf_use, sum_pf_pub) / (double) sum_pf_pub) : 0.0;
-        const double pf_share_pct = 100.0 * (double) sum_pf_use / (double) sum_unique;
-        dec.win_hit_pct      = hit_pct;
-        dec.win_self_hit_pct = self_hit_pct;
-        dec.win_pf_hit_pct   = pf_hit_pct;
+        const double pf_saved_share_pct = non_self > 0
+            ? (100.0 * (double) sum_pf_use / (double) non_self)
+            : 0.0;
+        const double pf_used_per_step = (double) sum_pf_use / (double) win_count_;
+        const bool pf_saved_negligible =
+            (pf_saved_share_pct < cfg_.zero_pf_saved_share_cap_pct) ||
+            (pf_used_per_step < cfg_.zero_pf_min_saved_per_step);
+        dec.win_hit_pct            = hit_pct;
+        dec.win_self_hit_pct       = self_hit_pct;
+        dec.win_pf_hit_pct         = pf_hit_pct;
+        dec.win_pf_saved_share_pct = pf_saved_share_pct;
 
         const int32_t next_depth = tiers_[(size_t) (tier_idx_ + 1)];
         bool step_down = false;
@@ -342,7 +382,7 @@ public:
         if (next_depth > 0) {
             // High -> Mid (e.g. 16 -> 4): trim low-confidence tail ranks.
             // Also step down when the cache is already self-sufficient and prefetch
-            // contributes negligible hits (pf_share < cap), even if precision-gated
+            // rescues a negligible share/volume of misses, even if precision-gated
             // prefetches have high pf_hit%.
             const bool tight_regime =
                 cfg_.pack_bytes_per_expert >= kHighBytePackThreshold ||
@@ -351,14 +391,14 @@ public:
                 ? std::max(cfg_.severe_waste_pf_hit_pct, 38.0)
                 : cfg_.severe_waste_pf_hit_pct;
             // Guard against 16 <-> 4 oscillation when hit_pct is near or below the
-            // step-up threshold (100 - up_to_high_miss_pct): in low-residency regimes,
-            // let effective_uncached_cap() throttle UFS smoothly without calling drain().
-            const double severe_waste_min_hit = tight_regime
-                ? (100.0 - cfg_.up_to_high_miss_pct + 4.0)
-                : 0.0;
+            // step-up threshold (100 - up_to_high_miss_pct = 84%): apply this floor
+            // across ALL regimes (including non-tight IQ2/Q2_K at W=128, residency
+            // 41..75%) so effective_uncached_cap() throttles UFS smoothly without
+            // bouncing 16 -> 4 (severe_pf_waste) and 4 -> 16 (miss_spike_to_high).
+            const double severe_waste_min_hit = 100.0 - cfg_.up_to_high_miss_pct + 4.0;
             if (hit_pct >= cfg_.trim_hit_rate_pct &&
                 (sum_pf_pub == 0 || pf_hit_pct < cfg_.trim_pf_hit_pct ||
-                 (self_hit_pct >= cfg_.zero_self_hit_pct && pf_share_pct < cfg_.zero_pf_share_cap_pct))) {
+                 (self_hit_pct >= cfg_.zero_self_hit_pct && pf_saved_negligible))) {
                 step_down = true;
                 reason = "high_hit_low_pf_util";
             } else if (sum_pf_pub >= cfg_.severe_waste_min_pub &&
@@ -370,15 +410,16 @@ public:
         } else {
             // Mid/Low -> 0: stop prefetch & omit lookahead graph ONLY when the
             // cache is genuinely self-sufficient WITHOUT prefetch hits AND
-            // prefetch is either low-utility or contributing negligible hits.
+            // prefetch is either low-utility or rescues a negligible fraction /
+            // volume of non-resident demand experts.
             const bool residency_ok = residency_pct >= (double) cfg_.min_residency_pct ||
                                       self_hit_pct >= cfg_.zero_any_res_self_pct;
             const bool pf_dispensable = (sum_pf_pub == 0) ||
                                         (pf_hit_pct < cfg_.zero_pf_hit_cap_pct) ||
-                                        (pf_share_pct < cfg_.zero_pf_share_cap_pct);
+                                        pf_saved_negligible;
             if (residency_ok && self_hit_pct >= cfg_.zero_self_hit_pct && pf_dispensable) {
                 step_down = true;
-                reason = (pf_share_pct < cfg_.zero_pf_share_cap_pct)
+                reason = (sum_pf_pub == 0 || pf_saved_negligible)
                     ? "warm_self_sufficient"
                     : "warm_low_pf_util";
             }
@@ -538,6 +579,25 @@ private:
     std::atomic<int32_t> uncached_far_cap_{0};
     demand_priority_gate demand_gate_;
 };
+
+// Compute the median non-zero packed expert size across MoE layers (upper median
+// on even counts so 50/50 mixed-quant models pick the tighter high-byte cap).
+// Returns 0 when no positive entries are present.
+inline size_t compute_median_pack_bytes(const std::vector<size_t> & pack_bytes_per_layer) {
+    std::vector<size_t> positive;
+    positive.reserve(pack_bytes_per_layer.size());
+    for (size_t b : pack_bytes_per_layer) {
+        if (b > 0) {
+            positive.push_back(b);
+        }
+    }
+    if (positive.empty()) {
+        return 0;
+    }
+    const size_t mid = positive.size() / 2;
+    std::nth_element(positive.begin(), positive.begin() + (std::ptrdiff_t) mid, positive.end());
+    return positive[mid];
+}
 
 // Clear a legacy (unmanaged) decode-window slot's freshly-prefetched flag.
 // Returns true iff the slot held an unused freshly-prefetched expert that

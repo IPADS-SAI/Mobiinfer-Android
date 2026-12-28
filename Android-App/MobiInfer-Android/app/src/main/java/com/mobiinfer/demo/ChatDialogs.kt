@@ -1,6 +1,7 @@
 package com.mobiinfer.demo
 
 import android.widget.EditText
+import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
@@ -55,9 +56,11 @@ internal object ChatDialogs {
         onRenamed: () -> Unit,
     ) {
         if (activity.isDestroyed || activity.isFinishing) return
+        val untitled = ConversationStore.isUntitled(meta)
+        val initialText = if (untitled) "" else meta.title
         val input = EditText(activity).apply {
-            setText(meta.title)
-            setHint(R.string.rename_conversation_hint)
+            setText(initialText)
+            setHint(if (untitled) R.string.default_conversation_title else R.string.rename_conversation_hint)
             setSelection(text.length)
         }
         AlertDialog.Builder(activity)
@@ -65,15 +68,15 @@ internal object ChatDialogs {
             .setView(input)
             .setPositiveButton(R.string.confirm) { _, _ ->
                 val name = sanitizeConversationTitle(input.text.toString())
-                if (name != null) {
+                if (name != null && name != initialText) {
                     val appCtx = activity.applicationContext
                     activity.lifecycleScope.launch {
-                        withContext(ConversationStore.ioDispatcher + NonCancellable) {
-                            ConversationStore.rename(appCtx, meta.id, name)
+                        val renamed = withContext(ConversationStore.ioDispatcher + NonCancellable) {
+                            runCatchingNonCancellation { ConversationStore.rename(appCtx, meta.id, name) }.isSuccess
                         }
-                        if (!activity.isDestroyed && !activity.isFinishing) {
-                            onRenamed()
-                        }
+                        if (activity.isDestroyed || activity.isFinishing) return@launch
+                        if (renamed) onRenamed()
+                        else Toast.makeText(activity, R.string.conversation_storage_error, Toast.LENGTH_LONG).show()
                     }
                 }
             }
@@ -83,37 +86,17 @@ internal object ChatDialogs {
 
     fun showDeleteConversationDialog(
         activity: AppCompatActivity,
-        meta: ConversationMeta,
-        isCurrentConversation: () -> Boolean,
-        prepareDetachCurrent: () -> Long,
-        onDeletedCurrent: (deleteToken: Long, nextConversationId: String?) -> Unit,
-        onDeletedOther: () -> Unit,
+        count: Int,
+        onConfirmed: () -> Unit,
     ) {
         if (activity.isDestroyed || activity.isFinishing) return
         AlertDialog.Builder(activity)
             .setTitle(R.string.delete_conversation_title)
-            .setMessage(R.string.delete_conversation_confirm)
-            .setPositiveButton(R.string.delete) { _, _ ->
-                val appCtx = activity.applicationContext
-                val deletingCurrent = isCurrentConversation()
-                val deleteToken = if (deletingCurrent) prepareDetachCurrent() else -1L
-                activity.lifecycleScope.launch {
-                    val nextId = withContext(ConversationStore.ioDispatcher + NonCancellable) {
-                        ConversationStore.delete(appCtx, meta.id)
-                        if (deletingCurrent) {
-                            ConversationStore.list(appCtx).firstOrNull()?.id
-                        } else {
-                            null
-                        }
-                    }
-                    if (activity.isDestroyed || activity.isFinishing) return@launch
-                    if (deletingCurrent) {
-                        onDeletedCurrent(deleteToken, nextId)
-                    } else {
-                        onDeletedOther()
-                    }
-                }
-            }
+            .setMessage(
+                if (count == 1) activity.getString(R.string.delete_conversation_confirm)
+                else activity.getString(R.string.delete_conversations_confirm, count)
+            )
+            .setPositiveButton(R.string.delete) { _, _ -> onConfirmed() }
             .setNegativeButton(R.string.cancel, null)
             .show()
     }

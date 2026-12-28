@@ -109,6 +109,40 @@ object MainActivityLifecycleGuard {
             engineLoadedModelId != null &&
             engineLoadedModelId == selectedModelId
 
+    /**
+     * Returns `true` only when observer/UI callbacks (`engine.state` collector,
+     * `openConversation`, `onResume`) may initiate a background context sync
+     * (`restoreCurrentConversationHistory()` / `clearEngineContext()`).
+     *
+     * Must return `false` while any explicit model-load/setup flow owns the
+     * post-load `loadModel() -> applyChatSystemPrompt() -> restoreHistory()`
+     * handshake (`isInlineModelLoad`, `isQuietReload`, `isDefaultModelLoad`,
+     * or pending Settings load handoff), otherwise `resetAndRestoreConversation`
+     * races ahead of `setSystemPrompt()` as soon as `loadModel()` emits
+     * `LlamaState.ModelReady`, clears `_readyForSystemPrompt`, and causes
+     * `IllegalStateException: System prompt must be set RIGHT AFTER model loaded!`.
+     */
+    fun shouldRunObserverContextSync(
+        engineIsReady: Boolean,
+        engineLoadedModelId: String?,
+        selectedModelId: String,
+        isInlineModelLoad: Boolean,
+        isQuietReload: Boolean,
+        isDefaultModelLoad: Boolean,
+        navigatingInternalActivity: Boolean,
+        settingsChatSetupPending: Boolean = false,
+    ): Boolean =
+        !isInlineModelLoad &&
+            !isQuietReload &&
+            !isDefaultModelLoad &&
+            !navigatingInternalActivity &&
+            !settingsChatSetupPending &&
+            shouldSyncLoadedModelContext(
+                engineIsReady = engineIsReady,
+                engineLoadedModelId = engineLoadedModelId,
+                selectedModelId = selectedModelId,
+            )
+
     enum class PostModelSwitchAction {
         /** Different model selected (or none loaded yet): clear UI for the new selection and wait for lazy reload. */
         CLEAR_CHAT_FOR_NEW_MODEL,

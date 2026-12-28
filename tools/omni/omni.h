@@ -70,15 +70,80 @@ struct omni_embeds{
     int end_flag = false;
 };
 
+// Simplex prefill runs on a single worker. A drained queue can still have
+// an entire batch writing KV. Publish completion under the same lock as
+// work submission so the very first decode also waits for those writes.
 struct LLMThreadInfo {
-    int MAX_QUEUE_SIZE;
-    std::queue<omni_embeds*> queue;
-    std::mutex mtx;
-    std::condition_variable cv;
+    using Batch = std::vector<std::unique_ptr<omni_embeds>>;
+
+    explicit LLMThreadInfo(size_t capacity) : capacity(capacity) {}
+
+    // Only restart after the previous worker has joined.
+    void start_worker() {
+        std::lock_guard<std::mutex> lock(mtx);
+        stopped = false;
+    }
+
+    void stop_worker() {
+        Batch discarded;
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            stopped = true;
+            discarded.swap(queue);
+        }
+        cv.notify_all();
+    }
+
+    bool submit(std::unique_ptr<omni_embeds> input) {
+        std::unique_lock<std::mutex> lock(mtx);
+        cv.wait(lock, [&] { return stopped || queue.size() < capacity; });
+        if (stopped) {
+            return false;
+        }
+        queue.push_back(std::move(input));
+        lock.unlock();
+        cv.notify_all();
+        return true;
+    }
+
+    bool take_batch(Batch & batch) {
+        batch.clear();
+        std::unique_lock<std::mutex> lock(mtx);
+        cv.wait(lock, [&] { return stopped || !queue.empty(); });
+        if (stopped) {
+            return false;
+        }
+        in_flight = true;
+        batch.swap(queue);
+        lock.unlock();
+        cv.notify_all();
+        return true;
+    }
+
+    void finish_batch() {
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            in_flight = false;
+        }
+        cv.notify_all();
+    }
+
+    bool wait_for_prefill() {
+        std::unique_lock<std::mutex> lock(mtx);
+        cv.wait(lock, [&] { return stopped || (!in_flight && queue.empty()); });
+        return !stopped;
+    }
+
     std::chrono::steady_clock::time_point start;
     std::chrono::steady_clock::time_point end;
 
-    LLMThreadInfo(int maxQueueSize) : MAX_QUEUE_SIZE(maxQueueSize) {}
+private:
+    const size_t capacity;
+    Batch queue;
+    std::mutex mtx;
+    std::condition_variable cv;
+    bool stopped = true;
+    bool in_flight = false;
 };
 
 struct T2WOut {
@@ -273,8 +338,7 @@ struct omni_context {
     std::mutex frame_timing_mtx;
     std::map<int, DuplexFrameTiming> frame_timing;
     
-    volatile bool need_speek = false;
-    volatile bool speek_done = true;
+    std::atomic<bool> speek_done{true};
     
     // 预热标志：第一轮对话视为预热（例如音色克隆参考音频），完成后设为 true
     std::atomic<bool> warmup_done{false};
@@ -289,9 +353,13 @@ struct omni_context {
     //              打断后可继续调用 prefill/decode
     std::atomic<bool> break_event{false};
     
-    // session_stop_event: 终止整个会话（预留，目前未使用）
-    //                     用于彻底关闭当前会话，需要重新 omni_init
+    // A user interruption can be cleared by a TTS worker. A session close
+    // stays latched until the handler has joined the inference threads.
     std::atomic<bool> session_stop_event{false};
+
+    bool generation_interrupted() const {
+        return session_stop_event.load() || break_event.load();
+    }
     
     // 🔧 [双工模式] 记录当前 decode 是否以 <|listen|> 结束
     // 如果是，则不清理 KV cache，让下一个音频片段可以累积上下文
@@ -425,6 +493,37 @@ struct omni_context {
     // Python: self.all_generated_tokens 是类成员变量，跨 chunk 持续累积
     // 用于：1. RAS 重复检测（需要完整历史）2. 正确判断 audio_bos（只有第一个 token 才是）
     std::vector<llama_token> tts_all_generated_tokens;
+
+    // WS callbacks can run while the LLM and TTS workers mutate their own
+    // state. Only the writer may touch n_past or the TTS history directly.
+    // These counters are telemetry, never a synchronization predicate.
+    std::atomic<int> published_kv_length{0};
+    std::atomic<int> published_decode_start{0};
+    std::atomic<int> published_tts_length{0};
+
+    void publish_kv_length() {
+        published_kv_length.store(n_past, std::memory_order_relaxed);
+    }
+
+    void begin_decode_metrics() {
+        published_decode_start.store(n_past, std::memory_order_relaxed);
+        publish_kv_length();
+    }
+
+    void clear_tts_history() {
+        tts_all_generated_tokens.clear();
+        published_tts_length.store(0, std::memory_order_relaxed);
+    }
+
+    void append_tts_token(llama_token token) {
+        tts_all_generated_tokens.push_back(token);
+        published_tts_length.store((int)tts_all_generated_tokens.size(), std::memory_order_relaxed);
+    }
+
+    void discard_last_tts_token() {
+        tts_all_generated_tokens.pop_back();
+        published_tts_length.store((int)tts_all_generated_tokens.size(), std::memory_order_relaxed);
+    }
     
     // 🔧 [与 Python 对齐] TTS audio token buffer（跨 text chunk 累积）
     // Python: self._token_buffer 是类成员变量，用于累积 audio token
@@ -443,6 +542,7 @@ struct omni_context {
     // 设置为 true 时使用 Python 实现（精度更高），false 时使用 C++ 实现
     // macOS 上默认使用 C++ 实现（无 CUDA）
     bool use_python_token2wav = false;
+    std::mutex audio_output_cb_mtx;
     audio_output_cb_t audio_output_cb = nullptr; // called by T2W threads when a chunk of audio is ready
     std::string python_t2w_script_dir;  // Python Token2Wav 脚本目录
     std::string python_t2w_model_dir;   // Python Token2Wav 模型目录
@@ -509,6 +609,13 @@ void omni_free(struct omni_context * ctx_omni);
 // Stop/join inference threads and clear queues so the same context can serve a
 // new session, without tearing down the loaded model (unlike omni_free).
 void omni_prepare_for_reuse(struct omni_context * ctx_omni);
+
+// Thread-safe registration, clearing, and dispatch for audio_output_cb.
+void omni_set_audio_output_cb(struct omni_context * ctx_omni, audio_output_cb_t cb);
+void omni_clear_audio_output_cb(struct omni_context * ctx_omni);
+void omni_invoke_audio_output_cb(struct omni_context * ctx_omni,
+                                 const float * samples, int n_samples,
+                                 int sample_rate, bool is_final);
 
 // ANE/CoreML warmup — call once after omni_init to pre-load models into NPU
 void omni_warmup_ane(struct omni_context * ctx_omni);

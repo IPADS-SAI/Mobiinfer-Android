@@ -275,6 +275,8 @@ static int concat_regular(struct htp_ops_context * octx, int dim, uint32_t type_
     const struct htp_tensor * src1 = octx->src[1];
     const struct htp_tensor * dst  = octx->dst;
 
+    struct htp_tensor s0    = *src0;
+    struct htp_tensor s1    = *src1;
     struct htp_tensor view0 = *dst;
     struct htp_tensor view1 = *dst;
     for (int d = 0; d < HTP_OP_MAX_DIMS; d++) {
@@ -282,6 +284,16 @@ static int concat_regular(struct htp_ops_context * octx, int dim, uint32_t type_
         view1.ne[d] = src1->ne[d];
     }
     view1.data += src0->ne[dim] * dst->nb[dim];
+
+    if (dst->type == HTP_TYPE_Q8_0) {
+        if (dim == 0 || (src0->ne[0] & 31u) != 0u || (src1->ne[0] & 31u) != 0u) {
+            return HTP_STATUS_NO_SUPPORT;
+        }
+        s0.ne[0]    /= 32u;
+        s1.ne[0]    /= 32u;
+        view0.ne[0] /= 32u;
+        view1.ne[0] /= 32u;
+    }
 
     const uint32_t total_rows_0 = src0->ne[1] * src0->ne[2] * src0->ne[3];
     const uint32_t total_rows_1 = src1->ne[1] * src1->ne[2] * src1->ne[3];
@@ -303,8 +315,8 @@ static int concat_regular(struct htp_ops_context * octx, int dim, uint32_t type_
 
     dma_queue * q = octx->ctx->dma[0];
 
-    dma_cpy_sametype_sameshape_range(q, &view0, src0, type_size, rstart0, nrows0);
-    dma_cpy_sametype_sameshape_range(q, &view1, src1, type_size, rstart1, nrows1);
+    dma_cpy_sametype_sameshape_range(q, &view0, &s0, type_size, rstart0, nrows0);
+    dma_cpy_sametype_sameshape_range(q, &view1, &s1, type_size, rstart1, nrows1);
     dma_queue_flush(q);
 
     return HTP_STATUS_OK;
@@ -365,7 +377,8 @@ int op_concat(struct htp_ops_context * octx) {
     const struct htp_tensor * dst  = octx->dst;
 
     int status = HTP_STATUS_OK;
-    const uint32_t type_size = (dst->type == HTP_TYPE_F32 || dst->type == HTP_TYPE_I32) ? 4 : 2;
+    const uint32_t type_size = (dst->type == HTP_TYPE_Q8_0) ? 34u :
+                               ((dst->type == HTP_TYPE_F32 || dst->type == HTP_TYPE_I32) ? 4u : 2u);
 
     switch (kparams->kernel_type) {
         case HTP_CONCAT_KERNEL_REGULAR:

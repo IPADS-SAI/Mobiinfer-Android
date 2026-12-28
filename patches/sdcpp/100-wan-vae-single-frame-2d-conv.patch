@@ -1,0 +1,116 @@
+diff --git a/src/model/vae/wan_vae.hpp b/src/model/vae/wan_vae.hpp
+index 6b94bcb..5698713 100644
+--- a/src/model/vae/wan_vae.hpp
++++ b/src/model/vae/wan_vae.hpp
+@@ -81,30 +81,95 @@ namespace WAN {
+             int lp2 = 2 * std::get<0>(padding);
+             int rp2 = 0;
+ 
+-            if (cache_x != nullptr && lp2 > 0) {
+-                x = ggml_concat(ctx->ggml_ctx, cache_x, x, 2);
+-                lp2 -= (int)cache_x->ne[2];
+-            }
+-
+-            x = ggml_ext_pad_ext(ctx->ggml_ctx, ctx->backend, x, lp0, rp0, lp1, rp1, lp2, rp2, 0, 0, ctx->circular_x_enabled, ctx->circular_y_enabled);
+-            if (w->ne[2] == 1 && x->ne[2] == 1 && x->ne[3] == in_channels) {
+-                // One frame through a one-frame-deep kernel is a 2D conv; backends without
+-                // im2col_3d (Metal) otherwise fall back to a much slower direct conv_3d.
++            const int s0 = std::get<2>(stride);
++            const int s1 = std::get<1>(stride);
++            const int s2 = std::get<0>(stride);
++            const int d0 = std::get<2>(dilation);
++            const int d1 = std::get<1>(dilation);
++            const int d2 = std::get<0>(dilation);
++
++            // For single-frame causal 3D conv with zero temporal history (cache_x == nullptr,
++            // T == 1, lp2 == KD - 1, rp2 == 0, s2 == 1, d2 == 1), all KD - 1 leading temporal
++            // frames are identically zero: Conv3D([0, ..., 0, x], W) == Conv2D(x, W[:, :, KD - 1]).
++            // Guard against circular_x && circular_y with lp2 > 0 because ggml_ext_pad_ext
++            // wraps dim 2 circularly in that mode rather than zero-padding it.
++            const bool temporal_zero_2d =
++                cache_x == nullptr &&
++                x->ne[2] == 1 &&
++                x->ne[3] == in_channels &&
++                w->ne[2] > 1 &&
++                w->ne[3] == in_channels * out_channels &&
++                lp2 == w->ne[2] - 1 &&
++                rp2 == 0 &&
++                s2 == 1 &&
++                d2 == 1 &&
++                ggml_is_contiguous(w) &&
++                (w->type == GGML_TYPE_F16 || w->type == GGML_TYPE_F32) &&
++                !(ctx->circular_x_enabled && ctx->circular_y_enabled);
++
++            const bool singleton_2d =
++                w->ne[2] == 1 &&
++                lp2 == 0 &&
++                rp2 == 0 &&
++                x->ne[2] == 1 &&
++                x->ne[3] == in_channels &&
++                w->ne[3] == in_channels * out_channels &&
++                ggml_is_contiguous(w);
++
++            if (temporal_zero_2d || singleton_2d) {
++                int conv_p0 = lp0;
++                int conv_p1 = lp1;
++                const bool fuse_spatial_pad =
++                    !ctx->circular_x_enabled &&
++                    !ctx->circular_y_enabled &&
++                    lp0 == rp0 &&
++                    lp1 == rp1 &&
++                    lp0 >= 0 &&
++                    lp1 >= 0 &&
++                    (!ctx->conv2d_direct_enabled || lp0 == lp1);
++                if (!fuse_spatial_pad) {
++                    x       = ggml_ext_pad_ext(ctx->ggml_ctx, ctx->backend, x, lp0, rp0, lp1, rp1, 0, 0, 0, 0,
++                                               ctx->circular_x_enabled, ctx->circular_y_enabled);
++                    conv_p0 = 0;
++                    conv_p1 = 0;
++                }
+                 if (!ggml_is_contiguous(x)) {
+                     x = ggml_cont(ctx->ggml_ctx, x);
+                 }
+                 ggml_tensor* x2 = ggml_reshape_4d(ctx->ggml_ctx, x, x->ne[0], x->ne[1], in_channels, 1);
+-                ggml_tensor* w2 = ggml_reshape_4d(ctx->ggml_ctx, w, w->ne[0], w->ne[1], in_channels, out_channels);
+-                x2              = ggml_ext_conv_2d(ctx->ggml_ctx, x2, w2, b,
+-                                                   std::get<2>(stride), std::get<1>(stride), 0, 0,
+-                                                   std::get<2>(dilation), std::get<1>(dilation),
+-                                                   ctx->conv2d_direct_enabled, false, false, scale);
++                ggml_tensor* w2 = nullptr;
++                if (w->ne[2] == 1) {
++                    w2 = ggml_reshape_4d(ctx->ggml_ctx, w, w->ne[0], w->ne[1], in_channels, out_channels);
++                } else {
++                    // w is contiguous [KW, KH, KD, IC*OC]; temporal slice t = KD - 1 has contiguous
++                    // [KW*KH] rows spaced by w->nb[3]. Collapsing KW*KH into dim 0 keeps outer dims
++                    // contiguous so Hexagon HTP dispatches HTP_COPY_KERNEL_GATHER_ROWS with DMA64.
++                    ggml_tensor* w2_view = ggml_view_2d(ctx->ggml_ctx,
++                                                        w,
++                                                        w->ne[0] * w->ne[1],
++                                                        w->ne[3],
++                                                        w->nb[3],
++                                                        static_cast<size_t>(w->ne[2] - 1) * w->nb[2]);
++                    w2                   = ggml_cont(ctx->ggml_ctx, w2_view);
++                    w2                   = ggml_reshape_4d(ctx->ggml_ctx, w2, w->ne[0], w->ne[1], in_channels, out_channels);
++                }
++                x2 = ggml_ext_conv_2d(ctx->ggml_ctx, x2, w2, b,
++                                      s0, s1, conv_p0, conv_p1,
++                                      d0, d1,
++                                      ctx->conv2d_direct_enabled, false, false, scale);
+                 return ggml_reshape_4d(ctx->ggml_ctx, x2, x2->ne[0], x2->ne[1], 1, out_channels);
+             }
++
++            if (cache_x != nullptr && lp2 > 0) {
++                x = ggml_concat(ctx->ggml_ctx, cache_x, x, 2);
++                lp2 -= (int)cache_x->ne[2];
++            }
++
++            x = ggml_ext_pad_ext(ctx->ggml_ctx, ctx->backend, x, lp0, rp0, lp1, rp1, lp2, rp2, 0, 0, ctx->circular_x_enabled, ctx->circular_y_enabled);
+             return ggml_ext_conv_3d(ctx->ggml_ctx, ctx->backend, x, w, b, in_channels,
+-                                    std::get<2>(stride), std::get<1>(stride), std::get<0>(stride),
++                                    s0, s1, s2,
+                                     0, 0, 0,
+-                                    std::get<2>(dilation), std::get<1>(dilation), std::get<0>(dilation),
++                                    d0, d1, d2,
+                                     false, ctx->conv3d_direct_enabled, scale);
+         }
+     };

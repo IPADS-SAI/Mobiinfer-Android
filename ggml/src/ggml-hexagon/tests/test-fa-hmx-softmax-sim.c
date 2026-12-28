@@ -13,7 +13,7 @@
 #include "sim-stubs.h"
 #include "flash-attn-ops.c"
 
-// Unmodified reference softmax matching the pre-optimization 3-pass fa_softmax_impl algorithm.
+// Reference softmax matching the pre-optimization 3-pass fa_softmax_impl algorithm.
 static __attribute__((noinline)) void fa_softmax_ref(
         const htp_thread_t * th, unsigned int n, unsigned int i, void * data,
         bool has_mask, bool mask_broadcast, bool is_g1) {
@@ -156,8 +156,10 @@ static __attribute__((noinline)) void fa_softmax_ref(
             #pragma clang loop unroll(disable)
             for (size_t c = 0; c < kv_rows; c += 64) {
                 size_t         ci = c / 64;
-                HVX_Vector     p0 = hvx_vec_exp2_f16(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(my_row_buf0[ci], v_dup_m0)));
-                HVX_Vector     p1 = hvx_vec_exp2_f16(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(my_row_buf1[ci], v_dup_m1)));
+                // Compare the schedule with the same exp2 approximation. Its independent
+                // accuracy check against exp2f is in test-hvx-exp2-f16-sim.c.
+                HVX_Vector     p0 = hvx_vec_exp2_f16_le0(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(my_row_buf0[ci], v_dup_m0)));
+                HVX_Vector     p1 = hvx_vec_exp2_f16_le0(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(my_row_buf1[ci], v_dup_m1)));
                 HVX_Vector *   o0 = ((HVX_Vector *) (p_st_base + ci * HMX_FP16_TILE_N_ELMS * 2)) + r1 / 2;
                 HVX_VectorPair d0 = Q6_W_vshuff_VVR(p1, p0, -2);
                 o0[0]             = Q6_V_lo_W(d0);
@@ -861,7 +863,8 @@ int main(void) {
             const uint32_t n_rows_c    = nmp_cases[ci].n_rows;
             const uint32_t kv_rows_c   = nmp_cases[ci].kv_rows;
             const uint32_t Bc_c        = nmp_cases[ci].Bc;
-            const uint32_t n_use_c     = nmp_cases[ci].n_use;
+            // Pair scratch is sized for four workers on v73 and six on v75.
+            const uint32_t n_use_c     = MIN(nmp_cases[ci].n_use, (uint32_t) HTP_MAX_NHVX);
             const size_t   n_row_tiles = hmx_ceil_div(n_rows_c, 32);
             const size_t   n_rvec      = (hex_align_up(n_rows_c, 2) + 63u) >> 6;
             const size_t   p_elems     = (size_t) n_row_tiles * (Bc_c / 32) * 1024u;
@@ -1028,14 +1031,16 @@ int main(void) {
         void *   stripe_scratch = (void *) (V + 0x000000);
         __fp16 * vtcm_m_dst     = (__fp16 *) (V + 0x020000);
         size_t   chk_elems      = 0;
+        __fp16 * out_m_base     = NULL;
         // Force multi-stripe by giving 8 KiB scratch (16 rows * 256 cols = 8 KiB per stripe -> 4 stripes!)
         const uint32_t n_chk = fa_scan_compact_sparse_runs(
             NULL, 1u, &dq, &mt_s, 0, n_q, 0, nek1, Bc_s, 12u, 640u, FA_SPARSE_GAP_BRIDGE_BLK4,
-            stripe_scratch, 8192u, vtcm_m_dst, 65536u, 256u,
-            runs, c_rb, c_rows, &chk_elems);
+            stripe_scratch, 8192u, vtcm_m_dst, 65536u, NULL, 0u, 256u,
+            runs, c_rb, c_rows, &chk_elems, &out_m_base,
+            0u, NULL, NULL, NULL, NULL);
 
         int scan_errs = 0;
-        if (n_chk == 0u || chk_elems != (size_t) n_q * 256u) {
+        if (n_chk == 0u || chk_elems != (size_t) n_q * 256u || out_m_base != vtcm_m_dst) {
             scan_errs++;
         } else {
             // Reconstruct coverage bitmap and verify:
@@ -1049,7 +1054,7 @@ int main(void) {
                 if (re <= rb || (re - rb) > 12u || c_rows[ch] > Bc_s) {
                     scan_errs++;
                 }
-                __fp16 * ch_m = vtcm_m_dst + (size_t) ch * chk_elems;
+                __fp16 * ch_m = out_m_base + (size_t) ch * chk_elems;
                 for (uint32_t ri = rb; ri < re; ++ri) {
                     for (uint32_t k = 0; k < runs[ri].len; ++k) {
                         const uint32_t gc = runs[ri].start + k;
@@ -1087,17 +1092,52 @@ int main(void) {
                "sparse_scan_qsa", (unsigned) n_chk, n_chk ? (unsigned) c_rb[n_chk] : 0u, scan_errs);
         if (scan_errs != 0) fails++;
 
-        // 14b. All-(-inf) mask -> emits 1 dummy run [0, 4) with -inf mask
+        // 14b. DDR-spad overflow when n_chunks > vtcm_max_chunks (e.g. vtcm fits only 2 chunks, mask needs 6+)
+        static __fp16 ddr_m_overflow[64 * 16 * 256] __attribute__((aligned(128)));
+        __fp16 * out_ov_base = NULL;
+        const size_t two_chunk_bytes = 2u * (size_t) n_q * 256u * sizeof(__fp16);
+        const uint32_t n_chk_ov = fa_scan_compact_sparse_runs(
+            NULL, 1u, &dq, &mt_s, 0, n_q, 0, nek1, Bc_s, 6u, 640u, 0u,
+            stripe_scratch, 8192u, vtcm_m_dst, two_chunk_bytes,
+            ddr_m_overflow, sizeof(ddr_m_overflow), 256u,
+            runs, c_rb, c_rows, &chk_elems, &out_ov_base,
+            0u, NULL, NULL, NULL, NULL);
+        int ov_errs = (n_chk_ov <= 2u || out_ov_base != ddr_m_overflow) ? 1 : 0;
+        if (!ov_errs) {
+            for (uint32_t ch = 0; ch < n_chk_ov; ++ch) {
+                uint32_t col_off = 0;
+                const uint32_t rb = c_rb[ch], re = c_rb[ch + 1u];
+                __fp16 * ch_m = out_ov_base + (size_t) ch * chk_elems;
+                for (uint32_t ri = rb; ri < re; ++ri) {
+                    for (uint32_t k = 0; k < runs[ri].len; ++k) {
+                        const uint32_t gc = runs[ri].start + k;
+                        for (uint32_t r = 0; r < n_q; ++r) {
+                            uint16_t got;
+                            memcpy(&got, ch_m + (size_t) r * 256u + col_off + k, 2);
+                            if (got != ddr_qsa_mask[r * 1024 + gc]) ov_errs++;
+                        }
+                    }
+                    col_off += runs[ri].len;
+                }
+            }
+        }
+        printf("  %-20s | chunks=%u runs=%u errs=%d\n",
+               "sparse_scan_ddr_ov", (unsigned) n_chk_ov, n_chk_ov ? (unsigned) c_rb[n_chk_ov] : 0u, ov_errs);
+        if (ov_errs != 0) fails++;
+
+        // 14c. All-(-inf) mask -> emits 1 dummy run [0, 4) with -inf mask
         for (uint32_t r = 0; r < n_q; ++r) {
             for (uint32_t c = 0; c < nek1; ++c) {
                 ddr_qsa_mask[r * 1024 + c] = 0xfc00u;
             }
         }
+        out_m_base = NULL;
         const uint32_t n_chk_inf = fa_scan_compact_sparse_runs(
             NULL, 1u, &dq, &mt_s, 0, n_q, 0, nek1, Bc_s, 12u, 640u, FA_SPARSE_GAP_BRIDGE_BLK4,
-            stripe_scratch, 8192u, vtcm_m_dst, 65536u, 256u,
-            runs, c_rb, c_rows, &chk_elems);
-        int inf_errs = (n_chk_inf != 1u || c_rows[0] != 4u || runs[0].start != 0u || runs[0].len != 4u) ? 1 : 0;
+            stripe_scratch, 8192u, vtcm_m_dst, 65536u, NULL, 0u, 256u,
+            runs, c_rb, c_rows, &chk_elems, &out_m_base,
+            0u, NULL, NULL, NULL, NULL);
+        int inf_errs = (n_chk_inf != 1u || out_m_base != vtcm_m_dst || c_rows[0] != 4u || runs[0].start != 0u || runs[0].len != 4u) ? 1 : 0;
         for (uint32_t r = 0; r < n_q && !inf_errs; ++r) {
             for (uint32_t c = 0; c < 4u; ++c) {
                 uint16_t got;
@@ -1108,19 +1148,20 @@ int main(void) {
         printf("  %-20s | chunks=%u errs=%d\n", "sparse_scan_all_ninf", (unsigned) n_chk_inf, inf_errs);
         if (inf_errs != 0) fails++;
 
-        // 14c. Dense mask exceeding max_active_budget -> returns 0 cleanly (dense fallback)
+        // 14d. Dense mask exceeding max_active_budget -> returns 0 cleanly (dense fallback)
         memset(ddr_qsa_mask, 0, sizeof(ddr_qsa_mask));
         const uint32_t n_chk_dense = fa_scan_compact_sparse_runs(
             NULL, 1u, &dq, &mt_s, 0, n_q, 0, nek1, Bc_s, 12u, 640u, FA_SPARSE_GAP_BRIDGE_BLK4,
-            stripe_scratch, 8192u, vtcm_m_dst, 65536u, 256u,
-            runs, c_rb, c_rows, &chk_elems);
+            stripe_scratch, 8192u, vtcm_m_dst, 65536u, NULL, 0u, 256u,
+            runs, c_rb, c_rows, &chk_elems, &out_m_base,
+            0u, NULL, NULL, NULL, NULL);
         int dense_errs = (n_chk_dense != 0u) ? 1 : 0;
         printf("  %-20s | chunks=%u errs=%d\n", "sparse_scan_dense_fb", (unsigned) n_chk_dense, dense_errs);
         if (dense_errs != 0) fails++;
     }
 
     if (fails == 0) {
-        printf("test-fa-hmx-softmax-sim (arch=v%d): PASS (all 28 checks 0-ULP bit-exact!)\n", __HVX_ARCH__);
+        printf("test-fa-hmx-softmax-sim (arch=v%d): PASS (all 29 checks 0-ULP bit-exact!)\n", __HVX_ARCH__);
         return 0;
     }
     printf("test-fa-hmx-softmax-sim (arch=v%d): FAIL (%d checks failed)\n", __HVX_ARCH__, fails);
