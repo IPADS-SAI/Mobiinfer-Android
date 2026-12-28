@@ -686,6 +686,22 @@
     <string name="kv_cache_precision_tq4_hint">实验性 TurboQuant 4-bit 旋转 KV 量化（相比 F16 节省约 75% KV 内存）。适用于 head_dim 为 128 倍数的模型（如 Qwen4 / Qwen3.5 / MiniCPM5）。</string>
     <string name="kv_cache_precision_changed_toast">KV Cache 精度已切换为 %1$s（下次重载生效）</string>
 
+    <!-- Per-Message Diagnostics Footer -->
+    <string name="message_diagnostics_footer_title">消息诊断脚注</string>
+    <string name="message_diagnostics_footer_toggle">启用可展开的消息诊断脚注</string>
+    <string name="message_diagnostics_footer_description">在每条助手回复下方显示紧凑可展开的内存（NPU DMA-BUF + RSS）、KV 缓存与 n_ctx 诊断栏，并支持一键复制。立即生效，无需重载模型。默认关闭。</string>
+    <string name="message_diagnostics_footer_enabled_toast">已开启消息诊断脚注（立即生效）</string>
+    <string name="message_diagnostics_footer_disabled_toast">已关闭消息诊断脚注（立即生效）</string>
+    <string name="copy_diagnostics">复制诊断信息</string>
+    <string name="diagnostics_copied">已复制诊断信息</string>
+    <string name="diagnostics_copy_failed">无法复制诊断信息</string>
+    <string name="diag_footer_ram_delta">内存 +%1$s (NPU+RSS)</string>
+    <string name="diag_footer_rss_fallback">RSS %1$s</string>
+    <string name="diag_footer_avail">可用 %1$s</string>
+    <string name="diag_footer_context">上下文 %1$s / %2$s (%3$d%%)</string>
+    <string name="diag_footer_n_ctx">n_ctx %1$s</string>
+    <string name="diag_footer_n_ctx_clamped">n_ctx %1$s（请求 %2$s）</string>
+
     <!-- Share-sheet (ACTION_SEND) import -->
     <string name="share_text_imported_toast">已导入分享的文本内容</string>
     <string name="share_text_truncated_toast">分享的文本过长，已自动截断至安全上限</string>

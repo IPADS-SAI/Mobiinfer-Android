@@ -7,6 +7,7 @@ import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
 import com.google.android.material.textfield.TextInputEditText
+import com.mobiinfer.demo.diagnostics.MessageDiagnosticsSnapshot
 import com.mobiinfer.demo.imagegen.ImageTool
 import com.mobiinfer.demo.tools.AgentToolsCoordinator
 import com.mobiinfer.demo.tools.AgentToolsEngine
@@ -121,6 +122,7 @@ internal class ChatPromptExecutionCoordinator(
         text: String,
         status: String?,
         metrics: InferenceMetrics? = null,
+        diagnostics: MessageDiagnosticsSnapshot? = null,
         excludeUserFromHistory: Boolean = false,
         submit: Boolean = true,
     ) {
@@ -135,7 +137,13 @@ internal class ChatPromptExecutionCoordinator(
         chatAdapter.clearActiveAiMessage()
         val index = messages.indexOfFirst { it.id == id }
         val current = messages.getOrNull(index) as? ChatMessage.AiMessage ?: return
-        messages[index] = current.copy(text = text, isGenerating = false, metrics = metrics, status = status)
+        messages[index] = current.copy(
+            text = text,
+            isGenerating = false,
+            metrics = metrics,
+            status = status,
+            diagnostics = diagnostics,
+        )
         if (submit && !activity.isDestroyed && !activity.isFinishing) {
             scrollAnchorController.submitCompletedStreamList(messages.toList())
         }
@@ -278,6 +286,7 @@ internal class ChatPromptExecutionCoordinator(
             val engine = engineProvider()
             val response = StringBuilder()
             var metrics: InferenceMetrics? = null
+            var diagnostics: MessageDiagnosticsSnapshot? = null
             var status: String? = null
             var excludeUserFromHistory = false
             var imageCall: ImageTool.Call? = null
@@ -435,6 +444,7 @@ internal class ChatPromptExecutionCoordinator(
                     contextFoldSavedTokens = savedFoldTokens,
                 )
                 val truncation = engine.lastGenerationTruncationInfo()
+                diagnostics = captureMessageDiagnostics(engine, metrics, truncation)
                 val (truncationStatus, truncationNotice) =
                     ChatStreamErrorFormatter.formatTruncationNotices(activity, truncation)
                 status = truncationStatus
@@ -468,6 +478,8 @@ internal class ChatPromptExecutionCoordinator(
                         contextLimitTokens = finalStats.contextLimitTokens.takeIf { it > 0 } ?: statsSnapshot.contextLimitTokens.takeIf { it > 0 },
                         contextFoldSavedTokens = finalFoldSaved,
                     )
+                    val finalTruncation = engine.lastGenerationTruncationInfo()
+                    diagnostics = captureMessageDiagnostics(engine, metrics, finalTruncation)
                 }
             } catch (e: CancellationException) {
                 status = activity.getString(R.string.reply_stopped)
@@ -485,11 +497,12 @@ internal class ChatPromptExecutionCoordinator(
                     generationJob = null
                     val visible = (messages.firstOrNull { it.id == aiMsgId } as? ChatMessage.AiMessage)?.text.orEmpty()
                     finishActiveReply(
-                        aiMsgId,
-                        visible,
-                        status,
-                        metrics,
-                        excludeUserFromHistory,
+                        id = aiMsgId,
+                        text = visible,
+                        status = status,
+                        metrics = metrics,
+                        diagnostics = diagnostics,
+                        excludeUserFromHistory = excludeUserFromHistory,
                     )
                     onPersistConversation()
                     if (!activity.isDestroyed && !activity.isFinishing) {
@@ -590,5 +603,29 @@ internal class ChatPromptExecutionCoordinator(
         if (outcome is AgentToolsEngine.LoopOutcome.Completed) {
             setAiText(aiMsgId, AgentToolsProtocol.stripToolCalls(outcome.finalRawOutput))
         }
+    }
+
+    private suspend fun captureMessageDiagnostics(
+        engine: LlamaEngine,
+        metrics: InferenceMetrics?,
+        truncation: ContextTruncationInfo?,
+    ): MessageDiagnosticsSnapshot = withContext(Dispatchers.IO) {
+        val postMemAvailMb = MessageDiagnosticsSnapshot.readProcMemAvailableMb()
+        val peakVmHwmMb = BenchmarkReport.readPeakRamMb()
+        MessageDiagnosticsSnapshot.fromTurn(
+            requestDiag = engine.lastRequestDiagnostics(),
+            metrics = metrics,
+            truncation = truncation,
+            preLoadMemAvailableMb = engine.getPreLoadMemAvailableMb(),
+            postTurnMemAvailableMb = postMemAvailMb,
+            peakVmHwmMb = peakVmHwmMb,
+            requestedContextSize = engine.getLoadedRequestedContextSize() ?: 0,
+            effectiveContextSize = engine.currentLoadedContextSize,
+            kvPagedActive = engine.isLoadedKvPaged(),
+            pressureTierFallback = engine.getLastPressureTier(),
+            modelIdFallback = engine.getLoadedModelId()
+                ?: LlamaEngine.getSelectedModel(activity.applicationContext).id,
+            backendFallback = engine.getLoadedBackendLabel(),
+        )
     }
 }

@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.Build
 import android.util.Log
 import androidx.annotation.Keep
+import com.mobiinfer.demo.diagnostics.MessageDiagnosticsSnapshot
 import com.mobiinfer.demo.diagnostics.RequestDiagnostics
 import com.mobiinfer.demo.diagnostics.RequestDiagnosticsFormatter
 import com.mobiinfer.demo.diagnostics.ServerRequestDiagnostics
@@ -725,6 +726,10 @@ class LlamaEngine private constructor(
     private var loadedContextSize = 0
     @Volatile
     private var loadedRequestedContextSize = 0
+    @Volatile
+    private var preLoadMemAvailableMb: Int? = null
+    @Volatile
+    private var lastPressureTier: Int = 0
 
     private val pressureController: MemoryPressureController by lazy {
         MemoryPressureController(
@@ -737,6 +742,9 @@ class LlamaEngine private constructor(
             loadedContextSize = { loadedContextSize },
             nativePressureStep = { lowMb, highMb, needMb, cooldownMs, requestedAtMs ->
                 nativePressureStep(lowMb, highMb, needMb, cooldownMs, requestedAtMs).also { raw ->
+                    if (raw.size >= 10 && raw[0] == 1L) {
+                        lastPressureTier = raw[9].toInt().coerceAtLeast(0)
+                    }
                     lifecycleTracker.observePressureStep(
                         lowMb = lowMb,
                         highMb = highMb,
@@ -1301,6 +1309,8 @@ class LlamaEngine private constructor(
                 setSamplingTemperatureNative(getSamplingTemperature(context))
                 syncResidualProjectionForModelLocked(modelInfo)
                 ModelPrefsStore.syncKvCachePrecisionPrefFile(context)
+                lastPressureTier = 0
+                preLoadMemAvailableMb = MessageDiagnosticsSnapshot.readProcMemAvailableMb()
                 withNativeTimeout("load model", LOAD_TIMEOUT_SECONDS) {
                     load(pathToModel, expertsPath, effectiveBudgetMb, requestedContextSize)
                 }.let {
@@ -1449,6 +1459,8 @@ class LlamaEngine private constructor(
                 loadedRequestedContextSize = 0
                 loadedMemoryBudgetMb = 0
                 loadedKvPaged = false
+                preLoadMemAvailableMb = null
+                lastPressureTier = 0
                 loadedDraftFamily = null
                 _mmprojLoaded = false
                 loadedModelIsMoe = false
@@ -1951,6 +1963,8 @@ class LlamaEngine private constructor(
         loadedDraftFamily = null
         loadedContextSize = 0
         loadedRequestedContextSize = 0
+        preLoadMemAvailableMb = null
+        lastPressureTier = 0
     }
 
     fun sendUserPrompt(
@@ -1988,6 +2002,14 @@ class LlamaEngine private constructor(
     fun getLoadedRequestedContextSize(): Int? = loadedRequestedContextSize.takeIf { it > 0 }
     fun getLoadedElasticResize(): Boolean? = if (loadedMemoryBudgetMb > 0) loadedElasticResize else null
     fun getLoadedMemoryBudgetMb(): Int? = loadedMemoryBudgetMb.takeIf { it > 0 }
+    fun getPreLoadMemAvailableMb(): Int? = preLoadMemAvailableMb
+    fun isLoadedKvPaged(): Boolean = loadedKvPaged
+    fun getLastPressureTier(): Int = lastPressureTier
+    fun getLoadedModelId(): String? = loadedModelId
+    fun getLoadedBackendLabel(): String =
+        loadedBackendDescription.ifBlank {
+            loadedBackend?.name ?: getActiveBackendDescription().ifBlank { getActiveBackend().name }
+        }
 
     /** Signals MainActivity to re-apply system prompt and restore chat history on return. */
     fun markSettingsChatSetupPending() {
@@ -2177,6 +2199,8 @@ class LlamaEngine private constructor(
             lifecycleTracker.recordModelUnloaded("unload_model")
             loadedBackend = null
             loadedBackendDescription = ""
+            preLoadMemAvailableMb = null
+            lastPressureTier = 0
             _state.value = LlamaState.Initialized
             RuntimeLogBuffer.log("model", "Unloaded model")
             Log.i(TAG, "Model unloaded")
@@ -2188,6 +2212,8 @@ class LlamaEngine private constructor(
         loadedModelId = null
         loadedBackend = null
         loadedBackendDescription = ""
+        preLoadMemAvailableMb = null
+        lastPressureTier = 0
         _mmprojLoaded = false
         resetServerFirstStateLocked()
         _readyForSystemPrompt = false
@@ -2222,6 +2248,8 @@ class LlamaEngine private constructor(
                 unload()
                 loadedBackend = null
                 loadedBackendDescription = ""
+                preLoadMemAvailableMb = null
+                lastPressureTier = 0
                 _state.value = LlamaState.Initialized
                 Log.i(TAG, "Model unloaded!")
             }
@@ -2241,6 +2269,8 @@ class LlamaEngine private constructor(
                 loadedModelId = null
                 loadedBackend = null
                 loadedBackendDescription = ""
+                preLoadMemAvailableMb = null
+                lastPressureTier = 0
                 _mmprojLoaded = false
             }
             else -> {

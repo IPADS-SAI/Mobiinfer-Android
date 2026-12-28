@@ -228,6 +228,76 @@
         android:alpha="0.72"
         android:visibility="gone" />
 
+    <!-- Optional expandable per-message diagnostics footer (default OFF in Settings) -->
+    <LinearLayout
+        android:id="@+id/layout_diagnostics_footer"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginStart="12dp"
+        android:layout_marginTop="4dp"
+        android:layout_marginEnd="48dp"
+        android:orientation="vertical"
+        android:visibility="gone">
+
+        <TextView
+            android:id="@+id/tv_diagnostics_summary"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:background="@drawable/bg_monitor_status_pill"
+            android:clickable="true"
+            android:focusable="true"
+            android:fontFamily="monospace"
+            android:paddingHorizontal="8dp"
+            android:paddingVertical="3dp"
+            android:textColor="?attr/colorOnSurfaceVariant"
+            android:textSize="10.5sp"
+            android:alpha="0.82"
+            android:lineSpacingExtra="1dp" />
+
+        <LinearLayout
+            android:id="@+id/layout_diagnostics_details"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:background="@drawable/bg_monitor_status_pill"
+            android:orientation="vertical"
+            android:padding="8dp"
+            android:visibility="gone">
+
+            <TextView
+                android:id="@+id/tv_diagnostics_details"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:fontFamily="monospace"
+                android:lineSpacingExtra="2dp"
+                android:textColor="?attr/colorOnSurfaceVariant"
+                android:textIsSelectable="true"
+                android:textSize="10.5sp"
+                android:alpha="0.88" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btn_copy_diagnostics"
+                style="@style/Widget.Material3.Button.TextButton"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:minWidth="0dp"
+                android:minHeight="32dp"
+                android:paddingStart="6dp"
+                android:paddingTop="2dp"
+                android:paddingEnd="8dp"
+                android:paddingBottom="2dp"
+                android:text="@string/copy_diagnostics"
+                android:textColor="?attr/colorPrimary"
+                android:textSize="11.5sp"
+                app:icon="@drawable/ic_copy"
+                app:iconGravity="textStart"
+                app:iconPadding="4dp"
+                app:iconSize="14dp"
+                app:iconTint="?attr/colorPrimary" />
+        </LinearLayout>
+    </LinearLayout>
+
     <LinearLayout
         android:id="@+id/layout_ai_actions"
         android:layout_width="wrap_content"

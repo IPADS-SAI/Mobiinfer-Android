@@ -28,6 +28,7 @@ import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.color.MaterialColors
 import com.google.android.material.progressindicator.LinearProgressIndicator
+import com.mobiinfer.demo.diagnostics.MessageDiagnosticsSnapshot
 import io.noties.markwon.Markwon
 import io.noties.markwon.ext.tables.TablePlugin
 import java.util.concurrent.Executors
@@ -72,6 +73,35 @@ class ChatAdapter(
                 else -> null
             }
         }
+
+        /**
+         * Prunes stale expanded-footer IDs whenever the submitted message list changes
+         * (New Chat, conversation switch, or message removal), preventing recycled
+         * relative IDs (e.g. `id = 2L`) from rendering pre-expanded on fresh turns.
+         */
+        internal fun pruneExpandedDiagnosticsIds(
+            expandedIds: MutableSet<Long>,
+            previousList: List<ChatMessage>,
+            currentList: List<ChatMessage>,
+        ) {
+            if (expandedIds.isEmpty()) return
+            val prevDiagById = HashMap<Long, MessageDiagnosticsSnapshot?>(previousList.size)
+            for (item in previousList) {
+                if (item is ChatMessage.AiMessage) {
+                    prevDiagById[item.id] = item.diagnostics
+                }
+            }
+            val liveIds = HashSet<Long>(currentList.size)
+            for (item in currentList) {
+                if (item is ChatMessage.AiMessage && item.diagnostics != null) {
+                    val prevDiag = prevDiagById[item.id]
+                    if (prevDiag == null || prevDiag == item.diagnostics) {
+                        liveIds.add(item.id)
+                    }
+                }
+            }
+            expandedIds.retainAll(liveIds)
+        }
         // Decoded results are cached by path: ListAdapter rebinds every time the
         // list is submitted, and re-decoding a 1-2 MB PNG on the main thread on
         // each pass would stutter while the next image streams in.
@@ -103,6 +133,8 @@ class ChatAdapter(
     private var onCopyResponse: ((String) -> Unit)? = null
     private var onImageErrorClick: ((String) -> Unit)? = null
     private var onImageReseed: ((Long) -> Unit)? = null
+    private var showMessageDiagnostics: Boolean = false
+    private val expandedDiagnosticsIds = HashSet<Long>()
 
     private var activeAiHolder: AiMessageViewHolder? = null
     private var activeAiId: Long = -1L
@@ -170,6 +202,22 @@ class ChatAdapter(
     /** Draw the same prompt again under a fresh seed, as a new row. */
     fun setOnImageReseed(listener: (Long) -> Unit) {
         onImageReseed = listener
+    }
+
+    /** Live toggle for the optional expandable per-message diagnostics footer. */
+    fun setShowMessageDiagnostics(enabled: Boolean) {
+        if (showMessageDiagnostics == enabled) return
+        showMessageDiagnostics = enabled
+        if (!enabled) {
+            expandedDiagnosticsIds.clear()
+        }
+        val items = currentList
+        for (i in items.indices) {
+            val item = items[i]
+            if (item is ChatMessage.AiMessage && item.diagnostics != null) {
+                notifyItemChanged(i)
+            }
+        }
     }
 
     fun setActiveAiMessage(id: Long) {
@@ -463,9 +511,18 @@ class ChatAdapter(
         }
     }
 
+    override fun onCurrentListChanged(
+        previousList: MutableList<ChatMessage>,
+        currentList: MutableList<ChatMessage>,
+    ) {
+        super.onCurrentListChanged(previousList, currentList)
+        pruneExpandedDiagnosticsIds(expandedDiagnosticsIds, previousList, currentList)
+    }
+
     override fun onDetachedFromRecyclerView(recyclerView: RecyclerView) {
         super.onDetachedFromRecyclerView(recyclerView)
         clearActiveAiMessage()
+        expandedDiagnosticsIds.clear()
         activeDownloadHolder = null
         activeImageHolder = null
         activeImageId = -1L
@@ -847,6 +904,11 @@ class ChatAdapter(
         private val tvPendingTail: TextView = itemView.findViewById(R.id.tv_ai_pending_tail)
         private val tvStatus: TextView = itemView.findViewById(R.id.tv_ai_status)
         private val tvMetrics: TextView = itemView.findViewById(R.id.tv_ai_metrics)
+        private val layoutDiagnosticsFooter: View = itemView.findViewById(R.id.layout_diagnostics_footer)
+        private val tvDiagnosticsSummary: TextView = itemView.findViewById(R.id.tv_diagnostics_summary)
+        private val layoutDiagnosticsDetails: View = itemView.findViewById(R.id.layout_diagnostics_details)
+        private val tvDiagnosticsDetails: TextView = itemView.findViewById(R.id.tv_diagnostics_details)
+        private val btnCopyDiagnostics: MaterialButton = itemView.findViewById(R.id.btn_copy_diagnostics)
         private val layoutActions: View = itemView.findViewById(R.id.layout_ai_actions)
         private val btnCopyResponse: MaterialButton = itemView.findViewById(R.id.btn_copy_response)
         private val btnCopyCode: MaterialButton = itemView.findViewById(R.id.btn_copy_code)
@@ -905,6 +967,7 @@ class ChatAdapter(
                 lastCodeBlockSource = null
                 lastExtractedCodeBlocks = emptyList()
                 clearCopyActions()
+                clearDiagnosticsFooter()
                 return
             }
             tvAiModel.text = modelNameOrNull(itemView).orEmpty()
@@ -1006,6 +1069,7 @@ class ChatAdapter(
             } else {
                 tvMetrics.visibility = View.GONE
             }
+            bindDiagnosticsFooter(item)
             btnStop.visibility = if (item.isGenerating && !item.isLoadingPlaceholder) View.VISIBLE else View.GONE
             btnStop.setOnClickListener {
                 onStopClick?.invoke()
@@ -1034,6 +1098,7 @@ class ChatAdapter(
             lastCodeBlockSource = null
             lastExtractedCodeBlocks = emptyList()
             clearCopyActions()
+            clearDiagnosticsFooter()
             tvText.text = ""
             tvText.visibility = View.VISIBLE
             prefillStatus.visibility = View.VISIBLE
@@ -1081,6 +1146,7 @@ class ChatAdapter(
             tvPrefillStatus.animate().cancel()
             tvPrefillStatus.alpha = 1f
             clearCopyActions()
+            clearDiagnosticsFooter()
             if (lastRenderedWithTables) {
                 unscheduleTableRows(tvText)
             }
@@ -1244,6 +1310,75 @@ class ChatAdapter(
             btnCopyCode.setOnClickListener(null)
         }
 
+        private fun clearDiagnosticsFooter() {
+            layoutDiagnosticsFooter.visibility = View.GONE
+            layoutDiagnosticsDetails.visibility = View.GONE
+            tvDiagnosticsSummary.text = ""
+            tvDiagnosticsSummary.setOnClickListener(null)
+            tvDiagnosticsDetails.text = ""
+            btnCopyDiagnostics.setOnClickListener(null)
+        }
+
+        private fun bindDiagnosticsFooter(item: ChatMessage.AiMessage) {
+            val diag = item.diagnostics
+            if (!showMessageDiagnostics || item.isGenerating || diag == null) {
+                clearDiagnosticsFooter()
+                return
+            }
+            val ctx = itemView.context
+            val labels = MessageDiagnosticsSnapshot.SummaryLabels(
+                separator = ctx.getString(R.string.metric_separator),
+                formatRamDelta = { size -> ctx.getString(R.string.diag_footer_ram_delta, size) },
+                formatRssFallback = { size -> ctx.getString(R.string.diag_footer_rss_fallback, size) },
+                formatAvail = { size -> ctx.getString(R.string.diag_footer_avail, size) },
+                formatContext = { used, cap, pct ->
+                    ctx.getString(R.string.diag_footer_context, used, cap, pct)
+                },
+                formatNCtx = { eff -> ctx.getString(R.string.diag_footer_n_ctx, eff) },
+                formatNCtxClamped = { eff, req ->
+                    ctx.getString(R.string.diag_footer_n_ctx_clamped, eff, req)
+                },
+            )
+            fun renderExpandedState(expanded: Boolean) {
+                tvDiagnosticsSummary.text = MessageDiagnosticsSnapshot.formatCollapsedSummary(
+                    snapshot = diag,
+                    labels = labels,
+                    expanded = expanded,
+                )
+                if (expanded) {
+                    tvDiagnosticsDetails.text = MessageDiagnosticsSnapshot.formatExpandedDetails(diag)
+                    layoutDiagnosticsDetails.visibility = View.VISIBLE
+                } else {
+                    layoutDiagnosticsDetails.visibility = View.GONE
+                }
+            }
+            layoutDiagnosticsFooter.visibility = View.VISIBLE
+            renderExpandedState(expandedDiagnosticsIds.contains(item.id))
+            tvDiagnosticsSummary.setOnClickListener {
+                val nowExpanded = if (expandedDiagnosticsIds.contains(item.id)) {
+                    expandedDiagnosticsIds.remove(item.id)
+                    false
+                } else {
+                    expandedDiagnosticsIds.add(item.id)
+                    true
+                }
+                renderExpandedState(nowExpanded)
+            }
+            btnCopyDiagnostics.setOnClickListener {
+                val payload = MessageDiagnosticsSnapshot.formatClipboardDiagnostics(diag)
+                val toastRes = try {
+                    val clipboard = checkNotNull(ctx.getSystemService(ClipboardManager::class.java))
+                    clipboard.setPrimaryClip(
+                        ClipData.newPlainText(ctx.getString(R.string.copy_diagnostics), payload)
+                    )
+                    R.string.diagnostics_copied
+                } catch (_: RuntimeException) {
+                    R.string.diagnostics_copy_failed
+                }
+                Toast.makeText(ctx, toastRes, Toast.LENGTH_SHORT).show()
+            }
+        }
+
         private fun updateCopyActions(normalizedDisplay: String?, isGenerating: Boolean) {
             // Keep the action row hidden while streaming so token updates never
             // cause RecyclerView height jitter or re-layout mid-generation.
@@ -1351,7 +1486,9 @@ class ChatAdapter(
                             oldItem.isLoadingPlaceholder == newItem.isLoadingPlaceholder &&
                             oldItem.waitingForImage == newItem.waitingForImage &&
                             oldItem.status == newItem.status &&
-                            (oldItem.isGenerating || (oldItem.text == newItem.text && oldItem.metrics == newItem.metrics))
+                            (oldItem.isGenerating || (oldItem.text == newItem.text &&
+                                    oldItem.metrics == newItem.metrics &&
+                                    oldItem.diagnostics == newItem.diagnostics))
                 oldItem is ChatMessage.WelcomeCard && newItem is ChatMessage.WelcomeCard ->
                     oldItem.isTextOnly == newItem.isTextOnly &&
                             oldItem.isImageMode == newItem.isImageMode

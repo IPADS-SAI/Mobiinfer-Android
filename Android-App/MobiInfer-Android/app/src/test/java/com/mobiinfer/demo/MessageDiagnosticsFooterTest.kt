@@ -1,0 +1,329 @@
+package com.mobiinfer.demo
+
+import android.content.SharedPreferences
+import com.mobiinfer.demo.diagnostics.ExecutionPath
+import com.mobiinfer.demo.diagnostics.LifecycleDelta
+import com.mobiinfer.demo.diagnostics.MessageDiagnosticsSnapshot
+import com.mobiinfer.demo.diagnostics.RequestDiagnostics
+import com.mobiinfer.demo.diagnostics.RequestDiagnosticsFormatter
+import com.mobiinfer.demo.diagnostics.RequestOutcome
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class MessageDiagnosticsFooterTest {
+
+    private class FakeSharedPreferences : SharedPreferences {
+        val data = LinkedHashMap<String, Any?>()
+
+        override fun getAll(): MutableMap<String, *> = LinkedHashMap(data)
+        override fun getString(key: String?, defValue: String?): String? =
+            if (key != null && data.containsKey(key)) data[key] as? String else defValue
+        @Suppress("UNCHECKED_CAST")
+        override fun getStringSet(key: String?, defValues: MutableSet<String>?): MutableSet<String>? =
+            if (key != null && data.containsKey(key)) data[key] as? MutableSet<String> else defValues
+        override fun getInt(key: String?, defValue: Int): Int =
+            if (key != null && data.containsKey(key)) (data[key] as? Int) ?: defValue else defValue
+        override fun getLong(key: String?, defValue: Long): Long =
+            if (key != null && data.containsKey(key)) (data[key] as? Long) ?: defValue else defValue
+        override fun getFloat(key: String?, defValue: Float): Float =
+            if (key != null && data.containsKey(key)) (data[key] as? Float) ?: defValue else defValue
+        override fun getBoolean(key: String?, defValue: Boolean): Boolean =
+            if (key != null && data.containsKey(key)) (data[key] as? Boolean) ?: defValue else defValue
+        override fun contains(key: String?): Boolean = key != null && data.containsKey(key)
+        override fun edit(): SharedPreferences.Editor = EditorImpl()
+        override fun registerOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) {}
+        override fun unregisterOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) {}
+
+        private inner class EditorImpl : SharedPreferences.Editor {
+            private val updates = LinkedHashMap<String, Any?>()
+            private val removals = LinkedHashSet<String>()
+            private var clearAll = false
+
+            override fun putString(key: String?, value: String?): SharedPreferences.Editor = apply {
+                if (key != null) if (value == null) removals += key else updates[key] = value
+            }
+            override fun putStringSet(key: String?, values: MutableSet<String>?): SharedPreferences.Editor = apply {
+                if (key != null) if (values == null) removals += key else updates[key] = LinkedHashSet(values)
+            }
+            override fun putInt(key: String?, value: Int): SharedPreferences.Editor = apply {
+                if (key != null) updates[key] = value
+            }
+            override fun putLong(key: String?, value: Long): SharedPreferences.Editor = apply {
+                if (key != null) updates[key] = value
+            }
+            override fun putFloat(key: String?, value: Float): SharedPreferences.Editor = apply {
+                if (key != null) updates[key] = value
+            }
+            override fun putBoolean(key: String?, value: Boolean): SharedPreferences.Editor = apply {
+                if (key != null) updates[key] = value
+            }
+            override fun remove(key: String?): SharedPreferences.Editor = apply {
+                if (key != null) {
+                    removals += key
+                    updates.remove(key)
+                }
+            }
+            override fun clear(): SharedPreferences.Editor = apply {
+                clearAll = true
+                updates.clear()
+                removals.clear()
+            }
+            override fun commit(): Boolean {
+                apply()
+                return true
+            }
+            override fun apply() {
+                if (clearAll) data.clear()
+                for (k in removals) data.remove(k)
+                data.putAll(updates)
+            }
+        }
+    }
+
+    @Test
+    fun modelPrefsStore_defaultOffAndLiveToggleNeverTriggersRuntimeReload() {
+        assertEquals(
+            "message_diagnostics_footer_enabled",
+            ModelPrefsStore.KEY_MESSAGE_DIAGNOSTICS_FOOTER_ENABLED,
+        )
+        val prefs = FakeSharedPreferences()
+        assertFalse(ModelPrefsStore.isMessageDiagnosticsFooterEnabled(prefs))
+        assertFalse(ModelPrefsStore.consumeRuntimeReloadPending(prefs))
+
+        ModelPrefsStore.setMessageDiagnosticsFooterEnabled(prefs, true)
+        assertTrue(ModelPrefsStore.isMessageDiagnosticsFooterEnabled(prefs))
+        assertFalse(
+            "Enabling diagnostics footer must NOT mark KEY_RUNTIME_RELOAD",
+            prefs.getBoolean(ModelPrefsStore.KEY_RUNTIME_RELOAD, false),
+        )
+
+        ModelPrefsStore.setMessageDiagnosticsFooterEnabled(prefs, false)
+        assertFalse(ModelPrefsStore.isMessageDiagnosticsFooterEnabled(prefs))
+        assertFalse(
+            "Disabling diagnostics footer must NOT mark KEY_RUNTIME_RELOAD",
+            prefs.getBoolean(ModelPrefsStore.KEY_RUNTIME_RELOAD, false),
+        )
+    }
+
+    @Test
+    fun parseProcMemAvailableMb_handlesTypicalAndEdgeInputs() {
+        val sample = """
+            MemTotal:       15884288 kB
+            MemFree:          420100 kB
+            MemAvailable:    5662310 kB
+            Buffers:           12340 kB
+        """.trimIndent()
+        assertEquals(5529, MessageDiagnosticsSnapshot.parseProcMemAvailableMb(sample))
+        assertEquals(1, MessageDiagnosticsSnapshot.parseProcMemAvailableMb("MemAvailable: 512 kB\n"))
+        assertNull(MessageDiagnosticsSnapshot.parseProcMemAvailableMb(""))
+        assertNull(MessageDiagnosticsSnapshot.parseProcMemAvailableMb("MemTotal: 16000000 kB\n"))
+        assertNull(MessageDiagnosticsSnapshot.parseProcMemAvailableMb("MemAvailable: 0 kB\n"))
+        assertNull(MessageDiagnosticsSnapshot.parseProcMemAvailableMb("MemAvailable: invalid kB\n"))
+    }
+
+    @Test
+    fun computeRamDeltaMb_capturesNpuDeltaAndHandlesMissingBaseline() {
+        assertEquals(7987, MessageDiagnosticsSnapshot.computeRamDeltaMb(13517, 5530))
+        assertEquals(0, MessageDiagnosticsSnapshot.computeRamDeltaMb(5000, 6200))
+        assertNull(MessageDiagnosticsSnapshot.computeRamDeltaMb(null, 5530))
+        assertNull(MessageDiagnosticsSnapshot.computeRamDeltaMb(13517, null))
+        assertNull(MessageDiagnosticsSnapshot.computeRamDeltaMb(0, 5530))
+        assertNull(MessageDiagnosticsSnapshot.computeRamDeltaMb(13517, -1))
+    }
+
+    @Test
+    fun formatCollapsedSummary_showsNpuRamDeltaCompactTokensAndClampedNCtx() {
+        val full = MessageDiagnosticsSnapshot(
+            ramDeltaMb = 7987, // 7.8 GB
+            sysMemAvailableMb = 5530, // 5.4 GB
+            peakVmHwmMb = 1638, // 1.6 GB
+            kvUsedTokens = 6400,
+            kvCapacityTokens = 32768,
+            requestedContextSize = 32768,
+            effectiveContextSize = 32768,
+        )
+        assertEquals(
+            "RAM +7.8 GB (NPU+RSS) · Avail 5.4 GB · Context 6.4K / 32K (20%) · n_ctx 32,768 ▾",
+            MessageDiagnosticsSnapshot.formatCollapsedSummary(full, expanded = false),
+        )
+        assertEquals(
+            "RAM +7.8 GB (NPU+RSS) · Avail 5.4 GB · Context 6.4K / 32K (20%) · n_ctx 32,768 ▴",
+            MessageDiagnosticsSnapshot.formatCollapsedSummary(full, expanded = true),
+        )
+
+        val clamped = full.copy(requestedContextSize = 65536, effectiveContextSize = 32768)
+        assertTrue(
+            MessageDiagnosticsSnapshot.formatCollapsedSummary(clamped)
+                .contains("n_ctx 32,768 (req 65,536)"),
+        )
+    }
+
+    @Test
+    fun formatCollapsedSummary_fallsBackToRssWhenRamDeltaMissingOrZero() {
+        val noBaseline = MessageDiagnosticsSnapshot(
+            ramDeltaMb = null,
+            sysMemAvailableMb = 5530,
+            peakVmHwmMb = 1638,
+            kvUsedTokens = 512,
+            kvCapacityTokens = 4096,
+            requestedContextSize = 4096,
+            effectiveContextSize = 4096,
+        )
+        val summaryNoBaseline = MessageDiagnosticsSnapshot.formatCollapsedSummary(noBaseline)
+        assertTrue(summaryNoBaseline.startsWith("RSS 1.6 GB · Avail 5.4 GB"))
+        assertFalse("Must never show +0.0 GB", summaryNoBaseline.contains("+0"))
+
+        val zeroDelta = noBaseline.copy(ramDeltaMb = 0)
+        val summaryZeroDelta = MessageDiagnosticsSnapshot.formatCollapsedSummary(zeroDelta)
+        assertTrue(summaryZeroDelta.startsWith("RSS 1.6 GB · Avail 5.4 GB"))
+        assertFalse("Must never show +0.0 GB", summaryZeroDelta.contains("+0"))
+    }
+
+    @Test
+    fun compactTokensAndPercentClamping_handleBoundaryValues() {
+        assertEquals("0", MessageDiagnosticsSnapshot.formatCompactTokens(0))
+        assertEquals("512", MessageDiagnosticsSnapshot.formatCompactTokens(512))
+        assertEquals("1K", MessageDiagnosticsSnapshot.formatCompactTokens(1000))
+        assertEquals("1K", MessageDiagnosticsSnapshot.formatCompactTokens(1024))
+        assertEquals("6.4K", MessageDiagnosticsSnapshot.formatCompactTokens(6400))
+        assertEquals("16K", MessageDiagnosticsSnapshot.formatCompactTokens(16384))
+        assertEquals("32K", MessageDiagnosticsSnapshot.formatCompactTokens(32768))
+        assertEquals("128K", MessageDiagnosticsSnapshot.formatCompactTokens(131072))
+        assertEquals("1M", MessageDiagnosticsSnapshot.formatCompactTokens(1048576))
+
+        assertEquals(0, MessageDiagnosticsSnapshot.computeContextUsagePercent(100, 0))
+        assertEquals(0, MessageDiagnosticsSnapshot.computeContextUsagePercent(-5, 4096))
+        assertEquals(20, MessageDiagnosticsSnapshot.computeContextUsagePercent(6400, 32768))
+        assertEquals(100, MessageDiagnosticsSnapshot.computeContextUsagePercent(40000, 32768))
+    }
+
+    @Test
+    fun fromTurn_fallsBackWhenServerDiagnosticsOmitKvFieldsAndPreservesDetails() {
+        val rawJson = """
+            {
+              "prompt_tokens_total": 1200,
+              "cached_tokens": 800,
+              "eval_tokens": 400,
+              "predicted_tokens": 150,
+              "prefill_ms": 320.5,
+              "ttft_ms": 345.0,
+              "decode_ms": 2100.0,
+              "kv_used_tokens": 0,
+              "kv_capacity_tokens": 0,
+              "kv_offload_mode": "streaming",
+              "kv_type_k": "q8_0",
+              "kv_type_v": "q8_0",
+              "pressure_tier": 2
+            }
+        """.trimIndent()
+        val parsed = RequestDiagnosticsFormatter.parseNativeDiagnosticsJson(rawJson)!!
+        assertEquals("q8_0", parsed.kvTypeK)
+        assertEquals("q8_0", parsed.kvTypeV)
+        assertEquals(2, parsed.pressureTier)
+
+        val assembled = RequestDiagnosticsFormatter.assemble(
+            requestSeq = 7L,
+            path = ExecutionPath.SERVER_FIRST,
+            outcome = RequestOutcome.OK,
+            modelId = "qwen4-35b-a3b",
+            backend = "HTP-v85",
+            serverDiag = parsed,
+            contextLimit = 0,
+            lifecycle = LifecycleDelta(pressureEvicted = true),
+        )
+        // Simulate omitted kv fields in assembled diagnostics
+        val diagWithoutKv = assembled.copy(kvUsedTokens = 0, kvCapacityTokens = 0)
+
+        val snapshot = MessageDiagnosticsSnapshot.fromTurn(
+            requestDiag = diagWithoutKv,
+            metrics = InferenceMetrics(
+                imageProcessingMs = null,
+                prefillTokensPerSecond = 1248.0,
+                decodeTokensPerSecond = 71.4,
+                totalMs = 2445L,
+                prefillTokens = 1200,
+                decodeTokens = 150,
+            ),
+            truncation = ContextTruncationInfo(TruncationReason.NONE),
+            preLoadMemAvailableMb = 12000,
+            postTurnMemAvailableMb = 4800,
+            peakVmHwmMb = 1800,
+            requestedContextSize = 65536,
+            effectiveContextSize = 32768,
+            kvPagedActive = true,
+            pressureTierFallback = 1,
+            modelIdFallback = "fallback-model",
+            backendFallback = "fallback-backend",
+        )
+
+        assertEquals(7200, snapshot.ramDeltaMb)
+        assertEquals(4800, snapshot.sysMemAvailableMb)
+        assertEquals(1800, snapshot.peakVmHwmMb)
+        assertEquals(1350, snapshot.kvUsedTokens) // fallback: 1200 + 150
+        assertEquals(32768, snapshot.kvCapacityTokens) // fallback: effectiveContextSize
+        assertEquals(65536, snapshot.requestedContextSize)
+        assertEquals(32768, snapshot.effectiveContextSize)
+        assertEquals("streaming", snapshot.kvOffloadMode)
+        assertTrue(snapshot.kvPagedActive)
+        assertEquals("q8_0", snapshot.kvTypeK)
+        assertEquals("q8_0", snapshot.kvTypeV)
+        assertEquals(800, snapshot.cachedTokens)
+        assertEquals(1200, snapshot.prefillTokens)
+        assertEquals(150, snapshot.decodeTokens)
+        assertTrue(snapshot.pressureEvicted)
+        assertEquals(2, snapshot.pressureTier)
+
+        val expanded = MessageDiagnosticsSnapshot.formatExpandedDetails(snapshot)
+        assertTrue(expanded.contains("RAM ΔAvail (NPU+RSS): +7.0 GB (7200 MB)"))
+        assertTrue(expanded.contains("Peak VmHWM RSS: 1.8 GB (1800 MB)"))
+        assertTrue(expanded.contains("Sys MemAvailable: 4.7 GB (4800 MB)"))
+        assertTrue(expanded.contains("KV Used / Cap: 1,350 / 32,768 (4%)"))
+        assertTrue(expanded.contains("n_ctx: 32,768 (requested 65,536)"))
+        assertTrue(expanded.contains("KV Mode: streaming · paged=yes · type=q8_0"))
+        assertTrue(expanded.contains("cached=800 · prefill=1,200 · decode=150 · ttft=345ms"))
+        assertTrue(expanded.contains("Truncation / Overflow: none / none"))
+        assertTrue(expanded.contains("Pressure: evicted=yes · tier=2"))
+        assertTrue(expanded.contains("Runtime: server_first · HTP-v85 · qwen4-35b-a3b"))
+
+        val clipboard = MessageDiagnosticsSnapshot.formatClipboardDiagnostics(snapshot)
+        assertTrue(clipboard.startsWith("[message-diagnostics]\n"))
+        assertTrue(clipboard.contains("[request] seq=7 "))
+        assertTrue(clipboard.contains("path=server_first"))
+    }
+
+    @Test
+    fun pruneExpandedDiagnosticsIds_dropsStaleIdsOnNewChatAndConversationSwitch() {
+        val diagA = MessageDiagnosticsSnapshot(ramDeltaMb = 4096, kvUsedTokens = 512, kvCapacityTokens = 4096)
+        val diagB = MessageDiagnosticsSnapshot(ramDeltaMb = 5120, kvUsedTokens = 1024, kvCapacityTokens = 8192)
+        val msgA = ChatMessage.AiMessage(id = 2L, text = "hello", diagnostics = diagA)
+        val msgFollowUp = ChatMessage.AiMessage(id = 4L, text = "world", isGenerating = true, diagnostics = null)
+
+        // Same chat follow-up keeps existing expanded turn ID intact.
+        val expanded = hashSetOf(2L)
+        ChatAdapter.pruneExpandedDiagnosticsIds(expanded, listOf(msgA), listOf(msgA, msgFollowUp))
+        assertEquals(setOf(2L), expanded)
+
+        // New Chat clears to WelcomeCard -> prunes stale ID so next chat's id=2L starts collapsed.
+        ChatAdapter.pruneExpandedDiagnosticsIds(
+            expanded,
+            listOf(msgA, msgFollowUp),
+            listOf(ChatMessage.WelcomeCard()),
+        )
+        assertTrue(expanded.isEmpty())
+
+        // Direct switch to restored conversation where id=2L has diagnostics=null -> prunes stale ID.
+        expanded.add(2L)
+        val restored = ChatMessage.AiMessage(id = 2L, text = "restored", diagnostics = null)
+        ChatAdapter.pruneExpandedDiagnosticsIds(expanded, listOf(msgA), listOf(restored))
+        assertTrue(expanded.isEmpty())
+
+        // Direct switch replacing id=2L with a different diagnostics snapshot -> prunes stale ID.
+        expanded.add(2L)
+        val swapped = ChatMessage.AiMessage(id = 2L, text = "other chat", diagnostics = diagB)
+        ChatAdapter.pruneExpandedDiagnosticsIds(expanded, listOf(msgA), listOf(swapped))
+        assertTrue(expanded.isEmpty())
+    }
+}
