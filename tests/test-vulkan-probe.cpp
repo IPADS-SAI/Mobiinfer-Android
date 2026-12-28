@@ -23,7 +23,7 @@ ggml_backend_reg test_backend_reg = {
 
 } // namespace
 
-ggml_backend_reg_t test_backend_reg_fn(void) {
+static ggml_backend_reg_t test_backend_reg_fn(void) {
     return &test_backend_reg;
 }
 

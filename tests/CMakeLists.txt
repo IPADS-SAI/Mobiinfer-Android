@@ -1102,7 +1102,7 @@ endif()
 # Single-point Hexagon backend configuration parser & summary formatting tests (pure host C++17).
 add_library(test-vulkan-probe SHARED test-vulkan-probe.cpp)
 target_compile_features(test-vulkan-probe PRIVATE cxx_std_17)
-target_compile_definitions(test-vulkan-probe PRIVATE GGML_BACKEND_DL)
+target_compile_definitions(test-vulkan-probe PRIVATE GGML_BACKEND_DL GGML_BACKEND_BUILD GGML_BACKEND_SHARED)
 target_include_directories(test-vulkan-probe PRIVATE
     ${PROJECT_SOURCE_DIR}/ggml/src
     ${PROJECT_SOURCE_DIR}/ggml/include)
