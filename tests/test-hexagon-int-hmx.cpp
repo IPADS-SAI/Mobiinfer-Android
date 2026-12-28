@@ -138,11 +138,13 @@ static bool check(ggml_backend_t htp,
     ggml_tensor * via_view    = nullptr;
     ggml_tensor * public_gate = nullptr;
     if (expert_glu) {
-        // A single-use projection can still be observed via an output view.
-        // Reuse the projections to also exercise retagging across graphs.
-        public_gate = ggml_reshape_3d(gc, y, n, used, m);
+        // A projection with one user can still have multiple readers via
+        // a view. Export a copy so ggml_set_output does not mark the base
+        // (the direct GLU graph below shares these two projections).
+        auto * view = ggml_reshape_3d(gc, y, n, used, m);
+        public_gate = ggml_dup(gc, view);
         ggml_set_output(public_gate);
-        via_view = ggml_swiglu_split(gc, public_gate, z);
+        via_view = ggml_swiglu_split(gc, view, z);
         y        = ggml_swiglu_split(gc, y, z);
         z        = nullptr;
         // The graph's no-fusion marker forces two ordinary MUL_MAT_ID
@@ -330,6 +332,7 @@ static bool check(ggml_backend_t htp,
         ggml_backend_tensor_get(control->src[0], first.data(), 0, ggml_nbytes(public_gate));
         auto * observed = ggml_new_graph(gc);
         ggml_build_forward_expand(observed, via_view);
+        ggml_build_forward_expand(observed, public_gate);
         ggml_backend_tensor_set(x, inputs.data(), 0, ggml_nbytes(x));
         int_hits = glu_ops = 0;
         ok = ggml_backend_graph_compute(htp, observed) == GGML_STATUS_SUCCESS;
