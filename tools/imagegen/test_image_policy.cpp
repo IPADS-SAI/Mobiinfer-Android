@@ -1,4 +1,5 @@
 #include "image_policy.h"
+#include "android_image_policy.h"
 #include "imagegen.h"
 #include "../../Android-App/MobiInfer-Android/app/src/main/cpp/android_env_guard.h"
 #include "../../src/moe/sd_moe_abi.h"
@@ -1072,6 +1073,97 @@ static void test_apply_capability_config_transaction_and_overrides() {
     CHECK(ram_tier_to_imagegen_c(mobiinfer::RamTier::RAM_16G) == IMAGEGEN_RAM_TIER_16G);
 }
 
+static void test_android_image_limits() {
+    using namespace android_image_policy;
+    CHECK(htp_init_failed("[sdcpp:E] failed to initialize backend 'HTP0' --- ggml_extend_backend.cpp:1379"));
+    CHECK(htp_init_failed("[sdcpp:E] backend 'HTP0' was not found --- ggml_extend_backend.cpp:1373"));
+    CHECK(!htp_init_failed("[sdcpp:W] failed to initialize backend 'HTP0' --- ggml_extend_backend.cpp:1379"));
+    CHECK(!htp_init_failed("[sdcpp:E] failed to initialize backend 'CPU' --- ggml_extend_backend.cpp:1379"));
+    CHECK(!htp_init_failed("[sdcpp:E] model /tmp/backend 'HTP0' was not found --- ggml_extend_backend.cpp:1379"));
+    CHECK(!htp_init_failed("[sdcpp:E] failed to initialize backend 'HTP0' --- model_loader.cpp:1379"));
+
+    CHECK(within_mbuf_cap("128M,512M,1024M", "256M,512M,1280M"));
+    for (const char * invalid : {"", "256M", "1M,2M", "0,2M,3M", "1M,2M,3M,4M",
+                                 "512M,256M,1024M", "128M,1024M,1280M", "128M,256M,2048M"}) {
+        CHECK(!within_mbuf_cap(invalid, "256M,512M,1280M"));
+    }
+    VaeTilingDecision vae;
+    limit_vae(vae, 0, 0, 0, 0, 0);
+    CHECK(!vae.enabled);
+    limit_vae(vae, 576, 0, 1536 * kMiB, 0, 0);
+    CHECK(vae.enabled && vae.tile_size == 576);
+    limit_vae(vae, 576, 0, 512 * kMiB, 0, 0);
+    CHECK(vae.tile_size == 384);
+    limit_vae(vae, 256, 0, 512 * kMiB, 0, 0);
+    CHECK(vae.tile_size == 256);
+    vae = {};
+    limit_vae(vae, 256, 0, 256 * kMiB, 128, 0.125f);
+    CHECK(vae.enabled && vae.tile_size == 128 && vae.tile_overlap == 0.125f);
+    vae = {};
+    limit_vae(vae, 576, 100 * kMiB, 3072 * kMiB, 4096, 0);
+    CHECK(vae.tile_size == 256);
+}
+
+// The host CMake target links the exported ABI. The standalone header test
+// remains usable without building stable-diffusion.cpp.
+#ifdef IMAGEGEN_TEST_PUBLIC_ABI
+static void test_android_image_runtime() {
+    using namespace android_image_policy;
+    const std::string one = "diffusion=HTP0,te=HTP0,vae=HTP0";
+    const std::string two = "diffusion=HTP0,te=HTP1,vae=HTP0";
+    const std::string small = "128M,512M,1024M";
+    const std::string large = "3072M,1536M,6144M";
+    imagegen_capability_config_v1 cfg;
+    imagegen_capability_config_v1_init(&cfg);
+    imagegen_runtime_config_v1 rt;
+    imagegen_runtime_config_v1_init(&rt);
+    rt.hexagon_oppoll = 11;
+    rt.capacity_margin_mb = 64;
+    imagegen_policy_resolution_v1 policy;
+    cfg.hexagon_status = IMAGEGEN_BACKEND_STATUS_PENDING;
+    cfg.hexagon_arch = 81;
+    cfg.ram_tier = IMAGEGEN_RAM_TIER_16G;
+    cfg.vulkan_status = IMAGEGEN_BACKEND_STATUS_READY;
+    CHECK(!configure(cfg, one, "", rt, policy));
+    CHECK(!policy.allow_hexagon && policy.allow_vulkan);
+    cfg.hexagon_status = IMAGEGEN_BACKEND_STATUS_READY;
+    CHECK(configure(cfg, one, "", rt, policy));
+    CHECK(policy.effective_vmem_tier == IMAGEGEN_VMEM_TIER_HIGH && !policy.force_vae_tiling);
+    CHECK(rt.hexagon_mbuf && std::string(rt.hexagon_mbuf) == large);
+    CHECK(rt.capacity_margin_mb == 64 && rt.hexagon_oppoll == 11);
+    const auto high = policy;
+    CHECK(!configure(cfg, two, "", rt, policy));
+    cfg.flags = IMAGEGEN_CAP_FLAG_DUAL_HTP_SUPPORTED;
+    CHECK(configure(cfg, two, "", rt, policy));
+    CHECK(policy.recommended_htp_sessions == 2);
+    cfg.flags |= IMAGEGEN_CAP_FLAG_HYPEROS_DMABUF_CAP;
+    CHECK(!configure(cfg, two, "", rt, policy));
+    CHECK(configure(cfg, one, large, rt, policy));
+    CHECK(policy.recommended_htp_sessions == 1 && rt.capacity_margin_mb == 768);
+    CHECK(std::string(rt.hexagon_mbuf) == "256M,512M,1280M");
+    CHECK(tile_ceiling(high, policy) == 256 && tile_ceiling(policy, high) == 256);
+    CHECK(configure(cfg, one, small, rt, policy));
+    CHECK(std::string(rt.hexagon_mbuf) == small && policy.mbuf_dyn_bytes == 128 * kMiB);
+    cfg.flags = IMAGEGEN_CAP_FLAG_LOW_MEMORY_PRESSURE;
+    CHECK(configure(cfg, one, large, rt, policy));
+    CHECK(rt.capacity_margin_mb == 768 && policy.recommended_tile_size == 576);
+    CHECK(std::string(rt.hexagon_mbuf) == "1536M,1536M,5120M");
+    cfg.flags = IMAGEGEN_CAP_FLAG_NONE;
+    cfg.hexagon_arch = 75;
+    CHECK(configure(cfg, one, "", rt, policy));
+    CHECK(policy.recommended_tile_size == 384 && rt.capacity_margin_mb == 64);
+    cfg.hexagon_arch = 79;
+    CHECK(configure(cfg, one, "", rt, policy));
+    CHECK(rt.hexagon_mbuf == nullptr && policy.recommended_tile_size == 384);
+    CHECK(configure(cfg, one, small, rt, policy));
+    CHECK(rt.hexagon_mbuf == small.c_str());
+    cfg.flags = IMAGEGEN_CAP_FLAG_HEXAGON_QUARANTINED;
+    CHECK(!configure(cfg, one, "", rt, policy));
+    CHECK(policy.allow_vulkan && !policy.allow_hexagon);
+    std::puts("test_android_image_runtime: linked imagegen ABI PASS");
+}
+#endif
+
 int main() {
     test_arch_parsing();
     test_size_token_parsing();
@@ -1080,6 +1172,10 @@ int main() {
     test_scoped_env_restoration();
     test_runtime_config_init_defaults();
     test_arm64_cpu_capability_gate();
+    test_android_image_limits();
+#ifdef IMAGEGEN_TEST_PUBLIC_ABI
+    test_android_image_runtime();
+#endif
     test_capability_config_validation_and_version_evolution();
     test_capability_v68_v69_rejection_and_vmem_tiers();
     test_apply_capability_config_transaction_and_overrides();

@@ -20,7 +20,8 @@ class RuntimeBackendQuarantine(
 ) {
     enum class Backend(val wireName: String) {
         HEXAGON("HEXAGON"),
-        VULKAN("VULKAN");
+        VULKAN("VULKAN"),
+        IMAGE_HEXAGON("IMAGE_HEXAGON");
 
         companion object {
             fun fromWire(raw: String?): Backend? =
@@ -33,6 +34,7 @@ class RuntimeBackendQuarantine(
         const val DMABUF_OOM = "dmabuf_oom"
         const val VULKAN_DEVICE_LOST = "vulkan_device_lost"
         const val FASTRPC_DISCONNECT = "fastrpc_disconnect"
+        const val IMAGE_HTP_INIT_FAILED = "image_htp_init_failed"
         const val UNEXPECTED_NATIVE_ERROR = "unexpected_native_error"
     }
 
@@ -87,6 +89,14 @@ class RuntimeBackendQuarantine(
         }
     }
 
+    // Only the native bridge's fixed signal counts. Missing weights, cancellation,
+    // invalid settings and generic model failures never disable a healthy backend.
+    fun recordImageInitFailure(code: String) {
+        if (code == ReasonCodes.IMAGE_HTP_INIT_FAILED) {
+            quarantine(Backend.IMAGE_HEXAGON, code)
+        }
+    }
+
     fun isQuarantined(backend: Backend): Boolean {
         val now = clockMs()
         return synchronized(lock) {
@@ -132,7 +142,9 @@ class RuntimeBackendQuarantine(
     fun toImageGenCapabilityFlags(): Int {
         val active = activeRecords()
         var mask = VmemTier.FLAG_NONE
-        if (Backend.HEXAGON in active) mask = mask or VmemTier.FLAG_HEXAGON_QUARANTINED
+        if (Backend.HEXAGON in active || Backend.IMAGE_HEXAGON in active) {
+            mask = mask or VmemTier.FLAG_HEXAGON_QUARANTINED
+        }
         if (Backend.VULKAN in active) mask = mask or VmemTier.FLAG_VULKAN_QUARANTINED
         return mask
     }

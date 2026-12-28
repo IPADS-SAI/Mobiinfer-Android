@@ -78,6 +78,9 @@ class LlamaEngine private constructor(
         internal fun canReuseLocalVersion(context: Context, model: ModelInfo): Boolean =
             !model.isLocal || (model.localFiles == loadedLocalFiles && modelsExist(context, model))
 
+        @Volatile internal var runtimeCapabilities: RuntimeCapabilities? = null
+            private set
+
         @Volatile private var temporaryBackendFallback = true
         @Volatile private var retryHtpProbeOnRestart = false
         private val _activeBackend = MutableStateFlow(RuntimeBackend.CPU)
@@ -210,6 +213,7 @@ class LlamaEngine private constructor(
             lowVmem: Boolean = false,
         ) {
             backendInitError = null
+            runtimeCapabilities = null
             _activeBackend.value = backend
             activeBackendDescription = description
             activeLowVmem = lowVmem && backend.isHexagonNpu
@@ -389,7 +393,11 @@ class LlamaEngine private constructor(
         fun setImageTiming(context: Context, timing: ImageTiming) = ModelPrefsStore.setImageTiming(context, timing)
         fun getImageGenSeed(context: Context): Long = ModelPrefsStore.getImageGenSeed(context)
         fun setImageGenSeed(context: Context, seed: Long) = ModelPrefsStore.setImageGenSeed(context, seed)
-        fun isImageToolEnabled(context: Context): Boolean = ModelPrefsStore.isImageToolEnabled(context, getActiveBackend())
+        internal fun imageActivation(): ImageActivation =
+            ImageActivation.resolve(isBackendProbed(), runtimeCapabilities)
+
+        fun isImageToolEnabled(context: Context): Boolean =
+            imageActivation() == ImageActivation.READY && ModelPrefsStore.isImageToolEnabled(context, getActiveBackend())
         fun setImageToolEnabled(context: Context, enabled: Boolean) = ModelPrefsStore.setImageToolEnabled(context, enabled)
         fun getImageNegativePrompt(context: Context): String = ModelPrefsStore.getImageNegativePrompt(context)
         fun setImageNegativePrompt(context: Context, prompt: String) = ModelPrefsStore.setImageNegativePrompt(context, prompt)
@@ -1237,6 +1245,15 @@ class LlamaEngine private constructor(
                     CapabilityProbePolicy.temporaryFallback(capabilityProfile, probedBackend)
                 retryHtpProbeOnRestart = temporaryBackendFallback && initDecision.allowHtp &&
                     capabilityProfile?.backends?.get(ProbeBackend.HEXAGON)?.reasonCode != "hexagon_policy_disabled"
+                runtimeCapabilities = RuntimeCapabilities(
+                    profile = capabilityProfile,
+                    enabledMask = enabled,
+                    activeBackend = probedBackend,
+                    temporaryFallback = temporaryBackendFallback,
+                    retryHtpOnRestart = retryHtpProbeOnRestart,
+                    imageSkels = RuntimeCapabilities.imageSkels(File(nativeLibDir)),
+                    hyperOsDmaBufCapped = ModelPrefsStore.isXiaomiDevice(),
+                )
                 _activeBackend.value = probedBackend
                 _backendProbed.value = true
                 applyDefaultModelIfNeeded(context)
@@ -1257,6 +1274,7 @@ class LlamaEngine private constructor(
                 val wrapped = AppErrorException(AppError.NativeLibraryIncompatible, e)
                 backendInitError = wrapped
                 activeLowVmem = false
+                runtimeCapabilities = null
                 _activeBackend.value = RuntimeBackend.CPU
                 _backendProbed.value = true
                 _state.value = LlamaState.Error(wrapped)
@@ -1268,6 +1286,7 @@ class LlamaEngine private constructor(
                 CriticalLog.log("llama", "native init failed: ${e.javaClass.simpleName}: ${e.message}")
                 backendInitError = e
                 activeLowVmem = false
+                runtimeCapabilities = null
                 _activeBackend.value = RuntimeBackend.CPU
                 _backendProbed.value = true
                 _state.value = LlamaState.Error(e)

@@ -1197,7 +1197,10 @@ object ModelPrefsStore {
         isImageToolEnabled(prefs(context), activeBackend)
 
     internal fun isImageToolEnabled(preferences: SharedPreferences, activeBackend: RuntimeBackend): Boolean =
-        activeBackend.isHexagonNpu && preferences.getBoolean(KEY_IMAGE_CHAT_TOOL, false)
+        activeBackend.isHexagonNpu && imageToolRequested(preferences)
+
+    internal fun imageToolRequested(preferences: SharedPreferences): Boolean =
+        preferences.getBoolean(KEY_IMAGE_CHAT_TOOL, false)
 
     fun setImageToolEnabled(context: Context, enabled: Boolean) =
         setImageToolEnabled(prefs(context), enabled)

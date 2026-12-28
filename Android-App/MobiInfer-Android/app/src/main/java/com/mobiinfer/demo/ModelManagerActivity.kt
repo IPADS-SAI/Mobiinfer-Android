@@ -306,12 +306,22 @@ class ModelManagerActivity : AppCompatActivity() {
 
     private fun refreshImageToolSwitch() {
         val toolSwitch = findViewById<MaterialSwitch?>(R.id.switch_image_tool) ?: return
-        val npuSupported = LlamaEngine.isBackendProbed() && LlamaEngine.getActiveBackend().isHexagonNpu
-        toolSwitch.isEnabled = npuSupported
-        toolSwitch.isChecked = LlamaEngine.isImageToolEnabled(this)
-        findViewById<TextView?>(R.id.tv_image_tool_description)?.setText(
-            SettingsHintPolicy.stringRes(SettingsHintPolicy.resolveImageToolHint(npuSupported))
-        )
+        val activation = LlamaEngine.imageActivation()
+        // The switch reflects the user's choice. A transient fallback or a
+        // programmatic refresh must never persist an automatic uncheck.
+        toolSwitch.setOnCheckedChangeListener(null)
+        toolSwitch.isEnabled = activation == ImageActivation.READY
+        toolSwitch.isChecked = ModelPrefsStore.imageToolRequested(ModelPrefsStore.prefs(this))
+        toolSwitch.setOnCheckedChangeListener { _, enabled -> LlamaEngine.setImageToolEnabled(this, enabled) }
+        val hint = when {
+            activation == ImageActivation.CHECKING -> R.string.toast_please_wait_model
+            activation == ImageActivation.UNAVAILABLE && LlamaEngine.getActiveBackend().isHexagonNpu ->
+                R.string.imagegen_backend_unavailable
+            else -> SettingsHintPolicy.stringRes(
+                SettingsHintPolicy.resolveImageToolHint(LlamaEngine.getActiveBackend().isHexagonNpu),
+            )
+        }
+        findViewById<TextView?>(R.id.tv_image_tool_description)?.setText(hint)
     }
 
     private fun updateImageModeAvailability() {
@@ -1506,19 +1516,7 @@ class ModelManagerActivity : AppCompatActivity() {
             }
         }
 
-        // generate_image tool toggle: takes effect when the chat model reloads
-        // (see MainActivity.onResume). Disabled on non-Hexagon backends where
-        // MOSS-Image checkpoints are unavailable.
-        val toolSwitch = findViewById<MaterialSwitch>(R.id.switch_image_tool)
-        val npuSupported = LlamaEngine.getActiveBackend().isHexagonNpu
-        toolSwitch.isEnabled = npuSupported
-        toolSwitch.isChecked = LlamaEngine.isImageToolEnabled(this)
-        findViewById<TextView?>(R.id.tv_image_tool_description)?.setText(
-            SettingsHintPolicy.stringRes(SettingsHintPolicy.resolveImageToolHint(npuSupported))
-        )
-        toolSwitch.setOnCheckedChangeListener { _, enabled ->
-            LlamaEngine.setImageToolEnabled(this, enabled)
-        }
+        refreshImageToolSwitch()
 
         findViewById<MaterialButton>(R.id.btn_image_reset).setOnClickListener {
             LlamaEngine.setImageGenWidth(this, LlamaEngine.DEFAULT_IMAGE_GEN_SIDE)

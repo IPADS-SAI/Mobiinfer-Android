@@ -2,18 +2,10 @@ package com.mobiinfer.demo
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
-import org.junit.Rule
 import org.junit.Test
-import org.junit.rules.TemporaryFolder
-import java.io.File
 
 class DiagnosticReportBuilderTest {
-
-    @get:Rule
-    val tempDir = TemporaryFolder()
 
     private val gib = 1024L * 1024L * 1024L
 
@@ -197,171 +189,56 @@ class DiagnosticReportBuilderTest {
     }
 
     @Test
-    fun parsesCachedTier1ProfileHeaderAndShowsQuarantineWithoutMutatingCache() {
-        val noBackupDir = File(tempDir.root, "no_backup")
-        val capDir = File(noBackupDir, "capability").apply { mkdirs() }
-        val tier1Json = """
-            {
-              "schema_version": 1,
-              "source": "PROBED",
-              "status": "READY",
-              "cache_fingerprint": "abcdef0123456789",
-              "sdk_int": 36,
-              "abi": "arm64-v8a",
-              "soc_model": "SM8850",
-              "ram_bytes": 16000000000,
-              "shipped_skels": [73, 75, 79, 81],
-              "backends": {
-                "HEXAGON": {
-                  "status": "READY",
-                  "reason_code": "",
-                  "raw_arch": 81,
-                  "selected_skel": 81
-                },
-                "VULKAN": {
-                  "status": "FAILED",
-                  "reason_code": "vk_mul_mat_q4k_failed",
-                  "selected_skel": 0
-                }
-              }
-            }
-        """.trimIndent()
-        val tier1File = File(capDir, "tier1.json").apply { writeText(tier1Json) }
+    fun includesOnlyTheCurrentValidatedProbeAndImagePolicyInNormalReports() {
+        val runtime = RuntimeCapabilitiesTest.readyRuntime()
+        val q = RuntimeBackendQuarantine()
+        val header = DiagnosticReportBuilder.runtimeCapabilityHeader(runtime, lowMemory = false, quarantine = q)
+        val report = DiagnosticReportBuilder.buildReport(sampleSnapshot().copy(capabilitySnapshot = header), "ok")
+        assertTrue(report.contains("schema_version: 2 | source: CURRENT_PROBE | status: READY"))
+        assertTrue(report.contains("ram_tier: RAM_16G | vmem_tier: HIGH"))
+        assertTrue(report.contains("backend.HEXAGON: status=READY reason_code=none selected_skel=v81 raw_arch=81"))
+        assertTrue(report.contains("active_backend: NPU_HEXAGON"))
+        assertTrue(report.contains("image_skels: v81 | image_policy_skel: v81"))
+        assertFalse(report.contains("private-fingerprint"))
 
-        val cleanQuarantine = RuntimeBackendQuarantine(clockMs = { 10_000L })
-        val header = DiagnosticReportBuilder.loadCapabilitySnapshotHeaderOrTier0(
-            noBackupDir = noBackupDir,
-            socModel = "FallbackSoc",
-            sdkInt = 34,
-            abi = "arm64-v8a",
-            totalRamBytes = 8L * gib,
-            cpuIsa = listOf("crc32", "asimddp", "fphp", "asimdhp", "i8mm", "bf16"),
-            quarantine = cleanQuarantine,
-        )
-        assertEquals(1, header.schemaVersion)
-        assertEquals("PROBED", header.source)
-        assertEquals("READY", header.status)
-        assertEquals(RamTier.RAM_16G, header.ramTier)
-        assertEquals(VmemTier.HIGH, header.vmemTier)
-        assertEquals("SM8850", header.socModel)
-        assertEquals(36, header.sdkInt)
-        assertEquals("arm64-v8a", header.abi)
-        assertEquals(listOf(73, 75, 79, 81), header.shippedSkels)
-
-        val formatted = DiagnosticReportBuilder.formatCapabilitySnapshotHeader(header)
-        assertTrue(formatted.contains("## Device Capability Snapshot"))
-        assertTrue(formatted.contains("schema_version: 1 | source: PROBED | status: READY"))
-        assertTrue(formatted.contains("ram_tier: RAM_16G | vmem_tier: HIGH"))
-        assertTrue(formatted.contains("soc_model: SM8850 | sdk_int: 36 | abi: arm64-v8a"))
-        assertTrue(formatted.contains("cpu_isa: asimddp,asimdhp,bf16,crc32,fphp,i8mm"))
-        assertTrue(formatted.contains("shipped_skels: v73,v75,v79,v81"))
-        assertTrue(formatted.contains("backend.HEXAGON: status=READY reason_code=none selected_skel=v81"))
-        assertTrue(formatted.contains("backend.VULKAN: status=FAILED reason_code=vk_mul_mat_q4k_failed selected_skel=none"))
-        assertTrue(formatted.contains("runtime_quarantine: none"))
-
-        // Quarantine active in session: header reflects quarantine & effective VMEM NONE,
-        // while persisted tier1.json on disk remains completely untouched.
-        cleanQuarantine.quarantine(
-            RuntimeBackendQuarantine.Backend.HEXAGON,
-            RuntimeBackendQuarantine.ReasonCodes.DSP_FATAL_TIMEOUT_0XC,
-        )
-        val quarantinedHeader = DiagnosticReportBuilder.loadCapabilitySnapshotHeaderOrTier0(
-            noBackupDir = noBackupDir,
-            socModel = "FallbackSoc",
-            sdkInt = 34,
-            abi = "arm64-v8a",
-            totalRamBytes = 8L * gib,
-            cpuIsa = listOf("crc32"),
-            quarantine = cleanQuarantine,
-        )
-        assertEquals(VmemTier.NONE, quarantinedHeader.vmemTier)
-        val quarantinedFormatted = DiagnosticReportBuilder.formatCapabilitySnapshotHeader(quarantinedHeader)
-        assertTrue(quarantinedFormatted.contains("vmem_tier: NONE"))
-        assertTrue(quarantinedFormatted.contains("runtime_quarantine: HEXAGON(dsp_fatal_timeout_0xc,hits=1,ttl=session)"))
-        assertEquals(tier1Json, tier1File.readText())
+        q.recordImageInitFailure(RuntimeBackendQuarantine.ReasonCodes.IMAGE_HTP_INIT_FAILED)
+        val updated = DiagnosticReportBuilder.runtimeCapabilityHeader(runtime, false, q)
+        assertEquals(VmemTier.NONE, updated.vmemTier)
+        assertTrue(updated.quarantineSummary.contains("IMAGE_HEXAGON(image_htp_init_failed,hits=1,ttl=session)"))
+        assertTrue(runtime.admitted(ProbeBackend.HEXAGON))
     }
 
     @Test
-    fun fallsBackToStaticTier0WhenCacheMissingOrCorruptedWithoutThrowing() {
-        val noBackupDir = File(tempDir.root, "no_backup_corrupt")
-        val capDir = File(noBackupDir, "capability").apply { mkdirs() }
-        File(capDir, "tier1.json").writeText("{not-valid-json")
-
-        val q = RuntimeBackendQuarantine(clockMs = { 1_000L })
-        q.quarantine(
-            RuntimeBackendQuarantine.Backend.VULKAN,
-            RuntimeBackendQuarantine.ReasonCodes.VULKAN_DEVICE_LOST,
-            durationMs = 30_000L,
+    fun unprobedSocTextCannotImplyASelectedSkelOrMemoryBudget() {
+        val snapshot = sampleSnapshot().copy(socName = "SM8750", runtimeBackend = "HTP0 v79")
+        val report = DiagnosticReportBuilder.buildReport(snapshot, recentLogs = "ok")
+        assertTrue(report.contains("source: STATIC_TIER0 | status: UNKNOWN"))
+        assertTrue(report.contains("vmem_tier: NONE"))
+        assertFalse(report.contains("selected_skel=v79"))
+        val unavailable = DiagnosticReportBuilder.runtimeCapabilityHeader(
+            RuntimeCapabilitiesTest.readyRuntime().copy(profile = null, activeBackend = RuntimeBackend.CPU),
+            lowMemory = false,
         )
-
-        val fallback = DiagnosticReportBuilder.loadCapabilitySnapshotHeaderOrTier0(
-            noBackupDir = noBackupDir,
-            socModel = "SM8750",
-            sdkInt = 36,
-            abi = "arm64-v8a",
-            totalRamBytes = 16_000_000_000L,
-            cpuIsa = listOf("crc32", "atomics", "asimddp"),
-            shippedSkels = listOf(73, 75, 79, 81),
-            quarantine = q,
-        )
-        assertEquals("STATIC_TIER0", fallback.source)
-        assertEquals("UNKNOWN", fallback.status)
-        assertEquals(RamTier.RAM_16G, fallback.ramTier)
-        assertEquals(VmemTier.STANDARD, fallback.vmemTier)
-        assertTrue(fallback.quarantineSummary.contains("VULKAN(vulkan_device_lost,hits=1,ttl=30s)"))
-
-        // Missing noBackupDir also degrades cleanly to Tier 0.
-        val missing = DiagnosticReportBuilder.loadCapabilitySnapshotHeaderOrTier0(
-            noBackupDir = null,
-            socModel = "SM8750",
-            sdkInt = 36,
-            abi = "arm64-v8a",
-            totalRamBytes = 12_000_000_000L,
-            quarantine = RuntimeBackendQuarantine(),
-        )
-        assertEquals("STATIC_TIER0", missing.source)
-        assertEquals(RamTier.RAM_12G, missing.ramTier)
-        assertNull(DiagnosticReportBuilder.parseCapabilityProfileJson("[]"))
-        assertNull(DiagnosticReportBuilder.parseCapabilityProfileJson("{broken"))
-
-        // DiagnosticReportBuilder.buildReport embeds the capability section automatically.
-        val report = DiagnosticReportBuilder.buildReport(
-            snapshot = sampleSnapshot().copy(capabilitySnapshot = fallback),
-            recentLogs = "ok",
-        )
-        assertTrue(report.contains("## Device Capability Snapshot"))
-        assertTrue(report.contains("source: STATIC_TIER0"))
-        assertTrue(report.contains("VULKAN(vulkan_device_lost"))
+        assertEquals("PROBE_UNAVAILABLE", unavailable.source)
+        assertEquals(VmemTier.NONE, unavailable.vmemTier)
     }
 
     @Test
     fun redactsPathsSerialNumbersSecretsAndHostileFieldsInCapabilityHeader() {
-        val hostileJson = """
-            {
-              "schema_version": 1,
-              "source": "PROBED /data/user/0/com.mobiinfer.demo/secret",
-              "status": "FAILED",
-              "sdk_int": 36,
-              "abi": "arm64-v8a Bearer secret-tok-999",
-              "soc_model": "SM8750 ro.serialno=SN9876543210",
-              "ram_bytes": 12000000000,
-              "cpu_isa": ["crc32", "/data/user/0/evil", "sk-secret12345678", "asimddp"],
-              "shipped_skels": [79, -5, 9999],
-              "backends": {
-                "HEXAGON": {
-                  "status": "FAILED",
-                  "reason_code": "open /data/data/com.mobiinfer.demo/lib.so api_key=leak123 serial=DEV99999",
-                  "selected_skel": 0
-                }
-              }
-            }
-        """.trimIndent()
-        val parsed = DiagnosticReportBuilder.parseCapabilityProfileJson(
-            rawJson = hostileJson,
-            quarantine = RuntimeBackendQuarantine(),
+        val hostile = DiagnosticReportBuilder.CapabilitySnapshotHeader(
+            source = "PROBED /data/user/0/com.mobiinfer.demo/secret",
+            status = "FAILED",
+            abi = "arm64-v8a Bearer secret-tok-999",
+            socModel = "SM8750 ro.serialno=SN9876543210",
+            cpuIsa = listOf("crc32", "/data/user/0/evil", "sk-secret12345678", "asimddp"),
+            shippedSkels = listOf(79, -5, 9999),
+            backends = listOf(
+                DiagnosticReportBuilder.CapabilityBackendSummary(
+                    "HEXAGON", "FAILED", "open /data/data/com.mobiinfer.demo/lib.so api_key=leak123 serial=DEV99999",
+                ),
+            ),
         )
-        assertNotNull(parsed)
-        val rendered = DiagnosticReportBuilder.formatCapabilitySnapshotHeader(parsed!!)
+        val rendered = DiagnosticReportBuilder.formatCapabilitySnapshotHeader(hostile)
 
         assertFalse(rendered.contains("/data/user/0"))
         assertFalse(rendered.contains("/data/data/"))
@@ -384,32 +261,6 @@ class DiagnosticReportBuilderTest {
 
     @Test
     fun crashReportCoordinatorEnrichesPendingCrashIdempotentlyAndNeverBlocks() {
-        val noBackupDir = File(tempDir.root, "crash_no_backup")
-        val capDir = File(noBackupDir, "capability").apply { mkdirs() }
-        File(capDir, "tier1.json").writeText(
-            """
-            {
-              "schema_version": 1,
-              "source": "PROBED",
-              "status": "READY",
-              "sdk_int": 36,
-              "abi": "arm64-v8a",
-              "soc_model": "SM8750",
-              "ram_bytes": 16000000000,
-              "shipped_skels": [73, 75, 79, 81],
-              "backends": {
-                "HEXAGON": { "status": "READY", "reason_code": "", "raw_arch": 79, "selected_skel": 79 },
-                "VULKAN": { "status": "READY", "reason_code": "", "selected_skel": 0 }
-              }
-            }
-            """.trimIndent()
-        )
-        val q = RuntimeBackendQuarantine(clockMs = { 2_000L })
-        q.quarantine(
-            RuntimeBackendQuarantine.Backend.HEXAGON,
-            RuntimeBackendQuarantine.ReasonCodes.DMABUF_OOM,
-        )
-
         val baseReport = CrashReportStore.PendingCrashReport(
             clientReportId = "rpt001",
             crashType = CrashReportStore.TYPE_NATIVE_EXIT,
@@ -436,18 +287,11 @@ class DiagnosticReportBuilderTest {
             """.trimIndent(),
         )
 
-        val enriched = CrashReportCoordinator.enrichPendingReport(
-            report = baseReport,
-            noBackupDir = noBackupDir,
-            totalRamBytes = 16_000_000_000L,
-            cpuIsa = listOf("crc32", "asimddp"),
-            shippedSkels = listOf(79),
-            quarantine = q,
-        )
+        val enriched = CrashReportCoordinator.enrichPendingReport(baseReport)
         assertTrue(enriched.reportText.contains("## Device Capability Snapshot"))
-        assertTrue(enriched.reportText.contains("source: PROBED | status: READY"))
-        assertTrue(enriched.reportText.contains("backend.HEXAGON: status=READY reason_code=none selected_skel=v79"))
-        assertTrue(enriched.reportText.contains("runtime_quarantine: HEXAGON(dmabuf_oom,hits=1,ttl=session)"))
+        assertTrue(enriched.reportText.contains("source: PREVIOUS_PROCESS_UNAVAILABLE | status: UNKNOWN"))
+        assertFalse(enriched.reportText.contains("status=READY"))
+        assertFalse(enriched.reportText.contains("dmabuf_oom"))
         assertTrue(
             "Capability snapshot should appear after App & Device and before Historical Process Exit",
             enriched.reportText.indexOf("## App & Device") <
@@ -457,29 +301,16 @@ class DiagnosticReportBuilderTest {
         )
 
         // Calling enrichment twice is strictly idempotent (no duplicate sections).
-        val enrichedAgain = CrashReportCoordinator.enrichPendingReport(
-            report = enriched,
-            noBackupDir = noBackupDir,
-            totalRamBytes = 16_000_000_000L,
-            quarantine = q,
-        )
+        val enrichedAgain = CrashReportCoordinator.enrichPendingReport(enriched)
         assertEquals(
             1,
             Regex("## Device Capability Snapshot").findAll(enrichedAgain.reportText).count(),
         )
 
-        // Without cache directory, gracefully falls back to Tier 0 static summary without throwing.
-        val fallbackCrash = CrashReportCoordinator.enrichPendingReport(
-            report = baseReport,
-            noBackupDir = null,
-            totalRamBytes = 12_000_000_000L,
-            cpuIsa = listOf("crc32"),
-            shippedSkels = listOf(79),
-            quarantine = RuntimeBackendQuarantine(),
-        )
-        assertTrue(fallbackCrash.reportText.contains("## Device Capability Snapshot"))
-        assertTrue(fallbackCrash.reportText.contains("source: STATIC_TIER0"))
-        assertTrue(fallbackCrash.reportText.contains("ram_tier: RAM_12G"))
-        assertTrue(fallbackCrash.reportText.contains("## Historical Process Exit"))
+        assertTrue(enriched.reportText.contains("runtime_quarantine: unknown"))
+        val existing = baseReport.copy(reportText = "## Device Capability Snapshot\noriginal evidence")
+        assertEquals(existing, CrashReportCoordinator.enrichPendingReport(existing))
+        val full = "a".repeat(CrashReportStore.MAX_REPORT_TEXT_CHARS - 20) + "important tail"
+        assertEquals(full, CrashReportCoordinator.enrichPendingReport(baseReport.copy(reportText = full)).reportText)
     }
 }

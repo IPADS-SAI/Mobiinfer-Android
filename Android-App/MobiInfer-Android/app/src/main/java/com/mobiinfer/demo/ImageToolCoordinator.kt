@@ -195,11 +195,24 @@ internal class ImageToolCoordinator(
             ImageLocalApiController.isInteractiveEngineActive() ||
             DualStackArbitrator.isImageActive
 
+    // Check synchronously at the action boundary. A pending probe should
+    // never enqueue a stale draw or clear the composer when it completes.
+    fun checkImageActivation(): Boolean {
+        val message = when (LlamaEngine.imageActivation()) {
+            ImageActivation.READY -> return true
+            ImageActivation.CHECKING -> R.string.toast_please_wait_model
+            ImageActivation.UNAVAILABLE -> R.string.imagegen_backend_unavailable
+        }
+        Toast.makeText(activity, message, Toast.LENGTH_SHORT).show()
+        return false
+    }
+
     fun beginImageGeneration(
         prompt: String,
         requestOverride: ImageRequest? = null,
         model: ModelInfo = requestOverride?.model ?: LlamaEngine.getSelectedModel(activity.applicationContext)
     ) {
+        if (!checkImageActivation()) return
         val ctx = activity.applicationContext
         if (!LlamaEngine.modelsExist(ctx, model)) {
             onBeginModelFlow(prompt, requestOverride)
@@ -424,9 +437,17 @@ internal class ImageToolCoordinator(
      */
     fun launchToolFlow(aiMsgId: Long, call: ImageTool.Call) {
         val work = startImageWork() ?: return
+        if (!checkImageActivation()) {
+            finishUnavailableImageReply(work, aiMsgId)
+            onImageStackIdle()
+            return
+        }
         ImageIdleReleaseController.onDrawStarted()
         launchImageJob(isStandaloneDraw = false) {
             val ok = runImageGenerationForTool(work, aiMsgId, call)
+            if (!ok && LlamaEngine.imageActivation() != ImageActivation.READY) {
+                finishUnavailableImageReply(work, aiMsgId)
+            }
             Log.i(TAG, "Image tool finished: served=$ok")
             CriticalLog.log("image", "tool flow finished: served=$ok")
         }.invokeOnCompletion { cause ->
@@ -434,6 +455,17 @@ internal class ImageToolCoordinator(
                 CriticalLog.log("image", "tool flow failed: ${cause.javaClass.simpleName}: ${cause.message}")
             }
         }
+    }
+
+    // The chat stream already handed off its reply. A rejected tool must
+    // finish a still-owned row even when no image placeholder was created.
+    private fun finishUnavailableImageReply(work: ImageWork, id: Long) {
+        if (!canUpdateUi(work)) return
+        val message = activity.getString(R.string.imagegen_backend_unavailable)
+        val reply = closePendingImageReply(messages, id, message) ?: return
+        onSetAiText(id, reply.text, false)
+        onPersistConversation()
+        onRefreshConversationList()
     }
 
     /**
@@ -572,6 +604,7 @@ internal class ImageToolCoordinator(
     ): Boolean {
         if (!canUpdateUi(work)) return false
         val ctx = activity.applicationContext
+        if (!checkImageActivation()) return false
         val imageModel = imageStackCoordinator.imageModelForTool()
         val prompt = call.prompt
         markAssistantWaitingForImage(aiMsgId, true)
@@ -881,4 +914,16 @@ internal class ImageToolCoordinator(
         private val TAG = MainActivity::class.java.simpleName
         private val lastImageGenerationToken = AtomicLong()
     }
+}
+
+internal fun closePendingImageReply(
+    messages: MutableList<ChatMessage>,
+    id: Long,
+    status: String,
+): ChatMessage.AiMessage? {
+    val index = messages.indexOfFirst { it.id == id }
+    val reply = messages.getOrNull(index) as? ChatMessage.AiMessage ?: return null
+    if (!reply.isGenerating && !reply.waitingForImage) return null
+    return reply.copy(isGenerating = false, waitingForImage = false, status = status)
+        .also { messages[index] = it }
 }

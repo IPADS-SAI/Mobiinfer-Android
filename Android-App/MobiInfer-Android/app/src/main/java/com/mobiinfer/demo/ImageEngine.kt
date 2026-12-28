@@ -408,23 +408,19 @@ class ImageEngine private constructor(
     var modelVersion: String = "Unknown"
         private set
 
-    @Volatile
-    private var resolvedHexagonArch: String? = null
-
-    @Volatile
-    private var hexagonArchReason: String = ""
-
     private external fun nativeCheckCpuSupport(): String?
     private external fun nativeConfigureRuntime(filesDir: String, adspLibDir: String)
     private external fun nativeInit(
         diffusionModelPath: String, llmPath: String, vaePath: String,
-        tokenizerPath: String, nThreads: Int, backend: String, hexagonArch: String
+        tokenizerPath: String, nThreads: Int, backend: String,
+        hexagonArch: Int, hexagonStatus: Int, ramTier: Int, vmemTier: Int, policyFlags: Int,
     ): Boolean
     private external fun nativeInitEx(
         diffusionModelPath: String, llmPath: String, vaePath: String,
         tokenizerPath: String, connectorsPath: String,
         moeManifestPath: String, moeMode: Int, moeBackend: String, moeBudgetMb: Long,
-        nThreads: Int, backend: String, hexagonArch: String
+        nThreads: Int, backend: String,
+        hexagonArch: Int, hexagonStatus: Int, ramTier: Int, vmemTier: Int, policyFlags: Int,
     ): Boolean
     private external fun nativeMoeReportedBytes(): Long
     // Returns the seed the image was drawn with (>= 0), or -1 on failure.
@@ -510,6 +506,7 @@ class ImageEngine private constructor(
             val appCtx = requireNotNull(context)
             imageScope.launch {
                 val soc = LlamaEngine.deviceSocModel
+                val policy = RuntimeCapabilities.awaitImagePolicy(appCtx)
                 val backend = LlamaEngine.getActiveBackendDescription()
                 val result = imageNativeInitWithDeviceGate(
                     sdkInt = Build.VERSION.SDK_INT,
@@ -520,6 +517,7 @@ class ImageEngine private constructor(
                         check(_state.value is ImageState.Uninitialized)
                         _state.value = ImageState.Initializing
                         CpuFeatures.imageGenCpuUnsupportedReason()
+                            ?: if (policy == null) appCtx.getString(R.string.imagegen_backend_unavailable) else null
                     },
                     loadLibrary = {
                         // Load first: nativeCheckCpuSupport and nativeConfigureRuntime live
@@ -533,9 +531,6 @@ class ImageEngine private constructor(
                     },
                     nativeCpuUnsupportedReason = { nativeCheckCpuSupport() },
                     configureRuntime = {
-                        val (hexArch, archReason) = hexagonArchForDevice(soc, backend)
-                        resolvedHexagonArch = hexArch
-                        hexagonArchReason = archReason
                         // Configure runtime log path and idempotently merge ADSP_LIBRARY_PATH
                         // once per process without touching GGML_HEXAGON_* env vars.
                         synchronized(nativeEnvLock) {
@@ -596,6 +591,10 @@ class ImageEngine private constructor(
                 CriticalLog.log("imagegen", "native library init timed out (${INIT_TIMEOUT_MS} ms)")
                 throw IllegalStateException("Imagegen native library did not finish loading")
             }
+        if (ok && autoInit && LlamaEngine.runtimeCapabilities?.imagePolicy(lowMemory = false) == null) {
+            lastError = requireNotNull(context).getString(R.string.imagegen_backend_unavailable)
+            return false
+        }
         if (!ok) {
             val error = state.value as? ImageState.Error
                 ?: throw IllegalStateException("Imagegen native library failed to load")
@@ -640,31 +639,6 @@ class ImageEngine private constructor(
         }
     }
 
-    private fun discoverShippedImageSkels(): Set<String> {
-        val dir = File(requireNotNull(context).applicationInfo.nativeLibraryDir)
-        val found = dir.listFiles()
-            ?.mapNotNull { file ->
-                val name = file.name
-                if (name.startsWith("libggml-htp-img-v") && name.endsWith(".so")) {
-                    name.removePrefix("libggml-htp-img-").removeSuffix(".so")
-                } else {
-                    null
-                }
-            }
-            ?.toSet()
-            .orEmpty()
-        return if (found.isNotEmpty()) found else DEFAULT_SHIPPED_IMAGE_SKELS
-    }
-
-    // Resolves which DSP skel imagegen's stable-diffusion.cpp backend should
-    // load, or null to let it auto-detect via htpdrv_get_arch().
-    private fun hexagonArchForDevice(soc: String, backendDesc: String): Pair<String?, String> {
-        val availableSkels = discoverShippedImageSkels()
-        val result = resolveHexagonArch(soc, availableSkels, backendDesc)
-        CriticalLog.log("imagegen", result.second)
-        return result
-    }
-
     /** Integer-only cross-runtime arena bytes reported by the external MoE executor (0 when off). */
     suspend fun moeReportedBytes(): Long = withContext(imageDispatcher) {
         if (isLoaded && !destroyed) {
@@ -688,6 +662,12 @@ class ImageEngine private constructor(
         if (!awaitInitialized()) return@withContext false
         if (destroyed) {
             lastError = "Image engine was destroyed"
+            return@withContext false
+        }
+        val appCtx = requireNotNull(context)
+        val policy = LlamaEngine.runtimeCapabilities?.imagePolicy(RuntimeCapabilities.lowMemory(appCtx))
+        if (policy == null) {
+            lastError = appCtx.getString(R.string.imagegen_backend_unavailable)
             return@withContext false
         }
         val normalizedMoeBackend = validateMoeConfig(moeMode, moeBackend, moeManifestPath)
@@ -731,21 +711,28 @@ class ImageEngine private constructor(
                     diffusionModelPath, llmPath ?: "", vaePath ?: "",
                     tokenizerPath ?: "", connectorsPath ?: "",
                     moeManifestPath ?: "", moeMode, normalizedMoeBackend, moeBudgetMb,
-                    nThreads, backend, resolvedHexagonArch ?: ""
+                    nThreads, backend,
+                    policy.arch, policy.status.nativeCode, policy.ramTier.nativeCode,
+                    policy.vmemTier.nativeCode, policy.flags,
                 )
             } else {
                 nativeInit(
                     diffusionModelPath, llmPath ?: "", vaePath ?: "",
-                    tokenizerPath ?: "", nThreads, backend, resolvedHexagonArch ?: ""
+                    tokenizerPath ?: "", nThreads, backend,
+                    policy.arch, policy.status.nativeCode, policy.ramTier.nativeCode,
+                    policy.vmemTier.nativeCode, policy.flags,
                 )
             }
             if (!ok) {
-                val hint = if (resolvedHexagonArch == null && hexagonArchReason.isNotEmpty()) {
-                    " ($hexagonArchReason)"
-                } else {
-                    ""
-                }
-                val e = RuntimeException("Imagegen init failed: ${nativeLastError()}$hint")
+                val failure = nativeLastError()
+                RuntimeBackendQuarantine.shared.recordImageInitFailure(failure)
+                val e = RuntimeException(
+                    if (failure == RuntimeBackendQuarantine.ReasonCodes.IMAGE_HTP_INIT_FAILED) {
+                        appCtx.getString(R.string.imagegen_backend_unavailable)
+                    } else {
+                        "Imagegen init failed: $failure"
+                    },
+                )
                 lastError = e.message
                 _state.value = ImageState.Error(e)
                 return@withContext false

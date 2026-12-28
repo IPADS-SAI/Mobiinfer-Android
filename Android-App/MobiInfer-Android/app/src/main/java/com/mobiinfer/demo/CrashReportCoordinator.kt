@@ -1,7 +1,5 @@
 package com.mobiinfer.demo
 
-import android.app.ActivityManager
-import android.content.Context
 import android.graphics.Typeface
 import android.widget.ScrollView
 import android.widget.TextView
@@ -12,7 +10,6 @@ import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -36,7 +33,7 @@ internal class CrashReportCoordinator(
             val pending = withContext(Dispatchers.IO) {
                 val detected = CrashReportStore.detectPendingCrashOnLaunch(appCtx) ?: return@withContext null
                 runCatchingNonCancellation {
-                    enrichPendingReportWithCapabilityHeader(appCtx, detected)
+                    enrichPendingReport(detected)
                 }.getOrDefault(detected)
             } ?: return@launch
             if (activity.isFinishing || activity.isDestroyed) {
@@ -159,65 +156,18 @@ internal class CrashReportCoordinator(
     companion object {
         private val promptedThisProcess = AtomicBoolean(false)
 
-        /**
-         * Best-effort enrichment of a pending crash report with a sanitized
-         * capability snapshot header (cached Tier 1/Tier 0 JSON, falling back
-         * cleanly to Tier 0 static metadata). Never throws or blocks crash reporting.
-         */
-        internal fun enrichPendingReportWithCapabilityHeader(
-            context: Context,
-            report: CrashReportStore.PendingCrashReport,
-            quarantine: RuntimeBackendQuarantine = RuntimeBackendQuarantine.shared,
-        ): CrashReportStore.PendingCrashReport {
-            val totalRamBytes = try {
-                val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
-                val memInfo = ActivityManager.MemoryInfo()
-                am?.getMemoryInfo(memInfo)
-                memInfo.totalMem.coerceAtLeast(0L)
-            } catch (_: Throwable) {
-                0L
-            }
-            val noBackupDir = try {
-                context.noBackupFilesDir
-            } catch (_: Throwable) {
-                null
-            }
-            val shippedSkels = try {
-                DiagnosticReportBuilder.discoverShippedSkels(context.applicationInfo?.nativeLibraryDir)
-            } catch (_: Throwable) {
-                emptyList()
-            }
-            val cpuIsa = collectSanitizedCpuIsaTokens()
-            return enrichPendingReport(
-                report = report,
-                noBackupDir = noBackupDir,
-                totalRamBytes = totalRamBytes,
-                cpuIsa = cpuIsa,
-                shippedSkels = shippedSkels,
-                quarantine = quarantine,
-            )
-        }
-
+        // A previous process's final runtime state is unknown. A fresh startup
+        // or a surviving cache cannot establish what was active at the crash.
         internal fun enrichPendingReport(
             report: CrashReportStore.PendingCrashReport,
-            noBackupDir: File?,
-            totalRamBytes: Long = 0L,
-            cpuIsa: Collection<String> = emptyList(),
-            shippedSkels: Collection<Int> = emptyList(),
-            quarantine: RuntimeBackendQuarantine = RuntimeBackendQuarantine.shared,
-            hyperOsDmaBufCapped: Boolean = false,
         ): CrashReportStore.PendingCrashReport {
             return try {
-                val header = DiagnosticReportBuilder.loadCapabilitySnapshotHeaderOrTier0(
-                    noBackupDir = noBackupDir,
+                val header = DiagnosticReportBuilder.CapabilitySnapshotHeader(
+                    source = "PREVIOUS_PROCESS_UNAVAILABLE",
                     socModel = report.socModel,
                     sdkInt = report.sdkInt,
                     abi = report.abi,
-                    totalRamBytes = totalRamBytes,
-                    cpuIsa = cpuIsa,
-                    shippedSkels = shippedSkels,
-                    quarantine = quarantine,
-                    hyperOsDmaBufCapped = hyperOsDmaBufCapped,
+                    quarantineSummary = "unknown",
                 )
                 val updatedText = DiagnosticReportBuilder.attachCapabilitySnapshotHeader(
                     reportText = report.reportText,
@@ -227,24 +177,6 @@ internal class CrashReportCoordinator(
                 report.copy(reportText = updatedText)
             } catch (_: Throwable) {
                 report
-            }
-        }
-
-        private fun collectSanitizedCpuIsaTokens(): List<String> {
-            return try {
-                buildList {
-                    if (CpuFeatures.hasCrc32) add("crc32")
-                    if (CpuFeatures.hasAtomics) add("atomics")
-                    if (CpuFeatures.hasAsimdRdm) add("asimdrdm")
-                    if (CpuFeatures.hasDotprod) add("asimddp")
-                    if (CpuFeatures.hasFphp) add("fphp")
-                    if (CpuFeatures.hasAsimdHp) add("asimdhp")
-                    if (CpuFeatures.hasI8mm) add("i8mm")
-                    if (CpuFeatures.hasBf16) add("bf16")
-                    if (CpuFeatures.hasSve2) add("sve2")
-                }
-            } catch (_: Throwable) {
-                emptyList()
             }
         }
     }

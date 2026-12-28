@@ -1926,6 +1926,7 @@ class MainActivity : AppCompatActivity() {
                 return
             }
             is ComposerSendAction.SendImageGeneration -> {
+                if (!imageToolCoordinator.checkImageActivation()) return
                 clearStagedImage()
                 imageToolCoordinator.beginImageGeneration(action.prompt)
                 return
