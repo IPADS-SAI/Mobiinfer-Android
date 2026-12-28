@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources xmlns:tools="http://schemas.android.com/tools" tools:locale="en">
+    <string name="local_api_saved_key">API key (saved, leave blank to reuse)</string>
+    <string name="local_api_forget_key">Clear saved API key</string>
+    <string name="local_api_clear_input">Clear input</string>
+    <string name="local_api_key_invalid">Enter a nonblank key that fits on one HTTP header line and contains no control characters.</string>
+    <string name="local_api_key_save_failed">Could not save the API key securely. Please try again.</string>
+    <string name="local_api_key_read_failed">Could not read the saved key. Try again or clear it and enter a new key.</string>
+    <string name="local_api_key_forget_failed">Could not clear the saved key. Try again.</string>
+</resources>

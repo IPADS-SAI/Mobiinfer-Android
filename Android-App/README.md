@@ -62,6 +62,12 @@ Pre-built APKs are published in the [Releases](https://github.com/IPADS-SAI/Mobi
 
 Full step-by-step (including manual sideloading, CLI usage, performance figures, and troubleshooting) is in **[../DEPLOY.md](../DEPLOY.md)**.
 
+### Chat Local API key
+
+Enter an API key in **Local API Server** and tap **Start**. The app saves it on this device using Android Keystore encryption. The saved key is excluded from backups. Leave the field empty to reuse it after a restart. Changing LAN access keeps the same key.
+
+To replace the key, stop the server, enter a new key and tap **Start**. The × clears any new text first. With the field empty, × removes the saved key. Starting with no saved key and an empty field allows unauthenticated requests. If a key cannot be saved or read, startup is blocked.
+
 ## Run a Linux command
 
 On Android 8 or later, open **Model Configuration → Language Model → Runtime & Connectivity → Linux Terminal**.
