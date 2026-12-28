@@ -43,10 +43,9 @@ class H3VideoActivity : AppCompatActivity() {
         private const val TAG = "H3VideoActivity"
         private const val VIDEO_WIDTH = 512
         private const val VIDEO_HEIGHT = 288
-        private const val VIDEO_FRAMES = 56
         private const val VIDEO_FRAMES_45S = 107
-        private const val VIDEO_FRAMES_59S = 141
         private const val VIDEO_FRAMES_66S = 158
+        private const val VIDEO_FRAMES_DEFAULT = VIDEO_FRAMES_66S
         private const val VIDEO_FPS = 24
         private const val VAE_TILE_W = 256
         private const val VAE_TILE_H = 288
@@ -61,7 +60,7 @@ class H3VideoActivity : AppCompatActivity() {
     private lateinit var etPrompt: TextInputEditText
     private lateinit var btnGenerate: MaterialButton
     private lateinit var framesToggle: MaterialButtonToggleGroup
-    private var selectedFrames = VIDEO_FRAMES
+    private var selectedFrames = VIDEO_FRAMES_DEFAULT
     private lateinit var btnSave: MaterialButton
     private lateinit var progress: LinearProgressIndicator
     private lateinit var tvStatus: TextView
@@ -71,7 +70,7 @@ class H3VideoActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_h3_video)
-        // A 4-minute HTP run must not be interrupted by the display timeout.
+        // An HTP run can take ~10 minutes and must not hit the display timeout.
         window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         WindowCompat.setDecorFitsSystemWindows(window, false)
         ViewCompat.setOnApplyWindowInsetsListener(findViewById(android.R.id.content)) { v, insets ->
@@ -97,13 +96,11 @@ class H3VideoActivity : AppCompatActivity() {
             if (!isChecked) return@addOnButtonCheckedListener
             selectedFrames = when (checkedId) {
                 R.id.btn_h3_frames_45s -> VIDEO_FRAMES_45S
-                R.id.btn_h3_frames_59s -> VIDEO_FRAMES_59S
-                R.id.btn_h3_frames_66s -> VIDEO_FRAMES_66S
-                else -> VIDEO_FRAMES
+                else -> VIDEO_FRAMES_66S
             }
             if (!isGenerating) updateReadyStatus()
         }
-        framesToggle.check(R.id.btn_h3_frames_2s)
+        framesToggle.check(R.id.btn_h3_frames_66s)
 
         findViewById<MaterialButton>(R.id.btn_h3_back).setOnClickListener { finishOrWarn() }
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
@@ -146,11 +143,8 @@ class H3VideoActivity : AppCompatActivity() {
         )
     }
 
-    private fun estimatedMinutes(frames: Int): Int = when {
-        frames <= VIDEO_FRAMES -> 4
-        frames <= VIDEO_FRAMES_45S -> 8
-        else -> 10
-    }
+    private fun estimatedMinutes(frames: Int): Int =
+        if (frames <= VIDEO_FRAMES_45S) 8 else 10
 
     private fun finishOrWarn() {
         if (isGenerating) {
@@ -186,7 +180,8 @@ class H3VideoActivity : AppCompatActivity() {
                 val session = ImageModelSession.forModel(
                     applicationContext,
                     m,
-                    maxVramOverride = if (frames > VIDEO_FRAMES) "4" else "2",
+                    // Both 4.5s and 6.6s exceed the 56-frame budget and need 4 GB.
+                    maxVramOverride = "4",
                 )
                 val loaded = withContext(Dispatchers.IO) { eng.loadModel(session) }
                 if (!loaded) {

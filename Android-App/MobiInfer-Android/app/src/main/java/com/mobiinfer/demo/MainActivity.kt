@@ -407,6 +407,7 @@ class MainActivity : AppCompatActivity() {
             isPendingRestore = { pendingRestore },
             onClearPendingRestore = { pendingRestore = false },
             isImageMode = ::isImageMode,
+            isH3VideoMode = ::isH3VideoMode,
             isBusy = ::isBusy,
             onEnableInput = ::enableInput,
             onRefreshSendButtonState = ::refreshSendButtonState,
@@ -938,7 +939,8 @@ class MainActivity : AppCompatActivity() {
             messages.add(
                 ChatMessage.WelcomeCard(
                     isTextOnly = !isSelectedModelVisionAvailable(selectedModel),
-                    isImageMode = selectedModel.isImage && isImageMode()
+                    isImageMode = selectedModel.isImage && isImageMode(),
+                    isH3Video = selectedModel.isH3Video,
                 )
             )
             messageIdCounter = 1L
@@ -994,7 +996,8 @@ class MainActivity : AppCompatActivity() {
                 messages.add(
                     ChatMessage.WelcomeCard(
                         isTextOnly = !isSelectedModelVisionAvailable(selectedModel),
-                        isImageMode = selectedModel.isImage && isImageMode()
+                        isImageMode = selectedModel.isImage && isImageMode(),
+                        isH3Video = selectedModel.isH3Video,
                     )
                 )
             }
@@ -1411,7 +1414,8 @@ class MainActivity : AppCompatActivity() {
         messages.add(
             ChatMessage.WelcomeCard(
                 isTextOnly = !isSelectedModelVisionAvailable(selectedModel),
-                isImageMode = selectedModel.isImage && isImageMode()
+                isImageMode = selectedModel.isImage && isImageMode(),
+                isH3Video = selectedModel.isH3Video,
             )
         )
         if (chatMediaCoordinatorDelegate.isInitialized()) {
@@ -1783,6 +1787,9 @@ class MainActivity : AppCompatActivity() {
     /** True when the selected model draws pictures instead of chatting. */
     private fun isImageMode(): Boolean =
         LlamaEngine.getSelectedModel(applicationContext).isImage
+
+    private fun isH3VideoMode(): Boolean =
+        LlamaEngine.getSelectedModel(applicationContext).isH3Video
 
     /**
      * Re-syncs everything whose answer depends on the selected model: the

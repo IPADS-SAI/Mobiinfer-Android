@@ -866,7 +866,7 @@
     <string name="h3_video_title">MiniMax-H3 video + audio</string>
     <string name="h3_video_open">Open MiniMax-H3 video generation</string>
     <string name="h3_video_back">Back</string>
-    <string name="h3_video_subtitle">On-device 512x288 / 24 fps with 32 kHz stereo audio, 2-step pi-H3 1.5 on Hexagon HTP. Choose 2.3s, 4.5s, 5.9s or 6.6s; Xiaomi 15 takes about 4, 8, 10 or 10 minutes.</string>
+    <string name="h3_video_subtitle">On-device 512x288 / 24 fps with 32 kHz stereo audio, 2-step pi-H3 1.5 on Hexagon HTP. Choose 4.5s or 6.6s; Xiaomi 15 takes about 8 or 10 minutes.</string>
     <string name="h3_video_prompt_hint">Prompt</string>
     <string name="h3_video_prompt_default">A red sports car drifts around a smoking corner at night, headlights sweeping across wet asphalt, cinematic lighting, motion blur</string>
     <string name="h3_video_generate">Generate video</string>
@@ -876,9 +876,7 @@
     <string name="h3_video_loading_prepare">Ready to generate. The chat model and any loaded image model will be unloaded first to make room for the ~21 GB H3 stack.</string>
     <string name="h3_video_ready">%1$s is ready: %2$dx%3$d, %4$.1fs, 2-step video + stereo audio.</string>
     <string name="h3_video_length_label">Clip length</string>
-    <string name="h3_video_length_2s">2.3s</string>
     <string name="h3_video_length_45s">4.5s</string>
-    <string name="h3_video_length_59s">5.9s</string>
     <string name="h3_video_length_66s">6.6s</string>
     <string name="h3_video_model_missing">No MiniMax-H3 model is available.</string>
     <string name="h3_video_model_missing_named">%1$s is not fully downloaded. Download every file of this model in Model Manager first (~21 GB).</string>
@@ -897,4 +895,8 @@
     <string name="h3_video_save_failed">Could not save the video</string>
     <string name="h3_video_license_note">Weights are not bundled. MiniMax-H3 is used under the MiniMax H3 Community License for personal, non-commercial testing; you must review and accept the license before downloading.</string>
     <string name="h3_video_main_hint">Describe a clip and send - opens MiniMax-H3 video generation (video + stereo audio)</string>
+    <string name="welcome_title_h3_video">Create a video</string>
+    <string name="welcome_desc_h3_video">Describe a clip and send it to open MiniMax-H3: it generates 512x288 video with stereo audio on this device (4.5s or 6.6s).</string>
+    <string name="suggestion_h3_video_1">A red sports car drifts around a smoking corner at night, cinematic lighting</string>
+    <string name="suggestion_h3_video_2">A quiet rain-soaked street at dawn, gentle ambient sound</string>
 </resources>

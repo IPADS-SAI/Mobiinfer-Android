@@ -864,7 +864,7 @@
     <string name="h3_video_title">MiniMax-H3 视频 + 音频</string>
     <string name="h3_video_open">打开 MiniMax-H3 视频生成</string>
     <string name="h3_video_back">返回</string>
-    <string name="h3_video_subtitle">端侧生成 512×288 / 24fps + 32kHz 立体声音频，pi-H3 1.5 2 步，Hexagon HTP 加速；可选 2.3 秒 / 4.5 秒 / 5.9 秒 / 6.6 秒，小米 15 约 4 / 8 / 10 / 10 分钟一条。</string>
+    <string name="h3_video_subtitle">端侧生成 512×288 / 24fps + 32kHz 立体声音频，pi-H3 1.5 2 步，Hexagon HTP 加速；可选 4.5 秒 / 6.6 秒，小米 15 约 8 / 10 分钟一条。</string>
     <string name="h3_video_prompt_hint">提示词</string>
     <string name="h3_video_prompt_default">A red sports car drifts around a smoking corner at night, headlights sweeping across wet asphalt, cinematic lighting, motion blur</string>
     <string name="h3_video_generate">生成视频</string>
@@ -874,9 +874,7 @@
     <string name="h3_video_loading_prepare">可以开始生成。加载约 21GB 的 H3 模型前会自动卸载对话模型和已加载的图像模型以释放内存。</string>
     <string name="h3_video_ready">%1$s 已就绪：%2$dx%3$d，%4$.1f 秒，2 步视频 + 立体声音频。</string>
     <string name="h3_video_length_label">视频时长</string>
-    <string name="h3_video_length_2s">2.3 秒</string>
     <string name="h3_video_length_45s">4.5 秒</string>
-    <string name="h3_video_length_59s">5.9 秒</string>
     <string name="h3_video_length_66s">6.6 秒</string>
     <string name="h3_video_model_missing">没有可用的 MiniMax-H3 模型。</string>
     <string name="h3_video_model_missing_named">%1$s 文件不完整。请先在模型管理中下载该模型的全部文件（约 21GB）。</string>
@@ -895,4 +893,8 @@
     <string name="h3_video_save_failed">保存视频失败</string>
     <string name="h3_video_license_note">安装包不包含模型权重。MiniMax-H3 按 MiniMax H3 社区许可仅用于个人非商业测试；下载前请阅读并接受许可条款。</string>
     <string name="h3_video_main_hint">描述你想生成的视频，发送后打开 MiniMax-H3 视频生成（视频 + 立体声音频）</string>
+    <string name="welcome_title_h3_video">开始创作视频</string>
+    <string name="welcome_desc_h3_video">输入一句画面描述并发送，即可打开 MiniMax-H3 在本机生成 512×288 视频和立体声音频（可选 4.5 秒或 6.6 秒）。</string>
+    <string name="suggestion_h3_video_1">夜晚湿滑弯道，一辆红色跑车漂移过弯，电影感灯光</string>
+    <string name="suggestion_h3_video_2">清晨雨后的安静街道，轻柔的环境声</string>
 </resources>

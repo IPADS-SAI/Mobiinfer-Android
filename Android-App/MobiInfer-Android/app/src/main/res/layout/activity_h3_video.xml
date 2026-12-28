@@ -92,18 +92,6 @@
                     app:selectionRequired="true"
                     app:singleSelection="true">
 
-                    <com.google.android.material.button.MaterialButton
-                        android:id="@+id/btn_h3_frames_2s"
-                        style="@style/Widget.Material3.Button.OutlinedButton"
-                        android:layout_width="0dp"
-                        android:layout_height="40dp"
-                        android:layout_weight="1"
-                        android:insetTop="0dp"
-                        android:insetBottom="0dp"
-                        android:letterSpacing="0"
-                        android:text="@string/h3_video_length_2s"
-                        android:textSize="12sp"
-                        app:cornerRadius="9dp" />
 
                     <com.google.android.material.button.MaterialButton
                         android:id="@+id/btn_h3_frames_45s"
@@ -118,18 +106,6 @@
                         android:textSize="12sp"
                         app:cornerRadius="9dp" />
 
-                    <com.google.android.material.button.MaterialButton
-                        android:id="@+id/btn_h3_frames_59s"
-                        style="@style/Widget.Material3.Button.OutlinedButton"
-                        android:layout_width="0dp"
-                        android:layout_height="40dp"
-                        android:layout_weight="1"
-                        android:insetTop="0dp"
-                        android:insetBottom="0dp"
-                        android:letterSpacing="0"
-                        android:text="@string/h3_video_length_59s"
-                        android:textSize="12sp"
-                        app:cornerRadius="9dp" />
 
                     <com.google.android.material.button.MaterialButton
                         android:id="@+id/btn_h3_frames_66s"
