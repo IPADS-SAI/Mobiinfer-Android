@@ -96,29 +96,29 @@ All Tier B variables default to `OFF` or `auto` and are intended for engineering
 | --- | --- |
 | `GGML_GALLOCR_FUSION_LAYOUT` | `Android-App/MobiInfer-Android/app/src/main/cpp/android_prop_bridge.h:36` |
 | `GGML_GALLOCR_FUSION_SSM_CONV` | `Android-App/MobiInfer-Android/app/src/main/cpp/android_prop_bridge.h:37` |
-| `GGML_HEXAGON_4ROW` | `ggml/src/ggml-hexagon/ggml-hexagon-config.cpp:665`, `Android-App/MobiInfer-Android/app/src/main/cpp/android_prop_bridge.h:40` |
+| `GGML_HEXAGON_4ROW` | `ggml/src/ggml-hexagon/ggml-hexagon-config.cpp:665`, `Android-App/MobiInfer-Android/app/src/main/cpp/android_prop_registry.h:116` |
 | `GGML_HEXAGON_AR_SCATTER` | `ggml/src/ggml-hexagon/ggml-hexagon-config.cpp:719` |
 | `GGML_HEXAGON_AR_SELECT` | `ggml/src/ggml-hexagon/ggml-hexagon-config.cpp:715` |
 | `GGML_HEXAGON_COMPILED_BATCH_CACHE` | `ggml/src/ggml-hexagon/ggml-hexagon-config.cpp:565` |
-| `GGML_HEXAGON_DMA_PACE_AUTO_MAX` | `ggml/src/ggml-hexagon/htp-bw-controller.h:77`, `Android-App/MobiInfer-Android/app/src/main/cpp/android_prop_bridge.h:51` |
-| `GGML_HEXAGON_DMA_PACE_AUTO_THRESH` | `ggml/src/ggml-hexagon/htp-bw-controller.h:76`, `Android-App/MobiInfer-Android/app/src/main/cpp/android_prop_bridge.h:52` |
-| `GGML_HEXAGON_DMA_PACE_FORCE` | `ggml/src/ggml-hexagon/htp-bw-controller.h:74`, `Android-App/MobiInfer-Android/app/src/main/cpp/android_prop_bridge.h:49`, `ggml/src/ggml-hexagon/ggml-hexagon-config.cpp:757` |
-| `GGML_HEXAGON_DMA_PACE_HW_L1` | `ggml/src/ggml-hexagon/htp-bw-controller.h:78`, `Android-App/MobiInfer-Android/app/src/main/cpp/android_prop_bridge.h:53` |
-| `GGML_HEXAGON_DMA_PACE_HW_L2` | `ggml/src/ggml-hexagon/htp-bw-controller.h:79`, `Android-App/MobiInfer-Android/app/src/main/cpp/android_prop_bridge.h:54` |
-| `GGML_HEXAGON_DMA_PACE_L1` | `ggml/src/ggml-hexagon/htp-bw-controller.h:72`, `Android-App/MobiInfer-Android/app/src/main/cpp/android_prop_bridge.h:47` |
-| `GGML_HEXAGON_DMA_PACE_L2` | `ggml/src/ggml-hexagon/htp-bw-controller.h:73`, `Android-App/MobiInfer-Android/app/src/main/cpp/android_prop_bridge.h:48` |
-| `GGML_HEXAGON_DMA_PACE_SINGLE_FLIGHT` | `ggml/src/ggml-hexagon/htp-bw-controller.h:75`, `Android-App/MobiInfer-Android/app/src/main/cpp/android_prop_bridge.h:50` |
+| `GGML_HEXAGON_DMA_PACE_AUTO_MAX` | `ggml/src/ggml-hexagon/htp-bw-controller.h:77`, `Android-App/MobiInfer-Android/app/src/main/cpp/android_prop_registry.h:150` |
+| `GGML_HEXAGON_DMA_PACE_AUTO_THRESH` | `ggml/src/ggml-hexagon/htp-bw-controller.h:76`, `Android-App/MobiInfer-Android/app/src/main/cpp/android_prop_registry.h:151` |
+| `GGML_HEXAGON_DMA_PACE_FORCE` | `ggml/src/ggml-hexagon/htp-bw-controller.h:74`, `Android-App/MobiInfer-Android/app/src/main/cpp/android_prop_registry.h:148`, `ggml/src/ggml-hexagon/ggml-hexagon-config.cpp:801` |
+| `GGML_HEXAGON_DMA_PACE_HW_L1` | `ggml/src/ggml-hexagon/htp-bw-controller.h:78`, `Android-App/MobiInfer-Android/app/src/main/cpp/android_prop_registry.h:152` |
+| `GGML_HEXAGON_DMA_PACE_HW_L2` | `ggml/src/ggml-hexagon/htp-bw-controller.h:79`, `Android-App/MobiInfer-Android/app/src/main/cpp/android_prop_registry.h:153` |
+| `GGML_HEXAGON_DMA_PACE_L1` | `ggml/src/ggml-hexagon/htp-bw-controller.h:72`, `Android-App/MobiInfer-Android/app/src/main/cpp/android_prop_registry.h:146` |
+| `GGML_HEXAGON_DMA_PACE_L2` | `ggml/src/ggml-hexagon/htp-bw-controller.h:73`, `Android-App/MobiInfer-Android/app/src/main/cpp/android_prop_registry.h:147` |
+| `GGML_HEXAGON_DMA_PACE_SINGLE_FLIGHT` | `ggml/src/ggml-hexagon/htp-bw-controller.h:75`, `Android-App/MobiInfer-Android/app/src/main/cpp/android_prop_registry.h:149` |
 | `GGML_HEXAGON_ETM` | `ggml/src/ggml-hexagon/ggml-hexagon-config.cpp:570` |
-| `GGML_HEXAGON_FA_SELECT` | `ggml/src/ggml-hexagon/ggml-hexagon-config.cpp:699`, `Android-App/MobiInfer-Android/app/src/main/cpp/android_prop_bridge.h:32` |
+| `GGML_HEXAGON_FA_SELECT` | `ggml/src/ggml-hexagon/ggml-hexagon-config.cpp:699`, `Android-App/MobiInfer-Android/app/src/main/cpp/android_prop_registry.h:108` |
 | `GGML_HEXAGON_FA_SPLIT` | `ggml/src/ggml-hexagon/ggml-hexagon-config.cpp:703` |
 | `GGML_HEXAGON_FUSE_ATTN_ROPE` | `ggml/src/ggml-hexagon/ggml-hexagon-config.cpp:521` |
-| `GGML_HEXAGON_FUSE_QSA_EXPAND_ADD` | `ggml/src/ggml-hexagon/ggml-hexagon-config.cpp:525`, `Android-App/MobiInfer-Android/app/src/main/cpp/android_prop_bridge.h:39` |
+| `GGML_HEXAGON_FUSE_QSA_EXPAND_ADD` | `ggml/src/ggml-hexagon/ggml-hexagon-config.cpp:525`, `Android-App/MobiInfer-Android/app/src/main/cpp/android_prop_registry.h:115` |
 | `GGML_HEXAGON_FUSE_ROUTER` | `ggml/src/ggml-hexagon/ggml-hexagon-config.cpp:517` |
 | `GGML_HEXAGON_FUSE_SWIGLU_MMID_HMX` | `ggml/src/ggml-hexagon/ggml-hexagon-config.h:248` |
 | `GGML_HEXAGON_FUSE_WNORM` | `ggml/src/ggml-hexagon/ggml-hexagon-config.cpp:513` |
 | `GGML_HEXAGON_GDN_SELECT` | `ggml/src/ggml-hexagon/ggml-hexagon-config.cpp:711` |
 | `GGML_HEXAGON_GRAPH_CACHE_ENTRIES` | `ggml/src/ggml-hexagon/ggml-hexagon-config.cpp:544` |
-| `GGML_HEXAGON_HMX_SMALLM_PIPELINE` | `ggml/src/ggml-hexagon/ggml-hexagon-config.cpp:659`, `Android-App/MobiInfer-Android/app/src/main/cpp/android_prop_bridge.h:41` |
+| `GGML_HEXAGON_HMX_SMALLM_PIPELINE` | `ggml/src/ggml-hexagon/ggml-hexagon-config.cpp:659`, `Android-App/MobiInfer-Android/app/src/main/cpp/android_prop_registry.h:117` |
 | `GGML_HEXAGON_HOSTBUF` | `ggml/src/ggml-hexagon/ggml-hexagon-config.cpp:755` |
 | `GGML_HEXAGON_INT_HMX` | `ggml/src/ggml-hexagon/ggml-hexagon-config.cpp:611`, `Android-App/MobiInfer-Android/app/src/main/cpp/android_prop_registry.h:118` |
 | `GGML_HEXAGON_INT_HMX_FWHT` | `ggml/src/ggml-hexagon/ggml-hexagon-config.cpp:639`, `Android-App/MobiInfer-Android/app/src/main/cpp/android_prop_registry.h:120` |
@@ -134,13 +134,13 @@ All Tier B variables default to `OFF` or `auto` and are intended for engineering
 | `GGML_HEXAGON_OPBATCH` | `ggml/src/ggml-hexagon/ggml-hexagon-config.cpp:418` |
 | `GGML_HEXAGON_OPBUFSTAT` | `ggml/src/ggml-hexagon/ggml-hexagon-config.cpp:538` |
 | `GGML_HEXAGON_OPFILTER` | `ggml/src/ggml-hexagon/ggml-hexagon-config.cpp:408`, `src/llama-kv-config.h:230` |
-| `GGML_HEXAGON_OPFUSION` | `ggml/src/ggml-hexagon/ggml-hexagon-config.cpp:471`, `Android-App/MobiInfer-Android/app/src/main/cpp/android_prop_bridge.h:38`, `src/llama-kv-config.h:228` |
+| `GGML_HEXAGON_OPFUSION` | `ggml/src/ggml-hexagon/ggml-hexagon-config.cpp:471`, `Android-App/MobiInfer-Android/app/src/main/cpp/android_prop_registry.h:114`, `src/llama-kv-config.h:228` |
 | `GGML_HEXAGON_OPQUEUE` | `ggml/src/ggml-hexagon/ggml-hexagon-config.cpp:429` |
 | `GGML_HEXAGON_OPTRACE` | `ggml/src/ggml-hexagon/ggml-hexagon-config.cpp:442` |
 | `GGML_HEXAGON_RTT_TRACE` | `ggml/src/ggml-hexagon/ggml-hexagon-config.cpp:760` |
 | `GGML_HEXAGON_RTT_TRACE_V2` | `ggml/src/ggml-hexagon/ggml-hexagon-config.cpp:764` |
 | `GGML_HEXAGON_RT_REPACK` | `ggml/src/ggml-hexagon/ggml-hexagon-config.cpp:533` |
-| `GGML_HEXAGON_TRACE_BUF` | `ggml/src/ggml-hexagon/ggml-hexagon-config.cpp:725` |
+| `GGML_HEXAGON_TRACE_BUF` | `ggml/src/ggml-hexagon/ggml-hexagon-config.cpp:769` |
 | `GGML_HEXAGON_VERBOSE` | `ggml/src/ggml-hexagon/ggml-hexagon-config.cpp:413` |
 | `GGML_HEXAGON_VTCM_PIN` | `ggml/src/ggml-hexagon/ggml-hexagon-config.cpp:488` |
 | `GGML_HEXAGON_VTCM_SIZE` | `ggml/src/ggml-hexagon/ggml-hexagon-config.cpp:596` |
