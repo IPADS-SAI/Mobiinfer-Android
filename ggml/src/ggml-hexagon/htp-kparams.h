@@ -235,4 +235,18 @@ bool htp_kparams_refresh_dynamic_tree(
     size_t n_nodes
 );
 
+// Build and solve an HTP_OP_CPY / HTP_OP_CPY_FENCE opnode for async tensor copy.
+// Returns false without mutating DSP state when src/dst are tiled or unsupported
+// by htp_kparams_solve_cpy so callers can cleanly fall back to host copy.
+// When returning true and !sync_tensor && total_elems == 0, sets *out_skip_empty = true.
+bool htp_prepare_cpy_opnode(
+    const struct ggml_hexagon_session * sess,
+    const struct ggml_tensor * src,
+    struct ggml_tensor * dst,
+    const struct ggml_tensor * sync_tensor,
+    uint32_t fence_seq,
+    struct htp_opnode & out_node,
+    bool * out_skip_empty
+);
+
 #endif // HTP_KPARAMS_H

@@ -142,13 +142,17 @@ internal class ImageToolCoordinator(
         }
     }
 
-    internal fun launchImageJob(draw: suspend CoroutineScope.() -> Unit): Job {
+    internal fun launchImageJob(
+        isStandaloneDraw: Boolean = false,
+        draw: suspend CoroutineScope.() -> Unit,
+    ): Job {
         val job = imageWorkScope.launch(start = CoroutineStart.LAZY) {
             try {
                 draw()
             } finally {
                 if (imageJob === coroutineContext[Job]) imageJob = null
                 imageStackCoordinator.releaseImageEngineIfPending()
+                ImageIdleReleaseController.onDrawFinished(armIdleTtl = isStandaloneDraw)
                 onImageStackIdle()
             }
         }
@@ -243,8 +247,9 @@ internal class ImageToolCoordinator(
 
         val request = requestOverride ?: imageStackCoordinator.currentImageRequest(prompt, model)
         imageStackCoordinator.markDrawStarted()
+        ImageIdleReleaseController.onDrawStarted()
         val outFile = ImageOutput.newOutputFile(ctx)
-        launchImageJob draw@{
+        launchImageJob(isStandaloneDraw = true) draw@{
             val startNs = SystemClock.elapsedRealtime()
             // Declared outside the try so the finally stops it on every exit
             // path: generate() returning null (the ordinary native failure) and
@@ -419,7 +424,8 @@ internal class ImageToolCoordinator(
      */
     fun launchToolFlow(aiMsgId: Long, call: ImageTool.Call) {
         val work = startImageWork() ?: return
-        launchImageJob {
+        ImageIdleReleaseController.onDrawStarted()
+        launchImageJob(isStandaloneDraw = false) {
             val ok = runImageGenerationForTool(work, aiMsgId, call)
             Log.i(TAG, "Image tool finished: served=$ok")
             CriticalLog.log("image", "tool flow finished: served=$ok")
@@ -600,7 +606,8 @@ internal class ImageToolCoordinator(
         // runs inside it.
         onCancelActiveGeneration()
         ImageLocalApiController.beginInteractiveEngineSession()
-        val (imageEngine, usedSeed) = try {
+        var cancelledInDraw = false
+        val drawResult: Pair<ImageEngine, Long?>? = try {
             val outcome = try {
                 // Preparation and generation run detached under one continuous
                 // DualStackArbitrator IMAGE lease so no LLM load/turn can race
@@ -654,13 +661,15 @@ internal class ImageToolCoordinator(
                 // failed", and only the log can tell them apart.
                 CriticalLog.log("image", "tool preparation cancelled: ${e.message}")
                 drawUi.stop()
-                return false
+                cancelledInDraw = true
+                null
             } catch (e: Exception) {
                 Log.e(TAG, "Image tool: preparation failed", e)
                 CriticalLog.log("image", "tool preparation failed: ${e.javaClass.simpleName}: ${e.message}")
                 ImageStackLifecycleCoordinator.PreparedExecutionResult.PreparationFailed
             }
             when (outcome) {
+                null -> null
                 is ImageStackLifecycleCoordinator.PreparedExecutionResult.PreparationFailed -> {
                     // The ticker is already running (it was started before preparation,
                     // so the wait was visible). Nothing else will stop it on this path.
@@ -673,21 +682,36 @@ internal class ImageToolCoordinator(
                             imageStackCoordinator.lastImagePreparationError ?: activity.getString(R.string.image_generate_failed),
                         )
                     }
-                    return false
+                    null
                 }
-                is ImageStackLifecycleCoordinator.PreparedExecutionResult.Executed -> {
-                    val pair = outcome.value ?: return false
-                    pair
-                }
+                is ImageStackLifecycleCoordinator.PreparedExecutionResult.Executed -> outcome.value
             }
         } finally {
             ImageLocalApiController.endInteractiveEngineSession()
         }
-        if (!owns(work)) return false
+        if (drawResult == null) {
+            withContext(NonCancellable) {
+                releaseToolImageContextIfAllowed(
+                    imageStackCoordinator.imageEngine ?: ImageEngine.getInstanceOrNull(),
+                    forceEvenIfApiRunning = false,
+                )
+            }
+            if (cancelledInDraw) return false
+            return false
+        }
+        val (imageEngine, usedSeed) = drawResult
+        if (!owns(work)) {
+            releaseToolImageContextIfAllowed(imageEngine, forceEvenIfApiRunning = false)
+            return false
+        }
         val drawMs = SystemClock.elapsedRealtime() - startNs
         if (isHostDetached()) {
-            if (usedSeed == null) return false
+            if (usedSeed == null) {
+                releaseToolImageContextIfAllowed(imageEngine, forceEvenIfApiRunning = false)
+                return false
+            }
             finishImageResult(work, resultId, outFile.absolutePath, request, usedSeed, drawMs, requestedByModel = true)
+            releaseToolImageContextIfAllowed(imageEngine, forceEvenIfApiRunning = false)
             return true
         }
         // The draw is over; from here the model is the one that will be busy.
@@ -701,10 +725,14 @@ internal class ImageToolCoordinator(
         if (usedSeed == null) {
             val appError = AppErrorFormatter.classifyImageGenError(imageEngine.lastError, isInit = false)
             failImageResult(work, resultId, AppErrorFormatter.format(activity, appError, includeDetail = true))
+            releaseToolImageContextIfAllowed(imageEngine, forceEvenIfApiRunning = false)
             return false
         }
         finishImageResult(work, resultId, outFile.absolutePath, request, usedSeed, drawMs, requestedByModel = true)
-        if (!canUpdateUi(work)) return true
+        if (!canUpdateUi(work)) {
+            releaseToolImageContextIfAllowed(imageEngine, forceEvenIfApiRunning = false)
+            return true
+        }
         // The picture is on screen; say so before the model reboot, which takes
         // a while on a 35B checkpoint and used to look like a hang.
         onUpdateAiStatus(aiMsgId, activity.getString(R.string.tool_image_done))
@@ -720,7 +748,7 @@ internal class ImageToolCoordinator(
                 // reload, otherwise the allocator has to reclaim pages under
                 // pressure and the reload crawls. The next draw reloads it, which
                 // is the same cost the other direction already pays.
-                imageStackCoordinator.releaseLoadedContextForToolReload(imageEngine)
+                releaseToolImageContextIfAllowed(imageEngine, forceEvenIfApiRunning = true)
                 reloadChatModel(work)
             } finally {
                 isQuietReload = false
@@ -736,6 +764,11 @@ internal class ImageToolCoordinator(
                 )
                 return true
             }
+        } else {
+            // Even when a dense chat model remained resident alongside the tool
+            // draw, release the idle image stack right away so the two multi-GB
+            // stacks do not remain co-resident during the rest of the chat.
+            releaseToolImageContextIfAllowed(imageEngine, forceEvenIfApiRunning = false)
         }
         val reply = ImageTool.formatImageReply(prompt, outFile.name)
         onAppendAiText(aiMsgId, reply, true)
@@ -746,6 +779,15 @@ internal class ImageToolCoordinator(
         // could draw next.
         streamChatContinuation(work, aiMsgId, ImageTool.continuationInstruction(prompt, outFile.name))
         return true
+    }
+
+    private suspend fun releaseToolImageContextIfAllowed(
+        engine: ImageEngine?,
+        forceEvenIfApiRunning: Boolean,
+    ) {
+        if (engine == null) return
+        if (!forceEvenIfApiRunning && ImageLocalApiController.isRunning) return
+        imageStackCoordinator.releaseLoadedContextForToolReload(engine)
     }
 
     private fun setImageReloadStatus(text: String) {

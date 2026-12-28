@@ -92,6 +92,10 @@ class TextIsolationAndHintsTest {
             SettingsHintPolicy.LocalApiLanWarningHint.KEY_PROTECTED,
             SettingsHintPolicy.resolveLocalApiLanWarning("sk-local-test"),
         )
+        assertEquals(
+            SettingsHintPolicy.LocalApiLanWarningHint.KEY_PROTECTED,
+            SettingsHintPolicy.resolveLocalApiLanWarning("", hasConfiguredKey = true),
+        )
     }
 
     @Test

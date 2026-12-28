@@ -9,6 +9,63 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ImageNativeInitTest {
+    @Test fun unsupportedDeviceFailsBeforeDlopen() {
+        val events = mutableListOf<String>()
+        val result = imageNativeInitWithDeviceGate(
+            sdkInt = 28,
+            socModel = "SM8450",
+            backendDescription = "",
+            unavailable = { error("unused") },
+            preLoadCpuUnsupportedReason = { events += "cpu"; null },
+            loadLibrary = { events += "dlopen" },
+            nativeCpuUnsupportedReason = { events += "native"; null },
+            configureRuntime = { events += "configure" },
+        )
+        assertTrue(result is ImageState.Error)
+        assertTrue(requireNotNull((result as ImageState.Error).exception.message).contains("API 29"))
+        assertTrue(events.isEmpty())
+    }
+
+    @Test fun legacyHexagonFailsBeforeCpuProbeOrDlopenEvenWithConflictingReports() {
+        for ((soc, description, expected) in listOf(
+            Triple("SM8350", "", 68),
+            Triple("QTI sm8450-ab", "HTP0 (v73)", 69),
+            Triple("SM8475P", "CPU", 69),
+            Triple("SM8845", "Hexagon NPU (v66)", 66),
+            Triple("SM8550", "HTP0 (v69)", 69),
+        )) {
+            val result = imageNativeInitWithDeviceGate(
+                sdkInt = 29,
+                socModel = soc,
+                backendDescription = description,
+                unavailable = { error("unused") },
+                preLoadCpuUnsupportedReason = { error("unexpected CPU probe") },
+                loadLibrary = { error("unexpected dlopen") },
+                nativeCpuUnsupportedReason = { error("unexpected native probe") },
+                configureRuntime = { error("unexpected runtime setup") },
+            )
+            val failure = (result as ImageState.Error).exception
+            assertTrue(failure is UnsupportedOperationException)
+            assertTrue("$soc / $description", failure.message.orEmpty().contains("v$expected"))
+        }
+    }
+
+    @Test fun api29WithNonHexagonBackendStillChecksCpuBeforeLoadingImageGen() {
+        val events = mutableListOf<String>()
+        val result = imageNativeInitWithDeviceGate(
+            sdkInt = 29,
+            socModel = "MT6991",
+            backendDescription = "Vulkan GPU (driver v69)",
+            unavailable = { error("unused") },
+            preLoadCpuUnsupportedReason = { events += "cpu"; null },
+            loadLibrary = { events += "dlopen" },
+            nativeCpuUnsupportedReason = { events += "native"; null },
+            configureRuntime = { events += "configure" },
+        )
+        assertEquals(ImageState.Initialized, result)
+        assertEquals(listOf("cpu", "dlopen", "native", "configure"), events)
+    }
+
     @Test fun missingLibraryAndJniSymbolsAreRecoverable() {
         for (diagnostic in listOf("dlopen failed: libimagegen.so not found", "No implementation found for nativeSetenv")) {
             val cause = UnsatisfiedLinkError(diagnostic)
@@ -86,6 +143,20 @@ class ImageNativeInitTest {
         assertFalse("runtime configure must not run on unsupported CPU", configureCalled)
     }
 
+    @Test fun successfulZeroMaskRejectsImageGenBeforeDlopen() {
+        val features = CpuFeatures.readFeatures({}, { 0L }, { error("zero is a successful probe") })
+        assertEquals(emptySet<String>(), features)
+        val failure = imageNativeInitWithCpuGate(
+            unavailable = { error("unused") },
+            preLoadCpuUnsupportedReason = { CpuFeatures.imageGenCpuUnsupportedReason(features) },
+            loadLibrary = { error("unsupported CPU must fail before loading ImageGen") },
+            nativeCpuUnsupportedReason = { error("unused") },
+            configureRuntime = { error("unused") },
+        ) as ImageState.Error
+        assertTrue(failure.exception is UnsupportedOperationException)
+        assertTrue(failure.exception.message.orEmpty().contains("asimddp"))
+    }
+
     @Test fun restrictedCpuInfoFallsThroughToAuthoritativeNativeHwcapGate() {
         var dlopenCalled = false
         var configureCalled = false
@@ -94,8 +165,10 @@ class ImageNativeInitTest {
         val failure = requireNotNull(
             imageNativeInitWithCpuGate(
                 unavailable = { error("unused") },
-                // Empty feature set simulates SELinux-restricted /proc/cpuinfo.
-                preLoadCpuUnsupportedReason = { CpuFeatures.imageGenCpuUnsupportedReason(emptySet()) },
+                preLoadCpuUnsupportedReason = {
+                    val unknown = CpuFeatures.readFeatures({}, { -1L }, { throw SecurityException() })
+                    CpuFeatures.imageGenCpuUnsupportedReason(unknown)
+                },
                 loadLibrary = { dlopenCalled = true },
                 nativeCpuUnsupportedReason = { nativeReason },
                 configureRuntime = { configureCalled = true },

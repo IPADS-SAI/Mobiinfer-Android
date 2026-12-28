@@ -38,10 +38,18 @@ object ModelPrefsStore {
     // releases where elastic resize defaulted to true are switched off once without
     // clobbering a later manual opt-in.
     const val KEY_XIAOMI_ELASTIC_DEFAULT_MIGRATED = "xiaomi_elastic_default_v1_migrated"
-    const val KEY_XIAOMI_NPU_MMAP_NOTICE_SHOWN = "xiaomi_npu_mmap_notice_shown"
+    const val KEY_XIAOMI_NPU_MMAP_NOTICE_SHOWN = "xiaomi_npu_mmap_notice_v2_shown"
     const val KEY_LEGACY_SNAPDRAGON_NOTICE_SHOWN = "legacy_snapdragon_compat_notice_shown"
+    const val KEY_NON_NPU_NOTICE_SHOWN = "non_npu_compat_notice_shown"
     const val KEY_DMA_PACING = "htp_dma_pacing_foreground_enabled"
     const val KEY_KV_SNAPSHOT_ENABLED = "kv_snapshot_enabled"
+    const val KEY_CONTEXT_FOLDING_ENABLED = "context_folding_enabled"
+    const val KEY_KV_CACHE_PRECISION = "kv_cache_precision"
+    const val KV_PRECISION_AUTO = "auto"
+    const val KV_PRECISION_F16 = "f16"
+    const val KV_PRECISION_Q8_0 = "q8_0"
+    const val KV_PRECISION_TQ4_0 = "tq4_0"
+    const val KV_CACHE_PREF_FILE = "kv_cache_type.pref"
     const val KEY_MODEL_SWITCHED = "model_switched"
     const val KEY_ENABLE_THINKING = "enable_thinking"
     const val KEY_SAMPLING_TEMPERATURE = "sampling_temperature"
@@ -75,6 +83,10 @@ object ModelPrefsStore {
     const val KEY_IMAGE_CHAT_TOOL = "image_gen_chat_tool"
     // Per (model id, file name) ownership of a shared accessory file.
     const val KEY_SHARED_EXTRA = "image_extra_owner"
+    // Owner model id of an in-progress (.tmp) shared accessory download so
+    // sibling variants sharing the same extra files never show a phantom
+    // paused progress bar while another variant is downloading or paused.
+    const val KEY_SHARED_EXTRA_TMP_OWNER = "image_extra_tmp_owner"
 
     const val MIN_MEMORY_BUDGET_MB = 3800
     const val DEFAULT_MEMORY_BUDGET_MB = 10200
@@ -182,8 +194,26 @@ object ModelPrefsStore {
         SD_8_GEN_3("SM8650"),
     }
 
-    internal fun currentSocModel(): String =
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) Build.SOC_MODEL.orEmpty() else ""
+    internal fun currentSocModel(): String {
+        val buildValue = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            Build.SOC_MODEL.orEmpty().trim()
+        } else {
+            ""
+        }
+        return resolveSocModel(buildValue) {
+            runCatching {
+                val type = Class.forName("android.os.SystemProperties")
+                type.getMethod("get", String::class.java)
+                    .invoke(null, "ro.soc.model") as? String
+            }.getOrNull()
+        }
+    }
+
+    internal fun resolveSocModel(buildValue: String?, readProperty: () -> String?): String {
+        // Android reports Build.UNKNOWN when the public property is unavailable.
+        fun normalized(value: String?) = value.orEmpty().trim().takeUnless { it.equals("unknown", ignoreCase = true) }.orEmpty()
+        return normalized(buildValue).ifBlank { normalized(readProperty()) }
+    }
 
     internal fun detectLegacySnapdragonChip(
         socModel: String = currentSocModel(),
@@ -211,6 +241,31 @@ object ModelPrefsStore {
 
     internal fun markLegacySnapdragonNoticeShown(preferences: SharedPreferences) {
         preferences.edit().putBoolean(KEY_LEGACY_SNAPDRAGON_NOTICE_SHOWN, true).apply()
+    }
+
+    fun shouldShowNonNpuDeviceNotice(context: Context): Boolean =
+        shouldShowNonNpuDeviceNotice(
+            preferences = prefs(context),
+            backendProbed = LlamaEngine.isBackendProbed(),
+            activeBackend = LlamaEngine.getActiveBackend(),
+        )
+
+    internal fun shouldShowNonNpuDeviceNotice(
+        preferences: SharedPreferences,
+        backendProbed: Boolean,
+        activeBackend: RuntimeBackend,
+        socModel: String = currentSocModel(),
+    ): Boolean =
+        backendProbed &&
+            !activeBackend.isHexagonNpu &&
+            detectLegacySnapdragonChip(socModel) == null &&
+            !preferences.getBoolean(KEY_NON_NPU_NOTICE_SHOWN, false)
+
+    fun markNonNpuDeviceNoticeShown(context: Context) =
+        markNonNpuDeviceNoticeShown(prefs(context))
+
+    internal fun markNonNpuDeviceNoticeShown(preferences: SharedPreferences) {
+        preferences.edit().putBoolean(KEY_NON_NPU_NOTICE_SHOWN, true).apply()
     }
 
     fun shouldShowXiaomiNpuMmapNotice(context: Context): Boolean =
@@ -256,7 +311,7 @@ object ModelPrefsStore {
             am.getMemoryInfo(info)
             seedDeviceDefaults(
                 prefs = prefs,
-                soc = Build.SOC_MODEL,
+                soc = currentSocModel(),
                 totalBytes = info.totalMem,
                 manufacturer = manufacturer,
                 brand = brand,
@@ -277,7 +332,7 @@ object ModelPrefsStore {
     ) {
         val arch = HexagonArch.resolve(backendDescription, soc)
         if (prefs.all.isNotEmpty() || arch != HexagonArch.V81 ||
-            totalBytes < 14L * 1024 * 1024 * 1024
+            RamTier.fromBytes(totalBytes) < RamTier.RAM_16G
         ) return
         prefs.edit()
             .putInt(KEY_MEMORY_BUDGET_MB, minOf(11200, computeMaxMemoryBudgetMb(totalBytes)))
@@ -462,7 +517,8 @@ object ModelPrefsStore {
         val lowVmemCap = when {
             model.expertsDirectory == null -> MAX_LOW_VMEM_DENSE_CONTEXT_SIZE
             model.id.startsWith("qwen4-") || model.id.startsWith("qwen35-") -> MAX_LOW_VMEM_HYBRID_CONTEXT_SIZE
-            totalRamMb in 1L until 11_000L -> MAX_LOW_VMEM_ATTN_LOW_RAM_CONTEXT_SIZE
+            RamTier.fromDecimalMb(totalRamMb) == RamTier.RAM_LE_6G ||
+                RamTier.fromDecimalMb(totalRamMb) == RamTier.RAM_8G -> MAX_LOW_VMEM_ATTN_LOW_RAM_CONTEXT_SIZE
             else -> MAX_LOW_VMEM_ATTN_CONTEXT_SIZE
         }
         return minOf(ramBounded, lowVmemCap)
@@ -570,6 +626,84 @@ object ModelPrefsStore {
 
     internal fun setKvSnapshotEnabled(preferences: SharedPreferences, enabled: Boolean) {
         preferences.edit().putBoolean(KEY_KV_SNAPSHOT_ENABLED, enabled).apply()
+    }
+
+    /**
+     * Multi-turn & tool-output context folding preference (default ON).
+     * Applies live on the next turn without forcing a model reload.
+     */
+    fun isContextFoldingEnabled(context: Context): Boolean =
+        isContextFoldingEnabled(prefs(context))
+
+    internal fun isContextFoldingEnabled(preferences: SharedPreferences): Boolean =
+        preferences.getBoolean(KEY_CONTEXT_FOLDING_ENABLED, true)
+
+    fun setContextFoldingEnabled(context: Context, enabled: Boolean) =
+        setContextFoldingEnabled(prefs(context), enabled)
+
+    internal fun setContextFoldingEnabled(preferences: SharedPreferences, enabled: Boolean) {
+        preferences.edit().putBoolean(KEY_CONTEXT_FOLDING_ENABLED, enabled).apply()
+    }
+
+    /**
+     * Target KV cache quantization mode ("auto", "f16", "q8_0", or experimental "tq4_0").
+     * Changing this setting marks [KEY_RUNTIME_RELOAD] so the next chat turn reloads
+     * the model with the new KV cache precision.
+     */
+    fun normalizeKvCachePrecision(raw: String?): String = when (raw?.trim()?.lowercase()) {
+        KV_PRECISION_F16 -> KV_PRECISION_F16
+        KV_PRECISION_Q8_0 -> KV_PRECISION_Q8_0
+        KV_PRECISION_TQ4_0 -> KV_PRECISION_TQ4_0
+        else -> KV_PRECISION_AUTO
+    }
+
+    fun getKvCachePrecision(context: Context): String =
+        getKvCachePrecision(prefs(context))
+
+    internal fun getKvCachePrecision(preferences: SharedPreferences): String =
+        normalizeKvCachePrecision(preferences.getString(KEY_KV_CACHE_PRECISION, KV_PRECISION_AUTO))
+
+    fun setKvCachePrecision(context: Context, mode: String) {
+        val normalized = normalizeKvCachePrecision(mode)
+        setKvCachePrecision(prefs(context), normalized)
+        syncKvCachePrecisionPrefFile(context.cacheDir, normalized)
+    }
+
+    internal fun setKvCachePrecision(preferences: SharedPreferences, mode: String) {
+        val normalized = normalizeKvCachePrecision(mode)
+        val previous = getKvCachePrecision(preferences)
+        preferences.edit()
+            .putString(KEY_KV_CACHE_PRECISION, normalized)
+            .apply {
+                if (normalized != previous) {
+                    putBoolean(KEY_RUNTIME_RELOAD, true)
+                }
+            }
+            .apply()
+    }
+
+    fun syncKvCachePrecisionPrefFile(context: Context) {
+        syncKvCachePrecisionPrefFile(context.cacheDir, getKvCachePrecision(context))
+    }
+
+    internal fun syncKvCachePrecisionPrefFile(cacheDir: File, mode: String) {
+        val normalized = normalizeKvCachePrecision(mode)
+        val target = File(cacheDir, KV_CACHE_PREF_FILE)
+        try {
+            if (normalized == KV_PRECISION_AUTO) {
+                if (target.exists()) target.delete()
+                return
+            }
+            cacheDir.mkdirs()
+            val tmp = File(cacheDir, "$KV_CACHE_PREF_FILE.tmp")
+            tmp.writeText(normalized, Charsets.UTF_8)
+            if (!tmp.renameTo(target)) {
+                target.writeText(normalized, Charsets.UTF_8)
+                tmp.delete()
+            }
+        } catch (_: Exception) {
+            // Non-fatal: runtime falls back to built-in auto KV precision.
+        }
     }
 
     /** Returns true once after a load-time setting changed. */
@@ -1088,6 +1222,40 @@ object ModelPrefsStore {
         return ModelInfo.ALL_KNOWN_MODELS
             .filter { it.extraFiles.contains(name) && p.getBoolean(extraOwnerKey(it.id, name), false) }
             .map { it.id }
+    }
+
+    internal fun extraTmpOwnerKey(name: String): String =
+        "$KEY_SHARED_EXTRA_TMP_OWNER.$name"
+
+    internal fun getSharedExtraTmpOwner(context: Context, name: String): String? =
+        getSharedExtraTmpOwner(prefs(context), name)
+
+    internal fun getSharedExtraTmpOwner(preferences: SharedPreferences, name: String): String? =
+        preferences.getString(extraTmpOwnerKey(name), null)?.takeIf { it.isNotBlank() }
+
+    internal fun setSharedExtraTmpOwner(context: Context, name: String, modelId: String) =
+        setSharedExtraTmpOwner(prefs(context), name, modelId)
+
+    internal fun setSharedExtraTmpOwner(preferences: SharedPreferences, name: String, modelId: String) {
+        preferences.edit().putString(extraTmpOwnerKey(name), modelId).apply()
+    }
+
+    internal fun clearSharedExtraTmpOwner(
+        context: Context,
+        name: String,
+        expectedModelId: String? = null
+    ) = clearSharedExtraTmpOwner(prefs(context), name, expectedModelId)
+
+    internal fun clearSharedExtraTmpOwner(
+        preferences: SharedPreferences,
+        name: String,
+        expectedModelId: String? = null
+    ) {
+        val key = extraTmpOwnerKey(name)
+        if (expectedModelId != null && preferences.getString(key, null) != expectedModelId) {
+            return
+        }
+        preferences.edit().remove(key).apply()
     }
 
     fun isValidLocalApiPort(port: Int): Boolean =

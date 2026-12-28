@@ -26,12 +26,19 @@ class MiniCPMApplication : Application() {
         // Persist sanitized uncaught-exception diagnostics so the next launch
         // can ask the user for explicit consent to upload the crash log.
         CrashReportStore.installUncaughtExceptionHandler(this)
+        // Track process-wide foreground/background transitions for image stack idle release.
+        ImageIdleReleaseController.install(this)
+        // Install HTP / DMA-BUF graceful teardown defense lines (swipe-away,
+        // background idle/trim unload, and thermal critical pre-emptive unload).
+        HtpLifecycleDefenseManager.install(this)
     }
 
     @Suppress("DEPRECATION")
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         MoeMemoryPressure.onTrimMemory(level)
+        ImageIdleReleaseController.onTrimMemory(level)
+        HtpLifecycleDefenseManager.onTrimMemory(level)
         if (level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
             level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW
         ) {
@@ -42,6 +49,8 @@ class MiniCPMApplication : Application() {
     override fun onLowMemory() {
         super.onLowMemory()
         MoeMemoryPressure.onLowMemory()
+        ImageIdleReleaseController.onLowMemory()
+        HtpLifecycleDefenseManager.onLowMemory()
         Log.i(TAG, "onLowMemory enqueued; snapshot=${MoeMemoryPressure.snapshot()}")
     }
 
