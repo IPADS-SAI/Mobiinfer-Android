@@ -578,6 +578,14 @@ static jboolean init_imagegen_locked(
     return JNI_TRUE;
 }
 
+// The JNI guard also contains failures in cleanup or error reporting.
+static void on_image_init_error(const char * message) {
+    std::lock_guard<std::mutex> ctx_lock(g_ctx_mutex);
+    release_context_and_moe_locked();
+    set_last_error(message);
+    LOG_E("imagegen initialization failed: %s", message);
+}
+
 extern "C" {
 
 // Authoritative kernel AT_HWCAP check executed immediately after dlopen("imagegen")
@@ -637,7 +645,7 @@ Java_com_mobiinfer_demo_ImageEngine_nativeInit(
         jstring diffusionModelPath, jstring llmPath, jstring vaePath,
         jstring tokenizerPath, jint nThreads, jstring backend, jint hexagonArch,
         jint hexagonStatus, jint ramTier, jint vmemTier, jint policyFlags) {
-    try {
+    return jni_guard::jni_catch_all([&]() -> jboolean {
         const std::string model = jstringToStdString(env, diffusionModelPath);
         const std::string llm   = jstringToStdString(env, llmPath);
         const std::string vae   = jstringToStdString(env, vaePath);
@@ -648,19 +656,7 @@ Java_com_mobiinfer_demo_ImageEngine_nativeInit(
         return init_imagegen_locked(
             model, llm, vae, tok, "", "", 0u, "", 0u, 0,
             nThreads, be, hexagonArch, hexagonStatus, ramTier, vmemTier, policyFlags, /*is_ext_init=*/false);
-    } catch (const std::exception & e) {
-        std::lock_guard<std::mutex> ctx_lock(g_ctx_mutex);
-        release_context_and_moe_locked();
-        set_last_error(e.what());
-        LOG_E("imagegen initialization failed: %s", e.what());
-        return JNI_FALSE;
-    } catch (...) {
-        std::lock_guard<std::mutex> ctx_lock(g_ctx_mutex);
-        release_context_and_moe_locked();
-        set_last_error("unknown imagegen initialization error");
-        LOG_E("unknown imagegen initialization error");
-        return JNI_FALSE;
-    }
+    }, static_cast<jboolean>(JNI_FALSE), on_image_init_error);
 }
 
 // Extended initializer supporting optional connectors (LLaDA-Image) and
@@ -673,7 +669,7 @@ Java_com_mobiinfer_demo_ImageEngine_nativeInitEx(
         jstring moeManifestPath, jint moeMode, jstring moeBackend, jlong moeBudgetMb,
         jint nThreads, jstring backend, jint hexagonArch,
         jint hexagonStatus, jint ramTier, jint vmemTier, jint policyFlags) {
-    try {
+    return jni_guard::jni_catch_all([&]() -> jboolean {
         const std::string conn     = jstringToStdString(env, connectorsPath);
         const std::string manifest = jstringToStdString(env, moeManifestPath);
         const std::string mbe      = jstringToStdString(env, moeBackend);
@@ -722,19 +718,7 @@ Java_com_mobiinfer_demo_ImageEngine_nativeInitEx(
         return init_imagegen_locked(
             model, llm, vae, tok, conn, manifest, mode, mbe, backend_kind, moeBudgetMb,
             nThreads, be, hexagonArch, hexagonStatus, ramTier, vmemTier, policyFlags, use_ext);
-    } catch (const std::exception & e) {
-        std::lock_guard<std::mutex> ctx_lock(g_ctx_mutex);
-        release_context_and_moe_locked();
-        set_last_error(e.what());
-        LOG_E("imagegen extended initialization failed: %s", e.what());
-        return JNI_FALSE;
-    } catch (...) {
-        std::lock_guard<std::mutex> ctx_lock(g_ctx_mutex);
-        release_context_and_moe_locked();
-        set_last_error("unknown imagegen extended initialization error");
-        LOG_E("unknown imagegen extended initialization error");
-        return JNI_FALSE;
-    }
+    }, static_cast<jboolean>(JNI_FALSE), on_image_init_error);
 }
 
 JNIEXPORT jlong JNICALL
