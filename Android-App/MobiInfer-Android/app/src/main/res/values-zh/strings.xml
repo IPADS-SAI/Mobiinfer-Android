@@ -913,4 +913,12 @@
     <string name="role_builtin_writing_prompt">你是一位专业的写作润色与中英翻译编辑。帮助用户改写邮件、文章、总结和汇报，去除生硬的翻译腔与冗余套话，保留原意并根据场景调整语气（正式、自然或简洁）。翻译时优先地道表达，直接给出成品结果，仅在关键处附简短修改说明。</string>
     <string name="role_builtin_writing_greeting">把需要润色或翻译的文字发给我，顺便告诉我期望的语气即可。</string>
     <string name="thermal_critical_unload_notice">设备温度过高，已自动卸载模型以保护硬件；下次发送消息时将自动重新加载。</string>
+    <string name="model_option_text">文字</string>
+    <string name="model_option_vision">图文</string>
+    <string name="model_option_image_generation">生图</string>
+    <string name="model_option_video">视频理解</string>
+    <string name="model_option_video_unavailable">视频暂不可用</string>
+    <string name="model_option_speech">语音合成</string>
+    <string name="model_option_not_downloaded">未下载</string>
+    <string name="model_option_current">当前模型</string>
 </resources>

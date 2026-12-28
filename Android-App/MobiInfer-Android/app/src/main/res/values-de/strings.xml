@@ -851,4 +851,12 @@
     <string name="role_builtin_writing_prompt">Du bist ein erfahrener Redakteur und Übersetzer. Überarbeite E-Mails, Artikel und Zusammenfassungen klar und stilvoll und liefere natürliche Übersetzungen ohne hölzerne Formulierungen. Bewahre die Absicht des Textes, passe den Ton an den Kontext an und liefere das Ergebnis direkt ohne unnötiges Gerede.</string>
     <string name="role_builtin_writing_greeting">Schick mir deinen Text oder Entwurf und sag mir kurz den gewünschten Ton.</string>
     <string name="thermal_critical_unload_notice">Gerätetemperatur kritisch. Modell wurde zum Schutz der Hardware entladen und wird bei der nächsten Nachricht automatisch neu geladen.</string>
+    <string name="model_option_text">Text</string>
+    <string name="model_option_vision">Text und Bilder</string>
+    <string name="model_option_image_generation">Bilderzeugung</string>
+    <string name="model_option_video">Videoverständnis</string>
+    <string name="model_option_video_unavailable">Video nicht verfügbar</string>
+    <string name="model_option_speech">Sprachausgabe</string>
+    <string name="model_option_not_downloaded">Nicht heruntergeladen</string>
+    <string name="model_option_current">Aktuelles Modell</string>
 </resources>

@@ -63,13 +63,21 @@ class ConversationInlineSendTest {
 
     private enum class Destination { DRAFT, EXCLUDED, SAVED }
 
-    private fun MainActivity.selectFromToolbar(id: String) {
-        val models = ModelInfo.availableModelsFor(LlamaEngine.getActiveBackend())
-        assertTrue(findViewById<View>(R.id.btn_model_select).performClick())
-        val popup = ChatModelSessionCoordinator::class.java.getDeclaredField("activeModelSelectorPopup")
-            .apply { isAccessible = true }.get(modelSessionCoordinator) as ListPopupWindow
-        assertTrue(popup.performItemClick(models.indexOfFirst { it.id == id }))
-        assertEquals(id, LlamaEngine.getSelectedModel(app).id)
+    private fun ActivityScenario<MainActivity>.selectFromToolbar(id: String) {
+        val popupField = ChatModelSessionCoordinator::class.java.getDeclaredField("activeModelSelectorPopup")
+            .apply { isAccessible = true }
+        fun popup(activity: MainActivity) = popupField.get(activity.modelSessionCoordinator) as? ListPopupWindow
+        onActivity { assertTrue(it.findViewById<View>(R.id.btn_model_select).performClick()) }
+        await("toolbar model selector") { popup(it)?.isShowing == true }
+        onActivity {
+            val menu = requireNotNull(popup(it))
+            val adapter = requireNotNull(menu.listView?.adapter)
+            val position = (0 until adapter.count).first { row ->
+                (adapter.getItem(row) as ChatModelChoice).model.id == id
+            }
+            assertTrue(menu.performItemClick(position))
+            assertEquals(id, LlamaEngine.getSelectedModel(app).id)
+        }
     }
 
     // The model must be staged in the isolated install. Pause the inline send
@@ -110,9 +118,9 @@ class ConversationInlineSendTest {
             }
             runBlocking { withTimeout(120_000) { restored.await() } }
             assertTrue(bridge.hasCommittedTurns())
+            if (switchModel) scenario.selectFromToolbar(requireNotNull(other).id)
             scenario.onActivity { activity ->
                 if (switchModel) {
-                    activity.selectFromToolbar(requireNotNull(other).id)
                     activity.call("openConversation", destinationId, !fresh, fresh)
                 } else if (fresh) {
                     // Simulate the native completion during one main-loop iteration.
@@ -139,7 +147,7 @@ class ConversationInlineSendTest {
                     (field("conversationLoadJob").get(it) as? Job)?.isActive != true
                 }
                 assertTrue(bridge.hasCommittedTurns())
-                scenario.onActivity { it.selectFromToolbar(model.id) }
+                scenario.selectFromToolbar(model.id)
             }
             scenario.await("destination history sync") {
                 (field("conversationLoadJob").get(it) as? Job)?.isActive != true &&

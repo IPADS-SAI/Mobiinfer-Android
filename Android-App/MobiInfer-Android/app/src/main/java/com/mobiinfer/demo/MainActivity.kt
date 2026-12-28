@@ -1789,7 +1789,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     /** Toolbar dropdown that changes [selectedModelId] only (lazy loading). */
-    private fun showModelSelector() = modelSessionCoordinator.showModelSelector(btnModelSelect)
+    private fun showModelSelector() = modelSessionCoordinator.showModelSelector(findViewById(R.id.toolbar))
 
     // ------------------------------------------------------------------
     // Text-to-image (an image checkpoint is the selected model)
