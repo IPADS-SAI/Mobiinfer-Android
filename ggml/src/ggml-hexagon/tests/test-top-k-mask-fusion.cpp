@@ -548,6 +548,65 @@ int main() {
             }
             ggml_free(ctx);
         }
+
+        // Direct kparams contract tests for the oversized qsa_block_pick_idx DDR-src1 exemption:
+        // verify it enables HTP_GET_ROWS_KERNEL_SAMETYPE (vtcm_size=0) ONLY for contiguous,
+        // non-extended I32 qsa_block_pick_idx when HTP_FUSE_TOP_K_MASK is enabled, and rejects
+        // generic oversized tensors so they never fall back to per-row 4-byte DDR DMAs.
+        {
+            struct ddr_kp_case {
+                const char * name;
+                bool         name_pick_idx;
+                ggml_type    src0_type;
+                ggml_type    src1_type;
+                int64_t      ne00;
+                bool         noncontig_src1;
+                uint64_t     opfusion;
+                bool         expect_ok;
+                uint32_t     expect_vtcm;
+            };
+            const ddr_kp_case ddr_cases[] = {
+                { "ddr_src1_pos_qsa_block_pick_idx",  true,  GGML_TYPE_I32, GGML_TYPE_I32, 1, false, 1,                    true,  0u },
+                { "ddr_src1_pos_flag_bitmask",        true,  GGML_TYPE_I32, GGML_TYPE_I32, 1, false, HTP_FUSE_TOP_K_MASK,  true,  0u },
+                { "ddr_src1_neg_unnamed_tensor",      false, GGML_TYPE_I32, GGML_TYPE_I32, 1, false, 1,                    false, 0u },
+                { "ddr_src1_neg_fusion_off",          true,  GGML_TYPE_I32, GGML_TYPE_I32, 1, false, 0,                    false, 0u },
+                { "ddr_src1_neg_top_k_mask_bit_off",  true,  GGML_TYPE_I32, GGML_TYPE_I32, 1, false, ~HTP_FUSE_TOP_K_MASK, false, 0u },
+                { "ddr_src1_neg_noncontig_src1",      true,  GGML_TYPE_I32, GGML_TYPE_I32, 1, true,  1,                    false, 0u },
+                { "ddr_src1_neg_f32_src0",            true,  GGML_TYPE_F32, GGML_TYPE_I32, 1, false, 1,                    false, 0u },
+                { "ddr_src1_neg_ne00_4",              true,  GGML_TYPE_I32, GGML_TYPE_I32, 4, false, 1,                    false, 0u },
+                { "ddr_src1_neg_i64_src1",            true,  GGML_TYPE_I32, GGML_TYPE_I64, 1, false, 1,                    false, 0u },
+            };
+            for (const auto & dc : ddr_cases) {
+                ggml_hexagon_session sess;
+                sess.vtcm_size  = 8u << 20; // 8 MiB < 2051 * 1024 * 4 = 8,400,896 B
+                sess.n_hvx      = 8;
+                sess.mdev_count = 1;
+                opt_opfusion    = dc.opfusion;
+
+                ggml_init_params gp = { 4u * 1024u * 1024u, nullptr, true };
+                ggml_context * ctx = ggml_init(gp);
+                ggml_tensor * cand_cells = ggml_new_tensor_3d(ctx, dc.src0_type, dc.ne00, 514 * 4, 1024);
+                ggml_tensor * pick_base  = ggml_new_tensor_2d(ctx, dc.src1_type, 2051, 1024);
+                if (dc.name_pick_idx) {
+                    ggml_set_name(pick_base, "qsa_block_pick_idx");
+                }
+                ggml_tensor * pick_s = pick_base;
+                if (dc.noncontig_src1) {
+                    pick_s = ggml_view_2d(ctx, pick_base, 2051, 1024, pick_base->nb[1] + 64, 0);
+                }
+                ggml_tensor * gr = ggml_new_tensor_3d(ctx, dc.src0_type, dc.ne00, 2051, 1024);
+                htp_get_rows_kernel_params kp = {};
+                const bool ok = htp_kparams_solve_repeat_get_rows(&sess, cand_cells, pick_s, gr, &kp);
+                check(ok == dc.expect_ok, dc.name);
+                if (dc.expect_ok && ok) {
+                    check(kp.n_hvx > 0 && kp.vtcm_size == dc.expect_vtcm &&
+                          kp.kernel_type == HTP_GET_ROWS_KERNEL_SAMETYPE,
+                          "ddr_src1 kparams uses SAMETYPE with vtcm_size=0 and n_hvx>0");
+                }
+                ggml_free(ctx);
+            }
+            opt_opfusion = 1;
+        }
     }
 
     std::printf("\ntest-top-k-mask-fusion: %s (%d failure(s))\n", g_failures ? "FAIL" : "PASS", g_failures);
