@@ -1718,7 +1718,8 @@ static void test_unified_prop_registry_snapshots() {
 }
 
 static void test_dspine_draft_upper_htp_pin_policy() {
-    // Only pin DFlashSpine draft to HTP1 when running a dual/multi-HTP split with a valid HTP1 device.
+    // Pin compact DFlashSpine and DFlash2 drafts to HTP1 when running a dual/multi-HTP split
+    // with a valid HTP1 device, while keeping oversized or non-pin drafts on the default device list.
     CHECK(mobiinfer::should_pin_dspine_draft_to_upper_htp(/*is_dspine=*/true,  /*n_htp=*/2, /*has_htp1=*/true),
           "dspine on 2-HTP with valid HTP1 pins draft to HTP1");
     CHECK(!mobiinfer::should_pin_dspine_draft_to_upper_htp(/*is_dspine=*/true,  /*n_htp=*/1, /*has_htp1=*/true),
@@ -1726,7 +1727,23 @@ static void test_dspine_draft_upper_htp_pin_policy() {
     CHECK(!mobiinfer::should_pin_dspine_draft_to_upper_htp(/*is_dspine=*/true,  /*n_htp=*/2, /*has_htp1=*/false),
           "dspine without HTP1 stays on default device list");
     CHECK(!mobiinfer::should_pin_dspine_draft_to_upper_htp(/*is_dspine=*/false, /*n_htp=*/2, /*has_htp1=*/true),
-          "non-dspine draft (DFlash/DSpark/EAGLE3) stays on default device list");
+          "dspine wrapper returns false when is_dspine=false");
+
+    // Unified pin helper covers both DRAFT_DSPINE (~226 MiB) and DRAFT_DFLASH (~233-431 MiB).
+    CHECK(mobiinfer::should_pin_draft_to_upper_htp(/*is_dspine=*/false, /*is_dflash=*/true, /*n_htp=*/2, /*has_htp1=*/true, 233599104LL),
+          "DFlash2 Q4_0 on 2-HTP with valid HTP1 pins draft to HTP1");
+    CHECK(mobiinfer::should_pin_draft_to_upper_htp(/*is_dspine=*/false, /*is_dflash=*/true, /*n_htp=*/2, /*has_htp1=*/true, 431124608LL),
+          "DFlash2 Q8_0 on 2-HTP with valid HTP1 pins draft to HTP1");
+    CHECK(mobiinfer::should_pin_draft_to_upper_htp(/*is_dspine=*/true,  /*is_dflash=*/false, /*n_htp=*/2, /*has_htp1=*/true, 236978176LL),
+          "DFlashSpine on 2-HTP with valid HTP1 pins draft to HTP1");
+    CHECK(!mobiinfer::should_pin_draft_to_upper_htp(/*is_dspine=*/false, /*is_dflash=*/true, /*n_htp=*/1, /*has_htp1=*/true, 233599104LL),
+          "DFlash2 on 1-HTP stays on default device list");
+    CHECK(!mobiinfer::should_pin_draft_to_upper_htp(/*is_dspine=*/false, /*is_dflash=*/true, /*n_htp=*/2, /*has_htp1=*/false, 233599104LL),
+          "DFlash2 without HTP1 stays on default device list");
+    CHECK(!mobiinfer::should_pin_draft_to_upper_htp(/*is_dspine=*/false, /*is_dflash=*/false, /*n_htp=*/2, /*has_htp1=*/true, 233599104LL),
+          "non-dspine/non-dflash draft (DSpark/EAGLE3) stays on default device list");
+    CHECK(!mobiinfer::should_pin_draft_to_upper_htp(/*is_dspine=*/false, /*is_dflash=*/true, /*n_htp=*/2, /*has_htp1=*/true, 900LL * 1024 * 1024),
+          "oversized draft > 768 MiB stays on default dual-HTP device list");
 }
 
 int main() {

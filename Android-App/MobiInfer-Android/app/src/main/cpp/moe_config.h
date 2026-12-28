@@ -220,7 +220,7 @@ struct DraftDefaultsInput {
 };
 
 inline int default_hc_group_norm(const DraftDefaultsInput & in) {
-    return in.is_dflash && in.qwen4 && in.is_q2k_layer ? 1 : 2;
+    return (in.is_dflash || in.is_dspine) && in.qwen4 && in.is_q2k_layer ? 1 : 2;
 }
 
 inline int default_draft_n_max(const DraftDefaultsInput & in) {
@@ -252,10 +252,17 @@ inline float default_draft_p_min(const DraftDefaultsInput & in) {
         if (!in.is_q2k_layer) {
             return in.cache_slots <= 140 ? 0.30f : 0.0f;
         }
-        // Keep cumulative p_min=0.25 on wider Q2_K windows (> 64 slots) instead
-        // of dropping to 0.0 so high-entropy prose (e.g. Chinese) does not flood
-        // cold-expert UFS reads with low-confidence draft tokens.
-        return in.cache_slots <= 64 ? 0.20f : 0.25f;
+        // Wide Q2_K windows (>= 128 slots, 96-98%+ hit rate) keep p_min=0.0 so
+        // cumulative-product truncation never clips DFlash2 n_max=6 prematurely
+        // (io_adapt throttles k dynamically if real UFS misses occur). Retain
+        // moderate static protection only for tighter windows (<= 64: 0.20, 65..127: 0.10).
+        if (in.cache_slots <= 64) {
+            return 0.20f;
+        }
+        if (in.cache_slots < 128) {
+            return 0.10f;
+        }
+        return 0.0f;
     }
     return 0.0f;
 }
@@ -871,14 +878,26 @@ inline std::string normalize_dense_backend_code(std::string_view code) {
     return "cpu";
 }
 
-// Pin compact DFlashSpine draft models (~226 MiB) to the upper-half HTP
+// Maximum draft GGUF size eligible for single-HTP1 pinning on dual-HTP layer
+// splits (DFlashSpine ~226 MiB, DFlash2 Q4_0 ~233 MiB, DFlash2 Q8_0 ~431 MiB).
+inline constexpr int64_t kUpperHtpDraftPinMaxBytes = 768LL * 1024 * 1024;
+
+// Pin compact DFlashSpine and DFlash2 draft models to the upper-half HTP
 // session (HTP1) on dual-HTP layer splits instead of inheriting the target's
-// {HTP0, HTP1} device list. On Qwen4 dual-HTP splits, upper layers and all
-// CLSM KV/GDN target layers reside on HTP1; keeping the draft on HTP1 avoids
-// splitting it across HTP0/HTP1 (15 splits -> 1 split) and keeps single-device
-// HTP fastpaths (Q8_0 QSA KV and direct HTP GDN) enabled.
+// {HTP0, HTP1} device list. Keeping compact drafts on HTP1 avoids splitting a
+// small draft across HTP0/HTP1 (eliminating cross-HTP peer-dependency batch
+// flushes on every draft step) and preserves single-device HTP fastpaths
+// (Q8_0 QSA KV and direct HTP GDN for DFlashSpine).
+inline bool should_pin_draft_to_upper_htp(
+        bool is_dspine, bool is_dflash, int n_htp, bool has_htp1, int64_t draft_bytes = 0) {
+    if (!(is_dspine || is_dflash) || n_htp <= 1 || !has_htp1) {
+        return false;
+    }
+    return draft_bytes <= 0 || draft_bytes <= kUpperHtpDraftPinMaxBytes;
+}
+
 inline bool should_pin_dspine_draft_to_upper_htp(bool is_dspine, int n_htp, bool has_htp1) {
-    return is_dspine && n_htp > 1 && has_htp1;
+    return should_pin_draft_to_upper_htp(is_dspine, /*is_dflash=*/false, n_htp, has_htp1);
 }
 
 } // namespace mobiinfer

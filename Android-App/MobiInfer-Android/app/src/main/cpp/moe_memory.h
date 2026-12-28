@@ -158,19 +158,20 @@ inline constexpr int64_t  kRamTier24GbBytes               = 20000000000LL;
 inline constexpr int kLowRamSlimmingMinMb       = 3800;
 inline constexpr int kLowRamSlimmingMaxBudgetMb = 7500;
 inline constexpr int kLowRamElasticComputeCap   = 16;
-inline constexpr int kNonpaged16gSweetSpotMaxMb = 7800;
+inline constexpr int kNonpaged16gSweetSpotMaxMb = 8400;
 
 // Without chunk paging, the dynamic expert window is backed at startup.
 // On < 14 GB devices (or unknown phys_ram_bytes == 0), target 2 GiB of system
 // headroom plus 512 MiB of startup scratch, subject to the 3.8 GB planner floor.
 // On 16 GB-tier devices ([14 GB, 20 GB), e.g. 16 GB SM8750 dual-HTP where
 // chunk_paging is off), reserve ~1.8 GiB of MemAvailable headroom and cap
-// startup below 8000 MB (7800 MB sweet spot) so we keep banks=1/ubatch=128
-// (W~108 + prefetch=8) and avoid both the 4.7 GB under-allocation cliff and
-// >= 8000 MB ZRAM swap storms. On >= 20 GB (24 GB+) devices, keep the full
-// requested ceiling uncapped AND preserve the conservative 2560 MiB reserve.
-// An unreadable MemAvailable must not turn a virtual ceiling into an eager
-// allocation. Android reports MiB here, the UI uses MB.
+// startup at 8400 MB so healthy 16 GB devices clear the 8000 MB Q2_K/HQ2
+// ubatch=256/batch=512 (banks=1) gate and reach W >= 128 while staying ~1.0 GB
+// below the legacy >= 9.4 GB ZRAM-storm range; tighter MemAvailable still backs
+// off smoothly via (available_mib - 1800 MiB). On >= 20 GB (24 GB+) devices,
+// keep the full requested ceiling uncapped AND preserve the conservative
+// 2560 MiB reserve. An unreadable MemAvailable must not turn a virtual ceiling
+// into an eager allocation. Android reports MiB here, the UI uses MB.
 inline int moe_nonpaged_startup_budget_mb(
         int requested_mb, int64_t available_mib, int64_t phys_ram_bytes = 0) {
     const bool is_16g_tier = phys_ram_bytes >= kRamTier16GbBytes && phys_ram_bytes < kRamTier24GbBytes;
