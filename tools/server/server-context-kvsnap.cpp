@@ -190,14 +190,8 @@ uint64_t server_kv_snapshot_min_bytes_from_geometry(
     return bytes;
 }
 
-// Zero-IO conservative lower bound on the serialized KV snapshot size for a
-// default KV context whose sequence holds contiguous, non-gapped positions
-// [pos_min..pos_max] (the invariant maintained by server_context prefill save
-// sites). Callers with active SWA or non-default context types (e.g. MTP draft)
-// pass allow_kv_payload = false; SWA/SWA-sink, evicted, MLA, recurrent,
-// diffusion, encoder-decoder, and custom-filter/layer-sharing architectures
-// also fall back conservatively to header+tokens so min_est <= exact_saved_bytes
-// holds without false rejects.
+// Only include payload for layouts whose serialized geometry is known. Read
+// the existing per-sequence counters without scanning cells or sizing state.
 uint64_t server_kv_snapshot_estimate_context_min_bytes(
         const llama_context * ctx,
         llama_seq_id          seq_id,
@@ -222,29 +216,15 @@ uint64_t server_kv_snapshot_estimate_context_min_bytes(
     }
 
     const llama_hparams & hp = model->hparams;
-    // Sliding-window and attention-sink caches can evict middle positions while
-    // keeping pos_min pinned at 0, so [pos_min..pos_max] cannot bound live cells.
+    // Sliding-window models may split layers across caches with different lengths.
     if (llama_model_n_swa(model) > 0 || llama_model_n_swa_sink(model) > 0 ||
         hp.n_swa > 0u || hp.n_swa_sink > 0u || hp.swa_type != LLAMA_SWA_TYPE_NONE) {
         return base_bytes;
     }
 
-    const llama_pos pos_min = llama_memory_seq_pos_min(mem, seq_id);
-    const llama_pos pos_max = llama_memory_seq_pos_max(mem, seq_id);
-    if (pos_min < 0 || pos_max < 0 || pos_max < pos_min) {
-        return base_bytes;
-    }
-
-    const bool is_hybrid = llama_model_is_hybrid(model);
-    size_t live_kv_cells = 0u;
-    if (!is_hybrid) {
-        const size_t span = (size_t) (pos_max - pos_min) + 1u;
-        live_kv_cells = std::min(n_tokens, span);
-    } else {
-        // Hybrid memory reports seq_pos_min = max(attn.pos_min, recr.pos_min) where
-        // the recurrent tail sits at pos_max, while full-attention KV covers [0..pos_max].
-        live_kv_cells = std::min(n_tokens, (size_t) pos_max + 1u);
-    }
+    // The range of positions can contain gaps. In hybrid memory the recurrent
+    // tail also obscures the beginning of the attention cache.
+    const size_t live_kv_cells = std::min<size_t>(n_tokens, mem->state_seq_min_kv_cells(seq_id));
     if (live_kv_cells == 0u) {
         return base_bytes;
     }
@@ -289,6 +269,7 @@ uint64_t server_kv_snapshot_estimate_context_min_bytes(
         return base_bytes;
     }
 
+    const bool is_hybrid = llama_model_is_hybrid(model);
     uint32_t n_limit = hp.n_layer - hp.nextn_predict_layers;
     if (hp.n_layer_kv_from_start >= 0) {
         n_limit = std::min(n_limit, (uint32_t) hp.n_layer_kv_from_start);
@@ -308,6 +289,11 @@ uint64_t server_kv_snapshot_estimate_context_min_bytes(
         const uint32_t hd_v_il      = hp.swa_layers[il] ? hp.n_embd_head_v_swa : hp.n_embd_head_v_full;
         if (n_head_kv_il == 0u || hd_k_il == 0u) {
             continue;
+        }
+        // The state writer resolves GQA dimensions as uint32_t. Wider model
+        // metadata cannot safely be used to infer the size of those rows.
+        if (std::max(hd_k_il, hd_v_il) > (std::numeric_limits<uint32_t>::max)() / n_head_kv_il) {
+            return base_bytes;
         }
         const uint64_t n_embd_k_il = kv_snap_sat_mul_u64(n_head_kv_il, hd_k_il);
         const uint64_t k_row_il    = kv_snap_safe_row_size(type_k, n_embd_k_il);
@@ -959,10 +945,9 @@ void server_context_impl::try_save_kv_snapshot_prefix(server_slot & slot, int32_
             slot.diag_kv_snap_save_status = "skip_over_budget";
         }
         const std::string skip_line = string_format(
-            "[kv-snapshot] SKIP prefix over budget %d tokens (min_est %.2f MiB > budget %.2f MiB, max_entries=%zu)",
+            "[kv-snapshot] SKIP prefix over budget %d tokens (min_est=%" PRIu64 " bytes, budget=%" PRIu64 " bytes, max_entries=%zu)",
             n_prefix,
-            (double) est_min_bytes / (1024.0 * 1024.0),
-            (double) store_stats.max_bytes / (1024.0 * 1024.0),
+            est_min_bytes, store_stats.max_bytes,
             store_stats.max_entries);
         LOG_INF("%s\n", skip_line.c_str());
         emit_kv_diag_log(skip_line);
@@ -1065,10 +1050,9 @@ void server_context_impl::try_save_kv_snapshot_after_prefill(server_slot & slot)
     if (store_stats.max_entries == 0 || store_stats.max_bytes == 0 || est_min_bytes > store_stats.max_bytes) {
         set_skip("skip_over_budget");
         const std::string skip_line = string_format(
-            "[kv-snapshot] SKIP over budget %zu tokens (min_est %.2f MiB > budget %.2f MiB, max_entries=%zu)",
+            "[kv-snapshot] SKIP over budget %zu tokens (min_est=%" PRIu64 " bytes, budget=%" PRIu64 " bytes, max_entries=%zu)",
             raw_prompt.size(),
-            (double) est_min_bytes / (1024.0 * 1024.0),
-            (double) store_stats.max_bytes / (1024.0 * 1024.0),
+            est_min_bytes, store_stats.max_bytes,
             store_stats.max_entries);
         LOG_INF("%s\n", skip_line.c_str());
         emit_kv_diag_log(skip_line);

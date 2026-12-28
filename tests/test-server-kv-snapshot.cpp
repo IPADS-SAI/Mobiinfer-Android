@@ -33,6 +33,7 @@
 #include "../src/llama-model.h"
 #include "../src/llama-model-saver.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -1261,6 +1262,7 @@ int main() {
                 }
                 REQUIRE(corrupted_files == 1, "Scenario 9A: expected 1 snapshot .bin file to corrupt");
 
+                const auto before_corrupt = diag_srv.ctx.get_kv_snapshot_stats();
                 const auto r_corrupt = run_completion(
                     diag_srv.ctx, doc_plus_q2, 4, /*cache_prompt=*/false,
                     /*mark_input_mtmd=*/false, /*return_progress=*/true, TASK_RESPONSE_TYPE_OAI_CHAT);
@@ -1273,6 +1275,14 @@ int main() {
                           "Scenario 9A: corrupt snapshot increments store_corrupt");
                 CHECK_MSG(r_corrupt.mobi_diag.slot_reset_forced && r_corrupt.mobi_diag.slot_reset_reason == "restore_failed",
                           "Scenario 9A: corrupt snapshot records slot_reset_reason=restore_failed");
+                const auto after_corrupt = diag_srv.ctx.get_kv_snapshot_stats();
+                CHECK_MSG(r_corrupt.mobi_diag.kv_snap_restored_tokens == 0 &&
+                          r_corrupt.mobi_diag.kv_snap_save_status == "saved" &&
+                          r_corrupt.mobi_diag.kv_snap_saved_tokens == (int32_t) doc_plus_q2.size() &&
+                          after_corrupt.corrupt_removed == before_corrupt.corrupt_removed + 1 &&
+                          after_corrupt.hits == before_corrupt.hits &&
+                          after_corrupt.saves == before_corrupt.saves + 1 && after_corrupt.entry_count == 1,
+                          "An invalidated prefix must not suppress saving its replacement");
                 CHECK_MSG(r_corrupt.tokens == r_disk.tokens,
                           "Scenario 9A: cold prefill fallback after corrupt snapshot stays bit-exact");
 
@@ -2177,6 +2187,20 @@ int main() {
 
             // 12A: Standard Transformer (F16) exact boundary & pre-budget fast-reject without touching disk
             {
+                // Let both 96 -> 160 cases reach the budget gate and the exact store check.
+                struct scoped_env_seam {
+                    bool had = false;
+                    std::string prev;
+                    scoped_env_seam() {
+                        if (const char * old = std::getenv("LLAMA_KV_SNAPSHOT_RESAVE_DELTA")) { had = true; prev = old; }
+                        setenv("LLAMA_KV_SNAPSHOT_RESAVE_DELTA", "32", 1);
+                    }
+                    ~scoped_env_seam() {
+                        if (had) setenv("LLAMA_KV_SNAPSHOT_RESAVE_DELTA", prev.c_str(), 1);
+                        else unsetenv("LLAMA_KV_SNAPSHOT_RESAVE_DELTA");
+                    }
+                } env_seam;
+
                 server_harness b_srv;
                 REQUIRE(b_srv.start({
                     "llama-server", "-m", draft_gguf,
@@ -2284,13 +2308,24 @@ int main() {
                 // Clear exact_dir, run 160-tok prompt with n_before_user=96:
                 // 96-tok prefix fits exact_96_budget -> saved_prefix; 160-tok full exceeds -> fast-reject preserves saved_prefix!
                 b_srv.ctx.clear_kv_snapshots();
+                {
+                    std::lock_guard<std::mutex> lk(log_mtx);
+                    logs.clear();
+                }
                 const auto r_pfx_ok_full_over = run_completion(
                     b_srv.ctx, p_160, 4, /*cache_prompt=*/false, false, false, TASK_RESPONSE_TYPE_NONE, /*n_before_user=*/96, 0);
                 sync_server_idle(b_srv.ctx);
                 CHECK_MSG(r_pfx_ok_full_over.mobi_diag.kv_snap_save_status == "saved_prefix",
                           "Scenario 12A saved_prefix must be preserved when full prompt exceeds budget (got " + r_pfx_ok_full_over.mobi_diag.kv_snap_save_status + ")");
-                CHECK_MSG(b_srv.ctx.get_kv_snapshot_stats().entry_count == 1u,
+                CHECK_MSG(r_pfx_ok_full_over.mobi_diag.kv_snap_saved_tokens == 96 &&
+                          b_srv.ctx.get_kv_snapshot_stats().entry_count == 1u,
                           "Scenario 12A saved_prefix entry retained when full prompt fast-rejected");
+                {
+                    std::lock_guard<std::mutex> lk(log_mtx);
+                    CHECK_MSG(std::any_of(logs.begin(), logs.end(), [](const std::string & line) {
+                        return line.find("[kv-snapshot] SKIP over budget 160 tokens") != std::string::npos;
+                    }), "The full save reached the budget gate after saving its prefix");
+                }
 
                 // Narrow-seam transaction test: budget sits strictly in [min_est_160, exact_160_bytes + 8),
                 // so 96-tok prefix saves cleanly while 160-tok full enters save_session_snapshot() and fails
@@ -2305,21 +2340,6 @@ int main() {
                         b_srv.ctx.get_llama_context(), 0, p_160.size(), GGML_TYPE_F16, GGML_TYPE_F16, true);
                     REQUIRE(exact_96_budget < min_est_160 && min_est_160 + 4ULL < exact_160_bytes + 8ULL,
                             "Scenario 12A narrow seam bounds valid for 96->160");
-
-                    // Pin resave delta = 32 so 160 - 96 = 64 >= 32 does not short-circuit on skip_resave_delta
-                    // and reaches save_session_snapshot() inside the narrow seam!
-                    struct scoped_env_seam {
-                        bool had = false;
-                        std::string prev;
-                        scoped_env_seam() {
-                            if (const char * old = std::getenv("LLAMA_KV_SNAPSHOT_RESAVE_DELTA")) { had = true; prev = old; }
-                            setenv("LLAMA_KV_SNAPSHOT_RESAVE_DELTA", "32", 1);
-                        }
-                        ~scoped_env_seam() {
-                            if (had) setenv("LLAMA_KV_SNAPSHOT_RESAVE_DELTA", prev.c_str(), 1);
-                            else unsetenv("LLAMA_KV_SNAPSHOT_RESAVE_DELTA");
-                        }
-                    } env_seam;
 
                     const std::string seam_dir = (tmp.path / "kv_snapshots_seam").string();
                     b_srv.ctx.configure_kv_snapshot_store(seam_dir, true, min_est_160 + 4ULL, 8u, 64u);
@@ -2576,6 +2596,19 @@ int main() {
                               r_ov_skip.mobi_diag.snapshot_save_ms == 0.0,
                               "Scenario 12C 8L Qwen4 override must still fast-reject at min_est-1 (got " + r_ov_skip.mobi_diag.kv_snap_save_status + ")");
                     ov_srv.stop();
+
+                    // With the worker joined, remove interior rows from both the attention
+                    // and indexer caches. The recurrent tail still reports the same end.
+                    auto * ov_ctx = ov_srv.ctx.get_llama_context();
+                    const auto ov_mem = llama_get_memory(ov_ctx);
+                    const auto ov_last = llama_memory_seq_pos_max(ov_mem, 0);
+                    REQUIRE(llama_memory_seq_rm(ov_mem, 0, 16, 304), "remove hybrid KV rows");
+                    CHECK(llama_memory_seq_pos_max(ov_mem, 0) == ov_last);
+                    const uint64_t sparse_ov = server_kv_snapshot_estimate_context_min_bytes(
+                        ov_ctx, 0, p_320.size(), GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, true);
+                    CHECK_MSG(sparse_ov > base_320 && sparse_ov < min_ov &&
+                              sparse_ov <= base_320 + llama_state_seq_get_size(ov_ctx, 0),
+                              "Sparse paged hybrid budget excludes removed attention and indexer rows");
                 }
 
                 // Qwen4 Hybrid saved via llama_model_save_to_file (no scalar full_attention_interval,
@@ -2822,6 +2855,27 @@ int main() {
                         m_k->hparams.n_embd_head_v_full = saved_hd_v_full;
                         m_k->hparams.n_embd_head_v_swa  = saved_hd_v_swa;
                         m_k->gguf_kv                    = saved_gguf_kv;
+
+                        const uint32_t heads = m_k->hparams.n_head_kv_arr[0];
+                        m_k->hparams.n_head_kv_arr[0] = (std::numeric_limits<uint32_t>::max)();
+                        CHECK_MSG(server_kv_snapshot_estimate_context_min_bytes(
+                            ctx_k.get(), 0, p_96.size(), GGML_TYPE_F16, GGML_TYPE_F16, true) == base_96,
+                            "GQA width exceeding the writer's uint32_t must fall back to header and tokens");
+                        m_k->hparams.n_head_kv_arr[0] = heads;
+                        CHECK(server_kv_snapshot_estimate_context_min_bytes(
+                            ctx_k.get(), -1, p_96.size(), GGML_TYPE_F16, GGML_TYPE_F16, true) == base_96);
+
+                        // Removing interior cells leaves the bounds unchanged, even without SWA.
+                        // The budget gate must count the live rows that the snapshot writer sees.
+                        const auto mem = llama_get_memory(ctx_k.get());
+                        REQUIRE(llama_memory_seq_rm(mem, 0, 16, 80), "remove interior KV cells");
+                        CHECK(llama_memory_seq_pos_min(mem, 0) == 0 && llama_memory_seq_pos_max(mem, 0) == 95);
+                        const uint64_t sparse_est = server_kv_snapshot_estimate_context_min_bytes(
+                            ctx_k.get(), 0, p_96.size(), GGML_TYPE_F16, GGML_TYPE_F16, true);
+                        const uint64_t sparse_budget = base_96 + llama_state_seq_get_size(ctx_k.get(), 0);
+                        CHECK_MSG(sparse_est > base_96 && sparse_est <= sparse_budget,
+                                  "sparse KV lower bound must fit the store budget (" +
+                                  std::to_string(sparse_est) + " <= " + std::to_string(sparse_budget) + ")");
 
                         // Real production IDLE_EVICT buffer release -> estimator must fall back to base_bytes
                         const size_t released = llama_memory_release_buffers(llama_get_memory(ctx_k.get()));
