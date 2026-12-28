@@ -618,6 +618,75 @@ void run_nonpaging_failure_rollback(const char * model_path, const char * expert
           "rollback recovery decode mismatch rc=%d", (int) after.rc);
 }
 
+void run_nonpaging_urgent_cooldown_bypass(const char * model_path, const char * experts_path) {
+    configure_nonpaging();
+    set_clock_ms(0);
+    set_avail_kb(8192L * 1024L);
+
+    llama_model_ptr model(load_model(model_path, experts_path));
+    if (!model) {
+        CHECK(false, "load urgent-bypass model");
+        return;
+    }
+    const int32_t n_layers = llama_model_n_layer(model.get());
+    llama_context_ptr ctx(make_context(model.get()));
+    if (!ctx) {
+        CHECK(false, "init urgent-bypass context");
+        return;
+    }
+    const int32_t vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+    DecodeResult baseline = run_decode_sequence(ctx.get(), vocab, 2);
+    CHECK(baseline.rc == 0, "urgent-bypass baseline decode rc=%d", (int) baseline.rc);
+    if (baseline.rc != 0) return;
+
+    // First routine release at t=1000ms sets release cooldown until t=1500ms.
+    const PressureCall c1 = { "routine_release_1", 1000, 999L * 1024, kLowMb, kHighMb, 0, kCooldownMs };
+    StepResult r1 = run_logged(ctx.get(), n_layers, "nonpaging-urgent", c1, "routine_release");
+    CHECK(r1.rc > 0, "urgent-bypass first release rc=%lld expected >0", (long long) r1.rc);
+
+    // Routine call inside active release cooldown (t=1100ms < 1500ms) must hold.
+    const PressureCall c2 = { "routine_cooldown_hold", 1100, 999L * 1024, kLowMb, kHighMb, 0, kCooldownMs };
+    StepResult r2 = run_logged(ctx.get(), n_layers, "nonpaging-urgent", c2, "routine_cooldown_hold");
+    CHECK(r2.rc == 0 && same_snapshot(r2.snap, r1.snap),
+          "urgent-bypass routine call should hold during cooldown");
+
+    // Zero-cooldown with need_mb == 0 is NOT an urgent demand reclaim -> still holds.
+    const PressureCall c3 = { "zero_cd_no_need_hold", 1150, 999L * 1024, kLowMb, kHighMb, 0, 0 };
+    StepResult r3 = run_logged(ctx.get(), n_layers, "nonpaging-urgent", c3, "zero_cd_no_need_hold");
+    CHECK(r3.rc == 0 && same_snapshot(r3.snap, r1.snap),
+          "urgent-bypass zero cooldown without need_mb should hold during cooldown");
+
+    // Urgent call (cooldown_ms == 0 && need_mb > 0) at t=1200ms bypasses active cooldown.
+    // Use 1 MiB deficit (1875 < 1876) so one active layer remains for the post-cooldown check below.
+    const PressureCall c4 = { "urgent_cooldown_bypass", 1200, 1875L * 1024, 1876, 2388, 980, 0 };
+    StepResult r4 = run_logged(ctx.get(), n_layers, "nonpaging-urgent", c4, "urgent_cooldown_bypass");
+    CHECK(r4.rc > 0 && r4.snap.window_bytes < r1.snap.window_bytes,
+          "urgent-bypass did not reclaim during active release cooldown rc=%lld",
+          (long long) r4.rc);
+
+    // Post-urgent routine call at t=1300ms (< 1500ms) must still hold: urgent c4 must NOT
+    // have rewound pressure_next_release_us (nor pressure_next_restore_us).
+    const PressureCall c5 = { "post_urgent_cooldown_preserved", 1300, 999L * 1024, kLowMb, kHighMb, 0, kCooldownMs };
+    StepResult r5 = run_logged(ctx.get(), n_layers, "nonpaging-urgent", c5, "post_urgent_cooldown_preserved");
+    CHECK(r5.rc == 0 && same_snapshot(r5.snap, r4.snap),
+          "urgent-bypass rewound pressure_next_release_us before 1500ms rc=%lld",
+          (long long) r5.rc);
+
+    const PressureCall c5_hi = { "post_urgent_restore_cooldown_preserved", 1350, 4000L * 1024, kLowMb, kHighMb, 0, kCooldownMs };
+    StepResult r5_hi = run_logged(ctx.get(), n_layers, "nonpaging-urgent", c5_hi, "post_urgent_restore_cooldown_preserved");
+    CHECK(r5_hi.rc == 0 && same_snapshot(r5_hi.snap, r4.snap),
+          "urgent-bypass rewound pressure_next_restore_us before 1500ms rc=%lld",
+          (long long) r5_hi.rc);
+
+    // At t=1500ms (exact unrewound cooldown expiry), a routine release succeeds on the remaining layer,
+    // proving c5 was held by the preserved 1500ms deadline rather than exhaustion.
+    const PressureCall c6 = { "routine_release_after_preserved_cooldown", 1500, 999L * 1024, kLowMb, kHighMb, 0, kCooldownMs };
+    StepResult r6 = run_logged(ctx.get(), n_layers, "nonpaging-urgent", c6, "routine_release_after_preserved_cooldown");
+    CHECK(r6.rc > 0 && r6.snap.window_bytes < r4.snap.window_bytes,
+          "urgent-bypass post-cooldown routine release failed at t=1500ms rc=%lld",
+          (long long) r6.rc);
+}
+
 void run_global_pool(const char * model_path, const char * experts_path, ggml_backend_dev_t * devices = nullptr) {
     configure_global_pool();
     if (devices) {
@@ -901,6 +970,7 @@ int main(int argc, char ** argv) {
         return kSkipReturnCode;
     }
     run_nonpaging_failure_rollback(model_path, experts_path);
+    run_nonpaging_urgent_cooldown_bypass(model_path, experts_path);
     run_global_pool(model_path, experts_path);
     run_paging_comparator(model_path, experts_path);
 
