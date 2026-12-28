@@ -67,8 +67,9 @@ internal class ImageReseedTarget(
         messages: List<ChatMessage>,
         selected: ModelInfo,
         backend: RuntimeBackend,
+        activation: ImageActivation,
     ): Boolean =
-        currentId == conversationId && currentToken == loadToken &&
+        activation == ImageActivation.READY && currentId == conversationId && currentToken == loadToken &&
             item.requestedByModel == false && !item.isGenerating && item.error == null &&
             !item.pngPath.isNullOrBlank() && item.prompt.isNotBlank() && (item.seedUsed ?: -1) >= 0 &&
             selected.isImage && selected.isSupportedOn(backend) && selected.id == item.imageModelId &&
@@ -232,7 +233,10 @@ internal class ImageToolCoordinator(
         if (isHostDetached()) return null
         val selected = LlamaEngine.getSelectedModel(activity.applicationContext)
         return selected.takeIf {
-            target.matches(currentConversationId(), currentConversationLoadToken(), messages, it, LlamaEngine.getActiveBackend())
+            target.matches(
+                currentConversationId(), currentConversationLoadToken(), messages, it,
+                LlamaEngine.getActiveBackend(), LlamaEngine.imageActivation(),
+            )
         }
     }
 
