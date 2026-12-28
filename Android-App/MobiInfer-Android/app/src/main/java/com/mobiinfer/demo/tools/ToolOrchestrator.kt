@@ -38,7 +38,11 @@ data class ToolExecutionResult(
     val isError: Boolean = false,
     val taintsTurn: Boolean = false,
     val citations: List<SourceCitation> = emptyList(),
-)
+    val shellStatus: ShellStatus? = null,
+) {
+    /** Set only for a command that actually ran. A null code means the timed wait expired. */
+    data class ShellStatus(val exitCode: Int?)
+}
 
 /**
  * User decision returned by [ToolConsentPrompter] for gated tool calls.

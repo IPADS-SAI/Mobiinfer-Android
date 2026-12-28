@@ -20,6 +20,7 @@
     <string name="linux_shell_stopping">Wird beendet…</string>
     <string name="linux_shell_stopped">Angehalten</string>
     <string name="linux_shell_timed_out">Nach %1$d s abgebrochen</string>
+    <string name="linux_shell_agent_timeout">Zeitlimit für den Befehl überschritten</string>
     <string name="linux_shell_exit">Exit-Code %1$d</string>
     <string name="linux_shell_clear">Ausgabe leeren</string>
     <string name="linux_shell_input">Shell-Befehl</string>

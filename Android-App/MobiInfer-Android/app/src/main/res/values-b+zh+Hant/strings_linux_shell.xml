@@ -20,6 +20,7 @@
     <string name="linux_shell_stopping">正在停止…</string>
     <string name="linux_shell_stopped">已停止</string>
     <string name="linux_shell_timed_out">超過 %1$d 秒，已停止</string>
+    <string name="linux_shell_agent_timeout">指令執行逾時</string>
     <string name="linux_shell_exit">結束代碼 %1$d</string>
     <string name="linux_shell_clear">清除輸出</string>
     <string name="linux_shell_input">輸入指令</string>

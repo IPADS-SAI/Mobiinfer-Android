@@ -92,6 +92,7 @@ class AgentToolsEngine(
         WebSearchTool(providerConfig = cfg, httpClient = client, ioDispatcher = ioDispatcher)
     },
     private val linuxShellProvider: () -> LinuxShellTool? = { null },
+    private val shellErrorLabel: (Int?) -> String = { code -> code?.let { "Exit code $it" } ?: "Timed out" },
 ) {
 
     sealed class LoopOutcome {
@@ -313,6 +314,16 @@ class AgentToolsEngine(
                         AgentToolsProtocol.TraceStatus.DENIED
                     else -> AgentToolsProtocol.TraceStatus.ERROR
                 }
+                // Only the local runner can attest to process completion. Keep stdout and
+                // stderr inside the untrusted envelope, even if they resemble an exit code.
+                val shellStatus = result.shellStatus
+                val errorSummary = if (result.toolName == LinuxShellTool.NAME &&
+                    status == AgentToolsProtocol.TraceStatus.ERROR && shellStatus != null
+                ) {
+                    shellErrorLabel(shellStatus.exitCode)
+                } else {
+                    AgentToolsProtocol.summarizeToolError(result.content, status)
+                }
                 traces.add(
                     AgentToolsProtocol.AgentToolTraceEntry(
                         roundIndex = outcome.roundIndex,
@@ -321,7 +332,7 @@ class AgentToolsEngine(
                         status = status,
                         durationMs = roundDurationMs,
                         citations = result.citations,
-                        errorSummary = AgentToolsProtocol.summarizeToolError(result.content, status),
+                        errorSummary = errorSummary,
                     )
                 )
             }
@@ -443,6 +454,10 @@ internal class AgentToolsCoordinator(
         ),
         blockedLocalPortsProvider = blockedLocalPortsCallback,
         linuxShellProvider = { LinuxShellTool.active(appContext) },
+        shellErrorLabel = { code ->
+            if (code == null) activity.getString(R.string.linux_shell_agent_timeout)
+            else activity.getString(R.string.linux_shell_exit, code)
+        },
     )
 
     init {

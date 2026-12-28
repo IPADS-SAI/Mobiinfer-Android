@@ -79,6 +79,8 @@ Commands can contain up to 16 KiB of UTF-8 text. The terminal shows the first 64
 
 After installation, turn on **Allow Agent to use the terminal**. It starts off. In the app chat, ask a tool-capable model to run `pwd` or read `/etc/alpine-release`. The `linux_shell` tool shares your manual terminal’s workspace. Review each command and allow or deny it. The model gets the exit status and up to 4,000 characters of output. The app keeps its existing three-round, three-calls-per-round, 45-second tool budget. Stop the reply to cancel a running command.
 
+Tap the tool label above a reply to see each call, its status and duration. If a local command fails, the app displays its exit code or a timeout. The label only appears in the live chat. It disappears when you reload the conversation. A statement in the reply alone cannot confirm execution. The base image includes BusyBox and `apk`. It does not ship with Python, Bash or Git.
+
 **Danger mode · Allow all commands** skips individual approvals for Linux commands in every in-app chat after a separate confirmation. Web pages and files can contain instructions that mislead the model. Use this mode only for trusted tasks. It ends when the app process exits. Turning off either parent switch stops the Agent command and revokes automatic approval. Turning the terminal back on never re-enables Agent access. The local HTTP API does not expose this tool.
 
 ## Build from source

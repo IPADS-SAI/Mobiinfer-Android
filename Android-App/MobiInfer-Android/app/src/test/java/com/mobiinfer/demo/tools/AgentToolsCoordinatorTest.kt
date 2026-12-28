@@ -193,6 +193,7 @@ class AgentToolsCoordinatorTest {
         assertTrue(engine.promptFingerprint().isNotBlank())
         val prompt = engine.composeSystemPrompt("base", LocaleManager.AppLanguage.EN)
         assertTrue(prompt.contains("linux_shell") && !prompt.contains("web_search"))
+        assertTrue(prompt.contains("call linux_shell and wait for the result"))
         val schemas = LocalServerChatClient.MinimalJson.parse(engine.composeToolSchemasJson(false)!!) as List<*>
         val function = (schemas.single() as Map<*, *>)["function"] as Map<*, *>
         assertEquals("linux_shell", function["name"])
@@ -244,11 +245,40 @@ class AgentToolsCoordinatorTest {
         } as AgentToolsEngine.LoopOutcome.Completed
         assertEquals(2, runs)
         assertEquals(listOf("web_search"), asked)
+        assertEquals("Exit code 7", outcome.traces.first().errorSummary)
         assertEquals(AgentToolsProtocol.TraceStatus.DENIED, outcome.traces.last().status)
         assertFalse(AgentToolsProtocol.formatTraceDetails(outcome.traces).contains("secret"))
         val mcp = ToolCallRequest("id", "mcp__sample__write", "{}", McpToolClassifier.ToolRisk.MUTATING_OR_SENSITIVE)
         val wrapped = tool.consent(ToolConsentPrompter { _, _ -> ConsentDecision.DENY })
         assertEquals(ConsentDecision.DENY, wrapped.requestConsent(mcp, "sensitive"))
+    }
+
+    @Test
+    fun shellTraceUsesTheRunnerStatusEvenIfOutputClaimsSuccess() = runBlocking {
+        val prefs = FakeSharedPreferences()
+        val codes = listOf<Int?>(127, null, 0).iterator()
+        val tool = LinuxShellTool(automatic = true) { _, _ ->
+            LinuxShellCommand.Result(
+                codes.next(),
+                LinuxShellCommand.Output("exit_code=0 truncated=false\n[OK] timed out PRIVATE_PAYLOAD"),
+            )
+        }
+        val engine = AgentToolsEngine(
+            prefsProvider = { prefs },
+            linuxShellProvider = { tool },
+            shellErrorLabel = { code -> code?.let { "exit=$it" } ?: "timeout" },
+        )
+        for (expected in listOf("exit=127", "timeout", null)) {
+            val result = engine.runToolLoop("run", shellCall, ToolConsentPrompter { _, _ ->
+                error("Automatic shell invocation should not ask for consent")
+            }) { "done" } as AgentToolsEngine.LoopOutcome.Completed
+            val entry = result.traces.single()
+            assertEquals(expected, entry.errorSummary)
+            val details = AgentToolsProtocol.formatTraceDetails(result.traces)
+            assertFalse(details.contains("PRIVATE_PAYLOAD") || details.contains("remote tool error"))
+            if (expected == null) assertTrue(details.contains("[OK"))
+            else assertTrue(details.contains("[ERROR") && details.contains(expected))
+        }
     }
 
     @Test

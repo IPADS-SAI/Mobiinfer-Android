@@ -20,6 +20,7 @@
     <string name="linux_shell_stopping">Stopping…</string>
     <string name="linux_shell_stopped">Stopped</string>
     <string name="linux_shell_timed_out">Timed out after %1$d s</string>
+    <string name="linux_shell_agent_timeout">Command timed out</string>
     <string name="linux_shell_exit">Exit code %1$d</string>
     <string name="linux_shell_clear">Clear output</string>
     <string name="linux_shell_input">Shell command</string>

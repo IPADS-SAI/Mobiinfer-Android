@@ -67,6 +67,7 @@ class LinuxShellTool internal constructor(
             content = "$status truncated=$truncated\n${output.wrapped}",
             isError = result.exitCode != 0,
             taintsTurn = true,
+            shellStatus = ToolExecutionResult.ShellStatus(result.exitCode),
         )
     }
 }
