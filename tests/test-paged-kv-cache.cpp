@@ -1653,8 +1653,69 @@ static void test_prefill_reserve_and_resize_storm() {
     printf("  PASS: upfront llama_memory_reserve() & resize-storm elimination verified!\n");
 }
 
+// Exercise mixed CPU / Meta KV storage using a CPU-backed tensor-split device.
+static llama_model_ptr make_cpu_meta_model() {
+    auto gguf = make_synthetic_llama_gguf(8, 256, 4, 2, 384, 128, 32768);
+    ggml_backend_dev_t devs[] = { ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), nullptr };
+    GGML_ASSERT(devs[0]);
+    auto mp = llama_model_default_params();
+    mp.progress_callback = silent_progress;
+    mp.devices = devs;
+    mp.split_mode = LLAMA_SPLIT_MODE_TENSOR;
+    mp.n_gpu_layers = 4;
+    size_t seed = 731;
+    llama_model_ptr model(llama_model_init_from_user(gguf.get(), set_tensor_data_det, &seed, mp));
+    GGML_ASSERT(model);
+
+    return model;
+}
+
+static void test_cpu_meta_paged_kv() {
+    auto model = make_cpu_meta_model();
+    auto cp = llama_context_default_params();
+    cp.n_ctx = 32768;
+    cp.n_batch = cp.n_ubatch = 128;
+    cp.n_threads = cp.n_threads_batch = 2;
+    cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    cp.kv_paged = true;
+    cp.kv_page_size = 256;
+    cp.kv_paged_init_pages = 1;
+    cp.offload_kqv = true;
+    llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+    GGML_ASSERT(ctx);
+    auto * kv = dynamic_cast<llama_kv_cache *>(llama_get_memory(ctx.get()));
+    GGML_ASSERT(kv);
+    bool saw_meta = false;
+    for (const auto & entry : llama_get_memory_breakdown(ctx.get())) {
+        auto * dev = ggml_backend_buft_get_device(entry.first);
+        if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_META && entry.second.context > 0) {
+            saw_meta = true;
+            GGML_ASSERT(!ggml_backend_buft_is_host(entry.first));
+            GGML_ASSERT(!ggml_backend_buft_is_host_addressable(entry.first));
+        }
+    }
+    GGML_ASSERT(saw_meta);
+
+    // The scheduler and the paged cache must both use the per-device
+    // tensors, including during direct copies between KV allocations.
+    auto run = [&](bool resize) {
+        llama_memory_clear(kv, true);
+        GGML_ASSERT(decode_tokens(ctx.get(), { 1, 2, 3, 4 }, 0, 0) == 0);
+        if (resize) {
+            GGML_ASSERT(llama_memory_reserve(kv, 1024));
+            GGML_ASSERT(llama_memory_trim(kv) > 0);
+        }
+        GGML_ASSERT(decode_tokens(ctx.get(), { 5 }, 4, 0) == 0);
+        return get_last_logits(ctx.get(), 128);
+    };
+    const auto expected = run(false);
+    GGML_ASSERT(expected == run(true));
+}
+
 int main() {
     ggml_backend_load_all();
+
+    test_cpu_meta_paged_kv();
 
     // Small fast model for correctness, compaction, state restore, multi-stream tests
     const uint32_t n_vocab = 128;

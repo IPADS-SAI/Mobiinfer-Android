@@ -173,6 +173,13 @@ public:
 
     // state write/load
 
+    uint32_t state_seq_min_kv_cells(llama_seq_id seq_id) const override {
+        if (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {
+            return 0;
+        }
+        return v_cells[seq_to_stream[seq_id]].seq_cell_count(seq_id);
+    }
+
     bool state_needs_shift(llama_seq_id seq_id, llama_state_seq_flags flags) const override;
 
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;

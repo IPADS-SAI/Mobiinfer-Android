@@ -418,7 +418,7 @@
 <string name="model_desc_qwen4_q2k_std">Qwen4-35B-A3B Q2_K Standard-Single-File-GGUF (~23,8 GB, für Vulkan-GPU-/CPU-mmap-Inferenz ohne Snapdragon)</string>
 <string name="model_desc_qwen35_35b_q2k">Qwen3.5 35B-A3B speichersparsames On-Device-MoE (Q2_K imatrix); lädt Hauptmodell, Vision-Projektor, DSpark-Entwurf und 41 Expertenschichten herunter</string>
 <string name="model_desc_qwen35_35b_q2k_std">Qwen3.5-35B-A3B Q2_K Standard-Single-File-GGUF (~13,2 GB, für Vulkan-GPU-/CPU-mmap-Inferenz ohne Snapdragon)</string>
-<string name="model_desc_qwen35_35b_q3km">Qwen3.5 35B-A3B On-Device-MoE der mittleren Präzisionsstufe; Hauptmodell und Experten in Q3_K_M (imatrix-gewichtet), ~33 % größer als Q2_K; lädt Hauptmodell, Vision-Projektor, DSpark-Entwurf und 41 Expertenschichten herunter</string>
+<string name="model_desc_qwen35_35b_q3km">Qwen3.5 35B-A3B On-Device-MoE der mittleren Präzisionsstufe; Hauptmodell und Experten in Q3_K_M (imatrix-gewichtet), etwa 33 Prozent größer als Q2_K; lädt Hauptmodell, Vision-Projektor, DSpark-Entwurf und 41 Expertenschichten herunter</string>
 <string name="model_desc_qwen3_30b">Qwen3-30B-A3B On-Device-MoE-Modell (qwen3moe); lädt Hauptmodell und 48 Expertenschichten herunter</string>
 <string name="model_desc_sage_a1_5">Sage-A1.5 35B-A3B On-Device-MoE (qwen35moe); lädt Hauptmodell, DSpark-Entwurf, Vision-Projektor und 41 Expertenschichten herunter</string>
 <string name="eta_hours_minutes">%1$dh %2$dm</string>
@@ -636,12 +636,8 @@
 <string name="kv_cache_precision_tq4_full">TQ4_0 (Experimentell)</string>
 <string name="kv_cache_precision_tq4_hint">Experimenteller TurboQuant-4-Bit-KV-Cache (~75 % weniger KV-RAM vs. F16). Unterstützt bei Modellen mit 128-ausgerichteter Head-Dimension (z. B. Qwen4, Qwen3.5, MiniCPM5).</string>
 <string name="kv_cache_precision_changed_toast">KV-Cache auf %1$s gesetzt (wirksam beim nächsten Neuladen)</string>
-<string name="copy_diagnostics">Diagnose kopieren</string>
-<string name="diagnostics_copied">Diagnose kopiert</string>
-<string name="diagnostics_copy_failed">Diagnose konnte nicht kopiert werden</string>
-<string name="diag_footer_ram_delta">RAM +%1$s</string>
-<string name="diag_footer_rss_fallback">RSS %1$s</string>
-<string name="diag_footer_avail">Frei %1$s</string>
+<string name="diag_footer_ram_delta">Spitzen-RAM %1$s</string>
+<string name="diag_footer_rss_fallback">Spitzen-RAM %1$s</string>
 <string name="diag_footer_context">Kontext %1$s / %2$s (%3$d%%)</string>
 <string name="diag_footer_n_ctx">n_ctx %1$s</string>
 <string name="diag_footer_n_ctx_clamped">n_ctx %1$s (angef. %2$s)</string>

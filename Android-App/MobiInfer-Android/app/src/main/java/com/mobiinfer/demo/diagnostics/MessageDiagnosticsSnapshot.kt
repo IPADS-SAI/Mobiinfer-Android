@@ -1,7 +1,6 @@
 package com.mobiinfer.demo.diagnostics
 
 import com.mobiinfer.demo.ContextTruncationInfo
-import com.mobiinfer.demo.DiagnosticReportBuilder
 import com.mobiinfer.demo.InferenceMetrics
 import com.mobiinfer.demo.TruncationReason
 import java.io.File
@@ -45,14 +44,13 @@ data class MessageDiagnosticsSnapshot(
     val rawRequestDiagLine: String? = null,
 ) {
     /**
-     * Localized formatters for the collapsed 1-line bubble footer.
+     * Localized formatters for the plain 2nd-line metrics summary.
      * Defaults to concise English templates for direct JVM testing.
      */
     data class SummaryLabels(
         val separator: String = " · ",
-        val formatRamDelta: (sizeText: String) -> String = { "RAM +$it" },
-        val formatRssFallback: (sizeText: String) -> String = { "RSS $it" },
-        val formatAvail: (sizeText: String) -> String = { "Avail $it" },
+        val formatRamDelta: (sizeText: String) -> String = { "Peak RAM $it" },
+        val formatRssFallback: (sizeText: String) -> String = { "Peak RAM $it" },
         val formatContext: (usedCompact: String, capCompact: String, pct: Int) -> String =
             { used, cap, pct -> "Context $used / $cap ($pct%)" },
         val formatNCtx: (effectiveFormatted: String) -> String = { "n_ctx $it" },
@@ -228,19 +226,18 @@ data class MessageDiagnosticsSnapshot(
             String.format(Locale.US, "%,d", value.coerceAtLeast(0))
 
         /**
-         * Formats the concise collapsed 1-line summary chip shown below `tv_ai_metrics`, e.g.:
-         * `RAM +7.8 GB · Context 6.4K / 32K (20%) ▾`
+         * Formats the plain 2nd-line metrics summary rendered directly under Line 1, e.g.:
+         * `Peak RAM 7.8 GB · Context 2.7K / 4K (65%)`
          *
          * When [ramDeltaMb] is unavailable or `<= 0`, falls back gracefully to
-         * `RSS X.X GB` (if [peakVmHwmMb] is available) instead of showing `+0.0 GB`.
+         * [peakVmHwmMb] instead of showing `0.0 GB`.
          * Omits redundant `n_ctx` when it matches the displayed context capacity, and
-         * only appends `n_ctx 32,768 (req 65,536)` when the engine clamped `n_ctx`
-         * (full `Avail`, `VmHWM`, and `n_ctx` details remain in the expanded drawer).
+         * only appends `n_ctx 32,768 (req 65,536)` when the engine clamped `n_ctx`.
+         * Returns an empty string when neither memory nor context fields are available.
          */
         fun formatCollapsedSummary(
             snapshot: MessageDiagnosticsSnapshot,
             labels: SummaryLabels = SummaryLabels(),
-            expanded: Boolean = false,
         ): String {
             val parts = mutableListOf<String>()
             val delta = snapshot.ramDeltaMb
@@ -269,104 +266,7 @@ data class MessageDiagnosticsSnapshot(
             } else if (snapshot.kvCapacityTokens <= 0 && snapshot.effectiveContextSize > 0) {
                 parts += labels.formatNCtx(formatGroupedInt(snapshot.effectiveContextSize))
             }
-            val arrow = if (expanded) "▴" else "▾"
-            val body = if (parts.isNotEmpty()) parts.joinToString(labels.separator) else "Diagnostics"
-            return "$body $arrow"
-        }
-
-        /** Formats the multi-line monospace details shown inside the expanded drawer. */
-        fun formatExpandedDetails(snapshot: MessageDiagnosticsSnapshot): String {
-            val ramDeltaText = snapshot.ramDeltaMb?.takeIf { it > 0 }?.let { mb ->
-                "+${formatMemoryMb(mb)} ($mb MB)"
-            } ?: "N/A"
-            val peakRssText = snapshot.peakVmHwmMb?.takeIf { it > 0 }?.let { mb ->
-                "${formatMemoryMb(mb)} ($mb MB)"
-            } ?: "N/A"
-            val sysAvailText = snapshot.sysMemAvailableMb?.takeIf { it > 0 }?.let { mb ->
-                "${formatMemoryMb(mb)} ($mb MB)"
-            } ?: "N/A"
-
-            val kvUsageText = if (snapshot.kvCapacityTokens > 0) {
-                val pct = computeContextUsagePercent(snapshot.kvUsedTokens, snapshot.kvCapacityTokens)
-                "${formatGroupedInt(snapshot.kvUsedTokens)} / ${formatGroupedInt(snapshot.kvCapacityTokens)} ($pct%)"
-            } else if (snapshot.kvUsedTokens > 0) {
-                formatGroupedInt(snapshot.kvUsedTokens)
-            } else {
-                "N/A"
-            }
-
-            val nCtxText = when {
-                snapshot.effectiveContextSize > 0 &&
-                    snapshot.requestedContextSize > 0 &&
-                    snapshot.requestedContextSize != snapshot.effectiveContextSize ->
-                    "${formatGroupedInt(snapshot.effectiveContextSize)} (requested ${formatGroupedInt(snapshot.requestedContextSize)})"
-                snapshot.effectiveContextSize > 0 -> formatGroupedInt(snapshot.effectiveContextSize)
-                else -> "N/A"
-            }
-
-            val kvModeParts = mutableListOf(snapshot.kvOffloadMode.ifBlank { "resident" })
-            kvModeParts += "paged=${if (snapshot.kvPagedActive) "yes" else "no"}"
-            val kvTypeText = formatKvTypePair(snapshot.kvTypeK, snapshot.kvTypeV)
-            if (kvTypeText != null) {
-                kvModeParts += "type=$kvTypeText"
-            }
-
-            val ttftText = if (snapshot.ttftMs.isFinite() && snapshot.ttftMs > 0.0) {
-                String.format(Locale.US, "%.0fms", snapshot.ttftMs)
-            } else {
-                "N/A"
-            }
-            val tokenLine = "prefill=${formatGroupedInt(snapshot.prefillTokens)} · " +
-                "decode=${formatGroupedInt(snapshot.decodeTokens)} · " +
-                "cached=${formatGroupedInt(snapshot.cachedTokens)} · " +
-                "ttft=$ttftText"
-
-            val truncName = snapshot.truncationReason.name.lowercase(Locale.US)
-            val overflowName = snapshot.kvOverflow.ifBlank { "none" }
-            val pressureLine = "evicted=${if (snapshot.pressureEvicted) "yes" else "no"} · tier=${snapshot.pressureTier}"
-            val runtimeLine = "${snapshot.executionPath.wireValue} · ${snapshot.backend} · ${snapshot.modelId}"
-
-            val raw = buildString(320) {
-                append("RAM ΔAvail (NPU+RSS): ").append(ramDeltaText).append('\n')
-                append("Peak VmHWM RSS: ").append(peakRssText).append('\n')
-                append("Sys MemAvailable: ").append(sysAvailText).append('\n')
-                append("KV Used / Cap: ").append(kvUsageText).append('\n')
-                append("n_ctx: ").append(nCtxText).append('\n')
-                append("KV Mode: ").append(kvModeParts.joinToString(" · ")).append('\n')
-                append("Tokens: ").append(tokenLine).append('\n')
-                append("Truncation / Overflow: ").append(truncName).append(" / ").append(overflowName).append('\n')
-                append("Pressure: ").append(pressureLine).append('\n')
-                append("Runtime: ").append(runtimeLine)
-            }
-            return DiagnosticReportBuilder.sanitizeDiagnosticText(raw)
-        }
-
-        /**
-         * Formats the privacy-safe clipboard payload copied by the "Copy diagnostics" button,
-         * combining the human-readable memory/KV summary with the canonical
-         * [RequestDiagnosticsFormatter.formatRequestLine] record when present.
-         */
-        fun formatClipboardDiagnostics(snapshot: MessageDiagnosticsSnapshot): String {
-            val raw = buildString(512) {
-                append("[message-diagnostics]\n")
-                append(formatExpandedDetails(snapshot))
-                val reqLine = snapshot.rawRequestDiagLine?.trim().orEmpty()
-                if (reqLine.isNotEmpty()) {
-                    append('\n').append(reqLine)
-                }
-            }
-            return DiagnosticReportBuilder.sanitizeDiagnosticText(raw)
-        }
-
-        private fun formatKvTypePair(typeK: String?, typeV: String?): String? {
-            val k = typeK?.trim()?.takeIf { it.isNotEmpty() }
-            val v = typeV?.trim()?.takeIf { it.isNotEmpty() }
-            return when {
-                k != null && v != null -> if (k == v) k else "$k/$v"
-                k != null -> k
-                v != null -> v
-                else -> null
-            }
+            return parts.joinToString(labels.separator)
         }
     }
 }

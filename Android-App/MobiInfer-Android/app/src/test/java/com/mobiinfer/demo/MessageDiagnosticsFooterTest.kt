@@ -21,15 +21,15 @@ class MessageDiagnosticsFooterTest {
     }
 
     @Test
-    fun formatAiMetricsLayout_replacesVerboseLine2WithAlwaysOnDiagnosticsFooter() {
+    fun formatAiMetricsLayout_rendersPlainTwoLineMetricsInEnAndZhWithoutChevron() {
         val metrics = InferenceMetrics(
             imageProcessingMs = null,
             prefillTokensPerSecond = 652.7,
             decodeTokensPerSecond = 43.4,
             totalMs = 16900L,
-            prefillTokens = 2100,
+            prefillTokens = 2062,
             decodeTokens = 600,
-            contextUsedTokens = 2700,
+            contextUsedTokens = 2662,
             contextLimitTokens = 4096,
             contextFoldSavedTokens = 2748,
         )
@@ -37,56 +37,66 @@ class MessageDiagnosticsFooterTest {
             ramDeltaMb = 7987, // 7.8 GB
             sysMemAvailableMb = 5530,
             peakVmHwmMb = 1638,
-            kvUsedTokens = 2700,
+            kvUsedTokens = 2662, // 2.7K / 4K (65%)
             kvCapacityTokens = 4096,
             requestedContextSize = 4096,
             effectiveContextSize = 4096,
-            prefillTokens = 2100,
+            prefillTokens = 2062,
             decodeTokens = 600,
         )
 
-        val rendered = ChatAdapter.formatAiMetricsLayout(
+        val renderedEn = ChatAdapter.formatAiMetricsLayout(
             isGenerating = false,
             metrics = metrics,
             diagnostics = snapshot,
         )
-
-        // Line 1 stays strictly speed + total time, with zero duplicate Context or verbose token wrap.
-        assertEquals("Prefill 652.7 tok/s · Decode 43.4 tok/s · Total 16.9s", rendered.metricsText)
-        assertFalse("Must not wrap onto a redundant Line 2", rendered.metricsText!!.contains("\n"))
-        assertFalse("Must not duplicate Context in tv_ai_metrics", rendered.metricsText!!.contains("Context"))
-        assertFalse("Must not duplicate verbose Prefill tokens in Line 1", rendered.metricsText!!.contains("tokens"))
-        assertTrue("Always-on expandable diagnostics Line 2 must be shown", rendered.showDiagnosticsFooter)
+        assertEquals(
+            "Prefill 652.7 tok/s · Decode 43.4 tok/s · Total 16.9s\nPeak RAM 7.8 GB · Context 2.7K / 4K (65%)",
+            renderedEn.metricsText,
+        )
+        assertFalse("Must not render expand chevron", renderedEn.metricsText!!.contains("▾"))
+        assertFalse("Must not render collapse chevron", renderedEn.metricsText!!.contains("▴"))
+        assertFalse("Must not prefix Peak RAM with +", renderedEn.metricsText!!.contains("+7.8"))
         assertEquals(
             "✦ Context auto-compacted (~2748 tokens saved)",
-            rendered.compactionBadgeText,
+            renderedEn.compactionBadgeText,
         )
 
-        // Collapsed Line 2 summary in EN and ZH.
-        assertEquals(
-            "RAM +7.8 GB · Context 2.7K / 4K (66%) ▾",
-            MessageDiagnosticsSnapshot.formatCollapsedSummary(snapshot, expanded = false),
+        val zhLabels = ChatAdapter.Companion.AiMetricsLabels(
+            formatTotal = { dur -> "总耗时 $dur" },
+            formatCompactionSaved = { saved -> "✦ 已自动压缩上下文（省 ~$saved tokens）" },
+            summaryLabels = MessageDiagnosticsSnapshot.SummaryLabels(
+                formatRamDelta = { size -> "峰值内存 $size" },
+                formatRssFallback = { size -> "峰值内存 $size" },
+                formatContext = { used, cap, pct -> "上下文 $used / $cap ($pct%)" },
+            ),
         )
-        val zhLabels = MessageDiagnosticsSnapshot.SummaryLabels(
-            formatRamDelta = { size -> "内存 +$size" },
-            formatContext = { used, cap, pct -> "上下文 $used / $cap ($pct%)" },
+        val renderedZh = ChatAdapter.formatAiMetricsLayout(
+            isGenerating = false,
+            metrics = metrics,
+            diagnostics = snapshot,
+            labels = zhLabels,
         )
         assertEquals(
-            "内存 +7.8 GB · 上下文 2.7K / 4K (66%) ▾",
-            MessageDiagnosticsSnapshot.formatCollapsedSummary(snapshot, labels = zhLabels, expanded = false),
+            "Prefill 652.7 tok/s · Decode 43.4 tok/s · 总耗时 16.9s\n峰值内存 7.8 GB · 上下文 2.7K / 4K (65%)",
+            renderedZh.metricsText,
+        )
+        assertEquals(
+            "✦ 已自动压缩上下文（省 ~2748 tokens）",
+            renderedZh.compactionBadgeText,
         )
     }
 
     @Test
-    fun formatAiMetricsLayout_legacyPersistedMessageFallbackAvoidsBlankChipAndDuplicateLines() {
+    fun formatAiMetricsLayout_legacyPersistedMessageFallbackIsConcise() {
         val legacyWithContext = InferenceMetrics(
             imageProcessingMs = null,
             prefillTokensPerSecond = 652.7,
             decodeTokensPerSecond = 43.4,
             totalMs = 16900L,
-            prefillTokens = 2100,
+            prefillTokens = 2062,
             decodeTokens = 600,
-            contextUsedTokens = 2700,
+            contextUsedTokens = 2662,
             contextLimitTokens = 4096,
             contextFoldSavedTokens = 1234,
         )
@@ -96,10 +106,9 @@ class MessageDiagnosticsFooterTest {
             diagnostics = null,
         )
         assertEquals(
-            "Prefill 652.7 tok/s · Decode 43.4 tok/s · Total 16.9s\nContext 2.7K / 4K (66%)",
+            "Prefill 652.7 tok/s · Decode 43.4 tok/s · Total 16.9s\nContext 2.7K / 4K (65%)",
             renderedWithContext.metricsText,
         )
-        assertFalse("Must not show blank diagnostics chip when diagnostics == null", renderedWithContext.showDiagnosticsFooter)
         assertEquals(
             "✦ Context auto-compacted (~1234 tokens saved)",
             renderedWithContext.compactionBadgeText,
@@ -126,7 +135,6 @@ class MessageDiagnosticsFooterTest {
             "Image processing 1.2s · Prefill 500.0 tok/s · Decode 40.0 tok/s · Total 8.5s\nPrefill: 1200 tokens · Decode: 150 tokens",
             renderedTokensOnly.metricsText,
         )
-        assertFalse(renderedTokensOnly.showDiagnosticsFooter)
         assertNull(renderedTokensOnly.compactionBadgeText)
     }
 
@@ -146,12 +154,11 @@ class MessageDiagnosticsFooterTest {
             diagnostics = snapshot,
         )
         assertNull(rendered.metricsText)
-        assertFalse(rendered.showDiagnosticsFooter)
         assertNull(rendered.compactionBadgeText)
     }
 
     @Test
-    fun settingsToggleIsCompletelyRemovedAndCompactionBadgeFollowsLine2() {
+    fun expandableDrawerViewsAndSettingsToggleAreCompletelyRemoved() {
         val dir = mainDir()
         val modelManagerLayout = File(dir, "res/layout/activity_model_manager.xml").readText()
         assertFalse(modelManagerLayout.contains("switch_message_diagnostics_footer"))
@@ -175,13 +182,43 @@ class MessageDiagnosticsFooterTest {
         assertFalse(mainActivity.contains("isMessageDiagnosticsFooterEnabled"))
 
         val aiMessageLayout = File(dir, "res/layout/item_ai_message.xml").readText()
+        for (removedId in listOf(
+            "layout_diagnostics_footer",
+            "tv_diagnostics_summary",
+            "btn_diagnostics_summary",
+            "tv_diagnostics_chevron",
+            "layout_diagnostics_details",
+            "tv_diagnostics_details",
+            "btn_copy_diagnostics",
+        )) {
+            assertFalse("item_ai_message.xml must not contain $removedId", aiMessageLayout.contains(removedId))
+        }
         val metricsIdx = aiMessageLayout.indexOf("android:id=\"@+id/tv_ai_metrics\"")
-        val diagIdx = aiMessageLayout.indexOf("android:id=\"@+id/layout_diagnostics_footer\"")
         val badgeIdx = aiMessageLayout.indexOf("android:id=\"@+id/tv_ai_compaction_badge\"")
         val actionsIdx = aiMessageLayout.indexOf("android:id=\"@+id/layout_ai_actions\"")
-        assertTrue("tv_ai_metrics must precede layout_diagnostics_footer", metricsIdx in 0 until diagIdx)
-        assertTrue("tv_ai_compaction_badge must follow layout_diagnostics_footer", diagIdx in 0 until badgeIdx)
+        assertTrue("tv_ai_metrics must precede tv_ai_compaction_badge", metricsIdx in 0 until badgeIdx)
         assertTrue("tv_ai_compaction_badge must precede layout_ai_actions", badgeIdx in 0 until actionsIdx)
+    }
+
+    @Test
+    fun localizedStringsMatchPlainPeakRamAndContextFormatAcrossAllFourLocales() {
+        val resDir = File(mainDir(), "res")
+        val expectedByBucket = mapOf(
+            "values" to ("Peak RAM %1\$s" to "Context %1\$s / %2\$s (%3\$d%%)"),
+            "values-zh" to ("峰值内存 %1\$s" to "上下文 %1\$s / %2\$s (%3\$d%%)"),
+            "values-b+zh+Hant" to ("峰值記憶體 %1\$s" to "上下文 %1\$s / %2\$s (%3\$d%%)"),
+            "values-de" to ("Spitzen-RAM %1\$s" to "Kontext %1\$s / %2\$s (%3\$d%%)"),
+        )
+        for ((bucket, expected) in expectedByBucket) {
+            val xml = File(resDir, "$bucket/strings.xml").readText()
+            val (ramFmt, ctxFmt) = expected
+            assertTrue("$bucket ram_delta", xml.contains("<string name=\"diag_footer_ram_delta\">$ramFmt</string>"))
+            assertTrue("$bucket rss_fallback", xml.contains("<string name=\"diag_footer_rss_fallback\">$ramFmt</string>"))
+            assertTrue("$bucket context", xml.contains("<string name=\"diag_footer_context\">$ctxFmt</string>"))
+            for (removedKey in listOf("copy_diagnostics", "diagnostics_copied", "diagnostics_copy_failed", "diag_footer_avail")) {
+                assertFalse("$bucket must not retain unused $removedKey", xml.contains("name=\"$removedKey\""))
+            }
+        }
     }
 
     @Test
@@ -211,7 +248,7 @@ class MessageDiagnosticsFooterTest {
     }
 
     @Test
-    fun formatCollapsedSummary_showsNpuRamDeltaCompactTokensAndClampedNCtx() {
+    fun formatCollapsedSummary_showsPlainPeakRamCompactTokensAndClampedNCtx() {
         val full = MessageDiagnosticsSnapshot(
             ramDeltaMb = 7987, // 7.8 GB
             sysMemAvailableMb = 5530, // 5.4 GB
@@ -222,23 +259,22 @@ class MessageDiagnosticsFooterTest {
             effectiveContextSize = 32768,
         )
         assertEquals(
-            "RAM +7.8 GB · Context 6.4K / 32K (20%) ▾",
-            MessageDiagnosticsSnapshot.formatCollapsedSummary(full, expanded = false),
-        )
-        assertEquals(
-            "RAM +7.8 GB · Context 6.4K / 32K (20%) ▴",
-            MessageDiagnosticsSnapshot.formatCollapsedSummary(full, expanded = true),
+            "Peak RAM 7.8 GB · Context 6.4K / 32K (20%)",
+            MessageDiagnosticsSnapshot.formatCollapsedSummary(full),
         )
 
         val clamped = full.copy(requestedContextSize = 65536, effectiveContextSize = 32768)
         assertEquals(
-            "RAM +7.8 GB · Context 6.4K / 32K (20%) · n_ctx 32,768 (req 65,536) ▾",
+            "Peak RAM 7.8 GB · Context 6.4K / 32K (20%) · n_ctx 32,768 (req 65,536)",
             MessageDiagnosticsSnapshot.formatCollapsedSummary(clamped),
         )
+
+        val empty = MessageDiagnosticsSnapshot()
+        assertEquals("", MessageDiagnosticsSnapshot.formatCollapsedSummary(empty))
     }
 
     @Test
-    fun formatCollapsedSummary_fallsBackToRssWhenRamDeltaMissingOrZero() {
+    fun formatCollapsedSummary_fallsBackToPeakVmHwmWhenRamDeltaMissingOrZero() {
         val noBaseline = MessageDiagnosticsSnapshot(
             ramDeltaMb = null,
             sysMemAvailableMb = 5530,
@@ -249,12 +285,12 @@ class MessageDiagnosticsFooterTest {
             effectiveContextSize = 4096,
         )
         val summaryNoBaseline = MessageDiagnosticsSnapshot.formatCollapsedSummary(noBaseline)
-        assertEquals("RSS 1.6 GB · Context 512 / 4K (13%) ▾", summaryNoBaseline)
+        assertEquals("Peak RAM 1.6 GB · Context 512 / 4K (13%)", summaryNoBaseline)
         assertFalse("Must never show +0.0 GB", summaryNoBaseline.contains("+0"))
 
         val zeroDelta = noBaseline.copy(ramDeltaMb = 0)
         val summaryZeroDelta = MessageDiagnosticsSnapshot.formatCollapsedSummary(zeroDelta)
-        assertEquals("RSS 1.6 GB · Context 512 / 4K (13%) ▾", summaryZeroDelta)
+        assertEquals("Peak RAM 1.6 GB · Context 512 / 4K (13%)", summaryZeroDelta)
         assertFalse("Must never show +0.0 GB", summaryZeroDelta.contains("+0"))
     }
 
@@ -351,55 +387,9 @@ class MessageDiagnosticsFooterTest {
         assertEquals(150, snapshot.decodeTokens)
         assertTrue(snapshot.pressureEvicted)
         assertEquals(2, snapshot.pressureTier)
-
-        val expanded = MessageDiagnosticsSnapshot.formatExpandedDetails(snapshot)
-        assertTrue(expanded.contains("RAM ΔAvail (NPU+RSS): +7.0 GB (7200 MB)"))
-        assertTrue(expanded.contains("Peak VmHWM RSS: 1.8 GB (1800 MB)"))
-        assertTrue(expanded.contains("Sys MemAvailable: 4.7 GB (4800 MB)"))
-        assertTrue(expanded.contains("KV Used / Cap: 1,350 / 32,768 (4%)"))
-        assertTrue(expanded.contains("n_ctx: 32,768 (requested 65,536)"))
-        assertTrue(expanded.contains("KV Mode: streaming · paged=yes · type=q8_0"))
-        assertTrue(expanded.contains("Tokens: prefill=1,200 · decode=150 · cached=800 · ttft=345ms"))
-        assertTrue(expanded.contains("Truncation / Overflow: none / none"))
-        assertTrue(expanded.contains("Pressure: evicted=yes · tier=2"))
-        assertTrue(expanded.contains("Runtime: server_first · HTP-v85 · qwen4-35b-a3b"))
-
-        val clipboard = MessageDiagnosticsSnapshot.formatClipboardDiagnostics(snapshot)
-        assertTrue(clipboard.startsWith("[message-diagnostics]\n"))
-        assertTrue(clipboard.contains("[request] seq=7 "))
-        assertTrue(clipboard.contains("path=server_first"))
-    }
-
-    @Test
-    fun pruneExpandedDiagnosticsIds_dropsStaleIdsOnNewChatAndConversationSwitch() {
-        val diagA = MessageDiagnosticsSnapshot(ramDeltaMb = 4096, kvUsedTokens = 512, kvCapacityTokens = 4096)
-        val diagB = MessageDiagnosticsSnapshot(ramDeltaMb = 5120, kvUsedTokens = 1024, kvCapacityTokens = 8192)
-        val msgA = ChatMessage.AiMessage(id = 2L, text = "hello", diagnostics = diagA)
-        val msgFollowUp = ChatMessage.AiMessage(id = 4L, text = "world", isGenerating = true, diagnostics = null)
-
-        // Same chat follow-up keeps existing expanded turn ID intact.
-        val expanded = hashSetOf(2L)
-        ChatAdapter.pruneExpandedDiagnosticsIds(expanded, listOf(msgA), listOf(msgA, msgFollowUp))
-        assertEquals(setOf(2L), expanded)
-
-        // New Chat clears to WelcomeCard -> prunes stale ID so next chat's id=2L starts collapsed.
-        ChatAdapter.pruneExpandedDiagnosticsIds(
-            expanded,
-            listOf(msgA, msgFollowUp),
-            listOf(ChatMessage.WelcomeCard()),
+        assertEquals(
+            "Peak RAM 7.0 GB · Context 1.4K / 32K (4%) · n_ctx 32,768 (req 65,536)",
+            MessageDiagnosticsSnapshot.formatCollapsedSummary(snapshot),
         )
-        assertTrue(expanded.isEmpty())
-
-        // Direct switch to restored conversation where id=2L has diagnostics=null -> prunes stale ID.
-        expanded.add(2L)
-        val restored = ChatMessage.AiMessage(id = 2L, text = "restored", diagnostics = null)
-        ChatAdapter.pruneExpandedDiagnosticsIds(expanded, listOf(msgA), listOf(restored))
-        assertTrue(expanded.isEmpty())
-
-        // Direct switch replacing id=2L with a different diagnostics snapshot -> prunes stale ID.
-        expanded.add(2L)
-        val swapped = ChatMessage.AiMessage(id = 2L, text = "other chat", diagnostics = diagB)
-        ChatAdapter.pruneExpandedDiagnosticsIds(expanded, listOf(msgA), listOf(swapped))
-        assertTrue(expanded.isEmpty())
     }
 }
