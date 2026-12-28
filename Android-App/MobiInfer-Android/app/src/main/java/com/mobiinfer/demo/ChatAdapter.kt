@@ -947,6 +947,8 @@ class ChatAdapter(
             }
             // The same spinner block is used for model loading, prefill progress
             // (e.g. "Reading prompt… 2048 / 3072 (480 tok/s)"), and thinking.
+            tvPrefillStatus.animate().cancel()
+            tvPrefillStatus.alpha = 1f
             tvPrefillStatus.text = if (showStatusInPrefillSpinner) {
                 item.status
             } else {
@@ -961,18 +963,45 @@ class ChatAdapter(
             renderWithThinking(item.text, item.isGenerating)
             val metrics = item.metrics
             if (!item.isGenerating && metrics != null) {
-                val parts = mutableListOf<String>()
+                val ctx = itemView.context
+                val sep = ctx.getString(R.string.metric_separator)
+                val line1Parts = mutableListOf<String>()
                 metrics.imageProcessingMs?.let {
-                    parts += itemView.context.getString(R.string.metric_image_time, formatDuration(it))
+                    line1Parts += ctx.getString(R.string.metric_image_time, formatDuration(it))
                 }
                 metrics.prefillTokensPerSecond?.let {
-                    parts += itemView.context.getString(R.string.metric_prefill, it)
+                    line1Parts += ctx.getString(R.string.metric_prefill, it)
                 }
                 metrics.decodeTokensPerSecond?.let {
-                    parts += itemView.context.getString(R.string.metric_decode, it)
+                    line1Parts += ctx.getString(R.string.metric_decode, it)
                 }
-                parts += itemView.context.getString(R.string.metric_total, formatDuration(metrics.totalMs))
-                tvMetrics.text = parts.joinToString(itemView.context.getString(R.string.metric_separator))
+                line1Parts += ctx.getString(R.string.metric_total, formatDuration(metrics.totalMs))
+
+                val line2Parts = mutableListOf<String>()
+                metrics.prefillTokens?.takeIf { it > 0 }?.let {
+                    line2Parts += ctx.getString(R.string.metric_prefill_tokens, it)
+                }
+                metrics.decodeTokens?.takeIf { it > 0 }?.let {
+                    line2Parts += ctx.getString(R.string.metric_decode_tokens, it)
+                }
+                val ctxUsed = metrics.contextUsedTokens?.takeIf { it > 0 }
+                val ctxLimit = metrics.contextLimitTokens?.takeIf { it > 0 }
+                if (ctxUsed != null && ctxLimit != null) {
+                    val pct = kotlin.math.round(ctxUsed.toDouble() * 100.0 / ctxLimit.toDouble())
+                        .toInt()
+                        .coerceIn(0, 100)
+                    line2Parts += ctx.getString(R.string.metric_context_usage, ctxUsed, ctxLimit, pct)
+                }
+
+                val line1 = line1Parts.joinToString(sep)
+                val lines = mutableListOf(line1)
+                if (line2Parts.isNotEmpty()) {
+                    lines += line2Parts.joinToString(sep)
+                }
+                metrics.contextFoldSavedTokens?.takeIf { it > 0 }?.let { saved ->
+                    lines += ctx.getString(R.string.metric_context_folded_saved, saved)
+                }
+                tvMetrics.text = lines.joinToString("\n")
                 tvMetrics.visibility = View.VISIBLE
             } else {
                 tvMetrics.visibility = View.GONE
@@ -1008,6 +1037,8 @@ class ChatAdapter(
             tvText.text = ""
             tvText.visibility = View.VISIBLE
             prefillStatus.visibility = View.VISIBLE
+            tvPrefillStatus.animate().cancel()
+            tvPrefillStatus.alpha = 1f
             tvPrefillStatus.text = itemView.context.getString(
                 if (waiting) R.string.tool_generating_image_short else R.string.thinking_in_progress
             )
@@ -1024,8 +1055,14 @@ class ChatAdapter(
                 return
             }
             prefillStatus.visibility = View.VISIBLE
-            tvPrefillStatus.text = status?.takeIf { it.isNotBlank() }
+            val nextText = status?.takeIf { it.isNotBlank() }
                 ?: itemView.context.getString(R.string.thinking_in_progress)
+            if (tvPrefillStatus.text?.toString() != nextText) {
+                tvPrefillStatus.animate().cancel()
+                tvPrefillStatus.alpha = 0.45f
+                tvPrefillStatus.text = nextText
+                tvPrefillStatus.animate().alpha(1f).setDuration(180L).start()
+            }
         }
 
         fun updateText(text: String) {
@@ -1041,6 +1078,8 @@ class ChatAdapter(
             boundMessageId = null
             streamingMinWidth = 0
             (tvText.parent as? ViewGroup)?.minimumWidth = 0
+            tvPrefillStatus.animate().cancel()
+            tvPrefillStatus.alpha = 1f
             clearCopyActions()
             if (lastRenderedWithTables) {
                 unscheduleTableRows(tvText)

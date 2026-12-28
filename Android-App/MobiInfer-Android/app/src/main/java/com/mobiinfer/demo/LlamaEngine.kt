@@ -501,6 +501,8 @@ class LlamaEngine private constructor(
         fun hasDraftUpdate(context: Context, model: ModelInfo): Boolean = ModelStorage.hasDraftUpdate(context, model)
         fun hasMmprojUpdate(context: Context, model: ModelInfo): Boolean = ModelStorage.hasMmprojUpdate(context, model)
         fun hasBundleUpdate(context: Context, model: ModelInfo): Boolean = ModelStorage.hasBundleUpdate(context, model)
+        fun inspectBundleUpdate(context: Context, model: ModelInfo): ModelStorage.BundleUpdateInfo =
+            ModelStorage.inspectBundleUpdate(context, model)
         fun migrateLegacyLayoutIfNeeded(context: Context) = ModelStorage.migrateLegacyLayoutIfNeeded(context)
         fun inferMinicpmvVersion(model: ModelInfo): Int = ModelStorage.inferMinicpmvVersion(model)
 
@@ -695,6 +697,7 @@ class LlamaEngine private constructor(
             setState = { _state.value = it },
             setPrefillProgress = { _prefillProgress.value = it },
             hasPrefillProgress = { _prefillProgress.value != null },
+            setContextFoldStats = { _contextFoldStats.value = it },
             setLastServerTurnMetrics = { lastServerTurnMetrics = it },
             readNativeDiagnosticsSafe = ::readNativeDiagnosticsSafe,
             syncVisionTokenLimitsIfNeeded = { visionPrefillCoordinator.syncVisionTokenLimitsIfNeeded() },
@@ -770,6 +773,9 @@ class LlamaEngine private constructor(
 
     private val _prefillProgress = MutableStateFlow<PrefillProgress?>(null)
     val prefillProgress: StateFlow<PrefillProgress?> = _prefillProgress.asStateFlow()
+
+    private val _contextFoldStats = MutableStateFlow<ContextFolder.FoldStats?>(null)
+    val contextFoldStats: StateFlow<ContextFolder.FoldStats?> = _contextFoldStats.asStateFlow()
 
     /** Invoked from native JNI on the inference thread between prompt batches. */
     @Keep
@@ -1750,7 +1756,12 @@ class LlamaEngine private constructor(
             )
         }
 
+    fun clearContextFoldStats() {
+        _contextFoldStats.value = null
+    }
+
     suspend fun resetPerformanceStats() = withContext(llamaDispatcher) {
+        _contextFoldStats.value = null
         lastServerTurnMetrics = null
         resetPerformanceStatsNative()
     }
@@ -1766,12 +1777,14 @@ class LlamaEngine private constructor(
         val prefillTokens: Int,
         val decodeMs: Double,
         val decodeTokens: Int,
+        val contextUsedTokens: Int = 0,
+        val contextLimitTokens: Int = 0,
     )
 
     suspend fun readPerformanceStatsSnapshot(): NativePerformanceStats = withContext(llamaDispatcher) {
         val server = lastServerTurnMetrics
         val native = if (server == null) readPerformanceStatsNative() else null
-        LlamaPerformanceStatsParser.parseNativeStats(server, native)
+        LlamaPerformanceStatsParser.parseNativeStats(server, native, loadedContextSize)
     }
 
     suspend fun readPerformanceRates(): Pair<Double?, Double?> = withContext(llamaDispatcher) {
@@ -1878,6 +1891,7 @@ class LlamaEngine private constructor(
             isTargetMoe = loadedModelIsMoe,
             exposingExternalApi = localApiCoordinator.isUserExposed,
         ) {
+            _contextFoldStats.value = null
             sessionCoordinator.resetContextWithSystemPromptOnDispatcher(prompt, toolEnabled, toolSchemasOverride)
         }
 
@@ -1891,6 +1905,7 @@ class LlamaEngine private constructor(
             isTargetMoe = loadedModelIsMoe,
             exposingExternalApi = localApiCoordinator.isUserExposed,
         ) {
+            _contextFoldStats.value = null
             sessionCoordinator.resetAndRestoreConversationOnDispatcher(
                 turns,
                 systemPrompt,
@@ -2131,6 +2146,7 @@ class LlamaEngine private constructor(
         visionPrefillCoordinator.resetAppliedTokenLimits()
         serverFirstBridge.reset(clearSystemPrompt = true, clearToolSchemas = true)
         pendingNativeImages.clear()
+        _contextFoldStats.value = null
         lastServerTurnMetrics = null
         nativeHistorySyncedWithBridge = true
     }

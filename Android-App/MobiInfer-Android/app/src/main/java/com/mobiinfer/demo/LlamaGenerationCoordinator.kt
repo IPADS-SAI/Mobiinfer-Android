@@ -56,6 +56,7 @@ internal class LlamaGenerationCoordinator(
     private val setState: (LlamaState) -> Unit,
     private val setPrefillProgress: (PrefillProgress?) -> Unit,
     private val hasPrefillProgress: () -> Boolean,
+    private val setContextFoldStats: (ContextFolder.FoldStats?) -> Unit = {},
     private val setLastServerTurnMetrics: (ServerFirstChatBridge.TurnPerformanceMetrics?) -> Unit,
     private val readNativeDiagnosticsSafe: () -> ServerRequestDiagnostics?,
     private val syncVisionTokenLimitsIfNeeded: suspend () -> Unit,
@@ -265,6 +266,7 @@ internal class LlamaGenerationCoordinator(
         diagBackend: String,
         kvSnapEnabledPref: Boolean,
     ) {
+        setContextFoldStats(null)
         val foldingPolicy = if (isContextFoldingEnabled()) {
             ContextCompressionPolicy.DEFAULT
         } else {
@@ -282,6 +284,7 @@ internal class LlamaGenerationCoordinator(
         )
         val foldStats = serverFirstBridge.lastFoldStats
         if (foldStats.didFold) {
+            setContextFoldStats(foldStats)
             val foldSummary = "foldedTurns=${foldStats.foldedTurns}, foldedTools=${foldStats.foldedToolMessages}, " +
                 "estTokens=${foldStats.originalEstTokens}->${foldStats.foldedEstTokens} " +
                 "(saved=${foldStats.savedEstTokens}, n_ctx=$activeContextSize)"
@@ -463,6 +466,7 @@ internal class LlamaGenerationCoordinator(
             adpfHint.beginInference()
             clearCancelRequested()
             setPrefillProgress(null)
+            setContextFoldStats(null)
             setLastServerTurnMetrics(null)
             Log.i(TAG, "Sending user prompt...")
             clearReadyForSystemPrompt()

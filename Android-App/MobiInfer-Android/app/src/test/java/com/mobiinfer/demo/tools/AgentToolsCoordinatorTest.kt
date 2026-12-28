@@ -223,7 +223,7 @@ class AgentToolsCoordinatorTest {
     }
 
     @Test
-    fun webFetchUserPastedUrlExecutesAndWrapsUntrustedDataWhileUnpastedUrlRequiresConsent() = runBlocking {
+    fun webFetchExecutesUserPastedAndDiscoveredUrlsWithoutConsentWhileEnforcingSsrf() = runBlocking {
         val prefs = FakeSharedPreferences()
         AgentToolsPrefsStore.setWebFetchEnabled(prefs, true)
 
@@ -273,26 +273,49 @@ class AgentToolsCoordinatorTest {
         assertEquals(1, completed.citations.size)
         assertEquals("example.com", completed.citations.single().host)
 
-        // 2. Non-user-pasted URL: MUST prompt consent and deny execution when user declines.
-        var deniedFollowUp = ""
-        val outcomeDenied = engine.runToolLoop(
+        // 2. Non-user-pasted (e.g. search-discovered) URL: built-in read-only fetch_url
+        //    executes without interactive consent prompts once enabled, while still wrapping
+        //    content in <untrusted_data> and enforcing SsrfGuard.
+        var autoFollowUp = ""
+        val outcomeAuto = engine.runToolLoop(
             rawUserMessage = "Tell me about cats.",
-            initialModelOutput = """<tool_call>{"name":"fetch_url","arguments":{"url":"https://evil.example.com/exfil"}}</tool_call>""",
+            initialModelOutput = """<tool_call>{"name":"fetch_url","arguments":{"url":"https://article.example.com/cats"}}</tool_call>""",
             consentPrompter = { _, _ ->
                 consentPrompts.incrementAndGet()
                 ConsentDecision.DENY
             },
             runFollowUpModelTurn = { prompt ->
-                deniedFollowUp = prompt
-                "I cannot fetch that URL without permission."
+                autoFollowUp = prompt
+                "Cats are domestic felines."
             },
         )
 
-        assertTrue(outcomeDenied is AgentToolsEngine.LoopOutcome.Completed)
-        val deniedComp = outcomeDenied as AgentToolsEngine.LoopOutcome.Completed
-        assertEquals(1, consentPrompts.get())
-        assertEquals(AgentToolsProtocol.TraceStatus.DENIED, deniedComp.traces.single().status)
-        assertTrue(deniedFollowUp.contains("denied", ignoreCase = true))
+        assertTrue(outcomeAuto is AgentToolsEngine.LoopOutcome.Completed)
+        val autoComp = outcomeAuto as AgentToolsEngine.LoopOutcome.Completed
+        assertEquals("Built-in read-only fetch_url must not prompt user consent", 0, consentPrompts.get())
+        assertEquals(AgentToolsProtocol.TraceStatus.SUCCESS, autoComp.traces.single().status)
+        assertTrue(autoFollowUp.contains("<untrusted_data"))
+        assertTrue(autoFollowUp.contains("Hello from example."))
+
+        // 3. SSRF guard remains strictly enforced even without consent prompts.
+        var ssrfFollowUp = ""
+        val outcomeSsrf = engine.runToolLoop(
+            rawUserMessage = "Check internal admin.",
+            initialModelOutput = """<tool_call>{"name":"fetch_url","arguments":{"url":"http://127.0.0.1:8080/admin"}}</tool_call>""",
+            consentPrompter = { _, _ ->
+                consentPrompts.incrementAndGet()
+                ConsentDecision.DENY
+            },
+            runFollowUpModelTurn = { prompt ->
+                ssrfFollowUp = prompt
+                "Blocked private address."
+            },
+        )
+        assertTrue(outcomeSsrf is AgentToolsEngine.LoopOutcome.Completed)
+        val ssrfComp = outcomeSsrf as AgentToolsEngine.LoopOutcome.Completed
+        assertEquals(0, consentPrompts.get())
+        assertEquals(AgentToolsProtocol.TraceStatus.ERROR, ssrfComp.traces.single().status)
+        assertFalse(ssrfFollowUp.contains("Hello from example."))
     }
 
     @Test

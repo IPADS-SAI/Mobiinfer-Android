@@ -1603,20 +1603,21 @@ class ModelManagerActivity : AppCompatActivity() {
             // SHA-256 fingerprint cache), per-family residual adapter verification,
             // and orphaned model directory scan.
             data class DeepRefreshResult(
-                val updateAvailableIds: Set<String>,
+                val updatesByModelId: Map<String, ModelStorage.BundleUpdateInfo>,
                 val verifiedResidualByFamily: Map<String, Boolean>,
                 val orphans: List<ModelStorage.OrphanedModelDir>,
             )
             val deep = withContext(Dispatchers.IO) {
                 ModelStorage.ensureDigestCacheLoaded(applicationContext)
-                val updateIds = LinkedHashSet<String>()
+                val updates = LinkedHashMap<String, ModelStorage.BundleUpdateInfo>()
                 for (model in fast.models) {
                     coroutineContext.ensureActive()
                     if (model.retired) continue
                     val currentUi = fast.states[model.id] ?: continue
                     if (currentUi.state != ModelRowState.READY) continue
-                    if (LlamaEngine.hasBundleUpdate(applicationContext, model)) {
-                        updateIds.add(model.id)
+                    val info = LlamaEngine.inspectBundleUpdate(applicationContext, model)
+                    if (info.hasAnyUpdate) {
+                        updates[model.id] = info
                     }
                 }
                 val verifiedResidual = LinkedHashMap<String, Boolean>()
@@ -1641,17 +1642,18 @@ class ModelManagerActivity : AppCompatActivity() {
                 } else {
                     emptyList()
                 }
-                DeepRefreshResult(updateIds, verifiedResidual, resolvedOrphans)
+                DeepRefreshResult(updates, verifiedResidual, resolvedOrphans)
             }
             coroutineContext.ensureActive()
             if (isDestroyed || isFinishing) return@launch
-            for (id in deep.updateAvailableIds) {
+            for ((id, info) in deep.updatesByModelId) {
                 if (modelAdapter.stateOf(id) == ModelRowState.READY) {
                     modelAdapter.updateRow(
                         id,
                         ModelRowUi(
                             state = ModelRowState.UPDATE_AVAILABLE,
-                            running = LlamaEngine.loadedModelId == id
+                            running = LlamaEngine.loadedModelId == id,
+                            updateInfo = info,
                         )
                     )
                 }
