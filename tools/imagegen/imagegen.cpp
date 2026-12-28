@@ -930,6 +930,8 @@ IMAGEGEN_API bool imagegen_generate_video(struct imagegen_ctx * ctx,
                                           const struct imagegen_video_gen_params * params,
                                           struct imagegen_video_result * result,
                                           const char ** err) {
+    return c_abi_guard::c_abi_catch_all(
+        [&]() -> bool {
     if (err != nullptr) {
         *err = nullptr;
     }
@@ -1088,6 +1090,14 @@ IMAGEGEN_API bool imagegen_generate_video(struct imagegen_ctx * ctx,
     result->sample_count = sample_count;
     result->seed         = chosen_seed;
     return true;
+        },
+        false,
+        [&](const char * msg) {
+            imagegen_trace("imagegen_generate_video exception: %s", msg);
+            if (err != nullptr) {
+                *err = "internal exception";
+            }
+        });
 }
 
 IMAGEGEN_API const char * imagegen_model_version(const imagegen_ctx * ctx) {

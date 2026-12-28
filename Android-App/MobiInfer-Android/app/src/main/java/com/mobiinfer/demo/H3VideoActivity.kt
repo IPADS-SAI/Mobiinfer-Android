@@ -20,6 +20,7 @@ import com.google.android.material.button.MaterialButton
 import com.google.android.material.button.MaterialButtonToggleGroup
 import com.google.android.material.progressindicator.LinearProgressIndicator
 import com.google.android.material.textfield.TextInputEditText
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -260,6 +261,8 @@ class H3VideoActivity : AppCompatActivity() {
                     videoView.start()
                 }
                 videoView.visibility = View.VISIBLE
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Log.e(TAG, "H3 video generation failed", e)
                 fail(getString(R.string.h3_video_generate_failed, e.message ?: e.javaClass.simpleName))
@@ -294,7 +297,7 @@ class H3VideoActivity : AppCompatActivity() {
         if (!src.exists()) return
         lifecycleScope.launch {
             val ok = withContext(Dispatchers.IO) {
-                runCatching { exportVideo(src) }.getOrDefault(false)
+                runCatchingNonCancellation { exportVideo(src) }.getOrDefault(false)
             }
             Toast.makeText(
                 this@H3VideoActivity,

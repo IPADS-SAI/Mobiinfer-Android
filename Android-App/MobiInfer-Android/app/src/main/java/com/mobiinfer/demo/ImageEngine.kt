@@ -820,6 +820,8 @@ class ImageEngine private constructor(
             _state.value = ImageState.Ready
             Log.i(TAG, "Video generated with seed ${out.seed}: ${out.width}x${out.height} ${out.frames}f @${out.fps}fps, audio=${out.sampleCount}x${out.channels} @${out.sampleRate}Hz")
             return@withContext out
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             outcome = "error: ${e.javaClass.simpleName}: ${e.message}"
             _state.value = ImageState.Error(e)
