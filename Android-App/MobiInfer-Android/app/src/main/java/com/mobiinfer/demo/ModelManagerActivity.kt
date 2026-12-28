@@ -1177,6 +1177,10 @@ class ModelManagerActivity : AppCompatActivity() {
             Toast.makeText(this, R.string.model_retired_incomplete_toast, Toast.LENGTH_SHORT).show()
             return
         }
+        if (!model.checkActivation(this)) {
+            modelAdapter.updateSelection(previous.id)
+            return
+        }
         if (model.id != previous.id) {
             LlamaEngine.setSelectedModel(this, model.id)
             ImageIdleReleaseController.onModelSelectionChanged(model.id)

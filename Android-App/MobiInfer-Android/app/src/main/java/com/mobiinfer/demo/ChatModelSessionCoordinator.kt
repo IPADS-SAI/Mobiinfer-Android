@@ -33,6 +33,7 @@ import kotlin.math.roundToInt
 internal class ChatModelSessionCoordinator(
     private val activity: AppCompatActivity,
     private val historyReplay: ConversationReplay,
+    private val hasNewDraft: () -> Boolean,
     private val etInput: TextInputEditText,
     private val messages: MutableList<ChatMessage>,
     private val chatAdapter: ChatAdapter,
@@ -148,6 +149,12 @@ internal class ChatModelSessionCoordinator(
     }
 
     fun restorePendingDraft(clearImageRequest: Boolean) {
+        if (hasNewDraft()) {
+            // Do not mix a previous submission with new text or attachments.
+            clearPendingPromptAndImageRequest()
+            chatMediaCoordinatorIfReady()?.clearPendingMedia()
+            return
+        }
         pendingPrompt?.let { etInput.setText(it) }
         pendingPrompt = null
         pendingDocument?.let { doc ->
@@ -249,8 +256,8 @@ internal class ChatModelSessionCoordinator(
                 Log.w(TAG, "Using the fallback catalog for the model selector", error)
             }
             val backend = LlamaEngine.getActiveBackend()
-            val residentId = LlamaEngine.loadedModelId.takeIf { isEngineInitialized() && isModelReady() }
-            val residentVision = residentId != null && engineProvider().isVisionSupported
+            val resident = LlamaEngine.loadedModelInfo.takeIf { isEngineInitialized() && isModelReady() }
+            val residentVision = resident != null && engineProvider().isVisionSupported
             val residentVideo = residentVision && engineProvider().isVideoUnderstandingSupported
             val context = activity.applicationContext
             val choices = withContext(Dispatchers.IO) {
@@ -259,7 +266,7 @@ internal class ChatModelSessionCoordinator(
                     models = ModelInfo.availableModelsFor(backend) { true },
                     isInstalled = { LlamaEngine.modelsExist(context, it) },
                     hasDiskVision = { LlamaEngine.hasVisionSupport(context, it) },
-                    residentModelId = residentId,
+                    residentModel = resident,
                     residentVision = residentVision,
                     residentVideo = residentVideo,
                 )
@@ -284,6 +291,7 @@ internal class ChatModelSessionCoordinator(
             popup.dismiss()
             val choice = popupAdapter.getItem(position)
             val model = choice.model
+            if (!model.checkActivation(activity)) return@setOnItemClickListener
             if (model.id == LlamaEngine.getSelectedModel(activity).id) {
                 LlamaEngine.confirmFallbackSelection(activity, model.id)
                 return@setOnItemClickListener
@@ -318,6 +326,7 @@ internal class ChatModelSessionCoordinator(
         includeToolPromptCheck: Boolean = true,
     ): Boolean {
         val appCtx = activity.applicationContext
+        if (selected.currentCompatibility().selectedBackend == null) return false
         val reacquired = onEnsureLiveEngineInstance()
         val engineInitialized = isEngineInitialized()
         val engine = if (engineInitialized) engineProvider() else null
@@ -363,7 +372,7 @@ internal class ChatModelSessionCoordinator(
         }
         // A lazy model switch can leave the previous conversation resident
         // until the selected model matches again. This also gates media sends.
-        if (!LlamaEngine.canReuseLocalVersion(appCtx, selected)) return false
+        if (!LlamaEngine.canReuseLoadedWeights(appCtx, selected)) return false
         return !isPendingRestore() && MainActivityLifecycleGuard.shouldReuseLoadedModel(
             activityModelReady = isModelReady(),
             engineInitialized = engineInitialized,
@@ -381,6 +390,7 @@ internal class ChatModelSessionCoordinator(
     fun loadDefaultModel() {
         val ctx = activity.applicationContext
         val model = LlamaEngine.getSelectedModel(ctx)
+        if (!model.checkActivation(activity)) return
         if (model.isLocal && !LlamaEngine.modelsExist(ctx, model)) {
             Toast.makeText(activity, R.string.local_import_unavailable, Toast.LENGTH_LONG).show()
             return
@@ -407,6 +417,7 @@ internal class ChatModelSessionCoordinator(
             val engine = engineProvider()
             try {
                 contextRefreshJobProvider()?.join()
+                model.requireCurrentSelection(ctx)
                 val mmprojArg = LlamaEngine.resolveEffectiveMmprojPath(ctx, model)
                 engine.loadModel(ggufFile.absolutePath, mmprojArg)
                 applyChatSystemPrompt()
@@ -426,8 +437,10 @@ internal class ChatModelSessionCoordinator(
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Error loading model", e)
-                runCatchingNonCancellation { engine.unloadModel() }
-                engine.resetToInitialized()
+                if (e !is ModelActivationException) {
+                    runCatchingNonCancellation { engine.unloadModel() }
+                    engine.resetToInitialized()
+                }
                 hasAutoLoaded = false
                 withContext(NonCancellable + Dispatchers.Main) {
                     isDefaultModelLoad = false
@@ -454,7 +467,7 @@ internal class ChatModelSessionCoordinator(
             return
         }
         val model = imageRequest?.model ?: LlamaEngine.getSelectedModel(activity.applicationContext)
-        if (model.isImage && !imageToolCoordinatorProvider().checkImageActivation()) return
+        if (!model.checkActivation(activity)) return
         val installed = LlamaEngine.modelsExist(activity.applicationContext, model)
         if (model.isLocal && !installed) {
             Toast.makeText(activity, R.string.local_import_unavailable, Toast.LENGTH_LONG).show()
@@ -483,31 +496,33 @@ internal class ChatModelSessionCoordinator(
         loadWeights: suspend (String, String?) -> Unit = { path, mmproj -> engineProvider().loadModel(path, mmproj) },
         preparePrompt: suspend () -> Unit = ::applyChatSystemPrompt,
         replayHistory: suspend (List<ChatHistoryTurn>) -> Unit = ::restoreHistoryTurns,
+        downloaded: ModelInfo? = null,
     ): Job? {
         val appCtx = activity.applicationContext
         val pendingText = pendingPrompt
         val pendingDoc = pendingDocument
-        val imageModel = modelId?.let { ModelInfo.findModelFor(it, LlamaEngine.getActiveBackend()) }
-            ?: LlamaEngine.getSelectedModel(appCtx)
-        if (imageModel.isImage && pendingText != null) {
-            if (!imageToolCoordinatorProvider().checkImageActivation()) {
-                // The inline card is detached at this point. Restore the pending
-                // send only into an empty composer, preserving any newer draft.
-                if (etInput.text.isNullOrEmpty()) restorePendingDraft(clearImageRequest = true)
-                else clearPendingPromptAndImageRequest()
-                if (!isBusy()) onEnableInput(true)
-                return null
-            }
-            val request = pendingImageRequest
-            clearPendingPromptAndImageRequest()
-            imageToolCoordinatorProvider().beginImageGeneration(pendingText, request, imageModel)
-            return null
-        }
         val mediaCoordinator = chatMediaCoordinatorIfReady()
         val pendingImage = mediaCoordinator?.pendingImageSubmission
         val pendingVideo = mediaCoordinator?.pendingVideoUri
         if (pendingText == null && pendingImage == null && pendingVideo == null) return null
         if (isInlineModelLoad) return null
+        val selectedForLoad = RuntimeModelCompatibility.resumeModel(
+            LlamaEngine.getSelectedModel(appCtx), LlamaEngine.getActiveBackend(), modelId, downloaded,
+        )
+        if (selectedForLoad == null || (downloaded != null && hasNewDraft()) ||
+            !selectedForLoad.checkActivation(activity)
+        ) {
+            if (selectedForLoad == null) Toast.makeText(activity, R.string.model_activation_variant, Toast.LENGTH_LONG).show()
+            restorePendingDraft(clearImageRequest = true)
+            if (!isBusy()) onEnableInput(true)
+            return null
+        }
+        if (selectedForLoad.isImage && pendingText != null) {
+            val request = pendingImageRequest
+            clearPendingPromptAndImageRequest()
+            imageToolCoordinatorProvider().beginImageGeneration(pendingText, request, selectedForLoad)
+            return null
+        }
         val hadPendingRestore = isPendingRestore()
         setPendingRestore(false)
         scrollAnchorController.resetForNewOutgoingTurn()
@@ -516,7 +531,6 @@ internal class ChatModelSessionCoordinator(
         (activity.getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager)
             .hideSoftInputFromWindow(etInput.windowToken, 0)
 
-        val selectedForLoad = LlamaEngine.getSelectedModel(appCtx)
         val ggufFile = File(LlamaEngine.modelPath(appCtx, selectedForLoad))
         val mmprojFile = LlamaEngine.resolveEffectiveMmprojPath(appCtx, selectedForLoad)?.let { File(it) }
         val effectivePendingDoc = pendingDoc?.refitToContext(
@@ -609,6 +623,7 @@ internal class ChatModelSessionCoordinator(
 
                 refresh?.join()
                 coroutineContext.ensureActive()
+                selectedForLoad.requireCurrentSelection(appCtx)
 
                 if (isModelReady() ||
                     engine.state.value is LlamaState.ModelReady ||
@@ -686,7 +701,7 @@ internal class ChatModelSessionCoordinator(
             } catch (e: Exception) {
                 coroutineContext.ensureActive()
                 Log.e(TAG, "Inline model load failed", e)
-                runCatchingNonCancellation { engine.unloadModel() }
+                if (e !is ModelActivationException) runCatchingNonCancellation { engine.unloadModel() }
                 withContext(NonCancellable + Dispatchers.Main) {
                     if (!ownsSend()) return@withContext
                     isInlineModelLoad = false
@@ -695,8 +710,10 @@ internal class ChatModelSessionCoordinator(
                     if (placeholderId >= 0) onRemoveMessage(placeholderId)
                     imageMessageId?.let { onRemoveMessage(it) }
                     textMessageId?.let { onRemoveMessage(it) }
-                    runCatchingNonCancellation { engine.resetToInitialized() }
-                    setModelReady(false)
+                    if (e !is ModelActivationException) {
+                        runCatchingNonCancellation { engine.resetToInitialized() }
+                        setModelReady(false)
+                    }
                     restorePendingDraft(clearImageRequest = false)
                     onEnableInput(true)
                     ChatStreamErrorFormatter.showChatModelLoadError(activity, e)

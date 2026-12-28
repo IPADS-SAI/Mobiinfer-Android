@@ -134,6 +134,7 @@ internal class ChatMediaCoordinator(
             }
             if (activity.isDestroyed || activity.isFinishing) return@launch
             val selected = LlamaEngine.getSelectedModel(activity.applicationContext)
+            if (!selected.checkActivation(activity)) return@launch
             when (MediaAttachmentHelper.classifyMediaMime(mime, displayName)) {
                 MediaAttachmentHelper.MediaKind.VIDEO -> {
                     if (!selected.supportsVideo) {
@@ -201,6 +202,7 @@ internal class ChatMediaCoordinator(
             return false
         }
         val selected = LlamaEngine.getSelectedModel(activity.applicationContext)
+        if (!selected.checkActivation(activity)) return false
         if (canReuseLoadedChatModel(selected, false)) {
             return true
         }
@@ -249,6 +251,10 @@ internal class ChatMediaCoordinator(
             stagedPreview = stagedPreview,
             attachedDoc = attachedDoc,
         )
+        if (!selected.checkActivation(activity)) {
+            restorePendingImageToComposer(submission)
+            return
+        }
         if (canReuseLoadedChatModel(selected, true)) {
             if (!engineProvider().isVisionSupported) {
                 restorePendingImageToComposer(submission)

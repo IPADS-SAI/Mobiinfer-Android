@@ -651,7 +651,9 @@ object ImageLocalApiController {
                 )
             }
 
-            if (RuntimeCapabilities.awaitImagePolicy(appContext) == null) {
+            if (RuntimeCapabilities.awaitImagePolicy(appContext) == null ||
+                model.currentCompatibility().selectedBackend == null
+            ) {
                 throw ImageLocalApiServer.HttpError(
                     statusCode = 503,
                     errorType = "server_error",

@@ -941,4 +941,13 @@
     <string name="local_import_delete">删除 %1$s 的导入副本？将保留原文件。</string>
     <string name="local_import_removed">已移除本地模型</string>
     <string name="local_import_label">本地</string>
+    <string name="model_activation_checking">正在检查可用的推理后端…</string>
+    <string name="model_activation_temporary">该模型暂时不可用，文件和设置已保留。</string>
+    <string name="model_activation_disabled">此模型需要的推理后端已停用。</string>
+    <string name="model_activation_unsupported">此模型无法在当前后端运行。</string>
+    <string name="model_activation_image_library">缺少适用于此设备的图像生成库。</string>
+    <string name="model_activation_memory">设备内存不足，无法生成图像。</string>
+    <string name="model_activation_variant">这些权重与当前模型或推理后端不匹配。</string>
+    <string name="model_activation_tiling">使用较小的图像分块以减少内存占用。</string>
+    <string name="model_activation_large_weights">设备内存可能不足以运行此模型。</string>
 </resources>

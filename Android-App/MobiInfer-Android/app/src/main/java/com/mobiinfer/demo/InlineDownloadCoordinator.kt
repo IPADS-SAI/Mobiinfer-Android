@@ -25,12 +25,14 @@ internal class InlineDownloadCoordinator(
     private val enableInput: (Boolean) -> Unit,
     private val withDownloadNotification: ((Boolean) -> Unit) -> Unit,
     private val onRestorePendingDraft: (clearImageRequest: Boolean) -> Unit,
-    private val onDownloadCompleted: (modelId: String) -> Unit,
+    private val onDownloadCompleted: (model: ModelInfo) -> Unit,
+    private val currentConversationToken: () -> Long = { 0L },
     private val onFocusInput: () -> Unit,
     private val selectedModelId: () -> String,
 ) {
     private class InlineDownload(val id: Long, val model: ModelInfo) {
         val modelId: String get() = model.id
+        var loadToken: Long = 0L
         var preflightInProgress = false
         var lastStatus: ModelDownloadController.Status? = null
     }
@@ -51,13 +53,13 @@ internal class InlineDownloadCoordinator(
         if (model.isLocal) return
         detach()
         val id = nextMessageId()
-        val card = InlineDownload(id, model)
+        val card = InlineDownload(id, model).apply { loadToken = currentConversationToken() }
         inlineDownload = card
         messages.add(ChatMessage.ModelDownloadPrompt(id = id, modelName = model.displayName))
         chatAdapter.submitList(messages.toList()) { scrollToBottom() }
         activity.lifecycleScope.launch {
             val snapshot = resumableProgress(card)
-            if (inlineDownload !== card || isDownloading) return@launch
+            if (inlineDownload !== card || card.loadToken != currentConversationToken() || isDownloading) return@launch
             when (ModelDownloadController.statusFor(model.id)) {
                 is ModelDownloadController.Status.Running, is ModelDownloadController.Status.Completed -> Unit
                 else -> snapshot?.let(::showPausedDownload)
@@ -90,7 +92,9 @@ internal class InlineDownloadCoordinator(
     fun onAction(prompt: ChatMessage.ModelDownloadPrompt, action: ChatAdapter.DownloadAction) {
         // A previous holder can still dispatch clicks while the next list is diffing.
         // Message IDs and even the selected model can match across conversations.
-        if (inlineDownload?.id != prompt.id || messages.none { it === prompt }) return
+        if (inlineDownload?.id != prompt.id || inlineDownload?.loadToken != currentConversationToken() ||
+            messages.none { it === prompt }
+        ) return
         onModelSelectionChanged(selectedModelId())
         if (!hasActiveCard) return
         when (action) {
@@ -116,7 +120,8 @@ internal class InlineDownloadCoordinator(
             activity,
             prompt.modelName,
             onDiscard = {
-                if (inlineDownload === card && selectedModelId() == modelId &&
+                if (inlineDownload === card && card.loadToken == currentConversationToken() &&
+                    selectedModelId() == modelId &&
                     (!isDownloading || canStopRunningDownload(modelId)) &&
                     ModelDownloadService.discard(activity, modelId) && !isDownloading
                 ) {
@@ -143,7 +148,7 @@ internal class InlineDownloadCoordinator(
         if (card.preflightInProgress) return
         card.preflightInProgress = true
         fun ownsCard() = !activity.isDestroyed && !activity.isFinishing &&
-            inlineDownload === card && selectedModelId() == modelId
+            inlineDownload === card && card.loadToken == currentConversationToken() && selectedModelId() == modelId
         val appCtx = activity.applicationContext
         activity.lifecycleScope.launch {
             try {
@@ -151,14 +156,15 @@ internal class InlineDownloadCoordinator(
                 if (!ownsCard()) return@launch
                 val backend = LlamaEngine.getActiveBackend()
                 val resolved = ModelInfo.findModelFor(modelId, backend)
-                if (resolved == null) {
-                    if (!activity.isDestroyed && !activity.isFinishing) {
-                        Toast.makeText(
-                            activity,
-                            R.string.model_retired_download_disabled,
-                            Toast.LENGTH_SHORT
-                        ).show()
-                    }
+                if (resolved == null || !RuntimeModelCompatibility.sameWeights(card.model, resolved)) {
+                    val reason = if (card.model.retired) R.string.model_retired_download_disabled
+                        else card.model.currentCompatibility().notice() ?: R.string.model_activation_variant
+                    Toast.makeText(activity, reason, Toast.LENGTH_LONG).show()
+                    cancelDownloadPrompt()
+                    return@launch
+                }
+                if (!resolved.checkActivation(activity)) {
+                    cancelDownloadPrompt()
                     return@launch
                 }
                 if (attachToRunningDownload(card)) return@launch
@@ -169,7 +175,7 @@ internal class InlineDownloadCoordinator(
                 if (attachToRunningDownload(card)) return@launch
                 if (modelExists) {
                     removeDownloadPrompt()
-                    onDownloadCompleted(modelId)
+                    onDownloadCompleted(card.model)
                     return@launch
                 }
                 val spaceDecision = withContext(Dispatchers.IO) {
@@ -183,6 +189,10 @@ internal class InlineDownloadCoordinator(
                 }
                 withDownloadNotification { proceed ->
                     if (!proceed || !ownsCard()) return@withDownloadNotification
+                    if (!resolved.checkActivation(activity)) {
+                        cancelDownloadPrompt()
+                        return@withDownloadNotification
+                    }
                     if (attachToRunningDownload(card)) return@withDownloadNotification
                     showRunningDownload(card, 0f, activity.getString(R.string.download_preparing))
                     ModelDownloadService.start(activity, modelId, backend)
@@ -230,6 +240,7 @@ internal class InlineDownloadCoordinator(
         activity.lifecycleScope.launch {
             ModelDownloadController.statuses.collect { statuses ->
                 val card = inlineDownload ?: return@collect
+                if (card.loadToken != currentConversationToken()) return@collect
                 val selectedId = selectedModelId()
                 if (card.modelId != selectedId) {
                     onModelSelectionChanged(selectedId)
@@ -267,7 +278,9 @@ internal class InlineDownloadCoordinator(
                     }
                     is ModelDownloadController.Status.Paused -> {
                         val snapshot = resumableProgress(card)
-                        if (inlineDownload !== card || ModelDownloadController.statusFor(modelId) != status) return@collect
+                        if (inlineDownload !== card || card.loadToken != currentConversationToken() ||
+                            ModelDownloadController.statusFor(modelId) != status
+                        ) return@collect
                         if (snapshot == null) {
                             finishRunningDownload()
                         } else {
@@ -277,7 +290,7 @@ internal class InlineDownloadCoordinator(
                     }
                     is ModelDownloadController.Status.Completed -> {
                         detach()
-                        onDownloadCompleted(modelId)
+                        onDownloadCompleted(card.model)
                     }
                     is ModelDownloadController.Status.Failed -> {
                         finishRunningDownload()

@@ -134,13 +134,13 @@ internal class ConversationDrawerAndPersistenceController(
         currentConversationLoadToken = currentConversationLoadToken,
         messages = messages,
         hiddenHistory = { hiddenHistory },
-        load = { id -> ConversationStore.loadOrNull(activity.applicationContext, id) },
+        load = { id, loaded -> ConversationStore.loadForReplay(activity.applicationContext, id, loaded) },
     )
 
     fun hasPersistableHistory(): Boolean = historyReplay.hasPersistableHistory()
 
     fun retainHistoryForModelSwitch() {
-        historyReplay.clear()
+        historyReplay.clear(keepLoaded = true)
         if (currentConversationId() == null || isLoadingConversation()) return
         hiddenHistory = hiddenHistory + messages.mapNotNull { message ->
             when (message) {

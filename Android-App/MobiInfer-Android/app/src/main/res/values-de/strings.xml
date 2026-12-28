@@ -879,4 +879,13 @@
     <string name="local_import_delete">Importierte Kopie von %1$s löschen? Die Originaldateien bleiben erhalten.</string>
     <string name="local_import_removed">Lokales Modell entfernt</string>
     <string name="local_import_label">Lokal</string>
+    <string name="model_activation_checking">Die verfügbaren Backends werden geprüft…</string>
+    <string name="model_activation_temporary">Dieses Modell ist vorübergehend nicht verfügbar. Dateien und Einstellungen bleiben erhalten.</string>
+    <string name="model_activation_disabled">Das für dieses Modell benötigte Backend ist deaktiviert.</string>
+    <string name="model_activation_unsupported">Dieses Modell kann mit dem aktuellen Backend nicht ausgeführt werden.</string>
+    <string name="model_activation_image_library">Die passende Bildgenerierungsbibliothek für dieses Gerät fehlt.</string>
+    <string name="model_activation_memory">Der Gerätespeicher reicht für die Bildgenerierung nicht aus.</string>
+    <string name="model_activation_variant">Diese Gewichte passen nicht zum aktuellen Modell und Backend.</string>
+    <string name="model_activation_tiling">Kleinere Bildkacheln verringern den Speicherbedarf.</string>
+    <string name="model_activation_large_weights">Dieses Modell benötigt möglicherweise mehr Arbeitsspeicher, als das Gerät hat.</string>
 </resources>

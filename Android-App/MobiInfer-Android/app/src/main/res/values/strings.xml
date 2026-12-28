@@ -943,4 +943,13 @@
     <string name="local_import_delete">Delete the imported copy of %1$s? The original files will be kept.</string>
     <string name="local_import_removed">Local model removed</string>
     <string name="local_import_label">Local</string>
+    <string name="model_activation_checking">Checking which backends are available…</string>
+    <string name="model_activation_temporary">This model is temporarily unavailable. Its files and settings are unchanged.</string>
+    <string name="model_activation_disabled">The backend this model needs is disabled.</string>
+    <string name="model_activation_unsupported">This model cannot run on the current backend.</string>
+    <string name="model_activation_image_library">The image generation library for this device is missing.</string>
+    <string name="model_activation_memory">This device has too little memory for image generation.</string>
+    <string name="model_activation_variant">These weights do not match the current model and backend.</string>
+    <string name="model_activation_tiling">Uses smaller image tiles to reduce memory use.</string>
+    <string name="model_activation_large_weights">This model may need more memory than this device has.</string>
 </resources>
