@@ -79,7 +79,7 @@
     },
     {
       "name": "102-sdcpp-android-arm64-physical-cores.patch",
-      "sha256": "925a2b267b4a77a8d42dddf88fa3e7ff6f43aac74aea4dff4d0879671194ffde"
+      "sha256": "2c005cbd63e029aed92b6151a79f0aff3c233d4ca2b2d77d2f66641831bf870e"
     }
   ],
   "features": {
