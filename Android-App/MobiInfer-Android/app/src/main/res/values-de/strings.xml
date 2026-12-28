@@ -388,7 +388,7 @@
 <string name="model_update_component_draft">Draft-Modell</string>
 <string name="model_update_component_vision">Vision-Modul</string>
 <string name="model_update_component_experts">Experten-Gewichte</string>
-<string name="model_update_component_separator">, </string>
+<string name="model_update_component_separator">", "</string>
 <string name="model_update_available_components">%1$s aktualisieren</string>
 <string name="model_update_available_components_size">%1$s aktualisieren · %2$s</string>
 <string name="model_update_confirm">Aktualisieren</string>

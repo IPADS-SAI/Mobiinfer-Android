@@ -323,11 +323,23 @@ internal class ChatPromptExecutionCoordinator(
 
                 val inferenceStartNs = System.nanoTime()
                 if (resetStatsForTextOnlyTurn) engine.resetPerformanceStats()
+                engine.clearContextFoldStats()
                 var appliedFoldStats: ContextFolder.FoldStats? = null
                 var compactBannerHoldUntilNs = 0L
+                fun formatPrefillProgressLabel(progress: PrefillProgress?): String? =
+                    progress?.formatLabel(
+                        formatWithRate = { evaluated, total, rate ->
+                            activity.getString(R.string.prefill_progress_with_rate, evaluated, total, rate)
+                        },
+                        formatWithoutRate = { evaluated, total ->
+                            activity.getString(R.string.prefill_progress_no_rate, evaluated, total)
+                        },
+                    )
                 val foldStatusJob = launch {
                     engine.contextFoldStats.collect { fold ->
-                        if (fold != null && fold.didFold) {
+                        if (fold == null) {
+                            appliedFoldStats = null
+                        } else if (fold.didFold) {
                             appliedFoldStats = fold
                             compactBannerHoldUntilNs = System.nanoTime() + 700_000_000L
                             chatAdapter.updatePrefillStatus(
@@ -335,7 +347,13 @@ internal class ChatPromptExecutionCoordinator(
                                 activity.getString(R.string.context_folding_in_progress),
                             )
                             kotlinx.coroutines.delay(700L)
-                            if (engine.prefillProgress.value == null) {
+                            val currentProgress = engine.prefillProgress.value
+                            if (currentProgress != null) {
+                                chatAdapter.updatePrefillStatus(
+                                    aiMsgId,
+                                    formatPrefillProgressLabel(currentProgress),
+                                )
+                            } else {
                                 chatAdapter.updatePrefillStatus(
                                     aiMsgId,
                                     activity.getString(
@@ -349,21 +367,10 @@ internal class ChatPromptExecutionCoordinator(
                 }
                 val prefillStatusJob = launch {
                     engine.prefillProgress.collect { progress ->
-                        if (progress == null && System.nanoTime() < compactBannerHoldUntilNs) {
-                            return@collect
-                        }
                         if (System.nanoTime() < compactBannerHoldUntilNs) {
                             return@collect
                         }
-                        val label = progress?.formatLabel(
-                            formatWithRate = { evaluated, total, rate ->
-                                activity.getString(R.string.prefill_progress_with_rate, evaluated, total, rate)
-                            },
-                            formatWithoutRate = { evaluated, total ->
-                                activity.getString(R.string.prefill_progress_no_rate, evaluated, total)
-                            },
-                        )
-                        chatAdapter.updatePrefillStatus(aiMsgId, label)
+                        chatAdapter.updatePrefillStatus(aiMsgId, formatPrefillProgressLabel(progress))
                     }
                 }
                 try {
@@ -378,6 +385,10 @@ internal class ChatPromptExecutionCoordinator(
                 } finally {
                     prefillStatusJob.cancel()
                     foldStatusJob.cancel()
+                    if (appliedFoldStats == null) {
+                        appliedFoldStats = engine.contextFoldStats.value
+                    }
+                    engine.clearContextFoldStats()
                 }
 
                 val (prefillRate, decodeRate) = engine.readPerformanceRates()

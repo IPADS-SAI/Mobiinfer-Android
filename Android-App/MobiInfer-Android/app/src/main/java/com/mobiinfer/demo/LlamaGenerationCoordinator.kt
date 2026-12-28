@@ -466,6 +466,7 @@ internal class LlamaGenerationCoordinator(
             adpfHint.beginInference()
             clearCancelRequested()
             setPrefillProgress(null)
+            setContextFoldStats(null)
             setLastServerTurnMetrics(null)
             Log.i(TAG, "Sending user prompt...")
             clearReadyForSystemPrompt()

@@ -947,6 +947,8 @@ class ChatAdapter(
             }
             // The same spinner block is used for model loading, prefill progress
             // (e.g. "Reading prompt… 2048 / 3072 (480 tok/s)"), and thinking.
+            tvPrefillStatus.animate().cancel()
+            tvPrefillStatus.alpha = 1f
             tvPrefillStatus.text = if (showStatusInPrefillSpinner) {
                 item.status
             } else {
@@ -1035,6 +1037,8 @@ class ChatAdapter(
             tvText.text = ""
             tvText.visibility = View.VISIBLE
             prefillStatus.visibility = View.VISIBLE
+            tvPrefillStatus.animate().cancel()
+            tvPrefillStatus.alpha = 1f
             tvPrefillStatus.text = itemView.context.getString(
                 if (waiting) R.string.tool_generating_image_short else R.string.thinking_in_progress
             )

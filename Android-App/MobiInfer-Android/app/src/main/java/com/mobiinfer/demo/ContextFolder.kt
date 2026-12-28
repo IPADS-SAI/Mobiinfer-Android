@@ -303,7 +303,8 @@ object ContextFolder {
                 stage1
             }
             val aggrTurns = groupIntoTurns(aggressiveStage1.messages)
-            val startRecent = policy.recentTurns.coerceAtMost(aggrTurns.size)
+            val maxRecent = policy.recentTurns.coerceAtMost(aggrTurns.size)
+            val startRecent = if (aggressiveStage1 === stage1) (maxRecent - 1) else maxRecent
             for (keepRecent in startRecent downTo 0) {
                 val attempt = buildStage2Candidate(
                     sourceHistory = aggressiveStage1.messages,

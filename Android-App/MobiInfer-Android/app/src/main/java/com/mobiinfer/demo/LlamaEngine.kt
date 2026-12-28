@@ -1756,7 +1756,12 @@ class LlamaEngine private constructor(
             )
         }
 
+    fun clearContextFoldStats() {
+        _contextFoldStats.value = null
+    }
+
     suspend fun resetPerformanceStats() = withContext(llamaDispatcher) {
+        _contextFoldStats.value = null
         lastServerTurnMetrics = null
         resetPerformanceStatsNative()
     }
@@ -1886,6 +1891,7 @@ class LlamaEngine private constructor(
             isTargetMoe = loadedModelIsMoe,
             exposingExternalApi = localApiCoordinator.isUserExposed,
         ) {
+            _contextFoldStats.value = null
             sessionCoordinator.resetContextWithSystemPromptOnDispatcher(prompt, toolEnabled, toolSchemasOverride)
         }
 
@@ -1899,6 +1905,7 @@ class LlamaEngine private constructor(
             isTargetMoe = loadedModelIsMoe,
             exposingExternalApi = localApiCoordinator.isUserExposed,
         ) {
+            _contextFoldStats.value = null
             sessionCoordinator.resetAndRestoreConversationOnDispatcher(
                 turns,
                 systemPrompt,
@@ -2139,6 +2146,7 @@ class LlamaEngine private constructor(
         visionPrefillCoordinator.resetAppliedTokenLimits()
         serverFirstBridge.reset(clearSystemPrompt = true, clearToolSchemas = true)
         pendingNativeImages.clear()
+        _contextFoldStats.value = null
         lastServerTurnMetrics = null
         nativeHistorySyncedWithBridge = true
     }
