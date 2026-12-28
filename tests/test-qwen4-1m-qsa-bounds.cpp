@@ -373,12 +373,12 @@ static void compare_logits(const char * label, const float * a, const float * b,
 static void test_qsa_compact_vs_monolithic_parity() {
     std::printf("[Test 3] Compact delta-scattered sliced QSA+FA vs monolithic numerical parity...\n");
 
-    // n_ctx=65536 (non-paged -> n_kv=65536):
-    //   - Context A (u=1024, prompt=544): n_kv * n_tps = 65536 * 544 = 35.6M > 32M -> COMPACT SLICED QSA+FA
-    //   - Context B (u=256,  prompt=544): n_kv * n_tps = 65536 * 256 = 16.8M <= 32M -> MONOLITHIC QSA+FA
+    // 544 queries cross the compact-mask threshold. At ubatch=256 none do.
+    constexpr uint32_t past = 64512;
+    static_assert(past * 544 > 32 * 1024 * 1024);
     const uint32_t n_vocab = 64;
     auto gguf = build_qwen4_gguf(
-        /*n_layer=*/4, /*n_ctx_train=*/65536,
+        /*n_layer=*/16, /*n_ctx_train=*/65536, // Flash KV requires at least four full-attention layers.
         /*idx_dim=*/32, /*n_idx_h=*/2, /*comp_ratio=*/4, /*indexer_top_k=*/16);
     auto devs = cpu_only_devs();
     llama_model_params mp = llama_model_default_params();
@@ -389,6 +389,10 @@ static void test_qsa_compact_vs_monolithic_parity() {
     CHECK(model != nullptr, "init Qwen4 parity model");
     if (!model) return;
 
+    struct graph_probe {
+        bool sliced_pick = false;
+        bool full_top_k  = false;
+    } probe;
     auto make_ctx = [&](uint32_t ubatch) {
         llama_context_params cp = llama_context_default_params();
         cp.n_ctx           = 65536;
@@ -401,6 +405,21 @@ static void test_qsa_compact_vs_monolithic_parity() {
         cp.type_k          = GGML_TYPE_F16;
         cp.type_v          = GGML_TYPE_F16;
         cp.kv_paged        = false;
+        if (ubatch == 1024) {
+            cp.cb_eval_user_data = &probe;
+            cp.cb_eval = [](ggml_tensor * t, bool ask, void * data) {
+                if (ask && t) {
+                    auto & seen = *static_cast<graph_probe *>(data);
+                    seen.full_top_k |= std::strncmp(t->name, "indexer_top_k-", 14) == 0;
+                    if (t->op == GGML_OP_GET_ROWS && t->src[1]) {
+                        const auto * pick = t->src[1];
+                        seen.sliced_pick |= pick->view_src && pick->ne[1] < pick->view_src->ne[1] &&
+                            std::strcmp(pick->view_src->name, "qsa_block_pick_idx") == 0;
+                    }
+                }
+                return false;
+            };
+        }
         return llama_context_ptr(llama_init_from_model(model.get(), cp));
     };
 
@@ -414,27 +433,46 @@ static void test_qsa_compact_vs_monolithic_parity() {
     CHECK(ctx_compact != nullptr && ctx_mono != nullptr, "init compact & monolithic contexts");
     if (!ctx_compact || !ctx_mono) return;
 
-    CHECK(decode_tokens(ctx_compact.get(), prompt, 0) == 0, "compact sliced QSA+FA decode (544 tok @ n_kv=64K)");
-    CHECK(decode_tokens(ctx_mono.get(),    prompt, 0) == 0, "monolithic QSA+FA decode (544 tok @ n_kv=64K)");
+    const bool seeded = seed_qsa_prefix(ctx_compact.get(), past) && seed_qsa_prefix(ctx_mono.get(), past);
+    CHECK(seeded, "seed compact and monolithic QSA prefixes");
+    if (!seeded) return;
+
+    probe = {};
+    CHECK(decode_tokens(ctx_compact.get(), prompt, past) == 0, "compact sliced QSA+FA decode (544 tok @ 64K)");
+    CHECK(probe.sliced_pick && !probe.full_top_k, "resident compact QSA keeps per-slice block picks");
+    CHECK(decode_tokens(ctx_mono.get(), prompt, past) == 0, "monolithic QSA+FA decode (544 tok @ 64K)");
 
     const float * lc = llama_get_logits(ctx_compact.get());
     const float * lm = llama_get_logits(ctx_mono.get());
-    CHECK(lc != nullptr && lm != nullptr, "logits non-null");
-    if (lc && lm) {
-        float max_diff = 0.0f;
-        uint32_t arg_c = 0, arg_m = 0;
-        for (uint32_t v = 0; v < n_vocab; ++v) {
-            CHECK(std::isfinite(lc[v]) && std::isfinite(lm[v]), "logits finite at v=%u", v);
-            const float d = std::fabs(lc[v] - lm[v]);
-            if (d > max_diff) max_diff = d;
-            if (lc[v] > lc[arg_c]) arg_c = v;
-            if (lm[v] > lm[arg_m]) arg_m = v;
-        }
-        std::printf("  Compact sliced vs monolithic QSA+FA (544 tok @ 64K): max_diff=%.3e argmax=%u/%u\n",
-                    max_diff, arg_c, arg_m);
-        CHECK(max_diff < 1e-4f, "compact sliced QSA+FA matches monolithic within 1e-4 (got %.3e)", max_diff);
-        CHECK(arg_c == arg_m, "argmax matches (%u vs %u)", arg_c, arg_m);
-    }
+    compare_logits("Compact sliced vs monolithic QSA+FA (544 tok @ 64K)", lc, lm, n_vocab, 1e-4f);
+
+#if !defined(_WIN32)
+    // Reuse the same context and shape across the resident -> Flash KV transition.
+    auto * attn = seed_qsa_prefix(ctx_compact.get(), past);
+    CHECK(attn, "reseed compact QSA prefix");
+    if (!attn) return;
+    const size_t saved = llama_context_kv_flash_offload(ctx_compact.get(), /*idle_full_evict=*/ false);
+    CHECK(saved > 0 && attn->is_flash_streaming(), "enable Flash KV for compact QSA");
+    if (!attn->is_flash_streaming()) return;
+
+    probe = {};
+    const auto before = attn->flash_streaming_stats();
+    const uint32_t cap = attn->flash_streaming_staging_cap_tokens();
+    const int rc = decode_tokens(ctx_compact.get(), prompt, past);
+    CHECK(rc == 0, "Flash KV compact QSA decode");
+    if (rc != 0) return;
+    const auto after = attn->flash_streaming_stats();
+    CHECK(probe.sliced_pick && probe.full_top_k, "Flash KV requires full indexer_top_k across slices");
+    CHECK(after.qsa_gather_calls > before.qsa_gather_calls, "compact QSA gathers sparse history");
+    CHECK(after.prefetch_bytes == before.prefetch_bytes, "compact QSA avoids dense prefetch");
+    CHECK(cap < past && attn->flash_streaming_staging_cap_tokens() == cap, "compact QSA keeps staging bounded");
+    std::printf("  Flash KV sparse calls=%llu dense bytes=%llu staging=%u -> %u tokens\n",
+                (unsigned long long) (after.qsa_gather_calls - before.qsa_gather_calls),
+                (unsigned long long) (after.prefetch_bytes - before.prefetch_bytes),
+                cap, attn->flash_streaming_staging_cap_tokens());
+    compare_logits("Flash KV compact vs monolithic QSA+FA (544 tok @ 64K)",
+                   llama_get_logits(ctx_compact.get()), lm, n_vocab, 1e-4f);
+#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -727,15 +765,12 @@ static void test_qsa_block_topk_lossless_parity() {
         }
     }
 
-    // 5b. Compact sliced QSA+FA (>32M pairs, p_min >= k_blk*r -> block_topk + Pass-2 zero_mask_row)
+    // 5b. Compact sliced QSA+FA (>32M pairs, p_min >= k_blk*r -> block_topk + zero_mask_row)
     {
-        std::vector<llama_token> warmup(64);
-        for (size_t i = 0; i < warmup.size(); ++i) {
-            warmup[i] = (llama_token) ((i * 19 + 1) % n_vocab);
-        }
-        std::vector<llama_token> chunk(544); // 65536 * 544 = 35.6M > 32M -> compact_mask = true!
+        constexpr uint32_t past = 64512;
+        std::vector<llama_token> chunk(544);
         for (size_t i = 0; i < chunk.size(); ++i) {
-            chunk[i] = (llama_token) (((i + 64) * 31 + 11) % n_vocab);
+            chunk[i] = (llama_token) (((i + past) * 31 + 11) % n_vocab);
         }
 
         auto run_compact = [&](const char * mode_val, std::vector<float> & out_logits, bool & fired) {
@@ -744,9 +779,11 @@ static void test_qsa_block_topk_lossless_parity() {
             auto ctx = make_ctx(65536, 1024, &saw_btk);
             CHECK(ctx != nullptr, "init compact 64K ctx (mode=%s)", mode_val);
             if (!ctx) return;
-            CHECK(decode_tokens(ctx.get(), warmup, 0) == 0, "5b warmup 64 (mode=%s)", mode_val);
+            auto * attn = seed_qsa_prefix(ctx.get(), past);
+            CHECK(attn, "5b seed compact QSA prefix (mode=%s)", mode_val);
+            if (!attn) return;
             saw_btk = false;
-            CHECK(decode_tokens(ctx.get(), chunk, 64) == 0, "5b compact chunk 544 @ pos 64..607 (mode=%s)", mode_val);
+            CHECK(decode_tokens(ctx.get(), chunk, past) == 0, "5b compact chunk 544 (mode=%s)", mode_val);
             fired = saw_btk;
             const float * l = llama_get_logits(ctx.get());
             if (l) {
@@ -1120,6 +1157,8 @@ int main() {
 
     test_effective_ubatch_1m_ladders();
     test_qwen4_40l_1m_compute_scratch_bounds();
+    set_env_var("LLAMA_QSA_BLOCK_TOPK", "1");
+    set_env_var("LLAMA_KV_OFFLOAD_QSA_MIN_TOKENS", "16384");
     test_qsa_compact_vs_monolithic_parity();
     test_htp_1m_solver_contracts();
     test_qsa_cpu_cutoff_ties();
