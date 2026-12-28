@@ -247,6 +247,14 @@ static void verify_summary(const llama_kv_cells & got, const ref_kv_cells & ref,
     CHECK(got.get_has_shift() == ref.has_shift);
 
     for (llama_seq_id s : seqs) {
+        uint32_t expected_cells = 0;
+        const auto it = ref.seq_pos.find(s);
+        if (it != ref.seq_pos.end()) {
+            for (const auto & pos : it->second) {
+                expected_cells += pos.second;
+            }
+        }
+        CHECK(got.seq_cell_count(s) == expected_cells);
         CHECK(got.seq_pos_min(s) == ref.seq_pos_min(s));
         CHECK(got.seq_pos_max(s) == ref.seq_pos_max(s));
     }

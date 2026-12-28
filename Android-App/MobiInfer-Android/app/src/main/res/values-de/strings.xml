@@ -647,12 +647,8 @@
 <string name="kv_cache_precision_tq4_full">TQ4_0 (Experimentell)</string>
 <string name="kv_cache_precision_tq4_hint">Experimenteller TurboQuant-4-Bit-KV-Cache (~75 % weniger KV-RAM vs. F16). Unterstützt bei Modellen mit 128-ausgerichteter Head-Dimension (z. B. Qwen4, Qwen3.5, MiniCPM5).</string>
 <string name="kv_cache_precision_changed_toast">KV-Cache auf %1$s gesetzt (wirksam beim nächsten Neuladen)</string>
-<string name="copy_diagnostics">Diagnose kopieren</string>
-<string name="diagnostics_copied">Diagnose kopiert</string>
-<string name="diagnostics_copy_failed">Diagnose konnte nicht kopiert werden</string>
-<string name="diag_footer_ram_delta">RAM +%1$s</string>
-<string name="diag_footer_rss_fallback">RSS %1$s</string>
-<string name="diag_footer_avail">Frei %1$s</string>
+<string name="diag_footer_ram_delta">Spitzen-RAM %1$s</string>
+<string name="diag_footer_rss_fallback">Spitzen-RAM %1$s</string>
 <string name="diag_footer_context">Kontext %1$s / %2$s (%3$d%%)</string>
 <string name="diag_footer_n_ctx">n_ctx %1$s</string>
 <string name="diag_footer_n_ctx_clamped">n_ctx %1$s (angef. %2$s)</string>

@@ -131,7 +131,7 @@
                 android:insetBottom="0dp"
                 android:minHeight="36dp"
                 android:paddingHorizontal="12dp"
-                android:text="@string/agent_tools_search_provider_exa"
+                android:text="@string/agent_tools_search_provider_parallel"
                 android:textSize="12.5sp"
                 app:cornerRadius="10dp"
                 app:strokeColor="@color/settings_card_stroke" />
@@ -182,6 +182,7 @@
 
             <com.google.android.material.textfield.TextInputEditText
                 android:id="@+id/et_agent_search_endpoint"
+                android:saveEnabled="false"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:importantForAutofill="no"
@@ -194,6 +195,7 @@
 
         <com.google.android.material.textfield.TextInputLayout
             android:id="@+id/layout_agent_search_api_key"
+            android:saveEnabled="false"
             style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"

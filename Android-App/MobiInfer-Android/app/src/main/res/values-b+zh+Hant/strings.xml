@@ -696,13 +696,9 @@
     <string name="kv_cache_precision_tq4_hint">實驗性 TurboQuant 4-bit 旋轉 KV 量化（相比 F16 節省約 75% KV 記憶體）。適用於 head_dim 為 128 倍數的模型（如 Qwen4 / Qwen3.5 / MiniCPM5）。</string>
     <string name="kv_cache_precision_changed_toast">KV Cache 精度已切換為 %1$s（下次重載生效）</string>
 
-    <!-- Per-Message Diagnostics Footer -->
-    <string name="copy_diagnostics">複製診斷資訊</string>
-    <string name="diagnostics_copied">已複製診斷資訊</string>
-    <string name="diagnostics_copy_failed">無法複製診斷資訊</string>
-    <string name="diag_footer_ram_delta">記憶體 +%1$s</string>
-    <string name="diag_footer_rss_fallback">RSS %1$s</string>
-    <string name="diag_footer_avail">可用 %1$s</string>
+    <!-- Per-Message Metrics Summary (Line 2) -->
+    <string name="diag_footer_ram_delta">峰值記憶體 %1$s</string>
+    <string name="diag_footer_rss_fallback">峰值記憶體 %1$s</string>
     <string name="diag_footer_context">上下文 %1$s / %2$s (%3$d%%)</string>
     <string name="diag_footer_n_ctx">n_ctx %1$s</string>
     <string name="diag_footer_n_ctx_clamped">n_ctx %1$s（請求 %2$s）</string>
