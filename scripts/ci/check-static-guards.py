@@ -2472,6 +2472,67 @@ def check_no_raw_newstringutf(repo_root: Path) -> List[Violation]:
     return violations
 
 
+def check_no_hexagon_arch_upward_clamp(repo_root: Path) -> List[Violation]:
+    """Reject only explicit legacy-to-v73 Hexagon promotions.
+
+    This guard deliberately avoids treating every numeric ``73`` as an
+    architecture decision.  Normal enum declarations, equality checks, and
+    unrelated SM8735 mappings are valid code.
+    """
+    violations: List[Violation] = []
+    candidates: List[Path] = []
+    for path in sorted(repo_root.rglob("*")):
+        if not path.is_file() or path.is_symlink():
+            continue
+        rel = path.relative_to(repo_root).as_posix()
+        if ".git/" in f"{rel}/" or is_test_path(rel):
+            continue
+        if (is_cpp_file(path.name) or path.suffix == ".kt" or
+                (rel.startswith("patches/sdcpp/") and path.suffix == ".patch")):
+            candidates.append(path)
+
+    upward_value = r"(?:HexagonHtpArch::V73|HexagonArch\.V73|V73|v73|73)\b"
+    legacy_map = re.compile(
+        rf"(?:\bSM(?:8450|8475)\b[^;\n{{}}]{{0,100}}{upward_value}|"
+        rf"{upward_value}[^;\n{{}}]{{0,100}}\bSM(?:8450|8475)\b)",
+        re.I,
+    )
+    low_arch = re.compile(r"\b(?:arch|raw_arch|hexagon_arch)\s*(?:<|<=)\s*(?:73|V73)\b", re.I)
+    failure_fallback = re.compile(
+        rf"\b(?:query|detect|probe|fallback|unknown|failed|failure)\b[^;\n]{{0,120}}"
+        rf"(?:return|(?<![<>!])=|\?|:)\s*{upward_value}",
+        re.I,
+    )
+
+    for path in candidates:
+        rel = path.relative_to(repo_root).as_posix()
+        lines = strip_c_like_comments_full(path.read_text(encoding="utf-8", errors="replace")).splitlines()
+        for index, raw in enumerate(lines):
+            # Keep quoted SoC tokens visible.  A mapping such as
+            # contains_soc_token(model, "SM8450") ... return V73 is exactly
+            # the legacy promotion this guard is meant to reject.
+            if legacy_map.search(raw):
+                violations.append(Violation(
+                    "no_hexagon_arch_upward_clamp", f"{rel}:{index + 1}",
+                    "SM8450/SM8475 must remain v69/unknown and never map to v73",
+                ))
+                continue
+            code = strip_string_literals(raw)
+            window = "\n".join(strip_string_literals(line) for line in lines[index:min(len(lines), index + 4)])
+            if low_arch.search(code) and re.search(rf"(?:return|(?<![<>!])=|\?|:)\s*{upward_value}", window, re.I):
+                violations.append(Violation(
+                    "no_hexagon_arch_upward_clamp", f"{rel}:{index + 1}",
+                    "an architecture below v73 must not be promoted to v73",
+                ))
+                continue
+            if failure_fallback.search(code):
+                violations.append(Violation(
+                    "no_hexagon_arch_upward_clamp", f"{rel}:{index + 1}",
+                    "probe/query failure must not fall back upward to v73",
+                ))
+    return violations
+
+
 def run_repo_invariants(repo_root: Path) -> List[Violation]:
     violations: List[Violation] = []
     violations.extend(check_build_gradle_legacy_packaging(repo_root))
@@ -2488,6 +2549,7 @@ def run_repo_invariants(repo_root: Path) -> List[Violation]:
     violations.extend(check_sdcpp_patch_lock_integrity(repo_root))
     violations.extend(check_kotlin_cpp_jni_symbol_parity(repo_root))
     violations.extend(check_no_mutable_static_and_gradle_ssot(repo_root))
+    violations.extend(check_no_hexagon_arch_upward_clamp(repo_root))
 
     violations.extend(check_no_raw_newstringutf(repo_root))
     violations.extend(check_ctest_and_host_test_registration(repo_root))
