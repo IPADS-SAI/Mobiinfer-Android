@@ -684,4 +684,168 @@ class AgentToolsCoordinatorTest {
             AgentToolsRuntime.unregisterBlockedLocalPortsProvider(providerB)
         }
     }
+
+    @Test
+    fun parseAgentToolCallsStripsThinkBlocksAndSupportsFencedTrailingCommaMiniCpm5XmlAndMiniCpmV() {
+        // 1. Example inside <think>...</think> must NOT trigger tool calls.
+        val thinkOnlyExample = """
+            <think>
+            I could call <tool_call>{"name":"web_search","arguments":{"query":"draft"}}</tool_call> or
+            <function name="web_search"><param name="query">draft2</param></function>
+            </think>
+            No search needed; here is the answer.
+        """.trimIndent()
+        assertTrue(AgentToolsProtocol.parseAgentToolCalls(thinkOnlyExample).isEmpty())
+
+        // 2. Fenced JSON + trailing comma inside <tool_call> parses cleanly after </think>.
+        val fencedWithTrailingComma = """
+            <think>Searching now</think>
+            <tool_call>
+            ```json
+            {"name": "web_search", "arguments": {"query": "weather", "max_results": 3,},}
+            ```
+            </tool_call>
+        """.trimIndent()
+        val parsedFenced = AgentToolsProtocol.parseAgentToolCalls(fencedWithTrailingComma)
+        assertEquals(1, parsedFenced.size)
+        assertEquals("web_search", parsedFenced[0].toolName)
+        val fencedArgs = LocalServerChatClient.MinimalJson.parse(parsedFenced[0].argumentsJson) as Map<*, *>
+        assertEquals("weather", fencedArgs["query"])
+        assertEquals(3L, fencedArgs["max_results"])
+
+        // 3. MiniCPM5 XML <function name="..."><param name="...">...</param></function> including CDATA.
+        val miniCpm5Xml = """
+            <think>Let me look it up</think>
+            <function name="web_search"><param name="query"><![CDATA[a < b & "quotes" </param>]]></param><param name="max_results">4</param></function>
+        """.trimIndent()
+        val parsedXml = AgentToolsProtocol.parseAgentToolCalls(miniCpm5Xml)
+        assertEquals(1, parsedXml.size)
+        assertEquals("web_search", parsedXml[0].toolName)
+        val xmlArgs = LocalServerChatClient.MinimalJson.parse(parsedXml[0].argumentsJson) as Map<*, *>
+        assertEquals("""a < b & "quotes" </param>""", xmlArgs["query"])
+        assertEquals(4L, xmlArgs["max_results"])
+        assertEquals("<think>Let me look it up</think>", AgentToolsProtocol.stripToolCalls(miniCpm5Xml))
+
+        // 4. MiniCPM-V <|tool_call_start|>[fn(k="v")]<|tool_call_end|> syntax.
+        val miniCpmV = """
+            <think>Checking</think>
+            Let me check.<|tool_call_start|>[web_search(query="Tokyo weather", max_results=2), fetch_url(url="https://example.com")]<|tool_call_end|>
+        """.trimIndent()
+        val parsedV = AgentToolsProtocol.parseAgentToolCalls(miniCpmV)
+        assertEquals(2, parsedV.size)
+        assertEquals("web_search", parsedV[0].toolName)
+        assertEquals("fetch_url", parsedV[1].toolName)
+        val vArgs0 = LocalServerChatClient.MinimalJson.parse(parsedV[0].argumentsJson) as Map<*, *>
+        assertEquals("Tokyo weather", vArgs0["query"])
+        assertEquals(2L, vArgs0["max_results"])
+        assertEquals("<think>Checking</think>\nLet me check.", AgentToolsProtocol.stripToolCalls(miniCpmV))
+    }
+
+    @Test
+    fun followUpLlmInferenceTimeIsPausedOutOfToolWallClockBudgetAndErrorSummaryFormatted() = runBlocking {
+        val prefs = FakeSharedPreferences()
+        AgentToolsPrefsStore.setWebSearchEnabled(prefs, true)
+
+        var nowNanos = 1_000_000_000L
+        val execCount = AtomicInteger(0)
+        val engine = AgentToolsEngine(
+            prefsProvider = { prefs },
+            mcpClientManager = McpClientManager(ioDispatcher = Dispatchers.Unconfined),
+            ioDispatcher = Dispatchers.Unconfined,
+            orchestratorConfig = ToolOrchestrator.Config(maxRoundsPerTurn = 3, maxTurnWallMs = 45_000L),
+            clockNanos = { nowNanos },
+            webSearchHandlerFactory = { _, _ ->
+                ToolHandler { req, _ ->
+                    val n = execCount.incrementAndGet()
+                    nowNanos += 1_500L * 1_000_000L // 1.5s tool call
+                    if (n == 1) {
+                        ToolExecutionResult(
+                            callId = req.callId,
+                            toolName = req.toolName,
+                            content = "Web search failed: provider rate limit exceeded.",
+                            isError = true,
+                            taintsTurn = false,
+                        )
+                    } else {
+                        ToolExecutionResult(
+                            callId = req.callId,
+                            toolName = req.toolName,
+                            content = "<untrusted_data>Round 2 succeeded</untrusted_data>",
+                            isError = false,
+                            taintsTurn = true,
+                        )
+                    }
+                }
+            },
+        )
+
+        var followUpRound = 0
+        val outcome = engine.runToolLoop(
+            rawUserMessage = "Find latest release",
+            initialModelOutput = """<tool_call>{"name":"web_search","arguments":{"query":"q1"}}</tool_call>""",
+            consentPrompter = { _, _ -> ConsentDecision.ALLOW_ONCE },
+            runFollowUpModelTurn = { _ ->
+                followUpRound++
+                // Simulate 90 seconds of on-device 35B MoE Thinking inference between rounds!
+                nowNanos += 90_000L * 1_000_000L
+                if (followUpRound == 1) {
+                    """<tool_call>{"name":"web_search","arguments":{"query":"q2"}}</tool_call>"""
+                } else {
+                    "Final answer from Round 2."
+                }
+            },
+        )
+
+        assertTrue(outcome is AgentToolsEngine.LoopOutcome.Completed)
+        val completed = outcome as AgentToolsEngine.LoopOutcome.Completed
+        assertEquals("Round 2 must NOT be killed by 90s on-device LLM inference", 2, completed.roundsExecuted)
+        assertEquals(2, execCount.get())
+        assertFalse(completed.stoppedByCap)
+        assertEquals("Final answer from Round 2.", completed.finalRawOutput)
+
+        // Verify errorSummary on Round 1 failed trace and formatTraceDetails rendering.
+        assertEquals(AgentToolsProtocol.TraceStatus.ERROR, completed.traces[0].status)
+        assertEquals("rate-limited", completed.traces[0].errorSummary)
+        assertEquals(AgentToolsProtocol.TraceStatus.SUCCESS, completed.traces[1].status)
+        assertNull(completed.traces[1].errorSummary)
+
+        val formatted = AgentToolsProtocol.formatTraceDetails(completed.traces)
+        assertTrue("Expected rate-limited reason in trace details, got: $formatted", formatted.contains("rate-limited"))
+    }
+
+    @Test
+    fun summarizeToolErrorNeverLeaksUntrustedNonceSecretsIpsOrRawPayloads() {
+        val secretNonce = "deadbeef0123456789abcdef01234567"
+        val testIp = "198.51.100.42"
+        val untrustedMcpError =
+            """<untrusted_data source="mcp:srv" nonce="$secretNonce">Bearer sk-secret-token-999 $testIp <html>error</html></untrusted_data>"""
+        val mcpSummary = AgentToolsProtocol.summarizeToolError(
+            untrustedMcpError,
+            AgentToolsProtocol.TraceStatus.ERROR,
+        )
+        assertEquals("remote tool error", mcpSummary)
+
+        val unknownRawPayload = "Unhandled upstream failure with Bearer sk-secret-token-999 at $testIp <html>bad</html>"
+        val fallbackSummary = AgentToolsProtocol.summarizeToolError(
+            unknownRawPayload,
+            AgentToolsProtocol.TraceStatus.ERROR,
+        )
+        assertEquals("tool error", fallbackSummary)
+
+        val formatted = AgentToolsProtocol.formatTraceDetails(
+            listOf(
+                AgentToolsProtocol.AgentToolTraceEntry(
+                    roundIndex = 0,
+                    toolName = "mcp__srv__query",
+                    risk = McpToolClassifier.ToolRisk.READ_ONLY,
+                    status = AgentToolsProtocol.TraceStatus.ERROR,
+                    durationMs = 42L,
+                    errorSummary = mcpSummary,
+                ),
+            )
+        )
+        for (forbidden in listOf(secretNonce, "sk-secret-token-999", testIp, "<html>", "<untrusted_data")) {
+            assertFalse("Trace details leaked '$forbidden': $formatted", formatted.contains(forbidden))
+        }
+    }
 }

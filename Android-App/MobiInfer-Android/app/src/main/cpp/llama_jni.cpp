@@ -1193,10 +1193,20 @@ Java_com_mobiinfer_demo_LlamaEngine_chatTemplateNative(JNIEnv *env, jobject /*un
     return jni_guard::jni_catch_all(
         [&]() -> jstring {
             const char * tmpl = dense_session().chat_template();
-            if (tmpl == nullptr) {
+            if (tmpl != nullptr && tmpl[0] != '\0') {
+                return jni_utf8::new_jstring(env, tmpl);
+            }
+            std::string moe_tmpl;
+            {
+                std::lock_guard<std::mutex> lock(g_moe_runtime_mtx);
+                if (g_moe_runtime) {
+                    moe_tmpl = g_moe_runtime->chatTemplate();
+                }
+            }
+            if (moe_tmpl.empty()) {
                 return nullptr;
             }
-            return jni_utf8::new_jstring(env, tmpl);
+            return jni_utf8::new_jstring(env, moe_tmpl);
         },
         static_cast<jstring>(nullptr),
         [](const char * msg) { LOGe("chatTemplateNative threw: %s", msg); });

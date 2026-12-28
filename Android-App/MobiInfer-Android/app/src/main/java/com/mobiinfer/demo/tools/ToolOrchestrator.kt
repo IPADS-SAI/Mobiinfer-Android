@@ -160,10 +160,38 @@ class ToolLoopState(
         }
     }
 
-    fun elapsedMs(nowNanos: Long = System.nanoTime()): Long {
-        val diff = nowNanos - startedAtNanos
-        if (diff <= 0L) return 0L
-        return diff / ToolOrchestrator.NANOS_PER_MS
+    private var _pausedAtNanos: Long? = null
+    private var _accumulatedPausedNanos: Long = 0L
+
+    /**
+     * Pauses the tool execution wall-clock timer (for example while on-device
+     * LLM prefill/decode runs between tool rounds). Idempotent if already paused.
+     */
+    fun pauseWallClock(nowNanos: Long = System.nanoTime()) {
+        synchronized(stateLock) {
+            if (_pausedAtNanos == null) {
+                _pausedAtNanos = nowNanos
+            }
+        }
+    }
+
+    /**
+     * Resumes the tool execution wall-clock timer after [pauseWallClock].
+     * Idempotent if not currently paused.
+     */
+    fun resumeWallClock(nowNanos: Long = System.nanoTime()) {
+        synchronized(stateLock) {
+            val pausedAt = _pausedAtNanos ?: return
+            val delta = (nowNanos - pausedAt).coerceAtLeast(0L)
+            _accumulatedPausedNanos += delta
+            _pausedAtNanos = null
+        }
+    }
+
+    fun elapsedMs(nowNanos: Long = System.nanoTime()): Long = synchronized(stateLock) {
+        val effectiveNow = _pausedAtNanos ?: nowNanos
+        val activeNanos = (effectiveNow - startedAtNanos) - _accumulatedPausedNanos
+        if (activeNanos <= 0L) 0L else activeNanos / ToolOrchestrator.NANOS_PER_MS
     }
 
     fun remainingBudgetMs(

@@ -45,6 +45,21 @@ object SsrfGuard {
     val DEFAULT_REMOTE_PORTS: Set<Int> = setOf(443)
     val ALWAYS_BLOCKED_LOCAL_PORTS: Set<Int> = setOf(8080, 8081)
 
+    /**
+     * Hardcoded built-in remote search API hostnames eligible for opt-in VPN
+     * Fake-IP (`198.18.0.0/15` / `fc00::/7`) and system HTTP proxy routing when
+     * Android reports an active VPN or system proxy. Arbitrary URLs (e.g.
+     * `fetch_url`, custom search endpoints, MCP servers) are NEVER eligible.
+     */
+    val TRUSTED_SEARCH_API_HOSTS: Set<String> = setOf(
+        "mcp.exa.ai",
+        "search.parallel.ai",
+        "agent.tinyfish.ai",
+        "api.deepseek.com",
+        "api.tavily.com",
+        "api.search.brave.com",
+    )
+
     private const val MIN_VALID_PORT: Int = 1
     private const val MAX_VALID_PORT: Int = 65_535
     private const val DEFAULT_HTTP_PORT: Int = 80
@@ -67,10 +82,18 @@ object SsrfGuard {
         val allowedPorts: Set<Int>? = null,
         val allowExplicitLoopback: Boolean = false,
         val blockedLocalPorts: Set<Int> = emptySet(),
+        val allowVpnFakeIpForTrustedHosts: Boolean = false,
+        val trustedVpnFakeIpHosts: Set<String> = TRUSTED_SEARCH_API_HOSTS,
     ) {
         companion object {
-            fun remote(allowedPorts: Set<Int> = DEFAULT_REMOTE_PORTS): Policy =
-                Policy(allowedPorts = allowedPorts, allowExplicitLoopback = false)
+            fun remote(
+                allowedPorts: Set<Int> = DEFAULT_REMOTE_PORTS,
+                allowVpnFakeIpForTrustedHosts: Boolean = false,
+            ): Policy = Policy(
+                allowedPorts = allowedPorts,
+                allowExplicitLoopback = false,
+                allowVpnFakeIpForTrustedHosts = allowVpnFakeIpForTrustedHosts,
+            )
 
             fun explicitLoopback(
                 blockedLocalPorts: Set<Int> = emptySet(),
@@ -102,6 +125,54 @@ object SsrfGuard {
         val resolvedAddresses: List<InetAddress>,
         val pinnedAddress: InetAddress,
     )
+
+    data class TrustedProxyTarget(
+        val uri: URI,
+        val scheme: String,
+        val host: String,
+        val port: Int,
+    )
+
+    /**
+     * Syntactically validates [rawUrl] for system-proxy forwarding ONLY when
+     * the target is an HTTPS port-443 endpoint on one of the hardcoded
+     * [TRUSTED_SEARCH_API_HOSTS] with no embedded credentials or disallowed
+     * authority characters. Returns `null` for all other URLs so callers fall
+     * back to full DNS-pinned [validateUrl].
+     */
+    fun validateTrustedProxyUrl(
+        rawUrl: String,
+        policy: Policy = Policy.remote(),
+    ): TrustedProxyTarget? {
+        if (policy.allowExplicitLoopback) return null
+        val trimmed = rawUrl.trim()
+        if (trimmed.isEmpty() || containsControlOrWhitespace(trimmed)) return null
+        val uri = try {
+            URI(trimmed)
+        } catch (_: URISyntaxException) {
+            return null
+        }
+        val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: return null
+        if (scheme != "https") return null
+        val rawAuthority = uri.rawAuthority
+        if (rawAuthority.isNullOrEmpty()) return null
+        if (uri.rawUserInfo != null || uri.userInfo != null || rawAuthority.contains('@')) return null
+        if (rawAuthority.contains('\\') || rawAuthority.contains('%')) return null
+        val rawHost = uri.host ?: return null
+        val normalizedHost = normalizeHost(rawHost)
+        if (normalizedHost.isEmpty() || containsControlOrWhitespace(normalizedHost)) return null
+        if (normalizedHost !in TRUSTED_SEARCH_API_HOSTS) return null
+        if (normalizedHost !in policy.trustedVpnFakeIpHosts) return null
+        val port = resolveEffectivePort(uri, scheme) ?: return null
+        val effectiveAllowedPorts = policy.allowedPorts ?: DEFAULT_REMOTE_PORTS
+        if (port != DEFAULT_HTTPS_PORT || port !in effectiveAllowedPorts) return null
+        return TrustedProxyTarget(
+            uri = uri,
+            scheme = scheme,
+            host = normalizedHost,
+            port = port,
+        )
+    }
 
     sealed class ValidationResult {
         data class Allowed(val target: ValidatedTarget) : ValidationResult()
@@ -311,8 +382,11 @@ object SsrfGuard {
                 }
             }
         } else {
+            val allowVpnFakeIp = policy.allowVpnFakeIpForTrustedHosts &&
+                normalizedHost in TRUSTED_SEARCH_API_HOSTS &&
+                normalizedHost in policy.trustedVpnFakeIpHosts
             for (addr in resolved) {
-                val unsafeReason = classifyUnsafeIpBytes(addr.address)
+                val unsafeReason = classifyUnsafeIpBytes(addr.address, allowVpnFakeIp = allowVpnFakeIp)
                 if (unsafeReason != null) {
                     return ValidationResult.Rejected(
                         RejectionCode.UNSAFE_IP_ADDRESS,
@@ -345,10 +419,16 @@ object SsrfGuard {
      * Inspects raw IPv4 (4-byte) or IPv6 (16-byte) address bytes and returns a
      * non-null rejection reason when the address is non-global/unsafe, or
      * `null` when globally routable.
+     *
+     * When [allowVpnFakeIp] is `true` (strictly gated on hardcoded built-in
+     * search API hosts while Android reports an active VPN), RFC 2544
+     * `198.18.0.0/15` and IPv6 Fake-IP `fc00::/7` are permitted while all
+     * private, loopback, link-local, metadata, multicast, and reserved ranges
+     * remain unconditionally blocked.
      */
-    internal fun classifyUnsafeIpBytes(bytes: ByteArray): String? = when (bytes.size) {
-        4 -> classifyUnsafeIpv4Bytes(bytes)
-        16 -> classifyUnsafeIpv6Bytes(bytes)
+    internal fun classifyUnsafeIpBytes(bytes: ByteArray, allowVpnFakeIp: Boolean = false): String? = when (bytes.size) {
+        4 -> classifyUnsafeIpv4Bytes(bytes, allowVpnFakeIp = allowVpnFakeIp)
+        16 -> classifyUnsafeIpv6Bytes(bytes, allowVpnFakeIp = allowVpnFakeIp)
         else -> "unsupported address length ${bytes.size}"
     }
 
@@ -372,7 +452,7 @@ object SsrfGuard {
         else -> false
     }
 
-    private fun classifyUnsafeIpv4Bytes(b: ByteArray): String? {
+    private fun classifyUnsafeIpv4Bytes(b: ByteArray, allowVpnFakeIp: Boolean = false): String? {
         val b0 = b[0].toInt() and 0xFF
         val b1 = b[1].toInt() and 0xFF
         val b2 = b[2].toInt() and 0xFF
@@ -388,7 +468,7 @@ object SsrfGuard {
             b0 == 192 && b1 == 0 && b2 == 2 -> "IPv4 TEST-NET-1 (192.0.2/24)"
             b0 == 192 && b1 == 88 && b2 == 99 -> "IPv4 deprecated 6to4 relay (192.88.99/24)"
             b0 == 192 && b1 == 168 -> "IPv4 private RFC1918 (192.168/16)"
-            b0 == 198 && (b1 and 0xFE) == 18 -> "IPv4 benchmarking (198.18/15)"
+            b0 == 198 && (b1 and 0xFE) == 18 -> if (allowVpnFakeIp) null else "IPv4 benchmarking (198.18/15)"
             b0 == 198 && b1 == 51 && b2 == 100 -> "IPv4 TEST-NET-2 (198.51.100/24)"
             b0 == 203 && b1 == 0 && b2 == 113 -> "IPv4 TEST-NET-3 (203.0.113/24)"
             (b0 and 0xF0) == 224 -> "IPv4 multicast (224/4)"
@@ -397,7 +477,7 @@ object SsrfGuard {
         }
     }
 
-    private fun classifyUnsafeIpv6Bytes(b: ByteArray): String? {
+    private fun classifyUnsafeIpv6Bytes(b: ByteArray, allowVpnFakeIp: Boolean = false): String? {
         val b0 = b[0].toInt() and 0xFF
         val b1 = b[1].toInt() and 0xFF
         val b2 = b[2].toInt() and 0xFF
@@ -450,9 +530,9 @@ object SsrfGuard {
             val innerReason = classifyUnsafeIpv4Bytes(embedded)
             return innerReason?.let { "NAT64 local-use (64:ff9b:1::/48) embedding $it" }
         }
-        // fc00::/7 (Unique Local Address)
+        // fc00::/7 (Unique Local Address / VPN Fake-IP)
         if ((b0 and 0xFE) == 0xFC) {
-            return "IPv6 ULA (fc00::/7)"
+            return if (allowVpnFakeIp) null else "IPv6 ULA (fc00::/7)"
         }
         // fe80::/10 (Link-Local)
         if (b0 == 0xFE && (b1 and 0xC0) == 0x80) {

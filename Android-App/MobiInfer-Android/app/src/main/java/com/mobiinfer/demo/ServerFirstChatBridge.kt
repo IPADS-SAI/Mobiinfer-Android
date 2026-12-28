@@ -2,6 +2,7 @@ package com.mobiinfer.demo
 
 import com.mobiinfer.demo.diagnostics.ServerRequestDiagnostics
 import com.mobiinfer.demo.imagegen.ImageTool
+import com.mobiinfer.demo.tools.AgentToolsProtocol
 
 /**
  * Reason the last completed generation stopped before emitting an EOS token.
@@ -321,10 +322,15 @@ internal class ServerFirstChatBridge {
                 reasoningClosed = true
                 sb.append("\n</think>\n")
             }
-            if (toolCalls.isNotEmpty() && !rawContent.contains(ImageTool.OPEN)) {
-                for (tc in toolCalls) {
-                    if (sb.isNotEmpty() && sb.last() != '\n') sb.append('\n')
-                    sb.append(formatToolCallTag(tc))
+            if (toolCalls.isNotEmpty()) {
+                val contentStr = rawContent.toString()
+                val hasValidParsedToolCall = ImageTool.parse(contentStr) != null ||
+                    AgentToolsProtocol.parseAgentToolCalls(contentStr).isNotEmpty()
+                if (!hasValidParsedToolCall) {
+                    for (tc in toolCalls) {
+                        if (sb.isNotEmpty() && sb.last() != '\n') sb.append('\n')
+                        sb.append(formatToolCallTag(tc))
+                    }
                 }
             }
             return sb.toString()
