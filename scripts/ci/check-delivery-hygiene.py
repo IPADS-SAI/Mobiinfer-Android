@@ -10,7 +10,8 @@ import sys
 from pathlib import Path
 
 
-DCO_RE = re.compile(r"^Signed-off-by:\s+.+\s+<[^>]+>\s*$", re.MULTILINE)
+# Let Git distinguish actual trailers from examples in a commit body.
+COMMIT_FORMAT = "%s%x00%B%x00%P%x00%an <%ae>%x00%(trailers:key=Signed-off-by,valueonly,separator=%x00)"
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -48,16 +49,16 @@ def check_delivery(repo: Path, base: str, head: str) -> list[str]:
     commits = [sha for sha in _git(repo, "rev-list", "--reverse", f"{base}..{head}").splitlines() if sha]
     violations: list[str] = []
     for sha in commits:
-        subject = _git(repo, "show", "-s", "--format=%s", sha).strip()
-        body = _git(repo, "show", "-s", "--format=%B", sha)
-        parents = _git(repo, "show", "-s", "--format=%P", sha).split()
+        record = _git(repo, "show", "-s", f"--format={COMMIT_FORMAT}", sha)
+        subject, body, parents, author, *signoffs = record.rstrip("\n").split("\0")
+        is_merge = len(parents.split()) > 1
 
         if subject == "chore(agent): baseline":
             violations.append(f"{sha[:12]} contains the local baseline commit")
-        if len(parents) > 1 and re.search(r"agent/mobi-", body, re.IGNORECASE):
+        if is_merge and re.search(r"agent/mobi-", body, re.IGNORECASE):
             violations.append(f"{sha[:12]} is a merge commit carrying an agent/mobi-* branch")
-        if len(parents) <= 1 and not DCO_RE.search(body):
-            violations.append(f"{sha[:12]} is missing a Signed-off-by trailer")
+        if not is_merge and author not in signoffs:
+            violations.append(f"{sha[:12]} is missing a Signed-off-by trailer matching the author")
 
     for name in _untracked_audit_files(repo):
         violations.append(f"untracked audit document is present: {name}")

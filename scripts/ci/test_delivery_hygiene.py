@@ -56,6 +56,26 @@ class DeliveryHygieneTest(unittest.TestCase):
         violations = MODULE.check_delivery(self.repo, self.base, head)
         self.assertTrue(any("Signed-off-by" in item for item in violations))
 
+    def test_signoff_must_match_author_and_be_a_trailer(self):
+        for body in (
+            "Signed-off-by: Someone Else <other@example.com>",
+            "Signed-off-by: Test Contributor <test@example.com>\n\nThis was an example.",
+        ):
+            with self.subTest(body=body):
+                base = self.git("rev-parse", "HEAD")
+                head = self.commit(f"test: incorrect signoff {base[:7]}", body)
+                issues = MODULE.check_delivery(self.repo, base, head)
+                self.assertTrue(any("Signed-off-by" in item for item in issues))
+
+    def test_only_selected_range_is_checked_and_multiple_signoffs_are_allowed(self):
+        base = self.commit("test: older unsigned change")
+        head = self.commit(
+            "test: picked change",
+            "Signed-off-by: Test Contributor <test@example.com>\n"
+            "Signed-off-by: Maintainer <maintainer@example.com>",
+        )
+        self.assertEqual(MODULE.check_delivery(self.repo, base, head), [])
+
     def test_agent_merge_is_rejected(self):
         self.git("checkout", "-q", "-b", "agent/mobi-source")
         (self.repo / "source.txt").write_text("source\n", encoding="utf-8")
