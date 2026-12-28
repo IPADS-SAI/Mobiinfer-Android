@@ -568,10 +568,21 @@ bool htp_kparams_solve_repeat_get_rows(
     }
 
     if (kparams->n_hvx == 0 && total_tasks > 0) {
-        htp_get_rows_vtcm_layout_build(&vtcm_layout, kparams->kernel_type, wtype, ne00, total_tasks, src1->type, 1);
+        if (kparams->kernel_type == HTP_GET_ROWS_KERNEL_SAMETYPE &&
+            !htp_session_tensor_is_extended(sess, src1) &&
+            ggml_is_contiguous(src1)) {
+            // Allow large contiguous SAMETYPE index tensors (e.g. ub=1024 qsa_block_pick_idx > 7.5 MiB)
+            // to stay on HTP by reading indices directly from DDR instead of staging all of src1 in VTCM.
+            // This avoids splitting the graph to CPU and keeps HTP_TOP_K_MASK_BLOCK_PICK fusion intact.
+            kparams->n_hvx     = (std::min)(htp_session_n_hvx(sess), max_hvx);
+            kparams->vtcm_size = 0;
+        } else {
+            htp_get_rows_vtcm_layout_build(&vtcm_layout, kparams->kernel_type, wtype, ne00, total_tasks, src1->type, 1);
+            kparams->vtcm_size = vtcm_layout.total_bytes;
+        }
+    } else {
+        kparams->vtcm_size = (total_tasks == 0) ? 0 : vtcm_layout.total_bytes;
     }
-
-    kparams->vtcm_size   = (total_tasks == 0) ? 0 : vtcm_layout.total_bytes;
     kparams->total_tasks = total_tasks;
 
     kparams->div_ne10      = ne10 > 0 ? init_fastdiv_values(ne10) : fastdiv_values{0, 0};

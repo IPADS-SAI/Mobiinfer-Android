@@ -407,6 +407,7 @@ int main() {
             { "bp_spec_m6_4k_f16_rows",        GGML_TYPE_F16, 4096,  4, 2051, 6,   4u << 20, true,  GGML_SORT_ORDER_DESC, false, false, 1, true,  false, HTP_TOP_K_MASK_KERNEL_ROWS  },
             { "bp_spec_m6_16k_f16_rows",       GGML_TYPE_F16, 16384, 4, 2051, 6,   4u << 20, true,  GGML_SORT_ORDER_DESC, false, false, 1, true,  false, HTP_TOP_K_MASK_KERNEL_ROWS  },
             { "bp_prefill_m64_4k_f16_rows",    GGML_TYPE_F16, 4096,  4, 2051, 64,  8u << 20, true,  GGML_SORT_ORDER_DESC, false, false, 1, true,  false, HTP_TOP_K_MASK_KERNEL_ROWS  },
+            { "bp_prefill_m1024_32k_f16_rows", GGML_TYPE_F16, 32768, 4, 2051, 1024, 8u << 20, true, GGML_SORT_ORDER_DESC, false, false, 1, true,  false, HTP_TOP_K_MASK_KERNEL_ROWS  },
             { "bp_emit_topk_m1_4k_picks",      GGML_TYPE_F16, 4096,  4, 2051, 1,   8u << 20, true,  GGML_SORT_ORDER_DESC, true,  false, 1, true,  true,  HTP_TOP_K_MASK_KERNEL_PICKS },
             { "bp_emit_topk_m6_16k_rows",      GGML_TYPE_F16, 16384, 4, 2051, 6,   4u << 20, true,  GGML_SORT_ORDER_DESC, true,  false, 1, true,  true,  HTP_TOP_K_MASK_KERNEL_ROWS  },
             { "bp_neg_emit_topk_mdev2",        GGML_TYPE_F16, 4096,  4, 2051, 6,   8u << 20, true,  GGML_SORT_ORDER_DESC, true,  false, 2, false, false, HTP_TOP_K_MASK_KERNEL_ROWS  },
@@ -423,7 +424,7 @@ int main() {
             sess.mdev_count = bc.mdev_count;
             opt_opfusion    = 1;
 
-            const size_t ctx_mem = 64u * 1024u * 1024u;
+            const size_t ctx_mem = (bc.n_batch >= 1024) ? (320u * 1024u * 1024u) : (64u * 1024u * 1024u);
             std::vector<uint8_t> ctx_buf(ctx_mem);
             ggml_init_params gp = { ctx_mem, ctx_buf.data(), false };
             ggml_context * ctx = ggml_init(gp);

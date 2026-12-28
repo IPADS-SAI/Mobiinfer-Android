@@ -1382,8 +1382,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
 
     ggml_tensor * top_k = nullptr;
     if (block_topk) {
-        // Slice at <= 512 queries so pick_idx [width, s_len] I32 stays <= 4.0 MiB (fits 8 MiB VTCM).
-        constexpr int64_t k_blk_topk_max_rows = 512;
+        // Keep ubatch <= 1024 unsliced so the 5-op block_topk chain stays strictly adjacent to
+        // TOP_K_MASK for HTP_TOP_K_MASK_BLOCK_PICK fusion (which streams only r ints/row instead
+        // of staging full pick_idx [width, s_len] in VTCM). Slicing at 512 breaks fusion via CONCAT.
+        constexpr int64_t k_blk_topk_max_rows = 1024;
         if (n_tps <= k_blk_topk_max_rows) {
             top_k = run_block_topk(score, 0, n_tps);
         } else {
