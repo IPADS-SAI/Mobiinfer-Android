@@ -902,6 +902,7 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift) {
     if (!sc_info.empty()) {
         lctx->sync_backends_no_perf();
         apply_stream_copies();
+        record_edit(-1, 0);
     }
 
     if (do_shift) {
@@ -946,6 +947,7 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift) {
 
             cells.reset_shift();
         }
+        record_edit(-1, 0);
     }
 
     if (paged_enabled) {
