@@ -37,6 +37,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -44,6 +45,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <memory>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -2378,20 +2380,26 @@ extern "C" size_t __sanitizer_get_current_allocated_bytes(void);
 #endif
 
 #if defined(__linux__)
-static size_t read_self_vmrss_bytes() {
-    std::ifstream ifs("/proc/self/status");
-    std::string line;
-    while (std::getline(ifs, line)) {
-        if (line.compare(0, 6, "VmRSS:") == 0) {
-            const char * p = line.c_str() + 6;
-            while (*p == ' ' || *p == '\t') {
-                ++p;
-            }
-            const unsigned long long kb = std::strtoull(p, nullptr, 10);
-            return (size_t) kb * 1024u;
-        }
+// The 200 us poll loop must not allocate. In particular, constructing an
+// ifstream per sample fills ASan's quarantine even while the loader is idle.
+static size_t read_self_vmrss_bytes(int status_fd) {
+    char status[4096];
+    ssize_t n;
+    do {
+        n = ::pread(status_fd, status, sizeof(status) - 1, 0);
+    } while (n < 0 && errno == EINTR);
+    if (n <= 0) {
+        return 0;
     }
-    return 0;
+    status[n] = '\0';
+    constexpr char label[] = "\nVmRSS:";
+    const char * line = std::strstr(status, label);
+    if (!line) {
+        return 0;
+    }
+    char * end = nullptr;
+    const auto kb = std::strtoull(line + sizeof(label) - 1, &end, 10);
+    return std::strncmp(end, " kB", 3) == 0 && kb <= SIZE_MAX / 1024u ? (size_t) kb * 1024u : 0;
 }
 #endif
 
@@ -3051,7 +3059,7 @@ static void test_flash_streaming_snapshot_zero_amp_and_bounded_restore() {
     // Part C: 128K (TQ4+TQ3) & 256K (Q8_0) Scale Proof
     //         - get_size: 0 UFS reads, staging_cap constant (16384)
     //         - save: staging_cap constant (16384), 0 dense prefetch, 1.0x UFS read
-    //         - restore: peak transient heap/RSS spike < 16 MiB (vs +136..170 MiB old!)
+    //         - restore: bounded RSS and, under ASan, bounded live heap
     //         - bit-exact cell verification across all layers
     // -----------------------------------------------------------------------
     {
@@ -3153,7 +3161,7 @@ static void test_flash_streaming_snapshot_zero_amp_and_bounded_restore() {
                             (st3.qsa_gather_bytes - st2.qsa_gather_bytes) / (1024.0 * 1024.0));
             }
 
-            // 3) Cold restore into fresh streaming ctx & measure peak transient VmRSS spike (< 16 MiB!)
+            // 3) Measure transient memory during cold restore into a fresh streaming context.
             {
                 setenv("LLAMA_STATE_IO_THREADS", "4", 1);
                 llama_context_ptr ctx_dst(llama_init_from_model(model.get(), cp));
@@ -3171,22 +3179,25 @@ static void test_flash_streaming_snapshot_zero_amp_and_bounded_restore() {
                 size_t n_loaded = 0;
 
 #if defined(__linux__)
-                const size_t rss_before = read_self_vmrss_bytes();
+                const std::unique_ptr<FILE, decltype(&std::fclose)> status(
+                        std::fopen("/proc/self/status", "r"), &std::fclose);
+                const int status_fd = status ? ::fileno(status.get()) : -1;
+                const size_t rss_before = read_self_vmrss_bytes(status_fd);
 #if defined(TEST_QWEN4_HAS_ASAN)
                 const size_t live_before = __sanitizer_get_current_allocated_bytes();
-                std::atomic<size_t> peak_live{ live_before };
+                size_t peak_live = live_before;
 #endif
-                std::atomic<bool>   stop_poll{ false };
-                std::atomic<size_t> peak_rss{ rss_before };
+                // Only the poller updates the samples until join().
+                std::atomic<bool> stop_poll{ false };
+                size_t peak_rss = rss_before;
+                bool rss_ok = rss_before > 0;
                 std::thread poller([&]() {
                     while (!stop_poll.load(std::memory_order_relaxed)) {
-                        const size_t cur = read_self_vmrss_bytes();
-                        size_t prev = peak_rss.load(std::memory_order_relaxed);
-                        while (cur > prev && !peak_rss.compare_exchange_weak(prev, cur, std::memory_order_relaxed)) {}
+                        const size_t cur = read_self_vmrss_bytes(status_fd);
+                        rss_ok = rss_ok && cur > 0;
+                        peak_rss = std::max(peak_rss, cur);
 #if defined(TEST_QWEN4_HAS_ASAN)
-                        const size_t lcur = __sanitizer_get_current_allocated_bytes();
-                        size_t lprev = peak_live.load(std::memory_order_relaxed);
-                        while (lcur > lprev && !peak_live.compare_exchange_weak(lprev, lcur, std::memory_order_relaxed)) {}
+                        peak_live = std::max(peak_live, __sanitizer_get_current_allocated_bytes());
 #endif
                         std::this_thread::sleep_for(std::chrono::microseconds(200));
                     }
@@ -3200,8 +3211,9 @@ static void test_flash_streaming_snapshot_zero_amp_and_bounded_restore() {
 #if defined(__linux__)
                 stop_poll.store(true, std::memory_order_relaxed);
                 poller.join();
-                const size_t rss_after = read_self_vmrss_bytes();
-                const size_t peak_val = std::max(peak_rss.load(), rss_after);
+                const size_t rss_after = read_self_vmrss_bytes(status_fd);
+                check(rss_ok && rss_after > 0, (tag + " valid /proc/self/status RSS samples").c_str());
+                const size_t peak_val = std::max(peak_rss, rss_after);
                 const size_t spike_bytes = peak_val > rss_before ? (peak_val - rss_before) : 0u;
                 const double spike_mib = spike_bytes / (1024.0 * 1024.0);
 #if !defined(TEST_QWEN4_HAS_ASAN)
@@ -3211,19 +3223,16 @@ static void test_flash_streaming_snapshot_zero_amp_and_bounded_restore() {
                       (tag + " streaming restore peak VmRSS spike < 32 MiB").c_str());
 #else
                 const size_t live_after = __sanitizer_get_current_allocated_bytes();
-                const size_t peak_live_val = std::max(peak_live.load(), live_after);
+                const size_t peak_live_val = std::max(peak_live, live_after);
                 const size_t live_spike_bytes = peak_live_val > live_before ? (peak_live_val - live_before) : 0u;
                 const double live_spike_mib = live_spike_bytes / (1024.0 * 1024.0);
                 std::printf("  [%s] load=%.2f ms | stg_cap=%u | VmRSS_spike=%.2f MiB | asan_live_spike=%.2f MiB\n",
                             sc.name, load_ms, attn_dst->flash_streaming_staging_cap_tokens(), spike_mib, live_spike_mib);
-                // Under ASan, the default 256 MiB quarantine + 1/8 shadow pages can inflate process VmRSS
-                // across chunked restore iterations even when live heap stays bounded. Enforce BOTH:
-                // (1) a tight quarantine-immune live-heap bound (< 48 MiB vs > 86..340 MiB unpatched k_bufs),
-                // (2) a calibrated VmRSS ceiling (< 256 MiB) compatible with default ASan quarantine.
+                // Check live allocations independently of ASan shadow pages and quarantine.
                 check(live_spike_bytes < 48u * 1024u * 1024u,
                       (tag + " streaming restore peak live heap bounded under ASan (< 48 MiB)").c_str());
-                check(spike_bytes < 256u * 1024u * 1024u,
-                      (tag + " streaming restore peak VmRSS spike bounded under ASan (< 256 MiB)").c_str());
+                check(spike_bytes < 96u * 1024u * 1024u,
+                      (tag + " streaming restore peak VmRSS spike bounded under ASan (< 96 MiB)").c_str());
 #endif
 #else
                 (void) load_ms;
