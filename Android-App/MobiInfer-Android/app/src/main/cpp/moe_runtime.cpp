@@ -1339,6 +1339,17 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     if (!impl->ready && impl->refresh) {
         impl->refresh = 0;
     }
+    MoeWindowEstimate estimate{prefetch, plan.pool_bytes, plan.estimated_bytes, plan.decode_estimated_bytes};
+    if (low_vmem && impl->custom_cache_override && !dynamic_window && !chunk_paging_on &&
+            !baseless_pool_on && !layer_windows.custom()) {
+        estimate = moe_low_vmem_window_estimate(plan, impl->cache_slots, prefetch, benchmark_bank);
+        LOGi("MoE static cache override: cache=%d bank=%d requested_prefetch=%d effective_prefetch=%d",
+             impl->cache_slots, benchmark_bank, prefetch, estimate.prefetch);
+        if (estimate.estimated_bytes > int64_t(plan.budget_mb) * 1000000) {
+            LOGw("MoE static cache estimate %lld bytes exceeds budget %dMB, keeping explicit window",
+                 (long long) estimate.estimated_bytes, plan.budget_mb);
+        }
+    }
     LOGi("MoE memory plan: budget=%dMB ctx=%d kv=%s/%s dkv=%s/%s kv_paged=%d(%u/%u) kv_stream=%d extra_ctx=%.1fMiB layers=%d n_expert=%d slot=%.1fMiB dense=%.2fGiB fixed=%.2fGiB "
          "pool=%.2fGiB est=%.2fGiB dec_est=%.2fGiB shared_pf=%d -> W=%d (cache=%d + prefetch=%d) ubatch=%d batch=%d banks=%d",
          plan.budget_mb, probe.context_size, ggml_type_name(resolved_kv_k), ggml_type_name(resolved_kv_v),
@@ -1350,11 +1361,11 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
          plan.slot_bytes / (1024.0 * 1024.0),
          (probe.resident_dense_bytes > 0 ? probe.resident_dense_bytes : probe.dense_bytes) / (1024.0 * 1024.0 * 1024.0),
          plan.fixed_bytes / (1024.0 * 1024.0 * 1024.0),
-         plan.pool_bytes / (1024.0 * 1024.0 * 1024.0),
-         plan.estimated_bytes / (1024.0 * 1024.0 * 1024.0),
-         plan.decode_estimated_bytes / (1024.0 * 1024.0 * 1024.0),
+         estimate.pool_bytes / (1024.0 * 1024.0 * 1024.0),
+         estimate.estimated_bytes / (1024.0 * 1024.0 * 1024.0),
+         estimate.decode_estimated_bytes / (1024.0 * 1024.0 * 1024.0),
          plan.shared_pf_dec_pool ? 1 : 0,
-         impl->cache_slots + prefetch, impl->cache_slots, prefetch,
+         impl->cache_slots + estimate.prefetch, impl->cache_slots, estimate.prefetch,
          benchmark_ubatch, benchmark_batch, cfg_prefill_banks);
 
     p.model.path = model;
