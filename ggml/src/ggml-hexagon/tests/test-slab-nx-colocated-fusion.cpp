@@ -429,8 +429,8 @@ static void test_routed_swiglu(const ggml_hexagon_session * sess, ggml_type type
     small.vtcm_size = 3 * 1024 * 1024;
     sess            = &small;
     try_glu(false, "VTCM capacity");
-    for (int n : { 2048, 3071, 3072, 4096, 4097 }) {
-        CHECK(htp_mm_w8_expert_swiglu(type, 2048, 512, n, 8, 64) == (n >= 3072 && n <= 4096), "routed batch %d", n);
+    for (int n : { 2047, 2048, 2049, 3072, 4096, 4097 }) {
+        CHECK(htp_mm_w8_expert_swiglu(type, 2048, 512, n, 8, 64) == (n >= 2048 && n <= 4096), "routed batch %d", n);
     }
     opt_opfusion = saved_fusion;
 }
@@ -505,12 +505,61 @@ static void test_int_hmx_slot_count(const ggml_hexagon_session * sess) {
     g_slab_meta.clear();
 }
 
+static void test_half_down_plan(const ggml_hexagon_session * sess, ggml_type type) {
+    g_slab_meta.clear();
+    const auto saved        = opt_int_hmx;
+    const bool old_pipe     = opt_moe_hmx_pipeline;
+    opt_int_hmx.group_tiles = 64;
+    opt_int_hmx.projections = ggml_hexagon_int_hmx_config::scope::experts;
+    opt_int_hmx.automatic   = true;
+    auto w                  = make_tensor(type, 512, 2048, 256, (void *) 0x10000000ULL, nullptr, HTP_TENSOR_TILED);
+    auto x                  = make_tensor(GGML_TYPE_F32, 512, 8, 4096, (void *) 0x20000000ULL, nullptr, 0);
+    auto ids                = make_tensor(GGML_TYPE_I32, 8, 4096, 1, (void *) 0x30000000ULL, nullptr, 0);
+    auto y                  = make_tensor(GGML_TYPE_F32, 2048, 8, 4096, (void *) 0x40000000ULL, nullptr, 0);
+    y.op                    = GGML_OP_MUL_MAT_ID;
+    y.src[0]                = &w;
+    y.src[1]                = &x;
+    y.src[2]                = &ids;
+    auto plan               = [&](bool expect, const char * label) {
+        htp_mm_kernel_params kp{};
+        CHECK(htp_kparams_solve_mmidnx(sess, &w, &x, &y, 1, &kp) && kp.n_hmx, "%s HMX down", label);
+        CHECK((kp.moe_f16_down == 1) == expect, "%s half edge enabled=%d", label, (int) kp.moe_f16_down);
+        CHECK(!kp.moe_f16_down || !kp.w8a8_group_tiles, "%s does not compress integer results", label);
+    };
+    for (int t : { 511, 512, 1024, 2048, 4095, 4097, 4096 }) {
+        x.ne[2] = ids.ne[1] = y.ne[2] = t;
+        plan(t >= 512 && t <= 4096, "batch size");
+    }
+    y.op_params[0] = 1;
+    plan(false, "split read-modify-write");
+    y.op_params[0] = 0;
+    y.op_params[3] = GGML_PREC_F32;
+    plan(false, "precision override");
+    y.op_params[3]       = GGML_PREC_DEFAULT;
+    opt_moe_hmx_pipeline = false;
+    plan(false, "no pipeline");
+    opt_moe_hmx_pipeline  = true;
+    opt_int_hmx.automatic = false;
+    plan(false, "fixed integer override");
+    opt_int_hmx.automatic   = true;
+    opt_int_hmx.projections = ggml_hexagon_int_hmx_config::scope::dense;
+    plan(false, "dense only");
+    opt_int_hmx.projections = ggml_hexagon_int_hmx_config::scope::both;
+    plan(true, "full integer scope");
+    opt_int_hmx.group_tiles = 0;
+    plan(false, "integer off");
+    opt_moe_hmx_pipeline = old_pipe;
+    opt_int_hmx          = saved;
+}
+
 int main() {
     const ggml_hexagon_session sess_v79 { "HTP0-v79", 6, 1, 8u * 1024u * 1024u };
     const ggml_hexagon_session sess_v85 { "HTP0-v85", 8, 1, 12u * 1024u * 1024u };
 
     test_routed_swiglu(&sess_v79, GGML_TYPE_IQ3_NL_G16);
     test_routed_swiglu(&sess_v85, GGML_TYPE_IQ2_NL_G16);
+    test_half_down_plan(&sess_v79, GGML_TYPE_IQ3_NL_G16);
+    test_half_down_plan(&sess_v85, GGML_TYPE_IQ2_NL_G16);
     test_int_hmx_slot_count(&sess_v79);
     test_int_hmx_slot_count(&sess_v85);
     test_k8_colocated_positive(&sess_v79, GGML_TYPE_Q2_K, false, 2048, 512, 1,  0xE0u, false, 0, "v79 Q2_K B=1");

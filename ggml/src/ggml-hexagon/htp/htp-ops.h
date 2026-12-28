@@ -227,6 +227,7 @@ struct htp_buf_desc {
 #define HTP_PROF_INT_HMX_GLU   (1U << 14)
 #define HTP_PROF_INT_HMX_CACHE (1U << 13)
 #define HTP_PROF_INT_HMX_DDR   (1U << 12)
+#define HTP_PROF_MOE_F16_DOWN  (1U << 11)
 
 enum htp_op_flags {
     HTP_OPFLAGS_STUB  = (1U << 0),
@@ -242,7 +243,8 @@ enum htp_op_flags {
 // Version 9: add HTP_TYPE_Q5_0 (6) and HTP_TYPE_Q5_1 (7).
 // Version 10: matmul uses two former padding bytes for INT HMX and FWHT.
 // A v9 DSP would silently execute FP16 under an integer KV snapshot key.
-#define HTP_IFACE_ABI_VERSION 10
+// Version 11: reserve the last matmul padding byte for the private MoE down result.
+#define HTP_IFACE_ABI_VERSION 11
 
 // stop() returns this when compute/queue teardown succeeded but one or more DSP
 // mappings could not be unmapped; the context is kept for a close() retry.

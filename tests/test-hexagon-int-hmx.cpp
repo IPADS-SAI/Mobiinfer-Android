@@ -19,9 +19,13 @@ static std::atomic<unsigned> int_hits{ 0 };
 static std::atomic<unsigned> profiles{ 0 };
 static std::atomic<unsigned> paired_ops{ 0 }, glu_ops{ 0 }, cached_ops{ 0 }, routed_glu_ops{ 0 };
 static std::atomic<unsigned> ddr_ops{ 0 };
+static std::atomic<unsigned> half_down_ops{ 0 }, sum_ops{ 0 }, shared_sum_ops{ 0 };
 static bool                  check_profiles = false;
 
 static void count_hits(enum ggml_log_level level, const char * text, void * data) {
+    half_down_ops += std::strstr(text, " half_down=1") != nullptr;
+    sum_ops += std::strstr(text, " profile-op MUL+ADD_WSUM") != nullptr;
+    shared_sum_ops += std::strstr(text, " profile-op MUL+ADD_WSUM+SHEXP") != nullptr;
     const bool routed_glu = std::strstr(text, " profile-op SWIGLU+MUL_MAT_ID") != nullptr;
     if (routed_glu || std::strstr(text, " profile-op MUL_MAT")) {
         ++profiles;
@@ -349,6 +353,123 @@ static bool check_long_batch(ggml_backend_t htp, bool use_cache, bool require_pr
     return ok;
 }
 
+// Compare a private down -> weighted-sum edge against a public F32 down
+// tensor. Both graphs produce the same outputs using identical FP16 HMX
+// results. The public tensor may never use the narrow intermediate.
+static bool check_half_sum(ggml_backend_t htp, ggml_type type, int tokens, int tail, bool alias, bool skip) {
+    constexpr int                   K = 512, D = 2048, used = 8, experts = 12;
+    std::mt19937                    rng(4237);
+    std::normal_distribution<float> dist(0.0f, 0.125f);
+    auto                            random_values = [&](size_t n) {
+        std::vector<float> values(n);
+        for (float & v : values) {
+            v = dist(rng);
+        }
+        return values;
+    };
+    std::vector<uint8_t> weights(ggml_row_size(type, K) * D * experts);
+    ggml_quantize_chunk(type, random_values((size_t) K * D * experts).data(), weights.data(), 0, D * experts, K,
+                        nullptr);
+    ggml_context * wc = ggml_init({ 1 << 20, nullptr, true });
+    auto *         w  = ggml_new_tensor_3d(wc, type, K, D, experts);
+    ggml_set_name(w, "blk.0.ffn_down_exps.weight");
+    auto wb = ggml_backend_alloc_ctx_tensors(wc, htp);
+    GGML_ASSERT(wb);
+    ggml_backend_buffer_set_usage(wb, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    ggml_backend_tensor_set(w, weights.data(), 0, weights.size());
+    std::vector<int32_t> ids(tokens * used);
+    for (int r = 0; r < tokens; r++) {
+        for (int e = 0; e < used; e++) {
+            ids[r * used + e] = skip && (r + e) % 37 == 0 ? -1 : (7 * r + 5 * e) % experts;
+        }
+    }
+    auto               a           = random_values((size_t) K * used * tokens);
+    auto               weights_out = random_values((size_t) used * tokens);
+    auto               shared      = random_values((size_t) D * tokens);
+    auto               residual    = random_values((size_t) D * tokens);
+    auto               gate        = random_values(tokens);
+    std::vector<float> ref;
+    bool               ok = true;
+    for (bool expose : { true, false }) {
+        auto * ctx    = ggml_init({ 1 << 20, nullptr, true });
+        auto * g      = ggml_new_graph(ctx);
+        auto * input  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, used, tokens);
+        auto * routes = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, used, tokens);
+        auto * down   = ggml_mul_mat_id(ctx, w, input, routes);
+        if (expose) {
+            ggml_set_output(down);
+        }
+        auto * scores = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, used, tokens);
+        auto * scaled = ggml_mul(ctx, down, scores);
+        ggml_set_name(down, "ffn_moe_down-0");
+        ggml_build_forward_expand(g, scaled);
+        ggml_tensor * view[used];
+        for (int e = 0; e < used; e++) {
+            view[e] = ggml_view_2d(ctx, scaled, D, tokens, scaled->nb[2], e * scaled->nb[1]);
+            ggml_build_forward_expand(g, view[e]);
+        }
+        auto * out = view[0];
+        for (int e = 1; e < used; e++) {
+            out = ggml_add(ctx, out, view[e]);
+            ggml_build_forward_expand(g, out);
+        }
+        auto * sh  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D, tokens);
+        auto * sg  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, tokens);
+        auto * res = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D, tokens);
+        if (tail >= 1) {
+            out = ggml_add(ctx, out, ggml_mul(ctx, sh, sg));
+            ggml_build_forward_expand(g, out);
+        }
+        if (tail >= 2) {
+            out = ggml_add(ctx, out, res);
+            ggml_build_forward_expand(g, out);
+        }
+        ggml_set_output(out);
+        auto b = ggml_backend_alloc_ctx_tensors(ctx, htp);
+        GGML_ASSERT(b);
+        // Alias only the kernel being tested. The disjoint public result
+        // supplies the reference for a partial-overlap buffer reuse.
+        if (alias && !expose) {
+            out->data = (uint8_t *) down->data + down->nb[2] * 3 + 128;
+        }
+        ggml_backend_tensor_set(input, a.data(), 0, ggml_nbytes(input));
+        ggml_backend_tensor_set(routes, ids.data(), 0, ggml_nbytes(routes));
+        ggml_backend_tensor_set(scores, weights_out.data(), 0, ggml_nbytes(scores));
+        ggml_backend_tensor_set(sh, shared.data(), 0, ggml_nbytes(sh));
+        ggml_backend_tensor_set(res, residual.data(), 0, ggml_nbytes(res));
+        ggml_backend_tensor_set(sg, gate.data(), 0, ggml_nbytes(sg));
+        half_down_ops  = 0;
+        sum_ops        = 0;
+        shared_sum_ops = 0;
+        for (int i = 0; i < 2; i++) {
+            if (ggml_backend_graph_compute(htp, g) != GGML_STATUS_SUCCESS) {
+                ok = false;
+                break;
+            }
+            std::vector<float> values((size_t) D * tokens);
+            ggml_backend_tensor_get(out, values.data(), 0, ggml_nbytes(out));
+            if (ref.empty()) {
+                ref = values;
+                ok &= std::all_of(ref.begin(), ref.end(), [](float elem) { return std::isfinite(elem); });
+                ok &= std::any_of(ref.begin(), ref.end(), [](float elem) { return elem != 0; });
+            } else {
+                ok &= std::memcmp(values.data(), ref.data(), ggml_nbytes(out)) == 0;
+            }
+        }
+        const unsigned expected = expose || skip || tokens < 512 ? 0u : 2u;
+        ok &= half_down_ops == expected && sum_ops == 2 && shared_sum_ops == (tail >= 1 ? 2u : 0u);
+        std::printf(
+            "sum type=%s tokens=%d tail=%d alias=%d skip=%d public=%d packed=%u expected=%u wsum=%u shared=%u %s\n",
+            ggml_type_name(type), tokens, tail, alias, skip, expose, half_down_ops.load(), expected, sum_ops.load(),
+            shared_sum_ops.load(), ok ? "PASS" : "FAIL");
+        ggml_backend_buffer_free(b);
+        ggml_free(ctx);
+    }
+    ggml_backend_buffer_free(wb);
+    ggml_free(wc);
+    return ok;
+}
+
 static bool run_tests(ggml_backend_t htp) {
     bool ok = true;
     for (auto type : { GGML_TYPE_IQ3_NL_G16, GGML_TYPE_IQ2_NL_G16, GGML_TYPE_IQ5_NL_G16, GGML_TYPE_IQ4_NL,
@@ -421,13 +542,14 @@ int main(int argc, char ** argv) {
     const bool ddr       = argc == 2 && !std::strcmp(argv[1], "--check-ddr");
     const bool uncached  = argc == 2 && !std::strcmp(argv[1], "--check-uncached");
     const bool swiglu    = argc == 2 && !std::strcmp(argv[1], "--check-swiglu");
-    if (argc > 1 && !run_sweep && !ddr && !uncached && !swiglu) {
-        std::fprintf(stderr, "Usage: %s [--sweep|--check-ddr|--check-uncached|--check-swiglu]\n", argv[0]);
+    const bool sums      = argc == 2 && !std::strcmp(argv[1], "--check-down");
+    if (argc > 1 && !sums && !run_sweep && !ddr && !uncached && !swiglu) {
+        std::fprintf(stderr, "Usage: %s [--sweep|--check-ddr|--check-uncached|--check-swiglu|--check-down]\n", argv[0]);
         return 2;
     }
     const char * profile = std::getenv("GGML_HEXAGON_PROFILE");
     check_profiles       = profile && !std::strcmp(profile, "1");
-    if ((ddr || uncached || swiglu) && !check_profiles) {
+    if ((ddr || uncached || swiglu || sums) && !check_profiles) {
         std::fprintf(stderr, "Dispatch checks require GGML_HEXAGON_PROFILE=1 and integer expert dispatch.\n");
         return 2;
     }
@@ -441,8 +563,16 @@ int main(int argc, char ** argv) {
         ggml_log_set(count_hits, original_data);
     }
     bool ok = true;
-    if (swiglu) {
+    if (sums) {
+        ok &= check_half_sum(htp, GGML_TYPE_IQ2_NL_G16, 511, 0, false, false);
+        ok &= check_half_sum(htp, GGML_TYPE_IQ2_NL_G16, 512, 0, false, false);
+        ok &= check_half_sum(htp, GGML_TYPE_IQ3_NL_G16, 515, 0, true, false);
+        ok &= check_half_sum(htp, GGML_TYPE_IQ3_NL_G16, 514, 1, false, true);
+        ok &= check_half_sum(htp, GGML_TYPE_IQ2_NL_G16, 513, 1, true, false);
+        ok &= check_half_sum(htp, GGML_TYPE_IQ3_NL_G16, 1024, 2, false, false);
+    } else if (swiglu) {
         for (auto type : { GGML_TYPE_IQ2_NL_G16, GGML_TYPE_IQ3_NL_G16 }) {
+            ok &= check(htp, type, 2048, 512, 2048, true, false, 2, 8, true, GGML_PREC_DEFAULT, routing::swiglu_pair);
             const int tokens = type == GGML_TYPE_IQ2_NL_G16 ? 3073 : 4096;
             ok &= check(htp, type, 2048, 512, tokens, true, false, 2, 8, true, GGML_PREC_DEFAULT, routing::swiglu_pair);
         }

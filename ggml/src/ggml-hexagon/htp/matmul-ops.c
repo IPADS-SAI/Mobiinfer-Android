@@ -25,6 +25,7 @@
 #include "htp-ops.h"
 #include "htp-tensor.h"
 #include "matmul-ops.h"
+#include "moe-down.h"
 #include "slab-registry.h"
 #include "htp-vtcm.h"
 #include "q3k-compact.h"
@@ -4287,6 +4288,7 @@ typedef struct {
     uint32_t                        mapping_stride;
     size_t                          dst_nb1;
     size_t                          dst_nb2;
+    bool                            half_down;
     uint32_t                        start_row;
     uint32_t                        cne1;
 } output_transfer_scattered_task_state_t;
@@ -4415,6 +4417,7 @@ typedef struct {
 } hmx_mmid_fused_stage_state_t;
 
 static void * hmx_mmid_wait_dma(struct htp_context * ctx, dma_queue * dma, uint16_t id);
+
 static bool transfer_output_chunk_scattered_worker_impl(
         const htp_thread_t * th, unsigned int i, output_transfer_scattered_task_state_t * st, bool defer_flush);
 
@@ -4579,17 +4582,17 @@ static bool transfer_output_chunk_scattered_worker_impl(
     if (n_rows > 0) {
         htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_O_PROC, i);
         if (i > 0u && st->dma_out_spad && (size_t) st->n_cols * sizeof(float) <= st->dma_out_row_bytes) {
-            transfer_output_chunk_fp16_to_fp32_scattered_dma(
+            transfer_output_chunk_fp16_scattered_dma(
                 th->dma_q, st->dma_out_spad + (size_t) (i - 1u) * 4u * st->dma_out_row_bytes, st->dma_out_row_bytes,
                 (dma_addr_t) (uintptr_t) st->dst, st->vtcm_src, start_row, vtcm_start_row, n_rows, st->n_cols,
                 st->matrix_rows, st->cur_a, st->mapping_stride,
-                st->dst_nb1, st->dst_nb2, st->cne1, defer_flush);
+                st->dst_nb1, st->dst_nb2, st->cne1, defer_flush, st->half_down);
             deferred = defer_flush;
         } else {
-            transfer_output_chunk_fp16_to_fp32_scattered(
+            transfer_output_chunk_fp16_scattered(
                 st->dst, st->vtcm_src, start_row, vtcm_start_row, n_rows, st->n_cols,
                 st->matrix_rows, st->cur_a, st->mapping_stride,
-                st->dst_nb1, st->dst_nb2, st->cne1);
+                st->dst_nb1, st->dst_nb2, st->cne1, st->half_down);
         }
         htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_O_PROC, i);
     }
@@ -7661,7 +7664,8 @@ static void transfer_output_chunk_scattered_threaded(
             size_t dst_nb1,
             size_t dst_nb2,
             int cne1,
-            int n_hvx) {
+            int n_hvx,
+            bool half_down) {
     output_transfer_scattered_task_state_t state;
     if (!hmx_mmid_init_out_scatter_state(
             &state, dst, vtcm_src, dma_out_spad, dma_out_row_bytes,
@@ -7669,6 +7673,7 @@ static void transfer_output_chunk_scattered_threaded(
             dst_nb1, dst_nb2, cne1, n_hvx)) {
         return;
     }
+    state.half_down = half_down;
     work_queue_run(ctx->hvx_queue, transfer_output_chunk_scattered_worker_fn, &state,
                    state.worker_offset + state.n_tasks);
 }
@@ -7720,6 +7725,7 @@ struct hmx_mmid_chunk {
 
 struct hmx_mmid_pipeline {
     struct htp_context * ctx;
+    bool half_down;
     dma_queue * weight_dma_q;
     const struct htp_tensor * act;
     const struct htp_tensor * act_up;
@@ -8088,7 +8094,8 @@ static void hmx_mmid_pipeline_store(struct hmx_mmid_pipeline * pipe, unsigned in
         pipe->ctx, chunk->dst, pipe->output[slot],
         pipe->dma_out_spad, pipe->dma_out_row_bytes,
         chunk->m_start, chunk->m_rows, chunk->n_cols,
-        pipe->matrix_rows, chunk->expert, pipe->mapping_stride, chunk->dst_nb1, chunk->dst_nb2, chunk->expert_rows, pipe->n_hvx);
+        pipe->matrix_rows, chunk->expert, pipe->mapping_stride, chunk->dst_nb1, chunk->dst_nb2,
+        chunk->expert_rows, pipe->n_hvx, pipe->half_down);
 }
 
 static bool hmx_mmid_pipeline_compute(struct hmx_mmid_pipeline * pipe, unsigned int slot) {
@@ -8122,6 +8129,7 @@ static bool hmx_mmid_pipeline_compute(struct hmx_mmid_pipeline * pipe, unsigned 
                 pipe->matrix_rows, out_chunk.expert, pipe->mapping_stride,
                 out_chunk.dst_nb1, out_chunk.dst_nb2, out_chunk.expert_rows, pipe->n_hvx);
             if (fs.has_out) {
+                fs.out.half_down = pipe->half_down;
                 total_threads = MAX(total_threads, (int) (fs.out.worker_offset + fs.out.n_tasks));
             }
         }
@@ -8342,7 +8350,9 @@ static int hmx_mm_id_2d_f32(struct htp_context *ctx,
                 const int n_cols = MIN(pipe->n_chunk, n - nc);
                 const struct hmx_mmid_chunk chunk = {
                     .weight = weight + (size_t) nc * weight_stride,
-                    .dst = dst + nc,
+                    // dst is addressed in floats. Only the column offset
+                    // changes, preserving the allocator's F32 row stride.
+                    .dst = dst + (pipe->half_down ? nc / 2 : nc),
                     .dst_nb1 = dst_nb1,
                     .dst_nb2 = dst_nb2,
                     .expert = cur_a,
@@ -8501,7 +8511,7 @@ static int hmx_mm_id_2d_f32(struct htp_context *ctx,
             // D: Output Store
             transfer_output_chunk_scattered_threaded(
                 ctx, dst + nc, vtcm_output, NULL, 0, (int) mr, (int) n_rows, (int) n_cols,
-                matrix_rows, cur_a, mapping_stride, dst_nb1, dst_nb2, cne1, n_hvx);
+                matrix_rows, cur_a, mapping_stride, dst_nb1, dst_nb2, cne1, n_hvx, false);
         }
     }
 
@@ -10188,6 +10198,12 @@ static int hmx_mm_op_matmul_id(
         return HTP_STATUS_NO_SUPPORT;
     }
     const bool scheduled = schedule > 0;
+    // A complete pair of 32-column tiles produces one HVX vector per
+    // row. Decline before the first scatter if any chunk would be partial.
+    pipeline.half_down = octx->moe_down == HTP_MOE_DOWN_REQUEST && scheduled &&
+                         pipeline.n_chunk % (2 * HTP_MM_HMX_TILE_N_COLS) == 0 &&
+                         n_weights == 1 && !mdev_split && act->ne[0] == HTP_MOE_DOWN_K &&
+                         htp_moe_down_shape(src0->ne[1], act->ne[1], act->ne[2]);
 
     uint32_t target_dev = 0;
     for (uint32_t cur_a = 0; cur_a < (uint32_t) n_as; ++cur_a) {
@@ -10288,6 +10304,9 @@ static int hmx_mm_op_matmul_id(
         return HTP_STATUS_NO_SUPPORT;
     }
 
+    if (pipeline.half_down) {
+        octx->moe_down = HTP_MOE_DOWN_READY;
+    }
     return HTP_STATUS_OK;
 }
 
@@ -10728,6 +10747,10 @@ static int op_matmul_id_impl(struct htp_ops_context * octx, bool slab) {
         return map_status;
     }
 
+    if (n_skipped) {
+        // Skipped IDs keep or zero a full F32 row. Never mix row formats.
+        octx->moe_down = HTP_MOE_DOWN_NONE;
+    }
     const bool all_skipped = (n_skipped == (uint32_t) n_ids * act_nrows);
     if (n_skipped > 0 && octx->op_params[0] == 0) {
         if (!all_skipped && !kparams->n_hmx && act_up != NULL && octx->ctx->mdev.count <= 1) {

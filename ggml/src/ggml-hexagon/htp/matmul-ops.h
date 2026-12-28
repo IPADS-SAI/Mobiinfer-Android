@@ -212,6 +212,7 @@ struct htp_mm_kernel_params {
     uint8_t  disable_vec_dot_32x4; // 1 = disable 4-row HVX tiled dot (GGML_HEXAGON_4ROW=0 or GGML_HEXAGON_Q2K_4ROW=0)
     uint8_t  w8a8_group_tiles; // 0 disables INT HMX. Each tile spans 32 K.
     uint8_t  w8a8_fwht;
+    uint8_t  moe_f16_down; // 1 allows a private FP16 edge into a weighted sum
     // Fused FFN_SWIGLU(_SGATE) down-projection parameters (zero wire-ABI impact; fits <=128B blob).
     int32_t  down_n_chunk;
     int32_t  down_tile_size;
@@ -220,6 +221,7 @@ struct htp_mm_kernel_params {
 
 HTP_OPBUF_STATIC_ASSERT(offsetof(struct htp_mm_kernel_params, w8a8_group_tiles) == 109, "INT HMX wire offset changed");
 HTP_OPBUF_STATIC_ASSERT(offsetof(struct htp_mm_kernel_params, w8a8_fwht) == 110, "FWHT wire offset changed");
+HTP_OPBUF_STATIC_ASSERT(offsetof(struct htp_mm_kernel_params, moe_f16_down) == 111, "Private F16 offset changed");
 
 // Flags carried in htp_mm_kernel_params::slab_n_local0 for HTP_OP_MUL_MAT_ID_CHUNKS(_NX).
 // Zero wire-ABI impact (slab_n_local0 was previously 0 for CHUNKS ops).
@@ -346,7 +348,7 @@ static inline bool htp_mm_w8_expert_swiglu(int     type,
                                            int64_t tokens,
                                            int64_t routes,
                                            int     group_tiles) {
-    return (type == HTP_TYPE_IQ2_NL_G16 || type == HTP_TYPE_IQ3_NL_G16) && k == 2048 && n == 512 && tokens >= 3072 &&
+    return (type == HTP_TYPE_IQ2_NL_G16 || type == HTP_TYPE_IQ3_NL_G16) && k == 2048 && n == 512 && tokens >= 2048 &&
            tokens <= 4096 && routes == 8 && (group_tiles == 64 || group_tiles == 128);
 }
 

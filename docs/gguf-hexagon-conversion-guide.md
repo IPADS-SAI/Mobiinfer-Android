@@ -234,7 +234,7 @@ For **full-resident 1-split identity mode** (when `W == n_expert`, e.g., `MiniCP
 
 Integer HMX is off by default. To try it on tiled Hexagon weights, set the
 options before the backend loads. Deploy the Android host library and DSP
-libraries together. Both must support Hexagon interface ABI version 10, even
+libraries together. Both must support Hexagon interface ABI version 11, even
 when integer HMX is disabled. The GGUF and tiled weight formats are unchanged.
 
 ```sh
@@ -316,11 +316,20 @@ If the allocation fails, the separate projections can still quantize per
 expert.
 
 On v79 and newer, the backend can fuse an IQ2 or IQ3 gate/up pair with
-SwiGLU for 3072 to 4096 tokens, K = 2048, output width 512, eight routes
+SwiGLU for 2048 to 4096 tokens, K = 2048, output width 512, eight routes
 and a single K group. This requires two private intermediate buffers and
 a single contiguous expert set. The kernel packs all activations before
 writing the first output, reusing one intermediate for A8 storage when
 the batch exceeds VTCM. Split prefill keeps SwiGLU separate.
+
+In automatic expert mode, a tiled HQ2 or HQ3 down projection with K = 512,
+width 2048, eight routes and 512 to 4096 tokens can pass its FP16 HMX result
+directly to the next weighted sum. The DSP transfers half of each row and
+widens it to F32 before weighting. The sum retains its F32 reduction order.
+This requires a single private consumer in the same DSP request. Graph outputs,
+views, skipped routes and split operations keep the full F32 transfer.
+The profile marker `half_down=1` identifies the smaller transfer. It does
+not count as an integer projection.
 
 To check both sides of the cache limit on a device with 8 MiB of VTCM,
 keep profiling enabled and set `GGML_HEXAGON_INT_HMX=auto` and
@@ -331,6 +340,8 @@ allocation, and the second checks that the kernel packs each expert separately.
 On a supported device, `--check-swiglu` also compares fused routed outputs
 byte for byte with two projections and a standalone SwiGLU, including
 skipped routes and overlapping input and output storage.
+Use `--check-down` to compare the private down projection with a visible
+F32 result, including overlapping storage and shared expert outputs.
 
 The extra rounding can change logits and generated tokens. Compare quality and
 prefill time for the same prompts, batch sizes and model on the target device.

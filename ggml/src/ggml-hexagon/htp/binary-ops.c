@@ -18,6 +18,7 @@
 #include "hex-common.h"
 #include "htp-trace.h"
 #include "binary-ops.h"
+#include "moe-down.h"
 #include "htp-ctx.h"
 #include "htp-ops.h"
 #include "htp-tensor.h"
@@ -1514,6 +1515,90 @@ struct binop_weighted_sum_ctx {
     size_t   hvx_stride_bytes;
 };
 
+// Keep the original row addresses for overlap handling. Gather the
+// first half of each row into a contiguous, half-width VTCM block.
+static inline void wsum_load_experts(dma_queue * q,
+                                     uint8_t *   dst,
+                                     dma_addr_t  src,
+                                     size_t      cap,
+                                     size_t      bytes,
+                                     bool        half) {
+    if (half) {
+        const size_t row = HTP_MOE_DOWN_WIDTH * sizeof(__fp16);
+        dma_queue_push(q, dma_make_data(dst, src), row, 2 * row, row, bytes / row);
+    } else {
+        dma_queue_push(q, dma_make_data(dst, src), cap, bytes, bytes, 1);
+    }
+}
+
+static inline __attribute__((always_inline)) HVX_VectorPair wsum_f16_pair(HVX_Vector x,
+                                                                          HVX_Vector y,
+                                                                          HVX_Vector wx,
+                                                                          HVX_Vector wy) {
+    HVX_VectorPair a = hvx_vec_f16_to_f32(x), b = hvx_vec_f16_to_f32(y);
+    HVX_Vector     s =
+        Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_V_lo_W(a), wx), Q6_Vqf32_vmpy_VsfVsf(Q6_V_lo_W(b), wy));
+    HVX_Vector t =
+        Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_V_hi_W(a), wx), Q6_Vqf32_vmpy_VsfVsf(Q6_V_hi_W(b), wy));
+    return Q6_W_vcombine_VV(t, s);
+}
+
+static inline __attribute__((always_inline)) HVX_VectorPair wsum_add_pair(HVX_VectorPair x, HVX_VectorPair y) {
+    HVX_Vector s = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(x), Q6_V_lo_W(y));
+    HVX_Vector t = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_hi_W(x), Q6_V_hi_W(y));
+    return Q6_W_vcombine_VV(t, s);
+}
+
+static inline __attribute__((always_inline)) HVX_Vector wsum_finish_f32(HVX_Vector         z,
+                                                                        const HVX_Vector * sh,
+                                                                        const HVX_Vector * res,
+                                                                        HVX_Vector         g,
+                                                                        int                col) {
+    HVX_Vector out = Q6_Vsf_equals_Vqf32(z);
+    if (sh) {
+        HVX_Vector prod = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(sh[col], g));
+        out             = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(out, prod));
+        if (res) {
+            out = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(out, res[col]));
+        }
+    }
+    return out;
+}
+
+// Widen the HMX outputs at the point of use. Match both F32 kernels'
+// pairwise accumulation order and rounding before the optional shared
+// expert and residual. There is no additional quantization here.
+static __attribute__((noinline)) void hvx_wsum_tok_f16(float * restrict dst,
+                                                       const void * restrict src,
+                                                       const float * restrict wt,
+                                                       const float * restrict sh,
+                                                       const float * restrict res,
+                                                       float sg) {
+    const HVX_Vector * x = (const HVX_Vector *) src;
+    const HVX_Vector * s = (const HVX_Vector *) sh;
+    const HVX_Vector * r = (const HVX_Vector *) res;
+    HVX_Vector *       o = (HVX_Vector *) dst;
+    HVX_Vector         g = hvx_vec_splat_f32(sg);
+
+    enum { nvec = HTP_MOE_DOWN_WIDTH * sizeof(__fp16) / sizeof(HVX_Vector) };
+
+    HVX_Vector w[HTP_MOE_DOWN_ROUTES];
+#pragma unroll(8)
+    for (int i = 0; i < HTP_MOE_DOWN_ROUTES; i++) {
+        w[i] = hvx_vec_splat_f32(wt[i]);
+    }
+#pragma clang loop unroll(disable)
+    for (int v = 0; v < nvec; v++) {
+        HVX_VectorPair a = wsum_f16_pair(x[v], x[v + nvec], w[0], w[1]);
+        HVX_VectorPair b = wsum_f16_pair(x[v + 2 * nvec], x[v + 3 * nvec], w[2], w[3]);
+        HVX_VectorPair c = wsum_f16_pair(x[v + 4 * nvec], x[v + 5 * nvec], w[4], w[5]);
+        HVX_VectorPair d = wsum_f16_pair(x[v + 6 * nvec], x[v + 7 * nvec], w[6], w[7]);
+        HVX_VectorPair z = wsum_add_pair(wsum_add_pair(a, b), wsum_add_pair(c, d));
+        o[v * 2]         = wsum_finish_f32(Q6_V_lo_W(z), s, r, g, v * 2);
+        o[v * 2 + 1]     = wsum_finish_f32(Q6_V_hi_W(z), s, r, g, v * 2 + 1);
+    }
+}
+
 static inline void hvx_weighted_sum_tok_f32(float * restrict out, const float * restrict in,
                                             const float * restrict w, uint32_t D, uint32_t K) {
     const uint32_t n_vecs = D / 32;
@@ -1586,6 +1671,8 @@ static void binop_weighted_sum_thread(const htp_thread_t * th, unsigned int nth,
     const uint32_t n_steps = (nt + B - 1) / B;
 
     const size_t in_tok_bytes  = (size_t) K * D * sizeof(float);
+    const bool   half_down     = c->octx->moe_down == HTP_MOE_DOWN_CONSUME;
+    const size_t input_bytes   = half_down ? in_tok_bytes / 2 : in_tok_bytes;
     const size_t out_tok_bytes = (size_t) D * sizeof(float);
 
     uint8_t * hbase = c->vtcm_base + (size_t) ith * c->hvx_stride_bytes;
@@ -1598,11 +1685,10 @@ static void binop_weighted_sum_thread(const htp_thread_t * th, unsigned int nth,
     for (uint32_t s = 0; s < n_steps && s < 2; ++s) {
         const uint32_t tok = t0 + s * B;
         const uint32_t cb  = MIN(B, t1 - tok);
-        const size_t   in_b  = (size_t) cb * in_tok_bytes;
+        const size_t   in_b  = (size_t) cb * input_bytes;
         const size_t   out_b = (size_t) cb * out_tok_bytes;
         dma_queue_push(dma_q, dma_make_data(dst->data, v_out[s]), out_b, c->out_slot_bytes, out_b, 0);
-        dma_queue_push(dma_q, dma_make_data(v_in[s], src0->data + (size_t) tok * in_tok_bytes),
-                       c->in_slot_bytes, in_b, in_b, 1);
+        wsum_load_experts(dma_q, v_in[s], src0->data + (size_t) tok * in_tok_bytes, c->in_slot_bytes, in_b, half_down);
     }
 
     for (uint32_t step = 0; step < n_steps; ++step) {
@@ -1615,10 +1701,14 @@ static void binop_weighted_sum_thread(const htp_thread_t * th, unsigned int nth,
 
         htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) tok);
         for (uint32_t b = 0; b < cb; ++b) {
-            const float * in_ptr  = (const float *) (v_in[s]  + (size_t) b * in_tok_bytes);
+            const float * in_ptr  = (const float *) (v_in[s]  + (size_t) b * input_bytes);
             float       * out_ptr = (float *)       (v_out[s] + (size_t) b * out_tok_bytes);
             const float * w_ptr   = c->vtcm_w + (size_t) (tok + b) * K;
-            hvx_weighted_sum_tok_f32(out_ptr, in_ptr, w_ptr, D, K);
+            if (half_down) {
+                hvx_wsum_tok_f16(out_ptr, in_ptr, w_ptr, NULL, NULL, 0.0f);
+            } else {
+                hvx_weighted_sum_tok_f32(out_ptr, in_ptr, w_ptr, D, K);
+            }
         }
         htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) tok);
 
@@ -1629,9 +1719,8 @@ static void binop_weighted_sum_thread(const htp_thread_t * th, unsigned int nth,
         if (step + 2 < n_steps) {
             const uint32_t ntok = t0 + (step + 2) * B;
             const uint32_t ncb  = MIN(B, t1 - ntok);
-            const size_t   nin_b = (size_t) ncb * in_tok_bytes;
-            dma_queue_push(dma_q, dma_make_data(v_in[s], src0->data + (size_t) ntok * in_tok_bytes),
-                           c->in_slot_bytes, nin_b, nin_b, 1);
+            const size_t   nin_b = (size_t) ncb * input_bytes;
+            wsum_load_experts(dma_q, v_in[s], src0->data + (size_t) ntok * in_tok_bytes, c->in_slot_bytes, nin_b, half_down);
         }
     }
 
@@ -1669,6 +1758,8 @@ static void binop_weighted_sum_save_thread(const htp_thread_t * th, unsigned int
     const uint32_t n_steps = (nt + B - 1) / B;
 
     const size_t in_tok_bytes  = (size_t) K * D * sizeof(float);
+    const bool   half_down     = c->octx->moe_down == HTP_MOE_DOWN_CONSUME;
+    const size_t input_bytes   = half_down ? in_tok_bytes / 2 : in_tok_bytes;
     const size_t out_tok_bytes = (size_t) D * sizeof(float);
 
     uint8_t * hbase   = c->vtcm_base + (size_t) ith * c->hvx_stride_bytes;
@@ -1680,9 +1771,8 @@ static void binop_weighted_sum_save_thread(const htp_thread_t * th, unsigned int
     for (uint32_t s = 0; s < n_steps && s < 2; ++s) {
         const uint32_t tok  = t0 + s * B;
         const uint32_t cb   = MIN(B, t1 - tok);
-        const size_t   in_b = (size_t) cb * in_tok_bytes;
-        dma_queue_push(dma_q, dma_make_data(v_in[s], src0->data + (size_t) tok * in_tok_bytes),
-                       c->in_slot_bytes, in_b, in_b, 1);
+        const size_t   in_b = (size_t) cb * input_bytes;
+        wsum_load_experts(dma_q, v_in[s], src0->data + (size_t) tok * in_tok_bytes, c->in_slot_bytes, in_b, half_down);
     }
 
     for (uint32_t step = 0; step < n_steps; ++step) {
@@ -1694,19 +1784,22 @@ static void binop_weighted_sum_save_thread(const htp_thread_t * th, unsigned int
 
         htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) tok);
         for (uint32_t b = 0; b < cb; ++b) {
-            const float * in_ptr  = (const float *) (v_in[s] + (size_t) b * in_tok_bytes);
+            const float * in_ptr  = (const float *) (v_in[s] + (size_t) b * input_bytes);
             float       * out_ptr = (float *)       (c->vtcm_saved + (size_t) (tok + b - c->tok_start) * out_tok_bytes);
             const float * w_ptr   = c->vtcm_w + (size_t) (tok + b) * K;
-            hvx_weighted_sum_tok_f32(out_ptr, in_ptr, w_ptr, D, K);
+            if (half_down) {
+                hvx_wsum_tok_f16(out_ptr, in_ptr, w_ptr, NULL, NULL, 0.0f);
+            } else {
+                hvx_weighted_sum_tok_f32(out_ptr, in_ptr, w_ptr, D, K);
+            }
         }
         htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) tok);
 
         if (step + 2 < n_steps) {
             const uint32_t ntok  = t0 + (step + 2) * B;
             const uint32_t ncb   = MIN(B, t1 - ntok);
-            const size_t   nin_b = (size_t) ncb * in_tok_bytes;
-            dma_queue_push(dma_q, dma_make_data(v_in[s], src0->data + (size_t) ntok * in_tok_bytes),
-                           c->in_slot_bytes, nin_b, nin_b, 1);
+            const size_t   nin_b = (size_t) ncb * input_bytes;
+            wsum_load_experts(dma_q, v_in[s], src0->data + (size_t) ntok * in_tok_bytes, c->in_slot_bytes, nin_b, half_down);
         }
     }
 
@@ -2209,6 +2302,8 @@ static void binop_wsum_shexp_thread(const htp_thread_t * th, unsigned int nth, u
     const uint32_t n_steps = (nt + B - 1u) / B;
 
     const size_t in_tok_bytes  = (size_t) K * D * sizeof(float);
+    const bool   half_down     = c->octx->moe_down == HTP_MOE_DOWN_CONSUME;
+    const size_t input_bytes   = half_down ? in_tok_bytes / 2 : in_tok_bytes;
     const size_t sh_tok_bytes  = (size_t) D * sizeof(float);
     const size_t out_tok_bytes = (size_t) D * sizeof(float);
 
@@ -2227,12 +2322,11 @@ static void binop_wsum_shexp_thread(const htp_thread_t * th, unsigned int nth, u
     for (uint32_t s = 0; s < n_steps && s < 2u; ++s) {
         const uint32_t tok   = t0 + s * B;
         const uint32_t cb    = MIN(B, t1 - tok);
-        const size_t   in_b  = (size_t) cb * in_tok_bytes;
+        const size_t   in_b  = (size_t) cb * input_bytes;
         const size_t   sh_b  = (size_t) cb * sh_tok_bytes;
         const size_t   out_b = (size_t) cb * out_tok_bytes;
         dma_queue_push(dma_q, dma_make_data(dst->data, v_out[s]), out_b, c->out_slot_bytes, out_b, 0);
-        dma_queue_push(dma_q, dma_make_data(v_in[s], src0->data + (size_t) tok * in_tok_bytes),
-                       c->in_slot_bytes, in_b, in_b, 1);
+        wsum_load_experts(dma_q, v_in[s], src0->data + (size_t) tok * in_tok_bytes, c->in_slot_bytes, in_b, half_down);
         dma_queue_push(dma_q, dma_make_data(v_sh[s], src2->data + (size_t) tok * sh_tok_bytes),
                        c->sh_slot_bytes, sh_b, sh_b, 1);
         if (has_res) {
@@ -2255,13 +2349,17 @@ static void binop_wsum_shexp_thread(const htp_thread_t * th, unsigned int nth, u
 
         htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) tok);
         for (uint32_t b = 0; b < cb; ++b) {
-            const float * in_ptr  = (const float *) (v_in[s]  + (size_t) b * in_tok_bytes);
+            const float * in_ptr  = (const float *) (v_in[s]  + (size_t) b * input_bytes);
             const float * sh_ptr  = (const float *) (v_sh[s]  + (size_t) b * sh_tok_bytes);
             const float * res_ptr = has_res ? (const float *) (v_res[s] + (size_t) b * sh_tok_bytes) : NULL;
             float       * out_ptr = (float *)       (v_out[s] + (size_t) b * out_tok_bytes);
             const float * w_ptr   = c->vtcm_w + (size_t) (tok + b) * K;
             const float   sg_val  = c->vtcm_sg[tok + b];
-            hvx_wsum_shexp_tok_f32(out_ptr, in_ptr, w_ptr, sh_ptr, res_ptr, sg_val, D, K);
+            if (half_down) {
+                hvx_wsum_tok_f16(out_ptr, in_ptr, w_ptr, sh_ptr, res_ptr, sg_val);
+            } else {
+                hvx_wsum_shexp_tok_f32(out_ptr, in_ptr, w_ptr, sh_ptr, res_ptr, sg_val, D, K);
+            }
         }
         htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) tok);
 
@@ -2272,10 +2370,9 @@ static void binop_wsum_shexp_thread(const htp_thread_t * th, unsigned int nth, u
         if (step + 2u < n_steps) {
             const uint32_t ntok  = t0 + (step + 2u) * B;
             const uint32_t ncb   = MIN(B, t1 - ntok);
-            const size_t   nin_b = (size_t) ncb * in_tok_bytes;
+            const size_t   nin_b = (size_t) ncb * input_bytes;
             const size_t   nsh_b = (size_t) ncb * sh_tok_bytes;
-            dma_queue_push(dma_q, dma_make_data(v_in[s], src0->data + (size_t) ntok * in_tok_bytes),
-                           c->in_slot_bytes, nin_b, nin_b, 1);
+            wsum_load_experts(dma_q, v_in[s], src0->data + (size_t) ntok * in_tok_bytes, c->in_slot_bytes, nin_b, half_down);
             dma_queue_push(dma_q, dma_make_data(v_sh[s], src2->data + (size_t) ntok * sh_tok_bytes),
                            c->sh_slot_bytes, nsh_b, nsh_b, 1);
             if (has_res) {
@@ -2325,6 +2422,8 @@ static void binop_wsum_shexp_save_thread(const htp_thread_t * th, unsigned int n
     const uint32_t n_steps = (nt + B - 1u) / B;
 
     const size_t in_tok_bytes  = (size_t) K * D * sizeof(float);
+    const bool   half_down     = c->octx->moe_down == HTP_MOE_DOWN_CONSUME;
+    const size_t input_bytes   = half_down ? in_tok_bytes / 2 : in_tok_bytes;
     const size_t sh_tok_bytes  = (size_t) D * sizeof(float);
     const size_t out_tok_bytes = (size_t) D * sizeof(float);
 
@@ -2341,10 +2440,9 @@ static void binop_wsum_shexp_save_thread(const htp_thread_t * th, unsigned int n
     for (uint32_t s = 0; s < n_steps && s < 2u; ++s) {
         const uint32_t tok  = t0 + s * B;
         const uint32_t cb   = MIN(B, t1 - tok);
-        const size_t   in_b = (size_t) cb * in_tok_bytes;
+        const size_t   in_b = (size_t) cb * input_bytes;
         const size_t   sh_b = (size_t) cb * sh_tok_bytes;
-        dma_queue_push(dma_q, dma_make_data(v_in[s], src0->data + (size_t) tok * in_tok_bytes),
-                       c->in_slot_bytes, in_b, in_b, 1);
+        wsum_load_experts(dma_q, v_in[s], src0->data + (size_t) tok * in_tok_bytes, c->in_slot_bytes, in_b, half_down);
         dma_queue_push(dma_q, dma_make_data(v_sh[s], src2->data + (size_t) tok * sh_tok_bytes),
                        c->sh_slot_bytes, sh_b, sh_b, 1);
         if (has_res) {
@@ -2366,23 +2464,26 @@ static void binop_wsum_shexp_save_thread(const htp_thread_t * th, unsigned int n
 
         htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) tok);
         for (uint32_t b = 0; b < cb; ++b) {
-            const float * in_ptr  = (const float *) (v_in[s] + (size_t) b * in_tok_bytes);
+            const float * in_ptr  = (const float *) (v_in[s] + (size_t) b * input_bytes);
             const float * sh_ptr  = (const float *) (v_sh[s] + (size_t) b * sh_tok_bytes);
             const float * res_ptr = has_res ? (const float *) (v_res[s] + (size_t) b * sh_tok_bytes) : NULL;
             float       * out_ptr = (float *)       (c->vtcm_saved + (size_t) (tok + b - c->tok_start) * out_tok_bytes);
             const float * w_ptr   = c->vtcm_w + (size_t) (tok + b) * K;
             const float   sg_val  = c->vtcm_sg[tok + b];
-            hvx_wsum_shexp_tok_f32(out_ptr, in_ptr, w_ptr, sh_ptr, res_ptr, sg_val, D, K);
+            if (half_down) {
+                hvx_wsum_tok_f16(out_ptr, in_ptr, w_ptr, sh_ptr, res_ptr, sg_val);
+            } else {
+                hvx_wsum_shexp_tok_f32(out_ptr, in_ptr, w_ptr, sh_ptr, res_ptr, sg_val, D, K);
+            }
         }
         htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) tok);
 
         if (step + 2u < n_steps) {
             const uint32_t ntok  = t0 + (step + 2u) * B;
             const uint32_t ncb   = MIN(B, t1 - ntok);
-            const size_t   nin_b = (size_t) ncb * in_tok_bytes;
+            const size_t   nin_b = (size_t) ncb * input_bytes;
             const size_t   nsh_b = (size_t) ncb * sh_tok_bytes;
-            dma_queue_push(dma_q, dma_make_data(v_in[s], src0->data + (size_t) ntok * in_tok_bytes),
-                           c->in_slot_bytes, nin_b, nin_b, 1);
+            wsum_load_experts(dma_q, v_in[s], src0->data + (size_t) ntok * in_tok_bytes, c->in_slot_bytes, nin_b, half_down);
             dma_queue_push(dma_q, dma_make_data(v_sh[s], src2->data + (size_t) ntok * sh_tok_bytes),
                            c->sh_slot_bytes, nsh_b, nsh_b, 1);
             if (has_res) {

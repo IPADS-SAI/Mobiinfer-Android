@@ -1,4 +1,4 @@
-// The AP (C++) and DSP (C) share this wire contract. This test pins ABI v10.
+// The AP (C++) and DSP (C) share this wire contract. This test pins ABI v11.
 // Compile in both languages, including -DNDEBUG, with run-wire-contract-test.sh.
 #include <stddef.h>
 #include <stdint.h>
@@ -10,13 +10,14 @@
 #define PIN(value, expected) HTP_OPBUF_STATIC_ASSERT((value) == (expected), #value " changed")
 #define FIELD(type, member, offset) PIN(offsetof(struct type, member), offset)
 
-PIN(HTP_IFACE_ABI_VERSION, 10);
+PIN(HTP_IFACE_ABI_VERSION, 11);
 PIN(HTP_PROF_INT_HMX_SHIFT, 16);
 PIN(HTP_PROF_INT_HMX_MAX, 0xfffu);
 PIN(HTP_PROF_INT_HMX_PAIR, 0x8000u);
 PIN(HTP_PROF_INT_HMX_GLU, 0x4000u);
 PIN(HTP_PROF_INT_HMX_CACHE, 0x2000u);
 PIN(HTP_PROF_INT_HMX_DDR, 0x1000u);
+PIN(HTP_PROF_MOE_F16_DOWN, 0x800u);
 PIN(HTP_TYPE_Q5_0, 6);
 PIN(HTP_TYPE_Q5_1, 7);
 PIN(HTP_OPBATCH_ABI_MAGIC, 0x4f505333u);

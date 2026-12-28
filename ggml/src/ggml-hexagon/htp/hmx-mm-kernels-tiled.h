@@ -3714,7 +3714,25 @@ static void transfer_activation_chunk_fp32_to_fp16_gathered_dma(
     }
 }
 
-static void transfer_output_chunk_fp16_to_fp32_scattered_dma(
+// HMX returns a pair of interleaved FP16 rows per vector. Deinterleave
+// two adjacent tiles directly into one vector per row for the weighted
+// sum. Both row offsets and column chunk boundaries are 128-byte aligned.
+static inline __attribute__((always_inline)) void hmx_mmid_store_half_rows(
+        HVX_Vector * restrict out0, HVX_Vector * restrict out1, const HVX_Vector * restrict tile, size_t n_tiles) {
+    const size_t stride = HTP_MM_HMX_TILE_N_ELMS * sizeof(__fp16) / sizeof(HVX_Vector);
+    assert(n_tiles % 2 == 0);
+    #pragma unroll(4)
+    for (size_t i = 0; i < n_tiles / 2; ++i) {
+        HVX_VectorPair pair = Q6_W_vdeal_VVR(tile[stride], tile[0], -2);
+        out0[i] = Q6_V_lo_W(pair);
+        if (out1) {
+            out1[i] = Q6_V_hi_W(pair);
+        }
+        tile += 2 * stride;
+    }
+}
+
+static void transfer_output_chunk_fp16_scattered_dma(
             dma_queue * dma_q,
             uint8_t * restrict spad_base,
             size_t spad_row_bytes,
@@ -3730,7 +3748,8 @@ static void transfer_output_chunk_fp16_to_fp32_scattered_dma(
             size_t dst_nb1,
             size_t dst_nb2,
             uint32_t cne1,
-            bool defer_flush) {
+            bool defer_flush,
+            bool half_down) {
     assert(n_cols % HTP_MM_HMX_TILE_N_COLS == 0);
     if (start_row >= cne1 || n_rows == 0) {
         return;
@@ -3740,7 +3759,7 @@ static void transfer_output_chunk_fp16_to_fp32_scattered_dma(
     const size_t   n_c_tiles       = n_cols / HTP_MM_HMX_TILE_N_COLS;
     const size_t   tile_row_stride = n_c_tiles * HTP_MM_HMX_TILE_N_ELMS;
     const size_t   tile_vstride    = HTP_MM_HMX_TILE_N_ELMS / 64;
-    const uint32_t row_bytes       = n_cols * (uint32_t) sizeof(float);
+    const uint32_t row_bytes       = n_cols * (half_down ? sizeof(__fp16) : sizeof(float));
 
     uint8_t * spad[2] = {
         spad_base,
@@ -3768,12 +3787,16 @@ static void transfer_output_chunk_fp16_to_fp32_scattered_dma(
 
         if (has_r1) {
             HVX_Vector * restrict out1 = (HVX_Vector *) __builtin_assume_aligned(spad[curr] + spad_row_bytes, 128);
-            #pragma unroll(4)
-            for (size_t c0 = 0; c0 < n_c_tiles; ++c0) {
-                const HVX_VectorPair vp = hvx_vec_f16_to_f32_shuff(*tile_ptr);
-                tile_ptr += tile_vstride;
-                out0[c0] = Q6_V_lo_W(vp);
-                out1[c0] = Q6_V_hi_W(vp);
+            if (half_down) {
+                hmx_mmid_store_half_rows(out0, out1, tile_ptr, n_c_tiles);
+            } else {
+                #pragma unroll(4)
+                for (size_t c0 = 0; c0 < n_c_tiles; ++c0) {
+                    const HVX_VectorPair vp = hvx_vec_f16_to_f32_shuff(*tile_ptr);
+                    tile_ptr += tile_vstride;
+                    out0[c0] = Q6_V_lo_W(vp);
+                    out1[c0] = Q6_V_hi_W(vp);
+                }
             }
             const struct mmid_row_mapping mapping1 = matrix_rows[cur_a * mapping_stride + (start_row + r + 1u)];
             const dma_addr_t d1 = dst_addr + (uint64_t) mapping1.i1 * dst_nb1 + (uint64_t) mapping1.i2 * dst_nb2;
@@ -3781,11 +3804,15 @@ static void transfer_output_chunk_fp16_to_fp32_scattered_dma(
             dma_queue_push(dma_q, dma_make_data(d1, spad[curr] + spad_row_bytes), row_bytes, row_bytes, row_bytes, 1);
             in_flight[curr] = 2u;
         } else {
-            #pragma unroll(4)
-            for (size_t c0 = 0; c0 < n_c_tiles; ++c0) {
-                const HVX_VectorPair vp = hvx_vec_f16_to_f32_shuff(*tile_ptr);
-                tile_ptr += tile_vstride;
-                out0[c0] = Q6_V_lo_W(vp);
+            if (half_down) {
+                hmx_mmid_store_half_rows(out0, NULL, tile_ptr, n_c_tiles);
+            } else {
+                #pragma unroll(4)
+                for (size_t c0 = 0; c0 < n_c_tiles; ++c0) {
+                    const HVX_VectorPair vp = hvx_vec_f16_to_f32_shuff(*tile_ptr);
+                    tile_ptr += tile_vstride;
+                    out0[c0] = Q6_V_lo_W(vp);
+                }
             }
             dma_queue_push(dma_q, dma_make_data(d0, spad[curr]), row_bytes, row_bytes, row_bytes, 1);
             in_flight[curr] = 1u;
@@ -3797,7 +3824,7 @@ static void transfer_output_chunk_fp16_to_fp32_scattered_dma(
     }
 }
 
-static void transfer_output_chunk_fp16_to_fp32_scattered(
+static void transfer_output_chunk_fp16_scattered(
             float *restrict dst,
             const __fp16 *restrict vtcm_src,
             uint32_t start_row,
@@ -3809,7 +3836,8 @@ static void transfer_output_chunk_fp16_to_fp32_scattered(
             uint32_t mapping_stride,
             size_t dst_nb1,
             size_t dst_nb2,
-            uint32_t cne1) {
+            uint32_t cne1,
+            bool half_down) {
     assert(n_cols % HTP_MM_HMX_TILE_N_COLS == 0);
     const size_t n_c_tiles = n_cols / HTP_MM_HMX_TILE_N_COLS;
     const size_t tile_row_stride = n_c_tiles * HTP_MM_HMX_TILE_N_ELMS;
@@ -3832,7 +3860,9 @@ static void transfer_output_chunk_fp16_to_fp32_scattered(
             struct mmid_row_mapping mapping1 = matrix_rows[cur_a * mapping_stride + r_idx1];
             float *output_row1 = (float *) ((uint8_t *) dst + mapping1.i1 * dst_nb1 + mapping1.i2 * dst_nb2);
 
-            if ((((uintptr_t) output_row0 | (uintptr_t) output_row1) & 127u) == 0) {
+            if (half_down) {
+                hmx_mmid_store_half_rows((HVX_Vector *) output_row0, (HVX_Vector *) output_row1, tile_ptr, n_c_tiles);
+            } else if ((((uintptr_t) output_row0 | (uintptr_t) output_row1) & 127u) == 0) {
                 HVX_Vector * restrict out0 = (HVX_Vector *) __builtin_assume_aligned(output_row0, 128);
                 HVX_Vector * restrict out1 = (HVX_Vector *) __builtin_assume_aligned(output_row1, 128);
                 #pragma unroll(4)
@@ -3852,7 +3882,9 @@ static void transfer_output_chunk_fp16_to_fp32_scattered(
                 }
             }
         } else {
-            if (((uintptr_t) output_row0 & 127u) == 0) {
+            if (half_down) {
+                hmx_mmid_store_half_rows((HVX_Vector *) output_row0, NULL, tile_ptr, n_c_tiles);
+            } else if (((uintptr_t) output_row0 & 127u) == 0) {
                 HVX_Vector * restrict out0 = (HVX_Vector *) __builtin_assume_aligned(output_row0, 128);
                 #pragma unroll(4)
                 for (size_t c0 = 0; c0 < n_c_tiles; ++c0) {

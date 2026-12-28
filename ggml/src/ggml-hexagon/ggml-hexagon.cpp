@@ -345,7 +345,7 @@ void ggml_hexagon_dump_op_prof(const char * sess_name, uint32_t prof_mode, const
 
     float mhz = op_usec > 0 ? (float) op_cycles / op_usec : 0.0f;
     const uint32_t int_hmx = (pd.opcode >> HTP_PROF_INT_HMX_SHIFT) & HTP_PROF_INT_HMX_MAX;
-    static_assert(HTP_OP_INVALID < HTP_PROF_INT_HMX_DDR, "HTP profiler flags overlap the opcode");
+    static_assert(HTP_OP_INVALID < HTP_PROF_MOE_F16_DOWN, "HTP profiler flags overlap the opcode");
     char int_hmx_str[80] = "";
     if (int_hmx) {
         snprintf(int_hmx_str, sizeof(int_hmx_str), " int_hmx=%u%s%s%s%s", int_hmx,
@@ -353,6 +353,8 @@ void ggml_hexagon_dump_op_prof(const char * sess_name, uint32_t prof_mode, const
                  (pd.opcode & HTP_PROF_INT_HMX_GLU)   ? " int_glu=1"   : "",
                  (pd.opcode & HTP_PROF_INT_HMX_CACHE) ? " int_cache=1" : "",
                  (pd.opcode & HTP_PROF_INT_HMX_DDR)   ? " int_ddr=1"   : "");
+    } else if (pd.opcode & HTP_PROF_MOE_F16_DOWN) {
+        snprintf(int_hmx_str, sizeof(int_hmx_str), " half_down=1");
     }
     GGML_LOG_DEBUG("ggml-hex: %s profile-op %s|usec %u cycles %u start %u mhz %.1f%s%s\n",
                    sess_name, htp_format_op(node, HTP_OPFMT_PROF).c_str(), op_usec, op_cycles, pd.cycles_start, mhz, pmu_str, int_hmx_str);
