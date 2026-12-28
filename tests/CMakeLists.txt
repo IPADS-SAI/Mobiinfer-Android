@@ -219,6 +219,28 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     set_tests_properties(test-dspine-minitail-cache PROPERTIES TIMEOUT 360)
     llama_build_and_test(test-dspine-attn-rot.cpp)
     set_tests_properties(test-dspine-attn-rot PROPERTIES TIMEOUT 300)
+
+    # Fast production-path contract tests.  They intentionally stay independent
+    # of model files so ASan and UBSan can run them in seconds.
+    add_executable(test-dspine-fast-asan test-dspine-fast-asan.cpp)
+    target_compile_features(test-dspine-fast-asan PRIVATE cxx_std_17)
+    target_include_directories(test-dspine-fast-asan PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src
+        ${CMAKE_CURRENT_SOURCE_DIR}/../common)
+    target_link_libraries(test-dspine-fast-asan PRIVATE llama llama-common)
+    llama_test(test-dspine-fast-asan)
+    set_tests_properties(test-dspine-fast-asan PROPERTIES TIMEOUT 30)
+
+    if (UNIX)
+        add_executable(test-qwen4-kv-fast-asan test-qwen4-kv-fast-asan.cpp)
+        target_compile_features(test-qwen4-kv-fast-asan PRIVATE cxx_std_17)
+        target_include_directories(test-qwen4-kv-fast-asan PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+        target_link_libraries(test-qwen4-kv-fast-asan PRIVATE llama llama-common)
+        llama_test(test-qwen4-kv-fast-asan)
+        set_tests_properties(test-qwen4-kv-fast-asan PROPERTIES TIMEOUT 30)
+    endif()
+
     if (LLAMA_BUILD_SERVER)
         add_executable(test-server-moe-prefill-error test-server-moe-prefill-error.cpp)
         target_include_directories(test-server-moe-prefill-error PRIVATE ../tools/server ../src)
@@ -1263,6 +1285,7 @@ set(MOBI_L0_CTESTS
     test-dspine-attn-rot
     test-dspine-bm-sparse
     test-dspine-clsm-dflash
+    test-dspine-fast-asan
     test-dspine-minitail-cache
     test-dspine-multiseq
     test-gdn-deferred-commit
@@ -1353,6 +1376,7 @@ set(MOBI_L0_CTESTS
     test-qwen4-1m-qsa-bounds
     test-qwen4-kv-offload
     test-qwen4-kv-pressure-ladder
+    test-qwen4-kv-fast-asan
     test-qwen4-model-config
     test-qwen4-ple-hoist-sync
     test-qwen4-qsa-blk-cache
