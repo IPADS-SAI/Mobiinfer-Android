@@ -229,7 +229,6 @@ class ModelManagerActivity : AppCompatActivity() {
         setupKvSnapshots()
         setupContextFolding()
         setupKvCachePrecision()
-        setupMessageDiagnosticsFooter()
         setupImageParameters()
         imageApiController.setup()
         setupAdvancedAccordion()
@@ -1002,23 +1001,6 @@ class ModelManagerActivity : AppCompatActivity() {
                         Toast.LENGTH_SHORT
                     ).show()
                 }
-            }
-        }
-    }
-
-    private fun setupMessageDiagnosticsFooter() {
-        val toggle = findViewById<MaterialSwitch>(R.id.switch_message_diagnostics_footer)
-        toggle.isChecked = ModelPrefsStore.isMessageDiagnosticsFooterEnabled(this)
-        toggle.setOnCheckedChangeListener { _, enabled ->
-            ModelPrefsStore.setMessageDiagnosticsFooterEnabled(this, enabled)
-            RuntimeLogBuffer.log("diagnostics-footer", "Enabled=$enabled")
-            if (!isDestroyed && !isFinishing) {
-                Toast.makeText(
-                    this,
-                    if (enabled) R.string.message_diagnostics_footer_enabled_toast
-                    else R.string.message_diagnostics_footer_disabled_toast,
-                    Toast.LENGTH_SHORT
-                ).show()
             }
         }
     }

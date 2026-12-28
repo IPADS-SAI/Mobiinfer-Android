@@ -1,10 +1,8 @@
 package com.mobiinfer.demo
 
-import android.content.SharedPreferences
 import com.mobiinfer.demo.diagnostics.ExecutionPath
 import com.mobiinfer.demo.diagnostics.LifecycleDelta
 import com.mobiinfer.demo.diagnostics.MessageDiagnosticsSnapshot
-import com.mobiinfer.demo.diagnostics.RequestDiagnostics
 import com.mobiinfer.demo.diagnostics.RequestDiagnosticsFormatter
 import com.mobiinfer.demo.diagnostics.RequestOutcome
 import org.junit.Assert.assertEquals
@@ -12,100 +10,178 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 
 class MessageDiagnosticsFooterTest {
 
-    private class FakeSharedPreferences : SharedPreferences {
-        val data = LinkedHashMap<String, Any?>()
-
-        override fun getAll(): MutableMap<String, *> = LinkedHashMap(data)
-        override fun getString(key: String?, defValue: String?): String? =
-            if (key != null && data.containsKey(key)) data[key] as? String else defValue
-        @Suppress("UNCHECKED_CAST")
-        override fun getStringSet(key: String?, defValues: MutableSet<String>?): MutableSet<String>? =
-            if (key != null && data.containsKey(key)) data[key] as? MutableSet<String> else defValues
-        override fun getInt(key: String?, defValue: Int): Int =
-            if (key != null && data.containsKey(key)) (data[key] as? Int) ?: defValue else defValue
-        override fun getLong(key: String?, defValue: Long): Long =
-            if (key != null && data.containsKey(key)) (data[key] as? Long) ?: defValue else defValue
-        override fun getFloat(key: String?, defValue: Float): Float =
-            if (key != null && data.containsKey(key)) (data[key] as? Float) ?: defValue else defValue
-        override fun getBoolean(key: String?, defValue: Boolean): Boolean =
-            if (key != null && data.containsKey(key)) (data[key] as? Boolean) ?: defValue else defValue
-        override fun contains(key: String?): Boolean = key != null && data.containsKey(key)
-        override fun edit(): SharedPreferences.Editor = EditorImpl()
-        override fun registerOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) {}
-        override fun unregisterOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) {}
-
-        private inner class EditorImpl : SharedPreferences.Editor {
-            private val updates = LinkedHashMap<String, Any?>()
-            private val removals = LinkedHashSet<String>()
-            private var clearAll = false
-
-            override fun putString(key: String?, value: String?): SharedPreferences.Editor = apply {
-                if (key != null) if (value == null) removals += key else updates[key] = value
-            }
-            override fun putStringSet(key: String?, values: MutableSet<String>?): SharedPreferences.Editor = apply {
-                if (key != null) if (values == null) removals += key else updates[key] = LinkedHashSet(values)
-            }
-            override fun putInt(key: String?, value: Int): SharedPreferences.Editor = apply {
-                if (key != null) updates[key] = value
-            }
-            override fun putLong(key: String?, value: Long): SharedPreferences.Editor = apply {
-                if (key != null) updates[key] = value
-            }
-            override fun putFloat(key: String?, value: Float): SharedPreferences.Editor = apply {
-                if (key != null) updates[key] = value
-            }
-            override fun putBoolean(key: String?, value: Boolean): SharedPreferences.Editor = apply {
-                if (key != null) updates[key] = value
-            }
-            override fun remove(key: String?): SharedPreferences.Editor = apply {
-                if (key != null) {
-                    removals += key
-                    updates.remove(key)
-                }
-            }
-            override fun clear(): SharedPreferences.Editor = apply {
-                clearAll = true
-                updates.clear()
-                removals.clear()
-            }
-            override fun commit(): Boolean {
-                apply()
-                return true
-            }
-            override fun apply() {
-                if (clearAll) data.clear()
-                for (k in removals) data.remove(k)
-                data.putAll(updates)
-            }
-        }
+    private fun mainDir(): File {
+        val candidates = listOf(File("src/main"), File("app/src/main"))
+        return candidates.firstOrNull { File(it, "res/layout/item_ai_message.xml").isFile }
+            ?: error("Unable to locate app/src/main from ${File(".").absolutePath}")
     }
 
     @Test
-    fun modelPrefsStore_defaultOffAndLiveToggleNeverTriggersRuntimeReload() {
+    fun formatAiMetricsLayout_replacesVerboseLine2WithAlwaysOnDiagnosticsFooter() {
+        val metrics = InferenceMetrics(
+            imageProcessingMs = null,
+            prefillTokensPerSecond = 652.7,
+            decodeTokensPerSecond = 43.4,
+            totalMs = 16900L,
+            prefillTokens = 2100,
+            decodeTokens = 600,
+            contextUsedTokens = 2700,
+            contextLimitTokens = 4096,
+            contextFoldSavedTokens = 2748,
+        )
+        val snapshot = MessageDiagnosticsSnapshot(
+            ramDeltaMb = 7987, // 7.8 GB
+            sysMemAvailableMb = 5530,
+            peakVmHwmMb = 1638,
+            kvUsedTokens = 2700,
+            kvCapacityTokens = 4096,
+            requestedContextSize = 4096,
+            effectiveContextSize = 4096,
+            prefillTokens = 2100,
+            decodeTokens = 600,
+        )
+
+        val rendered = ChatAdapter.formatAiMetricsLayout(
+            isGenerating = false,
+            metrics = metrics,
+            diagnostics = snapshot,
+        )
+
+        // Line 1 stays strictly speed + total time, with zero duplicate Context or verbose token wrap.
+        assertEquals("Prefill 652.7 tok/s · Decode 43.4 tok/s · Total 16.9s", rendered.metricsText)
+        assertFalse("Must not wrap onto a redundant Line 2", rendered.metricsText!!.contains("\n"))
+        assertFalse("Must not duplicate Context in tv_ai_metrics", rendered.metricsText!!.contains("Context"))
+        assertFalse("Must not duplicate verbose Prefill tokens in Line 1", rendered.metricsText!!.contains("tokens"))
+        assertTrue("Always-on expandable diagnostics Line 2 must be shown", rendered.showDiagnosticsFooter)
         assertEquals(
-            "message_diagnostics_footer_enabled",
-            ModelPrefsStore.KEY_MESSAGE_DIAGNOSTICS_FOOTER_ENABLED,
-        )
-        val prefs = FakeSharedPreferences()
-        assertFalse(ModelPrefsStore.isMessageDiagnosticsFooterEnabled(prefs))
-        assertFalse(ModelPrefsStore.consumeRuntimeReloadPending(prefs))
-
-        ModelPrefsStore.setMessageDiagnosticsFooterEnabled(prefs, true)
-        assertTrue(ModelPrefsStore.isMessageDiagnosticsFooterEnabled(prefs))
-        assertFalse(
-            "Enabling diagnostics footer must NOT mark KEY_RUNTIME_RELOAD",
-            prefs.getBoolean(ModelPrefsStore.KEY_RUNTIME_RELOAD, false),
+            "✦ Context auto-compacted (~2748 tokens saved)",
+            rendered.compactionBadgeText,
         )
 
-        ModelPrefsStore.setMessageDiagnosticsFooterEnabled(prefs, false)
-        assertFalse(ModelPrefsStore.isMessageDiagnosticsFooterEnabled(prefs))
-        assertFalse(
-            "Disabling diagnostics footer must NOT mark KEY_RUNTIME_RELOAD",
-            prefs.getBoolean(ModelPrefsStore.KEY_RUNTIME_RELOAD, false),
+        // Collapsed Line 2 summary in EN and ZH.
+        assertEquals(
+            "RAM +7.8 GB · Context 2.7K / 4K (66%) ▾",
+            MessageDiagnosticsSnapshot.formatCollapsedSummary(snapshot, expanded = false),
         )
+        val zhLabels = MessageDiagnosticsSnapshot.SummaryLabels(
+            formatRamDelta = { size -> "内存 +$size" },
+            formatContext = { used, cap, pct -> "上下文 $used / $cap ($pct%)" },
+        )
+        assertEquals(
+            "内存 +7.8 GB · 上下文 2.7K / 4K (66%) ▾",
+            MessageDiagnosticsSnapshot.formatCollapsedSummary(snapshot, labels = zhLabels, expanded = false),
+        )
+    }
+
+    @Test
+    fun formatAiMetricsLayout_legacyPersistedMessageFallbackAvoidsBlankChipAndDuplicateLines() {
+        val legacyWithContext = InferenceMetrics(
+            imageProcessingMs = null,
+            prefillTokensPerSecond = 652.7,
+            decodeTokensPerSecond = 43.4,
+            totalMs = 16900L,
+            prefillTokens = 2100,
+            decodeTokens = 600,
+            contextUsedTokens = 2700,
+            contextLimitTokens = 4096,
+            contextFoldSavedTokens = 1234,
+        )
+        val renderedWithContext = ChatAdapter.formatAiMetricsLayout(
+            isGenerating = false,
+            metrics = legacyWithContext,
+            diagnostics = null,
+        )
+        assertEquals(
+            "Prefill 652.7 tok/s · Decode 43.4 tok/s · Total 16.9s\nContext 2.7K / 4K (66%)",
+            renderedWithContext.metricsText,
+        )
+        assertFalse("Must not show blank diagnostics chip when diagnostics == null", renderedWithContext.showDiagnosticsFooter)
+        assertEquals(
+            "✦ Context auto-compacted (~1234 tokens saved)",
+            renderedWithContext.compactionBadgeText,
+        )
+
+        // Legacy persisted message without context limit falls back cleanly to token counts.
+        val legacyTokensOnly = InferenceMetrics(
+            imageProcessingMs = 1200L,
+            prefillTokensPerSecond = 500.0,
+            decodeTokensPerSecond = 40.0,
+            totalMs = 8500L,
+            prefillTokens = 1200,
+            decodeTokens = 150,
+            contextUsedTokens = null,
+            contextLimitTokens = null,
+            contextFoldSavedTokens = null,
+        )
+        val renderedTokensOnly = ChatAdapter.formatAiMetricsLayout(
+            isGenerating = false,
+            metrics = legacyTokensOnly,
+            diagnostics = null,
+        )
+        assertEquals(
+            "Image processing 1.2s · Prefill 500.0 tok/s · Decode 40.0 tok/s · Total 8.5s\nPrefill: 1200 tokens · Decode: 150 tokens",
+            renderedTokensOnly.metricsText,
+        )
+        assertFalse(renderedTokensOnly.showDiagnosticsFooter)
+        assertNull(renderedTokensOnly.compactionBadgeText)
+    }
+
+    @Test
+    fun formatAiMetricsLayout_hidesAllMetricsWhileGenerating() {
+        val metrics = InferenceMetrics(
+            imageProcessingMs = null,
+            prefillTokensPerSecond = 600.0,
+            decodeTokensPerSecond = 45.0,
+            totalMs = 5000L,
+            contextFoldSavedTokens = 500,
+        )
+        val snapshot = MessageDiagnosticsSnapshot(ramDeltaMb = 4096, kvUsedTokens = 512, kvCapacityTokens = 4096)
+        val rendered = ChatAdapter.formatAiMetricsLayout(
+            isGenerating = true,
+            metrics = metrics,
+            diagnostics = snapshot,
+        )
+        assertNull(rendered.metricsText)
+        assertFalse(rendered.showDiagnosticsFooter)
+        assertNull(rendered.compactionBadgeText)
+    }
+
+    @Test
+    fun settingsToggleIsCompletelyRemovedAndCompactionBadgeFollowsLine2() {
+        val dir = mainDir()
+        val modelManagerLayout = File(dir, "res/layout/activity_model_manager.xml").readText()
+        assertFalse(modelManagerLayout.contains("switch_message_diagnostics_footer"))
+        assertFalse(modelManagerLayout.contains("card_message_diagnostics_footer"))
+        assertFalse(modelManagerLayout.contains("div_message_diagnostics_footer"))
+        assertFalse(modelManagerLayout.contains("message_diagnostics_footer_"))
+
+        val modelManagerActivity = File(dir, "java/com/mobiinfer/demo/ModelManagerActivity.kt").readText()
+        assertFalse(modelManagerActivity.contains("switch_message_diagnostics_footer"))
+        assertFalse(modelManagerActivity.contains("setupMessageDiagnosticsFooter"))
+        assertFalse(modelManagerActivity.contains("isMessageDiagnosticsFooterEnabled"))
+        assertFalse(modelManagerActivity.contains("setMessageDiagnosticsFooterEnabled"))
+
+        val modelPrefsStore = File(dir, "java/com/mobiinfer/demo/ModelPrefsStore.kt").readText()
+        assertFalse(modelPrefsStore.contains("KEY_MESSAGE_DIAGNOSTICS_FOOTER_ENABLED"))
+        assertFalse(modelPrefsStore.contains("isMessageDiagnosticsFooterEnabled"))
+        assertFalse(modelPrefsStore.contains("setMessageDiagnosticsFooterEnabled"))
+
+        val mainActivity = File(dir, "java/com/mobiinfer/demo/MainActivity.kt").readText()
+        assertFalse(mainActivity.contains("setShowMessageDiagnostics"))
+        assertFalse(mainActivity.contains("isMessageDiagnosticsFooterEnabled"))
+
+        val aiMessageLayout = File(dir, "res/layout/item_ai_message.xml").readText()
+        val metricsIdx = aiMessageLayout.indexOf("android:id=\"@+id/tv_ai_metrics\"")
+        val diagIdx = aiMessageLayout.indexOf("android:id=\"@+id/layout_diagnostics_footer\"")
+        val badgeIdx = aiMessageLayout.indexOf("android:id=\"@+id/tv_ai_compaction_badge\"")
+        val actionsIdx = aiMessageLayout.indexOf("android:id=\"@+id/layout_ai_actions\"")
+        assertTrue("tv_ai_metrics must precede layout_diagnostics_footer", metricsIdx in 0 until diagIdx)
+        assertTrue("tv_ai_compaction_badge must follow layout_diagnostics_footer", diagIdx in 0 until badgeIdx)
+        assertTrue("tv_ai_compaction_badge must precede layout_ai_actions", badgeIdx in 0 until actionsIdx)
     }
 
     @Test
@@ -283,7 +359,7 @@ class MessageDiagnosticsFooterTest {
         assertTrue(expanded.contains("KV Used / Cap: 1,350 / 32,768 (4%)"))
         assertTrue(expanded.contains("n_ctx: 32,768 (requested 65,536)"))
         assertTrue(expanded.contains("KV Mode: streaming · paged=yes · type=q8_0"))
-        assertTrue(expanded.contains("cached=800 · prefill=1,200 · decode=150 · ttft=345ms"))
+        assertTrue(expanded.contains("Tokens: prefill=1,200 · decode=150 · cached=800 · ttft=345ms"))
         assertTrue(expanded.contains("Truncation / Overflow: none / none"))
         assertTrue(expanded.contains("Pressure: evicted=yes · tier=2"))
         assertTrue(expanded.contains("Runtime: server_first · HTP-v85 · qwen4-35b-a3b"))

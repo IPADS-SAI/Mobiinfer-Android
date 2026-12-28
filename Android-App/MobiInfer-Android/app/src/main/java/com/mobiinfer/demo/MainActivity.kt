@@ -770,9 +770,6 @@ class MainActivity : AppCompatActivity() {
             streamingMarkwon = MarkdownRenderer.createStreaming(this),
             onStreamingRender = ::followStreamingIfAtBottom,
         )
-        chatAdapter.setShowMessageDiagnostics(
-            ModelPrefsStore.isMessageDiagnosticsFooterEnabled(this)
-        )
         lifecycleScope.launch {
             combine(
                 LlamaEngine.backendProbedFlow,
@@ -2057,11 +2054,6 @@ class MainActivity : AppCompatActivity() {
         val defensiveUnloadInProgress = reconcileDefensiveUnloadOnReturn()
         if (::localApiStatusCapsule.isInitialized) {
             localApiStatusCapsule.setActivityResumed(true)
-        }
-        if (::chatAdapter.isInitialized) {
-            chatAdapter.setShowMessageDiagnostics(
-                ModelPrefsStore.isMessageDiagnosticsFooterEnabled(this)
-            )
         }
         updateDmaPaceMode(resumed = true)
         if (localeSync.syncOnResume(this)) return

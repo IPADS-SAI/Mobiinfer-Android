@@ -143,7 +143,6 @@
     <string name="metric_total">总耗时 %1$s</string>
     <string name="metric_prefill_tokens">Prefill: %1$d tokens</string>
     <string name="metric_decode_tokens">Decode: %1$d tokens</string>
-    <string name="metric_context_usage">上下文 %1$d/%2$d (%3$d%%)</string>
     <string name="metric_context_folded_saved">✦ 已自动压缩上下文（省 ~%1$d tokens）</string>
     <string name="context_folding_in_progress">正在压缩上下文…</string>
     <string name="context_folding_done_prefilling">上下文已压缩（省 ~%1$d tokens）· 读取中…</string>
@@ -687,11 +686,6 @@
     <string name="kv_cache_precision_changed_toast">KV Cache 精度已切换为 %1$s（下次重载生效）</string>
 
     <!-- Per-Message Diagnostics Footer -->
-    <string name="message_diagnostics_footer_title">消息诊断脚注</string>
-    <string name="message_diagnostics_footer_toggle">启用可展开的消息诊断脚注</string>
-    <string name="message_diagnostics_footer_description">在每条助手回复下方显示紧凑可展开的内存（NPU DMA-BUF + RSS）、KV 缓存与 n_ctx 诊断栏，并支持一键复制。立即生效，无需重载模型。默认关闭。</string>
-    <string name="message_diagnostics_footer_enabled_toast">已开启消息诊断脚注（立即生效）</string>
-    <string name="message_diagnostics_footer_disabled_toast">已关闭消息诊断脚注（立即生效）</string>
     <string name="copy_diagnostics">复制诊断信息</string>
     <string name="diagnostics_copied">已复制诊断信息</string>
     <string name="diagnostics_copy_failed">无法复制诊断信息</string>

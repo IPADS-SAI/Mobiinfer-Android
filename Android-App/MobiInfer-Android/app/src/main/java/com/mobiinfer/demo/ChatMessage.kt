@@ -56,8 +56,8 @@ sealed class ChatMessage {
         // tools executed during this turn. Null when all tools are off.
         val toolSummary: String? = null,
         val toolDetails: String? = null,
-        // Optional per-message memory / KV / n_ctx diagnostics snapshot shown
-        // only when the user enables the Diagnostics Footer setting.
+        // Per-message memory / KV / n_ctx diagnostics snapshot rendered as the
+        // always-on expandable 2nd metrics line on completed assistant turns.
         val diagnostics: MessageDiagnosticsSnapshot? = null,
     ) : ChatMessage()
 
