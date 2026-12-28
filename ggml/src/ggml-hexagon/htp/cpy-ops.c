@@ -19,6 +19,7 @@
 #include "htp-tensor.h"
 #include "hvx-utils.h"
 #include "hvx-quant.h"
+#include "hvx-turboquant.h"
 #include "hvx-hadamard.h"
 #include "gather-rows.h"
 
@@ -428,9 +429,19 @@ static inline void cpy_quantize_q4_0_f32_row(uint8_t * dst, const uint8_t * src,
     hvx_quantize_row_q4_0_f32(dst, (const float *) src, n);
 }
 
+static inline void cpy_quantize_tq4_0_f32_row(uint8_t * dst, const uint8_t * src, uint32_t n) {
+    hvx_quantize_row_tq4_0_f32(dst, (const float *) src, n);
+}
+
+static inline void cpy_quantize_tq3_0_f32_row(uint8_t * dst, const uint8_t * src, uint32_t n) {
+    hvx_quantize_row_tq3_0_f32(dst, (const float *) src, n);
+}
+
 DEFINE_CPY_CONVERT_SAMESHAPE(f16_f32, hvx_copy_f16_f32_aa, 1)
 DEFINE_CPY_CONVERT_SAMESHAPE(q8_0_f32, cpy_quantize_q8_0_f32_row, 1)
 DEFINE_CPY_CONVERT_SAMESHAPE(q4_0_f32, cpy_quantize_q4_0_f32_row, 1)
+DEFINE_CPY_CONVERT_SAMESHAPE(tq4_0_f32, cpy_quantize_tq4_0_f32_row, 1)
+DEFINE_CPY_CONVERT_SAMESHAPE(tq3_0_f32, cpy_quantize_tq3_0_f32_row, 1)
 DEFINE_CPY_CONVERT_SAMESHAPE(f32_f16, hvx_copy_f32_f16_aa, 0)
 DEFINE_CPY_CONVERT_SAMESHAPE(i32_f32, hvx_copy_i32_f32_aa, 0)
 DEFINE_CPY_CONVERT_SAMESHAPE(f32_i32, hvx_copy_f32_i32_aa, 0)
@@ -650,7 +661,8 @@ static int cpy_sameshape_convert(struct htp_ops_context * octx, const struct htp
     if (cvt->hadamard_n != 0u) {
         const size_t had_bytes = (size_t) cvt->hadamard_n * sizeof(float);
         if (src0->type != HTP_TYPE_F32 ||
-            (dst->type != HTP_TYPE_F16 && dst->type != HTP_TYPE_Q8_0 && dst->type != HTP_TYPE_Q4_0) ||
+            (dst->type != HTP_TYPE_F16 && dst->type != HTP_TYPE_Q8_0 && dst->type != HTP_TYPE_Q4_0 &&
+             dst->type != HTP_TYPE_TQ4_0 && dst->type != HTP_TYPE_TQ3_0) ||
             src0->nb[0] != sizeof(float) ||
             cvt->hadamard_n < 32u || (cvt->hadamard_n & (cvt->hadamard_n - 1u)) != 0u ||
             (src0->ne[0] & 31u) != 0u || (src0->ne[0] % cvt->hadamard_n) != 0u ||
@@ -730,6 +742,16 @@ static int cpy_sameshape_convert(struct htp_ops_context * octx, const struct htp
             return HTP_STATUS_INVAL_PARAMS;
         }
         copy_fun = cpy_thread_q4_0_f32_sameshape;
+    } else if (dst->type == HTP_TYPE_TQ4_0 && src0->type == HTP_TYPE_F32) {
+        if (src0->ne[0] < 128u || (src0->ne[0] & 127u) != 0u) {
+            return HTP_STATUS_INVAL_PARAMS;
+        }
+        copy_fun = cpy_thread_tq4_0_f32_sameshape;
+    } else if (dst->type == HTP_TYPE_TQ3_0 && src0->type == HTP_TYPE_F32) {
+        if (src0->ne[0] < 128u || (src0->ne[0] & 127u) != 0u) {
+            return HTP_STATUS_INVAL_PARAMS;
+        }
+        copy_fun = cpy_thread_tq3_0_f32_sameshape;
     } else if (dst->type == HTP_TYPE_F32 && src0->type == HTP_TYPE_F16) {
         copy_fun = cpy_thread_f32_f16_sameshape;
     } else if (dst->type == HTP_TYPE_I32 && src0->type == HTP_TYPE_F32) {

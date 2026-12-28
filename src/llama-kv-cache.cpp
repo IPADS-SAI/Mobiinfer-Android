@@ -234,6 +234,22 @@ llama_kv_cache::llama_kv_cache(
         // [TAG_V_CACHE_VARIABLE]
         const uint32_t n_embd_k_gqa =            hparams.n_embd_k_gqa(il);
         const uint32_t n_embd_v_gqa = !v_trans ? hparams.n_embd_v_gqa(il) : hparams.n_embd_v_gqa_max();
+        const uint32_t n_head_dim_k =            hparams.n_embd_head_k(il);
+        const uint32_t n_head_dim_v =            hparams.n_embd_head_v(il);
+
+        if ((type_k == GGML_TYPE_TQ4_0 || type_k == GGML_TYPE_TQ3_0) &&
+            (n_head_dim_k < 128u || (n_head_dim_k % 128u) != 0u)) {
+            throw std::runtime_error(
+                "KV cache type " + std::string(ggml_type_name(type_k)) +
+                " requires head_dim_k to be a multiple of 128 (got " + std::to_string(n_head_dim_k) + ")");
+        }
+        if (!is_mla && n_embd_v_gqa > 0 &&
+            (type_v == GGML_TYPE_TQ4_0 || type_v == GGML_TYPE_TQ3_0) &&
+            (n_head_dim_v < 128u || (n_head_dim_v % 128u) != 0u)) {
+            throw std::runtime_error(
+                "KV cache type " + std::string(ggml_type_name(type_v)) +
+                " requires head_dim_v to be a multiple of 128 (got " + std::to_string(n_head_dim_v) + ")");
+        }
 
         const char * dev_name = "CPU";
 
@@ -410,6 +426,11 @@ llama_kv_cache::llama_kv_cache(
     const bool attn_rot_disable = kv_cfg.attn_rot_disable;
     if (attn_rot_disable) {
         LLAMA_LOG_WARN("%s: attention rotation force disabled (LLAMA_ATTN_ROT_DISABLE)\n", __func__);
+        if (type_k == GGML_TYPE_TQ4_0 || type_k == GGML_TYPE_TQ3_0 ||
+            type_v == GGML_TYPE_TQ4_0 || type_v == GGML_TYPE_TQ3_0) {
+            LLAMA_LOG_WARN("%s: TurboQuant KV cache (%s/%s) uses Gaussian Lloyd-Max N(0,1) codebooks and expects Hadamard rotation; accuracy may degrade with LLAMA_ATTN_ROT_DISABLE\n",
+                    __func__, ggml_type_name(type_k), ggml_type_name(type_v));
+        }
     }
 
     attn_rot_k =
