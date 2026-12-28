@@ -409,8 +409,7 @@ object LocalServerChatClient {
 
     /**
      * Triggers `POST http://127.0.0.1:<port>/v1/internal/vision/prewarm` on the
-     * internal loopback listener so lazy `mmproj` loading + compute warmup run
-     * ahead of Send.
+     * internal loopback listener to load projector weights ahead of Send.
      *
      * Fail-closed on non-loopback [host] or out-of-range [port]; fail-soft on
      * network/HTTP errors (returns `null`). Cooperative cancellation immediately

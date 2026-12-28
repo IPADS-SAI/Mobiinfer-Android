@@ -2274,18 +2274,15 @@ bool MoeRuntime::start() {
             server_deferred_mmproj_config deferred{};
             deferred.path             = impl->vision_path;
             deferred.use_gpu          = impl->vision_htp.load(std::memory_order_acquire);
-            // A Local API request already has an image. Size the CLIP compute
-            // buffer from that image instead of first reserving a synthetic square.
+            // Respect the configured warmup policy even for picker prewarm.
+            // With warmup off, the first real image sizes CLIP compute buffers.
             deferred.warmup           = impl->params.warmup;
             deferred.allow_image      = true;
             deferred.allow_audio      = false;
             deferred.image_min_tokens = impl->params.image_min_tokens;
             deferred.image_max_tokens = impl->params.image_max_tokens;
             deferred.retry_timeout_ms = kStartRetryBudgetMs;
-            deferred.before_load = [impl_ptr = impl.get()](llama_context * ctx, bool is_cpu_fallback) {
-                if (!ctx || (!impl_ptr->elastic_active && !impl_ptr->kv_paged_active && !impl_ptr->chunk_paging_active)) {
-                    return;
-                }
+            const auto projector_mib = [impl_ptr = impl.get()] {
                 int64_t mm_bytes = impl_ptr->memory_probe.mmproj_bytes;
                 if (mm_bytes <= 0 && !impl_ptr->vision_path.empty()) {
                     std::error_code sz_ec;
@@ -2294,13 +2291,25 @@ bool MoeRuntime::start() {
                         mm_bytes = (int64_t) sz;
                     }
                 }
-                const int32_t mm_mb = static_cast<int32_t>(std::clamp<int64_t>(
+                return static_cast<int32_t>(std::clamp<int64_t>(
                     (mm_bytes + (1024 * 1024 - 1)) / (1024 * 1024), 256, 2048));
+            };
+            const bool can_reclaim = impl->elastic_active || impl->kv_paged_active || impl->chunk_paging_active;
+            deferred.can_prewarm = [projector_mib, can_reclaim](llama_context * ctx, bool use_cpu) {
+                // The full demand path may offload live KV. Optional work can
+                // only shrink excess MoE and compute growth on the idle worker.
+                const int32_t low_mb = moe_mmproj_low_watermark_mib(projector_mib(), use_cpu);
+                return moe_can_prewarm_mmproj(low_mb, ctx && can_reclaim, mobiinfer::read_proc_mem_available_mb,
+                    [ctx](int32_t low) { llama_moe_reclaim_growth(ctx, low); });
+            };
+            deferred.before_load = [projector_mib, can_reclaim](llama_context * ctx, bool is_cpu_fallback) {
+                if (!ctx || !can_reclaim) {
+                    return;
+                }
+                const int32_t mm_mb = projector_mib();
                 // Reserve headroom for mmproj weights + capped clip warmup compute buffers (~130 MiB)
                 // + shared-pf-pool low-memory floor (~944 MiB) + photo picker RAM overhead.
-                const int32_t low_mb  = is_cpu_fallback
-                    ? std::max<int32_t>(2048, mm_mb * 2 + 1024)
-                    : std::max<int32_t>(1856, mm_mb + 1408);
+                const int32_t low_mb  = moe_mmproj_low_watermark_mib(mm_mb, is_cpu_fallback);
                 const int32_t high_mb = low_mb + 512;
                 const int32_t need_mb = mm_mb + 512;
                 const int64_t delta = llama_moe_pressure_step(ctx, low_mb, high_mb, need_mb, /*cooldown_ms=*/0);
