@@ -1006,6 +1006,7 @@ if (UNIX AND LLAMA_BUILD_SERVER AND LLAMA_BUILD_TOOLS AND (NOT WIN32 OR NOT BUIL
     target_compile_features(test-server-e2e-smoke PRIVATE cxx_std_17)
     target_compile_definitions(test-server-e2e-smoke PRIVATE LLAMA_HTTP_NO_UI)
     target_include_directories(test-server-e2e-smoke PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/..
         ${CMAKE_CURRENT_SOURCE_DIR}/../tools/server
         ${CMAKE_CURRENT_SOURCE_DIR}/../vendor)
     target_link_libraries(test-server-e2e-smoke PRIVATE server-context llama llama-common cpp-httplib Threads::Threads)
