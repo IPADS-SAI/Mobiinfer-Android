@@ -90,6 +90,7 @@ add_library(${CMAKE_PROJECT_NAME} SHARED
         jni_dense_lifecycle.cpp
         jni_device_probe.cpp
         jni_kv_snapshot.cpp
+        cpu_features_jni.cpp
         llama_jni.cpp
         moe_kvsnap.cpp
         moe_local_api.cpp

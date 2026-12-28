@@ -150,7 +150,7 @@ class LlamaEngine private constructor(
         private var loadedBackendDescription: String = ""
 
         internal val deviceSocModel: String
-            get() = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) Build.SOC_MODEL else ""
+            get() = ModelPrefsStore.currentSocModel()
 
         internal fun isMediaTekDevice(): Boolean =
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
@@ -1090,6 +1090,7 @@ class LlamaEngine private constructor(
                 CpuFeatures.preloadBestGgmlCpu()
 
                 System.loadLibrary("mobiinfer")
+                CpuFeatures.refreshNativeArm64Features()
                 runCatchingNonCancellation { nativeSetFilesDir(context.filesDir.absolutePath) }
                     .onFailure { Log.w(TAG, "Failed to register native files dir", it) }
                 runCatchingNonCancellation { nativeSetCacheDir(context.cacheDir.absolutePath) }

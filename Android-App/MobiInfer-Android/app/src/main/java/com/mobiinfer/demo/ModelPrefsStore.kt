@@ -188,8 +188,19 @@ object ModelPrefsStore {
         SD_8_GEN_3("SM8650"),
     }
 
-    internal fun currentSocModel(): String =
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) Build.SOC_MODEL.orEmpty() else ""
+    internal fun currentSocModel(): String {
+        val buildValue = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            Build.SOC_MODEL.orEmpty().trim()
+        } else {
+            ""
+        }
+        if (buildValue.isNotEmpty()) return buildValue
+        return runCatching {
+            val type = Class.forName("android.os.SystemProperties")
+            type.getMethod("get", String::class.java)
+                .invoke(null, "ro.soc.model") as? String
+        }.getOrNull().orEmpty().trim()
+    }
 
     internal fun detectLegacySnapdragonChip(
         socModel: String = currentSocModel(),
@@ -287,7 +298,7 @@ object ModelPrefsStore {
             am.getMemoryInfo(info)
             seedDeviceDefaults(
                 prefs = prefs,
-                soc = Build.SOC_MODEL,
+                soc = currentSocModel(),
                 totalBytes = info.totalMem,
                 manufacturer = manufacturer,
                 brand = brand,
@@ -308,7 +319,7 @@ object ModelPrefsStore {
     ) {
         val arch = HexagonArch.resolve(backendDescription, soc)
         if (prefs.all.isNotEmpty() || arch != HexagonArch.V81 ||
-            totalBytes < 14L * 1024 * 1024 * 1024
+            RamTier.fromBytes(totalBytes) < RamTier.RAM_16G
         ) return
         prefs.edit()
             .putInt(KEY_MEMORY_BUDGET_MB, minOf(11200, computeMaxMemoryBudgetMb(totalBytes)))
@@ -493,7 +504,8 @@ object ModelPrefsStore {
         val lowVmemCap = when {
             model.expertsDirectory == null -> MAX_LOW_VMEM_DENSE_CONTEXT_SIZE
             model.id.startsWith("qwen4-") || model.id.startsWith("qwen35-") -> MAX_LOW_VMEM_HYBRID_CONTEXT_SIZE
-            totalRamMb in 1L until 11_000L -> MAX_LOW_VMEM_ATTN_LOW_RAM_CONTEXT_SIZE
+            RamTier.fromDecimalMb(totalRamMb) == RamTier.RAM_LE_6G ||
+                RamTier.fromDecimalMb(totalRamMb) == RamTier.RAM_8G -> MAX_LOW_VMEM_ATTN_LOW_RAM_CONTEXT_SIZE
             else -> MAX_LOW_VMEM_ATTN_CONTEXT_SIZE
         }
         return minOf(ramBounded, lowVmemCap)

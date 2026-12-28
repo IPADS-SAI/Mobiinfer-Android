@@ -49,6 +49,27 @@ class CpuFeaturesTest {
     }
 
     @Test
+    fun armv80HwcapBitsRejectMissingDotprodFp16I8mmAndBf16() {
+        val features = CpuFeatures.featuresFromHwcap(1L shl 7, 0L)
+        assertFalse(CpuFeatures.supportsImageGenCpu(features))
+        assertTrue(CpuFeatures.missingImageGenCpuFeatures(features).contains("asimddp"))
+        assertTrue(CpuFeatures.missingImageGenCpuFeatures(features).contains("fphp"))
+        assertTrue(CpuFeatures.missingImageGenCpuFeatures(features).contains("asimdhp"))
+        assertFalse("ARMv8.0 HWCAP must not invent I8MM", "i8mm" in features)
+        assertFalse("ARMv8.0 HWCAP must not invent BF16", "bf16" in features)
+    }
+
+    @Test
+    fun fullHwcapFeatureSetMapsToImageGenRequirements() {
+        val hwcap = (1L shl 7) or (1L shl 8) or (1L shl 9) or
+            (1L shl 10) or (1L shl 12) or (1L shl 20)
+        val hwcap2 = (1L shl 13) or (1L shl 14)
+        val features = CpuFeatures.featuresFromHwcap(hwcap, hwcap2)
+        assertTrue(CpuFeatures.supportsImageGenCpu(features))
+        assertEquals(emptyList<String>(), CpuFeatures.missingImageGenCpuFeatures(features))
+    }
+
+    @Test
     fun missingSingleRequiredFeatureRejectedIndependently() {
         val full = CpuFeatures.REQUIRED_IMAGEGEN_CPU_FEATURES.toSet()
         for (omitted in CpuFeatures.REQUIRED_IMAGEGEN_CPU_FEATURES) {

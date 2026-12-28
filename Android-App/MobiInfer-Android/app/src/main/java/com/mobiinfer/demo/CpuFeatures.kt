@@ -21,7 +21,13 @@ object CpuFeatures {
         "asimdhp",
     )
 
-    private val features: Set<String> by lazy { readFeatures() }
+    @Volatile
+    private var detectedFeatures: Set<String>? = null
+
+    private val features: Set<String>
+        get() = detectedFeatures ?: synchronized(this) {
+            detectedFeatures ?: readFeatures().also { detectedFeatures = it }
+        }
 
     val hasCrc32: Boolean get() = "crc32" in features
     val hasAtomics: Boolean get() = "atomics" in features
@@ -103,6 +109,41 @@ object CpuFeatures {
     fun supportsImageGenCpu(featureSet: Set<String> = features): Boolean =
         missingImageGenCpuFeatures(featureSet).isEmpty()
 
+    /** Decodes Linux/Android arm64 AT_HWCAP and AT_HWCAP2 bits for JVM and host fixtures. */
+    internal fun featuresFromHwcap(hwcap: Long, hwcap2: Long): Set<String> = buildSet {
+        if ((hwcap and (1L shl 7)) != 0L) add("crc32")
+        if ((hwcap and (1L shl 8)) != 0L) add("atomics")
+        if ((hwcap and (1L shl 9)) != 0L) add("fphp")
+        if ((hwcap and (1L shl 10)) != 0L) add("asimdhp")
+        if ((hwcap and (1L shl 12)) != 0L) add("asimdrdm")
+        if ((hwcap and (1L shl 20)) != 0L) add("asimddp")
+        if ((hwcap and (1L shl 22)) != 0L) add("sve")
+        if ((hwcap2 and (1L shl 1)) != 0L) add("sve2")
+        if ((hwcap2 and (1L shl 13)) != 0L) add("i8mm")
+        if ((hwcap2 and (1L shl 14)) != 0L) add("bf16")
+    }
+
+    internal fun featuresFromNativeMask(mask: Long): Set<String> = buildSet {
+        if ((mask and (1L shl 0)) != 0L) add("crc32")
+        if ((mask and (1L shl 1)) != 0L) add("atomics")
+        if ((mask and (1L shl 2)) != 0L) add("fphp")
+        if ((mask and (1L shl 3)) != 0L) add("asimdhp")
+        if ((mask and (1L shl 4)) != 0L) add("asimdrdm")
+        if ((mask and (1L shl 5)) != 0L) add("asimddp")
+        if ((mask and (1L shl 6)) != 0L) add("i8mm")
+        if ((mask and (1L shl 7)) != 0L) add("bf16")
+        if ((mask and (1L shl 8)) != 0L) add("sve")
+        if ((mask and (1L shl 9)) != 0L) add("sve2")
+    }
+
+    /** Refreshes the pre-dlopen /proc fallback after libmobiinfer is loaded. */
+    fun refreshNativeArm64Features() {
+        val native = runCatching { nativeArm64FeatureMask() }.getOrNull() ?: return
+        if (native >= 0L) {
+            detectedFeatures = featuresFromNativeMask(native)
+        }
+    }
+
     /**
      * Pre-`dlopen` capability gate for [ImageEngine].
      *
@@ -146,6 +187,10 @@ object CpuFeatures {
     }
 
     private fun readFeatures(): Set<String> = try {
+        runCatching { nativeArm64FeatureMask() }
+            .getOrNull()
+            ?.takeIf { it >= 0L }
+            ?.let { return featuresFromNativeMask(it) }
         val parsed = parseFeatures(File("/proc/cpuinfo").readText())
         if (parsed.isEmpty()) {
             Log.w(TAG, "No Features line in /proc/cpuinfo")
@@ -155,4 +200,7 @@ object CpuFeatures {
         Log.e(TAG, "Failed to read /proc/cpuinfo", e)
         emptySet()
     }
+
+    @JvmStatic
+    private external fun nativeArm64FeatureMask(): Long
 }

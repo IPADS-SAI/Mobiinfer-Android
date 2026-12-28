@@ -1110,6 +1110,12 @@ target_include_directories(test-hexagon-config PRIVATE
 llama_test(test-hexagon-config)
 set_tests_properties(test-hexagon-config PROPERTIES TIMEOUT 30)
 
+add_executable(test-arm64-cpu-features test-arm64-cpu-features.cpp)
+target_include_directories(test-arm64-cpu-features PRIVATE ${PROJECT_SOURCE_DIR})
+target_compile_features(test-arm64-cpu-features PRIVATE cxx_std_17)
+llama_test(test-arm64-cpu-features)
+set_tests_properties(test-arm64-cpu-features PROPERTIES TIMEOUT 30)
+
 # Standalone SDCPP MoE bridge runtime tests (links mobi_moe_runtime + ggml only, no llama).
 add_executable(test-mobi-moe-bridge test-mobi-moe-bridge.cpp)
 target_compile_features(test-mobi-moe-bridge PRIVATE cxx_std_17)
@@ -1229,6 +1235,7 @@ set_tests_properties(test-htp-repack-partial PROPERTIES TIMEOUT 60)
 # -----------------------------------------------------------------------------
 set(MOBI_L0_CTESTS
     test-android-env-guard
+    test-arm64-cpu-features
     test-chat
     test-chunk-pager-rebalance
     test-context-runtime-config
