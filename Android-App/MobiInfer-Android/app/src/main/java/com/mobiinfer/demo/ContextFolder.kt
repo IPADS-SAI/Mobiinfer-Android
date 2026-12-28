@@ -356,7 +356,10 @@ object ContextFolder {
             scaleTokens(estimateMessagesTokens(effectiveStage1Messages) + toolOverheadTokens, tokenScaleFactor)
         }
 
-        if (!forceCompact && (triggerTokens <= 0 || effectiveStage1EstTokens <= triggerTokens)) {
+        if (!forceCompact &&
+            (triggerTokens <= 0 || effectiveStage1EstTokens <= triggerTokens) &&
+            effectiveStage1EstTokens <= hardSafeBudgetTokens
+        ) {
             return LandmarkPlan(
                 needsLandmarkCompaction = false,
                 estimatedPromptTokens = effectiveStage1EstTokens,
@@ -774,8 +777,11 @@ object ContextFolder {
             if (contextSize <= 0 || !isCurrentToolResponsePrompt(currentUserMessage)) return result
             val lastUser = result.messages.lastOrNull() as? LocalServerChatClient.ChatMessage.User ?: return result
             val currentResultEst = result.stats.foldedEstTokens
-            val needsCap = currentResultEst > effectiveSafeBudgetTokens ||
-                (forceCompact && !result.stats.didFold && result.messages == rawMessages)
+            val blindForceRetry = forceCompact &&
+                !currentToolPreTrimmed &&
+                !result.stats.landmarkCreated &&
+                currentResultEst <= effectiveSafeBudgetTokens
+            val needsCap = currentResultEst > effectiveSafeBudgetTokens || blindForceRetry
             if (!needsCap) return result
 
             val lastUserScaled = scaleTokens(estimateMessageTokens(lastUser), tokenScaleFactor)
@@ -962,50 +968,207 @@ object ContextFolder {
         val innerEnd: Int,
     )
 
+    private fun findTagOpenInRange(
+        text: String,
+        tagPrefix: String,
+        start: Int,
+        end: Int,
+    ): Int {
+        var cursor = start
+        while (cursor < end) {
+            val idx = text.indexOf(tagPrefix, cursor, ignoreCase = true)
+            if (idx < 0 || idx >= end) return -1
+            val after = idx + tagPrefix.length
+            if (after < end && (text[after] == '>' || text[after].isWhitespace())) {
+                return idx
+            }
+            cursor = after
+        }
+        return -1
+    }
+
+    private fun indexOfInRange(
+        text: String,
+        needle: String,
+        start: Int,
+        end: Int,
+    ): Int {
+        if (start >= end || needle.isEmpty()) return -1
+        val idx = text.indexOf(needle, start, ignoreCase = true)
+        return if (idx in start..(end - needle.length)) idx else -1
+    }
+
+    private fun lastIndexOfInRange(
+        text: String,
+        needle: String,
+        start: Int,
+        end: Int,
+    ): Int {
+        val maxStart = end - needle.length
+        if (start > maxStart || needle.isEmpty()) return -1
+        val idx = text.lastIndexOf(needle, maxStart, ignoreCase = true)
+        return if (idx >= start) idx else -1
+    }
+
+    private fun findUntrustedEnvelopeSpansInRange(
+        rawText: String,
+        rangeStart: Int,
+        rangeEnd: Int,
+    ): List<CurrentToolPayloadSpan> {
+        val spans = ArrayList<CurrentToolPayloadSpan>(2)
+        var cursor = rangeStart
+        while (cursor < rangeEnd) {
+            val envOpenStart = findTagOpenInRange(rawText, UNTRUSTED_OPEN_PREFIX, cursor, rangeEnd)
+            if (envOpenStart < 0) break
+            val envOpenEnd = rawText.indexOf('>', envOpenStart + UNTRUSTED_OPEN_PREFIX.length)
+            if (envOpenEnd < 0 || envOpenEnd >= rangeEnd) break
+            val firstClose = indexOfInRange(rawText, UNTRUSTED_CLOSE_TAG, envOpenEnd + 1, rangeEnd)
+            if (firstClose < 0) {
+                // Malformed/truncated envelope without closing tag: still preserve the
+                // `<untrusted_data ...>` opening header and any preceding metadata prefix.
+                spans.add(CurrentToolPayloadSpan(envOpenEnd + 1, rangeEnd))
+                break
+            }
+            val nextEnvOpen = findTagOpenInRange(
+                rawText,
+                UNTRUSTED_OPEN_PREFIX,
+                firstClose + UNTRUSTED_CLOSE_TAG.length,
+                rangeEnd,
+            )
+            val closeCeiling = if (nextEnvOpen >= 0) nextEnvOpen else rangeEnd
+            val realClose = lastIndexOfInRange(rawText, UNTRUSTED_CLOSE_TAG, envOpenEnd + 1, closeCeiling)
+            if (realClose > envOpenEnd) {
+                spans.add(CurrentToolPayloadSpan(envOpenEnd + 1, realClose))
+                cursor = realClose + UNTRUSTED_CLOSE_TAG.length
+            } else {
+                spans.add(CurrentToolPayloadSpan(envOpenEnd + 1, rangeEnd))
+                break
+            }
+        }
+        return spans
+    }
+
     private fun findCurrentToolPayloadSpans(rawText: String): List<CurrentToolPayloadSpan> {
-        if (rawText.contains(TOOL_RESPONSE_TAG_OPEN, ignoreCase = true)) {
+        val trimmedLeading = rawText.trimStart()
+        if (trimmedLeading.startsWith(TOOL_RESPONSE_TAG_OPEN, ignoreCase = true)) {
             val spans = ArrayList<CurrentToolPayloadSpan>(4)
             var cursor = 0
             while (cursor < rawText.length) {
-                val openStart = rawText.indexOf(TOOL_RESPONSE_TAG_OPEN, cursor, ignoreCase = true)
+                val openStart = findTagOpenInRange(rawText, TOOL_RESPONSE_TAG_OPEN, cursor, rawText.length)
                 if (openStart < 0) break
                 val openEnd = rawText.indexOf('>', openStart + TOOL_RESPONSE_TAG_OPEN.length)
                 if (openEnd < 0) break
-                val closeStart = rawText.indexOf(TOOL_RESPONSE_TAG_CLOSE, openEnd + 1, ignoreCase = true)
                 val bodyStart = openEnd + 1
-                val bodyEnd = if (closeStart >= 0) closeStart else rawText.length
-                val envOpenStart = rawText.indexOf(UNTRUSTED_OPEN_PREFIX, bodyStart, ignoreCase = true)
-                if (envOpenStart in bodyStart until bodyEnd) {
-                    val envOpenEnd = rawText.indexOf('>', envOpenStart + UNTRUSTED_OPEN_PREFIX.length)
-                    val envCloseStart = if (bodyEnd > 0) {
-                        rawText.lastIndexOf(UNTRUSTED_CLOSE_TAG, bodyEnd - 1, ignoreCase = true)
-                    } else {
-                        -1
-                    }
-                    if (envOpenEnd in envOpenStart until bodyEnd &&
-                        envCloseStart > envOpenEnd &&
-                        envCloseStart + UNTRUSTED_CLOSE_TAG.length <= bodyEnd
-                    ) {
-                        spans.add(CurrentToolPayloadSpan(envOpenEnd + 1, envCloseStart))
-                    } else {
-                        spans.add(CurrentToolPayloadSpan(bodyStart, bodyEnd))
-                    }
-                } else {
+                val firstCloseTool = rawText.indexOf(TOOL_RESPONSE_TAG_CLOSE, bodyStart, ignoreCase = true)
+                val envProbeEnd = if (firstCloseTool >= 0) firstCloseTool else rawText.length
+                val firstEnvOpen = findTagOpenInRange(rawText, UNTRUSTED_OPEN_PREFIX, bodyStart, envProbeEnd)
+
+                if (firstEnvOpen < 0) {
+                    val bodyEnd = if (firstCloseTool >= 0) firstCloseTool else rawText.length
                     spans.add(CurrentToolPayloadSpan(bodyStart, bodyEnd))
+                    cursor = if (firstCloseTool >= 0) firstCloseTool + TOOL_RESPONSE_TAG_CLOSE.length else rawText.length
+                    continue
                 }
-                cursor = if (closeStart >= 0) closeStart + TOOL_RESPONSE_TAG_CLOSE.length else rawText.length
+
+                // Locate `<untrusted_data>` envelope(s) BEFORE closing `</tool_response>` so a
+                // spoofed `</tool_response>` inside untrusted content cannot close the block early.
+                var envCursor = firstEnvOpen
+                var blockCloseTool = -1
+                while (envCursor < rawText.length) {
+                    val envOpenEnd = rawText.indexOf('>', envCursor + UNTRUSTED_OPEN_PREFIX.length)
+                    if (envOpenEnd < 0) {
+                        val fallbackEnd = if (firstCloseTool >= 0) firstCloseTool else rawText.length
+                        spans.add(CurrentToolPayloadSpan(bodyStart, fallbackEnd))
+                        blockCloseTool = firstCloseTool
+                        break
+                    }
+                    val firstEnvClose = rawText.indexOf(UNTRUSTED_CLOSE_TAG, envOpenEnd + 1, ignoreCase = true)
+                    if (firstEnvClose < 0) {
+                        // Missing `</untrusted_data>`: preserve `<untrusted_data ...>` header & prefix.
+                        val fallbackCloseTool = rawText.indexOf(
+                            TOOL_RESPONSE_TAG_CLOSE,
+                            envOpenEnd + 1,
+                            ignoreCase = true,
+                        )
+                        val spanEnd = if (fallbackCloseTool >= 0) fallbackCloseTool else rawText.length
+                        spans.add(CurrentToolPayloadSpan(envOpenEnd + 1, spanEnd))
+                        blockCloseTool = fallbackCloseTool
+                        break
+                    }
+
+                    val afterFirstEnvClose = firstEnvClose + UNTRUSTED_CLOSE_TAG.length
+                    var candidateCloseTool = rawText.indexOf(
+                        TOOL_RESPONSE_TAG_CLOSE,
+                        afterFirstEnvClose,
+                        ignoreCase = true,
+                    )
+                    // Defend against simultaneous spoofed `</untrusted_data>` + spoofed
+                    // `</tool_response>` inside the same envelope by advancing past any
+                    // `</tool_response>` that is followed by another `</untrusted_data>` with no
+                    // intervening new `<untrusted_data>` or `<tool_response>` opening tag.
+                    while (candidateCloseTool >= 0) {
+                        val afterCandidate = candidateCloseTool + TOOL_RESPONSE_TAG_CLOSE.length
+                        val laterEnvClose = rawText.indexOf(
+                            UNTRUSTED_CLOSE_TAG,
+                            afterCandidate,
+                            ignoreCase = true,
+                        )
+                        if (laterEnvClose < 0) break
+                        val interveningEnvOpen = findTagOpenInRange(
+                            rawText,
+                            UNTRUSTED_OPEN_PREFIX,
+                            afterCandidate,
+                            laterEnvClose,
+                        )
+                        val interveningToolOpen = findTagOpenInRange(
+                            rawText,
+                            TOOL_RESPONSE_TAG_OPEN,
+                            afterCandidate,
+                            laterEnvClose,
+                        )
+                        if (interveningEnvOpen >= 0 || interveningToolOpen >= 0) break
+                        candidateCloseTool = rawText.indexOf(
+                            TOOL_RESPONSE_TAG_CLOSE,
+                            laterEnvClose + UNTRUSTED_CLOSE_TAG.length,
+                            ignoreCase = true,
+                        )
+                    }
+
+                    val nextEnvOpen = findTagOpenInRange(
+                        rawText,
+                        UNTRUSTED_OPEN_PREFIX,
+                        afterFirstEnvClose,
+                        if (candidateCloseTool >= 0) candidateCloseTool else rawText.length,
+                    )
+                    if (nextEnvOpen >= 0) {
+                        // Another sequential `<untrusted_data>` envelope exists inside this same
+                        // `<tool_response>` block; bound the current envelope before `nextEnvOpen`.
+                        val realEnvClose = lastIndexOfInRange(
+                            rawText,
+                            UNTRUSTED_CLOSE_TAG,
+                            envOpenEnd + 1,
+                            nextEnvOpen,
+                        )
+                        spans.add(CurrentToolPayloadSpan(envOpenEnd + 1, realEnvClose))
+                        envCursor = nextEnvOpen
+                    } else {
+                        val closeCeiling = if (candidateCloseTool >= 0) candidateCloseTool else rawText.length
+                        val realEnvClose = lastIndexOfInRange(
+                            rawText,
+                            UNTRUSTED_CLOSE_TAG,
+                            envOpenEnd + 1,
+                            closeCeiling,
+                        )
+                        spans.add(CurrentToolPayloadSpan(envOpenEnd + 1, realEnvClose))
+                        blockCloseTool = candidateCloseTool
+                        break
+                    }
+                }
+                cursor = if (blockCloseTool >= 0) blockCloseTool + TOOL_RESPONSE_TAG_CLOSE.length else rawText.length
             }
             if (spans.isNotEmpty()) return spans
         }
-        val envOpenStart = rawText.indexOf(UNTRUSTED_OPEN_PREFIX, ignoreCase = true)
-        if (envOpenStart >= 0) {
-            val envOpenEnd = rawText.indexOf('>', envOpenStart + UNTRUSTED_OPEN_PREFIX.length)
-            val envCloseStart = rawText.lastIndexOf(UNTRUSTED_CLOSE_TAG, ignoreCase = true)
-            if (envOpenEnd > envOpenStart && envCloseStart > envOpenEnd) {
-                return listOf(CurrentToolPayloadSpan(envOpenEnd + 1, envCloseStart))
-            }
-        }
-        return emptyList()
+        return findUntrustedEnvelopeSpansInRange(rawText, 0, rawText.length)
     }
 
     private fun rebuildWithSpanReplacements(
