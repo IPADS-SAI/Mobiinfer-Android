@@ -72,6 +72,8 @@ class DiffLine:
     path: str
     line_no: int
     text: str
+    # For deletions, line_no is the line just before the gap in the new file.
+    deleted: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -171,18 +173,27 @@ def _parse_xml_start_tags(text: str) -> List[XmlStartTag]:
 
 
 def parse_added_diff_lines(diff_text: str) -> List[DiffLine]:
-    """Return added lines with their path and line number in the new file."""
+    """Return added lines and deletion boundaries in new-file coordinates."""
 
     result: List[DiffLine] = []
+    old_path: Optional[str] = None
     current_path: Optional[str] = None
     new_line = 0
     for line in diff_text.splitlines():
-        if line.startswith("+++ b/"):
-            current_path = line[6:]
+        if line.startswith("diff --git "):
+            old_path = current_path = None
+            continue
+        if line.startswith("--- "):
+            old_path = line[6:].split("\t", 1)[0] if line.startswith("--- a/") else None
+            current_path = None
+            continue
+        if line.startswith("+++ "):
+            current_path = line[6:].split("\t", 1)[0] if line.startswith("+++ b/") else old_path
             continue
         hunk = HUNK_RE.match(line)
         if hunk:
-            new_line = int(hunk.group(1))
+            # A zero-length hunk names the line preceding the deletion.
+            new_line = int(hunk.group(1)) + int(hunk.group(2) == "0")
             continue
         if current_path is None or not line:
             continue
@@ -190,6 +201,8 @@ def parse_added_diff_lines(diff_text: str) -> List[DiffLine]:
         if prefix == "+":
             result.append(DiffLine(current_path, new_line, line[1:]))
             new_line += 1
+        elif prefix == "-":
+            result.append(DiffLine(current_path, new_line - 1, line[1:], deleted=True))
         elif prefix == " ":
             new_line += 1
     return result
@@ -199,8 +212,11 @@ def changed_paths(diff_lines: Iterable[DiffLine]) -> Set[str]:
     return {line.path for line in diff_lines}
 
 
-def _line_is_touched(line: int, touched_lines: Set[int], start: int, end: int) -> bool:
-    return line in touched_lines or any(start <= touched <= end for touched in touched_lines)
+def _tag_is_touched(tag: XmlStartTag, added: Set[int], deleted_after: Optional[Set[int]]) -> bool:
+    # A gap only touches a start tag if it falls strictly between its lines.
+    return any(tag.start_line <= line <= tag.end_line for line in added) or any(
+        tag.start_line <= line < tag.end_line for line in deleted_after or ()
+    )
 
 
 def _android_attr(attrs: Dict[str, str], name: str) -> Optional[str]:
@@ -236,10 +252,11 @@ def check_touch_targets_in_text(
     rel_path: str,
     text: str,
     touched_lines: Set[int],
+    deleted_after: Optional[Set[int]] = None,
 ) -> List[Violation]:
     violations: List[Violation] = []
     for tag in _parse_xml_start_tags(text):
-        if not _line_is_touched(tag.start_line, touched_lines, tag.start_line, tag.end_line):
+        if not _tag_is_touched(tag, touched_lines, deleted_after):
             continue
         if not _is_clickable(tag.name, tag.attrs):
             continue
@@ -248,6 +265,13 @@ def check_touch_targets_in_text(
         height = _dp_value(_android_attr(tag.attrs, "layout_height"))
         min_width = _dp_value(_android_attr(tag.attrs, "minWidth"))
         min_height = _dp_value(_android_attr(tag.attrs, "minHeight"))
+        weight = _android_attr(tag.attrs, "layout_weight") or ""
+        weighted = bool(re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", weight) and float(weight) > 0)
+        # A weighted 0dp dimension is assigned by the parent at layout time.
+        if weighted and width == 0:
+            width = None
+        if weighted and height == 0:
+            height = None
         missing_protection: List[str] = []
         if width is not None and width < 48 and (min_width is None or min_width < 48):
             missing_protection.append(f"width={width:g}dp")
@@ -293,9 +317,10 @@ def check_literals_and_descriptions(
     rel_path: str,
     text: str,
     touched_lines: Set[int],
+    deleted_after: Optional[Set[int]] = None,
 ) -> List[Violation]:
     violations: List[Violation] = []
-    path_kind = "layout" if "/res/layout/" in f"/{rel_path}" else "drawable"
+    path_kind = "layout" if _ui_resource_path(rel_path, "layout") else "drawable"
     for line_no, line in enumerate(text.splitlines(), 1):
         if line_no not in touched_lines:
             continue
@@ -312,7 +337,7 @@ def check_literals_and_descriptions(
                 )
 
     for tag in _parse_xml_start_tags(text):
-        if not _line_is_touched(tag.start_line, touched_lines, tag.start_line, tag.end_line):
+        if not _tag_is_touched(tag, touched_lines, deleted_after):
             continue
         local_name = _local_tag_name(tag.name)
         image_needs_description = local_name == "ImageButton" or (
@@ -513,7 +538,11 @@ def _parse_string_directory(directory: Path, repo_root: Path) -> Tuple[Set[str],
     return keys, violations
 
 
-def check_string_key_parity(repo_root: Path, only_source_sets: Optional[Set[Path]] = None) -> List[Violation]:
+def check_string_key_parity(
+    repo_root: Path,
+    only_source_sets: Optional[Set[Path]] = None,
+    changed_locales: Optional[Set[Path]] = None,
+) -> List[Violation]:
     violations: List[Violation] = []
     resource_dirs = _resource_dirs(repo_root)
     if only_source_sets is not None:
@@ -521,11 +550,10 @@ def check_string_key_parity(repo_root: Path, only_source_sets: Optional[Set[Path
     for res_dir in resource_dirs:
         base_dir = res_dir / "values"
         base_files = _string_files(base_dir)
-        locale_dirs = sorted(
-            path
-            for path in res_dir.glob("values-*")
-            if path.is_dir() and _string_files(path)
-        )
+        locale_dirs = {path for path in res_dir.glob("values-*") if path.is_dir() and _string_files(path)}
+        # A deleted last translation file no longer appears in the directory scan.
+        if base_files and changed_locales:
+            locale_dirs.update(path for path in changed_locales if path.parent == res_dir)
         if not base_files and locale_dirs:
             violations.append(
                 Violation("strings_key_parity", _relative_path(res_dir, repo_root), "locale strings exist without values/ strings")
@@ -535,7 +563,7 @@ def check_string_key_parity(repo_root: Path, only_source_sets: Optional[Set[Path
             continue
         base_keys, base_violations = _parse_string_directory(base_dir, repo_root)
         violations.extend(base_violations)
-        for locale_dir in locale_dirs:
+        for locale_dir in sorted(locale_dirs):
             locale_keys, locale_violations = _parse_string_directory(locale_dir, repo_root)
             violations.extend(locale_violations)
             missing = sorted(base_keys - locale_keys)
@@ -560,15 +588,18 @@ def _read_file(repo_root: Path, rel_path: str) -> Optional[str]:
 
 
 def _ui_resource_path(path: str, kind: str) -> bool:
-    return f"/res/{kind}/" in f"/{path}" and path.endswith(".xml")
+    directory = Path(path).parent
+    return directory.parent.name == "res" and directory.name.split("-", 1)[0] == kind and path.endswith(".xml")
 
 
 def run_diff_ratchet(repo_root: Path, diff_lines: Sequence[DiffLine]) -> List[Violation]:
     violations: List[Violation] = []
     paths = changed_paths(diff_lines)
     touched_by_path: Dict[str, Set[int]] = {}
+    deleted_by_path: Dict[str, Set[int]] = {}
     for line in diff_lines:
-        touched_by_path.setdefault(line.path, set()).add(line.line_no)
+        target = deleted_by_path if line.deleted else touched_by_path
+        target.setdefault(line.path, set()).add(line.line_no)
 
     affected_source_sets: Set[Path] = set()
     contrast_changed = False
@@ -591,17 +622,23 @@ def run_diff_ratchet(repo_root: Path, diff_lines: Sequence[DiffLine]) -> List[Vi
         text = _read_file(repo_root, path)
         if text is None:
             continue
-        touched = touched_by_path[path]
+        touched = touched_by_path.get(path, set())
+        deleted = deleted_by_path.get(path)
         if _ui_resource_path(path, "layout"):
-            violations.extend(check_touch_targets_in_text(repo_root, path, text, touched))
-            violations.extend(check_literals_and_descriptions(repo_root, path, text, touched))
+            violations.extend(check_touch_targets_in_text(repo_root, path, text, touched, deleted))
+            violations.extend(check_literals_and_descriptions(repo_root, path, text, touched, deleted))
         elif _ui_resource_path(path, "drawable"):
-            violations.extend(check_literals_and_descriptions(repo_root, path, text, touched))
+            violations.extend(check_literals_and_descriptions(repo_root, path, text, touched, deleted))
 
     if contrast_changed:
         violations.extend(check_contrast(repo_root))
-    if any("/values" in f"/{path}" and path.endswith(".xml") and Path(path).name.startswith("strings") for path in paths):
-        violations.extend(check_string_key_parity(repo_root, affected_source_sets))
+    string_dirs = {
+        (repo_root / path).parent for path in paths
+        if _ui_resource_path(path, "values") and Path(path).name.startswith("strings")
+    }
+    if string_dirs:
+        locales = {path for path in string_dirs if path.name.startswith("values-")}
+        violations.extend(check_string_key_parity(repo_root, affected_source_sets, locales))
     return violations
 
 
@@ -626,7 +663,9 @@ def run_all(repo_root: Path) -> List[Violation]:
     violations.extend(check_string_key_parity(repo_root))
     for res_dir in _resource_dirs(repo_root):
         for kind in ("layout", "drawable"):
-            for path in sorted((res_dir / kind).glob("*.xml")) if (res_dir / kind).is_dir() else []:
+            for path in sorted(res_dir.glob(f"{kind}*/*.xml")):
+                if not _ui_resource_path(str(path), kind):
+                    continue
                 relative = _relative_path(path, repo_root)
                 text = path.read_text(encoding="utf-8", errors="replace")
                 touched = set(range(1, len(text.splitlines()) + 1))

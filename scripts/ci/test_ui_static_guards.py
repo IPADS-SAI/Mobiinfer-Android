@@ -223,6 +223,48 @@ class TouchAndAccessibilityTests(unittest.TestCase):
 
 
 class DiffRatchetTests(unittest.TestCase):
+    def test_attribute_deletion_touches_only_the_tag_spanning_the_gap(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            path = "Android-App/MobiInfer-Android/app/src/main/res/layout/example.xml"
+            _write(root, path, '<ImageButton android:tint="#fff"\n    android:layout_width="48dp" />\n<ImageButton />\n')
+            diff = f'--- a/{path}\n+++ b/{path}\n@@ -2 +1,0 @@\n-    android:contentDescription="@string/play"\n'
+            violations = guards.run_diff_ratchet(root, guards.parse_added_diff_lines(diff))
+            self.assertEqual([(v.rule, v.location) for v in violations], [("image_content_description", f"{path}:1")])
+
+    def test_deleted_sibling_does_not_touch_either_adjacent_tag(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            path = "Android-App/MobiInfer-Android/app/src/main/res/layout/example.xml"
+            _write(root, path, '<ImageButton />\n<ImageButton />\n')
+            diff = f'--- a/{path}\n+++ b/{path}\n@@ -2 +1,0 @@\n-<TextView />\n'
+            self.assertEqual(guards.run_diff_ratchet(root, guards.parse_added_diff_lines(diff)), [])
+
+    def test_qualified_resources_are_checked_in_both_modes(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            _clean_repo(root)
+            layout = "Android-App/MobiInfer-Android/app/src/main/res/layout-land/example.xml"
+            drawable = "Android-App/MobiInfer-Android/app/src/main/res/drawable-night/logo.xml"
+            button = '<ImageButton android:layout_width="36dp" />'
+            fill = '<path android:fillColor="#fff" />'
+            _write(root, layout, button)
+            _write(root, drawable, fill)
+            actual = guards.run_diff_ratchet(root, guards.parse_added_diff_lines(_diff(layout, [button]) + _diff(drawable, [fill])))
+            expected = {"touch_target_min_48dp", "image_content_description", "hardcoded_black_white_literal"}
+            self.assertEqual({v.rule for v in actual}, expected)
+            self.assertEqual({v.rule for v in guards.run_all(root)}, expected)
+
+    def test_weighted_zero_dimension_is_dynamic_but_small_fixed_dimension_is_checked(self) -> None:
+        text = '<Button android:layout_width="0dp" android:layout_weight="1" android:layout_height="36dp" />'
+        failures = guards.check_touch_targets_in_text(Path("."), "layout/example.xml", text, {1})
+        self.assertEqual(len(failures), 1)
+        self.assertIn("height=36dp", failures[0].message)
+        self.assertNotIn("width=0dp", failures[0].message)
+        fixed = text.replace('layout_weight="1"', 'layout_weight="0"')
+        self.assertIn("width=0dp", guards.check_touch_targets_in_text(Path("."), "layout/example.xml", fixed, {1})[0].message)
+
+
     def test_added_layout_is_checked_for_touch_and_accessibility(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -287,6 +329,29 @@ class DiffRatchetTests(unittest.TestCase):
 
 
 class StringParityTests(unittest.TestCase):
+    def test_pure_deletion_of_one_translated_key_runs_parity(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            _clean_repo(root)
+            path = "Android-App/MobiInfer-Android/app/src/main/res/values-en/strings.xml"
+            _write(root, path, '<resources>\n    <string name="app_name">MobiInfer</string>\n</resources>\n')
+            diff = f'--- a/{path}\n+++ b/{path}\n@@ -3 +2,0 @@\n-    <string name="welcome">Welcome</string>\n'
+            failures = guards.run_diff_ratchet(root, guards.parse_added_diff_lines(diff))
+            self.assertEqual([v.rule for v in failures], ["strings_key_parity"])
+            self.assertIn("welcome", failures[0].message)
+
+    def test_removed_locale_file_uses_its_old_path_even_after_another_diff(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            _clean_repo(root)
+            path = "Android-App/MobiInfer-Android/app/src/main/res/values-en/strings.xml"
+            (root / path).unlink()
+            diff = _diff("unrelated.txt", ["ok"]) + f'--- a/{path}\n+++ /dev/null\n@@ -1 +0,0 @@\n-<resources />\n'
+            failures = guards.run_diff_ratchet(root, guards.parse_added_diff_lines(diff))
+            self.assertEqual([v.rule for v in failures], ["strings_key_parity"])
+            self.assertIn("values-en", failures[0].location)
+
+
     def test_merged_string_files_have_exact_key_parity(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
