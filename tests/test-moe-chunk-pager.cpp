@@ -2846,6 +2846,38 @@ int main() {
             CHECK(plan.decision.v == chunk_pager::verdict::hold);
             CHECK(plan.motion == paging_motion::hold);
         }
+
+        // 6) Urgent pre-allocation caller (need_mb > 0) at avail above low_mb and above
+        //    explicit GROW_HIGH_MB=1600 (e.g. avail=1950 < high_mb+need_mb=3368) with
+        //    prealloc=true must NOT grow/restore MoE chunks right before mmproj loads
+        //    (both non-pool and pool modes).
+        for (bool pool_mode : { false, true }) {
+            auto in = make_input(pool_mode);
+            in.avail_kb = 1950LL * 1024;
+            in.low_mb = 1876;
+            in.high_mb = 2388;
+            in.need_mb = 980;
+            in.grow_high_explicit = true;
+            in.prealloc = true;
+            const auto plan = decide_paging_pressure(in);
+            CHECK(!plan.restore_watermark_ok);
+            CHECK(plan.motion == paging_motion::hold);
+            CHECK(!paging_motion_restores(plan.motion));
+        }
+        // Contrast: steady-state (need_mb == 0) with explicit GROW_HIGH_MB=1600 at
+        // avail=1950 MiB still honors explicit 1600 MiB and permits restore.
+        for (bool pool_mode : { false, true }) {
+            auto in = make_input(pool_mode);
+            in.avail_kb = 1950LL * 1024;
+            in.low_mb = 1200;
+            in.high_mb = 2388;
+            in.need_mb = 0;
+            in.grow_high_explicit = true;
+            in.prealloc = true;
+            const auto plan = decide_paging_pressure(in);
+            CHECK(plan.restore_watermark_ok);
+            CHECK(paging_motion_restores(plan.motion));
+        }
     }
 
     std::fprintf(stderr, "MOE-CHUNK-PAGER %s (%d failure(s))\n",

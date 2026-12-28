@@ -2256,6 +2256,7 @@ static void test_speculative_priority_kv_restore_and_reset_unpinned(const std::s
             int32_t full_budget = 220;
             int32_t base_total = 120;
             llama_moe::pressure_gate_state gate;
+            int step_calls = 0;
             int shrink_calls = 0;
         } sim;
         // Simulate an active release cooldown left behind by a recent routine poll.
@@ -2266,6 +2267,7 @@ static void test_speculative_priority_kv_restore_and_reset_unpinned(const std::s
         urg_del.is_shrunk = [&]() { return sim.resident < sim.full_budget; };
         urg_del.slots     = [&]() { return std::make_pair(sim.resident, sim.full_budget); };
         urg_del.step      = [&](int32_t low_mb, int32_t high_mb, int32_t need_mb, int32_t cooldown_ms) -> int64_t {
+            ++sim.step_calls;
             const long avail_kb = std::strtol(std::getenv("LLAMA_MOE_TEST_MEMAVAIL_KB"), nullptr, 10);
             const int64_t now_us = std::strtoll(std::getenv("LLAMA_MOE_TEST_NOW_MS"), nullptr, 10) * 1000LL;
             llama_moe::paging_pressure_input in;
@@ -2315,28 +2317,39 @@ static void test_speculative_priority_kv_restore_and_reset_unpinned(const std::s
         };
         ctx_urg->set_moe_pressure_test_delegate(urg_del);
 
-        // Steady-state poll at avail=1272 MiB (SHRINK_LOW_MB=1200, need_mb=0): must NOT shrink or offload KV.
+        // 1) Routine steady-state poll at avail=1272 MiB (low_mb=1200, high_mb=1600, need_mb=0):
+        //    stays in the hysteresis band (Tier-3 delegate not even called), no shrink, no KV offload.
         setenv("LLAMA_MOE_TEST_MEMAVAIL_KB", std::to_string(1272L * 1024L).c_str(), 1);
         setenv("LLAMA_MOE_TEST_NOW_MS", "1500", 1);
         const int64_t rc_steady = llama_moe_pressure_step(ctx_urg.get(), 1200, 1600, 0, 500);
-        check(rc_steady == 0 && sim.resident == 200 && sim.shrink_calls == 0 &&
+        check(rc_steady == 0 && sim.step_calls == 0 && sim.resident == 200 && sim.shrink_calls == 0 &&
               llama_context_get_pressure_stats(ctx_urg.get()).kv_offload_mode == LLAMA_KV_OFFLOAD_MODE_NONE,
-              "Test 17D steady-state poll respects SHRINK_LOW_MB=1200 at avail=1272 MiB");
+              "Test 17D steady-state poll holds in hysteresis at avail=1272 MiB");
 
-        // Urgent lazy-mmproj pre-load reclaim at avail=1272 MiB inside active release cooldown (1500ms < 2000ms):
-        // must bypass cooldown, raise effective threshold to 1876 MiB, cover the 604 MiB deficit via MoE shrink,
-        // and keep KV resident (mode == NONE, NOT Flash KV Streaming)!
+        // 2) Urgent lazy-mmproj pre-load reclaim at avail=1272 MiB inside active release cooldown (1500ms < 2000ms):
+        //    must invoke Tier-3 delegate, bypass cooldown, raise effective threshold to 1876 MiB, cover the 604 MiB
+        //    deficit via MoE shrink, and keep KV resident (mode == NONE, NOT Flash KV Streaming)!
         const int64_t rc_urgent = llama_moe_pressure_step(ctx_urg.get(), 1876, 2388, 980, 0);
         const auto st_urgent = llama_context_get_pressure_stats(ctx_urg.get());
         const size_t expected_deficit = (size_t) (1876 - 1272) * 1024ULL * 1024ULL;
-        check(rc_urgent >= (int64_t) expected_deficit && sim.shrink_calls == 1 && sim.resident < 200,
-              "Test 17D urgent reclaim shrunk MoE chunks covering the 604 MiB deficit");
+        check(rc_urgent >= (int64_t) expected_deficit && sim.step_calls == 1 && sim.shrink_calls == 1 &&
+              sim.resident < 200,
+              "Test 17D urgent reclaim invoked delegate and shrunk MoE chunks covering the 604 MiB deficit");
         check(st_urgent.pressure_tier == LLAMA_PRESSURE_TIER_MOE_EXPERT_SHRINK &&
               st_urgent.kv_offload_mode == LLAMA_KV_OFFLOAD_MODE_NONE,
               "Test 17D urgent reclaim kept KV resident (did NOT fall into Flash KV Streaming)");
         // Prior later cooldown deadline must not have been rewound by cooldown_ms=0.
         check(sim.gate.next_release_us == 2'000'000 && sim.gate.next_restore_us == 2'000'000,
               "Test 17D urgent zero-cooldown bypass preserved prior cooldown deadlines");
+
+        // 3) Contrast: non-urgent call with elevated low_mb=1876 but need_mb=0 after cooldown expiry (2500ms):
+        //    actually invokes urg_del.step (step_calls == 2), where decide_paging_pressure() still respects
+        //    explicit SHRINK_LOW_MB=1200 and does NOT shrink MoE chunks (resident unchanged, shrink_calls stays 1).
+        const int32_t resident_after_urgent = sim.resident;
+        setenv("LLAMA_MOE_TEST_NOW_MS", "2500", 1);
+        (void) llama_moe_pressure_step(ctx_urg.get(), 1876, 2388, 0, 500);
+        check(sim.step_calls == 2 && sim.shrink_calls == 1 && sim.resident == resident_after_urgent,
+              "Test 17D steady-state need_mb==0 inside Tier-3 delegate still respects explicit SHRINK_LOW_MB=1200");
     }
 
     ctx.reset();

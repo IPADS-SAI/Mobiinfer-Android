@@ -657,11 +657,34 @@ void run_nonpaging_urgent_cooldown_bypass(const char * model_path, const char * 
           "urgent-bypass zero cooldown without need_mb should hold during cooldown");
 
     // Urgent call (cooldown_ms == 0 && need_mb > 0) at t=1200ms bypasses active cooldown.
-    const PressureCall c4 = { "urgent_cooldown_bypass", 1200, 999L * 1024, 1876, 2388, 980, 0 };
+    // Use 1 MiB deficit (1875 < 1876) so one active layer remains for the post-cooldown check below.
+    const PressureCall c4 = { "urgent_cooldown_bypass", 1200, 1875L * 1024, 1876, 2388, 980, 0 };
     StepResult r4 = run_logged(ctx.get(), n_layers, "nonpaging-urgent", c4, "urgent_cooldown_bypass");
     CHECK(r4.rc > 0 && r4.snap.window_bytes < r1.snap.window_bytes,
           "urgent-bypass did not reclaim during active release cooldown rc=%lld",
           (long long) r4.rc);
+
+    // Post-urgent routine call at t=1300ms (< 1500ms) must still hold: urgent c4 must NOT
+    // have rewound pressure_next_release_us (nor pressure_next_restore_us).
+    const PressureCall c5 = { "post_urgent_cooldown_preserved", 1300, 999L * 1024, kLowMb, kHighMb, 0, kCooldownMs };
+    StepResult r5 = run_logged(ctx.get(), n_layers, "nonpaging-urgent", c5, "post_urgent_cooldown_preserved");
+    CHECK(r5.rc == 0 && same_snapshot(r5.snap, r4.snap),
+          "urgent-bypass rewound pressure_next_release_us before 1500ms rc=%lld",
+          (long long) r5.rc);
+
+    const PressureCall c5_hi = { "post_urgent_restore_cooldown_preserved", 1350, 4000L * 1024, kLowMb, kHighMb, 0, kCooldownMs };
+    StepResult r5_hi = run_logged(ctx.get(), n_layers, "nonpaging-urgent", c5_hi, "post_urgent_restore_cooldown_preserved");
+    CHECK(r5_hi.rc == 0 && same_snapshot(r5_hi.snap, r4.snap),
+          "urgent-bypass rewound pressure_next_restore_us before 1500ms rc=%lld",
+          (long long) r5_hi.rc);
+
+    // At t=1500ms (exact unrewound cooldown expiry), a routine release succeeds on the remaining layer,
+    // proving c5 was held by the preserved 1500ms deadline rather than exhaustion.
+    const PressureCall c6 = { "routine_release_after_preserved_cooldown", 1500, 999L * 1024, kLowMb, kHighMb, 0, kCooldownMs };
+    StepResult r6 = run_logged(ctx.get(), n_layers, "nonpaging-urgent", c6, "routine_release_after_preserved_cooldown");
+    CHECK(r6.rc > 0 && r6.snap.window_bytes < r4.snap.window_bytes,
+          "urgent-bypass post-cooldown routine release failed at t=1500ms rc=%lld",
+          (long long) r6.rc);
 }
 
 void run_global_pool(const char * model_path, const char * experts_path, ggml_backend_dev_t * devices = nullptr) {

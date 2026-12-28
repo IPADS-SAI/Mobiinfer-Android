@@ -144,10 +144,11 @@ inline paging_pressure_plan decide_paging_pressure(const paging_pressure_input &
     }
     out.decision = chunk_pager::decide(di, out.wm);
     out.low_eff_kb = std::max(out.wm.shrink_low_kb, di.override_low_kb);
-    const int32_t eff_high_mb = in.grow_high_explicit
+    const bool explicit_steady_grow = in.grow_high_explicit && in.need_mb <= 0;
+    const int32_t eff_high_mb = explicit_steady_grow
             ? (int32_t) (out.wm.grow_high_kb / 1024)
             : in.high_mb;
-    const int32_t eff_need_mb = in.grow_high_explicit ? 0 : in.need_mb;
+    const int32_t eff_need_mb = explicit_steady_grow ? 0 : in.need_mb;
     out.restore_watermark_ok = pressure_restore_watermark_ok(
             in.avail_kb, out.wm.grow_high_kb, eff_high_mb, eff_need_mb,
             (int64_t) ((in.chunk_bytes + 1023) / 1024));
