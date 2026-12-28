@@ -607,6 +607,158 @@ int main() {
             }
             opt_opfusion = 1;
         }
+
+        // Single-pass compact_mask BLOCK_PICK fusion contract tests (64K / 128K / 256K / 512K)
+        // mirroring build_attn_qsa()'s compact_bp loop: slice views of qsa_block_pick_idx at t0 > 0,
+        // 1-row resident zero_mask_row, dead REPEAT templates expanded strictly between tk_s and
+        // FILL(-inf)/FILL(0)/SET_ROWS/ADD_INPLACE, and real SM8850 7.5 MiB VTCM budget.
+        {
+            struct compact_bp_case {
+                const char * name;
+                int64_t      n_kv;
+                int64_t      r;
+                int64_t      width;
+                int64_t      n_tps;
+                int64_t      t0;
+                int64_t      s_len;
+                size_t       vtcm_size;
+                bool         expect_block_pick;
+            };
+            const size_t sm8850_vtcm = 7u * 1024u * 1024u + 512u * 1024u; // 7.5 MiB
+            const compact_bp_case compact_cases[] = {
+                { "compact_bp_32k_tail_s512_7m5", 34048,  4, 2051, 959,  512, 447, sm8850_vtcm, true },
+                { "compact_bp_64k_s512_7m5",      65536,  4, 2051, 1024, 512, 512, sm8850_vtcm, true },
+                { "compact_bp_128k_s256_7m5",     131072, 4, 2051, 1024, 256, 256, sm8850_vtcm, true },
+                { "compact_bp_256k_s128_7m5",     262144, 4, 2051, 1024, 128, 128, sm8850_vtcm, true },
+                { "compact_bp_512k_s64_7m5",      524288, 4, 2051, 1024, 64,  64,  sm8850_vtcm, true },
+            };
+
+            for (const auto & cc : compact_cases) {
+                ggml_hexagon_session sess;
+                sess.vtcm_size  = cc.vtcm_size;
+                sess.n_hvx      = 8;
+                sess.mdev_count = 1;
+                opt_opfusion    = 1;
+
+                ggml_init_params gp = { 4u * 1024u * 1024u, nullptr, true };
+                ggml_context * ctx = ggml_init(gp);
+                ggml_cgraph * gf = ggml_new_graph_custom(ctx, 256, false);
+
+                const int64_t n_blocks = (cc.n_kv + cc.r - 1) / cc.r;
+                const int64_t k_blk    = (cc.width + cc.r - 1) / cc.r + 1;
+
+                ggml_tensor * sc_in         = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_blocks, cc.s_len, 1);
+                ggml_tensor * blk_cells     = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, cc.r * n_blocks, 1);
+                ggml_tensor * pick_idx_full = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, cc.width, cc.n_tps);
+                ggml_tensor * zero_f32      = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, 1, 1, 1);
+                ggml_tensor * zero_mask_row = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, cc.n_kv, 1, 1, 1);
+                ggml_set_name(pick_idx_full, "qsa_block_pick_idx");
+                ggml_set_input(sc_in);
+                ggml_set_input(blk_cells);
+                ggml_set_input(pick_idx_full);
+                ggml_set_input(zero_f32);
+                ggml_set_input(zero_mask_row);
+
+                // Assign non-overlapping mock addresses for overlap checks without allocating >200 MiB.
+                uintptr_t next_addr = 0x10000000ULL;
+                auto assign_addr = [&](ggml_tensor * t) {
+                    t->data = (void *) next_addr;
+                    next_addr += (ggml_nbytes(t) + 4095u) & ~(size_t) 4095u;
+                };
+                assign_addr(sc_in);
+                assign_addr(blk_cells);
+                assign_addr(pick_idx_full);
+                assign_addr(zero_f32);
+                assign_addr(zero_mask_row);
+
+                ggml_tensor * top_blk        = ggml_top_k(ctx, sc_in, (int) k_blk);
+                ggml_tensor * sc_3d          = ggml_reshape_3d(ctx, sc_in, 1, n_blocks, cc.s_len);
+                ggml_tensor * top_blk_2d     = ggml_reshape_2d(ctx, top_blk, k_blk, cc.s_len);
+                ggml_tensor * top_scores     = ggml_get_rows(ctx, sc_3d, top_blk_2d);
+                top_scores                   = ggml_reshape_2d(ctx, top_scores, k_blk, cc.s_len);
+                ggml_tensor * order          = ggml_argsort(ctx, top_scores, GGML_SORT_ORDER_DESC);
+                ggml_tensor * top_blk_3d     = ggml_reshape_3d(ctx, top_blk, 1, k_blk, cc.s_len);
+                ggml_tensor * top_blk_sorted = ggml_get_rows(ctx, top_blk_3d, order);
+                top_blk_sorted               = ggml_reshape_1d(ctx, top_blk_sorted, k_blk * cc.s_len);
+                ggml_tensor * blk_cells_2d   = ggml_reshape_2d(ctx, blk_cells, cc.r, n_blocks);
+                ggml_tensor * cand_cells     = ggml_get_rows(ctx, blk_cells_2d, top_blk_sorted);
+                cand_cells                   = ggml_reshape_3d(ctx, cand_cells, 1, k_blk * cc.r, cc.s_len);
+                ggml_tensor * pick_s         = ggml_view_2d(ctx, pick_idx_full, cc.width, cc.s_len,
+                                                            pick_idx_full->nb[1], (size_t) cc.t0 * pick_idx_full->nb[1]);
+                ggml_tensor * tk_s           = ggml_get_rows(ctx, cand_cells, pick_s);
+                tk_s                         = ggml_reshape_3d(ctx, tk_s, cc.width, cc.s_len, 1);
+
+                ggml_tensor * tmpl_s         = ggml_repeat_4d(ctx, zero_mask_row, cc.n_kv, cc.s_len, 1, 1);
+                ggml_tensor * zeros_base     = ggml_repeat_4d(ctx, zero_f32, 1, cc.width, cc.s_len, 1);
+                ggml_build_forward_expand(gf, tk_s);
+                ggml_build_forward_expand(gf, tmpl_s);
+                ggml_build_forward_expand(gf, zeros_base);
+
+                ggml_tensor * kq_mask_all    = ggml_fill(ctx, tmpl_s, -INFINITY);
+                kq_mask_all                  = ggml_view_4d(ctx, kq_mask_all, 1, kq_mask_all->ne[0], kq_mask_all->ne[1], 1,
+                                                            kq_mask_all->nb[0], kq_mask_all->nb[1], kq_mask_all->nb[2], 0);
+                ggml_tensor * top_k_3d       = ggml_view_4d(ctx, tk_s, cc.width, cc.s_len, 1, 1,
+                                                            tk_s->nb[1], (size_t) cc.s_len * tk_s->nb[1],
+                                                            (size_t) cc.s_len * tk_s->nb[1], 0);
+                ggml_tensor * zeros          = ggml_fill(ctx, zeros_base, 0.0f);
+                ggml_tensor * kq_mask_top_k  = ggml_set_rows(ctx, kq_mask_all, zeros, top_k_3d);
+                kq_mask_top_k                = ggml_view_4d(ctx, kq_mask_top_k, kq_mask_top_k->ne[1], kq_mask_top_k->ne[2], 1, 1,
+                                                            kq_mask_top_k->nb[2], kq_mask_top_k->nb[3], kq_mask_top_k->nb[3], 0);
+                ggml_tensor * out            = ggml_add_inplace(ctx, kq_mask_top_k, zero_mask_row);
+                ggml_build_forward_expand(gf, out);
+
+                for (int i = 0; i < gf->n_nodes; ++i) {
+                    ggml_tensor * node = gf->nodes[i];
+                    if (ggml_op_is_empty(node->op) || ggml_is_empty(node)) continue;
+                    if (node->view_src == nullptr) {
+                        assign_addr(node);
+                    } else {
+                        node->data = (void *) ((uintptr_t) node->view_src->data + node->view_offs);
+                    }
+                }
+
+                htp_fusion_tag_graph(gf);
+
+                std::vector<htp_opnode> batch;
+                std::vector<uint32_t>   flags;
+                bool fused_fired = false;
+                for (int i = 0; i < gf->n_nodes; ++i) {
+                    ggml_tensor * node = gf->nodes[i];
+                    if (ggml_op_is_empty(node->op) || ggml_is_empty(node)) continue;
+                    htp_op_code opc = htp_op_remap(node);
+                    if (opc == HTP_OP_INVALID) continue;
+                    htp_opnode op(opc, node);
+                    htp_kparams_solve(&sess, op);
+                    batch.push_back(op);
+                    flags.push_back(0u);
+                    if (op.opcode == HTP_OP_ADD && batch.size() >= 4) {
+                        const unsigned int start = batch.size() > 12u ? (unsigned int) (batch.size() - 12u) : 0u;
+                        unsigned int sub_n = (unsigned int) (batch.size() - start);
+                        if (htp_fusion_try_fuse_top_k_mask(&sess, &batch[start], sub_n, &flags[start])) {
+                            batch.resize(start + sub_n);
+                            flags.resize(start + sub_n);
+                            fused_fired = true;
+                        }
+                    }
+                }
+
+                check(fused_fired, cc.name);
+                if (fused_fired) {
+                    const auto & fop = batch.back();
+                    const auto * kp  = fop.kparams<htp_top_k_mask_kernel_params>();
+                    const bool got_bp  = (kp->flags & HTP_TOP_K_MASK_BLOCK_PICK) != 0;
+                    const bool got_res = (kp->flags & HTP_TOP_K_MASK_MASK_RESIDENT) != 0;
+                    check(got_bp == cc.expect_block_pick && got_res,
+                          "compact_bp fuses BLOCK_PICK + MASK_RESIDENT");
+                    check(batch.size() == 2 && batch[0].opcode == HTP_OP_TOP_K && batch[1].opcode == HTP_OP_TOP_K_MASK,
+                          "compact_bp collapses 11 ops -> TOP_K + fused TOP_K_MASK");
+                    check(kp->vtcm_size <= cc.vtcm_size && kp->n_kv == (uint32_t) cc.n_kv &&
+                          kp->n_top == (uint32_t) k_blk && kp->n_extra == (uint32_t) cc.width,
+                          "compact_bp kparams match shape and fit 7.5 MiB VTCM");
+                }
+                ggml_free(ctx);
+            }
+        }
     }
 
     std::printf("\ntest-top-k-mask-fusion: %s (%d failure(s))\n", g_failures ? "FAIL" : "PASS", g_failures);

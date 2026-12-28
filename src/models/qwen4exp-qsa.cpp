@@ -841,13 +841,59 @@ static int64_t qsa_compact_slice_step(int64_t n_kv, int64_t n_tps, int64_t pair_
     return std::min<int64_t>(s_step, n_tps);
 }
 
+static ggml_tensor * qsa_build_block_topk(
+        ggml_context * ctx0,
+        ggml_tensor *  sc_in,
+        ggml_tensor *  blk_cells,
+        ggml_tensor *  pick_idx,
+        int64_t        n_blocks,
+        int64_t        r,
+        int64_t        width,
+        int64_t        k_blk,
+        int64_t        n_tps,
+        int64_t        t0,
+        int64_t        s_len) {
+    // sc_in: contiguous F32 [n_blocks, s_len, 1, 1] already carrying causal block bias.
+    // Step 1: 4x smaller block-level TOP_K directly on n_blocks (k_blk = ceil(width/r) + 1).
+    ggml_tensor * top_blk = ggml_top_k(ctx0, sc_in, (int) k_blk);
+    // Preserve lower block IDs through both selection and reordering on CPU.
+    top_blk->op_params[0] = GGML_TOP_K_CPU_PREFER_LOW_INDEX | GGML_TOP_K_CPU_SORT_SELECTED;
+
+    // Step 2: Sort the k_blk selected block IDs descending by their causal score so
+    // b_tail (+1e9f when t_rem > 0) is guaranteed at index 0 and the boundary block is
+    // guaranteed last, independent of backend TOP_K output ordering.
+    ggml_tensor * sc_3d      = ggml_reshape_3d(ctx0, sc_in, 1, n_blocks, s_len);
+    ggml_tensor * top_blk_2d = ggml_reshape_2d(ctx0, top_blk, k_blk, s_len);
+    ggml_tensor * top_scores = ggml_get_rows(ctx0, sc_3d, top_blk_2d);
+    top_scores = ggml_reshape_2d(ctx0, top_scores, k_blk, s_len);
+
+    ggml_tensor * order          = ggml_argsort(ctx0, top_scores, GGML_SORT_ORDER_DESC);
+    order->op_params[1] = GGML_ARGSORT_CPU_STABLE;
+    ggml_tensor * top_blk_3d     = ggml_reshape_3d(ctx0, top_blk, 1, k_blk, s_len);
+    ggml_tensor * top_blk_sorted = ggml_get_rows(ctx0, top_blk_3d, order);
+    top_blk_sorted = ggml_reshape_1d(ctx0, top_blk_sorted, k_blk * s_len);
+
+    // Step 3: Expand k_blk blocks -> k_blk*r candidate cell IDs and pick exact `width` cells.
+    ggml_tensor * blk_cells_2d = ggml_reshape_2d(ctx0, blk_cells, r, n_blocks);
+    ggml_tensor * cand_cells   = ggml_get_rows(ctx0, blk_cells_2d, top_blk_sorted);
+    cand_cells = ggml_reshape_3d(ctx0, cand_cells, 1, k_blk * r, s_len);
+
+    ggml_tensor * pick_s = (t0 == 0 && s_len == n_tps)
+        ? pick_idx
+        : ggml_view_2d(ctx0, pick_idx, width, s_len,
+                pick_idx->nb[1], (size_t) t0 * pick_idx->nb[1]);
+    ggml_tensor * tk = ggml_get_rows(ctx0, cand_cells, pick_s);
+    return ggml_reshape_3d(ctx0, tk, width, s_len, 1);
+}
+
 ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
         const llama_memory_hybrid_idx_context * mctx_hyb,
         ggml_tensor *                           cur,
         ggml_tensor *                           inp_pos,
         ggml_tensor *                           kq_mask,
         int *                                   sections,
-        int                                     il) {
+        int                                     il,
+        qsa_compact_block_plan *                compact_bp) {
     const llama_kv_cache_context * mctx_idx = mctx_hyb->get_idx();
 
     const int64_t idx_dim  = hparams.indexer_head_size;
@@ -1162,38 +1208,30 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
 
     const int64_t k_blk = (width + r - 1) / r + 1;
 
+    if (compact_bp != nullptr && compact_mask && block_topk && inp->zero_mask_row != nullptr) {
+        // Defer compact_mask scoring + block_topk into build_attn_qsa() so each slice emits
+        // block_topk -> REPEAT -> TOP_K_MASK -> FLASH_ATTN_EXT in one pass with no intervening
+        // CONCAT or Q/K/V nodes, enabling HTP_TOP_K_MASK_BLOCK_PICK fusion at 32K tail..1M.
+        compact_bp->inp          = inp;
+        compact_bp->q            = q;
+        compact_bp->pooled       = pooled;
+        compact_bp->sc_chunks    = std::move(sc_chunks);
+        compact_bp->n_kv         = n_kv;
+        compact_bp->n_blocks     = n_blocks;
+        compact_bp->n_idx_h      = n_idx_h;
+        compact_bp->n_tps        = n_tps;
+        compact_bp->width        = width;
+        compact_bp->r            = r;
+        compact_bp->m_blk        = m_blk;
+        compact_bp->k_blk        = k_blk;
+        compact_bp->chunk_k_pool = chunk_k_pool;
+        return nullptr;
+    }
+
     auto run_block_topk = [&](ggml_tensor * sc_in, int64_t t0, int64_t s_len) -> ggml_tensor * {
-        // sc_in: contiguous F32 [n_blocks, s_len, 1, 1] already carrying causal block bias.
-        // Step 1: 4x smaller block-level TOP_K directly on n_blocks (k_blk = ceil(width/r) + 1).
-        ggml_tensor * top_blk = ggml_top_k(ctx0, sc_in, (int) k_blk);
-        // Preserve lower block IDs through both selection and reordering on CPU.
-        top_blk->op_params[0] = GGML_TOP_K_CPU_PREFER_LOW_INDEX | GGML_TOP_K_CPU_SORT_SELECTED;
-
-        // Step 2: Sort the k_blk selected block IDs descending by their causal score so
-        // b_tail (+1e9f when t_rem > 0) is guaranteed at index 0 and the boundary block is
-        // guaranteed last, independent of backend TOP_K output ordering.
-        ggml_tensor * sc_3d      = ggml_reshape_3d(ctx0, sc_in, 1, n_blocks, s_len);
-        ggml_tensor * top_blk_2d = ggml_reshape_2d(ctx0, top_blk, k_blk, s_len);
-        ggml_tensor * top_scores = ggml_get_rows(ctx0, sc_3d, top_blk_2d);
-        top_scores = ggml_reshape_2d(ctx0, top_scores, k_blk, s_len);
-
-        ggml_tensor * order          = ggml_argsort(ctx0, top_scores, GGML_SORT_ORDER_DESC);
-        order->op_params[1] = GGML_ARGSORT_CPU_STABLE;
-        ggml_tensor * top_blk_3d     = ggml_reshape_3d(ctx0, top_blk, 1, k_blk, s_len);
-        ggml_tensor * top_blk_sorted = ggml_get_rows(ctx0, top_blk_3d, order);
-        top_blk_sorted = ggml_reshape_1d(ctx0, top_blk_sorted, k_blk * s_len);
-
-        // Step 3: Expand k_blk blocks -> k_blk*r candidate cell IDs and pick exact `width` cells.
-        ggml_tensor * blk_cells_2d = ggml_reshape_2d(ctx0, inp->blk_cells, r, n_blocks);
-        ggml_tensor * cand_cells   = ggml_get_rows(ctx0, blk_cells_2d, top_blk_sorted);
-        cand_cells = ggml_reshape_3d(ctx0, cand_cells, 1, k_blk * r, s_len);
-
-        ggml_tensor * pick_s = (t0 == 0 && s_len == n_tps)
-            ? inp->pick_idx
-            : ggml_view_2d(ctx0, inp->pick_idx, width, s_len,
-                    inp->pick_idx->nb[1], (size_t) t0 * inp->pick_idx->nb[1]);
-        ggml_tensor * tk = ggml_get_rows(ctx0, cand_cells, pick_s);
-        return ggml_reshape_3d(ctx0, tk, width, s_len, 1);
+        return qsa_build_block_topk(
+                ctx0, sc_in, inp->blk_cells, inp->pick_idx,
+                n_blocks, r, width, k_blk, n_tps, t0, s_len);
     };
 
     auto run_expand_and_topk = [&](ggml_tensor * sc_in, ggml_tensor * mask_in, int64_t s_tps, bool emit_cb) -> ggml_tensor * {
@@ -1437,13 +1475,14 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
 // Dense GQA self-attention restricted to the cells that top_k names.
 // The mask build below copies the MLA sparse path in llm_graph_context::build_attn.
 ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
-        llm_graph_input_attn_kv * inp,
-        ggml_tensor *             q_cur,
-        ggml_tensor *             k_cur,
-        ggml_tensor *             v_cur,
-        ggml_tensor *             top_k,
-        float                     kq_scale,
-        int                       il) {
+        llm_graph_input_attn_kv *      inp,
+        ggml_tensor *                  q_cur,
+        ggml_tensor *                  k_cur,
+        ggml_tensor *                  v_cur,
+        ggml_tensor *                  top_k,
+        float                          kq_scale,
+        int                            il,
+        const qsa_compact_block_plan * compact_bp) {
     // rotate q/k/v before they reach a quantized cache, as the dense path does. the indexer
     // has already scored with its own query in build_qsa_top_k, so top_k is unaffected.
     if (inp->self_k_rot) {
@@ -1477,7 +1516,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     // (FILL(0), FILL(-inf), SET_ROWS, ADD) are emitted adjacently for
     // HTP_OP_TOP_K_MASK fusion instead of interleaving the indexer subgraph
     // between FILL(0) and FILL(-inf). Also triggers B2 streaming KV gather once per layer.
-    ggml_build_forward_expand(gf, top_k);
+    if (top_k != nullptr) {
+        ggml_build_forward_expand(gf, top_k);
+    }
 
     ggml_tensor * q = q_cur;
     ggml_tensor * k = mctx_cur->get_k(ctx0, il);
@@ -1488,7 +1529,117 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     llm_graph_input_qsa * qsa_inp = (qsa_it != qsa_inps.end()) ? qsa_it->second : nullptr;
 
     ggml_tensor * cur = nullptr;
-    if (qsa_inp != nullptr && qsa_inp->compact_mask) {
+    if (compact_bp != nullptr && compact_bp->inp != nullptr) {
+        // Single-pass fused compact_mask + block_topk: score each slice, run block_topk,
+        // expand tk_s + dead REPEAT templates strictly ahead of FILL/SET_ROWS/ADD_INPLACE so
+        // HTP_TOP_K_MASK_BLOCK_PICK fires on every slice with zero top_k CONCAT and <=96 MiB
+        // concurrent mask + score scratch through 512K context.
+        llm_graph_input_qsa * bp_inp   = compact_bp->inp;
+        const int64_t         idx_dim  = hparams.indexer_head_size;
+        const int64_t         n_kv     = compact_bp->n_kv;
+        const int64_t         n_blocks = compact_bp->n_blocks;
+        const int64_t         n_idx_h  = compact_bp->n_idx_h;
+        const int64_t         n_tps    = compact_bp->n_tps;
+        const int64_t         width    = compact_bp->width;
+        const int64_t         m_blk    = compact_bp->m_blk;
+        const int64_t         k_blk    = compact_bp->k_blk;
+        const int64_t         mm_elems_cap = 8LL * 1024LL * 1024LL;
+
+        auto score_slice_chunk = [&](ggml_tensor * k_chunk, ggml_tensor * q_flat, int64_t b_len, int64_t s_len) -> ggml_tensor * {
+            ggml_tensor * sc = ggml_mul_mat(ctx0, k_chunk, q_flat);
+            sc = ggml_reshape_4d(ctx0, sc, b_len, n_idx_h, s_len, 1);
+            sc = ggml_relu_inplace(ctx0, sc);
+            sc = ggml_cont(ctx0, ggml_permute(ctx0, sc, 1, 0, 2, 3));
+            sc = ggml_sum_rows(ctx0, sc);
+            return ggml_reshape_3d(ctx0, sc, b_len, s_len, 1);
+        };
+
+        const int64_t s_step_raw = qsa_compact_slice_step(n_kv, n_tps, 32LL * 1024LL * 1024LL, 16);
+        const int64_t s_step     = (n_tps > 512 && s_step_raw > 512) ? 512 : s_step_raw;
+
+        for (int64_t t0 = 0; t0 < n_tps; t0 += s_step) {
+            const int64_t s_len = std::min<int64_t>(s_step, n_tps - t0);
+
+            // Build & expand bias_s BEFORE score_slice_chunk so trailing ADD_INPLACE(sc_s, bias_s)
+            // stays immediately adjacent to HTP_OP_LIGHTNING_INDEXER for stage-2 mask fusion.
+            ggml_tensor * bias_s = ggml_repeat_4d(ctx0, bp_inp->base_blk_bias, n_blocks, s_len, 1, 1);
+            ggml_tensor * bias_s_4d = ggml_view_4d(ctx0, bias_s, 1, n_blocks, s_len, 1,
+                    bias_s->nb[0], bias_s->nb[1], bias_s->nb[2], 0);
+            ggml_tensor * u_bv_s = ggml_view_4d(ctx0, bp_inp->u_blk_vals, 1, m_blk, s_len, 1,
+                    bp_inp->u_blk_vals->nb[1], bp_inp->u_blk_vals->nb[2], bp_inp->u_blk_vals->nb[3],
+                    (size_t) t0 * bp_inp->u_blk_vals->nb[2]);
+            bias_s_4d = ggml_set_rows(ctx0, bias_s_4d, u_bv_s, bp_inp->u_blk_idxs);
+            bias_s = ggml_view_3d(ctx0, bias_s_4d, n_blocks, s_len, 1, bias_s_4d->nb[2], bias_s_4d->nb[3], 0);
+            ggml_build_forward_expand(gf, bias_s);
+
+            ggml_tensor * sc_s = nullptr;
+            if (compact_bp->chunk_k_pool) {
+                for (ggml_tensor * sc_c : compact_bp->sc_chunks) {
+                    ggml_tensor * sc_cv = ggml_view_3d(ctx0, sc_c, sc_c->ne[0], s_len, 1,
+                            sc_c->nb[1], (size_t) s_len * sc_c->nb[1],
+                            (size_t) t0 * sc_c->nb[1]);
+                    sc_s = sc_s ? ggml_concat(ctx0, sc_s, sc_cv, 0) : sc_cv;
+                }
+                if (compact_bp->sc_chunks.size() == 1) {
+                    sc_s = ggml_cont(ctx0, sc_s);
+                }
+            } else {
+                ggml_tensor * q_s_idx = ggml_view_3d(ctx0, compact_bp->q, idx_dim, n_idx_h, s_len,
+                        compact_bp->q->nb[1], compact_bp->q->nb[2], (size_t) t0 * compact_bp->q->nb[2]);
+                ggml_tensor * q_flat = ggml_reshape_3d(ctx0, ggml_cont(ctx0, q_s_idx), idx_dim, n_idx_h * s_len, 1);
+                if (n_blocks * n_idx_h * s_len <= mm_elems_cap || n_blocks <= 1) {
+                    sc_s = score_slice_chunk(compact_bp->pooled, q_flat, n_blocks, s_len);
+                } else {
+                    const int64_t b_step_raw = std::max<int64_t>(1, mm_elems_cap / std::max<int64_t>(1, n_idx_h * s_len));
+                    const int64_t b_step = b_step_raw >= 64 ? (b_step_raw & ~63LL) : b_step_raw;
+                    for (int64_t b0 = 0; b0 < n_blocks; b0 += b_step) {
+                        const int64_t b_len = std::min<int64_t>(b_step, n_blocks - b0);
+                        ggml_tensor * kb = ggml_view_3d(ctx0, compact_bp->pooled, idx_dim, b_len, 1,
+                                compact_bp->pooled->nb[1], compact_bp->pooled->nb[2], (size_t) b0 * compact_bp->pooled->nb[1]);
+                        ggml_tensor * sc_b = score_slice_chunk(kb, q_flat, b_len, s_len);
+                        ggml_build_forward_expand(gf, sc_b);
+                        sc_s = sc_s ? ggml_concat(ctx0, sc_s, sc_b, 0) : sc_b;
+                    }
+                }
+            }
+
+            sc_s = ggml_add_inplace(ctx0, sc_s, bias_s);
+
+            ggml_tensor * tk_s = qsa_build_block_topk(
+                    ctx0, sc_s, bp_inp->blk_cells, bp_inp->pick_idx,
+                    n_blocks, compact_bp->r, width, k_blk, n_tps, t0, s_len);
+
+            ggml_tensor * tmpl_s     = ggml_repeat_4d(ctx0, bp_inp->zero_mask_row, n_kv, s_len, 1, 1);
+            ggml_tensor * zeros_base = ggml_repeat_4d(ctx0, bp_inp->zero_f32, 1, width, s_len, 1);
+            // Expand tk_s BEFORE the two dead REPEAT templates so FILL(-inf), FILL(0), SET_ROWS,
+            // and ADD_INPLACE remain strictly adjacent immediately after block_topk's 5 ops for
+            // HTP_TOP_K_MASK_BLOCK_PICK fusion (absorbing all 10 ops into 1).
+            ggml_build_forward_expand(gf, tk_s);
+            ggml_build_forward_expand(gf, tmpl_s);
+            ggml_build_forward_expand(gf, zeros_base);
+
+            ggml_tensor * kq_mask_all = ggml_fill(ctx0, tmpl_s, -INFINITY);
+            kq_mask_all = ggml_view_4d(ctx0, kq_mask_all, 1, kq_mask_all->ne[0], kq_mask_all->ne[1], 1,
+                    kq_mask_all->nb[0], kq_mask_all->nb[1], kq_mask_all->nb[2], 0);
+
+            ggml_tensor * top_k_3d = ggml_view_4d(ctx0, tk_s, width, s_len, 1, 1,
+                    tk_s->nb[1], (size_t) s_len * tk_s->nb[1], (size_t) s_len * tk_s->nb[1], 0);
+
+            ggml_tensor * zeros = ggml_fill(ctx0, zeros_base, 0.0f);
+
+            ggml_tensor * kq_mask_top_k = ggml_set_rows(ctx0, kq_mask_all, zeros, top_k_3d);
+            kq_mask_top_k = ggml_view_4d(ctx0, kq_mask_top_k, kq_mask_top_k->ne[1], kq_mask_top_k->ne[2], 1, 1,
+                    kq_mask_top_k->nb[2], kq_mask_top_k->nb[3], kq_mask_top_k->nb[3], 0);
+            kq_mask_top_k = ggml_add_inplace(ctx0, kq_mask_top_k, bp_inp->zero_mask_row);
+
+            ggml_tensor * q_s = ggml_view_3d(ctx0, q, q->ne[0], q->ne[1], s_len,
+                    q->nb[1], q->nb[2], (size_t) t0 * q->nb[2]);
+
+            ggml_tensor * attn_s = build_attn_mha(q_s, k, v, nullptr, kq_mask_top_k, nullptr, nullptr, kq_scale, il);
+            ggml_build_forward_expand(gf, attn_s);
+            cur = cur ? ggml_concat(ctx0, cur, attn_s, 1) : attn_s;
+        }
+    } else if (qsa_inp != nullptr && qsa_inp->compact_mask) {
         // Pass 2 (sliced FlashAttention): run TOP_K_MASK + FLASH_ATTN_EXT in <= 4 slices
         // (<= 32M pairs = <= 64 MiB per mask) so monolithic [n_kv, n_tokens] kq_mask is never
         // allocated in the compute buffer. When block_topk is active, every top_k cell is
@@ -1599,11 +1750,15 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
 
     // indexer reads the same block input as q/k/v; no cache or no ratio means dense
     const bool qsa = mctx_hyb->get_idx() != nullptr && hparams.dsv4_compress_ratios[il] > 0;
+    const bool capture_this_layer = capture_qsa_topk &&
+        (size_t) il < cparams.qsa_topk_capture.size() && cparams.qsa_topk_capture[il];
 
-    ggml_tensor * top_k = qsa ? build_qsa_top_k(mctx_hyb, cur, inp_pos, inp->get_kq_mask(), sections, il) : nullptr;
+    qsa_compact_block_plan compact_bp;
+    qsa_compact_block_plan * compact_bp_req = (qsa && !capture_this_layer) ? &compact_bp : nullptr;
+    ggml_tensor * top_k = qsa ? build_qsa_top_k(mctx_hyb, cur, inp_pos, inp->get_kq_mask(), sections, il, compact_bp_req) : nullptr;
+    const bool use_compact_bp = (compact_bp_req != nullptr && compact_bp.inp != nullptr);
     ggml_tensor * tk_cap_tail = nullptr;
-    if (top_k != nullptr && capture_qsa_topk &&
-        (size_t) il < cparams.qsa_topk_capture.size() && cparams.qsa_topk_capture[il]) {
+    if (top_k != nullptr && capture_this_layer) {
         ggml_tensor * tk_cap = top_k;
         const uint32_t tail_cap = layer_inp_tail_rows;
         if (tail_cap > 0 && top_k->ne[2] == 1 && top_k->ne[3] == 1 &&
@@ -1668,8 +1823,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
 
     const float kq_scale = hparams.f_attention_scale == 0.0f ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
 
-    if (top_k) {
-        cur = build_attn_qsa(inp, Qcur, Kcur, Vcur, top_k, kq_scale, il);
+    if (top_k || use_compact_bp) {
+        cur = build_attn_qsa(inp, Qcur, Kcur, Vcur, top_k, kq_scale, il, use_compact_bp ? &compact_bp : nullptr);
         if (tk_cap_tail != nullptr) {
             ggml_build_forward_expand(gf, tk_cap_tail);
         }
