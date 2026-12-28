@@ -1,5 +1,7 @@
 package com.mobiinfer.demo
 
+import com.mobiinfer.demo.model.ExternalMoEPackage
+import com.mobiinfer.demo.model.singleModel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -79,6 +81,21 @@ class ModelFamilyGroupTest {
             assertNull("${single.familyId} should not duplicate backend badge", single.backendBadge)
             assertEquals(single.tiers.single().displayName, single.title)
         }
+    }
+
+    @Test
+    fun interleavedTiersKeepFirstSeenOrderAndSingleTierTitle() {
+        val models = ModelInfo.ALL_KNOWN_MODELS.associateBy { it.id }
+        val legacy = models.getValue("qwen4-35b-a3b-q4k")
+        val single = models.getValue("qwen35-35b-a3b-q2k")
+        val active = models.getValue("qwen4-35b-a3b-mix23")
+
+        val groups = ModelFamilyGroup.group(listOf(legacy, single, active))
+        assertEquals(listOf("qwen4-35b-a3b", "qwen35-35b-a3b"), groups.map { it.familyId })
+        assertEquals(listOf(legacy, active), groups.first().tiers)
+        assertEquals("Qwen4-35B-A3B", groups.first().title)
+        assertEquals(single.displayName, groups.last().title)
+        assertNull(groups.last().backendBadge)
     }
 
     @Test
@@ -214,8 +231,7 @@ class ModelFamilyGroupTest {
             ModelFamilyGroup.resolveActiveTier(qwen4Merged, null, "qwen4-35b-a3b", bothReady).id
         )
 
-        // GPU/CPU standardVariant Qwen4 resolves active tier chip label to Q2K_FAST (not IQ2_PURE_NPU)
-        // when paired with an installed retired Q2_K standardVariant.
+        // Installed legacy and current Q2_K packages must have distinct chips on CPU and GPU.
         for (backend in listOf(RuntimeBackend.GPU_VULKAN, RuntimeBackend.CPU)) {
             val nonNpuModels = ModelInfo.availableModelsFor(
                 backend = backend,
@@ -232,10 +248,10 @@ class ModelFamilyGroupTest {
         }
 
         // Unmapped future retired models still stay isolated under retired:<id>.
-        val unmappedRetired = ModelInfo.RETIRED_MODELS.first().copy(
-            id = "legacy-unmapped-model",
-            displayName = "Legacy Unmapped (Q4_0)",
-            retired = true,
+        val legacy = ModelInfo.RETIRED_MODELS.first().weights as ExternalMoEPackage
+        val unmappedRetired = ModelInfo(
+            singleModel("legacy-unmapped-model", "Legacy Unmapped", legacy.copy(tier = null)).copy(retired = true),
+            RuntimeBackend.NPU_HEXAGON,
         )
         val withUnmapped = ModelFamilyGroup.group(activeOnlyNpu + unmappedRetired)
         val isolated = withUnmapped.first { it.familyId == "retired:legacy-unmapped-model" }
@@ -329,10 +345,10 @@ class ModelFamilyGroupTest {
         assertEquals("满血高智 ↓", ModelFamilyGroup.formatChipLabel("满血高智", ModelRowState.DOWNLOADING))
         assertEquals("满血高智 ⏸", ModelFamilyGroup.formatChipLabel("满血高智", ModelRowState.PAUSED))
 
-        assertEquals("NPU", ModelFamilyGroup.extractBackendBadge("Qwen4-35B-A3B (Q2_K, NPU)"))
-        assertEquals("GPU", ModelFamilyGroup.extractBackendBadge("Qwen4-35B-A3B (Q2_K, GPU)"))
-        assertEquals("CPU", ModelFamilyGroup.extractBackendBadge("Qwen3-VL-4B (Q4_K_M, CPU)"))
-        assertNull(ModelFamilyGroup.extractBackendBadge("Qwen3-VL-4B (Q4_K_M)"))
+        assertEquals("NPU", ModelInfo.DEFAULT_MODEL.backendBadge)
+        assertEquals("GPU", ModelInfo.findModelFor(ModelInfo.DEFAULT_MODEL.id, RuntimeBackend.GPU_VULKAN)?.backendBadge)
+        assertEquals("CPU", ModelInfo.defaultModelFor(RuntimeBackend.CPU).backendBadge)
+        assertNull(ModelInfo.findModelFor("qwen3-vl-4b-instruct", RuntimeBackend.NPU_HEXAGON)?.backendBadge)
     }
 
     @Test

@@ -1,6 +1,11 @@
 package com.mobiinfer.demo
 
 import android.content.Context
+import com.mobiinfer.demo.model.ModelCatalog
+import com.mobiinfer.demo.model.definitions.miniCpm5Family
+import com.mobiinfer.demo.model.definitions.miniCpmV47Family
+import com.mobiinfer.demo.model.definitions.qwen35Family
+import com.mobiinfer.demo.model.definitions.qwen4Family
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -70,7 +75,7 @@ object ResidualAdapterManager {
 
     val QWEN4 = AdapterSpec(
         key = "qwen4",
-        displayName = "Qwen4-35B-A3B",
+        displayName = qwen4Family.title,
         relativeDir = SHARED_RELATIVE_DIR,
         expectedSizeBytes = EXPECTED_SIZE_BYTES,
         expectedSha256 = EXPECTED_SHA256,
@@ -120,11 +125,11 @@ object ResidualAdapterManager {
      */
     fun adapterForModelId(modelId: String?): AdapterSpec? {
         if (modelId.isNullOrBlank()) return null
-        return when {
-            modelId.startsWith("qwen4-", ignoreCase = false) -> QWEN4
-            modelId.startsWith("minicpm5-15b-a2.5b-", ignoreCase = false) -> MINICPM5
-            modelId == "minicpm-v-4_7" || modelId == "q2k-full" -> MINICPM_V47
-            modelId.startsWith("qwen35-35b-a3b", ignoreCase = false) -> QWEN35
+        return when (ModelCatalog[modelId]?.family) {
+            qwen4Family -> QWEN4
+            miniCpm5Family -> MINICPM5
+            miniCpmV47Family -> MINICPM_V47
+            qwen35Family -> QWEN35
             else -> null
         }
     }

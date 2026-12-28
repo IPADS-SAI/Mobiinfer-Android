@@ -23,140 +23,10 @@ data class ModelFamilyGroup(
         get() = tiers.size > 1
 
     companion object {
-        private data class FamilyMeta(
-            val familyId: String,
-            val familyTitle: String,
-            val tierLabelKey: ModelTierLabelKey,
-        )
+        fun familyIdFor(model: ModelInfo): String =
+            if (model.retired && model.weights.tier == null) "retired:${model.id}" else model.family.id
 
-        private val FAMILY_META_BY_MODEL_ID: Map<String, FamilyMeta> = mapOf(
-            // Qwen4-35B-A3B Pure-NPU zero-K-quant lineup (5 tiers)
-            "qwen4-35b-a3b-iq2-nl-g16" to FamilyMeta(
-                familyId = "qwen4-35b-a3b",
-                familyTitle = "Qwen4-35B-A3B",
-                tierLabelKey = ModelTierLabelKey.IQ2_PURE_NPU,
-            ),
-            "qwen4-35b-a3b-mix23" to FamilyMeta(
-                familyId = "qwen4-35b-a3b",
-                familyTitle = "Qwen4-35B-A3B",
-                tierLabelKey = ModelTierLabelKey.MIX23_PURE_NPU,
-            ),
-            "qwen4-35b-a3b-iq3-nl-g16" to FamilyMeta(
-                familyId = "qwen4-35b-a3b",
-                familyTitle = "Qwen4-35B-A3B",
-                tierLabelKey = ModelTierLabelKey.IQ3_PURE_NPU,
-            ),
-            "qwen4-35b-a3b-iq4-nl" to FamilyMeta(
-                familyId = "qwen4-35b-a3b",
-                familyTitle = "Qwen4-35B-A3B",
-                tierLabelKey = ModelTierLabelKey.IQ4_PURE_NPU,
-            ),
-            "qwen4-35b-a3b-iq5-nl-g16" to FamilyMeta(
-                familyId = "qwen4-35b-a3b",
-                familyTitle = "Qwen4-35B-A3B",
-                tierLabelKey = ModelTierLabelKey.IQ5_PURE_NPU,
-            ),
-            // Qwen3.5-35B-A3B (3 tiers)
-            "qwen35-35b-a3b-q2k" to FamilyMeta(
-                familyId = "qwen35-35b-a3b",
-                familyTitle = "Qwen3.5-35B-A3B",
-                tierLabelKey = ModelTierLabelKey.Q2K_FAST,
-            ),
-            "qwen35-35b-a3b-q3km" to FamilyMeta(
-                familyId = "qwen35-35b-a3b",
-                familyTitle = "Qwen3.5-35B-A3B",
-                tierLabelKey = ModelTierLabelKey.Q3KM_BALANCED,
-            ),
-            "qwen35-35b-a3b" to FamilyMeta(
-                familyId = "qwen35-35b-a3b",
-                familyTitle = "Qwen3.5-35B-A3B",
-                tierLabelKey = ModelTierLabelKey.Q4KM_HIGH,
-            ),
-            // MiniCPM5-15B-A2.5B (2 tiers)
-            "minicpm5-15b-a2.5b-q3k-compact" to FamilyMeta(
-                familyId = "minicpm5-15b-a2.5b",
-                familyTitle = "MiniCPM5-15B-A2.5B",
-                tierLabelKey = ModelTierLabelKey.Q3K_FAST,
-            ),
-            "minicpm5-15b-a2.5b-q40" to FamilyMeta(
-                familyId = "minicpm5-15b-a2.5b",
-                familyTitle = "MiniCPM5-15B-A2.5B",
-                tierLabelKey = ModelTierLabelKey.Q40_HIGH,
-            ),
-            // MiniCPM-V 4.7 35B-A3B (2 tiers)
-            "q2k-full" to FamilyMeta(
-                familyId = "minicpm-v-4.7",
-                familyTitle = "MiniCPM-V-4.7 35B-A3B",
-                tierLabelKey = ModelTierLabelKey.Q2K_FAST,
-            ),
-            "minicpm-v-4_7" to FamilyMeta(
-                familyId = "minicpm-v-4.7",
-                familyTitle = "MiniCPM-V-4.7 35B-A3B",
-                tierLabelKey = ModelTierLabelKey.Q3_HIGH,
-            ),
-        )
-
-        private val RETIRED_FAMILY_META_BY_MODEL_ID: Map<String, FamilyMeta> = mapOf(
-            // Retired legacy K-quant Qwen4 tiers fold back into the Qwen4-35B-A3B card
-            // only when local weights are still present on disk.
-            "qwen4-35b-a3b-q2k" to FamilyMeta(
-                familyId = "qwen4-35b-a3b",
-                familyTitle = "Qwen4-35B-A3B",
-                tierLabelKey = ModelTierLabelKey.Q2K_RETIRED,
-            ),
-            "qwen4-35b-a3b" to FamilyMeta(
-                familyId = "qwen4-35b-a3b",
-                familyTitle = "Qwen4-35B-A3B",
-                tierLabelKey = ModelTierLabelKey.Q3K_RETIRED,
-            ),
-            "qwen4-35b-a3b-q40" to FamilyMeta(
-                familyId = "qwen4-35b-a3b",
-                familyTitle = "Qwen4-35B-A3B",
-                tierLabelKey = ModelTierLabelKey.Q40_RETIRED,
-            ),
-            "qwen4-35b-a3b-gsq-rco-q3k" to FamilyMeta(
-                familyId = "qwen4-35b-a3b",
-                familyTitle = "Qwen4-35B-A3B",
-                tierLabelKey = ModelTierLabelKey.GSQ_RCO_RETIRED,
-            ),
-            "qwen4-35b-a3b-q4k" to FamilyMeta(
-                familyId = "qwen4-35b-a3b",
-                familyTitle = "Qwen4-35B-A3B",
-                tierLabelKey = ModelTierLabelKey.Q4K_RETIRED,
-            ),
-        )
-
-        private fun familyMetaFor(model: ModelInfo): FamilyMeta? =
-            if (model.retired) {
-                RETIRED_FAMILY_META_BY_MODEL_ID[model.id]
-            } else {
-                FAMILY_META_BY_MODEL_ID[model.id]
-            }
-
-        /**
-         * Stable family key for [model]. Retired entries that belong to a known
-         * family (e.g. legacy K-quant Qwen4 tiers still on disk) merge into that
-         * family's card; unmapped retired models stay isolated under `"retired:<id>"`.
-         */
-        fun familyIdFor(model: ModelInfo): String {
-            familyMetaFor(model)?.let { return it.familyId }
-            if (model.retired) return "retired:${model.id}"
-            return model.id
-        }
-
-        /**
-         * Strongly-typed tier chip label key for [model], or null for models
-         * that do not belong to a registered multi-tier family.
-         */
-        fun tierLabelKeyFor(model: ModelInfo): ModelTierLabelKey? {
-            if (!model.retired &&
-                model.id == "qwen4-35b-a3b-iq2-nl-g16" &&
-                model.descriptionResName == "model_desc_qwen4_q2k_std"
-            ) {
-                return ModelTierLabelKey.Q2K_FAST
-            }
-            return familyMetaFor(model)?.tierLabelKey
-        }
+        fun tierLabelKeyFor(model: ModelInfo): ModelTierLabelKey? = model.weights.tier
 
         /**
          * String resource name for the tier chip label of [model], or null for
@@ -174,34 +44,17 @@ data class ModelFamilyGroup(
          * only a single tier is present, the card keeps `tier.displayName` with
          * `backendBadge = null` and no chip bar.
          */
-        fun group(models: List<ModelInfo>): List<ModelFamilyGroup> {
-            if (models.isEmpty()) return emptyList()
-            val buckets = LinkedHashMap<String, MutableList<ModelInfo>>()
-            for (model in models) {
-                val key = familyIdFor(model)
-                buckets.getOrPut(key) { ArrayList() }.add(model)
+        fun group(models: List<ModelInfo>): List<ModelFamilyGroup> =
+            models.groupBy(::familyIdFor).map { (familyId, tiers) ->
+                val first = tiers.first()
+                val multi = tiers.size > 1
+                ModelFamilyGroup(
+                    familyId = familyId,
+                    title = if (multi && first.weights.tier != null) first.family.title else first.displayName,
+                    backendBadge = if (multi) first.backendBadge else null,
+                    tiers = tiers,
+                )
             }
-            return buckets.map { (familyId, tiers) ->
-                if (tiers.size > 1) {
-                    val first = tiers.first()
-                    val title = familyMetaFor(first)?.familyTitle ?: first.displayName
-                    ModelFamilyGroup(
-                        familyId = familyId,
-                        title = title,
-                        backendBadge = extractBackendBadge(first.displayName),
-                        tiers = tiers,
-                    )
-                } else {
-                    val only = tiers.first()
-                    ModelFamilyGroup(
-                        familyId = familyId,
-                        title = only.displayName,
-                        backendBadge = null,
-                        tiers = tiers,
-                    )
-                }
-            }
-        }
 
         /**
          * Picks the active tier to display on a family card.
@@ -263,16 +116,9 @@ data class ModelFamilyGroup(
          * for status toasts when a model belongs to a multi-tier family.
          */
         fun localizedDisplayName(context: Context, model: ModelInfo): String {
-            val meta = familyMetaFor(model) ?: return model.displayName
+            if (model.weights.tier == null) return model.displayName
             val tierLabel = resolveTierLabel(context, model)
-            return "${meta.familyTitle} ($tierLabel)"
-        }
-
-        internal fun extractBackendBadge(displayName: String): String? = when {
-            displayName.endsWith(", NPU)") || displayName.endsWith("(NPU)") -> "NPU"
-            displayName.endsWith(", GPU)") || displayName.endsWith("(GPU)") -> "GPU"
-            displayName.endsWith(", CPU)") || displayName.endsWith("(CPU)") -> "CPU"
-            else -> null
+            return "${model.family.title} ($tierLabel)"
         }
     }
 }
