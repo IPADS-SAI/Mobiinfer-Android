@@ -142,7 +142,7 @@ interface WebSearchProvider {
 /**
  * Built-in pure-Kotlin [WebSearchProvider] supporting keyless free providers
  * (Exa, Parallel, TinyFish), keyed providers (DeepSeek Web Search, Brave,
- * Tavily), SearXNG, and Custom JSON search endpoints over [SafeHttpClient].
+ * Tavily, Keenable), SearXNG, and Custom JSON search endpoints over [SafeHttpClient].
  */
 class ConfigurableWebSearchProvider(
     val config: WebSearchProviderConfig,
@@ -324,7 +324,7 @@ class ConfigurableWebSearchProvider(
             throw WebSearchConfigurationException("Search provider endpoint URL is not configured.")
         }
 
-        val apiKey = config.apiKey?.trim().orEmpty()
+        val apiKey = if (config.type.supportsApiKey) config.apiKey?.trim().orEmpty() else ""
         if (apiKey.isNotEmpty() && !SafeHttpClient.isValidHeaderValue(apiKey)) {
             throw WebSearchConfigurationException("Search provider API key contains invalid characters.")
         }
