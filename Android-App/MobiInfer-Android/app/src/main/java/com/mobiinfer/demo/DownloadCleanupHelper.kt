@@ -1,6 +1,7 @@
 package com.mobiinfer.demo
 
 import java.io.File
+import java.io.IOException
 import java.util.Locale
 
 /**
@@ -37,15 +38,88 @@ object DownloadCleanupHelper {
 
     data class IncompleteDownloadStats(
         val fileCount: Int,
-        val totalBytes: Long
+        val totalBytes: Long,
+        val directoryCount: Int = 0,
     ) {
-        val hasFiles: Boolean
-            get() = fileCount > 0 || totalBytes > 0L
+        val entryCount: Int
+            get() = fileCount + directoryCount
     }
 
     sealed class CleanupResult {
         data object BlockedDownloadActive : CleanupResult()
-        data class Cleaned(val deletedFiles: Int, val reclaimedBytes: Long) : CleanupResult()
+        data class Cleaned(
+            val deletedFiles: Int,
+            val reclaimedBytes: Long,
+            val deletedDirectories: Int = 0,
+        ) : CleanupResult() {
+            val deletedEntries: Int
+                get() = deletedFiles + deletedDirectories
+        }
+    }
+
+    internal class LegacyModelResidue(private val files: List<File>, private val directories: List<File>) {
+        val stats: IncompleteDownloadStats
+            get() = IncompleteDownloadStats(files.size, files.sumOf(File::length), directories.size)
+
+        fun delete(): CleanupResult.Cleaned {
+            var count = 0
+            var bytes = 0L
+            for (file in files) {
+                val size = file.length()
+                if (file.delete()) {
+                    count++
+                    bytes += size
+                }
+            }
+            // Children precede parents. File.delete only removes empty directories.
+            return CleanupResult.Cleaned(count, bytes, directories.count(File::delete))
+        }
+    }
+
+    /**
+     * Recognize old catalog paths containing only documentation, an empty legacy lock,
+     * or empty directories. Any other content or a staged transaction keeps the whole
+     * directory eligible for reuse, including receipt files and resumable weights.
+     */
+    internal fun findLegacyModelResidue(modelsRoot: File, dirName: String): LegacyModelResidue? {
+        if (dirName.isBlank() || dirName == "." || dirName == ".." || File(dirName).name != dirName) return null
+        return try {
+            val root = modelsRoot.canonicalFile
+            val downloads = File(root, "downloads")
+            val directory = File(root, dirName)
+            if (downloads.canonicalFile != downloads || File(downloads, dirName).exists()) return null
+            val files = mutableListOf<File>()
+            val directories = mutableListOf<File>()
+            if (collectLegacyResidue(directory, files, directories, depth = 0)) {
+                LegacyModelResidue(files, directories)
+            } else null
+        } catch (_: IOException) {
+            null
+        }
+    }
+
+    internal fun isLegacyModelMetadata(file: File): Boolean =
+        file.name == "README.md" || (file.name == ".download.lock" && file.length() == 0L)
+
+    private fun collectLegacyResidue(
+        directory: File,
+        files: MutableList<File>,
+        directories: MutableList<File>,
+        depth: Int,
+    ): Boolean {
+        if (depth > 8 || !directory.isDirectory || directory.canonicalFile != directory) return false
+        val children = directory.listFiles() ?: return false
+        for (child in children) {
+            if (child.canonicalFile != child) return false
+            if (child.isDirectory) {
+                if (!collectLegacyResidue(child, files, directories, depth + 1)) return false
+            } else {
+                if (!child.isFile || !isLegacyModelMetadata(child)) return false
+                files += child
+            }
+        }
+        directories += directory
+        return true
     }
 
     /**

@@ -108,8 +108,9 @@ static void test_hexagon_htp_arch_detection() {
     CHECK(detect_hexagon_htp_arch(0, "SM7675") == HexagonHtpArch::V75, "SM7675 -> v75");
     CHECK(detect_hexagon_htp_arch(0, "SM7550") == HexagonHtpArch::V75, "SM7550 -> v75");
     CHECK(detect_hexagon_htp_arch(0, "QTI SM8550-AC") == HexagonHtpArch::V73, "SM8550-AC -> v73");
-    CHECK(detect_hexagon_htp_arch(0, "SM8475P") == HexagonHtpArch::V73, "SM8475P -> v73");
-    CHECK(detect_hexagon_htp_arch(0, "sm8450-ab") == HexagonHtpArch::V73, "sm8450-ab -> v73");
+    CHECK(detect_hexagon_htp_arch(0, "SM8475P") == HexagonHtpArch::UNKNOWN, "SM8475P -> unknown v69");
+    CHECK(detect_hexagon_htp_arch(0, "sm8450-ab") == HexagonHtpArch::UNKNOWN, "sm8450-ab -> unknown v69");
+    CHECK(detect_hexagon_htp_arch(0, "SM8845") == HexagonHtpArch::V81, "SM8845 -> v81");
 
     // 3. Non-Qualcomm and boundary-invalid tokens resolve cleanly to UNKNOWN (0).
     CHECK(detect_hexagon_htp_arch_version(0, "") == 0, "empty SoC -> 0");
@@ -119,6 +120,8 @@ static void test_hexagon_htp_arch_detection() {
     CHECK(detect_hexagon_htp_arch_version(0, "SM85500") == 0, "SM85500 rejected");
     CHECK(detect_hexagon_htp_arch_version(0, "SM88500") == 0, "SM88500 rejected");
     CHECK(detect_hexagon_htp_arch_version(0, "XSM8650") == 0, "XSM8650 rejected");
+    CHECK(mobiinfer::hexagon_htp_arch_from_version(68) == mobiinfer::HexagonHtpArch::UNKNOWN, "v68 remains unsupported");
+    CHECK(mobiinfer::hexagon_htp_arch_from_version(69) == mobiinfer::HexagonHtpArch::UNKNOWN, "v69 remains unsupported");
 
     // 4. FastRPC ARCH_VER BCD decoder.
     CHECK(decode_fastrpc_arch_ver(0x73u) == 73, "BCD 0x73 -> 73");
@@ -833,16 +836,35 @@ static void test_local_api_status_auth_and_mobi_progress() {
 
     // 3. Fail-closed auth & active_source classification using kernel-verified remote_addr.
     const std::string user_secret = "user-configured-token-value";
+    const mobiinfer::LocalApiKeyVerifier verifier(user_secret);
+    {
+        const mobiinfer::LocalApiKeyVerifier no_auth("");
+        CHECK(no_auth.empty() && no_auth == mobiinfer::LocalApiKeyVerifier{},
+              "empty and omitted keys keep the same no-auth binding");
+        CHECK(!verifier.empty() && verifier == mobiinfer::LocalApiKeyVerifier(user_secret),
+              "the same configured key yields an idempotent rebind");
+        CHECK(!(verifier == no_auth) && !(verifier == mobiinfer::LocalApiKeyVerifier("rotated")),
+              "clearing or rotating the configured key requires a rebind");
+        CHECK(!mobiinfer::classify_http_request_auth({}, "127.0.0.1", verifier, tok1, true).authorized,
+              "missing credentials rejected when a key is set");
+
+        std::map<std::string, std::string> h = {{"Authorization", "Bearer " + user_secret}};
+        const auto user = mobiinfer::classify_http_request_auth(h, "203.0.113.42", verifier, tok1, false);
+        CHECK(user.authorized && !user.is_internal_app, "user bearer accepted only as external");
+        h["Authorization"] = "Bearer " + q4::sha256_hex(user_secret);
+        CHECK(!mobiinfer::classify_http_request_auth(h, "203.0.113.42", verifier, tok1, false).authorized,
+              "stored verifier is not a usable bearer credential");
+    }
     {
         const std::map<std::string, std::string> h = {
             {"Host", "127.0.0.1:8080"},
             {"Authorization", "Bearer " + tok1},
         };
-        const auto v4 = mobiinfer::classify_http_request_auth(h, "127.0.0.1", user_secret, tok1, /*loopback_only=*/false);
+        const auto v4 = mobiinfer::classify_http_request_auth(h, "127.0.0.1", verifier, tok1, /*loopback_only=*/false);
         CHECK(v4.authorized && v4.is_internal_app, "internal token from 127.0.0.1 allowed as app");
-        const auto v6 = mobiinfer::classify_http_request_auth(h, "::1", user_secret, tok1, /*loopback_only=*/false);
+        const auto v6 = mobiinfer::classify_http_request_auth(h, "::1", verifier, tok1, /*loopback_only=*/false);
         CHECK(v6.authorized && v6.is_internal_app, "internal token from ::1 allowed as app");
-        const auto v4m = mobiinfer::classify_http_request_auth(h, "::ffff:127.0.0.1", user_secret, tok1, /*loopback_only=*/false);
+        const auto v4m = mobiinfer::classify_http_request_auth(h, "::ffff:127.0.0.1", verifier, tok1, /*loopback_only=*/false);
         CHECK(v4m.authorized && v4m.is_internal_app, "internal token from ::ffff:127.0.0.1 allowed as app");
     }
     {
@@ -851,9 +873,9 @@ static void test_local_api_status_auth_and_mobi_progress() {
             {"Host", "127.0.0.1:8080"},
             {"Authorization", "Bearer " + tok1},
         };
-        const auto spoofed = mobiinfer::classify_http_request_auth(h, "203.0.113.42", user_secret, tok1, /*loopback_only=*/false);
+        const auto spoofed = mobiinfer::classify_http_request_auth(h, "203.0.113.42", verifier, tok1, /*loopback_only=*/false);
         CHECK(!spoofed.authorized && !spoofed.is_internal_app, "internal token from non-loopback peer with spoofed Host MUST fail closed");
-        const auto empty_peer = mobiinfer::classify_http_request_auth(h, "", user_secret, tok1, /*loopback_only=*/false);
+        const auto empty_peer = mobiinfer::classify_http_request_auth(h, "", verifier, tok1, /*loopback_only=*/false);
         CHECK(!empty_peer.authorized && !empty_peer.is_internal_app, "internal token with empty remote_addr MUST fail closed");
     }
     {
@@ -861,7 +883,7 @@ static void test_local_api_status_auth_and_mobi_progress() {
             {"Host", "203.0.113.42:8080"},
             {"Authorization", "Bearer " + tok1},
         };
-        const auto v = mobiinfer::classify_http_request_auth(h, "127.0.0.1", user_secret, tok1, /*loopback_only=*/false);
+        const auto v = mobiinfer::classify_http_request_auth(h, "127.0.0.1", verifier, tok1, /*loopback_only=*/false);
         CHECK(!v.authorized && !v.is_internal_app, "internal token on non-loopback Host MUST fail closed");
     }
     {
@@ -869,7 +891,7 @@ static void test_local_api_status_auth_and_mobi_progress() {
             {"Host", "203.0.113.42:8080"},
             {"x-api-key", user_secret},
         };
-        const auto v = mobiinfer::classify_http_request_auth(h, "203.0.113.42", user_secret, tok1, /*loopback_only=*/false);
+        const auto v = mobiinfer::classify_http_request_auth(h, "203.0.113.42", verifier, tok1, /*loopback_only=*/false);
         CHECK(v.authorized && !v.is_internal_app, "valid external key on LAN allowed as external");
     }
     {
@@ -877,7 +899,7 @@ static void test_local_api_status_auth_and_mobi_progress() {
             {"Host", "203.0.113.42:8080"},
             {"Authorization", "Bearer wrong"},
         };
-        const auto v = mobiinfer::classify_http_request_auth(h, "203.0.113.42", user_secret, tok1, /*loopback_only=*/false);
+        const auto v = mobiinfer::classify_http_request_auth(h, "203.0.113.42", verifier, tok1, /*loopback_only=*/false);
         CHECK(!v.authorized, "wrong external key rejected");
     }
     {
@@ -885,9 +907,9 @@ static void test_local_api_status_auth_and_mobi_progress() {
             {"Host", "127.0.0.1:8080"},
             {"X-MobiInfer-Client", "app"},
         };
-        const auto v_lo = mobiinfer::classify_http_request_auth(h, "127.0.0.1", "", tok1, /*loopback_only=*/true);
+        const auto v_lo = mobiinfer::classify_http_request_auth(h, "127.0.0.1", {}, tok1, /*loopback_only=*/true);
         CHECK(v_lo.authorized && v_lo.is_internal_app, "no-auth loopback from loopback peer with app header classified as app");
-        const auto v_lan = mobiinfer::classify_http_request_auth(h, "203.0.113.42", "", tok1, /*loopback_only=*/false);
+        const auto v_lan = mobiinfer::classify_http_request_auth(h, "203.0.113.42", {}, tok1, /*loopback_only=*/false);
         CHECK(v_lan.authorized && !v_lan.is_internal_app, "no-auth LAN cannot spoof app source via header alone");
 
         // Strict internal-token endpoint gate (e.g. POST /v1/internal/vision/prewarm):
@@ -1285,7 +1307,7 @@ static void test_local_api_telemetry_ring_timings_and_reset() {
             {"Host", "127.0.0.1:8080"},
         };
         const auto verdict = mobiinfer::classify_http_request_auth(
-            bad_headers, "127.0.0.1", "secret-key", "internal-tok", /*loopback_only=*/true);
+            bad_headers, "127.0.0.1", mobiinfer::LocalApiKeyVerifier("secret-key"), "internal-tok", /*loopback_only=*/true);
         CHECK(!verdict.authorized && !verdict.is_internal_app, "wrong API key rejected as external 401");
         if (!verdict.authorized) {
             mobiinfer::LocalApiRequestRecord unauth;
@@ -1717,6 +1739,35 @@ static void test_unified_prop_registry_snapshots() {
     }
 }
 
+static void test_dspine_draft_upper_htp_pin_policy() {
+    // Pin compact DFlashSpine and DFlash2 drafts to HTP1 when running a dual/multi-HTP split
+    // with a valid HTP1 device, while keeping oversized or non-pin drafts on the default device list.
+    CHECK(mobiinfer::should_pin_dspine_draft_to_upper_htp(/*is_dspine=*/true,  /*n_htp=*/2, /*has_htp1=*/true),
+          "dspine on 2-HTP with valid HTP1 pins draft to HTP1");
+    CHECK(!mobiinfer::should_pin_dspine_draft_to_upper_htp(/*is_dspine=*/true,  /*n_htp=*/1, /*has_htp1=*/true),
+          "dspine on 1-HTP stays on default device list");
+    CHECK(!mobiinfer::should_pin_dspine_draft_to_upper_htp(/*is_dspine=*/true,  /*n_htp=*/2, /*has_htp1=*/false),
+          "dspine without HTP1 stays on default device list");
+    CHECK(!mobiinfer::should_pin_dspine_draft_to_upper_htp(/*is_dspine=*/false, /*n_htp=*/2, /*has_htp1=*/true),
+          "dspine wrapper returns false when is_dspine=false");
+
+    // Unified pin helper covers both DRAFT_DSPINE (~226 MiB) and DRAFT_DFLASH (~233-431 MiB).
+    CHECK(mobiinfer::should_pin_draft_to_upper_htp(/*is_dspine=*/false, /*is_dflash=*/true, /*n_htp=*/2, /*has_htp1=*/true, 233599104LL),
+          "DFlash2 Q4_0 on 2-HTP with valid HTP1 pins draft to HTP1");
+    CHECK(mobiinfer::should_pin_draft_to_upper_htp(/*is_dspine=*/false, /*is_dflash=*/true, /*n_htp=*/2, /*has_htp1=*/true, 431124608LL),
+          "DFlash2 Q8_0 on 2-HTP with valid HTP1 pins draft to HTP1");
+    CHECK(mobiinfer::should_pin_draft_to_upper_htp(/*is_dspine=*/true,  /*is_dflash=*/false, /*n_htp=*/2, /*has_htp1=*/true, 236978176LL),
+          "DFlashSpine on 2-HTP with valid HTP1 pins draft to HTP1");
+    CHECK(!mobiinfer::should_pin_draft_to_upper_htp(/*is_dspine=*/false, /*is_dflash=*/true, /*n_htp=*/1, /*has_htp1=*/true, 233599104LL),
+          "DFlash2 on 1-HTP stays on default device list");
+    CHECK(!mobiinfer::should_pin_draft_to_upper_htp(/*is_dspine=*/false, /*is_dflash=*/true, /*n_htp=*/2, /*has_htp1=*/false, 233599104LL),
+          "DFlash2 without HTP1 stays on default device list");
+    CHECK(!mobiinfer::should_pin_draft_to_upper_htp(/*is_dspine=*/false, /*is_dflash=*/false, /*n_htp=*/2, /*has_htp1=*/true, 233599104LL),
+          "non-dspine/non-dflash draft (DSpark/EAGLE3) stays on default device list");
+    CHECK(!mobiinfer::should_pin_draft_to_upper_htp(/*is_dspine=*/false, /*is_dflash=*/true, /*n_htp=*/2, /*has_htp1=*/true, 900LL * 1024 * 1024),
+          "oversized draft > 768 MiB stays on default dual-HTP device list");
+}
+
 int main() {
     test_qwen4_target_sync_default();
     test_hexagon_htp_arch_detection();
@@ -1744,6 +1795,7 @@ int main() {
     test_adsp_search_path_merge();
     test_openmp_blocktime_and_dense_cpu_policy();
     test_unified_prop_registry_snapshots();
+    test_dspine_draft_upper_htp_pin_policy();
 
     std::printf("test-android-env-guard: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

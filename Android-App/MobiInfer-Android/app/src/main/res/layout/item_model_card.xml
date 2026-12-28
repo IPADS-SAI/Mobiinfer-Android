@@ -38,23 +38,27 @@
                 android:contentDescription="@null"
                 android:src="@drawable/ic_radio_off" />
 
-            <LinearLayout
+            <androidx.constraintlayout.widget.ConstraintLayout
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
-                android:layout_weight="1"
-                android:gravity="center_vertical"
-                android:orientation="horizontal">
+                android:layout_weight="1">
 
                 <TextView
                     android:id="@+id/tv_model_name"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:layout_weight="0"
                     android:ellipsize="end"
                     android:fontFamily="sans-serif-medium"
                     android:maxLines="1"
                     android:textColor="@color/settings_text_primary"
                     android:textSize="15sp"
+                    app:layout_constrainedWidth="true"
+                    app:layout_constraintBottom_toBottomOf="parent"
+                    app:layout_constraintEnd_toStartOf="@id/tv_backend_badge"
+                    app:layout_constraintHorizontal_bias="0"
+                    app:layout_constraintHorizontal_chainStyle="packed"
+                    app:layout_constraintStart_toStartOf="parent"
+                    app:layout_constraintTop_toTopOf="parent"
                     tools:text="Qwen4-35B-A3B" />
 
                 <TextView
@@ -64,14 +68,20 @@
                     android:layout_marginStart="6dp"
                     android:background="@drawable/bg_backend_badge"
                     android:fontFamily="sans-serif-medium"
+                    android:maxLines="1"
                     android:paddingHorizontal="6dp"
                     android:paddingVertical="2dp"
+                    android:singleLine="true"
                     android:textColor="@color/settings_backend_badge_text"
                     android:textSize="10sp"
                     android:visibility="gone"
+                    app:layout_constraintBottom_toBottomOf="parent"
+                    app:layout_constraintEnd_toEndOf="parent"
+                    app:layout_constraintStart_toEndOf="@id/tv_model_name"
+                    app:layout_constraintTop_toTopOf="parent"
                     tools:text="NPU"
                     tools:visibility="visible" />
-            </LinearLayout>
+            </androidx.constraintlayout.widget.ConstraintLayout>
 
             <LinearLayout
                 android:layout_width="wrap_content"
@@ -170,7 +180,7 @@
                     android:layout_height="wrap_content"
                     android:ellipsize="end"
                     android:fontFeatureSettings="tnum"
-                    android:maxLines="1"
+                    android:maxLines="2"
                     android:textColor="@color/settings_text_secondary"
                     android:textSize="11.5sp"
                     android:visibility="invisible"
@@ -195,6 +205,21 @@
                 android:visibility="gone" />
 
             <com.google.android.material.button.MaterialButton
+                android:id="@+id/btn_model_pause_download"
+                style="@style/Widget.Material3.Button.TextButton"
+                android:layout_width="wrap_content"
+                android:layout_height="34dp"
+                android:insetTop="0dp"
+                android:insetBottom="0dp"
+                android:letterSpacing="0"
+                android:minHeight="0dp"
+                android:minWidth="0dp"
+                android:paddingHorizontal="8dp"
+                android:text="@string/model_pause"
+                android:textSize="12sp"
+                android:visibility="gone" />
+
+            <com.google.android.material.button.MaterialButton
                 android:id="@+id/btn_model_resume"
                 style="@style/Widget.Material3.Button.TextButton"
                 android:layout_width="wrap_content"
@@ -210,7 +235,7 @@
                 android:visibility="gone" />
 
             <com.google.android.material.button.MaterialButton
-                android:id="@+id/btn_model_pause"
+                android:id="@+id/btn_model_cancel_download"
                 style="@style/Widget.Material3.Button.TextButton"
                 android:layout_width="wrap_content"
                 android:layout_height="34dp"
@@ -220,7 +245,8 @@
                 android:minHeight="0dp"
                 android:minWidth="0dp"
                 android:paddingHorizontal="8dp"
-                android:text="@string/model_pause"
+                android:text="@string/download_cancel_task"
+                android:textColor="?attr/colorError"
                 android:textSize="12sp"
                 android:visibility="gone" />
 

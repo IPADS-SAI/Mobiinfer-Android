@@ -71,6 +71,7 @@ inline nlohmann::json moe_window_stats_to_json(const MoeWindowStats & stats) {
     return nlohmann::json{
         { "ready",                     stats.has_context },
         { "dynamic_env",               stats.dynamic_window_env },
+        { "mmproj_loaded",             stats.mmproj_loaded },
         { "context_size",              stats.context_size },
         { "active_draft_family",         stats.active_draft_family },
         { "width",                     stats.width },

@@ -108,6 +108,51 @@ class MainActivityHelpersModularityTest {
     }
 
     @Test
+    fun scrollAutoFollowStateMachineRespectsTouchAndUpwardDragDuringStreaming() {
+        val sm = ChatScrollAnchorController.AutoFollowStateMachine()
+        assertTrue(sm.autoFollow)
+        assertTrue(sm.canAutoPin(androidx.recyclerview.widget.RecyclerView.SCROLL_STATE_IDLE))
+
+        // Touch-down freezes auto-pin immediately before touch slop enters DRAGGING.
+        sm.onTouchDown()
+        assertFalse(sm.canAutoPin(androidx.recyclerview.widget.RecyclerView.SCROLL_STATE_IDLE))
+
+        // User starts dragging upward while still near bottom (atBottom=true initially).
+        sm.onScrollStateChanged(androidx.recyclerview.widget.RecyclerView.SCROLL_STATE_DRAGGING, atBottom = true)
+        assertFalse(sm.autoFollow)
+        // Synthetic dy=0 during drag must NOT re-enable auto-follow.
+        sm.onScrolled(androidx.recyclerview.widget.RecyclerView.SCROLL_STATE_DRAGGING, dy = 0, atBottom = true)
+        assertFalse(sm.autoFollow)
+        // Upward drag (dy < 0) locks auto-follow off even if momentarily atBottom=true.
+        sm.onScrolled(androidx.recyclerview.widget.RecyclerView.SCROLL_STATE_DRAGGING, dy = -24, atBottom = true)
+        assertFalse(sm.autoFollow)
+        sm.onTouchUpOrCancel()
+        // Settling to IDLE after upward drag must NOT snap back to bottom even if atBottom=true.
+        sm.onScrollStateChanged(androidx.recyclerview.widget.RecyclerView.SCROLL_STATE_IDLE, atBottom = true)
+        assertFalse(sm.autoFollow)
+
+        // Synthetic IDLE layout growth onScrolled(0, 0) must NEVER re-enable auto-follow.
+        sm.onScrolled(androidx.recyclerview.widget.RecyclerView.SCROLL_STATE_IDLE, dy = 0, atBottom = true)
+        assertFalse(sm.autoFollow)
+
+        // User actively scrolls downward (dy > 0) back to bottom -> re-enables auto-follow.
+        sm.onScrollStateChanged(androidx.recyclerview.widget.RecyclerView.SCROLL_STATE_DRAGGING, atBottom = false)
+        sm.onScrolled(androidx.recyclerview.widget.RecyclerView.SCROLL_STATE_DRAGGING, dy = 40, atBottom = false)
+        assertFalse(sm.autoFollow)
+        sm.onScrolled(androidx.recyclerview.widget.RecyclerView.SCROLL_STATE_DRAGGING, dy = 60, atBottom = true)
+        assertTrue(sm.autoFollow)
+        sm.onScrollStateChanged(androidx.recyclerview.widget.RecyclerView.SCROLL_STATE_IDLE, atBottom = true)
+        assertTrue(sm.canAutoPin(androidx.recyclerview.widget.RecyclerView.SCROLL_STATE_IDLE))
+
+        // Starting a new outgoing turn always restores auto-follow cleanly.
+        sm.onScrollStateChanged(androidx.recyclerview.widget.RecyclerView.SCROLL_STATE_DRAGGING, atBottom = false)
+        sm.onScrolled(androidx.recyclerview.widget.RecyclerView.SCROLL_STATE_DRAGGING, dy = -50, atBottom = false)
+        assertFalse(sm.autoFollow)
+        sm.resetForNewOutgoingTurn()
+        assertTrue(sm.canAutoPin(androidx.recyclerview.widget.RecyclerView.SCROLL_STATE_IDLE))
+    }
+
+    @Test
     fun legacySnapdragonChipMappingCoversEveryEnumEntry() {
         for (chip in ModelPrefsStore.LegacySnapdragonChip.entries) {
             assertTrue(DeviceCompatibilityNoticeController.legacySnapdragonChipNameRes(chip) != 0)

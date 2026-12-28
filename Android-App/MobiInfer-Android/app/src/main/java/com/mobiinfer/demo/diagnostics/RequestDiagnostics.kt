@@ -78,6 +78,9 @@ data class ServerRequestDiagnostics(
     val slotResetForced: Boolean = false,
     val slotResetReason: String = "none",
     val kvSnapshot: KvSnapshotDiagnostics = KvSnapshotDiagnostics(),
+    val kvTypeK: String? = null,
+    val kvTypeV: String? = null,
+    val pressureTier: Int = 0,
 )
 
 /**
@@ -112,6 +115,9 @@ data class RequestDiagnostics(
     val slotResetReason: String = "none",
     val kvSnapshot: KvSnapshotDiagnostics = KvSnapshotDiagnostics(),
     val lifecycle: LifecycleDelta = LifecycleDelta(),
+    val kvTypeK: String? = null,
+    val kvTypeV: String? = null,
+    val pressureTier: Int = 0,
 ) {
     /**
      * Exact formula matching UI `Prefill tok/s` (`eval_tokens * 1000.0 / prefill_ms`).

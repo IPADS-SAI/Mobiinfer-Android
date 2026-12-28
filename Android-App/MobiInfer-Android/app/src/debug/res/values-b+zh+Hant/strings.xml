@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="debug_log_viewer_title">除錯日誌</string>
+    <string name="debug_log_viewer_hint">包含應用程式日誌和上次異常結束的報告。長按可選取文字，或點選「全部複製」。</string>
+    <string name="debug_log_copy">全部複製</string>
+    <string name="debug_log_copied">日誌已複製到剪貼簿</string>
+    <string name="debug_log_empty">目前沒有日誌。請先在設定中啟用「除錯日誌」，然後重現問題。</string>
+    <string name="debug_log_clear_title">清除除錯日誌</string>
+    <string name="debug_log_clear_message">此操作無法復原。要繼續嗎？</string>
+    <string name="debug_log_clear_action">清除</string>
+</resources>

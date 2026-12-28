@@ -102,6 +102,9 @@ jobs:
       - name: Run Hexagon image memory policy test against patched image ggml
         run: bash ggml/src/ggml-hexagon/tests/run-memory-policy-test.sh
 
+      - name: Run physical core detection test against patched sdcpp
+        run: bash tools/imagegen/run-physical-cores-test.sh
+
       - name: Verify pure C11 compatibility of public imagegen and MoE C ABI headers
         run: |
           printf '#include "tools/imagegen/imagegen.h"\n#include "src/moe/sd_moe_abi.h"\n' \

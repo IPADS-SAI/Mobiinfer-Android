@@ -580,6 +580,11 @@ class WebFetchToolTest {
             val parsed = tool.parseArgumentsJson("""{"url":"http://127.0.0.1:${server.port}/big","max_chars":1e30}""")
             assertEquals(300, parsed?.maxOutputChars)
 
+            // 1b) Stringified numeric max_chars ("120") is accepted cleanly.
+            val parsedStr = tool.parseArgumentsJson("""{"url":"http://127.0.0.1:${server.port}/big","max_chars":"120"}""")
+            assertEquals(120, parsedStr?.maxOutputChars)
+            assertNull(tool.parseArgumentsJson("""{"url":"http://127.0.0.1:${server.port}/big","max_chars":"0"}"""))
+
             val ok = tool.execute(
                 request = ToolCallRequest(
                     callId = "huge_cap",

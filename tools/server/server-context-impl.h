@@ -271,6 +271,8 @@ public:
     llama_model * model_tgt = nullptr;
 
     mtmd_context * mctx = nullptr;
+    mutable std::mutex            mctx_mtx;
+    std::shared_ptr<mtmd_context> mctx_shared;
     std::atomic<mtmd_context *> mctx_atomic{nullptr};
     std::atomic<bool>           mtmd_ready{false};
     std::atomic<bool>           mtmd_allow_image{false};
@@ -283,6 +285,31 @@ public:
     int32_t batch_cap          = 0;
     int32_t batch_pos_cap_mult = 1;
     bool    batch_is_embd      = false;
+
+    void publish_mctx(mtmd_context * raw) {
+        std::shared_ptr<mtmd_context> next;
+        if (raw != nullptr) {
+            next = std::shared_ptr<mtmd_context>(raw, [](mtmd_context * p) {
+                if (p != nullptr) {
+                    mtmd_free(p);
+                }
+            });
+        }
+        std::shared_ptr<mtmd_context> prev;
+        {
+            std::lock_guard<std::mutex> lock(mctx_mtx);
+            prev = std::move(mctx_shared);
+            mctx_shared = std::move(next);
+            mctx = raw;
+            mctx_atomic.store(raw, std::memory_order_release);
+        }
+        prev.reset();
+    }
+
+    std::shared_ptr<mtmd_context> get_mctx_shared() const {
+        std::lock_guard<std::mutex> lock(mctx_mtx);
+        return mctx_shared;
+    }
 
     mtmd_context * get_mctx() const {
         return mctx_atomic.load(std::memory_order_acquire);
@@ -343,6 +370,7 @@ private:
     common_context_seq_rm_type ctx_dft_seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
 
     common_speculative_ptr spec;
+    int32_t next_draft_slot = 0; // first slot in the next round of verification row allocation
 
     // Optional disk-backed LRU session KV snapshot store for long-document / long-chat prefill skip.
     // Guarded by kv_snapshot_mtx so live reconfiguration from host/JNI threads never races

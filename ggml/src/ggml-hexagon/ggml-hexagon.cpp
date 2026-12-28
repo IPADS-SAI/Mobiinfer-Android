@@ -527,6 +527,11 @@ static bool ggml_hexagon_cpy_tensor_async_phys(ggml_backend_t backend_src, ggml_
     auto sess_src = static_cast<ggml_hexagon_session *>(backend_src->context);
     auto sess_dst = static_cast<ggml_hexagon_session *>(backend_dst->context);
 
+    htp_opnode probe_node(HTP_OP_CPY);
+    if (!htp_prepare_cpy_opnode(sess_src, src, dst, nullptr, 0, probe_node, nullptr)) {
+        return false;
+    }
+
     sess_src->mmap_tensor(src);
     auto sbuf_dst = sess_dst->mmap_tensor(dst);
 
@@ -547,7 +552,17 @@ static bool ggml_hexagon_cpy_tensor_async_phys(ggml_backend_t backend_src, ggml_
 
     ggml_tensor fence_tensor = sess_dst->make_fence_tensor(fence_slot);
 
-    sess_src->enqueue_cpy(src, dst, &fence_tensor, fence_seq);
+    // Cross-physical-NPU copy uses hardware fences to order execution, so keep
+    // `sess_src`'s batch open to coalesce the copy+signal op while still
+    // flushing `sess_dst` first if both sessions hold pending work.
+    sess_dst->prepare_peer_dependency(sess_src, /*flush_peer_batch=*/ false);
+    if (sess_src->has_error() || sess_dst->has_error()) {
+        return false;
+    }
+
+    if (!sess_src->enqueue_cpy(src, dst, &fence_tensor, fence_seq)) {
+        return false;
+    }
     sess_dst->enqueue_fence(&fence_tensor, fence_seq, /* wait = */ true);
 
     sess_dst->add_peer(sess_src);
@@ -559,6 +574,11 @@ static bool ggml_hexagon_cpy_tensor_async_virt(ggml_backend_t backend_src, ggml_
     auto sess_src = static_cast<ggml_hexagon_session *>(backend_src->context);
     auto sess_dst = static_cast<ggml_hexagon_session *>(backend_dst->context);
 
+    htp_opnode probe_node(HTP_OP_CPY);
+    if (!htp_prepare_cpy_opnode(sess_dst, src, dst, nullptr, 0, probe_node, nullptr)) {
+        return false;
+    }
+
     auto sbuf_src = sess_src->mmap_tensor(src);
     sess_dst->mmap_tensor(dst);
 
@@ -567,7 +587,17 @@ static bool ggml_hexagon_cpy_tensor_async_virt(ggml_backend_t backend_src, ggml_
     HEX_VERBOSE("ggml-hex: %s cpy-tensor-async %s -> %s size %zu\n",
                 sess_dst->name.c_str(), src->name, dst->name, ggml_nbytes(src));
 
-    sess_dst->enqueue_cpy(src, dst);
+    // Virtual peers share one physical NPU without hardware fences, so seal
+    // any pending producer batch before `sess_dst` consumes `src` to prevent
+    // round-trip splits from merging later ops into `sess_src`'s earlier batch.
+    sess_dst->prepare_peer_dependency(sess_src, /*flush_peer_batch=*/ true);
+    if (sess_src->has_error() || sess_dst->has_error()) {
+        return false;
+    }
+
+    if (!sess_dst->enqueue_cpy(src, dst)) {
+        return false;
+    }
     sess_dst->add_peer(sess_src);
 
     return true;
@@ -584,28 +614,38 @@ static bool ggml_backend_hexagon_cpy_tensor_async(ggml_backend_t backend_src, gg
         return false;
     }
 
+    if (ggml_hexagon_tensor_find_tiled_base(src, nullptr) != nullptr ||
+        ggml_hexagon_tensor_find_tiled_base(dst, nullptr) != nullptr) {
+        return false;
+    }
+
+    void * const prev_dst_extra = dst->extra;
     dst->extra = (void *) (uintptr_t) (ggml_hexagon_tensor_get_flags(src) &
         ~(HTP_TENSOR_FUSEABLE | HTP_TENSOR_HOST_DUAL_FA_ONLY | HTP_TENSOR_HOST_PINNABLE));
 
     try {
+        bool ok = false;
         if (sess_src == sess_dst) {
             HEX_VERBOSE("ggml-hex: %s cpy-tensor-async %s -> %s size %zu\n", sess_dst->name.c_str(), src->name, dst->name, ggml_nbytes(src));
-            sess_src->enqueue_cpy(src, dst);
-            return !sess_src->has_error();
+            ok = sess_src->enqueue_cpy(src, dst) && !sess_src->has_error();
+        } else if (sess_src->phys_idx != sess_dst->phys_idx) {
+            ok = ggml_hexagon_cpy_tensor_async_phys(backend_src, backend_dst, src, dst) &&
+                 !sess_src->has_error() && !sess_dst->has_error();
+        } else {
+            ok = ggml_hexagon_cpy_tensor_async_virt(backend_src, backend_dst, src, dst) &&
+                 !sess_src->has_error() && !sess_dst->has_error();
         }
-
-        if (sess_src->phys_idx != sess_dst->phys_idx) {
-            return ggml_hexagon_cpy_tensor_async_phys(backend_src, backend_dst, src, dst) &&
-                   !sess_src->has_error() && !sess_dst->has_error();
+        if (!ok) {
+            dst->extra = prev_dst_extra;
         }
-
-        return ggml_hexagon_cpy_tensor_async_virt(backend_src, backend_dst, src, dst) &&
-               !sess_src->has_error() && !sess_dst->has_error();
+        return ok;
     } catch (const std::exception & exc) {
+        dst->extra = prev_dst_extra;
         GGML_LOG_ERROR("ggml-hex: %s cpy-tensor-async exception: %s\n", sess_dst->c_name(), exc.what());
         sess_dst->set_nonfatal_error(HTP_STATUS_INTERNAL_ERR);
         return false;
     } catch (...) {
+        dst->extra = prev_dst_extra;
         GGML_LOG_ERROR("ggml-hex: %s cpy-tensor-async unknown exception\n", sess_dst->c_name());
         sess_dst->set_nonfatal_error(HTP_STATUS_INTERNAL_ERR);
         return false;
@@ -896,6 +936,13 @@ static void ggml_backend_hexagon_event_wait(ggml_backend_t backend, ggml_backend
         // same physical NPU runs sequentially in FIFO order
         if (sess->phys_idx == hex_event->sess->phys_idx) {
             if (sess != hex_event->sess) {
+                sess->prepare_peer_dependency(hex_event->sess, /*flush_peer_batch=*/ true);
+                if (sess->has_error() || hex_event->sess->has_error()) {
+                    if (!sess->has_error()) {
+                        sess->set_nonfatal_error(HTP_STATUS_INTERNAL_ERR);
+                    }
+                    return;
+                }
                 sess->add_peer(hex_event->sess);
             }
             return;
@@ -903,6 +950,13 @@ static void ggml_backend_hexagon_event_wait(ggml_backend_t backend, ggml_backend
 
         if (!sess->clone_buffer(hex_event->fence_sess->fence_buf)) {
             sess->set_nonfatal_error(HTP_STATUS_INTERNAL_ERR);
+            return;
+        }
+        sess->prepare_peer_dependency(hex_event->sess, /*flush_peer_batch=*/ false);
+        if (sess->has_error() || hex_event->sess->has_error()) {
+            if (!sess->has_error()) {
+                sess->set_nonfatal_error(HTP_STATUS_INTERNAL_ERR);
+            }
             return;
         }
         sess->add_peer(hex_event->sess);
@@ -1401,6 +1455,10 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     static_assert((unsigned int) HTP_TYPE_IQ3_NL_G16 == (unsigned int) GGML_TYPE_IQ3_NL_G16,
                   "please update hexagon_type to match ggml_type");
     static_assert((unsigned int) HTP_TYPE_IQ5_NL_G16 == (unsigned int) GGML_TYPE_IQ5_NL_G16,
+                  "please update hexagon_type to match ggml_type");
+    static_assert((unsigned int) HTP_TYPE_TQ4_0 == (unsigned int) GGML_TYPE_TQ4_0,
+                  "please update hexagon_type to match ggml_type");
+    static_assert((unsigned int) HTP_TYPE_TQ3_0 == (unsigned int) GGML_TYPE_TQ3_0,
                   "please update hexagon_type to match ggml_type");
     static_assert((unsigned int) HTP_TYPE_BF16 == (unsigned int) GGML_TYPE_BF16,
                   "please update hexagon_type to match ggml_type");

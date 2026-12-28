@@ -35,6 +35,7 @@
 #include "../src/llama-ext.h"
 #include "../src/llama-model-saver.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -1204,6 +1205,62 @@ int main() {
             CHECK_MSG(again.n_prompt_tokens_cache == 128 && after.hits == before.hits, "expected A from RAM");
             CHECK_MSG(after.saves == before.saves, "a RAM hit wrote a redundant snapshot");
             srv.stop();
+        }
+
+        // Four sampled tokens leave zero, one, four or twelve verification
+        // rows. Share scarce rows in turns, even with a two-token minimum.
+        for (int n_batch : { 4, 5, 8, 16 }) {
+            constexpr int n_slots = 4;
+            constexpr int predict = 12;
+            server_harness srv;
+            REQUIRE(srv.start({
+                "llama-server", "-m", llama_gguf, "--spec-draft-model", llama_gguf,
+                "--spec-draft-n-max", "3", "--spec-draft-n-min", n_batch == 8 ? "2" : "0", "--spec-draft-p-min", "0.0",
+                "-c", "2048", "--parallel", "4", "-b", std::to_string(n_batch), "-ub", "1", "--kv-unified",
+                "-fa", "on", "--no-warmup", "-ngl", "0", "-t", "1",
+            }), "parallel speculative server start failed");
+            auto rd = srv.ctx.get_response_reader();
+            std::vector<server_task> tasks;
+            std::vector<int> ids;
+            for (int i = 0; i < n_slots; ++i) {
+                auto & t = tasks.emplace_back(SERVER_TASK_TYPE_COMPLETION);
+                t.id = rd.get_new_id();
+                ids.push_back(t.id);
+                t.id_slot = i;
+                t.params.n_predict = predict;
+                t.params.cache_prompt = false;
+                t.params.stream = false;
+                t.params.return_tokens = true;
+                t.params.sampling.ignore_eos = true;
+                t.params.sampling.logit_bias.push_back({ 2, -INFINITY });
+                t.params.sampling.temp = 0.0f;
+                t.params.sampling.seed = 42;
+                t.tokens.insert(make_prompt(1, 801 + i));
+            }
+            rd.post_tasks(std::move(tasks));
+            std::vector<llama_tokens> outputs(n_slots);
+            for (int i = 0; i < n_slots; ++i) {
+                auto res = rd.next([]() { return false; }, 10);
+                REQUIRE(res && !res->is_error(), "parallel speculative request failed");
+                auto * cmpl = dynamic_cast<server_task_result_cmpl_final *>(res.get());
+                REQUIRE(cmpl && cmpl->n_decoded == predict, "parallel speculative length mismatch");
+                const auto it = std::find(ids.begin(), ids.end(), cmpl->id);
+                REQUIRE(it != ids.end(), "unexpected speculative response id");
+                outputs[it - ids.begin()] = cmpl->tokens;
+                CHECK_MSG((cmpl->timings.draft_n > 0) == (n_batch > n_slots),
+                          "unexpected draft participation for verification batch " + std::to_string(n_batch));
+            }
+            srv.stop();
+
+            server_harness ref;
+            REQUIRE(ref.start({
+                "llama-server", "-m", llama_gguf, "-c", "512", "--parallel", "1",
+                "-b", "8", "-ub", "1", "-fa", "on", "--no-warmup", "-ngl", "0", "-t", "1",
+            }), "parallel target reference start failed");
+            for (int i = 0; i < n_slots; ++i) {
+                const auto expected = run_completion(ref.ctx, make_prompt(1, 801 + i), predict, false);
+                CHECK_MSG(outputs[i] == expected.tokens, "speculative output differs from target");
+            }
         }
 
         // Child slots share the parent's prefill. A short suffix must not trigger

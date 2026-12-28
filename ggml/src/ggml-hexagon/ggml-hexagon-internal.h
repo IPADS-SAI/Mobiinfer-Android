@@ -36,6 +36,7 @@
 #include "htp-drv.h"
 #include "ggml-hexagon-oppoll.h"
 #include "ggml-hexagon-wait.h"
+#include "ggml-hexagon-sync.h"
 #include "ggml-hexagon-rtt.h"
 #include "ggml-hexagon-config.h"
 #include "ggml-hexagon-graph-cache.h"
@@ -494,7 +495,7 @@ struct ggml_hexagon_session {
     void prepare_node_buffers(const htp_opnode & node);
     void enqueue_mdev_group();
     void enqueue_op(const htp_opnode & node);
-    void enqueue_cpy(const ggml_tensor * src, ggml_tensor * dst, const ggml_tensor * sync_tensor = nullptr, uint32_t fence_seq = 0);
+    bool enqueue_cpy(const ggml_tensor * src, ggml_tensor * dst, const ggml_tensor * sync_tensor = nullptr, uint32_t fence_seq = 0);
     void enqueue_fence(const ggml_tensor * sync_tensor, uint32_t fence_seq = 0, bool wait = true);
     void enqueue_allreduce(const ggml_tensor * dst, const std::vector<const ggml_tensor *> & src_tensors,
                            const std::vector<const ggml_tensor *> & sync_tensors, uint32_t rank, uint32_t n_ranks,
@@ -565,6 +566,10 @@ struct ggml_hexagon_session {
             phys_peers.insert(peer);
         }
     }
+
+    // Break open-batch / pending-peer cycles before adding a new dependency
+    // edge `this -> peer` (consumer depends on producer).
+    void prepare_peer_dependency(ggml_hexagon_session * peer, bool flush_peer_batch = true);
 
     // Drain any remaining queued DSP responses and clear sticky non-fatal
     // error state once no ggml_backend handle is active on this session.

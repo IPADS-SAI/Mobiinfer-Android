@@ -2,6 +2,13 @@
 
 #include "android_env_guard.h"
 #include "hexagon_arch.h"
+#if __has_include("common/ram_tier.h")
+#include "common/ram_tier.h"
+#elif __has_include("../../../../../../common/ram_tier.h")
+#include "../../../../../../common/ram_tier.h"
+#else
+#error "ram_tier.h is required"
+#endif
 
 #include <nlohmann/json.hpp>
 
@@ -220,7 +227,7 @@ struct DraftDefaultsInput {
 };
 
 inline int default_hc_group_norm(const DraftDefaultsInput & in) {
-    return in.is_dflash && in.qwen4 && in.is_q2k_layer ? 1 : 2;
+    return (in.is_dflash || in.is_dspine) && in.qwen4 && in.is_q2k_layer ? 1 : 2;
 }
 
 inline int default_draft_n_max(const DraftDefaultsInput & in) {
@@ -252,10 +259,17 @@ inline float default_draft_p_min(const DraftDefaultsInput & in) {
         if (!in.is_q2k_layer) {
             return in.cache_slots <= 140 ? 0.30f : 0.0f;
         }
-        // Keep cumulative p_min=0.25 on wider Q2_K windows (> 64 slots) instead
-        // of dropping to 0.0 so high-entropy prose (e.g. Chinese) does not flood
-        // cold-expert UFS reads with low-confidence draft tokens.
-        return in.cache_slots <= 64 ? 0.20f : 0.25f;
+        // Wide Q2_K windows (>= 128 slots, 96-98%+ hit rate) keep p_min=0.0 so
+        // cumulative-product truncation never clips DFlash2 n_max=6 prematurely
+        // (io_adapt throttles k dynamically if real UFS misses occur). Retain
+        // moderate static protection only for tighter windows (<= 64: 0.20, 65..127: 0.10).
+        if (in.cache_slots <= 64) {
+            return 0.20f;
+        }
+        if (in.cache_slots < 128) {
+            return 0.10f;
+        }
+        return 0.0f;
     }
     return 0.0f;
 }
@@ -411,18 +425,19 @@ struct ChunkWatermarks {
 // wider resident decode window without sacrificing ZRAM protection.
 inline ChunkWatermarks resolve_default_chunk_watermarks(
         int64_t phys_ram_bytes, bool kv_streaming, bool reserve_q3k_prefill = false) {
-    constexpr int64_t kGiB = 1024LL * 1024LL * 1024LL;
     ChunkWatermarks wm{};
-    if (reserve_q3k_prefill && !kv_streaming && phys_ram_bytes >= 14LL * kGiB && phys_ram_bytes < 18LL * kGiB) {
+    if (reserve_q3k_prefill && !kv_streaming &&
+        phys_ram_bytes >= static_cast<int64_t>(kRamTier16GbBytes) &&
+        phys_ram_bytes < static_cast<int64_t>(kRamTier24GbBytes)) {
         // Restoring the idle KV/recurrent state (~268 MiB) can starve the first
         // mandatory shared prefill bank (up to four ~80 MiB chunks). Leave
         // room before decode cache growth, retaining the 350 MiB hysteresis.
         wm.shrink_low_mb = 1600;
         wm.grow_high_mb  = 1950;
-    } else if (phys_ram_bytes >= 14LL * kGiB) {
+    } else if (phys_ram_bytes >= static_cast<int64_t>(kRamTier16GbBytes)) {
         wm.shrink_low_mb = 1200;
         wm.grow_high_mb  = 1550;
-    } else if (phys_ram_bytes >= 10LL * kGiB) {
+    } else if (phys_ram_bytes >= static_cast<int64_t>(kRamTier12GbBytes)) {
         wm.shrink_low_mb = 950;
         wm.grow_high_mb  = 1450;
     } else {
@@ -434,6 +449,27 @@ inline ChunkWatermarks resolve_default_chunk_watermarks(
         wm.grow_high_mb  = std::max<int32_t>(wm.grow_high_mb,  2400);
     }
     return wm;
+}
+
+// Extra headroom above the chunk-pager shrink floor when reclaiming excess
+// MoE decode growth chunks on a fresh conversation reset, leaving room for
+// the next conversation's initial prefill delta bank without evicting base
+// chunks or touching chunks when plenty of RAM is available.
+inline constexpr int32_t kConversationResetPrefillHeadroomMb = 384;
+
+inline int32_t resolve_conversation_reset_reclaim_low_mb(
+        bool    elastic_active,
+        int64_t phys_ram_bytes,
+        bool    kv_streaming,
+        bool    reserve_q3k_prefill,
+        int32_t configured_shrink_low_mb = 0) {
+    if (!elastic_active) {
+        return 0;
+    }
+    const int32_t base_low_mb = configured_shrink_low_mb > 0
+        ? configured_shrink_low_mb
+        : resolve_default_chunk_watermarks(phys_ram_bytes, kv_streaming, reserve_q3k_prefill).shrink_low_mb;
+    return base_low_mb + kConversationResetPrefillHeadroomMb;
 }
 
 // A prompt checkpoint is an optional copy, separate from live KV and disk
@@ -848,6 +884,28 @@ inline std::string normalize_dense_backend_code(std::string_view code) {
         return "vulkan";
     }
     return "cpu";
+}
+
+// Maximum draft GGUF size eligible for single-HTP1 pinning on dual-HTP layer
+// splits (DFlashSpine ~226 MiB, DFlash2 Q4_0 ~233 MiB, DFlash2 Q8_0 ~431 MiB).
+inline constexpr int64_t kUpperHtpDraftPinMaxBytes = 768LL * 1024 * 1024;
+
+// Pin compact DFlashSpine and DFlash2 draft models to the upper-half HTP
+// session (HTP1) on dual-HTP layer splits instead of inheriting the target's
+// {HTP0, HTP1} device list. Keeping compact drafts on HTP1 avoids splitting a
+// small draft across HTP0/HTP1 (eliminating cross-HTP peer-dependency batch
+// flushes on every draft step) and preserves single-device HTP fastpaths
+// (Q8_0 QSA KV and direct HTP GDN for DFlashSpine).
+inline bool should_pin_draft_to_upper_htp(
+        bool is_dspine, bool is_dflash, int n_htp, bool has_htp1, int64_t draft_bytes = 0) {
+    if (!(is_dspine || is_dflash) || n_htp <= 1 || !has_htp1) {
+        return false;
+    }
+    return draft_bytes <= 0 || draft_bytes <= kUpperHtpDraftPinMaxBytes;
+}
+
+inline bool should_pin_dspine_draft_to_upper_htp(bool is_dspine, int n_htp, bool has_htp1) {
+    return should_pin_draft_to_upper_htp(is_dspine, /*is_dflash=*/false, n_htp, has_htp1);
 }
 
 } // namespace mobiinfer
