@@ -187,4 +187,130 @@ class DiagnosticReportBuilderTest {
         assertTrue(DiagnosticReportBuilder.isNonLoopbackIpv6("fe80::1%wlan0"))
         assertTrue(DiagnosticReportBuilder.isNonLoopbackIpv6("::ffff:192.0.2.42"))
     }
+
+    @Test
+    fun includesOnlyTheCurrentValidatedProbeAndImagePolicyInNormalReports() {
+        val runtime = RuntimeCapabilitiesTest.readyRuntime()
+        val q = RuntimeBackendQuarantine()
+        val header = DiagnosticReportBuilder.runtimeCapabilityHeader(runtime, lowMemory = false, quarantine = q)
+        val report = DiagnosticReportBuilder.buildReport(sampleSnapshot().copy(capabilitySnapshot = header), "ok")
+        assertTrue(report.contains("schema_version: 2 | source: CURRENT_PROBE | status: READY"))
+        assertTrue(report.contains("ram_tier: RAM_16G | vmem_tier: HIGH"))
+        assertTrue(report.contains("backend.HEXAGON: status=READY reason_code=none selected_skel=v81 raw_arch=81"))
+        assertTrue(report.contains("active_backend: NPU_HEXAGON"))
+        assertTrue(report.contains("image_skels: v81 | image_policy_skel: v81"))
+        assertFalse(report.contains("private-fingerprint"))
+
+        q.recordImageInitFailure(RuntimeBackendQuarantine.ReasonCodes.IMAGE_HTP_INIT_FAILED)
+        val updated = DiagnosticReportBuilder.runtimeCapabilityHeader(runtime, false, q)
+        assertEquals(VmemTier.NONE, updated.vmemTier)
+        assertTrue(updated.quarantineSummary.contains("IMAGE_HEXAGON(image_htp_init_failed,hits=1,ttl=session)"))
+        assertTrue(runtime.admitted(ProbeBackend.HEXAGON))
+    }
+
+    @Test
+    fun unprobedSocTextCannotImplyASelectedSkelOrMemoryBudget() {
+        val snapshot = sampleSnapshot().copy(socName = "SM8750", runtimeBackend = "HTP0 v79")
+        val report = DiagnosticReportBuilder.buildReport(snapshot, recentLogs = "ok")
+        assertTrue(report.contains("source: STATIC_TIER0 | status: UNKNOWN"))
+        assertTrue(report.contains("vmem_tier: NONE"))
+        assertFalse(report.contains("selected_skel=v79"))
+        val unavailable = DiagnosticReportBuilder.runtimeCapabilityHeader(
+            RuntimeCapabilitiesTest.readyRuntime().copy(profile = null, activeBackend = RuntimeBackend.CPU),
+            lowMemory = false,
+        )
+        assertEquals("PROBE_UNAVAILABLE", unavailable.source)
+        assertEquals(VmemTier.NONE, unavailable.vmemTier)
+    }
+
+    @Test
+    fun redactsPathsSerialNumbersSecretsAndHostileFieldsInCapabilityHeader() {
+        val hostile = DiagnosticReportBuilder.CapabilitySnapshotHeader(
+            source = "PROBED /data/user/0/com.mobiinfer.demo/secret",
+            status = "FAILED",
+            abi = "arm64-v8a Bearer secret-tok-999",
+            socModel = "SM8750 ro.serialno=SN9876543210",
+            cpuIsa = listOf("crc32", "/data/user/0/evil", "sk-secret12345678", "asimddp"),
+            shippedSkels = listOf(79, -5, 9999),
+            backends = listOf(
+                DiagnosticReportBuilder.CapabilityBackendSummary(
+                    "HEXAGON", "FAILED", "open /data/data/com.mobiinfer.demo/lib.so api_key=leak123 serial=DEV99999",
+                ),
+            ),
+        )
+        val rendered = DiagnosticReportBuilder.formatCapabilitySnapshotHeader(hostile)
+
+        assertFalse(rendered.contains("/data/user/0"))
+        assertFalse(rendered.contains("/data/data/"))
+        assertFalse(rendered.contains("SN9876543210"))
+        assertFalse(rendered.contains("DEV99999"))
+        assertFalse(rendered.contains("secret-tok-999"))
+        assertFalse(rendered.contains("sk-secret12345678"))
+        assertFalse(rendered.contains("leak123"))
+        assertTrue(rendered.contains("cpu_isa: asimddp,crc32"))
+        assertTrue(rendered.contains("shipped_skels: v79"))
+
+        // Direct sanitizeDiagnosticText redacts device identifiers (serial / android_id / imei).
+        val idRaw = "ro.boot.serialno=ABC123456789 android_id=0123456789abcdef imei=358240051111110"
+        val idClean = DiagnosticReportBuilder.sanitizeDiagnosticText(idRaw)
+        assertFalse(idClean.contains("ABC123456789"))
+        assertFalse(idClean.contains("0123456789abcdef"))
+        assertFalse(idClean.contains("358240051111110"))
+        assertTrue(idClean.contains("<redacted-id>"))
+    }
+
+    @Test
+    fun crashReportCoordinatorEnrichesPendingCrashIdempotentlyAndNeverBlocks() {
+        val baseReport = CrashReportStore.PendingCrashReport(
+            clientReportId = "rpt001",
+            crashType = CrashReportStore.TYPE_NATIVE_EXIT,
+            exitTimestampMs = 1_700_000_000_000L,
+            appVersion = "0.5.13",
+            versionCode = 31L,
+            androidRelease = "16",
+            sdkInt = 36,
+            deviceManufacturer = "TestOEM",
+            deviceModel = "PhoneZ",
+            socModel = "SM8750",
+            abi = "arm64-v8a",
+            summary = "CRASH_NATIVE (status=6)",
+            reportText = """
+                # MobiInfer Crash Report
+                Crash Type: native_exit
+
+                ## App & Device
+                - App Version: 0.5.13 (code 31)
+                - SoC / ABI: SM8750 / arm64-v8a
+
+                ## Historical Process Exit
+                - Reason: CRASH_NATIVE
+            """.trimIndent(),
+        )
+
+        val enriched = CrashReportCoordinator.enrichPendingReport(baseReport)
+        assertTrue(enriched.reportText.contains("## Device Capability Snapshot"))
+        assertTrue(enriched.reportText.contains("source: PREVIOUS_PROCESS_UNAVAILABLE | status: UNKNOWN"))
+        assertFalse(enriched.reportText.contains("status=READY"))
+        assertFalse(enriched.reportText.contains("dmabuf_oom"))
+        assertTrue(
+            "Capability snapshot should appear after App & Device and before Historical Process Exit",
+            enriched.reportText.indexOf("## App & Device") <
+                enriched.reportText.indexOf("## Device Capability Snapshot") &&
+                enriched.reportText.indexOf("## Device Capability Snapshot") <
+                enriched.reportText.indexOf("## Historical Process Exit"),
+        )
+
+        // Calling enrichment twice is strictly idempotent (no duplicate sections).
+        val enrichedAgain = CrashReportCoordinator.enrichPendingReport(enriched)
+        assertEquals(
+            1,
+            Regex("## Device Capability Snapshot").findAll(enrichedAgain.reportText).count(),
+        )
+
+        assertTrue(enriched.reportText.contains("runtime_quarantine: unknown"))
+        val existing = baseReport.copy(reportText = "## Device Capability Snapshot\noriginal evidence")
+        assertEquals(existing, CrashReportCoordinator.enrichPendingReport(existing))
+        val full = "a".repeat(CrashReportStore.MAX_REPORT_TEXT_CHARS - 20) + "important tail"
+        assertEquals(full, CrashReportCoordinator.enrichPendingReport(baseReport.copy(reportText = full)).reportText)
+    }
 }

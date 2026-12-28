@@ -89,9 +89,11 @@ class VisionUxPrewarmAndResolutionTest {
         )
 
         assertEquals(VisionPrewarmPolicy.Decision.Proceed, eval())
-        // Boundary: exact 1024 MiB floor and unknown (-1L) availMem are allowed (native side also checks /proc/meminfo).
+        // The worker applies the projector-specific watermark after this coarse check.
+        assertEquals(1024L shl 20, VisionPrewarmPolicy.MIN_AVAIL_MEM_BYTES)
         assertEquals(VisionPrewarmPolicy.Decision.Proceed, eval(availMemBytes = VisionPrewarmPolicy.MIN_AVAIL_MEM_BYTES))
-        assertEquals(VisionPrewarmPolicy.Decision.Proceed, eval(availMemBytes = -1L))
+        assertEquals(VisionPrewarmPolicy.Decision.Skip("unknown_avail_ram"), eval(availMemBytes = -1L))
+        assertEquals(VisionPrewarmPolicy.Decision.Proceed, eval(availMemBytes = 1272L shl 20))
 
         assertEquals(VisionPrewarmPolicy.Decision.Skip("not_npu_moe"), eval(isHexagonNpuMoe = false))
         assertEquals(VisionPrewarmPolicy.Decision.Skip("image_gen_mode"), eval(isImageMode = true))
@@ -128,12 +130,14 @@ class VisionUxPrewarmAndResolutionTest {
         assertTrue(already!!.isReady)
         assertFalse(already.prewarmed)
 
-        val skipped = LocalServerChatClient.parseVisionPrewarmResult(
-            """{"status":"skipped","reason":"low_ram","avail_mb":512,"prewarmed":false,"elapsed_ms":0}"""
-        )
-        assertNotNull(skipped)
-        assertFalse(skipped!!.isReady)
-        assertEquals("low_ram", skipped.reason)
+        for (reason in listOf("low_ram", "unknown_ram", "insufficient_headroom", "cached_prompt")) {
+            val skipped = LocalServerChatClient.parseVisionPrewarmResult(
+                """{"status":"skipped","reason":"$reason","prewarmed":false,"elapsed_ms":0}"""
+            )
+            assertNotNull(skipped)
+            assertFalse(skipped!!.isReady)
+            assertEquals(reason, skipped.reason)
+        }
 
         val inFlight = LocalServerChatClient.parseVisionPrewarmResult(
             """{"status":"in_flight","prewarmed":false,"elapsed_ms":0}"""

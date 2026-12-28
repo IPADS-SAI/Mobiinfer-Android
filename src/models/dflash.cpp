@@ -853,16 +853,16 @@ static bool dflash_host_shortlist_ok(const ggml_tensor * t) {
 // graph split and cross-backend copy barrier.
 class llm_graph_input_dflash_embd : public llm_graph_input_i {
 public:
-    llm_graph_input_dflash_embd(const ggml_tensor * tok_embd, int64_t n_embd)
-        : tok_embd(tok_embd), n_embd(n_embd) {}
+    llm_graph_input_dflash_embd(const ggml_tensor * tok_embd, int64_t n_embd, int64_t token_offset = 0)
+        : tok_embd(tok_embd), n_embd(n_embd), token_offset(token_offset) {}
 
     void set_input(const llama_ubatch * ubatch) override {
         GGML_ASSERT(ubatch->token != nullptr && embd != nullptr);
-        const int64_t n_tokens = ubatch->n_tokens;
-        GGML_ASSERT(embd->ne[0] == n_embd && embd->ne[1] == n_tokens);
+        const int64_t n_noise = (int64_t) ubatch->n_tokens - token_offset;
+        GGML_ASSERT(n_noise > 0 && embd->ne[0] == n_embd && embd->ne[1] == n_noise);
 
         const size_t row_bytes = (size_t) n_embd * sizeof(float);
-        scratch.resize((size_t) n_tokens * (size_t) n_embd);
+        scratch.resize((size_t) n_noise * (size_t) n_embd);
         float * dst = scratch.data();
 
         const auto * traits = tok_embd->type == GGML_TYPE_F32 ? nullptr : ggml_get_type_traits(tok_embd->type);
@@ -870,8 +870,8 @@ public:
         const size_t nb1 = tok_embd->nb[1];
         const int64_t n_vocab = tok_embd->ne[1];
 
-        for (int64_t i = 0; i < n_tokens; ++i) {
-            const int32_t tid = ubatch->token[i];
+        for (int64_t i = 0; i < n_noise; ++i) {
+            const int32_t tid = ubatch->token[token_offset + i];
             GGML_ASSERT(tid >= 0 && tid < n_vocab);
             float * out_row = dst + (size_t) i * (size_t) n_embd;
 
@@ -879,7 +879,7 @@ public:
                 std::memcpy(out_row, cached_row.data(), row_bytes);
                 continue;
             }
-            if (i > 0 && tid == ubatch->token[i - 1]) {
+            if (i > 0 && tid == ubatch->token[token_offset + i - 1]) {
                 std::memcpy(out_row, dst + (size_t) (i - 1) * (size_t) n_embd, row_bytes);
                 if (cached_tid != tid) {
                     cached_tid = tid;
@@ -896,22 +896,47 @@ public:
             }
         }
 
-        ggml_backend_tensor_set(embd, dst, 0, (size_t) n_tokens * row_bytes);
+        ggml_backend_tensor_set(embd, dst, 0, (size_t) n_noise * row_bytes);
     }
 
     bool can_reuse(const llm_graph_params & params) override {
         return params.ubatch.token != nullptr && !params.ubatch.embd &&
-               embd != nullptr && embd->ne[1] == params.ubatch.n_tokens;
+               embd != nullptr && (int64_t) params.ubatch.n_tokens - token_offset == embd->ne[1];
     }
 
-    ggml_tensor * embd = nullptr; // F32 [n_embd, n_tokens]
+    ggml_tensor * embd = nullptr; // F32 [n_embd, n_noise]
 
 private:
-    const ggml_tensor * tok_embd   = nullptr;
-    const int64_t       n_embd     = 0;
-    int32_t             cached_tid = -1;
+    const ggml_tensor * tok_embd     = nullptr;
+    const int64_t       n_embd       = 0;
+    const int64_t       token_offset = 0;
+    int32_t             cached_tid   = -1;
     std::vector<float>  cached_row;
     std::vector<float>  scratch;
+};
+
+class llm_graph_input_dflash_fused_feat : public llm_graph_input_i {
+public:
+    llm_graph_input_dflash_fused_feat(const float * const * feat_ptr, int64_t n_embd_enc, int64_t n_inj)
+        : feat_ptr(feat_ptr), n_embd_enc(n_embd_enc), n_inj(n_inj) {}
+
+    void set_input(const llama_ubatch * /*ubatch*/) override {
+        GGML_ASSERT(feat_ptr != nullptr && *feat_ptr != nullptr && feat != nullptr);
+        ggml_backend_tensor_set(feat, *feat_ptr, 0, (size_t) n_inj * (size_t) n_embd_enc * sizeof(float));
+    }
+
+    bool can_reuse(const llm_graph_params & params) override {
+        return params.dflash_fused_inject_n == n_inj &&
+               params.dflash_fused_inject_feat == feat_ptr &&
+               feat != nullptr && feat->ne[1] == n_inj;
+    }
+
+    ggml_tensor * feat = nullptr; // F32 [n_embd_enc, n_inj]
+
+private:
+    const float * const * feat_ptr   = nullptr;
+    const int64_t         n_embd_enc = 0;
+    const int64_t         n_inj      = 0;
 };
 
 // DFlash2 bilinear chain selector: builds top-k candidate shortlist and predecessor-conditioned
@@ -925,12 +950,13 @@ static void build_dflash2_selector(
         ggml_tensor * embd_in,
         int64_t pos_offset = 0,
         float deferred_logit_scale = 0.0f,
-        ggml_tensor * gate_in = nullptr) {
+        ggml_tensor * gate_in = nullptr,
+        int64_t n_noise_tokens = -1) {
     ggml_context * ctx0 = g.ctx0;
     auto         & res  = g.res;
 
     const auto & hparams = g.hparams;
-    const int64_t n_tokens = g.n_tokens;
+    const int64_t n_tokens = n_noise_tokens > 0 ? n_noise_tokens : g.n_tokens;
     const int64_t n_embd   = g.n_embd;
 
     const int64_t top_k    = hparams.dflash_selector_top_k;
@@ -1232,12 +1258,46 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
             dflash_host_table_ok(model.dflash_selector_next) &&
             dflash_host_shortlist_ok(model.dflash_shortlist_ids);
 
+    const bool fused_inj_denoise =
+            params.dflash_fused_inject_n > 0 &&
+            params.dflash_fused_inject_feat != nullptr &&
+            ubatch.token != nullptr &&
+            params.dflash_fused_inject_n < n_tokens;
+    const int64_t n_inj   = fused_inj_denoise ? (int64_t) params.dflash_fused_inject_n : 0;
+    const int64_t n_noise = n_tokens - n_inj;
+
+    ggml_tensor * inp_g_fused   = nullptr;
+    ggml_tensor * inp_pos_inj   = nullptr;
+    ggml_tensor * inp_pos_noise = inp_pos;
+    if (fused_inj_denoise) {
+        auto inp_f = std::make_unique<llm_graph_input_dflash_fused_feat>(
+                params.dflash_fused_inject_feat, hparams.n_embd_inp_enc(), n_inj);
+        inp_f->feat = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hparams.n_embd_inp_enc(), n_inj);
+        ggml_set_input(inp_f->feat);
+        ggml_tensor * f_cur = build_lora_mm(model.fc, inp_f->feat);
+        inp_g_fused = build_norm(f_cur, model.output_norm_enc, NULL, LLM_NORM_RMS, -1);
+        res->add_input(std::move(inp_f));
+
+        if (rope_type == GGML_ROPE_TYPE_MROPE) {
+            ggml_tensor * pos_2d = ggml_reshape_2d(ctx0, inp_pos, n_tokens, 4);
+            inp_pos_inj = ggml_reshape_1d(ctx0,
+                    ggml_cont(ctx0, ggml_view_2d(ctx0, pos_2d, n_inj, 4, pos_2d->nb[1], 0)),
+                    n_inj * 4);
+            inp_pos_noise = ggml_reshape_1d(ctx0,
+                    ggml_cont(ctx0, ggml_view_2d(ctx0, pos_2d, n_noise, 4, pos_2d->nb[1], (size_t) n_inj * pos_2d->nb[0])),
+                    n_noise * 4);
+        } else {
+            inp_pos_inj   = ggml_view_1d(ctx0, inp_pos, n_inj, 0);
+            inp_pos_noise = ggml_view_1d(ctx0, inp_pos, n_noise, (size_t) n_inj * inp_pos->nb[0]);
+        }
+    }
+
     ggml_tensor * inp_tokens = nullptr;
     ggml_tensor * inpL       = nullptr;
     if (dflash_use_host_embd) {
-        auto inp = std::make_unique<llm_graph_input_dflash_embd>(tok_embd, n_embd);
+        auto inp = std::make_unique<llm_graph_input_dflash_embd>(tok_embd, n_embd, n_inj);
 
-        inp->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_tokens);
+        inp->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_noise);
         ggml_set_input(inp->embd);
 
         inpL = inp->embd;
@@ -1251,9 +1311,11 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
         ggml_set_input(inp->tokens);
         res->t_inp_tokens = inp->tokens;
 
-        inp_tokens = inp->tokens;
+        inp_tokens = fused_inj_denoise
+            ? ggml_view_1d(ctx0, inp->tokens, n_noise, (size_t) n_inj * inp->tokens->nb[0])
+            : inp->tokens;
 
-        inpL = ggml_get_rows(ctx0, tok_embd, inp->tokens);
+        inpL = ggml_get_rows(ctx0, tok_embd, inp_tokens);
         cb(inpL, "inp_noise_embd", -1);
 
         res->add_input(std::move(inp));
@@ -1276,23 +1338,83 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
         ggml_tensor * Kcur = build_lora_mm(layer.wk, noise_norm);
         ggml_tensor * Vcur = build_lora_mm(layer.wv, noise_norm);
 
-        Qcur = ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head,    n_tokens);
-        Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
-        Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
+        Qcur = ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head,    n_noise);
+        Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_noise);
+        Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_noise);
 
         Qcur = build_norm(Qcur, layer.attn_q_norm, NULL, LLM_NORM_RMS, il);
         Kcur = build_norm(Kcur, layer.attn_k_norm, NULL, LLM_NORM_RMS, il);
 
-        Qcur = build_rope(Qcur, inp_pos);
-        Kcur = build_rope(Kcur, inp_pos);
+        Qcur = build_rope(Qcur, inp_pos_noise);
+        Kcur = build_rope(Kcur, inp_pos_noise);
         cb(Qcur, "Qcur", il);
         cb(Kcur, "Kcur", il);
         cb(Vcur, "Vcur", il);
 
         // cache-aware, non-causal attention
-        ggml_tensor * cur = use_iswa
-            ? build_attn(inp_attn_iswa, layer.wo, NULL, NULL, Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il)
-            : build_attn(inp_attn,      layer.wo, NULL, NULL, Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
+        ggml_tensor * cur = nullptr;
+        if (fused_inj_denoise) {
+            ggml_tensor * Kcur_inj = build_lora_mm(layer.wk, inp_g_fused);
+            ggml_tensor * Vcur_inj = build_lora_mm(layer.wv, inp_g_fused);
+            Kcur_inj = ggml_reshape_3d(ctx0, Kcur_inj, n_embd_head, n_head_kv, n_inj);
+            Vcur_inj = ggml_reshape_3d(ctx0, Vcur_inj, n_embd_head, n_head_kv, n_inj);
+            Kcur_inj = build_norm(Kcur_inj, layer.attn_k_norm, NULL, LLM_NORM_RMS, il);
+            Kcur_inj = build_rope(Kcur_inj, inp_pos_inj);
+
+            ggml_tensor * Kcur_all = ggml_concat(ctx0, Kcur_inj, Kcur, 2);
+            ggml_tensor * Vcur_all = ggml_concat(ctx0, Vcur_inj, Vcur, 2);
+
+            const bool is_swa = use_iswa && hparams.is_swa(il);
+            const auto * kv = use_iswa
+                ? (is_swa ? inp_attn_iswa->mctx->get_swa() : inp_attn_iswa->mctx->get_base())
+                : inp_attn->mctx;
+            ggml_tensor * k_idxs = use_iswa
+                ? (is_swa ? inp_attn_iswa->get_k_idxs_swa() : inp_attn_iswa->get_k_idxs())
+                : inp_attn->get_k_idxs();
+            ggml_tensor * v_idxs = use_iswa
+                ? (is_swa ? inp_attn_iswa->get_v_idxs_swa() : inp_attn_iswa->get_v_idxs())
+                : inp_attn->get_v_idxs();
+            ggml_tensor * kq_mask = use_iswa
+                ? (is_swa ? inp_attn_iswa->get_kq_mask_swa() : inp_attn_iswa->get_kq_mask())
+                : inp_attn->get_kq_mask();
+            ggml_tensor * k_rot = use_iswa
+                ? (is_swa ? inp_attn_iswa->self_k_rot_swa : inp_attn_iswa->self_k_rot)
+                : inp_attn->self_k_rot;
+            ggml_tensor * v_rot = use_iswa
+                ? (is_swa ? inp_attn_iswa->self_v_rot_swa : inp_attn_iswa->self_v_rot)
+                : inp_attn->self_v_rot;
+
+            if (k_rot) {
+                Qcur     = llama_mul_mat_hadamard(ctx0, Qcur,     k_rot);
+                Kcur_all = llama_mul_mat_hadamard(ctx0, Kcur_all, k_rot);
+            }
+            if (v_rot) {
+                Vcur_all = llama_mul_mat_hadamard(ctx0, Vcur_all, v_rot);
+            }
+            ggml_build_forward_expand(gf, Qcur);
+            ggml_build_forward_expand(gf, Vcur_all);
+            ggml_build_forward_expand(gf, Kcur_all);
+            ggml_build_forward_expand(gf, kv->cpy_k(ctx0, Kcur_all, k_idxs, il));
+            ggml_build_forward_expand(gf, kv->cpy_v(ctx0, Vcur_all, v_idxs, il));
+
+            ggml_tensor * kq_mask_noise = ggml_view_2d(
+                    ctx0, kq_mask, kq_mask->ne[0], n_noise, kq_mask->nb[1], (size_t) n_inj * kq_mask->nb[1]);
+            cur = build_attn_mha(
+                    Qcur,
+                    kv->get_k(ctx0, il),
+                    kv->get_v(ctx0, il),
+                    nullptr, kq_mask_noise, nullptr, nullptr, kq_scale, il);
+            if (v_rot) {
+                cur = llama_mul_mat_hadamard(ctx0, cur, v_rot);
+            }
+            if (layer.wo) {
+                cur = build_lora_mm(layer.wo, cur, NULL);
+            }
+        } else {
+            cur = use_iswa
+                ? build_attn(inp_attn_iswa, layer.wo, NULL, NULL, Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il)
+                : build_attn(inp_attn,      layer.wo, NULL, NULL, Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
+        }
 
         if (attn_dynamic) {
             cur = build_dflash2_conv(*this, cur, attn_dynamic, layer.dflash_attn_conv_base, 1);
@@ -1454,7 +1576,7 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
         // Default-ON kill switch (set LLAMA_Q4_DFLASH_SLICE_OPT=0 to disable for A/B bisection).
         const bool dflash2_slice_opt = mcfg.dflash_slice_opt;
         const int64_t n_blocks = ubatch.n_seqs_unq;
-        const int64_t tokens_per_block = (n_blocks > 0 && n_tokens % n_blocks == 0) ? (n_tokens / n_blocks) : 0;
+        const int64_t tokens_per_block = (n_blocks > 0 && n_noise % n_blocks == 0) ? (n_noise / n_blocks) : 0;
         const int64_t dflash2_block_size = std::min<int64_t>(tokens_per_block, (int64_t) hparams.dflash_block_size);
 
         // When DFlash2 runs selector-only (n_outputs == 0, the standard speculative decode path):
@@ -1550,6 +1672,6 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
         if (mcfg.dflash_tag_nf()) q4_dflash_tag_graph(gf, "q4_nf/");
         build_dflash2_selector(*this, model, mcfg, inp_tokens,
                 selector_logits ? selector_logits : res->t_logits,
-                selector_embd, selector_pos_offset, selector_deferred_scale, selector_gate);
+                selector_embd, selector_pos_offset, selector_deferred_scale, selector_gate, n_noise);
     }
 }

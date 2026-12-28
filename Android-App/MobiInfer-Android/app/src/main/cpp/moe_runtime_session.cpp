@@ -757,6 +757,9 @@ MoeWindowStats MoeRuntime::moeWindowStats() const {
     } else {
         stats = mobiinfer::populate_moe_window_stats(nullptr, {});
     }
+    if (stats.has_context && impl->is_moe) {
+        stats.startup_budget_mb = impl->memory_budget_mb;
+    }
     stats.active_draft_family = impl->active_draft_family;
     stats.mmproj_loaded = impl->vision_loaded.load(std::memory_order_acquire) ||
                           (impl->server && impl->server->is_mmproj_loaded());

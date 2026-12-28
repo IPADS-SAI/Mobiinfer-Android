@@ -29,6 +29,8 @@ data class ModelRowUi(
     val running: Boolean = false,
     /** Component-level breakdown when [state] is [ModelRowState.UPDATE_AVAILABLE]. */
     val updateInfo: ModelStorage.BundleUpdateInfo? = null,
+    val hasStagedDownload: Boolean = false,
+    val canStop: Boolean = true,
 )
 
 class ModelAdapter(
@@ -36,7 +38,8 @@ class ModelAdapter(
     selectedModelId: String,
     private val onModelSelected: (ModelInfo) -> Unit,
     private val onDownload: (ModelInfo) -> Unit,
-    private val onPause: (ModelInfo) -> Unit,
+    private val onPauseDownload: (ModelInfo) -> Unit,
+    private val onCancelDownload: (ModelInfo) -> Unit,
     private val onResume: (ModelInfo) -> Unit,
     private val onDelete: (ModelInfo) -> Unit,
     private val onToggleUncensored: (ModelInfo, Boolean) -> Unit = { _, _ -> },
@@ -46,7 +49,7 @@ class ModelAdapter(
         private const val PAYLOAD_UNCENSORED_STATE = "uncensored_state"
 
         internal fun shouldCommitSelectionOnClick(model: ModelInfo, rowState: ModelRowState): Boolean =
-            !model.retired || rowState == ModelRowState.READY
+            (!model.retired && !model.isLocal) || rowState == ModelRowState.READY
 
         internal fun formatCompactDownloadSize(bytes: Long?): String? {
             if (bytes == null || bytes <= 0L) return null
@@ -90,8 +93,7 @@ class ModelAdapter(
     private val states = mutableMapOf<String, ModelRowUi>()
     private var activeBackend: RuntimeBackend? = null
     private val residualAdapterStates = HashMap<String, ResidualAdapterFamilyUi>()
-    private var progressHolder: ViewHolder? = null
-    private var progressModelId: String? = null
+    private val boundHolders = HashMap<String, ViewHolder>()
 
     init {
         rebuildFamilies(models)
@@ -108,7 +110,8 @@ class ModelAdapter(
         val tvSize: TextView = itemView.findViewById(R.id.tv_model_size)
         val progress: LinearProgressIndicator = itemView.findViewById(R.id.progress_model)
         val btnDownload: MaterialButton = itemView.findViewById(R.id.btn_model_download)
-        val btnPause: MaterialButton = itemView.findViewById(R.id.btn_model_pause)
+        val btnPauseDownload: MaterialButton = itemView.findViewById(R.id.btn_model_pause_download)
+        val btnCancelDownload: MaterialButton = itemView.findViewById(R.id.btn_model_cancel_download)
         val btnResume: MaterialButton = itemView.findViewById(R.id.btn_model_resume)
         val btnDelete: MaterialButton = itemView.findViewById(R.id.btn_model_delete)
         var boundModelId: String? = null
@@ -186,8 +189,9 @@ class ModelAdapter(
         val ctx = holder.itemView.context
         val density = ctx.resources.displayMetrics.density
 
+        holder.boundModelId?.let { boundHolders.remove(it, holder) }
         holder.boundModelId = activeTier.id
-        holder.tvName.text = group.title
+        holder.tvName.text = if (activeTier.isLocal) ModelFamilyGroup.localizedDisplayName(ctx, activeTier) else group.title
         val badge = group.backendBadge
         if (badge != null) {
             holder.tvBackendBadge.text = badge
@@ -244,7 +248,8 @@ class ModelAdapter(
             holder.tvSize.visibility = View.GONE
         }
 
-        val showProgress = !activeTier.retired &&
+        val canDownload = !activeTier.retired && !activeTier.isLocal
+        val showProgress = canDownload &&
             (ui.state == ModelRowState.DOWNLOADING || ui.state == ModelRowState.PAUSED)
         holder.progress.visibility = if (showProgress) View.VISIBLE else View.GONE
         if (showProgress) {
@@ -252,7 +257,19 @@ class ModelAdapter(
             holder.progress.setProgressCompat((ui.fraction * 100f).toInt().coerceIn(0, 100), false)
         }
 
-        if (activeTier.retired) {
+        val canPause = canDownload && ui.state == ModelRowState.DOWNLOADING && ui.canStop
+        val canCancel = canPause || (canDownload && ui.state == ModelRowState.PAUSED)
+        holder.btnPauseDownload.visibility = if (canPause) View.VISIBLE else View.GONE
+        holder.btnCancelDownload.visibility = if (canCancel) View.VISIBLE else View.GONE
+
+        if (activeTier.isLocal && ui.state != ModelRowState.READY) {
+            holder.tvState.visibility = View.VISIBLE
+            holder.tvState.setText(R.string.local_import_missing)
+            applyStateBadgeStyle(holder.tvState, StateBadgeStyle.WARN)
+            holder.btnDownload.visibility = View.GONE
+            holder.btnResume.visibility = View.GONE
+            holder.btnDelete.visibility = View.VISIBLE
+        } else if (activeTier.retired) {
             holder.tvState.visibility = View.VISIBLE
             holder.tvState.text = if (ui.state == ModelRowState.READY) {
                 ctx.getString(R.string.model_retired_ready_state)
@@ -261,7 +278,6 @@ class ModelAdapter(
             }
             applyStateBadgeStyle(holder.tvState, StateBadgeStyle.WARN)
             holder.btnDownload.visibility = View.GONE
-            holder.btnPause.visibility = View.GONE
             holder.btnResume.visibility = View.GONE
             holder.btnDelete.visibility = View.VISIBLE
         } else {
@@ -275,7 +291,6 @@ class ModelAdapter(
                         ColorStateList.valueOf(ContextCompat.getColor(ctx, R.color.primary))
                     holder.btnDownload.setTextColor(ContextCompat.getColor(ctx, R.color.on_primary))
                     holder.btnDownload.visibility = View.VISIBLE
-                    holder.btnPause.visibility = View.GONE
                     holder.btnResume.visibility = View.GONE
                     holder.btnDelete.visibility = View.GONE
                 }
@@ -284,7 +299,6 @@ class ModelAdapter(
                     holder.tvState.text = ui.message ?: ctx.getString(R.string.status_downloading)
                     applyStateBadgeStyle(holder.tvState, StateBadgeStyle.PLAIN)
                     holder.btnDownload.visibility = View.GONE
-                    holder.btnPause.visibility = View.VISIBLE
                     holder.btnResume.visibility = View.GONE
                     holder.btnDelete.visibility = View.GONE
                 }
@@ -296,16 +310,14 @@ class ModelAdapter(
                     )
                     applyStateBadgeStyle(holder.tvState, StateBadgeStyle.PLAIN)
                     holder.btnDownload.visibility = View.GONE
-                    holder.btnPause.visibility = View.GONE
                     holder.btnResume.visibility = View.VISIBLE
-                    holder.btnDelete.visibility = View.VISIBLE
+                    holder.btnDelete.visibility = if (ui.hasStagedDownload) View.GONE else View.VISIBLE
                 }
                 ModelRowState.READY -> {
                     holder.tvState.visibility = View.VISIBLE
                     holder.tvState.text = "\u2713 ${ctx.getString(R.string.model_ready_state)}"
                     applyStateBadgeStyle(holder.tvState, StateBadgeStyle.READY)
                     holder.btnDownload.visibility = View.GONE
-                    holder.btnPause.visibility = View.GONE
                     holder.btnResume.visibility = View.GONE
                     holder.btnDelete.visibility = View.VISIBLE
                 }
@@ -318,7 +330,6 @@ class ModelAdapter(
                         ColorStateList.valueOf(ContextCompat.getColor(ctx, R.color.settings_update_button_bg))
                     holder.btnDownload.setTextColor(ContextCompat.getColor(ctx, R.color.settings_update_button_text))
                     holder.btnDownload.visibility = View.VISIBLE
-                    holder.btnPause.visibility = View.GONE
                     holder.btnResume.visibility = View.GONE
                     holder.btnDelete.visibility = View.VISIBLE
                 }
@@ -338,19 +349,18 @@ class ModelAdapter(
             }
             if (activeTier.id != currentSelectedId) {
                 selectTierAtPosition(clickedPos, group, activeTier)
+            } else if (LlamaEngine.isTemporaryBackendFallback()) {
+                onModelSelected(activeTier)
             }
         }
 
         holder.btnDownload.setOnClickListener { onDownload(activeTier) }
-        holder.btnPause.setOnClickListener { onPause(activeTier) }
+        holder.btnPauseDownload.setOnClickListener { onPauseDownload(activeTier) }
+        holder.btnCancelDownload.setOnClickListener { onCancelDownload(activeTier) }
         holder.btnResume.setOnClickListener { onResume(activeTier) }
         holder.btnDelete.setOnClickListener { onDelete(activeTier) }
 
-        if (activeTier.id == progressModelId) {
-            progressHolder = holder
-        } else if (progressHolder === holder) {
-            progressHolder = null
-        }
+        boundHolders[activeTier.id] = holder
     }
 
     private fun thumbOffsetPx(state: UncensoredPillVisualState, density: Float): Float = when (state) {
@@ -796,21 +806,9 @@ class ModelAdapter(
         chip.setOnClickListener {
             val clickedPos = holder.bindingAdapterPosition
             if (clickedPos == RecyclerView.NO_POSITION) return@setOnClickListener
-            val clickedState = states[tier.id]?.state ?: ModelRowState.NOT_DOWNLOADED
-            if (!shouldCommitSelectionOnClick(tier, clickedState)) {
-                userPinnedTierByFamily[group.familyId] = tier.id
-                if (tier.id != activeTier.id) {
-                    notifyItemChanged(clickedPos)
-                }
-                onModelSelected(tier)
-                return@setOnClickListener
-            }
-            if (tier.id != currentSelectedId) {
-                selectTierAtPosition(clickedPos, group, tier)
-            } else if (tier.id != activeTier.id) {
-                userPinnedTierByFamily[group.familyId] = tier.id
-                notifyItemChanged(clickedPos)
-            }
+            // Chips browse a family tier. The card itself selects a model for chat.
+            userPinnedTierByFamily[group.familyId] = tier.id
+            if (tier.id != activeTier.id) notifyItemChanged(clickedPos)
         }
     }
 
@@ -851,7 +849,7 @@ class ModelAdapter(
     }
 
     override fun onViewRecycled(holder: ViewHolder) {
-        if (holder === progressHolder) progressHolder = null
+        holder.boundModelId?.let { boundHolders.remove(it, holder) }
         clearTierChips(holder)
         holder.boundModelId = null
         holder.lastUncensoredFamilyKey = null
@@ -935,7 +933,7 @@ class ModelAdapter(
         currentSelectedId = selectedId
         states.clear()
         states.putAll(newStates)
-        progressHolder = null
+        boundHolders.clear()
         notifyDataSetChanged()
     }
 
@@ -947,31 +945,25 @@ class ModelAdapter(
         if (familyIdx >= 0) notifyItemChanged(familyIdx)
     }
 
-    fun setProgressTarget(modelId: String?) {
-        val previous = progressModelId
-        progressModelId = modelId
-        progressHolder = null
-        if (modelId != null && modelId != previous) {
-            val familyIdx = familyIndexOf(modelId)
-            if (familyIdx >= 0) {
-                userPinnedTierByFamily[families[familyIdx].familyId] = modelId
-                notifyItemChanged(familyIdx)
-            }
+    /** Update each downloading tier without rebinding unaffected cards. */
+    fun updateProgress(modelId: String, fraction: Float, message: String?, canStop: Boolean) {
+        val previous = states[modelId]
+        val ui = (previous ?: ModelRowUi()).copy(
+            state = ModelRowState.DOWNLOADING, fraction = fraction, message = message, canStop = canStop
+        )
+        if (previous == ui) return
+        states[modelId] = ui
+        if (previous?.state != ModelRowState.DOWNLOADING) {
+            val index = familyIndexOf(modelId)
+            if (index >= 0) notifyItemChanged(index)
+            return
         }
-    }
-
-    /** In-place progress update to avoid rebinding/flicker during download. */
-    fun updateProgress(modelId: String, fraction: Float, message: String?) {
-        states[modelId] = (states[modelId] ?: ModelRowUi(state = ModelRowState.DOWNLOADING))
-            .copy(state = ModelRowState.DOWNLOADING, fraction = fraction, message = message)
-        if (modelId == progressModelId) {
-            progressHolder?.takeIf { it.boundModelId == modelId }?.let { holder ->
-                holder.progress.visibility = View.VISIBLE
-                holder.progress.setProgressCompat((fraction * 100f).toInt().coerceIn(0, 100), false)
-                holder.tvState.visibility = View.VISIBLE
-                holder.tvState.text = message ?: holder.itemView.context.getString(R.string.status_downloading)
-                applyStateBadgeStyle(holder.tvState, StateBadgeStyle.PLAIN)
-            }
+        boundHolders[modelId]?.takeIf { it.boundModelId == modelId }?.let { holder ->
+            holder.progress.setProgressCompat((fraction * 100f).toInt().coerceIn(0, 100), false)
+            holder.tvState.text = message ?: holder.itemView.context.getString(R.string.status_downloading)
+            val actionsVisibility = if (canStop) View.VISIBLE else View.GONE
+            holder.btnPauseDownload.visibility = actionsVisibility
+            holder.btnCancelDownload.visibility = actionsVisibility
         }
     }
 

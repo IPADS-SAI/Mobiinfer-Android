@@ -200,12 +200,19 @@ object ModelPrefsStore {
         } else {
             ""
         }
-        if (buildValue.isNotEmpty()) return buildValue
-        return runCatching {
-            val type = Class.forName("android.os.SystemProperties")
-            type.getMethod("get", String::class.java)
-                .invoke(null, "ro.soc.model") as? String
-        }.getOrNull().orEmpty().trim()
+        return resolveSocModel(buildValue) {
+            runCatching {
+                val type = Class.forName("android.os.SystemProperties")
+                type.getMethod("get", String::class.java)
+                    .invoke(null, "ro.soc.model") as? String
+            }.getOrNull()
+        }
+    }
+
+    internal fun resolveSocModel(buildValue: String?, readProperty: () -> String?): String {
+        // Android reports Build.UNKNOWN when the public property is unavailable.
+        fun normalized(value: String?) = value.orEmpty().trim().takeUnless { it.equals("unknown", ignoreCase = true) }.orEmpty()
+        return normalized(buildValue).ifBlank { normalized(readProperty()) }
     }
 
     internal fun detectLegacySnapdragonChip(
@@ -241,6 +248,7 @@ object ModelPrefsStore {
             preferences = prefs(context),
             backendProbed = LlamaEngine.isBackendProbed(),
             activeBackend = LlamaEngine.getActiveBackend(),
+            temporaryFallback = LlamaEngine.isTemporaryBackendFallback(),
         )
 
     internal fun shouldShowNonNpuDeviceNotice(
@@ -248,8 +256,9 @@ object ModelPrefsStore {
         backendProbed: Boolean,
         activeBackend: RuntimeBackend,
         socModel: String = currentSocModel(),
+        temporaryFallback: Boolean = false,
     ): Boolean =
-        backendProbed &&
+        backendProbed && !temporaryFallback &&
             !activeBackend.isHexagonNpu &&
             detectLegacySnapdragonChip(socModel) == null &&
             !preferences.getBoolean(KEY_NON_NPU_NOTICE_SHOWN, false)
@@ -744,6 +753,19 @@ object ModelPrefsStore {
     fun setSelectedModel(context: Context, modelId: String) =
         setSelectedModel(prefs(context), modelId)
 
+    // An explicit tap on the visible fallback is a new choice even if the
+    // model on screen does not change. Merely rendering it must never write.
+    internal fun confirmFallbackSelection(
+        preferences: SharedPreferences,
+        temporaryFallback: Boolean,
+        modelId: String,
+    ): Boolean {
+        if (!temporaryFallback) return false
+        if (preferences.getString(KEY_SELECTED_MODEL, null) == modelId) return false
+        setSelectedModel(preferences, modelId)
+        return true
+    }
+
     internal fun setSelectedModel(preferences: SharedPreferences, modelId: String) {
         // A manual choice must survive the next default-model rollover.
         preferences.edit()
@@ -756,17 +778,22 @@ object ModelPrefsStore {
         context: Context,
         backendProbed: Boolean,
         activeBackend: RuntimeBackend,
+        temporaryFallback: Boolean = false,
         modelsExistCheck: (ModelInfo) -> Boolean,
     ) {
         if (!backendProbed) return
-        applyDefaultModelIfNeeded(prefs(context), activeBackend, modelsExistCheck)
+        applyDefaultModelIfNeeded(prefs(context), activeBackend, temporaryFallback, modelsExistCheck)
     }
 
     internal fun applyDefaultModelIfNeeded(
         preferences: SharedPreferences,
         activeBackend: RuntimeBackend,
+        temporaryFallback: Boolean = false,
         modelsExistCheck: (ModelInfo) -> Boolean,
     ) {
+        // getSelectedModel can use a compatible model for this session without
+        // replacing an installed selection after a timeout or driver failure.
+        if (temporaryFallback) return
         val targetDefault = ModelInfo.defaultModelFor(activeBackend)
         val current = preferences.getString(KEY_SELECTED_MODEL, null)
         val currentResolved = ModelInfo.findModelFor(current, activeBackend, includeRetired = true)
@@ -1170,7 +1197,10 @@ object ModelPrefsStore {
         isImageToolEnabled(prefs(context), activeBackend)
 
     internal fun isImageToolEnabled(preferences: SharedPreferences, activeBackend: RuntimeBackend): Boolean =
-        activeBackend.isHexagonNpu && preferences.getBoolean(KEY_IMAGE_CHAT_TOOL, false)
+        activeBackend.isHexagonNpu && imageToolRequested(preferences)
+
+    internal fun imageToolRequested(preferences: SharedPreferences): Boolean =
+        preferences.getBoolean(KEY_IMAGE_CHAT_TOOL, false)
 
     fun setImageToolEnabled(context: Context, enabled: Boolean) =
         setImageToolEnabled(prefs(context), enabled)

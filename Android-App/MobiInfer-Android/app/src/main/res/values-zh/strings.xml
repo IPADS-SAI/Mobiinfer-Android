@@ -199,6 +199,7 @@
     <string name="htp_load_rejected_message">设备的 FastRPC 驱动拒绝加载 HTP 推理库（0x80000406）。请检查当前系统固件与应用版本的 NPU 兼容性。\n\n%1$s</string>
     <string name="home_chipset_summary">当前芯片 %1$s · %2$s</string>
     <string name="home_chipset_standard">GPU / CPU（可能较慢）</string>
+    <string name="home_chipset_temporary_fallback">本次暂用 GPU 或 CPU，已保留原模型选择。重启应用后会重新检测 NPU。</string>
     <string name="home_chipset_htp_rejected">NPU 暂不可用，可选 CPU / GPU（速度可能较慢）</string>
     <string name="home_chipset_checking">正在检测 NPU</string>
     <string name="home_chipset_htp">✓ 支持 NPU</string>
@@ -240,6 +241,17 @@
     <string name="download_complete_status">下载完成! 请点击加载模型</string>
     <string name="download_complete_toast">下载完成!</string>
     <string name="download_cancelled">已取消下载</string>
+    <string name="download_cancel_task">取消下载</string>
+    <string name="download_stop_dialog_title">取消 %1$s 的下载？</string>
+    <string name="download_stop_back">返回</string>
+    <string name="download_discard_task_message">本次下载的文件将被删除，已安装的模型文件会保留。</string>
+    <string name="download_discard_task_files">删除本次下载的文件</string>
+    <string name="model_download_discarding">正在删除本次下载的文件…</string>
+    <string name="model_download_installing">正在安装模型文件…</string>
+    <string name="model_download_stopping">正在停止下载…</string>
+    <string name="model_download_discard_failed">未能删除本次下载的全部文件</string>
+    <string name="model_download_discarded">本次下载的文件已删除</string>
+    <string name="model_delete_residual_files">部分模型文件未能删除</string>
     <string name="download_failed">下载失败: %1$s</string>
     <string name="toast_notification_denied">未授权通知权限，下载会继续，但你将看不到进度通知</string>
     <string name="delete_dialog_title">删除模型文件</string>
@@ -477,6 +489,8 @@
     <string name="benchmark_label_backend">后端</string>
     <string name="benchmark_label_device">设备</string>
     <string name="benchmark_label_config">配置</string>
+    <string name="benchmark_label_requested_budget">请求内存预算</string>
+    <string name="benchmark_label_startup_budget">启动内存预算</string>
     <string name="benchmark_label_prefill">Prefill 速度</string>
     <string name="benchmark_label_ttft">首字延迟 (TTFT)</string>
     <string name="benchmark_label_decode">Decode 速度</string>
@@ -685,13 +699,9 @@
     <string name="kv_cache_precision_tq4_hint">实验性 TurboQuant 4-bit 旋转 KV 量化（相比 F16 节省约 75% KV 内存）。适用于 head_dim 为 128 倍数的模型（如 Qwen4 / Qwen3.5 / MiniCPM5）。</string>
     <string name="kv_cache_precision_changed_toast">KV Cache 精度已切换为 %1$s（下次重载生效）</string>
 
-    <!-- Per-Message Diagnostics Footer -->
-    <string name="copy_diagnostics">复制诊断信息</string>
-    <string name="diagnostics_copied">已复制诊断信息</string>
-    <string name="diagnostics_copy_failed">无法复制诊断信息</string>
-    <string name="diag_footer_ram_delta">内存 +%1$s</string>
-    <string name="diag_footer_rss_fallback">RSS %1$s</string>
-    <string name="diag_footer_avail">可用 %1$s</string>
+    <!-- Per-Message Metrics Summary (Line 2) -->
+    <string name="diag_footer_ram_delta">峰值内存 %1$s</string>
+    <string name="diag_footer_rss_fallback">峰值内存 %1$s</string>
     <string name="diag_footer_context">上下文 %1$s / %2$s (%3$d%%)</string>
     <string name="diag_footer_n_ctx">n_ctx %1$s</string>
     <string name="diag_footer_n_ctx_clamped">n_ctx %1$s（请求 %2$s）</string>
@@ -748,10 +758,10 @@
     <string name="download_failed_out_of_space">设备存储空间不足，请清理空间后重试</string>
     <string name="clean_incomplete_downloads">清理未完成下载缓存</string>
     <string name="clean_incomplete_downloads_busy">模型正在下载中，请暂停或等待完成后再清理</string>
-    <string name="clean_incomplete_downloads_empty">当前没有未完成的下载临时文件</string>
+    <string name="clean_incomplete_downloads_empty">没有可清理的下载残留</string>
     <string name="clean_incomplete_downloads_confirm_title">清理未完成下载缓存</string>
-    <string name="clean_incomplete_downloads_confirm_message">检测到 %1$d 个未完成的下载临时文件（共 %2$s）。清理不会影响已完整安装的模型，确定清理吗？</string>
-    <string name="clean_incomplete_downloads_done">已清理 %1$d 个临时文件，释放 %2$s</string>
+    <string name="clean_incomplete_downloads_confirm_message">发现 %1$d 项可清理的下载残留（共 %2$s）。已安装模型和可续传文件会保留。确定清理吗？</string>
+    <string name="clean_incomplete_downloads_done">已清理 %1$d 项下载残留，释放 %2$s</string>
 
     <!-- Orphaned / legacy model storage cleanup -->
     <string name="orphaned_models_title">发现旧版残留模型文件（%1$s）</string>
@@ -825,6 +835,7 @@
     <string name="copy_response">复制回复</string>
     <string name="response_copied">已复制回复</string>
     <string name="response_copy_failed">无法复制回复</string>
+    <string name="imagegen_backend_unavailable">当前无法使用 NPU 生图。请确认设备支持此功能，重启应用后再试。</string>
     <string name="imagegen_native_unavailable">无法加载生图组件。请安装包含生图功能的完整版本后重试。</string>
     <string name="moe_prefill_allocation_error">处理输入时无法分配或映射专家缓存（层 %1$d，组 %2$d，请求 %3$d 个槽位）。请关闭其他应用释放内存，或缩短输入后重试。</string>
     <string name="moe_prefill_memory_limit">专家缓存触发内存保护。可用 %1$d MiB，需保留 %2$d MiB，每块约 %3$d MiB（层 %4$d，组 %5$d，请求 %6$d 个槽位）。请关闭其他应用或缩短输入后重试。</string>
@@ -902,4 +913,32 @@
     <string name="role_builtin_writing_prompt">你是一位专业的写作润色与中英翻译编辑。帮助用户改写邮件、文章、总结和汇报，去除生硬的翻译腔与冗余套话，保留原意并根据场景调整语气（正式、自然或简洁）。翻译时优先地道表达，直接给出成品结果，仅在关键处附简短修改说明。</string>
     <string name="role_builtin_writing_greeting">把需要润色或翻译的文字发给我，顺便告诉我期望的语气即可。</string>
     <string name="thermal_critical_unload_notice">设备温度过高，已自动卸载模型以保护硬件；下次发送消息时将自动重新加载。</string>
+    <string name="model_option_text">文字</string>
+    <string name="model_option_vision">图文</string>
+    <string name="model_option_image_generation">生图</string>
+    <string name="model_option_video">视频理解</string>
+    <string name="model_option_video_unavailable">视频暂不可用</string>
+    <string name="model_option_speech">语音合成</string>
+    <string name="model_option_not_downloaded">未下载</string>
+    <string name="model_option_current">当前模型</string>
+
+    <string name="local_import_title">从手机存储导入</string>
+    <string name="local_import_file">选择 GGUF 文件</string>
+    <string name="local_import_folder">选择单个模型目录（含所有分片）</string>
+    <string name="local_import_confirm">导入</string>
+    <string name="local_import_checking">正在检查模型文件…</string>
+    <string name="local_import_progress">正在复制并校验文件… %1$d%%</string>
+    <string name="local_import_complete">已添加模型，在列表中选择即可使用。</string>
+    <string name="local_import_copy">%1$s\n\n将校验模型并复制到应用专用目录，预计占用 %2$s。原文件保持不变。</string>
+    <string name="local_import_reference">%1$s（%2$s）\n\n将校验并直接读取原文件，无需额外复制。请保留原文件和路径。</string>
+    <string name="local_import_space">导入需预留 %1$s（含安全余量），当前仅剩 %2$s。</string>
+    <string name="local_import_invalid">无法导入。请选择可读取的 GGUF 文件，或包含单个完整模型及其所有分片的目录。</string>
+    <string name="local_import_backend">此专家包需要 Hexagon NPU。</string>
+    <string name="local_import_picker_missing">系统文件选择器不可用。</string>
+    <string name="local_import_unavailable">本地模型不可用，请检查文件后重新导入。</string>
+    <string name="local_import_missing">文件不可用</string>
+    <string name="local_import_remove">从列表移除 %1$s？将保留原文件。</string>
+    <string name="local_import_delete">删除 %1$s 的导入副本？将保留原文件。</string>
+    <string name="local_import_removed">已移除本地模型</string>
+    <string name="local_import_label">本地</string>
 </resources>

@@ -96,6 +96,7 @@ add_library(${CMAKE_PROJECT_NAME} SHARED
         jni_dense_helpers.cpp
         jni_dense_lifecycle.cpp
         jni_device_probe.cpp
+        capability_probe_jni.cpp
         jni_kv_snapshot.cpp
         llama_jni.cpp
         moe_kvsnap.cpp
@@ -120,6 +121,7 @@ target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
         ${LLAMA_SRC}/include
         ${LLAMA_SRC}/ggml/include
         ${LLAMA_SRC}/ggml/src
+        ${LLAMA_SRC}/ggml/src/ggml-vulkan
         ${LLAMA_SRC}/tools/mtmd
         ${LLAMA_SRC}/tools/omni
         ${LLAMA_SRC}/tools/omni/voxcpm2

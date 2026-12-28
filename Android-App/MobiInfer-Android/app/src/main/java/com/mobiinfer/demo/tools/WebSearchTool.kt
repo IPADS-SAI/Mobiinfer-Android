@@ -37,6 +37,7 @@ enum class WebSearchProviderType(
     DEEPSEEK("deepseek", "https://api.deepseek.com/v1/tools/search", requiresApiKey = true),
     BRAVE("brave", "https://api.search.brave.com/res/v1/web/search", requiresApiKey = true),
     TAVILY("tavily", "https://api.tavily.com/search", requiresApiKey = true),
+    KEENABLE("keenable", "https://api.keenable.ai/v1/search", requiresApiKey = true),
     SEARXNG("searxng", null),
     CUSTOM_JSON("custom_json", null),
 }
@@ -141,7 +142,7 @@ interface WebSearchProvider {
 /**
  * Built-in pure-Kotlin [WebSearchProvider] supporting keyless free providers
  * (Exa, Parallel, TinyFish), keyed providers (DeepSeek Web Search, Brave,
- * Tavily), SearXNG, and Custom JSON search endpoints over [SafeHttpClient].
+ * Tavily, Keenable), SearXNG, and Custom JSON search endpoints over [SafeHttpClient].
  */
 class ConfigurableWebSearchProvider(
     val config: WebSearchProviderConfig,
@@ -323,7 +324,7 @@ class ConfigurableWebSearchProvider(
             throw WebSearchConfigurationException("Search provider endpoint URL is not configured.")
         }
 
-        val apiKey = config.apiKey?.trim().orEmpty()
+        val apiKey = if (config.type.supportsApiKey) config.apiKey?.trim().orEmpty() else ""
         if (apiKey.isNotEmpty() && !SafeHttpClient.isValidHeaderValue(apiKey)) {
             throw WebSearchConfigurationException("Search provider API key contains invalid characters.")
         }
@@ -410,6 +411,20 @@ class ConfigurableWebSearchProvider(
                 )
             }
 
+            WebSearchProviderType.KEENABLE -> {
+                if (apiKey.isEmpty()) {
+                    throw WebSearchConfigurationException("Keenable search requires an API key.")
+                }
+                headers["X-API-Key"] = apiKey
+                headers["Content-Type"] = "application/json; charset=utf-8"
+                PreparedSearchRequest(
+                    url = endpoint.substringBefore('#'),
+                    method = "POST",
+                    headers = headers,
+                    body = buildMinimalPostJson(query, maxResults),
+                )
+            }
+
             WebSearchProviderType.SEARXNG -> {
                 if (apiKey.isNotEmpty()) {
                     headers["Authorization"] = "Bearer $apiKey"
@@ -481,6 +496,7 @@ class ConfigurableWebSearchProvider(
             }
 
             WebSearchProviderType.TAVILY,
+            WebSearchProviderType.KEENABLE,
             WebSearchProviderType.SEARXNG -> {
                 val parsed = parseJsonOrNull(responseBody) ?: return null
                 val root = parsed as? Map<*, *> ?: return null
@@ -540,6 +556,11 @@ class ConfigurableWebSearchProvider(
                 WebSearchProviderType.SEARXNG ->
                     (item["content"] as? String)
                         ?: (item["snippet"] as? String)
+                        ?: (item["description"] as? String)
+
+                WebSearchProviderType.KEENABLE ->
+                    (item["snippet"] as? String)
+                        ?: (item["content"] as? String)
                         ?: (item["description"] as? String)
 
                 WebSearchProviderType.CUSTOM_JSON ->

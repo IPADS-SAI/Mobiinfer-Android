@@ -733,7 +733,7 @@ static void test_speculative_defaults_policy() {
         assert(default_draft_n_max(ds) == 1);
         assert(default_draft_p_min(ds) == 0.0f);
         assert(!mobiinfer::default_adaptive_draft_enabled(ds, false));
-        assert(mobiinfer::default_hc_group_norm(ds) == 1);
+        assert(mobiinfer::default_hc_group_norm(ds) == 2);
         ds.is_q2k_layer = false;
         assert(default_draft_p_min(ds) == 0.0f);
         assert(!mobiinfer::default_adaptive_draft_enabled(ds, false));

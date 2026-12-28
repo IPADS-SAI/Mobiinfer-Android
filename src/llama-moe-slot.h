@@ -131,6 +131,7 @@ public:
     int64_t total_wait_ns() const;
     int64_t total_pread_bytes() const;
     size_t pressure_full_bytes() const;
+    bool pressure_shrunk() const;
     static void map_custom_deferred(ggml_tensor * dst, const ggml_tensor * a, const ggml_tensor * b,
                                     int ith, int nth, void * userdata);
     // 0 = off (no next-layer predict / prefetch). 1..16 = predicted experts per layer.

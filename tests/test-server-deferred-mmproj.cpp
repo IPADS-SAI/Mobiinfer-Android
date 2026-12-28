@@ -412,6 +412,20 @@ bool capabilities_contains(const json & models_body, const std::string & cap) {
     return false;
 }
 
+void expect_prewarm(server_context & ctx, const std::string & skip_reason) {
+    auto rd = ctx.get_response_reader();
+    server_task task(SERVER_TASK_TYPE_ENSURE_MMPROJ);
+    task.prewarm_mmproj = true;
+    task.id = rd.get_new_id();
+    rd.post_task(std::move(task));
+    auto reply = rd.next([] { return false; });
+    auto * mm = dynamic_cast<server_task_result_ensure_mmproj *>(reply.get());
+    REQUIRE(mm != nullptr, "missing prewarm result");
+    CHECK(mm->prewarm_skip_reason == skip_reason);
+    CHECK(mm->ok == skip_reason.empty());
+    CHECK(mm->error.empty());
+}
+
 void test_case_1_no_mmproj(const std::string & model_path) {
     std::fprintf(stderr, "=== Case 1: Model without mmproj (no deferred projector) ===\n");
     EmbeddedVisionTestServer srv({
@@ -450,6 +464,7 @@ void test_case_1_no_mmproj(const std::string & model_path) {
 void test_case_2_deferred_mmproj_lazy_load(const std::string & model_path) {
     std::fprintf(stderr, "=== Case 2: Deferred mmproj advertises multimodal & loads once on first image ===\n");
     std::atomic<int> before_calls{0};
+    std::atomic<int> prewarm_checks{0};
     std::atomic<int> loader_calls{0};
     std::atomic<int> on_loaded_calls{0};
     std::atomic<bool> loaded_on_worker{false};
@@ -469,6 +484,10 @@ void test_case_2_deferred_mmproj_lazy_load(const std::string & model_path) {
             cfg.use_gpu = true;
             cfg.allow_image = true;
             cfg.allow_audio = false;
+            cfg.can_prewarm = [&](llama_context *, bool) {
+                ++prewarm_checks;
+                return true;
+            };
             cfg.before_load = [&](llama_context * lctx, bool is_cpu_fallback) {
                 CHECK(lctx != nullptr);
                 CHECK(!is_cpu_fallback);
@@ -487,6 +506,8 @@ void test_case_2_deferred_mmproj_lazy_load(const std::string & model_path) {
             };
             cfg.on_loaded = [&](bool actual_use_gpu) {
                 CHECK(actual_use_gpu);
+                auto * lctx = srv_ptr->ctx_server.get_llama_context();
+                CHECK(llama_memory_seq_pos_max(llama_get_memory(lctx), 0) < 0);
                 on_loaded_calls.fetch_add(1, std::memory_order_acq_rel);
             };
             ctx.set_deferred_mmproj(std::move(cfg));
@@ -516,6 +537,13 @@ void test_case_2_deferred_mmproj_lazy_load(const std::string & model_path) {
     auto r_txt1 = cli.Post("/v1/chat/completions", make_text_chat_body("hello alpha beta").dump(), "application/json");
     REQUIRE(r_txt1 && r_txt1->status == 200, "text chat before image failed");
     CHECK(loader_calls.load() == 0);
+
+    // Skipping optional work must neither reclaim memory nor poison the next real request.
+    expect_prewarm(srv.ctx_server, "cached_prompt");
+    CHECK(prewarm_checks.load() == 0);
+    CHECK(srv.ctx_server.has_deferred_mmproj());
+    CHECK(!srv.ctx_server.mmproj_load_failed());
+    CHECK(loader_calls.load() == 0);
     CHECK(before_calls.load() == 0);
     CHECK(on_loaded_calls.load() == 0);
     CHECK(!srv.ctx_server.is_mmproj_loaded());
@@ -531,6 +559,8 @@ void test_case_2_deferred_mmproj_lazy_load(const std::string & model_path) {
     CHECK(srv.ctx_server.is_mmproj_loaded());
 
     // 4. Second image_url request reuses the loaded projector (loader does not fire again).
+    expect_prewarm(srv.ctx_server, "");
+    CHECK(prewarm_checks.load() == 0);
     auto r_img2 = cli.Post("/v1/chat/completions", make_image_chat_body(kTinyPngDataUri, "second image").dump(), "application/json");
     REQUIRE(r_img2 != nullptr, "second image request returned null");
     CHECK_MSG(r_img2->status == 200, r_img2->body);
@@ -627,6 +657,7 @@ void test_case_4_real_loader_failures_and_cpu_retry(const std::string & model_pa
         }
         std::atomic<int> initial_before_calls{0};
         std::atomic<int> cpu_fallback_before_calls{0};
+        std::atomic<int> prewarm_checks{0};
         EmbeddedVisionTestServer srv(
             {
                 "test-server-deferred-mmproj",
@@ -638,8 +669,14 @@ void test_case_4_real_loader_failures_and_cpu_retry(const std::string & model_pa
             [&](server_context & ctx) {
                 server_deferred_mmproj_config cfg{};
                 cfg.path = corrupt_path;
+                cfg.warmup = false;
                 cfg.use_gpu = true;
                 cfg.retry_timeout_ms = 5000;
+                cfg.can_prewarm = [&](llama_context * lctx, bool is_cpu_fallback) {
+                    CHECK(lctx != nullptr);
+                    ++prewarm_checks;
+                    return !is_cpu_fallback;
+                };
                 cfg.before_load = [&](llama_context *, bool is_cpu_fallback) {
                     if (is_cpu_fallback) {
                         cpu_fallback_before_calls.fetch_add(1, std::memory_order_acq_rel);
@@ -650,10 +687,19 @@ void test_case_4_real_loader_failures_and_cpu_retry(const std::string & model_pa
                 ctx.set_deferred_mmproj(std::move(cfg));
             });
 
+        // The first attempt fails. A denied CPU retry must leave an on-demand retry possible.
+        expect_prewarm(srv.ctx_server, "insufficient_headroom");
+        CHECK(prewarm_checks.load() == 2);
+        CHECK(initial_before_calls.load() == 0);
+        CHECK(cpu_fallback_before_calls.load() == 0);
+        CHECK(!srv.ctx_server.mmproj_load_failed());
+        CHECK(!srv.ctx_server.is_mmproj_loaded());
+
         auto cli = srv.make_client();
         auto r_img = cli.Post("/v1/chat/completions", make_image_chat_body(kTinyPngDataUri).dump(), "application/json");
         REQUIRE(r_img != nullptr, "corrupt mmproj request returned null");
         CHECK(r_img->status == 500);
+        CHECK(prewarm_checks.load() == 2);
         CHECK(initial_before_calls.load() == 1);
         CHECK(cpu_fallback_before_calls.load() == 1);
         CHECK(!srv.ctx_server.is_mmproj_loaded());
@@ -722,6 +768,75 @@ void test_case_5_capability_mismatch_and_offline_http_url(const std::string & mo
     }
 }
 
+llama_token next_token(server_context & ctx, const llama_tokens & prompt, int expected_cached) {
+    auto rd = ctx.get_response_reader();
+    server_task task(SERVER_TASK_TYPE_COMPLETION);
+    task.id = rd.get_new_id();
+    task.id_slot = 0;
+    task.params.n_predict = 1;
+    task.params.cache_prompt = true;
+    task.params.stream = false;
+    task.params.return_tokens = true;
+    task.params.sampling.temp = 0.0f;
+    task.tokens.insert(prompt);
+    rd.post_task(std::move(task));
+    auto response = rd.next([] { return false; });
+    auto * completion = dynamic_cast<server_task_result_cmpl_final *>(response.get());
+    REQUIRE(completion && completion->tokens.size() == 1, "expected one real token");
+    CHECK(completion->n_prompt_tokens_cache == expected_cached);
+    return completion->tokens.front();
+}
+
+void test_case_6_prewarm_retry(const std::string & model_path) {
+    std::atomic<int> available_mib{1876};
+    std::atomic<int> loader_calls{0};
+    EmbeddedVisionTestServer srv(
+        {"test-server-deferred-mmproj", "-m", model_path, "-c", "256", "-np", "1", "--jinja"},
+        [&](server_context & ctx) {
+            server_deferred_mmproj_config cfg{};
+            cfg.path = "/virtual/prewarm-mmproj.gguf";
+            cfg.use_gpu = false;
+            cfg.can_prewarm = [&](llama_context *, bool use_cpu) {
+                CHECK(use_cpu); // The first attempt can already target CPU.
+                return available_mib.load() >= (use_cpu ? 2048 : 1876);
+            };
+            cfg.custom_loader = [&](llama_context *, const std::string &, bool use_gpu) {
+                CHECK(!use_gpu);
+                ++loader_calls;
+                return server_deferred_mmproj_config::custom_load_result{true, true, false, ""};
+            };
+            ctx.set_deferred_mmproj(std::move(cfg));
+        });
+
+    auto cli = srv.make_client();
+    auto & ctx = srv.ctx_server;
+    expect_prewarm(ctx, "insufficient_headroom");
+    available_mib.store(2047);
+    expect_prewarm(ctx, "insufficient_headroom");
+    CHECK(loader_calls.load() == 0);
+    CHECK(!ctx.mmproj_load_failed());
+
+    // Compare a cached continuation after opening the picker against an
+    // uninterrupted turn. Require a cache hit and an identical sampled token.
+    const llama_tokens prefix{3, 4, 5, 6, 7, 8};
+    const llama_tokens followup{3, 4, 5, 6, 7, 8, 9, 10};
+    next_token(ctx, prefix, 0);
+    const auto reference = next_token(ctx, followup, prefix.size());
+    REQUIRE(ctx.reset_conversation(0, 0, true).ok, "reset before picker comparison");
+    next_token(ctx, prefix, 0);
+    available_mib.store(2048);
+    expect_prewarm(ctx, "cached_prompt");
+    CHECK(loader_calls.load() == 0);
+    CHECK(next_token(ctx, followup, prefix.size()) == reference);
+    REQUIRE(ctx.reset_conversation(0, 0, true).ok, "reset before retry");
+
+    expect_prewarm(ctx, "");
+    CHECK(srv.ctx_server.is_mmproj_loaded());
+    auto image = cli.Post("/v1/chat/completions", make_image_chat_body(kTinyPngDataUri).dump(), "application/json");
+    REQUIRE(image && image->status == 200, "image chat after prewarm failed");
+    CHECK(loader_calls.load() == 1);
+}
+
 } // namespace
 
 int main() {
@@ -738,6 +853,7 @@ int main() {
         test_case_3_concurrent_first_image_requests(model_path);
         test_case_4_real_loader_failures_and_cpu_retry(model_path, tmp_dir);
         test_case_5_capability_mismatch_and_offline_http_url(model_path);
+        test_case_6_prewarm_retry(model_path);
     } catch (const std::exception & e) {
         std::fprintf(stderr, "UNCAUGHT EXCEPTION: %s\n", e.what());
         ++g_fail;

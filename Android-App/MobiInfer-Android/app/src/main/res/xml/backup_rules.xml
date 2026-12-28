@@ -8,6 +8,7 @@
 <full-backup-content>
     <exclude domain="sharedpref" path="." />
     <exclude domain="file" path="models/" />
+    <exclude domain="file" path="imported-models/" />
     <exclude domain="file" path="kv_snapshots/" />
     <exclude domain="file" path="conversations/" />
     <exclude domain="file" path="generated_images/" />

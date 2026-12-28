@@ -96,6 +96,50 @@ int main() {
     CHECK(pool_pressure_full_bytes(0, 40, 0, c10, c10 * 320, 106) == c10 * 106);
     CHECK(pool_pressure_full_bytes(0, 40, 0, c10, c10 * 320, 0) == c10 * 320);
 
+    // A mixed layout has two independent rounding effects: base bytes do
+    // not divide evenly, and 24 growth chunks partition as 7/17, not 30/70%.
+    {
+        struct group { int32_t target; size_t chunk_bytes; };
+        const size_t mib = 1ULL << 20;
+        const size_t base = 2 * (12 * 24 + 28 * 16) * mib;
+        const size_t average = pool_chunk_bytes_from_base(base, 40, 2);
+        const auto targets = partition_chunk_pool_targets(24, {12, 28}, {24, 56});
+        std::vector<group> groups = {{targets[0], 24 * mib}, {targets[1], 16 * mib}};
+        const size_t snapshot = pool_group_pressure_full_bytes(base, groups, average);
+        CHECK(snapshot == base + (7 * 24 + 17 * 16) * mib);
+        CHECK(snapshot != pool_pressure_full_bytes(24, 80, 24, average, 0, 0));
+        for (size_t g = 0; g < groups.size(); ++g) {
+            auto alive = targets;
+            --alive[g];
+            const int32_t gid = select_pool_group_for_restore(alive, targets);
+            CHECK(gid == (int32_t) g);
+            if (gid != (int32_t) g) continue;
+            const size_t bytes = pool_group_chunk_bytes(groups[(size_t) gid], average);
+            const int64_t chunk_kb = (int64_t) ((bytes + 1023) / 1024);
+            const int64_t boundary = (3072 + (g == 0 ? 24 : 16)) * 1024;
+            CHECK(!pressure_restore_watermark_ok(boundary - 1, 3072 * 1024, 3072, 0, chunk_kb));
+            CHECK(pressure_restore_watermark_ok(boundary, 3072 * 1024, 3072, 0, chunk_kb));
+        }
+        // Cap changes must use the current targets, even after contraction
+        // to base only. Equal-sized layouts and missing costs retain fallback.
+        --groups[0].target;
+        CHECK(pool_group_pressure_full_bytes(base, groups, average) == snapshot - 24 * mib);
+        groups[0].target = groups[1].target = 0;
+        CHECK(pool_group_pressure_full_bytes(base, groups, average) == base);
+        groups = {{2, c10}, {3, 0}};
+        CHECK(pool_group_pressure_full_bytes(5 * c10, groups, c10) == 10 * c10);
+
+        // Rounding in the other direction used to suppress the Android
+        // poller's cur < full check with a 4 MiB backing still missing.
+        const auto skewed = partition_chunk_pool_targets(3, {1, 9}, {3, 27});
+        groups = {{skewed[0], 40 * mib}, {skewed[1], 4 * mib}};
+        const size_t skewed_base = (40 + 9 * 4) * mib;
+        const size_t skewed_average = pool_chunk_bytes_from_base(skewed_base, 10, 1);
+        const size_t current = skewed_base + (40 + 4) * mib;
+        CHECK(current > pool_pressure_full_bytes(3, 10, 3, skewed_average, 0, 0));
+        CHECK(pool_group_pressure_full_bytes(skewed_base, groups, skewed_average) == current + 4 * mib);
+    }
+
     // ── P1: physical pool pressure must not be gated on logical resident.
     // Initial explicit pool: every growth backing is mapped but no logical
     // growth chunk is resident (resident == base_total). Low water still has

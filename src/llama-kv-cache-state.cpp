@@ -150,6 +150,7 @@ const slot_info_vec_t *   sinfos_in) {
         apply_stream_copies();
     }
 
+    bool has_cells = false;
     for (uint32_t s = 0; s < n_stream; ++s) {
         uint32_t cell_count;
         io.read(&cell_count, sizeof(cell_count));
@@ -162,6 +163,7 @@ const slot_info_vec_t *   sinfos_in) {
             continue;
         }
 
+        has_cells = true;
         const uint32_t strm = seq_id == -1 ? s : seq_to_stream[seq_id];
 
         slot_info sinfo;
@@ -193,6 +195,12 @@ const slot_info_vec_t *   sinfos_in) {
         if (seq_id >= 0) {
             record_edit(seq_id, 0);
         }
+    }
+
+    // Nonempty records replace the destination in state_read_meta(). An empty
+    // sequence must replace it too, but only after reading every stream count.
+    if (seq_id >= 0 && !has_cells) {
+        seq_rm_cells(seq_id, -1, -1, /*allow_reclaim=*/ false);
     }
 }
 

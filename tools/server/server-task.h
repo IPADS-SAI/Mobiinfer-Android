@@ -202,7 +202,7 @@ struct server_task {
     };
     residual_proj_action residual_proj;
 
-    // Only the internal photo-picker prewarm request reserves before an image exists.
+    // Set only for an optional projector load before an image exists.
     bool prewarm_mmproj = false;
 
     // used by SERVER_TASK_TYPE_SET_IMAGE_TOKEN_LIMITS
@@ -687,6 +687,7 @@ struct server_task_result_ensure_mmproj : server_task_result {
     bool        allow_image = false;
     bool        allow_audio = false;
     std::string error;
+    std::string prewarm_skip_reason; // Internal prewarm only. A skip leaves loading retryable.
 
     virtual json to_json() override;
 };

@@ -226,8 +226,10 @@ struct DraftDefaultsInput {
     int  dspine_block_size = 0;
 };
 
+// DRAFT_DSPINE keeps fused HC group norm (2): mode 1 (/q4_nf) disables
+// 80 HTP DSV4_HC_POST + RMS_NORM + MUL fusions (~7% prefill/decode regression).
 inline int default_hc_group_norm(const DraftDefaultsInput & in) {
-    return (in.is_dflash || in.is_dspine) && in.qwen4 && in.is_q2k_layer ? 1 : 2;
+    return in.is_dflash && in.qwen4 && in.is_q2k_layer ? 1 : 2;
 }
 
 inline int default_draft_n_max(const DraftDefaultsInput & in) {

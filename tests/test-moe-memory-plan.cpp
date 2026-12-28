@@ -289,6 +289,41 @@ static void test_12g_and_low_budgets() {
     }
 }
 
+static void test_vision_prewarm_headroom() {
+    CHECK(moe_mmproj_low_watermark_mib(256, false) == 1856 &&
+          moe_mmproj_low_watermark_mib(256, true) == 2048,
+          "small projectors retain the initial and CPU retry floors");
+    CHECK(moe_mmproj_low_watermark_mib(768, false) == 2176 &&
+          moe_mmproj_low_watermark_mib(768, true) == 2560,
+          "projector size increases the initial and CPU retry watermarks");
+
+    // A 468 MiB projector needs 1876 MiB, above the routine shrink watermark.
+    const int32_t low = moe_mmproj_low_watermark_mib(468, false);
+    CHECK(low == 1876, "urgent demand low watermark");
+    const auto attempt = [&](int before, int after, bool elastic, bool should_reclaim) {
+        int reads = 0;
+        int reclaims = 0;
+        const bool allowed = moe_can_prewarm_mmproj(low, elastic,
+            [&] { return ++reads == 1 ? before : after; },
+            [&](int32_t target) {
+                ++reclaims;
+                CHECK(target == low, "reclaim to the actual projector watermark");
+            });
+        CHECK(reclaims == int(should_reclaim), "unexpected reclaim count for %d MiB", before);
+        CHECK(reads == 1 + reclaims, "sample once and after each reclaim");
+        return allowed;
+    };
+    CHECK(!attempt(-1, 1876, true, false), "unknown memory skips optional work");
+    CHECK(!attempt(1023, 1876, true, false), "no reclaim below the picker floor");
+    CHECK(!attempt(1272, 1876, false, false), "no reclaim on a fixed window");
+    CHECK(!attempt(1272, 1272, true, true), "no growth available");
+    CHECK(!attempt(1272, 1875, true, true), "partial reclaim leaves insufficient room");
+    CHECK(!attempt(1272, -1, true, true), "unknown memory after reclaim");
+    CHECK(attempt(1272, 1876, true, true), "safe growth reclaim meets the watermark");
+    CHECK(attempt(1024, 2000, true, true), "exact picker floor permits a reclaim");
+    CHECK(attempt(1876, -1, false, false), "enough headroom needs no reclaim");
+}
+
 static void test_vision_stepdown_and_context_scaling() {
     // Vision reload steps down cleanly and keeps chunk geometry aligned:
     // At 10.2 GB 16G, Qwen4 vision steps down u1024/pb2 -> u256/pb1 for mmproj headroom;
@@ -1762,6 +1797,7 @@ int main() {
     test_ram_tier_boundaries();
     test_16g_verified_profiles();
     test_12g_and_low_budgets();
+    test_vision_prewarm_headroom();
     test_vision_stepdown_and_context_scaling();
     test_monotonicity_and_special_models();
     test_mixed_quant_bundle();

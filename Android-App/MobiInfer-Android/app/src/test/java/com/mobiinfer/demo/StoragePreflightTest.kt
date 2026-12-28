@@ -64,6 +64,65 @@ class StoragePreflightTest {
     }
 
     @Test
+    fun updateSpaceUsesStagedBytesInsteadOfInstalledModelBytes() {
+        val total = 20L * gib
+        val oldInstalledBytes = 18L * gib
+        val stagedBytes = 3L * gib
+
+        assertEquals(
+            17L * gib,
+            StoragePreflight.remainingModelDownloadBytes(
+                totalToFetch = total,
+                stagedBytes = stagedBytes,
+                legacyPartialBytes = oldInstalledBytes,
+                hasInstalledModel = true,
+            ),
+        )
+        assertEquals(
+            20L * gib,
+            StoragePreflight.remainingModelDownloadBytes(
+                totalToFetch = total,
+                stagedBytes = 0L,
+                legacyPartialBytes = oldInstalledBytes,
+                hasInstalledModel = true,
+            ),
+        )
+    }
+
+    @Test
+    fun freshDownloadResumeCountsLegacyOrStagingWithoutDoubleCounting() {
+        val total = 20L * gib
+
+        assertEquals(
+            8L * gib,
+            StoragePreflight.remainingModelDownloadBytes(
+                totalToFetch = total,
+                stagedBytes = 8L * gib,
+                legacyPartialBytes = 12L * gib,
+                hasInstalledModel = false,
+            ),
+        )
+        assertEquals(
+            8L * gib,
+            StoragePreflight.remainingModelDownloadBytes(
+                totalToFetch = total,
+                stagedBytes = 12L * gib,
+                legacyPartialBytes = 8L * gib,
+                hasInstalledModel = false,
+            ),
+        )
+        assertEquals(
+            0L,
+            StoragePreflight.remainingModelDownloadBytes(
+                totalToFetch = total,
+                stagedBytes = 25L * gib,
+                legacyPartialBytes = -1L,
+                hasInstalledModel = false,
+            ),
+        )
+    }
+
+    @Test
     fun handlesZeroNegativeUnknownAndOverflowSafely() {
         // Unknown or zero download size never blocks.
         assertEquals(0L, StoragePreflight.computeRemainingDownloadBytes(0L, 100L))

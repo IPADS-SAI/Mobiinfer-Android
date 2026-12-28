@@ -316,7 +316,6 @@ internal class ChatPromptExecutionCoordinator(
         chatAdapter.submitList(messages.toList()) { scrollAnchorController.scrollToBottom() }
         conversationDrawerController.resetStreamingPersistThrottle()
 
-        val isFirstUserTurn = messages.count { it is ChatMessage.UserMessage } <= 1
         val pendingRefresh = contextRefreshJobProvider()
         val appCtx = activity.applicationContext
         val job = activity.lifecycleScope.launch(start = CoroutineStart.LAZY) {
@@ -334,7 +333,7 @@ internal class ChatPromptExecutionCoordinator(
                 val hasCommittedTurnsBeforeTurn = engine.hasCommittedConversationTurns
                 val mustResetForIsolation = hasCommittedTurnsBeforeTurn || pendingRestoreBeforeTurn
                 if (engine.isReady && shouldResetContextBeforeFirstTurn(
-                        isFirstUserTurn = isFirstUserTurn,
+                        isFirstUserTurn = conversationDrawerController.historyReplay.isFirstUserTurn(pendingRestoreBeforeTurn),
                         resetStatsForTextOnlyTurn = resetStatsForTextOnlyTurn,
                         appliedSystemPrompt = engine.appliedSystemPrompt,
                         expectedSystemPrompt = expectedChatSystemPrompt(),
