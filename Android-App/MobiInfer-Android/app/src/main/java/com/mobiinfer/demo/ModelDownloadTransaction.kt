@@ -17,6 +17,9 @@ internal class ModelDownloadTransaction(
     private val previousShared = File(root, "previous-shared")
     private val sharedPublication = File(root, "shared-publication")
     private val backup = File(root, "previous")
+    private val retained = File(root, "retained")
+    private val retaining = File(root, "retaining")
+    private var preparedFiles: Map<String, String>? = null
 
     /** If a process died between the two install renames, the old package is still readable. */
     val visibleInstall: File
@@ -37,15 +40,60 @@ internal class ModelDownloadTransaction(
         if (installed.exists()) remove(backup) else restoreMissingInstall()
     }
 
+    private fun installedFiles(directory: File): Map<String, String> {
+        if (!directory.isDirectory) return emptyMap()
+        return directory.walkTopDown()
+            .onFail { _, error -> throw error }
+            .onEnter { it.canonicalFile == it.absoluteFile }
+            .filter { it.isFile && it.name != ".download.lock" && it.canonicalFile == it.absoluteFile }
+            .filterNot(DownloadCleanupHelper::isIncompleteDownloadFile)
+            .associate { it.relativeTo(directory).path to identity(it) }
+    }
+
+    private fun identity(file: File) = fileIdentity(file) ?: throw IOException("File changed: $file")
+
+    /** An immutable copy costs storage, but never represents downloaded bytes. */
+    fun pendingCopyBytes(): Long {
+        val directory = visibleInstall.canonicalFile
+        if (ModelStorage.resumablePayloadBytes(directory) <= 0L) return 0L
+        val bytes = installedFiles(directory).entries.sumOf { (path, sourceId) ->
+            val target = File(payload, path)
+            val record = File(retained, path)
+            if (!target.exists() || (record.isFile && record.readText().substringBefore('\n') != sourceId)) {
+                File(directory, path).length()
+            } else 0L
+        }
+        // An interrupted copy will be unlinked under the model lock before retrying.
+        return (bytes - retaining.length() - copyTemp(retaining).length()).coerceAtLeast(0L)
+    }
+
     fun prepare(checkCancelled: () -> Unit = {}) {
         recover()
         makeDirectory(payload)
-        if (!installed.isDirectory) return
-        val canonicalRoot = canonicalInstalledDir()
-        // Metadata left by a discarded legacy download can be fetched with the new package.
-        if (ModelStorage.resumablePayloadBytes(canonicalRoot) > 0L) {
-            cloneInstalledTree(canonicalRoot, payload, checkCancelled)
+        remove(retaining)
+        remove(copyTemp(retaining))
+        val directory = canonicalInstalledDir()
+        val files = installedFiles(directory)
+        // A paused download can outlive an external replacement or removal. Only
+        // refresh untouched clones. A conflict with new download data must stop.
+        retained.walkTopDown().filter(File::isFile).forEach { record ->
+            val path = record.relativeTo(retained).path
+            val saved = record.readText()
+            if (files[path] != saved.substringBefore('\n')) {
+                val target = File(payload, path)
+                if (target.exists() && identity(target) != saved.substringAfter('\n') &&
+                    !sameFile(target, File(directory, path))
+                ) {
+                    throw IOException("Installed file changed during download: $path")
+                }
+                remove(target)
+                remove(record)
+            }
         }
+        if (ModelStorage.resumablePayloadBytes(directory) > 0L) {
+            cloneInstalledTree(directory, payload, checkCancelled)
+        }
+        preparedFiles = files
     }
 
     private fun cloneInstalledTree(source: File, destination: File, checkCancelled: () -> Unit) {
@@ -59,11 +107,18 @@ internal class ModelDownloadTransaction(
                 cloneInstalledTree(child, target, checkCancelled)
             } else if (child.isFile && !target.exists()) {
                 // A resume appends to a partial file, so it must not alias its former path.
-                // Immutable installed files are replaced by rename, making hard links safe.
                 if (DownloadCleanupHelper.isIncompleteDownloadFile(child)) {
                     move(child, target)
                 } else {
-                    retain(child, target, checkCancelled)
+                    // Record both identities before publishing a link or a copy.
+                    // A later verified download replaces the target by rename.
+                    val record = File(retained, target.relativeTo(payload).path)
+                    makeDirectory(record.parentFile!!)
+                    val sourceId = identity(child)
+                    retain(child, retaining, checkCancelled)
+                    record.writeText("$sourceId\n${identity(retaining)}")
+                    move(retaining, target)
+                    ModelStorage.reuseLinkedSha256(child, target)
                 }
             }
         }
@@ -112,7 +167,9 @@ internal class ModelDownloadTransaction(
         check(payload.isDirectory)
         check(!backup.exists())
         removeTemporaries(payload.canonicalFile)
-        canonicalInstalledDir()
+        if (preparedFiles != installedFiles(canonicalInstalledDir())) {
+            throw IOException("Installed package changed during download: $installed")
+        }
         if (installed.exists()) move(installed, backup)
         try {
             move(payload, installed)
@@ -158,7 +215,25 @@ internal class ModelDownloadTransaction(
             }
     }
 
-    /** Counts owned staging bytes only. Reused hard links already occupied storage before this attempt. */
+    /** A copy-only pause still needs a discard action, even with zero bytes downloaded. */
+    fun retainedCopyBytes(): Long {
+        val original = visibleInstall
+        return retaining.length() + copyTemp(retaining).length() +
+            retained.walkTopDown().filter(File::isFile).sumOf { record ->
+                val path = record.relativeTo(retained).path
+                val target = File(payload, path)
+                if (isRetained(target, record) && !sameFile(target, File(original, path))) target.length() else 0L
+            }
+    }
+
+    private fun isRetained(file: File, record: File): Boolean = try {
+        record.isFile && fileIdentity(file) == record.readText().substringAfter('\n')
+    } catch (_: java.io.FileNotFoundException) {
+        // A read-only UI scan may race the completion of the transaction.
+        false
+    }
+
+    /** Progress excludes both forms of an unchanged file, even after a process restart. */
     fun stagedBytes(sharedDir: File, includePayload: (File) -> Boolean = { true }): Long {
         if (!hasPendingFiles) return 0L
         val original = visibleInstall
@@ -174,7 +249,9 @@ internal class ModelDownloadTransaction(
         .filter { it.isFile && !it.name.endsWith(RETAIN_TEMP_SUFFIX) && includeFile(it) }
         .filterNot { candidate ->
             val path = candidate.relativeTo(directory).path
-            sameFile(candidate, File(original, path)) ||
+            val record = File(retained, path)
+            (directory == payload && isRetained(candidate, record)) ||
+                sameFile(candidate, File(original, path)) ||
                 (legacy != null && sameFile(candidate, File(legacy, path)))
         }
         .sumOf(File::length)
@@ -185,9 +262,11 @@ internal class ModelDownloadTransaction(
     companion object {
         private const val RETAIN_TEMP_SUFFIX = ".retain.tmp"
 
+        private fun copyTemp(target: File) = File(target.parentFile, ".${target.name}$RETAIN_TEMP_SUFFIX")
+
         /** Keep the installed source readable if the filesystem cannot hard-link it. */
         internal fun copyForDownload(source: File, target: File, move: (File, File) -> Unit, checkCancelled: () -> Unit) {
-            val temp = File(target.parentFile, ".${target.name}$RETAIN_TEMP_SUFFIX")
+            val temp = copyTemp(target)
             try {
                 source.inputStream().use { input ->
                     temp.outputStream().use { output ->

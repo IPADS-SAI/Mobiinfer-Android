@@ -3,6 +3,7 @@ package com.mobiinfer.demo
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -189,6 +190,53 @@ class ModelDownloadControllerTest {
                 ModelDownloadController.Status.Running(id, "file $index", index / 12f),
                 ModelDownloadController.statusFor(id),
             )
+        }
+    }
+
+    @Test
+    fun duplicatePausesIgnoreLateProgressAndAllowAResume() {
+        val id = modelId()
+        val paused = LlamaEngine.Companion.DownloadProgress("paused", 40L, 100L)
+        assertTrue(ModelDownloadController.reserveStart(id))
+        ModelDownloadController.publishProgress(id, "downloading", 0.4f)
+        repeat(2) {
+            ModelDownloadController.markFinalizing(id, "pausing")
+            ModelDownloadController.publishProgress(id, "late", 0.9f)
+            assertEquals(
+                ModelDownloadController.Status.Running(id, "pausing", 0.4f, canStop = false),
+                ModelDownloadController.statusFor(id),
+            )
+        }
+        repeat(2) { ModelDownloadController.markPaused(id, paused) }
+        ModelDownloadController.publishProgress(id, "late", 1f)
+        assertEquals(ModelDownloadController.Status.Paused(id, paused), ModelDownloadController.statusFor(id))
+        assertTrue(ModelDownloadController.reserveStart(id))
+        assertFalse(ModelDownloadController.reserveStart(id))
+    }
+
+    @Test
+    fun concurrentStartDeleteAndDiscardForOneModelHaveOneOwner() {
+        val id = modelId()
+        val winners = AtomicInteger()
+        val start = CountDownLatch(1)
+        val threads = List(12) { i ->
+            Thread {
+                start.await()
+                val reserved = when (i % 3) {
+                    0 -> ModelDownloadController.reserveStart(id)
+                    1 -> ModelDownloadController.reserveDelete(id)
+                    else -> ModelDownloadController.reserveDiscard(id, "cleaning")
+                }
+                if (reserved) winners.incrementAndGet()
+            }.apply { start() }
+        }
+        try {
+            start.countDown()
+            threads.forEach { it.join(5000) }
+            assertTrue(threads.none { it.isAlive })
+            assertEquals(1, winners.get())
+        } finally {
+            ModelDownloadController.releaseDelete(id)
         }
     }
 }

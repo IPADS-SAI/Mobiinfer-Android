@@ -202,7 +202,9 @@ class ModelDownloadService : Service() {
     }
 
     private fun requestStop(download: Download, stop: StopMode) {
-        if (download.installing || download.cleaning || download.stopRequested == StopMode.DISCARD) return
+        if (download.installing || download.cleaning || download.stopRequested == StopMode.DISCARD ||
+            download.stopRequested == stop
+        ) return
         download.stopRequested = stop
         val message = when (stop) {
             StopMode.KEEP -> R.string.model_download_stopping

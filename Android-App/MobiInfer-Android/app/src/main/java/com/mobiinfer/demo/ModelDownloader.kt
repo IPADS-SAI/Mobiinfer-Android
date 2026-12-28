@@ -440,13 +440,26 @@ object ModelDownloader {
     private fun transaction(context: Context, model: ModelInfo): ModelDownloadTransaction {
         val modelRoot = File(ModelStorage.modelDir(context))
         val installed = File(modelRoot, model.effectiveDirName)
+        var remainingCopyBudget: Long? = null
         return ModelDownloadTransaction(
             installed = installed,
             root = File(modelRoot, "downloads/${model.effectiveDirName}"),
             move = ::moveFile,
             retain = { from, to, checkCancelled ->
-                retainFile(from, to, checkCancelled)
-                ModelStorage.reuseLinkedSha256(from, to)
+                if (!tryLink(from, to)) {
+                    // The filesystem may reject links for an individual file even if the
+                    // preflight probe worked. Recheck under the lock before writing data.
+                    val needed = remainingCopyBudget ?: StoragePreflight.checkModelDownloadSpace(
+                        context, model, assumeCopy = true,
+                    ).remainingDownloadBytes
+                    val required = maxOf(needed, from.length())
+                    val available = StoragePreflight.readAvailableBytes(modelRoot)
+                    if (!StoragePreflight.decideDownloadSpace(required, available).hasEnoughSpace) {
+                        throw IOException("Not enough space for package update")
+                    }
+                    ModelDownloadTransaction.copyForDownload(from, to, ::moveFile, checkCancelled)
+                    remainingCopyBudget = required - from.length()
+                }
             },
             fileIdentity = ::fileIdentity,
         )
@@ -475,8 +488,32 @@ object ModelDownloader {
         return transaction.visibleInstall
     }
 
+    internal fun pendingCopyBytes(context: Context, model: ModelInfo, assumeCopy: Boolean): Long {
+        val bytes = transaction(context, model).pendingCopyBytes()
+        if (bytes == 0L || assumeCopy) return bytes
+        // Android shared storage can reject hard links even on the same volume.
+        val dir = File(ModelStorage.modelDir(context))
+        return try {
+            val probe = File.createTempFile(".link-probe", null, dir)
+            try {
+                val link = File(probe.path + ".link")
+                if (tryLink(probe, link)) {
+                    link.delete()
+                    0L
+                } else bytes
+            } finally {
+                probe.delete()
+            }
+        } catch (_: IOException) {
+            bytes
+        }
+    }
+
     internal fun hasStagedDownload(context: Context, model: ModelInfo): Boolean =
         transaction(context, model).hasPendingFiles
+
+    internal fun hasRetainedCopies(context: Context, model: ModelInfo): Boolean =
+        transaction(context, model).retainedCopyBytes() > 0L
 
     internal fun stagedBytes(
         context: Context,
@@ -488,7 +525,8 @@ object ModelDownloader {
         withModelLock(context, model) { transaction ->
             recoverSharedPublication(context, model, transaction)
             withSharedFilesLocked(context, model) {
-                var reclaimedBytes = transaction.stagedBytes(ModelStorage.sharedExtraDir(context))
+                var reclaimedBytes = transaction.stagedBytes(ModelStorage.sharedExtraDir(context)) +
+                    transaction.retainedCopyBytes()
                 for (name in model.extraFiles) {
                     if (ModelPrefsStore.getSharedExtraTmpOwner(context, name) != model.id) continue
                     val target = ModelStorage.extraFilePath(context, name)
@@ -660,14 +698,14 @@ object ModelDownloader {
         }
     }
 
-    private fun retainFile(from: File, to: File, checkCancelled: () -> Unit) {
+    private fun tryLink(from: File, to: File): Boolean {
         try {
             Os.link(from.absolutePath, to.absolutePath)
+            return true
         } catch (error: ErrnoException) {
             when (error.errno) {
                 OsConstants.EACCES, OsConstants.EPERM, OsConstants.EXDEV,
-                OsConstants.EOPNOTSUPP, OsConstants.ENOSYS, OsConstants.EMLINK ->
-                    ModelDownloadTransaction.copyForDownload(from, to, ::moveFile, checkCancelled)
+                OsConstants.EOPNOTSUPP, OsConstants.ENOSYS, OsConstants.EMLINK -> return false
                 else -> throw IOException("Could not retain $from for download", error)
             }
         }

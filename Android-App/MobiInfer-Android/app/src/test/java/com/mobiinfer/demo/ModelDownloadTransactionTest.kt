@@ -173,10 +173,8 @@ class ModelDownloadTransactionTest {
         val old = File(models, "first")
         val root = File(models, ".first-download")
         write(old, "weights.gguf", "old")
-        var renameCount = 0
         val first = transaction(old, root) { source, target ->
-            renameCount++
-            if (renameCount == 2) throw IOException("promotion failure")
+            if (source == File(root, "payload")) throw IOException("promotion failure")
             Files.move(source.toPath(), target.toPath())
         }
         first.prepare()
@@ -337,5 +335,100 @@ class ModelDownloadTransactionTest {
         assertFalse(Files.isSameFile(original.toPath(), copy.toPath()))
         download.discard()
         assertEquals("installed weight", original.readText())
+    }
+
+    @Test
+    fun copyOnlyPauseReservesSpaceForRemainingCopiesAndNewDraft() {
+        val models = temp.newFolder("fallback")
+        val installed = File(models, "installed")
+        val root = File(models, "stage")
+        val shared = File(models, "shared")
+        val shard = write(installed, "experts/layer.bin", "a".repeat(2048))
+        val draft = write(installed, "models/draft.gguf", "b".repeat(1024))
+        var copies = 0
+        fun download() = transaction(installed, root, retain = { source, target, check ->
+            if (++copies == 2) throw CancellationException("pause")
+            ModelDownloadTransaction.copyForDownload(
+                source, target, { from, to -> Files.move(from.toPath(), to.toPath()) }, check,
+            )
+        })
+        fun remaining(transaction: ModelDownloadTransaction) = StoragePreflight.remainingModelDownloadBytes(
+            totalToFetch = 1024L,
+            stagedBytes = transaction.stagedBytes(shared),
+            legacyPartialBytes = 0L,
+            hasInstalledModel = true,
+            pendingCopyBytes = transaction.pendingCopyBytes(),
+        )
+
+        val first = download()
+        assertEquals(4096L, remaining(first))
+        assertFalse(StoragePreflight.decideDownloadSpace(remaining(first), 2048L, 0L).hasEnoughSpace)
+        assertTrue(runCatching { first.prepare() }.exceptionOrNull() is CancellationException)
+        val resumed = download()
+        val copied = resumed.retainedCopyBytes()
+        assertTrue(copied > 0L)
+        assertEquals(0L, resumed.stagedBytes(shared))
+        assertEquals(4096L - copied, remaining(resumed))
+        resumed.prepare()
+        resumed.prepare()
+        assertEquals(3, copies)
+        assertEquals(3072L, resumed.retainedCopyBytes())
+        assertEquals(1024L, remaining(resumed))
+
+        val partial = write(resumed.payload, "models/draft.gguf.tmp", "n".repeat(256))
+        assertEquals(768L, remaining(download()))
+        assertFalse(StoragePreflight.decideDownloadSpace(remaining(resumed), 0L).hasEnoughSpace)
+        partial.appendText("n".repeat(768))
+        Files.move(partial.toPath(), File(resumed.payload, "models/draft.gguf").toPath(), StandardCopyOption.REPLACE_EXISTING)
+        assertEquals(0L, remaining(download()))
+        assertEquals(2048L, resumed.retainedCopyBytes())
+        resumed.discard()
+        assertEquals("b".repeat(1024), draft.readText())
+        assertEquals("a".repeat(2048), shard.readText())
+        assertFalse(root.exists())
+    }
+
+    @Test
+    fun resumeRefreshesUnmodifiedClonesOfReplacedLocalFilesAndDropsDeletedFiles() {
+        val models = temp.newFolder("local-files")
+        val installed = File(models, "installed")
+        val root = File(models, "download")
+        val local = write(installed, "models/local.gguf", "old")
+        val obsolete = write(installed, "models/obsolete.gguf", "removed")
+        val first = transaction(installed, root)
+        first.prepare()
+        assertEquals(0L, first.retainedCopyBytes())
+        Files.move(write(models, "new.gguf", "new").toPath(), local.toPath(), StandardCopyOption.REPLACE_EXISTING)
+        assertTrue(obsolete.delete())
+        val extra = write(installed, "models/extra.gguf", "added")
+
+        val resumed = transaction(installed, root)
+        resumed.prepare()
+        resumed.install()
+        resumed.finish()
+        assertEquals("new", local.readText())
+        assertEquals("added", extra.readText())
+        assertFalse(obsolete.exists())
+    }
+
+    @Test
+    fun localChangeDuringDownloadBlocksSwapAndPreservesBothVersions() {
+        val models = temp.newFolder("local-conflict")
+        val installed = File(models, "installed")
+        val root = File(models, "download")
+        val local = write(installed, "model.gguf", "old")
+        val first = transaction(installed, root)
+        first.prepare()
+        val replacement = write(first.payload, "model.gguf.tmp", "downloaded")
+        val staged = File(first.payload, "model.gguf")
+        Files.move(replacement.toPath(), staged.toPath(), StandardCopyOption.REPLACE_EXISTING)
+        Files.move(write(models, "new.gguf", "personal").toPath(), local.toPath(), StandardCopyOption.REPLACE_EXISTING)
+
+        assertTrue(runCatching { first.install() }.exceptionOrNull() is IOException)
+        assertTrue(runCatching { transaction(installed, root).prepare() }.exceptionOrNull() is IOException)
+        assertEquals("downloaded", staged.readText())
+        assertEquals("personal", local.readText())
+        first.discard()
+        assertEquals("personal", local.readText())
     }
 }

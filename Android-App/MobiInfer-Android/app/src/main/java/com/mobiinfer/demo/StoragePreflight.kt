@@ -118,18 +118,31 @@ object StoragePreflight {
     fun checkModelDownloadSpace(
         context: Context,
         model: ModelInfo,
-        safetyMarginBytes: Long = DEFAULT_SAFETY_MARGIN_BYTES
+        safetyMarginBytes: Long = DEFAULT_SAFETY_MARGIN_BYTES,
+        assumeCopy: Boolean = false,
     ): SpaceDecision {
         val installed = ModelStorage.modelsExist(context, model)
         val fullDownload = ModelStorage.downloadBytes(context, model)
-        val totalToFetch = if (installed) estimateUpdateBytes(context, model, fullDownload) else fullDownload
+        val update = if (installed && model.bundleManifestFile != null) {
+            ModelStorage.inspectBundleUpdate(context, model)
+        } else null
+        val totalToFetch = update?.estimatedDownloadBytes ?: fullDownload
         val legacyPartial = if (installed) 0L else ModelStorage.ownDownloadedBytes(context, model) +
             partialUninstalledExtraBytes(context, model)
         val remaining = remainingModelDownloadBytes(
             totalToFetch = totalToFetch,
-            stagedBytes = ModelDownloader.stagedBytes(context, model),
+            stagedBytes = ModelDownloader.stagedBytes(context, model) { file ->
+                if (update?.estimatedDownloadBytes == null) {
+                    ModelStorage.isResumableModelPayload(file)
+                } else {
+                    val name = file.name.removeSuffix(".tmp").removeSuffix(".part")
+                    (update.hasDraftUpdate && name == model.draftFileName?.substringAfterLast('/')) ||
+                        (update.hasMmprojUpdate && name == model.mmprojFileName?.substringAfterLast('/'))
+                }
+            },
             legacyPartialBytes = legacyPartial,
             hasInstalledModel = installed,
+            pendingCopyBytes = ModelDownloader.pendingCopyBytes(context, model, assumeCopy),
         )
         val available = readAvailableBytes(File(ModelStorage.modelDir(context)))
         return decideDownloadSpace(
@@ -144,28 +157,11 @@ object StoragePreflight {
         stagedBytes: Long,
         legacyPartialBytes: Long,
         hasInstalledModel: Boolean,
-    ): Long = computeRemainingDownloadBytes(
-        totalToFetch, if (hasInstalledModel) stagedBytes else maxOf(stagedBytes, legacyPartialBytes)
-    )
-
-    private fun estimateUpdateBytes(context: Context, model: ModelInfo, fullDownload: Long): Long {
-        if (model.bundleManifestFile == null || ModelStorage.hasExpertsManifestUpdate(context, model)) {
-            return fullDownload
-        }
-        val installed = File(ModelStorage.modelDirFor(context, model))
-        val replacementSizes = buildList<Long> {
-            if (ModelStorage.hasDraftUpdate(context, model)) {
-                add(model.draftFileName?.let { File(installed, it).length() } ?: 0L)
-            }
-            if (ModelStorage.hasMmprojUpdate(context, model)) {
-                add(model.mmprojBytes ?: model.mmprojFileName?.let { File(installed, it).length() } ?: 0L)
-            }
-        }
-        return if (replacementSizes.isNotEmpty() && replacementSizes.all { it > 0L }) {
-            replacementSizes.sum()
-        } else {
-            fullDownload
-        }
+        pendingCopyBytes: Long = 0L,
+    ): Long {
+        val existing = if (hasInstalledModel) stagedBytes else maxOf(stagedBytes, legacyPartialBytes)
+        val remaining = computeRemainingDownloadBytes(totalToFetch, existing)
+        return remaining + pendingCopyBytes.coerceIn(0L, Long.MAX_VALUE - remaining)
     }
 
     /**
@@ -203,7 +199,7 @@ object StoragePreflight {
         return sum
     }
 
-    private fun readAvailableBytes(dir: File): Long {
+    internal fun readAvailableBytes(dir: File): Long {
         return try {
             if (!dir.exists()) dir.mkdirs()
             val target = if (dir.exists()) dir else dir.parentFile ?: return -1L

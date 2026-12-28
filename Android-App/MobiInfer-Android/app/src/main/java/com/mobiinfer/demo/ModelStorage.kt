@@ -890,7 +890,8 @@ object ModelStorage {
     ): LlamaEngine.Companion.DownloadProgress? {
         if (!ModelDownloader.hasStagedDownload(context, model)) return null
         val bytes = ModelDownloader.stagedBytes(context, model, includePayload = ::isResumableModelPayload)
-        return if (bytes > 0L) pausedDownloadProgress(context, bytes, model.installedBytes) else null
+        if (bytes <= 0L && !ModelDownloader.hasRetainedCopies(context, model)) return null
+        return pausedDownloadProgress(context, bytes, model.installedBytes)
     }
 
     fun pausedDownloadProgress(
