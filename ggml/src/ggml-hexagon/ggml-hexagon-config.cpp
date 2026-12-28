@@ -876,6 +876,9 @@ ggml_hexagon_config ggml_hexagon_config_parse(
         }
     }
 
+    if (cfg.int_hmx.group_tiles) {
+        cfg.int_hmx_policy = ggml_hexagon_config_int_hmx_policy(cfg);
+    }
     return cfg;
 }
 

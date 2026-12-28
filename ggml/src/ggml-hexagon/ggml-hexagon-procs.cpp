@@ -347,8 +347,7 @@ static uint32_t ggml_backend_hexagon_get_int_hmx_config(ggml_backend_reg_t reg) 
 // immutable placement constraints separate from the per-model settings.
 static const char * ggml_backend_hexagon_get_int_hmx_policy(ggml_backend_reg_t reg) {
     GGML_UNUSED(reg);
-    static const std::string key = ggml_hexagon_config_int_hmx_policy(g_hexagon_config);
-    return key.c_str();
+    return g_hexagon_config.int_hmx_policy.c_str();
 }
 
 // A grouped device can have the same name as a standalone HTP. Its routed

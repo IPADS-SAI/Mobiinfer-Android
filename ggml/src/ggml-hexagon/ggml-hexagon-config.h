@@ -91,6 +91,7 @@ struct ggml_hexagon_config {
     int      mm_select                  = 2;     // GGML_HEXAGON_MM_SELECT
     bool     moe_hmx_pipeline           = true;  // GGML_HEXAGON_MOE_HMX_PIPELINE
     ggml_hexagon_int_hmx_config int_hmx;         // GGML_HEXAGON_INT_HMX{,_MOE,_FWHT}
+    std::string int_hmx_policy;                  // Immutable dispatch settings for KV snapshots
     bool     moe_hmx_serial             = false; // GGML_HEXAGON_MOE_HMX_SERIAL
     bool     hmx_smallm_pipeline        = true;  // GGML_HEXAGON_HMX_SMALLM_PIPELINE
     bool     disable_vec_dot_32x4       = false; // GGML_HEXAGON_4ROW / GGML_HEXAGON_Q2K_4ROW

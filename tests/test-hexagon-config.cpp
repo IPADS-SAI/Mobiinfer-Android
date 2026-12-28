@@ -100,6 +100,7 @@ void test_int_hmx() {
     };
     CHECK(model_key(false) != model_key(true), "Disabling runtime repack can prevent integer prefill");
     const auto policy = ggml_hexagon_config_int_hmx_policy(cfg);
+    CHECK(policy == cfg.int_hmx_policy, "Capture immutable settings during registration");
     cfg.opfusion = 0;
     CHECK(ggml_hexagon_config_int_hmx_policy(cfg) != policy, "Unfused projections can select a different path");
     cfg.opfusion = (1ULL << 32) | 1;
@@ -129,7 +130,8 @@ void test_int_hmx() {
         forced["GGML_HEXAGON_INT_HMX_MOE"] = "1";
         forced["GGML_HEXAGON_INT_HMX_FWHT"] = "1";
         const auto off = ggml_hexagon_config_parse(79, make_lookup(forced), false);
-        CHECK(!off.int_hmx.enabled(false) && !off.int_hmx.enabled(true) && off.int_hmx.snapshot_id() == 0,
+        CHECK(!off.int_hmx.enabled(false) && !off.int_hmx.enabled(true) && off.int_hmx.snapshot_id() == 0 &&
+                  off.int_hmx_policy.empty(),
               "Forced-off HMX leaves integer projections and KV suffix disabled");
         CHECK(has_warning_substr(off.warnings, "HMX matmul disabled"), "Explain the inactive INT HMX switch");
     }
