@@ -235,10 +235,7 @@ object BenchmarkRunner {
         }
 
     private fun readProcessPeakRamMb(context: Context): Int? {
-        val procMb = runSafe {
-            val status = File("/proc/self/status").readText()
-            BenchmarkReport.parseProcStatusPeakRssMb(status)
-        }
+        val procMb = runSafe { BenchmarkReport.readPeakRamMb() }
         val pssMb = runSafe {
             val am = context.getSystemService(ActivityManager::class.java) ?: return@runSafe null
             val info = am.getProcessMemoryInfo(intArrayOf(Process.myPid())).firstOrNull() ?: return@runSafe null

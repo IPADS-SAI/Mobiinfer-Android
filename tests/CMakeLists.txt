@@ -199,6 +199,10 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         llama_build_and_test(test-qwen35-q80-paged-kv.cpp)
     endif()
     llama_build_and_test(test-kv-cells.cpp)
+    llama_build_and_test(test-turboquant.cpp)
+    set_tests_properties(test-turboquant PROPERTIES TIMEOUT 120)
+    llama_build_and_test(test-kv-block-index.cpp)
+    set_tests_properties(test-kv-block-index PROPERTIES TIMEOUT 120)
     llama_build_and_test(test-kv-kq-mask-fastpath.cpp)
     set_tests_properties(test-kv-kq-mask-fastpath PROPERTIES TIMEOUT 60)
     llama_build_and_test(test-kv-snapshot-store.cpp)
@@ -1106,6 +1110,12 @@ target_include_directories(test-hexagon-config PRIVATE
 llama_test(test-hexagon-config)
 set_tests_properties(test-hexagon-config PROPERTIES TIMEOUT 30)
 
+add_executable(test-arm64-cpu-features test-arm64-cpu-features.cpp)
+target_include_directories(test-arm64-cpu-features PRIVATE ${PROJECT_SOURCE_DIR})
+target_compile_features(test-arm64-cpu-features PRIVATE cxx_std_17)
+llama_test(test-arm64-cpu-features)
+set_tests_properties(test-arm64-cpu-features PROPERTIES TIMEOUT 30)
+
 # Standalone SDCPP MoE bridge runtime tests (links mobi_moe_runtime + ggml only, no llama).
 add_executable(test-mobi-moe-bridge test-mobi-moe-bridge.cpp)
 target_compile_features(test-mobi-moe-bridge PRIVATE cxx_std_17)
@@ -1225,6 +1235,7 @@ set_tests_properties(test-htp-repack-partial PROPERTIES TIMEOUT 60)
 # -----------------------------------------------------------------------------
 set(MOBI_L0_CTESTS
     test-android-env-guard
+    test-arm64-cpu-features
     test-chat
     test-chunk-pager-rebalance
     test-context-runtime-config
@@ -1250,6 +1261,7 @@ set(MOBI_L0_CTESTS
     test-htp-slab-table
     test-jni-c-abi-guard
     test-jni-utf8
+    test-kv-block-index
     test-kv-cells
     test-kv-config
     test-kv-kq-mask-fastpath
@@ -1349,6 +1361,7 @@ set(MOBI_L0_CTESTS
     test-spec-draft-batch-chunking
     test-spec-io-adaptive
     test-spec-runtime-config
+    test-turboquant
     test-vulkan-pipeline
     test-vulkan-uma
     test-vulkan-uma-async

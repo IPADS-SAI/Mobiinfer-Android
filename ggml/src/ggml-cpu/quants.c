@@ -61,6 +61,14 @@ void quantize_row_iq5_nl_g16(const float * GGML_RESTRICT x, void * GGML_RESTRICT
     quantize_row_iq5_nl_g16_ref(x, y, k);
 }
 
+void quantize_row_tq4_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
+    quantize_row_tq4_0_ref(x, (block_tq4_0 *) y, k);
+}
+
+void quantize_row_tq3_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
+    quantize_row_tq3_0_ref(x, (block_tq3_0 *) y, k);
+}
+
 void quantize_row_q4_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
     quantize_row_q4_0_ref(x, y, k);
 }
@@ -681,6 +689,82 @@ void ggml_vec_dot_iq5_nl_g16_f16(int n, float * GGML_RESTRICT s, size_t bs, cons
         }
         const float dx = GGML_CPU_FP16_TO_FP32((ggml_half) ((uint16_t) xb->d << 7));
         sumf += dx * acc;
+    }
+    *s = sumf;
+}
+
+void ggml_vec_dot_tq4_0_f16(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    static const ggml_half tq4_lut[16] = {
+        0x301du, 0x3638u, 0x3943u, 0x3b8cu, 0x3d08u, 0x3e7au, 0x4024u, 0x4178u,
+        0xb01du, 0xb638u, 0xb943u, 0xbb8cu, 0xbd08u, 0xbe7au, 0xc024u, 0xc178u,
+    };
+    const int qk = QK_TQ4_0;
+    const int nb = n / qk;
+
+    assert(n % qk == 0);
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+
+    const block_tq4_0 * GGML_RESTRICT x = vx;
+    const ggml_half   * GGML_RESTRICT y = vy;
+
+    float sumf = 0.0f;
+    for (int i = 0; i < nb; ++i) {
+        const block_tq4_0 * GGML_RESTRICT xb = &x[i];
+        const ggml_half   * GGML_RESTRICT yh = y + i * qk;
+        float acc = 0.0f;
+        for (int j = 0; j < 64; ++j) {
+            const uint8_t b = xb->qs[j];
+            acc += GGML_CPU_FP16_TO_FP32(tq4_lut[b & 0x0Fu]) * GGML_CPU_FP16_TO_FP32(yh[j]);
+            acc += GGML_CPU_FP16_TO_FP32(tq4_lut[b >> 4])    * GGML_CPU_FP16_TO_FP32(yh[j + 64]);
+        }
+        sumf += GGML_CPU_FP16_TO_FP32(xb->d) * acc;
+    }
+    *s = sumf;
+}
+
+void ggml_vec_dot_tq3_0_f16(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    static const ggml_half tq3_lut[8] = {
+        0x33d8u, 0x3a0du, 0x3d60u, 0x404eu,
+        0xb3d8u, 0xba0du, 0xbd60u, 0xc04eu,
+    };
+    const int qk = QK_TQ3_0;
+    const int nb = n / qk;
+
+    assert(n % qk == 0);
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+
+    const block_tq3_0 * GGML_RESTRICT x = vx;
+    const ggml_half   * GGML_RESTRICT y = vy;
+
+    float sumf = 0.0f;
+    for (int i = 0; i < nb; ++i) {
+        const block_tq3_0 * GGML_RESTRICT xb = &x[i];
+        const ggml_half   * GGML_RESTRICT yh = y + i * qk;
+        float acc = 0.0f;
+        for (int j = 0; j < 32; ++j) {
+            const uint8_t b = xb->lo2[j];
+            const int b0 = 2 * j;
+            const int b1 = 2 * j + 1;
+            const int b2 = 2 * (j + 32);
+            const int b3 = 2 * (j + 32) + 1;
+            const uint8_t s0 = (xb->hi1[b0 >> 3] >> (b0 & 7)) & 1u;
+            const uint8_t s1 = (xb->hi1[b1 >> 3] >> (b1 & 7)) & 1u;
+            const uint8_t s2 = (xb->hi1[b2 >> 3] >> (b2 & 7)) & 1u;
+            const uint8_t s3 = (xb->hi1[b3 >> 3] >> (b3 & 7)) & 1u;
+            acc += GGML_CPU_FP16_TO_FP32(tq3_lut[(b & 3u)        | (s0 << 2)]) * GGML_CPU_FP16_TO_FP32(yh[j]);
+            acc += GGML_CPU_FP16_TO_FP32(tq3_lut[((b >> 2) & 3u) | (s1 << 2)]) * GGML_CPU_FP16_TO_FP32(yh[j + 64]);
+            acc += GGML_CPU_FP16_TO_FP32(tq3_lut[((b >> 4) & 3u) | (s2 << 2)]) * GGML_CPU_FP16_TO_FP32(yh[j + 32]);
+            acc += GGML_CPU_FP16_TO_FP32(tq3_lut[((b >> 6) & 3u) | (s3 << 2)]) * GGML_CPU_FP16_TO_FP32(yh[j + 96]);
+        }
+        sumf += GGML_CPU_FP16_TO_FP32(xb->d) * acc;
     }
     *s = sumf;
 }

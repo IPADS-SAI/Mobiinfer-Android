@@ -11,6 +11,7 @@
 #include "llama-adapter.h"
 #include "llama-impl.h"
 #include "llama-moe-step.h"
+#include "llama-kv-block-index.h"
 #include "llama-qwen4-kv-streamer.h"
 
 #include "ggml-cpp.h"
@@ -150,7 +151,7 @@ struct llama_dspine_step_state {
     int64_t              step_calls     = 0;
     int64_t              step_us        = 0;
 
-    // Block-Mean Key Proxy Sparse Selector state (LLAMA_DSPINE_FALLBACK_MODE=2/3, 0 bytes when unused)
+    // Block-Mean & Quest Key Proxy Sparse Selector state (LLAMA_DSPINE_FALLBACK_MODE=2..5, 0 bytes when unused)
     struct block_mean_proxy_state {
         struct layer_q_cache {
             const llama_model * tgt_model          = nullptr;
@@ -196,8 +197,9 @@ struct llama_dspine_step_state {
             std::vector<float>     blk_means; // [n_full_blocks * n_k_dim]
             std::vector<int32_t>   blk_cell0; // [n_full_blocks]
         };
-        std::array<layer_q_cache, 5> q_cache;
-        std::array<layer_k_cache, 5> k_cache;
+        std::array<layer_q_cache, 5>        q_cache;
+        std::array<layer_k_cache, 5>        k_cache;
+        std::array<llama_kv_block_index, 5> quest_index;
         std::vector<uint8_t>         raw_k_buf;
         std::vector<float>           deq_k_buf;
         std::vector<float>           x_norm_buf;

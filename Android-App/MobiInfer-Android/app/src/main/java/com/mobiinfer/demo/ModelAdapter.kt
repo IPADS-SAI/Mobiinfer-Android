@@ -26,7 +26,9 @@ data class ModelRowUi(
     val fraction: Float = 0f,
     val message: String? = null,
     /** True when this model is the one currently loaded in the engine. */
-    val running: Boolean = false
+    val running: Boolean = false,
+    /** Component-level breakdown when [state] is [ModelRowState.UPDATE_AVAILABLE]. */
+    val updateInfo: ModelStorage.BundleUpdateInfo? = null,
 )
 
 class ModelAdapter(
@@ -45,6 +47,40 @@ class ModelAdapter(
 
         internal fun shouldCommitSelectionOnClick(model: ModelInfo, rowState: ModelRowState): Boolean =
             !model.retired || rowState == ModelRowState.READY
+
+        internal fun formatCompactDownloadSize(bytes: Long?): String? {
+            if (bytes == null || bytes <= 0L) return null
+            val mib = bytes.toDouble() / (1024.0 * 1024.0)
+            return if (mib >= 1024.0) {
+                String.format(java.util.Locale.ROOT, "%.1f GB", mib / 1024.0)
+            } else {
+                val roundedMb = kotlin.math.round(mib).toLong().coerceAtLeast(1L)
+                "$roundedMb MB"
+            }
+        }
+
+        internal fun formatBundleUpdateSummary(
+            ctx: android.content.Context,
+            info: ModelStorage.BundleUpdateInfo?,
+        ): String {
+            if (info == null || !info.hasAnyUpdate) {
+                return ctx.getString(R.string.model_update_available_state)
+            }
+            val parts = ArrayList<String>(3)
+            if (info.hasDraftUpdate) parts.add(ctx.getString(R.string.model_update_component_draft))
+            if (info.hasMmprojUpdate) parts.add(ctx.getString(R.string.model_update_component_vision))
+            if (info.hasExpertsUpdate) parts.add(ctx.getString(R.string.model_update_component_experts))
+            if (parts.isEmpty()) {
+                return ctx.getString(R.string.model_update_available_state)
+            }
+            val joined = parts.joinToString(ctx.getString(R.string.model_update_component_separator))
+            val sizeText = formatCompactDownloadSize(info.estimatedDownloadBytes)
+            return if (sizeText != null) {
+                ctx.getString(R.string.model_update_available_components_size, joined, sizeText)
+            } else {
+                ctx.getString(R.string.model_update_available_components, joined)
+            }
+        }
     }
 
     private var families: List<ModelFamilyGroup> = emptyList()
@@ -171,23 +207,26 @@ class ModelAdapter(
 
         val isSelected = activeTier.id == currentSelectedId
         val isReadyActive = !activeTier.retired && ui.state == ModelRowState.READY
+        val isUpdateActive = !activeTier.retired && ui.state == ModelRowState.UPDATE_AVAILABLE
         holder.card.isSelected = isSelected
         // Keep downloaded and deprecated cards on the clean neutral card surface
         // (never flood the whole card green or yellow); distinguish downloaded models
-        // with a soft lavender border and compact lavender badge harmonized with @color/primary.
+        // with a soft lavender border and update-available models with an orchid-amethyst border.
         val bgColorRes = if (isSelected) {
             R.color.settings_card_selected_surface
         } else {
             R.color.settings_card_surface
         }
         val strokeColorRes = when {
+            isSelected && isUpdateActive -> R.color.settings_update_chip_active_stroke
             isSelected -> R.color.primary
+            isUpdateActive -> R.color.settings_card_update_stroke
             isReadyActive -> R.color.settings_card_ready_stroke
             else -> R.color.settings_card_stroke
         }
         val strokeWidthDp = when {
             isSelected -> 1.5f
-            isReadyActive -> 1.2f
+            isUpdateActive || isReadyActive -> 1.2f
             else -> 1f
         }
         holder.card.setCardBackgroundColor(ContextCompat.getColor(ctx, bgColorRes))
@@ -232,6 +271,9 @@ class ModelAdapter(
                     holder.tvState.visibility = View.INVISIBLE
                     applyStateBadgeStyle(holder.tvState, StateBadgeStyle.PLAIN)
                     holder.btnDownload.setText(R.string.model_download_confirm)
+                    holder.btnDownload.backgroundTintList =
+                        ColorStateList.valueOf(ContextCompat.getColor(ctx, R.color.primary))
+                    holder.btnDownload.setTextColor(ContextCompat.getColor(ctx, R.color.on_primary))
                     holder.btnDownload.visibility = View.VISIBLE
                     holder.btnPause.visibility = View.GONE
                     holder.btnResume.visibility = View.GONE
@@ -269,9 +311,12 @@ class ModelAdapter(
                 }
                 ModelRowState.UPDATE_AVAILABLE -> {
                     holder.tvState.visibility = View.VISIBLE
-                    holder.tvState.text = ctx.getString(R.string.model_update_available_state)
-                    applyStateBadgeStyle(holder.tvState, StateBadgeStyle.WARN)
+                    holder.tvState.text = formatBundleUpdateSummary(ctx, ui.updateInfo)
+                    applyStateBadgeStyle(holder.tvState, StateBadgeStyle.UPDATE)
                     holder.btnDownload.setText(R.string.model_update_confirm)
+                    holder.btnDownload.backgroundTintList =
+                        ColorStateList.valueOf(ContextCompat.getColor(ctx, R.color.settings_update_button_bg))
+                    holder.btnDownload.setTextColor(ContextCompat.getColor(ctx, R.color.settings_update_button_text))
                     holder.btnDownload.visibility = View.VISIBLE
                     holder.btnPause.visibility = View.GONE
                     holder.btnResume.visibility = View.GONE
@@ -606,6 +651,11 @@ class ModelAdapter(
         val readyText: Int,
         val readyActiveStroke: ColorStateList,
         val readyInactiveStroke: ColorStateList,
+        val updateActiveBg: ColorStateList,
+        val updateInactiveBg: ColorStateList,
+        val updateText: Int,
+        val updateActiveStroke: ColorStateList,
+        val updateInactiveStroke: ColorStateList,
         val warnActiveBg: ColorStateList,
         val warnInactiveBg: ColorStateList,
         val warnText: Int,
@@ -625,6 +675,11 @@ class ModelAdapter(
                 readyText = ContextCompat.getColor(ctx, R.color.settings_ready_badge_text),
                 readyActiveStroke = ColorStateList.valueOf(ContextCompat.getColor(ctx, R.color.settings_ready_chip_active_stroke)),
                 readyInactiveStroke = ColorStateList.valueOf(ContextCompat.getColor(ctx, R.color.settings_ready_badge_stroke)),
+                updateActiveBg = ColorStateList.valueOf(ContextCompat.getColor(ctx, R.color.settings_update_chip_active_bg)),
+                updateInactiveBg = ColorStateList.valueOf(ContextCompat.getColor(ctx, R.color.settings_update_badge_bg)),
+                updateText = ContextCompat.getColor(ctx, R.color.settings_update_badge_text),
+                updateActiveStroke = ColorStateList.valueOf(ContextCompat.getColor(ctx, R.color.settings_update_chip_active_stroke)),
+                updateInactiveStroke = ColorStateList.valueOf(ContextCompat.getColor(ctx, R.color.settings_update_badge_stroke)),
                 warnActiveBg = ColorStateList.valueOf(ContextCompat.getColor(ctx, R.color.settings_retired_chip_active_bg)),
                 warnInactiveBg = ColorStateList.valueOf(ContextCompat.getColor(ctx, R.color.settings_retired_badge_bg)),
                 warnText = ContextCompat.getColor(ctx, R.color.settings_retired_badge_text),
@@ -666,25 +721,40 @@ class ModelAdapter(
         val formattedLabel = ModelFamilyGroup.formatChipLabel(baseLabel, tierState)
         val isActive = tier.id == activeTier.id
         val isSelectedTier = tier.id == currentSelectedId
-        val isWarnTier = tier.retired || tierState == ModelRowState.UPDATE_AVAILABLE
+        val isRetiredTier = tier.retired
+        val isUpdateTier = !tier.retired && tierState == ModelRowState.UPDATE_AVAILABLE
         val isReadyTier = !tier.retired && tierState == ModelRowState.READY
 
         if (chip.text?.toString() != formattedLabel) {
             chip.text = formattedLabel
         }
         when {
-            isWarnTier && isSelectedTier -> {
+            isRetiredTier && isSelectedTier -> {
                 chip.chipBackgroundColor = palette.warnActiveBg
                 chip.setTextColor(palette.warnText)
                 chip.chipStrokeColor = palette.warnActiveStroke
                 chip.chipStrokeWidth = kotlin.math.round(1.4f * density).coerceAtLeast(1f)
                 chip.setTypeface(null, Typeface.BOLD)
             }
-            isWarnTier -> {
+            isRetiredTier -> {
                 chip.chipBackgroundColor = palette.warnInactiveBg
                 chip.setTextColor(palette.warnText)
                 chip.chipStrokeColor = palette.warnInactiveStroke
                 chip.chipStrokeWidth = kotlin.math.round(1f * density).coerceAtLeast(1f)
+                chip.setTypeface(null, if (isActive) Typeface.BOLD else Typeface.NORMAL)
+            }
+            isUpdateTier && isSelectedTier -> {
+                chip.chipBackgroundColor = palette.updateActiveBg
+                chip.setTextColor(palette.updateText)
+                chip.chipStrokeColor = palette.updateActiveStroke
+                chip.chipStrokeWidth = kotlin.math.round(1.5f * density).coerceAtLeast(1f)
+                chip.setTypeface(null, Typeface.BOLD)
+            }
+            isUpdateTier -> {
+                chip.chipBackgroundColor = palette.updateInactiveBg
+                chip.setTextColor(palette.updateText)
+                chip.chipStrokeColor = palette.updateInactiveStroke
+                chip.chipStrokeWidth = kotlin.math.round(1.1f * density).coerceAtLeast(1f)
                 chip.setTypeface(null, if (isActive) Typeface.BOLD else Typeface.NORMAL)
             }
             isReadyTier && isSelectedTier -> {
@@ -905,7 +975,7 @@ class ModelAdapter(
         }
     }
 
-    private enum class StateBadgeStyle { PLAIN, READY, WARN }
+    private enum class StateBadgeStyle { PLAIN, READY, UPDATE, WARN }
 
     private fun applyStateBadgeStyle(tv: TextView, style: StateBadgeStyle) {
         val ctx = tv.context
@@ -923,6 +993,14 @@ class ModelAdapter(
                 tv.setBackgroundResource(R.drawable.bg_ready_badge)
                 tv.setPadding(padH, padV, padH, padV)
                 tv.setTextColor(ContextCompat.getColor(ctx, R.color.settings_ready_badge_text))
+                tv.setTypeface(null, Typeface.BOLD)
+            }
+            StateBadgeStyle.UPDATE -> {
+                val padH = kotlin.math.round(9f * density).toInt()
+                val padV = kotlin.math.round(3.5f * density).toInt()
+                tv.setBackgroundResource(R.drawable.bg_update_badge)
+                tv.setPadding(padH, padV, padH, padV)
+                tv.setTextColor(ContextCompat.getColor(ctx, R.color.settings_update_badge_text))
                 tv.setTypeface(null, Typeface.BOLD)
             }
             StateBadgeStyle.WARN -> {

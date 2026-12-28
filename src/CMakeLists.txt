@@ -36,6 +36,8 @@ add_library(llama
             llama-kv-cache-stream.cpp
             llama-kv-cache-iswa.cpp
             llama-kv-cache-dsa.cpp
+            llama-kv-block-index.cpp
+            llama-kv-block-index.h
             llama-kv-snapshot-store.cpp
             llama-kv-snapshot-store.h
             llama-memory.cpp

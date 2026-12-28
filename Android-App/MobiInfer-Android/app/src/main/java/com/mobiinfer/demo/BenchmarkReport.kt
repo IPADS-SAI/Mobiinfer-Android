@@ -209,6 +209,16 @@ data class BenchmarkReport(
         }
 
         /**
+         * Reads `/proc/self/status` and parses `VmHWM` (peak RSS, falling back to `VmRSS`),
+         * returning MiB (rounded down), or null when unavailable.
+         */
+        fun readPeakRamMb(): Int? = try {
+            parseProcStatusPeakRssMb(java.io.File("/proc/self/status").readText())
+        } catch (_: Throwable) {
+            null
+        }
+
+        /**
          * Parses `VmHWM` (peak RSS) or falls back to `VmRSS` from Linux `/proc/self/status`,
          * returning MiB (rounded down), or null when unavailable.
          */

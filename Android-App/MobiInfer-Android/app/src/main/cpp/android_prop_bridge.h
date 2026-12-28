@@ -6,6 +6,8 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
+#include <cctype>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -111,6 +113,41 @@ inline bool load_runtime_json_file(
         }
         return false;
     }
+}
+
+// Reads the optional app-level KV cache precision preference written by
+// ModelPrefsStore into `<cache_dir>/kv_cache_type.pref` ("f16", "q8_0", "tq4_0").
+// Returns empty string when absent, "auto", oversized, or unreadable so built-in
+// defaults and explicit runtime.json / system-property overrides take precedence.
+inline std::string read_app_kv_cache_pref(const std::string & cache_dir) {
+    if (cache_dir.empty()) {
+        return {};
+    }
+    std::ifstream pref_file(cache_dir + "/kv_cache_type.pref", std::ios::binary);
+    if (!pref_file) {
+        return {};
+    }
+    char buf[32] = {};
+    pref_file.read(buf, sizeof(buf) - 1);
+    const auto got = static_cast<size_t>(pref_file.gcount());
+    if (got == 0 || !pref_file.eof()) {
+        return {};
+    }
+    std::string raw(buf, got);
+    while (!raw.empty() && std::isspace(static_cast<unsigned char>(raw.back()))) {
+        raw.pop_back();
+    }
+    size_t start = 0;
+    while (start < raw.size() && std::isspace(static_cast<unsigned char>(raw[start]))) {
+        ++start;
+    }
+    raw.erase(0, start);
+    std::transform(raw.begin(), raw.end(), raw.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (raw == "f16" || raw == "q8_0" || raw == "tq4_0") {
+        return raw;
+    }
+    return {};
 }
 
 inline RuntimeKvPagedConfig load_runtime_kv_paged_config(

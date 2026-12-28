@@ -245,10 +245,11 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
         adapt_cfg.p_min_base  = this->params.p_min;
 
         io_adapt_cfg = common_speculative_resolve_io_adaptive_config();
-        // CLSM-DFlash draft forward pass reads live target QSA KV + GDN state (~7-10 ms vs ~55-65 ms base).
-        // Calibrate draft_overhead_frac accordingly, while keeping the unified zero_bypass_min_n_kv
-        // (default 4096, overridable via LLAMA_SPEC_DEPTH_LONG_CTX_KV) matching draft-dflash.
-        io_adapt_cfg.draft_overhead_frac = 0.16f;
+        // CLSM-DFlash / DFlashSpine 0-KV draft forward pass reads live target QSA KV + GDN state
+        // (~5-7 ms vs ~55-65 ms base, ~9-11%). Use 0.11f as initial/fallback fraction (while
+        // live interactive steps calibrate continuously from measured t_draft_ms) so deterministic
+        // runs and >=4K contexts do not falsely collapse to k=1 or k=0 blackouts.
+        io_adapt_cfg.draft_overhead_frac = 0.11f;
         if (!io_adapt_cfg.depth_mode_explicit) {
             if (const char * env_io = common_runtime_config::raw_env("LLAMA_DSPINE_IO_ADAPTIVE");
                 env_io != nullptr && *env_io != '\0') {
@@ -563,10 +564,11 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
         auto * ctx_tgt = this->params.ctx_tgt;
 
         struct pending_slot {
-            size_t                  sid     = 0;
-            int32_t                 n_draft = 0;
-            bool                    use_io  = false;
-            llama_dspine_step_input inp     = {};
+            size_t                  sid      = 0;
+            int32_t                 n_draft  = 0;
+            bool                    use_io   = false;
+            bool                    det_spec = false;
+            llama_dspine_step_input inp      = {};
         };
         std::vector<pending_slot> pending;
         pending.reserve(dparams.size());
@@ -690,9 +692,10 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
             }
 
             pending_slot ps;
-            ps.sid     = sid;
-            ps.n_draft = n_draft;
-            ps.use_io  = use_io_adapt;
+            ps.sid      = sid;
+            ps.n_draft  = n_draft;
+            ps.use_io   = use_io_adapt;
+            ps.det_spec = det_spec;
             ps.inp.anc_tok    = dp.id_last;
             ps.inp.anc_pos    = dp.n_past;
             ps.inp.seq_id     = (llama_seq_id) sid;
@@ -754,9 +757,10 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
         if (pending.size() == 1) {
             const auto & ps = pending[0];
             std::vector<llama_token> buf((size_t) num_proposals);
-            const int64_t t_draft0 = ps.use_io ? ggml_time_us() : 0;
+            const bool measure_draft = ps.use_io && !ps.det_spec;
+            const int64_t t_draft0 = measure_draft ? ggml_time_us() : 0;
             const int32_t n_out = llama_dspine_draft_step(ctx_dft, &ps.inp, buf.data(), ps.n_draft);
-            if (ps.use_io && t_draft0 > 0) {
+            if (measure_draft && t_draft0 > 0) {
                 io.step_draft_ms[ps.sid] = std::max(0.0f, (float) (ggml_time_us() - t_draft0) / 1000.0f);
             }
             if (n_out > 0) {

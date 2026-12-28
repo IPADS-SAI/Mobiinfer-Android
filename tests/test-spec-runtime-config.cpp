@@ -414,7 +414,7 @@ void test_subsystem_apply_lookup_helpers() {
         const auto cfg_clamp = common_speculative_dspine_conf_apply_lookup(
             common_speculative_dspine_conf_config{}, make_lookup(m_clamp));
         ASSERT_EQ(cfg_clamp.hit_gate_min_updates, 64u);
-        ASSERT_NEAR(cfg_clamp.hit_gate_low_residency_ratio, 0.55f, 1e-6);
+        ASSERT_NEAR(cfg_clamp.hit_gate_low_residency_ratio, 0.39f, 1e-6);
 
         const env_map m_zero = {
             {"LLAMA_DSPINE_CONF_HIT_MIN_UPDATES",     "0"},
