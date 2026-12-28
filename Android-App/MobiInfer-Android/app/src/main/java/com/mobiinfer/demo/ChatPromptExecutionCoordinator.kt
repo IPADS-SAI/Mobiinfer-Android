@@ -13,12 +13,15 @@ import com.mobiinfer.demo.tools.AgentToolsCoordinator
 import com.mobiinfer.demo.tools.AgentToolsEngine
 import com.mobiinfer.demo.tools.AgentToolsProtocol
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Coordinates interactive prompt submission, token streaming, prefill status
@@ -77,6 +80,41 @@ internal class ChatPromptExecutionCoordinator(
 
         internal fun shouldExcludeUserOnError(responseEmpty: Boolean, error: Throwable): Boolean =
             responseEmpty || ServerFirstChatBridge.isContextOverflowError(error)
+
+        internal data class FollowUpFinalization(
+            val status: String?,
+            val excludeUserFromHistory: Boolean,
+        )
+
+        /**
+         * Resolves the final bubble status and history-exclusion flag after an
+         * agent-tool follow-up loop completes or fails. Any follow-up error
+         * status takes precedence over earlier truncation notices so a failed
+         * follow-up round never leaves an empty assistant bubble with `status = null`.
+         */
+        internal fun resolveFollowUpFinalization(
+            existingStatus: String?,
+            finalTruncationStatus: String?,
+            followUpErrorStatus: String?,
+            followUpError: Throwable?,
+            finalVisibleText: String,
+        ): FollowUpFinalization {
+            val effectiveStatus = followUpErrorStatus?.takeIf { it.isNotBlank() }
+                ?: finalTruncationStatus?.takeIf { it.isNotBlank() }
+                ?: existingStatus
+            val excludeUser = if (followUpError != null) {
+                shouldExcludeUserOnError(
+                    responseEmpty = AssistantReply.parse(finalVisibleText).answer.isBlank(),
+                    error = followUpError,
+                )
+            } else {
+                false
+            }
+            return FollowUpFinalization(
+                status = effectiveStatus,
+                excludeUserFromHistory = excludeUser,
+            )
+        }
 
         /**
          * Determines whether the engine must perform a full conversation reset before
@@ -333,98 +371,18 @@ internal class ChatPromptExecutionCoordinator(
                 val inferenceStartNs = System.nanoTime()
                 if (resetStatsForTextOnlyTurn) engine.resetPerformanceStats()
                 engine.clearContextFoldStats()
-                var appliedFoldStats: ContextFolder.FoldStats? = null
-                var compactBannerHoldUntilNs = 0L
-                var sawInProgressCompaction = false
-                fun formatPrefillProgressLabel(progress: PrefillProgress?): String? =
-                    progress?.formatLabel(
-                        formatWithRate = { evaluated, total, rate ->
-                            activity.getString(R.string.prefill_progress_with_rate, evaluated, total, rate)
-                        },
-                        formatWithoutRate = { evaluated, total ->
-                            activity.getString(R.string.prefill_progress_no_rate, evaluated, total)
-                        },
-                    )
-                val foldStatusJob = launch {
-                    engine.contextFoldStats.collect { fold ->
-                        if (fold == null) {
-                            appliedFoldStats = null
-                            val wasInProgress = sawInProgressCompaction
-                            sawInProgressCompaction = false
-                            compactBannerHoldUntilNs = 0L
-                            if (wasInProgress) {
-                                chatAdapter.updatePrefillStatus(
-                                    aiMsgId,
-                                    formatPrefillProgressLabel(engine.prefillProgress.value),
-                                )
-                            }
-                        } else if (fold.inProgress) {
-                            sawInProgressCompaction = true
-                            compactBannerHoldUntilNs = Long.MAX_VALUE
-                            chatAdapter.updatePrefillStatus(
-                                aiMsgId,
-                                activity.getString(R.string.context_folding_in_progress),
-                            )
-                        } else if (fold.didFold) {
-                            appliedFoldStats = fold
-                            compactBannerHoldUntilNs = System.nanoTime() + 700_000_000L
-                            if (sawInProgressCompaction) {
-                                chatAdapter.updatePrefillStatus(
-                                    aiMsgId,
-                                    activity.getString(
-                                        R.string.context_folding_done_prefilling,
-                                        fold.savedEstTokens.coerceAtLeast(1),
-                                    ),
-                                )
-                            } else {
-                                chatAdapter.updatePrefillStatus(
-                                    aiMsgId,
-                                    activity.getString(R.string.context_folding_in_progress),
-                                )
-                            }
-                            kotlinx.coroutines.delay(700L)
-                            val currentProgress = engine.prefillProgress.value
-                            if (currentProgress != null) {
-                                chatAdapter.updatePrefillStatus(
-                                    aiMsgId,
-                                    formatPrefillProgressLabel(currentProgress),
-                                )
-                            } else if (!sawInProgressCompaction) {
-                                chatAdapter.updatePrefillStatus(
-                                    aiMsgId,
-                                    activity.getString(
-                                        R.string.context_folding_done_prefilling,
-                                        fold.savedEstTokens.coerceAtLeast(1),
-                                    ),
-                                )
-                            }
-                        }
-                    }
-                }
-                val prefillStatusJob = launch {
-                    engine.prefillProgress.collect { progress ->
-                        if (System.nanoTime() < compactBannerHoldUntilNs) {
-                            return@collect
-                        }
-                        chatAdapter.updatePrefillStatus(aiMsgId, formatPrefillProgressLabel(progress))
-                    }
-                }
+                val turnObserver = startTurnFoldAndPrefillObserver(this, engine, aiMsgId)
+                val appliedFoldStats: ContextFolder.FoldStats?
                 try {
                     engine.sendUserPrompt(promptOverride ?: userMsg).collect { token ->
-                        prefillStatusJob.cancel()
-                        foldStatusJob.cancel()
+                        turnObserver.onFirstToken()
                         response.append(token)
                         val visible = AgentToolsProtocol.stripToolCalls(response.toString())
                         setAiText(aiMsgId, visible)
                         onPersistDuringStreaming()
                     }
                 } finally {
-                    prefillStatusJob.cancel()
-                    foldStatusJob.cancel()
-                    engine.contextFoldStats.value?.takeIf { !it.inProgress && it.didFold }?.let {
-                        appliedFoldStats = it
-                    }
-                    engine.clearContextFoldStats()
+                    appliedFoldStats = turnObserver.finishAndCaptureFoldStats()
                 }
 
                 val (prefillRate, decodeRate) = engine.readPerformanceRates()
@@ -460,12 +418,11 @@ internal class ChatPromptExecutionCoordinator(
                 if (imageCall == null && agentToolsCoordinator.isAnyToolEnabled() &&
                     AgentToolsProtocol.parseAgentToolCalls(response.toString()).isNotEmpty()
                 ) {
-                    runAgentToolsFollowUpLoop(aiMsgId, userMsg, response.toString())
+                    val followUpResult = runAgentToolsFollowUpLoop(aiMsgId, userMsg, response.toString())
                     val (finalPrefillRate, finalDecodeRate) = engine.readPerformanceRates()
                     val finalStats = engine.readPerformanceStatsSnapshot()
-                    val finalFoldSaved = engine.contextFoldStats.value
-                        ?.takeIf { it.didFold }?.savedEstTokens?.takeIf { it > 0 }
-                        ?: savedFoldTokens
+                    val combinedFoldSaved = (savedFoldTokens ?: 0) + followUpResult.foldSavedTokens
+                    val finalFoldSaved = combinedFoldSaved.takeIf { it > 0 }
                     val finalInferenceMs = (System.nanoTime() - inferenceStartNs) / 1_000_000
                     metrics = InferenceMetrics(
                         imageProcessingMs = visionEncodingMs ?: imageProcessingMs,
@@ -480,6 +437,23 @@ internal class ChatPromptExecutionCoordinator(
                     )
                     val finalTruncation = engine.lastGenerationTruncationInfo()
                     diagnostics = captureMessageDiagnostics(engine, metrics, finalTruncation)
+                    val (finalTruncationStatus, finalTruncationNotice) =
+                        ChatStreamErrorFormatter.formatTruncationNotices(activity, finalTruncation)
+                    if (followUpResult.error == null &&
+                        finalTruncationNotice != null &&
+                        finalTruncationNotice != truncationNotice
+                    ) {
+                        Toast.makeText(activity, finalTruncationNotice, Toast.LENGTH_LONG).show()
+                    }
+                    val finalization = resolveFollowUpFinalization(
+                        existingStatus = status,
+                        finalTruncationStatus = finalTruncationStatus,
+                        followUpErrorStatus = followUpResult.errorStatus,
+                        followUpError = followUpResult.error,
+                        finalVisibleText = followUpResult.finalVisibleText,
+                    )
+                    status = finalization.status
+                    excludeUserFromHistory = finalization.excludeUserFromHistory
                 }
             } catch (e: CancellationException) {
                 status = activity.getString(R.string.reply_stopped)
@@ -493,6 +467,7 @@ internal class ChatPromptExecutionCoordinator(
                     Toast.makeText(activity, status, Toast.LENGTH_LONG).show()
                 }
             } finally {
+                engine.clearContextFoldStats()
                 if (generationJob === selfJob && imageCall == null) {
                     generationJob = null
                     val visible = (messages.firstOrNull { it.id == aiMsgId } as? ChatMessage.AiMessage)?.text.orEmpty()
@@ -524,21 +499,147 @@ internal class ChatPromptExecutionCoordinator(
         job.start()
     }
 
+    private data class FollowUpLoopResult(
+        val errorStatus: String? = null,
+        val error: Throwable? = null,
+        val foldSavedTokens: Int = 0,
+        val finalVisibleText: String = "",
+    )
+
+    private class TurnFoldAndPrefillObserver(
+        private val engine: LlamaEngine,
+        private val foldStatusJob: Job,
+        private val prefillStatusJob: Job,
+        private val readAppliedFoldStats: () -> ContextFolder.FoldStats?,
+    ) {
+        fun onFirstToken() {
+            prefillStatusJob.cancel()
+            foldStatusJob.cancel()
+        }
+
+        fun finishAndCaptureFoldStats(): ContextFolder.FoldStats? {
+            prefillStatusJob.cancel()
+            foldStatusJob.cancel()
+            val latest = engine.contextFoldStats.value?.takeIf { !it.inProgress && it.didFold }
+            val captured = latest ?: readAppliedFoldStats()
+            engine.clearContextFoldStats()
+            return captured
+        }
+    }
+
+    private fun formatPrefillProgressLabel(progress: PrefillProgress?): String? =
+        progress?.formatLabel(
+            formatWithRate = { evaluated, total, rate ->
+                activity.getString(R.string.prefill_progress_with_rate, evaluated, total, rate)
+            },
+            formatWithoutRate = { evaluated, total ->
+                activity.getString(R.string.prefill_progress_no_rate, evaluated, total)
+            },
+        )
+
+    private fun startTurnFoldAndPrefillObserver(
+        scope: CoroutineScope,
+        engine: LlamaEngine,
+        aiMsgId: Long,
+    ): TurnFoldAndPrefillObserver {
+        val appliedFoldStats = AtomicReference<ContextFolder.FoldStats?>(null)
+        var compactBannerHoldUntilNs = 0L
+        var sawInProgressCompaction = false
+        val foldStatusJob = scope.launch(Dispatchers.Main) {
+            engine.contextFoldStats.collect { fold ->
+                if (fold == null) {
+                    appliedFoldStats.set(null)
+                    val wasInProgress = sawInProgressCompaction
+                    sawInProgressCompaction = false
+                    compactBannerHoldUntilNs = 0L
+                    if (wasInProgress) {
+                        chatAdapter.updatePrefillStatus(
+                            aiMsgId,
+                            formatPrefillProgressLabel(engine.prefillProgress.value),
+                        )
+                    }
+                } else if (fold.inProgress) {
+                    sawInProgressCompaction = true
+                    compactBannerHoldUntilNs = Long.MAX_VALUE
+                    chatAdapter.updatePrefillStatus(
+                        aiMsgId,
+                        activity.getString(R.string.context_folding_in_progress),
+                    )
+                } else if (fold.didFold) {
+                    appliedFoldStats.set(fold)
+                    compactBannerHoldUntilNs = System.nanoTime() + 700_000_000L
+                    if (sawInProgressCompaction) {
+                        chatAdapter.updatePrefillStatus(
+                            aiMsgId,
+                            activity.getString(
+                                R.string.context_folding_done_prefilling,
+                                fold.savedEstTokens.coerceAtLeast(1),
+                            ),
+                        )
+                    } else {
+                        chatAdapter.updatePrefillStatus(
+                            aiMsgId,
+                            activity.getString(R.string.context_folding_in_progress),
+                        )
+                    }
+                    kotlinx.coroutines.delay(700L)
+                    val currentProgress = engine.prefillProgress.value
+                    if (currentProgress != null) {
+                        chatAdapter.updatePrefillStatus(
+                            aiMsgId,
+                            formatPrefillProgressLabel(currentProgress),
+                        )
+                    } else if (!sawInProgressCompaction) {
+                        chatAdapter.updatePrefillStatus(
+                            aiMsgId,
+                            activity.getString(
+                                R.string.context_folding_done_prefilling,
+                                fold.savedEstTokens.coerceAtLeast(1),
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+        val prefillStatusJob = scope.launch(Dispatchers.Main) {
+            engine.prefillProgress.collect { progress ->
+                if (System.nanoTime() < compactBannerHoldUntilNs) {
+                    return@collect
+                }
+                chatAdapter.updatePrefillStatus(aiMsgId, formatPrefillProgressLabel(progress))
+            }
+        }
+        return TurnFoldAndPrefillObserver(
+            engine = engine,
+            foldStatusJob = foldStatusJob,
+            prefillStatusJob = prefillStatusJob,
+            readAppliedFoldStats = { appliedFoldStats.get() },
+        )
+    }
+
     private suspend fun runAgentToolsFollowUpLoop(
         aiMsgId: Long,
         rawUserMessage: String,
         initialModelOutput: String,
-    ) {
+    ): FollowUpLoopResult {
         val engine = engineProvider()
+        var followUpError: Throwable? = null
+        var followUpErrorStatus: String? = null
+        var followUpFoldSavedTokens = 0
+        var lastRoundVisibleText = AgentToolsProtocol.stripToolCalls(initialModelOutput)
+
         withContext(Dispatchers.Main) {
             onEnableInput(false)
+            if (lastRoundVisibleText.isEmpty()) {
+                chatAdapter.clearActiveAiMessage()
+            }
             chatAdapter.setActiveAiMessage(aiMsgId)
             val idx = messages.indexOfFirst { it.id == aiMsgId }
             if (idx >= 0) {
                 val cur = messages[idx] as? ChatMessage.AiMessage
                 if (cur != null) {
                     messages[idx] = cur.copy(
-                        text = AgentToolsProtocol.stripToolCalls(initialModelOutput),
+                        text = lastRoundVisibleText,
                         isGenerating = true,
                     )
                     chatAdapter.submitList(messages.toList()) { scrollAnchorController.followStreamingIfAtBottom() }
@@ -562,47 +663,78 @@ internal class ChatPromptExecutionCoordinator(
             runFollowUpModelTurn = { followUpPrompt ->
                 withContext(Dispatchers.Main) {
                     updateAiStatus(aiMsgId, null)
+                    chatAdapter.updatePrefillStatus(aiMsgId, null)
                 }
                 if (!engine.isReady) {
+                    val notReadyErr = IllegalStateException("Model engine is not ready")
+                    followUpError = notReadyErr
+                    followUpErrorStatus = onFormatStreamError(notReadyErr)
                     null
                 } else {
                     val roundRaw = StringBuilder()
-                    var followUpError: Throwable? = null
-                    engine.sendUserPrompt(followUpPrompt)
-                        .catch { err ->
-                            if (err is CancellationException) throw err
-                            followUpError = err
-                            withContext(Dispatchers.Main) {
-                                Toast.makeText(
-                                    activity,
-                                    onFormatStreamError(err),
-                                    Toast.LENGTH_LONG,
-                                ).show()
-                            }
-                        }
-                        .collect { token ->
-                            roundRaw.append(token)
-                            val visible = AgentToolsProtocol.stripToolCalls(roundRaw.toString())
-                            withContext(Dispatchers.Main) {
-                                val idx = messages.indexOfFirst { it.id == aiMsgId }
-                                if (idx >= 0) {
-                                    val cur = messages[idx] as? ChatMessage.AiMessage
-                                    if (cur != null) {
-                                        messages[idx] = cur.copy(text = visible, isGenerating = true)
+                    var roundError: Throwable? = null
+                    engine.clearContextFoldStats()
+                    coroutineScope {
+                        val roundObserver = startTurnFoldAndPrefillObserver(this, engine, aiMsgId)
+                        try {
+                            engine.sendUserPrompt(followUpPrompt)
+                                .catch { err ->
+                                    if (err is CancellationException) throw err
+                                    roundError = err
+                                    followUpError = err
+                                    val formatted = onFormatStreamError(err)
+                                    followUpErrorStatus = formatted
+                                    withContext(Dispatchers.Main) {
+                                        Toast.makeText(
+                                            activity,
+                                            formatted,
+                                            Toast.LENGTH_LONG,
+                                        ).show()
                                     }
                                 }
-                                chatAdapter.updateStreamingText(aiMsgId, visible)
-                                scrollAnchorController.followStreamingIfAtBottom()
+                                .collect { token ->
+                                    roundObserver.onFirstToken()
+                                    roundRaw.append(token)
+                                    val visible = AgentToolsProtocol.stripToolCalls(roundRaw.toString())
+                                    lastRoundVisibleText = visible
+                                    withContext(Dispatchers.Main) {
+                                        val idx = messages.indexOfFirst { it.id == aiMsgId }
+                                        if (idx >= 0) {
+                                            val cur = messages[idx] as? ChatMessage.AiMessage
+                                            if (cur != null) {
+                                                messages[idx] = cur.copy(text = visible, isGenerating = true)
+                                            }
+                                        }
+                                        chatAdapter.updateStreamingText(aiMsgId, visible)
+                                        scrollAnchorController.followStreamingIfAtBottom()
+                                    }
+                                    onPersistDuringStreaming()
+                                }
+                        } finally {
+                            val roundFold = roundObserver.finishAndCaptureFoldStats()
+                            val saved = roundFold?.takeIf { it.didFold }?.savedEstTokens ?: 0
+                            if (saved > 0) {
+                                followUpFoldSavedTokens += saved
                             }
-                            onPersistDuringStreaming()
                         }
-                    if (followUpError != null) null else roundRaw.toString()
+                    }
+                    if (roundError != null) null else roundRaw.toString()
                 }
             },
         )
-        if (outcome is AgentToolsEngine.LoopOutcome.Completed) {
-            setAiText(aiMsgId, AgentToolsProtocol.stripToolCalls(outcome.finalRawOutput))
+        val finalVisible = if (followUpError == null && outcome is AgentToolsEngine.LoopOutcome.Completed) {
+            AgentToolsProtocol.stripToolCalls(outcome.finalRawOutput).also { visible ->
+                setAiText(aiMsgId, visible)
+            }
+        } else {
+            lastRoundVisibleText
         }
+        return FollowUpLoopResult(
+            errorStatus = followUpErrorStatus,
+            error = followUpError,
+            foldSavedTokens = followUpFoldSavedTokens,
+            finalVisibleText = finalVisible,
+        )
     }
 
     private suspend fun captureMessageDiagnostics(
