@@ -497,7 +497,7 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
         const auto init_bridge = mobiinfer::apply_jni_init_env_and_props(
                 mobiinfer::pressure_controller().get_files_dir(),
                 mobiinfer::read_total_physical_ram_bytes(),
-                kRamTier12GbBytes);
+            static_cast<int64_t>(mobiinfer::kRamTier12GbBytes));
         g_dma_pace_prop_override.store(init_bridge.dma_pace_pinned, std::memory_order_release);
         if (init_bridge.htp_profile) {
             common_log_set_verbosity_thold(LOG_LEVEL_DEBUG);

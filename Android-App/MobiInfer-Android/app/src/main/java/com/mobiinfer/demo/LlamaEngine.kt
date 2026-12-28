@@ -153,7 +153,7 @@ class LlamaEngine private constructor(
         private var loadedBackendDescription: String = ""
 
         internal val deviceSocModel: String
-            get() = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) Build.SOC_MODEL else ""
+            get() = ModelPrefsStore.currentSocModel()
 
         internal fun isMediaTekDevice(): Boolean =
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
