@@ -103,6 +103,20 @@ class ImageNativeInitTest {
         assertFalse("runtime configure must not run on unsupported CPU", configureCalled)
     }
 
+    @Test fun successfulZeroMaskRejectsImageGenBeforeDlopen() {
+        val features = CpuFeatures.readFeatures({}, { 0L }, { error("zero is a successful probe") })
+        assertEquals(emptySet<String>(), features)
+        val failure = imageNativeInitWithCpuGate(
+            unavailable = { error("unused") },
+            preLoadCpuUnsupportedReason = { CpuFeatures.imageGenCpuUnsupportedReason(features) },
+            loadLibrary = { error("unsupported CPU must fail before loading ImageGen") },
+            nativeCpuUnsupportedReason = { error("unused") },
+            configureRuntime = { error("unused") },
+        ) as ImageState.Error
+        assertTrue(failure.exception is UnsupportedOperationException)
+        assertTrue(failure.exception.message.orEmpty().contains("asimddp"))
+    }
+
     @Test fun restrictedCpuInfoFallsThroughToAuthoritativeNativeHwcapGate() {
         var dlopenCalled = false
         var configureCalled = false
@@ -111,8 +125,10 @@ class ImageNativeInitTest {
         val failure = requireNotNull(
             imageNativeInitWithCpuGate(
                 unavailable = { error("unused") },
-                // Empty feature set simulates SELinux-restricted /proc/cpuinfo.
-                preLoadCpuUnsupportedReason = { CpuFeatures.imageGenCpuUnsupportedReason(emptySet()) },
+                preLoadCpuUnsupportedReason = {
+                    val unknown = CpuFeatures.readFeatures({}, { -1L }, { throw SecurityException() })
+                    CpuFeatures.imageGenCpuUnsupportedReason(unknown)
+                },
                 loadLibrary = { dlopenCalled = true },
                 nativeCpuUnsupportedReason = { nativeReason },
                 configureRuntime = { configureCalled = true },

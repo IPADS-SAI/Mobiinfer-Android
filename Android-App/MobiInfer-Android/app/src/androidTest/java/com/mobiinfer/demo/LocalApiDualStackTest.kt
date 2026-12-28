@@ -45,10 +45,12 @@ class LocalApiDualStackTest {
         val started = ImageLocalApiController.start(context, 19583, key, lanEnabled = false)
         assertTrue("Image API did not start", started is ImageLocalApiController.StartResult.Started)
         val imagePort = (started as ImageLocalApiController.StartResult.Started).info.port
+        val isolated = IsolatedLocalApiKey()
         try {
+            val credential = isolated.store().prepareForStart(key, useSavedKey = false)
             engine.prepareLocalApiModel(model)
             assertTrue(engine.isLoadedModelHexagonMoe)
-            val port = engine.startLocalApi(19584, key, lanEnabled = false)
+            val port = engine.startLocalApi(19584, credential, lanEnabled = false)
             assertTrue(port > 0)
             val chat = async(Dispatchers.IO) { sendChat(port, " tree".repeat(1536)) }
             withTimeout(60_000) {
@@ -109,7 +111,7 @@ class LocalApiDualStackTest {
             engine.prepareLocalApiModel(model)
             assertTrue(engine.isLoadedModelHexagonMoe)
             assertFalse(DualStackArbitrator.isProcessImageLoaded())
-            val rebound = engine.startLocalApi(19584, key, lanEnabled = false)
+            val rebound = engine.startLocalApi(19584, credential, lanEnabled = false)
             assertTrue(rebound > 0)
             sendChat(rebound, "")
         } finally {
@@ -119,6 +121,7 @@ class LocalApiDualStackTest {
                 try {
                     engine.stopLocalApi()
                 } finally {
+                    isolated.close()
                     engine.unloadModel()
                 }
             }
