@@ -267,6 +267,10 @@ bool parse_htp_kv_cache_type(const std::string & raw, ggml_type & out) {
         out = GGML_TYPE_Q8_0;
         return true;
     }
+    if (low == "tq4_0" || low == "tq4") {
+        out = GGML_TYPE_TQ4_0;
+        return true;
+    }
     return false;
 }
 

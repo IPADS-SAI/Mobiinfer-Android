@@ -675,6 +675,17 @@
     <string name="context_folding_enabled_toast">已開啟智慧長對話上下文折疊（下輪對話生效）</string>
     <string name="context_folding_disabled_toast">已關閉智慧長對話上下文折疊（下輪對話生效）</string>
 
+    <!-- KV Cache Precision Selector -->
+    <string name="kv_cache_precision_title">KV Cache 精度</string>
+    <string name="kv_cache_precision_description">選擇 KV Cache 量化精度。自動模式下短對話用 F16、長上下文自動切 Q8_0；切換後將於下次重載模型時生效。</string>
+    <string name="kv_cache_precision_auto">自動</string>
+    <string name="kv_cache_precision_f16">F16</string>
+    <string name="kv_cache_precision_q8">Q8_0</string>
+    <string name="kv_cache_precision_tq4_short">TQ4_0 實驗</string>
+    <string name="kv_cache_precision_tq4_full">TQ4_0（實驗性）</string>
+    <string name="kv_cache_precision_tq4_hint">實驗性 TurboQuant 4-bit 旋轉 KV 量化（相比 F16 節省約 75% KV 記憶體）。適用於 head_dim 為 128 倍數的模型（如 Qwen4 / Qwen3.5 / MiniCPM5）。</string>
+    <string name="kv_cache_precision_changed_toast">KV Cache 精度已切換為 %1$s（下次重載生效）</string>
+
     <!-- Share-sheet (ACTION_SEND) import -->
     <string name="share_text_imported_toast">已匯入分享的文字內容</string>
     <string name="share_text_truncated_toast">分享的文字過長，已自動截斷至安全上限</string>

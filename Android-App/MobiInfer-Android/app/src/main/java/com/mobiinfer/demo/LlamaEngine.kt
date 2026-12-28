@@ -1300,6 +1300,7 @@ class LlamaEngine private constructor(
                 setEnableThinkingNative(getEnableThinking(context))
                 setSamplingTemperatureNative(getSamplingTemperature(context))
                 syncResidualProjectionForModelLocked(modelInfo)
+                ModelPrefsStore.syncKvCachePrecisionPrefFile(context)
                 withNativeTimeout("load model", LOAD_TIMEOUT_SECONDS) {
                     load(pathToModel, expertsPath, effectiveBudgetMb, requestedContextSize)
                 }.let {

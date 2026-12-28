@@ -676,6 +676,17 @@
     <string name="context_folding_enabled_toast">Smart context folding enabled (active on next turn)</string>
     <string name="context_folding_disabled_toast">Smart context folding disabled (active on next turn)</string>
 
+    <!-- KV Cache Precision Selector -->
+    <string name="kv_cache_precision_title">KV Cache Precision</string>
+    <string name="kv_cache_precision_description">Choose KV cache quantization precision. Auto uses F16 for short chats and Q8_0 for long context; changes apply after model reload.</string>
+    <string name="kv_cache_precision_auto">Auto</string>
+    <string name="kv_cache_precision_f16">F16</string>
+    <string name="kv_cache_precision_q8">Q8_0</string>
+    <string name="kv_cache_precision_tq4_short">TQ4_0 Exp</string>
+    <string name="kv_cache_precision_tq4_full">TQ4_0 (Experimental)</string>
+    <string name="kv_cache_precision_tq4_hint">Experimental TurboQuant 4-bit rotated KV cache (~75% less KV RAM vs F16). Supported on models with 128-aligned head dim (e.g. Qwen4, Qwen3.5, MiniCPM5).</string>
+    <string name="kv_cache_precision_changed_toast">KV cache set to %1$s (applies on next reload)</string>
+
     <!-- Share-sheet (ACTION_SEND) import -->
     <string name="share_text_imported_toast">Imported shared text into chat input</string>
     <string name="share_text_truncated_toast">Shared text was truncated to the safety limit</string>

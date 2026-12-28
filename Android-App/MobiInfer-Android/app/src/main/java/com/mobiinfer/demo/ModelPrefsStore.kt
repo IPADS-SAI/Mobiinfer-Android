@@ -44,6 +44,12 @@ object ModelPrefsStore {
     const val KEY_DMA_PACING = "htp_dma_pacing_foreground_enabled"
     const val KEY_KV_SNAPSHOT_ENABLED = "kv_snapshot_enabled"
     const val KEY_CONTEXT_FOLDING_ENABLED = "context_folding_enabled"
+    const val KEY_KV_CACHE_PRECISION = "kv_cache_precision"
+    const val KV_PRECISION_AUTO = "auto"
+    const val KV_PRECISION_F16 = "f16"
+    const val KV_PRECISION_Q8_0 = "q8_0"
+    const val KV_PRECISION_TQ4_0 = "tq4_0"
+    const val KV_CACHE_PREF_FILE = "kv_cache_type.pref"
     const val KEY_MODEL_SWITCHED = "model_switched"
     const val KEY_ENABLE_THINKING = "enable_thinking"
     const val KEY_SAMPLING_TEMPERATURE = "sampling_temperature"
@@ -618,6 +624,67 @@ object ModelPrefsStore {
 
     internal fun setContextFoldingEnabled(preferences: SharedPreferences, enabled: Boolean) {
         preferences.edit().putBoolean(KEY_CONTEXT_FOLDING_ENABLED, enabled).apply()
+    }
+
+    /**
+     * Target KV cache quantization mode ("auto", "f16", "q8_0", or experimental "tq4_0").
+     * Changing this setting marks [KEY_RUNTIME_RELOAD] so the next chat turn reloads
+     * the model with the new KV cache precision.
+     */
+    fun normalizeKvCachePrecision(raw: String?): String = when (raw?.trim()?.lowercase()) {
+        KV_PRECISION_F16 -> KV_PRECISION_F16
+        KV_PRECISION_Q8_0 -> KV_PRECISION_Q8_0
+        KV_PRECISION_TQ4_0 -> KV_PRECISION_TQ4_0
+        else -> KV_PRECISION_AUTO
+    }
+
+    fun getKvCachePrecision(context: Context): String =
+        getKvCachePrecision(prefs(context))
+
+    internal fun getKvCachePrecision(preferences: SharedPreferences): String =
+        normalizeKvCachePrecision(preferences.getString(KEY_KV_CACHE_PRECISION, KV_PRECISION_AUTO))
+
+    fun setKvCachePrecision(context: Context, mode: String) {
+        val normalized = normalizeKvCachePrecision(mode)
+        setKvCachePrecision(prefs(context), normalized)
+        syncKvCachePrecisionPrefFile(context.cacheDir, normalized)
+    }
+
+    internal fun setKvCachePrecision(preferences: SharedPreferences, mode: String) {
+        val normalized = normalizeKvCachePrecision(mode)
+        val previous = getKvCachePrecision(preferences)
+        preferences.edit()
+            .putString(KEY_KV_CACHE_PRECISION, normalized)
+            .apply {
+                if (normalized != previous) {
+                    putBoolean(KEY_RUNTIME_RELOAD, true)
+                }
+            }
+            .apply()
+    }
+
+    fun syncKvCachePrecisionPrefFile(context: Context) {
+        syncKvCachePrecisionPrefFile(context.cacheDir, getKvCachePrecision(context))
+    }
+
+    internal fun syncKvCachePrecisionPrefFile(cacheDir: File, mode: String) {
+        val normalized = normalizeKvCachePrecision(mode)
+        val target = File(cacheDir, KV_CACHE_PREF_FILE)
+        try {
+            if (normalized == KV_PRECISION_AUTO) {
+                if (target.exists()) target.delete()
+                return
+            }
+            cacheDir.mkdirs()
+            val tmp = File(cacheDir, "$KV_CACHE_PREF_FILE.tmp")
+            tmp.writeText(normalized, Charsets.UTF_8)
+            if (!tmp.renameTo(target)) {
+                target.writeText(normalized, Charsets.UTF_8)
+                tmp.delete()
+            }
+        } catch (_: Exception) {
+            // Non-fatal: runtime falls back to built-in auto KV precision.
+        }
     }
 
     /** Returns true once after a load-time setting changed. */
