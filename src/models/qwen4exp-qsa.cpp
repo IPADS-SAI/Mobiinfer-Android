@@ -1260,6 +1260,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
         return ggml_cont(ctx0, picks);
     };
 
+    // CONCAT and the Flash KV gather callback both prevent TOP_K_MASK fusion.
+    // Bound standalone [2051, 512] I32 picks so GET_ROWS can use the VTCM bulk path.
+    constexpr int64_t k_blk_topk_slice_rows = 512;
     if (compact_mask) {
         // Pass 1 (delta-scattered sliced QSA): compute lightning indexer score + block bias +
         // top-k in <= 16 token slices so peak dynamic scratch stays bounded even at 1M context
@@ -1267,7 +1270,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
         // causal mask materialization & EXPAND_ADD and run 4x smaller TOP_K on n_blocks directly.
         const int64_t mm_elems_cap = 8LL * 1024LL * 1024LL;
         const int64_t slice_denom  = block_topk ? std::max<int64_t>(n_blocks * n_idx_h, n_blocks) : n_kv;
-        const int64_t s_step       = qsa_compact_slice_step(slice_denom, n_tps, mm_elems_cap, 16);
+        const int64_t score_step   = qsa_compact_slice_step(slice_denom, n_tps, mm_elems_cap, 16);
+        const int64_t s_step       = block_topk && cparams.qsa_stream_topk
+                ? std::min(score_step, k_blk_topk_slice_rows) : score_step;
 
         ggml_tensor * top_k = nullptr;
         for (int64_t t0 = 0; t0 < n_tps; t0 += s_step) {
@@ -1422,12 +1427,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
     if (block_topk) {
         // An unsliced block_topk can fuse with TOP_K_MASK and stream only r indices per row.
         constexpr int64_t k_blk_topk_fused_rows = 1024;
-        if (n_tps <= k_blk_topk_fused_rows) {
+        const int64_t max_rows = cparams.qsa_stream_topk ? k_blk_topk_slice_rows : k_blk_topk_fused_rows;
+        if (n_tps <= max_rows) {
             top_k = run_block_topk(score, 0, n_tps);
         } else {
-            // CONCAT prevents that fusion. Keep each [2051, 512] I32 pick view small enough
-            // for the standalone VTCM bulk gather instead of issuing one 4-byte DMA per index.
-            constexpr int64_t k_blk_topk_slice_rows = 512;
             for (int64_t t0 = 0; t0 < n_tps; t0 += k_blk_topk_slice_rows) {
                 const int64_t s_len = std::min<int64_t>(k_blk_topk_slice_rows, n_tps - t0);
                 ggml_tensor * sc_s = ggml_view_3d(

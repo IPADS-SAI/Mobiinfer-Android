@@ -45,6 +45,7 @@ struct llama_cparams {
     bool no_perf;
     bool warmup;
     bool op_offload;
+    bool qsa_stream_topk = false; // per-graph Flash KV gather at indexer_top_k
     bool kv_unified;
     bool kv_paged;
     bool kv_paged_explicit;
