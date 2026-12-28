@@ -89,9 +89,14 @@ struct server_deferred_mmproj_config {
     int         image_max_tokens = -1;
     int64_t     retry_timeout_ms = 60000;
 
-    // Optional hook invoked on the inference worker thread (when all slots are
-    // idle) right before mtmd_init_from_file(), e.g. to free elastic MoE headroom.
+    // Optional hook for on-demand media requests on the idle worker, right
+    // before mtmd_init_from_file(), e.g. to free elastic MoE headroom.
     std::function<void(llama_context * ctx, bool is_cpu_fallback)> before_load;
+
+    // Optional prewarm admission check on the idle worker, in place of before_load.
+    // use_cpu covers both CPU-only configurations and a GPU-to-CPU retry.
+    // Returning false leaves the projector deferred for a later attempt or real input.
+    std::function<bool(llama_context * ctx, bool use_cpu)> can_prewarm;
 
     // Optional hook invoked on the inference worker thread immediately after
     // lazy mmproj initialization succeeds, receiving the effective use_gpu flag.

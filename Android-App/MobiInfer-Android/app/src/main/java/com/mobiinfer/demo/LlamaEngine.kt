@@ -1682,16 +1682,10 @@ class LlamaEngine private constructor(
     }
 
     /**
-     * Triggers an asynchronous, non-blocking `mmproj` prewarm (lazy projector load +
-     * compute meta warmup) over the internal loopback server when the user opens the
-     * image picker or stages an image attachment.
-     *
-     * Safe & idempotent:
-     * - Enforces [VisionPrewarmPolicy] (NPU MoE + deferred vision + idle + MemAvailable >= 1024 MiB).
-     * - Deduplicated via [visionPrewarmInFlight] so repeated triggers are no-ops.
-     * - Runs on [visionPrewarmScope] (`Dispatchers.IO`), never blocking Main or [llamaDispatcher].
-     * - Serialized natively by `SERVER_TASK_TYPE_ENSURE_MMPROJ`: if the user taps Send while
-     *   prewarm is in-flight, Send cleanly awaits the same load with zero double-loading.
+     * Optionally loads projector weights when the picker opens or an image is staged.
+     * [VisionPrewarmPolicy] checks device headroom before the loopback request. The
+     * server serializes it with Send and sizes compute buffers using the first image.
+     * Skipping prewarm leaves the regular on-demand load available.
      */
     fun prewarmVisionAsync(
         reason: String,
