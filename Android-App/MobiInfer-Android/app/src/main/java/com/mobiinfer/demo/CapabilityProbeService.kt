@@ -7,8 +7,8 @@ import android.os.IBinder
 import android.os.Parcel
 
 /** One-request non-exported service. Each backend has its own OS process. */
-open class CapabilityProbeService : Service() {
-    protected open val fixedBackend: String? = null
+abstract class CapabilityProbeService : Service() {
+    protected abstract val fixedBackend: String
     private val binder = ProbeBinder()
 
     override fun onBind(intent: Intent?): IBinder = binder
@@ -19,10 +19,18 @@ open class CapabilityProbeService : Service() {
             data.enforceInterface(DESCRIPTOR)
             val tier0 = data.readString().orEmpty()
             val requestedBackend = data.readString().orEmpty()
-            val backend = fixedBackend ?: requestedBackend
-            val response = runCatching {
+            val backend = fixedBackend
+            if (requestedBackend != backend) return false
+            val response = runCatchingNonCancellation {
+                val requested = if (backend == ProbeBackend.HEXAGON.name) {
+                    CapabilityProbePolicy.HTP
+                } else {
+                    CapabilityProbePolicy.VULKAN
+                }
+                check(DeviceCapabilityProbeNative.restrictBackends(requested) == requested)
+                CpuFeatures.preloadBestGgmlCpu()
                 System.loadLibrary("mobiinfer")
-                DeviceCapabilityProbeNative.probeJson(tier0, backend)
+                DeviceCapabilityProbeNative.probeJson(tier0, backend, applicationInfo.nativeLibraryDir)
             }.getOrElse { DeviceCapabilityProfile.errorJson(tier0, backend, "native_probe_exception") }
             reply.writeNoException()
             reply.writeString(response)

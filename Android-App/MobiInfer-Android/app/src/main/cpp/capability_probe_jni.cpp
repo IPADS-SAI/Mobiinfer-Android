@@ -1,3 +1,4 @@
+#include "android_backend_policy.h"
 #include "android_env_guard.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
@@ -54,6 +55,7 @@ bool run_add_smoke(ggml_backend_t backend) {
         ggml_tensor * out = lhs && rhs ? ggml_add(ctx, lhs, rhs) : nullptr;
         ggml_cgraph * graph = out ? ggml_new_graph(ctx) : nullptr;
         if (!lhs || !rhs || !out || !graph) throw std::runtime_error("add graph allocation");
+        if (!ggml_backend_supports_op(backend, out)) throw std::runtime_error("add unsupported");
         ggml_build_forward_expand(graph, out);
         buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
         if (!buffer) throw std::runtime_error("add backend allocation");
@@ -91,6 +93,7 @@ bool run_rms_norm_smoke(ggml_backend_t backend) {
         ggml_tensor * output = input ? ggml_rms_norm(ctx, input, 1e-6f) : nullptr;
         ggml_cgraph * graph = output ? ggml_new_graph(ctx) : nullptr;
         if (!input || !output || !graph) throw std::runtime_error("rms graph allocation");
+        if (!ggml_backend_supports_op(backend, output)) throw std::runtime_error("operation unsupported");
         ggml_build_forward_expand(graph, output);
         buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
         if (!buffer) throw std::runtime_error("rms backend allocation");
@@ -131,6 +134,7 @@ bool run_q4k_mul_mat_vec_smoke(ggml_backend_t backend) {
         ggml_tensor * output = weights && input ? ggml_mul_mat(ctx, weights, input) : nullptr;
         ggml_cgraph * graph = output ? ggml_new_graph(ctx) : nullptr;
         if (!weights || !input || !output || !graph) throw std::runtime_error("q4 graph allocation");
+        if (!ggml_backend_supports_op(backend, output)) throw std::runtime_error("operation unsupported");
         ggml_build_forward_expand(graph, output);
         buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
         if (!buffer) throw std::runtime_error("q4 backend allocation");
@@ -160,46 +164,37 @@ bool run_q4k_mul_mat_vec_smoke(ggml_backend_t backend) {
     return ok;
 }
 
-int select_shipped_skel(int raw_arch, const json & tier0) {
-    std::vector<int> shipped = tier0.value("shipped_skels", std::vector<int>{});
-    if (shipped.empty()) shipped = { 73, 75, 79, 81, 85 };
-    std::sort(shipped.begin(), shipped.end());
-    int selected = 0;
-    for (const int arch : shipped) {
-        if (arch <= raw_arch) selected = arch;
-    }
-    return selected;
-}
-
-bool is_qualcomm_soc(const std::string & soc) {
-    std::string upper = soc;
-    std::transform(upper.begin(), upper.end(), upper.begin(), [](unsigned char c) {
-        return static_cast<char>(std::toupper(c));
-    });
-    return upper.find("SM") != std::string::npos || upper.find("QCOM") != std::string::npos;
-}
-
 json probe_hexagon(const json & tier0) {
     json result = { {"status", "UNKNOWN"}, {"reason_code", "probe_unavailable"},
                     {"smoke_ops", json::array()}, {"failed_ops", json::array()} };
-    const std::string soc = tier0.value("soc_model", "");
-    if (!is_qualcomm_soc(soc)) {
-        result["status"] = "NOT_PRESENT";
-        result["reason_code"] = "NON_QUALCOMM_SOC";
-        return result;
-    }
     int raw_arch = 0;
     (void) mobiinfer::probe_fastrpc_nsp_domains(raw_arch);
     result["raw_arch"] = raw_arch;
     if (raw_arch < 73) {
-        result["status"] = "FAILED";
-        result["reason_code"] = "raw_arch_below_supported_floor";
+        result["status"] = raw_arch > 0 ? "UNSUPPORTED" : "FAILED";
+        result["reason_code"] = raw_arch > 0 ? "raw_arch_below_supported_floor" : "arch_probe_failed";
+        return result;
+    }
+    const auto shipped = tier0.value("shipped_skels", std::vector<int>{});
+    const auto compatible = [raw_arch](int arch) {
+        return arch <= raw_arch && mobiinfer::hexagon_htp_arch_from_version(arch) != mobiinfer::HexagonHtpArch::UNKNOWN;
+    };
+    if (std::none_of(shipped.begin(), shipped.end(), compatible)) {
+        result["status"] = "UNSUPPORTED";
+        result["reason_code"] = "no_compatible_skel";
         return result;
     }
     ggml_backend_dev_t device = ggml_backend_dev_by_name("HTP0");
     if (!device) {
         result["status"] = "NOT_PRESENT";
         result["reason_code"] = "htp_device_missing";
+        return result;
+    }
+    // Report the actual loaded ISA, including an explicit older supported ISA.
+    const int selected = mobiinfer::query_hexagon_arch();
+    if (!compatible(selected) || std::find(shipped.begin(), shipped.end(), selected) == shipped.end()) {
+        result["status"] = "FAILED";
+        result["reason_code"] = "skel_mismatch";
         return result;
     }
     ggml_backend_t backend = nullptr;
@@ -220,7 +215,7 @@ json probe_hexagon(const json & tier0) {
     result["n_hmx"] = n_hmx;
     result["vtcm_bytes"] = vtcm;
     result["capabilities_mask"] = capabilities;
-    if (!handshake) {
+    if (!handshake || n_hvx == 0) {
         result["status"] = "FAILED";
         result["reason_code"] = "hwinfo_handshake_failed";
         ggml_backend_free(backend);
@@ -230,7 +225,7 @@ json probe_hexagon(const json & tier0) {
         result["status"] = "READY";
         result["reason_code"] = "";
         result["smoke_ops"].push_back("ADD_F32_64x64");
-        result["selected_skel"] = select_shipped_skel(raw_arch, tier0);
+        result["selected_skel"] = selected;
     } else {
         result["status"] = "FAILED";
         result["reason_code"] = "ADD_F32_64x64_failed";
@@ -261,7 +256,7 @@ json probe_vulkan() {
     const auto get_info = reg ? reinterpret_cast<info_fn>(ggml_backend_reg_get_proc_address(
             reg, "ggml_backend_vk_get_probe_info")) : nullptr;
     ggml_backend_vk_probe_info info{sizeof(info), 0, 0, 0, 0, 0, 0};
-    if (!get_info || !get_info(device, &info)) {
+    if (!get_info || !get_info(device, &info) || info.api_version == 0) {
         result["status"] = "FAILED";
         result["reason_code"] = "vulkan_properties_failed";
         ggml_backend_free(backend);
@@ -279,13 +274,13 @@ json probe_vulkan() {
     else result["failed_ops"].push_back("RMS_NORM_F32_64");
     if (q4_ok) result["smoke_ops"].push_back("MUL_MAT_VEC_Q4_K_256");
     else result["failed_ops"].push_back("MUL_MAT_VEC_Q4_K_256");
-    result["status"] = (rms_ok || q4_ok) ? "READY" : "FAILED";
-    result["reason_code"] = (rms_ok || q4_ok) ? "" : "vulkan_smoke_failed";
+    result["status"] = (rms_ok && q4_ok) ? "READY" : "FAILED";
+    result["reason_code"] = (rms_ok && q4_ok) ? "" : "vulkan_smoke_failed";
     ggml_backend_free(backend);
     return result;
 }
 
-json probe(const std::string & tier0_raw, const std::string & backend_name) {
+json probe(const std::string & tier0_raw, const std::string & backend_name, const char * native_dir) {
     const json tier0 = json::parse(tier0_raw);
     if (!tier0.is_object() || tier0.value("cache_fingerprint", "").empty()) {
         return error_result(tier0, "bad_tier0");
@@ -293,14 +288,12 @@ json probe(const std::string & tier0_raw, const std::string & backend_name) {
     if (backend_name != "HEXAGON" && backend_name != "VULKAN") {
         return error_result(tier0, "unknown_backend");
     }
-    mobiinfer::ScopedEnvGuard env;
-    if (backend_name == "HEXAGON") {
-        env.set("GGML_DISABLE_VULKAN", "1");
-        env.unset("GGML_DISABLE_HEXAGON");
-    } else {
-        env.set("GGML_DISABLE_HEXAGON", "1");
-        env.unset("GGML_DISABLE_VULKAN");
+    const bool hexagon = backend_name == "HEXAGON";
+    const int requested = hexagon ? mobiinfer::kProbeHtp : mobiinfer::kProbeVulkan;
+    if (mobiinfer::android_restrict_backends(requested) != requested) {
+        return error_result(tier0, "policy_disabled");
     }
+    if (hexagon) mobiinfer::android_ensure_adsp_library_path(native_dir);
     const auto started = Clock::now();
     json result = tier0;
     result["source"] = "PROBED";
@@ -322,15 +315,16 @@ json probe(const std::string & tier0_raw, const std::string & backend_name) {
 
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_mobiinfer_demo_DeviceCapabilityProbeNative_probeJson(
-        JNIEnv * env, jclass, jstring tier0_json, jstring backend) {
+        JNIEnv * env, jclass, jstring tier0_json, jstring backend, jstring native_dir) {
     return jni_guard::jni_catch_all_with_fallback(
         [&]() {
             jni_guard::ScopedJniUtfChars tier0_chars(env, tier0_json);
             jni_guard::ScopedJniUtfChars backend_chars(env, backend);
-            if (!tier0_chars || !backend_chars) {
+            jni_guard::ScopedJniUtfChars library_dir(env, native_dir);
+            if (!tier0_chars || !backend_chars || !library_dir) {
                 return jni_utf8::new_jstring(env, error_result(json::object(), "null_jni_argument").dump());
             }
-            return jni_utf8::new_jstring(env, probe(tier0_chars.str(), backend_chars.str()).dump());
+            return jni_utf8::new_jstring(env, probe(tier0_chars.str(), backend_chars.str(), library_dir.c_str()).dump());
         },
         [&]() { return jni_utf8::new_jstring(env, error_result(json::object(), "jni_exception").dump()); },
         [](const char *) {});

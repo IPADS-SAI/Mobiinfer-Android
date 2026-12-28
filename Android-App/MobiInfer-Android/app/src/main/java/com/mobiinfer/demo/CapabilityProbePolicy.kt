@@ -1,25 +1,49 @@
 package com.mobiinfer.demo
 
-/** Conservative runtime consumption of an isolated probe result. */
+/** Apply each result independently. A successful sibling never enables an untested backend. */
 internal object CapabilityProbePolicy {
-    private const val VULKAN_DISABLED_PREFIX = "mobiinfer:disable-vulkan:"
+    const val HTP = 1
+    const val VULKAN = 2
+    const val ALL = HTP or VULKAN
 
-    private fun explicitlyUnavailable(capability: BackendCapability?): Boolean =
-        capability?.status in setOf(
-            CapabilityStatus.FAILED,
-            CapabilityStatus.NOT_PRESENT,
-            CapabilityStatus.UNSUPPORTED,
-        )
+    fun enabled(mask: Int, backend: ProbeBackend): Boolean =
+        mask and (if (backend == ProbeBackend.HEXAGON) HTP else VULKAN) != 0
 
-    fun allowHtp(profile: DeviceCapabilityProfile?, fallback: Boolean = true): Boolean {
-        val capability = profile?.backends?.get(ProbeBackend.HEXAGON)
-        return if (explicitlyUnavailable(capability)) false else fallback
+    fun ready(profile: DeviceCapabilityProfile?, backend: ProbeBackend): Boolean {
+        if (profile == null || profile.source != "PROBED" || profile.status != CapabilityStatus.READY ||
+            profile.schemaVersion != DeviceCapabilityProfile.SCHEMA_VERSION ||
+            profile.cacheFingerprint.isBlank()
+        ) return false
+        val result = profile.backends[backend] ?: return false
+        if (result.status != CapabilityStatus.READY || result.failedOps.isNotEmpty() ||
+            result.reasonCode.isNotEmpty()
+        ) return false
+        return when (backend) {
+            ProbeBackend.HEXAGON -> result.rawArch >= 73 &&
+                result.selectedSkel <= result.rawArch && result.selectedSkel in profile.shippedSkels &&
+                HexagonArch.entries.any { it.version == result.selectedSkel } &&
+                result.nHvx > 0 && "ADD_F32_64x64" in result.smokeOps
+            ProbeBackend.VULKAN -> result.apiVersion > 0 &&
+                "RMS_NORM_F32_64" in result.smokeOps && "MUL_MAT_VEC_Q4_K_256" in result.smokeOps
+        }
     }
 
-    fun disableVulkan(profile: DeviceCapabilityProfile?): Boolean =
-        explicitlyUnavailable(profile?.backends?.get(ProbeBackend.VULKAN))
+    fun allowHtp(profile: DeviceCapabilityProfile?, fallback: Boolean = true): Boolean =
+        fallback && ready(profile, ProbeBackend.HEXAGON)
 
-    /** Keeps the existing JNI method signature while carrying the backend policy to init(). */
-    fun encodeProbePath(path: String, disableVulkan: Boolean): String =
-        if (disableVulkan) VULKAN_DISABLED_PREFIX + path else path
+    fun disableVulkan(profile: DeviceCapabilityProfile?): Boolean = !ready(profile, ProbeBackend.VULKAN)
+
+    fun readyMask(profile: DeviceCapabilityProfile?): Int =
+        (if (allowHtp(profile)) HTP else 0) or (if (disableVulkan(profile)) 0 else VULKAN)
+
+    // A missing driver, failed handshake, interrupted probe or user override
+    // is not proof of permanently incompatible hardware.
+    fun unsupportedHtp(profile: DeviceCapabilityProfile?): Boolean {
+        val result = profile?.backends?.get(ProbeBackend.HEXAGON) ?: return false
+        return result.status == CapabilityStatus.UNSUPPORTED &&
+            result.reasonCode == "raw_arch_below_supported_floor" && result.rawArch in 1..72
+    }
+
+    fun temporaryFallback(profile: DeviceCapabilityProfile?, active: RuntimeBackend): Boolean =
+        !active.isHexagonNpu && !unsupportedHtp(profile)
 }

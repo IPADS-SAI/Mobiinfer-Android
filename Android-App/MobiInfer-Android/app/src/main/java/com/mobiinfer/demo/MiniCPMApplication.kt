@@ -1,6 +1,7 @@
 package com.mobiinfer.demo
 
 import android.app.Activity
+import android.app.ActivityManager
 import android.app.Application
 import android.content.ComponentCallbacks2
 import android.os.Build
@@ -130,7 +131,11 @@ class MiniCPMApplication : Application() {
                     val bytes = input.readBytes()
                     bytes.takeWhile { it.toInt() != 0 }.toByteArray().toString(Charsets.UTF_8)
                 }
-            }.getOrDefault("")
+            }.getOrNull()?.takeIf { it.isNotBlank() } ?: runCatching {
+                val pid = android.os.Process.myPid()
+                getSystemService(ActivityManager::class.java)?.runningAppProcesses
+                    ?.firstOrNull { it.pid == pid }?.processName
+            }.getOrNull()
         }
         return isProbeProcessName(processName)
     }

@@ -18,11 +18,12 @@ class CapabilityProbeCoordinatorTest {
         abi = "arm64-v8a",
         socModel = "SM8750",
         ramBytes = 16_000_000_000L,
+        shippedSkels = listOf(79),
     )
 
     @Test
     fun timeoutIsPendingAndDoesNotBecomeAWholeDeviceNegativeCache() = runBlocking {
-        val coordinator = CapabilityProbeCoordinator { _, backend, raw ->
+        val coordinator = CapabilityProbeCoordinator(timeoutMs = 250L) { _, backend, raw ->
             if (backend == ProbeBackend.HEXAGON.name) {
                 delay(3_500L)
             }
@@ -34,6 +35,8 @@ class CapabilityProbeCoordinatorTest {
         assertEquals(CapabilityStatus.PENDING, profile.backends[ProbeBackend.HEXAGON]?.status)
         assertEquals(CapabilityStatus.READY, profile.backends[ProbeBackend.VULKAN]?.status)
         assertEquals(CapabilityStatus.READY, profile.status)
+
+        assertFalse("timed-out HTP must stay disabled", CapabilityProbePolicy.allowHtp(profile))
 
         var retryCalls = 0
         val retrying = CapabilityProbeCoordinator { _, backend, raw ->
@@ -48,7 +51,7 @@ class CapabilityProbeCoordinatorTest {
         }
         retrying.ensure(context, staticProfile = tier0)
         retrying.ensure(context, staticProfile = tier0)
-        assertEquals(4, retryCalls)
+        assertEquals(3, retryCalls)
     }
 
     @Test
@@ -106,21 +109,21 @@ class CapabilityProbeCoordinatorTest {
     }
 
     @Test
-    fun failedBackendIsConsumedAsARealSafeDowngradeButPendingRemainsPermissive() {
+    fun failedOrPendingHtpLeavesReadyVulkanAvailable() {
         val failed = tier0.withBackends(
             mapOf(
                 ProbeBackend.HEXAGON to BackendCapability(CapabilityStatus.FAILED),
-                ProbeBackend.VULKAN to BackendCapability(CapabilityStatus.READY),
+                ProbeBackend.VULKAN to ready(ProbeBackend.VULKAN),
             ),
         )
         val pending = tier0.withBackends(
             mapOf(
                 ProbeBackend.HEXAGON to BackendCapability(CapabilityStatus.PENDING),
-                ProbeBackend.VULKAN to BackendCapability(CapabilityStatus.READY),
+                ProbeBackend.VULKAN to ready(ProbeBackend.VULKAN),
             ),
         )
         assertEquals(false, CapabilityProbePolicy.allowHtp(failed))
-        assertEquals(true, CapabilityProbePolicy.allowHtp(pending))
+        assertFalse(CapabilityProbePolicy.allowHtp(pending))
         assertEquals(false, CapabilityProbePolicy.disableVulkan(failed))
     }
 
@@ -140,11 +143,9 @@ class CapabilityProbeCoordinatorTest {
         val appSource = candidates.firstOrNull { it.isFile }?.readText()
             ?: error("Could not locate MiniCPMApplication.kt")
 
-        val onCreateMatch = Regex(
-            """override\s+fun\s+onCreate\(\)\s*\{(.*?)\n\s*\}""",
-            setOf(RegexOption.DOT_MATCHES_ALL),
-        ).find(appSource) ?: error("Could not locate MiniCPMApplication.onCreate()")
-        val onCreateBody = onCreateMatch.groupValues[1]
+        // Include the nested #734 import-recovery block and all subsequent initialization.
+        val onCreateBody = appSource.substringAfter("override fun onCreate() {")
+            .substringBefore("\n    }")
 
         val earlyExitMatch = Regex(
             """^\s*super\.onCreate\(\)\s*probeProcess\s*=\s*isProbeProcess\(\)\s*if\s*\(probeProcess\)\s*return\b""",
@@ -157,8 +158,14 @@ class CapabilityProbeCoordinatorTest {
         val earlyExitEnd = earlyExitMatch!!.range.last
         for (mainInit in listOf(
             "LocaleManager.applyOnAppStart",
+            "ModelPrefsStore.seedDeviceDefaults",
+            "ScannedModelRegistry.loadCached",
+            "LocalModelImport.cleanInterrupted",
+            "ScannedModelRegistry.refresh",
+            "DebugLogBridge.install",
+            "CriticalLog.install",
             "CrashReportStore.captureStartupProbeMarker",
-            "ImageIdleReleaseController.install",
+            "trackForegroundActivities",
             "HtpLifecycleDefenseManager.install",
         )) {
             val idx = onCreateBody.indexOf(mainInit)
@@ -180,10 +187,21 @@ class CapabilityProbeCoordinatorTest {
         }
     }
 
-    private fun readyResponse(raw: String, backend: String): String =
-        tier0From(raw).withBackends(
-            mapOf(ProbeBackend.fromWire(backend)!! to BackendCapability(CapabilityStatus.READY)),
-        ).toJson()
+    private fun ready(backend: ProbeBackend) = when (backend) {
+        ProbeBackend.HEXAGON -> BackendCapability(
+            status = CapabilityStatus.READY, smokeOps = listOf("ADD_F32_64x64"),
+            rawArch = 79, selectedSkel = 79, nHvx = 4,
+        )
+        ProbeBackend.VULKAN -> BackendCapability(
+            status = CapabilityStatus.READY, apiVersion = 0x00401000L,
+            smokeOps = listOf("RMS_NORM_F32_64", "MUL_MAT_VEC_Q4_K_256"),
+        )
+    }
+
+    private fun readyResponse(raw: String, backend: String): String {
+        val name = checkNotNull(ProbeBackend.fromWire(backend))
+        return tier0From(raw).withBackends(mapOf(name to ready(name))).toJson()
+    }
 
     private fun tier0From(raw: String): DeviceCapabilityProfile =
         DeviceCapabilityProfile.fromJson(raw) ?: error("test tier0 JSON was invalid")

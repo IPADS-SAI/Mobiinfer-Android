@@ -388,7 +388,7 @@ class RepoInvariantTests(unittest.TestCase):
                 "src/hexagon_arch.h:3", "patches/sdcpp/legacy.patch:4", "src/low.cpp:2", "src/legacy.kt:1",
             ])
 
-    def test_probe_process_guard_rejects_exported_service_and_late_return(self) -> None:
+    def test_probe_process_guard_rejects_exported_service(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             _make_clean_repo(root)
@@ -398,6 +398,20 @@ class RepoInvariantTests(unittest.TestCase):
                 manifest.read_text(encoding="utf-8").replace(
                     'android:name=".CapabilityProbeHexagonService"\n            android:process=":probe_htp"\n            android:exported="false"',
                     'android:name=".CapabilityProbeHexagonService"\n            android:process=":probe_htp"\n            android:exported="true"',
+                ),
+                encoding="utf-8",
+            )
+            self.assertTrue(guards.check_probe_process_guards(root))
+
+    def test_probe_process_guard_rejects_import_before_early_return(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_clean_repo(root)
+            app = root / "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/MiniCPMApplication.kt"
+            app.write_text(
+                app.read_text(encoding="utf-8").replace(
+                    "probeProcess = isProbeProcess()",
+                    "LocalModelImport.cleanInterrupted(importRoot)\n        probeProcess = isProbeProcess()",
                 ),
                 encoding="utf-8",
             )

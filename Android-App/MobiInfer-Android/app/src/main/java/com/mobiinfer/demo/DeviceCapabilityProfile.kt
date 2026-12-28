@@ -58,6 +58,12 @@ data class DeviceCapabilityProfile(
     val reasonCode: String = "",
     val probeDurationMs: Long = 0L,
 ) {
+    internal fun matchesDevice(device: DeviceCapabilityProfile): Boolean =
+        schemaVersion == SCHEMA_VERSION && source == "PROBED" &&
+            cacheFingerprint.isNotBlank() && cacheFingerprint == device.cacheFingerprint &&
+            sdkInt == device.sdkInt && abi == device.abi && socModel == device.socModel &&
+            ramBytes == device.ramBytes && shippedSkels == device.shippedSkels
+
     fun toJson(): String {
         val root = JSONObject()
             .put("schema_version", schemaVersion)
@@ -87,7 +93,7 @@ data class DeviceCapabilityProfile(
         )
 
     companion object {
-        const val SCHEMA_VERSION = 1
+        const val SCHEMA_VERSION = 2
 
         fun staticFor(context: Context): DeviceCapabilityProfile {
             val soc = ModelPrefsStore.currentSocModel()
@@ -163,7 +169,7 @@ data class DeviceCapabilityProfile(
 
         private fun shippedSkels(context: Context): List<Int> = runCatching {
             val dir = context.applicationInfo.nativeLibraryDir?.let { File(it) }
-            dir?.listFiles()?.mapNotNull { file ->
+            dir?.listFiles()?.filter { it.isFile }?.mapNotNull { file ->
                 Regex("^libggml-htp-v(\\d+)\\.so$")
                     .matchEntire(file.name)?.groupValues?.getOrNull(1)?.toIntOrNull()
             }?.distinct()?.sorted() ?: emptyList()
@@ -172,12 +178,14 @@ data class DeviceCapabilityProfile(
         private fun fingerprint(
             context: Context, sdk: Int, abi: String, soc: String, ram: Long, shippedSkels: List<Int>,
         ): String {
-            val versionCode = runCatching {
+            val packageVersion = runCatching {
                 @Suppress("DEPRECATION")
-                context.packageManager.getPackageInfo(context.packageName, 0).versionCode.toLong()
-            }.getOrDefault(0L)
+                context.packageManager.getPackageInfo(context.packageName, 0).let {
+                    it.versionCode.toString() + "@" + it.lastUpdateTime
+                }
+            }.getOrDefault("")
             val stable = listOf(
-                SCHEMA_VERSION, sdk, abi, soc, ram, Build.FINGERPRINT, versionCode,
+                SCHEMA_VERSION, sdk, abi, soc, ram, Build.FINGERPRINT, packageVersion,
                 BuildConfig.GIT_COMMIT, shippedSkels.joinToString(","),
             ).joinToString("|")
             return MessageDigest.getInstance("SHA-256")

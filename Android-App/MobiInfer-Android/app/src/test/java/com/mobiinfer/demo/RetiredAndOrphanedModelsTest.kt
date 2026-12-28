@@ -180,6 +180,36 @@ class RetiredAndOrphanedModelsTest {
     }
 
     @Test
+    fun transientProbeFailurePreservesInstalledHtpSelectionUntilRecovery() {
+        val prefs = FakeSharedPreferences()
+        val chosen = ModelInfo.DEFAULT_IMAGE_MODEL_ID
+        ModelPrefsStore.setSelectedModel(prefs, chosen)
+        val failed = DeviceCapabilityProfile(
+            cacheFingerprint = "build", sdkInt = 35, abi = "arm64-v8a", socModel = "SM8750", ramBytes = 1L,
+        ).withBackends(mapOf(ProbeBackend.HEXAGON to BackendCapability(CapabilityStatus.PENDING)))
+        ModelPrefsStore.applyDefaultModelIfNeeded(
+            prefs, RuntimeBackend.CPU, CapabilityProbePolicy.temporaryFallback(failed, RuntimeBackend.CPU),
+        ) { it.id == chosen }
+        assertEquals(ModelInfo.defaultModelFor(RuntimeBackend.CPU).id,
+            ModelPrefsStore.getSelectedModel(prefs, RuntimeBackend.CPU).id)
+        assertEquals(chosen, prefs.getString(ModelPrefsStore.KEY_SELECTED_MODEL, null))
+        assertEquals(chosen, ModelPrefsStore.getSelectedModel(prefs, RuntimeBackend.NPU_HEXAGON) { true }.id)
+        val manualChoice = ModelInfo.defaultModelFor(RuntimeBackend.CPU).id
+        ModelPrefsStore.setSelectedModel(prefs, manualChoice)
+        assertEquals(manualChoice, ModelPrefsStore.getSelectedModel(prefs, RuntimeBackend.NPU_HEXAGON) { true }.id)
+
+        // An actual architecture below the supported floor can still migrate the old selection.
+        val unsupported = failed.withBackends(mapOf(ProbeBackend.HEXAGON to BackendCapability(
+            status = CapabilityStatus.UNSUPPORTED, rawArch = 68, reasonCode = "raw_arch_below_supported_floor",
+        )))
+        ModelPrefsStore.setSelectedModel(prefs, chosen)
+        ModelPrefsStore.applyDefaultModelIfNeeded(
+            prefs, RuntimeBackend.CPU, CapabilityProbePolicy.temporaryFallback(unsupported, RuntimeBackend.CPU),
+        ) { it.id == chosen }
+        assertEquals(manualChoice, prefs.getString(ModelPrefsStore.KEY_SELECTED_MODEL, null))
+    }
+
+    @Test
     fun prefsPreserveInstalledRetiredSelectionAndFallbackWhenDeleted() {
         val prefs = FakeSharedPreferences()
         ModelPrefsStore.setSelectedModel(prefs, "qwen4-35b-a3b-q4k")

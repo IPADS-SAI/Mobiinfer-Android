@@ -763,17 +763,22 @@ object ModelPrefsStore {
         context: Context,
         backendProbed: Boolean,
         activeBackend: RuntimeBackend,
+        temporaryFallback: Boolean = false,
         modelsExistCheck: (ModelInfo) -> Boolean,
     ) {
         if (!backendProbed) return
-        applyDefaultModelIfNeeded(prefs(context), activeBackend, modelsExistCheck)
+        applyDefaultModelIfNeeded(prefs(context), activeBackend, temporaryFallback, modelsExistCheck)
     }
 
     internal fun applyDefaultModelIfNeeded(
         preferences: SharedPreferences,
         activeBackend: RuntimeBackend,
+        temporaryFallback: Boolean = false,
         modelsExistCheck: (ModelInfo) -> Boolean,
     ) {
+        // getSelectedModel can use a compatible model for this session without
+        // replacing an installed selection after a timeout or driver failure.
+        if (temporaryFallback) return
         val targetDefault = ModelInfo.defaultModelFor(activeBackend)
         val current = preferences.getString(KEY_SELECTED_MODEL, null)
         val currentResolved = ModelInfo.findModelFor(current, activeBackend, includeRetired = true)

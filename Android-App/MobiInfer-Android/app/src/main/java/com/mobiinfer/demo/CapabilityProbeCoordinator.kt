@@ -14,68 +14,85 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import org.json.JSONObject
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.io.File
 import java.io.RandomAccessFile
-import java.nio.channels.FileChannel
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 
 /** Sequential, disposable-process Tier 1 probing with a safe retryable fallback. */
 class CapabilityProbeCoordinator(
+    private val timeoutMs: Long = 3_000L,
     private val probeStep: suspend (Context, String, String) -> String? = { context, backend, tier0 ->
         bindAndProbe(context, backend, tier0)
     },
 ) {
+    private val probeLock = Mutex()
     @Volatile private var currentProfile: DeviceCapabilityProfile? = null
 
     suspend fun ensure(
         context: Context,
         force: Boolean = false,
         staticProfile: DeviceCapabilityProfile? = null,
+        allowed: Int = CapabilityProbePolicy.ALL,
     ): DeviceCapabilityProfile = withContext(Dispatchers.IO) {
-        val tier0 = staticProfile ?: DeviceCapabilityProfile.staticFor(context)
-        if (!force) currentProfile?.takeIf {
-            it.cacheFingerprint == tier0.cacheFingerprint && isCompleteCache(it)
-        }?.let { return@withContext it }
-        if (!force) readCached(context)?.takeIf {
-            it.schemaVersion == DeviceCapabilityProfile.SCHEMA_VERSION &&
-                it.cacheFingerprint == tier0.cacheFingerprint &&
-                isCompleteCache(it)
-        }?.let {
-            currentProfile = it
-            return@withContext it
-        }
-
-        val probeStarted = System.nanoTime()
-        val results = linkedMapOf<ProbeBackend, BackendCapability>()
-        for (backend in ProbeBackend.entries) {
-            val started = System.nanoTime()
-            val raw = withTimeoutOrNull(STEP_TIMEOUT_MS) {
-                probeStep(context, backend.name, tier0.toJson())
+        probeLock.withLock {
+            val tier0 = staticProfile ?: DeviceCapabilityProfile.staticFor(context)
+            val cached = if (force) null else {
+                currentProfile?.takeIf { it.matchesDevice(tier0) }
+                    ?: readCached(context)?.takeIf { it.matchesDevice(tier0) && isCompleteCache(it) }
             }
-            val elapsedMs = (System.nanoTime() - started) / 1_000_000L
-            val capability = raw?.let { parseBackend(it, tier0, backend) }
-                ?: fallbackCapability(
-                    backend,
-                    if (elapsedMs >= STEP_TIMEOUT_MS - 100L) "probe_timeout" else "binder_died",
-                    if (elapsedMs >= STEP_TIMEOUT_MS - 100L) CapabilityStatus.PENDING else CapabilityStatus.FAILED,
-                )
-            results[backend] = capability
+            if (allowed == CapabilityProbePolicy.ALL && cached != null && isCompleteCache(cached)) {
+                currentProfile = cached
+                return@withLock cached
+            }
+
+            val started = System.nanoTime()
+            val results = linkedMapOf<ProbeBackend, BackendCapability>()
+            for (backend in ProbeBackend.entries) {
+                results[backend] = when {
+                    !CapabilityProbePolicy.enabled(allowed, backend) ->
+                        fallbackCapability(backend, "policy_disabled", CapabilityStatus.UNKNOWN)
+                    cached != null && cacheable(cached, backend) -> cached.backends.getValue(backend)
+                    else -> probeOne(context, tier0, backend)
+                }
+            }
+            val duration = (System.nanoTime() - started) / 1_000_000L
+            val profile = tier0.copy(probeDurationMs = duration).withBackends(results)
+            if (isCompleteCache(profile)) {
+                writeCached(context, profile)
+            } else if (force) {
+                // Never resurrect a previously successful result after a failed remeasurement.
+                cacheFile(context)?.delete()
+            }
+            currentProfile = profile
+            profile
         }
-        val probeDurationMs = (System.nanoTime() - probeStarted) / 1_000_000L
-        val profile = tier0.copy(probeDurationMs = probeDurationMs).withBackends(results)
-        if (isCompleteCache(profile)) writeCached(context, profile)
-        currentProfile = profile
-        profile
+    }
+
+    private suspend fun probeOne(
+        context: Context,
+        device: DeviceCapabilityProfile,
+        backend: ProbeBackend,
+    ): BackendCapability = try {
+        withTimeoutOrNull(timeoutMs) {
+            val raw = probeStep(context, backend.name, device.toJson())
+            if (raw == null) fallbackCapability(backend, "binder_died", CapabilityStatus.FAILED)
+            else parseBackend(raw, device, backend)
+                ?: fallbackCapability(backend, "invalid_result", CapabilityStatus.FAILED)
+        } ?: fallbackCapability(backend, "probe_timeout", CapabilityStatus.PENDING)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        fallbackCapability(backend, "probe_exception", CapabilityStatus.FAILED)
     }
 
     companion object {
-        private const val STEP_TIMEOUT_MS = 3_000L
         private val default = CapabilityProbeCoordinator()
 
-        suspend fun ensureProfile(context: Context, force: Boolean = false): DeviceCapabilityProfile =
-            default.ensure(context, force)
+        suspend fun ensureProfile(context: Context, allowed: Int, force: Boolean = false): DeviceCapabilityProfile =
+            default.ensure(context, force, allowed = allowed)
 
         fun cachedProfile(): DeviceCapabilityProfile? = default.currentProfile
 
@@ -99,11 +116,16 @@ class CapabilityProbeCoordinator(
 
                 connection = object : ServiceConnection {
                     override fun onServiceConnected(name: ComponentName, service: IBinder) {
+                        if (finished.get()) return
                         boundBinder = service
                         deathRecipient = IBinder.DeathRecipient { finish(null) }
                         runCatching { service.linkToDeath(deathRecipient, 0) }
                             .onFailure { finish(null) }
                             .onSuccess {
+                                if (finished.get()) {
+                                    runCatching { service.unlinkToDeath(deathRecipient, 0) }
+                                    return
+                                }
                                 // Binder transact is deliberately dispatched away from this callback.
                                 ioScope.launch {
                                     val response = runCatchingNonCancellation {
@@ -123,12 +145,10 @@ class CapabilityProbeCoordinator(
                     ProbeBackend.VULKAN -> CapabilityProbeVulkanService::class.java
                     null -> null
                 }
-                if (serviceClass == null || !context.bindService(
-                        Intent(context, serviceClass),
-                        connection!!,
-                        Context.BIND_AUTO_CREATE,
-                    )
-                ) finish(null)
+                val bound = serviceClass != null && runCatchingNonCancellation {
+                    context.bindService(Intent(context, serviceClass), connection, Context.BIND_AUTO_CREATE)
+                }.getOrDefault(false)
+                if (!bound) finish(null)
                 continuation.invokeOnCancellation { finish(null) }
             }
 
@@ -138,10 +158,12 @@ class CapabilityProbeCoordinator(
             backend: ProbeBackend,
         ): BackendCapability? {
             val profile = DeviceCapabilityProfile.fromJson(raw) ?: return null
-            if (profile.schemaVersion != DeviceCapabilityProfile.SCHEMA_VERSION ||
-                profile.cacheFingerprint != tier0.cacheFingerprint
+            if (!profile.matchesDevice(tier0) || profile.backends.keys != setOf(backend)) return null
+            val result = profile.backends[backend] ?: return null
+            if (result.status == CapabilityStatus.READY &&
+                (profile.status != CapabilityStatus.READY || !CapabilityProbePolicy.ready(profile, backend))
             ) return null
-            return profile.backends[backend]
+            return result
         }
 
         private fun fallbackCapability(
@@ -153,10 +175,12 @@ class CapabilityProbeCoordinator(
             reasonCode = "${backend.name.lowercase()}_$reason",
         )
 
+        private fun cacheable(profile: DeviceCapabilityProfile, backend: ProbeBackend): Boolean =
+            CapabilityProbePolicy.ready(profile, backend) ||
+                (backend == ProbeBackend.HEXAGON && CapabilityProbePolicy.unsupportedHtp(profile))
+
         private fun isCompleteCache(profile: DeviceCapabilityProfile): Boolean =
-            profile.status != CapabilityStatus.PENDING &&
-                ProbeBackend.entries.all { it in profile.backends } &&
-                profile.backends.values.none { it.status == CapabilityStatus.PENDING }
+            profile.status == CapabilityStatus.READY && ProbeBackend.entries.all { cacheable(profile, it) }
 
         private fun cacheFile(context: Context): File? = runCatching {
             File(context.noBackupFilesDir, "capability/tier1.json")

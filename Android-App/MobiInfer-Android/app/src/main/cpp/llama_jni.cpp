@@ -9,10 +9,12 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <vector>
 #include <android/log.h>
 
+#include "android_backend_policy.h"
 #include "android_env_guard.h"
 #include "android_openmp.h"
 #include "android_prop_bridge.h"
@@ -427,9 +429,7 @@ Java_com_mobiinfer_demo_LlamaEngine_consumeHtpLoadRejection(JNIEnv *, jobject) {
 
 extern "C"
 JNIEXPORT void JNICALL
-Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstring nativeLibDir,
-                                         jboolean allowHtp, jstring probePath) {
-    g_allow_htp = allowHtp == JNI_TRUE;
+Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstring nativeLibDir, jboolean allowHtp, jstring probePath) {
     g_htp_load_rejected.store(false);
     llama_log_set(llama_jni_log_callback, nullptr);
     mtmd_helper_log_set(llama_jni_log_callback, nullptr);
@@ -440,27 +440,23 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
         const std::string backend_path = native_path.str();
         native_path.release();
         std::string probe_path_str;
-        bool disable_vulkan = false;
         if (probePath != nullptr) {
             ScopedJniUtfChars probe_chars(env, probePath);
             if (!probe_chars) {
                 if (env->ExceptionCheck()) return;
             } else if (probe_chars.c_str()[0] != '\0') {
-                constexpr const char * kDisableVulkanPrefix = "mobiinfer:disable-vulkan:";
                 probe_path_str = probe_chars.str();
-                if (probe_path_str.rfind(kDisableVulkanPrefix, 0) == 0) {
-                    disable_vulkan = true;
-                    probe_path_str.erase(0, std::strlen(kDisableVulkanPrefix));
-                }
             }
         }
-        mobiinfer::android_set_or_unset_env("GGML_DISABLE_VULKAN", disable_vulkan, "1");
+        const int allowed = mobiinfer::android_restrict_backends(
+                mobiinfer::kProbeVulkan | (allowHtp == JNI_TRUE ? mobiinfer::kProbeHtp : 0));
+        if (allowed < 0) throw std::runtime_error("Could not restrict backend registration");
+        g_allow_htp = (allowed & mobiinfer::kProbeHtp) != 0;
         const char * probe_path = probe_path_str.empty() ? nullptr : probe_path_str.c_str();
         const auto * path_to_backend = backend_path.c_str();
         LOGi("Loading backends from %s", path_to_backend);
         const std::string merged_adsp = mobiinfer::android_ensure_adsp_library_path(path_to_backend);
         LOGi("ADSP_LIBRARY_PATH=%s", merged_adsp.c_str());
-        mobiinfer::android_set_or_unset_env("GGML_DISABLE_HEXAGON", !g_allow_htp, "1");
         mobiinfer::ScopedHtpProbeFile htp_probe_guard(g_allow_htp ? probe_path : nullptr);
 
         std::string soc_model;
