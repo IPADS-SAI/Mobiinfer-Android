@@ -156,44 +156,57 @@ static int put_code(uint8_t * raw, int type, int row, int k, unsigned code) {
     }
 }
 
-static int check_weight(int type, int fwht) {
-    static uint8_t raw[2304] ALIGNED;
-    static int8_t packed[4096] ALIGNED;
+static int check_weight(int type, int fwht, int width) {
+    enum { max_width = 2048 };
+    static uint8_t raw[max_width/32 * 1152] ALIGNED;
+    static int8_t packed[max_width/32 * 2048 + 128] ALIGNED;
+    static int q[32][max_width];
     static int32_t bias[4][32] ALIGNED;
     static float scales[32] ALIGNED;
+    EXPECT(width > 0 && width <= max_width && width % 64 == 0, "Bad group width %d\n", width);
     const int stride = htp_tensor_get_tile_padded_size(type);
     const int g16 = htp_tensor_get_tile_k(type) == 64;
+    const int block = g16 ? 16 : 32;
+    const int blocks = width / block;
     const int shift = type == HTP_TYPE_IQ2_NL_G16 || type == HTP_TYPE_IQ4_NL ? 7 : 6;
     float peak_sf[32];
-    int q[32][64];
     uint32_t state = 0xcafef00d;
-    memset(raw, 0, sizeof(raw));
-    memset(packed, 0x55, sizeof(packed));
+    memset(raw, 0, (width / (g16 ? 64 : 32)) * stride);
+    memset(packed, 0x55, width/32 * 2048 + 128);
     for (int row = 0; row < 32; ++row) {
-        int mult[4];
+        int mult[max_width/16];
+        // Move the maximum between tiles, including the last scale of the group.
+        const int max_block = row == 31 ? blocks - 1 : (row * 13) % blocks;
         if (g16) {
             // Independent G16 scales, a zero channel and subnormals.
             const unsigned peak = row == 0 ? 0 : row == 1 ? 5 : 19 + 7 * row;
             peak_sf[row] = (float) decode(peak) * 0x1p-17f;
-            for (int b = 0; b < 4; ++b) {
-                unsigned sc = b == row%4 ? peak : (peak * (b + 1)) / 5;
-                raw[stride - 128 + b*32 + row] = sc;
+            for (int b = 0; b < blocks; ++b) {
+                unsigned sc = b == max_block ? peak : (peak * (b%4 + 1)) / 5;
+                raw[(b/4 + 1)*stride - 128 + b%4*32 + row] = sc;
                 mult[b] = ratio(sc, peak);
             }
         } else {
-            // The two 32-K blocks use opposite signs and a 4:1 magnitude ratio.
+            // Alternate scale signs and use a 4:1 magnitude ratio.
             peak_sf[row] = row ? (float)(1 << (row%8)) / 1024.f : 0.f;
-            for (int b = 0; b < 2; ++b) {
+            for (int b = 0; b < blocks; ++b) {
                 const int sign = (b ^ (row >> 1)) & 1 ? -1 : 1;
-                const int large = b == row%2;
+                const int large = b == max_block;
                 __fp16 sc = (__fp16)(peak_sf[row] * sign * (large ? 1.f : 0.25f));
                 memcpy(raw + (b+1)*stride - 128 + row*2, &sc, 2);
                 mult[b] = row ? sign * (large ? 127 : 32) : 0;
             }
         }
-        for (int k = 0; k < 64; ++k) {
+        for (int k = 0; k < width; ++k) {
             state = state * 1664525u + 1013904223u;
-            int product = put_code(raw, type, row, k, state >> 24) * mult[k/(g16 ? 16 : 32)];
+            uint8_t * tile = raw + (k/64) * (g16 ? 1 : 2) * stride;
+            unsigned code = state >> 24;
+            if (type == HTP_TYPE_IQ2_NL_G16 && width > 64) {
+                // All 256 packed bytes, rotating them past the zero channel.
+                const unsigned byte = (row*4 + k%4 + (k/16)*128 + (k/64)*13) & 255;
+                code = byte >> (2 * (k/4 % 4));
+            }
+            int product = put_code(tile, type, row, k%64, code) * mult[k/block];
             const int tie = k/4 % 2;
             if (fwht) {
                 unsigned i = k % 32;
@@ -204,22 +217,27 @@ static int check_weight(int type, int fwht) {
             }
         }
         if (fwht) {
-            transform(q[row]);
-            transform(q[row] + 32);
-            for (int k = 0; k < 64; ++k) {
+            for (int k = 0; k < width; k += 32) {
+                transform(q[row] + k);
+            }
+            for (int k = 0; k < width; ++k) {
                 int scaled = (q[row][k] + (1 << (shift - 1)) - (k/4 % 2)) >> shift;
                 q[row][k] = scaled < -128 ? -128 : scaled > 127 ? 127 : scaled;
             }
         }
     }
-    w8_pack_group(raw, type, 2, (uint8_t *) packed, scales, (HVX_Vector *) bias, fwht);
+    w8_pack_group(raw, type, width/32, (uint8_t *) packed, scales, (HVX_Vector *) bias, fwht);
+    for (int i = 0; i < 128; ++i) {
+        EXPECT(packed[width/32*2048 + i] == 0x55, "W8 group overrun at %d\n", i);
+    }
     for (int row = 0; row < 32; ++row) {
         int sum = 0, l1 = 0;
-        for (int k = 0; k < 64; ++k) {
+        for (int k = 0; k < width; ++k) {
             int pos = k/32*2048 + (k%32)/4*128 + row*4 + k%4;
             int got = packed[pos];
             int want = q[row][k];
-            EXPECT(got == want, "type=%d FWHT=%d r=%d k=%d got=%d want=%d\n", type, fwht, row, k, got, want);
+            EXPECT(got == want, "type=%d FWHT=%d width=%d r=%d k=%d got=%d want=%d\n",
+                   type, fwht, width, row, k, got, want);
             EXPECT(packed[pos+1024] == 0x55, "Adjacent W8 tile overwritten\n");
             sum += want;
             l1 += abs(want);
@@ -287,7 +305,12 @@ int main(void) {
     const int types[] = {HTP_TYPE_IQ3_NL_G16, HTP_TYPE_IQ2_NL_G16, HTP_TYPE_IQ5_NL_G16,
                          HTP_TYPE_IQ4_NL, HTP_TYPE_Q4_0, HTP_TYPE_Q8_0};
     for (unsigned i = 0; i < sizeof(types) / sizeof(types[0]); ++i) {
-        if (check_weight(types[i], 0) || check_weight(types[i], 1)) return 1;
+        // A single tile pair, a partial group, and the smallest full group.
+        for (int fwht = 0; fwht <= 1; ++fwht) {
+            if (check_weight(types[i], fwht, 64) || check_weight(types[i], fwht, 192) ||
+                check_weight(types[i], fwht, 256)) return 1;
+            if (types[i] == HTP_TYPE_IQ3_NL_G16 && check_weight(types[i], fwht, 2048)) return 1;
+        }
     }
     puts("PASS: INT HMX packing for six types, bias, activation, FWHT and UE5M3 ratios");
     return 0;
