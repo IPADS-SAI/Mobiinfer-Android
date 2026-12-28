@@ -687,6 +687,22 @@
     <string name="kv_cache_precision_tq4_hint">Experimental TurboQuant 4-bit rotated KV cache (~75% less KV RAM vs F16). Supported on models with 128-aligned head dim (e.g. Qwen4, Qwen3.5, MiniCPM5).</string>
     <string name="kv_cache_precision_changed_toast">KV cache set to %1$s (applies on next reload)</string>
 
+    <!-- Per-Message Diagnostics Footer -->
+    <string name="message_diagnostics_footer_title">Message Diagnostics Footer</string>
+    <string name="message_diagnostics_footer_toggle">Enable expandable per-message diagnostics footer</string>
+    <string name="message_diagnostics_footer_description">Shows a compact, expandable memory (NPU DMA-BUF + RSS), KV cache, and n_ctx diagnostics row below each assistant reply, with one-tap copy. Applies immediately without reloading. Off by default.</string>
+    <string name="message_diagnostics_footer_enabled_toast">Message diagnostics footer enabled (active immediately)</string>
+    <string name="message_diagnostics_footer_disabled_toast">Message diagnostics footer disabled (active immediately)</string>
+    <string name="copy_diagnostics">Copy diagnostics</string>
+    <string name="diagnostics_copied">Diagnostics copied</string>
+    <string name="diagnostics_copy_failed">Unable to copy diagnostics</string>
+    <string name="diag_footer_ram_delta">RAM +%1$s (NPU+RSS)</string>
+    <string name="diag_footer_rss_fallback">RSS %1$s</string>
+    <string name="diag_footer_avail">Avail %1$s</string>
+    <string name="diag_footer_context">Context %1$s / %2$s (%3$d%%)</string>
+    <string name="diag_footer_n_ctx">n_ctx %1$s</string>
+    <string name="diag_footer_n_ctx_clamped">n_ctx %1$s (req %2$s)</string>
+
     <!-- Share-sheet (ACTION_SEND) import -->
     <string name="share_text_imported_toast">Imported shared text into chat input</string>
     <string name="share_text_truncated_toast">Shared text was truncated to the safety limit</string>
