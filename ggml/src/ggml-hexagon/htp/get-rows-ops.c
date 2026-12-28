@@ -3099,12 +3099,23 @@ int op_get_rows(struct htp_ops_context * octx) {
     atomic_init(&grctx.grp_next_tile, 0u);
     atomic_init(&grctx.oob_flag, 0u);
 
-    htp_get_rows_vtcm_layout_build(&grctx.vtcm_layout, kparams->kernel_type, octx->src[0]->type, ne00, total_tasks, grctx.idx_type, n_hvx);
+    const uint32_t elem_size = (grctx.idx_type == HTP_TYPE_I64) ? sizeof(int64_t) : sizeof(int32_t);
+    // Only the solver's explicit opt-in can bypass staging. A zero-initialized
+    // reservation must still run the regular VTCM path and its bounds check.
+    const bool sametype_ddr_src1 = kparams->kernel_type == HTP_GET_ROWS_KERNEL_SAMETYPE &&
+            (kparams->flags & HTP_GET_ROWS_FLAG_SAMETYPE_DDR_SRC1) != 0;
+    if (sametype_ddr_src1) {
+        if (htp_tensor_is_extended(octx->src[1]) || !htp_tensor_is_contiguous(octx->src[1], elem_size)) {
+            return HTP_STATUS_NO_SUPPORT;
+        }
+    } else {
+        htp_get_rows_vtcm_layout_build(&grctx.vtcm_layout, kparams->kernel_type, octx->src[0]->type, ne00, total_tasks, grctx.idx_type, n_hvx);
 
-    if (grctx.vtcm_layout.total_bytes > octx->ctx->vtcm_size) {
-        FARF(ERROR, "get-rows: VTCM reservation %zu is too small, needed %zu\n",
-             octx->ctx->vtcm_size, grctx.vtcm_layout.total_bytes);
-        return HTP_STATUS_INVAL_PARAMS;
+        if (grctx.vtcm_layout.total_bytes > octx->ctx->vtcm_size) {
+            FARF(ERROR, "get-rows: VTCM reservation %zu is too small, needed %zu\n",
+                 octx->ctx->vtcm_size, grctx.vtcm_layout.total_bytes);
+            return HTP_STATUS_INVAL_PARAMS;
+        }
     }
 
     work_queue_func_t q_func = NULL;
@@ -3165,7 +3176,6 @@ int op_get_rows(struct htp_ops_context * octx) {
             return HTP_STATUS_NO_SUPPORT;
     }
 
-    const uint32_t elem_size = (grctx.idx_type == HTP_TYPE_I64) ? sizeof(int64_t) : sizeof(int32_t);
     const size_t src1_bytes  = (size_t) total_tasks * elem_size;
 
     // Single-thread flat-DMA VTCM gather fast path for small contiguous 1-element F32 SAMETYPE GET_ROWS
@@ -3180,6 +3190,7 @@ int op_get_rows(struct htp_ops_context * octx) {
         const uint32_t ne12 = octx->src[1]->ne[2];
         const uint32_t ne13 = octx->src[1]->ne[3];
         if (kparams->kernel_type == HTP_GET_ROWS_KERNEL_SAMETYPE &&
+            !sametype_ddr_src1 &&
             octx->ctx->mdev.count <= 1 &&
             !htp_tensor_is_extended(octx->src[0]) &&
             !htp_tensor_is_extended(octx->src[1]) &&
@@ -3250,6 +3261,7 @@ int op_get_rows(struct htp_ops_context * octx) {
         // ne02 == ne11 per-row table). Replaces up to millions of 4B/16B per-element DMA descriptors
         // with bulk 1D VTCM DMAs (DMA64-safe, 0-ULP bit-exact).
         if (kparams->kernel_type == HTP_GET_ROWS_KERNEL_SAMETYPE &&
+            !sametype_ddr_src1 &&
             octx->ctx->mdev.count <= 1 &&
             (octx->src[0]->type == HTP_TYPE_I32 || octx->src[0]->type == HTP_TYPE_F32) &&
             octx->dst->type == octx->src[0]->type &&
@@ -3423,7 +3435,7 @@ int op_get_rows(struct htp_ops_context * octx) {
         }
     }
 
-    if (!htp_tensor_is_extended(octx->src[1]) && src1_bytes <= 128 &&
+    if (!htp_tensor_is_extended(octx->src[1]) && (src1_bytes <= 128 || sametype_ddr_src1) &&
         htp_tensor_is_contiguous(octx->src[1], elem_size)) {
         grctx.src1_data  = (const void *) (uintptr_t) octx->src[1]->data;
         grctx.read_index = get_rows_read_index_ddr;

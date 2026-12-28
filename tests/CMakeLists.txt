@@ -1100,6 +1100,18 @@ if (UNIX AND LLAMA_BUILD_SERVER AND LLAMA_BUILD_TOOLS AND (NOT WIN32 OR NOT BUIL
 endif()
 
 # Single-point Hexagon backend configuration parser & summary formatting tests (pure host C++17).
+add_library(test-vulkan-probe SHARED test-vulkan-probe.cpp)
+target_compile_features(test-vulkan-probe PRIVATE cxx_std_17)
+target_compile_definitions(test-vulkan-probe PRIVATE GGML_BACKEND_DL GGML_BACKEND_BUILD GGML_BACKEND_SHARED)
+target_include_directories(test-vulkan-probe PRIVATE
+    ${PROJECT_SOURCE_DIR}/ggml/src
+    ${PROJECT_SOURCE_DIR}/ggml/include)
+# Keep this fixture outside bin so automatic backend discovery cannot probe it.
+set_target_properties(test-vulkan-probe PROPERTIES
+    OUTPUT_NAME ggml-vulkan-probe
+    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/vulkan-fixture"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/vulkan-fixture")
+
 add_executable(test-hexagon-config
     test-hexagon-config.cpp
     ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon/ggml-hexagon-config.cpp)
@@ -1107,6 +1119,13 @@ target_compile_features(test-hexagon-config PRIVATE cxx_std_17)
 target_include_directories(test-hexagon-config PRIVATE
     ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon
     ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon/htp)
+target_link_libraries(test-hexagon-config PRIVATE ggml)
+add_dependencies(test-hexagon-config test-vulkan-probe)
+target_compile_definitions(test-hexagon-config PRIVATE TEST_VULKAN_PROBE_PATH="$<TARGET_FILE:test-vulkan-probe>")
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set_target_properties(test-vulkan-probe PROPERTIES SOVERSION 1)
+    target_compile_definitions(test-hexagon-config PRIVATE TEST_VULKAN_PROBE_LINK="$<TARGET_LINKER_FILE:test-vulkan-probe>")
+endif()
 llama_test(test-hexagon-config)
 set_tests_properties(test-hexagon-config PROPERTIES TIMEOUT 30)
 

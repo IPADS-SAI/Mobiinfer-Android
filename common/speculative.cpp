@@ -556,6 +556,13 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
     }
 
     void draft(common_speculative_draft_params_vec & dparams) override {
+        const int32_t capacity = std::min(batch_cap, common_speculative_draft_max_chunk(params.ctx_dft));
+        common_speculative_for_draft_groups(dparams, capacity, [&](llama_seq_id first, llama_seq_id end) {
+            draft_group(dparams, first, end);
+        });
+    }
+
+    void draft_group(common_speculative_draft_params_vec & dparams, llama_seq_id first, llama_seq_id end) {
         auto & ctx_dft = params.ctx_dft;
         const int32_t safe_ctx = common_speculative_draft_safe_ctx(ctx_dft);
 
@@ -563,14 +570,13 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
 
         // keep track of which sequences are still drafting
         int n_drafting = 0;
-        std::vector<bool> drafting(n_seq);
+        std::vector<bool> drafting(end - first);
         std::vector<std::vector<float>> draft_probs;
         if (adapt_len_cfg.enabled) {
-            draft_probs.resize(n_seq);
+            draft_probs.resize(end - first);
         }
 
-        const int32_t max_draft_batch = std::min(batch_cap, common_speculative_draft_max_chunk(ctx_dft));
-        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+        for (llama_seq_id seq_id = first; seq_id < end; ++seq_id) {
             auto & dp = dparams[seq_id];
             ngram_last_step[seq_id] = 0;
 
@@ -604,15 +610,8 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
                 }
             }
 
-            if (batch.n_tokens >= max_draft_batch) {
-                LOG_WRN("%s: draft batch capacity (%d) reached; skipping neural draft for seq %d\n",
-                        __func__, max_draft_batch, (int) seq_id);
-                dp.result->clear();
-                continue;
-            }
-
             n_drafting++;
-            drafting[seq_id] = true;
+            drafting[seq_id - first] = true;
             common_sampler_reset(smpls[seq_id].get());
 
             common_batch_add(batch, dp.id_last, dp.n_past, { seq_id }, true);
@@ -635,8 +634,8 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
 
             common_batch_clear(batch);
 
-            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
-                if (!drafting[seq_id]) {
+            for (llama_seq_id seq_id = first; seq_id < end; ++seq_id) {
+                if (!drafting[seq_id - first]) {
                     continue;
                 }
 
@@ -658,7 +657,7 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
 
                 // only collect very high-confidence draft tokens
                 if (cur_p->data[0].p < params.p_min) {
-                    drafting[seq_id] = false;
+                    drafting[seq_id - first] = false;
                     n_drafting--;
 
                     continue;
@@ -671,12 +670,12 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
 
                 result.push_back(id);
                 if (adapt_len_cfg.enabled) {
-                    draft_probs[seq_id].push_back(cur_p->data[0].p);
+                    draft_probs[seq_id - first].push_back(cur_p->data[0].p);
                 }
 
                 if ((params.n_max <= (int) result.size()) ||
                     (dp.n_max > 0 && dp.n_max <= (int) result.size())) {
-                    drafting[seq_id] = false;
+                    drafting[seq_id - first] = false;
                     n_drafting--;
                     continue;
                 }
@@ -698,18 +697,18 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
             ++i;
         }
 
-        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+        for (llama_seq_id seq_id = first; seq_id < end; ++seq_id) {
             auto & dp = dparams[seq_id];
             if (!dp.drafting) {
                 continue;
             }
 
             if (adapt_len_cfg.enabled && !ngram_last_step[seq_id] && !dp.result->empty() &&
-                draft_probs[seq_id].size() == dp.result->size()) {
+                draft_probs[seq_id - first].size() == dp.result->size()) {
                 const int32_t req_draft = dp.n_max > 0 ? std::min(params.n_max, dp.n_max) : params.n_max;
                 const auto dec = common_speculative_adaptive_len_select(
-                        adapt_len_cfg, draft_probs[seq_id].data(),
-                        static_cast<int32_t>(draft_probs[seq_id].size()), req_draft,
+                        adapt_len_cfg, draft_probs[seq_id - first].data(),
+                        static_cast<int32_t>(draft_probs[seq_id - first].size()), req_draft,
                         /*probs_are_cumulative=*/false);
                 adapt_len_stats.record(dec);
                 if (dec.k_selected >= 0 && static_cast<size_t>(dec.k_selected) < dp.result->size()) {
@@ -1095,13 +1094,20 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
     }
 
     void draft(common_speculative_draft_params_vec & dparams) override {
+        const int32_t capacity = std::min(batch_cap, common_speculative_draft_max_chunk(params.ctx_dft));
+        common_speculative_for_draft_groups(dparams, capacity, [&](llama_seq_id first, llama_seq_id end) {
+            draft_group(dparams, first, end);
+        });
+    }
+
+    void draft_group(common_speculative_draft_params_vec & dparams, llama_seq_id first, llama_seq_id end) {
         auto & ctx_dft = params.ctx_dft;
 
         common_batch_clear(batch);
 
         // keep track of which sequences are still drafting
         int n_drafting = 0;
-        std::vector<bool> drafting(n_seq);
+        std::vector<bool> drafting(end - first);
 
         const size_t row_bytes = (size_t) n_embd_dec * sizeof(float);
 
@@ -1109,8 +1115,7 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
         // pos pending_pos_last. dp.id_last is target's freshest sample (= corrected
         // token after verify, or first generated token after prefill), matching the
         // EAGLE3 input convention (token[P+1], g_embd[P]) at pos P.
-        const int32_t max_draft_batch = std::min(batch_cap, common_speculative_draft_max_chunk(ctx_dft));
-        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+        for (llama_seq_id seq_id = first; seq_id < end; ++seq_id) {
             auto & dp = dparams[seq_id];
 
             if (!dp.drafting) {
@@ -1119,15 +1124,9 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
             if (pending_pos_last[seq_id] < 0) {
                 continue;
             }
-            if (batch.n_tokens >= max_draft_batch) {
-                LOG_WRN("%s: draft batch capacity (%d) reached; skipping eagle3 draft for seq %d\n",
-                        __func__, max_draft_batch, (int) seq_id);
-                dp.result->clear();
-                continue;
-            }
 
             n_drafting++;
-            drafting[seq_id] = true;
+            drafting[seq_id - first] = true;
             common_sampler_reset(smpls[seq_id].get());
 
             llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, pending_pos_last[seq_id], -1);
@@ -1155,8 +1154,8 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
 
             common_batch_clear(batch);
 
-            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
-                if (!drafting[seq_id]) {
+            for (llama_seq_id seq_id = first; seq_id < end; ++seq_id) {
+                if (!drafting[seq_id - first]) {
                     continue;
                 }
 
@@ -1180,7 +1179,7 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
                 // only collect very high-confidence draft tokens
                 // (configurable via --spec-draft-p-min, set to 0.0 to disable early-stop)
                 if (cur_p->data[0].p < params.p_min) {
-                    drafting[seq_id] = false;
+                    drafting[seq_id - first] = false;
                     n_drafting--;
 
                     continue;
@@ -1194,7 +1193,7 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
                 result.push_back(id);
 
                 if (params.n_max <= (int) result.size()) {
-                    drafting[seq_id] = false;
+                    drafting[seq_id - first] = false;
                     n_drafting--;
                     continue;
                 }
@@ -1216,7 +1215,7 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
             ++i;
         }
 
-        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+        for (llama_seq_id seq_id = first; seq_id < end; ++seq_id) {
             auto & dp = dparams[seq_id];
             if (!dp.drafting) {
                 continue;

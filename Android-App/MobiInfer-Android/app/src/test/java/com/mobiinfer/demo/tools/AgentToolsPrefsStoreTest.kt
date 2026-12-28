@@ -1,8 +1,10 @@
 package com.mobiinfer.demo.tools
 
 import android.content.SharedPreferences
+import com.mobiinfer.demo.WebSearchSettingsSelection
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -12,6 +14,8 @@ class AgentToolsPrefsStoreTest {
 
     private class FakeSharedPreferences : SharedPreferences {
         private val map = LinkedHashMap<String, Any?>()
+        var writes = 0
+            private set
 
         override fun getAll(): MutableMap<String, *> = LinkedHashMap(map)
         override fun getString(key: String?, defValue: String?): String? =
@@ -67,6 +71,7 @@ class AgentToolsPrefsStoreTest {
                 return true
             }
             override fun apply() {
+                writes++
                 if (clearAll) map.clear()
                 for (k in removals) map.remove(k)
                 map.putAll(pending)
@@ -160,6 +165,176 @@ class AgentToolsPrefsStoreTest {
         assertEquals(3, loaded.enabledFeatureCount) // webFetch + webSearch + 1 enabled MCP server
         assertEquals(1, loaded.enabledMcpServers.size)
         assertEquals("mcp_docs", loaded.enabledMcpServers.single().id)
+    }
+
+    private fun legacySearch(provider: String?): FakeSharedPreferences = FakeSharedPreferences().also { prefs ->
+        prefs.edit()
+            .putString(AgentToolsPrefsStore.KEY_WEB_SEARCH_PROVIDER, provider)
+            .putString(AgentToolsPrefsStore.KEY_WEB_SEARCH_ENDPOINT, " https://old.example/search ")
+            .putString(AgentToolsPrefsStore.KEY_WEB_SEARCH_API_KEY, " old-fixture ")
+            .putString(AgentToolsPrefsStore.KEY_WEB_SEARCH_CUSTOM_METHOD, "post")
+            .apply()
+    }
+
+    @Test
+    fun legacySettingsMigrateOnceToTheirOriginalProviderEvenWhenPreviewingAnother() {
+        val prefs = legacySearch("DEEPSEEK_WEBSEARCH")
+        val preview = AgentToolsPrefsStore.loadWebSearchSettings(prefs, WebSearchProviderType.KEENABLE)
+        assertEquals(WebSearchProviderConfig(WebSearchProviderType.KEENABLE), preview)
+        val selected = AgentToolsPrefsStore.load(prefs).toWebSearchProviderConfig()
+        assertEquals(WebSearchProviderType.DEEPSEEK, selected.type)
+        assertEquals("https://old.example/search", selected.endpointUrl)
+        assertEquals("old-fixture", selected.apiKey)
+        assertEquals(CustomJsonHttpMethod.GET, selected.customHttpMethod)
+        assertFalse(prefs.contains(AgentToolsPrefsStore.KEY_WEB_SEARCH_ENDPOINT))
+        assertFalse(prefs.contains(AgentToolsPrefsStore.KEY_WEB_SEARCH_API_KEY))
+        assertFalse(prefs.contains(AgentToolsPrefsStore.KEY_WEB_SEARCH_CUSTOM_METHOD))
+        assertEquals(2, prefs.writes)
+    }
+
+    @Test
+    fun saveAndUpdatePreserveTheLegacyOwnerInOneWriteBeforeChangingProviders() {
+        for (fullSave in listOf(false, true)) {
+            val prefs = legacySearch("custom")
+            val target = AgentToolsConfig(
+                webSearchProvider = WebSearchProviderType.KEENABLE,
+                webSearchApiKey = "keenable-fixture",
+            )
+            if (fullSave) {
+                AgentToolsPrefsStore.save(prefs, target)
+            } else {
+                AgentToolsPrefsStore.updateWebSearchSettings(prefs, target.webSearchProvider, "", target.webSearchApiKey)
+            }
+            assertEquals(2, prefs.writes)
+            assertEquals(target, AgentToolsPrefsStore.load(prefs))
+            val old = AgentToolsPrefsStore.loadWebSearchSettings(prefs, WebSearchProviderType.CUSTOM_JSON)
+            assertEquals("old-fixture", old.apiKey)
+            assertEquals("https://old.example/search", old.endpointUrl)
+            assertEquals(CustomJsonHttpMethod.POST, old.customHttpMethod)
+            assertEquals(2, prefs.writes)
+        }
+    }
+
+    @Test
+    fun unknownLegacyOwnersCannotRedirectTheDefaultProvider() {
+        for (owner in listOf(null, "", "not-a-provider")) {
+            val prefs = legacySearch(owner)
+            assertEquals(AgentToolsConfig(), AgentToolsPrefsStore.load(prefs))
+            assertFalse(prefs.contains(AgentToolsPrefsStore.KEY_WEB_SEARCH_API_KEY))
+        }
+    }
+
+    @Test
+    fun keylessProvidersDiscardHiddenKeysOnMigrationSaveAndRequestConstruction() {
+        for (type in WebSearchProviderType.entries.filterNot { it.supportsApiKey }) {
+            val prefs = legacySearch(type.wireName)
+            val migrated = AgentToolsPrefsStore.load(prefs)
+            assertEquals("", migrated.webSearchApiKey)
+            val hidden = migrated.copy(webSearchApiKey = "hidden-fixture", webSearchCustomMethod = CustomJsonHttpMethod.POST)
+            assertNull(hidden.toWebSearchProviderConfig().apiKey)
+            AgentToolsPrefsStore.save(prefs, hidden)
+            assertEquals(migrated, AgentToolsPrefsStore.load(prefs))
+            assertFalse(prefs.all.keys.any { it.startsWith(AgentToolsPrefsStore.KEY_WEB_SEARCH_API_KEY) })
+            val invalidHeader = "hidden\r\nfixture"
+            val request = WebSearchProvider.fromConfig(
+                WebSearchProviderConfig(type, apiKey = invalidHeader),
+            ).buildRequest("hello", 2)
+            assertFalse(request.headers.values.any { it.contains("hidden") })
+        }
+    }
+
+    @Test
+    fun switchingProvidersKeepsSavedProfilesIsolatedAndOnlyKeylessSwitchesTakeEffectImmediately() {
+        val prefs = FakeSharedPreferences()
+        val keyed = WebSearchProviderType.KEENABLE
+        val custom = WebSearchProviderType.CUSTOM_JSON
+        val free = WebSearchProviderType.PARALLEL
+        AgentToolsPrefsStore.updateWebSearchSettings(prefs, free, "https://free.example/mcp", "")
+        AgentToolsPrefsStore.updateWebSearchSettings(prefs, custom, "https://custom.example/search", "custom-fixture", CustomJsonHttpMethod.POST)
+        fun active() = AgentToolsPrefsStore.load(prefs).toWebSearchProviderConfig()
+
+        val selection = WebSearchSettingsSelection()
+        val customProfile = active()
+        assertEquals(customProfile, selection.refresh(customProfile))
+        assertEquals(CustomJsonHttpMethod.POST, selection.method)
+        assertEquals(WebSearchProviderConfig(keyed), selection.select(prefs, keyed))
+        assertEquals(CustomJsonHttpMethod.GET, selection.method)
+        assertEquals(customProfile, active())
+        // An unrelated refresh or selecting the same entry must not rebind either field.
+        assertNull(selection.refresh(active()))
+        assertNull(selection.select(prefs, keyed))
+        assertEquals(keyed, selection.provider)
+
+        AgentToolsPrefsStore.updateWebSearchSettings(prefs, keyed, "", "keenable-fixture")
+        val keyedProfile = active()
+        assertEquals(keyedProfile, selection.refresh(keyedProfile, afterSave = true))
+        val freeProfile = requireNotNull(selection.select(prefs, free))
+        assertEquals("https://free.example/mcp", freeProfile.endpointUrl)
+        assertNull(freeProfile.apiKey)
+        assertEquals(freeProfile, active())
+        assertEquals(customProfile, selection.select(prefs, custom))
+        selection.method = CustomJsonHttpMethod.GET
+        assertNull(selection.select(prefs, custom))
+        assertNull(selection.refresh(active()))
+        assertEquals(CustomJsonHttpMethod.GET, selection.method)
+        assertEquals(keyedProfile, selection.select(prefs, keyed))
+        assertEquals(freeProfile, active())
+        assertEquals(customProfile, selection.select(prefs, custom))
+        assertEquals(CustomJsonHttpMethod.POST, selection.method)
+        // A recreated form starts from one complete persisted profile.
+        assertEquals(freeProfile, WebSearchSettingsSelection().refresh(active()))
+        val request = WebSearchProvider.fromConfig(keyedProfile).buildRequest("query", 3)
+        assertEquals(keyed.defaultEndpointUrl, request.url)
+        assertEquals("keenable-fixture", request.headers["X-API-Key"])
+        assertNull(request.headers["Authorization"])
+    }
+
+    @Test
+    fun keyedProvidersRestoreOnlyTheirOwnEndpointAndAuthorizationHeader() {
+        val prefs = FakeSharedPreferences()
+        val keenable = WebSearchProviderType.KEENABLE
+        val tavily = WebSearchProviderType.TAVILY
+        AgentToolsPrefsStore.updateWebSearchSettings(prefs, keenable, "https://first.example/search", "first-fixture")
+        AgentToolsPrefsStore.updateWebSearchSettings(prefs, tavily, "https://second.example/search", "second-fixture")
+        val selection = WebSearchSettingsSelection()
+        selection.refresh(AgentToolsPrefsStore.load(prefs).toWebSearchProviderConfig())
+        val first = WebSearchProvider.fromConfig(requireNotNull(selection.select(prefs, keenable))).buildRequest("q", 2)
+        val second = WebSearchProvider.fromConfig(requireNotNull(selection.select(prefs, tavily))).buildRequest("q", 2)
+        assertEquals("https://first.example/search", first.url)
+        assertEquals("first-fixture", first.headers["X-API-Key"])
+        assertNull(first.headers["Authorization"])
+        assertEquals("https://second.example/search", second.url)
+        assertEquals("Bearer second-fixture", second.headers["Authorization"])
+        assertNull(second.headers["X-API-Key"])
+        assertEquals(2, prefs.writes)
+    }
+
+    @Test
+    fun searchFieldsCannotRestoreStaleEditsUnderAnotherProviderAfterRotation() {
+        val file = listOf(File("src/main"), File("app/src/main"))
+            .map { File(it, "res/layout/settings_agent_tools.xml") }.first { it.isFile }
+        val elements = DocumentBuilderFactory.newInstance().newDocumentBuilder().parse(file).getElementsByTagName("*")
+        val byId = (0 until elements.length).map { elements.item(it) as org.w3c.dom.Element }
+            .associateBy { it.getAttribute("android:id") }
+        for (field in listOf("et_agent_search_endpoint", "et_agent_search_api_key", "layout_agent_search_api_key")) {
+            assertEquals(field, "false", byId.getValue("@+id/$field").getAttribute("android:saveEnabled"))
+        }
+    }
+
+    @Test
+    fun clearingAnOptionalKeyDoesNotResurrectItOrClearAnotherProvider() {
+        val prefs = FakeSharedPreferences()
+        val first = WebSearchProviderType.SEARXNG
+        val other = WebSearchProviderType.BRAVE
+        AgentToolsPrefsStore.updateWebSearchSettings(prefs, first, "https://first.example", "one")
+        AgentToolsPrefsStore.updateWebSearchSettings(prefs, other, "", "two")
+        AgentToolsPrefsStore.updateWebSearchSettings(prefs, first, "https://first.example", "  ")
+        // A stale unscoped key must not override a saved profile with a cleared key.
+        prefs.edit().putString(AgentToolsPrefsStore.KEY_WEB_SEARCH_API_KEY, "stale").apply()
+        assertNull(AgentToolsPrefsStore.load(prefs).toWebSearchProviderConfig().apiKey)
+        assertFalse(prefs.all.values.contains("one"))
+        assertFalse(prefs.all.values.contains("stale"))
+        assertEquals("two", AgentToolsPrefsStore.loadWebSearchSettings(prefs, other).apiKey)
     }
 
     @Test
