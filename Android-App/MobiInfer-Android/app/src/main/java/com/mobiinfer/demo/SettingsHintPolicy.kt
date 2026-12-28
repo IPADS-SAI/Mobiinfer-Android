@@ -54,8 +54,12 @@ object SettingsHintPolicy {
     fun resolveImageToolHint(isHexagonNpu: Boolean): ImageToolHint =
         if (isHexagonNpu) ImageToolHint.AVAILABLE_NPU else ImageToolHint.UNSUPPORTED_NON_NPU
 
-    fun resolveLocalApiLanWarning(apiKey: String?): LocalApiLanWarningHint =
-        if (apiKey.isNullOrBlank()) LocalApiLanWarningHint.NO_AUTH_KEY else LocalApiLanWarningHint.KEY_PROTECTED
+    fun resolveLocalApiLanWarning(
+        apiKey: CharSequence?,
+        hasConfiguredKey: Boolean = false,
+    ): LocalApiLanWarningHint =
+        if (hasConfiguredKey || !apiKey.isNullOrBlank()) LocalApiLanWarningHint.KEY_PROTECTED
+        else LocalApiLanWarningHint.NO_AUTH_KEY
 
     @StringRes
     fun stringRes(hint: NegativePromptHint): Int = when (hint) {

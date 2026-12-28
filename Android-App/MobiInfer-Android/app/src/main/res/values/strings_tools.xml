@@ -20,6 +20,7 @@
     <string name="agent_tools_search_provider_deepseek">DeepSeek Web Search</string>
     <string name="agent_tools_search_provider_brave">Brave Search</string>
     <string name="agent_tools_search_provider_tavily">Tavily</string>
+    <string name="agent_tools_search_provider_keenable">Keenable</string>
     <string name="agent_tools_search_provider_searxng">SearXNG</string>
     <string name="agent_tools_search_provider_custom">Custom JSON API</string>
     <string name="agent_tools_search_method_label">HTTP method</string>

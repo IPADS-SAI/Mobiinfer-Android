@@ -301,6 +301,98 @@ int main() {
         ggml_free(ctx);
     }
 
+    // 8. TurboQuant TQ4_0 / TQ3_0 KV cache dispatch + SET_ROWS / CPY / HADAMARD+CPY / CONCAT / GET_ROWS contracts
+    opt_fa_select = 2;
+    check(solve_fa_kernel_kv(v81, 16, 2, 256, 256, 1024, 1, GGML_TYPE_TQ4_0, GGML_TYPE_TQ4_0) == HTP_FA_KERNEL_HMX,
+          "v81 16/2 D256 TQ4+TQ4 S=1024 M=1 (Qwen4) -> HMX");
+    check(solve_fa_kernel_kv(v81, 16, 2, 256, 256, 1024, 1, GGML_TYPE_TQ4_0, GGML_TYPE_TQ3_0) == HTP_FA_KERNEL_HMX,
+          "v81 16/2 D256 TQ4+TQ3 S=1024 M=1 (Qwen4) -> HMX");
+    check(solve_fa_kernel_kv(v81, 16, 2, 256, 256, 1024, 1, GGML_TYPE_Q8_0,  GGML_TYPE_TQ3_0) == HTP_FA_KERNEL_HMX,
+          "v81 16/2 D256 Q8+TQ3 S=1024 M=1 -> HMX");
+    check(solve_fa_kernel_kv(v81, 16, 8, 128, 128,  512, 1, GGML_TYPE_TQ4_0, GGML_TYPE_TQ4_0) == HTP_FA_KERNEL_HVX,
+          "v81 16/8 D128 TQ4+TQ4 S=512 M=1 -> HVX");
+    check(solve_fa_kernel_kv(v81, 16, 8, 128, 128,  512, 1, GGML_TYPE_TQ4_0, GGML_TYPE_TQ3_0) == HTP_FA_KERNEL_HVX,
+          "v81 16/8 D128 TQ4+TQ3 S=512 M=1 -> HVX");
+    check(solve_fa_kernel_kv(v81, 16, 8, 128, 128,  512, 1, GGML_TYPE_TQ3_0, GGML_TYPE_TQ3_0) == HTP_FA_KERNEL_HVX,
+          "v81 16/8 D128 TQ3+TQ3 S=512 M=1 -> HVX");
+
+    for (ggml_type tqt : { GGML_TYPE_TQ4_0, GGML_TYPE_TQ3_0 }) {
+        const char * tname = (tqt == GGML_TYPE_TQ4_0) ? "TQ4_0" : "TQ3_0";
+        std::vector<uint8_t> mem(2u * 1024u * 1024u);
+        struct ggml_init_params ip = { mem.size(), mem.data(), true };
+        ggml_context * ctx = ggml_init(ip);
+        uintptr_t addr = 0x30000000ull;
+        auto set_addr = [&](ggml_tensor * t) {
+            if (!t) return;
+            t->data = (void *) addr;
+            addr += (ggml_nbytes(t) + 0x10000ull) & ~0xFFFFull;
+        };
+
+        // SET_ROWS F32 -> TQ4_0 / TQ3_0
+        ggml_tensor * kv_tq  = ggml_new_tensor_2d(ctx, tqt,           512, 64);
+        ggml_tensor * sr_in  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 512, 4);
+        ggml_tensor * sr_idx = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, 4);
+        ggml_tensor * sr_op  = ggml_set_rows(ctx, kv_tq, sr_in, sr_idx);
+        set_addr(kv_tq); set_addr(sr_in); set_addr(sr_idx); set_addr(sr_op);
+        htp_opnode sr_node(HTP_OP_SET_ROWS, sr_op);
+        check(htp_kparams_solve(&v81, sr_node), (std::string("SET_ROWS F32->") + tname + " solves on HTP").c_str());
+
+        // CPY F32 -> TQ4_0 / TQ3_0 + HADAMARD + CPY fusion
+        ggml_tensor * h_mat  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, 256);
+        ggml_tensor * h_in   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 256, 2, 4);
+        ggml_tensor * h_out  = ggml_mul_mat(ctx, h_mat, h_in);
+        ggml_set_op_params_i32(h_out, 1, GGML_HINT_SRC0_IS_HADAMARD);
+        ggml_tensor * tq_dst = ggml_new_tensor_3d(ctx, tqt, 256, 2, 4);
+        ggml_tensor * cpy_op = ggml_cpy(ctx, h_out, tq_dst);
+        set_addr(h_mat); set_addr(h_in); set_addr(h_out); set_addr(tq_dst);
+        cpy_op->data = tq_dst->data;
+        ggml_hexagon_tensor_set_flags(h_out, HTP_TENSOR_FUSEABLE);
+
+        htp_opnode had_node(HTP_OP_HADAMARD, h_out);
+        had_node.inputs  = { h_in };
+        had_node.outputs = { h_out };
+        htp_opnode cpy_node(HTP_OP_CPY, cpy_op);
+        check(htp_kparams_solve(&v81, cpy_node), (std::string("CPY F32->") + tname + " solves on HTP").c_str());
+        check(fuse_hadamard_cpy_f16(&v81, had_node, cpy_node), (std::string("HADAMARD + CPY(F32->") + tname + ") fuses on HTP").c_str());
+        check(had_node.opcode == HTP_OP_CPY && had_node.kparams<htp_copy_kernel_params>()->u.convert.hadamard_n == 256u,
+              (std::string("fused HADAMARD + CPY(F32->") + tname + ") preserves hadamard_n=256").c_str());
+
+        // Same-type contiguous CPY (TQ4_0->TQ4_0, TQ3_0->TQ3_0)
+        ggml_tensor * tq_src2 = ggml_new_tensor_3d(ctx, tqt, 256, 2, 4);
+        ggml_tensor * tq_dst2 = ggml_new_tensor_3d(ctx, tqt, 256, 2, 4);
+        ggml_tensor * cpy_same = ggml_cpy(ctx, tq_src2, tq_dst2);
+        set_addr(tq_src2); set_addr(tq_dst2);
+        cpy_same->data = tq_dst2->data;
+        htp_opnode cpy_same_node(HTP_OP_CPY, cpy_same);
+        check(htp_kparams_solve(&v81, cpy_same_node), (std::string("CPY ") + tname + "->" + tname + " solves on HTP").c_str());
+
+        // CONCAT dim=1
+        ggml_tensor * c0 = ggml_new_tensor_3d(ctx, tqt, 256, 32, 2);
+        ggml_tensor * c1 = ggml_new_tensor_3d(ctx, tqt, 256,  4, 2);
+        ggml_tensor * cc = ggml_concat(ctx, c0, c1, 1);
+        set_addr(c0); set_addr(c1); set_addr(cc);
+        htp_opnode cc_node(HTP_OP_CONCAT, cc);
+        check(htp_kparams_solve(&v81, cc_node), (std::string("CONCAT ") + tname + " dim=1 solves on HTP").c_str());
+
+        // GET_ROWS_HEAD_SPLIT raw pass-through (TQ -> TQ)
+        ggml_tensor * gr_idx = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 32);
+        ggml_tensor * gr_dst = ggml_new_tensor_3d(ctx, tqt, 256, 32, 2);
+        set_addr(gr_idx); set_addr(gr_dst);
+        struct htp_get_rows_kernel_params gr_kp{};
+        check(htp_kparams_solve_get_rows_head_split_f16(&v81, kv_tq, gr_idx, nullptr, gr_dst, &gr_kp) &&
+              gr_kp.kernel_type == (tqt == GGML_TYPE_TQ4_0 ? HTP_GET_ROWS_KERNEL_HEAD_SPLIT_TQ4_0 : HTP_GET_ROWS_KERNEL_HEAD_SPLIT_TQ3_0),
+              (std::string("GET_ROWS_HEAD_SPLIT ") + tname + "->" + tname + " solves on HTP").c_str());
+
+        // GET_ROWS_HEAD_SPLIT dequant (TQ -> F16)
+        ggml_tensor * gr_f16 = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, 256, 32, 2);
+        set_addr(gr_f16);
+        check(htp_kparams_solve_get_rows_head_split_f16(&v81, kv_tq, gr_idx, nullptr, gr_f16, &gr_kp) &&
+              gr_kp.kernel_type == HTP_GET_ROWS_KERNEL_HEAD_SPLIT_F16,
+              (std::string("GET_ROWS_HEAD_SPLIT ") + tname + "->F16 solves on HTP").c_str());
+
+        ggml_free(ctx);
+    }
+
     if (g_failures != 0) {
         std::printf("FAIL: test-fa-dispatch-kparams (%d failures)\n", g_failures);
         return 1;

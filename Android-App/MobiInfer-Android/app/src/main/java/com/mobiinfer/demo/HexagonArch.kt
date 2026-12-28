@@ -22,8 +22,9 @@ enum class HexagonArch(val version: Int, val skelTag: String) {
 
         private data class SocSpec(
             val baseToken: String,
-            val arch: HexagonArch,
+            val arch: HexagonArch?,
             val marketingName: String?,
+            val unsupportedArch: Int? = null,
         ) {
             // Matches exact SMxxxx tokens and suffixed variants (e.g. "SM8850",
             // "SM8850P", "SM8850-AC", "QTI SM8750-AB") without false-matching
@@ -43,12 +44,18 @@ enum class HexagonArch(val version: Int, val skelTag: String) {
             SocSpec("SM7675", V75, null),
             SocSpec("SM7550", V75, null),
             SocSpec("SM8550", V73, "Snapdragon 8 Gen 2"),
-            SocSpec("SM8475", V73, "Snapdragon 8+ Gen 1"),
-            SocSpec("SM8450", V73, "Snapdragon 8 Gen 1"),
+            SocSpec("SM8845", V81, null),
+            // Snapdragon 8 Gen 1 and 8+ Gen 1 use Hexagon v69. They remain
+            // known SoCs for compatibility notices and marketing names, while
+            // fromSocModel deliberately refuses to promote them to v73.
+            SocSpec("SM8350", null, "Snapdragon 888", unsupportedArch = 68),
+            SocSpec("SM8475", null, "Snapdragon 8+ Gen 1", unsupportedArch = 69),
+            SocSpec("SM8450", null, "Snapdragon 8 Gen 1", unsupportedArch = 69),
         )
 
+        private val HTP_BACKEND_PREFIX = Regex("""^(?:Hexagon|HTP[0-9]*)\b""", RegexOption.IGNORE_CASE)
         private val BACKEND_DESC_ARCH_REGEX =
-            Regex("(?<![A-Z0-9])v(73|75|79|81|85)(?![0-9])", RegexOption.IGNORE_CASE)
+            Regex("(?<![A-Z0-9])v([0-9]+)(?![A-Z0-9])", RegexOption.IGNORE_CASE)
 
         fun fromArchVersion(version: Int): HexagonArch? =
             entries.firstOrNull { it.version == version }
@@ -57,11 +64,18 @@ enum class HexagonArch(val version: Int, val skelTag: String) {
          * Extracts the hardware-probed HTP arch from a native backend description
          * string such as `"Hexagon NPU (v81)"`, `"HTP0 (v81)"`, or `"v79"`.
          */
-        fun fromBackendDescription(desc: String): HexagonArch? {
-            if (desc.isBlank()) return null
-            val match = BACKEND_DESC_ARCH_REGEX.find(desc) ?: return null
-            val ver = match.groupValues[1].toIntOrNull() ?: return null
-            return fromArchVersion(ver)
+        fun fromBackendDescription(desc: String): HexagonArch? =
+            archVersionFromBackendDescription(desc)?.let(::fromArchVersion)
+
+        internal fun archVersionFromBackendDescription(desc: String): Int? {
+            val text = desc.trim()
+            // A Vulkan driver or CPU version is not a DSP revision.
+            val match = if (HTP_BACKEND_PREFIX.containsMatchIn(text)) {
+                BACKEND_DESC_ARCH_REGEX.find(text)
+            } else {
+                BACKEND_DESC_ARCH_REGEX.matchEntire(text)
+            }
+            return match?.groupValues?.get(1)?.toIntOrNull()?.takeIf { it > 0 }
         }
 
         /**
@@ -76,8 +90,10 @@ enum class HexagonArch(val version: Int, val skelTag: String) {
          * Resolves the active Hexagon HTP arch, preferring the hardware-probed
          * [backendDescription] when present and falling back to [socModel].
          */
-        fun resolve(backendDescription: String? = null, socModel: String = ""): HexagonArch? =
-            backendDescription?.let(::fromBackendDescription) ?: fromSocModel(socModel)
+        fun resolve(backendDescription: String? = null, socModel: String = ""): HexagonArch? {
+            val probed = archVersionFromBackendDescription(backendDescription.orEmpty())
+            return if (probed != null) fromArchVersion(probed) else fromSocModel(socModel)
+        }
 
         /**
          * Returns the canonical base Snapdragon token (e.g. `"SM8650"`) matched
@@ -85,6 +101,9 @@ enum class HexagonArch(val version: Int, val skelTag: String) {
          */
         internal fun matchBaseSocToken(soc: String): String? =
             findSocMatch(soc)?.first?.baseToken
+
+        internal fun knownUnsupportedSocArch(soc: String): Int? =
+            findSocMatch(soc)?.first?.unsupportedArch
 
         /**
          * Formats a user-facing chip name for [soc]:

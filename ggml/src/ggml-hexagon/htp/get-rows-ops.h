@@ -18,6 +18,8 @@ enum htp_get_rows_kernel_type {
     HTP_GET_ROWS_KERNEL_HEAD_SPLIT_F16,
     HTP_GET_ROWS_KERNEL_HEAD_SPLIT_Q8_0,
     HTP_GET_ROWS_KERNEL_HEAD_SPLIT_Q4_0,
+    HTP_GET_ROWS_KERNEL_HEAD_SPLIT_TQ4_0,
+    HTP_GET_ROWS_KERNEL_HEAD_SPLIT_TQ3_0,
 };
 
 #define HTP_QSA_POOL_MAX_R          16u
@@ -337,8 +339,10 @@ static inline void htp_get_rows_head_split_vtcm_layout_build_ex(
 
     const size_t src0_row_bytes = htp_tensor_get_row_size(src0_type, D * H);
     const size_t head_bytes     = htp_tensor_get_row_size(dst_type, D);
-    const bool   need_dequant   = ((src0_type == HTP_TYPE_Q8_0 || src0_type == HTP_TYPE_Q4_0) && dst_type != src0_type);
-    const bool   raw_quant_out  = (dst_type == HTP_TYPE_Q8_0 || dst_type == HTP_TYPE_Q4_0);
+    const bool   need_dequant   = ((src0_type == HTP_TYPE_Q8_0 || src0_type == HTP_TYPE_Q4_0 ||
+                                    src0_type == HTP_TYPE_TQ4_0 || src0_type == HTP_TYPE_TQ3_0) && dst_type != src0_type);
+    const bool   raw_quant_out  = (dst_type == HTP_TYPE_Q8_0 || dst_type == HTP_TYPE_Q4_0 ||
+                                   dst_type == HTP_TYPE_TQ4_0 || dst_type == HTP_TYPE_TQ3_0);
     const bool   unaligned_head = (head_bytes & 127u) != 0u;
 
     L->m_chunk            = m_chunk;

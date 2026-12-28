@@ -288,6 +288,27 @@ typedef struct {
 static_assert(sizeof(block_tq2_0) == sizeof(ggml_half) + QK_K / 4, "wrong tq2_0 block size/padding");
 
 //
+// TurboQuant KV-cache quantization (Hadamard-rotated Gaussian Lloyd-Max, payload-first 128-elem blocks)
+//
+
+// 4.125 bpw (66 B / 128 vals): qs[j] = code[j] | (code[j+64] << 4), followed by FP16 RMS scale d
+#define QK_TQ4_0 128
+typedef struct {
+    uint8_t   qs[QK_TQ4_0 / 2]; // 64 bytes packed 4-bit sign-magnitude Lloyd-Max codes
+    ggml_half d;                //  2 bytes FP16 RMS scale sigma = sqrt(sum(x^2)/128)
+} block_tq4_0;
+static_assert(sizeof(block_tq4_0) == QK_TQ4_0 / 2 + sizeof(ggml_half), "wrong tq4_0 block size/padding");
+
+// 3.125 bpw (50 B / 128 vals): lo2[32] (2-bit mag) + hi1[16] (1-bit sign) + FP16 RMS scale d
+#define QK_TQ3_0 128
+typedef struct {
+    uint8_t   lo2[QK_TQ3_0 / 4]; // 32 bytes: mag[k] | (mag[k+64]<<2) | (mag[k+32]<<4) | (mag[k+96]<<6)
+    uint8_t   hi1[QK_TQ3_0 / 8]; // 16 bytes: sign bits in vlut16 interleaved order (2*j->j, 2*j+1->j+64)
+    ggml_half d;                 //  2 bytes FP16 RMS scale sigma = sqrt(sum(x^2)/128)
+} block_tq3_0;
+static_assert(sizeof(block_tq3_0) == 3 * QK_TQ3_0 / 8 + sizeof(ggml_half), "wrong tq3_0 block size/padding");
+
+//
 // Super-block quantization structures
 //
 

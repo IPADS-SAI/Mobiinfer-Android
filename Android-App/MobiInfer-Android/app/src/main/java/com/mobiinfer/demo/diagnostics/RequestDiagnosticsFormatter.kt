@@ -107,6 +107,9 @@ object RequestDiagnosticsFormatter {
             slotResetForced = root["slot_reset_forced"].asBooleanOrDefault(false),
             slotResetReason = root["slot_reset_reason"].asEnumOrDefault("none"),
             kvSnapshot = kvSnapshot,
+            kvTypeK = root["kv_type_k"].asOptionalEnumOrNull(),
+            kvTypeV = root["kv_type_v"].asOptionalEnumOrNull(),
+            pressureTier = root["pressure_tier"].asIntOrDefault(0).coerceAtLeast(0),
         )
     }
 
@@ -199,6 +202,9 @@ object RequestDiagnosticsFormatter {
             slotResetReason = sanitizeToken(serverDiag?.slotResetReason ?: "none", "none"),
             kvSnapshot = kvSnapshot,
             lifecycle = lifecycle,
+            kvTypeK = serverDiag?.kvTypeK,
+            kvTypeV = serverDiag?.kvTypeV,
+            pressureTier = (serverDiag?.pressureTier ?: 0).coerceAtLeast(0),
         )
     }
 
@@ -326,5 +332,12 @@ object RequestDiagnosticsFormatter {
     private fun Any?.asEnumOrDefault(default: String): String {
         val s = (this as? String)?.trim().orEmpty()
         return if (s.isEmpty()) default else sanitizeToken(s, default)
+    }
+
+    private fun Any?.asOptionalEnumOrNull(): String? {
+        val s = (this as? String)?.trim().orEmpty()
+        if (s.isEmpty()) return null
+        val sanitized = sanitizeToken(s, "")
+        return sanitized.ifEmpty { null }
     }
 }

@@ -14,6 +14,7 @@
 #include "hex-utils.h"
 #include "hvx-copy.h"
 #include "hvx-quant.h"
+#include "hvx-turboquant.h"
 
 #define GGML_COMMON_DECL_C
 #include "ggml-common.h"
@@ -189,6 +190,12 @@ SET_ROWS_THREAD_DMA_FN(q8_0, int64_t, { hvx_quantize_row_q8_0_f32(dst_spad, (con
 
 SET_ROWS_THREAD_DMA_FN(q4_0, int32_t, { hvx_quantize_row_q4_0_f32(dst_spad, (const float *)src_spad, ne00); })
 SET_ROWS_THREAD_DMA_FN(q4_0, int64_t, { hvx_quantize_row_q4_0_f32(dst_spad, (const float *)src_spad, ne00); })
+
+SET_ROWS_THREAD_DMA_FN(tq4_0, int32_t, { hvx_quantize_row_tq4_0_f32(dst_spad, (const float *)src_spad, ne00); })
+SET_ROWS_THREAD_DMA_FN(tq4_0, int64_t, { hvx_quantize_row_tq4_0_f32(dst_spad, (const float *)src_spad, ne00); })
+
+SET_ROWS_THREAD_DMA_FN(tq3_0, int32_t, { hvx_quantize_row_tq3_0_f32(dst_spad, (const float *)src_spad, ne00); })
+SET_ROWS_THREAD_DMA_FN(tq3_0, int64_t, { hvx_quantize_row_tq3_0_f32(dst_spad, (const float *)src_spad, ne00); })
 
 // Fast bulk VTCM-DMA path for scalar-element rows (ne00 == 1, e.g. sparse attention top-k masks).
 // Replaces millions of 2B/4B DMA descriptors with 3 bulk 1D DMAs per ci02 row (works with DMA64).
@@ -427,6 +434,14 @@ int op_set_rows(struct htp_ops_context * octx) {
         case HTP_TYPE_Q4_0:
             if (ne00 < 32u || (ne00 & 31u) != 0u) return HTP_STATUS_NO_SUPPORT;
             q_func = is_i32 ? set_rows_thread_dma_q4_0_int32_t : set_rows_thread_dma_q4_0_int64_t;
+            break;
+        case HTP_TYPE_TQ4_0:
+            if (ne00 < 128u || (ne00 & 127u) != 0u) return HTP_STATUS_NO_SUPPORT;
+            q_func = is_i32 ? set_rows_thread_dma_tq4_0_int32_t : set_rows_thread_dma_tq4_0_int64_t;
+            break;
+        case HTP_TYPE_TQ3_0:
+            if (ne00 < 128u || (ne00 & 127u) != 0u) return HTP_STATUS_NO_SUPPORT;
+            q_func = is_i32 ? set_rows_thread_dma_tq3_0_int32_t : set_rows_thread_dma_tq3_0_int64_t;
             break;
         default:            return HTP_STATUS_NO_SUPPORT;
     }

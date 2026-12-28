@@ -1,6 +1,7 @@
 package com.mobiinfer.demo
 
 import android.graphics.Bitmap
+import com.mobiinfer.demo.diagnostics.MessageDiagnosticsSnapshot
 
 sealed class ChatMessage {
     abstract val id: Long
@@ -54,7 +55,10 @@ sealed class ChatMessage {
         // Subtle collapsible tool-call chip shown only when optional v0.6 agent
         // tools executed during this turn. Null when all tools are off.
         val toolSummary: String? = null,
-        val toolDetails: String? = null
+        val toolDetails: String? = null,
+        // Per-message memory / KV / n_ctx diagnostics snapshot rendered as the
+        // always-on expandable 2nd metrics line on completed assistant turns.
+        val diagnostics: MessageDiagnosticsSnapshot? = null,
     ) : ChatMessage()
 
     /**
@@ -118,5 +122,10 @@ data class InferenceMetrics(
     val imageProcessingMs: Long?,
     val prefillTokensPerSecond: Double?,
     val decodeTokensPerSecond: Double?,
-    val totalMs: Long
+    val totalMs: Long,
+    val prefillTokens: Int? = null,
+    val decodeTokens: Int? = null,
+    val contextUsedTokens: Int? = null,
+    val contextLimitTokens: Int? = null,
+    val contextFoldSavedTokens: Int? = null,
 )

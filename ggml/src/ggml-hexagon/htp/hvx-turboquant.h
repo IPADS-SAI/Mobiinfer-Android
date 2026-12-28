@@ -1455,4 +1455,243 @@ static __attribute__((noinline, unused)) float hvx_tq4_qjl_dot_f16(
     return mse_dot + hvx_tq_qjl_dot_f16(q_qjl, qjl1_in, gamma_pi_u16, n);
 }
 
+// ============================================================================
+// 6. GGML Block-128 KV-Cache Kernels (GGML_TYPE_TQ4_0 = 66B/128, TQ3_0 = 50B/128)
+//    Exact bit-for-bit parity with quantize_row_tq{4,3}_0_ref / dequantize_row_tq{4,3}_0.
+//    Used by FlashAttention (HVX/HMX/QSA), SET_ROWS, ROPE+SET_ROWS, CPY, GET_ROWS.
+// ============================================================================
+
+// Inline decode of one block_tq4_0 (66 B: qs[0..63] + d[64..65]) in bytes [0..65] of v0.
+static inline void hvx_tq4_dequant_blk128_vec(
+        HVX_Vector v0, HVX_Vector vlut, HVX_Vector ctrl_s32, HVX_Vector mask_0f,
+        HVX_Vector * out0, HVX_Vector * out1) {
+    const HVX_Vector     sc = Q6_V_vdelta_VV(v0, ctrl_s32);
+    const HVX_VectorPair sh = Q6_W_vshuff_VVR(Q6_Vub_vlsr_VubR(v0, 4), Q6_V_vand_VV(v0, mask_0f), -1);
+    const HVX_VectorPair p  = Q6_Wh_vlut16_VbVhR(Q6_V_lo_W(sh), vlut, 0);
+    *out0 = hvx_vec_mul_f16_f16(Q6_V_lo_W(p), sc);
+    *out1 = hvx_vec_mul_f16_f16(Q6_V_hi_W(p), sc);
+}
+
+// Inline decode of one block_tq3_0 (50 B: lo2[0..31] + hi1[32..47] + d[48..49]) in bytes [0..49] of v0.
+static inline void hvx_tq3_dequant_blk128_vec(
+        HVX_Vector v0, HVX_Vector vlut, HVX_Vector ctrl_s24, HVX_Vector ctrl_rep8, HVX_Vector v_bit8,
+        HVX_Vector * out0, HVX_Vector * out1) {
+    const HVX_Vector     sc    = Q6_V_vdelta_VV(v0, ctrl_s24);
+    const HVX_Vector     lo_0  = hvx_tq_unpack_2bit_128(v0);
+    const HVX_Vector     v_rep = Q6_V_vdelta_VV(Q6_V_vror_VR(v0, 32), ctrl_rep8);
+    const HVX_Vector     idx0  = Q6_V_vandor_VQR(lo_0,
+        Q6_Q_vcmp_eq_VbVb(Q6_V_vand_VV(v_rep, v_bit8), v_bit8), 0x04040404);
+    const HVX_VectorPair p     = Q6_Wh_vlut16_VbVhR(idx0, vlut, 0);
+    *out0 = hvx_vec_mul_f16_f16(Q6_V_lo_W(p), sc);
+    *out1 = hvx_vec_mul_f16_f16(Q6_V_hi_W(p), sc);
+}
+
+// Quantize F32 row (n % 128 == 0) into contiguous GGML block_tq4_0 blocks (66 B / 128 elems).
+static __attribute__((noinline, unused)) void hvx_quantize_row_tq4_0_f32(
+        uint8_t * restrict dst, const float * restrict src, uint32_t n) {
+    assert((n & 127u) == 0u && n >= 128u);
+    const uint32_t nb = n >> 7;
+    for (uint32_t b = 0u; b < nb; ++b) {
+        hvx_tq4_quantize_row_f32(dst + (size_t) b * sizeof(block_tq4_0), src + (size_t) b * 128u, 128u);
+    }
+}
+
+// Quantize F32 row (n % 128 == 0) into contiguous GGML block_tq3_0 blocks (50 B / 128 elems).
+static __attribute__((noinline, unused)) void hvx_quantize_row_tq3_0_f32(
+        uint8_t * restrict dst, const float * restrict src, uint32_t n) {
+    assert((n & 127u) == 0u && n >= 128u);
+    const uint32_t nb = n >> 7;
+    for (uint32_t b = 0u; b < nb; ++b) {
+        hvx_tq3_quantize_row_f32(dst + (size_t) b * sizeof(block_tq3_0), src + (size_t) b * 128u, 128u);
+    }
+}
+
+// In-place VTCM multi-row dequantizer: GGML block_tq4_0 -> FP16 (row_stride >= 2*n, 128B aligned).
+static __attribute__((noinline, unused)) void hvx_dequantize_block_tq4_0_f16(
+        uint8_t * base, size_t row_stride, uint32_t nrows, uint32_t n) {
+    assert((((uintptr_t) base) & 127u) == 0u);
+    assert((row_stride & 127u) == 0u);
+    assert((n & 127u) == 0u && n >= 128u);
+
+    const HVX_Vector vlut     = hvx_vmem(hvx_tq4_lloyd_fp16_lut);
+    const HVX_Vector ctrl_s32 = hvx_vmem(hvx_tq_ctrl_splat_h32);
+    const HVX_Vector mask_0f  = Q6_Vb_vsplat_R(0x0F);
+
+    if (n == 256u) {
+        uint32_t r = 0u;
+        for (; r + 1u < nrows; r += 2u) {
+            HVX_Vector * p0 = (HVX_Vector *) (base + (size_t) r * row_stride);
+            HVX_Vector * p1 = (HVX_Vector *) (base + (size_t) (r + 1u) * row_stride);
+            const HVX_Vector w0a = p0[0], w1a = p0[1];
+            const HVX_Vector w0b = p1[0], w1b = p1[1];
+            HVX_Vector a0, a1, b0, b1;
+            hvx_tq4_dequant_blk128_vec(w0a, vlut, ctrl_s32, mask_0f, &a0, &a1);
+            hvx_tq4_dequant_blk128_vec(w0b, vlut, ctrl_s32, mask_0f, &b0, &b1);
+            p0[0] = a0; p0[1] = a1;
+            p1[0] = b0; p1[1] = b1;
+            hvx_tq4_dequant_blk128_vec(Q6_V_valign_VVR(w1a, w0a, 66), vlut, ctrl_s32, mask_0f, &a0, &a1);
+            hvx_tq4_dequant_blk128_vec(Q6_V_valign_VVR(w1b, w0b, 66), vlut, ctrl_s32, mask_0f, &b0, &b1);
+            p0[2] = a0; p0[3] = a1;
+            p1[2] = b0; p1[3] = b1;
+        }
+        if (r < nrows) {
+            HVX_Vector * p0 = (HVX_Vector *) (base + (size_t) r * row_stride);
+            const HVX_Vector w0 = p0[0], w1 = p0[1];
+            HVX_Vector a0, a1, b0, b1;
+            hvx_tq4_dequant_blk128_vec(w0, vlut, ctrl_s32, mask_0f, &a0, &a1);
+            hvx_tq4_dequant_blk128_vec(Q6_V_valign_VVR(w1, w0, 66), vlut, ctrl_s32, mask_0f, &b0, &b1);
+            p0[0] = a0; p0[1] = a1; p0[2] = b0; p0[3] = b1;
+        }
+        return;
+    }
+
+    if (n == 128u) {
+        uint32_t r = 0u;
+        for (; r + 1u < nrows; r += 2u) {
+            HVX_Vector * p0 = (HVX_Vector *) (base + (size_t) r * row_stride);
+            HVX_Vector * p1 = (HVX_Vector *) (base + (size_t) (r + 1u) * row_stride);
+            const HVX_Vector w0a = p0[0];
+            const HVX_Vector w0b = p1[0];
+            HVX_Vector a0, a1, b0, b1;
+            hvx_tq4_dequant_blk128_vec(w0a, vlut, ctrl_s32, mask_0f, &a0, &a1);
+            hvx_tq4_dequant_blk128_vec(w0b, vlut, ctrl_s32, mask_0f, &b0, &b1);
+            p0[0] = a0; p0[1] = a1;
+            p1[0] = b0; p1[1] = b1;
+        }
+        if (r < nrows) {
+            HVX_Vector * p0 = (HVX_Vector *) (base + (size_t) r * row_stride);
+            HVX_Vector a0, a1;
+            hvx_tq4_dequant_blk128_vec(p0[0], vlut, ctrl_s32, mask_0f, &a0, &a1);
+            p0[0] = a0; p0[1] = a1;
+        }
+        return;
+    }
+
+    // General n = 128 * nb (nb >= 3): iterate backwards so in-place writes never overlap unread blocks.
+    const int nb = (int) (n >> 7);
+    for (uint32_t r = 0u; r < nrows; ++r) {
+        uint8_t *    row = base + (size_t) r * row_stride;
+        HVX_Vector * dst = (HVX_Vector *) row;
+        for (int b = nb - 1; b >= 0; --b) {
+            const HVX_Vector v0 = *(const HVX_UVector *) (row + (size_t) b * sizeof(block_tq4_0));
+            HVX_Vector a0, a1;
+            hvx_tq4_dequant_blk128_vec(v0, vlut, ctrl_s32, mask_0f, &a0, &a1);
+            dst[2 * b + 0] = a0;
+            dst[2 * b + 1] = a1;
+        }
+    }
+}
+
+// In-place VTCM multi-row dequantizer: GGML block_tq3_0 -> FP16 (row_stride >= 2*n, 128B aligned).
+// For BOTH n=128 (50 B) and n=256 (100 B), each row is decoded from ONE SINGLE aligned 128B HVX load!
+static __attribute__((noinline, unused)) void hvx_dequantize_block_tq3_0_f16(
+        uint8_t * base, size_t row_stride, uint32_t nrows, uint32_t n) {
+    assert((((uintptr_t) base) & 127u) == 0u);
+    assert((row_stride & 127u) == 0u);
+    assert((n & 127u) == 0u && n >= 128u);
+
+    const HVX_Vector vlut      = hvx_vmem(hvx_tq3_lloyd_fp16_lut);
+    const HVX_Vector ctrl_s24  = hvx_vmem(hvx_tq_ctrl_splat_h24);
+    const HVX_Vector ctrl_rep8 = hvx_vmem(hvx_tq_ctrl_rep8);
+    const HVX_Vector v_bit8    = hvx_vmem(hvx_tq_bit8_mask);
+
+    if (n == 256u) {
+        for (uint32_t r = 0u; r < nrows; ++r) {
+            HVX_Vector *     p0 = (HVX_Vector *) (base + (size_t) r * row_stride);
+            const HVX_Vector w0 = p0[0];
+            HVX_Vector a0, a1, b0, b1;
+            hvx_tq3_dequant_blk128_vec(w0, vlut, ctrl_s24, ctrl_rep8, v_bit8, &a0, &a1);
+            hvx_tq3_dequant_blk128_vec(Q6_V_vror_VR(w0, 50), vlut, ctrl_s24, ctrl_rep8, v_bit8, &b0, &b1);
+            p0[0] = a0; p0[1] = a1; p0[2] = b0; p0[3] = b1;
+        }
+        return;
+    }
+
+    if (n == 128u) {
+        for (uint32_t r = 0u; r < nrows; ++r) {
+            HVX_Vector *     p0 = (HVX_Vector *) (base + (size_t) r * row_stride);
+            const HVX_Vector w0 = p0[0];
+            HVX_Vector a0, a1;
+            hvx_tq3_dequant_blk128_vec(w0, vlut, ctrl_s24, ctrl_rep8, v_bit8, &a0, &a1);
+            p0[0] = a0; p0[1] = a1;
+        }
+        return;
+    }
+
+    // General n = 128 * nb (nb >= 3): iterate backwards so in-place writes never overlap unread blocks.
+    const int nb = (int) (n >> 7);
+    for (uint32_t r = 0u; r < nrows; ++r) {
+        uint8_t *    row = base + (size_t) r * row_stride;
+        HVX_Vector * dst = (HVX_Vector *) row;
+        for (int b = nb - 1; b >= 0; --b) {
+            const HVX_Vector v0 = *(const HVX_UVector *) (row + (size_t) b * sizeof(block_tq3_0));
+            HVX_Vector a0, a1;
+            hvx_tq3_dequant_blk128_vec(v0, vlut, ctrl_s24, ctrl_rep8, v_bit8, &a0, &a1);
+            dst[2 * b + 0] = a0;
+            dst[2 * b + 1] = a1;
+        }
+    }
+}
+
+// Flat row dequantizer: GGML block_tq4_0 -> F32 (bounds-safe tail copy for arbitrary src buffers).
+static __attribute__((noinline, unused)) void hvx_dequantize_row_flat_tq4_0_f32(
+        float * restrict dst_ptr, const void * restrict src_ptr, uint32_t n) {
+    assert((n & 127u) == 0u && n >= 128u);
+    const uint8_t *  src      = (const uint8_t *) src_ptr;
+    const uint32_t   nb       = n >> 7;
+    const HVX_Vector vlut     = hvx_vmem(hvx_tq4_lloyd_fp16_lut);
+    const HVX_Vector ctrl_s32 = hvx_vmem(hvx_tq_ctrl_splat_h32);
+    const HVX_Vector mask_0f  = Q6_Vb_vsplat_R(0x0F);
+
+    for (uint32_t b = 0u; b < nb; ++b) {
+        HVX_Vector v0;
+        if ((nb - b) * sizeof(block_tq4_0) >= 128u) {
+            v0 = *(const HVX_UVector *) (src + (size_t) b * sizeof(block_tq4_0));
+        } else {
+            uint8_t tmp[128] __attribute__((aligned(128)));
+            memcpy(tmp, src + (size_t) b * sizeof(block_tq4_0), sizeof(block_tq4_0));
+            v0 = *(const HVX_Vector *) tmp;
+        }
+        HVX_Vector h0, h1;
+        hvx_tq4_dequant_blk128_vec(v0, vlut, ctrl_s32, mask_0f, &h0, &h1);
+        const HVX_VectorPair f01 = hvx_vec_f16_to_f32(h0);
+        const HVX_VectorPair f23 = hvx_vec_f16_to_f32(h1);
+        *(HVX_UVector *) (dst_ptr + (size_t) b * 128u +  0u) = Q6_V_lo_W(f01);
+        *(HVX_UVector *) (dst_ptr + (size_t) b * 128u + 32u) = Q6_V_hi_W(f01);
+        *(HVX_UVector *) (dst_ptr + (size_t) b * 128u + 64u) = Q6_V_lo_W(f23);
+        *(HVX_UVector *) (dst_ptr + (size_t) b * 128u + 96u) = Q6_V_hi_W(f23);
+    }
+}
+
+// Flat row dequantizer: GGML block_tq3_0 -> F32 (bounds-safe tail copy for arbitrary src buffers).
+static __attribute__((noinline, unused)) void hvx_dequantize_row_flat_tq3_0_f32(
+        float * restrict dst_ptr, const void * restrict src_ptr, uint32_t n) {
+    assert((n & 127u) == 0u && n >= 128u);
+    const uint8_t *  src       = (const uint8_t *) src_ptr;
+    const uint32_t   nb        = n >> 7;
+    const HVX_Vector vlut      = hvx_vmem(hvx_tq3_lloyd_fp16_lut);
+    const HVX_Vector ctrl_s24  = hvx_vmem(hvx_tq_ctrl_splat_h24);
+    const HVX_Vector ctrl_rep8 = hvx_vmem(hvx_tq_ctrl_rep8);
+    const HVX_Vector v_bit8    = hvx_vmem(hvx_tq_bit8_mask);
+
+    for (uint32_t b = 0u; b < nb; ++b) {
+        HVX_Vector v0;
+        if ((nb - b) * sizeof(block_tq3_0) >= 128u) {
+            v0 = *(const HVX_UVector *) (src + (size_t) b * sizeof(block_tq3_0));
+        } else {
+            uint8_t tmp[128] __attribute__((aligned(128)));
+            memcpy(tmp, src + (size_t) b * sizeof(block_tq3_0), sizeof(block_tq3_0));
+            v0 = *(const HVX_Vector *) tmp;
+        }
+        HVX_Vector h0, h1;
+        hvx_tq3_dequant_blk128_vec(v0, vlut, ctrl_s24, ctrl_rep8, v_bit8, &h0, &h1);
+        const HVX_VectorPair f01 = hvx_vec_f16_to_f32(h0);
+        const HVX_VectorPair f23 = hvx_vec_f16_to_f32(h1);
+        *(HVX_UVector *) (dst_ptr + (size_t) b * 128u +  0u) = Q6_V_lo_W(f01);
+        *(HVX_UVector *) (dst_ptr + (size_t) b * 128u + 32u) = Q6_V_hi_W(f01);
+        *(HVX_UVector *) (dst_ptr + (size_t) b * 128u + 64u) = Q6_V_lo_W(f23);
+        *(HVX_UVector *) (dst_ptr + (size_t) b * 128u + 96u) = Q6_V_hi_W(f23);
+    }
+}
+
 #endif // HVX_TURBOQUANT_H

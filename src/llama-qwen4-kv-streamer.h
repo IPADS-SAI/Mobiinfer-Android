@@ -122,8 +122,8 @@ public:
     struct config {
         uint32_t    n_fa_layers        = 10;
         uint32_t    n_ctx_max          = 16384;
-        uint32_t    k_row_bytes        = 1024;  // e.g., 512 elems: 1024B (F16), 544B (Q8_0), or 288B (Q4_0)
-        uint32_t    v_row_bytes        = 1024;  // supports asymmetric K/V (e.g. K8V4: K=544B, V=288B)
+        uint32_t    k_row_bytes        = 1024;  // e.g., 512 elems: 1024B (F16), 544B (Q8_0), 288B (Q4_0), 264B (TQ4_0), 200B (TQ3_0)
+        uint32_t    v_row_bytes        = 1024;  // supports asymmetric K/V (e.g. K8V4, TQ4+TQ3, Q8+TQ4, Q8+TQ3)
         uint32_t    idx_row_bytes      = 256;   // 0 if indexer_k stays resident in HTP RAM
         uint32_t    n_slots            = 2;     // double-buffered staging slots (2 of 10 layers -> -80% KV RAM)
         uint32_t    staging_cap_tokens = 0;     // 0 = n_ctx_max; >0 bounds initial host staging RAM for paged KV
@@ -132,7 +132,7 @@ public:
         uint32_t    n_io_threads       = 0;     // 0 = auto (LLAMA_KV_OFFLOAD_IO_THREADS or default 6)
         int         o_direct           = -1;    // -1 = auto (LLAMA_KV_OFFLOAD_O_DIRECT or probe-on), 0 = off, 1 = on
         int         interleave_kv      = -1;    // -1 = auto (LLAMA_KV_OFFLOAD_INTERLEAVE_KV or default on), 0 = split, 1 = interleaved
-        uint32_t    block_tokens       = 64;    // tokens per interleaved K+V block (64 -> exact 4 KiB aligned on Qwen4 F16/Q8_0/K8V4/Q4_0)
+        uint32_t    block_tokens       = 64;    // tokens per interleaved K+V block (4 KiB-aligned on disk across F16/Q8_0/Q4_0/TQ4_0/TQ3_0)
         uint32_t    io_chunk_kb        = 0;     // 0 = auto (LLAMA_KV_OFFLOAD_CHUNK_KB or default 1024 KiB)
         // Bounded RAM LRU cache for hot 64-token QSA blocks (kQsaCacheBytesAuto = consult LLAMA_QWEN4_KV_QSA_CACHE_MB, default 0; 0 = disabled):
         size_t      qsa_block_cache_bytes = kQsaCacheBytesAuto;

@@ -46,6 +46,8 @@ enum htp_data_type {
     HTP_TYPE_IQ2_NL_G16 = 45,
     HTP_TYPE_IQ3_NL_G16 = 46,
     HTP_TYPE_IQ5_NL_G16 = 47,
+    HTP_TYPE_TQ4_0      = 48,
+    HTP_TYPE_TQ3_0      = 49,
 
     HTP_TYPE_INVALID
 };
