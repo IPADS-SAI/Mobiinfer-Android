@@ -49,8 +49,9 @@ class CpuFeaturesTest {
     }
 
     @Test
-    fun armv80HwcapBitsRejectMissingDotprodFp16I8mmAndBf16() {
-        val features = CpuFeatures.featuresFromHwcap(1L shl 7, 0L)
+    fun armv80NativeMaskRejectsMissingDotprodFp16I8mmAndBf16() {
+        val features = CpuFeatures.featuresFromNativeMask(1L)
+        assertEquals(setOf("crc32"), features)
         assertFalse(CpuFeatures.supportsImageGenCpu(features))
         assertTrue(CpuFeatures.missingImageGenCpuFeatures(features).contains("asimddp"))
         assertTrue(CpuFeatures.missingImageGenCpuFeatures(features).contains("fphp"))
@@ -60,13 +61,34 @@ class CpuFeaturesTest {
     }
 
     @Test
-    fun fullHwcapFeatureSetMapsToImageGenRequirements() {
-        val hwcap = (1L shl 7) or (1L shl 8) or (1L shl 9) or
-            (1L shl 10) or (1L shl 12) or (1L shl 20)
-        val hwcap2 = (1L shl 13) or (1L shl 14)
-        val features = CpuFeatures.featuresFromHwcap(hwcap, hwcap2)
+    fun fullNativeMaskMapsToImageGenRequirements() {
+        val features = CpuFeatures.featuresFromNativeMask(0xffL)
         assertTrue(CpuFeatures.supportsImageGenCpu(features))
         assertEquals(emptyList<String>(), CpuFeatures.missingImageGenCpuFeatures(features))
+    }
+
+    @Test
+    fun standaloneProbeSelectsV86BeforeGgmlLoadsWithoutReadingProc() {
+        val calls = mutableListOf<String>()
+        val features = requireNotNull(CpuFeatures.readFeatures(
+            loadLibrary = { calls += it },
+            nativeMask = { calls += "getauxval"; 0xc0L },
+            cpuInfo = { error("successful native probe must skip cpuinfo") },
+        ))
+        assertEquals(setOf("i8mm", "bf16"), features)
+        CpuFeatures.preloadGgmlCpuVariant(CpuFeatures.bestGgmlCpuVariant(features), { calls += it })
+        assertEquals(listOf("mobi_cpu_probe", "getauxval", "ggml-cpu-v86"), calls)
+    }
+
+    @Test
+    fun missingProbeLibraryFallsBackToCpuInfo() {
+        val features = CpuFeatures.readFeatures(
+            loadLibrary = { throw UnsatisfiedLinkError("missing probe") },
+            nativeMask = { error("must not call unloaded native code") },
+            cpuInfo = { snapdragonV82CpuInfo },
+        )
+        assertEquals(CpuFeatures.parseFeatures(snapdragonV82CpuInfo), features)
+        assertNull(CpuFeatures.bestGgmlCpuVariant(requireNotNull(features)))
     }
 
     @Test
@@ -91,8 +113,9 @@ class CpuFeaturesTest {
         val parsed = CpuFeatures.parseFeatures(x86CpuInfo)
         assertTrue(parsed.isEmpty())
         assertFalse(CpuFeatures.supportsImageGenCpu(parsed))
-        // Pre-dlopen check defers to authoritative native getauxval(AT_HWCAP) when /proc/cpuinfo has no Features.
-        assertNull(CpuFeatures.imageGenCpuUnsupportedReason(parsed))
+        val unavailable = CpuFeatures.readFeatures({}, { -1L }, { x86CpuInfo })
+        assertNull(unavailable)
+        assertNull(CpuFeatures.imageGenCpuUnsupportedReason(unavailable))
         assertTrue(CpuFeatures.parseFeatures("Features\t:   \n").isEmpty())
     }
 
@@ -149,20 +172,18 @@ class CpuFeaturesTest {
     }
 
     @Test
-    fun ttsEnginePreloadsGgmlCpuBeforeLoadingMobiinfer() {
-        val ttsFile = listOf(
-            File("src/main/java/com/mobiinfer/demo/TtsEngine.kt"),
-            File("app/src/main/java/com/mobiinfer/demo/TtsEngine.kt"),
-        ).firstOrNull { it.isFile }
-            ?: error("Unable to locate TtsEngine.kt from ${File(".").absolutePath}")
-        val src = ttsFile.readText()
-        val preloadIdx = src.indexOf("CpuFeatures.preloadBestGgmlCpu()")
-        val loadIdx = src.indexOf("""System.loadLibrary("mobiinfer")""")
-        assertTrue("TtsEngine must call CpuFeatures.preloadBestGgmlCpu()", preloadIdx >= 0)
-        assertTrue("TtsEngine must load mobiinfer", loadIdx >= 0)
-        assertTrue(
-            "TtsEngine must preload ggml-cpu BEFORE System.loadLibrary(\"mobiinfer\")",
-            preloadIdx < loadIdx,
+    fun engineEntrypointsPreloadGgmlCpuBeforeLoadingMobiinfer() {
+        val engines = listOf(
+            "LlamaEngine" to """System.loadLibrary("mobiinfer")""",
+            "TtsEngine" to """System.loadLibrary("mobiinfer")""",
+            "ImageEngine" to "nativeInitEx(",
         )
+        for ((engine, load) in engines) {
+            val path = "src/main/java/com/mobiinfer/demo/$engine.kt"
+            val src = listOf(File(path), File("app/$path")).first { it.isFile }.readText()
+            val preloadIdx = src.indexOf("CpuFeatures.preloadBestGgmlCpu()")
+            val loadIdx = src.lastIndexOf(load)
+            assertTrue("$engine must preload ggml-cpu before $load", preloadIdx in 0 until loadIdx)
+        }
     }
 }

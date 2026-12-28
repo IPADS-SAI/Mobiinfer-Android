@@ -3,6 +3,7 @@
 #include <cstdint>
 
 #if defined(__aarch64__) && (defined(__linux__) || defined(__ANDROID__))
+#include <cerrno>
 #include <sys/auxv.h>
 #endif
 
@@ -62,7 +63,11 @@ constexpr uint64_t arm64_cpu_features_to_mask(const Arm64CpuFeatures & f) {
 
 inline int64_t probe_arm64_cpu_feature_mask() {
 #if defined(__aarch64__) && (defined(__linux__) || defined(__ANDROID__))
+    errno = 0;
     const uint64_t hwcap = static_cast<uint64_t>(getauxval(AT_HWCAP));
+    if (hwcap == 0 && errno != 0) {
+        return -1;
+    }
 #ifdef AT_HWCAP2
     const uint64_t hwcap2 = static_cast<uint64_t>(getauxval(AT_HWCAP2));
 #else

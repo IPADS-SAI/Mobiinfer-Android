@@ -35,7 +35,7 @@ internal inline fun imageNativeInitError(unavailable: () -> String, initNative: 
 
 /**
  * Runs ImageGen native initialization behind a two-stage ARM64 CPU capability gate:
- * 1. Pre-`dlopen` check against `/proc/cpuinfo` so unsupported CPUs fail cleanly
+ * 1. Check the standalone ARM64 probe (with a `/proc/cpuinfo` fallback)
  *    before `System.loadLibrary("imagegen")` is even attempted.
  * 2. Authoritative post-`dlopen` kernel `getauxval(AT_HWCAP)` check inside
  *    baseline-compiled `libimagegen.so` before runtime setup or `sdcpp` init.
@@ -646,6 +646,10 @@ class ImageEngine private constructor(
                 moeMode == MOE_MODE_REQUIRED ||
                 (moeMode == MOE_MODE_AUTO && !moeManifestPath.isNullOrBlank())
             val ok = if (useExtInit) {
+                // The MoE provider can dlopen libmobiinfer.so before either chat or TTS starts.
+                if (moeMode != MOE_MODE_OFF && !moeManifestPath.isNullOrEmpty()) {
+                    CpuFeatures.preloadBestGgmlCpu()
+                }
                 nativeInitEx(
                     diffusionModelPath, llmPath ?: "", vaePath ?: "",
                     tokenizerPath ?: "", connectorsPath ?: "",
