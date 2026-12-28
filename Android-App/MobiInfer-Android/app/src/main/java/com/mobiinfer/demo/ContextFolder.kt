@@ -362,11 +362,15 @@ object ContextFolder {
      */
     internal fun isToolObservationMessage(msg: LocalServerChatClient.ChatMessage): Boolean = when (msg) {
         is LocalServerChatClient.ChatMessage.Tool -> true
-        is LocalServerChatClient.ChatMessage.User ->
-            msg.imageDataUris.isEmpty() && (
-                msg.text.contains(TOOL_RESPONSE_TAG_OPEN, ignoreCase = true) ||
-                    msg.text.contains(UNTRUSTED_OPEN_PREFIX, ignoreCase = true)
-                )
+        is LocalServerChatClient.ChatMessage.User -> {
+            if (msg.imageDataUris.isNotEmpty()) {
+                false
+            } else {
+                val trimmed = msg.text.trimStart()
+                trimmed.startsWith(TOOL_RESPONSE_TAG_OPEN, ignoreCase = true) ||
+                    trimmed.startsWith(UNTRUSTED_OPEN_PREFIX, ignoreCase = true)
+            }
+        }
         else -> false
     }
 
@@ -420,9 +424,9 @@ object ContextFolder {
         return when (msg) {
             is LocalServerChatClient.ChatMessage.Tool -> {
                 if (msg.content.length < policy.minFoldableToolChars) return msg
-                val compacted = compactToolMessageText(
-                    rawText = msg.content,
-                    defaultToolName = msg.name ?: "tool",
+                val compacted = compactPossiblyEnvelopedPayload(
+                    rawPayload = msg.content,
+                    toolName = msg.name ?: "tool",
                     maxChars = policy.maxFoldedToolChars,
                 )
                 if (compacted.length < msg.content.length) {
@@ -844,7 +848,7 @@ object ContextFolder {
         // When there are many older turns, dynamically tighten the per-turn
         // budget so recent older turns retain detail while preserving coverage.
         val fairPerTurn = (bodyBudget / foldableTurns.size.coerceAtLeast(1))
-            .coerceIn(72, maxCharsPerTurn)
+            .coerceIn(minOf(72, maxCharsPerTurn), maxCharsPerTurn)
 
         val formattedLines = ArrayList<String>(foldableTurns.size)
         for ((idx, turn) in foldableTurns.withIndex()) {
@@ -1227,7 +1231,13 @@ object ContextFolder {
     private fun truncateClean(text: String, maxChars: Int): String {
         if (maxChars <= 0) return ""
         if (text.length <= maxChars) return text
-        if (maxChars <= 3) return text.substring(0, maxChars)
+        if (maxChars <= 3) {
+            var cut = maxChars
+            if (cut > 0 && cut < text.length && Character.isHighSurrogate(text[cut - 1])) {
+                cut--
+            }
+            return text.substring(0, cut)
+        }
         var cut = maxChars - 1
         if (cut > 0 && cut < text.length && Character.isHighSurrogate(text[cut - 1])) {
             cut--
