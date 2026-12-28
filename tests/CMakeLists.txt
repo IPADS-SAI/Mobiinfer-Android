@@ -1034,6 +1034,12 @@ if (UNIX AND LLAMA_BUILD_SERVER AND LLAMA_BUILD_TOOLS AND (NOT WIN32 OR NOT BUIL
     target_link_libraries(test-server-e2e-smoke PRIVATE server-context llama llama-common cpp-httplib Threads::Threads)
     llama_test(test-server-e2e-smoke)
     set_tests_properties(test-server-e2e-smoke PROPERTIES TIMEOUT 30)
+    # CI passes sanitizer flags directly. Reserve three CTest slots under ASan
+    # so at most one other test competes with the loopback server on four-way CI.
+    if (LLAMA_SANITIZE_ADDRESS OR GGML_SANITIZE_ADDRESS OR
+            CMAKE_CXX_FLAGS MATCHES "(^|[ \t])-fsanitize=([^, \t]+,)*address(,|[ \t]|$)")
+        set_tests_properties(test-server-e2e-smoke PROPERTIES PROCESSORS 3)
+    endif()
 
     add_executable(test-dspine-multiseq
         test-dspine-multiseq.cpp
