@@ -290,6 +290,16 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
         if (!cfg_cache_type_v.empty()) {
             (void) parse_htp_kv_cache_type(cfg_cache_type_v, resolved_kv_v);
         }
+        if (resolved_kv_k == GGML_TYPE_TQ4_0 || resolved_kv_v == GGML_TYPE_TQ4_0) {
+            const bool is_vulkan = (mobiinfer::normalize_dense_backend_code(impl->backend_code) == "vulkan");
+            const bool tq4_ok = !is_vulkan && mobiinfer::probe_gguf_supports_tq4_kv(model);
+            if (!tq4_ok) {
+                LOGw("Dense server runtime: TQ4_0 KV cache unsupported (%s); falling back to Q8_0",
+                     is_vulkan ? "Vulkan backend" : "model head_dim not multiple of 128");
+                if (resolved_kv_k == GGML_TYPE_TQ4_0) resolved_kv_k = GGML_TYPE_Q8_0;
+                if (resolved_kv_v == GGML_TYPE_TQ4_0) resolved_kv_v = GGML_TYPE_Q8_0;
+            }
+        }
 
         const int resolved_ctx = cfg_ctx_size > 0
             ? cfg_ctx_size
@@ -1079,6 +1089,13 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     if (!cfg_cache_type_v.empty() && !parse_htp_kv_cache_type(cfg_cache_type_v, resolved_kv_v)) {
         LOGw("MoE runtime: unsupported Hexagon cache_type_v='%s'; using %s",
              cfg_cache_type_v.c_str(), ggml_type_name(resolved_kv_v));
+    }
+    if ((resolved_kv_k == GGML_TYPE_TQ4_0 || resolved_kv_v == GGML_TYPE_TQ4_0) &&
+        !mobiinfer::probe_gguf_supports_tq4_kv(model)) {
+        LOGw("MoE runtime: TQ4_0 KV cache requires head_dim %% 128 == 0; falling back to %s",
+             ggml_type_name(GGML_TYPE_Q8_0));
+        if (resolved_kv_k == GGML_TYPE_TQ4_0) resolved_kv_k = GGML_TYPE_Q8_0;
+        if (resolved_kv_v == GGML_TYPE_TQ4_0) resolved_kv_v = GGML_TYPE_Q8_0;
     }
     probe.kv_q8_0 = (resolved_kv_k != GGML_TYPE_F16 && resolved_kv_v != GGML_TYPE_F16);
     // Unified paged KV policy (respects runtime.json, env, low_vmem, and >32K safety gate).

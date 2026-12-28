@@ -130,7 +130,7 @@ inline std::string read_app_kv_cache_pref(const std::string & cache_dir) {
     char buf[32] = {};
     pref_file.read(buf, sizeof(buf) - 1);
     const auto got = static_cast<size_t>(pref_file.gcount());
-    if (got == 0) {
+    if (got == 0 || !pref_file.eof()) {
         return {};
     }
     std::string raw(buf, got);
