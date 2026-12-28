@@ -29,6 +29,7 @@
 //      prefetch 区 slot 80..87 落在 chunk 7（77..87）、touch/alloc/free/预算/
 //      有界 token 循环均正常；全窗填满后不再增长/回收
 #include "../src/llama-moe-chunk-pager.h"
+#include "../src/llama-moe-paging-pressure.h"
 #include "../src/llama-moe-shared-pf-pool.h"
 
 #include <climits>
@@ -2728,6 +2729,123 @@ int main() {
         CHECK(reclaim(9) == 0);
         CHECK(pager.resident_chunks() == 40 * 3 + 32);
         CHECK(pager.budget() == pager.resident_chunks());
+    }
+
+    SECTION("decide_paging_pressure: explicit SHRINK_LOW_MB steady-state vs urgent need_mb > 0");
+    {
+        auto make_input = [](bool pool_mode) {
+            paging_pressure_input in;
+            in.avail_kb = 1272LL * 1024;
+            in.low_mb = 1876;
+            in.high_mb = 2388;
+            in.need_mb = 0;
+            in.current_bytes = 200ULL * 55ULL * 1024ULL * 1024ULL;
+            in.pressure_full_bytes = 220ULL * 55ULL * 1024ULL * 1024ULL;
+            in.pool_mode = pool_mode;
+            in.full_budget = 220;
+            in.pager_budget = 220;
+            in.resident = 200;
+            in.base_total = 120;
+            in.shortage_sum = 0;
+            in.can_grow = true;
+            in.shrink_low_explicit = true;
+            in.grow_high_explicit = true;
+            in.chunk_bytes = 55ULL * 1024ULL * 1024ULL;
+            in.configured_watermarks.shrink_low_kb = 1200LL * 1024;
+            in.configured_watermarks.grow_high_kb  = 1600LL * 1024;
+            in.pool_state.alive = 80;
+            in.pool_state.target = 100;
+            in.pool_state.floor = 16;
+            in.pool_state.free_entries = 4;
+            in.pool_state.trim_enabled = true;
+            return in;
+        };
+
+        // 1) Steady-state poll (need_mb == 0) with explicit SHRINK_LOW_MB=1200:
+        //    must still respect 1200 MiB and NOT shrink at avail=1272 MiB (both non-pool & pool).
+        for (bool pool_mode : { false, true }) {
+            auto in = make_input(pool_mode);
+            in.need_mb = 0;
+            const auto plan = decide_paging_pressure(in);
+            CHECK(plan.low_eff_kb == 1200LL * 1024);
+            CHECK(plan.decide_in.override_low_kb == 1200LL * 1024);
+            CHECK(plan.decision.v == chunk_pager::verdict::hold);
+            CHECK(plan.motion == paging_motion::hold);
+        }
+
+        // 2) Urgent demand reclaim (low_mb=1876, need_mb=980) at avail=1272 MiB:
+        //    must honor caller low_mb=1876 instead of clamping down to SHRINK_LOW_MB=1200,
+        //    and keep low_eff_kb == override_low_kb so no misleading warning is logged.
+        {
+            auto in = make_input(/*pool_mode=*/false);
+            in.need_mb = 980;
+            const auto plan = decide_paging_pressure(in);
+            CHECK(plan.low_eff_kb == 1876LL * 1024);
+            CHECK(plan.decide_in.override_low_kb == 1876LL * 1024);
+            CHECK(plan.decision.v == chunk_pager::verdict::free_one);
+            CHECK(plan.decision.why == chunk_pager::reason::shrink_lowmem);
+            CHECK(plan.motion == paging_motion::release_chunks);
+            CHECK(paging_motion_releases(plan.motion));
+        }
+        {
+            // Pool mode with free entries -> release_pool_trim.
+            auto in = make_input(/*pool_mode=*/true);
+            in.need_mb = 980;
+            const auto plan = decide_paging_pressure(in);
+            CHECK(plan.low_eff_kb == 1876LL * 1024);
+            CHECK(plan.decide_in.override_low_kb == 1876LL * 1024);
+            CHECK(plan.decision.v == chunk_pager::verdict::free_one);
+            CHECK(plan.pool_action == pool_pressure_action::trim_one);
+            CHECK(plan.motion == paging_motion::release_pool_trim);
+            CHECK(paging_motion_releases(plan.motion));
+
+            // Pool mode without free entries -> release_pool_unbind.
+            in.pool_state.free_entries = 0;
+            const auto plan_unbind = decide_paging_pressure(in);
+            CHECK(plan_unbind.pool_action == pool_pressure_action::unbind_logical);
+            CHECK(plan_unbind.motion == paging_motion::release_pool_unbind);
+            CHECK(paging_motion_releases(plan_unbind.motion));
+        }
+
+        // 3) Urgent caller with lower low_mb (1000) than explicit SHRINK_LOW_MB (1200):
+        //    still honors max(1200, 1000) = 1200 MiB and keeps low_eff_kb == override_low_kb.
+        {
+            auto in = make_input(/*pool_mode=*/false);
+            in.avail_kb = 1100LL * 1024;
+            in.low_mb = 1000;
+            in.high_mb = 1500;
+            in.need_mb = 500;
+            const auto plan = decide_paging_pressure(in);
+            CHECK(plan.low_eff_kb == 1200LL * 1024);
+            CHECK(plan.decide_in.override_low_kb == 1200LL * 1024);
+            CHECK(plan.motion == paging_motion::release_chunks);
+        }
+
+        // 4) Non-explicit shrink_low with explicit grow_high=1600 and urgent low_mb=1876:
+        //    wm stays valid while override_low_kb still triggers shrink at avail=1700.
+        {
+            auto in = make_input(/*pool_mode=*/false);
+            in.shrink_low_explicit = false;
+            in.grow_high_explicit = true;
+            in.avail_kb = 1700LL * 1024;
+            in.low_mb = 1876;
+            in.high_mb = 2388;
+            in.need_mb = 980;
+            const auto plan = decide_paging_pressure(in);
+            CHECK(plan.wm.valid());
+            CHECK(plan.low_eff_kb == 1876LL * 1024);
+            CHECK(plan.motion == paging_motion::release_chunks);
+        }
+
+        // 5) Base-chunk floor stays strictly protected even on urgent need_mb > 0.
+        {
+            auto in = make_input(/*pool_mode=*/false);
+            in.resident = in.base_total;
+            in.need_mb = 980;
+            const auto plan = decide_paging_pressure(in);
+            CHECK(plan.decision.v == chunk_pager::verdict::hold);
+            CHECK(plan.motion == paging_motion::hold);
+        }
     }
 
     std::fprintf(stderr, "MOE-CHUNK-PAGER %s (%d failure(s))\n",
