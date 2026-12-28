@@ -392,6 +392,8 @@ internal class ModelDiagnosticsAndBenchmarkCoordinator(
             backend = activity.getString(R.string.benchmark_label_backend),
             device = activity.getString(R.string.benchmark_label_device),
             config = activity.getString(R.string.benchmark_label_config),
+            requestedBudget = activity.getString(R.string.benchmark_label_requested_budget),
+            startupBudget = activity.getString(R.string.benchmark_label_startup_budget),
             prefill = activity.getString(R.string.benchmark_label_prefill),
             ttft = activity.getString(R.string.benchmark_label_ttft),
             decode = activity.getString(R.string.benchmark_label_decode),
