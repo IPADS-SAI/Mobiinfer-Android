@@ -1,6 +1,7 @@
 #ifndef GGML_HEXAGON_WAIT_H
 #define GGML_HEXAGON_WAIT_H
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -277,6 +278,272 @@ inline ggml_hexagon_session_recovery_action ggml_hexagon_plan_session_recovery(
         return ggml_hexagon_session_recovery_action::keep_sticky_active;
     }
     return ggml_hexagon_session_recovery_action::drain_and_clear_error;
+}
+
+// Mirrors HTP_STATUS_OK (1) from htp/htp-ops.h without dragging SDK/HTP wire
+// headers into this host-testable wait state machine (static_assert'd in ggml-hexagon.cpp).
+static constexpr uint32_t GGML_HEXAGON_HTP_STATUS_OK = 1u;
+
+enum class ggml_hexagon_event_sync_status {
+    OK = 0,
+    RECOVERABLE_ERROR,
+    FATAL_ERROR,
+    RECOVERY_GEN_CHANGED,
+};
+
+struct ggml_hexagon_event_sync_result {
+    ggml_hexagon_event_sync_status status         = ggml_hexagon_event_sync_status::OK;
+    uint32_t                       fence_status   = 0;
+    uint64_t                       responses_read = 0;
+    uint64_t                       noblock_polls  = 0;
+    uint64_t                       blocking_polls = 0;
+    uint64_t                       fence_polls    = 0;
+    bool                           timed_out      = false;
+};
+
+// Bounded event-synchronize wait loop shared by ggml_hexagon_event_synchronize()
+// and host unit tests (tests/test-hexagon-wait.cpp).
+//
+// Supports both modes:
+//   - Single-session batch-seq mode (`use_batch_seq == true`): flushes up to
+//     `target_batch_seq` and advances response handling until `rsp_seq >= target`.
+//   - Dual/multi-session fence mode (`use_batch_seq == false`): tracks the
+//     fence signal's `target_batch_seq` and advances response handling up to that
+//     batch while polling the fence. If the DSP rejects that batch (or an earlier
+//     queued batch) before executing HTP_OP_FENCE, the error response packet is
+//     consumed immediately and surfaced as RECOVERABLE_ERROR instead of stalling
+//     until the 30 s fatal watchdog timeout.
+template <typename IsFatalFn, typename HasErrorFn, typename RecoveryGenChangedFn,
+          typename GetReqSeqFn, typename GetRspSeqFn, typename ReadFenceFn,
+          typename WantSpinFn, typename FlushIfNeededFn, typename AdvanceOneResponseFn,
+          typename OnFenceErrorFn, typename OnTimeoutFn, typename SleepOrYieldFn,
+          typename NowMsFn>
+inline ggml_hexagon_event_sync_result ggml_hexagon_run_event_sync_wait(
+        bool use_batch_seq,
+        uint64_t target_batch_seq,
+        uint32_t fence_seq,
+        const ggml_hexagon_wait_policy & policy,
+        IsFatalFn && is_fatal_fn,
+        HasErrorFn && has_error_fn,
+        RecoveryGenChangedFn && recovery_gen_changed_fn,
+        GetReqSeqFn && get_req_seq_fn,
+        GetRspSeqFn && get_rsp_seq_fn,
+        ReadFenceFn && read_fence_fn,
+        WantSpinFn && want_spin_fn,
+        FlushIfNeededFn && flush_if_needed_fn,
+        AdvanceOneResponseFn && advance_one_response_fn,
+        OnFenceErrorFn && on_fence_error_fn,
+        OnTimeoutFn && on_timeout_fn,
+        SleepOrYieldFn && sleep_or_yield_fn,
+        NowMsFn && now_ms_fn) {
+    ggml_hexagon_event_sync_result res{};
+
+    auto check_state = [&]() -> bool {
+        if (is_fatal_fn()) {
+            res.status = ggml_hexagon_event_sync_status::FATAL_ERROR;
+            return false;
+        }
+        if (has_error_fn()) {
+            res.status = ggml_hexagon_event_sync_status::RECOVERABLE_ERROR;
+            return false;
+        }
+        if (recovery_gen_changed_fn()) {
+            res.status = ggml_hexagon_event_sync_status::RECOVERY_GEN_CHANGED;
+            return false;
+        }
+        return true;
+    };
+
+    if (!check_state()) {
+        return res;
+    }
+
+    if (use_batch_seq) {
+        if (target_batch_seq == 0) {
+            return res;
+        }
+        if (get_rsp_seq_fn() >= target_batch_seq) {
+            (void) check_state();
+            return res;
+        }
+
+        flush_if_needed_fn(target_batch_seq);
+        if (!check_state()) {
+            return res;
+        }
+
+        const uint64_t target = std::min(target_batch_seq, get_req_seq_fn());
+        ggml_hexagon_wait_state wait(policy);
+        while (get_rsp_seq_fn() < target) {
+            if (!check_state()) {
+                return res;
+            }
+            const bool want_spin = want_spin_fn();
+            const bool blocking  = wait.should_block(want_spin);
+            if (blocking) {
+                ++res.blocking_polls;
+            } else {
+                ++res.noblock_polls;
+            }
+            const int err = advance_one_response_fn(target, blocking);
+            if (err == 0) {
+                ++res.responses_read;
+                wait.reset_for_next_seq();
+                if (!check_state()) {
+                    return res;
+                }
+                continue;
+            }
+            if (ggml_hexagon_is_retryable_read_err(err)) {
+                if (!check_state()) {
+                    return res;
+                }
+                const auto dec = wait.on_empty(want_spin, blocking, now_ms_fn);
+                if (dec.timed_out) {
+                    res.timed_out = true;
+                    on_timeout_fn();
+                    res.status = ggml_hexagon_event_sync_status::FATAL_ERROR;
+                    return res;
+                }
+                continue;
+            }
+            res.status = ggml_hexagon_event_sync_status::FATAL_ERROR;
+            return res;
+        }
+        (void) check_state();
+        return res;
+    }
+
+    if (fence_seq == 0) {
+        return res;
+    }
+
+    auto drain_ready_responses_up_to = [&](uint64_t cap) -> bool {
+        while (cap > 0 && get_rsp_seq_fn() < cap) {
+            if (!check_state()) {
+                return false;
+            }
+            ++res.noblock_polls;
+            const int err = advance_one_response_fn(cap, /*blocking=*/false);
+            if (err == 0) {
+                ++res.responses_read;
+                if (!check_state()) {
+                    return false;
+                }
+                continue;
+            }
+            if (ggml_hexagon_is_retryable_read_err(err)) {
+                return check_state();
+            }
+            res.status = ggml_hexagon_event_sync_status::FATAL_ERROR;
+            return false;
+        }
+        return check_state();
+    };
+
+    auto check_fence_done = [&](uint64_t cap, bool & done) -> bool {
+        done = false;
+        uint32_t fseq    = 0;
+        uint32_t fstatus = 0;
+        ++res.fence_polls;
+        read_fence_fn(fseq, fstatus);
+        if (static_cast<int32_t>(fseq - fence_seq) >= 0) {
+            if (fstatus > GGML_HEXAGON_HTP_STATUS_OK) {
+                res.fence_status = fstatus;
+                on_fence_error_fn(fstatus);
+                res.status = ggml_hexagon_event_sync_status::RECOVERABLE_ERROR;
+                return false;
+            }
+            if (!drain_ready_responses_up_to(cap)) {
+                return false;
+            }
+            done = true;
+            return true;
+        }
+        return true;
+    };
+
+    // Fast path: check if the fence already signaled before flushing.
+    {
+        const uint64_t initial_cap = target_batch_seq > 0
+            ? std::min(target_batch_seq, get_req_seq_fn())
+            : 0ULL;
+        bool done = false;
+        if (!check_fence_done(initial_cap, done)) {
+            return res;
+        }
+        if (done) {
+            return res;
+        }
+    }
+
+    flush_if_needed_fn(target_batch_seq);
+    if (!check_state()) {
+        return res;
+    }
+
+    const uint64_t target = target_batch_seq > 0
+        ? std::min(target_batch_seq, get_req_seq_fn())
+        : 0ULL;
+
+    ggml_hexagon_wait_state wait(policy);
+    while (true) {
+        if (!check_state()) {
+            return res;
+        }
+        bool done = false;
+        if (!check_fence_done(target, done)) {
+            return res;
+        }
+        if (done) {
+            return res;
+        }
+
+        if (target > 0 && get_rsp_seq_fn() < target) {
+            const bool want_spin = want_spin_fn();
+            const bool blocking  = wait.should_block(want_spin);
+            if (blocking) {
+                ++res.blocking_polls;
+            } else {
+                ++res.noblock_polls;
+            }
+            const int err = advance_one_response_fn(target, blocking);
+            if (err == 0) {
+                ++res.responses_read;
+                wait.reset_for_next_seq();
+                continue;
+            }
+            if (ggml_hexagon_is_retryable_read_err(err)) {
+                if (!check_state()) {
+                    return res;
+                }
+                const auto dec = wait.on_empty(want_spin, blocking, now_ms_fn);
+                if (dec.timed_out) {
+                    res.timed_out = true;
+                    on_timeout_fn();
+                    res.status = ggml_hexagon_event_sync_status::FATAL_ERROR;
+                    return res;
+                }
+                if (!blocking) {
+                    sleep_or_yield_fn(/*use_blocking_sleep=*/false);
+                }
+                continue;
+            }
+            res.status = ggml_hexagon_event_sync_status::FATAL_ERROR;
+            return res;
+        }
+
+        // All responses up to target have already been drained (or target == 0),
+        // yet the fence is still unchanged: keep polling with bounded watchdog.
+        const auto dec = wait.on_empty(/*want_spin=*/true, /*was_blocking=*/wait.escalated, now_ms_fn);
+        if (dec.timed_out) {
+            res.timed_out = true;
+            on_timeout_fn();
+            res.status = ggml_hexagon_event_sync_status::FATAL_ERROR;
+            return res;
+        }
+        sleep_or_yield_fn(dec.use_blocking_read);
+    }
 }
 
 #endif // GGML_HEXAGON_WAIT_H

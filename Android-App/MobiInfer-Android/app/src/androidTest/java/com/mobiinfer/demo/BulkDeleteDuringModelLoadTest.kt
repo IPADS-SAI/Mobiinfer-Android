@@ -129,7 +129,8 @@ class BulkDeleteDuringModelLoadTest {
                         "Pending text from A", null, null,
                     )
                     // Resume at the same entry point as a completed model download.
-                    activity.call("removeDownloadPrompt")
+                    assertTrue(activity.inlineDownloadCoordinator.hasActiveCard)
+                    activity.inlineDownloadCoordinator.removeDownloadPrompt()
                 }
                 var loadJob: Job? = null
                 var preparedPrompt = false

@@ -54,7 +54,15 @@ static const __fp16 iq3_xxs_to_fp16_lut[64] __attribute__((aligned(VLEN))) = {
 };
 
 #if __HVX_ARCH__ < 79
-// Q5_K dual-bank LUT (single HVX vector):
+// Q5_0 dual-bank LUT (single HVX vector): maps 5-bit q in 0..31 to exact FP16 (q - 16)
+static const __fp16 q5_0_to_fp16_lut[64] __attribute__((aligned(VLEN))) = {
+    -16, 0, -15, 0, -14, 0, -13, 0, -12, 0, -11, 0, -10, 0,  -9, 0,
+     -8, 0,  -7, 0,  -6, 0,  -5, 0,  -4, 0,  -3, 0,  -2, 0,  -1, 0,
+      0, 0,   1, 0,   2, 0,   3, 0,   4, 0,   5, 0,   6, 0,   7, 0,
+      8, 0,   9, 0,  10, 0,  11, 0,  12, 0,  13, 0,  14, 0,  15, 0,
+};
+
+// Q5_K / Q5_1 dual-bank LUT (single HVX vector):
 //   Rt=0 (q in 0..15)  reads even halfwords of lower 64B (indices 0,2,...,30)
 //   Rt=1 (q in 16..31) reads even halfwords of upper 64B (indices 32,34,...,62)
 static const __fp16 q5_k_to_fp16_lut[64] __attribute__((aligned(VLEN))) = {
@@ -303,6 +311,19 @@ static inline void hmx_dq_q5_k_load_vlut(
     *a1 = Q6_Vb_vshuff_Vb(Q6_V_hi_W(sh0));
     *a2 = Q6_Vb_vshuff_Vb(Q6_V_lo_W(sh1));
     *a3 = Q6_Vb_vshuff_Vb(Q6_V_hi_W(sh1));
+}
+
+static inline void hmx_dq_q5_0_load_sh(
+        const uint8_t * restrict p, HVX_Vector v_plane, int jbase, HVX_Vector mask_h4, HVX_Vector v16,
+        HVX_VectorPair * sh0, HVX_VectorPair * sh1) {
+    HVX_Vector vq0 = hvx_vmem(p + 0);
+    HVX_Vector vq1 = hvx_vmem(p + 128);
+    HVX_Vector lo0 = Q6_Vb_vsub_VbVb(hvx_q5k_or_hibit(Q6_V_vand_VV(vq0, mask_h4), v_plane, jbase + 0), v16);
+    HVX_Vector hi0 = Q6_Vb_vsub_VbVb(hvx_q5k_or_hibit(Q6_Vub_vlsr_VubR(vq0, 4),   v_plane, jbase + 1), v16);
+    HVX_Vector lo1 = Q6_Vb_vsub_VbVb(hvx_q5k_or_hibit(Q6_V_vand_VV(vq1, mask_h4), v_plane, jbase + 2), v16);
+    HVX_Vector hi1 = Q6_Vb_vsub_VbVb(hvx_q5k_or_hibit(Q6_Vub_vlsr_VubR(vq1, 4),   v_plane, jbase + 3), v16);
+    *sh0 = Q6_W_vshuff_VVR(hi0, lo0, -1);
+    *sh1 = Q6_W_vshuff_VVR(hi1, lo1, -1);
 }
 
 static inline void hmx_dq_q5_k_load_sh(
@@ -605,6 +626,94 @@ static void dequantize_tiled_weight_to_fp16_task_q8_0(
     p2 = Q6_Wh_vunpack_Vb(b2);
     p3 = Q6_Wh_vunpack_Vb(b3);
     hmx_dq_staged_scale_store_8v(dst + 8, v_scale, p0, p1, p2, p3);
+}
+
+static void dequantize_tiled_weight_to_fp16_task_q5_0(
+        const tiled_dequantize_state_t * restrict state,
+        uint32_t start_tile, uint32_t end_tile) {
+    if (start_tile >= end_tile) {
+        return;
+    }
+
+    const HVX_Vector mask_h4 = Q6_Vb_vsplat_R(0x0F);
+    const uint32_t   stride  = state->aligned_tile_size;
+    const uint8_t * restrict src = state->src + (size_t) start_tile * stride;
+    HVX_Vector * restrict    dst = (HVX_Vector *) (state->dst + (size_t) start_tile * HTP_MM_HMX_TILE_N_ELMS);
+
+    HVX_Vector v_plane = hvx_vmem(src + 512);
+    HVX_Vector v_sc    = hvx_vmem(src + 640);
+    HVX_Vector v_scale = Q6_V_lo_W(Q6_W_vshuff_VVR(v_sc, v_sc, -2));
+#if __HVX_ARCH__ < 79
+    const HVX_Vector vlut_q5_0 = hvx_vmem(q5_0_to_fp16_lut);
+    HVX_Vector a0, a1, a2, a3;
+    hmx_dq_q5_k_load_vlut(src, v_plane, 0, mask_h4, &a0, &a1, &a2, &a3);
+
+    for (uint32_t t = start_tile; t + 1 < end_tile; ++t) {
+        HVX_VectorPair p0, p1, p2, p3;
+        hmx_dq_q5_k_vlut_4v(a0, a1, a2, a3, vlut_q5_0, &p0, &p1, &p2, &p3);
+        hmx_dq_q5_k_load_vlut(src + 256, v_plane, 4, mask_h4, &a0, &a1, &a2, &a3);
+        hmx_dq_fp16_scale_store_8v(dst, v_scale, p0, p1, p2, p3);
+
+        hmx_dq_q5_k_vlut_4v(a0, a1, a2, a3, vlut_q5_0, &p0, &p1, &p2, &p3);
+        src += stride;
+        v_plane = hvx_vmem(src + 512);
+        HVX_Vector nsc    = hvx_vmem(src + 640);
+        HVX_Vector nscale = Q6_V_lo_W(Q6_W_vshuff_VVR(nsc, nsc, -2));
+        hmx_dq_q5_k_load_vlut(src, v_plane, 0, mask_h4, &a0, &a1, &a2, &a3);
+        hmx_dq_fp16_scale_store_8v(dst + 8, v_scale, p0, p1, p2, p3);
+
+        v_scale = nscale;
+        dst += 16;
+    }
+
+    HVX_VectorPair p0, p1, p2, p3;
+    hmx_dq_q5_k_vlut_4v(a0, a1, a2, a3, vlut_q5_0, &p0, &p1, &p2, &p3);
+    hmx_dq_q5_k_load_vlut(src + 256, v_plane, 4, mask_h4, &a0, &a1, &a2, &a3);
+    hmx_dq_fp16_scale_store_8v(dst, v_scale, p0, p1, p2, p3);
+
+    hmx_dq_q5_k_vlut_4v(a0, a1, a2, a3, vlut_q5_0, &p0, &p1, &p2, &p3);
+    hmx_dq_fp16_scale_store_8v(dst + 8, v_scale, p0, p1, p2, p3);
+#else
+    const HVX_Vector v16 = Q6_Vb_vsplat_R(16);
+    HVX_VectorPair sh0, sh1;
+    hmx_dq_q5_0_load_sh(src, v_plane, 0, mask_h4, v16, &sh0, &sh1);
+
+    for (uint32_t t = start_tile; t + 1 < end_tile; ++t) {
+        HVX_VectorPair p0 = Q6_Wh_vunpack_Vb(Q6_V_lo_W(sh0));
+        HVX_VectorPair p1 = Q6_Wh_vunpack_Vb(Q6_V_hi_W(sh0));
+        HVX_VectorPair p2 = Q6_Wh_vunpack_Vb(Q6_V_lo_W(sh1));
+        HVX_VectorPair p3 = Q6_Wh_vunpack_Vb(Q6_V_hi_W(sh1));
+        hmx_dq_q5_0_load_sh(src + 256, v_plane, 4, mask_h4, v16, &sh0, &sh1);
+        hmx_dq_staged_scale_store_8v(dst, v_scale, p0, p1, p2, p3);
+
+        p0 = Q6_Wh_vunpack_Vb(Q6_V_lo_W(sh0));
+        p1 = Q6_Wh_vunpack_Vb(Q6_V_hi_W(sh0));
+        p2 = Q6_Wh_vunpack_Vb(Q6_V_lo_W(sh1));
+        p3 = Q6_Wh_vunpack_Vb(Q6_V_hi_W(sh1));
+        src += stride;
+        v_plane = hvx_vmem(src + 512);
+        HVX_Vector nsc    = hvx_vmem(src + 640);
+        HVX_Vector nscale = Q6_V_lo_W(Q6_W_vshuff_VVR(nsc, nsc, -2));
+        hmx_dq_q5_0_load_sh(src, v_plane, 0, mask_h4, v16, &sh0, &sh1);
+        hmx_dq_staged_scale_store_8v(dst + 8, v_scale, p0, p1, p2, p3);
+
+        v_scale = nscale;
+        dst += 16;
+    }
+
+    HVX_VectorPair p0 = Q6_Wh_vunpack_Vb(Q6_V_lo_W(sh0));
+    HVX_VectorPair p1 = Q6_Wh_vunpack_Vb(Q6_V_hi_W(sh0));
+    HVX_VectorPair p2 = Q6_Wh_vunpack_Vb(Q6_V_lo_W(sh1));
+    HVX_VectorPair p3 = Q6_Wh_vunpack_Vb(Q6_V_hi_W(sh1));
+    hmx_dq_q5_0_load_sh(src + 256, v_plane, 4, mask_h4, v16, &sh0, &sh1);
+    hmx_dq_staged_scale_store_8v(dst, v_scale, p0, p1, p2, p3);
+
+    p0 = Q6_Wh_vunpack_Vb(Q6_V_lo_W(sh0));
+    p1 = Q6_Wh_vunpack_Vb(Q6_V_hi_W(sh0));
+    p2 = Q6_Wh_vunpack_Vb(Q6_V_lo_W(sh1));
+    p3 = Q6_Wh_vunpack_Vb(Q6_V_hi_W(sh1));
+    hmx_dq_staged_scale_store_8v(dst + 8, v_scale, p0, p1, p2, p3);
+#endif
 }
 
 static void dequantize_tiled_weight_to_fp16_task_q5_k(

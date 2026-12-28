@@ -45,6 +45,7 @@ enum htp_fusion_flags : uint64_t {
     HTP_FUSE_ADD_NORM             = (1ULL << 39), // 549755813888 - fused dual-output ADD + NORM[+MUL][+ADD]
     HTP_FUSE_ROPE_PERMUTE_F16     = (1ULL << 40), // 1099511627776 - fused ROPE + PERMUTE(0,2,1,3) + CPY(F16)
     HTP_FUSE_ROPE_HADAMARD        = (1ULL << 41), // 2199023255552 - fused ROPE[+POST_SCALE]+HADAMARD, HADAMARD+CPY(F16), HADAMARD+GLU_SIGMOID
+    HTP_FUSE_FA_QSA_GATHER        = (1ULL << 42), // 4398046511104 - fused GET_ROWS_HEAD_SPLIT_{Q8_0,F16}[+CONCAT](K,V) + HMX FLASH_ATTN_EXT[+QSA_STATS]
 };
 
 static inline bool htp_fusion_enabled(uint64_t flag) {
@@ -94,6 +95,7 @@ bool htp_fusion_try_fuse_qsa_expand_add(const struct ggml_hexagon_session * sess
 bool htp_fusion_try_fuse_moe_router(const struct ggml_hexagon_session * sess, struct htp_opnode * ops, unsigned int & n_ops, const uint32_t * op_flags);
 bool htp_fusion_try_fuse_topk_concat(const struct ggml_hexagon_session * sess, struct htp_opnode * ops, unsigned int & n_ops, const uint32_t * op_flags);
 bool htp_fusion_try_fuse_fa_qsa_stats(const struct ggml_hexagon_session * sess, struct htp_opnode * ops, unsigned int & n_ops, const uint32_t * op_flags);
+bool htp_fusion_try_fuse_fa_qsa_gather(const struct ggml_hexagon_session * sess, struct htp_opnode * ops, unsigned int & n_ops, const uint32_t * op_flags, bool after_qsa_stats);
 bool htp_fusion_try_fuse_clsm_gate(const struct ggml_hexagon_session * sess, struct htp_opnode * ops, unsigned int & n_ops, const uint32_t * op_flags);
 bool htp_fusion_try_fuse_residual_proj(const struct ggml_hexagon_session * sess, struct htp_opnode * ops, unsigned int & n_ops, const uint32_t * op_flags);
 

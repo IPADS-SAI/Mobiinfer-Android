@@ -635,7 +635,7 @@ object ShareIntentParser {
             return RejectionReason.APP_PRIVATE_URI
         }
         if (pkgLower.isNotEmpty() && (
-                normalizedPath.contains("/data/data/$pkgLower") ||
+                normalizedPath.contains("/data/data/$pkgLower") || // ci-allow-android-data-path: reject app-private URI
                 Regex("/data/user/\\d+/${Regex.escape(pkgLower)}(?:/|$)").containsMatchIn(normalizedPath)
             )
         ) {

@@ -122,8 +122,8 @@ public:
     struct config {
         uint32_t    n_fa_layers        = 10;
         uint32_t    n_ctx_max          = 16384;
-        uint32_t    k_row_bytes        = 1024;  // e.g., 512 elems * 2B (F16) or 544B (Q8_0)
-        uint32_t    v_row_bytes        = 1024;
+        uint32_t    k_row_bytes        = 1024;  // e.g., 512 elems: 1024B (F16), 544B (Q8_0), 288B (Q4_0), 264B (TQ4_0), 200B (TQ3_0)
+        uint32_t    v_row_bytes        = 1024;  // supports asymmetric K/V (e.g. K8V4, TQ4+TQ3, Q8+TQ4, Q8+TQ3)
         uint32_t    idx_row_bytes      = 256;   // 0 if indexer_k stays resident in HTP RAM
         uint32_t    n_slots            = 2;     // double-buffered staging slots (2 of 10 layers -> -80% KV RAM)
         uint32_t    staging_cap_tokens = 0;     // 0 = n_ctx_max; >0 bounds initial host staging RAM for paged KV
@@ -132,7 +132,7 @@ public:
         uint32_t    n_io_threads       = 0;     // 0 = auto (LLAMA_KV_OFFLOAD_IO_THREADS or default 6)
         int         o_direct           = -1;    // -1 = auto (LLAMA_KV_OFFLOAD_O_DIRECT or probe-on), 0 = off, 1 = on
         int         interleave_kv      = -1;    // -1 = auto (LLAMA_KV_OFFLOAD_INTERLEAVE_KV or default on), 0 = split, 1 = interleaved
-        uint32_t    block_tokens       = 64;    // tokens per interleaved K+V block (64 -> exact 4 KiB aligned on Qwen4 Q8_0 & F16)
+        uint32_t    block_tokens       = 64;    // tokens per interleaved K+V block (4 KiB-aligned on disk across F16/Q8_0/Q4_0/TQ4_0/TQ3_0)
         uint32_t    io_chunk_kb        = 0;     // 0 = auto (LLAMA_KV_OFFLOAD_CHUNK_KB or default 1024 KiB)
         // Bounded RAM LRU cache for hot 64-token QSA blocks (kQsaCacheBytesAuto = consult LLAMA_QWEN4_KV_QSA_CACHE_MB, default 0; 0 = disabled):
         size_t      qsa_block_cache_bytes = kQsaCacheBytesAuto;
@@ -168,6 +168,7 @@ public:
         uint64_t qsa_cache_bytes     = 0; // live RAM bytes currently occupied by QSA hot-block LRU cache
         uint64_t qsa_cache_evictions = 0;
         uint64_t fdatasync_calls     = 0; // buffered->O_DIRECT flush barriers (0 on pure aligned O_DIRECT path)
+        uint64_t pwrite_syscalls     = 0; // total pwrite() syscalls issued to backing file
     };
 
     explicit llama_qwen4_kv_streamer(const config & cfg);
@@ -188,6 +189,9 @@ public:
     bool                interleaved_kv()  const;
     uint32_t            io_threads()      const;
     uint32_t            block_tokens()    const;
+    size_t              block_stride_bytes() const;
+    uint32_t            k_row_bytes()     const;
+    uint32_t            v_row_bytes()     const;
     size_t              qsa_cache_bytes() const;
     size_t              qsa_cache_capacity_bytes() const;
     uint32_t            staging_capacity_tokens() const;
@@ -204,6 +208,8 @@ public:
     void invalidate_layer(uint32_t fa_idx);
 
     // Grow host staging slots on demand when paged KV capacity expands.
+    // Includes the temporary overlap of new and old slabs during resize.
+    size_t staging_growth_peak_bytes(uint32_t required_tokens) const;
     void ensure_staging_capacity(uint32_t required_tokens);
 
     // Write contiguous token range [pos_start, pos_start + n_new) for full-attn layer `fa_idx`.
@@ -222,6 +228,8 @@ public:
     layer_view acquire_layer(uint32_t fa_idx, uint32_t n_tokens);
 
     // Mode 2 (QSA Block-Sparse On-Demand Gather): gather selected blocks + optional tail.
+    // allow_lru_insert: pass false for bulk prefill sweeps (u >= 32) so prefill does not thrash
+    // the hot-block LRU while still serving hits; pass true for decode / speculative verify (B <= 16).
     layer_view gather_qsa_blocks(
             uint32_t         fa_idx,
             const uint32_t * block_ids,
@@ -229,7 +237,11 @@ public:
             uint32_t         compress_ratio,
             uint32_t         tail_start,
             uint32_t         tail_tokens,
-            uint32_t         slot_id = 0);
+            uint32_t         slot_id = 0,
+            bool             allow_lru_insert = true);
+
+    // Flush any dirty per-layer write-back tail blocks to backing storage.
+    void  flush_dirty_tail_blocks();
 
     stats get_stats() const;
     void  reset_stats();

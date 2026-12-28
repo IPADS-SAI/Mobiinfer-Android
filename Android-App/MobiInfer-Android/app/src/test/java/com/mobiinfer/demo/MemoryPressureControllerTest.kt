@@ -619,6 +619,24 @@ class MemoryPressureControllerTest {
     }
 
     @Test
+    fun parseMmprojLoadedFromStatsTracksDeferredUnloadAndAbsence() {
+        assertEquals(
+            true,
+            MemoryPressureController.parseMmprojLoadedFromStats("""{"ready":true,"mmproj_loaded":true,"kv_paged_active":true}""")
+        )
+        assertEquals(
+            false,
+            MemoryPressureController.parseMmprojLoadedFromStats("""{"ready":true,"mmproj_loaded":false,"kv_paged_active":true}""")
+        )
+        assertEquals(
+            null,
+            MemoryPressureController.parseMmprojLoadedFromStats("""{"ready":false,"reason":"no_moe_runtime"}""")
+        )
+        assertEquals(null, MemoryPressureController.parseMmprojLoadedFromStats(null))
+        assertEquals(null, MemoryPressureController.parseMmprojLoadedFromStats("malformed"))
+    }
+
+    @Test
     fun bgIdleKvOffloadAllows16kContextEligibilityEvenWhenKvPagedFalse() {
         val ctrl16k = newController(
             elasticEnabled = { false },

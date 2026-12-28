@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import importlib.util
+import hashlib
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -28,7 +30,12 @@ def _make_clean_repo(root: Path) -> None:
         root,
         "Android-App/MobiInfer-Android/app/build.gradle.kts",
         """
+private val MOBI_NDK_VERSION = "26.1.1234567"
+private val MOBI_CMAKE_VERSION = "3.31.9"
+private val MOBI_HEXAGON_TOOLS_RELATIVE = "tools/HEXAGON_Tools"
+val hexagonToolsRoot = System.getenv("HEXAGON_TOOLS_ROOT")
 android {
+    ndkVersion = MOBI_NDK_VERSION
     packaging {
         jniLibs {
             useLegacyPackaging = true
@@ -96,6 +103,14 @@ class LlamaEngine {
     private external fun init(dir: String)
     private fun onPrefillProgressFromNative(done: Int, total: Int) {}
 }
+""",
+    )
+    _write(
+        root,
+        "Android-App/MobiInfer-Android/app/src/main/cpp/jni.cpp",
+        """
+JNIEXPORT void JNICALL
+Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *, jobject, jstring) {}
 """,
     )
     _write(
@@ -236,6 +251,32 @@ jobs:
         ".github/workflows/sdcpp-imagegen.yml",
         "name: ImageGen CI\n",
     )
+    _write(
+        root,
+        "tools/server/server.cpp",
+        """
+void configure(httplib::Server & server) {
+    server.set_exception_handler([](const httplib::Request &, httplib::Response &, const std::exception_ptr &) {});
+}
+""",
+    )
+    abi = "#pragma once\n"
+    patch = (
+        "diff --git a/include/sd_moe_provider.h b/include/sd_moe_provider.h\n"
+        "new file mode 100644\n"
+        "--- /dev/null\n"
+        "+++ b/include/sd_moe_provider.h\n"
+        "@@ -0,0 +1 @@\n"
+        "+#pragma once\n"
+    )
+    _write(root, "src/moe/sd_moe_abi.h", abi)
+    _write(root, "patches/sdcpp/60-sd-moe-context.patch", patch)
+    _write(root, "patches/sdcpp/series", "60-sd-moe-context.patch\n")
+    lock = {
+        "series_sha256": hashlib.sha256(b"60-sd-moe-context.patch\n").hexdigest(),
+        "patches": [{"name": "60-sd-moe-context.patch", "sha256": hashlib.sha256(patch.encode()).hexdigest()}],
+    }
+    _write(root, "patches/sdcpp/source.lock", json.dumps(lock, indent=2) + "\n")
 
 
 def _diff_for_added(rel_path: str, start_line: int, lines: list[str]) -> str:
@@ -255,6 +296,66 @@ class RepoInvariantTests(unittest.TestCase):
             root = Path(td)
             _make_clean_repo(root)
             self.assertEqual(guards.run_repo_invariants(root), [])
+
+    def test_hexagon_arch_upward_clamp_guard_has_positive_and_negative_cases(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_clean_repo(root)
+            good = (
+                "const int arch = 73;\n"
+                "if (arch == 73) return HexagonHtpArch::V73;\n"
+                "const int selected = is_sm8735 ? 73 : 0;\n"
+                "const int fallback = raw_arch < 73 ? 0 : raw_arch;\n"
+                "if (opt_arch < 73) { return 0; }\n"
+                "if (opt_arch == 73) return HexagonHtpArch::V73;\n"
+            )
+            _write(root, "src/hexagon-good.cpp", good)
+            self.assertEqual(guards.check_no_hexagon_arch_upward_clamp(root), [])
+            _write(root, "src/hexagon-good.kt", "val arch = 73\nif (arch == 73) return HexagonArch.V73\n")
+            self.assertEqual(guards.check_no_hexagon_arch_upward_clamp(root), [])
+            _write(root, "src/hexagon-bad.cpp", "if (arch < 73) return 73;\n")
+            hits = guards.check_no_hexagon_arch_upward_clamp(root)
+            self.assertTrue(any(hit.rule == "no_hexagon_arch_upward_clamp" for hit in hits))
+            _write(root, "src/hexagon-bad-map.cpp", "return soc == SM8450 ? V73 : V81;\n")
+            hits = guards.check_no_hexagon_arch_upward_clamp(root)
+            self.assertGreaterEqual(len([hit for hit in hits if hit.rule == "no_hexagon_arch_upward_clamp"]), 2)
+            _write(
+                root,
+                "src/hexagon-bad-quoted-map.cpp",
+                'return SocSpec("SM8450", V73);\n'
+                'if (contains_soc_token(soc_model, "SM8475")) return V73;\n',
+            )
+            hits = guards.check_no_hexagon_arch_upward_clamp(root)
+            self.assertGreaterEqual(
+                len([hit for hit in hits if hit.rule == "no_hexagon_arch_upward_clamp"]),
+                4,
+            )
+
+    def test_hexagon_guard_handles_multiline_mappings_and_patched_probe_failures(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write(root, "src/hexagon_arch.h",
+                   'if (contains_soc_token(soc, "SM8475") ||\n'
+                   '    contains_soc_token(soc, "SM8450")) {\n'
+                   '    return HexagonHtpArch::V73;\n}\n')
+            _write(root, "patches/sdcpp/legacy.patch",
+                   ' int err = htpdrv_get_arch(CDSP_DOMAIN_ID, &opt_arch);\n'
+                   ' if (err != 0) {\n'
+                   '-    opt_arch = 0;\n'
+                   '+    opt_arch = 73;\n'
+                   ' }\n')
+            _write(root, "patches/sdcpp/fixed.patch",
+                   ' if (opt_arch < 73) {\n'
+                   '-    opt_arch = 73;\n'
+                   '+    opt_ndev = 0;\n'
+                   '+    return;\n'
+                   ' }\n')
+            _write(root, "src/low.cpp", 'if (opt_arch < 73) {\n    opt_arch = 73;\n}\n')
+            _write(root, "src/legacy.kt", 'SocSpec("SM8350", HexagonArch.V73)\n')
+            hits = guards.check_no_hexagon_arch_upward_clamp(root)
+            self.assertCountEqual([hit.location for hit in hits], [
+                "src/hexagon_arch.h:3", "patches/sdcpp/legacy.patch:4", "src/low.cpp:2", "src/legacy.kt:1",
+            ])
 
     def test_build_gradle_missing_legacy_packaging_fails(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -475,6 +576,30 @@ int ok = (int) std::strtol(s, &end, 10);
             )
             self.assertEqual(guards.check_env_parser_no_atoi(root), [])
 
+    def test_env_parser_no_atoi_covers_split_moe_and_config_modules(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_clean_repo(root)
+            split_targets = (
+                "Android-App/MobiInfer-Android/app/src/main/cpp/moe_runtime_session.cpp",
+                "Android-App/MobiInfer-Android/app/src/main/cpp/moe_probe.cpp",
+                "Android-App/MobiInfer-Android/app/src/main/cpp/android_prop_bridge.h",
+                "Android-App/MobiInfer-Android/app/src/main/cpp/android_prop_registry.h",
+                "src/llama-context-config.h",
+                "src/llama-kv-config.h",
+                "src/llama-model-config.h",
+                "tools/server/server-runtime-config.h",
+                "common/common-runtime-config.h",
+            )
+            for rel in split_targets:
+                _write(root, rel, "int bad = std::atoi(raw);\n")
+            hits = guards.check_env_parser_no_atoi(root)
+            self.assertTrue(all(h.rule == "env_parser_no_atoi" for h in hits))
+            self.assertEqual(
+                {h.location for h in hits},
+                {f"{rel}:1" for rel in split_targets},
+            )
+
     def test_kotlin_suspend_run_catching_blocks_coro_allows_sync_and_helper(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -615,6 +740,101 @@ class SyncStateAfterInterface {
             for ln in range(92, 126):
                 self.assertNotIn(ln, coro, f"ToolOrchestrator.kt:{ln} falsely marked as coroutine scope")
 
+    def test_sdcpp_patch_lock_integrity_g2(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_clean_repo(root)
+            self.assertEqual(guards.check_sdcpp_patch_lock_integrity(root), [])
+
+            _write(root, "patches/sdcpp/series", "60-sd-moe-context.patch\n61-orphan.patch\n")
+            hits = guards.check_sdcpp_patch_lock_integrity(root)
+            self.assertTrue(any(h.rule == "sdcpp_patch_lock_integrity" for h in hits))
+
+            _write(root, "patches/sdcpp/series", "60-sd-moe-context.patch\n")
+            _write(root, "src/moe/sd_moe_abi.h", "#pragma once\n/* drift */\n")
+            hits = guards.check_sdcpp_patch_lock_integrity(root)
+            self.assertTrue(any("byte-for-byte" in h.message for h in hits))
+
+    def test_kotlin_cpp_jni_symbol_parity_g4(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_clean_repo(root)
+            self.assertEqual(guards.check_kotlin_cpp_jni_symbol_parity(root), [])
+
+            _write(
+                root,
+                "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/LlamaEngine.kt",
+                "package com.mobiinfer.demo\nclass LlamaEngine {\n"
+                "    private external fun init(dir: String)\n"
+                "    private external fun native_init()\n}\n",
+            )
+            _write(
+                root,
+                "Android-App/MobiInfer-Android/app/src/main/cpp/jni.cpp",
+                "JNIEXPORT void JNICALL\n"
+                "Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *, jobject, jstring) {}\n"
+                "JNIEXPORT void JNICALL\n"
+                "Java_com_mobiinfer_demo_LlamaEngine_native_1init(JNIEnv *, jobject) {}\n",
+            )
+            self.assertEqual(guards.check_kotlin_cpp_jni_symbol_parity(root), [])
+
+            _write(
+                root,
+                "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/LlamaEngine.kt",
+                "package com.mobiinfer.demo\nclass LlamaEngine {\n    private external fun missing_name()\n}\n",
+            )
+            hits = guards.check_kotlin_cpp_jni_symbol_parity(root)
+            self.assertTrue(any(h.rule == "jni_symbol_parity" for h in hits))
+
+            _write(
+                root,
+                "Android-App/MobiInfer-Android/app/src/main/cpp/path.cpp",
+                'const char * bad = "/data/data/com.mobiinfer.demo/files";\n',
+            )
+            hits = guards.check_kotlin_cpp_jni_symbol_parity(root)
+            self.assertTrue(any(h.rule == "no_hardcoded_android_data_path" for h in hits))
+
+            _write(
+                root,
+                "Android-App/MobiInfer-Android/app/src/main/cpp/path.cpp",
+                'const char * allowed = "/data/data/"; // ci-allow-android-data-path: URI rejection prefix\n',
+            )
+            hits = guards.check_kotlin_cpp_jni_symbol_parity(root)
+            self.assertFalse(any(h.rule == "no_hardcoded_android_data_path" for h in hits))
+
+            _write(
+                root,
+                "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/Path.kt",
+                'package com.mobiinfer.demo\nclass Path {\n'
+                '    val bad = "/data/user/0/com.mobiinfer.demo/files"\n}\n',
+            )
+            hits = guards.check_kotlin_cpp_jni_symbol_parity(root)
+            self.assertTrue(any(h.rule == "no_hardcoded_android_data_path" for h in hits))
+
+    def test_g10_static_state_gradle_and_server_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_clean_repo(root)
+            self.assertEqual(guards.check_no_mutable_static_and_gradle_ssot(root), [])
+
+            gradle = root / "Android-App/MobiInfer-Android/app/build.gradle.kts"
+            clean = gradle.read_text(encoding="utf-8")
+            for regression in (
+                clean + 'val other = System.getenv("HEXAGON_TOOLS_ROOT")\n',
+                clean + 'val path = "$sdk/ndk/26.1.1234567"\n',
+                clean + 'val path = "$sdk/cmake/3.31.9/bin/cmake"\n',
+                clean.replace("tools/HEXAGON_Tools", "tools/HEXAGON_Tools/20.0.01"),
+            ):
+                with self.subTest(gradle=regression):
+                    gradle.write_text(regression, encoding="utf-8")
+                    hits = guards.check_no_mutable_static_and_gradle_ssot(root)
+                    self.assertEqual([h.rule for h in hits], ["gradle_toolchain_ssot"])
+            gradle.write_text(clean, encoding="utf-8")
+
+            _write(root, "tools/server/server.cpp", "httplib::Server server;\n")
+            hits = guards.check_no_mutable_static_and_gradle_ssot(root)
+            self.assertTrue(any(h.rule == "server_exception_handler" for h in hits))
+
     def test_missing_targets_fail_closed(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -728,6 +948,64 @@ class DiffRatchetTests(unittest.TestCase):
             hits_guard = self._run_diff(root, rel, 'guard.set("FOO", "1");\n', 1, ['guard.set("FOO", "1");'])
             self.assertEqual(hits_guard, [])
 
+    def test_g10_static_container_and_getenv_ratchets(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            rel = "src/runtime-state.cpp"
+            hits = self._run_diff(
+                root,
+                rel,
+                "static std::vector<int> cache;\n",
+                1,
+                ["static std::vector<int> cache;"],
+            )
+            self.assertEqual([h.rule for h in hits], ["diff_no_mutable_static_container"])
+
+            hits_map = self._run_diff(
+                root,
+                "tools/server/server-state.cpp",
+                "static std::map<int, int> cache;\n",
+                1,
+                ["static std::map<int, int> cache;"],
+            )
+            self.assertEqual([h.rule for h in hits_map], ["diff_no_mutable_static_container"])
+
+            hits_getenv = self._run_diff(
+                root,
+                rel,
+                'static const char * mode = std::getenv("MODE");\n',
+                1,
+                ['static const char * mode = std::getenv("MODE");'],
+            )
+            self.assertIn("diff_no_static_getenv", [h.rule for h in hits_getenv])
+
+            for line in (
+                "static thread_local std::vector<int> cache;",
+                "thread_local static std::map<int, int> cache;",
+                "const static std::vector<int> limits = {1, 2};",
+                "static std::vector<int> const limits = {1, 2};",
+                "static std::map<llama_seq_id, uint32_t> build_seq_to_output_row(const llama_ubatch & ubatch, uint32_t row_offset) {",
+                "static std::vector<uint32_t> llama_memory_hybrid_idx_ns(const llama_kv_cache::slot_info_vec_t & sinfos) {",
+                "static void init_quantize_state_counters(quantize_state_impl & qs, std::vector<tensor_metadata> & metadata) {",
+                "static std::vector<std::string> split_csv(const std::string & s) {",
+                "static std::vector<ggml_backend_buffer_t> part_leaf_buffers(const moe_window_arena::part & p);",
+                "static std::vector<int> ids();",
+                "static std::vector<int> ids(int count);",
+            ):
+                with self.subTest(line=line):
+                    self.assertEqual(self._run_diff(root, rel, line + "\n", 1, [line]), [])
+
+            for line in (
+                "static std::vector<int> slots(8);",
+                "static std::vector<int> slots(8, 0);",
+                "static std::map<int, std::vector<int>> cache{};",
+                "static std::vector<const char *> labels = make_labels();",
+                "void update() { static std::vector<int> cache; }",
+            ):
+                with self.subTest(line=line):
+                    hits = self._run_diff(root, rel, line + "\n", 1, [line])
+                    self.assertEqual([h.rule for h in hits], ["diff_no_mutable_static_container"])
+
             # android_env_guard.h itself is exempt
             guard_hdr = "Android-App/MobiInfer-Android/app/src/main/cpp/android_env_guard.h"
             hits_hdr = self._run_diff(root, guard_hdr, '::setenv(k, v, 1);\n', 1, ['::setenv(k, v, 1);'])
@@ -840,16 +1118,42 @@ class DiffRatchetTests(unittest.TestCase):
     def test_expanded_abort_atoi_getenv_and_sdcpp_patch_ratchets(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            # Expanded abort coverage (tools/mtmd, tools/imagegen, ggml-vulkan, src, common/speculative.cpp)
+            # Expanded abort coverage (tools/mtmd, tools/imagegen, ggml-vulkan, src, common/speculative*)
             for rel in (
                 "tools/mtmd/clip.cpp",
                 "tools/imagegen/imagegen.cpp",
                 "ggml/src/ggml-vulkan/ggml-vulkan.cpp",
                 "src/llama-context.cpp",
+                "src/llama-context-graph.cpp",
+                "src/llama-context-output.cpp",
+                "src/llama-context-state.cpp",
+                "src/llama-context-moe.cpp",
+                "src/llama-context-api.cpp",
                 "common/speculative.cpp",
+                "common/speculative-dflash.cpp",
+                "common/speculative-dspine.cpp",
+                "common/speculative-mtp.cpp",
+                "common/speculative-internal.h",
             ):
                 hits = self._run_diff(root, rel, 'GGML_ABORT("boom");\n', 1, ['GGML_ABORT("boom");'])
                 self.assertEqual([h.rule for h in hits], ["diff_no_new_abort"], rel)
+
+            # Expanded setenv coverage across split common/speculative* files
+            for rel in (
+                "common/speculative.cpp",
+                "common/speculative-dflash.cpp",
+                "common/speculative-dspine.cpp",
+                "common/speculative-mtp.cpp",
+                "common/speculative-internal.h",
+            ):
+                hits_setenv = self._run_diff(
+                    root,
+                    rel,
+                    'setenv("LLAMA_SPEC_TEST", "1", 1);\n',
+                    1,
+                    ['setenv("LLAMA_SPEC_TEST", "1", 1);'],
+                )
+                self.assertEqual([h.rule for h in hits_setenv], ["diff_no_bare_setenv"], rel)
 
             # diff_no_new_atoi blocks newly added atoi/atol/atoll in runtime paths, allows tests
             hits_atoi = self._run_diff(
@@ -1099,7 +1403,6 @@ class DiffRatchetTests(unittest.TestCase):
     def test_synchronize_inside_process_ubatch_blocked(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            rel = "src/llama-context.cpp"
             body = (
                 "int llama_context::process_ubatch(const llama_ubatch & ubatch) {\n"
                 "    this->synchronize();\n"
@@ -1110,11 +1413,14 @@ class DiffRatchetTests(unittest.TestCase):
                 "    return 0;\n"
                 "}\n"
             )
-            hits_bad = self._run_diff(root, rel, body, 2, ["    this->synchronize();"])
-            self.assertEqual([h.rule for h in hits_bad], ["diff_no_sync_in_process_ubatch"])
+            for rel in ("src/llama-context.cpp", "src/llama-context-graph.cpp"):
+                hits_bad = self._run_diff(root, rel, body, 2, ["    this->synchronize();"])
+                self.assertEqual([h.rule for h in hits_bad], ["diff_no_sync_in_process_ubatch"], rel)
 
-            hits_ok = self._run_diff(root, rel, body, 6, ["    this->synchronize();"])
-            self.assertEqual(hits_ok, [])
+                hits_ok = self._run_diff(root, rel, body, 6, ["    this->synchronize();"])
+                self.assertEqual(hits_ok, [], rel)
+
+            rel = "src/llama-context.cpp"
 
             # Deep inside a >650-line process_ubatch (>600 lines from header) must still be caught.
             long_body = (
@@ -1595,6 +1901,197 @@ jbyte * raw = env->GetByteArrayElements(arr, nullptr);
                 self._run_diff(root, jni_rel, trivial_jni, 3, ["    return 42;"]),
                 [],
             )
+
+    def test_diff_g5_hexagon_split_tu_vtable_and_cpp_member_exclusions(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 1. Split Hexagon TUs enforce G5 on C-ABI vtable functions (including host_buffer & free).
+            bad_cases = (
+                (
+                    "ggml/src/ggml-hexagon/ggml-hexagon-buffer.cpp",
+                    "static ggml_backend_buffer_t ggml_backend_hexagon_buffer_type_alloc_buffer(\n"
+                    "    ggml_backend_buffer_type_t buft, size_t size) {\n"
+                    "    std::vector<int> scratch(4);\n"
+                    "    return nullptr;\n"
+                    "}\n",
+                    3,
+                    "    std::vector<int> scratch(4);",
+                ),
+                (
+                    "ggml/src/ggml-hexagon/ggml-hexagon-buffer.cpp",
+                    "static ggml_backend_buffer_t ggml_backend_hexagon_host_buffer_type_alloc_buffer(\n"
+                    "    ggml_backend_buffer_type_t buft, size_t size) {\n"
+                    "    auto * p = new int(1);\n"
+                    "    return nullptr;\n"
+                    "}\n",
+                    3,
+                    "    auto * p = new int(1);",
+                ),
+                (
+                    "ggml/src/ggml-hexagon/ggml-hexagon-graph.cpp",
+                    "ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, ggml_cgraph * graph) {\n"
+                    "    std::string tag = \"graph\";\n"
+                    "    return GGML_STATUS_SUCCESS;\n"
+                    "}\n",
+                    2,
+                    '    std::string tag = "graph";',
+                ),
+                (
+                    "ggml/src/ggml-hexagon/ggml-hexagon-procs.cpp",
+                    "void * ggml_backend_hexagon_get_proc_address(ggml_backend_reg_t reg, const char * name) {\n"
+                    "    std::string key(name);\n"
+                    "    return nullptr;\n"
+                    "}\n",
+                    2,
+                    "    std::string key(name);",
+                ),
+                (
+                    "ggml/src/ggml-hexagon/ggml-hexagon.cpp",
+                    "static void ggml_backend_hexagon_free(ggml_backend_t backend) {\n"
+                    "    std::string msg = \"free\";\n"
+                    "}\n",
+                    2,
+                    '    std::string msg = "free";',
+                ),
+            )
+            for rel, body, line_no, added_line in bad_cases:
+                with self.subTest(rel=rel, line=added_line):
+                    hits = self._run_diff(root, rel, body, line_no, [added_line])
+                    self.assertEqual([h.rule for h in hits], ["diff_c_abi_exception_containment"])
+
+            # 2. Properly contained vtable callbacks in split TUs pass cleanly.
+            good_graph = (
+                "ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, ggml_cgraph * graph) {\n"
+                "    try {\n"
+                "        std::string tag = \"graph\";\n"
+                "        return GGML_STATUS_SUCCESS;\n"
+                "    } catch (...) {\n"
+                "        return GGML_STATUS_FAILED;\n"
+                "    }\n"
+                "}\n"
+            )
+            self.assertEqual(
+                self._run_diff(
+                    root,
+                    "ggml/src/ggml-hexagon/ggml-hexagon-graph.cpp",
+                    good_graph,
+                    3,
+                    ['        std::string tag = "graph";'],
+                ),
+                [],
+            )
+
+            # 3. C++ member ctors/dtors/methods and inline struct ctors must NOT be falsely flagged.
+            cpp_members = (
+                "struct ggml_backend_hexagon_buffer_type_context {\n"
+                "    ggml_backend_hexagon_buffer_type_context(const std::string & name) {\n"
+                "        std::string copy = name;\n"
+                "    }\n"
+                "    explicit ggml_backend_hexagon_buffer_type_context(int dev_id) {\n"
+                "        std::string tag = std::to_string(dev_id);\n"
+                "    }\n"
+                "    inline ggml_backend_hexagon_buffer_type_context(int dev_id, bool host) {\n"
+                "        std::vector<int> flags(2);\n"
+                "    }\n"
+                "    constexpr ggml_backend_hexagon_buffer_type_context(size_t n) {\n"
+                "        std::vector<int> scratch(n);\n"
+                "    }\n"
+                "    explicit inline ggml_backend_hexagon_buffer_type_context(const char * label) {\n"
+                "        std::string s(label);\n"
+                "    }\n"
+                "    virtual ~ggml_backend_hexagon_buffer_type_context() {\n"
+                "        std::string cleanup = \"ok\";\n"
+                "    }\n"
+                "};\n"
+                "ggml_backend_hexagon_device_context::ggml_backend_hexagon_device_context(int dev_id) {\n"
+                "    buffer_type.context = new ggml_backend_hexagon_buffer_type_context(\"htp\");\n"
+                "}\n"
+                "ggml_backend_hexagon_device_context::~ggml_backend_hexagon_device_context() {\n"
+                "    std::string done = \"dtor\";\n"
+                "}\n"
+                "void ggml_backend_hexagon_device_context::ggml_backend_hexagon_buffer_helper() {\n"
+                "    std::vector<int> scratch(2);\n"
+                "}\n"
+            )
+            self.assertEqual(
+                self._run_diff(
+                    root,
+                    "ggml/src/ggml-hexagon/ggml-hexagon-buffer.cpp",
+                    cpp_members,
+                    1,
+                    cpp_members.splitlines(),
+                ),
+                [],
+            )
+
+            # 4. Split imagegen TU export check works and ignores C++ scoped member definitions.
+            bad_ig_split = (
+                "int imagegen_generate(struct imagegen_ctx * ctx) {\n"
+                "    std::vector<int> buf(4);\n"
+                "    return 0;\n"
+                "}\n"
+            )
+            hits_ig = self._run_diff(
+                root,
+                "tools/imagegen/imagegen-runtime.cpp",
+                bad_ig_split,
+                2,
+                ["    std::vector<int> buf(4);"],
+            )
+            self.assertEqual([h.rule for h in hits_ig], ["diff_c_abi_exception_containment"])
+
+            cpp_ig_member = (
+                "int ImageGenRunner::imagegen_generate(struct imagegen_ctx * ctx) {\n"
+                "    std::vector<int> buf(4);\n"
+                "    return 0;\n"
+                "}\n"
+            )
+            self.assertEqual(
+                self._run_diff(
+                    root,
+                    "tools/imagegen/imagegen-runtime.cpp",
+                    cpp_ig_member,
+                    2,
+                    ["    std::vector<int> buf(4);"],
+                ),
+                [],
+            )
+
+    def test_split_tu_diff_ratchet_coverage(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Verify split TUs across all modularized subsystems retain abort/setenv/getenv/G10 coverage.
+            for rel in (
+                "src/llama-kv-cache-seq.cpp",
+                "src/llama-moe-slot-decode.cpp",
+                "tools/server/server-context-slot.cpp",
+                "tools/server/server-route-registry.cpp",
+                "ggml/src/ggml-hexagon/htp-fusion-moe.cpp",
+                "ggml/src/ggml-hexagon/htp-kparams-attn.cpp",
+                "Android-App/MobiInfer-Android/app/src/main/cpp/jni_dense_chat.cpp",
+                "Android-App/MobiInfer-Android/app/src/main/cpp/moe_runtime_session.cpp",
+            ):
+                with self.subTest(rel=rel):
+                    hits_abort = self._run_diff(root, rel, 'GGML_ABORT("boom");\n', 1, ['GGML_ABORT("boom");'])
+                    self.assertEqual([h.rule for h in hits_abort], ["diff_no_new_abort"])
+                    hits_env = self._run_diff(
+                        root,
+                        rel,
+                        'const char * v = std::getenv("MOBI_TEST");\n',
+                        1,
+                        ['const char * v = std::getenv("MOBI_TEST");'],
+                    )
+                    self.assertEqual([h.rule for h in hits_env], ["diff_no_raw_getenv"])
+
+            # Split common/arg-*.cpp retains atoi & getenv coverage.
+            hits_arg = self._run_diff(
+                root,
+                "common/arg-model.cpp",
+                'int x = std::atoi(std::getenv("K"));\n',
+                1,
+                ['int x = std::atoi(std::getenv("K"));'],
+            )
+            self.assertEqual({h.rule for h in hits_arg}, {"diff_no_new_atoi", "diff_no_raw_getenv"})
 
     def test_cli_main_passes_on_clean_repo(self) -> None:
         with tempfile.TemporaryDirectory() as td:

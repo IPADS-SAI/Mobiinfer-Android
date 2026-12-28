@@ -1,5 +1,5 @@
 // Hexagon simulator parity & 40-bit DMA64 guard test for fused MUL_MAT_QK_NORM
-// (patches/sdcpp/102-hexagon-qk-norm-dma64.patch).
+// (patches/sdcpp/104-hexagon-qk-norm-dma64.patch).
 //
 // Exercises the exact production op_matmul_qk_norm() / hmx_mm_op_matmul_qk_norm()
 // / hmx_mm_2d_f32() path from sdcpp's matmul-ops.c on v79 (32-bit fallback guard),

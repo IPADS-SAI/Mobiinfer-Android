@@ -707,6 +707,10 @@ struct llm_graph_params {
     // decoder embd batches; participates in allow_reuse() so legacy embd batches stay distinct.
     bool    dflash_fused_inject = false;
 
+    // Opt-in per-batch device-side greedy argmax:
+    // appends ggml_argmax(t_logits) on device and skips full-vocab D2H logits copy.
+    bool    greedy_argmax = false;
+
     // Skip building & extracting target embeddings_layer_inp tensors (e.g., lossless SWA-masked prefix).
     bool     embeddings_layer_inp_skip      = false;
     uint32_t embeddings_layer_inp_tail_rows = 0;
@@ -818,8 +822,9 @@ struct llm_graph_params {
 
             // check that the outputs are the same for all samplers
             for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
-                if (ubatch.output[i]    != other.ubatch.output[i] ||
-                    ubatch.seq_id[i][0] != other.ubatch.seq_id[i][0]) {
+                if (ubatch.output[i]         != other.ubatch.output[i] ||
+                    ubatch.wants_sampling(i) != other.ubatch.wants_sampling(i) ||
+                    ubatch.seq_id[i][0]      != other.ubatch.seq_id[i][0]) {
                     return false;
                 }
             }
@@ -830,6 +835,7 @@ struct llm_graph_params {
             cparams.embeddings  == other.cparams.embeddings  &&
             cparams.embeddings_masked == other.cparams.embeddings_masked &&
             cparams.causal_attn == other.cparams.causal_attn &&
+            cparams.qsa_stream_topk == other.cparams.qsa_stream_topk &&
             cparams.n_expert_used == other.cparams.n_expert_used &&
             arch  == other.arch  &&
             gtype == other.gtype &&
@@ -860,6 +866,7 @@ struct llm_graph_params {
             a4_aux_rows == other.a4_aux_rows &&
             a4_block_rows == other.a4_block_rows &&
             dflash_fused_inject == other.dflash_fused_inject &&
+            greedy_argmax == other.greedy_argmax &&
             embeddings_layer_inp_skip == other.embeddings_layer_inp_skip &&
             embeddings_layer_inp_tail_rows == other.embeddings_layer_inp_tail_rows &&
             dspine_active == other.dspine_active &&
@@ -899,6 +906,7 @@ public:
 
     ggml_tensor * get_inp_tokens()  const { return t_inp_tokens; }
     ggml_tensor * get_logits()      const { return t_logits; }
+    ggml_tensor * get_argmax()      const { return t_argmax; }
     // aux LM-head logits: rows [n_outputs, n_outputs + n_aux_total) of the head matrix,
     // only present when the graph was built with aux rows (see llm_graph_params::aux_rows)
     ggml_tensor * get_aux_logits()  const { return t_aux_logits; }
@@ -952,6 +960,7 @@ public:
     ggml_tensor * t_inp_tokens  = nullptr;
     ggml_tensor * t_inp_embd    = nullptr; // [n_embd_inp, n_tokens]
     ggml_tensor * t_logits      = nullptr;
+    ggml_tensor * t_argmax      = nullptr; // I32 [n_outputs] (device-side greedy argmax)
     ggml_tensor * t_aux_logits  = nullptr; // [n_vocab, n_aux_total] rows of the head matrix after the verify rows
     ggml_tensor * t_aux_top_k_ids  = nullptr; // I32 [3*k]   (T20 device top-k ids per aux row)
     ggml_tensor * t_aux_top_k_vals = nullptr; // F32 [4*k]   (T20 shared-pool candidate values)
@@ -1084,6 +1093,7 @@ struct llm_graph_context {
     const llama_cross            * cross;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
+    const bool greedy_argmax;
 
     const llm_graph_cb & cb_func;
 

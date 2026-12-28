@@ -4,11 +4,13 @@ import android.app.ActivityManager
 import android.app.ApplicationExitInfo
 import android.content.Context
 import android.content.SharedPreferences
+import android.content.pm.PackageManager
 import android.os.Build
 import android.util.Log
 import java.io.File
 import java.io.PrintWriter
 import java.io.StringWriter
+import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -39,6 +41,10 @@ object CrashReportStore {
     private const val HTP_PROBE_PENDING_NAME = "htp-probe.pending"
     private const val MAX_TRACE_BYTES = 64 * 1024
     internal const val MAX_REPORT_TEXT_CHARS = 150_000
+    internal const val SIGNING_CERT_SHORT_HEX_LEN = 16
+    internal const val MAX_SIGNING_CERT_DIGESTS = 4
+    private val GIT_COMMIT_HEX_REGEX = Regex("^[0-9a-f]{7,40}$")
+    private val SIGNING_CERT_FULL_HEX_REGEX = Regex("^[0-9a-f]{16,64}$")
 
     const val TYPE_UNCAUGHT_EXCEPTION = "uncaught_exception"
     const val TYPE_NATIVE_EXIT = "native_exit"
@@ -60,6 +66,8 @@ object CrashReportStore {
         val abi: String,
         val summary: String,
         val reportText: String,
+        val buildCommit: String = "unknown",
+        val apkSigningCertSha256: String = "unknown",
     )
 
     data class HistoricalExitSample(
@@ -84,6 +92,9 @@ object CrashReportStore {
         val abi: String,
         val firmware: String,
         val kernel: String,
+        val buildCommit: String = "unknown",
+        val apkSigningCertSha256: String = "unknown",
+        val officialSigningCertSha256: String = "",
     )
 
     @Volatile
@@ -226,6 +237,8 @@ object CrashReportStore {
             abi = meta.abi,
             summary = summary,
             reportText = sanitizeAndBound(sb.toString()),
+            buildCommit = sanitizeGitCommit(meta.buildCommit),
+            apkSigningCertSha256 = sanitizeSigningCertSha256Short(meta.apkSigningCertSha256),
         )
         writePendingAtomic(crashDir, report)
         return report
@@ -293,6 +306,8 @@ object CrashReportStore {
                     abi = meta.abi,
                     summary = DiagnosticReportBuilder.sanitizeDiagnosticText(summary).take(220),
                     reportText = sanitizeAndBound(sb.toString()),
+                    buildCommit = sanitizeGitCommit(meta.buildCommit),
+                    apkSigningCertSha256 = sanitizeSigningCertSha256Short(meta.apkSigningCertSha256),
                 )
                 writePendingAtomic(crashDir, report)
                 return report
@@ -338,6 +353,8 @@ object CrashReportStore {
                 abi = meta.abi,
                 summary = DiagnosticReportBuilder.sanitizeDiagnosticText(rawSummary).take(220),
                 reportText = sanitizeAndBound(sb.toString()),
+                buildCommit = sanitizeGitCommit(meta.buildCommit),
+                apkSigningCertSha256 = sanitizeSigningCertSha256Short(meta.apkSigningCertSha256),
             )
             writePendingAtomic(crashDir, report)
             return report
@@ -397,6 +414,65 @@ object CrashReportStore {
         else -> "REASON_$reason"
     }
 
+    internal fun computeSigningCertSha256Short(certBytesList: List<ByteArray>): String {
+        if (certBytesList.isEmpty()) return "unknown"
+        val digest = try {
+            MessageDigest.getInstance("SHA-256")
+        } catch (_: Exception) {
+            return "unknown"
+        }
+        val hexDigits = "0123456789abcdef"
+        val digests = certBytesList
+            .asSequence()
+            .filter { it.isNotEmpty() }
+            .map { bytes ->
+                digest.reset()
+                val hash = digest.digest(bytes)
+                val out = CharArray(SIGNING_CERT_SHORT_HEX_LEN)
+                for (i in 0 until SIGNING_CERT_SHORT_HEX_LEN / 2) {
+                    val v = hash[i].toInt() and 0xFF
+                    out[i * 2] = hexDigits[v ushr 4]
+                    out[i * 2 + 1] = hexDigits[v and 0x0F]
+                }
+                String(out)
+            }
+            .distinct()
+            .sorted()
+            .take(MAX_SIGNING_CERT_DIGESTS)
+            .toList()
+        return if (digests.isEmpty()) "unknown" else digests.joinToString(",")
+    }
+
+    internal fun sanitizeGitCommit(raw: String?): String {
+        val cleaned = raw?.trim()?.lowercase(Locale.US).orEmpty()
+        return if (GIT_COMMIT_HEX_REGEX.matches(cleaned)) cleaned.take(12) else "unknown"
+    }
+
+    internal fun sanitizeSigningCertSha256Short(raw: String?): String {
+        if (raw.isNullOrBlank()) return "unknown"
+        val tokens = raw.split(',')
+            .asSequence()
+            .map { it.trim().lowercase(Locale.US).replace(":", "") }
+            .filter { SIGNING_CERT_FULL_HEX_REGEX.matches(it) }
+            .map { it.take(SIGNING_CERT_SHORT_HEX_LEN) }
+            .distinct()
+            .sorted()
+            .take(MAX_SIGNING_CERT_DIGESTS)
+            .toList()
+        return if (tokens.isEmpty()) "unknown" else tokens.joinToString(",")
+    }
+
+    internal fun resolveBuildSignatureStatus(
+        actualSha256Short: String,
+        officialSha256Short: String = "",
+    ): String {
+        val actual = sanitizeSigningCertSha256Short(actualSha256Short)
+        if (actual == "unknown") return "unknown"
+        val pinned = sanitizeSigningCertSha256Short(officialSha256Short)
+        if (pinned == "unknown") return "unpinned"
+        return if (actual == pinned) "official" else "unofficial"
+    }
+
     internal fun serializePending(report: PendingCrashReport): String {
         val sb = StringBuilder(report.reportText.length + 512)
         sb.append('{')
@@ -405,6 +481,10 @@ object CrashReportStore {
         sb.append(",\"exit_timestamp_ms\":").append(report.exitTimestampMs)
         sb.append(",\"app_version\":").append(LocalApiSnippetBuilder.jsonString(report.appVersion))
         sb.append(",\"version_code\":").append(report.versionCode)
+        sb.append(",\"build_commit\":").append(LocalApiSnippetBuilder.jsonString(sanitizeGitCommit(report.buildCommit)))
+        sb.append(",\"apk_signing_cert_sha256\":").append(
+            LocalApiSnippetBuilder.jsonString(sanitizeSigningCertSha256Short(report.apkSigningCertSha256))
+        )
         sb.append(",\"android_release\":").append(LocalApiSnippetBuilder.jsonString(report.androidRelease))
         sb.append(",\"sdk_int\":").append(report.sdkInt)
         sb.append(",\"device_manufacturer\":").append(LocalApiSnippetBuilder.jsonString(report.deviceManufacturer))
@@ -440,6 +520,8 @@ object CrashReportStore {
             abi = (parsed["abi"] as? String).orEmpty().ifBlank { "arm64-v8a" },
             summary = DiagnosticReportBuilder.sanitizeDiagnosticText((parsed["summary"] as? String).orEmpty()),
             reportText = DiagnosticReportBuilder.sanitizeDiagnosticText(text),
+            buildCommit = sanitizeGitCommit(parsed["build_commit"] as? String),
+            apkSigningCertSha256 = sanitizeSigningCertSha256Short(parsed["apk_signing_cert_sha256"] as? String),
         )
     }
 
@@ -465,6 +547,25 @@ object CrashReportStore {
         return parsed
     }
 
+    private fun collectApkSigningCertSha256Short(context: Context): String = runCatching {
+        val pm = context.packageManager
+        val pkgName = context.packageName
+        val certBytes: List<ByteArray> = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val info = pm.getPackageInfo(pkgName, PackageManager.GET_SIGNING_CERTIFICATES)
+            val signingInfo = info.signingInfo
+            val signers = signingInfo?.apkContentsSigners?.takeIf { it.isNotEmpty() }
+                ?: signingInfo?.signingCertificateHistory?.takeIf { it.isNotEmpty() }?.let { arrayOf(it.last()) }
+                ?: emptyArray()
+            signers.map { it.toByteArray() }
+        } else {
+            @Suppress("DEPRECATION")
+            val info = pm.getPackageInfo(pkgName, PackageManager.GET_SIGNATURES)
+            @Suppress("DEPRECATION")
+            info.signatures?.map { it.toByteArray() }.orEmpty()
+        }
+        computeSigningCertSha256Short(certBytes)
+    }.getOrDefault("unknown")
+
     private fun collectDeviceMetadata(context: Context): DeviceMetadata {
         val soc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             Build.SOC_MODEL.orEmpty().ifBlank { Build.HARDWARE.orEmpty() }
@@ -483,6 +584,9 @@ object CrashReportStore {
             abi = abi,
             firmware = Build.DISPLAY.orEmpty(),
             kernel = System.getProperty("os.version").orEmpty(),
+            buildCommit = sanitizeGitCommit(BuildConfig.GIT_COMMIT),
+            apkSigningCertSha256 = collectApkSigningCertSha256Short(context),
+            officialSigningCertSha256 = BuildConfig.OFFICIAL_SIGNING_CERT_SHA256_SHORT,
         )
     }
 
@@ -538,6 +642,15 @@ object CrashReportStore {
         sb.append("Note: User chat messages and prompts are never included.\n\n")
         sb.append("## App & Device\n")
         sb.append("- App Version: ").append(meta.appVersion).append(" (code ").append(meta.versionCode).append(")\n")
+        val commit = sanitizeGitCommit(meta.buildCommit)
+        val sigDigest = sanitizeSigningCertSha256Short(meta.apkSigningCertSha256)
+        val sigStatus = resolveBuildSignatureStatus(sigDigest, meta.officialSigningCertSha256)
+        sb.append("- Build Commit: ").append(commit).append('\n')
+        sb.append("- APK Signing Cert (SHA-256): ").append(sigDigest)
+        if (sigStatus == "official" || sigStatus == "unofficial") {
+            sb.append(" (").append(sigStatus).append(')')
+        }
+        sb.append('\n')
         sb.append("- Android: ").append(meta.androidRelease).append(" (API ").append(meta.sdkInt).append(")\n")
         sb.append("- Device: ").append(listOf(meta.deviceManufacturer, meta.deviceModel).filter { it.isNotBlank() }.joinToString(" ")).append('\n')
         sb.append("- SoC / ABI: ").append(meta.socModel).append(" / ").append(meta.abi).append('\n')

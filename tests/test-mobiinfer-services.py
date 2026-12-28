@@ -276,6 +276,12 @@ class Speech(unittest.TestCase):
             for path in (speech, stream):
                 for invalid in ({}, dict(args, input=""), dict(args, model="unknown")):
                     self.assertIn("error", call(path, invalid, 500))
+                for invalid in (dict(args, inference_timesteps=0),
+                                dict(args, inference_timesteps=101),
+                                dict(args, max_steps=0),
+                                dict(args, max_steps=2001)):
+                    self.assertIn("error", call(path, invalid, 400))
+                self.assertEqual(call("/health")["status"], "ok")
             for invalid in (dict(args, response_format="ogg"), dict(args, reference_audio="YWJj")):
                 self.assertIn("error", call(speech, invalid, 500))
 

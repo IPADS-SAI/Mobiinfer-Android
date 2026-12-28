@@ -79,6 +79,7 @@ bool    live_test_fail_bind();
 bool    live_test_fail_chunk_map();
 bool    live_test_fail_k8_map();
 bool    live_test_fail_pool_unmap();
+bool    live_test_fail_defer_alloc();
 bool    live_test_force_chunk_shortage();
 bool    live_test_no_tick_grow();
 int     live_test_unmap_passes();
@@ -152,8 +153,11 @@ struct llama_moe_env_config {
     bool        drop_cached_expert_pages = false; // LLAMA_MOE_DROP_CACHED_EXPERT_PAGES
     bool        dsp_slot_fastpath        = true;  // LLAMA_MOE_DSP_SLOT_FASTPATH (all-resident DSP table lookup)
     bool        dsp_slot_map_stage2      = false; // LLAMA_MOE_DSP_SLOT_MAP_STAGE2 (HTP_OP_MOE_MAP_SLOTS + miss resume)
+    bool        dsp_slot_map_stage2_explicit = false; // true when LLAMA_MOE_DSP_SLOT_MAP_STAGE2 / prop explicitly set
     int32_t     dsp_slot_map_stage2_streak = 6;   // LLAMA_MOE_DSP_STAGE2_STREAK (0=immediate, 1..32=0-miss streak to graduate)
+    bool        dsp_slot_map_stage2_streak_explicit = false;
     bool        dsp_slot_map_stage2_warm_promote = false; // LLAMA_MOE_DSP_STAGE2_WARM_PROMOTE (opt-in: promote partial layers when adaptive depth hits 0)
+    bool        dsp_slot_map_stage2_warm_promote_explicit = false;
     llama_moe::decode_split::mode decode_split_overlap = llama_moe::decode_split::mode::auto_mode; // LLAMA_MOE_DECODE_SPLIT_OVERLAP (0=off, 1=on, auto)
     bool        decode_split_defer_lookahead = true;  // LLAMA_MOE_DECODE_SPLIT_DEFER_LOOKAHEAD (1=overlap lookahead pred with Phase B UFS wait)
     bool        decode_split_profile         = false; // LLAMA_MOE_DECODE_SPLIT_PROFILE (opt-in per-phase breakdown summary)
@@ -167,6 +171,7 @@ struct llama_moe_env_config {
     bool        prefill_profile           = false; // LLAMA_MOE_PREFILL_PROFILE (opt-in per-layer UFS/HTP overlap trace)
     bool        prefill_adaptive_io       = true;  // LLAMA_MOE_PREFILL_ADAPTIVE_IO (UFS-aware all_rows/topk + early L0)
     bool        prefill_delta_prealloc    = true;  // LLAMA_MOE_PREFILL_DELTA_PREALLOC (async ION delta-bank prealloc)
+    bool        prefill_delta_interleaved = false; // LLAMA_MOE_PREFILL_DELTA_INTERLEAVED (opt-in interleaved target-bounded dual-bank prealloc)
     bool        prefill_all_rows_present  = false; // LLAMA_MOE_PREFILL_PREFETCH_ALL_ROWS explicit override
     int         prefill_all_rows_val      = 512;
     bool        prefill_pf_topk_present   = false; // LLAMA_MOE_PREFILL_PREFETCH_TOPK explicit override

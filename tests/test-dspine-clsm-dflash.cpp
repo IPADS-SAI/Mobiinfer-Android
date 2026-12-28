@@ -1766,6 +1766,311 @@ static void run_minitail_case(
     std::remove(tgt_path.c_str());
     std::remove(dft_path.c_str());
 }
+
+static void test_dspine_graph_fusion_topology() {
+    constexpr int32_t H = 2048;
+    constexpr int32_t n_layer = 5;
+    constexpr int32_t n_vocab = 256;
+    constexpr int32_t n_sl = 64;
+    constexpr int32_t sel_rank = 64;
+    constexpr int32_t sel_topk = 16;
+    constexpr int32_t K_pre = 16;
+
+    const std::vector<int32_t> qsa_layers = { 23, 27, 31, 35, 39 };
+    const std::vector<int32_t> gdn_layers = { -1, -1, 34, 34, 38 };
+    const std::vector<int32_t> gdn_modes  = {  0,  0,  1,  2,  2 };
+
+    std::vector<int32_t> sl_ids(n_sl);
+    for (int32_t i = 0; i < n_sl; ++i) sl_ids[i] = i * 3 + 5;
+
+    const std::string tgt_path = make_tmp_path("fusion_topo_tgt");
+    const std::string dft_path = make_tmp_path("fusion_topo_dft");
+    write_mini_target_gguf(tgt_path, n_vocab, H, 911);
+    write_clsm_dflash_gguf(dft_path, n_layer, qsa_layers, gdn_layers, gdn_modes,
+            n_vocab, n_sl, sl_ids, sel_rank, sel_topk, GGML_TYPE_F32, 929);
+
+    unsetenv("LLAMA_DSPINE_SEL_TOPK");
+
+    llama_model_params mp = llama_model_default_params();
+    mp.n_gpu_layers = 0;
+    llama_model * model_tgt = llama_model_load_from_file(tgt_path.c_str(), mp);
+    llama_model * model_dft = llama_model_load_from_file(dft_path.c_str(), mp);
+    CHECK(model_tgt != nullptr && model_dft != nullptr);
+
+    struct eval_rec {
+        const ggml_tensor * node;
+        ggml_op             op;
+        const ggml_tensor * src0;
+        const ggml_tensor * src1;
+        int32_t             glu_op;
+        int32_t             unary_op;
+    };
+    struct trace_state {
+        bool                  recording = false;
+        std::vector<eval_rec> ops;
+    };
+    trace_state tr;
+
+    auto trace_cb = [](struct ggml_tensor * t, bool ask, void * ud) -> bool {
+        auto * st = static_cast<trace_state *>(ud);
+        auto is_empty_op = [](ggml_op op) -> bool {
+            return op == GGML_OP_NONE || op == GGML_OP_RESHAPE || op == GGML_OP_VIEW ||
+                   op == GGML_OP_PERMUTE || op == GGML_OP_TRANSPOSE;
+        };
+        if (ask && st && st->recording && t != nullptr && !is_empty_op(t->op)) {
+            eval_rec r{};
+            r.node     = t;
+            r.op       = t->op;
+            r.src0     = t->src[0];
+            r.src1     = t->src[1];
+            r.glu_op   = (t->op == GGML_OP_GLU)   ? (int32_t) ggml_get_glu_op(t)   : -1;
+            r.unary_op = (t->op == GGML_OP_UNARY) ? (int32_t) ggml_get_unary_op(t) : -1;
+            st->ops.push_back(r);
+        }
+        return false;
+    };
+
+    llama_context_params ct_p = llama_context_default_params();
+    ct_p.n_ctx = 64; ct_p.n_batch = 16; ct_p.n_ubatch = 16; ct_p.n_threads = 4; ct_p.n_threads_batch = 4;
+    llama_context * ctx_tgt = llama_init_from_model(model_tgt, ct_p);
+
+    llama_context_params cd_p = llama_context_default_params();
+    cd_p.n_ctx = 64; cd_p.n_batch = 16; cd_p.n_ubatch = 16; cd_p.n_threads = 4; cd_p.n_threads_batch = 4;
+    cd_p.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    cd_p.ctx_other = ctx_tgt;
+    cd_p.cb_eval = trace_cb;
+    cd_p.cb_eval_user_data = &tr;
+    llama_context * ctx_dft = llama_init_from_model(model_dft, cd_p);
+    CHECK(ctx_tgt != nullptr && ctx_dft != nullptr);
+    CHECK(llama_dspine_warmup(ctx_dft));
+
+    std::mt19937 gen(991);
+    auto rvec = [&](int64_t n, float stdv = 0.2f) {
+        std::normal_distribution<float> d(0.0f, stdv);
+        std::vector<float> v((size_t) n);
+        for (float & x : v) x = d(gen);
+        return v;
+    };
+    auto h_prev   = rvec(H);
+    auto aux_prev = rvec(5 * H);
+    auto bnd34    = rvec(3 * H);
+    auto bnd38    = rvec(3 * H);
+    auto gdn34    = rvec(32LL * 128 * 128, 0.05f);
+    auto gdn38    = rvec(32LL * 128 * 128, 0.05f);
+    std::vector<std::vector<float>> qk(n_layer), qv(n_layer);
+    for (int i = 0; i < n_layer; ++i) {
+        qk[i] = rvec((int64_t) K_pre * 2 * 256, 0.15f);
+        qv[i] = rvec((int64_t) K_pre * 2 * 256, 0.15f);
+    }
+
+    llama_dspine_step_input inp = {};
+    inp.anc_tok = 19;
+    inp.anc_pos = 32;
+    inp.seq_id  = 0;
+    inp.valid_prev = true;
+    inp.h_prev = h_prev.data();
+    inp.aux_prev = aux_prev.data();
+    inp.gdn_bnd_34 = bnd34.data();
+    inp.gdn_bnd_38 = bnd38.data();
+    inp.gdn_bnd_valid[0] = inp.gdn_bnd_valid[1] = inp.gdn_bnd_valid[2] = 1;
+    inp.use_ext_clsm = true;
+    inp.qsa_n_kv = K_pre;
+    for (int i = 0; i < n_layer; ++i) {
+        inp.qsa_k_ext[i] = qk[i].data();
+        inp.qsa_v_ext[i] = qv[i].data();
+    }
+    inp.gdn_s_ext[0] = gdn34.data();
+    inp.gdn_s_ext[1] = gdn38.data();
+
+    auto base_tensor = [](const ggml_tensor * t) -> const ggml_tensor * {
+        while (t != nullptr && t->view_src != nullptr) {
+            t = t->view_src;
+        }
+        return t;
+    };
+
+    // Capture debug h_raw / p1_logits once for numerical reference parity
+    inp.no_selector = true;
+    inp.capture_debug = true;
+    std::vector<llama_token> u_toks(7, -1);
+    CHECK(llama_dspine_draft_step(ctx_dft, &inp, u_toks.data(), 7) == 7);
+    size_t n_h = 0, n_l = 0;
+    const float * h_raw_ptr = llama_dspine_get_debug_h_raw(ctx_dft, &n_h);
+    const float * p1_l_ptr  = llama_dspine_get_debug_p1_logits(ctx_dft, &n_l);
+    CHECK(h_raw_ptr != nullptr && n_h == (size_t) (7 * H));
+    CHECK(p1_l_ptr  != nullptr && n_l == (size_t) (7 * n_sl));
+    std::vector<float> h_raw_ref(h_raw_ptr, h_raw_ptr + n_h);
+    std::vector<float> p1_l_ref(p1_l_ptr, p1_l_ptr + n_l);
+    auto ref_s = reference_selector_walk(model_dft, h_raw_ref.data(), p1_l_ref.data(), 7, H, n_sl, sl_ids,
+            sel_topk, sel_rank, inp.anc_tok);
+
+    // Inspect both HMX-sized (B=7) and HVX-sized (B=2) selector graphs
+    for (int32_t max_out : { 7, 2 }) {
+        tr.ops.clear();
+        tr.recording = true;
+        inp.no_selector = false;
+        inp.capture_debug = false;
+        std::vector<llama_token> s_toks((size_t) max_out, -1);
+        CHECK(llama_dspine_draft_step(ctx_dft, &inp, s_toks.data(), max_out) == max_out);
+        tr.recording = false;
+
+        for (int32_t p = 0; p < max_out; ++p) {
+            CHECK(s_toks[(size_t) p] == ref_s[(size_t) p]);
+        }
+
+        const auto & ops = tr.ops;
+        CHECK(!ops.empty());
+
+        // 1. Every layer emits canonical SwiGLU: MUL_MAT(gate) -> MUL_MAT(up) -> GLU(SWIGLU, gate, up) -> MUL_MAT(down)
+        int ffn_swiglu_matched = 0;
+        for (int li = 0; li < n_layer; ++li) {
+            const auto & layer = model_dft->layers[li];
+            bool found = false;
+            for (size_t i = 0; i + 3 < ops.size(); ++i) {
+                if (ops[i].op == GGML_OP_MUL_MAT && ops[i].src0 == layer.ffn_gate) {
+                    CHECK(ops[i + 1].op == GGML_OP_MUL_MAT && ops[i + 1].src0 == layer.ffn_up);
+                    CHECK(ops[i + 1].src1 == ops[i].src1);
+                    CHECK(ops[i + 2].op == GGML_OP_GLU && ops[i + 2].glu_op == (int32_t) GGML_GLU_OP_SWIGLU);
+                    CHECK(ops[i + 2].src0 == ops[i].node && ops[i + 2].src1 == ops[i + 1].node);
+                    CHECK(ops[i + 3].op == GGML_OP_MUL_MAT && ops[i + 3].src0 == layer.ffn_down);
+                    CHECK(ops[i + 3].src1 == ops[i + 2].node);
+                    found = true;
+                    break;
+                }
+            }
+            CHECK(found);
+            ffn_swiglu_matched++;
+        }
+        CHECK(ffn_swiglu_matched == n_layer);
+
+        // 2. Coalesced hn_conv fan-out matmuls + GDN_GATE_BETA_PREP + RMS_NORM_MUL_SIGMOID + unbroken QSA chains
+        int gdn_gate_beta_matched = 0;
+        int gdn_rms_sig_matched   = 0;
+        int q_rope_scale_matched  = 0;
+        int k_rope_matched        = 0;
+        for (int li = 0; li < n_layer; ++li) {
+            const auto & layer = model_dft->layers[li];
+            const auto & dl    = layer.dspine;
+
+            // 2a. hn_conv fan-out adjacency
+            const ggml_tensor * z_lin_node = nullptr;
+            const ggml_tensor * a_lin_node = nullptr;
+            const ggml_tensor * b_lin_node = nullptr;
+            bool found_wq = false;
+            for (size_t i = 0; i + 2 < ops.size(); ++i) {
+                if (ops[i].op == GGML_OP_MUL_MAT && ops[i].src0 == layer.wq) {
+                    const ggml_tensor * hn_conv = ops[i].src1;
+                    CHECK(ops[i + 1].op == GGML_OP_MUL_MAT && ops[i + 1].src0 == layer.wk && ops[i + 1].src1 == hn_conv);
+                    CHECK(ops[i + 2].op == GGML_OP_MUL_MAT && ops[i + 2].src0 == layer.wv && ops[i + 2].src1 == hn_conv);
+                    if (gdn_modes[li] > 0) {
+                        CHECK(i + 4 < ops.size());
+                        CHECK(ops[i + 3].op == GGML_OP_MUL_MAT && ops[i + 3].src0 == dl.gdn_in_proj_z && ops[i + 3].src1 == hn_conv);
+                        CHECK(ops[i + 4].op == GGML_OP_MUL_MAT && ops[i + 4].src0 == dl.clsm_h_down   && ops[i + 4].src1 == hn_conv);
+                        z_lin_node = ops[i + 3].node;
+                    }
+                    if (gdn_modes[li] == 2) {
+                        CHECK(i + 6 < ops.size());
+                        CHECK(ops[i + 5].op == GGML_OP_MUL_MAT && ops[i + 5].src0 == dl.gdn_in_proj_a && ops[i + 5].src1 == hn_conv);
+                        CHECK(ops[i + 6].op == GGML_OP_MUL_MAT && ops[i + 6].src0 == dl.gdn_in_proj_b && ops[i + 6].src1 == hn_conv);
+                        a_lin_node = ops[i + 5].node;
+                        b_lin_node = ops[i + 6].node;
+                    }
+                    found_wq = true;
+                    break;
+                }
+            }
+            CHECK(found_wq);
+
+            // 2b. Unbroken QSA Q chain (RMS_NORM -> MUL(q_norm) -> ROPE -> MUL(qsa_q_scale))
+            bool found_q_chain = false;
+            for (size_t i = 1; i + 2 < ops.size(); ++i) {
+                if (ops[i].op == GGML_OP_MUL && ops[i].src1 == layer.attn_q_norm) {
+                    CHECK(ops[i - 1].op == GGML_OP_RMS_NORM);
+                    CHECK(ops[i + 1].op == GGML_OP_ROPE);
+                    CHECK(ops[i + 2].op == GGML_OP_MUL && ops[i + 2].src1 == dl.qsa_q_scale);
+                    found_q_chain = true;
+                    break;
+                }
+            }
+            CHECK(found_q_chain);
+            q_rope_scale_matched++;
+
+            // 2c. Unbroken QSA K chain (RMS_NORM -> MUL(k_norm) -> ROPE)
+            bool found_k_chain = false;
+            for (size_t i = 1; i + 1 < ops.size(); ++i) {
+                if (ops[i].op == GGML_OP_MUL && ops[i].src1 == layer.attn_k_norm) {
+                    CHECK(ops[i - 1].op == GGML_OP_RMS_NORM);
+                    CHECK(ops[i + 1].op == GGML_OP_ROPE);
+                    found_k_chain = true;
+                    break;
+                }
+            }
+            CHECK(found_k_chain);
+            k_rope_matched++;
+
+            // 2d. GDN_GATE_BETA_PREP adjacency: ADD(a_lin, dt_bias) -> SOFTPLUS -> MUL(gdn_a) -> SIGMOID(b_lin)
+            if (gdn_modes[li] == 2) {
+                bool found_gb = false;
+                for (size_t i = 0; i + 3 < ops.size(); ++i) {
+                    if (ops[i].op == GGML_OP_ADD && ops[i].src0 == a_lin_node && ops[i].src1 == dl.gdn_dt_bias) {
+                        CHECK(ops[i + 1].op == GGML_OP_UNARY && ops[i + 1].unary_op == (int32_t) GGML_UNARY_OP_SOFTPLUS && ops[i + 1].src0 == ops[i].node);
+                        CHECK(ops[i + 2].op == GGML_OP_MUL   && ops[i + 2].src0 == ops[i + 1].node && ops[i + 2].src1 == dl.gdn_a);
+                        CHECK(ops[i + 3].op == GGML_OP_UNARY && ops[i + 3].unary_op == (int32_t) GGML_UNARY_OP_SIGMOID && ops[i + 3].src0 == b_lin_node);
+                        found_gb = true;
+                        break;
+                    }
+                }
+                CHECK(found_gb);
+                gdn_gate_beta_matched++;
+            }
+
+            // 2e. GDN RMS_NORM_MUL_SIGMOID adjacency: RMS_NORM -> MUL(gdn_norm) -> SIGMOID(z) -> MUL
+            if (gdn_modes[li] > 0) {
+                bool found_rs = false;
+                for (size_t i = 1; i + 2 < ops.size(); ++i) {
+                    if (ops[i].op == GGML_OP_MUL && ops[i].src1 == dl.gdn_norm) {
+                        CHECK(ops[i - 1].op == GGML_OP_RMS_NORM);
+                        CHECK(ops[i + 1].op == GGML_OP_UNARY && ops[i + 1].unary_op == (int32_t) GGML_UNARY_OP_SIGMOID);
+                        CHECK(base_tensor(ops[i + 1].src0) == z_lin_node);
+                        CHECK(ops[i + 2].op == GGML_OP_MUL && ops[i + 2].src0 == ops[i].node && ops[i + 2].src1 == ops[i + 1].node);
+                        found_rs = true;
+                        break;
+                    }
+                }
+                CHECK(found_rs);
+                gdn_rms_sig_matched++;
+            }
+        }
+        CHECK(q_rope_scale_matched  == n_layer);
+        CHECK(k_rope_matched        == n_layer);
+        CHECK(gdn_gate_beta_matched == 2);
+        CHECK(gdn_rms_sig_matched   == 3);
+
+        // 3. Coalesced lm_head_p1 + sel_gate BEFORE TOP_K + GET_ROWS
+        bool found_lm_sel = false;
+        for (size_t i = 0; i + 3 < ops.size(); ++i) {
+            if (ops[i].op == GGML_OP_MUL_MAT && ops[i].src0 == model_dft->output) {
+                CHECK(ops[i + 1].op == GGML_OP_MUL_MAT && ops[i + 1].src0 == model_dft->dflash_selector_hidden);
+                CHECK(ops[i + 1].src1 == ops[i].src1);
+                CHECK(ops[i + 2].op == GGML_OP_TOP_K && ops[i + 2].src0 == ops[i].node);
+                CHECK(ops[i + 3].op == GGML_OP_GET_ROWS && base_tensor(ops[i + 3].src0) == ops[i].node && ops[i + 3].src1 == ops[i + 2].node);
+                found_lm_sel = true;
+                break;
+            }
+        }
+        CHECK(found_lm_sel);
+    }
+
+    std::printf("[PASS] test_dspine_graph_fusion_topology (B=7 & B=2: 5/5 FFN SwiGLU, 5/5 hn_conv NX fan-out, 2/2 GDN_GATE_BETA_PREP, 3/3 GDN RMS_NORM_MUL_SIGMOID, lm_head+sel_gate NX before TOP_K+GET_ROWS, exact parity)\n");
+    std::fflush(stdout);
+
+    llama_free(ctx_dft);
+    llama_free(ctx_tgt);
+    llama_model_free(model_dft);
+    llama_model_free(model_tgt);
+    std::remove(tgt_path.c_str());
+    std::remove(dft_path.c_str());
+}
 } // namespace
 
 int main() {
@@ -1787,6 +2092,7 @@ int main() {
     test_speculative_dspine_init_and_lifecycle();
     test_pure_qsa_null_buffer_set_input();
     test_speculative_dspine_ngram_prematch();
+    test_dspine_graph_fusion_topology();
 
     run_case("5L_F32_sel",  5, { 23, 27, 31, 35, 39 }, { -1, -1, 34, 34, 38 }, { 0, 0, 1, 2, 2 }, GGML_TYPE_F32,  101);
     run_case("4L_Q8_0_sel", 4, { 23, 31, 35, 39 },     { -1, 34, 34, 38 },     { 0, 1, 2, 2 },    GGML_TYPE_Q8_0, 202);

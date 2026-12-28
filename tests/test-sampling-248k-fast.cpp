@@ -1,8 +1,11 @@
 #include "common.h"
+#include "common-runtime-config.h"
 #include "ggml.h"
 #include "gguf.h"
 #include "llama.h"
 #include "sampling.h"
+#include "../src/llama-ext.h"
+#include "../tools/server/server-greedy-argmax.h"
 
 #include <algorithm>
 #include <chrono>
@@ -86,7 +89,7 @@ static bool token_data_vec_eq(const std::vector<llama_token_data> & a, const std
 }
 
 static void test_fast_topk_differential_and_edges() {
-    std::printf("[1/4] common_sampler_fast_topk_f32 differential & edge-case tests...\n");
+    std::printf("[1/5] common_sampler_fast_topk_f32 differential & edge-case tests...\n");
 
     std::mt19937 rng(20261217);
     std::normal_distribution<float> ndist(0.0f, 3.5f);
@@ -187,7 +190,7 @@ static void test_fast_topk_differential_and_edges() {
 }
 
 static void test_penalties_direct_index_clone_and_min_p() {
-    std::printf("[2/4] llama_sampler_penalties (direct-index, fallback, clone) & min_p (in-place)...\n");
+    std::printf("[2/5] llama_sampler_penalties (direct-index, fallback, clone) & min_p (in-place)...\n");
 
     constexpr int32_t V = 248320;
     std::mt19937 rng(777);
@@ -392,21 +395,19 @@ static void fill_det_weights(ggml_tensor * cur, void * ud) {
     ggml_backend_tensor_set(cur, buf.data(), 0, n * sizeof(float));
 }
 
+static llama_model_ptr load_tiny_cpu_model(gguf_context * gguf, llama_model_set_tensor_data_t fill) {
+    ggml_backend_dev_t devs[] = { ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), nullptr };
+    llama_model_params mp = llama_model_default_params();
+    mp.devices = devs;
+    mp.progress_callback = [](float, void *) { return true; };
+    return llama_model_ptr(llama_model_init_from_user(gguf, fill, nullptr, mp));
+}
+
 static void test_end_to_end_common_sampler_parity() {
-    std::printf("[3/4] End-to-end common_sampler_sample fast_topk vs reference parity...\n");
+    std::printf("[3/5] End-to-end common_sampler_sample fast_topk vs reference parity...\n");
 
     auto gguf = build_tiny_llama_gguf(256);
-    std::vector<ggml_backend_dev_t> devs;
-    if (auto * cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)) {
-        devs.push_back(cpu);
-    }
-    devs.push_back(nullptr);
-
-    llama_model_params mp = llama_model_default_params();
-    mp.devices = devs.data();
-    mp.progress_callback = [](float, void *) { return true; };
-
-    llama_model_ptr model(llama_model_init_from_user(gguf.get(), fill_det_weights, nullptr, mp));
+    auto model = load_tiny_cpu_model(gguf.get(), fill_det_weights);
     CHECK(model != nullptr, "init tiny model");
     if (!model) return;
 
@@ -493,8 +494,138 @@ static void test_end_to_end_common_sampler_parity() {
     std::printf("  PASS\n");
 }
 
+// Two equal winning tokens in distinct HVX lanes. A negative input chooses 65 instead.
+static void fill_argmax_weights(ggml_tensor * t, void *) {
+    std::vector<float> data(ggml_nelements(t), 0.0f);
+    // The virtual loader also creates optional tensors absent from GGUF metadata.
+    // RoPE divides by the frequency factors, so their neutral value is one.
+    if (std::strstr(t->name, "norm") || std::strstr(t->name, "rope_freqs") || std::strstr(t->name, "scale")) {
+        std::fill(data.begin(), data.end(), 1.0f);
+    } else if (std::strcmp(t->name, "token_embd.weight") == 0) {
+        data[3 * t->ne[0]] =  1.0f;
+        data[4 * t->ne[0]] = -1.0f;
+    } else if (std::strcmp(t->name, "output.weight") == 0) {
+        data[31 * t->ne[0]] = data[32 * t->ne[0]] = 1.0f;
+        data[65 * t->ne[0]] = -1.0f;
+    }
+    ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(float));
+}
+
+static void test_argmax_real_context() {
+    std::printf("[4/5] Greedy argmax eligibility, token parity and logits lifetime...\n");
+
+    auto gguf = build_tiny_llama_gguf(256);
+    auto model = load_tiny_cpu_model(gguf.get(), fill_argmax_weights);
+    CHECK(model != nullptr, "create argmax model");
+    if (!model) return;
+    auto cp = llama_context_default_params();
+    cp.n_ctx = 128;
+    cp.n_batch = 32;
+    cp.n_ubatch = 2; // one public decode covers four ubatches
+    cp.n_threads = cp.n_threads_batch = 1;
+    llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+    CHECK(ctx != nullptr, "create argmax context");
+    if (!ctx) return;
+
+    common_params_sampling p;
+    p.seed = 42;
+    p.temp = 0.0f;
+    p.top_k = 40;
+    p.penalty_last_n = 64;
+    p.penalty_repeat = 1.0f;
+    common_sampler_ptr greedy(common_sampler_init(model.get(), p));
+    const bool expect_argmax = !common_runtime_config::q4_rs_rows_from_env();
+    CHECK(greedy && common_sampler_is_greedy_argmax_eligible(greedy.get()) == expect_argmax,
+          "greedy eligibility with RS probe=%d", !expect_argmax);
+    if (!greedy) return;
+    auto reject = [&](common_params_sampling other, const char * label) {
+        common_sampler_ptr s(common_sampler_init(model.get(), other));
+        CHECK(s && !common_sampler_is_greedy_argmax_eligible(s.get()), "%s must require logits", label);
+    };
+    auto other = p;
+    other.temp = 0.7f;
+    reject(other, "temperature");
+    other = p;
+    other.penalty_repeat = 1.1f;
+    reject(other, "repeat penalty");
+    other = p;
+    other.grammar = common_grammar(COMMON_GRAMMAR_TYPE_USER, R"(root ::= "t17")");
+    reject(other, "grammar");
+    other = p;
+    other.reasoning_budget_tokens = 2;
+    other.reasoning_budget_start = { 7 };
+    other.reasoning_budget_end = { 8 };
+    other.reasoning_budget_forced = { 8 };
+    reject(other, "reasoning budget");
+    other = p;
+    other.n_probs = 2;
+    reject(other, "n_probs");
+    other = p;
+    other.logit_bias = { { 99, 1000.0f } };
+    common_sampler_ptr biased(common_sampler_init(model.get(), other));
+    CHECK(biased && !common_sampler_is_greedy_argmax_eligible(biased.get()), "bias must require logits");
+    if (!biased) return;
+
+    constexpr int rows = 8;
+    llama_batch b = llama_batch_init(rows, 0, 1);
+    auto decode = [&](llama_token token, bool enabled, common_sampler * s, int count, int pos = 0) {
+        if (pos == 0) {
+            llama_memory_clear(llama_get_memory(ctx.get()), true);
+        }
+        b.n_tokens = count;
+        for (int i = 0; i < b.n_tokens; ++i) {
+            b.token[i] = token;
+            b.pos[i] = pos + i;
+            b.n_seq_id[i] = 1;
+            b.seq_id[i][0] = 0;
+            b.logits[i] = 1;
+        }
+        const bool armed = server_batch_greedy_argmax_eligible(enabled, false, b,
+            [&](llama_seq_id sid) { return sid == 0 && common_sampler_is_greedy_argmax_eligible(s); });
+        llama_set_greedy_argmax(ctx.get(), armed);
+        const int ret = llama_decode(ctx.get(), b);
+        llama_set_greedy_argmax(ctx.get(), false);
+        CHECK(ret == 0, "argmax decode token=%d enabled=%d", token, enabled);
+        return ret == 0;
+    };
+    do {
+        if (!decode(3, false, greedy.get(), rows)) break;
+        const llama_token ref = common_sampler_sample(greedy.get(), ctx.get(), 0);
+        const float * logits = llama_get_logits_ith(ctx.get(), 0);
+        const bool tie_ok = logits && std::isfinite(logits[31]) && logits[31] == logits[32] &&
+                            logits[31] > 0 && (ref == 31 || (!expect_argmax && ref == 32));
+        CHECK(tie_ok, "fixture expected a top tie at 31/32, got token %d", ref);
+        if (!tie_ok) break;
+        if (!decode(4, false, greedy.get(), rows)) break;
+        const llama_token prime = common_sampler_sample(greedy.get(), ctx.get(), 0);
+        CHECK(prime == 65, "prime previous logits with token 65, got %d", prime);
+        if (prime != 65) break;
+        // Skip reading one backend result before growing the destination to eight rows.
+        if (!decode(4, true, greedy.get(), 1)) break;
+        if (!decode(3, true, greedy.get(), rows, 1)) break;
+        for (int i = 0; i < b.n_tokens; ++i) {
+            const llama_token sampled = llama_get_sampled_token_ith(ctx.get(), i);
+            const llama_token id = common_sampler_sample(greedy.get(), ctx.get(), i);
+            CHECK(sampled == (expect_argmax ? ref : LLAMA_TOKEN_NULL) && id == ref,
+                  "greedy row %d backend=%d sampled=%d expected=%d", i, sampled, id, ref);
+        }
+        const float * row = llama_get_logits_ith(ctx.get(), 0);
+        const float * all = llama_get_logits(ctx.get());
+        CHECK(expect_argmax ? !row : (row && row[31] > row[65]), "wrong logits_ith after greedy decode");
+        CHECK(expect_argmax ? !all : (all && all[31] > all[65]), "wrong get_logits after greedy decode");
+        CHECK(llama_get_sampled_logits_count_ith(ctx.get(), -1) == (expect_argmax ? 0u : 256u),
+              "wrong logit count after greedy decode");
+        if (!decode(4, true, biased.get(), rows)) break;
+        CHECK(llama_get_sampled_token_ith(ctx.get(), 0) == LLAMA_TOKEN_NULL, "argmax leaked into next decode");
+        const float * restored = llama_get_logits_ith(ctx.get(), -1);
+        CHECK(restored && restored[65] > restored[31], "raw logits missing after argmax");
+        CHECK(common_sampler_sample(biased.get(), ctx.get(), 0) == 99, "real logit bias must run after greedy");
+    } while (false);
+    llama_batch_free(b);
+}
+
 static void bench_248k_spec_6_rows() {
-    std::printf("[4/4] 248,320-vocab x 6 speculative verify rows benchmark...\n");
+    std::printf("[5/5] 248,320-vocab x 6 speculative verify rows benchmark...\n");
 
     constexpr int32_t V      = 248320;
     constexpr int32_t K      = 40;
@@ -583,11 +714,16 @@ static void bench_248k_spec_6_rows() {
 } // namespace
 
 int main() {
+    // The synthetic vocabulary intentionally omits normal tokenizer metadata.
+    llama_log_set([](ggml_log_level level, const char * msg, void *) {
+        if (level == GGML_LOG_LEVEL_ERROR) std::fputs(msg, stderr);
+    }, nullptr);
     llama_backend_init();
 
     test_fast_topk_differential_and_edges();
     test_penalties_direct_index_clone_and_min_p();
     test_end_to_end_common_sampler_parity();
+    test_argmax_real_context();
     bench_248k_spec_6_rows();
 
     llama_backend_free();

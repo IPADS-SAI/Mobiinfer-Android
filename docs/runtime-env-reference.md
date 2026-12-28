@@ -76,7 +76,7 @@ Mutability definitions:
 | `LLAMA_MOE_HTP_PACKED_DIR` | path | unset (sibling `experts-htp-tiled/`) | existing packed expert directory | `load_time` | `src/llama-moe-env.cpp` | Explicit directory containing repacked MoE expert shards and manifest. |
 | `LLAMA_MOE_DECODE_WINDOW` | int | auto from memory budget | `>= 1` resident expert slots per layer | `load_time` | `src/llama-moe-env.cpp` | Number of resident MoE expert slots per layer in decode cache. |
 | `LLAMA_MOE_O_DIRECT` | bool | `0` (App default `1`) | `0` or `1` | `load_time` | `src/llama-moe-env.cpp` | Opens MoE expert shards with `O_DIRECT` to bypass page cache bloat. |
-| `LLAMA_MOE_IO_THREADS` | int | auto (`4` on Android) | `1..16` | `load_time` | `src/llama-moe-env.cpp` | Worker thread count for asynchronous MoE expert storage I/O. |
+| `LLAMA_MOE_IO_THREADS` | int | auto (`4` on Android) | `1..64` | `load_time` | `src/llama-moe-env.cpp` | Worker thread count for asynchronous MoE expert storage I/O. |
 | `LLAMA_MOE_CHUNK_PAGING` | bool | `0` | `0` or `1` | `load_time` | `src/llama-moe-env.cpp` | Enables dynamic chunk-paged MoE expert residency pool. |
 | `LLAMA_KV_OFFLOAD_DIR` | path | unset (disabled) | writable directory path | `load_time` | `src/llama-context-config.h` | Storage directory for long-context KV cache streaming offload. |
 | `LLAMA_KV_STREAMING` | bool | `0` | `0` or `1` | `load_time` | `src/llama-context-config.h` | Enables streaming KV offload for long-context attention. |
@@ -189,7 +189,7 @@ All Tier B variables default to `OFF` or `auto` and are intended for engineering
 | `LLAMA_MOE_DECODE_SPLIT_DEFER_LOOKAHEAD` | `src/llama-moe-env.cpp:522` |
 | `LLAMA_MOE_DECODE_SPLIT_OVERLAP` | `src/llama-moe-env.cpp:494` |
 | `LLAMA_MOE_DECODE_SPLIT_PROFILE` | `src/llama-moe-env.cpp:523` |
-| `LLAMA_MOE_DEFAULT_LAYER_WINDOWS` | `Android-App/MobiInfer-Android/app/src/main/cpp/moe_runtime.cpp:1827` |
+| `LLAMA_MOE_DEFAULT_LAYER_WINDOWS` | `Android-App/MobiInfer-Android/app/src/main/cpp/moe_runtime.cpp:1751` (Android-layer debug override) |
 | `LLAMA_MOE_DROP_CACHED_EXPERT_PAGES` | `src/llama-moe-env.cpp:484` |
 | `LLAMA_MOE_DSP_SLOT_FASTPATH` | `src/llama-moe-env.cpp:485` |
 | `LLAMA_MOE_DSP_SLOT_MAP_STAGE2` | `src/llama-moe-env.cpp:487` |
@@ -450,9 +450,9 @@ All Tier B variables default to `OFF` or `auto` and are intended for engineering
 | `LLAMA_THERMAL_GUARD_POLL_MS` | `tools/server/server-runtime-config.h:160` |
 | `LLAMA_TRACE` | `src/llama-model-loader.cpp:554`, `common/speculative.cpp:4735`, `tools/server/server-runtime-config.h:106` |
 | `MB_MEDIA_EMBD_BATCH` | `tools/server/server-runtime-config.h:118` |
-| `MOBIINFER_HTP_SESSIONS` | `Android-App/MobiInfer-Android/app/src/main/cpp/llama_jni.cpp:184` |
-| `MOBIINFER_LOW_VMEM` | `Android-App/MobiInfer-Android/app/src/main/cpp/llama_jni.cpp:425` |
-| `MOBIINFER_TIGHT_VMEM` | `Android-App/MobiInfer-Android/app/src/main/cpp/llama_jni.cpp:409` |
+| `MOBIINFER_HTP_SESSIONS` | `Android-App/MobiInfer-Android/app/src/main/cpp/llama_jni.cpp:66` (Android JNI A/B override) |
+| `MOBIINFER_LOW_VMEM` | `Android-App/MobiInfer-Android/app/src/main/cpp/llama_jni.cpp:181` (Android JNI A/B override) |
+| `MOBIINFER_TIGHT_VMEM` | `Android-App/MobiInfer-Android/app/src/main/cpp/llama_jni.cpp:165` (Android JNI A/B override) |
 
 ### Upstream / Standard Platform Environment Variables (10)
 

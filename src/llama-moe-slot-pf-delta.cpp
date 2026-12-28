@@ -259,6 +259,7 @@ void llama_moe_slot_runtime::impl::release_pf_delta_pool() {
     {
         std::lock_guard<std::recursive_mutex> plock(chunk_pool_mutex);
         for (auto & dg : pf_delta_groups) {
+            dg.prealloc_target = 0;
             for (auto & ledger : dg.ledgers) {
                 for (const auto & ref : ledger.chunks) {
                     if (ref.borrowed && ref.pool_idx >= 0 && (size_t) ref.pool_idx < chunk_pool.size()) {
@@ -604,24 +605,34 @@ bool llama_moe_slot_runtime::impl::ensure_pf_delta_chunks(
         }
         chunk_bytes = (size_t) pf_delta_chunk_slots * dg.expert_stride;
     }
+    const int64_t eff_shrink_low_kb = effective_pf_delta_shrink_low_kb();
     const int64_t soft_floor_kb = llama_moe::pf_delta_prealloc_safety_floor_kb(
         chunk_paging_grow_floor_kb,
-        chunk_paging_watermarks.shrink_low_kb);
+        eff_shrink_low_kb);
     const int64_t hard_floor_kb = llama_moe::pf_delta_sync_hard_floor_kb(
         chunk_paging_grow_floor_kb,
-        chunk_paging_watermarks.shrink_low_kb);
+        eff_shrink_low_kb);
     const int64_t chunk_kb = (int64_t) ((chunk_bytes + 1023) / 1024);
 
     for (;;) {
+        int32_t bank1_chunks  = 0;
+        int32_t target_chunks = need_chunks;
         {
             std::lock_guard<std::mutex> dlock(pf_delta_mutex);
-            if ((int32_t) pf_delta_groups[(size_t) dgid].ledgers[(size_t) bank_id].chunks.size() >= need_chunks) {
+            const auto & dg = pf_delta_groups[(size_t) dgid];
+            if ((int32_t) dg.ledgers[(size_t) bank_id].chunks.size() >= need_chunks) {
                 return true;
             }
+            bank1_chunks  = (int32_t) dg.ledgers[1].chunks.size();
+            target_chunks = std::max<int32_t>(need_chunks, dg.prealloc_target);
         }
         if (chunk_kb > 0 && !pf_delta_single_bank_requested.load(std::memory_order_acquire)) {
             const int64_t avail_kb = pressure_read_avail_kb();
-            if (llama_moe::pf_delta_should_collapse_single_bank(avail_kb, soft_floor_kb, chunk_kb)) {
+            const bool collapse = env.prefill_delta_interleaved
+                ? llama_moe::pf_delta_sync_should_collapse(
+                      bank1_chunks, target_chunks, avail_kb, soft_floor_kb, hard_floor_kb, chunk_kb)
+                : llama_moe::pf_delta_should_collapse_single_bank(avail_kb, soft_floor_kb, chunk_kb);
+            if (collapse) {
                 pf_delta_single_bank_requested.store(true, std::memory_order_release);
             }
         }
@@ -654,11 +665,13 @@ bool llama_moe_slot_runtime::impl::ensure_pf_delta_chunks(
     }
 }
 
-std::vector<int32_t> llama_moe_slot_runtime::impl::compute_pf_delta_target_chunks(bool base_only) const {
+std::vector<int32_t> llama_moe_slot_runtime::impl::compute_pf_delta_target_chunks(
+        bool base_only, int n_banks, int32_t n_rows) const {
     std::vector<int32_t> targets(pf_delta_groups.size(), 0);
     if (!pf_delta_pool_active || pf_delta_groups.empty() || pf_delta_chunk_slots <= 0 || n_expert <= 0) {
         return targets;
     }
+    std::vector<std::vector<int32_t>> layer_targets(pf_delta_groups.size());
     const bool verify_slot = verify_slot_enabled();
     for (size_t il = 0; il < layers.size(); ++il) {
         const auto & st = layers[il];
@@ -688,14 +701,29 @@ std::vector<int32_t> llama_moe_slot_runtime::impl::compute_pf_delta_target_chunk
         }
         const int32_t chunks = llama_moe::compute_pf_delta_layer_target_chunks(
             n_expert, backed_dec_cache, allow_cold_fill, pf_delta_chunk_slots);
-        if (chunks > targets[(size_t) dgid]) {
-            targets[(size_t) dgid] = chunks;
-        }
+        layer_targets[(size_t) dgid].push_back(chunks);
+    }
+    const int32_t top_k = model.hparams.n_expert_used;
+    for (size_t dgid = 0; dgid < pf_delta_groups.size(); ++dgid) {
+        targets[dgid] = llama_moe::pf_delta_prealloc_bank_target(
+            layer_targets[dgid], n_banks, pf_delta_chunk_slots, n_rows, top_k);
     }
     return targets;
 }
 
-void llama_moe_slot_runtime::impl::prepare_pf_delta_for_graph(bool is_prefill) {
+int64_t llama_moe_slot_runtime::impl::effective_pf_delta_shrink_low_kb() const {
+    const int64_t prealloc_reserve_kb = llama_moe::chunk_pager::resolve_prealloc_reserve_kib(
+        chunk_paging_grow_high_explicit,
+        chunk_paging_watermarks.grow_high_kb,
+        chunk_paging_shrink_low_explicit,
+        chunk_paging_watermarks.shrink_low_kb);
+    return llama_moe::pf_delta_effective_shrink_low_kb(
+        chunk_paging_shrink_low_explicit,
+        chunk_paging_watermarks.shrink_low_kb,
+        prealloc_reserve_kb);
+}
+
+void llama_moe_slot_runtime::impl::prepare_pf_delta_for_graph(bool is_prefill, int32_t n_rows) {
     const bool prealloc_running = pf_delta_prealloc_active.load(std::memory_order_acquire);
     const auto plan = llama_moe::decide_pf_delta_graph_entry(
         pf_delta_pool_active, is_prefill, prealloc_running);
@@ -711,14 +739,19 @@ void llama_moe_slot_runtime::impl::prepare_pf_delta_for_graph(bool is_prefill) {
             !pf_delta_single_bank_active.load(std::memory_order_acquire)) {
             maybe_activate_pf_delta_single_bank();
         }
-        const auto targets = compute_pf_delta_target_chunks();
         const bool single_bank_req = pf_delta_single_bank_requested.load(std::memory_order_acquire);
         const int n_banks = single_bank_req
             ? 1
             : std::min<int>(2, std::max<int>(1, model.moe_prefill_banks()));
+        const bool interleaved = env.prefill_delta_interleaved && n_banks > 1;
+        auto targets = compute_pf_delta_target_chunks(
+            /*base_only=*/false, interleaved ? n_banks : 1, interleaved ? n_rows : 0);
         bool any_deficit = false;
         {
             std::lock_guard<std::mutex> dlock(pf_delta_mutex);
+            for (size_t dgid = 0; dgid < targets.size(); ++dgid) {
+                pf_delta_groups[dgid].prealloc_target = targets[dgid];
+            }
             for (int bank_id = 0; bank_id < n_banks && !any_deficit; ++bank_id) {
                 for (size_t dgid = 0; dgid < targets.size(); ++dgid) {
                     const int32_t have = (int32_t) pf_delta_groups[dgid].ledgers[(size_t) bank_id].chunks.size();
@@ -737,64 +770,135 @@ void llama_moe_slot_runtime::impl::prepare_pf_delta_for_graph(bool is_prefill) {
                 std::lock_guard<std::mutex> alock(pf_delta_alloc_mtx);
                 pf_delta_graph_in_flight = false;
             }
+            const int64_t eff_shrink_low_kb = effective_pf_delta_shrink_low_kb();
             const int64_t soft_floor_kb = llama_moe::pf_delta_prealloc_safety_floor_kb(
                 chunk_paging_grow_floor_kb,
-                chunk_paging_watermarks.shrink_low_kb);
+                eff_shrink_low_kb);
             const int64_t hard_floor_kb = llama_moe::pf_delta_sync_hard_floor_kb(
                 chunk_paging_grow_floor_kb,
-                chunk_paging_watermarks.shrink_low_kb);
+                eff_shrink_low_kb);
             const int64_t t0 = now_ns();
             int32_t alloc_n = 0;
             size_t  alloc_bytes = 0;
             bool    stopped_mem = false;
-            for (int bank_id = 0; bank_id < n_banks; ++bank_id) {
-                if (bank_id > 0 && pf_delta_single_bank_requested.load(std::memory_order_acquire)) {
-                    break;
-                }
-                // Bank 0 is mandatory to run prefill -> hard_floor_kb.
-                // Bank 1 is optional 2nd ping-pong bank -> soft_floor_kb (collapses cleanly).
-                const int64_t floor_kb = (bank_id == 0) ? hard_floor_kb : soft_floor_kb;
-                for (size_t dgid = 0; dgid < targets.size(); ++dgid) {
-                    const int32_t want = targets[dgid];
-                    if (want <= 0) continue;
-                    const size_t chunk_bytes =
-                        (size_t) pf_delta_chunk_slots * pf_delta_groups[dgid].expert_stride;
-                    const int64_t chunk_kb = (int64_t) ((chunk_bytes + 1023) / 1024);
-                    for (int32_t iter = 0; iter < want; ++iter) {
-                        {
-                            std::lock_guard<std::mutex> dlock(pf_delta_mutex);
-                            if ((int32_t) pf_delta_groups[dgid].ledgers[(size_t) bank_id].chunks.size() >= want) {
-                                break;
-                            }
-                        }
-                        if (bank_id == 0 && chunk_kb > 0 &&
-                            !pf_delta_single_bank_requested.load(std::memory_order_acquire)) {
-                            const int64_t avail_kb = pressure_read_avail_kb();
-                            if (llama_moe::pf_delta_should_collapse_single_bank(
-                                    avail_kb, soft_floor_kb, chunk_kb)) {
-                                pf_delta_single_bank_requested.store(true, std::memory_order_release);
-                            }
-                        }
-                        bool made_new = false;
-                        bool mem_stop = false;
-                        if (!ensure_pf_delta_one_chunk(
-                                (int32_t) dgid, bank_id, want,
-                                floor_kb, /*allow_borrow=*/true,
-                                nullptr, &made_new, &mem_stop,
-                                /*caller_may_sync_dsp=*/false)) {
-                            if (mem_stop) {
-                                stopped_mem = true;
-                                pf_delta_single_bank_requested.store(true, std::memory_order_release);
-                            }
-                            break;
-                        }
-                        if (made_new) {
-                            ++alloc_n;
-                            alloc_bytes += chunk_bytes;
-                        }
-                    }
+            bool    soft_capped = false;
+            bool    bank0_hard_stopped = false;
+            if (!interleaved) {
+                // Default policy (dev + #591): back Bank 0 completely down to hard_floor_kb
+                // before optional Bank 1 under soft_floor_kb, collapsing cleanly on low RAM.
+                for (int bank_id = 0; bank_id < n_banks; ++bank_id) {
                     if (bank_id > 0 && pf_delta_single_bank_requested.load(std::memory_order_acquire)) {
                         break;
+                    }
+                    const int64_t floor_kb = (bank_id == 0) ? hard_floor_kb : soft_floor_kb;
+                    for (size_t dgid = 0; dgid < targets.size(); ++dgid) {
+                        const int32_t want = targets[dgid];
+                        if (want <= 0) continue;
+                        const size_t chunk_bytes =
+                            (size_t) pf_delta_chunk_slots * pf_delta_groups[dgid].expert_stride;
+                        const int64_t chunk_kb = (int64_t) ((chunk_bytes + 1023) / 1024);
+                        for (int32_t iter = 0; iter < want; ++iter) {
+                            {
+                                std::lock_guard<std::mutex> dlock(pf_delta_mutex);
+                                if ((int32_t) pf_delta_groups[dgid].ledgers[(size_t) bank_id].chunks.size() >= want) {
+                                    break;
+                                }
+                            }
+                            if (bank_id == 0 && chunk_kb > 0 &&
+                                !pf_delta_single_bank_requested.load(std::memory_order_acquire)) {
+                                const int64_t avail_kb = pressure_read_avail_kb();
+                                if (llama_moe::pf_delta_should_collapse_single_bank(
+                                        avail_kb, soft_floor_kb, chunk_kb)) {
+                                    pf_delta_single_bank_requested.store(true, std::memory_order_release);
+                                }
+                            }
+                            bool made_new = false;
+                            bool mem_stop = false;
+                            if (!ensure_pf_delta_one_chunk(
+                                    (int32_t) dgid, bank_id, want,
+                                    floor_kb, /*allow_borrow=*/true,
+                                    nullptr, &made_new, &mem_stop,
+                                    /*caller_may_sync_dsp=*/false)) {
+                                if (mem_stop) {
+                                    stopped_mem = true;
+                                    pf_delta_single_bank_requested.store(true, std::memory_order_release);
+                                }
+                                break;
+                            }
+                            if (made_new) {
+                                ++alloc_n;
+                                alloc_bytes += chunk_bytes;
+                            }
+                        }
+                        if (bank_id > 0 && pf_delta_single_bank_requested.load(std::memory_order_acquire)) {
+                            break;
+                        }
+                    }
+                }
+            } else {
+                // Opt-in LLAMA_MOE_PREFILL_DELTA_INTERLEAVED=1: interleave Bank 0 and Bank 1
+                // (1+1 -> 2+2 -> ...) toward the target derived from actual layer demand.
+                // If soft_floor_kb stops pre-mapping after Bank 1 has >= ceil(target/2) chunks,
+                // keep dual-bank active cleanly; otherwise collapse to single-bank, adopt Bank 1's
+                // chunks into Bank 0, and top up Bank 0 down to hard_floor_kb while quiesced.
+                int32_t max_want = 0;
+                for (int32_t w : targets) {
+                    if (w > max_want) max_want = w;
+                }
+                for (int32_t iter = 0; iter < max_want && !stopped_mem && !soft_capped; ++iter) {
+                    for (int bank_id = 0; bank_id < n_banks; ++bank_id) {
+                        if (bank_id > 0 && pf_delta_single_bank_requested.load(std::memory_order_acquire)) {
+                            continue;
+                        }
+                        const bool speculative_dual_extra =
+                            (iter >= 1 && !pf_delta_single_bank_requested.load(std::memory_order_acquire));
+                        const int64_t floor_kb = (bank_id == 0 && !speculative_dual_extra) ? hard_floor_kb : soft_floor_kb;
+                        for (size_t dgid = 0; dgid < targets.size(); ++dgid) {
+                            const int32_t want = targets[dgid];
+                            if (want <= iter) continue;
+                            const size_t chunk_bytes =
+                                (size_t) pf_delta_chunk_slots * pf_delta_groups[dgid].expert_stride;
+                            int32_t cur_chunks   = 0;
+                            int32_t bank1_chunks = 0;
+                            {
+                                std::lock_guard<std::mutex> dlock(pf_delta_mutex);
+                                const auto & dg = pf_delta_groups[dgid];
+                                cur_chunks   = (int32_t) dg.ledgers[(size_t) bank_id].chunks.size();
+                                bank1_chunks = (int32_t) dg.ledgers[1].chunks.size();
+                            }
+                            if (cur_chunks > iter) {
+                                continue;
+                            }
+                            bool made_new = false;
+                            bool mem_stop = false;
+                            if (!ensure_pf_delta_one_chunk(
+                                    (int32_t) dgid, bank_id, iter + 1,
+                                    floor_kb, /*allow_borrow=*/true,
+                                    nullptr, &made_new, &mem_stop,
+                                    /*caller_may_sync_dsp=*/false)) {
+                                if (mem_stop) {
+                                    const bool bank0_hard = (bank_id == 0 && !speculative_dual_extra);
+                                    if (bank0_hard) {
+                                        bank0_hard_stopped = true;
+                                    }
+                                    if (!llama_moe::pf_delta_bank_prealloc_should_collapse(
+                                            bank1_chunks, want, bank0_hard)) {
+                                        soft_capped = true;
+                                    } else {
+                                        stopped_mem = true;
+                                        pf_delta_single_bank_requested.store(true, std::memory_order_release);
+                                    }
+                                }
+                                break;
+                            }
+                            if (made_new) {
+                                ++alloc_n;
+                                alloc_bytes += chunk_bytes;
+                            }
+                        }
+                        if (stopped_mem || soft_capped) {
+                            break;
+                        }
                     }
                 }
             }
@@ -804,11 +908,56 @@ void llama_moe_slot_runtime::impl::prepare_pf_delta_for_graph(bool is_prefill) {
                 !pf_delta_single_bank_active.load(std::memory_order_acquire)) {
                 maybe_activate_pf_delta_single_bank();
             }
+            // In opt-in interleaved mode, if dual-bank pre-mapping collapsed to single-bank
+            // under soft_floor_kb, Bank 0 has already adopted Bank 1's chunks; finish backing
+            // Bank 0 up to the single-bank target down to hard_floor_kb while HTP is quiesced.
+            if (interleaved && !bank0_hard_stopped &&
+                pf_delta_single_bank_active.load(std::memory_order_acquire)) {
+                const auto single_targets = compute_pf_delta_target_chunks(/*base_only=*/false, /*n_banks=*/1, n_rows);
+                {
+                    std::lock_guard<std::mutex> dlock(pf_delta_mutex);
+                    for (size_t dgid = 0; dgid < single_targets.size(); ++dgid) {
+                        pf_delta_groups[dgid].prealloc_target = single_targets[dgid];
+                    }
+                }
+                bool single_mem_stopped = false;
+                for (size_t dgid = 0; dgid < single_targets.size() && !single_mem_stopped; ++dgid) {
+                    const int32_t want = single_targets[dgid];
+                    const size_t chunk_bytes =
+                        (size_t) pf_delta_chunk_slots * pf_delta_groups[dgid].expert_stride;
+                    for (;;) {
+                        int32_t cur_chunks = 0;
+                        {
+                            std::lock_guard<std::mutex> dlock(pf_delta_mutex);
+                            cur_chunks = (int32_t) pf_delta_groups[dgid].ledgers[0].chunks.size();
+                        }
+                        if (cur_chunks >= want) {
+                            break;
+                        }
+                        bool made_new = false;
+                        bool mem_stop = false;
+                        if (!ensure_pf_delta_one_chunk(
+                                (int32_t) dgid, /*bank_id=*/0, cur_chunks + 1,
+                                hard_floor_kb, /*allow_borrow=*/true,
+                                nullptr, &made_new, &mem_stop,
+                                /*caller_may_sync_dsp=*/false)) {
+                            if (mem_stop) {
+                                single_mem_stopped = true;
+                            }
+                            break;
+                        }
+                        if (made_new) {
+                            ++alloc_n;
+                            alloc_bytes += chunk_bytes;
+                        }
+                    }
+                }
+            }
             if (alloc_n > 0 || stopped_mem) {
-                moe_log("shared-pf-pool: quiesced pre-graph delta map chunks=%d (%.1f MiB) in %.1f ms (mem_stopped=%d single_bank=%d)",
+                moe_log("shared-pf-pool: quiesced pre-graph delta map chunks=%d (%.1f MiB) in %.1f ms (mem_stopped=%d soft_capped=%d single_bank=%d)",
                         (int) alloc_n, (double) alloc_bytes / (1024.0 * 1024.0),
                         (double) (now_ns() - t0) / 1e6,
-                        (int) stopped_mem,
+                        (int) stopped_mem, (int) soft_capped,
                         (int) pf_delta_single_bank_requested.load(std::memory_order_acquire));
             }
         }
@@ -843,7 +992,12 @@ void llama_moe_slot_runtime::impl::prealloc_pf_delta_pool_async() {
         n_expert <= 0 || !prefill_pf_active()) {
         return;
     }
-    std::vector<int32_t> target_chunks_by_group = compute_pf_delta_target_chunks();
+    const int n_banks = pf_delta_single_bank_requested.load(std::memory_order_acquire)
+        ? 1
+        : std::min<int>(2, std::max<int>(1, model.moe_prefill_banks()));
+    const bool interleaved = env.prefill_delta_interleaved && n_banks > 1;
+    std::vector<int32_t> target_chunks_by_group = compute_pf_delta_target_chunks(
+        /*base_only=*/false, interleaved ? n_banks : 1, /*n_rows=*/0);
     bool any_needed = false;
     for (int32_t chunks : target_chunks_by_group) {
         if (chunks > 0) {
@@ -855,12 +1009,12 @@ void llama_moe_slot_runtime::impl::prealloc_pf_delta_pool_async() {
         return;
     }
 
-    const int n_banks = pf_delta_single_bank_requested.load(std::memory_order_acquire)
-        ? 1
-        : std::min<int>(2, std::max<int>(1, model.moe_prefill_banks()));
     bool any_deficit = false;
     {
         std::lock_guard<std::mutex> dlock(pf_delta_mutex);
+        for (size_t dgid = 0; dgid < target_chunks_by_group.size(); ++dgid) {
+            pf_delta_groups[dgid].prealloc_target = target_chunks_by_group[dgid];
+        }
         for (int bank_id = 0; bank_id < n_banks && !any_deficit; ++bank_id) {
             for (size_t dgid = 0; dgid < target_chunks_by_group.size(); ++dgid) {
                 const int32_t have = (int32_t) pf_delta_groups[dgid].ledgers[(size_t) bank_id].chunks.size();
@@ -876,11 +1030,11 @@ void llama_moe_slot_runtime::impl::prealloc_pf_delta_pool_async() {
     }
 
     // Temporary prefill delta chunks are freed on Decode Step 1, so guard against
-    // LMK pressure using both chunk_paging_grow_floor_kb and the device's shrink_low_kb
-    // watermark (e.g. 1200 MiB on 16 GB devices) rather than only a 512 MiB floor.
+    // LMK pressure using both chunk_paging_grow_floor_kb and the effective
+    // shrink_low watermark (1200 MiB default matching chunk_paging prealloc).
     const int64_t safety_floor_kb = llama_moe::pf_delta_prealloc_safety_floor_kb(
         chunk_paging_grow_floor_kb,
-        chunk_paging_watermarks.shrink_low_kb);
+        effective_pf_delta_shrink_low_kb());
 
     std::lock_guard<std::mutex> lk(pf_delta_prealloc_mtx);
     if (pf_delta_prealloc_thread.joinable()) {
@@ -890,47 +1044,102 @@ void llama_moe_slot_runtime::impl::prealloc_pf_delta_pool_async() {
     pf_delta_prealloc_cancel.store(false, std::memory_order_release);
     pf_delta_prealloc_active.store(true, std::memory_order_release);
     try {
-        pf_delta_prealloc_thread = std::thread([this, targets = std::move(target_chunks_by_group), safety_floor_kb]() {
+        pf_delta_prealloc_thread = std::thread([this, targets = std::move(target_chunks_by_group), safety_floor_kb, interleaved]() {
             const int64_t t0 = now_ns();
             int32_t alloc_n = 0;
             size_t  alloc_bytes = 0;
             bool stopped_mem = false;
-            // Allocate Bank 0 completely before Bank 1 so Layer 0 starts UFS I/O
-            // immediately while Bank 1 finishes in parallel behind Layer 0 I/O.
             const int n_banks = pf_delta_single_bank_requested.load(std::memory_order_acquire)
                 ? 1
                 : std::min<int>(2, std::max<int>(1, model.moe_prefill_banks()));
-            for (int bank_id = 0; bank_id < n_banks && !stopped_mem; ++bank_id) {
-                for (size_t dgid = 0; dgid < targets.size() && !stopped_mem; ++dgid) {
-                    const int32_t want = targets[dgid];
-                    if (want <= 0) continue;
-                    const size_t chunk_bytes = (size_t) pf_delta_chunk_slots * pf_delta_groups[dgid].expert_stride;
-                    for (int32_t iter = 0; iter < want; ++iter) {
+            if (!interleaved) {
+                // Default policy (dev + #591): allocate Bank 0 completely before Bank 1 so
+                // Layer 0 starts UFS I/O immediately while Bank 1 finishes behind Layer 0 I/O.
+                for (int bank_id = 0; bank_id < n_banks && !stopped_mem; ++bank_id) {
+                    for (size_t dgid = 0; dgid < targets.size() && !stopped_mem; ++dgid) {
+                        const int32_t want = targets[dgid];
+                        if (want <= 0) continue;
+                        const size_t chunk_bytes = (size_t) pf_delta_chunk_slots * pf_delta_groups[dgid].expert_stride;
+                        for (int32_t iter = 0; iter < want; ++iter) {
+                            if (pf_delta_prealloc_cancel.load(std::memory_order_acquire)) {
+                                break;
+                            }
+                            {
+                                std::lock_guard<std::mutex> dlock(pf_delta_mutex);
+                                if ((int32_t) pf_delta_groups[dgid].ledgers[(size_t) bank_id].chunks.size() >= want) {
+                                    break;
+                                }
+                            }
+                            bool made_new = false;
+                            bool mem_stop = false;
+                            if (!ensure_pf_delta_one_chunk((int32_t) dgid, bank_id, want,
+                                                           safety_floor_kb, /*allow_borrow=*/true,
+                                                           &pf_delta_prealloc_cancel,
+                                                           &made_new, &mem_stop,
+                                                           /*caller_may_sync_dsp=*/false)) {
+                                if (mem_stop) {
+                                    stopped_mem = true;
+                                    pf_delta_single_bank_requested.store(true, std::memory_order_release);
+                                }
+                                break;
+                            }
+                            if (made_new) {
+                                ++alloc_n;
+                                alloc_bytes += chunk_bytes;
+                            }
+                        }
                         if (pf_delta_prealloc_cancel.load(std::memory_order_acquire)) {
                             break;
                         }
-                        {
-                            std::lock_guard<std::mutex> dlock(pf_delta_mutex);
-                            if ((int32_t) pf_delta_groups[dgid].ledgers[(size_t) bank_id].chunks.size() >= want) {
-                                break;
-                            }
-                        }
-                        bool made_new = false;
-                        bool mem_stop = false;
-                        if (!ensure_pf_delta_one_chunk((int32_t) dgid, bank_id, want,
-                                                       safety_floor_kb, /*allow_borrow=*/true,
-                                                       &pf_delta_prealloc_cancel,
-                                                       &made_new, &mem_stop,
-                                                       /*caller_may_sync_dsp=*/false)) {
-                            if (mem_stop) {
-                                stopped_mem = true;
-                                pf_delta_single_bank_requested.store(true, std::memory_order_release);
-                            }
+                    }
+                }
+            } else {
+                // Opt-in LLAMA_MOE_PREFILL_DELTA_INTERLEAVED=1: interleave Bank 0 and Bank 1
+                // chunk-by-chunk (1+1 -> 2+2 -> ...) up to safety_floor_kb. Speculative async
+                // warming stops cleanly on mem_stop without latching single-bank collapse
+                // prematurely; prepare_pf_delta_for_graph() makes the authoritative collapse
+                // decision after reclaim_for_prefill() and elastic_compute_grow() run.
+                int32_t max_want = 0;
+                for (int32_t w : targets) {
+                    if (w > max_want) max_want = w;
+                }
+                for (int32_t iter = 0; iter < max_want && !stopped_mem; ++iter) {
+                    for (int bank_id = 0; bank_id < n_banks && !stopped_mem; ++bank_id) {
+                        if (pf_delta_prealloc_cancel.load(std::memory_order_acquire)) {
                             break;
                         }
-                        if (made_new) {
-                            ++alloc_n;
-                            alloc_bytes += chunk_bytes;
+                        for (size_t dgid = 0; dgid < targets.size() && !stopped_mem; ++dgid) {
+                            const int32_t want = targets[dgid];
+                            if (want <= iter) continue;
+                            if (pf_delta_prealloc_cancel.load(std::memory_order_acquire)) {
+                                break;
+                            }
+                            const size_t chunk_bytes = (size_t) pf_delta_chunk_slots * pf_delta_groups[dgid].expert_stride;
+                            int32_t cur_chunks = 0;
+                            {
+                                std::lock_guard<std::mutex> dlock(pf_delta_mutex);
+                                const auto & dg = pf_delta_groups[dgid];
+                                cur_chunks = (int32_t) dg.ledgers[(size_t) bank_id].chunks.size();
+                            }
+                            if (cur_chunks > iter) {
+                                continue;
+                            }
+                            bool made_new = false;
+                            bool mem_stop = false;
+                            if (!ensure_pf_delta_one_chunk((int32_t) dgid, bank_id, iter + 1,
+                                                           safety_floor_kb, /*allow_borrow=*/true,
+                                                           &pf_delta_prealloc_cancel,
+                                                           &made_new, &mem_stop,
+                                                           /*caller_may_sync_dsp=*/false)) {
+                                if (mem_stop) {
+                                    stopped_mem = true;
+                                }
+                                break;
+                            }
+                            if (made_new) {
+                                ++alloc_n;
+                                alloc_bytes += chunk_bytes;
+                            }
                         }
                     }
                     if (pf_delta_prealloc_cancel.load(std::memory_order_acquire)) {

@@ -351,6 +351,8 @@ std::vector<float> run_prefill_and_decode(
             all_logits.insert(all_logits.end(), lg, lg + kNVocab);
         }
         if (extract_dspark_layer && step == 1 && extracted_layer_inp) {
+            CHECK(llama_get_embeddings_layer_inp(ctx, 0) == nullptr, "disabled layer has no input embeddings");
+            CHECK(llama_get_embeddings_layer_inp(ctx, kNLayer) == nullptr, "out-of-range layer has no input embeddings");
             const float * linp = llama_get_embeddings_layer_inp(ctx, 1);
             CHECK(linp != nullptr, "DSpark layer-1 input embeddings extracted");
             if (linp) {

@@ -1,10 +1,6 @@
 package com.mobiinfer.demo
 
 import android.Manifest
-import android.app.ActivityManager
-import android.content.ActivityNotFoundException
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
@@ -24,8 +20,6 @@ import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.widget.Toolbar
 import androidx.core.content.ContextCompat
-import androidx.core.content.FileProvider
-import androidx.core.content.pm.PackageInfoCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -36,7 +30,6 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
-import androidx.recyclerview.widget.SimpleItemAnimator
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.button.MaterialButtonToggleGroup
 import com.google.android.material.textfield.TextInputEditText
@@ -51,8 +44,6 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.text.SimpleDateFormat
-import java.util.Date
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -81,17 +72,20 @@ class ModelManagerActivity : AppCompatActivity() {
     private lateinit var imageApiController: ImageApiSettingsController
     private lateinit var agentToolsController: AgentToolsSettingsController
 
-    private var lastRunningModelId: String? = null
-    private var pendingDownloadModelId: String? = null
-    private var downloadPreflightInProgress = false
-    private var diagnosticsExportInProgress = false
+    private val pendingDownloads = linkedMapOf<String, RuntimeBackend>()
+    private val downloadPreflightInProgress = hashSetOf<String>()
     private var refreshStatesJob: Job? = null
     private val residualAdapterJobs = HashMap<String, Job>()
     private val residualAdapterStates = HashMap<String, ResidualAdapterFamilyUi>()
-    private var benchmarkJob: Job? = null
-    private var benchmarkDialog: AlertDialog? = null
-    private var logViewerDialog: AlertDialog? = null
+    private val diagnosticsAndBenchmarkCoordinator: ModelDiagnosticsAndBenchmarkCoordinator by lazy {
+        ModelDiagnosticsAndBenchmarkCoordinator(
+            activity = this,
+            engineProvider = { engine },
+            localApiControllerProvider = { localApiController },
+        )
+    }
     private var orphanedStorageDialog: AlertDialog? = null
+    private var downloadStopDialog: AlertDialog? = null
     private var latestOrphanedDirs: List<ModelStorage.OrphanedModelDir> = emptyList()
     private var orphanedCleanupInProgress = false
 
@@ -104,9 +98,9 @@ class ModelManagerActivity : AppCompatActivity() {
     private var sliderImageHeight: Slider? = null
 
     private val downloadNotificationPrompt = DownloadNotificationPrompt(this) { proceed ->
-        val modelId = pendingDownloadModelId
-        pendingDownloadModelId = null
-        if (proceed) modelId?.let { startDownloadForModel(it) }
+        val downloads = pendingDownloads.toList()
+        pendingDownloads.clear()
+        if (proceed) downloads.forEach { (id, backend) -> ModelDownloadService.start(this, id, backend) }
     }
 
     private var localApiNotificationPrompted = false
@@ -131,7 +125,11 @@ class ModelManagerActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         localeSync.onCreate(this)
-        pendingDownloadModelId = savedInstanceState?.getString(KEY_PENDING_DOWNLOAD_MODEL_ID)
+        savedInstanceState?.getBundle(KEY_PENDING_DOWNLOADS)?.let { saved ->
+            for (id in saved.keySet()) {
+                RuntimeBackend.entries.firstOrNull { it.name == saved.getString(id) }?.let { pendingDownloads[id] = it }
+            }
+        }
         setContentView(R.layout.activity_model_manager)
         updateWindowOrientation(resources.configuration)
         findViewById<AdaptiveColumnLayout>(R.id.model_manager_column).maxWidthDp = 720
@@ -197,14 +195,14 @@ class ModelManagerActivity : AppCompatActivity() {
         localApiController = LocalApiSettingsController(
             activity = this,
             engine = engine,
-            onShowRuntimeLogs = ::showRuntimeLogViewerDialog,
+            onShowRuntimeLogs = { diagnosticsAndBenchmarkCoordinator.showRuntimeLogViewerDialog() },
             onRefreshKvSnapshotStats = ::refreshKvSnapshotStats,
             onRequestNotificationPermission = ::maybeRequestLocalApiNotificationPermission,
         )
         imageApiController = ImageApiSettingsController(
             activity = this,
             engine = engine,
-            onShowRuntimeLogs = ::showRuntimeLogViewerDialog,
+            onShowRuntimeLogs = { diagnosticsAndBenchmarkCoordinator.showRuntimeLogViewerDialog() },
             onRequestNotificationPermission = ::maybeRequestLocalApiNotificationPermission,
         )
         agentToolsController = AgentToolsSettingsController(
@@ -214,6 +212,15 @@ class ModelManagerActivity : AppCompatActivity() {
 
         localApiController.setup()
         agentToolsController.setup()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            findViewById<View>(R.id.div_linux_shell).isVisible = true
+            findViewById<View>(R.id.settings_linux_shell).apply {
+                isVisible = true
+                setOnClickListener {
+                    startActivity(Intent(this@ModelManagerActivity, LinuxShellActivity::class.java))
+                }
+            }
+        }
         setupModelList()
         setupOrphanedModelStorage()
         setupVisionResolution()
@@ -224,6 +231,8 @@ class ModelManagerActivity : AppCompatActivity() {
         setupContextSize()
         setupSamplingTemperature()
         setupKvSnapshots()
+        setupContextFolding()
+        setupKvCachePrecision()
         setupImageParameters()
         imageApiController.setup()
         setupAdvancedAccordion()
@@ -244,6 +253,7 @@ class ModelManagerActivity : AppCompatActivity() {
         refreshImageToolSwitch()
         observeDownloads()
         observeBackendChanges(toolbar)
+        handleDownloadStopIntent(intent)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -259,6 +269,7 @@ class ModelManagerActivity : AppCompatActivity() {
             findViewById<MaterialButtonToggleGroup>(R.id.toggle_config_mode).check(R.id.btn_mode_image)
             applyMode(persist = true)
         }
+        handleDownloadStopIntent(intent)
     }
 
     private fun maybeRequestLocalApiNotificationPermission() {
@@ -354,13 +365,14 @@ class ModelManagerActivity : AppCompatActivity() {
 
     private fun setupRuntimeLogs() {
         findViewById<MaterialButton>(R.id.btn_view_runtime_logs).setOnClickListener {
-            showRuntimeLogViewerDialog()
+            diagnosticsAndBenchmarkCoordinator.showRuntimeLogViewerDialog()
         }
         findViewById<MaterialButton>(R.id.btn_run_benchmark).setOnClickListener {
-            onRunBenchmarkClicked()
+            diagnosticsAndBenchmarkCoordinator.onRunBenchmarkClicked()
         }
-        findViewById<MaterialButton>(R.id.btn_export_diagnostics).setOnClickListener {
-            exportDiagnosticsReport()
+        val btnExport = findViewById<MaterialButton>(R.id.btn_export_diagnostics)
+        btnExport.setOnClickListener {
+            diagnosticsAndBenchmarkCoordinator.exportDiagnosticsReport(btnExport)
         }
         findViewById<MaterialButton>(R.id.btn_clean_incomplete_downloads).setOnClickListener {
             onCleanIncompleteDownloadsClicked()
@@ -386,7 +398,7 @@ class ModelManagerActivity : AppCompatActivity() {
                 }
             }
             if (isDestroyed || isFinishing) return@launch
-            if (!stats.hasFiles) {
+            if (stats.entryCount == 0) {
                 Toast.makeText(this@ModelManagerActivity, R.string.clean_incomplete_downloads_empty, Toast.LENGTH_SHORT).show()
                 return@launch
             }
@@ -395,7 +407,7 @@ class ModelManagerActivity : AppCompatActivity() {
                 .setMessage(
                     getString(
                         R.string.clean_incomplete_downloads_confirm_message,
-                        stats.fileCount,
+                        stats.entryCount,
                         StoragePreflight.formatStorageSize(stats.totalBytes)
                     )
                 )
@@ -412,10 +424,7 @@ class ModelManagerActivity : AppCompatActivity() {
                     lifecycleScope.launch {
                         val result = try {
                             withContext(Dispatchers.IO) {
-                                ModelStorage.cleanIncompleteDownloads(
-                                    applicationContext,
-                                    isDownloadActive = ModelStorage.isAnyDownloadActive()
-                                )
+                                ModelStorage.cleanIncompleteDownloads(applicationContext)
                             }
                         } finally {
                             if (!isDestroyed && !isFinishing) {
@@ -432,15 +441,12 @@ class ModelManagerActivity : AppCompatActivity() {
                                 ).show()
                             }
                             is DownloadCleanupHelper.CleanupResult.Cleaned -> {
-                                if (ModelDownloadController.status.value is ModelDownloadController.Status.Paused) {
-                                    ModelDownloadController.acknowledge()
-                                }
                                 refreshStates()
                                 Toast.makeText(
                                     this@ModelManagerActivity,
                                     getString(
                                         R.string.clean_incomplete_downloads_done,
-                                        result.deletedFiles,
+                                        result.deletedEntries,
                                         StoragePreflight.formatStorageSize(result.reclaimedBytes)
                                     ),
                                     Toast.LENGTH_SHORT
@@ -452,443 +458,6 @@ class ModelManagerActivity : AppCompatActivity() {
                 .setNegativeButton(R.string.cancel, null)
                 .show()
         }
-    }
-
-    private fun exportDiagnosticsReport() {
-        if (isDestroyed || isFinishing || diagnosticsExportInProgress) return
-        diagnosticsExportInProgress = true
-        val btnExport = findViewById<MaterialButton>(R.id.btn_export_diagnostics)
-        btnExport.isEnabled = false
-        lifecycleScope.launch {
-            try {
-                val timestamp = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date())
-                val apiRunning = localApiController.isRunning
-                val (report, uri) = withContext(Dispatchers.IO) {
-                    val snapshot = collectDiagnosticSnapshot(timestamp, apiRunning)
-                    val logs = RuntimeLogBuffer.collectSnapshot(includeLogcat = true, header = "")
-                    val probe = HtpProbeLog(noBackupFilesDir).report()
-                    val exit = if (Build.VERSION.SDK_INT >= 30) {
-                        try {
-                            getSystemService(ActivityManager::class.java)
-                                ?.getHistoricalProcessExitReasons(packageName, 0, 10)
-                                ?.firstOrNull { it.processName == applicationInfo.processName }
-                                ?.let { "Last exit: reason=${it.reason} status=${it.status} timestampMs=${it.timestamp}\n" }
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (_: Exception) {
-                            null
-                        }
-                    } else {
-                        null
-                    }
-                    val device = "Firmware=${Build.DISPLAY} kernel=${System.getProperty("os.version")}\n"
-                    val built = DiagnosticReportBuilder.buildReport(snapshot, device + exit.orEmpty() + probe + logs)
-                    val stagedUri = try {
-                        val exportDir = File(cacheDir, "chat_exports").apply { mkdirs() }
-                        exportDir.listFiles()?.forEach { old ->
-                            if (old.isFile && old.name.startsWith("mobiinfer-diagnostics-")) {
-                                old.delete()
-                            }
-                        }
-                        val fileName = DiagnosticReportBuilder.buildSafeDiagnosticFileName(timestamp)
-                        val target = File(exportDir, fileName)
-                        target.writeText(built, Charsets.UTF_8)
-                        FileProvider.getUriForFile(
-                            applicationContext,
-                            "${packageName}.fileprovider",
-                            target
-                        )
-                    } catch (e: Exception) {
-                        Log.w(TAG, "Failed to stage diagnostic report file", e)
-                        null
-                    }
-                    built to stagedUri
-                }
-                if (isDestroyed || isFinishing) return@launch
-                if (uri == null) {
-                    copyDiagnosticsToClipboard(report)
-                    return@launch
-                }
-                val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                    type = "text/plain"
-                    putExtra(Intent.EXTRA_SUBJECT, getString(R.string.diagnostics_export_subject))
-                    putExtra(Intent.EXTRA_STREAM, uri)
-                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                }
-                try {
-                    startActivity(
-                        Intent.createChooser(
-                            shareIntent,
-                            getString(R.string.diagnostics_export_chooser_title)
-                        )
-                    )
-                } catch (_: ActivityNotFoundException) {
-                    copyDiagnosticsToClipboard(report)
-                } catch (_: RuntimeException) {
-                    copyDiagnosticsToClipboard(report)
-                }
-            } finally {
-                diagnosticsExportInProgress = false
-                if (!isDestroyed && !isFinishing) {
-                    btnExport.isEnabled = true
-                }
-            }
-        }
-    }
-
-    private fun collectDiagnosticSnapshot(
-        generatedAt: String,
-        localApiRunning: Boolean
-    ): DiagnosticReportBuilder.DiagnosticSnapshot {
-        val appCtx = applicationContext
-        val (versionName, versionCode) = try {
-            val info = packageManager.getPackageInfo(packageName, 0)
-            (info.versionName ?: "unknown") to PackageInfoCompat.getLongVersionCode(info)
-        } catch (_: Exception) {
-            "unknown" to 0L
-        }
-        val memInfo = ActivityManager.MemoryInfo()
-        val hasMem = try {
-            getSystemService(ActivityManager::class.java)?.getMemoryInfo(memInfo)
-            memInfo.totalMem > 0L
-        } catch (_: Exception) {
-            false
-        }
-        val selected = LlamaEngine.getSelectedModel(appCtx)
-        val loadedId = LlamaEngine.loadedModelId
-        val activeModel = loadedId?.let { id ->
-            ModelInfo.findModelFor(id, LlamaEngine.getActiveBackend(), includeRetired = true)
-                ?: ModelInfo.ALL_KNOWN_MODELS.firstOrNull { it.id == id }
-        } ?: selected
-        val backendDesc = LlamaEngine.getLoadedBackendDescription()
-            .ifBlank { LlamaEngine.getActiveBackendDescription() }
-            .ifBlank { LlamaEngine.getActiveBackend().name }
-        val kvStats = engine.readKvSnapshotStats()
-        val socName = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            Build.SOC_MODEL
-        } else {
-            Build.HARDWARE
-        }
-        val primaryAbi = Build.SUPPORTED_ABIS.firstOrNull().orEmpty().ifBlank { "unknown" }
-        return DiagnosticReportBuilder.DiagnosticSnapshot(
-            appVersionName = versionName,
-            appVersionCode = versionCode,
-            androidRelease = Build.VERSION.RELEASE ?: "unknown",
-            sdkInt = Build.VERSION.SDK_INT,
-            deviceManufacturer = Build.MANUFACTURER ?: "unknown",
-            deviceModel = Build.MODEL ?: "unknown",
-            socName = socName,
-            primaryAbi = primaryAbi,
-            totalRamBytes = if (hasMem) memInfo.totalMem else 0L,
-            availRamBytes = if (hasMem) memInfo.availMem else -1L,
-            runtimeBackend = backendDesc,
-            activeModelId = activeModel.id,
-            activeModelName = activeModel.displayName,
-            modelLoaded = engine.isModelLoaded,
-            contextSizeTokens = LlamaEngine.getContextSize(appCtx),
-            maxContextSizeTokens = LlamaEngine.getMaxContextSize(appCtx),
-            speculativeMode = BenchmarkRunner.resolveSpeculativeLabel(engine.activeDraftFamilyFor(activeModel.id)),
-            elasticResizeEnabled = LlamaEngine.isElasticResizeEnabled(appCtx),
-            kvSnapshotEnabled = LlamaEngine.isKvSnapshotEnabled(appCtx),
-            kvSnapshotEntryCount = kvStats.entryCount,
-            kvSnapshotTotalBytes = kvStats.totalBytes,
-            kvSnapshotMaxBytes = kvStats.maxBytes,
-            thermalStatus = BenchmarkRunner.readThermalStatusLabel(appCtx),
-            localApiRunning = localApiRunning,
-            localApiLanEnabled = LlamaEngine.isLocalApiLanEnabled(appCtx),
-            generatedAt = generatedAt,
-            recentRequestDiagnostics = engine.recentRequestDiagnosticsSnapshot()
-        )
-    }
-
-    private fun copyDiagnosticsToClipboard(report: String) {
-        if (isDestroyed || isFinishing) return
-        val clipboard = getSystemService(ClipboardManager::class.java)
-        if (clipboard == null) {
-            Toast.makeText(this, R.string.diagnostics_export_failed_toast, Toast.LENGTH_SHORT).show()
-            return
-        }
-        val (safeText, _) = ConversationMarkdownExporter.clampForBinderClipboard(
-            markdown = report,
-            truncatedNotice = getString(R.string.export_chat_truncated_notice)
-        )
-        val copied = try {
-            clipboard.setPrimaryClip(ClipData.newPlainText("MobiInfer Diagnostics", safeText))
-            true
-        } catch (e: RuntimeException) {
-            Log.w(TAG, "Clipboard copy failed for diagnostic report", e)
-            false
-        }
-        Toast.makeText(
-            this,
-            if (copied) R.string.diagnostics_copied_fallback_toast else R.string.diagnostics_export_failed_toast,
-            Toast.LENGTH_SHORT
-        ).show()
-    }
-
-    private fun onRunBenchmarkClicked() {
-        if (isDestroyed || isFinishing) return
-        if (benchmarkJob?.isActive == true || localApiController.isBusy) {
-            Toast.makeText(this, R.string.benchmark_engine_busy, Toast.LENGTH_SHORT).show()
-            return
-        }
-        val state = engine.state.value
-        val isBusy = state is LlamaState.Generating ||
-            state is LlamaState.ProcessingUserPrompt ||
-            state is LlamaState.ProcessingSystemPrompt ||
-            state is LlamaState.LoadingModel ||
-            state is LlamaState.UnloadingModel
-        if (isBusy) {
-            Toast.makeText(this, R.string.benchmark_engine_busy, Toast.LENGTH_SHORT).show()
-            return
-        }
-        if (!engine.isModelLoaded) {
-            Toast.makeText(this, R.string.benchmark_model_not_loaded, Toast.LENGTH_SHORT).show()
-            return
-        }
-        showBenchmarkDialog()
-    }
-
-    private fun showBenchmarkDialog() {
-        if (isDestroyed || isFinishing) return
-        val dp = resources.displayMetrics.density
-        val padH = (16 * dp).roundToInt()
-        val padV = (12 * dp).roundToInt()
-
-        val tvReport = TextView(this).apply {
-            typeface = Typeface.MONOSPACE
-            textSize = 12f
-            setTextIsSelectable(true)
-            setText(R.string.benchmark_status_preparing)
-            setPaddingRelative(padH, padV, padH, padV)
-        }
-        val scrollView = ScrollView(this).apply {
-            addView(tvReport)
-        }
-
-        val dialog = AlertDialog.Builder(this)
-            .setTitle(R.string.benchmark_title)
-            .setView(scrollView)
-            .setPositiveButton(R.string.benchmark_copy_report, null)
-            .setNeutralButton(R.string.benchmark_rerun, null)
-            .setNegativeButton(R.string.benchmark_stop, null)
-            .create()
-        benchmarkDialog = dialog
-
-        var latestReport: BenchmarkReport? = null
-        val displayLabels = BenchmarkReport.DisplayLabels(
-            model = getString(R.string.benchmark_label_model),
-            backend = getString(R.string.benchmark_label_backend),
-            device = getString(R.string.benchmark_label_device),
-            config = getString(R.string.benchmark_label_config),
-            prefill = getString(R.string.benchmark_label_prefill),
-            ttft = getString(R.string.benchmark_label_ttft),
-            decode = getString(R.string.benchmark_label_decode),
-            tokens = getString(R.string.benchmark_label_tokens),
-            totalTime = getString(R.string.benchmark_label_total_time),
-            unavailable = getString(R.string.benchmark_unavailable),
-            peakRam = getString(R.string.benchmark_label_peak_ram),
-            thermal = getString(R.string.benchmark_label_thermal),
-        )
-
-        fun setRunningUi(running: Boolean) {
-            if (isDestroyed || isFinishing || !dialog.isShowing) return
-            dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.isEnabled = !running && latestReport != null
-            dialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.isEnabled = !running
-            dialog.getButton(AlertDialog.BUTTON_NEGATIVE)?.setText(
-                if (running) R.string.benchmark_stop else R.string.benchmark_close
-            )
-        }
-
-        fun startRun() {
-            if (isDestroyed || isFinishing || !dialog.isShowing) return
-            if (!engine.isModelLoaded) {
-                Toast.makeText(this, R.string.benchmark_model_not_loaded, Toast.LENGTH_SHORT).show()
-                return
-            }
-            latestReport = null
-            tvReport.setText(R.string.benchmark_status_preparing)
-            setRunningUi(true)
-            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-
-            benchmarkJob?.cancel()
-            benchmarkJob = lifecycleScope.launch {
-                try {
-                    val report = BenchmarkRunner.run(applicationContext, engine) { progress ->
-                        runOnUiThread {
-                            if (isDestroyed || isFinishing || !dialog.isShowing) return@runOnUiThread
-                            tvReport.text = when (progress) {
-                                BenchmarkRunner.Progress.Preparing ->
-                                    getString(R.string.benchmark_status_preparing)
-                                BenchmarkRunner.Progress.Prefilling ->
-                                    getString(R.string.benchmark_status_prefilling)
-                                is BenchmarkRunner.Progress.Decoding ->
-                                    getString(
-                                        R.string.benchmark_status_decoding,
-                                        progress.emittedChunks,
-                                        progress.targetTokens,
-                                        progress.ttftMs
-                                    )
-                            }
-                        }
-                    }
-                    latestReport = report
-                    if (!isDestroyed && !isFinishing && dialog.isShowing) {
-                        tvReport.text = report.toDisplayText(displayLabels)
-                    }
-                } catch (e: CancellationException) {
-                    if (!isDestroyed && !isFinishing && dialog.isShowing) {
-                        tvReport.setText(R.string.benchmark_cancelled)
-                    }
-                    throw e
-                } catch (e: Exception) {
-                    Log.e(TAG, "In-app benchmark failed", e)
-                    if (!isDestroyed && !isFinishing && dialog.isShowing) {
-                        tvReport.text = getString(
-                            R.string.benchmark_failed,
-                            e.message ?: e.javaClass.simpleName
-                        )
-                    }
-                } finally {
-                    if (!isDestroyed && !isFinishing) {
-                        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                    }
-                    setRunningUi(false)
-                }
-            }
-        }
-
-        dialog.setOnDismissListener {
-            if (benchmarkJob?.isActive == true) {
-                engine.cancelGeneration()
-                benchmarkJob?.cancel()
-            }
-            benchmarkJob = null
-            if (!isDestroyed && !isFinishing) {
-                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-            }
-            if (benchmarkDialog === dialog) {
-                benchmarkDialog = null
-            }
-        }
-
-        dialog.show()
-        dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.setOnClickListener {
-            val report = latestReport ?: return@setOnClickListener
-            getSystemService(ClipboardManager::class.java)
-                ?.setPrimaryClip(ClipData.newPlainText("MobiInfer Benchmark", report.toMarkdownReport()))
-            if (!isDestroyed && !isFinishing) {
-                Toast.makeText(this, R.string.benchmark_report_copied, Toast.LENGTH_SHORT).show()
-            }
-        }
-        dialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.setOnClickListener {
-            startRun()
-        }
-        dialog.getButton(AlertDialog.BUTTON_NEGATIVE)?.setOnClickListener {
-            if (benchmarkJob?.isActive == true) {
-                engine.cancelGeneration()
-                benchmarkJob?.cancel()
-            } else {
-                dialog.dismiss()
-            }
-        }
-        startRun()
-    }
-
-    private fun showRuntimeLogViewerDialog() {
-        if (isDestroyed || isFinishing) return
-        val dp = resources.displayMetrics.density
-        val padH = (16 * dp).roundToInt()
-        val padV = (12 * dp).roundToInt()
-
-        val tvLogs = TextView(this).apply {
-            typeface = Typeface.MONOSPACE
-            textSize = 11f
-            setTextIsSelectable(true)
-            setText(R.string.runtime_logs_loading)
-            setPaddingRelative(padH, padV, padH, padV)
-        }
-        val scrollView = ScrollView(this).apply {
-            addView(tvLogs)
-        }
-
-        val dialog = AlertDialog.Builder(this)
-            .setTitle(R.string.runtime_logs_title)
-            .setView(scrollView)
-            .setPositiveButton(R.string.runtime_logs_copy, null)
-            .setNeutralButton(R.string.runtime_logs_refresh, null)
-            .setNegativeButton(R.string.runtime_logs_close, null)
-            .create()
-
-        var latestSnapshot: String? = null
-        var loadJob: Job? = null
-
-        fun reloadLogs() {
-            loadJob?.cancel()
-            latestSnapshot = null
-            tvLogs.setText(R.string.runtime_logs_loading)
-            val backendDesc = LlamaEngine.getLoadedBackendDescription()
-                .ifBlank { LlamaEngine.getActiveBackendDescription() }
-                .ifBlank { LlamaEngine.getActiveBackend().name }
-            val modelId = LlamaEngine.loadedModelId ?: LlamaEngine.getSelectedModel(this).id
-            val apiInfo = if (localApiController.isRunning) "${localApiController.bindHost}:${localApiController.port}" else "stopped"
-            val header = "device=${Build.MANUFACTURER} ${Build.MODEL} (SDK ${Build.VERSION.SDK_INT})\n" +
-                "backend=$backendDesc | model=$modelId | local_api=$apiInfo"
-            loadJob = lifecycleScope.launch {
-                val snapshot = withContext(Dispatchers.IO) {
-                    RuntimeLogBuffer.collectSnapshot(includeLogcat = true, header = header)
-                }
-                if (isDestroyed || isFinishing || !dialog.isShowing) return@launch
-                latestSnapshot = snapshot
-                tvLogs.text = snapshot
-                scrollView.post {
-                    if (!isDestroyed && !isFinishing && dialog.isShowing) {
-                        scrollView.fullScroll(View.FOCUS_DOWN)
-                    }
-                }
-            }
-        }
-
-        dialog.setOnDismissListener {
-            loadJob?.cancel()
-            loadJob = null
-            if (logViewerDialog === dialog) {
-                logViewerDialog = null
-            }
-        }
-
-        logViewerDialog?.dismiss()
-        logViewerDialog = dialog
-        dialog.show()
-        dialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.setOnClickListener {
-            reloadLogs()
-        }
-        dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.setOnClickListener {
-            val content = latestSnapshot ?: return@setOnClickListener
-            val clipboard = getSystemService(ClipboardManager::class.java)
-            val (safeLogs, _) = ConversationMarkdownExporter.clampForBinderClipboard(
-                markdown = content,
-                truncatedNotice = getString(R.string.export_chat_truncated_notice)
-            )
-            val copied = if (clipboard != null) {
-                try {
-                    clipboard.setPrimaryClip(ClipData.newPlainText("MobiInfer Runtime Logs", safeLogs))
-                    true
-                } catch (_: RuntimeException) {
-                    false
-                }
-            } else {
-                false
-            }
-            if (!isDestroyed && !isFinishing) {
-                Toast.makeText(
-                    this,
-                    if (copied) R.string.runtime_logs_copied else R.string.diagnostics_export_failed_toast,
-                    Toast.LENGTH_SHORT
-                ).show()
-            }
-        }
-        reloadLogs()
     }
 
     private fun setupDebugLogs() {
@@ -1372,6 +941,70 @@ class ModelManagerActivity : AppCompatActivity() {
         maxEntries = ModelPrefsStore.DEFAULT_KV_SNAPSHOT_MAX_ENTRIES
     )
 
+    private fun setupContextFolding() {
+        val toggle = findViewById<MaterialSwitch>(R.id.switch_context_folding)
+        toggle.isChecked = ModelPrefsStore.isContextFoldingEnabled(this)
+        toggle.setOnCheckedChangeListener { _, enabled ->
+            ModelPrefsStore.setContextFoldingEnabled(this, enabled)
+            RuntimeLogBuffer.log("context-fold", "Enabled=$enabled")
+            if (!isDestroyed && !isFinishing) {
+                Toast.makeText(
+                    this,
+                    if (enabled) R.string.context_folding_enabled_toast else R.string.context_folding_disabled_toast,
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+    }
+
+    private fun setupKvCachePrecision() {
+        val valueView = findViewById<TextView>(R.id.tv_kv_cache_precision_value)
+        val experimentalHint = findViewById<TextView>(R.id.tv_kv_cache_precision_experimental_hint)
+        val options: List<Pair<String, MaterialButton>> = listOf(
+            ModelPrefsStore.KV_PRECISION_AUTO to findViewById(R.id.btn_kv_auto),
+            ModelPrefsStore.KV_PRECISION_F16 to findViewById(R.id.btn_kv_f16),
+            ModelPrefsStore.KV_PRECISION_Q8_0 to findViewById(R.id.btn_kv_q8),
+            ModelPrefsStore.KV_PRECISION_TQ4_0 to findViewById(R.id.btn_kv_tq4),
+        )
+
+        fun labelResFor(mode: String): Int = when (mode) {
+            ModelPrefsStore.KV_PRECISION_F16 -> R.string.kv_cache_precision_f16
+            ModelPrefsStore.KV_PRECISION_Q8_0 -> R.string.kv_cache_precision_q8
+            ModelPrefsStore.KV_PRECISION_TQ4_0 -> R.string.kv_cache_precision_tq4_full
+            else -> R.string.kv_cache_precision_auto
+        }
+
+        fun render(selected: String) {
+            valueView.setText(labelResFor(selected))
+            experimentalHint.visibility = if (selected == ModelPrefsStore.KV_PRECISION_TQ4_0) {
+                View.VISIBLE
+            } else {
+                View.GONE
+            }
+            for ((mode, btn) in options) {
+                styleContextPresetButton(btn, mode == selected)
+            }
+        }
+
+        render(ModelPrefsStore.getKvCachePrecision(this))
+        for ((mode, btn) in options) {
+            btn.setOnClickListener {
+                val previous = ModelPrefsStore.getKvCachePrecision(this)
+                if (previous == mode) return@setOnClickListener
+                ModelPrefsStore.setKvCachePrecision(this, mode)
+                render(mode)
+                RuntimeLogBuffer.log("kv-cache", "Precision=$mode")
+                if (!isDestroyed && !isFinishing) {
+                    Toast.makeText(
+                        this,
+                        getString(R.string.kv_cache_precision_changed_toast, getString(labelResFor(mode))),
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+        }
+    }
+
     private fun setupKvSnapshots() {
         val toggle = findViewById<MaterialSwitch>(R.id.switch_kv_snapshot)
         toggle.isChecked = LlamaEngine.isKvSnapshotEnabled(this)
@@ -1518,7 +1151,7 @@ class ModelManagerActivity : AppCompatActivity() {
 
     private fun selectModel(model: ModelInfo) {
         val previous = LlamaEngine.getSelectedModel(this)
-        if (localApiController.isBusy || benchmarkJob?.isActive == true) {
+        if (localApiController.isBusy || diagnosticsAndBenchmarkCoordinator.isBenchmarkRunning) {
             modelAdapter.updateSelection(previous.id)
             Toast.makeText(this, R.string.toast_please_wait_model, Toast.LENGTH_SHORT).show()
             return
@@ -1530,6 +1163,7 @@ class ModelManagerActivity : AppCompatActivity() {
         }
         if (model.id != previous.id) {
             LlamaEngine.setSelectedModel(this, model.id)
+            ImageIdleReleaseController.onModelSelectionChanged(model.id)
             lifecycleScope.launch {
                 engine.stopLocalApi()
                 localApiController.refresh()
@@ -1680,7 +1314,8 @@ class ModelManagerActivity : AppCompatActivity() {
             selectedModelId = selectedModelForMode()?.id ?: "",
             onModelSelected = ::selectModel,
             onDownload = { model -> requestDownload(model) },
-            onPause = { ModelDownloadService.pause(this) },
+            onPauseDownload = ::pauseDownload,
+            onCancelDownload = { model -> confirmDownloadDiscard(model) },
             onResume = { model -> requestDownload(model) },
             onDelete = { model -> confirmDelete(model) },
             onToggleUncensored = ::onToggleModelUncensored,
@@ -1695,11 +1330,12 @@ class ModelManagerActivity : AppCompatActivity() {
             override fun canScrollVertically(): Boolean = false
         }
         recyclerModels.adapter = modelAdapter
-        (recyclerModels.itemAnimator as? SimpleItemAnimator)?.supportsChangeAnimations = false
+        // ExpandedRecyclerView sits inside an outer ScrollView and renders a static
+        // catalog list; disabling item animations avoids residual move/change jitter.
+        recyclerModels.itemAnimator = null
         recyclerModels.isNestedScrollingEnabled = false
         recyclerModels.overScrollMode = View.OVER_SCROLL_NEVER
         recyclerModels.setHasFixedSize(false)
-        modelAdapter.setProgressTarget(ModelDownloadController.runningModelId())
     }
 
     /** Swap the list content when the language/image switch changes. */
@@ -1709,7 +1345,8 @@ class ModelManagerActivity : AppCompatActivity() {
             selectedModelId = selectedModelForMode()?.id ?: "",
             onModelSelected = ::selectModel,
             onDownload = { model -> requestDownload(model) },
-            onPause = { ModelDownloadService.pause(this) },
+            onPauseDownload = ::pauseDownload,
+            onCancelDownload = { model -> confirmDownloadDiscard(model) },
             onResume = { model -> requestDownload(model) },
             onDelete = { model -> confirmDelete(model) },
             onToggleUncensored = ::onToggleModelUncensored,
@@ -1717,8 +1354,6 @@ class ModelManagerActivity : AppCompatActivity() {
         modelAdapter.setActiveBackend(if (LlamaEngine.isBackendProbed()) LlamaEngine.getActiveBackend() else null)
         modelAdapter.setResidualAdapterStates(residualAdapterStates)
         recyclerModels.adapter = modelAdapter
-        // The running id may belong to the other family.
-        modelAdapter.setProgressTarget(ModelDownloadController.runningModelId())
         refreshStates()
     }
 
@@ -1765,7 +1400,6 @@ class ModelManagerActivity : AppCompatActivity() {
         height.valueFrom = LlamaEngine.MIN_IMAGE_GEN_SIDE.toFloat()
         height.valueTo = LlamaEngine.MAX_IMAGE_GEN_SIDE.toFloat()
         height.stepSize = LlamaEngine.IMAGE_GEN_SIDE_STEP.toFloat()
-        refreshImageParameters()
 
         width.addOnChangeListener { _, value, fromUser ->
             // Keep the callback budget: the value is snapped to the 64 px
@@ -1788,8 +1422,6 @@ class ModelManagerActivity : AppCompatActivity() {
         steps.valueFrom = LlamaEngine.MIN_IMAGE_GEN_STEPS.toFloat()
         steps.valueTo = LlamaEngine.MAX_IMAGE_GEN_STEPS.toFloat()
         steps.stepSize = 1f
-        steps.value = LlamaEngine.getImageGenSteps(this).toFloat()
-        stepsLabel.text = LlamaEngine.getImageGenSteps(this).toString()
         steps.addOnChangeListener { _, value, fromUser ->
             val n = value.roundToInt()
             stepsLabel.text = n.toString()
@@ -1798,13 +1430,10 @@ class ModelManagerActivity : AppCompatActivity() {
 
         val cfg = findViewById<Slider>(R.id.slider_image_cfg)
         val cfgLabel = findViewById<TextView>(R.id.tv_image_cfg_value)
-        cfg.valueFrom = 1.0f
-        cfg.valueTo = 10.0f
+        cfg.valueFrom = ModelPrefsStore.MIN_IMAGE_GEN_CFG
+        cfg.valueTo = ModelPrefsStore.MAX_IMAGE_GEN_CFG
         cfg.stepSize = 0.1f
-        val initialCfg = LlamaEngine.getImageGenCfg(this)
-        cfg.value = initialCfg
-        cfgLabel.text = formatCfg(initialCfg)
-        updateNegativePromptHint(initialCfg)
+        refreshImageParameters()
         cfg.addOnChangeListener { _, value, fromUser ->
             cfgLabel.text = formatCfg(value)
             updateNegativePromptHint(value)
@@ -1954,20 +1583,12 @@ class ModelManagerActivity : AppCompatActivity() {
         )
     }
 
-    private fun snapSide(value: Float): Int {
-        val step = LlamaEngine.IMAGE_GEN_SIDE_STEP
-        val snapped = (value / step).roundToInt() * step
-        return snapped.coerceIn(LlamaEngine.MIN_IMAGE_GEN_SIDE, LlamaEngine.MAX_IMAGE_GEN_SIDE)
-    }
+    private fun snapSide(value: Float): Int = ModelPrefsStore.normalizeImageSide(value.roundToInt())
 
     private fun formatCfg(value: Float): String =
         String.format(java.util.Locale.getDefault(), "%.1f", value)
 
     private fun refreshStates() {
-        val runningId = ModelDownloadController.runningModelId()
-        val status = ModelDownloadController.status.value
-        val running = status as? ModelDownloadController.Status.Running
-        val paused = status as? ModelDownloadController.Status.Paused
         val probed = LlamaEngine.isBackendProbed()
         val activeBackend = LlamaEngine.getActiveBackend()
         val currentImageMode = imageMode
@@ -2000,14 +1621,25 @@ class ModelManagerActivity : AppCompatActivity() {
                             ModelRowUi(ModelRowState.PAUSED)
                         }
                     } else {
+                        val status = ModelDownloadController.statusFor(model.id)
+                        val staged = if (status is ModelDownloadController.Status.Running) {
+                            null
+                        } else {
+                            ModelStorage.stagedDownloadProgress(applicationContext, model)
+                        }
                         when {
-                            runningId == model.id ->
-                                ModelRowUi(ModelRowState.DOWNLOADING, running?.fraction ?: 0f, running?.message)
+                            status is ModelDownloadController.Status.Running ->
+                                ModelRowUi(
+                                    ModelRowState.DOWNLOADING, status.fraction, status.message, canStop = status.canStop
+                                )
+                            staged != null ->
+                                ModelRowUi(
+                                    ModelRowState.PAUSED, staged.fraction, staged.message, hasStagedDownload = true
+                                )
                             LlamaEngine.modelsExist(applicationContext, model) ->
                                 ModelRowUi(ModelRowState.READY)
                             else -> {
-                                val progress = LlamaEngine.partialDownloadProgress(applicationContext, model)
-                                    ?: paused?.takeIf { it.modelId == model.id }?.progress
+                                val progress = ModelStorage.legacyPartialDownloadProgress(applicationContext, model)
                                 if (progress != null) {
                                     ModelRowUi(ModelRowState.PAUSED, progress.fraction, progress.message)
                                 } else {
@@ -2031,24 +1663,27 @@ class ModelManagerActivity : AppCompatActivity() {
                 newStates = fast.states
             )
 
+            applyDownloadProgress(ModelDownloadController.statuses.value)
+
             // Phase 2: async bundle-update digest check (backed by persistent
             // SHA-256 fingerprint cache), per-family residual adapter verification,
             // and orphaned model directory scan.
             data class DeepRefreshResult(
-                val updateAvailableIds: Set<String>,
+                val updatesByModelId: Map<String, ModelStorage.BundleUpdateInfo>,
                 val verifiedResidualByFamily: Map<String, Boolean>,
                 val orphans: List<ModelStorage.OrphanedModelDir>,
             )
             val deep = withContext(Dispatchers.IO) {
                 ModelStorage.ensureDigestCacheLoaded(applicationContext)
-                val updateIds = LinkedHashSet<String>()
+                val updates = LinkedHashMap<String, ModelStorage.BundleUpdateInfo>()
                 for (model in fast.models) {
                     coroutineContext.ensureActive()
                     if (model.retired) continue
                     val currentUi = fast.states[model.id] ?: continue
                     if (currentUi.state != ModelRowState.READY) continue
-                    if (LlamaEngine.hasBundleUpdate(applicationContext, model)) {
-                        updateIds.add(model.id)
+                    val info = LlamaEngine.inspectBundleUpdate(applicationContext, model)
+                    if (info.hasAnyUpdate) {
+                        updates[model.id] = info
                     }
                 }
                 val verifiedResidual = LinkedHashMap<String, Boolean>()
@@ -2073,17 +1708,18 @@ class ModelManagerActivity : AppCompatActivity() {
                 } else {
                     emptyList()
                 }
-                DeepRefreshResult(updateIds, verifiedResidual, resolvedOrphans)
+                DeepRefreshResult(updates, verifiedResidual, resolvedOrphans)
             }
             coroutineContext.ensureActive()
             if (isDestroyed || isFinishing) return@launch
-            for (id in deep.updateAvailableIds) {
+            for ((id, info) in deep.updatesByModelId) {
                 if (modelAdapter.stateOf(id) == ModelRowState.READY) {
                     modelAdapter.updateRow(
                         id,
                         ModelRowUi(
                             state = ModelRowState.UPDATE_AVAILABLE,
-                            running = LlamaEngine.loadedModelId == id
+                            running = LlamaEngine.loadedModelId == id,
+                            updateInfo = info,
                         )
                     )
                 }
@@ -2103,81 +1739,83 @@ class ModelManagerActivity : AppCompatActivity() {
         }
     }
 
+    private fun applyDownloadProgress(statuses: Map<String, ModelDownloadController.Status>) {
+        for ((id, status) in statuses) {
+            if (status is ModelDownloadController.Status.Running) {
+                modelAdapter.updateProgress(id, status.fraction, status.message.ifEmpty { null }, status.canStop)
+            }
+        }
+    }
+
     private fun observeDownloads() {
         lifecycleScope.launch {
+            var previous = ModelDownloadController.statuses.value
             repeatOnLifecycle(Lifecycle.State.STARTED) {
-                ModelDownloadController.status.collect { status ->
-                    when (status) {
-                        is ModelDownloadController.Status.Idle -> {
-                            lastRunningModelId = null
-                            modelAdapter.setProgressTarget(null)
-                            refreshStates()
+                ModelDownloadController.statuses.collect { statuses ->
+                    applyDownloadProgress(statuses)
+                    val changed = (previous.keys + statuses.keys).filter { id ->
+                        previous[id]?.javaClass != statuses[id]?.javaClass
+                    }
+                    previous = statuses
+                    if (changed.isNotEmpty()) refreshStates()
+                    for (id in changed) {
+                        when (val status = statuses[id]) {
+                            is ModelDownloadController.Status.Completed ->
+                                Toast.makeText(
+                                    this@ModelManagerActivity, R.string.download_complete_toast, Toast.LENGTH_SHORT
+                                ).show()
+                            is ModelDownloadController.Status.Cancelled ->
+                                Toast.makeText(
+                                    this@ModelManagerActivity,
+                                    if (status.discardedFiles) R.string.model_download_discarded else R.string.toast_no_files_to_delete,
+                                    Toast.LENGTH_SHORT,
+                                ).show()
+                            is ModelDownloadController.Status.Failed ->
+                                Toast.makeText(
+                                    this@ModelManagerActivity,
+                                    AppErrorFormatter.formatDownloadFailure(
+                                        context = this@ModelManagerActivity,
+                                        error = status.error,
+                                        fallbackMessage = status.message,
+                                    ),
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            else -> Unit
                         }
-                        is ModelDownloadController.Status.Running -> {
-                            if (lastRunningModelId != status.modelId) {
-                                lastRunningModelId = status.modelId
-                                modelAdapter.setProgressTarget(status.modelId)
-                                refreshStates()
-                            }
-                            modelAdapter.updateProgress(status.modelId, status.fraction, status.message)
-                        }
-                        is ModelDownloadController.Status.Paused -> {
-                            lastRunningModelId = null
-                            modelAdapter.setProgressTarget(null)
-                            refreshStates()
-                        }
-                        is ModelDownloadController.Status.Completed -> {
-                            lastRunningModelId = null
-                            modelAdapter.setProgressTarget(null)
-                            refreshStates()
-                            Toast.makeText(this@ModelManagerActivity, R.string.download_complete_toast, Toast.LENGTH_SHORT).show()
-                            ModelDownloadController.acknowledge()
-                        }
-                        is ModelDownloadController.Status.Cancelled -> {
-                            lastRunningModelId = null
-                            modelAdapter.setProgressTarget(null)
-                            refreshStates()
-                            ModelDownloadController.acknowledge()
-                        }
-                        is ModelDownloadController.Status.Failed -> {
-                            lastRunningModelId = null
-                            modelAdapter.setProgressTarget(null)
-                            refreshStates()
-                            Toast.makeText(
-                                this@ModelManagerActivity,
-                                AppErrorFormatter.formatDownloadFailure(
-                                    context = this@ModelManagerActivity,
-                                    error = status.error,
-                                    fallbackMessage = status.message,
-                                ),
-                                Toast.LENGTH_LONG
-                            ).show()
-                            ModelDownloadController.acknowledge()
-                        }
-                        // Delivered on busyEvents instead; nothing to render here.
-                        is ModelDownloadController.Status.Busy -> Unit
                     }
                 }
             }
         }
-        // "That tap did nothing because another model is downloading." Comes on
-        // its own channel so it never replaces the live Running state.
-        lifecycleScope.launch {
-            repeatOnLifecycle(Lifecycle.State.STARTED) {
-                ModelDownloadController.busyEvents.collect { busy ->
-                    val running = ModelInfo.findModelFor(busy.runningModelId, LlamaEngine.getActiveBackend(), includeRetired = true)
-                        ?: ModelInfo.ALL_KNOWN_MODELS.firstOrNull { it.id == busy.runningModelId }
-                    Toast.makeText(
-                        this@ModelManagerActivity,
-                        getString(
-                            R.string.download_busy_other_model,
-                            running?.displayName ?: busy.runningModelId
-                        ),
-                        Toast.LENGTH_SHORT
-                    ).show()
-                }
-            }
-        }
+    }
+
+    private fun handleDownloadStopIntent(intent: Intent) {
+        val modelId = intent.getStringExtra(ModelDownloadService.EXTRA_STOP_MODEL_ID) ?: return
+        val notificationId = intent.getIntExtra(ModelDownloadService.EXTRA_NOTIFICATION_ID, 0)
+        intent.removeExtra(ModelDownloadService.EXTRA_STOP_MODEL_ID)
+        intent.removeExtra(ModelDownloadService.EXTRA_NOTIFICATION_ID)
+        val status = ModelDownloadController.statusFor(modelId) as? ModelDownloadController.Status.Running
+        if (notificationId == 0 || status?.canStop != true) return
+        val model = ModelInfo.findModelFor(modelId, LlamaEngine.getActiveBackend())
+            ?: ModelInfo.ALL_KNOWN_MODELS.firstOrNull { it.id == modelId }
+            ?: return
+        confirmDownloadDiscard(model, notificationId)
+    }
+
+    private fun pauseDownload(model: ModelInfo) {
+        val status = ModelDownloadController.statusFor(model.id) as? ModelDownloadController.Status.Running
+        if (status?.canStop == true) ModelDownloadService.pause(this, model.id)
+    }
+
+    private fun confirmDownloadDiscard(model: ModelInfo, expectedNotificationId: Int = 0) {
+        val status = ModelDownloadController.statusFor(model.id) as? ModelDownloadController.Status.Running
+        if (status?.canStop == false) return
+        val backend = LlamaEngine.getActiveBackend()
+        downloadStopDialog?.dismiss()
+        downloadStopDialog = DownloadStopDialog.confirmDiscard(
+            activity = this,
+            modelName = ModelFamilyGroup.localizedDisplayName(this, model),
+            onDiscard = { ModelDownloadService.discard(this, model.id, expectedNotificationId, backend) },
+        )
     }
 
     private fun requestDownload(model: ModelInfo) {
@@ -2185,20 +1823,17 @@ class ModelManagerActivity : AppCompatActivity() {
             Toast.makeText(this, R.string.model_retired_download_disabled, Toast.LENGTH_SHORT).show()
             return
         }
-        if (ModelDownloadController.isRunning) {
-            Toast.makeText(this, R.string.toast_downloading, Toast.LENGTH_SHORT).show()
-            return
-        }
-        if (downloadPreflightInProgress) return
-        downloadPreflightInProgress = true
+        if (ModelDownloadController.isRunning(model.id) ||
+            model.id in pendingDownloads || !downloadPreflightInProgress.add(model.id)
+        ) return
         lifecycleScope.launch {
             try {
                 // Wait until native backend probing finishes so a non-Snapdragon phone
                 // never starts downloading an HTP-tiled bundle before switching to the
                 // standard GGUF repository.
                 LlamaEngine.awaitBackendProbed()
-                val resolved = ModelInfo.findModelFor(model.id, LlamaEngine.getActiveBackend())
-                    ?: return@launch
+                val backend = LlamaEngine.getActiveBackend()
+                val resolved = ModelInfo.findModelFor(model.id, backend) ?: return@launch
                 val (exists, hasUpdate) = withContext(Dispatchers.IO) {
                     LlamaEngine.modelsExist(this@ModelManagerActivity, resolved) to
                         LlamaEngine.hasBundleUpdate(this@ModelManagerActivity, resolved)
@@ -2218,10 +1853,9 @@ class ModelManagerActivity : AppCompatActivity() {
                     return@launch
                 }
 
-                if (pendingDownloadModelId == null) {
-                    pendingDownloadModelId = resolved.id
-                    downloadNotificationPrompt.request()
-                }
+                val requestPermission = pendingDownloads.isEmpty()
+                pendingDownloads[resolved.id] = backend
+                if (requestPermission) downloadNotificationPrompt.request()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -2236,7 +1870,7 @@ class ModelManagerActivity : AppCompatActivity() {
                     Toast.makeText(this@ModelManagerActivity, msg, Toast.LENGTH_LONG).show()
                 }
             } finally {
-                downloadPreflightInProgress = false
+                downloadPreflightInProgress.remove(model.id)
             }
         }
     }
@@ -2261,44 +1895,11 @@ class ModelManagerActivity : AppCompatActivity() {
             .show()
     }
 
-    private fun startDownloadForModel(modelId: String, knownHasUpdate: Boolean? = null) {
-        lifecycleScope.launch {
-            try {
-                LlamaEngine.awaitBackendProbed()
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.e(TAG, "Download start preflight failed for $modelId", e)
-                if (!isDestroyed && !isFinishing) {
-                    val msg = AppErrorFormatter.formatThrowable(
-                        context = this@ModelManagerActivity,
-                        throwable = e,
-                        fallbackRes = R.string.error_backend_preflight_failed,
-                        includeDetail = false,
-                    )
-                    Toast.makeText(this@ModelManagerActivity, msg, Toast.LENGTH_LONG).show()
-                }
-                return@launch
-            }
-            val model = ModelInfo.findModelFor(modelId, LlamaEngine.getActiveBackend())
-                ?: return@launch
-            val hasUpdate = knownHasUpdate ?: withContext(Dispatchers.IO) {
-                LlamaEngine.hasBundleUpdate(this@ModelManagerActivity, model)
-            }
-            val shouldUnload = hasUpdate &&
-                LlamaEngine.loadedModelId == model.id &&
-                engine.state.value is LlamaState.ModelReady
-            if (shouldUnload) {
-                withContext(Dispatchers.IO) {
-                    runCatchingNonCancellation { engine.unloadModel() }
-                }
-            }
-            ModelDownloadService.start(this@ModelManagerActivity, modelId)
-        }
-    }
-
     private fun confirmDelete(model: ModelInfo) {
-        if (benchmarkJob?.isActive == true) {
+        if (diagnosticsAndBenchmarkCoordinator.isBenchmarkRunning ||
+            ModelDownloadController.isRunning(model.id) ||
+            model.id in downloadPreflightInProgress || model.id in pendingDownloads
+        ) {
             Toast.makeText(this, R.string.toast_please_wait_model, Toast.LENGTH_SHORT).show()
             return
         }
@@ -2311,67 +1912,86 @@ class ModelManagerActivity : AppCompatActivity() {
     }
 
     private fun deleteModelFiles(model: ModelInfo) {
+        if (ModelDownloadController.isRunning(model.id) || model.extraFiles.any(ModelStorage::isLiveSharedDownload)) {
+            Toast.makeText(this, R.string.toast_downloading, Toast.LENGTH_SHORT).show()
+            return
+        }
         lifecycleScope.launch(Dispatchers.IO) {
-            // Stop an in-flight download for this model; keep the partial files
-            // only if the user cancels deletion (they can't, we already asked).
-            if (ModelDownloadController.runningModelId() == model.id) {
-                ModelDownloadService.pause(applicationContext)
-                kotlinx.coroutines.delay(300)
-            }
-            // Unload if this is the model currently held by the engine
-            // (check loadedModelId, not selectedModelId, because the user may
-            // have lazily switched selection before deleting the loaded model).
-            if (LlamaEngine.loadedModelId == model.id && engine.state.value is LlamaState.ModelReady) {
-                runCatchingNonCancellation { engine.unloadModel() }
-            }
-            if (model.isImage) {
-                try {
-                    ImageLocalApiController.onImageModelDeleting(applicationContext, model.id)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    Log.w(TAG, "Image API pre-delete cleanup failed: ${e.message}")
+            if (!ModelDownloadController.reserveDelete(model.id)) {
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(this@ModelManagerActivity, R.string.toast_please_wait_model, Toast.LENGTH_SHORT).show()
                 }
+                return@launch
             }
-            val dir = File(LlamaEngine.modelDirFor(applicationContext, model))
-            // Two independent steps, never short-circuited: the ownership
-            // records in shared/ must be released even when the model's own
-            // directory still exists (or was deleted partially). With `||`,
-            // deleting a fully downloaded model left its shared-file claims
-            // behind, and the last 6 GB claim could then never be released.
-            val deletedDir = dir.exists() && dir.deleteRecursively()
-            ModelStorage.invalidateDigestCacheUnder(applicationContext, dir)
-            val releasedExtras = releaseOwnedExtras(model)
-            val deleted = deletedDir || releasedExtras
-            if (model.isImage) {
-                try {
-                    ImageLocalApiController.onImageModelDeleted(applicationContext, model.id)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    Log.w(TAG, "Image API post-delete cleanup failed: ${e.message}")
+            try {
+                engine.releaseModelForDownload(model.id)
+                // Recover an interrupted publication and dispose of pending bytes
+                // before resolving and removing the installed model directory.
+                ModelDownloader.discardDownload(applicationContext, model)
+                if (model.isImage) {
+                    try {
+                        ImageLocalApiController.onImageModelDeleting(applicationContext, model.id)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Image API pre-delete cleanup failed: ${e.message}")
+                    }
                 }
-            }
-            val stillPresent = ModelStorage.hasAnyLocalFiles(applicationContext, model)
-            if (model.retired && !stillPresent) {
-                val storedId = ModelPrefsStore.prefs(applicationContext)
-                    .getString(ModelPrefsStore.KEY_SELECTED_MODEL, null)
-                if (storedId == model.id) {
-                    val fallback = ModelInfo.defaultModelFor(LlamaEngine.getActiveBackend())
-                    LlamaEngine.setSelectedModel(applicationContext, fallback.id)
-                    LlamaEngine.markModelSwitched(applicationContext)
+                val dir = File(LlamaEngine.modelDirFor(applicationContext, model))
+                // Two independent steps, never short-circuited: the ownership
+                // records in shared/ must be released even when the model's own
+                // directory still exists (or was deleted partially). With `||`,
+                // deleting a fully downloaded model left its shared-file claims
+                // behind, and the last 6 GB claim could then never be released.
+                val hadDirectory = dir.exists()
+                val deletedDir = hadDirectory && dir.deleteRecursively()
+                ModelStorage.invalidateDigestCacheUnder(applicationContext, dir)
+                val releasedExtras = releaseOwnedExtras(model)
+                val deleted = deletedDir || releasedExtras
+                check(!hadDirectory || deletedDir) { getString(R.string.model_delete_residual_files) }
+                if (model.isImage) {
+                    try {
+                        ImageLocalApiController.onImageModelDeleted(applicationContext, model.id)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Image API post-delete cleanup failed: ${e.message}")
+                    }
                 }
-            }
-            withContext(Dispatchers.Main) {
-                if (isDestroyed || isFinishing) return@withContext
-                val paused = ModelDownloadController.status.value as? ModelDownloadController.Status.Paused
-                if (paused?.modelId == model.id) ModelDownloadController.acknowledge()
-                updateMemoryBudgetVisibility()
-                localApiController.refresh()
-                imageApiController.refresh()
-                refreshStates()
-                val messageRes = if (deleted) R.string.model_files_deleted else R.string.toast_no_files_to_delete
-                Toast.makeText(this@ModelManagerActivity, messageRes, Toast.LENGTH_SHORT).show()
+                val stillPresent = ModelStorage.hasAnyLocalFiles(applicationContext, model)
+                if (model.retired && !stillPresent) {
+                    val storedId = ModelPrefsStore.prefs(applicationContext)
+                        .getString(ModelPrefsStore.KEY_SELECTED_MODEL, null)
+                    if (storedId == model.id) {
+                        val fallback = ModelInfo.defaultModelFor(LlamaEngine.getActiveBackend())
+                        LlamaEngine.setSelectedModel(applicationContext, fallback.id)
+                        LlamaEngine.markModelSwitched(applicationContext)
+                    }
+                }
+                withContext(Dispatchers.Main) {
+                    if (isDestroyed || isFinishing) return@withContext
+                    ModelDownloadController.clearTerminal(model.id)
+                    updateMemoryBudgetVisibility()
+                    localApiController.refresh()
+                    imageApiController.refresh()
+                    refreshStates()
+                    val messageRes = if (deleted) R.string.model_files_deleted else R.string.toast_no_files_to_delete
+                    Toast.makeText(this@ModelManagerActivity, messageRes, Toast.LENGTH_SHORT).show()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Could not fully delete model ${model.id}", e)
+                withContext(Dispatchers.Main) {
+                    if (isDestroyed || isFinishing) return@withContext
+                    refreshStates()
+                    val detail = e.localizedMessage ?: getString(R.string.model_delete_residual_files)
+                    Toast.makeText(
+                        this@ModelManagerActivity, getString(R.string.toast_delete_failed, detail), Toast.LENGTH_LONG
+                    ).show()
+                }
+            } finally {
+                ModelDownloadController.releaseDelete(model.id)
             }
         }
     }
@@ -2382,7 +2002,7 @@ class ModelManagerActivity : AppCompatActivity() {
      * tokenizer keeps them in place, so switching back never re-downloads
      * ~6 GB. Returns true when at least one file was removed.
      */
-    private fun releaseOwnedExtras(model: ModelInfo): Boolean =
+    private suspend fun releaseOwnedExtras(model: ModelInfo): Boolean =
         LlamaEngine.releaseExtraFiles(applicationContext, model)
 
     override fun onResume() {
@@ -2423,17 +2043,11 @@ class ModelManagerActivity : AppCompatActivity() {
             job.cancel()
         }
         residualAdapterJobs.clear()
-        if (benchmarkJob?.isActive == true) {
-            engine.cancelGeneration()
-            benchmarkJob?.cancel()
-        }
-        benchmarkJob = null
-        benchmarkDialog?.dismiss()
-        benchmarkDialog = null
-        logViewerDialog?.dismiss()
-        logViewerDialog = null
+        diagnosticsAndBenchmarkCoordinator.onDestroy()
         orphanedStorageDialog?.dismiss()
         orphanedStorageDialog = null
+        downloadStopDialog?.dismiss()
+        downloadStopDialog = null
         if (::localApiController.isInitialized) {
             localApiController.dismissDialogs()
         }
@@ -2450,7 +2064,9 @@ class ModelManagerActivity : AppCompatActivity() {
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         if (downloadNotificationPrompt.awaitingSystemResult) {
-            pendingDownloadModelId?.let { outState.putString(KEY_PENDING_DOWNLOAD_MODEL_ID, it) }
+            outState.putBundle(KEY_PENDING_DOWNLOADS, Bundle().apply {
+                pendingDownloads.forEach { (id, backend) -> putString(id, backend.name) }
+            })
         }
     }
 
@@ -2464,6 +2080,6 @@ class ModelManagerActivity : AppCompatActivity() {
         private val TAG = ModelManagerActivity::class.java.simpleName
         const val EXTRA_OPEN_IMAGE_TAB = "open_image_tab"
         private const val KEY_CONFIG_MODE_IMAGE = "config_mode_image"
-        private const val KEY_PENDING_DOWNLOAD_MODEL_ID = "pending_download_model_id"
+        private const val KEY_PENDING_DOWNLOADS = "pending_downloads"
     }
 }

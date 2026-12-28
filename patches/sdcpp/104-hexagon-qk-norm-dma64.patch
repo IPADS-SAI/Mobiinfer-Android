@@ -12,11 +12,11 @@ index c202d6d..e5f2609 100644
 +// 2D DMA on v81/v85 and guards its remaining 32-bit epilogue operands (plus
 +// extended w_q/w_k on <= v79) via DMA64 extended-buffer checks. Keep v73/v75 off.
  static constexpr int kGgmlHexagonMossFusionMinArch = 79;
- 
+
  inline bool ggml_hexagon_sd_supports_moss_fusions(int arch) {
      return arch >= kGgmlHexagonMossFusionMinArch;
  }
- 
+
 +inline bool ggml_hexagon_sd_parse_moss_qkv_epi_fused(const char * env) {
 +    return !env || std::strcmp(env, "0") != 0;
 +}
@@ -43,7 +43,7 @@ index b5429bd..5cf696a 100644
 +++ b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
 @@ -13394,10 +13394,8 @@ struct htp_qk_norm_chain {
  };
- 
+
  static bool ggml_hexagon_qk_norm_fusion_enabled(const ggml_hexagon_session * sess) {
 -    static const bool env_fused = [] {
 -        const char * env = getenv("SD_MOSS_QKV_EPI_FUSED");
@@ -161,7 +161,7 @@ index 882bbef..9ca3927 100644
 +        return HTP_STATUS_INVAL_PARAMS;
 +    }
 +#endif
- 
+
      struct hmx_mm_2d_epi epi = {
          .dim        = dim,
 @@ -4683,8 +4702,8 @@ static int hmx_mm_op_matmul_qk_norm(struct htp_ops_context * octx, const struct

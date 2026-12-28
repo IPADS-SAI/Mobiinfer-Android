@@ -16,6 +16,7 @@
 
 #include "android_env_guard.h"
 #include "android_openmp.h"
+#include "android_prop_registry.h"
 #include "jni_guard.h"
 #include "voxcpm2_runtime.h"
 #include "llama.h"
@@ -140,9 +141,9 @@ Java_com_mobiinfer_demo_TtsEngine_nativeInitOmni(
             // unless explicitly overridden to "0") before VoxCPM2/libomp initializes,
             // matching LlamaEngine_init so TTS-first cold start does not leave
             // libomp's process-wide default at 20 ms for idle or HTP/MoE threads.
-            if (!std::getenv("KMP_BLOCKTIME")) {
+            if (!mobiinfer::android_env_is_set("KMP_BLOCKTIME")) {
                 const auto kmp_pol = mobiinfer::android_apply_kmp_blocktime_init_value(
-                    mobiinfer::android_prop_get("debug.mobiinfer.kmp_blocktime"));
+                    mobiinfer::read_android_kmp_blocktime_prop());
                 if (auto set_bt = reinterpret_cast<mobiinfer::ScopedOpenmpBlocktime::SetFn>(
                         dlsym(RTLD_DEFAULT, "kmp_set_blocktime"))) {
                     set_bt(kmp_pol.blocktime_ms);
@@ -185,10 +186,10 @@ Java_com_mobiinfer_demo_TtsEngine_nativeTtsGenerate(
             params.max_steps           = 200;
 
             // VoxCPM2 runs 100% on CPU; activate bounded OpenMP barrier spin for
-            // this synthesis call unless debug.mobiinfer.kmp_blocktime overrides it,
+            // this synthesis call unless kmp_blocktime property overrides it,
             // and restore 0 ms immediately on exit so idle periods incur zero spin.
             const auto kmp_pol = mobiinfer::android_resolve_kmp_blocktime_init_policy(
-                mobiinfer::android_prop_get("debug.mobiinfer.kmp_blocktime"));
+                mobiinfer::read_android_kmp_blocktime_prop());
             const auto set_bt = reinterpret_cast<mobiinfer::ScopedOpenmpBlocktime::SetFn>(
                 dlsym(RTLD_DEFAULT, "kmp_set_blocktime"));
             const auto get_bt = reinterpret_cast<mobiinfer::ScopedOpenmpBlocktime::GetFn>(

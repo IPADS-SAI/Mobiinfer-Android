@@ -13,10 +13,109 @@ internal object NativeExitTrace {
     private val library = Regex("""lib(?:c|c\+\+_shared|art|android_runtime|omp|llama|llama-common|ggml(?:-base|-cpu|-hexagon|-vulkan)?|mtmd|omni|mobiinfer|imagegen|stable-diffusion|vulkan|cdsprpc|adsprpc)\.so""")
     private val buildId = Regex("[a-fA-F0-9]{8,80}")
     private val queueError = Regex("""dspqueue_read failed:\s*(0x[0-9a-fA-F]{1,8})\b""")
+    private val uncaughtException = Regex("""terminating (?:due to|with) uncaught exception of type ([^\n\r]+?)(?:(?<!:):(?!:)\s*([^\n\r]*)|[\r\n]|$)""")
+    private val uncaughtForeign = Regex("""terminating (?:due to|with) uncaught foreign exception\b""")
+    private val allowedExceptionTypes = setOf(
+        "vk::DeviceLostError",
+        "vk::OutOfDeviceMemoryError",
+        "vk::OutOfHostMemoryError",
+        "vk::InitializationFailedError",
+        "vk::MemoryMapFailedError",
+        "vk::LayerNotPresentError",
+        "vk::ExtensionNotPresentError",
+        "vk::FeatureNotPresentError",
+        "vk::IncompatibleDriverError",
+        "vk::TooManyObjectsError",
+        "vk::FormatNotSupportedError",
+        "vk::FragmentedPoolError",
+        "vk::UnknownError",
+        "vk::OutOfPoolMemoryError",
+        "vk::InvalidExternalHandleError",
+        "vk::FragmentationError",
+        "vk::SystemError",
+        "vk::LogicError",
+        "vk_pipeline_failure",
+        "vk_runtime_failure",
+        "std::runtime_error",
+        "std::bad_alloc",
+        "std::logic_error",
+        "std::invalid_argument",
+        "std::out_of_range",
+        "std::length_error",
+        "std::overflow_error",
+        "std::system_error",
+        "std::bad_function_call",
+        "std::bad_optional_access",
+        "std::bad_variant_access",
+    )
+    private val allowedVkCalls = listOf(
+        "vk::Device::createComputePipeline",
+        "vk::Device::allocateMemory",
+        "vk::Device::createBuffer",
+        "vk::Device::createDescriptorPool",
+        "vk::Device::allocateDescriptorSets",
+        "vk::Device::allocateCommandBuffers",
+        "vk::Device::waitForFences",
+        "vk::Device::waitSemaphores",
+        "vk::Device::resetFences",
+        "vk::Device::createEvent",
+        "vk::Device::createFence",
+        "vk::Device::createSemaphore",
+        "vk::Queue::submit",
+        "vk::CommandBuffer::begin",
+        "vk::CommandBuffer::end",
+    )
+    private val allowedVkResults = listOf(
+        "ErrorDeviceLost",
+        "ErrorOutOfDeviceMemory",
+        "ErrorOutOfHostMemory",
+        "ErrorOutOfPoolMemory",
+        "ErrorFragmentedPool",
+        "ErrorInitializationFailed",
+        "ErrorMemoryMapFailed",
+        "ErrorLayerNotPresent",
+        "ErrorExtensionNotPresent",
+        "ErrorFeatureNotPresent",
+        "ErrorIncompatibleDriver",
+        "ErrorTooManyObjects",
+        "ErrorFormatNotSupported",
+        "ErrorUnknown",
+        "ErrorInvalidExternalHandle",
+        "ErrorFragmentation",
+        "VK_ERROR_DEVICE_LOST",
+        "VK_ERROR_OUT_OF_DEVICE_MEMORY",
+        "VK_ERROR_OUT_OF_HOST_MEMORY",
+        "VK_ERROR_OUT_OF_POOL_MEMORY",
+        "VK_ERROR_FRAGMENTED_POOL",
+        "VK_ERROR_INITIALIZATION_FAILED",
+        "VK_ERROR_MEMORY_MAP_FAILED",
+        "VK_ERROR_LAYER_NOT_PRESENT",
+        "VK_ERROR_EXTENSION_NOT_PRESENT",
+        "VK_ERROR_FEATURE_NOT_PRESENT",
+        "VK_ERROR_INCOMPATIBLE_DRIVER",
+        "VK_ERROR_TOO_MANY_OBJECTS",
+        "VK_ERROR_FORMAT_NOT_SUPPORTED",
+        "VK_ERROR_UNKNOWN",
+    )
+    private val allowedStaticErrors = listOf(
+        "Shared memory size too small",
+        "Requested buffer size exceeds device buffer size limit",
+        "Requested preallocation size",
+        "No suitable memory type found",
+        "unsupported FaCodePath",
+        "compute pipeline creation",
+        "Vulkan 1.2 required",
+        "Device not found",
+        "Unsupported device",
+        "missing compute pipeline",
+    )
     private val knownSymbols = listOf(
         "__kmp_aux_affinity_initialize", "__kmp_debug_assert", "__kmp_abort_process",
-        "ggml_abort", "flush_pending", "ggml_backend_sched_graph_compute_async",
-        "ggml_backend_sched_graph_compute", "llama_kv_cache::seq_add", "llama_memory_seq_add", "vkCmdBindPipeline",
+        "ggml_abort", "abort_message", "flush_pending", "ggml_backend_sched_graph_compute_async",
+        "ggml_backend_sched_graph_compute", "ggml_backend_vk_graph_compute",
+        "ggml_backend_vk_synchronize", "llama_kv_cache::seq_add", "llama_memory_seq_add",
+        "vkCmdBindPipeline", "vkCreateComputePipelines", "vkQueueSubmit",
+        "vkWaitForFences", "vkAllocateMemory",
     )
 
     fun read(input: InputStream): String {
@@ -63,7 +162,9 @@ internal object NativeExitTrace {
                 if (symbol != null) symbols.add(symbol)
                 // Stripped libomp frames may precede a symbolized scheduler far down
                 // the stack. Use the first actionable frame, not the deepest symbol.
-                if (site == null && name != "unknown" && name != "libc.so" && symbol != "ggml_abort") {
+                if (site == null && name != "unknown" && name != "libc.so" &&
+                    symbol != "ggml_abort" && symbol != "abort_message"
+                ) {
                     site = "$name+" + (symbol ?: "0x$pc")
                 }
                 frames.add(buildString {
@@ -81,9 +182,11 @@ internal object NativeExitTrace {
             ""
         }
         val queue = queueError.find(abort)
+        val uncaught = classifyUncaughtException(abort)
         val cause = when {
             queue != null -> "dspqueue_read " + queue.groupValues[1]
             "INVAL-PARAMS" in abort -> "INVAL-PARAMS"
+            uncaught != null -> uncaught
             "__kmp_aux_affinity_initialize" in symbols -> "OpenMP affinity"
             "llama_kv_cache::seq_add" in symbols -> "KV seq_add"
             "flush_pending" in symbols -> "Hexagon flush_pending"
@@ -95,6 +198,35 @@ internal object NativeExitTrace {
             if (frames.isEmpty()) append(" (no crashing-thread frames)")
             for (frame in frames) append('\n').append(frame)
         }
+    }
+
+    /**
+     * Strict allowlist extraction for libc++abi abort_message lines. Never copies
+     * arbitrary exception names or driver/user text into the output.
+     */
+    private fun classifyUncaughtException(abort: String): String? {
+        val match = uncaughtException.find(abort)
+        if (match != null) {
+            val normalizedType = match.groupValues[1].trim()
+                .replace("std::__ndk1::", "std::")
+                .replace("std::__1::", "std::")
+            val type = allowedExceptionTypes.firstOrNull { it == normalizedType } ?: "unlisted"
+            val detail = match.groupValues[2]
+            val tokens = buildList {
+                allowedVkCalls.firstOrNull { it in detail }?.let(::add)
+                allowedVkResults.firstOrNull { it in detail }?.let(::add)
+                allowedStaticErrors.firstOrNull { it in detail }?.let(::add)
+            }
+            return if (tokens.isEmpty()) {
+                "uncaught $type"
+            } else {
+                "uncaught $type (${tokens.joinToString(" / ")})"
+            }
+        }
+        if (uncaughtForeign.containsMatchIn(abort)) {
+            return "uncaught foreign exception"
+        }
+        return null
     }
 
     // Read a bounded protobuf slice. Walk only requested submessages at fixed

@@ -108,8 +108,9 @@ static void test_hexagon_htp_arch_detection() {
     CHECK(detect_hexagon_htp_arch(0, "SM7675") == HexagonHtpArch::V75, "SM7675 -> v75");
     CHECK(detect_hexagon_htp_arch(0, "SM7550") == HexagonHtpArch::V75, "SM7550 -> v75");
     CHECK(detect_hexagon_htp_arch(0, "QTI SM8550-AC") == HexagonHtpArch::V73, "SM8550-AC -> v73");
-    CHECK(detect_hexagon_htp_arch(0, "SM8475P") == HexagonHtpArch::V73, "SM8475P -> v73");
-    CHECK(detect_hexagon_htp_arch(0, "sm8450-ab") == HexagonHtpArch::V73, "sm8450-ab -> v73");
+    CHECK(detect_hexagon_htp_arch(0, "SM8475P") == HexagonHtpArch::UNKNOWN, "SM8475P -> unknown v69");
+    CHECK(detect_hexagon_htp_arch(0, "sm8450-ab") == HexagonHtpArch::UNKNOWN, "sm8450-ab -> unknown v69");
+    CHECK(detect_hexagon_htp_arch(0, "SM8845") == HexagonHtpArch::V81, "SM8845 -> v81");
 
     // 3. Non-Qualcomm and boundary-invalid tokens resolve cleanly to UNKNOWN (0).
     CHECK(detect_hexagon_htp_arch_version(0, "") == 0, "empty SoC -> 0");
@@ -119,6 +120,8 @@ static void test_hexagon_htp_arch_detection() {
     CHECK(detect_hexagon_htp_arch_version(0, "SM85500") == 0, "SM85500 rejected");
     CHECK(detect_hexagon_htp_arch_version(0, "SM88500") == 0, "SM88500 rejected");
     CHECK(detect_hexagon_htp_arch_version(0, "XSM8650") == 0, "XSM8650 rejected");
+    CHECK(mobiinfer::hexagon_htp_arch_from_version(68) == mobiinfer::HexagonHtpArch::UNKNOWN, "v68 remains unsupported");
+    CHECK(mobiinfer::hexagon_htp_arch_from_version(69) == mobiinfer::HexagonHtpArch::UNKNOWN, "v69 remains unsupported");
 
     // 4. FastRPC ARCH_VER BCD decoder.
     CHECK(decode_fastrpc_arch_ver(0x73u) == 73, "BCD 0x73 -> 73");
@@ -482,8 +485,21 @@ static void test_declarative_prop_bridge_tables_and_rollback() {
     std::set<std::string> jni_props;
     verify_table(mobiinfer::kJniInitDirectPropBridges,
                  std::size(mobiinfer::kJniInitDirectPropBridges), jni_props, "kJniInitDirectPropBridges");
+    verify_table(mobiinfer::kJniInitQ4ProbePropBridges,
+                 std::size(mobiinfer::kJniInitQ4ProbePropBridges), jni_props, "kJniInitQ4ProbePropBridges");
     verify_table(mobiinfer::kJniInitDmaPacePropBridges,
                  std::size(mobiinfer::kJniInitDmaPacePropBridges), jni_props, "kJniInitDmaPacePropBridges");
+    for (size_t i = 0; i < std::size(mobiinfer::kJniInitQ4DebugFlagProps); ++i) {
+        const auto & item = mobiinfer::kJniInitQ4DebugFlagProps[i];
+        CHECK(item.prop != nullptr && std::strncmp(item.prop, "debug.mobiinfer.", 16) == 0,
+              "kJniInitQ4DebugFlagProps[%zu] prop has debug.mobiinfer. prefix", i);
+        CHECK(item.env != nullptr && item.env[0] != '\0',
+              "kJniInitQ4DebugFlagProps[%zu] env is non-empty", i);
+        CHECK(item.label != nullptr && item.label[0] != '\0',
+              "kJniInitQ4DebugFlagProps[%zu] label is non-empty", i);
+        CHECK(jni_props.insert(item.prop).second,
+              "kJniInitQ4DebugFlagProps[%zu] duplicate prop %s", i, item.prop);
+    }
 
     std::set<std::string> moe_props;
     verify_table(mobiinfer::kMoePreSlabPropOverrides,
@@ -749,20 +765,35 @@ static void test_single_point_android_env_helpers_and_isolation() {
     {
         mobiinfer::ScopedEnvGuard guard;
         guard.unset("MOBIINFER_HTP_SESSIONS");
+        guard.unset("MOBIINFER_TIGHT_VMEM");
+        guard.unset("MOBIINFER_LOW_VMEM");
+        guard.unset("LLAMA_MOE_DEFAULT_LAYER_WINDOWS");
         guard.unset("LLAMA_MOE_PIN_NON_PRIME");
         guard.unset("LLAMA_Q4_TRACE");
         CHECK(mobiinfer::android_env_get_int_bounded("MOBIINFER_HTP_SESSIONS", 0, 1, 2) == 0, "unset sessions -> 0");
+        CHECK(mobiinfer::android_env_leading_nonzero("MOBIINFER_TIGHT_VMEM") == -1, "unset tight_vmem -> -1");
+        CHECK(mobiinfer::android_env_leading_nonzero("MOBIINFER_LOW_VMEM") == -1, "unset low_vmem -> -1");
+        CHECK(!mobiinfer::android_env_leading_one("LLAMA_MOE_DEFAULT_LAYER_WINDOWS"), "unset default_layer_windows -> false");
         CHECK(mobiinfer::android_env_flag_default_true("LLAMA_MOE_PIN_NON_PRIME"), "unset pin_non_prime -> true");
         CHECK(!mobiinfer::android_env_is_one("LLAMA_Q4_TRACE"), "unset q4_trace -> false");
 
         guard.set("MOBIINFER_HTP_SESSIONS", "2");
+        guard.set("MOBIINFER_TIGHT_VMEM", "1");
+        guard.set("MOBIINFER_LOW_VMEM", "0");
+        guard.set("LLAMA_MOE_DEFAULT_LAYER_WINDOWS", "1");
         guard.set("LLAMA_MOE_PIN_NON_PRIME", "0");
         guard.set("LLAMA_Q4_TRACE", "1");
         CHECK(mobiinfer::android_env_get_int_bounded("MOBIINFER_HTP_SESSIONS", 0, 1, 2) == 2, "live sessions=2 reflected");
+        CHECK(mobiinfer::android_env_leading_nonzero("MOBIINFER_TIGHT_VMEM") == 1, "live tight_vmem=1 reflected");
+        CHECK(mobiinfer::android_env_leading_nonzero("MOBIINFER_LOW_VMEM") == 0, "live low_vmem=0 reflected");
+        CHECK(mobiinfer::android_env_leading_one("LLAMA_MOE_DEFAULT_LAYER_WINDOWS"), "live default_layer_windows=1 reflected");
         CHECK(!mobiinfer::android_env_flag_default_true("LLAMA_MOE_PIN_NON_PRIME"), "live pin_non_prime=0 reflected");
         CHECK(mobiinfer::android_env_is_one("LLAMA_Q4_TRACE"), "live q4_trace=1 reflected");
     }
     CHECK(mobiinfer::android_env_get_int_bounded("MOBIINFER_HTP_SESSIONS", 0, 1, 2) == 0, "restored after guard exit");
+    CHECK(mobiinfer::android_env_leading_nonzero("MOBIINFER_TIGHT_VMEM") == -1, "tight_vmem restored");
+    CHECK(mobiinfer::android_env_leading_nonzero("MOBIINFER_LOW_VMEM") == -1, "low_vmem restored");
+    CHECK(!mobiinfer::android_env_leading_one("LLAMA_MOE_DEFAULT_LAYER_WINDOWS"), "default_layer_windows restored");
     CHECK(mobiinfer::android_env_flag_default_true("LLAMA_MOE_PIN_NON_PRIME"), "pin_non_prime restored");
     CHECK(!mobiinfer::android_env_is_one("LLAMA_Q4_TRACE"), "q4_trace restored");
 }
@@ -805,16 +836,35 @@ static void test_local_api_status_auth_and_mobi_progress() {
 
     // 3. Fail-closed auth & active_source classification using kernel-verified remote_addr.
     const std::string user_secret = "user-configured-token-value";
+    const mobiinfer::LocalApiKeyVerifier verifier(user_secret);
+    {
+        const mobiinfer::LocalApiKeyVerifier no_auth("");
+        CHECK(no_auth.empty() && no_auth == mobiinfer::LocalApiKeyVerifier{},
+              "empty and omitted keys keep the same no-auth binding");
+        CHECK(!verifier.empty() && verifier == mobiinfer::LocalApiKeyVerifier(user_secret),
+              "the same configured key yields an idempotent rebind");
+        CHECK(!(verifier == no_auth) && !(verifier == mobiinfer::LocalApiKeyVerifier("rotated")),
+              "clearing or rotating the configured key requires a rebind");
+        CHECK(!mobiinfer::classify_http_request_auth({}, "127.0.0.1", verifier, tok1, true).authorized,
+              "missing credentials rejected when a key is set");
+
+        std::map<std::string, std::string> h = {{"Authorization", "Bearer " + user_secret}};
+        const auto user = mobiinfer::classify_http_request_auth(h, "203.0.113.42", verifier, tok1, false);
+        CHECK(user.authorized && !user.is_internal_app, "user bearer accepted only as external");
+        h["Authorization"] = "Bearer " + q4::sha256_hex(user_secret);
+        CHECK(!mobiinfer::classify_http_request_auth(h, "203.0.113.42", verifier, tok1, false).authorized,
+              "stored verifier is not a usable bearer credential");
+    }
     {
         const std::map<std::string, std::string> h = {
             {"Host", "127.0.0.1:8080"},
             {"Authorization", "Bearer " + tok1},
         };
-        const auto v4 = mobiinfer::classify_http_request_auth(h, "127.0.0.1", user_secret, tok1, /*loopback_only=*/false);
+        const auto v4 = mobiinfer::classify_http_request_auth(h, "127.0.0.1", verifier, tok1, /*loopback_only=*/false);
         CHECK(v4.authorized && v4.is_internal_app, "internal token from 127.0.0.1 allowed as app");
-        const auto v6 = mobiinfer::classify_http_request_auth(h, "::1", user_secret, tok1, /*loopback_only=*/false);
+        const auto v6 = mobiinfer::classify_http_request_auth(h, "::1", verifier, tok1, /*loopback_only=*/false);
         CHECK(v6.authorized && v6.is_internal_app, "internal token from ::1 allowed as app");
-        const auto v4m = mobiinfer::classify_http_request_auth(h, "::ffff:127.0.0.1", user_secret, tok1, /*loopback_only=*/false);
+        const auto v4m = mobiinfer::classify_http_request_auth(h, "::ffff:127.0.0.1", verifier, tok1, /*loopback_only=*/false);
         CHECK(v4m.authorized && v4m.is_internal_app, "internal token from ::ffff:127.0.0.1 allowed as app");
     }
     {
@@ -823,9 +873,9 @@ static void test_local_api_status_auth_and_mobi_progress() {
             {"Host", "127.0.0.1:8080"},
             {"Authorization", "Bearer " + tok1},
         };
-        const auto spoofed = mobiinfer::classify_http_request_auth(h, "203.0.113.42", user_secret, tok1, /*loopback_only=*/false);
+        const auto spoofed = mobiinfer::classify_http_request_auth(h, "203.0.113.42", verifier, tok1, /*loopback_only=*/false);
         CHECK(!spoofed.authorized && !spoofed.is_internal_app, "internal token from non-loopback peer with spoofed Host MUST fail closed");
-        const auto empty_peer = mobiinfer::classify_http_request_auth(h, "", user_secret, tok1, /*loopback_only=*/false);
+        const auto empty_peer = mobiinfer::classify_http_request_auth(h, "", verifier, tok1, /*loopback_only=*/false);
         CHECK(!empty_peer.authorized && !empty_peer.is_internal_app, "internal token with empty remote_addr MUST fail closed");
     }
     {
@@ -833,7 +883,7 @@ static void test_local_api_status_auth_and_mobi_progress() {
             {"Host", "203.0.113.42:8080"},
             {"Authorization", "Bearer " + tok1},
         };
-        const auto v = mobiinfer::classify_http_request_auth(h, "127.0.0.1", user_secret, tok1, /*loopback_only=*/false);
+        const auto v = mobiinfer::classify_http_request_auth(h, "127.0.0.1", verifier, tok1, /*loopback_only=*/false);
         CHECK(!v.authorized && !v.is_internal_app, "internal token on non-loopback Host MUST fail closed");
     }
     {
@@ -841,7 +891,7 @@ static void test_local_api_status_auth_and_mobi_progress() {
             {"Host", "203.0.113.42:8080"},
             {"x-api-key", user_secret},
         };
-        const auto v = mobiinfer::classify_http_request_auth(h, "203.0.113.42", user_secret, tok1, /*loopback_only=*/false);
+        const auto v = mobiinfer::classify_http_request_auth(h, "203.0.113.42", verifier, tok1, /*loopback_only=*/false);
         CHECK(v.authorized && !v.is_internal_app, "valid external key on LAN allowed as external");
     }
     {
@@ -849,7 +899,7 @@ static void test_local_api_status_auth_and_mobi_progress() {
             {"Host", "203.0.113.42:8080"},
             {"Authorization", "Bearer wrong"},
         };
-        const auto v = mobiinfer::classify_http_request_auth(h, "203.0.113.42", user_secret, tok1, /*loopback_only=*/false);
+        const auto v = mobiinfer::classify_http_request_auth(h, "203.0.113.42", verifier, tok1, /*loopback_only=*/false);
         CHECK(!v.authorized, "wrong external key rejected");
     }
     {
@@ -857,9 +907,9 @@ static void test_local_api_status_auth_and_mobi_progress() {
             {"Host", "127.0.0.1:8080"},
             {"X-MobiInfer-Client", "app"},
         };
-        const auto v_lo = mobiinfer::classify_http_request_auth(h, "127.0.0.1", "", tok1, /*loopback_only=*/true);
+        const auto v_lo = mobiinfer::classify_http_request_auth(h, "127.0.0.1", {}, tok1, /*loopback_only=*/true);
         CHECK(v_lo.authorized && v_lo.is_internal_app, "no-auth loopback from loopback peer with app header classified as app");
-        const auto v_lan = mobiinfer::classify_http_request_auth(h, "203.0.113.42", "", tok1, /*loopback_only=*/false);
+        const auto v_lan = mobiinfer::classify_http_request_auth(h, "203.0.113.42", {}, tok1, /*loopback_only=*/false);
         CHECK(v_lan.authorized && !v_lan.is_internal_app, "no-auth LAN cannot spoof app source via header alone");
 
         // Strict internal-token endpoint gate (e.g. POST /v1/internal/vision/prewarm):
@@ -1257,7 +1307,7 @@ static void test_local_api_telemetry_ring_timings_and_reset() {
             {"Host", "127.0.0.1:8080"},
         };
         const auto verdict = mobiinfer::classify_http_request_auth(
-            bad_headers, "127.0.0.1", "secret-key", "internal-tok", /*loopback_only=*/true);
+            bad_headers, "127.0.0.1", mobiinfer::LocalApiKeyVerifier("secret-key"), "internal-tok", /*loopback_only=*/true);
         CHECK(!verdict.authorized && !verdict.is_internal_app, "wrong API key rejected as external 401");
         if (!verdict.authorized) {
             mobiinfer::LocalApiRequestRecord unauth;
@@ -1587,6 +1637,137 @@ static void test_openmp_blocktime_and_dense_cpu_policy() {
     CHECK(caught && g_mock_kmp_bt == 0, "ScopedOpenmpBlocktime restores 0ms on exception unwind");
 }
 
+static void test_unified_prop_registry_snapshots() {
+    auto make_reader = [](const std::unordered_map<std::string, std::string> & kv) {
+        return [&kv](const char * prop) -> std::string {
+            const auto it = kv.find(prop);
+            return it != kv.end() ? it->second : std::string();
+        };
+    };
+
+    // 1. Common & MoE runtime overrides: valid values, bounds clamping/rejection, tri-bools.
+    {
+        const std::unordered_map<std::string, std::string> props = {
+            { mobiinfer::prop_keys::kUbatch,           "256" },
+            { mobiinfer::prop_keys::kKvType,           "q8_0" },
+            { mobiinfer::prop_keys::kKvsnap,           "false" },
+            { mobiinfer::prop_keys::kCacheRamMib,      "0" },
+            { mobiinfer::prop_keys::kDraftNMax,        "5" },
+            { mobiinfer::prop_keys::kDraftPMin,        "0.25" },
+            { mobiinfer::prop_keys::kCacheSlots,       "128" },
+            { mobiinfer::prop_keys::kDraftKvType,      "f16" },
+            { mobiinfer::prop_keys::kKvsnapMaxEntries, "6" },
+            { mobiinfer::prop_keys::kKvsnapMaxMb,      "512" },
+            { mobiinfer::prop_keys::kKvsnapDir,        "/tmp/snap" },
+            { mobiinfer::prop_keys::kDynamicWindow,    "unset" },
+        };
+        const auto moe = mobiinfer::read_android_moe_runtime_props(make_reader(props));
+        CHECK(moe.common.ubatch == 256, "registry ubatch=256 parsed");
+        CHECK(moe.common.kv_type == "q8_0", "registry kv_type parsed");
+        CHECK(moe.common.has_kvsnap && !moe.common.kvsnap, "registry kvsnap=false parsed");
+        CHECK(moe.common.cache_ram_mib == 0, "registry cache_ram_mib=0 accepted");
+        CHECK(moe.draft_n_max == 5, "registry draft_n_max=5 parsed");
+        CHECK(std::fabs(moe.draft_p_min - 0.25f) < 1e-6f, "registry draft_p_min=0.25 parsed");
+        CHECK(moe.cache_slots == 128, "registry cache_slots=128 parsed");
+        CHECK(moe.draft_kv_type == "f16", "registry draft_kv_type parsed");
+        CHECK(moe.kvsnap_max_entries == 6, "registry kvsnap_max_entries=6 parsed");
+        CHECK(moe.kvsnap_max_mb == 512, "registry kvsnap_max_mb=512 parsed");
+        CHECK(moe.kvsnap_dir == "/tmp/snap", "registry kvsnap_dir parsed");
+        CHECK(moe.has_dynamic_window && !moe.dynamic_window, "registry dynamic_window=unset disables");
+    }
+    // Out-of-range values fall back cleanly.
+    {
+        const std::unordered_map<std::string, std::string> props = {
+            { mobiinfer::prop_keys::kUbatch,           "4" },
+            { mobiinfer::prop_keys::kCacheRamMib,      "99999" },
+            { mobiinfer::prop_keys::kDraftNMax,        "99" },
+            { mobiinfer::prop_keys::kDraftPMin,        "-0.5" },
+            { mobiinfer::prop_keys::kCacheSlots,       "2" },
+            { mobiinfer::prop_keys::kKvsnapMaxEntries, "0" },
+            { mobiinfer::prop_keys::kKvsnapMaxMb,      "2048" },
+        };
+        const auto moe = mobiinfer::read_android_moe_runtime_props(make_reader(props));
+        CHECK(moe.common.ubatch == -1, "out-of-range ubatch ignored");
+        CHECK(moe.common.cache_ram_mib == -1, "out-of-range cache_ram_mib ignored");
+        CHECK(moe.draft_n_max == -1, "out-of-range draft_n_max ignored");
+        CHECK(moe.draft_p_min < 0.0f, "negative draft_p_min ignored");
+        CHECK(moe.cache_slots == -1, "out-of-range cache_slots ignored");
+        CHECK(moe.kvsnap_max_entries == 0, "out-of-range kvsnap_max_entries ignored");
+        CHECK(moe.kvsnap_max_mb == 0, "out-of-range kvsnap_max_mb ignored");
+    }
+
+    // 2. ImageGen init & VAE overrides: sd_hexagon_mbuf takes precedence over img_mbuf.
+    {
+        const std::unordered_map<std::string, std::string> both = {
+            { mobiinfer::prop_keys::kSdHexagonMbuf, "512M,1G,4G" },
+            { mobiinfer::prop_keys::kImgMbuf,       "256M,512M,2G" },
+            { mobiinfer::prop_keys::kImgOppoll,     "1" },
+            { mobiinfer::prop_keys::kImgProfile,    "2" },
+        };
+        const auto ig = mobiinfer::read_android_imagegen_init_props(make_reader(both));
+        CHECK(ig.mbuf == "512M,1G,4G", "sd_hexagon_mbuf wins over img_mbuf");
+        CHECK(ig.oppoll_raw == "1" && ig.profile_raw == "2", "img oppoll/profile read");
+
+        const std::unordered_map<std::string, std::string> fallback = {
+            { mobiinfer::prop_keys::kImgMbuf,          "256M,512M,2G" },
+            { mobiinfer::prop_keys::kImgVaeTiling,     "on" },
+            { mobiinfer::prop_keys::kImgVaeTileSize,   "384" },
+            { mobiinfer::prop_keys::kImgVaeTileOverlap,"0.25" },
+            { mobiinfer::prop_keys::kImgCutStride,     "16" },
+        };
+        const auto r = make_reader(fallback);
+        CHECK(mobiinfer::read_android_imagegen_init_props(r).mbuf == "256M,512M,2G",
+              "img_mbuf used when sd_hexagon_mbuf absent");
+        const auto vae = mobiinfer::read_android_imagegen_vae_props(r);
+        CHECK(vae.tiling_raw == "on" && vae.tile_size == 384 && vae.tile_overlap_raw == "0.25",
+              "imagegen VAE props parsed");
+        CHECK(mobiinfer::read_android_imagegen_cut_stride_prop(r) == "16",
+              "imagegen cut_stride prop read");
+    }
+
+    // 3. Pressure watermark prop overrides.
+    {
+        const std::unordered_map<std::string, std::string> props = {
+            { mobiinfer::prop_keys::kPressureLowMb,      "1800" },
+            { mobiinfer::prop_keys::kPressureHighMb,     "3200" },
+            { mobiinfer::prop_keys::kPressureNeedMb,     "0" },
+            { mobiinfer::prop_keys::kPressureCooldownMs, "750" },
+        };
+        const auto pw = mobiinfer::read_android_pressure_props(2500, 3800, 600, 500, make_reader(props));
+        CHECK(pw.low_mb == 1800 && pw.high_mb == 3200 && pw.need_mb == 0 && pw.cooldown_ms == 750,
+              "pressure watermark props parsed cleanly");
+    }
+}
+
+static void test_dspine_draft_upper_htp_pin_policy() {
+    // Pin compact DFlashSpine and DFlash2 drafts to HTP1 when running a dual/multi-HTP split
+    // with a valid HTP1 device, while keeping oversized or non-pin drafts on the default device list.
+    CHECK(mobiinfer::should_pin_dspine_draft_to_upper_htp(/*is_dspine=*/true,  /*n_htp=*/2, /*has_htp1=*/true),
+          "dspine on 2-HTP with valid HTP1 pins draft to HTP1");
+    CHECK(!mobiinfer::should_pin_dspine_draft_to_upper_htp(/*is_dspine=*/true,  /*n_htp=*/1, /*has_htp1=*/true),
+          "dspine on 1-HTP stays on default device list");
+    CHECK(!mobiinfer::should_pin_dspine_draft_to_upper_htp(/*is_dspine=*/true,  /*n_htp=*/2, /*has_htp1=*/false),
+          "dspine without HTP1 stays on default device list");
+    CHECK(!mobiinfer::should_pin_dspine_draft_to_upper_htp(/*is_dspine=*/false, /*n_htp=*/2, /*has_htp1=*/true),
+          "dspine wrapper returns false when is_dspine=false");
+
+    // Unified pin helper covers both DRAFT_DSPINE (~226 MiB) and DRAFT_DFLASH (~233-431 MiB).
+    CHECK(mobiinfer::should_pin_draft_to_upper_htp(/*is_dspine=*/false, /*is_dflash=*/true, /*n_htp=*/2, /*has_htp1=*/true, 233599104LL),
+          "DFlash2 Q4_0 on 2-HTP with valid HTP1 pins draft to HTP1");
+    CHECK(mobiinfer::should_pin_draft_to_upper_htp(/*is_dspine=*/false, /*is_dflash=*/true, /*n_htp=*/2, /*has_htp1=*/true, 431124608LL),
+          "DFlash2 Q8_0 on 2-HTP with valid HTP1 pins draft to HTP1");
+    CHECK(mobiinfer::should_pin_draft_to_upper_htp(/*is_dspine=*/true,  /*is_dflash=*/false, /*n_htp=*/2, /*has_htp1=*/true, 236978176LL),
+          "DFlashSpine on 2-HTP with valid HTP1 pins draft to HTP1");
+    CHECK(!mobiinfer::should_pin_draft_to_upper_htp(/*is_dspine=*/false, /*is_dflash=*/true, /*n_htp=*/1, /*has_htp1=*/true, 233599104LL),
+          "DFlash2 on 1-HTP stays on default device list");
+    CHECK(!mobiinfer::should_pin_draft_to_upper_htp(/*is_dspine=*/false, /*is_dflash=*/true, /*n_htp=*/2, /*has_htp1=*/false, 233599104LL),
+          "DFlash2 without HTP1 stays on default device list");
+    CHECK(!mobiinfer::should_pin_draft_to_upper_htp(/*is_dspine=*/false, /*is_dflash=*/false, /*n_htp=*/2, /*has_htp1=*/true, 233599104LL),
+          "non-dspine/non-dflash draft (DSpark/EAGLE3) stays on default device list");
+    CHECK(!mobiinfer::should_pin_draft_to_upper_htp(/*is_dspine=*/false, /*is_dflash=*/true, /*n_htp=*/2, /*has_htp1=*/true, 900LL * 1024 * 1024),
+          "oversized draft > 768 MiB stays on default dual-HTP device list");
+}
+
 int main() {
     test_qwen4_target_sync_default();
     test_hexagon_htp_arch_detection();
@@ -1613,6 +1794,8 @@ int main() {
     test_normalize_dense_backend_code();
     test_adsp_search_path_merge();
     test_openmp_blocktime_and_dense_cpu_policy();
+    test_unified_prop_registry_snapshots();
+    test_dspine_draft_upper_htp_pin_policy();
 
     std::printf("test-android-env-guard: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

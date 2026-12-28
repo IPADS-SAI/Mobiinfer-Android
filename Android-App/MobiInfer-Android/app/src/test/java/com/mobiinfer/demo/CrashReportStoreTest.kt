@@ -268,4 +268,90 @@ class CrashReportStoreTest {
             )
         )
     }
+
+    @Test
+    fun apkSigningCertDigestAndBuildCommitHeaderSanitizeAndRoundTrip() {
+        val certA = "official-release-cert-der-bytes".toByteArray(Charsets.UTF_8)
+        val certB = "secondary-signer-der-bytes".toByteArray(Charsets.UTF_8)
+        val digestA = CrashReportStore.computeSigningCertSha256Short(listOf(certA))
+        val digestB = CrashReportStore.computeSigningCertSha256Short(listOf(certB))
+        assertEquals(CrashReportStore.SIGNING_CERT_SHORT_HEX_LEN, digestA.length)
+        assertTrue(digestA.matches(Regex("^[0-9a-f]{16}$")))
+        assertFalse("digest must not contain colons (prevents IPv6 redaction)", digestA.contains(':'))
+
+        // Multi-signer order is deterministic and deduplicated.
+        val multi1 = CrashReportStore.computeSigningCertSha256Short(listOf(certB, certA, certB))
+        val multi2 = CrashReportStore.computeSigningCertSha256Short(listOf(certA, certB))
+        assertEquals(multi1, multi2)
+        assertEquals(listOf(digestA, digestB).sorted().joinToString(","), multi1)
+        assertEquals("unknown", CrashReportStore.computeSigningCertSha256Short(emptyList()))
+        assertEquals("unknown", CrashReportStore.computeSigningCertSha256Short(listOf(ByteArray(0))))
+
+        // Strict allowlist sanitization rejects free-form / private text.
+        assertEquals("63e616fa1bdf", CrashReportStore.sanitizeGitCommit("  63E616FA1BDF75D16755  "))
+        assertEquals("unknown", CrashReportStore.sanitizeGitCommit("63e616fa /data/user/0/secret"))
+        assertEquals("unknown", CrashReportStore.sanitizeGitCommit("Bearer secret-token"))
+        assertEquals("aabbccddeeff0011", CrashReportStore.sanitizeSigningCertSha256Short("AA:BB:CC:DD:EE:FF:00:11"))
+        assertEquals("unknown", CrashReportStore.sanitizeSigningCertSha256Short("aabbccddeeff0011/data/user/0/secret"))
+        assertEquals("unknown", CrashReportStore.sanitizeSigningCertSha256Short("not-hex-at-all"))
+
+        // Official vs unofficial vs unpinned classification.
+        assertEquals("official", CrashReportStore.resolveBuildSignatureStatus(digestA, digestA))
+        assertEquals("unofficial", CrashReportStore.resolveBuildSignatureStatus(digestB, digestA))
+        assertEquals("unpinned", CrashReportStore.resolveBuildSignatureStatus(digestA, ""))
+        assertEquals("unknown", CrashReportStore.resolveBuildSignatureStatus("unknown", digestA))
+
+        // Header contains Build Commit + APK Signing Cert and survives full diagnostic sanitization.
+        val officialMeta = sampleMeta().copy(
+            buildCommit = "63e616fa1bdf75d1",
+            apkSigningCertSha256 = digestA,
+            officialSigningCertSha256 = digestA,
+        )
+        val report = CrashReportStore.recordUncaughtException(
+            crashDir = File(tempDir.root, "crash_reports_official"),
+            meta = officialMeta,
+            threadName = "main",
+            throwable = IllegalStateException("synthetic"),
+            nowMs = 1_700_000_000_000L,
+        )
+        assertEquals("63e616fa1bdf", report.buildCommit)
+        assertEquals(digestA, report.apkSigningCertSha256)
+        assertTrue(report.reportText.contains("- Build Commit: 63e616fa1bdf"))
+        assertTrue(report.reportText.contains("- APK Signing Cert (SHA-256): $digestA (official)"))
+        assertFalse(report.reportText.contains("<redacted-ip>"))
+
+        // Third-party repackaged APK tagged as unofficial.
+        val unofficialMeta = officialMeta.copy(apkSigningCertSha256 = digestB)
+        val unofficialReport = CrashReportStore.recordUncaughtException(
+            crashDir = File(tempDir.root, "crash_reports_unofficial"),
+            meta = unofficialMeta,
+            threadName = "main",
+            throwable = VerifyError("repackaged"),
+            nowMs = 1_700_000_001_000L,
+        )
+        assertTrue(unofficialReport.reportText.contains("- APK Signing Cert (SHA-256): $digestB (unofficial)"))
+
+        // Serialization / deserialization round-trips provenance fields cleanly.
+        val json = CrashReportStore.serializePending(report)
+        assertTrue(json.contains("\"build_commit\":\"63e616fa1bdf\""))
+        assertTrue(json.contains("\"apk_signing_cert_sha256\":\"$digestA\""))
+        val roundTripped = CrashReportStore.deserializePending(json)
+        assertNotNull(roundTripped)
+        assertEquals("63e616fa1bdf", roundTripped!!.buildCommit)
+        assertEquals(digestA, roundTripped.apkSigningCertSha256)
+
+        // Legacy persisted JSON without new fields deserializes cleanly with "unknown" defaults,
+        // and tampered non-hex fields are rejected back to "unknown".
+        val legacyJson = """{"client_report_id":"id1","crash_type":"native_exit","exit_timestamp_ms":1,"app_version":"0.5.11","version_code":29,"android_release":"16","sdk_int":36,"device_manufacturer":"OEM","device_model":"M","soc_model":"SM8750","abi":"arm64-v8a","summary":"s","report_text":"body"}"""
+        val legacyParsed = CrashReportStore.deserializePending(legacyJson)
+        assertNotNull(legacyParsed)
+        assertEquals("unknown", legacyParsed!!.buildCommit)
+        assertEquals("unknown", legacyParsed.apkSigningCertSha256)
+
+        val tamperedJson = """{"client_report_id":"id2","crash_type":"native_exit","exit_timestamp_ms":1,"app_version":"0.5.12","version_code":30,"build_commit":"bad /home/user","apk_signing_cert_sha256":"Bearer leaked","android_release":"16","sdk_int":36,"device_manufacturer":"OEM","device_model":"M","soc_model":"SM8750","abi":"arm64-v8a","summary":"s","report_text":"body"}"""
+        val tamperedParsed = CrashReportStore.deserializePending(tamperedJson)
+        assertNotNull(tamperedParsed)
+        assertEquals("unknown", tamperedParsed!!.buildCommit)
+        assertEquals("unknown", tamperedParsed.apkSigningCertSha256)
+    }
 }

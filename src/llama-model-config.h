@@ -17,11 +17,13 @@
 #include "ggml-backend.h"
 #include "llama-context-config.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <string>
+#include <vector>
 
 struct llama_model_config {
     using lookup_fn = std::function<const char *(const char *)>;
@@ -90,6 +92,11 @@ struct llama_model_config {
         return device_supports_q4_hc_fused(dev_type, dev_name);
     }
 
+    // ── Single raw lookup point for MobiInfer model/graph/DSpine env vars ───
+    static const char * raw_env(const char * name) {
+        return (name && *name) ? std::getenv(name) : nullptr;
+    }
+
     // ── Single-variable zero-overhead helpers (no std::function, 1 getenv) ───
     static bool parse_dflash_sel_cpu(const char * v) {
         return llama_ctx_env::parse_bool(v, false);
@@ -111,15 +118,15 @@ struct llama_model_config {
     }
 
     static bool dflash_sel_cpu_from_env() {
-        return parse_dflash_sel_cpu(default_lookup("LLAMA_Q4_DFLASH_SEL_CPU"));
+        return parse_dflash_sel_cpu(raw_env("LLAMA_Q4_DFLASH_SEL_CPU"));
     }
 
     static bool qsa_block_topk_from_env() {
-        return parse_qsa_block_topk(default_lookup("LLAMA_QSA_BLOCK_TOPK"));
+        return parse_qsa_block_topk(raw_env("LLAMA_QSA_BLOCK_TOPK"));
     }
 
     static int q4_fused_rs_verify_from_env() {
-        return parse_q4_fused_rs_verify(default_lookup("LLAMA_Q4_FUSED_RS_VERIFY"));
+        return parse_q4_fused_rs_verify(raw_env("LLAMA_Q4_FUSED_RS_VERIFY"));
     }
 
     static bool mb_token_embd_debug_from_env() {
@@ -132,7 +139,7 @@ struct llama_model_config {
 
     // ── Loaders ──────────────────────────────────────────────────────────────
     static llama_model_config from_env() {
-        return from_lookup_impl(default_lookup);
+        return from_lookup_impl(raw_env);
     }
 
     static llama_model_config from_lookup(const lookup_fn & lookup) {
@@ -288,9 +295,172 @@ public:
         }
         return out;
     }
+};
+
+// Typed per-draft-context environment configuration for DSpine2 (`src/models/dspine.cpp`).
+// Routes all LLAMA_DSPINE_* lookups through `llama_model_config::raw_env` so `dspine.cpp`
+// contains zero bare `std::getenv()` calls while preserving 100% of existing env names,
+// defaults, and live-toggle semantics.
+struct llama_dspine_env_config {
+    using lookup_fn = llama_model_config::lookup_fn;
+
+    bool      loaded           = false;
+    int32_t   tail_steps_ovr   = -1;              // LLAMA_DSPINE_TAIL_STEPS (< 0 = unset)
+    int32_t   topk_cand_ovr    = 0;               // LLAMA_DSPINE_TOPK_CAND (<= 0 = unset)
+    bool      no_bridge_ovr    = false;           // LLAMA_DSPINE_NO_BRIDGE
+    bool      no_selector_ovr  = false;           // LLAMA_DSPINE_NO_SELECTOR
+    bool      no_minitail_ovr  = false;           // LLAMA_DSPINE_NO_MINITAIL
+    int32_t   mt_threads_ovr   = 0;               // LLAMA_DSPINE_MT_THREADS (<= 0 = auto)
+    bool      mt_lm_cache      = true;            // LLAMA_DSPINE_MT_LM_CACHE (0 = disable host lm_head row cache)
+    int32_t   sel_topk_ovr     = 0;               // LLAMA_DSPINE_SEL_TOPK (<= 0 = unset)
+    int32_t   qsa_fa_ovr       = -1;              // LLAMA_DSPINE_QSA_FA (< 0 = unset)
+    bool      qsa_bucket       = true;            // LLAMA_DSPINE_QSA_BUCKET
+    bool      core_cache_off   = false;           // LLAMA_DSPINE_CORE_TYPE=off|0
+    ggml_type core_type_ovr    = GGML_TYPE_COUNT; // LLAMA_DSPINE_CORE_TYPE=f16|q8_0|q4_0
+    bool      emb_on_dev       = true;            // LLAMA_DSPINE_EMB_ON_DEV
+    bool      profile_sel      = false;           // LLAMA_DSPINE_PROFILE_SEL
+    int32_t   k_sel_ovr        = 0;               // LLAMA_DSPINE_K_SEL (<= 0 = model default)
+    int32_t   fallback_mode    = 0;               // LLAMA_DSPINE_FALLBACK_MODE (0=sink+local, 1=sink+stride+local, 2=block-mean ref layer, 3=block-mean per-layer, 4=quest min-max ref layer, 5=quest min-max per-layer)
+    int32_t   fallback_wloc    = 0;               // LLAMA_DSPINE_FALLBACK_WLOC (<= 0 = default: half-k_sel without hybrid-idx, else model w_loc)
+
+    // Default local-window size when explicit sparse QSA indices are absent:
+    // - Explicit LLAMA_DSPINE_FALLBACK_WLOC (> 0) always wins.
+    // - Targets with llama_memory_hybrid_idx (Qwen4Exp) preserve model.hparams.dspine_w_loc.
+    // - Targets without llama_memory_hybrid_idx (e.g. Qwen3.5MoE hybrid attention + GDN)
+    //   default to balanced sink+local (1024 sink + 1024 local at k_sel=2048).
+    static int32_t resolve_fallback_w_loc(
+            int32_t k_sel,
+            int32_t model_w_loc,
+            int32_t env_fallback_wloc,
+            bool    has_hybrid_idx) {
+        if (k_sel <= 0) {
+            return 0;
+        }
+        int32_t w_loc_raw = 0;
+        if (env_fallback_wloc > 0) {
+            w_loc_raw = env_fallback_wloc;
+        } else if (has_hybrid_idx) {
+            w_loc_raw = model_w_loc;
+        } else {
+            w_loc_raw = (k_sel + 1) / 2;
+        }
+        return std::min<int32_t>(std::max<int32_t>(0, w_loc_raw), k_sel);
+    }
+
+    // Trim target KV cell indices when explicit sparse QSA indices are not supplied.
+    // - k_sel <= 0 or cells.size() <= k_sel: no-op (retains all cells intact).
+    // - fallback_mode == 1 and k_sel > w_loc + 64: sink(64) + uniformly strided middle + local(w_loc).
+    // - otherwise (mode 0, default): sink/prefix(k_sel - w_loc) + local(w_loc).
+    static void select_fallback_kv_cells(
+            std::vector<int32_t> & cells,
+            int32_t                k_sel,
+            int32_t                w_loc_raw,
+            int32_t                fallback_mode) {
+        if (k_sel <= 0 || (int64_t) cells.size() <= (int64_t) k_sel) {
+            return;
+        }
+        const int32_t w_loc = std::min<int32_t>(std::max<int32_t>(0, w_loc_raw), k_sel);
+        std::vector<int32_t> trimmed;
+        trimmed.reserve((size_t) k_sel);
+        constexpr int32_t k_stride_sink = 64;
+        if (fallback_mode == 1 && k_sel > w_loc + k_stride_sink) {
+            const int32_t n_sink   = k_stride_sink;
+            const int32_t n_stride = k_sel - n_sink - w_loc;
+            const int64_t mid_lo   = n_sink;
+            const int64_t mid_hi   = (int64_t) cells.size() - w_loc;
+            const int64_t mid_len  = mid_hi - mid_lo;
+            trimmed.insert(trimmed.end(), cells.begin(), cells.begin() + n_sink);
+            for (int32_t i = 0; i < n_stride; ++i) {
+                const size_t idx = (size_t) (mid_lo + ((int64_t) i * mid_len) / (int64_t) n_stride);
+                trimmed.push_back(cells[idx]);
+            }
+            trimmed.insert(trimmed.end(), cells.end() - w_loc, cells.end());
+        } else {
+            const int32_t n_pre = k_sel - w_loc;
+            trimmed.insert(trimmed.end(), cells.begin(), cells.begin() + n_pre);
+            trimmed.insert(trimmed.end(), cells.end() - w_loc, cells.end());
+        }
+        cells.swap(trimmed);
+    }
+
+    // Tri-state override for batched multi-seq execution (read live so tests can toggle
+    // serial vs batched execution on a single draft context):
+    //   unset / empty -> !is_htp
+    //   "0" | "off" | "false" -> false
+    //   any other non-empty string -> true
+    static bool parse_batch_multi_seq(const char * val, bool is_htp) {
+        bool batch_enabled = !is_htp;
+        if (val != nullptr && *val != '\0') {
+            batch_enabled = (std::strcmp(val, "0") != 0 &&
+                             std::strcmp(val, "off") != 0 &&
+                             std::strcmp(val, "false") != 0);
+        }
+        return batch_enabled;
+    }
+
+    static bool batch_multi_seq_from_env(bool is_htp) {
+        return parse_batch_multi_seq(llama_model_config::raw_env("LLAMA_DSPINE_BATCH_MULTI_SEQ"), is_htp);
+    }
+
+    static llama_dspine_env_config from_env() {
+        return from_lookup_impl(llama_model_config::raw_env);
+    }
+
+    static llama_dspine_env_config from_lookup(const lookup_fn & lookup) {
+        if (!lookup) {
+            return from_lookup_impl([](const char *) -> const char * { return nullptr; });
+        }
+        return from_lookup_impl(lookup);
+    }
 
 private:
-    static const char * default_lookup(const char * name) {
-        return (name && *name) ? std::getenv(name) : nullptr;
+    template <typename Lookup>
+    static llama_dspine_env_config from_lookup_impl(const Lookup & lookup) {
+        llama_dspine_env_config cfg;
+        cfg.loaded = true;
+
+        auto parse_opt_int = [&](const char * name, int32_t fallback) -> int32_t {
+            const char * s = lookup(name);
+            if (!s || !*s) {
+                return fallback;
+            }
+            char * end = nullptr;
+            const long v = std::strtol(s, &end, 10);
+            return (end != s && *end == '\0') ? static_cast<int32_t>(v) : fallback;
+        };
+
+        cfg.tail_steps_ovr  = parse_opt_int("LLAMA_DSPINE_TAIL_STEPS",  -1);
+        cfg.topk_cand_ovr   = parse_opt_int("LLAMA_DSPINE_TOPK_CAND",    0);
+        cfg.no_bridge_ovr   = parse_opt_int("LLAMA_DSPINE_NO_BRIDGE",    0) != 0;
+        cfg.no_selector_ovr = parse_opt_int("LLAMA_DSPINE_NO_SELECTOR",  0) != 0;
+        cfg.no_minitail_ovr = parse_opt_int("LLAMA_DSPINE_NO_MINITAIL",  0) != 0;
+        cfg.mt_threads_ovr  = parse_opt_int("LLAMA_DSPINE_MT_THREADS",   0);
+        cfg.mt_lm_cache     = parse_opt_int("LLAMA_DSPINE_MT_LM_CACHE",  1) != 0;
+        cfg.sel_topk_ovr    = parse_opt_int("LLAMA_DSPINE_SEL_TOPK",     0);
+        cfg.qsa_fa_ovr      = parse_opt_int("LLAMA_DSPINE_QSA_FA",      -1);
+        cfg.qsa_bucket      = parse_opt_int("LLAMA_DSPINE_QSA_BUCKET",   1) != 0;
+        cfg.profile_sel     = parse_opt_int("LLAMA_DSPINE_PROFILE_SEL",  0) != 0;
+        cfg.k_sel_ovr       = parse_opt_int("LLAMA_DSPINE_K_SEL",        0);
+        cfg.fallback_mode   = parse_opt_int("LLAMA_DSPINE_FALLBACK_MODE", 0);
+        cfg.fallback_wloc   = parse_opt_int("LLAMA_DSPINE_FALLBACK_WLOC", 0);
+
+        if (const char * env_e = lookup("LLAMA_DSPINE_EMB_ON_DEV")) {
+            if (std::strcmp(env_e, "0") == 0 || std::strcmp(env_e, "off") == 0) {
+                cfg.emb_on_dev = false;
+            }
+        }
+        if (const char * env_ct = lookup("LLAMA_DSPINE_CORE_TYPE")) {
+            if (std::strcmp(env_ct, "off") == 0 || std::strcmp(env_ct, "0") == 0) {
+                cfg.core_cache_off = true;
+            } else if (std::strcmp(env_ct, "f16") == 0 || std::strcmp(env_ct, "F16") == 0) {
+                cfg.core_type_ovr = GGML_TYPE_F16;
+            } else if (std::strcmp(env_ct, "q8_0") == 0 || std::strcmp(env_ct, "Q8_0") == 0) {
+                cfg.core_type_ovr = GGML_TYPE_Q8_0;
+            } else if (std::strcmp(env_ct, "q4_0") == 0 || std::strcmp(env_ct, "Q4_0") == 0) {
+                cfg.core_type_ovr = GGML_TYPE_Q4_0;
+            }
+        }
+
+        return cfg;
     }
 };

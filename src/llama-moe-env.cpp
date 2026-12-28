@@ -268,6 +268,10 @@ bool live_test_fail_pool_unmap() {
     return flag("LLAMA_MOE_TEST_FAIL_POOL_UNMAP", false);
 }
 
+bool live_test_fail_defer_alloc() {
+    return flag("LLAMA_MOE_TEST_FAIL_DEFER_ALLOC", false);
+}
+
 bool live_test_force_chunk_shortage() {
     return flag("LLAMA_MOE_TEST_FORCE_CHUNK_SHORTAGE", false);
 }
@@ -368,6 +372,9 @@ llama_moe_env_config llama_moe_env_config::from_lookup(
             return parse_int_clamped_strtol(p.c_str(), default_val, min_val, max_val);
         }
         return parse_int_clamped_strtol(get_raw(env_name), default_val, min_val, max_val);
+    };
+    auto get_prop_or_env_nonempty = [&](const char * prop_name, const char * env_name) -> bool {
+        return !get_prop(prop_name).empty() || get_nonempty(env_name);
     };
 
     // 1. Core Production
@@ -483,10 +490,16 @@ llama_moe_env_config llama_moe_env_config::from_lookup(
     cfg.fadvise_random           = get_flag("LLAMA_MOE_FADVISE_RANDOM", false);
     cfg.drop_cached_expert_pages = get_flag("LLAMA_MOE_DROP_CACHED_EXPERT_PAGES", false);
     cfg.dsp_slot_fastpath        = get_flag("LLAMA_MOE_DSP_SLOT_FASTPATH", true);
+    cfg.dsp_slot_map_stage2_explicit = get_prop_or_env_nonempty(
+            "debug.mobiinfer.moe_dsp_slot_map_stage2", "LLAMA_MOE_DSP_SLOT_MAP_STAGE2");
     cfg.dsp_slot_map_stage2      = get_bool_prop_or_env(
             "debug.mobiinfer.moe_dsp_slot_map_stage2", "LLAMA_MOE_DSP_SLOT_MAP_STAGE2", false);
+    cfg.dsp_slot_map_stage2_streak_explicit = get_prop_or_env_nonempty(
+            "debug.mobiinfer.moe_dsp_stage2_streak", "LLAMA_MOE_DSP_STAGE2_STREAK");
     cfg.dsp_slot_map_stage2_streak = get_int_prop_or_env(
             "debug.mobiinfer.moe_dsp_stage2_streak", "LLAMA_MOE_DSP_STAGE2_STREAK", 6, 0, 32);
+    cfg.dsp_slot_map_stage2_warm_promote_explicit = get_prop_or_env_nonempty(
+            "debug.mobiinfer.moe_dsp_stage2_warm_promote", "LLAMA_MOE_DSP_STAGE2_WARM_PROMOTE");
     cfg.dsp_slot_map_stage2_warm_promote = get_bool_prop_or_env(
             "debug.mobiinfer.moe_dsp_stage2_warm_promote", "LLAMA_MOE_DSP_STAGE2_WARM_PROMOTE", false);
     {
@@ -522,7 +535,8 @@ llama_moe_env_config llama_moe_env_config::from_lookup(
     cfg.decode_split_defer_lookahead = get_flag("LLAMA_MOE_DECODE_SPLIT_DEFER_LOOKAHEAD", true);
     cfg.decode_split_profile         = get_flag("LLAMA_MOE_DECODE_SPLIT_PROFILE", false);
     cfg.prefill_adaptive_io = get_flag("LLAMA_MOE_PREFILL_ADAPTIVE_IO", true);
-    cfg.prefill_delta_prealloc = get_flag("LLAMA_MOE_PREFILL_DELTA_PREALLOC", true);
+    cfg.prefill_delta_prealloc    = get_flag("LLAMA_MOE_PREFILL_DELTA_PREALLOC", true);
+    cfg.prefill_delta_interleaved = get_flag("LLAMA_MOE_PREFILL_DELTA_INTERLEAVED", false);
     if (const char * ar = get_raw("LLAMA_MOE_PREFILL_PREFETCH_ALL_ROWS"); ar && *ar) {
         char * end = nullptr;
         const long parsed = std::strtol(ar, &end, 10);

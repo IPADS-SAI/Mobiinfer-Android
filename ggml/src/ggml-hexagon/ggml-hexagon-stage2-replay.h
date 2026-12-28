@@ -135,3 +135,108 @@ static ggml_hexagon_stage2_replay_status ggml_hexagon_stage2_replay_batches(
 
     return ggml_hexagon_stage2_replay_status::OK;
 }
+
+// Compact a compiled opbatch suffix `[start_op, n_ops)` into a self-contained
+// wire slice containing ONLY the `h_bufs` and `h_tens` referenced by remaining
+// ops, preserving ascending buffer/tensor order and remapping `src[]`/`dst[]`/
+// `t.ti`/`t.bi`. Leaves all `op.params[]` (including Stage-2 `host_node_idx`
+// and colocated SwiGLU byte deltas) intact. Fails closed (`false`) on any
+// out-of-range index so the caller can fall back to the full compiled batch.
+template<typename Batch, typename Slice>
+static bool ggml_hexagon_compact_compiled_slice(
+        const Batch & cb,
+        uint32_t      start_op,
+        Slice &       out_slice) {
+    out_slice.start_op = start_op;
+    out_slice.h_bufs.clear();
+    out_slice.h_tens.clear();
+    out_slice.h_ops.clear();
+
+    const size_t n_ops  = cb.h_ops.size();
+    const size_t n_tens = cb.h_tens.size();
+    const size_t n_bufs = cb.h_bufs.size();
+    if (start_op == 0 || start_op >= n_ops || n_tens > 0xFFFFu || n_bufs > 0xFFFFu) {
+        return false;
+    }
+
+    std::vector<uint8_t> tens_used(n_tens, 0u);
+    for (size_t oi = start_op; oi < n_ops; ++oi) {
+        const auto & op = cb.h_ops[oi];
+        for (uint16_t si : op.src) {
+            if (si == 0xFFFFu) {
+                continue;
+            }
+            if (si >= n_tens) {
+                return false;
+            }
+            tens_used[si] = 1u;
+        }
+        for (uint16_t di : op.dst) {
+            if (di == 0xFFFFu) {
+                continue;
+            }
+            if (di >= n_tens) {
+                return false;
+            }
+            tens_used[di] = 1u;
+        }
+    }
+
+    std::vector<uint16_t> old_to_new_ti(n_tens, 0xFFFFu);
+    std::vector<uint8_t>  bufs_used(n_bufs, 0u);
+    size_t active_tens = 0;
+    for (size_t ti = 0; ti < n_tens; ++ti) {
+        active_tens += tens_used[ti];
+    }
+    out_slice.h_tens.reserve(active_tens);
+    for (size_t ti = 0; ti < n_tens; ++ti) {
+        if (!tens_used[ti]) {
+            continue;
+        }
+        auto t = cb.h_tens[ti];
+        if (t.bi >= n_bufs) {
+            return false;
+        }
+        bufs_used[t.bi] = 1u;
+        const uint16_t new_ti = (uint16_t) out_slice.h_tens.size();
+        old_to_new_ti[ti] = new_ti;
+        t.ti = new_ti;
+        out_slice.h_tens.push_back(t);
+    }
+
+    std::vector<uint16_t> old_to_new_bi(n_bufs, 0xFFFFu);
+    size_t active_bufs = 0;
+    for (size_t bi = 0; bi < n_bufs; ++bi) {
+        active_bufs += bufs_used[bi];
+    }
+    out_slice.h_bufs.reserve(active_bufs);
+    for (size_t bi = 0; bi < n_bufs; ++bi) {
+        if (!bufs_used[bi]) {
+            continue;
+        }
+        old_to_new_bi[bi] = (uint16_t) out_slice.h_bufs.size();
+        out_slice.h_bufs.push_back(cb.h_bufs[bi]);
+    }
+
+    for (auto & t : out_slice.h_tens) {
+        t.bi = old_to_new_bi[t.bi];
+    }
+
+    out_slice.h_ops.reserve(n_ops - start_op);
+    for (size_t oi = start_op; oi < n_ops; ++oi) {
+        auto op = cb.h_ops[oi];
+        for (uint16_t & si : op.src) {
+            if (si != 0xFFFFu) {
+                si = old_to_new_ti[si];
+            }
+        }
+        for (uint16_t & di : op.dst) {
+            if (di != 0xFFFFu) {
+                di = old_to_new_ti[di];
+            }
+        }
+        out_slice.h_ops.push_back(op);
+    }
+
+    return true;
+}

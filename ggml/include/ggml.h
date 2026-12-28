@@ -435,7 +435,9 @@ extern "C" {
         GGML_TYPE_IQ2_NL_G16 = 45,
         GGML_TYPE_IQ3_NL_G16 = 46,
         GGML_TYPE_IQ5_NL_G16 = 47,
-        GGML_TYPE_COUNT      = 48,
+        GGML_TYPE_TQ4_0      = 48, // TurboQuant-4bit (128-elem block, 4-bit Gaussian Lloyd-Max + FP16 RMS scale)
+        GGML_TYPE_TQ3_0      = 49, // TurboQuant-3bit (128-elem block, 3-bit Gaussian Lloyd-Max + FP16 RMS scale)
+        GGML_TYPE_COUNT      = 50,
     };
 
     // precision

@@ -1,6 +1,13 @@
 #pragma once
 
 #include "src/llama-moe-layout.h"
+#if __has_include("common/ram_tier.h")
+#include "common/ram_tier.h"
+#elif __has_include("../../../../../../common/ram_tier.h")
+#include "../../../../../../common/ram_tier.h"
+#else
+#error "ram_tier.h is required"
+#endif
 
 #include <algorithm>
 #include <cerrno>
@@ -151,29 +158,27 @@ inline constexpr int      kDefaultContextSize             = 16384;
 inline constexpr int      kMaxLowVmemHybridContextSize    = 32768;
 inline constexpr int      kMaxLowVmemAttnContextSize      = 16384;
 inline constexpr int      kMaxLowVmemAttnLowRamCtxSize    = 8192;
-inline constexpr int64_t  kRamTier12GbBytes               = 11000000000LL;
-inline constexpr int64_t  kRamTier16GbBytes               = 14000000000LL;
-inline constexpr int64_t  kRamTier24GbBytes               = 20000000000LL;
-
 inline constexpr int kLowRamSlimmingMinMb       = 3800;
 inline constexpr int kLowRamSlimmingMaxBudgetMb = 7500;
 inline constexpr int kLowRamElasticComputeCap   = 16;
-inline constexpr int kNonpaged16gSweetSpotMaxMb = 7800;
+inline constexpr int kNonpaged16gSweetSpotMaxMb = 8400;
 
 // Without chunk paging, the dynamic expert window is backed at startup.
 // On < 14 GB devices (or unknown phys_ram_bytes == 0), target 2 GiB of system
 // headroom plus 512 MiB of startup scratch, subject to the 3.8 GB planner floor.
 // On 16 GB-tier devices ([14 GB, 20 GB), e.g. 16 GB SM8750 dual-HTP where
 // chunk_paging is off), reserve ~1.8 GiB of MemAvailable headroom and cap
-// startup below 8000 MB (7800 MB sweet spot) so we keep banks=1/ubatch=128
-// (W~108 + prefetch=8) and avoid both the 4.7 GB under-allocation cliff and
-// >= 8000 MB ZRAM swap storms. On >= 20 GB (24 GB+) devices, keep the full
-// requested ceiling uncapped AND preserve the conservative 2560 MiB reserve.
-// An unreadable MemAvailable must not turn a virtual ceiling into an eager
-// allocation. Android reports MiB here, the UI uses MB.
+// startup at 8400 MB so healthy 16 GB devices clear the 8000 MB Q2_K/HQ2
+// ubatch=256/batch=512 (banks=1) gate and reach W >= 128 while staying ~1.0 GB
+// below the legacy >= 9.4 GB ZRAM-storm range; tighter MemAvailable still backs
+// off smoothly via (available_mib - 1800 MiB). On >= 20 GB (24 GB+) devices,
+// keep the full requested ceiling uncapped AND preserve the conservative
+// 2560 MiB reserve. An unreadable MemAvailable must not turn a virtual ceiling
+// into an eager allocation. Android reports MiB here, the UI uses MB.
 inline int moe_nonpaged_startup_budget_mb(
         int requested_mb, int64_t available_mib, int64_t phys_ram_bytes = 0) {
-    const bool is_16g_tier = phys_ram_bytes >= kRamTier16GbBytes && phys_ram_bytes < kRamTier24GbBytes;
+    const bool is_16g_tier = phys_ram_bytes >= static_cast<int64_t>(mobiinfer::kRamTier16GbBytes) &&
+                             phys_ram_bytes < static_cast<int64_t>(mobiinfer::kRamTier24GbBytes);
     const int64_t reserve_mib = is_16g_tier ? 1800LL : (2048LL + 512LL);
     const int cap_mb = is_16g_tier ? std::min(requested_mb, kNonpaged16gSweetSpotMaxMb) : requested_mb;
     constexpr int64_t mib = 1024 * 1024;
@@ -213,7 +218,7 @@ inline int moe_clamp_context_size(
         if (is_qwen4 || is_qwen35) {
             return std::min(ctx, kMaxLowVmemHybridContextSize);
         }
-        const int attn_cap = (phys_ram_bytes > 0 && phys_ram_bytes < kRamTier12GbBytes)
+        const int attn_cap = (phys_ram_bytes > 0 && phys_ram_bytes < static_cast<int64_t>(mobiinfer::kRamTier12GbBytes))
             ? kMaxLowVmemAttnLowRamCtxSize
             : kMaxLowVmemAttnContextSize;
         return std::min(ctx, attn_cap);
@@ -226,9 +231,9 @@ inline int moe_clamp_context_size(
     }
     int cap = kMaxQwen4ContextSize;
     if (phys_ram_bytes > 0) {
-        if (phys_ram_bytes < kRamTier12GbBytes) {
+        if (phys_ram_bytes < static_cast<int64_t>(mobiinfer::kRamTier12GbBytes)) {
             cap = kMaxQwen35ContextSize;
-        } else if (phys_ram_bytes < kRamTier16GbBytes) {
+        } else if (phys_ram_bytes < static_cast<int64_t>(mobiinfer::kRamTier16GbBytes)) {
             cap = kMaxQwen4Streaming12GbCtxSize;
         }
     }
@@ -276,7 +281,10 @@ inline KvPagedPolicy moe_resolve_kv_paged_policy(
                    std::strcmp(env_kv_paged, "yes") == 0  || std::strcmp(env_kv_paged, "YES") == 0) {
             enabled = true;
         } else {
-            enabled = std::atoi(env_kv_paged) != 0;
+            errno = 0;
+            char * end = nullptr;
+            const long v = std::strtol(env_kv_paged, &end, 10);
+            enabled = (errno == 0 && end != env_kv_paged && v != 0);
         }
     }
 
@@ -635,7 +643,6 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
     }
 
     constexpr int64_t kMiB = 1024LL * 1024LL;
-    constexpr int64_t kGiB = 1024LL * kMiB;
     constexpr int64_t kLegacyLayerBytes = 384LL * kMiB; // 402,653,184 B (Q3 fallback)
 
     const bool has_layout = !probe.layout.groups.empty();
@@ -712,7 +719,9 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
             ? probe.dense_bytes
             : std::clamp<int64_t>((layer0_bytes * 43LL) / 10LL, 1300000000LL, 1850000000LL));
 
-    const bool is_16g_device = probe.phys_ram_bytes >= 14LL * kGiB;
+    const bool is_16g_device =
+        mobiinfer::ram_tier_from_bytes(static_cast<uint64_t>(std::max<int64_t>(0, probe.phys_ram_bytes))) >=
+        mobiinfer::RamTier::RAM_16G;
     const bool streaming_kv = !probe.low_vmem && probe.kv_paged &&
         (probe.kv_streaming || moe_should_use_streaming_kv(probe.context_size, probe.is_qwen4, probe.low_vmem));
     const int64_t avg_layer_bytes = (has_layout || probe.total_expert_bytes > 0)

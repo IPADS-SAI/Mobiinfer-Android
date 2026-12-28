@@ -36,6 +36,7 @@
 #include <string>
 
 #include "android_env_guard.h"
+#include "android_prop_registry.h"
 #include "image_policy.h"
 #include "imagegen.h"
 #include "jni_guard.h"
@@ -372,11 +373,7 @@ static int64_t totalPhysicalRamBytes() {
 }
 
 static std::string read_mbuf_prop_override() {
-    std::string prop = mobiinfer::android_prop_get("debug.mobiinfer.sd_hexagon_mbuf");
-    if (prop.empty()) {
-        prop = mobiinfer::android_prop_get("debug.mobiinfer.img_mbuf");
-    }
-    return prop;
+    return mobiinfer::read_android_imagegen_init_props().mbuf;
 }
 
 struct AndroidImagegenRuntimeSelection {
@@ -391,13 +388,11 @@ static int32_t parse_oppoll_override(const std::string & raw) {
     if (tri >= 0) {
         return tri;
     }
-    char * end = nullptr;
-    errno = 0;
-    const long v = std::strtol(raw.c_str(), &end, 10);
-    if (errno == 0 && end != raw.c_str() && *end == '\0' && v >= 0 && v <= 10000000L) {
-        return static_cast<int32_t>(v);
+    const int parsed = mobiinfer::android_prop_parse_int(raw, -1, /*allow_zero=*/true);
+    if (parsed >= 0 && parsed <= 10000000) {
+        return static_cast<int32_t>(parsed);
     }
-    LOG_W("ignoring invalid debug.mobiinfer.img_oppoll='%s', keeping 0", raw.c_str());
+    LOG_W("ignoring invalid %s='%s', keeping 0", mobiinfer::prop_keys::kImgOppoll, raw.c_str());
     return 0;
 }
 
@@ -405,13 +400,11 @@ static int32_t parse_profile_override(const std::string & raw) {
     if (raw.empty()) {
         return 0;
     }
-    char * end = nullptr;
-    errno = 0;
-    const long v = std::strtol(raw.c_str(), &end, 10);
-    if (errno == 0 && end != raw.c_str() && *end == '\0' && v >= 0 && v <= 3L) {
-        return static_cast<int32_t>(v);
+    const int parsed = mobiinfer::android_prop_parse_int(raw, -1, /*allow_zero=*/true);
+    if (parsed >= 0 && parsed <= 3) {
+        return static_cast<int32_t>(parsed);
     }
-    LOG_W("ignoring invalid debug.mobiinfer.img_profile='%s', keeping 0", raw.c_str());
+    LOG_W("ignoring invalid %s='%s', keeping 0", mobiinfer::prop_keys::kImgProfile, raw.c_str());
     return 0;
 }
 
@@ -421,13 +414,12 @@ static AndroidImagegenRuntimeSelection resolve_android_imagegen_runtime(
         const std::string & hexagon_arch,
         const std::string & prop_mbuf) {
     AndroidImagegenRuntimeSelection sel;
-    const std::string prop_oppoll = mobiinfer::android_prop_get("debug.mobiinfer.img_oppoll");
+    const auto init_props = mobiinfer::read_android_imagegen_init_props();
     sel.policy = imagegen_policy::resolve_imagegen_hexagon_env(
-            totalPhysicalRamBytes(), hexagon_arch, prop_mbuf, prop_oppoll);
+            totalPhysicalRamBytes(), hexagon_arch, prop_mbuf, init_props.oppoll_raw);
     sel.oppoll = parse_oppoll_override(sel.policy.oppoll);
 
-    const std::string img_profile = mobiinfer::android_prop_get("debug.mobiinfer.img_profile");
-    sel.profile     = parse_profile_override(img_profile);
+    sel.profile     = parse_profile_override(init_props.profile_raw);
     sel.batch_stats = (sel.profile > 0) ? 1 : 0;
     return sel;
 }
@@ -838,19 +830,20 @@ Java_com_mobiinfer_demo_ImageEngine_nativeGenerate(
         // tile geometry (untiled -> 576px/0.25 -> 384px/0.25 -> 256px/0.25), while
         // keeping explicit Android prop / env overrides for diagnostics & safety.
         {
-            const std::string prop_tiling = mobiinfer::android_prop_get("debug.mobiinfer.img_vae_tiling");
+            const auto vae_props = mobiinfer::read_android_imagegen_vae_props();
+            const std::string & prop_tiling = vae_props.tiling_raw;
             const std::string env_tiling  = mobiinfer::android_env_get_string("IMAGEGEN_VAE_TILING");
             if (!prop_tiling.empty() && imagegen_policy::parse_tribool_override(prop_tiling) < 0) {
-                LOG_W("ignoring invalid debug.mobiinfer.img_vae_tiling='%s'", prop_tiling.c_str());
+                LOG_W("ignoring invalid %s='%s'", mobiinfer::prop_keys::kImgVaeTiling, prop_tiling.c_str());
             }
             if (!env_tiling.empty() && imagegen_policy::parse_tribool_override(env_tiling) < 0) {
                 LOG_W("ignoring invalid IMAGEGEN_VAE_TILING='%s'", env_tiling.c_str());
             }
-            int tile_size_override = mobiinfer::android_prop_get_int("debug.mobiinfer.img_vae_tile_size", 0, true);
+            int tile_size_override = vae_props.tile_size;
             if (tile_size_override <= 0) {
                 tile_size_override = mobiinfer::android_env_get_int_bounded("IMAGEGEN_VAE_TILE_SIZE", 0, 64, 4096);
             }
-            std::string overlap_raw = mobiinfer::android_prop_get("debug.mobiinfer.img_vae_tile_overlap");
+            std::string overlap_raw = vae_props.tile_overlap_raw;
             if (overlap_raw.empty()) {
                 overlap_raw = mobiinfer::android_env_get_string("IMAGEGEN_VAE_TILE_OVERLAP");
             }
@@ -885,11 +878,11 @@ Java_com_mobiinfer_demo_ImageEngine_nativeGenerate(
 
         // SD_CUT_STRIDE is read once lazily inside MOSSImage::forward() on the first
         // draw. Scope it only on the first generation when explicitly configured via
-        // debug.mobiinfer.img_cut_stride; never mutate GGML_HEXAGON_* here.
+        // the imagegen cut-stride debug property; never mutate GGML_HEXAGON_* here.
         std::unique_lock<std::mutex> cut_lock(g_env_scope_mutex, std::defer_lock);
         std::optional<mobiinfer::ScopedEnvGuard> cut_env_guard;
         if (!g_cut_stride_latched.load(std::memory_order_acquire)) {
-            const std::string img_cut = mobiinfer::android_prop_get("debug.mobiinfer.img_cut_stride");
+            const std::string img_cut = mobiinfer::read_android_imagegen_cut_stride_prop();
             if (!img_cut.empty()) {
                 cut_lock.lock();
                 if (!g_cut_stride_latched.load(std::memory_order_acquire)) {

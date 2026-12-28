@@ -270,6 +270,54 @@ void test_layout_epoch_transitions() {
     }
 }
 
+void test_live_pressure_test_hooks() {
+    std::map<std::string, std::string> live_env;
+    auto lookup = [&](const char * name) -> const char * {
+        if (!name) {
+            return nullptr;
+        }
+        const auto it = live_env.find(name);
+        return it == live_env.end() ? nullptr : it->second.c_str();
+    };
+
+    // Unset leaves outputs untouched and returns false
+    int64_t now_ms = 1234;
+    int64_t avail_kb = 5678;
+    CHECK(!llama_context_runtime_config::try_read_test_now_ms(now_ms, lookup) && now_ms == 1234,
+          "unset LLAMA_MOE_TEST_NOW_MS keeps out unchanged");
+    CHECK(!llama_context_runtime_config::try_read_test_memavail_kb(avail_kb, lookup) && avail_kb == 5678,
+          "unset LLAMA_MOE_TEST_MEMAVAIL_KB keeps out unchanged");
+
+    // Null lookup safely returns false
+    CHECK(!llama_context_runtime_config::try_read_test_now_ms(now_ms, nullptr) && now_ms == 1234,
+          "null lookup for test_now_ms");
+    CHECK(!llama_context_runtime_config::try_read_test_memavail_kb(avail_kb, nullptr) && avail_kb == 5678,
+          "null lookup for test_memavail_kb");
+
+    // Live updates are observed on each call
+    live_env["LLAMA_MOE_TEST_NOW_MS"]      = " 1000 ";
+    live_env["LLAMA_MOE_TEST_MEMAVAIL_KB"] = "500000";
+    CHECK(llama_context_runtime_config::try_read_test_now_ms(now_ms, lookup) && now_ms == 1000,
+          "initial LLAMA_MOE_TEST_NOW_MS parsed");
+    CHECK(llama_context_runtime_config::try_read_test_memavail_kb(avail_kb, lookup) && avail_kb == 500000,
+          "initial LLAMA_MOE_TEST_MEMAVAIL_KB parsed");
+
+    live_env["LLAMA_MOE_TEST_NOW_MS"]      = "6900";
+    live_env["LLAMA_MOE_TEST_MEMAVAIL_KB"] = "4096000";
+    CHECK(llama_context_runtime_config::try_read_test_now_ms(now_ms, lookup) && now_ms == 6900,
+          "mutated LLAMA_MOE_TEST_NOW_MS observed live");
+    CHECK(llama_context_runtime_config::try_read_test_memavail_kb(avail_kb, lookup) && avail_kb == 4096000,
+          "mutated LLAMA_MOE_TEST_MEMAVAIL_KB observed live");
+
+    // Malformed / overflow values rejected without mutating out
+    live_env["LLAMA_MOE_TEST_NOW_MS"]      = "1000ms";
+    live_env["LLAMA_MOE_TEST_MEMAVAIL_KB"] = "999999999999999999999999";
+    CHECK(!llama_context_runtime_config::try_read_test_now_ms(now_ms, lookup) && now_ms == 6900,
+          "malformed LLAMA_MOE_TEST_NOW_MS rejected");
+    CHECK(!llama_context_runtime_config::try_read_test_memavail_kb(avail_kb, lookup) && avail_kb == 4096000,
+          "overflow LLAMA_MOE_TEST_MEMAVAIL_KB rejected");
+}
+
 } // namespace
 
 int main() {
@@ -277,6 +325,7 @@ int main() {
     test_runtime_config_defaults();
     test_runtime_config_overrides_and_clamping();
     test_layout_epoch_transitions();
+    test_live_pressure_test_hooks();
 
     std::printf("test-context-runtime-config: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

@@ -236,8 +236,19 @@ llama_model_minicpm5_moe::graph::graph(const llama_model & model, const llm_grap
         return ggml_cont(ctx0, ggml_argsort_top_k(ctx0, scores, pf_depth));
     };
 
+    const uint32_t tail_cap = params.embeddings_layer_inp_tail_rows;
     for (int il = 0; il < n_layer; ++il) {
-        res->t_layer_inp[il] = inpL;
+        if (!params.embeddings_layer_inp_skip &&
+            (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
+            ggml_tensor * cap = inpL;
+            if (tail_cap > 0 && n_tokens > (int64_t) tail_cap && inpL->ne[0] == n_embd && inpL->ne[1] == n_tokens) {
+                const size_t row0 = (size_t) (n_tokens - (int64_t) tail_cap);
+                cap = ggml_cont(ctx0, ggml_view_2d(ctx0, inpL, n_embd, (int64_t) tail_cap, inpL->nb[1], row0 * inpL->nb[1]));
+            }
+            res->t_layer_inp[il] = cap;
+            cb(res->t_layer_inp[il], "layer_inp", il);
+            ggml_build_forward_expand(gf, res->t_layer_inp[il]);
+        }
 
         ggml_tensor * inpSA = inpL;
 
@@ -308,7 +319,8 @@ llama_model_minicpm5_moe::graph::graph(const llama_model & model, const llm_grap
             const bool cur_layer_dsp_fastpath = moe_slots &&
                 (moe_slots->layer_full_resident_identity(il) ||
                  moe_slots->layer_dsp_slot_table(il, (int) ubatch.n_tokens) != nullptr ||
-                 moe_slots->layer_dsp_stage2_eligible(il, (int) ubatch.n_tokens));
+                 (cur->ne[1] == (int64_t) ubatch.n_tokens &&
+                  moe_slots->layer_dsp_stage2_eligible(il, (int) ubatch.n_tokens)));
             const bool use_trained = lookahead && has_trained_pred && !cur_layer_dsp_fastpath &&
                 ubatch.n_tokens <= (uint32_t) moe_slots->lookahead_prefetch_max_rows() &&
                 il + 1 < n_layer && model.layers[il + 1].ffn_gate_inp_pred != nullptr;

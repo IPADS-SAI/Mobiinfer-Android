@@ -1273,6 +1273,11 @@ enum ggml_opt_optimizer_type common_opt_get_optimizer(const char *);
 // prompt utils
 //
 
+#ifdef LLAMA_TEST_PROMPT_RESTORE
+// Overrides only optional prompt history reads on the calling test thread.
+void common_test_set_prompt_reader(decltype(&llama_state_seq_set_data_ext) reader);
+#endif
+
 struct common_prompt_checkpoint {
     int64_t n_tokens;
 
@@ -1297,6 +1302,10 @@ struct common_prompt_checkpoint {
     // update_tgt/update_dft and must never be silently skipped.
     bool try_save_prompt(
             llama_context * tgt, llama_context * dft, llama_seq_id seq_id, size_t max_bytes);
+
+    // RAM history only. A failed read may have modified either sequence.
+    // The caller must clear both and replay the prompt before decoding.
+    bool try_load_prompt(llama_context * tgt, llama_context * dft, llama_seq_id seq_id) const;
 
     void update_tgt(
             llama_context * ctx,

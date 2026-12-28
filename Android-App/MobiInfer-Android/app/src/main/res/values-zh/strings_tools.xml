@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <!-- Section & status -->
-    <string name="agent_tools_title">智能体工具（联网与 MCP）</string>
+    <string name="agent_tools_title">智能体工具（实验性质）</string>
     <string name="agent_tools_state_off">已关闭</string>
     <string name="agent_tools_state_active">已启用 %1$d 项</string>
     <string name="agent_tools_intro">所有联网与 MCP 工具默认关闭，仅按需手动开启。</string>
@@ -14,8 +14,13 @@
     <string name="agent_tools_web_search_title">网页搜索（Web Search）</string>
     <string name="agent_tools_web_search_desc">仅向已配置搜索服务发送精简检索词，绝不上传对话历史。</string>
     <string name="agent_tools_search_provider_label">搜索服务提供商</string>
+    <string name="agent_tools_search_provider_exa">Exa（免费）</string>
+    <string name="agent_tools_search_provider_parallel">Parallel（免费）</string>
+    <string name="agent_tools_search_provider_tinyfish">TinyFish（免费）</string>
+    <string name="agent_tools_search_provider_deepseek">DeepSeek 网页搜索</string>
     <string name="agent_tools_search_provider_brave">Brave Search</string>
     <string name="agent_tools_search_provider_tavily">Tavily</string>
+    <string name="agent_tools_search_provider_keenable">Keenable</string>
     <string name="agent_tools_search_provider_searxng">SearXNG</string>
     <string name="agent_tools_search_provider_custom">自定义 JSON 接口</string>
     <string name="agent_tools_search_method_label">请求方式</string>
@@ -74,7 +79,9 @@
     <string name="agent_tools_running_single">正在调用工具：%1$s…</string>
     <string name="agent_tools_running_multi">正在调用 %1$d 个工具…</string>
     <string name="agent_tools_chip_single">已调用工具：%1$s</string>
+    <string name="agent_tools_chip_single_failed">工具调用失败：%1$s（%2$s）</string>
     <string name="agent_tools_chip_multi">已调用 %1$d 个工具</string>
+    <string name="agent_tools_chip_multi_with_errors">已调用 %1$d 个工具（%2$d 个失败）</string>
     <string name="agent_tools_consent_title">确认执行工具</string>
     <string name="agent_tools_consent_message">工具：%1$s\n风险等级：%2$s\n原因：%3$s\n\n参数预览：\n%4$s</string>
     <string name="agent_tools_consent_allow">仅允许本次</string>

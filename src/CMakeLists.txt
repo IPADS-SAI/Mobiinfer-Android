@@ -6,7 +6,7 @@ llama_add_compile_flags()
 
 # llama
 
-file(GLOB LLAMA_MODELS_SOURCES "models/*.cpp")
+file(GLOB LLAMA_MODELS_SOURCES CONFIGURE_DEPENDS "models/*.cpp")
 
 add_library(llama
             ../include/llama.h
@@ -16,6 +16,12 @@ add_library(llama
             llama-batch.cpp
             llama-chat.cpp
             llama-context.cpp
+            llama-context-internal.h
+            llama-context-graph.cpp
+            llama-context-output.cpp
+            llama-context-state.cpp
+            llama-context-moe.cpp
+            llama-context-api.cpp
             llama-cparams.cpp
             llama-grammar.cpp
             llama-graph.cpp
@@ -23,8 +29,15 @@ add_library(llama
             llama-impl.cpp
             llama-io.cpp
             llama-kv-cache.cpp
+            llama-kv-cache-internal.h
+            llama-kv-cache-seq.cpp
+            llama-kv-cache-graph.cpp
+            llama-kv-cache-state.cpp
+            llama-kv-cache-stream.cpp
             llama-kv-cache-iswa.cpp
             llama-kv-cache-dsa.cpp
+            llama-kv-block-index.cpp
+            llama-kv-block-index.h
             llama-kv-snapshot-store.cpp
             llama-kv-snapshot-store.h
             llama-memory.cpp
@@ -49,15 +62,25 @@ add_library(llama
             llama-moe-chunk-pager.h
             llama-moe-slot.cpp
             llama-moe-slot.h
+            llama-moe-slot-detail.h
             llama-moe-slot-impl.h
             llama-moe-slot-io.cpp
+            llama-moe-slot-io-wave.cpp
             llama-moe-slot-arena.cpp
+            llama-moe-slot-arena-resize.cpp
             llama-moe-slot-pool.cpp
+            llama-moe-slot-pool-pager.cpp
             llama-moe-slot-pf-delta.cpp
             llama-moe-slot-pressure.cpp
             llama-moe-slot-prefill.cpp
+            llama-moe-slot-cache.cpp
             llama-moe-slot-dsp.cpp
             llama-moe-slot-prefetch.cpp
+            llama-moe-slot-process.cpp
+            llama-moe-slot-decode.cpp
+            llama-moe-slot-prefill-exec.cpp
+            llama-moe-slot-lookahead.cpp
+            llama-moe-slot-step.cpp
             llama-model-loader.cpp
             llama-model-saver.cpp
             llama-model.cpp

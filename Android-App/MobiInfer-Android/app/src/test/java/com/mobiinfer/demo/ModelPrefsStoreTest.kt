@@ -95,7 +95,8 @@ class ModelPrefsStoreTest {
         assertEquals("context_size_tokens", ModelPrefsStore.KEY_CONTEXT_SIZE)
         assertEquals("moe_elastic_resize_enabled", ModelPrefsStore.KEY_ELASTIC_RESIZE)
         assertEquals("xiaomi_elastic_default_v1_migrated", ModelPrefsStore.KEY_XIAOMI_ELASTIC_DEFAULT_MIGRATED)
-        assertEquals("xiaomi_npu_mmap_notice_shown", ModelPrefsStore.KEY_XIAOMI_NPU_MMAP_NOTICE_SHOWN)
+        assertEquals("xiaomi_npu_mmap_notice_v2_shown", ModelPrefsStore.KEY_XIAOMI_NPU_MMAP_NOTICE_SHOWN)
+        assertEquals("non_npu_compat_notice_shown", ModelPrefsStore.KEY_NON_NPU_NOTICE_SHOWN)
         assertEquals("legacy_snapdragon_compat_notice_shown", ModelPrefsStore.KEY_LEGACY_SNAPDRAGON_NOTICE_SHOWN)
         assertEquals("htp_dma_pacing_foreground_enabled", ModelPrefsStore.KEY_DMA_PACING)
         assertEquals("selected_model_id", ModelPrefsStore.KEY_SELECTED_MODEL)
@@ -218,6 +219,63 @@ class ModelPrefsStoreTest {
         assertFalse(ModelPrefsStore.shouldShowXiaomiNpuMmapNotice(nonXiaomi, "vivo", "vivo"))
         assertFalse(ModelPrefsStore.shouldShowXiaomiNpuMmapNotice(nonXiaomi, "nubia", "nubia"))
         assertFalse(ModelPrefsStore.shouldShowXiaomiNpuMmapNotice(nonXiaomi, "", ""))
+    }
+
+    @Test
+    fun nonNpuDeviceNoticeShowsOnceAfterProbeOnlyOnNonLegacyNonNpuDevices() {
+        val fresh = FakeSharedPreferences()
+        // Never prompt before backend probe finishes or when Hexagon NPU is active.
+        assertFalse(
+            ModelPrefsStore.shouldShowNonNpuDeviceNotice(
+                fresh,
+                backendProbed = false,
+                activeBackend = RuntimeBackend.GPU_VULKAN,
+                socModel = "MT6991",
+            )
+        )
+        assertFalse(
+            ModelPrefsStore.shouldShowNonNpuDeviceNotice(
+                fresh,
+                backendProbed = true,
+                activeBackend = RuntimeBackend.NPU_HEXAGON,
+                socModel = "SM8850",
+            )
+        )
+        // Legacy Snapdragon 8 Gen 1-3 already gets its own dedicated notice.
+        assertFalse(
+            ModelPrefsStore.shouldShowNonNpuDeviceNotice(
+                fresh,
+                backendProbed = true,
+                activeBackend = RuntimeBackend.GPU_VULKAN,
+                socModel = "SM8650",
+            )
+        )
+        // Non-Snapdragon (Dimensity/Exynos/Tensor/etc.) on GPU or CPU shows once.
+        assertTrue(
+            ModelPrefsStore.shouldShowNonNpuDeviceNotice(
+                fresh,
+                backendProbed = true,
+                activeBackend = RuntimeBackend.GPU_VULKAN,
+                socModel = "MT6991",
+            )
+        )
+        assertTrue(
+            ModelPrefsStore.shouldShowNonNpuDeviceNotice(
+                fresh,
+                backendProbed = true,
+                activeBackend = RuntimeBackend.CPU,
+                socModel = "Exynos 2400",
+            )
+        )
+        ModelPrefsStore.markNonNpuDeviceNoticeShown(fresh)
+        assertFalse(
+            ModelPrefsStore.shouldShowNonNpuDeviceNotice(
+                fresh,
+                backendProbed = true,
+                activeBackend = RuntimeBackend.GPU_VULKAN,
+                socModel = "MT6991",
+            )
+        )
     }
 
     @Test
@@ -522,6 +580,61 @@ class ModelPrefsStoreTest {
         assertTrue(ModelPrefsStore.consumeRuntimeReloadPending(prefs))
         assertEquals(12400, ModelPrefsStore.getEffectiveMemoryBudgetMb(prefs, maxMb = 12400))
         assertEquals(6000, ModelPrefsStore.getMemoryBudgetMb(prefs, maxMb = 12400))
+    }
+
+    @Test
+    fun imageDimensionsAlignToTheSliderOnReadAndWrite() {
+        val prefs = FakeSharedPreferences()
+        for ((raw, expected) in listOf(
+            Int.MIN_VALUE to 256, 256 to 256, 287 to 256, 288 to 320, 513 to 512,
+            767 to 768, 1024 to 1024, Int.MAX_VALUE to 1024,
+        )) {
+            prefs.edit().putInt(ModelPrefsStore.KEY_IMAGE_WIDTH, raw)
+                .putInt(ModelPrefsStore.KEY_IMAGE_HEIGHT, raw).apply()
+            assertEquals(expected, ModelPrefsStore.getImageGenWidth(prefs))
+            assertEquals(expected, ModelPrefsStore.getImageGenHeight(prefs))
+            ModelPrefsStore.setImageGenWidth(prefs, raw)
+            ModelPrefsStore.setImageGenHeight(prefs, raw)
+            assertEquals(expected, prefs.getInt(ModelPrefsStore.KEY_IMAGE_WIDTH, -1))
+            assertEquals(expected, prefs.getInt(ModelPrefsStore.KEY_IMAGE_HEIGHT, -1))
+        }
+    }
+
+    @Test
+    fun imageCfgUsesTheSliderGridAndKeepsModelOverridesSeparate() {
+        val prefs = FakeSharedPreferences()
+        val global = ModelInfo.AVAILABLE_MODELS.first { it.defaultCfg == null }
+        val model = global.copy(id = "cfg-test", defaultCfg = 4f)
+        prefs.edit().putFloat(ModelPrefsStore.KEY_IMAGE_CFG, 12f).apply()
+        assertEquals(10f, ModelPrefsStore.getImageGenCfg(prefs, global), 0f)
+        assertEquals(4f, ModelPrefsStore.getImageGenCfg(prefs, model), 0f)
+        ModelPrefsStore.setImageGenCfg(prefs, model, 4.26f)
+        assertEquals(4.3f, ModelPrefsStore.getImageGenCfg(prefs, model), 0f)
+        prefs.edit().putFloat("${ModelPrefsStore.KEY_IMAGE_CFG}.${model.id}", 8.34f).apply()
+        assertEquals(8.3f, ModelPrefsStore.getImageGenCfg(prefs, model), 0f)
+        ModelPrefsStore.setImageGenCfg(prefs, model, 15f)
+        assertEquals(10f, prefs.getFloat("${ModelPrefsStore.KEY_IMAGE_CFG}.${model.id}", -1f), 0f)
+        ModelPrefsStore.setImageGenCfg(prefs, global, -1f)
+        assertEquals(1f, ModelPrefsStore.getImageGenCfg(prefs, global), 0f)
+        ModelPrefsStore.resetImageGenSteps(prefs, model)
+        assertEquals(4f, ModelPrefsStore.getImageGenCfg(prefs, model), 0f)
+    }
+
+    @Test
+    fun nonFiniteImageCfgFallsBackOnReadAndCannotOverwriteAValidSetting() {
+        val prefs = FakeSharedPreferences()
+        val global = ModelInfo.AVAILABLE_MODELS.first { it.defaultCfg == null }
+        val model = global.copy(id = "cfg-test", defaultCfg = 4f)
+        ModelPrefsStore.setImageGenCfg(prefs, model, 2.5f)
+        for (bad in listOf(Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY)) {
+            ModelPrefsStore.setImageGenCfg(prefs, model, bad)
+            assertEquals(2.5f, ModelPrefsStore.getImageGenCfg(prefs, model), 0f)
+            prefs.edit().putFloat(ModelPrefsStore.KEY_IMAGE_CFG, bad)
+                .putFloat("${ModelPrefsStore.KEY_IMAGE_CFG}.${model.id}", bad).apply()
+            assertEquals(1f, ModelPrefsStore.getImageGenCfg(prefs, global), 0f)
+            assertEquals(4f, ModelPrefsStore.getImageGenCfg(prefs, model), 0f)
+            ModelPrefsStore.setImageGenCfg(prefs, model, 2.5f)
+        }
     }
 
     @Test

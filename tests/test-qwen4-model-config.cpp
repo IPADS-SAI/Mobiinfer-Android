@@ -5,8 +5,10 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <numeric>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 namespace {
 
@@ -373,6 +375,259 @@ void test_single_var_from_env_helpers() {
     CHECK(llama_model_config::q4_fused_rs_verify_from_env() == 0);
 }
 
+void test_dspine_env_config() {
+    // 1. Defaults via empty lookup
+    {
+        const auto cfg = llama_dspine_env_config::from_lookup(nullptr);
+        CHECK(cfg.loaded == true);
+        CHECK(cfg.tail_steps_ovr == -1);
+        CHECK(cfg.topk_cand_ovr == 0);
+        CHECK(cfg.no_bridge_ovr == false);
+        CHECK(cfg.no_selector_ovr == false);
+        CHECK(cfg.no_minitail_ovr == false);
+        CHECK(cfg.mt_threads_ovr == 0);
+        CHECK(cfg.mt_lm_cache == true);
+        CHECK(cfg.sel_topk_ovr == 0);
+        CHECK(cfg.qsa_fa_ovr == -1);
+        CHECK(cfg.qsa_bucket == true);
+        CHECK(cfg.core_cache_off == false);
+        CHECK(cfg.core_type_ovr == GGML_TYPE_COUNT);
+        CHECK(cfg.emb_on_dev == true);
+        CHECK(cfg.profile_sel == false);
+        CHECK(cfg.k_sel_ovr == 0);
+        CHECK(cfg.fallback_mode == 0);
+        CHECK(cfg.fallback_wloc == 0);
+    }
+
+    // 2. All explicit overrides via injectable lookup
+    {
+        std::unordered_map<std::string, std::string> env = {
+            {"LLAMA_DSPINE_TAIL_STEPS",    "3"},
+            {"LLAMA_DSPINE_TOPK_CAND",     "512"},
+            {"LLAMA_DSPINE_NO_BRIDGE",     "1"},
+            {"LLAMA_DSPINE_NO_SELECTOR",   "1"},
+            {"LLAMA_DSPINE_NO_MINITAIL",   "1"},
+            {"LLAMA_DSPINE_MT_THREADS",    "4"},
+            {"LLAMA_DSPINE_MT_LM_CACHE",   "0"},
+            {"LLAMA_DSPINE_SEL_TOPK",      "24"},
+            {"LLAMA_DSPINE_QSA_FA",        "2"},
+            {"LLAMA_DSPINE_QSA_BUCKET",    "0"},
+            {"LLAMA_DSPINE_PROFILE_SEL",   "1"},
+            {"LLAMA_DSPINE_K_SEL",         "4096"},
+            {"LLAMA_DSPINE_FALLBACK_MODE", "1"},
+            {"LLAMA_DSPINE_FALLBACK_WLOC", "1024"},
+            {"LLAMA_DSPINE_EMB_ON_DEV",    "off"},
+            {"LLAMA_DSPINE_CORE_TYPE",     "Q8_0"},
+        };
+        const auto cfg = llama_dspine_env_config::from_lookup([&](const char * k) -> const char * {
+            auto it = env.find(k);
+            return it == env.end() ? nullptr : it->second.c_str();
+        });
+        CHECK(cfg.loaded == true);
+        CHECK(cfg.tail_steps_ovr == 3);
+        CHECK(cfg.topk_cand_ovr == 512);
+        CHECK(cfg.no_bridge_ovr == true);
+        CHECK(cfg.no_selector_ovr == true);
+        CHECK(cfg.no_minitail_ovr == true);
+        CHECK(cfg.mt_threads_ovr == 4);
+        CHECK(cfg.mt_lm_cache == false);
+        CHECK(cfg.sel_topk_ovr == 24);
+        CHECK(cfg.qsa_fa_ovr == 2);
+        CHECK(cfg.qsa_bucket == false);
+        CHECK(cfg.profile_sel == true);
+        CHECK(cfg.k_sel_ovr == 4096);
+        CHECK(cfg.fallback_mode == 1);
+        CHECK(cfg.fallback_wloc == 1024);
+        CHECK(cfg.emb_on_dev == false);
+        CHECK(cfg.core_cache_off == false);
+        CHECK(cfg.core_type_ovr == GGML_TYPE_Q8_0);
+    }
+
+    // 3. CORE_TYPE variants + malformed integer fallback
+    {
+        auto lookup_one = [](const char * key, const char * val) {
+            return llama_dspine_env_config::from_lookup([=](const char * k) -> const char * {
+                return std::strcmp(k, key) == 0 ? val : nullptr;
+            });
+        };
+        CHECK(lookup_one("LLAMA_DSPINE_CORE_TYPE", "off").core_cache_off == true);
+        CHECK(lookup_one("LLAMA_DSPINE_CORE_TYPE", "0").core_cache_off == true);
+        CHECK(lookup_one("LLAMA_DSPINE_CORE_TYPE", "f16").core_type_ovr == GGML_TYPE_F16);
+        CHECK(lookup_one("LLAMA_DSPINE_CORE_TYPE", "F16").core_type_ovr == GGML_TYPE_F16);
+        CHECK(lookup_one("LLAMA_DSPINE_CORE_TYPE", "q4_0").core_type_ovr == GGML_TYPE_Q4_0);
+        CHECK(lookup_one("LLAMA_DSPINE_CORE_TYPE", "Q4_0").core_type_ovr == GGML_TYPE_Q4_0);
+        CHECK(lookup_one("LLAMA_DSPINE_EMB_ON_DEV", "0").emb_on_dev == false);
+        CHECK(lookup_one("LLAMA_DSPINE_EMB_ON_DEV", "1").emb_on_dev == true);
+        CHECK(lookup_one("LLAMA_DSPINE_TAIL_STEPS", "abc").tail_steps_ovr == -1);
+        CHECK(lookup_one("LLAMA_DSPINE_TAIL_STEPS", "3x").tail_steps_ovr == -1);
+        CHECK(lookup_one("LLAMA_DSPINE_K_SEL", "bad").k_sel_ovr == 0);
+        CHECK(lookup_one("LLAMA_DSPINE_FALLBACK_MODE", "bad").fallback_mode == 0);
+        CHECK(lookup_one("LLAMA_DSPINE_FALLBACK_WLOC", "12x").fallback_wloc == 0);
+    }
+
+    // 4. Live LLAMA_DSPINE_BATCH_MULTI_SEQ toggle (HTP vs non-HTP defaults + explicit overrides)
+    {
+        CHECK(llama_dspine_env_config::parse_batch_multi_seq(nullptr, false) == true);
+        CHECK(llama_dspine_env_config::parse_batch_multi_seq(nullptr, true)  == false);
+        CHECK(llama_dspine_env_config::parse_batch_multi_seq("",      false) == true);
+        CHECK(llama_dspine_env_config::parse_batch_multi_seq("",      true)  == false);
+        CHECK(llama_dspine_env_config::parse_batch_multi_seq("0",     false) == false);
+        CHECK(llama_dspine_env_config::parse_batch_multi_seq("off",   false) == false);
+        CHECK(llama_dspine_env_config::parse_batch_multi_seq("false", false) == false);
+        CHECK(llama_dspine_env_config::parse_batch_multi_seq("1",     true)  == true);
+
+        ScopedEnv g_batch("LLAMA_DSPINE_BATCH_MULTI_SEQ", nullptr);
+        CHECK(llama_dspine_env_config::batch_multi_seq_from_env(false) == true);
+        CHECK(llama_dspine_env_config::batch_multi_seq_from_env(true)  == false);
+        g_batch.set("0");
+        CHECK(llama_dspine_env_config::batch_multi_seq_from_env(false) == false);
+        g_batch.set("1");
+        CHECK(llama_dspine_env_config::batch_multi_seq_from_env(true)  == true);
+    }
+}
+
+void test_dspine_fallback_kv_selection() {
+    auto make_iota = [](int32_t n) {
+        std::vector<int32_t> v((size_t) n);
+        std::iota(v.begin(), v.end(), 0);
+        return v;
+    };
+    auto check_strictly_increasing = [&](const std::vector<int32_t> & v) {
+        for (size_t i = 1; i < v.size(); ++i) {
+            CHECK(v[i] > v[i - 1]);
+        }
+    };
+
+    // 1. resolve_fallback_w_loc defaults & overrides
+    {
+        // Qwen4Exp (has_hybrid_idx=true): preserves model_w_loc (512)
+        CHECK(llama_dspine_env_config::resolve_fallback_w_loc(2048, 512, 0, true) == 512);
+        // Qwen3.5MoE (has_hybrid_idx=false): balanced 50/50 -> 1024 sink + 1024 local at k_sel=2048
+        CHECK(llama_dspine_env_config::resolve_fallback_w_loc(2048, 512, 0, false) == 1024);
+        CHECK(llama_dspine_env_config::resolve_fallback_w_loc(1024, 512, 0, false) == 512);
+        CHECK(llama_dspine_env_config::resolve_fallback_w_loc(512,  512, 0, false) == 256);
+        CHECK(llama_dspine_env_config::resolve_fallback_w_loc(1,    512, 0, false) == 1);
+        // Explicit LLAMA_DSPINE_FALLBACK_WLOC overrides both modes and clamps to [0, k_sel]
+        CHECK(llama_dspine_env_config::resolve_fallback_w_loc(2048, 512, 768,  false) == 768);
+        CHECK(llama_dspine_env_config::resolve_fallback_w_loc(2048, 512, 768,  true)  == 768);
+        CHECK(llama_dspine_env_config::resolve_fallback_w_loc(2048, 512, 4096, false) == 2048);
+        // k_sel <= 0 returns 0 safely
+        CHECK(llama_dspine_env_config::resolve_fallback_w_loc(0,    512, 0,    false) == 0);
+        CHECK(llama_dspine_env_config::resolve_fallback_w_loc(-16,  512, 1024, false) == 0);
+    }
+
+    // 2. Edge cases: empty, n_kv <= k_sel, k_sel == 0, k_sel < 0
+    {
+        std::vector<int32_t> empty;
+        llama_dspine_env_config::select_fallback_kv_cells(empty, 2048, 1024, 0);
+        CHECK(empty.empty());
+
+        auto c_less = make_iota(512);
+        const auto c_less_orig = c_less;
+        llama_dspine_env_config::select_fallback_kv_cells(c_less, 2048, 1024, 0);
+        CHECK(c_less == c_less_orig);
+
+        auto c_eq = make_iota(2048);
+        const auto c_eq_orig = c_eq;
+        llama_dspine_env_config::select_fallback_kv_cells(c_eq, 2048, 1024, 1);
+        CHECK(c_eq == c_eq_orig);
+
+        auto c_k0 = make_iota(128);
+        const auto c_k0_orig = c_k0;
+        llama_dspine_env_config::select_fallback_kv_cells(c_k0, 0, 64, 0);
+        CHECK(c_k0 == c_k0_orig);
+
+        auto c_kneg = make_iota(128);
+        const auto c_kneg_orig = c_kneg;
+        llama_dspine_env_config::select_fallback_kv_cells(c_kneg, -8, 64, 1);
+        CHECK(c_kneg == c_kneg_orig);
+    }
+
+    // 3. Mode 0 (sink+local) default at 16K for Qwen3.5MoE (1024 sink + 1024 local)
+    {
+        auto cells = make_iota(16384);
+        const int32_t w_loc = llama_dspine_env_config::resolve_fallback_w_loc(2048, 512, 0, false);
+        CHECK(w_loc == 1024);
+        llama_dspine_env_config::select_fallback_kv_cells(cells, 2048, w_loc, 0);
+        CHECK(cells.size() == 2048u);
+        check_strictly_increasing(cells);
+        for (int32_t i = 0; i < 1024; ++i) {
+            CHECK(cells[(size_t) i] == i);
+        }
+        for (int32_t i = 0; i < 1024; ++i) {
+            CHECK(cells[(size_t) (1024 + i)] == 16384 - 1024 + i);
+        }
+    }
+
+    // 4. Mode 0 (sink+local) Qwen4Exp default (1536 sink + 512 local) + w_loc clamping
+    {
+        auto cells = make_iota(4096);
+        const int32_t w_loc = llama_dspine_env_config::resolve_fallback_w_loc(2048, 512, 0, true);
+        CHECK(w_loc == 512);
+        llama_dspine_env_config::select_fallback_kv_cells(cells, 2048, w_loc, 0);
+        CHECK(cells.size() == 2048u);
+        check_strictly_increasing(cells);
+        CHECK(cells[0] == 0);
+        CHECK(cells[1535] == 1535);
+        CHECK(cells[1536] == 4096 - 512);
+        CHECK(cells[2047] == 4095);
+
+        // w_loc = 0 -> pure prefix; w_loc > k_sel -> pure suffix
+        auto c_pre = make_iota(100);
+        llama_dspine_env_config::select_fallback_kv_cells(c_pre, 16, 0, 0);
+        CHECK(c_pre.size() == 16u && c_pre.front() == 0 && c_pre.back() == 15);
+
+        auto c_suf = make_iota(100);
+        llama_dspine_env_config::select_fallback_kv_cells(c_suf, 16, 99, 0);
+        CHECK(c_suf.size() == 16u && c_suf.front() == 84 && c_suf.back() == 99);
+
+        auto c_neg_w = make_iota(100);
+        llama_dspine_env_config::select_fallback_kv_cells(c_neg_w, 16, -5, 0);
+        CHECK(c_neg_w.size() == 16u && c_neg_w.front() == 0 && c_neg_w.back() == 15);
+    }
+
+    // 5. Mode 1 (sink+stride+local) at 16K: 64 sink + 960 strided middle + 1024 local
+    {
+        auto cells = make_iota(16384);
+        llama_dspine_env_config::select_fallback_kv_cells(cells, 2048, 1024, 1);
+        CHECK(cells.size() == 2048u);
+        check_strictly_increasing(cells);
+        // Sink [0..63]
+        for (int32_t i = 0; i < 64; ++i) {
+            CHECK(cells[(size_t) i] == i);
+        }
+        // Strided middle [64..15359]
+        const int64_t mid_len = 16384 - 1024 - 64;
+        for (int32_t i = 0; i < 960; ++i) {
+            const int32_t want = 64 + (int32_t) (((int64_t) i * mid_len) / 960);
+            CHECK(cells[(size_t) (64 + i)] == want);
+        }
+        // Local [15360..16383]
+        for (int32_t i = 0; i < 1024; ++i) {
+            CHECK(cells[(size_t) (1024 + i)] == 16384 - 1024 + i);
+        }
+    }
+
+    // 6. Mode 1 graceful fallback to sink+local when k_sel <= w_loc + 64, and unknown mode -> mode 0
+    {
+        auto c_fb = make_iota(4096);
+        llama_dspine_env_config::select_fallback_kv_cells(c_fb, 2048, 2000, 1);
+        CHECK(c_fb.size() == 2048u);
+        check_strictly_increasing(c_fb);
+        CHECK(c_fb[0] == 0);
+        CHECK(c_fb[47] == 47);
+        CHECK(c_fb[48] == 4096 - 2000);
+        CHECK(c_fb[2047] == 4095);
+
+        auto c_unk = make_iota(500);
+        llama_dspine_env_config::select_fallback_kv_cells(c_unk, 100, 40, 99);
+        CHECK(c_unk.size() == 100u);
+        check_strictly_increasing(c_unk);
+        CHECK(c_unk[59] == 59);
+        CHECK(c_unk[60] == 460);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -381,6 +636,8 @@ int main() {
     test_qwen4_hc_ple_qsa_and_deltanet();
     test_dynamic_reread_and_summary();
     test_single_var_from_env_helpers();
+    test_dspine_env_config();
+    test_dspine_fallback_kv_selection();
 
     if (g_failures == 0) {
         std::printf("test-qwen4-model-config: ALL PASSED\n");

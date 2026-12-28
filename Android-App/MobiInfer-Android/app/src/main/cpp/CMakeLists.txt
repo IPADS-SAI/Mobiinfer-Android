@@ -66,6 +66,11 @@ add_library(moe_server_core STATIC
         ${SERVER_CORE}/server-queue.cpp
         ${SERVER_CORE}/server-common.cpp
         ${SERVER_CORE}/server-context.cpp
+        ${SERVER_CORE}/server-context-kvsnap.cpp
+        ${SERVER_CORE}/server-context-lifecycle.cpp
+        ${SERVER_CORE}/server-context-routes.cpp
+        ${SERVER_CORE}/server-context-slot.cpp
+        ${SERVER_CORE}/server-context-tasks.cpp
         ${SERVER_CORE}/server-http.cpp
         ${SERVER_CORE}/q4-rs-probe.cpp)
 target_compile_definitions(moe_server_core PRIVATE LLAMA_HTTP_NO_UI CPPHTTPLIB_TCP_NODELAY=1)
@@ -79,14 +84,29 @@ if(NOT DEFINED LLAMA_INSTALL_VERSION)
     set(LLAMA_INSTALL_VERSION "0.0.0")
 endif()
 
+# Probe before loading any library that binds the shared libggml-cpu.so SONAME.
+add_library(mobi_cpu_probe SHARED cpu_features_jni.cpp)
+target_include_directories(mobi_cpu_probe PRIVATE ${LLAMA_SRC})
+if(ANDROID_ABI STREQUAL "arm64-v8a")
+    target_compile_options(mobi_cpu_probe PRIVATE -march=armv8-a)
+endif()
+
 add_library(${CMAKE_PROJECT_NAME} SHARED
+        jni_dense_chat.cpp
+        jni_dense_helpers.cpp
+        jni_dense_lifecycle.cpp
+        jni_device_probe.cpp
+        jni_kv_snapshot.cpp
         llama_jni.cpp
         moe_kvsnap.cpp
         moe_local_api.cpp
         moe_pressure_controller.cpp
+        moe_probe.cpp
         moe_runtime.cpp
+        moe_runtime_session.cpp
         moe_sd_provider.cpp
         omni_jni.cpp)
+add_dependencies(${CMAKE_PROJECT_NAME} mobi_cpu_probe)
 
 target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE
         GGML_SYSTEM_ARCH=${GGML_SYSTEM_ARCH}

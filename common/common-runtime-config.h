@@ -1,13 +1,13 @@
 #pragma once
 
-// Single-point environment variable configuration for MobiInfer-owned
-// speculative decoding, DFlash/DSpark/A4, and diagnostic runtime knobs under
-// common/.
+// Single-point environment variable configuration for MobiInfer common/
+// utilities, CLI argument lookup, speculative decoding, DFlash/DSpark/A4,
+// and diagnostic runtime knobs.
 //
 // Design goals:
 //   1. Single authoritative raw std::getenv() lookup point (`raw_env`) for
-//      MobiInfer common/ runtime knobs (upstream llama.cpp core env vars in
-//      arg.cpp, common.cpp, hf-cache.cpp, and llguidance.cpp remain untouched).
+//      common/ runtime knobs, common.cpp/arg.cpp environment lookups, and
+//      server-http.cpp GCP compatibility parameters.
 //   2. Per-instance snapshot via `common_runtime_config::from_env()` using a
 //      zero-overhead templated `from_lookup_impl<Lookup>()` (no std::function
 //      overhead on the production path, and no process-wide static cache for
@@ -64,6 +64,48 @@ struct common_runtime_config {
     // ── Single raw lookup point for MobiInfer common/ headers & helpers ──────
     static const char * raw_env(const char * name) {
         return (name && *name) ? std::getenv(name) : nullptr;
+    }
+
+    // ── Common utility environment helpers (common.cpp / server-http.cpp) ───
+    static bool is_no_color_env(const char * val) {
+        return val != nullptr && val[0] != '\0';
+    }
+
+    static bool is_dumb_term_env(const char * val) {
+        return val != nullptr && std::strcmp(val, "dumb") == 0;
+    }
+
+    static std::string resolve_model_endpoint(const char * model_endpoint_env, const char * hf_endpoint_env) {
+        const char * endpoint_env = model_endpoint_env ? model_endpoint_env : hf_endpoint_env;
+        std::string model_endpoint = "https://huggingface.co/";
+        if (endpoint_env) {
+            model_endpoint = endpoint_env;
+            if (!model_endpoint.empty() && model_endpoint.back() != '/') {
+                model_endpoint += '/';
+            }
+        }
+        return model_endpoint;
+    }
+
+    static std::string parse_non_empty_env(
+            const char * value,
+            const std::string & default_value,
+            bool ensure_leading_slash = false) {
+        if (value == nullptr || value[0] == '\0') {
+            return default_value;
+        }
+        std::string val = value;
+        if (ensure_leading_slash && !val.empty() && val[0] != '/') {
+            val.insert(val.begin(), '/');
+        }
+        return val;
+    }
+
+    static std::string read_non_empty_env(
+            const char * name,
+            const std::string & default_value,
+            bool ensure_leading_slash = false) {
+        return parse_non_empty_env(raw_env(name), default_value, ensure_leading_slash);
     }
 
     // ── Pure single-variable parsers ─────────────────────────────────────────

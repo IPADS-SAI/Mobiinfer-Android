@@ -181,7 +181,7 @@ Emitted only when `sysprompt` is not `not_applicable` (Legacy MoE JNI fresh conv
 | `ctx_reset=1` | Conversation KV context was explicitly cleared (`lifecycle_reason=clear_context`, `reset_with_system_prompt`, or `reset_and_restore`). |
 | `session_recreated=1` | Chat session/server bridge was recreated (`lifecycle_reason=restore_conversation` or `vision_reload`). |
 | `pressure_evicted=1` | Android memory-pressure step actually evicted KV into `LLAMA_KV_OFFLOAD_MODE_IDLE_EVICT` with newly offloaded bytes `> 0` since the previous request (`lifecycle_reason=pressure_kv_evict`). Lossless `STREAMING` KV offload and MoE-only expert-pool resizing do **not** set `pressure_evicted=1`. |
-| `slot_reset=1(<reason>)` | Server slot 0 forcibly cleared KV before prefill: `cache_prompt_false`, `kv_evicted_no_snapshot`, `restore_failed`, `no_usable_checkpoint`. |
+| `slot_reset=1(<reason>)` | The server cleared the slot before prefill. Reasons include `cache_prompt_false`, `kv_evicted_no_snapshot`, `restore_failed` (disk snapshot), `ram_ckpt_failed` (an in-memory checkpoint failed to load and the server replayed the full prompt), and `no_usable_checkpoint`. |
 | `slot_reset=0(<reason>)` | No forced slot reset: `none` (normal prefix hit or empty slot) or `prefix_mismatch` (normal prompt divergence on a previously non-empty slot). |
 | `kv_overflow=<state>` | `none`, `context_shifted` (rolling context shift), `context_limit_truncated` (hit `n_ctx` during generation), or `exceed_context_error` (prompt exceeded `n_ctx`). |
 

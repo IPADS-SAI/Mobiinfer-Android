@@ -45,7 +45,7 @@ No C++ changes are required.
 3. **Add localized descriptions**
    - Add `<string name="model_desc_...">` matching `descriptionResName` to both:
      - `Android-App/MobiInfer-Android/app/src/main/res/values/strings.xml`
-     - `Android-App/MobiInfer-Android/app/src/main/res/values-en/strings.xml`
+     - each maintained locale overlay under `Android-App/MobiInfer-Android/app/src/main/res/values-*/strings.xml`
 
 4. **Add a unit test and verify**
    - Follow `Android-App/MobiInfer-Android/app/src/test/java/com/mobiinfer/demo/Krea2CatalogTest.kt`

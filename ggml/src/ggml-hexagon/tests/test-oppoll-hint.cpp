@@ -284,6 +284,61 @@ int main() {
         expect(h3.is_decode(), false, "bw_decode: non-positive src1 ne[3] -> guarded");
     }
 
+    // ---------------------------------------------------------------------
+    // ggml_hexagon_oppoll_decode_from_hints: OPPOLL=2 combined rule
+    // ---------------------------------------------------------------------
+    {
+        // Qwen4 6-row verify + 3D GDN/indexer + 1-row lm_head: strict oppoll_hint
+        // sees inconsistent rows (6 vs 768 vs 1 -> false), while combined helper
+        // uses bw_hint (max_rows=6 <= 8 -> true).
+        ggml_hexagon_oppoll_hint oh;
+        ggml_hexagon_bw_decode_hint bh;
+        const int64_t w2d[4]  = {2048, 2048, 1, 1};
+        const int64_t a6[4]   = {2048, 6, 1, 1};
+        const int64_t a1[4]   = {2048, 1, 1, 1};
+        const int64_t w3d[4]  = {128, 64, 32, 1};
+        const int64_t a3d[4]  = {128, 24, 32, 1};
+        const int64_t ex1[4]  = {512, 8, 6, 1};
+        const int64_t ids6[4] = {8, 6, 1, 1};
+        ggml_hexagon_oppoll_add_node(oh, GGML_HEXAGON_OPPOLL_OP_MUL_MAT, a6, nullptr);
+        ggml_hexagon_oppoll_add_node(oh, GGML_HEXAGON_OPPOLL_OP_MUL_MAT, a3d, nullptr);
+        ggml_hexagon_oppoll_add_node(oh, GGML_HEXAGON_OPPOLL_OP_MUL_MAT_ID, ex1, ids6);
+        ggml_hexagon_oppoll_add_node(oh, GGML_HEXAGON_OPPOLL_OP_MUL_MAT, a1, nullptr);
+        ggml_hexagon_bw_decode_add_node(bh, GGML_HEXAGON_OPPOLL_OP_MUL_MAT, w2d, a6, nullptr);
+        ggml_hexagon_bw_decode_add_node(bh, GGML_HEXAGON_OPPOLL_OP_MUL_MAT, w3d, a3d, nullptr);
+        ggml_hexagon_bw_decode_add_node(bh, GGML_HEXAGON_OPPOLL_OP_MUL_MAT_ID, w2d, ex1, ids6);
+        ggml_hexagon_bw_decode_add_node(bh, GGML_HEXAGON_OPPOLL_OP_MUL_MAT, w2d, a1, nullptr);
+        expect(oh.poll_decode(), false, "combined: strict oppoll_hint blocks on Qwen4 mixed rows");
+        expect(ggml_hexagon_oppoll_decode_from_hints(oh, bh), true,
+               "combined: OPPOLL=2 spins on Qwen4 mixed-row decode");
+    }
+    {
+        // Prefill chunk mixed with 1-row lm_head must still block.
+        ggml_hexagon_oppoll_hint oh;
+        ggml_hexagon_bw_decode_hint bh;
+        const int64_t w2d[4]  = {2048, 2048, 1, 1};
+        const int64_t a64[4]  = {2048, 64, 1, 1};
+        const int64_t a1[4]   = {2048, 1, 1, 1};
+        ggml_hexagon_oppoll_add_node(oh, GGML_HEXAGON_OPPOLL_OP_MUL_MAT, a64, nullptr);
+        ggml_hexagon_oppoll_add_node(oh, GGML_HEXAGON_OPPOLL_OP_MUL_MAT, a1, nullptr);
+        ggml_hexagon_bw_decode_add_node(bh, GGML_HEXAGON_OPPOLL_OP_MUL_MAT, w2d, a64, nullptr);
+        ggml_hexagon_bw_decode_add_node(bh, GGML_HEXAGON_OPPOLL_OP_MUL_MAT, w2d, a1, nullptr);
+        expect(ggml_hexagon_oppoll_decode_from_hints(oh, bh), false,
+               "combined: OPPOLL=2 blocks on 64-row prefill + 1-row lm_head");
+    }
+    {
+        // Pure-3D tiny graph (no 2D candidate for bw_hint) falls back to oppoll_hint.
+        ggml_hexagon_oppoll_hint oh;
+        ggml_hexagon_bw_decode_hint bh;
+        const int64_t w3d[4] = {128, 64, 2, 1};
+        const int64_t a3d[4] = {128, 2, 2, 1};
+        ggml_hexagon_oppoll_add_node(oh, GGML_HEXAGON_OPPOLL_OP_MUL_MAT, a3d, nullptr);
+        ggml_hexagon_bw_decode_add_node(bh, GGML_HEXAGON_OPPOLL_OP_MUL_MAT, w3d, a3d, nullptr);
+        expect(!bh.have_candidate, true, "combined: pure-3D graph has no bw_hint candidate");
+        expect(ggml_hexagon_oppoll_decode_from_hints(oh, bh), true,
+               "combined: pure-3D 4-row graph falls back to oppoll_hint -> spin");
+    }
+
     if (g_failures != 0) {
         std::printf("oppoll-hint: %d failure(s)\n", g_failures);
         return 1;

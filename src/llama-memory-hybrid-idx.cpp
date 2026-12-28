@@ -440,7 +440,12 @@ void llama_memory_hybrid_idx::state_read(llama_io_read_i & io, llama_seq_id seq_
     } catch (...) {
         // a half-restored context is the one state the indexer cannot fix by itself: attention holds new cells, the indexer old ones
         // drop what was being restored from all of them, which is a state they do agree on.
-        state_drop(seq_id);
+        const bool rejected_before_mutation =
+                (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != 0 &&
+                get_mem_recr()->state_read_rejected_without_mutation();
+        if (!rejected_before_mutation) {
+            state_drop(seq_id);
+        }
 
         throw;
     }

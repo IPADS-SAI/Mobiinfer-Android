@@ -71,6 +71,11 @@ public:
 
     // state write/load
 
+    bool state_needs_shift(llama_seq_id seq_id, llama_state_seq_flags flags) const override {
+        return kv_swa->state_needs_shift(seq_id, flags) ||
+               (!(flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) && kv_base->state_needs_shift(seq_id, flags));
+    }
+
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) override;
 
