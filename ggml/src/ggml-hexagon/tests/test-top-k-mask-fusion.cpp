@@ -600,8 +600,9 @@ int main() {
                 check(ok == dc.expect_ok, dc.name);
                 if (dc.expect_ok && ok) {
                     check(kp.n_hvx > 0 && kp.vtcm_size == dc.expect_vtcm &&
+                          (kp.flags & HTP_GET_ROWS_FLAG_SAMETYPE_DDR_SRC1) != 0 &&
                           kp.kernel_type == HTP_GET_ROWS_KERNEL_SAMETYPE,
-                          "ddr_src1 kparams uses SAMETYPE with vtcm_size=0 and n_hvx>0");
+                          "oversized block pick explicitly opts into direct DDR indices");
                 }
                 ggml_free(ctx);
             }
@@ -619,6 +620,7 @@ int main() {
                 opt_opfusion = enabled;
                 htp_get_rows_kernel_params kp = {};
                 check(htp_kparams_solve_repeat_get_rows(&sess, cand, pick, gr, &kp) &&
+                      (kp.flags & HTP_GET_ROWS_FLAG_SAMETYPE_DDR_SRC1) == 0 &&
                       kp.n_hvx > 0 && kp.vtcm_size > 0 && kp.vtcm_size <= sess.vtcm_size,
                       enabled ? "sliced pick stages in VTCM with fusion" : "sliced pick stages in VTCM without fusion");
             }

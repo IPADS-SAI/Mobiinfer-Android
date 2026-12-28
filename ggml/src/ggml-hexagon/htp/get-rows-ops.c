@@ -2846,7 +2846,10 @@ int op_get_rows(struct htp_ops_context * octx) {
     atomic_init(&grctx.oob_flag, 0u);
 
     const uint32_t elem_size = (grctx.idx_type == HTP_TYPE_I64) ? sizeof(int64_t) : sizeof(int32_t);
-    const bool sametype_ddr_src1 = (kparams->kernel_type == HTP_GET_ROWS_KERNEL_SAMETYPE && kparams->vtcm_size == 0);
+    // Only the solver's explicit opt-in can bypass staging. A zero-initialized
+    // reservation must still run the regular VTCM path and its bounds check.
+    const bool sametype_ddr_src1 = kparams->kernel_type == HTP_GET_ROWS_KERNEL_SAMETYPE &&
+            (kparams->flags & HTP_GET_ROWS_FLAG_SAMETYPE_DDR_SRC1) != 0;
     if (sametype_ddr_src1) {
         if (htp_tensor_is_extended(octx->src[1]) || !htp_tensor_is_contiguous(octx->src[1], elem_size)) {
             return HTP_STATUS_NO_SUPPORT;

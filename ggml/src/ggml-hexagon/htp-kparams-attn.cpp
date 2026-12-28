@@ -602,6 +602,7 @@ bool htp_kparams_solve_repeat_get_rows(
             // Scoped to qsa_block_pick_idx while TOP_K_MASK fusion is enabled so generic oversized
             // SAMETYPE GET_ROWS ops do not fall back to per-row 4-byte DDR DMAs.
             kparams->n_hvx     = (std::min)(htp_session_n_hvx(sess), max_hvx);
+            kparams->flags     = HTP_GET_ROWS_FLAG_SAMETYPE_DDR_SRC1;
             kparams->vtcm_size = 0;
         } else {
             htp_get_rows_vtcm_layout_build(&vtcm_layout, kparams->kernel_type, wtype, ne00, total_tasks, src1->type, 1);

@@ -891,7 +891,12 @@ static int test_get_rows_tiled_grouped_and_fused_transpose(void) {
         kpst->div_ne03      = init_fastdiv_values(1);
 
         memset(st_dst, 0xA5, (size_t) st_tasks * st_D * sizeof(int32_t));
+        g_sim_dma_read_bytes = 0;
         int st_rc = op_get_rows(&octx_st);
+        if (g_sim_dma_read_bytes != st_tasks * sizeof(int32_t)) {
+            fprintf(stderr, "FAIL [sametype_vtcm_i32_t512]: expected I32 indices to be staged in VTCM\n");
+            errs++;
+        }
         if (st_rc != HTP_STATUS_OK) {
             fprintf(stderr, "FAIL [sametype_vtcm_i32_t512]: st=%d\n", st_rc);
             errs++;
@@ -920,7 +925,12 @@ static int test_get_rows_tiled_grouped_and_fused_transpose(void) {
         // A4b: SAMETYPE I64 valid (off up to 4096 bytes) + OOB high-word at idx=67 (>32)
         init_tensor_2d(&s1_t, st_idx64, HTP_TYPE_I64, st_tasks, 1u, 8u, st_tasks * 8u);
         memset(st_dst, 0xA5, (size_t) st_tasks * st_D * sizeof(int32_t));
+        g_sim_dma_read_bytes = 0;
         st_rc = op_get_rows(&octx_st);
+        if (g_sim_dma_read_bytes != st_tasks * sizeof(int64_t)) {
+            fprintf(stderr, "FAIL [sametype_vtcm_i64_t512]: expected I64 indices to be staged in VTCM\n");
+            errs++;
+        }
         if (st_rc != HTP_STATUS_OK) {
             fprintf(stderr, "FAIL [sametype_vtcm_i64_t512]: st=%d\n", st_rc);
             errs++;
@@ -1010,7 +1020,7 @@ static int test_get_rows_tiled_grouped_and_fused_transpose(void) {
         }
         ctx.ddr_spad_base = saved_ddr_spad;
 
-        // A4d: SAMETYPE direct-DDR src1 path (kparams->vtcm_size == 0) used when oversized
+        // A4d: SAMETYPE direct-DDR src1 path explicitly selected for oversized
         //      contiguous non-extended index tensors (e.g. ub=1024 qsa_block_pick_idx > VTCM)
         //      bypass VTCM staging. Cover ne00=1, ne00=4 (must bypass bulk4), ne00=16, I64,
         //      OOB rejection (INVAL_PARAMS), non-contiguous rejection, and extended rejection.
@@ -1041,7 +1051,8 @@ static int test_get_rows_tiled_grouped_and_fused_transpose(void) {
                 struct htp_get_rows_kernel_params * kpd = (struct htp_get_rows_kernel_params *) octx_d.kernel_params;
                 kpd->kernel_type   = HTP_GET_ROWS_KERNEL_SAMETYPE;
                 kpd->n_hvx         = 4;
-                kpd->vtcm_size     = 0; // direct-DDR src1 signal
+                kpd->flags         = HTP_GET_ROWS_FLAG_SAMETYPE_DDR_SRC1;
+                kpd->vtcm_size     = 0;
                 kpd->total_tasks   = st_tasks;
                 kpd->div_ne10      = init_fastdiv_values(st_tasks);
                 kpd->div_ne10_ne11 = init_fastdiv_values(st_tasks);
@@ -1049,7 +1060,12 @@ static int test_get_rows_tiled_grouped_and_fused_transpose(void) {
                 kpd->div_ne03      = init_fastdiv_values(1);
 
                 memset(st_dst, 0xA5, (size_t) st_tasks * d_w * sizeof(int32_t));
+                g_sim_dma_read_bytes = 0;
                 const int d_rc = op_get_rows(&octx_d);
+                if (g_sim_dma_read_bytes != 0) {
+                    fprintf(stderr, "FAIL [%s]: direct DDR gather staged data in VTCM\n", ddr_cases[dc].name);
+                    errs++;
+                }
                 if (d_rc != HTP_STATUS_OK) {
                     fprintf(stderr, "FAIL [%s]: st=%d\n", ddr_cases[dc].name, d_rc);
                     errs++;
@@ -1094,6 +1110,7 @@ static int test_get_rows_tiled_grouped_and_fused_transpose(void) {
                 octx_d.ctx = &ctx; octx_d.op = HTP_OP_GET_ROWS;
                 octx_d.src[0] = &ds0; octx_d.src[1] = &ds1; octx_d.dst = &dd;
                 kpd->kernel_type = HTP_GET_ROWS_KERNEL_SAMETYPE;
+                kpd->flags = HTP_GET_ROWS_FLAG_SAMETYPE_DDR_SRC1;
                 kpd->n_hvx = 4; kpd->vtcm_size = 0; kpd->total_tasks = st_tasks;
                 kpd->div_ne10 = init_fastdiv_values(st_tasks);
                 kpd->div_ne10_ne11 = init_fastdiv_values(st_tasks);
