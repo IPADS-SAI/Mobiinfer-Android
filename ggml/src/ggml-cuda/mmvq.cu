@@ -28,7 +28,12 @@ static constexpr __device__ vec_dot_q_cuda_t get_vec_dot_q_cuda(ggml_type type) 
         case GGML_TYPE_IQ3_XXS: return vec_dot_iq3_xxs_q8_1;
         case GGML_TYPE_IQ1_S:   return vec_dot_iq1_s_q8_1;
         case GGML_TYPE_IQ1_M:   return vec_dot_iq1_m_q8_1;
-        case GGML_TYPE_IQ4_NL:  return vec_dot_iq4_nl_q8_1;
+        case GGML_TYPE_IQ4_NL:     return vec_dot_iq4_nl_q8_1;
+        case GGML_TYPE_IQ2_NL:     return vec_dot_iq2_nl_q8_1;
+        case GGML_TYPE_IQ3_NL:     return vec_dot_iq3_nl_q8_1;
+        case GGML_TYPE_IQ2_NL_G16: return vec_dot_iq2_nl_g16_q8_1;
+        case GGML_TYPE_IQ3_NL_G16: return vec_dot_iq3_nl_g16_q8_1;
+        case GGML_TYPE_IQ5_NL_G16: return vec_dot_iq5_nl_g16_q8_1;
         case GGML_TYPE_IQ4_XS:  return vec_dot_iq4_xs_q8_1;
         case GGML_TYPE_IQ3_S:   return vec_dot_iq3_s_q8_1;
         default:                return nullptr;
@@ -55,7 +60,12 @@ static constexpr __host__ __device__ int get_vdr_mmvq(ggml_type type) {
         case GGML_TYPE_IQ2_S:   return VDR_IQ2_S_Q8_1_MMVQ;
         case GGML_TYPE_IQ3_XXS: return VDR_IQ3_XXS_Q8_1_MMVQ;
         case GGML_TYPE_IQ3_S:   return VDR_IQ3_S_Q8_1_MMVQ;
-        case GGML_TYPE_IQ4_NL:  return VDR_IQ4_NL_Q8_1_MMVQ;
+        case GGML_TYPE_IQ4_NL:     return VDR_IQ4_NL_Q8_1_MMVQ;
+        case GGML_TYPE_IQ2_NL:     return VDR_IQ2_NL_Q8_1_MMVQ;
+        case GGML_TYPE_IQ3_NL:     return VDR_IQ3_NL_Q8_1_MMVQ;
+        case GGML_TYPE_IQ2_NL_G16: return VDR_IQ2_NL_G16_Q8_1_MMVQ;
+        case GGML_TYPE_IQ3_NL_G16: return VDR_IQ3_NL_G16_Q8_1_MMVQ;
+        case GGML_TYPE_IQ5_NL_G16: return VDR_IQ5_NL_G16_Q8_1_MMVQ;
         case GGML_TYPE_IQ4_XS:  return VDR_IQ4_XS_Q8_1_MMVQ;
         default:                return 1;
     }
@@ -569,10 +579,10 @@ static __global__ void mul_mat_vec_q(
     const int kbx_offset = sample_x*stride_sample_x + channel_x*stride_channel_x + row0*stride_row_x;
 
     for (int kbx = tid / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
-        const int kby = kbx * (qk/QK8_1); // y block index that aligns with kbx
+        const int kby = (qk >= QK8_1) ? (kbx * (qk/QK8_1)) : (kbx / (QK8_1/qk)); // y block index that aligns with kbx
 
         // x block quant index when casting the quants to int
-        const int kqs = vdr * (tid % (qi/vdr));
+        const int kqs = (qk >= QK8_1) ? (vdr * (tid % (qi/vdr))) : (kbx % (QK8_1/qk));
 
 #pragma unroll
         for (int j = 0; j < ncols_dst; ++j) {
@@ -724,8 +734,8 @@ static __global__ void mul_mat_vec_q_moe(
     float tmp[c_rows_per_block] = {0.0f};
 
     for (int kbx = threadIdx.x / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
-        const int kby = kbx * (qk/QK8_1);
-        const int kqs = vdr * (threadIdx.x % (qi/vdr));
+        const int kby = (qk >= QK8_1) ? (kbx * (qk/QK8_1)) : (kbx / (QK8_1/qk));
+        const int kqs = (qk >= QK8_1) ? (vdr * (threadIdx.x % (qi/vdr))) : (kbx % (QK8_1/qk));
 
 #pragma unroll
         for (int i = 0; i < c_rows_per_block; ++i) {
@@ -1098,6 +1108,36 @@ static void mul_mat_vec_q_switch_type(
             break;
         case GGML_TYPE_IQ4_NL:
             mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_IQ4_NL>
+                (vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                 nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
+            break;
+        case GGML_TYPE_IQ2_NL:
+            mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_IQ2_NL>
+                (vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                 nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
+            break;
+        case GGML_TYPE_IQ3_NL:
+            mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_IQ3_NL>
+                (vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                 nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
+            break;
+        case GGML_TYPE_IQ2_NL_G16:
+            mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_IQ2_NL_G16>
+                (vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                 nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
+            break;
+        case GGML_TYPE_IQ3_NL_G16:
+            mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_IQ3_NL_G16>
+                (vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                 nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
+            break;
+        case GGML_TYPE_IQ5_NL_G16:
+            mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_IQ5_NL_G16>
                 (vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
                  nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
                  nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);

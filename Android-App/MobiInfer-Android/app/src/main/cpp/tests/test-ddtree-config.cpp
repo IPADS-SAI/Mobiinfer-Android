@@ -75,6 +75,20 @@ int main() {
     CHECK(resolve_spec_ddtree_max_rows(1, 5) == 6);
     CHECK(resolve_spec_ddtree_max_rows(9, 5) == 6);
 
+    // 5. P1-7: resolve_effective_verify_rows accounts for DDTree effective_max_rows so
+    //    chunk_geometry and LLAMA_MOE_WINDOW_MAX_ROWS never spill DDTree verify into cold bank.
+    using mobiinfer::resolve_effective_verify_rows;
+    CHECK(resolve_effective_verify_rows(0, false, 6) == 1);
+    CHECK(resolve_effective_verify_rows(0, true,  8) == 1);
+    CHECK(resolve_effective_verify_rows(3, false, 8) == 4);
+    CHECK(resolve_effective_verify_rows(3, true,  6) == 6);
+    CHECK(resolve_effective_verify_rows(3, true,  8) == 8);
+    CHECK(resolve_effective_verify_rows(6, false, 6) == 7);
+    CHECK(resolve_effective_verify_rows(6, true,  6) == 7);
+    CHECK(resolve_effective_verify_rows(6, true,  8) == 8);
+    CHECK(resolve_effective_verify_rows(7, false, 6) == 8);
+    CHECK(resolve_effective_verify_rows(10, true, 12) == 8);
+
     if (g_failures != 0) {
         std::fprintf(stderr, "test-ddtree-config: %d failure(s)\n", g_failures);
         return 1;

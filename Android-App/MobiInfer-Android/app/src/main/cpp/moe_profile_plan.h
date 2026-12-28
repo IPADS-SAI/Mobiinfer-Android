@@ -244,7 +244,7 @@ inline MoeProfilePlan resolve_moe_profile(MoeMemoryProbe probe, MoeProfileResult
         candidate.draft_n_max = values.draft_n_max.value_or(probe.draft_n_max);
         out.plan = moe_plan_memory(candidate);
         const char * reason = resolve_window(candidate, out.plan);
-        if (candidate.n_attention_layers < 0 || !probe.dense_bytes) {
+        if (candidate.n_attention_layers < 0 || (!probe.dense_bytes && !probe.resident_dense_bytes)) {
             reason = "incomplete model metadata";
         } else if ((values.draft_n_max || values.spec_io_adaptive) && !input.draft_supported) {
             reason = "requires an active DSpark or DFlash draft";

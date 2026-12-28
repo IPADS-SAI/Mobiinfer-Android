@@ -1,6 +1,6 @@
 // Host-only unit tests for ggml-hexagon-skel.h (Hexagon skel discovery & fallback).
 #include "ggml-hexagon-skel.h"
-#include "../../../../vendor/sdcpp-hexagon/ggml/src/ggml-hexagon/ggml-hexagon-image-skel.h"
+#include "ggml-hexagon-image-skel.h"
 
 #include <cassert>
 #include <cstdio>

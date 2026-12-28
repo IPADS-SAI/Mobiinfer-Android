@@ -200,6 +200,7 @@ endif()
 #
 
 add_subdirectory(src)
+add_subdirectory(src/moe)
 
 #
 # utils, programs, examples and tests

@@ -63,7 +63,8 @@ object DiagnosticReportBuilder {
         val thermalStatus: String? = null,
         val localApiRunning: Boolean = false,
         val localApiLanEnabled: Boolean = false,
-        val generatedAt: String
+        val generatedAt: String,
+        val recentRequestDiagnostics: List<String> = emptyList()
     )
 
     /**
@@ -101,15 +102,13 @@ object DiagnosticReportBuilder {
      * Derives a concise physical RAM tier label (e.g., `12 GB tier`, `16 GB tier`).
      */
     fun formatRamTier(totalRamBytes: Long): String {
-        if (totalRamBytes <= 0L) return "Unknown"
-        val gib = totalRamBytes / (1024.0 * 1024.0 * 1024.0)
-        return when {
-            gib >= 20.0 -> "24 GB+ tier"
-            gib >= 14.0 -> "16 GB tier"
-            gib >= 10.5 -> "12 GB tier"
-            gib >= 7.0 -> "8 GB tier"
-            gib >= 5.0 -> "6 GB tier"
-            else -> "<=4 GB tier"
+        return when (RamTier.fromBytes(totalRamBytes)) {
+            RamTier.UNKNOWN -> "Unknown"
+            RamTier.RAM_LE_6G -> "<=6 GB tier"
+            RamTier.RAM_8G -> "8 GB tier"
+            RamTier.RAM_12G -> "12 GB tier"
+            RamTier.RAM_16G -> "16 GB tier"
+            RamTier.RAM_24G_PLUS -> "24 GB+ tier"
         }
     }
 
@@ -206,6 +205,17 @@ object DiagnosticReportBuilder {
             else -> "Running (127.0.0.1 loopback)"
         }
         sb.append("- Local API: ").append(apiMode).append("\n\n")
+
+        if (snapshot.recentRequestDiagnostics.isNotEmpty()) {
+            sb.append("## Recent Request Diagnostics\n")
+            for (line in snapshot.recentRequestDiagnostics) {
+                val sanitized = sanitizeSingleLine(line)
+                if (sanitized.isNotEmpty()) {
+                    sb.append(sanitized).append('\n')
+                }
+            }
+            sb.append('\n')
+        }
 
         sb.append("## Recent Runtime Logs (Sanitized)\n")
         val sanitizedLogs = sanitizeDiagnosticText(recentLogs).trim()

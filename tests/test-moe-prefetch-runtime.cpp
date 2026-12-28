@@ -1,8 +1,13 @@
 #include "llama-moe-slot-impl.h"
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
+#include <memory>
+#include <new>
 #include <stdexcept>
+#include <thread>
 
 using llama_moe_detail::lookahead_expert_prefetch;
 using manager = llama_moe::slot_manager;
@@ -85,7 +90,77 @@ static void independent_cancel_policies() {
     keep.queued_count.store(0, std::memory_order_release);
 }
 
+// A failed callback copy must not leave a partial generation or keep the caller locked.
+struct copy_probe {
+    struct state {
+        std::thread::id owner = std::this_thread::get_id();
+        int fail_at = 0;
+        std::atomic<int> copies{0}, calls{0};
+    };
+
+    std::shared_ptr<state> s;
+    std::atomic<bool> called{false};
+
+    explicit copy_probe(const std::shared_ptr<state> & p) : s(p) {}
+    copy_probe(const copy_probe & other) : s(other.s) {
+        if (++s->copies == s->fail_at || std::this_thread::get_id() != s->owner) {
+            throw std::bad_alloc();
+        }
+    }
+
+    void operator()() {
+        CHECK(!called.exchange(true)); // each worker needs its own mutable callback
+        ++s->calls;
+    }
+};
+
+static void pool_copy_failure() {
+    llama_moe_detail::moe_io_pool pool(4);
+    for (bool async : {false, true}) {
+        for (int workers : {1, 4}) {
+            auto s = std::make_shared<copy_probe::state>();
+            const std::function<void()> fn = copy_probe(s);
+            const auto refs = s.use_count();
+            auto submit = [&]() {
+                if (async) {
+                    CHECK(pool.start(workers, fn));
+                    pool.wait();
+                } else {
+                    CHECK(pool.run(workers, fn));
+                }
+            };
+            s->copies = 0;
+            s->fail_at = workers == 1 ? 1 : 3; // two copies succeed before the four-worker launch fails
+            bool caught = false;
+            try {
+                submit();
+            } catch (const std::bad_alloc &) {
+                caught = true;
+            }
+            CHECK(caught && s->copies == s->fail_at && s->calls == 0 && s.use_count() == refs);
+
+            s->copies = 0;
+            s->fail_at = 0;
+            submit();
+            CHECK(s->copies == workers && s->calls == workers && s.use_count() == refs);
+        }
+    }
+}
+
+static void pool_join_from_another_thread() {
+    llama_moe_detail::moe_io_pool pool(4);
+    std::atomic<int> calls{0};
+    CHECK(pool.start(4, [&]() { ++calls; }));
+    std::thread joiner([&]() { pool.wait(); });
+    joiner.join();
+    CHECK(calls == 4);
+    CHECK(pool.run(1, [&]() { ++calls; }));
+    CHECK(calls == 5);
+}
+
 int main() {
+    pool_copy_failure();
+    pool_join_from_another_thread();
     independent_cancel_policies();
     bank_partial_job(lookahead_expert_prefetch::read_result::skipped, false);
     bank_partial_job(lookahead_expert_prefetch::read_result::discarded, false);

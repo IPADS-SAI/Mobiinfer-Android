@@ -67,7 +67,7 @@ object CriticalLog {
     ) {
         file.parentFile?.mkdirs()
         if (file.exists() && file.length() > maxBytes) {
-            val keep = file.readLines().takeLast(keepLines)
+            val keep = RuntimeLogBuffer.redactParserTail(file.readText()).reader().readLines().takeLast(keepLines)
             file.writeText(
                 if (keep.isEmpty()) "" else keep.joinToString("\n", postfix = "\n")
             )
@@ -79,7 +79,7 @@ object CriticalLog {
         val stackTop = Throwable().stackTrace
             .firstOrNull { it.className != CriticalLog::class.java.name }
             ?.let { "${it.fileName}:${it.lineNumber}" } ?: "?"
-        val line = "${formatTimestamp()} ${android.os.Process.myPid()} [$component] $message @$stackTop"
+        val line = "${formatTimestamp()} ${android.os.Process.myPid()} [$component] ${RuntimeLogBuffer.redactParserTail(message)} @$stackTop"
         Log.i(TAG, line)
         val ctx = context ?: return
         val file = File(ctx.filesDir, FILE_NAME)

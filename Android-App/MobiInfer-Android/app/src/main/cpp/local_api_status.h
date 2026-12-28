@@ -1,5 +1,7 @@
 #pragma once
 
+#include "tools/server/q4-sha256.h"
+
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -9,6 +11,7 @@
 #include <map>
 #include <random>
 #include <string>
+#include <string_view>
 
 namespace mobiinfer {
 
@@ -26,6 +29,11 @@ struct LocalApiStatusSnapshot {
     int32_t     moe_slots_max         = 0;
     int32_t     moe_window_width      = 0;
     int32_t     pressure_tier         = 0;
+    uint64_t    total_external_requests = 0;
+    uint64_t    total_external_errors   = 0;
+    int         last_status_code        = 0;
+    double      last_decode_tps         = 0.0;
+    int64_t     uptime_sec              = 0;
 };
 
 struct HttpRequestAuthVerdict {
@@ -33,7 +41,7 @@ struct HttpRequestAuthVerdict {
     bool is_internal_app = false;
 };
 
-inline bool constant_time_equals(const std::string & a, const std::string & b) {
+inline bool constant_time_equals(std::string_view a, std::string_view b) {
     if (a.size() != b.size()) {
         return false;
     }
@@ -43,6 +51,31 @@ inline bool constant_time_equals(const std::string & a, const std::string & b) {
     }
     return diff == 0;
 }
+
+// Only this verifier may outlive a bind call. An explicitly empty key keeps
+// the listener's no-auth mode distinct from any configured key's digest.
+class LocalApiKeyVerifier {
+public:
+    LocalApiKeyVerifier() = default;
+    explicit LocalApiKeyVerifier(std::string_view key) {
+        if (!key.empty()) {
+            digest_ = q4::sha256_hex(key.data(), key.size());
+        }
+    }
+
+    bool empty() const { return digest_.empty(); }
+
+    bool matches(std::string_view presented) const {
+        return !empty() && constant_time_equals(digest_, q4::sha256_hex(presented.data(), presented.size()));
+    }
+
+    bool operator==(const LocalApiKeyVerifier & other) const {
+        return constant_time_equals(digest_, other.digest_);
+    }
+
+private:
+    std::string digest_;
+};
 
 inline std::string generate_internal_token() {
     uint8_t bytes[32] = {};
@@ -70,14 +103,16 @@ inline std::string generate_internal_token() {
     return out;
 }
 
-inline std::string to_lower_ascii(std::string s) {
+inline std::string to_lower_ascii(std::string_view text) {
+    std::string s(text);
     std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
         return static_cast<char>(std::tolower(c));
     });
     return s;
 }
 
-inline std::string find_header_ci(const std::map<std::string, std::string> & headers, const std::string & name_lower) {
+// Views borrow the request's headers for the duration of the auth check.
+inline std::string_view find_header_ci(const std::map<std::string, std::string> & headers, std::string_view name_lower) {
     for (const auto & [k, v] : headers) {
         if (to_lower_ascii(k) == name_lower) {
             return v;
@@ -86,8 +121,8 @@ inline std::string find_header_ci(const std::map<std::string, std::string> & hea
     return {};
 }
 
-inline std::string extract_bearer_or_api_key(const std::map<std::string, std::string> & headers) {
-    std::string raw = find_header_ci(headers, "authorization");
+inline std::string_view extract_bearer_or_api_key(const std::map<std::string, std::string> & headers) {
+    auto raw = find_header_ci(headers, "authorization");
     if (raw.empty()) {
         raw = find_header_ci(headers, "x-api-key");
     }
@@ -97,7 +132,7 @@ inline std::string extract_bearer_or_api_key(const std::map<std::string, std::st
     return raw;
 }
 
-inline bool is_loopback_host_header(const std::string & host_header) {
+inline bool is_loopback_host_header(std::string_view host_header) {
     if (host_header.empty()) {
         return false;
     }
@@ -200,11 +235,11 @@ inline bool is_loopback_remote_addr(const std::string & addr) {
 inline HttpRequestAuthVerdict classify_http_request_auth(
         const std::map<std::string, std::string> & headers,
         const std::string & remote_addr,
-        const std::string & user_api_key,
+        const LocalApiKeyVerifier & user_api_key,
         const std::string & internal_token,
         bool loopback_only) {
-    const std::string presented = extract_bearer_or_api_key(headers);
-    const std::string host_header = find_header_ci(headers, "host");
+    const auto presented = extract_bearer_or_api_key(headers);
+    const auto host_header = find_header_ci(headers, "host");
     const bool loopback_peer = is_loopback_remote_addr(remote_addr);
     const bool loopback_host = is_loopback_host_header(host_header);
 
@@ -217,12 +252,35 @@ inline HttpRequestAuthVerdict classify_http_request_auth(
     }
 
     if (!user_api_key.empty()) {
-        const bool matches_user = constant_time_equals(presented, user_api_key);
-        return {matches_user, false};
+        return {user_api_key.matches(presented), false};
     }
 
     const bool client_app = to_lower_ascii(find_header_ci(headers, "x-mobiinfer-client")) == "app";
     return {true, loopback_only && loopback_peer && client_app};
+}
+
+// Strict authentication gate for internal-app-only endpoints (e.g. /v1/internal/vision/prewarm).
+// Requires an explicit constant-time match against the per-runtime internal_token plus a loopback
+// peer/host — never falls back to X-MobiInfer-Client or empty user_api_key.
+inline bool is_authorized_internal_token_request(
+        const std::map<std::string, std::string> & headers,
+        const std::string & remote_addr,
+        const std::string & internal_token,
+        bool loopback_only) {
+    if (internal_token.empty()) {
+        return false;
+    }
+    const auto presented = extract_bearer_or_api_key(headers);
+    if (!constant_time_equals(presented, internal_token)) {
+        return false;
+    }
+    if (!is_loopback_remote_addr(remote_addr)) {
+        return false;
+    }
+    if (!loopback_only && !is_loopback_host_header(find_header_ci(headers, "host"))) {
+        return false;
+    }
+    return true;
 }
 
 inline std::string build_local_api_status_json(const LocalApiStatusSnapshot & snap) {
@@ -249,6 +307,11 @@ inline std::string build_local_api_status_json(const LocalApiStatusSnapshot & sn
             {"width", snap.moe_window_width},
             {"pressure_tier", snap.pressure_tier},
         }},
+        {"total_external_requests", snap.total_external_requests},
+        {"total_external_errors", snap.total_external_errors},
+        {"last_status_code", snap.last_status_code},
+        {"last_decode_tps", snap.last_decode_tps},
+        {"uptime_sec", snap.uptime_sec},
     };
     return payload.dump();
 }

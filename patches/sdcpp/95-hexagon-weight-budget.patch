@@ -1,0 +1,161 @@
+diff --git a/ggml/include/ggml-hexagon.h b/ggml/include/ggml-hexagon.h
+index 7bc744f..776b9c1 100644
+--- a/ggml/include/ggml-hexagon.h
++++ b/ggml/include/ggml-hexagon.h
+@@ -7,6 +7,9 @@
+ extern "C" {
+ #endif
+
++// Preferred grouping size for weight buffers. Other backend types return 0.
++GGML_BACKEND_API size_t ggml_backend_hexagon_weight_block_size(ggml_backend_buffer_type_t buft);
++
+ // backend API
+ GGML_BACKEND_API ggml_backend_t ggml_backend_hexagon_init(void);
+
+diff --git a/ggml/src/ggml-hexagon/ggml-hexagon-mem-policy.h b/ggml/src/ggml-hexagon/ggml-hexagon-mem-policy.h
+index 5f60d64..ffa0066 100644
+--- a/ggml/src/ggml-hexagon/ggml-hexagon-mem-policy.h
++++ b/ggml/src/ggml-hexagon/ggml-hexagon-mem-policy.h
+@@ -99,6 +99,10 @@ inline bool parse_mbuf_size(const std::string & token, bool allow_zero, size_t &
+         return false;
+     }
+
++    // strtod also accepts hexadecimal and exponential notation.
++    if (token.find_first_of("xXeEpP") != std::string::npos) {
++        return false;
++    }
+     errno = 0;
+     char * end = nullptr;
+     const double val = std::strtod(token.c_str(), &end);
+@@ -122,13 +126,13 @@ inline bool parse_mbuf_size(const std::string & token, bool allow_zero, size_t &
+
+     const double scaled = val * unit;
+     if (!std::isfinite(scaled) || scaled < 0.0 ||
+-        scaled > static_cast<double>(std::numeric_limits<size_t>::max())) {
++        scaled >= std::ldexp(1.0, std::numeric_limits<size_t>::digits)) {
+         return false;
+     }
+
+     const size_t bytes = static_cast<size_t>(scaled);
+     if (bytes == 0) {
+-        if (!allow_zero) {
++        if (!allow_zero || val != 0.0) {
+             return false;
+         }
+         out_bytes = 0;
+diff --git a/ggml/src/ggml-hexagon/ggml-hexagon.cpp b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+index 12b64a5..d2edbb4 100644
+--- a/ggml/src/ggml-hexagon/ggml-hexagon.cpp
++++ b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+@@ -2967,6 +2967,11 @@ static size_t ggml_backend_hexagon_buffer_type_get_max_size(ggml_backend_buffer_
+     GGML_UNUSED(buft);
+ }
+
++size_t ggml_backend_hexagon_weight_block_size(ggml_backend_buffer_type_t buft) {
++    return buft && buft->iface.get_max_size == ggml_backend_hexagon_buffer_type_get_max_size
++        ? opt_mbuf_static : 0;
++}
++
+ static bool ggml_backend_hexagon_buffer_type_is_host(ggml_backend_buffer_type_t buft) {
+     return false;
+     GGML_UNUSED(buft);
+diff --git a/src/model/te/llm.hpp b/src/model/te/llm.hpp
+index 5c40309..254c1f8 100644
+--- a/src/model/te/llm.hpp
++++ b/src/model/te/llm.hpp
+@@ -23,6 +23,9 @@
+
+ #include "core/ggml_extend.h"
+ #include "core/ggml_extend_backend.h"
++#ifdef GGML_USE_HEXAGON
++#include "ggml-hexagon.h"
++#endif
+ #include "core/ggml_runner.h"
+ #include "core/ggml_tensor_utils.h"
+ #include "core/util.h"
+@@ -2090,6 +2093,21 @@ namespace LLM {
+                 intermediate_outputs.push_back(x);
+             }
+
++            const char* stride_env = getenv("SD_TE_CUT_STRIDE");
++            const int requested = stride_env ? atoi(stride_env) : 0;
++            int cut_stride = requested > 0 ? requested : 8;
++#ifdef GGML_USE_HEXAGON
++            // Qwen3.5-9B Q4 needs ~3403 MiB for 24 layers including scratch.
++            // Respect smaller explicit strides and the effective (overridden) budget.
++            if (ggml_backend_is_hexagon(ctx->backend) && cut_stride > 12) {
++                size_t available = 0, total = 0;
++                ggml_backend_dev_memory(ggml_backend_get_device(ctx->backend), &available, &total);
++                if (total && total < 3584ULL * 1024 * 1024) {
++                    LOG_INFO("Hexagon TE cut stride %d -> 12 (budget %zu MiB)", cut_stride, total >> 20);
++                    cut_stride = 12;
++                }
++            }
++#endif
+             sd::ggml_graph_cut::mark_graph_cut(x, graph_cut_prefix + ".prelude", "x");
+             for (int i = 0; i < num_layers; i++) {
+                 auto block = std::dynamic_pointer_cast<TransformerBlock>(blocks["layers." + std::to_string(i)]);
+@@ -2101,20 +2119,9 @@ namespace LLM {
+                 if (return_all_hidden_states || out_layers.size() > 1) {
+                     x = ggml_cont(ctx->ggml_ctx, x);
+                 }
+-                // Cutting after every layer costs one host<->DSP round trip per cut and
+-                // re-stages that layer's weights, which dominates when the encoder is
+-                // smaller than the weights it holds: Qwen3.5-9B on v79 needed 14.9 s of
+-                // enqueue to do 0.8 s of DSP work over 34 segments. Only cut where a
+-                // tensor actually has to survive (an intermediate output), or every
+-                // SD_TE_CUT_STRIDE layers as a memory-pressure relief valve.
+                 const bool keep_intermediate = return_all_hidden_states ||
+                                                out_layers.count(i) > 0 ||
+                                                out_layers.count(i + 1) > 0;
+-                static const int cut_stride = [] {
+-                    const char* env = getenv("SD_TE_CUT_STRIDE");
+-                    const int   v   = env != nullptr ? atoi(env) : 0;
+-                    return v > 0 ? v : 8;
+-                }();
+                 if (keep_intermediate || ((i + 1) % cut_stride) == 0 || i + 1 == num_layers) {
+                     sd::ggml_graph_cut::mark_graph_cut(x, graph_cut_prefix + ".layers." + std::to_string(i), "x");
+                 }
+diff --git a/src/model_manager.cpp b/src/model_manager.cpp
+index 5ac2e20..92f7326 100644
+--- a/src/model_manager.cpp
++++ b/src/model_manager.cpp
+@@ -8,6 +8,9 @@
+ #include <unordered_set>
+
+ #include "core/ggml_extend_backend.h"
++#ifdef GGML_USE_HEXAGON
++#include "ggml-hexagon.h"
++#endif
+ #include "core/util.h"
+ #include "model/adapter/lora.hpp"
+
+@@ -923,6 +926,13 @@ bool ModelManager::alloc_params_buffers(const std::vector<TensorState*>& states,
+             max_size = MAX_RESIDENCY_BLOCK_BYTES;
+         }
+
++#ifdef GGML_USE_HEXAGON
++        // This path allocates blocks directly, bypassing ggml's alloc_buffer_n.
++        const size_t weight_limit = ggml_backend_hexagon_weight_block_size(params_buft);
++        if (weight_limit && (!max_size || weight_limit < max_size)) {
++            max_size = weight_limit;
++        }
++#endif
+         auto alloc_chunk = [&](const std::vector<TensorState*>& chunk, size_t chunk_size) -> bool {
+             if (chunk.empty() || chunk_size == 0) {
+                 return true;
+@@ -979,7 +989,13 @@ bool ModelManager::alloc_params_buffers(const std::vector<TensorState*>& states,
+             size_t tensor_size  = GGML_PAD(ggml_backend_buft_get_alloc_size(params_buft, tensor), alignment);
+             // Some backends, e.g. Vulkan, report a preferred chunk size here rather than a
+             // hard per-tensor allocation limit. Oversized tensors are allocated alone.
+-            if (!chunk.empty() && max_size > 0 && chunk_size + tensor_size > max_size) {
++#ifdef GGML_USE_HEXAGON
++            if (weight_limit && tensor_size > weight_limit) {
++                LOG_VERBOSE("Hexagon weight '%s' needs %.2f MiB alone (grouping target %.2f MiB)",
++                            ggml_get_name(tensor), tensor_size / 1048576.0, weight_limit / 1048576.0);
++            }
++#endif
++            if (!chunk.empty() && max_size > 0 && tensor_size > max_size - std::min(max_size, chunk_size)) {
+                 if (!alloc_chunk(chunk, chunk_size)) {
+                     return false;
+                 }

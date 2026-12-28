@@ -1,0 +1,52 @@
+name: Static Guards CI
+
+on:
+  pull_request:
+    branches: [dev, main]
+  push:
+    branches: [dev, main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: static-guards-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  static-guards:
+    name: Code, JNI & Resource Guards
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Run static guard and APK packaging unit tests
+        run: python3 -B -m unittest discover -s scripts/ci -p 'test_*.py' -v
+
+      - name: Run repo invariants and diff-ratchet guards
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          BASE_SHA=""
+          if [[ "$EVENT_NAME" == "pull_request" && -n "$PR_BASE_SHA" ]] && git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null; then
+            BASE_SHA="$PR_BASE_SHA"
+          elif [[ -n "$PUSH_BEFORE_SHA" && "$PUSH_BEFORE_SHA" != "0000000000000000000000000000000000000000" ]] && git cat-file -e "${PUSH_BEFORE_SHA}^{commit}" 2>/dev/null; then
+            BASE_SHA="$PUSH_BEFORE_SHA"
+          elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+            BASE_SHA="HEAD~1"
+          fi
+          if [[ -n "$BASE_SHA" ]]; then
+            echo "Running static guards with --base $BASE_SHA"
+            python3 -B scripts/ci/check-static-guards.py --base "$BASE_SHA"
+          else
+            echo "Running repo-wide static guards (no parent base commit)"
+            python3 -B scripts/ci/check-static-guards.py
+          fi

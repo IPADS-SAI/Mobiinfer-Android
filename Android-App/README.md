@@ -62,22 +62,58 @@ Pre-built APKs are published in the [Releases](https://github.com/IPADS-SAI/Mobi
 
 Full step-by-step (including manual sideloading, CLI usage, performance figures, and troubleshooting) is in **[../DEPLOY.md](../DEPLOY.md)**.
 
+### Chat Local API key
+
+Enter an API key in **Local API Server** and tap **Start**. The app saves it on this device using Android Keystore encryption. The saved key is excluded from backups. Leave the field empty to reuse it after a restart. Changing LAN access keeps the same key.
+
+To replace the key, stop the server, enter a new key and tap **Start**. The × clears any new text first. With the field empty, × removes the saved key. Starting with no saved key and an empty field allows unauthenticated requests. If a key cannot be saved or read, startup is blocked.
+
+## Run a Linux command
+
+On Android 8 or later, open **Model Configuration → Language Model → Runtime & Connectivity → Linux Terminal**.
+The terminal is off by default. Turn it on to download Alpine Linux (4.05 MB). Keep the screen open while it installs. No model or root access is required.
+After installation you can work offline. Turning the switch off stops the current command and keeps the environment and your files.
+Enter a command such as `cat /etc/alpine-release` or `printf 'one\ntwo\n' | grep two`, tap **Run**, and review the permissions prompt.
+
+Each run starts a fresh, non-interactive shell in `/workspace`. Files there persist across runs, while `cd` and environment changes apply only to the current command.
+Use **Stop** to cancel. Commands also stop after 60 seconds or when you leave the screen.
+Commands can contain up to 16 KiB of UTF-8 text. The terminal shows the first 64 KiB of combined output and the exit code.
+**Clear output** leaves files intact.
+
+**Only run commands you trust.** The shell has the app’s Android permissions, including network access and access to app data such as chats, settings, and model files.
+### Let the chat Agent use the terminal
+
+After installation, turn on **Allow Agent to use the terminal**. It starts off. In the app chat, ask a tool-capable model to run `pwd` or read `/etc/alpine-release`. The `linux_shell` tool shares your manual terminal’s workspace. Review each command and allow or deny it. The model gets the exit status and up to 4,000 characters of output. The app keeps its existing three-round, three-calls-per-round, 45-second tool budget. Stop the reply to cancel a running command.
+
+Tap the tool label above a reply to see each call, its status and duration. If a local command fails, the app displays its exit code or a timeout. The label only appears in the live chat. It disappears when you reload the conversation. A statement in the reply alone cannot confirm execution. The base image includes BusyBox and `apk`. It does not ship with Python, Bash or Git.
+
+**Danger mode · Allow all commands** skips individual approvals for Linux commands in every in-app chat after a separate confirmation. Web pages and files can contain instructions that mislead the model. Use this mode only for trusted tasks. It ends when the app process exits. Turning off either parent switch stops the Agent command and revokes automatic approval. Turning the terminal back on never re-enables Agent access. The local HTTP API does not expose this tool.
+
 ## Build from source
 
-Requirements: Android Studio (Giraffe+), Android SDK + NDK `27.0.12077973`, CMake `3.22.1`, and the Hexagon SDK `6.6.0.0` (tools `19.0.07`).
+Requirements: Android Studio (Giraffe+), Android SDK + NDK `27.0.12077973`, CMake `4.1.2` (SDK), Python 3.9+, and the Hexagon SDK (`HEXAGON_SDK_ROOT` / `HEXAGON_TOOLS_ROOT`).
+
+The first APK build downloads three pinned Linux Terminal inputs. See [Linux Terminal build and offline cache](MobiInfer-Android/tools/linux-shell/README.md) for versions, notices and offline setup.
+
+Initialize the image-engine submodule (and its pinned nested `ggml`) before building with text-to-image enabled:
 
 ```bash
+git submodule sync -- third_party/stable-diffusion.cpp
+git submodule update --init --checkout -- third_party/stable-diffusion.cpp
+git -C third_party/stable-diffusion.cpp submodule sync -- ggml
+git -C third_party/stable-diffusion.cpp submodule update --init --checkout -- ggml
+
 # from Android-App/MobiInfer-Android
-export HEXAGON_SDK_ROOT=/path/to/hexagon-sdk-6.6.0.0/6.6.0.0
-export HEXAGON_TOOLS_ROOT=$HEXAGON_SDK_ROOT/tools/HEXAGON_Tools/19.0.07
+export HEXAGON_SDK_ROOT=/path/to/hexagon-sdk/6.7.0.0
+export HEXAGON_TOOLS_ROOT=$HEXAGON_SDK_ROOT/tools/HEXAGON_Tools/21.0.04
 ./gradlew :app:assembleDebug
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
-The inference engine lives at the top of the enclosing repository and is reached directly by relative path — there is **no** `llama.cpp-omni` submodule or symlink here, and no `git submodule update` is needed.
+The chat/MoE inference engine lives at the top of the enclosing repository and is reached directly by relative path (`-DLLAMA_SRC`). Only the image engine (`third_party/stable-diffusion.cpp` and its nested `ggml`) uses git submodules; Android builds replay `patches/sdcpp/` into an isolated copy under `app/build/imagegen-source/` via `tools/imagegen/prepare-sdcpp` without modifying the submodule checkout. Pass `-PskipImageGen=1` to skip compiling imagegen during chat/MoE-only Debug builds.
 
 - Application ID / package: **`com.mobiinfer.demo`**
-- Native library: `libmobiinfer.so` (host-side Hexagon driver + `libggml-htp-v73/v75/v79/v81.so` DSP skeletons; use `-PhtpSkels=v79` to build only the selected version)
+- Native libraries: `libmobiinfer.so` (chat/MoE host driver + `libggml-htp-v*.so` DSP skeletons; use `-PhtpSkels=v79` to select versions) and `libimagegen.so` + `libstable-diffusion.so` (`libggml-htp-img-v73/v75/v79/v81/v85.so` DSP skeletons)
 
 ## Repository layout
 

@@ -2,6 +2,7 @@
 
 #include "server-task.h"
 
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <mutex>
@@ -14,6 +15,7 @@ struct server_queue {
 private:
     int id = 0;
     bool running  = false;
+    bool terminated = false;
     bool sleeping = false;
     bool req_stop_sleeping = false;
     bool req_wakeup = false;
@@ -57,8 +59,17 @@ public:
         return sleeping;
     }
 
+    bool is_terminated() {
+        std::unique_lock<std::mutex> lock(mutex_tasks);
+        return terminated;
+    }
+
     // end the start_loop routine
     void terminate();
+
+    // end the start_loop routine when the caller already holds mutex_tasks
+    // (e.g., inside on_sleeping_state callbacks invoked by start_loop)
+    void terminate_locked();
 
     // wake an idle start_loop iteration so update_slots() runs on the worker thread
     void wakeup();
@@ -87,6 +98,11 @@ public:
     size_t queue_tasks_deferred_size() {
         std::unique_lock<std::mutex> lock(mutex_tasks);
         return queue_tasks_deferred.size();
+    }
+
+    bool has_pending_tasks() {
+        std::unique_lock<std::mutex> lock(mutex_tasks);
+        return !queue_tasks.empty() || !queue_tasks_deferred.empty();
     }
 
     //
@@ -127,6 +143,7 @@ private:
 struct server_response {
 private:
     bool running = true;
+    uint64_t wakeup_gen = 0;
 
     // for keeping track of all tasks waiting for the result
     std::unordered_set<int> waiting_task_ids;
@@ -153,14 +170,29 @@ public:
     server_task_result_ptr recv(const std::unordered_set<int> & id_tasks);
 
     // same as recv(), but have timeout in seconds
-    // if timeout is reached, nullptr is returned
-    server_task_result_ptr recv_with_timeout(const std::unordered_set<int> & id_tasks, int timeout);
+    // if timeout is reached or wakeup_gen advances past *expected_wakeup_gen, nullptr is returned
+    server_task_result_ptr recv_with_timeout(
+        const std::unordered_set<int> & id_tasks,
+        int timeout,
+        const uint64_t * expected_wakeup_gen = nullptr);
+
+    // Keep one deadline across notifications for other requests and stop polls.
+    server_task_result_ptr recv_until(
+        const std::unordered_set<int> & id_tasks,
+        std::chrono::steady_clock::time_point deadline,
+        const uint64_t * expected_wakeup_gen);
 
     // single-task version of recv()
     server_task_result_ptr recv(int id_task);
 
     // Send a new result to a waiting id_task
     void send(server_task_result_ptr && result);
+
+    // snapshot current wakeup generation before evaluating should_stop() to avoid lost wakeups
+    uint64_t get_wakeup_gen();
+
+    // wake all waiting recv_with_timeout() callers so they can re-check should_stop() immediately
+    void wakeup();
 
     // terminate the waiting loop
     void terminate();
@@ -199,9 +231,9 @@ struct server_response_reader {
     void post_tasks(std::vector<server_task> && tasks, bool front = false);
     bool has_next() const;
 
-    // return nullptr if should_stop() is true before receiving a result
+    // Return nullptr if should_stop() is true or a positive wait limit expires.
     // note: if one error is received, it will stop further processing and return error result
-    server_task_result_ptr next(const std::function<bool()> & should_stop);
+    server_task_result_ptr next(const std::function<bool()> & should_stop, int max_wait_seconds = 0);
 
     struct batch_response {
         bool is_terminated = false; // if true, indicates that processing was stopped before all results were received

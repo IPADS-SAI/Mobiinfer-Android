@@ -7,6 +7,7 @@
 // or llama_context::synchronize), and settled exactly once in submission order.
 
 #include "ggml.h"
+#include "llama-moe-adaptive-prefetch.h"
 
 #include <array>
 #include <cstddef>
@@ -39,16 +40,11 @@ struct step_history {
 };
 
 struct step_runtime_state {
-    uint32_t decode_layers         = 0;
-    uint32_t unique                = 0;
-    uint32_t misses                = 0;
-    uint32_t pf_used               = 0;
-    int32_t  prefill_rows          = 0;
-    int32_t  cleared_decode_layers = 0;
-    uint32_t residency_num         = 0;
-    uint32_t residency_den         = 0;
-    uint64_t pf_published_end      = 0;
-    bool     touched               = false;
+    adaptive_step_telemetry telemetry = {};
+    uint32_t residency_num            = 0;
+    uint32_t residency_den            = 0;
+    uint64_t pf_published_end         = 0;
+    bool     touched                  = false;
     step_history history;
 };
 

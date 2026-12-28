@@ -49,6 +49,7 @@ public:
 
     void clear(bool data) override;
     size_t trim() override;
+    bool reserve(uint32_t min_cells) override;
     void set_sync_cb(sync_cb_t cb) override;
     uint32_t get_used_cells_max_p1() const override;
     uint32_t get_n_kv_alloc() const override;
@@ -67,6 +68,10 @@ public:
     uint64_t clear_generation() const override;
 
     // state write/load
+
+    bool state_needs_shift(llama_seq_id seq_id, llama_state_seq_flags flags) const override {
+        return kv_mla->state_needs_shift(seq_id, flags) || kv_lid->state_needs_shift(seq_id, flags);
+    }
 
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) override;

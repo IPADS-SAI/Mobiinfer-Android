@@ -48,13 +48,14 @@ struct server_runtime_config {
     int32_t  slots_debug            = 0;     // LLAMA_SERVER_SLOTS_DEBUG
     bool     spec_probe             = false; // LLAMA_SPEC_PROBE
     bool     profile_target         = false; // LLAMA_PROFILE_TARGET
+    bool     q4_greedy_argmax       = false; // LLAMA_Q4_GREEDY_ARGMAX (exact "1" only)
     bool     q4_rs_rows_probe       = false; // LLAMA_Q4_RS_ROWS
     bool     q4_rs_replacement_step = false; // LLAMA_Q4_RS_REPLACEMENT_STEP
 
     // ── server-context.cpp: speculative / prefill / multimodal controls ──────
     uint32_t draft_max_ctx          = k_default_draft_max_ctx; // LLAMA_DRAFT_MAX_CTX
     bool     media_embd_batch       = false; // MB_MEDIA_EMBD_BATCH
-    int32_t  moe_prefill_warm_rows  = 0;     // LLAMA_MOE_PREFILL_WARM_ROWS ([0, 256])
+    int32_t  moe_prefill_warm_rows  = 0;     // LLAMA_MOE_PREFILL_WARM_ROWS ([0, 1024])
     int32_t  decode_checkpoint_step = 0;     // LLAMA_SERVER_DECODE_CHECKPOINT_STEP (0 or [8, 256])
     float    moe_shrunk_draft_pmin  = 0.0f;  // LLAMA_MOE_SHRUNK_DRAFT_PMIN (0=unset, else (0, 1])
     int32_t  moe_shrunk_draft_nmax  = 0;     // LLAMA_MOE_SHRUNK_DRAFT_NMAX (0=unset, else >0)
@@ -107,6 +108,7 @@ struct server_runtime_config {
         cfg.slots_debug            = parse_int32_exact(get("LLAMA_SERVER_SLOTS_DEBUG"), 0);
         cfg.spec_probe             = parse_nonzero_flag(get("LLAMA_SPEC_PROBE"), false);
         cfg.profile_target         = parse_exact_one(get("LLAMA_PROFILE_TARGET"));
+        cfg.q4_greedy_argmax       = parse_exact_one(get("LLAMA_Q4_GREEDY_ARGMAX"));
         cfg.q4_rs_rows_probe       = parse_leading_one(get("LLAMA_Q4_RS_ROWS"));
         cfg.q4_rs_replacement_step = parse_leading_one(get("LLAMA_Q4_RS_REPLACEMENT_STEP"));
 
@@ -118,7 +120,7 @@ struct server_runtime_config {
         cfg.media_embd_batch = parse_nonzero_flag(get("MB_MEDIA_EMBD_BATCH"), false);
         {
             const int32_t warm = parse_int32_exact(get("LLAMA_MOE_PREFILL_WARM_ROWS"), 0);
-            cfg.moe_prefill_warm_rows = std::clamp<int32_t>(warm, 0, 256);
+            cfg.moe_prefill_warm_rows = std::clamp<int32_t>(warm, 0, 1024);
         }
         {
             const int32_t step = parse_int32_exact(get("LLAMA_SERVER_DECODE_CHECKPOINT_STEP"), 0);
@@ -208,6 +210,9 @@ struct server_runtime_config {
         }
         if (profile_target) {
             append("profile_target=1");
+        }
+        if (q4_greedy_argmax) {
+            append("q4_greedy_argmax=1");
         }
         if (q4_rs_rows_probe) {
             append("q4_rs_rows=1");

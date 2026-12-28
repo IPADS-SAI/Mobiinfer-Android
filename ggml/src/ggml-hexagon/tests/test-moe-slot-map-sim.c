@@ -1,12 +1,13 @@
 // Hexagon simulator (hexagon-sim -mv81) verification for:
 //   1. op_get_rows() scalar I32 L1/L2 fast-path in ggml/src/ggml-hexagon/htp/get-rows-ops.c
-//   2. htp_moe_map_slots_i16() / htp_moe_map_slots_i32_all_resident() in htp-moe-slot-map.h
+//   2. htp_moe_map_slots_i16() in htp-moe-slot-map.h
 // Verifies bit-exact parity, OOB handling, DMA fallback parity, and measures v81 pcycles.
 
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <hexagon_standalone.h>
 
 #include "ggml-common.h"
 #include "htp-ops.h"
@@ -61,7 +62,6 @@ static void init_tensor_i32(struct htp_tensor * t, void * ptr, uint32_t ne0, uin
 }
 
 int main(void) {
-    static uint8_t vtcm[256 * 1024] __attribute__((aligned(128)));
     static int32_t table32[256]     __attribute__((aligned(128)));
     static int16_t table16[256]     __attribute__((aligned(128)));
     static int32_t idx_buf[300]     __attribute__((aligned(128)));
@@ -69,8 +69,12 @@ int main(void) {
 
     struct htp_context ctx;
     memset(&ctx, 0, sizeof(ctx));
-    ctx.vtcm_base = vtcm;
-    ctx.vtcm_size = sizeof(vtcm);
+    // The 280-index gather can use HVX vgather, which needs mapped VTCM.
+    const uint64_t vtcm_pa = ((uint64_t) __rdcfg(__vtcm_base)) << 16;
+    const uint32_t vtcm_va = (uint32_t) vtcm_pa;
+    add_translation_extended(1, (void *) (uintptr_t) vtcm_va, vtcm_pa, PAGE_4M, 7, 6, 0, 0, 3);
+    ctx.vtcm_base = (uint8_t *) (uintptr_t) vtcm_va;
+    ctx.vtcm_size = 256u * 1024u;
     ctx.n_hvx     = 8;
     ctx.n_hvx_div = init_fastdiv_values(8);
     ctx.mdev.count = 1;

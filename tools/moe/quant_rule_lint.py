@@ -172,6 +172,11 @@ _GGML_TYPE_ROWS = [
     (40, "NVFP4", 64, 36),
     (41, "Q1_0", 128, 18),
     (42, "Q2_0", 64, 18),
+    (43, "IQ2_NL", 32, 10),
+    (44, "IQ3_NL", 32, 14),
+    (45, "IQ2_NL_G16", 16, 5),
+    (46, "IQ3_NL_G16", 16, 7),
+    (47, "IQ5_NL_G16", 16, 11),
 ]
 
 GGML_TYPES: dict[int, GGMLType] = {
@@ -193,6 +198,11 @@ _FALLBACK_TO: dict[str, str] = {
     "IQ3_S": "IQ4_NL",
     "IQ4_XS": "IQ4_NL",
     "Q2_0": "Q4_0",
+    "IQ2_NL": "Q4_0",
+    "IQ3_NL": "Q4_0",
+    "IQ2_NL_G16": "Q4_0",
+    "IQ3_NL_G16": "Q4_0",
+    "IQ5_NL_G16": "Q4_0",
     "Q2_K": "Q4_0",
     "Q3_K": "Q4_0",
     "TQ1_0": "Q4_0",
@@ -462,7 +472,7 @@ def parse_gguf_header(path: str | os.PathLike[str]) -> GGUFHeader:
             if type_id not in GGML_TYPES:
                 raise LintError(
                     f"tensor '{name}' uses unknown ggml_type id {type_id} "
-                    "(this build knows ids 0..42 with gaps for removed types)"
+                    "(this build knows ids 0..47 with gaps for removed types)"
                 )
             offset = _read_u64(f, file_size, f"offset for tensor '{name}'")
             tensors.append(TensorInfo(name, n_dims, dims, type_id, offset))

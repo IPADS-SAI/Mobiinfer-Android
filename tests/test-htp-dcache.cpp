@@ -8,6 +8,8 @@
 #include <cstdio>
 #include <cstring>
 #include <initializer_list>
+#include <random>
+#include <unordered_set>
 
 static int failures = 0;
 
@@ -328,6 +330,157 @@ static void test_dcache_scope_set_rows_dst() {
     CHECK(htp_dcache_scope_set_rows_dst(&src0, &src1, idx_last, &dst, &scoped) == -1);
 }
 
+static void test_dcache_sorted_multi_output_overflow() {
+    // Regression: when dirty_ranges is full (HTP_MAX_DIRTY_RANGES) and a multi-output op
+    // (e.g. MUL_MAT_NX) has dsts[0] overlapping slot 0 and dsts[1] disjoint, flushing MUST
+    // happen BEFORE inserting dsts[0]/dsts[1] so neither output is evicted/dropped prior
+    // to execute_op().
+    struct htp_dirty_range ranges[HTP_MAX_DIRTY_RANGES];
+    uint32_t n_dirty = 0;
+
+    for (uint32_t i = 0; i < HTP_MAX_DIRTY_RANGES; ++i) {
+        const uint32_t addr = 0x10000000u + i * 0x10000u;
+        CHECK(htp_dcache_ranges_merge_into_sorted(ranges, &n_dirty, HTP_MAX_DIRTY_RANGES, addr, addr + 0x1000u));
+    }
+    CHECK(n_dirty == HTP_MAX_DIRTY_RANGES);
+
+    struct htp_tensor t0 {}, t1 {};
+    t0.data = 0x10000080ULL; t0.size = 1024; // overlaps ranges[0]
+    t1.data = 0x50000000ULL; t1.size = 16;   // disjoint new range (e.g. hc_inject)
+    const struct htp_tensor * dsts[2] = { &t0, &t1 };
+
+    struct htp_dirty_range adds[HTP_DCACHE_MAX_BATCH_TENSORS];
+    const uint32_t n_adds = htp_dcache_prepare_tensor_adds(dsts, 2, adds);
+    CHECK(n_adds == 2u);
+    CHECK(htp_dcache_ranges_need_flush(ranges, n_dirty, HTP_MAX_DIRTY_RANGES, adds, n_adds));
+
+    // Simulate pre-insert flush -> reset -> insert all current-op outputs
+    n_dirty = 0;
+    for (uint32_t i = 0; i < n_adds; ++i) {
+        CHECK(htp_dcache_ranges_merge_into_sorted(ranges, &n_dirty, HTP_MAX_DIRTY_RANGES, adds[i].start, adds[i].end));
+    }
+    CHECK(n_dirty == 2u);
+
+    // Both t0 and t1 MUST be reported dirty by overlap collection
+    struct htp_dirty_range ov[HTP_MAX_DIRTY_RANGES];
+    uint64_t tot = 0;
+    const struct htp_tensor * q0[1] = { &t0 };
+    const struct htp_tensor * q1[1] = { &t1 };
+    CHECK(htp_dcache_collect_overlaps_sorted(ranges, n_dirty, q0, 1, ov, &tot) == 1u && tot == 1024u);
+    CHECK(htp_dcache_collect_overlaps_sorted(ranges, n_dirty, q1, 1, ov, &tot) == 1u && tot == 64u);
+}
+
+static void test_dcache_sorted_differential_fuzz() {
+    // 50,000-op differential fuzz across 300 disjoint buffers (exceeds HTP_MAX_DIRTY_RANGES=256)
+    // with 1..4 outputs and 1..6 inputs per op, verifying exact cache-line coverage,
+    // strict sorted/non-adjacent invariants, and sorted-vs-legacy overlap equivalence.
+    constexpr uint32_t kCap = 16u; // small cap stresses overflow & interior splits heavily
+    struct htp_dirty_range ranges[HTP_MAX_DIRTY_RANGES];
+    std::memset(ranges, 0, sizeof(ranges));
+    uint32_t n_dirty = 0;
+    std::unordered_set<uint32_t> model;
+    std::mt19937 rng(42);
+
+    auto check_invariants = [&]() {
+        CHECK(n_dirty <= kCap);
+        for (uint32_t i = 0; i < n_dirty; ++i) {
+            CHECK(ranges[i].start > 0u && ranges[i].start < ranges[i].end);
+            CHECK((ranges[i].start & (HEX_DCACHE_LINE_SIZE - 1u)) == 0u);
+            CHECK((ranges[i].end   & (HEX_DCACHE_LINE_SIZE - 1u)) == 0u);
+            if (i + 1u < n_dirty) {
+                CHECK(ranges[i].end < ranges[i + 1u].start);
+            }
+        }
+        for (uint32_t line : model) {
+            bool covered = false;
+            for (uint32_t i = 0; i < n_dirty; ++i) {
+                if (ranges[i].start <= line && line < ranges[i].end) {
+                    covered = true;
+                    break;
+                }
+            }
+            CHECK(covered);
+            if (!covered) return;
+        }
+    };
+
+    const uint32_t offsets[4] = { 0u, 32u, 64u, 128u };
+    const uint32_t sizes[5]   = { 16u, 64u, 128u, 512u, 2048u };
+
+    for (uint32_t step = 0; step < 50000u && failures == 0; ++step) {
+        const uint32_t n_src = 1u + (rng() % 5u);
+        const uint32_t n_dst = 1u + (rng() % 4u);
+        struct htp_tensor src_t[6] {};
+        struct htp_tensor dst_t[4] {};
+        const struct htp_tensor * src_p[6];
+        const struct htp_tensor * dst_p[4];
+
+        for (uint32_t i = 0; i < n_src; ++i) {
+            src_t[i].data = 0x20000000ULL + (rng() % 40u) * 0x4000ULL + offsets[rng() % 4u];
+            src_t[i].size = sizes[rng() % 5u];
+            src_p[i] = &src_t[i];
+        }
+        for (uint32_t i = 0; i < n_dst; ++i) {
+            dst_t[i].data = 0x20000000ULL + (rng() % 40u) * 0x4000ULL + offsets[rng() % 4u];
+            dst_t[i].size = sizes[rng() % 5u];
+            dst_p[i] = &dst_t[i];
+        }
+
+        auto do_flush = [&](const struct htp_tensor * const * ts, uint32_t nt) {
+            struct htp_dirty_range ov_s[HTP_MAX_DIRTY_RANGES];
+            uint64_t tot_s = 0;
+            const uint32_t ns = htp_dcache_collect_overlaps_sorted(ranges, n_dirty, ts, nt, ov_s, &tot_s);
+
+            if ((step & 63u) == 0u) {
+                struct htp_dirty_range legacy[HTP_MAX_DIRTY_RANGES];
+                std::memset(legacy, 0, sizeof(legacy));
+                std::memcpy(legacy, ranges, (size_t) n_dirty * sizeof(ranges[0]));
+                struct htp_dirty_range ov_l[HTP_MAX_DIRTY_RANGES];
+                uint64_t tot_l = 0;
+                const uint32_t nl = htp_dcache_collect_overlaps(legacy, ts, nt, ov_l, &tot_l);
+                CHECK(ns == nl && tot_s == tot_l);
+            }
+
+            if (tot_s > HTP_DCACHE_FLUSH_ALL_THRESHOLD) {
+                model.clear();
+                n_dirty = 0;
+            } else {
+                for (uint32_t i = 0; i < ns; ++i) {
+                    for (uint32_t l = ov_s[i].start; l < ov_s[i].end; l += HEX_DCACHE_LINE_SIZE) {
+                        model.erase(l);
+                    }
+                    htp_dcache_ranges_clean(ranges, &n_dirty, kCap, ov_s[i].start, ov_s[i].end);
+                }
+            }
+            for (uint32_t i = 0; i < nt; ++i) {
+                uint32_t s = 0, e = 0;
+                if (htp_dcache_tensor_range(ts[i], &s, &e)) {
+                    for (uint32_t l = s; l < e; l += HEX_DCACHE_LINE_SIZE) {
+                        CHECK(model.count(l) == 0u);
+                    }
+                }
+            }
+        };
+
+        do_flush(src_p, n_src);
+        do_flush(dst_p, n_dst);
+
+        struct htp_dirty_range adds[HTP_DCACHE_MAX_BATCH_TENSORS];
+        const uint32_t n_adds = htp_dcache_prepare_tensor_adds(dst_p, n_dst, adds);
+        if (htp_dcache_ranges_need_flush(ranges, n_dirty, kCap, adds, n_adds)) {
+            model.clear();
+            n_dirty = 0;
+        }
+        for (uint32_t i = 0; i < n_adds; ++i) {
+            CHECK(htp_dcache_ranges_merge_into_sorted(ranges, &n_dirty, kCap, adds[i].start, adds[i].end));
+            for (uint32_t l = adds[i].start; l < adds[i].end; l += HEX_DCACHE_LINE_SIZE) {
+                model.insert(l);
+            }
+        }
+        check_invariants();
+    }
+}
+
 int main() {
     test_dcache_constants();
     test_dcache_line_range_regression();
@@ -335,6 +488,8 @@ int main() {
     test_dcache_tensor_range();
     test_dcache_collect_overlaps();
     test_dcache_scope_set_rows_dst();
+    test_dcache_sorted_multi_output_overflow();
+    test_dcache_sorted_differential_fuzz();
 
     std::fprintf(stderr, "HTP-DCACHE %s\n", failures == 0 ? "PASS" : "FAIL");
     return failures == 0 ? 0 : 1;

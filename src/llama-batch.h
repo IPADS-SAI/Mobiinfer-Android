@@ -60,12 +60,17 @@ struct llama_ubatch {
         std::vector<llama_seq_id>   seq_id_unq;
         std::vector<int32_t>        seq_idx;
         std::vector<int8_t>         output;
+        std::vector<int8_t>         sampling;    // explicit requests when embeddings expanded output
 
         std::vector<llama_seq_id> seq_id_data;
     };
 
     // the llama_ubatch pointers above point to this data if set. otherwise - point to external non-owning data
     std::shared_ptr<data_t> data;
+
+    bool wants_sampling(uint32_t i) const {
+        return output[i] && (!data || data->sampling.empty() || data->sampling[i]);
+    }
 
     // optional single-sequence speculative tree verify topology (0 = inactive, 1..8 = active)
     uint8_t n_tree_nodes   = 0;
@@ -88,6 +93,7 @@ public:
             bool output_all);
 
     const llama_batch & get_batch() const;
+    bool has_coupled_sequences() const { return has_cpl; }
 
     uint32_t get_n_tokens()  const;
     uint32_t get_n_outputs() const;
@@ -151,6 +157,7 @@ private:
     std::vector<llama_seq_id>   seq_id_unq;
     std::vector<int32_t>        seq_idx;
     std::vector<int8_t>         output;
+    const int8_t *              sampling = nullptr;
 
     using pos_set_t = std::set<llama_pos>;
     using seq_cpl_t = std::vector<bool>;

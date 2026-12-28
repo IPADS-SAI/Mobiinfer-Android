@@ -271,6 +271,46 @@ static void test_kvsnap_sha256_and_fingerprint() {
           "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
     CHECK(mobiinfer::kvsnap_sha256_hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq") ==
           "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+    CHECK(mobiinfer::kvsnap_sha256_hex(
+              "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmno"
+              "ijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu") ==
+          "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1");
+    {
+        // NIST FIPS 180-4 1,000,000 x 'a' vector (exercises multi-block streaming path)
+        std::string million_a(1000000, 'a');
+        CHECK(mobiinfer::kvsnap_sha256_hex(million_a) ==
+              "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
+
+        // Multi-MiB unaligned file vs in-memory hash parity + empty file + directory rejection
+        TempDirGuard sha_tmp("test-kvsnap-sha256");
+        const std::string empty_path = sha_tmp.path + "/empty.bin";
+        { std::ofstream ofs(empty_path, std::ios::binary | std::ios::trunc); }
+        uint64_t empty_sz = 999;
+        CHECK(mobiinfer::kvsnap_sha256_file(empty_path, &empty_sz) ==
+              "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+        CHECK(empty_sz == 0);
+        CHECK(mobiinfer::kvsnap_sha256_file(sha_tmp.path).empty());
+
+        const size_t multi_len = 2 * 1024 * 1024 + 137; // > 1 MiB read buffer + odd tail
+        std::vector<uint8_t> payload(multi_len + 3);
+        for (size_t i = 0; i < payload.size(); ++i) {
+            payload[i] = static_cast<uint8_t>((i * 131u + 17u) & 0xffu);
+        }
+        // Test unaligned pointer (offset +3) vs file hashing
+        const std::string mem_digest = mobiinfer::kvsnap_sha256_hex(payload.data() + 3, multi_len);
+        // Independent reference for this exact payload, including its +3 offset.
+        CHECK(mem_digest == "cc7795deb5e4455d1d612c7718185ee53e1d82211303e30572d3c25d3579b11e");
+        const std::string big_path = sha_tmp.path + "/multi.kvsnap";
+        {
+            std::ofstream ofs(big_path, std::ios::binary | std::ios::trunc);
+            ofs.write(reinterpret_cast<const char *>(payload.data() + 3),
+                      static_cast<std::streamsize>(multi_len));
+        }
+        uint64_t file_sz = 0;
+        const std::string file_digest = mobiinfer::kvsnap_sha256_file(big_path, &file_sz);
+        CHECK(file_sz == multi_len);
+        CHECK(file_digest == mem_digest);
+    }
 
     mobiinfer::KvSnapFingerprint base{};
     base.model_path = "/models/qwen4.gguf";
@@ -308,6 +348,8 @@ static void test_kvsnap_sha256_and_fingerprint() {
     diff_check([](auto & f) { f.kv_type_k = "q8_0"; }, "kv_type_k");
     diff_check([](auto & f) { f.kv_type_v = "q8_0"; }, "kv_type_v");
     diff_check([](auto & f) { f.kv_paged = true; }, "kv_paged");
+    diff_check([](auto & f) { f.attn_rot_k = 256; }, "attn_rot_k");
+    diff_check([](auto & f) { f.attn_rot_v = 64; }, "attn_rot_v");
     diff_check([](auto & f) { f.system_prompt += " "; }, "system_prompt");
     diff_check([](auto & f) { f.chat_template_hash = mobiinfer::kvsnap_sha256_hex("tmpl-v2"); }, "chat_template_hash");
 
@@ -635,9 +677,7 @@ static void test_hybrid_gdn_kvsnap_e2e_parity() {
     // 4. IDLE_EVICT after SLOT_RESTORE must auto-restore cleanly with exact parity
     CHECK(esc.slot_erase());
     REQUIRE(esc.slot_restore(entry.snap_path, rest_toks, rest_bytes), "second SLOT_RESTORE failed");
-    llama_context * ctx = esc.srv.get_llama_context();
-    REQUIRE(ctx != nullptr, "get_llama_context returned null");
-    const size_t evicted_bytes = llama_context_kv_flash_offload(ctx, /*idle_full_evict=*/true);
+    const size_t evicted_bytes = esc.srv.kv_flash_offload(/*idle_full_evict=*/true);
     CHECK(evicted_bytes > 0);
     const auto post_evict = esc.complete(full_prompt, 12, /*cache_prompt=*/true);
     REQUIRE(post_evict.ok, "post-IDLE_EVICT completion failed");

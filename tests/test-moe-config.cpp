@@ -94,10 +94,6 @@ static void test_prefetch_merge_contract() {
         return out;
     };
 
-    EXPECT_INT(pm::parse_mode(nullptr), 0);
-    EXPECT_INT(pm::parse_mode("2"), 2);
-    EXPECT_INT(pm::parse_mode("9"), 2);
-
     const auto empty = pm::plan_batch({}, 2, 4, true);
     EXPECT_TRUE(empty.units.empty());
 
@@ -773,6 +769,12 @@ int main() {
     test_prefetch_merge_contract();
     test_opbuf_stats_contract();
     test_adaptive_prefill_io_contract();
+
+    // Explicit LLAMA_MOE_OWNERSHIP_GROUP=0 vs unset on 32-bit Hexagon VMEM (dma64=0).
+    EXPECT_INT(config::resolve_default_ownership_group(false, 0, 40, true),  1);
+    EXPECT_INT(config::resolve_default_ownership_group(false, 0, 40, false), 40);
+    EXPECT_INT(config::resolve_default_ownership_group(true,  0, 40, true),  40);
+    EXPECT_INT(config::resolve_default_ownership_group(true,  4, 40, true),  4);
 
     if (failures) {
         std::printf("%d check(s) FAILED\n", failures);

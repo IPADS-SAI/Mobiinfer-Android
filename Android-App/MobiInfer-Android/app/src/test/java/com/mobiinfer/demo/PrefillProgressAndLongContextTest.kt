@@ -1,5 +1,6 @@
 package com.mobiinfer.demo
 
+import java.util.Locale
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -13,9 +14,11 @@ class PrefillProgressAndLongContextTest {
         val modelsById = ModelInfo.AVAILABLE_MODELS.associateBy { it.id }
 
         val ultraLongIds = listOf(
-            "qwen4-35b-a3b-q2k",
-            "qwen4-35b-a3b",
-            "qwen4-35b-a3b-q40",
+            "qwen4-35b-a3b-iq2-nl-g16",
+            "qwen4-35b-a3b-mix23",
+            "qwen4-35b-a3b-iq3-nl-g16",
+            "qwen4-35b-a3b-iq4-nl",
+            "qwen4-35b-a3b-iq5-nl-g16",
             "qwen35-35b-a3b",
             "qwen35-35b-a3b-q2k",
             "qwen35-35b-a3b-q3km"
@@ -23,6 +26,21 @@ class PrefillProgressAndLongContextTest {
         for (id in ultraLongIds) {
             val m = requireNotNull(modelsById[id]) { "Missing model $id" }
             assertTrue("$id should be hybrid GDN", m.isHybridGdn)
+            assertTrue("$id should unlock ultra-long 128K context", m.supportsUltraLongContext)
+            assertEquals("$id should support 128K context", 131072, m.maxContextSize)
+            assertEquals(
+                listOf(4096, 8192, 16384, 32768, 65536, 131072),
+                PrefillProgress.contextPresetsFor(m.maxContextSize)
+            )
+        }
+
+        val mc5UltraLongIds = listOf(
+            "minicpm5-15b-a2.5b-q3k-compact",
+            "minicpm5-15b-a2.5b-q40"
+        )
+        for (id in mc5UltraLongIds) {
+            val m = requireNotNull(modelsById[id]) { "Missing model $id" }
+            assertFalse("$id is all-attention, not hybrid GDN", m.isHybridGdn)
             assertTrue("$id should unlock ultra-long 128K context", m.supportsUltraLongContext)
             assertEquals("$id should support 128K context", 131072, m.maxContextSize)
             assertEquals(
@@ -72,7 +90,8 @@ class PrefillProgressAndLongContextTest {
         // Q8_0 + paged KV thresholds
         assertFalse(PrefillProgress.usesQ8KvCache(1024))
         assertFalse(PrefillProgress.usesQ8KvCache(4096))
-        assertFalse(PrefillProgress.usesQ8KvCache(8192))
+        assertFalse(PrefillProgress.usesQ8KvCache(7168))
+        assertTrue(PrefillProgress.usesQ8KvCache(8192))
         assertTrue(PrefillProgress.usesQ8KvCache(9216))
         assertTrue(PrefillProgress.usesQ8KvCache(16384))
         assertTrue(PrefillProgress.usesQ8KvCache(32768))
@@ -120,13 +139,26 @@ class PrefillProgressAndLongContextTest {
         assertEquals(kv64k, PrefillProgress.estimatedUltraLongPeakKvMb(65536, "qwen4-35b-a3b-q2k"))
         assertEquals(kv128k, PrefillProgress.estimatedUltraLongPeakKvMb(131072, "qwen4-35b-a3b"))
         assertEquals(kv128k, PrefillProgress.estimatedUltraLongPeakKvMb(131072, "qwen4-35b-a3b-q40"))
+
+        // MiniCPM5-15B-A2.5B peak KV estimate (28 full-attn layers * 544 B/tok = 15,232 B/tok):
+        // ~952 MiB @ 64K, ~1904 MiB @ 128K
+        assertEquals(952, PrefillProgress.estimatedMiniCpm5PeakKvMb(65536))
+        assertEquals(1904, PrefillProgress.estimatedMiniCpm5PeakKvMb(131072))
+        assertEquals(952, PrefillProgress.estimatedUltraLongPeakKvMb(65536, "minicpm5-15b-a2.5b-q3k-compact"))
+        assertEquals(1904, PrefillProgress.estimatedUltraLongPeakKvMb(131072, "minicpm5-15b-a2.5b-q40"))
     }
 
     @Test
     fun qwen4UnlocksExperimental1mStreamingWhileQwen35Stays128kAndRamTiersGateSafely() {
         val modelsById = ModelInfo.AVAILABLE_MODELS.associateBy { it.id }
 
-        val qwen4Ids = listOf("qwen4-35b-a3b-q2k", "qwen4-35b-a3b", "qwen4-35b-a3b-q40")
+        val qwen4Ids = listOf(
+            "qwen4-35b-a3b-iq2-nl-g16",
+            "qwen4-35b-a3b-mix23",
+            "qwen4-35b-a3b-iq3-nl-g16",
+            "qwen4-35b-a3b-iq4-nl",
+            "qwen4-35b-a3b-iq5-nl-g16",
+        )
         for (id in qwen4Ids) {
             val m = requireNotNull(modelsById[id]) { "Missing model $id" }
             assertTrue("$id should unlock streaming 1M context", ModelPrefsStore.supportsStreamingMillionContext(m))
@@ -154,6 +186,8 @@ class PrefillProgressAndLongContextTest {
             "qwen35-35b-a3b",
             "qwen35-35b-a3b-q2k",
             "qwen35-35b-a3b-q3km",
+            "minicpm5-15b-a2.5b-q3k-compact",
+            "minicpm5-15b-a2.5b-q40",
             "sage-a1.5",
             "q2k-full",
             "minicpm-v-4_7",
@@ -190,6 +224,47 @@ class PrefillProgressAndLongContextTest {
     }
 
     @Test
+    fun lowVmemDeviceCapsContextSafelyAndDisablesPagedQ8KvHeuristics() {
+        val modelsById = ModelInfo.AVAILABLE_MODELS.associateBy { it.id }
+
+        // Hybrid GDN Qwen4 / Qwen3.5 unlock up to 32K on low_vmem (v73/v75), preventing 128K-1M OOM.
+        for (id in listOf(
+            "qwen4-35b-a3b-iq2-nl-g16",
+            "qwen4-35b-a3b-mix23",
+            "qwen4-35b-a3b-iq3-nl-g16",
+            "qwen4-35b-a3b-iq4-nl",
+            "qwen4-35b-a3b-iq5-nl-g16",
+            "qwen35-35b-a3b",
+            "qwen35-35b-a3b-q2k",
+        )) {
+            val m = requireNotNull(modelsById[id]) { "Missing model $id" }
+            assertEquals(32_768, ModelPrefsStore.effectiveMaxContextSizeFor(m, 16_000L, lowVmem = true))
+            assertEquals(32_768, ModelPrefsStore.effectiveMaxContextSizeFor(m, 12_000L, lowVmem = true))
+            assertEquals(32_768, ModelPrefsStore.effectiveMaxContextSizeFor(m, 8_000L, lowVmem = true))
+        }
+
+        // All-attention MoE (MiniCPM5, Qwen3-30B) cap at 16K on >= 12 GB and 8K on < 12 GB.
+        for (id in listOf("minicpm5-15b-a2.5b-q3k-compact", "minicpm5-15b-a2.5b-q40", "qwen3-30b-a3b")) {
+            val m = requireNotNull(modelsById[id]) { "Missing model $id" }
+            assertEquals(16_384, ModelPrefsStore.effectiveMaxContextSizeFor(m, 16_000L, lowVmem = true))
+            assertEquals(16_384, ModelPrefsStore.effectiveMaxContextSizeFor(m, 12_000L, lowVmem = true))
+            assertEquals(8_192, ModelPrefsStore.effectiveMaxContextSizeFor(m, 8_000L, lowVmem = true))
+        }
+
+        // MiniCPM-V-4.7 stays capped at 4K; dense models on low_vmem Hexagon cap at 2K (TIGHT_VMEM_CONTEXT_SIZE).
+        assertEquals(4_096, ModelPrefsStore.effectiveMaxContextSizeFor(requireNotNull(modelsById["minicpm-v-4_7"]), 16_000L, lowVmem = true))
+        assertEquals(2_048, ModelPrefsStore.effectiveMaxContextSizeFor(requireNotNull(modelsById["qwen3-vl-4b-instruct"]), 16_000L, lowVmem = true))
+        assertEquals(2_048, PrefillProgress.alignContextSize(ModelPrefsStore.DEFAULT_CONTEXT_SIZE, ModelPrefsStore.MIN_CONTEXT_SIZE, 2_048, ModelPrefsStore.CONTEXT_SIZE_STEP))
+
+        // Low-VMEM never enables paged KV or Q8_0 KV heuristics.
+        assertFalse(PrefillProgress.usesPagedKvCache(16_384, lowVmem = true))
+        assertFalse(PrefillProgress.usesPagedKvCache(32_768, lowVmem = true))
+        assertFalse(PrefillProgress.usesQ8KvCache(8_192, lowVmem = true))
+        assertFalse(PrefillProgress.usesQ8KvCache(16_384, lowVmem = true))
+        assertFalse(PrefillProgress.usesQ8KvCache(32_768, lowVmem = true))
+    }
+
+    @Test
     fun shortFastPromptSuppressesNoisyProgressIndicator() {
         val p = PrefillProgress(processed = 32, total = 64, cached = 0, elapsedMs = 80L)
         assertFalse(p.shouldDisplay())
@@ -204,12 +279,12 @@ class PrefillProgressAndLongContextTest {
     fun slowShortPromptDisplaysOnceElapsedThresholdReached() {
         val p = PrefillProgress(processed = 64, total = 128, cached = 0, elapsedMs = 640L)
         assertTrue(p.shouldDisplay())
-        assertEquals(100, p.tokensPerSecond)
+        assertEquals(100.0, p.tokensPerSecond)
         val label = p.formatLabel(
             formatWithRate = { cur, tot, rate -> "Reading prompt… $cur / $tot ($rate tok/s)" },
             formatWithoutRate = { cur, tot -> "Reading prompt… $cur / $tot" }
         )
-        assertEquals("Reading prompt… 64 / 128 (100 tok/s)", label)
+        assertEquals("Reading prompt… 64 / 128 (100.0 tok/s)", label)
     }
 
     @Test
@@ -226,11 +301,13 @@ class PrefillProgressAndLongContextTest {
         )
 
         val mid = PrefillProgress(processed = 2048, total = 3072, cached = 0, elapsedMs = 4267L)
-        assertEquals(480, mid.tokensPerSecond)
+        assertEquals(480.0, requireNotNull(mid.tokensPerSecond), 0.1)
         assertEquals(
-            "Reading prompt… 2048 / 3072 (480 tok/s)",
+            "Reading prompt… 2048 / 3072 (480.0 tok/s)",
             mid.formatLabel(
-                formatWithRate = { cur, tot, rate -> "Reading prompt… $cur / $tot ($rate tok/s)" },
+                formatWithRate = { cur, tot, rate ->
+                    String.format(Locale.US, "Reading prompt… %d / %d (%.1f tok/s)", cur, tot, rate)
+                },
                 formatWithoutRate = { cur, tot -> "Reading prompt… $cur / $tot" }
             )
         )
@@ -242,14 +319,22 @@ class PrefillProgressAndLongContextTest {
         val p = PrefillProgress(processed = 3072, total = 4096, cached = 2048, elapsedMs = 2000L)
         assertEquals(1024, p.evaluatedNew)
         assertEquals(2048, p.totalNew)
-        assertEquals(512, p.tokensPerSecond)
+        assertEquals(512.0, p.tokensPerSecond)
         assertEquals(
-            "Reading prompt… 3072 / 4096 (512 tok/s)",
+            "Reading prompt… 3072 / 4096 (512.0 tok/s)",
             p.formatLabel(
                 formatWithRate = { cur, tot, rate -> "Reading prompt… $cur / $tot ($rate tok/s)" },
                 formatWithoutRate = { cur, tot -> "Reading prompt… $cur / $tot" }
             )
         )
+    }
+
+    @Test
+    fun rateAppearsAfterUncachedTokensAndKeepsFractionalPrecision() {
+        val resumed = PrefillProgress(processed = 240, total = 540, cached = 240, elapsedMs = 500L)
+        assertNull(resumed.tokensPerSecond)
+        assertEquals(0.8, resumed.copy(processed = 242, elapsedMs = 2500L).tokensPerSecond)
+        assertEquals(1.5, resumed.copy(processed = 246, elapsedMs = 4000L).tokensPerSecond)
     }
 
     @Test

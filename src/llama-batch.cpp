@@ -73,20 +73,20 @@ bool llama_batch_allocr::init(
         }
     }
 
-    if (batch.seq_id) {
-        for (int32_t i = 0; i < batch.n_tokens; ++i) {
-            for (int32_t s = 0; s < batch.n_seq_id[i]; ++s) {
-                if (batch.seq_id && (batch.seq_id[i][s] < 0 || batch.seq_id[i][s] >= (llama_seq_id) n_seq_max)) {
-                    LLAMA_LOG_ERROR("%s: invalid seq_id[%d][%d] = %d >= %d\n", __func__, i, s, batch.seq_id[i][s], (llama_seq_id) n_seq_max);
-                    return false;
-                }
-            }
-        }
-    }
-
     //
     // auto-generate missing fields
     //
+
+    const bool seq_id_was_missing = batch.seq_id == nullptr;
+    if (seq_id_was_missing && batch.n_seq_id) {
+        for (int32_t i = 0; i < batch.n_tokens; ++i) {
+            if (batch.n_seq_id[i] != 1) {
+                LLAMA_LOG_ERROR("%s: n_seq_id[%d] = %d requires seq_id[%d]\n",
+                        __func__, i, batch.n_seq_id[i], i);
+                return false;
+            }
+        }
+    }
 
     if (!batch.n_seq_id) {
         n_seq_id.resize(batch.n_tokens);
@@ -103,6 +103,23 @@ bool llama_batch_allocr::init(
             seq_id[i] = seq_id_0.data();
         }
         batch.seq_id = seq_id.data();
+    }
+
+    for (int32_t i = 0; i < batch.n_tokens; ++i) {
+        if (batch.n_seq_id[i] <= 0 || (uint32_t) batch.n_seq_id[i] > n_seq_max) {
+            LLAMA_LOG_ERROR("%s: invalid n_seq_id[%d] = %d\n", __func__, i, batch.n_seq_id[i]);
+            return false;
+        }
+        if (batch.seq_id[i] == nullptr) {
+            LLAMA_LOG_ERROR("%s: seq_id[%d] is null for n_seq_id = %d\n", __func__, i, batch.n_seq_id[i]);
+            return false;
+        }
+        for (int32_t s = 0; s < batch.n_seq_id[i]; ++s) {
+            if (batch.seq_id[i][s] < 0 || batch.seq_id[i][s] >= (llama_seq_id) n_seq_max) {
+                LLAMA_LOG_ERROR("%s: invalid seq_id[%d][%d] = %d >= %d\n", __func__, i, s, batch.seq_id[i][s], (llama_seq_id) n_seq_max);
+                return false;
+            }
+        }
     }
 
     if (!batch.pos) {
@@ -158,6 +175,8 @@ bool llama_batch_allocr::init(
         if (warn) {
             LLAMA_LOG_WARN("%s: embeddings required but some input tokens were not marked as outputs -> overriding\n", __func__);
 
+            // Keep the caller's sampling requests separate from the expanded embedding rows.
+            sampling = batch.logits;
             output.resize(batch.n_tokens, true);
             batch.logits = output.data();
         }
@@ -305,6 +324,8 @@ bool llama_batch_allocr::init(
             }
         }
     } else {
+        const bool allow_pos_gap = memory && memory->get_allow_pos_gap();
+
         for (uint32_t s = 0; s < n_seq_max; ++s) {
             if (seq_pos[s].empty()) {
                 continue;
@@ -315,7 +336,11 @@ bool llama_batch_allocr::init(
             if (p0 >= 0) {
                 bool ok = true;
 
-                if (seq_pos_min(s) != p0 + 1) {
+                if (allow_pos_gap) {
+                    if (seq_pos_min(s) <= p0) {
+                        ok = false;
+                    }
+                } else if (seq_pos_min(s) != p0 + 1) {
                     ok = false;
                 }
 
@@ -324,14 +349,15 @@ bool llama_batch_allocr::init(
                             "%s: the tokens of sequence %d in the input batch have inconsistent sequence positions:\n"
                             " - the last position stored in the memory module of the context (i.e. the KV cache) for sequence %d is X = %d\n"
                             " - the tokens for sequence %d in the input batch have a starting position of Y = %d\n"
-                            " it is required that the sequence positions remain consecutive: Y = X + 1\n",
-                            __func__, s, s, p0, s, seq_pos_min(s));
+                            " it is required that the sequence positions remain %s\n",
+                            __func__, s, s, p0, s, seq_pos_min(s),
+                            allow_pos_gap ? "strictly increasing: X < Y" : "consecutive: Y = X + 1");
 
                     return false;
                 }
             }
 
-            if (seq_pos_max(s) - seq_pos_min(s) + 1 > (int) seq_pos[s].size()) {
+            if (!allow_pos_gap && seq_pos_max(s) - seq_pos_min(s) + 1 > (int) seq_pos[s].size()) {
                 LLAMA_LOG_ERROR("%s: sequence %d positions are not continuous\n", __func__, s);
                 return false;
             }
@@ -680,6 +706,7 @@ void llama_batch_allocr::clear() {
     seq_id    .clear();
     seq_id_unq.clear();
     output    .clear();
+    sampling = nullptr;
 
     for (auto & cur : seq_pos) {
         cur.clear();
@@ -719,6 +746,9 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
     udata->seq_id_unq.resize(0);
     udata->seq_idx   .resize(LLAMA_MAX_SEQ, -1);
     udata->output    .resize(n_tokens);
+    if (sampling) {
+        udata->sampling.resize(n_tokens);
+    }
 
     udata->seq_id_data.reserve(n_tokens);
 
@@ -744,6 +774,9 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
 
         udata->n_seq_id[i] = batch.n_seq_id[idxs[i]];
         udata->output[i]   = batch.logits[idxs[i]];
+        if (sampling) {
+            udata->sampling[i] = sampling[idxs[i]];
+        }
 
         for (int s = 0; s < udata->n_seq_id[i]; ++s) {
             const llama_seq_id seq_id = batch.seq_id[idxs[i]][s];

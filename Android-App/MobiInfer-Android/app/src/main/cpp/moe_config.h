@@ -1,19 +1,35 @@
 #pragma once
 
 #include "android_env_guard.h"
+#include "hexagon_arch.h"
+#if __has_include("common/ram_tier.h")
+#include "common/ram_tier.h"
+#elif __has_include("../../../../../../common/ram_tier.h")
+#include "../../../../../../common/ram_tier.h"
+#else
+#error "ram_tier.h is required"
+#endif
 
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <fstream>
 #include <limits>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace mobiinfer {
+
+// Rounding FP32 recurrent state to FP16 can change the next greedy token
+// when a conversation resumes after an idle eviction.
+inline void apply_idle_snapshot_default(ScopedEnvGuard & guard) {
+    guard.set_if_unset("LLAMA_KV_OFFLOAD_IDLE_COMPACT", "0");
+}
 
 inline constexpr int default_prefill_prefetch_all_rows = 512;
 
@@ -26,7 +42,8 @@ inline void apply_prefetch_all_rows(ScopedEnvGuard & guard, int rows) {
 }
 
 inline void apply_prefetch_all_rows(int rows) {
-    setenv("LLAMA_MOE_PREFILL_PREFETCH_ALL_ROWS", std::to_string(rows).c_str(), 1);
+    const std::string val = std::to_string(rows);
+    android_set_or_unset_env("LLAMA_MOE_PREFILL_PREFETCH_ALL_ROWS", true, val.c_str());
 }
 
 // Default 40-layer non-uniform decode window profile for Qwen4-35B-A3B Q2_K 16GB+
@@ -103,10 +120,10 @@ inline bool apply_layer_windows(ScopedEnvGuard & guard, const std::string & widt
 
 inline bool apply_layer_windows(const std::string & widths, bool chunk_paging) {
     if (widths.empty() || chunk_paging) {
-        unsetenv("LLAMA_MOE_LAYER_WINDOWS");
+        android_set_or_unset_env("LLAMA_MOE_LAYER_WINDOWS", false, nullptr);
         return false;
     }
-    setenv("LLAMA_MOE_LAYER_WINDOWS", widths.c_str(), 1);
+    android_set_or_unset_env("LLAMA_MOE_LAYER_WINDOWS", true, widths.c_str());
     return true;
 }
 
@@ -119,8 +136,67 @@ inline void reset_vision_layer_windows(ScopedEnvGuard & guard, bool custom) {
 
 inline void reset_vision_layer_windows(bool custom) {
     if (!custom) {
-        unsetenv("LLAMA_MOE_LAYER_WINDOWS");
+        android_set_or_unset_env("LLAMA_MOE_LAYER_WINDOWS", false, nullptr);
     }
+}
+
+// GSQ-RCO Q3_K uses mixed expert sizes. Its 254 MiB first layer falls
+// below the legacy Q2_K threshold despite the package being Q3_K.
+inline bool is_qwen4_gsq_q3k(const std::string & path) {
+    return path.find("/qwen4-35b-a3b-gsq-rco-q3k/") != std::string::npos;
+}
+
+// Hexagon v81 devices running the standard GSQ-RCO Q3_K package need
+// conservative sync scope and draft depth to avoid DSP queue stalls.
+inline bool use_gsq_v81_profile(bool gsq_q3k, HexagonHtpArch arch) {
+    return gsq_q3k && arch == HexagonHtpArch::V81;
+}
+
+inline bool use_gsq_v81_profile(bool gsq_q3k, int htp_arch) {
+    return use_gsq_v81_profile(gsq_q3k, hexagon_htp_arch_from_version(htp_arch));
+}
+
+// Backwards-compatible wrapper resolving SoC model strings through the
+// unified Hexagon HTP arch helper.
+inline bool use_gsq_sm8850_profile(bool gsq_q3k, std::string_view soc) {
+    return use_gsq_v81_profile(gsq_q3k, detect_hexagon_htp_arch(0, soc));
+}
+
+// Tested 16 GB Hexagon v81 elastic Q2_K profile (11200 MB budget, 4K ctx)
+// uses prefetch=8 by default unless overridden in runtime config.
+inline bool use_v81_16g_q2k_prefetch_profile(
+        bool qwen4_q2k_16g, bool is_16g_device, bool chunk_paging_on,
+        int memory_budget_mb, int context_size, int htp_arch) {
+    return qwen4_q2k_16g && is_16g_device && chunk_paging_on &&
+           memory_budget_mb == 11200 && context_size == 4096 &&
+           hexagon_htp_arch_from_version(htp_arch) == HexagonHtpArch::V81;
+}
+
+// Scope 3 skips split synchronization on narrow target graphs. On Hexagon v81
+// with GSQ-RCO Q3_K this can corrupt later replies during DFlash verification.
+// Scope 0 waits at backend boundaries while keeping each split batched.
+inline void apply_qwen4_target_sync_default(ScopedEnvGuard & guard, bool gsq_v81) {
+    guard.set_if_unset("LLAMA_Q4_TARGET_SYNC_SCOPE", gsq_v81 ? "0" : "3");
+}
+
+inline int64_t effective_avg_layer_bytes(
+        int64_t layer0_bytes,
+        int64_t total_expert_bytes,
+        int     n_active_layers) {
+    if (total_expert_bytes > 0 && n_active_layers > 0) {
+        return total_expert_bytes / n_active_layers;
+    }
+    return layer0_bytes;
+}
+
+inline bool use_q2k_layer_defaults(
+        int64_t layer0_bytes,
+        bool    gsq_q3k,
+        int64_t total_expert_bytes = 0,
+        int     n_active_layers    = 0) {
+    const int64_t avg_bytes = effective_avg_layer_bytes(
+            layer0_bytes, total_expert_bytes, n_active_layers);
+    return !gsq_q3k && avg_bytes > 0 && avg_bytes < 300LL * 1024 * 1024;
 }
 
 // Default speculative draft length (n_max) and confidence early-stop threshold (p_min)
@@ -130,39 +206,72 @@ inline void reset_vision_layer_windows(bool custom) {
 //   - Qwen3.5 DSpark (qwen35-les-hexagon.gguf): n_max=5 + p_min=0.35 beats n_max=3 on both
 //     full window (27.63 vs 26.68 t/s) and W=48 shrunk window (+21.8% vs old DFlash).
 //   - Sage-A1.5 DSpark (sage-a1.5-les-hexagon.gguf): n_max=5, p_min=0.0.
+//   - MiniCPM5-15B-A2.5B DSpark (minicpm5-les-hexagon.gguf): n_max=5, p_min=0.30 with adaptive
+//     speculative decoding enabled (n_base=5, n_max_cap=7, p_min_ext=0.45 on >= 10 GB full-resident
+//     budgets where FRID runs 8-row verify at 1-split with K=4x40 base=3; n_base=4, n_max_cap=4
+//     on 8-9.9 GB budgets; n_base=3, n_max_cap=3 below 8 GB so top-16 chunk paging always keeps
+//     base_chunks < K with K=4 fused SLAB_NX).
 //   - MiniCPM-V-4.7 (also arch=qwen35moe): stays on fallback_draft (3) and p_min=0.0.
 struct DraftDefaultsInput {
     bool is_dflash = false;
     bool is_dspark = false;
     bool qwen4 = false;
     bool qwen35 = false;
+    bool minicpm5 = false;
     bool sage = false;
     bool is_q2k_layer = false;
     int  cache_slots = 0;
     int  fallback_draft = 3;
+    bool is_dspine = false;
+    int  dspine_block_size = 0;
 };
 
+// DRAFT_DSPINE keeps fused HC group norm (2): mode 1 (/q4_nf) disables
+// 80 HTP DSV4_HC_POST + RMS_NORM + MUL fusions (~7% prefill/decode regression).
+inline int default_hc_group_norm(const DraftDefaultsInput & in) {
+    return in.is_dflash && in.qwen4 && in.is_q2k_layer ? 1 : 2;
+}
+
 inline int default_draft_n_max(const DraftDefaultsInput & in) {
-    if (in.is_dflash) {
-        return in.qwen4 ? (in.is_q2k_layer ? 5 : 3) : 5;
+    if (in.is_dspine) {
+        const int bs = in.dspine_block_size >= 2 ? in.dspine_block_size : 8;
+        return std::min(bs - 1, 6);
     }
-    if (in.is_dspark && (in.sage || in.qwen35)) {
+    if (in.is_dflash) {
+        return in.qwen4 ? (in.is_q2k_layer ? 6 : 3) : 5;
+    }
+    if (in.is_dspark && (in.sage || in.qwen35 || in.minicpm5)) {
         return 5;
     }
     return in.fallback_draft;
 }
 
 inline float default_draft_p_min(const DraftDefaultsInput & in) {
+    if (in.is_dspine) {
+        // DSpine manages per-step confidence cutoff via its own conf_cfg.
+        return 0.0f;
+    }
     if (in.is_dspark && in.qwen35) {
         return 0.35f;
     }
+    if (in.is_dspark && in.minicpm5) {
+        return 0.30f;
+    }
     if (in.is_dflash && in.qwen4 && in.cache_slots > 0) {
-        if (!in.is_q2k_layer && in.cache_slots <= 140) {
-            return 0.30f;
+        if (!in.is_q2k_layer) {
+            return in.cache_slots <= 140 ? 0.30f : 0.0f;
         }
+        // Wide Q2_K windows (>= 128 slots, 96-98%+ hit rate) keep p_min=0.0 so
+        // cumulative-product truncation never clips DFlash2 n_max=6 prematurely
+        // (io_adapt throttles k dynamically if real UFS misses occur). Retain
+        // moderate static protection only for tighter windows (<= 64: 0.20, 65..127: 0.10).
         if (in.cache_slots <= 64) {
             return 0.20f;
         }
+        if (in.cache_slots < 128) {
+            return 0.10f;
+        }
+        return 0.0f;
     }
     return 0.0f;
 }
@@ -181,16 +290,30 @@ inline float resolve_draft_p_min(float cfg_draft_p_min, float auto_p_min) {
 //     snapshots stay enabled. Sub-7 GB budgets stay at n_base=3 / n_max_cap=3.
 //   - Qwen3.5 Q2_K DSpark (>= 9 GB): starts at n_base=5, expands to n_max_cap=7 on high-confidence
 //     streaks (verify_rows=8 <= WINDOW_MAX_ROWS=8) with p_min_ext=0.45.
-//   - Qwen4 Q2_K DFlash2 (full budget, W~172): static n_max=5, p_min=0.00 is already Pareto-optimal
-//     (7-row verify adds MoE cost on zh_fib and prose p_min pruning loses accepted tokens on zh_qa),
-//     so adaptive length stays opt-in via LLAMA_SPEC_ADAPTIVE=1 while keeping fused/deferred process
-//     and multi-slot graph caching enabled.
-inline bool default_adaptive_draft_enabled(const DraftDefaultsInput & in) {
-    return (in.is_dflash && in.qwen4 && !in.is_q2k_layer) || (in.is_dspark && in.qwen35);
+//   - Qwen4 Q2_K DFlash2 defaults to six drafts. I/O-aware depth control can
+//     still shorten individual steps independently of LLAMA_SPEC_ADAPTIVE.
+inline bool default_adaptive_draft_enabled(const DraftDefaultsInput & in, bool gsq_v81 = false) {
+    if (in.is_dspine) {
+        return false;
+    }
+    // Wider speculative verification repeatedly caused DSP queue error 0x27
+    // on Hexagon v81 with GSQ-RCO. Use the Q3_K three-draft default there unless
+    // the caller explicitly selects a draft depth or adaptive mode.
+    return (in.is_dflash && in.qwen4 && !in.is_q2k_layer && !gsq_v81) ||
+           (in.is_dspark && (in.qwen35 || in.minicpm5));
 }
 
 inline int default_adaptive_draft_n_base(const DraftDefaultsInput & in, int budget_mb) {
     const int base = default_draft_n_max(in);
+    if (in.is_dspark && in.minicpm5) {
+        if (budget_mb >= 10000) {
+            return 5;
+        }
+        if (budget_mb >= 8000) {
+            return 4;
+        }
+        return 3;
+    }
     if (budget_mb >= 7000 && in.is_dflash && in.qwen4 && !in.is_q2k_layer) {
         // On 12 GB+ Q3_K (where p_min=0.30 already prunes uncertain tails per step),
         // starting at n_base=5 lets code/JSON/tables hit n=5..6 immediately while prose contracts to 3.
@@ -201,6 +324,20 @@ inline int default_adaptive_draft_n_base(const DraftDefaultsInput & in, int budg
 
 inline int default_adaptive_draft_n_max_cap(const DraftDefaultsInput & in, int budget_mb) {
     const int base = default_draft_n_max(in);
+    if (in.is_dspark && in.minicpm5) {
+        // Top-16 MoE requires base_chunks < K with K=4 fused SLAB_NX:
+        // >= 10 GB yields full-resident W=160 (K=4 x 40, base=3 < 4), where FRID executes
+        // 8-row verify (n_max_cap=7, matching DSpark's trained block_size=7) in 1-split bypass
+        // while keeping 1 shrinkable chunk and clamping shrunk non-FRID fallback to 7 rows;
+        // 8-9.9 GB fits K=4 with base <= 3 at n_max_cap=4; < 8 GB stays at n_max_cap=3.
+        if (budget_mb >= 10000) {
+            return 7;
+        }
+        if (budget_mb >= 8000) {
+            return 4;
+        }
+        return 3;
+    }
     if (budget_mb >= 7000 && in.is_dflash && in.qwen4 && !in.is_q2k_layer) {
         return std::max(base, 6);
     }
@@ -220,7 +357,7 @@ inline float default_adaptive_draft_p_min_ext(const DraftDefaultsInput & in) {
     if (in.is_dflash && in.qwen4) {
         return in.is_q2k_layer ? 0.55f : 0.25f;
     }
-    if (in.is_dspark && in.qwen35) {
+    if (in.is_dspark && (in.qwen35 || in.minicpm5)) {
         return 0.45f;
     }
     return -1.0f;
@@ -242,7 +379,7 @@ inline bool default_spec_ddtree_enabled(const DraftDefaultsInput & in, bool low_
 // Resolve DDTree total verify rows m (1 root + m-1 draft nodes).
 // Explicit runtime.json override [2, 8] wins; otherwise bind to draft_n_max + 1
 // clamped to [2, 6] so Q3_K/Q4_K narrow drafts (n_max=3 -> RS=3 -> m=4) satisfy
-// can_use_single_seq_tree() while Q2_K (n_max=5 -> RS=5 -> m=6) matches verify_rows=6.
+// can_use_single_seq_tree() while Q2_K keeps the six-row tree cap.
 inline int resolve_spec_ddtree_max_rows(int cfg_rows, int draft_n_max) {
     if (cfg_rows >= 2 && cfg_rows <= 8) {
         return cfg_rows;
@@ -253,11 +390,104 @@ inline int resolve_spec_ddtree_max_rows(int cfg_rows, int draft_n_max) {
     return draft_n_max + 1;
 }
 
+// Resolve effective target verify rows for MoE chunk geometry and
+// LLAMA_MOE_WINDOW_MAX_ROWS. When DDTree is enabled, take the max of
+// (draft_n_max + 1) and ddtree_effective_max_rows so tree verify batches never
+// exceed LLAMA_MOE_WINDOW_MAX_ROWS and spill into the cold bank.
+inline int resolve_effective_verify_rows(
+        int  draft_n_max,
+        bool ddtree_enabled,
+        int  ddtree_effective_max_rows) {
+    if (draft_n_max <= 0) {
+        return 1;
+    }
+    int rows = draft_n_max + 1;
+    if (ddtree_enabled) {
+        rows = std::max(rows, ddtree_effective_max_rows);
+    }
+    return std::clamp(rows, 1, 8);
+}
+
 // Chunk paging requires all three MoE expert tensor families to share one HTP buffer
 // type (src/llama-moe-slot.cpp); dual-HTP layer splitting (e.g. SM8750 HTP0+HTP1)
 // splits layers across two buffer types and must fall back to standard dynamic window.
 inline bool supports_chunk_paging(bool arch_supports_elastic, int n_htp) {
     return arch_supports_elastic && n_htp <= 1;
+}
+
+struct ChunkWatermarks {
+    int32_t shrink_low_mb = 0;
+    int32_t grow_high_mb  = 0;
+};
+
+// RAM-tiered default chunk_paging memory-pressure watermarks (MiB of host MemAvailable).
+// Keeps MemAvailable safely above Android OEM lmkd & ZRAM swap-storm floors across all
+// context lengths (4K / 13K / 128K / 256K-1M), while giving 16 GB devices a tighter
+// 350 MiB hysteresis band (1200 / 1550 MiB) so larger quants (e.g. Q4_0 16K) keep a
+// wider resident decode window without sacrificing ZRAM protection.
+inline ChunkWatermarks resolve_default_chunk_watermarks(
+        int64_t phys_ram_bytes, bool kv_streaming, bool reserve_q3k_prefill = false) {
+    ChunkWatermarks wm{};
+    if (reserve_q3k_prefill && !kv_streaming &&
+        phys_ram_bytes >= static_cast<int64_t>(kRamTier16GbBytes) &&
+        phys_ram_bytes < static_cast<int64_t>(kRamTier24GbBytes)) {
+        // Restoring the idle KV/recurrent state (~268 MiB) can starve the first
+        // mandatory shared prefill bank (up to four ~80 MiB chunks). Leave
+        // room before decode cache growth, retaining the 350 MiB hysteresis.
+        wm.shrink_low_mb = 1600;
+        wm.grow_high_mb  = 1950;
+    } else if (phys_ram_bytes >= static_cast<int64_t>(kRamTier16GbBytes)) {
+        wm.shrink_low_mb = 1200;
+        wm.grow_high_mb  = 1550;
+    } else if (phys_ram_bytes >= static_cast<int64_t>(kRamTier12GbBytes)) {
+        wm.shrink_low_mb = 950;
+        wm.grow_high_mb  = 1450;
+    } else {
+        wm.shrink_low_mb = 600;
+        wm.grow_high_mb  = 1000;
+    }
+    if (kv_streaming) {
+        wm.shrink_low_mb = std::max<int32_t>(wm.shrink_low_mb, 1600);
+        wm.grow_high_mb  = std::max<int32_t>(wm.grow_high_mb,  2400);
+    }
+    return wm;
+}
+
+// Extra headroom above the chunk-pager shrink floor when reclaiming excess
+// MoE decode growth chunks on a fresh conversation reset, leaving room for
+// the next conversation's initial prefill delta bank without evicting base
+// chunks or touching chunks when plenty of RAM is available.
+inline constexpr int32_t kConversationResetPrefillHeadroomMb = 384;
+
+inline int32_t resolve_conversation_reset_reclaim_low_mb(
+        bool    elastic_active,
+        int64_t phys_ram_bytes,
+        bool    kv_streaming,
+        bool    reserve_q3k_prefill,
+        int32_t configured_shrink_low_mb = 0) {
+    if (!elastic_active) {
+        return 0;
+    }
+    const int32_t base_low_mb = configured_shrink_low_mb > 0
+        ? configured_shrink_low_mb
+        : resolve_default_chunk_watermarks(phys_ram_bytes, kv_streaming, reserve_q3k_prefill).shrink_low_mb;
+    return base_low_mb + kConversationResetPrefillHeadroomMb;
+}
+
+// A prompt checkpoint is an optional copy, separate from live KV and disk
+// snapshots. Preserve the pager's system reserve before making the copy.
+inline size_t prompt_checkpoint_budget_bytes(int64_t available_mib, int32_t reserve_mib) {
+    constexpr size_t mib = 1024 * 1024;
+    constexpr size_t unlimited = std::numeric_limits<size_t>::max();
+    if (available_mib < 0) {
+        return unlimited; // no usable reading: preserve existing behavior
+    }
+    reserve_mib = std::max<int32_t>(0, reserve_mib);
+    if (available_mib <= reserve_mib) {
+        return 0;
+    }
+    const uint64_t spare = uint64_t(available_mib - reserve_mib);
+    return spare > unlimited / mib ? unlimited : size_t(spare) * mib;
 }
 
 // Shared zero-evict Prefill/Decode expert pool (Design A+, LLAMA_MOE_SHARED_PF_DEC_POOL=1)
@@ -272,11 +502,114 @@ inline bool supports_shared_pf_dec_pool(
            supports_chunk_paging(arch_supports_elastic, n_htp);
 }
 
-// Deterministically select the best speculative draft filename from a directory
-// listing so incremental updates (e.g. DFlash-Q8_0 -> DSpark-Q4_0 or
-// DFlash2-Q8_0 -> DFlash2-Q4_0) never depend on filesystem iteration order.
+enum class DraftSpecKind {
+    UNKNOWN,
+    DSPINE,
+    DFLASH,
+    DSPARK,
+    EAGLE3,
+    MTP,
+    SIMPLE,
+};
+
+// For diagnostics, use the draft attached to the initialized server. A
+// low-VMEM plan or a fallback can leave an unused GGUF in the model directory.
+// DFlashSpine shares the DSPINE implementation. Inspect only its actual basename
+// to preserve the product name without putting a local path into diagnostics.
+inline std::string active_draft_family(
+        bool enabled, bool attached, int n_max, std::string type, std::string_view path) {
+    if (!enabled || !attached || n_max <= 0 || type == "none") {
+        return {};
+    }
+    if (type == "draft-dspine") {
+        std::string name(path.substr(path.find_last_of('/') + 1));
+        std::transform(name.begin(), name.end(), name.begin(),
+                       [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+        if (name.find("dflashspine") != std::string::npos) {
+            return "draft-dflashspine";
+        }
+    }
+    return type;
+}
+
+inline bool is_dspine_draft_token(std::string_view low) {
+    return low.find("dspine") != std::string_view::npos ||
+           low.find("dflashspine") != std::string_view::npos ||
+           low.find("clsm") != std::string_view::npos;
+}
+
+inline bool is_draft_gguf_filename(std::string_view filename) {
+    if (filename.size() <= 5) {
+        return false;
+    }
+    std::string low(filename.size(), '\0');
+    for (size_t i = 0; i < filename.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(filename[i]);
+        low[i] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : static_cast<char>(c);
+    }
+    if (low.compare(low.size() - 5, 5, ".gguf") != 0) {
+        return false;
+    }
+    return is_dspine_draft_token(low) ||
+           low.find("dspark") != std::string::npos ||
+           low.find("dflash") != std::string::npos;
+}
+
+// Classify speculative draft kind from optional explicit override, probed GGUF
+// `general.architecture`, and draft filename.
 // Priority:
-//   1. DSpark over DFlash
+//   1. Explicit non-empty override (`spec_override`)
+//   2. Probed GGUF `general.architecture == "dspine"` (authoritative even if
+//      the filename contains "dflash", e.g. Qwen4-35B-A3B-DFlashSpine-IQ2.gguf)
+//   3. Filename token match, checking dspine/dflashspine/clsm BEFORE dflash
+inline DraftSpecKind classify_draft_spec_kind(
+        std::string_view spec_override,
+        std::string_view gguf_arch,
+        std::string_view draft_filename) {
+    auto to_lower = [](std::string_view sv) {
+        std::string low(sv.size(), '\0');
+        for (size_t i = 0; i < sv.size(); ++i) {
+            const unsigned char c = static_cast<unsigned char>(sv[i]);
+            low[i] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : static_cast<char>(c);
+        }
+        return low;
+    };
+    auto match_str = [](const std::string & low) -> DraftSpecKind {
+        if (is_dspine_draft_token(low)) {
+            return DraftSpecKind::DSPINE;
+        }
+        if (low.find("dflash") != std::string::npos) {
+            return DraftSpecKind::DFLASH;
+        }
+        if (low.find("dspark") != std::string::npos) {
+            return DraftSpecKind::DSPARK;
+        }
+        if (low.find("eagle3") != std::string::npos) {
+            return DraftSpecKind::EAGLE3;
+        }
+        if (low.find("mtp") != std::string::npos) {
+            return DraftSpecKind::MTP;
+        }
+        if (low.find("simple") != std::string::npos) {
+            return DraftSpecKind::SIMPLE;
+        }
+        return DraftSpecKind::UNKNOWN;
+    };
+    if (!spec_override.empty()) {
+        return match_str(to_lower(spec_override));
+    }
+    if (to_lower(gguf_arch) == "dspine") {
+        return DraftSpecKind::DSPINE;
+    }
+    return match_str(to_lower(draft_filename));
+}
+
+// Deterministically select the best speculative draft filename from a directory
+// listing so incremental updates (e.g. DFlash2 -> DFlashSpine, DFlash-Q8_0 ->
+// DSpark-Q4_0, or DFlash2-Q8_0 -> DFlash2-Q4_0) never depend on filesystem
+// iteration order.
+// Priority:
+//   1. DSpine (dspine / dflashspine / clsm) over DSpark over DFlash
 //   2. Q4_0 / Q4 quant over legacy Q8_0 within the same family
 //   3. Lexicographically smallest filename as deterministic tie-breaker
 inline std::string select_preferred_draft(const std::vector<std::string> & filenames) {
@@ -293,14 +626,15 @@ inline std::string select_preferred_draft(const std::vector<std::string> & filen
         if (low.size() <= 5 || low.compare(low.size() - 5, 5, ".gguf") != 0) {
             return -1;
         }
-        const bool is_dspark = low.find("dspark") != std::string::npos;
-        const bool is_dflash = !is_dspark && low.find("dflash") != std::string::npos;
-        if (!is_dspark && !is_dflash) {
+        const bool is_dspine = is_dspine_draft_token(low);
+        const bool is_dspark = !is_dspine && low.find("dspark") != std::string::npos;
+        const bool is_dflash = !is_dspine && !is_dspark && low.find("dflash") != std::string::npos;
+        if (!is_dspine && !is_dspark && !is_dflash) {
             return -1;
         }
         const bool is_q4_0 = low.find("q4_0") != std::string::npos;
         const bool is_q4   = !is_q4_0 && low.find("q4") != std::string::npos;
-        const int family_rank = is_dspark ? 10 : 0;
+        const int family_rank = is_dspine ? 20 : (is_dspark ? 10 : 0);
         const int quant_rank  = is_q4_0 ? 2 : (is_q4 ? 1 : 0);
         return family_rank + quant_rank;
     };
@@ -486,6 +820,94 @@ inline EffectiveSamplingParams resolve_server_baseline_sampling(
     out.seed           = rt_override.has_seed ? rt_override.seed : kSamplingRandomSeed;
     out.greedy         = eff.greedy;
     return out;
+}
+
+// Enable LLAMA_MOE_PF_PROBATION by default only when managed slots (EXPERT_READY=1)
+// AND active lookahead prefetch (prefetch > 0) are both enabled. At prefetch == 0
+// there are no background prefetch producers, so probation should stay unset unless
+// explicitly overridden by env or auto-enabled for non-LRU eviction policies.
+inline bool should_default_enable_pf_probation(bool expert_ready, int prefetch_slots) {
+    return expert_ready && prefetch_slots > 0;
+}
+
+// Resolve `common_params::cache_ram_mib` for the Android app runtime.
+// Upstream llama.cpp defaults `cache_ram_mib = 8192` (8 GiB), which sits outside
+// `moe_memory` budgets and can retain 500+ MiB of serialized KV/GDN prompt state
+// on 16-24 GB phones. Disable the RAM prompt cache by default on Android unless
+// explicitly opted in via `runtime.json` (`cache_ram_mib`) or Android system
+// property (`debug.mobiinfer.cache_ram_mib`).
+inline int resolve_android_cache_ram_mib(
+        bool has_config_value, int config_value, int prop_override) {
+    if (prop_override >= 0) {
+        return prop_override;
+    }
+    if (has_config_value) {
+        return std::max(0, config_value);
+    }
+    return 0;
+}
+
+// Opt-in gate allowing Dense models (empty `experts_dir`) to run on
+// MoeRuntime's embedded `server_context` + silent loopback + Local API (#292 PR-C).
+// Strictly false by default until real-device soak completes. An explicit
+// Android debug property (`debug.mobiinfer.dense_server_first`) overrides the
+// Kotlin flag (`0`/`false`/`off` forces off; any other non-empty value forces on).
+inline bool resolve_dense_server_first_enabled(
+        bool kotlin_opt_in,
+        const std::string & prop_value) {
+    if (!prop_value.empty()) {
+        if (prop_value == "0" || prop_value == "false" || prop_value == "off") {
+            return false;
+        }
+        return true;
+    }
+    return kotlin_opt_in;
+}
+
+// Normalize JNI / CLI backend identifiers (e.g. "NPU_HEXAGON", "GPU_VULKAN",
+// "CPU", or "hexagon" / "htp" / "vulkan" / "cpu") to the canonical dense
+// MoeRuntime backend code ("hexagon", "vulkan", or "cpu").
+inline std::string normalize_dense_backend_code(std::string_view code) {
+    while (!code.empty() && std::isspace(static_cast<unsigned char>(code.front()))) {
+        code.remove_prefix(1);
+    }
+    while (!code.empty() && std::isspace(static_cast<unsigned char>(code.back()))) {
+        code.remove_suffix(1);
+    }
+    std::string low;
+    low.reserve(code.size());
+    for (unsigned char c : code) {
+        low.push_back(static_cast<char>(std::tolower(c)));
+    }
+    if (low == "npu_hexagon" || low == "hexagon" || low == "htp") {
+        return "hexagon";
+    }
+    if (low == "gpu_vulkan" || low == "vulkan") {
+        return "vulkan";
+    }
+    return "cpu";
+}
+
+// Maximum draft GGUF size eligible for single-HTP1 pinning on dual-HTP layer
+// splits (DFlashSpine ~226 MiB, DFlash2 Q4_0 ~233 MiB, DFlash2 Q8_0 ~431 MiB).
+inline constexpr int64_t kUpperHtpDraftPinMaxBytes = 768LL * 1024 * 1024;
+
+// Pin compact DFlashSpine and DFlash2 draft models to the upper-half HTP
+// session (HTP1) on dual-HTP layer splits instead of inheriting the target's
+// {HTP0, HTP1} device list. Keeping compact drafts on HTP1 avoids splitting a
+// small draft across HTP0/HTP1 (eliminating cross-HTP peer-dependency batch
+// flushes on every draft step) and preserves single-device HTP fastpaths
+// (Q8_0 QSA KV and direct HTP GDN for DFlashSpine).
+inline bool should_pin_draft_to_upper_htp(
+        bool is_dspine, bool is_dflash, int n_htp, bool has_htp1, int64_t draft_bytes = 0) {
+    if (!(is_dspine || is_dflash) || n_htp <= 1 || !has_htp1) {
+        return false;
+    }
+    return draft_bytes <= 0 || draft_bytes <= kUpperHtpDraftPinMaxBytes;
+}
+
+inline bool should_pin_dspine_draft_to_upper_htp(bool is_dspine, int n_htp, bool has_htp1) {
+    return should_pin_draft_to_upper_htp(is_dspine, /*is_dflash=*/false, n_htp, has_htp1);
 }
 
 } // namespace mobiinfer

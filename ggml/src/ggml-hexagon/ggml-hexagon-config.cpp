@@ -384,14 +384,12 @@ ggml_hexagon_config ggml_hexagon_config_parse(
         bool arch_valid = false;
         (void) ggml_hexagon_config_parse_arch_override(lookup, &arch_valid, &cfg.warnings);
         if (arch_valid) {
-            cfg.has_arch_override = true;
             note_override(cfg, "GGML_HEXAGON_ARCH", "v" + std::to_string(cfg.arch));
         }
     }
 
     if (const char * lib_dir = ggml_hexagon_cfg_resolve_libhtp_dir(lookup)) {
-        cfg.libhtp_dir = lib_dir;
-        note_override(cfg, "GGML_HEXAGON_LIBHTP_DIR", cfg.libhtp_dir);
+        note_override(cfg, "GGML_HEXAGON_LIBHTP_DIR", lib_dir);
     }
 
     // Arch-dependent defaults.
@@ -528,8 +526,7 @@ ggml_hexagon_config ggml_hexagon_config_parse(
         cfg.fuse_qsa_expand_add = std::atoi(v);
         if (cfg.fuse_qsa_expand_add != 1) note_override(cfg, "GGML_HEXAGON_FUSE_QSA_EXPAND_ADD", std::to_string(cfg.fuse_qsa_expand_add));
     }
-    cfg.fuse_swiglu_mmid_hmx = ggml_hexagon_cfg_resolve_fuse_swiglu_mmid_hmx(lookup);
-    if (cfg.fuse_swiglu_mmid_hmx) {
+    if (ggml_hexagon_cfg_resolve_fuse_swiglu_mmid_hmx(lookup)) {
         note_override(cfg, "GGML_HEXAGON_FUSE_SWIGLU_MMID_HMX", "1");
     }
 
@@ -750,8 +747,7 @@ ggml_hexagon_config ggml_hexagon_config_parse(
         cfg.q4_indexer_numerics = std::atoi(p);
         if (cfg.q4_indexer_numerics != 0) note_override(cfg, "LLAMA_Q4_INDEXER_NUMERICS", std::to_string(cfg.q4_indexer_numerics));
     }
-    cfg.q4_gdn_direct_slot = ggml_hexagon_cfg_resolve_q4_gdn_direct_slot(lookup);
-    if (!cfg.q4_gdn_direct_slot) {
+    if (!ggml_hexagon_cfg_resolve_q4_gdn_direct_slot(lookup)) {
         note_override(cfg, "LLAMA_Q4_GDN_DIRECT_SLOT", "0");
     }
 
@@ -785,9 +781,15 @@ ggml_hexagon_config ggml_hexagon_config_parse(
             cfg.pmu_evt.clear();
             cfg.warnings.push_back(std::string("ggml-hex: invalid GGML_HEXAGON_PROFILE='") + str_profile + "', disabling profiling");
         } else if (vals.size() == 1) {
-            cfg.profile = (int) vals[0];
-            if (cfg.profile == 1) {
+            if (htp_prof_mode_is_valid(vals[0])) {
+                cfg.profile = (int) vals[0];
+                if (cfg.profile == HTP_PROF_BASIC || cfg.profile == HTP_PROF_TRACE) {
+                    cfg.pmu_evt.clear();
+                }
+            } else {
+                cfg.profile = HTP_PROF_DISABLED;
                 cfg.pmu_evt.clear();
+                cfg.warnings.push_back(std::string("ggml-hex: unsupported GGML_HEXAGON_PROFILE='") + str_profile + "' (expected 0..3 or 8 PMU events), disabling profiling");
             }
         } else if (vals.size() == 8) {
             cfg.profile = 2;
@@ -799,6 +801,34 @@ ggml_hexagon_config ggml_hexagon_config_parse(
         }
         if (cfg.profile != 0) {
             note_override(cfg, "GGML_HEXAGON_PROFILE", std::to_string(cfg.profile));
+        }
+    }
+
+    // Opt-in one-shot non-fatal DSP error fault-injection hook (dormant = 0 unless explicitly set).
+    if (const char * str_inject = env("GGML_HEXAGON_TEST_INJECT_ERROR_ONCE"); str_inject && *str_inject) {
+        const char * p = str_inject;
+        while (*p == ' ' || *p == '\t') {
+            ++p;
+        }
+        errno = 0;
+        char * end = nullptr;
+        const long parsed = std::strtol(p, &end, 10);
+        while (end && (*end == ' ' || *end == '\t')) {
+            ++end;
+        }
+        if (errno != 0 || end == p || !end || *end != '\0' || parsed < 0 || parsed > 15) {
+            cfg.test_inject_error_once = 0;
+            cfg.warnings.push_back(std::string("ggml-hex: invalid GGML_HEXAGON_TEST_INJECT_ERROR_ONCE='") +
+                                   str_inject + "', ignoring (expected 0 or non-fatal HTP_STATUS 2..15 excl. 6)");
+        } else if (parsed == 0) {
+            cfg.test_inject_error_once = 0;
+        } else if (ggml_hexagon_is_valid_test_inject_status((uint32_t) parsed)) {
+            cfg.test_inject_error_once = (uint32_t) parsed;
+            note_override(cfg, "GGML_HEXAGON_TEST_INJECT_ERROR_ONCE", std::to_string(parsed));
+        } else {
+            cfg.test_inject_error_once = 0;
+            cfg.warnings.push_back(std::string("ggml-hex: unsupported GGML_HEXAGON_TEST_INJECT_ERROR_ONCE='") +
+                                   str_inject + "', ignoring (must be non-fatal HTP_STATUS error 2..15 excl. 6)");
         }
     }
 

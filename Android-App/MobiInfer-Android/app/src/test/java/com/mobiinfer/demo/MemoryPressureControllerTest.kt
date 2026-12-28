@@ -574,7 +574,7 @@ class MemoryPressureControllerTest {
         val offloadLatch = CountDownLatch(1)
         val resolvedKvPaged = MemoryPressureController.parseKvPagedActiveFromStats(
             lowVmemStats,
-            fallback = 4_096 > LlamaEngine.DEFAULT_CONTEXT_SIZE,
+            fallback = PrefillProgress.usesPagedKvCache(4_096),
         )
         val ctrl = newController(
             elasticEnabled = { false },
@@ -601,6 +601,39 @@ class MemoryPressureControllerTest {
             "low_vmem 4K model with authoritative kv_paged_active=true should run bg idle KV offload",
             offloadLatch.await(1500, TimeUnit.MILLISECONDS)
         )
+    }
+
+    @Test
+    fun parseContextSizeFromStatsExtractsAuthoritativeNativeContextWithSafeFallback() {
+        val clampedMoe = """{"ready":true,"context_size":32768,"width":8,"kv_paged_active":false}"""
+        assertEquals(32_768, MemoryPressureController.parseContextSizeFromStats(clampedMoe, fallback = 131_072))
+
+        val denseClamped = """{"ready":false,"reason":"no_moe_runtime","kv_paged_active":false,"context_size":8192}"""
+        assertEquals(8_192, MemoryPressureController.parseContextSizeFromStats(denseClamped, fallback = 16_384))
+
+        // Zero, missing, null, or malformed JSON preserves requested fallback.
+        assertEquals(16_384, MemoryPressureController.parseContextSizeFromStats("""{"ready":false,"context_size":0}""", fallback = 16_384))
+        assertEquals(16_384, MemoryPressureController.parseContextSizeFromStats("""{"ready":true}""", fallback = 16_384))
+        assertEquals(16_384, MemoryPressureController.parseContextSizeFromStats(null, fallback = 16_384))
+        assertEquals(16_384, MemoryPressureController.parseContextSizeFromStats("malformed", fallback = 16_384))
+    }
+
+    @Test
+    fun parseMmprojLoadedFromStatsTracksDeferredUnloadAndAbsence() {
+        assertEquals(
+            true,
+            MemoryPressureController.parseMmprojLoadedFromStats("""{"ready":true,"mmproj_loaded":true,"kv_paged_active":true}""")
+        )
+        assertEquals(
+            false,
+            MemoryPressureController.parseMmprojLoadedFromStats("""{"ready":true,"mmproj_loaded":false,"kv_paged_active":true}""")
+        )
+        assertEquals(
+            null,
+            MemoryPressureController.parseMmprojLoadedFromStats("""{"ready":false,"reason":"no_moe_runtime"}""")
+        )
+        assertEquals(null, MemoryPressureController.parseMmprojLoadedFromStats(null))
+        assertEquals(null, MemoryPressureController.parseMmprojLoadedFromStats("malformed"))
     }
 
     @Test
@@ -677,15 +710,66 @@ class MemoryPressureControllerTest {
     }
 
     @Test
+    fun standaloneAttachTriggersPostLoadShrinkWhenMemAvailableLowAndMultiStepShrinkCompletes() = runBlocking {
+        // 1. Healthy post-load RAM (>= PRESSURE_POST_LOAD_CHECK_MB) stays silent on standalone attach.
+        val healthyCalls = AtomicInteger(0)
+        val healthyCtrl = newController(
+            elasticEnabled = { true },
+            kvPagedActive = { true },
+            availMb = { 4096 },
+            onStep = { _, _, _, _, _ ->
+                healthyCalls.incrementAndGet()
+                longArrayOf(1L, 0L, 0L, 256L, 256L, 256L, 1L, 0L, 0L, 0L)
+            },
+        )
+        healthyCtrl.attach()
+        delay(80L)
+        assertEquals("healthy standalone attach must not invoke nativePressureStep", 0, healthyCalls.get())
+        healthyCtrl.detach()
+
+        // 2. Low post-load RAM (< PRESSURE_POST_LOAD_CHECK_MB, e.g. 493 MB) triggers standalone
+        //    post_load check and runs bounded multi-step shrink while delta_bytes > 0.
+        val shrinkSteps = AtomicInteger(0)
+        val settledLatch = CountDownLatch(1)
+        val lowCtrl = newController(
+            elasticEnabled = { true },
+            kvPagedActive = { true },
+            availMb = { 493 },
+            stepCooldownMs = 15,
+            retryExtraDelayMs = 5L,
+            onStep = { _, _, _, _, _ ->
+                val n = shrinkSteps.incrementAndGet()
+                if (n <= 2) {
+                    // Active shrink (positive delta_bytes), even when window == full on KV-first step.
+                    longArrayOf(1L, 0L, 128L * 1024 * 1024, 256L, 256L, 256L, n.toLong(), 0L, 0L, 3L)
+                } else {
+                    settledLatch.countDown()
+                    longArrayOf(1L, 0L, 0L, 256L, 256L, 256L, n.toLong(), 0L, 0L, 0L)
+                }
+            },
+        )
+        lowCtrl.attach()
+        assertTrue(
+            "low-RAM standalone attach should trigger multi-step shrink until equilibrium",
+            settledLatch.await(1500, TimeUnit.MILLISECONDS)
+        )
+        assertTrue("expected >= 3 steps (2 active shrinks + equilibrium check), got ${shrinkSteps.get()}", shrinkSteps.get() >= 3)
+        lowCtrl.detach()
+    }
+
+    @Test
     fun llamaEngineJniExternalContractRemainsBackwardCompatible() {
         val nativeMethods = LlamaEngine::class.java.declaredMethods
             .filter { Modifier.isNative(it.modifiers) }
             .map { it.name }
         assertEquals(
-            "LlamaEngine must keep exact 52-method native JNI contract (40 legacy + 7 local API + 3 KV snapshot + 1 sampling temperature + 1 residual projection)",
-            52,
+            "LlamaEngine must keep exact 57-method native JNI contract (40 legacy + 9 local API + 3 KV snapshot + 1 sampling temperature + 1 residual projection + 1 low-VMEM probe + 1 request diagnostics + 1 direct RGB image prefill)",
+            57,
             nativeMethods.size
         )
+        assertTrue(nativeMethods.contains("prefillImageRgb"))
+        assertTrue(nativeMethods.contains("nativeIsLowVmem"))
+        assertTrue(nativeMethods.contains("nativeReadLastRequestDiagnostics"))
         assertTrue(nativeMethods.contains("nativeMoeStats"))
         assertTrue(nativeMethods.contains("nativePressureStep"))
         assertTrue(nativeMethods.contains("setSamplingTemperatureNative"))
@@ -697,6 +781,8 @@ class MemoryPressureControllerTest {
         assertTrue(nativeMethods.contains("localApiBindHostNative"))
         assertTrue(nativeMethods.contains("localApiInternalTokenNative"))
         assertTrue(nativeMethods.contains("stopLocalApiNative"))
+        assertTrue(nativeMethods.contains("getLocalApiTelemetryJsonNative"))
+        assertTrue(nativeMethods.contains("resetLocalApiTelemetryNative"))
         assertTrue(nativeMethods.contains("nativeConfigureKvSnapshots"))
         assertTrue(nativeMethods.contains("nativeGetKvSnapshotStats"))
         assertTrue(nativeMethods.contains("nativeClearKvSnapshots"))

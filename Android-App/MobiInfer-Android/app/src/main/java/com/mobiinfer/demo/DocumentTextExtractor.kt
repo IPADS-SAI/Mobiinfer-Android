@@ -53,21 +53,11 @@ object DocumentTextExtractor {
     private const val MAX_CMAP_RANGE_SPAN: Int = 65_536
 
     /**
-     * SAF picker MIME filter covering the supported document and plain-text
-     * formats. Actual format validation still happens in [extract].
+     * Permissive SAF picker MIME filter so OEM file managers never grey out
+     * `.md`, `.csv`, `.log`, `.kt`, or `.docx` files stored with generic MIME
+     * types; actual format validation happens in [extract].
      */
-    val PICKER_MIME_TYPES: Array<String> = arrayOf(
-        "text/*",
-        "application/pdf",
-        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        "application/json",
-        "application/xml",
-        "application/javascript",
-        "application/x-javascript",
-        "application/yaml",
-        "application/x-yaml",
-        "application/toml",
-    )
+    val PICKER_MIME_TYPES: Array<String> = arrayOf("*/*")
 
     private val PLAIN_TEXT_EXTENSIONS = setOf(
         "txt", "log", "csv", "tsv", "ini", "cfg", "conf", "properties", "env", "rst", "tex"

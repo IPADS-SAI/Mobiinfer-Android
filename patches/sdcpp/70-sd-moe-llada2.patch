@@ -1,0 +1,84 @@
+diff --git a/src/model/te/llm.hpp b/src/model/te/llm.hpp
+index ba480b9..5c40309 100644
+--- a/src/model/te/llm.hpp
++++ b/src/model/te/llm.hpp
+@@ -711,32 +711,55 @@ namespace LLM {
+             weights = ggml_scale(gctx, weights, routed_scaling_factor);
+             weights = ggml_reshape_3d(gctx, weights, 1, num_experts_per_tok, n_token_total);
+ 
+-            auto xf = ggml_reshape_3d(gctx, x, hidden_size, 1, n_token_total);
+-            ggml_tensor* activated;
+-            if (fused_experts) {
+-                activated = ggml_swiglu(gctx, expert_linear(ctx, "experts.gate_up_proj.weight", xf, selected_experts));
+-            } else {
+-                auto gate = expert_linear(ctx, "experts.gate_proj.weight", xf, selected_experts);
+-                auto up   = expert_linear(ctx, "experts.up_proj.weight", xf, selected_experts);
+-                activated = ggml_swiglu_split(gctx, gate, up);
+-            }
+-            auto experts = expert_linear(ctx, "experts.down_proj.weight", activated, selected_experts);
+-            experts      = ggml_mul(gctx, experts, weights);
+-
+             ggml_tensor* out = nullptr;
+-            for (int64_t i = 0; i < num_experts_per_tok; ++i) {
+-                auto expert_out = ggml_view_2d(gctx,
+-                                               experts,
+-                                               hidden_size,
+-                                               n_token_total,
+-                                               experts->nb[2],
+-                                               i * experts->nb[1]);
+-                out             = out == nullptr ? expert_out : ggml_add(gctx, out, expert_out);
+-            }
+-            if (num_experts_per_tok == 1) {
+-                out = ggml_cont(gctx, out);
++            sd::moe::LayerBinding moe_binding;
++            const bool use_external_moe =
++                !fused_experts && !image_router &&
++                ctx->moe_bindings != nullptr &&
++                ctx->moe_bindings->lookup(params["experts.down_proj.weight"], &moe_binding);
++            if (use_external_moe) {
++                if (moe_binding.hidden != static_cast<uint32_t>(hidden_size) ||
++                    moe_binding.top_k != static_cast<uint32_t>(num_experts_per_tok)) {
++                    ctx->moe_bindings->record_error(SD_MOE_BAD_ARG);
++                }
++                auto x_flat = ggml_reshape_2d(gctx, x, hidden_size, n_token_total);
++                auto rec = ctx->moe_bindings->make_call_record(moe_binding);
++                GGML_ASSERT(rec != nullptr);
++                out = ggml_map_custom3(gctx,
++                                       x_flat,
++                                       selected_experts,
++                                       weights,
++                                       sd::moe::BindingTable::custom_op_callback,
++                                       /*n_tasks=*/1,
++                                       rec.get());
++                out = ggml_reshape_3d(gctx, out, hidden_size, n_token, N);
++            } else {
++                auto xf = ggml_reshape_3d(gctx, x, hidden_size, 1, n_token_total);
++                ggml_tensor* activated;
++                if (fused_experts) {
++                    activated = ggml_swiglu(gctx, expert_linear(ctx, "experts.gate_up_proj.weight", xf, selected_experts));
++                } else {
++                    auto gate = expert_linear(ctx, "experts.gate_proj.weight", xf, selected_experts);
++                    auto up   = expert_linear(ctx, "experts.up_proj.weight", xf, selected_experts);
++                    activated = ggml_swiglu_split(gctx, gate, up);
++                }
++                auto experts = expert_linear(ctx, "experts.down_proj.weight", activated, selected_experts);
++                experts      = ggml_mul(gctx, experts, weights);
++
++                for (int64_t i = 0; i < num_experts_per_tok; ++i) {
++                    auto expert_out = ggml_view_2d(gctx,
++                                                   experts,
++                                                   hidden_size,
++                                                   n_token_total,
++                                                   experts->nb[2],
++                                                   i * experts->nb[1]);
++                    out             = out == nullptr ? expert_out : ggml_add(gctx, out, expert_out);
++                }
++                if (num_experts_per_tok == 1) {
++                    out = ggml_cont(gctx, out);
++                }
++                out = ggml_reshape_3d(gctx, out, hidden_size, n_token, N);
+             }
+-            out = ggml_reshape_3d(gctx, out, hidden_size, n_token, N);
+ 
+             auto shared_it = blocks.find("shared_experts");
+             if (shared_it != blocks.end()) {

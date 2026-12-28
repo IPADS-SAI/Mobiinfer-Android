@@ -29,10 +29,12 @@ enum htp_gdn_l2_norm_mode {
 };
 
 enum htp_gdn_flags {
-    HTP_GDN_FLAG_DIRECT_SLOT   = (1U << 0), // src[5] is 2D cache [D, n_rows], src[6] is I32 [1] runtime slot index
-    HTP_GDN_FLAG_FP16_SNAP_IN  = (1U << 1), // src[7] is F16 [D, n_rs_seq] rollback snapshot planes (slots >= src[5]->ne[1])
-    HTP_GDN_FLAG_FP16_SNAP_OUT = (1U << 2), // dsts[2] is F16 [D, n_seqs, n_written-1] rollback snapshot output
-    HTP_GDN_FLAG_TREE_VERIFY   = (1U << 3), // single-seq tree verify: parent[t] in tree_parent[0..7], snapshot slot = t
+    HTP_GDN_FLAG_DIRECT_SLOT    = (1U << 0), // src[5] is 2D cache [D, n_rows], src[6] is I32 [1] runtime slot index
+    HTP_GDN_FLAG_FP16_SNAP_IN   = (1U << 1), // src[7] is F16 [D, n_rs_seq] rollback snapshot planes (slots >= src[5]->ne[1])
+    HTP_GDN_FLAG_FP16_SNAP_OUT  = (1U << 2), // dsts[2] is F16 [D, n_seqs, n_written-1] rollback snapshot output
+    HTP_GDN_FLAG_TREE_VERIFY    = (1U << 3), // single-seq tree verify: parent[t] in tree_parent[0..7], snapshot slot = t
+    HTP_GDN_FLAG_NO_STATE_OUT   = (1U << 4), // discard final state: skip Pass 2 state update & state writeback
+    HTP_GDN_FLAG_READONLY_QUERY = (1U << 5), // readonly state query: attn_out[t] = scale * S_0 @ norm(q[t]), skip recurrence & writeback
 };
 
 struct htp_gdn_kernel_params {

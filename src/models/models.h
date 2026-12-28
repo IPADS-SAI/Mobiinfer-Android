@@ -1130,6 +1130,19 @@ struct llama_model_dflash : public llama_model_base {
 };
 
 
+struct llama_model_dspine : public llama_model_base {
+    llama_model_dspine(const struct llama_model_params & params) : llama_model_base(params) {}
+    void load_arch_hparams(llama_model_loader & ml) override;
+    void load_arch_tensors(llama_model_loader & ml) override;
+
+    struct graph : public llm_graph_context {
+        graph(const llama_model & model, const llm_graph_params & params);
+    };
+
+    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+};
+
+
 struct llama_model_mistral4 : public llama_model_deepseek2 {
     llama_model_mistral4(const struct llama_model_params & params) : llama_model_deepseek2(params) {}
     // reuse load_arch_hparams and load_arch_tensors from llama_model_deepseek2
@@ -1914,6 +1927,22 @@ struct llama_model_qwen4exp : public llama_model_base {
                             int * sections,
                             int   il);
 
+        struct qsa_compact_block_plan {
+            llm_graph_input_qsa *      inp          = nullptr;
+            ggml_tensor *              q            = nullptr;
+            ggml_tensor *              pooled       = nullptr;
+            std::vector<ggml_tensor *> sc_chunks;
+            int64_t                    n_kv         = 0;
+            int64_t                    n_blocks     = 0;
+            int64_t                    n_idx_h      = 0;
+            int64_t                    n_tps        = 0;
+            int64_t                    width        = 0;
+            int64_t                    r            = 0;
+            int64_t                    m_blk        = 0;
+            int64_t                    k_blk        = 0;
+            bool                       chunk_k_pool = false;
+        };
+
         // dense self-attention restricted to the cells that top_k names
         ggml_tensor * build_attn_qsa(
         llm_graph_input_attn_kv * inp,
@@ -1922,7 +1951,8 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * v_cur,
                     ggml_tensor * top_k,
                           float   kq_scale,
-                            int   il);
+                            int   il,
+   const qsa_compact_block_plan * compact_bp = nullptr);
 
         // the QSA cache layout inputs do not depend on the layer, only on its compress ratio,
         // so the layers sharing a ratio share one input set
@@ -1935,7 +1965,8 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * inp_pos,
                     ggml_tensor * kq_mask,
                             int * sections,
-                            int   il);
+                            int   il,
+         qsa_compact_block_plan * compact_bp = nullptr);
 
         ggml_tensor * build_layer_attn_linear(
              llm_graph_input_rs * inp,
@@ -1985,6 +2016,8 @@ struct llama_model_qwen4exp : public llama_model_base {
 
         const llama_model & model;
         llama_model_config  mcfg = llama_model_config::from_env();
+        bool                capture_qsa_topk = false;
+        uint32_t            layer_inp_tail_rows = 0;
     };
 
     struct graph_mtp : public graph {

@@ -16,6 +16,7 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
@@ -723,6 +724,42 @@ inline size_t llama_moe_build_chunk_tasks(const llama_moe_chunk_unit_desc * unit
 }
 
 #ifndef _WIN32
+// RAII wrapper for a 4 KiB-aligned thread_local O_DIRECT scratch buffer.
+// Frees the backing allocation automatically on thread exit so dynamic or
+// short-lived worker threads never leak posix_memalign() memory.
+struct llama_moe_aligned_scratch {
+    uint8_t * ptr = nullptr;
+    size_t    cap = 0;
+
+    llama_moe_aligned_scratch() = default;
+    llama_moe_aligned_scratch(const llama_moe_aligned_scratch &) = delete;
+    llama_moe_aligned_scratch & operator=(const llama_moe_aligned_scratch &) = delete;
+
+    ~llama_moe_aligned_scratch() {
+        if (ptr) {
+            std::free(ptr);
+        }
+    }
+
+    uint8_t * ensure(size_t need, const char * err_msg) {
+        if (cap < need) {
+            // aligned_alloc() is API 28+ on Android (minSdk 24); posix_memalign() is available
+            // on every supported API level and gives the 4096-byte alignment O_DIRECT needs.
+            // Allocate before freeing the old buffer so a failure leaves ptr/cap valid.
+            void * aligned = nullptr;
+            if (posix_memalign(&aligned, 4096, need) != 0 || aligned == nullptr) {
+                throw std::runtime_error(err_msg);
+            }
+            if (ptr) {
+                std::free(ptr);
+            }
+            ptr = static_cast<uint8_t *>(aligned);
+            cap = need;
+        }
+        return ptr;
+    }
+};
+
 // Executes a flat 4 KiB-aligned sub-expert chunk work-stealing wave across
 // worker threads launched via `launch_fn(int n_workers, const auto & worker_body)`.
 //
@@ -770,8 +807,7 @@ inline bool llama_moe_run_chunk_steal(
     std::exception_ptr fatal_err;
 
     auto worker = [&]() {
-        static thread_local uint8_t * tl_scratch = nullptr;
-        static thread_local size_t    tl_cap     = 0;
+        static thread_local llama_moe_aligned_scratch tl_scratch;
         try {
             for (;;) {
                 const size_t c = next_chunk.fetch_add(1, std::memory_order_relaxed);
@@ -785,22 +821,12 @@ inline bool llama_moe_run_chunk_steal(
                 if (!unit_failed[u].load(std::memory_order_acquire)) {
                     try {
                         const size_t len = task.slice_len;
-                        if (tl_cap < len) {
-                            void * aligned = nullptr;
-                            if (posix_memalign(&aligned, 4096, len) != 0 || aligned == nullptr) {
-                                throw std::runtime_error("failed to allocate aligned MoE chunk read buffer");
-                            }
-                            if (tl_scratch) {
-                                std::free(tl_scratch);
-                            }
-                            tl_scratch = (uint8_t *) aligned;
-                            tl_cap     = len;
-                        }
+                        uint8_t * buf = tl_scratch.ensure(len, "failed to allocate aligned MoE chunk read buffer");
                         llama_moe_io_span_timing cio;
                         const int64_t t0 = llama_moe_io_now_ns();
                         size_t done = 0;
                         while (done < len) {
-                            const ssize_t r = pread(ud.fd, tl_scratch + done, len - done,
+                            const ssize_t r = pread(ud.fd, buf + done, len - done,
                                                     (off_t) (ud.file_offset + task.slice_off + done));
                             ++cio.pread_calls;
                             if (r < 0 && errno == EINTR) {
@@ -815,7 +841,7 @@ inline bool llama_moe_run_chunk_steal(
                         const int64_t t1 = llama_moe_io_now_ns();
                         cio.pread_ns = t1 - t0;
                         const size_t copied = llama_moe_scatter_slice(
-                            ud.iov, ud.niov, task.slice_off, tl_scratch, len);
+                            ud.iov, ud.niov, task.slice_off, buf, len);
                         if (copied != len) {
                             throw std::runtime_error("MoE chunk scatter length mismatch");
                         }
@@ -854,7 +880,10 @@ inline bool llama_moe_run_chunk_steal(
                         }
                         try {
                             on_unit_error(u, eptr);
+                        } catch (const std::exception & e) {
+                            std::fprintf(stderr, "llama_moe_run_chunk_steal: on_unit_error(unit=%zu) threw: %s\n", u, e.what());
                         } catch (...) {
+                            std::fprintf(stderr, "llama_moe_run_chunk_steal: on_unit_error(unit=%zu) threw unknown exception\n", u);
                         }
                     }
                     unit_finalized[u].store(true, std::memory_order_release);
@@ -885,7 +914,10 @@ inline bool llama_moe_run_chunk_steal(
             out_unit_errs[u] = eptr;
             try {
                 on_unit_error(u, eptr);
+            } catch (const std::exception & e) {
+                std::fprintf(stderr, "llama_moe_run_chunk_steal: defensive on_unit_error(unit=%zu) threw: %s\n", u, e.what());
             } catch (...) {
+                std::fprintf(stderr, "llama_moe_run_chunk_steal: defensive on_unit_error(unit=%zu) threw unknown exception\n", u);
             }
         }
     }

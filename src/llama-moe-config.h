@@ -91,6 +91,69 @@ inline bool should_enable_prefill_warm(
     return is_final_chunk && moe_prefill_final;
 }
 
+// Decide whether prefill warming on an already-warmed layer may evict stale
+// resident Decode slots (Tail Prefill-Warm):
+//   - Cold layer (!dec_warmed_once): always allowed (initial cold fill).
+//   - Warm layer on a short follow-up prompt (prefill_turn_tokens <= warm_rows):
+//     NEVER evict hot prior-turn Decode residents (preserves Turn-2+ zero-evict
+//     behavior while still touching hits and filling any free backed slots).
+//   - Warm layer at the tail of a long multi-chunk prompt
+//     (is_tail_warm && prefill_turn_tokens > warm_rows, e.g. 4K-128K prompts
+//     where Chunk 0 warmed thousands of tokens ago): allow evicting stale cold
+//     residents so the prompt's tail topic/instruction experts populate the
+//     Decode LRU/LRFU window before Token 0.
+inline bool should_prefill_warm_allow_evict(
+        bool    dec_warmed_once,
+        bool    is_tail_warm,
+        int64_t prefill_turn_tokens,
+        int32_t warm_rows) {
+    if (!dec_warmed_once) {
+        return true;
+    }
+    if (!is_tail_warm || warm_rows <= 0) {
+        return false;
+    }
+    return prefill_turn_tokens > (int64_t) warm_rows;
+}
+
+// Decide whether a 32-bit Hexagon VMEM backend (v73/v75/v79, dma64=0) should
+// auto-enable dynamic per-layer MoE decode arenas when LLAMA_MOE_DYNAMIC_WINDOW
+// is unset, preventing 3 monolithic >1.5 GiB family buffers from thrashing
+// HAP_mmap/HAP_munmap ~240x/step across the 3.2 GiB 32-bit DSP VA limit.
+inline bool should_auto_enable_32bit_vmem_dynamic_window(
+        bool    env_present,
+        bool    env_value,
+        bool    phase_reuse,
+        int32_t decode_window,
+        bool    has_hexagon_32bit_vmem) {
+    if (env_present) {
+        return env_value;
+    }
+    return has_hexagon_32bit_vmem && !phase_reuse && decode_window > 0;
+}
+
+// Resolve default ownership_group when LLAMA_MOE_OWNERSHIP_GROUP is unset:
+// on 32-bit Hexagon VMEM targets (dma64=0), pack each layer's (gate, up, down)
+// into 1 unified rpcmem arena per layer (ownership_group=1) instead of one
+// giant multi-layer part that splits across opt_mbuf_static boundaries.
+// When LLAMA_MOE_OWNERSHIP_GROUP is explicitly set (including =0 for all layers),
+// the explicit value is always honored.
+inline int32_t resolve_default_ownership_group(
+        bool    env_present,
+        int32_t env_ownership_group,
+        int32_t n_layers,
+        bool    has_hexagon_32bit_vmem) {
+    if (n_layers <= 0) {
+        return 1;
+    }
+    if (env_present) {
+        return (env_ownership_group > 0)
+            ? std::min<int32_t>(env_ownership_group, n_layers)
+            : n_layers;
+    }
+    return has_hexagon_32bit_vmem ? 1 : n_layers;
+}
+
 // LLAMA_MOE_PREFILL_PREFETCH_ALL_ROWS: threshold at which prefill prefetches all
 // experts for the next layer instead of running the lookahead router. <= 0 disables.
 inline constexpr int default_prefill_prefetch_all_rows = 512;

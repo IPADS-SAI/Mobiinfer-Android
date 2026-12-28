@@ -29,6 +29,8 @@
 //      prefetch 区 slot 80..87 落在 chunk 7（77..87）、touch/alloc/free/预算/
 //      有界 token 循环均正常；全窗填满后不再增长/回收
 #include "../src/llama-moe-chunk-pager.h"
+#include "../src/llama-moe-paging-pressure.h"
+#include "../src/llama-moe-shared-pf-pool.h"
 
 #include <climits>
 #include <cstdint>
@@ -2010,18 +2012,20 @@ static void test_evict_priority() {
         }
     }
     CHECK(p.resident_chunks() == 16);
-    // Shrink 4 chunks: must evict L2 chunk 3, L2 chunk 2, L3 chunk 3, L3 chunk 2 (protecting L0/L1!)
-    const std::pair<int32_t, int32_t> expected[4] = {{2, 3}, {2, 2}, {3, 3}, {3, 2}};
+    // Shrink 4 chunks: pressure eviction sheds deepest layers first in Decode
+    // evict_priority order (L2 -> L3 -> L1 -> L0), taking highest chunk index 3
+    // so every layer drops uniformly 4 -> 3 while keeping lower chunks compact.
+    const std::pair<int32_t, int32_t> expected[4] = {{2, 3}, {3, 3}, {1, 3}, {0, 3}};
     for (int i = 0; i < 4; ++i) {
         p.set_budget(p.resident_chunks() - 1);
         const auto a = p.next(age++);
         expect_action(a, chunk_pager::kind::free, expected[i].first, expected[i].second);
         p.apply_free(a.layer, a.chunk);
     }
-    CHECK(p.resident_chunks_in_layer(0) == 4);
-    CHECK(p.resident_chunks_in_layer(1) == 4);
-    CHECK(p.resident_chunks_in_layer(2) == 2);
-    CHECK(p.resident_chunks_in_layer(3) == 2);
+    CHECK(p.resident_chunks_in_layer(0) == 3);
+    CHECK(p.resident_chunks_in_layer(1) == 3);
+    CHECK(p.resident_chunks_in_layer(2) == 3);
+    CHECK(p.resident_chunks_in_layer(3) == 3);
 
     // Budget-full with evict_priority configured: prealloc has already placed the calibrated
     // non-uniform distribution, so budget-full shortages must NOT steal chunks across layers
@@ -2033,20 +2037,21 @@ static void test_evict_priority() {
     expect_action(p.next(age++), chunk_pager::kind::none, -1, -1);
     // Even if L0 (hot) has shortage while budget is full and L2 has a growth chunk, no steal:
     p.set_budget(p.resident_chunks() + 1);
-    p.apply_alloc(2, 2, age++);
-    p.apply_free(0, 3);
-    p.set_budget(p.resident_chunks()); // full at 12: L0=3, L1=4, L2=3, L3=2
+    p.apply_alloc(2, 3, age++);
+    p.apply_free(0, 2);
+    p.set_budget(p.resident_chunks()); // full at 12: L0=2, L1=3, L2=4, L3=3
     p.note_shortage(0);
     expect_action(p.next(age + 5), chunk_pager::kind::none, -1, -1);
     // Raising budget (regrow) still allocates to the shortage layer cleanly:
     p.set_budget(p.resident_chunks() + 1);
     const auto regrow = p.next(age + 5);
-    expect_action(regrow, chunk_pager::kind::alloc, 0, 3);
+    expect_action(regrow, chunk_pager::kind::alloc, 0, 2);
     p.apply_alloc(regrow.layer, regrow.chunk, age + 5);
 
     // Production non-uniform geometry with base_chunks=1 and equal-priority layers:
-    // pressure shrink sheds down to base_chunks=1 in evict_priority order, while budget-full
-    // keeps the 2-chunk safety floor intact (zero cannibalization to 1 chunk).
+    // pressure shrink sheds deepest layers first while protecting the feasible
+    // 2-chunk floor, then relaxes cleanly to evict_priority order down to base=1
+    // when budget drops below 2 * n_layers.
     chunk_pager::config c1;
     c1.n_layers = 4; c1.slots_per_layer = 240; c1.slots_per_chunk = 60;
     c1.base_chunks = 1; c1.max_resident_chunks = 10;
@@ -2064,16 +2069,414 @@ static void test_evict_priority() {
     expect_action(p1.next(a1 + 5), chunk_pager::kind::none, -1, -1);
     CHECK(p1.resident_chunks_in_layer(2) == 2);
     CHECK(p1.resident_chunks_in_layer(3) == 2);
-    // Pressure shrink (over_budget) still sheds L2 chunk 1 then L3 chunk 1 down to base=1:
+    // Pressure shrink to 8 (feasible 2-chunk floor): sheds deepest L0 highest chunks first (3, then 2):
     p1.set_budget(8);
+    CHECK(p1.effective_pressure_floor(0) == 2);
     auto sh1 = p1.next(a1 + 5);
-    expect_action(sh1, chunk_pager::kind::free, 2, 1);
+    expect_action(sh1, chunk_pager::kind::free, 0, 3);
     p1.apply_free(sh1.layer, sh1.chunk);
     auto sh2 = p1.next(a1 + 6);
-    expect_action(sh2, chunk_pager::kind::free, 3, 1);
+    expect_action(sh2, chunk_pager::kind::free, 0, 2);
     p1.apply_free(sh2.layer, sh2.chunk);
+    CHECK(p1.resident_chunks_in_layer(0) == 2);
+    CHECK(p1.resident(0, 0) && p1.resident(0, 1));
+    CHECK(p1.resident_chunks_in_layer(2) == 2);
+    CHECK(p1.resident_chunks_in_layer(3) == 2);
+    // Further pressure shrink to 6 (< 2*4): relaxes floor to base=1 and sheds coldest L2 then L3:
+    p1.set_budget(6);
+    CHECK(p1.effective_pressure_floor(2) == 1);
+    auto sh3 = p1.next(a1 + 7);
+    expect_action(sh3, chunk_pager::kind::free, 2, 1);
+    p1.apply_free(sh3.layer, sh3.chunk);
+    auto sh4 = p1.next(a1 + 8);
+    expect_action(sh4, chunk_pager::kind::free, 3, 1);
+    p1.apply_free(sh4.layer, sh4.chunk);
+    CHECK(p1.resident_chunks_in_layer(0) == 2);
+    CHECK(p1.resident_chunks_in_layer(1) == 2);
     CHECK(p1.resident_chunks_in_layer(2) == 1);
     CHECK(p1.resident_chunks_in_layer(3) == 1);
+}
+
+static void seed_qwen4_boot_layout(chunk_pager & p,
+                                   const std::vector<int32_t> & wt,
+                                   int32_t cap,
+                                   int64_t & age) {
+    const int32_t n_pl = p.n_layers();
+    const int32_t base_n = p.base_chunks();
+    const int32_t k_chunks = p.chunks_per_layer();
+    const int32_t cs = p.slots_per_chunk();
+    std::vector<int32_t> prio((size_t) n_pl, 0);
+    std::vector<int32_t> order((size_t) n_pl, 0);
+    for (int32_t l = 0; l < n_pl; ++l) {
+        prio[(size_t) l] = 1000 - wt[(size_t) l];
+        order[(size_t) l] = l;
+    }
+    std::stable_sort(order.begin(), order.end(), [&](int32_t a, int32_t b) {
+        return prio[(size_t) a] < prio[(size_t) b];
+    });
+    p.set_evict_priority(prio);
+
+    std::vector<int32_t> res_c((size_t) n_pl, base_n);
+    int32_t resident = n_pl * base_n;
+    int32_t floor_c = base_n;
+    if (k_chunks >= 3 && cap >= n_pl * 3) {
+        floor_c = std::max<int32_t>(floor_c, 3);
+    } else if (k_chunks >= 2 && cap >= n_pl * 2) {
+        floor_c = std::max<int32_t>(floor_c, 2);
+    }
+    for (int32_t g = base_n; g < floor_c && resident < cap; ++g) {
+        for (int32_t pl : order) {
+            if (resident >= cap) break;
+            p.apply_alloc(pl, g, age++);
+            res_c[(size_t) pl] = g + 1;
+            ++resident;
+        }
+    }
+    double sum_wt = 0.0;
+    for (int32_t w : wt) sum_wt += (double) w;
+    const double mean_wt = sum_wt / (double) n_pl;
+    const double avg_slots = (double) cap * (double) cs / (double) n_pl;
+    while (resident < cap) {
+        int32_t best_pl = -1;
+        double best_def = -1e18;
+        for (int32_t pl = 0; pl < n_pl; ++pl) {
+            if (res_c[(size_t) pl] >= k_chunks) continue;
+            const double desired = (double) wt[(size_t) pl] * (avg_slots / mean_wt);
+            const double def = desired - (double) res_c[(size_t) pl] * (double) cs;
+            if (best_pl < 0 || def > best_def + 1e-6 ||
+                (std::abs(def - best_def) <= 1e-6 && prio[(size_t) pl] < prio[(size_t) best_pl])) {
+                best_pl = pl;
+                best_def = def;
+            }
+        }
+        if (best_pl < 0) break;
+        p.apply_alloc(best_pl, res_c[(size_t) best_pl], age++);
+        ++res_c[(size_t) best_pl];
+        ++resident;
+    }
+    CHECK(p.resident_chunks() == cap);
+}
+
+static std::vector<int32_t> qwen4_decode_weights_40() {
+    return {
+        236, 220, 232, 212, 204, 180, 152, 148, 148, 160,
+        144, 148, 176, 188, 204, 152, 156, 176, 188, 156,
+        136, 136, 184, 152, 132, 128, 160, 144, 132, 140,
+        124, 144, 136, 132, 156, 144, 152, 160, 168, 216
+    };
+}
+
+static void test_elastic_pressure_q2k_cal112_and_restore() {
+    SECTION("Pressure floor: Q2_K cal112 9-chunk borrow protects all GDN layers and preserves Decode weights");
+    const auto wt = qwen4_decode_weights_40();
+    for (const int32_t spc : {10, 20, 60}) {
+        chunk_pager::config c;
+        c.n_layers            = 40;
+        c.slots_per_layer     = 4 * spc;
+        c.slots_per_chunk     = spc;
+        c.base_chunks         = 1;
+        c.max_resident_chunks = 112;
+        chunk_pager p(c);
+        int64_t age = 1;
+        seed_qwen4_boot_layout(p, wt, 112, age);
+        const auto orig_prio = p.evict_priority();
+
+        // Simulate runtime chunk_paging_free_next() borrowing 9 chunks via
+        // temporary budget-1 tightening followed by restoring orig_budget.
+        for (int i = 0; i < 9; ++i) {
+            const int32_t orig_budget = p.budget();
+            p.set_budget(p.resident_chunks() - 1);
+            const auto a = p.next(++age);
+            p.set_budget(orig_budget);
+            CHECK(a.k == chunk_pager::kind::free);
+            if (a.k != chunk_pager::kind::free) break;
+            // Must shed the highest resident chunk index to keep chunks compact.
+            const int32_t res_before = p.resident_chunks_in_layer(a.layer);
+            CHECK(a.chunk == res_before - 1);
+            p.apply_free(a.layer, a.chunk, age);
+        }
+        CHECK(p.resident_chunks() == 103);
+        int32_t cnt_1 = 0, cnt_2 = 0, cnt_3 = 0, cnt_4 = 0;
+        for (int32_t l = 0; l < 40; ++l) {
+            const int32_t r = p.resident_chunks_in_layer(l);
+            CHECK(r >= 2); // zero GDN (or QSA) layers starved to 1 chunk
+            // Resident chunks remain compact [0 .. r-1].
+            for (int32_t g = 0; g < 4; ++g) {
+                CHECK(p.resident(l, g) == (g < r));
+            }
+            if (r == 1) ++cnt_1;
+            else if (r == 2) ++cnt_2;
+            else if (r == 3) ++cnt_3;
+            else if (r == 4) ++cnt_4;
+        }
+        CHECK(cnt_1 == 0);
+        CHECK(cnt_2 == 17);
+        CHECK(cnt_3 == 23);
+        CHECK(cnt_4 == 0);
+        // High-entropy early/late layers stay at 3 chunks instead of being double-evicted to 2.
+        for (int32_t hot_l : {0, 1, 2, 3, 39}) {
+            CHECK(p.resident_chunks_in_layer(hot_l) == 3);
+        }
+
+        // Simulate shrink_elastic_compute() restoring 9 chunks via round-robin cursor from L0.
+        size_t cursor = 0;
+        for (int i = 0; i < 9; ++i) {
+            bool restored = false;
+            for (int32_t k = 0; k < 40 && !restored; ++k) {
+                const int32_t pl = (int32_t) ((cursor + (size_t) k) % 40u);
+                for (int32_t g = 1; g < 4; ++g) {
+                    if (!p.resident(pl, g)) {
+                        p.apply_alloc(pl, g, ++age);
+                        cursor = (size_t) (pl + 1) % 40u;
+                        restored = true;
+                        break;
+                    }
+                }
+            }
+            CHECK(restored);
+        }
+        CHECK(p.resident_chunks() == 112);
+        // L0..L3 immediately rebound to 4 chunks for Decode, and Decode priority table is untouched.
+        for (int32_t l = 0; l < 4; ++l) {
+            CHECK(p.resident_chunks_in_layer(l) == 4);
+        }
+        for (int32_t l = 0; l < 40; ++l) {
+            CHECK(p.resident_chunks_in_layer(l) >= 2);
+        }
+        CHECK(p.evict_priority() == orig_prio);
+    }
+}
+
+static void test_elastic_pressure_smooth_120_threshold_16g_and_12g() {
+    SECTION("Pressure floor: 16G (128->119) and 12G (130->118) relax smoothly across 3*n_layers");
+    const auto wt = qwen4_decode_weights_40();
+    for (const auto & scenario : std::vector<std::pair<int32_t, int32_t>>{{128, 9}, {130, 12}}) {
+        const int32_t init_cap = scenario.first;
+        const int32_t borrow   = scenario.second;
+        chunk_pager::config c;
+        c.n_layers            = 40;
+        c.slots_per_layer     = 240;
+        c.slots_per_chunk     = 60;
+        c.base_chunks         = 1;
+        c.max_resident_chunks = init_cap;
+        chunk_pager p(c);
+        int64_t age = 1;
+        seed_qwen4_boot_layout(p, wt, init_cap, age);
+
+        for (int i = 0; i < borrow; ++i) {
+            const int32_t orig_budget = p.budget();
+            const int32_t target = p.resident_chunks() - 1;
+            p.set_budget(target);
+            CHECK(p.effective_pressure_floor(0) == (target >= 120 ? 3 : 2));
+            const auto a = p.next(++age);
+            p.set_budget(orig_budget);
+            CHECK(a.k == chunk_pager::kind::free);
+            if (a.k != chunk_pager::kind::free) break;
+            p.apply_free(a.layer, a.chunk, age);
+        }
+        CHECK(p.resident_chunks() == init_cap - borrow);
+        int32_t cnt_2 = 0, cnt_3 = 0;
+        for (int32_t l = 0; l < 40; ++l) {
+            const int32_t r = p.resident_chunks_in_layer(l);
+            CHECK(r >= 2 && r <= 3);
+            if (r == 2) ++cnt_2;
+            else if (r == 3) ++cnt_3;
+        }
+        CHECK(cnt_2 == 120 - (init_cap - borrow));
+        CHECK(cnt_3 == 40 - cnt_2);
+    }
+}
+
+static void test_elastic_pressure_q4_0_low_budget_fallback() {
+    SECTION("Pressure floor: Q4_0 K=3 sheds deep layers before falling back to base floor");
+    const auto wt = qwen4_decode_weights_40();
+    // 1) K=3 budget 84 -> 72 (crosses 2*40=80): must shed all four 3-chunk layers first,
+    //    so only 8 coldest layers drop to 1 chunk (never crossing base=1).
+    {
+        chunk_pager::config c;
+        c.n_layers            = 40;
+        c.slots_per_layer     = 96;
+        c.slots_per_chunk     = 32;
+        c.base_chunks         = 1;
+        c.max_resident_chunks = 84;
+        chunk_pager p(c);
+        int64_t age = 1;
+        seed_qwen4_boot_layout(p, wt, 84, age);
+        p.set_budget(72);
+        while (p.resident_chunks() > 72) {
+            const auto a = p.next(++age);
+            CHECK(a.k == chunk_pager::kind::free);
+            if (a.k != chunk_pager::kind::free) break;
+            p.apply_free(a.layer, a.chunk, age);
+        }
+        CHECK(p.resident_chunks() == 72);
+        int32_t cnt_1 = 0, cnt_2 = 0, cnt_3 = 0;
+        for (int32_t l = 0; l < 40; ++l) {
+            const int32_t r = p.resident_chunks_in_layer(l);
+            CHECK(r >= p.base_chunks());
+            if (r == 1) ++cnt_1;
+            else if (r == 2) ++cnt_2;
+            else if (r == 3) ++cnt_3;
+        }
+        CHECK(cnt_3 == 0);
+        CHECK(cnt_2 == 32);
+        CHECK(cnt_1 == 8);
+    }
+    // 2) Very low budget 64 -> 55 (< 2*40): makes deterministic progress down to 55 in
+    //    Decode evict_priority order without crossing base_chunks=1.
+    {
+        chunk_pager::config c;
+        c.n_layers            = 40;
+        c.slots_per_layer     = 96;
+        c.slots_per_chunk     = 32;
+        c.base_chunks         = 1;
+        c.max_resident_chunks = 64;
+        chunk_pager p(c);
+        int64_t age = 1;
+        seed_qwen4_boot_layout(p, wt, 64, age);
+        p.set_budget(55);
+        while (p.resident_chunks() > 55) {
+            const auto a = p.next(++age);
+            CHECK(a.k == chunk_pager::kind::free);
+            if (a.k != chunk_pager::kind::free) break;
+            p.apply_free(a.layer, a.chunk, age);
+        }
+        CHECK(p.resident_chunks() == 55);
+        for (int32_t l = 0; l < 40; ++l) {
+            CHECK(p.resident_chunks_in_layer(l) >= p.base_chunks());
+        }
+    }
+}
+
+static void test_elastic_pressure_without_entropy_weights() {
+    SECTION("Pressure floor: deterministic no-weight default sheds deepest layers first");
+    chunk_pager::config c;
+    c.n_layers            = 4;
+    c.slots_per_layer     = 80;
+    c.slots_per_chunk     = 20;
+    c.base_chunks         = 1;
+    c.max_resident_chunks = 0;
+    chunk_pager p(c);
+    int64_t age = 1;
+    p.apply_alloc(0, 1, age++);
+    p.apply_alloc(0, 2, age++);
+    p.apply_alloc(1, 1, age++);
+    p.apply_alloc(1, 2, age++);
+    p.apply_alloc(2, 1, age++);
+    p.apply_alloc(3, 1, age++);
+    CHECK(p.resident_chunks() == 10);
+
+    p.set_budget(9);
+    const auto a1 = p.next(age++);
+    expect_action(a1, chunk_pager::kind::free, 0, 1); // deepest layer (L0/L1 at 3), oldest empty chunk
+    p.apply_free(a1.layer, a1.chunk, age);
+    p.set_budget(8);
+    const auto a2 = p.next(age++);
+    expect_action(a2, chunk_pager::kind::free, 1, 1); // next deepest layer (L1 at 3)
+    p.apply_free(a2.layer, a2.chunk, age);
+    for (int32_t l = 0; l < 4; ++l) {
+        CHECK(p.resident_chunks_in_layer(l) == 2);
+    }
+}
+
+static void test_elastic_pressure_explicit_margin_floor_and_retry() {
+    SECTION("Pressure floor: explicit margin/floor validation, failed-tx retry, and protected fallback");
+    chunk_pager::config c;
+    c.n_layers        = 3;
+    c.slots_per_layer = 80;
+    c.slots_per_chunk = 20;
+    c.base_chunks     = 1;
+    chunk_pager p(c);
+
+    // Valid baseline policy, then verify failed validation leaves it intact (strong exception guarantee).
+    chunk_pager::elastic_eviction_config policy;
+    policy.resident_floor = {2, 2, 2};
+    policy.compute_margin = {1, 9, 5}; // L1 highest compute margin (e.g., QSA)
+    p.set_elastic_eviction_config(policy);
+
+    chunk_pager::elastic_eviction_config bad;
+    bad.resident_floor = {2, 2};
+    CHECK_THROWS(p.set_elastic_eviction_config(bad));
+    bad.resident_floor = {2, 2, 5};
+    CHECK_THROWS(p.set_elastic_eviction_config(bad));
+    bad.resident_floor = {};
+    bad.compute_margin = {1, 2};
+    CHECK_THROWS(p.set_elastic_eviction_config(bad));
+    bad.compute_margin = {};
+    bad.min_floor_chunks = -1;
+    CHECK_THROWS(p.set_elastic_eviction_config(bad));
+    CHECK(p.get_elastic_eviction_config().resident_floor == policy.resident_floor);
+    CHECK(p.get_elastic_eviction_config().compute_margin == policy.compute_margin);
+
+    int64_t age = 1;
+    p.apply_alloc(0, 1, age++);
+    p.apply_alloc(0, 2, age++);
+    p.apply_alloc(0, 3, age++);
+    p.apply_alloc(1, 1, age++);
+    p.apply_alloc(1, 2, age++);
+    p.apply_alloc(2, 1, age++);
+    p.apply_alloc(2, 2, age++);
+    CHECK(p.resident_chunks() == 10); // L0=4, L1=3, L2=3
+
+    // Failed backend transaction / retry: set_budget(9) -> next() -> restore budget(10)
+    // without calling apply_free() must leave zero stale pressure state, and retry gives
+    // the exact same deterministic decision.
+    p.set_budget(10);
+    p.set_budget(9);
+    const auto attempt1 = p.next(age + 1);
+    expect_action(attempt1, chunk_pager::kind::free, 0, 3); // deepest layer, highest chunk index
+    p.set_budget(10);
+    expect_action(p.next(age + 2), chunk_pager::kind::none, -1, -1); // no leaked pressure state!
+    p.set_budget(9);
+    const auto attempt2 = p.next(age + 2);
+    expect_action(attempt2, chunk_pager::kind::free, 0, 3); // deterministic retry
+    p.apply_free(attempt2.layer, attempt2.chunk, age + 2);
+
+    // Now all three layers are at depth 3; higher compute_margin (L1=9 > L2=5 > L0=1) is shed first.
+    p.set_budget(8);
+    const auto margin_pick = p.next(age + 3);
+    expect_action(margin_pick, chunk_pager::kind::free, 1, 2);
+    p.apply_free(margin_pick.layer, margin_pick.chunk, age + 3);
+
+    // Explicit per-layer asymmetric floor: protect L0 at 3 chunks even while L2 is at 3 chunks.
+    chunk_pager::elastic_eviction_config asym;
+    asym.resident_floor = {3, 2, 2};
+    asym.compute_margin = {10, 5, 1}; // L0 has higher margin, yet floor=3 must protect L0
+    p.set_elastic_eviction_config(asym);
+    p.set_budget(7); // floor sum 3+2+2 = 7 fits
+    CHECK(p.effective_pressure_floor(0) == 3);
+    const auto asym_pick = p.next(age + 4);
+    expect_action(asym_pick, chunk_pager::kind::free, 2, 2); // L2 shed instead of protected-floor L0
+    p.apply_free(asym_pick.layer, asym_pick.chunk, age + 4);
+    CHECK(p.resident_chunks_in_layer(0) == 3);
+    CHECK(p.resident_chunks_in_layer(1) == 2);
+    CHECK(p.resident_chunks_in_layer(2) == 2);
+
+    // Protected-layer fallback: when the only layer above floor (L0) is fully protected
+    // (or skipped), pressure shrink relaxes to base_chunks_ so OOM shrink makes progress
+    // on warm layers without touching protected/base chunks.
+    p.set_protected(0, 1, true);
+    p.set_protected(0, 2, true);
+    p.set_budget(6); // floor sum 7 > 6 relaxes to base; also test feasible floor with protected deep layer
+    const auto fb = p.next(age + 5);
+    CHECK(fb.k == chunk_pager::kind::free);
+    CHECK(fb.layer == 1 && fb.chunk == 1); // L1/L2 warm, L1 has higher margin (5 > 1)
+    p.apply_free(fb.layer, fb.chunk, age + 5);
+    CHECK(p.resident_chunks_in_layer(0) == 3); // protected chunks untouched
+    CHECK(p.resident_chunks_in_layer(1) == 1);
+
+    // Feasible explicit floor where the only layer above floor is protected:
+    // L0=3 (protected chunks 1,2), L1=1, L2=2 (warm); set floor={2,1,2} (sum=5 <= budget=5)
+    // while resident=6 > 5 -> Pass 1 sees only L0>floor(0) which is protected, Pass 2 frees L2!
+    chunk_pager::elastic_eviction_config prot_floor;
+    prot_floor.resident_floor = {2, 1, 2};
+    p.set_elastic_eviction_config(prot_floor);
+    p.set_budget(5);
+    CHECK(p.effective_pressure_floor(2) == 2);
+    const auto fb2 = p.next(age + 6);
+    expect_action(fb2, chunk_pager::kind::free, 2, 1);
+    p.apply_free(fb2.layer, fb2.chunk, age + 6);
+    CHECK(p.resident_chunks() == 5);
 }
 
 int main() {
@@ -2119,6 +2522,11 @@ int main() {
     test_p2_headroom_still_gated_by_memory();
     test_p2_headroom_respects_budget();
     test_evict_priority();
+    test_elastic_pressure_q2k_cal112_and_restore();
+    test_elastic_pressure_smooth_120_threshold_16g_and_12g();
+    test_elastic_pressure_q4_0_low_budget_fallback();
+    test_elastic_pressure_without_entropy_weights();
+    test_elastic_pressure_explicit_margin_floor_and_retry();
 
     // ── live_union under chunk_paging (omits static +prefetch_slots reserve) ─
     {
@@ -2216,6 +2624,260 @@ int main() {
         CHECK(p192.base_chunks() == 3);
         CHECK(p192.base_slots() == 72);
         CHECK(p192.resident_chunks() == 120);
+    }
+
+    {
+        SECTION("Decoupled prealloc/boot & elastic_compute repay RAM reserve resolution");
+        // Neither env var explicit -> preserves legacy 1200 MiB default even when unset watermark defaults to 3072 MiB.
+        CHECK(chunk_pager::resolve_prealloc_reserve_kib(false, 3072LL * 1024, false, 1536LL * 1024) == 1200LL * 1024);
+        CHECK(chunk_pager::resolve_repay_reserve_kib(false, 3072LL * 1024, false, 1536LL * 1024) == 0);
+        // Both watermarks explicit (RAM-tiered defaults): decoupled from grow_high (shrink_low + 150 MiB prealloc, +128 MiB repay).
+        CHECK(chunk_pager::resolve_prealloc_reserve_kib(true, 1550LL * 1024, true, 1200LL * 1024) == 1350LL * 1024);
+        CHECK(chunk_pager::resolve_prealloc_reserve_kib(true, 1450LL * 1024, true,  950LL * 1024) == 1100LL * 1024);
+        CHECK(chunk_pager::resolve_prealloc_reserve_kib(true, 1000LL * 1024, true,  600LL * 1024) ==  750LL * 1024);
+        CHECK(chunk_pager::resolve_prealloc_reserve_kib(true, 2400LL * 1024, true, 1600LL * 1024) == 1750LL * 1024);
+        CHECK(chunk_pager::resolve_repay_reserve_kib(true, 1550LL * 1024, true, 1200LL * 1024) == 1328LL * 1024);
+        CHECK(chunk_pager::resolve_repay_reserve_kib(true, 1450LL * 1024, true,  950LL * 1024) == 1078LL * 1024);
+        CHECK(chunk_pager::resolve_repay_reserve_kib(true, 1000LL * 1024, true,  600LL * 1024) ==  728LL * 1024);
+        CHECK(chunk_pager::resolve_repay_reserve_kib(true, 2400LL * 1024, true, 1600LL * 1024) == 1728LL * 1024);
+        // Tight / inverted grow_high clamping: stays within [shrink_low, max(shrink_low, grow_high)].
+        CHECK(chunk_pager::resolve_prealloc_reserve_kib(true, 1300LL * 1024, true, 1200LL * 1024) == 1300LL * 1024);
+        CHECK(chunk_pager::resolve_repay_reserve_kib(true, 1280LL * 1024, true, 1200LL * 1024) == 1280LL * 1024);
+        CHECK(chunk_pager::resolve_prealloc_reserve_kib(true, 1100LL * 1024, true, 1200LL * 1024) == 1200LL * 1024);
+        CHECK(chunk_pager::resolve_repay_reserve_kib(true, 1100LL * 1024, true, 1200LL * 1024) == 1200LL * 1024);
+        // Single-sided explicit overrides: shrink_low only -> shrink_low + buffer; grow_high only -> grow_high.
+        CHECK(chunk_pager::resolve_prealloc_reserve_kib(false, 3072LL * 1024, true, 1600LL * 1024) == 1750LL * 1024);
+        CHECK(chunk_pager::resolve_prealloc_reserve_kib(false, 3072LL * 1024, true,  800LL * 1024) ==  950LL * 1024);
+        CHECK(chunk_pager::resolve_repay_reserve_kib(false, 3072LL * 1024, true, 1200LL * 1024) == 1328LL * 1024);
+        CHECK(chunk_pager::resolve_prealloc_reserve_kib(true, 2000LL * 1024, false, 1536LL * 1024) == 2000LL * 1024);
+        CHECK(chunk_pager::resolve_repay_reserve_kib(true, 2000LL * 1024, false, 1536LL * 1024) == 2000LL * 1024);
+
+        // Elastic-compute repayment temporary budget helper.
+        const size_t chunk_b = 60u * 1024u * 1024u;
+        // Tightened budget (prev=104 < full=132) with resident=103 repaying 2 chunks (120 MiB) -> budget 105.
+        CHECK(chunk_pager::resolve_repay_budget(104, 132, 103, 2u * chunk_b, chunk_b) == 105);
+        // Never exceeds full_budget even if target_bytes is larger.
+        CHECK(chunk_pager::resolve_repay_budget(130, 132, 130, 5u * chunk_b, chunk_b) == 132);
+        // Unlimited budget (prev=0), target_bytes=0, or already at full_budget -> unchanged.
+        CHECK(chunk_pager::resolve_repay_budget(0, 132, 103, 2u * chunk_b, chunk_b) == 0);
+        CHECK(chunk_pager::resolve_repay_budget(104, 132, 103, 0, chunk_b) == 104);
+        CHECK(chunk_pager::resolve_repay_budget(132, 132, 130, 2u * chunk_b, chunk_b) == 132);
+        // Never shrinks below prev_budget if resident + need_chunks < prev_budget.
+        CHECK(chunk_pager::resolve_repay_budget(110, 132, 103, 2u * chunk_b, chunk_b) == 110);
+    }
+
+    SECTION("a long media graph can consume prefill headroom after the first loan");
+    {
+        // Qwen4, W=92, base=3, one growth chunk per layer. At 82K
+        // history the 272-row graph needed ~208 MiB even though only
+        // (272 - 256) rows contributed to the upfront elastic loan.
+        constexpr int64_t chunk_kb = 23 * 1728;
+        constexpr int64_t floor_kb = 1024 * 1024;
+        const int32_t chunks = pf_delta_missing_chunks(9, 23, 272, 8, 0, 0);
+        CHECK(chunks == 9);
+        const int64_t bank_kb = chunks * chunk_kb;
+        int64_t available = 1051 * 1024;
+        const auto reclaim_chunks = [&]() {
+            const size_t deficit = pf_delta_reclaim_bytes(available, floor_kb, bank_kb);
+            return (int64_t) ((deficit + chunk_kb * 1024 - 1) / (chunk_kb * 1024));
+        };
+        CHECK(reclaim_chunks() == 9);
+        available += reclaim_chunks() * chunk_kb;
+        CHECK(pf_delta_prealloc_mem_allows(available, floor_kb, bank_kb));
+        available += chunk_kb - 208 * 1024;
+        CHECK(!pf_delta_prealloc_mem_allows(available, floor_kb, bank_kb));
+        CHECK(reclaim_chunks() == 4);
+        available += reclaim_chunks() * chunk_kb;
+        CHECK(pf_delta_prealloc_mem_allows(available, floor_kb, bank_kb));
+        CHECK(reclaim_chunks() == 0);
+    }
+
+    SECTION("prefill headroom can only evict unprotected growth chunks");
+    {
+        auto config = cfg(40, 100, 25);
+        config.base_chunks = 3;
+        chunk_pager pager(config);
+        for (int32_t layer = 0; layer < 40; ++layer) {
+            pager.apply_alloc(layer, 3, 1);
+            pager.set_protected(layer, 3, layer < 32);
+        }
+        constexpr int64_t chunk_kb = 44 * 1024;
+        constexpr int64_t floor_kb = 1024 * 1024;
+        int64_t available = 1051 * 1024;
+        const auto reclaim = [&](int32_t missing) {
+            const size_t target = pf_delta_reclaim_bytes(available, floor_kb, missing * chunk_kb);
+            size_t freed = 0;
+            while (freed < target) {
+                pager.set_budget(pager.resident_chunks() - 1);
+                const auto action = pager.next(2);
+                if (action.k != chunk_pager::kind::free) {
+                    break;
+                }
+                CHECK(action.chunk == 3 && action.layer >= 32);
+                pager.apply_free(action.layer, action.chunk, 2);
+                freed += chunk_kb * 1024;
+                available += chunk_kb;
+            }
+            pager.set_budget(pager.resident_chunks());
+            return freed;
+        };
+        CHECK(reclaim(7) == 7 * chunk_kb * 1024);
+        CHECK(pf_delta_prealloc_mem_allows(available, floor_kb, 7 * chunk_kb));
+        CHECK(reclaim(7) == 0);
+        CHECK(reclaim(9) == chunk_kb * 1024); // only one more safe chunk
+        CHECK(!pf_delta_prealloc_mem_allows(available, floor_kb, 9 * chunk_kb));
+        CHECK(reclaim(9) == 0);
+        CHECK(pager.resident_chunks() == 40 * 3 + 32);
+        CHECK(pager.budget() == pager.resident_chunks());
+    }
+
+    SECTION("decide_paging_pressure: explicit SHRINK_LOW_MB steady-state vs urgent need_mb > 0");
+    {
+        auto make_input = [](bool pool_mode) {
+            paging_pressure_input in;
+            in.avail_kb = 1272LL * 1024;
+            in.low_mb = 1876;
+            in.high_mb = 2388;
+            in.need_mb = 0;
+            in.current_bytes = 200ULL * 55ULL * 1024ULL * 1024ULL;
+            in.pressure_full_bytes = 220ULL * 55ULL * 1024ULL * 1024ULL;
+            in.pool_mode = pool_mode;
+            in.full_budget = 220;
+            in.pager_budget = 220;
+            in.resident = 200;
+            in.base_total = 120;
+            in.shortage_sum = 0;
+            in.can_grow = true;
+            in.shrink_low_explicit = true;
+            in.grow_high_explicit = true;
+            in.chunk_bytes = 55ULL * 1024ULL * 1024ULL;
+            in.configured_watermarks.shrink_low_kb = 1200LL * 1024;
+            in.configured_watermarks.grow_high_kb  = 1600LL * 1024;
+            in.pool_state.alive = 80;
+            in.pool_state.target = 100;
+            in.pool_state.floor = 16;
+            in.pool_state.free_entries = 4;
+            in.pool_state.trim_enabled = true;
+            return in;
+        };
+
+        // 1) Steady-state poll (need_mb == 0) with explicit SHRINK_LOW_MB=1200:
+        //    must still respect 1200 MiB and NOT shrink at avail=1272 MiB (both non-pool & pool).
+        for (bool pool_mode : { false, true }) {
+            auto in = make_input(pool_mode);
+            in.need_mb = 0;
+            const auto plan = decide_paging_pressure(in);
+            CHECK(plan.low_eff_kb == 1200LL * 1024);
+            CHECK(plan.decide_in.override_low_kb == 1200LL * 1024);
+            CHECK(plan.decision.v == chunk_pager::verdict::hold);
+            CHECK(plan.motion == paging_motion::hold);
+        }
+
+        // 2) Urgent demand reclaim (low_mb=1876, need_mb=980) at avail=1272 MiB:
+        //    must honor caller low_mb=1876 instead of clamping down to SHRINK_LOW_MB=1200,
+        //    and keep low_eff_kb == override_low_kb so no misleading warning is logged.
+        {
+            auto in = make_input(/*pool_mode=*/false);
+            in.need_mb = 980;
+            const auto plan = decide_paging_pressure(in);
+            CHECK(plan.low_eff_kb == 1876LL * 1024);
+            CHECK(plan.decide_in.override_low_kb == 1876LL * 1024);
+            CHECK(plan.decision.v == chunk_pager::verdict::free_one);
+            CHECK(plan.decision.why == chunk_pager::reason::shrink_lowmem);
+            CHECK(plan.motion == paging_motion::release_chunks);
+            CHECK(paging_motion_releases(plan.motion));
+        }
+        {
+            // Pool mode with free entries -> release_pool_trim.
+            auto in = make_input(/*pool_mode=*/true);
+            in.need_mb = 980;
+            const auto plan = decide_paging_pressure(in);
+            CHECK(plan.low_eff_kb == 1876LL * 1024);
+            CHECK(plan.decide_in.override_low_kb == 1876LL * 1024);
+            CHECK(plan.decision.v == chunk_pager::verdict::free_one);
+            CHECK(plan.pool_action == pool_pressure_action::trim_one);
+            CHECK(plan.motion == paging_motion::release_pool_trim);
+            CHECK(paging_motion_releases(plan.motion));
+
+            // Pool mode without free entries -> release_pool_unbind.
+            in.pool_state.free_entries = 0;
+            const auto plan_unbind = decide_paging_pressure(in);
+            CHECK(plan_unbind.pool_action == pool_pressure_action::unbind_logical);
+            CHECK(plan_unbind.motion == paging_motion::release_pool_unbind);
+            CHECK(paging_motion_releases(plan_unbind.motion));
+        }
+
+        // 3) Urgent caller with lower low_mb (1000) than explicit SHRINK_LOW_MB (1200):
+        //    still honors max(1200, 1000) = 1200 MiB and keeps low_eff_kb == override_low_kb.
+        {
+            auto in = make_input(/*pool_mode=*/false);
+            in.avail_kb = 1100LL * 1024;
+            in.low_mb = 1000;
+            in.high_mb = 1500;
+            in.need_mb = 500;
+            const auto plan = decide_paging_pressure(in);
+            CHECK(plan.low_eff_kb == 1200LL * 1024);
+            CHECK(plan.decide_in.override_low_kb == 1200LL * 1024);
+            CHECK(plan.motion == paging_motion::release_chunks);
+        }
+
+        // 4) Non-explicit shrink_low with explicit grow_high=1600 and urgent low_mb=1876:
+        //    wm stays valid while override_low_kb still triggers shrink at avail=1700.
+        {
+            auto in = make_input(/*pool_mode=*/false);
+            in.shrink_low_explicit = false;
+            in.grow_high_explicit = true;
+            in.avail_kb = 1700LL * 1024;
+            in.low_mb = 1876;
+            in.high_mb = 2388;
+            in.need_mb = 980;
+            const auto plan = decide_paging_pressure(in);
+            CHECK(plan.wm.valid());
+            CHECK(plan.low_eff_kb == 1876LL * 1024);
+            CHECK(plan.motion == paging_motion::release_chunks);
+        }
+
+        // 5) Base-chunk floor stays strictly protected even on urgent need_mb > 0.
+        {
+            auto in = make_input(/*pool_mode=*/false);
+            in.resident = in.base_total;
+            in.need_mb = 980;
+            const auto plan = decide_paging_pressure(in);
+            CHECK(plan.decision.v == chunk_pager::verdict::hold);
+            CHECK(plan.motion == paging_motion::hold);
+        }
+
+        // 6) Urgent pre-allocation caller (need_mb > 0) at avail above low_mb and above
+        //    explicit GROW_HIGH_MB=1600 (e.g. avail=1950 < high_mb+need_mb=3368) with
+        //    prealloc=true must NOT grow/restore MoE chunks right before mmproj loads
+        //    (both non-pool and pool modes).
+        for (bool pool_mode : { false, true }) {
+            auto in = make_input(pool_mode);
+            in.avail_kb = 1950LL * 1024;
+            in.low_mb = 1876;
+            in.high_mb = 2388;
+            in.need_mb = 980;
+            in.grow_high_explicit = true;
+            in.prealloc = true;
+            const auto plan = decide_paging_pressure(in);
+            CHECK(!plan.restore_watermark_ok);
+            CHECK(plan.motion == paging_motion::hold);
+            CHECK(!paging_motion_restores(plan.motion));
+        }
+        // Contrast: steady-state (need_mb == 0) with explicit GROW_HIGH_MB=1600 at
+        // avail=1950 MiB still honors explicit 1600 MiB and permits restore.
+        for (bool pool_mode : { false, true }) {
+            auto in = make_input(pool_mode);
+            in.avail_kb = 1950LL * 1024;
+            in.low_mb = 1200;
+            in.high_mb = 2388;
+            in.need_mb = 0;
+            in.grow_high_explicit = true;
+            in.prealloc = true;
+            const auto plan = decide_paging_pressure(in);
+            CHECK(plan.restore_watermark_ok);
+            CHECK(paging_motion_restores(plan.motion));
+        }
     }
 
     std::fprintf(stderr, "MOE-CHUNK-PAGER %s (%d failure(s))\n",

@@ -7,7 +7,6 @@
 // `expert_to_pos` 排序，再把物理 position 连续的专家切成 run，一次 preadv
 // 读完。这里只放不依赖 llama/ggml/后端、可在 host 上单测的部分：
 //
-//   * `parse_mode` / `env_mode`：`LLAMA_MOE_MERGE_PREFETCH=0|1|2` 的语义；
 //   * `plan_batch`：空 batch / 单专家 / 连续 run / 间隔 run / run > max /
 //     跨层拒绝 / 只统计模式；
 //   * `execute_plan`：真正执行时「部分读失败必须重读整个 run」的保守回退。
@@ -26,6 +25,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <exception>
 #include <numeric>
 #include <vector>
 
@@ -37,15 +37,6 @@ enum class mode : int {
     project = 1,   // 只统计「如果合并能省多少」，不改变实际读
     merge   = 2,   // 排序 + 连续段一次 preadv
 };
-
-inline int parse_mode(const char * value) {
-    const int raw = value ? std::atoi(value) : 0;
-    return raw < 0 ? 0 : (raw > 2 ? 2 : raw);
-}
-
-inline int env_mode() {
-    return parse_mode(std::getenv("LLAMA_MOE_MERGE_PREFETCH"));
-}
 
 struct item {
     int32_t layer  = -1;
@@ -218,12 +209,13 @@ inline plan plan_batch(const std::vector<item> & items, int mode_value, int max_
 }
 
 struct exec_stats {
-    int merged_runs   = 0;
-    int fallback_runs = 0;
-    int experts       = 0;
-    int syscalls      = 0;
-    int zerocopy_runs = 0;
-    int scatter_runs  = 0;
+    int merged_runs         = 0;
+    int fallback_runs       = 0;
+    int fallback_exceptions = 0;
+    int experts             = 0;
+    int syscalls            = 0;
+    int zerocopy_runs       = 0;
+    int scatter_runs        = 0;
     int syscalls_saved() const { return experts > syscalls ? experts - syscalls : 0; }
 };
 
@@ -231,11 +223,13 @@ struct exec_stats {
 ///   read_run(order, unit) -> bool  : 一次 preadv；false/异常都表示本 run 未成功
 ///   read_one(index)                : 逐专家读（index 是输入下标）
 ///   on_merged(order, unit)         : 合并读成功后的发布/记账（逐专家）
+///   on_run_error(unit, reason)     : 可选；合并读抛异常时的告警钩子
 ///
 /// 回退语义是这里的核心：read_run 失败时**整个 unit 的每个专家都调用
 /// read_one**，不会只读第一个。
-template <class ReadRun, class ReadOne, class OnMerged>
-exec_stats execute_plan(const plan & p, ReadRun read_run, ReadOne read_one, OnMerged on_merged) {
+template <class ReadRun, class ReadOne, class OnMerged, class OnRunError>
+exec_stats execute_plan(const plan & p, ReadRun read_run, ReadOne read_one,
+                        OnMerged on_merged, OnRunError on_run_error) {
     exec_stats out;
     for (const auto & u : p.units) {
         const bool want_merge = u.merged && u.count > 1;
@@ -243,8 +237,14 @@ exec_stats execute_plan(const plan & p, ReadRun read_run, ReadOne read_one, OnMe
         if (want_merge) {
             try {
                 ok = read_run(p.order, u) ? true : false;
+            } catch (const std::exception & e) {
+                ok = false;
+                out.fallback_exceptions++;
+                on_run_error(u, e.what());
             } catch (...) {
                 ok = false;
+                out.fallback_exceptions++;
+                on_run_error(u, "unknown exception");
             }
         }
         if (want_merge && ok) {
@@ -267,6 +267,12 @@ exec_stats execute_plan(const plan & p, ReadRun read_run, ReadOne read_one, OnMe
         }
     }
     return out;
+}
+
+template <class ReadRun, class ReadOne, class OnMerged>
+exec_stats execute_plan(const plan & p, ReadRun read_run, ReadOne read_one, OnMerged on_merged) {
+    return execute_plan(p, read_run, read_one, on_merged,
+                        [](const unit &, const char *) {});
 }
 
 } // namespace prefetch_merge

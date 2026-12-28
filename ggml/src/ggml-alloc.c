@@ -470,6 +470,7 @@ struct hash_node {
     bool swiglu_keep_srcs;
     bool ssm_conv_reuse_x;
     bool ssm_conv_keep_state;
+    struct ggml_tensor * fusion_keep[2];
 };
 
 struct tensor_alloc {
@@ -1030,6 +1031,173 @@ static int ggml_gallocr_swiglu_mmid_keep_alive(
     return 0;
 }
 
+static struct ggml_tensor * ggml_gallocr_unwrap_base(struct ggml_tensor * t) {
+    while (t != NULL && ggml_impl_is_view(t)) {
+        t = t->view_src;
+    }
+    return t;
+}
+
+static bool ggml_gallocr_can_keep_alive(ggml_gallocr_t galloc, struct ggml_tensor * base) {
+    if (base == NULL || base->data != NULL || base->buffer != NULL) {
+        return false;
+    }
+    if (base->flags & (GGML_TENSOR_FLAG_INPUT | GGML_TENSOR_FLAG_OUTPUT)) {
+        return false;
+    }
+    struct hash_node * hn = ggml_gallocr_hash_get(galloc, base);
+    return hn->n_children > 0 || hn->n_views > 0;
+}
+
+static void ggml_gallocr_attach_fusion_keep(
+        ggml_gallocr_t galloc, struct ggml_tensor * term, struct ggml_tensor * keep) {
+    if (term == NULL || !ggml_gallocr_can_keep_alive(galloc, keep)) {
+        return;
+    }
+    struct hash_node * term_hn = ggml_gallocr_hash_get(galloc, term);
+    for (int k = 0; k < 2; k++) {
+        if (term_hn->fusion_keep[k] == keep) {
+            return;
+        }
+    }
+    for (int k = 0; k < 2; k++) {
+        if (term_hn->fusion_keep[k] == NULL) {
+            term_hn->fusion_keep[k] = keep;
+            ggml_gallocr_hash_get(galloc, keep)->n_children += 1;
+            return;
+        }
+    }
+}
+
+// QSA Lightning Indexer: [CONT(q)] -> MUL_MAT(K, Q) -> [RESHAPE_4D] -> RELU -> PERMUTE -> CONT -> SUM_ROWS
+// [+ optional ADD(bias)]. Keeping Q (both q_cont and q_orig when CONT(q) is present) alive through
+// SUM_ROWS (and trailing ADD(bias)) prevents gallocr from allocating SUM_ROWS / ADD over Q's freed
+// buffer (which otherwise triggers htp_tensors_overlap(dst, q) and blocks HTP_OP_LIGHTNING_INDEXER).
+static void ggml_gallocr_qsa_lightning_indexer_keep_alive(
+        ggml_gallocr_t galloc,
+        const struct ggml_cgraph * graph,
+        const int * node_buffer_ids,
+        int i) {
+    struct ggml_tensor * sum_node = graph->nodes[i];
+    if (sum_node->op != GGML_OP_SUM_ROWS || sum_node->type != GGML_TYPE_F32 || sum_node->src[0] == NULL) {
+        return;
+    }
+    struct ggml_tensor * pcont = sum_node->src[0];
+    if (pcont->op != GGML_OP_CONT || pcont->src[0] == NULL) {
+        return;
+    }
+    struct ggml_tensor * perm = pcont->src[0];
+    if (perm->op != GGML_OP_PERMUTE || perm->src[0] == NULL) {
+        return;
+    }
+    struct ggml_tensor * relu = perm->src[0];
+    if (relu->op != GGML_OP_UNARY || ggml_get_unary_op(relu) != GGML_UNARY_OP_RELU || relu->src[0] == NULL) {
+        return;
+    }
+    struct ggml_tensor * r_in = relu->src[0];
+    struct ggml_tensor * mm   = NULL;
+    if (r_in->op == GGML_OP_MUL_MAT) {
+        mm = r_in;
+    } else if (r_in->op == GGML_OP_RESHAPE && r_in->src[0] != NULL && r_in->src[0]->op == GGML_OP_MUL_MAT) {
+        mm = r_in->src[0];
+    }
+    if (mm == NULL || mm->src[0] == NULL || mm->src[1] == NULL || mm->type != GGML_TYPE_F32) {
+        return;
+    }
+
+    struct ggml_tensor * q_in   = mm->src[1];
+    struct ggml_tensor * q_node = (q_in->op == GGML_OP_RESHAPE && q_in->src[0] != NULL) ? q_in->src[0] : q_in;
+    struct ggml_tensor * q0     = ggml_gallocr_unwrap_base(q_node);
+    struct ggml_tensor * q1     = (q_node->op == GGML_OP_CONT && q_node->src[0] != NULL)
+        ? ggml_gallocr_unwrap_base(q_node->src[0])
+        : NULL;
+
+    // Extend to immediately following ADD(sum_node[, bias]) if present on the same buffer.
+    struct ggml_tensor * term = sum_node;
+    const int sum_buf = get_node_buffer_id(node_buffer_ids, i);
+    const int scan_end = i + 4 < graph->n_nodes ? i + 4 : graph->n_nodes;
+    for (int j = i + 1; j < scan_end; j++) {
+        struct ggml_tensor * cand = graph->nodes[j];
+        if (ggml_op_is_empty(cand->op)) {
+            continue;
+        }
+        if (cand->op == GGML_OP_ADD && get_node_buffer_id(node_buffer_ids, j) == sum_buf) {
+            struct ggml_tensor * a0 = cand->src[0];
+            struct ggml_tensor * a1 = cand->src[1];
+            const bool uses_sum =
+                (a0 != NULL && (a0 == sum_node || (a0->op == GGML_OP_RESHAPE && a0->view_src == sum_node))) ||
+                (a1 != NULL && (a1 == sum_node || (a1->op == GGML_OP_RESHAPE && a1->view_src == sum_node)));
+            if (uses_sum) {
+                term = cand;
+            }
+        }
+        break;
+    }
+
+    ggml_gallocr_attach_fusion_keep(galloc, term, q0);
+    ggml_gallocr_attach_fusion_keep(galloc, term, q1);
+}
+
+static struct ggml_tensor * ggml_gallocr_unwrap_op(struct ggml_tensor * t) {
+    while (t != NULL && (t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE)) {
+        t = t->src[0];
+    }
+    return t;
+}
+
+// QSA block_topk (HTP_TOP_K_MASK_BLOCK_PICK): TOP_K(sc_in) -> GET_ROWS(sc_3d, top_blk_2d) ->
+// ARGSORT(DESC) -> GET_ROWS -> GET_ROWS -> GET_ROWS(pick_idx) -> FILL(-inf) -> FILL(0) -> SET_ROWS -> ADD.
+// Keeping sc_in and top_blk alive until ADD prevents gallocr from allocating kq_mask_all / ADD over
+// sc_in or top_blk (which otherwise blocks 10->1 HTP_TOP_K_MASK_BLOCK_PICK fusion at >=16K).
+static void ggml_gallocr_qsa_block_pick_keep_alive(
+        ggml_gallocr_t galloc,
+        const struct ggml_cgraph * graph,
+        const int * node_buffer_ids,
+        int i) {
+    GGML_UNUSED(node_buffer_ids);
+    struct ggml_tensor * add_t = graph->nodes[i];
+    if (add_t->op != GGML_OP_ADD || add_t->src[0] == NULL) {
+        return;
+    }
+    struct ggml_tensor * sr = ggml_gallocr_unwrap_op(add_t->src[0]);
+    if (sr == NULL || sr->op != GGML_OP_SET_ROWS || sr->src[1] == NULL) {
+        return;
+    }
+    struct ggml_tensor * g3 = ggml_gallocr_unwrap_op(sr->src[1]);
+    if (g3 == NULL || g3->op != GGML_OP_GET_ROWS || g3->src[0] == NULL || g3->src[1] == NULL) {
+        return;
+    }
+    struct ggml_tensor * pick_root = ggml_gallocr_unwrap_op(g3->src[1]);
+    if (pick_root == NULL || strcmp(pick_root->name, "qsa_block_pick_idx") != 0) {
+        return;
+    }
+    struct ggml_tensor * g2 = ggml_gallocr_unwrap_op(g3->src[0]);
+    if (g2 == NULL || g2->op != GGML_OP_GET_ROWS || g2->src[1] == NULL) {
+        return;
+    }
+    struct ggml_tensor * g1 = ggml_gallocr_unwrap_op(g2->src[1]);
+    if (g1 == NULL || g1->op != GGML_OP_GET_ROWS || g1->src[1] == NULL) {
+        return;
+    }
+    struct ggml_tensor * as = ggml_gallocr_unwrap_op(g1->src[1]);
+    if (as == NULL || as->op != GGML_OP_ARGSORT || as->src[0] == NULL) {
+        return;
+    }
+    struct ggml_tensor * g0 = ggml_gallocr_unwrap_op(as->src[0]);
+    if (g0 == NULL || g0->op != GGML_OP_GET_ROWS || g0->src[0] == NULL || g0->src[1] == NULL) {
+        return;
+    }
+    struct ggml_tensor * tb_op   = ggml_gallocr_unwrap_op(g0->src[1]);
+    if (tb_op == NULL || tb_op->op != GGML_OP_TOP_K) {
+        return;
+    }
+    struct ggml_tensor * sc_base = ggml_gallocr_unwrap_base(g0->src[0]);
+    struct ggml_tensor * tb_base = ggml_gallocr_unwrap_base(tb_op);
+
+    ggml_gallocr_attach_fusion_keep(galloc, add_t, sc_base);
+    ggml_gallocr_attach_fusion_keep(galloc, add_t, tb_base);
+}
+
 static void ggml_gallocr_release_parent(ggml_gallocr_t galloc, struct ggml_tensor * parent) {
     struct hash_node * p_hn = ggml_gallocr_hash_get(galloc, parent);
     p_hn->n_children -= 1;
@@ -1133,6 +1301,8 @@ static void ggml_gallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgr
                     ggml_gallocr_hash_get(galloc, keep[k])->n_children += 1;
                 }
             }
+            ggml_gallocr_qsa_lightning_indexer_keep_alive(galloc, graph, node_buffer_ids, i);
+            ggml_gallocr_qsa_block_pick_keep_alive(galloc, graph, node_buffer_ids, i);
         }
     }
 
@@ -1216,6 +1386,11 @@ static void ggml_gallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgr
             }
             if (s1 != NULL && s1 != s0) {
                 ggml_gallocr_release_parent(galloc, s1);
+            }
+        }
+        for (int k = 0; k < 2; k++) {
+            if (node_hn->fusion_keep[k] != NULL) {
+                ggml_gallocr_release_parent(galloc, node_hn->fusion_keep[k]);
             }
         }
     }

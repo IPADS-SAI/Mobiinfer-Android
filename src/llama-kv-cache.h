@@ -7,6 +7,8 @@
 #include "llama-memory.h"
 #include "llama-qwen4-kv-streamer.h"
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <mutex>
 #include <string>
@@ -119,7 +121,8 @@ public:
         // a model can hold more than one cache, so the tensor names have to stay unique
                  const char *   name_tag = "",
         llama_kv_paged_params   paged = {},
-                         bool   allow_attn_rot = true);
+                         bool   allow_attn_rot = true,
+                     uint32_t   n_swa_sink = 0);
 
     ~llama_kv_cache();
 
@@ -137,10 +140,12 @@ public:
     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
 
     bool get_can_shift() const override;
+    bool get_allow_pos_gap() const override { return n_swa_sink > 0; }
 
     void clear(bool data) override;
 
     size_t trim() override;
+    bool   reserve(uint32_t min_cells) override;
 
     void set_sync_cb(sync_cb_t cb) override;
 
@@ -168,6 +173,15 @@ public:
 
     // state write/load
 
+    uint32_t state_seq_min_kv_cells(llama_seq_id seq_id) const override {
+        if (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {
+            return 0;
+        }
+        return v_cells[seq_to_stream[seq_id]].seq_cell_count(seq_id);
+    }
+
+    bool state_needs_shift(llama_seq_id seq_id, llama_state_seq_flags flags) const override;
+
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) override;
 
@@ -191,12 +205,23 @@ public:
     size_t estimate_flash_streaming_savings() const;
     size_t enable_flash_streaming(const std::string & backing_path);
     bool   disable_flash_streaming();
-    size_t flash_streaming_saved_bytes() const { return stream_saved_bytes.load(std::memory_order_acquire); }
-    size_t flash_streaming_host_bytes() const;
+    struct stream_usage {
+        size_t backend_saved = 0; // full FA allocation minus the single backend staging layer
+        size_t host          = 0; // live staging and QSA payload, excluding unused LRU capacity
+        size_t saved() const { return backend_saved > host ? backend_saved - host : 0; }
+    };
+    stream_usage flash_streaming_usage() const;
+    size_t flash_streaming_saved_bytes() const { return flash_streaming_usage().saved(); }
+    size_t flash_streaming_host_bytes() const { return flash_streaming_usage().host; }
+    size_t flash_streaming_restore_peak_bytes() const; // owner thread only
     size_t flash_streaming_qsa_cache_bytes() const;
+    size_t flash_streaming_qsa_cache_capacity_bytes() const;
+    size_t flash_streaming_qsa_cache_default_bytes() const;
+    size_t flash_streaming_qsa_cache_restore_bytes() const;
     uint32_t flash_streaming_staging_cap_tokens() const;
     size_t release_flash_qsa_cache();
-    llama_qwen4_kv_streamer::stats flash_streaming_stats() const;
+    size_t restore_flash_qsa_cache();
+    llama_qwen4_kv_streamer::stats flash_streaming_stats(stream_usage * usage = nullptr) const;
 
     bool has_layer_id(int32_t il) const { return map_layer_ids.find(il) != map_layer_ids.end(); }
     bool stream_is_b2_layer(int32_t il) const;
@@ -207,7 +232,7 @@ public:
             uint32_t          n_live_before,
             const ggml_cgraph * gf,
             uint32_t          ubatch_n_tokens,
-            uint32_t          qsa_min_tokens,
+            bool              qsa_stream_topk,
             const llama_hparams & hp);
     bool stream_on_pre_attn(int32_t il);
     bool stream_on_qsa_topk(int32_t il, ggml_tensor * top_k);
@@ -219,7 +244,12 @@ public:
     uint32_t get_page_size()   const;
     uint32_t get_n_pages_alloc() const;
     uint32_t get_n_pages_max() const;
+    uint32_t get_n_pages_reserved() const { return n_pages_reserved; }
     uint64_t get_storage_gen() const;
+    uint64_t get_stat_grow_count()        const { return stat_grow_count; }
+    uint64_t get_stat_shrink_count()      const { return stat_shrink_count; }
+    uint64_t get_stat_resize_copy_bytes() const { return stat_resize_copy_bytes; }
+    uint64_t get_stat_resize_copy_cells() const { return stat_resize_copy_cells; }
 
     bool ensure_capacity_for_cells(uint32_t required_cells);
     bool ensure_capacity_for_restore(uint32_t cell_count);
@@ -263,6 +293,42 @@ public:
     ggml_tensor * get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
     ggml_tensor * get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
 
+    // read-only raw tensor & cell accessors for CLSM cross-model readers (e.g. DSpine2)
+    ggml_tensor * get_k_raw(int32_t il) const;
+    ggml_tensor * get_v_raw(int32_t il) const;
+    bool          get_v_trans() const { return v_trans; }
+    bool          get_attn_rot_k() const { return attn_rot_k; }
+    bool          get_attn_rot_v() const { return attn_rot_v; }
+    int32_t       get_attn_rot_k_n() const;
+    int32_t       get_attn_rot_v_n() const;
+    const float * get_attn_rot_hadamard(int64_t n_rot) const;
+    uint32_t      get_kv_alloc_size() const { return get_alloc_size(); }
+    uint64_t      get_edit_gen() const { return edit_gen; }
+    // True iff any KV mutation since `since_gen` could have modified or removed cells
+    // belonging to `seq_id` at positions <= `max_pos` (conservative on ring overflow).
+    bool          has_edit_since(uint64_t since_gen, llama_seq_id seq_id, llama_pos max_pos) const {
+        if (edit_gen == since_gen) {
+            return false;
+        }
+        if (edit_gen < since_gen || (edit_gen - since_gen) > k_edit_ring_size) {
+            return true;
+        }
+        for (uint64_t g = since_gen + 1; g <= edit_gen; ++g) {
+            const auto & ev = edit_ring[(size_t) (g % k_edit_ring_size)];
+            if (ev.gen != g) {
+                return true;
+            }
+            if ((ev.seq_id < 0 || ev.seq_id == seq_id) && ev.p0 <= max_pos) {
+                return true;
+            }
+        }
+        return false;
+    }
+    uint32_t      get_seq_stream(llama_seq_id seq_id) const {
+        return (seq_id >= 0 && (size_t) seq_id < seq_to_stream.size()) ? seq_to_stream[seq_id] : 0u;
+    }
+    void          get_seq_cells(llama_seq_id seq_id, std::vector<int32_t> & out_cells) const;
+
     // store k_cur and v_cur in the cache based on the provided head location
     ggml_tensor * cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il, const slot_info & sinfo) const;
     ggml_tensor * cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggml_tensor * v_idxs, int32_t il, const slot_info & sinfo) const;
@@ -275,7 +341,7 @@ public:
     // return empty vector on failure
     slot_info_vec_t prepare(const std::vector<llama_ubatch> & ubatches);
 
-    bool update(llama_context * lctx, bool do_shift, const stream_copy_info & sc_info);
+    bool update(llama_context * lctx, bool do_shift);
 
     // find a slot of kv cells that can hold the ubatch
     // if cont == true, then the slot must be continuous
@@ -359,15 +425,18 @@ private:
     uint32_t kv_size_max   = 0; // logical capacity per stream (= v_cells[s].size())
     uint32_t kv_size_alloc = 0; // physically allocated capacity per stream (= k->ne[1])
     uint32_t page_size     = 0; // tokens per physical page (multiple of max(n_pad, 256))
-    uint32_t n_pages_max   = 0;
-    uint32_t n_pages_min   = 1;
-    uint32_t n_pages_alloc = 0;
-    uint64_t storage_gen   = 0;
+    uint32_t n_pages_max      = 0;
+    uint32_t n_pages_min      = 1;
+    uint32_t n_pages_alloc    = 0;
+    uint32_t n_pages_reserved = 0;
+    uint64_t storage_gen      = 0;
 
-    uint64_t stat_grow_count    = 0;
-    uint64_t stat_shrink_count  = 0;
-    uint64_t stat_compact_pages = 0;
-    uint32_t stat_peak_pages    = 0;
+    uint64_t stat_grow_count        = 0;
+    uint64_t stat_shrink_count      = 0;
+    uint64_t stat_compact_pages     = 0;
+    uint64_t stat_resize_copy_bytes = 0;
+    uint64_t stat_resize_copy_cells = 0;
+    uint32_t stat_peak_pages        = 0;
 
     // true while prepare() is dry-running apply_ubatch(); prevents physical buffer mutation
     bool in_prepare = false;
@@ -387,7 +456,8 @@ private:
     const uint32_t n_pad = 1;
 
     // SWA
-    const uint32_t n_swa = 0;
+    const uint32_t n_swa      = 0;
+    const uint32_t n_swa_sink = 0;
 
     // env: LLAMA_ATTN_ROT_DISABLE
     bool attn_rot_k = false;
@@ -419,6 +489,20 @@ private:
     uint64_t buf_gen   = 0;
     uint64_t clear_gen = 0;
 
+    struct kv_edit_event {
+        uint64_t     gen    = 0;
+        llama_seq_id seq_id = -1; // -1 = all sequences
+        llama_pos    p0     = 0;  // lowest affected position
+    };
+    static constexpr size_t                     k_edit_ring_size = 64;
+    uint64_t                                    edit_gen         = 0;
+    std::array<kv_edit_event, k_edit_ring_size> edit_ring        = {};
+
+    void record_edit(llama_seq_id seq_id, llama_pos p0) {
+        const uint64_t g = ++edit_gen;
+        edit_ring[(size_t) (g % k_edit_ring_size)] = { g, seq_id, std::max<llama_pos>(0, p0) };
+    }
+
     // Active Flash KV Streaming state (1 shared backend staging layer split into K + V buffers
     // so each stays <= 544 MiB at 1M Q8_0 below Hexagon's 1 GiB static mbuf ceiling,
     // plus 2-slot async disk streamer)
@@ -437,7 +521,10 @@ private:
     ggml_tensor *                            stream_v_view      = nullptr;
     uint32_t                                 stream_k_row_bytes = 0;
     uint32_t                                 stream_v_row_bytes = 0;
-    std::atomic<size_t>                      stream_saved_bytes{ 0 };
+    size_t                                   qsa_cache_default_bytes     = 0;
+    bool                                     qsa_cache_env_disabled      = false;
+    bool                                     qsa_cache_pressure_released = false;
+    size_t                                   stream_backend_saved = 0; // guarded by flash_streamer_mu
     llama_qwen4_kv_streamer::stats           accum_stream_stats{};
 
     // Saved original non-paged layer tensor pointers for clean disable_flash_streaming()
@@ -454,7 +541,8 @@ private:
         uint32_t pos = 0;
         uint32_t len = 0;
     };
-    uint32_t                     stream_active_n_live_before = 0;
+    uint32_t                     stream_active_n_live_before   = 0;
+    uint32_t                     stream_active_ubatch_n_tokens = 0;
     std::vector<stream_cell_run> stream_active_written_runs;
     std::vector<uint32_t>        stream_active_written_set;
     std::vector<bool>            stream_active_b2_layers;
@@ -468,6 +556,7 @@ private:
     bool                         stream_io_error = false;
 
     size_t stream_backend_bytes() const;
+    size_t compute_default_qsa_cache_bytes(uint32_t k_row, uint32_t v_row, uint32_t block_tokens) const;
     bool allocate_stream_staging(
             uint32_t                   alloc_cells,
             ggml_backend_buffer_type_t buft,
@@ -493,8 +582,9 @@ private:
     // maps from a sequence id to a stream id
     std::vector<uint32_t> seq_to_stream;
 
-    // pending stream copies that will be applied during the next update
+    // Pending copies must complete before decode or a single-sequence restore.
     stream_copy_info sc_info;
+    void apply_stream_copies();
 
     std::vector<kv_layer> layers;
 
@@ -509,7 +599,7 @@ private:
     bool   seq_rm_cells(llama_seq_id seq_id, llama_pos p0, llama_pos p1, bool allow_reclaim);
 
     bool   resize_storage(uint32_t new_n_pages, uint32_t skip_zero_cells = 0);
-    bool   resize_storage_group(kv_storage_group & group, uint32_t old_alloc_cells, uint32_t new_alloc_cells, uint32_t copy_cells, uint32_t skip_zero_cells, std::vector<uint8_t> & staging);
+    bool   resize_storage_group(kv_storage_group & group, uint32_t old_alloc_cells, uint32_t new_alloc_cells, uint32_t copy_cells, uint32_t skip_zero_cells, std::vector<uint8_t> & staging, uint64_t * out_copy_bytes = nullptr);
     bool   rollback_storage_group(kv_storage_group & group, uint32_t cur_alloc_cells, uint32_t target_alloc_cells, uint32_t copy_cells, std::vector<uint8_t> & staging);
     size_t compact_pages();
 
@@ -535,7 +625,7 @@ private:
     };
 
     void state_write_meta(llama_io_write_i & io, const cell_ranges_t & cr, llama_seq_id seq_id = -1) const;
-    void state_write_data(llama_io_write_i & io, const cell_ranges_t & cr) const;
+    void state_write_data(llama_io_write_i & io, const cell_ranges_t & cr, bool count_after_shift) const;
 
     // sinfo_in, when set, replaces the find_slot call: the cells are given by the caller
     bool state_read_meta(llama_io_read_i & io, uint32_t strm, uint32_t cell_count,       slot_info & sinfo, llama_seq_id dest_seq_id = -1, const slot_info * sinfo_in = nullptr);
@@ -546,7 +636,6 @@ class llama_kv_cache_context : public llama_memory_context_i {
 public:
     // some shorthands
     using slot_info_vec_t  = llama_kv_cache::slot_info_vec_t;
-    using stream_copy_info = llama_kv_cache::stream_copy_info;
 
     // used for errors
     llama_kv_cache_context(llama_memory_status status);
@@ -560,7 +649,7 @@ public:
             llama_kv_cache * kv,
             llama_context * lctx,
             bool do_shift,
-            stream_copy_info sc_info);
+            bool has_copy);
 
     // used to create a batch processing context from a batch
     llama_kv_cache_context(
@@ -638,8 +727,6 @@ private:
     //
 
     bool do_shift = false;
-
-    stream_copy_info sc_info;
 
     //
     // batch processing context

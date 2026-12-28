@@ -19,6 +19,54 @@ import kv_first_pressure_bench as kvb  # noqa: E402
 
 
 class TestKvFirstPressureBench(unittest.TestCase):
+    def test_idle_restore_requires_fresh_same_pid_events_in_order(self) -> None:
+        log = kvb.LogcatStreamer(MagicMock())
+        save = "I/tag( 123): Tier 2 idle Flash KV offload succeeded\n"
+        load = "I/tag( 123): restored idle Flash KV state\n"
+        log._lines.extend([save, load])
+        mark = log.mark()
+        log._lines.append(save)
+        resume = log.mark()
+        log._lines.append(load.replace("123", "9123"))
+        background = log.since(mark, 123, resume)
+        self.assertFalse(kvb._idle_offload_restored(background, log.since(resume, 123)))
+        log._lines.append(load)
+        self.assertTrue(kvb._idle_offload_restored(background, log.since(resume, 123)))
+        self.assertFalse(kvb._idle_offload_restored(log.since(mark, None), load))
+        self.assertFalse(kvb._idle_offload_restored(save + load, ""))
+        self.assertFalse(kvb._idle_offload_restored(save + load, load))
+        self.assertFalse(kvb._idle_offload_restored(load, save))
+        self.assertFalse(kvb._idle_offload_restored(log.since(mark, 123, mark), load))
+
+    def test_restore_requires_matching_history_and_live_process(self) -> None:
+        def run():
+            return {
+                "pid_unchanged": True,
+                "turn1": {"predicted_n": 1, "response_sha256": "abc"},
+                "turn2": {"predicted_n": 1, "response_sha256": "def", "resume_ttft_ms": 10,
+                          "decode_tps": 12, "itl_ms": {"p50": 1, "p99": 2}, "ufs_read_bytes": 1},
+                "background_transition": dict(offload_restored=True, pss_before_bg_mb=2,
+                                              pss_after_bg_min_mb=1, pss_released_mb=1,
+                                              offload_save_ms=1, offload_reload_ms=1),
+            }
+
+        args = MagicMock(s3_prompt_tokens=1000, arm="A", s3_ctx=32768, kv_type="q8_0")
+        for field in ("valid", "history", "pid", "missing", "empty", "turn2"):
+            ref, bg = run(), run()
+            if field == "history":
+                bg["turn1"]["response_sha256"] = "changed"
+            if field == "pid":
+                bg["pid_unchanged"] = False
+            if field == "missing":
+                bg["background_transition"]["offload_restored"] = False
+            if field == "empty":
+                bg["turn2"]["predicted_n"] = 0
+            if field == "turn2":
+                bg["turn2"]["response_sha256"] = "changed"
+            with self.subTest(field=field), patch.object(kvb, "_run_two_turn_s3", side_effect=[ref, bg]):
+                report = kvb.run_scenario_3(MagicMock(), args)
+                self.assertEqual(report["summary"]["lossless_match"], field == "valid")
+
     def test_qwen4_analytical_footprint(self) -> None:
         q8_16k = kvb.qwen4_analytical_kv_mib(16384, "q8_0")
         self.assertAlmostEqual(q8_16k["full_10l_kv_mib"], 170.0, places=3)

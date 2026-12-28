@@ -26,9 +26,19 @@
 
 // Opt-in fused affine LayerNorm variants selected via op_params[15] for HTP_OP_NORM
 // (ggml_norm only sets op_params[0] = eps and zeroes op_params[1..15]).
-#define HTP_NORM_VARIANT_NONE    0
-#define HTP_NORM_VARIANT_MUL     1  // dst = norm(src0) * src1_bcast
-#define HTP_NORM_VARIANT_MUL_ADD 2  // dst = norm(src0) * src1_bcast + src2_bcast
+#define HTP_NORM_VARIANT_NONE             0
+#define HTP_NORM_VARIANT_MUL              1  // dst0 = norm(src0) * src1_bcast
+#define HTP_NORM_VARIANT_MUL_ADD          2  // dst0 = norm(src0) * src1_bcast + src2_bcast
+#define HTP_NORM_VARIANT_ADD_NORM         3  // dst0 = src0 + src1; dst1 = norm(dst0)
+#define HTP_NORM_VARIANT_ADD_NORM_MUL     4  // dst0 = src0 + src1; dst1 = norm(dst0) * src2_bcast
+#define HTP_NORM_VARIANT_ADD_NORM_MUL_ADD 5  // dst0 = src0 + src1; dst1 = norm(dst0) * src2_bcast + src3_bcast
+
+// Opt-in fused CLSM dynamic gate variant selected via op_params[15] for HTP_OP_UNARY_TANH:
+//   dst = src3 + src2 * (src1_bcast + scale * tanh(src0))
+//   op_params[1] = scale (float bits), src0=dyn_g [C, M], src1=base_scale [C, 1],
+//   src2=go [C, M], src3=ao [C, M], dst=out [C, M].
+#define HTP_TANH_VARIANT_NONE       0
+#define HTP_TANH_VARIANT_CLSM_GATE  1
 
 // Op-specific struct for precomputed unary params
 struct htp_unary_kernel_params {

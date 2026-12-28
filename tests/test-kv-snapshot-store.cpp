@@ -20,10 +20,12 @@
 #include "llama.h"
 
 #include "../src/llama-arch.h"
+#include "../src/llama-ext.h"
 #include "../src/llama-kv-snapshot-store.h"
 #include "../src/llama-model-saver.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -32,6 +34,8 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -45,6 +49,47 @@ static int g_failures = 0;
             g_failures++;                                                                       \
         }                                                                                       \
     } while (0)
+
+// These fixtures request one output row. Keep its actual width for comparisons.
+static std::vector<float> last_logits(llama_context * ctx) {
+    if (!ctx) {
+        return {};
+    }
+    const int32_t width = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
+    const float * values = llama_get_logits_ith(ctx, -1);
+    if (!values || width <= 0) {
+        return {};
+    }
+    return std::vector<float>(values, values + width);
+}
+
+static bool finite_logits(const std::vector<float> & values) {
+    return !values.empty() && std::all_of(values.begin(), values.end(), [](float x) { return std::isfinite(x); });
+}
+
+static float max_abs_diff(const std::vector<float> & a, const std::vector<float> & b) {
+    // std::max can silently discard NaNs, including the result of Inf - Inf.
+    if (a.size() != b.size() || !finite_logits(a) || !finite_logits(b)) {
+        return std::numeric_limits<float>::infinity();
+    }
+    float md = 0.0f;
+    for (size_t i = 0; i < a.size(); ++i) {
+        md = std::max(md, std::fabs(a[i] - b[i]));
+    }
+    return md;
+}
+
+static void test_logit_comparison() {
+    CHECK(max_abs_diff({1, -2}, {1, -2}) == 0.0f && max_abs_diff({1, -2}, {1, 3}) == 5.0f,
+          "logit comparison preserves finite differences");
+    CHECK(std::isinf(max_abs_diff({}, {})) && std::isinf(max_abs_diff({1}, {1, 2})) &&
+          std::isinf(max_abs_diff({1, 2}, {1})), "reject empty and mismatched logit vectors");
+    const float inf = std::numeric_limits<float>::infinity();
+    for (float x : {inf, -inf, std::numeric_limits<float>::quiet_NaN()}) {
+        CHECK(std::isinf(max_abs_diff({1, x}, {1, x})) && std::isinf(max_abs_diff({1, x}, {1, 0})) &&
+              std::isinf(max_abs_diff({1, 0}, {1, x})), "reject non-finite logits on either side");
+    }
+}
 
 static bool silent_progress(float, void *) { return true; }
 
@@ -65,10 +110,17 @@ static void set_tensor_data_det(ggml_tensor * t, void * ud) {
         const size_t n = nbytes / sizeof(float);
         float * f = reinterpret_cast<float *>(buf.data());
         const bool is_norm = std::strstr(t->name, "norm") != nullptr;
+        // Qwen4 stores -exp(A_log) in ssm_a. A positive recurrent gate
+        // amplifies state until the long paged prefill overflows.
+        const char * field = std::strrchr(t->name, '.');
+        const bool is_decay = field && std::strcmp(field, ".ssm_a") == 0;
         for (size_t i = 0; i < n; ++i) {
             seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
             const float r = (float) ((int32_t) (seed >> 33) % 1000) / 1000.0f;
             f[i] = is_norm ? (1.0f + 0.02f * r) : (0.04f * r);
+            if (is_decay) {
+                f[i] = -0.01f - 0.04f * r;
+            }
         }
     }
     ggml_backend_tensor_set(t, buf.data(), 0, nbytes);
@@ -218,9 +270,7 @@ static void test_qwen4_hybrid_roundtrip(llama_model * model) {
 
     // Continue decoding suffix on reference context to obtain ground-truth logits.
     CHECK(decode_tokens(ctx_ref.get(), suffix, (int) prefix.size()) == 0, "ref decode suffix");
-    const float * ref_logits = llama_get_logits(ctx_ref.get());
-    CHECK(ref_logits != nullptr, "ref logits non-null");
-    std::vector<float> ref_copy(ref_logits, ref_logits + 64);
+    const auto ref_copy = last_logits(ctx_ref.get());
 
     // Re-open store from disk and restore into a brand-new context.
     {
@@ -249,18 +299,10 @@ static void test_qwen4_hybrid_roundtrip(llama_model * model) {
               st.entry_count, (unsigned long long) st.total_bytes);
 
         CHECK(decode_tokens(ctx_restored.get(), suffix, (int) prefix.size()) == 0, "restored decode suffix");
-        const float * got_logits = llama_get_logits(ctx_restored.get());
-        CHECK(got_logits != nullptr, "restored logits non-null");
-        if (got_logits) {
-            float max_diff = 0.0f;
-            for (size_t v = 0; v < 64; ++v) {
-                const float d = std::fabs(got_logits[v] - ref_copy[v]);
-                if (d > max_diff) max_diff = d;
-            }
-            std::printf("  Qwen4 Hybrid restore vs fresh prefill: max_diff=%.3e (saved=%llu B)\n",
-                        max_diff, (unsigned long long) saved_bytes);
-            CHECK(max_diff == 0.0f, "bit-exact restore max_diff=%.3e", max_diff);
-        }
+        const float max_diff = max_abs_diff(ref_copy, last_logits(ctx_restored.get()));
+        std::printf("  Qwen4 Hybrid restore vs fresh prefill: max_diff=%.3e (saved=%llu B)\n",
+                    max_diff, (unsigned long long) saved_bytes);
+        CHECK(max_diff == 0.0f, "bit-exact restore max_diff=%.3e", max_diff);
     }
 }
 
@@ -778,14 +820,6 @@ static int decode_chunked(llama_context * ctx, const std::vector<llama_token> & 
     return 0;
 }
 
-static float max_abs_diff(const std::vector<float> & a, const float * b) {
-    float md = 0.0f;
-    for (size_t i = 0; i < a.size(); ++i) {
-        md = std::max(md, std::fabs(a[i] - b[i]));
-    }
-    return md;
-}
-
 // ---------------------------------------------------------------------------
 // Test 6: Fast-IO parallel pread parity, paged KV reuse, multi-seq, truncation
 // ---------------------------------------------------------------------------
@@ -833,9 +867,7 @@ static void test_fast_io_parity_and_paged_reuse(llama_model * model) {
             CHECK(store.save_session_snapshot(ctx.get(), 0, p.data(), p.size(), spec, &out_key, &bytes),
                   "save paged snapshot (%zu toks)", p.size());
             CHECK(decode_chunked(ctx.get(), sfx, (int) p.size()) == 0, "ref suffix decode");
-            const float * lg = llama_get_logits(ctx.get());
-            CHECK(lg != nullptr, "ref logits non-null");
-            if (lg) out_logits.assign(lg, lg + 64);
+            out_logits = last_logits(ctx.get());
         };
 
         std::string kA, kB, kC;
@@ -853,7 +885,7 @@ static void test_fast_io_parity_and_paged_reuse(llama_model * model) {
             CHECK(store.load_session_snapshot(ctx.get(), 0, kA, spec, &loaded, pA.data(), pA.size()), "load A (T=1)");
             CHECK(loaded == pA, "tokens A match (T=1)");
             CHECK(decode_chunked(ctx.get(), sfx, (int) pA.size()) == 0, "suffix decode A (T=1)");
-            const float diff = max_abs_diff(refA, llama_get_logits(ctx.get()));
+            const float diff = max_abs_diff(refA, last_logits(ctx.get()));
             CHECK(diff == 0.0f, "bit-exact A (T=1) max_diff=%g", diff);
         }
 
@@ -866,7 +898,7 @@ static void test_fast_io_parity_and_paged_reuse(llama_model * model) {
 
             CHECK(store.load_session_snapshot(ctx.get(), 0, kA, spec, &loaded, pA.data(), pA.size()), "load A (T=4)");
             CHECK(decode_chunked(ctx.get(), sfx, (int) pA.size()) == 0, "suffix decode A (T=4)");
-            const float diffA = max_abs_diff(refA, llama_get_logits(ctx.get()));
+            const float diffA = max_abs_diff(refA, last_logits(ctx.get()));
             CHECK(diffA == 0.0f, "bit-exact A (T=4) max_diff=%g", diffA);
 
             // In-place reuse (768 -> 700 tokens without shrink/regrow thrash)
@@ -874,7 +906,7 @@ static void test_fast_io_parity_and_paged_reuse(llama_model * model) {
             CHECK(store.load_session_snapshot(ctx.get(), 0, kB, spec, &loaded, pB.data(), pB.size()), "in-place load B (T=4)");
             CHECK(loaded == pB, "tokens B match");
             CHECK(decode_chunked(ctx.get(), sfx, (int) pB.size()) == 0, "suffix decode B (T=4)");
-            const float diffB = max_abs_diff(refB, llama_get_logits(ctx.get()));
+            const float diffB = max_abs_diff(refB, last_logits(ctx.get()));
             CHECK(diffB == 0.0f, "bit-exact in-place B (T=4) max_diff=%g", diffB);
 
             // Large -> small restore (700 -> 64 tokens)
@@ -882,7 +914,7 @@ static void test_fast_io_parity_and_paged_reuse(llama_model * model) {
             CHECK(store.load_session_snapshot(ctx.get(), 0, kC, spec, &loaded, pC.data(), pC.size()), "large->small load C (T=4)");
             CHECK(loaded == pC, "tokens C match");
             CHECK(decode_chunked(ctx.get(), sfx, (int) pC.size()) == 0, "suffix decode C (T=4)");
-            const float diffC = max_abs_diff(refC, llama_get_logits(ctx.get()));
+            const float diffC = max_abs_diff(refC, last_logits(ctx.get()));
             CHECK(diffC == 0.0f, "bit-exact large->small C (T=4) max_diff=%g", diffC);
 
             set_env_var("LLAMA_STATE_IO_THREADS", nullptr);
@@ -936,6 +968,7 @@ static void test_fast_io_parity_and_paged_reuse(llama_model * model) {
                     const auto fill = make_prompt(16896, 83);
                     CHECK(decode_chunked(ctx_big.get(), fill, 0, /*seq_id=*/ 0, /*chunk=*/ 256) == 0,
                           "grow paged ctx to 66 pages");
+                    CHECK(finite_logits(last_logits(ctx_big.get())), "long prefill must produce finite logits");
 
                     std::vector<llama_token> tok_buf(pC.size());
                     size_t n_tok = 0;
@@ -948,17 +981,13 @@ static void test_fast_io_parity_and_paged_reuse(llama_model * model) {
                     // Fresh 16-token decode must match clean reference context bit-for-bit
                     const auto short_p = make_prompt(16, 137);
                     CHECK(decode_chunked(ctx_big.get(), short_p, 0) == 0, "post-rollback short decode");
-                    const float * got_lg = llama_get_logits(ctx_big.get());
+                    const auto got_lg = last_logits(ctx_big.get());
 
                     auto ctx_clean = make_paged_ctx(17408);
                     CHECK(ctx_clean != nullptr && decode_chunked(ctx_clean.get(), short_p, 0) == 0,
                           "clean reference short decode");
-                    const float * ref_lg = llama_get_logits(ctx_clean.get());
-                    if (got_lg && ref_lg) {
-                        std::vector<float> ref_vec(ref_lg, ref_lg + 64);
-                        const float diff = max_abs_diff(ref_vec, got_lg);
-                        CHECK(diff == 0.0f, "post-shrink-fail zeroing parity max_diff=%g", diff);
-                    }
+                    const float diff = max_abs_diff(last_logits(ctx_clean.get()), got_lg);
+                    CHECK(diff == 0.0f, "post-shrink-fail zeroing parity max_diff=%g", diff);
                 }
                 fs::remove(trunc_c, ec);
             }
@@ -996,8 +1025,7 @@ static void test_fast_io_parity_and_paged_reuse(llama_model * model) {
                 auto ctx_r0 = llama_context_ptr(llama_init_from_model(model, cp));
                 CHECK(decode_chunked(ctx_r0.get(), p0, 0, 0) == 0, "ref0 prefill");
                 CHECK(decode_chunked(ctx_r0.get(), sfx, (int) p0.size(), 0) == 0, "ref0 suffix");
-                const float * lg = llama_get_logits(ctx_r0.get());
-                if (lg) ref0.assign(lg, lg + 64);
+                ref0 = last_logits(ctx_r0.get());
             }
 
             // Fresh multi-seq context: populate seq 1 first, then restore seq 0 into slot 0
@@ -1010,7 +1038,7 @@ static void test_fast_io_parity_and_paged_reuse(llama_model * model) {
             CHECK(llama_memory_seq_pos_max(llama_get_memory(ctx2.get()), 1) == (llama_pos) (p1.size() - 1),
                   "seq 1 remained intact after restoring seq 0");
             CHECK(decode_chunked(ctx2.get(), sfx, (int) p0.size(), 0) == 0, "suffix decode restored seq 0");
-            const float diff0 = max_abs_diff(ref0, llama_get_logits(ctx2.get()));
+            const float diff0 = max_abs_diff(ref0, last_logits(ctx2.get()));
             CHECK(diff0 == 0.0f, "bit-exact multi-seq v_trans seq 0 max_diff=%g", diff0);
         }
     }
@@ -1040,7 +1068,610 @@ static void test_fast_io_parity_and_paged_reuse(llama_model * model) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Test 7: Paired Draft Sidecar (`.dft.bin`) Save/Restore, Spec Validation & LRU
+// ---------------------------------------------------------------------------
+static void test_draft_sidecar_roundtrip_and_safety(llama_model * model) {
+    std::printf("[Test 7] Paired target+draft sidecar save/restore, require_draft, spec mismatch, corrupt cleanup & LRU...\n");
+    temp_dir_guard dir("draft_sidecar");
+
+    const std::vector<llama_token> prefix = make_prompt(64, 17);
+    const std::vector<llama_token> suffix = make_prompt(8, 29);
+
+    auto ctx_tgt_ref = make_qwen4_ctx(model, 512, GGML_TYPE_F16, GGML_TYPE_F16);
+    auto ctx_dft_ref = make_qwen4_ctx(model, 512, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
+    CHECK(ctx_tgt_ref != nullptr && ctx_dft_ref != nullptr, "init target & draft ref contexts");
+    if (!ctx_tgt_ref || !ctx_dft_ref) return;
+
+    CHECK(decode_tokens(ctx_tgt_ref.get(), prefix, 0) == 0, "ref target prefill");
+    CHECK(decode_tokens(ctx_dft_ref.get(), prefix, 0) == 0, "ref draft prefill");
+
+    const auto spec_tgt = llama_kv_snapshot_store::make_spec(ctx_tgt_ref.get(), "tgt-v1", GGML_TYPE_F16, GGML_TYPE_F16);
+    const auto spec_dft = llama_kv_snapshot_store::make_spec(ctx_dft_ref.get(), "dft-v1", GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
+    const auto spec_dft_wrong_type = llama_kv_snapshot_store::make_spec(ctx_dft_ref.get(), "dft-v1", GGML_TYPE_F16, GGML_TYPE_F16);
+
+    std::string key;
+    uint64_t tgt_bytes = 0, dft_bytes = 0;
+
+    // 7A: Save target-only first -> require_draft=true MUST reject as miss without deleting target
+    {
+        llama_kv_snapshot_store_config cfg;
+        cfg.snapshot_dir = dir.path.string();
+        cfg.max_bytes    = 64ULL * 1024ULL * 1024ULL;
+        cfg.max_entries  = 4;
+        llama_kv_snapshot_store store(cfg);
+        CHECK(store.save_session_snapshot(ctx_tgt_ref.get(), 0, prefix.data(), prefix.size(), spec_tgt, &key, &tgt_bytes),
+              "save target-only snapshot");
+        CHECK(store.has_snapshot(key, spec_tgt), "has_snapshot true for target-only");
+        CHECK(!store.has_snapshot(key, spec_tgt, &spec_dft, /*require_draft=*/true),
+              "has_snapshot(require_draft=true) false when .dft.bin absent");
+
+        auto ctx_t = make_qwen4_ctx(model, 512, GGML_TYPE_F16, GGML_TYPE_F16);
+        auto ctx_d = make_qwen4_ctx(model, 512, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
+        bool dft_restored = true;
+        CHECK(!store.load_session_snapshot(ctx_t.get(), 0, key, spec_tgt, nullptr, prefix.data(), prefix.size(),
+                                           ctx_d.get(), &spec_dft, /*require_draft=*/true, &dft_restored),
+              "load with require_draft=true rejects target-only snapshot cleanly");
+        CHECK(!dft_restored, "dft_restored false on rejected load");
+        CHECK(store.has_snapshot(key, spec_tgt), "target-only snapshot preserved after require_draft miss");
+
+        // Same target-only snapshot with require_draft=false succeeds and clears ctx_d.
+        CHECK(decode_tokens(ctx_d.get(), make_prompt(16, 3), 0) == 0, "pollute ctx_d before target-only restore");
+        CHECK(store.load_session_snapshot(ctx_t.get(), 0, key, spec_tgt, nullptr, prefix.data(), prefix.size(),
+                                          ctx_d.get(), &spec_dft, /*require_draft=*/false, &dft_restored),
+              "load with require_draft=false succeeds on target-only snapshot");
+        CHECK(!dft_restored, "dft_restored false when no draft sidecar existed");
+        CHECK(llama_memory_seq_pos_max(llama_get_memory(ctx_d.get()), 0) == -1,
+              "ctx_d cleared on target-only restore");
+
+        // Upgrade same key in-place with paired target + draft snapshot!
+        CHECK(store.save_session_snapshot(ctx_tgt_ref.get(), 0, prefix.data(), prefix.size(), spec_tgt,
+                                          &key, &tgt_bytes, ctx_dft_ref.get(), &spec_dft, &dft_bytes),
+              "upgrade snapshot with paired draft sidecar");
+        CHECK(tgt_bytes > 0 && dft_bytes > 0, "both target (%llu B) and draft (%llu B) non-zero",
+              (unsigned long long) tgt_bytes, (unsigned long long) dft_bytes);
+        CHECK(store.has_snapshot(key, spec_tgt, &spec_dft, /*require_draft=*/true),
+              "has_snapshot(require_draft=true) true after upgrade");
+        CHECK(!store.has_snapshot(key, spec_tgt, &spec_dft_wrong_type, /*require_draft=*/true),
+              "has_snapshot(require_draft=true) false on draft KV type mismatch");
+
+        const auto st = store.stats();
+        CHECK(st.entry_count == 1 && st.total_bytes == tgt_bytes + dft_bytes,
+              "total_bytes accounts for target + draft (%llu vs %llu)",
+              (unsigned long long) st.total_bytes, (unsigned long long) (tgt_bytes + dft_bytes));
+        const auto entries = store.list_entries();
+        CHECK(entries.size() == 1 && entries[0].has_draft() && entries[0].dft_size_bytes == dft_bytes,
+              "list_entries reports draft metadata");
+    }
+
+    // Obtain reference suffix logits for BOTH target and draft
+    CHECK(decode_tokens(ctx_tgt_ref.get(), suffix, (int) prefix.size()) == 0, "ref target suffix");
+    CHECK(decode_tokens(ctx_dft_ref.get(), suffix, (int) prefix.size()) == 0, "ref draft suffix");
+    const auto ref_tgt_logits = last_logits(ctx_tgt_ref.get());
+    const auto ref_dft_logits = last_logits(ctx_dft_ref.get());
+
+    // 7B: Reopen store from disk (v2 index persistence), restore BOTH target & draft bit-exact!
+    {
+        llama_kv_snapshot_store_config cfg;
+        cfg.snapshot_dir = dir.path.string();
+        cfg.max_bytes    = 64ULL * 1024ULL * 1024ULL;
+        cfg.max_entries  = 4;
+        llama_kv_snapshot_store store(cfg);
+        CHECK(store.is_open() && store.stats().entry_count == 1 && store.stats().total_bytes == tgt_bytes + dft_bytes,
+              "reopened v2 store preserves entry & target+draft total_bytes");
+
+        auto ctx_t = make_qwen4_ctx(model, 512, GGML_TYPE_F16, GGML_TYPE_F16);
+        auto ctx_d = make_qwen4_ctx(model, 512, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
+        bool dft_restored = false;
+        std::vector<llama_token> out_toks;
+        CHECK(store.load_session_snapshot(ctx_t.get(), 0, key, spec_tgt, &out_toks, prefix.data(), prefix.size(),
+                                          ctx_d.get(), &spec_dft, /*require_draft=*/true, &dft_restored),
+              "reopened store restores target + draft cleanly");
+        CHECK(dft_restored && out_toks == prefix, "dft_restored=true and tokens match");
+        CHECK(llama_memory_seq_pos_max(llama_get_memory(ctx_d.get()), 0) == (llama_pos) (prefix.size() - 1),
+              "restored ctx_dft has full prefix cells");
+
+        CHECK(decode_tokens(ctx_t.get(), suffix, (int) prefix.size()) == 0, "restored target suffix");
+        CHECK(decode_tokens(ctx_d.get(), suffix, (int) prefix.size()) == 0, "restored draft suffix");
+        CHECK(max_abs_diff(ref_tgt_logits, last_logits(ctx_t.get())) == 0.0f,
+              "bit-exact target logits after paired restore");
+        CHECK(max_abs_diff(ref_dft_logits, last_logits(ctx_d.get())) == 0.0f,
+              "bit-exact draft logits after paired restore");
+
+        // Mismatched draft KV type rejected cleanly under require_draft=true
+        auto ctx_d_f16 = make_qwen4_ctx(model, 512, GGML_TYPE_F16, GGML_TYPE_F16);
+        bool dft_restored_bad = true;
+        CHECK(!store.load_session_snapshot(ctx_t.get(), 0, key, spec_tgt, nullptr, prefix.data(), prefix.size(),
+                                           ctx_d_f16.get(), &spec_dft_wrong_type, /*require_draft=*/true, &dft_restored_bad),
+              "require_draft rejects mismatched draft KV type");
+        CHECK(!dft_restored_bad, "dft_restored_bad false on type mismatch");
+    }
+
+    // 7C: Corrupt/truncated `.dft.bin` sidecar -> auto-detected & cleaned up on load
+    {
+        const auto dft_file = dir.path / ("snap_" + key + ".dft.bin");
+        CHECK(std::filesystem::exists(dft_file), "snap_<key>.dft.bin exists on disk");
+        std::filesystem::resize_file(dft_file, 16);
+
+        llama_kv_snapshot_store_config cfg;
+        cfg.snapshot_dir = dir.path.string();
+        cfg.max_bytes    = 64ULL * 1024ULL * 1024ULL;
+        cfg.max_entries  = 4;
+        llama_kv_snapshot_store store(cfg);
+        CHECK(store.stats().entry_count == 0 && store.stats().corrupt_removed == 1,
+              "truncated .dft.bin detected and evicted on reopen");
+        CHECK(!std::filesystem::exists(dir.path / ("snap_" + key + ".bin")),
+              "primary .bin removed alongside corrupt .dft.bin");
+        CHECK(!std::filesystem::exists(dft_file),
+              "corrupt .dft.bin removed on reopen");
+    }
+
+    // Minimal FIPS 180-4 SHA-256 helper to synthesize an authentic legacy v1 index.bin.
+    auto sha256_bytes = [](const uint8_t * data, size_t len) -> std::array<uint8_t, 32> {
+        static const uint32_t k[64] = {
+            0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+            0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+            0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+            0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+            0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+            0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+            0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+            0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u,
+        };
+        auto rotr = [](uint32_t x, uint32_t n) -> uint32_t { return (x >> n) | (x << (32u - n)); };
+        uint32_t s[8] = {
+            0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+            0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u,
+        };
+        std::vector<uint8_t> msg(data, data + len);
+        const uint64_t bit_len = (uint64_t) len * 8ULL;
+        msg.push_back(0x80u);
+        while ((msg.size() % 64u) != 56u) {
+            msg.push_back(0u);
+        }
+        for (int i = 7; i >= 0; --i) {
+            msg.push_back((uint8_t) ((bit_len >> (i * 8)) & 0xffu));
+        }
+        for (size_t off = 0; off < msg.size(); off += 64u) {
+            uint32_t w[64];
+            for (int i = 0; i < 16; ++i) {
+                w[i] = ((uint32_t) msg[off + i * 4] << 24) | ((uint32_t) msg[off + i * 4 + 1] << 16) |
+                       ((uint32_t) msg[off + i * 4 + 2] << 8) | (uint32_t) msg[off + i * 4 + 3];
+            }
+            for (int i = 16; i < 64; ++i) {
+                const uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+                const uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+                w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+            }
+            uint32_t a = s[0], b = s[1], c = s[2], d = s[3], e = s[4], f = s[5], g = s[6], h = s[7];
+            for (int i = 0; i < 64; ++i) {
+                const uint32_t S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+                const uint32_t ch = (e & f) ^ ((~e) & g);
+                const uint32_t t1 = h + S1 + ch + k[i] + w[i];
+                const uint32_t S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+                const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+                const uint32_t t2 = S0 + maj;
+                h = g; g = f; f = e; e = d + t1;
+                d = c; c = b; b = a; a = t1 + t2;
+            }
+            s[0] += a; s[1] += b; s[2] += c; s[3] += d;
+            s[4] += e; s[5] += f; s[6] += g; s[7] += h;
+        }
+        std::array<uint8_t, 32> out{};
+        for (int i = 0; i < 8; ++i) {
+            out[i * 4 + 0] = (uint8_t) ((s[i] >> 24) & 0xffu);
+            out[i * 4 + 1] = (uint8_t) ((s[i] >> 16) & 0xffu);
+            out[i * 4 + 2] = (uint8_t) ((s[i] >> 8) & 0xffu);
+            out[i * 4 + 3] = (uint8_t) (s[i] & 0xffu);
+        }
+        return out;
+    };
+
+    // Re-prepare clean prefix-only reference contexts for 7D/7E/7F.
+    auto ctx_tgt_p = make_qwen4_ctx(model, 512, GGML_TYPE_F16, GGML_TYPE_F16);
+    auto ctx_dft_p = make_qwen4_ctx(model, 512, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
+    CHECK(ctx_tgt_p != nullptr && ctx_dft_p != nullptr, "init 7D/7E/7F ref contexts");
+    if (!ctx_tgt_p || !ctx_dft_p) return;
+    CHECK(decode_tokens(ctx_tgt_p.get(), prefix, 0) == 0, "7D/7E/7F target prefill");
+    CHECK(decode_tokens(ctx_dft_p.get(), prefix, 0) == 0, "7D/7E/7F draft prefill");
+
+    // 7D: Legacy v1 index.bin (168 B record) loads cleanly and upgrades to v2 (252 B record).
+    {
+        temp_dir_guard dir_v1("v1_upgrade");
+        std::string k_v1;
+        uint64_t sz_v1_tgt = 0;
+        {
+            llama_kv_snapshot_store_config cfg;
+            cfg.snapshot_dir = dir_v1.path.string();
+            cfg.max_bytes    = 64ULL * 1024ULL * 1024ULL;
+            cfg.max_entries  = 4;
+            llama_kv_snapshot_store store(cfg);
+            CHECK(store.save_session_snapshot(ctx_tgt_p.get(), 0, prefix.data(), prefix.size(), spec_tgt, &k_v1, &sz_v1_tgt),
+                  "7D save target-only snapshot");
+        }
+        // Rewrite index.bin from v2 (48 + 252 = 300 B) down to authentic v1 (48 + 168 = 216 B).
+        const auto idx_path = dir_v1.path / "index.bin";
+        std::vector<uint8_t> raw_v2;
+        {
+            std::ifstream in(idx_path, std::ios::binary);
+            raw_v2.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        }
+        CHECK(raw_v2.size() == 48u + 252u, "7D initial v2 index size is 300 B (got %zu)", raw_v2.size());
+        if (raw_v2.size() == 48u + 252u) {
+            std::vector<uint8_t> hdr_v1(raw_v2.begin(), raw_v2.begin() + 16u);
+            hdr_v1[8] = 1u; hdr_v1[9] = 0u; hdr_v1[10] = 0u; hdr_v1[11] = 0u; // ver = 1 (LE)
+            std::vector<uint8_t> body_v1(raw_v2.begin() + 48u, raw_v2.begin() + 48u + 168u);
+            std::vector<uint8_t> to_hash = hdr_v1;
+            to_hash.insert(to_hash.end(), body_v1.begin(), body_v1.end());
+            const auto dig = sha256_bytes(to_hash.data(), to_hash.size());
+            std::ofstream out(idx_path, std::ios::binary | std::ios::trunc);
+            out.write(reinterpret_cast<const char *>(hdr_v1.data()), (std::streamsize) hdr_v1.size());
+            out.write(reinterpret_cast<const char *>(dig.data()), (std::streamsize) dig.size());
+            out.write(reinterpret_cast<const char *>(body_v1.data()), (std::streamsize) body_v1.size());
+        }
+
+        uint64_t sz_v2_dft = 0;
+        {
+            llama_kv_snapshot_store_config cfg;
+            cfg.snapshot_dir = dir_v1.path.string();
+            cfg.max_bytes    = 64ULL * 1024ULL * 1024ULL;
+            cfg.max_entries  = 4;
+            llama_kv_snapshot_store store(cfg);
+            CHECK(store.is_open() && store.stats().entry_count == 1 && store.stats().total_bytes == sz_v1_tgt,
+                  "7D legacy v1 index loaded cleanly");
+            CHECK(store.has_snapshot(k_v1, spec_tgt), "7D v1 target-only entry visible");
+            CHECK(!store.has_snapshot(k_v1, spec_tgt, &spec_dft, /*require_draft=*/true),
+                  "7D v1 entry lacks draft sidecar");
+
+            // Upgrade same key in-place with paired draft sidecar -> persists v2 index.
+            uint64_t sz_v2_tgt = 0;
+            CHECK(store.save_session_snapshot(ctx_tgt_p.get(), 0, prefix.data(), prefix.size(), spec_tgt,
+                                              &k_v1, &sz_v2_tgt, ctx_dft_p.get(), &spec_dft, &sz_v2_dft),
+                  "7D upgrade legacy v1 entry in-place to v2 paired snapshot");
+            CHECK(sz_v2_dft > 0, "7D upgraded draft bytes > 0");
+        }
+        // Verify on-disk index.bin is now v2 (version == 2, size == 48 + 252) and reopens intact.
+        {
+            std::ifstream in(idx_path, std::ios::binary);
+            std::vector<uint8_t> raw_upgraded((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            CHECK(raw_upgraded.size() == 48u + 252u && raw_upgraded[8] == 2u,
+                  "7D index.bin upgraded to v2 on disk (size=%zu ver=%u)",
+                  raw_upgraded.size(), raw_upgraded.size() > 8u ? (unsigned) raw_upgraded[8] : 0u);
+
+            llama_kv_snapshot_store_config cfg;
+            cfg.snapshot_dir = dir_v1.path.string();
+            cfg.max_bytes    = 64ULL * 1024ULL * 1024ULL;
+            cfg.max_entries  = 4;
+            llama_kv_snapshot_store store(cfg);
+            CHECK(store.has_snapshot(k_v1, spec_tgt, &spec_dft, /*require_draft=*/true),
+                  "7D reopened upgraded v2 store serves paired target+draft snapshot");
+            CHECK(store.stats().total_bytes == sz_v1_tgt + sz_v2_dft,
+                  "7D reopened upgraded v2 total_bytes accounts for target+draft");
+        }
+    }
+
+    // 7E: Post-open `.dft.bin` token-payload corruption under BOTH require_draft=false and require_draft=true.
+    // Mutates a token inside snap_<key>.dft.bin after store open (preserving file size/magic/version/count)
+    // so validate_header(expected_tokens==nullptr) passes and llama_state_seq_load_file() catches the
+    // token mismatch — verifying zero UAF, full target+draft rollback, and corrupt entry eviction.
+    for (int pass = 0; pass < 2; ++pass) {
+        const bool req_dft = (pass == 1);
+        temp_dir_guard dir_corrupt(req_dft ? "dft_corrupt_req1" : "dft_corrupt_req0");
+        llama_kv_snapshot_store_config cfg;
+        cfg.snapshot_dir = dir_corrupt.path.string();
+        cfg.max_bytes    = 64ULL * 1024ULL * 1024ULL;
+        cfg.max_entries  = 4;
+        llama_kv_snapshot_store store(cfg);
+
+        std::string k_c;
+        uint64_t sz_t = 0, sz_d = 0;
+        CHECK(store.save_session_snapshot(ctx_tgt_p.get(), 0, prefix.data(), prefix.size(), spec_tgt,
+                                          &k_c, &sz_t, ctx_dft_p.get(), &spec_dft, &sz_d),
+              "7E[%d] save paired snapshot", pass);
+
+        // Corrupt the first token stored inside snap_<k_c>.dft.bin (immediately after 12 B magic/ver/count header).
+        const auto dft_path = dir_corrupt.path / ("snap_" + k_c + ".dft.bin");
+        const auto tgt_path = dir_corrupt.path / ("snap_" + k_c + ".bin");
+        {
+            std::fstream f(dft_path, std::ios::binary | std::ios::in | std::ios::out);
+            CHECK(f.good(), "7E[%d] open .dft.bin for token corruption", pass);
+            f.seekg(12);
+            llama_token tok0 = 0;
+            f.read(reinterpret_cast<char *>(&tok0), sizeof(tok0));
+            tok0 ^= 1;
+            f.seekp(12);
+            f.write(reinterpret_cast<const char *>(&tok0), sizeof(tok0));
+            f.flush();
+        }
+
+        auto ctx_t = make_qwen4_ctx(model, 512, GGML_TYPE_F16, GGML_TYPE_F16);
+        auto ctx_d = make_qwen4_ctx(model, 512, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
+        bool dft_restored = true;
+        CHECK(!store.load_session_snapshot(ctx_t.get(), 0, k_c, spec_tgt, nullptr, nullptr, 0,
+                                           ctx_d.get(), &spec_dft, req_dft, &dft_restored),
+              "7E[%d] post-open corrupt .dft.bin token payload rejected cleanly (require_draft=%d)",
+              pass, req_dft ? 1 : 0);
+        CHECK(!dft_restored, "7E[%d] dft_restored stays false", pass);
+        CHECK(llama_memory_seq_pos_max(llama_get_memory(ctx_t.get()), 0) == -1,
+              "7E[%d] target context rolled back cleanly on corrupt draft payload", pass);
+        CHECK(llama_memory_seq_pos_max(llama_get_memory(ctx_d.get()), 0) == -1,
+              "7E[%d] draft context cleared cleanly on corrupt draft payload", pass);
+        CHECK(!store.has_snapshot(k_c, spec_tgt) && store.stats().entry_count == 0 &&
+              store.stats().total_bytes == 0 && store.stats().corrupt_removed >= 1,
+              "7E[%d] corrupt entry removed and stats updated cleanly", pass);
+        CHECK(!std::filesystem::exists(tgt_path) && !std::filesystem::exists(dft_path),
+              "7E[%d] both .bin and .dft.bin deleted from disk", pass);
+    }
+
+    // 7F: Paired target+draft LRU eviction byte accounting & paired file cleanup.
+    {
+        temp_dir_guard dir_lru("dft_lru");
+        const auto p1 = make_prompt(64, 31);
+        const auto p2 = make_prompt(64, 67);
+        const auto p3 = make_prompt(64, 103);
+
+        auto prep_pair = [&](const std::vector<llama_token> & p) {
+            llama_memory_clear(llama_get_memory(ctx_tgt_p.get()), true);
+            llama_memory_clear(llama_get_memory(ctx_dft_p.get()), true);
+            CHECK(decode_tokens(ctx_tgt_p.get(), p, 0) == 0, "7F decode target");
+            CHECK(decode_tokens(ctx_dft_p.get(), p, 0) == 0, "7F decode draft");
+        };
+
+        // Measure exact single paired snapshot size first, then set max_bytes to fit exactly 2 paired entries.
+        uint64_t one_tgt = 0, one_dft = 0;
+        {
+            temp_dir_guard dir_probe("dft_lru_probe");
+            llama_kv_snapshot_store_config probe_cfg;
+            probe_cfg.snapshot_dir = dir_probe.path.string();
+            probe_cfg.max_bytes    = 64ULL * 1024ULL * 1024ULL;
+            probe_cfg.max_entries  = 4;
+            llama_kv_snapshot_store probe(probe_cfg);
+            prep_pair(p1);
+            CHECK(probe.save_session_snapshot(ctx_tgt_p.get(), 0, p1.data(), p1.size(), spec_tgt,
+                                              nullptr, &one_tgt, ctx_dft_p.get(), &spec_dft, &one_dft),
+                  "7F probe single paired entry size");
+        }
+        const uint64_t pair_bytes = one_tgt + one_dft;
+        CHECK(one_tgt > 0 && one_dft > 0, "7F probe sizes positive");
+
+        llama_kv_snapshot_store_config cfg;
+        cfg.snapshot_dir = dir_lru.path.string();
+        cfg.max_bytes    = pair_bytes * 2u + 512u; // fits 2 paired entries, must evict LRU on 3rd
+        cfg.max_entries  = 4;
+        llama_kv_snapshot_store store(cfg);
+
+        std::string k1, k2, k3;
+        uint64_t t1 = 0, d1 = 0, t2 = 0, d2 = 0, t3 = 0, d3 = 0;
+        prep_pair(p1);
+        CHECK(store.save_session_snapshot(ctx_tgt_p.get(), 0, p1.data(), p1.size(), spec_tgt,
+                                          &k1, &t1, ctx_dft_p.get(), &spec_dft, &d1), "7F save k1");
+        prep_pair(p2);
+        CHECK(store.save_session_snapshot(ctx_tgt_p.get(), 0, p2.data(), p2.size(), spec_tgt,
+                                          &k2, &t2, ctx_dft_p.get(), &spec_dft, &d2), "7F save k2");
+        CHECK(store.stats().entry_count == 2 && store.stats().total_bytes == (t1 + d1 + t2 + d2),
+              "7F 2 paired entries accounted in total_bytes");
+
+        // Touch k1 so k2 becomes LRU.
+        auto ctx_t = make_qwen4_ctx(model, 512, GGML_TYPE_F16, GGML_TYPE_F16);
+        auto ctx_d = make_qwen4_ctx(model, 512, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
+        bool dft_ok = false;
+        CHECK(store.load_session_snapshot(ctx_t.get(), 0, k1, spec_tgt, nullptr, p1.data(), p1.size(),
+                                          ctx_d.get(), &spec_dft, /*require_draft=*/true, &dft_ok) && dft_ok,
+              "7F touch k1 to promote over k2");
+
+        // Saving k3 exceeds max_bytes -> must evict k2 (both .bin and .dft.bin) while keeping k1 & k3.
+        prep_pair(p3);
+        CHECK(store.save_session_snapshot(ctx_tgt_p.get(), 0, p3.data(), p3.size(), spec_tgt,
+                                          &k3, &t3, ctx_dft_p.get(), &spec_dft, &d3), "7F save k3");
+        CHECK(store.stats().entry_count == 2 && store.stats().evictions >= 1,
+              "7F LRU evicted 1 paired entry on byte budget overflow");
+        CHECK(store.stats().total_bytes == (t1 + d1 + t3 + d3),
+              "7F total_bytes matches remaining paired entries k1+k3 (%llu vs %llu)",
+              (unsigned long long) store.stats().total_bytes, (unsigned long long) (t1 + d1 + t3 + d3));
+        CHECK(store.has_snapshot(k1, spec_tgt, &spec_dft, /*require_draft=*/true), "7F k1 survived");
+        CHECK(!store.has_snapshot(k2, spec_tgt), "7F LRU k2 evicted");
+        CHECK(store.has_snapshot(k3, spec_tgt, &spec_dft, /*require_draft=*/true), "7F k3 present");
+        CHECK(!std::filesystem::exists(dir_lru.path / ("snap_" + k2 + ".bin")) &&
+              !std::filesystem::exists(dir_lru.path / ("snap_" + k2 + ".dft.bin")),
+              "7F evicted k2 target and draft files both deleted");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 8: Hadamard KV rotation (LLAMA_ATTN_ROT_DISABLE=0 vs 1) fingerprint +
+//         LLAMA_KV_PAGED=1 Q8_0 round-trip + non-zero head reset on restore
+// ---------------------------------------------------------------------------
+static void test_attn_rot_fingerprint_and_paged_head_reset() {
+    std::printf("[Test 8] Hadamard attn_rot fingerprint & paged Q8_0 KV restore...\n");
+
+    struct scoped_env_var {
+        std::string name;
+        bool had_prev = false;
+        std::string prev;
+        scoped_env_var(const char * k, const char * v) : name(k) {
+            if (const char * old = std::getenv(k)) {
+                had_prev = true;
+                prev = old;
+            }
+            if (v) {
+                setenv(k, v, 1);
+            } else {
+                unsetenv(k);
+            }
+        }
+        ~scoped_env_var() {
+            if (had_prev) {
+                setenv(name.c_str(), prev.c_str(), 1);
+            } else {
+                unsetenv(name.c_str());
+            }
+        }
+    };
+
+    // Build a Qwen4 Hybrid model with n_embd_head = 64 so Q8_0 KV enables Hadamard rotation (rot_k=64, rot_v=64).
+    gguf_context_ptr gguf(gguf_init_empty());
+    {
+        llama_model_saver ms(LLM_ARCH_QWEN4EXP, gguf.get());
+        const uint32_t n_layer     = 4;
+        const uint32_t n_embd      = 128;
+        const uint32_t n_head      = 2;
+        const uint32_t n_head_kv   = 2;
+        const uint32_t n_embd_head = 64; // % 64 == 0 -> enables attn_rot_k & attn_rot_v for Q8_0
+        const uint32_t n_ff        = 64;
+        const uint32_t s_dim       = n_embd_head / 4;
+
+        ms.add_kv(LLM_KV_GENERAL_ARCHITECTURE,         llm_arch_name(LLM_ARCH_QWEN4EXP));
+        ms.add_kv(LLM_KV_VOCAB_SIZE,                   uint32_t(64));
+        ms.add_kv(LLM_KV_CONTEXT_LENGTH,               uint32_t(1024));
+        ms.add_kv(LLM_KV_EMBEDDING_LENGTH,             n_embd);
+        ms.add_kv(LLM_KV_BLOCK_COUNT,                  n_layer);
+        ms.add_kv(LLM_KV_FEED_FORWARD_LENGTH,          n_ff);
+        ms.add_kv(LLM_KV_FULL_ATTENTION_INTERVAL,      uint32_t(4));
+        ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT,         n_head);
+        ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV,      n_head_kv);
+        ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH,         n_embd_head);
+        ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH,       n_embd_head);
+        ms.add_kv(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,  1e-5f);
+        ms.add_kv(LLM_KV_ROPE_FREQ_BASE,               10000000.0f);
+        ms.add_kv(LLM_KV_ROPE_DIMENSION_COUNT,         n_embd_head);
+        ms.add_kv(LLM_KV_ROPE_DIMENSION_SECTIONS,      std::vector<uint32_t>({s_dim, s_dim, s_dim, s_dim}));
+        ms.add_kv(LLM_KV_TOKENIZER_MODEL,              "no_vocab");
+        ms.add_kv(LLM_KV_HYPER_CONNECTION_COUNT,       uint32_t(4));
+        ms.add_kv(LLM_KV_HYPER_CONNECTION_LOW_RANK,    uint32_t(8));
+        ms.add_kv(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT, uint32_t(2));
+        ms.add_kv(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH, uint32_t(64));
+        ms.add_kv(LLM_KV_ATTENTION_INDEXER_TOP_K,      uint32_t(16));
+        ms.add_kv(LLM_KV_ATTENTION_COMPRESS_RATIOS,    std::vector<uint32_t>({0, 0, 0, 4}));
+        ms.add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH,        n_ff);
+        ms.add_kv(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, n_ff);
+        ms.add_kv(LLM_KV_EXPERT_COUNT,                      uint32_t(2));
+        ms.add_kv(LLM_KV_EXPERT_USED_COUNT,                 uint32_t(1));
+        ms.add_kv(LLM_KV_SSM_CONV_KERNEL,    uint32_t(4));
+        ms.add_kv(LLM_KV_SSM_STATE_SIZE,     uint32_t(32));
+        ms.add_kv(LLM_KV_SSM_TIME_STEP_RANK, uint32_t(2));
+        ms.add_kv(LLM_KV_SSM_INNER_SIZE,     uint32_t(64));
+        ms.add_kv(LLM_KV_SSM_GROUP_COUNT,    uint32_t(2));
+    }
+
+    auto devs = cpu_only_devs();
+    llama_model_params mp = llama_model_default_params();
+    mp.progress_callback = silent_progress;
+    mp.devices = devs.data();
+    size_t seed = 88421;
+    llama_model_ptr rot_model(llama_model_init_from_user(gguf.get(), set_tensor_data_det, &seed, mp));
+    CHECK(rot_model != nullptr, "8: init 64-dim head Qwen4 model");
+    if (!rot_model) {
+        return;
+    }
+
+    auto make_paged_q8_ctx = [&](uint32_t n_ctx) {
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx           = n_ctx;
+        cp.n_batch         = 512;
+        cp.n_ubatch        = 256;
+        cp.n_seq_max       = 1;
+        cp.n_threads       = 2;
+        cp.n_threads_batch = 2;
+        cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        cp.type_k          = GGML_TYPE_Q8_0;
+        cp.type_v          = GGML_TYPE_Q8_0;
+        cp.kv_paged            = true;
+        cp.kv_paged_explicit   = true;
+        cp.kv_page_size        = 256;
+        cp.kv_paged_init_pages = 1;
+        return llama_context_ptr(llama_init_from_model(rot_model.get(), cp));
+    };
+
+    const auto prefix = make_prompt(300, 17); // > 1 page (256) so restore forces paged growth
+    const auto suffix = make_prompt(12, 91);
+    temp_dir_guard dir("attn_rot_paged");
+
+    std::string key_rot;
+    std::vector<float> ref_logits_rot;
+    llama_kv_snapshot_context_spec spec_rot{};
+
+    // 8A: Save under LLAMA_ATTN_ROT_DISABLE=0 (Hadamard rotated Q8_0 paged KV)
+    {
+        scoped_env_var env_rot("LLAMA_ATTN_ROT_DISABLE", "0");
+        auto ctx_ref = make_paged_q8_ctx(1024);
+        CHECK(ctx_ref != nullptr, "8A: init rotated paged Q8_0 ctx");
+        int32_t rk = -1, rv = -1;
+        llama_kv_attn_rot_dims(ctx_ref.get(), &rk, &rv);
+        CHECK(rk == 64 && rv == 64, "8A: llama_kv_attn_rot_dims reports (64, 64), got (%d, %d)", rk, rv);
+
+        CHECK(decode_tokens(ctx_ref.get(), prefix, 0) == 0, "8A: rotated prefix prefill");
+        spec_rot = llama_kv_snapshot_store::make_spec(ctx_ref.get(), "qwen4-rot-paged", GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
+
+        llama_kv_snapshot_store_config cfg;
+        cfg.snapshot_dir = dir.path.string();
+        cfg.max_bytes    = 64ULL * 1024ULL * 1024ULL;
+        cfg.max_entries  = 4;
+        llama_kv_snapshot_store store(cfg);
+        CHECK(store.save_session_snapshot(ctx_ref.get(), 0, prefix.data(), prefix.size(), spec_rot, &key_rot),
+              "8A: save rotated paged Q8_0 snapshot");
+
+        CHECK(decode_tokens(ctx_ref.get(), suffix, (int) prefix.size()) == 0, "8A: rotated suffix ref");
+        ref_logits_rot = last_logits(ctx_ref.get());
+    }
+
+    // 8B: Reopen under LLAMA_ATTN_ROT_DISABLE=1 (unrotated Q8_0) -> MUST produce distinct spec & REJECT rotated snapshot!
+    {
+        scoped_env_var env_norot("LLAMA_ATTN_ROT_DISABLE", "1");
+        auto ctx_norot = make_paged_q8_ctx(1024);
+        CHECK(ctx_norot != nullptr, "8B: init unrotated paged Q8_0 ctx");
+        int32_t rk = -1, rv = -1;
+        llama_kv_attn_rot_dims(ctx_norot.get(), &rk, &rv);
+        CHECK(rk == 0 && rv == 0, "8B: llama_kv_attn_rot_dims reports (0, 0), got (%d, %d)", rk, rv);
+
+        const auto spec_norot = llama_kv_snapshot_store::make_spec(ctx_norot.get(), "qwen4-rot-paged", GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
+        CHECK(llama_kv_snapshot_store::compute_spec_hash(spec_norot) != llama_kv_snapshot_store::compute_spec_hash(spec_rot),
+              "8B: LLAMA_ATTN_ROT_DISABLE toggle changes make_spec() fingerprint");
+        CHECK(llama_kv_snapshot_store::compute_key(spec_norot, prefix.data(), prefix.size()) != key_rot,
+              "8B: LLAMA_ATTN_ROT_DISABLE toggle changes snapshot key");
+
+        llama_kv_snapshot_store_config cfg;
+        cfg.snapshot_dir = dir.path.string();
+        cfg.max_bytes    = 64ULL * 1024ULL * 1024ULL;
+        cfg.max_entries  = 4;
+        llama_kv_snapshot_store store(cfg);
+        CHECK(!store.has_snapshot(key_rot, spec_norot),
+              "8B: unrotated context rejects rotated snapshot via has_snapshot()");
+        CHECK(!store.load_session_snapshot(ctx_norot.get(), 0, key_rot, spec_norot, nullptr, prefix.data(), prefix.size()),
+              "8B: unrotated context rejects rotated snapshot via load_session_snapshot()");
+    }
+
+    // 8C: Restore into a fresh rotated paged context with non-zero prior v_heads[0] ->
+    //     verifies head=0 reset, paged growth 256->512, and 0.0f bit-exact parity!
+    {
+        scoped_env_var env_rot("LLAMA_ATTN_ROT_DISABLE", "0");
+        auto ctx_rest = make_paged_q8_ctx(1024);
+        CHECK(ctx_rest != nullptr, "8C: init fresh rotated paged Q8_0 ctx");
+
+        // Advance v_heads[0] past 0 via an unrelated short turn, then leave seq 0 empty with non-zero head.
+        const auto prior = make_prompt(64, 5);
+        CHECK(decode_tokens(ctx_rest.get(), prior, 0) == 0, "8C: advance prior head");
+        CHECK(llama_memory_seq_rm(llama_get_memory(ctx_rest.get()), 0, -1, -1), "8C: clear seq 0 before restore");
+
+        llama_kv_snapshot_store_config cfg;
+        cfg.snapshot_dir = dir.path.string();
+        cfg.max_bytes    = 64ULL * 1024ULL * 1024ULL;
+        cfg.max_entries  = 4;
+        llama_kv_snapshot_store store(cfg);
+        std::vector<llama_token> loaded;
+        CHECK(store.load_session_snapshot(ctx_rest.get(), 0, key_rot, spec_rot, &loaded, prefix.data(), prefix.size()),
+              "8C: restore rotated paged Q8_0 snapshot");
+        CHECK(loaded == prefix, "8C: restored tokens match prefix");
+        CHECK(llama_memory_seq_pos_max(llama_get_memory(ctx_rest.get()), 0) == (llama_pos) (prefix.size() - 1),
+              "8C: restored pos_max matches prefix");
+
+        CHECK(decode_tokens(ctx_rest.get(), suffix, (int) prefix.size()) == 0, "8C: decode suffix after restore");
+        const float diff = max_abs_diff(ref_logits_rot, last_logits(ctx_rest.get()));
+        CHECK(diff == 0.0f, "8C: bit-exact rotated paged Q8_0 logits after restore (diff=%.6g)", diff);
+    }
+}
+
 int main() {
+    test_logit_comparison();
     llama_backend_init();
 
     auto gguf = build_qwen4_hybrid_gguf(4096);
@@ -1059,7 +1690,9 @@ int main() {
         test_safety_and_recovery(model.get());
         test_review_regressions(model.get());
         test_fast_io_parity_and_paged_reuse(model.get());
+        test_draft_sidecar_roundtrip_and_safety(model.get());
     }
+    test_attn_rot_fingerprint_and_paged_head_reset();
 
     llama_backend_free();
 

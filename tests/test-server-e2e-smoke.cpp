@@ -29,7 +29,9 @@
 #include "log.h"
 #include "server-common.h"
 #include "server-context.h"
+#include "server-context-impl.h"
 #include "server-http.h"
+#include "speculative.h"
 
 #include "../src/llama-arch.h"
 #include "../src/llama-ext.h"
@@ -41,6 +43,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -49,6 +52,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <sstream>
 #include <stdexcept>
@@ -1273,7 +1277,7 @@ void test_case2_kv_paged_growth_and_idle_trim(
 
             auto trigger_idle_evict = [&](const char * phase) {
                 CHECK_MSG(wait_all_slots_idle(cli, 1), std::string(phase) + " wait_all_slots_idle");
-                const size_t freed = llama_context_kv_flash_offload(lctx, /*idle_full_evict=*/true);
+                const size_t freed = srv.ctx_server.kv_flash_offload(/*idle_full_evict=*/true);
                 CHECK_MSG(freed > 0, std::string(phase) + " expected kv_flash_offload freed > 0");
                 CHECK_MSG(llama_memory_is_evicted(mem), std::string(phase) + " expected llama_memory_is_evicted == true");
                 CHECK_MSG(llama_memory_seq_pos_min(mem, 0) == -1,
@@ -1948,10 +1952,14 @@ void test_case5_loopback_http_lifecycle_and_security(
             const int port2 = http->port;
             CHECK(port2 > 0);
 
-            // Trigger IDLE_EVICT on target KV via flash offload while idle, then serve HTTP chat
+            // Trigger IDLE_EVICT via owner-thread serialized server_context::kv_flash_offload(),
+            // which defers cleanly until the async cancel from Case 5C drains and all slots are idle.
             llama_context * ctx = ctx_server.get_llama_context();
             REQUIRE(ctx != nullptr, "Case 5D: get_llama_context returned null");
-            (void) llama_context_kv_flash_offload(ctx, /*to_flash=*/true);
+            const size_t freed = ctx_server.kv_flash_offload(/*idle_full_evict=*/true);
+            CHECK_MSG(freed > 0, "Case 5D: expected kv_flash_offload freed > 0 after Case 5C cancel");
+            CHECK_MSG(llama_context_get_pressure_stats(ctx).kv_offload_mode == LLAMA_KV_OFFLOAD_MODE_IDLE_EVICT,
+                      "Case 5D: expected kv_offload_mode == IDLE_EVICT");
 
             httplib::Client cli("127.0.0.1", port2);
             cli.set_connection_timeout(5, 0);
@@ -1977,18 +1985,318 @@ void test_case5_loopback_http_lifecycle_and_security(
             http.reset();
             routes.reset();
         }
+
+        // 5E. Deterministic concurrency regression: tight in-flight cancel vs kv_flash_offload(true)
+        //     (both cancel-before-offload and offload-deferred-until-cancel) + pressure owner cb idle signal
+        {
+            static std::atomic<int> s_cb_busy_seen{0};
+            static std::mutex idle_mutex;
+            static std::condition_variable idle_cv;
+            static bool idle_seen = false;
+            s_cb_busy_seen.store(0, std::memory_order_relaxed);
+
+            ctx_server.set_moe_pressure_owner_cb([](llama_context *, bool all_slots_idle) {
+                if (all_slots_idle) {
+                    std::lock_guard<std::mutex> lock(idle_mutex);
+                    idle_seen = true;
+                    idle_cv.notify_one();
+                } else {
+                    s_cb_busy_seen.fetch_add(1, std::memory_order_relaxed);
+                }
+            });
+
+            llama_context * ctx = ctx_server.get_llama_context();
+            REQUIRE(ctx != nullptr, "Case 5E: get_llama_context returned null");
+            llama_memory_t mem = llama_get_memory(ctx);
+            REQUIRE(mem != nullptr, "Case 5E: llama_get_memory returned null");
+            const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
+            REQUIRE(vocab != nullptr, "Case 5E: llama_model_get_vocab returned null");
+            const llama_tokens stress_prompt = common_tokenize(vocab, "hello alpha beta gamma delta", true, false);
+            REQUIRE(!stress_prompt.empty(), "Case 5E: tokenize failed");
+
+            for (int iter = 0; iter < 12; ++iter) {
+                auto rd = ctx_server.get_response_reader();
+                server_task task(SERVER_TASK_TYPE_COMPLETION);
+                task.id                   = rd.get_new_id();
+                task.params.n_predict     = 400;
+                task.params.cache_prompt  = true;
+                task.params.stream        = true;
+                task.params.sampling.temp = 0.0f;
+                task.params.sampling.seed = 42;
+                task.params.sampling.ignore_eos = true;
+                task.tokens.insert(stress_prompt);
+                rd.post_task(std::move(task));
+
+                // Wait for the first partial token so slot 0 is actively inside update_slots() decoding.
+                auto first_chunk = rd.next([]() { return false; });
+                REQUIRE(first_chunk != nullptr && !first_chunk->is_error(),
+                        "Case 5E: expected initial partial chunk on iter " + std::to_string(iter));
+
+                size_t freed = 0;
+                if ((iter % 2) == 0) {
+                    // Race A: async CANCEL posted immediately before kv_flash_offload(true) without sleeping.
+                    rd.stop();
+                    freed = ctx_server.kv_flash_offload(/*idle_full_evict=*/true);
+                } else {
+                    // Race B: kv_flash_offload(true) queued while slot is still busy (forces defer path),
+                    // then async CANCEL releases the slot and unblocks the deferred offload.
+                    struct ThreadJoiner {
+                        std::thread t;
+                        ~ThreadJoiner() {
+                            if (t.joinable()) {
+                                t.join();
+                            }
+                        }
+                    } cancel_joiner{std::thread([&rd]() {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                        rd.stop();
+                    })};
+                    freed = ctx_server.kv_flash_offload(/*idle_full_evict=*/true);
+                }
+
+                CHECK_MSG(freed > 0, "Case 5E: expected kv_flash_offload freed > 0 on iter " + std::to_string(iter));
+                CHECK_MSG(llama_memory_is_evicted(mem),
+                          "Case 5E: expected memory evicted on iter " + std::to_string(iter));
+                CHECK_MSG(llama_context_get_pressure_stats(ctx).kv_offload_mode == LLAMA_KV_OFFLOAD_MODE_IDLE_EVICT,
+                          "Case 5E: expected IDLE_EVICT mode on iter " + std::to_string(iter));
+
+                // Follow-up non-streaming completion must auto-restore KV cleanly and succeed.
+                auto rd2 = ctx_server.get_response_reader();
+                server_task t2(SERVER_TASK_TYPE_COMPLETION);
+                t2.id                   = rd2.get_new_id();
+                t2.params.n_predict     = 4;
+                t2.params.cache_prompt  = true;
+                t2.params.stream        = false;
+                t2.params.sampling.temp = 0.0f;
+                t2.params.sampling.seed = 42;
+                t2.tokens.insert(stress_prompt);
+                rd2.post_task(std::move(t2));
+                auto r2 = rd2.next([]() { return false; });
+                REQUIRE(r2 != nullptr && !r2->is_error(),
+                        "Case 5E: follow-up completion after IDLE_EVICT failed on iter " + std::to_string(iter));
+                CHECK_MSG(!llama_memory_is_evicted(mem),
+                          "Case 5E: expected KV auto-restored on iter " + std::to_string(iter));
+            }
+
+            {
+                std::lock_guard<std::mutex> lock(idle_mutex);
+                idle_seen = false;
+            }
+            ctx_server.wakeup();
+            // A metrics reply is posted while the queue drains, before update_slots().
+            // Wait for the worker callback itself before unregistering it.
+            {
+                auto rd_m = ctx_server.get_response_reader();
+                server_task tm(SERVER_TASK_TYPE_METRICS);
+                tm.id = rd_m.get_new_id();
+                rd_m.post_task(std::move(tm));
+                auto rm = rd_m.next([]() { return false; });
+                REQUIRE(rm != nullptr && !rm->is_error(), "Case 5E: metrics sync failed");
+            }
+            {
+                std::unique_lock<std::mutex> lock(idle_mutex);
+                CHECK_MSG(idle_cv.wait_for(lock, std::chrono::seconds(5), [] { return idle_seen; }),
+                          "Case 5E: pressure owner callback should observe all_slots_idle == true when idle");
+            }
+            ctx_server.set_moe_pressure_owner_cb(nullptr);
+            CHECK_MSG(s_cb_busy_seen.load(std::memory_order_relaxed) > 0,
+                      "Case 5E: pressure owner callback should observe all_slots_idle == false while decoding");
+        }
     } catch (...) {
+        ctx_server.set_moe_pressure_owner_cb(nullptr);
         stop_worker();
         throw;
     }
 
     stop_worker();
+    // Post-terminate kv_flash_offload must return 0 immediately without deadlocking.
+    CHECK_MSG(ctx_server.kv_flash_offload(/*idle_full_evict=*/true) == 0,
+              "Case 5E: kv_flash_offload after terminate() must return 0 cleanly");
     std::printf("  Loopback HTTP lifecycle, security, port-conflict, in-flight stop & IDLE_EVICT PASS\n");
 }
 
 // ============================================================================
 // Case 6: Server-Context E2E Stage-3 DDTree + DFlash2 (Qwen4Exp Hybrid Target)
 // ============================================================================
+enum class injection_mode { immediate, deferred, two_slots, with_ngram };
+
+static void test_dflash_injection_lifecycle(
+        const std::string & qwen4_gguf, const std::string & dflash2_gguf, injection_mode mode) {
+    const uint32_t n_seq = mode == injection_mode::two_slots ? 2 : 1;
+    const bool fused = mode == injection_mode::deferred;
+    auto mp = llama_model_default_params();
+    mp.n_gpu_layers = 0;
+    llama_model_ptr tgt_model(llama_model_load_from_file(qwen4_gguf.c_str(), mp));
+    llama_model_ptr dft_model(llama_model_load_from_file(dflash2_gguf.c_str(), mp));
+    REQUIRE(tgt_model && dft_model, "load Qwen4 and DFlash-2 fixtures");
+
+    auto cp = llama_context_default_params();
+    cp.n_ctx = 512 * n_seq;
+    cp.n_seq_max = n_seq;
+    cp.n_batch = cp.n_ubatch = 64;
+    cp.n_threads = cp.n_threads_batch = 2;
+    llama_context_ptr target(llama_init_from_model(tgt_model.get(), cp));
+    cp.ctx_other = target.get();
+    llama_context_ptr draft(llama_init_from_model(dft_model.get(), cp));
+    REQUIRE(target && draft, "create DFlash-2 contexts");
+    common_params_speculative params;
+    params.types = { COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH };
+    if (mode == injection_mode::with_ngram) {
+        params.types.push_back(COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE);
+    }
+    params.draft.ctx_tgt = target.get();
+    params.draft.ctx_dft = draft.get();
+    params.draft.mparams.path = dflash2_gguf;
+    common_speculative_ptr spec(common_speculative_init(params, n_seq));
+    REQUIRE(spec != nullptr, "initialize speculative decoding");
+
+    server_slot slot{};
+    slot.id = 0;
+    slot.ctx_tgt = target.get();
+    slot.ctx_dft = draft.get();
+    slot.spec = spec.get();
+    slot.callback_on_release = [](int) {};
+    auto max_pos = [&](llama_context * ctx) {
+        return llama_memory_seq_pos_max(llama_get_memory(ctx), slot.id);
+    };
+    auto append = [&](int count, int first_token) {
+        const int pos = slot.prompt.tokens.pos_next();
+        auto batch = llama_batch_init(count, 0, 1);
+        for (int i = 0; i < count; ++i) {
+            common_batch_add(batch, first_token + i, pos + i, {slot.id}, true);
+            slot.prompt.tokens.push_back(first_token + i);
+        }
+        const bool ok = llama_decode(target.get(), batch) == 0 && common_speculative_process(spec.get(), batch);
+        llama_batch_free(batch);
+        REQUIRE(ok, "process real target embeddings");
+    };
+    auto start = [&](int first_token) {
+        slot.prompt_clear(false);
+        append(4, first_token);
+        CHECK(max_pos(draft.get()) == 3); // short prefill must not wait for the next draft
+        common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());
+        slot.prompt_cacheable = true;
+    };
+    auto release = [&]() {
+        slot.task = std::make_unique<server_task>();
+        slot.state = SLOT_STATE_GENERATING;
+        slot.release();
+    };
+    auto restore = [&](server_prompt_cache & cache, const server_tokens & prompt, int last_pos) {
+        REQUIRE(slot.prompt_load(cache, prompt) && slot.diag_loaded_from_ram_prompt_cache, "restore prompt cache");
+        CHECK(max_pos(target.get()) == last_pos);
+        CHECK(max_pos(draft.get()) == last_pos);
+    };
+
+    if (mode == injection_mode::with_ngram) {
+        // When a second implementation requires immediate processing, the
+        // verification batch may still contain rows that will be rejected.
+        CHECK(!common_speculative_can_defer_process(spec.get()));
+        start(5);
+        append(4, 23);
+        CHECK(max_pos(draft.get()) == 7);
+        return;
+    }
+
+    if (n_seq == 2) {
+        // With a second live slot the implementation must keep immediate
+        // injection and a reset of sequence 0 must leave sequence 1 untouched.
+        slot.id = 1;
+        start(11);
+        append(4, 23);
+        CHECK(max_pos(draft.get()) == 7);
+        slot.id = 0;
+        start(5);
+        append(1, 23);
+        CHECK(max_pos(draft.get()) == 4);
+        slot.prompt_clear(false);
+        CHECK(llama_memory_seq_pos_max(llama_get_memory(draft.get()), 1) == 7);
+        CHECK(llama_memory_seq_pos_max(llama_get_memory(target.get()), 1) == 7);
+        return;
+    }
+
+    for (int n : {1, 4, 16, 17}) {
+        start(5);
+        append(n, 23);
+        CHECK(max_pos(draft.get()) == (fused && n <= 16 ? 3 : 3 + n));
+        slot.prompt_clear(false);
+        CHECK(max_pos(draft.get()) == -1);
+        CHECK(max_pos(target.get()) == -1);
+
+        // A cache hit replaces the previous sequence.
+        server_prompt_cache other(32, 512);
+        start(11);
+        const auto prefix = slot.prompt.tokens.clone();
+        slot.prompt_save(other);
+        start(5);
+        append(n, 23);
+        restore(other, prefix, 3);
+
+        // A non-empty begin on the same sequence still needs the pending tail.
+        start(5);
+        append(n, 23);
+        common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());
+        CHECK(max_pos(draft.get()) == 3 + n);
+
+        // Normal release can save a reusable prefix before another begin().
+        start(5);
+        append(n, 23);
+        const auto full = slot.prompt.tokens.clone();
+        release();
+        CHECK(max_pos(draft.get()) == 3 + n);
+        server_prompt_cache saved(32, 512);
+        slot.prompt_save(saved);
+        // Reusing the slot directly also starts with an immediate prefill.
+        append(1, 49);
+        CHECK(max_pos(draft.get()) == 4 + n);
+        slot.prompt_clear(false);
+        restore(saved, full, 3 + n);
+    }
+
+    if (fused) {
+        auto abort_draft = [&](auto operation) {
+            bool aborted = false;
+            llama_set_abort_callback(draft.get(), [](void * p) {
+                *static_cast<bool *>(p) = true;
+                return true;
+            }, &aborted);
+            operation();
+            llama_set_abort_callback(draft.get(), nullptr, nullptr);
+            CHECK(aborted);
+            CHECK(max_pos(draft.get()) == -1);
+        };
+        slot.prompt_clear(false);
+        abort_draft([&] { append(4, 5); });
+        CHECK(max_pos(target.get()) == 3);
+        slot.prompt_cacheable = true;
+        release();
+        CHECK(!slot.prompt_cacheable);
+
+        start(5); // retry the same prefill
+        append(4, 23);
+        abort_draft([&] { common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens()); });
+        CHECK(max_pos(target.get()) == 7);
+        // The next target row cannot reconstruct the discarded prefix.
+        append(1, 49);
+        common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());
+        CHECK(max_pos(draft.get()) == -1);
+
+        start(5);
+        append(4, 23);
+        abort_draft(release);
+        server_prompt_cache invalid(32, 512);
+        slot.prompt_save(invalid);
+        CHECK(invalid.states.empty());
+
+        start(11); // recovery after a failed flush
+        append(4, 23);
+        common_context_seq_rm(target.get(), slot.id, -1, -1);
+        release();
+        CHECK(!slot.prompt_cacheable);
+        CHECK(max_pos(draft.get()) == -1);
+    }
+}
+
 void test_case6_ddtree_dflash2_server_e2e(
         const std::string & qwen4_gguf,
         const std::string & dflash2_gguf) {
@@ -2017,6 +2325,19 @@ void test_case6_ddtree_dflash2_server_e2e(
             }
         }
     };
+
+    ScopedEnv inject("LLAMA_DFLASH_FUSED_INJECT", "1");
+    ScopedEnv defer("LLAMA_DFLASH_DEFER_PROCESS", "1");
+    ScopedEnv baseline("LLAMA_DFLASH_FUSED_INJECT_DENOISE", "0");
+    test_dflash_injection_lifecycle(qwen4_gguf, dflash2_gguf, injection_mode::immediate);
+    {
+        ScopedEnv fused("LLAMA_DFLASH_FUSED_INJECT_DENOISE", "1");
+        test_dflash_injection_lifecycle(qwen4_gguf, dflash2_gguf, injection_mode::deferred);
+        test_dflash_injection_lifecycle(qwen4_gguf, dflash2_gguf, injection_mode::two_slots);
+        test_dflash_injection_lifecycle(qwen4_gguf, dflash2_gguf, injection_mode::with_ngram);
+        ScopedEnv immediate("LLAMA_DFLASH_DEFER_PROCESS", "0");
+        test_dflash_injection_lifecycle(qwen4_gguf, dflash2_gguf, injection_mode::immediate);
+    }
 
     const std::string prompt = "alpha beta gamma delta spec smoke server check ";
     constexpr int kPredict = 18;
@@ -2087,6 +2408,13 @@ void test_case6_ddtree_dflash2_server_e2e(
     const auto g_chain = run_one_mode("greedy-ddtree-chain", "1", "0.05", "1", "0", "0", 0.0, 42);
     const auto g_coex  = run_one_mode("greedy-ddtree-coex",  "1", "1.30", "1", "1", "1", 0.0, 42);
 
+    {
+        ScopedEnv fused("LLAMA_DFLASH_FUSED_INJECT_DENOISE", "1");
+        const auto g_fused = run_one_mode("greedy-fused", "0", "1.30", "1", "0", "0", 0.0, 42);
+        const auto g_fused_lattice = run_one_mode("greedy-fused-lattice", "1", "1.30", "0", "0", "0", 0.0, 42);
+        CHECK_MSG(g_fused == g_base, "DFlash fused inject and denoise changed greedy tokens");
+        CHECK_MSG(g_fused_lattice == g_base, "DFlash fused lattice changed greedy tokens");
+    }
     CHECK_MSG(g_host  == g_base, "DDTree host-selector greedy tokens diverged from baseline");
     CHECK_MSG(g_lat   == g_base, "DDTree device-lattice greedy tokens diverged from baseline");
     CHECK_MSG(g_chain == g_base, "DDTree pure-chain fastpath greedy tokens diverged from baseline");
@@ -2127,6 +2455,11 @@ static void poison_stack_frame() {
 void test_case7_streaming_patched_request_and_thinking_tools(const std::string & gguf_path) {
     std::printf("\n[Case 7] Streaming /v1/chat/completions via request-patching wrapper (Issue #241 UAF regression)...\n");
 
+    // Keep callback state alive until the server has shut down.
+    std::atomic<int> active_streams{0};
+    std::atomic<int> guard_releases{0};
+    std::atomic<int> next_calls{0};
+    std::atomic<bool> unguarded{false};
     EmbeddedHttpServer srv({
         "llama-server", "-m", gguf_path,
         "-c", "512", "--parallel", "1",
@@ -2148,9 +2481,7 @@ void test_case7_streaming_patched_request_and_thinking_tools(const std::string &
     // 7B: Register a route using the MoeRuntime shared_ptr lifetime pattern so an
     //     active-stream guard remains held across all streamed chunks and releases
     //     only when the stream completes.
-    std::atomic<int> active_streams{0};
-    std::atomic<int> guard_releases{0};
-    srv.add_post_route("/v1/chat/completions/patched-shared", [&srv, &active_streams, &guard_releases](const server_http_req & req) -> server_http_res_ptr {
+    srv.add_post_route("/v1/chat/completions/patched-shared", [&srv, &active_streams, &guard_releases, &next_calls, &unguarded](const server_http_req & req) -> server_http_res_ptr {
         active_streams.fetch_add(1, std::memory_order_acq_rel);
         struct StreamGuard {
             std::atomic<int> * active;
@@ -2171,8 +2502,15 @@ void test_case7_streaming_patched_request_and_thinking_tools(const std::string &
         auto res = srv.routes->post_chat_completions(*patched);
         if (res && res->is_stream()) {
             auto inner_next = std::move(res->next);
-            res->next = [inner_next = std::move(inner_next), patched, guard](std::string & output) mutable -> bool {
-                return inner_next(output);
+            res->next = [inner_next = std::move(inner_next), patched, guard, &active_streams, &next_calls, &unguarded](std::string & output) mutable -> bool {
+                // The client may consume buffered SSE data after the server has
+                // released the guard. Observe its lifetime at the producer.
+                const bool more = inner_next(output);
+                if (active_streams.load() != 1) {
+                    unguarded.store(true);
+                }
+                ++next_calls;
+                return more;
             };
         }
         return res;
@@ -2213,7 +2551,6 @@ void test_case7_streaming_patched_request_and_thinking_tools(const std::string &
     for (const char * endpoint : {"/v1/chat/completions/patched-stack", "/v1/chat/completions/patched-shared"}) {
         std::string raw_sse;
         int chunk_events = 0;
-        bool saw_active_during_stream = false;
         auto http_res = cli.Post(
             endpoint,
             httplib::Headers{},
@@ -2222,10 +2559,6 @@ void test_case7_streaming_patched_request_and_thinking_tools(const std::string &
             [&](const char * data, size_t len) -> bool {
                 raw_sse.append(data, len);
                 ++chunk_events;
-                if (std::strcmp(endpoint, "/v1/chat/completions/patched-shared") == 0 &&
-                    active_streams.load(std::memory_order_acquire) > 0) {
-                    saw_active_during_stream = true;
-                }
                 return true;
             });
         REQUIRE(http_res != nullptr, std::string("Streaming POST failed: ") + endpoint);
@@ -2233,15 +2566,14 @@ void test_case7_streaming_patched_request_and_thinking_tools(const std::string &
         CHECK_MSG(chunk_events >= 2, std::string(endpoint) + " expected >=2 SSE chunks, got " + std::to_string(chunk_events));
         CHECK_MSG(raw_sse.find("data: [DONE]") != std::string::npos, std::string(endpoint) + " missing SSE [DONE]");
         CHECK_MSG(raw_sse.find("\"error\"") == std::string::npos, std::string(endpoint) + " unexpected SSE error: " + raw_sse);
-        if (std::strcmp(endpoint, "/v1/chat/completions/patched-shared") == 0) {
-            CHECK_MSG(saw_active_during_stream, "expected StreamGuard active while SSE chunks streamed");
-        }
     }
 
     // Give httplib on_complete a moment to release the shared_ptr guard.
-    for (int i = 0; i < 40 && active_streams.load(std::memory_order_acquire) != 0; ++i) {
+    for (int i = 0; i < 40 && guard_releases.load(std::memory_order_acquire) == 0; ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
+    CHECK_MSG(next_calls.load() > 0, "expected shared stream producer to run");
+    CHECK_MSG(!unguarded.load(), "expected StreamGuard active during every stream callback");
     CHECK_MSG(active_streams.load(std::memory_order_acquire) == 0, "StreamGuard leaked after stream completion");
     CHECK_MSG(guard_releases.load(std::memory_order_acquire) == 1, "expected exactly 1 StreamGuard release");
 
@@ -2573,6 +2905,344 @@ void test_case8_hybrid_coding_agent_tool_loop(const std::string & tmp_root) {
     std::printf("  Case 8 PASS: 3-turn Hybrid GDN+FA coding-agent tool loop (100%% cache hit, tool_choice object, null fields, Qwen3.5 pre-<think>)\n");
 }
 
+void test_case9_context_overflow_recovery_and_paged_kv(const std::string & gguf_path) {
+    std::printf("\n[Case 9] Context overflow recovery with paged KV, --no-context-shift, and mid-batch KV exhaustion...\n");
+
+    // 9A. Single-slot paged KV with --no-context-shift (matches Android embedded MoE server config):
+    //   1) Normal baseline turn populates paged KV.
+    //   2) Oversized streaming turn (> n_ctx=256) must return HTTP 400 exceed_context_size_error
+    //      with n_prompt_tokens & n_ctx, without corrupting the cached KV slot.
+    //   3) Immediate follow-up turn ("continue") succeeds with HTTP 200.
+    //   4) Near-full prompt hits context ceiling cleanly with finish_reason="length" (no HTTP 500).
+    //   5) Subsequent short turn succeeds cleanly with HTTP 200.
+    {
+        EmbeddedHttpServer srv({
+            "llama-server", "-m", gguf_path,
+            "-c", "256", "--parallel", "1",
+            "--kv-paged", "--kv-page-size", "128", "--kv-paged-init-pages", "1",
+            "--no-context-shift",
+            "--no-warmup", "-ngl", "0", "-t", "2",
+        });
+
+        auto cli = srv.make_client();
+
+        // Turn 1: baseline turn
+        {
+            const json body = {
+                {"model", "test"},
+                {"messages", json::array({
+                    {{"role", "user"}, {"content", "alpha beta gamma delta hello world"}}
+                })},
+                {"max_tokens", 8},
+                {"temperature", 0.0},
+                {"stream", false},
+            };
+            auto r1 = cli.Post("/v1/chat/completions", body.dump(), "application/json");
+            REQUIRE(r1 != nullptr && r1->status == 200, "Case 9A Turn 1 failed");
+            const json j1 = json::parse(r1->body);
+            CHECK(j1.contains("choices") && !j1["choices"].empty());
+        }
+
+        // Turn 2: oversized streaming request (> n_ctx = 256)
+        {
+            std::string huge;
+            for (int i = 0; i < 120; ++i) {
+                huge += "alpha beta gamma delta hello world ";
+            }
+            const json body = {
+                {"model", "test"},
+                {"messages", json::array({
+                    {{"role", "user"}, {"content", huge}}
+                })},
+                {"max_tokens", 16},
+                {"temperature", 0.0},
+                {"stream", true},
+                {"return_progress", true},
+            };
+            auto r2 = cli.Post("/v1/chat/completions", body.dump(), "application/json");
+            REQUIRE(r2 != nullptr, "Case 9A Turn 2 returned null");
+            CHECK_MSG(r2->status == 400,
+                      "Case 9A Turn 2 expected HTTP 400 exceed_context_size_error, got " + std::to_string(r2->status));
+            const json err = json::parse(r2->body);
+            CHECK(err.contains("error"));
+            CHECK_MSG(err["error"].value("type", "") == "exceed_context_size_error",
+                      "Case 9A Turn 2 unexpected error type: " + err.dump());
+            CHECK_MSG(err["error"].value("n_ctx", 0) == 256,
+                      "Case 9A Turn 2 expected n_ctx=256, got " + err.dump());
+            CHECK_MSG(err["error"].value("n_prompt_tokens", 0) >= 256,
+                      "Case 9A Turn 2 expected n_prompt_tokens>=256, got " + err.dump());
+        }
+
+        // Turn 3: follow-up turn right after overflow rejection must succeed cleanly
+        {
+            const json body = {
+                {"model", "test"},
+                {"messages", json::array({
+                    {{"role", "user"}, {"content", "alpha beta gamma delta hello world"}},
+                    {{"role", "assistant"}, {"content", "ok"}},
+                    {{"role", "user"}, {"content", "continue"}}
+                })},
+                {"max_tokens", 8},
+                {"temperature", 0.0},
+                {"stream", false},
+            };
+            auto r3 = cli.Post("/v1/chat/completions", body.dump(), "application/json");
+            REQUIRE(r3 != nullptr && r3->status == 200, "Case 9A Turn 3 after overflow failed");
+            const json j3 = json::parse(r3->body);
+            CHECK(j3.contains("choices") && !j3["choices"].empty());
+        }
+
+        // Turn 4: near-full prompt hits context ceiling cleanly (finish_reason == "length", HTTP 200)
+        {
+            std::string near_full;
+            for (int i = 0; i < 32; ++i) {
+                near_full += "alpha beta gamma delta hello world ";
+            }
+            const json body = {
+                {"model", "test"},
+                {"messages", json::array({
+                    {{"role", "user"}, {"content", near_full}}
+                })},
+                {"max_tokens", 256},
+                {"temperature", 0.0},
+                {"stream", false},
+            };
+            auto r4 = cli.Post("/v1/chat/completions", body.dump(), "application/json");
+            REQUIRE(r4 != nullptr, "Case 9A Turn 4 returned null");
+            CHECK_MSG(r4->status == 200 || r4->status == 400,
+                      "Case 9A Turn 4 expected HTTP 200 or 400 (never 500), got " + std::to_string(r4->status));
+            if (r4->status == 200) {
+                const json j4 = json::parse(r4->body);
+                const std::string fr = j4["choices"][0].value("finish_reason", "");
+                CHECK_MSG(fr == "length" || fr == "stop", "Case 9A Turn 4 unexpected finish_reason: " + fr);
+            }
+        }
+
+        // Turn 5: fresh short turn after hitting context ceiling must still succeed
+        {
+            const json body = {
+                {"model", "test"},
+                {"messages", json::array({
+                    {{"role", "user"}, {"content", "alpha beta"}}
+                })},
+                {"max_tokens", 8},
+                {"temperature", 0.0},
+                {"stream", false},
+            };
+            auto r5 = cli.Post("/v1/chat/completions", body.dump(), "application/json");
+            REQUIRE(r5 != nullptr && r5->status == 200, "Case 9A Turn 5 after ceiling failed");
+        }
+    }
+
+    // 9B. Unified multi-slot mid-batch KV exhaustion (--parallel 2 --kv-unified -c 256 --no-context-shift):
+    //   A single 2-prompt batch request posts two ~170-token tasks atomically into the 2 slots,
+    //   so both pass per-slot n_ctx=256 pre-check individually and deterministically exceed the
+    //   shared 256-cell unified KV pool mid-batch (llama_decode ret == 1).
+    //   Verify: deterministic HTTP 400 with error.type == "exceed_context_size_error" (never 500),
+    //   followed by a healthy fresh request (HTTP 200) proving clean KV rollback.
+    {
+        EmbeddedHttpServer srv({
+            "llama-server", "-m", gguf_path,
+            "-c", "256", "--parallel", "2", "--kv-unified",
+            "-b", "256", "-ub", "64",
+            "--no-context-shift",
+            "--no-warmup", "-ngl", "0", "-t", "2",
+        });
+
+        std::string med_prompt;
+        for (int i = 0; i < 28; ++i) {
+            med_prompt += "alpha beta gamma delta hello world ";
+        }
+
+        auto cli = srv.make_client();
+        const json batch_body = {
+            {"prompt", json::array({ med_prompt + " reqA", med_prompt + " reqB" })},
+            {"n_predict", 64},
+            {"ignore_eos", true},
+            {"temperature", 0.0},
+            {"cache_prompt", false},
+        };
+        auto r_batch = cli.Post("/completion", batch_body.dump(), "application/json");
+        REQUIRE(r_batch != nullptr, "Case 9B batch request returned null");
+        CHECK_MSG(r_batch->status == 400,
+                  "Case 9B expected deterministic HTTP 400 exceed_context_size_error, got " +
+                  std::to_string(r_batch->status) + " body=" + r_batch->body);
+        const json err = json::parse(r_batch->body);
+        CHECK_MSG(err.contains("error") && err["error"].value("type", "") == "exceed_context_size_error",
+                  "Case 9B 400 response must carry exceed_context_size_error: " + r_batch->body);
+
+        // Follow-up request after unified KV exhaustion must succeed with clean KV state
+        auto r_after = cli.Post("/completion",
+                                json({{"prompt", "alpha beta"}, {"n_predict", 8}, {"temperature", 0.0}}).dump(),
+                                "application/json");
+        REQUIRE(r_after != nullptr && r_after->status == 200,
+                "Case 9B follow-up after KV exhaustion failed");
+    }
+
+    std::printf("  Case 9 PASS: context overflow HTTP 400 + clean rollback + follow-up recovery\n");
+}
+
+// ---------------------------------------------------------------------------
+// Case 10: P0-2 Speculative process() failure recovery (no SLOT_STATE_DONE_PROMPT hang,
+//          multi-slot n=2 parent+child cleanup, and deferred verify SIGABRT prevention)
+// ---------------------------------------------------------------------------
+void test_case10_speculative_process_failure_no_hang(
+        const std::string & target_gguf,
+        const std::string & draft_gguf,
+        const std::string & qwen4_gguf,
+        const std::string & dflash2_gguf) {
+    std::printf("\n[Case 10] Speculative process() failure recovery (P0-2 no-hang + deferred cleanup)...\n");
+
+    struct SpecFailGuard {
+        ~SpecFailGuard() { common_speculative_set_test_fail_process_count(0, 0); }
+    } guard;
+
+    auto assert_all_slots_idle = [](EmbeddedHttpServer & srv, const char * label) {
+        auto cli = srv.make_client();
+        int st = 0;
+        json slots_json = http_get_json(cli, "/slots", &st);
+        CHECK_MSG(st == 200 && slots_json.is_array() && !slots_json.empty(),
+                  std::string(label) + ": /slots query status=" + std::to_string(st));
+        for (const auto & s : slots_json) {
+            CHECK_MSG(!s.value("is_processing", true),
+                      std::string(label) + ": slot remained processing (stuck in DONE_PROMPT)");
+        }
+    };
+
+    // 10A. Single-slot non-deferred SLOT_STATE_DONE_PROMPT failure -> must return HTTP 500
+    // promptly (never hang at 100% CPU), release slot to IDLE, and recover on next request.
+    {
+        EmbeddedHttpServer srv({
+            "llama-server", "-m", target_gguf,
+            "--spec-draft-model", draft_gguf,
+            "--spec-draft-n-max", "4", "--spec-draft-n-min", "0", "--spec-draft-p-min", "0.0",
+            "-c", "512", "--parallel", "1",
+            "--no-warmup", "-ngl", "0", "-t", "1",
+        });
+
+        common_speculative_set_test_fail_process_count(/*count=*/1, /*skip=*/0);
+        auto cli = srv.make_client();
+        cli.set_read_timeout(5, 0);
+        auto r_fail = cli.Post("/completion",
+                               json({{"prompt", "alpha beta gamma delta"}, {"n_predict", 8}, {"temperature", 0.0}, {"id_slot", 0}}).dump(),
+                               "application/json");
+        REQUIRE(r_fail != nullptr, "Case 10A timed out (slot stuck in SLOT_STATE_DONE_PROMPT!)");
+        CHECK_MSG(r_fail->status == 500, "Case 10A expected HTTP 500, got " + std::to_string(r_fail->status));
+        CHECK_MSG(r_fail->body.find("failed to process speculative") != std::string::npos,
+                  "Case 10A error body: " + r_fail->body);
+
+        assert_all_slots_idle(srv, "Case 10A");
+
+        auto r_ok = cli.Post("/completion",
+                             json({{"prompt", "alpha beta gamma delta"}, {"n_predict", 8}, {"temperature", 0.0}, {"id_slot", 0}}).dump(),
+                             "application/json");
+        REQUIRE(r_ok != nullptr && r_ok->status == 200,
+                "Case 10A follow-up request failed after speculative process() failure");
+    }
+
+    // 10B. Multi-slot (--parallel 2) with n=2 (parent SLOT_STATE_DONE_PROMPT + child SLOT_STATE_WAIT_OTHER):
+    // both parent and child slots must cleanly abort to IDLE and allow subsequent requests.
+    {
+        EmbeddedHttpServer srv({
+            "llama-server", "-m", target_gguf,
+            "--spec-draft-model", draft_gguf,
+            "--spec-draft-n-max", "4", "--spec-draft-n-min", "0", "--spec-draft-p-min", "0.0",
+            "-c", "512", "--parallel", "2",
+            "--no-warmup", "-ngl", "0", "-t", "1",
+        });
+
+        common_speculative_set_test_fail_process_count(/*count=*/1, /*skip=*/0);
+        auto cli = srv.make_client();
+        cli.set_read_timeout(5, 0);
+        auto r_fail = cli.Post("/v1/completions",
+                               json({{"prompt", "alpha beta gamma"}, {"max_tokens", 8}, {"n", 2}, {"temperature", 0.0}}).dump(),
+                               "application/json");
+        REQUIRE(r_fail != nullptr, "Case 10B multi-slot n=2 timed out (parent/child slot stuck!)");
+        CHECK_MSG(r_fail->status == 500, "Case 10B expected HTTP 500, got " + std::to_string(r_fail->status));
+
+        assert_all_slots_idle(srv, "Case 10B");
+
+        auto r_ok = cli.Post("/v1/completions",
+                             json({{"prompt", "alpha beta gamma"}, {"max_tokens", 6}, {"n", 2}, {"temperature", 0.0}}).dump(),
+                             "application/json");
+        REQUIRE(r_ok != nullptr && r_ok->status == 200,
+                "Case 10B follow-up n=2 request failed after multi-slot recovery");
+    }
+
+    // 10C. Deferred DFlash2 speculative verify failure (skip=1 lets prompt process succeed,
+    // then fails deferred accepted-batch process()): verifies release() runs BEFORE
+    // prompt_clear(false) (no GGML_ASSERT(!is_processing()) SIGABRT!) and recovers cleanly.
+    {
+        EmbeddedHttpServer srv({
+            "llama-server", "-m", qwen4_gguf,
+            "--spec-type", "draft-dflash",
+            "--spec-draft-model", dflash2_gguf,
+            "--spec-draft-n-max", "3", "--spec-draft-n-min", "0", "--spec-draft-p-min", "0.0",
+            "-c", "256", "--parallel", "1",
+            "--no-warmup", "-ngl", "0", "-t", "1",
+        });
+
+        common_speculative_set_test_fail_process_count(/*count=*/1, /*skip=*/1);
+        auto cli = srv.make_client();
+        cli.set_read_timeout(5, 0);
+        auto r_fail = cli.Post("/completion",
+                               json({{"prompt", "alpha beta gamma delta"}, {"n_predict", 10}, {"temperature", 0.0}, {"ignore_eos", true}, {"id_slot", 0}}).dump(),
+                               "application/json");
+        REQUIRE(r_fail != nullptr, "Case 10C deferred verify failure timed out");
+        CHECK_MSG(r_fail->status == 500, "Case 10C expected HTTP 500, got " + std::to_string(r_fail->status));
+
+        assert_all_slots_idle(srv, "Case 10C");
+
+        auto r_ok = cli.Post("/completion",
+                             json({{"prompt", "alpha beta gamma delta"}, {"n_predict", 8}, {"temperature", 0.0}, {"ignore_eos", true}, {"id_slot", 0}}).dump(),
+                             "application/json");
+        REQUIRE(r_ok != nullptr && r_ok->status == 200,
+                "Case 10C follow-up request failed after deferred verify failure");
+
+        // 10D. Exercise the actual DFlash2 layer getter, bypassing the dispatcher fault hook.
+        // The fixture taps layers 0 and 2. Disable only the second tap to fail mid-gather,
+        // then retry the same uncached prompt on the same slot and compare greedy tokens.
+        const json req = {
+            {"prompt", "alpha beta gamma delta"}, {"n_predict", 8}, {"temperature", 0.0},
+            {"ignore_eos", true}, {"cache_prompt", false}, {"return_tokens", true}, {"id_slot", 0},
+        };
+        int status = 0;
+        const auto baseline = http_post_json(cli, "/completion", req, &status);
+        REQUIRE(status == 200 && baseline.at("timings").value("draft_n", 0) > 0,
+                "Case 10D expected a working DFlash2 draft");
+        const auto tokens = extract_tokens(baseline);
+        REQUIRE(tokens.size() == 8, "Case 10D incomplete baseline");
+        assert_all_slots_idle(srv, "Case 10D baseline");
+
+        // Mutate the context only on the server owner thread, once before each prefill.
+        static std::atomic<int> capture_layer_2{-1};
+        srv.ctx_server.set_moe_pressure_owner_cb([](llama_context * ctx, bool idle) {
+            if (!idle) {
+                const int enable = capture_layer_2.exchange(-1);
+                if (enable >= 0) {
+                    llama_set_embeddings_layer_inp(ctx, 2, enable != 0);
+                    llama_sched_reserve(ctx);
+                }
+            }
+        });
+        capture_layer_2.store(0);
+        const auto missing = http_post_json(cli, "/completion", req, &status);
+        REQUIRE(status == 500 && missing.dump().find("failed to process speculative draft batch") != std::string::npos,
+                "Case 10D expected missing layer to fail the request: " + missing.dump());
+        assert_all_slots_idle(srv, "Case 10D missing layer");
+
+        capture_layer_2.store(1);
+        const auto retry = http_post_json(cli, "/completion", req, &status);
+        srv.ctx_server.set_moe_pressure_owner_cb(nullptr);
+        REQUIRE(status == 200 && retry.at("timings").value("draft_n", 0) > 0,
+                "Case 10D expected drafting to resume after re-enabling layer 2");
+        CHECK_MSG(extract_tokens(retry) == tokens, "Case 10D recovered tokens diverged from baseline");
+        assert_all_slots_idle(srv, "Case 10D retry");
+    }
+
+    std::printf("  Case 10 PASS: single-slot, multi-slot n=2, deferred verify, and missing draft input recovery\n");
+}
+
 } // namespace
 
 int main() {
@@ -2618,6 +3288,8 @@ int main() {
         test_case6_ddtree_dflash2_server_e2e(qwen4_gguf, dflash2_gguf);
         test_case7_streaming_patched_request_and_thinking_tools(target_gguf);
         test_case8_hybrid_coding_agent_tool_loop(tmp_root);
+        test_case9_context_overflow_recovery_and_paged_kv(target_gguf);
+        test_case10_speculative_process_failure_no_hang(target_gguf, draft_gguf, qwen4_gguf, dflash2_gguf);
     } catch (const std::exception & e) {
         std::fprintf(stderr, "UNCAUGHT EXCEPTION: %s\n", e.what());
         ++g_fail;

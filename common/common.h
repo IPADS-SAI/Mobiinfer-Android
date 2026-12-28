@@ -167,6 +167,7 @@ enum common_speculative_type {
     COMMON_SPECULATIVE_TYPE_DRAFT_MTP,     // Multi-token prediction
     COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH,  // DFlash speculative decoding
     COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK,  // DSpark speculative decoding (DFlash + Markov head)
+    COMMON_SPECULATIVE_TYPE_DRAFT_DSPINE,  // DSpine2 speculative decoding (zero-KV CLSM + QSP-Bridge + CausalTail)
     COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE,  // simple self-speculative decoding based on n-grams
     COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K,   // self-speculative decoding with n-gram keys only
     COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V, // self-speculative decoding with n-gram keys and 4 m-gram values
@@ -324,6 +325,7 @@ enum common_speculative_pool_src {
 struct common_params_speculative_draft {
     int32_t n_max = 3; // maximum number of tokens to draft during speculative decoding
     int32_t n_min = 0; // minimum number of draft tokens to use for speculative decoding
+    bool    n_max_explicit = false; // true when --spec-draft-n-max was explicitly provided
 
     // G2-A4 split of the runtime knobs that used to be all derived from n_max.
     // 0 keeps the legacy behavior (block rows / candidates derived from n_max).
@@ -371,6 +373,8 @@ struct common_params_speculative_draft {
 
     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
+    bool cache_type_k_explicit = false;     // true when set explicitly via CLI/env/runtime policy
+    bool cache_type_v_explicit = false;     // true when set explicitly via CLI/env/runtime policy
 
     common_cpu_params cpuparams;
     common_cpu_params cpuparams_batch;
@@ -505,7 +509,7 @@ struct common_params_speculative {
 
     uint32_t need_n_rs_seq() const {
         bool needs_rs_seq = std::any_of(types.begin(), types.end(), [&](auto t) {
-            return t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP || t == COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3 || t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH || t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK;
+            return t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP || t == COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3 || t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH || t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK || t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPINE;
         });
 
         if (!needs_rs_seq) {
@@ -1269,6 +1273,11 @@ enum ggml_opt_optimizer_type common_opt_get_optimizer(const char *);
 // prompt utils
 //
 
+#ifdef LLAMA_TEST_PROMPT_RESTORE
+// Overrides only optional prompt history reads on the calling test thread.
+void common_test_set_prompt_reader(decltype(&llama_state_seq_set_data_ext) reader);
+#endif
+
 struct common_prompt_checkpoint {
     int64_t n_tokens;
 
@@ -1288,6 +1297,15 @@ struct common_prompt_checkpoint {
             int64_t n_tokens,
             llama_pos pos_min,
             llama_pos pos_max);
+
+    // Opportunistic RAM history only. Mandatory speculative rollback uses
+    // update_tgt/update_dft and must never be silently skipped.
+    bool try_save_prompt(
+            llama_context * tgt, llama_context * dft, llama_seq_id seq_id, size_t max_bytes);
+
+    // RAM history only. A failed read may have modified either sequence.
+    // The caller must clear both and replay the prompt before decoding.
+    bool try_load_prompt(llama_context * tgt, llama_context * dft, llama_seq_id seq_id) const;
 
     void update_tgt(
             llama_context * ctx,

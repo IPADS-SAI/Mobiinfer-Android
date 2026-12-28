@@ -9,6 +9,7 @@
 #include <hexagon_types.h>
 #include <math.h>
 #include <qurt_thread.h>
+#include <stdatomic.h>
 #include <string.h>
 
 #define GGML_COMMON_DECL_C
@@ -1656,6 +1657,9 @@ struct htp_ssm_conv_direct_snap_ctx {
     uint32_t  snap_stride;
     bool      tree_verify;
     uint8_t   tap_row[8][4];
+    bool      src0_dst_overlap;
+    uint32_t  n_active;
+    _Atomic uint32_t dma_in_done;
 };
 
 // Channel-parallel fused CONCAT + SSM_CONV (+ SiLU) + rollback snapshots for decode (2 <= n_t <= 15, d_conv == 4).
@@ -1880,6 +1884,145 @@ static int op_ssm_conv_f32_direct_snap(struct htp_ops_context * octx, const stru
     return HTP_STATUS_OK;
 }
 
+// Channel-parallel direct untransposed SSM_CONV(+SiLU) for d_conv == 4, n_s == 1, 1 <= n_t <= 16.
+// Reads src0 [C, 3 + n_t] row-major directly (eliminates CONT(TRANSPOSE) before SSM_CONV).
+static void ssm_conv_thread_f32_direct_untransposed(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
+    (void) nth;
+    struct htp_ssm_conv_direct_snap_ctx * dctx = (struct htp_ssm_conv_direct_snap_ctx *) data;
+    const struct htp_tensor * src0 = dctx->octx->src[0]; // [C, 3 + n_t] F32 row-major
+    const struct htp_tensor * src1 = dctx->octx->src[1]; // [4, C] F32
+    const struct htp_tensor * dst  = dctx->octx->dst;    // [C, n_t] F32
+
+    const uint32_t C  = dctx->C;
+    const uint32_t c0 = ith * dctx->c_per_hvx;
+    const uint32_t c1 = MIN(c0 + dctx->c_per_hvx, C);
+    if (c0 >= c1) {
+        return;
+    }
+    const uint32_t cn     = c1 - c0;
+    const uint32_t n_vecs = cn / VLEN_FP32;
+    const uint32_t n_t    = dctx->n_t;
+    const bool     silu   = dctx->silu != 0;
+
+    uint8_t * base    = dctx->vtcm_base + (size_t) ith * dctx->th_stride;
+    float *   w_raw   = (float *) base;
+    float *   w_T     = (float *) (base + dctx->w_raw_b);
+    uint8_t * seq_T   = base + dctx->w_raw_b + dctx->w_T_b;
+    uint8_t * dst_buf = seq_T + (size_t) (3u + n_t) * dctx->seq_row_b;
+
+    const size_t seq_row_b = dctx->seq_row_b;
+    const size_t w_bytes   = (size_t) cn * 4u * sizeof(float);
+    const size_t row_bytes = (size_t) cn * sizeof(float);
+
+    dma_queue * dma_q = th->dma_q;
+    struct htp_thread_trace * tr = th->trace;
+
+    dma_queue_push(dma_q, dma_make_data((uint8_t *) w_raw, src1->data + (size_t) c0 * 4u * sizeof(float)),
+                   w_bytes, w_bytes, w_bytes, 1);
+    dma_queue_push(dma_q, dma_make_data(seq_T, src0->data + (size_t) c0 * sizeof(float)),
+                   seq_row_b, src0->nb[1], row_bytes, 3u + n_t);
+
+    dma_queue_pop(dma_q);
+    htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_W_PREP, (uint16_t) c0);
+    hvx_ssm_conv_unpack_to_T_4(w_raw, w_T, cn, cn);
+    htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_W_PREP, (uint16_t) c0);
+
+    dma_queue_pop(dma_q);
+    if (dctx->src0_dst_overlap) {
+        // Signal that this thread has finished reading src0 into VTCM before any thread overwrites overlapping dst.
+        atomic_fetch_add_explicit(&dctx->dma_in_done, 1u, memory_order_release);
+    }
+    htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) c0);
+    hvx_ssm_conv_direct_snap_conv4(seq_T, seq_row_b, w_T, cn, dst_buf, n_t);
+    if (silu) {
+        if (n_vecs == seq_row_b / sizeof(HVX_Vector)) {
+            hvx_ssm_conv_silu_vtcm((float *) dst_buf, n_t * n_vecs);
+        } else {
+            for (uint32_t t = 0; t < n_t; ++t) {
+                hvx_ssm_conv_silu_vtcm((float *) (dst_buf + (size_t) t * seq_row_b), n_vecs);
+            }
+        }
+    }
+    htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) c0);
+
+    if (dctx->src0_dst_overlap) {
+        while (atomic_load_explicit(&dctx->dma_in_done, memory_order_acquire) < dctx->n_active) {
+            hex_pause();
+        }
+    }
+
+    dma_queue_push(dma_q, dma_make_data(dst->data + (size_t) c0 * sizeof(float), dst_buf),
+                   dst->nb[1], seq_row_b, row_bytes, n_t);
+    dma_queue_flush(dma_q);
+}
+
+static int op_ssm_conv_f32_direct_untransposed(struct htp_ops_context * octx, const struct htp_ssm_conv_kernel_params * kparams) {
+    if (octx->ctx->mdev.count > 1u || kparams->d_conv != 4u || kparams->n_s != 1u ||
+        kparams->n_t == 0u || kparams->n_t > 16u || (kparams->d_inner & (VLEN_FP32 - 1u)) != 0u) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
+    const struct htp_tensor * src0 = octx->src[0];
+    const struct htp_tensor * src1 = octx->src[1];
+    const struct htp_tensor * dst  = octx->dst;
+    if (!src0 || !src1 || !dst ||
+        src0->ne[0] != kparams->d_inner || src0->ne[1] != 3u + kparams->n_t ||
+        dst->ne[0]  != kparams->d_inner || dst->ne[1]  != kparams->n_t) {
+        return HTP_STATUS_INVAL_PARAMS;
+    }
+    if (!htp_ops_context_set_n_hvx(octx, kparams->n_hvx)) {
+        return HTP_STATUS_INVAL_PARAMS;
+    }
+
+    const uint32_t C         = kparams->d_inner;
+    const uint32_t n_t       = kparams->n_t;
+    const uint32_t n_hvx     = octx->n_hvx;
+    const uint32_t c_per_hvx = hex_round_up((C + n_hvx - 1u) / n_hvx, VLEN_FP32);
+
+    const size_t w_raw_b    = hex_round_up((size_t) c_per_hvx * 4u * sizeof(float), 128) + 128;
+    const size_t w_T_b      = hex_round_up((size_t) 4u * c_per_hvx * sizeof(float), 128);
+    const size_t seq_row_b  = hex_round_up((size_t) c_per_hvx * sizeof(float), 128);
+    const size_t seq_T_b    = (size_t) (3u + n_t) * seq_row_b;
+    const size_t dst_b      = (size_t) n_t * seq_row_b;
+    const size_t th_stride  = w_raw_b + w_T_b + seq_T_b + dst_b;
+    const size_t total_vtcm = (size_t) n_hvx * th_stride;
+
+    if (total_vtcm > octx->ctx->vtcm_size) {
+        return HTP_STATUS_VTCM_TOO_SMALL;
+    }
+
+    const uint64_t s0_lo = (uint64_t) src0->data;
+    const uint64_t s0_hi = s0_lo + (uint64_t) (3u + n_t) * (uint64_t) src0->nb[1];
+    const uint64_t d_lo  = (uint64_t) dst->data;
+    const uint64_t d_hi  = d_lo  + (uint64_t) n_t * (uint64_t) dst->nb[1];
+    const bool src0_dst_overlap = (s0_lo < d_hi) && (d_lo < s0_hi);
+    const uint32_t n_active = MIN(n_hvx, (C + c_per_hvx - 1u) / c_per_hvx);
+
+    struct htp_ssm_conv_direct_snap_ctx dctx = {
+        .octx             = octx,
+        .vtcm_base        = (uint8_t *) octx->ctx->vtcm_base,
+        .th_stride        = th_stride,
+        .w_raw_b          = w_raw_b,
+        .w_T_b            = w_T_b,
+        .st_raw_b         = 0u,
+        .seq_row_b        = seq_row_b,
+        .dst_b            = dst_b,
+        .snap_b           = 0u,
+        .C                = C,
+        .c_per_hvx        = c_per_hvx,
+        .n_t              = n_t,
+        .silu             = kparams->silu,
+        .snap_slots       = 0u,
+        .snap_stride      = 0u,
+        .tree_verify      = false,
+        .src0_dst_overlap = src0_dst_overlap,
+        .n_active         = n_active,
+    };
+    atomic_init(&dctx.dma_in_done, 0u);
+
+    work_queue_run(octx->ctx->hvx_queue, ssm_conv_thread_f32_direct_untransposed, &dctx, n_hvx);
+    return HTP_STATUS_OK;
+}
+
 int op_ssm_conv_f32(struct htp_ops_context * octx) {
     const struct htp_tensor * src0 = octx->src[0];
     const struct htp_tensor * src1 = octx->src[1];
@@ -1887,6 +2030,9 @@ int op_ssm_conv_f32(struct htp_ops_context * octx) {
 
     const struct htp_ssm_conv_kernel_params * kparams = (const struct htp_ssm_conv_kernel_params *) octx->kernel_params;
 
+    if (kparams->direct == HTP_SSM_CONV_DIRECT_UNTRANSPOSED) {
+        return op_ssm_conv_f32_direct_untransposed(octx, kparams);
+    }
     if (kparams->direct == 2u) {
         return op_ssm_conv_f32_direct_snap(octx, kparams);
     }

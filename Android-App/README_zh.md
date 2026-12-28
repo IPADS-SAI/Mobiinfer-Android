@@ -59,22 +59,59 @@ files/models/minicpm-v-4_7/
 
 完整步骤（含手动侧载、命令行运行、性能数据、故障排查）见 **[../DEPLOY.md](../DEPLOY.md)**。
 
+### 聊天模型的本地 API 密钥
+
+在**本地 API 服务**中输入密钥并点**启动**，应用会用 Android Keystore 加密保存密钥，并将其排除在备份之外。重启后留空即可沿用。切换局域网访问时密钥保持不变。
+
+要更换密钥，请先停止服务，再输入新密钥并点**启动**。输入框右侧的 × 会先清除新输入的内容，框内为空时点 × 才会删除已保存的密钥。没有保存记录且输入框为空时，服务允许未认证的请求。如果无法保存或读取密钥，服务不会启动。
+
+## 运行 Linux 命令
+
+在 Android 8 及以上设备上，打开 **模型配置 → 语言模型 → 运行与连接 → Linux 终端**。
+终端默认关闭。打开开关才会下载 Alpine Linux（4.05 MB），安装期间请停留在这个页面。无需下载模型，也无需手机 root。
+安装完成后可以离线使用。关闭开关会停止当前命令，已安装的环境和工作区文件会保留。
+输入 `cat /etc/alpine-release` 或 `printf 'one\ntwo\n' | grep two`，点 **运行**，阅读并确认权限提示。
+
+每次运行都会在 `/workspace` 启动新的非交互式 Shell。该目录中的文件会保留，`cd` 和环境变量变更只对当前命令有效。
+点 **停止** 即可取消。命令运行 60 秒或离开此页后也会自动停止。
+每条命令最多 16 KiB（UTF-8），终端显示合并后的标准输出与错误输出的前 64 KiB，以及退出码。
+**清空输出** 会保留文件。
+
+**只运行你信任的命令。** 终端具有本应用的 Android 权限，可以访问网络以及聊天记录、设置和模型文件等应用数据。
+
+### 让聊天中的 Agent 使用终端
+
+安装完成后，可以打开默认关闭的 **允许 Agent 使用终端**。在应用内聊天时，试着让支持工具调用的模型执行 `pwd` 或读取 `/etc/alpine-release`。`linux_shell` 工具与手动终端共用工作目录。你可以逐条检查命令并决定允许或拒绝。模型会收到退出状态和最多 4,000 个字符的输出。每次对话请求仍受现有工具限制，每轮最多 3 次调用，最多 3 轮，工具总计最多 45 秒。停止回复也会中止正在运行的命令。
+
+点开回复上方的工具标签，可以查看每次调用的状态和耗时。命令失败时，应用会显示退出码或超时提示。重新加载历史对话后，工具标签会消失。仅凭模型写的“已执行”无法确认命令跑过。基础镜像带有 BusyBox 和 `apk`，没有预装 Python、Bash 或 Git。
+
+**危险模式 · 全部允许** 需要单独确认。启用后，所有应用内聊天中的 Linux 命令都会自动执行。网页和文件中的内容可能诱导模型执行有害命令，请只在任务可信时开启。应用进程结束后，危险模式自动关闭。关闭 Agent 权限或终端总开关会中止 Agent 命令并撤销自动执行权限。重新开启终端时，Agent 权限仍然关闭。本地 HTTP API 不提供此工具。
+
 ## 从源码构建
 
-依赖：Android Studio（Giraffe+）、Android SDK + NDK `27.0.12077973`、CMake `3.22.1`、Hexagon SDK `6.6.0.0`（tools `19.0.07`）。
+依赖：Android Studio（Giraffe+）、Android SDK + NDK `27.0.12077973`、CMake `4.1.2`（SDK）、Python 3.9 或更高版本、Hexagon SDK（`HEXAGON_SDK_ROOT` / `HEXAGON_TOOLS_ROOT`）。
+
+首次打包会下载并校验 Linux 终端的三份依赖。版本、许可和离线缓存步骤见 [Linux 终端构建说明](MobiInfer-Android/tools/linux-shell/README.md)。
+
+启用文生图构建前，请先初始化图像引擎子模块及其锁定的内层 `ggml`：
 
 ```bash
+git submodule sync -- third_party/stable-diffusion.cpp
+git submodule update --init --checkout -- third_party/stable-diffusion.cpp
+git -C third_party/stable-diffusion.cpp submodule sync -- ggml
+git -C third_party/stable-diffusion.cpp submodule update --init --checkout -- ggml
+
 # 在 Android-App/MobiInfer-Android 下
-export HEXAGON_SDK_ROOT=/path/to/hexagon-sdk-6.6.0.0/6.6.0.0
-export HEXAGON_TOOLS_ROOT=$HEXAGON_SDK_ROOT/tools/HEXAGON_Tools/19.0.07
+export HEXAGON_SDK_ROOT=/path/to/hexagon-sdk/6.7.0.0
+export HEXAGON_TOOLS_ROOT=$HEXAGON_SDK_ROOT/tools/HEXAGON_Tools/21.0.04
 ./gradlew :app:assembleDebug
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
-推理引擎位于父仓库根目录，各端通过相对路径（`-DLLAMA_SRC`）直接引用，**不再使用 submodule 或软链**，无需 `git submodule update`。
+聊天 / MoE 推理引擎位于父仓库根目录，通过相对路径（`-DLLAMA_SRC`）直接引用。只有图像引擎（`third_party/stable-diffusion.cpp` 及其内层 `ggml`）使用 git 子模块；构建时 `tools/imagegen/prepare-sdcpp` 会将 `patches/sdcpp/` 重放到 `app/build/imagegen-source/` 下的独立副本，不改动子模块工作树。仅调试聊天 / MoE 时可传 `-PskipImageGen=1` 跳过图像引擎编译。
 
 - Application ID / 包名：**`com.mobiinfer.demo`**
-- 原生库：`libmobiinfer.so`（宿主侧 Hexagon 驱动 + `libggml-htp-v73/v75/v79/v81.so` DSP skel；可用 `-PhtpSkels=v79` 只构建指定版本）
+- 原生库：`libmobiinfer.so`（聊天/MoE 宿主驱动 + `libggml-htp-v*.so` DSP skel；可用 `-PhtpSkels=v79` 选择版本）及 `libimagegen.so` + `libstable-diffusion.so`（`libggml-htp-img-v73/v75/v79/v81/v85.so` DSP skel）
 
 ## 仓库结构
 

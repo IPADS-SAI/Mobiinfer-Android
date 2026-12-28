@@ -280,6 +280,24 @@ void chunk_pager::set_evict_priority(std::vector<int32_t> priority) {
     evict_priority_ = std::move(priority);
 }
 
+void chunk_pager::set_elastic_eviction_config(const elastic_eviction_config & cfg) {
+    if (cfg.min_floor_chunks < 0 || cfg.min_floor_chunks > chunks_per_layer_) {
+        fail("elastic eviction min_floor_chunks out of range");
+    }
+    if (!cfg.resident_floor.empty() && (int32_t) cfg.resident_floor.size() != n_layers_) {
+        fail("elastic eviction resident_floor size must match n_layers");
+    }
+    if (!cfg.compute_margin.empty() && (int32_t) cfg.compute_margin.size() != n_layers_) {
+        fail("elastic eviction compute_margin size must match n_layers");
+    }
+    for (const int32_t floor : cfg.resident_floor) {
+        if (floor < 0 || floor > chunks_per_layer_) {
+            fail("elastic eviction resident_floor out of range");
+        }
+    }
+    elastic_eviction_cfg_ = cfg;
+}
+
 void chunk_pager::set_rebalance_config(const rebalance_config & rcfg) {
     if (!std::isfinite(rcfg.ema_alpha) || rcfg.ema_alpha <= 0.0 || rcfg.ema_alpha > 1.0) {
         fail("rebalance ema_alpha must be in (0, 1]");
@@ -329,7 +347,20 @@ int32_t chunk_pager::effective_rebalance_floor() const {
     if (rebalance_cfg_.min_floor_chunks > 0) {
         return std::max(base_chunks_, rebalance_cfg_.min_floor_chunks);
     }
-    return std::max(base_chunks_, std::min<int32_t>(2, std::max<int32_t>(1, chunks_per_layer_ - 1)));
+    int32_t auto_floor = std::min<int32_t>(2, std::max<int32_t>(1, chunks_per_layer_ - 1));
+    // Coarse 4-chunk non-uniform geometries (e.g. K=4 x 60 slots = 240,
+    // budget >= 3 * n_layers) provision every layer with a 3-chunk floor plus
+    // bonus 4th chunks on high-entropy layers. Stripping a 3-chunk layer down
+    // to 2 chunks (-33% capacity in one step) drops it below the active working
+    // set and triggers a multi-layer musical-chairs eviction ring. Keep the
+    // donor floor at 3 chunks whenever resident_total_ >= 3 * n_layers_ (bonus
+    // 4th chunks still migrate 4->3->4), and automatically relax back to 2
+    // chunks if memory pressure shrinks resident_total_ below 3 * n_layers_.
+    if (chunks_per_layer_ == 4 && n_layers_ > 0 &&
+        (int64_t) resident_total_ >= 3LL * (int64_t) n_layers_) {
+        auto_floor = 3;
+    }
+    return std::max(base_chunks_, auto_floor);
 }
 
 void chunk_pager::note_layer_access(int32_t layer, int32_t accessed, int32_t missed) {
@@ -369,7 +400,6 @@ void chunk_pager::note_rebalance_free(int32_t donor_layer, int64_t age) {
     rebalance_pending_active_ = true;
     rebalance_pending_donor_  = donor_layer;
     rebalance_pending_group_  = layer_group(donor_layer);
-    ++stats_.rebalance_frees;
 }
 
 double chunk_pager::layer_miss_ema(int32_t layer) const {
@@ -595,6 +625,48 @@ bool chunk_pager::over_budget() const {
     return max_resident_ != 0 && resident_total_ > max_resident_;
 }
 
+int32_t chunk_pager::auto_pressure_floor() const {
+    if (n_layers_ <= 0 || max_resident_ <= 0) {
+        return base_chunks_;
+    }
+    const int32_t max_non_full = std::max(base_chunks_, chunks_per_layer_ - 1);
+    return std::clamp(max_resident_ / n_layers_, base_chunks_, max_non_full);
+}
+
+int32_t chunk_pager::configured_pressure_floor(int32_t layer) const {
+    if (!valid_layer(layer)) fail("layer out of range");
+    int32_t floor = elastic_eviction_cfg_.min_floor_chunks > 0
+            ? elastic_eviction_cfg_.min_floor_chunks
+            : auto_pressure_floor();
+    if (!elastic_eviction_cfg_.resident_floor.empty() &&
+        elastic_eviction_cfg_.resident_floor[(size_t) layer] > 0) {
+        floor = elastic_eviction_cfg_.resident_floor[(size_t) layer];
+    }
+    return std::clamp(floor, base_chunks_, chunks_per_layer_);
+}
+
+bool chunk_pager::pressure_floors_fit_budget() const {
+    if (max_resident_ <= 0) {
+        return false;
+    }
+    int64_t floor_total = 0;
+    for (int32_t layer = 0; layer < n_layers_; ++layer) {
+        floor_total += configured_pressure_floor(layer);
+        if (floor_total > max_resident_) {
+            return false;
+        }
+    }
+    return true;
+}
+
+int32_t chunk_pager::effective_pressure_floor(int32_t layer) const {
+    if (!valid_layer(layer)) fail("layer out of range");
+    if (!pressure_floors_fit_budget()) {
+        return base_chunks_;
+    }
+    return configured_pressure_floor(layer);
+}
+
 bool chunk_pager::has_absent(int32_t layer) const {
     for (int32_t chunk = base_chunks_; chunk < chunks_per_layer_; ++chunk) {
         if (!chunks_[index(layer, chunk)].resident) return true;
@@ -603,14 +675,46 @@ bool chunk_pager::has_absent(int32_t layer) const {
 }
 
 bool chunk_pager::pick_free(int64_t age, int32_t & out_layer, int32_t & out_chunk,
-                            const std::vector<int32_t> & skip_layers) const {
+                            const std::vector<int32_t> & skip_layers,
+                            bool pressure) const {
     // 候选：can_free() 为真（常驻、非 base、非 protected、非 hot，且非同一 age 刚分配）。
-    // 全序（确定性 tie-break）：空 chunk（live_slots == 0）优先 → last_age 最小（最老）
-    // → (layer, chunk) 升序。遍历顺序固定，比较用全序，故结果与调用历史无关。
-    const bool has_prio = evict_priority_.size() == (size_t) n_layers_;
+    // 非压力路径沿用原全序：可选 evict_priority（降序 + 高 chunk 优先）→ 空 chunk 优先
+    // → last_age 最小（最老）→ (layer, chunk) 升序。
+    // 压力收缩路径（over_budget）：先保护层下限（若下限总和可满足目标预算且存在高于
+    // 下限的可回收候选，否则回退至 base_chunks_ 保证可推进），再按常驻深度降序 → 可选
+    // compute_margin 降序 → 可选 evict_priority 降序 →（有权重/裕度时高 chunk 优先保持
+    // 紧凑）→ 空 chunk → 最老 → (layer, chunk) 升序。比较为严格全序，完全确定性。
+    const bool has_prio   = evict_priority_.size() == (size_t) n_layers_;
+    const bool has_margin = elastic_eviction_cfg_.compute_margin.size() == (size_t) n_layers_;
+
+    std::vector<int32_t> resident_cnt;
+    if (pressure) {
+        resident_cnt.resize((size_t) n_layers_);
+        for (int32_t l = 0; l < n_layers_; ++l) {
+            resident_cnt[(size_t) l] = resident_chunks_in_layer(l);
+        }
+    }
+
     auto better = [&](const chunk_state & a, int32_t al, int32_t ac,
                       const chunk_state & b, int32_t bl, int32_t bc) {
-        if (has_prio) {
+        if (pressure) {
+            const int32_t ra = resident_cnt[(size_t) al];
+            const int32_t rb = resident_cnt[(size_t) bl];
+            if (ra != rb) return ra > rb;
+            if (has_margin) {
+                const int32_t ma = elastic_eviction_cfg_.compute_margin[(size_t) al];
+                const int32_t mb = elastic_eviction_cfg_.compute_margin[(size_t) bl];
+                if (ma != mb) return ma > mb;
+            }
+            if (has_prio) {
+                const int32_t pa = evict_priority_[(size_t) al];
+                const int32_t pb = evict_priority_[(size_t) bl];
+                if (pa != pb) return pa > pb;
+            }
+            if (has_margin || has_prio) {
+                if (ac != bc) return ac > bc;
+            }
+        } else if (has_prio) {
             const int32_t pa = evict_priority_[(size_t) al];
             const int32_t pb = evict_priority_[(size_t) bl];
             if (pa != pb) return pa > pb;
@@ -624,33 +728,45 @@ bool chunk_pager::pick_free(int64_t age, int32_t & out_layer, int32_t & out_chun
         return ac < bc;
     };
 
-    bool found = false;
-    int32_t best_layer = -1;
-    int32_t best_chunk = -1;
-    for (int32_t layer = 0; layer < n_layers_; ++layer) {
-        for (int32_t chunk = base_chunks_; chunk < chunks_per_layer_; ++chunk) {
-            if (!can_free(layer, chunk, age)) continue;
+    auto scan = [&](bool enforce_floor) -> bool {
+        bool    found      = false;
+        int32_t best_layer = -1;
+        int32_t best_chunk = -1;
+        for (int32_t layer = 0; layer < n_layers_; ++layer) {
+            if (enforce_floor && resident_cnt[(size_t) layer] <= configured_pressure_floor(layer)) {
+                continue;
+            }
             if (!skip_layers.empty() &&
                 std::find(skip_layers.begin(), skip_layers.end(), layer) != skip_layers.end()) {
                 continue;
             }
-            if (!found) {
-                found = true;
-                best_layer = layer;
-                best_chunk = chunk;
-                continue;
-            }
-            const auto & c = chunks_[index(layer, chunk)];
-            const auto & b = chunks_[index(best_layer, best_chunk)];
-            if (better(c, layer, chunk, b, best_layer, best_chunk)) {
-                best_layer = layer;
-                best_chunk = chunk;
+            for (int32_t chunk = base_chunks_; chunk < chunks_per_layer_; ++chunk) {
+                if (!can_free(layer, chunk, age)) continue;
+                if (!found) {
+                    found      = true;
+                    best_layer = layer;
+                    best_chunk = chunk;
+                    continue;
+                }
+                const auto & c = chunks_[index(layer, chunk)];
+                const auto & b = chunks_[index(best_layer, best_chunk)];
+                if (better(c, layer, chunk, b, best_layer, best_chunk)) {
+                    best_layer = layer;
+                    best_chunk = chunk;
+                }
             }
         }
+        out_layer = best_layer;
+        out_chunk = best_chunk;
+        return found;
+    };
+
+    if (pressure && pressure_floors_fit_budget()) {
+        if (scan(/*enforce_floor=*/true)) {
+            return true;
+        }
     }
-    out_layer = best_layer;
-    out_chunk = best_chunk;
-    return found;
+    return scan(/*enforce_floor=*/false);
 }
 
 bool chunk_pager::pick_alloc(int32_t & out_layer, int32_t & out_chunk, bool by_shortage) const {
@@ -790,7 +906,7 @@ chunk_pager::action chunk_pager::next(int64_t age, const std::vector<int32_t> & 
 
     // 1) 超预算：先回收，绝不无界增长。
     if (over_budget()) {
-        if (pick_free(age, a.layer, a.chunk, skip_free_layers)) a.k = kind::free;
+        if (pick_free(age, a.layer, a.chunk, skip_free_layers, /*pressure=*/true)) a.k = kind::free;
         return a;
     }
 
@@ -870,7 +986,7 @@ chunk_pager::action chunk_pager::next(int64_t age, const std::vector<int32_t> & 
     if (budget_full && evict_priority_.size() == (size_t) n_layers_) {
         return a;
     }
-    if (budget_full && pick_free(age, a.layer, a.chunk, skip_free_layers)) {
+    if (budget_full && pick_free(age, a.layer, a.chunk, skip_free_layers, /*pressure=*/false)) {
         a.k = kind::free;
         return a;
     }

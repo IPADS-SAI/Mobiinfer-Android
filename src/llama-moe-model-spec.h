@@ -361,6 +361,12 @@ inline moe_model_registration minicpm5_moe_registration(llm_arch arch) {
     return reg;
 }
 
+inline moe_model_registration deepseek2_registration(llm_arch arch) {
+    auto reg = qwen3_registration(arch);
+    reg.trunk.has_shared = true;
+    return reg;
+}
+
 inline const moe_model_registration * moe_model_registration_for(llm_arch arch) {
     switch (arch) {
 #define LLAMA_MOE_MODEL(id, cls, describe) \
@@ -375,6 +381,13 @@ inline const moe_model_registration * moe_model_registration_for(llm_arch arch) 
 inline moe_model_spec moe_model_spec_for(llm_arch arch) {
     const auto * reg = moe_model_registration_for(arch);
     return reg ? reg->spec : moe_model_spec{};
+}
+
+inline const char * moe_chunk_paging_arch_rejection(llm_arch arch) {
+    if (!moe_model_spec_for(arch).chunk_paging) {
+        return "architecture does not declare chunk_paging support in moe_model_spec";
+    }
+    return nullptr;
 }
 
 inline moe_model_declaration moe_model_build_declaration(

@@ -194,4 +194,15 @@ inline bool ggml_hexagon_bw_decode_add_node(ggml_hexagon_bw_decode_hint & hint, 
     return true;
 }
 
+// Combined OPPOLL=2 ("auto") decode classifier: prefer bw_decode_hint whenever
+// the graph has 2D matmul/MUL_MAT_ID candidates (correctly classifying mixed-row
+// hybrid/speculative graphs such as Qwen4-35B-A3B + DFlash2 while strictly
+// guarding prefill chunks), and fall back to strict oppoll_hint for pure-3D
+// small graphs where bw_decode_hint records no 2D candidate.
+inline bool ggml_hexagon_oppoll_decode_from_hints(
+        const ggml_hexagon_oppoll_hint &    oppoll_hint,
+        const ggml_hexagon_bw_decode_hint & bw_hint) {
+    return bw_hint.have_candidate ? bw_hint.is_decode() : oppoll_hint.poll_decode();
+}
+
 #endif // GGML_HEXAGON_OPPOLL_H

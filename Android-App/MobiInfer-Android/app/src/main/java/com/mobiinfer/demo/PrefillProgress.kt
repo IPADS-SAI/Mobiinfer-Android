@@ -1,7 +1,5 @@
 package com.mobiinfer.demo
 
-import kotlin.math.roundToInt
-
 /**
  * Snapshot of prompt prefill progress emitted between native prompt batches.
  *
@@ -25,9 +23,9 @@ data class PrefillProgress(
     val fraction: Float
         get() = if (total > 0) (processed.toFloat() / total.toFloat()).coerceIn(0f, 1f) else 0f
 
-    val tokensPerSecond: Int?
+    val tokensPerSecond: Double?
         get() = if (evaluatedNew > 0 && elapsedMs >= MIN_RATE_ELAPSED_MS) {
-            (evaluatedNew * 1000.0 / elapsedMs).roundToInt().coerceAtLeast(1)
+            evaluatedNew * 1000.0 / elapsedMs
         } else {
             null
         }
@@ -44,7 +42,7 @@ data class PrefillProgress(
 
     /** Formats a localized bubble status line, or null when below the display threshold. */
     fun formatLabel(
-        formatWithRate: (processed: Int, total: Int, tokPerSec: Int) -> String,
+        formatWithRate: (processed: Int, total: Int, tokPerSec: Double) -> String,
         formatWithoutRate: (processed: Int, total: Int) -> String,
         minNewTokens: Int = DEFAULT_MIN_DISPLAY_TOKENS,
         minElapsedMs: Long = DEFAULT_MIN_DISPLAY_ELAPSED_MS
@@ -71,11 +69,15 @@ data class PrefillProgress(
         fun contextPresetsFor(maxContextSize: Int): List<Int> =
             CONTEXT_PRESETS.filter { it <= maxContextSize }
 
-        /** Matches native `moe_should_use_q8_kv`: auto Q8_0 KV cache above 8K. */
-        fun usesQ8KvCache(contextSize: Int): Boolean = contextSize > 8192
+        /** Matches native `moe_should_use_q8_kv`: auto Q8_0 KV cache at >= 8K on non-low-VMEM devices. */
+        @JvmOverloads
+        fun usesQ8KvCache(contextSize: Int, lowVmem: Boolean = false): Boolean =
+            !lowVmem && contextSize >= 8192
 
-        /** Matches native `moe_should_use_paged_kv`: on-demand paged KV above 4K (~4-6 MiB init). */
-        fun usesPagedKvCache(contextSize: Int): Boolean = contextSize > 4096
+        /** Matches native `moe_should_use_paged_kv`: on-demand paged KV above 4K (~4-6 MiB init) on non-low-VMEM devices. */
+        @JvmOverloads
+        fun usesPagedKvCache(contextSize: Int, lowVmem: Boolean = false): Boolean =
+            !lowVmem && contextSize > 4096
 
         /** True when context exceeds the 32K long-context tier (64K–1M ultra-long tier). */
         fun isUltraLongContext(contextSize: Int): Boolean = contextSize > 32768
@@ -106,21 +108,10 @@ data class PrefillProgress(
             return snapped.coerceIn(minSize, alignedMax)
         }
 
-        /**
-         * RAM-tier safety gate for ultra-long contexts (>32K):
-         * - >= 14 GB physical RAM (16 GB+ devices): unlocks up to 1M (experimental streaming KV) for Qwen4 (128K for Qwen3.5)
-         * - >= 11 GB physical RAM (12 GB devices): unlocks up to 256K for Qwen4 (128K for Qwen3.5)
-         * - >= 9 GB physical RAM: caps at 64K
-         * - < 9 GB physical RAM (8 GB devices): caps at 32K to prevent OOM
-         */
+        /** RAM-tier safety gate. 8 GB devices remain capped at 32K. */
         fun effectiveMaxContextSize(modelMaxContextSize: Int, totalRamMb: Long): Int {
             if (modelMaxContextSize <= 32768) return modelMaxContextSize
-            val ramCap = when {
-                totalRamMb >= 14_000L -> 1_048_576
-                totalRamMb >= 11_000L -> 262_144
-                totalRamMb >= 9_000L -> 65536
-                else -> 32768
-            }
+            val ramCap = RamTier.longContextCapForMb(totalRamMb)
             return minOf(modelMaxContextSize, ramCap)
         }
 
@@ -145,12 +136,21 @@ data class PrefillProgress(
         fun estimatedQwen35PeakKvMb(contextSize: Int): Int =
             ((contextSize.toLong() * 10_880L + (1024L * 1024L - 1L)) / (1024L * 1024L)).toInt()
 
+        /**
+         * Estimated peak MiniCPM5-15B-A2.5B Q8_0 KV footprint in MiB at full
+         * [contextSize] (28 full-attention layers * 544 B/tok = 15,232 B/tok;
+         * 2 KV heads x 128 head_dim; DSpark draft auto-suspends above 32K, so
+         * target Q8_0 KV dominates at 64K–128K: ~952 MiB @ 64K, ~1904 MiB @ 128K).
+         */
+        fun estimatedMiniCpm5PeakKvMb(contextSize: Int): Int =
+            ((contextSize.toLong() * 15_232L + (1024L * 1024L - 1L)) / (1024L * 1024L)).toInt()
+
         /** Model-aware peak Q8_0 KV footprint estimate in MiB for ultra-long context hints. */
         fun estimatedUltraLongPeakKvMb(contextSize: Int, modelId: String?): Int =
-            if (modelId?.startsWith("qwen35-") == true) {
-                estimatedQwen35PeakKvMb(contextSize)
-            } else {
-                estimatedQwen4PeakKvMb(contextSize)
+            when {
+                modelId?.startsWith("qwen35-") == true -> estimatedQwen35PeakKvMb(contextSize)
+                modelId?.startsWith("minicpm5-15b-") == true -> estimatedMiniCpm5PeakKvMb(contextSize)
+                else -> estimatedQwen4PeakKvMb(contextSize)
             }
     }
 }

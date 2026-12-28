@@ -127,3 +127,4 @@ struct clip_cap {
 struct clip_cap clip_get_cap(const char * fname);
 
 void clip_set_image_max_slice_nums(struct clip_ctx * ctx, int n);
+void clip_set_image_token_limits(struct clip_ctx * ctx, int min_tokens, int max_tokens);

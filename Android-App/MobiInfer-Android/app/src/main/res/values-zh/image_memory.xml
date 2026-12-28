@@ -1,0 +1,5 @@
+<resources>
+    <string name="image_chat_release_failed">内存不足，未能卸载聊天模型，已停止生图。请重启应用后重试。</string>
+    <string name="image_llm_busy_conflict">对话模型正在生成中，请等待对话完成后再开始生图。</string>
+    <string name="chat_image_busy_conflict">生图任务仍在 NPU 上收尾，请稍后再试。</string>
+</resources>

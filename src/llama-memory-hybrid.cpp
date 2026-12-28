@@ -149,6 +149,10 @@ size_t llama_memory_hybrid::trim() {
     return mem_attn->trim();
 }
 
+bool llama_memory_hybrid::reserve(uint32_t min_cells) {
+    return mem_attn->reserve(min_cells);
+}
+
 uint32_t llama_memory_hybrid::get_used_cells_max_p1() const {
     return mem_attn->get_used_cells_max_p1();
 }
@@ -263,10 +267,25 @@ void llama_memory_hybrid::state_write(llama_io_write_i & io, llama_seq_id seq_id
 }
 
 void llama_memory_hybrid::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
-    if ((flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == 0) {
-        mem_attn->state_read(io, seq_id, flags);
+    const bool partial = (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != 0;
+    try {
+        if (!partial) {
+            mem_attn->state_read(io, seq_id, flags);
+        }
+        mem_recr->state_read(io, seq_id, flags);
+    } catch (...) {
+        // Only a rejected recurrent preflight on a partial read leaves both
+        // components untouched. Never pair a new prefix with the old tail.
+        if (!partial || !mem_recr->state_read_rejected_without_mutation()) {
+            if (seq_id < 0) {
+                clear(true);
+            } else {
+                mem_attn->seq_rm(seq_id, -1, -1);
+                mem_recr->seq_rm(seq_id, -1, -1);
+            }
+        }
+        throw;
     }
-    mem_recr->state_read(io, seq_id, flags);
 }
 
 llama_kv_cache * llama_memory_hybrid::get_mem_attn() const {

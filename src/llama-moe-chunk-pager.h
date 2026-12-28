@@ -216,6 +216,23 @@ public:
         int32_t min_floor_chunks      = 0;     // donor chunk floor (0 = auto: max(base, min(2, chunks-1)))
     };
 
+    // Pressure-only eviction policy used when over_budget() triggers shrink
+    // (e.g., elastic compute temporarily borrowing chunks or low-memory shrink).
+    // Normal Decode ordering (evict_priority / online rebalance) is unchanged.
+    // During over_budget() shrink, layers are protected down to their configured
+    // floor (or an automatic floor derived from budget() / n_layers_) whenever
+    // feasible, and candidates are ordered deepest resident layer first, then
+    // optional compute_margin (higher shed first), then Decode evict_priority
+    // (higher shed first), then highest chunk index when weighted/margined.
+    // If configured floors exceed budget() or every layer above its floor is
+    // non-evictable (hot/protected/same-age/skipped), eviction relaxes to
+    // base_chunks_ so pressure shrink still makes progress safely.
+    struct elastic_eviction_config {
+        int32_t              min_floor_chunks = 0; // 0 = automatic floor derived from budget() / n_layers_
+        std::vector<int32_t> resident_floor;       // optional per-layer floor override (0 = min/auto floor)
+        std::vector<int32_t> compute_margin;       // optional per-layer compute slack (higher shed first)
+    };
+
     struct action {
         kind    k     = kind::none;
         int32_t layer = -1;
@@ -286,6 +303,83 @@ public:
     //   5) 其余（滞回带 / 预算满 / 无增长目标）→ hold_hysteresis，方向沿用 last_dir。
     // 预算满**不会**单独导致 free：腾位置只在内存真的低于下限（规则 3）才做。
     static decision decide(const decide_input & in, const watermarks & wm);
+
+    // Startup preallocation & progressive-boot RAM safety reserve (KiB) for
+    // init_chunk_paging(), try_prealloc_one(), and progressive_boot_step().
+    // Leaves a cushion above shrink_low (shrink_low + 150 MiB, clamped to
+    // grow_high when both watermarks are explicit) instead of pinning startup
+    // prealloc all the way up at grow_high, while preserving the legacy
+    // 1200 MiB default when neither watermark env var is explicitly configured.
+    static int64_t resolve_prealloc_reserve_kib(
+            bool    grow_high_explicit,
+            int64_t grow_high_kb,
+            bool    shrink_low_explicit,
+            int64_t shrink_low_kb) {
+        constexpr int64_t kDefaultReserveKiB = 1200LL * 1024;
+        constexpr int64_t kPreallocBufferAboveShrinkKiB = 150LL * 1024;
+        if (shrink_low_explicit && shrink_low_kb > 0) {
+            const int64_t target = shrink_low_kb <= INT64_MAX - kPreallocBufferAboveShrinkKiB
+                    ? shrink_low_kb + kPreallocBufferAboveShrinkKiB
+                    : INT64_MAX;
+            if (grow_high_explicit && grow_high_kb > 0) {
+                return std::min<int64_t>(std::max<int64_t>(shrink_low_kb, grow_high_kb), target);
+            }
+            return target;
+        }
+        if (grow_high_explicit && grow_high_kb > 0) {
+            return grow_high_kb;
+        }
+        return kDefaultReserveKiB;
+    }
+
+    // Safety reserve (KiB) for elastic_compute chunk repayment in
+    // restore_window_slabs(). Allows reclaiming temporarily lent chunks after
+    // shrink_elastic_compute() frees the burst compute buffer back to the OS,
+    // as long as MemAvailable stays >= shrink_low + 128 MiB (clamped to
+    // grow_high if lower), without being blocked by the higher grow_high
+    // threshold. Returns 0 when neither watermark is explicitly configured.
+    static int64_t resolve_repay_reserve_kib(
+            bool    grow_high_explicit,
+            int64_t grow_high_kb,
+            bool    shrink_low_explicit,
+            int64_t shrink_low_kb) {
+        constexpr int64_t kRepayBufferAboveShrinkKiB = 128LL * 1024;
+        if (shrink_low_explicit && shrink_low_kb > 0) {
+            const int64_t target = shrink_low_kb <= INT64_MAX - kRepayBufferAboveShrinkKiB
+                    ? shrink_low_kb + kRepayBufferAboveShrinkKiB
+                    : INT64_MAX;
+            if (grow_high_explicit && grow_high_kb > 0) {
+                return std::min<int64_t>(std::max<int64_t>(shrink_low_kb, grow_high_kb), target);
+            }
+            return target;
+        }
+        if (grow_high_explicit && grow_high_kb > 0) {
+            return grow_high_kb;
+        }
+        return 0;
+    }
+
+    // Temporary pager budget cap for restore_window_slabs(target_bytes) when
+    // repaying chunks temporarily lent to elastic_compute. Prevents permanent
+    // chunk leaks if pager->budget() was tightened while the burst compute
+    // buffer was active, without exceeding full_budget.
+    static int32_t resolve_repay_budget(
+            int32_t prev_budget,
+            int32_t full_budget,
+            int32_t resident_chunks,
+            size_t  target_bytes,
+            size_t  chunk_bytes) {
+        if (prev_budget <= 0 || target_bytes == 0 || full_budget <= prev_budget) {
+            return prev_budget;
+        }
+        const size_t denom = std::max<size_t>(1, chunk_bytes);
+        const size_t need_chunks = (target_bytes / denom) + ((target_bytes % denom) ? 1u : 0u);
+        const int64_t capped_need = need_chunks > (size_t) INT32_MAX
+                ? (int64_t) INT32_MAX
+                : (int64_t) need_chunks;
+        const int64_t want = std::max<int64_t>(prev_budget, (int64_t) resident_chunks + capped_need);
+        return (int32_t) std::min<int64_t>(full_budget, want);
+    }
 
     // 构造即初始化：每层 base_chunks 个 chunk 直接标记为常驻（warm）。
     // 非法几何（width 不整除、base 越界、预算越界）抛 std::invalid_argument。
@@ -416,6 +510,12 @@ public:
     const std::vector<int32_t> & evict_priority() const { return evict_priority_; }
     bool has_evict_priority() const { return evict_priority_.size() == (size_t) n_layers_; }
 
+    // Configure pressure-only eviction floors and compute margins (throws on
+    // invalid values without mutating existing configuration).
+    void set_elastic_eviction_config(const elastic_eviction_config & cfg);
+    const elastic_eviction_config & get_elastic_eviction_config() const { return elastic_eviction_cfg_; }
+    int32_t effective_pressure_floor(int32_t layer) const;
+
     // ── Online miss-rate-driven asymmetric W_l rebalancing ────────────────────
     // Configure online rebalancing thresholds/cooldowns (throws on invalid values).
     void set_rebalance_config(const rebalance_config & rcfg);
@@ -464,7 +564,6 @@ public:
         // 高于预算时执行的回收次数（压力路径：set_budget 收紧后逐个 free）。
         uint64_t frees_while_over_budget = 0;
         // Online miss-rate-driven rebalance statistics.
-        uint64_t rebalance_frees = 0;
         uint64_t rebalance_moves = 0;
     };
     const stats & counters() const { return stats_; }
@@ -482,9 +581,14 @@ private:
     bool valid_layer(int32_t layer) const;
     bool valid_chunk(int32_t chunk) const;
     bool over_budget() const;
+    int32_t auto_pressure_floor() const;
+    int32_t configured_pressure_floor(int32_t layer) const;
+    bool pressure_floors_fit_budget() const;
     // 选一个可回收的 warm chunk；返回 false 表示没有候选。
+    // `pressure == true` 仅用于 over_budget() 压力收缩路径。
     bool pick_free(int64_t age, int32_t & layer, int32_t & chunk,
-                   const std::vector<int32_t> & skip_layers = {}) const;
+                   const std::vector<int32_t> & skip_layers = {},
+                   bool pressure = false) const;
     // 选一个需要增长且还有 absent chunk 的层；返回 false 表示没有候选。
     // `by_shortage`：优先 shortage 最大者（false 时优先常驻最少者）。并列取小层号。
     bool pick_alloc(int32_t & layer, int32_t & chunk, bool by_shortage) const;
@@ -522,6 +626,7 @@ private:
     std::vector<chunk_state> chunks_;   // [layer * chunks_per_layer_ + chunk]
     std::vector<int32_t>     shortage_; // 每层待处理的容量不足信号计数
     std::vector<int32_t>     evict_priority_; // 可选：每层回收优先级（越大越先回收）
+    elastic_eviction_config  elastic_eviction_cfg_;
     std::vector<int32_t>     layer_groups_;   // optional quant-group id per layer (empty = all 0)
     rebalance_config         rebalance_cfg_;
     std::vector<double>      miss_ema_;            // per-layer EMA of misses per decode step

@@ -22,7 +22,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define HTP_MOE_SLOT_MISS ((int16_t) -1)
+#define HTP_MOE_SLOT_MISS        ((int16_t) -1)
+#define HTP_MOE_SLOT_MAP_MAX_IDS 1024u
 
 enum htp_moe_map_status {
     HTP_MOE_MAP_OK   = 0,
@@ -91,27 +92,6 @@ static inline enum htp_moe_map_status htp_moe_map_slots_i16(
 
     if (out) *out = res;
     return (enum htp_moe_map_status) res.status;
-}
-
-// Scalar I32 table lookup matching HTP_OP_GET_ROWS (ne00==1, I32->I32) for
-// all-resident MoE layers where every expert 0..n_expert-1 has a valid slot.
-static inline enum htp_moe_map_status htp_moe_map_slots_i32_all_resident(
-        const int32_t * table,
-        uint32_t        n_expert,
-        const int32_t * expert_ids,
-        int32_t       * slot_ids,
-        uint32_t        n_ids) {
-    if (!table || !expert_ids || !slot_ids || n_expert == 0) {
-        return HTP_MOE_MAP_OOB;
-    }
-    for (uint32_t i = 0; i < n_ids; ++i) {
-        const uint32_t e = (uint32_t) expert_ids[i];
-        if (e >= n_expert) {
-            return HTP_MOE_MAP_OOB;
-        }
-        slot_ids[i] = table[e];
-    }
-    return HTP_MOE_MAP_OK;
 }
 
 #endif // HTP_MOE_SLOT_MAP_H

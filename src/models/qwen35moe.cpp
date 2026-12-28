@@ -1,4 +1,5 @@
 #include "models.h"
+#include "../llama-residual-proj.h"
 #include "llama-memory-recurrent.h"
 #include "llama-moe-experts.h"
 #include "llama-moe-slot.h"
@@ -183,8 +184,19 @@ llama_model_qwen35moe::graph::graph(const llama_model & model, const llm_graph_p
 
     // MTP/NextN layers are loaded as extra decoder blocks but not executed in the main pass.
     const int n_transformer_layers = n_layer - (int) hparams.nextn_predict_layers;
+    const uint32_t tail_cap = params.embeddings_layer_inp_tail_rows;
     for (int il = 0; il < n_transformer_layers; ++il) {
-        res->t_layer_inp[il] = inpL;
+        if (!params.embeddings_layer_inp_skip &&
+            (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
+            ggml_tensor * cap = inpL;
+            if (tail_cap > 0 && n_tokens > (int64_t) tail_cap && inpL->ne[0] == n_embd && inpL->ne[1] == n_tokens) {
+                const size_t row0 = (size_t) (n_tokens - (int64_t) tail_cap);
+                cap = ggml_cont(ctx0, ggml_view_2d(ctx0, inpL, n_embd, (int64_t) tail_cap, inpL->nb[1], row0 * inpL->nb[1]));
+            }
+            res->t_layer_inp[il] = cap;
+            cb(res->t_layer_inp[il], "layer_inp", il);
+            ggml_build_forward_expand(gf, res->t_layer_inp[il]);
+        }
 
         ggml_tensor * inpSA = inpL;
 
@@ -200,6 +212,10 @@ llama_model_qwen35moe::graph::graph(const llama_model & model, const llm_graph_p
         } else {
             // Full attention layer
             cur = build_layer_attn(inp->get_attn(), cur, inp_pos, sections, il);
+        }
+
+        if (params.residual_proj && params.residual_proj_scale != 0.0f) {
+            cur = params.residual_proj->apply_attn(ctx0, cur, il, params.residual_proj_scale);
         }
 
         if (il == n_transformer_layers - 1 && inp_out_ids && cparams.embeddings_pre_norm_masked) {
@@ -221,6 +237,9 @@ llama_model_qwen35moe::graph::graph(const llama_model & model, const llm_graph_p
         ggml_tensor * router_logits = build_expert_lookahead(model, attn_post_norm, il, n_layer, model.layers[il].ffn_gate_inp);
         // MOE FFN layer
         cur = build_layer_ffn(attn_post_norm, il, router_logits);
+        if (params.residual_proj && params.residual_proj_scale != 0.0f) {
+            cur = params.residual_proj->apply_ffn(ctx0, cur, il, params.residual_proj_scale);
+        }
         cb(cur, "ffn_out", il);
 
         // Residual connection for FFN - add to the tensor from before post_attention_layernorm

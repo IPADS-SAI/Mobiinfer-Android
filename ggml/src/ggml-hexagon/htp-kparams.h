@@ -176,7 +176,8 @@ bool htp_kparams_solve_top_k_mask(
     const struct ggml_tensor * blocks,
     const struct ggml_tensor * extra,
     const struct ggml_tensor * dst,
-    struct htp_top_k_mask_kernel_params * kparams
+    struct htp_top_k_mask_kernel_params * kparams,
+    bool block_pick = false
 );
 
 bool htp_kparams_solve_lightning_indexer_ex(
@@ -209,12 +210,43 @@ bool htp_kparams_solve_get_rows_expand_add(
     struct htp_get_rows_kernel_params * kparams
 );
 
+bool htp_kparams_solve_get_rows_transpose(
+    const struct ggml_hexagon_session * sess,
+    const struct ggml_tensor * src0,
+    const struct ggml_tensor * src1,
+    const struct ggml_tensor * dst,
+    struct htp_get_rows_kernel_params * kparams
+);
+
+bool htp_kparams_solve_get_rows_head_split_f16(
+    const struct ggml_hexagon_session * sess,
+    const struct ggml_tensor * src0,
+    const struct ggml_tensor * src1,
+    const struct ggml_tensor * src_tail,
+    const struct ggml_tensor * dst,
+    struct htp_get_rows_kernel_params * kparams
+);
+
 // Refresh dynamic DDTree tree_parent[] fields inside cached HTP opnodes
 // (HTP_OP_GATED_DELTA_NET / HTP_OP_SSM_CONV) from their live ggml_tensor op_params
 // on a split graph_cache hit. Returns false if any tree_parent metadata is malformed.
 bool htp_kparams_refresh_dynamic_tree(
     struct htp_opnode * nodes,
     size_t n_nodes
+);
+
+// Build and solve an HTP_OP_CPY / HTP_OP_CPY_FENCE opnode for async tensor copy.
+// Returns false without mutating DSP state when src/dst are tiled or unsupported
+// by htp_kparams_solve_cpy so callers can cleanly fall back to host copy.
+// When returning true and !sync_tensor && total_elems == 0, sets *out_skip_empty = true.
+bool htp_prepare_cpy_opnode(
+    const struct ggml_hexagon_session * sess,
+    const struct ggml_tensor * src,
+    struct ggml_tensor * dst,
+    const struct ggml_tensor * sync_tensor,
+    uint32_t fence_seq,
+    struct htp_opnode & out_node,
+    bool * out_skip_empty
 );
 
 #endif // HTP_KPARAMS_H

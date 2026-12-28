@@ -31,6 +31,7 @@ internal class DocumentAttachmentCoordinator(
     private val loadedVisionSupportOverride: () -> Boolean?,
     private val isVideoSupported: () -> Boolean,
     private val onRouteToMedia: (Uri) -> Unit,
+    private val onStateChanged: () -> Unit = {},
 ) {
     var attachedDocument: DocumentTextExtractor.ExtractedDocument? = null
         private set
@@ -50,6 +51,7 @@ internal class DocumentAttachmentCoordinator(
         tvDocumentMeta.text = ""
         btnExpandDocumentContext.visibility = View.GONE
         progressDocumentExtract.visibility = View.VISIBLE
+        onStateChanged()
 
         val appCtx = activity.applicationContext
         documentExtractJob = activity.lifecycleScope.launch(Dispatchers.IO) {
@@ -139,6 +141,7 @@ internal class DocumentAttachmentCoordinator(
                         val doc = result.document
                         attachedDocument = doc
                         renderAttachedDocumentChip(doc)
+                        onStateChanged()
                         if (doc.wasTruncated && !activity.isDestroyed && !activity.isFinishing) {
                             val recommended = doc.recommendedContextSize
                             val toastMsg = if (recommended != null) {
@@ -177,6 +180,7 @@ internal class DocumentAttachmentCoordinator(
     fun restoreAttachedDocument(doc: DocumentTextExtractor.ExtractedDocument) {
         attachedDocument = doc
         renderAttachedDocumentChip(doc)
+        onStateChanged()
     }
 
     fun clearAttachedDocument() {
@@ -191,6 +195,7 @@ internal class DocumentAttachmentCoordinator(
         layoutDocumentAttachment.visibility = View.GONE
         btnExpandDocumentContext.visibility = View.GONE
         progressDocumentExtract.visibility = View.GONE
+        onStateChanged()
     }
 
     fun refitAttachedDocumentIfNeeded() {

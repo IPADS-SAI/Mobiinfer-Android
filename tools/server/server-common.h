@@ -56,6 +56,7 @@ enum error_type {
     ERROR_TYPE_UNAVAILABLE, // custom error
     ERROR_TYPE_NOT_SUPPORTED, // custom error
     ERROR_TYPE_EXCEED_CONTEXT_SIZE, // custom error
+    ERROR_TYPE_MOE_PREFILL_ALLOCATION,
 };
 
 // thin wrapper around common_grammar_trigger with (de)serialization functions
@@ -83,6 +84,8 @@ struct server_grammar_trigger {
         return out;
     }
 };
+
+std::string format_decode_failure(int ret, int32_t n_tokens, bool embeddings, bool any_slot_spec_verify);
 
 json format_error_response(const std::string & message, const enum error_type type);
 

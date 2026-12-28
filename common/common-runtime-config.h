@@ -1,13 +1,13 @@
 #pragma once
 
-// Single-point environment variable configuration for MobiInfer-owned
-// speculative decoding, DFlash/DSpark/A4, and diagnostic runtime knobs under
-// common/.
+// Single-point environment variable configuration for MobiInfer common/
+// utilities, CLI argument lookup, speculative decoding, DFlash/DSpark/A4,
+// and diagnostic runtime knobs.
 //
 // Design goals:
 //   1. Single authoritative raw std::getenv() lookup point (`raw_env`) for
-//      MobiInfer common/ runtime knobs (upstream llama.cpp core env vars in
-//      arg.cpp, common.cpp, hf-cache.cpp, and llguidance.cpp remain untouched).
+//      common/ runtime knobs, common.cpp/arg.cpp environment lookups, and
+//      server-http.cpp GCP compatibility parameters.
 //   2. Per-instance snapshot via `common_runtime_config::from_env()` using a
 //      zero-overhead templated `from_lookup_impl<Lookup>()` (no std::function
 //      overhead on the production path, and no process-wide static cache for
@@ -34,6 +34,7 @@ struct common_runtime_config {
     int32_t     draft_max_ctx           = 0;     // LLAMA_DRAFT_MAX_CTX (>0 caps safe draft ctx)
     bool        dflash_causal           = false; // LLAMA_DFLASH_CAUSAL (non-empty and != "0")
     bool        dflash_fused_inject     = true;  // LLAMA_DFLASH_FUSED_INJECT (false iff exact "0")
+    bool        dflash_fused_inject_denoise = false; // LLAMA_DFLASH_FUSED_INJECT_DENOISE (exact "1" only)
     bool        dflash_defer_process    = true;  // LLAMA_DFLASH_DEFER_PROCESS (false iff exact "0")
     int         spec_adaptive           = -1;    // LLAMA_SPEC_ADAPTIVE (-1=unset, 0=off, 1=on)
     bool        dspark_media_features   = false; // LLAMA_DSPARK_MEDIA_FEATURES (non-empty and != '0')
@@ -66,7 +67,96 @@ struct common_runtime_config {
         return (name && *name) ? std::getenv(name) : nullptr;
     }
 
+    // ── Common utility environment helpers (common.cpp / server-http.cpp) ───
+    static bool is_no_color_env(const char * val) {
+        return val != nullptr && val[0] != '\0';
+    }
+
+    static bool is_dumb_term_env(const char * val) {
+        return val != nullptr && std::strcmp(val, "dumb") == 0;
+    }
+
+    static std::string resolve_model_endpoint(const char * model_endpoint_env, const char * hf_endpoint_env) {
+        const char * endpoint_env = model_endpoint_env ? model_endpoint_env : hf_endpoint_env;
+        std::string model_endpoint = "https://huggingface.co/";
+        if (endpoint_env) {
+            model_endpoint = endpoint_env;
+            if (!model_endpoint.empty() && model_endpoint.back() != '/') {
+                model_endpoint += '/';
+            }
+        }
+        return model_endpoint;
+    }
+
+    static std::string parse_non_empty_env(
+            const char * value,
+            const std::string & default_value,
+            bool ensure_leading_slash = false) {
+        if (value == nullptr || value[0] == '\0') {
+            return default_value;
+        }
+        std::string val = value;
+        if (ensure_leading_slash && !val.empty() && val[0] != '/') {
+            val.insert(val.begin(), '/');
+        }
+        return val;
+    }
+
+    static std::string read_non_empty_env(
+            const char * name,
+            const std::string & default_value,
+            bool ensure_leading_slash = false) {
+        return parse_non_empty_env(raw_env(name), default_value, ensure_leading_slash);
+    }
+
     // ── Pure single-variable parsers ─────────────────────────────────────────
+    static bool parse_bool_env(const char * val, bool fallback) {
+        if (val == nullptr || *val == '\0') {
+            return fallback;
+        }
+        if (std::strcmp(val, "0") == 0 || std::strcmp(val, "false") == 0 ||
+            std::strcmp(val, "FALSE") == 0 || std::strcmp(val, "off") == 0 ||
+            std::strcmp(val, "OFF") == 0) {
+            return false;
+        }
+        if (std::strcmp(val, "1") == 0 || std::strcmp(val, "true") == 0 ||
+            std::strcmp(val, "TRUE") == 0 || std::strcmp(val, "on") == 0 ||
+            std::strcmp(val, "ON") == 0) {
+            return true;
+        }
+        return fallback;
+    }
+
+    static bool parse_i32_env(const char * val, int32_t & out) {
+        if (val == nullptr || *val == '\0') {
+            return false;
+        }
+        errno = 0;
+        char * end = nullptr;
+        const long parsed = std::strtol(val, &end, 10);
+        if (end == val || *end != '\0' || errno == ERANGE) {
+            return false;
+        }
+        if (parsed < std::numeric_limits<int32_t>::min() || parsed > std::numeric_limits<int32_t>::max()) {
+            return false;
+        }
+        out = static_cast<int32_t>(parsed);
+        return true;
+    }
+
+    static bool parse_f32_env(const char * val, float & out) {
+        if (val == nullptr || *val == '\0') {
+            return false;
+        }
+        char * end = nullptr;
+        const float parsed = std::strtof(val, &end);
+        if (end == val || *end != '\0' || !std::isfinite(parsed)) {
+            return false;
+        }
+        out = parsed;
+        return true;
+    }
+
     static bool parse_non_zero_char(const char * v) {
         return v != nullptr && *v != '\0' && *v != '0';
     }
@@ -175,6 +265,9 @@ struct common_runtime_config {
         if (!dflash_fused_inject) {
             append("dflash_fused_inject=0");
         }
+        if (dflash_fused_inject_denoise) {
+            append("dflash_fused_inject_denoise=1");
+        }
         if (!dflash_defer_process) {
             append("dflash_defer_process=0");
         }
@@ -251,6 +344,9 @@ private:
             cfg.dflash_causal = (*v != '\0' && std::strcmp(v, "0") != 0);
         }
         cfg.dflash_fused_inject     = parse_not_exact_zero(get("LLAMA_DFLASH_FUSED_INJECT"));
+        if (const char * v = get("LLAMA_DFLASH_FUSED_INJECT_DENOISE")) {
+            cfg.dflash_fused_inject_denoise = std::strcmp(v, "1") == 0;
+        }
         cfg.dflash_defer_process    = parse_not_exact_zero(get("LLAMA_DFLASH_DEFER_PROCESS"));
         cfg.spec_adaptive           = parse_spec_adaptive(get("LLAMA_SPEC_ADAPTIVE"));
         cfg.dspark_media_features   = parse_non_zero_char(get("LLAMA_DSPARK_MEDIA_FEATURES"));

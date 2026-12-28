@@ -174,6 +174,14 @@ target_include_directories(voxcpm2_runtime PUBLIC  . voxcpm2)
 target_include_directories(voxcpm2_runtime PRIVATE ../..)
 target_compile_features   (voxcpm2_runtime PRIVATE cxx_std_17)
 
+if (LLAMA_BUILD_TESTS)
+    add_executable(test-voxcpm2-input-bounds test/test-voxcpm2-input-bounds.cpp)
+    target_link_libraries(test-voxcpm2-input-bounds PRIVATE voxcpm2_runtime llama-common ggml Threads::Threads)
+    target_compile_features(test-voxcpm2-input-bounds PRIVATE cxx_std_17)
+    add_test(NAME test-voxcpm2-input-bounds COMMAND test-voxcpm2-input-bounds)
+    set_tests_properties(test-voxcpm2-input-bounds PROPERTIES LABELS "main;voxcpm2;mobi-l0;mobi-asan" TIMEOUT 30)
+endif()
+
 # 双工模式测试
 set(TARGET_DUPLEX_TEST llama-omni-test-duplex)
 add_executable         (${TARGET_DUPLEX_TEST} test/test-duplex.cpp)

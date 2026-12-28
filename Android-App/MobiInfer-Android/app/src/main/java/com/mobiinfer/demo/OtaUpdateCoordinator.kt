@@ -3,11 +3,17 @@ package com.mobiinfer.demo
 import android.content.Context
 import android.content.Intent
 import android.net.ConnectivityManager
+import android.text.method.LinkMovementMethod
+import android.util.TypedValue
 import android.widget.ProgressBar
+import android.widget.ScrollView
+import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
+import io.noties.markwon.Markwon
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import java.io.File
@@ -87,9 +93,24 @@ internal class OtaUpdateCoordinator(
             sizeBytes = info.sizeBytes,
             formatSizeMb = { mb -> activity.getString(R.string.update_size, mb) },
         )
+        val density = activity.resources.displayMetrics.density
+        val padH = (24 * density).toInt()
+        val padTop = (14 * density).toInt()
+        val padBottom = (4 * density).toInt()
+        val notesView = TextView(activity).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setTextColor(ContextCompat.getColor(activity, R.color.settings_text_primary))
+            setLineSpacing(0f, 1.3f)
+            setPadding(padH, padTop, padH, padBottom)
+            movementMethod = LinkMovementMethod.getInstance()
+        }
+        Markwon.create(activity).setMarkdown(notesView, message)
+        val scrollView = ScrollView(activity).apply {
+            addView(notesView)
+        }
         val builder = AlertDialog.Builder(activity)
             .setTitle(activity.getString(R.string.update_available_title, info.versionName))
-            .setMessage(message)
+            .setView(scrollView)
             .setPositiveButton(R.string.update_action) { _, _ -> startUpdate(info) }
         if (mandatory) {
             builder.setCancelable(false)

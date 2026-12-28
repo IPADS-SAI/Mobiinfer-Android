@@ -153,6 +153,10 @@ size_t llama_memory_hybrid_iswa::trim() {
     return mem_attn->trim();
 }
 
+bool llama_memory_hybrid_iswa::reserve(uint32_t min_cells) {
+    return mem_attn->reserve(min_cells);
+}
+
 uint32_t llama_memory_hybrid_iswa::get_used_cells_max_p1() const {
     return mem_attn->get_used_cells_max_p1();
 }
@@ -236,8 +240,19 @@ void llama_memory_hybrid_iswa::state_write(llama_io_write_i & io, llama_seq_id s
 }
 
 void llama_memory_hybrid_iswa::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
-    mem_attn->state_read(io, seq_id, flags);
-    mem_recr->state_read(io, seq_id, flags);
+    try {
+        mem_attn->state_read(io, seq_id, flags);
+        mem_recr->state_read(io, seq_id, flags);
+    } catch (...) {
+        // Even PARTIAL_ONLY restores the sliding window before the recurrent state.
+        if (seq_id < 0) {
+            clear(true);
+        } else {
+            mem_attn->seq_rm(seq_id, -1, -1);
+            mem_recr->seq_rm(seq_id, -1, -1);
+        }
+        throw;
+    }
 }
 
 llama_kv_cache_iswa * llama_memory_hybrid_iswa::get_mem_attn() const {

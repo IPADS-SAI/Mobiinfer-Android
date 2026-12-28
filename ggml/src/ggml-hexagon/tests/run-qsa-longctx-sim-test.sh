@@ -1,13 +1,55 @@
 #!/usr/bin/env bash
-# Multi-arch Hexagon simulator (v73 / v79 / v81 --timing) parity, OOB guard & pcycle
-# benchmark for Qwen4 long-context QSA kernels (lightning-indexer-ops.c + get-rows-ops.c).
+# Numerical checks, bounds checks and --timing benchmarks for Qwen4 QSA kernels.
 set -euo pipefail
+
+if [[ ${1:-} == --help ]]; then
+    cat <<'USAGE'
+Usage: bash run-qsa-longctx-sim-test.sh [v73 v75 v79 v81 v85 ...]
+The default architecture is HVX_ARCH or v81. Requires Hexagon tools and xargs -P.
+
+QSA_JOBS  Maximum concurrent builds or simulators across all architectures.
+          Defaults to the available CPU count, capped at 8. Set 1 for serial runs.
+QSA_MODE  all (default), parity (numerics and bounds) or bench (simulator timing).
+QSA_PART  all (default), core (indexer, mean pool, expand/add) or bulk4 (row gather).
+
+Example: QSA_MODE=parity QSA_PART=bulk4 bash run-qsa-longctx-sim-test.sh v79 v81
+For pcycle comparisons, use the same binary and test grouping on both sides.
+USAGE
+    exit 0
+fi
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 HEX_DIR=$(cd "$HERE/.." && pwd)
 GGML_DIR=$(cd "$HEX_DIR/../.." && pwd)
 
-ARCHS="${*:-${HVX_ARCH:-v81}}"
+# Accept both a single space-separated list and individual arguments.
+arch_list="${*:-${HVX_ARCH:-v81}}"
+read -r -a ARCHS <<< "${arch_list//$'\n'/ }"
+JOBS=${QSA_JOBS:-}
+if [[ -z $JOBS ]]; then
+    JOBS=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)
+    if (( JOBS > 8 )); then JOBS=8; fi
+fi
+[[ $JOBS =~ ^[1-9][0-9]*$ ]] || { echo "QSA_JOBS must be positive" >&2; exit 2; }
+case "${QSA_MODE:-all}" in
+    all) MODES=(parity bench) ;;
+    parity|bench) MODES=("$QSA_MODE") ;;
+    *) echo "QSA_MODE must be all, parity or bench" >&2; exit 2 ;;
+esac
+case "${QSA_PART:-all}" in
+    all) PARTS=(core bulk4) ;;
+    core|bulk4) PARTS=("$QSA_PART") ;;
+    *) echo "QSA_PART must be all, core or bulk4" >&2; exit 2 ;;
+esac
+seen=" "
+for arch in "${ARCHS[@]}"; do
+    if [[ ! $arch =~ ^v[0-9]+$ || $seen == *" $arch "* ]]; then
+        echo "Invalid or duplicate architecture: $arch" >&2
+        exit 2
+    fi
+    seen+="$arch "
+done
+[[ $seen != " " ]] || { echo "No architecture selected" >&2; exit 2; }
 HEXAGON_SDK_ROOT="${HEXAGON_SDK_ROOT:-$HOME/env/hexagon/6.7.0.0}"
 HEXAGON_TOOLS_ROOT="${HEXAGON_TOOLS_ROOT:-$HEXAGON_SDK_ROOT/tools/HEXAGON_Tools/21.0.04}"
 HBIN="$HEXAGON_TOOLS_ROOT/Tools/bin"
@@ -17,7 +59,9 @@ if [ ! -x "$HBIN/hexagon-clang" ] || [ ! -x "$HBIN/hexagon-sim" ]; then
     exit 1
 fi
 
+HBIN=$(cd "$HBIN" && pwd)
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/hex-qsa-longctx-sim.XXXXXX")
+TMP=$(cd "$TMP" && pwd)
 trap 'rm -rf "$TMP"' EXIT
 mkdir -p "$TMP/stubs"
 
@@ -213,6 +257,8 @@ struct htp_context {
     struct work_queue *   hvx_queue;
     hmx_queue_t           hmx_queue;
     dma_queue *           dma[8];
+    void *                ddr_spad_base;
+    size_t                ddr_spad_size;
 };
 
 struct htp_ops_context {
@@ -241,8 +287,9 @@ static inline bool htp_ops_context_set_n_hvx(struct htp_ops_context * octx, uint
 #endif
 EOF
 
-for ARCH in $ARCHS; do
-    echo "================ Testing QSA Long-Context Kernels on $ARCH ================"
+build_qsa() {
+    local ARCH=$1
+    echo "Building QSA long-context tests for $ARCH"
     CFLAGS=(
         -mcpu="$ARCH" -m"$ARCH" -mhvx="$ARCH" -mhvx-length=128B -mhmx
         -mllvm -enable-xqf-gen=true -fvectorize -O2 -DNDEBUG
@@ -261,16 +308,54 @@ for ARCH in $ARCHS; do
     "$HBIN/hexagon-clang" -mcpu="$ARCH" -m"$ARCH" -mhvx="$ARCH" -mhvx-length=128B -mhmx -O2 \
         "$TMP/lid-$ARCH.o" "$TMP/get-rows-$ARCH.o" "$TMP/test-$ARCH.o" \
         -lhexagon -lm -o "$ELF"
+}
 
-    "$HBIN/hexagon-sim" "-m$ARCH" "$ELF" -- --parity 2>&1 | tee "$TMP/sim-$ARCH-parity.out"
-    if grep -q '^FAIL \[' "$TMP/sim-$ARCH-parity.out" || ! grep -q '^ALL QSA SIM TESTS PASSED ' "$TMP/sim-$ARCH-parity.out"; then
-        echo "ERROR: hexagon-sim ($ARCH --parity) test failed" >&2
+run_qsa() {
+    local arch=$1 mode=$2 part=$3
+    local flag=""
+    if [[ $mode == bench ]]; then flag=--timing; fi
+    # The simulator writes reports relative to the working directory.
+    mkdir "$TMP/$arch-$mode-$part"
+    cd "$TMP/$arch-$mode-$part"
+    echo "Starting $arch $mode $part"
+    "$HBIN/hexagon-sim" "-m$arch" ${flag:+"$flag"} "$TMP/test-qsa-longctx-sim-$arch" -- "--$mode" "--$part" >sim.log 2>&1
+    # A simulator can exit successfully after the simulated program failed.
+    # Reject empty, duplicate, wrong-mode and missing groups as well as explicit failures.
+    if ! awk -v arch="$arch" -v mode="$mode" -v part="$part" '
+        /^FAIL/ { bad = 1 }
+        /^ALL QSA SIM TESTS PASSED on / && $7 == arch { passed++ }
+        /^Part[A-D] / {
+            if (seen[$2]++ || ($2 ~ /^\[BENCH_/) != (mode == "bench")) bad = 1
+            count[$1]++
+        }
+        END {
+            core = count["PartA"] && count["PartB"] && count["PartC"] && !count["PartD"]
+            bulk = count["PartD"] && !count["PartA"] && !count["PartB"] && !count["PartC"]
+            exit (bad || passed != 1 || !(part == "core" ? core : bulk))
+        }
+    ' sim.log; then
+        echo "ERROR: $arch $mode $part did not pass" >&2
         exit 1
     fi
+}
 
-    "$HBIN/hexagon-sim" "-m$ARCH" --timing "$ELF" -- --bench 2>&1 | tee "$TMP/sim-$ARCH-bench.out"
-    if grep -q '^FAIL \[' "$TMP/sim-$ARCH-bench.out" || ! grep -q '^ALL QSA SIM TESTS PASSED ' "$TMP/sim-$ARCH-bench.out"; then
-        echo "ERROR: hexagon-sim ($ARCH --bench) test failed" >&2
-        exit 1
-    fi
-done
+# Compile once per architecture. Bound the total simulators across all architectures.
+export TMP HBIN HEX_DIR GGML_DIR HERE
+export -f build_qsa run_qsa
+printf '%s\n' "${ARCHS[@]}" | xargs -n 1 -P "$JOBS" bash -eu -c 'build_qsa "$@"' _
+for arch in "${ARCHS[@]}"; do
+    for mode in "${MODES[@]}"; do
+        for part in "${PARTS[@]}"; do
+            echo "$arch $mode $part"
+        done
+    done
+done >"$TMP/tasks"
+
+status=0
+xargs -n 3 -P "$JOBS" bash -eu -c 'run_qsa "$@"' _ <"$TMP/tasks" || status=$?
+# Keep each log intact and in invocation order, including when a simulator fails.
+while read -r arch mode part; do
+    echo "================ QSA $arch $mode $part ================"
+    cat "$TMP/$arch-$mode-$part/sim.log" || status=1
+done <"$TMP/tasks"
+exit "$status"

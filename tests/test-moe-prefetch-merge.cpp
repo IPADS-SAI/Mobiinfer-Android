@@ -35,22 +35,6 @@ static std::vector<pm::item> make_items(const std::vector<int> & positions, int 
     return items;
 }
 
-static void expect_mode(const char * text, int want) {
-    CHECK(pm::parse_mode(text) == want);
-}
-
-static void test_modes() {
-    expect_mode(nullptr, 0);
-    expect_mode("", 0);
-    expect_mode("0", 0);
-    expect_mode("1", 1);
-    expect_mode("2", 2);
-    expect_mode("3", 2);      // 夹到 2
-    expect_mode("-5", 0);     // 负数夹到 0
-    expect_mode("junk", 0);   // atoi 语义 = 0
-    std::printf("ok   parse_mode\n");
-}
-
 static void test_empty() {
     const auto p = pm::plan_batch({}, 2, 4, true);
     CHECK(p.order.empty());
@@ -310,7 +294,6 @@ static void test_single_no_merge_call() {
 }
 
 int main() {
-    test_modes();
     test_empty();
     test_single();
     test_consecutive();

@@ -45,9 +45,11 @@ public:
     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
 
     bool get_can_shift() const override;
+    bool get_allow_pos_gap() const override { return kv_swa && kv_swa->get_allow_pos_gap(); }
 
     void clear(bool data) override;
     size_t trim() override;
+    bool reserve(uint32_t min_cells) override;
     void set_sync_cb(sync_cb_t cb) override;
     uint32_t get_used_cells_max_p1() const override;
     uint32_t get_n_kv_alloc() const override;
@@ -68,6 +70,11 @@ public:
     uint64_t clear_generation() const override;
 
     // state write/load
+
+    bool state_needs_shift(llama_seq_id seq_id, llama_state_seq_flags flags) const override {
+        return kv_swa->state_needs_shift(seq_id, flags) ||
+               (!(flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) && kv_base->state_needs_shift(seq_id, flags));
+    }
 
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) override;

@@ -1,6 +1,27 @@
 package com.mobiinfer.demo
 
+import com.mobiinfer.demo.diagnostics.ServerRequestDiagnostics
 import com.mobiinfer.demo.imagegen.ImageTool
+import com.mobiinfer.demo.tools.AgentToolsProtocol
+
+/**
+ * Reason the last completed generation stopped before emitting an EOS token.
+ */
+enum class TruncationReason {
+    NONE,
+    CONTEXT_LIMIT,
+    OUTPUT_TOKEN_LIMIT,
+}
+
+/**
+ * Truncation outcome along with the active effective context window and token usage
+ * when available, so the UI can surface the real active `n_ctx` in truncation toasts.
+ */
+data class ContextTruncationInfo(
+    val reason: TruncationReason,
+    val usedTokens: Int = 0,
+    val contextLimit: Int = 0,
+)
 
 /**
  * Pure, JVM-testable bridge that maps MobiInfer-Android's in-app chat lifecycle
@@ -22,6 +43,18 @@ internal class ServerFirstChatBridge {
     private var systemPrompt: String? = null
     private var toolSchemasJson: String? = null
     private val history: MutableList<LocalServerChatClient.ChatMessage> = mutableListOf()
+    @Volatile
+    private var committedTurnsPresent: Boolean = false
+    @Volatile
+    var lastFoldStats: ContextFolder.FoldStats = ContextFolder.FoldStats.NO_OP
+        private set
+    private var activeCheckpoint: ContextFolder.CompactionCheckpoint? = null
+    private var pendingCheckpoint: ContextFolder.CompactionCheckpoint? = null
+    @Volatile
+    var tokenCalibrationScale: Float = 1.0f
+        private set
+    private var tokenCalibrationSamples: Int = 0
+    private var lastBuiltUnscaledEstTokens: Int = 0
     private val pendingImageDataUris: MutableList<String> = mutableListOf()
     private var nextToolCallSeq: Int = 1
 
@@ -51,7 +84,7 @@ internal class ServerFirstChatBridge {
         pendingImageDataUris.clear()
     }
 
-    fun hasCommittedTurns(): Boolean = history.isNotEmpty()
+    fun hasCommittedTurns(): Boolean = committedTurnsPresent
 
     fun hasAnyImagesInConversation(): Boolean =
         pendingImageDataUris.isNotEmpty() ||
@@ -61,6 +94,13 @@ internal class ServerFirstChatBridge {
         if (clearSystemPrompt) systemPrompt = null
         if (clearToolSchemas) toolSchemasJson = null
         history.clear()
+        committedTurnsPresent = false
+        lastFoldStats = ContextFolder.FoldStats.NO_OP
+        activeCheckpoint = null
+        pendingCheckpoint = null
+        tokenCalibrationScale = 1.0f
+        tokenCalibrationSamples = 0
+        lastBuiltUnscaledEstTokens = 0
         pendingImageDataUris.clear()
     }
 
@@ -70,6 +110,13 @@ internal class ServerFirstChatBridge {
      */
     fun restoreTurns(turns: List<Pair<ChatHistoryTurn, List<ByteArray>>>) {
         history.clear()
+        committedTurnsPresent = false
+        lastFoldStats = ContextFolder.FoldStats.NO_OP
+        activeCheckpoint = null
+        pendingCheckpoint = null
+        tokenCalibrationScale = 1.0f
+        tokenCalibrationSamples = 0
+        lastBuiltUnscaledEstTokens = 0
         pendingImageDataUris.clear()
         for ((turn, images) in turns) {
             when (turn.role) {
@@ -84,6 +131,7 @@ internal class ServerFirstChatBridge {
                 }
             }
         }
+        committedTurnsPresent = history.isNotEmpty()
     }
 
     /**
@@ -137,6 +185,7 @@ internal class ServerFirstChatBridge {
                 history.add(LocalServerChatClient.ChatMessage.Assistant(content = resultText))
             }
         }
+        committedTurnsPresent = history.isNotEmpty()
     }
 
     /**
@@ -165,9 +214,64 @@ internal class ServerFirstChatBridge {
         return out
     }
 
+    internal fun activeCompactionCheckpoint(): ContextFolder.CompactionCheckpoint? = activeCheckpoint
+
+    /**
+     * Updates the per-conversation BPE token scale calibration factor from real
+     * server-reported `prompt_tokens` vs the unscaled heuristic estimate of the
+     * prompt that was just sent. Smoothly adapts to Chinese/code/JSON tokenizer
+     * density so compaction triggers accurately without blind over/under-shooting.
+     */
+    fun recordActualPromptTokens(actualPromptTokens: Int) {
+        val unscaledEst = lastBuiltUnscaledEstTokens
+        if (actualPromptTokens < 128 || unscaledEst < 128) return
+        val observed = (actualPromptTokens.toFloat() / unscaledEst.toFloat()).coerceIn(0.75f, 1.85f)
+        tokenCalibrationScale = if (tokenCalibrationSamples == 0) {
+            observed
+        } else {
+            (tokenCalibrationScale * 0.4f + observed * 0.6f).coerceIn(0.75f, 1.85f)
+        }
+        tokenCalibrationSamples++
+    }
+
+    /**
+     * Pre-flights whether the next turn will trigger a brand-new Stage-2 landmark
+     * compaction (without mutating [history] or pending images), allowing the caller
+     * to run an asynchronous local-LLM abstractive summary strictly when needed.
+     */
+    fun planLandmarkCompaction(
+        userText: String,
+        contextSize: Int,
+        foldingPolicy: ContextCompressionPolicy = ContextCompressionPolicy.DEFAULT,
+        forceCompact: Boolean = false,
+    ): ContextFolder.LandmarkPlan {
+        if (!foldingPolicy.enabled || history.isEmpty() || contextSize <= 0) {
+            return ContextFolder.LandmarkPlan(needsLandmarkCompaction = false)
+        }
+        val previewUser = LocalServerChatClient.ChatMessage.User(
+            text = userText,
+            imageDataUris = pendingImageDataUris.toList(),
+        )
+        return ContextFolder.planLandmarkCompaction(
+            systemPrompt = systemPrompt,
+            history = history,
+            currentUserMessage = previewUser,
+            contextSize = contextSize,
+            policy = foldingPolicy,
+            toolSchemasJson = toolSchemasJson,
+            existingCheckpoint = activeCheckpoint,
+            tokenScaleFactor = tokenCalibrationScale,
+            forceCompact = forceCompact,
+        )
+    }
+
     /**
      * Builds the deterministic [LocalServerChatClient.ChatCompletionRequest] for the
      * next user turn without mutating [history] until [commitTurn] is called.
+     *
+     * When [foldingPolicy] is enabled, applies [ContextFolder.fold] non-destructively
+     * with frozen landmark checkpoints (preserving KV prefix cache across turns) and
+     * real server token calibration while keeping the verbatim transcript in [history].
      */
     fun buildTurnRequest(
         modelId: String,
@@ -176,22 +280,58 @@ internal class ServerFirstChatBridge {
         enableThinking: Boolean,
         temperature: Float,
         consumePendingImages: Boolean = true,
+        contextSize: Int = 0,
+        foldingPolicy: ContextCompressionPolicy = ContextCompressionPolicy.DISABLED,
+        turnSummarizer: ContextFolder.TurnSummarizer? = null,
+        forceCompact: Boolean = false,
+        existingUserMessage: LocalServerChatClient.ChatMessage.User? = null,
     ): Pair<LocalServerChatClient.ChatCompletionRequest, LocalServerChatClient.ChatMessage.User> {
-        val images = if (consumePendingImages) {
-            val copy = pendingImageDataUris.toList()
-            pendingImageDataUris.clear()
-            copy
-        } else {
-            pendingImageDataUris.toList()
+        val userMessage = existingUserMessage ?: run {
+            val images = if (consumePendingImages) {
+                val copy = pendingImageDataUris.toList()
+                pendingImageDataUris.clear()
+                copy
+            } else {
+                pendingImageDataUris.toList()
+            }
+            LocalServerChatClient.ChatMessage.User(
+                text = userText,
+                imageDataUris = images,
+            )
         }
-        val userMessage = LocalServerChatClient.ChatMessage.User(
-            text = userText,
-            imageDataUris = images,
-        )
-        val allMessages = ArrayList<LocalServerChatClient.ChatMessage>(history.size + 2)
-        systemPrompt?.let { allMessages.add(LocalServerChatClient.ChatMessage.System(it)) }
-        allMessages.addAll(history)
-        allMessages.add(userMessage)
+        val allMessages: List<LocalServerChatClient.ChatMessage> = if (foldingPolicy.enabled) {
+            val foldResult = ContextFolder.fold(
+                systemPrompt = systemPrompt,
+                history = history,
+                currentUserMessage = userMessage,
+                contextSize = contextSize,
+                policy = foldingPolicy,
+                summarizer = turnSummarizer,
+                toolSchemasJson = toolSchemasJson,
+                existingCheckpoint = activeCheckpoint,
+                tokenScaleFactor = tokenCalibrationScale,
+                forceCompact = forceCompact,
+            )
+            lastFoldStats = foldResult.stats
+            pendingCheckpoint = foldResult.checkpoint
+            lastBuiltUnscaledEstTokens = foldResult.stats.unscaledFoldedEstTokens
+            foldResult.messages
+        } else {
+            lastFoldStats = ContextFolder.FoldStats.NO_OP
+            pendingCheckpoint = null
+            val raw = ArrayList<LocalServerChatClient.ChatMessage>(history.size + 2).apply {
+                systemPrompt?.let { add(LocalServerChatClient.ChatMessage.System(it)) }
+                addAll(history)
+                add(userMessage)
+            }
+            val toolOverhead = if (toolSchemasJson.isNullOrBlank()) {
+                0
+            } else {
+                ContextFolder.estimateMessageTokens(LocalServerChatClient.ChatMessage.System(toolSchemasJson!!)) + 24
+            }
+            lastBuiltUnscaledEstTokens = ContextFolder.estimateMessagesTokens(raw) + toolOverhead
+            raw
+        }
 
         val request = LocalServerChatClient.ChatCompletionRequest(
             model = modelId,
@@ -219,8 +359,14 @@ internal class ServerFirstChatBridge {
     ) {
         val cleanContent = stripThinkBlock(assistantContent)
         if (cleanContent.isEmpty() && toolCalls.isEmpty()) {
+            pendingCheckpoint = null
             return
         }
+        val candidateCheckpoint = pendingCheckpoint
+        if (candidateCheckpoint != null && candidateCheckpoint.coveredHistoryCount in 1..history.size) {
+            activeCheckpoint = candidateCheckpoint
+        }
+        pendingCheckpoint = null
         history.add(userMessage)
         history.add(
             LocalServerChatClient.ChatMessage.Assistant(
@@ -228,6 +374,7 @@ internal class ServerFirstChatBridge {
                 toolCalls = toolCalls,
             )
         )
+        committedTurnsPresent = true
     }
 
     /**
@@ -267,10 +414,15 @@ internal class ServerFirstChatBridge {
                 reasoningClosed = true
                 sb.append("\n</think>\n")
             }
-            if (toolCalls.isNotEmpty() && !rawContent.contains(ImageTool.OPEN)) {
-                for (tc in toolCalls) {
-                    if (sb.isNotEmpty() && sb.last() != '\n') sb.append('\n')
-                    sb.append(formatToolCallTag(tc))
+            if (toolCalls.isNotEmpty()) {
+                val contentStr = rawContent.toString()
+                val hasValidParsedToolCall = ImageTool.parse(contentStr) != null ||
+                    AgentToolsProtocol.parseAgentToolCalls(contentStr).isNotEmpty()
+                if (!hasValidParsedToolCall) {
+                    for (tc in toolCalls) {
+                        if (sb.isNotEmpty() && sb.last() != '\n') sb.append('\n')
+                        sb.append(formatToolCallTag(tc))
+                    }
                 }
             }
             return sb.toString()
@@ -285,8 +437,19 @@ internal class ServerFirstChatBridge {
         val decodeMs: Double,
         val decodeTokens: Int,
         val visionEncodeMs: Double?,
-        val truncated: Boolean,
+        val truncationReason: TruncationReason = TruncationReason.NONE,
+        val totalContextTokens: Int = 0,
+        val contextLimit: Int = 0,
+        val cachedTokens: Int = 0,
+        val promptTokensTotal: Int = prefillTokens + cachedTokens,
+        val diagnostics: ServerRequestDiagnostics? = null,
     ) {
+        val truncated: Boolean
+            get() = truncationReason != TruncationReason.NONE
+
+        val contextTruncated: Boolean
+            get() = truncationReason == TruncationReason.CONTEXT_LIMIT
+
         val prefillRate: Double?
             get() = if (prefillMs > 0.0 && prefillTokens > 0) prefillTokens * 1000.0 / prefillMs else null
 
@@ -295,10 +458,118 @@ internal class ServerFirstChatBridge {
     }
 
     companion object {
-        private const val THINK_OPEN = "<think>"
-        private const val THINK_CLOSE = "</think>"
         private const val BASE64_ALPHABET =
             "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        internal const val CONTEXT_LIMIT_HEADROOM_TOKENS = 32
+        internal const val MIN_AUTO_CHAT_MAX_TOKENS = 512
+        internal const val MAX_AUTO_CHAT_MAX_TOKENS = 16_384
+        private const val MIN_EFFECTIVE_CONTEXT_CAP = 256
+
+        // Single-source sampling defaults mirrored from
+        // `Android-App/.../cpp/moe_config.h:resolve_effective_sampling()` and verified
+        // in CI by `scripts/ci/check-static-guards.py` (`sampling_defaults_parity`).
+        // `min_p` is intentionally left unset on both sides so Server-First HTTP, MoE
+        // JNI, and Dense JNI all inherit `common_params_sampling::min_p` (`0.05f` in
+        // `common/common.h`, bypassed on greedy `temp == 0.0f`).
+        internal const val SAMPLING_GREEDY_TOP_K = 1
+        internal const val SAMPLING_GREEDY_TOP_P = 1.0f
+        internal const val SAMPLING_GREEDY_REPEAT_PENALTY = 1.0f
+        internal const val SAMPLING_INTERACTIVE_TOP_K = 40
+        internal const val SAMPLING_INTERACTIVE_TOP_P = 0.95f
+        internal const val SAMPLING_INTERACTIVE_REPEAT_PENALTY = 1.1f
+        internal const val SAMPLING_DEFAULT_SEED = 42L
+
+        /**
+         * Resolves the per-turn output token budget for a chat request.
+         *
+         * Callers with an explicit cap (e.g., benchmarks or title generation) keep
+         * their exact budget. Interactive chat turns allow generating up to the full
+         * active [contextSize] so long answers can utilize the entire remaining
+         * context window instead of being artificially clipped at half of `n_ctx`.
+         */
+        fun resolveChatMaxTokens(
+            contextSize: Int,
+            explicitPredictLength: Int? = null,
+        ): Int {
+            if (explicitPredictLength != null && explicitPredictLength > 0) {
+                return explicitPredictLength
+            }
+            if (contextSize <= 0) {
+                return LlamaEngine.DEFAULT_PREDICT_LENGTH
+            }
+            return contextSize.coerceAtLeast(MIN_EFFECTIVE_CONTEXT_CAP)
+        }
+
+        /**
+         * Belt-and-suspenders guard: returns true when a loaded model's context size
+         * diverges from the user's current context-size preference and must reload.
+         *
+         * When native clamped or overrode the requested context (so [loadedContextSize]
+         * differs from [loadedRequestedContextSize]), matching either the effective
+         * loaded `n_ctx` OR the original requested preference avoids infinite reload loops.
+         */
+        @JvmOverloads
+        fun needsContextSizeReload(
+            isModelReady: Boolean,
+            loadedContextSize: Int?,
+            desiredContextSize: Int,
+            loadedRequestedContextSize: Int? = null,
+        ): Boolean {
+            if (!isModelReady) return false
+            val effectiveLoaded = loadedContextSize?.takeIf { it > 0 } ?: return false
+            if (effectiveLoaded == desiredContextSize) return false
+            val requestedLoaded = loadedRequestedContextSize?.takeIf { it > 0 }
+            if (requestedLoaded != null && requestedLoaded == desiredContextSize) return false
+            return true
+        }
+
+        /**
+         * Belt-and-suspenders check ensuring any change in load-time runtime settings
+         * (context length, elastic expert resize mode, or effective memory budget)
+         * triggers a clean model reload even if `KEY_RUNTIME_RELOAD` was already consumed.
+         */
+        @JvmOverloads
+        fun needsRuntimeConfigReload(
+            isModelReady: Boolean,
+            loadedContextSize: Int?,
+            desiredContextSize: Int,
+            loadedElasticResize: Boolean?,
+            desiredElasticResize: Boolean,
+            loadedMemoryBudgetMb: Int?,
+            desiredMemoryBudgetMb: Int,
+            loadedRequestedContextSize: Int? = null,
+        ): Boolean {
+            if (!isModelReady) return false
+            if (needsContextSizeReload(true, loadedContextSize, desiredContextSize, loadedRequestedContextSize)) return true
+            if (loadedElasticResize != null && loadedElasticResize != desiredElasticResize) return true
+            if (loadedMemoryBudgetMb != null && loadedMemoryBudgetMb > 0 &&
+                loadedMemoryBudgetMb != desiredMemoryBudgetMb
+            ) return true
+            return false
+        }
+
+        /**
+         * Distinguishes true context-window exhaustion from hitting the per-turn
+         * `max_tokens` output cap when the server returns `finish_reason = "length"`.
+         */
+        fun classifyTruncationReason(
+            finishReason: String?,
+            prefillTokens: Int,
+            decodeTokens: Int,
+            usageTotalTokens: Int = 0,
+            requestedMaxTokens: Int? = null,
+            contextLimit: Int = 0,
+        ): TruncationReason {
+            if (finishReason != "length") return TruncationReason.NONE
+            val totalTokens = maxOf(usageTotalTokens, prefillTokens + decodeTokens)
+            if (contextLimit > 0 && totalTokens >= (contextLimit - CONTEXT_LIMIT_HEADROOM_TOKENS).coerceAtLeast(1)) {
+                return TruncationReason.CONTEXT_LIMIT
+            }
+            if (requestedMaxTokens != null && requestedMaxTokens > 0 && decodeTokens >= requestedMaxTokens) {
+                return TruncationReason.OUTPUT_TOKEN_LIMIT
+            }
+            return TruncationReason.CONTEXT_LIMIT
+        }
 
         /**
          * Returns true when a model directory's `runtime.json` specifies benchmark or
@@ -322,17 +593,141 @@ internal class ServerFirstChatBridge {
                 map.containsKey("seed")
         }
 
+        data class ContextOverflowDetails(
+            val promptTokens: Int = 0,
+            val contextLimit: Int = 0,
+        )
+
+        data class PrefillAllocationError(
+            val layer: Int, val group: Int, val requiredSlots: Int,
+            val availableMiB: Int? = null, val reserveMiB: Int? = null, val chunkMiB: Int? = null,
+        )
+
+        // Before streaming the server wraps errors in {"error": ...}. Once
+        // headers are sent an SSE error event can also carry a bare object.
+        fun parsePrefillAllocationError(error: Throwable): PrefillAllocationError? {
+            if (error !is LocalServerChatClient.LocalServerHttpException || error.statusCode != 503) return null
+            val root = try {
+                LocalServerChatClient.MinimalJson.parse(error.errorBody) as? Map<*, *>
+            } catch (_: IllegalArgumentException) {
+                null
+            } ?: return null
+            val details = (root["error"] as? Map<*, *>) ?: root
+            if (details["type"] != "moe_prefill_allocation_error") return null
+            fun number(key: String) = (details[key] as? Number)?.toString()?.toIntOrNull()
+            return PrefillAllocationError(
+                layer = number("layer")?.takeIf { it >= 0 } ?: return null,
+                group = number("group")?.takeIf { it >= 0 } ?: return null,
+                requiredSlots = number("required_slots")?.takeIf { it > 0 } ?: return null,
+                availableMiB = number("available_mib")?.takeIf { it >= 0 },
+                reserveMiB = number("reserve_mib")?.takeIf { it > 0 },
+                chunkMiB = number("chunk_mib")?.takeIf { it > 0 },
+            )
+        }
+
+        private val EXCEED_TOKENS_REGEX = Regex(
+            pattern = """(?:request|input)\s*\((\d+)\s*tokens?\)\s*(?:exceeds|is\s+larger\s+than)[^()]*\((\d+)\s*tokens?\)""",
+            option = RegexOption.IGNORE_CASE,
+        )
+
         /**
-         * HTTP 4xx errors (e.g. `400 exceed_context_size_error`) are request-scoped and
-         * leave the loaded model healthy; reserve `LlamaState.Error` for 5xx/transport failures.
+         * Returns `true` when [error] represents a context-window overflow from the
+         * embedded server (pre-prefill `400 exceed_context_size_error` or mid-stream
+         * KV exhaustion `"Context size has been exceeded."`).
          */
-        fun isRecoverableClientError(error: Throwable): Boolean =
-            error is LocalServerChatClient.LocalServerHttpException && error.statusCode in 400..499
+        fun isContextOverflowError(error: Throwable): Boolean {
+            val body = (error as? LocalServerChatClient.LocalServerHttpException)?.errorBody.orEmpty()
+            val msg = error.message.orEmpty()
+            val combined = if (body.isNotEmpty() && !msg.contains(body)) "$msg $body" else msg
+            if (combined.isBlank()) return false
+            return combined.contains("exceed_context_size_error", ignoreCase = true) ||
+                combined.contains("context size has been exceeded", ignoreCase = true) ||
+                combined.contains("exceeds the available context size", ignoreCase = true) ||
+                combined.contains("larger than the max context size", ignoreCase = true) ||
+                combined.contains("context capacity", ignoreCase = true) ||
+                combined.contains("context size limit", ignoreCase = true) ||
+                (combined.contains("context size", ignoreCase = true) &&
+                    (combined.contains("exceed", ignoreCase = true) ||
+                        combined.contains("overflow", ignoreCase = true) ||
+                        combined.contains("larger", ignoreCase = true)))
+        }
+
+        /**
+         * Extracts `n_prompt_tokens` and `n_ctx` from a server context-overflow error
+         * payload when present, or `null` if [error] is not a context-overflow error.
+         */
+        fun parseContextOverflowDetails(error: Throwable): ContextOverflowDetails? {
+            if (!isContextOverflowError(error)) return null
+            val body = (error as? LocalServerChatClient.LocalServerHttpException)?.errorBody.orEmpty()
+            if (body.isNotBlank()) {
+                val parsed = try {
+                    LocalServerChatClient.MinimalJson.parse(body) as? Map<*, *>
+                } catch (_: IllegalArgumentException) {
+                    null
+                }
+                val errMap = (parsed?.get("error") as? Map<*, *>) ?: parsed
+                if (errMap != null) {
+                    val promptTok = (errMap["n_prompt_tokens"] as? Number)?.toInt() ?: 0
+                    val ctxLim = (errMap["n_ctx"] as? Number)?.toInt() ?: 0
+                    if (promptTok > 0 || ctxLim > 0) {
+                        return ContextOverflowDetails(
+                            promptTokens = promptTok.coerceAtLeast(0),
+                            contextLimit = ctxLim.coerceAtLeast(0),
+                        )
+                    }
+                }
+            }
+            val match = EXCEED_TOKENS_REGEX.find(body.ifBlank { error.message.orEmpty() })
+            if (match != null) {
+                val promptTok = match.groupValues[1].toIntOrNull() ?: 0
+                val ctxLim = match.groupValues[2].toIntOrNull() ?: 0
+                if (promptTok > 0 || ctxLim > 0) {
+                    return ContextOverflowDetails(promptTokens = promptTok, contextLimit = ctxLim)
+                }
+            }
+            return ContextOverflowDetails()
+        }
+
+        /**
+         * Context limits, HTTP 4xx and the prefill memory guard reject one request.
+         * A failed backend allocation can also produce a 503, so require the
+         * guard's memory details before keeping the loaded model available.
+         */
+        fun isRecoverableClientError(error: Throwable): Boolean {
+            if (error is LocalServerChatClient.LocalServerHttpException && error.statusCode in 400..499) return true
+            val failure = parsePrefillAllocationError(error)
+            if (failure != null && failure.availableMiB != null && failure.reserveMiB != null && failure.chunkMiB != null) {
+                return failure.availableMiB.toLong() < failure.reserveMiB.toLong() + failure.chunkMiB
+            }
+            return isContextOverflowError(error)
+        }
 
         /**
          * Pure routing predicate determining whether the current turn should execute
          * through [LocalServerChatClient] or fall back to the legacy JNI path.
+         *
+         * Explicit fallback boundaries (pinned by `ServerFirstChatBridgeTest`):
+         * - [flagEnabled]: reversible rollback kill-switch (`LlamaEngine.serverFirstChatEnabled`).
+         * - [isHexagonNpuMoe] / ([denseServerFirstEnabled] && [isDenseUsingEmbeddedServer]):
+         *   Hexagon NPU MoE bundles always qualify; Dense models route through
+         *   Server-First ONLY when explicitly opted-in (via `LlamaEngine.denseServerFirstEnabled`
+         *   or `debug.mobiinfer.dense_server_first=1`, default `false`, `#292` PR-C) AND
+         *   backed by the embedded `MoeRuntime` server.
+         * - [loopbackPort] / [internalToken]: fail-closed loopback listener & bearer auth.
+         * - [hasBenchmarkRuntimeOverride]: genuinely requires native `MoeRuntime::submit()`
+         *   today so `runtime.json` (`benchmark_prompt_file(s)`, `max_tokens`, `temp`,
+         *   `temperature`, `seed`) and `<model_dir>/benchmark.jsonl` recording stay intact.
+         * - [hasPendingVideoPrefill]: `LlamaEngine.prefillVideoFrames()` feeds up to 64
+         *   frames sequentially through native `mtmd` under a temporary slice=1 cap rather
+         *   than embedding 64 base64 PNGs in one HTTP JSON body; routing through native
+         *   prevents silently dropping prefilled video frames.
+         * - [hasPendingOrHistoryImages]: when [hasDeferredVisionOnServer] is true
+         *   (Issue #377), the embedded server already has `server_deferred_mmproj_config`
+         *   registered so the first image turn triggers in-place lazy mmproj loading on
+         *   `127.0.0.1` instead of forcing a full JNI teardown/reload storm; otherwise
+         *   it falls back to JNI until [visionLoadedOnServer] is true.
          */
+        @JvmOverloads
         fun shouldUseServerFirst(
             flagEnabled: Boolean,
             isHexagonNpuMoe: Boolean,
@@ -341,37 +736,47 @@ internal class ServerFirstChatBridge {
             hasBenchmarkRuntimeOverride: Boolean,
             hasPendingOrHistoryImages: Boolean,
             visionLoadedOnServer: Boolean,
+            hasDeferredVisionOnServer: Boolean = false,
+            hasPendingVideoPrefill: Boolean = false,
+            denseServerFirstEnabled: Boolean = false,
+            isDenseUsingEmbeddedServer: Boolean = false,
         ): Boolean {
             if (!flagEnabled) return false
-            if (!isHexagonNpuMoe) return false
+            val denseEligible = denseServerFirstEnabled && isDenseUsingEmbeddedServer
+            if (!isHexagonNpuMoe && !denseEligible) return false
             if (loopbackPort !in LocalServerChatClient.MIN_PORT..LocalServerChatClient.MAX_PORT) return false
             if (internalToken.isBlank()) return false
             if (hasBenchmarkRuntimeOverride) return false
-            if (hasPendingOrHistoryImages && !visionLoadedOnServer) return false
+            if (hasPendingVideoPrefill) return false
+            if (hasPendingOrHistoryImages && !visionLoadedOnServer && !hasDeferredVisionOnServer) return false
             return true
         }
 
         /**
          * Maps the user's live [SamplingTemperature] into OpenAI sampling fields
          * aligned with `moe_config.h:resolve_effective_sampling()`.
+         *
+         * Note: interactive turns intentionally keep [SAMPLING_DEFAULT_SEED] (`42L`,
+         * PR #410) for reproducible in-app chat demos, while `moe_config.h` uses
+         * `kSamplingRandomSeed` (`LLAMA_DEFAULT_SEED`) unless `runtime.json` sets `"seed"`.
          */
         fun buildSamplingOptions(temperature: Float): LocalServerChatClient.SamplingOptions {
             val sanitized = SamplingTemperature.sanitize(temperature)
             return if (sanitized <= 0.0f) {
                 LocalServerChatClient.SamplingOptions(
-                    temperature = 0.0f,
-                    topK = 1,
-                    topP = 1.0f,
-                    repeatPenalty = 1.0f,
-                    seed = 42L,
+                    temperature = SamplingTemperature.MIN,
+                    topK = SAMPLING_GREEDY_TOP_K,
+                    topP = SAMPLING_GREEDY_TOP_P,
+                    repeatPenalty = SAMPLING_GREEDY_REPEAT_PENALTY,
+                    seed = SAMPLING_DEFAULT_SEED,
                 )
             } else {
                 LocalServerChatClient.SamplingOptions(
                     temperature = sanitized,
-                    topK = 40,
-                    topP = 0.95f,
-                    repeatPenalty = 1.1f,
-                    seed = null,
+                    topK = SAMPLING_INTERACTIVE_TOP_K,
+                    topP = SAMPLING_INTERACTIVE_TOP_P,
+                    repeatPenalty = SAMPLING_INTERACTIVE_REPEAT_PENALTY,
+                    seed = SAMPLING_DEFAULT_SEED,
                 )
             }
         }
@@ -390,36 +795,56 @@ internal class ServerFirstChatBridge {
             return "${ImageTool.OPEN}{\"name\":${LocalApiSnippetBuilder.jsonString(tc.name)},\"arguments\":$argsFragment}${ImageTool.CLOSE}"
         }
 
-        fun toPerformanceMetrics(completed: LocalServerChatClient.StreamEvent.Completed): TurnPerformanceMetrics {
+        fun toPerformanceMetrics(
+            completed: LocalServerChatClient.StreamEvent.Completed,
+            requestedMaxTokens: Int? = null,
+            contextLimit: Int = 0,
+        ): TurnPerformanceMetrics {
             val timings = completed.timings
+            val cachedTokens = timings?.cacheN?.takeIf { it >= 0 }
+                ?: completed.usage?.cachedTokens?.coerceAtLeast(0)
+                ?: completed.diagnostics?.cachedTokens?.coerceAtLeast(0)
+                ?: 0
             val prefillTokens = timings?.promptN?.takeIf { it > 0 }
-                ?: completed.usage?.promptTokens ?: 0
+                ?: completed.diagnostics?.evalTokens?.takeIf { it > 0 }
+                ?: completed.usage?.promptTokens?.let { (it - cachedTokens).coerceAtLeast(0) }
+                ?: 0
+            val promptTokensTotal = maxOf(
+                completed.usage?.promptTokens?.coerceAtLeast(0) ?: 0,
+                completed.diagnostics?.promptTokensTotal?.coerceAtLeast(0) ?: 0,
+                cachedTokens + prefillTokens,
+            )
             val decodeTokens = timings?.predictedN?.takeIf { it > 0 }
                 ?: completed.usage?.completionTokens ?: 0
             val prefillMs = timings?.promptMs?.takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
             val decodeMs = timings?.predictedMs?.takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
             val visionMs = timings?.visionEncodeMs?.takeIf { it.isFinite() && it > 0.0 }
+            val usageTotalTokens = completed.usage?.totalTokens ?: 0
+            val totalContextTokens = maxOf(usageTotalTokens, promptTokensTotal + decodeTokens)
+            val truncationReason = classifyTruncationReason(
+                finishReason = completed.finishReason,
+                prefillTokens = prefillTokens,
+                decodeTokens = decodeTokens,
+                usageTotalTokens = usageTotalTokens,
+                requestedMaxTokens = requestedMaxTokens,
+                contextLimit = contextLimit,
+            )
             return TurnPerformanceMetrics(
                 prefillMs = prefillMs,
                 prefillTokens = prefillTokens,
                 decodeMs = decodeMs,
                 decodeTokens = decodeTokens,
                 visionEncodeMs = visionMs,
-                truncated = completed.finishReason == "length",
+                truncationReason = truncationReason,
+                totalContextTokens = totalContextTokens,
+                contextLimit = contextLimit,
+                cachedTokens = cachedTokens,
+                promptTokensTotal = promptTokensTotal,
+                diagnostics = completed.diagnostics,
             )
         }
 
-        fun stripThinkBlock(raw: String): String {
-            val start = raw.indexOf(THINK_OPEN)
-            if (start < 0) return raw
-            val end = raw.indexOf(THINK_CLOSE, start + THINK_OPEN.length)
-            if (end < 0) {
-                return raw.substring(0, start).trim()
-            }
-            val before = raw.substring(0, start)
-            val after = raw.substring(end + THINK_CLOSE.length).trimStart('\r', '\n')
-            return (before + after).trim()
-        }
+        fun stripThinkBlock(raw: String): String = AssistantReply.parse(raw).answer
 
         fun detectImageMimeType(bytes: ByteArray): String {
             if (bytes.size >= 8 &&

@@ -218,7 +218,7 @@ struct llama_context_runtime_config {
         // LLAMA_MOE_CHUNK_PAGING (for diagnostic warning when !moe_slots)
         if (const char * v = get("LLAMA_MOE_CHUNK_PAGING"); v && *v) {
             cfg.moe_chunk_paging_raw       = v;
-            cfg.moe_chunk_paging_requested = (std::strcmp(v, "0") != 0);
+            cfg.moe_chunk_paging_requested = llama_ctx_env::parse_bool(v, false);
         }
 
         // LLAMA_QWEN4_RS
@@ -430,6 +430,18 @@ struct llama_context_runtime_config {
             append("kv_offload_qsa_min_tokens=" + std::to_string(kv_offload_qsa_min_tokens));
         }
         return out;
+    }
+
+    // Dynamic per-step test hooks (intentionally read live on every call so
+    // pressure-ladder tests can mutate simulated clock / MemAvailable mid-lifetime).
+    static bool try_read_test_now_ms(int64_t & out_ms, const env_lookup_fn & lookup = default_lookup) {
+        return llama_ctx_env::try_parse_int64_exact(
+            lookup ? lookup("LLAMA_MOE_TEST_NOW_MS") : nullptr, out_ms);
+    }
+
+    static bool try_read_test_memavail_kb(int64_t & out_kb, const env_lookup_fn & lookup = default_lookup) {
+        return llama_ctx_env::try_parse_int64_exact(
+            lookup ? lookup("LLAMA_MOE_TEST_MEMAVAIL_KB") : nullptr, out_kb);
     }
 
 private:

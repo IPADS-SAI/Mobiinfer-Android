@@ -3,13 +3,16 @@
 #include "common.h"
 #include "llama.h"
 
-#include <string>
-#include <unordered_set>
+#include <atomic>
 #include <list>
 #include <map>
+#include <memory>
+#include <string>
+#include <unordered_set>
 
 // TODO: prevent including the whole server-common.h as we only use server_tokens
 #include "server-common.h"
+#include "../../src/llama-kv-snapshot-store.h"
 
 using json = nlohmann::ordered_json;
 
@@ -27,6 +30,10 @@ enum server_task_type {
     SERVER_TASK_TYPE_GET_LORA,
     SERVER_TASK_TYPE_SET_LORA,
     SERVER_TASK_TYPE_SET_RESIDUAL_PROJ,
+    SERVER_TASK_TYPE_ENSURE_MMPROJ,
+    SERVER_TASK_TYPE_SET_IMAGE_TOKEN_LIMITS,
+    SERVER_TASK_TYPE_KV_FLASH_OFFLOAD,
+    SERVER_TASK_TYPE_RESET_CONVERSATION,
 };
 
 // TODO: change this to more generic "response_format" to replace the "format_response_*" in server-common
@@ -96,6 +103,21 @@ struct task_params {
     json to_json(bool only_metrics = false) const;
 };
 
+enum anthropic_block_type {
+    ANTHROPIC_BLOCK_NONE,
+    ANTHROPIC_BLOCK_THINKING,
+    ANTHROPIC_BLOCK_TEXT,
+    ANTHROPIC_BLOCK_TOOL_USE,
+};
+
+struct anthropic_stream_state {
+    bool                 message_started  = false;
+    anthropic_block_type active_type      = ANTHROPIC_BLOCK_NONE;
+    size_t               active_index     = 0;
+    size_t               active_tool_idx  = std::string::npos;
+    size_t               next_block_index = 0;
+};
+
 // struct for tracking the state of a task (e.g., for streaming)
 struct task_result_state {
     // tracking diffs for partial tool calls
@@ -106,10 +128,14 @@ struct task_result_state {
     std::vector<std::string> generated_tool_call_ids;
     std::unordered_set<size_t> sent_tool_call_names;
 
-    // for OpenAI Responses and Anthropic streaming API:
-    // track output item / content block state across chunks
+    // for OpenAI Responses streaming API:
+    // track output item state across chunks
     bool thinking_block_started = false;
     bool text_block_started = false;
+
+    // for Anthropic Messages streaming API:
+    // monotonic content block state machine across chunks
+    anthropic_stream_state anthropic_state;
 
     // for OpenAI Responses streaming API
     const std::string oai_resp_id;
@@ -175,6 +201,31 @@ struct server_task {
         float scale = 0.0f;
     };
     residual_proj_action residual_proj;
+
+    // Only the internal photo-picker prewarm request reserves before an image exists.
+    bool prewarm_mmproj = false;
+
+    // used by SERVER_TASK_TYPE_SET_IMAGE_TOKEN_LIMITS
+    struct image_token_limits_action {
+        int min_tokens = -1;
+        int max_tokens = -1;
+    };
+    image_token_limits_action image_token_limits;
+
+    // used by SERVER_TASK_TYPE_KV_FLASH_OFFLOAD
+    struct kv_flash_offload_action {
+        bool idle_full_evict = true;
+    };
+    kv_flash_offload_action kv_flash_offload;
+
+    // used by SERVER_TASK_TYPE_RESET_CONVERSATION
+    struct reset_conversation_action {
+        int32_t reclaim_moe_low_mb   = 0;
+        int32_t unload_mmproj_low_mb = 0;
+        bool    wait_if_busy         = true;
+        std::shared_ptr<std::atomic<bool>> abandoned;
+    };
+    reset_conversation_action reset_conversation;
 
     server_task() = default;
 
@@ -272,6 +323,7 @@ struct result_timings {
 
     int32_t prompt_n = -1;
     double prompt_ms = 0.0;
+    double prompt_restore_ms = 0.0;
     double vision_encode_ms = 0.0;
     double prompt_per_token_ms = 0.0;
     double prompt_per_second = 0.0;
@@ -293,6 +345,55 @@ struct result_prompt_progress {
     int32_t cache = 0;
     int32_t processed = 0;
     int64_t time_ms = 0;
+
+    json to_json() const;
+};
+
+struct result_mobi_diagnostics {
+    bool present = false;
+
+    // Token breakdown
+    int32_t prompt_tokens_total = 0;
+    int32_t cached_tokens       = 0;
+    int32_t eval_tokens         = 0;
+    int32_t predicted_tokens    = 0;
+
+    // Timing breakdown (ms)
+    double prefill_ms          = 0.0;
+    double prompt_eval_ms      = 0.0;
+    double snapshot_restore_ms = 0.0;
+    double snapshot_save_ms    = 0.0;
+    double ttft_ms             = 0.0;
+    double decode_ms           = 0.0;
+    double vision_encode_ms    = 0.0;
+
+    // Prefix cache & KV cache ledger
+    std::string prefix_cache_source    = "none";
+    int32_t     kv_used_tokens         = 0;
+    int32_t     kv_capacity_tokens     = 0;
+    std::string kv_overflow            = "none";
+    std::string kv_offload_mode        = "resident";
+    bool        cache_prompt_requested = true;
+
+    // Session disk KV snapshot state
+    bool        kv_snap_enabled         = false;
+    bool        kv_snap_propagated      = false;
+    uint32_t    kv_snap_min_tokens      = k_llama_kv_snapshot_default_min_tokens;
+    std::string kv_snap_restore_status  = "not_attempted";
+    int32_t     kv_snap_restored_tokens = 0;
+    std::string kv_snap_save_status     = "not_attempted";
+    int32_t     kv_snap_saved_tokens    = 0;
+    std::string kv_snap_invalidation    = "none";
+    uint64_t    kv_snap_store_hits      = 0;
+    uint64_t    kv_snap_store_misses    = 0;
+    uint64_t    kv_snap_store_saves     = 0;
+    uint64_t    kv_snap_store_evictions = 0;
+    uint64_t    kv_snap_store_corrupt   = 0;
+
+    // Slot / context reset signals
+    bool        slot_kv_reused    = false;
+    bool        slot_reset_forced = false;
+    std::string slot_reset_reason = "none";
 
     json to_json() const;
 };
@@ -349,7 +450,9 @@ struct server_task_result_cmpl_final : server_task_result {
 
     bool stream;
     bool include_usage;
+    bool emit_mobi_diagnostics = false;
     result_timings timings;
+    result_mobi_diagnostics mobi_diag;
     std::string prompt;
 
     bool truncated;
@@ -382,20 +485,16 @@ struct server_task_result_cmpl_final : server_task_result {
     std::string oai_resp_reasoning_id;
     std::string oai_resp_message_id;
 
+    // for Anthropic Messages streaming API (snapshot of state BEFORE this chunk)
+    anthropic_stream_state anthropic_state;
+
     virtual bool is_stop() override {
         return true; // in stream mode, final responses are considered stop
     }
 
     virtual json to_json() override;
 
-    virtual void update(task_result_state & state) override {
-        is_updated = true;
-        oaicompat_msg = state.update_chat_msg(content, false, oaicompat_msg_diffs);
-
-        oai_resp_id = state.oai_resp_id;
-        oai_resp_reasoning_id = state.oai_resp_reasoning_id;
-        oai_resp_message_id = state.oai_resp_message_id;
-    }
+    virtual void update(task_result_state & state) override;
 
     json to_json_non_oaicompat();
 
@@ -450,8 +549,8 @@ struct server_task_result_cmpl_partial : server_task_result {
     std::string oai_resp_message_id;
     std::string oai_resp_fc_id;
 
-    // for Anthropic API: track if any reasoning content has been generated
-    bool anthropic_has_reasoning = false;
+    // for Anthropic Messages streaming API (snapshot of state BEFORE this chunk)
+    anthropic_stream_state anthropic_state;
 
     virtual bool is_stop() override {
         return false; // in stream mode, partial responses are not considered stop
@@ -500,6 +599,8 @@ struct server_task_result_rerank : server_task_result {
 struct server_task_result_error : server_task_result {
     error_type err_type = ERROR_TYPE_SERVER;
     std::string err_msg;
+
+    llama_moe_prefill_error prefill_error{};
 
     // for ERROR_TYPE_EXCEED_CONTEXT_SIZE
     int32_t n_prompt_tokens = 0;
@@ -581,6 +682,41 @@ struct server_task_result_set_residual_proj : server_task_result {
     virtual json to_json() override;
 };
 
+struct server_task_result_ensure_mmproj : server_task_result {
+    bool        ok          = false;
+    bool        allow_image = false;
+    bool        allow_audio = false;
+    std::string error;
+
+    virtual json to_json() override;
+};
+
+struct server_task_result_set_image_token_limits : server_task_result {
+    bool ok           = false;
+    bool applied_live = false;
+
+    virtual json to_json() override;
+};
+
+struct server_task_result_kv_flash_offload : server_task_result {
+    size_t freed_bytes = 0;
+
+    virtual json to_json() override;
+};
+
+struct server_task_result_reset_conversation : server_task_result {
+    bool   ok                           = false;
+    bool   skipped_busy                 = false;
+    bool   mmproj_unloaded              = false;
+    size_t erased_tokens                = 0;
+    size_t cleared_checkpoints          = 0;
+    size_t cleared_prompt_cache_entries = 0;
+    size_t kv_trimmed_bytes             = 0;
+    size_t moe_freed_bytes              = 0;
+
+    virtual json to_json() override;
+};
+
 struct server_prompt_data {
     std::vector<uint8_t> main;
     std::vector<uint8_t> drft;
@@ -640,9 +776,14 @@ struct server_prompt_cache {
 
     size_t n_tokens() const;
 
-    server_prompt * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft);
+    bool save(const server_prompt & prompt, llama_context * ctx_main, llama_context * ctx_drft,
+              int32_t id_slot, size_t size_main, size_t size_drft);
 
-    bool load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx_main, llama_context * ctx_drft, int32_t id_slot);
+    enum class load_result { miss, restored, failed };
+
+    // A miss keeps the live slot. A failed read requires clearing both contexts.
+    load_result load(server_prompt & prompt, const server_tokens & tokens_new,
+                     llama_context * ctx_main, llama_context * ctx_drft, int32_t id_slot);
 
     void update();
 };

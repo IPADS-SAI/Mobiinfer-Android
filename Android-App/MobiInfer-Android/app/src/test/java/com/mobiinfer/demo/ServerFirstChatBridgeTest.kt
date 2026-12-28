@@ -17,6 +17,45 @@ import java.util.concurrent.Executors
 class ServerFirstChatBridgeTest {
 
     @Test
+    fun prefillAllocationDetailsRequireTheTypedFailureAndValidCounts() {
+        val body = """{"code":503,"type":"moe_prefill_allocation_error","layer":0,"group":1,"required_slots":108}"""
+        fun parse(raw: String, status: Int = 503) = ServerFirstChatBridge.parsePrefillAllocationError(
+            LocalServerChatClient.LocalServerHttpException(status, raw),
+        )
+        val expected = ServerFirstChatBridge.Companion.PrefillAllocationError(0, 1, 108)
+        assertEquals(expected, parse(body))
+        val memory = body.dropLast(1) + ""","available_mib":1043,"reserve_mib":1024,"chunk_mib":56}"""
+        assertEquals(expected.copy(availableMiB = 1043, reserveMiB = 1024, chunkMiB = 56), parse(memory))
+        assertEquals(expected, parse("""{"error":$body}"""))
+        assertNull(parse(body, 500))
+        assertNull(parse(body.replace("moe_prefill_allocation_error", "unavailable_error")))
+        assertNull(parse(body.replace("108", "0")))
+        assertNull(parse(body.replace("108", "99999999999")))
+        assertNull(parse("bad json"))
+    }
+
+    @Test
+    fun prefillSafetyFloorCanRetryButBackendAllocationFailuresCannot() {
+        val allocation = """{"code":503,"type":"moe_prefill_allocation_error","layer":0,"group":0,"required_slots":159}"""
+        val floor = allocation.dropLast(1) + ""","available_mib":1051,"reserve_mib":1024,"chunk_mib":44}"""
+        fun recoverable(body: String, code: Int = 503) = ServerFirstChatBridge.isRecoverableClientError(
+            LocalServerChatClient.LocalServerHttpException(code, body),
+        )
+
+        // The error can arrive in the HTTP response body or in an SSE error event.
+        assertTrue(recoverable("""{"error":$floor}"""))
+        assertTrue(recoverable(floor))
+        assertTrue(recoverable(floor.replace("1051", "895")))
+        assertFalse(recoverable(floor.replace("1051", "1068")))
+        assertFalse(recoverable(floor.replace("159", "0")))
+        assertFalse(recoverable(floor.replace("reserve_mib", "other")))
+        assertFalse(recoverable(floor.replace("moe_prefill_allocation_error", "unavailable_error")))
+        assertFalse(recoverable(floor, 500))
+        assertFalse(recoverable(allocation))
+        assertFalse(recoverable("not JSON"))
+    }
+
+    @Test
     fun shouldUseServerFirstEnforcesAllRoutingAndFallbackGuards() {
         // Happy path: NPU MoE, silent/exposed loopback bound, token present, text-only.
         assertTrue(
@@ -107,7 +146,35 @@ class ServerFirstChatBridgeTest {
             )
         )
 
-        // First image turn before deferred mmproj reload -> falls back to JNI once to trigger native vision reload.
+        // Issue #377: First image turn with deferred mmproj registered on server stays on Server-First
+        // so the server's in-place lazy mmproj loader handles it without an 8 GB DMA-BUF reload storm.
+        assertTrue(
+            ServerFirstChatBridge.shouldUseServerFirst(
+                flagEnabled = true,
+                isHexagonNpuMoe = true,
+                loopbackPort = 8080,
+                internalToken = "tok-01",
+                hasBenchmarkRuntimeOverride = false,
+                hasPendingOrHistoryImages = true,
+                visionLoadedOnServer = false,
+                hasDeferredVisionOnServer = true,
+            )
+        )
+
+        // First image turn with NO deferred mmproj registered and vision not loaded -> preserves JNI fallback.
+        assertFalse(
+            ServerFirstChatBridge.shouldUseServerFirst(
+                flagEnabled = true,
+                isHexagonNpuMoe = true,
+                loopbackPort = 8080,
+                internalToken = "tok-01",
+                hasBenchmarkRuntimeOverride = false,
+                hasPendingOrHistoryImages = true,
+                visionLoadedOnServer = false,
+                hasDeferredVisionOnServer = false,
+            )
+        )
+        // Default parameter preserves legacy fallback when hasDeferredVisionOnServer is omitted.
         assertFalse(
             ServerFirstChatBridge.shouldUseServerFirst(
                 flagEnabled = true,
@@ -119,6 +186,227 @@ class ServerFirstChatBridgeTest {
                 visionLoadedOnServer = false,
             )
         )
+
+        // Pending native video prefill must route through native JNI even when
+        // Server-First, visionLoadedOnServer, and hasDeferredVisionOnServer are enabled,
+        // so prefilled video frames are never silently dropped.
+        assertFalse(
+            ServerFirstChatBridge.shouldUseServerFirst(
+                flagEnabled = true,
+                isHexagonNpuMoe = true,
+                loopbackPort = 8080,
+                internalToken = "tok-01",
+                hasBenchmarkRuntimeOverride = false,
+                hasPendingOrHistoryImages = false,
+                visionLoadedOnServer = true,
+                hasDeferredVisionOnServer = true,
+                hasPendingVideoPrefill = true,
+            )
+        )
+        assertTrue(
+            ServerFirstChatBridge.shouldUseServerFirst(
+                flagEnabled = true,
+                isHexagonNpuMoe = true,
+                loopbackPort = 8080,
+                internalToken = "tok-01",
+                hasBenchmarkRuntimeOverride = false,
+                hasPendingOrHistoryImages = false,
+                visionLoadedOnServer = true,
+                hasDeferredVisionOnServer = true,
+                hasPendingVideoPrefill = false,
+            )
+        )
+    }
+
+    @Test
+    fun denseServerFirstOptInGateDefaultsToDirectJniAndRespectsFallbackGuards() {
+        // Default: denseServerFirstEnabled is strictly false.
+        assertFalse(LlamaEngine.denseServerFirstEnabled)
+
+        // Dense model with denseServerFirstEnabled=false stays on Direct JNI even if
+        // native mounted an embedded server (e.g. via debug property).
+        assertFalse(
+            ServerFirstChatBridge.shouldUseServerFirst(
+                flagEnabled = true,
+                isHexagonNpuMoe = false,
+                loopbackPort = 8080,
+                internalToken = "tok-dense",
+                hasBenchmarkRuntimeOverride = false,
+                hasPendingOrHistoryImages = false,
+                visionLoadedOnServer = false,
+                denseServerFirstEnabled = false,
+                isDenseUsingEmbeddedServer = true,
+            )
+        )
+
+        // Debug-property opt-in path (debug.mobiinfer.dense_server_first=1): C++ mounts
+        // MoeRuntime (isDenseUsingEmbeddedServer=true) even when Kotlin's default flag is
+        // false; LlamaEngine forwards denseServerFirstEnabled = flag || isDenseUsingEmbeddedServer
+        // so in-app chat routes through Server-First while serverFirstChatEnabled stays the kill-switch.
+        val propOptInEnabled = LlamaEngine.denseServerFirstEnabled || true
+        assertTrue(
+            ServerFirstChatBridge.shouldUseServerFirst(
+                flagEnabled = true,
+                isHexagonNpuMoe = false,
+                loopbackPort = 43210,
+                internalToken = "tok-dense",
+                hasBenchmarkRuntimeOverride = false,
+                hasPendingOrHistoryImages = false,
+                visionLoadedOnServer = false,
+                denseServerFirstEnabled = propOptInEnabled,
+                isDenseUsingEmbeddedServer = true,
+            )
+        )
+
+        // Flag ON without embedded server mounted -> still falls back to Direct JNI.
+        assertFalse(
+            ServerFirstChatBridge.shouldUseServerFirst(
+                flagEnabled = true,
+                isHexagonNpuMoe = false,
+                loopbackPort = 8080,
+                internalToken = "tok-dense",
+                hasBenchmarkRuntimeOverride = false,
+                hasPendingOrHistoryImages = false,
+                visionLoadedOnServer = false,
+                denseServerFirstEnabled = true,
+                isDenseUsingEmbeddedServer = false,
+            )
+        )
+
+        // Flag ON + embedded server mounted -> routes Dense chat through Server-First.
+        assertTrue(
+            ServerFirstChatBridge.shouldUseServerFirst(
+                flagEnabled = true,
+                isHexagonNpuMoe = false,
+                loopbackPort = 43210,
+                internalToken = "tok-dense",
+                hasBenchmarkRuntimeOverride = false,
+                hasPendingOrHistoryImages = false,
+                visionLoadedOnServer = false,
+                denseServerFirstEnabled = true,
+                isDenseUsingEmbeddedServer = true,
+            )
+        )
+
+        // Dense Server-First with deferred mmproj supports image turns cleanly.
+        assertTrue(
+            ServerFirstChatBridge.shouldUseServerFirst(
+                flagEnabled = true,
+                isHexagonNpuMoe = false,
+                loopbackPort = 43210,
+                internalToken = "tok-dense",
+                hasBenchmarkRuntimeOverride = false,
+                hasPendingOrHistoryImages = true,
+                visionLoadedOnServer = false,
+                hasDeferredVisionOnServer = true,
+                denseServerFirstEnabled = true,
+                isDenseUsingEmbeddedServer = true,
+            )
+        )
+
+        // Dense Server-First still honors global kill-switch, video prefill, and benchmark fallback.
+        assertFalse(
+            ServerFirstChatBridge.shouldUseServerFirst(
+                flagEnabled = false,
+                isHexagonNpuMoe = false,
+                loopbackPort = 43210,
+                internalToken = "tok-dense",
+                hasBenchmarkRuntimeOverride = false,
+                hasPendingOrHistoryImages = false,
+                visionLoadedOnServer = false,
+                denseServerFirstEnabled = true,
+                isDenseUsingEmbeddedServer = true,
+            )
+        )
+        assertFalse(
+            ServerFirstChatBridge.shouldUseServerFirst(
+                flagEnabled = true,
+                isHexagonNpuMoe = false,
+                loopbackPort = 43210,
+                internalToken = "tok-dense",
+                hasBenchmarkRuntimeOverride = false,
+                hasPendingOrHistoryImages = false,
+                visionLoadedOnServer = true,
+                hasDeferredVisionOnServer = true,
+                hasPendingVideoPrefill = true,
+                denseServerFirstEnabled = true,
+                isDenseUsingEmbeddedServer = true,
+            )
+        )
+        assertFalse(
+            ServerFirstChatBridge.shouldUseServerFirst(
+                flagEnabled = true,
+                isHexagonNpuMoe = false,
+                loopbackPort = 43210,
+                internalToken = "tok-dense",
+                hasBenchmarkRuntimeOverride = true,
+                hasPendingOrHistoryImages = false,
+                visionLoadedOnServer = false,
+                denseServerFirstEnabled = true,
+                isDenseUsingEmbeddedServer = true,
+            )
+        )
+    }
+
+    @Test
+    fun samplingOptionsMatchCppSingleSourceDefaultsAcrossTemperatureGrid() {
+        // Greedy temperatures (0.0, negative, -0.0, sub-0.05 snapping to 0.0) -> exact greedy tuple.
+        for (raw in listOf(0.0f, -0.0f, -0.5f, 0.04f)) {
+            val opts = ServerFirstChatBridge.buildSamplingOptions(raw)
+            assertEquals("temp=$raw", 0.0f, opts.temperature!!, 1e-6f)
+            assertEquals("temp=$raw topK", ServerFirstChatBridge.SAMPLING_GREEDY_TOP_K, opts.topK)
+            assertEquals("temp=$raw topP", ServerFirstChatBridge.SAMPLING_GREEDY_TOP_P, opts.topP!!, 1e-6f)
+            assertEquals(
+                "temp=$raw repeatPenalty",
+                ServerFirstChatBridge.SAMPLING_GREEDY_REPEAT_PENALTY,
+                opts.repeatPenalty!!,
+                1e-6f,
+            )
+            assertEquals("temp=$raw seed", ServerFirstChatBridge.SAMPLING_DEFAULT_SEED, opts.seed)
+        }
+
+        // Non-finite temperatures fall back to default 0.6 interactive tuple.
+        for (raw in listOf(Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY)) {
+            val opts = ServerFirstChatBridge.buildSamplingOptions(raw)
+            assertEquals("temp=$raw", SamplingTemperature.DEFAULT, opts.temperature!!, 1e-6f)
+            assertEquals("temp=$raw topK", ServerFirstChatBridge.SAMPLING_INTERACTIVE_TOP_K, opts.topK)
+            assertEquals("temp=$raw topP", ServerFirstChatBridge.SAMPLING_INTERACTIVE_TOP_P, opts.topP!!, 1e-6f)
+            assertEquals(
+                "temp=$raw repeatPenalty",
+                ServerFirstChatBridge.SAMPLING_INTERACTIVE_REPEAT_PENALTY,
+                opts.repeatPenalty!!,
+                1e-6f,
+            )
+            assertEquals("temp=$raw seed", ServerFirstChatBridge.SAMPLING_DEFAULT_SEED, opts.seed)
+        }
+
+        // Interactive temperatures snap onto the 0.1 grid clamped to [0.1, 1.5].
+        val expectedGrid = listOf(
+            0.06f to 0.1f,
+            0.64f to 0.6f,
+            0.66f to 0.7f,
+            1.5f to 1.5f,
+            2.4f to 1.5f,
+        )
+        for ((raw, expectedTemp) in expectedGrid) {
+            val opts = ServerFirstChatBridge.buildSamplingOptions(raw)
+            assertEquals("temp=$raw", expectedTemp, opts.temperature!!, 1e-6f)
+            assertEquals(40, opts.topK)
+            assertEquals(0.95f, opts.topP!!, 1e-6f)
+            assertEquals(1.1f, opts.repeatPenalty!!, 1e-6f)
+            assertEquals(42L, opts.seed)
+        }
+    }
+
+    @Test
+    fun ordinaryChatOmitsSystemAndFixesSeed() {
+        val bridge = ServerFirstChatBridge()
+        bridge.setSystemPrompt("")
+        val (request, _) = bridge.buildTurnRequest("qwen4-35b-a3b-q2k", "Hello", 256, false, 0.6f)
+        val payload = LocalServerChatClient.serializeChatRequest(request)
+        assertTrue(request.messages.single() is LocalServerChatClient.ChatMessage.User)
+        assertTrue(payload.contains("\"seed\":42"))
+        assertFalse(payload.contains("\"role\":\"system\""))
     }
 
     @Test
@@ -158,7 +446,7 @@ class ServerFirstChatBridgeTest {
         assertEquals(40, req2.sampling.topK)
         assertEquals(0.95f, req2.sampling.topP!!, 1e-6f)
         assertEquals(1.1f, req2.sampling.repeatPenalty!!, 1e-6f)
-        assertNull(req2.sampling.seed)
+        assertEquals(42L, req2.sampling.seed)
         assertEquals(true, req2.enableThinking)
 
         // Turn 2's messages[] prefix must be byte-identical to Turn 1's messages[].
@@ -252,6 +540,7 @@ class ServerFirstChatBridgeTest {
         val completed = LocalServerChatClient.StreamEvent.Completed(
             finishReason = "length",
             timings = LocalServerChatClient.ServerTimings(
+                cacheN = 2048,
                 promptN = 512,
                 promptMs = 250.0,
                 predictedN = 64,
@@ -261,6 +550,8 @@ class ServerFirstChatBridgeTest {
         )
         val metrics = ServerFirstChatBridge.toPerformanceMetrics(completed)
         assertEquals(512, metrics.prefillTokens)
+        assertEquals(2048, metrics.cachedTokens)
+        assertEquals(2560, metrics.promptTokensTotal)
         assertEquals(2048.0, metrics.prefillRate!!, 1e-3)
         assertEquals(64, metrics.decodeTokens)
         assertEquals(32.0, metrics.decodeRate!!, 1e-3)
@@ -418,5 +709,327 @@ class ServerFirstChatBridgeTest {
             )
         )
         assertFalse(ServerFirstChatBridge.isRecoverableClientError(IOException("broken pipe")))
+    }
+
+    @Test
+    fun resolveChatMaxTokensPreservesExplicitOverridesAndScalesWithContext() {
+        // Explicit callers (benchmarks, title generation) keep their exact cap.
+        assertEquals(128, ServerFirstChatBridge.resolveChatMaxTokens(1_048_576, explicitPredictLength = 128))
+        assertEquals(160, ServerFirstChatBridge.resolveChatMaxTokens(4_096, explicitPredictLength = 160))
+        assertEquals(512, ServerFirstChatBridge.resolveChatMaxTokens(131_072, explicitPredictLength = 512))
+
+        // Interactive chat turns can fill the full active context window (no half-context cap).
+        assertEquals(256, ServerFirstChatBridge.resolveChatMaxTokens(128))
+        assertEquals(256, ServerFirstChatBridge.resolveChatMaxTokens(256))
+        assertEquals(1_024, ServerFirstChatBridge.resolveChatMaxTokens(1_024))
+        assertEquals(2_048, ServerFirstChatBridge.resolveChatMaxTokens(2_048))
+        assertEquals(4_096, ServerFirstChatBridge.resolveChatMaxTokens(4_096))
+        assertEquals(8_192, ServerFirstChatBridge.resolveChatMaxTokens(8_192))
+        assertEquals(16_384, ServerFirstChatBridge.resolveChatMaxTokens(16_384))
+        assertEquals(32_768, ServerFirstChatBridge.resolveChatMaxTokens(32_768))
+        assertEquals(131_072, ServerFirstChatBridge.resolveChatMaxTokens(131_072))
+        assertEquals(1_048_576, ServerFirstChatBridge.resolveChatMaxTokens(1_048_576))
+        assertEquals(1_048_576, ServerFirstChatBridge.resolveChatMaxTokens(1_048_576, explicitPredictLength = -1))
+        assertEquals(LlamaEngine.DEFAULT_PREDICT_LENGTH, ServerFirstChatBridge.resolveChatMaxTokens(0))
+    }
+
+    @Test
+    fun toPerformanceMetricsDistinguishesOutputTokenLimitFromContextLimit() {
+        // 1. Normal EOS stop -> NONE.
+        val stopped = LocalServerChatClient.StreamEvent.Completed(
+            finishReason = "stop",
+            timings = LocalServerChatClient.ServerTimings(promptN = 128, promptMs = 50.0, predictedN = 256, predictedMs = 4000.0),
+            usage = LocalServerChatClient.ServerUsage(promptTokens = 128, completionTokens = 256, totalTokens = 384),
+        )
+        val stoppedMetrics = ServerFirstChatBridge.toPerformanceMetrics(stopped, requestedMaxTokens = 16_384, contextLimit = 1_048_576)
+        assertEquals(TruncationReason.NONE, stoppedMetrics.truncationReason)
+        assertFalse(stoppedMetrics.truncated)
+        assertFalse(stoppedMetrics.contextTruncated)
+
+        // 2. Hit per-turn max_tokens (1024/1024) on 1M context -> OUTPUT_TOKEN_LIMIT, NOT CONTEXT_LIMIT!
+        val outputCap1024 = LocalServerChatClient.StreamEvent.Completed(
+            finishReason = "length",
+            timings = LocalServerChatClient.ServerTimings(promptN = 80, promptMs = 30.0, predictedN = 1024, predictedMs = 25_000.0),
+            usage = LocalServerChatClient.ServerUsage(promptTokens = 80, completionTokens = 1024, totalTokens = 1104),
+        )
+        val outputCapMetrics = ServerFirstChatBridge.toPerformanceMetrics(
+            outputCap1024,
+            requestedMaxTokens = 1024,
+            contextLimit = 1_048_576,
+        )
+        assertEquals(TruncationReason.OUTPUT_TOKEN_LIMIT, outputCapMetrics.truncationReason)
+        assertTrue(outputCapMetrics.truncated)
+        assertFalse(outputCapMetrics.contextTruncated)
+
+        // 3. Hit scaled 16384 per-turn cap on 1M context -> OUTPUT_TOKEN_LIMIT.
+        val outputCap16k = LocalServerChatClient.StreamEvent.Completed(
+            finishReason = "length",
+            timings = LocalServerChatClient.ServerTimings(promptN = 500, promptMs = 100.0, predictedN = 16_384, predictedMs = 400_000.0),
+            usage = LocalServerChatClient.ServerUsage(promptTokens = 500, completionTokens = 16_384, totalTokens = 16_884),
+        )
+        val outputCap16kMetrics = ServerFirstChatBridge.toPerformanceMetrics(
+            outputCap16k,
+            requestedMaxTokens = 16_384,
+            contextLimit = 1_048_576,
+        )
+        assertEquals(TruncationReason.OUTPUT_TOKEN_LIMIT, outputCap16kMetrics.truncationReason)
+        assertFalse(outputCap16kMetrics.contextTruncated)
+
+        // 4. Multi-turn cached prompt filling context window (usage.totalTokens >= ctx - 32) -> CONTEXT_LIMIT.
+        val trueCtxHit = LocalServerChatClient.StreamEvent.Completed(
+            finishReason = "length",
+            timings = LocalServerChatClient.ServerTimings(promptN = 40, promptMs = 20.0, predictedN = 250, predictedMs = 6000.0),
+            usage = LocalServerChatClient.ServerUsage(promptTokens = 3820, completionTokens = 250, totalTokens = 4070),
+        )
+        val trueCtxMetrics = ServerFirstChatBridge.toPerformanceMetrics(
+            trueCtxHit,
+            requestedMaxTokens = 2048,
+            contextLimit = 4096,
+        )
+        assertEquals(TruncationReason.CONTEXT_LIMIT, trueCtxMetrics.truncationReason)
+        assertTrue(trueCtxMetrics.truncated)
+        assertTrue(trueCtxMetrics.contextTruncated)
+        assertEquals(4070, trueCtxMetrics.totalContextTokens)
+        assertEquals(4096, trueCtxMetrics.contextLimit)
+
+        // 5. finish_reason="length" stopping well below requestedMaxTokens -> conservative CONTEXT_LIMIT fallback.
+        val earlyCtxStop = LocalServerChatClient.StreamEvent.Completed(
+            finishReason = "length",
+            timings = LocalServerChatClient.ServerTimings(promptN = 100, promptMs = 40.0, predictedN = 200, predictedMs = 5000.0),
+        )
+        val earlyCtxMetrics = ServerFirstChatBridge.toPerformanceMetrics(
+            earlyCtxStop,
+            requestedMaxTokens = 16_384,
+            contextLimit = 131_072,
+        )
+        assertEquals(TruncationReason.CONTEXT_LIMIT, earlyCtxMetrics.truncationReason)
+        assertTrue(earlyCtxMetrics.contextTruncated)
+    }
+
+    @Test
+    fun needsContextSizeReloadDetectsDivergentLoadedContext() {
+        assertFalse(ServerFirstChatBridge.needsContextSizeReload(false, 4096, 1_048_576))
+        assertFalse(ServerFirstChatBridge.needsContextSizeReload(true, null, 1_048_576))
+        assertFalse(ServerFirstChatBridge.needsContextSizeReload(true, 0, 1_048_576))
+        assertFalse(ServerFirstChatBridge.needsContextSizeReload(true, 1_048_576, 1_048_576))
+        assertTrue(ServerFirstChatBridge.needsContextSizeReload(true, 4096, 1_048_576))
+        assertTrue(ServerFirstChatBridge.needsContextSizeReload(true, 131_072, 16_384))
+
+        // Native clamped 128K -> 32K on low_vmem (or runtime.json override): must NOT infinite-reload
+        // while desired stays at 128K or is explicitly lowered to 32K, and MUST reload if changed to 16K.
+        assertFalse(
+            ServerFirstChatBridge.needsContextSizeReload(
+                isModelReady = true,
+                loadedContextSize = 32_768,
+                desiredContextSize = 131_072,
+                loadedRequestedContextSize = 131_072,
+            )
+        )
+        assertFalse(
+            ServerFirstChatBridge.needsContextSizeReload(
+                isModelReady = true,
+                loadedContextSize = 32_768,
+                desiredContextSize = 32_768,
+                loadedRequestedContextSize = 131_072,
+            )
+        )
+        assertTrue(
+            ServerFirstChatBridge.needsContextSizeReload(
+                isModelReady = true,
+                loadedContextSize = 32_768,
+                desiredContextSize = 16_384,
+                loadedRequestedContextSize = 131_072,
+            )
+        )
+        assertFalse(
+            ServerFirstChatBridge.needsRuntimeConfigReload(
+                isModelReady = true,
+                loadedContextSize = 32_768,
+                desiredContextSize = 131_072,
+                loadedElasticResize = true,
+                desiredElasticResize = true,
+                loadedMemoryBudgetMb = 10_200,
+                desiredMemoryBudgetMb = 10_200,
+                loadedRequestedContextSize = 131_072,
+            )
+        )
+    }
+
+    @Test
+    fun needsRuntimeConfigReloadDetectsElasticAndBudgetDivergence() {
+        // Model not ready or unloaded metadata -> false.
+        assertFalse(
+            ServerFirstChatBridge.needsRuntimeConfigReload(
+                isModelReady = false,
+                loadedContextSize = 4096,
+                desiredContextSize = 8192,
+                loadedElasticResize = true,
+                desiredElasticResize = false,
+                loadedMemoryBudgetMb = 12400,
+                desiredMemoryBudgetMb = 8000,
+            )
+        )
+        assertFalse(
+            ServerFirstChatBridge.needsRuntimeConfigReload(
+                isModelReady = true,
+                loadedContextSize = null,
+                desiredContextSize = 4096,
+                loadedElasticResize = null,
+                desiredElasticResize = true,
+                loadedMemoryBudgetMb = null,
+                desiredMemoryBudgetMb = 12400,
+            )
+        )
+        // Exact match -> no reload.
+        assertFalse(
+            ServerFirstChatBridge.needsRuntimeConfigReload(
+                isModelReady = true,
+                loadedContextSize = 4096,
+                desiredContextSize = 4096,
+                loadedElasticResize = true,
+                desiredElasticResize = true,
+                loadedMemoryBudgetMb = 12400,
+                desiredMemoryBudgetMb = 12400,
+            )
+        )
+        // Toggling elastic resize triggers reload even if budget happened to match (e.g. 12 GB device).
+        assertTrue(
+            ServerFirstChatBridge.needsRuntimeConfigReload(
+                isModelReady = true,
+                loadedContextSize = 4096,
+                desiredContextSize = 4096,
+                loadedElasticResize = true,
+                desiredElasticResize = false,
+                loadedMemoryBudgetMb = 8900,
+                desiredMemoryBudgetMb = 8900,
+            )
+        )
+        // Changing static memory budget triggers reload.
+        assertTrue(
+            ServerFirstChatBridge.needsRuntimeConfigReload(
+                isModelReady = true,
+                loadedContextSize = 4096,
+                desiredContextSize = 4096,
+                loadedElasticResize = false,
+                desiredElasticResize = false,
+                loadedMemoryBudgetMb = 10200,
+                desiredMemoryBudgetMb = 6000,
+            )
+        )
+    }
+
+    @Test
+    fun contextOverflowErrorClassificationAndDetailExtraction() {
+        // 1. Pre-prefill HTTP 400 exceed_context_size_error with structured n_prompt_tokens / n_ctx.
+        val body400 = """{"error":{"code":400,"message":"request (22410 tokens) exceeds the available context size (16384 tokens), try increasing it","type":"exceed_context_size_error","n_prompt_tokens":22410,"n_ctx":16384}}"""
+        val ex400 = LocalServerChatClient.LocalServerHttpException(400, body400)
+        assertTrue(ServerFirstChatBridge.isContextOverflowError(ex400))
+        assertTrue(ServerFirstChatBridge.isRecoverableClientError(ex400))
+        val details400 = ServerFirstChatBridge.parseContextOverflowDetails(ex400)
+        assertEquals(22_410, details400?.promptTokens)
+        assertEquals(16_384, details400?.contextLimit)
+
+        // 2. Mid-stream context exhaustion even if an older server reports status 500 must still
+        //    be classified as recoverable so LlamaEngine stays ModelReady (never wedges subsequent sends).
+        val body500Ctx = """{"error":{"code":500,"message":"Context size has been exceeded.","type":"server_error"}}"""
+        val ex500Ctx = LocalServerChatClient.LocalServerHttpException(500, body500Ctx)
+        assertTrue(ServerFirstChatBridge.isContextOverflowError(ex500Ctx))
+        assertTrue(ServerFirstChatBridge.isRecoverableClientError(ex500Ctx))
+
+        // 3. Unrelated 500 server error (including one incidentally mentioning "context size")
+        //    must NOT be misclassified as a recoverable context overflow.
+        val ex500Other = LocalServerChatClient.LocalServerHttpException(500, "internal worker crash")
+        assertFalse(ServerFirstChatBridge.isContextOverflowError(ex500Other))
+        assertFalse(ServerFirstChatBridge.isRecoverableClientError(ex500Other))
+
+        val ex500InitCtx = LocalServerChatClient.LocalServerHttpException(500, "failed to initialize context size")
+        assertFalse(ServerFirstChatBridge.isContextOverflowError(ex500InitCtx))
+        assertFalse(ServerFirstChatBridge.isRecoverableClientError(ex500InitCtx))
+    }
+
+    @Test
+    fun failedOverflowTurnDoesNotCorruptBridgeHistoryAndContinueSucceeds() {
+        val bridge = ServerFirstChatBridge()
+        bridge.setSystemPrompt("You are helpful.")
+
+        // Turn 1 succeeds and commits.
+        val (_, u1) = bridge.buildTurnRequest(
+            modelId = "qwen4-35b-a3b-q2k",
+            userText = "Describe this screenshot.",
+            maxTokens = 16_384,
+            enableThinking = true,
+            temperature = 0.6f,
+        )
+        bridge.commitTurn(u1, "<think>looking</think>It shows a menu.")
+
+        // Turn 2 builds a huge prompt that fails with context overflow (never committed).
+        val (hugeReq, _) = bridge.buildTurnRequest(
+            modelId = "qwen4-35b-a3b-q2k",
+            userText = "A".repeat(90_000) + " 总结",
+            maxTokens = 16_384,
+            enableThinking = true,
+            temperature = 0.6f,
+        )
+        assertEquals(4, hugeReq.messages.size) // [system, u1, a1, huge]
+
+        // Turn 3 ("继续") immediately after failed Turn 2 must NOT contain the failed huge message.
+        val (contReq, u3) = bridge.buildTurnRequest(
+            modelId = "qwen4-35b-a3b-q2k",
+            userText = "继续",
+            maxTokens = 16_384,
+            enableThinking = true,
+            temperature = 0.6f,
+        )
+        assertEquals(4, contReq.messages.size) // [system, u1, a1, "继续"]
+        val lastUser = contReq.messages.last() as LocalServerChatClient.ChatMessage.User
+        assertEquals("继续", lastUser.text)
+        bridge.commitTurn(u3, "Sure, continuing.")
+        assertTrue(bridge.hasCommittedTurns())
+    }
+
+    @Test
+    fun conversationStoreToHistoryTurnsSkipsExcludedFailedOverflowTurn() {
+        // Covers both zero-token overflow rejection AND mid-stream overflow with non-empty
+        // partial AiMessage text: neither the excluded UserMessage nor its paired partial
+        // AiMessage may leak into toHistoryTurns() or create consecutive assistant turns.
+        val msgs = listOf(
+            ChatMessage.UserMessage(id = 1L, text = "Hello"),
+            ChatMessage.AiMessage(id = 2L, text = "Hi there"),
+            ChatMessage.UserMessage(id = 3L, text = "Huge overflow document", excludeFromHistory = true),
+            ChatMessage.AiMessage(id = 4L, text = "", status = "Context limit exceeded"),
+            ChatMessage.UserMessage(id = 5L, text = "Mid-stream overflow prompt", excludeFromHistory = true),
+            ChatMessage.AiMessage(id = 6L, text = "Partial stale reply before overflow", status = "Context limit exceeded"),
+            ChatMessage.UserMessage(id = 7L, text = "继续"),
+            ChatMessage.AiMessage(id = 8L, text = "Continuing cleanly."),
+        )
+        val turns = ConversationStore.toHistoryTurns(msgs)
+        assertEquals(4, turns.size)
+        assertEquals("user", turns[0].role)
+        assertEquals("Hello", turns[0].text)
+        assertEquals("assistant", turns[1].role)
+        assertEquals("Hi there", turns[1].text)
+        assertEquals("user", turns[2].role)
+        assertEquals("继续", turns[2].text)
+        assertEquals("assistant", turns[3].role)
+        assertEquals("Continuing cleanly.", turns[3].text)
+    }
+
+    @Test
+    fun streamChunkFormatterEmitsStructuredToolCallsEvenWhenProseMentionsToolCallTag() {
+        val formatter = ServerFirstChatBridge.StreamChunkFormatter()
+        formatter.onContentDelta("Note: do not print literal <tool_call> prose; calling search now.")
+        val tc = LocalServerChatClient.ToolCall(
+            id = "call_ws_1",
+            name = "web_search",
+            arguments = """{"query":"kotlin 2.1"}""",
+        )
+        val tail = formatter.onCompleted(listOf(tc))
+        assertTrue("Structured tool call must NOT be suppressed by literal prose mention", tail.contains("\"web_search\""))
+
+        // Conversely, when rawContent ALREADY contains a valid parsed <tool_call>, do NOT duplicate it.
+        val dedupFormatter = ServerFirstChatBridge.StreamChunkFormatter()
+        dedupFormatter.onContentDelta("""<tool_call>{"name":"web_search","arguments":{"query":"kotlin 2.1"}}</tool_call>""")
+        val dedupTail = dedupFormatter.onCompleted(listOf(tc))
+        assertEquals("", dedupTail)
     }
 }

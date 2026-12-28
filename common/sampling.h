@@ -63,6 +63,11 @@ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl);
 // if grammar_first is true, the grammar is applied before the samplers (slower)
 // useful in cases where all the resulting candidates (not just the sampled one) must fit the grammar
 //
+// Returns true iff this sampler is strictly pure greedy with no grammar,
+// no reasoning budget, and no requested top-N logprobs (n_probs == 0),
+// so per-batch device-side greedy argmax can safely bypass full-vocab logits D2H.
+bool common_sampler_is_greedy_argmax_eligible(const struct common_sampler * gsmpl);
+
 llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first = false);
 
 // generalized version of common_sampler_sample

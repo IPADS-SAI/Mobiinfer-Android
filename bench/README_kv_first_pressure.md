@@ -51,7 +51,7 @@ python3 bench/kv_first_pressure_bench.py ufs-bench \
 Reuses PR #27 synthetic foreground workloads (`bench/coexistence/templates/01_browser_burst.csv` and `04_heavy_3d_game.csv`):
 - **Scenario 1 (`16K` Active Decode + Moderate Pressure)**: `TRIM_MEMORY_RUNNING_MODERATE` + `01_browser_burst`.
 - **Scenario 2 (`32K` Long Context + Heavy Pressure)**: `TRIM_MEMORY_RUNNING_CRITICAL` + `04_heavy_3d_game`, checking 0 LMKD kills and tier degradation order.
-- **Scenario 3 (`32K` Background Cold Offload + Foreground Restore Path-A)**: `TRIM_MEMORY_UI_HIDDEN` instant PSS release, offload save/reload latency, foreground resume TTFT, and Turn 2 Greedy SHA-256 lossless match.
+- **Scenario 3 (`32K` Background Cold Offload + Foreground Restore Path-A)**: After `TRIM_MEMORY_UI_HIDDEN`, the bench waits for idle eviction across the five-second debounce. It checks for a save followed by a restore in the original process and compares nonempty replies on both turns against a foreground run. A first-turn mismatch makes the restore comparison inconclusive. Failed checks return a nonzero exit status after writing the reports.
 - **Scenario 4 (`10×` `NORMAL ↔ CRITICAL` Oscillation Stress)**: Zero crashes, PSS drift/leak check, and full post-oscillation decode speed recovery.
 
 ```bash

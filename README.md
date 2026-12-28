@@ -5,10 +5,11 @@
   MobiInfer · Android
 </h1>
 
+<a href="https://trendshift.io/repositories/314691?utm_source=repository-badge&amp;utm_medium=badge&amp;utm_campaign=badge-repository-314691" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/repositories/314691" alt="IPADS-SAI/Mobiinfer-Android | Trendshift" width="250" height="55"/></a>
 
 **在手机上本地运行 35B 级 MoE 大模型**
 
-[![Release](https://img.shields.io/badge/release-v0.5.7-blue)](https://github.com/IPADS-SAI/Mobiinfer-Android/releases)
+[![Release](https://img.shields.io/badge/release-v0.5.13-blue)](https://github.com/IPADS-SAI/Mobiinfer-Android/releases)
 [![Platform](https://img.shields.io/badge/platform-Android%20%7C%20Snapdragon%20%26%20Universal-3DDC84)](#)
 [![Backend](https://img.shields.io/badge/backend-Hexagon%20NPU%20%7C%20Vulkan%20GPU%20%7C%20CPU-blue)](#)
 [![Base](https://img.shields.io/badge/built%20on-llama.cpp--omni-orange)](#)
@@ -16,26 +17,29 @@
 
 中文 | [English](README_EN.md)
 
+
 </div>
 
 ---
 
 ## 最新动态
 
-- [2026.12.17] 🚀 发布 **MobiInfer-Android v0.5.7**：
-  - **Qwen4-35B-A3B 实测性能全面跃升（`O_DIRECT=1`）**：骁龙 8 Elite Gen 6（Hexagon v85）`Q2_K` 长上下文 Prefill 最高达 **767.8 tok/s**（`pp4096`）、`Q3_K Compact` Prefill **606.0 tok/s** / 交互投机 **58.1 tok/s**、`Q4_0` Prefill **417.7 tok/s** / 交互投机 **43.3 tok/s**，128K `Q8_0` KV `pp8192 = 626.2 tok/s` / `pp16384 = 570.6 tok/s`；骁龙 8 Elite Gen 5（Hexagon v81）`Q2_K` 交互投机最高 **76.7 tok/s**（`pp4096 = 509.3 tok/s`）、`Q3_K` 交互投机 **52.6 tok/s**、`Q4_0` 交互投机 **38.6 tok/s**，128K `Q8_0` KV `pp8192 = 511.5 tok/s`（剩余 9.0 GiB 内存）
-  - **2.5 GiB 磁盘 KV 快照与多轮加速**：长上下文会话恢复提速 **3.5×–10.5×**；多轮对话剥离 `<think>` 后保持 **100% 前缀缓存复用**
-  - **本地 API 与 App 体验全面加固**：修复本地 API 开启思考模式流式请求崩溃并新增服务端思考模式开关；新增已停用旧模型（如 `Q4_K`）可见/空间回收与残留模型目录一键清理；支持系统语言自动识别（中/英）、全球多镜像并发测速 OTA 自动回退、一键导出 Markdown 对话与脱敏诊断报告
+- [2026.12.27] 🚀 发布 **MobiInfer-Android v0.5.13**：上线 Qwen4 自研 **H-Quant 五档精度**与 **DFlashSpine** 投机解码，全面优化内存回收与稳定性。
+- [2026.12.25] 🚀 发布 **MobiInfer-Android v0.5.12**：新增折叠屏/大屏适配、看图预热与高清 OCR 切换、Krea 2 文生图与独立生图 API；改用 FastRPC 动态识别 Hexagon NPU 架构，新增 `IQ{2,3,5}_NL_G16` 量化并让 `IQ4_NL` 追平 `Q4_0`，大幅加固全机型稳定性。
+- [2026.12.20] 🔥 发布 **MobiInfer-Android v0.5.9**：新增**无限制**模式与 **MiniCPM5-15B-A2.5B** 支持，骁龙 8 Elite Gen 5 Decode 最高 **100+ tok/s**。
+- [2026.12.17] 🚀 发布 **MobiInfer-Android v0.5.7**：骁龙 8 Elite Gen 6 `Q2_K` 长上下文 Prefill 最高达 **767.8 tok/s**；骁龙 8 Elite Gen 5 Decode 最高达 **76.7 tok/s**（`Q2_K`）、**52.6 tok/s**（`Q3_K`）、**38.6 tok/s**（`Q4_0`）。
+- [2026.12.04] 🔥 **Day-0 适配 Qwen4-35B-A3B**，可在 App 内下载模型并使用 Hexagon NPU 本地推理。
+
+<details>
+<summary>更多历史版本与里程碑（v0.5.11 / v0.4.x 及更早）</summary>
+
+- [2026.12.23] 🚀 发布 **MobiInfer-Android v0.5.11**：长上下文全面提速（Hexagon FA/QSA/GDN 融合、无损 SWA、自适应投机解码与 Q8_0 KV 自动切换），修复长上下文与多模态恢复问题。
+- [2026.12.21] 🚀 发布 **MobiInfer-Android v0.5.10**：新增手机多模态LLM API服务，新增闪退日志上传和 HTP 失败降级保护，修复输出过长截断bug。
 - [2026.12.16] 🚀 **Qwen4-35B-A3B 全面提速**：**Q2_K 量化版本 Decode 速度最高可达 60+ tok/s，支持 1K–10K 长上下文 Prefill 速度达 500+ tok/s**
 - [2026.12.11] 🌍 全平台 Android 后端与 Qwen4 DFlash2 草稿升级
 - [2026.12.10] 🚀 发布 **MobiInfer-Android v0.4.9**：Qwen4-35B-A3B（Q2_K）成为默认主线模型，骁龙 8 Elite Gen5 解码达 34.1 tok/s、长上下文 Prefill 达 253–509 tok/s；新增**弹性专家缓存**与**自适应 DMA 防掉帧**；Qwen3.5-35B-A3B（Q2_K imatrix）解码提升至 **29.8 tok/s**
-- [2026.12.04] 🔥 **Day-0 适配 Qwen4-35B-A3B**，可在 App 内下载模型并使用 Hexagon NPU 本地推理
 - [2026.11.24] 📦 发布 **MobiInfer-Android v0.4.7**，Qwen3.5-35B-A3B 三档精度可选，最小 15.1 GB
 - [2026.11.23] 🚀 发布 **MobiInfer-Android v0.4.6**，Q2 tiled 专家包让 35B-A3B 解码达到 31.1 tok/s
-
-
-<details>
-<summary>更早的更新</summary>
 - [2026.11.11] 🚀 发布 **MobiInfer-Android v0.4.5**，MiniCPM-V 4.7 解码 23.3 tok/s，可与其他 App 并行推理
 - [2026.11.02] 🎨 支持 **MOSS-Image 端侧文生图**，9B TE + fp16 5B DiT 在 Hexagon NPU 上运行
 - [2026.10.29] 🛠️ 发布 **MobiInfer-Android v0.3.1-alpha**，改进 Hexagon 内存布局与加载超时处理，补充 v73 skel，并增强映射失败和调试日志诊断。
@@ -49,22 +53,32 @@
 
 ## 介绍
 
-> 骁龙手机用 Hexagon NPU 跑 35B-A3B 级 MoE；
+> 用骁龙手机 Hexagon NPU 跑 35B-A3B 级 MoE；
 
 MobiInfer-Android 引入完整的 **Qualcomm Hexagon NPU 后端**，在骁龙手机上打通**端侧大 MoE 模型**完整路径（专家预取调度、DFlash2 / DSpark 投机采样与**弹性专家缓存**）
 
 仓库提供[Android 应用安装包](https://github.com/IPADS-SAI/Mobiinfer-Android/releases)和源码（`Android-App/`），安装后即可在手机上直接使用。
 
 **支持的设备**
-目前支持搭载 骁龙8 Elite、骁龙8 Elite Gen5 和 骁龙8 Elite Gen 6 （第四代至第六代骁龙芯片）的安卓手机
+
+- **骁龙 Hexagon NPU** 支持骁龙 8 Elite、8 Elite Gen 5 和 8 Elite Gen 6。下方的 NPU 跑分仅适用于相应设备。
+- **联发科天玑（实验性）** 使用标准 GGUF。应用识别到联发科设备后会跳过 Hexagon 探测，根据设备和模型选择 Vulkan GPU 或 CPU。目前未接入 NeuroPilot，尚无 MT6991 的性能和稳定性保证。
 
 <table align="center">
   <tr>
     <td align="center" valign="top">
-      <video src="https://github.com/user-attachments/assets/87e9afdc-ce84-453c-9264-64083ccab243" width="180" controls muted loop playsinline></video>
+      <video src="https://github.com/user-attachments/assets/a480de5e-ef97-4c89-9f45-7c6cbf2c29e1" width="180" controls muted loop playsinline></video>
     </td>
     <td align="center" valign="top">
-      <video src="https://github.com/user-attachments/assets/711f3ebf-db47-4ca6-a31e-25097cb633fa" width="180" controls muted loop playsinline></video>
+      <video src="https://github.com/user-attachments/assets/03cb02a2-f94d-418e-ae91-20e0b6da3f31" width="180" controls muted loop playsinline></video>
+    </td>
+  </tr>
+</table>
+
+<table align="center">
+  <tr>
+    <td align="center" valign="top">
+        <video src="https://github.com/user-attachments/assets/da65ec01-2c91-4e8c-ab42-48664abcd0fa" width="180" controls muted loop playsinline></video>
     </td>
   </tr>
 </table>
@@ -108,9 +122,8 @@ MobiInfer-Android 引入完整的 **Qualcomm Hexagon NPU 后端**，在骁龙手
 
 | 模型 / Model | 规模 / Scale | 权重大小 | 说明 / Notes |
 |---|---|---|---|
-| **[Qwen4-35B-A3B](https://www.modelscope.cn/models/fengerhu1/Qwen4-35B-A3B-gguf-hexagon-q2k)**（[Q3_K Compact](https://www.modelscope.cn/models/fengerhu1/Qwen4-35B-A3B-gguf-hexagon-q3k-compact) / [Q4_0](https://www.modelscope.cn/models/fengerhu1/Qwen4-35B-A3B-gguf-hexagon-q4_0) / [标准 GGUF](https://www.modelscope.cn/models/fengerhu1/Qwen4-35B-A3B-gguf-q2k)） | 35B 总参 / 3B 激活 | ~25.0G / ~28.4G / ~32.8G（标准 ~23.8G） | 骁龙默认主线模型，Q2_K（Fast-LES-Q4_0 默认）/ Q3_K Compact / Q4_0，40 层 tiled 专家 + 通用重对齐 DFlash2 Q4_0 草稿 + LES，支持 128K 上下文；非骁龙自动切换 Q2_K 标准 GGUF |
-| **[Qwen3.5-35B-A3B](https://www.modelscope.cn/models/fengerhu1/Qwen3.5-35B-A3B-gguf-hexagon-q2k)**（[标准 GGUF](https://www.modelscope.cn/models/fengerhu1/Qwen3.5-35B-A3B-gguf-q2k)） | 35B 总参 / 3B 激活 | ~14.9G / ~20.2G / ~24.9G（标准 ~13.2G） | 视觉 + 文本，Q2_K / Q3_K_M / Q4_K_M（imatrix），LES + DSpark（Q4_0）；非骁龙自动切换标准 GGUF |
-| **[MiniCPM-V 4.7 35B-A3B](https://www.modelscope.cn/models/fengerhu1/MiniCPM-V-4.7-35B-A3B-gguf-hexagon)** | 35B 总参 / 3B 激活 | ~12.1G / ~19.3G | 多模态（视觉 + 文本），Q2_K（纯文本）/ Q3，LES + DSpark |
+| **Qwen4-35B-A3B**（[Q2_K](https://www.modelscope.cn/models/fengerhu1/Qwen4-35B-A3B-gguf-hexagon-q2k) / [Q3_K Compact](https://www.modelscope.cn/models/fengerhu1/Qwen4-35B-A3B-gguf-hexagon-q3k-compact) / [Q4_0](https://www.modelscope.cn/models/fengerhu1/Qwen4-35B-A3B-gguf-hexagon-q4_0)） | 35B 总参 / 3B 激活 | ~25.0G / ~28.4G / ~32.8G | 默认主线模型， 支持1M 上下文，Dflash2 |
+| **Qwen3.5-35B-A3B**（[Q2_K](https://modelscope.cn/models/fengerhu1/Qwen3.5-35B-A3B-gguf-hexagon-q2k) / [Q3_K_M](https://modelscope.cn/models/fengerhu1/Qwen3.5-35B-A3B-gguf-hexagon-q3km) / [Q4_K_M](https://modelscope.cn/models/fengerhu1/Qwen3.5-35B-A3B-gguf-hexagon)） | 35B 总参 / 3B 激活 | ~14.9 GB / ~20.2 GB / ~24.9 GB | 视觉 + 文本，LES + DSpark（Q4_0） |
 | **[Qwen3-30B-A3B](https://www.modelscope.cn/models/fengerhu1/Qwen3-30B-A3B-gguf-hexagon)** | 30B 总参 / 3B 激活 | ~20.3G | 文本，LES + 外置专家 |
 | **[Sage-A1.5 35B-A3B](https://www.modelscope.cn/models/fengerhu1/Sage-A1.5-gguf-hexagon)** | 35B 总参 / 3B 激活 | ~24.9G | 视觉 + 文本（agentic），LES + DSpark（Q4_0） |
 | **[Qwen3系列](https://www.modelscope.cn/models/Qwen/Qwen3-4B-GGUF)** | 0.6 / 1.7 / 4 B | 0.64 / 1.83 / 2.5 G | `qwen3`，文本 |
@@ -147,7 +160,7 @@ MobiInfer-Android 引入完整的 **Qualcomm Hexagon NPU 后端**，在骁龙手
 | Qwen3-VL-4B-Instruct | Q4_K_M（Hexagon NPU / Vulkan GPU / ARM CPU） | 8 Elite Gen 5 | 通用推理 | 355.3 / — / 42.9 | **22.57** / **19.4–22.4** / **8.41** |
 | Qwen3-VL-4B-Instruct | Q4_K_M | 8 Elite (NPU) | 512 tok | 1013.74 | 18.13 |
 
-> 说明：0-spill HVX 内核结合 2.5 GiB 磁盘 KV 快照（恢复提速 **3.5×–10.5×**）与多轮 `<think>` 剥离 **100% 前缀缓存复用**，显著提升长文档与多轮对话响应速度；弹性专家缓存可在系统内存承压时约 **10 ms** 瞬时回收 **1.85–5.60 GiB** 专家池并保持 100% 逐位一致输出；16 GB 手机与《原神》分屏并发推理仍维持 **45.4 tok/s** 且游戏侧 **0% 掉帧**。
+> 说明：0-spill HVX 内核结合 2.5 GiB 磁盘 KV 快照（恢复提速 **3.5×–10.5×**）与多轮 `<think>` 剥离 **100% 前缀缓存复用**，显著提升长文档与多轮对话响应速度（详见[Prefill 与 KV 复用诊断说明](docs/prefill-kv-reuse-diagnostics.md)）；弹性专家缓存可在系统内存承压时约 **10 ms** 瞬时回收 **1.85–5.60 GiB** 专家池并保持 100% 逐位一致输出；16 GB 手机与《原神》分屏并发推理仍维持 **45.4 tok/s** 且游戏侧 **0% 掉帧**。
 
 ---
 
@@ -176,50 +189,21 @@ MobiInfer-Android 引入完整的 **Qualcomm Hexagon NPU 后端**，在骁龙手
 adb install -r MobiInfer-Android-<version>.apk
 ```
 
-### 2. 下载模型权重 (~24.8 GB)
+### 2. 下载模型权重
 
-打开 App → **模型管理 / Model Manager** → 默认推荐选择 **Qwen4-35B-A3B (Q2_K, NPU)** → **下载 / Download**。App 会从 ModelScope 拉取整包（主模型 + DFlash2 Q4_0 草稿 + 40 层 tiled 专家，约 **24.8 GB**），并按 `SHA256SUMS` 逐一校验。建议 Wi‑Fi，预留约 25 GB 可用空间（如需视觉多模态或更小体积，也可选 **Qwen3.5-35B-A3B** 或 **MiniCPM-V 4.7**）。
+打开 **模型管理**，选择与设备匹配的模型并点击 **下载**。建议使用 Wi-Fi，并按页面显示的下载大小预留额外空间。
 
+- **骁龙 Hexagon** 可选择 Qwen4-35B-A3B 的 NPU 整包。应用从 ModelScope 下载主模型、草稿模型和分层专家权重，并按 `SHA256SUMS` 校验。不同版本提供的量化档位可能不同。
+- **天玑** 建议先用默认的 **Qwen3-VL-4B (Q4_K_M)** 测试短对话。选择 Qwen4-35B-A3B 时，应用会下载 [Q2_K 标准单文件](https://modelscope.cn/models/fengerhu1/Qwen4-35B-A3B-gguf-q2k/files)（约 23.8 GB，仅文本）。在 16 GB 手机上，该文件超过 Vulkan 的内存预算，通常由 CPU 通过文件映射（`mmap`）读取，推理可能很慢。
 
 ### 3. 开跑
 
-下载完成后，在 **模型管理** 中选中该模型进入对话，直接输入文字，或附图提问。
+下载完成后，选中模型并开始对话。支持视觉输入的模型还可以附图提问。要确认实际使用的后端，请在模型加载完成后查看诊断日志中的 `Ready: … on CPU` 或 `Ready: … on GPU_VULKAN` 等记录。反馈兼容性问题时，请附上机型、应用版本、模型、实际后端、上下文长度和性能自测结果，隐去私人内容。
 
+### 交流与问题反馈
+MobiInfer正在持续迭代中，欢迎大家加入**内测微信群**向我们反馈问题，也欢迎大家交流端侧技术。
 
----
-
-## 常用开关
-
-| 开关 / Flag | 作用 / Purpose |
-|---|---|
-| `--moe-experts PATH` | 专家目录 / 清单路径（专家主体路由的 MoE） |
-| `--moe-slot-bank N` | 每层常驻路由专家槽位数 |
-| `--moe-k-prefill N` | prompt eval 阶段的 top-k |
-| `--moe-k-decode N` / `--moe-k-decode-cycle 8,4` | 生成阶段的 top-k（可周期切换） |
-| `--device HTP0,...` | 选择 Hexagon 设备 / 会话（Hexagon 在 `-ngl` 语义上等同 GPU） |
-| `--split-mode layer\|tensor` | 跨会话层切分 / 跨物理核张量切分 |
-| `-ngl N` / `--load-mode` | 卸载层数 / 加载模式（`auto`/`none`/`mmap`/`mlock`/`dio`） |
-| `speculative.type = dspark` | 启用 DSpark 投机采样 |
-
-Hexagon 环境变量（`GGML_HEXAGON_DEVICES` / `GGML_HEXAGON_POWER_MODE` / `GGML_HEXAGON_PROFILE` / `GGML_HEXAGON_OPFILTER` 等）见骁龙后端文档。
-
----
-
-## 仓库结构
-
-```
-Android-App/               安卓App源码
-ggml/src/ggml-hexagon/     Hexagon 后端宿主侧（调度、多设备、DMA）+ htp/（DSP 侧 HVX/HMX 内核）
-src/llama-moe-slot.*       MoE 专家槽位运行时：预取、调度、I/O 线程池、诊断计数
-src/llama-moe-experts.*    外置专家清单与加载
-src/models/qwen35moe.cpp   Qwen3.5/3.6 MoE（含 MiniCPM-V 4.7 35B-A3B）
-src/models/dflash.cpp      DFlash / DSpark 草稿模型
-common/speculative.cpp     投机采样（DSpark 适配）
-tools/moe/                 专家提取 / 剥离 / 打包工具
-docs/backend/snapdragon/   骁龙构建、运行、多设备文档
-docs/les/                  LES 前瞻专家调度说明（中英）
-```
-
+<img width="450" height="680" alt="image" src="https://github.com/user-attachments/assets/390f8f47-2312-4228-871b-9fb71e28e210" />
 
 ---
 

@@ -29,6 +29,9 @@ struct htp_top_k_mask_context {
     uint32_t row0, row1;           // rows this device handles
     uint32_t off_extra, off_score; // parts inside one row input slot
     uint32_t col0, ncols_out;      // PICKS: columns this device writes back
+    dma_addr_t dst_topk_data;      // EMIT_TOPK: dsts[1] base address
+    uint32_t   dst_topk_rs;        // EMIT_TOPK: dsts[1] row stride in bytes
+    bool       emit_topk;          // EMIT_TOPK: emit resolved cell IDs to dsts[1]
     atomic_uint barrier;           // PICKS: arrivals, barrier k waits for k * n_hvx
 
     uint8_t * blocks;
@@ -148,10 +151,11 @@ static inline __attribute__((always_inline)) void top_k_mask_scatter_tile(
     const uint8_t * restrict sc  = slot + tctx->off_score;
     const uint8_t * restrict blk = tctx->blocks;
 
-    const bool     has_score  = kp->flags & HTP_TOP_K_MASK_HAS_SCORE;
-    const bool     has_blocks = kp->flags & HTP_TOP_K_MASK_HAS_BLOCKS;
+    const bool     block_pick = (kp->flags & HTP_TOP_K_MASK_BLOCK_PICK) != 0;
+    const bool     has_score  = (kp->flags & HTP_TOP_K_MASK_HAS_SCORE) != 0 && !block_pick;
+    const bool     has_blocks = (kp->flags & HTP_TOP_K_MASK_HAS_BLOCKS) != 0;
     const uint32_t n_blk      = kp->n_blk;
-    const uint32_t n_extra    = do_extra ? kp->n_extra : 0;
+    const uint32_t n_extra    = do_extra ? (block_pick ? VLEN_FP32 : ((kp->flags & HTP_TOP_K_MASK_HAS_EXTRA) ? kp->n_extra : 0u)) : 0u;
     const uint32_t mu         = ncols * kp->elem_size - 1;
     const uint32_t sc_mu      = kp->score_bytes - 1;
     const uint32_t blk_mu     = kp->blocks_bytes - 1;
@@ -264,6 +268,433 @@ static __attribute__((noinline)) void top_k_mask_select(uint8_t * restrict out, 
     }
 }
 
+// Order-preserving IEEE FP32 -> signed int32 key strictly in [INT32_MIN + 1, INT32_MAX - 1].
+// Canonicalizes -0.0f -> +0.0f and maps all NaNs to INT32_MIN + 1 (below -INF = 0x807fffff).
+static inline HVX_Vector top_k_mask_f32_to_key_i32(HVX_Vector v) {
+    const HVX_Vector v_abs_mask = Q6_V_vsplat_R(0x7fffffff);
+    const HVX_Vector v_inf_bits = Q6_V_vsplat_R(0x7f800000);
+    const HVX_Vector v_signbit  = Q6_V_vsplat_R((int32_t) 0x80000000u);
+    const HVX_Vector v_zero     = Q6_V_vzero();
+    const HVX_Vector v_nan_key  = Q6_V_vsplat_R((int32_t) 0x80000001u);
+    v = Q6_V_vmux_QVV(Q6_Q_vcmp_eq_VwVw(v, v_signbit), v_zero, v);
+    const HVX_Vector v_abs     = Q6_V_vand_VV(v, v_abs_mask);
+    const HVX_VectorPred q_nan = Q6_Q_vcmp_gt_VuwVuw(v_abs, v_inf_bits);
+    const HVX_Vector v_mask    = Q6_V_vand_VV(Q6_Vw_vasr_VwR(v, 31), v_abs_mask);
+    const HVX_Vector kvec      = Q6_V_vxor_VV(v, v_mask);
+    return Q6_V_vmux_QVV(q_nan, v_nan_key, kvec);
+}
+
+static __attribute__((noinline)) void top_k_mask_emit_topk_flush(
+        dma_queue * dma_q,
+        struct htp_thread_trace * tr,
+        dma_addr_t dst_addr,
+        int32_t * restrict stage,
+        uint32_t * emitted,
+        uint32_t * pos) {
+    const uint32_t n = *pos;
+    if (n == 0u) {
+        return;
+    }
+    const uint32_t nb = n * sizeof(int32_t);
+    dma_queue_push(dma_q, dma_make_data(dst_addr + (dma_addr_t) (*emitted) * sizeof(int32_t), stage), nb, nb, nb, 1);
+    top_k_mask_pop(dma_q, tr, 0);
+    *emitted += n;
+    *pos      = 0u;
+}
+
+// HVX-vectorized, VTCM-staged EMIT_TOPK writer with HW DMA writeback to dsts[1].
+// Replaces scalar DDR writes (which caused L2 RFO misses & cross-thread cache-line bouncing)
+// with 32-block HVX vgather + 4x vshuff(r==4) into 128B-aligned VTCM staging + single/chunked DMA.
+// Returns true iff defer_final_pop is true and 1 final writeback DMA was left in dma_q.
+static __attribute__((noinline)) bool top_k_mask_emit_topk_row(
+        dma_queue * dma_q,
+        struct htp_thread_trace * tr,
+        dma_addr_t dst_addr,
+        int32_t * restrict stage,
+        uint32_t stage_bytes,
+        HVX_Vector * restrict tmp,
+        const int32_t * restrict tk,
+        const int32_t * restrict ex,
+        const int32_t * restrict blk,
+        uint32_t blocks_bytes,
+        uint16_t blocks_nb1,
+        uint32_t n_top,
+        uint32_t n_pick,
+        uint32_t r,
+        uint32_t width,
+        uint32_t n_max_part,
+        uint32_t n_part,
+        int32_t  m2_j,
+        int32_t  m2_b,
+        bool     defer_final_pop) {
+    const uint32_t stage_cap = stage_bytes / sizeof(int32_t);
+    uint32_t emitted = 0u;
+    uint32_t pos     = 0u;
+
+    // 1. Highest-score tail block partial cells first (matches ARGSORT(DESC) rank 0)
+    for (uint32_t c = 0u; c < n_max_part && emitted + pos < width; ++c) {
+        if (pos == stage_cap) {
+            top_k_mask_emit_topk_flush(dma_q, tr, dst_addr, stage, &emitted, &pos);
+        }
+        stage[pos++] = ex[c];
+    }
+
+    // 2. All surviving full blocks except the lowest-scoring surviving full block m2_j
+    const bool fast_r4 = (r == 4u) &&
+                         (blocks_nb1 == 16u) &&
+                         (blocks_bytes >= n_pick * 16u) &&
+                         (stage_cap >= 128u);
+    if (fast_r4) {
+        const uint32_t   blk_mu = blocks_bytes - 1u;
+        const HVX_Vector v_4    = Q6_V_vsplat_R(4);
+        const HVX_Vector v_8    = Q6_V_vsplat_R(8);
+        const HVX_Vector v_12   = Q6_V_vsplat_R(12);
+        HVX_VectorAlias * bp_u  = (HVX_VectorAlias *) (tmp + 4);
+        uint32_t nb             = 0u;
+
+        for (uint32_t j = 0u; j < n_top && emitted + pos < width; ++j) {
+            if ((int32_t) j == m2_j) {
+                continue;
+            }
+            const int32_t b = tk[j];
+            if (b >= 0 && (uint32_t) b < n_pick) {
+                bp_u->w[nb++] = (uint32_t) b;
+                if (nb == 32u) {
+                    if (emitted + pos + 128u <= width) {
+                        if (pos + 128u > stage_cap) {
+                            top_k_mask_emit_topk_flush(dma_q, tr, dst_addr, stage, &emitted, &pos);
+                        }
+                        const HVX_Vector v_off = Q6_Vw_vasl_VwR(bp_u->v, 4);
+                        Q6_vgather_ARMVw(tmp + 0, (size_t) blk, blk_mu, v_off);
+                        Q6_vgather_ARMVw(tmp + 1, (size_t) blk, blk_mu, Q6_Vw_vadd_VwVw(v_off, v_4));
+                        Q6_vgather_ARMVw(tmp + 2, (size_t) blk, blk_mu, Q6_Vw_vadd_VwVw(v_off, v_8));
+                        Q6_vgather_ARMVw(tmp + 3, (size_t) blk, blk_mu, Q6_Vw_vadd_VwVw(v_off, v_12));
+                        hvx_gather_sync(tmp + 3);
+
+                        const HVX_VectorPair p01 = Q6_W_vshuff_VVR(tmp[1], tmp[0], -4);
+                        const HVX_VectorPair p23 = Q6_W_vshuff_VVR(tmp[3], tmp[2], -4);
+                        const HVX_VectorPair q0  = Q6_W_vshuff_VVR(Q6_V_lo_W(p23), Q6_V_lo_W(p01), -8);
+                        const HVX_VectorPair q1  = Q6_W_vshuff_VVR(Q6_V_hi_W(p23), Q6_V_hi_W(p01), -8);
+
+                        HVX_UVector * out_u = (HVX_UVector *) (stage + pos);
+                        out_u[0] = Q6_V_lo_W(q0);
+                        out_u[1] = Q6_V_hi_W(q0);
+                        out_u[2] = Q6_V_lo_W(q1);
+                        out_u[3] = Q6_V_hi_W(q1);
+                        pos     += 128u;
+                        nb       = 0u;
+                    } else {
+                        for (uint32_t k = 0u; k < nb && emitted + pos < width; ++k) {
+                            const int32_t * bcells = blk + (size_t) bp_u->w[k] * 4u;
+                            for (uint32_t c = 0u; c < 4u && emitted + pos < width; ++c) {
+                                if (pos == stage_cap) {
+                                    top_k_mask_emit_topk_flush(dma_q, tr, dst_addr, stage, &emitted, &pos);
+                                }
+                                stage[pos++] = bcells[c];
+                            }
+                        }
+                        nb = 0u;
+                    }
+                }
+            }
+        }
+        for (uint32_t k = 0u; k < nb && emitted + pos < width; ++k) {
+            const int32_t * bcells = blk + (size_t) bp_u->w[k] * 4u;
+            for (uint32_t c = 0u; c < 4u && emitted + pos < width; ++c) {
+                if (pos == stage_cap) {
+                    top_k_mask_emit_topk_flush(dma_q, tr, dst_addr, stage, &emitted, &pos);
+                }
+                stage[pos++] = bcells[c];
+            }
+        }
+    } else {
+        for (uint32_t j = 0u; j < n_top && emitted + pos < width; ++j) {
+            if ((int32_t) j == m2_j) {
+                continue;
+            }
+            const int32_t b = tk[j];
+            if (b >= 0 && (uint32_t) b < n_pick) {
+                const int32_t * bcells = blk + (size_t) (uint32_t) b * r;
+                for (uint32_t c = 0u; c < r && emitted + pos < width; ++c) {
+                    if (pos == stage_cap) {
+                        top_k_mask_emit_topk_flush(dma_q, tr, dst_addr, stage, &emitted, &pos);
+                    }
+                    stage[pos++] = bcells[c];
+                }
+            }
+        }
+    }
+
+    // 2b. Emit the lowest-scoring surviving full block (g_m2 when k_min2 == r) right before
+    //     boundary partial cells so prefix [0..width-(r-1)) is 100% set-identical to ARGSORT(DESC)
+    if (m2_j >= 0 && m2_b >= 0 && (uint32_t) m2_b < n_pick && emitted + pos < width) {
+        const int32_t * bcells = blk + (size_t) (uint32_t) m2_b * r;
+        for (uint32_t c = 0u; c < r && emitted + pos < width; ++c) {
+            if (pos == stage_cap) {
+                top_k_mask_emit_topk_flush(dma_q, tr, dst_addr, stage, &emitted, &pos);
+            }
+            stage[pos++] = bcells[c];
+        }
+    }
+
+    // 3. Lowest-score boundary partial cells last (matches ARGSORT(DESC) tail)
+    for (uint32_t c = n_max_part; c < n_part && emitted + pos < width; ++c) {
+        if (pos == stage_cap) {
+            top_k_mask_emit_topk_flush(dma_q, tr, dst_addr, stage, &emitted, &pos);
+        }
+        stage[pos++] = ex[c];
+    }
+
+    // 4. Pad any remaining slots (only possible if an input block ID was OOB) with -1
+    while (emitted + pos < width) {
+        if (pos == stage_cap) {
+            top_k_mask_emit_topk_flush(dma_q, tr, dst_addr, stage, &emitted, &pos);
+        }
+        stage[pos++] = -1;
+    }
+
+    if (pos > 0u) {
+        const uint32_t nb = pos * sizeof(int32_t);
+        dma_queue_push(dma_q, dma_make_data(dst_addr + (dma_addr_t) emitted * sizeof(int32_t), stage), nb, nb, nb, 1);
+        if (defer_final_pop) {
+            return true;
+        }
+        top_k_mask_pop(dma_q, tr, 0);
+    }
+    return false;
+}
+
+// Resolve fused QSA block_topk per row directly in VTCM (replaces GET_ROWS + ARGSORT(514) +
+// 3x GET_ROWS). Finds the single max block (b_tail when t_rem > 0) and the 2 lowest-score
+// boundary blocks via 1-pass HVX vgather + L1D 32-lane reduction, copies their <= 2*(r-1)
+// kept partial cells into slot+off_extra (1 HVX vector padded with TOP_K_MASK_DEAD), and
+// marks those <= 3 slots in tk[] as TOP_K_MASK_DEAD so the full-block scatter skips them.
+// When dst_tk_addr != 0 (HTP_TOP_K_MASK_EMIT_TOPK), also emits the resolved `width` cell IDs
+// via VTCM-staged HVX gather + HW DMA writeback.
+static __attribute__((noinline)) bool top_k_mask_resolve_block_pick(
+        const struct htp_top_k_mask_context * tctx,
+        uint8_t * slot,
+        HVX_Vector * tmp,
+        dma_queue * dma_q,
+        struct htp_thread_trace * tr,
+        dma_addr_t dst_tk_addr,
+        uint8_t * stage,
+        uint32_t stage_bytes,
+        bool defer_final_pop) {
+    const struct htp_top_k_mask_kernel_params * kp = tctx->kparams;
+
+    int32_t * restrict tk        = (int32_t *) slot;
+    int32_t * restrict ex        = (int32_t *) (slot + tctx->off_extra);
+    const uint8_t * restrict sc  = slot + tctx->off_score;
+    const int32_t * restrict blk = (const int32_t *) tctx->blocks;
+
+    const uint32_t r      = kp->n_blk;
+    const uint32_t width  = kp->n_extra;
+    const uint32_t n_top  = kp->n_top;
+    const uint32_t n_pick = kp->n_pick;
+    const uint32_t sc_mu  = kp->score_bytes - 1u;
+
+    // Decode t_rem from pick_idx[0..r-1] directly (r <= 16; avoids stack HVX arrays).
+    uint32_t t_rem = 0u;
+    for (uint32_t k = 0u; k < r; ++k) {
+        if (ex[k] != (int32_t) k) {
+            t_rem = k;
+            break;
+        }
+    }
+
+    const HVX_Vector v_ntop    = Q6_V_vsplat_R((int32_t) n_top);
+    const HVX_Vector v_npick   = Q6_V_vsplat_R((int32_t) n_pick);
+    const HVX_Vector v_nan_key = Q6_V_vsplat_R((int32_t) 0x80000001u);
+    const HVX_Vector v_imin    = Q6_V_vsplat_R((int32_t) 0x80000000u);
+    const HVX_Vector v_imax    = Q6_V_vsplat_R(0x7fffffff);
+    const HVX_Vector v_step    = Q6_V_vsplat_R(VLEN_FP32);
+
+    // Init sentinels so invalid lanes (key=INT32_MIN for max, key=INT32_MAX for min) can NEVER
+    // win a tie: no int32_t is < INT32_MIN and no int32_t is > INT32_MAX.
+    HVX_Vector v_max_k = v_imin;
+    HVX_Vector v_max_b = v_imin;
+    HVX_Vector v_max_j = Q6_V_vsplat_R(-1);
+
+    HVX_Vector v_m1_k = v_imax;
+    HVX_Vector v_m1_b = v_imax;
+    HVX_Vector v_m1_j = Q6_V_vsplat_R(-1);
+
+    HVX_Vector v_m2_k = v_imax;
+    HVX_Vector v_m2_b = v_imax;
+    HVX_Vector v_m2_j = Q6_V_vsplat_R(-1);
+
+    HVX_Vector v_pos = top_k_mask_lane_iota();
+    for (uint32_t j = 0u; j < n_top; j += VLEN_FP32) {
+        const HVX_VectorPred q_val = Q6_Q_vcmp_gt_VwVw(v_ntop, v_pos);
+        const HVX_Vector     v_b   = hvx_vmem(tk + j);
+        const HVX_VectorPred q_ok  = Q6_Q_vcmp_gtand_QVuwVuw(q_val, v_npick, v_b);
+        const HVX_Vector     v_p   = Q6_V_vmux_QVV(q_ok, v_b, Q6_V_vzero());
+
+        Q6_vgather_ARMVw(tmp, (size_t) sc, sc_mu, Q6_Vw_vasl_VwR(v_p, 2));
+        hvx_gather_sync(tmp);
+
+        const HVX_Vector v_k_raw = Q6_V_vmux_QVV(q_ok, top_k_mask_f32_to_key_i32(tmp[0]), v_nan_key);
+        // Fold q_val into key sentinels (no v_b_max/v_b_min needed; q_val dies before compares).
+        const HVX_Vector v_k_max = Q6_V_vmux_QVV(q_val, v_k_raw, v_imin);
+        const HVX_Vector v_k_min = Q6_V_vmux_QVV(q_val, v_k_raw, v_imax);
+
+        // Max: larger key wins; on tie, smaller block ID wins.
+        {
+            const HVX_VectorPred q_bm = Q6_Q_or_QQ(
+                Q6_Q_vcmp_gt_VwVw(v_k_max, v_max_k),
+                Q6_Q_vcmp_gtand_QVwVw(Q6_Q_vcmp_eq_VwVw(v_k_max, v_max_k), v_max_b, v_b));
+            v_max_k = Q6_V_vmux_QVV(q_bm, v_k_max, v_max_k);
+            v_max_b = Q6_V_vmux_QVV(q_bm, v_b,     v_max_b);
+            v_max_j = Q6_V_vmux_QVV(q_bm, v_pos,   v_max_j);
+        }
+
+        // Min1 / Min2: smaller key drops first; on tie, larger block ID drops first.
+        {
+            const HVX_VectorPred q_lt1 = Q6_Q_or_QQ(
+                Q6_Q_vcmp_gt_VwVw(v_m1_k, v_k_min),
+                Q6_Q_vcmp_gtand_QVwVw(Q6_Q_vcmp_eq_VwVw(v_m1_k, v_k_min), v_b, v_m1_b));
+            const HVX_Vector c_k = Q6_V_vmux_QVV(q_lt1, v_m1_k, v_k_min);
+            const HVX_Vector c_b = Q6_V_vmux_QVV(q_lt1, v_m1_b, v_b);
+            const HVX_Vector c_j = Q6_V_vmux_QVV(q_lt1, v_m1_j, v_pos);
+            v_m1_k = Q6_V_vmux_QVV(q_lt1, v_k_min, v_m1_k);
+            v_m1_b = Q6_V_vmux_QVV(q_lt1, v_b,     v_m1_b);
+            v_m1_j = Q6_V_vmux_QVV(q_lt1, v_pos,   v_m1_j);
+
+            const HVX_VectorPred q_lt2 = Q6_Q_or_QQ(
+                Q6_Q_vcmp_gt_VwVw(v_m2_k, c_k),
+                Q6_Q_vcmp_gtand_QVwVw(Q6_Q_vcmp_eq_VwVw(v_m2_k, c_k), c_b, v_m2_b));
+            v_m2_k = Q6_V_vmux_QVV(q_lt2, c_k, v_m2_k);
+            v_m2_b = Q6_V_vmux_QVV(q_lt2, c_b, v_m2_b);
+            v_m2_j = Q6_V_vmux_QVV(q_lt2, c_j, v_m2_j);
+        }
+        v_pos = Q6_Vw_vadd_VwVw(v_pos, v_step);
+    }
+
+    // In-register 32-lane HVX reduction for global max (zero stack spills, zero scalar VTCM scans).
+    #pragma clang loop unroll(disable)
+    for (int32_t d = 64; d >= 4; d >>= 1) {
+        const HVX_Vector ok = Q6_V_vror_VR(v_max_k, d);
+        const HVX_Vector ob = Q6_V_vror_VR(v_max_b, d);
+        const HVX_VectorPred q = Q6_Q_or_QQ(
+            Q6_Q_vcmp_gt_VwVw(ok, v_max_k),
+            Q6_Q_vcmp_gtand_QVwVw(Q6_Q_vcmp_eq_VwVw(ok, v_max_k), v_max_b, ob));
+        v_max_k = Q6_V_vmux_QVV(q, ok, v_max_k);
+        v_max_b = Q6_V_vmux_QVV(q, ob, v_max_b);
+        v_max_j = Q6_V_vmux_QVV(q, Q6_V_vror_VR(v_max_j, d), v_max_j);
+    }
+    const int32_t g_max_j = Q6_R_vextract_VR(v_max_j, 0);
+    const int32_t g_max_b = Q6_R_vextract_VR(v_max_b, 0);
+
+    // Exclude g_max_j from per-lane (m1, m2) when t_rem > 0 before the 32-lane disjoint merge.
+    if (t_rem > 0u) {
+        const HVX_Vector v_sent_j = Q6_V_vsplat_R(-1);
+        const HVX_Vector v_gmax_j = Q6_V_vsplat_R(g_max_j);
+        const HVX_VectorPred q_hit1 = Q6_Q_vcmp_eq_VwVw(v_m1_j, v_gmax_j);
+        const HVX_VectorPred q_hit2 = Q6_Q_vcmp_eq_VwVw(v_m2_j, v_gmax_j);
+        v_m1_k = Q6_V_vmux_QVV(q_hit1, v_m2_k, v_m1_k);
+        v_m1_b = Q6_V_vmux_QVV(q_hit1, v_m2_b, v_m1_b);
+        v_m1_j = Q6_V_vmux_QVV(q_hit1, v_m2_j, v_m1_j);
+        const HVX_VectorPred q_clr2 = Q6_Q_or_QQ(q_hit1, q_hit2);
+        v_m2_k = Q6_V_vmux_QVV(q_clr2, v_imax,   v_m2_k);
+        v_m2_b = Q6_V_vmux_QVV(q_clr2, v_imax,   v_m2_b);
+        v_m2_j = Q6_V_vmux_QVV(q_clr2, v_sent_j, v_m2_j);
+    }
+
+    // In-register 32-element disjoint tree merge for global (min1, min2); element 0 holds exact global pair.
+    #pragma clang loop unroll(disable)
+    for (int32_t d = 64; d >= 4; d >>= 1) {
+        const HVX_Vector b1_k = Q6_V_vror_VR(v_m1_k, d);
+        const HVX_Vector b1_b = Q6_V_vror_VR(v_m1_b, d);
+        const HVX_VectorPred q_b1_lt = Q6_Q_or_QQ(
+            Q6_Q_vcmp_gt_VwVw(v_m1_k, b1_k),
+            Q6_Q_vcmp_gtand_QVwVw(Q6_Q_vcmp_eq_VwVw(v_m1_k, b1_k), b1_b, v_m1_b));
+
+        const HVX_Vector c1_k = Q6_V_vmux_QVV(q_b1_lt, Q6_V_vror_VR(v_m2_k, d), v_m2_k);
+        const HVX_Vector c1_b = Q6_V_vmux_QVV(q_b1_lt, Q6_V_vror_VR(v_m2_b, d), v_m2_b);
+        const HVX_Vector c2_k = Q6_V_vmux_QVV(q_b1_lt, v_m1_k, b1_k);
+        const HVX_Vector c2_b = Q6_V_vmux_QVV(q_b1_lt, v_m1_b, b1_b);
+        v_m1_k = Q6_V_vmux_QVV(q_b1_lt, b1_k, v_m1_k);
+        v_m1_b = Q6_V_vmux_QVV(q_b1_lt, b1_b, v_m1_b);
+
+        const HVX_Vector b1_j = Q6_V_vror_VR(v_m1_j, d);
+        const HVX_Vector c1_j = Q6_V_vmux_QVV(q_b1_lt, Q6_V_vror_VR(v_m2_j, d), v_m2_j);
+        const HVX_Vector c2_j = Q6_V_vmux_QVV(q_b1_lt, v_m1_j, b1_j);
+        v_m1_j = Q6_V_vmux_QVV(q_b1_lt, b1_j, v_m1_j);
+
+        const HVX_VectorPred q_c2_lt = Q6_Q_or_QQ(
+            Q6_Q_vcmp_gt_VwVw(c1_k, c2_k),
+            Q6_Q_vcmp_gtand_QVwVw(Q6_Q_vcmp_eq_VwVw(c1_k, c2_k), c2_b, c1_b));
+        v_m2_k = Q6_V_vmux_QVV(q_c2_lt, c2_k, c1_k);
+        v_m2_b = Q6_V_vmux_QVV(q_c2_lt, c2_b, c1_b);
+        v_m2_j = Q6_V_vmux_QVV(q_c2_lt, c2_j, c1_j);
+    }
+    const int32_t g_m1_j = Q6_R_vextract_VR(v_m1_j, 0);
+    const int32_t g_m1_b = Q6_R_vextract_VR(v_m1_b, 0);
+    const int32_t g_m2_j = Q6_R_vextract_VR(v_m2_j, 0);
+    const int32_t g_m2_b = Q6_R_vextract_VR(v_m2_b, 0);
+
+    uint32_t k_max  = r;
+    uint32_t k_min2 = r;
+    uint32_t k_min1 = r;
+    if (t_rem == 0u) {
+        const uint32_t n_full = width / r;
+        const uint32_t rem    = width % r;
+        if (n_full == n_top - 1u) {
+            k_min1 = 0u;
+        } else {
+            k_min2 = rem;
+            k_min1 = 0u;
+        }
+    } else {
+        k_max = t_rem;
+        const uint32_t w_rem      = width - t_rem;
+        const uint32_t n_full     = w_rem / r;
+        const uint32_t rem        = w_rem % r;
+        const uint32_t n_rem_blks = n_top - 1u;
+        if (n_full == n_rem_blks - 1u) {
+            k_min1 = rem;
+        } else {
+            k_min2 = rem;
+            k_min1 = 0u;
+        }
+    }
+
+    // Write the <= 2*(r-1) kept partial cells directly into VTCM ex[0..31] (unused lanes = TOP_K_MASK_DEAD)
+    // and mark those <= 3 slots in tk[] as TOP_K_MASK_DEAD.
+    hvx_vmem(ex) = Q6_V_vsplat_R(TOP_K_MASK_DEAD);
+    uint32_t n_part     = 0u;
+    uint32_t n_max_part = 0u;
+    const int32_t  sp_j[3] = { g_max_j, g_m2_j, g_m1_j };
+    const int32_t  sp_b[3] = { g_max_b, g_m2_b, g_m1_b };
+    const uint32_t sp_k[3] = { k_max,   k_min2, k_min1 };
+    for (uint32_t s = 0u; s < 3u; ++s) {
+        if (sp_k[s] < r && sp_j[s] >= 0) {
+            const int32_t b = sp_b[s];
+            if (b >= 0 && (uint32_t) b < n_pick) {
+                const int32_t * bcells = blk + (size_t) (uint32_t) b * r;
+                for (uint32_t c = 0u; c < sp_k[s]; ++c) {
+                    ex[n_part++] = bcells[c];
+                }
+                if (s == 0u) {
+                    n_max_part = sp_k[0];
+                }
+            }
+            tk[sp_j[s]] = (int32_t) TOP_K_MASK_DEAD;
+        }
+    }
+
+    if (dst_tk_addr != 0u) {
+        const int32_t m2_j = (k_min2 == r && g_m2_j >= 0 && (uint32_t) g_m2_j < n_top &&
+                              tk[g_m2_j] != (int32_t) TOP_K_MASK_DEAD) ? g_m2_j : -1;
+        return top_k_mask_emit_topk_row(
+            dma_q, tr, dst_tk_addr, (int32_t *) stage, stage_bytes, tmp,
+            tk, ex, blk, kp->blocks_bytes, kp->blocks_nb1,
+            n_top, n_pick, r, width, n_max_part, n_part, m2_j, g_m2_b, defer_final_pop);
+    }
+    return false;
+}
+
 // Push the row inputs of flat row r into slot: top_k, extra, score. Returns the push count.
 static inline uint32_t top_k_mask_push_rowin(const struct htp_top_k_mask_context * tctx, dma_queue * dma_q, uint32_t r, uint8_t * slot) {
     const struct htp_ops_context *              octx  = tctx->octx;
@@ -278,6 +709,10 @@ static inline uint32_t top_k_mask_push_rowin(const struct htp_top_k_mask_context
 
     if (kp->flags & HTP_TOP_K_MASK_HAS_EXTRA) {
         const uint32_t ex_bytes = kp->n_extra * sizeof(int32_t);
+        dma_queue_push(dma_q, dma_make_data(slot + tctx->off_extra, extra->data + r * kp->u.rows.rs_extra), ex_bytes, ex_bytes, ex_bytes, 1);
+        n++;
+    } else if (kp->flags & HTP_TOP_K_MASK_BLOCK_PICK) {
+        const uint32_t ex_bytes = kp->n_blk * sizeof(int32_t);
         dma_queue_push(dma_q, dma_make_data(slot + tctx->off_extra, extra->data + r * kp->u.rows.rs_extra), ex_bytes, ex_bytes, ex_bytes, 1);
         n++;
     }
@@ -418,6 +853,58 @@ static void top_k_mask_run_items(const struct htp_top_k_mask_context * tctx, con
 
     const dma_addr_t dst_data = dst->data;
 
+    // When emitting resolved top_k cell IDs via DMA writeback, use a clean depth-1 loop so
+    // dma_q is empty before emit_topk pushes, and stage emit_topk in the unused second tile
+    // (tiles + tile_bytes) so its DMA writeback overlaps concurrently with scatter into tile0.
+    if (tctx->emit_topk && (kp->flags & HTP_TOP_K_MASK_BLOCK_PICK)) {
+        uint8_t * tile0 = tiles;
+        uint8_t * tile1 = tiles + tile_bytes;
+        uint8_t * mslot = mtiles;
+        uint32_t  r = row_first, ct = 0;
+
+        for (uint32_t it = 0; it < n_items; it++) {
+            const uint32_t n_pushed = top_k_mask_push_item(tctx, dma_q, r, ct, rowin, mslot);
+            if (it > 0) {
+                htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) it);
+                top_k_mask_fill(tile0, tile_bytes, kp->ninf);
+                htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) it);
+            }
+            for (uint32_t i = 0; i < n_pushed; i++) {
+                top_k_mask_pop(dma_q, tr, (uint16_t) it);
+            }
+
+            const uint32_t  c0    = ct * tile_cols;
+            const uint32_t  ncols = MIN(tile_cols, kp->n_kv - c0);
+            const uint8_t * mrow  = mslot ? mslot : tctx->mask + c0 * elem_size;
+            bool            emit_wb_pending = false;
+
+            htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) it);
+            if (ct == 0) {
+                const dma_addr_t dst_tk_addr = tctx->dst_topk_data + (dma_addr_t) r * tctx->dst_topk_rs;
+                emit_wb_pending = top_k_mask_resolve_block_pick(
+                    tctx, rowin, tmp, dma_q, tr, dst_tk_addr, tile1, tile_bytes, true);
+            }
+            if (is_f16) {
+                top_k_mask_scatter_tile_f16(tctx, rowin, mrow, tile0, tmp, c0, ncols, 0, kp->n_top, true);
+            } else {
+                top_k_mask_scatter_tile_f32(tctx, rowin, mrow, tile0, tmp, c0, ncols, 0, kp->n_top, true);
+            }
+            htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) it);
+
+            const uint32_t d_off = r * kp->u.rows.rs_dst + c0 * elem_size;
+            const uint32_t nb    = ncols * elem_size;
+            dma_queue_push(dma_q, dma_make_data(dst_data + d_off, tile0), nb, nb, nb, 1);
+
+            if (emit_wb_pending) {
+                top_k_mask_pop(dma_q, tr, (uint16_t) it);
+            }
+            top_k_mask_pop(dma_q, tr, (uint16_t) it);
+
+            top_k_mask_next(&r, &ct, n_col_tiles);
+        }
+        return;
+    }
+
     uint32_t n_in[2] = { 0, 0 };
 
     // prefetch cursor
@@ -451,10 +938,13 @@ static void top_k_mask_run_items(const struct htp_top_k_mask_context * tctx, con
         const uint32_t c0    = ct * tile_cols;
         const uint32_t ncols = MIN(tile_cols, kp->n_kv - c0);
 
-        const uint8_t * slot = rowin + ((r - row_first) & 1) * rowin_bytes;
+        uint8_t * slot = rowin + ((r - row_first) & 1) * rowin_bytes;
         const uint8_t * mrow = mtiles ? mtiles + s * tile_bytes : tctx->mask + c0 * elem_size;
 
         htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) it);
+        if (ct == 0 && (kp->flags & HTP_TOP_K_MASK_BLOCK_PICK)) {
+            top_k_mask_resolve_block_pick(tctx, slot, tmp, dma_q, tr, 0u, NULL, 0u, false);
+        }
         if (is_f16) {
             top_k_mask_scatter_tile_f16(tctx, slot, mrow, tile, tmp, c0, ncols, 0, kp->n_top, true);
         } else {
@@ -540,6 +1030,8 @@ static void top_k_mask_thread_picks(const htp_thread_t * th, unsigned int nth, u
         n_pushed += top_k_mask_push_slice(dma_q, v, (dma_addr_t) slot, top_k->data, kp->n_top * sizeof(int32_t), kp->u.picks.top_slice_u * HTP_TOP_K_MASK_UNIT);
         if (kp->flags & HTP_TOP_K_MASK_HAS_EXTRA) {
             n_pushed += top_k_mask_push_slice(dma_q, v, (dma_addr_t) (slot + tctx->off_extra), extra->data, kp->n_extra * sizeof(int32_t), kp->u.picks.extra_slice_u * HTP_TOP_K_MASK_UNIT);
+        } else if (kp->flags & HTP_TOP_K_MASK_BLOCK_PICK) {
+            n_pushed += top_k_mask_push_slice(dma_q, v, (dma_addr_t) (slot + tctx->off_extra), extra->data, kp->n_blk * sizeof(int32_t), kp->u.picks.extra_slice_u * HTP_TOP_K_MASK_UNIT);
         }
         if (kp->flags & HTP_TOP_K_MASK_HAS_SCORE) {
             n_pushed += top_k_mask_push_slice(dma_q, v, (dma_addr_t) (slot + tctx->off_score), score->data, kp->score_bytes, kp->u.picks.score_slice_u * HTP_TOP_K_MASK_UNIT);
@@ -565,6 +1057,25 @@ static void top_k_mask_thread_picks(const htp_thread_t * th, unsigned int nth, u
     top_k_mask_barrier(&tctx->barrier, nth, tr, 0);
 
     HVX_Vector * tmp = (HVX_Vector *) (tctx->scratch + ith * HTP_TOP_K_MASK_SCRATCH_BYTES);
+    const bool block_pick = (kp->flags & HTP_TOP_K_MASK_BLOCK_PICK) != 0;
+    bool out_popped = false;
+    if (block_pick) {
+        if (ith == 0) {
+            if (tctx->emit_topk && wnb) {
+                top_k_mask_pop(dma_q, tr, 0);
+                out_popped = true;
+            }
+            htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, 0);
+            const dma_addr_t dst_tk_addr = tctx->emit_topk ? tctx->dst_topk_data : 0u;
+            top_k_mask_resolve_block_pick(tctx, slot, tmp, dma_q, tr, dst_tk_addr, flags, tile_bytes, false);
+            if (tctx->emit_topk) {
+                const uint32_t dirty_bytes = MIN(tile_bytes, hex_round_up(kp->n_extra * sizeof(int32_t), HTP_TOP_K_MASK_UNIT));
+                top_k_mask_fill(flags, dirty_bytes, 0);
+            }
+            htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, 0);
+        }
+        top_k_mask_barrier(&tctx->barrier, 2 * nth, tr, 1);
+    }
 
     for (uint32_t v = ith; v < n_virt; v += nth) {
         const uint32_t j0       = MIN(v * kp->u.picks.picks_per_hvx, kp->n_top);
@@ -580,10 +1091,12 @@ static void top_k_mask_thread_picks(const htp_thread_t * th, unsigned int nth, u
         htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) v);
     }
 
-    top_k_mask_barrier(&tctx->barrier, 2 * nth, tr, 1);
+    top_k_mask_barrier(&tctx->barrier, block_pick ? 3 * nth : 2 * nth, tr, block_pick ? 2 : 1);
 
     if (wnb) {
-        top_k_mask_pop(dma_q, tr, (uint16_t) ith);
+        if (!out_popped) {
+            top_k_mask_pop(dma_q, tr, (uint16_t) ith);
+        }
         // wb0 is 128B aligned (col0 is a multiple of 64 columns), the select may run past the row inside the tile
         htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) ith);
         top_k_mask_select(out + wb0, flags + wb0, hex_round_up(wnb, 128), kp->ninf);
@@ -601,6 +1114,40 @@ int op_top_k_mask(struct htp_ops_context * octx) {
     }
 
     const bool picks = kp->kernel_type == HTP_TOP_K_MASK_KERNEL_PICKS;
+    const bool emit_topk = (kp->flags & HTP_TOP_K_MASK_EMIT_TOPK) != 0;
+
+    dma_addr_t dst_topk_data = 0;
+    uint32_t   dst_topk_rs   = 0;
+    if (emit_topk) {
+        if ((kp->flags & HTP_TOP_K_MASK_BLOCK_PICK) == 0 || octx->ctx->mdev.count > 1) {
+            return HTP_STATUS_NO_SUPPORT;
+        }
+#ifdef HTP_OPS_CONTEXT_HAS_DSTS
+        const struct htp_tensor * dst_topk = octx->dsts[1];
+#else
+        const struct htp_tensor * dst_topk = NULL;
+#endif
+        const uint32_t total_rows = picks ? 1u : kp->u.rows.total_rows;
+        const uint32_t width      = kp->n_extra;
+        if (!dst_topk || dst_topk->type != HTP_TYPE_I32 || htp_tensor_is_extended(dst_topk) ||
+            dst_topk->data == 0u || (dst_topk->data & 3u) != 0u ||
+            dst_topk->nb[0] != sizeof(int32_t) || dst_topk->ne[3] != 1u) {
+            return HTP_STATUS_NO_SUPPORT;
+        }
+        if (dst_topk->ne[0] == width && dst_topk->ne[1] == total_rows && dst_topk->ne[2] == 1u &&
+            dst_topk->nb[1] >= width * sizeof(int32_t)) {
+            dst_topk_rs = dst_topk->nb[1];
+        } else if (dst_topk->ne[0] == 1u && dst_topk->ne[1] == width && dst_topk->ne[2] == total_rows &&
+                   dst_topk->nb[1] == sizeof(int32_t) && dst_topk->nb[2] >= width * sizeof(int32_t)) {
+            dst_topk_rs = dst_topk->nb[2];
+        } else {
+            return HTP_STATUS_NO_SUPPORT;
+        }
+        if ((dst_topk_rs & 3u) != 0u) {
+            return HTP_STATUS_NO_SUPPORT;
+        }
+        dst_topk_data = dst_topk->data;
+    }
 
     // mdev: ROWS gives this device a contiguous share of the rows, DMA writes are exempt from the 128B rule.
     // PICKS: every device scans the row, the write back is split by 64 column chunks.
@@ -640,9 +1187,12 @@ int op_top_k_mask(struct htp_ops_context * octx) {
         .off_score = kp->off_score_units * HTP_TOP_K_MASK_UNIT,
         .row0      = dev_row0,
         .row1      = dev_row0 + dev_rows,
-        .col0      = dev_c0,
-        .ncols_out = dev_cols,
-        .blocks    = VTCM_LAYOUT_PTR(uint8_t, vtcm, kp->off_blocks_u * HTP_TOP_K_MASK_UNIT),
+        .col0          = dev_c0,
+        .ncols_out     = dev_cols,
+        .dst_topk_data = dst_topk_data,
+        .dst_topk_rs   = dst_topk_rs,
+        .emit_topk     = emit_topk,
+        .blocks        = VTCM_LAYOUT_PTR(uint8_t, vtcm, kp->off_blocks_u * HTP_TOP_K_MASK_UNIT),
         .mask      = VTCM_LAYOUT_PTR(uint8_t, vtcm, kp->off_mask_u * HTP_TOP_K_MASK_UNIT),
         .rowin     = VTCM_LAYOUT_PTR(uint8_t, vtcm, kp->off_rowin_u * HTP_TOP_K_MASK_UNIT),
         .tiles     = VTCM_LAYOUT_PTR(uint8_t, vtcm, kp->off_tiles_u * HTP_TOP_K_MASK_UNIT),

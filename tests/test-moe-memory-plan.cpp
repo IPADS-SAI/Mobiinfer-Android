@@ -1,4 +1,5 @@
 #include "moe-memory-fixture.h"
+#include "moe_qwen3_static.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -349,10 +350,55 @@ static void test_vision_stepdown_and_context_scaling() {
     // Exact per-token KV math and auto Q8_0 KV policy
     {
         CHECK(!moe_should_use_q8_kv(4096, false),  "4k stays F16");
-        CHECK(!moe_should_use_q8_kv(8192, false),  "8k stays F16");
+        CHECK(!moe_should_use_q8_kv(7168, false),  "sub-8k stays F16");
+        CHECK(moe_should_use_q8_kv(8192, false),   "8k uses Q8_0 KV");
         CHECK(moe_should_use_q8_kv(16384, false),  "16k uses Q8_0 KV");
         CHECK(moe_should_use_q8_kv(32768, false),  "32k uses Q8_0 KV");
+        CHECK(!moe_should_use_q8_kv(8192, true),   "low_vmem 8k stays F16");
         CHECK(!moe_should_use_q8_kv(16384, true),  "low_vmem never enables Q8_0 KV");
+        CHECK(!moe_should_use_q8_kv(2048, false, /*is_minicpm5=*/true), "MiniCPM5 2k stays F16");
+        CHECK(moe_should_use_q8_kv(4096, false, /*is_minicpm5=*/true),  "MiniCPM5 4k uses Q8_0 KV");
+        CHECK(moe_should_use_q8_kv(8192, false, /*is_minicpm5=*/true),  "MiniCPM5 8k uses Q8_0 KV");
+        CHECK(!moe_should_use_q8_kv(4096, true, /*is_minicpm5=*/true),  "MiniCPM5 low_vmem 4k stays F16");
+
+        // Auto Q8_0 draft KV policy: ONLY non-SWA drafts at >=4K when target uses Q8_0 on !low_vmem
+        CHECK(!moe_should_use_q8_draft_kv(2048,  /*draft_swa=*/false, /*low_vmem=*/false, /*target_kv_q8_0=*/true),
+              "non-SWA draft <4k stays F16 even if target Q8_0");
+        CHECK(!moe_should_use_q8_draft_kv(4096,  /*draft_swa=*/false, /*low_vmem=*/false, /*target_kv_q8_0=*/false),
+              "non-SWA draft stays F16 when target is F16");
+        CHECK( moe_should_use_q8_draft_kv(4096,  /*draft_swa=*/false, /*low_vmem=*/false, /*target_kv_q8_0=*/true),
+              "MiniCPM5 non-SWA DSpark 4k enables Q8_0 draft KV");
+        CHECK( moe_should_use_q8_draft_kv(8192,  /*draft_swa=*/false, /*low_vmem=*/false, /*target_kv_q8_0=*/true),
+              "MiniCPM5 non-SWA DSpark 8k enables Q8_0 draft KV");
+        CHECK( moe_should_use_q8_draft_kv(16384, /*draft_swa=*/false, /*low_vmem=*/false, /*target_kv_q8_0=*/true),
+              "non-SWA DSpark 16k enables Q8_0 draft KV");
+        CHECK( moe_should_use_q8_draft_kv(32768, /*draft_swa=*/false, /*low_vmem=*/false, /*target_kv_q8_0=*/true),
+              "non-SWA DSpark 32k enables Q8_0 draft KV");
+        CHECK(!moe_should_use_q8_draft_kv(16384, /*draft_swa=*/false, /*low_vmem=*/true,  /*target_kv_q8_0=*/true),
+              "low_vmem never enables Q8_0 draft KV");
+        CHECK(!moe_should_use_q8_draft_kv(4096,  /*draft_swa=*/true,  /*low_vmem=*/false, /*target_kv_q8_0=*/true),
+              "Qwen4 DFlash2 legacy narrow SWA 4k stays F16");
+        CHECK(!moe_should_use_q8_draft_kv(16384, /*draft_swa=*/true,  /*low_vmem=*/false, /*target_kv_q8_0=*/true),
+              "Qwen4 DFlash2 legacy narrow SWA 16k stays F16");
+        CHECK(!moe_should_use_q8_draft_kv(32768, /*draft_swa=*/true,  /*low_vmem=*/false, /*target_kv_q8_0=*/true),
+              "Qwen4 DFlash2 legacy narrow SWA 32k stays F16");
+        // Explicit narrow SWA (2048 / 4096) stays F16; wide SWA (>= 8192) auto-enables Q8_0 at >= 8K ctx!
+        CHECK(!moe_should_use_q8_draft_kv(16384, /*draft_swa=*/true,  /*low_vmem=*/false, /*target_kv_q8_0=*/true, /*draft_n_swa=*/2048),
+              "Qwen4 DFlash2 SWA=2048 16k stays F16");
+        CHECK(!moe_should_use_q8_draft_kv(16384, /*draft_swa=*/true,  /*low_vmem=*/false, /*target_kv_q8_0=*/true, /*draft_n_swa=*/4096),
+              "Qwen4 DFlash2 SWA=4096 16k stays F16");
+        CHECK(!moe_should_use_q8_draft_kv(4096,  /*draft_swa=*/true,  /*low_vmem=*/false, /*target_kv_q8_0=*/true, /*draft_n_swa=*/8192),
+              "Wide-SWA=8192 at 4k ctx (effective span <8192) stays F16");
+        CHECK( moe_should_use_q8_draft_kv(8192,  /*draft_swa=*/true,  /*low_vmem=*/false, /*target_kv_q8_0=*/true, /*draft_n_swa=*/8192),
+              "Wide-SWA=8192 at 8k ctx auto-enables Q8_0 draft KV");
+        CHECK( moe_should_use_q8_draft_kv(16384, /*draft_swa=*/true,  /*low_vmem=*/false, /*target_kv_q8_0=*/true, /*draft_n_swa=*/8192),
+              "Wide-SWA=8192 at 16k ctx auto-enables Q8_0 draft KV");
+        CHECK( moe_should_use_q8_draft_kv(16384, /*draft_swa=*/true,  /*low_vmem=*/false, /*target_kv_q8_0=*/true, /*draft_n_swa=*/16384),
+              "Wide-SWA=16384 at 16k ctx auto-enables Q8_0 draft KV");
+        CHECK(!moe_should_use_q8_draft_kv(16384, /*draft_swa=*/true,  /*low_vmem=*/true,  /*target_kv_q8_0=*/true, /*draft_n_swa=*/8192),
+              "Wide-SWA=8192 low_vmem stays F16");
+        CHECK(!moe_should_use_q8_draft_kv(16384, /*draft_swa=*/true,  /*low_vmem=*/false, /*target_kv_q8_0=*/false, /*draft_n_swa=*/8192),
+              "Wide-SWA=8192 with F16 target stays F16");
 
         // Auto on-demand paged KV policy (>4K auto-enabled with page=256, init=2; overridable via runtime.json & env)
         CHECK(!moe_should_use_paged_kv(2048),  "2k disables auto paged KV");
@@ -402,6 +448,8 @@ static void test_vision_stepdown_and_context_scaling() {
               "Qwen3.5+DSpark F16 bpt=%lld (expected 30720)", (long long) moe_kv_bytes_per_token(q35, false));
         CHECK(moe_kv_bytes_per_token(q35, true) == 21120LL,
               "Qwen3.5+DSpark Q8_0 bpt=%lld (expected 21120)", (long long) moe_kv_bytes_per_token(q35, true));
+        CHECK(moe_kv_bytes_per_token(q35, true, true) == 16320LL,
+              "Qwen3.5+DSpark Q8_0+Q8_0 draft bpt=%lld (expected 16320)", (long long) moe_kv_bytes_per_token(q35, true, true));
 
         // Qwen4 + DFlash2 (10 attn + 10 idx + 5 draft)
         const auto q4 = make_qwen4_q2k(10200, 16, true);
@@ -409,6 +457,80 @@ static void test_vision_stepdown_and_context_scaling() {
               "Qwen4+DFlash2 F16 bpt=%lld (expected 38400)", (long long) moe_kv_bytes_per_token(q4, false));
         CHECK(moe_kv_bytes_per_token(q4, true) == 25200LL,
               "Qwen4+DFlash2 Q8_0 bpt=%lld (expected 25200)", (long long) moe_kv_bytes_per_token(q4, true));
+
+        // Qwen4 8K Q8_0 (Issue #379: >=8K enables Q8_0 KV) saves KV RAM vs F16 while preserving K=4 window.
+        {
+            auto q4_8k_f16 = make_qwen4_q2k(10200, 16, true);
+            q4_8k_f16.context_size = 8192;
+            q4_8k_f16.kv_paged     = true;
+            q4_8k_f16.draft_swa    = true;
+            q4_8k_f16.kv_q8_0      = false;
+
+            auto q4_8k_q8 = q4_8k_f16;
+            q4_8k_q8.kv_q8_0 = moe_should_use_q8_kv(8192, /*low_vmem=*/false);
+
+            const auto p_8k_f16 = moe_plan_memory(q4_8k_f16);
+            const auto p_8k_q8  = moe_plan_memory(q4_8k_q8);
+            CHECK(p_8k_q8.kv_q8_0, "Qwen4 8K auto-enables Q8_0 KV");
+            CHECK(p_8k_q8.extra_ctx_bytes < p_8k_f16.extra_ctx_bytes,
+                  "Qwen4 8K Q8_0 extra_ctx (%.1f MiB) < F16 (%.1f MiB)",
+                  p_8k_q8.extra_ctx_bytes / (double) kMiB, p_8k_f16.extra_ctx_bytes / (double) kMiB);
+            CHECK(p_8k_q8.total_slots >= p_8k_f16.total_slots && p_8k_q8.chunk.k == 4 &&
+                  p_8k_q8.estimated_bytes <= 10200LL * kDecMB,
+                  "Qwen4 8K Q8_0 preserves/grows K=4 window (W=%d vs F16 %d, est=%.2fGB)",
+                  p_8k_q8.total_slots, p_8k_f16.total_slots, p_8k_q8.estimated_bytes / 1e9);
+        }
+
+        // Wide-SWA (draft_n_swa=8192) on paged Qwen4 16K: draft_kv_q8_0=true vs false saves
+        // 8192 * 5 * (2048 - 1088) = 39,321,600 B (37.5 MiB), and draft_n_swa > 0 implies SWA
+        // even when caller leaves draft_swa=false.
+        {
+            const int64_t expected_saved = 8192LL * (5LL * (2048LL - 1088LL));
+            for (const bool flag_swa : { true, false }) {
+                auto p_f16 = make_qwen4_q2k(10200, 16, /*elastic=*/true);
+                p_f16.context_size  = 16384;
+                p_f16.kv_paged      = true;
+                p_f16.kv_q8_0       = true;
+                p_f16.draft_n_max   = 6;
+                p_f16.draft_swa     = flag_swa;
+                p_f16.draft_n_swa   = 8192;
+                p_f16.draft_kv_q8_0 = false;
+
+                auto p_q8 = p_f16;
+                p_q8.draft_kv_q8_0 = true;
+
+                const auto pl_f16 = moe_plan_memory(p_f16);
+                const auto pl_q8  = moe_plan_memory(p_q8);
+                CHECK(!pl_f16.draft_kv_q8_0 && pl_q8.draft_kv_q8_0,
+                      "Qwen4 16K wide-SWA (draft_swa=%d) propagates draft_kv_q8_0", flag_swa ? 1 : 0);
+                CHECK(pl_f16.extra_ctx_bytes - pl_q8.extra_ctx_bytes == expected_saved,
+                      "Qwen4 16K wide-SWA (draft_swa=%d) Q8_0 draft KV delta=%lld B (expected %lld B)",
+                      flag_swa ? 1 : 0,
+                      (long long) (pl_f16.extra_ctx_bytes - pl_q8.extra_ctx_bytes),
+                      (long long) expected_saved);
+                CHECK(pl_q8.fixed_bytes < pl_f16.fixed_bytes && pl_q8.total_slots >= pl_f16.total_slots,
+                      "Qwen4 16K wide-SWA (draft_swa=%d) Q8_0 lowers fixed (%.1f -> %.1f MiB, W %d -> %d)",
+                      flag_swa ? 1 : 0,
+                      pl_f16.fixed_bytes / (double) kMiB, pl_q8.fixed_bytes / (double) kMiB,
+                      pl_f16.total_slots, pl_q8.total_slots);
+            }
+            // Also verify draft_swa=false + draft_n_swa=8192 matches draft_swa=true + draft_n_swa=8192 identically.
+            auto p_true = make_qwen4_q2k(10200, 16, /*elastic=*/true);
+            p_true.context_size = 16384; p_true.kv_paged = true; p_true.kv_q8_0 = true;
+            p_true.draft_n_max = 6; p_true.draft_swa = true; p_true.draft_n_swa = 8192; p_true.draft_kv_q8_0 = true;
+            auto p_inferred = p_true;
+            p_inferred.draft_swa = false;
+            CHECK(moe_plan_memory(p_true).extra_ctx_bytes == moe_plan_memory(p_inferred).extra_ctx_bytes,
+                  "draft_n_swa=8192 infers SWA identically whether draft_swa is true or false");
+            // Same SWA inference in the low_vmem branch:
+            auto lv_true = make_qwen4_q2k(8000, 12, /*elastic=*/false);
+            lv_true.low_vmem = true; lv_true.context_size = 16384;
+            lv_true.draft_n_max = 6; lv_true.draft_swa = true; lv_true.draft_n_swa = 2048;
+            auto lv_inferred = lv_true;
+            lv_inferred.draft_swa = false;
+            CHECK(moe_plan_memory(lv_true).extra_ctx_bytes == moe_plan_memory(lv_inferred).extra_ctx_bytes,
+                  "low_vmem draft_n_swa=2048 infers SWA identically whether draft_swa is true or false");
+        }
 
         // Qwen4 16K/32K on 16 GB & 12 GB (elastic + non-elastic ubatch cap at 32K)
         auto q4_16k = make_qwen4_q2k(10200, 16, true);
@@ -516,6 +638,16 @@ static void test_monotonicity_and_special_models() {
         CHECK(plan.bank == 16 && plan.ubatch == 2 && plan.cache_slots == 8 && plan.prefetch == 0,
               "low_vmem bank=%d ubatch=%d cache=%d pf=%d",
               plan.bank, plan.ubatch, plan.cache_slots, plan.prefetch);
+        p.context_size = 16384;
+        const auto longer16k = moe_plan_memory(p);
+        CHECK(longer16k.extra_ctx_bytes > 0 &&
+              longer16k.estimated_bytes == plan.estimated_bytes + longer16k.extra_ctx_bytes,
+              "low_vmem accounts for KV beyond 4K (16K)");
+        p.context_size = 32768;
+        const auto longer32k = moe_plan_memory(p);
+        CHECK(longer32k.extra_ctx_bytes > longer16k.extra_ctx_bytes &&
+              longer32k.estimated_bytes == plan.estimated_bytes + longer32k.extra_ctx_bytes,
+              "low_vmem KV scales monotonically from 16K to 32K");
     }
 
     bool threw_lo = false;
@@ -861,9 +993,16 @@ static void test_qwen4_1m_streaming_kv() {
     CHECK(moe_clamp_context_size(2097152, true,  false, false, 16LL * kGiB) == 1048576, "Qwen4 16GB caps at 1M");
     CHECK(moe_clamp_context_size(1048576, true,  false, false, 12LL * kGiB) == 262144,  "Qwen4 12GB caps at 256K");
     CHECK(moe_clamp_context_size(1048576, true,  false, false, 8LL  * kGiB) == 131072,  "Qwen4 8GB caps at 128K");
-    CHECK(moe_clamp_context_size(1048576, true,  false, true,  16LL * kGiB) == 4096,    "Qwen4 low_vmem caps at 4K");
+    CHECK(moe_clamp_context_size(0,       true,  false, false, 16LL * kGiB) == 16384,   "Qwen4 default context is 16K");
+    CHECK(moe_clamp_context_size(1048576, true,  false, true,  16LL * kGiB) == 32768,   "Qwen4 low_vmem caps at safe 32K ceiling (prevents 32-bit VMEM OOM)");
+    CHECK(moe_clamp_context_size(32768,   true,  false, true,  16LL * kGiB) == 32768,   "Qwen4 low_vmem preserves 32K request");
+    CHECK(moe_clamp_context_size(16384,   true,  false, true,  16LL * kGiB) == 16384,   "Qwen4 low_vmem preserves 16K request");
+    CHECK(moe_clamp_context_size(0,       true,  false, true,  16LL * kGiB) == 16384,   "Qwen4 low_vmem defaults to 16K");
     CHECK(moe_clamp_context_size(1048576, false, true,  false, 16LL * kGiB) == 131072,  "Qwen3.5 stays capped at 128K");
+    CHECK(moe_clamp_context_size(131072,  false, true,  true,  16LL * kGiB) == 32768,   "Qwen3.5 low_vmem caps at 32K");
     CHECK(moe_clamp_context_size(1048576, false, false, false, 16LL * kGiB) == 32768,   "Other hybrid models stay capped at 32K");
+    CHECK(moe_clamp_context_size(32768,   false, false, true,  16LL * kGiB) == 16384,   "Non-hybrid low_vmem 16GB caps at 16K");
+    CHECK(moe_clamp_context_size(32768,   false, false, true,  8LL  * kGiB) == 8192,    "Non-hybrid low_vmem 8GB caps at 8K");
 
     // 2. Paged KV policy above 128K uses 16K pages (<= 64 reallocs to 1M) + 1 init page,
     //    cannot be bypassed by runtime.json/env, and leaves <=128K untouched at 256/2.
@@ -1069,7 +1208,558 @@ static void test_physical_layout_grouping() {
           plan_fixture.cache_slots, (long long) plan_fixture.bank_bytes);
 }
 
+static void test_minicpm5_15b_moe() {
+    auto make_mc5 = [](int budget_mb, int64_t ram_gb, int64_t layer_bytes, bool elastic, int ctx = 4096) {
+        MoeMemoryProbe p{};
+        p.budget_mb = budget_mb;
+        p.context_size = ctx;
+        p.phys_ram_bytes = ram_gb * kGiB;
+        p.n_active_layers = 27;
+        p.n_expert = 160;
+        p.n_expert_used = 16;
+        p.layer0_bytes = layer_bytes;
+        p.total_expert_bytes = 27LL * layer_bytes;
+        p.dense_bytes = 986587680LL;   // Q4_K mobile dense GGUF (~941 MiB)
+        p.draft_bytes = 246325152LL;   // DSpark Q4_0 (~235 MiB)
+        p.draft_n_max = 3;
+        p.is_qwen4 = false;
+        p.is_minicpm5 = true;
+        p.is_hybrid_gdn = false;
+        p.kv_q8_0 = moe_should_use_q8_kv(ctx, /*low_vmem=*/false, /*is_minicpm5=*/true);
+        p.draft_kv_q8_0 = moe_should_use_q8_draft_kv(ctx, /*draft_swa=*/false, /*low_vmem=*/false, p.kv_q8_0);
+        p.kv_paged = moe_should_use_paged_kv(ctx, /*low_vmem=*/false, budget_mb);
+        p.phase_reuse = !elastic;
+        p.chunk_paging = elastic;
+        p.shared_pf_dec_pool = elastic;
+        return p;
+    };
+
+    // 1. Attention layer count (1 leading dense + 27 MoE = 28) and exact 2x128=256 KV bytes/tok.
+    {
+        auto p = make_mc5(12400, 16, 216268800LL, /*elastic=*/true, 4096);
+        CHECK(p.attention_layers() == 28, "MiniCPM5 attention_layers=%d (expected 28)", p.attention_layers());
+        // Target 28*1024 + DSpark 5*1024 = 33,792 B/tok (F16); 28*544 + 5*1024 = 20,352 B/tok (Q8_0 target);
+        // 28*544 + 5*544 = 17,952 B/tok (Q8_0 target + Q8_0 DSpark draft, saving 2,400 B/tok = -46.9% draft KV).
+        CHECK(moe_kv_bytes_per_token(p, /*target_q8_0=*/false) == 33792LL,
+              "MiniCPM5+DSpark F16 bpt=%lld (expected 33792)", (long long) moe_kv_bytes_per_token(p, false));
+        CHECK(moe_kv_bytes_per_token(p, /*target_q8_0=*/true) == 20352LL,
+              "MiniCPM5+DSpark Q8_0 bpt=%lld (expected 20352)", (long long) moe_kv_bytes_per_token(p, true));
+        CHECK(moe_kv_bytes_per_token(p, /*target_q8_0=*/true, /*draft_q8_0=*/true) == 17952LL,
+              "MiniCPM5+DSpark Q8_0+Q8_0 bpt=%lld (expected 17952)", (long long) moe_kv_bytes_per_token(p, true, true));
+        p.draft_n_max = 0;
+        CHECK(moe_kv_bytes_per_token(p, /*target_q8_0=*/true) == 15232LL,
+              "MiniCPM5 target-only Q8_0 bpt=%lld (expected 15232)", (long long) moe_kv_bytes_per_token(p, true));
+        auto p_fallback_layers = p;
+        p_fallback_layers.n_active_layers = 0;
+        p_fallback_layers.n_attention_layers = -1;
+        CHECK(p_fallback_layers.attention_layers() == 28,
+              "MiniCPM5 attention_layers with unset n_active_layers=%d (expected 28)",
+              p_fallback_layers.attention_layers());
+    }
+
+    // 2. Context clamping: MiniCPM5 unlocks 128K on non-low_vmem, never 256K/1M,
+    //    and caps at 16K (>=12 GB) / 8K (<12 GB) on low_vmem.
+    {
+        CHECK(moe_clamp_context_size(131072, false, false, false, 16LL * kGiB, /*is_minicpm5=*/true) == 131072,
+              "MiniCPM5 16GB unlocks 128K");
+        CHECK(moe_clamp_context_size(131072, false, false, false, 12LL * kGiB, /*is_minicpm5=*/true) == 131072,
+              "MiniCPM5 12GB unlocks 128K");
+        CHECK(moe_clamp_context_size(262144, false, false, false, 16LL * kGiB, /*is_minicpm5=*/true) == 131072,
+              "MiniCPM5 caps at 128K (no 256K/1M streaming)");
+        CHECK(moe_clamp_context_size(131072, false, false, true,  16LL * kGiB, /*is_minicpm5=*/true) == 16384,
+              "MiniCPM5 low_vmem 16GB caps at 16K");
+        CHECK(moe_clamp_context_size(131072, false, false, true,  12LL * kGiB, /*is_minicpm5=*/true) == 16384,
+              "MiniCPM5 low_vmem 12GB caps at 16K");
+        CHECK(moe_clamp_context_size(131072, false, false, true,  8LL  * kGiB, /*is_minicpm5=*/true) == 8192,
+              "MiniCPM5 low_vmem 8GB caps at 8K");
+        CHECK(moe_clamp_context_size(0,      false, false, false, 16LL * kGiB, /*is_minicpm5=*/true) == 16384,
+              "Missing context defaults to 16K");
+        CHECK(moe_clamp_context_size(0,      false, false, true,  8LL  * kGiB, /*is_minicpm5=*/true) == 8192,
+              "Missing context on low_vmem 8GB all-attn clamps to 8K");
+    }
+
+    // 3. Q3_K Compact (216 MB/layer) on 16 GB (12,400 MB) and 12 GB (8,900 MB): full-resident W=160,
+    //    prefetch=0 (100% cache hit), K=4x40, base=2 (2 chunks shrinkable), bank=160, ubatch=256.
+    for (const auto & [budget_mb, ram_gb] : std::vector<std::pair<int, int64_t>>{{12400, 16}, {8900, 12}}) {
+        const auto plan = moe_plan_memory(make_mc5(budget_mb, ram_gb, 216268800LL, /*elastic=*/true, 4096));
+        CHECK(plan.n_expert == 160 && plan.n_expert_used == 16 && plan.n_active_layers == 27,
+              "MiniCPM5 Q3_K %dMB dims (%d/%d/%d)", budget_mb, plan.n_expert, plan.n_expert_used, plan.n_active_layers);
+        CHECK(plan.bank == 160 && plan.ubatch == 256,
+              "MiniCPM5 Q3_K %dMB bank=%d ubatch=%d", budget_mb, plan.bank, plan.ubatch);
+        CHECK(plan.total_slots == 160 && plan.cache_slots == 160 && plan.prefetch == 0,
+              "MiniCPM5 Q3_K %dMB full-resident W=%d cache=%d pf=%d",
+              budget_mb, plan.total_slots, plan.cache_slots, plan.prefetch);
+        CHECK(plan.chunk.k == 4 && plan.chunk.chunk_slots == 40 && plan.chunk.base_chunks == 2,
+              "MiniCPM5 Q3_K %dMB chunk K=%d cs=%d base=%d",
+              budget_mb, plan.chunk.k, plan.chunk.chunk_slots, plan.chunk.base_chunks);
+        CHECK(plan.estimated_bytes <= (int64_t) budget_mb * kDecMB,
+              "MiniCPM5 Q3_K %dMB fits budget (est=%.2fGB)", budget_mb, plan.estimated_bytes / 1e9);
+    }
+
+    // 4. Q4_0 (283 MB/layer): full-resident W=160 on 16 GB (12,400 MB), elastic partial window on 12 GB (8,900 MB).
+    {
+        const auto p16 = moe_plan_memory(make_mc5(12400, 16, 283115520LL, /*elastic=*/true, 4096));
+        CHECK(p16.total_slots == 160 && p16.cache_slots == 160 && p16.prefetch == 0 &&
+              p16.chunk.k == 4 && p16.chunk.chunk_slots == 40 && p16.estimated_bytes <= 12400LL * kDecMB,
+              "MiniCPM5 Q4_0 16G full-resident W=%d cache=%d pf=%d K=%d cs=%d est=%.2fGB",
+              p16.total_slots, p16.cache_slots, p16.prefetch, p16.chunk.k, p16.chunk.chunk_slots,
+              p16.estimated_bytes / 1e9);
+
+        const auto p12 = moe_plan_memory(make_mc5(8900, 12, 283115520LL, /*elastic=*/true, 4096));
+        CHECK(p12.total_slots < 160 && p12.cache_slots >= 16 && p12.chunk.k == 4 &&
+              p12.chunk.chunk_slots >= 16 && p12.estimated_bytes <= 8900LL * kDecMB,
+              "MiniCPM5 Q4_0 12G elastic partial W=%d cache=%d pf=%d K=%d cs=%d est=%.2fGB",
+              p12.total_slots, p12.cache_slots, p12.prefetch, p12.chunk.k, p12.chunk.chunk_slots,
+              p12.estimated_bytes / 1e9);
+    }
+
+    // 5. 128K Paged Q8_0 KV on 16 GB: stays full-resident W=160 with elastic chunk_paging for both Q3_K and Q4_0.
+    for (int64_t layer_b : {216268800LL, 283115520LL}) {
+        const auto p128k = moe_plan_memory(make_mc5(12400, 16, layer_b, /*elastic=*/true, 131072));
+        CHECK(p128k.kv_q8_0 && !p128k.kv_streaming,
+              "MiniCPM5 128K uses Q8_0 paged KV without 1M streamer");
+        CHECK(p128k.total_slots == 160 && p128k.cache_slots == 160 && p128k.prefetch == 0 &&
+              p128k.chunk.k == 4 && p128k.chunk.base_chunks == 2,
+              "MiniCPM5 128K (layer=%lld) W=%d cache=%d K=%d base=%d",
+              (long long) layer_b, p128k.total_slots, p128k.cache_slots, p128k.chunk.k, p128k.chunk.base_chunks);
+        CHECK(p128k.estimated_bytes <= 12400LL * kDecMB,
+              "MiniCPM5 128K fits 12.4 GB budget (est=%.2fGB)", p128k.estimated_bytes / 1e9);
+    }
+
+    // 6. Tight budget (5,200 MB) and low_vmem respect top-16 minimum cache slot floor (cache_slots >= 16).
+    {
+        const auto tight = moe_plan_memory(make_mc5(5200, 8, 283115520LL, /*elastic=*/true, 4096));
+        CHECK(tight.cache_slots >= 16 && (tight.chunk.k == 0 || tight.chunk.chunk_slots >= 16),
+              "MiniCPM5 tight 5.2GB respects top-16 floor (cache=%d K=%d cs=%d)",
+              tight.cache_slots, tight.chunk.k, tight.chunk.chunk_slots);
+        if (tight.chunk.k == 0) {
+            CHECK(!tight.shared_pf_dec_pool && tight.prefill_delta_bytes == 0,
+                  "chunk.k==0 disables shared_pf_dec_pool (shared=%d delta=%lld)",
+                  tight.shared_pf_dec_pool ? 1 : 0, (long long) tight.prefill_delta_bytes);
+        }
+
+        auto lv = make_mc5(8500, 12, 216268800LL, /*elastic=*/false, 4096);
+        lv.low_vmem = true;
+        const auto plan_lv = moe_plan_memory(lv);
+        CHECK(plan_lv.bank == 16 && plan_lv.ubatch == 1 && plan_lv.cache_slots == 16 && plan_lv.prefetch == 0,
+              "MiniCPM5 low_vmem top-16 legal (bank=%d ubatch=%d cache=%d pf=%d)",
+              plan_lv.bank, plan_lv.ubatch, plan_lv.cache_slots, plan_lv.prefetch);
+    }
+
+    // 7. Calibrated adaptive DSpark n_max_cap across all RAM tiers (16 GB: 7, 12 GB: 4, 8 GB / 5.2 GB: 3):
+    //    verify base_chunks < K and K=4 fused SLAB_NX holds across Q3_K and Q4_0 (including 128K on 16 GB).
+    {
+        struct TierCase {
+            int budget_mb;
+            int64_t ram_gb;
+            int64_t layer_bytes;
+            int ctx;
+            int draft_n_max;
+            int expect_k;
+            bool expect_full;
+        };
+        const TierCase cases[] = {
+            // 16 GB Q3_K & Q4_0 (4K and 128K) with adaptive n_max_cap=7 (8-row FRID verify, base=3 < K=4)
+            {12400, 16, 216268800LL,   4096, 7, 4, true},
+            {12400, 16, 283115520LL,   4096, 7, 4, true},
+            {10000, 16, 216268800LL,   4096, 7, 4, true},
+            {10000, 16, 283115520LL,   4096, 7, 4, true},
+            {12400, 16, 216268800LL, 131072, 7, 4, true},
+            {12400, 16, 283115520LL, 131072, 7, 4, true},
+            // Legacy n_max=6 also remains K=4, base=3 < 4
+            {12400, 16, 216268800LL,   4096, 6, 4, true},
+            {12400, 16, 283115520LL,   4096, 6, 4, true},
+            // 12 GB Q3_K & Q4_0 with adaptive n_max_cap=4 (verify_rows=5, base <= 3 < K=4)
+            { 8900, 12, 216268800LL,   4096, 4, 4, true},
+            { 8900, 12, 283115520LL,   4096, 4, 4, false},
+            { 8000, 12, 216268800LL,   4096, 4, 4, false},
+            { 8000, 12, 283115520LL,   4096, 4, 4, false},
+            // 8 GB (7,000 MB) and 5.2 GB (5,200 MB) with adaptive n_max_cap=3 (verify_rows=4)
+            { 7000,  8, 216268800LL,   4096, 3, 4, false},
+            { 7000,  8, 283115520LL,   4096, 3, 4, false},
+            { 5200,  8, 216268800LL,   4096, 3, 4, false},
+        };
+        for (const auto & tc : cases) {
+            auto p = make_mc5(tc.budget_mb, tc.ram_gb, tc.layer_bytes, /*elastic=*/true, tc.ctx);
+            p.draft_n_max = tc.draft_n_max;
+            const auto plan = moe_plan_memory(p);
+            CHECK(plan.chunk.k == tc.expect_k,
+                  "MiniCPM5 adaptive tier %dMB ctx=%d draft=%d: expected K=%d, got K=%d (W=%d cs=%d base=%d)",
+                  tc.budget_mb, tc.ctx, tc.draft_n_max, tc.expect_k,
+                  plan.chunk.k, plan.total_slots, plan.chunk.chunk_slots, plan.chunk.base_chunks);
+            CHECK(plan.chunk.base_chunks > 0 && plan.chunk.base_chunks < plan.chunk.k,
+                  "MiniCPM5 adaptive tier %dMB ctx=%d draft=%d: invalid base_chunks=%d >= K=%d",
+                  tc.budget_mb, tc.ctx, tc.draft_n_max, plan.chunk.base_chunks, plan.chunk.k);
+            if (tc.expect_full) {
+                CHECK(plan.total_slots == 160 && plan.cache_slots == 160 && plan.prefetch == 0,
+                      "MiniCPM5 adaptive tier %dMB ctx=%d expected full W=160 (got W=%d cache=%d pf=%d)",
+                      tc.budget_mb, tc.ctx, plan.total_slots, plan.cache_slots, plan.prefetch);
+            }
+            CHECK(plan.estimated_bytes <= (int64_t) tc.budget_mb * kDecMB,
+                  "MiniCPM5 adaptive tier %dMB ctx=%d exceeded budget (est=%.2fGB)",
+                  tc.budget_mb, tc.ctx, plan.estimated_bytes / 1e9);
+        }
+    }
+
+    // 8. Exact Q8_0 DSpark draft KV RAM savings at 8K / 16K / 32K (2,400 B/tok saved = 18.75 / 37.5 / 75 MiB)
+    //    and resulting fixed_bytes / expert-window relief on 12 GB Q4_0.
+    {
+        for (const int ctx : {8192, 16384, 32768}) {
+            auto p_f16 = make_mc5(8900, 12, 283115520LL, /*elastic=*/true, ctx);
+            p_f16.draft_kv_q8_0 = false;
+            auto p_q8 = p_f16;
+            p_q8.draft_kv_q8_0 = true;
+
+            const auto plan_f16 = moe_plan_memory(p_f16);
+            const auto plan_q8  = moe_plan_memory(p_q8);
+            const int64_t expected_saved = (int64_t) ctx * (5LL * (1024LL - 544LL));
+            CHECK(!plan_f16.draft_kv_q8_0 && plan_q8.draft_kv_q8_0,
+                  "MiniCPM5 %d ctx draft_kv_q8_0 flag propagated", ctx);
+            CHECK(plan_f16.extra_ctx_bytes - plan_q8.extra_ctx_bytes == expected_saved,
+                  "MiniCPM5 %d ctx Q8_0 DSpark extra_ctx saved=%lld B (expected %lld B)",
+                  ctx, (long long) (plan_f16.extra_ctx_bytes - plan_q8.extra_ctx_bytes),
+                  (long long) expected_saved);
+            CHECK(plan_q8.total_slots >= plan_f16.total_slots,
+                  "MiniCPM5 %d ctx Q8_0 DSpark preserves/grows W (%d vs %d)",
+                  ctx, plan_q8.total_slots, plan_f16.total_slots);
+        }
+        // At 32K on a tight 12 GB Q4_0 budget (8,900 MB, slot=47.8 MiB), saving 75 MiB recovers >= 1 chunk step.
+        auto p32_f16 = make_mc5(8900, 12, 283115520LL, /*elastic=*/true, 32768);
+        p32_f16.draft_kv_q8_0 = false;
+        auto p32_q8 = p32_f16;
+        p32_q8.draft_kv_q8_0 = true;
+        const auto pl32_f16 = moe_plan_memory(p32_f16);
+        const auto pl32_q8  = moe_plan_memory(p32_q8);
+        CHECK(pl32_q8.fixed_bytes < pl32_f16.fixed_bytes &&
+              pl32_q8.total_slots >= pl32_f16.total_slots,
+              "MiniCPM5 32K Q4_0 12G Q8_0 DSpark lowers fixed (%.1f -> %.1f MiB, W %d -> %d)",
+              pl32_f16.fixed_bytes / (double) kMiB, pl32_q8.fixed_bytes / (double) kMiB,
+              pl32_f16.total_slots, pl32_q8.total_slots);
+    }
+}
+
+static void test_heavy_dense_mixed_quant_accounting() {
+    // Tensor filter excludes demand-paged PLE, externalized *_exps.weight, and unused nextn layers.
+    CHECK(moe_should_count_resident_dense_tensor("token_embd.weight", true, 40),
+          "token_embd counted as resident dense");
+    CHECK(moe_should_count_resident_dense_tensor("output.weight", true, 40),
+          "output.weight counted as resident dense");
+    CHECK(moe_should_count_resident_dense_tensor("blk.0.attn_q.weight", true, 40),
+          "blk.0 dense attn counted");
+    CHECK(moe_should_count_resident_dense_tensor("blk.39.ffn_gate_shexp.weight", true, 40),
+          "blk.39 shared expert counted");
+    CHECK(!moe_should_count_resident_dense_tensor("per_layer_token_embd.weight", true, 40),
+          "PLE mmap table excluded from resident dense");
+    CHECK(!moe_should_count_resident_dense_tensor("blk.12.ffn_gate_exps.weight", true, 40),
+          "virtualized external expert tensor excluded when external experts attached");
+    CHECK(moe_should_count_resident_dense_tensor("blk.12.ffn_gate_exps.weight", false, 40),
+          "expert tensor counted when no external experts attached");
+    CHECK(!moe_should_count_resident_dense_tensor("blk.40.attn_q.weight", true, 40),
+          "unused nextn layer blk.40 excluded when effective_layers=40");
+    CHECK(moe_should_count_resident_dense_tensor("blk.40.attn_q.weight", true, -1),
+          "blk.40 counted when effective_layers unspecified");
+
+    // Heavy-dense mixed-precision Qwen4 (e.g. Q8_0/BF16 dense = 3.24 GiB inside a 14.4 GB PLE GGUF):
+    // exact resident_dense_bytes prevents the >= 4 GB heuristic from under-estimating dense RAM
+    // by > 2 GiB and over-planning W=192 on 16 GB devices.
+    auto p_legacy = make_qwen4_q3k(12600, 16, /*elastic=*/true);
+    p_legacy.context_size = 16384;
+    p_legacy.kv_q8_0 = true;
+    p_legacy.kv_paged = true;
+    p_legacy.draft_swa = true;
+    p_legacy.shared_pf_dec_pool = true;
+    p_legacy.dense_bytes = 15499644480LL; // 14.44 GB GGUF on disk
+    p_legacy.total_expert_bytes = 12650000000LL;
+    p_legacy.layer0_bytes = 316250000LL;
+
+    auto p_probed = p_legacy;
+    p_probed.resident_dense_bytes = 3481600000LL; // 3,320.3 MiB actual Q8_0/BF16 resident dense
+
+    const auto plan_legacy = moe_plan_memory(p_legacy);
+    const auto plan_probed = moe_plan_memory(p_probed);
+    CHECK(plan_probed.fixed_bytes >= plan_legacy.fixed_bytes + 1800000000LL,
+          "probed heavy dense adds >= 1.8 GB to fixed_bytes (probed=%.2f GiB vs legacy=%.2f GiB)",
+          plan_probed.fixed_bytes / (double) (1024LL * 1024LL * 1024LL),
+          plan_legacy.fixed_bytes / (double) (1024LL * 1024LL * 1024LL));
+    CHECK(plan_probed.total_slots < plan_legacy.total_slots,
+          "probed heavy dense shrinks planned window W=%d < legacy W=%d",
+          plan_probed.total_slots, plan_legacy.total_slots);
+    CHECK(plan_probed.chunk.k == 4 && plan_probed.estimated_bytes <= 12600LL * kDecMB,
+          "probed heavy dense keeps valid K=%d W=%d est=%.2f GB <= 12.60 GB",
+          plan_probed.chunk.k, plan_probed.total_slots, plan_probed.estimated_bytes / 1e9);
+}
+
+static void test_nonpaged_elastic_startup() {
+    // Issue #350: 12 GB tier, 5.9 GiB available, 8.6 GB virtual ceiling.
+    const int startup = moe_nonpaged_startup_budget_mb(8600, 6042);
+    CHECK(startup == 3800, "5.9 GiB should select the low-RAM floor, got %d", startup);
+    CHECK(moe_nonpaged_startup_budget_mb(3800, 6042) == 3800, "never increase a smaller budget");
+    CHECK(moe_nonpaged_startup_budget_mb(8600, 0) == 3800, "respect low-RAM planner floor");
+    CHECK(moe_nonpaged_startup_budget_mb(8600, -1) == 3800, "unreadable MemAvailable");
+    CHECK(moe_nonpaged_startup_budget_mb(8600, 6656) == 4294, "convert MiB to decimal MB");
+    CHECK(moe_nonpaged_startup_budget_mb(8600, 11000) == 8600, "ample headroom");
+    CHECK(moe_nonpaged_startup_budget_mb(12600, 11585) == 9463, "legacy 2-arg dual-HTP startup");
+
+    // 16 GB SM8750 nonpaged startup: target up to 8400 MB sweet spot (>= 8000 MB to unlock
+    // ubatch=256/batch=512/banks=1 and W >= 128 on Q2_K/HQ2) with ~1.8 GiB MemAvailable reserve.
+    const int s16_ample = moe_nonpaged_startup_budget_mb(12700, 11585, 16LL * kGiB);
+    CHECK(s16_ample == 8400, "16 GB ample MemAvailable caps at 8400 MB sweet spot, got %d", s16_ample);
+    const int s16_105g = moe_nonpaged_startup_budget_mb(12700, 10752, 16LL * kGiB);
+    CHECK(s16_105g == 8400, "16 GB 10.5 GiB MemAvailable reaches 8400 MB sweet spot, got %d", s16_105g);
+    const int s16_mid = moe_nonpaged_startup_budget_mb(12700, 9000, 16LL * kGiB);
+    CHECK(s16_mid >= 7400 && s16_mid <= 7800, "16 GB tight 9000 MiB safely backs off to 7.4-7.8 GB, got %d", s16_mid);
+    CHECK(moe_nonpaged_startup_budget_mb(6500, 11585, 16LL * kGiB) == 6500, "16 GB never exceeds requested_mb");
+    CHECK(moe_nonpaged_startup_budget_mb(12700, -1, 16LL * kGiB) == 3800, "16 GB unreadable MemAvailable falls back to 3800");
+    CHECK(moe_nonpaged_startup_budget_mb(12700, 2000, 16LL * kGiB) == 3800, "16 GB severe pressure falls back to 3800");
+    // 24 GB+ devices must NOT be artificially capped at 8400 MB.
+    CHECK(moe_nonpaged_startup_budget_mb(12700, 17000, 24LL * kGiB) == 12700, "24 GB ample MemAvailable stays uncapped");
+    CHECK(moe_nonpaged_startup_budget_mb(12700, 12000, 24LL * kGiB) == 9898, "24 GB partial MemAvailable preserves full 2560 MiB reserve");
+    // 12 GB and 8 GB devices keep the conservative 2560 MiB reserve.
+    CHECK(moe_nonpaged_startup_budget_mb(8600, 6042, 12LL * kGiB) == 3800, "12 GB keeps conservative reserve");
+    CHECK(moe_nonpaged_startup_budget_mb(8600, 6656, 8LL * kGiB) == 4294, "8 GB keeps conservative reserve");
+    {
+        // Healthy 16 GB SM8750 non-paged Q2_K (240 MiB/layer) and HQ2 (252 MiB/layer,
+        // DFlashSpine zero-KV, 4K & 16K paged Q8 KV) at avail=10.5 GiB must unlock
+        // ubatch >= 256, batch >= 512, banks=1, and W >= 128.
+        auto p16_q2k = make_qwen4_q2k(s16_105g, 16, /*elastic=*/false);
+        p16_q2k.layer0_bytes = 240LL * kMiB;
+        p16_q2k.total_expert_bytes = 40LL * p16_q2k.layer0_bytes;
+        p16_q2k.draft_n_max = 6;
+        p16_q2k.phase_reuse = false;
+        p16_q2k.kv_paged = true;
+        const auto plan16_q2k = moe_plan_memory(p16_q2k);
+        CHECK(plan16_q2k.ubatch >= 256 && plan16_q2k.batch >= 512 && plan16_q2k.prefill_banks == 1,
+              "16 GB SM8750 nonpaged Q2_K unlocks ubatch>=256/batch>=512/banks=1 (got u=%d b=%d banks=%d)",
+              plan16_q2k.ubatch, plan16_q2k.batch, plan16_q2k.prefill_banks);
+        CHECK(plan16_q2k.total_slots >= 128 && plan16_q2k.prefetch >= 12,
+              "16 GB SM8750 nonpaged Q2_K reaches W=%d >= 128 (pf=%d)",
+              plan16_q2k.total_slots, plan16_q2k.prefetch);
+
+        auto p16_hq2 = make_qwen4_q2k(s16_105g, 16, /*elastic=*/false); // 252 MiB/layer
+        p16_hq2.draft_n_max = 6;
+        p16_hq2.draft_zero_kv = true;
+        p16_hq2.context_size = 16384;
+        p16_hq2.kv_q8_0 = true;
+        p16_hq2.kv_paged = true;
+        p16_hq2.phase_reuse = false;
+        const auto plan16_hq2 = moe_plan_memory(p16_hq2);
+        CHECK(plan16_hq2.ubatch >= 256 && plan16_hq2.batch >= 512 && plan16_hq2.prefill_banks == 1,
+              "16 GB SM8750 nonpaged HQ2 16K unlocks ubatch>=256/batch>=512/banks=1 (got u=%d b=%d banks=%d)",
+              plan16_hq2.ubatch, plan16_hq2.batch, plan16_hq2.prefill_banks);
+        CHECK(plan16_hq2.total_slots >= 128 && plan16_hq2.prefetch >= 12,
+              "16 GB SM8750 nonpaged HQ2 16K reaches W=%d >= 128 (pf=%d)",
+              plan16_hq2.total_slots, plan16_hq2.prefetch);
+    }
+    for (auto p : {make_qwen4_q2k(startup, 12, false), make_qwen4_q3k(startup, 12, false)}) {
+        p.phase_reuse = false;  // standard dynamic window
+        p.low_ram_slimming = true;
+        p.kv_paged = true;
+        const auto plan = moe_plan_memory(p);
+        CHECK(plan.estimated_bytes <= startup * kDecMB, "fallback window fits physical budget");
+        CHECK(plan.chunk.k == 0 && !plan.shared_pf_dec_pool, "no paged-only allocations");
+    }
+}
+
+static void test_ram_tier_boundaries() {
+    CHECK(mobiinfer::ram_tier_from_bytes(0) == mobiinfer::RamTier::UNKNOWN,
+          "unknown RAM stays unknown");
+    CHECK(mobiinfer::ram_tier_from_decimal_mb(8000) == mobiinfer::RamTier::RAM_8G,
+          "8 GB RAM uses the 8 GB tier");
+    CHECK(mobiinfer::ram_tier_from_decimal_mb(16000) == mobiinfer::RamTier::RAM_16G,
+          "16 GB RAM uses the 16 GB tier");
+    CHECK(mobiinfer::ram_tier_from_decimal_mb(24000) == mobiinfer::RamTier::RAM_24G_PLUS,
+          "24 GB RAM uses the 24 GB+ tier");
+    CHECK(mobiinfer::ram_tier_from_decimal_mb(24000) >= mobiinfer::RamTier::RAM_16G,
+          "24 GB RAM retains the >=16 GB policy");
+}
+
+static void test_draft_zero_kv_and_mix23_alignment() {
+    // P1-5: Zero-KV drafts (DRAFT_DSPINE / DRAFT_MTP) must NOT subtract phantom
+    // 5-layer draft KV bytes (170-320 MiB at 32K) from the MoE decode pool budget.
+    auto p_phantom = make_qwen4_q2k(10200, 16, /*elastic=*/true);
+    p_phantom.context_size = 32768;
+    p_phantom.kv_q8_0 = true;
+    p_phantom.kv_paged = true;
+    p_phantom.draft_n_max = 6;
+    p_phantom.draft_swa = false;
+    p_phantom.draft_kv_q8_0 = false;
+    p_phantom.draft_zero_kv = false;
+
+    auto p_zero = p_phantom;
+    p_zero.draft_zero_kv = true;
+
+    auto p_nodraft = p_phantom;
+    p_nodraft.draft_n_max = 0;
+
+    // moe_kv_bytes_per_token excludes 5 * 2048 = 10,240 B/tok when draft_zero_kv == true.
+    const int64_t bpt_phantom = moe_kv_bytes_per_token(p_phantom, /*target_q8_0=*/false);
+    const int64_t bpt_zero    = moe_kv_bytes_per_token(p_zero,    /*target_q8_0=*/false);
+    const int64_t bpt_nodraft = moe_kv_bytes_per_token(p_nodraft, /*target_q8_0=*/false);
+    CHECK(bpt_phantom == 38400LL && bpt_zero == 28160LL && bpt_zero == bpt_nodraft,
+          "draft_zero_kv skips 10240 B/tok F16 draft KV (phantom=%lld zero=%lld nodraft=%lld)",
+          (long long) bpt_phantom, (long long) bpt_zero, (long long) bpt_nodraft);
+
+    const auto plan_phantom = moe_plan_memory(p_phantom);
+    const auto plan_zero    = moe_plan_memory(p_zero);
+    const auto plan_nodraft = moe_plan_memory(p_nodraft);
+    const int64_t saved_bytes = plan_phantom.extra_ctx_bytes - plan_zero.extra_ctx_bytes;
+    CHECK(plan_zero.extra_ctx_bytes == plan_nodraft.extra_ctx_bytes,
+          "draft_zero_kv extra_ctx_bytes (%.1f MiB) matches no-draft (%.1f MiB)",
+          plan_zero.extra_ctx_bytes / (double) kMiB, plan_nodraft.extra_ctx_bytes / (double) kMiB);
+    // 32K F16 draft KV (320 MiB) minus 4K F16 baseline (40 MiB) = 280 MiB reclaimed!
+    CHECK(saved_bytes == 280LL * kMiB,
+          "draft_zero_kv reclaims 280 MiB at 32K F16 draft (saved=%.1f MiB)",
+          saved_bytes / (double) kMiB);
+    CHECK(plan_zero.verify_rows == 7,
+          "draft_zero_kv keeps verify_rows=%d for n_max=6", plan_zero.verify_rows);
+    CHECK(plan_zero.total_slots >= plan_phantom.total_slots + 4,
+          "draft_zero_kv reclaims >= 4 decode slots/layer (zero W=%d vs phantom W=%d)",
+          plan_zero.total_slots, plan_phantom.total_slots);
+
+    // Also verify Q8_0 draft comparison (170 MiB - 40 MiB = 130 MiB) and low_vmem path.
+    auto p_phantom_q8 = p_phantom;
+    p_phantom_q8.draft_kv_q8_0 = true;
+    const auto plan_phantom_q8 = moe_plan_memory(p_phantom_q8);
+    CHECK(plan_phantom_q8.extra_ctx_bytes - plan_zero.extra_ctx_bytes == 130LL * kMiB,
+          "draft_zero_kv reclaims 130 MiB vs Q8_0 32K draft (saved=%.1f MiB)",
+          (plan_phantom_q8.extra_ctx_bytes - plan_zero.extra_ctx_bytes) / (double) kMiB);
+
+    auto p_low = p_zero;
+    p_low.low_vmem = true;
+    p_low.context_size = 16384;
+    p_low.kv_q8_0 = false;
+    auto p_low_phantom = p_low;
+    p_low_phantom.draft_zero_kv = false;
+    const auto plan_low_zero    = moe_plan_memory(p_low);
+    const auto plan_low_phantom = moe_plan_memory(p_low_phantom);
+    CHECK(plan_low_phantom.extra_ctx_bytes - plan_low_zero.extra_ctx_bytes == 12288LL * 10240LL,
+          "low_vmem draft_zero_kv skips 12K * 10240 B/tok draft KV");
+
+    // P1-4 Mix23 alignment: L0 = IQ3 (333 MiB) but avg = 259 MiB -> Q2_K u1024/b1024/pb2
+    auto p_mix23 = make_qwen4_q2k(10200, 16, /*elastic=*/true);
+    p_mix23.layer0_bytes = 333LL * kMiB;
+    p_mix23.total_expert_bytes = 40LL * 259LL * kMiB;
+    p_mix23.draft_n_max = 6;
+    p_mix23.draft_zero_kv = true;
+    const auto plan_mix23 = moe_plan_memory(p_mix23);
+    CHECK(plan_mix23.ubatch == 1024 && plan_mix23.batch == 1024 && plan_mix23.prefill_banks == 2,
+          "Mix23 (L0=333MiB, avg=259MiB) plans Q2_K u1024/b1024/pb2 (got u=%d b=%d pb=%d)",
+          plan_mix23.ubatch, plan_mix23.batch, plan_mix23.prefill_banks);
+}
+
+static void test_qwen3_static_banks() {
+    using namespace mobiinfer;
+
+    // The tiled Q4_K_M bundle has 24 Q6_K and 24 Q4_K down projections,
+    // with both types occurring on each side of a two-session split.
+    MoeMemoryProbe p{};
+    p.budget_mb = 12600;
+    p.context_size = 16384;
+    p.phys_ram_bytes = 16LL * kGiB;
+    p.n_active_layers = 48;
+    p.n_expert = 128;
+    p.n_expert_used = 8;
+    p.is_hybrid_gdn = p.phase_reuse = p.chunk_paging = false;
+    p.kv_q8_0 = true;
+    p.resident_dense_bytes = 997554176;
+    p.layer0_bytes = 408 * kMiB;
+    p.total_expert_bytes = 24 * (408 + 360) * kMiB;
+    nlohmann::json entries = nlohmann::json::array();
+    for (int il = 0; il < 48; ++il) {
+        for (const char * family : {"ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"}) {
+            const bool down = std::string(family) == "ffn_down_exps";
+            const bool q6 = down && il % 2 == 0;
+            entries.push_back({{"layer", il}, {"tensor_family", family}, {"quant_type", q6 ? "Q6_K" : "Q4_K"},
+                               {"shape", {down ? 768 : 2048, down ? 2048 : 768, 128}},
+                               {"bytes_per_expert", q6 ? 1290240 : 884736}});
+        }
+    }
+    const auto pack = [](void *, const void *, int type, int64_t ne0, int64_t ne1) -> size_t {
+        if (ne0 * ne1 != 2048 * 768) return 0;
+        return type == GGML_TYPE_Q6_K ? 1376256 : 983040;
+    };
+    int handles[2] = {};
+    const auto a = reinterpret_cast<ggml_backend_dev_t>(&handles[0]);
+    const auto b = reinterpret_cast<ggml_backend_dev_t>(&handles[1]);
+    const auto legacy = moe_plan_memory(p);
+    p.layout = qwen3_static_layout(p, entries, a, nullptr, pack);
+    CHECK(p.layout.groups.size() == 4 && moe_plan_memory(p).bank_bytes == 528 * kMiB,
+          "Qwen3 single HTP requires four prefill banks");
+    p.layout = qwen3_static_layout(p, entries, a, b, pack);
+    const auto dual = moe_plan_memory(p);
+    CHECK(p.layout.groups.size() == 8 && dual.bank_bytes == 1056 * kMiB &&
+          dual.bank_bytes - legacy.bank_bytes == 648 * kMiB && dual.slot_bytes == 144 * kMiB,
+          "Qwen3 mixed down matrices and both HTP devices must be charged");
+    CHECK(dual.total_slots < legacy.total_slots && dual.estimated_bytes <= p.budget_mb * kDecMB,
+          "Qwen3 fixed pool must fit after accounting for all physical banks");
+    CHECK(qwen3_static_budget_mb(12600, 10743, p.phys_ram_bytes) == 9377 &&
+          qwen3_static_budget_mb(7800, 10743, p.phys_ram_bytes) == 7800 &&
+          qwen3_static_budget_mb(12600, 1800, p.phys_ram_bytes) == 0 &&
+          qwen3_static_budget_mb(12600, -1, p.phys_ram_bytes) == kMoeMinBudgetMb &&
+          qwen3_static_budget_mb(15000, 19000, 24 * kGiB) == 15000,
+          "Qwen3 respect both available memory and the requested upper bound");
+    // On the P0110 dual HTP build, MemAvailable needed about 250 ms to
+    // recover after unload. A real shortfall must still clamp at the deadline.
+    const int transient = qwen3_static_budget_mb(7800, 5885, p.phys_ram_bytes);
+    const int settled = qwen3_static_budget_mb(7800, 10681, p.phys_ram_bytes);
+    CHECK(transient == 4283 && qwen3_release_poll_ms(42, 7800, transient) == 25 &&
+          settled == 7800 && qwen3_release_poll_ms(250, 7800, settled) == 0,
+          "re-read only while a recent unload limits the Qwen3 window");
+    CHECK(qwen3_release_poll_ms(-1, 7800, transient) == 0 &&
+          qwen3_release_poll_ms(499, 7800, transient) == 1 &&
+          qwen3_release_poll_ms(500, 7800, transient) == 0 &&
+          qwen3_release_poll_ms(900, 7800, transient) == 0,
+          "Qwen3 release check must stop at its original deadline");
+    p.budget_mb = qwen3_static_budget_mb(12600, 10743, p.phys_ram_bytes);
+    const auto bounded = moe_plan_memory(p);
+    CHECK(bounded.total_slots < dual.total_slots && bounded.estimated_bytes <= p.budget_mb * kDecMB &&
+          qwen3_static_fits(p, bounded, bounded.total_slots, bounded.bank, bounded.prefill_banks),
+          "Qwen3 static window must shrink before model allocation");
+    CHECK(!qwen3_static_fits(p, bounded, 64, bounded.bank, bounded.prefill_banks) &&
+          !qwen3_static_fits(p, bounded, bounded.total_slots, bounded.bank, 2),
+          "Qwen3 explicit cache and bank overrides must respect the memory ceiling");
+    p.low_ram_slimming = true;
+    p.budget_mb = 3800;
+    const auto floor = moe_plan_memory(p);
+    CHECK(floor.total_slots == 8 && floor.estimated_bytes > p.budget_mb * kDecMB &&
+          !qwen3_static_fits(p, floor, floor.total_slots, floor.bank, floor.prefill_banks),
+          "a valid top-k window alone does not guarantee enough memory");
+    auto invalid = entries;
+    invalid[0]["layer"] = 1ULL << 32;
+    CHECK(qwen3_static_layout(p, invalid, a, b, pack).groups.empty(),
+          "oversize layer numbers must not wrap to a valid Qwen3 layer");
+    invalid = entries;
+    invalid[0]["shape"][1] = 768.25;
+    CHECK(qwen3_static_layout(p, invalid, a, b, pack).groups.empty(),
+          "fractional shapes must not reach the packer");
+    invalid = entries;
+    invalid[0].erase("tensor_family");
+    CHECK(qwen3_static_layout(p, invalid, a, b, pack).groups.empty() &&
+          qwen3_static_layout(p, entries, a, b, nullptr).groups.empty(),
+          "incomplete manifests and a missing packer use legacy accounting");
+    ++p.total_expert_bytes;
+    CHECK(qwen3_static_layout(p, entries, a, b, pack).groups.empty(),
+          "Qwen3 manifest must agree with the on-disk file lengths");
+    --p.total_expert_bytes;
+    p.layout = {};
+    p.layer0_bytes = 0;
+    const auto fallback = moe_plan_memory(p);
+    p.budget_mb = int((fallback.estimated_bytes + kDecMB - 1) / kDecMB);
+    CHECK(qwen3_static_fits(p, fallback, fallback.total_slots, fallback.bank, fallback.prefill_banks) &&
+          !qwen3_static_fits(p, fallback, fallback.total_slots, fallback.bank * 2, fallback.prefill_banks),
+          "Qwen3 legacy estimates can only cover the bank width used by the planner");
+    --p.budget_mb;
+    CHECK(!qwen3_static_fits(p, fallback, fallback.total_slots, fallback.bank, fallback.prefill_banks),
+          "Qwen3 legacy estimates must still charge prefill when layer zero is absent");
+    entries[0] = entries[1];
+    CHECK(qwen3_static_layout(p, entries, a, b, pack).groups.empty(),
+          "duplicate family must not publish a partial Qwen3 layout");
+}
+
 int main() {
+    test_qwen3_static_banks();
+    test_nonpaged_elastic_startup();
+    test_ram_tier_boundaries();
     test_16g_verified_profiles();
     test_12g_and_low_budgets();
     test_vision_stepdown_and_context_scaling();
@@ -1080,6 +1770,9 @@ int main() {
     test_low_ram_base_slimming();
     test_qwen4_1m_streaming_kv();
     test_physical_layout_grouping();
+    test_minicpm5_15b_moe();
+    test_heavy_dense_mixed_quant_accounting();
+    test_draft_zero_kv_and_mix23_alignment();
     std::printf("test-moe-memory-plan: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

@@ -34,7 +34,31 @@
 #include <string>
 #include <vector>
 
+#if defined(__has_feature)
+#  if __has_feature(address_sanitizer) || __has_feature(undefined_behavior_sanitizer) || \
+      __has_feature(memory_sanitizer) || __has_feature(thread_sanitizer)
+#    define NGRAM_TEST_HAS_SANITIZER 1
+#  endif
+#endif
+#if !defined(NGRAM_TEST_HAS_SANITIZER) && \
+    (defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_UNDEFINED__) || defined(__SANITIZE_THREAD__))
+#  define NGRAM_TEST_HAS_SANITIZER 1
+#endif
+#if !defined(NGRAM_TEST_HAS_SANITIZER)
+#  define NGRAM_TEST_HAS_SANITIZER 0
+#endif
+
 namespace {
+
+#if NGRAM_TEST_HAS_SANITIZER
+constexpr double       kAdaptiveLenMedianSlaUs = 10.0;
+constexpr double       kNgramMedianSlaUs       = 200.0;
+constexpr const char * kSlaSuffix              = " (sanitizer)";
+#else
+constexpr double       kAdaptiveLenMedianSlaUs = 1.0;
+constexpr double       kNgramMedianSlaUs       = 20.0;
+constexpr const char * kSlaSuffix              = "";
+#endif
 
 int g_pass = 0;
 int g_fail = 0;
@@ -383,17 +407,30 @@ void test_adaptive_len_unit() {
         CHECK(!common_speculative_adaptive_parse_buckets_env("0,5", bad_mask));
         CHECK(bad_mask == 0xdeadbeefu);
 
-        // Latency SLA: < 1 us per call (10,000 iterations)
+        // Latency SLA: median per-call latency across 21 batches x 500 iterations
+        // (immune to isolated OS scheduler preemptions on shared CI runners).
         const float probs[5] = { 0.75f, 0.62f, 0.50f, 0.35f, 0.25f };
+        constexpr int kBatches    = 21;
+        constexpr int kBatchIters = 500;
         volatile int32_t sink = 0;
-        const auto t0 = std::chrono::steady_clock::now();
-        for (int i = 0; i < 10000; ++i) {
-            sink += common_speculative_adaptive_len_select(cfg, probs, 5, 5).k_selected;
+        std::vector<double> batch_us;
+        batch_us.reserve(kBatches);
+        for (int b = 0; b < kBatches; ++b) {
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < kBatchIters; ++i) {
+                sink += common_speculative_adaptive_len_select(cfg, probs, 5, 5).k_selected;
+            }
+            const auto t1 = std::chrono::steady_clock::now();
+            batch_us.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count() /
+                               static_cast<double>(kBatchIters));
         }
-        const auto t1 = std::chrono::steady_clock::now();
-        const double avg_us = std::chrono::duration<double, std::micro>(t1 - t0).count() / 10000.0;
-        std::printf("  [PERF] adaptive_len_select avg=%.4f us (SLA < 1.0 us, sink=%d)\n", avg_us, (int) sink);
-        CHECK(avg_us < 1.0);
+        std::sort(batch_us.begin(), batch_us.end());
+        const double median_us = batch_us[batch_us.size() / 2];
+        const double max_us    = batch_us.back();
+        std::printf("  [PERF] adaptive_len_select median=%.4f us max=%.4f us (SLA p50 < %.1f us%s, sink=%d)\n",
+                    median_us, max_us, kAdaptiveLenMedianSlaUs, kSlaSuffix, (int) sink);
+        CHECK_MSG(median_us < kAdaptiveLenMedianSlaUs,
+                  "adaptive_len_select median latency exceeded SLA: " + std::to_string(median_us) + " us");
     }
 }
 
@@ -541,7 +578,7 @@ void test_ngram_prematch_unit() {
         CHECK(st.cooldown_remaining == 4);
     }
 
-    // 2e. Sliding-window long-context (32K tokens) & pathological identical-token latency SLA (< 100 us).
+    // 2e. Sliding-window long-context (32K tokens) & pathological identical-token O(1) bounds + median latency SLA.
     {
         common_speculative_ngram_config cfg{};
         cfg.enabled         = true;
@@ -559,11 +596,18 @@ void test_ngram_prematch_unit() {
 
         common_speculative_ngram_state st{};
         st.reset(cfg, long_ctx);
+        CHECK(st.stats.n_rebuilds == 1u);
+        CHECK(st.stats.n_index_inserts == static_cast<uint64_t>(cfg.effective_window_pow2()));
+        const uint64_t inserts_before = st.stats.n_index_inserts;
+        const size_t   len_before     = long_ctx.size();
+        size_t         last_synced_len = len_before;
 
         // Run 500 incremental decode steps (alternating copied spans from window & fresh tokens)
         std::vector<double> query_us;
         query_us.reserve(500);
         std::vector<llama_token> out;
+        out.reserve(5);
+        const size_t sliding_out_cap = out.capacity();
         int hits = 0;
         for (int step = 0; step < 500; ++step) {
             llama_token id_last = 0;
@@ -578,6 +622,7 @@ void test_ngram_prematch_unit() {
                 long_ctx.push_back(static_cast<llama_token>(tok_dist(rng)));
                 id_last = static_cast<llama_token>(tok_dist(rng));
             }
+            last_synced_len = long_ctx.size();
             const auto t0 = std::chrono::steady_clock::now();
             const bool hit = st.try_draft(cfg, long_ctx, id_last, 5, out);
             const auto t1 = std::chrono::steady_clock::now();
@@ -589,31 +634,88 @@ void test_ngram_prematch_unit() {
             long_ctx.push_back(id_last);
         }
         std::sort(query_us.begin(), query_us.end());
-        const double p50 = query_us[query_us.size() / 2];
-        const double p99 = query_us[(query_us.size() * 99) / 100];
-        std::printf("  [PERF] ngram 32K sliding window: hits=%d/500 p50=%.3f us p99=%.3f us (SLA < 100 us)\n",
-                    hits, p50, p99);
+        const double p50    = query_us[query_us.size() / 2];
+        const double p99    = query_us[(query_us.size() * 99) / 100];
+        const double max_us = query_us.back();
+        const uint64_t max_probe_cap = static_cast<uint64_t>(cfg.effective_max_chain_probe());
+        std::printf("  [PERF] ngram 32K sliding window: hits=%d/500 p50=%.3f us p99=%.3f us max=%.3f us max_probes=%llu (SLA p50 < %.1f us%s)\n",
+                    hits, p50, p99, max_us,
+                    static_cast<unsigned long long>(st.stats.max_chain_probes),
+                    kNgramMedianSlaUs, kSlaSuffix);
         CHECK(hits >= 200);
-        CHECK(p50 < 20.0);
-        CHECK(p99 < 100.0);
+        CHECK(st.stats.n_rebuilds == 1u);
+        CHECK(st.stats.n_index_inserts - inserts_before == static_cast<uint64_t>(last_synced_len - len_before));
+        CHECK(st.stats.max_chain_probes <= max_probe_cap);
+        CHECK(st.stats.n_chain_probes <= 500u * max_probe_cap);
+        CHECK(out.capacity() == sliding_out_cap);
+        CHECK_MSG(p50 < kNgramMedianSlaUs,
+                  "ngram 32K sliding window median latency exceeded SLA: " + std::to_string(p50) + " us");
 
-        // Pathological all-identical tokens (worst-case hash collision chain) must still be < 100 us!
+        // Pathological all-identical tokens (worst-case 16K hash collision chain):
+        // verify deterministic O(1) complexity invariants (zero rebuilds, 1 insert/step,
+        // strict probe cap, zero hot-path reallocation) plus preemption-proof median latency.
         std::vector<llama_token> patho(20000, 7);
         common_speculative_ngram_state st_patho{};
         st_patho.reset(cfg, patho);
+        CHECK(st_patho.stats.n_rebuilds == 1u);
+        CHECK(st_patho.stats.n_index_inserts == static_cast<uint64_t>(cfg.effective_window_pow2()));
+        const uint64_t patho_inserts_before = st_patho.stats.n_index_inserts;
+        const uint64_t patho_probes_before  = st_patho.stats.n_chain_probes;
+        out.reserve(5);
+        const size_t out_cap_before = out.capacity();
+
+        constexpr int kPathoSteps = 100;
         std::vector<double> patho_us;
-        patho_us.reserve(100);
-        for (int i = 0; i < 100; ++i) {
+        patho_us.reserve(kPathoSteps);
+        for (int i = 0; i < kPathoSteps; ++i) {
             patho.push_back(7);
             const auto t0 = std::chrono::steady_clock::now();
-            st_patho.try_draft(cfg, patho, 7, 5, out);
+            const bool hit = st_patho.try_draft(cfg, patho, 7, 5, out);
             const auto t1 = std::chrono::steady_clock::now();
             patho_us.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+            // Most recent maximal match is at len - n_min - 1 (avail = 1 < min_draft = 2),
+            // so try_draft walks the full probe cap and cleanly returns false.
+            CHECK(!hit);
+            CHECK(out.empty());
         }
         std::sort(patho_us.begin(), patho_us.end());
-        const double patho_p99 = patho_us[99];
-        std::printf("  [PERF] ngram pathological 20K identical tokens: p99=%.3f us (SLA < 100 us)\n", patho_p99);
-        CHECK(patho_p99 < 100.0);
+        const double patho_p50 = patho_us[patho_us.size() / 2];
+        const double patho_p95 = patho_us[(patho_us.size() * 95) / 100];
+        const double patho_max = patho_us.back();
+        std::printf("  [PERF] ngram pathological 20K identical tokens: p50=%.3f us p95=%.3f us max=%.3f us max_probes=%llu (SLA p50 < %.1f us%s)\n",
+                    patho_p50, patho_p95, patho_max,
+                    static_cast<unsigned long long>(st_patho.stats.max_chain_probes),
+                    kNgramMedianSlaUs, kSlaSuffix);
+        CHECK(st_patho.stats.n_rebuilds == 1u);
+        CHECK(st_patho.stats.n_index_inserts - patho_inserts_before == static_cast<uint64_t>(kPathoSteps));
+        CHECK(st_patho.stats.max_chain_probes == max_probe_cap);
+        CHECK(st_patho.stats.n_chain_probes - patho_probes_before ==
+              static_cast<uint64_t>(kPathoSteps) * max_probe_cap);
+        CHECK(out.capacity() == out_cap_before);
+        CHECK_MSG(patho_p50 < kNgramMedianSlaUs,
+                  "ngram pathological 20K median latency exceeded SLA: " + std::to_string(patho_p50) + " us");
+
+        // Tighter max_chain_probe control: confirms the probe cap dynamically tracks config
+        // and stats::add_from() aggregates insert/probe counters accurately.
+        common_speculative_ngram_config cfg_tight = cfg;
+        cfg_tight.max_chain_probe = 4;
+        common_speculative_ngram_state st_tight{};
+        st_tight.reset(cfg_tight, patho);
+        for (int i = 0; i < 10; ++i) {
+            patho.push_back(7);
+            CHECK(!st_tight.try_draft(cfg_tight, patho, 7, 5, out));
+            CHECK(out.empty());
+        }
+        CHECK(st_tight.stats.n_rebuilds == 1u);
+        CHECK(st_tight.stats.max_chain_probes == 4u);
+        CHECK(st_tight.stats.n_chain_probes == 40u);
+
+        common_speculative_ngram_stats agg{};
+        agg.add_from(st_tight.stats);
+        agg.add_from(st_patho.stats);
+        CHECK(agg.n_index_inserts == st_tight.stats.n_index_inserts + st_patho.stats.n_index_inserts);
+        CHECK(agg.n_chain_probes == st_tight.stats.n_chain_probes + st_patho.stats.n_chain_probes);
+        CHECK(agg.max_chain_probes == max_probe_cap);
     }
 
     // 2f. Env config resolver check.
@@ -629,6 +731,490 @@ void test_ngram_prematch_unit() {
         CHECK(cfg.n_max_gram == 10);
         CHECK(cfg.cooldown_steps == 3);
         CHECK(!cfg.require_unique);
+    }
+
+    // 2g. Default 32K sliding window indexing (matches >16K back in a 28K prompt).
+    {
+        common_speculative_ngram_config cfg{};
+        CHECK(cfg.max_window == 32768);
+        CHECK(cfg.effective_window_pow2() == 32768);
+        cfg.enabled = true;
+
+        std::mt19937 rng(2026);
+        std::uniform_int_distribution<int32_t> tok_dist(200, 40000);
+        std::vector<llama_token> prompt(26000);
+        for (size_t i = 0; i < prompt.size(); ++i) {
+            prompt[i] = static_cast<llama_token>(tok_dist(rng));
+        }
+        // Place a distinct 6-gram + continuation at offset 1000 (~25,000 tokens back, outside old 16K window).
+        const std::vector<llama_token> span = { 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21 };
+        for (size_t i = 0; i < span.size(); ++i) {
+            prompt[1000 + i] = span[i];
+        }
+        // Append prefix [11, 12, 13, 14, 15] and query id_last = 16 at long context n_kv = 26005.
+        for (int i = 0; i < 5; ++i) {
+            prompt.push_back(span[static_cast<size_t>(i)]);
+        }
+
+        common_speculative_ngram_state st{};
+        st.reset(cfg, prompt);
+        std::vector<llama_token> out;
+        common_speculative_ngram_context ctx{};
+        ctx.n_kv = static_cast<int32_t>(prompt.size());
+        CHECK(st.try_draft(cfg, prompt, /*id_last=*/16, /*caller_n_max=*/5, out, ctx));
+        CHECK(out == (std::vector<llama_token>{ 17, 18, 19, 20, 21 }));
+        st.on_accept(cfg, 5);
+    }
+
+    // 2h. Long-context precision gating (n_kv >= 2048 & compute_inflated + EV verify budget).
+    {
+        common_speculative_ngram_config cfg{};
+        cfg.enabled = true;
+
+        // Build prompt containing:
+        //   - A unique 4-gram [30,31,32,33] -> [90,91,92,93,94] (preceded by 300)
+        //   - A unique 5-gram [40,41,42,43,44] -> [95,96,97,98,99] (preceded by 400)
+        //   - An ambiguous 6-gram [50,51,52,53,54,55] with two continuations, disambiguated at length 7
+        std::vector<llama_token> base = {
+            300, 30, 31, 32, 33, 90, 91, 92, 93, 94,
+            400, 40, 41, 42, 43, 44, 95, 96, 97, 98, 99,
+            501, 50, 51, 52, 53, 54, 55, 110, 111, 112, 113, 114,
+            502, 50, 51, 52, 53, 54, 55, 120, 121, 122, 123, 124,
+        };
+        std::vector<llama_token> out;
+        common_speculative_ngram_state st{};
+
+        // Short context (n_kv = 512): unique 4-gram [30,31,32,33] HITS!
+        {
+            std::vector<llama_token> p = base;
+            p.insert(p.end(), { 999, 30, 31, 32 });
+            st.reset(cfg, p);
+            common_speculative_ngram_context ctx{};
+            ctx.n_kv = 512;
+            CHECK(st.try_draft(cfg, p, 33, 5, out, ctx));
+            CHECK(out == (std::vector<llama_token>{ 90, 91, 92, 93, 94 }));
+        }
+
+        // Long context (n_kv = 2048): 4-gram [30,31,32,33] MUST skip (best_len=4 < long_ctx_n_min=5)!
+        {
+            std::vector<llama_token> p = base;
+            p.insert(p.end(), { 999, 30, 31, 32 });
+            st.reset(cfg, p);
+            common_speculative_ngram_context ctx{};
+            ctx.n_kv = 2048;
+            CHECK(!st.try_draft(cfg, p, 33, 5, out, ctx));
+            CHECK(st.stats.n_long_ctx_skips == 1);
+            CHECK(out.empty());
+        }
+
+        // Long context (n_kv = 4096): unique 5-gram [40,41,42,43,44] HITS!
+        {
+            std::vector<llama_token> p = base;
+            p.insert(p.end(), { 999, 40, 41, 42, 43 });
+            st.reset(cfg, p);
+            common_speculative_ngram_context ctx{};
+            ctx.n_kv = 4096;
+            CHECK(st.try_draft(cfg, p, 44, 5, out, ctx));
+            CHECK(out == (std::vector<llama_token>{ 95, 96, 97, 98, 99 }));
+        }
+
+        // Long context (n_kv = 4096): ambiguous 6-gram [50..55] skips (6 < long_ctx_ambig_min=7),
+        // while 7-gram [501, 50..55] disambiguates and HITS!
+        {
+            std::vector<llama_token> p_ambig = base;
+            p_ambig.insert(p_ambig.end(), { 888, 50, 51, 52, 53, 54 });
+            st.reset(cfg, p_ambig);
+            common_speculative_ngram_context ctx{};
+            ctx.n_kv = 4096;
+            CHECK(!st.try_draft(cfg, p_ambig, 55, 5, out, ctx));
+            CHECK(st.stats.n_ambiguous_skips == 1);
+
+            std::vector<llama_token> p_uniq7 = base;
+            p_uniq7.insert(p_uniq7.end(), { 501, 50, 51, 52, 53, 54 });
+            st.reset(cfg, p_uniq7);
+            CHECK(st.try_draft(cfg, p_uniq7, 55, 5, out, ctx));
+            CHECK(out == (std::vector<llama_token>{ 110, 111, 112, 113, 114 }));
+        }
+
+        // Compute-inflated EV gating (16K high verify slope c_row = 0.22):
+        // - Borderline 5-gram is capped <= inflated_max_draft (4) and EV-optimized.
+        // - After repeated 0-accept prose rejections drop acc_rate_ema -> 0, borderline 5-gram is EV-skipped,
+        //   while a strong 7-gram unique verbatim span STILL fires!
+        {
+            common_speculative_ngram_config ev_cfg = cfg;
+            ev_cfg.cooldown_steps   = 0;
+            ev_cfg.reject_ttl_steps = 0;
+
+            std::vector<llama_token> p5 = base;
+            p5.insert(p5.end(), { 999, 40, 41, 42, 43 });
+            st.reset(ev_cfg, p5);
+
+            common_speculative_ngram_context inf_ctx{};
+            inf_ctx.n_kv                 = 16384;
+            inf_ctx.compute_inflated     = true;
+            inf_ctx.verify_row_cost_frac = 0.22f;
+
+            CHECK(st.try_draft(ev_cfg, p5, 44, 6, out, inf_ctx));
+            CHECK(static_cast<int32_t>(out.size()) <= ev_cfg.inflated_max_draft);
+
+            // Once empirically proven high acceptance (>= 2 hits, acc_rate_ema >= 0.70), lift the
+            // borderline inflated_max_draft cap so EV-justified full-length code/doc drafts fire.
+            {
+                common_speculative_ngram_state st_hi{};
+                st_hi.reset(ev_cfg, p5);
+                common_speculative_ngram_context hi_ctx{};
+                hi_ctx.n_kv                 = 8192;
+                hi_ctx.compute_inflated     = true;
+                hi_ctx.verify_row_cost_frac = 0.08f;
+                for (int h = 0; h < 2; ++h) {
+                    CHECK(st_hi.try_draft(ev_cfg, p5, 44, 6, out, hi_ctx));
+                    st_hi.on_accept(ev_cfg, static_cast<int32_t>(out.size()));
+                }
+                CHECK(st_hi.try_draft(ev_cfg, p5, 44, 5, out, hi_ctx));
+                CHECK(static_cast<int32_t>(out.size()) == 5);
+            }
+
+            // Feed 3 full rejections to simulate high-entropy prose false positives.
+            st.on_accept(ev_cfg, 0);
+            for (int r = 0; r < 2; ++r) {
+                if (st.try_draft(ev_cfg, p5, 44, 6, out, inf_ctx)) {
+                    st.on_accept(ev_cfg, 0);
+                }
+            }
+            // Now acc_rate_ema is near 0: borderline 5-gram MUST be EV-suppressed!
+            CHECK(!st.try_draft(ev_cfg, p5, 44, 6, out, inf_ctx));
+            CHECK(st.stats.n_ev_skips >= 1);
+
+            // Strong 7-gram unique verbatim span [501, 50..55] STILL fires despite prose misses!
+            std::vector<llama_token> p7 = base;
+            p7.insert(p7.end(), { 501, 50, 51, 52, 53, 54 });
+            // Sync/rebuild without clearing acc_rate_ema (simulate same request hitting a verbatim block)
+            st.sync_index(ev_cfg, p7);
+            CHECK(st.try_draft(ev_cfg, p7, 55, 5, out, inf_ctx));
+            CHECK(out.size() >= 2 && out[0] == 110);
+
+            // High verify_row_cost_frac clamp parity (0.65f, matching estimate_total_verify_row_cost_frac):
+            // For a cold borderline 5-gram (p_est = 0.70, min_out = 2 -> EAL(2) = 2.19):
+            //   - at c_row = 0.50: RelTPS(2) = 2.19 / 2.00 = 1.095 >= 1.02 -> HITS
+            //   - at c_row = 0.62: RelTPS(2) = 2.19 / 2.24 = 0.978 < 1.02 -> EV-SKIPPED
+            // (Would have falsely hit under the old 0.50f clamp!)
+            {
+                common_speculative_ngram_state st_clamp{};
+                st_clamp.reset(ev_cfg, p5);
+                common_speculative_ngram_context c50_ctx{};
+                c50_ctx.n_kv                 = 16384;
+                c50_ctx.compute_inflated     = true;
+                c50_ctx.verify_row_cost_frac = 0.50f;
+                CHECK(st_clamp.try_draft(ev_cfg, p5, 44, 6, out, c50_ctx));
+
+                st_clamp.reset(ev_cfg, p5);
+                common_speculative_ngram_context c62_ctx = c50_ctx;
+                c62_ctx.verify_row_cost_frac = 0.62f;
+                CHECK(!st_clamp.try_draft(ev_cfg, p5, 44, 6, out, c62_ctx));
+                CHECK(st_clamp.stats.n_ev_skips == 1);
+            }
+        }
+    }
+
+    // 2i. k=0 fallback synergy, io_zero_step_active reset, and io_adapt EMA isolation.
+    {
+        common_speculative_ngram_config ng_cfg{};
+        ng_cfg.enabled = true;
+
+        common_speculative_io_adaptive_config io_cfg{};
+        common_speculative_io_adaptive_state  io_st{};
+        io_st.reset();
+
+        // Drive io_adapt at 16K into k_cur = 0 (neural draft bypassed).
+        const int32_t low_acc[] = { 1, 0, 0, 1, 0, 0, 1, 0 };
+        for (int step = 0; step < 24; ++step) {
+            const int32_t k = io_st.plan_k(io_cfg, /*caller=*/5, /*W=*/160, /*max_rows=*/8);
+            common_speculative_io_adaptive_observation obs{};
+            obs.k_verified      = k;
+            obs.n_accepted      = (k > 0) ? std::min(k, low_acc[step % 8]) : 0;
+            obs.d_unique        = 432;
+            obs.d_miss          = 0;
+            obs.d_io_ms         = 0.0f;
+            obs.window_width    = 160;
+            obs.window_max_rows = 8;
+            obs.n_kv            = 16384;
+            obs.draft_ms        = (k > 0) ? 22.0f : 0.0f;
+            obs.step_ms         = 45.0f + 10.0f * static_cast<float>(k) + obs.draft_ms;
+            io_st.observe(io_cfg, obs, 5);
+        }
+        CHECK(io_st.k_cur == 0);
+        const float    saved_t_draft_ema = io_st.t_draft_ms_ema;
+        const uint32_t saved_t_draft_cnt = io_st.t_draft_cnt;
+        const float    saved_p_geo       = io_st.p_geo();
+        const uint64_t saved_n_updates   = io_st.stats.n_updates;
+        const float    saved_obs0_ms     = io_st.obs_comp_ms_ema[0];
+
+        // Build a prompt with a repeated 6-gram span.
+        std::vector<llama_token> prompt = {
+            700, 701, 702, 703, 704, 705, 706, 707, 708, 709, 710,
+            800, 801, 802, 700, 701, 702, 703, 704
+        };
+        common_speculative_ngram_state ng_st{};
+        ng_st.reset(ng_cfg, prompt);
+
+        // Simulate a completed k=0 step followed by an N-gram hit step (mirroring speculative.cpp):
+        uint8_t io_zero_step_active = 1;
+        // 1. Settle completed k=0 step BEFORE N-gram runs (clears io_zero_step_active).
+        if (io_zero_step_active) {
+            io_zero_step_active = 0;
+        }
+        // 2. N-gram runs in k=0 fallback mode and hits!
+        common_speculative_ngram_context k0_ctx{};
+        k0_ctx.n_kv                 = 16384;
+        k0_ctx.compute_inflated     = io_st.compute_inflation_detected(io_cfg, 5);
+        k0_ctx.neural_bypassed_k0   = (io_st.k_cur == 0);
+        k0_ctx.verify_row_cost_frac = io_st.estimate_verify_row_cost_frac(io_cfg);
+
+        std::vector<llama_token> out;
+        CHECK(ng_st.try_draft(ng_cfg, prompt, /*id_last=*/705, /*caller_n_max=*/5, out, k0_ctx));
+        CHECK(out.size() >= 2 && out[0] == 706);
+        CHECK(ng_st.stats.n_k0_queries == 1);
+        CHECK(ng_st.stats.n_k0_hits == 1);
+        io_zero_step_active = 0; // guaranteed cleared on N-gram hit
+        ng_st.on_accept(ng_cfg, static_cast<int32_t>(out.size()));
+
+        // Verify 100% EMA isolation: N-gram hit NEVER mutated io_adapt's neural-draft EMAs or obs[0]!
+        CHECK(io_zero_step_active == 0);
+        CHECK(io_st.t_draft_ms_ema == saved_t_draft_ema);
+        CHECK(io_st.t_draft_cnt    == saved_t_draft_cnt);
+        CHECK(io_st.p_geo()        == saved_p_geo);
+        CHECK(io_st.stats.n_updates == saved_n_updates);
+        CHECK(io_st.obs_comp_ms_ema[0] == saved_obs0_ms);
+
+        // When fallback_on_k0 is explicitly disabled, k=0 context skips N-gram cleanly.
+        common_speculative_ngram_config no_k0_cfg = ng_cfg;
+        no_k0_cfg.fallback_on_k0 = false;
+        CHECK(!ng_st.try_draft(no_k0_cfg, prompt, /*id_last=*/705, /*caller_n_max=*/5, out, k0_ctx));
+        CHECK(out.empty());
+    }
+
+    // 2j. Live neural-drafter p_geo preemption gate (protects high-AL code/math DFlash2).
+    {
+        common_speculative_ngram_config cfg{};
+        cfg.enabled          = true;
+        cfg.cooldown_steps   = 0;
+        cfg.reject_ttl_steps = 0;
+
+        // Prompt with a unique 5-gram [40..44], a unique 6-gram [60..65], and a unique 8-gram [70..77].
+        std::vector<llama_token> base = {
+            400, 40, 41, 42, 43, 44, 95, 96, 97, 98, 99, 100,
+            600, 60, 61, 62, 63, 64, 65, 105, 106, 107, 108, 109, 110,
+            700, 70, 71, 72, 73, 74, 75, 76, 77, 115, 116, 117, 118, 119, 120,
+        };
+        std::vector<llama_token> out;
+        common_speculative_ngram_state st{};
+
+        // Hot neural drafter (DFlash2 code/math: p_geo=0.84, k_cur=6, d_frac=0.14):
+        common_speculative_ngram_context hot_ctx{};
+        hot_ctx.n_kv                 = 2048;
+        hot_ctx.verify_row_cost_frac = 0.05f;
+        hot_ctx.neural_p_geo         = 0.84f;
+        hot_ctx.neural_draft_frac    = 0.14f;
+        hot_ctx.neural_k_cur         = 6;
+
+        // 5-gram (< neural_hi_n_min=6) MUST NOT preempt hot DFlash2!
+        {
+            std::vector<llama_token> p5 = base;
+            p5.insert(p5.end(), { 999, 40, 41, 42, 43 });
+            st.reset(cfg, p5);
+            CHECK(!st.try_draft(cfg, p5, 44, 6, out, hot_ctx));
+            CHECK(st.stats.n_neural_preempt_skips == 1);
+        }
+
+        // Exact 8-gram verbatim span (p_len=0.92 -> RelTPS_ng > RelTPS_neural) DOES preempt!
+        {
+            std::vector<llama_token> p8 = base;
+            p8.insert(p8.end(), { 70, 71, 72, 73, 74, 75, 76 });
+            st.reset(cfg, p8);
+            CHECK(st.try_draft(cfg, p8, 77, 6, out, hot_ctx));
+            CHECK(out.size() == 6 && out[0] == 115);
+
+            // Simulate noisy code/math misses (27% acceptance) dropping acc_rate_ema:
+            st.on_accept(cfg, 1);
+            CHECK(st.try_draft(cfg, p8, 77, 6, out, hot_ctx) || st.stats.n_neural_preempt_skips >= 1);
+            if (!out.empty()) {
+                st.on_accept(cfg, 1);
+            }
+            // After low empirical acceptance, even 8-gram yields back to hot DFlash2!
+            CHECK(!st.try_draft(cfg, p8, 77, 6, out, hot_ctx));
+            CHECK(st.stats.n_neural_preempt_skips >= 1);
+        }
+
+        // When neural drafter has moderate/low p_geo=0.55 (< 0.72) or k=0, 5-gram STILL fires!
+        {
+            std::vector<llama_token> p5 = base;
+            p5.insert(p5.end(), { 999, 40, 41, 42, 43 });
+            st.reset(cfg, p5);
+            common_speculative_ngram_context cool_ctx = hot_ctx;
+            cool_ctx.neural_p_geo = 0.55f;
+            CHECK(st.try_draft(cfg, p5, 44, 6, out, cool_ctx));
+            CHECK(out.size() >= 2 && out[0] == 95);
+        }
+    }
+
+    // 2k. New long-context, neural-preemption & k=0 env var overrides.
+    {
+        ScopedEnvVar e1("LLAMA_SPEC_NGRAM_PREMATCH", "1");
+        ScopedEnvVar e2("LLAMA_SPEC_NGRAM_LONG_CTX_KV", "4096");
+        ScopedEnvVar e3("LLAMA_SPEC_NGRAM_LONG_CTX_MIN", "6");
+        ScopedEnvVar e4("LLAMA_SPEC_NGRAM_LONG_CTX_AMBIG_MIN", "8");
+        ScopedEnvVar e5("LLAMA_SPEC_NGRAM_INFLATED_MAX_DRAFT", "3");
+        ScopedEnvVar e6("LLAMA_SPEC_NGRAM_K0_FALLBACK", "0");
+        ScopedEnvVar e7("LLAMA_SPEC_NGRAM_NEURAL_HI_PGEO", "0.75");
+        ScopedEnvVar e8("LLAMA_SPEC_NGRAM_NEURAL_HI_MIN", "7");
+        ScopedEnvVar e9("LLAMA_SPEC_NGRAM_NEURAL_HI_AMBIG_MIN", "9");
+        const auto cfg = common_speculative_resolve_ngram_prematch_config();
+        CHECK(cfg.enabled);
+        CHECK(cfg.long_ctx_n_kv == 4096);
+        CHECK(cfg.long_ctx_n_min == 6);
+        CHECK(cfg.long_ctx_ambig_min == 8);
+        CHECK(cfg.inflated_max_draft == 3);
+        CHECK(!cfg.fallback_on_k0);
+        CHECK(std::fabs(cfg.neural_hi_p_geo - 0.75f) < 1e-5f);
+        CHECK(cfg.neural_hi_n_min == 7);
+        CHECK(cfg.neural_hi_ambig_min == 9);
+    }
+
+    // 2l. Censored-geometric p_geo_ema vs linear acc_rate_ema on partial accepts:
+    //     4/6 partial accepts -> linear acc_rate_ema = 0.667, censored-geometric p_geo_ema = 4/5 = 0.80.
+    //     At 0 ms draft cost, a 6-gram with p_geo_ema=0.80 must beat a p_geo=0.75 neural drafter (d_frac=0.12).
+    {
+        common_speculative_ngram_config cfg{};
+        cfg.enabled          = true;
+        cfg.cooldown_steps   = 0;
+        cfg.reject_ttl_steps = 0;
+
+        std::vector<llama_token> p6 = {
+            600, 60, 61, 62, 63, 64, 65, 105, 106, 107, 108, 109, 110,
+            900, 60, 61, 62, 63, 64,
+        };
+        common_speculative_ngram_state st{};
+        st.reset(cfg, p6);
+
+        std::vector<llama_token> out;
+        common_speculative_ngram_context warm_ctx{};
+        warm_ctx.n_kv = 512;
+        for (int i = 0; i < 4; ++i) {
+            CHECK(st.try_draft(cfg, p6, /*id_last=*/65, /*caller_n_max=*/6, out, warm_ctx));
+            CHECK(out.size() == 6);
+            st.on_accept(cfg, /*n_accepted=*/4);
+        }
+        CHECK(std::fabs(st.acc_rate_ema - (4.0f / 6.0f)) < 1e-4f);
+        CHECK(std::fabs(st.p_geo_ema - 0.80f) < 1e-4f);
+
+        // Against a hot neural drafter (p_geo=0.75, k=6, d_frac=0.12, c_row=0.05):
+        //   RelTPS_neural(6) = 3.466 / 1.42 = 2.441
+        //   With p_geo_ema=0.80 (p_est = 0.25*0.70 + 0.75*0.80 = 0.775): RelTPS_ng(6) = 3.698 / 1.30 = 2.845 > 2.441 -> HIT!
+        //   (Linear acc_rate_ema=0.667 would yield p_est=0.675 -> RelTPS_ng(6)=2.216 <= 2.441 and wrongly skip.)
+        common_speculative_ngram_context hot_ctx{};
+        hot_ctx.n_kv                 = 2048;
+        hot_ctx.verify_row_cost_frac = 0.05f;
+        hot_ctx.neural_p_geo         = 0.75f;
+        hot_ctx.neural_draft_frac    = 0.12f;
+        hot_ctx.neural_k_cur         = 6;
+        CHECK(st.try_draft(cfg, p6, /*id_last=*/65, /*caller_n_max=*/6, out, hot_ctx));
+        CHECK(out.size() == 6 && out[0] == 105);
+    }
+
+    // 2m. Window-shrink neural_k_cur clamp + cold step-0 n_kv_hint verify slope prior.
+    {
+        common_speculative_io_adaptive_config io_cfg{};
+        common_speculative_io_adaptive_state  io_st{};
+        io_st.reset();
+
+        // Cold step-0 (last_n_kv == 0) at 16K uses n_kv_hint -> 0.20 instead of short-context 0.05.
+        CHECK(std::fabs(io_st.estimate_verify_row_cost_frac(io_cfg, /*n_kv_hint=*/16384) - 0.20f) < 1e-4f);
+        CHECK(std::fabs(io_st.estimate_verify_row_cost_frac(io_cfg, /*n_kv_hint=*/0) - 0.05f) < 1e-5f);
+
+        // Window shrinks from W=160 (k_cur=6) to W=32, window_max_rows=4 -> k_win_cap = 3.
+        io_st.k_cur = 6;
+        const int32_t k_win_cap = common_speculative_io_adaptive_state::compute_win_cap(
+                io_cfg, /*caller_n_max=*/6, /*window_width=*/32, /*window_max_rows=*/4);
+        CHECK(k_win_cap == 3);
+        const int32_t clamped_neural_k = std::min(io_st.k_cur, k_win_cap);
+        CHECK(clamped_neural_k == 3);
+
+        common_speculative_ngram_config cfg{};
+        cfg.enabled          = true;
+        cfg.cooldown_steps   = 0;
+        cfg.reject_ttl_steps = 0;
+        std::vector<llama_token> p6 = {
+            600, 60, 61, 62, 63, 64, 65, 105, 106, 107, 108, 109, 110,
+            900, 60, 61, 62, 63, 64,
+        };
+        common_speculative_ngram_state st{};
+        st.reset(cfg, p6);
+        std::vector<llama_token> out;
+        for (int i = 0; i < 4; ++i) {
+            CHECK(st.try_draft(cfg, p6, 65, 6, out));
+            st.on_accept(cfg, 4); // p_geo_ema = 0.80
+        }
+
+        // Under shrunk k_win_cap=3: both RelTPS_ng and RelTPS_neural are evaluated at k <= 3.
+        //   p_est=0.775 -> RelTPS_ng(3) = 2.841 / 1.15 = 2.470 > RelTPS_neural(3) = 2.952 / 1.27 = 2.324 -> HIT!
+        //   (An unclamped neural_k_cur=6 would compute RelTPS_neural(6)=2.783 and wrongly block N-gram.)
+        common_speculative_ngram_context shrunk_ctx{};
+        shrunk_ctx.n_kv                 = 2048;
+        shrunk_ctx.verify_row_cost_frac = 0.05f;
+        shrunk_ctx.neural_p_geo         = 0.80f;
+        shrunk_ctx.neural_draft_frac    = 0.12f;
+        shrunk_ctx.neural_k_cur         = clamped_neural_k;
+        CHECK(st.try_draft(cfg, p6, 65, k_win_cap, out, shrunk_ctx));
+        CHECK(out.size() == 3 && out[0] == 105);
+
+        // Even if a caller passes raw neural_k_cur=6 alongside caller_n_max=3, try_draft clamps kn <= caller_n_max.
+        shrunk_ctx.neural_k_cur = 6;
+        CHECK(st.try_draft(cfg, p6, 65, k_win_cap, out, shrunk_ctx));
+        CHECK(out.size() == 3 && out[0] == 105);
+    }
+
+    // 2n. Bayesian cold-prior shrinkage under neural_hot:
+    //     An unproven cold (acc_ema_samples == 0) 8-gram match must NOT preempt a proven
+    //     92%-95% neural drafter (e.g. code edit), while STILL preempting a ~84% neural
+    //     drafter (extract/QA), and an empirically proven verbatim-copy N-gram (>= 2 full
+    //     accepts) STILL preempts even a 95% neural drafter.
+    {
+        common_speculative_ngram_config cfg{};
+        cfg.enabled          = true;
+        cfg.cooldown_steps   = 0;
+        cfg.reject_ttl_steps = 0;
+
+        std::vector<llama_token> p8 = {
+            700, 70, 71, 72, 73, 74, 75, 76, 77, 115, 116, 117, 118, 119, 120,
+            900, 70, 71, 72, 73, 74, 75, 76,
+        };
+        common_speculative_ngram_state st{};
+        st.reset(cfg, p8);
+        std::vector<llama_token> out;
+
+        common_speculative_ngram_context ultra_hot{};
+        ultra_hot.n_kv                 = 4096;
+        ultra_hot.verify_row_cost_frac = 0.0875f;
+        ultra_hot.neural_p_geo         = 0.94f;
+        ultra_hot.neural_draft_frac    = 0.12f;
+        ultra_hot.neural_k_cur         = 5;
+
+        // Cold unproven 8-gram (p_est = 0.50*0.92 + 0.50*0.75 = 0.835): yields to 94% code drafter!
+        CHECK(!st.try_draft(cfg, p8, /*id_last=*/77, /*caller_n_max=*/5, out, ultra_hot));
+        CHECK(st.stats.n_neural_preempt_skips == 1);
+
+        // Against a 82% extract/QA drafter: cold 8-gram STILL beats neural (saves draft pass)!
+        common_speculative_ngram_context mod_hot = ultra_hot;
+        mod_hot.neural_p_geo = 0.82f;
+        CHECK(st.try_draft(cfg, p8, /*id_last=*/77, /*caller_n_max=*/5, out, mod_hot));
+        CHECK(out.size() == 5 && out[0] == 115);
+        st.on_accept(cfg, 5);
+
+        // After 2 full-accept samples (p_geo_ema -> 1.0), proven verbatim copy beats even 94% neural!
+        CHECK(st.try_draft(cfg, p8, /*id_last=*/77, /*caller_n_max=*/5, out, mod_hot));
+        st.on_accept(cfg, 5);
+        CHECK(st.try_draft(cfg, p8, /*id_last=*/77, /*caller_n_max=*/5, out, ultra_hot));
+        CHECK(out.size() == 5 && out[0] == 115);
     }
 }
 
@@ -953,7 +1539,7 @@ void run_offline_quantification() {
 
     // 4b. #2 Zero-Cost Prompt N-gram Pre-Matcher across 3 realistic workload traces
     std::printf("\n  --- #2 Prompt N-gram Pre-Matcher (dur(g)=0 ms skip rate & CPU overhead) ---\n");
-    std::printf("  %-22s | steps | dflash_skip_rate | ngram_acc_rate | p50_us | p99_us\n", "workload");
+    std::printf("  %-22s | steps | dflash_skip_rate | ngram_acc_rate | p50_us | max_us\n", "workload");
 
     struct NgramTrace {
         const char * name;
@@ -1006,6 +1592,9 @@ void run_offline_quantification() {
         common_speculative_ngram_state st{};
         std::vector<llama_token> hist = prompt;
         st.reset(ncfg, hist);
+        const uint64_t inserts_before  = st.stats.n_index_inserts;
+        const size_t   hist_len_before = hist.size();
+        size_t         last_synced_len = hist_len_before;
 
         std::vector<llama_token> draft;
         std::vector<double> lat_us;
@@ -1015,6 +1604,7 @@ void run_offline_quantification() {
 
         while (pos < target.size()) {
             ++steps;
+            last_synced_len = hist.size();
             const auto t0 = std::chrono::steady_clock::now();
             const bool hit = st.try_draft(ncfg, hist, id_last, 5, draft);
             const auto t1 = std::chrono::steady_clock::now();
@@ -1051,14 +1641,20 @@ void run_offline_quantification() {
         }
 
         std::sort(lat_us.begin(), lat_us.end());
-        const double p50 = lat_us[lat_us.size() / 2];
-        const double p99 = lat_us[(lat_us.size() * 99) / 100];
+        const double p50    = lat_us[lat_us.size() / 2];
+        const double max_us = lat_us.back();
+        const uint64_t max_probe_cap = static_cast<uint64_t>(ncfg.effective_max_chain_probe());
         std::printf("  %-22s |  %4d |      %5.1f%%      |     %5.1f%%     | %6.3f | %6.3f\n",
-                    tr.name, steps, st.stats.hit_rate() * 100.0, st.stats.accept_rate() * 100.0, p50, p99);
+                    tr.name, steps, st.stats.hit_rate() * 100.0, st.stats.accept_rate() * 100.0, p50, max_us);
 
         CHECK(st.stats.hit_rate() > 0.25);
         CHECK(st.stats.accept_rate() > 0.60);
-        CHECK(p99 < 100.0);
+        CHECK(st.stats.n_rebuilds == 1u);
+        CHECK(st.stats.n_index_inserts - inserts_before == static_cast<uint64_t>(last_synced_len - hist_len_before));
+        CHECK(st.stats.max_chain_probes <= max_probe_cap);
+        CHECK(st.stats.n_chain_probes <= static_cast<uint64_t>(steps) * max_probe_cap);
+        CHECK_MSG(p50 < kNgramMedianSlaUs,
+                  std::string(tr.name) + " median latency exceeded SLA: " + std::to_string(p50) + " us");
     }
 }
 

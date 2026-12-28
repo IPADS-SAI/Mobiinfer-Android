@@ -3769,6 +3769,10 @@ public:
   bool send(const char *data, size_t len);
   void close(CloseStatus status = CloseStatus::Normal,
              const std::string &reason = "");
+  // Server control thread: send a final text event and wake the sole reader.
+  // Unlike close(), never read a reply on a stream owned by the handler.
+  void shutdown_with_message(const std::string &message, CloseStatus status,
+                             const std::string &reason);
   const Request &request() const;
   bool is_open() const;
 
@@ -3798,6 +3802,8 @@ private:
 
   void start_heartbeat();
   bool send_frame(Opcode op, const char *data, size_t len, bool fin = true);
+  bool write_close(CloseStatus status, const std::string &reason,
+                   const std::string *last_message);
 
   Stream &strm_;
   std::unique_ptr<Stream> owned_strm_;
@@ -4593,7 +4599,7 @@ inline std::string base64_encode(const std::string &in) {
   std::string out;
   out.reserve(in.size());
 
-  auto val = 0;
+  uint32_t val = 0;
   auto valb = -6;
 
   for (auto c : in) {
@@ -20144,9 +20150,8 @@ inline bool WebSocket::send(const char *data, size_t len) {
   return send_frame(Opcode::Binary, data, len);
 }
 
-inline void WebSocket::close(CloseStatus status, const std::string &reason) {
-  if (closed_.exchange(true)) { return; }
-  ping_cv_.notify_all();
+inline bool WebSocket::write_close(CloseStatus status, const std::string &reason,
+                                   const std::string *last_message) {
   std::string payload;
   auto code = static_cast<uint16_t>(status);
   payload.push_back(static_cast<char>((code >> 8) & 0xFF));
@@ -20154,11 +20159,30 @@ inline void WebSocket::close(CloseStatus status, const std::string &reason) {
   // RFC 6455 Section 5.5: control frame payload must not exceed 125 bytes
   // Close frame has 2-byte status code, so reason is limited to 123 bytes
   payload += reason.substr(0, 123);
+  if (closed_.exchange(true)) { return false; }
+  ping_cv_.notify_all();
   {
     std::lock_guard<std::mutex> lock(write_mutex_);
+    if (last_message) {
+      detail::write_websocket_frame(strm_, Opcode::Text, last_message->data(),
+                                    last_message->size(), true, !is_server_);
+    }
     detail::write_websocket_frame(strm_, Opcode::Close, payload.data(),
                                   payload.size(), true, !is_server_);
   }
+  return true;
+}
+
+inline void WebSocket::shutdown_with_message(const std::string &message,
+                                             CloseStatus status,
+                                             const std::string &reason) {
+  if (is_server_ && write_close(status, reason, &message)) {
+    detail::shutdown_socket(strm_.socket());
+  }
+}
+
+inline void WebSocket::close(CloseStatus status, const std::string &reason) {
+  if (!write_close(status, reason, nullptr)) { return; }
 
   // RFC 6455 Section 7.1.1: after sending a Close frame, wait for the peer's
   // Close response before closing the TCP connection. Use a short timeout to

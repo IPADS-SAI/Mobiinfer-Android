@@ -16,8 +16,10 @@
 #include "llama.h"
 
 #include "../src/llama-arch.h"
+#include "../src/llama-batch.h"
 #include "../src/llama-context.h"
 #include "../src/llama-kv-cache.h"
+#include "../src/llama-memory-hybrid-idx.h"
 #include "../src/llama-model-saver.h"
 
 #if !defined(__ARM_FP16_FORMAT_IEEE) && !defined(__HVX_ARCH__)
@@ -26,6 +28,7 @@ typedef uint16_t __fp16;
 #include "flash-attn-ops.h"
 #include "argsort-ops.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -160,14 +163,14 @@ static gguf_context_ptr build_llama_gguf(uint32_t n_ctx_train) {
     return ret;
 }
 
-static int decode_tokens(llama_context * ctx, const std::vector<llama_token> & toks, int pos0) {
+static int decode_tokens(llama_context * ctx, const std::vector<llama_token> & toks, int pos0, bool all_logits = false) {
     llama_batch batch = llama_batch_init((int32_t) toks.size(), 0, 1);
     for (size_t i = 0; i < toks.size(); ++i) {
         batch.token[i]     = toks[i];
         batch.pos[i]       = pos0 + (llama_pos) i;
         batch.n_seq_id[i]  = 1;
         batch.seq_id[i][0] = 0;
-        batch.logits[i]    = (i + 1 == toks.size()) ? 1 : 0;
+        batch.logits[i]    = (all_logits || i + 1 == toks.size()) ? 1 : 0;
     }
     batch.n_tokens = (int32_t) toks.size();
     const int rc = llama_decode(ctx, batch);
@@ -330,6 +333,39 @@ static void test_qwen4_40l_1m_compute_scratch_bounds() {
     }
 }
 
+// n_kv is computed from the padded live history. Decode a short nonzero prefix
+// and fill the remaining attention and indexer slots with zero KV rows.
+static llama_kv_cache * seed_qsa_prefix(llama_context * ctx, uint32_t past) {
+    auto * mem = dynamic_cast<llama_memory_hybrid_idx *>(ctx->get_memory());
+    if (!mem || !mem->get_mem_attn() || !mem->get_mem_idx()) {
+        return nullptr;
+    }
+    llama_memory_clear(ctx->get_memory(), true);
+    constexpr uint32_t warmup = 64;
+    if (past <= warmup || decode_tokens(ctx, std::vector<llama_token>(warmup, 13), 0) != 0) {
+        return nullptr;
+    }
+    llama_synchronize(ctx);
+    const uint32_t count = past - warmup;
+    llama_batch_allocr balloc(/*n_pos_per_embd=*/ 4);
+    auto prefix = balloc.ubatch_reserve(count, 1);
+    for (uint32_t i = 0; i < count; ++i) {
+        prefix.n_seq_id[i] = 1;
+        prefix.seq_id[i] = prefix.seq_id_unq;
+        prefix.pos[i] = prefix.pos[i + count] = prefix.pos[i + 2 * count] = (llama_pos) (i + warmup);
+    }
+    auto * attn = mem->get_mem_attn();
+    const auto slots = attn->find_slot(prefix, /*cont=*/ true);
+    if (slots.empty()) {
+        return nullptr;
+    }
+    attn->apply_ubatch(slots, prefix);
+    mem->get_mem_idx()->apply_ubatch(slots, prefix);
+    return attn;
+}
+
+static void compare_logits(const char * label, const float * a, const float * b, uint32_t n_vocab, float tol);
+
 // ---------------------------------------------------------------------------
 // Test 3: Lossless numerical parity — compact sliced QSA+FA (>32M pairs) vs
 //         monolithic QSA+FA (<=32M pairs) on real llama_decode forward pass
@@ -337,12 +373,12 @@ static void test_qwen4_40l_1m_compute_scratch_bounds() {
 static void test_qsa_compact_vs_monolithic_parity() {
     std::printf("[Test 3] Compact delta-scattered sliced QSA+FA vs monolithic numerical parity...\n");
 
-    // n_ctx=65536 (non-paged -> n_kv=65536):
-    //   - Context A (u=1024, prompt=544): n_kv * n_tps = 65536 * 544 = 35.6M > 32M -> COMPACT SLICED QSA+FA
-    //   - Context B (u=256,  prompt=544): n_kv * n_tps = 65536 * 256 = 16.8M <= 32M -> MONOLITHIC QSA+FA
+    // 544 queries cross the compact-mask threshold. At ubatch=256 none do.
+    constexpr uint32_t past = 64512;
+    static_assert(past * 544 > 32 * 1024 * 1024);
     const uint32_t n_vocab = 64;
     auto gguf = build_qwen4_gguf(
-        /*n_layer=*/4, /*n_ctx_train=*/65536,
+        /*n_layer=*/16, /*n_ctx_train=*/65536, // Flash KV requires at least four full-attention layers.
         /*idx_dim=*/32, /*n_idx_h=*/2, /*comp_ratio=*/4, /*indexer_top_k=*/16);
     auto devs = cpu_only_devs();
     llama_model_params mp = llama_model_default_params();
@@ -353,6 +389,10 @@ static void test_qsa_compact_vs_monolithic_parity() {
     CHECK(model != nullptr, "init Qwen4 parity model");
     if (!model) return;
 
+    struct graph_probe {
+        bool sliced_pick = false;
+        bool full_top_k  = false;
+    } probe;
     auto make_ctx = [&](uint32_t ubatch) {
         llama_context_params cp = llama_context_default_params();
         cp.n_ctx           = 65536;
@@ -365,6 +405,21 @@ static void test_qsa_compact_vs_monolithic_parity() {
         cp.type_k          = GGML_TYPE_F16;
         cp.type_v          = GGML_TYPE_F16;
         cp.kv_paged        = false;
+        if (ubatch == 1024) {
+            cp.cb_eval_user_data = &probe;
+            cp.cb_eval = [](ggml_tensor * t, bool ask, void * data) {
+                if (ask && t) {
+                    auto & seen = *static_cast<graph_probe *>(data);
+                    seen.full_top_k |= std::strncmp(t->name, "indexer_top_k-", 14) == 0;
+                    if (t->op == GGML_OP_GET_ROWS && t->src[1]) {
+                        const auto * pick = t->src[1];
+                        seen.sliced_pick |= pick->view_src && pick->ne[1] < pick->view_src->ne[1] &&
+                            std::strcmp(pick->view_src->name, "qsa_block_pick_idx") == 0;
+                    }
+                }
+                return false;
+            };
+        }
         return llama_context_ptr(llama_init_from_model(model.get(), cp));
     };
 
@@ -378,27 +433,46 @@ static void test_qsa_compact_vs_monolithic_parity() {
     CHECK(ctx_compact != nullptr && ctx_mono != nullptr, "init compact & monolithic contexts");
     if (!ctx_compact || !ctx_mono) return;
 
-    CHECK(decode_tokens(ctx_compact.get(), prompt, 0) == 0, "compact sliced QSA+FA decode (544 tok @ n_kv=64K)");
-    CHECK(decode_tokens(ctx_mono.get(),    prompt, 0) == 0, "monolithic QSA+FA decode (544 tok @ n_kv=64K)");
+    const bool seeded = seed_qsa_prefix(ctx_compact.get(), past) && seed_qsa_prefix(ctx_mono.get(), past);
+    CHECK(seeded, "seed compact and monolithic QSA prefixes");
+    if (!seeded) return;
+
+    probe = {};
+    CHECK(decode_tokens(ctx_compact.get(), prompt, past) == 0, "compact sliced QSA+FA decode (544 tok @ 64K)");
+    CHECK(probe.sliced_pick && !probe.full_top_k, "resident compact QSA keeps per-slice block picks");
+    CHECK(decode_tokens(ctx_mono.get(), prompt, past) == 0, "monolithic QSA+FA decode (544 tok @ 64K)");
 
     const float * lc = llama_get_logits(ctx_compact.get());
     const float * lm = llama_get_logits(ctx_mono.get());
-    CHECK(lc != nullptr && lm != nullptr, "logits non-null");
-    if (lc && lm) {
-        float max_diff = 0.0f;
-        uint32_t arg_c = 0, arg_m = 0;
-        for (uint32_t v = 0; v < n_vocab; ++v) {
-            CHECK(std::isfinite(lc[v]) && std::isfinite(lm[v]), "logits finite at v=%u", v);
-            const float d = std::fabs(lc[v] - lm[v]);
-            if (d > max_diff) max_diff = d;
-            if (lc[v] > lc[arg_c]) arg_c = v;
-            if (lm[v] > lm[arg_m]) arg_m = v;
-        }
-        std::printf("  Compact sliced vs monolithic QSA+FA (544 tok @ 64K): max_diff=%.3e argmax=%u/%u\n",
-                    max_diff, arg_c, arg_m);
-        CHECK(max_diff < 1e-4f, "compact sliced QSA+FA matches monolithic within 1e-4 (got %.3e)", max_diff);
-        CHECK(arg_c == arg_m, "argmax matches (%u vs %u)", arg_c, arg_m);
-    }
+    compare_logits("Compact sliced vs monolithic QSA+FA (544 tok @ 64K)", lc, lm, n_vocab, 1e-4f);
+
+#if !defined(_WIN32)
+    // Reuse the same context and shape across the resident -> Flash KV transition.
+    auto * attn = seed_qsa_prefix(ctx_compact.get(), past);
+    CHECK(attn, "reseed compact QSA prefix");
+    if (!attn) return;
+    const size_t saved = llama_context_kv_flash_offload(ctx_compact.get(), /*idle_full_evict=*/ false);
+    CHECK(saved > 0 && attn->is_flash_streaming(), "enable Flash KV for compact QSA");
+    if (!attn->is_flash_streaming()) return;
+
+    probe = {};
+    const auto before = attn->flash_streaming_stats();
+    const uint32_t cap = attn->flash_streaming_staging_cap_tokens();
+    const int rc = decode_tokens(ctx_compact.get(), prompt, past);
+    CHECK(rc == 0, "Flash KV compact QSA decode");
+    if (rc != 0) return;
+    const auto after = attn->flash_streaming_stats();
+    CHECK(probe.sliced_pick && probe.full_top_k, "Flash KV requires full indexer_top_k across slices");
+    CHECK(after.qsa_gather_calls > before.qsa_gather_calls, "compact QSA gathers sparse history");
+    CHECK(after.prefetch_bytes == before.prefetch_bytes, "compact QSA avoids dense prefetch");
+    CHECK(cap < past && attn->flash_streaming_staging_cap_tokens() == cap, "compact QSA keeps staging bounded");
+    std::printf("  Flash KV sparse calls=%llu dense bytes=%llu staging=%u -> %u tokens\n",
+                (unsigned long long) (after.qsa_gather_calls - before.qsa_gather_calls),
+                (unsigned long long) (after.prefetch_bytes - before.prefetch_bytes),
+                cap, attn->flash_streaming_staging_cap_tokens());
+    compare_logits("Flash KV compact vs monolithic QSA+FA (544 tok @ 64K)",
+                   llama_get_logits(ctx_compact.get()), lm, n_vocab, 1e-4f);
+#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -577,7 +651,7 @@ static void test_qsa_block_topk_lossless_parity() {
     CHECK(model != nullptr, "init Qwen4 block-topk parity model");
     if (!model) return;
 
-    auto make_ctx = [&](uint32_t n_ctx, uint32_t ubatch) {
+    auto make_ctx = [&](uint32_t n_ctx, uint32_t ubatch, bool * saw_block_topk = nullptr) {
         llama_context_params cp = llama_context_default_params();
         cp.n_ctx           = n_ctx;
         cp.n_batch         = 1024;
@@ -589,10 +663,29 @@ static void test_qsa_block_topk_lossless_parity() {
         cp.type_k          = GGML_TYPE_F16;
         cp.type_v          = GGML_TYPE_F16;
         cp.kv_paged        = false;
+        if (saw_block_topk != nullptr) {
+            cp.cb_eval = [](struct ggml_tensor * t, bool ask, void * ud) -> bool {
+                if (ask && t != nullptr && ud != nullptr) {
+                    auto check_name = [](const struct ggml_tensor * x) -> bool {
+                        if (!x) return false;
+                        if (std::strcmp(x->name, "qsa_block_pick_idx") == 0) return true;
+                        if (x->view_src && std::strcmp(x->view_src->name, "qsa_block_pick_idx") == 0) return true;
+                        return false;
+                    };
+                    if (check_name(t) || check_name(t->src[0]) || check_name(t->src[1])) {
+                        *static_cast<bool *>(ud) = true;
+                    }
+                }
+                return false;
+            };
+            cp.cb_eval_user_data = saw_block_topk;
+        }
         return llama_context_ptr(llama_init_from_model(model.get(), cp));
     };
 
     // 5a. Non-compact prefill + decode across all t_rem in {0, 1, 2, 3} + seq_rm past & tail holes.
+    //     Note: build_qwen4_gguf sets 4-section M-RoPE (n_pos_per_embd == 4, ubatch.is_pos_2d() == true),
+    //     so we explicitly assert that block_topk ACTUALLY FIRES on pure-text M-RoPE (qsa_block_pick_idx seen)!
     {
         auto make_seq = [&](size_t n, size_t off) {
             std::vector<llama_token> v(n);
@@ -602,45 +695,57 @@ static void test_qsa_block_topk_lossless_parity() {
             return v;
         };
 
-        auto run_noncompact = [&](const char * mode_val, std::vector<std::vector<float>> & snaps) {
+        auto run_noncompact = [&](const char * mode_val, std::vector<std::vector<float>> & snaps,
+                                  std::vector<bool> & fired_flags) {
             set_env_var("LLAMA_QSA_BLOCK_TOPK", mode_val);
-            auto ctx = make_ctx(4096, 256);
+            bool saw_btk = false;
+            auto ctx = make_ctx(4096, 256, &saw_btk);
             CHECK(ctx != nullptr, "init non-compact ctx (mode=%s)", mode_val);
             if (!ctx) return;
 
             // Warmup 64 tokens (pos 0..63 -> 16 complete blocks >= k_blk=6)
             CHECK(decode_tokens(ctx.get(), make_seq(64, 0), 0) == 0, "5a warmup 64 (mode=%s)", mode_val);
             // Prefill 97 tokens (pos 64..160 -> exercises block_topk non-compact prefill & unaligned end)
+            saw_btk = false;
             CHECK(decode_tokens(ctx.get(), make_seq(97, 64), 64) == 0, "5a prefill 97 (mode=%s)", mode_val);
+            fired_flags.push_back(saw_btk);
             const float * lp = llama_get_logits(ctx.get());
             snaps.emplace_back(lp, lp + n_vocab);
 
             // Decode 4 consecutive tokens covering all t_rem = (pos+1)%4 in {2, 3, 0, 1}
             for (int step = 0; step < 4; ++step) {
                 const int pos = 161 + step;
+                saw_btk = false;
                 CHECK(decode_tokens(ctx.get(), { (llama_token) ((pos * 13 + 5) % n_vocab) }, pos) == 0,
                       "5a decode pos=%d (mode=%s)", pos, mode_val);
+                fired_flags.push_back(saw_btk);
                 const float * ld = llama_get_logits(ctx.get());
                 snaps.emplace_back(ld, ld + n_vocab);
             }
 
             // Create a mid-block past hole (remove pos 21 -> block 5 becomes incomplete, filled=3<4)
             llama_memory_seq_rm(llama_get_memory(ctx.get()), 0, 21, 22);
+            saw_btk = false;
             CHECK(decode_tokens(ctx.get(), { (llama_token) 19 }, 165) == 0, "5a decode after past hole (mode=%s)", mode_val);
+            fired_flags.push_back(saw_btk);
             const float * lh1 = llama_get_logits(ctx.get());
             snaps.emplace_back(lh1, lh1 + n_vocab);
 
             // Create a hole inside the active tail block (pos 164 removed, decode pos 166 -> t_rem=3 with slot 0 missing)
             llama_memory_seq_rm(llama_get_memory(ctx.get()), 0, 164, 165);
+            saw_btk = false;
             CHECK(decode_tokens(ctx.get(), { (llama_token) 23 }, 166) == 0, "5a decode after tail hole (mode=%s)", mode_val);
+            fired_flags.push_back(saw_btk);
             const float * lh2 = llama_get_logits(ctx.get());
             snaps.emplace_back(lh2, lh2 + n_vocab);
         };
 
         std::vector<std::vector<float>> snaps_tok, snaps_blk;
-        run_noncompact("0", snaps_tok);
-        run_noncompact("1", snaps_blk);
+        std::vector<bool> fired_tok, fired_blk;
+        run_noncompact("0", snaps_tok, fired_tok);
+        run_noncompact("1", snaps_blk, fired_blk);
         CHECK(snaps_tok.size() == 7 && snaps_blk.size() == 7, "5a snapshot count");
+        CHECK(fired_tok.size() == 7 && fired_blk.size() == 7, "5a fired_flags count");
         const char * labels[7] = {
             "5a non-compact prefill (97 tok @ pos 64..160)",
             "5a decode pos=161 (t_rem=2)",
@@ -650,29 +755,36 @@ static void test_qsa_block_topk_lossless_parity() {
             "5a decode after past mid-block seq_rm hole",
             "5a decode after tail-block seq_rm hole (fallback)",
         };
+        const bool expect_blk_fire[7] = { true, true, true, true, true, true, false };
         for (size_t i = 0; i < snaps_tok.size() && i < snaps_blk.size(); ++i) {
+            CHECK(!fired_tok[i], "%s: mode=0 must NOT fire block_topk", labels[i]);
+            CHECK(fired_blk[i] == expect_blk_fire[i],
+                  "%s: mode=1 M-RoPE n_pos=4 expected block_topk=%d, got %d",
+                  labels[i], (int) expect_blk_fire[i], (int) fired_blk[i]);
             compare_logits(labels[i], snaps_blk[i].data(), snaps_tok[i].data(), n_vocab, 1e-4f);
         }
     }
 
-    // 5b. Compact sliced QSA+FA (>32M pairs, p_min >= k_blk*r -> block_topk + Pass-2 zero_mask_row)
+    // 5b. Compact sliced QSA+FA (>32M pairs, p_min >= k_blk*r -> block_topk + zero_mask_row)
     {
-        std::vector<llama_token> warmup(64);
-        for (size_t i = 0; i < warmup.size(); ++i) {
-            warmup[i] = (llama_token) ((i * 19 + 1) % n_vocab);
-        }
-        std::vector<llama_token> chunk(544); // 65536 * 544 = 35.6M > 32M -> compact_mask = true!
+        constexpr uint32_t past = 64512;
+        std::vector<llama_token> chunk(544);
         for (size_t i = 0; i < chunk.size(); ++i) {
-            chunk[i] = (llama_token) (((i + 64) * 31 + 11) % n_vocab);
+            chunk[i] = (llama_token) (((i + past) * 31 + 11) % n_vocab);
         }
 
-        auto run_compact = [&](const char * mode_val, std::vector<float> & out_logits) {
+        auto run_compact = [&](const char * mode_val, std::vector<float> & out_logits, bool & fired) {
             set_env_var("LLAMA_QSA_BLOCK_TOPK", mode_val);
-            auto ctx = make_ctx(65536, 1024);
+            bool saw_btk = false;
+            auto ctx = make_ctx(65536, 1024, &saw_btk);
             CHECK(ctx != nullptr, "init compact 64K ctx (mode=%s)", mode_val);
             if (!ctx) return;
-            CHECK(decode_tokens(ctx.get(), warmup, 0) == 0, "5b warmup 64 (mode=%s)", mode_val);
-            CHECK(decode_tokens(ctx.get(), chunk, 64) == 0, "5b compact chunk 544 @ pos 64..607 (mode=%s)", mode_val);
+            auto * attn = seed_qsa_prefix(ctx.get(), past);
+            CHECK(attn, "5b seed compact QSA prefix (mode=%s)", mode_val);
+            if (!attn) return;
+            saw_btk = false;
+            CHECK(decode_tokens(ctx.get(), chunk, past) == 0, "5b compact chunk 544 (mode=%s)", mode_val);
+            fired = saw_btk;
             const float * l = llama_get_logits(ctx.get());
             if (l) {
                 out_logits.assign(l, l + n_vocab);
@@ -680,8 +792,11 @@ static void test_qsa_block_topk_lossless_parity() {
         };
 
         std::vector<float> lc_tok, lc_blk;
-        run_compact("0", lc_tok);
-        run_compact("1", lc_blk);
+        bool fired_tok = false, fired_blk = false;
+        run_compact("0", lc_tok, fired_tok);
+        run_compact("1", lc_blk, fired_blk);
+        CHECK(!fired_tok, "5b mode=0 must NOT fire block_topk");
+        CHECK(fired_blk,  "5b mode=1 M-RoPE n_pos=4 compact sliced MUST fire block_topk");
         CHECK(lc_tok.size() == n_vocab && lc_blk.size() == n_vocab, "5b compact logits size");
         if (lc_tok.size() == n_vocab && lc_blk.size() == n_vocab) {
             compare_logits("5b compact sliced QSA+FA + zero_mask_row (544 @ 64K)",
@@ -689,7 +804,352 @@ static void test_qsa_block_topk_lossless_parity() {
         }
     }
 
+    // 5c. True 2D M-RoPE image batch (divergent y/x coordinates + duplicate t) AND subsequent
+    //     text decode with 2D image in KV history MUST safely fall back (block_topk=false)
+    //     and stay bit-identical to LLAMA_QSA_BLOCK_TOPK=0.
+    {
+        const int n_embd = 64;
+        std::vector<llama_token> warmup(64);
+        for (size_t i = 0; i < warmup.size(); ++i) {
+            warmup[i] = (llama_token) ((i * 23 + 3) % n_vocab);
+        }
+        // 4 image patches (2x2 grid) all at temporal t=64 with divergent (y, x) coordinates:
+        //   patch 0: (t=64, y=64, x=64), patch 1: (64, 64, 65), patch 2: (64, 65, 64), patch 3: (64, 65, 65)
+        const int32_t n_img = 4;
+        std::vector<float> img_embd((size_t) n_img * n_embd);
+        for (size_t i = 0; i < img_embd.size(); ++i) {
+            img_embd[i] = 0.05f * std::sin((float) (i + 1) * 0.37f);
+        }
+        // 4 M-RoPE sections of length n_img: [t..., y..., x..., extra...]
+        std::vector<llama_pos> img_pos(4 * n_img, 0);
+        for (int p = 0; p < n_img; ++p) {
+            img_pos[0 * n_img + p] = 64;
+            img_pos[1 * n_img + p] = 64 + (p / 2);
+            img_pos[2 * n_img + p] = 64 + (p % 2);
+            img_pos[3 * n_img + p] = 0;
+        }
+        std::vector<int32_t> img_n_seq(n_img, 1);
+        llama_seq_id seq0 = 0;
+        std::vector<llama_seq_id *> img_seq_ptr(n_img, &seq0);
+        std::vector<int8_t> img_logits(n_img, 0);
+        img_logits[n_img - 1] = 1;
+
+        llama_batch img_batch{};
+        img_batch.n_tokens = n_img;
+        img_batch.token    = nullptr;
+        img_batch.embd     = img_embd.data();
+        img_batch.pos      = img_pos.data();
+        img_batch.n_seq_id = img_n_seq.data();
+        img_batch.seq_id   = img_seq_ptr.data();
+        img_batch.logits   = img_logits.data();
+
+        auto run_2d_scenario = [&](const char * mode_val,
+                                   std::vector<float> & logits_img,
+                                   std::vector<float> & logits_post_text,
+                                   bool & fired_img,
+                                   bool & fired_post_text) {
+            set_env_var("LLAMA_QSA_BLOCK_TOPK", mode_val);
+            bool saw_btk = false;
+            auto ctx = make_ctx(4096, 256, &saw_btk);
+            CHECK(ctx != nullptr, "5c init ctx (mode=%s)", mode_val);
+            if (!ctx) return;
+
+            CHECK(decode_tokens(ctx.get(), warmup, 0) == 0, "5c warmup 64 (mode=%s)", mode_val);
+
+            saw_btk = false;
+            CHECK(llama_decode(ctx.get(), img_batch) == 0, "5c 2D image decode (mode=%s)", mode_val);
+            fired_img = saw_btk;
+            const float * l1 = llama_get_logits(ctx.get());
+            if (l1) logits_img.assign(l1, l1 + n_vocab);
+
+            // Subsequent pure-text decode at pos=66 (after 2x2 image occupying t=64 in KV history)
+            saw_btk = false;
+            CHECK(decode_tokens(ctx.get(), { (llama_token) 17 }, 66) == 0, "5c post-image text decode (mode=%s)", mode_val);
+            fired_post_text = saw_btk;
+            const float * l2 = llama_get_logits(ctx.get());
+            if (l2) logits_post_text.assign(l2, l2 + n_vocab);
+        };
+
+        std::vector<float> l_img_0, l_img_1, l_txt_0, l_txt_1;
+        bool f_img_0 = false, f_img_1 = false, f_txt_0 = false, f_txt_1 = false;
+        run_2d_scenario("0", l_img_0, l_txt_0, f_img_0, f_txt_0);
+        run_2d_scenario("1", l_img_1, l_txt_1, f_img_1, f_txt_1);
+
+        CHECK(!f_img_0 && !f_img_1, "5c true 2D image batch must safely disable block_topk");
+        CHECK(!f_txt_0 && !f_txt_1, "5c text decode with 2D multi-patch image in KV history must safely disable block_topk");
+        compare_logits("5c true 2D M-RoPE image batch fallback", l_img_1.data(), l_img_0.data(), n_vocab, 0.0f);
+        compare_logits("5c post-2D-image text decode fallback",  l_txt_1.data(), l_txt_0.data(), n_vocab, 0.0f);
+
+        // 5d. Single-patch 1x1 2D token with divergent x != t (no duplicate t, but p1_x != p1):
+        //     must also safely fall back on the 2D batch itself, and then safely RE-ENABLE on
+        //     later pure-text decode (p0=64 < p1=65 so 2D rule p0==p1 never triggers!).
+        std::vector<llama_pos> p1x1_pos = { 64, 64, 65, 0 }; // t=64, y=64, x=65 (divergent x!)
+        int32_t p1x1_n_seq = 1;
+        llama_seq_id * p1x1_seq_ptr = &seq0;
+        int8_t p1x1_logit = 1;
+        llama_batch p1x1_batch{};
+        p1x1_batch.n_tokens = 1;
+        p1x1_batch.token    = nullptr;
+        p1x1_batch.embd     = img_embd.data();
+        p1x1_batch.pos      = p1x1_pos.data();
+        p1x1_batch.n_seq_id = &p1x1_n_seq;
+        p1x1_batch.seq_id   = &p1x1_seq_ptr;
+        p1x1_batch.logits   = &p1x1_logit;
+
+        auto run_1x1 = [&](const char * mode_val,
+                           std::vector<float> & l_div,
+                           std::vector<float> & l_after,
+                           bool & f_div,
+                           bool & f_after) {
+            set_env_var("LLAMA_QSA_BLOCK_TOPK", mode_val);
+            bool saw_btk = false;
+            auto ctx = make_ctx(4096, 256, &saw_btk);
+            CHECK(ctx != nullptr, "5d init ctx (mode=%s)", mode_val);
+            if (!ctx) return;
+            CHECK(decode_tokens(ctx.get(), warmup, 0) == 0, "5d warmup 64 (mode=%s)", mode_val);
+            saw_btk = false;
+            CHECK(llama_decode(ctx.get(), p1x1_batch) == 0, "5d 1x1 divergent-x decode (mode=%s)", mode_val);
+            f_div = saw_btk;
+            const float * ld = llama_get_logits(ctx.get());
+            if (ld) l_div.assign(ld, ld + n_vocab);
+
+            saw_btk = false;
+            CHECK(decode_tokens(ctx.get(), { (llama_token) 29 }, 65) == 0, "5d subsequent text pos=65 (mode=%s)", mode_val);
+            f_after = saw_btk;
+            const float * la = llama_get_logits(ctx.get());
+            if (la) l_after.assign(la, la + n_vocab);
+        };
+
+        std::vector<float> ld0, ld1, la0, la1;
+        bool fd0 = false, fd1 = false, fa0 = false, fa1 = false;
+        run_1x1("0", ld0, la0, fd0, fa0);
+        run_1x1("1", ld1, la1, fd1, fa1);
+        CHECK(!fd0 && !fd1, "5d single divergent-x 2D token must safely disable block_topk");
+        CHECK(!fa0 &&  fa1, "5d subsequent text decode after unique-t 1x1 cell safely enables block_topk");
+        compare_logits("5d single divergent-x 2D token fallback",         ld1.data(), ld0.data(), n_vocab, 0.0f);
+        compare_logits("5d post-unique-t text decode block_topk parity", la1.data(), la0.data(), n_vocab, 1e-4f);
+    }
+
+    // 5e. Inspect the actual pick-index views of the single full-attention layer. The
+    // 1024-row chain can fuse with TOP_K_MASK, but CONCAT forces standalone GET_ROWS.
+    {
+        set_env_var("LLAMA_QSA_BLOCK_TOPK", "1");
+        std::vector<int64_t> pick_rows;
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx           = 8192;
+        cp.n_batch         = 2048;
+        cp.n_ubatch        = 2048;
+        cp.n_threads       = 4;
+        cp.n_threads_batch = 4;
+        cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        cp.kv_paged        = false;
+        cp.cb_eval_user_data = &pick_rows;
+        cp.cb_eval = [](ggml_tensor * t, bool ask, void * ud) {
+            if (ask && t->op == GGML_OP_GET_ROWS) {
+                const ggml_tensor * idx = t->src[1];
+                const ggml_tensor * root = idx->view_src ? idx->view_src : idx;
+                if (std::strcmp(root->name, "qsa_block_pick_idx") == 0) {
+                    static_cast<std::vector<int64_t> *>(ud)->push_back(idx->ne[1]);
+                }
+            }
+            return false;
+        };
+        llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+        CHECK(ctx != nullptr, "5e init wide ubatch context");
+        if (ctx) {
+            CHECK(decode_tokens(ctx.get(), std::vector<llama_token>(64, 1), 0) == 0, "5e warmup");
+            int pos = 64;
+            auto check_picks = [&](int n, const std::vector<int64_t> & expected) {
+                pick_rows.clear();
+                CHECK(decode_tokens(ctx.get(), std::vector<llama_token>(n, 2), pos) == 0, "5e prefill %d", n);
+                CHECK(pick_rows == expected, "5e ubatch=%d expected %zu pick slices, got %zu",
+                      n, expected.size(), pick_rows.size());
+                pos += n;
+            };
+            check_picks(1024, {1024});
+            check_picks(1025, {512, 512, 1});
+            check_picks(2048, {512, 512, 512, 512});
+        }
+    }
+
     set_env_var("LLAMA_QSA_BLOCK_TOPK", nullptr);
+}
+
+#if !defined(_WIN32)
+// Flash KV gathers the whole ubatch at indexer_top_k. This callback prevents
+// TOP_K_MASK fusion, so the preceding GET_ROWS must use bounded pick views.
+static void test_qsa_flash_block_picks() {
+    std::printf("[Test 6] Flash KV block picks at production top-k width...\n");
+    constexpr uint32_t past = 24576;
+    constexpr uint32_t rows = 1024;
+    constexpr uint32_t n_vocab = 64;
+    constexpr int layers = 4; // Flash KV requires at least four full-attention layers.
+
+    // Holding all shapes fixed, crossing the B2 threshold changes graph topology.
+    llm_graph_params b1{};
+    b1.arch = LLM_ARCH_QWEN4EXP;
+    b1.ubatch.n_tokens = b1.ubatch.n_seq_tokens = rows;
+    b1.ubatch.n_seqs = b1.ubatch.n_seqs_unq = 1;
+    auto b2 = b1;
+    CHECK(b1.allow_reuse(b2), "same Flash KV mode permits graph reuse");
+    b2.cparams.qsa_stream_topk = true;
+    CHECK(!b1.allow_reuse(b2) && !b2.allow_reuse(b1), "B1 and B2 must use distinct graphs");
+
+    set_env_var("LLAMA_QSA_BLOCK_TOPK", "1");
+    set_env_var("LLAMA_KV_OFFLOAD_QSA_MIN_TOKENS", "16384");
+    auto gguf = build_qwen4_gguf(4 * layers, 65536, 32, /*n_idx_h=*/1, 4, /*indexer_top_k=*/2048);
+    auto devs = cpu_only_devs();
+    llama_model_params mp = llama_model_default_params();
+    mp.progress_callback = silent_progress;
+    mp.devices = devs.data();
+    size_t seed = 2026;
+    llama_model_ptr model(llama_model_init_from_user(gguf.get(), set_tensor_data_det, &seed, mp));
+    CHECK(model, "init Flash KV block-pick model");
+    if (!model) return;
+
+    struct graph_probe {
+        std::vector<int64_t> pick_rows;
+        int full_top_k = 0;
+        int concatenated = 0;
+    } probe;
+    llama_context_params cp = llama_context_default_params();
+    cp.n_ctx           = 65536;
+    cp.n_batch         = rows;
+    cp.n_ubatch        = rows;
+    cp.n_threads       = 4;
+    cp.n_threads_batch = 4;
+    cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    cp.kv_paged        = false;
+    cp.cb_eval_user_data = &probe;
+    cp.cb_eval = [](ggml_tensor * t, bool ask, void * data) {
+        if (!ask || !t) return false;
+        auto & seen = *static_cast<graph_probe *>(data);
+        if (t->op == GGML_OP_GET_ROWS) {
+            const auto * idx = t->src[1];
+            const auto * root = idx->view_src ? idx->view_src : idx;
+            if (std::strcmp(root->name, "qsa_block_pick_idx") == 0 && idx->ne[0] == 2051) {
+                seen.pick_rows.push_back(idx->ne[1]);
+            }
+        }
+        if (t->op == GGML_OP_RESHAPE && std::strncmp(t->name, "indexer_top_k-", 14) == 0 &&
+            t->ne[0] == 2051 && t->ne[1] == rows) {
+            ++seen.full_top_k;
+            seen.concatenated += t->src[0]->op == GGML_OP_CONCAT;
+        }
+        return false;
+    };
+
+    std::vector<llama_token> chunk(rows);
+    for (size_t i = 0; i < rows; ++i) chunk[i] = (llama_token) ((i * 31 + 11) % n_vocab);
+    std::vector<float> resident;
+    auto run = [&](uint32_t history, bool flash) {
+        llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+        CHECK(ctx, "init block-pick context");
+        if (!ctx) return;
+        auto * attn = seed_qsa_prefix(ctx.get(), history);
+        CHECK(attn, "seed Flash KV test prefix");
+        if (!attn) return;
+        if (flash) {
+            const size_t saved = llama_context_kv_flash_offload(ctx.get(), /*idle_full_evict=*/ false);
+            CHECK(saved > 0 && attn->is_flash_streaming(), "enable Flash KV");
+            if (!attn->is_flash_streaming()) return;
+        }
+
+        // At exactly the configured threshold B1 still prefetches densely.
+        // Reuse this context for a second 1024-token batch crossing into B2.
+        const int batches = history == 16384 ? 2 : 1;
+        for (int batch = 0; batch < batches; ++batch, history += rows) {
+            const bool sparse = flash && history > 16384;
+            probe = {};
+            const auto before = attn->flash_streaming_stats();
+            const int rc = decode_tokens(ctx.get(), chunk, history, /*all_logits=*/true);
+            CHECK(rc == 0, "Flash KV block-pick decode");
+            if (rc != 0) return;
+            const float * logits = llama_get_logits(ctx.get());
+            CHECK(logits, "Flash KV block-pick logits");
+            if (!logits) return;
+            const auto after = attn->flash_streaming_stats();
+            const auto gathers = after.qsa_gather_calls - before.qsa_gather_calls;
+            const auto dense = after.prefetch_bytes - before.prefetch_bytes;
+            std::printf("  Flash KV=%d history=%u picks=%zu first=%lld full_top_k=%d sparse=%llu dense_bytes=%llu\n",
+                        flash, history, probe.pick_rows.size(), (long long) (probe.pick_rows.empty() ? 0 : probe.pick_rows[0]),
+                        probe.full_top_k, (unsigned long long) gathers, (unsigned long long) dense);
+            CHECK(probe.full_top_k == layers && probe.concatenated == (sparse ? layers : 0),
+                  "one full indexer_top_k per layer, concatenated for B2");
+            CHECK((gathers > 0) == sparse && (dense > 0) == (flash && !sparse), "expected Flash KV gather mode");
+            const std::vector<int64_t> expected(sparse ? 2 * layers : layers, sparse ? 512 : rows);
+            CHECK(probe.pick_rows == expected, "wrong block-pick slices (flash=%d history=%u)", flash, history);
+            if (!flash) {
+                resident.assign(logits, logits + rows * n_vocab);
+            } else if (history == past && !resident.empty()) {
+                CHECK(std::equal(resident.begin(), resident.end(), logits), "all 1024 rows match resident logits");
+                const size_t last = (rows - 1) * n_vocab;
+                compare_logits("Flash KV vs resident QSA (1024 tok after 24K)",
+                               logits + last, resident.data() + last, n_vocab, 1e-4f);
+            }
+        }
+    };
+    run(past, false);
+    run(16384, true);
+    run(past, true);
+    // With one indexer head, compact scoring alone would permit 992 pick rows.
+    run(32768, true);
+}
+#endif
+
+// The selected set must start at the first tied cell, regardless of the
+// returned order. Check small, large and sparse K with four independent rows.
+static void test_qsa_cpu_cutoff_ties() {
+    ggml_backend_ptr cpu(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr));
+    CHECK(cpu != nullptr, "CPU backend missing");
+    if (!cpu) return;
+
+    for (const int k : { 11, 67, 515, 1024 }) {
+        const int n = k == 67 ? 4096 : 1024;
+        ggml_context_ptr ctx(ggml_init({ 1024 * 1024, nullptr, false }));
+        ggml_tensor * scores = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, n, 4);
+        float * data = ggml_get_data_f32(scores);
+        for (int i = 0; i < n; ++i) {
+            data[i] = -float(i / 4);
+            data[n + i] = i == n - 1 ? 1.0f : -INFINITY;
+            data[2*n + i] = float((i * 37) % 19);
+            data[3*n + i] = i % 31 == 0 ? NAN : float(i / 4);
+        }
+        for (const bool blocks : { false, true }) {
+            ggml_tensor * picks = ggml_top_k(ctx.get(), scores, k);
+            picks->op_params[0] = GGML_TOP_K_CPU_PREFER_LOW_INDEX | (blocks ? GGML_TOP_K_CPU_SORT_SELECTED : 0);
+            ggml_tensor * order = nullptr;
+            ggml_cgraph * graph = ggml_new_graph(ctx.get());
+            ggml_build_forward_expand(graph, picks);
+            if (blocks) {
+                order = ggml_argsort(ctx.get(), scores, GGML_SORT_ORDER_DESC);
+                order->op_params[1] = GGML_ARGSORT_CPU_STABLE;
+                ggml_build_forward_expand(graph, order);
+            }
+            CHECK(ggml_backend_graph_compute(cpu.get(), graph) == GGML_STATUS_SUCCESS, "top-k failed");
+            const int32_t * ids = static_cast<const int32_t *>(picks->data);
+            for (int row = 0; row < 4; ++row) {
+                std::vector<int32_t> selected(ids + row * k, ids + (row + 1) * k);
+                std::vector<int32_t> expected(n);
+                for (int i = 0; i < n; ++i) expected[i] = i;
+                std::stable_sort(expected.begin(), expected.end(), [&](int a, int b) {
+                    const float x = data[row*n + a];
+                    const float y = data[row*n + b];
+                    return (std::isnan(x) ? -INFINITY : x) > (std::isnan(y) ? -INFINITY : y);
+                });
+                if (blocks) {
+                    const auto * sorted_ids = static_cast<const int32_t *>(order->data);
+                    CHECK(std::equal(expected.begin(), expected.end(), sorted_ids + row*n), "argsort row=%d", row);
+                }
+                expected.resize(k);
+                if (!blocks) {
+                    std::sort(selected.begin(), selected.end());
+                    std::sort(expected.begin(), expected.end());
+                }
+                CHECK(selected == expected, "row=%d k=%d blocks=%d", row, k, blocks);
+            }
+        }
+    }
 }
 
 int main() {
@@ -697,9 +1157,15 @@ int main() {
 
     test_effective_ubatch_1m_ladders();
     test_qwen4_40l_1m_compute_scratch_bounds();
+    set_env_var("LLAMA_QSA_BLOCK_TOPK", "1");
+    set_env_var("LLAMA_KV_OFFLOAD_QSA_MIN_TOKENS", "16384");
     test_qsa_compact_vs_monolithic_parity();
     test_htp_1m_solver_contracts();
+    test_qsa_cpu_cutoff_ties();
     test_qsa_block_topk_lossless_parity();
+#if !defined(_WIN32)
+    test_qsa_flash_block_picks();
+#endif
 
     llama_backend_free();
 

@@ -27,9 +27,6 @@
 #ifndef HTP_MAX_MMAPS
 #define HTP_MAX_MMAPS        512
 #endif
-#ifndef HTP_MAX_DIRTY_RANGES
-#define HTP_MAX_DIRTY_RANGES 64
-#endif
 
 // Memory mapping
 struct htp_mmap {
@@ -73,6 +70,7 @@ struct htp_ops_context {
         const struct htp_tensor * dst;
         const struct htp_tensor * dsts[HTP_OP_MAX_OUTPUTS];
     };
+#define HTP_OPS_CONTEXT_HAS_DSTS 1
 
     // TODO convert these to an array
     struct htp_spad src0_spad;
@@ -149,12 +147,16 @@ struct htp_context {
 
     uint8_t *              vtcm_base;
     size_t                 vtcm_size;
+    size_t                 vtcm_total_size; // allocation including the reserved pin bank
     uint32_t               vtcm_rctx;
     atomic_bool            vtcm_valid;
     atomic_bool            vtcm_needs_release;
 
-    uint64_t               max_vmem;
-    struct htp_dirty_range dirty_ranges[HTP_MAX_DIRTY_RANGES];
+    uint64_t                      max_vmem;
+    struct htp_dirty_range        dirty_ranges[HTP_MAX_DIRTY_RANGES];
+    uint32_t                      n_dirty_ranges;
+    struct htp_dirty_range        dcache_ov_ranges[HTP_MAX_DIRTY_RANGES];
+    struct htp_l2flush_multi_task dcache_flush_task;
 
     // Persistent DDR scratchpad for MUL_MAT_ID mappings
     void *                 ddr_spad_base;

@@ -560,6 +560,42 @@ int main(int argc, char ** argv) {
         CHECK(resolve_moe_window(probe, bad_plan, {16, 0, 2, false}) != nullptr);
     }
 
+    // Regression (P0): MiniCPM5-15B-A2.5B (n_expert=160, n_expert_used=16, bank=160, ubatch=256)
+    // must NOT falsely trip partial-bank ubatch capacity check against hardcoded 256, while a true
+    // partial bank (bank=80 < 160) still enforces ubatch <= bank / n_expert_used (80/16 = 5).
+    {
+        MoeMemoryProbe mc5;
+        mc5.budget_mb = 12400;
+        mc5.phys_ram_bytes = 16LL * (1LL << 30);
+        mc5.n_active_layers = 27;
+        mc5.n_attention_layers = 28;
+        mc5.n_expert = 160;
+        mc5.n_expert_used = 16;
+        mc5.dense_bytes = 986587680LL;
+        mc5.draft_bytes = 246325152LL;
+        mc5.draft_n_max = 3;
+        mc5.is_minicpm5 = true;
+        mc5.is_hybrid_gdn = false;
+        mc5.chunk_paging = true;
+        mc5.shared_pf_dec_pool = true;
+        set_test_layout(mc5, {{27, 216268800LL}});
+        const auto resolved_mc5 = resolve_moe_profile(mc5, {}, {});
+        CHECK(resolved_mc5.plan.bank == 160 && resolved_mc5.plan.ubatch == 256);
+        CHECK(resolved_mc5.plan.cache_slots == 160 && resolved_mc5.plan.prefetch == 0);
+        CHECK(resolved_mc5.probe.chunk_paging && resolved_mc5.paging_fallback.empty());
+
+        // Partial bank (80 < 160): ubatch=5 (<= 80/16) passes; ubatch=6 (> 80/16) rejects.
+        auto partial = mc5;
+        partial.requested_bank = 80;
+        partial.requested_ubatch = 5;
+        const auto ok_partial = resolve_moe_profile(partial, {}, {});
+        CHECK(ok_partial.plan.bank == 80 && ok_partial.plan.ubatch == 5);
+
+        partial.requested_ubatch = 6;
+        CHECK(fails_with([&] { resolve_moe_profile(partial, {}, {}); },
+                         "ubatch exceeds the expert bank capacity"));
+    }
+
     std::printf("test-moe-profile-plan: all checks passed\n");
     return 0;
 }

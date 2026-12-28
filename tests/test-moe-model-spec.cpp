@@ -51,11 +51,13 @@ static void test_capabilities() {
     EXPECT_TRUE(!moe_model_supports_layout(q3, moe_expert_family_fused));
     EXPECT_TRUE(!moe_model_supports_layout(q3, moe_expert_family_no_gate));
     EXPECT_TRUE(!q3.dynamic_window && !q3.phase_reuse && !q3.shared_pf_dec_pool && !q3.chunk_paging);
+    EXPECT_TRUE(moe_chunk_paging_arch_rejection(LLM_ARCH_QWEN3MOE) != nullptr);
 
     for (const llm_arch arch : { LLM_ARCH_QWEN35MOE, LLM_ARCH_QWEN4EXP }) {
         const auto spec = moe_model_spec_for(arch);
         EXPECT_TRUE(spec.external_experts && spec.hybrid_gdn && spec.prefill_acceleration);
         EXPECT_TRUE(spec.dynamic_window && spec.phase_reuse && spec.shared_pf_dec_pool && spec.chunk_paging);
+        EXPECT_TRUE(moe_chunk_paging_arch_rejection(arch) == nullptr);
         EXPECT_TRUE(spec.mtp);
         EXPECT_TRUE(moe_model_supports_layout(spec, moe_expert_family_split));
         EXPECT_TRUE(moe_model_supports_layout(spec, moe_expert_family_fused));
@@ -66,6 +68,7 @@ static void test_capabilities() {
         const auto m5 = moe_model_spec_for(LLM_ARCH_MINICPM5_MOE);
         EXPECT_TRUE(m5.external_experts && !m5.hybrid_gdn && m5.prefill_acceleration);
         EXPECT_TRUE(m5.dynamic_window && m5.phase_reuse && m5.shared_pf_dec_pool && m5.chunk_paging);
+        EXPECT_TRUE(moe_chunk_paging_arch_rejection(LLM_ARCH_MINICPM5_MOE) == nullptr);
         EXPECT_TRUE(!m5.mtp);
         EXPECT_TRUE(moe_model_supports_layout(m5, moe_expert_family_split));
         EXPECT_TRUE(moe_model_supports_layout(m5, moe_expert_family_fused));
@@ -92,6 +95,7 @@ static void test_capabilities() {
         const auto spec = moe_model_spec_for(arch);
         EXPECT_TRUE(!spec.external_experts && !spec.dynamic_window && !spec.phase_reuse &&
                     !spec.shared_pf_dec_pool && !spec.chunk_paging && spec.expert_layouts == 0);
+        EXPECT_TRUE(moe_chunk_paging_arch_rejection(arch) != nullptr);
         EXPECT_TRUE(!spec.mtp);
         EXPECT_TRUE(!moe_model_supports_layout(spec, moe_expert_family_split));
         EXPECT_TRUE(!moe_model_supports_layout(spec, moe_expert_family_fused));
@@ -453,8 +457,51 @@ static void test_expert_layout_grouping() {
     }, "invalid MoE bank allocation size"));
 }
 
+static void test_deepseek2_registration() {
+    using namespace llama_moe;
+
+    const auto spec = moe_model_spec_for(LLM_ARCH_DEEPSEEK2);
+    EXPECT_TRUE(spec.external_experts && !spec.hybrid_gdn && !spec.mtp);
+    EXPECT_TRUE(!spec.dynamic_window && !spec.phase_reuse && !spec.shared_pf_dec_pool && !spec.chunk_paging);
+    EXPECT_TRUE(moe_chunk_paging_arch_rejection(LLM_ARCH_DEEPSEEK2) != nullptr);
+    EXPECT_TRUE(moe_model_supports_layout(spec, moe_expert_family_split));
+    EXPECT_TRUE(!moe_model_supports_layout(spec, moe_expert_family_fused));
+    EXPECT_TRUE(!moe_model_supports_layout(spec, moe_expert_family_no_gate));
+
+    moe_model_meta meta;
+    meta.n_layer            = 27;
+    meta.n_layer_dense_lead = 1;
+    meta.n_expert           = 64;
+    meta.n_expert_used      = 6;
+    meta.n_embd             = 2048;
+    meta.n_ff_exp           = 1408;
+
+    const auto decl = moe_model_declare(LLM_ARCH_DEEPSEEK2, meta);
+    EXPECT_TRUE(decl.layers.size() == 27);
+    EXPECT_TRUE(decl.routed_layer_count() == 26);
+    EXPECT_TRUE(decl.trunk_routed_layer_count() == 26);
+    EXPECT_TRUE(decl.at(0) != nullptr && decl.at(0)->ffn == moe_layer_ffn::MOE_LAYER_FFN_DENSE);
+    EXPECT_TRUE(decl.at(0) != nullptr && !decl.at(0)->has_shared);
+    EXPECT_TRUE(decl.at(1) != nullptr && decl.at(1)->ffn == moe_layer_ffn::MOE_LAYER_FFN_ROUTED);
+    EXPECT_TRUE(decl.at(1) != nullptr && decl.at(1)->has_shared);
+
+    const auto exec = compile_moe_layer_execution(decl.spec, *decl.at(1), moe_expert_family_split, true);
+    EXPECT_TRUE(exec.slots && exec.standard_split && !exec.paging);
+
+    const auto [d_cols, d_rows] = moe_expert_shape(MOE_EXPERT_FAMILY_BIT_DOWN, meta);
+    EXPECT_TRUE(d_cols == 1408 && d_rows == 2048);
+
+    // Real DeepSeek-V2-Lite expert shapes: Q2_K gate/up (2048x1408), IQ4_NL down (1408x2048).
+    // 1408 is not a multiple of QK_K (256), so Q2_K cannot be used for the down projection.
+    EXPECT_TRUE(moe_expert_bytes_valid(GGML_TYPE_Q2_K,   2048, 1408, 946176));
+    EXPECT_TRUE(moe_expert_bytes_valid(GGML_TYPE_IQ4_NL, 1408, 2048, 1622016));
+    EXPECT_TRUE(moe_expert_bytes_expected(GGML_TYPE_Q2_K, 1408, 2048) == 0);
+    EXPECT_TRUE(!moe_expert_bytes_valid(GGML_TYPE_Q2_K, 1408, 2048, 946176));
+}
+
 int main() {
     test_capabilities();
+    test_deepseek2_registration();
     test_expert_family_layouts_and_packs();
     test_execution_plan();
     test_supported_model_families();

@@ -36,6 +36,43 @@
 #include <unistd.h>
 #endif
 
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
+// Convert interleaved HWC RGB float32 pixels [n_pixels * 3] into planar CHW
+// float32 [3 * n_pixels] (dst_r, dst_g, dst_b each of length n_pixels).
+static void clip_hwc_to_chw_f32(
+        const float * GGML_RESTRICT src,
+        float       * GGML_RESTRICT dst_r,
+        float       * GGML_RESTRICT dst_g,
+        float       * GGML_RESTRICT dst_b,
+        size_t                      n_pixels) {
+    size_t i = 0;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+    for (; i + 4 <= n_pixels; i += 4) {
+        const float32x4x3_t rgb = vld3q_f32(src + i * 3);
+        vst1q_f32(dst_r + i, rgb.val[0]);
+        vst1q_f32(dst_g + i, rgb.val[1]);
+        vst1q_f32(dst_b + i, rgb.val[2]);
+    }
+#else
+    for (; i + 4 <= n_pixels; i += 4) {
+        const float * s = src + i * 3;
+        dst_r[i + 0] = s[0];  dst_g[i + 0] = s[1];  dst_b[i + 0] = s[2];
+        dst_r[i + 1] = s[3];  dst_g[i + 1] = s[4];  dst_b[i + 1] = s[5];
+        dst_r[i + 2] = s[6];  dst_g[i + 2] = s[7];  dst_b[i + 2] = s[8];
+        dst_r[i + 3] = s[9];  dst_g[i + 3] = s[10]; dst_b[i + 3] = s[11];
+    }
+#endif
+    for (; i < n_pixels; ++i) {
+        const float * s = src + i * 3;
+        dst_r[i] = s[0];
+        dst_g[i] = s[1];
+        dst_b[i] = s[2];
+    }
+}
+
 struct clip_logger_state g_logger_state = {clip_log_callback_default, NULL, false};
 
 //#define CLIP_DEBUG_FUNCTIONS
@@ -172,6 +209,49 @@ struct clip_ctx {
 
     bool debug_output_embeddings = false;
 
+    // Reusable host staging buffer for inp_raw pixel / mel uploads.
+    std::vector<float> inp_raw_scratch;
+
+    // Cached allocated inference graph keyed by input geometry and scheduler mode.
+    // Reusing the allocated (sched, gf) across equal-dimension tiles / video frames
+    // keeps ggml_cgraph::uid stable so backend graph caches (e.g. Hexagon HTP) hit.
+    struct cached_graph_state {
+        ggml_cgraph * gf = nullptr;
+        int nx = 0;
+        int ny = 0;
+        int batch_size = 0;
+        bool is_audio = false;
+        clip_flash_attn_type flash_attn_type = CLIP_FLASH_ATTN_TYPE_AUTO;
+        bool valid = false;
+
+        void invalidate() {
+            gf = nullptr;
+            nx = 0;
+            ny = 0;
+            batch_size = 0;
+            is_audio = false;
+            valid = false;
+        }
+    } graph_cache;
+
+    // Bounded LRU cache of resized learned position embeddings stored on ctx->backend
+    // so repeated tiles / video frames avoid re-running CPU ggml_interpolate and the
+    // resulting CPU<->accelerator graph split.
+    struct resized_pos_embd_entry {
+        const ggml_tensor * src = nullptr;
+        int width = 0;
+        int height = 0;
+        uint32_t mode = 0;
+        ggml_context_ptr ctx;
+        ggml_backend_buffer_ptr buf;
+        ggml_tensor * tensor = nullptr;
+        size_t nbytes = 0;
+    };
+    static constexpr size_t kMaxPosEmbdCacheEntries = 4;
+    static constexpr size_t kMaxPosEmbdCacheBytes   = 32ULL * 1024ULL * 1024ULL;
+    std::vector<resized_pos_embd_entry> pos_embd_cache;
+    size_t pos_embd_cache_bytes = 0;
+
     // for measuring memory usage
     bool no_alloc = false;
     std::map<ggml_backend_dev_t, size_t> mem_usage;
@@ -232,10 +312,119 @@ struct clip_ctx {
     }
 
     ~clip_ctx() {
+        graph_cache.invalidate();
+        pos_embd_cache.clear();
+        pos_embd_cache_bytes = 0;
+        sched.reset();
+        buf.reset();
         ggml_backend_free(backend);
         if (backend != backend_cpu) {
             ggml_backend_free(backend_cpu);
         }
+    }
+
+    ggml_tensor * get_or_build_resized_pos_embd(
+            ggml_tensor * pos_embd,
+            int           n_embd,
+            int           n_per_side,
+            int           width,
+            int           height,
+            uint32_t      mode) {
+        if (no_alloc || !pos_embd || !pos_embd->buffer || !pos_embd->data ||
+            pos_embd->type != GGML_TYPE_F32 ||
+            n_embd <= 0 || n_per_side <= 0 || width <= 0 || height <= 0 ||
+            !backend || !backend_cpu) {
+            return nullptr;
+        }
+
+        for (size_t i = 0; i < pos_embd_cache.size(); ++i) {
+            const auto & e = pos_embd_cache[i];
+            if (e.src == pos_embd && e.width == width && e.height == height && e.mode == mode) {
+                if (i + 1 < pos_embd_cache.size()) {
+                    auto hit = std::move(pos_embd_cache[i]);
+                    pos_embd_cache.erase(pos_embd_cache.begin() + i);
+                    pos_embd_cache.push_back(std::move(hit));
+                }
+                return pos_embd_cache.back().tensor;
+            }
+        }
+
+        const size_t tmp_meta_size = 32 * ggml_tensor_overhead() + ggml_graph_overhead_custom(32, false);
+        std::vector<uint8_t> tmp_meta(tmp_meta_size);
+        struct ggml_init_params tmp_params = {
+            /*.mem_size   =*/ tmp_meta.size(),
+            /*.mem_buffer =*/ tmp_meta.data(),
+            /*.no_alloc   =*/ true,
+        };
+        ggml_context_ptr tmp_ctx(ggml_init(tmp_params));
+        if (!tmp_ctx) {
+            return nullptr;
+        }
+
+        ggml_tensor * src_cpu = ggml_new_tensor_2d(tmp_ctx.get(), GGML_TYPE_F32, pos_embd->ne[0], pos_embd->ne[1]);
+        ggml_tensor * t = ggml_reshape_3d(tmp_ctx.get(), src_cpu, n_embd, n_per_side, n_per_side);
+        t = ggml_permute(tmp_ctx.get(), t, 2, 0, 1, 3);
+        t = ggml_cont(tmp_ctx.get(), t);
+        t = ggml_interpolate(tmp_ctx.get(), t, width, height, n_embd, 1, mode);
+        t = ggml_permute(tmp_ctx.get(), t, 1, 2, 0, 3);
+        ggml_tensor * out_cpu = ggml_cont_2d(tmp_ctx.get(), t, n_embd, (int64_t) width * height);
+
+        ggml_cgraph * tmp_gf = ggml_new_graph_custom(tmp_ctx.get(), 32, false);
+        ggml_build_forward_expand(tmp_gf, out_cpu);
+
+        ggml_backend_buffer_ptr tmp_buf(
+            ggml_backend_alloc_ctx_tensors_from_buft(tmp_ctx.get(), ggml_backend_cpu_buffer_type()));
+        if (!tmp_buf) {
+            return nullptr;
+        }
+
+        ggml_backend_tensor_get(pos_embd, src_cpu->data, 0, ggml_nbytes(pos_embd));
+        if (ggml_backend_graph_compute(backend_cpu, tmp_gf) != GGML_STATUS_SUCCESS) {
+            return nullptr;
+        }
+
+        resized_pos_embd_entry entry;
+        entry.src    = pos_embd;
+        entry.width  = width;
+        entry.height = height;
+        entry.mode   = mode;
+
+        struct ggml_init_params entry_params = {
+            /*.mem_size   =*/ 4 * ggml_tensor_overhead(),
+            /*.mem_buffer =*/ nullptr,
+            /*.no_alloc   =*/ true,
+        };
+        entry.ctx.reset(ggml_init(entry_params));
+        if (!entry.ctx) {
+            return nullptr;
+        }
+        entry.tensor = ggml_new_tensor_2d(entry.ctx.get(), GGML_TYPE_F32, n_embd, (int64_t) width * height);
+        ggml_set_name(entry.tensor, "cached_learned_pos_embd");
+        entry.nbytes = ggml_nbytes(entry.tensor);
+
+        ggml_backend_buffer_type_t dst_buft = ggml_backend_get_default_buffer_type(backend);
+        entry.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(entry.ctx.get(), dst_buft));
+        if (!entry.buf) {
+            return nullptr;
+        }
+        ggml_backend_buffer_set_usage(entry.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        ggml_backend_tensor_set(entry.tensor, out_cpu->data, 0, entry.nbytes);
+
+        bool evicted = false;
+        while (!pos_embd_cache.empty() &&
+               (pos_embd_cache.size() >= kMaxPosEmbdCacheEntries ||
+                pos_embd_cache_bytes + entry.nbytes > kMaxPosEmbdCacheBytes)) {
+            pos_embd_cache_bytes -= pos_embd_cache.front().nbytes;
+            pos_embd_cache.erase(pos_embd_cache.begin());
+            evicted = true;
+        }
+        if (evicted) {
+            graph_cache.invalidate();
+        }
+
+        pos_embd_cache_bytes += entry.nbytes;
+        pos_embd_cache.push_back(std::move(entry));
+        return pos_embd_cache.back().tensor;
     }
 
     // this function is added so that we don't change too much of the existing code
@@ -243,6 +432,30 @@ struct clip_ctx {
         return model.proj_type;
     }
 };
+
+namespace {
+
+thread_local clip_ctx * g_active_build_clip_ctx = nullptr;
+thread_local bool       g_active_build_allow_pos_cache = false;
+
+struct clip_build_ctx_scope {
+    clip_ctx * prev_ctx;
+    bool       prev_allow;
+
+    clip_build_ctx_scope(clip_ctx * ctx, bool allow_pos_cache)
+        : prev_ctx(g_active_build_clip_ctx),
+          prev_allow(g_active_build_allow_pos_cache) {
+        g_active_build_clip_ctx        = ctx;
+        g_active_build_allow_pos_cache = allow_pos_cache;
+    }
+
+    ~clip_build_ctx_scope() {
+        g_active_build_clip_ctx        = prev_ctx;
+        g_active_build_allow_pos_cache = prev_allow;
+    }
+};
+
+} // namespace
 
 //
 // clip_graph
@@ -300,6 +513,15 @@ ggml_tensor * clip_graph::resize_position_embeddings(uint32_t interpolation_mode
 
     if (height == n_per_side && width == n_per_side) {
         return pos_embd;
+    }
+
+    if (g_active_build_allow_pos_cache &&
+        g_active_build_clip_ctx != nullptr &&
+        &g_active_build_clip_ctx->model == &model) {
+        if (ggml_tensor * cached = g_active_build_clip_ctx->get_or_build_resized_pos_embd(
+                pos_embd, n_embd, n_per_side, width, height, mode)) {
+            return cached;
+        }
     }
 
     pos_embd = ggml_reshape_3d(ctx0, pos_embd, n_embd, n_per_side, n_per_side);  // -> (n_embd, n_per_side, n_per_side)
@@ -857,9 +1079,13 @@ ggml_tensor * clip_graph::build_patch_merge_permute(ggml_tensor * cur, int scale
     return cur;
 }
 
-static ggml_cgraph * clip_image_build_graph(clip_ctx * ctx, const clip_image_f32_batch & imgs) {
+static ggml_cgraph * clip_image_build_graph(
+        clip_ctx * ctx,
+        const clip_image_f32_batch & imgs,
+        bool allow_pos_cache = true) {
     GGML_ASSERT(imgs.entries.size() == 1 && "n_batch > 1 is not supported");
 
+    clip_build_ctx_scope build_scope(ctx, allow_pos_cache);
     const clip_image_f32 & img = *imgs.entries[0];
     std::unique_ptr<clip_graph> builder;
 
@@ -1635,6 +1861,22 @@ struct clip_model_loader {
                 }
                 if (hparams.image_max_pixels < hparams.image_min_pixels) {
                     throw std::runtime_error(string_format("%s: image_max_pixels (%d) is less than image_min_pixels (%d)\n", __func__, hparams.image_max_pixels, hparams.image_min_pixels));
+                }
+                if (hparams.default_image_min_pixels <= 0 && hparams.image_min_pixels > 0) {
+                    hparams.default_image_min_pixels = hparams.image_min_pixels;
+                }
+                if (hparams.default_image_max_pixels <= 0 && hparams.image_max_pixels > 0) {
+                    hparams.default_image_max_pixels = hparams.image_max_pixels;
+                }
+                if (is_vision && hparams.image_max_pixels > 0 && hparams.warmup_image_size > 0) {
+                    const int64_t warmup_px = (int64_t) hparams.warmup_image_size * hparams.warmup_image_size;
+                    if (warmup_px > hparams.image_max_pixels) {
+                        const int cur_merge = hparams.n_merge == 0 ? 1 : hparams.n_merge;
+                        const int align = std::max(1, hparams.patch_size * cur_merge);
+                        int capped_side = static_cast<int>(std::sqrt(static_cast<double>(hparams.image_max_pixels)));
+                        capped_side = std::max(align, (capped_side / align) * align);
+                        hparams.warmup_image_size = capped_side;
+                    }
                 }
             }
 
@@ -2862,6 +3104,7 @@ struct clip_model_loader {
         // whether the clip_ctx.backend supports flash attention
         bool fattn = true;
         ggml_tensor * fattn_op = nullptr; // for debugging
+        bool reserved = false;
 
         std::vector<support_info_op> ops;
     };
@@ -2909,13 +3152,19 @@ struct clip_model_loader {
                 LOG_WRN("%s: please report this on github as an issue\n", __func__);
                 LOG_WRN("%s: *****************************************************************\n", __func__);
                 ctx_clip.flash_attn_type = CLIP_FLASH_ATTN_TYPE_DISABLED;
-                reserve_compute_meta(ctx_clip, batch);
+                info = reserve_compute_meta(ctx_clip, batch);
             }
         } else {
             info = reserve_compute_meta(ctx_clip, batch);
             if (!info.fattn && ctx_clip.flash_attn_type == CLIP_FLASH_ATTN_TYPE_ENABLED) {
                 LOG_WRN("%s: flash attention is not supported by the current backend; falling back to CPU (performance will be degraded)\n", __func__);
             }
+        }
+
+        if (!info.reserved) {
+            ctx_clip.is_allocated = false;
+            LOG_ERR("%s: failed to reserve compute buffers during warmup\n", __func__);
+            return;
         }
 
         ctx_clip.is_allocated = true; // mark buffers as allocated
@@ -2953,10 +3202,15 @@ struct clip_model_loader {
 
     // only initialize backend buffers, but do not allocate them yet
     static support_info_graph reserve_compute_meta(clip_ctx & ctx_clip, const clip_image_f32_batch & batch) {
+        ctx_clip.graph_cache.invalidate();
+        ggml_backend_sched_reset(ctx_clip.sched.get());
         ctx_clip.buf_compute_meta.resize(ctx_clip.max_nodes * ggml_tensor_overhead() + ggml_graph_overhead());
 
-        ggml_cgraph * gf = clip_image_build_graph(&ctx_clip, batch);
-        ggml_backend_sched_reserve(ctx_clip.sched.get(), gf);
+        ggml_cgraph * gf = clip_image_build_graph(&ctx_clip, batch, /*allow_pos_cache=*/ false);
+        const bool reserved = ggml_backend_sched_reserve(ctx_clip.sched.get(), gf);
+        if (!reserved) {
+            LOG_ERR("%s: failed to reserve compute graph buffers\n", __func__);
+        }
 
         ctx_clip.mem_compute.clear();
         for (size_t i = 0; i < ctx_clip.backend_ptrs.size(); ++i) {
@@ -2979,6 +3233,7 @@ struct clip_model_loader {
         support_info_graph res {
             /*.fattn    = */ true,
             /*.fattn_op = */ nullptr,
+            /*.reserved = */ reserved,
             /*.ops      = */ {},
         };
 
@@ -3556,19 +3811,54 @@ bool clip_image_batch_encode(clip_ctx * ctx, const int n_threads, const clip_ima
     // if buffers are not allocated, we need to do a warmup run to allocate them
     if (!ctx->is_allocated) {
         clip_model_loader::warmup(*ctx, *imgs_c_ptr);
+        if (!ctx->is_allocated) {
+            LOG_ERR("%s: failed to allocate compute buffers during warmup\n", __func__);
+            return false;
+        }
     }
 
-    // build the inference graph
-    ggml_backend_sched_reset(ctx->sched.get());
-    ggml_cgraph * gf = clip_image_build_graph(ctx, imgs);
-    ggml_backend_sched_alloc_graph(ctx->sched.get(), gf);
+    // build or reuse the allocated inference graph
+    const int image_size_width  = imgs.entries[0]->nx;
+    const int image_size_height = imgs.entries[0]->ny;
+
+    const bool graph_cache_hit =
+        !ctx->no_alloc &&
+        ctx->graph_cache.valid &&
+        ctx->graph_cache.gf != nullptr &&
+        ctx->graph_cache.nx == image_size_width &&
+        ctx->graph_cache.ny == image_size_height &&
+        ctx->graph_cache.batch_size == batch_size &&
+        ctx->graph_cache.is_audio == imgs.is_audio &&
+        ctx->graph_cache.flash_attn_type == ctx->flash_attn_type;
+
+    ggml_cgraph * gf = nullptr;
+    if (graph_cache_hit) {
+        gf = ctx->graph_cache.gf;
+        LOG_DBG("%s: reusing cached clip graph (%dx%d, batch=%d, audio=%d)\n",
+                __func__, image_size_width, image_size_height, batch_size, imgs.is_audio ? 1 : 0);
+    } else {
+        ctx->graph_cache.invalidate();
+        ggml_backend_sched_reset(ctx->sched.get());
+        gf = clip_image_build_graph(ctx, imgs, /*allow_pos_cache=*/ true);
+        if (!ggml_backend_sched_alloc_graph(ctx->sched.get(), gf)) {
+            LOG_ERR("%s: failed to allocate compute graph\n", __func__);
+            ctx->graph_cache.invalidate();
+            return false;
+        }
+        if (!ctx->no_alloc) {
+            ctx->graph_cache.gf              = gf;
+            ctx->graph_cache.nx              = image_size_width;
+            ctx->graph_cache.ny              = image_size_height;
+            ctx->graph_cache.batch_size      = batch_size;
+            ctx->graph_cache.is_audio        = imgs.is_audio;
+            ctx->graph_cache.flash_attn_type = ctx->flash_attn_type;
+            ctx->graph_cache.valid           = true;
+        }
+    }
 
     // set inputs
     const auto & model   = ctx->model;
     const auto & hparams = model.hparams;
-
-    const int image_size_width  = imgs.entries[0]->nx;
-    const int image_size_height = imgs.entries[0]->ny;
 
     const int patch_size    = hparams.patch_size;
     const int num_patches   = ((image_size_width / patch_size) * (image_size_height / patch_size));
@@ -3606,9 +3896,9 @@ bool clip_image_batch_encode(clip_ctx * ctx, const int n_threads, const clip_ima
     if (!imgs.is_audio) {
         size_t nelem = 0;
         for (const auto & img : imgs.entries) {
-            nelem += img->nx * img->ny * 3;
+            nelem += static_cast<size_t>(img->nx) * static_cast<size_t>(img->ny) * 3u;
         }
-        std::vector<float> inp_raw(nelem);
+        ctx->inp_raw_scratch.resize(nelem);
 
         // layout of data (note: the channel dim is unrolled to better visualize the layout):
         //
@@ -3621,35 +3911,29 @@ bool clip_image_batch_encode(clip_ctx * ctx, const int n_threads, const clip_ima
         // └─────┘ │
         //   ──────┘ x B
 
-        for (size_t i = 0; i < imgs.entries.size(); i++) {
-            const int nx = imgs.entries[i]->nx;
-            const int ny = imgs.entries[i]->ny;
-            const int n = nx * ny;
-
-            for (int b = 0; b < batch_size; b++) {
-                float * batch_entry = inp_raw.data() + b * (3*n);
-                for (int y = 0; y < ny; y++) {
-                    for (int x = 0; x < nx; x++) {
-                        size_t base_src = 3*(y * nx + x); // idx of the first channel
-                        size_t base_dst =    y * nx + x;  // idx of the first channel
-                        batch_entry[      base_dst] = imgs.entries[b]->buf[base_src    ];
-                        batch_entry[1*n + base_dst] = imgs.entries[b]->buf[base_src + 1];
-                        batch_entry[2*n + base_dst] = imgs.entries[b]->buf[base_src + 2];
-                    }
-                }
-            }
+        float * dst_base = ctx->inp_raw_scratch.data();
+        for (size_t b = 0; b < imgs.entries.size(); ++b) {
+            const auto & img = *imgs.entries[b];
+            const size_t n = static_cast<size_t>(img.nx) * static_cast<size_t>(img.ny);
+            GGML_ASSERT(img.buf.size() >= n * 3u);
+            clip_hwc_to_chw_f32(
+                img.buf.data(),
+                dst_base,
+                dst_base + n,
+                dst_base + 2u * n,
+                n);
+            dst_base += 3u * n;
         }
-        set_input_f32("inp_raw", inp_raw);
+        set_input_f32("inp_raw", ctx->inp_raw_scratch);
 
     } else {
         // audio input
         GGML_ASSERT(imgs.entries.size() == 1);
         const auto & mel_inp = imgs.entries[0];
-        const int n_step = mel_inp->nx;
-        const int n_mel  = mel_inp->ny;
-        std::vector<float> inp_raw(n_step * n_mel);
-        std::memcpy(inp_raw.data(), mel_inp->buf.data(), n_step * n_mel * sizeof(float));
-        set_input_f32("inp_raw", inp_raw);
+        const size_t nelem = static_cast<size_t>(mel_inp->nx) * static_cast<size_t>(mel_inp->ny);
+        ctx->inp_raw_scratch.resize(nelem);
+        std::memcpy(ctx->inp_raw_scratch.data(), mel_inp->buf.data(), nelem * sizeof(float));
+        set_input_f32("inp_raw", ctx->inp_raw_scratch);
     }
 
     // set input per projector
@@ -4431,6 +4715,7 @@ bool clip_image_batch_encode(clip_ctx * ctx, const int n_threads, const clip_ima
     auto status = ggml_backend_sched_graph_compute(ctx->sched.get(), gf);
     if (status != GGML_STATUS_SUCCESS) {
         LOG_ERR("%s: ggml_backend_sched_graph_compute failed with error %d\n", __func__, status);
+        ctx->graph_cache.invalidate();
         return false;
     }
 
@@ -4625,6 +4910,59 @@ const clip_hparams * clip_get_hparams(const struct clip_ctx * ctx) {
 
 void clip_set_image_max_slice_nums(struct clip_ctx * ctx, int n) {
     ctx->model.hparams.custom_image_max_slice_nums = n;
+}
+
+void clip_set_image_token_limits(struct clip_ctx * ctx, int min_tokens, int max_tokens) {
+    if (!ctx) {
+        return;
+    }
+    auto & hparams = ctx->model.hparams;
+    hparams.custom_image_min_tokens = min_tokens;
+    hparams.custom_image_max_tokens = max_tokens;
+    if (hparams.image_min_pixels <= 0 || hparams.image_max_pixels <= 0) {
+        return;
+    }
+    const int cur_merge = hparams.n_merge == 0 ? 1 : hparams.n_merge;
+    const int64_t patch_area =
+        (int64_t) hparams.patch_size * hparams.patch_size * cur_merge * cur_merge;
+    if (patch_area <= 0) {
+        return;
+    }
+    const int32_t base_min = hparams.default_image_min_pixels > 0
+        ? hparams.default_image_min_pixels
+        : hparams.image_min_pixels;
+    const int32_t base_max = hparams.default_image_max_pixels > 0
+        ? hparams.default_image_max_pixels
+        : hparams.image_max_pixels;
+    const int32_t max_safe_pixels = std::numeric_limits<int32_t>::max();
+    int32_t next_max = max_tokens > 0
+        ? (int32_t) std::min<int64_t>((int64_t) max_tokens * patch_area, max_safe_pixels)
+        : base_max;
+    int32_t next_min = min_tokens > 0
+        ? (int32_t) std::min<int64_t>((int64_t) min_tokens * patch_area, max_safe_pixels)
+        : base_min;
+    if (next_min > next_max) {
+        next_min = next_max;
+    }
+    hparams.image_min_pixels = next_min;
+    hparams.image_max_pixels = next_max;
+    if (hparams.warmup_image_size > 0) {
+        const int align = std::max(1, hparams.patch_size * cur_merge);
+        int next_side = static_cast<int>(std::sqrt(static_cast<double>(next_max)));
+        next_side = std::max(align, (next_side / align) * align);
+        if (next_side > hparams.warmup_image_size) {
+            hparams.warmup_image_size = next_side;
+            ctx->is_allocated = false;
+            ctx->graph_cache.invalidate();
+        }
+    }
+    LOG_INF("%s: updated image_pixels=%d..%d (tokens=%d..%d, patch_area=%lld)\n",
+            __func__,
+            hparams.image_min_pixels,
+            hparams.image_max_pixels,
+            min_tokens,
+            max_tokens,
+            (long long) patch_area);
 }
 
 std::map<ggml_backend_dev_t, size_t> clip_get_mem_usage(const struct clip_ctx * ctx) {

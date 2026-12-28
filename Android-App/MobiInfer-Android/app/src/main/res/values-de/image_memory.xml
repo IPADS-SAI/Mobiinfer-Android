@@ -1,0 +1,5 @@
+<resources>
+    <string name="image_chat_release_failed">Zu wenig Speicher. Das Chatmodell konnte nicht entladen werden. Die Bilderzeugung wurde gestoppt. Starte die App neu und versuche es erneut.</string>
+    <string name="image_llm_busy_conflict">Das Chatmodell generiert gerade noch; bitte warte, bis es fertig ist, bevor du ein Bild erzeugst.</string>
+    <string name="chat_image_busy_conflict">Die Bilderzeugung läuft noch auf der NPU; bitte versuche es gleich erneut.</string>
+</resources>

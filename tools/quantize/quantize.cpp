@@ -34,6 +34,11 @@ struct quant_option {
 static const std::vector<quant_option> QUANT_OPTIONS = {
     { "Q1_0",     LLAMA_FTYPE_MOSTLY_Q1_0,     " 1.125 bpw quantization",           },
     { "Q2_0",     LLAMA_FTYPE_MOSTLY_Q2_0,     " 2.25 bpw quantization (group 64)",  },
+    { "IQ2_NL",     LLAMA_FTYPE_MOSTLY_IQ2_NL,     " 2.50 bpw non-linear quantization (group 32)", },
+    { "IQ3_NL",     LLAMA_FTYPE_MOSTLY_IQ3_NL,     " 3.50 bpw non-linear quantization (group 32)", },
+    { "IQ2_NL_G16", LLAMA_FTYPE_MOSTLY_IQ2_NL_G16, " 2.50 bpw non-linear quantization (group 16, UE5M3)", },
+    { "IQ3_NL_G16", LLAMA_FTYPE_MOSTLY_IQ3_NL_G16, " 3.50 bpw non-linear quantization (group 16, UE5M3)", },
+    { "IQ5_NL_G16", LLAMA_FTYPE_MOSTLY_IQ5_NL_G16, " 5.50 bpw non-linear quantization (group 16, UE5M3)", },
     { "Q4_0",     LLAMA_FTYPE_MOSTLY_Q4_0,     " 4.34G, +0.4685 ppl @ Llama-3-8B",  },
     { "Q4_1",     LLAMA_FTYPE_MOSTLY_Q4_1,     " 4.78G, +0.4511 ppl @ Llama-3-8B",  },
     { "MXFP4_MOE",LLAMA_FTYPE_MOSTLY_MXFP4_MOE," MXFP4 MoE",  },

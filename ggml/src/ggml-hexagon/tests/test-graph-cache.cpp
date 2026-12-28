@@ -5,6 +5,7 @@
 //   bash ggml/src/ggml-hexagon/tests/run-graph-cache-test.sh
 
 #include "ggml-hexagon-graph-cache.h"
+#include "ggml-hexagon-stage2-replay.h"
 
 #include <cstdio>
 #include <memory>
@@ -659,6 +660,315 @@ static void test_seq_flag_ring() {
     expect(ring.get_nonzero(21), false, "seq=21 returns false after clear");
 }
 
+// 14. Stage-2 MoE compiled-batch slice-resume replay & HTP_STATUS_MOE_MISS invariants.
+static void test_stage2_compiled_replay() {
+    std::printf("\n[14] Stage-2 MoE compiled-batch slice-resume replay & safety invariants\n");
+
+    struct mock_op_desc {
+        uint32_t opcode = 0;
+        int32_t  params[4] = {};
+    };
+    struct mock_compiled_batch {
+        std::vector<mock_op_desc> h_ops;
+    };
+    struct mock_tensor {
+        int layer = 0;
+    };
+
+    constexpr uint32_t kOpOther   = 10;
+    constexpr uint32_t kOpMoeMap  = 89; // HTP_OP_MOE_MAP_SLOTS
+
+    auto pack_miss = [](uint32_t rel_op, uint32_t node_idx) -> uint32_t {
+        return ((rel_op & 0xFFFFu) << 16) | (node_idx & 0xFFFFu);
+    };
+
+    mock_tensor t_l0{ 0 }, t_l1{ 1 }, t_l2{ 2 };
+    std::vector<ggml_hexagon_moe_slot_map_ref<const mock_tensor *>> refs = {
+        { 3,  &t_l0 },
+        { 10, &t_l1 },
+        { 20, &t_l2 },
+    };
+
+    // Batch 0: ops [0..5], with MOE_MAP at op 1 (node 3) and op 4 (node 10).
+    // Batch 1: ops [0..2], with MOE_MAP at op 2 (last op of batch!, node 20).
+    mock_compiled_batch b0{{
+        { kOpOther,  { 0, 0, 0, 0 } },
+        { kOpMoeMap, { 0, 3, 160, 8 } },
+        { kOpOther,  { 0, 0, 0, 0 } },
+        { kOpOther,  { 0, 0, 0, 0 } },
+        { kOpMoeMap, { 1, 10, 160, 8 } },
+        { kOpOther,  { 0, 0, 0, 0 } },
+    }};
+    mock_compiled_batch b1{{
+        { kOpOther,  { 0, 0, 0, 0 } },
+        { kOpOther,  { 0, 0, 0, 0 } },
+        { kOpMoeMap, { 2, 20, 160, 8 } },
+    }};
+    std::vector<mock_compiled_batch> batches = { b0, b1 };
+
+    // 14a. Zero-miss fast replay: 1 flush_peers + 1 slice submit per batch.
+    {
+        int flush_peers_calls = 0;
+        std::vector<std::pair<size_t, uint32_t>> submits;
+        int on_miss_calls = 0;
+
+        auto st = ggml_hexagon_stage2_replay_batches(
+                batches, 25, refs, kOpMoeMap,
+                [&]() { ++flush_peers_calls; },
+                [&](const mock_compiled_batch & cb, uint32_t slice_start,
+                    bool & miss_pending, uint32_t & miss_packed, bool & backend_error) {
+                    (void) miss_pending; (void) miss_packed; (void) backend_error;
+                    const size_t bi = (&cb == &batches[0]) ? 0u : 1u;
+                    submits.push_back({ bi, slice_start });
+                },
+                [&](const mock_tensor *, uint32_t, bool &) {
+                    ++on_miss_calls;
+                    return true;
+                });
+
+        expect(st == ggml_hexagon_stage2_replay_status::OK, true, "0-miss replay returns OK");
+        expect_size((size_t) flush_peers_calls, 2, "0-miss calls flush_peers once per batch");
+        expect_size(submits.size(), 2, "0-miss submits 2 compiled batches");
+        expect(submits[0].first == 0 && submits[0].second == 0, true, "batch 0 starts at slice 0");
+        expect(submits[1].first == 1 && submits[1].second == 0, true, "batch 1 starts at slice 0");
+        expect_size((size_t) on_miss_calls, 0, "0-miss invokes on_miss 0 times");
+    }
+
+    // 14b. Multi-miss within same batch + miss on very last op of batch 1.
+    {
+        std::vector<std::pair<size_t, uint32_t>> submits;
+        std::vector<int> missed_layers;
+
+        auto st = ggml_hexagon_stage2_replay_batches(
+                batches, 25, refs, kOpMoeMap,
+                []() {},
+                [&](const mock_compiled_batch & cb, uint32_t slice_start,
+                    bool & miss_pending, uint32_t & miss_packed, bool & backend_error) {
+                    (void) backend_error;
+                    const size_t bi = (&cb == &batches[0]) ? 0u : 1u;
+                    submits.push_back({ bi, slice_start });
+                    if (bi == 0 && slice_start == 0) {
+                        // Miss at abs_op=1 (rel_op=1), node_idx=3 (layer 0)
+                        miss_pending = true;
+                        miss_packed  = pack_miss(1, 3);
+                    } else if (bi == 0 && slice_start == 2) {
+                        // Second miss in SAME batch: abs_op=4 -> rel_op=4-2=2, node_idx=10 (layer 1)
+                        miss_pending = true;
+                        miss_packed  = pack_miss(2, 10);
+                    } else if (bi == 1 && slice_start == 0) {
+                        // Miss on VERY LAST op of batch 1: abs_op=2 (rel_op=2), node_idx=20 (layer 2)
+                        miss_pending = true;
+                        miss_packed  = pack_miss(2, 20);
+                    }
+                },
+                [&](const mock_tensor * t, uint32_t node_idx, bool & gen_changed) {
+                    (void) node_idx;
+                    gen_changed = false;
+                    missed_layers.push_back(t->layer);
+                    return true;
+                });
+
+        expect(st == ggml_hexagon_stage2_replay_status::OK, true, "multi-miss + tail-miss replay returns OK");
+        expect_size(missed_layers.size(), 3, "all 3 misses handled");
+        expect(missed_layers[0] == 0 && missed_layers[1] == 1 && missed_layers[2] == 2, true,
+               "missed layers handled in exact order 0,1,2");
+        // Batch 0: slice 0 -> miss@1 -> slice 2 -> miss@4 -> slice 5 (ok)
+        // Batch 1: slice 0 -> miss@2 (last op -> slice_start=3 == n_ops -> done, NO empty submit!)
+        expect_size(submits.size(), 4, "4 total slice submits (no empty submit after tail miss)");
+        expect(submits[0].first == 0 && submits[0].second == 0, true, "submit 0: batch 0 slice 0");
+        expect(submits[1].first == 0 && submits[1].second == 2, true, "submit 1: batch 0 slice 2");
+        expect(submits[2].first == 0 && submits[2].second == 5, true, "submit 2: batch 0 slice 5");
+        expect(submits[3].first == 1 && submits[3].second == 0, true, "submit 3: batch 1 slice 0");
+    }
+
+    // 14c. Invalid miss payload (wrong opcode / mismatched params[1] / out-of-range rel_op) fails closed.
+    {
+        ggml_hexagon_stage2_replay_diag diag{};
+        auto st = ggml_hexagon_stage2_replay_batches(
+                batches, 25, refs, kOpMoeMap,
+                []() {},
+                [&](const mock_compiled_batch &, uint32_t, bool & miss_pending, uint32_t & miss_packed, bool &) {
+                    miss_pending = true;
+                    miss_packed  = pack_miss(0, 3); // op 0 is kOpOther, NOT kOpMoeMap!
+                },
+                [](const mock_tensor *, uint32_t, bool &) { return true; },
+                &diag);
+        expect(st == ggml_hexagon_stage2_replay_status::INVALID_MISS_PAYLOAD, true,
+               "non-MOE_MAP_SLOTS miss opcode fails closed");
+
+        st = ggml_hexagon_stage2_replay_batches(
+                batches, 25, refs, kOpMoeMap,
+                []() {},
+                [&](const mock_compiled_batch &, uint32_t, bool & miss_pending, uint32_t & miss_packed, bool &) {
+                    miss_pending = true;
+                    miss_packed  = pack_miss(1, 10); // op 1 has params[1]==3, not 10
+                },
+                [](const mock_tensor *, uint32_t, bool &) { return true; },
+                &diag);
+        expect(st == ggml_hexagon_stage2_replay_status::INVALID_MISS_PAYLOAD, true,
+               "mismatched miss node_idx fails closed");
+    }
+
+    // 14d. Mid-graph slab_gen / buf_gen mutation inside on_miss fails closed immediately.
+    {
+        int submit_count = 0;
+        auto st = ggml_hexagon_stage2_replay_batches(
+                batches, 25, refs, kOpMoeMap,
+                []() {},
+                [&](const mock_compiled_batch &, uint32_t, bool & miss_pending, uint32_t & miss_packed, bool &) {
+                    ++submit_count;
+                    miss_pending = true;
+                    miss_packed  = pack_miss(1, 3);
+                },
+                [](const mock_tensor *, uint32_t, bool & gen_changed) {
+                    gen_changed = true;
+                    return true;
+                });
+        expect(st == ggml_hexagon_stage2_replay_status::GEN_CHANGED_MID_GRAPH, true,
+               "mid-graph slab/buf gen mutation fails closed");
+        expect_size((size_t) submit_count, 1, "does not submit stale compiled slice after gen change");
+    }
+
+    // 14e. on_miss returning false fails closed.
+    {
+        auto st = ggml_hexagon_stage2_replay_batches(
+                batches, 25, refs, kOpMoeMap,
+                []() {},
+                [&](const mock_compiled_batch &, uint32_t, bool & miss_pending, uint32_t & miss_packed, bool &) {
+                    miss_pending = true;
+                    miss_packed  = pack_miss(1, 3);
+                },
+                [](const mock_tensor *, uint32_t, bool &) { return false; });
+        expect(st == ggml_hexagon_stage2_replay_status::ON_MISS_FAILED, true,
+               "on_miss failure fails closed");
+    }
+}
+
+static void test_stage2_suffix_compaction() {
+    std::printf("\n--- test 15: Stage-2 compiled suffix slice compaction ---\n");
+
+    struct mock_buf {
+        int      fd   = 0;
+        uint64_t base = 0;
+    };
+    struct mock_tens {
+        uint64_t data = 0;
+        uint16_t bi   = 0;
+        uint16_t ti   = 0;
+    };
+    struct mock_op {
+        uint32_t opcode    = 0;
+        int32_t  params[4] = {};
+        uint16_t src[4]    = { 0xFFFFu, 0xFFFFu, 0xFFFFu, 0xFFFFu };
+        uint16_t dst[2]    = { 0xFFFFu, 0xFFFFu };
+    };
+    struct mock_batch {
+        std::vector<mock_buf>  h_bufs;
+        std::vector<mock_tens> h_tens;
+        std::vector<mock_op>   h_ops;
+    };
+    struct mock_slice {
+        uint32_t               start_op = 0;
+        std::vector<mock_buf>  h_bufs;
+        std::vector<mock_tens> h_tens;
+        std::vector<mock_op>   h_ops;
+    };
+
+    // Build a 3-layer batch with 6 buffers and 9 tensors:
+    //   Layer 0 (ops 0,1): bufs {0, 1}, tens {0, 1, 2}
+    //   Layer 1 (ops 2,3): bufs {0, 2, 3}, tens {0, 3, 4, 5}  (op 2 = MOE_MAP_SLOTS, op 3 = MUL_MAT_ID)
+    //   Layer 2 (ops 4,5): bufs {0, 4, 5}, tens {0, 6, 7, 8}  (buf 0 is shared compute buffer)
+    mock_batch cb;
+    for (int i = 0; i < 6; ++i) {
+        cb.h_bufs.push_back({ 100 + i, (uint64_t) (0x1000 * (i + 1)) });
+    }
+    cb.h_tens = {
+        { 0x00, 0, 0 }, // shared compute
+        { 0x10, 1, 1 }, { 0x20, 1, 2 }, // layer 0 only
+        { 0x30, 2, 3 }, { 0x40, 3, 4 }, { 0x50, 0, 5 }, // layer 1
+        { 0x60, 4, 6 }, { 0x70, 5, 7 }, { 0x80, 0, 8 }, // layer 2
+    };
+    cb.h_ops = {
+        { 4,  { 0, 1, 0, 0 },  { 1, 0, 0xFFFFu, 0xFFFFu }, { 2, 0xFFFFu } },
+        { 89, { 0, 2, 64, 8 }, { 2, 0, 0xFFFFu, 0xFFFFu }, { 0, 0xFFFFu } },
+        { 89, { 1, 5, 64, 8 }, { 3, 0, 0xFFFFu, 0xFFFFu }, { 5, 0xFFFFu } },
+        { 84, { 1, 6, 77, 8 }, { 4, 0, 5, 0xFFFFu },       { 0, 0xFFFFu } },
+        { 89, { 2, 9, 64, 8 }, { 6, 0, 0xFFFFu, 0xFFFFu }, { 8, 0xFFFFu } },
+        { 84, { 2, 10, 99, 8 },{ 7, 0, 8, 0xFFFFu },       { 0, 0xFFFFu } },
+    };
+
+    // 15a. Resume at start_op=3 (after miss at op 2): drops layer 0 bufs {1} and op 2's buf {2}!
+    {
+        mock_slice sl;
+        const bool ok = ggml_hexagon_compact_compiled_slice(cb, 3, sl);
+        expect(ok, true, "suffix compaction at start_op=3 succeeds");
+        expect_size(sl.h_ops.size(), 3, "3 remaining ops [3..5]");
+        // Active tens: {0, 4, 5, 6, 7, 8} -> 6 tensors (dropped 1,2,3)
+        expect_size(sl.h_tens.size(), 6, "compacted to 6 active tensors");
+        // Active bufs: {0, 3, 4, 5} -> 4 buffers (dropped 1,2) in ascending fd order
+        expect_size(sl.h_bufs.size(), 4, "compacted to 4 active buffers");
+        expect(sl.h_bufs[0].fd == 100 && sl.h_bufs[1].fd == 103 &&
+               sl.h_bufs[2].fd == 104 && sl.h_bufs[3].fd == 105,
+               true, "compacted buffers preserve ascending order");
+        // Verify every remapped op resolves to the exact original tensor data & buffer fd!
+        for (size_t k = 0; k < sl.h_ops.size(); ++k) {
+            const auto & orig_op = cb.h_ops[3 + k];
+            const auto & new_op  = sl.h_ops[k];
+            expect(new_op.opcode == orig_op.opcode && new_op.params[1] == orig_op.params[1] &&
+                   new_op.params[2] == orig_op.params[2],
+                   true, "op opcode & params preserved verbatim");
+            for (int s = 0; s < 4; ++s) {
+                if (orig_op.src[s] == 0xFFFFu) {
+                    expect(new_op.src[s] == 0xFFFFu, true, "unused src stays 0xFFFF");
+                } else {
+                    const auto & ot = cb.h_tens[orig_op.src[s]];
+                    const auto & nt = sl.h_tens[new_op.src[s]];
+                    expect(nt.ti == new_op.src[s], true, "remapped tensor.ti matches index");
+                    expect(nt.data == ot.data && sl.h_bufs[nt.bi].fd == cb.h_bufs[ot.bi].fd,
+                           true, "remapped src resolves to identical data & buffer fd");
+                }
+            }
+            for (int d = 0; d < 2; ++d) {
+                if (orig_op.dst[d] == 0xFFFFu) {
+                    expect(new_op.dst[d] == 0xFFFFu, true, "unused dst stays 0xFFFF");
+                } else {
+                    const auto & ot = cb.h_tens[orig_op.dst[d]];
+                    const auto & nt = sl.h_tens[new_op.dst[d]];
+                    expect(nt.ti == new_op.dst[d], true, "remapped dst tensor.ti matches index");
+                    expect(nt.data == ot.data && sl.h_bufs[nt.bi].fd == cb.h_bufs[ot.bi].fd,
+                           true, "remapped dst resolves to identical data & buffer fd");
+                }
+            }
+        }
+    }
+
+    // 15b. Late-layer resume at start_op=5: drops to 1 op, 3 tensors, 2 buffers!
+    {
+        mock_slice sl;
+        const bool ok = ggml_hexagon_compact_compiled_slice(cb, 5, sl);
+        expect(ok, true, "suffix compaction at start_op=5 succeeds");
+        expect_size(sl.h_ops.size(), 1, "1 remaining op [5]");
+        expect_size(sl.h_tens.size(), 3, "3 active tensors {0,7,8}");
+        expect_size(sl.h_bufs.size(), 2, "2 active buffers {0,5}");
+        expect(sl.h_bufs[0].fd == 100 && sl.h_bufs[1].fd == 105, true, "late slice keeps only shared+L2 bufs");
+    }
+
+    // 15c. Fail-closed on start_op==0, start_op>=n_ops, or OOB tensor/buffer index.
+    {
+        mock_slice sl;
+        expect(ggml_hexagon_compact_compiled_slice(cb, 0, sl), false, "start_op=0 rejected");
+        expect(ggml_hexagon_compact_compiled_slice(cb, 6, sl), false, "start_op==n_ops rejected");
+
+        mock_batch bad_ti = cb;
+        bad_ti.h_ops[5].src[0] = 99;
+        expect(ggml_hexagon_compact_compiled_slice(bad_ti, 5, sl), false, "OOB src tensor fails closed");
+
+        mock_batch bad_bi = cb;
+        bad_bi.h_tens[7].bi = 99;
+        expect(ggml_hexagon_compact_compiled_slice(bad_bi, 5, sl), false, "OOB buffer index fails closed");
+    }
+}
+
 int main() {
     test_capacity_one_legacy_parity();
     test_capacity_two_lru();
@@ -673,6 +983,8 @@ int main() {
     test_normalization();
     test_sequential_o1_cursor_and_put_mut();
     test_seq_flag_ring();
+    test_stage2_compiled_replay();
+    test_stage2_suffix_compaction();
 
     if (g_failures != 0) {
         std::printf("\n%d FAILURE(S)\n", g_failures);

@@ -78,6 +78,11 @@ target_compile_definitions(${HTP_LIB} PRIVATE
     $<IF:$<BOOL:${HEXAGON_HTP_DEBUG}>,HTP_DEBUG=1,NDEBUG=1>
     $<IF:$<BOOL:${HEXAGON_HTP_DEBUG}>,FARF_HIGH=1,>)
 
+file(READ "${HEXAGON_SDK_ROOT}/incs/HAP_mem.h" _HTP_HAP_MEM_H)
+if (_HTP_HAP_MEM_H MATCHES "HAP_CONFIG_HEAP_RETENTION")
+    target_compile_definitions(${HTP_LIB} PRIVATE HTP_HAS_HAP_HEAP_RETENTION=1)
+endif()
+
 build_idl(htp_iface.idl ${HTP_LIB})
 
 if (DEFINED ENV{GGML_HTP_MMAP_TRACE} AND NOT "$ENV{GGML_HTP_MMAP_TRACE}" STREQUAL "")

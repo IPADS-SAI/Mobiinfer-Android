@@ -1,0 +1,102 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:minHeight="48dp"
+    android:orientation="vertical"
+    android:paddingHorizontal="12dp"
+    android:paddingVertical="7dp">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:gravity="center_vertical"
+        android:orientation="horizontal">
+
+        <TextView
+            android:id="@+id/tv_req_time"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginEnd="8dp"
+            android:fontFeatureSettings="tnum"
+            android:importantForAccessibility="yes"
+            android:maxLines="1"
+            android:minWidth="48dp"
+            android:textColor="@color/settings_text_secondary"
+            android:textSize="11sp"
+            tools:text="14:32:08" />
+
+        <TextView
+            android:id="@+id/tv_req_status"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginEnd="8dp"
+            android:background="@drawable/bg_monitor_status_pill"
+            android:fontFamily="sans-serif-medium"
+            android:fontFeatureSettings="tnum"
+            android:gravity="center"
+            android:importantForAccessibility="yes"
+            android:minWidth="40dp"
+            android:maxLines="1"
+            android:paddingHorizontal="6dp"
+            android:paddingVertical="1.5dp"
+            android:textColor="@color/monitor_badge_ok_text"
+            android:textSize="10.5sp"
+            tools:text="200" />
+
+        <TextView
+            android:id="@+id/tv_req_route"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:breakStrategy="simple"
+            android:ellipsize="end"
+            android:fontFamily="sans-serif-medium"
+            android:hyphenationFrequency="none"
+            android:importantForAccessibility="yes"
+            android:maxLines="2"
+            android:textColor="@color/settings_text_primary"
+            android:textSize="12sp"
+            tools:text="POST /v1/chat/completions?model=mini-cpm-v-long-name&amp;stream_options=include_usage" />
+    </LinearLayout>
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="2dp"
+        android:gravity="top"
+        android:orientation="horizontal">
+
+        <TextView
+            android:id="@+id/tv_req_metrics"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:breakStrategy="simple"
+            android:ellipsize="end"
+            android:fontFeatureSettings="tnum"
+            android:hyphenationFrequency="none"
+            android:importantForAccessibility="yes"
+            android:maxLines="2"
+            android:textColor="@color/settings_text_secondary"
+            android:textSize="11sp"
+            tools:text="1.82 s · 64.9 tok/s · 256→118 tok" />
+
+        <TextView
+            android:id="@+id/tv_req_client"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="8dp"
+            android:breakStrategy="simple"
+            android:ellipsize="end"
+            android:fontFeatureSettings="tnum"
+            android:hyphenationFrequency="none"
+            android:importantForAccessibility="yes"
+            android:maxLines="2"
+            android:maxWidth="160dp"
+            android:textColor="@color/settings_text_secondary"
+            android:textSize="11sp"
+            tools:text="2001:db8:1234:5678:90ab:cdef:1234:5678" />
+    </LinearLayout>
+</LinearLayout>

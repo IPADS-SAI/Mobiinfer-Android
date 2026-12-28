@@ -156,6 +156,11 @@ extern "C" {
         LLAMA_FTYPE_MOSTLY_NVFP4         = 39, // except 1d tensors
         LLAMA_FTYPE_MOSTLY_Q1_0          = 40, // except 1d tensors
         LLAMA_FTYPE_MOSTLY_Q2_0          = 41, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_IQ2_NL        = 42, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_IQ3_NL        = 43, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_IQ2_NL_G16    = 44, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_IQ3_NL_G16    = 45, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_IQ5_NL_G16    = 46, // except 1d tensors
 
         LLAMA_FTYPE_GUESSED = 1024, // not specified in the model file
     };
@@ -784,6 +789,20 @@ extern "C" {
     LLAMA_API size_t llama_memory_trim(
             llama_memory_t mem);
 
+    // Return total currently allocated backing buffer bytes across all backend buffer types.
+    LLAMA_API size_t llama_memory_size_bytes(
+            llama_memory_t mem);
+
+    // Best-effort upfront reservation of physical paged-KV capacity for at least min_cells
+    // cells per stream (automatically clamped to each cache's max capacity / SWA window).
+    // Allocates the exact page-aligned capacity in a single resize to eliminate repeated O(N^2)
+    // incremental copies during long prompt prefills without excess RAM over-allocation.
+    // Returns true if capacity is available (or paged KV is disabled); returns false on allocation
+    // failure while leaving existing KV contents intact so callers fall back to incremental growth.
+    LLAMA_API bool llama_memory_reserve(
+            llama_memory_t mem,
+                  uint32_t min_cells);
+
     // Removes all tokens that belong to the specified sequence and have positions in [p0, p1)
     // Returns false if a partial sequence cannot be removed. Removing a whole sequence never fails
     // seq_id < 0 : match any sequence
@@ -1129,6 +1148,19 @@ extern "C" {
     // may copy trailing prompt experts into the decode window. Synchronizes on reset.
     LLAMA_API void llama_set_moe_prefill_final(struct llama_context * ctx, bool value);
 
+    // Shared expert-pool allocation failure during the most recent llama_decode.
+    // Layer and group are zero-based. required_slots == 0 means no such failure.
+    struct llama_moe_prefill_error {
+        int32_t layer;
+        int32_t group;
+        int32_t required_slots;
+        // Populated only when the allocation hit the memory safety floor.
+        int32_t available_mib;
+        int32_t reserve_mib;
+        int32_t chunk_mib;
+    };
+    LLAMA_API struct llama_moe_prefill_error llama_get_moe_prefill_error(const struct llama_context * ctx);
+
     // Dynamic decode-window arena (LLAMA_MOE_DYNAMIC_WINDOW=1).
     // Width is in slots per layer; 0 means bank-only (the arena's DMA-BUF is freed).
     LLAMA_API int32_t llama_moe_resize_window(struct llama_context * ctx, int32_t width);
@@ -1141,6 +1173,11 @@ extern "C" {
     LLAMA_API int32_t llama_moe_chunk_resident_chunks(const struct llama_context * ctx);
     LLAMA_API int64_t llama_moe_pressure_step(struct llama_context * ctx, int32_t low_mb,
                                               int32_t high_mb, int32_t need_mb, int32_t cooldown_ms);
+    // Shrink-only watermark reclaim for conversation reset: when live MemAvailable is below
+    // low_mb, shrinks temporary elastic compute buffers and excess chunk-paging MoE decode
+    // growth slabs (plus excess idle fallback pool entries) while strictly preserving base
+    // windows/chunks, never growing, and never triggering Tier-2 Flash KV offload.
+    LLAMA_API size_t  llama_moe_reclaim_growth(struct llama_context * ctx, int32_t low_mb);
     LLAMA_API bool    llama_moe_progressive_boot_pending(const struct llama_context * ctx);
     LLAMA_API int64_t llama_moe_progressive_boot_step(struct llama_context * ctx,
                                                       int32_t max_chunks, int32_t max_ms);
@@ -1205,12 +1242,27 @@ extern "C" {
     LLAMA_API void   llama_context_set_kv_offload_dir(struct llama_context * ctx, const char * dir);
     LLAMA_API void   llama_context_set_pressure_idle(struct llama_context * ctx, bool idle);
     LLAMA_API struct llama_pressure_stats llama_context_get_pressure_stats(const struct llama_context * ctx);
+    // True only for a pressure-released QSA cache that fits above the restore watermark.
+    // This query does not synchronize the backend or make the full KV cache resident.
+    LLAMA_API bool llama_context_can_restore_qsa_cache(const struct llama_context * ctx, int64_t headroom_kb);
+    // Not thread-safe: must run on the sole llama_context owner thread (never concurrent with
+    // llama_decode(), llama_encode(), or memory operations). Embedded server_context callers
+    // running start_loop() must route offload via server_context::kv_flash_offload().
     LLAMA_API size_t llama_context_kv_flash_offload(struct llama_context * ctx, bool idle_full_evict);
     LLAMA_API bool   llama_context_kv_flash_restore(struct llama_context * ctx);
     // Ensure KV/recurrent memory is resident if currently in LLAMA_KV_OFFLOAD_MODE_IDLE_EVICT.
     // Preserves LLAMA_KV_OFFLOAD_MODE_STREAMING; returns true if already resident or restored,
     // false if reloading the idle Flash snapshot failed.
     LLAMA_API bool   llama_context_kv_ensure_resident(struct llama_context * ctx);
+    // Restore KV memory from LLAMA_KV_OFFLOAD_MODE_STREAMING back to resident RAM when
+    // streaming is not auto-pinned (e.g. n_ctx <= 128K and LLAMA_KV_STREAMING != 1).
+    // Returns true if already resident, pinned, or successfully restored; false on restore error.
+    LLAMA_API bool   llama_context_kv_restore_streaming_if_unpinned(struct llama_context * ctx);
+    // Hint the pressure-ladder restore path to restore unpinned Flash KV streaming back to
+    // resident RAM before growing MoE slots to 100% (e.g. when a speculative draft model such
+    // as DSpine2/DFlash is disabled under flash-streaming and restoring resident KV recovers
+    // far more decode throughput than reaching 100% MoE capacity).
+    LLAMA_API void   llama_context_set_kv_restore_priority(struct llama_context * ctx, bool prioritize_over_moe);
 
     // Set whether the context outputs embeddings or not
     // TODO: rename to avoid confusion with llama_get_embeddings()

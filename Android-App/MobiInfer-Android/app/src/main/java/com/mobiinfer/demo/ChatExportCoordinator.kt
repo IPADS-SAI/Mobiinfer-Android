@@ -27,7 +27,11 @@ import java.util.Locale
 internal class ChatExportCoordinator(
     private val activity: AppCompatActivity,
 ) {
-    fun exportConversationMarkdown(messages: List<ChatMessage>, modelName: String) {
+    fun exportConversationMarkdown(
+        messages: List<ChatMessage>,
+        modelName: String,
+        conversationTitle: String? = null,
+    ) {
         val turns = ConversationMarkdownExporter.fromChatMessages(messages)
         if (turns.isEmpty()) {
             Toast.makeText(activity, R.string.export_chat_empty_toast, Toast.LENGTH_SHORT).show()
@@ -51,6 +55,7 @@ internal class ChatExportCoordinator(
             turns = turns,
             modelName = modelName,
             exportedAt = exportedAt,
+            conversationTitle = conversationTitle,
             labels = labels,
         )
         if (result == null) {
