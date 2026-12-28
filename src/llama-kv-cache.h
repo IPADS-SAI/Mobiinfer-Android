@@ -232,7 +232,7 @@ public:
             uint32_t          n_live_before,
             const ggml_cgraph * gf,
             uint32_t          ubatch_n_tokens,
-            uint32_t          qsa_min_tokens,
+            bool              qsa_stream_topk,
             const llama_hparams & hp);
     bool stream_on_pre_attn(int32_t il);
     bool stream_on_qsa_topk(int32_t il, ggml_tensor * top_k);

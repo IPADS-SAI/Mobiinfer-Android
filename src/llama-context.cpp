@@ -1105,7 +1105,16 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     // the new graph parameters
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
-    const auto gparams_probe = graph_params(graph_cache[active_graph_slot].res.get(), ubatch, mctx, gtype);
+    // The Flash KV top-k callback splits the graph before TOP_K_MASK. Use the
+    // pre-apply history for both graph selection and the streamer's B2 decision.
+    const bool qsa_stream_topk = kv_streaming_now && ubatch.n_tokens > 0 &&
+            stream_n_live_before > runtime_cfg.kv_offload_qsa_min_tokens;
+    auto ubatch_graph_params = [&](llm_graph_result * result) {
+        auto params = graph_params(result, ubatch, mctx, gtype);
+        params.cparams.qsa_stream_topk = qsa_stream_topk;
+        return params;
+    };
+    const auto gparams_probe = ubatch_graph_params(graph_cache[active_graph_slot].res.get());
 
     int hit_idx = -1;
     if (!graph_reuse_disable) {
@@ -1197,7 +1206,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             res = graph_cache[target_idx].res.get();
             graph_cache[target_idx].valid = false;
 
-            const auto gparams = graph_params(res, ubatch, mctx, gtype);
+            const auto gparams = ubatch_graph_params(res);
 
             if (res->has_residual_proj() && sched) {
                 ggml_backend_sched_synchronize(sched.get());
@@ -1478,9 +1487,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             sinfo_ptr = &mkv->get_current_sinfo();
         }
         if (sinfo_ptr) {
-            const uint32_t qsa_min_tokens = runtime_cfg.kv_offload_qsa_min_tokens;
             stream_kv->stream_begin_ubatch(*sinfo_ptr, stream_n_live_before, res->get_gf(),
-                    ubatch.n_tokens, qsa_min_tokens, model.hparams);
+                    ubatch.n_tokens, qsa_stream_topk, model.hparams);
             if (stream_kv->stream_has_io_error()) {
                 stream_kv->stream_end_ubatch();
                 LLAMA_LOG_ERROR("%s: failed to initialize Flash KV stream for ubatch\n", __func__);
