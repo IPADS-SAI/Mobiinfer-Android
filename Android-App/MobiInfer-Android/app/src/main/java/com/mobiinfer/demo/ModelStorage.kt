@@ -870,7 +870,7 @@ object ModelStorage {
         model: ModelInfo,
     ): LlamaEngine.Companion.DownloadProgress? {
         val own = resumablePayloadBytes(File(modelDirFor(context, model)))
-        val pausedId = (ModelDownloadController.status.value as? ModelDownloadController.Status.Paused)?.modelId
+        val pausedId = (ModelDownloadController.statusFor(model.id) as? ModelDownloadController.Status.Paused)?.modelId
         val bytes = computePartialDisplayBytes(
             model = model,
             ownBytes = own,

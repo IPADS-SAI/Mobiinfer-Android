@@ -1288,6 +1288,9 @@ class LlamaEngine private constructor(
                 candidates = ModelInfo.ALL_KNOWN_MODELS,
                 modelPathFor = { modelPath(context, it) },
             )
+            check(!ModelDownloadController.isChangingModelFiles(modelInfo.id)) {
+                context.getString(R.string.toast_downloading)
+            }
             try {
                 Log.i(TAG, "Checking access to model file... \n$pathToModel")
                 File(pathToModel).let {
@@ -2227,6 +2230,15 @@ class LlamaEngine private constructor(
         // happens to be a coroutine that is being cancelled; the explicit
         // dispatcher keeps it serialised with every other native call.
         withContext(NonCancellable + llamaDispatcher) { unloadModelInner() }
+    }
+
+    internal suspend fun releaseModelForDownload(modelId: String) = withContext(llamaDispatcher) {
+        if (loadedModelId != modelId) return@withContext
+        check(!_nativeCallTimedOut && !isActivelyBusyForImageArbitration()) {
+            context.getString(R.string.toast_please_wait_model)
+        }
+        unloadModelInner()
+        check(loadedModelId != modelId) { context.getString(R.string.toast_please_wait_model) }
     }
 
     private fun resetServerFirstStateLocked() {

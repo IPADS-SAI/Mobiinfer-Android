@@ -11,7 +11,8 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.flow.takeWhile
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -366,11 +367,7 @@ internal class ImageStackLifecycleCoordinator(
         statusMessageId: Long,
         isCurrent: () -> Boolean,
     ): Boolean {
-        if (ModelDownloadController.isRunning) {
-            updateAiStatus(statusMessageId, activity.getString(R.string.toast_downloading))
-            return false
-        }
-        val paused = ModelDownloadController.status.value as? ModelDownloadController.Status.Paused
+        val paused = ModelDownloadController.statusFor(imageModel.id) as? ModelDownloadController.Status.Paused
         if (paused?.modelId == imageModel.id) {
             updateAiStatus(statusMessageId, activity.getString(R.string.image_model_paused_hint))
             return false
@@ -400,8 +397,9 @@ internal class ImageStackLifecycleCoordinator(
         ModelDownloadService.start(appCtx, imageModel.id)
         val outcome = try {
             var terminal = DownloadOutcome.Progress
-            ModelDownloadController.status
-                .filter { status -> statusModelId(status) == imageModel.id }
+            ModelDownloadController.statuses
+                .mapNotNull { statuses -> statuses[imageModel.id] }
+                .distinctUntilChanged()
                 .takeWhile { status ->
                     if (isCurrent() && status is ModelDownloadController.Status.Running) {
                         val pct = (status.fraction * 100f).toInt().coerceIn(0, 100)
@@ -410,7 +408,7 @@ internal class ImageStackLifecycleCoordinator(
                             "${activity.getString(R.string.tool_download_image_model_short, imageModel.displayName)} $pct%",
                         )
                     }
-                    terminal = classifyAndAcknowledgeDownloadStatus(status)
+                    terminal = classifyDownloadStatus(status)
                     terminal == DownloadOutcome.Progress
                 }
                 .collect { }
@@ -423,8 +421,8 @@ internal class ImageStackLifecycleCoordinator(
     }
 
     private fun cancelImageModelDownload(imageModel: ModelInfo) {
-        if (ModelDownloadController.runningModelId() == imageModel.id) {
-            ModelDownloadService.pause(activity.applicationContext)
+        if (ModelDownloadController.isRunning(imageModel.id)) {
+            ModelDownloadService.pause(activity.applicationContext, imageModel.id)
         }
     }
 
@@ -522,16 +520,6 @@ internal class ImageStackLifecycleCoordinator(
             return total.coerceAtLeast(1L)
         }
 
-        internal fun statusModelId(status: ModelDownloadController.Status): String? = when (status) {
-            is ModelDownloadController.Status.Idle -> null
-            is ModelDownloadController.Status.Running -> status.modelId
-            is ModelDownloadController.Status.Paused -> status.modelId
-            is ModelDownloadController.Status.Completed -> status.modelId
-            is ModelDownloadController.Status.Cancelled -> status.modelId
-            is ModelDownloadController.Status.Failed -> status.modelId
-            is ModelDownloadController.Status.Busy -> status.modelId
-        }
-
         internal fun classifyDownloadStatus(status: ModelDownloadController.Status): DownloadOutcome = when (status) {
             is ModelDownloadController.Status.Completed -> DownloadOutcome.Done
             is ModelDownloadController.Status.Failed,
@@ -540,13 +528,7 @@ internal class ImageStackLifecycleCoordinator(
             else -> DownloadOutcome.Progress
         }
 
-        private fun classifyAndAcknowledgeDownloadStatus(status: ModelDownloadController.Status): DownloadOutcome {
-            val outcome = classifyDownloadStatus(status)
-            if (outcome == DownloadOutcome.Done || outcome == DownloadOutcome.Aborted) {
-                ModelDownloadController.acknowledge()
-            }
-            return outcome
-        }
+
 
         internal fun newSeedDistinctFrom(used: Long?): Long =
             selectDistinctSeed(used) { System.nanoTime() and 0x7fffffffL }

@@ -241,6 +241,17 @@
     <string name="download_complete_status">Download complete! Tap Load Model</string>
     <string name="download_complete_toast">Download complete!</string>
     <string name="download_cancelled">Download cancelled</string>
+    <string name="download_cancel_task">Cancel download</string>
+    <string name="download_stop_dialog_title">Cancel the download for %1$s?</string>
+    <string name="download_stop_back">Go back</string>
+    <string name="download_discard_task_message">The files from this download will be deleted. Installed model files will be kept.</string>
+    <string name="download_discard_task_files">Delete files from this download</string>
+    <string name="model_download_discarding">Deleting files from this download…</string>
+    <string name="model_download_installing">Installing model files…</string>
+    <string name="model_download_stopping">Stopping download…</string>
+    <string name="model_download_discard_failed">Could not delete all files from this download</string>
+    <string name="model_download_discarded">Files from this download deleted</string>
+    <string name="model_delete_residual_files">Some model files could not be deleted</string>
     <string name="download_failed">Download failed: %1$s</string>
     <string name="toast_notification_denied">Notification permission denied. Download will continue, but you won\'t see progress notifications.</string>
     <string name="delete_dialog_title">Delete Model Files</string>

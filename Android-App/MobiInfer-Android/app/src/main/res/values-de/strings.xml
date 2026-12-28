@@ -228,6 +228,17 @@
 <string name="download_complete_status">Download abgeschlossen! Tippe auf Modell laden</string>
 <string name="download_complete_toast">Download abgeschlossen!</string>
 <string name="download_cancelled">Download abgebrochen</string>
+<string name="download_cancel_task">Download abbrechen</string>
+<string name="download_stop_dialog_title">Download für %1$s abbrechen?</string>
+<string name="download_stop_back">Zurück</string>
+<string name="download_discard_task_message">Die Dateien dieses Downloads werden gelöscht. Bereits installierte Modelldateien bleiben erhalten.</string>
+<string name="download_discard_task_files">Dateien dieses Downloads löschen</string>
+<string name="model_download_discarding">Dateien dieses Downloads werden gelöscht…</string>
+<string name="model_download_installing">Modelldateien werden installiert…</string>
+<string name="model_download_stopping">Download wird angehalten…</string>
+<string name="model_download_discard_failed">Einige Dateien dieses Downloads konnten nicht gelöscht werden</string>
+<string name="model_download_discarded">Dateien dieses Downloads gelöscht</string>
+<string name="model_delete_residual_files">Einige Modelldateien konnten nicht gelöscht werden</string>
 <string name="download_failed">Download fehlgeschlagen: %1$s</string>
 <string name="toast_notification_denied">Benachrichtigungsberechtigung verweigert. Der Download läuft weiter, aber du siehst keine Fortschritts-Benachrichtigungen.</string>
 <string name="delete_dialog_title">Modell-Dateien löschen</string>

@@ -240,6 +240,17 @@
     <string name="download_complete_status">下載完成! 請點選載入模型</string>
     <string name="download_complete_toast">下載完成!</string>
     <string name="download_cancelled">已取消下載</string>
+    <string name="download_cancel_task">取消下載</string>
+    <string name="download_stop_dialog_title">取消 %1$s 的下載？</string>
+    <string name="download_stop_back">返回</string>
+    <string name="download_discard_task_message">本次下載的檔案將會刪除，已安裝的模型檔案會保留。</string>
+    <string name="download_discard_task_files">刪除本次下載的檔案</string>
+    <string name="model_download_discarding">正在刪除本次下載的檔案…</string>
+    <string name="model_download_installing">正在安裝模型檔案…</string>
+    <string name="model_download_stopping">正在停止下載…</string>
+    <string name="model_download_discard_failed">未能刪除本次下載的所有檔案</string>
+    <string name="model_download_discarded">本次下載的檔案已刪除</string>
+    <string name="model_delete_residual_files">部分模型檔案未能刪除</string>
     <string name="download_failed">下載失敗: %1$s</string>
     <string name="toast_notification_denied">未授權通知權限，下載會繼續，但你將看不到進度通知</string>
     <string name="delete_dialog_title">刪除模型檔案</string>

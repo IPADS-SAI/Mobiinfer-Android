@@ -178,6 +178,7 @@ class MainActivity : AppCompatActivity() {
             },
             onDownloadCompleted = { modelId -> loadModelThenSend(modelId) },
             onFocusInput = { etInput.requestFocus() },
+            selectedModelId = { LlamaEngine.getSelectedModel(applicationContext).id },
         )
     }
     internal val inlineDownloadCoordinator: InlineDownloadCoordinator by inlineDownloadCoordinatorDelegate
@@ -470,6 +471,9 @@ class MainActivity : AppCompatActivity() {
             onShowLoading = { show -> showLoading(show) },
             onToolbarModelSelected = {
                 syncSelectedModelUi()
+                if (inlineDownloadCoordinatorDelegate.isInitialized()) {
+                    inlineDownloadCoordinator.onModelSelectionChanged(LlamaEngine.getSelectedModel(applicationContext).id)
+                }
                 // Switching back to the resident model emits no new ModelReady.
                 restorePendingConversationIfReady()
             },
@@ -1965,7 +1969,7 @@ class MainActivity : AppCompatActivity() {
         attachedDoc: DocumentTextExtractor.ExtractedDocument? = null,
     ) = modelSessionCoordinator.beginModelFlow(userMsg, imageRequest, attachedDoc)
 
-    private fun showDownloadPrompt(model: ModelInfo = LlamaEngine.getSelectedModel(applicationContext)) {
+    private fun showDownloadPrompt(model: ModelInfo) {
         inlineDownloadCoordinator.showDownloadPrompt(model)
     }
 
@@ -2126,6 +2130,9 @@ class MainActivity : AppCompatActivity() {
         // selected model. loadedModelId is read strictly from LlamaEngine so
         // handleUserInput() always detects loadedModelId != selected.id.
         val selectedOnResume = LlamaEngine.getSelectedModel(applicationContext)
+        if (inlineDownloadCoordinatorDelegate.isInitialized()) {
+            inlineDownloadCoordinator.onModelSelectionChanged(selectedOnResume.id)
+        }
         if (LlamaEngine.consumeModelSwitched(applicationContext)) {
             val hasVisibleTurns = messages.any {
                 it is ChatMessage.UserMessage || it is ChatMessage.AiMessage
