@@ -33,6 +33,40 @@ struct ggml_hexagon_device_config {
     std::vector<ggml_hexagon_device_config> mdev_group;
 };
 
+// Optional integer prefill. Keep the expert scope separate so it is possible
+// to measure changes to routed projections without also changing attention.
+struct ggml_hexagon_int_hmx_config {
+    enum class scope { dense = 0, both = 1, experts = 2 };
+
+    uint8_t group_tiles = 0;  // 32 K elements per tile, 0 disables the path
+    scope   projections = scope::dense;
+    bool    automatic   = false;
+    bool    fwht        = false;
+
+    bool enabled(bool routed) const {
+        return group_tiles && (routed ? projections != scope::dense : projections != scope::experts);
+    }
+
+    // Encode the resolved settings, so aliases share a namespace and disabled
+    // configurations remain compatible with pre-existing FP16 KV snapshots.
+    uint32_t snapshot_id() const {
+        if (!group_tiles) {
+            return 0;
+        }
+        return group_tiles | (uint32_t(automatic) << 8) | (uint32_t(fwht) << 9) | (uint32_t(projections) << 10);
+    }
+
+    // Budget at least one full HMX tile per logical expert on average.
+    // A single policy covers every selected expert, even on skewed routes.
+    static bool auto_experts(int64_t tokens, int64_t routes, int64_t experts) {
+        if (experts <= 0 || routes <= 0 || tokens / 64 < experts / routes + (experts % routes != 0)) {
+            return false;
+        }
+        return (tokens >= 512 && routes >= 8) ||
+               (tokens >= 1024 && (routes >= 4 || (routes >= 2 && experts <= 16)));
+    }
+};
+
 // Single-point, immutable-at-init configuration for the Hexagon HTP backend.
 // Populated once at backend registration via ggml_hexagon_config_parse().
 struct ggml_hexagon_config {
@@ -56,6 +90,8 @@ struct ggml_hexagon_config {
     // ---- Kernel selection & fusion ----
     int      mm_select                  = 2;     // GGML_HEXAGON_MM_SELECT
     bool     moe_hmx_pipeline           = true;  // GGML_HEXAGON_MOE_HMX_PIPELINE
+    ggml_hexagon_int_hmx_config int_hmx;         // GGML_HEXAGON_INT_HMX{,_MOE,_FWHT}
+    std::string int_hmx_policy;                  // Immutable dispatch settings for KV snapshots
     bool     moe_hmx_serial             = false; // GGML_HEXAGON_MOE_HMX_SERIAL
     bool     hmx_smallm_pipeline        = true;  // GGML_HEXAGON_HMX_SMALLM_PIPELINE
     bool     disable_vec_dot_32x4       = false; // GGML_HEXAGON_4ROW / GGML_HEXAGON_Q2K_4ROW
@@ -136,6 +172,11 @@ ggml_hexagon_config ggml_hexagon_config_parse(
 // (key active values + any non-default overrides).
 std::string ggml_hexagon_config_format_summary(const ggml_hexagon_config & cfg);
 
+static inline std::string ggml_hexagon_config_int_hmx_policy(const ggml_hexagon_config & cfg) {
+    return std::to_string(cfg.arch) + "," + std::to_string(cfg.nhvx) + "," + std::to_string(cfg.vtcm_size) +
+           "," + std::to_string(cfg.opfusion) + "," + cfg.opfilter;
+}
+
 // ---- Single-source inline helpers for dynamic per-model / test-mutable overrides ----
 // Placed inline in the header so standalone unit tests linking htp-kparams.cpp or
 // htp-fusion.cpp without ggml-hexagon-config.cpp stay link-compatible while sharing
@@ -180,6 +221,26 @@ static inline int ggml_hexagon_cfg_resolve_moe_hvx_first_max_nrows(
         }
     }
     return fallback;
+}
+
+// The gate/up solver re-reads per-model overrides after backend registration.
+// Use the same lookup here. Bits 0..11 describe the integer mode, bit 12
+// distinguishes untiled weights and bits 13..26 describe the expert path.
+static inline uint32_t ggml_hexagon_cfg_int_hmx_snapshot_id(
+        const ggml_hexagon_int_hmx_config & hmx, bool repack, int moe_hvx_rows, bool moe_pipeline,
+        const ggml_hexagon_env_lookup_fn & lookup = nullptr) {
+    uint32_t id = hmx.snapshot_id();
+    if (!id) {
+        return 0;
+    }
+    id |= uint32_t(!repack) << 12;
+    if (hmx.enabled(true)) {
+        const int rows = ggml_hexagon_cfg_resolve_moe_hvx_first_max_nrows(moe_hvx_rows, lookup);
+        id |= uint32_t(!ggml_hexagon_cfg_resolve_moe_hmx_pipeline(moe_pipeline, lookup)) << 13;
+        // Fewer than 64 routed tokens cannot enter the integer kernel.
+        id |= uint32_t(rows >= 64 ? rows : 0) << 14;
+    }
+    return id;
 }
 
 static inline bool ggml_hexagon_cfg_resolve_fuse_swiglu_mmid_hmx(

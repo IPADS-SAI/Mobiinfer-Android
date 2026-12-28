@@ -6,6 +6,8 @@ Supports Hexagon NPU-native nonlinear formats:
   - iq3_nl_g16 (g=16, UE5M3,  7 bytes/block = 3.50 bpw, GGML_TYPE_IQ3_NL_G16=46)
   - iq2_nl     (g=32, FP16,  10 bytes/block = 2.50 bpw, GGML_TYPE_IQ2_NL=43)
   - iq2_nl_g16 (g=16, UE5M3,  5 bytes/block = 2.50 bpw, GGML_TYPE_IQ2_NL_G16=45)
+  - iq4_nl     (g=32, FP16,  18 bytes/block = 4.50 bpw, GGML_TYPE_IQ4_NL=20)
+  - iq5_nl_g16 (g=16, UE5M3, 11 bytes/block = 5.50 bpw, GGML_TYPE_IQ5_NL_G16=47)
 
 Calibration methods:
   - rtn_hdiag : Diagonal-Hessian weighted Lloyd-Max (baseline)
@@ -21,12 +23,9 @@ tensors untouched.
 from __future__ import annotations
 
 import argparse
-import json
 import os
-import shutil
 import sys
 import time
-from concurrent.futures import ProcessPoolExecutor
 
 import numpy as np
 
@@ -43,15 +42,17 @@ def _require_torch() -> None:
         raise RuntimeError("PyTorch (with CUDA) is required to run ptq_calibrate.py")
 
 if __package__:
+    from . import expert_calibration as calibration
     from .fused_ptq_kernels import (
         gptq_quantize_batch_cuda,
         is_fused_cuda_available,
         quantize_blocks_weighted_cuda,
     )
-    from .gguf_io import parse_gguf
     from .nl_packers import (
         KVALUES_IQ2NL,
         KVALUES_IQ3NL,
+        KVALUES_IQ4NL,
+        KVALUES_IQ5NL,
         UE5M3_LUT_NP,
         fp32_to_ue5m3_torch,
         pack_iq2_nl,
@@ -60,18 +61,22 @@ if __package__:
         pack_iq2_nl_torch,
         pack_iq3_nl_g16,
         pack_iq3_nl_g16_torch,
+        pack_iq4_nl_torch,
+        pack_iq5_nl_g16_torch,
     )
 else:
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import expert_calibration as calibration  # type: ignore[no-redef]
     from fused_ptq_kernels import (  # type: ignore[no-redef]
         gptq_quantize_batch_cuda,
         is_fused_cuda_available,
         quantize_blocks_weighted_cuda,
     )
-    from gguf_io import parse_gguf  # type: ignore[no-redef]
     from nl_packers import (  # type: ignore[no-redef]
         KVALUES_IQ2NL,
         KVALUES_IQ3NL,
+        KVALUES_IQ4NL,
+        KVALUES_IQ5NL,
         UE5M3_LUT_NP,
         fp32_to_ue5m3_torch,
         pack_iq2_nl,
@@ -80,42 +85,52 @@ else:
         pack_iq2_nl_torch,
         pack_iq3_nl_g16,
         pack_iq3_nl_g16_torch,
+        pack_iq4_nl_torch,
+        pack_iq5_nl_g16_torch,
     )
 
 FMT_SPECS = {
-    "iq3_nl_g16": dict(
-        ggml_type=46,
-        g=16,
-        kvalues=KVALUES_IQ3NL,
-        max_abs_lv=107.0,
-        rms_div=49.7,
-        ue5m3=True,
-        pack_fn=pack_iq3_nl_g16,
-        pack_torch_fn=pack_iq3_nl_g16_torch,
-        block_bytes=7,
-    ),
-    "iq2_nl": dict(
-        ggml_type=43,
-        g=32,
-        kvalues=KVALUES_IQ2NL,
-        max_abs_lv=99.0,
-        rms_div=61.7,
-        ue5m3=False,
-        pack_fn=pack_iq2_nl,
-        pack_torch_fn=pack_iq2_nl_torch,
-        block_bytes=10,
-    ),
-    "iq2_nl_g16": dict(
-        ggml_type=45,
-        g=16,
-        kvalues=KVALUES_IQ2NL,
-        max_abs_lv=99.0,
-        rms_div=61.7,
-        ue5m3=True,
-        pack_fn=pack_iq2_nl_g16,
-        pack_torch_fn=pack_iq2_nl_g16_torch,
-        block_bytes=5,
-    ),
+    "iq4_nl": {
+        "ggml_type": 20, "g": 32, "kvalues": KVALUES_IQ4NL, "max_abs_lv": 127.0,
+        "rms_div": 50.0, "ue5m3": False, "pack_torch_fn": pack_iq4_nl_torch, "block_bytes": 18,
+    },
+    "iq5_nl_g16": {
+        "ggml_type": 47, "g": 16, "kvalues": KVALUES_IQ5NL, "max_abs_lv": 127.0,
+        "rms_div": 38.905, "ue5m3": True, "pack_torch_fn": pack_iq5_nl_g16_torch, "block_bytes": 11,
+    },
+    "iq3_nl_g16": {
+        "ggml_type": 46,
+        "g": 16,
+        "kvalues": KVALUES_IQ3NL,
+        "max_abs_lv": 107.0,
+        "rms_div": 49.7,
+        "ue5m3": True,
+        "pack_fn": pack_iq3_nl_g16,
+        "pack_torch_fn": pack_iq3_nl_g16_torch,
+        "block_bytes": 7,
+    },
+    "iq2_nl": {
+        "ggml_type": 43,
+        "g": 32,
+        "kvalues": KVALUES_IQ2NL,
+        "max_abs_lv": 99.0,
+        "rms_div": 61.7,
+        "ue5m3": False,
+        "pack_fn": pack_iq2_nl,
+        "pack_torch_fn": pack_iq2_nl_torch,
+        "block_bytes": 10,
+    },
+    "iq2_nl_g16": {
+        "ggml_type": 45,
+        "g": 16,
+        "kvalues": KVALUES_IQ2NL,
+        "max_abs_lv": 99.0,
+        "rms_div": 61.7,
+        "ue5m3": True,
+        "pack_fn": pack_iq2_nl_g16,
+        "pack_torch_fn": pack_iq2_nl_g16_torch,
+        "block_bytes": 5,
+    },
 }
 
 
@@ -461,36 +476,30 @@ def compute_full_hessian_mse(Q: torch.Tensor, W: torch.Tensor, H: torch.Tensor) 
 
 
 def process_layer_subset(args_tuple):
-    (
-        layers, gpu_id, fmt, method, f16_gguf, hess_dir, out_tmp_dir,
-        damp, tau_in, batch_exp, f16_offsets
-    ) = args_tuple
+    args, gpu_id, layers, formats, f16_offsets, out_tmp_dir = args_tuple
+    hess_dir, batch_exp = args.hess_dir, args.batch_exp
+    damp, tau_in = args.damp, args.tau_in
+    method = args.method
     os.environ["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
     dev = torch.device("cuda:0")
-    spec = FMT_SPECS[fmt]
-    g = spec["g"]
-    lv = torch.tensor(spec["kvalues"], dtype=torch.float32, device=dev)
-    mids = 0.5 * (lv[:-1] + lv[1:])
     ue5m3_lut = torch.tensor(UE5M3_LUT_NP, dtype=torch.float32, device=dev)
 
     n_tok_all = np.fromfile(os.path.join(hess_dir, "n_tok.i64"), dtype=np.int64).reshape(40, 256)
 
     stats = []
-    f_f16 = open(f16_gguf, "rb")
 
-    def read_f16_tensor(name, shape):
-        off = f16_offsets[name]
-        f_f16.seek(off)
-        return np.fromfile(f_f16, dtype=np.float16, count=int(np.prod(shape))).reshape(shape)
-
-    pack_torch_fn = spec["pack_torch_fn"]
     eye512 = torch.eye(512, device=dev, dtype=torch.float32)
 
     for L in layers:
         t_l0 = time.time()
-        X_np = np.fromfile(os.path.join(hess_dir, f"X_L{L:02d}.fp16"), dtype=np.float16).reshape(-1, 2048)
-        ids_np = np.fromfile(os.path.join(hess_dir, f"ids_L{L:02d}.i16"), dtype=np.int16).reshape(-1, 8)
-        T = X_np.shape[0]
+        fmt = formats[L]
+        spec = FMT_SPECS[fmt]
+        g = spec["g"]
+        pack_torch_fn = spec["pack_torch_fn"]
+        lv = torch.tensor(spec["kvalues"], dtype=torch.float32, device=dev)
+        mids = 0.5 * (lv[:-1] + lv[1:])
+        X_np, ids_np = calibration.load_inputs(hess_dir, L, n_tok_all[L])
+        T = len(X_np)
         X_gpu = torch.from_numpy(X_np).to(dev)
         ids_gpu = torch.from_numpy(ids_np).to(dev)
 
@@ -501,14 +510,10 @@ def process_layer_subset(args_tuple):
             H_layer.addmm_(xc.T, xc)
         H_layer /= float(T)
 
-        H_down_np = np.fromfile(
-            os.path.join(hess_dir, f"H_down_L{L:02d}.f32"), dtype=np.float32
-        ).reshape(256, 512, 512)
+        H_down_np = calibration.read_down_hessian(hess_dir, L)
         nt_L = n_tok_all[L]
 
-        W_gate_np = read_f16_tensor(f"blk.{L}.ffn_gate_exps.weight", (256, 512, 2048))
-        W_up_np   = read_f16_tensor(f"blk.{L}.ffn_up_exps.weight",   (256, 512, 2048))
-        W_down_np = read_f16_tensor(f"blk.{L}.ffn_down_exps.weight", (256, 2048, 512))
+        W_gate_np, W_up_np, W_down_np = calibration.read_weights(args.f16_gguf, f16_offsets, L)
 
         nb_in = 2048 // g
         nb_ff = 512 // g
@@ -521,15 +526,8 @@ def process_layer_subset(args_tuple):
         mse_down_t = torch.zeros((), dtype=torch.float64, device=dev)
         s_max_t    = torch.ones((), dtype=torch.float32, device=dev)
 
-        flat_ids = ids_gpu.reshape(-1).to(torch.int64)
-        tok_pos = torch.arange(T, device=dev, dtype=torch.int64).unsqueeze(1).expand(T, 8).reshape(-1)
-        order = torch.argsort(flat_ids)
-        sorted_ids = flat_ids[order]
-        sorted_tok = tok_pos[order]
-        counts = torch.bincount(sorted_ids, minlength=256)
-        offsets_e = torch.zeros(257, dtype=torch.int64, device=dev)
-        offsets_e[1:] = torch.cumsum(counts, dim=0)
-        offsets_cpu = offsets_e.cpu().tolist()
+        sorted_tok, offsets_cpu = calibration.group_routes(ids_gpu, nt_L)
+        replay = calibration.make_replay(args.int_hmx, args.int_hmx_fwht, offsets_cpu, lv, ue5m3_lut)
 
         for e0 in range(0, 256, batch_exp):
             e1 = min(256, e0 + batch_exp)
@@ -596,6 +594,14 @@ def process_layer_subset(args_tuple):
             else:
                 raise ValueError(f"Unknown method {method}")
 
+            if replay is not None:
+                replay.apply(
+                    X_gpu, sorted_tok, e0,
+                    (Wg, dg, ig, Qg, H_in_b),
+                    (Wu_eff, du, iu, Qu_eff, H_in_b),
+                    (Wd_eff, dd, idn, Qd_eff, H_down_eff),
+                )
+
             mse_gate_t += compute_full_hessian_mse_tensor(Qg, Wg, H_in_b)
             if s_awq is not None:
                 Qu_orig = Qu_eff * s_awq.unsqueeze(-1)
@@ -620,14 +626,17 @@ def process_layer_subset(args_tuple):
         out_down.tofile(os.path.join(out_tmp_dir, f"L{L:02d}_down.bin"))
 
         dt = time.time() - t_l0
-        st = dict(
-            layer=L,
-            mse_gate=mse_gate_sum,
-            mse_up=mse_up_sum,
-            mse_down=mse_down_sum,
-            s_max=s_max_layer,
-            sec=round(dt, 2),
-        )
+        st = {
+            "layer": L,
+            "fmt": fmt,
+            "mse_gate": mse_gate_sum,
+            "mse_up": mse_up_sum,
+            "mse_down": mse_down_sum,
+            "s_max": s_max_layer,
+            "sec": round(dt, 2),
+        }
+        if replay is not None:
+            st["int_hmx_replay"] = replay.summary()
         stats.append(st)
         print(
             f"[GPU{gpu_id}] L{L:02d} ({method}/{fmt}) | "
@@ -639,7 +648,6 @@ def process_layer_subset(args_tuple):
         del X_gpu, ids_gpu, H_layer
         torch.cuda.empty_cache()
 
-    f_f16.close()
     return stats
 
 
@@ -647,7 +655,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(
         description="SwiGLU-AWQ + MoE-Regularized GPU-GPTQ calibration for Hexagon NPU nonlinear MoE experts."
     )
-    ap.add_argument("--fmt", required=True, choices=list(FMT_SPECS.keys()))
+    ap.add_argument("--fmt", required=True, choices=[*FMT_SPECS, "mix23"])
     ap.add_argument("--method", required=True, choices=["rtn_hdiag", "awq", "gptq", "awq_gptq"])
     ap.add_argument("--base-gguf", required=True, help="Quantized base GGUF whose routed experts match --fmt")
     ap.add_argument("--f16-gguf", required=True, help="Original unquantized F16 GGUF")
@@ -657,124 +665,29 @@ def main() -> int:
     ap.add_argument("--damp", type=float, default=0.25, help="Hessian Tikhonov damping factor (default: 0.25)")
     ap.add_argument("--tau-in", type=float, default=4096.0, help="Shrinkage pseudo-count toward layer Hessian")
     ap.add_argument("--batch-exp", type=int, default=32, help="Experts processed per GPU batch")
-    args = ap.parse_args()
+    args = calibration.parse_args(ap)
     _require_torch()
 
     t_all = time.time()
-    gpus = [int(x) for x in args.gpus.split(",")]
-    if not (1 <= len(gpus) <= 2):
-        raise ValueError(f"Expected 1 or 2 GPU IDs in --gpus (got {gpus})")
-
-    _, f16_ts = parse_gguf(args.f16_gguf)
-    _, base_ts = parse_gguf(args.base_gguf)
-
-    spec = FMT_SPECS[args.fmt]
-    expected_bytes = (256 * 512 * 2048 // spec["g"]) * spec["block_bytes"]
-    expected_f16_bytes = 256 * 512 * 2048 * 2
-    expected_dims = {
-        "gate": (2048, 512, 256),
-        "up": (2048, 512, 256),
-        "down": (512, 2048, 256),
-    }
-    f16_offsets = {}
-    for L in range(40):
-        for kind in ("gate", "up", "down"):
-            tname = f"blk.{L}.ffn_{kind}_exps.weight"
-            if tname not in f16_ts:
-                raise KeyError(f"Missing expected F16 routed expert tensor {tname} in {args.f16_gguf}")
-            ti_f16 = f16_ts[tname]
-            if ti_f16.ggml_type != 1:
-                raise ValueError(
-                    f"F16 GGUF tensor {tname} has ggml_type={ti_f16.ggml_type}, expected 1 (F16)"
-                )
-            if ti_f16.dims != expected_dims[kind]:
-                raise ValueError(
-                    f"F16 GGUF tensor {tname} dims {ti_f16.dims} != expected {expected_dims[kind]}"
-                )
-            if ti_f16.n_bytes() != expected_f16_bytes:
-                raise ValueError(
-                    f"F16 GGUF tensor {tname} byte size {ti_f16.n_bytes()} != expected {expected_f16_bytes}"
-                )
-            f16_offsets[tname] = ti_f16.abs_offset
-
-            if tname not in base_ts:
-                raise KeyError(f"Missing expected routed expert tensor {tname} in {args.base_gguf}")
-            ti = base_ts[tname]
-            if ti.ggml_type != spec["ggml_type"]:
-                raise ValueError(
-                    f"Base GGUF tensor {tname} has ggml_type={ti.ggml_type}, "
-                    f"expected {spec['ggml_type']} for --fmt {args.fmt}"
-                )
-            if ti.dims != expected_dims[kind]:
-                raise ValueError(
-                    f"Base GGUF tensor {tname} dims {ti.dims} != expected {expected_dims[kind]}"
-                )
-            if ti.n_bytes() != expected_bytes:
-                raise ValueError(
-                    f"Base GGUF tensor {tname} byte size {ti.n_bytes()} != expected {expected_bytes}"
-                )
-
-    tmp_dir = args.out_gguf + ".layers_tmp"
-    os.makedirs(tmp_dir, exist_ok=True)
-
-    layer_splits = [list(range(i, 40, len(gpus))) for i in range(len(gpus))]
-    jobs = [
-        (
-            layer_splits[i], gpus[i], args.fmt, args.method, args.f16_gguf, args.hess_dir, tmp_dir,
-            args.damp, args.tau_in, args.batch_exp, f16_offsets
-        )
-        for i in range(len(gpus))
-    ]
-
-    all_stats = []
-    if len(gpus) == 1:
-        all_stats = process_layer_subset(jobs[0])
-    else:
-        with ProcessPoolExecutor(max_workers=len(gpus)) as ex:
-            for res in ex.map(process_layer_subset, jobs):
-                all_stats.extend(res)
-    all_stats.sort(key=lambda x: x["layer"])
-
-    print(f"[PATCH] Copying base GGUF -> {args.out_gguf} ...", flush=True)
-    t_cp = time.time()
-    shutil.copyfile(args.base_gguf, args.out_gguf)
-    print(f"[PATCH] Copy done in {time.time() - t_cp:.1f}s. Patching 120 expert tensors...", flush=True)
-
-    with open(args.out_gguf, "r+b") as f_out:
-        for L in range(40):
-            for kind, fname in [
-                ("gate", f"L{L:02d}_gate.bin"),
-                ("up", f"L{L:02d}_up.bin"),
-                ("down", f"L{L:02d}_down.bin"),
-            ]:
-                tname = f"blk.{L}.ffn_{kind}_exps.weight"
-                ti = base_ts[tname]
-                with open(os.path.join(tmp_dir, fname), "rb") as f_bin:
-                    data = f_bin.read()
-                if len(data) != expected_bytes:
-                    raise ValueError(f"Size mismatch {len(data)} != {expected_bytes} for {tname}")
-                f_out.seek(ti.abs_offset)
-                f_out.write(data)
-    shutil.rmtree(tmp_dir)
+    all_stats = calibration.run(args, FMT_SPECS, process_layer_subset)
 
     tot_g = sum(s["mse_gate"] for s in all_stats)
     tot_u = sum(s["mse_up"] for s in all_stats)
     tot_d = sum(s["mse_down"] for s in all_stats)
-    summary = dict(
-        fmt=args.fmt,
-        method=args.method,
-        damp=args.damp,
-        tau_in=args.tau_in,
-        out_gguf=args.out_gguf,
-        elapsed_s=round(time.time() - t_all, 1),
-        total_mse_gate=round(tot_g, 2),
-        total_mse_up=round(tot_u, 2),
-        total_mse_down=round(tot_d, 2),
-        layers=all_stats,
-    )
-    meta_path = args.out_gguf + ".ptq_stats.json"
-    with open(meta_path, "w", encoding="utf-8") as fm:
-        json.dump(summary, fm, indent=2)
+    summary = {
+        "fmt": args.fmt,
+        "method": args.method,
+        "damp": args.damp,
+        "tau_in": args.tau_in,
+        "out_gguf": args.out_gguf,
+        "elapsed_s": round(time.time() - t_all, 1),
+        "total_mse_gate": round(tot_g, 2),
+        "total_mse_up": round(tot_u, 2),
+        "total_mse_down": round(tot_d, 2),
+        "layers": all_stats,
+    }
+    calibration.record_replay(summary, args)
+    calibration.write_stats(args.out_gguf, summary)
     print(
         f"[COMPLETE] {args.out_gguf} in {summary['elapsed_s']}s | "
         f"MSE gate={tot_g:.2f} up={tot_u:.2f} down={tot_d:.2f}",

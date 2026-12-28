@@ -607,6 +607,50 @@ ggml_hexagon_config ggml_hexagon_config_parse(
         note_override(cfg, "GGML_HEXAGON_MOE_HMX_PIPELINE", "0");
     }
 
+    auto & hmx = cfg.int_hmx;
+    if (const char * v = env("GGML_HEXAGON_INT_HMX"); v && *v && std::strcmp(v, "0")) {
+        hmx.automatic = !std::strcmp(v, "auto");
+        if (hmx.automatic || !std::strcmp(v, "1") || !std::strcmp(v, "2048")) {
+            hmx.group_tiles = 64;
+        } else if (!std::strcmp(v, "4096")) {
+            hmx.group_tiles = 128;
+        } else if (!std::strcmp(v, "1024")) {
+            hmx.group_tiles = 32;
+        } else if (!std::strcmp(v, "512")) {
+            hmx.group_tiles = 16;
+        } else if (!std::strcmp(v, "256")) {
+            hmx.group_tiles = 8;
+        } else {
+            cfg.warnings.emplace_back("ggml-hex: invalid GGML_HEXAGON_INT_HMX, disabling integer HMX");
+        }
+        if (hmx.group_tiles) note_override(cfg, "GGML_HEXAGON_INT_HMX", v);
+    }
+    if (const char * v = env("GGML_HEXAGON_INT_HMX_MOE"); v && *v && std::strcmp(v, "0")) {
+        using scope = ggml_hexagon_int_hmx_config::scope;
+        if (!std::strcmp(v, "1")) {
+            hmx.projections = scope::both;
+        } else if (!std::strcmp(v, "only")) {
+            hmx.projections = scope::experts;
+        } else {
+            cfg.warnings.emplace_back("ggml-hex: invalid GGML_HEXAGON_INT_HMX_MOE, keeping routed experts unchanged");
+        }
+        if (hmx.projections != scope::dense) note_override(cfg, "GGML_HEXAGON_INT_HMX_MOE", v);
+    }
+    if (const char * v = env("GGML_HEXAGON_INT_HMX_FWHT"); v && *v && std::strcmp(v, "0")) {
+        hmx.fwht = !std::strcmp(v, "1");
+        if (hmx.fwht) {
+            note_override(cfg, "GGML_HEXAGON_INT_HMX_FWHT", v);
+        } else {
+            cfg.warnings.emplace_back("ggml-hex: invalid GGML_HEXAGON_INT_HMX_FWHT, disabling FWHT");
+        }
+    }
+
+    // Keep the KV snapshot namespace in sync with the matmul dispatch gate.
+    if (hmx.group_tiles && (cfg.nhmx <= 0 || cfg.mm_select < 2)) {
+        hmx = {};
+        cfg.warnings.emplace_back("ggml-hex: HMX matmul disabled, ignoring GGML_HEXAGON_INT_HMX");
+    }
+
     if (const char * v = env("GGML_HEXAGON_MOE_HMX_SERIAL")) {
         cfg.moe_hmx_serial = (std::strcmp(v, "1") == 0);
         if (cfg.moe_hmx_serial) note_override(cfg, "GGML_HEXAGON_MOE_HMX_SERIAL", "1");
@@ -832,6 +876,9 @@ ggml_hexagon_config ggml_hexagon_config_parse(
         }
     }
 
+    if (cfg.int_hmx.group_tiles) {
+        cfg.int_hmx_policy = ggml_hexagon_config_int_hmx_policy(cfg);
+    }
     return cfg;
 }
 

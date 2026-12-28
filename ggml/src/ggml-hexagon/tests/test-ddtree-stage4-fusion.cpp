@@ -67,7 +67,7 @@ struct ggml_hexagon_session {
     size_t       vtcm_size  = 4u * 1024u * 1024u; // verify 4 MiB v73/v75/v79 ceiling
     uint32_t     n_hvx      = 4;
     uint32_t     n_hmx      = 1;
-    uint32_t     mdev_count = 0; // single-HTP real-device convention (<= 1)
+    uint32_t     mdev_count = 1; // A session without peers still includes its local HTP.
     uint32_t     caps       = 0xffffffffu;
 };
 
@@ -357,22 +357,63 @@ static void test_graph_cache_dynamic_tree_refresh() {
     ggml_free(ctx);
 }
 
+static void test_ssm_conv_prefill_budget() {
+    ggml_hexagon_session sess;
+    sess.n_hvx = 6;
+    ggml_context * ctx = ggml_init({ 1024 * 1024, nullptr, true });
+    auto * kernel = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, 8192);
+    for (uint32_t tokens : { 1u, 512u, 2048u, 3072u, 4096u }) {
+        auto * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, tokens + 3, 8192, 1);
+        auto * y = ggml_ssm_conv(ctx, x, kernel);
+        for (size_t mib : { 4u, 8u }) {
+            sess.vtcm_size = mib * 1024 * 1024;
+            htp_opnode node(HTP_OP_SSM_CONV, y);
+            const bool ok = htp_kparams_solve(&sess, node);
+            check(ok, "SSM convolution has an unfused plan");
+            if (!ok) {
+                continue;
+            }
+            const auto * kp = node.kparams<htp_ssm_conv_kernel_params>();
+            check(kp->n_hvx && kp->n_hvx <= sess.n_hvx, "legal worker count");
+            check(kp->d_inner_tile >= 32 && kp->d_inner_tile % 32 == 0, "legal channel tile");
+            if (kp->n_hvx == 0) {
+                continue;
+            }
+            htp_ssm_conv_vtcm_layout layout;
+            const auto channels = hex_round_up((8192 + kp->n_hvx - 1) / kp->n_hvx, 32);
+            htp_ssm_conv_vtcm_layout_build(&layout, channels, 4, tokens, kp->d_inner_tile, kp->n_hvx);
+            check(kp->vtcm_size == layout.total_bytes && layout.total_bytes <= sess.vtcm_size,
+                  "unfused plan matches the DSP allocation");
+            if (tokens <= 512 || (tokens == 2048 && mib == 8)) {
+                check(kp->n_hvx == sess.n_hvx, "preserve full width when it fits");
+            } else {
+                check(kp->n_hvx < sess.n_hvx, "reduce width for long prompts");
+            }
+        }
+        sess.vtcm_size = 1024;
+        htp_opnode node(HTP_OP_SSM_CONV, y);
+        check(!htp_kparams_solve(&sess, node), "reject when even one worker cannot fit");
+    }
+    ggml_free(ctx);
+}
+
 int main() {
+    test_ssm_conv_prefill_budget();
     const int8_t tp2[8] = { -1, 0, -1, -1, -1, -1, -1, -1 };
     const int8_t tp4[8] = { -1, 0, 1, 0, -1, -1, -1, -1 };
     const int8_t tp6[8] = { -1, 0, 1, 0, 3, 4, -1, -1 };
     const int8_t tp8[8] = { -1, 0, 1, 2, 1, 4, 0, 6 };
 
-    test_conv_snap_tree_fusion_case("fuse-tree-m2-C6144", 6144, 2, tp2, "conv_tree_snap_idx", false, false, 0, true);
-    test_conv_snap_tree_fusion_case("fuse-tree-m4-C6144", 6144, 4, tp4, "conv_tree_snap_idx", false, false, 0, true);
-    test_conv_snap_tree_fusion_case("fuse-tree-m6-C6144", 6144, 6, tp6, "conv_tree_snap_idx", false, false, 0, true);
-    test_conv_snap_tree_fusion_case("fuse-tree-m6-C8192", 8192, 6, tp6, "conv_tree_snap_idx", false, false, 0, true);
-    test_conv_snap_tree_fusion_case("fuse-tree-m8-C8192", 8192, 8, tp8, "conv_tree_snap_idx", false, false, 0, true);
+    test_conv_snap_tree_fusion_case("fuse-tree-m2-C6144", 6144, 2, tp2, "conv_tree_snap_idx", false, false, 1, true);
+    test_conv_snap_tree_fusion_case("fuse-tree-m4-C6144", 6144, 4, tp4, "conv_tree_snap_idx", false, false, 1, true);
+    test_conv_snap_tree_fusion_case("fuse-tree-m6-C6144", 6144, 6, tp6, "conv_tree_snap_idx", false, false, 1, true);
+    test_conv_snap_tree_fusion_case("fuse-tree-m6-C8192", 8192, 6, tp6, "conv_tree_snap_idx", false, false, 1, true);
+    test_conv_snap_tree_fusion_case("fuse-tree-m8-C8192", 8192, 8, tp8, "conv_tree_snap_idx", false, false, 1, true);
 
     // Negative guards
-    test_conv_snap_tree_fusion_case("neg-wrong-idx-name",    256, 6, tp6, "other_idx_tensor",   false, false, 0, false);
-    test_conv_snap_tree_fusion_case("neg-conv-in-output",    256, 6, tp6, "conv_tree_snap_idx", true,  false, 0, false);
-    test_conv_snap_tree_fusion_case("neg-tokens-all-output", 256, 6, tp6, "conv_tree_snap_idx", false, true,  0, false);
+    test_conv_snap_tree_fusion_case("neg-wrong-idx-name",    256, 6, tp6, "other_idx_tensor",   false, false, 1, false);
+    test_conv_snap_tree_fusion_case("neg-conv-in-output",    256, 6, tp6, "conv_tree_snap_idx", true,  false, 1, false);
+    test_conv_snap_tree_fusion_case("neg-tokens-all-output", 256, 6, tp6, "conv_tree_snap_idx", false, true,  1, false);
     test_conv_snap_tree_fusion_case("neg-multi-htp-mdev2",   256, 6, tp6, "conv_tree_snap_idx", false, false, 2, false);
 
     test_graph_cache_dynamic_tree_refresh();

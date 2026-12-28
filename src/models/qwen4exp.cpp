@@ -864,7 +864,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
         ggml_tensor * state_zero = ggml_view_1d(ctx0, states_2d,
                 hparams.n_embd_s() * (rs_zero >= 0),
                 rs_zero * states_2d->nb[1] * (rs_zero >= 0));
-        ggml_build_forward_expand(gf, ggml_scale_inplace(ctx0, state_zero, 0));
+        // As in build_rs(), discard even nonfinite values from the previous sequence.
+        ggml_build_forward_expand(gf, ggml_fill_inplace(ctx0, state_zero, 0.0f));
         state = ggml_reshape_4d(ctx0, states_2d, head_v_dim, head_v_dim, num_v_heads, n_seqs);
     } else {
         state = build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs);

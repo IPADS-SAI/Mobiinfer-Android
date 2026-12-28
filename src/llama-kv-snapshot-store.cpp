@@ -1,5 +1,6 @@
 #include "llama-kv-snapshot-store.h"
 
+#include "ggml-backend.h"
 #include "llama-context.h"
 #include "llama-ext.h"
 #include "llama-impl.h"
@@ -288,6 +289,77 @@ std::string llama_kv_snapshot_store::draft_stage_filename_for_key(const std::str
     return "snap_" + key + ".dft.stage.tmp";
 }
 
+std::string llama_kv_snapshot_store::backend_suffix(const llama_context * ctx) {
+    // Android restores the environment after backend registration.
+    // Query the resolved mode that actually controls prefill.
+    auto * reg = ggml_backend_reg_by_name("HTP");
+    if (!ctx || !reg) {
+        return {};
+    }
+    using get_config_fn = uint32_t (*)(ggml_backend_reg_t);
+    auto get_config = reinterpret_cast<get_config_fn>(
+            ggml_backend_reg_get_proc_address(reg, "ggml_backend_hexagon_get_int_hmx_config"));
+    const uint32_t id = get_config ? get_config(reg) : 0;
+    if (!id) {
+        return {};
+    }
+    using get_count_fn = uint32_t (*)(ggml_backend_dev_t);
+    auto get_count = reinterpret_cast<get_count_fn>(
+            ggml_backend_reg_get_proc_address(reg, "ggml_backend_hexagon_get_mdev_count"));
+    auto is_htp = [reg](ggml_backend_dev_t dev) {
+        return dev && ggml_backend_dev_backend_reg(dev) == reg;
+    };
+    const auto & model = ctx->get_model();
+    sha256_ctx placement;
+    using get_policy_fn = const char * (*)(ggml_backend_reg_t);
+    auto get_policy = reinterpret_cast<get_policy_fn>(
+            ggml_backend_reg_get_proc_address(reg, "ggml_backend_hexagon_get_int_hmx_policy"));
+    if (get_policy) {
+        placement.update_str(get_policy(reg));
+    }
+    bool active = false;
+    auto device_id = [get_count](ggml_backend_dev_t dev) {
+        return std::string(ggml_backend_dev_name(dev)) + "#" + std::to_string(get_count ? get_count(dev) : 1);
+    };
+    for (int i = 0; i < (int) model.layers.size(); ++i) {
+        auto * dev = model.dev_layer(i);
+        if (is_htp(dev)) {
+            placement.update_u32(i);
+            placement.update_str(device_id(dev));
+            active = true;
+        }
+    }
+    // -ot can offload individual weights even with -ngl 0. Conversely
+    // --cpu-moe can move experts off HTP without moving the layer. Tensor
+    // enumeration order depends on the loader's buffer contexts.
+    if (model.has_tensor_overrides()) {
+        std::vector<std::pair<std::string, std::string>> weights;
+        for (const auto & item : model.tensors_by_name) {
+            const auto * t = item.second;
+            if (!t->buffer || !ggml_is_quantized(t->type) || ggml_backend_buffer_is_host(t->buffer)) {
+                continue;
+            }
+            auto * dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer));
+            if (is_htp(dev)) {
+                weights.emplace_back(item.first, device_id(dev));
+            }
+        }
+        std::sort(weights.begin(), weights.end());
+        placement.update_u32(UINT32_MAX);
+        for (const auto & weight : weights) {
+            placement.update_str(weight.first);
+            placement.update_str(weight.second);
+            active = true;
+        }
+    }
+    if (!active) {
+        return {};
+    }
+    // The row count determines whether a projection crosses its INT threshold.
+    return "|int-hmx-v3=" + std::to_string(id) + "," + std::to_string(llama_n_batch(ctx)) +
+           "," + std::to_string(llama_n_ubatch(ctx)) + "," + placement.finish_hex();
+}
+
 llama_kv_snapshot_context_spec llama_kv_snapshot_store::make_spec(
         const llama_context * ctx,
         const std::string   & model_id,
@@ -303,6 +375,10 @@ llama_kv_snapshot_context_spec llama_kv_snapshot_store::make_spec(
     h.update_str(model_id);
 
     if (ctx != nullptr) {
+        const auto suffix = backend_suffix(ctx);
+        if (!suffix.empty()) {
+            h.update_str(suffix);
+        }
         const llama_model   & model   = ctx->get_model();
         const llama_cparams & cparams = ctx->get_cparams();
         const llama_hparams & hparams = model.hparams;

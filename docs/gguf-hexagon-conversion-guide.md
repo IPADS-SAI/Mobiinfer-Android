@@ -230,6 +230,131 @@ For **full-resident 1-split identity mode** (when `W == n_expert`, e.g., `MiniCP
 
 ---
 
+## Experimental integer HMX prefill
+
+Integer HMX is off by default. To try it on tiled Hexagon weights, set the
+options before the backend loads. Deploy the Android host library and DSP
+libraries together. Both must support Hexagon interface ABI version 11, even
+when integer HMX is disabled. The GGUF and tiled weight formats are unchanged.
+
+```sh
+export GGML_HEXAGON_INT_HMX=auto
+export GGML_HEXAGON_INT_HMX_MOE=0
+export GGML_HEXAGON_INT_HMX_FWHT=0
+```
+
+| Variable | Values |
+|---|---|
+| `GGML_HEXAGON_INT_HMX` | `0` disables integer HMX. `auto` selects prefill shapes. `256`, `512`, `1024`, `2048` or `4096` override shape selection with a fixed K group size. `1` is an alias for `2048`. |
+| `GGML_HEXAGON_INT_HMX_MOE` | `0` selects dense projections, `1` includes routed experts, and `only` restricts integer HMX to routed experts. Requires the first option. |
+| `GGML_HEXAGON_INT_HMX_FWHT` | `1` applies a signed 32-point Walsh–Hadamard transform to both operands. The default is `0`. |
+
+The corresponding Android debug properties are `debug.mobiinfer.int_hmx`,
+`debug.mobiinfer.int_hmx_moe` and `debug.mobiinfer.int_hmx_fwht`. Set these
+before starting the app and restart the process after changing them. The
+backend reads the settings once. Disk KV snapshots created with integer
+prefill are separated by the resolved mode, expert scope, transform, batch
+size, microbatch size and placement of transformer layers on HTP. The key
+also accounts for grouped HTP devices and the actual quantized weights on
+HTP when using tensor overrides such as `-ot` or `--cpu-moe`. Disabling runtime
+weight repacking, changing the fusion mask or expert pipeline, or increasing
+the expert HVX-first window into the integer range can also change the key. CPU-only
+models and runs with integer prefill disabled keep their original keys.
+
+The DSP expands `IQ2_NL_G16`, `IQ3_NL_G16`, `IQ4_NL`, `IQ5_NL_G16`, `Q4_0`
+and `Q8_0` tiles directly to signed bytes in VTCM. It quantizes activations
+per row and K group, subtracts the unsigned zero point through the HMX
+bias and combines group results in FP32. The GGUF and packed expert files
+stay compressed. Existing models can use the feature without conversion.
+For optional W8A8-aware PTQ, see
+[routed experts](../tools/moe/ptq/README.md#optional-w8a8-aware-expert-calibration)
+and [dense projections](../tools/moe/ptq/README.md#optional-w8a8-aware-dense-calibration).
+
+Automatic selection targets dense projections with at least 768 input rows,
+input width K from 1536 to 4096 and output width from 1024 to 32768. For
+routed gate and up projections, it requires K from 1536 to 2048 and output
+width up to 32768. It uses one K group per projection and selects the
+following minimum batch sizes for reusing quantized activations.
+
+| Experts selected per token | Minimum input tokens per batch |
+|---|---|
+| 8 or more | 512 |
+| 4 to 7 | 1024 |
+| 2 or 3 with up to 16 experts in the layer | 1024 |
+
+Automatic routing also requires at least one full 64-token tile per group
+of experts. Divide the number of logical experts by the number selected per
+token and round up to get the number of groups. For example, a 256-expert
+layer needs 2048 tokens for top-8 or 4096 tokens for top-4. Count all slots
+even when the weights are sharded.
+
+The same arithmetic applies to every active expert in the projection.
+The integer kernel pads short routes to a tile and writes only the selected
+rows. Split prefill preserves rows filled by an earlier pass.
+
+Use the actual microbatch size to check eligibility. A long prompt can be
+split into smaller graphs. For example, the Android server's dense path
+defaults to at most 512 rows per microbatch. On a device with enough memory
+and a batch size of at least 1024, set `debug.mobiinfer.ubatch=1024` to test
+larger graphs. Set `debug.mobiinfer.htp_profile=1` to check dispatch and
+disable it before measuring throughput.
+
+All modes require a supported HMX operation with default precision, at least
+64 input tokens per operation, K and output width divisible by 64, K at
+most 8192, aligned buffers and sufficient VTCM. Routed projections run on
+one HTP per operation. Layer placement across separate HTPs is supported.
+An operation split across a group of HTPs keeps the original routed kernel.
+Single-token decode, unsupported fusions and ineligible operations keep
+the existing path.
+
+For a device check, set `GGML_HEXAGON_DEVICES=1` and
+`GGML_HEXAGON_PROFILE=1` and run `test-hexagon-int-hmx` with the feature
+off and on. The test checks sampled CPU reference outputs and DSP hit counts.
+Use `--sweep` to cover larger shapes. In a model trace, `int_hmx=N` counts
+projections, including each expert and each half of a gate/up pair.
+`int_pair=1` marks a routed gate/up pair, `int_glu=1` marks fused dense or
+routed SwiGLU and `int_cache=1` marks activation reuse across routed experts.
+For batches of 2049 to 4096 tokens with K = 2048, the paired kernel may
+use up to 8 MiB of temporary DSP memory for A8 rows (`int_ddr=1`).
+If the allocation fails, the separate projections can still quantize per
+expert.
+
+On v79 and newer, the backend can fuse an IQ2 or IQ3 gate/up pair with
+SwiGLU for 2048 to 4096 tokens, K = 2048, output width 512, eight routes
+and a single K group. This requires two private intermediate buffers and
+a single contiguous expert set. The kernel packs all activations before
+writing the first output, reusing one intermediate for A8 storage when
+the batch exceeds VTCM. The two projections must feed SwiGLU directly.
+Split prefill, visible intermediate views and unsupported activation strides
+keep SwiGLU separate.
+
+In automatic expert mode, a tiled HQ2 or HQ3 down projection with K = 512,
+width 2048, eight routes and 512 to 4096 tokens can pass its FP16 HMX result
+directly to the next weighted sum. The DSP transfers half of each row and
+widens it to F32 before weighting. The sum retains its F32 reduction order.
+This requires a single private consumer in the same DSP request. Graph outputs,
+views, skipped routes and split operations keep the full F32 transfer.
+The profile marker `half_down=1` identifies the smaller transfer. It does
+not count as an integer projection.
+
+To check both sides of the cache limit on a device with 8 MiB of VTCM,
+keep profiling enabled and set `GGML_HEXAGON_INT_HMX=auto` and
+`GGML_HEXAGON_INT_HMX_MOE=1`. Run `test-hexagon-int-hmx --check-ddr` for
+4093 rows and `test-hexagon-int-hmx --check-uncached` for 4097 rows.
+Both require integer dispatch. The first also requires a successful DDR
+allocation, and the second checks that the kernel packs each expert separately.
+On a supported device, `--check-swiglu` also compares fused routed outputs
+byte for byte with two projections and a standalone SwiGLU, including
+skipped routes and overlapping input and output storage. It also checks
+that an exposed view of the gate stays intact and prevents fusion.
+Use `--check-down` to compare the private down projection with a visible
+F32 result, including overlapping storage and shared expert outputs.
+
+The extra rounding can change logits and generated tokens. Compare quality and
+prefill time for the same prompts, batch sizes and model on the target device.
+
+---
+
 ## See Also
 
 - [`docs/gguf-imatrix-quantization-guide.md`](gguf-imatrix-quantization-guide.md) — Multi-domain MoE `imatrix` calibration, Pure-NPU Zero-K-Quant (`IQ4_NL` / `IQ{2,3,5}_NL_G16`) recipes, and mobile-tuned layered quantization (`Qwen4-35B-A3B`, `MiniCPM5-15B-A2.5B`).

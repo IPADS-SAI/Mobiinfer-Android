@@ -2277,6 +2277,8 @@ static int proc_op_req(struct htp_ops_context * octx, struct htp_buf_desc * bufs
                        const struct htp_vtcm_pin_bank * pin_in, const struct htp_vtcm_pin_bank * pin_out) {
     memcpy(octx->op_params,     op->params, sizeof(octx->op_params));
     memcpy(octx->kernel_params, op->kernel_params, sizeof(octx->kernel_params));
+    octx->int_hmx_count = 0;
+    octx->int_hmx_flags = 0;
     octx->flags     = op->flags;
     octx->op        = op->opcode;
     octx->n_hvx     = octx->ctx->n_hvx;
@@ -2566,6 +2568,13 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
             profile_start(prof_mode, &prof);
         }
 
+        if (i > 0 && octx->moe_down == HTP_MOE_DOWN_READY) {
+            octx->moe_down = HTP_MOE_DOWN_CONSUME;
+        } else if (ctx->mdev.count <= 1 && htp_moe_down_can_pack(ops, i, n_ops, tens, n_tens)) {
+            octx->moe_down = HTP_MOE_DOWN_REQUEST;
+        } else {
+            octx->moe_down = HTP_MOE_DOWN_NONE;
+        }
         uint32_t diagnostics = 0;
         op_status = proc_op_req(octx, bufs, n_bufs, tens, n_tens, i, &ops[i], &diagnostics,
                                 pin_in.count > 0 ? &pin_in : NULL,
@@ -2573,6 +2582,12 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
 
         if (prof_mode != HTP_PROF_DISABLED) {
             profile_stop(prof_mode, &prof);
+            uint32_t count = octx->int_hmx_count;
+            if (octx->moe_down == HTP_MOE_DOWN_READY) {
+                diagnostics |= HTP_PROF_MOE_F16_DOWN;
+            }
+            diagnostics |= octx->int_hmx_flags;
+            diagnostics |= (count > HTP_PROF_INT_HMX_MAX ? HTP_PROF_INT_HMX_MAX : count) << HTP_PROF_INT_HMX_SHIFT;
         }
 
         htp_ops_context_set_status(octx, op_status);

@@ -3714,7 +3714,25 @@ static void transfer_activation_chunk_fp32_to_fp16_gathered_dma(
     }
 }
 
-static void transfer_output_chunk_fp16_to_fp32_scattered_dma(
+// HMX returns a pair of interleaved FP16 rows per vector. Deinterleave
+// two adjacent tiles directly into one vector per row for the weighted
+// sum. Both row offsets and column chunk boundaries are 128-byte aligned.
+static inline __attribute__((always_inline)) void hmx_mmid_store_half_rows(
+        HVX_Vector * restrict out0, HVX_Vector * restrict out1, const HVX_Vector * restrict tile, size_t n_tiles) {
+    const size_t stride = HTP_MM_HMX_TILE_N_ELMS * sizeof(__fp16) / sizeof(HVX_Vector);
+    assert(n_tiles % 2 == 0);
+    #pragma unroll(4)
+    for (size_t i = 0; i < n_tiles / 2; ++i) {
+        HVX_VectorPair pair = Q6_W_vdeal_VVR(tile[stride], tile[0], -2);
+        out0[i] = Q6_V_lo_W(pair);
+        if (out1) {
+            out1[i] = Q6_V_hi_W(pair);
+        }
+        tile += 2 * stride;
+    }
+}
+
+static void transfer_output_chunk_fp16_scattered_dma(
             dma_queue * dma_q,
             uint8_t * restrict spad_base,
             size_t spad_row_bytes,
@@ -3730,7 +3748,8 @@ static void transfer_output_chunk_fp16_to_fp32_scattered_dma(
             size_t dst_nb1,
             size_t dst_nb2,
             uint32_t cne1,
-            bool defer_flush) {
+            bool defer_flush,
+            bool half_down) {
     assert(n_cols % HTP_MM_HMX_TILE_N_COLS == 0);
     if (start_row >= cne1 || n_rows == 0) {
         return;
@@ -3740,7 +3759,7 @@ static void transfer_output_chunk_fp16_to_fp32_scattered_dma(
     const size_t   n_c_tiles       = n_cols / HTP_MM_HMX_TILE_N_COLS;
     const size_t   tile_row_stride = n_c_tiles * HTP_MM_HMX_TILE_N_ELMS;
     const size_t   tile_vstride    = HTP_MM_HMX_TILE_N_ELMS / 64;
-    const uint32_t row_bytes       = n_cols * (uint32_t) sizeof(float);
+    const uint32_t row_bytes       = n_cols * (half_down ? sizeof(__fp16) : sizeof(float));
 
     uint8_t * spad[2] = {
         spad_base,
@@ -3768,12 +3787,16 @@ static void transfer_output_chunk_fp16_to_fp32_scattered_dma(
 
         if (has_r1) {
             HVX_Vector * restrict out1 = (HVX_Vector *) __builtin_assume_aligned(spad[curr] + spad_row_bytes, 128);
-            #pragma unroll(4)
-            for (size_t c0 = 0; c0 < n_c_tiles; ++c0) {
-                const HVX_VectorPair vp = hvx_vec_f16_to_f32_shuff(*tile_ptr);
-                tile_ptr += tile_vstride;
-                out0[c0] = Q6_V_lo_W(vp);
-                out1[c0] = Q6_V_hi_W(vp);
+            if (half_down) {
+                hmx_mmid_store_half_rows(out0, out1, tile_ptr, n_c_tiles);
+            } else {
+                #pragma unroll(4)
+                for (size_t c0 = 0; c0 < n_c_tiles; ++c0) {
+                    const HVX_VectorPair vp = hvx_vec_f16_to_f32_shuff(*tile_ptr);
+                    tile_ptr += tile_vstride;
+                    out0[c0] = Q6_V_lo_W(vp);
+                    out1[c0] = Q6_V_hi_W(vp);
+                }
             }
             const struct mmid_row_mapping mapping1 = matrix_rows[cur_a * mapping_stride + (start_row + r + 1u)];
             const dma_addr_t d1 = dst_addr + (uint64_t) mapping1.i1 * dst_nb1 + (uint64_t) mapping1.i2 * dst_nb2;
@@ -3781,11 +3804,15 @@ static void transfer_output_chunk_fp16_to_fp32_scattered_dma(
             dma_queue_push(dma_q, dma_make_data(d1, spad[curr] + spad_row_bytes), row_bytes, row_bytes, row_bytes, 1);
             in_flight[curr] = 2u;
         } else {
-            #pragma unroll(4)
-            for (size_t c0 = 0; c0 < n_c_tiles; ++c0) {
-                const HVX_VectorPair vp = hvx_vec_f16_to_f32_shuff(*tile_ptr);
-                tile_ptr += tile_vstride;
-                out0[c0] = Q6_V_lo_W(vp);
+            if (half_down) {
+                hmx_mmid_store_half_rows(out0, NULL, tile_ptr, n_c_tiles);
+            } else {
+                #pragma unroll(4)
+                for (size_t c0 = 0; c0 < n_c_tiles; ++c0) {
+                    const HVX_VectorPair vp = hvx_vec_f16_to_f32_shuff(*tile_ptr);
+                    tile_ptr += tile_vstride;
+                    out0[c0] = Q6_V_lo_W(vp);
+                }
             }
             dma_queue_push(dma_q, dma_make_data(d0, spad[curr]), row_bytes, row_bytes, row_bytes, 1);
             in_flight[curr] = 1u;
@@ -3797,7 +3824,7 @@ static void transfer_output_chunk_fp16_to_fp32_scattered_dma(
     }
 }
 
-static void transfer_output_chunk_fp16_to_fp32_scattered(
+static void transfer_output_chunk_fp16_scattered(
             float *restrict dst,
             const __fp16 *restrict vtcm_src,
             uint32_t start_row,
@@ -3809,7 +3836,8 @@ static void transfer_output_chunk_fp16_to_fp32_scattered(
             uint32_t mapping_stride,
             size_t dst_nb1,
             size_t dst_nb2,
-            uint32_t cne1) {
+            uint32_t cne1,
+            bool half_down) {
     assert(n_cols % HTP_MM_HMX_TILE_N_COLS == 0);
     const size_t n_c_tiles = n_cols / HTP_MM_HMX_TILE_N_COLS;
     const size_t tile_row_stride = n_c_tiles * HTP_MM_HMX_TILE_N_ELMS;
@@ -3832,7 +3860,9 @@ static void transfer_output_chunk_fp16_to_fp32_scattered(
             struct mmid_row_mapping mapping1 = matrix_rows[cur_a * mapping_stride + r_idx1];
             float *output_row1 = (float *) ((uint8_t *) dst + mapping1.i1 * dst_nb1 + mapping1.i2 * dst_nb2);
 
-            if ((((uintptr_t) output_row0 | (uintptr_t) output_row1) & 127u) == 0) {
+            if (half_down) {
+                hmx_mmid_store_half_rows((HVX_Vector *) output_row0, (HVX_Vector *) output_row1, tile_ptr, n_c_tiles);
+            } else if ((((uintptr_t) output_row0 | (uintptr_t) output_row1) & 127u) == 0) {
                 HVX_Vector * restrict out0 = (HVX_Vector *) __builtin_assume_aligned(output_row0, 128);
                 HVX_Vector * restrict out1 = (HVX_Vector *) __builtin_assume_aligned(output_row1, 128);
                 #pragma unroll(4)
@@ -3852,7 +3882,9 @@ static void transfer_output_chunk_fp16_to_fp32_scattered(
                 }
             }
         } else {
-            if (((uintptr_t) output_row0 & 127u) == 0) {
+            if (half_down) {
+                hmx_mmid_store_half_rows((HVX_Vector *) output_row0, NULL, tile_ptr, n_c_tiles);
+            } else if (((uintptr_t) output_row0 & 127u) == 0) {
                 HVX_Vector * restrict out0 = (HVX_Vector *) __builtin_assume_aligned(output_row0, 128);
                 #pragma unroll(4)
                 for (size_t c0 = 0; c0 < n_c_tiles; ++c0) {
@@ -3880,9 +3912,9 @@ static void transfer_output_chunk_fp16_to_fp32_scattered(
 //   - On v79+: deg-4 Chebyshev 2^(-v*log2(e)) + 3-iter pure-Vqf32 NR (0 live predicates,
 //     pure IEEE Vsf polynomial constants -> 0 XQF32 hazards, 0 FP16 ULP vs glu-ops.c).
 //   - On <v79: rational Pade + 3-iter NR matching the <v79 hvx_vec_fast_sigmoid_f32_guard path.
-static inline void hvx_vec_swiglu_f32_x2_exact(
+static inline void hvx_vec_swiglu_f32_x2_impl(
         HVX_Vector g0, HVX_Vector u0, HVX_Vector g1, HVX_Vector u1,
-        HVX_Vector * out0, HVX_Vector * out1) {
+        HVX_Vector * out0, HVX_Vector * out1, bool match_glu) {
 #if __HVX_ARCH__ >= 79
     const HVX_Vector max_x    = hvx_vec_splat_f32(18.0f);
     const HVX_Vector min_x    = hvx_vec_splat_f32(-85.0f);
@@ -3912,8 +3944,12 @@ static inline void hvx_vec_swiglu_f32_x2_exact(
     const HVX_Vector f0_sf = Q6_Vsf_equals_Vqf32(f0);
     const HVX_Vector f1_sf = Q6_Vsf_equals_Vqf32(f1);
 
-    HVX_Vector p0 = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(f0_sf, v_c4), v_c3);
-    HVX_Vector p1 = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(f1_sf, v_c4), v_c3);
+    // A standalone F32 GLU keeps the first polynomial product in QF32.
+    const HVX_Vector c4_qf = Q6_Vqf32_vadd_VsfVsf(v_c4, v_zero);
+    HVX_Vector p0 = match_glu ? Q6_Vqf32_vmpy_Vqf32Vqf32(f0, c4_qf) : Q6_Vqf32_vmpy_VsfVsf(f0_sf, v_c4);
+    HVX_Vector p1 = match_glu ? Q6_Vqf32_vmpy_Vqf32Vqf32(f1, c4_qf) : Q6_Vqf32_vmpy_VsfVsf(f1_sf, v_c4);
+    p0            = Q6_Vqf32_vadd_Vqf32Vsf(p0, v_c3);
+    p1            = Q6_Vqf32_vadd_Vqf32Vsf(p1, v_c3);
     p0            = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_Vqf32Vqf32(p0, f0), v_c2);
     p1            = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_Vqf32Vqf32(p1, f1), v_c2);
     p0            = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_Vqf32Vqf32(p0, f0), v_c1);
@@ -3936,11 +3972,23 @@ static inline void hvx_vec_swiglu_f32_x2_exact(
 
     const HVX_Vector sig0  = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VsfVsf(g0, min_x), Q6_Vsf_equals_Vqf32(r0), v_zero);
     const HVX_Vector sig1  = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VsfVsf(g1, min_x), Q6_Vsf_equals_Vqf32(r1), v_zero);
+    if (match_glu) {
+        // Preserve (gate * up) * sigmoid(gate) without an intervening
+        // conversion to IEEE single precision, as in glu-ops.c.
+        const HVX_Vector gu0 = Q6_Vqf32_vmpy_VsfVsf(g0, u0);
+        const HVX_Vector gu1 = Q6_Vqf32_vmpy_VsfVsf(g1, u1);
+        const HVX_Vector y0 = Q6_Vqf32_vmpy_Vqf32Vqf32(gu0, Q6_Vqf32_vadd_VsfVsf(sig0, v_zero));
+        const HVX_Vector y1 = Q6_Vqf32_vmpy_Vqf32Vqf32(gu1, Q6_Vqf32_vadd_VsfVsf(sig1, v_zero));
+        *out0 = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VsfVsf(g0, min_x), Q6_Vsf_equals_Vqf32(y0), v_zero);
+        *out1 = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VsfVsf(g1, min_x), Q6_Vsf_equals_Vqf32(y1), v_zero);
+        return;
+    }
     const HVX_Vector silu0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(g0, sig0));
     const HVX_Vector silu1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(g1, sig1));
     *out0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(silu0, u0));
     *out1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(silu1, u1));
 #else
+    (void) match_glu;
     const HVX_Vector v_max_exp = hvx_vec_splat_f32(87.0f);
     const HVX_Vector v_min_exp = hvx_vec_splat_f32(-87.0f);
     const HVX_Vector v_one     = hvx_vec_splat_f32(1.0f);
@@ -4006,6 +4054,12 @@ static inline void hvx_vec_swiglu_f32_x2_exact(
     *out0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(silu0, u0));
     *out1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(silu1, u1));
 #endif
+}
+
+static inline void hvx_vec_swiglu_f32_x2_exact(
+        HVX_Vector g0, HVX_Vector u0, HVX_Vector g1, HVX_Vector u1,
+        HVX_Vector * out0, HVX_Vector * out1) {
+    hvx_vec_swiglu_f32_x2_impl(g0, u0, g1, u1, out0, out1, false);
 }
 
 // Compute SwiGLU directly on HMX FP16 output tiles in VTCM:

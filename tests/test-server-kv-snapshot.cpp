@@ -28,10 +28,14 @@
 #include "llama.h"
 #include "server-context.h"
 
+#include "../ggml/src/ggml-backend-impl.h"
 #include "../src/llama-arch.h"
 #include "../src/llama-ext.h"
+#include "../src/llama-kv-snapshot-store.h"
+#include "../src/llama-model.h"
 #include "../src/llama-model-saver.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -481,11 +485,94 @@ std::vector<llama_token> concat_tokens(const std::vector<llama_token> & a, const
     return out;
 }
 
+const char * mock_htp_policy = "default";
+
+// Exercise -ngl 0 with per-tensor HTP placement without allocating a DSP or
+// scheduling any work on the mock device. This model is never used for inference.
+void check_htp_placement(const std::string & path, ggml_backend_reg_t reg) {
+    uint32_t count = 1;
+    ggml_backend_device dev = {};
+    dev.reg = reg;
+    dev.context = &count;
+    dev.iface.get_name = [](ggml_backend_dev_t) { return "HTP0"; };
+    ggml_backend_buffer_type buft = {};
+    buft.device = &dev;
+    ggml_backend_buffer buffer = {};
+    buffer.buft = &buft;
+    ggml_tensor weight = {};
+    weight.type = GGML_TYPE_IQ3_NL_G16;
+    weight.buffer = &buffer;
+
+    const llama_model_tensor_buft_override overrides[] = { { "^blk", ggml_backend_cpu_buffer_type() }, {} };
+    auto mp = llama_model_default_params();
+    mp.n_gpu_layers = 0;
+    mp.tensor_buft_overrides = overrides;
+    llama_model_ptr model(llama_model_load_from_file(path.c_str(), mp));
+    REQUIRE(model != nullptr, "load placement fixture");
+    auto cp = llama_context_default_params();
+    cp.n_ctx = 512;
+    cp.n_batch = cp.n_ubatch = 128;
+    llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+    REQUIRE(ctx != nullptr, "init placement fixture");
+    const auto key = [&] {
+        return llama_kv_snapshot_store::make_spec(ctx.get(), "placement", GGML_TYPE_F16, GGML_TYPE_F16).model_fingerprint;
+    };
+    const auto cpu = key();
+    CHECK(llama_kv_snapshot_store::backend_suffix(ctx.get()).empty());
+    auto & weights = model->tensors_by_name;
+    weights.emplace_back("blk.0.attn_q.weight", &weight);
+    const auto single = key();
+    CHECK(single != cpu);
+    mock_htp_policy = "unfused";
+    CHECK(key() != single);
+    mock_htp_policy = "default";
+    CHECK(key() == single);
+    count = 2;
+    CHECK(key() != single);
+    count = 1;
+    weights.emplace_back("blk.0.attn_k.weight", &weight);
+    const auto both = key();
+    CHECK(both != single);
+    std::iter_swap(weights.end() - 1, weights.end() - 2);
+    CHECK(key() == both);
+    weights.pop_back();
+    CHECK(key() != single);
+    buft.iface.is_host = [](ggml_backend_buffer_type_t) { return true; };
+    CHECK(key() == cpu);
+    weights.pop_back();
+}
+
 } // namespace
 
 int main() {
     ggml_backend_load_all();
     llama_backend_init();
+
+    // Android can register an INT-enabled HTP backend and then select CPU.
+    // Reproduce that on hosts without the DSP library or any HTP devices.
+    const bool mock_htp = !ggml_backend_reg_by_name("HTP");
+    if (mock_htp) {
+        static ggml_backend_reg htp = {};
+        htp.api_version = GGML_BACKEND_API_VERSION;
+        htp.iface.get_name = [](ggml_backend_reg_t) { return "HTP"; };
+        htp.iface.get_device_count = [](ggml_backend_reg_t) -> size_t { return 0; };
+        htp.iface.get_device = [](ggml_backend_reg_t, size_t) -> ggml_backend_dev_t { return nullptr; };
+        htp.iface.get_proc_address = [](ggml_backend_reg_t, const char * name) -> void * {
+            if (std::strcmp(name, "ggml_backend_hexagon_get_int_hmx_config") == 0) {
+                return reinterpret_cast<void *>(+[](ggml_backend_reg_t) -> uint32_t { return 1; });
+            }
+            if (std::strcmp(name, "ggml_backend_hexagon_get_int_hmx_policy") == 0) {
+                return reinterpret_cast<void *>(+[](ggml_backend_reg_t) { return mock_htp_policy; });
+            }
+            if (std::strcmp(name, "ggml_backend_hexagon_get_mdev_count") == 0) {
+                return reinterpret_cast<void *>(+[](ggml_backend_dev_t dev) {
+                    return *static_cast<const uint32_t *>(dev->context);
+                });
+            }
+            return nullptr;
+        };
+        ggml_backend_register(&htp);
+    }
 
     temp_dir_guard tmp("e2e");
     const std::string qwen4_gguf = write_synthetic_qwen4_hybrid_gguf(
@@ -508,6 +595,9 @@ int main() {
     constexpr int kPredict = 8;
 
     try {
+        if (mock_htp) {
+            check_htp_placement(qwen4_gguf, ggml_backend_reg_by_name("HTP"));
+        }
         // ── Baseline reference (no snapshot store) ───────────────────────────
         llama_tokens ref_q2_tokens;
         llama_tokens ref_doc2_q2_tokens;
@@ -520,6 +610,8 @@ int main() {
                 "-b", "128", "-ub", "128", "-fa", "on",
                 "--no-warmup", "-ngl", "0", "-t", "1",
             }), "reference server start failed");
+            REQUIRE(llama_kv_snapshot_store::backend_suffix(ref_srv.ctx.get_llama_context()).empty(),
+                    "CPU prefill must not inherit the registered HTP snapshot key");
 
             const auto r1 = run_completion(ref_srv.ctx, doc_plus_q2, kPredict, /*cache_prompt=*/false);
             const auto r2 = run_completion(ref_srv.ctx, doc2_plus_q2, kPredict, /*cache_prompt=*/false);

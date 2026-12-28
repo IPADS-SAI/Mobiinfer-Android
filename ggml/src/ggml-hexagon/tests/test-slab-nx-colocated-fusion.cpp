@@ -259,6 +259,9 @@ static void test_k4_preserves_legacy(const ggml_hexagon_session * sess) {
     htp_opnode prev = make_slab_n_op(&d0, ga, &x, &ids, sess, 0);
     htp_opnode cur  = make_slab_n_op(&d1, gb, &x, &ids, sess, 0);
 
+    auto mixed                                              = prev;
+    mixed.kparams<htp_mm_kernel_params>()->w8a8_group_tiles = 64;
+    CHECK(!htp_fusion_try_fuse(sess, mixed, cur), "K=4 rejects a mismatched integer mode");
     CHECK(htp_fusion_try_fuse(sess, prev, cur), "K=4 disjoint still fuses");
     CHECK(prev.opcode == HTP_OP_MUL_MAT_ID_SLAB_NX, "K=4 opcode SLAB_NX");
     CHECK(prev.params[15] == HTP_MM_VARIANT_NONE, "K=4 keeps legacy HTP_MM_VARIANT_NONE");
@@ -332,10 +335,259 @@ static void test_k8_negative_guards(const ggml_hexagon_session * sess) {
     });
 }
 
+static void test_routed_swiglu(const ggml_hexagon_session * sess, ggml_type type) {
+    const auto saved_fusion = opt_opfusion;
+    opt_opfusion            = 1;
+    auto w0                 = make_tensor(type, 2048, 512, 256, (void *) 0x10000000, nullptr, HTP_TENSOR_TILED);
+    auto w1                 = make_tensor(type, 2048, 512, 256, (void *) 0x20000000, nullptr, HTP_TENSOR_TILED);
+    auto x                  = make_tensor(GGML_TYPE_F32, 2048, 1, 4096, (void *) 0x30000000, nullptr, 0);
+    auto ids                = make_tensor(GGML_TYPE_I32, 8, 4096, 1, (void *) 0x40000000, nullptr, 0);
+    const auto private_flags = HTP_TENSOR_FUSEABLE | HTP_TENSOR_HOST_PINNABLE;
+    auto g   = make_tensor(GGML_TYPE_F32, 512, 8, 4096, (void *) 0x50000000, nullptr, private_flags);
+    auto u   = make_tensor(GGML_TYPE_F32, 512, 8, 4096, (void *) 0x60000000, nullptr, private_flags);
+    auto y   = make_tensor(GGML_TYPE_F32, 512, 8, 4096, (void *) 0x70000000, nullptr, 0);
+    y.op     = GGML_OP_GLU;
+    y.src[0] = &g;
+    y.src[1] = &u;
+    htp_opnode sw, nx;
+    sw.node    = &y;
+    sw.opcode  = HTP_OP_GLU_SWIGLU;
+    sw.inputs  = { &g, &u };
+    sw.outputs = { &y };
+    nx.opcode  = HTP_OP_MUL_MAT_ID_NX;
+    nx.inputs  = { &w0, &w1, &x, &ids };
+    nx.outputs = { &g, &u };
+    htp_mm_kernel_params kp{};
+    kp.n_hmx            = 1;
+    kp.n_hvx            = sess->n_hvx;
+    kp.n_weights        = 2;
+    kp.m_chunk          = 64;
+    kp.n_chunk          = 512;
+    kp.w8a8_group_tiles = 64;
+    nx.set_kparams(kp);
+
+    auto try_glu = [&](bool allow, const char * name) {
+        htp_opnode test    = nx;
+        const bool matched = htp_fusion_try_fuse_nx_swiglu(sess, test, sw);
+        CHECK(matched == allow, "%s: match", name);
+        if (matched) {
+            CHECK(test.inputs.size() == 4 && test.inputs[0] == &w0 && test.inputs[1] == &w1 && test.inputs[2] == &x &&
+                      test.inputs[3] == &ids && test.outputs.size() == 2 && test.outputs[1] != &y &&
+                      !htp_tensors_overlap(test.outputs[1], &y) && test.outputs[0] == &y &&
+                      test.params[15] == HTP_MM_VARIANT_NX_SWIGLU,
+                  "%s: layout", name);
+        } else {
+            CHECK(test.inputs.size() == 4 && test.inputs[0] == nx.inputs[0] && test.outputs.size() == 2 &&
+                      test.params[15] == nx.params[15],
+                  "%s: preserved unfused nodes", name);
+        }
+    };
+    try_glu(true, "routed SwiGLU");
+    for (int i : { 0, 1 }) {
+        auto * projection = y.src[i];
+        for (auto op : { GGML_OP_RESHAPE, GGML_OP_VIEW }) {
+            auto alias     = *projection;
+            alias.op       = op;
+            alias.src[0]   = projection;
+            alias.view_src = projection;
+            y.src[i]       = &alias;
+            sw.inputs[i]   = &alias;
+            try_glu(false, "indirect SwiGLU input");
+            alias.flags |= GGML_TENSOR_FLAG_OUTPUT;
+            try_glu(false, "public SwiGLU view");
+            y.src[i]     = projection;
+            sw.inputs[i] = projection;
+        }
+        ggml_hexagon_tensor_clear_flags(projection, HTP_TENSOR_HOST_PINNABLE);
+        try_glu(false, "non-private projection");
+        ggml_hexagon_tensor_set_flags(projection, HTP_TENSOR_HOST_PINNABLE);
+    }
+    const auto stride = x.nb[1];
+    x.nb[1]           = sizeof(float);
+    CHECK(ggml_is_contiguous(&x), "singleton view is contiguous");
+    try_glu(false, "unaligned singleton activation stride");
+    x.nb[1] = stride;
+    try_glu(true, "restored direct input");
+    opt_opfusion = HTP_FUSE_MUL_MAT_ID_NX;
+    try_glu(false, "SwiGLU fusion disabled");
+    opt_opfusion = HTP_FUSE_SWIGLU_MUL_MAT_ID;
+    try_glu(false, "routed NX fusion disabled");
+    opt_opfusion = 1;
+    ids.ne[2]    = 2;
+    try_glu(false, "batched route tensor");
+    ids.ne[2] = 1;
+    w1.nb[1] += 128;
+    try_glu(false, "unexpected weight stride");
+    w1.nb[1] -= 128;
+    std::swap(nx.inputs[0], nx.inputs[1]);
+    std::swap(nx.outputs[0], nx.outputs[1]);
+    try_glu(true, "up before gate");
+    nx.params[0] = 1;
+    try_glu(false, "split prefill must preserve missing slots");
+    nx.params[0] = 0;
+    for (int tiles : { 0, 32, 128 }) {
+        nx.kparams<htp_mm_kernel_params>()->w8a8_group_tiles = tiles;
+        try_glu(tiles == 128, "single K group");
+    }
+    auto data = y.data;
+    y.data    = x.data;
+    try_glu(true, "activation overlap with a full A8 cache");
+    auto g_data = g.data;
+    auto u_data = u.data;
+    g.data      = x.data;
+    try_glu(true, "stage in the other projection");
+    u.data = x.data;
+    try_glu(false, "no independent scratch");
+    g.data = g_data;
+    u.data = u_data;
+    y.data = ids.data;
+    try_glu(false, "route overlap");
+    y.data     = data;
+    auto flags = u.extra;
+    u.extra    = nullptr;
+    try_glu(false, "shared up");
+    u.extra       = flags;
+    auto old_arch = opt_arch;
+    opt_arch      = 75;
+    try_glu(false, "old architecture");
+    opt_arch        = old_arch;
+    auto small      = *sess;
+    small.vtcm_size = 3 * 1024 * 1024;
+    sess            = &small;
+    try_glu(false, "VTCM capacity");
+    for (int n : { 2047, 2048, 2049, 3072, 4096, 4097 }) {
+        CHECK(htp_mm_w8_expert_swiglu(type, 2048, 512, n, 8, 64) == (n >= 2048 && n <= 4096), "routed batch %d", n);
+    }
+    opt_opfusion = saved_fusion;
+}
+
+static void test_int_hmx_slot_count(const ggml_hexagon_session * sess) {
+    g_slab_meta.clear();
+    auto w = make_tensor(GGML_TYPE_IQ3_NL_G16, 1536, 512, 8, (void *) 0x10000000ULL, nullptr, HTP_TENSOR_TILED);
+    auto x = make_tensor(GGML_TYPE_F32, 1536, 1, 1024, (void *) 0x20000000ULL, nullptr, 0);
+    auto ids = make_tensor(GGML_TYPE_I32, 2, 1024, 1, (void *) 0x30000000ULL, nullptr, 0);
+    auto y = make_tensor(GGML_TYPE_F32, 512, 2, 1024, (void *) 0x40000000ULL, nullptr, 0);
+    y.op = GGML_OP_MUL_MAT_ID;
+    y.src[0] = &w;
+    y.src[1] = &x;
+    y.src[2] = &ids;
+    const auto saved = opt_int_hmx;
+    opt_int_hmx.group_tiles = 64;
+    opt_int_hmx.projections = ggml_hexagon_int_hmx_config::scope::experts;
+    opt_int_hmx.automatic = true;
+
+    auto check_int = [&](bool expect, const char * label) {
+        htp_mm_kernel_params kp {};
+        CHECK(htp_kparams_solve_mmidnx(sess, &w, &x, &y, 2, &kp) && kp.n_hmx, "%s HMX plan", label);
+        CHECK((kp.w8a8_group_tiles != 0) == expect, "%s integer selection", label);
+    };
+    check_int(true, "eight local experts");
+    auto w1         = w;
+    auto z          = y;
+    w1.data         = (void *) 0x50000000ULL;
+    z.data          = (void *) 0x60000000ULL;
+    z.src[0]        = &w1;
+    auto projection = [&](ggml_tensor & out, ggml_prec prec) {
+        out.op_params[3] = prec;
+        htp_opnode op;
+        op.node    = &out;
+        op.opcode  = HTP_OP_MUL_MAT_ID;
+        op.inputs  = { out.src[0], &x, &ids };
+        op.outputs = { &out };
+        htp_mm_kernel_params kp{};
+        CHECK(htp_kparams_solve_mmidnx(sess, out.src[0], &x, &out, 1, &kp), "individual expert plan");
+        op.set_kparams(kp);
+        return op;
+    };
+    auto gate = projection(y, GGML_PREC_DEFAULT);
+    auto up   = projection(z, GGML_PREC_F32);
+    CHECK(!htp_fusion_try_fuse(sess, gate, up), "preserve up precision");
+    CHECK(!htp_fusion_try_fuse(sess, up, gate), "preserve gate precision");
+    up                                            = projection(z, GGML_PREC_DEFAULT);
+    up.kparams<htp_mm_kernel_params>()->w8a8_fwht = 1;
+    CHECK(!htp_fusion_try_fuse(sess, gate, up), "reject different transforms");
+    up.kparams<htp_mm_kernel_params>()->w8a8_fwht = 0;
+    CHECK(htp_fusion_try_fuse(sess, gate, up) && gate.kparams<htp_mm_kernel_params>()->w8a8_group_tiles == 64,
+          "fuse matching integer expert plans");
+    y.op_params[0] = 1;
+    check_int(true, "split prefill preserves skipped rows");
+    y.op_params[3] = GGML_PREC_F32;
+    check_int(false, "routed precision override");
+    y.op_params[3] = GGML_PREC_DEFAULT;
+    auto & meta = g_slab_meta[&w];
+    meta.n_local0 = 8;
+    meta.n_slots = 16;
+    check_int(true, "two slabs at the top-2 limit");
+    meta.n_slots = 64;
+    check_int(false, "slabs exceed top-2 limit");
+    meta.chunk_routes = &ids;
+    check_int(false, "routed chunks exceed top-2 limit");
+    meta.n_slots = 8;
+    meta.registry_slots = 64;
+    check_int(false, "registry exceeds top-2 limit");
+    opt_int_hmx.automatic = false;
+    check_int(true, "fixed group override with registry");
+    opt_int_hmx = saved;
+    g_slab_meta.clear();
+}
+
+static void test_half_down_plan(const ggml_hexagon_session * sess, ggml_type type) {
+    g_slab_meta.clear();
+    const auto saved        = opt_int_hmx;
+    const bool old_pipe     = opt_moe_hmx_pipeline;
+    opt_int_hmx.group_tiles = 64;
+    opt_int_hmx.projections = ggml_hexagon_int_hmx_config::scope::experts;
+    opt_int_hmx.automatic   = true;
+    auto w                  = make_tensor(type, 512, 2048, 256, (void *) 0x10000000ULL, nullptr, HTP_TENSOR_TILED);
+    auto x                  = make_tensor(GGML_TYPE_F32, 512, 8, 4096, (void *) 0x20000000ULL, nullptr, 0);
+    auto ids                = make_tensor(GGML_TYPE_I32, 8, 4096, 1, (void *) 0x30000000ULL, nullptr, 0);
+    auto y                  = make_tensor(GGML_TYPE_F32, 2048, 8, 4096, (void *) 0x40000000ULL, nullptr, 0);
+    y.op                    = GGML_OP_MUL_MAT_ID;
+    y.src[0]                = &w;
+    y.src[1]                = &x;
+    y.src[2]                = &ids;
+    auto plan               = [&](bool expect, const char * label) {
+        htp_mm_kernel_params kp{};
+        CHECK(htp_kparams_solve_mmidnx(sess, &w, &x, &y, 1, &kp) && kp.n_hmx, "%s HMX down", label);
+        CHECK((kp.moe_f16_down == 1) == expect, "%s half edge enabled=%d", label, (int) kp.moe_f16_down);
+        CHECK(!kp.moe_f16_down || !kp.w8a8_group_tiles, "%s does not compress integer results", label);
+    };
+    for (int t : { 511, 512, 1024, 2048, 4095, 4097, 4096 }) {
+        x.ne[2] = ids.ne[1] = y.ne[2] = t;
+        plan(t >= 512 && t <= 4096, "batch size");
+    }
+    y.op_params[0] = 1;
+    plan(false, "split read-modify-write");
+    y.op_params[0] = 0;
+    y.op_params[3] = GGML_PREC_F32;
+    plan(false, "precision override");
+    y.op_params[3]       = GGML_PREC_DEFAULT;
+    opt_moe_hmx_pipeline = false;
+    plan(false, "no pipeline");
+    opt_moe_hmx_pipeline  = true;
+    opt_int_hmx.automatic = false;
+    plan(false, "fixed integer override");
+    opt_int_hmx.automatic   = true;
+    opt_int_hmx.projections = ggml_hexagon_int_hmx_config::scope::dense;
+    plan(false, "dense only");
+    opt_int_hmx.projections = ggml_hexagon_int_hmx_config::scope::both;
+    plan(true, "full integer scope");
+    opt_int_hmx.group_tiles = 0;
+    plan(false, "integer off");
+    opt_moe_hmx_pipeline = old_pipe;
+    opt_int_hmx          = saved;
+}
+
 int main() {
     const ggml_hexagon_session sess_v79 { "HTP0-v79", 6, 1, 8u * 1024u * 1024u };
     const ggml_hexagon_session sess_v85 { "HTP0-v85", 8, 1, 12u * 1024u * 1024u };
 
+    test_routed_swiglu(&sess_v79, GGML_TYPE_IQ3_NL_G16);
+    test_routed_swiglu(&sess_v85, GGML_TYPE_IQ2_NL_G16);
+    test_half_down_plan(&sess_v79, GGML_TYPE_IQ3_NL_G16);
+    test_half_down_plan(&sess_v85, GGML_TYPE_IQ2_NL_G16);
+    test_int_hmx_slot_count(&sess_v79);
+    test_int_hmx_slot_count(&sess_v85);
     test_k8_colocated_positive(&sess_v79, GGML_TYPE_Q2_K, false, 2048, 512, 1,  0xE0u, false, 0, "v79 Q2_K B=1");
     test_k8_colocated_positive(&sess_v79, GGML_TYPE_Q2_K, false, 2048, 512, 6,  0xC0u, false, 1, "v79 Q2_K B=6 split");
     test_k8_colocated_positive(&sess_v79, GGML_TYPE_Q3_K, true,  2048, 512, 6,  0x80u, true,  1, "v79 Q3_K_COMPACT B=6 neg");

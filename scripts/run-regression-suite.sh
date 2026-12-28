@@ -53,6 +53,7 @@ HEXAGON_HOST_TEST_SCRIPTS=(
     ggml/src/ggml-hexagon/tests/run-top-k-mask-fusion-test.sh
     ggml/src/ggml-hexagon/tests/run-wide-chunk-routes-test.sh
     ggml/src/ggml-hexagon/tests/run-wire-contract-test.sh
+    ggml/src/ggml-hexagon/tests/run-work-queue-test.sh
 )
 
 # Pure-host Android C++ header unit test scripts (no Android NDK or device required).

@@ -244,6 +244,7 @@ struct MoeRuntime::Impl {
     uint64_t draft_file_size = 0;
     int64_t draft_file_mtime_ns = 0;
     bool kvsnap_fresh_conversation = true;
+    std::string kvsnap_backend_suffix;
     std::string kvsnap_preloaded_key;
     std::string kvsnap_preloaded_prefix;
     uint64_t kvsnap_preloaded_ext_seq = 0;
@@ -385,6 +386,7 @@ struct MoeRuntime::Impl {
             }
         }
 
+        spec_sig.append(kvsnap_backend_suffix);
         mobiinfer::KvSnapFingerprint fp{};
         fp.model_path = params.model.path;
         fp.model_size = model_file_size;

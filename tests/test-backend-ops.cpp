@@ -6963,6 +6963,41 @@ struct test_fill : public test_case {
     }
 };
 
+// Reusing a recurrent slot must discard every value left by the previous sequence.
+struct test_fill_recurrent_state : public test_case {
+    const bool reset;
+    ggml_tensor * states = nullptr;
+    ggml_tensor * slots  = nullptr;
+
+    explicit test_fill_recurrent_state(bool reset) : reset(reset) {}
+
+    std::string vars() override { return reset ? "inplace=1,nonfinite=1" : "inplace=1,empty=1"; }
+
+    // Read all slots after FILL, including the neighbors outside the view.
+    bool run_whole_graph() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return { slots }; }
+
+    double max_nmse_err() override { return 0.0; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        states = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 128 * 128 * 32, 3);
+        slots  = ggml_reshape_2d(ctx, states, states->ne[0], states->ne[1]);
+        auto * row = ggml_view_1d(ctx, slots, reset ? states->ne[0] : 0, reset ? states->nb[1] : 0);
+        return ggml_fill_inplace(ctx, row, 0.0f);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_case::initialize_tensors(ctx);
+        if (!reset) {
+            return;
+        }
+        std::vector<float> stale(states->ne[0], NAN);
+        stale.front() = -INFINITY;
+        stale.back()  = INFINITY;
+        ggml_backend_tensor_set(states, stale.data(), states->nb[1], stale.size() * sizeof(float));
+    }
+};
+
 // GGML_OP_SOLVE_TRI
 struct test_solve_tri : public test_case {
     const ggml_type              type;
@@ -8597,6 +8632,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 16, 32, 32, { 1,  1}, {1, 1}, {0, 1, 2, 3}, 64, 3));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 64, 77, 77, {12,1}, {1,1}));
 
+    // G16 and nonlinear tiled prefill, including a partial 64-row activation tile.
+    for (ggml_type type : {GGML_TYPE_IQ2_NL_G16, GGML_TYPE_IQ3_NL_G16, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ5_NL_G16}) {
+        test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 128, 65, 576, {1,1}, {1,1}));
+        test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 2, 2, true, 128, 65, 576));
+    }
+
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, 576, 512, 576, {1,1}, {1,1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, 1, 2048, 8192, {1,  1}, {1, 1}));
     for (ggml_type type_a : all_types) {
@@ -9191,6 +9232,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_tri(GGML_TRI_TYPE_UPPER_DIAG));
 
     test_cases.emplace_back(new test_fill(0.0f));
+    test_cases.emplace_back(new test_fill_recurrent_state(true));
+    test_cases.emplace_back(new test_fill_recurrent_state(false));
     test_cases.emplace_back(new test_fill(2.0f, GGML_TYPE_F32, { 303, 207, 11, 3 }));
     test_cases.emplace_back(new test_fill(-152.0f, GGML_TYPE_F32, { 800, 600, 4, 4 }));
     test_cases.emplace_back(new test_fill(3.5f, GGML_TYPE_F32, { 2048, 512, 2, 2 }));

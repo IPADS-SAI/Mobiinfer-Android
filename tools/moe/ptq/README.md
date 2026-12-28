@@ -80,7 +80,7 @@ For ultra-compact 2.5-bit routed experts, replace `iq3_nl_g16` on the last
 |---|---|
 | `hessian_dump.cpp` | Captures per-layer input activations `X_L*.fp16`, routing IDs `ids_L*.i16`, per-expert FP64 down-projection Hessians `H_down_L*.f32`, and SwiGLU activation statistics from an F16 GGUF. |
 | `ptq_calibrate.py` | Runs **SwiGLU-AWQ** + **MoE-Regularized GPU-GPTQ** (`--damp 0.25 --tau-in 4096`) and patches the 120 routed expert tensors in-place into a copy of the base GGUF. |
-| `cd_polish_calibrate.py` | Runs **SwiGLU-AWQ + MoE-Reg GPTQ + Exact Full-Hessian Discrete Coordinate Descent (`Exact-CD`)** (5 alternating codebook + UE5M3 scale sweeps) for `IQ2_NL_G16` and `IQ3_NL_G16`. |
+| `cd_polish_calibrate.py` | Runs **SwiGLU-AWQ + MoE-Reg GPTQ + Exact Full-Hessian Discrete Coordinate Descent (`Exact-CD`)** (5 alternating codebook + UE5M3 scale sweeps) for `IQ2_NL_G16`, `IQ3_NL_G16` and layer-wise Mix23. |
 | `fused_ptq_kernels.py` | CuPy NVRTC fused CUDA C++ kernels (`quantize_blocks_weighted_cuda`, `gptq_quantize_batch_cuda`, `exact_cd_polish_cuda`) with zero external `nvcc` dependency. |
 | `nl_packers.py` | Bit-exact CPU NumPy and GPU PyTorch packers/unpackers/dequantizers for `IQ2_NL`, `IQ2_NL_G16`, and `IQ3_NL_G16`. |
 | `gguf_io.py` | Pure-Python GGUF v2/v3 header parser and byte-size validator for in-place expert patching. |
@@ -212,3 +212,89 @@ No GPU or PyTorch installation is required to verify the packers and GGUF parser
 ```sh
 python3 -B -m unittest discover -s tools/moe/ptq -p 'test_*.py' -v
 ```
+
+## Optional W8A8-aware expert calibration
+
+Both `ptq_calibrate.py` and `cd_polish_calibrate.py` accept `--int-hmx auto`
+to refine Qwen4 routed gate and up projections. Down projections retain
+their base PTQ result. An explicit group size (`256`, `512`, `1024`, `2048`
+or `4096`) refines all three projections. Add `--int-hmx-fwht` for signed
+FWHT-32. Match these settings at
+[inference](../../../docs/gguf-hexagon-conversion-guide.md#experimental-integer-hmx-prefill)
+and set `GGML_HEXAGON_INT_HMX_MOE=1` or `only`.
+
+Choose the expert format of the **base** GGUF. Both scripts support
+`iq2_nl_g16`, `iq3_nl_g16` and `mix23`. The first script also supports
+`iq4_nl` and `iq5_nl_g16`. With `--fmt mix23` the base GGUF determines which
+layers use HQ2 or HQ3. Gate, up and down must use the same format within
+each layer. For example, run Exact-CD with W8A8 replay as follows.
+
+```sh
+python3 tools/moe/ptq/cd_polish_calibrate.py \
+    --fmt mix23 --int-hmx auto \
+    --base-gguf /path/to/model-mix23.gguf \
+    --f16-gguf /path/to/model-f16.gguf \
+    --hess-dir /path/to/hessians \
+    --out-gguf /path/to/model-mix23-cd-w8a8.gguf --gpus 0
+```
+
+The output directory needs space for the staged GGUF and the temporary
+expert tensors. The tool checks input dimensions and patch sizes and replaces
+the output GGUF only after all expert tensors have been written. Use Step 5
+to rebuild the device bundle from that output.
+
+For new calibration captures, append `--all-rows` to the `hessian_dump`
+command in Step 2. By default the last layer can see just one output row per
+sequence. The flag requests logits at every position so every layer sees the
+full calibration input. This increases memory usage. Reduce `n_seq` if needed.
+The capture records the first and last layer token counts in `meta.json`.
+
+After base PTQ, the pass replays up to 128 routed samples per expert. A
+candidate scale must reduce simulated W8A8 squared error for its output
+channel without increasing either the ordinary dequantized error on those
+samples or the Hessian-weighted error. Experts without samples retain their
+base PTQ result. The output keeps the original HQ layout. Inspect
+`int_hmx_coverage` and the per-layer `int_hmx_replay` fields in
+`<output.gguf>.ptq_stats.json` for sample counts, changed output channels
+and replay error. The simulator approximates DSP arithmetic. Validate on
+held-out data and the target device before deploying.
+
+Omit both INT HMX flags to skip the pass. The replay tests use CPU PyTorch
+and run with the unit test command above. They are skipped if PyTorch is
+unavailable.
+
+## Optional W8A8-aware dense calibration
+
+Use the F16 model and its matching HQ GGUF. First capture a bounded number
+of evenly spaced F32 input rows per dense projection. Use a new file for the
+samples. The example processes up to eight 512-token chunks in one sequence
+at a time and keeps 256 rows per projection.
+
+```sh
+./build/bin/hessian_dump model-f16.gguf calibration.txt inputs.gguf \
+    8 512 1 --dense-rows 256
+python3 tools/moe/ptq/dense_calibrate.py \
+    --base-gguf model-hq.gguf --f16-gguf model-f16.gguf \
+    --samples inputs.gguf --out-gguf model-hq-int.gguf \
+    --int-hmx auto --device cuda > dense-report.json
+```
+
+The capture requests all output rows, which increases memory use. Lower
+the chunk length or sequence count if needed. Keep at least as many input
+tokens as requested rows. Use a separate corpus to check model quality.
+
+The patcher accepts HQ2, HQ3 and HQ5 with 16 weights per block and
+`IQ4_NL` with 32. It copies the GGUF and rewrites eligible 2D
+`blk.*.weight` tensors, leaving embeddings, output weights and routed
+expert tensors unchanged. It requires a matching matrix of samples for
+every selected projection. Missing inputs, inconsistent shapes and
+invalid scales abort the patch before publication.
+
+Use `--device cpu` for CPU replay. Select `--int-hmx auto` to match
+automatic dense shape selection or specify the same fixed group size as
+the runtime. Add `--int-hmx-fwht` when evaluating with signed FWHT-32.
+The resulting GGUF can also run with integer HMX disabled.
+The report gives simulated squared error before and after refinement
+and the number of channels changed for each tensor. These measurements
+describe the calibration rows. Check perplexity, logits and prefill
+throughput on the target device with the intended runtime settings.

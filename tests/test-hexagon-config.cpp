@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <map>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -43,12 +44,112 @@ bool has_warning_substr(const std::vector<std::string> & warnings, const char * 
     return false;
 }
 
+void test_int_hmx() {
+    using hmx_config = ggml_hexagon_int_hmx_config;
+    CHECK(!hmx_config::auto_experts(511, 8, 256), "Too few rows for top-8");
+    CHECK(hmx_config::auto_experts(512, 8, 64), "Top-8 can share the activation cache");
+    CHECK(!hmx_config::auto_experts(512, 8, 256), "Too few tokens per expert");
+    CHECK(!hmx_config::auto_experts(2047, 8, 256), "Top-8 below one full tile per expert");
+    CHECK(hmx_config::auto_experts(2048, 8, 256), "Top-8 reaches one full tile per expert");
+    CHECK(!hmx_config::auto_experts(2048, 8, 257), "Count the last partial group of experts");
+    CHECK(!hmx_config::auto_experts(4096, 0, 256), "Reject missing routes");
+    CHECK(!hmx_config::auto_experts(4096, 8, 0), "Reject missing experts");
+    CHECK(!hmx_config::auto_experts(512, 4, 16), "Too few rows for top-4");
+    CHECK(!hmx_config::auto_experts(1024, 4, 256), "Sparse top-4 stays on FP16");
+    CHECK(hmx_config::auto_experts(4096, 4, 256), "Large top-4 prefill");
+    CHECK(!hmx_config::auto_experts(1024, 2, 64), "Sparse top-2 stays on FP16");
+    CHECK(hmx_config::auto_experts(1024, 2, 16), "Small expert set with long top-2 prefill");
+    CHECK(!hmx_config::auto_experts(2048, 1, 16), "One route cannot reuse A8 rows");
+    for (const auto & entry : std::map<std::string, int>{{"0", 0}, {"1", 64}, {"256", 8}, {"512", 16},
+                                                      {"1024", 32}, {"2048", 64}, {"4096", 128}, {"auto", 64}, {"512bad", 0}, {"32", 0}}) {
+        const EnvMap env = {{"GGML_HEXAGON_INT_HMX", entry.first}, {"GGML_HEXAGON_INT_HMX_FWHT", "1"},
+                            {"GGML_HEXAGON_INT_HMX_MOE", "1"}};
+        const auto cfg = ggml_hexagon_config_parse(81, make_lookup(env), false);
+        const auto & hmx = cfg.int_hmx;
+        CHECK(hmx.group_tiles == entry.second, "INT HMX group %s", entry.first.c_str());
+        CHECK(hmx.automatic == (entry.first == "auto"), "INT HMX auto %s", entry.first.c_str());
+        CHECK(hmx.fwht, "FWHT enabled");
+        CHECK(hmx.enabled(true) == (entry.second != 0), "Expert INT HMX requires a valid group");
+        CHECK(hmx.enabled(false) == (entry.second != 0), "Dense INT HMX requires a valid group");
+        CHECK((hmx.snapshot_id() != 0) == (entry.second != 0), "Only active modes change the snapshot key");
+        CHECK(has_warning_substr(cfg.warnings, "invalid GGML_HEXAGON_INT_HMX") ==
+              (entry.second == 0 && entry.first != "0"), "INT HMX warning %s", entry.first.c_str());
+    }
+    std::set<uint32_t> ids;
+    for (const char * group : {"256", "512", "1024", "2048", "4096", "auto"}) {
+        for (const char * scope : {"0", "1", "only"}) {
+            for (const char * fwht : {"0", "1"}) {
+                EnvMap config = {{"GGML_HEXAGON_INT_HMX", group}, {"GGML_HEXAGON_INT_HMX_MOE", scope},
+                                 {"GGML_HEXAGON_INT_HMX_FWHT", fwht}};
+                const auto id = ggml_hexagon_config_parse(79, make_lookup(config), false).int_hmx.snapshot_id();
+                CHECK(id && ids.insert(id).second, "Separate KV snapshot for group=%s scope=%s fwht=%s", group, scope, fwht);
+                if (std::string(group) == "2048") {
+                    config["GGML_HEXAGON_INT_HMX"] = "1";
+                    CHECK(ggml_hexagon_config_parse(79, make_lookup(config), false).int_hmx.snapshot_id() == id,
+                          "Numeric aliases share a snapshot key");
+                }
+            }
+        }
+    }
+    EnvMap env = {{"GGML_HEXAGON_INT_HMX", "auto"}};
+    auto cfg = ggml_hexagon_config_parse(79, make_lookup(env), false);
+    CHECK(cfg.int_hmx.enabled(false) && !cfg.int_hmx.enabled(true), "Auto only changes dense projections by default");
+    EnvMap dynamic;
+    const auto model_key = [&](bool repack, int rows = 0, bool pipeline = true) {
+        return ggml_hexagon_cfg_int_hmx_snapshot_id(cfg.int_hmx, repack, rows, pipeline, make_lookup(dynamic));
+    };
+    CHECK(model_key(false) != model_key(true), "Disabling runtime repack can prevent integer prefill");
+    const auto policy = ggml_hexagon_config_int_hmx_policy(cfg);
+    CHECK(policy == cfg.int_hmx_policy, "Capture immutable settings during registration");
+    cfg.opfusion = 0;
+    CHECK(ggml_hexagon_config_int_hmx_policy(cfg) != policy, "Unfused projections can select a different path");
+    cfg.opfusion = (1ULL << 32) | 1;
+    CHECK(ggml_hexagon_config_int_hmx_policy(cfg) != policy, "Include the high bits of the fusion mask");
+    cfg.opfusion = 1;
+    cfg.opfilter = "MUL_MAT";
+    CHECK(ggml_hexagon_config_int_hmx_policy(cfg) != policy, "An operator filter can force CPU fallback");
+    CHECK(model_key(true, 4096, false) == model_key(true), "Expert dispatch cannot affect dense-only settings");
+    env["GGML_HEXAGON_INT_HMX_MOE"] = "only";
+    cfg = ggml_hexagon_config_parse(79, make_lookup(env), false);
+    CHECK(!cfg.int_hmx.enabled(false) && cfg.int_hmx.enabled(true), "Expert-only scope leaves attention unchanged");
+    const auto expert_key = model_key(true);
+    CHECK(model_key(true, 32) == expert_key, "HVX window below the integer kernel minimum");
+    CHECK(model_key(true, 64) != expert_key, "HVX can now replace a 64-row integer projection");
+    CHECK(model_key(true, 4096) != model_key(true, 64), "Keep the full HVX override range");
+    dynamic["GGML_HEXAGON_MOE_HVX_FIRST_MAX_NROWS"] = "64";
+    CHECK(model_key(true) != expert_key, "Re-read the model-specific HVX override");
+    dynamic["GGML_HEXAGON_MOE_HVX_FIRST_MAX_NROWS"] = "4097";
+    CHECK(model_key(true) == expert_key, "Ignore invalid HVX windows like the solver");
+    dynamic["GGML_HEXAGON_MOE_HMX_PIPELINE"] = "0";
+    CHECK(model_key(true) != expert_key, "Separate the serial and pipelined expert paths");
+    cfg.int_hmx = {};
+    CHECK(model_key(false, 4096, false) == 0, "Preserve the original namespace when integer HMX is off");
+    for (const auto & disable : EnvMap{{"GGML_HEXAGON_NHMX", "0"}, {"GGML_HEXAGON_MM_SELECT", "1"}}) {
+        auto forced = env;
+        forced.insert(disable);
+        forced["GGML_HEXAGON_INT_HMX_MOE"] = "1";
+        forced["GGML_HEXAGON_INT_HMX_FWHT"] = "1";
+        const auto off = ggml_hexagon_config_parse(79, make_lookup(forced), false);
+        CHECK(!off.int_hmx.enabled(false) && !off.int_hmx.enabled(true) && off.int_hmx.snapshot_id() == 0 &&
+                  off.int_hmx_policy.empty(),
+              "Forced-off HMX leaves integer projections and KV suffix disabled");
+        CHECK(has_warning_substr(off.warnings, "HMX matmul disabled"), "Explain the inactive INT HMX switch");
+    }
+    env["GGML_HEXAGON_INT_HMX_MOE"] = "only1";
+    env["GGML_HEXAGON_INT_HMX_FWHT"] = "1foo";
+    cfg = ggml_hexagon_config_parse(79, make_lookup(env), false);
+    CHECK(!cfg.int_hmx.enabled(true) && !cfg.int_hmx.fwht, "Invalid switches stay off");
+    CHECK(has_warning_substr(cfg.warnings, "invalid GGML_HEXAGON_INT_HMX_MOE"), "Invalid expert switch warning");
+    CHECK(has_warning_substr(cfg.warnings, "invalid GGML_HEXAGON_INT_HMX_FWHT"), "Invalid FWHT switch warning");
+}
+
 void test_arch_defaults() {
     const EnvMap empty;
     const auto lookup = make_lookup(empty);
 
     // v73: 3000 MiB vmem, dma64 off
     const auto c73 = ggml_hexagon_config_parse(73, lookup, false);
+    CHECK(!c73.int_hmx.enabled(false) && !c73.int_hmx.fwht && !c73.int_hmx.enabled(true), "INT HMX defaults off");
     CHECK(c73.arch == 73, "v73 arch");
     CHECK(c73.vmem == 3000ul * 1024 * 1024, "v73 default vmem is 3000 MiB");
     CHECK(!c73.dma64, "v73 default dma64 is false");
@@ -477,6 +578,7 @@ void test_fault_injection_env_parsing() {
 } // namespace
 
 int main() {
+    test_int_hmx();
     test_arch_defaults();
     test_arch_override_parsing();
     test_arch_probe_policy();

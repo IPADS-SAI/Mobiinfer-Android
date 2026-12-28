@@ -20,6 +20,15 @@ static bool is_supported_mul_mat_id_nx_kernel(const ggml_tensor * src0, const st
            (kparams->kernel_type == HTP_MM_KERNEL_HVX_QUANT_ROW || kparams->kernel_type == HTP_MM_KERNEL_HVX_QUANT_BLOCK);
 }
 
+// NX has a single activation pack and reduction policy. In particular,
+// a precision override on either operand must survive re-solving the pair.
+static bool same_mmid_int_hmx_plan(const htp_opnode & a, const htp_opnode & b) {
+    const auto * lhs = a.kparams<htp_mm_kernel_params>();
+    const auto * rhs = b.kparams<htp_mm_kernel_params>();
+    return lhs->w8a8_group_tiles == rhs->w8a8_group_tiles &&
+           (!lhs->w8a8_group_tiles || lhs->w8a8_fwht == rhs->w8a8_fwht);
+}
+
 bool fuse_mul_mat_id_nx(const ggml_hexagon_session * sess, htp_opnode & prev, const htp_opnode & cur) {
     if (prev.opcode != HTP_OP_MUL_MAT_ID && prev.opcode != HTP_OP_MUL_MAT_ID_NX) return false;
     if (prev.params[15] != HTP_MM_VARIANT_NONE || cur.params[15] != HTP_MM_VARIANT_NONE) return false;
@@ -38,9 +47,8 @@ bool fuse_mul_mat_id_nx(const ggml_hexagon_session * sess, htp_opnode & prev, co
     auto * orig_kparams = prev.kparams<htp_mm_kernel_params>();
     const auto * cur_kparams = cur.kparams<htp_mm_kernel_params>();
 
-    if (x_in != x || ids_in != ids || w_in->type != w0->type ||
-        prev.params[0] != cur.params[0] ||
-        w_in->ne[0] != w0->ne[0] || w_in->ne[2] != w0->ne[2] ||
+    if (x_in != x || ids_in != ids || w_in->type != w0->type || prev.params[0] != cur.params[0] ||
+        !same_mmid_int_hmx_plan(prev, cur) || w_in->ne[0] != w0->ne[0] || w_in->ne[2] != w0->ne[2] ||
         ggml_hexagon_tensor_is_tiled(w_in) != ggml_hexagon_tensor_is_tiled(w0) ||
         ggml_hexagon_tensor_is_q3k_compact(w_in) != ggml_hexagon_tensor_is_q3k_compact(w0) ||
         orig_kparams->n_hmx != cur_kparams->n_hmx) {
@@ -71,7 +79,9 @@ bool fuse_mul_mat_id_slab_nx(const ggml_hexagon_session * sess, htp_opnode & pre
     const bool slab_n = cur.opcode == HTP_OP_MUL_MAT_ID_SLAB_N;
     if (prev.opcode != cur.opcode ||
         (!chunks && !slab_n && cur.opcode != HTP_OP_MUL_MAT_ID_SLAB)) return false;
-    if (prev.params[0] != cur.params[0]) return false;
+    if (prev.params[0] != cur.params[0] || !same_mmid_int_hmx_plan(prev, cur)) {
+        return false;
+    }
     if (!ggml_hexagon_slab_nx_fuse_enabled()) return false;
     if (slab_n) {
         // Multi-peer slab-N NX:
@@ -1013,23 +1023,25 @@ static bool htp_extract_swiglu_tensors(
     return false;
 }
 
-// Fuse HTP_OP_MUL_MAT_NX(2 weights) + HTP_OP_GLU_SWIGLU -> HTP_OP_MUL_MAT_NX[HTP_MM_VARIANT_NX_SWIGLU].
-// Canonicalizes src[0]=gate_w, src[1]=up_w, src[2]=act, dst[0]=swiglu_out.
+// Fuse a gate/up NX pair with SwiGLU. Routed projections keep their IDs
+// in src[3] and one private intermediate in dst[1] for activation staging.
 bool htp_fusion_try_fuse_nx_swiglu(const struct ggml_hexagon_session * sess, struct htp_opnode & nx_op, const struct htp_opnode & swiglu_op) {
-    if (!opt_opfusion || !htp_fusion_enabled(HTP_FUSE_MUL_MAT_NX) || !htp_fusion_enabled(HTP_FUSE_SWIGLU_MUL_MAT_ID)) {
+    const bool routed = nx_op.opcode == HTP_OP_MUL_MAT_ID_NX;
+    if (!htp_fusion_enabled(routed ? HTP_FUSE_MUL_MAT_ID_NX : HTP_FUSE_MUL_MAT_NX) ||
+        !htp_fusion_enabled(HTP_FUSE_SWIGLU_MUL_MAT_ID)) {
         return false;
     }
     if ((nx_op.node && strstr(nx_op.node->name, "/q4_nf") != nullptr) ||
         (swiglu_op.node && strstr(swiglu_op.node->name, "/q4_nf") != nullptr)) {
         return false;
     }
-    if (nx_op.opcode != HTP_OP_MUL_MAT_NX || nx_op.params[15] != HTP_MM_VARIANT_NONE ||
-        nx_op.inputs.size() != 3 || nx_op.outputs.size() != 2) {
+    if ((!routed && nx_op.opcode != HTP_OP_MUL_MAT_NX) || nx_op.params[15] != HTP_MM_VARIANT_NONE ||
+        nx_op.inputs.size() != (routed ? 4 : 3) || nx_op.outputs.size() != 2) {
         return false;
     }
 
     const auto * kp = nx_op.kparams<htp_mm_kernel_params>();
-    if (kp->n_hmx == 0 || kp->pipeline == 0 || kp->n_weights != 2) {
+    if (kp->n_hmx == 0 || (!routed && kp->pipeline == 0) || kp->n_weights != 2) {
         return false;
     }
 
@@ -1051,10 +1063,9 @@ bool htp_fusion_try_fuse_nx_swiglu(const struct ggml_hexagon_session * sess, str
         return false;
     }
 
-    if (w0->ne[0] != w1->ne[0] || w0->ne[1] != w1->ne[1] || w0->type != w1->type ||
-        (w0->ne[0] & 31) != 0 || (w0->ne[1] & 31) != 0 ||
-        w0->ne[2] != 1 || w0->ne[3] != 1 || w1->ne[2] != 1 || w1->ne[3] != 1 ||
-        act->ne[2] != 1 || act->ne[3] != 1) {
+    if (w0->ne[0] != w1->ne[0] || w0->ne[1] != w1->ne[1] || w0->type != w1->type || (w0->ne[0] & 31) != 0 ||
+        (w0->ne[1] & 31) != 0 || w0->ne[3] != 1 || w1->ne[3] != 1 || act->ne[3] != 1 ||
+        (!routed && (w0->ne[2] != 1 || w1->ne[2] != 1 || act->ne[2] != 1))) {
         return false;
     }
 
@@ -1064,28 +1075,84 @@ bool htp_fusion_try_fuse_nx_swiglu(const struct ggml_hexagon_session * sess, str
     if (out0->type != GGML_TYPE_F32 || out1->type != GGML_TYPE_F32 || sw_dst->type != GGML_TYPE_F32) {
         return false;
     }
-    if (!ggml_are_same_shape(out0, sw_dst) || !ggml_are_same_shape(out1, sw_dst) ||
-        sw_dst->ne[2] != 1 || sw_dst->ne[3] != 1 || sw_dst->nb[0] != sizeof(float)) {
+    if (!ggml_are_same_shape(out0, sw_dst) || !ggml_are_same_shape(out1, sw_dst) || (!routed && sw_dst->ne[2] != 1) ||
+        sw_dst->ne[3] != 1 || sw_dst->nb[0] != sizeof(float)) {
         return false;
     }
 
     const ggml_tensor * gate_w = nullptr;
     const ggml_tensor * up_w   = nullptr;
-    if (htp_same_tensor_data(out0, gate) && htp_same_tensor_data(out1, up)) {
+    // Both projection results disappear. A same-address view could have other
+    // readers even when the projection itself has just one direct consumer.
+    if (out0 == gate && out1 == up) {
         gate_w = w0;
         up_w   = w1;
-    } else if (htp_same_tensor_data(out0, up) && htp_same_tensor_data(out1, gate)) {
+    } else if (out0 == up && out1 == gate) {
         gate_w = w1;
         up_w   = w0;
     } else {
         return false;
     }
 
-    if (htp_tensors_overlap(sw_dst, act) || htp_tensors_overlap(sw_dst, gate_w) || htp_tensors_overlap(sw_dst, up_w)) {
+    if ((!routed && htp_tensors_overlap(sw_dst, act)) || htp_tensors_overlap(sw_dst, gate_w) ||
+        htp_tensors_overlap(sw_dst, up_w)) {
         return false;
     }
     if (htp_session_tensor_is_extended(sess, sw_dst)) {
         return false;
+    }
+
+    if (routed) {
+        const ggml_tensor * ids = nx_op.inputs[3];
+        // One of the two allocations becomes A8 scratch. Use the graph's
+        // private-buffer proof even when VTCM pinning itself is disabled.
+        if (!(ggml_hexagon_tensor_get_flags(out0) & HTP_TENSOR_HOST_PINNABLE) ||
+            !(ggml_hexagon_tensor_get_flags(out1) & HTP_TENSOR_HOST_PINNABLE)) {
+            return false;
+        }
+        // A 64-row IQ3 pair with one K group, eight workers and cached
+        // activation scales fits in 4 MiB. Larger routes run in chunks.
+        if (!ids || opt_arch < 79 || htp_session_mdev_count(sess) > 1 ||
+            htp_session_vtcm_size(sess) < 4 * 1024 * 1024 || !kp->n_hvx || kp->n_hvx > 8 || nx_op.params[0] ||
+            kp->slab_n_slots || kp->w8a8_fwht > 1 ||
+            !htp_mm_w8_expert_swiglu(w0->type, w0->ne[0], w0->ne[1], act->ne[2], ids->ne[0], kp->w8a8_group_tiles)) {
+            return false;
+        }
+        const size_t tiles     = size_t(w0->ne[0]) / htp_tensor_get_tile_k(w0->type);
+        const size_t row_bytes = tiles * htp_tensor_get_tile_size(w0->type) / 32;
+        if (!ggml_hexagon_tensor_is_tiled(w0) || !ggml_hexagon_tensor_is_tiled(w1) || !ggml_are_same_shape(w0, w1) ||
+            w0->nb[1] != row_bytes || w1->nb[1] != row_bytes || act->ne[0] != w0->ne[0] || act->ne[1] != 1 ||
+            ids->ne[1] != act->ne[2] || ids->ne[2] != 1 || ids->ne[3] != 1 || act->type != GGML_TYPE_F32 ||
+            ids->type != GGML_TYPE_I32 || ids->nb[0] != sizeof(int32_t) || sw_dst != swiglu_op.node ||
+            sw_dst->ne[0] != w0->ne[1] || sw_dst->ne[1] != ids->ne[0] || sw_dst->ne[2] != act->ne[2]) {
+            return false;
+        }
+        // ggml_is_contiguous ignores singleton strides. The DSP checks both even for ne[1] == 1.
+        const auto aligned = [](const ggml_tensor * t) {
+            return t->data && ((uintptr_t(t->data) | t->nb[1] | t->nb[2]) & 127) == 0;
+        };
+        if (!ggml_is_contiguous(act) || !ggml_is_contiguous(sw_dst) || !ggml_is_contiguous(out0) ||
+            !ggml_is_contiguous(out1) || !aligned(act) || !aligned(sw_dst) || htp_session_tensor_is_extended(sess, act) ||
+            htp_session_tensor_is_extended(sess, ids) || htp_tensors_overlap(sw_dst, ids)) {
+            return false;
+        }
+        // The allocator may put the SwiGLU result over the activation.
+        // Retain one private gate/up buffer for the complete A8 input, so the
+        // DSP can finish reading the activation before the first store.
+        const auto can_stage = [&](const ggml_tensor * t) {
+            return t->data && !(uintptr_t(t->data) & 127) && !htp_session_tensor_is_extended(sess, t) &&
+                   !htp_tensors_overlap(t, sw_dst) && !htp_tensors_overlap(t, act) && !htp_tensors_overlap(t, ids) &&
+                   !htp_tensors_overlap(t, gate_w) && !htp_tensors_overlap(t, up_w);
+        };
+        const ggml_tensor * scratch = can_stage(out0) ? out0 : can_stage(out1) ? out1 : nullptr;
+        if (!scratch) {
+            return false;
+        }
+        nx_op.inputs     = { gate_w, up_w, act, ids };
+        nx_op.outputs    = { sw_dst, scratch };
+        nx_op.params[15] = HTP_MM_VARIANT_NX_SWIGLU;
+        nx_op.fused.push_back(sw_dst);
+        return true;
     }
 
     // For multi-chunk wide dense FFNs (n_ff > n_chunk), prefer reserving 4 HMX output tile

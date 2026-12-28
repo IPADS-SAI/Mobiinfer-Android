@@ -56,6 +56,15 @@ struct htp_mdev_group {
 
 struct htp_context;
 
+// Batch-local handshake. Only a completed HMX scatter can arm the
+// immediately following weighted sum. A declined plan keeps ordinary F32.
+enum htp_moe_down_state {
+    HTP_MOE_DOWN_NONE,
+    HTP_MOE_DOWN_REQUEST,
+    HTP_MOE_DOWN_READY,
+    HTP_MOE_DOWN_CONSUME,
+};
+
 // Context while processing an Op
 // TODO: fold this into the main context
 struct htp_ops_context {
@@ -81,6 +90,9 @@ struct htp_ops_context {
     uint32_t              n_hvx;
     struct fastdiv_values n_hvx_div;
     int                   status;
+    uint32_t              int_hmx_count; // Completed projections in the current op, including individual experts.
+    uint32_t              int_hmx_flags; // HTP_PROF_INT_HMX_* paths that ran in this op.
+    enum htp_moe_down_state moe_down;
 
     // Must stay last: not cleared by htp_ops_context_reset(), ops init the caches they use
     union {

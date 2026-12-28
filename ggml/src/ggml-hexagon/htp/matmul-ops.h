@@ -111,7 +111,7 @@ struct htp_q8_compact_b128 {
 #define HTP_MM_VARIANT_SWIGLU_MMID      1 // MUL_MAT_ID*: src0=down_exps, src1=gate, src2=ids, src3=up -> dst=down_exps @ swiglu(gate, up)
 #define HTP_MM_VARIANT_SWIGLU_MM        2 // MUL_MAT:     src0=down_w, src1=gate, src2=up -> dst=down_w @ swiglu(gate, up)
 #define HTP_MM_VARIANT_SIGMOID          3 // MUL_MAT:     src0=w, src1=act -> dst=sigmoid(w @ act)
-#define HTP_MM_VARIANT_NX_SWIGLU        4 // MUL_MAT_NX:  src0=gate_w, src1=up_w, src2=act -> dst=swiglu(gate_w@act, up_w@act)
+#define HTP_MM_VARIANT_NX_SWIGLU        4  // gate_w, up_w, act[, ids] -> swiglu(gate, up)[, A8 scratch]
 #define HTP_MM_VARIANT_FFN_SWIGLU       5 // MUL_MAT_NX:  src0=gate_w, src1=up_w, src2=down_w, src3=act -> dst=down_w @ swiglu(gate_w@act, up_w@act)
 #define HTP_MM_VARIANT_FFN_SWIGLU_SGATE 6 // MUL_MAT_NX:  src0..3 + src4=gate_inp_w -> dst0=ffn, dst1=sigmoid(gate_inp_w@act)
 #define HTP_MM_VARIANT_SLAB_NX_COLOCATED 7 // MUL_MAT_ID_SLAB_NX (K=2..8): src0=w0_a, src1=act, src2=ids, src3..3+K-2=peers_a; op_params[4..4+K-1]=int32 byte offset w_b[c]-w_a[c] within shared chunk buffer
@@ -210,11 +210,18 @@ struct htp_mm_kernel_params {
     uint32_t slab_n_local0_1;  // SLAB_NX local count; SLAB_N inactive-group mask
     uint32_t slab_n_weights;   // SLAB_N: merged weight count (N<=8)
     uint8_t  disable_vec_dot_32x4; // 1 = disable 4-row HVX tiled dot (GGML_HEXAGON_4ROW=0 or GGML_HEXAGON_Q2K_4ROW=0)
+    uint8_t  w8a8_group_tiles; // 0 disables INT HMX. Each tile spans 32 K.
+    uint8_t  w8a8_fwht;
+    uint8_t  moe_f16_down; // 1 allows a private FP16 edge into a weighted sum
     // Fused FFN_SWIGLU(_SGATE) down-projection parameters (zero wire-ABI impact; fits <=128B blob).
     int32_t  down_n_chunk;
     int32_t  down_tile_size;
     int32_t  down_aligned_tile_size;
 };
+
+HTP_OPBUF_STATIC_ASSERT(offsetof(struct htp_mm_kernel_params, w8a8_group_tiles) == 109, "INT HMX wire offset changed");
+HTP_OPBUF_STATIC_ASSERT(offsetof(struct htp_mm_kernel_params, w8a8_fwht) == 110, "FWHT wire offset changed");
+HTP_OPBUF_STATIC_ASSERT(offsetof(struct htp_mm_kernel_params, moe_f16_down) == 111, "Private F16 offset changed");
 
 // Flags carried in htp_mm_kernel_params::slab_n_local0 for HTP_OP_MUL_MAT_ID_CHUNKS(_NX).
 // Zero wire-ABI impact (slab_n_local0 was previously 0 for CHUNKS ops).
@@ -312,6 +319,37 @@ next_nc:
     *n_chunk_out = best_n;
     *total_out   = total;
     return 0;
+}
+
+// Both the host solver and DSP preflight use this allowlist. All supported
+// layouts provide one complete 64-K pair of tiles per deep HMX load.
+static inline bool htp_mm_supports_int_hmx(int type, int64_t k, int64_t n) {
+    if (k < 64 || k > 8192 || k % 64 || n < 64 || n % 64) {
+        return false;
+    }
+    switch (type) {
+        case HTP_TYPE_Q4_0:
+        case HTP_TYPE_Q8_0:
+        case HTP_TYPE_IQ4_NL:
+        case HTP_TYPE_IQ2_NL_G16:
+        case HTP_TYPE_IQ3_NL_G16:
+        case HTP_TYPE_IQ5_NL_G16:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// Routed SwiGLU consumes two complete output tiles per column and
+// requires one K group. Keep shorter prefill on the separate GLU path.
+static inline bool htp_mm_w8_expert_swiglu(int     type,
+                                           int64_t k,
+                                           int64_t n,
+                                           int64_t tokens,
+                                           int64_t routes,
+                                           int     group_tiles) {
+    return (type == HTP_TYPE_IQ2_NL_G16 || type == HTP_TYPE_IQ3_NL_G16) && k == 2048 && n == 512 && tokens >= 2048 &&
+           tokens <= 4096 && routes == 8 && (group_tiles == 64 || group_tiles == 128);
 }
 
 // weight types whose tiles carry a per-block offset (x = d * q + m): the activations need block sums (q8_1)

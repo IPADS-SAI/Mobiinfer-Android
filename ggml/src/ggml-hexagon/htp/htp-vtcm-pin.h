@@ -36,6 +36,7 @@
 #include "hex-common.h"
 #include "htp-ops.h"
 #include "matmul-ops.h"
+#include "moe-down.h"
 #include "ssm-conv.h"
 #include "unary-ops.h"
 
@@ -208,6 +209,61 @@ static inline bool htp_vtcm_pin_tensor_eligible(const struct htp_tensor * t, siz
     if ((t->flags & HTP_TENSOR_FUSEABLE) == 0) return false;
     if ((t->flags & (HTP_TENSOR_WEIGHT | HTP_TENSOR_FENCE | HTP_TENSOR_TILED | HTP_TENSOR_VTCM_PINNED)) != 0) {
         return false;
+    }
+    return true;
+}
+
+// This edge uses DDR. Reuse the host single-use proof and the pin
+// planner's alias checks, independent of how much VTCM the graph can pin.
+// The producer and consumer must both be in this request.
+static inline bool htp_moe_down_can_pack(const struct htp_op_desc * ops, uint32_t i, uint32_t n_ops,
+                                         const struct htp_tensor * tens, uint32_t n_tens) {
+    if (i >= n_ops || i + 1 >= n_ops || ops[i].opcode != HTP_OP_MUL_MAT_ID) {
+        return false;
+    }
+    const struct htp_op_desc * mm  = &ops[i];
+    const struct htp_op_desc * sum = &ops[i + 1];
+    const struct htp_mm_kernel_params * kp = (const struct htp_mm_kernel_params *) mm->kernel_params;
+    if (kp->moe_f16_down != 1 || !kp->n_hmx || !kp->pipeline || kp->w8a8_group_tiles ||
+        mm->flags || sum->flags || mm->params[0] || mm->params[15] != HTP_MM_VARIANT_NONE ||
+        mm->src[0] >= n_tens || mm->src[1] >= n_tens || mm->src[2] >= n_tens ||
+        sum->opcode != HTP_OP_ADD || mm->dst[0] >= n_tens || mm->dst[0] != sum->src[0] ||
+        sum->dst[0] >= n_tens || sum->dst[0] == mm->dst[0] || sum->src[1] >= n_tens) {
+        return false;
+    }
+    const int variant = sum->params[15];
+    if (variant == HTP_BINARY_VARIANT_WEIGHTED_SUM_SHEXP) {
+        if (sum->src[2] >= n_tens || sum->src[3] >= n_tens) {
+            return false;
+        }
+    } else if (variant != HTP_BINARY_VARIANT_WEIGHTED_SUM) {
+        return false;
+    }
+    for (uint32_t j = 1; j < HTP_OP_MAX_OUTPUTS; ++j) {
+        if (mm->dst[j] != UINT16_MAX || sum->dst[j] != UINT16_MAX) {
+            return false;
+        }
+    }
+    const struct htp_tensor * t = &tens[mm->dst[0]];
+    if (!htp_vtcm_pin_tensor_eligible(t, UINT32_MAX) || t->type != HTP_TYPE_F32 ||
+        !htp_moe_down_shape(t->ne[0], t->ne[1], t->ne[2]) || t->ne[3] != 1 ||
+        !htp_tensor_is_contiguous(t, sizeof(float)) || t->size < t->ne[2] * t->nb[2] ||
+        t->data > UINT32_MAX - t->size || (t->data & 127u)) {
+        return false;
+    }
+    // The sum can reuse the down allocation. Both of its overlap paths
+    // stage affected tokens before any writes. Other inputs must be disjoint.
+    for (uint32_t j = 0; j < HTP_OP_MAX_INPUTS; ++j) {
+        const uint16_t a = mm->src[j];
+        const uint16_t b = sum->src[j];
+        if (a != UINT16_MAX && (a >= n_tens ||
+                htp_vtcm_pin_ranges_overlap(t->data, t->size, tens[a].data, tens[a].size))) {
+            return false;
+        }
+        if (j && b != UINT16_MAX && (b >= n_tens ||
+                htp_vtcm_pin_ranges_overlap(t->data, t->size, tens[b].data, tens[b].size))) {
+            return false;
+        }
     }
     return true;
 }

@@ -28,7 +28,7 @@
 struct ggml_hexagon_session {
     uint32_t n_hvx      = 8;
     uint32_t n_hmx      = 1;
-    uint32_t mdev_count = 0; // single-HTP on real devices is 0 (<=1)
+    uint32_t mdev_count = 1; // A session without peers still includes its local HTP.
     size_t   vtcm_size  = 8 * 1024 * 1024;
     const ggml_tensor * extended_tensor = nullptr;
 };
@@ -385,7 +385,7 @@ static void test_hvx_decode_and_prefill_guards() {
     CHECK(mbatch.size() == 2 && mbatch[0].params[15] == HTP_MM_VARIANT_NX_SWIGLU, "mdev>1 safely declines FFN_SWIGLU");
 
     // Case D: F32 / BF16 weights rejected by fuse_ffn_swiglu_down (div-by-zero tile_k guard)
-    sess.mdev_count = 0;
+    sess.mdev_count = 1;
     ggml_tensor f32_down_w = make_tensor(GGML_TYPE_F32, 512, 2048, 0x03500000, HTP_TENSOR_TILED);
     ggml_tensor d_cur = make_tensor(GGML_TYPE_F32, 2048, 6, 0x10000000);
     ggml_tensor d_up  = make_tensor(GGML_TYPE_F32, 512,  6, 0x11000000, HTP_TENSOR_FUSEABLE);
@@ -909,7 +909,136 @@ static void test_tag_graph_view_pin_guards() {
     std::printf("PASS: test_tag_graph_view_pin_guards\n");
 }
 
+static void test_private_down_edge() {
+    htp_op_desc ops[3] = {};
+    htp_tensor  t[9]   = {};
+    for (auto & op : ops) {
+        memset(op.src, 0xff, sizeof op.src);
+        memset(op.dst, 0xff, sizeof op.dst);
+    }
+    for (int i = 0; i < 9; i++) {
+        t[i].size = 128;
+        t[i].data = 0x100000u * (i + 1);
+    }
+    t[4].data = 0x20000000;
+    auto & mm = ops[1], &sum = ops[2];
+    auto & down     = t[4];
+    mm.opcode       = HTP_OP_MUL_MAT_ID;
+    mm.src[0]       = 0;
+    mm.src[1]       = 1;
+    mm.src[2]       = 2;
+    mm.dst[0]       = 4;
+    auto & kp       = *reinterpret_cast<htp_mm_kernel_params *>(mm.kernel_params);
+    kp.moe_f16_down = 1;
+    kp.n_hmx        = 1;
+    kp.pipeline     = 1;
+    sum.opcode      = HTP_OP_ADD;
+    sum.params[15]  = HTP_BINARY_VARIANT_WEIGHTED_SUM;
+    sum.src[0]      = 4;
+    sum.src[1]      = 5;
+    sum.dst[0]      = 6;
+    down.ne[0]      = 2048;
+    down.ne[1]      = 8;
+    down.ne[2]      = 4096;
+    down.ne[3]      = 1;
+    down.nb[0]      = 4;
+    down.nb[1]      = 8192;
+    down.nb[2]      = 65536;
+    down.nb[3]      = 268435456;
+    down.size       = 268435456;
+    down.type       = HTP_TYPE_F32;
+    down.flags      = HTP_TENSOR_FUSEABLE;
+
+    auto check = [&](bool want, int where, uint32_t index = 1u, unsigned n = 3u, unsigned nt = 9u) {
+        if (htp_moe_down_can_pack(ops, index, n, t, nt) != want) {
+            std::fprintf(stderr, "FAIL private MoE down edge at %d\n", where);
+            ++g_fail;
+        }
+    };
+#define REJECT(field, x)        \
+    do {                        \
+        auto backup = (field);  \
+        (field)     = (x);      \
+        check(false, __LINE__); \
+        (field) = backup;       \
+    } while (0)
+    check(true, __LINE__);
+    check(false, __LINE__, 0);
+    check(false, __LINE__, UINT32_MAX);
+    check(false, __LINE__, 2);
+    check(false, __LINE__, 1, 2);
+    check(false, __LINE__, 1, 3, 4);
+    for (uint32_t n : { 512u, 1024u, 2048u, 3072u, 4096u }) {
+        down.ne[2] = n;
+        down.size  = 65536 * n;
+        check(true, __LINE__);
+        REJECT(down.size, down.size - 1);
+    }
+    REJECT(down.ne[2], 4097);
+    REJECT(down.ne[2], 511);
+    REJECT(down.ne[1], 7);
+    REJECT(down.ne[0], 2047);
+    REJECT(down.ne[3], 2);
+    REJECT(down.nb[1], 8200);
+    REJECT(down.nb[0], 2);
+    REJECT(down.nb[2], 65535);
+    REJECT(down.data, 0);
+    REJECT(down.data, 0xffffffffu);
+    REJECT(down.data, 1ull << 40);
+    REJECT(down.type, HTP_TYPE_F16);
+    for (unsigned flag : std::vector<unsigned>{
+             0u, HTP_TENSOR_FUSEABLE | HTP_TENSOR_TILED, HTP_TENSOR_FUSEABLE | HTP_TENSOR_FENCE,
+             HTP_TENSOR_FUSEABLE | HTP_TENSOR_WEIGHT, HTP_TENSOR_FUSEABLE | HTP_TENSOR_VTCM_PINNED }) {
+        REJECT(down.flags, flag);
+    }
+    REJECT(kp.moe_f16_down, 0);
+    REJECT(kp.moe_f16_down, 2);
+    REJECT(kp.pipeline, 0);
+    REJECT(mm.flags, HTP_OPFLAGS_Q4_DSP_BOUNDARY);
+    REJECT(sum.flags, HTP_OPFLAGS_Q4_SKIP_HMX);
+    REJECT(mm.params[0], 1);
+    REJECT(mm.params[15], HTP_MM_VARIANT_SWIGLU_MMID);
+    REJECT(kp.n_hmx, 0);
+    REJECT(sum.params[15], HTP_BINARY_VARIANT_NONE);
+    REJECT(kp.w8a8_group_tiles, 64);
+    REJECT(mm.opcode, HTP_OP_MUL_MAT_ID_SLAB);
+    REJECT(sum.opcode, HTP_OP_MUL);
+    REJECT(mm.src[1], 4);
+    REJECT(sum.src[0], 3);
+    REJECT(sum.dst[0], 4);
+    REJECT(mm.src[0], 10);
+    REJECT(mm.dst[1], 1);
+    REJECT(sum.src[3], 4);
+    for (int i : { 0, 1, 2, 5 }) {
+        REJECT(t[i].data, down.data + 1024);
+    }
+    REJECT(down.data, down.data + 4);
+    REJECT(mm.dst[3], 8);
+    REJECT(mm.src[0], UINT16_MAX);
+    REJECT(mm.src[1], UINT16_MAX);
+    REJECT(mm.src[2], UINT16_MAX);
+    REJECT(sum.dst[2], 8);
+    REJECT(sum.src[1], UINT16_MAX);
+    // The sum may reuse a slice of the down buffer.
+    t[6].data = down.data + 16384;
+    check(true, __LINE__);
+    sum.params[15] = HTP_BINARY_VARIANT_WEIGHTED_SUM_SHEXP;
+    sum.src[2]     = 7;
+    sum.src[3]     = 8;
+    check(true, __LINE__);
+    REJECT(sum.src[2], UINT16_MAX);
+    REJECT(sum.src[3], UINT16_MAX);
+    REJECT(t[7].data, down.data + down.size - 1);
+    REJECT(t[8].data, down.data - 1);
+#undef REJECT
+    // No dependence on the previous request or on a gate/up fusion.
+    ops[0] = mm;
+    ops[1] = sum;
+    check(true, __LINE__, 0, 2);
+}
+
 int main() {
+    test_private_down_edge();
     test_shexp_6op_to_1op_hmx();
     test_hvx_decode_and_prefill_guards();
     test_vtcm_pin_planner_and_dcache_bypass();
