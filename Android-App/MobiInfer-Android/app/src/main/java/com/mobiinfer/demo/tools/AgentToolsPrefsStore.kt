@@ -63,6 +63,18 @@ data class StoredMcpServer(
             "customHeaderCount=${customHeaders.size})"
 }
 
+private fun searchSettings(
+    provider: WebSearchProviderType,
+    endpoint: String?,
+    apiKey: String?,
+    method: CustomJsonHttpMethod,
+): WebSearchProviderConfig = WebSearchProviderConfig(
+    type = provider,
+    endpointUrl = endpoint.orEmpty().trim().ifEmpty { provider.defaultEndpointUrl.orEmpty() },
+    apiKey = apiKey?.trim()?.takeIf { provider.supportsApiKey && it.isNotEmpty() },
+    customHttpMethod = if (provider == WebSearchProviderType.CUSTOM_JSON) method else CustomJsonHttpMethod.GET,
+)
+
 /**
  * Immutable snapshot of all opt-in Agent Tools preferences.
  *
@@ -73,7 +85,7 @@ data class StoredMcpServer(
 data class AgentToolsConfig(
     val webFetchEnabled: Boolean = false,
     val webSearchEnabled: Boolean = false,
-    val webSearchProvider: WebSearchProviderType = WebSearchProviderType.EXA,
+    val webSearchProvider: WebSearchProviderType = WebSearchProviderType.PARALLEL,
     val webSearchEndpoint: String = webSearchProvider.defaultEndpointUrl.orEmpty(),
     val webSearchApiKey: String = "",
     val webSearchCustomMethod: CustomJsonHttpMethod = CustomJsonHttpMethod.GET,
@@ -96,12 +108,7 @@ data class AgentToolsConfig(
     }
 
     fun toWebSearchProviderConfig(): WebSearchProviderConfig =
-        WebSearchProviderConfig(
-            type = webSearchProvider,
-            endpointUrl = effectiveWebSearchEndpoint(),
-            apiKey = webSearchApiKey.trim().takeIf { it.isNotEmpty() },
-            customHttpMethod = webSearchCustomMethod,
-        )
+        searchSettings(webSearchProvider, webSearchEndpoint, webSearchApiKey, webSearchCustomMethod)
 
     fun enabledMcpServerConfigs(extraBlockedLocalPorts: Set<Int> = emptySet()): List<McpServerConfig> =
         enabledMcpServers.mapNotNull { server ->
@@ -204,34 +211,29 @@ object AgentToolsPrefsStore {
 
     fun load(context: Context): AgentToolsConfig = load(prefs(context))
 
+    @Synchronized
     fun load(preferences: SharedPreferences): AgentToolsConfig {
         val provider = parseProviderType(preferences.getString(KEY_WEB_SEARCH_PROVIDER, null))
-        val storedEndpoint = preferences.getString(KEY_WEB_SEARCH_ENDPOINT, null).orEmpty().trim()
-        val effectiveEndpoint = storedEndpoint.ifEmpty { provider.defaultEndpointUrl.orEmpty() }
-        val customMethod = parseCustomMethod(preferences.getString(KEY_WEB_SEARCH_CUSTOM_METHOD, null))
-        val mcpJson = preferences.getString(KEY_MCP_SERVERS_JSON, null)
-
+        val search = loadWebSearchSettings(preferences, provider)
         return AgentToolsConfig(
             webFetchEnabled = preferences.getBoolean(KEY_WEB_FETCH_ENABLED, false),
             webSearchEnabled = preferences.getBoolean(KEY_WEB_SEARCH_ENABLED, false),
             webSearchProvider = provider,
-            webSearchEndpoint = effectiveEndpoint,
-            webSearchApiKey = preferences.getString(KEY_WEB_SEARCH_API_KEY, null).orEmpty(),
-            webSearchCustomMethod = customMethod,
-            mcpServers = parseMcpServersJson(mcpJson),
+            webSearchEndpoint = search.endpointUrl,
+            webSearchApiKey = search.apiKey.orEmpty(),
+            webSearchCustomMethod = search.customHttpMethod,
+            mcpServers = parseMcpServersJson(preferences.getString(KEY_MCP_SERVERS_JSON, null)),
         )
     }
 
     fun save(context: Context, config: AgentToolsConfig) = save(prefs(context), config)
 
+    @Synchronized
     fun save(preferences: SharedPreferences, config: AgentToolsConfig) {
         preferences.edit()
             .putBoolean(KEY_WEB_FETCH_ENABLED, config.webFetchEnabled)
             .putBoolean(KEY_WEB_SEARCH_ENABLED, config.webSearchEnabled)
-            .putString(KEY_WEB_SEARCH_PROVIDER, config.webSearchProvider.name)
-            .putString(KEY_WEB_SEARCH_ENDPOINT, config.webSearchEndpoint.trim())
-            .putString(KEY_WEB_SEARCH_API_KEY, config.webSearchApiKey.trim())
-            .putString(KEY_WEB_SEARCH_CUSTOM_METHOD, config.webSearchCustomMethod.name)
+            .putWebSearchSettings(preferences, config.toWebSearchProviderConfig())
             .putString(KEY_MCP_SERVERS_JSON, serializeMcpServersJson(config.mcpServers))
             .apply()
     }
@@ -258,6 +260,7 @@ object AgentToolsPrefsStore {
         customMethod: CustomJsonHttpMethod = CustomJsonHttpMethod.GET,
     ) = updateWebSearchSettings(prefs(context), provider, endpoint, apiKey, customMethod)
 
+    @Synchronized
     fun updateWebSearchSettings(
         preferences: SharedPreferences,
         provider: WebSearchProviderType,
@@ -266,11 +269,74 @@ object AgentToolsPrefsStore {
         customMethod: CustomJsonHttpMethod = CustomJsonHttpMethod.GET,
     ) {
         preferences.edit()
-            .putString(KEY_WEB_SEARCH_PROVIDER, provider.name)
-            .putString(KEY_WEB_SEARCH_ENDPOINT, endpoint.trim())
-            .putString(KEY_WEB_SEARCH_API_KEY, apiKey.trim())
-            .putString(KEY_WEB_SEARCH_CUSTOM_METHOD, customMethod.name)
+            .putWebSearchSettings(preferences, searchSettings(provider, endpoint, apiKey, customMethod))
             .apply()
+    }
+
+    private val searchFields = listOf(KEY_WEB_SEARCH_ENDPOINT, KEY_WEB_SEARCH_API_KEY, KEY_WEB_SEARCH_CUSTOM_METHOD)
+
+    /** Read a provider for the settings form without selecting it for live requests. */
+    @Synchronized
+    internal fun loadWebSearchSettings(
+        preferences: SharedPreferences,
+        provider: WebSearchProviderType,
+    ): WebSearchProviderConfig {
+        if (searchFields.any(preferences::contains)) {
+            val editor = preferences.edit()
+            editor.migrateLegacySearch(preferences)
+            editor.apply()
+        }
+        return readSearch(preferences, provider, ".${provider.wireName}")
+    }
+
+    private fun readSearch(
+        preferences: SharedPreferences,
+        provider: WebSearchProviderType,
+        suffix: String,
+    ): WebSearchProviderConfig = searchSettings(
+        provider,
+        preferences.getString(KEY_WEB_SEARCH_ENDPOINT + suffix, null),
+        preferences.getString(KEY_WEB_SEARCH_API_KEY + suffix, null),
+        parseCustomMethod(preferences.getString(KEY_WEB_SEARCH_CUSTOM_METHOD + suffix, null)),
+    )
+
+    private fun SharedPreferences.Editor.putWebSearchSettings(
+        preferences: SharedPreferences,
+        settings: WebSearchProviderConfig,
+    ): SharedPreferences.Editor {
+        migrateLegacySearch(preferences, replacing = settings.type)
+        putString(KEY_WEB_SEARCH_PROVIDER, settings.type.name)
+        putProviderFields(settings)
+        return this
+    }
+
+    private fun SharedPreferences.Editor.migrateLegacySearch(
+        preferences: SharedPreferences,
+        replacing: WebSearchProviderType? = null,
+    ) {
+        if (searchFields.none(preferences::contains)) return
+        // Only the previously selected provider can own the unsuffixed values.
+        // Never merge old fields into an existing profile or resurrect a cleared key.
+        val owner = knownProviderType(preferences.getString(KEY_WEB_SEARCH_PROVIDER, null))
+        if (owner != null && owner != replacing && searchFields.none { preferences.contains("$it.${owner.wireName}") }) {
+            putProviderFields(readSearch(preferences, owner, ""))
+        }
+        searchFields.forEach { remove(it) }
+    }
+
+    private fun SharedPreferences.Editor.putProviderFields(settings: WebSearchProviderConfig) {
+        val suffix = ".${settings.type.wireName}"
+        putString(KEY_WEB_SEARCH_ENDPOINT + suffix, settings.endpointUrl)
+        if (settings.apiKey != null) {
+            putString(KEY_WEB_SEARCH_API_KEY + suffix, settings.apiKey)
+        } else {
+            remove(KEY_WEB_SEARCH_API_KEY + suffix)
+        }
+        if (settings.type == WebSearchProviderType.CUSTOM_JSON) {
+            putString(KEY_WEB_SEARCH_CUSTOM_METHOD + suffix, settings.customHttpMethod.name)
+        } else {
+            remove(KEY_WEB_SEARCH_CUSTOM_METHOD + suffix)
+        }
     }
 
     fun saveMcpServers(context: Context, servers: List<StoredMcpServer>) =
@@ -382,19 +448,21 @@ object AgentToolsPrefsStore {
         return UrlValidationResult.Valid(normalizedUrl = trimmed, isLoopback = true)
     }
 
-    internal fun parseProviderType(raw: String?): WebSearchProviderType {
-        if (raw.isNullOrBlank()) return WebSearchProviderType.EXA
-        val normalized = raw.trim().uppercase(Locale.ROOT)
-        return when (normalized) {
+    internal fun parseProviderType(raw: String?): WebSearchProviderType =
+        knownProviderType(raw) ?: WebSearchProviderType.PARALLEL
+
+    private fun knownProviderType(raw: String?): WebSearchProviderType? {
+        return when (raw?.trim()?.uppercase(Locale.ROOT)) {
             "EXA" -> WebSearchProviderType.EXA
             "PARALLEL" -> WebSearchProviderType.PARALLEL
             "TINYFISH" -> WebSearchProviderType.TINYFISH
             "DEEPSEEK", "DEEPSEEK_WEBSEARCH" -> WebSearchProviderType.DEEPSEEK
             "BRAVE" -> WebSearchProviderType.BRAVE
             "TAVILY" -> WebSearchProviderType.TAVILY
+            "KEENABLE" -> WebSearchProviderType.KEENABLE
             "SEARXNG" -> WebSearchProviderType.SEARXNG
             "CUSTOM", "CUSTOM_JSON" -> WebSearchProviderType.CUSTOM_JSON
-            else -> WebSearchProviderType.EXA
+            else -> null
         }
     }
 

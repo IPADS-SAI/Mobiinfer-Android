@@ -1,6 +1,9 @@
 package com.mobiinfer.demo
 
 import android.content.Context
+import android.system.ErrnoException
+import android.system.Os
+import android.system.OsConstants
 import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -9,9 +12,13 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.io.Closeable
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 import java.io.RandomAccessFile
 import java.net.HttpURLConnection
 import java.net.URL
@@ -20,6 +27,7 @@ import java.util.TimeZone
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.coroutines.coroutineContext
 
 /**
  * Multi-source model & bundle downloader extracted from [LlamaEngine.Companion].
@@ -54,18 +62,6 @@ object ModelDownloader {
         private var lastSampleTime = 0L
         private var lastSampleBytes = 0L
         private var smoothedBytesPerSec = 0.0
-
-        /**
-         * Seeds the bar with bytes that are already on disk for this model.
-         * It does not touch the speed sampler, so reused bytes never look
-         * like a burst of throughput.
-         */
-        fun preset(doneBytes: Long) {
-            if (doneBytes <= 0L) return
-            completedBytes += doneBytes
-            lastSampleTime = 0L
-            overall(0L)
-        }
 
         /** Emit an informational message at the current overall offset. */
         fun message(text: String) = emit(LlamaEngine.Companion.DownloadProgress(text, completedBytes, grandTotal))
@@ -187,13 +183,15 @@ object ModelDownloader {
     suspend fun downloadModels(
         context: Context,
         model: ModelInfo,
+        beforeInstall: suspend () -> Unit = {},
         onProgress: (LlamaEngine.Companion.DownloadProgress) -> Unit,
     ) = withContext(Dispatchers.IO) {
+        require(!model.isLocal) { "Local models have no download source" }
         if (model.retired) {
             throw IllegalStateException("Retired model '${model.id}' cannot be downloaded")
         }
         try {
-            downloadModelsInner(context, model, onProgress)
+            downloadModelsInner(context, model, beforeInstall, onProgress)
         } catch (e: DownloadInterruptedException) {
             // The session was cancelled (paused / model deleted). Swallow
             // it so the loop unwinds as a plain "paused" instead of an
@@ -207,321 +205,568 @@ object ModelDownloader {
     private suspend fun downloadModelsInner(
         context: Context,
         model: ModelInfo,
+        beforeInstall: suspend () -> Unit,
         onProgress: (LlamaEngine.Companion.DownloadProgress) -> Unit,
-    ) = withContext(Dispatchers.IO) {
-        val dir = File(ModelStorage.modelDirFor(context, model))
-        if (!dir.exists()) dir.mkdirs()
-        val sharedExtra = ModelStorage.sharedExtraBytes(context, model)
-        // The denominator has to cover the bytes the bar is seeded with.
-        // downloadBytes(sharedExtra) already removes the shared encoder/VAE/
-        // tokenizer because they are not fetched again, but preset() puts
-        // those very bytes back on the numerator - so for a second
-        // checkpoint that reuses them the ratio started above 100% and the
-        // bar sat at full while the model was still downloading. Count the
-        // reused bytes on both sides.
-        val reused = ModelStorage.installedReusedBytes(context, model, sharedExtra)
+    ) = withModelLock(context, model) { transaction ->
+        ModelStorage.ensureDigestCacheLoaded(context)
+        recoverSharedPublication(context, model, transaction)
         val sink = ProgressSink(
-            context, model.downloadBytes(sharedExtra) + reused,
+            context, model.downloadBytes(0L),
             coroutineContext[Job], onProgress,
         )
-        // Reused files contribute to both the numerator and denominator.
-        sink.preset(reused)
+        transaction.prepare(sink::checkCancelled)
+        val dir = transaction.payload
         sink.checkCancelled()
+        val preferGlobalMirrors = ModelDownloadMirrors.shouldPreferGlobal(
+            languageTag = LocaleManager.currentLanguage(context).tag,
+            timeZoneId = TimeZone.getDefault().id,
+        )
 
-        // Cross-process guard: two app processes (e.g. after the service is
-        // restarted while a background download is still running) must never
-        // write the same per-model directory concurrently - they would each
-        // delete the other's `.tmp` and corrupt/reset the download. An OS
-        // file lock on `<dir>/.download.lock` makes that exclusive.
-        //
-        // Within this process an abandoned-but-not-yet-unwound session
-        // (paused mid socket read) holds the in-process session lock, so a
-        // resume waits for it to drain instead of failing on the FileLock.
-        val sessionLock = dirSessionLock(dir)
-        sessionLock.lockInterruptibly()
-        try {
-            val lock = acquireDownloadLock(dir)
-            if (lock == null) {
-                Log.w(TAG, "Download already in progress for ${model.id} in another process; refusing to start")
-                throw AppErrorException(AppError.DownloadLockedByOtherProcess)
+        // Bundle models (e.g. the 4.7 / Qwen4 Hexagon packages) are more than
+        // a single gguf/mmproj pair: a hosted checksum manifest enumerates
+        // every payload file. Supports ModelScope-only, HuggingFace-only, or
+        // dual-source (HF + ModelScope raced via downloadFileMultiSource).
+        val bundleManifest = model.bundleManifestFile
+        if (bundleManifest != null) {
+            val manifestSources = ModelDownloadMirrors.buildModelFileSources(
+                model = model,
+                relativePath = bundleManifest,
+                preferGlobal = preferGlobalMirrors,
+            )
+            if (manifestSources.isEmpty()) {
+                throw RuntimeException("Model ${model.id} has no remote repo for its bundle manifest")
             }
-            try {
-                val preferGlobalMirrors = ModelDownloadMirrors.shouldPreferGlobal(
-                    languageTag = LocaleManager.currentLanguage(context).tag,
-                    timeZoneId = TimeZone.getDefault().id,
-                )
+            val manifestRelativePath = model.expertsDirectory?.let { "$it/manifest.json" }
+            downloadBundle(
+                context, dir, model, bundleManifest, preferGlobalMirrors, sink,
+                deferManifestPath = manifestRelativePath,
+            )
+            model.supplementalDraftSha256?.let { checksum ->
+                val draftRelPath = requireNotNull(model.draftFileName)
+                val draft = File(dir, draftRelPath)
+                val parent = requireNotNull(draft.parentFile)
+                parent.mkdirs()
+                val draftSources = ModelDownloadMirrors.buildModelFileSources(
+                    model = model,
+                    relativePath = draftRelPath,
+                    preferGlobal = preferGlobalMirrors,
+                ).map { FileSource(it.label, URL(it.url)) }
+                if (draftSources.isEmpty()) {
+                    throw RuntimeException("Model ${model.id} has no remote repo for draft $draftRelPath")
+                }
+                sink.message(draft.name)
+                downloadFileMultiSource(context, parent, draft.name, draftSources, null, sink, checksum)
+            }
+            commitDownload(context, model, transaction, sink, beforeInstall)
+            return@withModelLock
+        }
 
-                // Bundle models (e.g. the 4.7 / Qwen4 Hexagon packages) are more than
-                // a single gguf/mmproj pair: a hosted checksum manifest enumerates
-                // every payload file. Supports ModelScope-only, HuggingFace-only, or
-                // dual-source (HF + ModelScope raced via downloadFileMultiSource).
-                val bundleManifest = model.bundleManifestFile
-                if (bundleManifest != null) {
-                    val manifestSources = ModelDownloadMirrors.buildModelFileSources(
-                        model = model,
-                        relativePath = bundleManifest,
+        // Per file, build the *full* candidate-source list. HF + MS run
+        // in parallel; directGgufUrl/directMmprojUrl, if present, are
+        // registered as a third candidate. The first source to deliver
+        // valid response headers wins, the others get disconnected.
+        // Mirrors iOS opt-r1's MBModelDownloadHelperV2.downloadV2.
+        data class FileSpec(
+            val name: String,
+            val sources: List<FileSource>,
+            val md5: String?,
+            val bytes: Long?,
+            /** Save into `<models>/shared/` instead of the per-model directory. */
+            val shared: Boolean = false,
+        )
+
+        val ggufSources = mutableListOf<FileSource>()
+        val mmprojSources = mutableListOf<FileSource>()
+        val acousticSources = mutableListOf<FileSource>()
+
+        if (model.hasRemoteSources) {
+            // HF and MS are registered independently so a model can be
+            // served by just one of them (e.g. Qwen3-VL is ModelScope-only).
+            // A single source is passed to downloadFileMultiSource, which
+            // bypasses the race plumbing and streams directly.
+            fun addRemoteSources(target: MutableList<FileSource>, remotePath: String) {
+                ModelDownloadMirrors.buildModelFileSources(
+                    model = model,
+                    relativePath = remotePath,
+                    preferGlobal = preferGlobalMirrors,
+                ).forEach { target.add(FileSource(it.label, URL(it.url))) }
+            }
+
+            addRemoteSources(ggufSources, model.ggufRemotePath)
+            if (model.isTts) {
+                model.acousticRemotePath?.let { addRemoteSources(acousticSources, it) }
+            } else if (!model.isTextOnly) {
+                model.mmprojRemotePath?.let { addRemoteSources(mmprojSources, it) }
+            }
+        }
+        if (!model.directGgufUrl.isNullOrBlank()) {
+            ggufSources.add(FileSource(context.getString(R.string.source_direct), URL(model.directGgufUrl)))
+        }
+        if (model.isTts && !model.directAcousticUrl.isNullOrBlank()) {
+            acousticSources.add(FileSource(context.getString(R.string.source_direct), URL(model.directAcousticUrl)))
+        }
+        if (!model.isTextOnly && !model.isTts && !model.directMmprojUrl.isNullOrBlank()) {
+            mmprojSources.add(FileSource(context.getString(R.string.source_direct), URL(model.directMmprojUrl)))
+        }
+
+        if (ggufSources.isEmpty()) {
+            throw RuntimeException("Model ${model.id} has no GGUF download source configured")
+        }
+        if (model.isTts && acousticSources.isEmpty()) {
+            throw RuntimeException("Model ${model.id} has no acoustic GGUF download source configured")
+        }
+        if (!model.isTextOnly && !model.isTts && mmprojSources.isEmpty()) {
+            throw RuntimeException("Model ${model.id} has no mmproj download source configured")
+        }
+
+        val files = mutableListOf(
+            FileSpec(model.ggufFileName, ggufSources, model.ggufMd5, model.ggufBytes),
+        )
+        if (model.isTts && model.acousticFileName != null) {
+            files.add(FileSpec(model.acousticFileName, acousticSources, model.acousticMd5, model.acousticBytes))
+        }
+        if (!model.isTextOnly && !model.isTts && model.mmprojFileName != null) {
+            files.add(FileSpec(model.mmprojFileName, mmprojSources, model.mmprojMd5, model.mmprojBytes))
+        }
+        // Extra accessory files (e.g. MOSS-Image TE / VAE / tokenizer),
+        // fetched across all configured remote repos (HF + ModelScope raced
+        // when both exist, or single-repo fallback otherwise). They are
+        // identical across checkpoints of the same family, so they go to
+        // `<models>/shared/` and are fetched once: a file already installed
+        // by any model is skipped here, and one left in this model's own
+        // directory by an older build is adopted instead of downloaded again.
+        //
+        // Deferred to the end of [files]: the DiT is what the user is
+        // actually waiting for, so it goes first instead of sitting behind
+        // a 6 GB text encoder.
+        if (model.extraFiles.isNotEmpty()) {
+            for (name in model.extraFiles) {
+                val srcOverride = model.extraFileSources[name]
+                val extraSources = if (srcOverride != null) {
+                    ModelDownloadMirrors.buildFileSources(
+                        msRepo = srcOverride.msRepo,
+                        msBranch = srcOverride.msBranch,
+                        hfRepo = srcOverride.hfRepo,
+                        hfBranch = srcOverride.hfBranch,
+                        relativePath = srcOverride.remotePath,
                         preferGlobal = preferGlobalMirrors,
                     )
-                    if (manifestSources.isEmpty()) {
-                        throw RuntimeException("Model ${model.id} has no remote repo for its bundle manifest")
-                    }
-                    val manifestRelativePath = model.expertsDirectory?.let { "$it/manifest.json" }
-                    val clearingLegacyManifest = ModelStorage.hasExpertsManifestUpdate(context, model)
-                    downloadBundle(
-                        context, dir, model, bundleManifest, preferGlobalMirrors, sink,
-                        deferManifestPath = manifestRelativePath,
-                        clearLegacyManifest = clearingLegacyManifest,
+                } else {
+                    ModelDownloadMirrors.buildModelFileSources(
+                        model = model,
+                        relativePath = name,
+                        preferGlobal = preferGlobalMirrors,
                     )
-                    model.supplementalDraftSha256?.let { checksum ->
-                        val draftRelPath = requireNotNull(model.draftFileName)
-                        val draft = File(dir, draftRelPath)
-                        val parent = requireNotNull(draft.parentFile)
-                        parent.mkdirs()
-                        val draftSources = ModelDownloadMirrors.buildModelFileSources(
-                            model = model,
-                            relativePath = draftRelPath,
-                            preferGlobal = preferGlobalMirrors,
-                        ).map { FileSource(it.label, URL(it.url)) }
-                        if (draftSources.isEmpty()) {
-                            throw RuntimeException("Model ${model.id} has no remote repo for draft $draftRelPath")
-                        }
-                        sink.message(draft.name)
-                        downloadFileMultiSource(context, parent, draft.name, draftSources, null, sink, checksum)
-                    }
-                    sink.message(context.getString(R.string.download_all_complete))
-                    return@withContext
-                }
-
-                // Per file, build the *full* candidate-source list. HF + MS run
-                // in parallel; directGgufUrl/directMmprojUrl, if present, are
-                // registered as a third candidate. The first source to deliver
-                // valid response headers wins, the others get disconnected.
-                // Mirrors iOS opt-r1's MBModelDownloadHelperV2.downloadV2.
-                data class FileSpec(
-                    val name: String,
-                    val sources: List<FileSource>,
-                    val md5: String?,
-                    val bytes: Long?,
-                    /** Save into `<models>/shared/` instead of the per-model directory. */
-                    val shared: Boolean = false,
+                }.map { FileSource(it.label, URL(it.url)) }
+                files.add(
+                    FileSpec(
+                        name,
+                        extraSources,
+                        null,
+                        model.extraFileBytes[name],
+                        shared = true,
+                    )
                 )
+            }
+        }
 
-                val ggufSources = mutableListOf<FileSource>()
-                val mmprojSources = mutableListOf<FileSource>()
-                val acousticSources = mutableListOf<FileSource>()
+        val racedLabel = files.first().sources.joinToString("+") { it.label }
+        sink.message(context.getString(R.string.download_race_start, racedLabel))
 
-                if (model.hasRemoteSources) {
-                    // HF and MS are registered independently so a model can be
-                    // served by just one of them (e.g. Qwen3-VL is ModelScope-only).
-                    // A single source is passed to downloadFileMultiSource, which
-                    // bypasses the race plumbing and streams directly.
-                    fun addRemoteSources(target: MutableList<FileSource>, remotePath: String) {
-                        ModelDownloadMirrors.buildModelFileSources(
-                            model = model,
-                            relativePath = remotePath,
-                            preferGlobal = preferGlobalMirrors,
-                        ).forEach { target.add(FileSource(it.label, URL(it.url))) }
-                    }
-
-                    addRemoteSources(ggufSources, model.ggufRemotePath)
-                    if (model.isTts) {
-                        model.acousticRemotePath?.let { addRemoteSources(acousticSources, it) }
-                    } else if (!model.isTextOnly) {
-                        model.mmprojRemotePath?.let { addRemoteSources(mmprojSources, it) }
-                    }
-                }
-                if (!model.directGgufUrl.isNullOrBlank()) {
-                    ggufSources.add(FileSource(context.getString(R.string.source_direct), URL(model.directGgufUrl)))
-                }
-                if (model.isTts && !model.directAcousticUrl.isNullOrBlank()) {
-                    acousticSources.add(FileSource(context.getString(R.string.source_direct), URL(model.directAcousticUrl)))
-                }
-                if (!model.isTextOnly && !model.isTts && !model.directMmprojUrl.isNullOrBlank()) {
-                    mmprojSources.add(FileSource(context.getString(R.string.source_direct), URL(model.directMmprojUrl)))
-                }
-
-                if (ggufSources.isEmpty()) {
-                    throw RuntimeException("Model ${model.id} has no GGUF download source configured")
-                }
-                if (model.isTts && acousticSources.isEmpty()) {
-                    throw RuntimeException("Model ${model.id} has no acoustic GGUF download source configured")
-                }
-                if (!model.isTextOnly && !model.isTts && mmprojSources.isEmpty()) {
-                    throw RuntimeException("Model ${model.id} has no mmproj download source configured")
-                }
-
-                val files = mutableListOf(
-                    FileSpec(model.ggufFileName, ggufSources, model.ggufMd5, model.ggufBytes),
+        for (file in files) {
+            // Between files is the cheapest place to honour a pause: the
+            // current file is finished, the rest is left untouched.
+            sink.checkCancelled()
+            if (stopRequested(model.id)) throw DownloadStoppedException(model.id)
+            if (!file.shared) {
+                downloadFileMultiSource(
+                    context, dir, file.name, file.sources, file.md5, sink, expectedBytes = file.bytes,
                 )
-                if (model.isTts && model.acousticFileName != null) {
-                    files.add(FileSpec(model.acousticFileName, acousticSources, model.acousticMd5, model.acousticBytes))
+                continue
+            }
+            stageSharedFile(context, model, transaction, file.name, file.sources, file.bytes, sink)
+        }
+        commitDownload(context, model, transaction, sink, beforeInstall)
+    }
+
+    private suspend fun stageSharedFile(
+        context: Context,
+        model: ModelInfo,
+        transaction: ModelDownloadTransaction,
+        name: String,
+        sources: List<FileSource>,
+        expectedBytes: Long?,
+        sink: ProgressSink,
+    ) {
+        val size = expectedBytes ?: ModelStorage.expectedExtraFileBytes(name)
+        val stage = File(transaction.shared, name)
+        mkdirs(stage.parentFile!!)
+        val readyBytes = withSharedLock(context, name) {
+            val installed = ModelStorage.extraFilePath(context, name)
+            val legacy = File(transaction.payload, name)
+            if (ModelStorage.isCompleteExtraFile(installed, size)) {
+                if (ModelStorage.isCompleteExtraFile(legacy, size)) removeFile(legacy)
+                // Recheck under the shared lock at commit in case another model removes it.
+                return@withSharedLock installed.length()
+            }
+            if (!stage.exists() && ModelStorage.isCompleteExtraFile(legacy, size)) {
+                moveFile(legacy, stage)
+            }
+            if (ModelStorage.isCompleteExtraFile(stage, size)) {
+                // Older installs kept a private duplicate. Leave it in the installed
+                // model until the complete package is committed.
+                if (ModelStorage.isCompleteExtraFile(legacy, size)) removeFile(legacy)
+                stage.length()
+            } else {
+                val temp = File(transaction.shared, "$name.tmp")
+                val oldTemp = File(installed.path + ".tmp")
+                if (!temp.exists() && oldTemp.exists() &&
+                    ModelPrefsStore.getSharedExtraTmpOwner(context, name) == model.id
+                ) {
+                    moveFile(oldTemp, temp)
+                    ModelPrefsStore.clearSharedExtraTmpOwner(context, name, expectedModelId = model.id)
                 }
-                if (!model.isTextOnly && !model.isTts && model.mmprojFileName != null) {
-                    files.add(FileSpec(model.mmprojFileName, mmprojSources, model.mmprojMd5, model.mmprojBytes))
-                }
-                // Extra accessory files (e.g. MOSS-Image TE / VAE / tokenizer),
-                // fetched across all configured remote repos (HF + ModelScope raced
-                // when both exist, or single-repo fallback otherwise). They are
-                // identical across checkpoints of the same family, so they go to
-                // `<models>/shared/` and are fetched once: a file already installed
-                // by any model is skipped here, and one left in this model's own
-                // directory by an older build is adopted instead of downloaded again.
-                //
-                // Deferred to the end of [files]: the DiT is what the user is
-                // actually waiting for, so it goes first instead of sitting behind
-                // a 6 GB text encoder.
-                if (model.extraFiles.isNotEmpty()) {
-                    for (name in model.extraFiles) {
-                        if (ModelStorage.hasExtraFile(context, name)) {
-                            ModelPrefsStore.claimExtraFile(context, model, name)
-                            // Already on disk: it is part of grandTotal minus
-                            // sharedExtraBytes, so it adds nothing to the bar; only
-                            // say so, or the user wonders where the 6 GB went.
-                            sink.message(context.getString(R.string.download_file_ready, name))
-                            Log.i(TAG, "$name already installed in shared/, skipping download")
-                            continue
-                        }
-                        if (ModelStorage.adoptLegacyExtraFile(context, model, name)) {
-                            sink.message(context.getString(R.string.download_file_ready, name))
-                            continue
-                        }
-                        val srcOverride = model.extraFileSources[name]
-                        val extraSources = if (srcOverride != null) {
-                            ModelDownloadMirrors.buildFileSources(
-                                msRepo = srcOverride.msRepo,
-                                msBranch = srcOverride.msBranch,
-                                hfRepo = srcOverride.hfRepo,
-                                hfBranch = srcOverride.hfBranch,
-                                relativePath = srcOverride.remotePath,
-                                preferGlobal = preferGlobalMirrors,
-                            )
-                        } else {
-                            ModelDownloadMirrors.buildModelFileSources(
-                                model = model,
-                                relativePath = name,
-                                preferGlobal = preferGlobalMirrors,
-                            )
-                        }.map { FileSource(it.label, URL(it.url)) }
-                        if (extraSources.isEmpty()) {
-                            throw RuntimeException("Model ${model.id} has extraFile $name but no valid remote repo")
-                        }
-                        files.add(
-                            FileSpec(
-                                name,
-                                extraSources,
-                                null,
-                                model.extraFileBytes[name],
-                                shared = true,
-                            )
-                        )
+                null
+            }
+        }
+        if (readyBytes != null) {
+            sink.fileSkipped(readyBytes)
+            sink.message(context.getString(R.string.download_file_ready, name))
+        } else {
+            check(sources.isNotEmpty()) { "Model ${model.id} has extraFile $name but no valid remote repo" }
+            downloadFileMultiSource(context, transaction.shared, name, sources, null, sink, expectedBytes = size)
+        }
+    }
+
+    private fun transaction(context: Context, model: ModelInfo): ModelDownloadTransaction {
+        require(!model.isLocal) { "Local models have no download transaction" }
+        val modelRoot = File(ModelStorage.modelDir(context))
+        val installed = File(modelRoot, model.effectiveDirName)
+        var remainingCopyBudget: Long? = null
+        return ModelDownloadTransaction(
+            installed = installed,
+            root = File(modelRoot, "downloads/${model.effectiveDirName}"),
+            move = ::moveFile,
+            retain = { from, to, checkCancelled ->
+                if (!tryLink(from, to)) {
+                    // The filesystem may reject links for an individual file even if the
+                    // preflight probe worked. Recheck under the lock before writing data.
+                    val needed = remainingCopyBudget ?: StoragePreflight.checkModelDownloadSpace(
+                        context, model, assumeCopy = true,
+                    ).remainingDownloadBytes
+                    val required = maxOf(needed, from.length())
+                    val available = StoragePreflight.readAvailableBytes(modelRoot)
+                    if (!StoragePreflight.decideDownloadSpace(required, available).hasEnoughSpace) {
+                        throw IOException("Not enough space for package update")
                     }
+                    ModelDownloadTransaction.copyForDownload(from, to, ::moveFile, checkCancelled)
+                    remainingCopyBudget = required - from.length()
                 }
+            },
+            fileIdentity = ::fileIdentity,
+        )
+    }
 
-                // Files that have to come over the wire, DiT first.
-                files.sortByDescending { it.shared }
+    internal fun installedDirectory(context: Context, model: ModelInfo): File {
+        val transaction = transaction(context, model)
+        if (transaction.visibleInstall == transaction.installed) return transaction.installed
 
-                val racedLabel = files.first().sources.joinToString("+") { it.label }
-                sink.message(context.getString(R.string.download_race_start, racedLabel))
-
-                for (file in files) {
-                    // Between files is the cheapest place to honour a pause: the
-                    // current file is finished, the rest is left untouched.
-                    sink.checkCancelled()
-                    if (stopRequested(model.id)) throw DownloadStoppedException(model.id)
-                    if (!file.shared) {
-                        downloadFileMultiSource(
-                            context, dir, file.name, file.sources, file.md5, sink, expectedBytes = file.bytes,
-                        )
-                        continue
-                    }
-                    ModelStorage.liveSharedDownloads.add(file.name)
-                    try {
-                        downloadFileMultiSource(
-                            context, ModelStorage.sharedExtraDir(context), file.name, file.sources, file.md5, sink,
-                            expectedBytes = file.bytes,
-                        )
-                        ModelPrefsStore.claimExtraFile(context, model, file.name)
-                    } finally {
-                        ModelStorage.liveSharedDownloads.remove(file.name)
-                    }
+        // Restore the canonical path before new inference handles can retain a backup
+        // path. A reader that overlaps the live swap must not interfere with its writer.
+        val lockFile = modelLockFile(context, model)
+        val mutex = sessionLock(lockFile)
+        if (!mutex.tryLock()) return transaction.visibleInstall
+        try {
+            acquireDownloadLock(lockFile)?.use {
+                try {
+                    transaction.restoreMissingInstall()
+                } catch (error: IOException) {
+                    Log.w(TAG, "Could not restore installed path for ${model.id}", error)
                 }
-
-                sink.message(context.getString(R.string.download_all_complete))
-            } finally {
-                releaseDownloadLock(lock)
             }
         } finally {
-            // The directory lock file survives a FileLock release, so hand
-            // the in-process monitor back once no session wants it.
-            sessionLock.unlock()
-            if (!sessionLock.hasQueuedThreads() && !sessionLock.isLocked) {
-                dirSessionLocks.remove(dir.absolutePath, sessionLock)
+            mutex.unlock()
+        }
+        return transaction.visibleInstall
+    }
+
+    internal fun pendingCopyBytes(context: Context, model: ModelInfo, assumeCopy: Boolean): Long {
+        val bytes = transaction(context, model).pendingCopyBytes()
+        if (bytes == 0L || assumeCopy) return bytes
+        // Android shared storage can reject hard links even on the same volume.
+        val dir = File(ModelStorage.modelDir(context))
+        return try {
+            val probe = File.createTempFile(".link-probe", null, dir)
+            try {
+                val link = File(probe.path + ".link")
+                if (tryLink(probe, link)) {
+                    link.delete()
+                    0L
+                } else bytes
+            } finally {
+                probe.delete()
+            }
+        } catch (_: IOException) {
+            bytes
+        }
+    }
+
+    internal fun hasStagedDownload(context: Context, model: ModelInfo): Boolean =
+        transaction(context, model).hasPendingFiles
+
+    internal fun hasRetainedCopies(context: Context, model: ModelInfo): Boolean =
+        transaction(context, model).retainedCopyBytes() > 0L
+
+    internal fun stagedBytes(
+        context: Context,
+        model: ModelInfo,
+        includePayload: (File) -> Boolean = { true },
+    ): Long = transaction(context, model).stagedBytes(ModelStorage.sharedExtraDir(context), includePayload)
+
+    internal suspend fun discardDownload(context: Context, model: ModelInfo): Boolean =
+        withModelLock(context, model) { transaction ->
+            recoverSharedPublication(context, model, transaction)
+            withSharedFilesLocked(context, model) {
+                var reclaimedBytes = transaction.stagedBytes(ModelStorage.sharedExtraDir(context)) +
+                    transaction.retainedCopyBytes()
+                for (name in model.extraFiles) {
+                    if (ModelPrefsStore.getSharedExtraTmpOwner(context, name) != model.id) continue
+                    val target = ModelStorage.extraFilePath(context, name)
+                    reclaimedBytes += removeFile(File(target.path + ".tmp"))
+                    reclaimedBytes += removeFile(File(target.path + ".part"))
+                    ModelPrefsStore.clearSharedExtraTmpOwner(context, name, expectedModelId = model.id)
+                }
+                reclaimedBytes += transaction.discard()
+                ModelStorage.invalidateDigestCacheUnder(context, transaction.payload)
+                reclaimedBytes > 0L
+            }
+        }
+
+    internal fun cleanLegacyDownloadResidue(
+        modelsRoot: File,
+        dirName: String,
+    ): DownloadCleanupHelper.CleanupResult.Cleaned? {
+        val lockFile = modelLockFile(modelsRoot, dirName)
+        val mutex = sessionLock(lockFile)
+        if (!mutex.tryLock()) return null
+        try {
+            val lockDir = lockFile.parentFile!!
+            if (!lockDir.isDirectory && !lockDir.mkdirs()) return null
+            return acquireDownloadLock(lockFile)?.use {
+                DownloadCleanupHelper.findLegacyModelResidue(modelsRoot, dirName)?.delete()
+            }
+        } finally {
+            mutex.unlock()
+        }
+    }
+
+    private suspend fun <T> withModelLock(
+        context: Context,
+        model: ModelInfo,
+        block: suspend (ModelDownloadTransaction) -> T,
+    ): T = withContext(Dispatchers.IO) {
+        val lockFile = modelLockFile(context, model)
+        mkdirs(lockFile.parentFile!!)
+        sessionLock(lockFile).withLock {
+            val lock = acquireDownloadLock(lockFile)
+                ?: throw AppErrorException(AppError.DownloadLockedByOtherProcess)
+            lock.use { block(transaction(context, model)) }
+        }
+    }
+
+    private fun modelLockFile(context: Context, model: ModelInfo): File =
+        modelLockFile(File(ModelStorage.modelDir(context)), model.effectiveDirName)
+
+    private fun modelLockFile(modelsRoot: File, dirName: String): File =
+        File(modelsRoot, "downloads/.$dirName.lock")
+
+    internal suspend fun <T> withSharedLock(context: Context, name: String, block: suspend () -> T): T {
+        val lockFile = File(ModelStorage.sharedExtraDir(context), ".$name.download.lock")
+        sessionLock(lockFile).withLock {
+            val lock = acquireDownloadLock(lockFile)
+                ?: throw AppErrorException(AppError.DownloadLockedByOtherProcess)
+            lock.use { return block() }
+        }
+    }
+
+    private suspend fun <T> withSharedFilesLocked(
+        context: Context,
+        model: ModelInfo,
+        block: () -> T,
+    ): T {
+        val names = model.extraFiles.distinct().sorted()
+        suspend fun lockAt(index: Int): T {
+            if (index == names.size) return block()
+            val name = names[index]
+            return withSharedLock(context, name) {
+                ModelStorage.markLiveSharedDownload(name, model.id)
+                try {
+                    lockAt(index + 1)
+                } finally {
+                    ModelStorage.unmarkLiveSharedDownload(name, model.id)
+                }
+            }
+        }
+        return lockAt(0)
+    }
+
+    private suspend fun commitDownload(
+        context: Context,
+        model: ModelInfo,
+        transaction: ModelDownloadTransaction,
+        sink: ProgressSink,
+        beforeInstall: suspend () -> Unit,
+    ) {
+        sink.checkCancelled()
+        if (stopRequested(model.id)) throw DownloadStoppedException(model.id)
+        if (!ModelStorage.modelsExistInDir(transaction.payload, model)) {
+            throw IOException("Downloaded package is missing required files: ${model.id}")
+        }
+        beforeInstall()
+        withContext(NonCancellable) {
+            withSharedFilesLocked(context, model) {
+                try {
+                    publishSharedFiles(context, model, transaction)
+                    transaction.install()
+                } catch (failure: IOException) {
+                    try {
+                        rollbackSharedPublication(context, model, transaction)
+                    } catch (rollback: IOException) {
+                        failure.addSuppressed(rollback)
+                    }
+                    throw failure
+                }
+                model.extraFiles.forEach { ModelPrefsStore.claimExtraFile(context, model, it) }
+                ModelStorage.publishStagedSha256(transaction.payload, transaction.installed)
+                transaction.finish()
+            }
+            sink.message(context.getString(R.string.download_all_complete))
+        }
+    }
+
+    private fun publishSharedFiles(context: Context, model: ModelInfo, transaction: ModelDownloadTransaction) {
+        for (name in model.extraFiles) {
+            val size = model.extraFileBytes[name] ?: ModelStorage.expectedExtraFileBytes(name)
+            val target = ModelStorage.extraFilePath(context, name)
+            if (ModelStorage.isCompleteExtraFile(target, size)) continue
+            val stage = File(transaction.shared, name)
+            if (!ModelStorage.isCompleteExtraFile(stage, size)) throw IOException("Missing staged accessory: $name")
+            val legacyPart = File(target.path + ".part")
+            if (legacyPart.exists()) {
+                if (ModelPrefsStore.getSharedExtraTmpOwner(context, name) != model.id) {
+                    throw IOException("Another task owns the partial accessory: $name")
+                }
+                removeFile(legacyPart)
+            }
+            transaction.publishSharedFile(name, target)
+        }
+    }
+
+    private suspend fun recoverSharedPublication(
+        context: Context,
+        model: ModelInfo,
+        transaction: ModelDownloadTransaction,
+    ) {
+        if (!transaction.hasSharedPublication) return
+        withSharedFilesLocked(context, model) {
+            if (transaction.payload.exists()) {
+                rollbackSharedPublication(context, model, transaction)
+            } else {
+                // The directory swap was committed before the process died.
+                // Preserve its shared files and complete the owner bookkeeping.
+                for (name in model.extraFiles) {
+                    if (ModelStorage.hasExtraFile(context, name, model.extraFileBytes[name])) {
+                        ModelPrefsStore.claimExtraFile(context, model, name)
+                    }
+                }
+                transaction.finish()
             }
         }
     }
 
-    // Cross-process download lock, keyed on the per-model directory.
-    // A held lock keeps its RandomAccessFile open; we store it by path so
-    // release can both drop the FileLock and close the RAF (closing alone
-    // would release the OS lock, but we close explicitly for tidiness).
-    private val downloadLocks = ConcurrentHashMap<String, RandomAccessFile>()
+    private fun rollbackSharedPublication(context: Context, model: ModelInfo, transaction: ModelDownloadTransaction) {
+        for (name in model.extraFiles) {
+            val target = ModelStorage.extraFilePath(context, name)
+            val claimedByAnotherModel = ModelPrefsStore.extraOwners(context, name).any { it != model.id }
+            transaction.rollbackSharedFile(name, target, keepPublished = claimedByAnotherModel)
+        }
+    }
 
-    // Per-directory lock held for the lifetime of one download session.
-    //
-    // java.nio FileLock is per *process*: a second FileLock on the same
-    // file from this process fails (OverlappingFileLockException) instead
-    // of blocking, and it was caught and reported as "another process is
-    // downloading". That is wrong for a session the user just paused: the
-    // old loop may still be sitting in a socket read for a moment while a
-    // resume starts, and the resume must wait for it rather than fail.
-    // This monitor serialises sessions of this process; the file lock
-    // still guards against a genuinely different process.
-    private val dirSessionLocks = ConcurrentHashMap<String, java.util.concurrent.locks.ReentrantLock>()
+    private fun moveFile(from: File, to: File) {
+        try {
+            Os.rename(from.absolutePath, to.absolutePath)
+        } catch (error: ErrnoException) {
+            throw IOException("Could not move $from to $to", error)
+        }
+    }
 
-    private fun dirSessionLock(dir: File): java.util.concurrent.locks.ReentrantLock =
-        dirSessionLocks.getOrPut(dir.absolutePath) { java.util.concurrent.locks.ReentrantLock() }
+    private fun tryLink(from: File, to: File): Boolean {
+        try {
+            Os.link(from.absolutePath, to.absolutePath)
+            return true
+        } catch (error: ErrnoException) {
+            when (error.errno) {
+                OsConstants.EACCES, OsConstants.EPERM, OsConstants.EXDEV,
+                OsConstants.EOPNOTSUPP, OsConstants.ENOSYS, OsConstants.EMLINK -> return false
+                else -> throw IOException("Could not retain $from for download", error)
+            }
+        }
+    }
 
-    private fun acquireDownloadLock(dir: File): FileLock? {
-        val key = dir.absolutePath
+    private fun fileIdentity(file: File): String? = try {
+        val stat = Os.stat(file.absolutePath)
+        "${stat.st_dev}:${stat.st_ino}:${stat.st_size}:${stat.st_mtime}"
+    } catch (_: ErrnoException) {
+        null
+    }
+
+    private fun mkdirs(dir: File) {
+        if (!dir.isDirectory && !dir.mkdirs() && !dir.isDirectory) throw IOException("Could not create $dir")
+    }
+
+    private fun removeFile(file: File): Long {
+        val bytes = file.length()
+        if (file.exists() && !file.delete() && file.exists()) throw IOException("Could not delete $file")
+        return bytes
+    }
+
+    // A paused coroutine can be suspended on one IO thread and finish on
+    // another. Retain one mutex per catalog path so a new session always
+    // waits for the previous writer before attempting the cross-process lock.
+    private val sessionLocks = ConcurrentHashMap<String, Mutex>()
+
+    private fun sessionLock(lockFile: File): Mutex =
+        sessionLocks.getOrPut(lockFile.absolutePath) { Mutex() }
+
+    private class DownloadLock(
+        private val file: RandomAccessFile,
+        private val lock: FileLock,
+    ) : Closeable {
+        override fun close() {
+            try { lock.release() } catch (_: Exception) {}
+            try { file.close() } catch (_: Exception) {}
+        }
+    }
+
+    private fun acquireDownloadLock(lockFile: File): DownloadLock? {
         val raf = try {
-            RandomAccessFile(File(dir, ".download.lock"), "rw")
+            RandomAccessFile(lockFile, "rw")
         } catch (e: Exception) {
             Log.w(TAG, "acquireDownloadLock: cannot open lock file: ${e.message}")
             return null
         }
         return try {
-            val l = raf.channel.tryLock()
-            if (l == null) {
+            val lock = raf.channel.tryLock()
+            if (lock == null) {
                 raf.close()
                 null
             } else {
-                downloadLocks[key] = raf
-                l
+                DownloadLock(raf, lock)
             }
         } catch (e: Exception) {
             Log.w(TAG, "acquireDownloadLock: tryLock failed: ${e.message}")
             try { raf.close() } catch (_: Exception) {}
             null
-        }
-    }
-
-    private fun releaseDownloadLock(lock: FileLock) {
-        try { if (lock.isValid) lock.release() } catch (_: Exception) {}
-        // Close and forget every RAF whose channel no longer holds a lock.
-        val it = downloadLocks.entries.iterator()
-        while (it.hasNext()) {
-            val (_, raf) = it.next()
-            try {
-                val held = raf.channel.tryLock()
-                if (held != null) {
-                    held.release()
-                    raf.close()
-                    it.remove()
-                }
-            } catch (_: Exception) {
-                try { raf.close() } catch (_: Exception) {}
-                it.remove()
-            }
         }
     }
 
@@ -575,7 +820,7 @@ object ModelDownloader {
             (expectedMd5 != null || expectedSha256 != null || expectedBytes != null)
         ) {
             sink.message(context.getString(R.string.download_verifying_existing, fileName))
-            if (matchesExpectation(context, targetFile, expectedMd5, expectedSha256, expectedBytes)) {
+            if (matchesExpectation(targetFile, expectedMd5, expectedSha256, expectedBytes)) {
                 sink.fileSkipped(targetFile.length())
                 sink.message(context.getString(R.string.download_file_ready, fileName))
                 Log.i(TAG, "$fileName already present and matches expectation, skipping download")
@@ -583,8 +828,6 @@ object ModelDownloader {
                 return
             }
             Log.w(TAG, "$fileName already present but does not match expectation; re-downloading")
-            targetFile.delete()
-            if (tmpFile.exists()) tmpFile.delete()
         }
 
         if (tmpFile.exists() &&
@@ -708,13 +951,16 @@ object ModelDownloader {
                 }
             }
 
-            streamWinnerToDisk(context, winner, tmpFile, targetFile, fileName, expectedMd5, resumeFrom, sink, expectedSha256)
+            streamWinnerToDisk(
+                context, winner, tmpFile, targetFile, fileName, expectedMd5, resumeFrom, sink,
+                expectedSha256, expectedBytes,
+            )
         }
     }
 
     /**
      * Streams a successful [winner] connection body into [tmpFile], then
-     * promotes to [targetFile] and verifies MD5. Carries the resume
+     * verifies it and promotes it to [targetFile]. Carries the resume
      * semantics from [downloadFile] (206 -> append, 200 -> truncate, 416
      * -> finalise as-is) so race winners are observationally equivalent
      * to single-source downloads.
@@ -728,7 +974,8 @@ object ModelDownloader {
         expectedMd5: String?,
         resumeFrom: Long,
         sink: ProgressSink,
-        expectedSha256: String? = null,
+        expectedSha256: String?,
+        expectedBytes: Long?,
     ) {
         val source = winner.source
         val conn = winner.conn
@@ -777,14 +1024,9 @@ object ModelDownloader {
                 }
             }
 
-            sink.checkCancelled()
-            if (targetFile.exists()) targetFile.delete()
-            if (!tmpFile.renameTo(targetFile)) {
-                tmpFile.copyTo(targetFile, overwrite = true)
-                tmpFile.delete()
-            }
-
-            verifyOrThrow(context, targetFile, source, expectedMd5, expectedSha256, sink, tmpFile)
+            promoteVerifiedDownload(
+                context, tmpFile, targetFile, source, expectedMd5, expectedSha256, expectedBytes, sink,
+            )
 
             sink.fileFinished(targetFile.length())
             sink.message(context.getString(R.string.download_file_complete, fileName, (targetFile.length() / (1024 * 1024)).toInt()))
@@ -818,8 +1060,8 @@ object ModelDownloader {
         source: String,
         expectedMd5: String?,
         sink: ProgressSink,
-        expectedSha256: String? = null,
-        expectedBytes: Long? = null,
+        expectedSha256: String?,
+        expectedBytes: Long?,
     ) {
         val targetFile = File(dir, fileName)
         val tmpFile = File(dir, "$fileName.tmp")
@@ -833,7 +1075,7 @@ object ModelDownloader {
             (expectedMd5 != null || expectedSha256 != null || expectedBytes != null)
         ) {
             sink.message(context.getString(R.string.download_verifying_existing_src, source, fileName))
-            if (matchesExpectation(context, targetFile, expectedMd5, expectedSha256, expectedBytes)) {
+            if (matchesExpectation(targetFile, expectedMd5, expectedSha256, expectedBytes)) {
                 sink.fileSkipped(targetFile.length())
                 sink.message(context.getString(R.string.download_file_ready, fileName))
                 Log.i(TAG, "$fileName already present and matches expectation, skipping download")
@@ -842,10 +1084,6 @@ object ModelDownloader {
                 return
             }
             Log.w(TAG, "$fileName already present but does not match expectation; re-downloading")
-            targetFile.delete()
-            // The cached .tmp (if any) belonged to a previous, mismatching
-            // version; better to start clean.
-            if (tmpFile.exists()) tmpFile.delete()
         }
 
         if (tmpFile.exists() &&
@@ -956,29 +1194,9 @@ object ModelDownloader {
                 }
             }
 
-            // Promote .tmp -> final. Be defensive: another process, an OS
-            // cleanup, or a 200-restart may have removed the .tmp between
-            // the write and here. Never let a missing .tmp throw
-            // NoSuchFileException - fall back to an already-complete target
-            // if one exists, else fail with a clear message.
-            sink.checkCancelled()
-            if (targetFile.exists()) targetFile.delete()
-            if (tmpFile.exists()) {
-                if (!tmpFile.renameTo(targetFile)) {
-                    tmpFile.copyTo(targetFile, overwrite = true)
-                    tmpFile.delete()
-                }
-            } else if (!targetFile.exists()) {
-                // Neither .tmp nor final is present. If the server told us
-                // this was already complete (416) we cannot recover here;
-                // otherwise it's a genuine failure.
-                Log.e(TAG, "$fileName: .tmp vanished before finalize (and no final file)")
-                throw java.io.IOException("$fileName: temporary file disappeared before it could be finalized; will retry from scratch")
-            } else {
-                Log.w(TAG, "$fileName: .tmp missing but final file already present; using it")
-            }
-
-            verifyOrThrow(context, targetFile, source, expectedMd5, expectedSha256, sink, tmpFile)
+            promoteVerifiedDownload(
+                context, tmpFile, targetFile, source, expectedMd5, expectedSha256, expectedBytes, sink,
+            )
 
             sink.fileFinished(targetFile.length())
             sink.message(context.getString(R.string.download_file_complete, fileName, (targetFile.length() / (1024 * 1024)).toInt()))
@@ -1009,63 +1227,73 @@ object ModelDownloader {
     // invoke this with at least one expectation set. Hash beats size:
     // SHA-256 > MD5 > exact byte length.
     private fun matchesExpectation(
-        context: Context,
         file: File,
         expectedMd5: String?,
         expectedSha256: String?,
         expectedBytes: Long?,
     ): Boolean = when {
-        expectedSha256 != null -> {
-            val actual = ModelStorage.computeDigest(file, "SHA-256")
-            val ok = actual.equals(expectedSha256, ignoreCase = true)
-            if (ok) ModelStorage.recordVerifiedSha256(context, file, actual)
-            ok
-        }
+        expectedSha256 != null -> ModelStorage.cachedSha256(file)?.equals(expectedSha256, ignoreCase = true) == true
         expectedMd5 != null -> ModelStorage.computeMd5(file).equals(expectedMd5, ignoreCase = true)
         expectedBytes != null -> file.length() == expectedBytes
         else -> true
     }
 
-    // Verifies [file] against whichever hash is pinned (SHA-256 preferred,
-    // MD5 fallback). Deletes the file and throws on mismatch. A no-op when
-    // neither hash is set.
-    private fun verifyOrThrow(
+    private fun promoteVerifiedDownload(
         context: Context,
-        file: File,
+        tmpFile: File,
+        targetFile: File,
         source: String,
         expectedMd5: String?,
         expectedSha256: String?,
+        expectedBytes: Long?,
         sink: ProgressSink,
-        tmpFile: File? = null,
     ) {
+        sink.checkCancelled()
+        val name = targetFile.name
+        if (!tmpFile.isFile) {
+            throw IOException("$name: temporary download disappeared before it could be installed")
+        }
         when {
             expectedSha256 != null -> {
-                sink.message(context.getString(R.string.download_verifying_sha256, source, file.name))
-                val actual = ModelStorage.computeDigest(file, "SHA-256")
+                sink.message(context.getString(R.string.download_verifying_sha256, source, name))
+                val actual = ModelStorage.computeDigest(tmpFile, "SHA-256")
                 if (!actual.equals(expectedSha256, ignoreCase = true)) {
-                    Log.e(TAG, "${file.name} SHA-256 mismatch: expected $expectedSha256, got $actual")
-                    file.delete()
-                    tmpFile?.let { if (it.exists()) it.delete() }
+                    Log.e(TAG, "$name SHA-256 mismatch: expected $expectedSha256, got $actual")
+                    tmpFile.delete()
                     throw RuntimeException(
-                        context.getString(R.string.download_sha256_failed, file.name, expectedSha256, actual)
+                        context.getString(R.string.download_sha256_failed, name, expectedSha256, actual)
                     )
                 }
-                ModelStorage.recordVerifiedSha256(context, file, actual)
-                Log.i(TAG, "${file.name} SHA-256 OK ($actual)")
             }
             expectedMd5 != null -> {
-                sink.message(context.getString(R.string.download_verifying_md5, source, file.name))
-                val actual = ModelStorage.computeMd5(file)
+                sink.message(context.getString(R.string.download_verifying_md5, source, name))
+                val actual = ModelStorage.computeMd5(tmpFile)
                 if (!actual.equals(expectedMd5, ignoreCase = true)) {
-                    Log.e(TAG, "${file.name} MD5 mismatch: expected $expectedMd5, got $actual")
-                    file.delete()
-                    tmpFile?.let { if (it.exists()) it.delete() }
+                    Log.e(TAG, "$name MD5 mismatch: expected $expectedMd5, got $actual")
+                    tmpFile.delete()
                     throw RuntimeException(
-                        context.getString(R.string.download_md5_failed, file.name, expectedMd5, actual)
+                        context.getString(R.string.download_md5_failed, name, expectedMd5, actual)
                     )
                 }
-                Log.i(TAG, "${file.name} MD5 OK ($actual)")
             }
+            expectedBytes != null && expectedBytes > 0 && tmpFile.length() != expectedBytes -> {
+                val actual = tmpFile.length()
+                // Keep a shorter partial response eligible for Range resume.
+                if (actual > expectedBytes) tmpFile.delete()
+                throw IOException("$name: downloaded $actual bytes, expected $expectedBytes")
+            }
+        }
+
+        sink.checkCancelled()
+        // Both paths are in the same directory. A failed replacement preserves
+        // the verified temporary file and the previous installation.
+        try {
+            Os.rename(tmpFile.absolutePath, targetFile.absolutePath)
+        } catch (error: ErrnoException) {
+            throw IOException("Could not install downloaded $name", error)
+        }
+        if (expectedSha256 != null) {
+            ModelStorage.recordVerifiedSha256(context, targetFile, expectedSha256.lowercase())
         }
     }
 
@@ -1081,7 +1309,6 @@ object ModelDownloader {
         preferGlobalMirrors: Boolean,
         sink: ProgressSink,
         deferManifestPath: String? = null,
-        clearLegacyManifest: Boolean = false,
     ) {
         val manifestSources = ModelDownloadMirrors.buildModelFileSources(
             model = model,
@@ -1104,23 +1331,12 @@ object ModelDownloader {
             },
         )
         Log.i(TAG, "Loaded bundle manifest (${rawEntries.size} entries) from ${winningSource.label}")
-        // Always commit `<expertsDir>/manifest.json` last so a paused
-        // mid-update download never leaves a mixed expert directory marked
-        // ready. Delete the legacy manifest only after the remote manifest
-        // fetch succeeded, so an offline Update tap preserves a runnable
-        // legacy bundle.
+        // Stage the expert manifest after its payload files. The live package is untouched.
         val entries = if (deferManifestPath != null) {
             rawEntries.filterNot { it.second == deferManifestPath } +
                 rawEntries.filter { it.second == deferManifestPath }
         } else {
             rawEntries
-        }
-        if (clearLegacyManifest && deferManifestPath != null) {
-            val oldManifest = File(dir, deferManifestPath)
-            if (oldManifest.exists() && oldManifest.delete()) {
-                ModelStorage.invalidateDigestCacheUnder(context, oldManifest)
-                Log.i(TAG, "Cleared legacy $deferManifestPath before in-place bundle update")
-            }
         }
         sink.message(context.getString(R.string.download_bundle_start, entries.size, manifestName))
         entries.forEachIndexed { index, (sha256, relativePath) ->

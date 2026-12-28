@@ -218,8 +218,27 @@ struct dspine_mt_walk_guard {
 };
 
 
-// Block-Mean Key Proxy sparse KV cell selector
+// Block-Mean Key Proxy sparse KV cell selector (LLAMA_DSPINE_FALLBACK_MODE=2/3)
 bool dspine_select_block_mean_kv_cells(
+        const llama_model          & model_dft,
+        const llama_model          * model_tgt,
+        const llama_kv_cache       * tgt_kv,
+        llama_dspine_step_state    & st,
+        int32_t                      slot_idx,
+        int32_t                      tgt_lid,
+        llama_seq_id                 seq_id,
+        int32_t                      kv_stream_off,
+        int32_t                      anc_pos,
+        const float                * aux_prev,
+        bool                         valid_prev,
+        const std::vector<int32_t> & cells_in,
+        int32_t                      k_sel,
+        int32_t                      env_fallback_wloc,
+        int32_t                      n_threads,
+        std::vector<int32_t>       & out_cells);
+
+// Quest (K_min, K_max) + FWHT rotated-domain sparse KV cell selector (LLAMA_DSPINE_FALLBACK_MODE=4/5)
+bool dspine_select_quest_kv_cells(
         const llama_model          & model_dft,
         const llama_model          * model_tgt,
         const llama_kv_cache       * tgt_kv,

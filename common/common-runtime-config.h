@@ -34,6 +34,7 @@ struct common_runtime_config {
     int32_t     draft_max_ctx           = 0;     // LLAMA_DRAFT_MAX_CTX (>0 caps safe draft ctx)
     bool        dflash_causal           = false; // LLAMA_DFLASH_CAUSAL (non-empty and != "0")
     bool        dflash_fused_inject     = true;  // LLAMA_DFLASH_FUSED_INJECT (false iff exact "0")
+    bool        dflash_fused_inject_denoise = false; // LLAMA_DFLASH_FUSED_INJECT_DENOISE (exact "1" only)
     bool        dflash_defer_process    = true;  // LLAMA_DFLASH_DEFER_PROCESS (false iff exact "0")
     int         spec_adaptive           = -1;    // LLAMA_SPEC_ADAPTIVE (-1=unset, 0=off, 1=on)
     bool        dspark_media_features   = false; // LLAMA_DSPARK_MEDIA_FEATURES (non-empty and != '0')
@@ -264,6 +265,9 @@ struct common_runtime_config {
         if (!dflash_fused_inject) {
             append("dflash_fused_inject=0");
         }
+        if (dflash_fused_inject_denoise) {
+            append("dflash_fused_inject_denoise=1");
+        }
         if (!dflash_defer_process) {
             append("dflash_defer_process=0");
         }
@@ -340,6 +344,9 @@ private:
             cfg.dflash_causal = (*v != '\0' && std::strcmp(v, "0") != 0);
         }
         cfg.dflash_fused_inject     = parse_not_exact_zero(get("LLAMA_DFLASH_FUSED_INJECT"));
+        if (const char * v = get("LLAMA_DFLASH_FUSED_INJECT_DENOISE")) {
+            cfg.dflash_fused_inject_denoise = std::strcmp(v, "1") == 0;
+        }
         cfg.dflash_defer_process    = parse_not_exact_zero(get("LLAMA_DFLASH_DEFER_PROCESS"));
         cfg.spec_adaptive           = parse_spec_adaptive(get("LLAMA_SPEC_ADAPTIVE"));
         cfg.dspark_media_features   = parse_non_zero_char(get("LLAMA_DSPARK_MEDIA_FEATURES"));

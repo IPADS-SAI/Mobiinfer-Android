@@ -4,10 +4,10 @@
 Pure-Python validator with zero external tool dependencies (single source of truth
 for both PR CI debug APKs and full release/debug channel APKs):
   - Verifies required arm64-v8a shared libraries are present, non-empty, and unique:
-      * Default mode: libmobiinfer.so, libllama.so
+      * Default mode: libmobiinfer.so, libllama.so, libmobi_cpu_probe.so
       * --require-imagegen: adds libimagegen.so, libstable-diffusion.so, and all
         5 image DSP skels (libggml-htp-img-v{73,75,79,81,85}.so)
-      * --full-release: requires all 15 release host AArch64 libraries and all
+      * --full-release: requires all release host AArch64 libraries and all
         10 Hexagon DSP skels (libggml-htp-{,img-}v{73,75,79,81,85}.so)
       * --expect-no-imagegen: asserts no imagegen host libs or image DSP skels exist
   - Parses ELF headers & program headers of every lib/arm64-v8a/*.so (and verifies
@@ -31,13 +31,13 @@ from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
 ABI_PREFIX = "lib/arm64-v8a/"
-BASE_REQUIRED_LIBS = ("libmobiinfer.so", "libllama.so")
+BASE_REQUIRED_LIBS = ("libmobiinfer.so", "libllama.so", "libmobi_cpu_probe.so")
 IMAGEGEN_HOST_LIBS = ("libimagegen.so", "libstable-diffusion.so")
 IMAGEGEN_REQUIRED_LIBS = IMAGEGEN_HOST_LIBS  # Backward-compatible alias
 SKEL_VERSIONS = (73, 75, 79, 81, 85)
 IMAGEGEN_SKEL_LIBS = tuple(f"libggml-htp-img-v{v}.so" for v in SKEL_VERSIONS)
 RELEASE_HOST_LIBS = frozenset({
-    "libmobiinfer.so",
+    *BASE_REQUIRED_LIBS,
     "libggml-hexagon.so",
     "libimagegen.so",
     "libstable-diffusion.so",
@@ -47,7 +47,6 @@ RELEASE_HOST_LIBS = frozenset({
     "libggml-cpu-v86.so",
     "libggml-vulkan.so",
     "libkleidiai.so",
-    "libllama.so",
     "libllama-common.so",
     "libmtmd.so",
     "libomni.so",
@@ -296,7 +295,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument(
         "--full-release",
         action="store_true",
-        help="Enforce all 15 release host libs, all 10 Hexagon skels (with e_flags ISA check), and 16 KB alignment",
+        help="Enforce all release host libs, all 10 Hexagon skels (with e_flags ISA check), and 16 KB alignment",
     )
     parser.add_argument(
         "--expect-no-imagegen",

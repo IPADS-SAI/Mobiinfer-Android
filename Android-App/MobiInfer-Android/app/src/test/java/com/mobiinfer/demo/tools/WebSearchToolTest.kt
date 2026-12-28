@@ -598,6 +598,185 @@ class WebSearchToolTest {
     }
 
     @Test
+    fun exaRateLimitDetectedDistinctFromMalformedAndAutoFallsBackAcrossKeylessProviders() = runBlocking {
+        val exaMetaRateLimited = """{"jsonrpc":"2.0","id":1,"result":{"isError":true,"_meta":{"ai.exa/rateLimited":true},"content":[{"type":"text","text":"Rate limit exceeded. Please try again later."}]}}"""
+        val exaProvider = ConfigurableWebSearchProvider(WebSearchProviderConfig(WebSearchProviderType.EXA))
+        assertNull(exaProvider.parseResponse(exaMetaRateLimited, 5))
+        assertEquals(WebSearchTool.SearchErrorCode.RATE_LIMITED, exaProvider.detectErrorCode(exaMetaRateLimited))
+
+        // Verify default keyless fallback order for built-in default endpoints only.
+        assertEquals(
+            listOf("parallel", "tinyfish"),
+            WebSearchTool.defaultKeylessFallbacksFor(WebSearchProviderConfig(WebSearchProviderType.EXA))
+                .map { it.providerName },
+        )
+        assertEquals(
+            listOf("tinyfish", "exa"),
+            WebSearchTool.defaultKeylessFallbacksFor(WebSearchProviderConfig(WebSearchProviderType.PARALLEL))
+                .map { it.providerName },
+        )
+        assertEquals(
+            listOf("parallel", "exa"),
+            WebSearchTool.defaultKeylessFallbacksFor(WebSearchProviderConfig(WebSearchProviderType.TINYFISH))
+                .map { it.providerName },
+        )
+        assertTrue(
+            WebSearchTool.defaultKeylessFallbacksFor(
+                WebSearchProviderConfig(WebSearchProviderType.EXA, endpointUrl = "https://custom.example/mcp")
+            ).isEmpty()
+        )
+
+        val parallelInner = """{"results":[{"url":"https://fallback.example/a","title":"Fallback Hit","excerpts":["Served by Parallel"]}]}"""
+        val parallelOk = """{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":${jsonStringLiteral(parallelInner)}}]}}"""
+        val tinyInner = """{"results":[{"url":"https://tiny.example/b","title":"TinyFish Hit","snippet":"Served by TinyFish"}]}"""
+        val tinyOk = """{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":${jsonStringLiteral(tinyInner)}}]}}"""
+
+        val hitPaths = CopyOnWriteArrayList<String>()
+        LoopbackHttpServer { req ->
+            hitPaths.add(req.path)
+            when (req.path) {
+                "/exa-rl" -> RawHttpResponse(
+                    status = 200,
+                    headers = mapOf("Content-Type" to "application/json"),
+                    body = exaMetaRateLimited.toByteArray(Charsets.UTF_8),
+                )
+                "/parallel-503" -> RawHttpResponse(
+                    status = 503,
+                    headers = mapOf("Content-Type" to "application/json"),
+                    body = """{"error":"service unavailable"}""".toByteArray(Charsets.UTF_8),
+                )
+                "/parallel-ok" -> RawHttpResponse(
+                    status = 200,
+                    headers = mapOf("Content-Type" to "application/json"),
+                    body = parallelOk.toByteArray(Charsets.UTF_8),
+                )
+                "/tinyfish-ok" -> RawHttpResponse(
+                    status = 200,
+                    headers = mapOf("Content-Type" to "application/json"),
+                    body = tinyOk.toByteArray(Charsets.UTF_8),
+                )
+                else -> RawHttpResponse(404, mapOf("Content-Type" to "application/json"), ByteArray(0))
+            }
+        }.use { server ->
+            // 1) Standalone Exa without fallbacks reports RATE_LIMITED (not INVALID_RESPONSE).
+            val soloExa = WebSearchTool(
+                providerConfig = WebSearchProviderConfig(
+                    type = WebSearchProviderType.EXA,
+                    endpointUrl = "http://127.0.0.1:${server.port}/exa-rl",
+                ),
+                httpClient = loopbackHttpClient(),
+                fallbackProviders = emptyList(),
+            )
+            val rlOutcome = soloExa.search(WebSearchTool.WebSearchRequest("weather"))
+            assertTrue(rlOutcome is WebSearchTool.SearchOutcome.Failure)
+            rlOutcome as WebSearchTool.SearchOutcome.Failure
+            assertEquals(WebSearchTool.SearchErrorCode.RATE_LIMITED, rlOutcome.errorCode)
+            assertTrue(rlOutcome.safeMessage.contains("rate limit", ignoreCase = true))
+
+            // 2) Exa rate-limited -> Parallel 503 -> TinyFish 200 succeeds transparently!
+            hitPaths.clear()
+            val chainTool = WebSearchTool(
+                providerConfig = WebSearchProviderConfig(
+                    type = WebSearchProviderType.EXA,
+                    endpointUrl = "http://127.0.0.1:${server.port}/exa-rl",
+                ),
+                httpClient = loopbackHttpClient(),
+                fallbackProviders = listOf(
+                    WebSearchProvider.fromConfig(
+                        WebSearchProviderConfig(
+                            type = WebSearchProviderType.PARALLEL,
+                            endpointUrl = "http://127.0.0.1:${server.port}/parallel-503",
+                        )
+                    ),
+                    WebSearchProvider.fromConfig(
+                        WebSearchProviderConfig(
+                            type = WebSearchProviderType.TINYFISH,
+                            endpointUrl = "http://127.0.0.1:${server.port}/tinyfish-ok",
+                        )
+                    ),
+                ),
+            )
+            val chainRes = chainTool.execute(
+                request = ToolCallRequest(
+                    callId = "ws_chain",
+                    toolName = WebSearchTool.TOOL_NAME,
+                    argumentsJson = """{"q":"latest news","max_results":"3"}""",
+                    risk = McpToolClassifier.ToolRisk.READ_ONLY,
+                ),
+                context = defaultContext(),
+            )
+            assertFalse("Expected failover success, got: ${chainRes.content}", chainRes.isError)
+            assertTrue(chainRes.taintsTurn)
+            assertTrue(chainRes.content.contains("""source="web_search:tinyfish""""))
+            assertTrue(chainRes.content.contains("Served by TinyFish"))
+            assertEquals(listOf("/exa-rl", "/parallel-503", "/tinyfish-ok"), hitPaths.toList())
+        }
+    }
+
+    @Test
+    fun transientNetworkErrorRetriesOnceBeforeFailingOverAndParsesQueryAliasesAndStringMaxResults() = runBlocking {
+        val attempts = AtomicInteger(0)
+        val okClient = SafeHttpClient(
+            defaultConfig = SafeHttpClient.Config(ssrfPolicy = SsrfGuard.Policy.explicitLoopback()),
+            dnsResolver = loopbackDns(),
+            connectionOpener = SafeHttpClient.ConnectionOpener { url, _ ->
+                val n = attempts.incrementAndGet()
+                if (n == 1) {
+                    throw IOException("transient reset")
+                }
+                object : java.net.HttpURLConnection(url) {
+                    private val out = ByteArrayOutputStream()
+                    override fun connect() = Unit
+                    override fun disconnect() = Unit
+                    override fun usingProxy(): Boolean = false
+                    override fun getOutputStream(): OutputStream = out
+                    override fun getResponseCode(): Int = 200
+                    override fun getContentType(): String = "application/json"
+                    override fun getHeaderField(name: String?): String? =
+                        if (name.equals("Content-Type", ignoreCase = true)) "application/json" else null
+                    override fun getHeaderFields(): MutableMap<String, MutableList<String>> =
+                        linkedMapOf("Content-Type" to mutableListOf("application/json"))
+                    override fun getInputStream(): InputStream =
+                        """{"results":[{"title":"Retry OK","url":"https://retry.example/1","content":"Recovered"}]}"""
+                            .toByteArray(Charsets.UTF_8).inputStream()
+                }
+            },
+        )
+        val tool = WebSearchTool(
+            providerConfig = WebSearchProviderConfig(
+                type = WebSearchProviderType.SEARXNG,
+                endpointUrl = "http://127.0.0.1:8089/search",
+            ),
+            httpClient = okClient,
+            ioDispatcher = Dispatchers.Unconfined,
+        )
+
+        // Verify query aliases ("q", "search_query") and numeric string max_results ("5").
+        assertEquals(
+            WebSearchTool.WebSearchRequest("alias one", 4),
+            tool.parseArgumentsJson("""{"q":"alias one","max_results":"4"}"""),
+        )
+        assertEquals(
+            WebSearchTool.WebSearchRequest("alias two", 10),
+            tool.parseArgumentsJson("""{"search_query":"alias two","max_results":"25"}"""),
+        )
+        assertNull(tool.parseArgumentsJson("""{"q":"bad","max_results":"0"}"""))
+
+        val res = tool.execute(
+            request = ToolCallRequest(
+                callId = "ws_retry",
+                toolName = WebSearchTool.TOOL_NAME,
+                argumentsJson = """{"search_query":"retry me","max_results":"2"}""",
+                risk = McpToolClassifier.ToolRisk.READ_ONLY,
+            ),
+            context = defaultContext(remainingBudgetMs = 10_000L),
+        )
+        assertFalse("Expected retry to succeed, got: ${res.content}", res.isError)
+        assertEquals(2, attempts.get())
+        assertTrue(res.content.contains("Recovered"))
+    }
+
+    @Test
     fun deepseekProviderSendsBearerAndParsesSummaryAndSnippet() = runBlocking {
         val captured = AtomicReference<CapturedRequest?>()
         val deepseekJson = """
@@ -1448,5 +1627,89 @@ class WebSearchToolTest {
             }
             executor.shutdownNow()
         }
+    }
+
+    @Test
+    fun keenableProviderSendsPostJsonWithApiKeyHeaderAndParsesSnippet() = runBlocking {
+        val captured = AtomicReference<CapturedRequest?>()
+        val keenableJson = """
+            {
+              "results": [
+                {
+                  "title": "Keenable result",
+                  "url": "https://example.com/keenable",
+                  "snippet": "Snippet from Keenable."
+                }
+              ]
+            }
+        """.trimIndent()
+
+        LoopbackHttpServer { req ->
+            captured.set(req)
+            RawHttpResponse(
+                status = 200,
+                headers = mapOf("Content-Type" to "application/json; charset=utf-8"),
+                body = keenableJson.toByteArray(Charsets.UTF_8),
+            )
+        }.use { server ->
+            val keyFixture = "example-keenable-fixture-001"
+            val tool = WebSearchTool(
+                providerConfig = WebSearchProviderConfig(
+                    type = WebSearchProviderType.KEENABLE,
+                    endpointUrl = "http://127.0.0.1:${server.port}/v1/search",
+                    apiKey = keyFixture,
+                ),
+                httpClient = loopbackHttpClient(),
+            )
+
+            val result = tool.execute(
+                request = ToolCallRequest(
+                    callId = "ws_keenable",
+                    toolName = WebSearchTool.TOOL_NAME,
+                    argumentsJson = """{"query":"hexagon hmx","max_results":4}""",
+                    risk = McpToolClassifier.ToolRisk.READ_ONLY,
+                ),
+                context = defaultContext(),
+            )
+
+            assertFalse("Expected success, got: ${result.content}", result.isError)
+            assertTrue(result.content.contains("""source="web_search:keenable""""))
+            assertTrue(result.content.contains("Snippet from Keenable."))
+            assertFalse(result.content.contains(keyFixture))
+
+            val req = captured.get()!!
+            assertEquals("POST", req.method)
+            assertEquals("/v1/search", req.path)
+            assertEquals(keyFixture, req.headers["x-api-key"])
+            assertNull(req.headers["authorization"])
+
+            val bodyText = String(req.bodyBytes, Charsets.UTF_8)
+            val parsedBody = LocalServerChatClient.MinimalJson.parse(bodyText) as Map<*, *>
+            assertEquals(setOf("query", "max_results"), parsedBody.keys)
+            assertEquals("hexagon hmx", parsedBody["query"])
+            assertEquals(4L, parsedBody["max_results"])
+            assertFalse("API key must never be placed in POST body", bodyText.contains(keyFixture))
+        }
+    }
+
+    @Test
+    fun keenableProviderRequiresApiKey() = runBlocking {
+        val tool = WebSearchTool(
+            providerConfig = WebSearchProviderConfig(
+                type = WebSearchProviderType.KEENABLE,
+                endpointUrl = "https://api.keenable.ai/v1/search",
+                apiKey = "",
+            ),
+        )
+        val result = tool.execute(
+            request = ToolCallRequest(
+                callId = "ws_keenable_nokey",
+                toolName = WebSearchTool.TOOL_NAME,
+                argumentsJson = """{"query":"hexagon hmx"}""",
+                risk = McpToolClassifier.ToolRisk.READ_ONLY,
+            ),
+            context = defaultContext(),
+        )
+        assertTrue(result.isError)
     }
 }

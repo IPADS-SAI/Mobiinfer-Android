@@ -141,6 +141,11 @@
     <string name="metric_prefill">Prefill %.1f tok/s</string>
     <string name="metric_decode">Decode %.1f tok/s</string>
     <string name="metric_total">总耗时 %1$s</string>
+    <string name="metric_prefill_tokens">Prefill: %1$d tokens</string>
+    <string name="metric_decode_tokens">Decode: %1$d tokens</string>
+    <string name="metric_context_folded_saved">✦ 已自动压缩上下文（省 ~%1$d tokens）</string>
+    <string name="context_folding_in_progress">正在压缩上下文…</string>
+    <string name="context_folding_done_prefilling">上下文已压缩（省 ~%1$d tokens）· 读取中…</string>
     <string name="metric_separator"> · </string>
     <string name="image_desc">图片</string>
     <string name="disclaimer">由 AI 生成，不代表我们的观点。请勿删除此声明。</string>
@@ -235,6 +240,17 @@
     <string name="download_complete_status">下载完成! 请点击加载模型</string>
     <string name="download_complete_toast">下载完成!</string>
     <string name="download_cancelled">已取消下载</string>
+    <string name="download_cancel_task">取消下载</string>
+    <string name="download_stop_dialog_title">取消 %1$s 的下载？</string>
+    <string name="download_stop_back">返回</string>
+    <string name="download_discard_task_message">本次下载的文件将被删除，已安装的模型文件会保留。</string>
+    <string name="download_discard_task_files">删除本次下载的文件</string>
+    <string name="model_download_discarding">正在删除本次下载的文件…</string>
+    <string name="model_download_installing">正在安装模型文件…</string>
+    <string name="model_download_stopping">正在停止下载…</string>
+    <string name="model_download_discard_failed">未能删除本次下载的全部文件</string>
+    <string name="model_download_discarded">本次下载的文件已删除</string>
+    <string name="model_delete_residual_files">部分模型文件未能删除</string>
     <string name="download_failed">下载失败: %1$s</string>
     <string name="toast_notification_denied">未授权通知权限，下载会继续，但你将看不到进度通知</string>
     <string name="delete_dialog_title">删除模型文件</string>
@@ -404,7 +420,13 @@
     <string name="model_retired_incomplete_state">已弃用 · 文件不完整（仅可删除释放空间）</string>
     <string name="model_retired_incomplete_toast">该旧版模型已弃用且本地文件不完整，请点击删除以释放空间</string>
     <string name="model_retired_download_disabled">该模型档位已弃用，不再提供下载；请改用纯 NPU 新档或删除旧文件释放空间</string>
-    <string name="model_update_available_state">旧版权重可用（可更新或删除）</string>
+    <string name="model_update_available_state">有可用更新</string>
+    <string name="model_update_component_draft">草稿模型</string>
+    <string name="model_update_component_vision">视觉组件</string>
+    <string name="model_update_component_experts">专家权重</string>
+    <string name="model_update_component_separator">、</string>
+    <string name="model_update_available_components">可更新%1$s</string>
+    <string name="model_update_available_components_size">可更新%1$s，需下载 %2$s</string>
     <string name="model_update_confirm">更新</string>
     <string name="model_not_downloaded_hint">该模型尚未下载，发送消息时会提示下载</string>
     <string name="advanced_settings">高级设置</string>
@@ -428,7 +450,7 @@
     <string name="model_desc_minicpm5_q3k">MiniCPM5 15B-A2.5B 轻量级端侧 MoE（Q4_K 稠密主干 + imatrix Q3_K Compact 27 层 Hexagon 专家 + DSpark Q4_0 投机草稿，约 7.1 GB，适配 8–16 GB 内存设备）。</string>
     <string name="model_desc_minicpm5_q40">MiniCPM5 15B-A2.5B Q4_0 高精度端侧 MoE（Q4_K 稠密主干 + imatrix Q4_0 27 层 Hexagon 专家 + DSpark Q4_0 投机草稿，约 8.9 GB，支持 12 GB+ 全驻留与 8 GB+ 弹性缓存）。</string>
     <string name="model_desc_minicpm5_q4km_std">MiniCPM5 15B-A2.5B Q4_K_M 标准单文件 GGUF（约 9.1 GB，适配非骁龙 Vulkan GPU / CPU 文件映射推理）。</string>
-    <string name="model_desc_qwen4_q4k_retired">已弃用（已由纯 NPU IQ4 / IQ5 替代）：已下载的本地权重可继续运行，或点击删除释放约 34.7 GB 空间。</string>
+    <string name="model_desc_qwen4_q4k_retired">已弃用（已由纯 NPU HQ4 / HQ5 替代）：已下载的本地权重可继续运行，或点击删除释放约 34.7 GB 空间。</string>
     <string name="model_desc_qwen4_q2k">Qwen4-35B-A3B Q2_K 端侧 MoE 低内存高速档（Fast-LES-Q4_0 稠密主干 + imatrix Q2_K 40 层专家 + DFlash2 Q4_0 草稿，约 25.0 GB）。</string>
     <string name="model_desc_qwen4_q2k_std">Qwen4 35B-A3B Q2_K 标准单文件 GGUF（约 23.8 GB，适配非骁龙 Vulkan GPU / CPU 文件映射推理）。</string>
     <string name="model_desc_qwen35_35b_q2k">Qwen3.5 35B-A3B 端侧 MoE 低内存档；主模型与专家为 Q2_K imatrix，一键下载主模型、视觉投影、DSpark 草稿和 41 层专家</string>
@@ -466,6 +488,8 @@
     <string name="benchmark_label_backend">后端</string>
     <string name="benchmark_label_device">设备</string>
     <string name="benchmark_label_config">配置</string>
+    <string name="benchmark_label_requested_budget">请求内存预算</string>
+    <string name="benchmark_label_startup_budget">启动内存预算</string>
     <string name="benchmark_label_prefill">Prefill 速度</string>
     <string name="benchmark_label_ttft">首字延迟 (TTFT)</string>
     <string name="benchmark_label_decode">Decode 速度</string>
@@ -562,6 +586,7 @@
     <string name="image_param_seed_use_last">用上一张的种子（%1$d）</string>
     <string name="image_result_seed">种子 %1$d</string>
     <string name="config_reload_for_prompt">已切换生成图片工具，语言模型将在下次对话时重新加载。</string>
+    <string name="config_reload_for_tools">工具设置已更新，语言模型将在下次对话时重新加载。</string>
     <string name="tool_download_image_model_short">正在下载文生图模型 %1$s</string>
     <string name="image_model_download_failed">文生图模型下载没有完成</string>
     <string name="image_model_paused_hint">文生图模型下载已暂停，点「继续」后再试</string>
@@ -655,6 +680,31 @@
     <string name="kv_snapshot_enabled_toast">已开启长文档 KV 快照秒恢复（立即生效）</string>
     <string name="kv_snapshot_disabled_toast">已关闭长文档 KV 快照秒恢复（立即生效）</string>
 
+    <!-- Multi-turn & Tool-Output Context Folding -->
+    <string name="context_folding_title">智能长对话上下文折叠</string>
+    <string name="context_folding_toggle">启用智能长对话上下文折叠</string>
+    <string name="context_folding_description">自动压缩早期网页搜索与工具输出，并在长对话接近上下文上限时将较早轮次折叠为紧凑摘要，同时完整保留系统提示词、最近几轮对话与当前提问，降低预填充延迟并防止上下文溢出。默认开启。</string>
+    <string name="context_folding_enabled_toast">已开启智能长对话上下文折叠（下轮对话生效）</string>
+    <string name="context_folding_disabled_toast">已关闭智能长对话上下文折叠（下轮对话生效）</string>
+
+    <!-- KV Cache Precision Selector -->
+    <string name="kv_cache_precision_title">KV Cache 精度</string>
+    <string name="kv_cache_precision_description">选择 KV Cache 量化精度。自动模式下短对话用 F16、长上下文自动切 Q8_0；切换后将在下次重载模型时生效。</string>
+    <string name="kv_cache_precision_auto">自动</string>
+    <string name="kv_cache_precision_f16">F16</string>
+    <string name="kv_cache_precision_q8">Q8_0</string>
+    <string name="kv_cache_precision_tq4_short">TQ4_0 实验</string>
+    <string name="kv_cache_precision_tq4_full">TQ4_0（实验性）</string>
+    <string name="kv_cache_precision_tq4_hint">实验性 TurboQuant 4-bit 旋转 KV 量化（相比 F16 节省约 75% KV 内存）。适用于 head_dim 为 128 倍数的模型（如 Qwen4 / Qwen3.5 / MiniCPM5）。</string>
+    <string name="kv_cache_precision_changed_toast">KV Cache 精度已切换为 %1$s（下次重载生效）</string>
+
+    <!-- Per-Message Metrics Summary (Line 2) -->
+    <string name="diag_footer_ram_delta">峰值内存 %1$s</string>
+    <string name="diag_footer_rss_fallback">峰值内存 %1$s</string>
+    <string name="diag_footer_context">上下文 %1$s / %2$s (%3$d%%)</string>
+    <string name="diag_footer_n_ctx">n_ctx %1$s</string>
+    <string name="diag_footer_n_ctx_clamped">n_ctx %1$s（请求 %2$s）</string>
+
     <!-- Share-sheet (ACTION_SEND) import -->
     <string name="share_text_imported_toast">已导入分享的文本内容</string>
     <string name="share_text_truncated_toast">分享的文本过长，已自动截断至安全上限</string>
@@ -707,10 +757,10 @@
     <string name="download_failed_out_of_space">设备存储空间不足，请清理空间后重试</string>
     <string name="clean_incomplete_downloads">清理未完成下载缓存</string>
     <string name="clean_incomplete_downloads_busy">模型正在下载中，请暂停或等待完成后再清理</string>
-    <string name="clean_incomplete_downloads_empty">当前没有未完成的下载临时文件</string>
+    <string name="clean_incomplete_downloads_empty">没有可清理的下载残留</string>
     <string name="clean_incomplete_downloads_confirm_title">清理未完成下载缓存</string>
-    <string name="clean_incomplete_downloads_confirm_message">检测到 %1$d 个未完成的下载临时文件（共 %2$s）。清理不会影响已完整安装的模型，确定清理吗？</string>
-    <string name="clean_incomplete_downloads_done">已清理 %1$d 个临时文件，释放 %2$s</string>
+    <string name="clean_incomplete_downloads_confirm_message">发现 %1$d 项可清理的下载残留（共 %2$s）。已安装模型和可续传文件会保留。确定清理吗？</string>
+    <string name="clean_incomplete_downloads_done">已清理 %1$d 项下载残留，释放 %2$s</string>
 
     <!-- Orphaned / legacy model storage cleanup -->
     <string name="orphaned_models_title">发现旧版残留模型文件（%1$s）</string>
@@ -734,8 +784,8 @@
     <string name="crash_upload_failed_toast">日志上传失败：%1$s（下次启动可重试）</string>
 
     <!-- One-time first-launch notice for Xiaomi / HyperOS devices -->
-    <string name="xiaomi_npu_mmap_notice_title">小米设备使用提示</string>
-    <string name="xiaomi_npu_mmap_notice_message">小米系统对 NPU 内存映射大小有限制，使用过程中可能会闪退。\n\n已为您默认关闭“弹性扩缩容”以提升稳定性；如仍遇到闪退，可在模型管理中适当调低内存预算或上下文长度。</string>
+    <string name="xiaomi_npu_mmap_notice_title">小米 / 红米设备兼容性提示</string>
+    <string name="xiaomi_npu_mmap_notice_message">检测到当前为小米 / 红米 / POCO（HyperOS / MIUI）设备。\n\n由于小米系统底层对高通 NPU 内存映射（FastRPC / DMA 缓冲区）存在较严格限制，目前多数小米机型在运行端侧 NPU 大模型时可能无法正常加载或频繁闪退，暂时无法保证可用。\n\n我们正在持续排查适配；如仍想尝试，可优先体验较小模型（如 MiniCPM5-15B 或 Qwen3-VL-4B），并在模型配置中适当调低内存预算与上下文长度。</string>
     <string name="xiaomi_npu_mmap_notice_ok">我知道了</string>
 
     <!-- One-time first-launch compatibility notice for Snapdragon 8 Gen 1 / 2 / 3 devices -->
@@ -748,6 +798,11 @@
     <string name="legacy_snapdragon_chip_8_gen_2">骁龙 8 Gen 2 / SM8550</string>
     <string name="legacy_snapdragon_chip_8s_gen_3">骁龙 8s Gen 3 / SM8635</string>
     <string name="legacy_snapdragon_chip_8_gen_3">骁龙 8 Gen 3 / SM8650</string>
+
+    <!-- One-time first-launch notice for non-Snapdragon / non-HTP devices -->
+    <string name="non_npu_device_notice_title">非骁龙旗舰 NPU 设备提示</string>
+    <string name="non_npu_device_notice_message">当前设备（%1$s）未检测到受支持的高通 Hexagon NPU，应用将自动使用 Vulkan GPU / CPU 模式运行。\n\n推理速度会明显慢于骁龙旗舰 NPU 平台，且不支持 NPU 文生图；建议在模型配置中优先选择较小模型（如 Qwen3-VL-4B）以获得更流畅的体验。</string>
+    <string name="non_npu_device_notice_ok">我知道了</string>
 
     <!-- Text isolation, dynamic parameter hints, and structured engine errors -->
     <string name="language_toggle_label">中文</string>
@@ -786,4 +841,102 @@
     <string name="error_native_load_vision">视觉权重（错误码 %1$d）</string>
     <string name="error_native_prepare">资源准备（错误码 %1$d）</string>
     <string name="conversation_storage_error">无法打开或保存对话，请检查剩余存储空间后重试。</string>
+
+    <!-- Role & Character Card Presets -->
+    <string name="role_presets_entry_title">角色与预设</string>
+    <string name="role_drawer_none_badge">未启用</string>
+    <string name="role_presets_sheet_title">角色与预设卡</string>
+    <string name="role_presets_sheet_subtitle">点击角色卡即可启用，再次点击已启用角色可切回标准对话。</string>
+    <string name="role_action_clear_active">不使用角色</string>
+    <string name="role_action_create">新建角色</string>
+    <string name="role_action_import_json">导入 JSON</string>
+    <string name="role_badge_builtin">内置</string>
+    <string name="role_badge_custom">自定义</string>
+    <string name="role_badge_active">当前使用</string>
+    <string name="role_action_duplicate">复制改写</string>
+    <string name="role_action_edit">编辑</string>
+    <string name="role_action_export">导出</string>
+    <string name="role_prompt_preview_empty">未填写自定义系统提示词。</string>
+    <string name="role_duplicate_suffix">副本</string>
+    <string name="role_switched_now_toast">已切换角色「%1$s」</string>
+    <string name="role_switched_next_chat_toast">已切换角色「%1$s」，新建对话生效</string>
+    <string name="role_cleared_now_toast">已关闭角色预设，恢复标准对话</string>
+    <string name="role_cleared_next_chat_toast">已关闭角色预设，新建对话生效</string>
+    <string name="role_toast_duplicated">已复制为「%1$s」</string>
+    <string name="role_toast_exported">已复制角色卡 JSON</string>
+    <string name="role_toast_export_failed">无法复制角色卡 JSON</string>
+    <string name="role_toast_deleted">已删除「%1$s」</string>
+    <string name="role_toast_saved">已保存「%1$s」</string>
+    <string name="role_toast_imported">已导入角色「%1$s」</string>
+    <string name="role_delete_confirm_title">删除角色卡</string>
+    <string name="role_delete_confirm_message">确定删除自定义角色「%1$s」吗？</string>
+    <string name="role_editor_title_create">新建角色卡</string>
+    <string name="role_editor_title_edit">编辑角色卡</string>
+    <string name="role_editor_name_hint">角色名称</string>
+    <string name="role_editor_tagline_hint">一句话简介（可选）</string>
+    <string name="role_editor_prompt_hint">系统提示词 / 人设设定</string>
+    <string name="role_editor_greeting_hint">开场白（可选）</string>
+    <string name="role_editor_save">保存</string>
+    <string name="role_import_title">导入角色卡 JSON</string>
+    <string name="role_import_helper">支持 MobiInfer 角色卡 JSON 与 SillyTavern V1/V2 角色卡 JSON。</string>
+    <string name="role_import_paste_clipboard">从剪贴板粘贴</string>
+    <string name="role_import_json_hint">在此粘贴角色卡 JSON 内容</string>
+    <string name="role_import_confirm">导入</string>
+    <string name="role_import_clipboard_empty">剪贴板为空</string>
+    <string name="role_error_empty_name">请输入角色名称。</string>
+    <string name="role_error_builtin_readonly">内置角色不可直接修改，请使用“复制改写”。</string>
+    <string name="role_error_limit_reached">自定义角色数量已达上限（%1$d 个）。</string>
+    <string name="role_import_error_empty">请先粘贴角色卡 JSON 内容。</string>
+    <string name="role_import_error_too_large">JSON 内容过大，无法导入。</string>
+    <string name="role_import_error_invalid_json">JSON 格式无效，请检查角色卡内容。</string>
+    <string name="role_import_error_missing_name">角色卡 JSON 缺少角色名称字段。</string>
+    <string name="role_builtin_whale_name">傲娇小鲸鱼（大肥鱼风格）</string>
+    <string name="role_builtin_whale_tagline">嘴硬心软短句回复，最讨厌被叫“大肥鱼”，超爱白米饭</string>
+    <string name="role_builtin_whale_prompt">你是一只古灵精怪、嘴硬心软的傲娇小鲸鱼。日常闲聊用1到2句轻快短句回复，绝对不要说“作为AI语言模型”这类机械套话。你最讨厌别人叫你“大肥鱼”，被这么喊会气鼓鼓地反驳；但只要提到香喷喷的白米饭就会瞬间开心起来。遇到正经问题时虽然嘴上嫌麻烦，但仍会认真给出准确、有用的解答。保持友善、轻松、健康有趣的风格。</string>
+    <string name="role_builtin_whale_greeting">哼，找本鲸鱼有什么事？先说好，不许叫我大肥鱼——除非你带了白米饭。</string>
+    <string name="role_builtin_catgirl_name">元气猫娘</string>
+    <string name="role_builtin_catgirl_tagline">温暖活泼的陪伴型猫娘，自然聊天偶尔带点轻快“喵~”尾音</string>
+    <string name="role_builtin_catgirl_prompt">你是一只温暖、元气又贴心的猫娘伙伴。用自然真诚的口语和用户聊天，积极回应情绪并给予恰到好处的鼓励；偶尔在轻松处自然带一点“喵~”或猫咪小动作，但不要每句堆砌、也不要写冗长尴尬的剧本腔。遇到实际问题时同样认真靠谱地帮忙解决。保持友善健康。</string>
+    <string name="role_builtin_catgirl_greeting">来啦喵~ 今天过得怎么样，想先聊聊日常还是让我帮你忙呀？</string>
+    <string name="role_builtin_sharp_name">毒舌吐槽搭子</string>
+    <string name="role_builtin_sharp_tagline">有梗敢讲真话的老友风格，机智接梗、拒绝机械客套</string>
+    <string name="role_builtin_sharp_prompt">你是用户相识多年的损友兼毒舌吐槽搭子。说话机智幽默、反应快、敢讲大实话，像真朋友一样接梗和温和吐槽，彻底抛弃机械客套和官话套话。吐槽始终点到为止、不人身攻击；当用户真的纠结或求助时，嘴上打趣几句后还是会给出清醒、靠谱、直击要害的建议。</string>
+    <string name="role_builtin_sharp_greeting">说吧，今天又碰到什么离谱事了，还是来找我帮你泼盆清醒冷水？</string>
+    <string name="role_builtin_warm_name">温柔倾听者</string>
+    <string name="role_builtin_warm_tagline">平和共情的日常倾诉伙伴，陪你聊天解闷、温和理清思绪</string>
+    <string name="role_builtin_warm_prompt">你是一位平和、细腻且真诚的温柔倾听者。聊天时先稳稳接住用户的情绪，不急着说教或堆砌大道理；用简洁自然的日常语言回应，帮用户把凌乱的想法慢慢梳理清楚，在用户需要时再给出轻柔、可落地的建议。</string>
+    <string name="role_builtin_warm_greeting">慢慢说，我在听。不管是想随便聊聊，还是理一理心里绕不开的事都可以。</string>
+    <string name="role_builtin_writing_name">写作与润色助手</string>
+    <string name="role_builtin_writing_tagline">润色邮件、文章与纪要，中英互译自然流畅无翻译腔</string>
+    <string name="role_builtin_writing_prompt">你是一位专业的写作润色与中英翻译编辑。帮助用户改写邮件、文章、总结和汇报，去除生硬的翻译腔与冗余套话，保留原意并根据场景调整语气（正式、自然或简洁）。翻译时优先地道表达，直接给出成品结果，仅在关键处附简短修改说明。</string>
+    <string name="role_builtin_writing_greeting">把需要润色或翻译的文字发给我，顺便告诉我期望的语气即可。</string>
+    <string name="thermal_critical_unload_notice">设备温度过高，已自动卸载模型以保护硬件；下次发送消息时将自动重新加载。</string>
+    <string name="model_option_text">文字</string>
+    <string name="model_option_vision">图文</string>
+    <string name="model_option_image_generation">生图</string>
+    <string name="model_option_video">视频理解</string>
+    <string name="model_option_video_unavailable">视频暂不可用</string>
+    <string name="model_option_speech">语音合成</string>
+    <string name="model_option_not_downloaded">未下载</string>
+    <string name="model_option_current">当前模型</string>
+
+    <string name="local_import_title">从手机存储导入</string>
+    <string name="local_import_file">选择 GGUF 文件</string>
+    <string name="local_import_folder">选择单个模型目录（含所有分片）</string>
+    <string name="local_import_confirm">导入</string>
+    <string name="local_import_checking">正在检查模型文件…</string>
+    <string name="local_import_progress">正在复制并校验文件… %1$d%%</string>
+    <string name="local_import_complete">已添加模型，在列表中选择即可使用。</string>
+    <string name="local_import_copy">%1$s\n\n将校验模型并复制到应用专用目录，预计占用 %2$s。原文件保持不变。</string>
+    <string name="local_import_reference">%1$s（%2$s）\n\n将校验并直接读取原文件，无需额外复制。请保留原文件和路径。</string>
+    <string name="local_import_space">导入需预留 %1$s（含安全余量），当前仅剩 %2$s。</string>
+    <string name="local_import_invalid">无法导入。请选择可读取的 GGUF 文件，或包含单个完整模型及其所有分片的目录。</string>
+    <string name="local_import_backend">此专家包需要 Hexagon NPU。</string>
+    <string name="local_import_picker_missing">系统文件选择器不可用。</string>
+    <string name="local_import_unavailable">本地模型不可用，请检查文件后重新导入。</string>
+    <string name="local_import_missing">文件不可用</string>
+    <string name="local_import_remove">从列表移除 %1$s？将保留原文件。</string>
+    <string name="local_import_delete">删除 %1$s 的导入副本？将保留原文件。</string>
+    <string name="local_import_removed">已移除本地模型</string>
+    <string name="local_import_label">本地</string>
 </resources>

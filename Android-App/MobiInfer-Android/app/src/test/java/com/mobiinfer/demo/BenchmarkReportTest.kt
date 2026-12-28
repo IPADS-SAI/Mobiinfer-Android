@@ -119,7 +119,10 @@ class BenchmarkReportTest {
         val md = report.toMarkdownReport()
         assertTrue(md.contains("### MobiInfer On-Device Benchmark"))
         assertTrue(md.contains("Model \\| Pro (`model-pro`)"))
-        assertTrue(md.contains("`n_ctx=16384`, `budget=8000 MB`"))
+        assertTrue(md.contains("`n_ctx=16384`"))
+        assertTrue(md.contains("| Requested memory budget | 8000 MB |"))
+        assertTrue(md.contains("| Startup memory budget | N/A |"))
+        assertFalse(md.contains("`budget="))
         assertTrue(md.contains("**500.0 tok/s** (200 tok)"))
         assertTrue(md.contains("**410 ms**"))
         assertTrue(md.contains("**40.0 tok/s** (40 tok)"))
@@ -138,9 +141,21 @@ class BenchmarkReportTest {
             decode = "Decode",
             tokens = "Tokens",
             totalTime = "Wall Time",
-            unavailable = "N/A",
+            unavailable = "Unknown",
+            requestedBudget = "Request",
+            startupBudget = "Startup",
         )
         val display = report.toDisplayText(labels)
+        assertTrue(display.contains("Request: 8000 MB"))
+        assertTrue(display.contains("Startup: Unknown"))
+        val capped = report.copy(memoryBudgetMb = 13700, startupBudgetMb = 8400, peakRamMb = 6144)
+        assertTrue(capped.toDisplayText(labels).contains("Request: 13700 MB\nStartup: 8400 MB"))
+        assertTrue(capped.toDisplayText(labels).contains("Peak RAM: 6144 MiB"))
+        assertTrue(capped.toMarkdownReport().contains("| Startup memory budget | 8400 MB |"))
+        val dense = capped.copy(memoryBudgetMb = null)
+        assertFalse(dense.toDisplayText(labels).contains("Request:"))
+        assertFalse(dense.toDisplayText(labels).contains("Startup:"))
+        assertFalse(dense.toMarkdownReport().contains("memory budget"))
         assertTrue(display.contains("Prefill: 500.0 tok/s"))
         assertTrue(display.contains("TTFT: 410 ms"))
         assertTrue(display.contains("Decode: 40.0 tok/s"))
@@ -201,64 +216,64 @@ class BenchmarkReportTest {
         )
         val md = report.toMarkdownReport()
         assertTrue(md.contains("`spec=DFlash2`"))
-        assertTrue(md.contains("| Peak RAM | 6144 MB |"))
+        assertTrue(md.contains("| Peak RAM | 6144 MiB |"))
         assertTrue(md.contains("| Thermal | Normal -> Light |"))
-        assertTrue(report.toLogLine().contains("peak_ram=6144MB"))
+        assertTrue(report.toLogLine().contains("peak_ram=6144MiB"))
         assertTrue(report.toLogLine().contains("thermal=Normal -> Light"))
+    }
+
+    private class FakeEngine(
+        override var isModelLoaded: Boolean = true,
+        private val mode: String = "ok",
+    ) : BenchmarkRunner.BenchmarkEngine {
+        override var loadedModel: LlamaEngine.LoadedModelDiagnostics? = LlamaEngine.LoadedModelDiagnostics(
+            model = ModelInfo.AVAILABLE_MODELS.first { it.expertsDirectory != null },
+            backendLabel = "HTP",
+            contextSizeTokens = 8192,
+            requestedBudgetMb = 13700,
+            statsJson = """{"startup_budget_mb":8400,"active_draft_family":"draft-dflash"}""",
+        )
+        val thinkingHistory = mutableListOf<Boolean>()
+        var clearCount = 0
+        var resetStatsCount = 0
+        var chatSetupMarkedCount = 0
+
+        override suspend fun clearContext() {
+            clearCount++
+        }
+
+        override suspend fun setEnableThinkingTransient(enable: Boolean) {
+            thinkingHistory += enable
+        }
+
+        override suspend fun resetPerformanceStats() {
+            resetStatsCount++
+        }
+
+        override fun sendUserPrompt(message: String, predictLength: Int): Flow<String> = flow {
+            emit("tok1 ")
+            if (mode == "cancel") throw CancellationException("User cancelled")
+            if (mode == "fail") throw IllegalStateException("Decode failed")
+            emit("tok2")
+        }
+
+        override suspend fun readPerformanceStatsSnapshot(): LlamaEngine.NativePerformanceStats =
+            LlamaEngine.NativePerformanceStats(300.0, 220, 1200.0, 64)
+
+        override fun markSettingsChatSetupPending() {
+            chatSetupMarkedCount++
+        }
     }
 
     @Test
     fun runnerRestoresThinkingClearsContextAndSurvivesCancelOrFailure() = runBlocking {
-        class FakeEngine(
-            override var isModelLoaded: Boolean = true,
-            private val mode: String = "ok",
-        ) : BenchmarkRunner.BenchmarkEngine {
-            override val currentLoadedContextSize: Int = 8192
-            val thinkingHistory = mutableListOf<Boolean>()
-            var clearCount = 0
-            var resetStatsCount = 0
-            var chatSetupMarkedCount = 0
-
-            override suspend fun clearContext() {
-                clearCount++
-            }
-
-            override suspend fun setEnableThinkingTransient(enable: Boolean) {
-                thinkingHistory += enable
-            }
-
-            override suspend fun resetPerformanceStats() {
-                resetStatsCount++
-            }
-
-            override fun sendUserPrompt(message: String, predictLength: Int): Flow<String> = flow {
-                emit("tok1 ")
-                if (mode == "cancel") throw CancellationException("User cancelled")
-                if (mode == "fail") throw IllegalStateException("Decode failed")
-                emit("tok2")
-            }
-
-            override suspend fun readPerformanceStatsSnapshot(): LlamaEngine.NativePerformanceStats =
-                LlamaEngine.NativePerformanceStats(300.0, 220, 1200.0, 64)
-
-            override fun markSettingsChatSetupPending() {
-                chatSetupMarkedCount++
-            }
-        }
-
         // 1) Normal run with savedThinking = true
         val okEngine = FakeEngine(isModelLoaded = true, mode = "ok")
         var clockNs = 1_000_000_000L
         var thermCall = 0
         val okMeta = BenchmarkRunner.RunMetadata(
-            modelName = "Qwen4",
-            modelId = "qwen4",
-            backendLabel = "HTP",
             deviceLabel = "TestDevice",
-            fallbackContextSize = 4096,
-            memoryBudgetMb = 10200,
             savedThinking = true,
-            speculativeLabel = "DFlash2",
             readPeakRamMb = { 5500 },
             readThermalStatus = { if (thermCall++ == 0) "Normal" else "Light" },
             nanoTime = { clockNs += 250_000_000L; clockNs },
@@ -268,6 +283,14 @@ class BenchmarkReportTest {
         assertEquals(2, okEngine.clearCount)
         assertEquals(1, okEngine.resetStatsCount)
         assertTrue(okEngine.chatSetupMarkedCount >= 2)
+        val loadedModel = checkNotNull(okEngine.loadedModel).model
+        assertEquals(loadedModel.id, okReport.modelId)
+        assertEquals(loadedModel.displayName, okReport.modelName)
+        assertEquals("HTP", okReport.backendLabel)
+        assertEquals(8192, okReport.contextSizeTokens)
+        assertEquals("DFlash2", okReport.speculativeLabel)
+        assertEquals(13700, okReport.memoryBudgetMb)
+        assertEquals(8400, okReport.startupBudgetMb)
         assertEquals(5500, okReport.peakRamMb)
         assertEquals("Normal -> Light", okReport.thermalSummary)
 
@@ -306,6 +329,47 @@ class BenchmarkReportTest {
         assertTrue(caughtUnloaded)
         assertTrue(unloadedEngine.thinkingHistory.isEmpty())
         assertEquals(0, unloadedEngine.clearCount)
+    }
+
+    @Test
+    fun noStartupEstimateForMissingOrInvalidNativeStats() {
+        for (raw in listOf(null, "{}", "malformed", """{"budget_mb":13700}""",
+                """{"startup_budget_mb":0}""", """{"startup_budget_mb":-1}""",
+                """{"startup_budget_mb":12.5}""", """{"startup_budget_mb":999999999999}""")) {
+            assertNull(MemoryPressureController.parseStartupBudgetMb(raw))
+        }
+        assertEquals(10800, MemoryPressureController.parseStartupBudgetMb("""{"startup_budget_mb": 10800}"""))
+    }
+
+    @Test
+    fun rejectsMixedLoadsAndDoesNotReuseThePreviousStartupBudget() = runBlocking {
+        val metadata = BenchmarkRunner.RunMetadata("Phone", savedThinking = true)
+        val engine = FakeEngine()
+        val original = checkNotNull(engine.loadedModel)
+        val reloaded = LlamaEngine.LoadedModelDiagnostics(original.model, "HTP", 4096, 10800, null)
+        for (replacement in listOf(null, reloaded)) {
+            engine.loadedModel = original
+            try {
+                BenchmarkRunner.runWithEngine(engine, metadata) { progress ->
+                    if (progress is BenchmarkRunner.Progress.Decoding) engine.loadedModel = replacement
+                }
+                throw AssertionError("A report must describe one uninterrupted load")
+            } catch (_: CancellationException) {
+                // The original model was unloaded or replaced, even if its ID is unchanged.
+            }
+        }
+        assertEquals(2, engine.clearCount) // Only the initial clear, never the replacement.
+        val report = BenchmarkRunner.runWithEngine(engine, metadata)
+        assertEquals(10800, report.memoryBudgetMb)
+        assertNull(report.startupBudgetMb)
+        assertNull(report.speculativeLabel)
+        engine.loadedModel = LlamaEngine.LoadedModelDiagnostics(
+            ModelInfo.AVAILABLE_MODELS.first { it.expertsDirectory == null },
+            "CPU", 4096, null, """{"startup_budget_mb":8400}""",
+        )
+        val dense = BenchmarkRunner.runWithEngine(engine, metadata)
+        assertNull(dense.memoryBudgetMb)
+        assertNull(dense.startupBudgetMb)
     }
 
     @Test

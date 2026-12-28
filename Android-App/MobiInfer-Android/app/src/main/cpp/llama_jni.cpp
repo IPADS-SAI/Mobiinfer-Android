@@ -8,6 +8,7 @@
 #include <jni.h>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 #include <android/log.h>
@@ -23,6 +24,7 @@
 #include "jni_kv_snapshot.h"
 #include "jni_utf8.h"
 #include "llama.h"
+#include "local_api_status.h"
 #include "local_api_telemetry.h"
 #include "log.h"
 #include "logging.h"
@@ -500,7 +502,7 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
         const auto init_bridge = mobiinfer::apply_jni_init_env_and_props(
                 mobiinfer::pressure_controller().get_files_dir(),
                 mobiinfer::read_total_physical_ram_bytes(),
-                kRamTier12GbBytes);
+            static_cast<int64_t>(mobiinfer::kRamTier12GbBytes));
         g_dma_pace_prop_override.store(init_bridge.dma_pace_pinned, std::memory_order_release);
         if (init_bridge.htp_profile) {
             common_log_set_verbosity_thold(LOG_LEVEL_DEBUG);
@@ -601,19 +603,24 @@ Java_com_mobiinfer_demo_LlamaEngine_nativeIsLowVmem(JNIEnv * /*env*/, jobject /*
         [](const char * msg) { LOGe("nativeIsLowVmem threw: %s", msg); });
 }
 
+// Release the borrowed JNI characters before any listener startup or shutdown.
+// A conversion failure must not implicitly select no-auth mode.
+static std::optional<mobiinfer::LocalApiKeyVerifier> local_api_key_verifier(JNIEnv * env, jstring key) {
+    if (key == nullptr) return mobiinfer::LocalApiKeyVerifier{};
+    ScopedJniUtfChars chars(env, key);
+    if (!chars) return std::nullopt;
+    return mobiinfer::LocalApiKeyVerifier(chars.c_str());
+}
+
 extern "C"
 JNIEXPORT jint JNICALL
 Java_com_mobiinfer_demo_LlamaEngine_startLocalApiNative(JNIEnv * env, jobject, jint port, jstring key) {
     return jni_guard::jni_catch_all(
         [&]() -> jint {
             if (!g_moe_runtime) return -1;
-            std::string api_key;
-            if (key != nullptr) {
-                ScopedJniUtfChars chars(env, key);
-                if (!chars) return 0;
-                api_key = chars.str();
-            }
-            return g_moe_runtime->startLocalApi(static_cast<int>(port), api_key);
+            const auto verifier = local_api_key_verifier(env, key);
+            if (!verifier) return 0;
+            return g_moe_runtime->startLocalApi(static_cast<int>(port), *verifier);
         },
         static_cast<jint>(0),
         [](const char * msg) { LOGe("Cannot start local API: %s", msg); });
@@ -636,13 +643,9 @@ Java_com_mobiinfer_demo_LlamaEngine_startLocalApiWithHostNative(
                 LOGw("Rejecting unsupported local API bind host: '%s'", bind_host.c_str());
                 return -3;
             }
-            std::string api_key;
-            if (key != nullptr) {
-                ScopedJniUtfChars key_chars(env, key);
-                if (!key_chars) return 0;
-                api_key = key_chars.str();
-            }
-            return g_moe_runtime->startLocalApi(static_cast<int>(port), api_key, bind_host);
+            const auto verifier = local_api_key_verifier(env, key);
+            if (!verifier) return 0;
+            return g_moe_runtime->startLocalApi(static_cast<int>(port), *verifier, bind_host);
         },
         static_cast<jint>(0),
         [port](const char * msg) {
@@ -667,13 +670,9 @@ Java_com_mobiinfer_demo_LlamaEngine_rebindLocalApiNative(
                 LOGw("Rejecting unsupported local API bind host: '%s'", bind_host.c_str());
                 return -3;
             }
-            std::string api_key;
-            if (key != nullptr) {
-                ScopedJniUtfChars key_chars(env, key);
-                if (!key_chars) return 0;
-                api_key = key_chars.str();
-            }
-            return g_moe_runtime->rebindLocalApi(bind_host, static_cast<int>(port), api_key);
+            const auto verifier = local_api_key_verifier(env, key);
+            if (!verifier) return 0;
+            return g_moe_runtime->rebindLocalApi(bind_host, static_cast<int>(port), *verifier);
         },
         static_cast<jint>(0),
         [port](const char * msg) {
@@ -1198,10 +1197,20 @@ Java_com_mobiinfer_demo_LlamaEngine_chatTemplateNative(JNIEnv *env, jobject /*un
     return jni_guard::jni_catch_all(
         [&]() -> jstring {
             const char * tmpl = dense_session().chat_template();
-            if (tmpl == nullptr) {
+            if (tmpl != nullptr && tmpl[0] != '\0') {
+                return jni_utf8::new_jstring(env, tmpl);
+            }
+            std::string moe_tmpl;
+            {
+                std::lock_guard<std::mutex> lock(g_moe_runtime_mtx);
+                if (g_moe_runtime) {
+                    moe_tmpl = g_moe_runtime->chatTemplate();
+                }
+            }
+            if (moe_tmpl.empty()) {
                 return nullptr;
             }
-            return jni_utf8::new_jstring(env, tmpl);
+            return jni_utf8::new_jstring(env, moe_tmpl);
         },
         static_cast<jstring>(nullptr),
         [](const char * msg) { LOGe("chatTemplateNative threw: %s", msg); });

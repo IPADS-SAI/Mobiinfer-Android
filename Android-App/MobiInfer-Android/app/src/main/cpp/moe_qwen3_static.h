@@ -19,7 +19,8 @@ inline int qwen3_static_budget_mb(int requested_mb, int64_t available_mib, int64
     if (available_mib < 0) {
         return std::min(requested_mb, kMoeMinBudgetMb);
     }
-    const bool tier16 = phys_bytes >= kRamTier16GbBytes && phys_bytes < kRamTier24GbBytes;
+    const bool tier16 = phys_bytes >= static_cast<int64_t>(kRamTier16GbBytes) &&
+                        phys_bytes < static_cast<int64_t>(kRamTier24GbBytes);
     const int64_t usable_mib = std::max<int64_t>(0, available_mib - (tier16 ? 1800 : 2560));
     if (usable_mib >= requested_mb) return requested_mb;
     return (int) std::min<int64_t>(requested_mb, usable_mib * 1048576 / 1000000);

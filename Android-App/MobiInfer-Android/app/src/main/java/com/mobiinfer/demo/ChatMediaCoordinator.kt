@@ -55,6 +55,7 @@ internal class ChatMediaCoordinator(
     private val onRefreshSendButtonState: () -> Unit,
     private val onScrollToBottom: () -> Unit,
     private val onPersistConversation: () -> Unit,
+    private val onPrepareFirstTurnContextIfNeeded: suspend () -> Unit,
     private val onSendPrompt: (
         userMsg: String,
         userMessageAlreadyAdded: Boolean,
@@ -203,6 +204,10 @@ internal class ChatMediaCoordinator(
         if (canReuseLoadedChatModel(selected, false)) {
             return true
         }
+        if (selected.isLocal && !LlamaEngine.modelsExist(activity.applicationContext, selected)) {
+            Toast.makeText(activity, R.string.local_import_unavailable, Toast.LENGTH_LONG).show()
+            return false
+        }
         pendingVideoUri = uri
         pendingImageSubmission = null
         onClearPendingTextAndImageRequest()
@@ -278,6 +283,11 @@ internal class ChatMediaCoordinator(
             return
         }
 
+        if (selected.isLocal && !LlamaEngine.modelsExist(activity.applicationContext, selected)) {
+            restorePendingImageToComposer(submission)
+            Toast.makeText(activity, R.string.local_import_unavailable, Toast.LENGTH_LONG).show()
+            return
+        }
         pendingImageSubmission = submission
         onClearPendingTextAndImageRequest()
         pendingVideoUri = null
@@ -363,6 +373,7 @@ internal class ChatMediaCoordinator(
                     }
                 }
 
+                onPrepareFirstTurnContextIfNeeded()
                 engine.resetPerformanceStats()
                 val prefillStartNs = System.nanoTime()
                 engine.prefillImage(
@@ -454,6 +465,7 @@ internal class ChatMediaCoordinator(
                     }
                 }
 
+                onPrepareFirstTurnContextIfNeeded()
                 engine.resetPerformanceStats()
                 engine.prefillVideoFrames(extracted.frames) { current, total ->
                     withContext(Dispatchers.Main) {

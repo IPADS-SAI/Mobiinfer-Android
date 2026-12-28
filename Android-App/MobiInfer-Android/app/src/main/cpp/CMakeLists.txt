@@ -84,6 +84,13 @@ if(NOT DEFINED LLAMA_INSTALL_VERSION)
     set(LLAMA_INSTALL_VERSION "0.0.0")
 endif()
 
+# Probe before loading any library that binds the shared libggml-cpu.so SONAME.
+add_library(mobi_cpu_probe SHARED cpu_features_jni.cpp)
+target_include_directories(mobi_cpu_probe PRIVATE ${LLAMA_SRC})
+if(ANDROID_ABI STREQUAL "arm64-v8a")
+    target_compile_options(mobi_cpu_probe PRIVATE -march=armv8-a)
+endif()
+
 add_library(${CMAKE_PROJECT_NAME} SHARED
         jni_dense_chat.cpp
         jni_dense_helpers.cpp
@@ -99,6 +106,7 @@ add_library(${CMAKE_PROJECT_NAME} SHARED
         moe_runtime_session.cpp
         moe_sd_provider.cpp
         omni_jni.cpp)
+add_dependencies(${CMAKE_PROJECT_NAME} mobi_cpu_probe)
 
 target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE
         GGML_SYSTEM_ARCH=${GGML_SYSTEM_ARCH}
