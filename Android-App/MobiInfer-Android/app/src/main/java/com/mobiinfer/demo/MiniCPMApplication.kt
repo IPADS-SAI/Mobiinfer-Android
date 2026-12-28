@@ -28,6 +28,8 @@ class MiniCPMApplication : Application() {
     internal val isModelManagerVisible: Boolean
         get() = visibleModelManagers > 0
     private var probeProcess = false
+    internal var detectedProcessName: String? = null
+        private set
 
     override fun onCreate() {
         super.onCreate()
@@ -137,6 +139,7 @@ class MiniCPMApplication : Application() {
                     ?.firstOrNull { it.pid == pid }?.processName
             }.getOrNull()
         }
+        detectedProcessName = processName
         return isProbeProcessName(processName)
     }
 }

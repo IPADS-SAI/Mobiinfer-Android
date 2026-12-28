@@ -7,7 +7,7 @@ internal object CapabilityProbePolicy {
     const val ALL = HTP or VULKAN
 
     fun enabled(mask: Int, backend: ProbeBackend): Boolean =
-        mask and (if (backend == ProbeBackend.HEXAGON) HTP else VULKAN) != 0
+        mask and backend.mask != 0
 
     fun ready(profile: DeviceCapabilityProfile?, backend: ProbeBackend): Boolean {
         if (profile == null || profile.source != "PROBED" || profile.status != CapabilityStatus.READY ||
@@ -43,6 +43,12 @@ internal object CapabilityProbePolicy {
         return result.status == CapabilityStatus.UNSUPPORTED &&
             result.reasonCode == "raw_arch_below_supported_floor" && result.rawArch in 1..72
     }
+
+    fun orphanCleanupBackend(
+        probed: Boolean,
+        temporaryFallback: Boolean,
+        active: RuntimeBackend,
+    ): RuntimeBackend? = active.takeIf { probed && !temporaryFallback }
 
     fun temporaryFallback(profile: DeviceCapabilityProfile?, active: RuntimeBackend): Boolean =
         !active.isHexagonNpu && !unsupportedHtp(profile)

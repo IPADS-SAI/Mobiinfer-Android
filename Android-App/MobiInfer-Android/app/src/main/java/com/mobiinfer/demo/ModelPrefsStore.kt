@@ -248,6 +248,7 @@ object ModelPrefsStore {
             preferences = prefs(context),
             backendProbed = LlamaEngine.isBackendProbed(),
             activeBackend = LlamaEngine.getActiveBackend(),
+            temporaryFallback = LlamaEngine.isTemporaryBackendFallback(),
         )
 
     internal fun shouldShowNonNpuDeviceNotice(
@@ -255,8 +256,9 @@ object ModelPrefsStore {
         backendProbed: Boolean,
         activeBackend: RuntimeBackend,
         socModel: String = currentSocModel(),
+        temporaryFallback: Boolean = false,
     ): Boolean =
-        backendProbed &&
+        backendProbed && !temporaryFallback &&
             !activeBackend.isHexagonNpu &&
             detectLegacySnapdragonChip(socModel) == null &&
             !preferences.getBoolean(KEY_NON_NPU_NOTICE_SHOWN, false)
@@ -750,6 +752,20 @@ object ModelPrefsStore {
 
     fun setSelectedModel(context: Context, modelId: String) =
         setSelectedModel(prefs(context), modelId)
+
+    // An explicit tap on the visible fallback is a new choice even if the
+    // model on screen does not change. Merely rendering it must never write.
+    internal fun confirmFallbackSelection(
+        preferences: SharedPreferences,
+        temporaryFallback: Boolean,
+        modelId: String,
+    ): Boolean {
+        if (!temporaryFallback) return false
+        val stored = preferences.getString(KEY_SELECTED_MODEL, null) ?: return false
+        if (stored == modelId) return false
+        setSelectedModel(preferences, modelId)
+        return true
+    }
 
     internal fun setSelectedModel(preferences: SharedPreferences, modelId: String) {
         // A manual choice must survive the next default-model rollover.

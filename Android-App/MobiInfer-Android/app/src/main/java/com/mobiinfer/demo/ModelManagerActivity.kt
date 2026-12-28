@@ -1174,6 +1174,8 @@ class ModelManagerActivity : AppCompatActivity() {
                 engine.stopLocalApi()
                 localApiController.refresh()
             }
+        } else if (!LlamaEngine.confirmFallbackSelection(this, model.id)) {
+            return
         }
         updateMemoryBudgetVisibility()
         refreshImageScale()
@@ -1226,7 +1228,7 @@ class ModelManagerActivity : AppCompatActivity() {
         val btn = findViewById<MaterialButton>(R.id.btn_clean_orphaned_models)
         btn.isEnabled = false
         lifecycleScope.launch {
-            val activeBackend = if (LlamaEngine.isBackendProbed()) LlamaEngine.getActiveBackend() else null
+            val activeBackend = LlamaEngine.orphanCleanupBackend()
             val orphans = try {
                 withContext(Dispatchers.IO) {
                     ModelStorage.findOrphanedModelDirs(applicationContext, activeBackend)
@@ -1286,7 +1288,8 @@ class ModelManagerActivity : AppCompatActivity() {
                 withContext(Dispatchers.IO) {
                     ModelStorage.deleteAllOrphanedModelDirs(
                         context = applicationContext,
-                        activeBackend = activeBackend,
+                        // A backend change after confirmation must never expand the deletion set.
+                        activeBackend = activeBackend?.takeIf { it == LlamaEngine.orphanCleanupBackend() },
                         isDownloadActiveProvider = ModelStorage::isAnyDownloadActive
                     )
                 }
@@ -1711,7 +1714,7 @@ class ModelManagerActivity : AppCompatActivity() {
                 }
                 coroutineContext.ensureActive()
                 val resolvedOrphans = if (probed) {
-                    ModelStorage.findOrphanedModelDirs(applicationContext, activeBackend)
+                    ModelStorage.findOrphanedModelDirs(applicationContext, LlamaEngine.orphanCleanupBackend())
                 } else {
                     emptyList()
                 }

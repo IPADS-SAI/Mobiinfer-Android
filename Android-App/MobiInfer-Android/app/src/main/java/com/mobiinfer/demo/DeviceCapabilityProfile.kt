@@ -17,8 +17,12 @@ enum class CapabilityStatus {
     }
 }
 
-enum class ProbeBackend {
-    HEXAGON, VULKAN;
+enum class ProbeBackend(val mask: Int, private val processSuffix: String) {
+    HEXAGON(CapabilityProbePolicy.HTP, ":probe_htp"),
+    VULKAN(CapabilityProbePolicy.VULKAN, ":probe_vk");
+
+    internal fun ownsProcess(packageName: String, actualName: String?): Boolean =
+        packageName.isNotBlank() && actualName == packageName + processSuffix
 
     companion object {
         fun fromWire(value: String?): ProbeBackend? = entries.firstOrNull { it.name == value }

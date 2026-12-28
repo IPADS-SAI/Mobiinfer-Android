@@ -6,22 +6,45 @@ import android.content.Intent
 import android.content.ServiceConnection
 import android.os.IBinder
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.File
 import java.io.RandomAccessFile
-import java.util.concurrent.atomic.AtomicBoolean
-import kotlin.coroutines.resume
 
-/** Sequential, disposable-process Tier 1 probing with a safe retryable fallback. */
+/** Each attempt owns a fresh callback, including retries after a timeout. */
+internal class ProbeExchange<T : Any> {
+    private val connection = CompletableDeferred<T?>()
+    private val result = CompletableDeferred<String?>()
+
+    fun connected(remote: T) { connection.complete(remote) }
+    fun disconnected() {
+        connection.complete(null)
+        result.complete(null)
+    }
+
+    suspend fun run(
+        bind: () -> Boolean,
+        request: (T, (String?) -> Unit) -> Boolean,
+        release: () -> Unit,
+    ): String? {
+        try {
+            if (!bind()) return null
+            val remote = connection.await() ?: return null
+            if (!request(remote) { result.complete(it) }) return null
+            return result.await()
+        } finally {
+            connection.cancel()
+            result.cancel()
+            release()
+        }
+    }
+}
+
+/** Probes run sequentially on IO to avoid two cold driver initializations competing for memory. */
 class CapabilityProbeCoordinator(
     private val timeoutMs: Long = 3_000L,
     private val probeStep: suspend (Context, String, String) -> String? = { context, backend, tier0 ->
@@ -96,61 +119,34 @@ class CapabilityProbeCoordinator(
 
         fun cachedProfile(): DeviceCapabilityProfile? = default.currentProfile
 
-        private suspend fun bindAndProbe(context: Context, backend: String, tier0: String): String? =
-            suspendCancellableCoroutine { continuation ->
-                val finished = AtomicBoolean(false)
-                val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-                var connection: ServiceConnection? = null
-                var deathRecipient: IBinder.DeathRecipient? = null
-                var boundBinder: IBinder? = null
-
-                fun finish(value: String?) {
-                    if (!finished.compareAndSet(false, true)) return
-                    deathRecipient?.let { recipient ->
-                        runCatching { boundBinder?.unlinkToDeath(recipient, 0) }
-                    }
-                    connection?.let { runCatching { context.unbindService(it) } }
-                    ioScope.cancel()
-                    if (continuation.isActive) continuation.resume(value)
-                }
-
-                connection = object : ServiceConnection {
-                    override fun onServiceConnected(name: ComponentName, service: IBinder) {
-                        if (finished.get()) return
-                        boundBinder = service
-                        deathRecipient = IBinder.DeathRecipient { finish(null) }
-                        runCatching { service.linkToDeath(deathRecipient, 0) }
-                            .onFailure { finish(null) }
-                            .onSuccess {
-                                if (finished.get()) {
-                                    runCatching { service.unlinkToDeath(deathRecipient, 0) }
-                                    return
-                                }
-                                // Binder transact is deliberately dispatched away from this callback.
-                                ioScope.launch {
-                                    val response = runCatchingNonCancellation {
-                                        CapabilityProbeService.call(service, tier0, backend)
-                                    }.getOrNull()
-                                    finish(response)
-                                }
-                            }
-                    }
-
-                    override fun onServiceDisconnected(name: ComponentName) = finish(null)
-                    override fun onBindingDied(name: ComponentName) = finish(null)
-                    override fun onNullBinding(name: ComponentName) = finish(null)
-                }
-                val serviceClass = when (ProbeBackend.fromWire(backend)) {
-                    ProbeBackend.HEXAGON -> CapabilityProbeHexagonService::class.java
-                    ProbeBackend.VULKAN -> CapabilityProbeVulkanService::class.java
-                    null -> null
-                }
-                val bound = serviceClass != null && runCatchingNonCancellation {
-                    context.bindService(Intent(context, serviceClass), connection, Context.BIND_AUTO_CREATE)
-                }.getOrDefault(false)
-                if (!bound) finish(null)
-                continuation.invokeOnCancellation { finish(null) }
+        private suspend fun bindAndProbe(context: Context, backend: String, tier0: String): String? {
+            val serviceClass = when (ProbeBackend.fromWire(backend)) {
+                ProbeBackend.HEXAGON -> CapabilityProbeHexagonService::class.java
+                ProbeBackend.VULKAN -> CapabilityProbeVulkanService::class.java
+                null -> return null
             }
+            val exchange = ProbeExchange<IBinder>()
+            val connection = object : ServiceConnection {
+                override fun onServiceConnected(name: ComponentName, service: IBinder) = exchange.connected(service)
+                override fun onServiceDisconnected(name: ComponentName) = exchange.disconnected()
+                override fun onBindingDied(name: ComponentName) = exchange.disconnected()
+                override fun onNullBinding(name: ComponentName) = exchange.disconnected()
+            }
+            val death = IBinder.DeathRecipient { exchange.disconnected() }
+            var linked: IBinder? = null
+            return exchange.run(
+                bind = { context.bindService(Intent(context, serviceClass), connection, Context.BIND_AUTO_CREATE) },
+                request = { remote, callback ->
+                    remote.linkToDeath(death, 0)
+                    linked = remote
+                    CapabilityProbeService.request(remote, tier0, callback)
+                },
+                release = {
+                    runCatching { linked?.unlinkToDeath(death, 0) }
+                    runCatching { context.unbindService(connection) }
+                },
+            )
+        }
 
         private fun parseBackend(
             raw: String,

@@ -283,7 +283,10 @@ internal class ChatModelSessionCoordinator(
             popup.dismiss()
             val choice = popupAdapter.getItem(position)
             val model = choice.model
-            if (model.id == LlamaEngine.getSelectedModel(activity).id) return@setOnItemClickListener
+            if (model.id == LlamaEngine.getSelectedModel(activity).id) {
+                LlamaEngine.confirmFallbackSelection(activity, model.id)
+                return@setOnItemClickListener
+            }
             if (isEngineInitialized()) {
                 activity.lifecycleScope.launch { engineProvider().stopLocalApi() }
             }

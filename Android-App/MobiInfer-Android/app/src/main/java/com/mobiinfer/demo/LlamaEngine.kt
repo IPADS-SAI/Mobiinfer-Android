@@ -79,6 +79,7 @@ class LlamaEngine private constructor(
             !model.isLocal || (model.localFiles == loadedLocalFiles && modelsExist(context, model))
 
         @Volatile private var temporaryBackendFallback = true
+        @Volatile private var retryHtpProbeOnRestart = false
         private val _activeBackend = MutableStateFlow(RuntimeBackend.CPU)
         val activeBackendFlow: StateFlow<RuntimeBackend> = _activeBackend.asStateFlow()
 
@@ -182,6 +183,18 @@ class LlamaEngine private constructor(
             loadedBackendDescription.ifBlank { activeBackendDescription }
 
         fun isBackendProbed(): Boolean = _backendProbed.value
+
+        internal fun isTemporaryBackendFallback(): Boolean = isBackendProbed() && temporaryBackendFallback
+
+        internal fun willRetryHtpProbeOnRestart(): Boolean = isBackendProbed() && retryHtpProbeOnRestart
+
+        internal fun orphanCleanupBackend(): RuntimeBackend? =
+            CapabilityProbePolicy.orphanCleanupBackend(isBackendProbed(), temporaryBackendFallback, getActiveBackend())
+
+        internal fun confirmFallbackSelection(context: Context, modelId: String): Boolean =
+            ModelPrefsStore.confirmFallbackSelection(
+                ModelPrefsStore.prefs(context), isTemporaryBackendFallback(), modelId,
+            )
 
         /** Suspends until native backend probing completes so downloads never capture the wrong repo. */
         suspend fun awaitBackendProbed() {
@@ -1222,6 +1235,8 @@ class LlamaEngine private constructor(
                 _htpLoadRejected.value = consumeHtpLoadRejection() && !probedBackend.isHexagonNpu
                 temporaryBackendFallback = !mediaTek &&
                     CapabilityProbePolicy.temporaryFallback(capabilityProfile, probedBackend)
+                retryHtpProbeOnRestart = temporaryBackendFallback && initDecision.allowHtp &&
+                    capabilityProfile?.backends?.get(ProbeBackend.HEXAGON)?.reasonCode != "hexagon_policy_disabled"
                 _activeBackend.value = probedBackend
                 _backendProbed.value = true
                 applyDefaultModelIfNeeded(context)

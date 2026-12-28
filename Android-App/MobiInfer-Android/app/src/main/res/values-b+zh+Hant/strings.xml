@@ -199,6 +199,7 @@
     <string name="htp_load_rejected_message">裝置的 FastRPC 驅動拒絕載入 HTP 推理庫（0x80000406）。請檢查目前系統韌體與應用版本的 NPU 相容性。\n\n%1$s</string>
     <string name="home_chipset_summary">目前晶片 %1$s · %2$s</string>
     <string name="home_chipset_standard">GPU / CPU（可能較慢）</string>
+    <string name="home_chipset_temporary_fallback">本次暫用 GPU 或 CPU，已保留原模型選擇。重新啟動應用程式後會再次偵測 NPU。</string>
     <string name="home_chipset_htp_rejected">NPU 暫不可用，可選 CPU / GPU（速度可能較慢）</string>
     <string name="home_chipset_checking">正在檢測 NPU</string>
     <string name="home_chipset_htp">✓ 支援 NPU</string>

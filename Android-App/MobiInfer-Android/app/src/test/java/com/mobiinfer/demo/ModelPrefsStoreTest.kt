@@ -250,6 +250,13 @@ class ModelPrefsStoreTest {
                 socModel = "SM8650",
             )
         )
+        // A failed NPU measurement neither presents nor consumes the device notice.
+        assertFalse(
+            ModelPrefsStore.shouldShowNonNpuDeviceNotice(
+                fresh, backendProbed = true, activeBackend = RuntimeBackend.GPU_VULKAN,
+                socModel = "SM8750", temporaryFallback = true,
+            )
+        )
         // Non-Snapdragon (Dimensity/Exynos/Tensor/etc.) on GPU or CPU shows once.
         assertTrue(
             ModelPrefsStore.shouldShowNonNpuDeviceNotice(
