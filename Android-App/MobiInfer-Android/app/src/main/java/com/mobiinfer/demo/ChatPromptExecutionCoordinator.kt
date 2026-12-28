@@ -326,6 +326,7 @@ internal class ChatPromptExecutionCoordinator(
                 engine.clearContextFoldStats()
                 var appliedFoldStats: ContextFolder.FoldStats? = null
                 var compactBannerHoldUntilNs = 0L
+                var sawInProgressCompaction = false
                 fun formatPrefillProgressLabel(progress: PrefillProgress?): String? =
                     progress?.formatLabel(
                         formatWithRate = { evaluated, total, rate ->
@@ -339,13 +340,39 @@ internal class ChatPromptExecutionCoordinator(
                     engine.contextFoldStats.collect { fold ->
                         if (fold == null) {
                             appliedFoldStats = null
-                        } else if (fold.didFold) {
-                            appliedFoldStats = fold
-                            compactBannerHoldUntilNs = System.nanoTime() + 700_000_000L
+                            val wasInProgress = sawInProgressCompaction
+                            sawInProgressCompaction = false
+                            compactBannerHoldUntilNs = 0L
+                            if (wasInProgress) {
+                                chatAdapter.updatePrefillStatus(
+                                    aiMsgId,
+                                    formatPrefillProgressLabel(engine.prefillProgress.value),
+                                )
+                            }
+                        } else if (fold.inProgress) {
+                            sawInProgressCompaction = true
+                            compactBannerHoldUntilNs = Long.MAX_VALUE
                             chatAdapter.updatePrefillStatus(
                                 aiMsgId,
                                 activity.getString(R.string.context_folding_in_progress),
                             )
+                        } else if (fold.didFold) {
+                            appliedFoldStats = fold
+                            compactBannerHoldUntilNs = System.nanoTime() + 700_000_000L
+                            if (sawInProgressCompaction) {
+                                chatAdapter.updatePrefillStatus(
+                                    aiMsgId,
+                                    activity.getString(
+                                        R.string.context_folding_done_prefilling,
+                                        fold.savedEstTokens.coerceAtLeast(1),
+                                    ),
+                                )
+                            } else {
+                                chatAdapter.updatePrefillStatus(
+                                    aiMsgId,
+                                    activity.getString(R.string.context_folding_in_progress),
+                                )
+                            }
                             kotlinx.coroutines.delay(700L)
                             val currentProgress = engine.prefillProgress.value
                             if (currentProgress != null) {
@@ -353,7 +380,7 @@ internal class ChatPromptExecutionCoordinator(
                                     aiMsgId,
                                     formatPrefillProgressLabel(currentProgress),
                                 )
-                            } else {
+                            } else if (!sawInProgressCompaction) {
                                 chatAdapter.updatePrefillStatus(
                                     aiMsgId,
                                     activity.getString(
@@ -386,7 +413,7 @@ internal class ChatPromptExecutionCoordinator(
                     prefillStatusJob.cancel()
                     foldStatusJob.cancel()
                     if (appliedFoldStats == null) {
-                        appliedFoldStats = engine.contextFoldStats.value
+                        appliedFoldStats = engine.contextFoldStats.value?.takeIf { !it.inProgress && it.didFold }
                     }
                     engine.clearContextFoldStats()
                 }
