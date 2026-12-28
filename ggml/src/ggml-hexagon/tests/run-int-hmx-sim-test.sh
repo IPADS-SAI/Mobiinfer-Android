@@ -48,7 +48,7 @@ for ARCH in $ARCHS; do
     echo "INT HMX simulator $ARCH"
     "$HBIN/hexagon-clang" -mcpu="$ARCH" -m"$ARCH" -mhvx="$ARCH" -mhvx-length=128B "${EXTRA_FLAGS[@]}" \
         -mllvm -enable-xqf-gen=true -fvectorize -O3 -DNDEBUG \
-        -Wall -Wextra -Wno-unused-function -Wno-unused-parameter -Wno-sign-compare \
+        -Wall -Wextra -Werror -Wno-unused-function -Wno-unused-parameter -Wno-sign-compare \
         -I "$TMP/stubs" -I "$HEX_DIR/htp" -I "$HEX_DIR" -I "$GGML_DIR/src" -I "$GGML_DIR/include" \
         "$HERE/test-int-hmx-sim.c" -lhexagon -lm -o "$ELF"
 

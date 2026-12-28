@@ -66,7 +66,7 @@ hmx_queue_t hmx_queue_init(void * ptr, size_t capacity, uint32_t stack_size, uin
 void        hmx_queue_free(hmx_queue_t q);
 
 static inline struct hmx_queue_desc hmx_queue_make_desc(hmx_queue_func func, void * data) {
-    struct hmx_queue_desc d = { func, data };
+    struct hmx_queue_desc d = { func, data, 0 };
     return d;
 }
 
@@ -114,7 +114,7 @@ static inline struct hmx_queue_desc hmx_queue_pop_one(hmx_queue_t q) {
     unsigned int ip = q->idx_pop;
     unsigned int iw = atomic_load(&q->idx_write);
 
-    struct hmx_queue_desc rd = { NULL, NULL };
+    struct hmx_queue_desc rd = { NULL, NULL, 0 };
     if (ip == iw) {
         return rd;
     }

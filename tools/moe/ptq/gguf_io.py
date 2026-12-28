@@ -16,12 +16,11 @@ import os
 import struct
 import time
 from dataclasses import dataclass
-from typing import Dict, Tuple
 
 GGUF_MAGIC = b"GGUF"
 
 # (blck_size, type_size) mirroring ggml/include/ggml.h and gguf-py/gguf/constants.py
-GGML_TYPE_SIZES: Dict[int, Tuple[int, int]] = {
+GGML_TYPE_SIZES: dict[int, tuple[int, int]] = {
     0: (1, 4),      # F32
     1: (1, 2),      # F16
     2: (32, 18),    # Q4_0
@@ -51,7 +50,7 @@ GGML_TYPE_SIZES: Dict[int, Tuple[int, int]] = {
 @dataclass
 class TensorInfo:
     name: str
-    dims: Tuple[int, ...]   # ggml order: ne[0], ne[1], ne[2], ...
+    dims: tuple[int, ...]   # ggml order: ne[0], ne[1], ne[2], ...
     ggml_type: int
     rel_offset: int
     abs_offset: int
@@ -117,7 +116,7 @@ def _skip_val(f, vtype: int) -> None:
         raise ValueError(f"Unknown GGUF value type {vtype}")
 
 
-def parse_gguf(path: str | os.PathLike[str], *, validate_layout: bool = False) -> Tuple[int, Dict[str, TensorInfo]]:
+def parse_gguf(path: str | os.PathLike[str], *, validate_layout: bool = False) -> tuple[int, dict[str, TensorInfo]]:
     """Parse a GGUF v2/v3 header and return (data_offset, {tensor_name: TensorInfo})."""
     with open(path, "rb") as f:
         magic = f.read(4)
@@ -150,7 +149,7 @@ def parse_gguf(path: str | os.PathLike[str], *, validate_layout: bool = False) -
             raw_tensors.append((name, dims, gtype, rel_off))
         pos = f.tell()
         data_offset = (pos + alignment - 1) // alignment * alignment
-        tensors: Dict[str, TensorInfo] = {}
+        tensors: dict[str, TensorInfo] = {}
         for name, dims, gtype, rel_off in raw_tensors:
             if validate_layout and (not name or name in tensors or not all(dims) or rel_off % alignment):
                 raise ValueError(f"Invalid or duplicate tensor {name!r} in {path}")
