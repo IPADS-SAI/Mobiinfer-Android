@@ -44,6 +44,9 @@ internal class ServerFirstChatBridge {
     private val history: MutableList<LocalServerChatClient.ChatMessage> = mutableListOf()
     @Volatile
     private var committedTurnsPresent: Boolean = false
+    @Volatile
+    var lastFoldStats: ContextFolder.FoldStats = ContextFolder.FoldStats.NO_OP
+        private set
     private val pendingImageDataUris: MutableList<String> = mutableListOf()
     private var nextToolCallSeq: Int = 1
 
@@ -84,6 +87,7 @@ internal class ServerFirstChatBridge {
         if (clearToolSchemas) toolSchemasJson = null
         history.clear()
         committedTurnsPresent = false
+        lastFoldStats = ContextFolder.FoldStats.NO_OP
         pendingImageDataUris.clear()
     }
 
@@ -94,6 +98,7 @@ internal class ServerFirstChatBridge {
     fun restoreTurns(turns: List<Pair<ChatHistoryTurn, List<ByteArray>>>) {
         history.clear()
         committedTurnsPresent = false
+        lastFoldStats = ContextFolder.FoldStats.NO_OP
         pendingImageDataUris.clear()
         for ((turn, images) in turns) {
             when (turn.role) {
@@ -194,6 +199,10 @@ internal class ServerFirstChatBridge {
     /**
      * Builds the deterministic [LocalServerChatClient.ChatCompletionRequest] for the
      * next user turn without mutating [history] until [commitTurn] is called.
+     *
+     * When [foldingPolicy] is enabled, applies [ContextFolder.fold] non-destructively
+     * to fold older tool/web-search outputs and (when over threshold) older middle
+     * turns while preserving the verbatim transcript inside [history].
      */
     fun buildTurnRequest(
         modelId: String,
@@ -202,6 +211,9 @@ internal class ServerFirstChatBridge {
         enableThinking: Boolean,
         temperature: Float,
         consumePendingImages: Boolean = true,
+        contextSize: Int = 0,
+        foldingPolicy: ContextCompressionPolicy = ContextCompressionPolicy.DISABLED,
+        turnSummarizer: ContextFolder.TurnSummarizer? = null,
     ): Pair<LocalServerChatClient.ChatCompletionRequest, LocalServerChatClient.ChatMessage.User> {
         val images = if (consumePendingImages) {
             val copy = pendingImageDataUris.toList()
@@ -214,10 +226,25 @@ internal class ServerFirstChatBridge {
             text = userText,
             imageDataUris = images,
         )
-        val allMessages = ArrayList<LocalServerChatClient.ChatMessage>(history.size + 2)
-        systemPrompt?.let { allMessages.add(LocalServerChatClient.ChatMessage.System(it)) }
-        allMessages.addAll(history)
-        allMessages.add(userMessage)
+        val allMessages: List<LocalServerChatClient.ChatMessage> = if (foldingPolicy.enabled) {
+            val foldResult = ContextFolder.fold(
+                systemPrompt = systemPrompt,
+                history = history,
+                currentUserMessage = userMessage,
+                contextSize = contextSize,
+                policy = foldingPolicy,
+                summarizer = turnSummarizer,
+            )
+            lastFoldStats = foldResult.stats
+            foldResult.messages
+        } else {
+            lastFoldStats = ContextFolder.FoldStats.NO_OP
+            ArrayList<LocalServerChatClient.ChatMessage>(history.size + 2).apply {
+                systemPrompt?.let { add(LocalServerChatClient.ChatMessage.System(it)) }
+                addAll(history)
+                add(userMessage)
+            }
+        }
 
         val request = LocalServerChatClient.ChatCompletionRequest(
             model = modelId,

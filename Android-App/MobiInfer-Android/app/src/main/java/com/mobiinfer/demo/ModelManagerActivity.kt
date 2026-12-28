@@ -218,6 +218,7 @@ class ModelManagerActivity : AppCompatActivity() {
         setupContextSize()
         setupSamplingTemperature()
         setupKvSnapshots()
+        setupContextFolding()
         setupImageParameters()
         imageApiController.setup()
         setupAdvancedAccordion()
@@ -929,6 +930,22 @@ class ModelManagerActivity : AppCompatActivity() {
         entryCount = 0,
         maxEntries = ModelPrefsStore.DEFAULT_KV_SNAPSHOT_MAX_ENTRIES
     )
+
+    private fun setupContextFolding() {
+        val toggle = findViewById<MaterialSwitch>(R.id.switch_context_folding)
+        toggle.isChecked = ModelPrefsStore.isContextFoldingEnabled(this)
+        toggle.setOnCheckedChangeListener { _, enabled ->
+            ModelPrefsStore.setContextFoldingEnabled(this, enabled)
+            RuntimeLogBuffer.log("context-fold", "Enabled=$enabled")
+            if (!isDestroyed && !isFinishing) {
+                Toast.makeText(
+                    this,
+                    if (enabled) R.string.context_folding_enabled_toast else R.string.context_folding_disabled_toast,
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+    }
 
     private fun setupKvSnapshots() {
         val toggle = findViewById<MaterialSwitch>(R.id.switch_kv_snapshot)

@@ -43,6 +43,7 @@ object ModelPrefsStore {
     const val KEY_NON_NPU_NOTICE_SHOWN = "non_npu_compat_notice_shown"
     const val KEY_DMA_PACING = "htp_dma_pacing_foreground_enabled"
     const val KEY_KV_SNAPSHOT_ENABLED = "kv_snapshot_enabled"
+    const val KEY_CONTEXT_FOLDING_ENABLED = "context_folding_enabled"
     const val KEY_MODEL_SWITCHED = "model_switched"
     const val KEY_ENABLE_THINKING = "enable_thinking"
     const val KEY_SAMPLING_TEMPERATURE = "sampling_temperature"
@@ -600,6 +601,23 @@ object ModelPrefsStore {
 
     internal fun setKvSnapshotEnabled(preferences: SharedPreferences, enabled: Boolean) {
         preferences.edit().putBoolean(KEY_KV_SNAPSHOT_ENABLED, enabled).apply()
+    }
+
+    /**
+     * Multi-turn & tool-output context folding preference (default ON).
+     * Applies live on the next turn without forcing a model reload.
+     */
+    fun isContextFoldingEnabled(context: Context): Boolean =
+        isContextFoldingEnabled(prefs(context))
+
+    internal fun isContextFoldingEnabled(preferences: SharedPreferences): Boolean =
+        preferences.getBoolean(KEY_CONTEXT_FOLDING_ENABLED, true)
+
+    fun setContextFoldingEnabled(context: Context, enabled: Boolean) =
+        setContextFoldingEnabled(prefs(context), enabled)
+
+    internal fun setContextFoldingEnabled(preferences: SharedPreferences, enabled: Boolean) {
+        preferences.edit().putBoolean(KEY_CONTEXT_FOLDING_ENABLED, enabled).apply()
     }
 
     /** Returns true once after a load-time setting changed. */

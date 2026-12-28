@@ -610,6 +610,11 @@
 <string name="kv_snapshot_empty_toast">Keine gespeicherten KV-Snapshots zum Löschen</string>
 <string name="kv_snapshot_enabled_toast">KV-Snapshot-Cache für lange Dokumente aktiviert (sofort wirksam)</string>
 <string name="kv_snapshot_disabled_toast">KV-Snapshot-Cache für lange Dokumente deaktiviert (sofort wirksam)</string>
+<string name="context_folding_title">Intelligente Kontextfaltung</string>
+<string name="context_folding_toggle">Intelligente Kontextfaltung aktivieren</string>
+<string name="context_folding_description">Komprimiert ältere Websuch- und Tool-Ausgaben automatisch und fasst weit zurückliegende Dialogrunden nahe dem Kontextlimit zusammen. System-Prompt, letzte Runden und aktuelle Nachricht bleiben wörtlich erhalten – für schnelleres Prefill ohne Überlauf. Standardmäßig aktiv.</string>
+<string name="context_folding_enabled_toast">Intelligente Kontextfaltung aktiviert (ab der nächsten Runde aktiv)</string>
+<string name="context_folding_disabled_toast">Intelligente Kontextfaltung deaktiviert (ab der nächsten Runde aktiv)</string>
 <string name="share_text_imported_toast">Geteilter Text wurde in die Chat-Eingabe importiert</string>
 <string name="share_text_truncated_toast">Der geteilte Text wurde auf das Sicherheitslimit gekürzt</string>
 <string name="share_image_vision_unsupported_toast">Das aktive Modell unterstützt keine Bilder. Wechsle zu einem Vision-Modell, bevor du ein Bild teilst.</string>
