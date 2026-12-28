@@ -152,7 +152,10 @@ bool fuse_get_rows_head_split_f16(const ggml_hexagon_session * sess, htp_opnode 
     const ggml_tensor * cpy_dst = cur.dst();
     const bool valid_dst_type = cpy_dst &&
         (cpy_dst->type == GGML_TYPE_F16 ||
-         (cpy_dst->type == GGML_TYPE_Q8_0 && prev.src0() && prev.src0()->type == GGML_TYPE_Q8_0));
+         (cpy_dst->type == GGML_TYPE_Q8_0  && prev.src0() && prev.src0()->type == GGML_TYPE_Q8_0)  ||
+         (cpy_dst->type == GGML_TYPE_Q4_0  && prev.src0() && prev.src0()->type == GGML_TYPE_Q4_0)  ||
+         (cpy_dst->type == GGML_TYPE_TQ4_0 && prev.src0() && prev.src0()->type == GGML_TYPE_TQ4_0) ||
+         (cpy_dst->type == GGML_TYPE_TQ3_0 && prev.src0() && prev.src0()->type == GGML_TYPE_TQ3_0));
     if (!valid_dst_type || !ggml_is_contiguous(cpy_dst) ||
         cpy_dst->ne[0] != D || cpy_dst->ne[1] != N || cpy_dst->ne[2] != H || cpy_dst->ne[3] != 1) {
         return false;
@@ -182,7 +185,10 @@ bool fuse_get_rows_head_split_concat(const ggml_hexagon_session * sess, htp_opno
     }
     const auto * prev_kp = prev.kparams<htp_get_rows_kernel_params>();
     if ((prev_kp->kernel_type != HTP_GET_ROWS_KERNEL_HEAD_SPLIT_F16 &&
-         prev_kp->kernel_type != HTP_GET_ROWS_KERNEL_HEAD_SPLIT_Q8_0) ||
+         prev_kp->kernel_type != HTP_GET_ROWS_KERNEL_HEAD_SPLIT_Q8_0 &&
+         prev_kp->kernel_type != HTP_GET_ROWS_KERNEL_HEAD_SPLIT_Q4_0 &&
+         prev_kp->kernel_type != HTP_GET_ROWS_KERNEL_HEAD_SPLIT_TQ4_0 &&
+         prev_kp->kernel_type != HTP_GET_ROWS_KERNEL_HEAD_SPLIT_TQ3_0) ||
         (prev_kp->flags & HTP_GET_ROWS_FLAG_HEAD_SPLIT_CONCAT) != 0u) {
         return false;
     }
@@ -1442,6 +1448,9 @@ bool htp_fusion_try_fuse_fa_qsa_gather(
 
     auto is_raw_head_split = [](const htp_get_rows_kernel_params * kp, const htp_opnode & op) -> bool {
         if (kp->kernel_type != HTP_GET_ROWS_KERNEL_HEAD_SPLIT_Q8_0 &&
+            kp->kernel_type != HTP_GET_ROWS_KERNEL_HEAD_SPLIT_Q4_0 &&
+            kp->kernel_type != HTP_GET_ROWS_KERNEL_HEAD_SPLIT_TQ4_0 &&
+            kp->kernel_type != HTP_GET_ROWS_KERNEL_HEAD_SPLIT_TQ3_0 &&
             kp->kernel_type != HTP_GET_ROWS_KERNEL_HEAD_SPLIT_F16) {
             return false;
         }
@@ -1450,7 +1459,9 @@ bool htp_fusion_try_fuse_fa_qsa_gather(
         const ggml_tensor * s0 = op.inputs[0];
         const ggml_tensor * d0 = op.outputs[0];
         if (!s0 || !d0 || s0->type != d0->type) return false;
-        if (s0->type != GGML_TYPE_Q8_0 && s0->type != GGML_TYPE_F16) return false;
+        if (s0->type != GGML_TYPE_Q8_0 && s0->type != GGML_TYPE_Q4_0 &&
+            s0->type != GGML_TYPE_TQ4_0 && s0->type != GGML_TYPE_TQ3_0 &&
+            s0->type != GGML_TYPE_F16) return false;
         return true;
     };
 
@@ -1522,8 +1533,11 @@ bool htp_fusion_try_fuse_fa_qsa_gather(
 
     constexpr size_t k_dma_2d_max = 0xFFFFu; // conservative v73+ 2D DMA stride/row-size ceiling
     auto qsa_kv_row_size = [](ggml_type t, uint32_t dim) -> size_t {
-        if (t == GGML_TYPE_F16)  return (size_t) dim * sizeof(uint16_t);
-        if (t == GGML_TYPE_Q8_0) return (dim % 32u == 0u) ? ((size_t) (dim / 32u) * 34u) : 0u;
+        if (t == GGML_TYPE_F16)   return (size_t) dim * sizeof(uint16_t);
+        if (t == GGML_TYPE_Q8_0)  return (dim % 32u == 0u)  ? ((size_t) (dim / 32u)  * 34u) : 0u;
+        if (t == GGML_TYPE_Q4_0)  return (dim % 32u == 0u)  ? ((size_t) (dim / 32u)  * 18u) : 0u;
+        if (t == GGML_TYPE_TQ4_0) return (dim >= 128u && dim % 128u == 0u) ? ((size_t) (dim / 128u) * 66u) : 0u;
+        if (t == GGML_TYPE_TQ3_0) return (dim >= 128u && dim % 128u == 0u) ? ((size_t) (dim / 128u) * 50u) : 0u;
         return 0u;
     };
     const size_t size_k_row        = qsa_kv_row_size(k_raw->type, DK);

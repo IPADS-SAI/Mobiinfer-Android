@@ -129,65 +129,87 @@ static bool prompt_json_requests_media(const json & prompt) {
 bool server_routes::ensure_mmproj_loaded(
         const std::function<bool()> & should_stop,
         std::string & err_msg,
-        error_type & err_kind) {
-    if (ctx_server.is_mtmd_ready()) {
-        return true;
-    }
-    if (!ctx_server.has_deferred_mmproj()) {
-        err_msg = "image input is not supported - hint: if this is unexpected, you may need to provide the mmproj";
-        err_kind = ERROR_TYPE_SERVER;
-        return false;
-    }
-    server_response_reader rd(queue_tasks, queue_results, HTTP_POLLING_SECONDS);
-    server_task task(SERVER_TASK_TYPE_ENSURE_MMPROJ);
-    task.id = rd.get_new_id();
-    rd.post_task(std::move(task));
-    auto result = rd.next(should_stop);
-    if (!result) {
-        err_msg = "request cancelled while loading multimodal projector";
-        err_kind = ERROR_TYPE_UNAVAILABLE;
-        return false;
-    }
-    if (result->is_error()) {
-        if (auto * err = dynamic_cast<server_task_result_error *>(result.get())) {
-            err_msg = err->err_msg;
-            err_kind = err->err_type;
-        } else {
-            err_msg = "failed to load multimodal projector";
-            err_kind = ERROR_TYPE_SERVER;
+        error_type & err_kind,
+        std::shared_ptr<mtmd_context> * out_mctx) {
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        if (ctx_server.is_mtmd_ready()) {
+            auto pinned = ctx_server.get_mctx_shared();
+            if (pinned || ctx_server.is_mtmd_ready()) {
+                if (out_mctx) {
+                    *out_mctx = std::move(pinned);
+                }
+                return true;
+            }
         }
-        return false;
+        if (!ctx_server.has_deferred_mmproj()) {
+            err_msg = "image input is not supported - hint: if this is unexpected, you may need to provide the mmproj";
+            err_kind = ERROR_TYPE_SERVER;
+            return false;
+        }
+        server_response_reader rd(queue_tasks, queue_results, HTTP_POLLING_SECONDS);
+        server_task task(SERVER_TASK_TYPE_ENSURE_MMPROJ);
+        task.id = rd.get_new_id();
+        rd.post_task(std::move(task));
+        auto result = rd.next(should_stop);
+        if (!result) {
+            err_msg = "request cancelled while loading multimodal projector";
+            err_kind = ERROR_TYPE_UNAVAILABLE;
+            return false;
+        }
+        if (result->is_error()) {
+            if (auto * err = dynamic_cast<server_task_result_error *>(result.get())) {
+                err_msg = err->err_msg;
+                err_kind = err->err_type;
+            } else {
+                err_msg = "failed to load multimodal projector";
+                err_kind = ERROR_TYPE_SERVER;
+            }
+            return false;
+        }
+        auto * res_mm = dynamic_cast<server_task_result_ensure_mmproj *>(result.get());
+        if (!res_mm || !res_mm->ok) {
+            err_msg = (res_mm && !res_mm->error.empty())
+                ? res_mm->error
+                : "failed to load multimodal projector";
+            err_kind = ERROR_TYPE_SERVER;
+            return false;
+        }
+        auto pinned = ctx_server.get_mctx_shared();
+        if (pinned || ctx_server.is_mtmd_ready()) {
+            if (out_mctx) {
+                *out_mctx = std::move(pinned);
+            }
+            return true;
+        }
+        // A concurrent RESET_CONVERSATION unloaded mmproj before we pinned it; retry once.
     }
-    auto * res_mm = dynamic_cast<server_task_result_ensure_mmproj *>(result.get());
-    if (!res_mm || !res_mm->ok) {
-        err_msg = (res_mm && !res_mm->error.empty())
-            ? res_mm->error
-            : "failed to load multimodal projector";
-        err_kind = ERROR_TYPE_SERVER;
-        return false;
-    }
-    return true;
+    err_msg = "multimodal projector was unloaded concurrently; please retry";
+    err_kind = ERROR_TYPE_UNAVAILABLE;
+    return false;
 }
 
 bool server_routes::ensure_mmproj_for_chat_body(
         const json & body,
         const std::function<bool()> & should_stop,
-        std::unique_ptr<server_res_generator> & res) {
+        std::unique_ptr<server_res_generator> & res,
+        std::shared_ptr<mtmd_context> * out_mctx) {
     bool want_image = false;
     bool want_audio = false;
     if (!chat_body_requests_media(body, want_image, want_audio)) {
         return true; // text-only fast path: keep deferred mmproj unloaded
     }
-    if (ctx_server.needs_deferred_mmproj_load()) {
+    if (ctx_server.has_deferred_mmproj()) {
         std::string err_msg;
         error_type err_kind = ERROR_TYPE_SERVER;
-        if (!ensure_mmproj_loaded(should_stop, err_msg, err_kind)) {
+        if (!ensure_mmproj_loaded(should_stop, err_msg, err_kind, out_mctx)) {
             if (should_stop && should_stop()) {
                 return false;
             }
             res->error(format_error_response(err_msg, err_kind));
             return false;
         }
+    } else if (out_mctx) {
+        *out_mctx = ctx_server.get_mctx_shared();
     }
     if (ctx_server.is_mtmd_ready()) {
         if (want_image && !ctx_server.allows_image()) {
@@ -211,7 +233,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             server_task_type type,
             const json & data,
             const std::vector<raw_buffer> & files,
-            task_response_type res_type) {
+            task_response_type res_type,
+            std::shared_ptr<mtmd_context> pinned_mctx) {
     GGML_ASSERT(type == SERVER_TASK_TYPE_COMPLETION || type == SERVER_TASK_TYPE_INFILL);
 
     auto res = create_response();
@@ -225,11 +248,15 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         // TODO: this log can become very long, put it behind a flag or think about a more compact format
         //SRV_DBG("Prompt: %s\n", prompt.is_string() ? prompt.get<std::string>().c_str() : prompt.dump(2).c_str());
 
-        if (ctx_server.needs_deferred_mmproj_load() &&
-            (!files.empty() || prompt_json_requests_media(prompt))) {
+        std::shared_ptr<mtmd_context> mctx_guard = std::move(pinned_mctx);
+        if (!mctx_guard) {
+            mctx_guard = ctx_server.get_mctx_shared();
+        }
+        const bool wants_media = !files.empty() || prompt_json_requests_media(prompt);
+        if (wants_media && !mctx_guard && ctx_server.has_deferred_mmproj()) {
             std::string err_msg;
             error_type err_kind = ERROR_TYPE_SERVER;
-            if (!ensure_mmproj_loaded(req.should_stop, err_msg, err_kind)) {
+            if (!ensure_mmproj_loaded(req.should_stop, err_msg, err_kind, &mctx_guard)) {
                 if (!req.should_stop || !req.should_stop()) {
                     res->error(format_error_response(err_msg, err_kind));
                 }
@@ -239,7 +266,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
 
         // process prompt
         std::vector<server_tokens> inputs;
-        mtmd_context * cur_mctx = ctx_server.get_mctx();
+        mtmd_context * cur_mctx = mctx_guard.get();
 
         if (res_type != TASK_RESPONSE_TYPE_NONE && cur_mctx != nullptr) {
             // This is the case used by OAI compatible chat path with MTMD. TODO It can be moved to the path below.
@@ -808,7 +835,8 @@ void server_routes::init_routes() {
         data["input_extra"] = input_extra; // default to empty array if it's not exist
 
         std::string prompt = json_value(data, "prompt", std::string());
-        std::vector<server_tokens> tokenized_prompts = tokenize_input_prompts(ctx_server.vocab, ctx_server.get_mctx(), prompt, false, true);
+        auto mctx_guard = ctx_server.get_mctx_shared();
+        std::vector<server_tokens> tokenized_prompts = tokenize_input_prompts(ctx_server.vocab, mctx_guard.get(), prompt, false, true);
         SRV_DBG("creating infill tasks, n_prompts = %d\n", (int) tokenized_prompts.size());
         data["prompt"] = format_prompt_infill(
             ctx_server.vocab,
@@ -859,7 +887,8 @@ void server_routes::init_routes() {
         auto res = create_response();
         std::vector<raw_buffer> files;
         json body = json::parse(req.body);
-        if (!ensure_mmproj_for_chat_body(body, req.should_stop, res)) {
+        std::shared_ptr<mtmd_context> pinned_mctx;
+        if (!ensure_mmproj_for_chat_body(body, req.should_stop, res, &pinned_mctx)) {
             return res;
         }
         json body_parsed = oaicompat_chat_params_parse(
@@ -871,7 +900,8 @@ void server_routes::init_routes() {
             SERVER_TASK_TYPE_COMPLETION,
             body_parsed,
             files,
-            TASK_RESPONSE_TYPE_OAI_CHAT);
+            TASK_RESPONSE_TYPE_OAI_CHAT,
+            std::move(pinned_mctx));
     };
 
     this->post_responses_oai = [this](const server_http_req & req) {
@@ -880,7 +910,8 @@ void server_routes::init_routes() {
         json body = server_chat_convert_responses_to_chatcmpl(json::parse(req.body));
         SRV_DBG("%s\n", "Request converted: OpenAI Responses -> OpenAI Chat Completions");
         SRV_DBG("converted request: %s\n", body.dump().c_str());
-        if (!ensure_mmproj_for_chat_body(body, req.should_stop, res)) {
+        std::shared_ptr<mtmd_context> pinned_mctx;
+        if (!ensure_mmproj_for_chat_body(body, req.should_stop, res, &pinned_mctx)) {
             return res;
         }
         json body_parsed = oaicompat_chat_params_parse(
@@ -892,7 +923,8 @@ void server_routes::init_routes() {
             SERVER_TASK_TYPE_COMPLETION,
             body_parsed,
             files,
-            TASK_RESPONSE_TYPE_OAI_RESP);
+            TASK_RESPONSE_TYPE_OAI_RESP,
+            std::move(pinned_mctx));
     };
 
     this->post_transcriptions_oai = [this](const server_http_req & req) {
@@ -902,15 +934,18 @@ void server_routes::init_routes() {
             res->error(format_error_response("The current model does not support audio input.", ERROR_TYPE_NOT_SUPPORTED));
             return res;
         }
-        if (ctx_server.needs_deferred_mmproj_load()) {
+        std::shared_ptr<mtmd_context> pinned_mctx;
+        if (ctx_server.has_deferred_mmproj()) {
             std::string err_msg;
             error_type err_kind = ERROR_TYPE_SERVER;
-            if (!ensure_mmproj_loaded(req.should_stop, err_msg, err_kind)) {
+            if (!ensure_mmproj_loaded(req.should_stop, err_msg, err_kind, &pinned_mctx)) {
                 if (!req.should_stop || !req.should_stop()) {
                     res->error(format_error_response(err_msg, err_kind));
                 }
                 return res;
             }
+        } else {
+            pinned_mctx = ctx_server.get_mctx_shared();
         }
         if (!ctx_server.allows_audio()) {
             res->error(format_error_response("The current model does not support audio input.", ERROR_TYPE_NOT_SUPPORTED));
@@ -934,7 +969,8 @@ void server_routes::init_routes() {
             SERVER_TASK_TYPE_COMPLETION,
             body_parsed,
             files,
-            TASK_RESPONSE_TYPE_OAI_ASR);
+            TASK_RESPONSE_TYPE_OAI_ASR,
+            std::move(pinned_mctx));
     };
 
     this->post_anthropic_messages = [this](const server_http_req & req) {
@@ -943,7 +979,8 @@ void server_routes::init_routes() {
         json body = server_chat_convert_anthropic_to_oai(json::parse(req.body));
         SRV_DBG("%s\n", "Request converted: Anthropic -> OpenAI Chat Completions");
         SRV_DBG("converted request: %s\n", body.dump().c_str());
-        if (!ensure_mmproj_for_chat_body(body, req.should_stop, res)) {
+        std::shared_ptr<mtmd_context> pinned_mctx;
+        if (!ensure_mmproj_for_chat_body(body, req.should_stop, res, &pinned_mctx)) {
             return res;
         }
         json body_parsed = oaicompat_chat_params_parse(
@@ -955,7 +992,8 @@ void server_routes::init_routes() {
             SERVER_TASK_TYPE_COMPLETION,
             body_parsed,
             files,
-            TASK_RESPONSE_TYPE_ANTHROPIC);
+            TASK_RESPONSE_TYPE_ANTHROPIC,
+            std::move(pinned_mctx));
     };
 
     this->post_anthropic_count_tokens = [this](const server_http_req & req) {
@@ -1133,8 +1171,9 @@ void server_routes::init_routes() {
         {
             std::vector<server_task> tasks;
             tasks.reserve(documents.size());
+            auto mctx_guard = ctx_server.get_mctx_shared();
             for (size_t i = 0; i < documents.size(); i++) {
-                auto tmp = format_prompt_rerank(ctx_server.model_tgt, ctx_server.vocab, ctx_server.get_mctx(), query, documents[i]);
+                auto tmp = format_prompt_rerank(ctx_server.model_tgt, ctx_server.vocab, mctx_guard.get(), query, documents[i]);
                 server_task task = server_task(SERVER_TASK_TYPE_RERANK);
                 task.id     = rd.get_new_id();
                 task.tokens = std::move(tmp);
@@ -1392,10 +1431,11 @@ std::unique_ptr<server_res_generator> server_routes::handle_embeddings_impl(cons
         }
     }
 
-    if (ctx_server.needs_deferred_mmproj_load() && prompt_json_requests_media(prompt)) {
+    std::shared_ptr<mtmd_context> mctx_guard = ctx_server.get_mctx_shared();
+    if (!mctx_guard && prompt_json_requests_media(prompt) && ctx_server.has_deferred_mmproj()) {
         std::string err_msg;
         error_type err_kind = ERROR_TYPE_SERVER;
-        if (!ensure_mmproj_loaded(req.should_stop, err_msg, err_kind)) {
+        if (!ensure_mmproj_loaded(req.should_stop, err_msg, err_kind, &mctx_guard)) {
             if (!req.should_stop || !req.should_stop()) {
                 res->error(format_error_response(err_msg, err_kind));
             }
@@ -1403,7 +1443,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_embeddings_impl(cons
         }
     }
 
-    auto tokenized_prompts = tokenize_input_prompts(ctx_server.vocab, ctx_server.get_mctx(), prompt, true, true);
+    auto tokenized_prompts = tokenize_input_prompts(ctx_server.vocab, mctx_guard.get(), prompt, true, true);
     for (const auto & tokens : tokenized_prompts) {
         // this check is necessary for models that do not add BOS token to the input
         if (tokens.empty()) {

@@ -7,7 +7,6 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.IOException
 import java.security.MessageDigest
-import java.util.Collections
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
@@ -53,10 +52,29 @@ object ModelStorage {
         }
     }
 
-    // Shared accessory file names an in-process download is currently writing.
-    // Deletion checks this so it never unlinks a file mid-transfer.
-    internal val liveSharedDownloads: MutableSet<String> =
-        Collections.synchronizedSet(mutableSetOf())
+    // Shared accessory file names mapped to the model id actively writing them.
+    // Deletion checks this so it never unlinks a file mid-transfer, and partial
+    // progress checks it so sibling variants never inherit another model's live
+    // `.tmp` progress bar.
+    private val liveSharedDownloadOwners = ConcurrentHashMap<String, String>()
+
+    internal fun markLiveSharedDownload(name: String, modelId: String) {
+        liveSharedDownloadOwners[name] = modelId
+    }
+
+    internal fun unmarkLiveSharedDownload(name: String, modelId: String) {
+        liveSharedDownloadOwners.remove(name, modelId)
+    }
+
+    internal fun isLiveSharedDownload(name: String): Boolean =
+        liveSharedDownloadOwners.containsKey(name)
+
+    internal fun liveSharedDownloadOwner(name: String): String? =
+        liveSharedDownloadOwners[name]
+
+    internal fun clearLiveSharedDownloadsForTest() {
+        liveSharedDownloadOwners.clear()
+    }
 
     // Cache of (file length + mtime) -> SHA-256 plus per-path lock so
     // concurrent UI refreshes coalesce on one hash pass and transient I/O
@@ -75,7 +93,7 @@ object ModelStorage {
         File(context.filesDir, MODEL_SUBDIR).absolutePath
 
     fun modelDirFor(context: Context, model: ModelInfo): String =
-        File(modelDir(context), model.effectiveDirName).absolutePath
+        ModelDownloader.installedDirectory(context, model).absolutePath
 
     fun modelPath(context: Context, model: ModelInfo): String =
         File(modelDirFor(context, model), model.ggufFileName).absolutePath
@@ -277,7 +295,7 @@ object ModelStorage {
 
     internal fun adoptIfAlreadyInstalled(context: Context, model: ModelInfo, name: String) {
         if (ModelPrefsStore.isExtraFileOwned(context, model.id, name)) return
-        if (liveSharedDownloads.contains(name)) return
+        if (isLiveSharedDownload(name)) return
         if (!hasExtraFile(context, name, model.extraFileBytes[name] ?: expectedExtraFileBytes(name))) return
         ModelPrefsStore.claimExtraFile(context, model, name)
         Log.i(TAG, "Adopted shared $name for ${model.id}: already installed")
@@ -303,85 +321,37 @@ object ModelStorage {
         model.downloadBytes(0L)
 
     /**
-     * Bytes already on disk that count towards [downloadBytes] without
-     * being fetched again: shared accessory files plus any payload file
-     * that is fully present.
-     */
-    internal fun installedReusedBytes(context: Context, model: ModelInfo, sharedExtra: Long): Long {
-        if (model.bundleManifestFile != null) return 0L
-        val dir = File(modelDirFor(context, model))
-        fun present(name: String, expected: Long?): Long {
-            val f = File(dir, name)
-            if (!f.isFile || f.length() == 0L) return 0L
-            if (expected != null && f.length() != expected) return 0L
-            return f.length()
-        }
-        return sharedExtra +
-            present(model.ggufFileName, model.ggufBytes) +
-            (model.mmprojFileName?.let { present(it, model.mmprojBytes) } ?: 0L) +
-            (model.acousticFileName?.let { present(it, model.acousticBytes) } ?: 0L)
-    }
-
-    /**
      * Deletes [model]'s shared accessory files that no other model still claims.
      * Returns true when something was actually removed.
      */
-    fun releaseExtraFiles(context: Context, model: ModelInfo): Boolean {
-        if (model.extraFiles.isEmpty()) return false
+    suspend fun releaseExtraFiles(context: Context, model: ModelInfo): Boolean {
         var removed = false
         for (name in model.extraFiles) {
-            if (liveSharedDownloads.contains(name)) {
-                Log.i(TAG, "Keeping shared $name: a download is still writing it")
-                continue
-            }
-            ModelPrefsStore.dropExtraOwnership(context, model, name)
-            if (ModelPrefsStore.extraOwners(context, name).isNotEmpty()) continue
-            val file = extraFilePath(context, name)
-            File(file.path + ".part").let { if (it.exists()) removed = it.delete() || removed }
-            File(file.path + ".tmp").let { if (it.exists()) removed = it.delete() || removed }
-            if (!file.exists()) continue
-            if (file.delete()) {
-                removed = true
-                Log.i(TAG, "Released shared $name (last owner ${model.id} deleted)")
-            } else {
-                Log.w(TAG, "Could not delete shared $name; keeping its ownership record")
-                ModelPrefsStore.claimExtraFile(context, model, name)
-                removed = true
+            ModelDownloader.withSharedLock(context, name) {
+                if (ModelPrefsStore.extraOwners(context, name).any { it != model.id }) {
+                    ModelPrefsStore.dropExtraOwnership(context, model, name)
+                    return@withSharedLock
+                }
+                val file = extraFilePath(context, name)
+                val tmpOwner = ModelPrefsStore.getSharedExtraTmpOwner(context, name)
+                if (tmpOwner == null || tmpOwner == model.id) {
+                    val stagingFiles = listOf(File(file.path + ".part"), File(file.path + ".tmp"))
+                    for (staged in stagingFiles) {
+                        if (!staged.exists()) continue
+                        if (!staged.delete() && staged.exists()) throw IOException("Could not delete ${staged.name}")
+                        removed = true
+                    }
+                    ModelPrefsStore.clearSharedExtraTmpOwner(context, name, expectedModelId = model.id)
+                }
+                if (file.exists()) {
+                    if (!file.delete() && file.exists()) throw IOException("Could not delete shared $name")
+                    removed = true
+                    Log.i(TAG, "Released shared $name (last owner ${model.id} deleted)")
+                }
+                ModelPrefsStore.dropExtraOwnership(context, model, name)
             }
         }
         return removed
-    }
-
-    /**
-     * Moves a same-sized copy of [name] from a per-model directory into the
-     * shared location. Runs under the cross-process download lock.
-     */
-    internal fun adoptLegacyExtraFile(context: Context, model: ModelInfo, name: String): Boolean {
-        val expected = model.extraFileBytes[name] ?: expectedExtraFileBytes(name)
-        val shared = extraFilePath(context, name)
-        if (hasExtraFile(context, name, expected)) {
-            ModelPrefsStore.claimExtraFile(context, model, name)
-            return true
-        }
-        val legacy = File(modelDirFor(context, model), name)
-        if (!legacy.isFile || legacy.length() == 0L) return false
-        if (expected != null && legacy.length() != expected) return false
-        return try {
-            val moved = legacy.renameTo(shared)
-            if (moved) {
-                Log.i(TAG, "Adopted $name from ${model.id}/ into shared/")
-            } else {
-                legacy.copyTo(shared, overwrite = true)
-                legacy.delete()
-                Log.i(TAG, "Copied $name from ${model.id}/ into shared/")
-            }
-            val ok = hasExtraFile(context, name, expected)
-            if (ok) ModelPrefsStore.claimExtraFile(context, model, name)
-            ok
-        } catch (e: Exception) {
-            Log.w(TAG, "Could not adopt $name from ${model.id}/: ${e.message}")
-            false
-        }
     }
 
     /** Per-model completeness check (any model, not just the selection). */
@@ -418,6 +388,17 @@ object ModelStorage {
         var total = 0L
         dir.walkTopDown().forEach { if (it.isFile) total += it.length() }
         return total
+    }
+
+    /** Only reusable weight files and their partial downloads count as model download progress. */
+    internal fun resumablePayloadBytes(directory: File): Long =
+        directory.walkTopDown()
+            .filter { isResumableModelPayload(it) && it.isFile }
+            .sumOf(File::length)
+
+    internal fun isResumableModelPayload(file: File): Boolean {
+        val name = file.name.lowercase(Locale.ROOT).removeSuffix(".tmp").removeSuffix(".part")
+        return name.endsWith(".gguf") || name.endsWith(".bin") || name.endsWith(".safetensors")
     }
 
     /**
@@ -744,55 +725,172 @@ object ModelStorage {
         return reclaimed
     }
 
-    /** Directories scanned for orphaned `.tmp`/`.part` incomplete download staging files. */
-    fun incompleteDownloadRoots(context: Context): List<File> = listOf(
-        File(modelDir(context)),
-        File(context.cacheDir, "updates")
-    )
+    private fun incompleteApkDownloadRoots(context: Context): List<File> =
+        listOf(File(context.cacheDir, "updates"))
 
-    fun hasLiveSharedDownloads(): Boolean = liveSharedDownloads.isNotEmpty()
+    fun hasLiveSharedDownloads(): Boolean = liveSharedDownloadOwners.isNotEmpty()
 
     fun isAnyDownloadActive(): Boolean =
         ModelDownloadController.isRunning || hasLiveSharedDownloads() || ApkUpdater.isDownloading
 
-    fun scanIncompleteDownloads(context: Context): DownloadCleanupHelper.IncompleteDownloadStats =
-        DownloadCleanupHelper.scanIncompleteFiles(incompleteDownloadRoots(context))
-
-    fun cleanIncompleteDownloads(
-        context: Context,
-        isDownloadActive: Boolean = isAnyDownloadActive()
-    ): DownloadCleanupHelper.CleanupResult =
-        DownloadCleanupHelper.cleanIncompleteFiles(
-            roots = incompleteDownloadRoots(context),
-            isDownloadActive = isDownloadActive
+    fun scanIncompleteDownloads(context: Context): DownloadCleanupHelper.IncompleteDownloadStats {
+        val modelsRoot = File(modelDir(context))
+        val apk = DownloadCleanupHelper.scanIncompleteFiles(incompleteApkDownloadRoots(context))
+        val modelResidue = ModelInfo.knownStorageDirNames().mapNotNull { name ->
+            DownloadCleanupHelper.findLegacyModelResidue(modelsRoot, name)?.stats
+        }
+        return DownloadCleanupHelper.IncompleteDownloadStats(
+            fileCount = apk.fileCount + modelResidue.sumOf { it.fileCount },
+            totalBytes = apk.totalBytes + modelResidue.sumOf { it.totalBytes },
+            directoryCount = modelResidue.sumOf { it.directoryCount },
         )
+    }
 
-    private fun partialDownloadBytes(context: Context, model: ModelInfo): Long =
-        ownDownloadedBytes(context, model) + model.extraFiles.sumOf { name ->
-            val file = extraFilePath(context, name)
+    fun cleanIncompleteDownloads(context: Context): DownloadCleanupHelper.CleanupResult {
+        val apk = DownloadCleanupHelper.cleanIncompleteFiles(
+            roots = incompleteApkDownloadRoots(context),
+            isDownloadActive = isAnyDownloadActive(),
+        )
+        if (apk !is DownloadCleanupHelper.CleanupResult.Cleaned) return apk
+        val modelsRoot = File(modelDir(context))
+        var files = apk.deletedFiles
+        var bytes = apk.reclaimedBytes
+        var directories = 0
+        for (name in ModelInfo.knownStorageDirNames()) {
+            if (isAnyDownloadActive()) break
+            if (DownloadCleanupHelper.findLegacyModelResidue(modelsRoot, name) == null) continue
+            val cleaned = ModelDownloader.cleanLegacyDownloadResidue(modelsRoot, name) ?: continue
+            files += cleaned.deletedFiles
+            bytes += cleaned.reclaimedBytes
+            directories += cleaned.deletedDirectories
+        }
+        return DownloadCleanupHelper.CleanupResult.Cleaned(files, bytes, directories)
+    }
+
+    /**
+     * Returns true when a shared accessory `.tmp` staging file should be
+     * attributed to [modelId] in partial-download progress calculations.
+     *
+     * Rules:
+     * 1. If a live in-process download is actively writing the shared file,
+     *    only that downloading model counts its `.tmp` bytes.
+     * 2. Otherwise, if a persisted `.tmp` owner is recorded (the model that
+     *    started downloading that shared file), only that owner counts it.
+     * 3. Legacy fallback (for `.tmp` files created before owner tracking):
+     *    attribute only to the explicitly paused model if known, or to a
+     *    model that already has its own downloaded bytes on disk — never to
+     *    an untouched sibling variant with zero own bytes.
+     */
+    internal fun shouldAttributeSharedTmpToModel(
+        modelId: String,
+        liveOwnerId: String?,
+        persistedTmpOwnerId: String?,
+        pausedModelId: String?,
+        ownBytes: Long,
+    ): Boolean {
+        if (liveOwnerId != null) return liveOwnerId == modelId
+        if (persistedTmpOwnerId != null) return persistedTmpOwnerId == modelId
+        if (pausedModelId != null) return pausedModelId == modelId
+        return ownBytes > 0L
+    }
+
+    internal fun computePartialDownloadBytes(
+        model: ModelInfo,
+        ownBytes: Long,
+        sharedDir: File,
+        isExtraOwnedByModel: (String) -> Boolean,
+        persistedTmpOwner: (String) -> String?,
+        liveTmpOwner: (String) -> String? = ::liveSharedDownloadOwner,
+        pausedModelId: String? = null,
+    ): Long = ownBytes + model.extraFiles.sumOf { name ->
+        val file = File(sharedDir, name)
+        val expected = model.extraFileBytes[name] ?: expectedExtraFileBytes(name)
+        when {
+            isCompleteExtraFile(file, expected) && isExtraOwnedByModel(name) -> file.length()
+            shouldAttributeSharedTmpToModel(
+                modelId = model.id,
+                liveOwnerId = liveTmpOwner(name),
+                persistedTmpOwnerId = persistedTmpOwner(name),
+                pausedModelId = pausedModelId,
+                ownBytes = ownBytes,
+            ) -> File(file.path + ".tmp").length()
+            else -> 0L
+        }
+    }
+
+    internal fun computePartialDisplayBytes(
+        model: ModelInfo,
+        ownBytes: Long,
+        sharedDir: File,
+        isExtraOwnedByModel: (String) -> Boolean,
+        persistedTmpOwner: (String) -> String?,
+        liveTmpOwner: (String) -> String? = ::liveSharedDownloadOwner,
+        pausedModelId: String? = null,
+    ): Long {
+        val partial = computePartialDownloadBytes(
+            model = model,
+            ownBytes = ownBytes,
+            sharedDir = sharedDir,
+            isExtraOwnedByModel = isExtraOwnedByModel,
+            persistedTmpOwner = persistedTmpOwner,
+            liveTmpOwner = liveTmpOwner,
+            pausedModelId = pausedModelId,
+        )
+        if (partial <= 0L) return 0L
+        if (!model.isImage) return partial
+        return ownBytes + model.extraFiles.sumOf { name ->
+            val file = File(sharedDir, name)
+            val expected = model.extraFileBytes[name] ?: expectedExtraFileBytes(name)
             when {
-                hasExtraFile(context, model, name) -> file.length()
-                else -> File(file.path + ".tmp").length()
+                isCompleteExtraFile(file, expected) -> file.length()
+                shouldAttributeSharedTmpToModel(
+                    modelId = model.id,
+                    liveOwnerId = liveTmpOwner(name),
+                    persistedTmpOwnerId = persistedTmpOwner(name),
+                    pausedModelId = pausedModelId,
+                    ownBytes = ownBytes,
+                ) -> File(file.path + ".tmp").length()
+                else -> 0L
             }
         }
+    }
 
     /** Download state recoverable from disk, including after a process restart. */
     fun partialDownloadProgress(
         context: Context,
         model: ModelInfo
     ): LlamaEngine.Companion.DownloadProgress? {
-        val partial = partialDownloadBytes(context, model)
-        if (partial <= 0L) return null
+        stagedDownloadProgress(context, model)?.let { return it }
+        if (modelsExist(context, model)) return null
+        return legacyPartialDownloadProgress(context, model)
+    }
 
-        val bytes = if (model.isImage) {
-            ownDownloadedBytes(context, model) + model.extraFiles.sumOf { name ->
-                val file = extraFilePath(context, name)
-                val expected = model.extraFileBytes[name] ?: expectedExtraFileBytes(name)
-                if (hasExtraFile(context, name, expected)) file.length() else File(file.path + ".tmp").length()
-            }
-        } else {
-            partial
-        }
+    internal fun legacyPartialDownloadProgress(
+        context: Context,
+        model: ModelInfo,
+    ): LlamaEngine.Companion.DownloadProgress? {
+        val own = resumablePayloadBytes(File(modelDirFor(context, model)))
+        val pausedId = (ModelDownloadController.statusFor(model.id) as? ModelDownloadController.Status.Paused)?.modelId
+        val bytes = computePartialDisplayBytes(
+            model = model,
+            ownBytes = own,
+            sharedDir = sharedExtraDir(context),
+            isExtraOwnedByModel = { name -> ModelPrefsStore.isExtraFileOwned(context, model.id, name) },
+            persistedTmpOwner = { name -> ModelPrefsStore.getSharedExtraTmpOwner(context, name) },
+            liveTmpOwner = ::liveSharedDownloadOwner,
+            pausedModelId = pausedId,
+        )
+        if (bytes <= 0L) return null
+        return pausedDownloadProgress(context, bytes, model.installedBytes)
+    }
+
+    internal fun stagedDownloadProgress(
+        context: Context,
+        model: ModelInfo,
+    ): LlamaEngine.Companion.DownloadProgress? {
+        if (!ModelDownloader.hasStagedDownload(context, model)) return null
+        val bytes = ModelDownloader.stagedBytes(context, model, includePayload = ::isResumableModelPayload)
+        if (bytes <= 0L && !ModelDownloader.hasRetainedCopies(context, model)) return null
         return pausedDownloadProgress(context, bytes, model.installedBytes)
     }
 
@@ -919,6 +1017,30 @@ object ModelStorage {
         }
     }
 
+    /** The downloader uses this after linking an immutable installed file into its staged copy. */
+    internal fun reuseLinkedSha256(source: File, link: File) {
+        val cached = fileSha256Cache[digestCacheKey(source)] ?: return
+        if (cached.first == "${source.length()}:${source.lastModified()}") {
+            recordVerifiedSha256Internal(link, cached.second)
+        }
+    }
+
+    /** Move cached fingerprints to the paths of a fully swapped model directory. */
+    internal fun publishStagedSha256(staged: File, installed: File) {
+        val prefix = digestCacheKey(staged) + File.separator
+        val entries = fileSha256Cache.entries
+            .filter { it.key.startsWith(prefix) }
+            .associate { it.key.removePrefix(prefix) to it.value }
+        invalidateDigestCacheUnder(installed)
+        for ((path, cached) in entries) {
+            val file = File(installed, path)
+            if (file.isFile && cached.first == "${file.length()}:${file.lastModified()}") {
+                recordVerifiedSha256Internal(file, cached.second)
+            }
+        }
+        invalidateDigestCacheUnder(staged)
+    }
+
     /** Removes in-memory and persisted SHA-256 entries for [dir] and all files beneath it. */
     fun invalidateDigestCacheUnder(context: Context, dir: File) {
         ensureDigestCacheLoaded(context)
@@ -1038,12 +1160,67 @@ object ModelStorage {
         return !digest.equals(expected, ignoreCase = true)
     }
 
-    fun hasBundleUpdate(context: Context, model: ModelInfo): Boolean {
-        ensureDigestCacheLoaded(context)
-        return hasExpertsManifestUpdate(context, model) ||
-            hasDraftUpdate(context, model) ||
-            hasMmprojUpdate(context, model)
+    data class BundleUpdateInfo(
+        val hasDraftUpdate: Boolean = false,
+        val hasMmprojUpdate: Boolean = false,
+        val hasExpertsUpdate: Boolean = false,
+        /** Estimated download bytes for the outdated component(s), or null if unknown. */
+        val estimatedDownloadBytes: Long? = null,
+    ) {
+        val hasAnyUpdate: Boolean
+            get() = hasDraftUpdate || hasMmprojUpdate || hasExpertsUpdate
     }
+
+    fun inspectBundleUpdate(context: Context, model: ModelInfo): BundleUpdateInfo {
+        ensureDigestCacheLoaded(context)
+        if (!modelsExist(context, model)) return BundleUpdateInfo()
+        return inspectBundleUpdateInDir(File(modelDirFor(context, model)), model)
+    }
+
+    internal fun inspectBundleUpdateInDir(modelRootDir: File, model: ModelInfo): BundleUpdateInfo {
+        val expertsUpdate = hasExpertsManifestUpdateInDir(modelRootDir, model)
+        val draftUpdate = hasDraftUpdateInDir(modelRootDir, model)
+        val mmprojUpdate = hasMmprojUpdateInDir(modelRootDir, model)
+        if (!expertsUpdate && !draftUpdate && !mmprojUpdate) {
+            return BundleUpdateInfo()
+        }
+        val estimatedBytes: Long? = if (expertsUpdate) {
+            null
+        } else {
+            var sum = 0L
+            var allKnown = true
+            if (draftUpdate) {
+                val draftEstimate = model.draftBytes
+                    ?: model.draftFileName?.let { File(modelRootDir, it).takeIf { f -> f.isFile }?.length() }
+                        ?.takeIf { it > 0L }
+                if (draftEstimate != null && draftEstimate > 0L) {
+                    sum += draftEstimate
+                } else {
+                    allKnown = false
+                }
+            }
+            if (mmprojUpdate) {
+                val mmprojEstimate = model.mmprojBytes
+                    ?: model.mmprojFileName?.let { File(modelRootDir, it).takeIf { f -> f.isFile }?.length() }
+                        ?.takeIf { it > 0L }
+                if (mmprojEstimate != null && mmprojEstimate > 0L) {
+                    sum += mmprojEstimate
+                } else {
+                    allKnown = false
+                }
+            }
+            if (allKnown && sum > 0L) sum else null
+        }
+        return BundleUpdateInfo(
+            hasDraftUpdate = draftUpdate,
+            hasMmprojUpdate = mmprojUpdate,
+            hasExpertsUpdate = expertsUpdate,
+            estimatedDownloadBytes = estimatedBytes,
+        )
+    }
+
+    fun hasBundleUpdate(context: Context, model: ModelInfo): Boolean =
+        inspectBundleUpdate(context, model).hasAnyUpdate
 
     internal fun missingExpertFile(context: Context, model: ModelInfo): File? =
         missingExpertFile(File(modelDirFor(context, model)), model)

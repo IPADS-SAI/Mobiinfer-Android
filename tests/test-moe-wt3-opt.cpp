@@ -733,13 +733,15 @@ static void test_speculative_defaults_policy() {
         assert(default_draft_n_max(ds) == 1);
         assert(default_draft_p_min(ds) == 0.0f);
         assert(!mobiinfer::default_adaptive_draft_enabled(ds, false));
+        assert(mobiinfer::default_hc_group_norm(ds) == 1);
         ds.is_q2k_layer = false;
         assert(default_draft_p_min(ds) == 0.0f);
         assert(!mobiinfer::default_adaptive_draft_enabled(ds, false));
+        assert(mobiinfer::default_hc_group_norm(ds) == 2);
     }
 
-    // Qwen4 DFlash2: Q2_K -> n_max=6 (narrow window 1..64 enables cum_p_sel 0.20);
-    // Q3_K/Q4_K -> n_max=3 (partial cache 1..140 enables cum_p_sel 0.30).
+    // Qwen4 DFlash2: Q2_K -> n_max=6 (wide window >= 128 restores 0.0, mid 65..127 -> 0.10,
+    // narrow 1..64 -> 0.20); Q3_K/Q4_K -> n_max=3 (partial cache 1..140 enables cum_p_sel 0.30).
     {
         DraftDefaultsInput in{};
         in.is_dflash = true;
@@ -755,9 +757,13 @@ static void test_speculative_defaults_policy() {
         assert(mobiinfer::default_hc_group_norm(other) == 2);
         assert(default_draft_n_max(other) == 5);
         in.cache_slots = 172;
-        assert(default_draft_p_min(in) == 0.25f);
+        assert(default_draft_p_min(in) == 0.0f);
+        in.cache_slots = 128;
+        assert(default_draft_p_min(in) == 0.0f);
+        in.cache_slots = 127;
+        assert(default_draft_p_min(in) == 0.10f);
         in.cache_slots = 65;
-        assert(default_draft_p_min(in) == 0.25f);
+        assert(default_draft_p_min(in) == 0.10f);
         in.cache_slots = 64;
         assert(default_draft_p_min(in) == 0.20f);
         in.cache_slots = 40;
@@ -1592,6 +1598,20 @@ static void test_hybrid_prefill_reuse_and_warm_gating() {
     std::printf("[PASS] test_hybrid_prefill_reuse_and_warm_gating (2-bank hybrid L0/L1, 1-bank guard, warm gating, 0-corruption)\n");
 }
 
+static void test_conversation_reset_reclaim_watermark() {
+    constexpr int64_t kGiB = 1024LL * 1024LL * 1024LL;
+    assert(mobiinfer::resolve_conversation_reset_reclaim_low_mb(false, 16LL * kGiB, false, false, 0) == 0);
+    assert(mobiinfer::resolve_conversation_reset_reclaim_low_mb(true, 16LL * kGiB, false, false, 0) ==
+           1200 + mobiinfer::kConversationResetPrefillHeadroomMb);
+    assert(mobiinfer::resolve_conversation_reset_reclaim_low_mb(true, 12LL * kGiB, false, false, 0) ==
+           950 + mobiinfer::kConversationResetPrefillHeadroomMb);
+    assert(mobiinfer::resolve_conversation_reset_reclaim_low_mb(true, 16LL * kGiB, true, false, 0) ==
+           1600 + mobiinfer::kConversationResetPrefillHeadroomMb);
+    assert(mobiinfer::resolve_conversation_reset_reclaim_low_mb(true, 16LL * kGiB, false, false, 1400) ==
+           1400 + mobiinfer::kConversationResetPrefillHeadroomMb);
+    std::printf("[PASS] test_conversation_reset_reclaim_watermark\n");
+}
+
 } // namespace
 
 int main() {
@@ -1609,6 +1629,7 @@ int main() {
     test_slot_manager_spec_demote();
     test_prefill_dec_ram_hit_unmanaged_p0();
     test_hybrid_prefill_reuse_and_warm_gating();
+    test_conversation_reset_reclaim_watermark();
     std::printf("ALL WT-3 HOST TESTS PASSED!\n");
     return 0;
 }

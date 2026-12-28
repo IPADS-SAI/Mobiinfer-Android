@@ -11,6 +11,7 @@
 #include "llama-adapter.h"
 #include "llama-impl.h"
 #include "llama-moe-step.h"
+#include "llama-kv-block-index.h"
 #include "llama-qwen4-kv-streamer.h"
 
 #include "ggml-cpp.h"
@@ -150,7 +151,7 @@ struct llama_dspine_step_state {
     int64_t              step_calls     = 0;
     int64_t              step_us        = 0;
 
-    // Block-Mean Key Proxy Sparse Selector state (LLAMA_DSPINE_FALLBACK_MODE=2/3, 0 bytes when unused)
+    // Block-Mean & Quest Key Proxy Sparse Selector state (LLAMA_DSPINE_FALLBACK_MODE=2..5, 0 bytes when unused)
     struct block_mean_proxy_state {
         struct layer_q_cache {
             const llama_model * tgt_model          = nullptr;
@@ -196,8 +197,9 @@ struct llama_dspine_step_state {
             std::vector<float>     blk_means; // [n_full_blocks * n_k_dim]
             std::vector<int32_t>   blk_cell0; // [n_full_blocks]
         };
-        std::array<layer_q_cache, 5> q_cache;
-        std::array<layer_k_cache, 5> k_cache;
+        std::array<layer_q_cache, 5>        q_cache;
+        std::array<layer_k_cache, 5>        k_cache;
+        std::array<llama_kv_block_index, 5> quest_index;
         std::vector<uint8_t>         raw_k_buf;
         std::vector<float>           deq_k_buf;
         std::vector<float>           x_norm_buf;
@@ -545,15 +547,18 @@ struct llama_context {
     size_t moe_release_window_slabs(size_t target_bytes);
     size_t moe_restore_window_slabs(size_t target_bytes);
     int64_t moe_pressure_step(int32_t low_mb, int32_t high_mb, int32_t need_mb, int32_t cooldown_ms);
+    size_t  moe_reclaim_growth(int32_t low_mb);
     bool    moe_progressive_boot_pending() const;
     int64_t moe_progressive_boot_step(int32_t max_chunks, int32_t max_ms);
     void    set_kv_offload_dir(const char * dir);
     void    set_pressure_idle(bool idle);
+    void    set_kv_restore_priority(bool prioritize_over_moe);
     llama_pressure_stats get_pressure_stats() const;
     bool    can_restore_qsa_cache(int64_t headroom_kb) const;
     size_t  kv_flash_offload(bool idle_full_evict, bool already_synced = false);
     bool    kv_flash_restore(bool already_synced = false);
     bool    ensure_kv_resident_from_idle_offload();
+    bool    kv_restore_streaming_if_unpinned(bool already_synced = false);
 
     // Internal/test-only hook: when moe_slots is absent (host unit tests without packed experts),
     // tests can attach a Tier-3 MoE delegate to verify strict Tier 1->2->3 ordering and reverse restore.
@@ -864,8 +869,9 @@ private:
     struct kv_pressure_state {
         std::string           offload_dir;
         std::string           idle_file_path;
-        llama_kv_offload_mode mode                     = LLAMA_KV_OFFLOAD_MODE_NONE;
-        bool                  pressure_idle            = false;
+        llama_kv_offload_mode mode                           = LLAMA_KV_OFFLOAD_MODE_NONE;
+        bool                  pressure_idle                  = false;
+        bool                  prioritize_kv_restore_over_moe = false;
         size_t                offloaded_bytes          = 0;
         uint64_t              offload_clear_gen        = 0;
         int32_t               last_tier                = LLAMA_PRESSURE_TIER_NONE;

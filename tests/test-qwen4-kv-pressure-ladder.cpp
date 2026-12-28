@@ -1638,6 +1638,7 @@ static void test_b2_qsa_hot_block_cache_e2e_and_pressure_release(const std::stri
 static void test_upfront_auto_streaming_1m_and_b2_prefill(const std::string & tmp_dir) {
     std::printf("\n=== Test 15: Upfront Auto-Streaming (1M / LLAMA_KV_STREAMING) + B2 Prefill + Zero Leak ===\n");
     reset_pressure_env();
+    unsetenv("LLAMA_KV_STREAMING");
     setenv("LLAMA_KV_OFFLOAD_QSA_MIN_TOKENS", "24", 1);
 
     // 15A: Auto-activation on Qwen4 hybrid when n_ctx > 131072 (full 1,048,576 = 1M!)
@@ -1655,8 +1656,10 @@ static void test_upfront_auto_streaming_1m_and_b2_prefill(const std::string & tm
         check(llama_context_get_pressure_stats(ctx_1m.get()).kv_offload_mode == LLAMA_KV_OFFLOAD_MODE_NONE,
               "Test 15A defers cleanly when initial offload dir is unwritable");
 
-        // Providing writable app cache dir immediately auto-activates streaming upfront!
+        // Streamer workers call getenv() at startup. Set the R2 memory override
+        // before activation and defer all environment changes until they join.
         unsetenv("LLAMA_KV_OFFLOAD_DIR");
+        setenv("LLAMA_MOE_TEST_MEMAVAIL_KB", "12288000", 1); // 12000 MiB
         llama_context_set_kv_offload_dir(ctx_1m.get(), tmp_dir.c_str());
         const auto st0 = llama_context_get_pressure_stats(ctx_1m.get());
         check(st0.kv_offload_mode == LLAMA_KV_OFFLOAD_MODE_STREAMING && st0.kv_offloaded_bytes > 0,
@@ -1665,11 +1668,11 @@ static void test_upfront_auto_streaming_1m_and_b2_prefill(const std::string & tm
               "Test 15A unlink_on_open leaves 0 visible .bin files even while 1M streaming is active");
 
         // Step R2 pin: pressure poll with huge MemAvailable MUST NOT disable 1M streaming!
-        setenv("LLAMA_KV_PRESSURE_TEST_AVAIL_MB", "12000", 1);
         const int64_t r2_rc = llama_moe_pressure_step(ctx_1m.get(), 600, 1200, 256, 0);
         check(r2_rc == 0 && llama_context_get_pressure_stats(ctx_1m.get()).kv_offload_mode == LLAMA_KV_OFFLOAD_MODE_STREAMING,
               "Test 15A Step R2 keeps 1M auto-streaming pinned under abundant MemAvailable");
-        unsetenv("LLAMA_KV_PRESSURE_TEST_AVAIL_MB");
+        ctx_1m.reset();
+        unsetenv("LLAMA_MOE_TEST_MEMAVAIL_KB");
 
         // Opt-out via LLAMA_KV_STREAMING=0 keeps 1M resident if explicitly requested
         setenv("LLAMA_KV_OFFLOAD_DIR", tmp_dir.c_str(), 1);
@@ -1691,14 +1694,11 @@ static void test_upfront_auto_streaming_1m_and_b2_prefill(const std::string & tm
         auto cparams = make_qwen4_cparams(1024, GGML_TYPE_Q8_0, /*paged=*/true, /*page_size=*/64);
         cparams.kv_paged_init_pages = 1; // start at 64 cells, force multiple paged growths under streaming!
 
-        unsetenv("LLAMA_KV_STREAMING");
         llama_context_ptr ctx_ref(llama_init_from_model(model.get(), cparams));
 
         setenv("LLAMA_KV_OFFLOAD_DIR", tmp_dir.c_str(), 1);
         setenv("LLAMA_KV_STREAMING", "1", 1);
         llama_context_ptr ctx_str(llama_init_from_model(model.get(), cparams));
-        unsetenv("LLAMA_KV_STREAMING");
-        unsetenv("LLAMA_KV_OFFLOAD_DIR");
 
         check(ctx_ref && ctx_str, "Test 15B contexts initialized");
         check(llama_context_get_pressure_stats(ctx_str.get()).kv_offload_mode == LLAMA_KV_OFFLOAD_MODE_STREAMING,
@@ -1751,6 +1751,7 @@ static void test_upfront_auto_streaming_1m_and_b2_prefill(const std::string & tm
         check(dmax_c2 == 0.0f, "Test 15B post-clear() New Chat under streaming 0.000e+00 bit-exact");
     }
 
+    unsetenv("LLAMA_KV_STREAMING");
     reset_pressure_env();
     check(count_files_in_dir(tmp_dir) == 0, "Test 15 zero leaked backing files");
 }
@@ -1881,17 +1882,17 @@ static void test_qsa_lru_sizing_restore_and_dirty_wb_e2e(const std::string & tmp
 
         // Case 1: streaming_pinned == true (LLAMA_KV_STREAMING=1) + QSA cache = 4 MiB
         reset_pressure_env();
-        setenv("LLAMA_KV_OFFLOAD_DIR", tmp_dir.c_str(), 1);
         setenv("LLAMA_KV_OFFLOAD_QSA_MIN_TOKENS", "24", 1);
+        llama_context_ptr ctx_ref(llama_init_from_model(model.get(), cparams));
+
+        // Add all keys before each streamer starts. Subsequent pressure steps
+        // only update existing values, without growing the environment array.
+        setenv("LLAMA_KV_OFFLOAD_DIR", tmp_dir.c_str(), 1);
         setenv("LLAMA_KV_STREAMING", "1", 1);
         setenv("LLAMA_QWEN4_KV_QSA_CACHE_MB", "4", 1);
-
+        setenv("LLAMA_MOE_TEST_MEMAVAIL_KB", "400000", 1); // 390 MiB < low_mb=1000
+        setenv("LLAMA_MOE_TEST_NOW_MS", "1000", 1);
         llama_context_ptr ctx_pin(llama_init_from_model(model.get(), cparams));
-        unsetenv("LLAMA_KV_STREAMING");
-        unsetenv("LLAMA_KV_OFFLOAD_DIR");
-        unsetenv("LLAMA_QWEN4_KV_QSA_CACHE_MB");
-
-        llama_context_ptr ctx_ref(llama_init_from_model(model.get(), cparams));
         check(ctx_ref && ctx_pin, "Test 16B pinned & ref contexts init ok");
 
         auto * hmem_pin = dynamic_cast<llama_memory_hybrid_idx *>(ctx_pin->get_memory());
@@ -1933,8 +1934,6 @@ static void test_qsa_lru_sizing_restore_and_dirty_wb_e2e(const std::string & tmp
               "Test 16B B=8 verify batch (u=8 <= 16) warmed QSA LRU cache immediately");
 
         // Pressure spike -> releases QSA LRU capacity to 0
-        setenv("LLAMA_MOE_TEST_MEMAVAIL_KB", "400000", 1); // 390 MiB < low_mb=1000
-        setenv("LLAMA_MOE_TEST_NOW_MS", "1000", 1);
         const size_t warm = kv_pin->flash_streaming_qsa_cache_bytes();
         check(cold_saved > 0 && kv_pin->flash_streaming_saved_bytes() == cold_saved - std::min(cold_saved, warm),
               "Test 16B account for live blocks without charging unused LRU capacity");
@@ -2004,10 +2003,13 @@ static void test_qsa_lru_sizing_restore_and_dirty_wb_e2e(const std::string & tmp
             check(dm == 0.0f && pt2 == rt2,
                   "Test 16B post-disable_flash_streaming() after dirty tail blocks is 0.000e+00 bit-exact");
         }
+        // The final decode can auto-enable streaming again after the restore.
+        ctx_pin.reset();
 
         // Case 2: streaming_pinned == false where full resident KV restore cannot yet fit
         //         (avail_kb < reserve_kb + need_kv_kb), while avail_kb >= reserve_kb + qsa_default_kb:
         //         QSA LRU MUST still restore even though full KV remains in STREAMING mode!
+        unsetenv("LLAMA_KV_STREAMING");
         reset_pressure_env();
         setenv("LLAMA_KV_OFFLOAD_MIN_BYTES", "1024", 1);
         setenv("LLAMA_KV_OFFLOAD_QSA_MIN_TOKENS", "24", 1);
@@ -2020,6 +2022,8 @@ static void test_qsa_lru_sizing_restore_and_dirty_wb_e2e(const std::string & tmp
             llama_context_ptr ctx_unpin(llama_init_from_model(model.get(), cp_np));
             llama_context_set_kv_offload_dir(ctx_unpin.get(), tmp_dir.c_str());
             (void) decode_tokens_and_get_last_logits(ctx_unpin.get(), model.get(), p1, 0);
+            setenv("LLAMA_MOE_TEST_MEMAVAIL_KB", "400000", 1);
+            setenv("LLAMA_MOE_TEST_NOW_MS", "1000", 1);
             const size_t off_bytes = llama_context_kv_flash_offload(ctx_unpin.get(), false);
             check(off_bytes > 1ull * 1024ull * 1024ull, "Test 16B Case 2 unpinned streaming saved > 1 MiB");
             auto * hmem_unpin = dynamic_cast<llama_memory_hybrid_idx *>(ctx_unpin->get_memory());
@@ -2028,8 +2032,6 @@ static void test_qsa_lru_sizing_restore_and_dirty_wb_e2e(const std::string & tmp
                   "Test 16B Case 2 initial QSA cap == 1 MiB");
 
             // Pressure spike releases QSA cache to 0
-            setenv("LLAMA_MOE_TEST_MEMAVAIL_KB", "400000", 1);
-            setenv("LLAMA_MOE_TEST_NOW_MS", "1000", 1);
             check(llama_moe_pressure_step(ctx_unpin.get(), 1000, 2200, 400, 0) == 0,
                   "Test 16B releasing a cold cache returns no bytes");
             check(kv_unpin->flash_streaming_qsa_cache_capacity_bytes() == 0,
@@ -2066,18 +2068,15 @@ static void test_qsa_lru_sizing_restore_and_dirty_wb_e2e(const std::string & tmp
         setenv("LLAMA_KV_OFFLOAD_DIR", tmp_dir.c_str(), 1);
         setenv("LLAMA_KV_STREAMING", "1", 1);
         setenv("LLAMA_QWEN4_KV_QSA_CACHE_MB", "0", 1);
+        setenv("LLAMA_MOE_TEST_MEMAVAIL_KB", "400000", 1);
+        setenv("LLAMA_MOE_TEST_NOW_MS", "1000", 1);
         llama_context_ptr ctx_env0(llama_init_from_model(model.get(), cparams));
-        unsetenv("LLAMA_KV_STREAMING");
-        unsetenv("LLAMA_KV_OFFLOAD_DIR");
-        unsetenv("LLAMA_QWEN4_KV_QSA_CACHE_MB");
 
         auto * hmem_env0 = dynamic_cast<llama_memory_hybrid_idx *>(ctx_env0->get_memory());
         llama_kv_cache * kv_env0 = hmem_env0 ? hmem_env0->get_mem_attn() : nullptr;
         check(kv_env0 && kv_env0->is_flash_streaming(), "Test 16B env=0 streaming active");
         check(kv_env0->flash_streaming_qsa_cache_capacity_bytes() == 0, "Test 16B env=0 initial cap == 0");
 
-        setenv("LLAMA_MOE_TEST_MEMAVAIL_KB", "400000", 1);
-        setenv("LLAMA_MOE_TEST_NOW_MS", "1000", 1);
         (void) llama_moe_pressure_step(ctx_env0.get(), 1000, 2200, 400, 500);
         check(!llama_context_can_restore_qsa_cache(ctx_env0.get(), 8192),
               "Test 16B a disabled QSA cache never requests a recovery poll");
@@ -2089,8 +2088,157 @@ static void test_qsa_lru_sizing_restore_and_dirty_wb_e2e(const std::string & tmp
               "Test 16B explicit LLAMA_QWEN4_KV_QSA_CACHE_MB=0 stays strictly 0 after pressure -> recovery");
     }
 
+    unsetenv("LLAMA_KV_STREAMING");
     reset_pressure_env();
     check(count_files_in_dir(tmp_dir) == 0, "Test 16 zero leaked backing files");
+}
+
+// ---------------------------------------------------------------------------
+// Test 17: Speculative-Priority KV Restore (below 100% MoE) & Reset Unpinned Restore
+// ---------------------------------------------------------------------------
+static void test_speculative_priority_kv_restore_and_reset_unpinned(const std::string & tmp_dir) {
+    std::printf("\n=== Test 17: Speculative-Priority KV Restore & Reset Unpinned Restore ===\n");
+    reset_pressure_env();
+    setenv("LLAMA_KV_OFFLOAD_MIN_BYTES", "1024", 1);
+    setenv("LLAMA_KV_OFFLOAD_QSA_MIN_TOKENS", "16384", 1);
+
+    auto gguf_ctx = build_qwen4_gguf(/*n_layer=*/16, /*n_ctx=*/1024);
+    auto model = init_cpu_model(gguf_ctx.get(), 1701);
+    auto cparams = make_qwen4_cparams(1024, GGML_TYPE_Q8_0, /*paged=*/true, /*page_size=*/256);
+    cparams.n_batch = 512;
+    cparams.n_threads = 1;
+    cparams.n_threads_batch = 1;
+
+    llama_context_ptr ctx_ref(llama_init_from_model(model.get(), cparams));
+    llama_context_ptr ctx(llama_init_from_model(model.get(), cparams));
+    llama_context_set_kv_offload_dir(ctx.get(), tmp_dir.c_str());
+    llama_context_set_pressure_idle(ctx.get(), false);
+    llama_context_set_kv_restore_priority(ctx.get(), true);
+
+    // Simulate a 16 GB phone whose MoE window is below 100% (124/220 slots, floor=120).
+    struct CappedMoe {
+        int32_t slots_cur = 124;
+        int32_t slots_max = 220;
+        int     shrink_calls = 0;
+        int     grow_calls = 0;
+    } moe;
+
+    llama_context::moe_pressure_test_delegate del;
+    del.is_shrunk = [&]() { return moe.slots_cur < moe.slots_max; };
+    del.slots     = [&]() { return std::make_pair(moe.slots_cur, moe.slots_max); };
+    del.step      = [&](int32_t low_mb, int32_t high_mb, int32_t need_mb, int32_t) -> int64_t {
+        const long avail_kb = std::strtol(std::getenv("LLAMA_MOE_TEST_MEMAVAIL_KB"), nullptr, 10);
+        const int64_t avail_mb = avail_kb / 1024;
+        if (avail_mb < low_mb && moe.slots_cur > 120) {
+            moe.slots_cur -= 4;
+            ++moe.shrink_calls;
+            return 55LL * 1024 * 1024;
+        }
+        if (avail_mb >= high_mb + need_mb && moe.slots_cur < moe.slots_max) {
+            moe.slots_cur = std::min(moe.slots_max, moe.slots_cur + 4);
+            ++moe.grow_calls;
+            return -(55LL * 1024 * 1024);
+        }
+        return 0;
+    };
+    ctx->set_moe_pressure_test_delegate(del);
+
+    std::vector<llama_token> p48(48);
+    for (size_t i = 0; i < p48.size(); ++i) p48[i] = (llama_token) ((i * 5 + 3) % 126 + 1);
+    auto lref = decode_tokens_and_get_last_logits(ctx_ref.get(), model.get(), p48, 0);
+    auto lgot = decode_tokens_and_get_last_logits(ctx.get(), model.get(), p48, 0);
+    {
+        float dm = 0.0f; double dr = 0.0;
+        compare_logits(lref, lgot, dm, dr);
+        check(dm == 0.0f, "Test 17 baseline logits match");
+    }
+
+    // Test 17A: Under speculative priority, a brief dip shrinks MoE chunks FIRST
+    // (~55 MiB at <2% cost) while keeping KV resident so DSpine2 stays active!
+    setenv("LLAMA_MOE_TEST_MEMAVAIL_KB", "921600", 1);
+    setenv("LLAMA_MOE_TEST_NOW_MS", "1000", 1);
+    const int64_t rc_moe_shrink = llama_moe_pressure_step(ctx.get(), 1200, 1550, 0, 500);
+    check(rc_moe_shrink > 0 && moe.shrink_calls == 1 &&
+          llama_context_get_pressure_stats(ctx.get()).kv_offload_mode == LLAMA_KV_OFFLOAD_MODE_NONE,
+          "Test 17A speculative-priority shrinks MoE before active STREAMING");
+
+    // Once MoE hits its floor (120 slots), continued pressure falls back to Tier 2 STREAMING.
+    setenv("LLAMA_MOE_TEST_NOW_MS", "1600", 1);
+    const int64_t rc_off = llama_moe_pressure_step(ctx.get(), 1200, 1550, 0, 500);
+    check(rc_off > 0 && llama_context_get_pressure_stats(ctx.get()).kv_offload_mode == LLAMA_KV_OFFLOAD_MODE_STREAMING,
+          "Test 17A falls back to active STREAMING once MoE cannot shrink further");
+
+    // Insufficient restore headroom above high=1550 MB (only +10 KiB) must NOT let MoE grow
+    // and starve KV restore.
+    setenv("LLAMA_MOE_TEST_MEMAVAIL_KB", std::to_string(1550 * 1024 + 10).c_str(), 1);
+    setenv("LLAMA_MOE_TEST_NOW_MS", "1800", 1);
+    const int64_t rc_hold = llama_moe_pressure_step(ctx.get(), 1200, 1550, 0, 500);
+    check(rc_hold == 0 && moe.grow_calls == 0 &&
+          llama_context_get_pressure_stats(ctx.get()).kv_offload_mode == LLAMA_KV_OFFLOAD_MODE_STREAMING,
+          "Test 17A insufficient restore headroom blocks MoE growth from starving KV restore");
+
+    // Memory recovers above high=1550 MB + peak restore bytes while MoE is still 120/220 (< 100%).
+    // Cooldown arming step must hold headroom and NOT grow MoE ahead of KV restore.
+    setenv("LLAMA_MOE_TEST_MEMAVAIL_KB", "1800000", 1);
+    setenv("LLAMA_MOE_TEST_NOW_MS", "2000", 1);
+    const int64_t rc_arm = llama_moe_pressure_step(ctx.get(), 1200, 1550, 0, 500);
+    check(rc_arm == 0 && moe.grow_calls == 0,
+          "Test 17A speculative-priority cooldown holds headroom before MoE grows");
+
+    // After 500ms cooldown: KV restores to resident BEFORE MoE reaches 220/220!
+    setenv("LLAMA_MOE_TEST_NOW_MS", "2600", 1);
+    const int64_t rc_res = llama_moe_pressure_step(ctx.get(), 1200, 1550, 0, 500);
+    const auto st_res = llama_context_get_pressure_stats(ctx.get());
+    check(rc_res < 0 && st_res.kv_offload_mode == LLAMA_KV_OFFLOAD_MODE_NONE && moe.grow_calls == 0,
+          "Test 17A speculative-priority restored resident KV even while MoE < 100%");
+
+    // Next recovery tick proceeds to normal MoE growth.
+    setenv("LLAMA_MOE_TEST_NOW_MS", "3200", 1);
+    const int64_t rc_moe = llama_moe_pressure_step(ctx.get(), 1200, 1550, 0, 500);
+    check(rc_moe < 0 && moe.grow_calls == 1,
+          "Test 17A subsequent recovery tick resumes normal MoE growth");
+
+    // Verify bit-exact logits after speculative-priority restore.
+    auto [ref_t, ref_l] = greedy_continue(ctx_ref.get(), model.get(), argmax_token(lref), 48, 3);
+    auto [got_t, got_l] = greedy_continue(ctx.get(), model.get(), argmax_token(lgot), 48, 3);
+    {
+        float dm = 0.0f; double dr = 0.0;
+        compare_logits(ref_l, got_l, dm, dr);
+        check(dm == 0.0f && ref_t == got_t, "Test 17A post-restore logits 0.000e+00 bit-exact");
+    }
+
+    // Test 17B: Conversation reset clears KV to 0 tokens and exits unpinned STREAMING immediately,
+    // shrinking paged allocation back to n_pages_min with zero disk readback.
+    // Force MoE at floor (120) so dip enters STREAMING cleanly.
+    moe.slots_cur = 120;
+    setenv("LLAMA_MOE_TEST_MEMAVAIL_KB", "921600", 1);
+    setenv("LLAMA_MOE_TEST_NOW_MS", "4000", 1);
+    check(llama_moe_pressure_step(ctx.get(), 1200, 1550, 0, 500) > 0, "Test 17B re-entered STREAMING");
+    check(llama_context_get_pressure_stats(ctx.get()).kv_offload_mode == LLAMA_KV_OFFLOAD_MODE_STREAMING,
+          "Test 17B mode == STREAMING before reset");
+    llama_memory_clear(llama_get_memory(ctx.get()), false);
+    check(llama_context_kv_restore_streaming_if_unpinned(ctx.get()),
+          "Test 17B unpinned empty KV restores from STREAMING -> NONE");
+    check(llama_context_get_pressure_stats(ctx.get()).kv_offload_mode == LLAMA_KV_OFFLOAD_MODE_NONE,
+          "Test 17B mode == NONE after unpinned reset restore");
+
+    // Test 17C: Auto-pinned streaming (LLAMA_KV_STREAMING=1) stays pinned across reset restore.
+    setenv("LLAMA_KV_STREAMING", "1", 1);
+    llama_context_ptr ctx_pin(llama_init_from_model(model.get(), cparams));
+    llama_context_set_kv_offload_dir(ctx_pin.get(), tmp_dir.c_str());
+    check(llama_context_get_pressure_stats(ctx_pin.get()).kv_offload_mode == LLAMA_KV_OFFLOAD_MODE_STREAMING,
+          "Test 17C pinned streaming active");
+    llama_memory_clear(llama_get_memory(ctx_pin.get()), false);
+    check(llama_context_kv_restore_streaming_if_unpinned(ctx_pin.get()),
+          "Test 17C call succeeds without error on pinned streaming");
+    check(llama_context_get_pressure_stats(ctx_pin.get()).kv_offload_mode == LLAMA_KV_OFFLOAD_MODE_STREAMING,
+          "Test 17C pinned streaming remains STREAMING");
+
+    ctx_pin.reset();
+    ctx.reset();
+    ctx_ref.reset();
+    reset_pressure_env();
+    check(count_files_in_dir(tmp_dir) == 0, "Test 17 zero leaked backing files");
 }
 
 int main() {
@@ -2125,6 +2273,7 @@ int main() {
         test_b2_qsa_hot_block_cache_e2e_and_pressure_release(tmp_dir);
         test_upfront_auto_streaming_1m_and_b2_prefill(tmp_dir);
         test_qsa_lru_sizing_restore_and_dirty_wb_e2e(tmp_dir);
+        test_speculative_priority_kv_restore_and_reset_unpinned(tmp_dir);
     } catch (const std::exception & e) {
         std::fprintf(stderr, "UNHANDLED EXCEPTION: %s\n", e.what());
         ++g_fail;

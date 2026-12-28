@@ -213,6 +213,58 @@ class AndroidMonolithCoordinatorsTest {
     }
 
     @Test
+    fun promptExecutionCoordinatorSurfacesFollowUpErrorStatusInsteadOfSilentEmptyBubble() {
+        val overflowErr = LocalServerChatClient.LocalServerHttpException(
+            statusCode = 400,
+            errorBody = """{"error":{"type":"exceed_context_size_error","n_prompt_tokens":4500,"n_ctx":4096}}""",
+        )
+        // Round 2 fails with empty visible output -> status MUST be non-null error string (never silent hang).
+        val emptyFailure = ChatPromptExecutionCoordinator.resolveFollowUpFinalization(
+            existingStatus = null,
+            finalTruncationStatus = null,
+            followUpErrorStatus = "Context limit exceeded (4500 / 4096)",
+            followUpError = overflowErr,
+            finalVisibleText = "",
+        )
+        assertEquals("Context limit exceeded (4500 / 4096)", emptyFailure.status)
+        assertTrue(emptyFailure.excludeUserFromHistory)
+
+        // Round 2 fails mid-stream after emitting partial visible text with non-overflow error ->
+        // surfaces error status while keeping partial text in history.
+        val partialTransportFailure = ChatPromptExecutionCoordinator.resolveFollowUpFinalization(
+            existingStatus = null,
+            finalTruncationStatus = null,
+            followUpErrorStatus = "Connection reset",
+            followUpError = IllegalStateException("Connection reset"),
+            finalVisibleText = "Here are the top headlines so far...",
+        )
+        assertEquals("Connection reset", partialTransportFailure.status)
+        assertFalse(partialTransportFailure.excludeUserFromHistory)
+
+        // Round 2 succeeds and hits context truncation -> surfaces final truncation status.
+        val truncatedSuccess = ChatPromptExecutionCoordinator.resolveFollowUpFinalization(
+            existingStatus = null,
+            finalTruncationStatus = "Reached context limit (4096 / 4096)",
+            followUpErrorStatus = null,
+            followUpError = null,
+            finalVisibleText = "Complete news summary.",
+        )
+        assertEquals("Reached context limit (4096 / 4096)", truncatedSuccess.status)
+        assertFalse(truncatedSuccess.excludeUserFromHistory)
+
+        // Round 2 succeeds cleanly with no errors or truncation -> status stays null.
+        val cleanSuccess = ChatPromptExecutionCoordinator.resolveFollowUpFinalization(
+            existingStatus = null,
+            finalTruncationStatus = null,
+            followUpErrorStatus = null,
+            followUpError = null,
+            finalVisibleText = "Complete news summary.",
+        )
+        assertNull(cleanSuccess.status)
+        assertFalse(cleanSuccess.excludeUserFromHistory)
+    }
+
+    @Test
     fun modelSessionCoordinatorDetectsToolPromptStaleness() {
         assertFalse(
             ChatModelSessionCoordinator.isToolPromptStale(

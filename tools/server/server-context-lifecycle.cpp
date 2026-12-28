@@ -128,6 +128,9 @@ void server_context_impl::set_deferred_mmproj(server_deferred_mmproj_config conf
 }
 
 void server_context_impl::destroy() {
+    if (ctx_tgt) {
+        llama_context_set_kv_restore_priority(ctx_tgt, false);
+    }
     spec.reset();
     ctx_dft.reset();
     model_dft.reset();
@@ -147,9 +150,7 @@ void server_context_impl::destroy() {
     model_tgt = nullptr;
     kv_trim_pending = false;
 
-    mtmd_free(mctx);
-    mctx = nullptr;
-    mctx_atomic.store(nullptr, std::memory_order_release);
+    publish_mctx(nullptr);
     mtmd_ready.store(false, std::memory_order_release);
     batch_pos_cap_mult = 1;
 
@@ -643,7 +644,7 @@ bool server_context_impl::load_model(common_params & params, std::chrono::steady
         }
         SRV_INF("loaded multimodal model, '%s'\n", mmproj_path.c_str());
 
-        mctx_atomic.store(mctx, std::memory_order_release);
+        publish_mctx(mctx);
         mtmd_allow_image.store(mtmd_support_vision(mctx), std::memory_order_release);
         mtmd_allow_audio.store(mtmd_support_audio(mctx), std::memory_order_release);
         mtmd_ready.store(true, std::memory_order_release);
@@ -775,6 +776,10 @@ bool server_context_impl::load_model(common_params & params, std::chrono::steady
         dft_is_dflash_non_a4 = false;
         dft_is_dspine = false;
         dft_is_feature_draft = false;
+    }
+
+    if (ctx_tgt) {
+        llama_context_set_kv_restore_priority(ctx_tgt, spec != nullptr && ctx_dft != nullptr);
     }
 
     for (int i = 0; i < params_base.n_parallel; i++) {
@@ -1043,6 +1048,47 @@ size_t server_context::kv_flash_offload(
     }
     auto * off_res = dynamic_cast<server_task_result_kv_flash_offload *>(res.get());
     return off_res ? off_res->freed_bytes : 0;
+}
+
+server_reset_conversation_result server_context::reset_conversation(
+        int32_t                       reclaim_moe_low_mb,
+        int32_t                       unload_mmproj_low_mb,
+        bool                          wait_if_busy,
+        const std::function<bool()> & should_stop) {
+    server_reset_conversation_result out{};
+    if (!impl || impl->queue_tasks.is_terminated()) {
+        return out;
+    }
+    auto abandoned = std::make_shared<std::atomic<bool>>(false);
+    auto rd = impl->get_response_reader();
+    server_task task(SERVER_TASK_TYPE_RESET_CONVERSATION);
+    task.id                                      = rd.get_new_id();
+    task.reset_conversation.reclaim_moe_low_mb   = reclaim_moe_low_mb;
+    task.reset_conversation.unload_mmproj_low_mb = unload_mmproj_low_mb;
+    task.reset_conversation.wait_if_busy         = wait_if_busy;
+    task.reset_conversation.abandoned            = abandoned;
+    rd.post_task(std::move(task));
+    auto res = rd.next([this, &should_stop]() {
+        return impl->queue_tasks.is_terminated() || (should_stop && should_stop());
+    });
+    if (!res) {
+        abandoned->store(true, std::memory_order_release);
+        return out;
+    }
+    if (res->is_error()) {
+        return out;
+    }
+    if (auto * reset_res = dynamic_cast<server_task_result_reset_conversation *>(res.get())) {
+        out.ok                           = reset_res->ok;
+        out.skipped_busy                 = reset_res->skipped_busy;
+        out.mmproj_unloaded              = reset_res->mmproj_unloaded;
+        out.erased_tokens                = reset_res->erased_tokens;
+        out.cleared_checkpoints          = reset_res->cleared_checkpoints;
+        out.cleared_prompt_cache_entries = reset_res->cleared_prompt_cache_entries;
+        out.kv_trimmed_bytes             = reset_res->kv_trimmed_bytes;
+        out.moe_freed_bytes              = reset_res->moe_freed_bytes;
+    }
+    return out;
 }
 
 llama_context * server_context::get_draft_context() const {

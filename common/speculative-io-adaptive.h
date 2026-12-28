@@ -459,9 +459,12 @@ struct common_speculative_io_adaptive_state {
             return true;
         }
         if (k_eff_max > 0 && obs_comp_cnt[k_eff_max] > 0 && t_base_ema >= 5.0f) {
+            const float eff_draft_frac = (t_draft_cnt > 0 && t_draft_ms_ema > 0.0f)
+                    ? std::clamp(t_draft_ms_ema / t_base_ema, 0.0f, 1.0f)
+                    : cfg.draft_overhead_frac;
             const float nom_comp = t_base_ema * (1.0f
                     + prior_row_compute_frac(cfg) * static_cast<float>(k_eff_max)
-                    + cfg.draft_overhead_frac);
+                    + std::max(cfg.draft_overhead_frac, eff_draft_frac));
             if (obs_comp_ms_ema[k_eff_max] > nom_comp * 1.25f) {
                 return true;
             }
@@ -667,6 +670,20 @@ struct common_speculative_io_adaptive_state {
         return -1.0f;
     }
 
+    static float static_miss_rate_prior(float win_ratio) {
+        if (!std::isfinite(win_ratio) || win_ratio < 0.0f || win_ratio >= 1.0f) {
+            return 0.0f;
+        }
+        // Calibrated Zipf MoE residency miss-rate prior for deterministic mode:
+        //   W=48/256 (0.188) -> 17.7% miss (82.3% hit, miss1=46.0 -> k bounded <=2)
+        //   W=64/256 (0.250) -> 11.9% miss (88.1% hit, miss1=30.8 -> k bounded <=2)
+        //   W=100/256 (0.391) -> 4.2% miss (95.8% hit, io_frac=9.8% -> high_hit_bypass)
+        //   W=108/256 (0.422) -> 3.2% miss (96.8% hit, matches real 96.5-98.4%)
+        //   W=128/256 (0.500) -> 1.6% miss (98.4% hit)
+        const float rem = std::clamp(1.0f - win_ratio, 0.0f, 1.0f);
+        return std::clamp(0.50f * std::pow(rem, 5.0f), 0.0f, 0.95f);
+    }
+
     void observe(
             const common_speculative_io_adaptive_config & cfg,
             const common_speculative_io_adaptive_observation & obs,
@@ -697,15 +714,14 @@ struct common_speculative_io_adaptive_state {
         // slot-cache miss counters into depth selection so repeated requests choose identical
         // verify batch sizes B = k + 1. Instead, derive a purely static Zipf-like residency
         // prior from window_ratio = window_width / n_expert so low-W MoE runs (e.g. W=32..64)
-        // never falsely trigger high_hit_bypass and inflate UFS misses, while high-W / dense
-        // runs retain full k_max.
+        // never falsely trigger high_hit_bypass and inflate UFS misses, while realistic warm
+        // windows (W >= 100/256, ~96%+ hit rate) and dense runs retain full k_max.
         const bool det_mode = obs.deterministic &&
                 !(cfg.depth_mode_explicit && cfg.depth_mode == COMMON_SPEC_DEPTH_MODE_IO);
         if (det_mode) {
             const float win_ratio = resolve_window_ratio(obs);
             if (win_ratio >= 0.0f && win_ratio < 1.0f) {
-                const float rem          = std::clamp(1.0f - win_ratio, 0.0f, 1.0f);
-                const float static_mr    = std::clamp(0.35f * std::pow(rem, 2.2f), 0.0f, 0.95f);
+                const float static_mr    = static_miss_rate_prior(win_ratio);
                 const float static_miss1 = 260.0f * static_mr;
                 const float static_io1   = static_miss1 * 0.65f;
                 miss_rate_ema = static_mr;
