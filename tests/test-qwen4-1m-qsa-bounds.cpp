@@ -858,6 +858,48 @@ static void test_qsa_block_topk_lossless_parity() {
         compare_logits("5d post-unique-t text decode block_topk parity", la1.data(), la0.data(), n_vocab, 1e-4f);
     }
 
+    // 5e. Inspect the actual pick-index views of the single full-attention layer. The
+    // 1024-row chain can fuse with TOP_K_MASK, but CONCAT forces standalone GET_ROWS.
+    {
+        set_env_var("LLAMA_QSA_BLOCK_TOPK", "1");
+        std::vector<int64_t> pick_rows;
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx           = 8192;
+        cp.n_batch         = 2048;
+        cp.n_ubatch        = 2048;
+        cp.n_threads       = 4;
+        cp.n_threads_batch = 4;
+        cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        cp.kv_paged        = false;
+        cp.cb_eval_user_data = &pick_rows;
+        cp.cb_eval = [](ggml_tensor * t, bool ask, void * ud) {
+            if (ask && t->op == GGML_OP_GET_ROWS) {
+                const ggml_tensor * idx = t->src[1];
+                const ggml_tensor * root = idx->view_src ? idx->view_src : idx;
+                if (std::strcmp(root->name, "qsa_block_pick_idx") == 0) {
+                    static_cast<std::vector<int64_t> *>(ud)->push_back(idx->ne[1]);
+                }
+            }
+            return false;
+        };
+        llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+        CHECK(ctx != nullptr, "5e init wide ubatch context");
+        if (ctx) {
+            CHECK(decode_tokens(ctx.get(), std::vector<llama_token>(64, 1), 0) == 0, "5e warmup");
+            int pos = 64;
+            auto check_picks = [&](int n, const std::vector<int64_t> & expected) {
+                pick_rows.clear();
+                CHECK(decode_tokens(ctx.get(), std::vector<llama_token>(n, 2), pos) == 0, "5e prefill %d", n);
+                CHECK(pick_rows == expected, "5e ubatch=%d expected %zu pick slices, got %zu",
+                      n, expected.size(), pick_rows.size());
+                pos += n;
+            };
+            check_picks(1024, {1024});
+            check_picks(1025, {512, 512, 1});
+            check_picks(2048, {512, 512, 512, 512});
+        }
+    }
+
     set_env_var("LLAMA_QSA_BLOCK_TOPK", nullptr);
 }
 
