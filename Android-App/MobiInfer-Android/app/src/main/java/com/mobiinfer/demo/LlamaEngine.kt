@@ -67,16 +67,19 @@ class LlamaEngine private constructor(
         @Volatile
         private var instance: LlamaEngine? = null
 
-        /** Id of the model currently loaded in the engine (null when none). */
-        @Volatile
-        var loadedModelId: String? = null
-            private set
+        private val loadedBinding = LoadedModelBinding()
+        val loadedModelId: String? get() = loadedBinding.model?.id
+        internal val loadedModelInfo: ModelInfo? get() = loadedBinding.model
 
-        @Volatile
-        private var loadedLocalFiles: List<LocalModelFile> = emptyList()
+        internal fun hasLoadedWeights(model: ModelInfo): Boolean = loadedBinding.matching(model) != null
 
-        internal fun canReuseLocalVersion(context: Context, model: ModelInfo): Boolean =
-            !model.isLocal || (model.localFiles == loadedLocalFiles && modelsExist(context, model))
+        internal fun visionPrewarmTarget(context: Context): ModelInfo? =
+            loadedBinding.matching(getSelectedModel(context))?.takeIf {
+                it.currentCompatibility().selectedBackend != null
+            }
+
+        internal fun canReuseLoadedWeights(context: Context, model: ModelInfo): Boolean =
+            loadedBinding.canReuse(context, model)
 
         @Volatile internal var runtimeCapabilities: RuntimeCapabilities? = null
             private set
@@ -451,15 +454,8 @@ class LlamaEngine private constructor(
          * Resolves the currently loaded model (including retired weights) if one is
          * active in native memory, falling back to the user's selected model.
          */
-        fun resolveLoadedOrSelectedModel(context: Context): ModelInfo {
-            val id = loadedModelId
-            if (!id.isNullOrBlank()) {
-                val resolved = ModelInfo.findModelFor(id, getActiveBackend(), includeRetired = true)
-                    ?: ModelInfo.ALL_KNOWN_MODELS.firstOrNull { it.id == id }
-                if (resolved != null) return resolved
-            }
-            return getSelectedModel(context)
-        }
+        fun resolveLoadedOrSelectedModel(context: Context): ModelInfo =
+            loadedBinding.model ?: getSelectedModel(context)
 
         fun getSelectedModel(context: Context): ModelInfo = ModelPrefsStore.getSelectedModel(context, getActiveBackend())
         fun setSelectedModel(context: Context, modelId: String) = ModelPrefsStore.setSelectedModel(context, modelId)
@@ -637,7 +633,7 @@ class LlamaEngine private constructor(
             isVisionLoadedOnServer = { visionLoadedOnServer },
             markVisionLoadedOnServer = { visionLoadedOnServer = true },
             isEngineReady = { _state.value is LlamaState.ModelReady },
-            loadedModelId = { loadedModelId },
+            prewarmTarget = { visionPrewarmTarget(context) },
             loopbackPort = { localApiCoordinator.internalLoopbackPort },
             loopbackToken = { localApiCoordinator.internalLoopbackToken },
             withLlmLease = { isTargetMoe, exposingExternalApi, block ->
@@ -1308,22 +1304,27 @@ class LlamaEngine private constructor(
     }
 
     suspend fun loadModel(pathToModel: String, pathToMmproj: String? = null, fromApiSettings: Boolean = false) {
-        val targetModelInfo = MainActivityLifecycleGuard.resolveModelForPath(
-            pathToModel = pathToModel,
-            selectedModel = getSelectedModel(context),
-            candidates = ModelInfo.ALL_KNOWN_MODELS + ScannedModelRegistry.models(),
-            modelPathFor = { modelPath(context, it) },
-        )
+        val targetModelInfo = withContext(Dispatchers.IO) {
+            MainActivityLifecycleGuard.resolveModelForPath(
+                pathToModel = pathToModel,
+                selectedModel = getSelectedModel(context),
+                candidates = ModelInfo.ALL_KNOWN_MODELS + ScannedModelRegistry.models(),
+                modelPathFor = { modelPath(context, it) },
+                activeBackend = getActiveBackend(),
+            )
+        } ?: throw ModelActivationException(context.getString(R.string.model_activation_variant))
+        targetModelInfo.requireActivation(context)
         val isTargetMoe = targetModelInfo.expertsDirectory != null && getActiveBackend().isHexagonNpu
         withDualStackLlmLease(
             isTargetMoe = isTargetMoe,
             exposingExternalApi = fromApiSettings,
         ) {
-            loadModelOnDispatcher(pathToModel, pathToMmproj, fromApiSettings)
+            loadModelOnDispatcher(targetModelInfo, pathToModel, pathToMmproj, fromApiSettings)
         }
     }
 
     private suspend fun loadModelOnDispatcher(
+        modelInfo: ModelInfo,
         pathToModel: String,
         pathToMmproj: String? = null,
         fromApiSettings: Boolean = false,
@@ -1335,6 +1336,7 @@ class LlamaEngine private constructor(
             check(!_nativeCallTimedOut) {
                 "A previous native call timed out. Restart the app before loading a model."
             }
+            modelInfo.requireActivation(context)
             if (_state.value is LlamaState.Error && nativeLoaded) {
                 // Recover from a previous load or generation failure by tearing down
                 // any leftover native context/runtime before starting a fresh load.
@@ -1348,12 +1350,6 @@ class LlamaEngine private constructor(
             check(_state.value is LlamaState.Initialized) {
                 "Cannot load model in ${_state.value.javaClass.simpleName}!"
             }
-            val modelInfo = MainActivityLifecycleGuard.resolveModelForPath(
-                pathToModel = pathToModel,
-                selectedModel = getSelectedModel(context),
-                candidates = ModelInfo.ALL_KNOWN_MODELS + ScannedModelRegistry.models(),
-                modelPathFor = { modelPath(context, it) },
-            )
             if (modelInfo.isLocal) {
                 check(modelPath(context, modelInfo) == pathToModel && modelsExist(context, modelInfo)) {
                     context.getString(R.string.local_import_unavailable)
@@ -1520,8 +1516,7 @@ class LlamaEngine private constructor(
                     "backend",
                     "loaded: model=${modelInfo.id} probed=${getActiveBackend()} actual=$actualBackend ($actualDesc) repo=${modelInfo.msRepo ?: modelInfo.hfRepo ?: "local"} path=$pathToModel"
                 )
-                loadedLocalFiles = modelInfo.localFiles
-                loadedModelId = modelInfo.id
+                loadedBinding.publish(modelInfo)
                 loadedModelIsMoe = (modelInfo.expertsDirectory != null && actualBackend.isHexagonNpu)
                 val nativeHasEmbeddedServer = runCatchingNonCancellation {
                     localApiInternalTokenNative().trim().isNotEmpty()
@@ -1567,7 +1562,7 @@ class LlamaEngine private constructor(
                     runCatchingNonCancellation { unload() }
                         .onFailure { Log.w(TAG, "unload after loadModel failure failed", it) }
                 }
-                loadedModelId = null
+                loadedBinding.clear()
                 loadedBackend = null
                 loadedBackendDescription = ""
                 loadedContextSize = 0
@@ -2157,7 +2152,7 @@ class LlamaEngine private constructor(
     }
 
     internal val loadedModelDiagnostics: LoadedModelDiagnostics?
-        get() = loadedDiagnostics?.takeIf { it.model.id == loadedModelId }
+        get() = loadedDiagnostics?.takeIf { it.model === loadedBinding.model }
 
     internal fun activeDraftFamilyFor(modelId: String): String? =
         loadedModelDiagnostics?.takeIf { it.model.id == modelId }?.draftFamily
@@ -2191,13 +2186,14 @@ class LlamaEngine private constructor(
     }
 
     suspend fun prepareLocalApiModel(model: ModelInfo) {
+        model.requireCurrentSelection(context)
         val isTargetMoe = model.expertsDirectory != null && getActiveBackend().isHexagonNpu
         withDualStackLlmLease(
             isTargetMoe = isTargetMoe,
             exposingExternalApi = true,
         ) {
             withContext(llamaDispatcher) {
-                check(getSelectedModel(context).id == model.id)
+                model.requireCurrentSelection(context)
                 val reloadPending = consumeRuntimeReloadPending(context)
                 val configStale = ServerFirstChatBridge.needsRuntimeConfigReload(
                     isModelReady = isReady,
@@ -2209,12 +2205,11 @@ class LlamaEngine private constructor(
                     desiredMemoryBudgetMb = ModelPrefsStore.getEffectiveMemoryBudgetMb(context, model),
                     loadedRequestedContextSize = getLoadedRequestedContextSize(),
                 )
-                if (isReady && loadedModelId == model.id && !reloadPending && !configStale &&
-                    canReuseLocalVersion(context, model)
-                ) return@withContext
+                model.requireCurrentSelection(context)
+                if (isReady && !reloadPending && !configStale && canReuseLoadedWeights(context, model)) return@withContext
                 if (isReady || _state.value is LlamaState.Error) unloadModelInner()
                 val mmproj = resolveEffectiveMmprojPath(context, model)
-                loadModel(modelPath(context), mmproj, fromApiSettings = true)
+                loadModel(modelPath(context, model), mmproj, fromApiSettings = true)
             }
         }
     }
@@ -2365,7 +2360,7 @@ class LlamaEngine private constructor(
             appliedSystemPrompt = null
             _mmprojLoaded = false
             resetServerFirstStateLocked()
-            loadedModelId = null
+            loadedBinding.clear()
             _state.value = LlamaState.UnloadingModel
             stopLocalApiNative()
             localApiCoordinator.resetState(stopService = true)
@@ -2384,7 +2379,7 @@ class LlamaEngine private constructor(
 
     fun resetToInitialized() {
         detachPressureOwner()
-        loadedModelId = null
+        loadedBinding.clear()
         loadedBackend = null
         loadedBackendDescription = ""
         preLoadMemAvailableMb = null
@@ -2416,7 +2411,7 @@ class LlamaEngine private constructor(
                 appliedSystemPrompt = null
                 _mmprojLoaded = false
                 resetServerFirstStateLocked()
-                loadedModelId = null
+                loadedBinding.clear()
                 _state.value = LlamaState.UnloadingModel
                 stopLocalApiNative()
                 localApiCoordinator.resetState(stopService = true)
@@ -2443,7 +2438,7 @@ class LlamaEngine private constructor(
                     _state.value = LlamaState.Initialized
                     HtpLifecycleDefenseManager.onEngineUnloadedOrDestroyed()
                 }
-                loadedModelId = null
+                loadedBinding.clear()
                 loadedBackend = null
                 loadedBackendDescription = ""
                 preLoadMemAvailableMb = null
@@ -2484,7 +2479,7 @@ class LlamaEngine private constructor(
         visionPrewarmCoordinator.shutdown()
         activeServerStreamJob.get()?.cancel()
         loadedDiagnostics = null
-        loadedModelId = null
+        loadedBinding.clear()
         lastDestroyLatch.set(destroyCompleted)
         synchronized(Companion) {
             LocalApiForegroundService.stop(context)
@@ -2530,7 +2525,7 @@ class LlamaEngine private constructor(
                     } catch (e: Throwable) {
                         Log.w(TAG, "Native teardown failed during destroy()", e)
                     } finally {
-                        loadedModelId = null
+                        loadedBinding.clear()
                         _state.value = LlamaState.Uninitialized
                         destroyCompleted.countDown()
                         HtpLifecycleDefenseManager.onEngineUnloadedOrDestroyed()

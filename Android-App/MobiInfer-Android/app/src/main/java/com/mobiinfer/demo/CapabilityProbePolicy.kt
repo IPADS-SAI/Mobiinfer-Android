@@ -19,14 +19,23 @@ internal object CapabilityProbePolicy {
             result.reasonCode.isNotEmpty()
         ) return false
         return when (backend) {
-            ProbeBackend.HEXAGON -> result.rawArch >= 73 &&
-                result.selectedSkel <= result.rawArch && result.selectedSkel in profile.shippedSkels &&
-                HexagonArch.entries.any { it.version == result.selectedSkel } &&
-                result.nHvx > 0 && "ADD_F32_64x64" in result.smokeOps
+            ProbeBackend.HEXAGON -> readyHtp(
+                result.rawArch, result.selectedSkel, profile.shippedSkels, result.nHvx, result.smokeOps,
+            )
             ProbeBackend.VULKAN -> result.apiVersion > 0 &&
                 "RMS_NORM_F32_64" in result.smokeOps && "MUL_MAT_VEC_Q4_K_256" in result.smokeOps
         }
     }
+
+    // Also used when evaluating an individual model from the same probe.
+    fun readyHtp(
+        rawArch: Int,
+        selectedSkel: Int,
+        shippedSkels: Collection<Int>,
+        nHvx: Int,
+        smokeOps: Collection<String>,
+    ): Boolean = rawArch >= VmemTier.MIN_SUPPORTED_HEXAGON_ARCH && selectedSkel <= rawArch && selectedSkel in shippedSkels &&
+        HexagonArch.entries.any { it.version == selectedSkel } && nHvx > 0 && "ADD_F32_64x64" in smokeOps
 
     fun allowHtp(profile: DeviceCapabilityProfile?, fallback: Boolean = true): Boolean =
         fallback && ready(profile, ProbeBackend.HEXAGON)

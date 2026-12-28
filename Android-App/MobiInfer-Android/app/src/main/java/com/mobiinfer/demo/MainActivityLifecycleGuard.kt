@@ -9,6 +9,14 @@ package com.mobiinfer.demo
  */
 object MainActivityLifecycleGuard {
 
+    /** A late transfer may only resume a send or restore a draft into an empty composer. */
+    fun hasNewDraft(
+        text: CharSequence?,
+        imageStaged: Boolean,
+        documentAttached: Boolean,
+        documentExtracting: Boolean,
+    ): Boolean = !text.isNullOrEmpty() || imageStaged || documentAttached || documentExtracting
+
     /**
      * Returns `true` ONLY when the destroying Activity is the final live
      * instance (`activeInstancesAfterDecrement == 0`), is genuinely finishing
@@ -184,19 +192,46 @@ object MainActivityLifecycleGuard {
         selectedModel: ModelInfo,
         candidates: List<ModelInfo>,
         modelPathFor: (ModelInfo) -> String,
-    ): ModelInfo {
-        val target = normalizePath(pathToModel)
-        if (normalizePath(modelPathFor(selectedModel)) == target) {
-            return selectedModel
+        activeBackend: RuntimeBackend,
+    ): ModelInfo? {
+        val target = normalizePath(pathToModel) ?: return null
+        val variants = sequence {
+            yield(selectedModel)
+            for (candidate in candidates) {
+                // Identify both physical variants even after a backend change. A
+                // stale catalog file must not be reclassified as a direct import.
+                if (!candidate.isLocal && candidate.standardVariant != null) {
+                    val standard = if (activeBackend.isHexagonNpu) RuntimeBackend.CPU else activeBackend
+                    yield(candidate.resolvedForBackend(standard))
+                }
+                yield(candidate)
+            }
         }
-        return candidates.firstOrNull { normalizePath(modelPathFor(it)) == target }
-            ?: selectedModel
+        val matches = variants.filter { model ->
+            val path = try {
+                modelPathFor(model)
+            } catch (_: IllegalArgumentException) {
+                // A stale local import must not prevent an unrelated model loading.
+                return@filter false
+            }
+            normalizePath(path) == target
+        }.distinctBy { Triple(it.id, it.effectiveDirName, it.ggufFileName) }.take(2).toList()
+        if (matches.isNotEmpty()) return matches.singleOrNull()
+
+        // Explicit single-file loads use the same checks and identity as a
+        // read-only local import. No registry writes, copies or preference changes.
+        val file = java.io.File(pathToModel)
+        if (file.path != target || !file.isFile || !file.name.endsWith(".gguf", ignoreCase = true) ||
+            !GgufMetadataReader.hasTensorData(file)
+        ) return null
+        return ScannedModelRegistry.directModel(file)
     }
 
-    private fun normalizePath(path: String): String =
-        try {
-            java.io.File(path).canonicalPath
-        } catch (_: Exception) {
-            java.io.File(path).absolutePath
-        }
+    private fun normalizePath(path: String): String? = try {
+        path.takeIf { it.isNotBlank() }?.let { java.io.File(it).canonicalPath }
+    } catch (_: java.io.IOException) {
+        null
+    } catch (_: SecurityException) {
+        null
+    }
 }

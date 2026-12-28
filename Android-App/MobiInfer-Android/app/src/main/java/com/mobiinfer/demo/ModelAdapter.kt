@@ -199,7 +199,9 @@ class ModelAdapter(
         } else {
             holder.tvBackendBadge.visibility = View.GONE
         }
-        holder.tvDesc.text = activeTier.getDescription(ctx)
+        val description = activeTier.getDescription(ctx)
+        val notice = activeTier.currentCompatibility().notice()
+        holder.tvDesc.text = if (notice == null) description else "${ctx.getString(notice)}\n$description"
 
         val pillState = ModelCardUncensoredState.resolveVisualState(
             model = activeTier,

@@ -180,6 +180,10 @@ internal object ChatStreamErrorFormatter {
     }
 
     fun showChatModelLoadError(context: Context, error: Exception) {
+        if (error is ModelActivationException) {
+            Toast.makeText(context, error.message, Toast.LENGTH_LONG).show()
+            return
+        }
         if (error is DualStackBusyException) {
             val msg = if (ImageLocalApiController.isBusy) {
                 context.getString(R.string.image_api_busy_interactive_conflict)
