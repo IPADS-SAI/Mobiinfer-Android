@@ -1739,17 +1739,17 @@ static void test_unified_prop_registry_snapshots() {
     }
 }
 
-static void test_htp_sessions_override_policy() {
-    CHECK(mobiinfer::resolve_htp_sessions_override(0, 0) == 0, "unset env+prop returns auto (0)");
-    CHECK(mobiinfer::resolve_htp_sessions_override(1, 0) == 1, "env=1 overrides to 1");
-    CHECK(mobiinfer::resolve_htp_sessions_override(2, 0) == 2, "env=2 overrides to 2");
-    CHECK(mobiinfer::resolve_htp_sessions_override(0, 1) == 1, "prop=1 overrides to 1");
-    CHECK(mobiinfer::resolve_htp_sessions_override(0, 2) == 2, "prop=2 overrides to 2");
-    CHECK(mobiinfer::resolve_htp_sessions_override(1, 2) == 1, "env takes precedence over prop");
-    CHECK(mobiinfer::resolve_htp_sessions_override(2, 1) == 2, "env=2 takes precedence over prop=1");
-    CHECK(mobiinfer::resolve_htp_sessions_override(0, 3) == 0, "out-of-range prop=3 ignored");
-    CHECK(mobiinfer::resolve_htp_sessions_override(0, -1) == 0, "negative prop=-1 ignored");
-    CHECK(mobiinfer::resolve_htp_sessions_override(3, 1) == 1, "out-of-range env falls back to valid prop");
+static void test_htp_sessions_property() {
+    const auto read = [](const char * value) {
+        return mobiinfer::read_android_htp_sessions_prop([value](const char * key) {
+            return std::string(std::strcmp(key, "debug.mobiinfer.htp_sessions") == 0 ? value : "");
+        });
+    };
+    CHECK(read("1") == 1, "HTP property selects one session");
+    CHECK(read("2") == 2, "HTP property selects two sessions");
+    for (const char * raw : { "", "0", "-1", "3", "garbage", "1x", "2.0", "2147483648", "999999999999999999999999" }) {
+        CHECK(read(raw) == 0, "HTP property '%s' leaves session count on automatic", raw);
+    }
 }
 
 static void test_dspine_draft_upper_htp_pin_policy() {
@@ -1808,9 +1808,8 @@ int main() {
     test_adsp_search_path_merge();
     test_openmp_blocktime_and_dense_cpu_policy();
     test_unified_prop_registry_snapshots();
+    test_htp_sessions_property();
     test_dspine_draft_upper_htp_pin_policy();
-
-    test_htp_sessions_override_policy();
 
     std::printf("test-android-env-guard: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
