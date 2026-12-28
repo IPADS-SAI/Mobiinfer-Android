@@ -16,7 +16,7 @@ python3 tools/linux-shell/prepare.py --fetch-only \
 
 The other Android dependencies must already be in the Gradle cache for offline builds. Every input is verified against its pinned SHA-256 before unpacking. If the cache contains a corrupt file, remove the single file named in the error and repeat the download.
 
-The build compiles the launcher, PRoot, the guest loader and talloc with the NDK. Android extracts them under `nativeLibraryDir` at install time. The launcher and PRoot are separate programs packaged with a `.so` suffix so Android can install them. The app never loads them with JNI. The loader entry point must match PRoot's arm64 ABI.
+The build compiles the launcher, PRoot, the guest loader and talloc with the NDK. Android extracts them under `nativeLibraryDir` at install time. The launcher and PRoot are separate programs packaged with a `.so` suffix so Android can install them. The app never loads them with JNI. The guest loader is a static PIE with no interpreter or runtime relocations. PRoot uses a stub offset relative to the entry point at runtime.
 
 ## Download sources
 

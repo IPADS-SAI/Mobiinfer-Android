@@ -5,6 +5,7 @@ import argparse
 import posixpath
 import re
 import shutil
+import struct
 import subprocess
 import tarfile
 import tempfile
@@ -144,17 +145,17 @@ def native(ndk, scratch, archives, assets, output):
         "talloc.c",
         "-Wl,-soname,libmobitalloc.so",
     )
-    # Match the guest loader ABI in upstream arch.h. Keep the ELF headers
-    # just before .text, including when using a 16 KiB page size.
+    # The kernel starts this loader directly. A static PIE needs no Android
+    # interpreter and can be placed independently of the guest mappings.
     loader = "libmobilinux-loader.so"
     compile_elf(
         loader,
-        "-fPIC",
+        "-fPIE",
         "-ffreestanding",
         "-fno-stack-protector",
         "-nostdlib",
-        "-static",
-        "-Wl,--build-id=none,-Ttext=0x5400000000,--image-base=0x53ffffc000,--no-rosegment",
+        "-static-pie",
+        "-Wl,--build-id=none,-e,_start",
         "src/loader/loader.c",
         "src/loader/assembly.S",
     )
@@ -165,8 +166,16 @@ def native(ndk, scratch, archives, assets, output):
         k: int(i, 16)
         for i, _, k in (s.split() for s in lines.splitlines() if len(s.split()) == 3)
     }
-    if symbols["_start"] != 0x5400000000:
-        raise ValueError("Unexpected guest entry address")
+    # PRoot adds this offset to the live entry PC, so check the ELF entry
+    # against the symbol rather than relying on a fixed load address.
+    elf = (scratch / loader).read_bytes()
+    if struct.unpack_from("<HHIQ", elf, 16) != (3, 183, 1, symbols["_start"]):
+        raise ValueError("Expected an arm64 ET_DYN loader entering at _start")
+    headers = subprocess.check_output(
+        [str(bin_dir / "llvm-readelf"), "-lrd", loader], cwd=scratch, text=True
+    )
+    if re.search(r"\b(?:INTERP|NEEDED|R_AARCH64_\w+)\b", headers):
+        raise ValueError("The guest loader must run without a dynamic linker")
     # Equivalent to loader/loader-info.awk, without a host gawk dependency.
     offset = symbols["pokedata_workaround"] - symbols["_start"]
     (scratch / "loader-info.c").write_text(
