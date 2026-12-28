@@ -8,8 +8,8 @@ import org.json.JSONObject
 import java.security.MessageDigest
 import java.io.File
 
-enum class CapabilityStatus {
-    UNKNOWN, READY, NOT_PRESENT, UNSUPPORTED, FAILED, PENDING;
+enum class CapabilityStatus(val nativeCode: Int) {
+    UNKNOWN(0), READY(1), NOT_PRESENT(2), UNSUPPORTED(3), FAILED(4), PENDING(5);
 
     companion object {
         fun fromWire(value: String?): CapabilityStatus =

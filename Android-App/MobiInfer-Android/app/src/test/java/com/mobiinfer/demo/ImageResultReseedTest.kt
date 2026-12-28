@@ -23,15 +23,36 @@ class ImageResultReseedTest {
 
     @Test fun onlyCurrentDirectImageWithItsOwnCheckpointCanBeRedrawn() {
         val rows = listOf(direct)
-        assertTrue(target.matches("chat", 12, rows, directModel, npu))
-        assertFalse(target.matches("chat", 12, rows, otherModel, npu))
-        assertFalse(target.matches("chat", 12, rows, chatModel, npu))
-        assertFalse(target.matches("chat", 12, rows, directModel, RuntimeBackend.CPU))
-        assertFalse(target.matches("chat", 12, rows, directModel, RuntimeBackend.GPU_VULKAN))
-        assertFalse(target.matches("other", 12, rows, directModel, npu))
-        assertFalse(target.matches("chat", 13, rows, directModel, npu))
-        assertFalse(target.matches("chat", 12, listOf(direct.copy()), directModel, npu))
-        assertFalse(target.matches("chat", 12, emptyList(), directModel, npu))
+        assertTrue(target.matches("chat", 12, rows, directModel, npu, ImageActivation.READY))
+        assertFalse(target.matches("chat", 12, rows, otherModel, npu, ImageActivation.READY))
+        assertFalse(target.matches("chat", 12, rows, chatModel, npu, ImageActivation.READY))
+        assertFalse(target.matches("chat", 12, rows, directModel, RuntimeBackend.CPU, ImageActivation.READY))
+        assertFalse(target.matches("chat", 12, rows, directModel, RuntimeBackend.GPU_VULKAN, ImageActivation.READY))
+        assertFalse(target.matches("other", 12, rows, directModel, npu, ImageActivation.READY))
+        assertFalse(target.matches("chat", 13, rows, directModel, npu, ImageActivation.READY))
+        assertFalse(target.matches("chat", 12, listOf(direct.copy()), directModel, npu, ImageActivation.READY))
+        assertFalse(target.matches("chat", 12, emptyList(), directModel, npu, ImageActivation.READY))
+    }
+
+    @Test fun imageIsolationDuringRedrawPreparationDoesNotConsumeASeed() = runBlocking {
+        var state = ImageActivation.CHECKING
+        var reads = 0
+        fun current() = directModel.takeIf { target.matches("chat", 12, listOf(direct), it, npu, state) }
+        assertNull(current())
+        state = ImageActivation.READY
+        assertEquals(directModel, current())
+        val request = target.prepare(
+            activeModel = { current() },
+            resourcesReady = { _, _ ->
+                reads++
+                state = ImageActivation.UNAVAILABLE
+                true
+            },
+            currentSettings = { _, _ -> error("isolation must stop the redraw before creating a request") },
+        )
+        assertNull(request)
+        assertNull(current())
+        assertEquals(1, reads)
     }
 
     @Test fun toolsLegacyDamagedAndUnfinishedRowsCannotRequestANewSeed() {
@@ -42,10 +63,10 @@ class ImageResultReseedTest {
             direct.copy(error = "failed"), direct.copy(isGenerating = true),
             direct.copy(prompt = " "),
         )) {
-            assertFalse(ImageReseedTarget(row, "chat", 12).matches("chat", 12, listOf(row), directModel, npu))
+            assertFalse(ImageReseedTarget(row, "chat", 12).matches("chat", 12, listOf(row), directModel, npu, ImageActivation.READY))
         }
         val impostor = direct.copy(imageModelId = chatModel.id)
-        assertFalse(ImageReseedTarget(impostor, "chat", 12).matches("chat", 12, listOf(impostor), chatModel, npu))
+        assertFalse(ImageReseedTarget(impostor, "chat", 12).matches("chat", 12, listOf(impostor), chatModel, npu, ImageActivation.READY))
     }
 
     @Test fun delayedChecksCannotReseedAfterSwitchOrWhileBusy() = runBlocking {

@@ -835,6 +835,7 @@
     <string name="copy_response">複製回覆</string>
     <string name="response_copied">已複製回覆</string>
     <string name="response_copy_failed">無法複製回覆</string>
+    <string name="imagegen_backend_unavailable">目前無法使用 NPU 生成圖片。請確認裝置支援此功能，重新啟動應用程式後再試。</string>
     <string name="imagegen_native_unavailable">無法載入圖片生成元件。請安裝支援圖片生成的完整版本後再試。</string>
     <string name="moe_prefill_allocation_error">處理輸入時無法配置或映射專家快取（第 %1$d 層，第 %2$d 組，請求 %3$d 個槽位）。請關閉其他應用程式或縮短輸入後再試。</string>
     <string name="moe_prefill_memory_limit">專家快取觸發記憶體保護。可用 %1$d MiB，需保留 %2$d MiB，每個區塊約 %3$d MiB（第 %4$d 層，第 %5$d 組，請求 %6$d 個槽位）。請關閉其他應用程式或縮短輸入後再試。</string>

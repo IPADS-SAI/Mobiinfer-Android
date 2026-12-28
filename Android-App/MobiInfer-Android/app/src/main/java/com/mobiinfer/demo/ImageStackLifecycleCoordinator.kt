@@ -198,6 +198,11 @@ internal class ImageStackLifecycleCoordinator(
         if (!isCurrent()) return PreparedExecutionResult.PreparationFailed
         lastImagePreparationError = null
         val ctx = activity.applicationContext
+        if (RuntimeCapabilities.awaitImagePolicy(ctx) == null) {
+            lastImagePreparationError = activity.getString(R.string.imagegen_backend_unavailable)
+            return PreparedExecutionResult.PreparationFailed
+        }
+        if (!isCurrent()) return PreparedExecutionResult.PreparationFailed
 
         if (!LlamaEngine.modelsExist(ctx, imageModel) || (isReseed && !hasRedrawWeights(imageModel))) {
             if (isReseed) {

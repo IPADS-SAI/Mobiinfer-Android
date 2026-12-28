@@ -996,4 +996,15 @@ class ModelPrefsStoreTest {
         prefs.edit().putString(ModelPrefsStore.KEY_VISION_RESOLUTION_MAX_TOKENS, "corrupt").apply()
         assertEquals(VisionResolutionPreset.HIGH_RES, ModelPrefsStore.getVisionResolutionPreset(prefs))
     }
+
+    @Test
+    fun temporaryImageBackendLossLeavesToolPreferenceIntact() {
+        val prefs = FakeSharedPreferences()
+        assertFalse(ModelPrefsStore.imageToolRequested(prefs))
+        ModelPrefsStore.setImageToolEnabled(prefs, true)
+        assertFalse(ModelPrefsStore.isImageToolEnabled(prefs, RuntimeBackend.GPU_VULKAN))
+        assertFalse(ModelPrefsStore.isImageToolEnabled(prefs, RuntimeBackend.CPU))
+        assertTrue(ModelPrefsStore.imageToolRequested(prefs))
+        assertTrue(ModelPrefsStore.isImageToolEnabled(prefs, RuntimeBackend.NPU_HEXAGON))
+    }
 }

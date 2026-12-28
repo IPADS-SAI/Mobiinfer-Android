@@ -315,6 +315,9 @@ internal class ModelDiagnosticsAndBenchmarkCoordinator(
             totalRamBytes = if (hasMem) memInfo.totalMem else 0L,
             availRamBytes = if (hasMem) memInfo.availMem else -1L,
             runtimeBackend = backendDesc,
+            capabilitySnapshot = LlamaEngine.runtimeCapabilities?.let {
+                DiagnosticReportBuilder.runtimeCapabilityHeader(it, lowMemory = hasMem && memInfo.lowMemory)
+            },
             activeModelId = activeModel.id,
             activeModelName = activeModel.displayName,
             modelLoaded = engine.isModelLoaded,

@@ -651,6 +651,14 @@ object ImageLocalApiController {
                 )
             }
 
+            if (RuntimeCapabilities.awaitImagePolicy(appContext) == null) {
+                throw ImageLocalApiServer.HttpError(
+                    statusCode = 503,
+                    errorType = "server_error",
+                    errorCode = "image_backend_unavailable",
+                    message = appContext.getString(R.string.imagegen_backend_unavailable),
+                )
+            }
             val engine = ImageEngine.getInstance(appContext)
             // Reject an unavailable build before memory arbitration can evict chat.
             if (!engine.awaitInitialized()) {

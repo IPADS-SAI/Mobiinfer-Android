@@ -773,6 +773,7 @@
     <string name="copy_response">Antwort kopieren</string>
     <string name="response_copied">Antwort kopiert</string>
     <string name="response_copy_failed">Kopieren der Antwort fehlgeschlagen</string>
+    <string name="imagegen_backend_unavailable">Das NPU-Backend für Bilder ist nicht verfügbar. Prüfe die Geräteunterstützung und starte die App erneut.</string>
     <string name="imagegen_native_unavailable">Die Komponente zur Bilderzeugung konnte nicht geladen werden. Installiere eine Vollversion mit Bilderzeugung und versuche es erneut.</string>
     <string name="moe_prefill_allocation_error">Beim Verarbeiten der Eingabe konnte kein Speicher für den Experten-Cache reserviert werden (Schicht %1$d, Gruppe %2$d, %3$d Plätze angefordert). Schließe andere Apps oder kürze die Eingabe und versuche es erneut.</string>
     <string name="moe_prefill_memory_limit">Speichergrenze des Experten-Cache erreicht. %1$d MiB verfügbar, %2$d MiB reserviert, ca. %3$d MiB pro Block (Schicht %4$d, Gruppe %5$d, %6$d Plätze angefordert). Schließe andere Apps oder kürze die Eingabe und versuche es erneut.</string>

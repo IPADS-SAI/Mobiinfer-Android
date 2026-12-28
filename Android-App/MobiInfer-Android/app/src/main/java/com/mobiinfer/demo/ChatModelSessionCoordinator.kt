@@ -454,6 +454,7 @@ internal class ChatModelSessionCoordinator(
             return
         }
         val model = imageRequest?.model ?: LlamaEngine.getSelectedModel(activity.applicationContext)
+        if (model.isImage && !imageToolCoordinatorProvider().checkImageActivation()) return
         val installed = LlamaEngine.modelsExist(activity.applicationContext, model)
         if (model.isLocal && !installed) {
             Toast.makeText(activity, R.string.local_import_unavailable, Toast.LENGTH_LONG).show()
@@ -489,6 +490,14 @@ internal class ChatModelSessionCoordinator(
         val imageModel = modelId?.let { ModelInfo.findModelFor(it, LlamaEngine.getActiveBackend()) }
             ?: LlamaEngine.getSelectedModel(appCtx)
         if (imageModel.isImage && pendingText != null) {
+            if (!imageToolCoordinatorProvider().checkImageActivation()) {
+                // The inline card is detached at this point. Restore the pending
+                // send only into an empty composer, preserving any newer draft.
+                if (etInput.text.isNullOrEmpty()) restorePendingDraft(clearImageRequest = true)
+                else clearPendingPromptAndImageRequest()
+                if (!isBusy()) onEnableInput(true)
+                return null
+            }
             val request = pendingImageRequest
             clearPendingPromptAndImageRequest()
             imageToolCoordinatorProvider().beginImageGeneration(pendingText, request, imageModel)
