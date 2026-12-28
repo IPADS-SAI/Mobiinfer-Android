@@ -435,6 +435,7 @@
     <string name="model_desc_qwen35_35b_q2k_std">Qwen3.5 35B-A3B Q2_K 標準單檔案 GGUF（約 13.2 GB，適配非驍龍 Vulkan GPU / CPU 檔案對映推理）。</string>
     <string name="model_desc_qwen35_35b_q3km">Qwen3.5 35B-A3B 裝置端 MoE 中檔精度；主模型與專家為 Q3_K_M（imatrix 加權），體積比 Q2_K 大約 33%，一鍵下載主模型、視覺投影、DSpark 草稿和 41 層專家</string>
     <string name="model_desc_qwen3_30b">Qwen3-30B-A3B 裝置端 MoE 模型（qwen3moe）；一鍵下載主模型和 48 層專家</string>
+    <string name="model_desc_deepseek_v2_lite_q2k">DeepSeek-V2-Lite-Chat（deepseek2）裝置端 MoE 模型；一鍵下載 Q2_K 主模型和 26 層 Hexagon 專家（DeepSeek Model License，社群 LES 包）</string>
     <string name="model_desc_sage_a1_5">Sage-A1.5 35B-A3B 裝置端 MoE 模型（qwen35moe）；一鍵下載主模型、DSpark 投機草稿、視覺投影和 41 層專家</string>
     <string name="eta_hours_minutes">%1$d小時%2$d分鐘</string>
     <string name="eta_minutes_seconds">%1$d分%2$d秒</string>

@@ -353,9 +353,30 @@ class ModelInfoDualRepoTest {
                 "minicpm-v-4_7",
                 "sage-a1.5",
                 "qwen3-30b-a3b",
+                "deepseek-v2-lite-chat-q2k",
                 "qwen3-vl-4b-instruct",
             ),
             llmIds
         )
+    }
+
+    @Test
+    fun deepseekV2LiteCatalogEntryMatchesHostedLesBundle() {
+        val model = ModelInfo.AVAILABLE_MODELS.single { it.id == "deepseek-v2-lite-chat-q2k" }
+        assertEquals("DeepSeek-V2-Lite-Chat (Q2_K, NPU)", model.displayName)
+        assertEquals("models/DeepSeek-V2-Lite-Chat.Q2_K-les.gguf", model.ggufFileName)
+        assertEquals("Q2_K", model.quant)
+        assertEquals("experts-htp-tiled", model.expertsDirectory)
+        assertEquals(26, model.expertsLayerCount)
+        assertEquals(
+            "a3d8bbd1226b915d7d9b9c92799a9e068b9ed30d7210adbd423e81ea320b3ea9",
+            model.expertsManifestSha256,
+        )
+        assertEquals("fengerhu1/DeepSeek-V2-Lite-Chat-gguf-hexagon", model.msRepo)
+        assertEquals("SHA256SUMS", model.bundleManifestFile)
+        assertEquals(6_430_548_461L, model.totalBytes)
+        assertTrue(model.isTextOnly)
+        assertTrue(model.isSupportedOn(RuntimeBackend.NPU_HEXAGON))
+        assertFalse(model.isSupportedOn(RuntimeBackend.CPU))
     }
 }
