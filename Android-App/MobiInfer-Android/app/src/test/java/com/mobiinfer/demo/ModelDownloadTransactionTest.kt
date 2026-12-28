@@ -431,4 +431,94 @@ class ModelDownloadTransactionTest {
         first.discard()
         assertEquals("personal", local.readText())
     }
+
+    @Test
+    fun firstDownloadRejectsLocalFileCreatedWhilePausedAtTheStagedPath() {
+        for (suffix in listOf("", ".tmp", ".part")) {
+            val models = temp.newFolder()
+            val installed = File(models, "installed")
+            val root = File(models, "download")
+            val first = transaction(installed, root)
+            first.prepare()
+            val staged = write(first.payload, "models/extra.gguf$suffix", "downloaded")
+            val local = write(installed, "models/extra.gguf", "personal")
+
+            val resumed = transaction(installed, root)
+            assertTrue(runCatching { resumed.prepare() }.exceptionOrNull() is IOException)
+            assertEquals("personal", local.readText())
+            assertEquals("downloaded", staged.readText())
+            resumed.discard()
+            assertEquals("personal", local.readText())
+        }
+    }
+
+    @Test
+    fun partialUpdateRejectsAReplacementOfItsOriginalWhilePaused() {
+        val models = temp.newFolder("paused-conflict")
+        val installed = File(models, "installed")
+        val root = File(models, "download")
+        val local = write(installed, "draft.gguf", "previous")
+        val first = transaction(installed, root)
+        first.prepare()
+        val staged = write(first.payload, "draft.gguf.tmp", "partial")
+        Files.move(write(models, "new.gguf", "personal").toPath(), local.toPath(), StandardCopyOption.REPLACE_EXISTING)
+
+        val resumed = transaction(installed, root)
+        assertTrue(runCatching { resumed.prepare() }.exceptionOrNull() is IOException)
+        assertEquals("personal", local.readText())
+        assertEquals("partial", staged.readText())
+        resumed.discard()
+        assertEquals("personal", local.readText())
+    }
+
+    @Test
+    fun resumedUpdatePublishesVerifiedReplacementWhenOriginalIsUnchanged() {
+        val models = temp.newFolder("paused-update")
+        val installed = File(models, "installed")
+        val root = File(models, "download")
+        val original = write(installed, "draft.gguf", "previous")
+        val sibling = write(installed, "local.gguf", "untouched")
+        val first = transaction(installed, root)
+        first.prepare()
+        val target = File(first.payload, "draft.gguf")
+        Files.move(write(first.payload, "draft.gguf.tmp", "verified").toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+
+        val resumed = transaction(installed, root)
+        resumed.prepare()
+        assertEquals("previous", original.readText())
+        resumed.install()
+        resumed.finish()
+        assertEquals("verified", original.readText())
+        assertEquals("untouched", sibling.readText())
+    }
+
+    @Test
+    fun localSidecarsSurviveWhenNoInstalledWeightsArePresent() {
+        val models = temp.newFolder("sidecars")
+        val installed = File(models, "installed")
+        val root = File(models, "download")
+        val personal = write(installed, "private/personal.json", "custom")
+        val adapter = write(installed, "user.lora", "adapter")
+        val download = transaction(installed, root)
+        assertEquals(personal.length() + adapter.length(), download.pendingCopyBytes())
+        download.prepare()
+        write(download.payload, "weights.gguf", "new")
+        download.install()
+        download.finish()
+        assertEquals("custom", personal.readText())
+        assertEquals("adapter", adapter.readText())
+    }
+
+    @Test
+    fun linkedLocalDirectoryStopsAnUpdateBeforeThePackageCanBeRemoved() {
+        val models = temp.newFolder("linked-sidecar")
+        val installed = File(models, "installed").apply { mkdirs() }
+        val personal = write(models, "external/personal.json", "custom")
+        Files.createSymbolicLink(File(installed, "local").toPath(), personal.parentFile!!.toPath())
+        val download = transaction(installed, File(models, "download"))
+
+        assertTrue(runCatching { download.prepare() }.exceptionOrNull() is IOException)
+        assertEquals("custom", personal.readText())
+        assertTrue(Files.isSymbolicLink(File(installed, "local").toPath()))
+    }
 }

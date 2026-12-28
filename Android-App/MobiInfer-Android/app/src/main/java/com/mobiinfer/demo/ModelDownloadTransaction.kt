@@ -44,19 +44,30 @@ internal class ModelDownloadTransaction(
         if (!directory.isDirectory) return emptyMap()
         return directory.walkTopDown()
             .onFail { _, error -> throw error }
-            .onEnter { it.canonicalFile == it.absoluteFile }
-            .filter { it.isFile && it.name != ".download.lock" && it.canonicalFile == it.absoluteFile }
+            .filter {
+                // Skipping an alias here would still let a later directory swap remove it.
+                if (it.canonicalFile != it.absoluteFile) throw IOException("Linked model path: $it")
+                it.isFile && !(it.name == ".download.lock" && it.length() == 0L)
+            }
             .filterNot(DownloadCleanupHelper::isIncompleteDownloadFile)
             .associate { it.relativeTo(directory).path to identity(it) }
     }
+
+    private fun shouldRetain(directory: File, files: Map<String, String>): Boolean =
+        files.keys.any { !DownloadCleanupHelper.isLegacyModelMetadata(File(directory, it)) } ||
+            ModelStorage.resumablePayloadBytes(directory) > 0L
+
+    private fun hasPartial(target: File): Boolean =
+        File(target.path + ".tmp").exists() || File(target.path + ".part").exists()
 
     private fun identity(file: File) = fileIdentity(file) ?: throw IOException("File changed: $file")
 
     /** An immutable copy costs storage, but never represents downloaded bytes. */
     fun pendingCopyBytes(): Long {
         val directory = visibleInstall.canonicalFile
-        if (ModelStorage.resumablePayloadBytes(directory) <= 0L) return 0L
-        val bytes = installedFiles(directory).entries.sumOf { (path, sourceId) ->
+        val files = installedFiles(directory)
+        if (!shouldRetain(directory, files)) return 0L
+        val bytes = files.entries.sumOf { (path, sourceId) ->
             val target = File(payload, path)
             val record = File(retained, path)
             if (!target.exists() || (record.isFile && record.readText().substringBefore('\n') != sourceId)) {
@@ -81,16 +92,25 @@ internal class ModelDownloadTransaction(
             val saved = record.readText()
             if (files[path] != saved.substringBefore('\n')) {
                 val target = File(payload, path)
-                if (target.exists() && identity(target) != saved.substringAfter('\n') &&
+                val replaced = target.exists() && identity(target) != saved.substringAfter('\n') &&
                     !sameFile(target, File(directory, path))
-                ) {
+                if (replaced || hasPartial(target)) {
                     throw IOException("Installed file changed during download: $path")
                 }
                 remove(target)
                 remove(record)
             }
         }
-        if (ModelStorage.resumablePayloadBytes(directory) > 0L) {
+        if (shouldRetain(directory, files)) {
+            // A first download has no retained record. If a new local file now
+            // collides with staged data, neither version is safe to overwrite.
+            for (path in files.keys) {
+                if (File(retained, path).isFile) continue
+                val target = File(payload, path)
+                if ((target.exists() || hasPartial(target)) && !sameFile(target, File(directory, path))) {
+                    throw IOException("New local file conflicts with download: $path")
+                }
+            }
             cloneInstalledTree(directory, payload, checkCancelled)
         }
         preparedFiles = files
@@ -100,7 +120,8 @@ internal class ModelDownloadTransaction(
         val children = source.listFiles() ?: throw IOException("Could not read $source")
         for (child in children) {
             checkCancelled()
-            if (child.name == ".download.lock" || child.canonicalFile != child.absoluteFile) continue
+            if (child.name == ".download.lock" && child.length() == 0L) continue
+            if (child.canonicalFile != child.absoluteFile) throw IOException("Linked model path: $child")
             val target = File(destination, child.name)
             if (child.isDirectory) {
                 makeDirectory(target)

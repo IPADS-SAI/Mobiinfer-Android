@@ -98,6 +98,9 @@ object DownloadCleanupHelper {
         }
     }
 
+    internal fun isLegacyModelMetadata(file: File): Boolean =
+        file.name == "README.md" || (file.name == ".download.lock" && file.length() == 0L)
+
     private fun collectLegacyResidue(
         directory: File,
         files: MutableList<File>,
@@ -111,8 +114,7 @@ object DownloadCleanupHelper {
             if (child.isDirectory) {
                 if (!collectLegacyResidue(child, files, directories, depth + 1)) return false
             } else {
-                val isMetadata = child.name == "README.md" || (child.name == ".download.lock" && child.length() == 0L)
-                if (!child.isFile || !isMetadata) return false
+                if (!child.isFile || !isLegacyModelMetadata(child)) return false
                 files += child
             }
         }
