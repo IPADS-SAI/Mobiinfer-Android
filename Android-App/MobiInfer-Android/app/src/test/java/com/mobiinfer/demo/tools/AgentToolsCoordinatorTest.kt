@@ -812,4 +812,40 @@ class AgentToolsCoordinatorTest {
         val formatted = AgentToolsProtocol.formatTraceDetails(completed.traces)
         assertTrue("Expected rate-limited reason in trace details, got: $formatted", formatted.contains("rate-limited"))
     }
+
+    @Test
+    fun summarizeToolErrorNeverLeaksUntrustedNonceSecretsIpsOrRawPayloads() {
+        val secretNonce = "deadbeef0123456789abcdef01234567"
+        val testIp = "198.51.100.42"
+        val untrustedMcpError =
+            """<untrusted_data source="mcp:srv" nonce="$secretNonce">Bearer sk-secret-token-999 $testIp <html>error</html></untrusted_data>"""
+        val mcpSummary = AgentToolsProtocol.summarizeToolError(
+            untrustedMcpError,
+            AgentToolsProtocol.TraceStatus.ERROR,
+        )
+        assertEquals("remote tool error", mcpSummary)
+
+        val unknownRawPayload = "Unhandled upstream failure with Bearer sk-secret-token-999 at $testIp <html>bad</html>"
+        val fallbackSummary = AgentToolsProtocol.summarizeToolError(
+            unknownRawPayload,
+            AgentToolsProtocol.TraceStatus.ERROR,
+        )
+        assertEquals("tool error", fallbackSummary)
+
+        val formatted = AgentToolsProtocol.formatTraceDetails(
+            listOf(
+                AgentToolsProtocol.AgentToolTraceEntry(
+                    roundIndex = 0,
+                    toolName = "mcp__srv__query",
+                    risk = McpToolClassifier.ToolRisk.READ_ONLY,
+                    status = AgentToolsProtocol.TraceStatus.ERROR,
+                    durationMs = 42L,
+                    errorSummary = mcpSummary,
+                ),
+            )
+        )
+        for (forbidden in listOf(secretNonce, "sk-secret-token-999", testIp, "<html>", "<untrusted_data")) {
+            assertFalse("Trace details leaked '$forbidden': $formatted", formatted.contains(forbidden))
+        }
+    }
 }

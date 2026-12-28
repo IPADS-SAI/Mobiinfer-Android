@@ -119,7 +119,7 @@ bool MoeRuntime::setImageTokenLimits(int min_tokens, int max_tokens) {
 }
 
 std::string MoeRuntime::chatTemplate() const {
-    if (!impl || !impl->server) {
+    if (!impl || !impl->server || !impl->worker.joinable() || !impl->server->get_llama_context()) {
         return {};
     }
     const auto meta = impl->server->get_meta();

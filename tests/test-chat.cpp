@@ -3964,6 +3964,21 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
                 r2_str.messages = { message_user, r2_str_call, tool_resp };
                 auto r2_str_params = common_chat_templates_apply(legacy_tmpls.get(), r2_str);
                 assert_equals(true, r2_str_params.prompt.find("<function name=\"get_time\">legacy-raw-str</function>") != std::string::npos);
+
+                // Partially-guarded legacy template (missing `set has_tool_sep`, one loop already
+                // wrapped in `{%- if args_dict is mapping %}`) must NOT duplicate `{%- endif %}`.
+                std::string partial_guarded = legacy_minicpm5_src;
+                const std::string target_loop = "{%- for param_name, param_value in args_dict.items() %}";
+                const std::string target_end = "{%- endfor %}";
+                const size_t first_loop = partial_guarded.find(target_loop);
+                assert_equals(true, first_loop != std::string::npos);
+                partial_guarded.insert(first_loop, "{%- if args_dict is mapping %}");
+                const size_t first_end = partial_guarded.find(target_end, first_loop + target_loop.size());
+                assert_equals(true, first_end != std::string::npos);
+                partial_guarded.insert(first_end + target_end.size(), "{%- endif %}");
+                auto partial_tmpls = common_chat_templates_init(/* model= */ nullptr, partial_guarded);
+                auto partial_params = common_chat_templates_apply(partial_tmpls.get(), r2);
+                assert_equals(true, partial_params.prompt.find(expected_xml) != std::string::npos);
             }
         }
     }

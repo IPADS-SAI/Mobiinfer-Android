@@ -42,7 +42,6 @@ object AgentToolsProtocol {
 
     private const val MAX_PARSED_CALLS_PER_TURN: Int = 8
     private const val MAX_ARGS_PREVIEW_CHARS: Int = 240
-    private const val MAX_ERROR_SUMMARY_CHARS: Int = 80
     private val URL_EXTRACT_REGEX = Regex("""https?://[^\s<>"'`]+""", RegexOption.IGNORE_CASE)
     private val HTTP_STATUS_REGEX = Regex("""\bHTTP\s+(\d{3})\b""", RegexOption.IGNORE_CASE)
     private val TRAILING_URL_PUNCTUATION = setOf('.', ',', ';', ':', '!', '?', ')', ']', '}', '\'', '"')
@@ -947,12 +946,16 @@ object AgentToolsProtocol {
     }
 
     /**
-     * Produces a concise, sanitized failure reason for UI badges and trace
-     * details. Never exposes raw secrets, tokens, or internal IP addresses.
+     * Produces a concise, fixed-vocabulary failure reason for UI badges and
+     * trace details. Never echoes raw tool/MCP payloads, per-turn nonces,
+     * secrets, internal IP addresses, or HTML.
      */
     fun summarizeToolError(rawContent: String, status: TraceStatus): String? {
         if (status == TraceStatus.SUCCESS) return null
         if (status == TraceStatus.DENIED) return "denied by user"
+        if (rawContent.contains("<untrusted_data", ignoreCase = true)) {
+            return "remote tool error"
+        }
         val lower = rawContent.lowercase(Locale.ROOT)
         return when {
             lower.contains("rate limit") || lower.contains("too many requests") || lower.contains("http 429") ->
@@ -966,6 +969,16 @@ object AgentToolsProtocol {
             lower.contains("requires an api key") || lower.contains("authentication") ||
                 lower.contains("http 401") || lower.contains("http 403") ->
                 "auth / API key error"
+            lower.contains("not properly configured") ->
+                "not configured"
+            lower.contains("redirect") ->
+                "redirect blocked"
+            lower.contains("exceeded") && lower.contains("size limit") ->
+                "response too large"
+            lower.contains("unsupported") || lower.contains("not a supported") ->
+                "unsupported content"
+            lower.contains("blocked") ->
+                "blocked by security policy"
             lower.contains("network") || lower.contains("tls") || lower.contains("connection") ->
                 "network error"
             lower.contains("malformed response") || lower.contains("did not return json") ->
@@ -979,8 +992,7 @@ object AgentToolsProtocol {
                 if (httpMatch != null) {
                     "HTTP ${httpMatch.groupValues[1]}"
                 } else {
-                    val sanitized = safeArgumentsPreview(rawContent, MAX_ERROR_SUMMARY_CHARS)
-                    if (sanitized == "{}") "tool error" else sanitized
+                    "tool error"
                 }
             }
         }

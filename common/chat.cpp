@@ -747,17 +747,18 @@ common_chat_templates_ptr common_chat_templates_init(const struct llama_model * 
 
         const std::string for_needle = "{%- for param_name, param_value in args_dict.items() %}";
         const std::string endfor_needle = "{%- endfor %}";
+        const std::string open_guard = "{%- if args_dict is mapping %}";
         size_t pos = 0;
         while ((pos = tmpl_src.find(for_needle, pos)) != std::string::npos) {
-            const std::string open_guard = "{%- if args_dict is mapping %}";
             const bool already_guarded =
                 pos >= open_guard.size() &&
                 tmpl_src.compare(pos - open_guard.size(), open_guard.size(), open_guard) == 0;
-            if (!already_guarded) {
-                tmpl_src.insert(pos, open_guard);
-                pos += open_guard.size();
+            if (already_guarded) {
+                pos += for_needle.size();
+                continue;
             }
-            pos += for_needle.size();
+            tmpl_src.insert(pos, open_guard);
+            pos += open_guard.size() + for_needle.size();
             const size_t end_pos = tmpl_src.find(endfor_needle, pos);
             if (end_pos == std::string::npos) {
                 break;
