@@ -521,7 +521,8 @@ class LlamaEngine private constructor(
         fun sharedExtraBytes(context: Context, model: ModelInfo): Long = ModelStorage.sharedExtraBytes(context, model)
         fun downloadBytes(context: Context, model: ModelInfo): Long = ModelStorage.downloadBytes(context, model)
         fun ownNeededBytes(context: Context, model: ModelInfo): Long = ModelStorage.ownNeededBytes(model)
-        fun releaseExtraFiles(context: Context, model: ModelInfo): Boolean = ModelStorage.releaseExtraFiles(context, model)
+        suspend fun releaseExtraFiles(context: Context, model: ModelInfo): Boolean =
+            ModelStorage.releaseExtraFiles(context, model)
         fun modelsExist(context: Context): Boolean = ModelStorage.modelsExist(context, getSelectedModel(context))
         fun modelsExist(context: Context, model: ModelInfo): Boolean = ModelStorage.modelsExist(context, model)
         fun ownDownloadedBytes(context: Context, model: ModelInfo): Long = ModelStorage.ownDownloadedBytes(context, model)
@@ -565,7 +566,7 @@ class LlamaEngine private constructor(
         suspend fun downloadModels(
             context: Context,
             onProgress: (DownloadProgress) -> Unit
-        ) = ModelDownloader.downloadModels(context, getSelectedModel(context), onProgress)
+        ) = ModelDownloader.downloadModels(context, getSelectedModel(context), onProgress = onProgress)
 
         suspend fun downloadModels(
             context: Context,
@@ -576,14 +577,14 @@ class LlamaEngine private constructor(
             val backend = getActiveBackend()
             val model = ModelInfo.findModelFor(modelId, backend)
                 ?: throw IllegalStateException("Model '$modelId' is not supported on backend $backend")
-            ModelDownloader.downloadModels(context, model, onProgress)
+            ModelDownloader.downloadModels(context, model, onProgress = onProgress)
         }
 
         suspend fun downloadModels(
             context: Context,
             model: ModelInfo,
             onProgress: (DownloadProgress) -> Unit
-        ) = ModelDownloader.downloadModels(context, model, onProgress)
+        ) = ModelDownloader.downloadModels(context, model, onProgress = onProgress)
     }
 
     @Volatile

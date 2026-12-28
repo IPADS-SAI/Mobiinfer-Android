@@ -120,16 +120,52 @@ object StoragePreflight {
         model: ModelInfo,
         safetyMarginBytes: Long = DEFAULT_SAFETY_MARGIN_BYTES
     ): SpaceDecision {
-        val totalToFetch = ModelStorage.downloadBytes(context, model)
-        val alreadyOnDisk = ModelStorage.ownDownloadedBytes(context, model) +
+        val installed = ModelStorage.modelsExist(context, model)
+        val fullDownload = ModelStorage.downloadBytes(context, model)
+        val totalToFetch = if (installed) estimateUpdateBytes(context, model, fullDownload) else fullDownload
+        val legacyPartial = if (installed) 0L else ModelStorage.ownDownloadedBytes(context, model) +
             partialUninstalledExtraBytes(context, model)
-        val remaining = computeRemainingDownloadBytes(totalToFetch, alreadyOnDisk)
+        val remaining = remainingModelDownloadBytes(
+            totalToFetch = totalToFetch,
+            stagedBytes = ModelDownloader.stagedBytes(context, model),
+            legacyPartialBytes = legacyPartial,
+            hasInstalledModel = installed,
+        )
         val available = readAvailableBytes(File(ModelStorage.modelDir(context)))
         return decideDownloadSpace(
             requiredBytes = remaining,
             availableBytes = available,
             safetyMarginBytes = safetyMarginBytes
         )
+    }
+
+    internal fun remainingModelDownloadBytes(
+        totalToFetch: Long,
+        stagedBytes: Long,
+        legacyPartialBytes: Long,
+        hasInstalledModel: Boolean,
+    ): Long = computeRemainingDownloadBytes(
+        totalToFetch, if (hasInstalledModel) stagedBytes else maxOf(stagedBytes, legacyPartialBytes)
+    )
+
+    private fun estimateUpdateBytes(context: Context, model: ModelInfo, fullDownload: Long): Long {
+        if (model.bundleManifestFile == null || ModelStorage.hasExpertsManifestUpdate(context, model)) {
+            return fullDownload
+        }
+        val installed = File(ModelStorage.modelDirFor(context, model))
+        val replacementSizes = buildList<Long> {
+            if (ModelStorage.hasDraftUpdate(context, model)) {
+                add(model.draftFileName?.let { File(installed, it).length() } ?: 0L)
+            }
+            if (ModelStorage.hasMmprojUpdate(context, model)) {
+                add(model.mmprojBytes ?: model.mmprojFileName?.let { File(installed, it).length() } ?: 0L)
+            }
+        }
+        return if (replacementSizes.isNotEmpty() && replacementSizes.all { it > 0L }) {
+            replacementSizes.sum()
+        } else {
+            fullDownload
+        }
     }
 
     /**

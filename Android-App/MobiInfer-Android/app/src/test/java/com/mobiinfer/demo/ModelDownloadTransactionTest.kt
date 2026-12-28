@@ -1,0 +1,341 @@
+package com.mobiinfer.demo
+
+import java.io.File
+import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.nio.file.attribute.BasicFileAttributes
+import java.util.concurrent.CancellationException
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+
+class ModelDownloadTransactionTest {
+    @get:Rule
+    val temp = TemporaryFolder()
+
+    private fun transaction(
+        installed: File,
+        root: File,
+        retain: (File, File, () -> Unit) -> Unit = { source, target, _ -> Files.createLink(target.toPath(), source.toPath()) },
+        move: (File, File) -> Unit = { source, target ->
+            Files.move(source.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+        },
+    ) = ModelDownloadTransaction(
+        installed = installed,
+        root = root,
+        move = move,
+        retain = retain,
+        fileIdentity = { file ->
+            if (file.exists()) Files.readAttributes(file.toPath(), BasicFileAttributes::class.java).fileKey().toString() else null
+        },
+    )
+
+    private fun write(root: File, relative: String, text: String): File =
+        File(root, relative).apply {
+            parentFile!!.mkdirs()
+            writeText(text)
+        }
+
+    @Test
+    fun preparingFreshDownloadDoesNotLinkLegacyReadmeAndLockFiles() {
+        val models = temp.newFolder("metadata-only-install")
+        val old = File(models, "mix23")
+        val readme = write(old, "README.md", "a".repeat(5250))
+        write(old, ".download.lock", "")
+        val download = transaction(old, File(models, "stage"))
+
+        download.prepare()
+
+        assertTrue(download.payload.isDirectory)
+        assertTrue(download.payload.listFiles().orEmpty().isEmpty())
+        assertEquals(5250L, readme.length())
+    }
+
+    @Test
+    fun discardUpdatePreservesOldModelAndOtherTransactions() {
+        val models = temp.newFolder("models")
+        val old = File(models, "first")
+        val firstRoot = File(models, ".first-download")
+        val secondRoot = File(models, ".second-download")
+        write(old, "models/model.gguf", "old weights")
+        write(old, "experts/layer_000.bin", "old layer")
+        write(old, "experts/manifest.json", "old manifest")
+        val first = transaction(old, firstRoot)
+        val second = transaction(File(models, "second"), secondRoot)
+        first.prepare()
+        second.prepare()
+        val replacement = write(first.payload, "experts/layer_000.bin.tmp", "new layer")
+        Files.move(
+            replacement.toPath(),
+            File(first.payload, "experts/layer_000.bin").toPath(),
+            StandardCopyOption.REPLACE_EXISTING,
+        )
+        write(first.payload, "experts/layer_001.bin.tmp", "partial")
+        write(second.payload, "model.gguf.tmp", "other in progress")
+
+        first.discard()
+
+        assertEquals("old weights", File(old, "models/model.gguf").readText())
+        assertEquals("old layer", File(old, "experts/layer_000.bin").readText())
+        assertEquals("old manifest", File(old, "experts/manifest.json").readText())
+        assertFalse(firstRoot.exists())
+        assertEquals("other in progress", File(second.payload, "model.gguf.tmp").readText())
+    }
+
+    @Test
+    fun repeatedPrepareRetainsPartialStagingAndCountsOnlyNewBytes() {
+        val models = temp.newFolder("resume")
+        val old = File(models, "first")
+        val root = File(models, ".first-download")
+        val shared = File(models, "shared")
+        write(old, "weights.gguf", "old content")
+        val first = transaction(old, root)
+        first.prepare()
+        write(first.payload, "experts/layer.bin.tmp", "partial")
+        write(first.shared, "accessory.tmp", "shared partial")
+
+        val afterRestart = transaction(old, root)
+        afterRestart.prepare()
+        assertEquals("old content", File(old, "weights.gguf").readText())
+        assertEquals("partial", File(afterRestart.payload, "experts/layer.bin.tmp").readText())
+        assertEquals("shared partial", File(afterRestart.shared, "accessory.tmp").readText())
+        assertEquals("partial".length + "shared partial".length.toLong(), afterRestart.stagedBytes(shared))
+    }
+
+    @Test
+    fun resumableStagingCountsNewPayloadAndKeepsSharedFileAccounting() {
+        val models = temp.newFolder("metadata-only")
+        val installed = File(models, "model")
+        val staged = File(models, ".model-download")
+        val shared = File(models, "shared")
+        write(installed, "model.gguf", "installed weight")
+        val download = transaction(installed, staged)
+        download.prepare()
+
+        fun resumableBytes() = download.stagedBytes(shared, ModelStorage::isResumableModelPayload)
+
+        assertEquals(0L, resumableBytes())
+        write(download.payload, "README.md", "download notes")
+        write(download.payload, "experts-htp-tiled/manifest.json", "{}")
+        write(download.payload, "models/draft.gguf.tmp", "")
+        assertTrue(download.stagedBytes(shared) > 0L)
+        assertEquals(0L, resumableBytes())
+
+        val shard = write(download.payload, "experts-htp-tiled/layer_000.bin", "verified shard")
+        val partial = write(download.payload, "models/draft.gguf.tmp", "partial draft")
+        val sharedPayload = write(download.shared, "tokenizer.json", "shared tokenizer")
+        assertEquals(shard.length() + partial.length() + sharedPayload.length(), resumableBytes())
+    }
+
+    @Test
+    fun discardFreshPartialDownloadRemovesNewFilesWithoutTouchingOtherModel() {
+        val models = temp.newFolder("fresh")
+        val target = File(models, "first")
+        val root = File(models, ".first-download")
+        val other = write(models, "second/weights.gguf", "other weights")
+        val first = transaction(target, root)
+        first.prepare()
+        write(first.payload, "expert/layer_000.bin", "verified new shard")
+        write(first.payload, "expert/layer_001.bin.tmp", "partial new shard")
+
+        first.discard()
+
+        assertFalse(root.exists())
+        assertFalse(target.exists())
+        assertEquals("other weights", other.readText())
+    }
+
+    @Test
+    fun legacyPartialFileCanBeResumedOrDiscardedWithoutRemovingOldWeights() {
+        val models = temp.newFolder("legacy")
+        val old = File(models, "first")
+        val root = File(models, ".first-download")
+        write(old, "weights.gguf", "old")
+        write(old, "experts/layer.bin.tmp", "legacy partial")
+        val first = transaction(old, root)
+
+        first.prepare()
+        assertEquals("legacy partial", File(first.payload, "experts/layer.bin.tmp").readText())
+        assertFalse(File(old, "experts/layer.bin.tmp").exists())
+        first.discard()
+
+        assertEquals("old", File(old, "weights.gguf").readText())
+        assertFalse(root.exists())
+    }
+
+    @Test
+    fun failedPromotionRestoresOldPackageAndRetainsStagedFiles() {
+        val models = temp.newFolder("failed")
+        val old = File(models, "first")
+        val root = File(models, ".first-download")
+        write(old, "weights.gguf", "old")
+        var renameCount = 0
+        val first = transaction(old, root) { source, target ->
+            renameCount++
+            if (renameCount == 2) throw IOException("promotion failure")
+            Files.move(source.toPath(), target.toPath())
+        }
+        first.prepare()
+        write(first.payload, "new.bin", "new")
+
+        try {
+            first.install()
+            throw AssertionError("Expected promotion to fail")
+        } catch (expected: IOException) {
+            assertEquals("promotion failure", expected.message)
+        }
+
+        assertEquals("old", File(old, "weights.gguf").readText())
+        assertEquals("new", File(first.payload, "new.bin").readText())
+        assertFalse(File(root, "previous").exists())
+    }
+
+    @Test
+    fun recoverAfterInterruptedRenameRestoresOriginalAndCanResume() {
+        val models = temp.newFolder("recovery")
+        val old = File(models, "first")
+        val root = File(models, ".first-download")
+        write(old, "weights.gguf", "old")
+        val first = transaction(old, root)
+        first.prepare()
+        write(first.payload, "new.bin", "new")
+        Files.move(old.toPath(), File(root, "previous").toPath())
+
+        val afterRestart = transaction(old, root)
+        assertEquals("old", File(afterRestart.visibleInstall, "weights.gguf").readText())
+        afterRestart.restoreMissingInstall()
+        assertEquals("old", File(old, "weights.gguf").readText())
+        assertEquals("new", File(afterRestart.payload, "new.bin").readText())
+        afterRestart.recover()
+        assertEquals("old", File(old, "weights.gguf").readText())
+        assertEquals("new", File(afterRestart.payload, "new.bin").readText())
+        assertFalse(File(root, "previous").exists())
+    }
+
+    @Test
+    fun successfulInstallPublishesNewPackageAndCleansBackup() {
+        val models = temp.newFolder("commit")
+        val old = File(models, "first")
+        val root = File(models, ".first-download")
+        write(old, "weights.gguf", "old")
+        val first = transaction(old, root)
+        first.prepare()
+        val replacement = write(first.payload, "weights.gguf.tmp", "new")
+        Files.move(
+            replacement.toPath(),
+            File(first.payload, "weights.gguf").toPath(),
+            StandardCopyOption.REPLACE_EXISTING,
+        )
+        first.install()
+        assertEquals("new", File(old, "weights.gguf").readText())
+        assertEquals("old", File(root, "previous/weights.gguf").readText())
+        first.finish()
+        assertTrue(File(old, "weights.gguf").isFile)
+        assertFalse(root.exists())
+    }
+
+    @Test
+    fun publishesAlreadyDownloadedAccessoryWithRenameAndRollsBackToStaging() {
+        val models = temp.newFolder("rename-share")
+        val root = File(models, "download")
+        val download = transaction(File(models, "model"), root)
+        download.prepare()
+        val stage = write(download.shared, "encoder.gguf", "complete encoder")
+        val stageKey = Files.readAttributes(stage.toPath(), BasicFileAttributes::class.java).fileKey()
+        val target = write(models, "shared/encoder.gguf", "old incomplete encoder")
+
+        download.publishSharedFile("encoder.gguf", target)
+
+        assertFalse(stage.exists())
+        assertEquals(stageKey, Files.readAttributes(target.toPath(), BasicFileAttributes::class.java).fileKey())
+        val restarted = transaction(download.installed, root)
+        assertTrue(restarted.hasSharedPublication)
+        restarted.rollbackSharedFile("encoder.gguf", target, keepPublished = false)
+        restarted.rollbackSharedFile("encoder.gguf", target, keepPublished = false)
+        assertEquals("complete encoder", stage.readText())
+        assertEquals("old incomplete encoder", target.readText())
+    }
+
+    @Test
+    fun restoresPreviousAccessoryAfterInterruptionBetweenRenames() {
+        val models = temp.newFolder("interrupted-publish")
+        val root = File(models, "download")
+        val download = transaction(File(models, "model"), root) { source, target ->
+            if (source.parentFile == File(root, "shared")) throw IOException("interrupted")
+            Files.move(source.toPath(), target.toPath())
+        }
+        val stage = write(download.shared, "encoder.gguf", "verified encoder")
+        val target = write(models, "shared/encoder.gguf", "incomplete encoder")
+        val error = runCatching { download.publishSharedFile("encoder.gguf", target) }.exceptionOrNull()
+        assertEquals("interrupted", error?.message)
+        assertFalse(target.exists())
+
+        val restarted = transaction(download.installed, root)
+        restarted.rollbackSharedFile("encoder.gguf", target, keepPublished = false)
+
+        assertEquals("verified encoder", stage.readText())
+        assertEquals("incomplete encoder", target.readText())
+    }
+
+    @Test
+    fun rollbackRetainsSharedAccessoryClaimedByAnotherModel() {
+        val models = temp.newFolder("shared-claimed")
+        val root = File(models, "download")
+        val download = transaction(File(models, "model"), root)
+        val stage = write(download.shared, "encoder.gguf", "verified encoder")
+        val target = write(models, "shared/encoder.gguf", "incomplete encoder")
+        download.publishSharedFile("encoder.gguf", target)
+
+        transaction(download.installed, root).rollbackSharedFile("encoder.gguf", target, keepPublished = true)
+
+        assertEquals("verified encoder", target.readText())
+        assertFalse(stage.exists())
+    }
+
+    @Test
+    fun rollbackRecoversSharedJournalFromOlderHardLinkRelease() {
+        val models = temp.newFolder("legacy-publication")
+        val root = File(models, "download")
+        val download = transaction(File(models, "model"), root)
+        val stage = write(download.shared, "encoder.gguf", "verified encoder")
+        val target = File(models, "shared/encoder.gguf").apply { parentFile!!.mkdirs() }
+        val marker = File(root, "published-shared/encoder.gguf").apply { parentFile!!.mkdirs() }
+        Files.createLink(target.toPath(), stage.toPath())
+        Files.createLink(marker.toPath(), stage.toPath())
+        write(root, "previous-shared/encoder.gguf", "incomplete encoder")
+
+        download.rollbackSharedFile("encoder.gguf", target, keepPublished = false)
+
+        assertEquals("verified encoder", stage.readText())
+        assertEquals("incomplete encoder", target.readText())
+        assertFalse(marker.exists())
+    }
+
+    @Test
+    fun interruptedCopyFallbackLeavesInstalledFileAndCanBeRetried() {
+        val models = temp.newFolder("copy-retain")
+        val original = write(models, "model/weights.gguf", "installed weight")
+        val root = File(models, "download")
+        val download = transaction(original.parentFile!!, root, retain = { source, target, checkCancelled ->
+            ModelDownloadTransaction.copyForDownload(source, target, { from, to -> Files.move(from.toPath(), to.toPath()) }, checkCancelled)
+        })
+        var checks = 0
+        val error = runCatching {
+            download.prepare { if (++checks == 3) throw CancellationException("stop") }
+        }.exceptionOrNull()
+        assertTrue(error is CancellationException)
+        assertTrue(download.payload.listFiles().orEmpty().isEmpty())
+        assertEquals("installed weight", original.readText())
+
+        download.prepare()
+        val copy = File(download.payload, original.name)
+        assertEquals(original.readText(), copy.readText())
+        assertFalse(Files.isSameFile(original.toPath(), copy.toPath()))
+        download.discard()
+        assertEquals("installed weight", original.readText())
+    }
+}

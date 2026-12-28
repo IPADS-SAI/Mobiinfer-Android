@@ -2010,7 +2010,7 @@ class ModelManagerActivity : AppCompatActivity() {
      * tokenizer keeps them in place, so switching back never re-downloads
      * ~6 GB. Returns true when at least one file was removed.
      */
-    private fun releaseOwnedExtras(model: ModelInfo): Boolean =
+    private suspend fun releaseOwnedExtras(model: ModelInfo): Boolean =
         LlamaEngine.releaseExtraFiles(applicationContext, model)
 
     override fun onResume() {
