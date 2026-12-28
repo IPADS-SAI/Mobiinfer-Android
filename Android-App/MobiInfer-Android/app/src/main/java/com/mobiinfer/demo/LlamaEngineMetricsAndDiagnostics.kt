@@ -30,6 +30,7 @@ internal object LlamaPerformanceStatsParser {
     fun parseNativeStats(
         serverMetrics: ServerFirstChatBridge.TurnPerformanceMetrics?,
         nativeValues: DoubleArray?,
+        loadedContextSize: Int = 0,
     ): LlamaEngine.NativePerformanceStats {
         serverMetrics?.let { m ->
             return LlamaEngine.NativePerformanceStats(
@@ -37,16 +38,22 @@ internal object LlamaPerformanceStatsParser {
                 prefillTokens = m.prefillTokens,
                 decodeMs = m.decodeMs,
                 decodeTokens = m.decodeTokens,
+                contextUsedTokens = m.totalContextTokens.coerceAtLeast(0),
+                contextLimitTokens = m.contextLimit.takeIf { it > 0 } ?: loadedContextSize.coerceAtLeast(0),
             )
         }
         if (nativeValues == null || nativeValues.size < 4) {
-            return LlamaEngine.NativePerformanceStats(0.0, 0, 0.0, 0)
+            return LlamaEngine.NativePerformanceStats(0.0, 0, 0.0, 0, 0, loadedContextSize.coerceAtLeast(0))
         }
+        val prefillTok = nativeValues[1].takeIf { it.isFinite() && it >= 0.0 }?.toInt() ?: 0
+        val decodeTok = nativeValues[3].takeIf { it.isFinite() && it >= 0.0 }?.toInt() ?: 0
         return LlamaEngine.NativePerformanceStats(
             prefillMs = nativeValues[0].takeIf { it.isFinite() && it >= 0.0 } ?: 0.0,
-            prefillTokens = nativeValues[1].takeIf { it.isFinite() && it >= 0.0 }?.toInt() ?: 0,
+            prefillTokens = prefillTok,
             decodeMs = nativeValues[2].takeIf { it.isFinite() && it >= 0.0 } ?: 0.0,
-            decodeTokens = nativeValues[3].takeIf { it.isFinite() && it >= 0.0 }?.toInt() ?: 0,
+            decodeTokens = decodeTok,
+            contextUsedTokens = prefillTok + decodeTok,
+            contextLimitTokens = loadedContextSize.coerceAtLeast(0),
         )
     }
 

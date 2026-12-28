@@ -28,6 +28,7 @@ import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.color.MaterialColors
 import com.google.android.material.progressindicator.LinearProgressIndicator
+import com.mobiinfer.demo.diagnostics.MessageDiagnosticsSnapshot
 import io.noties.markwon.Markwon
 import io.noties.markwon.ext.tables.TablePlugin
 import java.util.concurrent.Executors
@@ -72,6 +73,138 @@ class ChatAdapter(
                 else -> null
             }
         }
+
+        /**
+         * Prunes stale expanded-footer IDs whenever the submitted message list changes
+         * (New Chat, conversation switch, or message removal), preventing recycled
+         * relative IDs (e.g. `id = 2L`) from rendering pre-expanded on fresh turns.
+         */
+        internal fun pruneExpandedDiagnosticsIds(
+            expandedIds: MutableSet<Long>,
+            previousList: List<ChatMessage>,
+            currentList: List<ChatMessage>,
+        ) {
+            if (expandedIds.isEmpty()) return
+            val prevDiagById = HashMap<Long, MessageDiagnosticsSnapshot?>(previousList.size)
+            for (item in previousList) {
+                if (item is ChatMessage.AiMessage) {
+                    prevDiagById[item.id] = item.diagnostics
+                }
+            }
+            val liveIds = HashSet<Long>(currentList.size)
+            for (item in currentList) {
+                if (item is ChatMessage.AiMessage && item.diagnostics != null) {
+                    val prevDiag = prevDiagById[item.id]
+                    if (prevDiag == null || prevDiag == item.diagnostics) {
+                        liveIds.add(item.id)
+                    }
+                }
+            }
+            expandedIds.retainAll(liveIds)
+        }
+
+        internal data class AiMetricsLabels(
+            val separator: String = " · ",
+            val formatImageTime: (durationText: String) -> String = { "Image processing $it" },
+            val formatPrefillRate: (tps: Double) -> String = {
+                String.format(java.util.Locale.US, "Prefill %.1f tok/s", it)
+            },
+            val formatDecodeRate: (tps: Double) -> String = {
+                String.format(java.util.Locale.US, "Decode %.1f tok/s", it)
+            },
+            val formatTotal: (durationText: String) -> String = { "Total $it" },
+            val formatLegacyPrefillTokens: (tokens: Int) -> String = { "Prefill: $it tokens" },
+            val formatLegacyDecodeTokens: (tokens: Int) -> String = { "Decode: $it tokens" },
+            val formatLegacyContext: (usedCompact: String, capCompact: String, pct: Int) -> String =
+                { used, cap, pct -> "Context $used / $cap ($pct%)" },
+            val formatCompactionSaved: (savedTokens: Int) -> String =
+                { "✦ Context auto-compacted (~$it tokens saved)" },
+            val formatDuration: (milliseconds: Long) -> String = {
+                String.format(java.util.Locale.US, "%.1fs", it / 1000.0)
+            },
+        )
+
+        internal data class RenderedAiMetrics(
+            val metricsText: String?,
+            val showDiagnosticsFooter: Boolean,
+            val compactionBadgeText: String?,
+        )
+
+        /**
+         * Formats the completed assistant turn's metrics layout:
+         * - Line 1 (`metricsText` first line): speed & total duration only.
+         * - Line 2: always-on expandable diagnostics summary chip (`showDiagnosticsFooter = true`)
+         *   whenever [diagnostics] is present, replacing the legacy verbose token/context line
+         *   so `Context` is never duplicated.
+         * - Legacy persisted fallback (`diagnostics == null`): renders a concise single-line
+         *   `Context X / Y (Z%)` fallback (or legacy token counts when context limit is absent)
+         *   in `metricsText` without showing a blank diagnostics chip.
+         * - Compaction badge: returned separately so it always renders cleanly right below Line 2.
+         */
+        internal fun formatAiMetricsLayout(
+            isGenerating: Boolean,
+            metrics: InferenceMetrics?,
+            diagnostics: MessageDiagnosticsSnapshot?,
+            labels: AiMetricsLabels = AiMetricsLabels(),
+        ): RenderedAiMetrics {
+            if (isGenerating) {
+                return RenderedAiMetrics(
+                    metricsText = null,
+                    showDiagnosticsFooter = false,
+                    compactionBadgeText = null,
+                )
+            }
+            val showDiagnostics = diagnostics != null
+            val compactionBadge = metrics?.contextFoldSavedTokens
+                ?.takeIf { it > 0 }
+                ?.let(labels.formatCompactionSaved)
+            val metricsText = if (metrics != null) {
+                val line1Parts = mutableListOf<String>()
+                metrics.imageProcessingMs?.let {
+                    line1Parts += labels.formatImageTime(labels.formatDuration(it))
+                }
+                metrics.prefillTokensPerSecond?.let {
+                    line1Parts += labels.formatPrefillRate(it)
+                }
+                metrics.decodeTokensPerSecond?.let {
+                    line1Parts += labels.formatDecodeRate(it)
+                }
+                line1Parts += labels.formatTotal(labels.formatDuration(metrics.totalMs))
+
+                val lines = mutableListOf(line1Parts.joinToString(labels.separator))
+                if (!showDiagnostics) {
+                    val ctxUsed = metrics.contextUsedTokens?.takeIf { it > 0 }
+                    val ctxLimit = metrics.contextLimitTokens?.takeIf { it > 0 }
+                    if (ctxUsed != null && ctxLimit != null) {
+                        val pct = MessageDiagnosticsSnapshot.computeContextUsagePercent(ctxUsed, ctxLimit)
+                        lines += labels.formatLegacyContext(
+                            MessageDiagnosticsSnapshot.formatCompactTokens(ctxUsed),
+                            MessageDiagnosticsSnapshot.formatCompactTokens(ctxLimit),
+                            pct,
+                        )
+                    } else {
+                        val legacyTokenParts = mutableListOf<String>()
+                        metrics.prefillTokens?.takeIf { it > 0 }?.let {
+                            legacyTokenParts += labels.formatLegacyPrefillTokens(it)
+                        }
+                        metrics.decodeTokens?.takeIf { it > 0 }?.let {
+                            legacyTokenParts += labels.formatLegacyDecodeTokens(it)
+                        }
+                        if (legacyTokenParts.isNotEmpty()) {
+                            lines += legacyTokenParts.joinToString(labels.separator)
+                        }
+                    }
+                }
+                lines.joinToString("\n")
+            } else {
+                null
+            }
+            return RenderedAiMetrics(
+                metricsText = metricsText,
+                showDiagnosticsFooter = showDiagnostics,
+                compactionBadgeText = compactionBadge,
+            )
+        }
         // Decoded results are cached by path: ListAdapter rebinds every time the
         // list is submitted, and re-decoding a 1-2 MB PNG on the main thread on
         // each pass would stutter while the next image streams in.
@@ -103,6 +236,7 @@ class ChatAdapter(
     private var onCopyResponse: ((String) -> Unit)? = null
     private var onImageErrorClick: ((String) -> Unit)? = null
     private var onImageReseed: ((Long) -> Unit)? = null
+    private val expandedDiagnosticsIds = HashSet<Long>()
 
     private var activeAiHolder: AiMessageViewHolder? = null
     private var activeAiId: Long = -1L
@@ -463,9 +597,18 @@ class ChatAdapter(
         }
     }
 
+    override fun onCurrentListChanged(
+        previousList: MutableList<ChatMessage>,
+        currentList: MutableList<ChatMessage>,
+    ) {
+        super.onCurrentListChanged(previousList, currentList)
+        pruneExpandedDiagnosticsIds(expandedDiagnosticsIds, previousList, currentList)
+    }
+
     override fun onDetachedFromRecyclerView(recyclerView: RecyclerView) {
         super.onDetachedFromRecyclerView(recyclerView)
         clearActiveAiMessage()
+        expandedDiagnosticsIds.clear()
         activeDownloadHolder = null
         activeImageHolder = null
         activeImageId = -1L
@@ -847,6 +990,12 @@ class ChatAdapter(
         private val tvPendingTail: TextView = itemView.findViewById(R.id.tv_ai_pending_tail)
         private val tvStatus: TextView = itemView.findViewById(R.id.tv_ai_status)
         private val tvMetrics: TextView = itemView.findViewById(R.id.tv_ai_metrics)
+        private val layoutDiagnosticsFooter: View = itemView.findViewById(R.id.layout_diagnostics_footer)
+        private val tvDiagnosticsSummary: TextView = itemView.findViewById(R.id.tv_diagnostics_summary)
+        private val layoutDiagnosticsDetails: View = itemView.findViewById(R.id.layout_diagnostics_details)
+        private val tvDiagnosticsDetails: TextView = itemView.findViewById(R.id.tv_diagnostics_details)
+        private val btnCopyDiagnostics: MaterialButton = itemView.findViewById(R.id.btn_copy_diagnostics)
+        private val tvCompactionBadge: TextView = itemView.findViewById(R.id.tv_ai_compaction_badge)
         private val layoutActions: View = itemView.findViewById(R.id.layout_ai_actions)
         private val btnCopyResponse: MaterialButton = itemView.findViewById(R.id.btn_copy_response)
         private val btnCopyCode: MaterialButton = itemView.findViewById(R.id.btn_copy_code)
@@ -905,6 +1054,10 @@ class ChatAdapter(
                 lastCodeBlockSource = null
                 lastExtractedCodeBlocks = emptyList()
                 clearCopyActions()
+                clearDiagnosticsFooter()
+                tvMetrics.visibility = View.GONE
+                tvCompactionBadge.text = ""
+                tvCompactionBadge.visibility = View.GONE
                 return
             }
             tvAiModel.text = modelNameOrNull(itemView).orEmpty()
@@ -947,6 +1100,8 @@ class ChatAdapter(
             }
             // The same spinner block is used for model loading, prefill progress
             // (e.g. "Reading prompt… 2048 / 3072 (480 tok/s)"), and thinking.
+            tvPrefillStatus.animate().cancel()
+            tvPrefillStatus.alpha = 1f
             tvPrefillStatus.text = if (showStatusInPrefillSpinner) {
                 item.status
             } else {
@@ -959,23 +1114,45 @@ class ChatAdapter(
                 )
             }
             renderWithThinking(item.text, item.isGenerating)
-            val metrics = item.metrics
-            if (!item.isGenerating && metrics != null) {
-                val parts = mutableListOf<String>()
-                metrics.imageProcessingMs?.let {
-                    parts += itemView.context.getString(R.string.metric_image_time, formatDuration(it))
-                }
-                metrics.prefillTokensPerSecond?.let {
-                    parts += itemView.context.getString(R.string.metric_prefill, it)
-                }
-                metrics.decodeTokensPerSecond?.let {
-                    parts += itemView.context.getString(R.string.metric_decode, it)
-                }
-                parts += itemView.context.getString(R.string.metric_total, formatDuration(metrics.totalMs))
-                tvMetrics.text = parts.joinToString(itemView.context.getString(R.string.metric_separator))
+            val ctx = itemView.context
+            val renderedMetrics = formatAiMetricsLayout(
+                isGenerating = item.isGenerating,
+                metrics = item.metrics,
+                diagnostics = item.diagnostics,
+                labels = AiMetricsLabels(
+                    separator = ctx.getString(R.string.metric_separator),
+                    formatImageTime = { dur -> ctx.getString(R.string.metric_image_time, dur) },
+                    formatPrefillRate = { tps -> ctx.getString(R.string.metric_prefill, tps) },
+                    formatDecodeRate = { tps -> ctx.getString(R.string.metric_decode, tps) },
+                    formatTotal = { dur -> ctx.getString(R.string.metric_total, dur) },
+                    formatLegacyPrefillTokens = { tok -> ctx.getString(R.string.metric_prefill_tokens, tok) },
+                    formatLegacyDecodeTokens = { tok -> ctx.getString(R.string.metric_decode_tokens, tok) },
+                    formatLegacyContext = { used, cap, pct ->
+                        ctx.getString(R.string.diag_footer_context, used, cap, pct)
+                    },
+                    formatCompactionSaved = { saved ->
+                        ctx.getString(R.string.metric_context_folded_saved, saved)
+                    },
+                    formatDuration = ::formatDuration,
+                ),
+            )
+            if (renderedMetrics.metricsText != null) {
+                tvMetrics.text = renderedMetrics.metricsText
                 tvMetrics.visibility = View.VISIBLE
             } else {
                 tvMetrics.visibility = View.GONE
+            }
+            if (renderedMetrics.showDiagnosticsFooter) {
+                bindDiagnosticsFooter(item)
+            } else {
+                clearDiagnosticsFooter()
+            }
+            if (renderedMetrics.compactionBadgeText != null) {
+                tvCompactionBadge.text = renderedMetrics.compactionBadgeText
+                tvCompactionBadge.visibility = View.VISIBLE
+            } else {
+                tvCompactionBadge.text = ""
+                tvCompactionBadge.visibility = View.GONE
             }
             btnStop.visibility = if (item.isGenerating && !item.isLoadingPlaceholder) View.VISIBLE else View.GONE
             btnStop.setOnClickListener {
@@ -1005,9 +1182,15 @@ class ChatAdapter(
             lastCodeBlockSource = null
             lastExtractedCodeBlocks = emptyList()
             clearCopyActions()
+            clearDiagnosticsFooter()
+            tvMetrics.visibility = View.GONE
+            tvCompactionBadge.text = ""
+            tvCompactionBadge.visibility = View.GONE
             tvText.text = ""
             tvText.visibility = View.VISIBLE
             prefillStatus.visibility = View.VISIBLE
+            tvPrefillStatus.animate().cancel()
+            tvPrefillStatus.alpha = 1f
             tvPrefillStatus.text = itemView.context.getString(
                 if (waiting) R.string.tool_generating_image_short else R.string.thinking_in_progress
             )
@@ -1024,8 +1207,14 @@ class ChatAdapter(
                 return
             }
             prefillStatus.visibility = View.VISIBLE
-            tvPrefillStatus.text = status?.takeIf { it.isNotBlank() }
+            val nextText = status?.takeIf { it.isNotBlank() }
                 ?: itemView.context.getString(R.string.thinking_in_progress)
+            if (tvPrefillStatus.text?.toString() != nextText) {
+                tvPrefillStatus.animate().cancel()
+                tvPrefillStatus.alpha = 0.45f
+                tvPrefillStatus.text = nextText
+                tvPrefillStatus.animate().alpha(1f).setDuration(180L).start()
+            }
         }
 
         fun updateText(text: String) {
@@ -1041,7 +1230,13 @@ class ChatAdapter(
             boundMessageId = null
             streamingMinWidth = 0
             (tvText.parent as? ViewGroup)?.minimumWidth = 0
+            tvPrefillStatus.animate().cancel()
+            tvPrefillStatus.alpha = 1f
             clearCopyActions()
+            clearDiagnosticsFooter()
+            tvMetrics.visibility = View.GONE
+            tvCompactionBadge.text = ""
+            tvCompactionBadge.visibility = View.GONE
             if (lastRenderedWithTables) {
                 unscheduleTableRows(tvText)
             }
@@ -1205,6 +1400,75 @@ class ChatAdapter(
             btnCopyCode.setOnClickListener(null)
         }
 
+        private fun clearDiagnosticsFooter() {
+            layoutDiagnosticsFooter.visibility = View.GONE
+            layoutDiagnosticsDetails.visibility = View.GONE
+            tvDiagnosticsSummary.text = ""
+            tvDiagnosticsSummary.setOnClickListener(null)
+            tvDiagnosticsDetails.text = ""
+            btnCopyDiagnostics.setOnClickListener(null)
+        }
+
+        private fun bindDiagnosticsFooter(item: ChatMessage.AiMessage) {
+            val diag = item.diagnostics
+            if (item.isGenerating || diag == null) {
+                clearDiagnosticsFooter()
+                return
+            }
+            val ctx = itemView.context
+            val labels = MessageDiagnosticsSnapshot.SummaryLabels(
+                separator = ctx.getString(R.string.metric_separator),
+                formatRamDelta = { size -> ctx.getString(R.string.diag_footer_ram_delta, size) },
+                formatRssFallback = { size -> ctx.getString(R.string.diag_footer_rss_fallback, size) },
+                formatAvail = { size -> ctx.getString(R.string.diag_footer_avail, size) },
+                formatContext = { used, cap, pct ->
+                    ctx.getString(R.string.diag_footer_context, used, cap, pct)
+                },
+                formatNCtx = { eff -> ctx.getString(R.string.diag_footer_n_ctx, eff) },
+                formatNCtxClamped = { eff, req ->
+                    ctx.getString(R.string.diag_footer_n_ctx_clamped, eff, req)
+                },
+            )
+            fun renderExpandedState(expanded: Boolean) {
+                tvDiagnosticsSummary.text = MessageDiagnosticsSnapshot.formatCollapsedSummary(
+                    snapshot = diag,
+                    labels = labels,
+                    expanded = expanded,
+                )
+                if (expanded) {
+                    tvDiagnosticsDetails.text = MessageDiagnosticsSnapshot.formatExpandedDetails(diag)
+                    layoutDiagnosticsDetails.visibility = View.VISIBLE
+                } else {
+                    layoutDiagnosticsDetails.visibility = View.GONE
+                }
+            }
+            layoutDiagnosticsFooter.visibility = View.VISIBLE
+            renderExpandedState(expandedDiagnosticsIds.contains(item.id))
+            tvDiagnosticsSummary.setOnClickListener {
+                val nowExpanded = if (expandedDiagnosticsIds.contains(item.id)) {
+                    expandedDiagnosticsIds.remove(item.id)
+                    false
+                } else {
+                    expandedDiagnosticsIds.add(item.id)
+                    true
+                }
+                renderExpandedState(nowExpanded)
+            }
+            btnCopyDiagnostics.setOnClickListener {
+                val payload = MessageDiagnosticsSnapshot.formatClipboardDiagnostics(diag)
+                val toastRes = try {
+                    val clipboard = checkNotNull(ctx.getSystemService(ClipboardManager::class.java))
+                    clipboard.setPrimaryClip(
+                        ClipData.newPlainText(ctx.getString(R.string.copy_diagnostics), payload)
+                    )
+                    R.string.diagnostics_copied
+                } catch (_: RuntimeException) {
+                    R.string.diagnostics_copy_failed
+                }
+                Toast.makeText(ctx, toastRes, Toast.LENGTH_SHORT).show()
+            }
+        }
+
         private fun updateCopyActions(normalizedDisplay: String?, isGenerating: Boolean) {
             // Keep the action row hidden while streaming so token updates never
             // cause RecyclerView height jitter or re-layout mid-generation.
@@ -1312,7 +1576,9 @@ class ChatAdapter(
                             oldItem.isLoadingPlaceholder == newItem.isLoadingPlaceholder &&
                             oldItem.waitingForImage == newItem.waitingForImage &&
                             oldItem.status == newItem.status &&
-                            (oldItem.isGenerating || (oldItem.text == newItem.text && oldItem.metrics == newItem.metrics))
+                            (oldItem.isGenerating || (oldItem.text == newItem.text &&
+                                    oldItem.metrics == newItem.metrics &&
+                                    oldItem.diagnostics == newItem.diagnostics))
                 oldItem is ChatMessage.WelcomeCard && newItem is ChatMessage.WelcomeCard ->
                     oldItem.isTextOnly == newItem.isTextOnly &&
                             oldItem.isImageMode == newItem.isImageMode

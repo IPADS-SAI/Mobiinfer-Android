@@ -385,8 +385,14 @@ object LocaleManager {
         persist(activity, lang, osWriteSucceeded = osWriteSucceeded)
         pendingColdStartRecreate.set(false)
         val intent = restartIntent ?: Intent(activity, activity::class.java)
+        HtpLifecycleDefenseManager.onLocaleRestartInitiated()
         activity.finish()
-        activity.startActivity(intent)
+        try {
+            activity.startActivity(intent)
+        } catch (t: Throwable) {
+            HtpLifecycleDefenseManager.onLocaleRestartFailed()
+            throw t
+        }
         @Suppress("DEPRECATION")
         activity.overridePendingTransition(0, 0)
     }
@@ -404,8 +410,14 @@ object LocaleManager {
         applyOnAppStart(activity)
         pendingColdStartRecreate.set(false)
         val intent = restartIntent ?: Intent(activity, activity::class.java)
+        HtpLifecycleDefenseManager.onLocaleRestartInitiated()
         activity.finish()
-        activity.startActivity(intent)
+        try {
+            activity.startActivity(intent)
+        } catch (t: Throwable) {
+            HtpLifecycleDefenseManager.onLocaleRestartFailed()
+            throw t
+        }
         @Suppress("DEPRECATION")
         activity.overridePendingTransition(0, 0)
     }

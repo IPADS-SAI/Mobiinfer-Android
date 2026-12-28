@@ -45,6 +45,15 @@
     <color name="settings_ready_badge_text">#FFC9BCFF</color>
     <color name="settings_ready_chip_active_bg">#FF342A61</color>
     <color name="settings_ready_chip_active_stroke">#FFA99BFF</color>
+    <!-- Orchid-amethyst update palette (dark): vibrant plum-orchid analogous to @color/primary (#A99BFF). -->
+    <color name="settings_update_badge_bg">#FF381E45</color>
+    <color name="settings_update_badge_stroke">#FF8F48B0</color>
+    <color name="settings_update_badge_text">#FFF2B8FF</color>
+    <color name="settings_update_chip_active_bg">#FF4A245C</color>
+    <color name="settings_update_chip_active_stroke">#FFE28AF8</color>
+    <color name="settings_card_update_stroke">#FF8F48B0</color>
+    <color name="settings_update_button_bg">#FFD884F2</color>
+    <color name="settings_update_button_text">#FF2A0D38</color>
     <color name="settings_warning_surface">#FF2A2216</color>
     <color name="settings_warning_stroke">#FF524024</color>
     <color name="settings_retired_badge_bg">#FF262433</color>

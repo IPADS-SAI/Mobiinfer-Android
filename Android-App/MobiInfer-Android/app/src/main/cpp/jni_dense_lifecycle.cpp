@@ -5,6 +5,7 @@
 #include "logging.h"
 #include "moe_memory.h"
 #include "moe_pressure_bridge.h"
+#include "moe_probe.h"
 
 #include <algorithm>
 #include <cmath>
@@ -306,20 +307,31 @@ llama_context * DenseSession::init_context(llama_model * model, int n_ctx) {
     if (active_backend != RuntimeBackend::NPU_HEXAGON) {
         ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
     }
-    bool use_q8_kv = [&]() {
-        const std::string kv_prop = read_android_kv_type_prop();
-        if (!kv_prop.empty()) {
-            return kv_prop == "q8_0" || kv_prop == "Q8_0" || kv_prop == "q8";
-        }
-        return moe_should_use_q8_kv(effective_n_ctx, low_vmem);
-    }();
-    if (effective_n_ctx > 32768 && !low_vmem && !use_q8_kv) {
-        LOGw("%s: forcing Q8_0 KV cache for ultra-long context (%d)", __func__, effective_n_ctx);
-        use_q8_kv = true;
+    ggml_type resolved_kv = moe_should_use_q8_kv(effective_n_ctx, low_vmem)
+        ? GGML_TYPE_Q8_0
+        : GGML_TYPE_F16;
+    std::string kv_pref = read_android_kv_type_prop();
+    if (kv_pref.empty()) {
+        kv_pref = read_app_kv_cache_pref(pressure_controller().get_cache_dir());
     }
-    if (use_q8_kv) {
-        ctx_params.type_k = GGML_TYPE_Q8_0;
-        ctx_params.type_v = GGML_TYPE_Q8_0;
+    if (!kv_pref.empty()) {
+        (void) parse_htp_kv_cache_type(kv_pref, resolved_kv);
+    }
+    if (resolved_kv == GGML_TYPE_TQ4_0) {
+        const bool is_vulkan = (active_backend == RuntimeBackend::GPU_VULKAN);
+        if (is_vulkan || !probe_gguf_supports_tq4_kv(loaded_model_path_)) {
+            LOGw("%s: TQ4_0 KV cache unsupported (%s); falling back to Q8_0",
+                 __func__, is_vulkan ? "Vulkan backend" : "model head_dim not multiple of 128");
+            resolved_kv = GGML_TYPE_Q8_0;
+        }
+    }
+    if (effective_n_ctx > 32768 && !low_vmem && resolved_kv == GGML_TYPE_F16) {
+        LOGw("%s: upgrading F16 KV cache to Q8_0 for ultra-long context (%d)", __func__, effective_n_ctx);
+        resolved_kv = GGML_TYPE_Q8_0;
+    }
+    if (resolved_kv != GGML_TYPE_F16) {
+        ctx_params.type_k = resolved_kv;
+        ctx_params.type_v = resolved_kv;
         ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
     }
     RuntimeKvPagedConfig kv_paged_cfg{};

@@ -98,15 +98,26 @@ class ApkPackagingTests(unittest.TestCase):
                 Path(td) / "app-debug.apk",
                 {
                     "lib/arm64-v8a/libmobiinfer.so": _make_elf64_aarch64([0x4000, 0x4000]),
+                    "lib/arm64-v8a/libmobi_cpu_probe.so": _make_elf64_aarch64([0x4000]),
                     "lib/arm64-v8a/libllama.so": _make_elf64_aarch64([0x4000, 0x10000]),
                     "lib/arm64-v8a/libggml-htp-v85.so": _make_elf32_qdsp6(0x85),
                 },
             )
             errors, stats = apk_check.validate_apk_packaging(apk)
             self.assertEqual(errors, [])
-            self.assertEqual(stats["arm64_so_count"], 2)
+            self.assertEqual(stats["arm64_so_count"], 3)
             self.assertEqual(stats["dsp_skel_count"], 1)
             self.assertEqual(apk_check.main([str(apk)]), 0)
+
+    def test_standalone_cpu_probe_required_in_all_builds(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            entries = _build_full_release_entries()
+            del entries["lib/arm64-v8a/libmobi_cpu_probe.so"]
+            apk = _build_apk(Path(td) / "missing-probe.apk", entries)
+            for full in (False, True):
+                errors, _ = apk_check.validate_apk_packaging(apk, full_release=full)
+                self.assertEqual(len(errors), 1)
+                self.assertIn("libmobi_cpu_probe.so", errors[0])
 
     def test_full_release_enforces_all_libs_skel_eflags_and_16kb_alignment(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -140,6 +151,7 @@ class ApkPackagingTests(unittest.TestCase):
             clean = _build_apk(
                 Path(td) / "clean.apk",
                 {
+                    "lib/arm64-v8a/libmobi_cpu_probe.so": _make_elf64_aarch64([0x4000]),
                     "lib/arm64-v8a/libmobiinfer.so": _make_elf64_aarch64([0x4000]),
                     "lib/arm64-v8a/libllama.so": _make_elf64_aarch64([0x4000]),
                 },
@@ -150,6 +162,7 @@ class ApkPackagingTests(unittest.TestCase):
             dirty = _build_apk(
                 Path(td) / "dirty.apk",
                 {
+                    "lib/arm64-v8a/libmobi_cpu_probe.so": _make_elf64_aarch64([0x4000]),
                     "lib/arm64-v8a/libmobiinfer.so": _make_elf64_aarch64([0x4000]),
                     "lib/arm64-v8a/libllama.so": _make_elf64_aarch64([0x4000]),
                     "lib/arm64-v8a/libimagegen.so": _make_elf64_aarch64([0x4000]),
@@ -162,7 +175,10 @@ class ApkPackagingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             apk = _build_apk(
                 Path(td) / "missing.apk",
-                {"lib/arm64-v8a/libllama.so": _make_elf64_aarch64([0x4000])},
+                {
+                    "lib/arm64-v8a/libmobi_cpu_probe.so": _make_elf64_aarch64([0x4000]),
+                    "lib/arm64-v8a/libllama.so": _make_elf64_aarch64([0x4000]),
+                },
             )
             errors, _ = apk_check.validate_apk_packaging(apk)
             self.assertEqual(len(errors), 1)
@@ -171,6 +187,7 @@ class ApkPackagingTests(unittest.TestCase):
     def test_require_imagegen_flag(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             base_entries = {
+                "lib/arm64-v8a/libmobi_cpu_probe.so": _make_elf64_aarch64([0x4000]),
                 "lib/arm64-v8a/libmobiinfer.so": _make_elf64_aarch64([0x4000]),
                 "lib/arm64-v8a/libllama.so": _make_elf64_aarch64([0x4000]),
             }
@@ -192,6 +209,7 @@ class ApkPackagingTests(unittest.TestCase):
             apk = _build_apk(
                 Path(td) / "unaligned.apk",
                 {
+                    "lib/arm64-v8a/libmobi_cpu_probe.so": _make_elf64_aarch64([0x4000]),
                     "lib/arm64-v8a/libmobiinfer.so": _make_elf64_aarch64([0x4000]),
                     "lib/arm64-v8a/libllama.so": _make_elf64_aarch64([0x4000, 0x1000]),
                 },
@@ -206,6 +224,7 @@ class ApkPackagingTests(unittest.TestCase):
             apk = _build_apk(
                 Path(td) / "bad-elf.apk",
                 {
+                    "lib/arm64-v8a/libmobi_cpu_probe.so": _make_elf64_aarch64([0x4000]),
                     "lib/arm64-v8a/libmobiinfer.so": b"not-an-elf",
                     "lib/arm64-v8a/libllama.so": _make_elf64_aarch64([0x4000], machine=62),
                     "lib/arm64-v8a/libggml-htp-v81.so": _make_elf64_aarch64([0x4000]),
@@ -224,6 +243,7 @@ class ApkPackagingTests(unittest.TestCase):
             with zipfile.ZipFile(apk, "w", compression=zipfile.ZIP_DEFLATED) as zf:
                 zf.writestr("lib/arm64-v8a/libmobiinfer.so", _make_elf64_aarch64([0x4000]))
                 zf.writestr("lib/arm64-v8a/libllama.so", _make_elf64_aarch64([0x4000]))
+                zf.writestr("lib/arm64-v8a/libmobi_cpu_probe.so", _make_elf64_aarch64([0x4000]))
             # Flip a byte inside the compressed payload of the first entry to trigger CRC/zlib error.
             raw = bytearray(apk.read_bytes())
             # Local file header is 30 bytes + filename len (29 bytes for lib/arm64-v8a/libmobiinfer.so).

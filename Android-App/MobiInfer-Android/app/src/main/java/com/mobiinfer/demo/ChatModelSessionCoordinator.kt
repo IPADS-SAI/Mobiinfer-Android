@@ -94,8 +94,31 @@ internal class ChatModelSessionCoordinator(
     private var hasAutoLoaded: Boolean = false
     private var activeModelSelectorPopup: ListPopupWindow? = null
 
+    internal enum class ToolPromptReloadReason {
+        NONE,
+        IMAGE_TOOL_ONLY,
+        AGENT_TOOLS,
+    }
+
     companion object {
         private const val TAG = "MainActivity"
+
+        internal fun resolveToolPromptReloadReason(
+            includeToolPromptCheck: Boolean,
+            appliedImageTool: Boolean?,
+            currentImageTool: Boolean,
+            appliedAgentFingerprint: String?,
+            currentAgentFingerprint: String,
+        ): ToolPromptReloadReason {
+            if (!includeToolPromptCheck) return ToolPromptReloadReason.NONE
+            val imageToolStale = appliedImageTool != null && appliedImageTool != currentImageTool
+            val agentPromptStale = appliedAgentFingerprint != null && appliedAgentFingerprint != currentAgentFingerprint
+            return when {
+                agentPromptStale -> ToolPromptReloadReason.AGENT_TOOLS
+                imageToolStale -> ToolPromptReloadReason.IMAGE_TOOL_ONLY
+                else -> ToolPromptReloadReason.NONE
+            }
+        }
 
         internal fun isToolPromptStale(
             includeToolPromptCheck: Boolean,
@@ -103,12 +126,13 @@ internal class ChatModelSessionCoordinator(
             currentImageTool: Boolean,
             appliedAgentFingerprint: String?,
             currentAgentFingerprint: String,
-        ): Boolean {
-            if (!includeToolPromptCheck) return false
-            val imageToolStale = appliedImageTool != null && appliedImageTool != currentImageTool
-            val agentPromptStale = appliedAgentFingerprint != null && appliedAgentFingerprint != currentAgentFingerprint
-            return imageToolStale || agentPromptStale
-        }
+        ): Boolean = resolveToolPromptReloadReason(
+            includeToolPromptCheck = includeToolPromptCheck,
+            appliedImageTool = appliedImageTool,
+            currentImageTool = currentImageTool,
+            appliedAgentFingerprint = appliedAgentFingerprint,
+            currentAgentFingerprint = currentAgentFingerprint,
+        ) != ToolPromptReloadReason.NONE
     }
 
     fun resetAppliedPromptFingerprints() {

@@ -1139,12 +1139,67 @@ object ModelStorage {
         return !digest.equals(expected, ignoreCase = true)
     }
 
-    fun hasBundleUpdate(context: Context, model: ModelInfo): Boolean {
-        ensureDigestCacheLoaded(context)
-        return hasExpertsManifestUpdate(context, model) ||
-            hasDraftUpdate(context, model) ||
-            hasMmprojUpdate(context, model)
+    data class BundleUpdateInfo(
+        val hasDraftUpdate: Boolean = false,
+        val hasMmprojUpdate: Boolean = false,
+        val hasExpertsUpdate: Boolean = false,
+        /** Estimated download bytes for the outdated component(s), or null if unknown. */
+        val estimatedDownloadBytes: Long? = null,
+    ) {
+        val hasAnyUpdate: Boolean
+            get() = hasDraftUpdate || hasMmprojUpdate || hasExpertsUpdate
     }
+
+    fun inspectBundleUpdate(context: Context, model: ModelInfo): BundleUpdateInfo {
+        ensureDigestCacheLoaded(context)
+        if (!modelsExist(context, model)) return BundleUpdateInfo()
+        return inspectBundleUpdateInDir(File(modelDirFor(context, model)), model)
+    }
+
+    internal fun inspectBundleUpdateInDir(modelRootDir: File, model: ModelInfo): BundleUpdateInfo {
+        val expertsUpdate = hasExpertsManifestUpdateInDir(modelRootDir, model)
+        val draftUpdate = hasDraftUpdateInDir(modelRootDir, model)
+        val mmprojUpdate = hasMmprojUpdateInDir(modelRootDir, model)
+        if (!expertsUpdate && !draftUpdate && !mmprojUpdate) {
+            return BundleUpdateInfo()
+        }
+        val estimatedBytes: Long? = if (expertsUpdate) {
+            null
+        } else {
+            var sum = 0L
+            var allKnown = true
+            if (draftUpdate) {
+                val draftEstimate = model.draftBytes
+                    ?: model.draftFileName?.let { File(modelRootDir, it).takeIf { f -> f.isFile }?.length() }
+                        ?.takeIf { it > 0L }
+                if (draftEstimate != null && draftEstimate > 0L) {
+                    sum += draftEstimate
+                } else {
+                    allKnown = false
+                }
+            }
+            if (mmprojUpdate) {
+                val mmprojEstimate = model.mmprojBytes
+                    ?: model.mmprojFileName?.let { File(modelRootDir, it).takeIf { f -> f.isFile }?.length() }
+                        ?.takeIf { it > 0L }
+                if (mmprojEstimate != null && mmprojEstimate > 0L) {
+                    sum += mmprojEstimate
+                } else {
+                    allKnown = false
+                }
+            }
+            if (allKnown && sum > 0L) sum else null
+        }
+        return BundleUpdateInfo(
+            hasDraftUpdate = draftUpdate,
+            hasMmprojUpdate = mmprojUpdate,
+            hasExpertsUpdate = expertsUpdate,
+            estimatedDownloadBytes = estimatedBytes,
+        )
+    }
+
+    fun hasBundleUpdate(context: Context, model: ModelInfo): Boolean =
+        inspectBundleUpdate(context, model).hasAnyUpdate
 
     internal fun missingExpertFile(context: Context, model: ModelInfo): File? =
         missingExpertFile(File(modelDirFor(context, model)), model)

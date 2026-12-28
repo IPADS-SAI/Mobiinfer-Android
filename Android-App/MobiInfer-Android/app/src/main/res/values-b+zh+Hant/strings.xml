@@ -141,6 +141,11 @@
     <string name="metric_prefill">Prefill %.1f tok/s</string>
     <string name="metric_decode">Decode %.1f tok/s</string>
     <string name="metric_total">總耗時 %1$s</string>
+    <string name="metric_prefill_tokens">Prefill: %1$d tokens</string>
+    <string name="metric_decode_tokens">Decode: %1$d tokens</string>
+    <string name="metric_context_folded_saved">✦ 已自動壓縮上下文（省 ~%1$d tokens）</string>
+    <string name="context_folding_in_progress">正在壓縮上下文…</string>
+    <string name="context_folding_done_prefilling">上下文已壓縮（省 ~%1$d tokens）· 讀取中…</string>
     <string name="metric_separator"> · </string>
     <string name="image_desc">圖片</string>
     <string name="disclaimer">由 AI 生成，不代表我們的觀點。請勿移除此聲明。</string>
@@ -404,7 +409,13 @@
     <string name="model_retired_incomplete_state">已棄用 · 檔案不完整（僅可刪除釋放空間）</string>
     <string name="model_retired_incomplete_toast">該舊版模型已棄用且本地檔案不完整，請點選刪除以釋放空間</string>
     <string name="model_retired_download_disabled">該模型檔位已棄用，不再提供下載；請改用純 NPU 新檔或刪除舊檔案釋放空間</string>
-    <string name="model_update_available_state">舊版權重可用（可更新或刪除）</string>
+    <string name="model_update_available_state">有可用更新</string>
+    <string name="model_update_component_draft">草稿模型</string>
+    <string name="model_update_component_vision">視覺元件</string>
+    <string name="model_update_component_experts">專家權重</string>
+    <string name="model_update_component_separator">、</string>
+    <string name="model_update_available_components">可更新%1$s</string>
+    <string name="model_update_available_components_size">可更新%1$s，需下載 %2$s</string>
     <string name="model_update_confirm">更新</string>
     <string name="model_not_downloaded_hint">該模型尚未下載，傳送訊息時會提示下載</string>
     <string name="advanced_settings">進階設定</string>
@@ -562,6 +573,7 @@
     <string name="image_param_seed_use_last">用上一張的種子（%1$d）</string>
     <string name="image_result_seed">種子 %1$d</string>
     <string name="config_reload_for_prompt">已切換生成圖片工具，語言模型將在下次對話時重新載入。</string>
+    <string name="config_reload_for_tools">工具設定已更新，語言模型將在下次對話時重新載入。</string>
     <string name="tool_download_image_model_short">正在下載文生圖模型 %1$s</string>
     <string name="image_model_download_failed">文生圖模型下載沒有完成</string>
     <string name="image_model_paused_hint">文生圖模型下載已暫停，點「繼續」後再試</string>
@@ -661,6 +673,28 @@
     <string name="context_folding_description">自動壓縮早期網頁搜尋與工具輸出，並在長對話接近上下文上限時將較早輪次折疊為精簡摘要，同時完整保留系統提示詞、最近幾輪對話與目前提問，降低預填充延遲並防止上下文溢位。預設開啟。</string>
     <string name="context_folding_enabled_toast">已開啟智慧長對話上下文折疊（下輪對話生效）</string>
     <string name="context_folding_disabled_toast">已關閉智慧長對話上下文折疊（下輪對話生效）</string>
+
+    <!-- KV Cache Precision Selector -->
+    <string name="kv_cache_precision_title">KV Cache 精度</string>
+    <string name="kv_cache_precision_description">選擇 KV Cache 量化精度。自動模式下短對話用 F16、長上下文自動切 Q8_0；切換後將於下次重載模型時生效。</string>
+    <string name="kv_cache_precision_auto">自動</string>
+    <string name="kv_cache_precision_f16">F16</string>
+    <string name="kv_cache_precision_q8">Q8_0</string>
+    <string name="kv_cache_precision_tq4_short">TQ4_0 實驗</string>
+    <string name="kv_cache_precision_tq4_full">TQ4_0（實驗性）</string>
+    <string name="kv_cache_precision_tq4_hint">實驗性 TurboQuant 4-bit 旋轉 KV 量化（相比 F16 節省約 75% KV 記憶體）。適用於 head_dim 為 128 倍數的模型（如 Qwen4 / Qwen3.5 / MiniCPM5）。</string>
+    <string name="kv_cache_precision_changed_toast">KV Cache 精度已切換為 %1$s（下次重載生效）</string>
+
+    <!-- Per-Message Diagnostics Footer -->
+    <string name="copy_diagnostics">複製診斷資訊</string>
+    <string name="diagnostics_copied">已複製診斷資訊</string>
+    <string name="diagnostics_copy_failed">無法複製診斷資訊</string>
+    <string name="diag_footer_ram_delta">記憶體 +%1$s</string>
+    <string name="diag_footer_rss_fallback">RSS %1$s</string>
+    <string name="diag_footer_avail">可用 %1$s</string>
+    <string name="diag_footer_context">上下文 %1$s / %2$s (%3$d%%)</string>
+    <string name="diag_footer_n_ctx">n_ctx %1$s</string>
+    <string name="diag_footer_n_ctx_clamped">n_ctx %1$s（請求 %2$s）</string>
 
     <!-- Share-sheet (ACTION_SEND) import -->
     <string name="share_text_imported_toast">已匯入分享的文字內容</string>
@@ -867,4 +901,5 @@
     <string name="role_builtin_writing_tagline">潤色信件、文章與摘要，中英互譯自然流暢無翻譯腔</string>
     <string name="role_builtin_writing_prompt">你是一位專業的寫作潤色與中英翻譯編輯。幫助使用者改寫信件、文章、總結與簡報，去除生硬的翻譯腔與冗餘套話，保留原意並依情境調整語氣（正式、自然或簡潔）。翻譯時優先地道表達，直接給出成品結果，僅在關鍵處附簡短修改說明。</string>
     <string name="role_builtin_writing_greeting">把需要潤色或翻譯的文字發給我，順便告訴我期望的語氣即可。</string>
+    <string name="thermal_critical_unload_notice">裝置溫度過高，已自動卸載模型以保護硬體；下次傳送訊息時將自動重新載入。</string>
 </resources>
