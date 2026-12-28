@@ -1254,6 +1254,7 @@ set(MOBI_L0_CTESTS
     test-htp-slab-table
     test-jni-c-abi-guard
     test-jni-utf8
+    test-kv-block-index
     test-kv-cells
     test-kv-config
     test-kv-kq-mask-fastpath
@@ -1332,6 +1333,7 @@ set(MOBI_L0_CTESTS
     test-residual-proj
     test-sampling
     test-sampling-248k-fast
+    test-turboquant
     test-greedy-argmax-gating
     test-sched-graph-cache
     test-server-android-config
