@@ -396,7 +396,7 @@ internal class ImageToolCoordinator(
                 val drawMs = SystemClock.elapsedRealtime() - startNs
                 finishImageResult(
                     work, resultId, outFile.absolutePath, request, usedSeed, drawMs,
-                    beforeAiId = null, isReseed = requestOverride != null,
+                    requestedByModel = false, isReseed = requestOverride != null,
                 )
             } catch (e: CancellationException) {
                 // Selecting another model during preparation invalidates this
@@ -526,7 +526,7 @@ internal class ImageToolCoordinator(
      * it so the picture comes first and the model's sentence lands underneath,
      * which is the order people read a generated picture in.
      */
-    private fun addImageResultPlaceholder(
+    internal fun addImageResultPlaceholder(
         request: ImageRequest,
         requestedByModel: Boolean,
         beforeId: Long? = null,
@@ -569,7 +569,8 @@ internal class ImageToolCoordinator(
         request: ImageRequest,
         seed: Long,
         elapsedMs: Long,
-        beforeAiId: Long?,
+        requestedByModel: Boolean,
+        beforeAiId: Long? = null,
         isReseed: Boolean = false,
     ) {
         if (!owns(work)) return
@@ -579,7 +580,9 @@ internal class ImageToolCoordinator(
         if (index >= 0 && messages[index] !is ChatMessage.ImageResult) return
         // Build both paths from the same request. A detached host no longer
         // has a placeholder, and preview frames must stay off disk.
-        val result = request.imageResult(id, requestedByModel = beforeAiId != null).copy(
+        // The assistant reply can be absent after recreation. Its optional placement
+        // anchor does not determine whether the model requested the picture.
+        val result = request.imageResult(id, requestedByModel).copy(
             pngPath = pngPath,
             paramsText = ImageOutput.paramsText(
                 appCtx, request.width, request.height, request.steps, request.cfg, seed
@@ -767,7 +770,10 @@ internal class ImageToolCoordinator(
                 releaseToolImageContextIfAllowed(imageEngine, forceEvenIfApiRunning = false)
                 return false
             }
-            finishImageResult(work, resultId, outFile.absolutePath, request, usedSeed, drawMs, beforeAiId = aiMsgId)
+            finishImageResult(
+                work, resultId, outFile.absolutePath, request, usedSeed, drawMs,
+                requestedByModel = true, beforeAiId = aiMsgId,
+            )
             releaseToolImageContextIfAllowed(imageEngine, forceEvenIfApiRunning = false)
             return true
         }
@@ -785,7 +791,10 @@ internal class ImageToolCoordinator(
             releaseToolImageContextIfAllowed(imageEngine, forceEvenIfApiRunning = false)
             return false
         }
-        finishImageResult(work, resultId, outFile.absolutePath, request, usedSeed, drawMs, beforeAiId = aiMsgId)
+        finishImageResult(
+            work, resultId, outFile.absolutePath, request, usedSeed, drawMs,
+            requestedByModel = true, beforeAiId = aiMsgId,
+        )
         if (!canUpdateUi(work)) {
             releaseToolImageContextIfAllowed(imageEngine, forceEvenIfApiRunning = false)
             return true
