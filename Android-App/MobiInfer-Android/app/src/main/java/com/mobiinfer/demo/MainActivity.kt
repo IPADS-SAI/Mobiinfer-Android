@@ -1807,8 +1807,9 @@ class MainActivity : AppCompatActivity() {
             btnDocument.isEnabled = false
             clearAttachedDocument()
             clearStagedImage()
-            etInput.setHint(R.string.image_prompt_hint)
-            etInput.contentDescription = getString(R.string.image_prompt_hint)
+            val hint = if (model.isH3Video) R.string.h3_video_main_hint else R.string.image_prompt_hint
+            etInput.setHint(hint)
+            etInput.contentDescription = getString(hint)
         } else {
             btnDocument.visibility = View.VISIBLE
             btnDocument.isEnabled = etInput.isEnabled
@@ -1874,6 +1875,16 @@ class MainActivity : AppCompatActivity() {
         }
         val selected = LlamaEngine.getSelectedModel(applicationContext)
         val rawInput = etInput.text?.toString().orEmpty()
+        if (selected.isH3Video) {
+            // H3 uses its own video+audio generator screen (the imagegen video API).
+            startActivity(
+                Intent(this, H3VideoActivity::class.java)
+                    .putExtra(H3VideoActivity.EXTRA_MODEL_ID, selected.id)
+                    .putExtra(H3VideoActivity.EXTRA_PROMPT, rawInput.trim())
+            )
+            etInput.setText("")
+            return
+        }
         val currentDoc = documentAttachmentCoordinator.attachedDocument
         val imageMode = selected.isImage && isImageMode()
         val defaultDocQuestion = getString(R.string.doc_default_question)

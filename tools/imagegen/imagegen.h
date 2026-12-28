@@ -77,6 +77,13 @@ struct imagegen_params {
     // imagegen_step_cb, always with stage IMAGEGEN_STAGE_LOADING. Optional.
     imagegen_step_cb on_load_step;
     void * on_load_step_user_data;
+
+    // Appended for video models (MiniMax-H3). Existing image callers leave NULL.
+    const char * audio_vae_path;        // optional audio VAE (e.g. minimax_h3_audio_vae_fp32.safetensors)
+    const char * llm_vision_path;       // optional vision projector (e.g. mmproj-Qwen3VL-4B-Instruct-F16.gguf)
+    const char * weights_override_path; // optional full-weight override / adapter file (pi-H3 adapter)
+    const char * max_vram;              // optional per-device GiB budget for managed weights/buffers (H3 on 12GB phones)
+    bool disable_prefetch;              // disable async next-segment prefetch (required by MIUI DMA-BUF limits for H3)
 };
 
 // sample_pass counts sampling batches inside one generate_image() call (a
@@ -227,6 +234,59 @@ IMAGEGEN_API bool imagegen_generate(struct imagegen_ctx * ctx,
 
 // Returns the detected model version name, or "Unknown".
 IMAGEGEN_API const char * imagegen_model_version(const struct imagegen_ctx * ctx);
+
+// ---------------------------------------------------------------------------
+// Video generation (MiniMax-H3 / MiniMax-H3 pi-H3 adapters)
+// ---------------------------------------------------------------------------
+
+struct imagegen_lora {
+    const char * path;
+    float weight;
+};
+
+struct imagegen_video_gen_params {
+    const char * prompt;
+    int width;                 // <=0 -> 512
+    int height;                // <=0 -> 288
+    int frames;                // total frames, e.g. 56 for 2s at 24fps (17k+5 grid)
+    int fps;                   // <=0 -> 24
+    int steps;                 // <=0 -> model default
+    float cfg_scale;           // <=0 -> model default
+    float flow_shift;          // <=0 -> model default
+    int64_t seed;              // <0 -> random 32-bit
+    const float * sigmas;      // optional custom sigma schedule (count includes terminal 0)
+    int sigmas_count;
+    bool vae_tiling;
+    bool temporal_tiling;
+    int vae_tile_size;         // <=0 -> sdcpp default (256 px); square tile size in pixels
+    int vae_tile_width;        // <=0 -> vae_tile_size
+    int vae_tile_height;       // <=0 -> vae_tile_size
+    float vae_tile_overlap;    // <=0 -> 0.5 (sdcpp CLI default); spatial tile overlap factor
+    const char * extra_tiling_args; // e.g. "temporal_tile_frames=4,temporal_tile_overlap=1"
+    const struct imagegen_lora * loras; // optional LoRA adapters (path + weight)
+    int lora_count;
+
+    imagegen_step_cb on_step;
+    void * on_step_user_data;
+};
+
+struct imagegen_video_result {
+    int width;
+    int height;
+    int frames;
+    unsigned char * rgb;       // frames * width * height * 3, frame-major RGB24
+    float * pcm;               // interleaved samples
+    uint32_t sample_rate;
+    uint32_t channels;
+    uint64_t sample_count;     // samples per channel
+    int64_t seed;              // actual seed used when params.seed < 0
+};
+
+IMAGEGEN_API bool imagegen_generate_video(struct imagegen_ctx * ctx,
+                                          const struct imagegen_video_gen_params * params,
+                                          struct imagegen_video_result * result,
+                                          const char ** err);
+IMAGEGEN_API void imagegen_free_video_result(struct imagegen_video_result * result);
 
 #ifdef __cplusplus
 }

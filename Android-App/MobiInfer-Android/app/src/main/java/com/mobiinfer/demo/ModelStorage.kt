@@ -243,7 +243,19 @@ object ModelStorage {
         imageExtraPath(context, model, 1)
 
     fun imageTokenizerPath(context: Context, model: ModelInfo): String? =
-        imageExtraPath(context, model, 2)
+        imageExtraPath(context, model, 2)?.takeIf { it.endsWith(".json", ignoreCase = true) }
+
+    /** MiniMax-H3 audio VAE (explicit name; not part of positional image slots). */
+    fun imageAudioVaePath(context: Context, model: ModelInfo): String? =
+        model.audioVaeFileName?.let { extraFilePath(context, it).absolutePath }
+
+    /** MiniMax-H3 Qwen3-VL vision projector. */
+    fun imageLlmVisionPath(context: Context, model: ModelInfo): String? =
+        model.llmVisionFileName?.let { extraFilePath(context, it).absolutePath }
+
+    /** MiniMax-H3 pi-H3 adapter full-weight override file. */
+    fun imageWeightsOverridePath(context: Context, model: ModelInfo): String? =
+        model.weightsOverrideFileName?.let { extraFilePath(context, it).absolutePath }
 
     /** Optional LLaDA-Image connectors bundle (extraFiles index 3). */
     fun imageConnectorsPath(context: Context, model: ModelInfo): String? =
@@ -251,7 +263,7 @@ object ModelStorage {
 
     /** Optional external MoE expert manifest (extraFiles index 4). */
     fun imageMoeManifestPath(context: Context, model: ModelInfo): String? =
-        imageExtraPath(context, model, 4)
+        imageExtraPath(context, model, 4)?.takeIf { it.endsWith(".json", ignoreCase = true) }
 
     private fun imageExtraPath(context: Context, model: ModelInfo, index: Int): String? {
         val name = model.extraFiles.getOrNull(index) ?: return null

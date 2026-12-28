@@ -1,0 +1,77 @@
+diff --git a/src/core/ggml_extend.cpp b/src/core/ggml_extend.cpp
+index bd5f6f6..d4565a9 100644
+--- a/src/core/ggml_extend.cpp
++++ b/src/core/ggml_extend.cpp
+@@ -233,7 +233,10 @@ ggml_tensor* ggml_ext_linear(ggml_context* ctx,
+         }
+     }
+     if (scale != 1.f) {
+-        x = ggml_ext_scale(ctx, x, 1.f / scale);
++        // The scaled matmul output is a fresh tensor owned by this linear, so
++        // scaling it in place saves one full activation buffer per call (large
++        // for MiniMax-H3 fc1/fc2 and its LoRA branches).
++        x = ggml_ext_scale(ctx, x, 1.f / scale, true);
+     }
+     if (b != nullptr) {
+         x = ggml_add_inplace(ctx, x, b);
+diff --git a/src/model/diffusion/minimax_h3.hpp b/src/model/diffusion/minimax_h3.hpp
+index b6c862c..65e2938 100644
+--- a/src/model/diffusion/minimax_h3.hpp
++++ b/src/model/diffusion/minimax_h3.hpp
+@@ -147,9 +147,20 @@ namespace MiniMaxH3 {
+         }
+ 
+         ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) override {
+-            auto fc1 = std::dynamic_pointer_cast<Linear>(blocks["fc1"]);
+-            auto fc2 = std::dynamic_pointer_cast<Linear>(blocks["fc2"]);
+-            auto uv  = ggml_ext_chunk(ctx->ggml_ctx, fc1->forward(ctx, x), 2, 0);
++            auto fc1     = std::dynamic_pointer_cast<Linear>(blocks["fc1"]);
++            auto fc2     = std::dynamic_pointer_cast<Linear>(blocks["fc2"]);
++            auto fc1_out = fc1->forward(ctx, x);
++            // The H3 MLP is SwiGLU(gate = first half, up = second half).
++            // A fused GLU keeps only one f32 activation instead of separate
++            // silu and mul tensors; on HTP this cuts the per-block peak
++            // compute buffer enough to fit longer clips into 4 GB.
++            if (fc1_out->type == GGML_TYPE_F32 && ggml_is_contiguous_1(fc1_out)) {
++                auto fused = ggml_swiglu(ctx->ggml_ctx, fc1_out);
++                if (ggml_backend_supports_op(ctx->backend, fused)) {
++                    return fc2->forward(ctx, fused);
++                }
++            }
++            auto uv = ggml_ext_chunk(ctx->ggml_ctx, fc1_out, 2, 0);
+             return fc2->forward(ctx, ggml_mul(ctx->ggml_ctx,
+                                               ggml_silu(ctx->ggml_ctx, uv[0]),
+                                               uv[1]));
+@@ -400,6 +411,7 @@ namespace MiniMaxH3 {
+ 
+     struct TransformerBlock : public GGMLBlock {
+         Config config;
++        int64_t block_index = -1;
+ 
+         explicit TransformerBlock(const Config& config)
+             : config(config) {
+@@ -447,6 +459,16 @@ namespace MiniMaxH3 {
+                                              segments,
+                                              config.hidden_size,
+                                              2);
++            // The long-clip activation peak sits inside a block (SwiGLU +
++            // residual modulation + LoRA projections). Splitting every block
++            // after attention on HTP cuts the peak compute buffer from ~3.0 GB
++            // at 141f to ~1.9 GB at 158f, which lets 512x288 158f fit into the
++            // 4 GB HTP budget with only a small (~2%) sampling overhead.
++            if (sd_backend_is(ctx->backend, "HTP") && block_index >= 0) {
++                sd::ggml_graph_cut::mark_graph_cut(x,
++                                                   "minimax_h3.blocks." + std::to_string(block_index) + ".mid",
++                                                   "hidden_states");
++            }
+             h      = modulate_segments(ctx->ggml_ctx,
+                                        norm2->forward(ctx, x),
+                                        mods,
+@@ -706,6 +728,7 @@ namespace MiniMaxH3 {
+             auto pe    = build_rope(ctx, position_ids);
+             for (int64_t i = 0; i < config.num_layers; ++i) {
+                 auto block = std::dynamic_pointer_cast<TransformerBlock>(blocks["blocks." + std::to_string(i)]);
++                block->block_index = i;
+                 h          = block->forward(ctx, h, t_emb, segments, pe);
+                 sd::ggml_graph_cut::mark_graph_cut(h,
+                                                    "minimax_h3.blocks." + std::to_string(i),

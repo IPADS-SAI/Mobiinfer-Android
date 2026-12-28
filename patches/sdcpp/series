@@ -15,3 +15,8 @@
 99-hexagon-moss-v81-fusions.patch
 100-wan-vae-single-frame-2d-conv.patch
 101-hexagon-unsupported-revision.patch
+102-minimax-h3-4b-clipproj-overlay.patch
+103-minimax-h3-video-release-te.patch
+104-minimax-h3-htp-out-proj-rescale.patch
+105-minimax-h3-vae-runner-reset.patch
+106-minimax-h3-htp-block-memory.patch

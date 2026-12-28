@@ -764,6 +764,19 @@ IMAGEGEN_API struct imagegen_ctx * imagegen_init_v2(const struct imagegen_params
                 moe->embeddings_connectors_path[0] != '\0') {
                 sp.embeddings_connectors_path = moe->embeddings_connectors_path;
             }
+            if (params->audio_vae_path != nullptr && params->audio_vae_path[0] != '\0') {
+                sp.audio_vae_path = params->audio_vae_path;
+            }
+            if (params->llm_vision_path != nullptr && params->llm_vision_path[0] != '\0') {
+                sp.llm_vision_path = params->llm_vision_path;
+            }
+            if (params->weights_override_path != nullptr && params->weights_override_path[0] != '\0') {
+                sp.weights_override_path = params->weights_override_path;
+            }
+            if (params->max_vram != nullptr && params->max_vram[0] != '\0') {
+                sp.max_vram = params->max_vram;
+            }
+            sp.disable_prefetch = params->disable_prefetch;
 
             if (params->n_threads > 0) {
                 sp.n_threads = params->n_threads;
@@ -902,6 +915,179 @@ IMAGEGEN_API void imagegen_free(imagegen_ctx * ctx) {
             delete ctx;
         },
         [](const char * msg) { imagegen_trace("imagegen_free exception: %s", msg); });
+}
+
+IMAGEGEN_API void imagegen_free_video_result(struct imagegen_video_result * result) {
+    if (result == nullptr) {
+        return;
+    }
+    free(result->rgb);
+    free(result->pcm);
+    *result = {};
+}
+
+IMAGEGEN_API bool imagegen_generate_video(struct imagegen_ctx * ctx,
+                                          const struct imagegen_video_gen_params * params,
+                                          struct imagegen_video_result * result,
+                                          const char ** err) {
+    if (err != nullptr) {
+        *err = nullptr;
+    }
+    if (result != nullptr) {
+        *result = {};
+    }
+    if (ctx == nullptr || ctx->sd == nullptr || params == nullptr || result == nullptr) {
+        if (err != nullptr) { *err = "invalid arguments"; }
+        return false;
+    }
+
+    sd_vid_gen_params_t gp;
+    sd_vid_gen_params_init(&gp);
+
+    gp.prompt       = params->prompt != nullptr ? params->prompt : "";
+    gp.width        = params->width > 0 ? params->width : 512;
+    gp.height       = params->height > 0 ? params->height : 288;
+    gp.video_frames = params->frames > 0 ? params->frames : 56;
+    gp.fps          = params->fps > 0 ? params->fps : 24;
+    int64_t seed    = params->seed;
+    if (seed < 0) {
+        std::random_device rd;
+        seed = static_cast<int64_t>(rd() & 0x7fffffffULL);
+    }
+    seed &= 0xffffffffLL;
+    gp.seed = seed;
+    const int64_t chosen_seed = seed;
+
+    if (params->steps > 0) {
+        gp.sample_params.sample_steps = params->steps;
+    }
+    if (params->cfg_scale > 0.0f) {
+        gp.sample_params.guidance.txt_cfg = params->cfg_scale;
+    }
+    if (params->flow_shift > 0.0f) {
+        gp.sample_params.flow_shift = params->flow_shift;
+    }
+    if (params->sigmas != nullptr && params->sigmas_count > 0) {
+        gp.sample_params.custom_sigmas       = const_cast<float *>(params->sigmas);
+        gp.sample_params.custom_sigmas_count = params->sigmas_count;
+    }
+    if (params->vae_tiling || params->temporal_tiling) {
+        gp.vae_tiling_params.enabled         = true;
+        gp.vae_tiling_params.temporal_tiling = params->temporal_tiling;
+        // Keep the sd_cli/sd_tiling_params_t default overlap (0.5) unless
+        // the caller asks for a different value.
+        gp.vae_tiling_params.target_overlap =
+            params->vae_tile_overlap > 0.0f ? params->vae_tile_overlap : 0.5f;
+        if (params->vae_tile_size > 0) {
+            gp.vae_tiling_params.tile_size_w = params->vae_tile_size;
+            gp.vae_tiling_params.tile_size_h = params->vae_tile_size;
+        }
+        if (params->vae_tile_width > 0) {
+            gp.vae_tiling_params.tile_size_w = params->vae_tile_width;
+        }
+        if (params->vae_tile_height > 0) {
+            gp.vae_tiling_params.tile_size_h = params->vae_tile_height;
+        }
+        gp.vae_tiling_params.extra_tiling_args = params->extra_tiling_args;
+    }
+
+    std::vector<sd_lora_t> loras;
+    if (params->loras != nullptr && params->lora_count > 0) {
+        loras.reserve(static_cast<size_t>(params->lora_count));
+        for (int i = 0; i < params->lora_count; ++i) {
+            const imagegen_lora & l = params->loras[i];
+            if (l.path == nullptr || l.path[0] == '\0') {
+                continue;
+            }
+            sd_lora_t entry{};
+            entry.is_high_noise = false;
+            entry.multiplier    = l.weight > 0.0f ? l.weight : 1.0f;
+            entry.path          = l.path;
+            loras.push_back(entry);
+        }
+    }
+    if (!loras.empty()) {
+        gp.loras      = loras.data();
+        gp.lora_count = static_cast<uint32_t>(loras.size());
+    }
+
+    // Video callbacks are not wired into the image preview/step path in v1.
+    // Generate synchronously and report only failures.
+    sd_progress_mark_uploading(false);
+    sd_video_generation_result_t * res = nullptr;
+    const bool generated = generate_video(ctx->sd, &gp, &res);
+    if (!generated || res == nullptr || res->frames == nullptr || res->frame_count <= 0) {
+        if (res != nullptr) {
+            free_sd_video_generation_result(res);
+        }
+        if (err != nullptr) {
+            *err = "generate_video failed";
+        }
+        return false;
+    }
+
+    const int f  = res->frame_count;
+    const int w  = static_cast<int>(res->frames[0].width);
+    const int h  = static_cast<int>(res->frames[0].height);
+    const size_t frame_bytes = static_cast<size_t>(w) * static_cast<size_t>(h) * 3u;
+    unsigned char * rgb = static_cast<unsigned char *>(malloc(frame_bytes * static_cast<size_t>(f)));
+    if (rgb == nullptr) {
+        free_sd_video_generation_result(res);
+        if (err != nullptr) { *err = "out of memory"; }
+        return false;
+    }
+    for (int i = 0; i < f; ++i) {
+        const sd_image_t & img = res->frames[i];
+        if (img.data == nullptr || static_cast<int>(img.width) != w || static_cast<int>(img.height) != h) {
+            free(rgb);
+            free_sd_video_generation_result(res);
+            if (err != nullptr) { *err = "inconsistent video frames"; }
+            return false;
+        }
+        unsigned char * dst = rgb + frame_bytes * static_cast<size_t>(i);
+        const int comp = img.channel > 0 ? static_cast<int>(img.channel) : 3;
+        if (comp == 3) {
+            memcpy(dst, img.data, frame_bytes);
+        } else {
+            for (size_t p = 0; p < static_cast<size_t>(w) * static_cast<size_t>(h); ++p) {
+                const unsigned char * src = img.data + p * static_cast<size_t>(comp);
+                dst[p * 3 + 0] = src[0];
+                dst[p * 3 + 1] = comp > 1 ? src[1] : src[0];
+                dst[p * 3 + 2] = comp > 2 ? src[2] : src[0];
+            }
+        }
+    }
+
+    float * pcm = nullptr;
+    uint32_t sample_rate = 0;
+    uint32_t channels = 0;
+    uint64_t sample_count = 0;
+    if (res->audio != nullptr && res->audio->data != nullptr && res->audio->sample_count > 0 && res->audio->channels > 0) {
+        sample_rate  = res->audio->sample_rate;
+        channels     = res->audio->channels;
+        sample_count = res->audio->sample_count;
+        const size_t samples = static_cast<size_t>(sample_count) * static_cast<size_t>(channels);
+        pcm = static_cast<float *>(malloc(samples * sizeof(float)));
+        if (pcm == nullptr) {
+            free(rgb);
+            free_sd_video_generation_result(res);
+            if (err != nullptr) { *err = "out of memory"; }
+            return false;
+        }
+        memcpy(pcm, res->audio->data, samples * sizeof(float));
+    }
+
+    free_sd_video_generation_result(res);
+    result->width        = w;
+    result->height       = h;
+    result->frames       = f;
+    result->rgb          = rgb;
+    result->pcm          = pcm;
+    result->sample_rate  = sample_rate;
+    result->channels     = channels;
+    result->sample_count = sample_count;
+    result->seed         = chosen_seed;
+    return true;
 }
 
 IMAGEGEN_API const char * imagegen_model_version(const imagegen_ctx * ctx) {

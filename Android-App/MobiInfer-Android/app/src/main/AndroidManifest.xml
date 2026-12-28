@@ -102,6 +102,15 @@
             android:parentActivityName=".MainActivity"
             android:windowSoftInputMode="adjustResize" />
         <activity
+            android:name=".H3VideoActivity"
+            android:screenOrientation="portrait"
+            android:exported="false"
+            android:resizeableActivity="true"
+            android:configChanges="locale|layoutDirection|orientation|screenSize|screenLayout|smallestScreenSize|density"
+            android:label="@string/h3_video_title"
+            android:parentActivityName=".ModelManagerActivity"
+            android:windowSoftInputMode="adjustResize" />
+        <activity
             android:name=".TtsActivity"
             android:screenOrientation="portrait"
             android:exported="false"
