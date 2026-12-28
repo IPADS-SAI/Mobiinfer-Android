@@ -845,4 +845,5 @@
     <string name="role_builtin_writing_tagline">Feilt an E-Mails, Texten, Zusammenfassungen &amp; natürlichen Übersetzungen</string>
     <string name="role_builtin_writing_prompt">Du bist ein erfahrener Redakteur und Übersetzer. Überarbeite E-Mails, Artikel und Zusammenfassungen klar und stilvoll und liefere natürliche Übersetzungen ohne hölzerne Formulierungen. Bewahre die Absicht des Textes, passe den Ton an den Kontext an und liefere das Ergebnis direkt ohne unnötiges Gerede.</string>
     <string name="role_builtin_writing_greeting">Schick mir deinen Text oder Entwurf und sag mir kurz den gewünschten Ton.</string>
+    <string name="thermal_critical_unload_notice">Gerätetemperatur kritisch. Modell wurde zum Schutz der Hardware entladen und wird bei der nächsten Nachricht automatisch neu geladen.</string>
 </resources>

@@ -18,6 +18,9 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 // Debug APKs may intentionally omit the optional imagegen bundle. Keep
 // linker diagnostics in the cause, not in the UI or API response.
@@ -217,6 +220,38 @@ class ImageEngine private constructor(
         internal fun resetSingletonForTest() {
             synchronized(this) {
                 instance = null
+                lastDestroyLatch.set(null)
+            }
+        }
+
+        private val lastDestroyLatch = AtomicReference<CountDownLatch?>(null)
+
+        /**
+         * Bounded synchronous teardown of an idle [ImageEngine] (or awaiting
+         * an already-in-flight `destroy()`) for `onTaskRemoved`. Never frees
+         * an actively loading/initializing/generating engine to avoid native
+         * UAF, and routes teardown through [DualStackArbitrator.destroyImageEngineAsync]
+         * so the FIFO teardown generation fence is preserved on timeout.
+         */
+        internal fun tearDownIdleForTaskRemovalBounded(timeoutMs: Long): Boolean {
+            val live = getInstanceOrNull()
+            val latch = if (live != null) {
+                if (DualStackArbitrator.isProcessImageBusy()) {
+                    return false
+                }
+                if (!live.isLoaded) {
+                    return true
+                }
+                DualStackArbitrator.destroyImageEngineAsync(live)
+                live.destroyCompleted
+            } else {
+                lastDestroyLatch.get() ?: return true
+            }
+            return try {
+                latch.await(timeoutMs.coerceAtLeast(0L), TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                false
             }
         }
 
@@ -555,6 +590,7 @@ class ImageEngine private constructor(
         isLoaded = false
         loadedSession = null
         _state.value = ImageState.Uninitialized
+        HtpLifecycleDefenseManager.onEngineUnloadedOrDestroyed()
         try {
             Log.i(TAG, "Image engine freed")
         } catch (_: RuntimeException) {
@@ -674,6 +710,7 @@ class ImageEngine private constructor(
             modelVersion = runCatchingNonCancellation { nativeModelVersion() }.getOrDefault("Unknown")
             CriticalLog.log("imagegen", "new_sd_ctx done: $modelVersion")
             _state.value = ImageState.Ready
+            HtpLifecycleDefenseManager.onEngineLoaded()
             Log.i(TAG, "Imagegen ready ($modelVersion)")
             return@withContext true
         } catch (e: kotlinx.coroutines.CancellationException) {
@@ -827,11 +864,13 @@ class ImageEngine private constructor(
      */
     @Volatile
     private var destroyed = false
+    private val destroyCompleted = CountDownLatch(1)
 
     fun destroy() {
         synchronized(Companion) {
             if (destroyed) return
             destroyed = true
+            lastDestroyLatch.set(destroyCompleted)
             imageScope.launch(NonCancellable) {
                 try {
                     freeNative()
@@ -840,6 +879,8 @@ class ImageEngine private constructor(
                     } catch (_: RuntimeException) {
                     }
                 } finally {
+                    destroyCompleted.countDown()
+                    HtpLifecycleDefenseManager.onEngineUnloadedOrDestroyed()
                     imageScope.cancel()
                 }
             }
