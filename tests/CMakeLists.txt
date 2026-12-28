@@ -1261,6 +1261,7 @@ set(MOBI_L0_CTESTS
     test-htp-slab-table
     test-jni-c-abi-guard
     test-jni-utf8
+    test-kv-block-index
     test-kv-cells
     test-kv-config
     test-kv-kq-mask-fastpath
@@ -1360,6 +1361,7 @@ set(MOBI_L0_CTESTS
     test-spec-draft-batch-chunking
     test-spec-io-adaptive
     test-spec-runtime-config
+    test-turboquant
     test-vulkan-pipeline
     test-vulkan-uma
     test-vulkan-uma-async
