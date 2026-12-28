@@ -255,7 +255,7 @@ object ScannedModelRegistry {
         return parent.listFiles().orEmpty().singleOrNull {
             it.isFile && it.name.startsWith("mmproj", true) && it.name.endsWith(".gguf", true) &&
                 ModelStorage.resolveLocalScannedFile(parent, it.name) == it &&
-                readMetadataCached(it)?.architecture.equals("clip", true)
+                isStandaloneCompanion(it, "clip")
         }
     }
 
@@ -264,10 +264,12 @@ object ScannedModelRegistry {
         return "dspark" in lower || "dflash" in lower
     }
 
-    private fun isDraftGguf(file: File): Boolean {
-        if (isDraftFileName(file.name)) return true
-        val arch = readMetadataCached(file)?.architecture?.lowercase(Locale.US)
-        return arch in DRAFT_ARCHITECTURES
+    // The vision projector and the native DFlash draft loader each
+    // accept one file. A name alone does not prove its role or completeness.
+    private fun isStandaloneCompanion(file: File, architecture: String): Boolean {
+        val meta = readMetadataCached(file) ?: return false
+        return meta.architecture == architecture && (meta.splitCount ?: 1) == 1 &&
+            LocalGgufParts.files(file, meta, ::readMetadataCached)?.size == 1
     }
 
     private fun readMetadataCached(file: File): GgufMetadataReader.Metadata? {
@@ -404,7 +406,7 @@ object ScannedModelRegistry {
                 file.name.endsWith(".gguf", ignoreCase = true) &&
                 file.length() > 0L &&
                 ModelStorage.resolveLocalScannedFile(modelDir, file.name) == file &&
-                isDraftGguf(file)
+                isStandaloneCompanion(file, "dflash")
         }.minWithOrNull(
             compareBy<File>(
                 { if (it.name.lowercase(Locale.US).contains("dspark")) 0 else 1 },

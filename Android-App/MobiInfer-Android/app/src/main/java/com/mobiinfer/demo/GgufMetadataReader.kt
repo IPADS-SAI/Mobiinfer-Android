@@ -73,7 +73,7 @@ object GgufMetadataReader {
         }
     }
 
-    internal fun read(input: InputStream): Metadata? {
+    internal fun read(input: InputStream, checkCancelled: () -> Unit = {}): Metadata? {
         if (readByte(input) != MAGIC_0 || readByte(input) != MAGIC_1 ||
             readByte(input) != MAGIC_2 || readByte(input) != MAGIC_3
         ) {
@@ -97,6 +97,7 @@ object GgufMetadataReader {
         var alignment = 32L
 
         for (i in 0 until kvCount) {
+            checkCancelled()
             val keyLen = readUInt64(input)
             if (keyLen <= 0L || keyLen > MAX_KEY_LENGTH) return null
             val key = readStringBytes(input, keyLen.toInt())
@@ -133,7 +134,7 @@ object GgufMetadataReader {
                     val value = readWantedString(input, valueType, 1024L * 1024)
                     supportsThinking = value?.contains("enable_thinking", ignoreCase = true) == true
                 }
-                else -> skipValue(input, valueType)
+                else -> skipValue(input, valueType, checkCancelled)
             }
         }
         return Metadata(
@@ -155,15 +156,67 @@ object GgufMetadataReader {
         val offset: Long get() = source.channel.position() - (count - pos)
     }
 
-    /**
-     * Check the tensor table before publishing a newly imported file. The native
-     * loader validates the exact quantization layout when the model is opened.
-     */
-    internal fun hasTensorData(file: File, checkCancelled: () -> Unit = {}): Boolean {
+    // Values from ggml_blck_size and ggml_type_size. Verify against a host
+    // build with scripts/ci/check-android-gguf-layouts.py after GGML changes.
+    private data class Block(val elements: Int, val bytes: Int)
+    private val blocks = mapOf(
+        0L to Block(1, 4), // F32
+        1L to Block(1, 2), // F16
+        2L to Block(32, 18), // Q4_0
+        3L to Block(32, 20), // Q4_1
+        6L to Block(32, 22), // Q5_0
+        7L to Block(32, 24), // Q5_1
+        8L to Block(32, 34), // Q8_0
+        9L to Block(32, 36), // Q8_1
+        10L to Block(256, 84), // Q2_K
+        11L to Block(256, 110), // Q3_K
+        12L to Block(256, 144), // Q4_K
+        13L to Block(256, 176), // Q5_K
+        14L to Block(256, 210), // Q6_K
+        15L to Block(256, 292), // Q8_K
+        16L to Block(256, 66), // IQ2_XXS
+        17L to Block(256, 74), // IQ2_XS
+        18L to Block(256, 98), // IQ3_XXS
+        19L to Block(256, 50), // IQ1_S
+        20L to Block(32, 18), // IQ4_NL
+        21L to Block(256, 110), // IQ3_S
+        22L to Block(256, 82), // IQ2_S
+        23L to Block(256, 136), // IQ4_XS
+        24L to Block(1, 1), // I8
+        25L to Block(1, 2), // I16
+        26L to Block(1, 4), // I32
+        27L to Block(1, 8), // I64
+        28L to Block(1, 8), // F64
+        29L to Block(256, 56), // IQ1_M
+        30L to Block(1, 2), // BF16
+        34L to Block(256, 54), // TQ1_0
+        35L to Block(256, 66), // TQ2_0
+        39L to Block(32, 17), // MXFP4
+        40L to Block(64, 36), // NVFP4
+        41L to Block(128, 18), // Q1_0
+        42L to Block(64, 18), // Q2_0
+        43L to Block(32, 10), // IQ2_NL
+        44L to Block(32, 14), // IQ3_NL
+        45L to Block(16, 5), // IQ2_NL_G16
+        46L to Block(16, 7), // IQ3_NL_G16
+        47L to Block(16, 11), // IQ5_NL_G16
+        48L to Block(128, 66), // TQ4_0
+        49L to Block(128, 50), // TQ3_0
+    )
+
+    private fun align(offset: Long, alignment: Long) =
+        Math.addExact(offset, alignment - 1) and -alignment
+
+    /** Validate the tensor table without reading or allocating the weights. */
+    internal fun hasTensorData(
+        file: File,
+        checkCancelled: () -> Unit = {},
+        splitNames: MutableSet<String>? = null,
+    ): Boolean {
         val length = file.length()
         return try {
             HeaderStream(FileInputStream(file)).use { input ->
-                val metadata = read(input) ?: return false
+                val metadata = read(input, checkCancelled) ?: return false
                 // gguf-split --no-tensor-first-split can put just metadata
                 // in the first shard. LocalGgufParts verifies the complete set.
                 if (metadata.tensorCount == 0L) {
@@ -171,35 +224,32 @@ object GgufMetadataReader {
                         (metadata.totalTensors ?: 0L) > 0L && input.offset <= length
                 }
                 if (metadata.tensorCount !in 1L..1_000_000L) return false
+                val names = if ((metadata.splitCount ?: 1) > 1 && splitNames != null) splitNames else HashSet()
                 var required = 0L
                 repeat(metadata.tensorCount.toInt()) {
                     checkCancelled()
                     val nameLength = readUInt64(input)
-                    if (nameLength !in 1..MAX_KEY_LENGTH) return false
-                    skipFully(input, nameLength)
+                    if (nameLength !in 1L until 64L) return false // GGML_MAX_NAME
+                    val name = readStringBytes(input, nameLength.toInt())
+                    if ('\u0000' in name || !names.add(name)) return false
                     val dimensions = readUInt32(input)
                     if (dimensions !in 1..4) return false
-                    var elements = 1L
-                    repeat(dimensions.toInt()) {
+                    val rowWidth = readUInt64(input)
+                    if (rowWidth <= 0L) return false
+                    var elements = rowWidth
+                    repeat(dimensions.toInt() - 1) {
                         val size = readUInt64(input)
-                        if (size <= 0L || size > Long.MAX_VALUE / elements) return false
-                        elements *= size
+                        if (size <= 0L) return false
+                        elements = Math.multiplyExact(elements, size)
                     }
-                    val type = readUInt32(input)
-                    // ggml_type values supported by this build (ggml.h).
-                    if (type !in 0L..49L || type in 4L..5L || type in 31L..33L || type in 36L..38L) return false
+                    val block = blocks[readUInt32(input)] ?: return false
+                    if (rowWidth % block.elements != 0L) return false
+                    val bytes = Math.multiplyExact(elements / block.elements, block.bytes.toLong())
                     val offset = readUInt64(input)
-                    if (offset < 0L || offset % metadata.alignment != 0L) return false
-                    val bytes = when (type) {
-                        0L, 26L -> Math.multiplyExact(elements, 4L) // F32, I32
-                        1L, 25L, 30L -> Math.multiplyExact(elements, 2L) // F16, I16, BF16
-                        24L -> elements // I8
-                        27L, 28L -> Math.multiplyExact(elements, 8L) // I64, F64
-                        else -> (elements - 1) / 8 + 1 // lower bound for packed weights
-                    }
-                    required = maxOf(required, Math.addExact(offset, bytes))
+                    if (offset != align(required, metadata.alignment)) return false
+                    required = Math.addExact(offset, bytes)
                 }
-                val dataStart = (input.offset + metadata.alignment - 1) and -metadata.alignment
+                val dataStart = align(input.offset, metadata.alignment)
                 dataStart <= length && required <= length - dataStart
             }
         } catch (_: java.io.IOException) {
@@ -235,7 +285,7 @@ object GgufMetadataReader {
         return readUInt32(input)
     }
 
-    private fun skipValue(input: InputStream, valueType: Int) {
+    private fun skipValue(input: InputStream, valueType: Int, checkCancelled: () -> Unit = {}) {
         when (valueType) {
             TYPE_UINT8, TYPE_INT8, TYPE_BOOL -> skipFully(input, 1L)
             TYPE_UINT16, TYPE_INT16 -> skipFully(input, 2L)
@@ -246,17 +296,18 @@ object GgufMetadataReader {
                 if (len < 0L || len > MAX_SKIP_BYTES) throw EOFException("Invalid GGUF string length")
                 skipFully(input, len)
             }
-            TYPE_ARRAY -> skipArray(input)
+            TYPE_ARRAY -> skipArray(input, checkCancelled)
             else -> throw EOFException("Unknown GGUF value type $valueType")
         }
     }
 
-    private fun skipArray(input: InputStream) {
+    private fun skipArray(input: InputStream, checkCancelled: () -> Unit) {
         val elementType = readUInt32(input).toInt()
         val count = readUInt64(input)
         if (count < 0L || count > MAX_ARRAY_ITEMS) throw EOFException("Invalid GGUF array count")
         if (elementType == TYPE_STRING) {
             for (i in 0 until count) {
+                if (i % 1024 == 0L) checkCancelled()
                 val len = readUInt64(input)
                 if (len < 0L || len > MAX_SKIP_BYTES) throw EOFException("Invalid GGUF string length")
                 skipFully(input, len)

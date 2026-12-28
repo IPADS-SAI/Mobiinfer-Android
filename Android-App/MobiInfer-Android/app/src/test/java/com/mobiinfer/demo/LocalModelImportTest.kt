@@ -199,4 +199,61 @@ class LocalModelImportTest {
         assertTrue(models.none { ModelAdapter.shouldCommitSelectionOnClick(it, ModelRowState.PAUSED) })
         assertTrue(models.all { ModelAdapter.shouldCommitSelectionOnClick(it, ModelRowState.READY) })
     }
+
+    @Test
+    fun validateQuantizedRowWidthsAndExactBlockSizesIncludingHexagonTypes() {
+        val file = temp.newFile("quant.gguf")
+        // Q4_0, Q8_0, Q2_K, Q4_K, IQ2_NL, IQ3_NL_G16 and TQ4_0.
+        for ((type, width, size) in listOf(
+            Triple(2u, 32L, 18), Triple(8u, 32L, 34), Triple(10u, 256L, 84),
+            Triple(12u, 256L, 144), Triple(43u, 32L, 10), Triple(46u, 16L, 7),
+            Triple(48u, 128L, 66),
+        )) {
+            val builder = GgufBuilder().addString("general.architecture", "llama")
+            file.writeBytes(builder.build("w", longArrayOf(width), type, size))
+            assertTrue("type=$type exact block", GgufMetadataReader.hasTensorData(file))
+            file.writeBytes(builder.build("w", longArrayOf(width), type, size - 1))
+            assertFalse("type=$type truncated block", GgufMetadataReader.hasTensorData(file))
+            file.writeBytes(builder.build("w", longArrayOf(1, width), type, size))
+            assertFalse("type=$type wrong row width", GgufMetadataReader.hasTensorData(file))
+        }
+    }
+
+    @Test
+    fun missingQuantizedPayloadAndWrongOffsetsCannotBePublished() {
+        val root = temp.newFolder()
+        val builder = GgufBuilder().addString("general.architecture", "llama")
+        for (bad in listOf(
+            builder.build("w", longArrayOf(32), 2u, 4),
+            builder.build("w", longArrayOf(32), 2u, 50, 32),
+            builder.build("w", longArrayOf(Long.MAX_VALUE, 2)),
+            builder.build("w", longArrayOf(32), 5u, 64),
+        )) {
+            assertThrows(IllegalArgumentException::class.java) { copy(root, entry("x.gguf", bad)) }
+            assertTrue(root.listFiles()!!.isEmpty())
+        }
+    }
+
+    @Test
+    fun metadataOnlyFirstShardRequiresItsCompleteTensorBearingSibling() {
+        val root = temp.newFolder()
+        val first = entry("model-00001-of-00002.gguf",
+            GgufBuilder().addString("general.architecture", "llama").addSplit(0, 2, 1).build())
+        val last = entry("model-00002-of-00002.gguf", GgufBuilder().addSplit(1, 2, 1).build("b"))
+        assertThrows(IllegalArgumentException::class.java) { copy(root, first) }
+        copy(root, first, last)
+        assertEquals(first.path, ScannedModelRegistry.scanRoot(root).single().ggufFileName)
+    }
+
+    @Test
+    fun splitProjectorCannotBeMistakenForAStandaloneCompanion() {
+        val root = temp.newFolder()
+        val clip = GgufBuilder().addString("general.architecture", "clip")
+        assertThrows(IllegalArgumentException::class.java) {
+            copy(root, entry("one.gguf"), entry("mmproj-00001-of-00002.gguf", clip.addSplit(0, 2).build("w")))
+        }
+        assertTrue(root.listFiles()!!.isEmpty())
+        copy(root, entry("one.gguf"), entry("mmproj-one.gguf", gguf("clip")))
+        assertEquals("mmproj-one.gguf", ScannedModelRegistry.scanRoot(root).single().mmprojFileName)
+    }
 }

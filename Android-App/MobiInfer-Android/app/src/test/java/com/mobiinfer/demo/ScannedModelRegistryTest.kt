@@ -502,6 +502,25 @@ class ScannedModelRegistryTest {
         }
     }
 
+    @Test
+    fun unrelatedModelsStayIndependentAndDraftRequiresValidStandaloneMetadata() {
+        val root = Files.createTempDirectory("local-bundle-siblings").toFile()
+        try {
+            writeExpertPack(root, "experts", 1)
+            writeTestGguf(root, "models/dense.gguf", "qwen35moe", "Main")
+            val draft = writeTestGguf(root, "models/dspark-draft.gguf", "llama", "Fake draft")
+            writeTestGguf(root, "other/large.gguf", "llama", "Independent").appendBytes(ByteArray(2048))
+            val models = ScannedModelRegistry.scanRoot(root)
+            val cpu = models.filter { it.isSupportedOn(RuntimeBackend.CPU) }
+            assertEquals(listOf("other/large.gguf"), cpu.map { it.localRelativePath })
+            assertNull(models.single { it.expertsDirectory != null }.draftFileName)
+            draft.writeBytes(GgufBuilder().addString("general.architecture", "dflash").addSplit(0, 2).build("w"))
+            assertNull(ScannedModelRegistry.scanRoot(root).single { it.expertsDirectory != null }.draftFileName)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
     private fun writeTestGguf(
         root: File,
         relative: String,

@@ -21,6 +21,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -40,6 +41,7 @@ internal class ModelImportViewModel(application: Application) : AndroidViewModel
     private var signal = CancellationSignal()
 
     fun inspect(uri: Uri, directory: Boolean) {
+        clear()
         signal = CancellationSignal()
         val documents = ModelImportDocuments(getApplication<Application>().contentResolver, signal)
         runOperation {
@@ -58,9 +60,18 @@ internal class ModelImportViewModel(application: Application) : AndroidViewModel
         val work = currentCoroutineContext()
         val checkCancelled = { work.ensureActive() }
         if (plan.direct == null) {
+            var lastPercent = -1
             LocalModelImport.copy(root, plan, checkCancelled, onProgress = { written ->
                 checkCancelled()
-                state.value = State.Working((written.toDouble() / plan.bytes * 100).toInt())
+                val percent = (written.toDouble() / plan.bytes * 100).toInt()
+                if (percent != lastPercent) {
+                    lastPercent = percent
+                    // Serialize UI state with clear(). A cancelled copy must not
+                    // resurrect its progress dialog or replace a newer import.
+                    viewModelScope.launch(Dispatchers.Main.immediate) {
+                        if (work.isActive) state.value = State.Working(percent)
+                    }
+                }
             })
         } else {
             val file = plan.direct

@@ -56,7 +56,13 @@ internal class GgufBuilder {
         }
     }
 
-    fun build(tensor: String? = null): ByteArray {
+    fun build(
+        tensor: String? = null,
+        shape: LongArray = longArrayOf(1),
+        type: UInt = 0u,
+        bytes: Int = 4,
+        offset: Long = 0L,
+    ): ByteArray {
         val out = ByteArrayOutputStream()
         out.write("GGUF".toByteArray(Charsets.US_ASCII))
         writeUInt32(out, 3u)
@@ -65,12 +71,12 @@ internal class GgufBuilder {
         for (kv in kvs) kv(out)
         if (tensor != null) {
             writeString(out, tensor)
-            writeUInt32(out, 1u)
-            writeUInt64(out, 1L)
-            writeUInt32(out, 0u) // F32
-            writeUInt64(out, 0L)
+            writeUInt32(out, shape.size.toUInt())
+            for (dimension in shape) writeUInt64(out, dimension)
+            writeUInt32(out, type)
+            writeUInt64(out, offset)
             while (out.size() % 32 != 0) out.write(0)
-            writeUInt32(out, 0u)
+            out.write(ByteArray(bytes))
         }
         return out.toByteArray()
     }

@@ -66,6 +66,7 @@ internal object LocalModelImport {
         if (!staging.mkdir()) throw IOException("Cannot create staging directory")
         try {
             val buffer = ByteArray(1024 * 1024)
+            val splitNames = hashSetOf<String>()
             var total = 0L
             for (entry in plan.entries) {
                 checkCancelled()
@@ -89,7 +90,7 @@ internal object LocalModelImport {
                 }
                 if (written != entry.bytes) throw IOException("Incomplete model document")
                 if (file.name.endsWith(".gguf", true)) {
-                    require(GgufMetadataReader.hasTensorData(file, checkCancelled))
+                    require(GgufMetadataReader.hasTensorData(file, checkCancelled, splitNames))
                 }
             }
             checkCancelled()
