@@ -789,6 +789,10 @@ extern "C" {
     LLAMA_API size_t llama_memory_trim(
             llama_memory_t mem);
 
+    // Return total currently allocated backing buffer bytes across all backend buffer types.
+    LLAMA_API size_t llama_memory_size_bytes(
+            llama_memory_t mem);
+
     // Best-effort upfront reservation of physical paged-KV capacity for at least min_cells
     // cells per stream (automatically clamped to each cache's max capacity / SWA window).
     // Allocates the exact page-aligned capacity in a single resize to eliminate repeated O(N^2)
@@ -1111,6 +1115,8 @@ extern "C" {
     // Call once at a request boundary, including prompt-only and cached
     // requests. This resets accounting only, never the active KV contents.
     LLAMA_API void llama_unified_begin_prompt(struct llama_context * ctx);
+    // True only for a context that activated the optional physical window.
+    LLAMA_API bool llama_unified_window_enabled(const struct llama_context * ctx);
 
     // Single-sequence schedulers know the phase even for a singleton prompt
     // or a multi-token speculative verification. Does not affect graph routing.
@@ -1182,6 +1188,11 @@ extern "C" {
     LLAMA_API int32_t llama_moe_chunk_resident_chunks(const struct llama_context * ctx);
     LLAMA_API int64_t llama_moe_pressure_step(struct llama_context * ctx, int32_t low_mb,
                                               int32_t high_mb, int32_t need_mb, int32_t cooldown_ms);
+    // Shrink-only watermark reclaim for conversation reset: when live MemAvailable is below
+    // low_mb, shrinks temporary elastic compute buffers and excess chunk-paging MoE decode
+    // growth slabs (plus excess idle fallback pool entries) while strictly preserving base
+    // windows/chunks, never growing, and never triggering Tier-2 Flash KV offload.
+    LLAMA_API size_t  llama_moe_reclaim_growth(struct llama_context * ctx, int32_t low_mb);
     LLAMA_API bool    llama_moe_progressive_boot_pending(const struct llama_context * ctx);
     LLAMA_API int64_t llama_moe_progressive_boot_step(struct llama_context * ctx,
                                                       int32_t max_chunks, int32_t max_ms);
@@ -1258,6 +1269,15 @@ extern "C" {
     // Preserves LLAMA_KV_OFFLOAD_MODE_STREAMING; returns true if already resident or restored,
     // false if reloading the idle Flash snapshot failed.
     LLAMA_API bool   llama_context_kv_ensure_resident(struct llama_context * ctx);
+    // Restore KV memory from LLAMA_KV_OFFLOAD_MODE_STREAMING back to resident RAM when
+    // streaming is not auto-pinned (e.g. n_ctx <= 128K and LLAMA_KV_STREAMING != 1).
+    // Returns true if already resident, pinned, or successfully restored; false on restore error.
+    LLAMA_API bool   llama_context_kv_restore_streaming_if_unpinned(struct llama_context * ctx);
+    // Hint the pressure-ladder restore path to restore unpinned Flash KV streaming back to
+    // resident RAM before growing MoE slots to 100% (e.g. when a speculative draft model such
+    // as DSpine2/DFlash is disabled under flash-streaming and restoring resident KV recovers
+    // far more decode throughput than reaching 100% MoE capacity).
+    LLAMA_API void   llama_context_set_kv_restore_priority(struct llama_context * ctx, bool prioritize_over_moe);
 
     // Set whether the context outputs embeddings or not
     // TODO: rename to avoid confusion with llama_get_embeddings()

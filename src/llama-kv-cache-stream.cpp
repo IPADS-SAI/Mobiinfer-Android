@@ -266,9 +266,9 @@ size_t llama_kv_cache::enable_flash_streaming(const std::string & backing_path) 
     cfg.unlink_on_open     = true;
     cfg.unlink_on_close    = true;
     // Match interleaved block granularity to fine-grained QSA compression ratios (e.g. Qwen4 r=4):
-    // 64-token blocks (68 KiB) cause 16x read amplification on scattered r=4 QSA gathers and blow
-    // up the 10-layer working set (~238 MiB > 96 MiB LRU -> 0% thrashing); 8-token blocks (8.5 KiB
-    // RAM / 12 KiB aligned on disk) cut read amp 5.7x and fit ~2.2-3x inside the 96 MiB LRU!
+    // 64-token blocks (68 KiB Q8_0 / 52 KiB K8V4 / 36 KiB Q4_0 & TQ4+TQ4 / 32 KiB TQ4+TQ3, all 4 KiB-aligned)
+    // cause 16x read amplification on scattered r=4 QSA gathers; 8-token blocks (12 KiB Q8_0 / 8 KiB K8V4,
+    // Q4_0, TQ4+TQ4 / 4 KiB single-page TQ4+TQ3 on disk) cut read amp and fit cleanly in LRU.
     uint32_t min_qsa_r = 0;
     for (const auto & layer : layers) {
         const uint32_t il = layer.il;
@@ -446,7 +446,12 @@ bool llama_kv_cache::disable_flash_streaming() {
     const uint32_t n_live = get_used_cells_max_p1();
     uint32_t alloc_cells  = get_alloc_size();
     uint32_t restore_pages = n_pages_alloc;
-    if (paged_enabled && alloc_cells == 0) {
+    if (paged_enabled && n_live == 0 && n_pages_alloc > n_pages_min) {
+        // When restoring an empty paged KV cache (e.g. conversation reset), only
+        // allocate the minimal base pages instead of re-allocating peak growth.
+        restore_pages = n_pages_min;
+        alloc_cells   = std::min(kv_size_max, restore_pages * page_size);
+    } else if (paged_enabled && alloc_cells == 0) {
         // Recover cleanly if a prior double-OOM during streaming resize left n_pages_alloc == 0.
         restore_pages = std::max(n_pages_min, (n_live + page_size - 1) / page_size);
         alloc_cells   = std::min(kv_size_max, restore_pages * page_size);
@@ -572,9 +577,16 @@ bool llama_kv_cache::disable_flash_streaming() {
     return true;
 }
 
-uint32_t llama_kv_cache::unified_staging_tokens(uint32_t live, uint32_t qsa_min) {
-    // B1 reads the entire history. B2 splits even a large union into bounded reads.
-    return live > qsa_min ? std::min(live, kMaxQsaGatherTokens) : live;
+uint32_t llama_kv_cache::unified_staging_tokens(uint32_t live, uint32_t qsa_min, uint32_t n_kv) const {
+    if (live <= qsa_min || live <= kMaxQsaGatherTokens) return live;
+    // Only a graph with an indexer_top_k node at every full-attention
+    // layer can split all its reads. Match build_layer_attn and the dense
+    // shortcut in build_qsa_top_k before any graph inputs are published.
+    for (const auto & layer : layers) {
+        const uint32_t ratio = hparams.dsv4_compress_ratios[layer.il];
+        if (!ratio || n_kv <= uint64_t(hparams.indexer_top_k) + ratio - 1) return live;
+    }
+    return kMaxQsaGatherTokens;
 }
 
 size_t llama_kv_cache::unified_bytes(size_t * evictable_qsa, uint32_t staging_tokens) const {
@@ -701,7 +713,7 @@ size_t llama_kv_cache::flash_streaming_qsa_cache_restore_bytes() const {
         qsa_cache_env_disabled || !qsa_cache_pressure_released) {
         return 0;
     }
-    return qsa_cache_default_bytes;
+    return std::min(qsa_window_limit_bytes, qsa_cache_default_bytes);
 }
 
 uint32_t llama_kv_cache::flash_streaming_staging_cap_tokens() const {
@@ -716,8 +728,9 @@ size_t llama_kv_cache::release_flash_qsa_cache() {
         return 0;
     }
     const size_t freed    = flash_streamer->qsa_cache_bytes();
+    const size_t prev_cap = flash_streamer->qsa_cache_capacity_bytes();
     flash_streamer->set_qsa_cache_bytes(0);
-    if (!qsa_cache_env_disabled && qsa_cache_default_bytes > 0) {
+    if (!qsa_cache_env_disabled && (prev_cap > 0 || (qsa_window_limit_bytes != SIZE_MAX && qsa_cache_default_bytes > 0))) {
         qsa_cache_pressure_released = true;
     }
     return freed;
@@ -805,7 +818,7 @@ void llama_kv_cache::stream_begin_ubatch(
         uint32_t          n_live_before,
         const ggml_cgraph * gf,
         uint32_t          ubatch_n_tokens,
-        uint32_t          qsa_min_tokens,
+        bool              qsa_stream_topk,
         const llama_hparams & hp) {
     stream_io_error = false;
     stream_active_n_live_before   = n_live_before;
@@ -838,11 +851,11 @@ void llama_kv_cache::stream_begin_ubatch(
     }
 
     // Mode B2 (QSA Block-Sparse Top-K Gather): active for decode (B=1), speculative verify (B>1),
-    // AND long-context prefill (ubatch>1) whenever live history exceeds qsa_min_tokens and the built
+    // AND long-context prefill (ubatch>1) whenever live history exceeds the configured threshold and the built
     // graph contains "indexer_top_k-<il>" for layer il. Reading only the union of top-k historical
     // cells avoids O(N^2) multi-terabyte dense sweeps across 16K..1M prefill and keeps host staging
     // bounded to <= 34 MiB instead of 2.13 GiB.
-    if (ubatch_n_tokens >= 1 && n_live_before > qsa_min_tokens && gf != nullptr) {
+    if (qsa_stream_topk && gf != nullptr) {
         constexpr const char * kPrefix = "indexer_top_k-";
         constexpr size_t kPrefixLen = 14;
         auto * gf_mut = const_cast<ggml_cgraph *>(gf);

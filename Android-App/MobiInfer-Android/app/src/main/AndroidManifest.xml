@@ -110,6 +110,15 @@
             android:parentActivityName=".MainActivity"
             android:windowSoftInputMode="adjustResize" />
 
+        <activity
+            android:name=".LinuxShellActivity"
+            android:enabled="@bool/linux_shell_available"
+            tools:targetApi="26"
+            android:exported="false"
+            android:label="@string/linux_shell_title"
+            android:parentActivityName=".ModelManagerActivity"
+            android:windowSoftInputMode="adjustResize" />
+
         <!-- Full-screen preview of a generated picture. Local only. -->
         <activity
             android:name=".ImageViewerActivity"
@@ -151,6 +160,21 @@
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Local OpenAI-compatible on-device image generation HTTP API server" />
         </service>
+
+        <service
+            android:name=".HtpLifecycleGuardService"
+            android:exported="false"
+            android:stopWithTask="false" />
+
+        <service
+            android:name=".CapabilityProbeHexagonService"
+            android:process=":probe_htp"
+            android:exported="false" />
+
+        <service
+            android:name=".CapabilityProbeVulkanService"
+            android:process=":probe_vk"
+            android:exported="false" />
 
         <service
             android:name="androidx.appcompat.app.AppLocalesMetadataHolderService"

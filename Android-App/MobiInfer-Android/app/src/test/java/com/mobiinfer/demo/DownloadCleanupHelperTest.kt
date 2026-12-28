@@ -2,6 +2,7 @@ package com.mobiinfer.demo
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assume
 import org.junit.Rule
@@ -142,8 +143,61 @@ class DownloadCleanupHelperTest {
         assertTrue(outsideTarget.exists())
 
         val after = DownloadCleanupHelper.scanIncompleteFiles(roots)
-        assertFalse(after.hasFiles)
+        assertEquals(0, after.entryCount)
         assertEquals(0, after.fileCount)
         assertEquals(0L, after.totalBytes)
+    }
+
+    @Test
+    fun cleansLegacyReadmeEmptyLockAndEmptyDirectories() {
+        val models = tempFolder.newFolder("models")
+        val old = File(models, "mix23")
+        File(old, "experts-htp-tiled/empty").mkdirs()
+        File(old, "README.md").writeBytes(ByteArray(5250))
+        File(old, ".download.lock").createNewFile()
+
+        val residue = checkNotNull(DownloadCleanupHelper.findLegacyModelResidue(models, old.name))
+        assertEquals(DownloadCleanupHelper.IncompleteDownloadStats(2, 5250L, 3), residue.stats)
+        assertEquals(DownloadCleanupHelper.CleanupResult.Cleaned(2, 5250L, 3), residue.delete())
+        assertFalse(old.exists())
+
+        val empty = File(models, "empty").apply { mkdir() }
+        val emptyResidue = checkNotNull(DownloadCleanupHelper.findLegacyModelResidue(models, empty.name))
+        assertEquals(1, emptyResidue.stats.entryCount)
+        assertEquals(1, emptyResidue.delete().deletedDirectories)
+        assertFalse(empty.exists())
+    }
+
+    @Test
+    fun preservesModelDirectoriesWithInstalledWeightsResumableFilesOrUnknownContent() {
+        val models = tempFolder.newFolder("models")
+        val protectedNames = listOf("model.gguf", "layer.bin.tmp", "weights.safetensors.part", "manifest.json", ".download.lock")
+        for ((index, fileName) in protectedNames.withIndex()) {
+            val model = File(models, "model-$index").apply { mkdir() }
+            val payload = File(model, fileName).apply { writeText("keep") }
+            val readme = File(model, "README.md").apply { writeText("documentation") }
+            assertNull(DownloadCleanupHelper.findLegacyModelResidue(models, model.name))
+            assertEquals("keep", payload.readText())
+            assertTrue(readme.exists())
+        }
+    }
+
+    @Test
+    fun preservesDownloadTransactionsAndSymlinkedDirectoryContents() {
+        val models = tempFolder.newFolder("models")
+        val model = File(models, "mix23").apply { mkdir() }
+        val readme = File(model, "README.md").apply { writeText("keep") }
+        val staged = File(models, "downloads/mix23/payload").apply { mkdirs() }
+        val payload = File(staged, "layer.bin.tmp").apply { writeText("resume") }
+        assertNull(DownloadCleanupHelper.findLegacyModelResidue(models, model.name))
+        assertTrue(readme.exists())
+        assertEquals("resume", payload.readText())
+
+        val outside = tempFolder.newFolder("outside")
+        val outsideReadme = File(outside, "README.md").apply { writeText("outside") }
+        val linkedModel = File(models, "linked-model").apply { mkdir() }
+        Files.createSymbolicLink(File(linkedModel, "README.md").toPath(), outsideReadme.toPath())
+        assertNull(DownloadCleanupHelper.findLegacyModelResidue(models, linkedModel.name))
+        assertEquals("outside", outsideReadme.readText())
     }
 }

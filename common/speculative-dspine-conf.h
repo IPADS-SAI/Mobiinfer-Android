@@ -74,7 +74,7 @@ struct common_speculative_dspine_conf_config {
     float    hit_gate_disable             = 0.94f; // LLAMA_DSPINE_CONF_HIT_DISABLE         (auto: hit_rate >= this bypasses cutoff)
     float    hit_gate_enable              = 0.91f; // LLAMA_DSPINE_CONF_HIT_ENABLE          (auto: hit_rate <= this engages cutoff)
     uint32_t hit_gate_min_updates         = 6;     // LLAMA_DSPINE_CONF_HIT_MIN_UPDATES     (auto: warmup updates before enabling on high-residency)
-    float    hit_gate_low_residency_ratio = 0.55f; // LLAMA_DSPINE_CONF_LOW_RESIDENCY_RATIO (auto: window_ratio < this skips warmup)
+    float    hit_gate_low_residency_ratio = 0.39f; // LLAMA_DSPINE_CONF_LOW_RESIDENCY_RATIO (auto: window_ratio < this [~W<100/256] skips warmup)
 
     void effective_hit_gate_thresholds(float & enable_out, float & disable_out) const {
         const float hi = std::isfinite(hit_gate_disable)
@@ -94,7 +94,7 @@ struct common_speculative_dspine_conf_config {
     float effective_low_residency_ratio() const {
         return std::isfinite(hit_gate_low_residency_ratio)
                 ? std::min(1.0f, std::max(0.0f, hit_gate_low_residency_ratio))
-                : 0.55f;
+                : 0.39f;
     }
 };
 
@@ -125,6 +125,21 @@ struct common_speculative_dspine_conf_gate_state {
     // Expert UFS miss penalty is zero, so AUTO mode bypasses conf-cutoff cleanly.
     void on_no_telemetry() {
         reset();
+    }
+
+    // Deterministic static residency decision (used for greedy/seeded requests where
+    // mutable cross-request MoE hit-rate counters must not influence truncation):
+    // engage AUTO conf-cutoff iff static window_ratio = window_width / n_expert is in
+    // [0, effective_low_residency_ratio()), otherwise bypass cleanly.
+    bool set_deterministic_residency(
+            const common_speculative_dspine_conf_config & cfg,
+            float window_ratio) {
+        reset();
+        const float low_res_thr = cfg.effective_low_residency_ratio();
+        active = std::isfinite(window_ratio) &&
+                window_ratio >= 0.0f &&
+                window_ratio < low_res_thr;
+        return active;
     }
 
     // Update hysteresis latch from an observed MoE expert cache hit rate in [0, 1].

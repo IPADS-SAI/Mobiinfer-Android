@@ -4,7 +4,6 @@
 #include "llama-context-config.h"
 #include "llama-physical-frame.h"
 #include "llama-engram.h"
-#include <random>
 #include "llama-unified-reclaim.h"
 
 #include <cmath>
@@ -12,6 +11,7 @@
 #include <cstdio>
 #include <limits>
 #include <map>
+#include <random>
 #include <string>
 
 namespace {
@@ -123,6 +123,16 @@ void test_runtime_config_defaults() {
 }
 
 void test_runtime_config_overrides_and_clamping() {
+    for (auto value : { "", "0", "-1", "failure", "31MiB" }) {
+        CHECK(parse_map({{"LLAMA_UNIFIED_WINDOW_MIB", value}}).unified_window_mib == 0,
+              "an invalid or non-positive budget leaves the window disabled");
+    }
+    CHECK(parse_map({{"LLAMA_UNIFIED_HEADROOM_MIB", "1024"}, {"LLAMA_UNIFIED_VERIFY", "1"}}).unified_window_mib == 0,
+          "headroom and verification alone cannot activate the window");
+    CHECK(parse_map({{"LLAMA_UNIFIED_WINDOW_MIB", "1"}}).unified_window_mib == 1, "minimum window");
+    CHECK(parse_map({{"LLAMA_UNIFIED_WINDOW_MIB", "65536"}}).unified_window_mib == 65536, "maximum window");
+    CHECK(parse_map({{"LLAMA_UNIFIED_WINDOW_MIB", "65537"}}).unified_window_mib == 65536, "window limit");
+
     // Valid overrides
     {
         const auto cfg = parse_map({
@@ -279,6 +289,54 @@ void test_layout_epoch_transitions() {
     }
 }
 
+void test_live_pressure_test_hooks() {
+    std::map<std::string, std::string> live_env;
+    auto lookup = [&](const char * name) -> const char * {
+        if (!name) {
+            return nullptr;
+        }
+        const auto it = live_env.find(name);
+        return it == live_env.end() ? nullptr : it->second.c_str();
+    };
+
+    // Unset leaves outputs untouched and returns false
+    int64_t now_ms = 1234;
+    int64_t avail_kb = 5678;
+    CHECK(!llama_context_runtime_config::try_read_test_now_ms(now_ms, lookup) && now_ms == 1234,
+          "unset LLAMA_MOE_TEST_NOW_MS keeps out unchanged");
+    CHECK(!llama_context_runtime_config::try_read_test_memavail_kb(avail_kb, lookup) && avail_kb == 5678,
+          "unset LLAMA_MOE_TEST_MEMAVAIL_KB keeps out unchanged");
+
+    // Null lookup safely returns false
+    CHECK(!llama_context_runtime_config::try_read_test_now_ms(now_ms, nullptr) && now_ms == 1234,
+          "null lookup for test_now_ms");
+    CHECK(!llama_context_runtime_config::try_read_test_memavail_kb(avail_kb, nullptr) && avail_kb == 5678,
+          "null lookup for test_memavail_kb");
+
+    // Live updates are observed on each call
+    live_env["LLAMA_MOE_TEST_NOW_MS"]      = " 1000 ";
+    live_env["LLAMA_MOE_TEST_MEMAVAIL_KB"] = "500000";
+    CHECK(llama_context_runtime_config::try_read_test_now_ms(now_ms, lookup) && now_ms == 1000,
+          "initial LLAMA_MOE_TEST_NOW_MS parsed");
+    CHECK(llama_context_runtime_config::try_read_test_memavail_kb(avail_kb, lookup) && avail_kb == 500000,
+          "initial LLAMA_MOE_TEST_MEMAVAIL_KB parsed");
+
+    live_env["LLAMA_MOE_TEST_NOW_MS"]      = "6900";
+    live_env["LLAMA_MOE_TEST_MEMAVAIL_KB"] = "4096000";
+    CHECK(llama_context_runtime_config::try_read_test_now_ms(now_ms, lookup) && now_ms == 6900,
+          "mutated LLAMA_MOE_TEST_NOW_MS observed live");
+    CHECK(llama_context_runtime_config::try_read_test_memavail_kb(avail_kb, lookup) && avail_kb == 4096000,
+          "mutated LLAMA_MOE_TEST_MEMAVAIL_KB observed live");
+
+    // Malformed / overflow values rejected without mutating out
+    live_env["LLAMA_MOE_TEST_NOW_MS"]      = "1000ms";
+    live_env["LLAMA_MOE_TEST_MEMAVAIL_KB"] = "999999999999999999999999";
+    CHECK(!llama_context_runtime_config::try_read_test_now_ms(now_ms, lookup) && now_ms == 6900,
+          "malformed LLAMA_MOE_TEST_NOW_MS rejected");
+    CHECK(!llama_context_runtime_config::try_read_test_memavail_kb(avail_kb, lookup) && avail_kb == 4096000,
+          "overflow LLAMA_MOE_TEST_MEMAVAIL_KB rejected");
+}
+
 // Deterministic lifetime stress with an independent byte ownership oracle.
 void test_frame_churn() {
     constexpr size_t unit = 64;
@@ -383,6 +441,27 @@ int main() {
         CHECK(llama_unified::bank_charge(128, 128, 256) == 256, "two native banks");
         CHECK(llama_unified::bank_charge(128, 64, 192) == 256, "partial primary plus secondary");
         CHECK(llama_unified::bank_charge(128, 0, 0) == 128, "single bank fallback");
+        CHECK(llama_unified::bank_charge(128, 64, SIZE_MAX - 1) == SIZE_MAX, "primary charge cannot wrap");
+        quarantined = false;
+        llama_unified::quarantine_bank(quarantined, SIZE_MAX, retained, blocked);
+        CHECK(retained == SIZE_MAX, "quarantine total cannot wrap");
+
+        // One CPU test frame backs both attention and indexer. On a
+        // partial shrink only the indexer releases its slice, so both its
+        // new standalone page and the whole old mapping remain charged.
+        using llama_unified::trim_credit;
+        constexpr size_t frame = 589824, attn = 139264, idx = 34816;
+        constexpr size_t blk_before = 33024, blk_after = 16640;
+        CHECK(trim_credit(frame, blk_before, attn + idx, blk_after) == 432128,
+              "shared frame counted once after both standalone replacements");
+        CHECK(trim_credit(frame, blk_before, frame + idx, blk_after) == 0,
+              "failed attention shrink costs more than the freed blocks");
+        CHECK(trim_credit(frame + idx, blk_after, attn + idx, blk_after) == 450560,
+              "retry uses the actual partially shrunk footprint");
+        CHECK(trim_credit(frame, blk_before, frame + attn + idx, blk_after) == 0,
+              "a quarantined parent cancels the block-only saving");
+        CHECK(trim_credit(attn + idx, blk_after, attn + idx, blk_after) == 0,
+              "repeated trim cannot report another release");
 
         // A 40-layer Qwen4 run can start with 8 chunks per bank, then
         // require 9 after reclaiming Decode chunks. Count late allocations.
@@ -504,6 +583,7 @@ int main() {
     test_runtime_config_defaults();
     test_runtime_config_overrides_and_clamping();
     test_layout_epoch_transitions();
+    test_live_pressure_test_hooks();
 
     std::printf("test-context-runtime-config: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

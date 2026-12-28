@@ -2,6 +2,7 @@ package com.mobiinfer.demo
 
 import com.mobiinfer.demo.diagnostics.ServerRequestDiagnostics
 import com.mobiinfer.demo.imagegen.ImageTool
+import com.mobiinfer.demo.tools.AgentToolsProtocol
 
 /**
  * Reason the last completed generation stopped before emitting an EOS token.
@@ -42,6 +43,18 @@ internal class ServerFirstChatBridge {
     private var systemPrompt: String? = null
     private var toolSchemasJson: String? = null
     private val history: MutableList<LocalServerChatClient.ChatMessage> = mutableListOf()
+    @Volatile
+    private var committedTurnsPresent: Boolean = false
+    @Volatile
+    var lastFoldStats: ContextFolder.FoldStats = ContextFolder.FoldStats.NO_OP
+        private set
+    private var activeCheckpoint: ContextFolder.CompactionCheckpoint? = null
+    private var pendingCheckpoint: ContextFolder.CompactionCheckpoint? = null
+    @Volatile
+    var tokenCalibrationScale: Float = 1.0f
+        private set
+    private var tokenCalibrationSamples: Int = 0
+    private var lastBuiltUnscaledEstTokens: Int = 0
     private val pendingImageDataUris: MutableList<String> = mutableListOf()
     private var nextToolCallSeq: Int = 1
 
@@ -71,7 +84,7 @@ internal class ServerFirstChatBridge {
         pendingImageDataUris.clear()
     }
 
-    fun hasCommittedTurns(): Boolean = history.isNotEmpty()
+    fun hasCommittedTurns(): Boolean = committedTurnsPresent
 
     fun hasAnyImagesInConversation(): Boolean =
         pendingImageDataUris.isNotEmpty() ||
@@ -81,6 +94,13 @@ internal class ServerFirstChatBridge {
         if (clearSystemPrompt) systemPrompt = null
         if (clearToolSchemas) toolSchemasJson = null
         history.clear()
+        committedTurnsPresent = false
+        lastFoldStats = ContextFolder.FoldStats.NO_OP
+        activeCheckpoint = null
+        pendingCheckpoint = null
+        tokenCalibrationScale = 1.0f
+        tokenCalibrationSamples = 0
+        lastBuiltUnscaledEstTokens = 0
         pendingImageDataUris.clear()
     }
 
@@ -90,6 +110,13 @@ internal class ServerFirstChatBridge {
      */
     fun restoreTurns(turns: List<Pair<ChatHistoryTurn, List<ByteArray>>>) {
         history.clear()
+        committedTurnsPresent = false
+        lastFoldStats = ContextFolder.FoldStats.NO_OP
+        activeCheckpoint = null
+        pendingCheckpoint = null
+        tokenCalibrationScale = 1.0f
+        tokenCalibrationSamples = 0
+        lastBuiltUnscaledEstTokens = 0
         pendingImageDataUris.clear()
         for ((turn, images) in turns) {
             when (turn.role) {
@@ -104,6 +131,7 @@ internal class ServerFirstChatBridge {
                 }
             }
         }
+        committedTurnsPresent = history.isNotEmpty()
     }
 
     /**
@@ -157,6 +185,7 @@ internal class ServerFirstChatBridge {
                 history.add(LocalServerChatClient.ChatMessage.Assistant(content = resultText))
             }
         }
+        committedTurnsPresent = history.isNotEmpty()
     }
 
     /**
@@ -185,9 +214,64 @@ internal class ServerFirstChatBridge {
         return out
     }
 
+    internal fun activeCompactionCheckpoint(): ContextFolder.CompactionCheckpoint? = activeCheckpoint
+
+    /**
+     * Updates the per-conversation BPE token scale calibration factor from real
+     * server-reported `prompt_tokens` vs the unscaled heuristic estimate of the
+     * prompt that was just sent. Smoothly adapts to Chinese/code/JSON tokenizer
+     * density so compaction triggers accurately without blind over/under-shooting.
+     */
+    fun recordActualPromptTokens(actualPromptTokens: Int) {
+        val unscaledEst = lastBuiltUnscaledEstTokens
+        if (actualPromptTokens < 128 || unscaledEst < 128) return
+        val observed = (actualPromptTokens.toFloat() / unscaledEst.toFloat()).coerceIn(0.75f, 1.85f)
+        tokenCalibrationScale = if (tokenCalibrationSamples == 0) {
+            observed
+        } else {
+            (tokenCalibrationScale * 0.4f + observed * 0.6f).coerceIn(0.75f, 1.85f)
+        }
+        tokenCalibrationSamples++
+    }
+
+    /**
+     * Pre-flights whether the next turn will trigger a brand-new Stage-2 landmark
+     * compaction (without mutating [history] or pending images), allowing the caller
+     * to run an asynchronous local-LLM abstractive summary strictly when needed.
+     */
+    fun planLandmarkCompaction(
+        userText: String,
+        contextSize: Int,
+        foldingPolicy: ContextCompressionPolicy = ContextCompressionPolicy.DEFAULT,
+        forceCompact: Boolean = false,
+    ): ContextFolder.LandmarkPlan {
+        if (!foldingPolicy.enabled || history.isEmpty() || contextSize <= 0) {
+            return ContextFolder.LandmarkPlan(needsLandmarkCompaction = false)
+        }
+        val previewUser = LocalServerChatClient.ChatMessage.User(
+            text = userText,
+            imageDataUris = pendingImageDataUris.toList(),
+        )
+        return ContextFolder.planLandmarkCompaction(
+            systemPrompt = systemPrompt,
+            history = history,
+            currentUserMessage = previewUser,
+            contextSize = contextSize,
+            policy = foldingPolicy,
+            toolSchemasJson = toolSchemasJson,
+            existingCheckpoint = activeCheckpoint,
+            tokenScaleFactor = tokenCalibrationScale,
+            forceCompact = forceCompact,
+        )
+    }
+
     /**
      * Builds the deterministic [LocalServerChatClient.ChatCompletionRequest] for the
      * next user turn without mutating [history] until [commitTurn] is called.
+     *
+     * When [foldingPolicy] is enabled, applies [ContextFolder.fold] non-destructively
+     * with frozen landmark checkpoints (preserving KV prefix cache across turns) and
+     * real server token calibration while keeping the verbatim transcript in [history].
      */
     fun buildTurnRequest(
         modelId: String,
@@ -196,22 +280,58 @@ internal class ServerFirstChatBridge {
         enableThinking: Boolean,
         temperature: Float,
         consumePendingImages: Boolean = true,
+        contextSize: Int = 0,
+        foldingPolicy: ContextCompressionPolicy = ContextCompressionPolicy.DISABLED,
+        turnSummarizer: ContextFolder.TurnSummarizer? = null,
+        forceCompact: Boolean = false,
+        existingUserMessage: LocalServerChatClient.ChatMessage.User? = null,
     ): Pair<LocalServerChatClient.ChatCompletionRequest, LocalServerChatClient.ChatMessage.User> {
-        val images = if (consumePendingImages) {
-            val copy = pendingImageDataUris.toList()
-            pendingImageDataUris.clear()
-            copy
-        } else {
-            pendingImageDataUris.toList()
+        val userMessage = existingUserMessage ?: run {
+            val images = if (consumePendingImages) {
+                val copy = pendingImageDataUris.toList()
+                pendingImageDataUris.clear()
+                copy
+            } else {
+                pendingImageDataUris.toList()
+            }
+            LocalServerChatClient.ChatMessage.User(
+                text = userText,
+                imageDataUris = images,
+            )
         }
-        val userMessage = LocalServerChatClient.ChatMessage.User(
-            text = userText,
-            imageDataUris = images,
-        )
-        val allMessages = ArrayList<LocalServerChatClient.ChatMessage>(history.size + 2)
-        systemPrompt?.let { allMessages.add(LocalServerChatClient.ChatMessage.System(it)) }
-        allMessages.addAll(history)
-        allMessages.add(userMessage)
+        val allMessages: List<LocalServerChatClient.ChatMessage> = if (foldingPolicy.enabled) {
+            val foldResult = ContextFolder.fold(
+                systemPrompt = systemPrompt,
+                history = history,
+                currentUserMessage = userMessage,
+                contextSize = contextSize,
+                policy = foldingPolicy,
+                summarizer = turnSummarizer,
+                toolSchemasJson = toolSchemasJson,
+                existingCheckpoint = activeCheckpoint,
+                tokenScaleFactor = tokenCalibrationScale,
+                forceCompact = forceCompact,
+            )
+            lastFoldStats = foldResult.stats
+            pendingCheckpoint = foldResult.checkpoint
+            lastBuiltUnscaledEstTokens = foldResult.stats.unscaledFoldedEstTokens
+            foldResult.messages
+        } else {
+            lastFoldStats = ContextFolder.FoldStats.NO_OP
+            pendingCheckpoint = null
+            val raw = ArrayList<LocalServerChatClient.ChatMessage>(history.size + 2).apply {
+                systemPrompt?.let { add(LocalServerChatClient.ChatMessage.System(it)) }
+                addAll(history)
+                add(userMessage)
+            }
+            val toolOverhead = if (toolSchemasJson.isNullOrBlank()) {
+                0
+            } else {
+                ContextFolder.estimateMessageTokens(LocalServerChatClient.ChatMessage.System(toolSchemasJson!!)) + 24
+            }
+            lastBuiltUnscaledEstTokens = ContextFolder.estimateMessagesTokens(raw) + toolOverhead
+            raw
+        }
 
         val request = LocalServerChatClient.ChatCompletionRequest(
             model = modelId,
@@ -239,8 +359,14 @@ internal class ServerFirstChatBridge {
     ) {
         val cleanContent = stripThinkBlock(assistantContent)
         if (cleanContent.isEmpty() && toolCalls.isEmpty()) {
+            pendingCheckpoint = null
             return
         }
+        val candidateCheckpoint = pendingCheckpoint
+        if (candidateCheckpoint != null && candidateCheckpoint.coveredHistoryCount in 1..history.size) {
+            activeCheckpoint = candidateCheckpoint
+        }
+        pendingCheckpoint = null
         history.add(userMessage)
         history.add(
             LocalServerChatClient.ChatMessage.Assistant(
@@ -248,6 +374,7 @@ internal class ServerFirstChatBridge {
                 toolCalls = toolCalls,
             )
         )
+        committedTurnsPresent = true
     }
 
     /**
@@ -287,10 +414,15 @@ internal class ServerFirstChatBridge {
                 reasoningClosed = true
                 sb.append("\n</think>\n")
             }
-            if (toolCalls.isNotEmpty() && !rawContent.contains(ImageTool.OPEN)) {
-                for (tc in toolCalls) {
-                    if (sb.isNotEmpty() && sb.last() != '\n') sb.append('\n')
-                    sb.append(formatToolCallTag(tc))
+            if (toolCalls.isNotEmpty()) {
+                val contentStr = rawContent.toString()
+                val hasValidParsedToolCall = ImageTool.parse(contentStr) != null ||
+                    AgentToolsProtocol.parseAgentToolCalls(contentStr).isNotEmpty()
+                if (!hasValidParsedToolCall) {
+                    for (tc in toolCalls) {
+                        if (sb.isNotEmpty() && sb.last() != '\n') sb.append('\n')
+                        sb.append(formatToolCallTag(tc))
+                    }
                 }
             }
             return sb.toString()

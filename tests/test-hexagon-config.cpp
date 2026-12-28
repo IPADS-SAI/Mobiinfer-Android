@@ -2,9 +2,12 @@
 // (ggml/src/ggml-hexagon/ggml-hexagon-config.{h,cpp}).
 
 #include "ggml-hexagon-config.h"
+#include "ggml-hexagon-skel.h"
+#include "ggml-backend.h"
 
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -87,6 +90,38 @@ void test_arch_defaults() {
     CHECK(s81.find('\n') == std::string::npos, "summary is strictly single-line");
 }
 
+bool set_vulkan_disabled_env(bool disabled) {
+#if defined(_WIN32)
+    return _putenv_s("GGML_DISABLE_VULKAN", disabled ? "1" : "") == 0;
+#else
+    return disabled ? setenv("GGML_DISABLE_VULKAN", "", 1) == 0
+                    : unsetenv("GGML_DISABLE_VULKAN") == 0;
+#endif
+}
+
+void test_vulkan_loading_guards(const char * probe_path) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    CHECK(fs::exists(probe_path, ec) && !ec,
+          "the loadable Vulkan-shaped test backend exists at %s", probe_path);
+    if (ec || !fs::exists(probe_path)) {
+        return;
+    }
+
+    CHECK(set_vulkan_disabled_env(false), "clear GGML_DISABLE_VULKAN");
+    const auto loaded = ggml_backend_load(probe_path);
+    CHECK(loaded != nullptr,
+          "without GGML_DISABLE_VULKAN a real Vulkan-shaped library is attempted");
+    if (loaded != nullptr) {
+        ggml_backend_unload(loaded);
+    }
+
+    CHECK(set_vulkan_disabled_env(true), "set GGML_DISABLE_VULKAN");
+    CHECK(ggml_backend_load(probe_path) == nullptr,
+          "GGML_DISABLE_VULKAN skips a real Vulkan-shaped shared object");
+    CHECK(set_vulkan_disabled_env(false), "clear GGML_DISABLE_VULKAN after test");
+}
+
 void test_arch_override_parsing() {
     auto check_arch = [](const char * raw, int expect_arch, bool expect_override, bool expect_warn) {
         EnvMap env;
@@ -107,6 +142,38 @@ void test_arch_override_parsing() {
     check_arch("v",     0, false, true);
     check_arch("abc",   0, false, true);
     check_arch("81x",   0, false, true);
+}
+
+void test_arch_probe_policy() {
+    auto check = [](int raw, std::optional<int> requested, int expected, bool android = true) {
+        int probes = 0;
+        const int arch = ggml_hexagon_resolve_arch(android, requested, [&]() {
+            ++probes;
+            return raw;
+        });
+        CHECK(arch == expected, "raw=%d requested=%d android=%d -> v%d (got v%d)",
+              raw, requested.value_or(0), (int) android, expected, arch);
+        CHECK(probes == (android || !requested ? 1 : 0), "probe count=%d (android=%d)", probes, (int) android);
+    };
+
+    for (int raw : { 0, 68, 69, 72 }) {
+        check(raw, std::nullopt, 0);
+        check(raw, 73, 0);
+        check(raw, std::nullopt, 0, false);
+    }
+    for (int raw : { 73, 75, 79, 81, 85 }) {
+        check(raw, std::nullopt, raw);
+        check(raw, raw, raw);
+    }
+    check(81, 79, 79);
+    check(81, 69, 0);
+    check(73, 75, 0);
+    check(87, std::nullopt, 85);
+    check(0, 81, 81, false);
+
+    const int arch = ggml_hexagon_resolve_arch(true, std::nullopt, []() { return 85; });
+    CHECK(ggml_hexagon_select_skel_arch(arch, { 79, 81 }) == 81, "fall back to an older packaged skel");
+    CHECK(ggml_hexagon_select_skel_arch(73, { 79, 81 }) == 73, "do not force a newer packaged skel");
 }
 
 void test_valid_overrides() {
@@ -445,7 +512,12 @@ void test_fault_injection_env_parsing() {
 
 int main() {
     test_arch_defaults();
+    test_vulkan_loading_guards(TEST_VULKAN_PROBE_PATH);
+#ifdef TEST_VULKAN_PROBE_LINK
+    test_vulkan_loading_guards(TEST_VULKAN_PROBE_LINK);
+#endif
     test_arch_override_parsing();
+    test_arch_probe_policy();
     test_valid_overrides();
     test_invalid_clamping_and_deprecation();
     test_devices_and_profile_parsing();

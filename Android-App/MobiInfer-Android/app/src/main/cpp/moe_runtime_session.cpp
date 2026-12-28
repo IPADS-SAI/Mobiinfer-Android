@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <fstream>
 #include <iterator>
@@ -115,6 +116,30 @@ bool MoeRuntime::setImageTokenLimits(int min_tokens, int max_tokens) {
 
     LOGi("MoE runtime: image token limits stored for next start (%d..%d)", eff_min, eff_max);
     return true;
+}
+
+std::string MoeRuntime::chatTemplate() const {
+    if (!impl || !impl->server || !impl->worker.joinable() || !impl->server->get_llama_context()) {
+        return {};
+    }
+    const auto meta = impl->server->get_meta();
+    if (meta.chat_params.tmpls) {
+        std::string src = common_chat_templates_source(meta.chat_params.tmpls.get(), "tool_use");
+        if (src.empty()) {
+            src = common_chat_templates_source(meta.chat_params.tmpls.get());
+        }
+        if (!src.empty()) {
+            return src;
+        }
+    }
+    llama_context * ctx = impl->server->get_llama_context();
+    if (ctx) {
+        const char * raw = llama_model_chat_template(llama_get_model(ctx), /*name=*/nullptr);
+        if (raw != nullptr) {
+            return std::string(raw);
+        }
+    }
+    return {};
 }
 
 void MoeRuntime::setSystemPrompt(const std::string & text) {
@@ -506,15 +531,73 @@ void MoeRuntime::cancel() {
 
 void MoeRuntime::reset() {
     cancel();
-    impl->messages.clear();
-    impl->files.clear();
-    impl->pending_media.clear();
-    // SLOT_ERASE rejects multimodal contexts. The next completion instead starts
-    // with n_past=0, which clears both target and draft state on the server thread.
+    std::vector<common_chat_msg>().swap(impl->messages);
+    std::vector<raw_buffer>().swap(impl->files);
+    std::string().swap(impl->pending_media);
+    std::string().swap(impl->response);
+    std::string().swap(impl->reasoning);
+    impl->reasoning_started = false;
+    impl->reasoning_closed = false;
     impl->cache_prompt = false;
     impl->kvsnap_fresh_conversation = true;
     impl->kvsnap_preloaded_key.clear();
     impl->kvsnap_preloaded_prefix.clear();
+
+    // Immediately clear conversation-scoped state on the sole server_context
+    // worker thread (KV/GDN state, prompt checkpoints, speculative rollback
+    // buffers, RAM prompt cache, stale IDLE_EVICT snapshots, paged KV trim,
+    // and water-level MoE decode-growth reclaim) while keeping model weights,
+    // HTP sessions, and MoE base windows hot. Skip when an external Local API
+    // client owns a slot so in-app "New chat" never interferes with `:8080`.
+    if (impl->server && impl->worker.joinable() && !impl->failed() &&
+        impl->api_active_external_requests.load(std::memory_order_acquire) == 0) {
+        int32_t configured_low_mb = 0;
+        if (impl->chunk_paging_active) {
+            configured_low_mb = mobiinfer::android_env_get_int_bounded(
+                    "LLAMA_MOE_CHUNK_SHRINK_LOW_MB", 0, 1, 65536);
+        }
+        const int32_t reclaim_low_mb = mobiinfer::resolve_conversation_reset_reclaim_low_mb(
+                impl->elastic_active,
+                impl->memory_probe.phys_ram_bytes,
+                impl->memory_probe.kv_streaming,
+                /*reserve_q3k_prefill=*/false,
+                configured_low_mb);
+        const int32_t unload_mmproj_low_mb = impl->server->has_deferred_mmproj()
+                ? mobiinfer::resolve_conversation_reset_reclaim_low_mb(
+                        /*elastic_active=*/true,
+                        impl->memory_probe.phys_ram_bytes,
+                        impl->memory_probe.kv_streaming,
+                        /*reserve_q3k_prefill=*/false,
+                        configured_low_mb)
+                : 0;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+        const auto res = impl->server->reset_conversation(
+                reclaim_low_mb,
+                unload_mmproj_low_mb,
+                /*wait_if_busy=*/true,
+                [this, deadline]() {
+                    return impl->failed() ||
+                           impl->api_active_external_requests.load(std::memory_order_acquire) > 0 ||
+                           std::chrono::steady_clock::now() >= deadline;
+                });
+        if (res.ok) {
+            if (res.mmproj_unloaded) {
+                impl->vision_loaded.store(false, std::memory_order_release);
+            }
+            LOGi("MoE runtime: reset reclaimed tokens=%zu checkpoints=%zu prompt_cache=%zu "
+                 "kv_trimmed=%.2f MiB moe_freed=%.2f MiB mmproj_unloaded=%d (reclaim_low_mb=%d)",
+                 res.erased_tokens,
+                 res.cleared_checkpoints,
+                 res.cleared_prompt_cache_entries,
+                 (double) res.kv_trimmed_bytes / (1024.0 * 1024.0),
+                 (double) res.moe_freed_bytes / (1024.0 * 1024.0),
+                 res.mmproj_unloaded ? 1 : 0,
+                 reclaim_low_mb);
+        } else {
+            LOGw("MoE runtime: reset_conversation skipped or timed out (skipped_busy=%d)",
+                 res.skipped_busy ? 1 : 0);
+        }
+    }
 }
 
 void MoeRuntime::restore(const std::vector<RestoreTurn> & turns) {
@@ -674,7 +757,12 @@ MoeWindowStats MoeRuntime::moeWindowStats() const {
     } else {
         stats = mobiinfer::populate_moe_window_stats(nullptr, {});
     }
+    if (stats.has_context && impl->is_moe) {
+        stats.startup_budget_mb = impl->memory_budget_mb;
+    }
     stats.active_draft_family = impl->active_draft_family;
+    stats.mmproj_loaded = impl->vision_loaded.load(std::memory_order_acquire) ||
+                          (impl->server && impl->server->is_mmproj_loaded());
     if (stats.context_size <= 0 && impl->params.n_ctx > 0) {
         stats.context_size = impl->params.n_ctx;
     }

@@ -524,6 +524,10 @@ object ConversationStore {
     @Synchronized
     internal fun loadOrNull(context: Context, id: String): MutableList<ChatMessage>? {
         val file = storedMessages(root(context) ?: return null, id) ?: return null
+        return readMessages(file) { decodeBitmap(context, it) }
+    }
+
+    internal fun readMessages(file: File, decode: (String) -> Bitmap?): MutableList<ChatMessage>? {
         val out = mutableListOf<ChatMessage>()
         try {
             val arr = JSONArray(file.readText())
@@ -536,7 +540,7 @@ object ConversationStore {
                             ChatMessage.UserMessage(
                                 id = o.getLong("id"),
                                 text = o.optString("text", ""),
-                                imageBitmap = uri?.let { decodeBitmap(context, it) },
+                                imageBitmap = uri?.let(decode),
                                 imageInfo = o.optString("imageInfo", null),
                                 isVideo = o.optBoolean("isVideo", false),
                                 imageUri = uri,
@@ -554,7 +558,12 @@ object ConversationStore {
                                 imageProcessingMs = if (m.has("imgMs")) m.getLong("imgMs") else null,
                                 prefillTokensPerSecond = if (m.has("prefillTps")) m.getDouble("prefillTps") else null,
                                 decodeTokensPerSecond = if (m.has("decodeTps")) m.getDouble("decodeTps") else null,
-                                totalMs = m.optLong("totalMs")
+                                totalMs = m.optLong("totalMs"),
+                                prefillTokens = if (m.has("prefillTok")) m.getInt("prefillTok") else null,
+                                decodeTokens = if (m.has("decodeTok")) m.getInt("decodeTok") else null,
+                                contextUsedTokens = if (m.has("ctxUsed")) m.getInt("ctxUsed") else null,
+                                contextLimitTokens = if (m.has("ctxLimit")) m.getInt("ctxLimit") else null,
+                                contextFoldSavedTokens = if (m.has("foldSavedTok")) m.getInt("foldSavedTok") else null,
                             )
                         }
                         out.add(
@@ -566,30 +575,40 @@ object ConversationStore {
                             )
                         )
                     }
-                    "image" -> {
-                        val pngPath = o.optString("pngPath", "").takeIf { it.isNotBlank() }
-                        // Drop results whose file was cleaned up so the cell
-                        // never shows a permanently blank frame.
-                        if (pngPath == null || File(pngPath).exists()) {
-                            out.add(
-                                ChatMessage.ImageResult(
-                                    id = o.getLong("id"),
-                                    prompt = o.optString("prompt", ""),
-                                    pngPath = pngPath,
-                                    paramsText = o.optString("params", "").takeIf { it.isNotBlank() },
-                                    elapsedMs = if (o.has("elapsedMs")) o.getLong("elapsedMs") else null
-                                )
-                            )
-                        }
-                    }
+                    "image" -> imageResultFromJson(o)?.let(out::add)
                     else -> throw IOException("Unknown conversation item type")
                 }
             }
         } catch (e: Exception) {
-            Log.w(TAG, "Failed to read conversation $id", e)
+            Log.w(TAG, "Failed to read conversation ${file.parentFile?.name}", e)
             return null
         }
         return out
+    }
+
+    internal fun imageResultFromJson(o: JSONObject): ChatMessage.ImageResult? {
+        // optBoolean/optLong coerce strings and silently invent false/zero.
+        // Treat corrupt optional fields as unknown without losing other turns.
+        fun text(key: String) = (o.opt(key) as? String)?.takeIf { it.isNotBlank() }
+        fun nonNegativeLong(key: String): Long? = when (val value = o.opt(key)) {
+            is Int -> value.toLong()
+            is Long -> value
+            else -> null
+        }?.takeIf { it >= 0 }
+
+        val pngPath = text("pngPath")
+        if (pngPath != null && !File(pngPath).isFile) return null
+        return ChatMessage.ImageResult(
+            id = o.getLong("id"),
+            prompt = text("prompt").orEmpty(),
+            pngPath = pngPath,
+            paramsText = text("params"),
+            elapsedMs = nonNegativeLong("elapsedMs"),
+            requestedByModel = o.opt("requestedByModel") as? Boolean,
+            seedUsed = nonNegativeLong("seedUsed"),
+            imageModelName = text("imageModelName"),
+            imageModelId = text("imageModelId"),
+        )
     }
 
     internal fun hasPersistableContent(messages: List<ChatMessage>): Boolean {
@@ -613,20 +632,36 @@ object ConversationStore {
         context: Context,
         id: String,
         result: ChatMessage.ImageResult,
+        beforeAiId: Long?,
+    ) {
+        appendDetachedImageResult(root(context) ?: return, id, result, beforeAiId)
+    }
+
+    internal fun appendDetachedImageResult(
+        base: File,
+        id: String,
+        result: ChatMessage.ImageResult,
+        beforeAiId: Long? = null,
     ) {
         val pngPath = result.pngPath ?: return
-        val base = root(context) ?: return
         val file = storedMessages(base, id) ?: return
         val messages = JSONArray(file.readText())
         val ids = HashSet<Long>(messages.length())
+        var insertAt = messages.length()
         for (i in 0 until messages.length()) {
             val message = messages.getJSONObject(i)
             if (message.optString("type") == "image" && message.optString("pngPath") == pngPath) return
-            ids.add(message.getLong("id"))
+            val messageId = message.getLong("id")
+            ids.add(messageId)
+            // Match the foreground order only when the exact tool reply survived.
+            if (result.requestedByModel == true && beforeAiId == messageId && message.optString("type") == "ai") {
+                insertAt = i
+            }
         }
 
         // The unsaved placeholder ID may have been handed out again after recreation.
-        messages.put(imageResultJson(result.copy(id = availableMessageId(result.id, ids))))
+        for (i in messages.length() downTo insertAt + 1) messages.put(i, messages.get(i - 1))
+        messages.put(insertAt, imageResultJson(result.copy(id = availableMessageId(result.id, ids))))
         replaceFile(base, file, messages.toString())
     }
 
@@ -636,19 +671,20 @@ object ConversationStore {
         return if (highest < Long.MAX_VALUE) highest + 1 else (1L..Long.MAX_VALUE).first { it !in used }
     }
 
-    private fun imageResultJson(result: ChatMessage.ImageResult): JSONObject = JSONObject().apply {
+    internal fun imageResultJson(result: ChatMessage.ImageResult): JSONObject = JSONObject().apply {
         put("type", "image")
         put("id", result.id)
         put("prompt", result.prompt)
         put("pngPath", result.pngPath)
         result.paramsText?.let { put("params", it) }
         result.elapsedMs?.let { put("elapsedMs", it) }
+        result.requestedByModel?.let { put("requestedByModel", it) }
+        result.seedUsed?.let { put("seedUsed", it) }
+        result.imageModelName?.let { put("imageModelName", it) }
+        result.imageModelId?.let { put("imageModelId", it) }
     }
 
-    /** Persists the conversation (UI-only cards are skipped) and rolls the title forward. */
-    @Synchronized
-    fun save(context: Context, id: String, messages: List<ChatMessage>) {
-        if (!hasPersistableContent(messages)) return
+    internal fun messagesJson(messages: List<ChatMessage>): JSONArray {
         val arr = JSONArray()
         for (m in messages) {
             when (m) {
@@ -685,6 +721,11 @@ object ConversationStore {
                                         mt.prefillTokensPerSecond?.let { put("prefillTps", it) }
                                         mt.decodeTokensPerSecond?.let { put("decodeTps", it) }
                                         put("totalMs", mt.totalMs)
+                                        mt.prefillTokens?.let { put("prefillTok", it) }
+                                        mt.decodeTokens?.let { put("decodeTok", it) }
+                                        mt.contextUsedTokens?.let { put("ctxUsed", it) }
+                                        mt.contextLimitTokens?.let { put("ctxLimit", it) }
+                                        mt.contextFoldSavedTokens?.let { put("foldSavedTok", it) }
                                     })
                                 }
                             }
@@ -701,7 +742,14 @@ object ConversationStore {
                 else -> Unit
             }
         }
+        return arr
+    }
 
+    /** Persists the conversation (UI-only cards are skipped) and rolls the title forward. */
+    @Synchronized
+    fun save(context: Context, id: String, messages: List<ChatMessage>) {
+        if (!hasPersistableContent(messages)) return
+        val arr = messagesJson(messages)
         val base = writableRoot(context)
         val dir = conversationDirectory(base, id, create = true) ?: throw IOException("Invalid conversation directory")
         val file = regularFile(dir, MESSAGES_FILE)
@@ -786,6 +834,9 @@ object ConversationStore {
         for (m in messages) {
             when (m) {
                 is ChatMessage.UserMessage -> {
+                    // A previous image can only own the assistant response in its own turn.
+                    previousImagePrompt = null
+                    pendingDrawnPrompt = null
                     if (m.excludeFromHistory) {
                         skipFollowingAi = true
                         continue
@@ -863,7 +914,10 @@ object ConversationStore {
                     // narrating it in extra prose made it treat the topic as
                     // closed. Recording it as the plain answer to that request
                     // is what keeps later prompts calling the tool.
-                    if (!m.isGenerating && m.pngPath != null && previousImagePrompt == null) {
+                    // Explicit direct draws were already recorded by isImagePrompt.
+                    // Reseeding adds a display row only, even after unrelated turns.
+                    // Unknown legacy sources retain the historical replay behavior.
+                    if (!m.isGenerating && m.pngPath != null && m.requestedByModel != false && previousImagePrompt == null) {
                         // The native side turns this record into a real
                         // generate_image call + result. Without it the model
                         // replays "user asked for a picture" with a plain

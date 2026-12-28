@@ -285,7 +285,7 @@ static int concat_regular(struct htp_ops_context * octx, int dim, uint32_t type_
     }
     view1.data += src0->ne[dim] * dst->nb[dim];
 
-    if (dst->type == HTP_TYPE_Q8_0) {
+    if (dst->type == HTP_TYPE_Q8_0 || dst->type == HTP_TYPE_Q4_0) {
         if (dim == 0 || (src0->ne[0] & 31u) != 0u || (src1->ne[0] & 31u) != 0u) {
             return HTP_STATUS_NO_SUPPORT;
         }
@@ -293,6 +293,14 @@ static int concat_regular(struct htp_ops_context * octx, int dim, uint32_t type_
         s1.ne[0]    /= 32u;
         view0.ne[0] /= 32u;
         view1.ne[0] /= 32u;
+    } else if (dst->type == HTP_TYPE_TQ4_0 || dst->type == HTP_TYPE_TQ3_0) {
+        if (dim == 0 || (src0->ne[0] & 127u) != 0u || (src1->ne[0] & 127u) != 0u) {
+            return HTP_STATUS_NO_SUPPORT;
+        }
+        s0.ne[0]    /= 128u;
+        s1.ne[0]    /= 128u;
+        view0.ne[0] /= 128u;
+        view1.ne[0] /= 128u;
     }
 
     const uint32_t total_rows_0 = src0->ne[1] * src0->ne[2] * src0->ne[3];
@@ -377,7 +385,10 @@ int op_concat(struct htp_ops_context * octx) {
     const struct htp_tensor * dst  = octx->dst;
 
     int status = HTP_STATUS_OK;
-    const uint32_t type_size = (dst->type == HTP_TYPE_Q8_0) ? 34u :
+    const uint32_t type_size = (dst->type == HTP_TYPE_Q8_0)  ? 34u :
+                               (dst->type == HTP_TYPE_Q4_0)  ? 18u :
+                               (dst->type == HTP_TYPE_TQ4_0) ? 66u :
+                               (dst->type == HTP_TYPE_TQ3_0) ? 50u :
                                ((dst->type == HTP_TYPE_F32 || dst->type == HTP_TYPE_I32) ? 4u : 2u);
 
     switch (kparams->kernel_type) {

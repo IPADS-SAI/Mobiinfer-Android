@@ -890,15 +890,32 @@ void llama_memory_recurrent::restore_slot_state(slot_state && state) {
 }
 
 bool llama_memory_recurrent::prepare(const std::vector<llama_ubatch> & ubatches) {
-    auto before = save_slot_state();
+    // simply remember the full state because it is very small for this type of cache
+    // TODO: optimize
+    auto org_cells = cells;
+    auto org_used = used;
+    auto org_head = head;
+    const bool     org_pending        = pending_gdn_commit;
+    const uint32_t org_pending_total  = pending_gdn_total_tokens;
+    const uint32_t org_pending_commit = pending_gdn_commit_tokens;
+
     bool success = true;
+
     for (const auto & ubatch : ubatches) {
         if (!find_slot(ubatch)) {
             success = false;
             break;
         }
     }
-    restore_slot_state(std::move(before));
+
+    // restore the original state
+    cells = std::move(org_cells);
+    used = org_used;
+    head = org_head;
+    pending_gdn_commit        = org_pending;
+    pending_gdn_total_tokens  = org_pending_total;
+    pending_gdn_commit_tokens = org_pending_commit;
+
     return success;
 }
 
@@ -1288,9 +1305,18 @@ void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq
 }
 
 void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    // Reading the count can itself fail. A partial restore has not touched any cache yet.
+    state_read_rejected_without_mutation_ = true;
+
     uint32_t cell_count;
     io.read(&cell_count, sizeof(cell_count));
 
+    // A recurrent sequence has at most one tail, even in a multi-sequence context.
+    if (seq_id != -1 && (seq_id < 0 || (uint32_t) seq_id >= size || cell_count > 1)) {
+        throw std::runtime_error("invalid recurrent sequence id or cell count");
+    }
+
+    state_read_rejected_without_mutation_ = false;
     bool res = true;
 
     res = res && state_read_meta(io, cell_count, seq_id);

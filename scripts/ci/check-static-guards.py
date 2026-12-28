@@ -16,7 +16,10 @@ Runs two categories of fast, deterministic checks (pure Python, zero external de
    - imagegen ABI freeze: tools/imagegen/test_image_policy.cpp enforces static_assert
      and offsetof layout checks for imagegen_gen_params
    - Env parsers: zero std::atoi/atol/atoll (and unqualified atoi/atol/atoll) in
-     src/llama-moe-env.{h,cpp}, android_env_guard.h, and moe_runtime.cpp
+     src/llama-moe-env.{h,cpp}, src/llama-{context,kv,model}-config.h,
+     tools/server/server-runtime-config.h, common/common-runtime-config.h,
+     android_env_guard.h, android_prop_{bridge,registry}.h, moe_runtime*.cpp,
+     and moe_probe.cpp
    - Kotlin coroutine safety (`app/src/main/java/**/*.kt`): zero bare runCatching
      calls inside suspend functions or coroutine blocks (use runCatchingNonCancellation)
    - Sampling defaults parity: exact constant match across C++ `moe_config.h` and
@@ -56,7 +59,7 @@ Runs two categories of fast, deterministic checks (pure Python, zero external de
      mallopt() without active enclosing `#if` (`__ANDROID_API__ >= 26` / non-Android)
      or local `dlsym("mallopt")`
    - No new this->synchronize() / synchronize() inside llama_context::process_ubatch
-     (src/llama-context.cpp)
+     (src/llama-context*.cpp)
    - No new unchecked ggml_backend_sched_reserve() calls and no ggml_backend_sched_reserve()
      added without ggml_backend_sched_reset() in the surrounding context
    - No new 32-bit `int nb = ... / qk` (or `QK*`) quant loop index in ggml/src/ggml-quants.c
@@ -107,8 +110,17 @@ INTERNAL_EXTERNAL_FUN_RE = re.compile(
 ENV_PARSER_NO_ATOI_FILES = (
     "src/llama-moe-env.cpp",
     "src/llama-moe-env.h",
+    "src/llama-context-config.h",
+    "src/llama-kv-config.h",
+    "src/llama-model-config.h",
+    "tools/server/server-runtime-config.h",
+    "common/common-runtime-config.h",
     "Android-App/MobiInfer-Android/app/src/main/cpp/android_env_guard.h",
+    "Android-App/MobiInfer-Android/app/src/main/cpp/android_prop_bridge.h",
+    "Android-App/MobiInfer-Android/app/src/main/cpp/android_prop_registry.h",
     "Android-App/MobiInfer-Android/app/src/main/cpp/moe_runtime.cpp",
+    "Android-App/MobiInfer-Android/app/src/main/cpp/moe_runtime_session.cpp",
+    "Android-App/MobiInfer-Android/app/src/main/cpp/moe_probe.cpp",
 )
 ATOI_CALL_RE = re.compile(r"(?<![A-Za-z0-9_.>])(?:std::|::)?ato(?:i|l|ll)\s*\(")
 
@@ -343,7 +355,6 @@ UPSTREAM_NON_L0_CTESTS = frozenset({
     "test-reasoning-budget",
     "test-regex-partial",
     "test-rope",
-    "test-sampling",
     "test-tokenizer-0-bert-bge",
     "test-tokenizer-0-command-r",
     "test-tokenizer-0-deepseek-coder",
@@ -424,8 +435,12 @@ IMAGEGEN_EXPORT_DEF_RE = re.compile(
     r"\bimagegen_(?:set_trace_callback|init\w*|free|generate|model_version)\s*\("
 )
 HEXAGON_VTABLE_DEF_RE = re.compile(
-    r"\bggml_backend_hexagon_(?:buffer|dev|reg|graph|cpy|set|get|event|synchronize|reset|supports|offload|init)\w*\s*\("
+    r"\bggml_backend_hexagon_(?:buffer|host_buffer|dev|reg|graph|cpy|set|get|event|synchronize|reset|supports|offload|init|name|free)\w*\s*\("
 )
+_CPP_CTOR_ONLY_PREFIX_RE = re.compile(
+    r"^(?:(?:explicit|inline|constexpr|virtual)(?:\s+|$))*(?:~)?$"
+)
+_CPP_SCOPE_QUALIFIED_DEF_RE = re.compile(r"::\s*~?$")
 MAP_CUSTOM_CALL_RE = re.compile(r"\bggml_map_custom[123](?:_inplace)?\s*\(")
 CPP_THROWING_CONSTRUCT_RE = re.compile(
     r"\bthrow\b"
@@ -611,6 +626,71 @@ def check_manifest_fgs_exported(repo_root: Path) -> List[Violation]:
                     f"foreground service `{svc_name}` must declare android:exported=\"false\" (found {exported!r})",
                 )
             )
+    return violations
+
+
+def check_probe_process_guards(repo_root: Path) -> List[Violation]:
+    """Keep the Tier 1 service isolated and keep probe callbacks out of app setup."""
+    manifest_rel = "Android-App/MobiInfer-Android/app/src/main/AndroidManifest.xml"
+    app_rel = "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/MiniCPMApplication.kt"
+    manifest = repo_root / manifest_rel
+    app = repo_root / app_rel
+    violations: List[Violation] = []
+    if not manifest.is_file():
+        violations.append(Violation("probe_process_guards", manifest_rel, "file not found"))
+    else:
+        try:
+            services = ET.parse(manifest).getroot().findall(".//service")
+            expected_services = {
+                ".CapabilityProbeHexagonService": ":probe_htp",
+                ".CapabilityProbeVulkanService": ":probe_vk",
+            }
+            for service_name, process_name in expected_services.items():
+                probe = next(
+                    (item for item in services if item.attrib.get(f"{ANDROID_NS}name") == service_name),
+                    None,
+                )
+                if probe is None:
+                    violations.append(Violation(
+                        "probe_process_guards", manifest_rel,
+                        f"missing isolated capability service {service_name}",
+                    ))
+                    continue
+                expected = {
+                    f"{ANDROID_NS}process": process_name,
+                    f"{ANDROID_NS}exported": "false",
+                }
+                for key, value in expected.items():
+                    if probe.attrib.get(key) != value:
+                        violations.append(Violation(
+                            "probe_process_guards", manifest_rel,
+                            f"{service_name} must declare {key}={value!r}",
+                        ))
+        except ET.ParseError as exc:
+            violations.append(Violation("probe_process_guards", manifest_rel, f"invalid XML: {exc}"))
+    if not app.is_file():
+        violations.append(Violation("probe_process_guards", app_rel, "file not found"))
+    else:
+        text = app.read_text(encoding="utf-8", errors="replace")
+        if not re.search(
+                r"override\s+fun\s+onCreate\(\)\s*\{\s*"
+                r"super\.onCreate\(\)\s*"
+                r"probeProcess\s*=\s*isProbeProcess\(\)\s*"
+                r"if\s*\(probeProcess\)\s*return",
+                text,
+                re.S,
+        ):
+            violations.append(Violation(
+                "probe_process_guards", app_rel,
+                "onCreate must call super then return before main-process initialization in :probe",
+            ))
+        for method in ("onTrimMemory", "onLowMemory"):
+            match = re.search(rf"override\s+fun\s+{method}\b.*?\{{(.*?)\n\s*\}}", text, re.S)
+            if not match or not re.search(r"if\s*\(probeProcess\)\s*return", match.group(1)):
+                violations.append(Violation(
+                    "probe_process_guards", app_rel,
+                    f"{method} must return immediately in :probe",
+                ))
     return violations
 
 
@@ -2457,10 +2537,79 @@ def check_no_raw_newstringutf(repo_root: Path) -> List[Violation]:
     return violations
 
 
+def check_no_hexagon_arch_upward_clamp(repo_root: Path) -> List[Violation]:
+    """Reject legacy mappings and upward fallback while allowing valid v73 devices."""
+    violations: List[Violation] = []
+    upward_value = r"(?:HexagonHtpArch::V73|HexagonArch\.V73|V73|73)\b"
+    legacy = r"\bSM(?:8350|8450|8475)\b"
+    legacy_map = re.compile(
+        rf"(?:{legacy}[^;\n{{}}]{{0,100}}{upward_value}|"
+        rf"{upward_value}[^;\n{{}}]{{0,100}}{legacy})", re.I,
+    )
+    legacy_return = re.compile(
+        rf"{legacy}[^;{{}}]{{0,180}}\{{?\s*return\s+{upward_value}", re.I,
+    )
+    low_arch = re.compile(r"\b(?:arch|opt_arch|raw_arch|hexagon_arch)\s*<=?\s*(?:73|V73)\b", re.I)
+    promoted = re.compile(rf"(?:\breturn\b|(?<![=<>!])=|\?|(?<!:):)\s*{upward_value}", re.I)
+    failed_probe = re.compile(
+        r"\b(?:query|detect|probe|fallback|unknown|failed|failure|htpdrv_get_arch)\b|"
+        r"\b(?:err|rc)\s*!=\s*0\b", re.I,
+    )
+
+    for directory, subdirs, filenames in os.walk(repo_root):
+        # Build directories can contain entire exports of unpatched third-party code.
+        subdirs[:] = sorted(d for d in subdirs if d not in {
+            ".git", ".gradle", ".cxx", "build", "third_party", "test", "tests",
+        })
+        for name in sorted(filenames):
+            path = Path(directory) / name
+            rel = path.relative_to(repo_root).as_posix()
+            is_patch = rel.startswith("patches/sdcpp/") and path.suffix == ".patch"
+            if not (is_cpp_file(name) or path.suffix == ".kt" or is_patch):
+                continue
+            if path.is_symlink() or is_test_path(rel):
+                continue
+            text = path.read_text(encoding="utf-8", errors="replace")
+            if "73" not in text:
+                continue
+            added = set()
+            if is_patch:
+                # Keep context to recognise the enclosing condition, but only
+                # report newly introduced code, never deleted or context lines.
+                patch = text.splitlines()
+                added = {i for i, line in enumerate(patch) if line.startswith("+") and not line.startswith("+++")}
+                text = "\n".join(line[1:] if line.startswith((" ", "+")) else "" for line in patch)
+            lines = strip_c_like_comments_full(text).splitlines()
+            for index, raw in enumerate(lines):
+                if "73" not in raw or (is_patch and index not in added):
+                    continue
+                window = "\n".join(lines[max(0, index - 4):index + 1])
+                code = strip_string_literals(raw)
+                reason = None
+                if legacy_map.search(raw) or (promoted.search(code) and legacy_return.search(window)):
+                    reason = "SM8350/SM8450/SM8475 must never map to v73"
+                elif promoted.search(code):
+                    # A preceding low-arch branch can already have returned
+                    # before a valid v73 equality check in the next branch.
+                    before = strip_string_literals("\n".join(lines[max(0, index - 4):index]))
+                    previous = re.split(r"\}|\breturn\b[^;]*;|\belse\b", before)[-1] + "\n" + code
+                    if low_arch.search(previous):
+                        reason = "an architecture below v73 must not be promoted to v73"
+                    elif failed_probe.search(code) or (
+                        re.search(r"\b(?:opt_arch|raw_arch|hexagon_arch)\s*=", code)
+                        and failed_probe.search(previous)
+                    ):
+                        reason = "probe/query failure must not fall back upward to v73"
+                if reason:
+                    violations.append(Violation("no_hexagon_arch_upward_clamp", f"{rel}:{index + 1}", reason))
+    return violations
+
+
 def run_repo_invariants(repo_root: Path) -> List[Violation]:
     violations: List[Violation] = []
     violations.extend(check_build_gradle_legacy_packaging(repo_root))
     violations.extend(check_manifest_fgs_exported(repo_root))
+    violations.extend(check_probe_process_guards(repo_root))
     violations.extend(check_strings_xml_parity(repo_root))
     violations.extend(check_kotlin_jni_visibility(repo_root))
     violations.extend(check_layout_recyclerview_in_scrollview(repo_root))
@@ -2473,6 +2622,7 @@ def run_repo_invariants(repo_root: Path) -> List[Violation]:
     violations.extend(check_sdcpp_patch_lock_integrity(repo_root))
     violations.extend(check_kotlin_cpp_jni_symbol_parity(repo_root))
     violations.extend(check_no_mutable_static_and_gradle_ssot(repo_root))
+    violations.extend(check_no_hexagon_arch_upward_clamp(repo_root))
 
     violations.extend(check_no_raw_newstringutf(repo_root))
     violations.extend(check_ctest_and_host_test_registration(repo_root))
@@ -2864,6 +3014,30 @@ def _patch_section_context(flines: Sequence[str], line_no: int) -> Tuple[str, Li
     return target_path, raw_recon, stripped_recon
 
 
+def _is_hexagon_vtable_def_line(code: str) -> bool:
+    """Return True if `code` begins a Hexagon C-ABI vtable function definition.
+
+    Requires an explicit return type before the function name and rejects C++
+    class member definitions (`ClassName::fn(` / `ClassName::~ClassName(`),
+    inline struct/class constructors/destructors, control-flow statements,
+    typedef/using declarations, and assignment expressions.
+    """
+    m = HEXAGON_VTABLE_DEF_RE.search(code)
+    if not m:
+        return False
+    stripped = code.strip()
+    if stripped.startswith(("return ", "if ", "while ", "for ", "switch ", "typedef ", "using ")):
+        return False
+    prefix = code[: m.start()].strip()
+    if not prefix or _CPP_CTOR_ONLY_PREFIX_RE.match(prefix):
+        return False
+    if _CPP_SCOPE_QUALIFIED_DEF_RE.search(prefix):
+        return False
+    if "=" in prefix or "(" in prefix or ")" in prefix:
+        return False
+    return bool(re.match(r'^(?:(?:static|inline|extern\s+"[^"]*")\s+)*[A-Za-z_:]', prefix))
+
+
 def _find_boundary_functions(
     path: str, stripped_flines: Sequence[str]
 ) -> List[Tuple[int, int, str, List[str]]]:
@@ -2885,14 +3059,24 @@ def _find_boundary_functions(
             # Ignore `#define IMAGEGEN_API ...` (already skipped above) and bare typedef/using
             if not re.match(r"^\s*(?:typedef|using)\b", code):
                 is_boundary = True
-        elif path == "tools/imagegen/imagegen.cpp" and IMAGEGEN_EXPORT_DEF_RE.search(code):
-            if not stripped.startswith(("return ", "if ", "while ", "for ")):
-                is_boundary = True
-        elif path == "ggml/src/ggml-hexagon/ggml-hexagon.cpp" and HEXAGON_VTABLE_DEF_RE.search(code):
-            if re.match(r"^\s*(?:static\s+|extern\s+\"C\"\s+)?[A-Za-z_]", code) and not stripped.startswith(
-                ("return ", "if ", "while ", "for ")
+        elif (
+            path.startswith("tools/imagegen/imagegen")
+            and path.endswith(".cpp")
+            and IMAGEGEN_EXPORT_DEF_RE.search(code)
+        ):
+            m_ig = IMAGEGEN_EXPORT_DEF_RE.search(code)
+            ig_prefix = code[: m_ig.start()].strip() if m_ig else ""
+            if (
+                not stripped.startswith(("return ", "if ", "while ", "for "))
+                and not _CPP_SCOPE_QUALIFIED_DEF_RE.search(ig_prefix)
             ):
                 is_boundary = True
+        elif (
+            path.startswith("ggml/src/ggml-hexagon/ggml-hexagon")
+            and path.endswith(".cpp")
+            and _is_hexagon_vtable_def_line(code)
+        ):
+            is_boundary = True
 
         if not is_boundary:
             i += 1
@@ -3448,7 +3632,7 @@ def run_diff_ratchet(
                 )
 
         # 4. No new this->synchronize() / synchronize() inside llama_context::process_ubatch
-        if path == "src/llama-context.cpp" and CONTEXT_SYNC_CALL_RE.search(code):
+        if path.startswith("src/llama-context") and path.endswith(".cpp") and CONTEXT_SYNC_CALL_RE.search(code):
             enclosing = _enclosing_llama_context_method(flines, dl.line_no)
             if enclosing == "process_ubatch":
                 violations.append(

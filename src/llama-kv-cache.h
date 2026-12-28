@@ -8,6 +8,8 @@
 #include "llama-memory.h"
 #include "llama-qwen4-kv-streamer.h"
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <mutex>
 #include <string>
@@ -163,7 +165,7 @@ public:
     llama_moe_slot_runtime * physical_pool = nullptr;
     // Include transient slab growth for the next read when planning a graph.
     // total_size() remains a backend-only metric.
-    static uint32_t unified_staging_tokens(uint32_t live, uint32_t qsa_min);
+    uint32_t unified_staging_tokens(uint32_t live, uint32_t qsa_min, uint32_t n_kv) const;
     size_t unified_bytes(size_t * evictable_qsa = nullptr, uint32_t staging_tokens = 0) const;
     bool   reserve_unified_staging(uint32_t staging_tokens);
     size_t set_unified_qsa_limit(size_t available);
@@ -193,6 +195,15 @@ public:
     uint64_t clear_generation()   const override;
 
     // state write/load
+
+    uint32_t state_seq_min_kv_cells(llama_seq_id seq_id) const override {
+        if (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {
+            return 0;
+        }
+        return v_cells[seq_to_stream[seq_id]].seq_cell_count(seq_id);
+    }
+
+    bool state_needs_shift(llama_seq_id seq_id, llama_state_seq_flags flags) const override;
 
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) override;
@@ -244,7 +255,7 @@ public:
             uint32_t          n_live_before,
             const ggml_cgraph * gf,
             uint32_t          ubatch_n_tokens,
-            uint32_t          qsa_min_tokens,
+            bool              qsa_stream_topk,
             const llama_hparams & hp);
     bool stream_on_pre_attn(int32_t il);
     bool stream_on_qsa_topk(int32_t il, ggml_tensor * top_k);
@@ -315,6 +326,27 @@ public:
     int32_t       get_attn_rot_v_n() const;
     const float * get_attn_rot_hadamard(int64_t n_rot) const;
     uint32_t      get_kv_alloc_size() const { return get_alloc_size(); }
+    uint64_t      get_edit_gen() const { return edit_gen; }
+    // True iff any KV mutation since `since_gen` could have modified or removed cells
+    // belonging to `seq_id` at positions <= `max_pos` (conservative on ring overflow).
+    bool          has_edit_since(uint64_t since_gen, llama_seq_id seq_id, llama_pos max_pos) const {
+        if (edit_gen == since_gen) {
+            return false;
+        }
+        if (edit_gen < since_gen || (edit_gen - since_gen) > k_edit_ring_size) {
+            return true;
+        }
+        for (uint64_t g = since_gen + 1; g <= edit_gen; ++g) {
+            const auto & ev = edit_ring[(size_t) (g % k_edit_ring_size)];
+            if (ev.gen != g) {
+                return true;
+            }
+            if ((ev.seq_id < 0 || ev.seq_id == seq_id) && ev.p0 <= max_pos) {
+                return true;
+            }
+        }
+        return false;
+    }
     uint32_t      get_seq_stream(llama_seq_id seq_id) const {
         return (seq_id >= 0 && (size_t) seq_id < seq_to_stream.size()) ? seq_to_stream[seq_id] : 0u;
     }
@@ -332,7 +364,7 @@ public:
     // return empty vector on failure
     slot_info_vec_t prepare(const std::vector<llama_ubatch> & ubatches);
 
-    bool update(llama_context * lctx, bool do_shift, const stream_copy_info & sc_info);
+    bool update(llama_context * lctx, bool do_shift);
 
     // find a slot of kv cells that can hold the ubatch
     // if cont == true, then the slot must be continuous
@@ -480,6 +512,20 @@ private:
     uint64_t buf_gen   = 0;
     uint64_t clear_gen = 0;
 
+    struct kv_edit_event {
+        uint64_t     gen    = 0;
+        llama_seq_id seq_id = -1; // -1 = all sequences
+        llama_pos    p0     = 0;  // lowest affected position
+    };
+    static constexpr size_t                     k_edit_ring_size = 64;
+    uint64_t                                    edit_gen         = 0;
+    std::array<kv_edit_event, k_edit_ring_size> edit_ring        = {};
+
+    void record_edit(llama_seq_id seq_id, llama_pos p0) {
+        const uint64_t g = ++edit_gen;
+        edit_ring[(size_t) (g % k_edit_ring_size)] = { g, seq_id, std::max<llama_pos>(0, p0) };
+    }
+
     // Active Flash KV Streaming state (1 shared backend staging layer split into K + V buffers
     // so each stays <= 544 MiB at 1M Q8_0 below Hexagon's 1 GiB static mbuf ceiling,
     // plus 2-slot async disk streamer)
@@ -561,8 +607,9 @@ private:
     // maps from a sequence id to a stream id
     std::vector<uint32_t> seq_to_stream;
 
-    // pending stream copies that will be applied during the next update
+    // Pending copies must complete before decode or a single-sequence restore.
     stream_copy_info sc_info;
+    void apply_stream_copies();
 
     std::vector<kv_layer> layers;
 
@@ -603,7 +650,7 @@ private:
     };
 
     void state_write_meta(llama_io_write_i & io, const cell_ranges_t & cr, llama_seq_id seq_id = -1) const;
-    void state_write_data(llama_io_write_i & io, const cell_ranges_t & cr) const;
+    void state_write_data(llama_io_write_i & io, const cell_ranges_t & cr, bool count_after_shift) const;
 
     // sinfo_in, when set, replaces the find_slot call: the cells are given by the caller
     bool state_read_meta(llama_io_read_i & io, uint32_t strm, uint32_t cell_count,       slot_info & sinfo, llama_seq_id dest_seq_id = -1, const slot_info * sinfo_in = nullptr);
@@ -614,7 +661,6 @@ class llama_kv_cache_context : public llama_memory_context_i {
 public:
     // some shorthands
     using slot_info_vec_t  = llama_kv_cache::slot_info_vec_t;
-    using stream_copy_info = llama_kv_cache::stream_copy_info;
 
     // used for errors
     llama_kv_cache_context(llama_memory_status status);
@@ -628,7 +674,7 @@ public:
             llama_kv_cache * kv,
             llama_context * lctx,
             bool do_shift,
-            stream_copy_info sc_info);
+            bool has_copy);
 
     // used to create a batch processing context from a batch
     llama_kv_cache_context(
@@ -707,8 +753,6 @@ private:
     //
 
     bool do_shift = false;
-
-    stream_copy_info sc_info;
 
     //
     // batch processing context

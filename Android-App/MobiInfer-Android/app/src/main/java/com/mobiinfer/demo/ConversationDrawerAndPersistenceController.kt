@@ -26,6 +26,7 @@ internal class ConversationDrawerAndPersistenceController(
     private val recyclerConversations: RecyclerView,
     private val messages: MutableList<ChatMessage>,
     private val currentConversationId: () -> String?,
+    currentConversationLoadToken: () -> Long,
     private val isLoadingConversation: () -> Boolean,
     private val advanceMessageIdCounter: (Long) -> Unit,
     private val onOpenConversation: (id: String) -> Unit,
@@ -125,10 +126,50 @@ internal class ConversationDrawerAndPersistenceController(
         }
     }
 
-    fun addCompletedImage(result: ChatMessage.ImageResult): Boolean {
-        if (messages.any { it is ChatMessage.ImageResult && it.pngPath == result.pngPath }) return false
-        val id = ConversationStore.availableMessageId(result.id, messages.mapTo(HashSet()) { it.id })
-        messages.add(result.copy(id = id))
+    // A lazy model switch shows a welcome card but keeps the same conversation.
+    // Retain the hidden rows for checkpoints without holding their bitmap previews.
+    private var hiddenHistory: List<ChatMessage> = emptyList()
+    val historyReplay = ConversationReplay(
+        currentConversationId = currentConversationId,
+        currentConversationLoadToken = currentConversationLoadToken,
+        messages = messages,
+        hiddenHistory = { hiddenHistory },
+        load = { id -> ConversationStore.loadOrNull(activity.applicationContext, id) },
+    )
+
+    fun hasPersistableHistory(): Boolean = historyReplay.hasPersistableHistory()
+
+    fun retainHistoryForModelSwitch() {
+        historyReplay.clear()
+        if (currentConversationId() == null || isLoadingConversation()) return
+        hiddenHistory = hiddenHistory + messages.mapNotNull { message ->
+            when (message) {
+                is ChatMessage.UserMessage -> message.copy(imageBitmap = null)
+                is ChatMessage.AiMessage -> message.takeUnless { it.isLoadingPlaceholder }
+                is ChatMessage.ImageResult -> message.takeUnless { it.isGenerating }?.copy(previewBitmap = null)
+                else -> null
+            }
+        }
+    }
+
+    fun forgetHiddenHistory() {
+        historyReplay.clear()
+        hiddenHistory = emptyList()
+    }
+
+    fun addCompletedImage(result: ChatMessage.ImageResult, beforeAiId: Long?): Boolean {
+        val rows = hiddenHistory + messages
+        if (rows.any { it is ChatMessage.ImageResult && it.pngPath == result.pngPath }) return false
+        val id = ConversationStore.availableMessageId(result.id, rows.mapTo(HashSet()) { it.id })
+        val item = result.copy(id = id)
+        val anchor = rows.indexOfFirst {
+            result.requestedByModel == true && it is ChatMessage.AiMessage && it.id == beforeAiId
+        }
+        when {
+            anchor < 0 -> messages.add(item)
+            anchor < hiddenHistory.size -> hiddenHistory = hiddenHistory.toMutableList().apply { add(anchor, item) }
+            else -> messages.add(anchor - hiddenHistory.size, item)
+        }
         advanceMessageIdCounter(id + 1)
         return true
     }
@@ -144,7 +185,7 @@ internal class ConversationDrawerAndPersistenceController(
             return
         }
         val appCtx = activity.applicationContext
-        val snapshot = ArrayList<ChatMessage>(messages.size).apply { addAll(messages) }
+        val snapshot = hiddenHistory + messages
         ConversationStore.writeScope.launch {
             try {
                 ConversationStore.save(appCtx, id, snapshot)
@@ -174,7 +215,7 @@ internal class ConversationDrawerAndPersistenceController(
             return
         }
         val appCtx = activity.applicationContext
-        val snapshot = ArrayList<ChatMessage>(messages.size).apply { addAll(messages) }
+        val snapshot = hiddenHistory + messages
         ConversationStore.writeScope.launch {
             try {
                 ConversationStore.save(appCtx, id, snapshot)

@@ -5,7 +5,10 @@
 #include "voxcpm2_components.h"
 #include "voxcpm2_locdit.h"
 
+#include <cstdint>
 #include <vector>
+
+constexpr int VOXCPM2_MAX_INFERENCE_TIMESTEPS = 100;
 
 struct VoxCPM2CFMConfig {
     int   n_steps            = 10;

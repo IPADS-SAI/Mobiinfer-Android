@@ -31,13 +31,13 @@ struct llama_engram_resource {
     std::vector<size_t> pending_pages;
     std::vector<int32_t> prev, indices;
 
-    void init(const ggml_tensor * table) {
+    bool init(const ggml_tensor * table) {
 #if defined(__linux__)
         const long ps = sysconf(_SC_PAGESIZE);
         if (!table || !table->data || !table->buffer || !ggml_backend_buffer_is_host(table->buffer) ||
             ps <= 0 || table->ne[1] <= 0 ||
             (table->type != GGML_TYPE_F32 && !ggml_get_type_traits(table->type)->to_float)) {
-            throw std::runtime_error("unified window requires a readable Engram table");
+            return false;
         }
         page = size_t(ps);
         stride = table->nb[1];
@@ -46,9 +46,10 @@ struct llama_engram_resource {
         prefix = uintptr_t(table->data) % page;
         const size_t pages = (prefix + ggml_nbytes(table) + page - 1) / page;
         touched.resize((pages + 63) / 64);
+        return true;
 #else
         (void) table;
-        throw std::runtime_error("unified window requires Linux or Android");
+        return false;
 #endif
     }
 

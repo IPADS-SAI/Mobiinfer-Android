@@ -29,6 +29,7 @@ inline constexpr const char * kKmpBlocktime         = "debug.mobiinfer.kmp_block
 inline constexpr const char * kCpuPoll              = "debug.mobiinfer.cpu_poll";
 inline constexpr const char * kHtpPoll              = "debug.mobiinfer.htp_poll";
 inline constexpr const char * kHtpProfile           = "debug.mobiinfer.htp_profile";
+inline constexpr const char * kHtpSessions          = "debug.mobiinfer.htp_sessions";
 inline constexpr const char * kHexagonMbuf          = "debug.mobiinfer.hexagon_mbuf";
 inline constexpr const char * kDmaPaceMode          = "debug.mobiinfer.dma_pace_mode";
 
@@ -484,6 +485,16 @@ inline bool read_android_htp_poll_enabled() {
 
 inline bool read_android_htp_profile_enabled() {
     return android_prop_get(prop_keys::kHtpProfile) == "1";
+}
+
+// A missing or invalid override leaves session selection on automatic.
+template <typename PropReader>
+inline int read_android_htp_sessions_prop(PropReader && reader) {
+    return android_prop_read_int_bounded(prop_keys::kHtpSessions, 0, 1, 2, false, reader);
+}
+
+inline int read_android_htp_sessions_prop() {
+    return read_android_htp_sessions_prop(android_prop_get);
 }
 
 inline std::string read_android_hexagon_mbuf_prop() {

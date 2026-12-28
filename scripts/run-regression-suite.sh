@@ -29,6 +29,7 @@ HEXAGON_HOST_TEST_SCRIPTS=(
     ggml/src/ggml-hexagon/tests/run-decode-mulmat-opt-test.sh
     ggml/src/ggml-hexagon/tests/run-dflash2-opt-test.sh
     ggml/src/ggml-hexagon/tests/run-fa-dispatch-kparams-test.sh
+    ggml/src/ggml-hexagon/tests/run-fa-qsa-gather-fusion-test.sh
     ggml/src/ggml-hexagon/tests/run-fusion-vtcm-quickwins-test.sh
     ggml/src/ggml-hexagon/tests/run-gallocr-fusion-coverage-test.sh
     ggml/src/ggml-hexagon/tests/run-gdn-gate-prep-test.sh
@@ -403,6 +404,7 @@ run_tier_l0() {
             run_check L0 "runtime_service_protocol" \
                 "python3 -B tools/server/tests/runtime-services/check_protocol.py"
         fi
+        run_check L0 "roadmap_tools" "python3 -B scripts/roadmap/test_roadmap.py"
         run_check L0 "release_tag_guard" "bash scripts/test-release-tag-guard.sh"
         run_check L0 "release_apk_guard" "python3 -B tools/imagegen/test_check_release_apk.py"
         run_check L0 "coexistence_unittest" \
@@ -427,6 +429,8 @@ run_tier_l0() {
             "cd bench/qwen4-multiturn && python3 -B -m unittest -v test_run.py"
         run_check L0 "tools_imagegen_prepare_sdcpp" \
             "python3 -B -m unittest -v tools/imagegen/test_prepare_sdcpp.py"
+        run_check L0 "tools_linux_shell_prepare" \
+            "python3 -B -m unittest -v Android-App/MobiInfer-Android/tools/linux-shell/test_prepare.py"
         # tools/moe/test_solve_k.py is excluded (stale import format_vs_base/plan_scenario absent from solve_k.py).
         run_check L0 "tools_moe_unittests" \
             "python3 -B -m unittest -v tools/moe/test_analyze_host_bubbles.py tools/moe/test_analyze_rtt.py tools/moe/test_fw_probe.py tools/moe/test_gate_diff.py tools/moe/test_pack_hexagon.py tools/moe/test_reorder_experts_hotcold.py tools/moe/test_sdcpp_experts.py tools/moe/test_strip_experts.py tools/moe/test_verify_io.py"

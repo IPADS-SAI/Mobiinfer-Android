@@ -4,12 +4,55 @@
 #include "llama-io.h"
 
 #include <algorithm>
+#include <condition_variable>
 #include <cstring>
+#include <exception>
+#include <limits>
+#include <mutex>
 #include <stdexcept>
+#include <string>
+#include <system_error>
+#include <thread>
 #include <vector>
 
+namespace {
+
+size_t kv_state_checked_mul(size_t a, size_t b, const char * what) {
+    if (a != 0u && b > (std::numeric_limits<size_t>::max)() / a) {
+        throw std::overflow_error(std::string("llama_kv_cache: size overflow in ") + what);
+    }
+    return a * b;
+}
+
+size_t kv_state_checked_add(size_t a, size_t b, const char * what) {
+    if (b > (std::numeric_limits<size_t>::max)() - a) {
+        throw std::overflow_error(std::string("llama_kv_cache: size overflow in ") + what);
+    }
+    return a + b;
+}
+
+} // namespace
+
+bool llama_kv_cache::state_needs_shift(llama_seq_id seq_id, llama_state_seq_flags /*flags*/) const {
+    for (const auto & cells : v_cells) {
+        if (!cells.get_has_shift() || cells.get_used() == 0) {
+            continue;
+        }
+
+        // The per-stream flag can outlive a removed or cancelled shift. A
+        // different sequence can also have a pending shift in the same stream.
+        const uint32_t end = cells.used_max_p1();
+        for (uint32_t i = cells.used_min(); i < end; ++i) {
+            if (!cells.is_empty(i) && (seq_id == -1 || cells.seq_has(i, seq_id)) && cells.get_shift(i) != 0) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
-    GGML_UNUSED(flags);
+    const bool count_after_shift = io.is_counting() && flash_streaming && state_needs_shift(seq_id, flags);
 
     io.write(&n_stream, sizeof(n_stream));
 
@@ -57,7 +100,15 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
         }
 
         state_write_meta(io, cr, seq_id);
-        state_write_data(io, cr);
+
+        // seq_cp already updated the destination cells. Trace the queued copies
+        // backwards to find the physical data without mutating the cache on save.
+        for (size_t i = sc_info.sdst.size(); i > 0; --i) {
+            if (cr.strm == sc_info.sdst[i - 1]) {
+                cr.strm = sc_info.ssrc[i - 1];
+            }
+        }
+        state_write_data(io, cr, count_after_shift);
     }
 }
 
@@ -93,8 +144,13 @@ const slot_info_vec_t *   sinfos_in) {
     // clear() resets all streams at once, so doing it per stream below would keep only the last one
     if (seq_id == -1) {
         clear(true);
+    } else if (!sc_info.empty()) {
+        // State APIs synchronize before restore. Finish copies in order before
+        // even a partial restore can overwrite their source or destination.
+        apply_stream_copies();
     }
 
+    bool has_cells = false;
     for (uint32_t s = 0; s < n_stream; ++s) {
         uint32_t cell_count;
         io.read(&cell_count, sizeof(cell_count));
@@ -107,6 +163,7 @@ const slot_info_vec_t *   sinfos_in) {
             continue;
         }
 
+        has_cells = true;
         const uint32_t strm = seq_id == -1 ? s : seq_to_stream[seq_id];
 
         slot_info sinfo;
@@ -135,6 +192,15 @@ const slot_info_vec_t *   sinfos_in) {
         if (sinfos_out) {
             (*sinfos_out)[s] = sinfo;
         }
+        if (seq_id >= 0) {
+            record_edit(seq_id, 0);
+        }
+    }
+
+    // Nonempty records replace the destination in state_read_meta(). An empty
+    // sequence must replace it too, but only after reading every stream count.
+    if (seq_id >= 0 && !has_cells) {
+        seq_rm_cells(seq_id, -1, -1, /*allow_reclaim=*/ false);
     }
 }
 
@@ -221,18 +287,366 @@ void llama_kv_cache::state_write_meta(llama_io_write_i & io, const cell_ranges_t
     }
 }
 
-void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t & cr) const {
+void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t & cr, bool count_after_shift) const {
     const uint32_t v_trans_u32 = v_trans ? 1u : 0u;
     const uint32_t n_layer     = (uint32_t) layers.size();
 
     io.write(&v_trans_u32, sizeof(v_trans_u32));
     io.write(&n_layer, sizeof(n_layer));
 
-    if (flash_streaming && flash_streamer && !v_trans) {
-        uint32_t max_cell_end = 0;
+    // A pending shift migrates streamed KV back to RAM before the real write.
+    // Count the resulting tensor layout too: ON_DEVICE keeps those bytes off the wire.
+    if (flash_streaming && flash_streamer && !v_trans && !count_after_shift) {
+        size_t total_cells = 0;
         for (const auto & range : cr.data) {
-            max_cell_end = std::max(max_cell_end, range.second);
+            total_cells = kv_state_checked_add(total_cells, (size_t) (range.second - range.first), "flash_total_cells");
         }
+
+        // Fast counting path: compute exact serialized byte count with 0 UFS reads and 0 staging growth.
+        if (io.is_counting()) {
+            for (uint32_t ikv = 0; ikv < n_layer; ++ikv) {
+                const uint32_t il = layers[ikv].il;
+                const uint32_t n_embd_k_gqa = hparams.n_embd_k_gqa(il);
+                auto * k = layers[ikv].k_stream[cr.strm];
+                const int32_t k_type_i = (int32_t) k->type;
+                io.write(&k_type_i, sizeof(k_type_i));
+                const uint64_t k_size_row = ggml_row_size(k->type, n_embd_k_gqa);
+                io.write(&k_size_row, sizeof(k_size_row));
+                if (total_cells > 0) {
+                    io.write_count(kv_state_checked_mul(total_cells, (size_t) k_size_row, "flash_k_count_bytes"));
+                }
+            }
+            for (uint32_t ikv = 0; ikv < n_layer; ++ikv) {
+                const uint32_t il = layers[ikv].il;
+                const uint32_t n_embd_v_gqa = hparams.n_embd_v_gqa(il);
+                auto * v = layers[ikv].v_stream[cr.strm];
+                if (!v) {
+                    continue;
+                }
+                const int32_t v_type_i = (int32_t) v->type;
+                io.write(&v_type_i, sizeof(v_type_i));
+                const uint64_t v_size_row = ggml_row_size(v->type, n_embd_v_gqa);
+                io.write(&v_size_row, sizeof(v_size_row));
+                if (total_cells > 0) {
+                    io.write_count(kv_state_checked_mul(total_cells, (size_t) v_size_row, "flash_v_count_bytes"));
+                }
+            }
+            return;
+        }
+
+        // Empty payload: emit layer headers only without touching flash_streamer.
+        if (total_cells == 0) {
+            for (uint32_t ikv = 0; ikv < n_layer; ++ikv) {
+                const uint32_t il = layers[ikv].il;
+                const uint32_t n_embd_k_gqa = hparams.n_embd_k_gqa(il);
+                auto * k = layers[ikv].k_stream[cr.strm];
+                const int32_t k_type_i = (int32_t) k->type;
+                io.write(&k_type_i, sizeof(k_type_i));
+                const uint64_t k_size_row = ggml_row_size(k->type, n_embd_k_gqa);
+                io.write(&k_size_row, sizeof(k_size_row));
+            }
+            for (uint32_t ikv = 0; ikv < n_layer; ++ikv) {
+                const uint32_t il = layers[ikv].il;
+                const uint32_t n_embd_v_gqa = hparams.n_embd_v_gqa(il);
+                auto * v = layers[ikv].v_stream[cr.strm];
+                if (!v) {
+                    continue;
+                }
+                const int32_t v_type_i = (int32_t) v->type;
+                io.write(&v_type_i, sizeof(v_type_i));
+                const uint64_t v_size_row = ggml_row_size(v->type, n_embd_v_gqa);
+                io.write(&v_size_row, sizeof(v_size_row));
+            }
+            return;
+        }
+
+        // Bound save chunk strictly <= current staging capacity so staging_cap_tokens NEVER grows,
+        // and bypass QSA LRU insertion (allow_lru_insert = false) to avoid thrashing hot decode blocks.
+        const uint32_t stg_cap = flash_streamer->staging_capacity_tokens();
+        const size_t streamer_k_row = flash_streamer->k_row_bytes();
+        const size_t streamer_v_row = flash_streamer->v_row_bytes();
+        const size_t kv_row_sum = streamer_k_row + streamer_v_row;
+        constexpr size_t kSaveTargetBytes = 4u * 1024u * 1024u;
+        uint32_t target_toks = kv_row_sum > 0
+            ? (uint32_t) std::min<size_t>(4096u, std::max<size_t>(256u, kSaveTargetBytes / kv_row_sum))
+            : 2048u;
+        if (target_toks >= 64u) {
+            target_toks = (target_toks / 64u) * 64u;
+        }
+        const uint32_t chunk_cap = (stg_cap > 0u)
+            ? std::max<uint32_t>(1u, std::min<uint32_t>(target_toks, stg_cap))
+            : target_toks;
+
+        auto for_each_cell_chunk = [&](uint32_t ikv, std::vector<uint32_t> & cell_batch, auto && emit_fn) {
+            const uint32_t slot_id = ikv & 1u;
+            if (cr.data.size() == 1u) {
+                const auto & range = cr.data[0];
+                for (uint32_t pos = range.first; pos < range.second; ) {
+                    const uint32_t chunk = std::min<uint32_t>(chunk_cap, range.second - pos);
+                    const auto view = flash_streamer->gather_qsa_blocks(
+                        ikv, nullptr, 0u, 1u, pos, chunk, slot_id, /*allow_lru_insert=*/ false);
+                    if (view.n_tokens != chunk) {
+                        throw std::runtime_error("flash_streamer gather_qsa_blocks returned unexpected token count");
+                    }
+                    emit_fn(view, chunk);
+                    pos += chunk;
+                }
+                return;
+            }
+            // Fragmented cell ranges: batch ascending cell indices up to chunk_cap per gather call.
+            cell_batch.clear();
+            cell_batch.reserve(std::min<size_t>(total_cells, chunk_cap));
+            auto flush_batch = [&]() {
+                if (cell_batch.empty()) {
+                    return;
+                }
+                const uint32_t n_cur = (uint32_t) cell_batch.size();
+                const auto view = flash_streamer->gather_qsa_blocks(
+                    ikv, cell_batch.data(), n_cur, 1u, 0u, 0u, slot_id, /*allow_lru_insert=*/ false);
+                if (view.n_tokens != n_cur) {
+                    throw std::runtime_error("flash_streamer gather_qsa_blocks returned unexpected token count");
+                }
+                emit_fn(view, n_cur);
+                cell_batch.clear();
+            };
+            for (const auto & range : cr.data) {
+                for (uint32_t c = range.first; c < range.second; ++c) {
+                    cell_batch.push_back(c);
+                    if (cell_batch.size() == chunk_cap) {
+                        flush_batch();
+                    }
+                }
+            }
+            flush_batch();
+        };
+
+        // Single-pass 1.0x UFS read path: emit K and V payloads for each layer from the SAME
+        // bounded gather_qsa_blocks read into their exact legacy binary offsets (100% format-identical).
+        if (io.can_write_at() && n_layer > 0u) {
+            struct layer_write_plan {
+                int32_t  k_type_i   = 0;
+                uint64_t k_size_row = 0;
+                size_t   k_hdr_off  = 0;
+                size_t   k_data_off = 0;
+                bool     has_v      = false;
+                int32_t  v_type_i   = 0;
+                uint64_t v_size_row = 0;
+                size_t   v_hdr_off  = 0;
+                size_t   v_data_off = 0;
+            };
+
+            std::vector<layer_write_plan> plan(n_layer);
+            const size_t base_off = io.n_bytes();
+            size_t rel = base_off;
+
+            for (uint32_t ikv = 0; ikv < n_layer; ++ikv) {
+                const uint32_t il = layers[ikv].il;
+                const uint32_t n_embd_k_gqa = hparams.n_embd_k_gqa(il);
+                auto * k = layers[ikv].k_stream[cr.strm];
+                const uint64_t k_size_row = ggml_row_size(k->type, n_embd_k_gqa);
+                if (k_size_row != streamer_k_row) {
+                    throw std::runtime_error("flash_streamer K row size mismatch during state_write");
+                }
+                plan[ikv].k_type_i   = (int32_t) k->type;
+                plan[ikv].k_size_row = k_size_row;
+                plan[ikv].k_hdr_off  = rel;
+                rel = kv_state_checked_add(rel, sizeof(int32_t) + sizeof(uint64_t), "flash_k_hdr_off");
+                plan[ikv].k_data_off = rel;
+                rel = kv_state_checked_add(rel, kv_state_checked_mul(total_cells, (size_t) k_size_row, "flash_k_pay"), "flash_k_data_off");
+            }
+            for (uint32_t ikv = 0; ikv < n_layer; ++ikv) {
+                const uint32_t il = layers[ikv].il;
+                const uint32_t n_embd_v_gqa = hparams.n_embd_v_gqa(il);
+                auto * v = layers[ikv].v_stream[cr.strm];
+                if (!v) {
+                    continue;
+                }
+                const uint64_t v_size_row = ggml_row_size(v->type, n_embd_v_gqa);
+                if (v_size_row != streamer_v_row) {
+                    throw std::runtime_error("flash_streamer V row size mismatch during state_write");
+                }
+                plan[ikv].has_v      = true;
+                plan[ikv].v_type_i   = (int32_t) v->type;
+                plan[ikv].v_size_row = v_size_row;
+                plan[ikv].v_hdr_off  = rel;
+                rel = kv_state_checked_add(rel, sizeof(int32_t) + sizeof(uint64_t), "flash_v_hdr_off");
+                plan[ikv].v_data_off = rel;
+                rel = kv_state_checked_add(rel, kv_state_checked_mul(total_cells, (size_t) v_size_row, "flash_v_pay"), "flash_v_data_off");
+            }
+
+            io.begin_random_write_region(rel - base_off);
+            for (uint32_t ikv = 0; ikv < n_layer; ++ikv) {
+                const auto & lp = plan[ikv];
+                uint8_t k_hdr[sizeof(int32_t) + sizeof(uint64_t)];
+                std::memcpy(k_hdr,                   &lp.k_type_i,   sizeof(lp.k_type_i));
+                std::memcpy(k_hdr + sizeof(int32_t), &lp.k_size_row, sizeof(lp.k_size_row));
+                io.write_at(lp.k_hdr_off, k_hdr, sizeof(k_hdr));
+
+                if (lp.has_v) {
+                    uint8_t v_hdr[sizeof(int32_t) + sizeof(uint64_t)];
+                    std::memcpy(v_hdr,                   &lp.v_type_i,   sizeof(lp.v_type_i));
+                    std::memcpy(v_hdr + sizeof(int32_t), &lp.v_size_row, sizeof(lp.v_size_row));
+                    io.write_at(lp.v_hdr_off, v_hdr, sizeof(v_hdr));
+                }
+            }
+
+            // For large contiguous saves (>= 4 MiB, > 1 chunk), overlap flash_streamer's 2 existing
+            // staging slots (slot 0 / slot 1, ZERO extra RAM) so gather_qsa_blocks(next) runs in
+            // parallel with io.write_at(cur) across UFS full-duplex lanes.
+            constexpr size_t kMinSavePipelineBytes = 4u * 1024u * 1024u;
+            const size_t total_kv_save_bytes = rel - base_off;
+            if (cr.data.size() == 1u && total_kv_save_bytes >= kMinSavePipelineBytes) {
+                const auto & range = cr.data[0];
+                struct save_chunk_job {
+                    uint32_t ikv;
+                    uint32_t pos;
+                    uint32_t n_cur;
+                    size_t   k_dst;
+                    size_t   v_dst;
+                };
+                std::vector<save_chunk_job> sjobs;
+                sjobs.reserve((size_t) n_layer * ((size_t) (range.second - range.first + chunk_cap - 1u) / chunk_cap));
+                for (uint32_t ikv = 0; ikv < n_layer; ++ikv) {
+                    const auto & lp = plan[ikv];
+                    size_t k_dst = lp.k_data_off;
+                    size_t v_dst = lp.v_data_off;
+                    for (uint32_t pos = range.first; pos < range.second; ) {
+                        const uint32_t n_cur = std::min<uint32_t>(chunk_cap, range.second - pos);
+                        sjobs.push_back({ ikv, pos, n_cur, k_dst, v_dst });
+                        k_dst += (size_t) n_cur * (size_t) lp.k_size_row;
+                        if (lp.has_v) {
+                            v_dst += (size_t) n_cur * (size_t) lp.v_size_row;
+                        }
+                        pos += n_cur;
+                    }
+                }
+
+                if (sjobs.size() > 1u) {
+                    struct save_pipe_slot {
+                        llama_qwen4_kv_streamer::layer_view view{};
+                        bool                                ready = false;
+                        std::exception_ptr                  err;
+                    };
+                    save_pipe_slot pslots[2];
+                    std::mutex              smu;
+                    std::condition_variable scv;
+                    bool                    cancelled = false;
+                    std::thread             producer;
+                    bool                    started_thread = false;
+
+                    try {
+                        producer = std::thread([&]() {
+                            for (size_t wi = 0; wi < sjobs.size(); ++wi) {
+                                const uint32_t sid = (uint32_t) (wi & 1u);
+                                auto & sl = pslots[sid];
+                                {
+                                    std::unique_lock<std::mutex> lk(smu);
+                                    scv.wait(lk, [&]() { return cancelled || !sl.ready; });
+                                    if (cancelled) {
+                                        return;
+                                    }
+                                }
+                                llama_qwen4_kv_streamer::layer_view local_view{};
+                                std::exception_ptr local_err;
+                                try {
+                                    const auto & sj = sjobs[wi];
+                                    local_view = flash_streamer->gather_qsa_blocks(
+                                        sj.ikv, nullptr, 0u, 1u, sj.pos, sj.n_cur, sid, /*allow_lru_insert=*/ false);
+                                    if (local_view.n_tokens != sj.n_cur) {
+                                        throw std::runtime_error("flash_streamer gather_qsa_blocks returned unexpected token count");
+                                    }
+                                } catch (...) {
+                                    local_err = std::current_exception();
+                                }
+                                {
+                                    std::lock_guard<std::mutex> lk(smu);
+                                    sl.view  = local_view;
+                                    sl.err   = local_err;
+                                    sl.ready = true;
+                                }
+                                scv.notify_all();
+                                if (local_err) {
+                                    return;
+                                }
+                            }
+                        });
+                        started_thread = true;
+                    } catch (const std::system_error &) {
+                        started_thread = false;
+                    }
+
+                    if (started_thread) {
+                        struct save_join_guard {
+                            std::mutex &              mu;
+                            std::condition_variable & cv;
+                            bool &                    cancel_flag;
+                            std::thread &             th;
+                            ~save_join_guard() {
+                                {
+                                    std::lock_guard<std::mutex> lk(mu);
+                                    cancel_flag = true;
+                                }
+                                cv.notify_all();
+                                if (th.joinable()) {
+                                    th.join();
+                                }
+                            }
+                        } join_guard{ smu, scv, cancelled, producer };
+
+                        for (size_t wi = 0; wi < sjobs.size(); ++wi) {
+                            const uint32_t sid = (uint32_t) (wi & 1u);
+                            auto & sl = pslots[sid];
+                            llama_qwen4_kv_streamer::layer_view view{};
+                            std::exception_ptr gather_err;
+                            {
+                                std::unique_lock<std::mutex> lk(smu);
+                                scv.wait(lk, [&]() { return sl.ready; });
+                                view       = sl.view;
+                                gather_err = sl.err;
+                            }
+                            if (gather_err) {
+                                std::rethrow_exception(gather_err);
+                            }
+                            const auto & sj = sjobs[wi];
+                            const auto & lp = plan[sj.ikv];
+                            io.write_at(sj.k_dst, view.k_data, (size_t) sj.n_cur * (size_t) lp.k_size_row);
+                            if (lp.has_v) {
+                                io.write_at(sj.v_dst, view.v_data, (size_t) sj.n_cur * (size_t) lp.v_size_row);
+                            }
+                            {
+                                std::lock_guard<std::mutex> lk(smu);
+                                sl.ready = false;
+                            }
+                            scv.notify_all();
+                        }
+                        io.end_random_write_region();
+                        return;
+                    }
+                }
+            }
+
+            std::vector<uint32_t> cell_batch;
+            for (uint32_t ikv = 0; ikv < n_layer; ++ikv) {
+                const auto & lp = plan[ikv];
+                size_t k_dst = lp.k_data_off;
+                size_t v_dst = lp.v_data_off;
+                for_each_cell_chunk(ikv, cell_batch, [&](const llama_qwen4_kv_streamer::layer_view & view, uint32_t n_cur) {
+                    const size_t k_bytes = (size_t) n_cur * (size_t) lp.k_size_row;
+                    io.write_at(k_dst, view.k_data, k_bytes);
+                    k_dst += k_bytes;
+                    if (lp.has_v) {
+                        const size_t v_bytes = (size_t) n_cur * (size_t) lp.v_size_row;
+                        io.write_at(v_dst, view.v_data, v_bytes);
+                        v_dst += v_bytes;
+                    }
+                });
+            }
+            io.end_random_write_region();
+            return;
+        }
+
+        // Sequential fallback for writers without random-write support (still 0 staging growth, 0 LRU thrash).
+        std::vector<uint32_t> cell_batch;
         for (uint32_t ikv = 0; ikv < n_layer; ++ikv) {
             const uint32_t il = layers[ikv].il;
             const uint32_t n_embd_k_gqa = hparams.n_embd_k_gqa(il);
@@ -240,14 +654,13 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
             const int32_t k_type_i = (int32_t) k->type;
             io.write(&k_type_i, sizeof(k_type_i));
             const uint64_t k_size_row = ggml_row_size(k->type, n_embd_k_gqa);
-            io.write(&k_size_row, sizeof(k_size_row));
-            if (max_cell_end > 0) {
-                const auto view = flash_streamer->acquire_layer(ikv, max_cell_end);
-                for (const auto & range : cr.data) {
-                    const size_t range_size = range.second - range.first;
-                    io.write(view.k_data + (size_t) range.first * k_size_row, range_size * k_size_row);
-                }
+            if (k_size_row != streamer_k_row) {
+                throw std::runtime_error("flash_streamer K row size mismatch during state_write");
             }
+            io.write(&k_size_row, sizeof(k_size_row));
+            for_each_cell_chunk(ikv, cell_batch, [&](const llama_qwen4_kv_streamer::layer_view & view, uint32_t n_cur) {
+                io.write(view.k_data, (size_t) n_cur * (size_t) k_size_row);
+            });
         }
         for (uint32_t ikv = 0; ikv < n_layer; ++ikv) {
             const uint32_t il = layers[ikv].il;
@@ -259,14 +672,13 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
             const int32_t v_type_i = (int32_t) v->type;
             io.write(&v_type_i, sizeof(v_type_i));
             const uint64_t v_size_row = ggml_row_size(v->type, n_embd_v_gqa);
-            io.write(&v_size_row, sizeof(v_size_row));
-            if (max_cell_end > 0) {
-                const auto view = flash_streamer->acquire_layer(ikv, max_cell_end);
-                for (const auto & range : cr.data) {
-                    const size_t range_size = range.second - range.first;
-                    io.write(view.v_data + (size_t) range.first * v_size_row, range_size * v_size_row);
-                }
+            if (v_size_row != streamer_v_row) {
+                throw std::runtime_error("flash_streamer V row size mismatch during state_write");
             }
+            io.write(&v_size_row, sizeof(v_size_row));
+            for_each_cell_chunk(ikv, cell_batch, [&](const llama_qwen4_kv_streamer::layer_view & view, uint32_t n_cur) {
+                io.write(view.v_data, (size_t) n_cur * (size_t) v_size_row);
+            });
         }
         return;
     }
@@ -589,7 +1001,286 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
     }
 
     if (flash_streaming && flash_streamer && !v_trans) {
+        const size_t streamer_k_row = flash_streamer->k_row_bytes();
+        const size_t streamer_v_row = flash_streamer->v_row_bytes();
+
+        // Zero-spike layer-by-layer chunked parallel restore when random-access read is available:
+        //   Phase 1: sequentially validate ALL K/V layer headers & record exact payload offsets
+        //            while checking bounds via io.skip() (zero payload reads, zero writes on error).
+        //   Phase 2: stream K/V chunks in <= 5 MiB double-buffered slots (<= 10 MiB total transient
+        //            heap vs +744..1,489 MiB old k_bufs) via parallel pread overlapped with
+        //            flash_streamer->write_tokens().
+        if (io.can_read_at()) {
+            struct layer_read_plan {
+                size_t k_off = 0;
+                size_t k_row = 0;
+                bool   has_v = false;
+                size_t v_off = 0;
+                size_t v_row = 0;
+            };
+
+            std::vector<layer_read_plan> plan(layers.size());
+            size_t max_k_row = 0;
+            size_t max_v_row = 0;
+            size_t total_kv_bytes = 0;
+
+            for (uint32_t ikv = 0; ikv < layers.size(); ++ikv) {
+                const uint32_t il = layers[ikv].il;
+                const uint32_t n_embd_k_gqa = hparams.n_embd_k_gqa(il);
+                auto * k = layers[ikv].k_stream[strm];
+                int32_t k_type_i_ref;
+                io.read(&k_type_i_ref, sizeof(k_type_i_ref));
+                if ((int32_t) k->type != k_type_i_ref) {
+                    LLAMA_LOG_ERROR("%s: mismatched key type (%d != %d, layer %d)\n", __func__, (int32_t) k->type, k_type_i_ref, il);
+                    return false;
+                }
+                uint64_t k_size_row_ref;
+                io.read(&k_size_row_ref, sizeof(k_size_row_ref));
+                const size_t k_size_row = ggml_row_size(k->type, n_embd_k_gqa);
+                if (k_size_row != k_size_row_ref || k_size_row != streamer_k_row) {
+                    LLAMA_LOG_ERROR("%s: mismatched key row size (%zu != %zu, layer %d)\n", __func__, k_size_row, (size_t) k_size_row_ref, il);
+                    return false;
+                }
+                plan[ikv].k_off = io.n_bytes();
+                plan[ikv].k_row = k_size_row;
+                if (cell_count > 0) {
+                    const size_t k_bytes = kv_state_checked_mul((size_t) cell_count, k_size_row, "flash_read_k_bytes");
+                    io.skip(k_bytes);
+                    max_k_row = std::max(max_k_row, k_size_row);
+                    total_kv_bytes = kv_state_checked_add(total_kv_bytes, k_bytes, "flash_read_total_kv");
+                }
+            }
+
+            for (uint32_t ikv = 0; ikv < layers.size(); ++ikv) {
+                const uint32_t il = layers[ikv].il;
+                const uint32_t n_embd_v_gqa = hparams.n_embd_v_gqa(il);
+                auto * v = layers[ikv].v_stream[strm];
+                if (!v) {
+                    continue;
+                }
+                int32_t v_type_i_ref;
+                io.read(&v_type_i_ref, sizeof(v_type_i_ref));
+                if ((int32_t) v->type != v_type_i_ref) {
+                    LLAMA_LOG_ERROR("%s: mismatched value type (%d != %d, layer %d)\n", __func__, (int32_t) v->type, v_type_i_ref, il);
+                    return false;
+                }
+                uint64_t v_size_row_ref;
+                io.read(&v_size_row_ref, sizeof(v_size_row_ref));
+                const size_t v_size_row = ggml_row_size(v->type, n_embd_v_gqa);
+                if (v_size_row != v_size_row_ref || v_size_row != streamer_v_row) {
+                    LLAMA_LOG_ERROR("%s: mismatched value row size (%zu != %zu, layer %d)\n", __func__, v_size_row, (size_t) v_size_row_ref, il);
+                    return false;
+                }
+                plan[ikv].has_v = true;
+                plan[ikv].v_off = io.n_bytes();
+                plan[ikv].v_row = v_size_row;
+                if (cell_count > 0) {
+                    const size_t v_bytes = kv_state_checked_mul((size_t) cell_count, v_size_row, "flash_read_v_bytes");
+                    io.skip(v_bytes);
+                    max_v_row = std::max(max_v_row, v_size_row);
+                    total_kv_bytes = kv_state_checked_add(total_kv_bytes, v_bytes, "flash_read_total_kv");
+                }
+            }
+
+            if (cell_count == 0) {
+                return true;
+            }
+            const bool contiguous = sinfo.is_contiguous();
+            if (!contiguous && (sinfo.idxs.empty() || sinfo.idxs[0].size() != cell_count)) {
+                LLAMA_LOG_ERROR("%s: invalid non-contiguous slot_info during flash state_read\n", __func__);
+                return false;
+            }
+
+            // Derive chunk size dynamically from row bytes targeting ~5 MiB per slot (> 4 MiB parallel
+            // pread threshold across F16/Q8_0/Q4_0/TQ4_0/TQ3_0, and 2 slots <= 10 MiB total heap).
+            constexpr size_t kSlotBudgetBytes = 5u * 1024u * 1024u;
+            const size_t row_sum = max_k_row + max_v_row;
+            uint32_t chunk_tokens = row_sum > 0
+                ? (uint32_t) std::max<size_t>(64u, kSlotBudgetBytes / row_sum)
+                : 2048u;
+            if (chunk_tokens >= 64u) {
+                chunk_tokens = (chunk_tokens / 64u) * 64u;
+            }
+            chunk_tokens = std::min<uint32_t>(cell_count, std::max<uint32_t>(1u, chunk_tokens));
+
+            struct chunk_job {
+                uint32_t ikv;
+                uint32_t i0;
+                uint32_t n_cur;
+            };
+            std::vector<chunk_job> jobs;
+            jobs.reserve(layers.size() * ((size_t) (cell_count + chunk_tokens - 1u) / chunk_tokens));
+            for (uint32_t ikv = 0; ikv < layers.size(); ++ikv) {
+                if (!plan[ikv].has_v) {
+                    continue;
+                }
+                for (uint32_t i0 = 0; i0 < cell_count; i0 += chunk_tokens) {
+                    const uint32_t n_cur = std::min<uint32_t>(chunk_tokens, cell_count - i0);
+                    jobs.push_back({ ikv, i0, n_cur });
+                }
+            }
+            if (jobs.empty()) {
+                return true;
+            }
+
+            auto read_job_into = [&](const chunk_job & job, std::vector<uint8_t> & k_buf, std::vector<uint8_t> & v_buf) {
+                const auto & lp = plan[job.ikv];
+                const size_t k_bytes = (size_t) job.n_cur * lp.k_row;
+                const size_t v_bytes = (size_t) job.n_cur * lp.v_row;
+                const llama_io_read_range ranges[2] = {
+                    { lp.k_off + (size_t) job.i0 * lp.k_row, k_buf.data(), k_bytes },
+                    { lp.v_off + (size_t) job.i0 * lp.v_row, v_buf.data(), v_bytes },
+                };
+                io.read_ranges_at(ranges, 2u);
+            };
+
+            auto write_job_from = [&](const chunk_job & job, const uint8_t * k_data, const uint8_t * v_data) {
+                const auto & lp = plan[job.ikv];
+                if (contiguous) {
+                    flash_streamer->write_tokens(job.ikv, sinfo.head() + job.i0, job.n_cur, k_data, v_data);
+                    return;
+                }
+                uint32_t j = 0;
+                while (j < job.n_cur) {
+                    const uint32_t run_pos = sinfo.idxs[0][job.i0 + j];
+                    uint32_t run_len = 1u;
+                    while (j + run_len < job.n_cur &&
+                           sinfo.idxs[0][job.i0 + j + run_len] == run_pos + run_len) {
+                        ++run_len;
+                    }
+                    flash_streamer->write_tokens(
+                        job.ikv, run_pos, run_len,
+                        k_data + (size_t) j * lp.k_row,
+                        v_data + (size_t) j * lp.v_row);
+                    j += run_len;
+                }
+            };
+
+            constexpr size_t kMinPipelineBytes = 4u * 1024u * 1024u;
+            const bool want_pipeline = jobs.size() > 1u && total_kv_bytes >= kMinPipelineBytes;
+
+            if (!want_pipeline) {
+                std::vector<uint8_t> k_buf((size_t) chunk_tokens * max_k_row);
+                std::vector<uint8_t> v_buf((size_t) chunk_tokens * max_v_row);
+                try {
+                    for (const auto & job : jobs) {
+                        read_job_into(job, k_buf, v_buf);
+                        write_job_from(job, k_buf.data(), v_buf.data());
+                    }
+                } catch (const std::exception & e) {
+                    LLAMA_LOG_ERROR("%s: chunked flash restore failed during state_read: %s\n", __func__, e.what());
+                    return false;
+                }
+                return true;
+            }
+
+            // Double-buffered async prefetch pipeline: overlaps parallel snapshot pread with
+            // flash_streamer block-packing + UFS write_tokens while capping heap to 2 slots (~10 MiB).
+            struct pipe_slot {
+                std::vector<uint8_t> k_buf;
+                std::vector<uint8_t> v_buf;
+                bool                 ready = false;
+                std::exception_ptr   err;
+            };
+            pipe_slot slots[2];
+            for (auto & s : slots) {
+                s.k_buf.resize((size_t) chunk_tokens * max_k_row);
+                s.v_buf.resize((size_t) chunk_tokens * max_v_row);
+            }
+
+            std::mutex              pmu;
+            std::condition_variable pcv;
+            bool                    cancelled = false;
+            std::thread             producer;
+
+            try {
+                producer = std::thread([&]() {
+                    for (size_t wi = 0; wi < jobs.size(); ++wi) {
+                        auto & sl = slots[wi & 1u];
+                        {
+                            std::unique_lock<std::mutex> lk(pmu);
+                            pcv.wait(lk, [&]() { return cancelled || !sl.ready; });
+                            if (cancelled) {
+                                return;
+                            }
+                        }
+                        std::exception_ptr local_err;
+                        try {
+                            read_job_into(jobs[wi], sl.k_buf, sl.v_buf);
+                        } catch (...) {
+                            local_err = std::current_exception();
+                        }
+                        {
+                            std::lock_guard<std::mutex> lk(pmu);
+                            sl.err   = local_err;
+                            sl.ready = true;
+                        }
+                        pcv.notify_all();
+                        if (local_err) {
+                            return;
+                        }
+                    }
+                });
+            } catch (const std::system_error &) {
+                // Resource-constrained fallback: reuse slots[0] synchronously without spawning a thread.
+                try {
+                    for (const auto & job : jobs) {
+                        read_job_into(job, slots[0].k_buf, slots[0].v_buf);
+                        write_job_from(job, slots[0].k_buf.data(), slots[0].v_buf.data());
+                    }
+                } catch (const std::exception & e) {
+                    LLAMA_LOG_ERROR("%s: chunked flash restore failed during state_read: %s\n", __func__, e.what());
+                    return false;
+                }
+                return true;
+            }
+
+            struct producer_join_guard {
+                std::mutex &              mu;
+                std::condition_variable & cv;
+                bool &                    cancel_flag;
+                std::thread &             th;
+                ~producer_join_guard() {
+                    {
+                        std::lock_guard<std::mutex> lk(mu);
+                        cancel_flag = true;
+                    }
+                    cv.notify_all();
+                    if (th.joinable()) {
+                        th.join();
+                    }
+                }
+            } join_guard{ pmu, pcv, cancelled, producer };
+
+            try {
+                for (size_t wi = 0; wi < jobs.size(); ++wi) {
+                    auto & sl = slots[wi & 1u];
+                    std::exception_ptr read_err;
+                    {
+                        std::unique_lock<std::mutex> lk(pmu);
+                        pcv.wait(lk, [&]() { return sl.ready; });
+                        read_err = sl.err;
+                    }
+                    if (read_err) {
+                        std::rethrow_exception(read_err);
+                    }
+                    write_job_from(jobs[wi], sl.k_buf.data(), sl.v_buf.data());
+                    {
+                        std::lock_guard<std::mutex> lk(pmu);
+                        sl.ready = false;
+                    }
+                    pcv.notify_all();
+                }
+            } catch (const std::exception & e) {
+                LLAMA_LOG_ERROR("%s: chunked flash restore failed during state_read: %s\n", __func__, e.what());
+                return false;
+            }
+            return true;
+        }
+
+        // Sequential fallback for readers that do not support random-access pread.
         std::vector<std::vector<uint8_t>> k_bufs(layers.size());
+        std::vector<size_t> k_rows(layers.size(), 0u);
         for (uint32_t ikv = 0; ikv < layers.size(); ++ikv) {
             const uint32_t il = layers[ikv].il;
             const uint32_t n_embd_k_gqa = hparams.n_embd_k_gqa(il);
@@ -603,12 +1294,13 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
             uint64_t k_size_row_ref;
             io.read(&k_size_row_ref, sizeof(k_size_row_ref));
             const size_t k_size_row = ggml_row_size(k->type, n_embd_k_gqa);
-            if (k_size_row != k_size_row_ref) {
+            if (k_size_row != k_size_row_ref || k_size_row != streamer_k_row) {
                 LLAMA_LOG_ERROR("%s: mismatched key row size (%zu != %zu, layer %d)\n", __func__, k_size_row, (size_t) k_size_row_ref, il);
                 return false;
             }
+            k_rows[ikv] = k_size_row;
             if (cell_count > 0) {
-                k_bufs[ikv].resize((size_t) cell_count * k_size_row);
+                k_bufs[ikv].resize(kv_state_checked_mul((size_t) cell_count, k_size_row, "flash_seq_k_buf"));
                 io.read(k_bufs[ikv].data(), k_bufs[ikv].size());
             }
         }
@@ -629,12 +1321,12 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
             uint64_t v_size_row_ref;
             io.read(&v_size_row_ref, sizeof(v_size_row_ref));
             const size_t v_size_row = ggml_row_size(v->type, n_embd_v_gqa);
-            if (v_size_row != v_size_row_ref) {
+            if (v_size_row != v_size_row_ref || v_size_row != streamer_v_row) {
                 LLAMA_LOG_ERROR("%s: mismatched value row size (%zu != %zu, layer %d)\n", __func__, v_size_row, (size_t) v_size_row_ref, il);
                 return false;
             }
             if (cell_count > 0) {
-                v_tmp.resize((size_t) cell_count * v_size_row);
+                v_tmp.resize(kv_state_checked_mul((size_t) cell_count, v_size_row, "flash_seq_v_buf"));
                 io.read(v_tmp.data(), v_tmp.size());
                 try {
                     if (sinfo.is_contiguous()) {
@@ -649,7 +1341,7 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
                                 ++run_len;
                             }
                             flash_streamer->write_tokens(ikv, run_pos, run_len,
-                                    k_bufs[ikv].data() + (size_t) i * stream_k_row_bytes,
+                                    k_bufs[ikv].data() + (size_t) i * k_rows[ikv],
                                     v_tmp.data() + (size_t) i * v_size_row);
                             i += run_len;
                         }

@@ -92,10 +92,17 @@ static void set_tensor_data_det(ggml_tensor * t, void * ud) {
         const size_t n = nbytes / sizeof(float);
         float * f = reinterpret_cast<float *>(buf.data());
         const bool is_norm = std::strstr(t->name, "norm") != nullptr;
+        // Qwen4 stores -exp(A_log) in ssm_a. A positive value makes recurrent
+        // state grow exponentially during the 16K prefill.
+        const char * field = std::strrchr(t->name, '.');
+        const bool is_decay = field && std::strcmp(field, ".ssm_a") == 0;
         for (size_t i = 0; i < n; ++i) {
             seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
             const float r = (float) ((int32_t) (seed >> 33) % 1000) / 1000.0f;
             f[i] = is_norm ? (1.0f + 0.05f * r) : (0.06f * r);
+            if (is_decay) {
+                f[i] = -0.01f - 0.06f * r;
+            }
         }
     }
     ggml_backend_tensor_set(t, buf.data(), 0, nbytes);
@@ -204,7 +211,14 @@ static float max_abs_diff(const std::vector<float> & a, const std::vector<float>
     float md = 0.0f;
     arg_a = 0;
     arg_b = 0;
+    if (a.empty() || a.size() != b.size()) {
+        return INFINITY;
+    }
     for (size_t i = 0; i < a.size(); ++i) {
+        // A NaN difference never updates the maximum and would look bit-exact.
+        if (!std::isfinite(a[i]) || !std::isfinite(b[i])) {
+            return INFINITY;
+        }
         const float d = std::fabs(a[i] - b[i]);
         if (d > md) md = d;
         if (a[i] > a[arg_a]) arg_a = (uint32_t) i;

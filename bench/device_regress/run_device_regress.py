@@ -8,14 +8,14 @@ or custom ADB wrapper paths):
   - text_spec (`quick` default): 2 greedy completions (temp=0, seed=42),
     exact R1 == R2 SHA-256 parity, logcat 0-SSR/crash check, ΔMemAvailable, and
     optional --baseline regression gate (TPS drop & memory rise thresholds).
-  - longctx_kvsnap: ~8K-16K needle prompt + second-turn KV-cache/snapshot
-    reload latency & needle recall check.
-  - vlm: pure-Python 64x64 high-contrast geometric PNG sent as data URI to
-    /v1/chat/completions, verifying HTTP 200, non-empty reply, and 0 SSR/crash.
+  - longctx_kvsnap: two different records in a long prompt, measuring
+    two-turn recall and reported prompt reuse without restarting the service.
+  - vlm: two contrasting 64x64 PNGs sent to /v1/chat/completions with
+    the same question. Verify the visible answer changes with the image.
   - imagegen: /v1/images/generations (or inspecting --image-out PNG), decoded
     via pure Python with PIL fallback, verifying >=64x64 dimensions and pixel
     luma std >= 5.0 (catching solid-grey/solid-black regressions).
-  - android_ui: runs `adb shell am instrument -w ...` (supports --ui-filter),
+  - android_ui: runs `adb shell am instrument -w -r ...` (supports --ui-filter),
     parses OK (N tests) / FAILURES!!!, and checks 0 SSR/crash.
   - full: runs text_spec + longctx_kvsnap + vlm + imagegen + android_ui
     (individually skippable via --skip-longctx, --skip-vlm, --skip-imagegen,
@@ -45,6 +45,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 SCHEMA_VERSION = 1
+DEFAULT_SERVER_URL = "http://127.0.0.1:8080"
+DEFAULT_IMAGE_SERVER_URL = "http://127.0.0.1:8081"
 DEFAULT_PACKAGE = "com.mobiinfer.demo"
 DEFAULT_TEST_RUNNER = "com.mobiinfer.demo.test/androidx.test.runner.AndroidJUnitRunner"
 DEFAULT_UI_FILTER = "com.mobiinfer.demo.ExampleInstrumentedTest"
@@ -78,6 +80,16 @@ def build_api_url(server_url: str, endpoint_path: str) -> str:
     return f"{base}/v1{rel}"
 
 
+def image_endpoint(args: argparse.Namespace) -> Tuple[str, str]:
+    """Use separate app services unless a single custom gateway was supplied."""
+    if args.image_server_url:
+        return args.image_server_url, args.image_api_key or ""
+    if build_api_url(args.server_url, "/v1") == build_api_url(DEFAULT_SERVER_URL, "/v1"):
+        return DEFAULT_IMAGE_SERVER_URL, args.image_api_key or ""
+    # Legacy --server-url targets one shared gateway for both suites.
+    return args.server_url, args.api_key if args.image_api_key is None else args.image_api_key
+
+
 def resolve_suite_plan(
     suite: str,
     *,
@@ -108,7 +120,10 @@ def resolve_suite_plan(
 # Pure-Python PNG Generator & Decoder (with PIL fallback)
 # ---------------------------------------------------------------------------
 
-def make_checkerboard_png_bytes(width: int = 64, height: int = 64, cell: int = 8) -> bytes:
+def make_checkerboard_png_bytes(
+    width: int = 64, height: int = 64, cell: int = 8,
+    *, accent: Optional[Tuple[int, int, int]] = None,
+) -> bytes:
     """Generate a deterministic high-contrast geometric RGB PNG using Python stdlib only."""
     if width <= 0 or height <= 0:
         raise ValueError(f"PNG dimensions must be positive: {width}x{height}")
@@ -122,7 +137,9 @@ def make_checkerboard_png_bytes(width: int = 64, height: int = 64, cell: int = 8
         for x in range(width):
             cx = x // cell
             is_even = ((cx + cy) & 1) == 0
-            if x < half_w and y < half_h:
+            if accent is not None:
+                rgb = accent if is_even else (248, 248, 248)
+            elif x < half_w and y < half_h:
                 # Top-left quadrant: crisp crimson vs white checkerboard
                 rgb = (235, 32, 32) if is_even else (248, 248, 248)
             elif x >= half_w and y < half_h:
@@ -609,43 +626,45 @@ _RE_INSTR_SUMMARY = re.compile(
 )
 
 
-def parse_am_instrument_output(output: str, returncode: int = 0) -> Dict[str, Any]:
-    """Parse `adb shell am instrument -w` output into pass/fail counts."""
+def parse_am_instrument_output(
+    output: str, returncode: int = 0, *, require_raw: bool = False,
+) -> Dict[str, Any]:
+    """Parse archived JUnit summaries or validate the raw events requested by the runner."""
     m_ok = _RE_INSTR_OK.search(output)
     m_sum = _RE_INSTR_SUMMARY.search(output)
-    has_failures_banner = bool(_RE_INSTR_FAILURES.search(output))
-    has_fatal = bool(
-        re.search(r"(?:INSTRUMENTATION_FAILED|Process crashed|ShortMsg=)", output)
-    )
-
-    tests_run = 0
-    tests_passed = 0
-    tests_failed = 0
-    passed = False
+    summary = m_sum or m_ok
+    tests_run = int(summary.group(1)) if summary else 0
+    tests_failed = int(m_sum.group(2)) + int(m_sum.group(3) or 0) if m_sum else 0
+    tests_passed = max(0, tests_run - tests_failed)
+    tests_skipped = 0
     error: Optional[str] = None
 
-    if m_sum:
-        tests_run = int(m_sum.group(1))
-        failures = int(m_sum.group(2))
-        errors = int(m_sum.group(3) or 0)
-        tests_failed = failures + errors
-        tests_passed = max(0, tests_run - tests_failed)
-        passed = (returncode == 0) and not has_failures_banner and not has_fatal and tests_failed == 0 and tests_run > 0
-        if not passed:
-            error = f"{tests_failed}/{tests_run} instrumentation tests failed"
-    elif m_ok:
-        tests_run = int(m_ok.group(1))
-        tests_passed = tests_run
-        tests_failed = 0
-        passed = (returncode == 0) and not has_failures_banner and not has_fatal and tests_run > 0
-        if tests_run == 0:
-            error = "0 instrumentation tests ran"
-        elif not passed:
-            error = f"am instrument exited rc={returncode} or reported crash"
-    else:
-        tests_failed = 1
-        passed = False
-        error = "unrecognized am instrument output" if not has_fatal else "instrumentation crashed or failed to start"
+    has_fatal = re.search(r"INSTRUMENTATION_(?:FAILED|ABORTED)|Process crashed|shortMsg=", output, re.I)
+    if returncode or has_fatal:
+        error = f"am instrument exited rc={returncode} or reported a crash"
+    elif not summary:
+        error = "unrecognized am instrument output"
+    elif tests_run == 0:
+        error = "0 instrumentation tests ran"
+    elif tests_failed or _RE_INSTR_FAILURES.search(output):
+        error = f"{tests_failed}/{tests_run} instrumentation tests failed"
+
+    # AndroidJUnitRunner can print OK even when all tests were ignored (-3)
+    # or failed assumptions (-4). The final -1 is a runner result, not a test.
+    if require_raw or "INSTRUMENTATION_" in output:
+        codes = [int(v) for v in re.findall(r"(?m)^INSTRUMENTATION_STATUS_CODE:\s*(-?\d+)\s*$", output)]
+        finals = re.findall(r"(?m)^INSTRUMENTATION_CODE:\s*(-?\d+)\s*$", output)
+        totals = re.findall(r"(?m)^INSTRUMENTATION_STATUS: numtests=(\d+)\s*$", output)
+        tests_passed = codes.count(0)
+        tests_skipped = codes.count(-3) + codes.count(-4)
+        tests_failed = max(tests_failed, sum(code < 0 for code in codes) - tests_skipped)
+        if tests_failed or tests_skipped:
+            error = f"instrumentation failed={tests_failed}, skipped={tests_skipped}"
+        elif (
+            finals != ["-1"] or codes.count(1) != tests_run or tests_passed != tests_run
+            or any(int(total) != tests_run for total in totals)
+        ):
+            error = error or "incomplete instrumentation results or test count mismatch"
 
     summary_line = ""
     for line in reversed(output.splitlines()):
@@ -655,10 +674,11 @@ def parse_am_instrument_output(output: str, returncode: int = 0) -> Dict[str, An
             break
 
     return {
-        "passed": passed,
+        "passed": error is None,
         "tests_run": tests_run,
         "tests_passed": tests_passed,
         "tests_failed": tests_failed,
+        "tests_skipped": tests_skipped,
         "returncode": returncode,
         "summary_line": summary_line,
         "error": error,
@@ -709,27 +729,47 @@ class AdbClient:
     def logcat_timestamp(self) -> str:
         if not self.enabled:
             return ""
-        proc = self.run("shell", 'date "+%m-%d %H:%M:%S.000"', timeout=15.0, check=False)
-        return proc.stdout.strip()
+        try:
+            proc = self.run("shell", 'date "+%m-%d %H:%M:%S.000"', timeout=15.0, check=False)
+        except (OSError, subprocess.TimeoutExpired):
+            return ""
+        return proc.stdout.strip() if proc.returncode == 0 else ""
 
     def scan_logcat_since(self, since_ts: str) -> Dict[str, Any]:
+        unchecked = {
+            "logcat_checked": False,
+            "ssr_detected": None,
+            "crash_detected": None,
+            "ssr_count": None,
+            "crash_count": None,
+            "ssr_lines": [],
+            "crash_lines": [],
+        }
         if not self.enabled:
-            return {
-                "logcat_checked": False,
-                "ssr_detected": False,
-                "crash_detected": False,
-                "ssr_count": 0,
-                "crash_count": 0,
-                "ssr_lines": [],
-                "crash_lines": [],
-            }
-        if since_ts:
+            return unchecked
+        if not since_ts:
+            return {**unchecked, "error": "missing device logcat start time"}
+        try:
             proc = self.run("logcat", "-d", "-T", since_ts, timeout=30.0, check=False)
-        else:
-            proc = self.run("logcat", "-d", "-t", "500", timeout=30.0, check=False)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return {**unchecked, "error": f"logcat unavailable: {exc}"}
+        if proc.returncode or not any(
+                line.strip() and not line.startswith("---------") for line in proc.stdout.splitlines()):
+            return {**unchecked, "error": f"logcat unavailable or empty (rc={proc.returncode})"}
         res = scan_logcat_for_ssr_and_crash(proc.stdout, package=self.package)
         res["logcat_checked"] = True
         return res
+
+
+def check_device_health(adb: AdbClient, since_ts: str, errors: List[str]) -> Dict[str, Any]:
+    health = adb.scan_logcat_since(since_ts)
+    if health.get("error"):
+        errors.append(health["error"])
+    if health.get("ssr_detected"):
+        errors.append(f"CDSP/Hexagon SSR detected ({health['ssr_count']} lines)")
+    if health.get("crash_detected"):
+        errors.append(f"app crash detected ({health['crash_count']} lines)")
+    return health
 
 
 # ---------------------------------------------------------------------------
@@ -745,6 +785,7 @@ def post_chat_completion(
     temperature: float = 0.0,
     seed: int = 42,
     cache_prompt: bool = False,
+    answer_only: bool = False,
     timeout: float = 120.0,
     api_key: str = "",
 ) -> Dict[str, Any]:
@@ -762,17 +803,24 @@ def post_chat_completion(
     }
     if temperature == 0.0:
         payload["top_k"] = 1
+    if answer_only:
+        payload["chat_template_kwargs"] = {"enable_thinking": False}
+
+    def text_part(message: Dict[str, Any]) -> str:
+        # Keep the existing parity digest for text_spec. Semantic checks must
+        # not count an answer that appears only in an internal reasoning field.
+        reasoning = "" if answer_only else (message.get("reasoning_content") or "")
+        return reasoning + (message.get("content") or "")
 
     headers = {"Content-Type": "application/json", "Accept": "text/event-stream"}
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
-
     req = urllib.request.Request(
         url,
         data=json.dumps(payload).encode("utf-8"),
         headers=headers,
         method="POST",
     )
+    if api_key:
+        req.add_unredirected_header("Authorization", f"Bearer {api_key}")
     t_start = time.perf_counter()
     first_tok_t: Optional[float] = None
     chunks: List[str] = []
@@ -796,6 +844,8 @@ def post_chat_completion(
                     evt = json.loads(data_str)
                 except json.JSONDecodeError:
                     continue
+                if evt.get("error") is not None:
+                    raise ValueError("chat completion error in stream")
                 if evt.get("usage"):
                     usage = evt["usage"]
                 if evt.get("timings"):
@@ -806,13 +856,15 @@ def post_chat_completion(
                     if c0.get("finish_reason"):
                         finish_reason = c0["finish_reason"]
                     delta = c0.get("delta") or {}
-                    piece = (delta.get("reasoning_content") or "") + (delta.get("content") or "")
+                    piece = text_part(delta)
                     if piece:
                         if first_tok_t is None:
                             first_tok_t = time.perf_counter()
                         chunks.append(piece)
         else:
             body = json.loads(resp.read().decode("utf-8"))
+            if body.get("error") is not None:
+                raise ValueError("chat completion error in response")
             usage = body.get("usage") or {}
             timings = body.get("timings") or {}
             choices = body.get("choices") or []
@@ -820,7 +872,7 @@ def post_chat_completion(
                 c0 = choices[0]
                 finish_reason = c0.get("finish_reason") or ""
                 msg = c0.get("message") or {}
-                txt = (msg.get("reasoning_content") or "") + (msg.get("content") or "")
+                txt = text_part(msg)
                 if txt:
                     first_tok_t = time.perf_counter()
                     chunks.append(txt)
@@ -831,6 +883,8 @@ def post_chat_completion(
     gen_ms = ((t_end - first_tok_t) * 1000.0) if first_tok_t is not None else 0.0
 
     full_text = "".join(chunks)
+    if answer_only:
+        full_text = re.sub(r"<think>.*?(?:</think>|$)", "", full_text, flags=re.S | re.I)
     prompt_tokens = int(timings.get("prompt_n") or usage.get("prompt_tokens") or 0)
     completion_tokens = int(timings.get("predicted_n") or usage.get("completion_tokens") or 0)
 
@@ -847,6 +901,7 @@ def post_chat_completion(
         "text": full_text,
         "sha256": hashlib.sha256(full_text.encode("utf-8")).hexdigest(),
         "prompt_tokens": prompt_tokens,
+        "cached_tokens": (usage.get("prompt_tokens_details") or {}).get("cached_tokens"),
         "completion_tokens": completion_tokens,
         "ttft_ms": round(ttft_ms, 2),
         "wall_ms": round(wall_ms, 2),
@@ -870,7 +925,6 @@ def post_image_generation(
     """Call OpenAI `/v1/images/generations` and return `(png_bytes, wall_ms)`."""
     url = build_api_url(server_url, "/images/generations")
     payload: Dict[str, Any] = {
-        "model": model,
         "prompt": prompt,
         "size": size,
         "n": 1,
@@ -879,16 +933,17 @@ def post_image_generation(
         "cfg_scale": 1.0,
         "seed": seed,
     }
+    if model:
+        payload["model"] = model
     headers = {"Content-Type": "application/json"}
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
-
     req = urllib.request.Request(
         url,
         data=json.dumps(payload).encode("utf-8"),
         headers=headers,
         method="POST",
     )
+    if api_key:
+        req.add_unredirected_header("Authorization", f"Bearer {api_key}")
     t0 = time.perf_counter()
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         ctype = (resp.headers.get("Content-Type") or "").lower()
@@ -930,6 +985,7 @@ def build_longctx_needle_prompt(
     target_tokens: int = 8192,
     seed: int = 42,
     needle_code: str = DEFAULT_NEEDLE_CODE,
+    followup_code: Optional[str] = None,
 ) -> str:
     """Build a deterministic ~N-token non-periodic filler prompt containing a needle code."""
     target_tokens = max(256, int(target_tokens))
@@ -943,6 +999,11 @@ def build_longctx_needle_prompt(
 
     part_a = _chunk_words(half)
     part_b = _chunk_words(word_budget - half)
+    if followup_code is not None:
+        part_b = (
+            f"IMPORTANT_PASSCODE_RECORD: The verification needle code for session beta-17 is {followup_code}.\n"
+            f"{part_b}"
+        )
     return (
         "You are reading a long diagnostic log. Memorize any verification code inside it.\n"
         f"{part_a}\n"
@@ -1008,8 +1069,6 @@ def run_suite_text_spec(args: argparse.Namespace, adb: AdbClient, baseline: Opti
             errors.append(f"R{idx} failed: {exc}")
 
     mem_after = adb.get_meminfo()
-    health = adb.scan_logcat_since(since_ts)
-
     b_avail = mem_before.get("mem_available_mib")
     a_avail = mem_after.get("mem_available_mib")
     mem_rise_mib = round(b_avail - a_avail, 2) if (b_avail is not None and a_avail is not None) else None
@@ -1024,10 +1083,7 @@ def run_suite_text_spec(args: argparse.Namespace, adb: AdbClient, baseline: Opti
         errors.append("empty completion output")
     if len(runs) == 2 and r1_sha != r2_sha:
         errors.append(f"greedy SHA-256 mismatch: R1={r1_sha[:12]} != R2={r2_sha[:12]}")
-    if health.get("ssr_detected"):
-        errors.append(f"CDSP/Hexagon SSR detected ({health['ssr_count']} lines)")
-    if health.get("crash_detected"):
-        errors.append(f"app crash detected ({health['crash_count']} lines)")
+    health = check_device_health(adb, since_ts, errors)
 
     tps_vals = [float(r["decode_tps"]) for r in runs if r.get("decode_tps") is not None]
     decode_tps = round(sum(tps_vals) / len(tps_vals), 2) if tps_vals else None
@@ -1068,17 +1124,25 @@ def run_suite_text_spec(args: argparse.Namespace, adb: AdbClient, baseline: Opti
     }
 
 
+def matches_short_answer(text: str, pattern: str) -> bool:
+    """Allow common answer formatting, but reject negations and extra guesses."""
+    answer = text.strip().strip("。.!！").strip().strip("*`'\"")
+    return re.fullmatch(pattern, answer, re.I) is not None
+
+
 def run_suite_longctx_kvsnap(args: argparse.Namespace, adb: AdbClient) -> Dict[str, Any]:
-    """Run long-context needle prompt + second-turn KV-cache/snapshot reload check."""
+    """Measure two-turn recall with a shared prompt. This does not force disk restore."""
     t0 = time.monotonic()
     mem_before = adb.get_meminfo()
     since_ts = adb.logcat_timestamp()
     errors: List[str] = []
 
+    first, second = random.Random(args.seed).sample(range(100000, 1000000), 2)
     needle_prompt = build_longctx_needle_prompt(
         target_tokens=args.longctx_tokens,
         seed=args.seed,
-        needle_code=DEFAULT_NEEDLE_CODE,
+        needle_code=f"NEBULA-{first}",
+        followup_code=f"NEBULA-{second}",
     )
 
     t1_res: Optional[Dict[str, Any]] = None
@@ -1095,12 +1159,14 @@ def run_suite_longctx_kvsnap(args: argparse.Namespace, adb: AdbClient) -> Dict[s
             temperature=0.0,
             seed=args.seed,
             cache_prompt=True,
+            answer_only=True,
             timeout=args.timeout,
             api_key=args.api_key,
         )
-        t1_hit = "714209" in t1_res["text"]
+        # Reject a reply that lists both records before it enters the history.
+        t1_hit = matches_short_answer(t1_res["text"], rf"(?:code:\s*[*`]*)?NEBULA-{first}")
         if not t1_hit:
-            errors.append(f"turn1 needle miss (reply={t1_res['text'][:80]!r})")
+            raise ValueError(f"turn1 needle miss or ambiguous reply: {t1_res['text'][:80]!r}")
 
         t2_res = post_chat_completion(
             server_url=args.server_url,
@@ -1110,28 +1176,25 @@ def run_suite_longctx_kvsnap(args: argparse.Namespace, adb: AdbClient) -> Dict[s
                 {"role": "assistant", "content": t1_res["text"]},
                 {
                     "role": "user",
-                    "content": "Repeat the exact verification needle code once more and append CONFIRMED.",
+                    "content": "Reply with ONLY the exact verification needle code for session beta-17.",
                 },
             ],
             max_tokens=min(64, args.max_tokens),
             temperature=0.0,
             seed=args.seed,
             cache_prompt=True,
+            answer_only=True,
             timeout=args.timeout,
             api_key=args.api_key,
         )
-        t2_hit = "714209" in t2_res["text"]
+        t2_hit = matches_short_answer(t2_res["text"], rf"(?:code:\s*[*`]*)?NEBULA-{second}")
         if not t2_hit:
-            errors.append(f"turn2 KV-reload needle miss (reply={t2_res['text'][:80]!r})")
+            errors.append(f"turn2 needle miss (reply={t2_res['text'][:80]!r})")
     except Exception as exc:
         errors.append(f"longctx_kvsnap request failed: {exc}")
 
     mem_after = adb.get_meminfo()
-    health = adb.scan_logcat_since(since_ts)
-    if health.get("ssr_detected"):
-        errors.append(f"CDSP/Hexagon SSR detected ({health['ssr_count']} lines)")
-    if health.get("crash_detected"):
-        errors.append(f"app crash detected ({health['crash_count']} lines)")
+    health = check_device_health(adb, since_ts, errors)
 
     b_avail = mem_before.get("mem_available_mib")
     a_avail = mem_after.get("mem_available_mib")
@@ -1150,6 +1213,8 @@ def run_suite_longctx_kvsnap(args: argparse.Namespace, adb: AdbClient) -> Dict[s
             "turn2_ttft_ms": t2_res.get("ttft_ms") if t2_res else None,
             "turn2_wall_ms": t2_res.get("wall_ms") if t2_res else None,
             "turn2_needle_hit": t2_hit,
+            "turn2_cached_tokens": t2_res.get("cached_tokens") if t2_res else None,
+            "snapshot_reload_checked": False,
             "mem_rise_mib": mem_rise_mib,
             "ssr_count": health["ssr_count"],
             "crash_count": health["crash_count"],
@@ -1166,55 +1231,62 @@ def run_suite_vlm(args: argparse.Namespace, adb: AdbClient) -> Dict[str, Any]:
     since_ts = adb.logcat_timestamp()
     errors: List[str] = []
 
-    png_bytes = make_checkerboard_png_bytes(64, 64, cell=8)
-    b64 = base64.b64encode(png_bytes).decode("ascii")
-    messages = [
-        {
-            "role": "user",
-            "content": [
-                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
-                {"type": "text", "text": "Briefly state the geometric pattern and colors in this image."},
-            ],
-        }
-    ]
+    # Hold the question fixed so an image-independent reply cannot pass both.
+    cases = {
+        "red": ((235, 32, 32), r"\b(?:red|crimson|scarlet)\b|[红紅]"),
+        "blue": ((24, 64, 235), r"\b(?:blue|azure)\b|[蓝藍]"),
+    }
+    results: List[Dict[str, Any]] = []
+    for color, (rgb, _) in cases.items():
+        png_bytes = make_checkerboard_png_bytes(accent=rgb)
+        b64 = base64.b64encode(png_bytes).decode("ascii")
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
+                    {"type": "text", "text": "What color are the nonwhite squares? Reply red or blue."},
+                ],
+            }
+        ]
+        try:
+            result = post_chat_completion(
+                server_url=args.server_url,
+                model=args.model,
+                messages=messages,
+                max_tokens=args.max_tokens,
+                temperature=0.0,
+                seed=args.seed,
+                cache_prompt=False,
+                answer_only=True,
+                timeout=args.timeout,
+                api_key=args.api_key,
+            )
+            if result.get("http_status") != 200:
+                errors.append(f"{color} VLM unexpected HTTP status: {result.get('http_status')}")
+            pattern = rf"(?:(?:the )?(?:tiles|squares|nonwhite squares) are |(?:格子|方块)是)?(?:{cases[color][1]})(?:色的?)?"
+            if not matches_short_answer(result["text"], pattern):
+                errors.append(f"{color} VLM color miss or ambiguous reply: {result['text'][:80]!r}")
+            results.append({"input_png_bytes": len(png_bytes), **result})
+        except Exception as exc:
+            errors.append(f"{color} VLM request failed: {exc}")
+            break
 
-    res: Optional[Dict[str, Any]] = None
-    try:
-        res = post_chat_completion(
-            server_url=args.server_url,
-            model=args.model,
-            messages=messages,
-            max_tokens=args.max_tokens,
-            temperature=0.0,
-            seed=args.seed,
-            cache_prompt=False,
-            timeout=args.timeout,
-            api_key=args.api_key,
-        )
-        if int(res.get("http_status", 0)) != 200:
-            errors.append(f"unexpected HTTP status: {res.get('http_status')}")
-        if not res.get("text", "").strip():
-            errors.append("VLM returned empty text response")
-    except Exception as exc:
-        errors.append(f"VLM request failed: {exc}")
-
+    res = results[0] if results else None
     mem_after = adb.get_meminfo()
-    health = adb.scan_logcat_since(since_ts)
-    if health.get("ssr_detected"):
-        errors.append(f"CDSP/Hexagon SSR detected ({health['ssr_count']} lines)")
-    if health.get("crash_detected"):
-        errors.append(f"app crash detected ({health['crash_count']} lines)")
+    health = check_device_health(adb, since_ts, errors)
 
     b_avail = mem_before.get("mem_available_mib")
     a_avail = mem_after.get("mem_available_mib")
     mem_rise_mib = round(b_avail - a_avail, 2) if (b_avail is not None and a_avail is not None) else None
 
-    passed = len(errors) == 0 and res is not None and bool(res.get("text", "").strip())
+    passed = len(errors) == 0 and len(results) == len(cases)
     return {
         "verdict": "PASS" if passed else "FAIL",
         "elapsed_s": round(time.monotonic() - t0, 3),
         "metrics": {
-            "input_png_bytes": len(png_bytes),
+            "input_png_bytes": res["input_png_bytes"] if res else 0,
+            "control_reply_sha256": results[1].get("sha256") if len(results) > 1 else None,
             "http_status": res.get("http_status") if res else None,
             "ttft_ms": res.get("ttft_ms") if res else None,
             "wall_ms": res.get("wall_ms") if res else None,
@@ -1236,7 +1308,7 @@ def run_suite_imagegen(args: argparse.Namespace, adb: AdbClient) -> Dict[str, An
     since_ts = adb.logcat_timestamp()
     errors: List[str] = []
 
-    image_model = args.image_model or args.model
+    image_url, image_key = image_endpoint(args)
     image_path = Path(args.image_out).expanduser() if args.image_out else None
     use_disk = (
         args.image_source == "file"
@@ -1253,14 +1325,14 @@ def run_suite_imagegen(args: argparse.Namespace, adb: AdbClient) -> Dict[str, An
             img_bytes = image_path.read_bytes()
         else:
             img_bytes, wall_ms = post_image_generation(
-                server_url=args.server_url,
-                model=image_model,
+                server_url=image_url,
+                model=args.image_model,
                 prompt="A high-contrast ceramic teapot on a bright wooden desk",
                 size=args.image_size,
                 steps=args.image_steps,
                 seed=args.seed,
                 timeout=args.timeout,
-                api_key=args.api_key,
+                api_key=image_key,
             )
             wall_ms = round(wall_ms, 2)
             if image_path is not None:
@@ -1280,11 +1352,7 @@ def run_suite_imagegen(args: argparse.Namespace, adb: AdbClient) -> Dict[str, An
         errors.append(f"imagegen check failed: {exc}")
 
     mem_after = adb.get_meminfo()
-    health = adb.scan_logcat_since(since_ts)
-    if health.get("ssr_detected"):
-        errors.append(f"CDSP/Hexagon SSR detected ({health['ssr_count']} lines)")
-    if health.get("crash_detected"):
-        errors.append(f"app crash detected ({health['crash_count']} lines)")
+    health = check_device_health(adb, since_ts, errors)
 
     b_avail = mem_before.get("mem_available_mib")
     a_avail = mem_after.get("mem_available_mib")
@@ -1312,7 +1380,7 @@ def run_suite_imagegen(args: argparse.Namespace, adb: AdbClient) -> Dict[str, An
 
 
 def run_suite_android_ui(args: argparse.Namespace, adb: AdbClient) -> Dict[str, Any]:
-    """Run `adb shell am instrument -w ...` and parse test pass/fail counts."""
+    """Run `adb shell am instrument -w -r ...` and parse test pass/fail counts."""
     t0 = time.monotonic()
     mem_before = adb.get_meminfo()
     since_ts = adb.logcat_timestamp()
@@ -1333,12 +1401,13 @@ def run_suite_android_ui(args: argparse.Namespace, adb: AdbClient) -> Dict[str, 
         "tests_run": 0,
         "tests_passed": 0,
         "tests_failed": 0,
+        "tests_skipped": 0,
         "returncode": -1,
         "summary_line": "",
         "error": None,
     }
     if not errors:
-        instr_args = ["shell", "am", "instrument", "-w"]
+        instr_args = ["shell", "am", "instrument", "-w", "-r"]
         ui_filter = (args.ui_filter or "").strip()
         if ui_filter and ui_filter.lower() != "all":
             instr_args.extend(["-e", "class", ui_filter])
@@ -1346,18 +1415,14 @@ def run_suite_android_ui(args: argparse.Namespace, adb: AdbClient) -> Dict[str, 
         try:
             proc = adb.run(*instr_args, timeout=args.timeout, check=False)
             combined = proc.stdout + ("\n" + proc.stderr if proc.stderr else "")
-            parsed = parse_am_instrument_output(combined, returncode=proc.returncode)
+            parsed = parse_am_instrument_output(combined, returncode=proc.returncode, require_raw=True)
             if not parsed["passed"] and parsed.get("error"):
                 errors.append(parsed["error"])
         except Exception as exc:
             errors.append(f"am instrument failed: {exc}")
 
     mem_after = adb.get_meminfo()
-    health = adb.scan_logcat_since(since_ts)
-    if health.get("ssr_detected"):
-        errors.append(f"CDSP/Hexagon SSR detected ({health['ssr_count']} lines)")
-    if health.get("crash_detected"):
-        errors.append(f"app crash detected ({health['crash_count']} lines)")
+    health = check_device_health(adb, since_ts, errors)
 
     b_avail = mem_before.get("mem_available_mib")
     a_avail = mem_after.get("mem_available_mib")
@@ -1373,6 +1438,7 @@ def run_suite_android_ui(args: argparse.Namespace, adb: AdbClient) -> Dict[str, 
             "tests_run": parsed["tests_run"],
             "tests_passed": parsed["tests_passed"],
             "tests_failed": parsed["tests_failed"],
+            "tests_skipped": parsed["tests_skipped"],
             "summary_line": parsed["summary_line"],
             "mem_rise_mib": mem_rise_mib,
             "ssr_count": health["ssr_count"],
@@ -1414,17 +1480,18 @@ def render_markdown_report(report: Dict[str, Any]) -> str:
             r1s = (m.get("r1_sha256") or "")[:10]
             tps = f"{m.get('decode_tps')} t/s" if m.get("decode_tps") is not None else "-"
             dmem = f"{m.get('mem_rise_mib')} MiB" if m.get("mem_rise_mib") is not None else "-"
-            detail = f"sha256={sha_ok} (`{r1s}`), dec={tps}, ΔMem={dmem}, SSR={m.get('ssr_count', 0)}"
+            detail = f"sha256={sha_ok} (`{r1s}`), dec={tps}, ΔMem={dmem}"
         elif name == "longctx_kvsnap":
             detail = (
                 f"tok~{m.get('target_tokens')}, "
                 f"t1_ttft={m.get('turn1_ttft_ms')}ms (hit={m.get('turn1_needle_hit')}), "
-                f"t2_ttft={m.get('turn2_ttft_ms')}ms (hit={m.get('turn2_needle_hit')})"
+                f"t2_ttft={m.get('turn2_ttft_ms')}ms (hit={m.get('turn2_needle_hit')}), "
+                f"t2_cached={m.get('turn2_cached_tokens')}, disk restore not checked"
             )
         elif name == "vlm":
             detail = (
                 f"http={m.get('http_status')}, ttft={m.get('ttft_ms')}ms, "
-                f"chars={m.get('output_chars')}, SSR={m.get('ssr_count', 0)}"
+                f"chars={m.get('output_chars')}"
             )
         elif name == "imagegen":
             detail = (
@@ -1434,10 +1501,15 @@ def render_markdown_report(report: Dict[str, Any]) -> str:
         elif name == "android_ui":
             detail = (
                 f"passed={m.get('tests_passed', 0)}/{m.get('tests_run', 0)}, "
-                f"failed={m.get('tests_failed', 0)}"
+                f"failed={m.get('tests_failed', 0)}, skipped={m.get('tests_skipped', 0)}"
             )
         else:
             detail = "-"
+        if s.get("verdict") != "DRY_RUN":
+            if (s.get("health") or {}).get("logcat_checked"):
+                detail += f", SSR={m['ssr_count']}, crashes={m['crash_count']}"
+            else:
+                detail += ", SSR/crashes not checked"
         err_str = "; ".join(s.get("errors") or []) or "ok"
         lines.append(
             f"| `{name}` | `{s.get('verdict')}` | {s.get('elapsed_s', 0):.2f}s | {detail} | {err_str} |"
@@ -1470,7 +1542,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--baseline", default="", help="Optional baseline JSON report for TPS/memory gate.")
     ap.add_argument("--max-tps-drop-pct", type=float, default=5.0, help="Max allowed decode TPS drop %% vs baseline.")
     ap.add_argument("--max-mem-rise-mib", type=float, default=200.0, help="Max allowed memory rise MiB vs baseline.")
-    ap.add_argument("--server-url", default="http://127.0.0.1:8080", help="OpenAI-compatible Local API base URL.")
+    ap.add_argument("--server-url", default=DEFAULT_SERVER_URL, help="Chat API base URL or shared custom gateway.")
+    ap.add_argument("--image-server-url", default="", help=(
+        "Separate ImageGen API base URL. Defaults to port 8081 on localhost "
+        "or the custom --server-url for a shared gateway."
+    ))
     ap.add_argument("--apk-test", default="", help="Optional androidTest APK path to install before android_ui.")
     ap.add_argument("--json-out", default="", help="Optional output path for structured JSON report.")
     ap.add_argument("--md-out", default="", help="Optional output path for Markdown summary report.")
@@ -1478,8 +1554,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     # Tuning & sub-suite options
     ap.add_argument("--model", default="local-model", help="Text/VLM model identifier.")
-    ap.add_argument("--image-model", default="", help="ImageGen model identifier (defaults to --model).")
-    ap.add_argument("--api-key", default="", help="Optional Bearer token for Local API.")
+    ap.add_argument("--image-model", default="", help="ImageGen model identifier (omit for the installed default).")
+    ap.add_argument("--api-key", default="", help="Optional Bearer token for chat or a shared gateway.")
+    ap.add_argument("--image-api-key", help="Bearer token for ImageGen. Separate services never inherit --api-key.")
     ap.add_argument("--max-tokens", type=int, default=64, help="Max completion tokens for quick smoke runs.")
     ap.add_argument("--seed", type=int, default=42, help="Deterministic RNG seed.")
     ap.add_argument("--timeout", type=float, default=120.0, help="Per-request / per-command timeout in seconds.")
@@ -1516,16 +1593,16 @@ def _dry_run_action_summary(name: str, args: argparse.Namespace) -> str:
             return f"cli_x2 seed={args.seed} ({args.cli_cmd})"
         return f"POST {build_api_url(args.server_url, '/chat/completions')} x2 (temp=0, seed={args.seed}, max_tokens={args.max_tokens})"
     if name == "longctx_kvsnap":
-        return f"POST {build_api_url(args.server_url, '/chat/completions')} 2-turn needle (~{args.longctx_tokens} tokens)"
+        return f"POST {build_api_url(args.server_url, '/chat/completions')} 2-turn distinct needles (~{args.longctx_tokens} tokens)"
     if name == "vlm":
-        return f"POST {build_api_url(args.server_url, '/chat/completions')} 64x64 geometric PNG data URI"
+        return f"POST {build_api_url(args.server_url, '/chat/completions')} x2 (64x64 red/blue PNG controls)"
     if name == "imagegen":
         if args.image_source == "file" or (args.image_source == "auto" and args.image_out and Path(args.image_out).is_file()):
             return f"inspect PNG {args.image_out} (>={args.min_image_dim}x{args.min_image_dim}, std>={args.min_luma_std})"
-        return f"POST {build_api_url(args.server_url, '/images/generations')} size={args.image_size} steps={args.image_steps}"
+        return f"POST {build_api_url(image_endpoint(args)[0], '/images/generations')} size={args.image_size} steps={args.image_steps}"
     if name == "android_ui":
         flt = f"-e class {args.ui_filter} " if (args.ui_filter and args.ui_filter.lower() != "all") else ""
-        return f"adb -P {args.adb_port}" + (f" -s {args.serial}" if args.serial else "") + f" shell am instrument -w {flt}{args.test_runner}"
+        return f"adb -P {args.adb_port}" + (f" -s {args.serial}" if args.serial else "") + f" shell am instrument -w -r {flt}{args.test_runner}"
     return name
 
 
@@ -1596,7 +1673,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "config": {
             "server_url": args.server_url,
             "model": args.model,
-            "image_model": args.image_model or args.model,
+            "image_server_url": image_endpoint(args)[0],
+            "image_model": args.image_model or None,
             "max_tokens": args.max_tokens,
             "seed": args.seed,
             "longctx_tokens": args.longctx_tokens,

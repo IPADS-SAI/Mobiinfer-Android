@@ -2,15 +2,17 @@
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:id="@+id/layout_model_uncensored"
     android:layout_width="wrap_content"
-    android:layout_height="32dp"
+    android:layout_height="@dimen/mobi_touch_target"
     android:background="?attr/selectableItemBackgroundBorderless"
     android:clickable="true"
+    android:contentDescription="@string/model_uncensored_label"
     android:focusable="true"
     android:gravity="center_vertical"
-    android:minHeight="32dp"
+    android:minHeight="@dimen/mobi_touch_target"
     android:orientation="horizontal"
     android:paddingStart="4dp"
-    android:paddingEnd="4dp">
+    android:paddingEnd="4dp"
+    android:screenReaderFocusable="true">
 
     <TextView
         android:id="@+id/tv_model_uncensored_label"

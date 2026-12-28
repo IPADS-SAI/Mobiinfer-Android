@@ -3,10 +3,12 @@
 #include "common.h"
 #include "llama.h"
 
-#include <string>
-#include <unordered_set>
+#include <atomic>
 #include <list>
 #include <map>
+#include <memory>
+#include <string>
+#include <unordered_set>
 
 // TODO: prevent including the whole server-common.h as we only use server_tokens
 #include "server-common.h"
@@ -31,6 +33,7 @@ enum server_task_type {
     SERVER_TASK_TYPE_ENSURE_MMPROJ,
     SERVER_TASK_TYPE_SET_IMAGE_TOKEN_LIMITS,
     SERVER_TASK_TYPE_KV_FLASH_OFFLOAD,
+    SERVER_TASK_TYPE_RESET_CONVERSATION,
 };
 
 // TODO: change this to more generic "response_format" to replace the "format_response_*" in server-common
@@ -199,7 +202,7 @@ struct server_task {
     };
     residual_proj_action residual_proj;
 
-    // Only the internal photo-picker prewarm request reserves before an image exists.
+    // Set only for an optional projector load before an image exists.
     bool prewarm_mmproj = false;
 
     // used by SERVER_TASK_TYPE_SET_IMAGE_TOKEN_LIMITS
@@ -214,6 +217,15 @@ struct server_task {
         bool idle_full_evict = true;
     };
     kv_flash_offload_action kv_flash_offload;
+
+    // used by SERVER_TASK_TYPE_RESET_CONVERSATION
+    struct reset_conversation_action {
+        int32_t reclaim_moe_low_mb   = 0;
+        int32_t unload_mmproj_low_mb = 0;
+        bool    wait_if_busy         = true;
+        std::shared_ptr<std::atomic<bool>> abandoned;
+    };
+    reset_conversation_action reset_conversation;
 
     server_task() = default;
 
@@ -675,6 +687,7 @@ struct server_task_result_ensure_mmproj : server_task_result {
     bool        allow_image = false;
     bool        allow_audio = false;
     std::string error;
+    std::string prewarm_skip_reason; // Internal prewarm only. A skip leaves loading retryable.
 
     virtual json to_json() override;
 };
@@ -688,6 +701,19 @@ struct server_task_result_set_image_token_limits : server_task_result {
 
 struct server_task_result_kv_flash_offload : server_task_result {
     size_t freed_bytes = 0;
+
+    virtual json to_json() override;
+};
+
+struct server_task_result_reset_conversation : server_task_result {
+    bool   ok                           = false;
+    bool   skipped_busy                 = false;
+    bool   mmproj_unloaded              = false;
+    size_t erased_tokens                = 0;
+    size_t cleared_checkpoints          = 0;
+    size_t cleared_prompt_cache_entries = 0;
+    size_t kv_trimmed_bytes             = 0;
+    size_t moe_freed_bytes              = 0;
 
     virtual json to_json() override;
 };
@@ -751,9 +777,14 @@ struct server_prompt_cache {
 
     size_t n_tokens() const;
 
-    server_prompt * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft);
+    bool save(const server_prompt & prompt, llama_context * ctx_main, llama_context * ctx_drft,
+              int32_t id_slot, size_t size_main, size_t size_drft);
 
-    bool load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx_main, llama_context * ctx_drft, int32_t id_slot);
+    enum class load_result { miss, restored, failed };
+
+    // A miss keeps the live slot. A failed read requires clearing both contexts.
+    load_result load(server_prompt & prompt, const server_tokens & tokens_new,
+                     llama_context * ctx_main, llama_context * ctx_drft, int32_t id_slot);
 
     void update();
 };

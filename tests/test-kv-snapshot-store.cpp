@@ -35,6 +35,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -48,6 +49,47 @@ static int g_failures = 0;
             g_failures++;                                                                       \
         }                                                                                       \
     } while (0)
+
+// These fixtures request one output row. Keep its actual width for comparisons.
+static std::vector<float> last_logits(llama_context * ctx) {
+    if (!ctx) {
+        return {};
+    }
+    const int32_t width = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
+    const float * values = llama_get_logits_ith(ctx, -1);
+    if (!values || width <= 0) {
+        return {};
+    }
+    return std::vector<float>(values, values + width);
+}
+
+static bool finite_logits(const std::vector<float> & values) {
+    return !values.empty() && std::all_of(values.begin(), values.end(), [](float x) { return std::isfinite(x); });
+}
+
+static float max_abs_diff(const std::vector<float> & a, const std::vector<float> & b) {
+    // std::max can silently discard NaNs, including the result of Inf - Inf.
+    if (a.size() != b.size() || !finite_logits(a) || !finite_logits(b)) {
+        return std::numeric_limits<float>::infinity();
+    }
+    float md = 0.0f;
+    for (size_t i = 0; i < a.size(); ++i) {
+        md = std::max(md, std::fabs(a[i] - b[i]));
+    }
+    return md;
+}
+
+static void test_logit_comparison() {
+    CHECK(max_abs_diff({1, -2}, {1, -2}) == 0.0f && max_abs_diff({1, -2}, {1, 3}) == 5.0f,
+          "logit comparison preserves finite differences");
+    CHECK(std::isinf(max_abs_diff({}, {})) && std::isinf(max_abs_diff({1}, {1, 2})) &&
+          std::isinf(max_abs_diff({1, 2}, {1})), "reject empty and mismatched logit vectors");
+    const float inf = std::numeric_limits<float>::infinity();
+    for (float x : {inf, -inf, std::numeric_limits<float>::quiet_NaN()}) {
+        CHECK(std::isinf(max_abs_diff({1, x}, {1, x})) && std::isinf(max_abs_diff({1, x}, {1, 0})) &&
+              std::isinf(max_abs_diff({1, 0}, {1, x})), "reject non-finite logits on either side");
+    }
+}
 
 static bool silent_progress(float, void *) { return true; }
 
@@ -68,10 +110,17 @@ static void set_tensor_data_det(ggml_tensor * t, void * ud) {
         const size_t n = nbytes / sizeof(float);
         float * f = reinterpret_cast<float *>(buf.data());
         const bool is_norm = std::strstr(t->name, "norm") != nullptr;
+        // Qwen4 stores -exp(A_log) in ssm_a. A positive recurrent gate
+        // amplifies state until the long paged prefill overflows.
+        const char * field = std::strrchr(t->name, '.');
+        const bool is_decay = field && std::strcmp(field, ".ssm_a") == 0;
         for (size_t i = 0; i < n; ++i) {
             seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
             const float r = (float) ((int32_t) (seed >> 33) % 1000) / 1000.0f;
             f[i] = is_norm ? (1.0f + 0.02f * r) : (0.04f * r);
+            if (is_decay) {
+                f[i] = -0.01f - 0.04f * r;
+            }
         }
     }
     ggml_backend_tensor_set(t, buf.data(), 0, nbytes);
@@ -221,9 +270,7 @@ static void test_qwen4_hybrid_roundtrip(llama_model * model) {
 
     // Continue decoding suffix on reference context to obtain ground-truth logits.
     CHECK(decode_tokens(ctx_ref.get(), suffix, (int) prefix.size()) == 0, "ref decode suffix");
-    const float * ref_logits = llama_get_logits(ctx_ref.get());
-    CHECK(ref_logits != nullptr, "ref logits non-null");
-    std::vector<float> ref_copy(ref_logits, ref_logits + 64);
+    const auto ref_copy = last_logits(ctx_ref.get());
 
     // Re-open store from disk and restore into a brand-new context.
     {
@@ -252,18 +299,10 @@ static void test_qwen4_hybrid_roundtrip(llama_model * model) {
               st.entry_count, (unsigned long long) st.total_bytes);
 
         CHECK(decode_tokens(ctx_restored.get(), suffix, (int) prefix.size()) == 0, "restored decode suffix");
-        const float * got_logits = llama_get_logits(ctx_restored.get());
-        CHECK(got_logits != nullptr, "restored logits non-null");
-        if (got_logits) {
-            float max_diff = 0.0f;
-            for (size_t v = 0; v < 64; ++v) {
-                const float d = std::fabs(got_logits[v] - ref_copy[v]);
-                if (d > max_diff) max_diff = d;
-            }
-            std::printf("  Qwen4 Hybrid restore vs fresh prefill: max_diff=%.3e (saved=%llu B)\n",
-                        max_diff, (unsigned long long) saved_bytes);
-            CHECK(max_diff == 0.0f, "bit-exact restore max_diff=%.3e", max_diff);
-        }
+        const float max_diff = max_abs_diff(ref_copy, last_logits(ctx_restored.get()));
+        std::printf("  Qwen4 Hybrid restore vs fresh prefill: max_diff=%.3e (saved=%llu B)\n",
+                    max_diff, (unsigned long long) saved_bytes);
+        CHECK(max_diff == 0.0f, "bit-exact restore max_diff=%.3e", max_diff);
     }
 }
 
@@ -781,14 +820,6 @@ static int decode_chunked(llama_context * ctx, const std::vector<llama_token> & 
     return 0;
 }
 
-static float max_abs_diff(const std::vector<float> & a, const float * b) {
-    float md = 0.0f;
-    for (size_t i = 0; i < a.size(); ++i) {
-        md = std::max(md, std::fabs(a[i] - b[i]));
-    }
-    return md;
-}
-
 // ---------------------------------------------------------------------------
 // Test 6: Fast-IO parallel pread parity, paged KV reuse, multi-seq, truncation
 // ---------------------------------------------------------------------------
@@ -836,9 +867,7 @@ static void test_fast_io_parity_and_paged_reuse(llama_model * model) {
             CHECK(store.save_session_snapshot(ctx.get(), 0, p.data(), p.size(), spec, &out_key, &bytes),
                   "save paged snapshot (%zu toks)", p.size());
             CHECK(decode_chunked(ctx.get(), sfx, (int) p.size()) == 0, "ref suffix decode");
-            const float * lg = llama_get_logits(ctx.get());
-            CHECK(lg != nullptr, "ref logits non-null");
-            if (lg) out_logits.assign(lg, lg + 64);
+            out_logits = last_logits(ctx.get());
         };
 
         std::string kA, kB, kC;
@@ -856,7 +885,7 @@ static void test_fast_io_parity_and_paged_reuse(llama_model * model) {
             CHECK(store.load_session_snapshot(ctx.get(), 0, kA, spec, &loaded, pA.data(), pA.size()), "load A (T=1)");
             CHECK(loaded == pA, "tokens A match (T=1)");
             CHECK(decode_chunked(ctx.get(), sfx, (int) pA.size()) == 0, "suffix decode A (T=1)");
-            const float diff = max_abs_diff(refA, llama_get_logits(ctx.get()));
+            const float diff = max_abs_diff(refA, last_logits(ctx.get()));
             CHECK(diff == 0.0f, "bit-exact A (T=1) max_diff=%g", diff);
         }
 
@@ -869,7 +898,7 @@ static void test_fast_io_parity_and_paged_reuse(llama_model * model) {
 
             CHECK(store.load_session_snapshot(ctx.get(), 0, kA, spec, &loaded, pA.data(), pA.size()), "load A (T=4)");
             CHECK(decode_chunked(ctx.get(), sfx, (int) pA.size()) == 0, "suffix decode A (T=4)");
-            const float diffA = max_abs_diff(refA, llama_get_logits(ctx.get()));
+            const float diffA = max_abs_diff(refA, last_logits(ctx.get()));
             CHECK(diffA == 0.0f, "bit-exact A (T=4) max_diff=%g", diffA);
 
             // In-place reuse (768 -> 700 tokens without shrink/regrow thrash)
@@ -877,7 +906,7 @@ static void test_fast_io_parity_and_paged_reuse(llama_model * model) {
             CHECK(store.load_session_snapshot(ctx.get(), 0, kB, spec, &loaded, pB.data(), pB.size()), "in-place load B (T=4)");
             CHECK(loaded == pB, "tokens B match");
             CHECK(decode_chunked(ctx.get(), sfx, (int) pB.size()) == 0, "suffix decode B (T=4)");
-            const float diffB = max_abs_diff(refB, llama_get_logits(ctx.get()));
+            const float diffB = max_abs_diff(refB, last_logits(ctx.get()));
             CHECK(diffB == 0.0f, "bit-exact in-place B (T=4) max_diff=%g", diffB);
 
             // Large -> small restore (700 -> 64 tokens)
@@ -885,7 +914,7 @@ static void test_fast_io_parity_and_paged_reuse(llama_model * model) {
             CHECK(store.load_session_snapshot(ctx.get(), 0, kC, spec, &loaded, pC.data(), pC.size()), "large->small load C (T=4)");
             CHECK(loaded == pC, "tokens C match");
             CHECK(decode_chunked(ctx.get(), sfx, (int) pC.size()) == 0, "suffix decode C (T=4)");
-            const float diffC = max_abs_diff(refC, llama_get_logits(ctx.get()));
+            const float diffC = max_abs_diff(refC, last_logits(ctx.get()));
             CHECK(diffC == 0.0f, "bit-exact large->small C (T=4) max_diff=%g", diffC);
 
             set_env_var("LLAMA_STATE_IO_THREADS", nullptr);
@@ -939,6 +968,7 @@ static void test_fast_io_parity_and_paged_reuse(llama_model * model) {
                     const auto fill = make_prompt(16896, 83);
                     CHECK(decode_chunked(ctx_big.get(), fill, 0, /*seq_id=*/ 0, /*chunk=*/ 256) == 0,
                           "grow paged ctx to 66 pages");
+                    CHECK(finite_logits(last_logits(ctx_big.get())), "long prefill must produce finite logits");
 
                     std::vector<llama_token> tok_buf(pC.size());
                     size_t n_tok = 0;
@@ -951,17 +981,13 @@ static void test_fast_io_parity_and_paged_reuse(llama_model * model) {
                     // Fresh 16-token decode must match clean reference context bit-for-bit
                     const auto short_p = make_prompt(16, 137);
                     CHECK(decode_chunked(ctx_big.get(), short_p, 0) == 0, "post-rollback short decode");
-                    const float * got_lg = llama_get_logits(ctx_big.get());
+                    const auto got_lg = last_logits(ctx_big.get());
 
                     auto ctx_clean = make_paged_ctx(17408);
                     CHECK(ctx_clean != nullptr && decode_chunked(ctx_clean.get(), short_p, 0) == 0,
                           "clean reference short decode");
-                    const float * ref_lg = llama_get_logits(ctx_clean.get());
-                    if (got_lg && ref_lg) {
-                        std::vector<float> ref_vec(ref_lg, ref_lg + 64);
-                        const float diff = max_abs_diff(ref_vec, got_lg);
-                        CHECK(diff == 0.0f, "post-shrink-fail zeroing parity max_diff=%g", diff);
-                    }
+                    const float diff = max_abs_diff(last_logits(ctx_clean.get()), got_lg);
+                    CHECK(diff == 0.0f, "post-shrink-fail zeroing parity max_diff=%g", diff);
                 }
                 fs::remove(trunc_c, ec);
             }
@@ -999,8 +1025,7 @@ static void test_fast_io_parity_and_paged_reuse(llama_model * model) {
                 auto ctx_r0 = llama_context_ptr(llama_init_from_model(model, cp));
                 CHECK(decode_chunked(ctx_r0.get(), p0, 0, 0) == 0, "ref0 prefill");
                 CHECK(decode_chunked(ctx_r0.get(), sfx, (int) p0.size(), 0) == 0, "ref0 suffix");
-                const float * lg = llama_get_logits(ctx_r0.get());
-                if (lg) ref0.assign(lg, lg + 64);
+                ref0 = last_logits(ctx_r0.get());
             }
 
             // Fresh multi-seq context: populate seq 1 first, then restore seq 0 into slot 0
@@ -1013,7 +1038,7 @@ static void test_fast_io_parity_and_paged_reuse(llama_model * model) {
             CHECK(llama_memory_seq_pos_max(llama_get_memory(ctx2.get()), 1) == (llama_pos) (p1.size() - 1),
                   "seq 1 remained intact after restoring seq 0");
             CHECK(decode_chunked(ctx2.get(), sfx, (int) p0.size(), 0) == 0, "suffix decode restored seq 0");
-            const float diff0 = max_abs_diff(ref0, llama_get_logits(ctx2.get()));
+            const float diff0 = max_abs_diff(ref0, last_logits(ctx2.get()));
             CHECK(diff0 == 0.0f, "bit-exact multi-seq v_trans seq 0 max_diff=%g", diff0);
         }
     }
@@ -1122,8 +1147,8 @@ static void test_draft_sidecar_roundtrip_and_safety(llama_model * model) {
     // Obtain reference suffix logits for BOTH target and draft
     CHECK(decode_tokens(ctx_tgt_ref.get(), suffix, (int) prefix.size()) == 0, "ref target suffix");
     CHECK(decode_tokens(ctx_dft_ref.get(), suffix, (int) prefix.size()) == 0, "ref draft suffix");
-    std::vector<float> ref_tgt_logits(llama_get_logits(ctx_tgt_ref.get()), llama_get_logits(ctx_tgt_ref.get()) + 64);
-    std::vector<float> ref_dft_logits(llama_get_logits(ctx_dft_ref.get()), llama_get_logits(ctx_dft_ref.get()) + 64);
+    const auto ref_tgt_logits = last_logits(ctx_tgt_ref.get());
+    const auto ref_dft_logits = last_logits(ctx_dft_ref.get());
 
     // 7B: Reopen store from disk (v2 index persistence), restore BOTH target & draft bit-exact!
     {
@@ -1148,9 +1173,9 @@ static void test_draft_sidecar_roundtrip_and_safety(llama_model * model) {
 
         CHECK(decode_tokens(ctx_t.get(), suffix, (int) prefix.size()) == 0, "restored target suffix");
         CHECK(decode_tokens(ctx_d.get(), suffix, (int) prefix.size()) == 0, "restored draft suffix");
-        CHECK(max_abs_diff(ref_tgt_logits, llama_get_logits(ctx_t.get())) == 0.0f,
+        CHECK(max_abs_diff(ref_tgt_logits, last_logits(ctx_t.get())) == 0.0f,
               "bit-exact target logits after paired restore");
-        CHECK(max_abs_diff(ref_dft_logits, llama_get_logits(ctx_d.get())) == 0.0f,
+        CHECK(max_abs_diff(ref_dft_logits, last_logits(ctx_d.get())) == 0.0f,
               "bit-exact draft logits after paired restore");
 
         // Mismatched draft KV type rejected cleanly under require_draft=true
@@ -1562,7 +1587,7 @@ static void test_attn_rot_fingerprint_and_paged_head_reset() {
     temp_dir_guard dir("attn_rot_paged");
 
     std::string key_rot;
-    std::vector<float> ref_logits_rot(64);
+    std::vector<float> ref_logits_rot;
     llama_kv_snapshot_context_spec spec_rot{};
 
     // 8A: Save under LLAMA_ATTN_ROT_DISABLE=0 (Hadamard rotated Q8_0 paged KV)
@@ -1586,8 +1611,7 @@ static void test_attn_rot_fingerprint_and_paged_head_reset() {
               "8A: save rotated paged Q8_0 snapshot");
 
         CHECK(decode_tokens(ctx_ref.get(), suffix, (int) prefix.size()) == 0, "8A: rotated suffix ref");
-        const float * l = llama_get_logits(ctx_ref.get());
-        ref_logits_rot.assign(l, l + 64);
+        ref_logits_rot = last_logits(ctx_ref.get());
     }
 
     // 8B: Reopen under LLAMA_ATTN_ROT_DISABLE=1 (unrotated Q8_0) -> MUST produce distinct spec & REJECT rotated snapshot!
@@ -1641,12 +1665,13 @@ static void test_attn_rot_fingerprint_and_paged_head_reset() {
               "8C: restored pos_max matches prefix");
 
         CHECK(decode_tokens(ctx_rest.get(), suffix, (int) prefix.size()) == 0, "8C: decode suffix after restore");
-        const float diff = max_abs_diff(ref_logits_rot, llama_get_logits(ctx_rest.get()));
+        const float diff = max_abs_diff(ref_logits_rot, last_logits(ctx_rest.get()));
         CHECK(diff == 0.0f, "8C: bit-exact rotated paged Q8_0 logits after restore (diff=%.6g)", diff);
     }
 }
 
 int main() {
+    test_logit_comparison();
     llama_backend_init();
 
     auto gguf = build_qwen4_hybrid_gguf(4096);

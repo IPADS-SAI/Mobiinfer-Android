@@ -180,6 +180,39 @@ class RetiredAndOrphanedModelsTest {
     }
 
     @Test
+    fun transientProbeFailurePreservesInstalledHtpSelectionUntilRecovery() {
+        val prefs = FakeSharedPreferences()
+        val chosen = ModelInfo.DEFAULT_IMAGE_MODEL_ID
+        ModelPrefsStore.setSelectedModel(prefs, chosen)
+        val failed = DeviceCapabilityProfile(
+            cacheFingerprint = "build", sdkInt = 35, abi = "arm64-v8a", socModel = "SM8750", ramBytes = 1L,
+        ).withBackends(mapOf(ProbeBackend.HEXAGON to BackendCapability(CapabilityStatus.PENDING)))
+        ModelPrefsStore.applyDefaultModelIfNeeded(
+            prefs, RuntimeBackend.CPU, CapabilityProbePolicy.temporaryFallback(failed, RuntimeBackend.CPU),
+        ) { it.id == chosen }
+        assertEquals(ModelInfo.defaultModelFor(RuntimeBackend.CPU).id,
+            ModelPrefsStore.getSelectedModel(prefs, RuntimeBackend.CPU).id)
+        assertEquals(chosen, prefs.getString(ModelPrefsStore.KEY_SELECTED_MODEL, null))
+        assertEquals(chosen, ModelPrefsStore.getSelectedModel(prefs, RuntimeBackend.NPU_HEXAGON) { true }.id)
+        val manualChoice = ModelInfo.defaultModelFor(RuntimeBackend.CPU).id
+        assertFalse(ModelPrefsStore.confirmFallbackSelection(prefs, false, manualChoice))
+        assertEquals(chosen, prefs.getString(ModelPrefsStore.KEY_SELECTED_MODEL, null))
+        assertTrue(ModelPrefsStore.confirmFallbackSelection(prefs, true, manualChoice))
+        assertFalse(ModelPrefsStore.confirmFallbackSelection(prefs, true, manualChoice))
+        assertEquals(manualChoice, ModelPrefsStore.getSelectedModel(prefs, RuntimeBackend.NPU_HEXAGON) { true }.id)
+
+        // An actual architecture below the supported floor can still migrate the old selection.
+        val unsupported = failed.withBackends(mapOf(ProbeBackend.HEXAGON to BackendCapability(
+            status = CapabilityStatus.UNSUPPORTED, rawArch = 68, reasonCode = "raw_arch_below_supported_floor",
+        )))
+        ModelPrefsStore.setSelectedModel(prefs, chosen)
+        ModelPrefsStore.applyDefaultModelIfNeeded(
+            prefs, RuntimeBackend.CPU, CapabilityProbePolicy.temporaryFallback(unsupported, RuntimeBackend.CPU),
+        ) { it.id == chosen }
+        assertEquals(manualChoice, prefs.getString(ModelPrefsStore.KEY_SELECTED_MODEL, null))
+    }
+
+    @Test
     fun prefsPreserveInstalledRetiredSelectionAndFallbackWhenDeleted() {
         val prefs = FakeSharedPreferences()
         ModelPrefsStore.setSelectedModel(prefs, "qwen4-35b-a3b-q4k")
@@ -227,6 +260,47 @@ class RetiredAndOrphanedModelsTest {
             ModelPrefsStore.applyDefaultModelIfNeeded(legacyPrefs, RuntimeBackend.NPU_HEXAGON) { it.id == legacyId }
             assertEquals(legacyId, legacyPrefs.getString(ModelPrefsStore.KEY_SELECTED_MODEL, null))
         }
+    }
+
+    @Test
+    fun firstLaunchManualFallbackSurvivesRecoveryAfterInstall() {
+        val prefs = FakeSharedPreferences()
+        val fallback = ModelPrefsStore.getSelectedModel(prefs, RuntimeBackend.CPU)
+        ModelPrefsStore.applyDefaultModelIfNeeded(prefs, RuntimeBackend.CPU, temporaryFallback = true) { false }
+        assertNull(prefs.getString(ModelPrefsStore.KEY_SELECTED_MODEL, null))
+        assertTrue(ModelPrefsStore.confirmFallbackSelection(prefs, true, fallback.id))
+        ModelPrefsStore.applyDefaultModelIfNeeded(prefs, RuntimeBackend.NPU_HEXAGON) { it.id == fallback.id }
+        assertEquals(fallback.id, ModelPrefsStore.getSelectedModel(prefs, RuntimeBackend.NPU_HEXAGON).id)
+    }
+
+    @Test
+    fun transientBackendDoesNotOfferInstalledRetiredModelsForCleanup() {
+        val root = tempFolder.newFolder("temporarily-on-gpu")
+        val retired = "qwen4-35b-a3b-q4k"
+        val weights = File(root, "$retired/models/qwen4-les-hexagon.gguf").apply {
+            parentFile!!.mkdirs()
+            writeBytes(ByteArray(123))
+        }
+        val orphan = File(root, "removed-model/file.gguf").apply {
+            parentFile!!.mkdirs()
+            writeBytes(ByteArray(456))
+        }
+        val active = RuntimeBackend.GPU_VULKAN
+        assertNull(CapabilityProbePolicy.orphanCleanupBackend(false, false, active))
+        val cleanup = CapabilityProbePolicy.orphanCleanupBackend(true, true, active)
+        val known = ModelInfo.knownStorageDirNames(cleanup)
+        val listed = ModelStorage.findOrphanedModelDirs(root, known).map { it.dirName }
+        val deleted = ModelStorage.deleteAllOrphanedModelDirs(root, known)
+        assertTrue("temporary fallback removed installed HTP weights", weights.isFile)
+        assertEquals(listOf("removed-model"), listed)
+        assertEquals(1 to 456L, deleted)
+        assertFalse(orphan.isFile)
+        val recovered = CapabilityProbePolicy.orphanCleanupBackend(true, false, RuntimeBackend.NPU_HEXAGON)
+        assertTrue(ModelStorage.findOrphanedModelDirs(root, ModelInfo.knownStorageDirNames(recovered)).isEmpty())
+        val permanent = CapabilityProbePolicy.orphanCleanupBackend(true, false, active)
+        assertEquals(listOf(retired), ModelStorage.findOrphanedModelDirs(
+            root, ModelInfo.knownStorageDirNames(permanent),
+        ).map { it.dirName })
     }
 
     @Test

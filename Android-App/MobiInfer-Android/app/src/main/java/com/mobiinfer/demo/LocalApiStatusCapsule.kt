@@ -1,11 +1,6 @@
 package com.mobiinfer.demo
 
-import android.content.ClipData
-import android.content.ClipDescription
-import android.content.ClipboardManager
 import android.content.res.ColorStateList
-import android.os.Build
-import android.os.PersistableBundle
 import android.util.Log
 import android.view.View
 import android.widget.TextView
@@ -224,7 +219,7 @@ internal class LocalApiStatusCapsule(
                 if (engine.hasActiveLocalApiKey()) {
                     showKeyIncludeDialog(engine, preset, label, uiState.baseUrl)
                 } else {
-                    copySnippet(engine, preset, label, uiState.baseUrl, includeRealApiKey = false)
+                    copyLocalApiSnippet(activity, engine, preset, label, uiState.baseUrl, includeRealApiKey = false)
                 }
             }
             .setNegativeButton(R.string.cancel, null)
@@ -248,10 +243,10 @@ internal class LocalApiStatusCapsule(
             .setTitle(R.string.local_api_copy_key_confirm_title)
             .setMessage(R.string.local_api_copy_key_confirm_message)
             .setPositiveButton(R.string.local_api_copy_with_placeholder) { _, _ ->
-                copySnippet(engine, preset, presetLabel, baseUrl, includeRealApiKey = false)
+                copyLocalApiSnippet(activity, engine, preset, presetLabel, baseUrl, includeRealApiKey = false)
             }
             .setNeutralButton(R.string.local_api_copy_with_real_key) { _, _ ->
-                copySnippet(engine, preset, presetLabel, baseUrl, includeRealApiKey = true)
+                copyLocalApiSnippet(activity, engine, preset, presetLabel, baseUrl, includeRealApiKey = true)
             }
             .setNegativeButton(R.string.cancel, null)
             .create()
@@ -260,68 +255,6 @@ internal class LocalApiStatusCapsule(
         }
         activeDialog = dialog
         dialog.show()
-    }
-
-    private fun copySnippet(
-        engine: LlamaEngine,
-        preset: LocalApiSnippetBuilder.ClientPreset,
-        presetLabel: String,
-        baseUrl: String,
-        includeRealApiKey: Boolean,
-    ) {
-        if (activity.isDestroyed || activity.isFinishing) return
-        val appCtx = activity.applicationContext
-        val model = LlamaEngine.resolveLoadedOrSelectedModel(appCtx)
-        val modelId = LlamaEngine.loadedModelId ?: model.id
-        val authEnabled = engine.hasActiveLocalApiKey()
-        val apiKey = if (includeRealApiKey && authEnabled) engine.activeLocalApiKey() else null
-        val spec = LocalApiSnippetBuilder.ConfigSpec(
-            baseUrl = baseUrl,
-            modelId = modelId,
-            modelDisplayName = model.displayName,
-            supportsThinking = model.supportsThinking && LlamaEngine.getEnableThinking(appCtx),
-            contextLimit = LlamaEngine.getContextSize(appCtx),
-            authEnabled = authEnabled,
-            apiKey = apiKey,
-            includeRealApiKey = includeRealApiKey,
-        )
-        val snippet = LocalApiSnippetBuilder.buildSnippet(preset, spec)
-        val copied = copyTextToClipboard(
-            label = "MobiInfer $presetLabel",
-            content = snippet,
-            sensitive = includeRealApiKey && authEnabled,
-        )
-        Toast.makeText(
-            activity,
-            if (copied) activity.getString(R.string.local_api_config_copied, presetLabel)
-            else activity.getString(R.string.local_api_config_copy_failed),
-            Toast.LENGTH_SHORT,
-        ).show()
-    }
-
-    private fun copyTextToClipboard(
-        label: String,
-        content: String,
-        sensitive: Boolean,
-    ): Boolean {
-        val clipboard = activity.getSystemService(ClipboardManager::class.java) ?: return false
-        val (safeText, _) = ConversationMarkdownExporter.clampForBinderClipboard(
-            markdown = content,
-            truncatedNotice = activity.getString(R.string.export_chat_truncated_notice),
-        )
-        return try {
-            val clip = ClipData.newPlainText(label, safeText)
-            if (sensitive && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                clip.description.extras = PersistableBundle().apply {
-                    putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
-                }
-            }
-            clipboard.setPrimaryClip(clip)
-            true
-        } catch (e: RuntimeException) {
-            Log.w(TAG, "Clipboard copy failed for Local API status capsule", e)
-            false
-        }
     }
 
     private fun stopLocalApiKeepModel() {

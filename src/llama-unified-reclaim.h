@@ -36,6 +36,18 @@ inline bool pager_repay(size_t used, size_t cap, size_t available, size_t floor,
            (cap-used)/unit >= 2 && (available-floor)/unit >= 2;
 }
 
+inline size_t charge_sum(size_t used, size_t bytes) {
+    return bytes > SIZE_MAX - used ? SIZE_MAX : used + bytes;
+}
+
+// A partial shrink can grow standalone KV storage while dropping index
+// blocks. Credit only the net decrease, once both caches have settled.
+inline size_t trim_credit(size_t before, size_t before_blocks, size_t after, size_t after_blocks) {
+    const size_t previous = charge_sum(before, before_blocks);
+    const size_t current  = charge_sum(after, after_blocks);
+    return previous - std::min(previous, current);
+}
+
 // A failed unmap can be reported by the asynchronous preallocator.
 // The owner of this descriptor calls this under its lock or before publication.
 inline void quarantine_bank(bool & quarantined, size_t bytes, std::atomic<size_t> & retained,
@@ -43,12 +55,14 @@ inline void quarantine_bank(bool & quarantined, size_t bytes, std::atomic<size_t
     if (quarantined) return;
     quarantined = true;
     blocked.store(true, std::memory_order_release);
-    retained.fetch_add(bytes, std::memory_order_release);
+    size_t previous = retained.load(std::memory_order_relaxed);
+    while (!retained.compare_exchange_weak(previous, charge_sum(previous, bytes),
+                                          std::memory_order_release, std::memory_order_relaxed)) {}
 }
 
 inline size_t bank_charge(size_t primary_needed, size_t primary_mapped, size_t all_mapped) {
     // Count both banks, plus any missing slots on the required bank.
-    return all_mapped + (primary_needed - std::min(primary_needed, primary_mapped));
+    return charge_sum(all_mapped, primary_needed - std::min(primary_needed, primary_mapped));
 }
 
 // A graph boundary publishes the space left for temporary prefill mappings.

@@ -4,6 +4,8 @@
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-model.h"
+#include "llama-moe-slot.h"
+#include "llama-unified-reclaim.h"
 #include "llama-model-config.h"
 
 #include <algorithm>
@@ -158,6 +160,9 @@ size_t llama_memory_hybrid_idx::trim() {
     }
 
     size_t freed = 0;
+    auto * pool = unified_window ? get_mem_attn()->physical_pool : nullptr;
+    const size_t before = pool ? pool->window_backing_bytes() : 0;
+    const size_t blocks = pool ? get_blk_cache_bytes() : 0;
 
     // Qwen4exp QSA requires every live cell position `p` in each stream to satisfy `p < n_kv` (set_input_qsa).
     // Only allow interior page compaction when every stream's post-compaction padded n_kv still covers its max_pos + 1;
@@ -178,9 +183,14 @@ size_t llama_memory_hybrid_idx::trim() {
         }
     }
 
-    const size_t blk_before = get_blk_cache_bytes();
+    const size_t blk_before = pool ? blocks : get_blk_cache_bytes();
     sync_blk_cache_capacity();
     const size_t blk_after = get_blk_cache_bytes();
+    if (pool) {
+        // A replacement page may coexist with a still-live or quarantined
+        // parent. Include the block cache before clamping the net release.
+        return llama_unified::trim_credit(before, blk_before, pool->window_backing_bytes(), blk_after);
+    }
     if (blk_before > blk_after) {
         freed += (blk_before - blk_after);
     }
@@ -440,7 +450,12 @@ void llama_memory_hybrid_idx::state_read(llama_io_read_i & io, llama_seq_id seq_
     } catch (...) {
         // a half-restored context is the one state the indexer cannot fix by itself: attention holds new cells, the indexer old ones
         // drop what was being restored from all of them, which is a state they do agree on.
-        state_drop(seq_id);
+        const bool rejected_before_mutation =
+                (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != 0 &&
+                get_mem_recr()->state_read_rejected_without_mutation();
+        if (!rejected_before_mutation) {
+            state_drop(seq_id);
+        }
 
         throw;
     }
@@ -1172,7 +1187,7 @@ llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(llama_memory_hy
         std::vector<uint32_t>() : std::vector<uint32_t>{ mem->get_mem_idx()->get_n_stream() }),
     ctx_idx(mem->get_mem_idx() == nullptr ? nullptr :
         new llama_kv_cache_context(mem->get_mem_idx())) {
-    if (ctx_idx) {
+    if (ctx_idx && mem->unified_window) {
         align_kv_width();
     }
 }
@@ -1230,7 +1245,7 @@ bool llama_memory_hybrid_idx_context::align_kv_width() {
 bool llama_memory_hybrid_idx_context::apply() {
     step_plans.clear();
 
-    if (!is_full_ctx && mem && ctx_idx &&
+    if (!is_full_ctx && mem && mem->unified_window && ctx_idx &&
         mem->get_mem_attn()->can_revert_append() && mem->get_mem_idx()->can_revert_append()) {
         // Mark the attempt before copying metadata. If one of the copies
         // runs out of memory, no slot has changed and there is nothing to undo.
@@ -1249,7 +1264,7 @@ bool llama_memory_hybrid_idx_context::apply() {
     }
 
     if (res && mem && ctx_idx) {
-        if (!align_kv_width()) {
+        if (mem->unified_window && !align_kv_width()) {
             return false;
         }
         mem->sync_blk_cache_capacity();

@@ -4,11 +4,15 @@
 #include <cctype>
 #include <cerrno>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <string>
 #include <vector>
+#include "../../common/ram_tier.h"
+#include "imagegen.h"
 
 #if defined(__aarch64__) && (defined(__linux__) || defined(__ANDROID__))
 #include <asm/hwcap.h>
@@ -20,9 +24,6 @@ namespace imagegen_policy {
 inline constexpr int64_t kMiB                = 1024LL * 1024LL;
 inline constexpr int64_t kGiB                = 1024LL * 1024LL * 1024LL;
 // Matches Android-App/MobiInfer-Android/app/src/main/cpp/moe_memory.h RAM tiers.
-inline constexpr int64_t kRamTier12GbBytes   = 11000000000LL;
-inline constexpr int64_t kRamTier16GbBytes   = 14000000000LL;
-
 // Measured conv2dhmx VAE decode compute buffers at 1024x1024 (and tile sizes):
 //   Untiled 1024x1024: ~2.75 GiB compute buffer -> 8.28 s (4.12x vs 49-tile)
 //   576px, overlap=0.25 (2x2 = 4 tiles):  ~892 MiB -> 10.32 s (3.31x)
@@ -208,10 +209,10 @@ inline ImagegenHexagonEnvPolicy resolve_imagegen_hexagon_env(
         const int64_t parsed_dyn = parse_mbuf_dyn_bytes(out.mbuf);
         out.mbuf_dyn_bytes = parsed_dyn > 0 ? parsed_dyn : default_arch_mbuf_dyn_bytes(hexagon_arch);
     } else if (is_high_vmem_hexagon_arch(hexagon_arch)) {
-        if (phys_ram_bytes >= kRamTier16GbBytes) {
+        if (phys_ram_bytes >= static_cast<int64_t>(mobiinfer::kRamTier16GbBytes)) {
             out.mbuf = "3072M,1536M,6144M";
             out.mbuf_dyn_bytes = 3072LL * kMiB;
-        } else if (phys_ram_bytes >= kRamTier12GbBytes) {
+        } else if (phys_ram_bytes >= static_cast<int64_t>(mobiinfer::kRamTier12GbBytes)) {
             out.mbuf = "1536M,1536M,5120M";
             out.mbuf_dyn_bytes = 1536LL * kMiB;
         } else {
@@ -622,6 +623,400 @@ inline bool check_arm64_cpu_compatibility(
         *reason_out = std::move(msg);
     }
     return false;
+}
+
+// Compile-time parity between common/ram_tier.h and the C ABI enum in imagegen.h.
+static_assert(static_cast<uint32_t>(mobiinfer::RamTier::UNKNOWN) == IMAGEGEN_RAM_TIER_UNKNOWN,
+              "RamTier::UNKNOWN C ABI mismatch");
+static_assert(static_cast<uint32_t>(mobiinfer::RamTier::RAM_LE_6G) == IMAGEGEN_RAM_TIER_LE_6G,
+              "RamTier::RAM_LE_6G C ABI mismatch");
+static_assert(static_cast<uint32_t>(mobiinfer::RamTier::RAM_8G) == IMAGEGEN_RAM_TIER_8G,
+              "RamTier::RAM_8G C ABI mismatch");
+static_assert(static_cast<uint32_t>(mobiinfer::RamTier::RAM_12G) == IMAGEGEN_RAM_TIER_12G,
+              "RamTier::RAM_12G C ABI mismatch");
+static_assert(static_cast<uint32_t>(mobiinfer::RamTier::RAM_16G) == IMAGEGEN_RAM_TIER_16G,
+              "RamTier::RAM_16G C ABI mismatch");
+static_assert(static_cast<uint32_t>(mobiinfer::RamTier::RAM_24G_PLUS) == IMAGEGEN_RAM_TIER_24G_PLUS,
+              "RamTier::RAM_24G_PLUS C ABI mismatch");
+
+inline constexpr int32_t kMinSupportedHexagonArch = 73;
+inline constexpr int32_t kMaxSupportedHexagonArch = 1000;
+inline constexpr int32_t kHyperOsCapacityMarginMb = 768;
+inline constexpr int32_t kLowMemCapacityMarginMb  = 768;
+
+inline imagegen_ram_tier ram_tier_to_imagegen_c(mobiinfer::RamTier tier) {
+    return static_cast<imagegen_ram_tier>(static_cast<uint32_t>(tier));
+}
+
+inline const char * vmem_tier_name(uint32_t tier) {
+    switch (tier) {
+        case IMAGEGEN_VMEM_TIER_NONE:        return "NONE";
+        case IMAGEGEN_VMEM_TIER_CONSTRAINED: return "CONSTRAINED";
+        case IMAGEGEN_VMEM_TIER_STANDARD:    return "STANDARD";
+        case IMAGEGEN_VMEM_TIER_HIGH:        return "HIGH";
+        default:                             return "UNKNOWN";
+    }
+}
+
+// Explicit 4-tier Hexagon VMEM policy matching Android VmemTier.resolve():
+// - Rejects unsupported arches (< v73, including v68/v69) without upward clamping.
+// - Rejects quarantined Hexagon or <=6 GiB physical RAM -> NONE.
+// - Distinguishes v73, v75 (<=12G vs >=16G), v79 (8G vs >=12G), and v81+ (8G/12G/16G+).
+// - Applies HyperOS ~1.5 GiB DMA-BUF cap (clamps at most CONSTRAINED) and
+//   transient low-memory step-down (steps down one tier).
+inline imagegen_vmem_tier derive_vmem_tier(
+        int32_t hexagon_arch,
+        uint32_t ram_tier,
+        uint32_t flags = IMAGEGEN_CAP_FLAG_NONE) {
+    if ((flags & IMAGEGEN_CAP_FLAG_HEXAGON_QUARANTINED) != 0u) {
+        return IMAGEGEN_VMEM_TIER_NONE;
+    }
+    if (hexagon_arch < kMinSupportedHexagonArch || hexagon_arch > kMaxSupportedHexagonArch) {
+        return IMAGEGEN_VMEM_TIER_NONE;
+    }
+    if (ram_tier == IMAGEGEN_RAM_TIER_LE_6G) {
+        return IMAGEGEN_VMEM_TIER_NONE;
+    }
+
+    imagegen_vmem_tier tier = IMAGEGEN_VMEM_TIER_CONSTRAINED;
+    if (ram_tier == IMAGEGEN_RAM_TIER_UNKNOWN || ram_tier == IMAGEGEN_RAM_TIER_8G) {
+        tier = IMAGEGEN_VMEM_TIER_CONSTRAINED;
+    } else if (hexagon_arch >= 81) {
+        if (ram_tier >= IMAGEGEN_RAM_TIER_16G) {
+            tier = IMAGEGEN_VMEM_TIER_HIGH;
+        } else {
+            // RAM_12G on v81+
+            tier = IMAGEGEN_VMEM_TIER_STANDARD;
+        }
+    } else if (hexagon_arch >= 79) {
+        // v79 with >= 12 GB RAM
+        tier = IMAGEGEN_VMEM_TIER_STANDARD;
+    } else if (hexagon_arch >= 75) {
+        // v75 has a 2 GiB single-map / ~3.2 GiB total window:
+        // 16G/24G+ devices can use STANDARD (within 3.2 GiB window), <=12G stay CONSTRAINED.
+        tier = (ram_tier >= IMAGEGEN_RAM_TIER_16G)
+                   ? IMAGEGEN_VMEM_TIER_STANDARD
+                   : IMAGEGEN_VMEM_TIER_CONSTRAINED;
+    } else {
+        // v73 (73..74) stays CONSTRAINED regardless of host RAM.
+        tier = IMAGEGEN_VMEM_TIER_CONSTRAINED;
+    }
+
+    if ((flags & IMAGEGEN_CAP_FLAG_HYPEROS_DMABUF_CAP) != 0u &&
+        tier > IMAGEGEN_VMEM_TIER_CONSTRAINED) {
+        tier = IMAGEGEN_VMEM_TIER_CONSTRAINED;
+    }
+    if ((flags & IMAGEGEN_CAP_FLAG_LOW_MEMORY_PRESSURE) != 0u) {
+        if (tier == IMAGEGEN_VMEM_TIER_HIGH) {
+            tier = IMAGEGEN_VMEM_TIER_STANDARD;
+        } else if (tier == IMAGEGEN_VMEM_TIER_STANDARD) {
+            tier = IMAGEGEN_VMEM_TIER_CONSTRAINED;
+        }
+    }
+    return tier;
+}
+
+// Forward-compatible validator for imagegen_capability_config_v1:
+// - Rejects NULL pointers.
+// - Rejects truncated struct_size BEFORE reading fields past struct_size.
+// - Rejects abi_version == 0; safely downgrades abi_version > 1 to v1 prefix.
+// - Rejects out-of-range enum values and negative/implausible hexagon_arch.
+// - Ignores unknown upper flag bits (recording NOTE_UNKNOWN_FLAGS_IGNORED).
+inline uint32_t validate_capability_config_v1(
+        const imagegen_capability_config_v1 * cfg,
+        uint32_t * notes_out = nullptr) {
+    if (notes_out != nullptr) {
+        *notes_out = IMAGEGEN_POLICY_NOTE_NONE;
+    }
+    if (cfg == nullptr) {
+        return IMAGEGEN_POLICY_ERR_NULL_ARG;
+    }
+    if (cfg->struct_size < sizeof(imagegen_capability_config_v1)) {
+        return IMAGEGEN_POLICY_ERR_STRUCT_TOO_SMALL;
+    }
+    if (cfg->abi_version == 0u) {
+        return IMAGEGEN_POLICY_ERR_INVALID_VERSION;
+    }
+    if (cfg->ram_tier > IMAGEGEN_RAM_TIER_24G_PLUS) {
+        return IMAGEGEN_POLICY_ERR_INVALID_ENUM;
+    }
+    if (cfg->vmem_tier > IMAGEGEN_VMEM_TIER_HIGH) {
+        return IMAGEGEN_POLICY_ERR_INVALID_ENUM;
+    }
+    if (cfg->hexagon_status > IMAGEGEN_BACKEND_STATUS_PENDING) {
+        return IMAGEGEN_POLICY_ERR_INVALID_ENUM;
+    }
+    if (cfg->vulkan_status > IMAGEGEN_BACKEND_STATUS_PENDING) {
+        return IMAGEGEN_POLICY_ERR_INVALID_ENUM;
+    }
+    if (cfg->hexagon_arch < 0 || cfg->hexagon_arch > kMaxSupportedHexagonArch) {
+        return IMAGEGEN_POLICY_ERR_UNSUPPORTED_ARCH;
+    }
+
+    uint32_t notes = IMAGEGEN_POLICY_NOTE_NONE;
+    if (cfg->abi_version > IMAGEGEN_CAPABILITY_CONFIG_ABI_VERSION) {
+        notes |= IMAGEGEN_POLICY_NOTE_FORWARD_VERSION_DOWNGRADED;
+    }
+    if ((cfg->flags & ~IMAGEGEN_CAP_KNOWN_FLAGS_MASK) != 0u) {
+        notes |= IMAGEGEN_POLICY_NOTE_UNKNOWN_FLAGS_IGNORED;
+    }
+    if (notes_out != nullptr) {
+        *notes_out = notes;
+    }
+    return IMAGEGEN_POLICY_OK;
+}
+
+// Returns a static-storage-duration MBUF spec literal (or nullptr for arch
+// default) matching the explicit VMEM tier, Hexagon generation, and HyperOS cap.
+inline const char * mbuf_literal_for_capability_policy(
+        int32_t hexagon_arch,
+        uint32_t effective_vmem_tier,
+        uint32_t known_flags,
+        int64_t * dyn_bytes_out = nullptr) {
+    int64_t dyn_bytes = 0;
+    const char * spec = nullptr;
+
+    if (effective_vmem_tier == IMAGEGEN_VMEM_TIER_NONE) {
+        dyn_bytes = 0;
+        spec      = nullptr;
+    } else if ((known_flags & IMAGEGEN_CAP_FLAG_HYPEROS_DMABUF_CAP) != 0u) {
+        // Keep total DMA-BUF footprint strictly below HyperOS's ~1.5 GiB kill cap.
+        dyn_bytes = 256LL * kMiB;
+        spec      = "256M,512M,1280M";
+    } else {
+        switch (effective_vmem_tier) {
+            case IMAGEGEN_VMEM_TIER_HIGH:
+                dyn_bytes = 3072LL * kMiB;
+                spec      = "3072M,1536M,6144M";
+                break;
+            case IMAGEGEN_VMEM_TIER_STANDARD:
+                if (hexagon_arch >= 81) {
+                    dyn_bytes = 1536LL * kMiB;
+                    spec      = "1536M,1536M,5120M";
+                } else if (hexagon_arch >= 79) {
+                    // Defer to arch-generation default (512 MiB dyn on v79).
+                    dyn_bytes = 512LL * kMiB;
+                    spec      = nullptr;
+                } else {
+                    // v75 >= 16 GB: stay within v75's ~3.2 GiB session window.
+                    dyn_bytes = 512LL * kMiB;
+                    spec      = "512M,1024M,3072M";
+                }
+                break;
+            case IMAGEGEN_VMEM_TIER_CONSTRAINED:
+            default:
+                dyn_bytes = 256LL * kMiB;
+                if (hexagon_arch >= 81) {
+                    spec = "256M,512M,4096M";
+                } else if (hexagon_arch >= 79) {
+                    spec = "256M,512M,3072M";
+                } else {
+                    // v73/v75/unknown arch default is already 256 MiB dyn.
+                    spec = nullptr;
+                }
+                break;
+        }
+    }
+
+    if (dyn_bytes_out != nullptr) {
+        *dyn_bytes_out = dyn_bytes;
+    }
+    return spec;
+}
+
+inline uint32_t resolve_capability_policy_v1(
+        const imagegen_capability_config_v1 * cfg,
+        imagegen_policy_resolution_v1 * out) {
+    if (cfg == nullptr || out == nullptr) {
+        return IMAGEGEN_POLICY_ERR_NULL_ARG;
+    }
+    if (out->struct_size < sizeof(imagegen_policy_resolution_v1)) {
+        return IMAGEGEN_POLICY_ERR_STRUCT_TOO_SMALL;
+    }
+
+    uint32_t notes = IMAGEGEN_POLICY_NOTE_NONE;
+    const uint32_t valid_rc = validate_capability_config_v1(cfg, &notes);
+    if (valid_rc != IMAGEGEN_POLICY_OK) {
+        return valid_rc;
+    }
+
+    const uint32_t known_flags = cfg->flags & IMAGEGEN_CAP_KNOWN_FLAGS_MASK;
+    const bool hex_quarantined = (known_flags & IMAGEGEN_CAP_FLAG_HEXAGON_QUARANTINED) != 0u;
+    const bool vk_quarantined  = (known_flags & IMAGEGEN_CAP_FLAG_VULKAN_QUARANTINED) != 0u;
+    const bool hyperos_cap     = (known_flags & IMAGEGEN_CAP_FLAG_HYPEROS_DMABUF_CAP) != 0u;
+    const bool low_mem         = (known_flags & IMAGEGEN_CAP_FLAG_LOW_MEMORY_PRESSURE) != 0u;
+    const bool dual_htp        = (known_flags & IMAGEGEN_CAP_FLAG_DUAL_HTP_SUPPORTED) != 0u;
+
+    bool allow_hex = false;
+    if (hex_quarantined) {
+        notes |= IMAGEGEN_POLICY_NOTE_HEXAGON_QUARANTINED;
+        allow_hex = false;
+    } else if (cfg->hexagon_arch > 0 && cfg->hexagon_arch < kMinSupportedHexagonArch) {
+        // Hard safety gate: never clamp v68/v69 (or any < v73) upward to v73.
+        notes |= IMAGEGEN_POLICY_NOTE_HEXAGON_REJECTED_LOW_ARCH;
+        allow_hex = false;
+    } else {
+        // An architecture hint cannot replace the successful probe for this backend.
+        allow_hex = cfg->hexagon_status == IMAGEGEN_BACKEND_STATUS_READY &&
+                    cfg->hexagon_arch >= kMinSupportedHexagonArch;
+    }
+
+    bool allow_vk = false;
+    if (vk_quarantined) {
+        notes |= IMAGEGEN_POLICY_NOTE_VULKAN_QUARANTINED;
+        allow_vk = false;
+    } else if (cfg->vulkan_status == IMAGEGEN_BACKEND_STATUS_READY) {
+        allow_vk = true;
+    } else {
+        allow_vk = false;
+    }
+
+    uint32_t effective_vmem = IMAGEGEN_VMEM_TIER_NONE;
+    if (allow_hex) {
+        const uint32_t hw_ceiling = static_cast<uint32_t>(
+            derive_vmem_tier(cfg->hexagon_arch, cfg->ram_tier, known_flags));
+        if (cfg->vmem_tier == IMAGEGEN_VMEM_TIER_NONE) {
+            effective_vmem = hw_ceiling;
+            if (effective_vmem != IMAGEGEN_VMEM_TIER_NONE) {
+                notes |= IMAGEGEN_POLICY_NOTE_VMEM_AUTO_DERIVED;
+            }
+        } else if (cfg->vmem_tier > hw_ceiling) {
+            effective_vmem = hw_ceiling;
+            notes |= IMAGEGEN_POLICY_NOTE_VMEM_AUTO_DERIVED;
+        } else {
+            effective_vmem = cfg->vmem_tier;
+        }
+
+        if (effective_vmem == IMAGEGEN_VMEM_TIER_NONE) {
+            // <=6 GiB RAM (or equivalent ceiling) cannot host Hexagon ImageGen VMEM pools.
+            allow_hex = false;
+        } else {
+            if (hyperos_cap) {
+                notes |= IMAGEGEN_POLICY_NOTE_HYPEROS_DMABUF_CAPPED;
+            }
+            if (low_mem) {
+                notes |= IMAGEGEN_POLICY_NOTE_LOW_MEMORY_CLAMPED;
+            }
+        }
+    }
+
+    imagegen_policy_resolution_v1 local;
+    imagegen_policy_resolution_v1_init(&local);
+    local.effective_vmem_tier = effective_vmem;
+    local.allow_hexagon       = allow_hex ? 1u : 0u;
+    local.allow_vulkan        = allow_vk ? 1u : 0u;
+    if (allow_hex) {
+        local.preferred_backend = static_cast<uint32_t>(IMAGEGEN_BACKEND_HEXAGON);
+    } else if (allow_vk) {
+        local.preferred_backend = static_cast<uint32_t>(IMAGEGEN_BACKEND_VULKAN);
+    } else {
+        local.preferred_backend = static_cast<uint32_t>(IMAGEGEN_BACKEND_CPU);
+    }
+
+    if (!allow_hex) {
+        local.recommended_htp_sessions = 0u;
+        local.force_vae_tiling         = 1u;
+        local.recommended_tile_size    = kTileSizeMinimal;
+        local.capacity_margin_mb       = (hyperos_cap || low_mem) ? kLowMemCapacityMarginMb : 0;
+        local.mbuf_dyn_bytes           = 0;
+    } else {
+        const bool can_dual_htp = dual_htp && !hyperos_cap && !low_mem &&
+                                  effective_vmem >= IMAGEGEN_VMEM_TIER_STANDARD &&
+                                  (cfg->ram_tier == IMAGEGEN_RAM_TIER_UNKNOWN ||
+                                   cfg->ram_tier >= IMAGEGEN_RAM_TIER_12G);
+        local.recommended_htp_sessions = can_dual_htp ? 2u : 1u;
+
+        int64_t dyn_bytes = 0;
+        const char * mbuf_lit = mbuf_literal_for_capability_policy(
+            cfg->hexagon_arch, effective_vmem, known_flags, &dyn_bytes);
+        local.mbuf_dyn_bytes = dyn_bytes;
+        if (mbuf_lit != nullptr) {
+            const size_t len = std::strlen(mbuf_lit);
+            const size_t copy_len =
+                len < (sizeof(local.hexagon_mbuf) - 1u) ? len : (sizeof(local.hexagon_mbuf) - 1u);
+            std::memcpy(local.hexagon_mbuf, mbuf_lit, copy_len);
+            local.hexagon_mbuf[copy_len] = '\0';
+        }
+
+        if (effective_vmem == IMAGEGEN_VMEM_TIER_HIGH && !hyperos_cap && !low_mem) {
+            local.force_vae_tiling      = 0u;
+            local.recommended_tile_size = 0;
+            local.capacity_margin_mb    = 0;
+        } else if (effective_vmem == IMAGEGEN_VMEM_TIER_STANDARD) {
+            local.force_vae_tiling      = 1u;
+            local.recommended_tile_size =
+                (dyn_bytes >= kTile576ComputeBufBytes) ? kTileSizeMedium : kTileSizeCompact;
+            local.capacity_margin_mb    = low_mem ? kLowMemCapacityMarginMb : 0;
+        } else {
+            local.force_vae_tiling      = 1u;
+            local.recommended_tile_size = kTileSizeMinimal;
+            local.capacity_margin_mb    =
+                hyperos_cap ? kHyperOsCapacityMarginMb : (low_mem ? kLowMemCapacityMarginMb : 0);
+        }
+    }
+
+    local.notes_flags = notes;
+    local.status_code = static_cast<uint32_t>(IMAGEGEN_POLICY_OK);
+
+    // Atomic publish into caller output struct after all checks succeed.
+    *out = local;
+    return IMAGEGEN_POLICY_OK;
+}
+
+inline uint32_t apply_capability_config_v1(
+        const imagegen_capability_config_v1 * cfg,
+        imagegen_runtime_config_v1 * runtime_cfg,
+        imagegen_policy_resolution_v1 * resolution_out = nullptr) {
+    if (cfg == nullptr || runtime_cfg == nullptr) {
+        return IMAGEGEN_POLICY_ERR_NULL_ARG;
+    }
+    constexpr size_t kMinRuntimeCfgBytes =
+        offsetof(imagegen_runtime_config_v1, struct_bytes) + sizeof(runtime_cfg->struct_bytes);
+    if (runtime_cfg->struct_bytes < kMinRuntimeCfgBytes) {
+        return IMAGEGEN_POLICY_ERR_STRUCT_TOO_SMALL;
+    }
+    if (runtime_cfg->abi_version != IMAGEGEN_RUNTIME_CONFIG_ABI_VERSION) {
+        return IMAGEGEN_POLICY_ERR_INVALID_VERSION;
+    }
+    if (resolution_out != nullptr &&
+        resolution_out->struct_size < sizeof(imagegen_policy_resolution_v1)) {
+        return IMAGEGEN_POLICY_ERR_STRUCT_TOO_SMALL;
+    }
+
+    imagegen_policy_resolution_v1 local;
+    imagegen_policy_resolution_v1_init(&local);
+    const uint32_t rc = resolve_capability_policy_v1(cfg, &local);
+    if (rc != IMAGEGEN_POLICY_OK) {
+        return rc;
+    }
+
+    const uint32_t known_flags = cfg->flags & IMAGEGEN_CAP_KNOWN_FLAGS_MASK;
+    const char * mbuf_lit = mbuf_literal_for_capability_policy(
+        cfg->hexagon_arch, local.effective_vmem_tier, known_flags, nullptr);
+
+    const size_t sb = runtime_cfg->struct_bytes;
+    if (sb >= offsetof(imagegen_runtime_config_v1, hexagon_mbuf) + sizeof(runtime_cfg->hexagon_mbuf)) {
+        if (runtime_cfg->hexagon_mbuf == nullptr || runtime_cfg->hexagon_mbuf[0] == '\0') {
+            runtime_cfg->hexagon_mbuf = mbuf_lit;
+        }
+    }
+    if (sb >= offsetof(imagegen_runtime_config_v1, capacity_margin_mb) +
+                  sizeof(runtime_cfg->capacity_margin_mb)) {
+        if (runtime_cfg->capacity_margin_mb <= 0 && local.capacity_margin_mb > 0) {
+            runtime_cfg->capacity_margin_mb = local.capacity_margin_mb;
+        }
+    }
+    if (sb >= offsetof(imagegen_runtime_config_v1, hexagon_oppoll) +
+                  sizeof(runtime_cfg->hexagon_oppoll)) {
+        if (runtime_cfg->hexagon_oppoll < 0) {
+            runtime_cfg->hexagon_oppoll = 0;
+        }
+    }
+
+    if (resolution_out != nullptr) {
+        *resolution_out = local;
+    }
+    return IMAGEGEN_POLICY_OK;
 }
 
 } // namespace imagegen_policy

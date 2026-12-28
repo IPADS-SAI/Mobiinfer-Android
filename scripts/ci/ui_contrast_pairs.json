@@ -1,0 +1,18 @@
+[
+  {"foreground": "on_primary", "background": "primary"},
+  {"foreground": "on_primary_container", "background": "primary_container"},
+  {"foreground": "on_secondary", "background": "secondary"},
+  {"foreground": "on_secondary_container", "background": "secondary_container"},
+  {"foreground": "on_surface", "background": "surface"},
+  {"foreground": "on_surface_variant", "background": "surface_variant"},
+  {"foreground": "settings_text_primary", "background": "settings_card_surface"},
+  {"foreground": "settings_text_secondary", "background": "settings_card_surface"},
+  {"foreground": "settings_section_header", "background": "settings_card_surface"},
+  {"foreground": "settings_uncensored_off_text", "background": "settings_uncensored_off_bg"},
+  {"foreground": "settings_uncensored_on_text", "background": "settings_uncensored_on_bg"},
+  {"foreground": "settings_running_text", "background": "settings_running_bg"},
+  {"foreground": "settings_backend_badge_text", "background": "settings_backend_badge_bg"},
+  {"foreground": "monitor_badge_ok_text", "background": "monitor_badge_ok_bg"},
+  {"foreground": "monitor_badge_warn_text", "background": "monitor_badge_warn_bg"},
+  {"foreground": "monitor_badge_err_text", "background": "monitor_badge_err_bg"}
+]

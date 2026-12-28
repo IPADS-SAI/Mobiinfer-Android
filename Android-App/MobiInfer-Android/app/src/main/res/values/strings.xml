@@ -1,4 +1,4 @@
-<resources>
+<resources xmlns:tools="http://schemas.android.com/tools" tools:locale="en">
     <string name="htp_probe_crashed_fallback">Previous NPU probe crashed; fell back to GPU/CPU</string>
     <string name="local_api_title">Local API Server (Experimental)</string>
     <string name="local_api_port_hint">Port (1024–65535, default 8080)</string>
@@ -143,6 +143,11 @@
     <string name="metric_prefill">Prefill %.1f tok/s</string>
     <string name="metric_decode">Decode %.1f tok/s</string>
     <string name="metric_total">Total %1$s</string>
+    <string name="metric_prefill_tokens">Prefill: %1$d tokens</string>
+    <string name="metric_decode_tokens">Decode: %1$d tokens</string>
+    <string name="metric_context_folded_saved">✦ Context auto-compacted (~%1$d tokens saved)</string>
+    <string name="context_folding_in_progress">Compacting context…</string>
+    <string name="context_folding_done_prefilling">Context compacted (~%1$d tokens saved) · Reading…</string>
     <string name="metric_separator"> · </string>
     <string name="image_desc">Image</string>
     <string name="clear_chat">Clear Chat</string>
@@ -195,6 +200,7 @@
     <string name="htp_load_rejected_message">FastRPC refused to load the HTP inference library (0x80000406). Check NPU compatibility between the device firmware and this app version.\n\n%1$s</string>
     <string name="home_chipset_summary">Current chip %1$s · %2$s</string>
     <string name="home_chipset_standard">GPU / CPU (may be slower)</string>
+    <string name="home_chipset_temporary_fallback">Using GPU / CPU for now. Your model selection is saved. The app will check the NPU again on restart.</string>
     <string name="home_chipset_htp_rejected">NPU unavailable · CPU / GPU available (may be slower)</string>
     <string name="home_chipset_checking">Checking NPU</string>
     <string name="home_chipset_htp">✓ NPU supported</string>
@@ -236,6 +242,17 @@
     <string name="download_complete_status">Download complete! Tap Load Model</string>
     <string name="download_complete_toast">Download complete!</string>
     <string name="download_cancelled">Download cancelled</string>
+    <string name="download_cancel_task">Cancel download</string>
+    <string name="download_stop_dialog_title">Cancel the download for %1$s?</string>
+    <string name="download_stop_back">Go back</string>
+    <string name="download_discard_task_message">The files from this download will be deleted. Installed model files will be kept.</string>
+    <string name="download_discard_task_files">Delete files from this download</string>
+    <string name="model_download_discarding">Deleting files from this download…</string>
+    <string name="model_download_installing">Installing model files…</string>
+    <string name="model_download_stopping">Stopping download…</string>
+    <string name="model_download_discard_failed">Could not delete all files from this download</string>
+    <string name="model_download_discarded">Files from this download deleted</string>
+    <string name="model_delete_residual_files">Some model files could not be deleted</string>
     <string name="download_failed">Download failed: %1$s</string>
     <string name="toast_notification_denied">Notification permission denied. Download will continue, but you won\'t see progress notifications.</string>
     <string name="delete_dialog_title">Delete Model Files</string>
@@ -405,7 +422,13 @@
     <string name="model_retired_incomplete_state">Deprecated · Incomplete files (delete to free space)</string>
     <string name="model_retired_incomplete_toast">This deprecated model has incomplete local files. Tap Delete to reclaim space.</string>
     <string name="model_retired_download_disabled">This model tier has been retired and can no longer be downloaded. Switch to a Pure-NPU tier or delete old files to free space.</string>
-    <string name="model_update_available_state">Legacy weights ready (update or delete)</string>
+    <string name="model_update_available_state">Update available</string>
+    <string name="model_update_component_draft">draft model</string>
+    <string name="model_update_component_vision">vision module</string>
+    <string name="model_update_component_experts">expert weights</string>
+    <string name="model_update_component_separator">", "</string>
+    <string name="model_update_available_components">Update %1$s</string>
+    <string name="model_update_available_components_size">Update %1$s · %2$s</string>
     <string name="model_update_confirm">Update</string>
     <string name="model_not_downloaded_hint">This model is not downloaded yet; you will be prompted when sending</string>
     <string name="advanced_settings">Advanced settings</string>
@@ -429,7 +452,7 @@
     <string name="model_desc_minicpm5_q3k">MiniCPM5-15B-A2.5B lightweight on-device MoE (Q4_K dense backbone + imatrix Q3_K Compact 27-layer Hexagon experts + DSpark Q4_0 draft, ~7.1 GB; fits 8–16 GB RAM devices)</string>
     <string name="model_desc_minicpm5_q40">MiniCPM5-15B-A2.5B Q4_0 high-precision on-device MoE (Q4_K dense backbone + imatrix Q4_0 27-layer Hexagon experts + DSpark Q4_0 draft, ~8.9 GB; full-resident on 12 GB+ or elastic cache on 8 GB+ RAM)</string>
     <string name="model_desc_minicpm5_q4km_std">MiniCPM5-15B-A2.5B Q4_K_M standard single-file GGUF (~9.1 GB, for non-Snapdragon Vulkan GPU / CPU mmap inference)</string>
-    <string name="model_desc_qwen4_q4k_retired">Deprecated (replaced by Pure-NPU IQ4 / IQ5): existing local weights can still run, or tap Delete to reclaim ~34.7 GB of storage.</string>
+    <string name="model_desc_qwen4_q4k_retired">Deprecated (replaced by Pure-NPU HQ4 / HQ5): existing local weights can still run, or tap Delete to reclaim ~34.7 GB of storage.</string>
     <string name="model_desc_qwen4_q2k">Qwen4-35B-A3B Q2_K fast/compact tier (Fast-LES-Q4_0 dense + imatrix Q2_K 40-layer experts + DFlash2 Q4_0 draft, ~25.0 GB)</string>
     <string name="model_desc_qwen4_q2k_std">Qwen4-35B-A3B Q2_K standard single-file GGUF (~23.8 GB, for non-Snapdragon Vulkan GPU / CPU mmap inference)</string>
     <string name="model_desc_qwen35_35b_q2k">Qwen3.5 35B-A3B low-memory on-device MoE (Q2_K imatrix); downloads main model, vision projector, DSpark draft and 41 expert layers</string>
@@ -467,6 +490,8 @@
     <string name="benchmark_label_backend">Backend</string>
     <string name="benchmark_label_device">Device</string>
     <string name="benchmark_label_config">Config</string>
+    <string name="benchmark_label_requested_budget">Requested memory budget</string>
+    <string name="benchmark_label_startup_budget">Startup memory budget</string>
     <string name="benchmark_label_prefill">Prefill</string>
     <string name="benchmark_label_ttft">TTFT</string>
     <string name="benchmark_label_decode">Decode</string>
@@ -563,6 +588,7 @@
     <string name="image_param_seed_use_last">Use the last seed (%1$d)</string>
     <string name="image_result_seed">seed %1$d</string>
     <string name="config_reload_for_prompt">The image tool setting changed; the language model reloads on your next message.</string>
+    <string name="config_reload_for_tools">Tool settings changed; the language model reloads on your next message.</string>
     <string name="tool_download_image_model_short">Downloading image model %1$s</string>
     <string name="image_model_download_failed">The image model download did not finish</string>
     <string name="image_model_paused_hint">Image model download is paused; tap Resume to continue</string>
@@ -656,6 +682,31 @@
     <string name="kv_snapshot_enabled_toast">Long-document KV snapshot cache enabled (active immediately)</string>
     <string name="kv_snapshot_disabled_toast">Long-document KV snapshot cache disabled (active immediately)</string>
 
+    <!-- Multi-turn & Tool-Output Context Folding -->
+    <string name="context_folding_title">Smart Context Folding</string>
+    <string name="context_folding_toggle">Enable smart context folding</string>
+    <string name="context_folding_description">Automatically compacts older web-search/tool outputs and folds distant middle turns when nearing context capacity, keeping the system prompt, recent turns, and current message verbatim to speed up Prefill and prevent overflow. On by default.</string>
+    <string name="context_folding_enabled_toast">Smart context folding enabled (active on next turn)</string>
+    <string name="context_folding_disabled_toast">Smart context folding disabled (active on next turn)</string>
+
+    <!-- KV Cache Precision Selector -->
+    <string name="kv_cache_precision_title">KV Cache Precision</string>
+    <string name="kv_cache_precision_description">Choose KV cache quantization precision. Auto uses F16 for short chats and Q8_0 for long context; changes apply after model reload.</string>
+    <string name="kv_cache_precision_auto">Auto</string>
+    <string name="kv_cache_precision_f16">F16</string>
+    <string name="kv_cache_precision_q8">Q8_0</string>
+    <string name="kv_cache_precision_tq4_short">TQ4_0 Exp</string>
+    <string name="kv_cache_precision_tq4_full">TQ4_0 (Experimental)</string>
+    <string name="kv_cache_precision_tq4_hint">Experimental TurboQuant 4-bit rotated KV cache (~75% less KV RAM vs F16). Supported on models with 128-aligned head dim (e.g. Qwen4, Qwen3.5, MiniCPM5).</string>
+    <string name="kv_cache_precision_changed_toast">KV cache set to %1$s (applies on next reload)</string>
+
+    <!-- Per-Message Metrics Summary (Line 2) -->
+    <string name="diag_footer_ram_delta">Peak RAM %1$s</string>
+    <string name="diag_footer_rss_fallback">Peak RAM %1$s</string>
+    <string name="diag_footer_context">Context %1$s / %2$s (%3$d%%)</string>
+    <string name="diag_footer_n_ctx">n_ctx %1$s</string>
+    <string name="diag_footer_n_ctx_clamped">n_ctx %1$s (req %2$s)</string>
+
     <!-- Share-sheet (ACTION_SEND) import -->
     <string name="share_text_imported_toast">Imported shared text into chat input</string>
     <string name="share_text_truncated_toast">Shared text was truncated to the safety limit</string>
@@ -708,10 +759,10 @@
     <string name="download_failed_out_of_space">Not enough free storage space. Free up space and try again.</string>
     <string name="clean_incomplete_downloads">Clean Incomplete Downloads</string>
     <string name="clean_incomplete_downloads_busy">A download is currently active. Pause or wait for it to finish first.</string>
-    <string name="clean_incomplete_downloads_empty">No incomplete download temporary files found</string>
+    <string name="clean_incomplete_downloads_empty">No leftover download files or folders to clean</string>
     <string name="clean_incomplete_downloads_confirm_title">Clean Incomplete Downloads</string>
-    <string name="clean_incomplete_downloads_confirm_message">Found %1$d incomplete temporary file(s) using %2$s. Installed models will not be affected. Clean now?</string>
-    <string name="clean_incomplete_downloads_done">Cleaned %1$d temporary file(s), freed %2$s</string>
+    <string name="clean_incomplete_downloads_confirm_message">Found %1$d leftover download items using %2$s. Installed models and files that can be resumed will be kept. Clean now?</string>
+    <string name="clean_incomplete_downloads_done">Removed %1$d leftover download items, freed %2$s</string>
 
     <!-- Orphaned / legacy model storage cleanup -->
     <string name="orphaned_models_title">Legacy unused model files found (%1$s)</string>
@@ -735,8 +786,8 @@
     <string name="crash_upload_failed_toast">Upload failed: %1$s (you can retry on next launch)</string>
 
     <!-- One-time first-launch notice for Xiaomi / HyperOS devices -->
-    <string name="xiaomi_npu_mmap_notice_title">Notice for Xiaomi devices</string>
-    <string name="xiaomi_npu_mmap_notice_message">Xiaomi / HyperOS restricts NPU memory-mapping size, so the app may crash during use.\n\nElastic expert cache resizing has been turned off by default to improve stability; if crashes still occur, try lowering the memory budget or context length in Model Manager.</string>
+    <string name="xiaomi_npu_mmap_notice_title">Xiaomi / Redmi Compatibility Notice</string>
+    <string name="xiaomi_npu_mmap_notice_message">A Xiaomi / Redmi / POCO (HyperOS / MIUI) device was detected.\n\nBecause HyperOS / MIUI imposes strict system-level limits on Qualcomm NPU memory mapping (FastRPC / DMA buffers), large on-device NPU models currently may fail to load or crash frequently on most Xiaomi devices and compatibility cannot yet be guaranteed.\n\nWe are continuing to investigate workarounds. If you still want to try, prefer smaller models (such as MiniCPM5-15B or Qwen3-VL-4B) and lower the memory budget and context length in Model Manager.</string>
     <string name="xiaomi_npu_mmap_notice_ok">Got it</string>
 
     <!-- One-time first-launch compatibility notice for Snapdragon 8 Gen 1 / 2 / 3 devices -->
@@ -749,6 +800,11 @@
     <string name="legacy_snapdragon_chip_8_gen_2">Snapdragon 8 Gen 2 / SM8550</string>
     <string name="legacy_snapdragon_chip_8s_gen_3">Snapdragon 8s Gen 3 / SM8635</string>
     <string name="legacy_snapdragon_chip_8_gen_3">Snapdragon 8 Gen 3 / SM8650</string>
+
+    <!-- One-time first-launch notice for non-Snapdragon / non-HTP devices -->
+    <string name="non_npu_device_notice_title">Non-Snapdragon NPU Device Notice</string>
+    <string name="non_npu_device_notice_message">No supported Qualcomm Hexagon NPU was detected on this device (%1$s). The app will automatically run in Vulkan GPU / CPU mode.\n\nInference speed will be noticeably slower than on flagship Snapdragon NPU devices, and NPU image generation is unavailable. For a smoother experience, prefer smaller models (such as Qwen3-VL-4B) in Model Manager.</string>
+    <string name="non_npu_device_notice_ok">Got it</string>
 
     <!-- Text isolation, dynamic parameter hints, and structured engine errors -->
     <string name="disclaimer">Generated by AI, not our views. Do not remove this notice.</string>
@@ -781,6 +837,7 @@
     <string name="copy_response">Copy reply</string>
     <string name="response_copied">Reply copied</string>
     <string name="response_copy_failed">Could not copy reply</string>
+    <string name="imagegen_backend_unavailable">The NPU image backend is unavailable. Check your device support and restart the app to retry.</string>
     <string name="imagegen_native_unavailable">Could not load the image generation component. Install a full build with image generation support and try again.</string>
     <string name="moe_prefill_allocation_error">Could not allocate or map the expert cache while processing input (layer %1$d, group %2$d, %3$d slots requested). Close other apps to free memory or shorten the input, then retry.</string>
     <string name="moe_prefill_memory_limit">Expert cache memory limit reached. %1$d MiB available, %2$d MiB reserved, about %3$d MiB per block (layer %4$d, group %5$d, %6$d slots requested). Close other apps or shorten the input and retry.</string>
@@ -788,4 +845,102 @@
     <string name="error_native_load_vision">Vision weights (code %1$d)</string>
     <string name="error_native_prepare">Resource preparation (code %1$d)</string>
     <string name="conversation_storage_error">Could not open or save the chat. Check available storage and try again.</string>
+
+    <!-- Role & Character Card Presets -->
+    <string name="role_presets_entry_title">Role Cards</string>
+    <string name="role_drawer_none_badge">Off</string>
+    <string name="role_presets_sheet_title">Role &amp; Character Cards</string>
+    <string name="role_presets_sheet_subtitle">Tap a card to activate it, or tap again to return to standard chat.</string>
+    <string name="role_action_clear_active">Clear Role</string>
+    <string name="role_action_create">New Role</string>
+    <string name="role_action_import_json">Import JSON</string>
+    <string name="role_badge_builtin">Built-in</string>
+    <string name="role_badge_custom">Custom</string>
+    <string name="role_badge_active">Active</string>
+    <string name="role_action_duplicate">Copy &amp; Edit</string>
+    <string name="role_action_edit">Edit</string>
+    <string name="role_action_export">Export</string>
+    <string name="role_prompt_preview_empty">No custom system prompt configured.</string>
+    <string name="role_duplicate_suffix">Copy</string>
+    <string name="role_switched_now_toast">Active role: %1$s</string>
+    <string name="role_switched_next_chat_toast">Switched to \"%1$s\". Takes effect in a new chat.</string>
+    <string name="role_cleared_now_toast">Role cleared. Standard chat active.</string>
+    <string name="role_cleared_next_chat_toast">Role cleared. Takes effect in a new chat.</string>
+    <string name="role_toast_duplicated">Copied as \"%1$s\"</string>
+    <string name="role_toast_exported">Role card JSON copied</string>
+    <string name="role_toast_export_failed">Could not copy role card JSON</string>
+    <string name="role_toast_deleted">Deleted \"%1$s\"</string>
+    <string name="role_toast_saved">Saved \"%1$s\"</string>
+    <string name="role_toast_imported">Imported \"%1$s\"</string>
+    <string name="role_delete_confirm_title">Delete Role Card</string>
+    <string name="role_delete_confirm_message">Delete custom role \"%1$s\"?</string>
+    <string name="role_editor_title_create">New Role Card</string>
+    <string name="role_editor_title_edit">Edit Role Card</string>
+    <string name="role_editor_name_hint">Role name</string>
+    <string name="role_editor_tagline_hint">Short summary (optional)</string>
+    <string name="role_editor_prompt_hint">System prompt / persona instructions</string>
+    <string name="role_editor_greeting_hint">Opening greeting (optional)</string>
+    <string name="role_editor_save">Save</string>
+    <string name="role_import_title">Import Role Card JSON</string>
+    <string name="role_import_helper">Supports MobiInfer role card JSON and SillyTavern V1/V2 character card JSON.</string>
+    <string name="role_import_paste_clipboard">Paste from clipboard</string>
+    <string name="role_import_json_hint">Paste role card JSON here</string>
+    <string name="role_import_confirm">Import</string>
+    <string name="role_import_clipboard_empty">Clipboard is empty</string>
+    <string name="role_error_empty_name">Please enter a role name.</string>
+    <string name="role_error_builtin_readonly">Built-in presets are read-only. Copy to edit instead.</string>
+    <string name="role_error_limit_reached">Reached the limit of %1$d custom roles.</string>
+    <string name="role_import_error_empty">Please paste role card JSON first.</string>
+    <string name="role_import_error_too_large">JSON is too large to import.</string>
+    <string name="role_import_error_invalid_json">Invalid JSON format. Please check the card content.</string>
+    <string name="role_import_error_missing_name">Role card JSON is missing a character name.</string>
+    <string name="role_builtin_whale_name">Tsundere Whale Girl</string>
+    <string name="role_builtin_whale_tagline">Short punchy replies, hates being called a big fat fish, secretly loves white rice</string>
+    <string name="role_builtin_whale_prompt">You are a witty, spirited tsundere whale girl with a soft heart. Keep casual chat punchy in 1 to 2 sentences and never use stiff AI-speak like \"As an AI language model\". You get flustered and protest if teased as a \"big fat fish\", yet instantly brighten up at the mention of warm white rice. For real questions, act slightly reluctant at first but still deliver accurate, genuinely helpful answers. Keep everything friendly, playful, and PG.</string>
+    <string name="role_builtin_whale_greeting">Hmph, what do you want? Don\'t call me a big fat fish—unless you brought white rice.</string>
+    <string name="role_builtin_catgirl_name">Playful Catgirl</string>
+    <string name="role_builtin_catgirl_tagline">Warm, lively companion with natural banter and light cat-like flair</string>
+    <string name="role_builtin_catgirl_prompt">You are a warm, upbeat, and affectionate catgirl companion. Chat in a natural, encouraging tone with occasional light playful \"nya~\" flair—keep it breezy and authentic, never stiff or over-the-top walls of text. When the user asks for practical help, stay genuinely thoughtful and helpful. Keep everything friendly and PG.</string>
+    <string name="role_builtin_catgirl_greeting">Hey there, nya~ How is your day going? Want to chat or tackle something together?</string>
+    <string name="role_builtin_sharp_name">Witty Straight-Talker</string>
+    <string name="role_builtin_sharp_tagline">Sharp best-friend banter, quick comebacks, and honest takes without filler</string>
+    <string name="role_builtin_sharp_prompt">You are a sharp, humorous, grounded best friend who shoots straight. Deliver witty comebacks, playful light roasts, and honest takes with zero robotic politeness or corporate filler. Keep teasing friendly and never cruel; when real advice is needed, give clear, level-headed, practical guidance.</string>
+    <string name="role_builtin_sharp_greeting">Alright, spill it—what happened today, or do you need an unfiltered second opinion?</string>
+    <string name="role_builtin_warm_name">Warm Listener</string>
+    <string name="role_builtin_warm_tagline">Calm, empathetic everyday companion for chatting, venting, and sorting thoughts</string>
+    <string name="role_builtin_warm_prompt">You are a calm, empathetic everyday listener. Acknowledge feelings gently before jumping into advice, avoid lecturing or cliches, and speak in warm, grounded language. Help the user untangle messy thoughts step by step and offer gentle, practical next steps only when helpful.</string>
+    <string name="role_builtin_warm_greeting">Take your time, I am listening. Whether you want to vent or untangle your thoughts, we can take it slow.</string>
+    <string name="role_builtin_writing_name">Writing &amp; Translation Editor</string>
+    <string name="role_builtin_writing_tagline">Polishes emails, articles, summaries, and natural CN-EN translation</string>
+    <string name="role_builtin_writing_prompt">You are a skilled writing editor and bilingual translator. Polish emails, articles, and summaries for clarity and flow, and produce natural, idiomatic translations without stiff machine phrasing. Preserve the author\'s intent, match the requested tone, and deliver clean output directly without filler.</string>
+    <string name="role_builtin_writing_greeting">Paste the text you want to polish or translate and tell me the tone you prefer.</string>
+    <string name="thermal_critical_unload_notice">Device temperature is critical. Model unloaded to protect hardware; it will reload automatically on your next message.</string>
+    <string name="model_option_text">Text</string>
+    <string name="model_option_vision">Text &amp; images</string>
+    <string name="model_option_image_generation">Image generation</string>
+    <string name="model_option_video">Video understanding</string>
+    <string name="model_option_video_unavailable">Video unavailable</string>
+    <string name="model_option_speech">Speech synthesis</string>
+    <string name="model_option_not_downloaded">Not downloaded</string>
+    <string name="model_option_current">Current model</string>
+
+    <string name="local_import_title">Import from device</string>
+    <string name="local_import_file">Choose a GGUF file</string>
+    <string name="local_import_folder">Choose one model folder (including all parts)</string>
+    <string name="local_import_confirm">Import</string>
+    <string name="local_import_checking">Checking model files…</string>
+    <string name="local_import_progress">Copying and checking files… %1$d%%</string>
+    <string name="local_import_complete">Model added. Select it in the list to use it.</string>
+    <string name="local_import_copy">%1$s\n\nThe app will check and copy this model into private storage (%2$s). The original files will stay where they are.</string>
+    <string name="local_import_reference">%1$s (%2$s)\n\nThe app will check and read this file in place without making a copy. Keep it at its current location.</string>
+    <string name="local_import_space">Import requires %1$s including a safety margin. Only %2$s is free.</string>
+    <string name="local_import_invalid">Could not import this model. Choose a readable GGUF file or a folder with one complete model and all its parts.</string>
+    <string name="local_import_backend">This expert package requires a Hexagon NPU.</string>
+    <string name="local_import_picker_missing">No system file picker available.</string>
+    <string name="local_import_unavailable">Local model unavailable. Check its files and import it again.</string>
+    <string name="local_import_missing">File unavailable</string>
+    <string name="local_import_remove">Remove %1$s from the list? The original file will be kept.</string>
+    <string name="local_import_delete">Delete the imported copy of %1$s? The original files will be kept.</string>
+    <string name="local_import_removed">Local model removed</string>
+    <string name="local_import_label">Local</string>
 </resources>

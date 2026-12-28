@@ -11,6 +11,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.nio.file.Files
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
@@ -32,6 +33,36 @@ class ModelStorageTest {
         override fun removeKeys(keys: Collection<String>) {
             for (k in keys) entries.remove(k)
         }
+    }
+
+    @Test
+    fun resumablePayloadExcludesLegacyReadmeLogsAndEmptyFiles() {
+        val root = tempFolder.newFolder("mix23-without-model-files")
+        File(root, "README.md").writeBytes(ByteArray(5250))
+        File(root, ".download.lock").createNewFile()
+        val models = File(root, "models").apply { mkdir() }
+        File(models, "runtime.log").writeText("previous run")
+        File(models, "benchmark.jsonl").writeText("{}")
+        File(models, "qwen4-les-hexagon.gguf.tmp").createNewFile()
+        File(root, "SHA256SUMS").writeText("checksums")
+        File(root, "experts-htp-tiled").apply { mkdir() }
+            .resolve("manifest.json").writeText("{}")
+
+        assertEquals(0L, ModelStorage.resumablePayloadBytes(root))
+    }
+
+    @Test
+    fun resumablePayloadCountsFinishedExpertShardsAndPartialGgufFiles() {
+        val root = tempFolder.newFolder("mix23-with-model-files")
+        val layer = File(root, "experts-htp-tiled").apply { mkdir() }
+            .resolve("layer_000.bin").apply { writeBytes(ByteArray(32)) }
+        val weight = File(root, "models").apply { mkdir() }
+            .resolve("qwen4-les-hexagon.gguf.tmp").apply { writeBytes(ByteArray(18)) }
+        File(root, "README.md").writeBytes(ByteArray(5250))
+
+        assertTrue(ModelStorage.isResumableModelPayload(layer))
+        assertTrue(ModelStorage.isResumableModelPayload(weight))
+        assertEquals(50L, ModelStorage.resumablePayloadBytes(root))
     }
 
     @Test
@@ -187,6 +218,40 @@ class ModelStorageTest {
     }
 
     @Test
+    fun stagedSha256CacheReusesHardLinksAndFollowsCommittedDirectory() {
+        val store = FakeDigestPersistence()
+        ModelStorage.resetDigestCacheForTest()
+        ModelStorage.attachDigestCacheStore(store, replaceExisting = true)
+        val root = tempFolder.newFolder("staged-digests")
+        val installed = File(root, "installed").apply { mkdir() }
+        val staged = File(root, "staged").apply { mkdir() }
+        val oldWeights = File(installed, "weights.gguf").apply { writeText("unchanged") }
+        val oldManifest = File(installed, "manifest.json").apply { writeText("old manifest") }
+        val weightsDigest = ModelStorage.cachedSha256(oldWeights)
+        val oldManifestDigest = ModelStorage.cachedSha256(oldManifest)
+
+        val stagedWeights = File(staged, oldWeights.name)
+        Files.createLink(stagedWeights.toPath(), oldWeights.toPath())
+        ModelStorage.reuseLinkedSha256(oldWeights, stagedWeights)
+        assertEquals(weightsDigest, ModelStorage.cachedSha256(stagedWeights))
+        assertEquals(2, ModelStorage.sha256ComputeCount.get())
+        val stagedManifest = File(staged, oldManifest.name).apply { writeText("new manifest") }
+        val newManifestDigest = ModelStorage.cachedSha256(stagedManifest)
+        assertNotEquals(oldManifestDigest, newManifestDigest)
+
+        Files.move(installed.toPath(), File(root, "backup").toPath())
+        Files.move(staged.toPath(), installed.toPath())
+        ModelStorage.publishStagedSha256(staged, installed)
+        assertFalse(store.entries.keys.any { it.startsWith(staged.canonicalPath + File.separator) })
+
+        ModelStorage.resetDigestCacheForTest()
+        ModelStorage.attachDigestCacheStore(store, replaceExisting = true)
+        assertEquals(weightsDigest, ModelStorage.cachedSha256(oldWeights))
+        assertEquals(newManifestDigest, ModelStorage.cachedSha256(oldManifest))
+        assertEquals(0, ModelStorage.sha256ComputeCount.get())
+    }
+
+    @Test
     fun persistentSha256CacheInvalidatesOnLengthOrMtimeChange() {
         val store = FakeDigestPersistence()
         ModelStorage.resetDigestCacheForTest()
@@ -330,5 +395,196 @@ class ModelStorageTest {
         assertFalse(orphanDir.exists())
         assertFalse("Orphan digest entry must be pruned on deletion", store.entries.containsKey(orphanKey))
         assertTrue("Active model digest entry must remain intact", store.entries.containsKey(activeKey))
+    }
+
+    @Test
+    fun mossImageQ4SharedDownloadDoesNotBleedPartialProgressIntoFp16() {
+        val q4 = requireNotNull(ModelInfo.findModelFor("sd-moss-image-q4", RuntimeBackend.NPU_HEXAGON))
+        val fp16 = requireNotNull(ModelInfo.findModelFor("sd-moss-image-fp16", RuntimeBackend.NPU_HEXAGON))
+        val sharedDir = tempFolder.newFolder("shared-moss")
+        val teName = "qwen3.5-9b-q4km.gguf"
+        val vaeName = "flux2-vae.safetensors"
+
+        try {
+            // Q4 is actively downloading the shared text encoder into shared/<name>.tmp.
+            File(sharedDir, "$teName.tmp").writeBytes(ByteArray(8192))
+            ModelStorage.markLiveSharedDownload(teName, q4.id)
+            val tmpOwners = mutableMapOf(teName to q4.id)
+            val owned = mutableSetOf<Pair<String, String>>()
+
+            val fp16DuringLive = ModelStorage.computePartialDisplayBytes(
+                model = fp16,
+                ownBytes = 0L,
+                sharedDir = sharedDir,
+                isExtraOwnedByModel = { name -> (fp16.id to name) in owned },
+                persistedTmpOwner = { name -> tmpOwners[name] },
+            )
+            assertEquals("FP16 must show 0 partial bytes while Q4 downloads shared TE", 0L, fp16DuringLive)
+
+            val q4DuringLive = ModelStorage.computePartialDisplayBytes(
+                model = q4,
+                ownBytes = 0L,
+                sharedDir = sharedDir,
+                isExtraOwnedByModel = { name -> (q4.id to name) in owned },
+                persistedTmpOwner = { name -> tmpOwners[name] },
+            )
+            assertEquals(8192L, q4DuringLive)
+
+            // Q4 pauses and app restarts (live map cleared, persisted tmpOwner remains).
+            ModelStorage.unmarkLiveSharedDownload(teName, q4.id)
+            assertFalse(ModelStorage.hasLiveSharedDownloads())
+
+            val fp16AfterRestart = ModelStorage.computePartialDisplayBytes(
+                model = fp16,
+                ownBytes = 0L,
+                sharedDir = sharedDir,
+                isExtraOwnedByModel = { name -> (fp16.id to name) in owned },
+                persistedTmpOwner = { name -> tmpOwners[name] },
+            )
+            assertEquals("FP16 must stay 0 after Q4 pauses and process restarts", 0L, fp16AfterRestart)
+
+            val q4AfterRestart = ModelStorage.computePartialDisplayBytes(
+                model = q4,
+                ownBytes = 0L,
+                sharedDir = sharedDir,
+                isExtraOwnedByModel = { name -> (q4.id to name) in owned },
+                persistedTmpOwner = { name -> tmpOwners[name] },
+            )
+            assertEquals("Q4 must preserve its paused shared TE progress across restart", 8192L, q4AfterRestart)
+
+            // Legacy unowned .tmp (upgraded from older build): untouched FP16 with 0 own bytes stays 0.
+            tmpOwners.clear()
+            val fp16LegacyUnowned = ModelStorage.computePartialDisplayBytes(
+                model = fp16,
+                ownBytes = 0L,
+                sharedDir = sharedDir,
+                isExtraOwnedByModel = { false },
+                persistedTmpOwner = { null },
+                pausedModelId = null,
+            )
+            assertEquals("Legacy unowned shared .tmp must not light up untouched FP16", 0L, fp16LegacyUnowned)
+
+            // If FP16 explicitly takes over downloading the shared file, Q4 drops to 0.
+            File(sharedDir, "$vaeName.tmp").writeBytes(ByteArray(4096))
+            tmpOwners[teName] = fp16.id
+            tmpOwners[vaeName] = fp16.id
+            val q4AfterTakeover = ModelStorage.computePartialDisplayBytes(
+                model = q4,
+                ownBytes = 0L,
+                sharedDir = sharedDir,
+                isExtraOwnedByModel = { false },
+                persistedTmpOwner = { name -> tmpOwners[name] },
+            )
+            assertEquals(0L, q4AfterTakeover)
+            val fp16AfterTakeover = ModelStorage.computePartialDisplayBytes(
+                model = fp16,
+                ownBytes = 0L,
+                sharedDir = sharedDir,
+                isExtraOwnedByModel = { false },
+                persistedTmpOwner = { name -> tmpOwners[name] },
+            )
+            assertEquals(8192L + 4096L, fp16AfterTakeover)
+        } finally {
+            ModelStorage.clearLiveSharedDownloadsForTest()
+        }
+    }
+
+    @Test
+    fun krea2TurboSharedDownloadDoesNotBleedIntoRaw() {
+        val turbo = requireNotNull(ModelInfo.findModelFor("sd-krea2-turbo-q4", RuntimeBackend.NPU_HEXAGON))
+        val raw = requireNotNull(ModelInfo.findModelFor("sd-krea2-raw-q4", RuntimeBackend.NPU_HEXAGON))
+        val sharedDir = tempFolder.newFolder("shared-krea2")
+        val teName = "Qwen3VL-4B-Instruct-Q4_K_M.gguf"
+
+        try {
+            File(sharedDir, "$teName.tmp").writeBytes(ByteArray(16384))
+            ModelStorage.markLiveSharedDownload(teName, turbo.id)
+
+            val rawPartial = ModelStorage.computePartialDisplayBytes(
+                model = raw,
+                ownBytes = 0L,
+                sharedDir = sharedDir,
+                isExtraOwnedByModel = { false },
+                persistedTmpOwner = { turbo.id },
+            )
+            assertEquals("Krea 2 Raw must not show Turbo's shared download progress", 0L, rawPartial)
+
+            val turboPartial = ModelStorage.computePartialDisplayBytes(
+                model = turbo,
+                ownBytes = 0L,
+                sharedDir = sharedDir,
+                isExtraOwnedByModel = { false },
+                persistedTmpOwner = { turbo.id },
+            )
+            assertEquals(16384L, turboPartial)
+        } finally {
+            ModelStorage.clearLiveSharedDownloadsForTest()
+        }
+    }
+
+    @Test
+    fun localBundlePathResolversRejectTraversalAndEscapePaths() {
+        val root = tempFolder.newFolder("models-root")
+        val outside = tempFolder.newFolder("outside-models")
+        File(outside, "secret.gguf").writeBytes(byteArrayOf(1, 2, 3))
+        val bundleDir = File(root, "my-bundle").apply { mkdirs() }
+        val mainGguf = File(bundleDir, "models/qwen35-les-hexagon.gguf")
+        mainGguf.parentFile!!.mkdirs()
+        mainGguf.writeBytes(byteArrayOf(1, 2, 3))
+
+        val base = ModelInfo(
+            id = "local-abc12345",
+            displayName = "bundle",
+            descriptionResName = "bundle",
+            ggufFileName = "models/qwen35-les-hexagon.gguf",
+            localRelativePath = "my-bundle/models/qwen35-les-hexagon.gguf",
+            localBundleDir = "my-bundle",
+        )
+        assertEquals(bundleDir.canonicalFile, ModelStorage.localBundleRootDir(root, base))
+        assertEquals(mainGguf.canonicalFile, ModelStorage.resolveLocalScannedFile(root, base.localRelativePath))
+
+        assertNull(ModelStorage.localBundleRootDir(root, base.copy(localBundleDir = "../outside-models")))
+        assertNull(ModelStorage.localBundleRootDir(root, base.copy(localBundleDir = outside.absolutePath)))
+        assertNull(ModelStorage.localBundleRootDir(root, base.copy(localBundleDir = "C:\\escape")))
+        assertNull(ModelStorage.resolveLocalScannedFile(root, "../outside-models/secret.gguf"))
+        assertNull(ModelStorage.resolveLocalScannedFile(root, "/data/local/tmp/x.gguf"))
+        assertNull(ModelStorage.resolveLocalScannedFile(root, null))
+
+        // Root-level bundle (".") resolves to the model root itself, never a parent.
+        assertEquals(root.canonicalFile, ModelStorage.localBundleRootDir(root, base.copy(localBundleDir = ".")))
+        assertEquals(root.canonicalFile, ModelStorage.localBundleRootDir(root, base.copy(localBundleDir = "")))
+    }
+
+    @Test
+    fun bundlePayloadBytesCountsOnlyBundlePayloadAndDeduplicates() {
+        val bundleDir = tempFolder.newFolder("payload-bundle")
+        val main = File(bundleDir, "models/main.gguf").apply {
+            parentFile!!.mkdirs()
+            writeBytes(ByteArray(100) { 1 })
+        }
+        val mmproj = File(bundleDir, "models/mmproj.gguf").apply {
+            writeBytes(ByteArray(40) { 2 })
+        }
+        val shard = File(bundleDir, "experts-htp-tiled/layer_000.bin").apply {
+            parentFile!!.mkdirs()
+            writeBytes(ByteArray(300) { 3 })
+        }
+        File(bundleDir, "experts-htp-tiled/manifest.json").writeText("{}")
+        File(bundleDir, "SHA256SUMS").writeText("unrelated-checksum-lines")
+        File(bundleDir, "README.md").writeText("unrelated-doc")
+
+        val model = ModelInfo(
+            id = "local-payload01",
+            displayName = "bundle",
+            descriptionResName = "bundle",
+            ggufFileName = "models/main.gguf",
+            mmprojFileName = "models/mmproj.gguf",
+            expertsDirectory = "experts-htp-tiled",
+            localRelativePath = "payload-bundle/models/main.gguf",
+            localBundleDir = "payload-bundle",
+        )
+        val expected = main.length() + mmproj.length() + shard.length() + File(bundleDir, "experts-htp-tiled/manifest.json").length()
+        assertEquals(expected, ModelStorage.bundlePayloadBytes(bundleDir, model))
+        assertTrue(ModelStorage.bundlePayloadBytes(bundleDir, model) < bundleDir.walkTopDown().filter { it.isFile }.sumOf { it.length() })
     }
 }
