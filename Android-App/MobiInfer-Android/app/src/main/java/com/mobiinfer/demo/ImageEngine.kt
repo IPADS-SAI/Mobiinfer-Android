@@ -1,6 +1,7 @@
 package com.mobiinfer.demo
 
 import android.content.Context
+import android.os.Build
 import android.os.SystemClock
 import android.util.Log
 import kotlinx.coroutines.CompletableDeferred
@@ -56,6 +57,44 @@ internal inline fun imageNativeInitWithCpuGate(
     }
     configureRuntime()
 } ?: ImageState.Initialized
+
+internal fun imageNativeUnsupportedDeviceReason(
+    sdkInt: Int,
+    socModel: String,
+    backendDescription: String = "",
+): String? {
+    if (sdkInt < 29) {
+        return "Image generation requires Android 10 (API 29) or newer"
+    }
+    val probedArch = HexagonArch.archVersionFromBackendDescription(backendDescription)
+    val unsupportedArch = probedArch?.takeIf { it in 68 until 73 }
+        ?: HexagonArch.knownUnsupportedSocArch(socModel)
+    return unsupportedArch?.let {
+        "Image generation requires Hexagon v73 or newer, but this device reports Hexagon v$it"
+    }
+}
+
+internal inline fun imageNativeInitWithDeviceGate(
+    sdkInt: Int,
+    socModel: String,
+    backendDescription: String,
+    unavailable: () -> String,
+    preLoadCpuUnsupportedReason: () -> String?,
+    loadLibrary: () -> Unit,
+    nativeCpuUnsupportedReason: () -> String?,
+    configureRuntime: () -> Unit,
+): ImageState = imageNativeInitWithCpuGate(
+    unavailable = unavailable,
+    preLoadCpuUnsupportedReason = {
+        imageNativeUnsupportedDeviceReason(sdkInt, socModel, backendDescription)?.let {
+            throw UnsupportedOperationException(it)
+        }
+        preLoadCpuUnsupportedReason()
+    },
+    loadLibrary = loadLibrary,
+    nativeCpuUnsupportedReason = nativeCpuUnsupportedReason,
+    configureRuntime = configureRuntime,
+)
 
 /** Every input to native initialization belongs to the shared engine, not its last caller. */
 internal data class ImageModelSession(
@@ -436,7 +475,10 @@ class ImageEngine private constructor(
         } else {
             val appCtx = requireNotNull(context)
             imageScope.launch {
-                val result = imageNativeInitWithCpuGate(
+                val result = imageNativeInitWithDeviceGate(
+                    sdkInt = Build.VERSION.SDK_INT,
+                    socModel = LlamaEngine.deviceSocModel,
+                    backendDescription = LlamaEngine.getActiveBackendDescription(),
                     unavailable = { appCtx.getString(R.string.imagegen_native_unavailable) },
                     preLoadCpuUnsupportedReason = {
                         check(_state.value is ImageState.Uninitialized)

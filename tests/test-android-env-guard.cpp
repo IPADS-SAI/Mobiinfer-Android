@@ -108,8 +108,9 @@ static void test_hexagon_htp_arch_detection() {
     CHECK(detect_hexagon_htp_arch(0, "SM7675") == HexagonHtpArch::V75, "SM7675 -> v75");
     CHECK(detect_hexagon_htp_arch(0, "SM7550") == HexagonHtpArch::V75, "SM7550 -> v75");
     CHECK(detect_hexagon_htp_arch(0, "QTI SM8550-AC") == HexagonHtpArch::V73, "SM8550-AC -> v73");
-    CHECK(detect_hexagon_htp_arch(0, "SM8475P") == HexagonHtpArch::V73, "SM8475P -> v73");
-    CHECK(detect_hexagon_htp_arch(0, "sm8450-ab") == HexagonHtpArch::V73, "sm8450-ab -> v73");
+    CHECK(detect_hexagon_htp_arch(0, "SM8475P") == HexagonHtpArch::UNKNOWN, "SM8475P -> unknown v69");
+    CHECK(detect_hexagon_htp_arch(0, "sm8450-ab") == HexagonHtpArch::UNKNOWN, "sm8450-ab -> unknown v69");
+    CHECK(detect_hexagon_htp_arch(0, "SM8845") == HexagonHtpArch::V81, "SM8845 -> v81");
 
     // 3. Non-Qualcomm and boundary-invalid tokens resolve cleanly to UNKNOWN (0).
     CHECK(detect_hexagon_htp_arch_version(0, "") == 0, "empty SoC -> 0");
@@ -119,6 +120,8 @@ static void test_hexagon_htp_arch_detection() {
     CHECK(detect_hexagon_htp_arch_version(0, "SM85500") == 0, "SM85500 rejected");
     CHECK(detect_hexagon_htp_arch_version(0, "SM88500") == 0, "SM88500 rejected");
     CHECK(detect_hexagon_htp_arch_version(0, "XSM8650") == 0, "XSM8650 rejected");
+    CHECK(mobiinfer::hexagon_htp_arch_from_version(68) == mobiinfer::HexagonHtpArch::UNKNOWN, "v68 remains unsupported");
+    CHECK(mobiinfer::hexagon_htp_arch_from_version(69) == mobiinfer::HexagonHtpArch::UNKNOWN, "v69 remains unsupported");
 
     // 4. FastRPC ARCH_VER BCD decoder.
     CHECK(decode_fastrpc_arch_ver(0x73u) == 73, "BCD 0x73 -> 73");

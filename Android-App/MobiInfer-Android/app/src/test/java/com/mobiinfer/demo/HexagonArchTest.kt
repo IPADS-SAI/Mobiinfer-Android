@@ -107,8 +107,15 @@ class HexagonArchTest {
         assertEquals(HexagonArch.V75, HexagonArch.fromSocModel("SM7550"))
         assertEquals(HexagonArch.V73, HexagonArch.fromSocModel("SM8550"))
         assertEquals(HexagonArch.V73, HexagonArch.fromSocModel("SM8550-AC"))
-        assertEquals(HexagonArch.V73, HexagonArch.fromSocModel("SM8475"))
-        assertEquals(HexagonArch.V73, HexagonArch.fromSocModel("SM8450"))
+        assertNull(HexagonArch.fromSocModel("SM8475"))
+        assertNull(HexagonArch.fromSocModel("SM8450"))
+        assertNull(HexagonArch.fromSocModel("SM8350"))
+        assertEquals(HexagonArch.V81, HexagonArch.fromSocModel("SM8845"))
+        assertEquals(68, HexagonArch.knownUnsupportedSocArch("SM8350P"))
+        assertEquals(69, HexagonArch.knownUnsupportedSocArch("SM8450-AC"))
+        assertEquals("SM8475", HexagonArch.matchBaseSocToken("SM8475P"))
+        assertEquals("Snapdragon 8+ Gen 1", HexagonArch.displayName("SM8475"))
+        assertEquals("Snapdragon 8 Gen 1", HexagonArch.displayName("SM8450"))
 
         for (nonMatch in listOf("", "   ", "SM85500", "SM88500", "XSM8650", "MT6991", "Exynos 2400", "Tensor G4")) {
             assertNull("Unexpected arch match for '$nonMatch'", HexagonArch.fromSocModel(nonMatch))

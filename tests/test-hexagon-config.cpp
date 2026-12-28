@@ -3,9 +3,11 @@
 
 #include "ggml-hexagon-config.h"
 #include "ggml-hexagon-skel.h"
+#include "../ggml/include/ggml-backend.h"
 
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -86,6 +88,47 @@ void test_arch_defaults() {
     CHECK(s81.find("power=burst") != std::string::npos, "summary includes power=burst");
     CHECK(s81.find("overrides=none") != std::string::npos, "summary includes overrides=none");
     CHECK(s81.find('\n') == std::string::npos, "summary is strictly single-line");
+}
+
+bool set_vulkan_disabled_env(bool disabled) {
+#if defined(_WIN32)
+    return _putenv_s("GGML_DISABLE_VULKAN", disabled ? "1" : "") == 0;
+#else
+    return disabled ? setenv("GGML_DISABLE_VULKAN", "", 1) == 0
+                    : unsetenv("GGML_DISABLE_VULKAN") == 0;
+#endif
+}
+
+void test_vulkan_loading_guards(const char * executable) {
+    namespace fs = std::filesystem;
+#if defined(_WIN32)
+    const fs::path probe_name = "ggml-vulkan-probe.dll";
+#elif defined(__APPLE__)
+    const fs::path probe_name = "libggml-vulkan-probe.dylib";
+#else
+    const fs::path probe_name = "libggml-vulkan-probe.so";
+#endif
+    const fs::path backend_dir = fs::absolute(executable).parent_path();
+    const fs::path probe_path = backend_dir / probe_name;
+    std::error_code ec;
+    CHECK(fs::exists(probe_path, ec) && !ec,
+          "the loadable Vulkan-shaped test backend exists at %s", probe_path.string().c_str());
+    if (ec || !fs::exists(probe_path)) {
+        return;
+    }
+
+    CHECK(set_vulkan_disabled_env(false), "clear GGML_DISABLE_VULKAN");
+    const auto loaded = ggml_backend_load(probe_path.string().c_str());
+    CHECK(loaded != nullptr,
+          "without GGML_DISABLE_VULKAN a real Vulkan-shaped library is attempted");
+    if (loaded != nullptr) {
+        ggml_backend_unload(loaded);
+    }
+
+    CHECK(set_vulkan_disabled_env(true), "set GGML_DISABLE_VULKAN");
+    CHECK(ggml_backend_load(probe_path.string().c_str()) == nullptr,
+          "GGML_DISABLE_VULKAN skips a real Vulkan-shaped shared object");
+    CHECK(set_vulkan_disabled_env(false), "clear GGML_DISABLE_VULKAN after test");
 }
 
 void test_arch_override_parsing() {
@@ -476,8 +519,12 @@ void test_fault_injection_env_parsing() {
 
 } // namespace
 
-int main() {
+int main(int argc, char ** argv) {
+    CHECK(argc > 0 && argv[0] != nullptr, "test executable path is available");
     test_arch_defaults();
+    if (argc > 0 && argv[0] != nullptr) {
+        test_vulkan_loading_guards(argv[0]);
+    }
     test_arch_override_parsing();
     test_arch_probe_policy();
     test_valid_overrides();

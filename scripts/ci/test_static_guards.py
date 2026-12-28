@@ -297,6 +297,38 @@ class RepoInvariantTests(unittest.TestCase):
             _make_clean_repo(root)
             self.assertEqual(guards.run_repo_invariants(root), [])
 
+    def test_hexagon_arch_upward_clamp_guard_has_positive_and_negative_cases(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_clean_repo(root)
+            good = (
+                "const int arch = 73;\n"
+                "if (arch == 73) return HexagonHtpArch::V73;\n"
+                "const int selected = is_sm8735 ? 73 : 0;\n"
+                "const int fallback = raw_arch < 73 ? 0 : raw_arch;\n"
+            )
+            _write(root, "src/hexagon-good.cpp", good)
+            self.assertEqual(guards.check_no_hexagon_arch_upward_clamp(root), [])
+            _write(root, "src/hexagon-good.kt", "val arch = 73\nif (arch == 73) return HexagonArch.V73\n")
+            self.assertEqual(guards.check_no_hexagon_arch_upward_clamp(root), [])
+            _write(root, "src/hexagon-bad.cpp", "if (arch < 73) return 73;\n")
+            hits = guards.check_no_hexagon_arch_upward_clamp(root)
+            self.assertTrue(any(hit.rule == "no_hexagon_arch_upward_clamp" for hit in hits))
+            _write(root, "src/hexagon-bad-map.cpp", "return soc == SM8450 ? V73 : V81;\n")
+            hits = guards.check_no_hexagon_arch_upward_clamp(root)
+            self.assertGreaterEqual(len([hit for hit in hits if hit.rule == "no_hexagon_arch_upward_clamp"]), 2)
+            _write(
+                root,
+                "src/hexagon-bad-quoted-map.cpp",
+                'return SocSpec("SM8450", V73);\n'
+                'if (contains_soc_token(soc_model, "SM8475")) return V73;\n',
+            )
+            hits = guards.check_no_hexagon_arch_upward_clamp(root)
+            self.assertGreaterEqual(
+                len([hit for hit in hits if hit.rule == "no_hexagon_arch_upward_clamp"]),
+                4,
+            )
+
     def test_build_gradle_missing_legacy_packaging_fails(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

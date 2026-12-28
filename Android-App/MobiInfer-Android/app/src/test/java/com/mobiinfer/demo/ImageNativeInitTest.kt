@@ -9,6 +9,23 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ImageNativeInitTest {
+    @Test fun unsupportedDeviceFailsBeforeDlopen() {
+        val events = mutableListOf<String>()
+        val result = imageNativeInitWithDeviceGate(
+            sdkInt = 28,
+            socModel = "SM8450",
+            backendDescription = "",
+            unavailable = { error("unused") },
+            preLoadCpuUnsupportedReason = { events += "cpu"; null },
+            loadLibrary = { events += "dlopen" },
+            nativeCpuUnsupportedReason = { events += "native"; null },
+            configureRuntime = { events += "configure" },
+        )
+        assertTrue(result is ImageState.Error)
+        assertTrue(requireNotNull((result as ImageState.Error).exception.message).contains("API 29"))
+        assertTrue(events.isEmpty())
+    }
+
     @Test fun missingLibraryAndJniSymbolsAreRecoverable() {
         for (diagnostic in listOf("dlopen failed: libimagegen.so not found", "No implementation found for nativeSetenv")) {
             val cause = UnsatisfiedLinkError(diagnostic)
