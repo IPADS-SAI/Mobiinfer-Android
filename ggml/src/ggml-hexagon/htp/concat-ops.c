@@ -285,7 +285,7 @@ static int concat_regular(struct htp_ops_context * octx, int dim, uint32_t type_
     }
     view1.data += src0->ne[dim] * dst->nb[dim];
 
-    if (dst->type == HTP_TYPE_Q8_0) {
+    if (dst->type == HTP_TYPE_Q8_0 || dst->type == HTP_TYPE_Q4_0) {
         if (dim == 0 || (src0->ne[0] & 31u) != 0u || (src1->ne[0] & 31u) != 0u) {
             return HTP_STATUS_NO_SUPPORT;
         }
@@ -378,6 +378,7 @@ int op_concat(struct htp_ops_context * octx) {
 
     int status = HTP_STATUS_OK;
     const uint32_t type_size = (dst->type == HTP_TYPE_Q8_0) ? 34u :
+                               (dst->type == HTP_TYPE_Q4_0) ? 18u :
                                ((dst->type == HTP_TYPE_F32 || dst->type == HTP_TYPE_I32) ? 4u : 2u);
 
     switch (kparams->kernel_type) {

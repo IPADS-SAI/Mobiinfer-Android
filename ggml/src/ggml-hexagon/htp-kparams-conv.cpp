@@ -323,7 +323,7 @@ bool htp_kparams_solve_concat(
     kparams->dim = dim;
 
     if (dst->type != GGML_TYPE_F32 && dst->type != GGML_TYPE_F16 && dst->type != GGML_TYPE_I32 &&
-        !(dst->type == GGML_TYPE_Q8_0 && dim >= 1 && (dst->ne[0] % 32) == 0)) {
+        !((dst->type == GGML_TYPE_Q8_0 || dst->type == GGML_TYPE_Q4_0) && dim >= 1 && (dst->ne[0] % 32) == 0)) {
         return false;
     }
     if (src0->type != dst->type || src1->type != dst->type) {
@@ -543,10 +543,11 @@ bool htp_kparams_solve_cpy(
         return false;
     }
 
-    // Contiguous same-type Q8_0 -> Q8_0 copy (e.g. dual-HTP Q8_0 KV cache transfers
+    // Contiguous same-type Q8_0 -> Q8_0 or Q4_0 -> Q4_0 copy (e.g. dual-HTP quantized KV cache transfers
     // between HTP0 and HTP1): cpy_1d_contig performs a pure byte-level DDR DMA copy of
-    // (total_elems * src0_type_size) bytes, so pack whole 34-byte Q8_0 blocks directly.
-    if (src0->type == GGML_TYPE_Q8_0 && dst->type == GGML_TYPE_Q8_0) {
+    // (total_elems * src0_type_size) bytes, so pack whole 34-byte Q8_0 or 18-byte Q4_0 blocks directly.
+    if ((src0->type == GGML_TYPE_Q8_0 && dst->type == GGML_TYPE_Q8_0) ||
+        (src0->type == GGML_TYPE_Q4_0 && dst->type == GGML_TYPE_Q4_0)) {
         if (ggml_hexagon_tensor_find_tiled_base(src0, nullptr) != nullptr ||
             ggml_hexagon_tensor_find_tiled_base(dst, nullptr) != nullptr) {
             return false;
@@ -556,8 +557,8 @@ bool htp_kparams_solve_cpy(
                 return false;
             }
         }
-        const int64_t blck_size = ggml_blck_size(GGML_TYPE_Q8_0);
-        const size_t  type_size = ggml_type_size(GGML_TYPE_Q8_0);
+        const int64_t blck_size = ggml_blck_size(src0->type);
+        const size_t  type_size = ggml_type_size(src0->type);
         const int64_t nelem_src = ggml_nelements(src0);
         const int64_t nelem_dst = ggml_nelements(dst);
         if (blck_size <= 0 || nelem_src != nelem_dst || nelem_src < 0) {
@@ -586,7 +587,8 @@ bool htp_kparams_solve_cpy(
         return false;
     }
     if (dst->type != GGML_TYPE_F32 && dst->type != GGML_TYPE_F16 && dst->type != GGML_TYPE_I32 &&
-        !(src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_Q8_0 && src0->ne[0] > 0 && (src0->ne[0] % 32) == 0)) {
+        !(src0->type == GGML_TYPE_F32 && (dst->type == GGML_TYPE_Q8_0 || dst->type == GGML_TYPE_Q4_0) &&
+          src0->ne[0] > 0 && (src0->ne[0] % 32) == 0)) {
         return false;
     }
 
@@ -693,7 +695,7 @@ bool htp_kparams_solve_cpy(
     }
 
     const bool valid_conversion = (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F16) ||
-                                  (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_Q8_0 && (src0->ne[0] % 32) == 0) ||
+                                  (src0->type == GGML_TYPE_F32 && (dst->type == GGML_TYPE_Q8_0 || dst->type == GGML_TYPE_Q4_0) && (src0->ne[0] % 32) == 0) ||
                                   (src0->type == GGML_TYPE_F16 && dst->type == GGML_TYPE_F32) ||
                                   (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_I32) ||
                                   (src0->type == GGML_TYPE_I32 && dst->type == GGML_TYPE_F32);
