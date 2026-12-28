@@ -16,6 +16,32 @@ static constexpr bool ggml_vk_adreno_coopmat_fits(uint32_t m, uint32_t n, uint32
     return m && n && k && subgroup && wm % m == 0 && subgroup % m == 0 && 32 % n == 0 && 16 % k == 0;
 }
 
+// ARM Mali's non-coopmat small tile can produce invalid values for narrow,
+// long-prefill matmuls. Keep this pure so the pipeline choice is host-testable.
+static constexpr bool ggml_vk_use_medium_for_arm_mali_narrow_long_prefill(
+        bool is_arm_vendor, bool coopmat2, uint32_t m, uint32_t n) {
+    return is_arm_vendor && !coopmat2 && m <= 32 && n > 32;
+}
+
+enum class ggml_vk_matmul_tile {
+    small,
+    medium,
+    large,
+};
+
+// Select the non-coopmat tile while preserving the existing availability
+// fallbacks. The coopmat2 selector has additional occupancy inputs and stays
+// in the Vulkan backend beside its existing logic.
+static constexpr ggml_vk_matmul_tile ggml_vk_select_noncoopmat_matmul_tile(
+        bool is_arm_vendor, uint32_t m, uint32_t n, bool mm_l, bool mm_m, bool mm_s) {
+    return ((mm_s && (m <= 32 || n <= 32) &&
+             !ggml_vk_use_medium_for_arm_mali_narrow_long_prefill(is_arm_vendor, false, m, n)) ||
+            (!mm_m && !mm_l)) ?
+        ggml_vk_matmul_tile::small :
+        (((mm_m && (m <= 64 || n <= 64)) || !mm_l) ?
+            ggml_vk_matmul_tile::medium : ggml_vk_matmul_tile::large);
+}
+
 // Dense activations are [K, tokens, ...]. Indexed matmul uses [K, experts, tokens]
 // with the expert dimension optionally broadcast to all selected experts.
 static constexpr uint64_t ggml_vk_adreno_matmul_work_scale(bool indexed, int64_t ne11, int64_t ne12) {

@@ -16,8 +16,10 @@
 #include "llama.h"
 
 #include "../src/llama-arch.h"
+#include "../src/llama-batch.h"
 #include "../src/llama-context.h"
 #include "../src/llama-kv-cache.h"
+#include "../src/llama-memory-hybrid-idx.h"
 #include "../src/llama-model-saver.h"
 
 #if !defined(__ARM_FP16_FORMAT_IEEE) && !defined(__HVX_ARCH__)
@@ -161,14 +163,14 @@ static gguf_context_ptr build_llama_gguf(uint32_t n_ctx_train) {
     return ret;
 }
 
-static int decode_tokens(llama_context * ctx, const std::vector<llama_token> & toks, int pos0) {
+static int decode_tokens(llama_context * ctx, const std::vector<llama_token> & toks, int pos0, bool all_logits = false) {
     llama_batch batch = llama_batch_init((int32_t) toks.size(), 0, 1);
     for (size_t i = 0; i < toks.size(); ++i) {
         batch.token[i]     = toks[i];
         batch.pos[i]       = pos0 + (llama_pos) i;
         batch.n_seq_id[i]  = 1;
         batch.seq_id[i][0] = 0;
-        batch.logits[i]    = (i + 1 == toks.size()) ? 1 : 0;
+        batch.logits[i]    = (all_logits || i + 1 == toks.size()) ? 1 : 0;
     }
     batch.n_tokens = (int32_t) toks.size();
     const int rc = llama_decode(ctx, batch);
@@ -330,6 +332,39 @@ static void test_qwen4_40l_1m_compute_scratch_bounds() {
               "%s: compute scratch %.2f MiB exceeds %.0f MiB cap", tc.label, cmp_mib, tc.max_mib);
     }
 }
+
+// n_kv is computed from the padded live history. Decode a short nonzero prefix
+// and fill the remaining attention and indexer slots with zero KV rows.
+static llama_kv_cache * seed_qsa_prefix(llama_context * ctx, uint32_t past) {
+    auto * mem = dynamic_cast<llama_memory_hybrid_idx *>(ctx->get_memory());
+    if (!mem || !mem->get_mem_attn() || !mem->get_mem_idx()) {
+        return nullptr;
+    }
+    llama_memory_clear(ctx->get_memory(), true);
+    constexpr uint32_t warmup = 64;
+    if (past <= warmup || decode_tokens(ctx, std::vector<llama_token>(warmup, 13), 0) != 0) {
+        return nullptr;
+    }
+    llama_synchronize(ctx);
+    const uint32_t count = past - warmup;
+    llama_batch_allocr balloc(/*n_pos_per_embd=*/ 4);
+    auto prefix = balloc.ubatch_reserve(count, 1);
+    for (uint32_t i = 0; i < count; ++i) {
+        prefix.n_seq_id[i] = 1;
+        prefix.seq_id[i] = prefix.seq_id_unq;
+        prefix.pos[i] = prefix.pos[i + count] = prefix.pos[i + 2 * count] = (llama_pos) (i + warmup);
+    }
+    auto * attn = mem->get_mem_attn();
+    const auto slots = attn->find_slot(prefix, /*cont=*/ true);
+    if (slots.empty()) {
+        return nullptr;
+    }
+    attn->apply_ubatch(slots, prefix);
+    mem->get_mem_idx()->apply_ubatch(slots, prefix);
+    return attn;
+}
+
+static void compare_logits(const char * label, const float * a, const float * b, uint32_t n_vocab, float tol);
 
 // ---------------------------------------------------------------------------
 // Test 3: Lossless numerical parity — compact sliced QSA+FA (>32M pairs) vs
@@ -858,8 +893,172 @@ static void test_qsa_block_topk_lossless_parity() {
         compare_logits("5d post-unique-t text decode block_topk parity", la1.data(), la0.data(), n_vocab, 1e-4f);
     }
 
+    // 5e. Inspect the actual pick-index views of the single full-attention layer. The
+    // 1024-row chain can fuse with TOP_K_MASK, but CONCAT forces standalone GET_ROWS.
+    {
+        set_env_var("LLAMA_QSA_BLOCK_TOPK", "1");
+        std::vector<int64_t> pick_rows;
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx           = 8192;
+        cp.n_batch         = 2048;
+        cp.n_ubatch        = 2048;
+        cp.n_threads       = 4;
+        cp.n_threads_batch = 4;
+        cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        cp.kv_paged        = false;
+        cp.cb_eval_user_data = &pick_rows;
+        cp.cb_eval = [](ggml_tensor * t, bool ask, void * ud) {
+            if (ask && t->op == GGML_OP_GET_ROWS) {
+                const ggml_tensor * idx = t->src[1];
+                const ggml_tensor * root = idx->view_src ? idx->view_src : idx;
+                if (std::strcmp(root->name, "qsa_block_pick_idx") == 0) {
+                    static_cast<std::vector<int64_t> *>(ud)->push_back(idx->ne[1]);
+                }
+            }
+            return false;
+        };
+        llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+        CHECK(ctx != nullptr, "5e init wide ubatch context");
+        if (ctx) {
+            CHECK(decode_tokens(ctx.get(), std::vector<llama_token>(64, 1), 0) == 0, "5e warmup");
+            int pos = 64;
+            auto check_picks = [&](int n, const std::vector<int64_t> & expected) {
+                pick_rows.clear();
+                CHECK(decode_tokens(ctx.get(), std::vector<llama_token>(n, 2), pos) == 0, "5e prefill %d", n);
+                CHECK(pick_rows == expected, "5e ubatch=%d expected %zu pick slices, got %zu",
+                      n, expected.size(), pick_rows.size());
+                pos += n;
+            };
+            check_picks(1024, {1024});
+            check_picks(1025, {512, 512, 1});
+            check_picks(2048, {512, 512, 512, 512});
+        }
+    }
+
     set_env_var("LLAMA_QSA_BLOCK_TOPK", nullptr);
 }
+
+#if !defined(_WIN32)
+// Flash KV gathers the whole ubatch at indexer_top_k. This callback prevents
+// TOP_K_MASK fusion, so the preceding GET_ROWS must use bounded pick views.
+static void test_qsa_flash_block_picks() {
+    std::printf("[Test 6] Flash KV block picks at production top-k width...\n");
+    constexpr uint32_t past = 24576;
+    constexpr uint32_t rows = 1024;
+    constexpr uint32_t n_vocab = 64;
+    constexpr int layers = 4; // Flash KV requires at least four full-attention layers.
+
+    // Holding all shapes fixed, crossing the B2 threshold changes graph topology.
+    llm_graph_params b1{};
+    b1.arch = LLM_ARCH_QWEN4EXP;
+    b1.ubatch.n_tokens = b1.ubatch.n_seq_tokens = rows;
+    b1.ubatch.n_seqs = b1.ubatch.n_seqs_unq = 1;
+    auto b2 = b1;
+    CHECK(b1.allow_reuse(b2), "same Flash KV mode permits graph reuse");
+    b2.cparams.qsa_stream_topk = true;
+    CHECK(!b1.allow_reuse(b2) && !b2.allow_reuse(b1), "B1 and B2 must use distinct graphs");
+
+    set_env_var("LLAMA_QSA_BLOCK_TOPK", "1");
+    set_env_var("LLAMA_KV_OFFLOAD_QSA_MIN_TOKENS", "16384");
+    auto gguf = build_qwen4_gguf(4 * layers, 65536, 32, /*n_idx_h=*/1, 4, /*indexer_top_k=*/2048);
+    auto devs = cpu_only_devs();
+    llama_model_params mp = llama_model_default_params();
+    mp.progress_callback = silent_progress;
+    mp.devices = devs.data();
+    size_t seed = 2026;
+    llama_model_ptr model(llama_model_init_from_user(gguf.get(), set_tensor_data_det, &seed, mp));
+    CHECK(model, "init Flash KV block-pick model");
+    if (!model) return;
+
+    struct graph_probe {
+        std::vector<int64_t> pick_rows;
+        int full_top_k = 0;
+        int concatenated = 0;
+    } probe;
+    llama_context_params cp = llama_context_default_params();
+    cp.n_ctx           = 65536;
+    cp.n_batch         = rows;
+    cp.n_ubatch        = rows;
+    cp.n_threads       = 4;
+    cp.n_threads_batch = 4;
+    cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    cp.kv_paged        = false;
+    cp.cb_eval_user_data = &probe;
+    cp.cb_eval = [](ggml_tensor * t, bool ask, void * data) {
+        if (!ask || !t) return false;
+        auto & seen = *static_cast<graph_probe *>(data);
+        if (t->op == GGML_OP_GET_ROWS) {
+            const auto * idx = t->src[1];
+            const auto * root = idx->view_src ? idx->view_src : idx;
+            if (std::strcmp(root->name, "qsa_block_pick_idx") == 0 && idx->ne[0] == 2051) {
+                seen.pick_rows.push_back(idx->ne[1]);
+            }
+        }
+        if (t->op == GGML_OP_RESHAPE && std::strncmp(t->name, "indexer_top_k-", 14) == 0 &&
+            t->ne[0] == 2051 && t->ne[1] == rows) {
+            ++seen.full_top_k;
+            seen.concatenated += t->src[0]->op == GGML_OP_CONCAT;
+        }
+        return false;
+    };
+
+    std::vector<llama_token> chunk(rows);
+    for (size_t i = 0; i < rows; ++i) chunk[i] = (llama_token) ((i * 31 + 11) % n_vocab);
+    std::vector<float> resident;
+    auto run = [&](uint32_t history, bool flash) {
+        llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+        CHECK(ctx, "init block-pick context");
+        if (!ctx) return;
+        auto * attn = seed_qsa_prefix(ctx.get(), history);
+        CHECK(attn, "seed Flash KV test prefix");
+        if (!attn) return;
+        if (flash) {
+            const size_t saved = llama_context_kv_flash_offload(ctx.get(), /*idle_full_evict=*/ false);
+            CHECK(saved > 0 && attn->is_flash_streaming(), "enable Flash KV");
+            if (!attn->is_flash_streaming()) return;
+        }
+
+        // At exactly the configured threshold B1 still prefetches densely.
+        // Reuse this context for a second 1024-token batch crossing into B2.
+        const int batches = history == 16384 ? 2 : 1;
+        for (int batch = 0; batch < batches; ++batch, history += rows) {
+            const bool sparse = flash && history > 16384;
+            probe = {};
+            const auto before = attn->flash_streaming_stats();
+            const int rc = decode_tokens(ctx.get(), chunk, history, /*all_logits=*/true);
+            CHECK(rc == 0, "Flash KV block-pick decode");
+            if (rc != 0) return;
+            const float * logits = llama_get_logits(ctx.get());
+            CHECK(logits, "Flash KV block-pick logits");
+            if (!logits) return;
+            const auto after = attn->flash_streaming_stats();
+            const auto gathers = after.qsa_gather_calls - before.qsa_gather_calls;
+            const auto dense = after.prefetch_bytes - before.prefetch_bytes;
+            std::printf("  Flash KV=%d history=%u picks=%zu first=%lld full_top_k=%d sparse=%llu dense_bytes=%llu\n",
+                        flash, history, probe.pick_rows.size(), (long long) (probe.pick_rows.empty() ? 0 : probe.pick_rows[0]),
+                        probe.full_top_k, (unsigned long long) gathers, (unsigned long long) dense);
+            CHECK(probe.full_top_k == layers && probe.concatenated == (sparse ? layers : 0),
+                  "one full indexer_top_k per layer, concatenated for B2");
+            CHECK((gathers > 0) == sparse && (dense > 0) == (flash && !sparse), "expected Flash KV gather mode");
+            const std::vector<int64_t> expected(sparse ? 2 * layers : layers, sparse ? 512 : rows);
+            CHECK(probe.pick_rows == expected, "wrong block-pick slices (flash=%d history=%u)", flash, history);
+            if (!flash) {
+                resident.assign(logits, logits + rows * n_vocab);
+            } else if (history == past && !resident.empty()) {
+                CHECK(std::equal(resident.begin(), resident.end(), logits), "all 1024 rows match resident logits");
+                const size_t last = (rows - 1) * n_vocab;
+                compare_logits("Flash KV vs resident QSA (1024 tok after 24K)",
+                               logits + last, resident.data() + last, n_vocab, 1e-4f);
+            }
+        }
+    };
+    run(past, false);
+    run(16384, true);
+    run(past, true);
+    // With one indexer head, compact scoring alone would permit 992 pick rows.
+    run(32768, true);
+}
+#endif
 
 // The selected set must start at the first tied cell, regardless of the
 // returned order. Check small, large and sparse K with four independent rows.
@@ -925,6 +1124,9 @@ int main() {
     test_htp_1m_solver_contracts();
     test_qsa_cpu_cutoff_ties();
     test_qsa_block_topk_lossless_parity();
+#if !defined(_WIN32)
+    test_qsa_flash_block_picks();
+#endif
 
     llama_backend_free();
 

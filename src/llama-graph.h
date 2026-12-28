@@ -835,6 +835,7 @@ struct llm_graph_params {
             cparams.embeddings  == other.cparams.embeddings  &&
             cparams.embeddings_masked == other.cparams.embeddings_masked &&
             cparams.causal_attn == other.cparams.causal_attn &&
+            cparams.qsa_stream_topk == other.cparams.qsa_stream_topk &&
             cparams.n_expert_used == other.cparams.n_expert_used &&
             arch  == other.arch  &&
             gtype == other.gtype &&
