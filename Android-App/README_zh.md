@@ -59,9 +59,26 @@ files/models/minicpm-v-4_7/
 
 完整步骤（含手动侧载、命令行运行、性能数据、故障排查）见 **[../DEPLOY.md](../DEPLOY.md)**。
 
+## 运行 Linux 命令
+
+在 Android 8 及以上设备上，打开 **模型配置 → 语言模型 → 运行与连接 → Linux 终端**。
+终端默认关闭。打开开关才会下载 Alpine Linux（4.05 MB），安装期间请停留在这个页面。无需下载模型，也无需手机 root。
+安装完成后可以离线使用。关闭开关会停止当前命令，已安装的环境和工作区文件会保留。
+输入 `cat /etc/alpine-release` 或 `printf 'one\ntwo\n' | grep two`，点 **运行**，阅读并确认权限提示。
+
+每次运行都会在 `/workspace` 启动新的非交互式 Shell。该目录中的文件会保留，`cd` 和环境变量变更只对当前命令有效。
+点 **停止** 即可取消。命令运行 60 秒或离开此页后也会自动停止。
+每条命令最多 16 KiB（UTF-8），终端显示合并后的标准输出与错误输出的前 64 KiB，以及退出码。
+**清空输出** 会保留文件。
+
+**只运行你信任的命令。** 终端具有本应用的 Android 权限，可以访问网络以及聊天记录、设置和模型文件等应用数据。
+命令需要你手动输入并点击运行，聊天模型和网页无法通过此页提交命令。
+
 ## 从源码构建
 
-依赖：Android Studio（Giraffe+）、Android SDK + NDK `27.0.12077973`、CMake `4.1.2`（SDK）、Python 3、Hexagon SDK（`HEXAGON_SDK_ROOT` / `HEXAGON_TOOLS_ROOT`）。
+依赖：Android Studio（Giraffe+）、Android SDK + NDK `27.0.12077973`、CMake `4.1.2`（SDK）、Python 3.9 或更高版本、Hexagon SDK（`HEXAGON_SDK_ROOT` / `HEXAGON_TOOLS_ROOT`）。
+
+首次打包会下载并校验 Linux 终端的三份依赖。版本、许可和离线缓存步骤见 [Linux 终端构建说明](MobiInfer-Android/tools/linux-shell/README.md)。
 
 启用文生图构建前，请先初始化图像引擎子模块及其锁定的内层 `ggml`：
 

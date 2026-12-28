@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="linux_shell_workspace">Alpine Linux · /workspace</string>
+    <string name="linux_shell_title">Linux 终端</string>
+    <string name="linux_shell_back">返回</string>
+    <string name="linux_shell_enable">启用 Linux 终端</string>
+    <string name="linux_shell_checking">正在检查安装状态…</string>
+    <string name="linux_shell_disabled">Linux 终端已关闭</string>
+    <string name="linux_shell_downloading">正在下载 Alpine · %1$d%%</string>
+    <string name="linux_shell_installing">正在校验并安装…</string>
+    <string name="linux_shell_download_hint">打开开关即可下载 Alpine Linux（4.05 MB）。\n\n安装后可以离线使用。关闭开关会停止命令，保留已安装的环境和 /workspace 中的文件。</string>
+    <string name="linux_shell_cached">Alpine Linux 已安装。打开开关即可离线使用，文件保存在 /workspace。</string>
+    <string name="linux_shell_cancel_hint">请保持此页面打开。关闭开关可取消安装。</string>
+    <string name="linux_shell_retry_hint">请检查网络和可用空间后重试。工作区文件未更改。</string>
+    <string name="linux_shell_ready">就绪</string>
+    <string name="linux_shell_preparing">正在准备 Alpine Linux…</string>
+    <string name="linux_shell_unavailable">Linux 环境准备失败</string>
+    <string name="linux_shell_failed">命令执行失败</string>
+    <string name="linux_shell_running">正在运行…</string>
+    <string name="linux_shell_stopping">正在停止…</string>
+    <string name="linux_shell_stopped">已停止</string>
+    <string name="linux_shell_timed_out">超过 %1$d 秒，已停止</string>
+    <string name="linux_shell_exit">退出码 %1$d</string>
+    <string name="linux_shell_clear">清空输出</string>
+    <string name="linux_shell_input">输入命令</string>
+    <string name="linux_shell_run">运行</string>
+    <string name="linux_shell_stop">停止</string>
+    <string name="linux_shell_retry">重试</string>
+    <string name="linux_shell_invalid">请输入不含空字节且不超过 16 KiB 的 UTF-8 命令。</string>
+    <string name="linux_shell_truncated">仅显示前 64 KiB 输出。</string>
+    <string name="linux_shell_safety">命令具有本应用的权限。只运行你信任的命令。</string>
+    <string name="linux_shell_warning_title">允许使用应用权限运行命令？</string>
+    <string name="linux_shell_warning">此终端可访问网络，也能读取、修改或删除 MobiInfer 的聊天记录、模型和已保存的设置。请仔细检查粘贴的命令。\n\n本次进入终端仅提示一次。</string>
+    <string name="linux_shell_hint">试试 pwd 或 ls -la。\n\n每次运行都会在 /workspace 启动新的 Shell，文件会保留。命令运行 60 秒或离开此页后自动停止。</string>
+</resources>

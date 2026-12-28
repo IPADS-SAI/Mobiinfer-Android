@@ -1,0 +1,173 @@
+<?xml version="1.0" encoding="utf-8"?>
+<com.mobiinfer.demo.AdaptiveColumnLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:focusableInTouchMode="true"
+    android:importantForAutofill="noExcludeDescendants"
+    android:orientation="vertical">
+
+    <androidx.appcompat.widget.Toolbar
+        android:id="@+id/toolbar"
+        android:layout_width="match_parent"
+        android:layout_height="?attr/actionBarSize"
+        app:navigationContentDescription="@string/linux_shell_back"
+        app:navigationIcon="?attr/homeAsUpIndicator"
+        app:subtitle="@string/linux_shell_workspace"
+        app:subtitleTextColor="@color/settings_text_secondary"
+        app:title="@string/linux_shell_title"
+        app:titleTextColor="@color/settings_text_primary" />
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingHorizontal="16dp">
+
+        <ProgressBar
+            android:id="@+id/shell_progress"
+            style="?android:attr/progressBarStyleSmall"
+            android:layout_width="18dp"
+            android:layout_height="18dp"
+            android:layout_marginEnd="8dp"
+            android:importantForAccessibility="no" />
+
+        <TextView
+            android:id="@+id/shell_status"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:accessibilityLiveRegion="polite"
+            android:fontFamily="sans-serif-medium"
+            android:text="@string/linux_shell_disabled"
+            android:textColor="@color/settings_text_primary"
+            android:textSize="14sp" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/shell_clear"
+            style="@style/Widget.Material3.Button.TextButton"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:enabled="false"
+            android:minHeight="48dp"
+            android:text="@string/linux_shell_clear" />
+
+        <com.google.android.material.materialswitch.MaterialSwitch
+            android:id="@+id/shell_enable"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="8dp"
+            android:contentDescription="@string/linux_shell_enable"
+            android:enabled="false"
+            android:filterTouchesWhenObscured="true"
+            android:minHeight="48dp"
+            android:saveEnabled="false" />
+    </LinearLayout>
+
+    <com.google.android.material.card.MaterialCardView
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_marginHorizontal="16dp"
+        android:layout_weight="1"
+        app:cardBackgroundColor="@color/settings_card_surface"
+        app:cardCornerRadius="16dp"
+        app:cardElevation="0dp"
+        app:strokeColor="@color/settings_card_stroke"
+        app:strokeWidth="1dp">
+
+        <ScrollView
+            android:id="@+id/shell_scroll"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:clipToPadding="false"
+            android:fillViewport="true"
+            android:padding="14dp">
+
+            <TextView
+                android:id="@+id/shell_output"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:breakStrategy="simple"
+                android:fontFamily="monospace"
+                android:gravity="top|start"
+                android:hint="@string/linux_shell_hint"
+                android:hyphenationFrequency="none"
+                android:lineSpacingExtra="2dp"
+                android:saveEnabled="false"
+                android:textColor="@color/settings_text_primary"
+                android:textColorHint="@color/settings_text_secondary"
+                android:textDirection="ltr"
+                android:textIsSelectable="true"
+                android:textSize="14sp" />
+        </ScrollView>
+    </com.google.android.material.card.MaterialCardView>
+
+    <TextView
+        android:id="@+id/shell_truncated"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginHorizontal="18dp"
+        android:layout_marginTop="4dp"
+        android:text="@string/linux_shell_truncated"
+        android:textColor="@color/settings_text_secondary"
+        android:textSize="12sp"
+        android:visibility="gone" />
+
+    <TextView
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginHorizontal="18dp"
+        android:layout_marginTop="8dp"
+        android:text="@string/linux_shell_safety"
+        android:textColor="@color/settings_text_secondary"
+        android:textSize="12sp" />
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingHorizontal="16dp"
+        android:paddingVertical="10dp">
+
+        <com.google.android.material.textfield.TextInputLayout
+            android:id="@+id/shell_input_layout"
+            style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:hint="@string/linux_shell_input"
+            app:boxCornerRadiusBottomEnd="12dp"
+            app:boxCornerRadiusBottomStart="12dp"
+            app:boxCornerRadiusTopEnd="12dp"
+            app:boxCornerRadiusTopStart="12dp">
+
+            <com.google.android.material.textfield.TextInputEditText
+                android:id="@+id/shell_input"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:enabled="false"
+                android:fontFamily="monospace"
+                android:gravity="start|center_vertical"
+                android:imeOptions="flagNoPersonalizedLearning|actionNone"
+                android:inputType="textMultiLine|textNoSuggestions"
+                android:maxLines="4"
+                android:saveEnabled="false"
+                android:textDirection="ltr"
+                android:textSize="15sp" />
+        </com.google.android.material.textfield.TextInputLayout>
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/shell_action"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="10dp"
+            android:enabled="false"
+            android:filterTouchesWhenObscured="true"
+            android:minHeight="52dp"
+            android:paddingHorizontal="16dp"
+            android:text="@string/linux_shell_run"
+            app:cornerRadius="12dp" />
+    </LinearLayout>
+</com.mobiinfer.demo.AdaptiveColumnLayout>

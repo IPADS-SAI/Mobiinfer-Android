@@ -942,6 +942,36 @@
                             android:visibility="gone" />
 
                         <View
+                            android:id="@+id/div_linux_shell"
+                            android:layout_width="match_parent"
+                            android:layout_height="1dp"
+                            android:layout_marginHorizontal="16dp"
+                            android:background="@color/settings_divider"
+                            android:visibility="gone" />
+
+                        <com.google.android.material.button.MaterialButton
+                            android:id="@+id/settings_linux_shell"
+                            style="@style/Widget.Material3.Button.TextButton"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:fontFamily="sans-serif-medium"
+                            android:gravity="start|center_vertical"
+                            android:insetTop="0dp"
+                            android:insetBottom="0dp"
+                            android:letterSpacing="0"
+                            android:minHeight="54dp"
+                            android:paddingHorizontal="16dp"
+                            android:text="@string/linux_shell_title"
+                            android:textColor="@color/settings_text_primary"
+                            android:textSize="14.5sp"
+                            android:visibility="gone"
+                            app:cornerRadius="0dp"
+                            app:icon="@drawable/ic_chevron_right"
+                            app:iconGravity="end"
+                            app:iconSize="18dp"
+                            app:iconTint="@color/settings_text_secondary" />
+
+                        <View
                             android:id="@+id/div_elastic_resize"
                             android:layout_width="match_parent"
                             android:layout_height="1dp"

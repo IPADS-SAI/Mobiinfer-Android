@@ -62,9 +62,26 @@ Pre-built APKs are published in the [Releases](https://github.com/IPADS-SAI/Mobi
 
 Full step-by-step (including manual sideloading, CLI usage, performance figures, and troubleshooting) is in **[../DEPLOY.md](../DEPLOY.md)**.
 
+## Run a Linux command
+
+On Android 8 or later, open **Model Configuration → Language Model → Runtime & Connectivity → Linux Terminal**.
+The terminal is off by default. Turn it on to download Alpine Linux (4.05 MB). Keep the screen open while it installs. No model or root access is required.
+After installation you can work offline. Turning the switch off stops the current command and keeps the environment and your files.
+Enter a command such as `cat /etc/alpine-release` or `printf 'one\ntwo\n' | grep two`, tap **Run**, and review the permissions prompt.
+
+Each run starts a fresh, non-interactive shell in `/workspace`. Files there persist across runs, while `cd` and environment changes apply only to the current command.
+Use **Stop** to cancel. Commands also stop after 60 seconds or when you leave the screen.
+Commands can contain up to 16 KiB of UTF-8 text. The terminal shows the first 64 KiB of combined output and the exit code.
+**Clear output** leaves files intact.
+
+**Only run commands you trust.** The shell has the app’s Android permissions, including network access and access to app data such as chats, settings, and model files.
+Commands require manual input and a tap. Chat models and web pages cannot submit commands through this screen.
+
 ## Build from source
 
-Requirements: Android Studio (Giraffe+), Android SDK + NDK `27.0.12077973`, CMake `4.1.2` (SDK), Python 3, and the Hexagon SDK (`HEXAGON_SDK_ROOT` / `HEXAGON_TOOLS_ROOT`).
+Requirements: Android Studio (Giraffe+), Android SDK + NDK `27.0.12077973`, CMake `4.1.2` (SDK), Python 3.9+, and the Hexagon SDK (`HEXAGON_SDK_ROOT` / `HEXAGON_TOOLS_ROOT`).
+
+The first APK build downloads three pinned Linux Terminal inputs. See [Linux Terminal build and offline cache](MobiInfer-Android/tools/linux-shell/README.md) for versions, notices and offline setup.
 
 Initialize the image-engine submodule (and its pinned nested `ggml`) before building with text-to-image enabled:
 

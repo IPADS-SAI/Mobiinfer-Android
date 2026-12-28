@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="linux_shell_workspace">Alpine Linux · /workspace</string>
+    <string name="linux_shell_title">Linux 終端機</string>
+    <string name="linux_shell_back">返回</string>
+    <string name="linux_shell_enable">啟用 Linux 終端機</string>
+    <string name="linux_shell_checking">正在檢查安裝狀態…</string>
+    <string name="linux_shell_disabled">Linux 終端機已關閉</string>
+    <string name="linux_shell_downloading">正在下載 Alpine · %1$d%%</string>
+    <string name="linux_shell_installing">正在驗證並安裝…</string>
+    <string name="linux_shell_download_hint">開啟開關即可下載 Alpine Linux（4.05 MB）。\n\n安裝後可離線使用。關閉開關會停止指令，並保留已安裝的環境與 /workspace 內的檔案。</string>
+    <string name="linux_shell_cached">Alpine Linux 已安裝。開啟開關即可離線使用，檔案儲存在 /workspace。</string>
+    <string name="linux_shell_cancel_hint">請保持此頁面開啟。關閉開關即可取消安裝。</string>
+    <string name="linux_shell_retry_hint">請檢查網路和可用空間後重試。工作區檔案未變更。</string>
+    <string name="linux_shell_ready">就緒</string>
+    <string name="linux_shell_preparing">正在準備 Alpine Linux…</string>
+    <string name="linux_shell_unavailable">Linux 環境準備失敗</string>
+    <string name="linux_shell_failed">指令執行失敗</string>
+    <string name="linux_shell_running">執行中…</string>
+    <string name="linux_shell_stopping">正在停止…</string>
+    <string name="linux_shell_stopped">已停止</string>
+    <string name="linux_shell_timed_out">超過 %1$d 秒，已停止</string>
+    <string name="linux_shell_exit">結束代碼 %1$d</string>
+    <string name="linux_shell_clear">清除輸出</string>
+    <string name="linux_shell_input">輸入指令</string>
+    <string name="linux_shell_run">執行</string>
+    <string name="linux_shell_stop">停止</string>
+    <string name="linux_shell_retry">重試</string>
+    <string name="linux_shell_invalid">請輸入不含空位元組且不超過 16 KiB 的 UTF-8 指令。</string>
+    <string name="linux_shell_truncated">僅顯示前 64 KiB 輸出。</string>
+    <string name="linux_shell_safety">指令具有本應用程式的權限。請只執行你信任的指令。</string>
+    <string name="linux_shell_warning_title">允許使用應用程式權限執行指令？</string>
+    <string name="linux_shell_warning">此終端機可存取網路，也能讀取、修改或刪除 MobiInfer 的聊天記錄、模型與已儲存的設定。請仔細檢查貼上的指令。\n\n本次進入終端機僅提示一次。</string>
+    <string name="linux_shell_hint">試試 pwd 或 ls -la。\n\n每次執行都會在 /workspace 啟動新的 Shell，檔案會保留。指令執行 60 秒或離開此頁後自動停止。</string>
+</resources>
