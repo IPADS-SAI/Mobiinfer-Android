@@ -312,6 +312,12 @@ static std::string format_kernel_params(const htp_opnode & node) {
             case HTP_GET_ROWS_KERNEL_HEAD_SPLIT_Q4_0:
                 ktype_str = (kparams->flags & HTP_GET_ROWS_FLAG_HEAD_SPLIT_CONCAT) ? "head-split-q4_0+cat" : "head-split-q4_0";
                 break;
+            case HTP_GET_ROWS_KERNEL_HEAD_SPLIT_TQ4_0:
+                ktype_str = (kparams->flags & HTP_GET_ROWS_FLAG_HEAD_SPLIT_CONCAT) ? "head-split-tq4_0+cat" : "head-split-tq4_0";
+                break;
+            case HTP_GET_ROWS_KERNEL_HEAD_SPLIT_TQ3_0:
+                ktype_str = (kparams->flags & HTP_GET_ROWS_FLAG_HEAD_SPLIT_CONCAT) ? "head-split-tq3_0+cat" : "head-split-tq3_0";
+                break;
         }
         snprintf(str, max_size, "%s nhvx %u vtcm %u", ktype_str, (unsigned int) kparams->n_hvx, (unsigned int) kparams->vtcm_size);
     } else if (htp_op_is_glu(node.opcode)) {

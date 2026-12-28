@@ -950,8 +950,10 @@ void htp_fusion_tag_graph(struct ggml_cgraph * graph) {
                             for (int m = k + 1; m < scan_end; ++m) {
                                 ggml_tensor * c = graph->nodes[m];
                                 const bool cpy_type_ok = (c->type == GGML_TYPE_F16) ||
-                                    (c->type == GGML_TYPE_Q8_0 && node->src[0] && node->src[0]->type == GGML_TYPE_Q8_0) ||
-                                    (c->type == GGML_TYPE_Q4_0 && node->src[0] && node->src[0]->type == GGML_TYPE_Q4_0);
+                                    (c->type == GGML_TYPE_Q8_0  && node->src[0] && node->src[0]->type == GGML_TYPE_Q8_0)  ||
+                                    (c->type == GGML_TYPE_Q4_0  && node->src[0] && node->src[0]->type == GGML_TYPE_Q4_0)  ||
+                                    (c->type == GGML_TYPE_TQ4_0 && node->src[0] && node->src[0]->type == GGML_TYPE_TQ4_0) ||
+                                    (c->type == GGML_TYPE_TQ3_0 && node->src[0] && node->src[0]->type == GGML_TYPE_TQ3_0);
                                 if (c->op == GGML_OP_CPY && c->src[0] == v2 && cpy_type_ok) {
                                     ggml_hexagon_tensor_set_flags(node, HTP_TENSOR_FUSEABLE);
                                     ggml_hexagon_tensor_set_flags(v1,   HTP_TENSOR_FUSEABLE);
@@ -1393,7 +1395,8 @@ void htp_fusion_tag_graph(struct ggml_cgraph * graph) {
                 if ((next_t->op == GGML_OP_SET_ROWS && next_t->src[0] == cur_t) ||
                     (next_t->op == GGML_OP_CPY && next_t->src[0] == cur_t &&
                      (next_t->type == GGML_TYPE_F16 ||
-                      ((next_t->type == GGML_TYPE_Q8_0 || next_t->type == GGML_TYPE_Q4_0) && (next_t->ne[0] & 31) == 0))) ||
+                      ((next_t->type == GGML_TYPE_Q8_0 || next_t->type == GGML_TYPE_Q4_0) && (next_t->ne[0] & 31) == 0) ||
+                      ((next_t->type == GGML_TYPE_TQ4_0 || next_t->type == GGML_TYPE_TQ3_0) && next_t->ne[0] >= 128 && (next_t->ne[0] & 127) == 0))) ||
                     (next_t->op == GGML_OP_MUL && (next_t->src[0] == cur_t || next_t->src[1] == cur_t))) {
                     ggml_hexagon_tensor_set_flags(node, HTP_TENSOR_FUSEABLE);
                 }

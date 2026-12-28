@@ -3338,6 +3338,171 @@ size_t quantize_tq2_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst,
     return nrow * row_size;
 }
 
+// ============================================================================
+// TurboQuant-4bit (TQ4_0) & TurboQuant-3bit (TQ3_0) Reference Quant/Dequant
+// Bit-for-bit compatible with ggml/src/ggml-hexagon/htp/hvx-turboquant.h
+// ============================================================================
+
+static const ggml_half ggml_tq4_0_lloyd_f16[16] = {
+    0x301du, 0x3638u, 0x3943u, 0x3b8cu, 0x3d08u, 0x3e7au, 0x4024u, 0x4178u,
+    0xb01du, 0xb638u, 0xb943u, 0xbb8cu, 0xbd08u, 0xbe7au, 0xc024u, 0xc178u,
+};
+
+static const ggml_half ggml_tq3_0_lloyd_f16[8] = {
+    0x33d8u, 0x3a0du, 0x3d60u, 0x404eu,
+    0xb3d8u, 0xba0du, 0xbd60u, 0xc04eu,
+};
+
+static float ggml_tq_block128_rms_scale(const float * x, ggml_half * out_d) {
+    float sum_sq = 0.0f;
+    for (int j = 0; j < 128; ++j) {
+        sum_sq += x[j] * x[j];
+    }
+    if (!(sum_sq > 0.0f) || isinf(sum_sq) || isnan(sum_sq)) {
+        *out_d = 0u;
+        return 0.0f;
+    }
+    float rms = sqrtf(sum_sq / 128.0f);
+    if (!(rms > 0.0f) || isinf(rms) || isnan(rms)) {
+        *out_d = 0u;
+        return 0.0f;
+    }
+    if (rms > 65504.0f) {
+        rms = 65504.0f;
+    }
+    const ggml_half sig = GGML_FP32_TO_FP16(rms);
+    // Flush subnormal/zero/Inf/NaN FP16 scales (< 2^-14 = 0x0400) to exact zero to match HVX
+    if ((sig & 0x7FFFu) < 0x0400u || (sig & 0x7C00u) == 0x7C00u) {
+        *out_d = 0u;
+        return 0.0f;
+    }
+    *out_d = sig;
+    const float sig_q = GGML_FP16_TO_FP32(sig);
+    return (sig_q > 0.0f) ? (1.0f / sig_q) : 0.0f;
+}
+
+void quantize_row_tq4_0_ref(const float * GGML_RESTRICT x, block_tq4_0 * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_TQ4_0 == 0);
+    const int64_t nb = k / QK_TQ4_0;
+
+    for (int64_t i = 0; i < nb; ++i) {
+        const float * xb = x + i * QK_TQ4_0;
+        ggml_half sig = 0u;
+        const float inv = ggml_tq_block128_rms_scale(xb, &sig);
+
+        uint8_t codes[QK_TQ4_0];
+        for (int j = 0; j < QK_TQ4_0; ++j) {
+            const uint16_t h     = GGML_FP32_TO_FP16(xb[j] * inv);
+            const uint16_t abs_h = h & 0x7FFFu;
+            uint8_t mag = 0u;
+            mag += (abs_h > 0x3423u) ? 1u : 0u;
+            mag += (abs_h > 0x382fu) ? 1u : 0u;
+            mag += (abs_h > 0x3a67u) ? 1u : 0u;
+            mag += (abs_h > 0x3c67u) ? 1u : 0u;
+            mag += (abs_h > 0x3dc1u) ? 1u : 0u;
+            mag += (abs_h > 0x3f61u) ? 1u : 0u;
+            mag += (abs_h > 0x40ceu) ? 1u : 0u;
+            const uint8_t neg = ((h & 0x8000u) != 0u && abs_h != 0u && abs_h <= 0x7C00u) ? 8u : 0u;
+            codes[j] = (uint8_t) (mag | neg);
+        }
+
+        for (int j = 0; j < QK_TQ4_0 / 2; ++j) {
+            y[i].qs[j] = (uint8_t) (codes[j] | (codes[j + 64] << 4));
+        }
+        y[i].d = sig;
+    }
+}
+
+void quantize_row_tq3_0_ref(const float * GGML_RESTRICT x, block_tq3_0 * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_TQ3_0 == 0);
+    const int64_t nb = k / QK_TQ3_0;
+
+    for (int64_t i = 0; i < nb; ++i) {
+        const float * xb = x + i * QK_TQ3_0;
+        ggml_half sig = 0u;
+        const float inv = ggml_tq_block128_rms_scale(xb, &sig);
+
+        uint8_t mags[QK_TQ3_0];
+        uint8_t signs[QK_TQ3_0];
+        for (int j = 0; j < QK_TQ3_0; ++j) {
+            const uint16_t h     = GGML_FP32_TO_FP16(xb[j] * inv);
+            const uint16_t abs_h = h & 0x7FFFu;
+            uint8_t mag = 0u;
+            mag += (abs_h > 0x3801u) ? 1u : 0u;
+            mag += (abs_h > 0x3c33u) ? 1u : 0u;
+            mag += (abs_h > 0x3efeu) ? 1u : 0u;
+            mags[j]  = mag;
+            signs[j] = ((h & 0x8000u) != 0u && abs_h != 0u && abs_h <= 0x7C00u) ? 1u : 0u;
+        }
+
+        for (int j = 0; j < 32; ++j) {
+            y[i].lo2[j] = (uint8_t) (mags[j] | (mags[j + 64] << 2) | (mags[j + 32] << 4) | (mags[j + 96] << 6));
+        }
+        memset(y[i].hi1, 0, sizeof(y[i].hi1));
+        for (int j = 0; j < 64; ++j) {
+            const int b0 = 2 * j;
+            const int b1 = 2 * j + 1;
+            if (signs[j])      { y[i].hi1[b0 >> 3] |= (uint8_t) (1u << (b0 & 7)); }
+            if (signs[j + 64]) { y[i].hi1[b1 >> 3] |= (uint8_t) (1u << (b1 & 7)); }
+        }
+        y[i].d = sig;
+    }
+}
+
+size_t quantize_tq4_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    (void)quant_weights; // not used
+    const size_t row_size = ggml_row_size(GGML_TYPE_TQ4_0, n_per_row);
+    quantize_row_tq4_0_ref(src, (block_tq4_0 *) dst, (int64_t) nrow * n_per_row);
+    return nrow * row_size;
+}
+
+size_t quantize_tq3_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    (void)quant_weights; // not used
+    const size_t row_size = ggml_row_size(GGML_TYPE_TQ3_0, n_per_row);
+    quantize_row_tq3_0_ref(src, (block_tq3_0 *) dst, (int64_t) nrow * n_per_row);
+    return nrow * row_size;
+}
+
+void dequantize_row_tq4_0(const block_tq4_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_TQ4_0 == 0);
+    const int64_t nb = k / QK_TQ4_0;
+
+    for (int64_t i = 0; i < nb; ++i) {
+        const float d = GGML_FP16_TO_FP32(x[i].d);
+        float * yb = y + i * QK_TQ4_0;
+        for (int j = 0; j < 64; ++j) {
+            const uint8_t b = x[i].qs[j];
+            yb[j]      = GGML_FP16_TO_FP32(ggml_tq4_0_lloyd_f16[b & 0x0Fu]) * d;
+            yb[j + 64] = GGML_FP16_TO_FP32(ggml_tq4_0_lloyd_f16[b >> 4])    * d;
+        }
+    }
+}
+
+void dequantize_row_tq3_0(const block_tq3_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_TQ3_0 == 0);
+    const int64_t nb = k / QK_TQ3_0;
+
+    for (int64_t i = 0; i < nb; ++i) {
+        const float d = GGML_FP16_TO_FP32(x[i].d);
+        float * yb = y + i * QK_TQ3_0;
+        for (int j = 0; j < 32; ++j) {
+            const uint8_t b = x[i].lo2[j];
+            const int b0 = 2 * j;
+            const int b1 = 2 * j + 1;
+            const int b2 = 2 * (j + 32);
+            const int b3 = 2 * (j + 32) + 1;
+            const uint8_t s0 = (x[i].hi1[b0 >> 3] >> (b0 & 7)) & 1u;
+            const uint8_t s1 = (x[i].hi1[b1 >> 3] >> (b1 & 7)) & 1u;
+            const uint8_t s2 = (x[i].hi1[b2 >> 3] >> (b2 & 7)) & 1u;
+            const uint8_t s3 = (x[i].hi1[b3 >> 3] >> (b3 & 7)) & 1u;
+            yb[j]      = GGML_FP16_TO_FP32(ggml_tq3_0_lloyd_f16[(b & 3u)        | (s0 << 2)]) * d;
+            yb[j + 64] = GGML_FP16_TO_FP32(ggml_tq3_0_lloyd_f16[((b >> 2) & 3u) | (s1 << 2)]) * d;
+            yb[j + 32] = GGML_FP16_TO_FP32(ggml_tq3_0_lloyd_f16[((b >> 4) & 3u) | (s2 << 2)]) * d;
+            yb[j + 96] = GGML_FP16_TO_FP32(ggml_tq3_0_lloyd_f16[((b >> 6) & 3u) | (s3 << 2)]) * d;
+        }
+    }
+}
+
 void dequantize_row_tq1_0(const block_tq1_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
     assert(k % QK_K == 0);
     const int64_t nb = k / QK_K;
@@ -6546,6 +6711,14 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
         case GGML_TYPE_TQ2_0:
             {
                 VALIDATE_ROW_DATA_D_F16_IMPL(block_tq2_0, data, nb);
+            } break;
+        case GGML_TYPE_TQ4_0:
+            {
+                VALIDATE_ROW_DATA_D_F16_IMPL(block_tq4_0, data, nb);
+            } break;
+        case GGML_TYPE_TQ3_0:
+            {
+                VALIDATE_ROW_DATA_D_F16_IMPL(block_tq3_0, data, nb);
             } break;
         case GGML_TYPE_IQ1_S:
             {

@@ -2453,19 +2453,27 @@ int main() {
 #endif
     }
 
-    // Q4_0 (K4V4) and asymmetric K8V4 (K=Q8_0, V=Q4_0) UFS streamer alignment & round-trip verification
+    // Q4_0 / K8V4 / TQ4_0 / TQ3_0 UFS streamer alignment & round-trip verification
     {
         qwen4_hybrid_spec spec{};
-        const uint32_t k_q8_row = (uint32_t) ggml_row_size(GGML_TYPE_Q8_0, spec.n_head_kv * spec.head_dim);
-        const uint32_t v_q4_row = (uint32_t) ggml_row_size(GGML_TYPE_Q4_0, spec.n_head_kv * spec.head_dim);
-        check(k_q8_row == 544u, "Qwen4 Q8_0 row size == 544 B");
-        check(v_q4_row == 288u, "Qwen4 Q4_0 row size == 288 B");
+        const uint32_t k_q8_row  = (uint32_t) ggml_row_size(GGML_TYPE_Q8_0,  spec.n_head_kv * spec.head_dim);
+        const uint32_t v_q4_row  = (uint32_t) ggml_row_size(GGML_TYPE_Q4_0,  spec.n_head_kv * spec.head_dim);
+        const uint32_t k_tq4_row = (uint32_t) ggml_row_size(GGML_TYPE_TQ4_0, spec.n_head_kv * spec.head_dim);
+        const uint32_t v_tq3_row = (uint32_t) ggml_row_size(GGML_TYPE_TQ3_0, spec.n_head_kv * spec.head_dim);
+        check(k_q8_row  == 544u, "Qwen4 Q8_0 row size == 544 B");
+        check(v_q4_row  == 288u, "Qwen4 Q4_0 row size == 288 B");
+        check(k_tq4_row == 264u, "Qwen4 TQ4_0 row size == 264 B");
+        check(v_tq3_row == 200u, "Qwen4 TQ3_0 row size == 200 B");
 
-        const auto fp_q8   = qwen4_compute_footprint(spec, 131072, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
-        const auto fp_k8v4 = qwen4_compute_footprint(spec, 131072, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0);
-        const auto fp_k4v4 = qwen4_compute_footprint(spec, 131072, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0);
-        check(fp_k8v4.attn_kv_bytes() < fp_q8.attn_kv_bytes(), "K8V4 attn KV footprint < Q8_0");
-        check(fp_k4v4.attn_kv_bytes() < fp_k8v4.attn_kv_bytes(), "K4V4 attn KV footprint < K8V4");
+        const auto fp_q8      = qwen4_compute_footprint(spec, 131072, GGML_TYPE_Q8_0,  GGML_TYPE_Q8_0);
+        const auto fp_k8v4    = qwen4_compute_footprint(spec, 131072, GGML_TYPE_Q8_0,  GGML_TYPE_Q4_0);
+        const auto fp_k4v4    = qwen4_compute_footprint(spec, 131072, GGML_TYPE_Q4_0,  GGML_TYPE_Q4_0);
+        const auto fp_tq4     = qwen4_compute_footprint(spec, 131072, GGML_TYPE_TQ4_0, GGML_TYPE_TQ4_0);
+        const auto fp_tq4_tq3 = qwen4_compute_footprint(spec, 131072, GGML_TYPE_TQ4_0, GGML_TYPE_TQ3_0);
+        check(fp_k8v4.attn_kv_bytes()    < fp_q8.attn_kv_bytes(),   "K8V4 attn KV footprint < Q8_0");
+        check(fp_k4v4.attn_kv_bytes()    < fp_k8v4.attn_kv_bytes(), "K4V4 attn KV footprint < K8V4");
+        check(fp_tq4.attn_kv_bytes()     < fp_k4v4.attn_kv_bytes(), "TQ4+TQ4 attn KV footprint < Q4_0");
+        check(fp_tq4_tq3.attn_kv_bytes() < fp_tq4.attn_kv_bytes(),  "TQ4+TQ3 attn KV footprint < TQ4+TQ4");
 
         struct mode_case {
             const char * name;
@@ -2475,10 +2483,18 @@ int main() {
             size_t       exp_block_stride;
         };
         const mode_case cases[] = {
-            { "K8V4-64t", k_q8_row, v_q4_row, 64u, 53248u }, // 64 * (544 + 288) = 13 * 4096 (0 B pad)
-            { "K4V4-64t", v_q4_row, v_q4_row, 64u, 36864u }, // 64 * (288 + 288) =  9 * 4096 (0 B pad)
-            { "K8V4-8t",  k_q8_row, v_q4_row,  8u,  8192u }, // 8 * 832 = 6656 -> 2 * 4096
-            { "K4V4-8t",  v_q4_row, v_q4_row,  8u,  8192u }, // 8 * 576 = 4608 -> 2 * 4096
+            { "K8V4-64t",    k_q8_row,  v_q4_row,  64u, 53248u }, // 64 * (544 + 288) = 13 * 4096 (0 B pad)
+            { "K4V4-64t",    v_q4_row,  v_q4_row,  64u, 36864u }, // 64 * (288 + 288) =  9 * 4096 (0 B pad)
+            { "K8V4-8t",     k_q8_row,  v_q4_row,   8u,  8192u }, // 8 * 832 = 6656 -> 2 * 4096
+            { "K4V4-8t",     v_q4_row,  v_q4_row,   8u,  8192u }, // 8 * 576 = 4608 -> 2 * 4096
+            { "TQ4TQ4-64t",  k_tq4_row, k_tq4_row, 64u, 36864u }, // 64 * (264 + 264) = 33792 ->  9 * 4096
+            { "TQ4TQ3-64t",  k_tq4_row, v_tq3_row, 64u, 32768u }, // 64 * (264 + 200) = 29696 ->  8 * 4096
+            { "Q8TQ4-64t",   k_q8_row,  k_tq4_row, 64u, 53248u }, // 64 * (544 + 264) = 51712 -> 13 * 4096
+            { "Q8TQ3-64t",   k_q8_row,  v_tq3_row, 64u, 49152u }, // 64 * (544 + 200) = 47616 -> 12 * 4096
+            { "TQ4TQ4-8t",   k_tq4_row, k_tq4_row,  8u,  8192u }, //  8 * 528 = 4224 -> 2 * 4096
+            { "TQ4TQ3-8t",   k_tq4_row, v_tq3_row,  8u,  4096u }, //  8 * 464 = 3712 -> 1 * 4096 (single 4 KiB page!)
+            { "Q8TQ4-8t",    k_q8_row,  k_tq4_row,  8u,  8192u }, //  8 * 808 = 6464 -> 2 * 4096
+            { "Q8TQ3-8t",    k_q8_row,  v_tq3_row,  8u,  8192u }, //  8 * 744 = 5952 -> 2 * 4096
         };
 
         for (const auto & mc : cases) {

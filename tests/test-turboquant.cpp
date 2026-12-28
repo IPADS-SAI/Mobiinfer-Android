@@ -12,6 +12,11 @@
 // across d = 128, 256 and n_kv = 2048 on isotropic Gaussian, heavy-outlier (sink/RoPE),
 // and Needle-in-a-Haystack (NIAH) KV distributions.
 
+#include "ggml.h"
+#include "ggml-backend.h"
+#include "ggml-cpu.h"
+#include "arg.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -824,10 +829,119 @@ static void test_edge_cases(void) {
     std::printf("[Edge cases] zero, subnormal, large: OK\n");
 }
 
+static void test_ggml_tq_e2e_cpu(void) {
+    // Verify GGML type registration, block geometry, CLI parsing, validate_row_data,
+    // quantize/dequantize bit-exact parity with standalone reference, and CPU FlashAttention.
+    CHECK(std::string(ggml_type_name(GGML_TYPE_TQ4_0)) == "tq4_0", "ggml_type_name(TQ4_0)");
+    CHECK(std::string(ggml_type_name(GGML_TYPE_TQ3_0)) == "tq3_0", "ggml_type_name(TQ3_0)");
+    CHECK(ggml_blck_size(GGML_TYPE_TQ4_0) == 128 && ggml_type_size(GGML_TYPE_TQ4_0) == 66, "TQ4_0 geometry 66B/128");
+    CHECK(ggml_blck_size(GGML_TYPE_TQ3_0) == 128 && ggml_type_size(GGML_TYPE_TQ3_0) == 50, "TQ3_0 geometry 50B/128");
+    CHECK(ggml_is_quantized(GGML_TYPE_TQ4_0) && ggml_is_quantized(GGML_TYPE_TQ3_0), "TQ4_0/TQ3_0 is_quantized");
+    {
+        common_params params;
+        char arg0[] = "test-turboquant";
+        char arg1[] = "-m";
+        char arg2[] = "dummy.gguf";
+        char arg3[] = "-ctk";
+        char arg4[] = "tq4_0";
+        char arg5[] = "-ctv";
+        char arg6[] = "tq3_0";
+        char * argv[] = { arg0, arg1, arg2, arg3, arg4, arg5, arg6 };
+        CHECK(common_params_parse(7, argv, params, LLAMA_EXAMPLE_CLI), "CLI parses -ctk tq4_0 -ctv tq3_0");
+        CHECK(params.cache_type_k == GGML_TYPE_TQ4_0, "CLI cache_type_k == TQ4_0");
+        CHECK(params.cache_type_v == GGML_TYPE_TQ3_0, "CLI cache_type_v == TQ3_0");
+    }
+
+    // Bit-exact parity between GGML block-128 quantize/dequantize and standalone tq4_encode/tq3_encode (d=128)
+    std::mt19937 rng(0xC0FFEE42u);
+    std::normal_distribution<float> dist(0.0f, 1.0f);
+    std::vector<float> x(256);
+    for (float & v : x) v = dist(rng);
+    // Include edge-case zero & -0.0f lanes
+    x[0] = 0.0f;
+    x[1] = -0.0f;
+
+    std::vector<uint8_t> ggml_q4(ggml_row_size(GGML_TYPE_TQ4_0, 256));
+    std::vector<uint8_t> ggml_q3(ggml_row_size(GGML_TYPE_TQ3_0, 256));
+    ggml_quantize_chunk(GGML_TYPE_TQ4_0, x.data(), ggml_q4.data(), 0, 1, 256, nullptr);
+    ggml_quantize_chunk(GGML_TYPE_TQ3_0, x.data(), ggml_q3.data(), 0, 1, 256, nullptr);
+    CHECK(ggml_validate_row_data(GGML_TYPE_TQ4_0, ggml_q4.data(), ggml_q4.size()), "validate_row_data(TQ4_0)");
+    CHECK(ggml_validate_row_data(GGML_TYPE_TQ3_0, ggml_q3.data(), ggml_q3.size()), "validate_row_data(TQ3_0)");
+
+    for (int blk = 0; blk < 2; ++blk) {
+        std::vector<uint8_t> ref4, ref3;
+        tq4_encode(ref4, x.data() + blk * 128, 128u);
+        tq3_encode(ref3, x.data() + blk * 128, 128u);
+        CHECK(std::memcmp(ggml_q4.data() + blk * 66, ref4.data(), 66) == 0, "GGML TQ4_0 block %d bit-exact vs standalone ref", blk);
+        CHECK(std::memcmp(ggml_q3.data() + blk * 50, ref3.data(), 50) == 0, "GGML TQ3_0 block %d bit-exact vs standalone ref", blk);
+    }
+
+    // End-to-end GGML CPU FlashAttention with Hadamard-rotated K/V: F16 vs TQ4+TQ4 vs TQ4+TQ3
+    const int64_t D = 256, S = 64, nh = 4, nkv = 2, M = 2;
+    std::vector<float> q_raw(D * M * nh), k_raw(D * S * nkv), v_raw(D * S * nkv);
+    std::vector<float> q_rot(D * M * nh), k_rot(D * S * nkv), v_rot(D * S * nkv);
+    for (float & v : q_raw) v = dist(rng) * 0.5f;
+    for (float & v : k_raw) v = dist(rng);
+    for (float & v : v_raw) v = dist(rng);
+    for (int64_t i = 0; i < M * nh; ++i) {
+        std::vector<float> tmp;
+        fwht_row(tmp, q_raw.data() + i * D, (uint32_t) D);
+        std::memcpy(q_rot.data() + i * D, tmp.data(), D * sizeof(float));
+    }
+    for (int64_t i = 0; i < S * nkv; ++i) {
+        std::vector<float> tk, tv;
+        fwht_row(tk, k_raw.data() + i * D, (uint32_t) D);
+        fwht_row(tv, v_raw.data() + i * D, (uint32_t) D);
+        std::memcpy(k_rot.data() + i * D, tk.data(), D * sizeof(float));
+        std::memcpy(v_rot.data() + i * D, tv.data(), D * sizeof(float));
+    }
+
+    auto run_cpu_fa = [&](ggml_type tk, ggml_type tv) -> std::vector<float> {
+        const size_t mem_sz = 16u * 1024u * 1024u;
+        std::vector<uint8_t> mem(mem_sz);
+        ggml_init_params ip = { mem.size(), mem.data(), false };
+        ggml_context * ctx = ggml_init(ip);
+        ggml_tensor * tq = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, D, M, nh, 1);
+        ggml_tensor * tk_t = ggml_new_tensor_4d(ctx, tk, D, S, nkv, 1);
+        ggml_tensor * tv_t = ggml_new_tensor_4d(ctx, tv, D, S, nkv, 1);
+        std::memcpy(tq->data, q_rot.data(), q_rot.size() * sizeof(float));
+        ggml_quantize_chunk(tk, k_rot.data(), tk_t->data, 0, S * nkv, D, nullptr);
+        ggml_quantize_chunk(tv, v_rot.data(), tv_t->data, 0, S * nkv, D, nullptr);
+        ggml_tensor * out = ggml_flash_attn_ext(ctx, tq, tk_t, tv_t, nullptr, 1.0f / std::sqrt((float) D), 0.0f, 0.0f);
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, out);
+        ggml_graph_compute_with_ctx(ctx, gf, 1);
+        std::vector<float> res((size_t) ggml_nelements(out));
+        std::memcpy(res.data(), out->data, res.size() * sizeof(float));
+        ggml_free(ctx);
+        return res;
+    };
+
+    const auto out_f16     = run_cpu_fa(GGML_TYPE_F16,   GGML_TYPE_F16);
+    const auto out_tq4_tq4 = run_cpu_fa(GGML_TYPE_TQ4_0, GGML_TYPE_TQ4_0);
+    const auto out_tq4_tq3 = run_cpu_fa(GGML_TYPE_TQ4_0, GGML_TYPE_TQ3_0);
+
+    auto rel_l2 = [](const std::vector<float> & a, const std::vector<float> & b) {
+        double num = 0.0, den = 0.0;
+        for (size_t i = 0; i < a.size(); ++i) {
+            double d = (double) a[i] - (double) b[i];
+            num += d * d;
+            den += (double) a[i] * (double) a[i];
+        }
+        return std::sqrt(num / std::max(den, 1e-12));
+    };
+    const double err_tq4 = rel_l2(out_f16, out_tq4_tq4);
+    const double err_tq3 = rel_l2(out_f16, out_tq4_tq3);
+    std::printf("[GGML CPU FA E2E D=256 S=64] TQ4+TQ4 rel_L2=%.4f | TQ4+TQ3 rel_L2=%.4f\n", err_tq4, err_tq3);
+    CHECK(std::isfinite(err_tq4) && err_tq4 < 0.15, "GGML CPU FA TQ4+TQ4 rel_L2 too large: %.4f", err_tq4);
+    CHECK(std::isfinite(err_tq3) && err_tq3 < 0.22, "GGML CPU FA TQ4+TQ3 rel_L2 too large: %.4f", err_tq3);
+}
+
 } // namespace
 
 int main() {
     test_edge_cases();
+    test_ggml_tq_e2e_cpu();
     test_qjl_unbiasedness_monte_carlo(128u);
     test_qjl_unbiasedness_monte_carlo(256u);
     run_suite("Isotropic Gaussian",          128u, 2048u, 64u, false, false);
