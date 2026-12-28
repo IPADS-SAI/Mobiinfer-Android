@@ -329,6 +329,33 @@ class DiffRatchetTests(unittest.TestCase):
 
 
 class StringParityTests(unittest.TestCase):
+    def test_explicit_default_locale_can_take_over_a_removed_translation(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            res = "Android-App/MobiInfer-Android/app/src/debug/res"
+            text = '<resources xmlns:tools="http://schemas.android.com/tools" tools:locale="en"><string name="label">Debug</string></resources>'
+            _write(root, f"{res}/values/strings.xml", text)
+            old = '<resources><string name="label">Debug</string></resources>'
+            for locale in ("en", "de", "b+zh+Hant"):
+                with self.subTest(locale=locale):
+                    path = f"{res}/values-{locale}/strings.xml"
+                    diff = f"--- a/{path}\n+++ /dev/null\n@@ -1 +0,0 @@\n-{old}\n"
+                    failures = guards.run_diff_ratchet(root, guards.parse_added_diff_lines(diff))
+                    self.assertEqual([v.rule for v in failures], [] if locale == "en" else ["strings_key_parity"])
+
+    def test_default_locale_cannot_hide_removed_keys_it_does_not_define(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            res = "Android-App/MobiInfer-Android/app/src/debug/res"
+            text = '<resources xmlns:tools="http://schemas.android.com/tools" tools:locale="en"><string name="label">Debug</string></resources>'
+            _write(root, f"{res}/values/strings.xml", text)
+            path = f"{res}/values-en/strings.xml"
+            old = '<resources><string name="other">Other</string></resources>'
+            diff = f"--- a/{path}\n+++ /dev/null\n@@ -1 +0,0 @@\n-{old}\n"
+            failures = guards.run_diff_ratchet(root, guards.parse_added_diff_lines(diff))
+            self.assertEqual([v.rule for v in failures], ["strings_key_parity"])
+
+
     def test_pure_deletion_of_one_translated_key_runs_parity(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

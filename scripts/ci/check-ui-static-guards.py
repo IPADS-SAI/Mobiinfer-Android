@@ -538,6 +538,32 @@ def _parse_string_directory(directory: Path, repo_root: Path) -> Tuple[Set[str],
     return keys, violations
 
 
+def _default_covers_removed_locale(repo_root: Path, locale: Path, diff: Sequence[DiffLine]) -> bool:
+    """Only waive an absent locale whose removed keys now have that explicit default language."""
+    if _string_files(locale):
+        return False
+    language = locale.name[len("values-"):]
+    removed: Dict[str, List[str]] = {}
+    for line in diff:
+        path = repo_root / line.path
+        if line.deleted and path.parent == locale and path.match("strings*.xml"):
+            removed.setdefault(line.path, []).append(line.text)
+
+    def keys(resources: ET.Element) -> Set[str]:
+        return {e.get("name", "") for e in resources if e.tag in {"string", "string-array", "plurals"}}
+
+    try:
+        required = {key for lines in removed.values() for key in keys(ET.fromstring("\n".join(lines)))}
+        provided: Set[str] = set()
+        for file in _string_files(locale.parent / "values"):
+            resources = ET.parse(file).getroot()
+            if resources.get("{http://schemas.android.com/tools}locale") == language:
+                provided.update(keys(resources))
+        return bool(required) and "" not in required and required <= provided
+    except (ET.ParseError, OSError):
+        return False
+
+
 def check_string_key_parity(
     repo_root: Path,
     only_source_sets: Optional[Set[Path]] = None,
@@ -637,7 +663,10 @@ def run_diff_ratchet(repo_root: Path, diff_lines: Sequence[DiffLine]) -> List[Vi
         if _ui_resource_path(path, "values") and Path(path).name.startswith("strings")
     }
     if string_dirs:
-        locales = {path for path in string_dirs if path.name.startswith("values-")}
+        locales = {
+            path for path in string_dirs
+            if path.name.startswith("values-") and not _default_covers_removed_locale(repo_root, path, diff_lines)
+        }
         violations.extend(check_string_key_parity(repo_root, affected_source_sets, locales))
     return violations
 
