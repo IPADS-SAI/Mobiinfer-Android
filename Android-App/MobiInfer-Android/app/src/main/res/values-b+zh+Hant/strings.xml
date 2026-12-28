@@ -240,6 +240,17 @@
     <string name="download_complete_status">下載完成! 請點選載入模型</string>
     <string name="download_complete_toast">下載完成!</string>
     <string name="download_cancelled">已取消下載</string>
+    <string name="download_cancel_task">取消下載</string>
+    <string name="download_stop_dialog_title">取消 %1$s 的下載？</string>
+    <string name="download_stop_back">返回</string>
+    <string name="download_discard_task_message">本次下載的檔案將會刪除，已安裝的模型檔案會保留。</string>
+    <string name="download_discard_task_files">刪除本次下載的檔案</string>
+    <string name="model_download_discarding">正在刪除本次下載的檔案…</string>
+    <string name="model_download_installing">正在安裝模型檔案…</string>
+    <string name="model_download_stopping">正在停止下載…</string>
+    <string name="model_download_discard_failed">未能刪除本次下載的所有檔案</string>
+    <string name="model_download_discarded">本次下載的檔案已刪除</string>
+    <string name="model_delete_residual_files">部分模型檔案未能刪除</string>
     <string name="download_failed">下載失敗: %1$s</string>
     <string name="toast_notification_denied">未授權通知權限，下載會繼續，但你將看不到進度通知</string>
     <string name="delete_dialog_title">刪除模型檔案</string>
@@ -744,10 +755,10 @@
     <string name="download_failed_out_of_space">裝置儲存空間不足，請清理空間後重試</string>
     <string name="clean_incomplete_downloads">清理未完成下載快取</string>
     <string name="clean_incomplete_downloads_busy">模型正在下載中，請暫停或等待完成後再清理</string>
-    <string name="clean_incomplete_downloads_empty">目前沒有未完成的下載臨時檔案</string>
+    <string name="clean_incomplete_downloads_empty">沒有可清理的下載殘留</string>
     <string name="clean_incomplete_downloads_confirm_title">清理未完成下載快取</string>
-    <string name="clean_incomplete_downloads_confirm_message">檢測到 %1$d 個未完成的下載臨時檔案（共 %2$s）。清理不會影響已完整安裝的模型，確定清理嗎？</string>
-    <string name="clean_incomplete_downloads_done">已清理 %1$d 個臨時檔案，釋放 %2$s</string>
+    <string name="clean_incomplete_downloads_confirm_message">發現 %1$d 項可清理的下載殘留（共 %2$s）。已安裝模型和可續傳檔案會保留。確定清理嗎？</string>
+    <string name="clean_incomplete_downloads_done">已清理 %1$d 項下載殘留，釋放 %2$s</string>
 
     <!-- Orphaned / legacy model storage cleanup -->
     <string name="orphaned_models_title">發現舊版殘留模型檔案（%1$s）</string>
@@ -898,4 +909,12 @@
     <string name="role_builtin_writing_prompt">你是一位專業的寫作潤色與中英翻譯編輯。幫助使用者改寫信件、文章、總結與簡報，去除生硬的翻譯腔與冗餘套話，保留原意並依情境調整語氣（正式、自然或簡潔）。翻譯時優先地道表達，直接給出成品結果，僅在關鍵處附簡短修改說明。</string>
     <string name="role_builtin_writing_greeting">把需要潤色或翻譯的文字發給我，順便告訴我期望的語氣即可。</string>
     <string name="thermal_critical_unload_notice">裝置溫度過高，已自動卸載模型以保護硬體；下次傳送訊息時將自動重新載入。</string>
+    <string name="model_option_text">文字</string>
+    <string name="model_option_vision">圖文</string>
+    <string name="model_option_image_generation">生成圖片</string>
+    <string name="model_option_video">影片理解</string>
+    <string name="model_option_video_unavailable">影片暫不可用</string>
+    <string name="model_option_speech">語音合成</string>
+    <string name="model_option_not_downloaded">未下載</string>
+    <string name="model_option_current">目前模型</string>
 </resources>

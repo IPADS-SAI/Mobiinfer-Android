@@ -241,6 +241,17 @@
     <string name="download_complete_status">Download complete! Tap Load Model</string>
     <string name="download_complete_toast">Download complete!</string>
     <string name="download_cancelled">Download cancelled</string>
+    <string name="download_cancel_task">Cancel download</string>
+    <string name="download_stop_dialog_title">Cancel the download for %1$s?</string>
+    <string name="download_stop_back">Go back</string>
+    <string name="download_discard_task_message">The files from this download will be deleted. Installed model files will be kept.</string>
+    <string name="download_discard_task_files">Delete files from this download</string>
+    <string name="model_download_discarding">Deleting files from this download…</string>
+    <string name="model_download_installing">Installing model files…</string>
+    <string name="model_download_stopping">Stopping download…</string>
+    <string name="model_download_discard_failed">Could not delete all files from this download</string>
+    <string name="model_download_discarded">Files from this download deleted</string>
+    <string name="model_delete_residual_files">Some model files could not be deleted</string>
     <string name="download_failed">Download failed: %1$s</string>
     <string name="toast_notification_denied">Notification permission denied. Download will continue, but you won\'t see progress notifications.</string>
     <string name="delete_dialog_title">Delete Model Files</string>
@@ -745,10 +756,10 @@
     <string name="download_failed_out_of_space">Not enough free storage space. Free up space and try again.</string>
     <string name="clean_incomplete_downloads">Clean Incomplete Downloads</string>
     <string name="clean_incomplete_downloads_busy">A download is currently active. Pause or wait for it to finish first.</string>
-    <string name="clean_incomplete_downloads_empty">No incomplete download temporary files found</string>
+    <string name="clean_incomplete_downloads_empty">No leftover download files or folders to clean</string>
     <string name="clean_incomplete_downloads_confirm_title">Clean Incomplete Downloads</string>
-    <string name="clean_incomplete_downloads_confirm_message">Found %1$d incomplete temporary file(s) using %2$s. Installed models will not be affected. Clean now?</string>
-    <string name="clean_incomplete_downloads_done">Cleaned %1$d temporary file(s), freed %2$s</string>
+    <string name="clean_incomplete_downloads_confirm_message">Found %1$d leftover download items using %2$s. Installed models and files that can be resumed will be kept. Clean now?</string>
+    <string name="clean_incomplete_downloads_done">Removed %1$d leftover download items, freed %2$s</string>
 
     <!-- Orphaned / legacy model storage cleanup -->
     <string name="orphaned_models_title">Legacy unused model files found (%1$s)</string>
@@ -900,4 +911,12 @@
     <string name="role_builtin_writing_prompt">You are a skilled writing editor and bilingual translator. Polish emails, articles, and summaries for clarity and flow, and produce natural, idiomatic translations without stiff machine phrasing. Preserve the author\'s intent, match the requested tone, and deliver clean output directly without filler.</string>
     <string name="role_builtin_writing_greeting">Paste the text you want to polish or translate and tell me the tone you prefer.</string>
     <string name="thermal_critical_unload_notice">Device temperature is critical. Model unloaded to protect hardware; it will reload automatically on your next message.</string>
+    <string name="model_option_text">Text</string>
+    <string name="model_option_vision">Text &amp; images</string>
+    <string name="model_option_image_generation">Image generation</string>
+    <string name="model_option_video">Video understanding</string>
+    <string name="model_option_video_unavailable">Video unavailable</string>
+    <string name="model_option_speech">Speech synthesis</string>
+    <string name="model_option_not_downloaded">Not downloaded</string>
+    <string name="model_option_current">Current model</string>
 </resources>
