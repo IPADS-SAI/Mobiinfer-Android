@@ -79,4 +79,20 @@ class ImageResultReseedTest {
         assertNotEquals(direct.seedUsed, redraw.seed)
         assertEquals(0L, direct.seedUsed)
     }
+
+    @Test fun switchingDuringPreparationClosesOnlyThePendingRedraw() {
+        val pending = direct.copy(id = 21, pngPath = null, seedUsed = null, isGenerating = true)
+        val messages = mutableListOf<ChatMessage>(direct, pending)
+        assertTrue(failPendingImage(messages, pending.id, "cancelled"))
+        assertEquals(direct, messages.first())
+        val cancelled = messages.last() as ChatMessage.ImageResult
+        assertFalse(cancelled.isGenerating)
+        assertEquals("cancelled", cancelled.error)
+        assertEquals(1, ConversationStore.messagesJson(messages).length())
+        assertFalse(failPendingImage(messages, direct.id, "late"))
+        assertFalse(failPendingImage(messages, 99, "stale"))
+        assertFalse(failPendingImage(messages, pending.id, "again"))
+        assertEquals(direct, messages.first())
+        assertEquals(cancelled, messages.last())
+    }
 }

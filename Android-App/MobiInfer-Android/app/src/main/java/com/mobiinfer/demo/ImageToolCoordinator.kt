@@ -46,6 +46,15 @@ internal fun ImageRequest.imageResult(id: Long, requestedByModel: Boolean) = Cha
     requestedByModel = requestedByModel,
 )
 
+/** A late cancellation must not replace the original picture or a completed redraw. */
+internal fun failPendingImage(messages: MutableList<ChatMessage>, id: Long, reason: String): Boolean {
+    val index = messages.indexOfFirst { it.id == id }
+    val pending = messages.getOrNull(index) as? ChatMessage.ImageResult ?: return false
+    if (!pending.isGenerating) return false
+    messages[index] = pending.copy(isGenerating = false, error = reason, previewBitmap = null)
+    return true
+}
+
 /** Row IDs can be reused after loading a different conversation or recreating a host. */
 internal class ImageReseedTarget(
     val item: ChatMessage.ImageResult,
@@ -390,6 +399,11 @@ internal class ImageToolCoordinator(
                     beforeAiId = null, isReseed = requestOverride != null,
                 )
             } catch (e: CancellationException) {
+                // Selecting another model during preparation invalidates this
+                // redraw without necessarily leaving its conversation.
+                if (requestOverride != null && canUpdateUi(work)) {
+                    failImageResult(work, resultId, activity.getString(R.string.error_image_generation_cancelled))
+                }
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Image generation failed", e)
@@ -600,12 +614,7 @@ internal class ImageToolCoordinator(
     }
 
     internal fun failImageResult(work: ImageWork, id: Long, reason: String) {
-        if (!canUpdateUi(work)) return
-        val index = messages.indexOfFirst { it.id == id }
-        if (index < 0) return
-        val current = messages[index] as? ChatMessage.ImageResult ?: return
-        // Same as the success path: drop the transient frame reference.
-        messages[index] = current.copy(isGenerating = false, error = reason, previewBitmap = null)
+        if (!canUpdateUi(work) || !failPendingImage(messages, id, reason)) return
         onSubmitMessages(true)
         onPersistConversation()
     }
