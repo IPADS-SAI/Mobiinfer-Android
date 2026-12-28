@@ -50,7 +50,6 @@ object ModelPrefsStore {
     const val KV_PRECISION_Q8_0 = "q8_0"
     const val KV_PRECISION_TQ4_0 = "tq4_0"
     const val KV_CACHE_PREF_FILE = "kv_cache_type.pref"
-    const val KEY_MESSAGE_DIAGNOSTICS_FOOTER_ENABLED = "message_diagnostics_footer_enabled"
     const val KEY_MODEL_SWITCHED = "model_switched"
     const val KEY_ENABLE_THINKING = "enable_thinking"
     const val KEY_SAMPLING_TEMPERATURE = "sampling_temperature"
@@ -698,23 +697,6 @@ object ModelPrefsStore {
         } catch (_: Exception) {
             // Non-fatal: runtime falls back to built-in auto KV precision.
         }
-    }
-
-    /**
-     * Optional expandable per-message diagnostics footer preference (default OFF).
-     * Applies live in ChatAdapter without forcing a model reload.
-     */
-    fun isMessageDiagnosticsFooterEnabled(context: Context): Boolean =
-        isMessageDiagnosticsFooterEnabled(prefs(context))
-
-    internal fun isMessageDiagnosticsFooterEnabled(preferences: SharedPreferences): Boolean =
-        preferences.getBoolean(KEY_MESSAGE_DIAGNOSTICS_FOOTER_ENABLED, false)
-
-    fun setMessageDiagnosticsFooterEnabled(context: Context, enabled: Boolean) =
-        setMessageDiagnosticsFooterEnabled(prefs(context), enabled)
-
-    internal fun setMessageDiagnosticsFooterEnabled(preferences: SharedPreferences, enabled: Boolean) {
-        preferences.edit().putBoolean(KEY_MESSAGE_DIAGNOSTICS_FOOTER_ENABLED, enabled).apply()
     }
 
     /** Returns true once after a load-time setting changed. */

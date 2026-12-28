@@ -228,7 +228,7 @@
         android:alpha="0.72"
         android:visibility="gone" />
 
-    <!-- Optional expandable per-message diagnostics footer (default OFF in Settings) -->
+    <!-- Always-on expandable per-message diagnostics summary (Line 2) -->
     <LinearLayout
         android:id="@+id/layout_diagnostics_footer"
         android:layout_width="match_parent"
@@ -297,6 +297,19 @@
                 app:iconTint="?attr/colorPrimary" />
         </LinearLayout>
     </LinearLayout>
+
+    <TextView
+        android:id="@+id/tv_ai_compaction_badge"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginStart="12dp"
+        android:layout_marginTop="3dp"
+        android:layout_marginEnd="48dp"
+        android:textColor="?attr/colorOnSurfaceVariant"
+        android:textSize="11sp"
+        android:lineSpacingExtra="2dp"
+        android:alpha="0.72"
+        android:visibility="gone" />
 
     <LinearLayout
         android:id="@+id/layout_ai_actions"

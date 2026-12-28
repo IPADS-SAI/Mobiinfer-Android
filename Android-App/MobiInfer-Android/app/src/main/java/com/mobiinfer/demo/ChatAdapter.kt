@@ -102,6 +102,109 @@ class ChatAdapter(
             }
             expandedIds.retainAll(liveIds)
         }
+
+        internal data class AiMetricsLabels(
+            val separator: String = " · ",
+            val formatImageTime: (durationText: String) -> String = { "Image processing $it" },
+            val formatPrefillRate: (tps: Double) -> String = {
+                String.format(java.util.Locale.US, "Prefill %.1f tok/s", it)
+            },
+            val formatDecodeRate: (tps: Double) -> String = {
+                String.format(java.util.Locale.US, "Decode %.1f tok/s", it)
+            },
+            val formatTotal: (durationText: String) -> String = { "Total $it" },
+            val formatLegacyPrefillTokens: (tokens: Int) -> String = { "Prefill: $it tokens" },
+            val formatLegacyDecodeTokens: (tokens: Int) -> String = { "Decode: $it tokens" },
+            val formatLegacyContext: (usedCompact: String, capCompact: String, pct: Int) -> String =
+                { used, cap, pct -> "Context $used / $cap ($pct%)" },
+            val formatCompactionSaved: (savedTokens: Int) -> String =
+                { "✦ Context auto-compacted (~$it tokens saved)" },
+            val formatDuration: (milliseconds: Long) -> String = {
+                String.format(java.util.Locale.US, "%.1fs", it / 1000.0)
+            },
+        )
+
+        internal data class RenderedAiMetrics(
+            val metricsText: String?,
+            val showDiagnosticsFooter: Boolean,
+            val compactionBadgeText: String?,
+        )
+
+        /**
+         * Formats the completed assistant turn's metrics layout:
+         * - Line 1 (`metricsText` first line): speed & total duration only.
+         * - Line 2: always-on expandable diagnostics summary chip (`showDiagnosticsFooter = true`)
+         *   whenever [diagnostics] is present, replacing the legacy verbose token/context line
+         *   so `Context` is never duplicated.
+         * - Legacy persisted fallback (`diagnostics == null`): renders a concise single-line
+         *   `Context X / Y (Z%)` fallback (or legacy token counts when context limit is absent)
+         *   in `metricsText` without showing a blank diagnostics chip.
+         * - Compaction badge: returned separately so it always renders cleanly right below Line 2.
+         */
+        internal fun formatAiMetricsLayout(
+            isGenerating: Boolean,
+            metrics: InferenceMetrics?,
+            diagnostics: MessageDiagnosticsSnapshot?,
+            labels: AiMetricsLabels = AiMetricsLabels(),
+        ): RenderedAiMetrics {
+            if (isGenerating) {
+                return RenderedAiMetrics(
+                    metricsText = null,
+                    showDiagnosticsFooter = false,
+                    compactionBadgeText = null,
+                )
+            }
+            val showDiagnostics = diagnostics != null
+            val compactionBadge = metrics?.contextFoldSavedTokens
+                ?.takeIf { it > 0 }
+                ?.let(labels.formatCompactionSaved)
+            val metricsText = if (metrics != null) {
+                val line1Parts = mutableListOf<String>()
+                metrics.imageProcessingMs?.let {
+                    line1Parts += labels.formatImageTime(labels.formatDuration(it))
+                }
+                metrics.prefillTokensPerSecond?.let {
+                    line1Parts += labels.formatPrefillRate(it)
+                }
+                metrics.decodeTokensPerSecond?.let {
+                    line1Parts += labels.formatDecodeRate(it)
+                }
+                line1Parts += labels.formatTotal(labels.formatDuration(metrics.totalMs))
+
+                val lines = mutableListOf(line1Parts.joinToString(labels.separator))
+                if (!showDiagnostics) {
+                    val ctxUsed = metrics.contextUsedTokens?.takeIf { it > 0 }
+                    val ctxLimit = metrics.contextLimitTokens?.takeIf { it > 0 }
+                    if (ctxUsed != null && ctxLimit != null) {
+                        val pct = MessageDiagnosticsSnapshot.computeContextUsagePercent(ctxUsed, ctxLimit)
+                        lines += labels.formatLegacyContext(
+                            MessageDiagnosticsSnapshot.formatCompactTokens(ctxUsed),
+                            MessageDiagnosticsSnapshot.formatCompactTokens(ctxLimit),
+                            pct,
+                        )
+                    } else {
+                        val legacyTokenParts = mutableListOf<String>()
+                        metrics.prefillTokens?.takeIf { it > 0 }?.let {
+                            legacyTokenParts += labels.formatLegacyPrefillTokens(it)
+                        }
+                        metrics.decodeTokens?.takeIf { it > 0 }?.let {
+                            legacyTokenParts += labels.formatLegacyDecodeTokens(it)
+                        }
+                        if (legacyTokenParts.isNotEmpty()) {
+                            lines += legacyTokenParts.joinToString(labels.separator)
+                        }
+                    }
+                }
+                lines.joinToString("\n")
+            } else {
+                null
+            }
+            return RenderedAiMetrics(
+                metricsText = metricsText,
+                showDiagnosticsFooter = showDiagnostics,
+                compactionBadgeText = compactionBadge,
+            )
+        }
         // Decoded results are cached by path: ListAdapter rebinds every time the
         // list is submitted, and re-decoding a 1-2 MB PNG on the main thread on
         // each pass would stutter while the next image streams in.
@@ -133,7 +236,6 @@ class ChatAdapter(
     private var onCopyResponse: ((String) -> Unit)? = null
     private var onImageErrorClick: ((String) -> Unit)? = null
     private var onImageReseed: ((Long) -> Unit)? = null
-    private var showMessageDiagnostics: Boolean = false
     private val expandedDiagnosticsIds = HashSet<Long>()
 
     private var activeAiHolder: AiMessageViewHolder? = null
@@ -202,22 +304,6 @@ class ChatAdapter(
     /** Draw the same prompt again under a fresh seed, as a new row. */
     fun setOnImageReseed(listener: (Long) -> Unit) {
         onImageReseed = listener
-    }
-
-    /** Live toggle for the optional expandable per-message diagnostics footer. */
-    fun setShowMessageDiagnostics(enabled: Boolean) {
-        if (showMessageDiagnostics == enabled) return
-        showMessageDiagnostics = enabled
-        if (!enabled) {
-            expandedDiagnosticsIds.clear()
-        }
-        val items = currentList
-        for (i in items.indices) {
-            val item = items[i]
-            if (item is ChatMessage.AiMessage && item.diagnostics != null) {
-                notifyItemChanged(i)
-            }
-        }
     }
 
     fun setActiveAiMessage(id: Long) {
@@ -909,6 +995,7 @@ class ChatAdapter(
         private val layoutDiagnosticsDetails: View = itemView.findViewById(R.id.layout_diagnostics_details)
         private val tvDiagnosticsDetails: TextView = itemView.findViewById(R.id.tv_diagnostics_details)
         private val btnCopyDiagnostics: MaterialButton = itemView.findViewById(R.id.btn_copy_diagnostics)
+        private val tvCompactionBadge: TextView = itemView.findViewById(R.id.tv_ai_compaction_badge)
         private val layoutActions: View = itemView.findViewById(R.id.layout_ai_actions)
         private val btnCopyResponse: MaterialButton = itemView.findViewById(R.id.btn_copy_response)
         private val btnCopyCode: MaterialButton = itemView.findViewById(R.id.btn_copy_code)
@@ -968,6 +1055,9 @@ class ChatAdapter(
                 lastExtractedCodeBlocks = emptyList()
                 clearCopyActions()
                 clearDiagnosticsFooter()
+                tvMetrics.visibility = View.GONE
+                tvCompactionBadge.text = ""
+                tvCompactionBadge.visibility = View.GONE
                 return
             }
             tvAiModel.text = modelNameOrNull(itemView).orEmpty()
@@ -1024,52 +1114,46 @@ class ChatAdapter(
                 )
             }
             renderWithThinking(item.text, item.isGenerating)
-            val metrics = item.metrics
-            if (!item.isGenerating && metrics != null) {
-                val ctx = itemView.context
-                val sep = ctx.getString(R.string.metric_separator)
-                val line1Parts = mutableListOf<String>()
-                metrics.imageProcessingMs?.let {
-                    line1Parts += ctx.getString(R.string.metric_image_time, formatDuration(it))
-                }
-                metrics.prefillTokensPerSecond?.let {
-                    line1Parts += ctx.getString(R.string.metric_prefill, it)
-                }
-                metrics.decodeTokensPerSecond?.let {
-                    line1Parts += ctx.getString(R.string.metric_decode, it)
-                }
-                line1Parts += ctx.getString(R.string.metric_total, formatDuration(metrics.totalMs))
-
-                val line2Parts = mutableListOf<String>()
-                metrics.prefillTokens?.takeIf { it > 0 }?.let {
-                    line2Parts += ctx.getString(R.string.metric_prefill_tokens, it)
-                }
-                metrics.decodeTokens?.takeIf { it > 0 }?.let {
-                    line2Parts += ctx.getString(R.string.metric_decode_tokens, it)
-                }
-                val ctxUsed = metrics.contextUsedTokens?.takeIf { it > 0 }
-                val ctxLimit = metrics.contextLimitTokens?.takeIf { it > 0 }
-                if (ctxUsed != null && ctxLimit != null) {
-                    val pct = kotlin.math.round(ctxUsed.toDouble() * 100.0 / ctxLimit.toDouble())
-                        .toInt()
-                        .coerceIn(0, 100)
-                    line2Parts += ctx.getString(R.string.metric_context_usage, ctxUsed, ctxLimit, pct)
-                }
-
-                val line1 = line1Parts.joinToString(sep)
-                val lines = mutableListOf(line1)
-                if (line2Parts.isNotEmpty()) {
-                    lines += line2Parts.joinToString(sep)
-                }
-                metrics.contextFoldSavedTokens?.takeIf { it > 0 }?.let { saved ->
-                    lines += ctx.getString(R.string.metric_context_folded_saved, saved)
-                }
-                tvMetrics.text = lines.joinToString("\n")
+            val ctx = itemView.context
+            val renderedMetrics = formatAiMetricsLayout(
+                isGenerating = item.isGenerating,
+                metrics = item.metrics,
+                diagnostics = item.diagnostics,
+                labels = AiMetricsLabels(
+                    separator = ctx.getString(R.string.metric_separator),
+                    formatImageTime = { dur -> ctx.getString(R.string.metric_image_time, dur) },
+                    formatPrefillRate = { tps -> ctx.getString(R.string.metric_prefill, tps) },
+                    formatDecodeRate = { tps -> ctx.getString(R.string.metric_decode, tps) },
+                    formatTotal = { dur -> ctx.getString(R.string.metric_total, dur) },
+                    formatLegacyPrefillTokens = { tok -> ctx.getString(R.string.metric_prefill_tokens, tok) },
+                    formatLegacyDecodeTokens = { tok -> ctx.getString(R.string.metric_decode_tokens, tok) },
+                    formatLegacyContext = { used, cap, pct ->
+                        ctx.getString(R.string.diag_footer_context, used, cap, pct)
+                    },
+                    formatCompactionSaved = { saved ->
+                        ctx.getString(R.string.metric_context_folded_saved, saved)
+                    },
+                    formatDuration = ::formatDuration,
+                ),
+            )
+            if (renderedMetrics.metricsText != null) {
+                tvMetrics.text = renderedMetrics.metricsText
                 tvMetrics.visibility = View.VISIBLE
             } else {
                 tvMetrics.visibility = View.GONE
             }
-            bindDiagnosticsFooter(item)
+            if (renderedMetrics.showDiagnosticsFooter) {
+                bindDiagnosticsFooter(item)
+            } else {
+                clearDiagnosticsFooter()
+            }
+            if (renderedMetrics.compactionBadgeText != null) {
+                tvCompactionBadge.text = renderedMetrics.compactionBadgeText
+                tvCompactionBadge.visibility = View.VISIBLE
+            } else {
+                tvCompactionBadge.text = ""
+                tvCompactionBadge.visibility = View.GONE
+            }
             btnStop.visibility = if (item.isGenerating && !item.isLoadingPlaceholder) View.VISIBLE else View.GONE
             btnStop.setOnClickListener {
                 onStopClick?.invoke()
@@ -1099,6 +1183,9 @@ class ChatAdapter(
             lastExtractedCodeBlocks = emptyList()
             clearCopyActions()
             clearDiagnosticsFooter()
+            tvMetrics.visibility = View.GONE
+            tvCompactionBadge.text = ""
+            tvCompactionBadge.visibility = View.GONE
             tvText.text = ""
             tvText.visibility = View.VISIBLE
             prefillStatus.visibility = View.VISIBLE
@@ -1147,6 +1234,9 @@ class ChatAdapter(
             tvPrefillStatus.alpha = 1f
             clearCopyActions()
             clearDiagnosticsFooter()
+            tvMetrics.visibility = View.GONE
+            tvCompactionBadge.text = ""
+            tvCompactionBadge.visibility = View.GONE
             if (lastRenderedWithTables) {
                 unscheduleTableRows(tvText)
             }
@@ -1321,7 +1411,7 @@ class ChatAdapter(
 
         private fun bindDiagnosticsFooter(item: ChatMessage.AiMessage) {
             val diag = item.diagnostics
-            if (!showMessageDiagnostics || item.isGenerating || diag == null) {
+            if (item.isGenerating || diag == null) {
                 clearDiagnosticsFooter()
                 return
             }
