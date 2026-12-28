@@ -713,6 +713,65 @@ common_chat_templates_ptr common_chat_templates_init(const struct llama_model * 
                            "{%- if false %}");
     }
 
+    // Compatibility patch for legacy GGUF-embedded MiniCPM5 XML tool templates
+    // that omit `has_tool_sep`, use loop-scoped `processed_content`, call
+    // `args_dict.items()` without a mapping guard, or reject `<tool_response ...>`
+    // tags carrying XML attributes.
+    const auto patch_legacy_minicpm5_template = [](std::string & tmpl_src) {
+        if (tmpl_src.find("<function name=\"") == std::string::npos ||
+            tmpl_src.find("<param name=\"") == std::string::npos ||
+            tmpl_src.find("has_tool_sep") == std::string::npos ||
+            tmpl_src.find("set has_tool_sep") != std::string::npos) {
+            return;
+        }
+        string_replace_all(
+            tmpl_src,
+            "not(message.content.startswith('<tool_response>') and message.content.endswith('</tool_response>'))",
+            "not(message.content.lstrip().startswith('<tool_response') and '</tool_response>' in message.content)");
+        string_replace_all(
+            tmpl_src,
+            "{%- if message.tool_calls %}",
+            "{%- set has_tool_sep = '<tool_sep>' in content %}\n        {%- if message.tool_calls and has_tool_sep %}");
+        string_replace_all(
+            tmpl_src,
+            "{%- set processed_content = content_parts[0] %}",
+            "{%- set tc_ns = namespace(processed_content=content_parts[0]) %}");
+        string_replace_all(
+            tmpl_src,
+            "{%- set processed_content = processed_content + ",
+            "{%- set tc_ns.processed_content = tc_ns.processed_content + ");
+        string_replace_all(
+            tmpl_src,
+            "{%- set content = processed_content %}",
+            "{%- set content = tc_ns.processed_content %}");
+
+        const std::string for_needle = "{%- for param_name, param_value in args_dict.items() %}";
+        const std::string endfor_needle = "{%- endfor %}";
+        size_t pos = 0;
+        while ((pos = tmpl_src.find(for_needle, pos)) != std::string::npos) {
+            const std::string open_guard = "{%- if args_dict is mapping %}";
+            const bool already_guarded =
+                pos >= open_guard.size() &&
+                tmpl_src.compare(pos - open_guard.size(), open_guard.size(), open_guard) == 0;
+            if (!already_guarded) {
+                tmpl_src.insert(pos, open_guard);
+                pos += open_guard.size();
+            }
+            pos += for_needle.size();
+            const size_t end_pos = tmpl_src.find(endfor_needle, pos);
+            if (end_pos == std::string::npos) {
+                break;
+            }
+            const std::string close_guard =
+                "{%- elif args_dict is string %}{{- args_dict }}"
+                "{%- else %}{{- args_dict | tojson(ensure_ascii=False) }}{%- endif %}";
+            tmpl_src.insert(end_pos + endfor_needle.size(), close_guard);
+            pos = end_pos + endfor_needle.size() + close_guard.size();
+        }
+    };
+    patch_legacy_minicpm5_template(default_template_src);
+    patch_legacy_minicpm5_template(template_tool_use_src);
+
     std::string token_bos = bos_token_override;
     std::string token_eos = eos_token_override;
     bool        add_bos   = false;

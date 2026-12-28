@@ -126,6 +126,7 @@ public:
     void resetLocalApiTelemetry();
     void stopLocalApi();
     const std::string & backendCode() const;
+    std::string chatTemplate() const;
     std::string lastError() const;
     void setThinking(bool enabled);
     void setSamplingTemperature(float temp);
