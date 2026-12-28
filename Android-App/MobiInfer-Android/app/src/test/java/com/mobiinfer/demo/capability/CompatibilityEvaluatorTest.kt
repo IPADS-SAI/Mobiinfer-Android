@@ -124,6 +124,7 @@ class CompatibilityEvaluatorTest {
             CapabilitySmokeOps.VULKAN_RMS_NORM_F32_64,
             CapabilitySmokeOps.VULKAN_MUL_MAT_VEC_Q4_K_256,
         ),
+        apiVersion = 1,
         extensionCount = 160,
     )
 
@@ -811,6 +812,7 @@ class CompatibilityEvaluatorTest {
                 CapabilityBackend.VULKAN to BackendProbeSnapshot(
                     status = BackendProbeStatus.READY,
                     smokeOps = setOf(CapabilitySmokeOps.VULKAN_RMS_NORM_F32_64),
+                    apiVersion = 1,
                     failedOps = setOf(CapabilitySmokeOps.VULKAN_MUL_MAT_VEC_Q4_K_256),
                 ),
             ),
@@ -1161,6 +1163,7 @@ class CompatibilityEvaluatorTest {
                         "status" to "READY",
                         "raw_arch" to 81,
                         "selected_skel" to 81,
+                        "n_hvx" to 6,
                         "capabilities_mask" to HexagonCapabilities.ALL_CURRENT,
                         "smoke_ops" to listOf(CapabilitySmokeOps.HEXAGON_ADD_F32_64X64),
                     ),

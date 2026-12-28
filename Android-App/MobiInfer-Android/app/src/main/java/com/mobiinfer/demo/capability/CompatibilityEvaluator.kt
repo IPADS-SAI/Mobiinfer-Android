@@ -26,6 +26,10 @@ enum class CompatibilityReasonCode {
     UNSUPPORTED_ABI,
     NO_CANDIDATE_BACKEND,
     UNSUPPORTED_BACKEND,
+    BACKEND_DISABLED,
+    BACKEND_TEMPORARILY_UNAVAILABLE,
+    IMAGE_SKEL_MISSING,
+    WEIGHT_VARIANT_MISMATCH,
     HEXAGON_NOT_PRESENT,
     HEXAGON_UNSUPPORTED,
     HEXAGON_PROBE_FAILED,
@@ -148,6 +152,7 @@ object CompatibilityEvaluator {
         val checks = candidates.map { backend -> evaluateBackend(profile, spec, liveContext, backend) }
         val priorFailureReasons = LinkedHashSet<CompatibilityReasonCode>()
         var preferredWasQuarantined = false
+        var pending = false
 
         for (check in checks) {
             when (check) {
@@ -159,20 +164,16 @@ object CompatibilityEvaluator {
                 }
 
                 is BackendCheck.Pending -> {
-                    val reasons = LinkedHashSet<CompatibilityReasonCode>()
-                    reasons.addAll(priorFailureReasons)
-                    reasons.addAll(check.reasons)
-                    return CompatibilityVerdict(
-                        status = CompatibilityStatus.PENDING,
-                        selectedBackend = null,
-                        hardBlocked = false,
-                        overrideAllowed = false,
-                        reasonCodes = reasons.toList(),
-                        safeMaxContextTokens = null,
-                    )
+                    pending = true
+                    priorFailureReasons.addAll(check.reasons)
                 }
 
                 is BackendCheck.Eligible -> {
+                    // An independently admitted GPU remains usable while HTP is pending.
+                    // An implicit CPU fallback must still wait for registry selection.
+                    if (pending && check.backend == CapabilityBackend.CPU &&
+                        check.backend !in spec.preferredBackends && liveContext.userPreferredBackend != check.backend
+                    ) continue
                     return finalizeEligibleVerdict(
                         profile = profile,
                         spec = spec,
@@ -183,6 +184,21 @@ object CompatibilityEvaluator {
                     )
                 }
             }
+        }
+
+        // A failed probe or a process-scoped quarantine proves nothing about a later startup.
+        if (pending || priorFailureReasons.any {
+                it == CompatibilityReasonCode.HEXAGON_PROBE_FAILED ||
+                    it == CompatibilityReasonCode.VULKAN_PROBE_FAILED ||
+                    it == CompatibilityReasonCode.BACKEND_QUARANTINED
+            }
+        ) {
+            return CompatibilityVerdict(
+                status = CompatibilityStatus.PENDING,
+                hardBlocked = false,
+                overrideAllowed = false,
+                reasonCodes = priorFailureReasons.toList(),
+            )
         }
 
         // 3. Every candidate backend is explicitly ineligible -> hard block.
@@ -351,11 +367,13 @@ object CompatibilityEvaluator {
             )
         }
 
-        val effectiveArch = if (probe.rawArch > 0) {
-            minOf(probe.rawArch, probe.selectedSkel)
-        } else {
-            probe.selectedSkel
+        if (!profile.hasVerifiedHexagon(probe)) {
+            return BackendCheck.Pending(
+                CapabilityBackend.HEXAGON, listOf(CompatibilityReasonCode.BACKEND_PROBE_PENDING),
+            )
         }
+
+        val effectiveArch = probe.selectedSkel
 
         val failures = ArrayList<CompatibilityReasonCode>()
         if (spec.minHexagonArch != null && effectiveArch < spec.minHexagonArch) {
@@ -455,6 +473,13 @@ object CompatibilityEvaluator {
                     return BackendCheck.Pending(
                         CapabilityBackend.VULKAN,
                         listOf(CompatibilityReasonCode.VULKAN_SMOKE_OP_UNVERIFIED),
+                    )
+                }
+                if (profile.source != "PROBED" || profile.status != BackendProbeStatus.READY ||
+                    probe.apiVersion <= 0L || probe.reasonCode.isNotEmpty()
+                ) {
+                    return BackendCheck.Pending(
+                        CapabilityBackend.VULKAN, listOf(CompatibilityReasonCode.BACKEND_PROBE_PENDING),
                     )
                 }
                 BackendCheck.Eligible(CapabilityBackend.VULKAN)

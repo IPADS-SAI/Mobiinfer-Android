@@ -1,6 +1,9 @@
 package com.mobiinfer.demo.capability
 
+import com.mobiinfer.demo.CapabilityProbePolicy
+import com.mobiinfer.demo.HexagonArch
 import com.mobiinfer.demo.RamTier
+import com.mobiinfer.demo.VmemTier
 import java.util.Locale
 
 /**
@@ -112,8 +115,8 @@ object HexagonCapabilities {
     const val ALL_CURRENT: Long =
         Q3K_COMPACT or ROWNORM or Q4_DSP_BOUNDARY or Q4_BOUNDARY_STEPS or MOE_MAP_SLOTS or RESIDUAL_PROJ
 
-    const val MIN_SUPPORTED_ARCH: Int = 73
-    const val MAX_KNOWN_SHIPPED_ARCH: Int = 85
+    const val MIN_SUPPORTED_ARCH: Int = VmemTier.MIN_SUPPORTED_HEXAGON_ARCH
+    val MAX_KNOWN_SHIPPED_ARCH: Int = HexagonArch.entries.maxOf { it.version }
 }
 
 /**
@@ -212,46 +215,25 @@ data class DeviceCapabilitySnapshot(
             osFlavor.equals("HYPEROS", ignoreCase = true) ||
             (dmabufHardCapMib != null && dmabufHardCapMib in 1..HYPEROS_DMABUF_RISK_CEILING_MIB)
 
+    internal fun hasVerifiedHexagon(probe: BackendProbeSnapshot): Boolean =
+        source == "PROBED" && status == BackendProbeStatus.READY && probe.status == BackendProbeStatus.READY &&
+            probe.reasonCode.isEmpty() && probe.failedOps.isEmpty() &&
+            CapabilityProbePolicy.readyHtp(probe.rawArch, probe.selectedSkel, shippedSkels, probe.nHvx, probe.smokeOps)
+
     /**
      * Resolves the effective Hexagon VMEM tier without ever promoting an
      * unsupported architecture upward.
      */
     fun effectiveVmemTier(): CapabilityVmemTier {
-        if (vmemTier != CapabilityVmemTier.UNKNOWN) return vmemTier
         val hexagon = backends[CapabilityBackend.HEXAGON] ?: return CapabilityVmemTier.UNKNOWN
-        if (hexagon.vmemTier != CapabilityVmemTier.UNKNOWN) return hexagon.vmemTier
-        if (hexagon.rawArch < 0 || hexagon.rawArch in 1 until HexagonCapabilities.MIN_SUPPORTED_ARCH) {
-            return CapabilityVmemTier.NONE
+        if (hexagon.status == BackendProbeStatus.UNKNOWN || hexagon.status == BackendProbeStatus.PENDING) {
+            return CapabilityVmemTier.UNKNOWN
         }
-        return when (hexagon.status) {
-            BackendProbeStatus.NOT_PRESENT,
-            BackendProbeStatus.UNSUPPORTED,
-            BackendProbeStatus.FAILED,
-            -> CapabilityVmemTier.NONE
-
-            BackendProbeStatus.READY -> {
-                if (hexagon.selectedSkel < HexagonCapabilities.MIN_SUPPORTED_ARCH) {
-                    CapabilityVmemTier.NONE
-                } else if (hexagon.rawArch > 0 && hexagon.selectedSkel > hexagon.rawArch) {
-                    CapabilityVmemTier.NONE
-                } else {
-                    val effectiveArch = if (hexagon.rawArch > 0) {
-                        minOf(hexagon.rawArch, hexagon.selectedSkel)
-                    } else {
-                        hexagon.selectedSkel
-                    }
-                    when {
-                        effectiveArch >= 81 && ramTier >= RamTier.RAM_16G -> CapabilityVmemTier.HIGH
-                        effectiveArch >= 79 -> CapabilityVmemTier.STANDARD
-                        else -> CapabilityVmemTier.CONSTRAINED
-                    }
-                }
-            }
-
-            BackendProbeStatus.UNKNOWN,
-            BackendProbeStatus.PENDING,
-            -> CapabilityVmemTier.UNKNOWN
-        }
+        if (!hasVerifiedHexagon(hexagon)) return CapabilityVmemTier.NONE
+        val computed = VmemTier.resolve(hexagon.selectedSkel, ramTier, hyperOsDmaBufCapped = isHyperOsDmabufRiskDevice)
+        // Declared limits can only lower the shared runtime policy. UNKNOWN is never a numeric cap.
+        val tier = CapabilityVmemTier.fromWire(computed.name)
+        return listOf(tier, vmemTier, hexagon.vmemTier).filterNot { it == CapabilityVmemTier.UNKNOWN }.min()
     }
 
     companion object {
