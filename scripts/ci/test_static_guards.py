@@ -306,6 +306,8 @@ class RepoInvariantTests(unittest.TestCase):
                 "if (arch == 73) return HexagonHtpArch::V73;\n"
                 "const int selected = is_sm8735 ? 73 : 0;\n"
                 "const int fallback = raw_arch < 73 ? 0 : raw_arch;\n"
+                "if (opt_arch < 73) { return 0; }\n"
+                "if (opt_arch == 73) return HexagonHtpArch::V73;\n"
             )
             _write(root, "src/hexagon-good.cpp", good)
             self.assertEqual(guards.check_no_hexagon_arch_upward_clamp(root), [])
@@ -328,6 +330,32 @@ class RepoInvariantTests(unittest.TestCase):
                 len([hit for hit in hits if hit.rule == "no_hexagon_arch_upward_clamp"]),
                 4,
             )
+
+    def test_hexagon_guard_handles_multiline_mappings_and_patched_probe_failures(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write(root, "src/hexagon_arch.h",
+                   'if (contains_soc_token(soc, "SM8475") ||\n'
+                   '    contains_soc_token(soc, "SM8450")) {\n'
+                   '    return HexagonHtpArch::V73;\n}\n')
+            _write(root, "patches/sdcpp/legacy.patch",
+                   ' int err = htpdrv_get_arch(CDSP_DOMAIN_ID, &opt_arch);\n'
+                   ' if (err != 0) {\n'
+                   '-    opt_arch = 0;\n'
+                   '+    opt_arch = 73;\n'
+                   ' }\n')
+            _write(root, "patches/sdcpp/fixed.patch",
+                   ' if (opt_arch < 73) {\n'
+                   '-    opt_arch = 73;\n'
+                   '+    opt_ndev = 0;\n'
+                   '+    return;\n'
+                   ' }\n')
+            _write(root, "src/low.cpp", 'if (opt_arch < 73) {\n    opt_arch = 73;\n}\n')
+            _write(root, "src/legacy.kt", 'SocSpec("SM8350", HexagonArch.V73)\n')
+            hits = guards.check_no_hexagon_arch_upward_clamp(root)
+            self.assertCountEqual([hit.location for hit in hits], [
+                "src/hexagon_arch.h:3", "patches/sdcpp/legacy.patch:4", "src/low.cpp:2", "src/legacy.kt:1",
+            ])
 
     def test_build_gradle_missing_legacy_packaging_fails(self) -> None:
         with tempfile.TemporaryDirectory() as td:

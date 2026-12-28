@@ -53,8 +53,9 @@ enum class HexagonArch(val version: Int, val skelTag: String) {
             SocSpec("SM8450", null, "Snapdragon 8 Gen 1", unsupportedArch = 69),
         )
 
+        private val HTP_BACKEND_PREFIX = Regex("""^(?:Hexagon|HTP[0-9]*)\b""", RegexOption.IGNORE_CASE)
         private val BACKEND_DESC_ARCH_REGEX =
-            Regex("(?<![A-Z0-9])v([0-9]+)(?![0-9])", RegexOption.IGNORE_CASE)
+            Regex("(?<![A-Z0-9])v([0-9]+)(?![A-Z0-9])", RegexOption.IGNORE_CASE)
 
         fun fromArchVersion(version: Int): HexagonArch? =
             entries.firstOrNull { it.version == version }
@@ -63,15 +64,19 @@ enum class HexagonArch(val version: Int, val skelTag: String) {
          * Extracts the hardware-probed HTP arch from a native backend description
          * string such as `"Hexagon NPU (v81)"`, `"HTP0 (v81)"`, or `"v79"`.
          */
-        fun fromBackendDescription(desc: String): HexagonArch? {
-            if (desc.isBlank()) return null
-            val match = BACKEND_DESC_ARCH_REGEX.find(desc) ?: return null
-            val ver = match.groupValues[1].toIntOrNull() ?: return null
-            return fromArchVersion(ver)
-        }
+        fun fromBackendDescription(desc: String): HexagonArch? =
+            archVersionFromBackendDescription(desc)?.let(::fromArchVersion)
 
-        internal fun archVersionFromBackendDescription(desc: String): Int? =
-            BACKEND_DESC_ARCH_REGEX.find(desc)?.groupValues?.get(1)?.toIntOrNull()
+        internal fun archVersionFromBackendDescription(desc: String): Int? {
+            val text = desc.trim()
+            // A Vulkan driver or CPU version is not a DSP revision.
+            val match = if (HTP_BACKEND_PREFIX.containsMatchIn(text)) {
+                BACKEND_DESC_ARCH_REGEX.find(text)
+            } else {
+                BACKEND_DESC_ARCH_REGEX.matchEntire(text)
+            }
+            return match?.groupValues?.get(1)?.toIntOrNull()?.takeIf { it > 0 }
+        }
 
         /**
          * Resolves the Hexagon HTP arch from an Android SoC model string
@@ -86,11 +91,8 @@ enum class HexagonArch(val version: Int, val skelTag: String) {
          * [backendDescription] when present and falling back to [socModel].
          */
         fun resolve(backendDescription: String? = null, socModel: String = ""): HexagonArch? {
-            val description = backendDescription.orEmpty()
-            if (BACKEND_DESC_ARCH_REGEX.containsMatchIn(description)) {
-                return fromBackendDescription(description)
-            }
-            return fromSocModel(socModel)
+            val probed = archVersionFromBackendDescription(backendDescription.orEmpty())
+            return if (probed != null) fromArchVersion(probed) else fromSocModel(socModel)
         }
 
         /**

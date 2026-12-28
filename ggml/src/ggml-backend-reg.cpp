@@ -122,7 +122,7 @@ static bool ggml_backend_name_is_vulkan(const char * name) {
 }
 
 static bool ggml_backend_path_is_vulkan(const fs::path & path) {
-    std::string filename = path.filename().string();
+    std::string filename = path_str(path.filename());
     std::transform(filename.begin(), filename.end(), filename.begin(), [](unsigned char c) {
         return static_cast<char>(std::tolower(c));
     });
@@ -133,8 +133,12 @@ static bool ggml_backend_path_is_vulkan(const fs::path & path) {
         return filename.size() >= suffix_size &&
                filename.compare(filename.size() - suffix_size, suffix_size, suffix) == 0;
     };
-    const bool supported_extension = has_suffix(".so") || has_suffix(".dll") || has_suffix(".dylib");
-    return named_vulkan && supported_extension;
+    // An explicit GGML_BACKEND_PATH may name the versioned ELF object
+    // directly (libggml-vulkan.so.1), bypassing the unversioned symlink.
+    const auto version = filename.rfind(".so.");
+    const bool versioned_so = version != std::string::npos && version + 4 < filename.size() &&
+                              filename.find_first_not_of("0123456789.", version + 4) == std::string::npos;
+    return named_vulkan && (has_suffix(".so") || versioned_so || has_suffix(".dll") || has_suffix(".dylib"));
 }
 
 struct ggml_backend_reg_entry {
@@ -248,7 +252,7 @@ struct ggml_backend_registry {
     }
 
     ggml_backend_reg_t load_backend(const fs::path & path, bool silent) {
-        if (ggml_backend_path_is_vulkan(path) && ggml_backend_vulkan_disabled()) {
+        if (ggml_backend_vulkan_disabled() && ggml_backend_path_is_vulkan(path)) {
             if (!silent) {
                 GGML_LOG_INFO("%s: Vulkan backend disabled by GGML_DISABLE_VULKAN environment variable\n", __func__);
             }
@@ -514,7 +518,7 @@ static fs::path backend_filename_extension() {
 }
 
 static ggml_backend_reg_t ggml_backend_load_best(const char * name, bool silent, const char * user_search_path) {
-    if (ggml_backend_name_is_vulkan(name) && ggml_backend_vulkan_disabled()) {
+    if (ggml_backend_vulkan_disabled() && ggml_backend_name_is_vulkan(name)) {
         if (!silent) {
             GGML_LOG_INFO("%s: Vulkan backend disabled by GGML_DISABLE_VULKAN environment variable\n", __func__);
         }

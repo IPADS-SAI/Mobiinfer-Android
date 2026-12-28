@@ -200,12 +200,19 @@ object ModelPrefsStore {
         } else {
             ""
         }
-        if (buildValue.isNotEmpty()) return buildValue
-        return runCatching {
-            val type = Class.forName("android.os.SystemProperties")
-            type.getMethod("get", String::class.java)
-                .invoke(null, "ro.soc.model") as? String
-        }.getOrNull().orEmpty().trim()
+        return resolveSocModel(buildValue) {
+            runCatching {
+                val type = Class.forName("android.os.SystemProperties")
+                type.getMethod("get", String::class.java)
+                    .invoke(null, "ro.soc.model") as? String
+            }.getOrNull()
+        }
+    }
+
+    internal fun resolveSocModel(buildValue: String?, readProperty: () -> String?): String {
+        // Android reports Build.UNKNOWN when the public property is unavailable.
+        fun normalized(value: String?) = value.orEmpty().trim().takeUnless { it.equals("unknown", ignoreCase = true) }.orEmpty()
+        return normalized(buildValue).ifBlank { normalized(readProperty()) }
     }
 
     internal fun detectLegacySnapdragonChip(

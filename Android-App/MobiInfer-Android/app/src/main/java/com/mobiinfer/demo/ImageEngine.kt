@@ -70,7 +70,9 @@ internal fun imageNativeUnsupportedDeviceReason(
         return "Image generation requires Android 10 (API 29) or newer"
     }
     val probedArch = HexagonArch.archVersionFromBackendDescription(backendDescription)
-    val unsupportedArch = probedArch?.takeIf { it in 68 until 73 }
+    // A backend may describe its selected Skel. A known legacy SoC must
+    // still block loading if that description contradicts the device.
+    val unsupportedArch = probedArch?.takeIf { it < HexagonArch.V73.version }
         ?: HexagonArch.knownUnsupportedSocArch(socModel)
     return unsupportedArch?.let {
         "Image generation requires Hexagon v73 or newer, but this device reports Hexagon v$it"
@@ -89,10 +91,7 @@ internal inline fun imageNativeInitWithDeviceGate(
 ): ImageState = imageNativeInitWithCpuGate(
     unavailable = unavailable,
     preLoadCpuUnsupportedReason = {
-        imageNativeUnsupportedDeviceReason(sdkInt, socModel, backendDescription)?.let {
-            throw UnsupportedOperationException(it)
-        }
-        preLoadCpuUnsupportedReason()
+        imageNativeUnsupportedDeviceReason(sdkInt, socModel, backendDescription) ?: preLoadCpuUnsupportedReason()
     },
     loadLibrary = loadLibrary,
     nativeCpuUnsupportedReason = nativeCpuUnsupportedReason,
@@ -510,10 +509,12 @@ class ImageEngine private constructor(
         } else {
             val appCtx = requireNotNull(context)
             imageScope.launch {
+                val soc = LlamaEngine.deviceSocModel
+                val backend = LlamaEngine.getActiveBackendDescription()
                 val result = imageNativeInitWithDeviceGate(
                     sdkInt = Build.VERSION.SDK_INT,
-                    socModel = LlamaEngine.deviceSocModel,
-                    backendDescription = LlamaEngine.getActiveBackendDescription(),
+                    socModel = soc,
+                    backendDescription = backend,
                     unavailable = { appCtx.getString(R.string.imagegen_native_unavailable) },
                     preLoadCpuUnsupportedReason = {
                         check(_state.value is ImageState.Uninitialized)
@@ -532,7 +533,7 @@ class ImageEngine private constructor(
                     },
                     nativeCpuUnsupportedReason = { nativeCheckCpuSupport() },
                     configureRuntime = {
-                        val (hexArch, archReason) = hexagonArchForDevice()
+                        val (hexArch, archReason) = hexagonArchForDevice(soc, backend)
                         resolvedHexagonArch = hexArch
                         hexagonArchReason = archReason
                         // Configure runtime log path and idempotently merge ADSP_LIBRARY_PATH
@@ -657,9 +658,7 @@ class ImageEngine private constructor(
 
     // Resolves which DSP skel imagegen's stable-diffusion.cpp backend should
     // load, or null to let it auto-detect via htpdrv_get_arch().
-    private fun hexagonArchForDevice(): Pair<String?, String> {
-        val soc = LlamaEngine.deviceSocModel
-        val backendDesc = LlamaEngine.getActiveBackendDescription()
+    private fun hexagonArchForDevice(soc: String, backendDesc: String): Pair<String?, String> {
         val availableSkels = discoverShippedImageSkels()
         val result = resolveHexagonArch(soc, availableSkels, backendDesc)
         CriticalLog.log("imagegen", result.second)
