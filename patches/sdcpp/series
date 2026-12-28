@@ -17,3 +17,4 @@
 101-hexagon-unsupported-revision.patch
 102-sdcpp-android-arm64-physical-cores.patch
 103-hexagon-fa-tail-mask-and-exp-const.patch
+104-hexagon-qk-norm-dma64.patch
