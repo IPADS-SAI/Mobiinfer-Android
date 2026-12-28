@@ -133,6 +133,25 @@ inline size_t pool_pressure_full_bytes(int32_t pool_chunks_eff, int32_t base_tot
     return full_bytes;
 }
 
+/// Use the same cost for the watermarks and the actual mapping. Older
+/// ungrouped layouts only provide the average chunk size.
+template <typename Group>
+inline size_t pool_group_chunk_bytes(const Group & group, size_t fallback_bytes) {
+    return group.chunk_bytes > 0 ? group.chunk_bytes : fallback_bytes;
+}
+
+/// A rounded, per-layout partition need not have the base layers' mean
+/// chunk size. Snapshot the current targets, independently of live entries.
+template <typename Group>
+inline size_t pool_group_pressure_full_bytes(size_t base_bytes, const std::vector<Group> & groups,
+                                             size_t fallback_bytes) {
+    size_t full = base_bytes;
+    for (const auto & group : groups) {
+        full += (size_t) group.target * pool_group_chunk_bytes(group, fallback_bytes);
+    }
+    return full;
+}
+
 /// Physical pool pressure action (explicit LLAMA_MOE_CHUNK_POOL_CHUNKS>0).
 /// The pager's `resident` only counts logical bindings, so a freshly-created
 /// explicit pool has resident == base_total while every growth backing is
@@ -292,27 +311,30 @@ inline std::vector<int32_t> partition_chunk_pool_targets(
 /// Compares fill ratios `alive / target` using exact cross-multiplication
 /// (`a.alive * b.target < b.alive * a.target`), tie-breaking by largest deficit
 /// `(target - alive)` then smallest group id. Returns -1 if all groups are full.
-inline int32_t select_pool_group_for_restore(
-        const std::vector<int32_t> & group_alive,
-        const std::vector<int32_t> & group_target) {
+template <typename Alive, typename Target>
+inline int32_t select_pool_group_for_restore(size_t count, Alive alive, Target target) {
     int32_t best = -1;
-    const size_t G = std::min(group_alive.size(), group_target.size());
-    for (size_t g = 0; g < G; ++g) {
-        if (group_target[g] <= 0 || group_alive[g] >= group_target[g]) continue;
+    for (size_t g = 0; g < count; ++g) {
+        if (target(g) <= 0 || alive(g) >= target(g)) continue;
         if (best < 0) {
             best = (int32_t) g;
             continue;
         }
-        const int64_t lhs = (int64_t) group_alive[g] * group_target[(size_t) best];
-        const int64_t rhs = (int64_t) group_alive[(size_t) best] * group_target[g];
-        if (lhs != rhs) {
-            if (lhs < rhs) best = (int32_t) g;
-        } else {
-            const int32_t def_g = group_target[g] - group_alive[g];
-            const int32_t def_b = group_target[(size_t) best] - group_alive[(size_t) best];
-            if (def_g > def_b) best = (int32_t) g;
+        const size_t b = (size_t) best;
+        const int64_t lhs = (int64_t) alive(g) * target(b);
+        const int64_t rhs = (int64_t) alive(b) * target(g);
+        if (lhs < rhs || (lhs == rhs && target(g) - alive(g) > target(b) - alive(b))) {
+            best = (int32_t) g;
         }
     }
     return best;
+}
+
+inline int32_t select_pool_group_for_restore(
+        const std::vector<int32_t> & group_alive,
+        const std::vector<int32_t> & group_target) {
+    return select_pool_group_for_restore(std::min(group_alive.size(), group_target.size()),
+            [&](size_t g) { return group_alive[g]; },
+            [&](size_t g) { return group_target[g]; });
 }
 } // namespace llama_moe
