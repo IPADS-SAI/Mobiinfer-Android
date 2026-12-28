@@ -7,11 +7,18 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 import java.io.IOException
 
 class ConversationReplayTest {
+    @get:Rule val folder = TemporaryFolder()
+
+    private val version = ConversationStore.FileVersion(1, 2, 300, 4, 5, 6, 7)
     private val history = listOf(
         ChatMessage.UserMessage(1, "same question"),
         ChatMessage.AiMessage(2, "previous answer"),
@@ -34,7 +41,11 @@ class ConversationReplayTest {
         val visible = mutableListOf<ChatMessage>(ChatMessage.WelcomeCard())
         var hidden = rows
         val bridge = ServerFirstChatBridge().apply { setSystemPrompt("system") }
-        val replay = ConversationReplay({ id }, { token }, visible, { hidden }) { saved }
+        var candidate: ConversationStore.DisplayLoad? = null
+        val replay = ConversationReplay({ id }, { token }, visible, { hidden }) { _, loaded ->
+            candidate = loaded
+            loaded?.rows ?: saved
+        }
         var resets = 0
 
         fun prepare(textOnly: Boolean) {
@@ -58,6 +69,70 @@ class ConversationReplayTest {
             bridge.commitTurn(user, "new answer")
             return (LocalServerChatClient.MinimalJson.parse(body) as Map<*, *>)["messages"] as List<*>
         }
+    }
+
+    @Test
+    fun completeUnchangedRowsCanBeReusedOnceAcrossAModelSwitch() = runBlocking {
+        val chat = Chat(history)
+        val loaded = ConversationStore.DisplayLoad(history.toMutableList(), version)
+        chat.replay.rememberLoaded(loaded)
+        chat.replay.clear(keepLoaded = true)
+        val target = checkNotNull(chat.replay.capture())
+        chat.visible += pending
+        chat.visible += ChatMessage.AiMessage(4, "", isLoadingPlaceholder = true)
+        repeat(2) { attempt ->
+            chat.replay.restore(target, pending.id) { turns ->
+                assertEquals(listOf("same question", "previous answer"), turns.map { it.text })
+            }
+            if (attempt == 0) assertSame(loaded, chat.candidate) else assertNull(chat.candidate)
+        }
+    }
+
+    @Test
+    fun aDifferentOwnerOrChangedRowsForceTheSerialRead() = runBlocking {
+        val changes = listOf<Chat.() -> Unit>(
+            { id = "b" },
+            { token++ },
+            { replay.clear() },
+            { hidden = hidden.dropLast(1) },
+            { hidden = listOf(ChatMessage.UserMessage(1, "edited"), history.last()) },
+            { hidden = hidden.reversed() },
+            { visible += ChatMessage.ImageResult(5, "late", null, null, requestedByModel = true) },
+        )
+        for (change in changes) {
+            val chat = Chat(history)
+            chat.replay.rememberLoaded(ConversationStore.DisplayLoad(history.toMutableList(), version))
+            chat.change()
+            chat.saved = listOf(ChatMessage.UserMessage(9, "new checkpoint"), history.last())
+            val target = checkNotNull(chat.replay.capture())
+            chat.visible += pending
+            chat.replay.restore(target, pending.id) { turns -> assertEquals("new checkpoint", turns.first().text) }
+            assertNull(chat.candidate)
+        }
+    }
+
+    @Test
+    fun changedFileOrGeneratedImageInvalidatesDisplayRows() {
+        val png = folder.newFile("result.png")
+        val photo = ChatMessage.UserMessage(1, "photo", imageUri = "content://photo")
+        val image = ChatMessage.ImageResult(2, "draw", png.absolutePath, null, requestedByModel = true)
+        val file = folder.newFile("messages.json")
+        file.writeText(ConversationStore.messagesJson(listOf(photo, image)).toString())
+        var previews = 0
+        val rows = checkNotNull(ConversationStore.readMessages(file) { previews++; null })
+        val loaded = ConversationStore.DisplayLoad(rows, version)
+        assertSame(rows, loaded.reusableRows(version))
+        assertNull(loaded.reusableRows(null))
+        assertNull(loaded.reusableRows(version.copy(inode = 7)))
+        assertNull(loaded.reusableRows(version.copy(changedNanos = 8)))
+        assertNull(ConversationStore.DisplayLoad(rows, null).reusableRows(null))
+        assertEquals(rows, ConversationStore.readMessages(file))
+        assertEquals(1, previews)
+        assertTrue(png.delete())
+        assertNull(loaded.reusableRows(version))
+        var missing = false
+        assertEquals(listOf(photo), ConversationStore.readMessages(file, onMissingImage = { missing = true }))
+        assertTrue(missing)
     }
 
     @Test

@@ -4,6 +4,8 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.os.Build
+import android.system.Os
 import android.util.Log
 import com.mobiinfer.demo.imagegen.ImagePromptMarker
 import com.mobiinfer.demo.imagegen.ImageTool
@@ -521,13 +523,55 @@ object ConversationStore {
 
     // Callers that may persist the result must distinguish a valid empty chat
     // from a failed read. Never return a successfully decoded prefix on error.
-    @Synchronized
-    internal fun loadOrNull(context: Context, id: String): MutableList<ChatMessage>? {
-        val file = storedMessages(root(context) ?: return null, id) ?: return null
-        return readMessages(file) { decodeBitmap(context, it) }
+    internal fun loadOrNull(context: Context, id: String): MutableList<ChatMessage>? =
+        loadForDisplay(context, id)?.rows
+
+    internal data class FileVersion(
+        val device: Long, val inode: Long, val size: Long,
+        val modifiedSeconds: Long, val modifiedNanos: Long,
+        val changedSeconds: Long, val changedNanos: Long,
+    )
+
+    private fun fileVersion(file: File): FileVersion? {
+        // Saves replace the inode. Check both timestamps for in-place changes too.
+        if (Build.VERSION.SDK_INT < 27) return null
+        return runCatching {
+            val stat = Os.stat(file.path)
+            if (stat.st_ino == 0L || (stat.st_mtim.tv_nsec == 0L && stat.st_ctim.tv_nsec == 0L)) return null
+            FileVersion(stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtim.tv_sec, stat.st_mtim.tv_nsec,
+                stat.st_ctim.tv_sec, stat.st_ctim.tv_nsec)
+        }.getOrNull()
     }
 
-    internal fun readMessages(file: File, decode: (String) -> Bitmap?): MutableList<ChatMessage>? {
+    internal class DisplayLoad(val rows: MutableList<ChatMessage>, val version: FileVersion?) {
+        fun reusableRows(current: FileVersion?): List<ChatMessage>? {
+            if (version == null || current != version) return null
+            // A generated PNG can disappear independently of messages.json.
+            if (rows.any { it is ChatMessage.ImageResult && it.pngPath != null && !File(it.pngPath).isFile }) return null
+            return rows
+        }
+    }
+
+    @Synchronized
+    internal fun loadForDisplay(context: Context, id: String): DisplayLoad? {
+        val file = storedMessages(root(context) ?: return null, id) ?: return null
+        val before = fileVersion(file)
+        var complete = true
+        val rows = readMessages(file, onMissingImage = { complete = false }) { decodeBitmap(context, it) } ?: return null
+        return DisplayLoad(rows, before?.takeIf { complete && it == fileVersion(file) })
+    }
+
+    @Synchronized
+    internal fun loadForReplay(context: Context, id: String, loaded: DisplayLoad?): List<ChatMessage>? {
+        val file = storedMessages(root(context) ?: return null, id) ?: return null
+        return loaded?.reusableRows(fileVersion(file)) ?: readMessages(file)
+    }
+
+    internal fun readMessages(
+        file: File,
+        onMissingImage: () -> Unit = {},
+        decode: (String) -> Bitmap? = { null },
+    ): MutableList<ChatMessage>? {
         val out = mutableListOf<ChatMessage>()
         try {
             val arr = JSONArray(file.readText())
@@ -575,7 +619,7 @@ object ConversationStore {
                             )
                         )
                     }
-                    "image" -> imageResultFromJson(o)?.let(out::add)
+                    "image" -> imageResultFromJson(o)?.let(out::add) ?: onMissingImage()
                     else -> throw IOException("Unknown conversation item type")
                 }
             }

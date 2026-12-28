@@ -996,7 +996,7 @@ class MainActivity : AppCompatActivity() {
         enableInput(false)
         conversationLoadJob = lifecycleScope.launch {
             val (loaded, list, selectionSaved) = withContext(ConversationStore.ioDispatcher) {
-                val msgs = ConversationStore.loadOrNull(appCtx, id)
+                val msgs = ConversationStore.loadForDisplay(appCtx, id)
                 val saved = msgs != null && runCatchingNonCancellation { ConversationStore.setCurrentId(appCtx, id) }.isSuccess
                 Triple(msgs, ConversationStore.list(appCtx), saved)
             }
@@ -1011,7 +1011,7 @@ class MainActivity : AppCompatActivity() {
             isLoadingConversation = false
             messages.clear()
             val selectedModel = LlamaEngine.getSelectedModel(appCtx)
-            if (loaded.isEmpty()) {
+            if (loaded.rows.isEmpty()) {
                 messages.add(
                     ChatMessage.WelcomeCard(
                         isTextOnly = !isSelectedModelVisionAvailable(selectedModel),
@@ -1019,8 +1019,9 @@ class MainActivity : AppCompatActivity() {
                     )
                 )
             }
-            messages.addAll(loaded)
-            messageIdCounter = (loaded.maxOfOrNull { it.id } ?: 0L) + 1L
+            messages.addAll(loaded.rows)
+            messageIdCounter = (loaded.rows.maxOfOrNull { it.id } ?: 0L) + 1L
+            conversationDrawerController.historyReplay.rememberLoaded(loaded)
             imagesCompletedDuringLoad.forEach { addCompletedImage(it) }
             imagesCompletedDuringLoad.clear()
             chatAdapter.submitList(messages.toList())
