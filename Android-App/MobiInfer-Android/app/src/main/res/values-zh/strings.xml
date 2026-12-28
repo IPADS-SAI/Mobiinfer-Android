@@ -917,4 +917,24 @@
     <string name="model_option_speech">语音合成</string>
     <string name="model_option_not_downloaded">未下载</string>
     <string name="model_option_current">当前模型</string>
+
+    <string name="local_import_title">从手机存储导入</string>
+    <string name="local_import_file">选择 GGUF 文件</string>
+    <string name="local_import_folder">选择单个模型目录（含所有分片）</string>
+    <string name="local_import_confirm">导入</string>
+    <string name="local_import_checking">正在检查模型文件…</string>
+    <string name="local_import_progress">正在复制并校验文件… %1$d%%</string>
+    <string name="local_import_complete">已添加模型，在列表中选择即可使用。</string>
+    <string name="local_import_copy">%1$s\n\n将校验模型并复制到应用专用目录，预计占用 %2$s。原文件保持不变。</string>
+    <string name="local_import_reference">%1$s（%2$s）\n\n将校验并直接读取原文件，无需额外复制。请保留原文件和路径。</string>
+    <string name="local_import_space">导入需预留 %1$s（含安全余量），当前仅剩 %2$s。</string>
+    <string name="local_import_invalid">无法导入。请选择可读取的 GGUF 文件，或包含单个完整模型及其所有分片的目录。</string>
+    <string name="local_import_backend">此专家包需要 Hexagon NPU。</string>
+    <string name="local_import_picker_missing">系统文件选择器不可用。</string>
+    <string name="local_import_unavailable">本地模型不可用，请检查文件后重新导入。</string>
+    <string name="local_import_missing">文件不可用</string>
+    <string name="local_import_remove">从列表移除 %1$s？将保留原文件。</string>
+    <string name="local_import_delete">删除 %1$s 的导入副本？将保留原文件。</string>
+    <string name="local_import_removed">已移除本地模型</string>
+    <string name="local_import_label">本地</string>
 </resources>

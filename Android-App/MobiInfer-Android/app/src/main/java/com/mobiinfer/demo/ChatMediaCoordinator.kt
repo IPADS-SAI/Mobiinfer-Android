@@ -204,6 +204,10 @@ internal class ChatMediaCoordinator(
         if (canReuseLoadedChatModel(selected, false)) {
             return true
         }
+        if (selected.isLocal && !LlamaEngine.modelsExist(activity.applicationContext, selected)) {
+            Toast.makeText(activity, R.string.local_import_unavailable, Toast.LENGTH_LONG).show()
+            return false
+        }
         pendingVideoUri = uri
         pendingImageSubmission = null
         onClearPendingTextAndImageRequest()
@@ -279,6 +283,11 @@ internal class ChatMediaCoordinator(
             return
         }
 
+        if (selected.isLocal && !LlamaEngine.modelsExist(activity.applicationContext, selected)) {
+            restorePendingImageToComposer(submission)
+            Toast.makeText(activity, R.string.local_import_unavailable, Toast.LENGTH_LONG).show()
+            return
+        }
         pendingImageSubmission = submission
         onClearPendingTextAndImageRequest()
         pendingVideoUri = null

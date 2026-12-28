@@ -222,6 +222,7 @@ class ModelManagerActivity : AppCompatActivity() {
             }
         }
         setupModelList()
+        ModelImportController(this, ::refreshStates)
         setupOrphanedModelStorage()
         setupVisionResolution()
         setupImageScale()
@@ -1156,6 +1157,11 @@ class ModelManagerActivity : AppCompatActivity() {
             Toast.makeText(this, R.string.toast_please_wait_model, Toast.LENGTH_SHORT).show()
             return
         }
+        if (model.isLocal && modelAdapter.stateOf(model.id) != ModelRowState.READY) {
+            modelAdapter.updateSelection(previous.id)
+            Toast.makeText(this, R.string.local_import_unavailable, Toast.LENGTH_LONG).show()
+            return
+        }
         if (model.retired && modelAdapter.stateOf(model.id) != ModelRowState.READY) {
             modelAdapter.updateSelection(previous.id)
             Toast.makeText(this, R.string.model_retired_incomplete_toast, Toast.LENGTH_SHORT).show()
@@ -1370,6 +1376,7 @@ class ModelManagerActivity : AppCompatActivity() {
         if (persist && LlamaEngine.isBackendProbed()) {
             modePrefs().edit().putBoolean(KEY_CONFIG_MODE_IMAGE, imageMode).apply()
         }
+        findViewById<View>(R.id.btn_import_model).isVisible = !imageMode
         findViewById<View>(R.id.group_llm_settings).visibility =
             if (imageMode) View.GONE else View.VISIBLE
         findViewById<View>(R.id.group_image_settings).visibility =
@@ -1595,14 +1602,14 @@ class ModelManagerActivity : AppCompatActivity() {
         val loadedId = LlamaEngine.loadedModelId
         refreshStatesJob?.cancel()
         refreshStatesJob = lifecycleScope.launch {
-            // Phase 1: fast stat-only scan (< 5 ms, ZERO SHA-256 hashing) so the
-            // list renders Downloaded / Not Downloaded states instantaneously.
+            // Read local metadata off the UI thread. Leave catalog hashes for phase 2.
             data class FastRefreshResult(
                 val models: List<ModelInfo>,
                 val selectedId: String,
                 val states: Map<String, ModelRowUi>,
             )
             val fast = withContext(Dispatchers.IO) {
+                if (!currentImageMode) ScannedModelRegistry.refresh(applicationContext)
                 val resolvedModels = if (!probed) {
                     emptyList()
                 } else {
@@ -1614,7 +1621,7 @@ class ModelManagerActivity : AppCompatActivity() {
                     ).filter { it.isImage == currentImageMode }
                 }
                 val initialStates = resolvedModels.associate { model ->
-                    val ui = if (model.retired) {
+                    val ui = if (model.retired || model.isLocal) {
                         if (LlamaEngine.modelsExist(applicationContext, model)) {
                             ModelRowUi(ModelRowState.READY)
                         } else {
@@ -1678,7 +1685,7 @@ class ModelManagerActivity : AppCompatActivity() {
                 val updates = LinkedHashMap<String, ModelStorage.BundleUpdateInfo>()
                 for (model in fast.models) {
                     coroutineContext.ensureActive()
-                    if (model.retired) continue
+                    if (model.retired || model.isLocal) continue
                     val currentUi = fast.states[model.id] ?: continue
                     if (currentUi.state != ModelRowState.READY) continue
                     val info = LlamaEngine.inspectBundleUpdate(applicationContext, model)
@@ -1819,6 +1826,7 @@ class ModelManagerActivity : AppCompatActivity() {
     }
 
     private fun requestDownload(model: ModelInfo) {
+        if (model.isLocal) return
         if (model.retired) {
             Toast.makeText(this, R.string.model_retired_download_disabled, Toast.LENGTH_SHORT).show()
             return
@@ -1905,10 +1913,52 @@ class ModelManagerActivity : AppCompatActivity() {
         }
         AlertDialog.Builder(this)
             .setTitle(R.string.delete_dialog_title)
-            .setMessage(getString(R.string.delete_dialog_message, model.displayName, model.ggufFileName))
+            .setMessage(when {
+                model.localSourcePath != null -> getString(R.string.local_import_remove, model.displayName)
+                model.isLocal -> getString(R.string.local_import_delete, model.displayName)
+                else -> getString(R.string.delete_dialog_message, model.displayName, model.ggufFileName)
+            })
             .setPositiveButton(R.string.delete) { _, _ -> deleteModelFiles(model) }
             .setNegativeButton(R.string.cancel, null)
             .show()
+    }
+
+    private suspend fun deleteCatalogFiles(model: ModelInfo): Boolean {
+        require(!model.isLocal)
+        // Recover an interrupted publication and dispose of pending bytes
+        // before resolving and removing the installed model directory.
+        ModelDownloader.discardDownload(applicationContext, model)
+        if (model.isImage) {
+            try {
+                ImageLocalApiController.onImageModelDeleting(applicationContext, model.id)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Image API pre-delete cleanup failed: ${e.message}")
+            }
+        }
+        val dir = File(LlamaEngine.modelDirFor(applicationContext, model))
+        // Two independent steps, never short-circuited: the ownership
+        // records in shared/ must be released even when the model's own
+        // directory still exists (or was deleted partially). With `||`,
+        // deleting a fully downloaded model left its shared-file claims
+        // behind, and the last 6 GB claim could then never be released.
+        val hadDirectory = dir.exists()
+        val deletedDir = hadDirectory && dir.deleteRecursively()
+        ModelStorage.invalidateDigestCacheUnder(applicationContext, dir)
+        val releasedExtras = releaseOwnedExtras(model)
+        val deleted = deletedDir || releasedExtras
+        check(!hadDirectory || deletedDir) { getString(R.string.model_delete_residual_files) }
+        if (model.isImage) {
+            try {
+                ImageLocalApiController.onImageModelDeleted(applicationContext, model.id)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Image API post-delete cleanup failed: ${e.message}")
+            }
+        }
+        return deleted
     }
 
     private fun deleteModelFiles(model: ModelInfo) {
@@ -1925,41 +1975,22 @@ class ModelManagerActivity : AppCompatActivity() {
             }
             try {
                 engine.releaseModelForDownload(model.id)
-                // Recover an interrupted publication and dispose of pending bytes
-                // before resolving and removing the installed model directory.
-                ModelDownloader.discardDownload(applicationContext, model)
-                if (model.isImage) {
-                    try {
-                        ImageLocalApiController.onImageModelDeleting(applicationContext, model.id)
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        Log.w(TAG, "Image API pre-delete cleanup failed: ${e.message}")
+                val deleted = if (model.isLocal) {
+                    val source = model.localSourcePath
+                    if (source != null) {
+                        ScannedModelRegistry.setReference(applicationContext, File(source), false)
+                    } else {
+                        check(LocalModelImport.removeCopy(ModelStorage.importRoot(applicationContext), model)) {
+                            getString(R.string.model_delete_residual_files)
+                        }
                     }
+                    ScannedModelRegistry.refresh(applicationContext)
+                    true
+                } else {
+                    deleteCatalogFiles(model)
                 }
-                val dir = File(LlamaEngine.modelDirFor(applicationContext, model))
-                // Two independent steps, never short-circuited: the ownership
-                // records in shared/ must be released even when the model's own
-                // directory still exists (or was deleted partially). With `||`,
-                // deleting a fully downloaded model left its shared-file claims
-                // behind, and the last 6 GB claim could then never be released.
-                val hadDirectory = dir.exists()
-                val deletedDir = hadDirectory && dir.deleteRecursively()
-                ModelStorage.invalidateDigestCacheUnder(applicationContext, dir)
-                val releasedExtras = releaseOwnedExtras(model)
-                val deleted = deletedDir || releasedExtras
-                check(!hadDirectory || deletedDir) { getString(R.string.model_delete_residual_files) }
-                if (model.isImage) {
-                    try {
-                        ImageLocalApiController.onImageModelDeleted(applicationContext, model.id)
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        Log.w(TAG, "Image API post-delete cleanup failed: ${e.message}")
-                    }
-                }
-                val stillPresent = ModelStorage.hasAnyLocalFiles(applicationContext, model)
-                if (model.retired && !stillPresent) {
+                val stillPresent = !model.isLocal && ModelStorage.hasAnyLocalFiles(applicationContext, model)
+                if ((model.retired || model.isLocal) && !stillPresent) {
                     val storedId = ModelPrefsStore.prefs(applicationContext)
                         .getString(ModelPrefsStore.KEY_SELECTED_MODEL, null)
                     if (storedId == model.id) {
@@ -1975,7 +2006,11 @@ class ModelManagerActivity : AppCompatActivity() {
                     localApiController.refresh()
                     imageApiController.refresh()
                     refreshStates()
-                    val messageRes = if (deleted) R.string.model_files_deleted else R.string.toast_no_files_to_delete
+                    val messageRes = when {
+                        model.isLocal -> R.string.local_import_removed
+                        deleted -> R.string.model_files_deleted
+                        else -> R.string.toast_no_files_to_delete
+                    }
                     Toast.makeText(this@ModelManagerActivity, messageRes, Toast.LENGTH_SHORT).show()
                 }
             } catch (e: CancellationException) {

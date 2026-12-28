@@ -521,4 +521,70 @@ class ModelStorageTest {
             ModelStorage.clearLiveSharedDownloadsForTest()
         }
     }
+
+    @Test
+    fun localBundlePathResolversRejectTraversalAndEscapePaths() {
+        val root = tempFolder.newFolder("models-root")
+        val outside = tempFolder.newFolder("outside-models")
+        File(outside, "secret.gguf").writeBytes(byteArrayOf(1, 2, 3))
+        val bundleDir = File(root, "my-bundle").apply { mkdirs() }
+        val mainGguf = File(bundleDir, "models/qwen35-les-hexagon.gguf")
+        mainGguf.parentFile!!.mkdirs()
+        mainGguf.writeBytes(byteArrayOf(1, 2, 3))
+
+        val base = ModelInfo(
+            id = "local-abc12345",
+            displayName = "bundle",
+            descriptionResName = "bundle",
+            ggufFileName = "models/qwen35-les-hexagon.gguf",
+            localRelativePath = "my-bundle/models/qwen35-les-hexagon.gguf",
+            localBundleDir = "my-bundle",
+        )
+        assertEquals(bundleDir.canonicalFile, ModelStorage.localBundleRootDir(root, base))
+        assertEquals(mainGguf.canonicalFile, ModelStorage.resolveLocalScannedFile(root, base.localRelativePath))
+
+        assertNull(ModelStorage.localBundleRootDir(root, base.copy(localBundleDir = "../outside-models")))
+        assertNull(ModelStorage.localBundleRootDir(root, base.copy(localBundleDir = outside.absolutePath)))
+        assertNull(ModelStorage.localBundleRootDir(root, base.copy(localBundleDir = "C:\\escape")))
+        assertNull(ModelStorage.resolveLocalScannedFile(root, "../outside-models/secret.gguf"))
+        assertNull(ModelStorage.resolveLocalScannedFile(root, "/data/local/tmp/x.gguf"))
+        assertNull(ModelStorage.resolveLocalScannedFile(root, null))
+
+        // Root-level bundle (".") resolves to the model root itself, never a parent.
+        assertEquals(root.canonicalFile, ModelStorage.localBundleRootDir(root, base.copy(localBundleDir = ".")))
+        assertEquals(root.canonicalFile, ModelStorage.localBundleRootDir(root, base.copy(localBundleDir = "")))
+    }
+
+    @Test
+    fun bundlePayloadBytesCountsOnlyBundlePayloadAndDeduplicates() {
+        val bundleDir = tempFolder.newFolder("payload-bundle")
+        val main = File(bundleDir, "models/main.gguf").apply {
+            parentFile!!.mkdirs()
+            writeBytes(ByteArray(100) { 1 })
+        }
+        val mmproj = File(bundleDir, "models/mmproj.gguf").apply {
+            writeBytes(ByteArray(40) { 2 })
+        }
+        val shard = File(bundleDir, "experts-htp-tiled/layer_000.bin").apply {
+            parentFile!!.mkdirs()
+            writeBytes(ByteArray(300) { 3 })
+        }
+        File(bundleDir, "experts-htp-tiled/manifest.json").writeText("{}")
+        File(bundleDir, "SHA256SUMS").writeText("unrelated-checksum-lines")
+        File(bundleDir, "README.md").writeText("unrelated-doc")
+
+        val model = ModelInfo(
+            id = "local-payload01",
+            displayName = "bundle",
+            descriptionResName = "bundle",
+            ggufFileName = "models/main.gguf",
+            mmprojFileName = "models/mmproj.gguf",
+            expertsDirectory = "experts-htp-tiled",
+            localRelativePath = "payload-bundle/models/main.gguf",
+            localBundleDir = "payload-bundle",
+        )
+        val expected = main.length() + mmproj.length() + shard.length() + File(bundleDir, "experts-htp-tiled/manifest.json").length()
+        assertEquals(expected, ModelStorage.bundlePayloadBytes(bundleDir, model))
+        assertTrue(ModelStorage.bundlePayloadBytes(bundleDir, model) < bundleDir.walkTopDown().filter { it.isFile }.sumOf { it.length() })
+    }
 }

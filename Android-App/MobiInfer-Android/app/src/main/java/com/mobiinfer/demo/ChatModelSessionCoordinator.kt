@@ -359,6 +359,7 @@ internal class ChatModelSessionCoordinator(
         }
         // A lazy model switch can leave the previous conversation resident
         // until the selected model matches again. This also gates media sends.
+        if (!LlamaEngine.canReuseLocalVersion(appCtx, selected)) return false
         return !isPendingRestore() && MainActivityLifecycleGuard.shouldReuseLoadedModel(
             activityModelReady = isModelReady(),
             engineInitialized = engineInitialized,
@@ -376,6 +377,10 @@ internal class ChatModelSessionCoordinator(
     fun loadDefaultModel() {
         val ctx = activity.applicationContext
         val model = LlamaEngine.getSelectedModel(ctx)
+        if (model.isLocal && !LlamaEngine.modelsExist(ctx, model)) {
+            Toast.makeText(activity, R.string.local_import_unavailable, Toast.LENGTH_LONG).show()
+            return
+        }
         val ggufFile = File(LlamaEngine.modelPath(ctx, model))
         val mmprojPathStr = ModelStorage.mmprojPath(ctx, model)
         val mmprojFile = mmprojPathStr?.let { File(it) }
@@ -444,6 +449,12 @@ internal class ChatModelSessionCoordinator(
             CriticalLog.log("chat", "beginModelFlow ignored: a stream is already active")
             return
         }
+        val model = imageRequest?.model ?: LlamaEngine.getSelectedModel(activity.applicationContext)
+        val installed = LlamaEngine.modelsExist(activity.applicationContext, model)
+        if (model.isLocal && !installed) {
+            Toast.makeText(activity, R.string.local_import_unavailable, Toast.LENGTH_LONG).show()
+            return
+        }
         onClearAttachedDocument()
         pendingPrompt = userMsg
         pendingDocument = attachedDoc
@@ -455,8 +466,7 @@ internal class ChatModelSessionCoordinator(
             .hideSoftInputFromWindow(etInput.windowToken, 0)
         onCollapseAppBar()
 
-        val model = imageRequest?.model ?: LlamaEngine.getSelectedModel(activity.applicationContext)
-        if (!LlamaEngine.modelsExist(activity.applicationContext, model)) {
+        if (!installed) {
             onShowDownloadPrompt(model)
         } else {
             loadModelThenSend()

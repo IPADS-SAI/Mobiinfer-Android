@@ -49,7 +49,7 @@ class ModelAdapter(
         private const val PAYLOAD_UNCENSORED_STATE = "uncensored_state"
 
         internal fun shouldCommitSelectionOnClick(model: ModelInfo, rowState: ModelRowState): Boolean =
-            !model.retired || rowState == ModelRowState.READY
+            (!model.retired && !model.isLocal) || rowState == ModelRowState.READY
 
         internal fun formatCompactDownloadSize(bytes: Long?): String? {
             if (bytes == null || bytes <= 0L) return null
@@ -191,7 +191,7 @@ class ModelAdapter(
 
         holder.boundModelId?.let { boundHolders.remove(it, holder) }
         holder.boundModelId = activeTier.id
-        holder.tvName.text = group.title
+        holder.tvName.text = if (activeTier.isLocal) ModelFamilyGroup.localizedDisplayName(ctx, activeTier) else group.title
         val badge = group.backendBadge
         if (badge != null) {
             holder.tvBackendBadge.text = badge
@@ -248,7 +248,8 @@ class ModelAdapter(
             holder.tvSize.visibility = View.GONE
         }
 
-        val showProgress = !activeTier.retired &&
+        val canDownload = !activeTier.retired && !activeTier.isLocal
+        val showProgress = canDownload &&
             (ui.state == ModelRowState.DOWNLOADING || ui.state == ModelRowState.PAUSED)
         holder.progress.visibility = if (showProgress) View.VISIBLE else View.GONE
         if (showProgress) {
@@ -256,12 +257,19 @@ class ModelAdapter(
             holder.progress.setProgressCompat((ui.fraction * 100f).toInt().coerceIn(0, 100), false)
         }
 
-        val canPause = !activeTier.retired && ui.state == ModelRowState.DOWNLOADING && ui.canStop
-        val canCancel = canPause || (!activeTier.retired && ui.state == ModelRowState.PAUSED)
+        val canPause = canDownload && ui.state == ModelRowState.DOWNLOADING && ui.canStop
+        val canCancel = canPause || (canDownload && ui.state == ModelRowState.PAUSED)
         holder.btnPauseDownload.visibility = if (canPause) View.VISIBLE else View.GONE
         holder.btnCancelDownload.visibility = if (canCancel) View.VISIBLE else View.GONE
 
-        if (activeTier.retired) {
+        if (activeTier.isLocal && ui.state != ModelRowState.READY) {
+            holder.tvState.visibility = View.VISIBLE
+            holder.tvState.setText(R.string.local_import_missing)
+            applyStateBadgeStyle(holder.tvState, StateBadgeStyle.WARN)
+            holder.btnDownload.visibility = View.GONE
+            holder.btnResume.visibility = View.GONE
+            holder.btnDelete.visibility = View.VISIBLE
+        } else if (activeTier.retired) {
             holder.tvState.visibility = View.VISIBLE
             holder.tvState.text = if (ui.state == ModelRowState.READY) {
                 ctx.getString(R.string.model_retired_ready_state)

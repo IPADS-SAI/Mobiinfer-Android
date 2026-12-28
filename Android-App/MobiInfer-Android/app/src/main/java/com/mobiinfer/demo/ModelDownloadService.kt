@@ -140,6 +140,7 @@ class ModelDownloadService : Service() {
         try {
             val model = ModelInfo.findModelFor(modelId, download.backend)
                 ?: throw IllegalStateException("Model '$modelId' is not supported on backend ${download.backend}")
+            require(!model.isLocal)
             LlamaEngine.getInstanceOrNull()?.releaseModelForDownload(modelId)
             ModelDownloader.downloadModels(applicationContext, model, beforeInstall = {
                 withContext(Dispatchers.Main.immediate) {
@@ -453,6 +454,7 @@ class ModelDownloadService : Service() {
         const val EXTRA_MODEL_ID = "model_id"
 
         fun start(context: Context, modelId: String, backend: RuntimeBackend = LlamaEngine.getActiveBackend()) {
+            if (ModelInfo.findModelFor(modelId, backend)?.isLocal == true) return
             if (!ModelDownloadController.reserveStart(modelId, context.getString(R.string.toast_please_wait_model))) return
             val intent = Intent(context, ModelDownloadService::class.java).apply {
                 action = ACTION_START

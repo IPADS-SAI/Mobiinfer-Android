@@ -72,6 +72,12 @@ class LlamaEngine private constructor(
         var loadedModelId: String? = null
             private set
 
+        @Volatile
+        private var loadedLocalFiles: List<LocalModelFile> = emptyList()
+
+        internal fun canReuseLocalVersion(context: Context, model: ModelInfo): Boolean =
+            !model.isLocal || (model.localFiles == loadedLocalFiles && modelsExist(context, model))
+
         private val _activeBackend = MutableStateFlow(RuntimeBackend.CPU)
         val activeBackendFlow: StateFlow<RuntimeBackend> = _activeBackend.asStateFlow()
 
@@ -1245,7 +1251,7 @@ class LlamaEngine private constructor(
         val targetModelInfo = MainActivityLifecycleGuard.resolveModelForPath(
             pathToModel = pathToModel,
             selectedModel = getSelectedModel(context),
-            candidates = ModelInfo.ALL_KNOWN_MODELS,
+            candidates = ModelInfo.ALL_KNOWN_MODELS + ScannedModelRegistry.models(),
             modelPathFor = { modelPath(context, it) },
         )
         val isTargetMoe = targetModelInfo.expertsDirectory != null && getActiveBackend().isHexagonNpu
@@ -1285,9 +1291,14 @@ class LlamaEngine private constructor(
             val modelInfo = MainActivityLifecycleGuard.resolveModelForPath(
                 pathToModel = pathToModel,
                 selectedModel = getSelectedModel(context),
-                candidates = ModelInfo.ALL_KNOWN_MODELS,
+                candidates = ModelInfo.ALL_KNOWN_MODELS + ScannedModelRegistry.models(),
                 modelPathFor = { modelPath(context, it) },
             )
+            if (modelInfo.isLocal) {
+                check(modelPath(context, modelInfo) == pathToModel && modelsExist(context, modelInfo)) {
+                    context.getString(R.string.local_import_unavailable)
+                }
+            }
             check(!ModelDownloadController.isChangingModelFiles(modelInfo.id)) {
                 context.getString(R.string.toast_downloading)
             }
@@ -1450,6 +1461,7 @@ class LlamaEngine private constructor(
                     "backend",
                     "loaded: model=${modelInfo.id} probed=${getActiveBackend()} actual=$actualBackend ($actualDesc) repo=${modelInfo.msRepo ?: modelInfo.hfRepo ?: "local"} path=$pathToModel"
                 )
+                loadedLocalFiles = modelInfo.localFiles
                 loadedModelId = modelInfo.id
                 loadedModelIsMoe = (modelInfo.expertsDirectory != null && actualBackend.isHexagonNpu)
                 val nativeHasEmbeddedServer = runCatchingNonCancellation {
@@ -2122,7 +2134,9 @@ class LlamaEngine private constructor(
                     desiredMemoryBudgetMb = ModelPrefsStore.getEffectiveMemoryBudgetMb(context, model),
                     loadedRequestedContextSize = getLoadedRequestedContextSize(),
                 )
-                if (isReady && loadedModelId == model.id && !reloadPending && !configStale) return@withContext
+                if (isReady && loadedModelId == model.id && !reloadPending && !configStale &&
+                    canReuseLocalVersion(context, model)
+                ) return@withContext
                 if (isReady || _state.value is LlamaState.Error) unloadModelInner()
                 val mmproj = resolveEffectiveMmprojPath(context, model)
                 loadModel(modelPath(context), mmproj, fromApiSettings = true)

@@ -186,6 +186,7 @@ object ModelDownloader {
         beforeInstall: suspend () -> Unit = {},
         onProgress: (LlamaEngine.Companion.DownloadProgress) -> Unit,
     ) = withContext(Dispatchers.IO) {
+        require(!model.isLocal) { "Local models have no download source" }
         if (model.retired) {
             throw IllegalStateException("Retired model '${model.id}' cannot be downloaded")
         }
@@ -438,6 +439,7 @@ object ModelDownloader {
     }
 
     private fun transaction(context: Context, model: ModelInfo): ModelDownloadTransaction {
+        require(!model.isLocal) { "Local models have no download transaction" }
         val modelRoot = File(ModelStorage.modelDir(context))
         val installed = File(modelRoot, model.effectiveDirName)
         var remainingCopyBudget: Long? = null

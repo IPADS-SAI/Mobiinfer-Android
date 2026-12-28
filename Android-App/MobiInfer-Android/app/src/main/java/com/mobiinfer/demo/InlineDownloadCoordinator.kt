@@ -48,6 +48,7 @@ internal class InlineDownloadCoordinator(
         get() = inlineDownload?.modelId
 
     fun showDownloadPrompt(model: ModelInfo) {
+        if (model.isLocal) return
         detach()
         val id = nextMessageId()
         val card = InlineDownload(id, model)

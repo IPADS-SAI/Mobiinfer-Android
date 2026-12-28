@@ -855,4 +855,24 @@
     <string name="model_option_speech">Sprachausgabe</string>
     <string name="model_option_not_downloaded">Nicht heruntergeladen</string>
     <string name="model_option_current">Aktuelles Modell</string>
+
+    <string name="local_import_title">Vom Gerät importieren</string>
+    <string name="local_import_file">GGUF-Datei auswählen</string>
+    <string name="local_import_folder">Modellordner mit allen Teilen auswählen</string>
+    <string name="local_import_confirm">Importieren</string>
+    <string name="local_import_checking">Modelldateien werden geprüft…</string>
+    <string name="local_import_progress">Dateien werden kopiert und geprüft… %1$d%%</string>
+    <string name="local_import_complete">Modell hinzugefügt. Zum Verwenden in der Liste auswählen.</string>
+    <string name="local_import_copy">%1$s\n\nDie App prüft das Modell und kopiert es in den privaten Speicher (%2$s). Die Originaldateien bleiben erhalten.</string>
+    <string name="local_import_reference">%1$s (%2$s)\n\nDie App prüft und liest die Datei ohne Kopie. Belassen Sie die Datei am aktuellen Speicherort.</string>
+    <string name="local_import_space">Für den Import werden einschließlich Reserve %1$s benötigt. Nur %2$s sind frei.</string>
+    <string name="local_import_invalid">Import fehlgeschlagen. Wählen Sie eine lesbare GGUF-Datei oder einen Ordner mit genau einem vollständigen Modell und allen Teilen.</string>
+    <string name="local_import_backend">Dieses Expertenpaket erfordert eine Hexagon-NPU.</string>
+    <string name="local_import_picker_missing">Keine Systemdateiauswahl verfügbar.</string>
+    <string name="local_import_unavailable">Lokales Modell nicht verfügbar. Dateien prüfen und erneut importieren.</string>
+    <string name="local_import_missing">Datei nicht verfügbar</string>
+    <string name="local_import_remove">%1$s aus der Liste entfernen? Die Originaldatei bleibt erhalten.</string>
+    <string name="local_import_delete">Importierte Kopie von %1$s löschen? Die Originaldateien bleiben erhalten.</string>
+    <string name="local_import_removed">Lokales Modell entfernt</string>
+    <string name="local_import_label">Lokal</string>
 </resources>

@@ -26,7 +26,7 @@ internal fun chatModelChoices(
     residentVideo: Boolean = false,
 ): List<ChatModelChoice> = models.mapNotNull { model ->
     val installed = isInstalled(model)
-    if (model.retired && !installed) return@mapNotNull null
+    if ((model.retired || model.isLocal) && !installed) return@mapNotNull null
     if (model.isImage) return@mapNotNull ChatModelChoice(model, installed, R.string.model_option_image_generation)
     if (model.isTts) return@mapNotNull ChatModelChoice(model, installed, R.string.model_option_speech)
 
@@ -71,7 +71,9 @@ internal class ChatModelChoiceAdapter(
         val selected = choice.model.id == selectedId
         row.findViewById<View>(R.id.iv_option_check).visibility = if (selected) View.VISIBLE else View.INVISIBLE
         ViewCompat.setStateDescription(row, if (selected) context.getString(R.string.model_option_current) else null)
-        row.findViewById<TextView>(R.id.tv_option_text).text = choice.model.displayName
+        row.findViewById<TextView>(R.id.tv_option_text).text = if (choice.model.isLocal) {
+            ModelFamilyGroup.localizedDisplayName(context, choice.model)
+        } else choice.model.displayName
         row.findViewById<TextView>(R.id.tv_option_modality).setText(choice.modality)
         row.findViewById<TextView>(R.id.tv_option_video).apply {
             val label = choice.video

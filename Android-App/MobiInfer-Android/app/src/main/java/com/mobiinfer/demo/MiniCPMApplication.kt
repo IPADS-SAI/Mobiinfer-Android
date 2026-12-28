@@ -5,6 +5,9 @@ import android.app.Application
 import android.content.ComponentCallbacks2
 import android.os.Bundle
 import android.util.Log
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
@@ -26,6 +29,17 @@ class MiniCPMApplication : Application() {
         super.onCreate()
         LocaleManager.applyOnAppStart(this)
         ModelPrefsStore.seedDeviceDefaults(this)
+        // Restore the last local-GGUF scan snapshot synchronously so a selected
+        // scanned model still resolves before the first async filesystem scan.
+        ScannedModelRegistry.loadCached(this)
+        CoroutineScope(Dispatchers.IO).launch {
+            // A killed process can leave an unpublished copy, or a published
+            // model whose preference snapshot was not flushed before exit.
+            runCatchingNonCancellation {
+                LocalModelImport.cleanInterrupted(ModelStorage.importRoot(this@MiniCPMApplication))
+                ScannedModelRegistry.refresh(this@MiniCPMApplication)
+            }.onFailure { Log.w("LocalModels", "Could not refresh imported models", it) }
+        }
         DebugLogBridge.install(this)
         // Persistent pipeline trail: logcat is flooded by the DSP driver while
         // an image model runs, and process deaths must not erase the evidence.

@@ -92,11 +92,71 @@ object ModelStorage {
     fun modelDir(context: Context): String =
         File(context.filesDir, MODEL_SUBDIR).absolutePath
 
-    fun modelDirFor(context: Context, model: ModelInfo): String =
-        ModelDownloader.installedDirectory(context, model).absolutePath
+    /** Private imports are separate from catalog downloads, migrations and orphan cleanup. */
+    internal fun importRoot(context: Context) = File(context.filesDir, "imported-models")
 
-    fun modelPath(context: Context, model: ModelInfo): String =
-        File(modelDirFor(context, model), model.ggufFileName).absolutePath
+    /** Pure-JVM resolver for a scanned relative file path contained under [modelRootDir]. */
+    internal fun resolveLocalScannedFile(modelRootDir: File, relativePath: String?): File? {
+        val relative = relativePath
+        if (relative.isNullOrEmpty() || ':' in relative || '\\' in relative ||
+            relative.split('/').any { it.isEmpty() || it == "." || it == ".." }
+        ) {
+            return null
+        }
+        val rootCanonical = try {
+            modelRootDir.canonicalFile
+        } catch (_: java.io.IOException) {
+            return null
+        }
+        val candidate = File(rootCanonical, relative)
+        val canonical = try {
+            candidate.canonicalFile
+        } catch (_: java.io.IOException) {
+            return null
+        }
+        val rootPrefix = rootCanonical.absolutePath.let {
+            if (it.endsWith(File.separator)) it else it + File.separator
+        }
+        return candidate.takeIf {
+            canonical == candidate.absoluteFile && canonical.absolutePath.startsWith(rootPrefix)
+        }
+    }
+
+    /**
+     * Pure-JVM bundle root resolver. [ModelInfo.localBundleDir] may be `"."`
+     * (bundle unpacked directly into the active model root) or a relative
+     * subdirectory path; escaping / traversal paths return null.
+     */
+    internal fun localBundleRootDir(modelRootDir: File, model: ModelInfo): File? {
+        val raw = model.localBundleDir ?: return null
+        if (raw.isEmpty() || raw == ".") return try {
+            modelRootDir.canonicalFile
+        } catch (_: java.io.IOException) {
+            null
+        }
+        return resolveLocalScannedFile(modelRootDir, raw)
+    }
+
+    private fun localRoot(context: Context, model: ModelInfo): File =
+        model.localSourcePath?.let { File(it).parentFile } ?: importRoot(context)
+
+    fun modelDirFor(context: Context, model: ModelInfo): String {
+        if (!model.isLocal) return ModelDownloader.installedDirectory(context, model).absolutePath
+        val root = localRoot(context, model)
+        val directory = if (model.localBundleDir != null) {
+            localBundleRootDir(root, model)
+        } else {
+            resolveLocalScannedFile(root, model.localRelativePath)?.parentFile
+        }
+        return requireNotNull(directory) { "Invalid local model directory" }.absolutePath
+    }
+
+    fun modelPath(context: Context, model: ModelInfo): String {
+        if (!model.isLocal) return File(modelDirFor(context, model), model.ggufFileName).absolutePath
+        return requireNotNull(resolveLocalScannedFile(localRoot(context, model), model.localRelativePath)) {
+            "Invalid local model path"
+        }.absolutePath
+    }
 
     fun trustedPackageFile(context: Context, model: ModelInfo): File {
         require(!isUnsafeDirName(model.effectiveDirName)) {
@@ -136,6 +196,8 @@ object ModelStorage {
             val catalogFile = File(modelRootDir, catalogName)
             if (isCompleteGgufFile(catalogFile)) return catalogFile.absolutePath
         }
+        // Only an explicitly associated projector belongs to a local package.
+        if (model.isLocal) return null
         return findSideloadedMmproj(modelRootDir, model.ggufFileName)?.absolutePath
     }
 
@@ -356,6 +418,7 @@ object ModelStorage {
 
     /** Per-model completeness check (any model, not just the selection). */
     fun modelsExist(context: Context, model: ModelInfo): Boolean {
+        if (model.isLocal) return localModelsExistInRoot(localRoot(context, model), model)
         val dir = File(modelDirFor(context, model))
         if (model.extraFiles.isNotEmpty()) {
             if (missingExpertFile(dir, model) != null) return false
@@ -366,6 +429,16 @@ object ModelStorage {
             }
         }
         return modelsExistInDir(dir, model)
+    }
+
+    internal fun localModelsExistInRoot(modelRootDir: File, model: ModelInfo): Boolean {
+        val file = resolveLocalScannedFile(modelRootDir, model.localRelativePath) ?: return false
+        if (!file.isFile || !file.canRead() || file.length() <= 0L || file.length() != model.ggufBytes) return false
+        if (model.localSourcePath != null && file.absolutePath != model.localSourcePath) return false
+        if (model.localFiles.any { !it.matches(modelRootDir) }) return false
+        if (model.expertsDirectory == null) return true
+        val bundle = localBundleRootDir(modelRootDir, model) ?: return false
+        return modelsExistInDir(bundle, model)
     }
 
     internal fun modelsExistInDir(dir: File, model: ModelInfo): Boolean {
@@ -383,6 +456,7 @@ object ModelStorage {
 
     /** Bytes this model owns on its own under its per-model directory. */
     fun ownDownloadedBytes(context: Context, model: ModelInfo): Long {
+        if (model.isLocal) return model.localFiles.sumOf { it.size }
         val dir = File(modelDirFor(context, model))
         if (!dir.exists()) return 0L
         var total = 0L
@@ -406,8 +480,42 @@ object ModelStorage {
      * least one regular file (bounded traversal, short-circuits on first file).
      * Updates the in-memory presence cache for lock-free Main-thread reads.
      */
+    /** Sums only the bundle payload files (dense, mmproj, draft, expert shards) under [bundleDir]. */
+    internal fun bundlePayloadBytes(bundleDir: File, model: ModelInfo): Long {
+        val targets = LinkedHashSet<File>()
+        val root = try {
+            bundleDir.canonicalFile
+        } catch (_: java.io.IOException) {
+            return 0L
+        }
+        model.ggufFileName.trim().takeIf { it.isNotEmpty() }?.let { targets += File(root, it) }
+        model.mmprojFileName?.let { targets += File(root, it) }
+        model.draftFileName?.let { targets += File(root, it) }
+        model.expertsDirectory?.let { targets += File(root, it) }
+        var total = 0L
+        val countedFiles = HashSet<String>()
+        for (target in targets) {
+            val canonical = try {
+                target.canonicalFile
+            } catch (_: java.io.IOException) {
+                continue
+            }
+            val prefix = root.absolutePath + File.separator
+            if (!canonical.absolutePath.startsWith(prefix)) continue
+            if (canonical.isFile) {
+                if (countedFiles.add(canonical.absolutePath)) total += canonical.length()
+            } else if (canonical.isDirectory) {
+                canonical.walkTopDown().onEnter { it.canonicalFile == it.absoluteFile }.forEach { file ->
+                    val path = try { file.canonicalPath } catch (_: java.io.IOException) { "" }
+                    if (file.isFile && path.startsWith(prefix) && path == file.absolutePath && countedFiles.add(path)) total += file.length()
+                }
+            }
+        }
+        return total
+    }
+
     fun hasAnyLocalFiles(context: Context, model: ModelInfo): Boolean {
-        val present = hasAnyLocalFiles(File(modelDirFor(context, model)))
+        val present = if (model.isLocal) modelsExist(context, model) else hasAnyLocalFiles(File(modelDirFor(context, model)))
         localFilesPresenceCache[model.id] = present
         return present
     }
@@ -860,6 +968,7 @@ object ModelStorage {
         context: Context,
         model: ModelInfo
     ): LlamaEngine.Companion.DownloadProgress? {
+        if (model.isLocal) return null
         stagedDownloadProgress(context, model)?.let { return it }
         if (modelsExist(context, model)) return null
         return legacyPartialDownloadProgress(context, model)
@@ -869,6 +978,7 @@ object ModelStorage {
         context: Context,
         model: ModelInfo,
     ): LlamaEngine.Companion.DownloadProgress? {
+        if (model.isLocal) return null
         val own = resumablePayloadBytes(File(modelDirFor(context, model)))
         val pausedId = (ModelDownloadController.statusFor(model.id) as? ModelDownloadController.Status.Paused)?.modelId
         val bytes = computePartialDisplayBytes(
@@ -888,7 +998,7 @@ object ModelStorage {
         context: Context,
         model: ModelInfo,
     ): LlamaEngine.Companion.DownloadProgress? {
-        if (!ModelDownloader.hasStagedDownload(context, model)) return null
+        if (model.isLocal || !ModelDownloader.hasStagedDownload(context, model)) return null
         val bytes = ModelDownloader.stagedBytes(context, model, includePayload = ::isResumableModelPayload)
         if (bytes <= 0L && !ModelDownloader.hasRetainedCopies(context, model)) return null
         return pausedDownloadProgress(context, bytes, model.installedBytes)
