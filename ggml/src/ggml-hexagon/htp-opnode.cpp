@@ -224,7 +224,11 @@ static std::string format_kernel_params(const htp_opnode & node) {
         const char * path = "unknown";
         int32_t type = kparams->kernel_type;
         if (type == HTP_FA_KERNEL_HMX) {
-            path = kparams->u.hmx.pipeline ? "hmx-pipe" : "hmx-seq";
+            if ((kparams->flags & HTP_FA_FLAG_QSA_GATHER) != 0) {
+                path = kparams->u.hmx.pipeline ? "hmx-pipe+qsa-gather" : "hmx-seq+qsa-gather";
+            } else {
+                path = kparams->u.hmx.pipeline ? "hmx-pipe" : "hmx-seq";
+            }
         } else if (type == HTP_FA_KERNEL_HVX) {
             path = "hvx";
         }
@@ -304,6 +308,15 @@ static std::string format_kernel_params(const htp_opnode & node) {
                 break;
             case HTP_GET_ROWS_KERNEL_HEAD_SPLIT_Q8_0:
                 ktype_str = (kparams->flags & HTP_GET_ROWS_FLAG_HEAD_SPLIT_CONCAT) ? "head-split-q8_0+cat" : "head-split-q8_0";
+                break;
+            case HTP_GET_ROWS_KERNEL_HEAD_SPLIT_Q4_0:
+                ktype_str = (kparams->flags & HTP_GET_ROWS_FLAG_HEAD_SPLIT_CONCAT) ? "head-split-q4_0+cat" : "head-split-q4_0";
+                break;
+            case HTP_GET_ROWS_KERNEL_HEAD_SPLIT_TQ4_0:
+                ktype_str = (kparams->flags & HTP_GET_ROWS_FLAG_HEAD_SPLIT_CONCAT) ? "head-split-tq4_0+cat" : "head-split-tq4_0";
+                break;
+            case HTP_GET_ROWS_KERNEL_HEAD_SPLIT_TQ3_0:
+                ktype_str = (kparams->flags & HTP_GET_ROWS_FLAG_HEAD_SPLIT_CONCAT) ? "head-split-tq3_0+cat" : "head-split-tq3_0";
                 break;
         }
         snprintf(str, max_size, "%s nhvx %u vtcm %u", ktype_str, (unsigned int) kparams->n_hvx, (unsigned int) kparams->vtcm_size);

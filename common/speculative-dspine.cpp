@@ -65,6 +65,7 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
     std::vector<uint32_t> qsa_lids = { 23, 27, 31, 35, 39 }; // dynamic per-layer QSA target map (3L/4L/5L)
     uint32_t gdn_lid_0 = 34;
     uint32_t gdn_lid_1 = 38;
+    bool     has_gdn   = false;
     bool     use_qsa_topk_tap = true;
 
     struct seq_state {
@@ -156,19 +157,20 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
 
         uint32_t n_gdn = 0;
         const int32_t * gdn_lids = llama_model_dspine_gdn_target_layers(model_dft, &n_gdn);
-        if (gdn_lids && n_gdn >= 2) {
+        if (gdn_lids && n_gdn > 0) {
             std::vector<int32_t> uniq;
             for (uint32_t i = 0; i < n_gdn; ++i) {
                 if (gdn_lids[i] >= 0 && std::find(uniq.begin(), uniq.end(), gdn_lids[i]) == uniq.end()) {
                     uniq.push_back(gdn_lids[i]);
                 }
             }
-            if (uniq.size() >= 2) {
+            if (!uniq.empty()) {
+                has_gdn   = true;
                 gdn_lid_0 = (uint32_t) uniq[0];
-                gdn_lid_1 = (uint32_t) uniq[1];
+                gdn_lid_1 = (uint32_t) (uniq.size() >= 2 ? uniq[1] : uniq[0]);
             }
         }
-        if (gdn_lid_0 >= n_tgt_layer || gdn_lid_1 >= n_tgt_layer) {
+        if (has_gdn && (gdn_lid_0 >= n_tgt_layer || gdn_lid_1 >= n_tgt_layer)) {
             throw std::invalid_argument("draft-dspine gdn_target_layer out of range for target model");
         }
 
@@ -210,8 +212,10 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
         for (uint32_t lid : aux_cap_lids) {
             llama_set_embeddings_layer_inp(ctx_tgt, lid, true);
         }
-        llama_set_embeddings_layer_inp(ctx_tgt, gdn_lid_0, true);
-        llama_set_embeddings_layer_inp(ctx_tgt, gdn_lid_1, true);
+        if (has_gdn) {
+            llama_set_embeddings_layer_inp(ctx_tgt, gdn_lid_0, true);
+            llama_set_embeddings_layer_inp(ctx_tgt, gdn_lid_1, true);
+        }
         if (use_qsa_topk_tap) {
             for (uint32_t lid : qsa_lids) {
                 llama_set_qsa_topk_capture(ctx_tgt, lid, true);
@@ -241,10 +245,11 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
         adapt_cfg.p_min_base  = this->params.p_min;
 
         io_adapt_cfg = common_speculative_resolve_io_adaptive_config();
-        // CLSM-DFlash draft forward pass reads live target QSA KV + GDN state (~7-10 ms vs ~55-65 ms base).
-        // Calibrate draft_overhead_frac accordingly, while keeping the unified zero_bypass_min_n_kv
-        // (default 4096, overridable via LLAMA_SPEC_DEPTH_LONG_CTX_KV) matching draft-dflash.
-        io_adapt_cfg.draft_overhead_frac = 0.16f;
+        // CLSM-DFlash / DFlashSpine 0-KV draft forward pass reads live target QSA KV + GDN state
+        // (~5-7 ms vs ~55-65 ms base, ~9-11%). Use 0.11f as initial/fallback fraction (while
+        // live interactive steps calibrate continuously from measured t_draft_ms) so deterministic
+        // runs and >=4K contexts do not falsely collapse to k=1 or k=0 blackouts.
+        io_adapt_cfg.draft_overhead_frac = 0.11f;
         if (!io_adapt_cfg.depth_mode_explicit) {
             if (const char * env_io = common_runtime_config::raw_env("LLAMA_DSPINE_IO_ADAPTIVE");
                 env_io != nullptr && *env_io != '\0') {
@@ -271,10 +276,12 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
         ngram_last_step.assign(n_seq, 0);
 
         LOG_INF("%s: adding speculative implementation 'draft-dspine'\n", __func__);
-        LOG_INF("%s: - n_layer=%zu, num_proposals=%d, n_max=%d, selector=%s, gdn_lids=[%u, %u]\n",
+        LOG_INF("%s: - n_layer=%zu, num_proposals=%d, n_max=%d, selector=%s, gdn=%s [%d, %d]\n",
                 __func__, qsa_lids.size(), num_proposals, this->params.n_max,
                 llama_model_dspine_has_selector(model_dft) ? "on" : "off",
-                gdn_lid_0, gdn_lid_1);
+                has_gdn ? "on" : "off",
+                has_gdn ? (int) gdn_lid_0 : -1,
+                has_gdn ? (int) gdn_lid_1 : -1);
         common_speculative_log_io_adaptive_init(__func__, ctx_tgt, io_adapt_cfg);
         common_speculative_log_ngram_init(__func__, ngram_cfg);
         float hit_gate_en = 0.0f;
@@ -300,8 +307,10 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
         for (uint32_t lid : aux_cap_lids) {
             llama_set_embeddings_layer_inp(ctx_tgt, lid, false);
         }
-        llama_set_embeddings_layer_inp(ctx_tgt, gdn_lid_0, false);
-        llama_set_embeddings_layer_inp(ctx_tgt, gdn_lid_1, false);
+        if (has_gdn) {
+            llama_set_embeddings_layer_inp(ctx_tgt, gdn_lid_0, false);
+            llama_set_embeddings_layer_inp(ctx_tgt, gdn_lid_1, false);
+        }
         if (use_qsa_topk_tap) {
             for (uint32_t lid : qsa_lids) {
                 llama_set_qsa_topk_capture(ctx_tgt, lid, false);
@@ -385,9 +394,9 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
                 return false;
             }
         }
-        const float * gdn34_ptr = llama_get_embeddings_layer_inp(ctx_tgt, gdn_lid_0);
-        const float * gdn38_ptr = llama_get_embeddings_layer_inp(ctx_tgt, gdn_lid_1);
-        if (!gdn34_ptr || !gdn38_ptr) {
+        const float * gdn34_ptr = has_gdn ? llama_get_embeddings_layer_inp(ctx_tgt, gdn_lid_0) : nullptr;
+        const float * gdn38_ptr = has_gdn ? llama_get_embeddings_layer_inp(ctx_tgt, gdn_lid_1) : nullptr;
+        if (has_gdn && (!gdn34_ptr || !gdn38_ptr)) {
             return false;
         }
 
@@ -421,41 +430,43 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
                 reset_seq(sid);
             }
 
-            // Update 3-token rolling GDN boundary rings from the last min(3, rows.size()) tokens
-            const size_t n_push = std::min<size_t>(3, rows.size());
-            if (n_push == 3) {
-                for (size_t k = 0; k < 3; ++k) {
-                    const int32_t r = rows[rows.size() - 3 + k];
-                    const int32_t sr = src_rows ? src_rows[r] : r;
-                    if (sr < (int32_t) row_off) {
-                        return false;
+            // Update 3-token rolling GDN boundary rings from the last min(3, rows.size()) tokens (only when GDN is active)
+            if (has_gdn) {
+                const size_t n_push = std::min<size_t>(3, rows.size());
+                if (n_push == 3) {
+                    for (size_t k = 0; k < 3; ++k) {
+                        const int32_t r = rows[rows.size() - 3 + k];
+                        const int32_t sr = src_rows ? src_rows[r] : r;
+                        if (sr < (int32_t) row_off) {
+                            return false;
+                        }
+                        const size_t loc = (size_t) (sr - (int32_t) row_off);
+                        std::memcpy(st.gdn_bnd_34.data() + k * H, gdn34_ptr + loc * H, H * sizeof(float));
+                        std::memcpy(st.gdn_bnd_38.data() + k * H, gdn38_ptr + loc * H, H * sizeof(float));
+                        st.gdn_bnd_valid[k] = 1;
                     }
-                    const size_t loc = (size_t) (sr - (int32_t) row_off);
-                    std::memcpy(st.gdn_bnd_34.data() + k * H, gdn34_ptr + loc * H, H * sizeof(float));
-                    std::memcpy(st.gdn_bnd_38.data() + k * H, gdn38_ptr + loc * H, H * sizeof(float));
-                    st.gdn_bnd_valid[k] = 1;
-                }
-            } else {
-                for (size_t k = 0; k < n_push; ++k) {
-                    const int32_t r = rows[rows.size() - n_push + k];
-                    const int32_t sr = src_rows ? src_rows[r] : r;
-                    if (sr < (int32_t) row_off) {
-                        return false;
+                } else {
+                    for (size_t k = 0; k < n_push; ++k) {
+                        const int32_t r = rows[rows.size() - n_push + k];
+                        const int32_t sr = src_rows ? src_rows[r] : r;
+                        if (sr < (int32_t) row_off) {
+                            return false;
+                        }
                     }
-                }
-                const size_t keep = 3 - n_push;
-                std::memmove(st.gdn_bnd_34.data(), st.gdn_bnd_34.data() + n_push * H, keep * H * sizeof(float));
-                std::memmove(st.gdn_bnd_38.data(), st.gdn_bnd_38.data() + n_push * H, keep * H * sizeof(float));
-                for (size_t k = 0; k < keep; ++k) {
-                    st.gdn_bnd_valid[k] = st.gdn_bnd_valid[k + n_push];
-                }
-                for (size_t k = 0; k < n_push; ++k) {
-                    const int32_t r = rows[rows.size() - n_push + k];
-                    const int32_t sr = src_rows ? src_rows[r] : r;
-                    const size_t loc = (size_t) (sr - (int32_t) row_off);
-                    std::memcpy(st.gdn_bnd_34.data() + (keep + k) * H, gdn34_ptr + loc * H, H * sizeof(float));
-                    std::memcpy(st.gdn_bnd_38.data() + (keep + k) * H, gdn38_ptr + loc * H, H * sizeof(float));
-                    st.gdn_bnd_valid[keep + k] = 1;
+                    const size_t keep = 3 - n_push;
+                    std::memmove(st.gdn_bnd_34.data(), st.gdn_bnd_34.data() + n_push * H, keep * H * sizeof(float));
+                    std::memmove(st.gdn_bnd_38.data(), st.gdn_bnd_38.data() + n_push * H, keep * H * sizeof(float));
+                    for (size_t k = 0; k < keep; ++k) {
+                        st.gdn_bnd_valid[k] = st.gdn_bnd_valid[k + n_push];
+                    }
+                    for (size_t k = 0; k < n_push; ++k) {
+                        const int32_t r = rows[rows.size() - n_push + k];
+                        const int32_t sr = src_rows ? src_rows[r] : r;
+                        const size_t loc = (size_t) (sr - (int32_t) row_off);
+                        std::memcpy(st.gdn_bnd_34.data() + (keep + k) * H, gdn34_ptr + loc * H, H * sizeof(float));
+                        std::memcpy(st.gdn_bnd_38.data() + (keep + k) * H, gdn38_ptr + loc * H, H * sizeof(float));
+                        st.gdn_bnd_valid[keep + k] = 1;
+                    }
                 }
             }
 
@@ -553,10 +564,11 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
         auto * ctx_tgt = this->params.ctx_tgt;
 
         struct pending_slot {
-            size_t                  sid     = 0;
-            int32_t                 n_draft = 0;
-            bool                    use_io  = false;
-            llama_dspine_step_input inp     = {};
+            size_t                  sid      = 0;
+            int32_t                 n_draft  = 0;
+            bool                    use_io   = false;
+            bool                    det_spec = false;
+            llama_dspine_step_input inp      = {};
         };
         std::vector<pending_slot> pending;
         pending.reserve(dparams.size());
@@ -680,9 +692,10 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
             }
 
             pending_slot ps;
-            ps.sid     = sid;
-            ps.n_draft = n_draft;
-            ps.use_io  = use_io_adapt;
+            ps.sid      = sid;
+            ps.n_draft  = n_draft;
+            ps.use_io   = use_io_adapt;
+            ps.det_spec = det_spec;
             ps.inp.anc_tok    = dp.id_last;
             ps.inp.anc_pos    = dp.n_past;
             ps.inp.seq_id     = (llama_seq_id) sid;
@@ -744,9 +757,10 @@ struct common_speculative_impl_draft_dspine : public common_speculative_impl {
         if (pending.size() == 1) {
             const auto & ps = pending[0];
             std::vector<llama_token> buf((size_t) num_proposals);
-            const int64_t t_draft0 = ps.use_io ? ggml_time_us() : 0;
+            const bool measure_draft = ps.use_io && !ps.det_spec;
+            const int64_t t_draft0 = measure_draft ? ggml_time_us() : 0;
             const int32_t n_out = llama_dspine_draft_step(ctx_dft, &ps.inp, buf.data(), ps.n_draft);
-            if (ps.use_io && t_draft0 > 0) {
+            if (measure_draft && t_draft0 > 0) {
                 io.step_draft_ms[ps.sid] = std::max(0.0f, (float) (ggml_time_us() - t_draft0) / 1000.0f);
             }
             if (n_out > 0) {

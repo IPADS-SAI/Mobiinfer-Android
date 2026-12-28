@@ -21,40 +21,45 @@ class Krea2CatalogTest {
 
         assertEquals("sd-moss-image-q4", ModelInfo.DEFAULT_IMAGE_MODEL_ID)
 
-        // DiT local filenames vs remote paths, pinned sizes, and exact HF URLs.
+        // DiT local filenames vs remote paths, pinned sizes, and exact dual-source URLs.
+        val expectedTurboHf = RemoteMirrorSource(
+            ModelDownloadMirrors.LABEL_HUGGINGFACE,
+            "https://huggingface.co/realrebelai/KREA-2_GGUFs/resolve/main/TURBO/Krea-2-Turbo-Q4_K_M.gguf",
+        )
+        val expectedTurboMs = RemoteMirrorSource(
+            ModelDownloadMirrors.LABEL_MODELSCOPE,
+            "https://www.modelscope.cn/models/fengerhu1/KREA-2_GGUFs/resolve/master/TURBO/Krea-2-Turbo-Q4_K_M.gguf",
+        )
         assertEquals("Krea-2-Turbo-Q4_K_M.gguf", turbo.ggufFileName)
         assertEquals("TURBO/Krea-2-Turbo-Q4_K_M.gguf", turbo.ggufRemotePath)
         assertEquals(7_216_993_376L, turbo.ggufBytes)
         assertEquals(
-            listOf(
-                RemoteMirrorSource(
-                    ModelDownloadMirrors.LABEL_HUGGINGFACE,
-                    "https://huggingface.co/realrebelai/KREA-2_GGUFs/resolve/main/TURBO/Krea-2-Turbo-Q4_K_M.gguf",
-                )
-            ),
+            listOf(expectedTurboHf, expectedTurboMs),
             ModelDownloadMirrors.buildModelFileSources(turbo, turbo.ggufRemotePath, preferGlobal = true),
         )
         assertEquals(
-            listOf(
-                RemoteMirrorSource(
-                    ModelDownloadMirrors.LABEL_HUGGINGFACE,
-                    "https://huggingface.co/realrebelai/KREA-2_GGUFs/resolve/main/TURBO/Krea-2-Turbo-Q4_K_M.gguf",
-                )
-            ),
+            listOf(expectedTurboMs, expectedTurboHf),
             ModelDownloadMirrors.buildModelFileSources(turbo, turbo.ggufRemotePath, preferGlobal = false),
         )
 
+        val expectedRawHf = RemoteMirrorSource(
+            ModelDownloadMirrors.LABEL_HUGGINGFACE,
+            "https://huggingface.co/realrebelai/KREA-2_GGUFs/resolve/main/BASE/Krea-2-Base-Q4_K_M.gguf",
+        )
+        val expectedRawMs = RemoteMirrorSource(
+            ModelDownloadMirrors.LABEL_MODELSCOPE,
+            "https://www.modelscope.cn/models/fengerhu1/KREA-2_GGUFs/resolve/master/BASE/Krea-2-Base-Q4_K_M.gguf",
+        )
         assertEquals("Krea-2-Base-Q4_K_M.gguf", raw.ggufFileName)
         assertEquals("BASE/Krea-2-Base-Q4_K_M.gguf", raw.ggufRemotePath)
         assertEquals(7_259_460_832L, raw.ggufBytes)
         assertEquals(
-            listOf(
-                RemoteMirrorSource(
-                    ModelDownloadMirrors.LABEL_HUGGINGFACE,
-                    "https://huggingface.co/realrebelai/KREA-2_GGUFs/resolve/main/BASE/Krea-2-Base-Q4_K_M.gguf",
-                )
-            ),
+            listOf(expectedRawHf, expectedRawMs),
             ModelDownloadMirrors.buildModelFileSources(raw, raw.ggufRemotePath, preferGlobal = true),
+        )
+        assertEquals(
+            listOf(expectedRawMs, expectedRawHf),
+            ModelDownloadMirrors.buildModelFileSources(raw, raw.ggufRemotePath, preferGlobal = false),
         )
 
         assertEquals(8, turbo.defaultSteps)
@@ -80,6 +85,10 @@ class Krea2CatalogTest {
             ModelDownloadMirrors.LABEL_HUGGINGFACE,
             "https://huggingface.co/Comfy-Org/Wan_2.1_ComfyUI_repackaged/resolve/main/split_files/vae/wan_2.1_vae.safetensors",
         )
+        val expectedVaeMs = RemoteMirrorSource(
+            ModelDownloadMirrors.LABEL_MODELSCOPE,
+            "https://www.modelscope.cn/models/Comfy-Org/Wan_2.1_ComfyUI_repackaged/resolve/master/split_files/vae/wan_2.1_vae.safetensors",
+        )
 
         for (m in listOf(turbo, raw)) {
             assertTrue(m.isImage)
@@ -91,7 +100,7 @@ class Krea2CatalogTest {
             assertEquals(expectedTeBytes, m.extraFileBytes["Qwen3VL-4B-Instruct-Q4_K_M.gguf"])
             assertEquals(expectedVaeBytes, m.extraFileBytes["wan_2.1_vae.safetensors"])
 
-            // Dual-repo extra obeys preferGlobal mirror ordering.
+            // Dual-repo extras obey preferGlobal mirror ordering.
             assertEquals(
                 listOf(expectedTeHf, expectedTeMs),
                 resolveExtraSources(m, "Qwen3VL-4B-Instruct-Q4_K_M.gguf", preferGlobal = true),
@@ -101,13 +110,13 @@ class Krea2CatalogTest {
                 resolveExtraSources(m, "Qwen3VL-4B-Instruct-Q4_K_M.gguf", preferGlobal = false),
             )
 
-            // Single-repo extra overrides model hfRepo and maps flat local name to nested remotePath.
+            // Dual-repo VAE overrides model repo and maps flat local name to nested remotePath.
             assertEquals(
-                listOf(expectedVaeHf),
+                listOf(expectedVaeHf, expectedVaeMs),
                 resolveExtraSources(m, "wan_2.1_vae.safetensors", preferGlobal = true),
             )
             assertEquals(
-                listOf(expectedVaeHf),
+                listOf(expectedVaeMs, expectedVaeHf),
                 resolveExtraSources(m, "wan_2.1_vae.safetensors", preferGlobal = false),
             )
             assertTrue(m.extraFiles.none { it.contains('/') })

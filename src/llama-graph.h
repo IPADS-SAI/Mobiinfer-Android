@@ -822,8 +822,9 @@ struct llm_graph_params {
 
             // check that the outputs are the same for all samplers
             for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
-                if (ubatch.output[i]    != other.ubatch.output[i] ||
-                    ubatch.seq_id[i][0] != other.ubatch.seq_id[i][0]) {
+                if (ubatch.output[i]         != other.ubatch.output[i] ||
+                    ubatch.wants_sampling(i) != other.ubatch.wants_sampling(i) ||
+                    ubatch.seq_id[i][0]      != other.ubatch.seq_id[i][0]) {
                     return false;
                 }
             }
@@ -834,6 +835,7 @@ struct llm_graph_params {
             cparams.embeddings  == other.cparams.embeddings  &&
             cparams.embeddings_masked == other.cparams.embeddings_masked &&
             cparams.causal_attn == other.cparams.causal_attn &&
+            cparams.qsa_stream_topk == other.cparams.qsa_stream_topk &&
             cparams.n_expert_used == other.cparams.n_expert_used &&
             arch  == other.arch  &&
             gtype == other.gtype &&

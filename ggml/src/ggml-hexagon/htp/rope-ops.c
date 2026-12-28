@@ -14,6 +14,7 @@
 #include "hvx-norm.h"
 #include "hvx-copy.h"
 #include "hvx-quant.h"
+#include "hvx-turboquant.h"
 #include "hvx-hadamard.h"
 #include "hex-fastdiv.h"
 
@@ -744,6 +745,33 @@ static __attribute__((noinline)) void rope_set_rows_quant_q8_0(
     }
 }
 
+static __attribute__((noinline)) void rope_set_rows_quant_q4_0(
+        uint8_t * restrict dst, const uint8_t * restrict src,
+        uint32_t ne00, uint32_t ne01, size_t src_stride, size_t head_dst_bytes) {
+    for (uint32_t h = 0; h < ne01; h++) {
+        hvx_quantize_row_q4_0_f32(dst + (size_t) h * head_dst_bytes,
+                                  (const float *) (src + (size_t) h * src_stride), ne00);
+    }
+}
+
+static __attribute__((noinline)) void rope_set_rows_quant_tq4_0(
+        uint8_t * restrict dst, const uint8_t * restrict src,
+        uint32_t ne00, uint32_t ne01, size_t src_stride, size_t head_dst_bytes) {
+    for (uint32_t h = 0; h < ne01; h++) {
+        hvx_quantize_row_tq4_0_f32(dst + (size_t) h * head_dst_bytes,
+                                   (const float *) (src + (size_t) h * src_stride), ne00);
+    }
+}
+
+static __attribute__((noinline)) void rope_set_rows_quant_tq3_0(
+        uint8_t * restrict dst, const uint8_t * restrict src,
+        uint32_t ne00, uint32_t ne01, size_t src_stride, size_t head_dst_bytes) {
+    for (uint32_t h = 0; h < ne01; h++) {
+        hvx_quantize_row_tq3_0_f32(dst + (size_t) h * head_dst_bytes,
+                                   (const float *) (src + (size_t) h * src_stride), ne00);
+    }
+}
+
 static void rope_job_f32(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
     struct htp_rope_context * rctx = (struct htp_rope_context *) data;
     struct htp_ops_context * octx = rctx->octx;
@@ -1043,6 +1071,15 @@ static void rope_set_rows_job_f32(const htp_thread_t * th, unsigned int nth, uns
                     break;
                 case HTP_TYPE_Q8_0:
                     rope_set_rows_quant_q8_0(cur_dst, cur_src, ne00, ne01, src0_row_size_aligned, head_dst_bytes);
+                    break;
+                case HTP_TYPE_Q4_0:
+                    rope_set_rows_quant_q4_0(cur_dst, cur_src, ne00, ne01, src0_row_size_aligned, head_dst_bytes);
+                    break;
+                case HTP_TYPE_TQ4_0:
+                    rope_set_rows_quant_tq4_0(cur_dst, cur_src, ne00, ne01, src0_row_size_aligned, head_dst_bytes);
+                    break;
+                case HTP_TYPE_TQ3_0:
+                    rope_set_rows_quant_tq3_0(cur_dst, cur_src, ne00, ne01, src0_row_size_aligned, head_dst_bytes);
                     break;
                 default:
                     break;
@@ -1410,10 +1447,15 @@ static int execute_op_rope_f32(struct htp_ops_context * octx) {
         if ((uint64_t) src0->ne[0] * (uint64_t) src0->ne[1] != (uint64_t) dst->ne[0]) {
             return HTP_STATUS_INVAL_PARAMS;
         }
-        if (dst->type != HTP_TYPE_F32 && dst->type != HTP_TYPE_F16 && dst->type != HTP_TYPE_Q8_0) {
+        if (dst->type != HTP_TYPE_F32 && dst->type != HTP_TYPE_F16 &&
+            dst->type != HTP_TYPE_Q8_0 && dst->type != HTP_TYPE_Q4_0 &&
+            dst->type != HTP_TYPE_TQ4_0 && dst->type != HTP_TYPE_TQ3_0) {
             return HTP_STATUS_NO_SUPPORT;
         }
-        if (dst->type == HTP_TYPE_Q8_0 && (src0->ne[0] < 32u || (src0->ne[0] & 31u) != 0)) {
+        if ((dst->type == HTP_TYPE_Q8_0 || dst->type == HTP_TYPE_Q4_0) && (src0->ne[0] < 32u || (src0->ne[0] & 31u) != 0)) {
+            return HTP_STATUS_NO_SUPPORT;
+        }
+        if ((dst->type == HTP_TYPE_TQ4_0 || dst->type == HTP_TYPE_TQ3_0) && (src0->ne[0] < 128u || (src0->ne[0] & 127u) != 0)) {
             return HTP_STATUS_NO_SUPPORT;
         }
         const uint32_t ne02 = src0->ne[2];

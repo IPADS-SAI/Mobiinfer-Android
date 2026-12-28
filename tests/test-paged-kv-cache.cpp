@@ -36,11 +36,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <random>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #ifdef __linux__
@@ -629,7 +631,73 @@ static void test_state_save_restore(
     const float diff = max_abs_diff(logits_orig, logits_restored);
     GGML_ASSERT(diff == 0.0f);
 
+    // The same sequence can occupy several physical runs before save and a
+    // single compact run after restore. The device copy must preserve all rows.
+    auto * mem = llama_get_memory(ctx.get());
+    GGML_ASSERT(llama_memory_seq_rm(mem, 0, 32, 232));
+    const auto flags = LLAMA_STATE_SEQ_FLAGS_ON_DEVICE;
+    std::vector<uint8_t> device(llama_state_seq_get_size_ext(ctx.get(), 0, flags));
+    GGML_ASSERT(!device.empty());
+    GGML_ASSERT(llama_state_seq_get_data_ext(ctx.get(), device.data(), device.size(), 0, flags) == device.size());
+
+    auto serialize = [&]() {
+        std::vector<uint8_t> bytes(llama_state_seq_get_size(ctx.get(), 0));
+        GGML_ASSERT(!bytes.empty());
+        GGML_ASSERT(llama_state_seq_get_data(ctx.get(), bytes.data(), bytes.size(), 0) == bytes.size());
+        return bytes;
+    };
+    const auto expected = serialize();
+    llama_memory_clear(mem, true);
+    GGML_ASSERT(llama_state_seq_set_data_ext(ctx.get(), device.data(), device.size(), 0, flags) == device.size());
+    GGML_ASSERT(serialize() == expected);
+    GGML_ASSERT(decode_tokens(ctx.get(), { 9 }, 601, 0) == 0);
+    const auto from_device = get_last_logits(ctx.get(), n_vocab);
+
+    llama_memory_clear(mem, true);
+    GGML_ASSERT(llama_state_seq_set_data(ctx.get(), expected.data(), expected.size(), 0) == expected.size());
+    GGML_ASSERT(decode_tokens(ctx.get(), { 9 }, 601, 0) == 0);
+    GGML_ASSERT(get_last_logits(ctx.get(), n_vocab) == from_device);
+
     printf("  PASS (%s): state save/restore shrunk 3->1->3 pages, diff=%.3e\n", label, diff);
+}
+
+// Restore a compact device snapshot into the holes left by a second sequence,
+// then save the same payload again. More runs can require more padding.
+static void test_device_state_split(llama_model * model) {
+    auto cp = llama_context_default_params();
+    cp.n_ctx = cp.n_batch = cp.n_ubatch = 256;
+    cp.n_seq_max = 2;
+    cp.kv_unified = true;
+    cp.n_threads = cp.n_threads_batch = 2;
+    cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    cp.type_k = cp.type_v = GGML_TYPE_Q8_0;
+
+    llama_context_ptr ctx(llama_init_from_model(model, cp));
+    GGML_ASSERT(ctx);
+    auto * mem = llama_get_memory(ctx.get());
+    auto save = [&](llama_seq_id seq, llama_state_seq_flags flags = 0) {
+        std::vector<uint8_t> data(llama_state_seq_get_size_ext(ctx.get(), seq, flags));
+        GGML_ASSERT(!data.empty());
+        GGML_ASSERT(llama_state_seq_get_data_ext(ctx.get(), data.data(), data.size(), seq, flags) == data.size());
+        return data;
+    };
+    const auto flags = LLAMA_STATE_SEQ_FLAGS_ON_DEVICE;
+    GGML_ASSERT(decode_tokens(ctx.get(), { 1, 2, 3, 4, 5, 6, 7, 8 }, 0, 0) == 0);
+    const auto reference = save(0);
+    const auto compact = save(0, flags);
+
+    llama_memory_clear(mem, true);
+    GGML_ASSERT(decode_tokens(ctx.get(), std::vector<llama_token>(16, 31), 0, 1) == 0);
+    GGML_ASSERT(llama_memory_seq_rm(mem, 1, 3, 6));
+    const auto peer = save(1);
+    GGML_ASSERT(llama_state_seq_set_data_ext(ctx.get(), compact.data(), compact.size(), 0, flags) == compact.size());
+    GGML_ASSERT(save(0) == reference);
+    GGML_ASSERT(save(1) == peer);
+
+    const auto split = save(0, flags);
+    llama_memory_clear(mem, true);
+    GGML_ASSERT(llama_state_seq_set_data_ext(ctx.get(), split.data(), split.size(), 0, flags) == split.size());
+    GGML_ASSERT(save(0) == reference);
 }
 
 // ---------------------------------------------------------------------------
@@ -675,13 +743,13 @@ static void test_env_var_knobs(llama_model * model) {
 static void test_multistream(llama_model * model, uint32_t n_vocab) {
     printf("[Test 6] Testing non-unified multi-stream KV + seq_cp equivalence...\n");
 
-    auto make_ctx = [&](bool paged) {
+    auto make_ctx = [&](bool paged, uint32_t n_seq = 2, bool unified = false) {
         llama_context_params cp = llama_context_default_params();
         cp.n_ctx               = 2048;
         cp.n_batch             = 512;
         cp.n_ubatch            = 256;
-        cp.n_seq_max           = 2;
-        cp.kv_unified          = false;
+        cp.n_seq_max           = n_seq;
+        cp.kv_unified          = unified;
         cp.n_threads           = 2;
         cp.n_threads_batch     = 2;
         cp.flash_attn_type     = LLAMA_FLASH_ATTN_TYPE_ENABLED;
@@ -714,6 +782,74 @@ static void test_multistream(llama_model * model, uint32_t n_vocab) {
     GGML_ASSERT(decode_tokens(ctx_ref.get(),   { 29 }, 300, 1) == 0);
     GGML_ASSERT(decode_tokens(ctx_paged.get(), { 29 }, 300, 1) == 0);
     GGML_ASSERT(max_abs_diff(get_last_logits(ctx_ref.get(), n_vocab), get_last_logits(ctx_paged.get(), n_vocab)) < 1e-5f);
+
+    // Saving an independent peer must not force an early RoPE update on a
+    // different sequence, even when the two sequences share one KV stream.
+    for (bool unified : { false, true }) {
+        auto ctx = make_ctx(false, 2, unified);
+        auto * mem = llama_get_memory(ctx.get());
+        auto save = [&](llama_seq_id seq) {
+            std::vector<uint8_t> data(llama_state_seq_get_size(ctx.get(), seq));
+            GGML_ASSERT(!data.empty());
+            GGML_ASSERT(llama_state_seq_get_data(ctx.get(), data.data(), data.size(), seq) == data.size());
+            return data;
+        };
+        GGML_ASSERT(decode_tokens(ctx.get(), { 1, 2, 3, 4 }, 0, 0) == 0);
+        GGML_ASSERT(decode_tokens(ctx.get(), { 6, 7, 8, 9 }, 0, 1) == 0);
+        const auto first = save(0);
+        const auto peer  = save(1);
+        llama_memory_seq_add(mem, 0, 0, -1, 1);
+        GGML_ASSERT(save(1) == peer);
+        GGML_ASSERT(mem->init_update(ctx.get(), false)->get_status() == LLAMA_MEMORY_STATUS_SUCCESS);
+        llama_memory_seq_add(mem, 0, 0, -1, -1);
+        GGML_ASSERT(save(0) == first);
+        GGML_ASSERT(save(1) == peer);
+    }
+
+    // Compare seq_cp followed immediately by save/restore with a completed copy.
+    // A failed restore may overwrite part of its stream, so check the surviving peer.
+    for (bool paged : { false, true }) {
+        auto run = [&](bool eager, llama_seq_id restore, bool chain, bool truncate) {
+            auto ctx = make_ctx(paged, chain ? 3 : 2);
+            auto * mem = llama_get_memory(ctx.get());
+            auto save = [&](llama_seq_id seq) {
+                std::vector<uint8_t> data(llama_state_seq_get_size(ctx.get(), seq));
+                GGML_ASSERT(!data.empty());
+                GGML_ASSERT(llama_state_seq_get_data(ctx.get(), data.data(), data.size(), seq) == data.size());
+                return data;
+            };
+            GGML_ASSERT(decode_tokens(ctx.get(), { 9, 8, 7, 6 }, 0, 1) == 0);
+            const auto state = save(1);
+            GGML_ASSERT(decode_tokens(ctx.get(), { 1, 2, 3, 4 }, 0, 0) == 0);
+            llama_memory_seq_cp(mem, 0, 1, 0, -1);
+            if (chain) {
+                llama_memory_seq_cp(mem, 1, 2, 0, -1);
+            }
+            if (eager) {
+                GGML_ASSERT(ctx->memory_update(false));
+            }
+            const llama_seq_id peer = chain ? 2 : 1;
+            const auto copied = save(peer);
+            const size_t size = truncate ? state.size() - 1 : state.size();
+            const size_t loaded = llama_state_seq_set_data(ctx.get(), state.data(), size, restore);
+            GGML_ASSERT(loaded == (truncate ? 0 : state.size()));
+            GGML_ASSERT(decode_tokens(ctx.get(), { 5 }, 4, peer) == 0);
+            if (chain) {
+                GGML_ASSERT(save(restore) == state);
+            }
+            return std::make_pair(copied, get_last_logits(ctx.get(), n_vocab));
+        };
+        auto check = [&](llama_seq_id restore, bool chain, bool truncate) {
+            const auto eager  = run(true,  restore, chain, truncate);
+            const auto queued = run(false, restore, chain, truncate);
+            GGML_ASSERT(queued.first  == eager.first);
+            GGML_ASSERT(queued.second == eager.second);
+        };
+        check(1, false, false); // restore destination
+        check(0, false, false); // restore source
+        check(1, true,  false); // restore middle of 0 -> 1 -> 2
+        check(0, false, true);  // incomplete restore of source
+    }
 
     printf("  PASS: non-unified multi-stream + seq_cp exact match!\n");
 }
@@ -755,6 +891,68 @@ static void test_k_shift(llama_model * model, uint32_t n_vocab) {
     GGML_ASSERT(llama_memory_seq_rm (llama_get_memory(ctx_paged.get()), 0, 32, 232));
     llama_memory_seq_add(llama_get_memory(ctx_ref.get()),   0, 232, -1, -200);
     llama_memory_seq_add(llama_get_memory(ctx_paged.get()), 0, 232, -1, -200);
+
+    // Save before decode has applied a pending shift. Compare against the same
+    // sequence explicitly updated before serialization, including its next logits.
+    auto roundtrip = [&](bool eager, bool full, bool paged) {
+        auto src = make_ctx(paged);
+        auto dst = make_ctx(paged);
+        GGML_ASSERT(decode_tokens(src.get(), prompt, 0, 0) == 0);
+        auto * mem = llama_get_memory(src.get());
+        GGML_ASSERT(llama_memory_seq_rm(mem, 0, 32, 232));
+        llama_memory_seq_add(mem, 0, 232, -1, -200);
+        if (eager) {
+            GGML_ASSERT(src->memory_update(false));
+        }
+        std::vector<uint8_t> state(full ? llama_state_get_size(src.get()) : llama_state_seq_get_size(src.get(), 0));
+        GGML_ASSERT(!state.empty());
+        GGML_ASSERT(mem->init_update(src.get(), false)->get_status() ==
+                (eager ? LLAMA_MEMORY_STATUS_NO_UPDATE : LLAMA_MEMORY_STATUS_SUCCESS));
+        if (full) {
+            GGML_ASSERT(llama_state_get_data(src.get(), state.data(), state.size()) == state.size());
+            GGML_ASSERT(llama_state_set_data(dst.get(), state.data(), state.size()) == state.size());
+        } else {
+            GGML_ASSERT(llama_state_seq_get_data(src.get(), state.data(), state.size(), 0) == state.size());
+            GGML_ASSERT(llama_state_seq_set_data(dst.get(), state.data(), state.size(), 0) == state.size());
+        }
+        GGML_ASSERT(mem->init_update(src.get(), false)->get_status() == LLAMA_MEMORY_STATUS_NO_UPDATE);
+        GGML_ASSERT(decode_tokens(dst.get(), { 1 }, 400, 0) == 0);
+        return std::make_pair(state, get_last_logits(dst.get(), n_vocab));
+    };
+    for (bool paged : { false, true }) {
+        for (bool full : { false, true }) {
+            const auto eager = roundtrip(true, full, paged);
+            const auto queued = roundtrip(false, full, paged);
+            printf("  K-shift saved state paged=%d full=%d equal=%d max_diff=%.9g\n",
+                    paged, full, eager.first == queued.first, max_abs_diff(eager.second, queued.second));
+            GGML_ASSERT(eager.second == queued.second);
+            GGML_ASSERT(eager.first == queued.first);
+        }
+
+#ifndef _WIN32
+        // A streamed checkpoint embeds the payload until a pending shift moves
+        // it back to RAM. The size query must anticipate that change without
+        // performing the migration itself.
+        auto ctx = make_ctx(paged);
+        GGML_ASSERT(decode_tokens(ctx.get(), prompt, 0, 0) == 0);
+        llama_synchronize(ctx.get());
+        auto * kv = dynamic_cast<llama_kv_cache *>(llama_get_memory(ctx.get()));
+        const auto path = std::filesystem::temp_directory_path() /
+            ("test-shift-save-" + std::to_string(ggml_time_us()));
+        GGML_ASSERT(kv && kv->enable_flash_streaming(path.string()) > 0);
+        GGML_ASSERT(llama_memory_seq_rm(kv, 0, 32, 232));
+        llama_memory_seq_add(kv, 0, 232, -1, -200);
+        const auto flags = LLAMA_STATE_SEQ_FLAGS_ON_DEVICE;
+        std::vector<uint8_t> device(llama_state_seq_get_size_ext(ctx.get(), 0, flags));
+        GGML_ASSERT(!device.empty() && kv->is_flash_streaming());
+        GGML_ASSERT(llama_state_seq_get_data_ext(ctx.get(), device.data(), device.size(), 0, flags) == device.size());
+        GGML_ASSERT(!kv->is_flash_streaming());
+        llama_memory_clear(kv, true);
+        GGML_ASSERT(llama_state_seq_set_data_ext(ctx.get(), device.data(), device.size(), 0, flags) == device.size());
+        GGML_ASSERT(decode_tokens(ctx.get(), { 1 }, 400, 0) == 0);
+        GGML_ASSERT(get_last_logits(ctx.get(), n_vocab) == roundtrip(true, false, paged).second);
+#endif
+    }
 
     // Next decode triggers build_graph_shift + RoPE K-shift on paged KV, then attends shifted keys
     float max_diff = 0.0f;
@@ -1455,8 +1653,69 @@ static void test_prefill_reserve_and_resize_storm() {
     printf("  PASS: upfront llama_memory_reserve() & resize-storm elimination verified!\n");
 }
 
+// Exercise mixed CPU / Meta KV storage using a CPU-backed tensor-split device.
+static llama_model_ptr make_cpu_meta_model() {
+    auto gguf = make_synthetic_llama_gguf(8, 256, 4, 2, 384, 128, 32768);
+    ggml_backend_dev_t devs[] = { ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), nullptr };
+    GGML_ASSERT(devs[0]);
+    auto mp = llama_model_default_params();
+    mp.progress_callback = silent_progress;
+    mp.devices = devs;
+    mp.split_mode = LLAMA_SPLIT_MODE_TENSOR;
+    mp.n_gpu_layers = 4;
+    size_t seed = 731;
+    llama_model_ptr model(llama_model_init_from_user(gguf.get(), set_tensor_data_det, &seed, mp));
+    GGML_ASSERT(model);
+
+    return model;
+}
+
+static void test_cpu_meta_paged_kv() {
+    auto model = make_cpu_meta_model();
+    auto cp = llama_context_default_params();
+    cp.n_ctx = 32768;
+    cp.n_batch = cp.n_ubatch = 128;
+    cp.n_threads = cp.n_threads_batch = 2;
+    cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    cp.kv_paged = true;
+    cp.kv_page_size = 256;
+    cp.kv_paged_init_pages = 1;
+    cp.offload_kqv = true;
+    llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+    GGML_ASSERT(ctx);
+    auto * kv = dynamic_cast<llama_kv_cache *>(llama_get_memory(ctx.get()));
+    GGML_ASSERT(kv);
+    bool saw_meta = false;
+    for (const auto & entry : llama_get_memory_breakdown(ctx.get())) {
+        auto * dev = ggml_backend_buft_get_device(entry.first);
+        if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_META && entry.second.context > 0) {
+            saw_meta = true;
+            GGML_ASSERT(!ggml_backend_buft_is_host(entry.first));
+            GGML_ASSERT(!ggml_backend_buft_is_host_addressable(entry.first));
+        }
+    }
+    GGML_ASSERT(saw_meta);
+
+    // The scheduler and the paged cache must both use the per-device
+    // tensors, including during direct copies between KV allocations.
+    auto run = [&](bool resize) {
+        llama_memory_clear(kv, true);
+        GGML_ASSERT(decode_tokens(ctx.get(), { 1, 2, 3, 4 }, 0, 0) == 0);
+        if (resize) {
+            GGML_ASSERT(llama_memory_reserve(kv, 1024));
+            GGML_ASSERT(llama_memory_trim(kv) > 0);
+        }
+        GGML_ASSERT(decode_tokens(ctx.get(), { 5 }, 4, 0) == 0);
+        return get_last_logits(ctx.get(), 128);
+    };
+    const auto expected = run(false);
+    GGML_ASSERT(expected == run(true));
+}
+
 int main() {
     ggml_backend_load_all();
+
+    test_cpu_meta_paged_kv();
 
     // Small fast model for correctness, compaction, state restore, multi-stream tests
     const uint32_t n_vocab = 128;
@@ -1481,6 +1740,7 @@ int main() {
     test_state_save_restore(small_model.get(), n_vocab, true,  GGML_TYPE_F16,  GGML_TYPE_F16,  "FA=ON  F16/F16");
     test_state_save_restore(small_model.get(), n_vocab, false, GGML_TYPE_F16,  GGML_TYPE_F16,  "FA=OFF F16/F16 (v_trans)");
     test_state_save_restore(small_model.get(), n_vocab, true,  GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, "FA=ON  Q8_0/Q8_0");
+    test_device_state_split(small_model.get());
 
     test_env_var_knobs(small_model.get());
     test_multistream(small_model.get(), n_vocab);

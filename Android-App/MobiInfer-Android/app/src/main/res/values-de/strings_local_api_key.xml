@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="local_api_saved_key">API-Key (gespeichert, leer lassen zum Behalten)</string>
+    <string name="local_api_forget_key">Gespeicherten API-Key löschen</string>
+    <string name="local_api_clear_input">Eingabe löschen</string>
+    <string name="local_api_key_invalid">Gib einen nicht leeren Key ohne Steuerzeichen ein, der in eine HTTP-Headerzeile passt.</string>
+    <string name="local_api_key_save_failed">Der API-Key konnte nicht sicher gespeichert werden. Versuche es erneut.</string>
+    <string name="local_api_key_read_failed">Der gespeicherte Key konnte nicht gelesen werden. Versuche es erneut oder lösche ihn und gib einen neuen Key ein.</string>
+    <string name="local_api_key_forget_failed">Der gespeicherte Key konnte nicht gelöscht werden. Versuche es erneut.</string>
+</resources>

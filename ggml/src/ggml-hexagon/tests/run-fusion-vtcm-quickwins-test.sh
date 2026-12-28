@@ -5,6 +5,7 @@ set -euo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 HEX_DIR=$(cd "$HERE/.." && pwd)
+source "$HERE/htp-fusion-srcs.sh"
 GGML_SRC=$(cd "$HEX_DIR/.." && pwd)
 GGML_INC=$(cd "$GGML_SRC/../include" && pwd)
 
@@ -25,8 +26,11 @@ trap 'rm -rf "$TMP"' EXIT
     -DGGML_VERSION=\"test\" -DGGML_COMMIT=\"test\" -D__fp16=uint16_t \
     -I "$GGML_INC" -I "$GGML_SRC" -I "$HEX_DIR" -I "$HEX_DIR/htp" \
     "$HERE/test-fusion-vtcm-quickwins.cpp" \
-    "$HEX_DIR/htp-fusion.cpp" \
+    "${HTP_FUSION_SRCS[@]}" \
     "$HEX_DIR/htp-kparams.cpp" \
+    "$HEX_DIR/htp-kparams-mm.cpp" \
+    "$HEX_DIR/htp-kparams-attn.cpp" \
+    "$HEX_DIR/htp-kparams-conv.cpp" \
     "$HEX_DIR/htp-opnode.cpp" \
     "$TMP/ggml.o" "$TMP/ggml-quants.o" \
     -lm -lpthread \

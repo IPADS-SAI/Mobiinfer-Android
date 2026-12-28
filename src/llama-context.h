@@ -7,9 +7,11 @@
 #include "llama-model-config.h"
 #include "llama-decode-progress.h"
 #include "llama-graph.h"
+#include "llama-memory.h"
 #include "llama-adapter.h"
 #include "llama-impl.h"
 #include "llama-moe-step.h"
+#include "llama-kv-block-index.h"
 #include "llama-qwen4-kv-streamer.h"
 
 #include "ggml-cpp.h"
@@ -148,6 +150,75 @@ struct llama_dspine_step_state {
     int64_t              sel_walk_us    = 0;
     int64_t              step_calls     = 0;
     int64_t              step_us        = 0;
+
+    // Block-Mean & Quest Key Proxy Sparse Selector state (LLAMA_DSPINE_FALLBACK_MODE=2..5, 0 bytes when unused)
+    struct block_mean_proxy_state {
+        struct layer_q_cache {
+            const llama_model * tgt_model          = nullptr;
+            int32_t             tgt_lid            = -1;
+            int32_t             aux_tap_idx        = -1;
+            int32_t             n_embd             = 0;
+            int32_t             n_head             = 0;
+            int32_t             n_head_kv          = 0;
+            int32_t             n_hd               = 0;
+            int32_t             n_rot              = 0;
+            float               eps                = 1e-6f;
+            float               freq_base          = 5000000.0f;
+            bool                rope_neox          = true;
+            bool                has_q_norm         = false;
+            bool                valid              = false;
+            ggml_type           wq_type            = GGML_TYPE_COUNT;
+            size_t              wq_row_bytes       = 0;
+            std::vector<float>  attn_norm;
+            std::vector<float>  q_norm;
+            std::vector<float>  inv_freq; // [n_rot / 2] precomputed RoPE inverse frequencies
+            std::vector<uint8_t> wq_raw;  // [n_head * n_hd, wq_row_bytes] row-major quantized W_q (native or Q8_0)
+            std::vector<float>  wq;       // fallback row-major F32 when CPU vec_dot is unavailable
+        };
+        struct layer_k_cache {
+            const llama_kv_cache * tgt_kv          = nullptr;
+            ggml_type              k_type          = GGML_TYPE_COUNT;
+            llama_seq_id           seq_id            = -1;
+            uint64_t               kv_gen            = 0;
+            uint64_t               clear_gen         = 0;
+            uint64_t               edit_gen          = 0;
+            llama_pos              cached_mid_hi_pos = -1;
+            int32_t                tgt_lid           = -1;
+            int32_t                stream_off      = 0;
+            int32_t                last_anc_pos    = -1;
+            int32_t                cached_n_cells  = 0;
+            int32_t                cached_n_sink   = 0;
+            int32_t                cached_w_loc    = 0;
+            int32_t                sink_cell0      = -1;
+            int32_t                sink_cell_last  = -1;
+            int32_t                n_k_dim         = 0;
+            int32_t                n_full_blocks   = 0;
+            std::vector<float>     sink_mean;
+            std::vector<float>     blk_means; // [n_full_blocks * n_k_dim]
+            std::vector<int32_t>   blk_cell0; // [n_full_blocks]
+        };
+        std::array<layer_q_cache, 5>        q_cache;
+        std::array<layer_k_cache, 5>        k_cache;
+        std::array<llama_kv_block_index, 5> quest_index;
+        std::vector<uint8_t>         raw_k_buf;
+        std::vector<float>           deq_k_buf;
+        std::vector<float>           x_norm_buf;
+        std::vector<uint8_t>         x_q_buf;
+        std::vector<float>           q_vec_buf;
+        std::vector<float>           cos_r_buf;
+        std::vector<float>           sin_r_buf;
+        std::vector<float>           loc_mean_buf;
+        std::vector<float>           tail_mean_buf;
+        std::vector<float>           block_scores_buf;
+        std::vector<float>           head_scores_buf; // [n_head * n_blocks] for lock-free parallel scoring
+        std::vector<int32_t>         order_buf;
+        std::vector<std::pair<int32_t, int32_t>> chosen_buf; // (block_idx, n_cells_to_take)
+        int64_t                      prof_calls   = 0;
+        int64_t                      prof_dma_us  = 0;
+        int64_t                      prof_q_us    = 0;
+        int64_t                      prof_sc_us   = 0;
+        int64_t                      prof_tot_us  = 0;
+    } bm_proxy;
 
     // Host MiniTail-GRU + lm_head reranker scratch buffers (zero per-step heap allocations)
     std::vector<float>   mt_h_raw;          // [n_embd * n_prop]
@@ -472,15 +543,18 @@ struct llama_context {
     size_t moe_release_window_slabs(size_t target_bytes);
     size_t moe_restore_window_slabs(size_t target_bytes);
     int64_t moe_pressure_step(int32_t low_mb, int32_t high_mb, int32_t need_mb, int32_t cooldown_ms);
+    size_t  moe_reclaim_growth(int32_t low_mb);
     bool    moe_progressive_boot_pending() const;
     int64_t moe_progressive_boot_step(int32_t max_chunks, int32_t max_ms);
     void    set_kv_offload_dir(const char * dir);
     void    set_pressure_idle(bool idle);
+    void    set_kv_restore_priority(bool prioritize_over_moe);
     llama_pressure_stats get_pressure_stats() const;
     bool    can_restore_qsa_cache(int64_t headroom_kb) const;
     size_t  kv_flash_offload(bool idle_full_evict, bool already_synced = false);
     bool    kv_flash_restore(bool already_synced = false);
     bool    ensure_kv_resident_from_idle_offload();
+    bool    kv_restore_streaming_if_unpinned(bool already_synced = false);
 
     // Internal/test-only hook: when moe_slots is absent (host unit tests without packed experts),
     // tests can attach a Tier-3 MoE delegate to verify strict Tier 1->2->3 ordering and reverse restore.
@@ -702,6 +776,7 @@ private:
     void settle_moe_steps(bool drained);
 
     // TODO: read/write lora adapters and cvec
+    void apply_state_shifts(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags);
     size_t state_write_data(llama_io_write_i & io);
     size_t state_read_data (llama_io_read_i  & io);
 
@@ -790,8 +865,9 @@ private:
     struct kv_pressure_state {
         std::string           offload_dir;
         std::string           idle_file_path;
-        llama_kv_offload_mode mode                     = LLAMA_KV_OFFLOAD_MODE_NONE;
-        bool                  pressure_idle            = false;
+        llama_kv_offload_mode mode                           = LLAMA_KV_OFFLOAD_MODE_NONE;
+        bool                  pressure_idle                  = false;
+        bool                  prioritize_kv_restore_over_moe = false;
         size_t                offloaded_bytes          = 0;
         uint64_t              offload_clear_gen        = 0;
         int32_t               last_tier                = LLAMA_PRESSURE_TIER_NONE;
@@ -952,6 +1028,7 @@ private:
 
     llama_graph_layout_epoch current_layout_epoch() const;
     void graph_cache_init(size_t max_nodes);
+    llama_memory_status memory_update_status(bool optimize);
     void graph_cache_invalidate();
     void graph_cache_clear();
     void graph_cache_activate(int idx);

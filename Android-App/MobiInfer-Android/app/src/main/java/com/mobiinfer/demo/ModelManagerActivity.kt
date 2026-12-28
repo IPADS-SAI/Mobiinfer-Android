@@ -30,7 +30,6 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
-import androidx.recyclerview.widget.SimpleItemAnimator
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.button.MaterialButtonToggleGroup
 import com.google.android.material.textfield.TextInputEditText
@@ -209,6 +208,15 @@ class ModelManagerActivity : AppCompatActivity() {
 
         localApiController.setup()
         agentToolsController.setup()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            findViewById<View>(R.id.div_linux_shell).isVisible = true
+            findViewById<View>(R.id.settings_linux_shell).apply {
+                isVisible = true
+                setOnClickListener {
+                    startActivity(Intent(this@ModelManagerActivity, LinuxShellActivity::class.java))
+                }
+            }
+        }
         setupModelList()
         setupOrphanedModelStorage()
         setupVisionResolution()
@@ -219,6 +227,8 @@ class ModelManagerActivity : AppCompatActivity() {
         setupContextSize()
         setupSamplingTemperature()
         setupKvSnapshots()
+        setupContextFolding()
+        setupKvCachePrecision()
         setupImageParameters()
         imageApiController.setup()
         setupAdvancedAccordion()
@@ -931,6 +941,70 @@ class ModelManagerActivity : AppCompatActivity() {
         maxEntries = ModelPrefsStore.DEFAULT_KV_SNAPSHOT_MAX_ENTRIES
     )
 
+    private fun setupContextFolding() {
+        val toggle = findViewById<MaterialSwitch>(R.id.switch_context_folding)
+        toggle.isChecked = ModelPrefsStore.isContextFoldingEnabled(this)
+        toggle.setOnCheckedChangeListener { _, enabled ->
+            ModelPrefsStore.setContextFoldingEnabled(this, enabled)
+            RuntimeLogBuffer.log("context-fold", "Enabled=$enabled")
+            if (!isDestroyed && !isFinishing) {
+                Toast.makeText(
+                    this,
+                    if (enabled) R.string.context_folding_enabled_toast else R.string.context_folding_disabled_toast,
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+    }
+
+    private fun setupKvCachePrecision() {
+        val valueView = findViewById<TextView>(R.id.tv_kv_cache_precision_value)
+        val experimentalHint = findViewById<TextView>(R.id.tv_kv_cache_precision_experimental_hint)
+        val options: List<Pair<String, MaterialButton>> = listOf(
+            ModelPrefsStore.KV_PRECISION_AUTO to findViewById(R.id.btn_kv_auto),
+            ModelPrefsStore.KV_PRECISION_F16 to findViewById(R.id.btn_kv_f16),
+            ModelPrefsStore.KV_PRECISION_Q8_0 to findViewById(R.id.btn_kv_q8),
+            ModelPrefsStore.KV_PRECISION_TQ4_0 to findViewById(R.id.btn_kv_tq4),
+        )
+
+        fun labelResFor(mode: String): Int = when (mode) {
+            ModelPrefsStore.KV_PRECISION_F16 -> R.string.kv_cache_precision_f16
+            ModelPrefsStore.KV_PRECISION_Q8_0 -> R.string.kv_cache_precision_q8
+            ModelPrefsStore.KV_PRECISION_TQ4_0 -> R.string.kv_cache_precision_tq4_full
+            else -> R.string.kv_cache_precision_auto
+        }
+
+        fun render(selected: String) {
+            valueView.setText(labelResFor(selected))
+            experimentalHint.visibility = if (selected == ModelPrefsStore.KV_PRECISION_TQ4_0) {
+                View.VISIBLE
+            } else {
+                View.GONE
+            }
+            for ((mode, btn) in options) {
+                styleContextPresetButton(btn, mode == selected)
+            }
+        }
+
+        render(ModelPrefsStore.getKvCachePrecision(this))
+        for ((mode, btn) in options) {
+            btn.setOnClickListener {
+                val previous = ModelPrefsStore.getKvCachePrecision(this)
+                if (previous == mode) return@setOnClickListener
+                ModelPrefsStore.setKvCachePrecision(this, mode)
+                render(mode)
+                RuntimeLogBuffer.log("kv-cache", "Precision=$mode")
+                if (!isDestroyed && !isFinishing) {
+                    Toast.makeText(
+                        this,
+                        getString(R.string.kv_cache_precision_changed_toast, getString(labelResFor(mode))),
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+        }
+    }
+
     private fun setupKvSnapshots() {
         val toggle = findViewById<MaterialSwitch>(R.id.switch_kv_snapshot)
         toggle.isChecked = LlamaEngine.isKvSnapshotEnabled(this)
@@ -1089,6 +1163,7 @@ class ModelManagerActivity : AppCompatActivity() {
         }
         if (model.id != previous.id) {
             LlamaEngine.setSelectedModel(this, model.id)
+            ImageIdleReleaseController.onModelSelectionChanged(model.id)
             lifecycleScope.launch {
                 engine.stopLocalApi()
                 localApiController.refresh()
@@ -1254,7 +1329,9 @@ class ModelManagerActivity : AppCompatActivity() {
             override fun canScrollVertically(): Boolean = false
         }
         recyclerModels.adapter = modelAdapter
-        (recyclerModels.itemAnimator as? SimpleItemAnimator)?.supportsChangeAnimations = false
+        // ExpandedRecyclerView sits inside an outer ScrollView and renders a static
+        // catalog list; disabling item animations avoids residual move/change jitter.
+        recyclerModels.itemAnimator = null
         recyclerModels.isNestedScrollingEnabled = false
         recyclerModels.overScrollMode = View.OVER_SCROLL_NEVER
         recyclerModels.setHasFixedSize(false)
@@ -1584,20 +1661,21 @@ class ModelManagerActivity : AppCompatActivity() {
             // SHA-256 fingerprint cache), per-family residual adapter verification,
             // and orphaned model directory scan.
             data class DeepRefreshResult(
-                val updateAvailableIds: Set<String>,
+                val updatesByModelId: Map<String, ModelStorage.BundleUpdateInfo>,
                 val verifiedResidualByFamily: Map<String, Boolean>,
                 val orphans: List<ModelStorage.OrphanedModelDir>,
             )
             val deep = withContext(Dispatchers.IO) {
                 ModelStorage.ensureDigestCacheLoaded(applicationContext)
-                val updateIds = LinkedHashSet<String>()
+                val updates = LinkedHashMap<String, ModelStorage.BundleUpdateInfo>()
                 for (model in fast.models) {
                     coroutineContext.ensureActive()
                     if (model.retired) continue
                     val currentUi = fast.states[model.id] ?: continue
                     if (currentUi.state != ModelRowState.READY) continue
-                    if (LlamaEngine.hasBundleUpdate(applicationContext, model)) {
-                        updateIds.add(model.id)
+                    val info = LlamaEngine.inspectBundleUpdate(applicationContext, model)
+                    if (info.hasAnyUpdate) {
+                        updates[model.id] = info
                     }
                 }
                 val verifiedResidual = LinkedHashMap<String, Boolean>()
@@ -1622,17 +1700,18 @@ class ModelManagerActivity : AppCompatActivity() {
                 } else {
                     emptyList()
                 }
-                DeepRefreshResult(updateIds, verifiedResidual, resolvedOrphans)
+                DeepRefreshResult(updates, verifiedResidual, resolvedOrphans)
             }
             coroutineContext.ensureActive()
             if (isDestroyed || isFinishing) return@launch
-            for (id in deep.updateAvailableIds) {
+            for ((id, info) in deep.updatesByModelId) {
                 if (modelAdapter.stateOf(id) == ModelRowState.READY) {
                     modelAdapter.updateRow(
                         id,
                         ModelRowUi(
                             state = ModelRowState.UPDATE_AVAILABLE,
-                            running = LlamaEngine.loadedModelId == id
+                            running = LlamaEngine.loadedModelId == id,
+                            updateInfo = info,
                         )
                     )
                 }

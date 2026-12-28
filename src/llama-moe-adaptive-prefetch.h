@@ -32,10 +32,13 @@ struct adaptive_lookahead_config {
     bool    enabled            = true;
     int32_t window_steps       = 4;   // sliding window length [2..32]
     int32_t min_residency_pct  = 60;  // min partial-layer residency % to step to 0 (unless self_hit >= 97.5%)
-    int32_t down_cooldown      = 4;   // min steps after a transition before stepping down again
-    int32_t up_cooldown        = 2;   // min steps after a transition before stepping up
-    int32_t up_min_samples     = 2;   // min recent steps needed to trigger recovery step-up
-    int32_t prefill_reset_rows = 256; // long prefill token threshold for proactive recovery
+    int32_t down_cooldown          = 4;   // min steps after a transition before stepping down again
+    int32_t up_cooldown            = 2;   // min steps after a transition before stepping up
+    int32_t zero_exit_cooldown     = 8;   // min dwell steps at depth=0 before normal non-severe 0->4 wake (avoids HTP graph-flip chatter)
+    int32_t zero_reenter_cooldown  = 24;  // min dwell steps after waking 0->4 before re-entering depth=0 (doubles per repeat up to zero_flip_max_cooldown)
+    int32_t zero_flip_max_cooldown = 64;  // upper cap for exponential backoff on repeated 4<->0 HTP graph flips
+    int32_t up_min_samples         = 2;   // min recent steps needed to trigger recovery step-up
+    int32_t prefill_reset_rows     = 256; // long prefill token threshold for proactive recovery
 
     // Step-down thresholds (high -> mid)
     double   trim_hit_rate_pct       = 90.0;
@@ -53,14 +56,15 @@ struct adaptive_lookahead_config {
     // synchronous UFS misses). `zero_pf_min_saved_per_step` handles the
     // ultra-warm corner (e.g. 99.8% self_hit, 1 miss + 1 pf_used -> 50% saved
     // share) where absolute rescued volume cannot amortize lookahead overhead.
-    double   zero_self_hit_pct           = 93.5;
+    double   zero_self_hit_pct           = 95.0;
     double   zero_pf_hit_cap_pct         = 35.0;
     double   zero_pf_saved_share_cap_pct = 10.0;
     double   zero_pf_min_saved_per_step  = 2.0;
     double   zero_any_res_self_pct       = 97.5;
 
-    // Step-up recovery thresholds (with clean hysteresis deadbands)
-    double   up_from_zero_miss_pct        = 8.0;  // hit <= 92% (vs zero_self_hit >= 93.5% -> >= 1.5pp + 2-consec-step guard)
+    // Step-up recovery thresholds (with wide 5.0 pp hysteresis deadband:
+    // enter 0 at >= 95.0% self_hit vs exit 0 at <= 90.0% hit / >= 10.0% miss)
+    double   up_from_zero_miss_pct        = 10.0; // hit <= 90% (vs zero_self_hit >= 95.0% -> 5.0pp deadband + dwell cooldown)
     double   fast_up_from_zero_miss_pct   = 22.0; // 1-step severe cold-shift wake (e.g. domain switch hit <= 78%; strictly above 18% outlier)
     double   up_to_high_miss_pct          = 16.0; // hit <= 84%
 
@@ -123,9 +127,14 @@ public:
         cfg_ = config;
         cfg_.window_steps      = std::max<int32_t>(2, std::min<int32_t>(cfg_.window_steps, (int32_t) kMaxWindow));
         cfg_.min_residency_pct = std::max<int32_t>(0, std::min<int32_t>(cfg_.min_residency_pct, 100));
-        cfg_.down_cooldown     = std::max<int32_t>(1, cfg_.down_cooldown);
-        cfg_.up_cooldown       = std::max<int32_t>(1, cfg_.up_cooldown);
-        cfg_.up_min_samples    = std::max<int32_t>(1, std::min<int32_t>(cfg_.up_min_samples, cfg_.window_steps));
+        cfg_.down_cooldown          = std::max<int32_t>(1, cfg_.down_cooldown);
+        cfg_.up_cooldown            = std::max<int32_t>(1, cfg_.up_cooldown);
+        cfg_.zero_exit_cooldown     = std::max<int32_t>(cfg_.up_cooldown, cfg_.zero_exit_cooldown);
+        cfg_.zero_reenter_cooldown  = std::max<int32_t>(cfg_.down_cooldown, cfg_.zero_reenter_cooldown);
+        cfg_.zero_flip_max_cooldown = std::max<int32_t>(
+                std::max<int32_t>(cfg_.zero_exit_cooldown, cfg_.zero_reenter_cooldown),
+                cfg_.zero_flip_max_cooldown);
+        cfg_.up_min_samples         = std::max<int32_t>(1, std::min<int32_t>(cfg_.up_min_samples, cfg_.window_steps));
 
         cfg_.initial_residency_pct = std::max(0.0, std::min(100.0, cfg_.initial_residency_pct));
         last_residency_pct_        = cfg_.initial_residency_pct;
@@ -135,6 +144,7 @@ public:
         tier_idx_ = 0;
         clear_window();
         steps_since_change_ = 0;
+        zero_flip_count_    = 0;
 
         stats_ = {};
         stats_.configured_depth = configured_depth_;
@@ -221,6 +231,7 @@ public:
             tier_idx_ = target_idx;
             clear_window();
             steps_since_change_ = 0;
+            zero_flip_count_    = 0;
             ++stats_.transitions_up;
             ++stats_.prefill_resets;
             stats_.effective_depth = effective_depth();
@@ -278,6 +289,7 @@ public:
                 --tier_idx_;
                 clear_window();
                 steps_since_change_ = 0;
+                ++zero_flip_count_;
                 ++stats_.transitions_up;
                 stats_.effective_depth = effective_depth();
                 reset_uncached_caps(effective_depth());
@@ -286,7 +298,11 @@ public:
                 dec.reason    = "severe_miss_spike_from_zero";
                 return dec;
             }
-            if (win_count_ >= (size_t) cfg_.up_min_samples) {
+            const int32_t req_up_cooldown = from_zero
+                ? effective_zero_exit_cooldown()
+                : cfg_.up_cooldown;
+            if (steps_since_change_ >= req_up_cooldown &&
+                win_count_ >= (size_t) cfg_.up_min_samples) {
                 const double up_thresh = from_zero ? cfg_.up_from_zero_miss_pct : cfg_.up_to_high_miss_pct;
                 uint64_t recent_unique = 0;
                 uint64_t recent_misses = 0;
@@ -310,6 +326,9 @@ public:
                     --tier_idx_;
                     clear_window();
                     steps_since_change_ = 0;
+                    if (from_zero) {
+                        ++zero_flip_count_;
+                    }
                     ++stats_.transitions_up;
                     stats_.effective_depth = effective_depth();
                     reset_uncached_caps(effective_depth());
@@ -339,8 +358,14 @@ public:
 
         // 2. Check steady-state step-down over full sliding window
         if (tier_idx_ + 1 >= n_tiers_ ||
-            win_count_ < (size_t) cfg_.window_steps ||
-            steps_since_change_ < cfg_.down_cooldown) {
+            win_count_ < (size_t) cfg_.window_steps) {
+            return dec;
+        }
+        const int32_t next_depth = tiers_[(size_t) (tier_idx_ + 1)];
+        const int32_t req_down_cooldown = (next_depth == 0)
+            ? effective_zero_enter_cooldown()
+            : cfg_.down_cooldown;
+        if (steps_since_change_ < req_down_cooldown) {
             return dec;
         }
 
@@ -375,7 +400,6 @@ public:
         dec.win_pf_hit_pct         = pf_hit_pct;
         dec.win_pf_saved_share_pct = pf_saved_share_pct;
 
-        const int32_t next_depth = tiers_[(size_t) (tier_idx_ + 1)];
         bool step_down = false;
         const char * reason = "steady";
 
@@ -426,9 +450,13 @@ public:
         }
 
         if (step_down) {
+            const bool entering_zero = (next_depth == 0);
             ++tier_idx_;
             clear_window();
             steps_since_change_ = 0;
+            if (entering_zero) {
+                ++zero_flip_count_;
+            }
             ++stats_.transitions_down;
             stats_.effective_depth = effective_depth();
             reset_uncached_caps(effective_depth());
@@ -440,6 +468,28 @@ public:
     }
 
 private:
+    // Dwell cooldown before transitioning into depth=0 (HTP graph_flip=1).
+    // First cold->warm convergence uses normal down_cooldown (snappy); after
+    // any 0->4 wake, enforce zero_reenter_cooldown (24 -> 48 -> 64) to quench
+    // 4<->0 HTP graph rebuild storms.
+    int32_t effective_zero_enter_cooldown() const {
+        if (zero_flip_count_ < 2) {
+            return cfg_.down_cooldown;
+        }
+        const uint32_t repeat_idx = (zero_flip_count_ - 2) / 2;
+        const uint32_t shift = std::min<uint32_t>(repeat_idx, 4u);
+        const int64_t scaled = static_cast<int64_t>(cfg_.zero_reenter_cooldown) << shift;
+        return static_cast<int32_t>(std::min<int64_t>(scaled, cfg_.zero_flip_max_cooldown));
+    }
+
+    // Dwell cooldown at depth=0 before normal non-severe 0->4 wake (HTP graph_flip=1).
+    // Starts at zero_exit_cooldown (8 steps) and doubles on repeated flips (16 -> 32 -> 64).
+    int32_t effective_zero_exit_cooldown() const {
+        const uint32_t repeat_idx = zero_flip_count_ >= 3 ? ((zero_flip_count_ - 1) / 2) : 0u;
+        const uint32_t shift = std::min<uint32_t>(repeat_idx, 4u);
+        const int64_t scaled = static_cast<int64_t>(cfg_.zero_exit_cooldown) << shift;
+        return static_cast<int32_t>(std::min<int64_t>(scaled, cfg_.zero_flip_max_cooldown));
+    }
     void build_tiers(int32_t depth) {
         tiers_ = {0, 0, 0};
         if (depth <= 0) {
@@ -570,10 +620,11 @@ private:
     int32_t tier_idx_         = 0;
     std::array<int32_t, kMaxTiers> tiers_{0, 0, 0};
     std::array<adaptive_lookahead_sample, kMaxWindow> win_{};
-    size_t  win_head_           = 0;
-    size_t  win_count_          = 0;
-    int32_t steps_since_change_ = 0;
-    double  last_residency_pct_ = 0.0;
+    size_t   win_head_           = 0;
+    size_t   win_count_          = 0;
+    int32_t  steps_since_change_ = 0;
+    uint32_t zero_flip_count_    = 0;
+    double   last_residency_pct_ = 0.0;
     stats   stats_{};
     std::atomic<int32_t> uncached_total_cap_{0};
     std::atomic<int32_t> uncached_far_cap_{0};

@@ -1290,9 +1290,18 @@ void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq
 }
 
 void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    // Reading the count can itself fail. A partial restore has not touched any cache yet.
+    state_read_rejected_without_mutation_ = true;
+
     uint32_t cell_count;
     io.read(&cell_count, sizeof(cell_count));
 
+    // A recurrent sequence has at most one tail, even in a multi-sequence context.
+    if (seq_id != -1 && (seq_id < 0 || (uint32_t) seq_id >= size || cell_count > 1)) {
+        throw std::runtime_error("invalid recurrent sequence id or cell count");
+    }
+
+    state_read_rejected_without_mutation_ = false;
     bool res = true;
 
     res = res && state_read_meta(io, cell_count, seq_id);

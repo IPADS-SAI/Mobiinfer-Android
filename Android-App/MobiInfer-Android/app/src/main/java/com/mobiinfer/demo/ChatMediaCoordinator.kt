@@ -55,6 +55,7 @@ internal class ChatMediaCoordinator(
     private val onRefreshSendButtonState: () -> Unit,
     private val onScrollToBottom: () -> Unit,
     private val onPersistConversation: () -> Unit,
+    private val onPrepareFirstTurnContextIfNeeded: suspend () -> Unit,
     private val onSendPrompt: (
         userMsg: String,
         userMessageAlreadyAdded: Boolean,
@@ -77,6 +78,7 @@ internal class ChatMediaCoordinator(
     var pendingVideoUri: Uri? = null
 
     private var imagePrefillJob: Job? = null
+    private var prefillingMessageId: Long? = null
 
     var isProcessingVideo: Boolean = false
         private set
@@ -86,7 +88,13 @@ internal class ChatMediaCoordinator(
 
     fun cancelActiveImagePrefill() {
         imagePrefillJob?.cancel()
+        finishActiveImagePrefill(accepted = false)
+    }
+
+    private fun finishActiveImagePrefill(accepted: Boolean) {
         imagePrefillJob = null
+        prefillingMessageId?.let { finishImagePrefill(it, accepted) }
+        prefillingMessageId = null
     }
 
     fun clearPrefillState() {
@@ -297,6 +305,8 @@ internal class ChatMediaCoordinator(
                 imageBitmap = image.bitmap,
                 imageInfo = image.info,
                 isPrefilling = true,
+                // onStop can checkpoint the image before either model load or prefill succeeds.
+                excludeFromHistory = true,
                 imageUri = if (persistUri) uri.toString() else null,
                 documentName = attachedDoc?.fileName,
                 documentMeta = attachedDoc?.let { documentAttachmentCoordinatorProvider().formatDocumentMeta(it) },
@@ -309,11 +319,11 @@ internal class ChatMediaCoordinator(
         return msgId
     }
 
-    fun setImagePrefilling(msgId: Long, prefilling: Boolean) {
+    fun finishImagePrefill(msgId: Long, accepted: Boolean) {
         val index = messages.indexOfFirst { it.id == msgId }
         if (index < 0) return
         val message = messages[index] as? ChatMessage.UserMessage ?: return
-        messages[index] = message.copy(isPrefilling = prefilling)
+        messages[index] = message.copy(isPrefilling = false, excludeFromHistory = !accepted)
         chatAdapter.submitList(messages.toList())
     }
 
@@ -331,9 +341,9 @@ internal class ChatMediaCoordinator(
         }
         cancelActiveImagePrefill()
         onEnableInput(false)
+        prefillingMessageId = userMessageId
         imagePrefillJob = activity.lifecycleScope.launch(Dispatchers.IO) {
             val selfJob = coroutineContext[Job]
-            var msgId = userMessageId
             try {
                 val engine = engineProvider()
                 val image = preparedImage ?: MediaAttachmentHelper.prepareImage(
@@ -342,9 +352,9 @@ internal class ChatMediaCoordinator(
                     prompt = prompt,
                     preferRawRgb = engine.prefersDirectRgbImagePrefill(),
                 )
-                if (msgId == null) {
+                if (userMessageId == null) {
                     withContext(Dispatchers.Main) {
-                        msgId = addImageUserMessage(
+                        prefillingMessageId = addImageUserMessage(
                             uri = uri,
                             image = image,
                             persistUri = persistUriPermission,
@@ -354,6 +364,7 @@ internal class ChatMediaCoordinator(
                     }
                 }
 
+                onPrepareFirstTurnContextIfNeeded()
                 engine.resetPerformanceStats()
                 val prefillStartNs = System.nanoTime()
                 engine.prefillImage(
@@ -362,20 +373,14 @@ internal class ChatMediaCoordinator(
                     rawRgbWidth = image.rawRgbWidth,
                     rawRgbHeight = image.rawRgbHeight,
                 )
-                pendingImageProcessingMs = image.preparationMs +
-                    (System.nanoTime() - prefillStartNs) / 1_000_000
-
-                isImagePrefilled = true
+                val processingMs = image.preparationMs + (System.nanoTime() - prefillStartNs) / 1_000_000
 
                 withContext(Dispatchers.Main) {
-                    msgId?.let { setImagePrefilling(it, false) }
-                }
-                onPersistConversation()
-
-                withContext(Dispatchers.Main) {
-                    if (imagePrefillJob === selfJob) {
-                        imagePrefillJob = null
-                    }
+                    if (imagePrefillJob !== selfJob) return@withContext
+                    // sendPrompt checkpoints the accepted turn on the same UI dispatch.
+                    finishActiveImagePrefill(accepted = true)
+                    isImagePrefilled = true
+                    pendingImageProcessingMs = processingMs
                     onSendPrompt(
                         image.prompt,
                         true,
@@ -385,20 +390,14 @@ internal class ChatMediaCoordinator(
                 }
             } catch (e: CancellationException) {
                 withContext(NonCancellable + Dispatchers.Main) {
-                    if (imagePrefillJob === selfJob) {
-                        imagePrefillJob = null
-                    }
-                    msgId?.let { setImagePrefilling(it, false) }
+                    if (imagePrefillJob === selfJob) finishActiveImagePrefill(accepted = false)
                 }
                 throw e
             } catch (e: Exception) {
-                pendingImageProcessingMs = null
                 Log.e(TAG, "Error processing image", e)
                 withContext(Dispatchers.Main) {
-                    if (imagePrefillJob === selfJob) {
-                        imagePrefillJob = null
-                    }
-                    msgId?.let { setImagePrefilling(it, false) }
+                    if (imagePrefillJob !== selfJob) return@withContext
+                    finishActiveImagePrefill(accepted = false)
                     onEnableInput(true)
                     Toast.makeText(activity, activity.getString(R.string.toast_image_failed, e.message), Toast.LENGTH_SHORT).show()
                 }
@@ -457,6 +456,7 @@ internal class ChatMediaCoordinator(
                     }
                 }
 
+                onPrepareFirstTurnContextIfNeeded()
                 engine.resetPerformanceStats()
                 engine.prefillVideoFrames(extracted.frames) { current, total ->
                     withContext(Dispatchers.Main) {

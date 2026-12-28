@@ -687,8 +687,12 @@ llama_memory_t llama_context::get_memory() const {
 }
 
 bool llama_context::memory_update(bool optimize) {
+    return memory_update_status(optimize) == LLAMA_MEMORY_STATUS_SUCCESS;
+}
+
+llama_memory_status llama_context::memory_update_status(bool optimize) {
     if (!memory) {
-        return false;
+        return LLAMA_MEMORY_STATUS_NO_UPDATE;
     }
 
     {
@@ -700,14 +704,13 @@ bool llama_context::memory_update(bool optimize) {
                 } break;
             case LLAMA_MEMORY_STATUS_NO_UPDATE:
                 {
-                    // no updates need to be performed
-                    return false;
+                    return LLAMA_MEMORY_STATUS_NO_UPDATE;
                 }
             case LLAMA_MEMORY_STATUS_FAILED_PREPARE:
             case LLAMA_MEMORY_STATUS_FAILED_COMPUTE:
                 {
                     LLAMA_LOG_ERROR("%s: failed to prepare memory update\n", __func__);
-                    return false;
+                    return mctx->get_status();
                 }
         }
 
@@ -718,6 +721,7 @@ bool llama_context::memory_update(bool optimize) {
 
         if (!mctx->apply()) {
             LLAMA_LOG_ERROR("%s: failed to apply memory update\n", __func__);
+            return LLAMA_MEMORY_STATUS_FAILED_COMPUTE;
         }
     }
 
@@ -742,7 +746,7 @@ bool llama_context::memory_update(bool optimize) {
         }
     }
 
-    return true;
+    return LLAMA_MEMORY_STATUS_SUCCESS;
 }
 
 enum llama_pooling_type llama_context::pooling_type() const {
@@ -1101,7 +1105,16 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     // the new graph parameters
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
-    const auto gparams_probe = graph_params(graph_cache[active_graph_slot].res.get(), ubatch, mctx, gtype);
+    // The Flash KV top-k callback splits the graph before TOP_K_MASK. Use the
+    // pre-apply history for both graph selection and the streamer's B2 decision.
+    const bool qsa_stream_topk = kv_streaming_now && ubatch.n_tokens > 0 &&
+            stream_n_live_before > runtime_cfg.kv_offload_qsa_min_tokens;
+    auto ubatch_graph_params = [&](llm_graph_result * result) {
+        auto params = graph_params(result, ubatch, mctx, gtype);
+        params.cparams.qsa_stream_topk = qsa_stream_topk;
+        return params;
+    };
+    const auto gparams_probe = ubatch_graph_params(graph_cache[active_graph_slot].res.get());
 
     int hit_idx = -1;
     if (!graph_reuse_disable) {
@@ -1193,7 +1206,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             res = graph_cache[target_idx].res.get();
             graph_cache[target_idx].valid = false;
 
-            const auto gparams = graph_params(res, ubatch, mctx, gtype);
+            const auto gparams = ubatch_graph_params(res);
 
             if (res->has_residual_proj() && sched) {
                 ggml_backend_sched_synchronize(sched.get());
@@ -1474,9 +1487,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             sinfo_ptr = &mkv->get_current_sinfo();
         }
         if (sinfo_ptr) {
-            const uint32_t qsa_min_tokens = runtime_cfg.kv_offload_qsa_min_tokens;
             stream_kv->stream_begin_ubatch(*sinfo_ptr, stream_n_live_before, res->get_gf(),
-                    ubatch.n_tokens, qsa_min_tokens, model.hparams);
+                    ubatch.n_tokens, qsa_stream_topk, model.hparams);
             if (stream_kv->stream_has_io_error()) {
                 stream_kv->stream_end_ubatch();
                 LLAMA_LOG_ERROR("%s: failed to initialize Flash KV stream for ubatch\n", __func__);
@@ -1965,19 +1977,34 @@ int llama_context::decode_prepare_input(const llama_batch & batch_inp, const dec
 
     const uint32_t n_seq_max = cparams.kv_unified ? LLAMA_MAX_SEQ : cparams.n_seq_max;
 
-    // TODO: avoid this workaround in the future
+    if (decode_apply_tree_verify(armed, batch_inp) != 0) {
+        return -1;
+    }
+
+    if (!balloc->init(batch_inp, vocab, memory.get(), n_embd, n_seq_max, output_all)) {
+        LLAMA_LOG_ERROR("decode: failed to initialize batch\n");
+        return -1;
+    }
+
+    // PLE hashes previous tokens, which are ambiguous for an input shared across sequences.
+    if (hparams.ple_n_heads > 0 && balloc->has_coupled_sequences()) {
+        LLAMA_LOG_ERROR("decode: PLE does not support tokens shared by multiple sequences\n");
+        return -1;
+    }
+
+    // Only inspect sequence rows after the allocator validates them and fills implicit ids.
     if (has_samplers && batch_inp.logits) {
+        const auto & batch = balloc->get_batch();
         std::vector<int32_t> seq_output_count(n_seq_max, 0);
 
-        for (int32_t i = 0; i < batch_inp.n_tokens; ++i) {
+        for (int32_t i = 0; i < batch.n_tokens; ++i) {
+            // Embeddings expand the allocator's output mask, not the caller's sampling requests.
             if (batch_inp.logits[i] == 0) {
                 continue;
             }
 
-            const int ns = batch_inp.n_seq_id ? batch_inp.n_seq_id[i] : 1;
-
-            for (int32_t s = 0; s < ns; ++s) {
-                const llama_seq_id seq_id = batch_inp.seq_id ? batch_inp.seq_id[i][s] : 0;
+            for (int32_t s = 0; s < batch.n_seq_id[i]; ++s) {
+                const llama_seq_id seq_id = batch.seq_id[i][s];
 
                 seq_output_count[seq_id]++;
                 if (seq_output_count[seq_id] > 1) {
@@ -1987,15 +2014,6 @@ int llama_context::decode_prepare_input(const llama_batch & batch_inp, const dec
                 }
             }
         }
-    }
-
-    if (decode_apply_tree_verify(armed, batch_inp) != 0) {
-        return -1;
-    }
-
-    if (!balloc->init(batch_inp, vocab, memory.get(), n_embd, n_seq_max, output_all)) {
-        LLAMA_LOG_ERROR("decode: failed to initialize batch\n");
-        return -1;
     }
 
     const uint32_t n_tokens_all  = balloc->get_n_tokens();
@@ -2050,8 +2068,10 @@ int llama_context::decode_prepare_memory(const llama_batch & batch_inp, uint32_t
 
     bool did_optimize = false;
 
-    // handle any pending shifts/copies
-    memory_update(false);
+    // Do not consume tokens with stale K data after a failed shift.
+    if (llama_memory_status_is_fail(memory_update_status(false))) {
+        return -2;
+    }
 
     const uint32_t est_n_kv = estimate_upcoming_n_kv(batch_inp, n_tokens_all);
     const uint32_t eff_n_ubatch = effective_ubatch_for_n_kv(est_n_kv);
@@ -2082,7 +2102,11 @@ int llama_context::decode_prepare_memory(const llama_batch & batch_inp, uint32_t
                     if (!did_optimize) {
                         did_optimize = true;
 
-                        if (memory_update(true)) {
+                        const auto status = memory_update_status(true);
+                        if (llama_memory_status_is_fail(status)) {
+                            return -2;
+                        }
+                        if (status == LLAMA_MEMORY_STATUS_SUCCESS) {
                             LLAMA_LOG_DEBUG("decode: retrying batch size %d after cache optimization\n", balloc->get_n_tokens());
 
                             continue;

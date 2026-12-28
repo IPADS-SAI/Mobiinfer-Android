@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="debug_log_viewer_title">Debug-Logs</string>
+    <string name="debug_log_viewer_hint">Enthält die App-Logs und den letzten Bericht über ein unerwartetes Beenden der App. Halte den Text gedrückt, um ihn auszuwählen, oder tippe auf „Alles kopieren“.</string>
+    <string name="debug_log_copy">Alles kopieren</string>
+    <string name="debug_log_copied">Logs in die Zwischenablage kopiert</string>
+    <string name="debug_log_empty">Noch keine Logs. Aktiviere in den Einstellungen „Debug-Logs“ und stelle das Problem erneut nach.</string>
+    <string name="debug_log_clear_title">Debug-Logs löschen</string>
+    <string name="debug_log_clear_message">Dieser Vorgang kann nicht rückgängig gemacht werden. Fortfahren?</string>
+    <string name="debug_log_clear_action">Löschen</string>
+</resources>

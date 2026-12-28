@@ -5,7 +5,7 @@ index 74ca721..728776b 100644
 @@ -1090,6 +1090,28 @@ typedef struct {
      struct fastdiv_values     thread_div;
  } fa_softmax_args_t;
- 
+
 +static __attribute__((noinline)) void fa_sfm_load_softcap_rows(
 +        HVX_Vector * restrict my_row_buf0,
 +        HVX_Vector * restrict my_row_buf1,
@@ -71,20 +71,20 @@ index 74ca721..728776b 100644
                      v_s_rowmax0 = Q6_Vhf_vmax_VhfVhf(v_s_rowmax0, my_row_buf0[ci0]);
 @@ -1385,7 +1391,7 @@ static inline void fa_softmax_impl(
              HVX_Vector       v_p_rowsum1 = v_zero;
- 
+
              size_t c = 0;
 -            for (; c + 64 < kv_rows; c += 128) {
 +            for (; c + 128 <= kv_rows; c += 128) {
                  size_t     ci0          = c / 64;
                  size_t     ci1          = ci0 + 1;
- 
+
 diff --git a/ggml/src/ggml-hexagon/htp/hvx-exp.h b/ggml/src/ggml-hexagon/htp/hvx-exp.h
 index 93ca8cf..e1fb2f3 100644
 --- a/ggml/src/ggml-hexagon/htp/hvx-exp.h
 +++ b/ggml/src/ggml-hexagon/htp/hvx-exp.h
 @@ -230,7 +230,10 @@ static inline HVX_Vector hvx_vec_exp2_f16(HVX_Vector x_v) {
      HVX_Vector x_qf16 = Q6_Vqf16_vsub_VhfVhf(x_v, f_v);        // fractional part in qf16
- 
+
      // Horner: y = ((((E5*x + E4)*x + E3)*x + E2)*x + E1)*x + E0
 -    HVX_Vector y = Q6_Vqf16_vmpy_Vqf16Vqf16(Q6_Vh_vsplat_R(0x5082), x_qf16); // E5*x
 +    // Use IEEE fp16 E5 (0x0909 = 1.53661e-4 ~= ln(2)^6 / 720) with Vqf16*Vhf instead of

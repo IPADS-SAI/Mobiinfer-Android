@@ -910,7 +910,7 @@ void llm_graph_input_sampling::set_input(const llama_ubatch * ubatch) {
     // set the inputs only for the active samplers in the current ubatch
     std::unordered_set<llama_seq_id> active_samplers;
     for (uint32_t i = 0; i < ubatch->n_tokens; i++) {
-        if (ubatch->output[i]) {
+        if (ubatch->wants_sampling(i)) {
             llama_seq_id seq_id = ubatch->seq_id[i][0];
             active_samplers.insert(seq_id);
         }
@@ -3657,8 +3657,9 @@ void llm_graph_context::build_sampling() const {
 
     for (uint32_t i = 0; i < ubatch.n_tokens; i++) {
         if (ubatch.output[i]) {
-            llama_seq_id seq_id = ubatch.seq_id[i][0];
-            seq_to_logit_row[seq_id] = logit_row_idx;
+            if (ubatch.wants_sampling(i)) {
+                seq_to_logit_row[ubatch.seq_id[i][0]] = logit_row_idx;
+            }
             logit_row_idx++;
         }
     }

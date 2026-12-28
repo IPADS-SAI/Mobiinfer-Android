@@ -85,6 +85,43 @@ std::string common_speculative_get_devices_str(const std::vector<ggml_backend_de
 int32_t     common_a4_target_layer_limit(const llama_model * model_tgt);
 bool        common_speculative_model_is_htp(const llama_model * model);
 int32_t     common_speculative_draft_safe_ctx(const llama_context * ctx_dft);
+int32_t     common_speculative_draft_max_chunk(const llama_context * ctx_dft);
+bool        common_speculative_rope_uses_4d_pos(enum llama_rope_type rope_type);
+void        common_speculative_repack_4d_pos_chunk(
+        const llama_pos * src_pos, int32_t total_tokens,
+        int32_t offset, int32_t n_chunk, llama_pos * dst_pos);
+int         common_speculative_decode_batch_chunked(llama_context * ctx_dft, const llama_batch & batch_in);
+
+// Each live sequence contributes at most one row per decode. Finish sampling
+// a group before decoding the next one: logits and hidden rows belong to the
+// most recent decode. Inactive slots do not consume the row budget.
+template <typename Fn>
+void common_speculative_for_draft_groups(
+        const common_speculative_draft_params_vec & dparams, int32_t capacity, Fn draft_group) {
+    if (capacity <= 0) {
+        return;
+    }
+
+    const auto n = (llama_seq_id) dparams.size();
+    llama_seq_id first = 0;
+    if (n > capacity) {
+        int32_t active = 0;
+        for (llama_seq_id s = 0; s < n; ++s) {
+            if (!dparams[s].drafting) {
+                continue;
+            }
+            if (active == capacity) {
+                draft_group(first, s);
+                first = s;
+                active = 0;
+            }
+            ++active;
+        }
+    }
+    if (first < n) {
+        draft_group(first, n);
+    }
+}
 
 // Shared per-sequence MoE I/O-aware adaptive speculative depth tracker used by both
 // draft-dflash/dspark and draft-dspine (eliminates duplicate parallel state vectors and

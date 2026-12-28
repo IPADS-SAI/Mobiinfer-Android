@@ -234,6 +234,22 @@ llama_kv_cache::llama_kv_cache(
         // [TAG_V_CACHE_VARIABLE]
         const uint32_t n_embd_k_gqa =            hparams.n_embd_k_gqa(il);
         const uint32_t n_embd_v_gqa = !v_trans ? hparams.n_embd_v_gqa(il) : hparams.n_embd_v_gqa_max();
+        const uint32_t n_head_dim_k =            hparams.n_embd_head_k(il);
+        const uint32_t n_head_dim_v =            hparams.n_embd_head_v(il);
+
+        if ((type_k == GGML_TYPE_TQ4_0 || type_k == GGML_TYPE_TQ3_0) &&
+            (n_head_dim_k < 128u || (n_head_dim_k % 128u) != 0u)) {
+            throw std::runtime_error(
+                "KV cache type " + std::string(ggml_type_name(type_k)) +
+                " requires head_dim_k to be a multiple of 128 (got " + std::to_string(n_head_dim_k) + ")");
+        }
+        if (!is_mla && n_embd_v_gqa > 0 &&
+            (type_v == GGML_TYPE_TQ4_0 || type_v == GGML_TYPE_TQ3_0) &&
+            (n_head_dim_v < 128u || (n_head_dim_v % 128u) != 0u)) {
+            throw std::runtime_error(
+                "KV cache type " + std::string(ggml_type_name(type_v)) +
+                " requires head_dim_v to be a multiple of 128 (got " + std::to_string(n_head_dim_v) + ")");
+        }
 
         const char * dev_name = "CPU";
 
@@ -410,6 +426,11 @@ llama_kv_cache::llama_kv_cache(
     const bool attn_rot_disable = kv_cfg.attn_rot_disable;
     if (attn_rot_disable) {
         LLAMA_LOG_WARN("%s: attention rotation force disabled (LLAMA_ATTN_ROT_DISABLE)\n", __func__);
+        if (type_k == GGML_TYPE_TQ4_0 || type_k == GGML_TYPE_TQ3_0 ||
+            type_v == GGML_TYPE_TQ4_0 || type_v == GGML_TYPE_TQ3_0) {
+            LLAMA_LOG_WARN("%s: TurboQuant KV cache (%s/%s) uses Gaussian Lloyd-Max N(0,1) codebooks and expects Hadamard rotation; accuracy may degrade with LLAMA_ATTN_ROT_DISABLE\n",
+                    __func__, ggml_type_name(type_k), ggml_type_name(type_v));
+        }
     }
 
     attn_rot_k =
@@ -464,6 +485,7 @@ llama_kv_cache::~llama_kv_cache() {
 
 void llama_kv_cache::clear(bool data) {
     ++clear_gen;
+    record_edit(-1, 0);
     n_pages_reserved = 0;
 
     last_tree_cells.clear();
@@ -850,44 +872,58 @@ llama_memory_context_ptr llama_kv_cache::init_full() {
 llama_memory_context_ptr llama_kv_cache::init_update(llama_context * lctx, bool optimize) {
     GGML_UNUSED(optimize);
 
-    bool do_shift = get_has_shift();
+    const bool do_shift = get_has_shift();
+    // Validate every component before applying a composite update. A streaming
+    // cache first needs the restore step in update() to test its capabilities.
+    if (do_shift && !is_flash_streaming() && !get_can_shift()) {
+        LLAMA_LOG_ERROR("%s: the current KV cache / model configuration does not support K-shift\n", __func__);
+        return std::make_unique<llama_kv_cache_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
+    }
 
-    return std::make_unique<llama_kv_cache_context>(this, lctx, do_shift, std::move(sc_info));
+    // A sibling can fail before this component is applied. Keep its copies queued until then.
+    return std::make_unique<llama_kv_cache_context>(this, lctx, do_shift, !sc_info.empty());
 }
 
-bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_copy_info & sc_info) {
-    bool updated = false;
+// Callers synchronize pending backend writes before copying.
+void llama_kv_cache::apply_stream_copies() {
+    assert(n_stream > 1 && "stream copy should never happen with a single stream");
 
+    const size_t n_copy = sc_info.ssrc.size();
+
+    for (size_t i = 0; i < n_copy; ++i) {
+        const auto ssrc = sc_info.ssrc[i];
+        const auto sdst = sc_info.sdst[i];
+
+        assert(ssrc < n_stream);
+        assert(sdst < n_stream);
+
+        LLAMA_LOG_DEBUG("%s: copying KV buffer: stream %d to stream %d\n", __func__, ssrc, sdst);
+
+        assert(ssrc != sdst);
+
+        for (uint32_t il = 0; il < layers.size(); ++il) {
+            const auto & layer = layers[il];
+
+            ggml_backend_tensor_copy(layer.k_stream[ssrc], layer.k_stream[sdst]);
+
+            if (layer.v_stream[ssrc]) {
+                ggml_backend_tensor_copy(layer.v_stream[ssrc], layer.v_stream[sdst]);
+            }
+        }
+    }
+
+    // A later shift failure must not replay an already completed chain of copies.
+    sc_info.ssrc.clear();
+    sc_info.sdst.clear();
+}
+
+bool llama_kv_cache::update(llama_context * lctx, bool do_shift) {
     auto * sched = lctx->get_sched();
 
     if (!sc_info.empty()) {
-        assert(n_stream > 1 && "stream copy should never happen with a single stream");
-
         lctx->sync_backends_no_perf();
-
-        const size_t n_copy = sc_info.ssrc.size();
-
-        for (size_t i = 0; i < n_copy; ++i) {
-            const auto ssrc = sc_info.ssrc[i];
-            const auto sdst = sc_info.sdst[i];
-
-            assert(ssrc < n_stream);
-            assert(sdst < n_stream);
-
-            LLAMA_LOG_DEBUG("%s: copying KV buffer: stream %d to stream %d\n", __func__, ssrc, sdst);
-
-            assert(ssrc != sdst);
-
-            for (uint32_t il = 0; il < layers.size(); ++il) {
-                const auto & layer = layers[il];
-
-                ggml_backend_tensor_copy(layer.k_stream[ssrc], layer.k_stream[sdst]);
-
-                if (layer.v_stream[ssrc]) {
-                    ggml_backend_tensor_copy(layer.v_stream[ssrc], layer.v_stream[sdst]);
-                }
-            }
-        }
+        apply_stream_copies();
+        record_edit(-1, 0);
     }
 
     if (do_shift) {
@@ -905,8 +941,8 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
 
         LLAMA_LOG_DEBUG("%s: applying K-shift\n", __func__);
 
-        // apply K-shift if needed
-        if (hparams.rope_type != LLAMA_ROPE_TYPE_NONE) {
+        // The base component of an all-SWA model has cells but no key tensors.
+        if (!layers.empty() && hparams.rope_type != LLAMA_ROPE_TYPE_NONE) {
             ggml_backend_sched_reset(sched);
 
             auto * res = lctx->get_gf_res_reserve();
@@ -916,17 +952,15 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
             auto * gf = build_graph_shift(res, lctx);
             if (!ggml_backend_sched_alloc_graph(sched, gf)) {
                 LLAMA_LOG_ERROR("%s: failed to allocate compute graph for K-shift\n", __func__);
-                return updated;
+                return false;
             }
 
             res->set_inputs(nullptr);
 
             if (lctx->graph_compute(gf, false) != GGML_STATUS_SUCCESS) {
                 LLAMA_LOG_ERROR("%s: failed to compute K-shift\n", __func__);
-                return updated;
+                return false;
             }
-
-            updated = true;
         }
 
         for (uint32_t s = 0; s < n_stream; ++s) {
@@ -934,13 +968,15 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
 
             cells.reset_shift();
         }
+        record_edit(-1, 0);
     }
 
     if (paged_enabled) {
         reclaim_trailing_pages(/*min_free_pages_to_shrink=*/ 2);
     }
 
-    return updated;
+    // Copy-only and no-op components of a composite update also succeed.
+    return !evicted;
 }
 
 bool llama_kv_cache::get_can_shift() const {

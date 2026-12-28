@@ -14,6 +14,12 @@ add_library(${TARGET} STATIC
     server-common.cpp
     server-common.h
     server-context.cpp
+    server-context-impl.h
+    server-context-kvsnap.cpp
+    server-context-lifecycle.cpp
+    server-context-routes.cpp
+    server-context-slot.cpp
+    server-context-tasks.cpp
     server-context.h
     q4-rs-probe.cpp
     q4-rs-probe.h

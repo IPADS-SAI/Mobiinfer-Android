@@ -407,6 +407,7 @@ int main() {
             { "bp_spec_m6_4k_f16_rows",        GGML_TYPE_F16, 4096,  4, 2051, 6,   4u << 20, true,  GGML_SORT_ORDER_DESC, false, false, 1, true,  false, HTP_TOP_K_MASK_KERNEL_ROWS  },
             { "bp_spec_m6_16k_f16_rows",       GGML_TYPE_F16, 16384, 4, 2051, 6,   4u << 20, true,  GGML_SORT_ORDER_DESC, false, false, 1, true,  false, HTP_TOP_K_MASK_KERNEL_ROWS  },
             { "bp_prefill_m64_4k_f16_rows",    GGML_TYPE_F16, 4096,  4, 2051, 64,  8u << 20, true,  GGML_SORT_ORDER_DESC, false, false, 1, true,  false, HTP_TOP_K_MASK_KERNEL_ROWS  },
+            { "bp_prefill_m1024_32k_f16_rows", GGML_TYPE_F16, 32768, 4, 2051, 1024, 8u << 20, true, GGML_SORT_ORDER_DESC, false, false, 1, true,  false, HTP_TOP_K_MASK_KERNEL_ROWS  },
             { "bp_emit_topk_m1_4k_picks",      GGML_TYPE_F16, 4096,  4, 2051, 1,   8u << 20, true,  GGML_SORT_ORDER_DESC, true,  false, 1, true,  true,  HTP_TOP_K_MASK_KERNEL_PICKS },
             { "bp_emit_topk_m6_16k_rows",      GGML_TYPE_F16, 16384, 4, 2051, 6,   4u << 20, true,  GGML_SORT_ORDER_DESC, true,  false, 1, true,  true,  HTP_TOP_K_MASK_KERNEL_ROWS  },
             { "bp_neg_emit_topk_mdev2",        GGML_TYPE_F16, 4096,  4, 2051, 6,   8u << 20, true,  GGML_SORT_ORDER_DESC, true,  false, 2, false, false, HTP_TOP_K_MASK_KERNEL_ROWS  },
@@ -423,7 +424,7 @@ int main() {
             sess.mdev_count = bc.mdev_count;
             opt_opfusion    = 1;
 
-            const size_t ctx_mem = 64u * 1024u * 1024u;
+            const size_t ctx_mem = (bc.n_batch >= 1024) ? (320u * 1024u * 1024u) : (64u * 1024u * 1024u);
             std::vector<uint8_t> ctx_buf(ctx_mem);
             ggml_init_params gp = { ctx_mem, ctx_buf.data(), false };
             ggml_context * ctx = ggml_init(gp);
@@ -546,6 +547,85 @@ int main() {
                 }
             }
             ggml_free(ctx);
+        }
+
+        // Direct kparams contract tests for the oversized qsa_block_pick_idx DDR-src1 exemption:
+        // verify it enables HTP_GET_ROWS_KERNEL_SAMETYPE (vtcm_size=0) ONLY for contiguous,
+        // non-extended I32 qsa_block_pick_idx when HTP_FUSE_TOP_K_MASK is enabled, and rejects
+        // generic oversized tensors so they never fall back to per-row 4-byte DDR DMAs.
+        {
+            struct ddr_kp_case {
+                const char * name;
+                bool         name_pick_idx;
+                ggml_type    src0_type;
+                ggml_type    src1_type;
+                int64_t      ne00;
+                bool         noncontig_src1;
+                uint64_t     opfusion;
+                bool         expect_ok;
+                uint32_t     expect_vtcm;
+            };
+            const ddr_kp_case ddr_cases[] = {
+                { "ddr_src1_pos_qsa_block_pick_idx",  true,  GGML_TYPE_I32, GGML_TYPE_I32, 1, false, 1,                    true,  0u },
+                { "ddr_src1_pos_flag_bitmask",        true,  GGML_TYPE_I32, GGML_TYPE_I32, 1, false, HTP_FUSE_TOP_K_MASK,  true,  0u },
+                { "ddr_src1_neg_unnamed_tensor",      false, GGML_TYPE_I32, GGML_TYPE_I32, 1, false, 1,                    false, 0u },
+                { "ddr_src1_neg_fusion_off",          true,  GGML_TYPE_I32, GGML_TYPE_I32, 1, false, 0,                    false, 0u },
+                { "ddr_src1_neg_top_k_mask_bit_off",  true,  GGML_TYPE_I32, GGML_TYPE_I32, 1, false, ~HTP_FUSE_TOP_K_MASK, false, 0u },
+                { "ddr_src1_neg_noncontig_src1",      true,  GGML_TYPE_I32, GGML_TYPE_I32, 1, true,  1,                    false, 0u },
+                { "ddr_src1_neg_f32_src0",            true,  GGML_TYPE_F32, GGML_TYPE_I32, 1, false, 1,                    false, 0u },
+                { "ddr_src1_neg_ne00_4",              true,  GGML_TYPE_I32, GGML_TYPE_I32, 4, false, 1,                    false, 0u },
+                { "ddr_src1_neg_i64_src1",            true,  GGML_TYPE_I32, GGML_TYPE_I64, 1, false, 1,                    false, 0u },
+            };
+            for (const auto & dc : ddr_cases) {
+                ggml_hexagon_session sess;
+                sess.vtcm_size  = 8u << 20; // 8 MiB < 2051 * 1024 * 4 = 8,400,896 B
+                sess.n_hvx      = 8;
+                sess.mdev_count = 1;
+                opt_opfusion    = dc.opfusion;
+
+                ggml_init_params gp = { 4u * 1024u * 1024u, nullptr, true };
+                ggml_context * ctx = ggml_init(gp);
+                ggml_tensor * cand_cells = ggml_new_tensor_3d(ctx, dc.src0_type, dc.ne00, 514 * 4, 1024);
+                ggml_tensor * pick_base  = ggml_new_tensor_2d(ctx, dc.src1_type, 2051, 1024);
+                if (dc.name_pick_idx) {
+                    ggml_set_name(pick_base, "qsa_block_pick_idx");
+                }
+                ggml_tensor * pick_s = pick_base;
+                if (dc.noncontig_src1) {
+                    pick_s = ggml_view_2d(ctx, pick_base, 2051, 1024, pick_base->nb[1] + 64, 0);
+                }
+                ggml_tensor * gr = ggml_new_tensor_3d(ctx, dc.src0_type, dc.ne00, 2051, 1024);
+                htp_get_rows_kernel_params kp = {};
+                const bool ok = htp_kparams_solve_repeat_get_rows(&sess, cand_cells, pick_s, gr, &kp);
+                check(ok == dc.expect_ok, dc.name);
+                if (dc.expect_ok && ok) {
+                    check(kp.n_hvx > 0 && kp.vtcm_size == dc.expect_vtcm &&
+                          (kp.flags & HTP_GET_ROWS_FLAG_SAMETYPE_DDR_SRC1) != 0 &&
+                          kp.kernel_type == HTP_GET_ROWS_KERNEL_SAMETYPE,
+                          "oversized block pick explicitly opts into direct DDR indices");
+                }
+                ggml_free(ctx);
+            }
+
+            // A CONCAT-separated pick from a wide ubatch must fit VTCM even with fusion off.
+            ggml_hexagon_session sess;
+            sess.vtcm_size = 7680u * 1024u;
+            ggml_context * ctx = ggml_init({ 4u * 1024u * 1024u, nullptr, true });
+            auto * cand = ggml_new_tensor_3d(ctx, GGML_TYPE_I32, 1, 514 * 4, 512);
+            auto * base = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 2051, 2048);
+            ggml_set_name(base, "qsa_block_pick_idx");
+            auto * pick = ggml_view_2d(ctx, base, 2051, 512, base->nb[1], 1536 * base->nb[1]);
+            auto * gr = ggml_get_rows(ctx, cand, pick);
+            for (int enabled : { 0, 1 }) {
+                opt_opfusion = enabled;
+                htp_get_rows_kernel_params kp = {};
+                check(htp_kparams_solve_repeat_get_rows(&sess, cand, pick, gr, &kp) &&
+                      (kp.flags & HTP_GET_ROWS_FLAG_SAMETYPE_DDR_SRC1) == 0 &&
+                      kp.n_hvx > 0 && kp.vtcm_size > 0 && kp.vtcm_size <= sess.vtcm_size,
+                      enabled ? "sliced pick stages in VTCM with fusion" : "sliced pick stages in VTCM without fusion");
+            }
+            ggml_free(ctx);
+            opt_opfusion = 1;
         }
     }
 

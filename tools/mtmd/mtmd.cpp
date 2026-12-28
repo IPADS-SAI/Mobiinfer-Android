@@ -1,6 +1,7 @@
 #include "clip.h"
 #include "clip-impl.h"
 #include "mtmd.h"
+#include "mtmd-state.h"
 #include "mtmd-audio.h"
 #include "mtmd-encode-util.h"
 #include "mtmd-image.h"
@@ -159,8 +160,8 @@ mtmd_context_params mtmd_context_params_default() {
 }
 
 struct mtmd_context {
-    struct clip_ctx * ctx_v; // vision
-    struct clip_ctx * ctx_a; // audio
+    struct clip_ctx * ctx_v = nullptr; // vision
+    struct clip_ctx * ctx_a = nullptr; // audio
     std::vector<float> image_embd_v; // image embedding vector
 
     bool print_timings;
@@ -255,10 +256,12 @@ struct mtmd_context {
             }
         }
 
-        if (!load_clip_weights()) {
-            throw std::runtime_error(string_format("Failed to load CLIP model from %s\n", mmproj_fname));
-        }
+        load_clip_weights();
+        ms_has_vision = ctx_v != nullptr;
+        ms_has_audio  = ctx_a != nullptr;
+    }
 
+    void init_clip_preprocessors() {
         // if both vision and audio mmproj are present, we need to validate their n_embd
         if (ctx_v && ctx_a) {
             int n_embd_v = clip_n_mmproj_embd(ctx_v);
@@ -287,13 +290,10 @@ struct mtmd_context {
         }
     }
 
-    // (Re-)create the CLIP context(s) from the mmproj recorded at construction.
-    // Leaves ctx_v / ctx_a null on failure. Does NOT build the derived preprocessing
-    // state -- callers run init_vision() / init_audio() once the encoders are loaded.
-    bool load_clip_weights() {
+    // Use the same checks on initial load and after releasing the encoders.
+    void load_clip_weights() {
         if (ms_load_fname.empty()) {
-            LOG_ERR("%s: no mmproj filename recorded, cannot load CLIP weights\n", __func__);
-            return false;
+            throw std::runtime_error("no mmproj filename recorded");
         }
 
         clip_context_params ctx_clip_params {
@@ -312,10 +312,33 @@ struct mtmd_context {
         ctx_v = res.ctx_v;
         ctx_a = res.ctx_a;
 
-        ms_has_vision = ctx_v != nullptr;
-        ms_has_audio  = ctx_a != nullptr;
+        if (!mtmd_encoder_is_loaded(ctx_v, ctx_a)) {
+            throw std::runtime_error(string_format("Failed to load CLIP model from %s", ms_load_fname.c_str()));
+        }
 
-        return ctx_v != nullptr || ctx_a != nullptr;
+        try {
+            // Capabilities are published once, independently of encoder residency.
+            if ((ms_has_vision || ms_has_audio) &&
+                    (ms_has_vision != (ctx_v != nullptr) || ms_has_audio != (ctx_a != nullptr))) {
+                throw std::runtime_error("mmproj modalities changed during reload");
+            }
+            init_clip_preprocessors();
+        } catch (...) {
+            // A throwing constructor will not run ~mtmd_context. A failed reload
+            // must likewise leave both encoders unloaded for a later retry.
+            unload_clip_weights();
+            throw;
+        }
+    }
+
+    void unload_clip_weights() {
+        // The preprocessors borrow the CLIP contexts.
+        image_preproc.reset();
+        audio_preproc.reset();
+        clip_free(ctx_v);
+        clip_free(ctx_a);
+        ctx_v = nullptr;
+        ctx_a = nullptr;
     }
 
     void init_vision() {
@@ -664,8 +687,7 @@ struct mtmd_context {
     }
 
     ~mtmd_context() {
-        clip_free(ctx_a);
-        clip_free(ctx_v);
+        unload_clip_weights();
     }
 
 private:
@@ -722,7 +744,7 @@ bool mtmd_vision_loaded(const mtmd_context * ctx) {
         return false;
     }
     std::lock_guard<std::recursive_mutex> lock(ctx->preproc_mtx);
-    return ctx->ctx_v != nullptr;
+    return mtmd_encoder_is_loaded(ctx->ctx_v, ctx->ctx_a);
 }
 
 bool mtmd_vision_unload(mtmd_context * ctx) {
@@ -734,15 +756,7 @@ bool mtmd_vision_unload(mtmd_context * ctx) {
         return false;
     }
 
-    // image_preproc / audio_preproc hold references into the CLIP context, so they must
-    // go first. Both are rebuilt by init_vision() / init_audio() on the next reload.
-    ctx->image_preproc.reset();
-    ctx->audio_preproc.reset();
-
-    clip_free(ctx->ctx_v);
-    clip_free(ctx->ctx_a);
-    ctx->ctx_v = nullptr;
-    ctx->ctx_a = nullptr;
+    ctx->unload_clip_weights();
 
     // Scratch buffer owned by the encoder path; drop it too so the caller sees the full win.
     ctx->image_embd_v.clear();
@@ -756,20 +770,16 @@ bool mtmd_vision_reload(mtmd_context * ctx) {
         return false;
     }
     std::lock_guard<std::recursive_mutex> lock(ctx->preproc_mtx);
-    if (ctx->ctx_v) {
+    if (mtmd_encoder_is_loaded(ctx->ctx_v, ctx->ctx_a)) {
         return true;
     }
-    if (!ctx->load_clip_weights()) {
+    try {
+        ctx->load_clip_weights();
+        return true;
+    } catch (const std::exception & e) {
+        LOG_ERR("%s: error: %s\n", __func__, e.what());
         return false;
     }
-    // Same order as the constructor: load first, then build the derived state.
-    if (ctx->ctx_v) {
-        ctx->init_vision();
-    }
-    if (ctx->ctx_a) {
-        ctx->init_audio();
-    }
-    return ctx->ctx_v != nullptr;
 }
 
 void mtmd_set_image_max_slice_nums(mtmd_context * ctx, int n) {
