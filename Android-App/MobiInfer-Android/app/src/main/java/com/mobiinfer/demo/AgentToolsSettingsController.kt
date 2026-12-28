@@ -20,6 +20,7 @@ import com.mobiinfer.demo.tools.AgentToolsConfig
 import com.mobiinfer.demo.tools.AgentToolsPrefsStore
 import com.mobiinfer.demo.tools.AgentToolsRuntime
 import com.mobiinfer.demo.tools.CustomJsonHttpMethod
+import com.mobiinfer.demo.tools.LinuxShellTool
 import com.mobiinfer.demo.tools.McpClientManager
 import com.mobiinfer.demo.tools.McpProtocol
 import com.mobiinfer.demo.tools.McpToolClassifier
@@ -153,7 +154,7 @@ internal class AgentToolsSettingsController(
     }
 
     private fun renderHeaderSummary() {
-        val activeCount = currentConfig.enabledFeatureCount
+        val activeCount = currentConfig.enabledFeatureCount + if (LinuxShellTool.active(activity) != null) 1 else 0
         val dot = activity.findViewById<View>(R.id.settings_agent_tools_dot)
         val dotColor = if (activeCount > 0) {
             activity.getColor(R.color.welcome_chipset_supported)

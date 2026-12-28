@@ -208,6 +208,15 @@ class ModelManagerActivity : AppCompatActivity() {
 
         localApiController.setup()
         agentToolsController.setup()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            findViewById<View>(R.id.div_linux_shell).isVisible = true
+            findViewById<View>(R.id.settings_linux_shell).apply {
+                isVisible = true
+                setOnClickListener {
+                    startActivity(Intent(this@ModelManagerActivity, LinuxShellActivity::class.java))
+                }
+            }
+        }
         setupModelList()
         setupOrphanedModelStorage()
         setupVisionResolution()

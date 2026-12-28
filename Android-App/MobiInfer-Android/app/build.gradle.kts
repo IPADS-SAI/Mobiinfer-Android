@@ -370,6 +370,8 @@ android {
             // The HTP skel is a Qualcomm DSP6 ELF loaded by the DSP at runtime;
             // the NDK strip step must not touch it.
             keepDebugSymbols.add("**/libggml-htp-*.so")
+            // These ELF programs launch in a child process. Keep the loader layout intact.
+            keepDebugSymbols.addAll(listOf("**/libmobishell.so", "**/libmobilinux-*.so"))
             // FastRPC resolves the skel as a real file on disk (ADSP_LIBRARY_PATH
             // -> nativeLibraryDir). With extractNativeLibs=false the libs only
             // exist inside the APK and the DSP loader fails with
@@ -420,6 +422,50 @@ val sdkRoot: String = System.getenv("ANDROID_HOME")
     ?: file("../local.properties").takeIf { it.exists() }?.readLines()
         ?.firstOrNull { it.startsWith("sdk.dir=") }?.substringAfter("=")
     ?: error("Cannot locate Android SDK — set ANDROID_HOME or local.properties")
+
+abstract class PrepareLinuxShell : Exec() {
+    @get:OutputDirectory abstract val shellAssets: DirectoryProperty
+    @get:OutputDirectory abstract val shellLibraries: DirectoryProperty
+}
+
+// Separate tasks give AGP distinct output paths. The full image is a test fixture only.
+abstract class StageLinuxShellTestImage : Exec() {
+    @get:OutputDirectory abstract val testAssets: DirectoryProperty
+}
+
+// Let AGP supply the per-variant output paths and wire up all consumers,
+// including the lint model. The Gradle user cache only stores verified inputs.
+androidComponents.onVariants { variant ->
+    val buildShell = tasks.register<PrepareLinuxShell>("prepare${variant.name.replaceFirstChar { it.uppercase() }}LinuxShell") {
+        group = "native"
+        description = "Build arm64 PRoot and index the optional Alpine image"
+        val dir = rootProject.file("tools/linux-shell")
+        val cache = gradle.gradleUserHomeDir.resolve("caches/mobi-linux-shell")
+        inputs.files(dir.resolve("prepare.py"), dir.resolve("dependencies.py"), dir.resolve("replace.h"), dir.resolve("launch.c"))
+        inputs.property("ndkVersion", MOBI_NDK_VERSION)
+        commandLine(
+            "python3", dir.resolve("prepare.py"),
+            "--ndk", "$sdkRoot/ndk/$MOBI_NDK_VERSION", "--cache", cache,
+        )
+        if (gradle.startParameter.isOffline) args("--offline")
+        doFirst {
+            args("--assets", shellAssets.get().asFile, "--libs", shellLibraries.get().asFile)
+        }
+    }
+    variant.sources.assets?.addGeneratedSourceDirectory(buildShell, PrepareLinuxShell::shellAssets)
+    variant.sources.jniLibs?.addGeneratedSourceDirectory(buildShell, PrepareLinuxShell::shellLibraries)
+    variant.androidTest?.sources?.assets?.let { assets ->
+        val fixture = tasks.register<StageLinuxShellTestImage>("stage${variant.name.replaceFirstChar { it.uppercase() }}LinuxShellTestImage") {
+            val dir = rootProject.file("tools/linux-shell")
+            val cache = gradle.gradleUserHomeDir.resolve("caches/mobi-linux-shell")
+            inputs.files(dir.resolve("prepare.py"), dir.resolve("dependencies.py"))
+            commandLine("python3", dir.resolve("prepare.py"), "--cache", cache)
+            if (gradle.startParameter.isOffline) args("--offline")
+            doFirst { args("--test-assets", testAssets.get().asFile) }
+        }
+        assets.addGeneratedSourceDirectory(fixture, StageLinuxShellTestImage::testAssets)
+    }
+}
 
 val v86StagedSo: File =
     layout.buildDirectory.file("generated-v86-jniLibs/arm64-v8a/libggml-cpu-v86.so").get().asFile
