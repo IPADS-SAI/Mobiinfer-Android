@@ -26,6 +26,46 @@ class ImageNativeInitTest {
         assertTrue(events.isEmpty())
     }
 
+    @Test fun legacyHexagonFailsBeforeCpuProbeOrDlopenEvenWithConflictingReports() {
+        for ((soc, description, expected) in listOf(
+            Triple("SM8350", "", 68),
+            Triple("QTI sm8450-ab", "HTP0 (v73)", 69),
+            Triple("SM8475P", "CPU", 69),
+            Triple("SM8845", "Hexagon NPU (v66)", 66),
+            Triple("SM8550", "HTP0 (v69)", 69),
+        )) {
+            val result = imageNativeInitWithDeviceGate(
+                sdkInt = 29,
+                socModel = soc,
+                backendDescription = description,
+                unavailable = { error("unused") },
+                preLoadCpuUnsupportedReason = { error("unexpected CPU probe") },
+                loadLibrary = { error("unexpected dlopen") },
+                nativeCpuUnsupportedReason = { error("unexpected native probe") },
+                configureRuntime = { error("unexpected runtime setup") },
+            )
+            val failure = (result as ImageState.Error).exception
+            assertTrue(failure is UnsupportedOperationException)
+            assertTrue("$soc / $description", failure.message.orEmpty().contains("v$expected"))
+        }
+    }
+
+    @Test fun api29WithNonHexagonBackendStillChecksCpuBeforeLoadingImageGen() {
+        val events = mutableListOf<String>()
+        val result = imageNativeInitWithDeviceGate(
+            sdkInt = 29,
+            socModel = "MT6991",
+            backendDescription = "Vulkan GPU (driver v69)",
+            unavailable = { error("unused") },
+            preLoadCpuUnsupportedReason = { events += "cpu"; null },
+            loadLibrary = { events += "dlopen" },
+            nativeCpuUnsupportedReason = { events += "native"; null },
+            configureRuntime = { events += "configure" },
+        )
+        assertEquals(ImageState.Initialized, result)
+        assertEquals(listOf("cpu", "dlopen", "native", "configure"), events)
+    }
+
     @Test fun missingLibraryAndJniSymbolsAreRecoverable() {
         for (diagnostic in listOf("dlopen failed: libimagegen.so not found", "No implementation found for nativeSetenv")) {
             val cause = UnsatisfiedLinkError(diagnostic)

@@ -231,6 +231,23 @@ data class ModelInfo(
      * a developer device never collides with an existing HTP-tiled bundle.
      */
     val storageDirName: String? = null,
+    /** Relative to the isolated import directory or an explicitly registered, read-only source. */
+    val localRelativePath: String? = null,
+    val localFiles: List<LocalModelFile> = emptyList(),
+    /** A directly readable single file picked by the user. Never owned by the app. */
+    val localSourcePath: String? = null,
+    /**
+     * Relative directory (POSIX separators, "." for the model root itself) of a
+     * multi-file Hexagon MoE bundle discovered by local scanning. When non-null,
+     * [ModelStorage.modelDirFor] resolves to this bundle root so relative
+     * [ggufFileName], [mmprojFileName], [draftFileName], and [expertsDirectory]
+     * all resolve inside the bundle instead of next to the dense GGUF alone.
+     */
+    val localBundleDir: String? = null,
+    /** GGUF `general.architecture` for scanned local models (e.g. "qwen35"). */
+    val architecture: String? = null,
+    /** Whether the GGUF chat template advertises `enable_thinking` (scanned local models). */
+    val supportsThinkingFromMetadata: Boolean = false,
     /** Registry quantization tag for the verified external-expert bundle (e.g. "Q2_K", "Q3_K", "Q4_0"). */
     val quant: String = "",
     /**
@@ -241,6 +258,8 @@ data class ModelInfo(
      */
     val retired: Boolean = false,
 ) {
+    val isLocal: Boolean get() = localRelativePath != null
+
     /** Effective subdirectory name under `files/models/`. */
     val effectiveDirName: String
         get() = storageDirName ?: id
@@ -365,7 +384,13 @@ data class ModelInfo(
             id == "qwen35-35b-a3b-q2k" ||
             id == "qwen35-35b-a3b-q3km" ||
             id == "sage-a1.5" ||
-            id == "q2k-full"
+            id == "q2k-full" ||
+            architecture?.lowercase()?.let { arch ->
+                arch.startsWith("qwen35") ||
+                    arch.startsWith("qwen3.5") ||
+                    arch.startsWith("qwen3_5") ||
+                    arch.startsWith("qwen4")
+            } == true
 
     /**
      * True for Qwen4-35B-A3B, Qwen3.5-35B-A3B, and MiniCPM5-15B-A2.5B variants
@@ -402,10 +427,17 @@ data class ModelInfo(
             id == "minicpm5-15b-a2.5b-q40" ||
             id == "sage-a1.5" ||
             id == "qwen3-30b-a3b" ||
-            id == "minicpm-v-4_7"
+            id == "minicpm-v-4_7" ||
+            supportsThinkingFromMetadata
 
     fun getDescription(context: Context): String =
-        ModelTextCatalog.resolveDescription(context, descriptionResName)
+        if (isLocal) {
+            listOfNotNull(
+                if (expertsDirectory != null) "Hexagon" else "GGUF", architecture, quant.takeIf { it.isNotBlank() },
+                draftFileName?.let { "DSpark" }, mmprojFileName?.let { "mmproj" },
+                formatApproxStorageSize(installedBytes),
+            ).joinToString(" · ")
+        } else ModelTextCatalog.resolveDescription(context, descriptionResName)
 
     /** Path segment to request on HF/MS for the gguf, falling back to local name. */
     val ggufRemotePath: String
@@ -451,7 +483,7 @@ data class ModelInfo(
 
     /** Total bytes this model occupies on disk once every file is present. */
     val installedBytes: Long
-        get() = if (bundleManifestFile != null) {
+        get() = if (bundleManifestFile != null || isLocal) {
             totalBytes
         } else {
             (ggufBytes ?: 0L) + (mmprojBytes ?: 0L) + (acousticBytes ?: 0L) +
@@ -1079,12 +1111,16 @@ data class ModelInfo(
             val active = AVAILABLE_MODELS
                 .filter { it.isSupportedOn(backend) }
                 .map { it.resolvedForBackend(backend) }
-            if (includeInstalledRetired == null) return active
+            val scanned = ScannedModelRegistry.availableModelsFor(backend)
+            if (includeInstalledRetired == null) {
+                return if (scanned.isEmpty()) active else active + scanned
+            }
             val installedRetired = RETIRED_MODELS
                 .filter { it.isSupportedOn(backend) }
                 .map { it.resolvedForBackend(backend) }
                 .filter(includeInstalledRetired)
-            return if (installedRetired.isEmpty()) active else active + installedRetired
+            val visible = if (scanned.isEmpty()) active else active + scanned
+            return if (installedRetired.isEmpty()) visible else visible + installedRetired
         }
 
         /** Default model for [backend]. Non-Snapdragon devices start on compact Qwen3-VL-4B. */
@@ -1111,9 +1147,28 @@ data class ModelInfo(
         ): ModelInfo? {
             if (modelId.isNullOrBlank()) return null
             val pool = if (includeRetired) ALL_KNOWN_MODELS else AVAILABLE_MODELS
-            val raw = pool.firstOrNull { it.id == modelId } ?: return null
+            val raw = pool.firstOrNull { it.id == modelId }
+                ?: ScannedModelRegistry.findById(modelId)
+                ?: legacyScannedModelForId(modelId)
+                ?: return null
             if (!raw.isSupportedOn(backend)) return null
             return raw.resolvedForBackend(backend)
+        }
+
+        /**
+         * Maps the old catalog ids for locally dropped Qwen3.5 GGUFs to the
+         * dynamic scanned entry with the same file name, so an existing
+         * selection survives the switch to pure directory scanning.
+         */
+        private fun legacyScannedModelForId(modelId: String): ModelInfo? {
+            val fileName = when (modelId) {
+                "qwen35-4b" -> "qwen3-5-4B-Q4_K_M.gguf"
+                "qwen35-9b" -> "Qwen3.5-9B-UD-Q4_K_XL.gguf"
+                else -> return null
+            }
+            return ScannedModelRegistry.models().firstOrNull {
+                it.ggufFileName.equals(fileName, ignoreCase = true)
+            }
         }
 
         /**

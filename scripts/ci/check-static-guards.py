@@ -2538,63 +2538,70 @@ def check_no_raw_newstringutf(repo_root: Path) -> List[Violation]:
 
 
 def check_no_hexagon_arch_upward_clamp(repo_root: Path) -> List[Violation]:
-    """Reject only explicit legacy-to-v73 Hexagon promotions.
-
-    This guard deliberately avoids treating every numeric ``73`` as an
-    architecture decision.  Normal enum declarations, equality checks, and
-    unrelated SM8735 mappings are valid code.
-    """
+    """Reject legacy mappings and upward fallback while allowing valid v73 devices."""
     violations: List[Violation] = []
-    candidates: List[Path] = []
-    for path in sorted(repo_root.rglob("*")):
-        if not path.is_file() or path.is_symlink():
-            continue
-        rel = path.relative_to(repo_root).as_posix()
-        if ".git/" in f"{rel}/" or is_test_path(rel):
-            continue
-        if (is_cpp_file(path.name) or path.suffix == ".kt" or
-                (rel.startswith("patches/sdcpp/") and path.suffix == ".patch")):
-            candidates.append(path)
-
-    upward_value = r"(?:HexagonHtpArch::V73|HexagonArch\.V73|V73|v73|73)\b"
+    upward_value = r"(?:HexagonHtpArch::V73|HexagonArch\.V73|V73|73)\b"
+    legacy = r"\bSM(?:8350|8450|8475)\b"
     legacy_map = re.compile(
-        rf"(?:\bSM(?:8450|8475)\b[^;\n{{}}]{{0,100}}{upward_value}|"
-        rf"{upward_value}[^;\n{{}}]{{0,100}}\bSM(?:8450|8475)\b)",
-        re.I,
+        rf"(?:{legacy}[^;\n{{}}]{{0,100}}{upward_value}|"
+        rf"{upward_value}[^;\n{{}}]{{0,100}}{legacy})", re.I,
     )
-    low_arch = re.compile(r"\b(?:arch|raw_arch|hexagon_arch)\s*(?:<|<=)\s*(?:73|V73)\b", re.I)
-    failure_fallback = re.compile(
-        rf"\b(?:query|detect|probe|fallback|unknown|failed|failure)\b[^;\n]{{0,120}}"
-        rf"(?:return|(?<![<>!])=|\?|:)\s*{upward_value}",
-        re.I,
+    legacy_return = re.compile(
+        rf"{legacy}[^;{{}}]{{0,180}}\{{?\s*return\s+{upward_value}", re.I,
+    )
+    low_arch = re.compile(r"\b(?:arch|opt_arch|raw_arch|hexagon_arch)\s*<=?\s*(?:73|V73)\b", re.I)
+    promoted = re.compile(rf"(?:\breturn\b|(?<![=<>!])=|\?|(?<!:):)\s*{upward_value}", re.I)
+    failed_probe = re.compile(
+        r"\b(?:query|detect|probe|fallback|unknown|failed|failure|htpdrv_get_arch)\b|"
+        r"\b(?:err|rc)\s*!=\s*0\b", re.I,
     )
 
-    for path in candidates:
-        rel = path.relative_to(repo_root).as_posix()
-        lines = strip_c_like_comments_full(path.read_text(encoding="utf-8", errors="replace")).splitlines()
-        for index, raw in enumerate(lines):
-            # Keep quoted SoC tokens visible.  A mapping such as
-            # contains_soc_token(model, "SM8450") ... return V73 is exactly
-            # the legacy promotion this guard is meant to reject.
-            if legacy_map.search(raw):
-                violations.append(Violation(
-                    "no_hexagon_arch_upward_clamp", f"{rel}:{index + 1}",
-                    "SM8450/SM8475 must remain v69/unknown and never map to v73",
-                ))
+    for directory, subdirs, filenames in os.walk(repo_root):
+        # Build directories can contain entire exports of unpatched third-party code.
+        subdirs[:] = sorted(d for d in subdirs if d not in {
+            ".git", ".gradle", ".cxx", "build", "third_party", "test", "tests",
+        })
+        for name in sorted(filenames):
+            path = Path(directory) / name
+            rel = path.relative_to(repo_root).as_posix()
+            is_patch = rel.startswith("patches/sdcpp/") and path.suffix == ".patch"
+            if not (is_cpp_file(name) or path.suffix == ".kt" or is_patch):
                 continue
-            code = strip_string_literals(raw)
-            window = "\n".join(strip_string_literals(line) for line in lines[index:min(len(lines), index + 4)])
-            if low_arch.search(code) and re.search(rf"(?:return|(?<![<>!])=|\?|:)\s*{upward_value}", window, re.I):
-                violations.append(Violation(
-                    "no_hexagon_arch_upward_clamp", f"{rel}:{index + 1}",
-                    "an architecture below v73 must not be promoted to v73",
-                ))
+            if path.is_symlink() or is_test_path(rel):
                 continue
-            if failure_fallback.search(code):
-                violations.append(Violation(
-                    "no_hexagon_arch_upward_clamp", f"{rel}:{index + 1}",
-                    "probe/query failure must not fall back upward to v73",
-                ))
+            text = path.read_text(encoding="utf-8", errors="replace")
+            if "73" not in text:
+                continue
+            added = set()
+            if is_patch:
+                # Keep context to recognise the enclosing condition, but only
+                # report newly introduced code, never deleted or context lines.
+                patch = text.splitlines()
+                added = {i for i, line in enumerate(patch) if line.startswith("+") and not line.startswith("+++")}
+                text = "\n".join(line[1:] if line.startswith((" ", "+")) else "" for line in patch)
+            lines = strip_c_like_comments_full(text).splitlines()
+            for index, raw in enumerate(lines):
+                if "73" not in raw or (is_patch and index not in added):
+                    continue
+                window = "\n".join(lines[max(0, index - 4):index + 1])
+                code = strip_string_literals(raw)
+                reason = None
+                if legacy_map.search(raw) or (promoted.search(code) and legacy_return.search(window)):
+                    reason = "SM8350/SM8450/SM8475 must never map to v73"
+                elif promoted.search(code):
+                    # A preceding low-arch branch can already have returned
+                    # before a valid v73 equality check in the next branch.
+                    before = strip_string_literals("\n".join(lines[max(0, index - 4):index]))
+                    previous = re.split(r"\}|\breturn\b[^;]*;|\belse\b", before)[-1] + "\n" + code
+                    if low_arch.search(previous):
+                        reason = "an architecture below v73 must not be promoted to v73"
+                    elif failed_probe.search(code) or (
+                        re.search(r"\b(?:opt_arch|raw_arch|hexagon_arch)\s*=", code)
+                        and failed_probe.search(previous)
+                    ):
+                        reason = "probe/query failure must not fall back upward to v73"
+                if reason:
+                    violations.append(Violation("no_hexagon_arch_upward_clamp", f"{rel}:{index + 1}", reason))
     return violations
 
 

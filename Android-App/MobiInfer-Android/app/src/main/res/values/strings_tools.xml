@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<resources>
+<resources xmlns:tools="http://schemas.android.com/tools" tools:locale="en">
     <!-- Section & status -->
     <string name="agent_tools_title">Agent Tools (Experimental)</string>
     <string name="agent_tools_state_off">Off</string>
@@ -20,6 +20,7 @@
     <string name="agent_tools_search_provider_deepseek">DeepSeek Web Search</string>
     <string name="agent_tools_search_provider_brave">Brave Search</string>
     <string name="agent_tools_search_provider_tavily">Tavily</string>
+    <string name="agent_tools_search_provider_keenable">Keenable</string>
     <string name="agent_tools_search_provider_searxng">SearXNG</string>
     <string name="agent_tools_search_provider_custom">Custom JSON API</string>
     <string name="agent_tools_search_method_label">HTTP method</string>

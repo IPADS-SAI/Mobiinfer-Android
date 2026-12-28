@@ -178,6 +178,7 @@ class MainActivity : AppCompatActivity() {
             },
             onDownloadCompleted = { modelId -> loadModelThenSend(modelId) },
             onFocusInput = { etInput.requestFocus() },
+            selectedModelId = { LlamaEngine.getSelectedModel(applicationContext).id },
         )
     }
     internal val inlineDownloadCoordinator: InlineDownloadCoordinator by inlineDownloadCoordinatorDelegate
@@ -470,6 +471,9 @@ class MainActivity : AppCompatActivity() {
             onShowLoading = { show -> showLoading(show) },
             onToolbarModelSelected = {
                 syncSelectedModelUi()
+                if (inlineDownloadCoordinatorDelegate.isInitialized()) {
+                    inlineDownloadCoordinator.onModelSelectionChanged(LlamaEngine.getSelectedModel(applicationContext).id)
+                }
                 // Switching back to the resident model emits no new ModelReady.
                 restorePendingConversationIfReady()
             },
@@ -590,6 +594,11 @@ class MainActivity : AppCompatActivity() {
         }
 
         setContentView(R.layout.activity_main)
+        lifecycleScope.launch {
+            (application as MiniCPMApplication).isInBackground.collect { inBackground ->
+                if (inBackground && navigatingInternalActivity) requestGenerationStop()
+            }
+        }
         updateWindowOrientation(resources.configuration)
         findViewById<AdaptiveColumnLayout>(R.id.main_column).maxWidthDp = 640
 
@@ -1029,7 +1038,7 @@ class MainActivity : AppCompatActivity() {
     private fun persistDuringStreaming() = conversationDrawerController.persistDuringStreaming()
 
     private fun restorePendingConversationIfReady(): Boolean {
-        if (!pendingRestore || !::engine.isInitialized ||
+        if (!pendingRestore || isGenerationActive() || !::engine.isInitialized ||
             !MainActivityLifecycleGuard.shouldRunObserverContextSync(
                 engineIsReady = engine.isReady,
                 engineLoadedModelId = loadedModelId,
@@ -1328,7 +1337,8 @@ class MainActivity : AppCompatActivity() {
             if (exportConversationJob?.isActive == true) return@setOnClickListener
             val conversationId = currentConversationId
             val messagesSnapshot = messages.toList()
-            val modelName = LlamaEngine.getSelectedModel(applicationContext).displayName
+            val model = LlamaEngine.getSelectedModel(applicationContext)
+        val modelName = if (model.isLocal) ModelFamilyGroup.localizedDisplayName(this, model) else model.displayName
             val appCtx = applicationContext
             exportConversationJob = lifecycleScope.launch {
                 val storedMeta = withContext(ConversationStore.ioDispatcher) {
@@ -1772,7 +1782,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun syncSelectedModelUi() {
-        val modelName = LlamaEngine.getSelectedModel(applicationContext).displayName
+        val model = LlamaEngine.getSelectedModel(applicationContext)
+        val modelName = if (model.isLocal) ModelFamilyGroup.localizedDisplayName(this, model) else model.displayName
         val switchHint = getString(R.string.select_model_named, modelName)
         tvTitleModel.text = getString(R.string.model_label, modelName)
         tvTitleModel.contentDescription = switchHint
@@ -1780,7 +1791,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     /** Toolbar dropdown that changes [selectedModelId] only (lazy loading). */
-    private fun showModelSelector() = modelSessionCoordinator.showModelSelector(btnModelSelect)
+    private fun showModelSelector() = modelSessionCoordinator.showModelSelector(findViewById(R.id.toolbar))
 
     // ------------------------------------------------------------------
     // Text-to-image (an image checkpoint is the selected model)
@@ -1965,7 +1976,7 @@ class MainActivity : AppCompatActivity() {
         attachedDoc: DocumentTextExtractor.ExtractedDocument? = null,
     ) = modelSessionCoordinator.beginModelFlow(userMsg, imageRequest, attachedDoc)
 
-    private fun showDownloadPrompt(model: ModelInfo = LlamaEngine.getSelectedModel(applicationContext)) {
+    private fun showDownloadPrompt(model: ModelInfo) {
         inlineDownloadCoordinator.showDownloadPrompt(model)
     }
 
@@ -2065,6 +2076,15 @@ class MainActivity : AppCompatActivity() {
             return
         }
         otaUpdateCoordinator.retryPendingInstall()
+        if (ScannedModelRegistry.models().any { it.localSourcePath != null }) {
+            lifecycleScope.launch {
+                withContext(Dispatchers.IO) { ScannedModelRegistry.refresh(applicationContext) }
+                if (isActivityResumed && !isFinishing && !isDestroyed) {
+                    syncSelectedModelUi()
+                    updateUIForModelType()
+                }
+            }
+        }
         if (!::engine.isInitialized) return
         // The image model / generation parameters may have changed in the
         // configuration page while we were in the background.
@@ -2077,7 +2097,7 @@ class MainActivity : AppCompatActivity() {
         // The generate_image toggle changes the system prompt, which is only
         // read when a model is loaded: drop the resident model so the next
         // request picks the new prompt up.
-        if (isModelReady && loadedModelId != null &&
+        if (!isGenerationActive() && isModelReady && loadedModelId != null &&
             loadedModelId == LlamaEngine.getSelectedModel(applicationContext).id
         ) {
             val appliedTool = if (modelSessionCoordinatorDelegate.isInitialized()) {
@@ -2126,6 +2146,10 @@ class MainActivity : AppCompatActivity() {
         // selected model. loadedModelId is read strictly from LlamaEngine so
         // handleUserInput() always detects loadedModelId != selected.id.
         val selectedOnResume = LlamaEngine.getSelectedModel(applicationContext)
+        if (returningFromInternal) syncSelectedModelUi()
+        if (inlineDownloadCoordinatorDelegate.isInitialized()) {
+            inlineDownloadCoordinator.onModelSelectionChanged(selectedOnResume.id)
+        }
         if (LlamaEngine.consumeModelSwitched(applicationContext)) {
             val hasVisibleTurns = messages.any {
                 it is ChatMessage.UserMessage || it is ChatMessage.AiMessage
@@ -2275,8 +2299,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onStop() {
-        // The chat stream is tied to this screen: leaving it stops the answer.
-        requestGenerationStop()
+        // While Model Manager is visible, the chat job continues on this Activity.
+        // Its process-background observer handles leaving the app from that screen.
+        if ((application as MiniCPMApplication).isModelManagerVisible) navigatingInternalActivity = true
+        if (!navigatingInternalActivity) requestGenerationStop()
         // An image draw is not. It runs for a minute on the native thread and
         // cannot be interrupted; cancelling the job here would report a
         // failure while the GPU is still working. It keeps running and the

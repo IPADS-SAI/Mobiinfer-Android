@@ -173,6 +173,13 @@ public:
 
     // state write/load
 
+    uint32_t state_seq_min_kv_cells(llama_seq_id seq_id) const override {
+        if (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {
+            return 0;
+        }
+        return v_cells[seq_to_stream[seq_id]].seq_cell_count(seq_id);
+    }
+
     bool state_needs_shift(llama_seq_id seq_id, llama_state_seq_flags flags) const override;
 
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
@@ -225,7 +232,7 @@ public:
             uint32_t          n_live_before,
             const ggml_cgraph * gf,
             uint32_t          ubatch_n_tokens,
-            uint32_t          qsa_min_tokens,
+            bool              qsa_stream_topk,
             const llama_hparams & hp);
     bool stream_on_pre_attn(int32_t il);
     bool stream_on_qsa_topk(int32_t il, ggml_tensor * top_k);

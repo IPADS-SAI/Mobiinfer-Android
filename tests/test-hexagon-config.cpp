@@ -3,7 +3,7 @@
 
 #include "ggml-hexagon-config.h"
 #include "ggml-hexagon-skel.h"
-#include "../ggml/include/ggml-backend.h"
+#include "ggml-backend.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -99,26 +99,17 @@ bool set_vulkan_disabled_env(bool disabled) {
 #endif
 }
 
-void test_vulkan_loading_guards(const char * executable) {
+void test_vulkan_loading_guards(const char * probe_path) {
     namespace fs = std::filesystem;
-#if defined(_WIN32)
-    const fs::path probe_name = "ggml-vulkan-probe.dll";
-#elif defined(__APPLE__)
-    const fs::path probe_name = "libggml-vulkan-probe.dylib";
-#else
-    const fs::path probe_name = "libggml-vulkan-probe.so";
-#endif
-    const fs::path backend_dir = fs::absolute(executable).parent_path();
-    const fs::path probe_path = backend_dir / probe_name;
     std::error_code ec;
     CHECK(fs::exists(probe_path, ec) && !ec,
-          "the loadable Vulkan-shaped test backend exists at %s", probe_path.string().c_str());
+          "the loadable Vulkan-shaped test backend exists at %s", probe_path);
     if (ec || !fs::exists(probe_path)) {
         return;
     }
 
     CHECK(set_vulkan_disabled_env(false), "clear GGML_DISABLE_VULKAN");
-    const auto loaded = ggml_backend_load(probe_path.string().c_str());
+    const auto loaded = ggml_backend_load(probe_path);
     CHECK(loaded != nullptr,
           "without GGML_DISABLE_VULKAN a real Vulkan-shaped library is attempted");
     if (loaded != nullptr) {
@@ -126,7 +117,7 @@ void test_vulkan_loading_guards(const char * executable) {
     }
 
     CHECK(set_vulkan_disabled_env(true), "set GGML_DISABLE_VULKAN");
-    CHECK(ggml_backend_load(probe_path.string().c_str()) == nullptr,
+    CHECK(ggml_backend_load(probe_path) == nullptr,
           "GGML_DISABLE_VULKAN skips a real Vulkan-shaped shared object");
     CHECK(set_vulkan_disabled_env(false), "clear GGML_DISABLE_VULKAN after test");
 }
@@ -519,12 +510,12 @@ void test_fault_injection_env_parsing() {
 
 } // namespace
 
-int main(int argc, char ** argv) {
-    CHECK(argc > 0 && argv[0] != nullptr, "test executable path is available");
+int main() {
     test_arch_defaults();
-    if (argc > 0 && argv[0] != nullptr) {
-        test_vulkan_loading_guards(argv[0]);
-    }
+    test_vulkan_loading_guards(TEST_VULKAN_PROBE_PATH);
+#ifdef TEST_VULKAN_PROBE_LINK
+    test_vulkan_loading_guards(TEST_VULKAN_PROBE_LINK);
+#endif
     test_arch_override_parsing();
     test_arch_probe_policy();
     test_valid_overrides();

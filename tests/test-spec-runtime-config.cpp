@@ -93,6 +93,7 @@ void test_defaults_and_empty_summary() {
     ASSERT_EQ(cfg.draft_max_ctx, 0);
     ASSERT_TRUE(!cfg.dflash_causal);
     ASSERT_TRUE(cfg.dflash_fused_inject);
+    ASSERT_TRUE(!cfg.dflash_fused_inject_denoise);
     ASSERT_TRUE(cfg.dflash_defer_process);
     ASSERT_EQ(cfg.spec_adaptive, -1);
     ASSERT_TRUE(!cfg.dspark_media_features);
@@ -123,6 +124,7 @@ void test_overrides_and_parsing_edge_cases() {
         {"LLAMA_DRAFT_MAX_CTX",          "16384"},
         {"LLAMA_DFLASH_CAUSAL",          "1"},
         {"LLAMA_DFLASH_FUSED_INJECT",    "0"},
+        {"LLAMA_DFLASH_FUSED_INJECT_DENOISE", "1"},
         {"LLAMA_DFLASH_DEFER_PROCESS",   "0"},
         {"LLAMA_SPEC_ADAPTIVE",          "false"},
         {"LLAMA_DSPARK_MEDIA_FEATURES",  "1"},
@@ -148,6 +150,7 @@ void test_overrides_and_parsing_edge_cases() {
     ASSERT_EQ(cfg.draft_max_ctx, 16384);
     ASSERT_TRUE(cfg.dflash_causal);
     ASSERT_TRUE(!cfg.dflash_fused_inject);
+    ASSERT_TRUE(cfg.dflash_fused_inject_denoise);
     ASSERT_TRUE(!cfg.dflash_defer_process);
     ASSERT_EQ(cfg.spec_adaptive, 0);
     ASSERT_TRUE(cfg.dspark_media_features);
@@ -182,6 +185,7 @@ void test_overrides_and_parsing_edge_cases() {
     ASSERT_EQ(s1, s2);
     ASSERT_TRUE(s1.find("draft_max_ctx=16384") != std::string::npos);
     ASSERT_TRUE(s1.find("dflash_fused_inject=0") != std::string::npos);
+    ASSERT_TRUE(s1.find("dflash_fused_inject_denoise=1") != std::string::npos);
     ASSERT_TRUE(s1.find("spec_adaptive=0") != std::string::npos);
     ASSERT_TRUE(s1.find("a4_allow_htp_pool=1") != std::string::npos);
     ASSERT_TRUE(s1.find("a4_force_pool_cycles=3") != std::string::npos);
@@ -191,6 +195,7 @@ void test_overrides_and_parsing_edge_cases() {
     const env_map invalid = {
         {"LLAMA_DRAFT_MAX_CTX",         "-42"},
         {"LLAMA_DFLASH_CAUSAL",         "0"},
+        {"LLAMA_DFLASH_FUSED_INJECT_DENOISE", "10"},
         {"LLAMA_DFLASH_FUSED_INJECT",   "00"},     // only exact "0" disables
         {"LLAMA_DFLASH_DEFER_PROCESS",  "false"},  // only exact "0" disables
         {"LLAMA_SPEC_ADAPTIVE",         "off"},
@@ -204,6 +209,7 @@ void test_overrides_and_parsing_edge_cases() {
     ASSERT_EQ(cfg_inv.draft_max_ctx, 0);
     ASSERT_TRUE(!cfg_inv.dflash_causal);
     ASSERT_TRUE(cfg_inv.dflash_fused_inject);
+    ASSERT_TRUE(!cfg_inv.dflash_fused_inject_denoise);
     ASSERT_TRUE(cfg_inv.dflash_defer_process);
     ASSERT_EQ(cfg_inv.spec_adaptive, 0);
     ASSERT_NEAR(cfg_inv.a4_guard_tau, 0.0f, 1e-6);

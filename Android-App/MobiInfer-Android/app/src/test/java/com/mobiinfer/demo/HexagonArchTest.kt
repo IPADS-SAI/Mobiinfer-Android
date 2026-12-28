@@ -144,6 +144,35 @@ class HexagonArchTest {
     }
 
     @Test
+    fun backendVersionMustComeFromHexagonAndCannotPromoteAnUnsupportedProbe() {
+        for (desc in listOf("Vulkan GPU (driver v69)", "CPU (v81)", "driver v73")) {
+            assertNull(desc, HexagonArch.fromBackendDescription(desc))
+            assertEquals(desc, HexagonArch.V79, HexagonArch.resolve(desc, "SM8750"))
+        }
+        for (version in listOf(66, 68, 69, 72, 87)) {
+            val desc = "Hexagon NPU (v$version)"
+            assertNull(desc, HexagonArch.resolve(desc, "SM8550"))
+            assertNull(desc, ImageEngine.resolveHexagonArch("SM8550", backendDescription = desc).first)
+        }
+        assertEquals(HexagonArch.V81, HexagonArch.resolve("HTP0 (v0)", "SM8845"))
+        assertEquals(HexagonArch.V75, HexagonArch.fromBackendDescription("  HTP0 (V75)  "))
+    }
+
+    @Test
+    fun missingSocFallsBackToPropertyAndKeepsLegacyCompatibilityNotices() {
+        for (buildValue in listOf(null, "", "  ", "unknown", " UNKNOWN ")) {
+            val soc = ModelPrefsStore.resolveSocModel(buildValue) { "  qti sm8475-AB " }
+            assertEquals("qti sm8475-AB", soc)
+            assertEquals(ModelPrefsStore.LegacySnapdragonChip.SD_8_PLUS_GEN_1, ModelPrefsStore.detectLegacySnapdragonChip(soc))
+            assertNull(HexagonArch.fromSocModel(soc))
+            assertEquals(69, HexagonArch.knownUnsupportedSocArch(soc))
+        }
+        val soc = ModelPrefsStore.resolveSocModel("  sm8845P ") { error("unexpected fallback") }
+        assertEquals(HexagonArch.V81, HexagonArch.fromSocModel(soc))
+        assertEquals("", ModelPrefsStore.resolveSocModel(null) { null })
+    }
+
+    @Test
     fun displayNameFormatsBaseCodesCleanlyAndPreservesVariantSuffixInParentheses() {
         // Exact base SoC codes -> clean marketing name
         assertEquals("Snapdragon 8 Elite Gen 5", HexagonArch.displayName("SM8850"))

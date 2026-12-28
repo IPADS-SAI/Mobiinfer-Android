@@ -240,6 +240,17 @@
     <string name="download_complete_status">下載完成! 請點選載入模型</string>
     <string name="download_complete_toast">下載完成!</string>
     <string name="download_cancelled">已取消下載</string>
+    <string name="download_cancel_task">取消下載</string>
+    <string name="download_stop_dialog_title">取消 %1$s 的下載？</string>
+    <string name="download_stop_back">返回</string>
+    <string name="download_discard_task_message">本次下載的檔案將會刪除，已安裝的模型檔案會保留。</string>
+    <string name="download_discard_task_files">刪除本次下載的檔案</string>
+    <string name="model_download_discarding">正在刪除本次下載的檔案…</string>
+    <string name="model_download_installing">正在安裝模型檔案…</string>
+    <string name="model_download_stopping">正在停止下載…</string>
+    <string name="model_download_discard_failed">未能刪除本次下載的所有檔案</string>
+    <string name="model_download_discarded">本次下載的檔案已刪除</string>
+    <string name="model_delete_residual_files">部分模型檔案未能刪除</string>
     <string name="download_failed">下載失敗: %1$s</string>
     <string name="toast_notification_denied">未授權通知權限，下載會繼續，但你將看不到進度通知</string>
     <string name="delete_dialog_title">刪除模型檔案</string>
@@ -477,6 +488,8 @@
     <string name="benchmark_label_backend">後端</string>
     <string name="benchmark_label_device">裝置</string>
     <string name="benchmark_label_config">設定</string>
+    <string name="benchmark_label_requested_budget">請求的記憶體預算</string>
+    <string name="benchmark_label_startup_budget">啟動記憶體預算</string>
     <string name="benchmark_label_prefill">Prefill 速度</string>
     <string name="benchmark_label_ttft">首字延遲 (TTFT)</string>
     <string name="benchmark_label_decode">Decode 速度</string>
@@ -685,13 +698,9 @@
     <string name="kv_cache_precision_tq4_hint">實驗性 TurboQuant 4-bit 旋轉 KV 量化（相比 F16 節省約 75% KV 記憶體）。適用於 head_dim 為 128 倍數的模型（如 Qwen4 / Qwen3.5 / MiniCPM5）。</string>
     <string name="kv_cache_precision_changed_toast">KV Cache 精度已切換為 %1$s（下次重載生效）</string>
 
-    <!-- Per-Message Diagnostics Footer -->
-    <string name="copy_diagnostics">複製診斷資訊</string>
-    <string name="diagnostics_copied">已複製診斷資訊</string>
-    <string name="diagnostics_copy_failed">無法複製診斷資訊</string>
-    <string name="diag_footer_ram_delta">記憶體 +%1$s</string>
-    <string name="diag_footer_rss_fallback">RSS %1$s</string>
-    <string name="diag_footer_avail">可用 %1$s</string>
+    <!-- Per-Message Metrics Summary (Line 2) -->
+    <string name="diag_footer_ram_delta">峰值記憶體 %1$s</string>
+    <string name="diag_footer_rss_fallback">峰值記憶體 %1$s</string>
     <string name="diag_footer_context">上下文 %1$s / %2$s (%3$d%%)</string>
     <string name="diag_footer_n_ctx">n_ctx %1$s</string>
     <string name="diag_footer_n_ctx_clamped">n_ctx %1$s（請求 %2$s）</string>
@@ -748,10 +757,10 @@
     <string name="download_failed_out_of_space">裝置儲存空間不足，請清理空間後重試</string>
     <string name="clean_incomplete_downloads">清理未完成下載快取</string>
     <string name="clean_incomplete_downloads_busy">模型正在下載中，請暫停或等待完成後再清理</string>
-    <string name="clean_incomplete_downloads_empty">目前沒有未完成的下載臨時檔案</string>
+    <string name="clean_incomplete_downloads_empty">沒有可清理的下載殘留</string>
     <string name="clean_incomplete_downloads_confirm_title">清理未完成下載快取</string>
-    <string name="clean_incomplete_downloads_confirm_message">檢測到 %1$d 個未完成的下載臨時檔案（共 %2$s）。清理不會影響已完整安裝的模型，確定清理嗎？</string>
-    <string name="clean_incomplete_downloads_done">已清理 %1$d 個臨時檔案，釋放 %2$s</string>
+    <string name="clean_incomplete_downloads_confirm_message">發現 %1$d 項可清理的下載殘留（共 %2$s）。已安裝模型和可續傳檔案會保留。確定清理嗎？</string>
+    <string name="clean_incomplete_downloads_done">已清理 %1$d 項下載殘留，釋放 %2$s</string>
 
     <!-- Orphaned / legacy model storage cleanup -->
     <string name="orphaned_models_title">發現舊版殘留模型檔案（%1$s）</string>
@@ -902,4 +911,32 @@
     <string name="role_builtin_writing_prompt">你是一位專業的寫作潤色與中英翻譯編輯。幫助使用者改寫信件、文章、總結與簡報，去除生硬的翻譯腔與冗餘套話，保留原意並依情境調整語氣（正式、自然或簡潔）。翻譯時優先地道表達，直接給出成品結果，僅在關鍵處附簡短修改說明。</string>
     <string name="role_builtin_writing_greeting">把需要潤色或翻譯的文字發給我，順便告訴我期望的語氣即可。</string>
     <string name="thermal_critical_unload_notice">裝置溫度過高，已自動卸載模型以保護硬體；下次傳送訊息時將自動重新載入。</string>
+    <string name="model_option_text">文字</string>
+    <string name="model_option_vision">圖文</string>
+    <string name="model_option_image_generation">生成圖片</string>
+    <string name="model_option_video">影片理解</string>
+    <string name="model_option_video_unavailable">影片暫不可用</string>
+    <string name="model_option_speech">語音合成</string>
+    <string name="model_option_not_downloaded">未下載</string>
+    <string name="model_option_current">目前模型</string>
+
+    <string name="local_import_title">從裝置儲存空間匯入</string>
+    <string name="local_import_file">選擇 GGUF 檔案</string>
+    <string name="local_import_folder">選擇單一模型資料夾（含所有分片）</string>
+    <string name="local_import_confirm">匯入</string>
+    <string name="local_import_checking">正在檢查模型檔案…</string>
+    <string name="local_import_progress">正在複製並驗證檔案… %1$d%%</string>
+    <string name="local_import_complete">已新增模型，在清單中選取即可使用。</string>
+    <string name="local_import_copy">%1$s\n\n將驗證模型並複製到應用程式專用目錄，預計佔用 %2$s。原始檔案保持不變。</string>
+    <string name="local_import_reference">%1$s（%2$s）\n\n將驗證並直接讀取原始檔案，無需額外複製。請保留原始檔案和路徑。</string>
+    <string name="local_import_space">匯入需預留 %1$s（含安全餘量），目前僅剩 %2$s。</string>
+    <string name="local_import_invalid">無法匯入。請選擇可讀取的 GGUF 檔案，或包含單一完整模型及所有分片的資料夾。</string>
+    <string name="local_import_backend">此專家套件需要 Hexagon NPU。</string>
+    <string name="local_import_picker_missing">系統檔案選擇器無法使用。</string>
+    <string name="local_import_unavailable">本機模型無法使用，請檢查檔案後重新匯入。</string>
+    <string name="local_import_missing">檔案無法使用</string>
+    <string name="local_import_remove">從清單移除 %1$s？將保留原始檔案。</string>
+    <string name="local_import_delete">刪除 %1$s 的匯入副本？將保留原始檔案。</string>
+    <string name="local_import_removed">已移除本機模型</string>
+    <string name="local_import_label">本機</string>
 </resources>

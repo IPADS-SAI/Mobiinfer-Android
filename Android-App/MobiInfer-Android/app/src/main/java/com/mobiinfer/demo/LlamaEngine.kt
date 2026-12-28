@@ -72,6 +72,12 @@ class LlamaEngine private constructor(
         var loadedModelId: String? = null
             private set
 
+        @Volatile
+        private var loadedLocalFiles: List<LocalModelFile> = emptyList()
+
+        internal fun canReuseLocalVersion(context: Context, model: ModelInfo): Boolean =
+            !model.isLocal || (model.localFiles == loadedLocalFiles && modelsExist(context, model))
+
         private val _activeBackend = MutableStateFlow(RuntimeBackend.CPU)
         val activeBackendFlow: StateFlow<RuntimeBackend> = _activeBackend.asStateFlow()
 
@@ -521,7 +527,8 @@ class LlamaEngine private constructor(
         fun sharedExtraBytes(context: Context, model: ModelInfo): Long = ModelStorage.sharedExtraBytes(context, model)
         fun downloadBytes(context: Context, model: ModelInfo): Long = ModelStorage.downloadBytes(context, model)
         fun ownNeededBytes(context: Context, model: ModelInfo): Long = ModelStorage.ownNeededBytes(model)
-        fun releaseExtraFiles(context: Context, model: ModelInfo): Boolean = ModelStorage.releaseExtraFiles(context, model)
+        suspend fun releaseExtraFiles(context: Context, model: ModelInfo): Boolean =
+            ModelStorage.releaseExtraFiles(context, model)
         fun modelsExist(context: Context): Boolean = ModelStorage.modelsExist(context, getSelectedModel(context))
         fun modelsExist(context: Context, model: ModelInfo): Boolean = ModelStorage.modelsExist(context, model)
         fun ownDownloadedBytes(context: Context, model: ModelInfo): Long = ModelStorage.ownDownloadedBytes(context, model)
@@ -565,7 +572,7 @@ class LlamaEngine private constructor(
         suspend fun downloadModels(
             context: Context,
             onProgress: (DownloadProgress) -> Unit
-        ) = ModelDownloader.downloadModels(context, getSelectedModel(context), onProgress)
+        ) = ModelDownloader.downloadModels(context, getSelectedModel(context), onProgress = onProgress)
 
         suspend fun downloadModels(
             context: Context,
@@ -576,14 +583,14 @@ class LlamaEngine private constructor(
             val backend = getActiveBackend()
             val model = ModelInfo.findModelFor(modelId, backend)
                 ?: throw IllegalStateException("Model '$modelId' is not supported on backend $backend")
-            ModelDownloader.downloadModels(context, model, onProgress)
+            ModelDownloader.downloadModels(context, model, onProgress = onProgress)
         }
 
         suspend fun downloadModels(
             context: Context,
             model: ModelInfo,
             onProgress: (DownloadProgress) -> Unit
-        ) = ModelDownloader.downloadModels(context, model, onProgress)
+        ) = ModelDownloader.downloadModels(context, model, onProgress = onProgress)
     }
 
     @Volatile
@@ -751,7 +758,7 @@ class LlamaEngine private constructor(
     @Volatile
     private var loadedKvPaged = false
     @Volatile
-    private var loadedDraftFamily: String? = null
+    private var loadedDiagnostics: LoadedModelDiagnostics? = null
     @Volatile
     private var loadedContextSize = 0
     @Volatile
@@ -1258,7 +1265,7 @@ class LlamaEngine private constructor(
         val targetModelInfo = MainActivityLifecycleGuard.resolveModelForPath(
             pathToModel = pathToModel,
             selectedModel = getSelectedModel(context),
-            candidates = ModelInfo.ALL_KNOWN_MODELS,
+            candidates = ModelInfo.ALL_KNOWN_MODELS + ScannedModelRegistry.models(),
             modelPathFor = { modelPath(context, it) },
         )
         val isTargetMoe = targetModelInfo.expertsDirectory != null && getActiveBackend().isHexagonNpu
@@ -1298,9 +1305,17 @@ class LlamaEngine private constructor(
             val modelInfo = MainActivityLifecycleGuard.resolveModelForPath(
                 pathToModel = pathToModel,
                 selectedModel = getSelectedModel(context),
-                candidates = ModelInfo.ALL_KNOWN_MODELS,
+                candidates = ModelInfo.ALL_KNOWN_MODELS + ScannedModelRegistry.models(),
                 modelPathFor = { modelPath(context, it) },
             )
+            if (modelInfo.isLocal) {
+                check(modelPath(context, modelInfo) == pathToModel && modelsExist(context, modelInfo)) {
+                    context.getString(R.string.local_import_unavailable)
+                }
+            }
+            check(!ModelDownloadController.isChangingModelFiles(modelInfo.id)) {
+                context.getString(R.string.toast_downloading)
+            }
             try {
                 Log.i(TAG, "Checking access to model file... \n$pathToModel")
                 File(pathToModel).let {
@@ -1435,7 +1450,6 @@ class LlamaEngine private constructor(
                     )
                 }
                 loadedKvPaged = authoritativeKvPaged
-                loadedDraftFamily = MemoryPressureController.parseActiveDraftFamily(statsJson)
                 val actualBackend = runCatchingNonCancellation { RuntimeBackend.fromNativeCode(nativeGetActiveBackend()) }
                     .getOrDefault(getActiveBackend())
                 val rawActualDesc = runCatchingNonCancellation { nativeGetBackendDescription() }
@@ -1460,6 +1474,7 @@ class LlamaEngine private constructor(
                     "backend",
                     "loaded: model=${modelInfo.id} probed=${getActiveBackend()} actual=$actualBackend ($actualDesc) repo=${modelInfo.msRepo ?: modelInfo.hfRepo ?: "local"} path=$pathToModel"
                 )
+                loadedLocalFiles = modelInfo.localFiles
                 loadedModelId = modelInfo.id
                 loadedModelIsMoe = (modelInfo.expertsDirectory != null && actualBackend.isHexagonNpu)
                 val nativeHasEmbeddedServer = runCatchingNonCancellation {
@@ -1484,6 +1499,13 @@ class LlamaEngine private constructor(
                 setEnableThinkingNative(getEnableThinking(context))
                 setSamplingTemperatureNative(getSamplingTemperature(context))
                 lifecycleTracker.recordModelLoaded(modelInfo.id, "load_model")
+                loadedDiagnostics = LoadedModelDiagnostics(
+                    model = modelInfo,
+                    backendLabel = actualDesc.ifBlank { actualBackend.name },
+                    contextSizeTokens = authoritativeContextSize,
+                    requestedBudgetMb = effectiveBudgetMb.takeIf { loadedModelIsMoe },
+                    statsJson = statsJson,
+                )
                 _state.value = LlamaState.ModelReady
                 attachPressureOwner()
                 if (usesEmbeddedServer) {
@@ -1508,7 +1530,6 @@ class LlamaEngine private constructor(
                 loadedKvPaged = false
                 preLoadMemAvailableMb = null
                 lastPressureTier = 0
-                loadedDraftFamily = null
                 _mmprojLoaded = false
                 loadedModelIsMoe = false
                 loadedDenseUsingEmbeddedServer = false
@@ -2047,7 +2068,7 @@ class LlamaEngine private constructor(
         loadedElasticResize = false
         loadedMemoryBudgetMb = 0
         loadedKvPaged = false
-        loadedDraftFamily = null
+        loadedDiagnostics = null
         loadedContextSize = 0
         loadedRequestedContextSize = 0
         preLoadMemAvailableMb = null
@@ -2082,8 +2103,24 @@ class LlamaEngine private constructor(
     val currentLoadedContextSize: Int
         get() = loadedContextSize
 
+    // One immutable instance per successful load, even when reloading the same ID.
+    // Keep the native startup plan separate from the request used for reload checks.
+    internal class LoadedModelDiagnostics(
+        val model: ModelInfo,
+        val backendLabel: String,
+        val contextSizeTokens: Int,
+        val requestedBudgetMb: Int?,
+        statsJson: String?,
+    ) {
+        val startupBudgetMb = requestedBudgetMb?.let { MemoryPressureController.parseStartupBudgetMb(statsJson) }
+        val draftFamily = MemoryPressureController.parseActiveDraftFamily(statsJson)
+    }
+
+    internal val loadedModelDiagnostics: LoadedModelDiagnostics?
+        get() = loadedDiagnostics?.takeIf { it.model.id == loadedModelId }
+
     internal fun activeDraftFamilyFor(modelId: String): String? =
-        loadedDraftFamily.takeIf { loadedModelId == modelId }
+        loadedModelDiagnostics?.takeIf { it.model.id == modelId }?.draftFamily
 
     fun getLoadedContextSize(): Int? = loadedContextSize.takeIf { it > 0 }
     fun getLoadedRequestedContextSize(): Int? = loadedRequestedContextSize.takeIf { it > 0 }
@@ -2132,7 +2169,9 @@ class LlamaEngine private constructor(
                     desiredMemoryBudgetMb = ModelPrefsStore.getEffectiveMemoryBudgetMb(context, model),
                     loadedRequestedContextSize = getLoadedRequestedContextSize(),
                 )
-                if (isReady && loadedModelId == model.id && !reloadPending && !configStale) return@withContext
+                if (isReady && loadedModelId == model.id && !reloadPending && !configStale &&
+                    canReuseLocalVersion(context, model)
+                ) return@withContext
                 if (isReady || _state.value is LlamaState.Error) unloadModelInner()
                 val mmproj = resolveEffectiveMmprojPath(context, model)
                 loadModel(modelPath(context), mmproj, fromApiSettings = true)
@@ -2240,6 +2279,15 @@ class LlamaEngine private constructor(
         // happens to be a coroutine that is being cancelled; the explicit
         // dispatcher keeps it serialised with every other native call.
         withContext(NonCancellable + llamaDispatcher) { unloadModelInner() }
+    }
+
+    internal suspend fun releaseModelForDownload(modelId: String) = withContext(llamaDispatcher) {
+        if (loadedModelId != modelId) return@withContext
+        check(!_nativeCallTimedOut && !isActivelyBusyForImageArbitration()) {
+            context.getString(R.string.toast_please_wait_model)
+        }
+        unloadModelInner()
+        check(loadedModelId != modelId) { context.getString(R.string.toast_please_wait_model) }
     }
 
     private fun resetServerFirstStateLocked() {
@@ -2395,6 +2443,7 @@ class LlamaEngine private constructor(
         _cancelGeneration = true
         visionPrewarmCoordinator.shutdown()
         activeServerStreamJob.get()?.cancel()
+        loadedDiagnostics = null
         loadedModelId = null
         lastDestroyLatch.set(destroyCompleted)
         synchronized(Companion) {
@@ -2418,7 +2467,7 @@ class LlamaEngine private constructor(
                         loadedElasticResize = false
                         loadedMemoryBudgetMb = 0
                         loadedKvPaged = false
-                        loadedDraftFamily = null
+                        loadedDiagnostics = null
                         loadedContextSize = 0
                         loadedRequestedContextSize = 0
                         _readyForSystemPrompt = false
