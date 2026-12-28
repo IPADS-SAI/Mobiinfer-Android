@@ -28,6 +28,7 @@
 #include "llama.h"
 #include "server-context.h"
 
+#include "../ggml/src/ggml-backend-impl.h"
 #include "../src/llama-arch.h"
 #include "../src/llama-ext.h"
 #include "../src/llama-model-saver.h"
@@ -487,6 +488,23 @@ int main() {
     ggml_backend_load_all();
     llama_backend_init();
 
+    // Android can register an INT-enabled HTP backend and then select CPU.
+    // Reproduce that on hosts without the DSP library or any HTP devices.
+    if (!ggml_backend_reg_by_name("HTP")) {
+        static ggml_backend_reg htp = {};
+        htp.api_version = GGML_BACKEND_API_VERSION;
+        htp.iface.get_name = [](ggml_backend_reg_t) { return "HTP"; };
+        htp.iface.get_device_count = [](ggml_backend_reg_t) -> size_t { return 0; };
+        htp.iface.get_device = [](ggml_backend_reg_t, size_t) -> ggml_backend_dev_t { return nullptr; };
+        htp.iface.get_proc_address = [](ggml_backend_reg_t, const char * name) -> void * {
+            if (std::strcmp(name, "ggml_backend_hexagon_get_int_hmx_config") == 0) {
+                return reinterpret_cast<void *>(+[](ggml_backend_reg_t) -> uint32_t { return 1; });
+            }
+            return nullptr;
+        };
+        ggml_backend_register(&htp);
+    }
+
     temp_dir_guard tmp("e2e");
     const std::string qwen4_gguf = write_synthetic_qwen4_hybrid_gguf(
         (tmp.path / "tiny-qwen4-hybrid.gguf").string(), /*n_ctx_train=*/512, /*seed=*/2026);
@@ -520,6 +538,15 @@ int main() {
                 "-b", "128", "-ub", "128", "-fa", "on",
                 "--no-warmup", "-ngl", "0", "-t", "1",
             }), "reference server start failed");
+            const auto * model = llama_get_model(ref_srv.ctx.get_llama_context());
+            REQUIRE(llama_model_get_layer_device(model, -1) == nullptr &&
+                        llama_model_get_layer_device(model, llama_model_n_layer(model)) == nullptr,
+                    "invalid layer indices must not return a device");
+            const auto dev = llama_model_get_layer_device(model, 0);
+            REQUIRE(dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU,
+                    "reference server has an actual CPU layer");
+            REQUIRE(server_context::kv_snapshot_backend_suffix(ref_srv.ctx.get_llama_context()).empty(),
+                    "CPU prefill must not inherit the registered HTP snapshot key");
 
             const auto r1 = run_completion(ref_srv.ctx, doc_plus_q2, kPredict, /*cache_prompt=*/false);
             const auto r2 = run_completion(ref_srv.ctx, doc2_plus_q2, kPredict, /*cache_prompt=*/false);

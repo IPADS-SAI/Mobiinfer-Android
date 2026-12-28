@@ -2,6 +2,7 @@
 
 #include "ggml-backend.h"
 #include "log.h"
+#include "src/llama-ext.h"
 
 #include <algorithm>
 #include <cinttypes>
@@ -80,9 +81,21 @@ std::string server_context::kv_snapshot_backend_suffix(const llama_context * ctx
     if (!id) {
         return {};
     }
+    // Registration alone says nothing about placement. CPU-only contexts
+    // (including -ngl 0) and other backends keep their original key. Record
+    // which transformer layers can use INT so partial offloads are distinct.
+    const auto * model = llama_get_model(ctx);
+    std::string placement;
+    for (int i = 0; i < llama_model_n_layer(model); ++i) {
+        auto * dev = llama_model_get_layer_device(model, i);
+        placement += dev && ggml_backend_dev_backend_reg(dev) == reg ? '1' : '0';
+    }
+    if (placement.find('1') == std::string::npos) {
+        return {};
+    }
     // The number of rows in a graph determines whether it crosses the INT threshold.
-    return "|int-hmx-v1=" + std::to_string(id) + "," + std::to_string(llama_n_batch(ctx)) +
-           "," + std::to_string(llama_n_ubatch(ctx));
+    return "|int-hmx-v2=" + std::to_string(id) + "," + std::to_string(llama_n_batch(ctx)) +
+           "," + std::to_string(llama_n_ubatch(ctx)) + "," + placement;
 }
 
 llama_kv_snapshot_context_spec server_context_impl::build_kv_snapshot_spec() const {

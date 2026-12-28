@@ -3581,6 +3581,13 @@ ggml_backend_dev_t llama_model_get_device(const struct llama_model * model, int 
     return model->devices[i].dev;
 }
 
+ggml_backend_dev_t llama_model_get_layer_device(const struct llama_model * model, int i) {
+    if (!model || i < 0 || i >= (int) model->layers.size()) {
+        return nullptr;
+    }
+    return model->dev_layer(i);
+}
+
 //
 // llama_model_base
 //
