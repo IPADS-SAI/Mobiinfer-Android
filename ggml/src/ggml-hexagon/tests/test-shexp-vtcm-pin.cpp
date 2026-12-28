@@ -28,7 +28,7 @@
 struct ggml_hexagon_session {
     uint32_t n_hvx      = 8;
     uint32_t n_hmx      = 1;
-    uint32_t mdev_count = 0; // single-HTP on real devices is 0 (<=1)
+    uint32_t mdev_count = 1; // A session without peers still includes its local HTP.
     size_t   vtcm_size  = 8 * 1024 * 1024;
     const ggml_tensor * extended_tensor = nullptr;
 };
@@ -385,7 +385,7 @@ static void test_hvx_decode_and_prefill_guards() {
     CHECK(mbatch.size() == 2 && mbatch[0].params[15] == HTP_MM_VARIANT_NX_SWIGLU, "mdev>1 safely declines FFN_SWIGLU");
 
     // Case D: F32 / BF16 weights rejected by fuse_ffn_swiglu_down (div-by-zero tile_k guard)
-    sess.mdev_count = 0;
+    sess.mdev_count = 1;
     ggml_tensor f32_down_w = make_tensor(GGML_TYPE_F32, 512, 2048, 0x03500000, HTP_TENSOR_TILED);
     ggml_tensor d_cur = make_tensor(GGML_TYPE_F32, 2048, 6, 0x10000000);
     ggml_tensor d_up  = make_tensor(GGML_TYPE_F32, 512,  6, 0x11000000, HTP_TENSOR_FUSEABLE);

@@ -67,7 +67,7 @@ struct ggml_hexagon_session {
     size_t       vtcm_size  = 4u * 1024u * 1024u; // verify 4 MiB v73/v75/v79 ceiling
     uint32_t     n_hvx      = 4;
     uint32_t     n_hmx      = 1;
-    uint32_t     mdev_count = 0; // single-HTP real-device convention (<= 1)
+    uint32_t     mdev_count = 1; // A session without peers still includes its local HTP.
     uint32_t     caps       = 0xffffffffu;
 };
 
@@ -404,16 +404,16 @@ int main() {
     const int8_t tp6[8] = { -1, 0, 1, 0, 3, 4, -1, -1 };
     const int8_t tp8[8] = { -1, 0, 1, 2, 1, 4, 0, 6 };
 
-    test_conv_snap_tree_fusion_case("fuse-tree-m2-C6144", 6144, 2, tp2, "conv_tree_snap_idx", false, false, 0, true);
-    test_conv_snap_tree_fusion_case("fuse-tree-m4-C6144", 6144, 4, tp4, "conv_tree_snap_idx", false, false, 0, true);
-    test_conv_snap_tree_fusion_case("fuse-tree-m6-C6144", 6144, 6, tp6, "conv_tree_snap_idx", false, false, 0, true);
-    test_conv_snap_tree_fusion_case("fuse-tree-m6-C8192", 8192, 6, tp6, "conv_tree_snap_idx", false, false, 0, true);
-    test_conv_snap_tree_fusion_case("fuse-tree-m8-C8192", 8192, 8, tp8, "conv_tree_snap_idx", false, false, 0, true);
+    test_conv_snap_tree_fusion_case("fuse-tree-m2-C6144", 6144, 2, tp2, "conv_tree_snap_idx", false, false, 1, true);
+    test_conv_snap_tree_fusion_case("fuse-tree-m4-C6144", 6144, 4, tp4, "conv_tree_snap_idx", false, false, 1, true);
+    test_conv_snap_tree_fusion_case("fuse-tree-m6-C6144", 6144, 6, tp6, "conv_tree_snap_idx", false, false, 1, true);
+    test_conv_snap_tree_fusion_case("fuse-tree-m6-C8192", 8192, 6, tp6, "conv_tree_snap_idx", false, false, 1, true);
+    test_conv_snap_tree_fusion_case("fuse-tree-m8-C8192", 8192, 8, tp8, "conv_tree_snap_idx", false, false, 1, true);
 
     // Negative guards
-    test_conv_snap_tree_fusion_case("neg-wrong-idx-name",    256, 6, tp6, "other_idx_tensor",   false, false, 0, false);
-    test_conv_snap_tree_fusion_case("neg-conv-in-output",    256, 6, tp6, "conv_tree_snap_idx", true,  false, 0, false);
-    test_conv_snap_tree_fusion_case("neg-tokens-all-output", 256, 6, tp6, "conv_tree_snap_idx", false, true,  0, false);
+    test_conv_snap_tree_fusion_case("neg-wrong-idx-name",    256, 6, tp6, "other_idx_tensor",   false, false, 1, false);
+    test_conv_snap_tree_fusion_case("neg-conv-in-output",    256, 6, tp6, "conv_tree_snap_idx", true,  false, 1, false);
+    test_conv_snap_tree_fusion_case("neg-tokens-all-output", 256, 6, tp6, "conv_tree_snap_idx", false, true,  1, false);
     test_conv_snap_tree_fusion_case("neg-multi-htp-mdev2",   256, 6, tp6, "conv_tree_snap_idx", false, false, 2, false);
 
     test_graph_cache_dynamic_tree_refresh();

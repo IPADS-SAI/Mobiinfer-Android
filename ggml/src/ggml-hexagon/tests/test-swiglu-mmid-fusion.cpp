@@ -824,7 +824,7 @@ static float hvx_fast_sigmoid_f32_guard_ref(float v) {
 
     float v3     = v2 + v1;
     uint32_t v3b = f32_to_bits(v3);
-    v3b          = (uint32_t) ((int32_t) v3b + (in_i << 24));
+    v3b         += (uint32_t) in_i << 24;
     v3           = bits_to_f32(v3b);
 
     float v4     = v2 - v1;
