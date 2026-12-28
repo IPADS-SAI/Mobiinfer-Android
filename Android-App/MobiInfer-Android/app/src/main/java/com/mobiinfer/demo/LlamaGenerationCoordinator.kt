@@ -272,29 +272,12 @@ internal class LlamaGenerationCoordinator(
         } else {
             ContextCompressionPolicy.DISABLED
         }
-        val (request, userMessage) = serverFirstBridge.buildTurnRequest(
-            modelId = modelId,
-            userText = message,
-            maxTokens = effectivePredictLength,
-            enableThinking = isThinkingEnabled(),
-            temperature = samplingTemperature(),
-            consumePendingImages = true,
-            contextSize = activeContextSize,
-            foldingPolicy = foldingPolicy,
-        )
-        val foldStats = serverFirstBridge.lastFoldStats
-        if (foldStats.didFold) {
-            setContextFoldStats(foldStats)
-            val foldSummary = "foldedTurns=${foldStats.foldedTurns}, foldedTools=${foldStats.foldedToolMessages}, " +
-                "estTokens=${foldStats.originalEstTokens}->${foldStats.foldedEstTokens} " +
-                "(saved=${foldStats.savedEstTokens}, n_ctx=$activeContextSize)"
-            Log.i(TAG, "Context folding applied: $foldSummary")
-            RuntimeLogBuffer.log("context-fold", foldSummary)
-        }
         pendingNativeImages.clear()
         val formatter = ServerFirstChatBridge.StreamChunkFormatter()
         val completedRef = AtomicReference<LocalServerChatClient.StreamEvent.Completed?>(null)
         var firstTokenNs = 0L
+        var builtUserMessage: LocalServerChatClient.ChatMessage.User? = null
+        var overflowAlreadyCalibrated = false
         try {
             onInferenceStarted()
             adpfHint.beginInference()
@@ -303,20 +286,156 @@ internal class LlamaGenerationCoordinator(
             clearReadyForSystemPrompt()
             setLastServerTurnMetrics(null)
             setState(LlamaState.Generating)
+
+            // Pre-flight landmark compaction: only when crossing threshold (not on
+            // frozen-checkpoint reuse turns), run a bounded local-LLM structured
+            // handoff summary with seamless deterministic fallback.
+            var precomputedSummary: String? = null
+            var precomputedTurnCount = 0
+            if (foldingPolicy.enabled) {
+                val plan = serverFirstBridge.planLandmarkCompaction(
+                    userText = message,
+                    contextSize = activeContextSize,
+                    foldingPolicy = foldingPolicy,
+                )
+                if (plan.needsLandmarkCompaction && plan.turnsToSummarize.isNotEmpty()) {
+                    setContextFoldStats(
+                        ContextFolder.FoldStats(
+                            didFold = true,
+                            originalEstTokens = plan.estimatedPromptTokens,
+                            foldedEstTokens = plan.estimatedPromptTokens,
+                            contextSize = activeContextSize,
+                            triggerTokens = plan.triggerTokens,
+                            inProgress = true,
+                        ),
+                    )
+                    Log.i(
+                        TAG,
+                        "Running local-LLM landmark compaction on ${plan.turnsToSummarize.size} turn(s) " +
+                            "(estTokens=${plan.estimatedPromptTokens}, trigger=${plan.triggerTokens}, n_ctx=$activeContextSize)",
+                    )
+                    precomputedSummary = LocalLlmContextSummarizer.summarizeViaLocalServer(
+                        port = port,
+                        token = token,
+                        modelId = modelId,
+                        turns = plan.turnsToSummarize,
+                        maxSummaryChars = plan.maxSummaryChars,
+                        contextSize = activeContextSize,
+                        isCancelRequested = isCancelRequested,
+                        activeServerStreamJob = activeServerStreamJob,
+                        tokenScaleFactor = serverFirstBridge.tokenCalibrationScale,
+                    )
+                    precomputedTurnCount = plan.turnsToSummarize.size
+                }
+            }
+
+            val summarizerHook = precomputedSummary?.let { summary ->
+                ContextFolder.TurnSummarizer { requestedTurns, _ ->
+                    // Guard against silent turn loss if progressive shrink folded more
+                    // turns than the planner summarized; return null to fall back cleanly
+                    // to deterministic summarization covering all requestedTurns.
+                    if (requestedTurns.size == precomputedTurnCount) summary else null
+                }
+            }
+            var (request, userMessage) = serverFirstBridge.buildTurnRequest(
+                modelId = modelId,
+                userText = message,
+                maxTokens = effectivePredictLength,
+                enableThinking = isThinkingEnabled(),
+                temperature = samplingTemperature(),
+                consumePendingImages = true,
+                contextSize = activeContextSize,
+                foldingPolicy = foldingPolicy,
+                turnSummarizer = summarizerHook,
+            )
+            builtUserMessage = userMessage
+
+            fun publishFoldStats(stats: ContextFolder.FoldStats, label: String) {
+                if (stats.didFold) {
+                    setContextFoldStats(stats)
+                    val mode = if (stats.summaryUsedAbstractiveHook) "llm-landmark" else if (stats.landmarkCreated) "det-landmark" else "micro-compact"
+                    val foldSummary = "mode=$mode, foldedTurns=${stats.foldedTurns}, foldedTools=${stats.foldedToolMessages}, " +
+                        "estTokens=${stats.originalEstTokens}->${stats.foldedEstTokens} " +
+                        "(saved=${stats.savedEstTokens}, scale=${String.format(java.util.Locale.US, "%.2f", serverFirstBridge.tokenCalibrationScale)}, n_ctx=$activeContextSize)"
+                    Log.i(TAG, "$label: $foldSummary")
+                    RuntimeLogBuffer.log("context-fold", foldSummary)
+                } else {
+                    setContextFoldStats(null)
+                    if (stats.reusedCheckpoint) {
+                        Log.d(
+                            TAG,
+                            "Reused frozen compaction checkpoint (estTokens=${stats.foldedEstTokens}/$activeContextSize, " +
+                                "scale=${String.format(java.util.Locale.US, "%.2f", serverFirstBridge.tokenCalibrationScale)})",
+                        )
+                    }
+                }
+            }
+
+            publishFoldStats(serverFirstBridge.lastFoldStats, "Context folding applied")
             Log.i(TAG, "Streaming user prompt via loopback LocalServerChatClient (127.0.0.1:$port)")
 
-            generateViaLocalServer(port, token, request, formatter, completedRef).collect { chunk ->
-                if (hasAnyImages && !isVisionLoadedOnServer()) {
-                    setVisionLoadedOnServer(true)
+            suspend fun runStreamOnce(activeReq: LocalServerChatClient.ChatCompletionRequest) {
+                generateViaLocalServer(port, token, activeReq, formatter, completedRef).collect { chunk ->
+                    if (hasAnyImages && !isVisionLoadedOnServer()) {
+                        setVisionLoadedOnServer(true)
+                    }
+                    adpfHint.onInferenceProgress()
+                    if (isCancelRequested()) {
+                        throw CancellationException("Generation cancelled")
+                    }
+                    if (firstTokenNs == 0L && chunk.isNotEmpty()) {
+                        firstTokenNs = System.nanoTime()
+                    }
+                    collector.emit(chunk)
                 }
-                adpfHint.onInferenceProgress()
-                if (isCancelRequested()) {
-                    throw CancellationException("Generation cancelled")
+            }
+
+            try {
+                runStreamOnce(request)
+            } catch (e: Exception) {
+                // One-shot automatic overflow recovery: if real BPE tokenization still
+                // exceeded n_ctx before any token was emitted, calibrate from the server's
+                // exact prompt_tokens, run an emergency full landmark compaction, and retry once.
+                if (foldingPolicy.enabled &&
+                    firstTokenNs == 0L &&
+                    !isCancelRequested() &&
+                    ServerFirstChatBridge.isContextOverflowError(e)
+                ) {
+                    val details = ServerFirstChatBridge.parseContextOverflowDetails(e)
+                    if (details != null && details.promptTokens > 0) {
+                        serverFirstBridge.recordActualPromptTokens(details.promptTokens)
+                        overflowAlreadyCalibrated = true
+                    }
+                    val (retryReq, _) = serverFirstBridge.buildTurnRequest(
+                        modelId = modelId,
+                        userText = message,
+                        maxTokens = effectivePredictLength,
+                        enableThinking = isThinkingEnabled(),
+                        temperature = samplingTemperature(),
+                        consumePendingImages = false,
+                        contextSize = activeContextSize,
+                        foldingPolicy = foldingPolicy,
+                        turnSummarizer = null,
+                        forceCompact = true,
+                        existingUserMessage = userMessage,
+                    )
+                    if (serverFirstBridge.lastFoldStats.didFold && retryReq.messages != request.messages) {
+                        Log.w(
+                            TAG,
+                            "Retrying once after HTTP 400 context overflow with emergency landmark compaction " +
+                                "(serverPrompt=${details?.promptTokens ?: -1}, n_ctx=$activeContextSize)",
+                        )
+                        request = retryReq
+                        completedRef.set(null)
+                        overflowAlreadyCalibrated = false
+                        publishFoldStats(serverFirstBridge.lastFoldStats, "Emergency overflow compaction applied")
+                        runStreamOnce(request)
+                    } else {
+                        throw e
+                    }
+                } else {
+                    throw e
                 }
-                if (firstTokenNs == 0L && chunk.isNotEmpty()) {
-                    firstTokenNs = System.nanoTime()
-                }
-                collector.emit(chunk)
             }
 
             if (isCancelRequested()) {
@@ -332,7 +451,12 @@ internal class LlamaGenerationCoordinator(
                     completed = completed,
                     requestedMaxTokens = effectivePredictLength,
                     contextLimit = activeContextSize,
-                ).also { setLastServerTurnMetrics(it) }
+                ).also {
+                    setLastServerTurnMetrics(it)
+                    if (it.promptTokensTotal > 0) {
+                        serverFirstBridge.recordActualPromptTokens(it.promptTokensTotal)
+                    }
+                }
             } else {
                 null
             }
@@ -379,16 +503,26 @@ internal class LlamaGenerationCoordinator(
                 lifecycle = lifecycleDelta,
                 serverDiag = completedRef.get()?.diagnostics,
             )
-            serverFirstBridge.commitTurn(
-                userMessage = userMessage,
-                assistantContent = formatter.accumulatedContent(),
-            )
+            if (builtUserMessage != null) {
+                serverFirstBridge.commitTurn(
+                    userMessage = builtUserMessage,
+                    assistantContent = formatter.accumulatedContent(),
+                )
+            } else {
+                serverFirstBridge.clearPendingImages()
+            }
             setNativeHistorySyncedWithBridge(false)
             setState(LlamaState.ModelReady)
             throw e
         } catch (e: Exception) {
+            if (builtUserMessage == null) {
+                serverFirstBridge.clearPendingImages()
+            }
             val isOverflow = ServerFirstChatBridge.isContextOverflowError(e)
             val overflowDetails = if (isOverflow) ServerFirstChatBridge.parseContextOverflowDetails(e) else null
+            if (!overflowAlreadyCalibrated && overflowDetails != null && overflowDetails.promptTokens > 0) {
+                serverFirstBridge.recordActualPromptTokens(overflowDetails.promptTokens)
+            }
             val nativeOverflowDiag = if (isOverflow) {
                 readNativeDiagnosticsSafe()?.takeIf { it.kvOverflow == "exceed_context_error" }
             } else {

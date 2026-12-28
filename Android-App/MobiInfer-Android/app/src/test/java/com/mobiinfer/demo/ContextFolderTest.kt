@@ -969,4 +969,209 @@ class ContextFolderTest {
             withTools.stats.foldedEstTokens < 4096,
         )
     }
+
+    @Test
+    fun stickyLandmarkCheckpointStaysByteIdenticalAcrossSubsequentTurnsForKvPrefixReuse() {
+        val bridge = ServerFirstChatBridge()
+        bridge.setSystemPrompt("You are a concise mobile engineering assistant.")
+        for (i in 1..10) {
+            bridge.commitTurn(
+                LocalServerChatClient.ChatMessage.User("Turn $i question about module_$i.kt " + "payload ".repeat(90)),
+                "Turn $i answer for module_$i.kt " + "analysis ".repeat(90),
+            )
+        }
+
+        // Turn 11 crosses 75% of 4096 -> creates first frozen landmark checkpoint.
+        val plan11 = bridge.planLandmarkCompaction("Turn 11 follow-up", contextSize = 4096)
+        assertTrue("Turn 11 should plan a new landmark compaction", plan11.needsLandmarkCompaction)
+        assertTrue(plan11.turnsToSummarize.isNotEmpty())
+
+        val (req11, user11) = bridge.buildTurnRequest(
+            modelId = "qwen4-q2k",
+            userText = "Turn 11 follow-up",
+            maxTokens = 512,
+            enableThinking = false,
+            temperature = 0.0f,
+            contextSize = 4096,
+            foldingPolicy = ContextCompressionPolicy.DEFAULT,
+        )
+        assertTrue(bridge.lastFoldStats.didFold)
+        assertTrue(bridge.lastFoldStats.landmarkCreated)
+        assertFalse(bridge.lastFoldStats.reusedCheckpoint)
+        bridge.commitTurn(user11, "Turn 11 concise reply.")
+        val cp1 = bridge.activeCompactionCheckpoint()
+        assertTrue("Active checkpoint must be promoted on commitTurn", cp1 != null)
+
+        // Turn 12 stays below 75% -> reuses frozen checkpoint byte-identically (no new landmark!).
+        val plan12 = bridge.planLandmarkCompaction("Turn 12 short question", contextSize = 4096)
+        assertFalse("Turn 12 should reuse frozen checkpoint without new landmark", plan12.needsLandmarkCompaction)
+
+        val (req12, user12) = bridge.buildTurnRequest(
+            modelId = "qwen4-q2k",
+            userText = "Turn 12 short question",
+            maxTokens = 512,
+            enableThinking = false,
+            temperature = 0.0f,
+            contextSize = 4096,
+            foldingPolicy = ContextCompressionPolicy.DEFAULT,
+        )
+        assertFalse("Pure checkpoint reuse should not re-trigger folding animation", bridge.lastFoldStats.didFold)
+        assertTrue(bridge.lastFoldStats.reusedCheckpoint)
+        assertFalse(bridge.lastFoldStats.landmarkCreated)
+
+        // Exact KV Prefix Cache invariant: every message before req11's currentUserMessage
+        // (System + Summary + Ack + preserved recent turns) is 100% byte-identical in req12!
+        val prefixLen11 = req11.messages.size - 1
+        assertEquals(
+            "Frozen landmark prefix must remain 100% byte-identical across turns for KV cache hits",
+            req11.messages.subList(0, prefixLen11),
+            req12.messages.subList(0, prefixLen11),
+        )
+        bridge.commitTurn(user12, "Turn 12 concise reply.")
+        assertEquals(cp1, bridge.activeCompactionCheckpoint())
+    }
+
+    @Test
+    fun recursiveLandmarkCompactionAdvancesCheckpointWhenPostCheckpointTailGrowsOverThreshold() {
+        val bridge = ServerFirstChatBridge()
+        bridge.setSystemPrompt("System prompt")
+        for (i in 1..10) {
+            bridge.commitTurn(
+                LocalServerChatClient.ChatMessage.User("Turn $i " + "alpha_context ".repeat(95)),
+                "Reply $i " + "beta_analysis ".repeat(95),
+            )
+        }
+        val (_, u11) = bridge.buildTurnRequest(
+            modelId = "qwen4",
+            userText = "Turn 11",
+            maxTokens = 512,
+            enableThinking = false,
+            temperature = 0.0f,
+            contextSize = 4096,
+            foldingPolicy = ContextCompressionPolicy.DEFAULT,
+        )
+        assertTrue(bridge.lastFoldStats.landmarkCreated)
+        bridge.commitTurn(u11, "Reply 11")
+        val cp1 = bridge.activeCompactionCheckpoint()!!
+
+        // Grow tail with 8 more verbose turns until it crosses 75% again.
+        for (i in 12..19) {
+            bridge.commitTurn(
+                LocalServerChatClient.ChatMessage.User("Turn $i " + "gamma_context ".repeat(95)),
+                "Reply $i " + "delta_analysis ".repeat(95),
+            )
+        }
+        val (req20, u20) = bridge.buildTurnRequest(
+            modelId = "qwen4",
+            userText = "Turn 20 final",
+            maxTokens = 512,
+            enableThinking = false,
+            temperature = 0.0f,
+            contextSize = 4096,
+            foldingPolicy = ContextCompressionPolicy.DEFAULT,
+        )
+        assertTrue(bridge.lastFoldStats.didFold)
+        assertTrue(bridge.lastFoldStats.landmarkCreated)
+        assertTrue(
+            "Folded tokens (${bridge.lastFoldStats.foldedEstTokens}) must stay <= 80% of 4096",
+            bridge.lastFoldStats.foldedEstTokens <= (4096 * 0.80).toInt(),
+        )
+        // Strict alternating user/assistant roles after System.
+        val afterSys = req20.messages.drop(1)
+        for (idx in afterSys.indices) {
+            val expectedRole = if (idx % 2 == 0) "user" else "assistant"
+            assertEquals("Role mismatch at index $idx", expectedRole, afterSys[idx].role)
+        }
+        bridge.commitTurn(u20, "Reply 20")
+        val cp2 = bridge.activeCompactionCheckpoint()!!
+        assertTrue(
+            "Second landmark must advance coveredHistoryCount (${cp1.coveredHistoryCount} -> ${cp2.coveredHistoryCount})",
+            cp2.coveredHistoryCount > cp1.coveredHistoryCount,
+        )
+    }
+
+    @Test
+    fun realServerTokenCalibrationAdaptsScaleAndResetsCleanly() {
+        val bridge = ServerFirstChatBridge()
+        bridge.setSystemPrompt("System")
+        for (i in 1..4) {
+            bridge.commitTurn(
+                LocalServerChatClient.ChatMessage.User("Turn $i " + "token_dense_code_payload ".repeat(35)),
+                "Reply $i " + "dense_json_metrics_entry ".repeat(35),
+            )
+        }
+        val (_, u5) = bridge.buildTurnRequest(
+            modelId = "qwen4",
+            userText = "Next question",
+            maxTokens = 512,
+            enableThinking = false,
+            temperature = 0.0f,
+            contextSize = 4096,
+            foldingPolicy = ContextCompressionPolicy.DEFAULT,
+        )
+        val unscaledEst = bridge.lastFoldStats.unscaledFoldedEstTokens
+        assertTrue(unscaledEst >= 128)
+        assertEquals(1.0f, bridge.tokenCalibrationScale, 0.001f)
+
+        // Real BPE tokenizer reports 1.40x denser prompt than heuristic estimate.
+        bridge.recordActualPromptTokens((unscaledEst * 1.40f).toInt())
+        assertTrue(
+            "Expected calibration scale ~1.40, got ${bridge.tokenCalibrationScale}",
+            bridge.tokenCalibrationScale in 1.35f..1.45f,
+        )
+        bridge.commitTurn(u5, "Reply 5")
+
+        // Reset clears both calibration scale and active checkpoint.
+        bridge.reset()
+        assertEquals(1.0f, bridge.tokenCalibrationScale, 0.001f)
+        assertEquals(null, bridge.activeCompactionCheckpoint())
+    }
+
+    @Test
+    fun forceCompactEmergencyRecoveryCompactsHistoryAndPreservesExistingUserMessage() {
+        val bridge = ServerFirstChatBridge()
+        bridge.setSystemPrompt("System")
+        for (i in 1..3) {
+            bridge.commitTurn(
+                LocalServerChatClient.ChatMessage.User("Turn $i " + "verbose ".repeat(110)),
+                "Reply $i " + "explanation ".repeat(110),
+            )
+        }
+        val imageUri = "data:image/jpeg;base64," + "B".repeat(120)
+        val existingUser = LocalServerChatClient.ChatMessage.User("Emergency retry query", listOf(imageUri))
+        val (retryReq, returnedUser) = bridge.buildTurnRequest(
+            modelId = "qwen4",
+            userText = "Emergency retry query",
+            maxTokens = 512,
+            enableThinking = false,
+            temperature = 0.0f,
+            consumePendingImages = false,
+            contextSize = 4096,
+            foldingPolicy = ContextCompressionPolicy.DEFAULT,
+            forceCompact = true,
+            existingUserMessage = existingUser,
+        )
+        assertTrue(bridge.lastFoldStats.didFold)
+        assertEquals(0, bridge.lastFoldStats.preservedRecentTurns)
+        assertEquals(existingUser, returnedUser)
+        assertEquals(existingUser, retryReq.messages.last())
+        assertTrue(bridge.lastFoldStats.foldedEstTokens < 4096)
+    }
+
+    @Test
+    fun leanAgentToolsSystemPromptOmitsDuplicatedSchemasWhilePreservingSecurityRules() {
+        val prompt = AgentToolsProtocol.composeSystemPrompt(
+            basePrompt = "Base",
+            language = LocaleManager.AppLanguage.EN,
+            webFetchEnabled = true,
+            webSearchEnabled = true,
+        )
+        val added = prompt.removePrefix("Base\n\n")
+        assertTrue("Expected compact agent tools prompt (< 320 chars), got ${added.length}", added.length < 320)
+        assertTrue(added.contains("web_search"))
+        assertTrue(added.contains("fetch_url"))
+        assertTrue(added.contains("<untrusted_data"))
+        assertTrue(added.contains("<tool_response>"))
+        assertFalse("Should not duplicate raw JSON argument examples", added.contains("\"max_results\""))
+    }
 }
