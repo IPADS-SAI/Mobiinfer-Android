@@ -3363,8 +3363,11 @@ int op_get_rows(struct htp_ops_context * octx) {
                 bool     use_hvx_vgather = false;
                 size_t   tmp_all         = 0u;
                 while (bulk_n_hvx >= 1u) {
-                    tmp_all         = hvx_ok_base ? (size_t) bulk_n_hvx * 512u : 0u;
-                    use_hvx_vgather = hvx_ok_base && (!shared || tmp_all + table_al <= (2u << 20));
+                    tmp_all = hvx_ok_base ? (size_t) bulk_n_hvx * 512u : 0u;
+                    // VGATHER addresses a single 2 MiB window. Per-row tables live at
+                    // the end of each worker's double buffer, past the shared scratch.
+                    const size_t gather_end = tmp_all + (shared ? table_al : (size_t) bulk_n_hvx * hvx_stride);
+                    use_hvx_vgather = hvx_ok_base && gather_end <= (2u << 20);
                     if (!use_hvx_vgather) {
                         tmp_all = 0u;
                     }

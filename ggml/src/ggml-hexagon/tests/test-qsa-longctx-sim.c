@@ -901,7 +901,14 @@ int main(int argc, char ** argv) {
         run_bulk4_get_rows_case("Bulk4_PerRow_I32_e4_n2048_w514_s8",     HTP_TYPE_I32, HTP_TYPE_I32, 4, 2048,  8,  514,  8);
         run_bulk4_get_rows_case("Bulk4_PerRow_I32_e1_n2056_w161_4way",   HTP_TYPE_I32, HTP_TYPE_I32, 1, 2056,  8,  161,  8);
         run_bulk4_get_rows_case("Bulk4_1D_I32_r1_b8448_k16389_4way",     HTP_TYPE_I32, HTP_TYPE_I32, 1, 8448,  1, 16389, 1);
+#if __HVX_ARCH__ >= 75
         run_bulk4_get_rows_case("Bulk4_1D_I32_r4_b8448_k115136",         HTP_TYPE_I32, HTP_TYPE_I32, 4, 8448,  1, 115136, 1);
+        run_bulk4_get_rows_case("Bulk4_PerRow_I32_e1_n102400_w129_s8",  HTP_TYPE_I32, HTP_TYPE_I32, 1, 102400, 8, 129, 8);
+#else
+        // A four-element table row must fit the 65535-byte v73 DMA limit.
+        run_bulk4_get_rows_case("Bulk4_1D_I32_r4_b4095_k115136",         HTP_TYPE_I32, HTP_TYPE_I32, 4, 4095,  1, 115136, 1);
+#endif
+        run_bulk4_get_rows_case("Bulk4_1D_I32_r3_I64idx_k32801",        HTP_TYPE_I32, HTP_TYPE_I64, 3, 256,   1, 32801, 1);
         run_bulk4_get_rows_case("Bulk4_1D_I32_r4_b1024_k263168",         HTP_TYPE_I32, HTP_TYPE_I32, 4, 1024,  1, 263168, 1);
     }
 
