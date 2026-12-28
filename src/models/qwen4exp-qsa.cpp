@@ -1753,8 +1753,14 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     const bool capture_this_layer = capture_qsa_topk &&
         (size_t) il < cparams.qsa_topk_capture.size() && cparams.qsa_topk_capture[il];
 
+    // Flash KV gathers the union of historical cells for the entire ubatch from
+    // indexer_top_k-<il>. Per-slice picks would make the streamer prefetch the
+    // full history. A Flash KV mode change invalidates the graph layout epoch.
+    const auto * attn_ctx = qsa ? mctx_hyb->get_attn() : nullptr;
+    const auto * attn_kv  = attn_ctx ? attn_ctx->get_kv() : nullptr;
+    const bool can_defer_top_k = attn_kv && !attn_kv->is_flash_streaming() && !capture_this_layer;
     qsa_compact_block_plan compact_bp;
-    qsa_compact_block_plan * compact_bp_req = (qsa && !capture_this_layer) ? &compact_bp : nullptr;
+    qsa_compact_block_plan * compact_bp_req = can_defer_top_k ? &compact_bp : nullptr;
     ggml_tensor * top_k = qsa ? build_qsa_top_k(mctx_hyb, cur, inp_pos, inp->get_kq_mask(), sections, il, compact_bp_req) : nullptr;
     const bool use_compact_bp = (compact_bp_req != nullptr && compact_bp.inp != nullptr);
     ggml_tensor * tk_cap_tail = nullptr;
