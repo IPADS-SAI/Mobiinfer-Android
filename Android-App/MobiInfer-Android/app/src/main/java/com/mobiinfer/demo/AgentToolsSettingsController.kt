@@ -195,6 +195,7 @@ internal class AgentToolsSettingsController(
         WebSearchProviderType.DEEPSEEK -> activity.getString(R.string.agent_tools_search_provider_deepseek)
         WebSearchProviderType.BRAVE -> activity.getString(R.string.agent_tools_search_provider_brave)
         WebSearchProviderType.TAVILY -> activity.getString(R.string.agent_tools_search_provider_tavily)
+        WebSearchProviderType.KEENABLE -> activity.getString(R.string.agent_tools_search_provider_keenable)
         WebSearchProviderType.SEARXNG -> activity.getString(R.string.agent_tools_search_provider_searxng)
         WebSearchProviderType.CUSTOM_JSON -> activity.getString(R.string.agent_tools_search_provider_custom)
     }

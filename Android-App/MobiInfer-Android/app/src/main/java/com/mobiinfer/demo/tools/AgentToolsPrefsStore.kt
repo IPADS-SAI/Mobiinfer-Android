@@ -392,6 +392,7 @@ object AgentToolsPrefsStore {
             "DEEPSEEK", "DEEPSEEK_WEBSEARCH" -> WebSearchProviderType.DEEPSEEK
             "BRAVE" -> WebSearchProviderType.BRAVE
             "TAVILY" -> WebSearchProviderType.TAVILY
+            "KEENABLE" -> WebSearchProviderType.KEENABLE
             "SEARXNG" -> WebSearchProviderType.SEARXNG
             "CUSTOM", "CUSTOM_JSON" -> WebSearchProviderType.CUSTOM_JSON
             else -> WebSearchProviderType.EXA

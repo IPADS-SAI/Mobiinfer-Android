@@ -1449,4 +1449,88 @@ class WebSearchToolTest {
             executor.shutdownNow()
         }
     }
+
+    @Test
+    fun keenableProviderSendsPostJsonWithApiKeyHeaderAndParsesSnippet() = runBlocking {
+        val captured = AtomicReference<CapturedRequest?>()
+        val keenableJson = """
+            {
+              "results": [
+                {
+                  "title": "Keenable result",
+                  "url": "https://example.com/keenable",
+                  "snippet": "Snippet from Keenable."
+                }
+              ]
+            }
+        """.trimIndent()
+
+        LoopbackHttpServer { req ->
+            captured.set(req)
+            RawHttpResponse(
+                status = 200,
+                headers = mapOf("Content-Type" to "application/json; charset=utf-8"),
+                body = keenableJson.toByteArray(Charsets.UTF_8),
+            )
+        }.use { server ->
+            val keyFixture = "example-keenable-fixture-001"
+            val tool = WebSearchTool(
+                providerConfig = WebSearchProviderConfig(
+                    type = WebSearchProviderType.KEENABLE,
+                    endpointUrl = "http://127.0.0.1:${server.port}/v1/search",
+                    apiKey = keyFixture,
+                ),
+                httpClient = loopbackHttpClient(),
+            )
+
+            val result = tool.execute(
+                request = ToolCallRequest(
+                    callId = "ws_keenable",
+                    toolName = WebSearchTool.TOOL_NAME,
+                    argumentsJson = """{"query":"hexagon hmx","max_results":4}""",
+                    risk = McpToolClassifier.ToolRisk.READ_ONLY,
+                ),
+                context = defaultContext(),
+            )
+
+            assertFalse("Expected success, got: ${result.content}", result.isError)
+            assertTrue(result.content.contains("""source="web_search:keenable""""))
+            assertTrue(result.content.contains("Snippet from Keenable."))
+            assertFalse(result.content.contains(keyFixture))
+
+            val req = captured.get()!!
+            assertEquals("POST", req.method)
+            assertEquals("/v1/search", req.path)
+            assertEquals(keyFixture, req.headers["x-api-key"])
+            assertNull(req.headers["authorization"])
+
+            val bodyText = String(req.bodyBytes, Charsets.UTF_8)
+            val parsedBody = LocalServerChatClient.MinimalJson.parse(bodyText) as Map<*, *>
+            assertEquals(setOf("query", "max_results"), parsedBody.keys)
+            assertEquals("hexagon hmx", parsedBody["query"])
+            assertEquals(4L, parsedBody["max_results"])
+            assertFalse("API key must never be placed in POST body", bodyText.contains(keyFixture))
+        }
+    }
+
+    @Test
+    fun keenableProviderRequiresApiKey() = runBlocking {
+        val tool = WebSearchTool(
+            providerConfig = WebSearchProviderConfig(
+                type = WebSearchProviderType.KEENABLE,
+                endpointUrl = "https://api.keenable.ai/v1/search",
+                apiKey = "",
+            ),
+        )
+        val result = tool.execute(
+            request = ToolCallRequest(
+                callId = "ws_keenable_nokey",
+                toolName = WebSearchTool.TOOL_NAME,
+                argumentsJson = """{"query":"hexagon hmx"}""",
+                risk = McpToolClassifier.ToolRisk.READ_ONLY,
+            ),
+            context = defaultContext(),
+        )
+        assertTrue(result.isError)
+    }
 }
