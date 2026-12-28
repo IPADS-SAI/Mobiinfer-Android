@@ -69,6 +69,9 @@ object AgentToolsRuntime {
  *   interactive confirmation dialogs once enabled by the user, while SSRF
  *   isolation, `<untrusted_data>` wrapping, and monotonic turn tainting remain
  *   active so any MCP or mutating tool still requires explicit user consent.
+ *   Once `linux_shell` runs in a turn, local-data taint revokes silent web
+ *   auto-allow for the rest of the turn so outbound web calls require explicit
+ *   user confirmation (preventing silent local-data exfiltration).
  * - Preserves [ToolOrchestrator]'s hard caps (`<= 3` rounds/turn, `<= 3`
  *   calls/round, 45 s wall-clock budget), monotonic untrusted-data taint latch,
  *   and `<untrusted_data>` wrapping end-to-end.

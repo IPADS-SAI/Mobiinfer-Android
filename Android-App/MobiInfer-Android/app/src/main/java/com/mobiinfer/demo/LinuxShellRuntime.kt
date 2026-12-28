@@ -15,6 +15,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.EOFException
 import java.io.File
+import java.io.IOException
 import java.io.InputStream
 import java.nio.file.FileVisitResult
 import java.nio.file.Files
@@ -24,6 +25,11 @@ import java.nio.file.SimpleFileVisitor
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.attribute.BasicFileAttributes
 import java.util.TimeZone
+import java.util.UUID
+import java.util.concurrent.Callable
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import java.util.zip.GZIPInputStream
 
 /** Manual and in-app agent commands share the same app UID, workspace and single execution slot. */
@@ -32,7 +38,21 @@ internal object LinuxShellRuntime {
     private fun base(context: Context) = context.noBackupFilesDir.toPath().resolve("linux-shell")
 
     private val installation = Mutex()
-    private fun image(context: Context) = LinuxShellImage(context.assets.open("linux-shell/image.properties"))
+    @Volatile
+    private var cachedImage: LinuxShellImage? = null
+
+    // PR_SET_PDEATHSIG in libmobilinux-start.so binds to the spawning OS thread.
+    // Using a single persistent daemon thread prevents Dispatchers.IO thread
+    // retirement (60 s idle) from killing long-running commands with SIGKILL (137).
+    private val processSpawner: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "linux-shell-spawner").apply { isDaemon = true }
+    }
+
+    private fun image(context: Context): LinuxShellImage = cachedImage ?: synchronized(this) {
+        cachedImage ?: LinuxShellImage(context.applicationContext.assets.open("linux-shell/image.properties"))
+            .also { cachedImage = it }
+    }
+
     private fun root(context: Context) = base(context).resolve(image(context).version)
     private fun prefs(context: Context) = context.getSharedPreferences("linux-shell", Context.MODE_PRIVATE)
 
@@ -120,13 +140,8 @@ internal object LinuxShellRuntime {
         }
     }
 
-    private fun complete(root: Path) = Files.isDirectory(root, NOFOLLOW_LINKS) &&
-        Files.isDirectory(root.resolve("bin"), NOFOLLOW_LINKS) &&
-        Files.isRegularFile(root.resolve("bin/busybox"), NOFOLLOW_LINKS) &&
-        Files.isRegularFile(root.resolve("bin/sh"))
-
     /** Checking the switch or opening settings never starts a network request. */
-    fun installed(context: Context) = complete(root(context))
+    fun installed(context: Context) = LinuxRootfs.complete(root(context))
 
     suspend fun prepare(
         context: Context,
@@ -141,7 +156,13 @@ internal object LinuxShellRuntime {
             }
             val spec = image(context)
             val destination = dir.resolve(spec.version)
-            if (complete(destination)) return@withLock
+            if (LinuxRootfs.complete(destination)) {
+                LinuxRootfs.cleanupObsoleteRoots(dir, spec.version)
+                return@withLock
+            }
+            if (Files.exists(destination, NOFOLLOW_LINKS)) {
+                LinuxRootfs.quarantineAndRemoveCorrupt(destination)
+            }
             check(!Files.exists(destination, NOFOLLOW_LINKS))
             // A Chinese UI may be used overseas. Reuse the updater’s mainland zone list only.
             val domestic = ApkMirrorSelector.isLikelyChinaLocaleOrTimezone(null, TimeZone.getDefault().id)
@@ -150,7 +171,27 @@ internal object LinuxShellRuntime {
             context.assets.open("linux-shell/image.tsv").use {
                 LinuxRootfs.install(it, bytes.inputStream(), destination)
             }
-            check(complete(destination))
+            check(LinuxRootfs.complete(destination))
+            LinuxRootfs.cleanupObsoleteRoots(dir, spec.version)
+        }
+    }
+
+    internal fun spawnProcess(start: () -> Process): Process {
+        val future = processSpawner.submit(Callable { start() })
+        return try {
+            future.get()
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            if (!future.cancel(false)) {
+                // Queue cleanup on the same single-threaded executor so it runs strictly
+                // after the in-flight start() finishes and reaps any spawned child.
+                processSpawner.execute {
+                    runCatching { future.get().destroyForcibly() }
+                }
+            }
+            throw e
+        } catch (e: ExecutionException) {
+            throw e.cause ?: e
         }
     }
 
@@ -182,13 +223,88 @@ internal object LinuxShellRuntime {
             put("TERM", "dumb")
             put("LANG", "C.UTF-8")
         }
-        return process.start()
+        return spawnProcess { process.start() }
     }
 }
 
 /** Only APK-signed index entries supply paths, sizes and modes. The network supplies file bytes. */
 @RequiresApi(26)
 internal object LinuxRootfs {
+    fun complete(root: Path): Boolean = Files.isDirectory(root, NOFOLLOW_LINKS) &&
+        Files.isDirectory(root.resolve("bin"), NOFOLLOW_LINKS) &&
+        Files.isRegularFile(root.resolve("bin/busybox"), NOFOLLOW_LINKS) &&
+        Files.isRegularFile(root.resolve("bin/sh"))
+
+    /**
+     * Atomically renames a corrupted or incomplete [destination] to a sibling
+     * `.corrupt-<uuid>` path and removes it recursively without following symlinks.
+     */
+    fun quarantineAndRemoveCorrupt(destination: Path) {
+        if (!Files.exists(destination, NOFOLLOW_LINKS)) return
+        val parent = destination.parent ?: return
+        val trash = parent.resolve(".corrupt-${UUID.randomUUID()}")
+        val target = try {
+            Files.move(destination, trash, ATOMIC_MOVE)
+            trash
+        } catch (_: IOException) {
+            destination
+        }
+        deleteRecursivelyNoFollow(target)
+    }
+
+    /**
+     * Safely removes obsolete older `alpine-*` rootfs directories and leftover
+     * `.corrupt-*`/`.install-*` staging directories under [baseDir] without
+     * following symlinks, preserving [keepVersion], `work`, and `tmp`.
+     */
+    fun cleanupObsoleteRoots(baseDir: Path, keepVersion: String) {
+        if (!Files.isDirectory(baseDir, NOFOLLOW_LINKS)) return
+        val entries = try {
+            Files.newDirectoryStream(baseDir).use { it.toList() }
+        } catch (_: IOException) {
+            return
+        }
+        for (entry in entries) {
+            val name = entry.fileName?.toString() ?: continue
+            if (name == keepVersion || name == "work" || name == "tmp") continue
+            if (name.startsWith("alpine-") || name.startsWith(".corrupt-") || name.startsWith(".install-")) {
+                runCatching { deleteRecursivelyNoFollow(entry) }
+            }
+        }
+    }
+
+    internal fun deleteRecursivelyNoFollow(root: Path) {
+        if (!Files.exists(root, NOFOLLOW_LINKS)) return
+        if (!Files.isDirectory(root, NOFOLLOW_LINKS)) {
+            Files.deleteIfExists(root)
+            return
+        }
+        // walkFileTree never follows symlinks unless FOLLOW_LINKS is explicitly requested.
+        Files.walkFileTree(root, object : SimpleFileVisitor<Path>() {
+            override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
+                if (Files.isDirectory(dir, NOFOLLOW_LINKS)) {
+                    dir.toFile().apply {
+                        setReadable(true, true)
+                        setWritable(true, true)
+                        setExecutable(true, true)
+                    }
+                }
+                return FileVisitResult.CONTINUE
+            }
+
+            override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
+                Files.deleteIfExists(file)
+                return FileVisitResult.CONTINUE
+            }
+
+            override fun postVisitDirectory(dir: Path, exc: IOException?): FileVisitResult {
+                if (exc != null) throw exc
+                Files.deleteIfExists(dir)
+                return FileVisitResult.CONTINUE
+            }
+        })
+    }
+
     suspend fun install(index: InputStream, archive: InputStream, destination: Path) {
         val stage = Files.createTempDirectory(destination.parent, ".install-")
         try {
@@ -199,22 +315,13 @@ internal object LinuxRootfs {
             check(Files.isRegularFile(stage.resolve("bin/busybox"), NOFOLLOW_LINKS))
             check(Files.readSymbolicLink(stage.resolve("bin/sh")).toString() == "busybox")
             currentCoroutineContext().ensureActive()
+            if (Files.exists(destination, NOFOLLOW_LINKS) && !complete(destination)) {
+                quarantineAndRemoveCorrupt(destination)
+            }
             Files.move(stage, destination, ATOMIC_MOVE)
         } finally {
             if (Files.exists(stage, NOFOLLOW_LINKS)) {
-                // walkFileTree never follows symlinks unless explicitly requested.
-                Files.walkFileTree(stage, object : SimpleFileVisitor<Path>() {
-                    override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
-                        Files.delete(file)
-                        return FileVisitResult.CONTINUE
-                    }
-
-                    override fun postVisitDirectory(dir: Path, exc: java.io.IOException?): FileVisitResult {
-                        if (exc != null) throw exc
-                        Files.delete(dir)
-                        return FileVisitResult.CONTINUE
-                    }
-                })
+                deleteRecursivelyNoFollow(stage)
             }
         }
     }

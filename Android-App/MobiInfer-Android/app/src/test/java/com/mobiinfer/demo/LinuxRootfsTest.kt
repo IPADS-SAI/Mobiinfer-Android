@@ -122,4 +122,91 @@ class LinuxRootfsTest {
         assertEquals("executable", destination.resolve("bin/sh").toFile().readText())
         assertEquals(setOf("alpine", "user-data"), tmp.root.list()!!.toSet())
     }
+
+    @Test
+    fun corruptedDestinationWithDanglingAndExternalSymlinksSelfHealsWithoutTouchingOutsideFiles() {
+        val outsideDir = tmp.newFolder("work")
+        val sentinel = outsideDir.resolve("keep.txt").apply { writeText("precious") }
+
+        // Create a corrupted/incomplete destination missing bin/sh, containing:
+        // 1) a symlink pointing to an external directory outside destination,
+        // 2) a dangling symlink, and
+        // 3) a read-only subdirectory.
+        Files.createDirectories(destination.resolve("bin"))
+        Files.write(destination.resolve("bin/busybox"), "partial".toByteArray())
+        Files.createSymbolicLink(destination.resolve("escape"), outsideDir.toPath())
+        Files.createSymbolicLink(destination.resolve("bin/sh"), destination.fileSystem.getPath("missing-target"))
+        val readonlyDir = Files.createDirectory(destination.resolve("readonly"))
+        Files.write(readonlyDir.resolve("stale"), "old".toByteArray())
+        readonlyDir.toFile().setWritable(false, false)
+
+        assertFalse(LinuxRootfs.complete(destination))
+
+        // Quarantine + clean install must self-heal instead of throwing IllegalStateException.
+        LinuxRootfs.quarantineAndRemoveCorrupt(destination)
+        assertFalse(Files.exists(destination, java.nio.file.LinkOption.NOFOLLOW_LINKS))
+        assertTrue("External sentinel must never be deleted through symlinks", sentinel.exists())
+        assertEquals("precious", sentinel.readText())
+
+        install(base)
+        assertTrue(LinuxRootfs.complete(destination))
+        assertEquals("executable", destination.resolve("bin/sh").toFile().readText())
+        assertEquals(setOf("alpine", "work"), tmp.root.list()!!.toSet())
+    }
+
+    @Test
+    fun installDirectlySelfHealsIncompleteDestinationAndCleanupRemovesObsoleteRootsSafely() {
+        val baseDir = tmp.root.toPath()
+        val workDir = Files.createDirectory(baseDir.resolve("work"))
+        val tmpDir = Files.createDirectory(baseDir.resolve("tmp"))
+        val sentinel = workDir.resolve("note.txt").toFile().apply { writeText("user-file") }
+
+        // Incomplete destination at current version (missing bin/sh)
+        val currentDest = baseDir.resolve("alpine-3.25.1-2")
+        Files.createDirectories(currentDest.resolve("bin"))
+        Files.write(currentDest.resolve("bin/busybox"), "broken".toByteArray())
+
+        // Obsolete older alpine root containing a symlink to work/ + leftover staging dirs
+        val oldRoot = Files.createDirectory(baseDir.resolve("alpine-3.24.0-1"))
+        Files.createSymbolicLink(oldRoot.resolve("work-link"), workDir)
+        Files.createDirectory(baseDir.resolve(".corrupt-leftover"))
+        Files.createDirectory(baseDir.resolve(".install-leftover"))
+
+        // Install directly onto the corrupted currentDest (self-heals inside install)
+        val bytes = ByteArrayOutputStream()
+        val rows = mutableListOf<String>()
+        GZIPOutputStream(bytes).use { data ->
+            var offset = 0
+            for ((name, text) in base) {
+                val kind = name.substringBefore('/')
+                val path = name.substringAfter('/')
+                val fields = when (kind) {
+                    "link" -> "\t$text"
+                    "bin", "file" -> {
+                        val contents = text.toByteArray()
+                        val f = "\t$offset\t${contents.size}"
+                        data.write(contents)
+                        offset += contents.size
+                        f
+                    }
+                    else -> ""
+                }
+                rows.add("$kind\t$path$fields")
+            }
+        }
+        runBlocking {
+            LinuxRootfs.install(
+                rows.joinToString("\n").byteInputStream(),
+                bytes.toByteArray().inputStream(),
+                currentDest,
+            )
+        }
+        assertTrue(LinuxRootfs.complete(currentDest))
+
+        LinuxRootfs.cleanupObsoleteRoots(baseDir, "alpine-3.25.1-2")
+        assertEquals(setOf("alpine-3.25.1-2", "work", "tmp"), tmp.root.list()!!.toSet())
+        assertTrue(Files.isDirectory(tmpDir))
+        assertTrue(sentinel.exists())
+        assertEquals("user-file", sentinel.readText())
+    }
 }

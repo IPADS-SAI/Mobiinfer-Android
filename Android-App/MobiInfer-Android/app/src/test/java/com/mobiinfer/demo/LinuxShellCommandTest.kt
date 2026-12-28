@@ -96,6 +96,34 @@ class LinuxShellCommandTest {
         assertFalse(process.isAlive)
     }
 
+    @Test(timeout = 5_000)
+    fun timeoutReapsProcessBeforeReturningPartialSnapshot() = runBlocking {
+        val process = TestProcess("partial-output".toByteArray(), running = true)
+        val result = LinuxShellCommand.run("wait", { process }, timeoutMs = 150)
+        assertNull(result.exitCode)
+        assertFalse(process.isAlive)
+        assertEquals("partial-output", result.output.text)
+    }
+
+    @Test
+    fun processSpawnerUsesSingleDedicatedLongLivedDaemonThread() {
+        val threadNames = mutableListOf<String>()
+        val threads = mutableListOf<Thread>()
+        val daemonFlags = mutableListOf<Boolean>()
+        repeat(3) {
+            LinuxShellRuntime.spawnProcess {
+                val t = Thread.currentThread()
+                threadNames.add(t.name)
+                threads.add(t)
+                daemonFlags.add(t.isDaemon)
+                TestProcess()
+            }
+        }
+        assertEquals(listOf("linux-shell-spawner", "linux-shell-spawner", "linux-shell-spawner"), threadNames)
+        assertEquals(1, threads.toSet().size)
+        assertTrue(daemonFlags.all { it })
+    }
+
     /** Reproduce a child that keeps its pipe open until the launcher receives termination. */
     private class TestProcess(
         bytes: ByteArray = byteArrayOf(),
