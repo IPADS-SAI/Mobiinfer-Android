@@ -30,6 +30,7 @@
 
 #include "../src/llama-arch.h"
 #include "../src/llama-ext.h"
+#include "../src/llama-model.h"
 #include "../src/llama-model-saver.h"
 
 #include <chrono>
@@ -124,10 +125,16 @@ bool silent_progress(float, void *) {
     return true;
 }
 
-void set_tensor_data_det(struct ggml_tensor * tensor, void * userdata) {
+struct tensor_init_cfg {
+    size_t seed  = 0;
+    float  stdev = 0.15f;
+};
+
+void set_tensor_data_det_cfg(struct ggml_tensor * tensor, void * userdata) {
+    const auto & cfg = *static_cast<const tensor_init_cfg *>(userdata);
     std::hash<std::string> hasher;
-    std::mt19937 gen(static_cast<uint32_t>(hasher(tensor->name) + *static_cast<const size_t *>(userdata)));
-    std::normal_distribution<float> dis(0.0f, 0.15f);
+    std::mt19937 gen(static_cast<uint32_t>(hasher(tensor->name) + cfg.seed));
+    std::normal_distribution<float> dis(0.0f, cfg.stdev);
 
     const int64_t ne = ggml_nelements(tensor);
     const bool is_norm = std::strstr(tensor->name, "norm") != nullptr;
@@ -147,6 +154,11 @@ void set_tensor_data_det(struct ggml_tensor * tensor, void * userdata) {
     } else {
         GGML_ABORT("unsupported synthetic tensor type");
     }
+}
+
+void set_tensor_data_det(struct ggml_tensor * tensor, void * userdata) {
+    tensor_init_cfg cfg{ *static_cast<const size_t *>(userdata), 0.15f };
+    set_tensor_data_det_cfg(tensor, &cfg);
 }
 
 void populate_vocab(gguf_context * gguf, llama_model_saver & ms) {
@@ -178,7 +190,7 @@ void populate_vocab(gguf_context * gguf, llama_model_saver & ms) {
     gguf_set_arr_data(gguf, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, tok_types.data(), tok_types.size());
 }
 
-llama_model_ptr init_cpu_model(gguf_context * gguf, size_t seed) {
+llama_model_ptr init_cpu_model(gguf_context * gguf, size_t seed, float stdev = 0.15f) {
     llama_model_params mparams = llama_model_default_params();
     mparams.progress_callback = silent_progress;
     std::vector<ggml_backend_dev_t> devs;
@@ -191,7 +203,8 @@ llama_model_ptr init_cpu_model(gguf_context * gguf, size_t seed) {
     }
     devs.push_back(nullptr);
     mparams.devices = devs.data();
-    return llama_model_ptr(llama_model_init_from_user(gguf, set_tensor_data_det, &seed, mparams));
+    tensor_init_cfg cfg{ seed, stdev };
+    return llama_model_ptr(llama_model_init_from_user(gguf, set_tensor_data_det_cfg, &cfg, mparams));
 }
 
 std::string write_synthetic_qwen4_hybrid_gguf(const std::string & path, uint32_t n_ctx_train, size_t seed) {
@@ -2097,6 +2110,61 @@ int main() {
                     64u, 8u, 128u, 128u, GGML_TYPE_F16, GGML_TYPE_F16, 0u, 0u);
                 CHECK_MSG(sat_max == (std::numeric_limits<uint64_t>::max)(),
                           "huge geometry saturates uint64_t without wraparound");
+
+                // Large-dimension saturation & monotonicity (no 64-bit row-size wraparound or INT64_MAX cliff)
+                const uint64_t f32_wrap = server_kv_snapshot_min_bytes_from_geometry(
+                    100u, 100u, 4u, 0x80000000u, 0x80000000u, 0x80000000u,
+                    GGML_TYPE_F32, GGML_TYPE_F32, 0u, 0u);
+                CHECK_MSG(f32_wrap == (std::numeric_limits<uint64_t>::max)(),
+                          "F32 ne=2^62 must saturate to UINT64_MAX (got " + std::to_string(f32_wrap) + ")");
+
+                const uint64_t q8_mono_small_1 = server_kv_snapshot_min_bytes_from_geometry(
+                    100u, 1u, 1u, 0x04000000u, 0x40000000u, 0u,
+                    GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 0u, 0u);
+                const uint64_t q8_mono_large_1 = server_kv_snapshot_min_bytes_from_geometry(
+                    100u, 1u, 1u, 0x40000000u, 0x40000000u, 0u,
+                    GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 0u, 0u);
+                CHECK_MSG(q8_mono_large_1 > q8_mono_small_1,
+                          "Q8_0 large single-cell row must stay strictly monotonic (small=" +
+                          std::to_string(q8_mono_small_1) + ", large=" + std::to_string(q8_mono_large_1) + ")");
+
+                const uint64_t q8_mono_small_4 = server_kv_snapshot_min_bytes_from_geometry(
+                    100u, 100u, 4u, 0x04000000u, 0x40000000u, 0x40000000u,
+                    GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 0u, 0u);
+                const uint64_t q8_mono_large_4 = server_kv_snapshot_min_bytes_from_geometry(
+                    100u, 100u, 4u, 0x40000000u, 0x40000000u, 0x40000000u,
+                    GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 0u, 0u);
+                CHECK_MSG(q8_mono_small_4 == (std::numeric_limits<uint64_t>::max)() &&
+                          q8_mono_large_4 == (std::numeric_limits<uint64_t>::max)(),
+                          "Q8_0 multi-layer huge dims must saturate monotonically (small=" +
+                          std::to_string(q8_mono_small_4) + ", large=" + std::to_string(q8_mono_large_4) + ")");
+
+                const uint64_t f16_gt_i64max = server_kv_snapshot_min_bytes_from_geometry(
+                    100u, 100u, 4u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu,
+                    GGML_TYPE_F16, GGML_TYPE_F16, 0u, 0u);
+                CHECK_MSG(f16_gt_i64max == (std::numeric_limits<uint64_t>::max)(),
+                          "F16 ne>INT64_MAX must saturate to UINT64_MAX (got " + std::to_string(f16_gt_i64max) + ")");
+
+                const uint64_t q8_gt_i64max = server_kv_snapshot_min_bytes_from_geometry(
+                    100u, 100u, 4u, 0xFFFFFFFFu, 0xFFFFFFE0u, 0xFFFFFFE0u,
+                    GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 0u, 0u);
+                CHECK_MSG(q8_gt_i64max == (std::numeric_limits<uint64_t>::max)(),
+                          "Q8_0 aligned ne>INT64_MAX must saturate to UINT64_MAX (got " + std::to_string(q8_gt_i64max) + ")");
+
+                const uint64_t idx_sat = server_kv_snapshot_min_bytes_from_geometry(
+                    100u, 100u, 0u, 0u, 0u, 0u,
+                    GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 0xFFFFFFFFu, 0xFFFFFFE0u);
+                CHECK_MSG(idx_sat == (std::numeric_limits<uint64_t>::max)(),
+                          "huge indexer geometry must saturate to UINT64_MAX");
+
+                // K-only geometry (head_dim_v == 0) must count K without double-counting V
+                const uint64_t k_only_geom = server_kv_snapshot_min_bytes_from_geometry(
+                    96u, 96u, 2u, 2u, 64u, 0u, GGML_TYPE_F16, GGML_TYPE_F16, 0u, 0u);
+                const uint64_t kv_full_geom = server_kv_snapshot_min_bytes_from_geometry(
+                    96u, 96u, 2u, 2u, 64u, 64u, GGML_TYPE_F16, GGML_TYPE_F16, 0u, 0u);
+                CHECK_MSG(k_only_geom > 12ULL + 96ULL * sizeof(llama_token) && k_only_geom < kv_full_geom,
+                          "K-only geometry (head_dim_v=0) stays strictly between header+tokens and full K+V");
+
                 CHECK_MSG(server_kv_snapshot_estimate_context_min_bytes(
                               nullptr, 0, 100u, GGML_TYPE_F16, GGML_TYPE_F16, true) ==
                               12ULL + 100ULL * sizeof(llama_token),
@@ -2224,6 +2292,47 @@ int main() {
                 CHECK_MSG(b_srv.ctx.get_kv_snapshot_stats().entry_count == 1u,
                           "Scenario 12A saved_prefix entry retained when full prompt fast-rejected");
 
+                // Narrow-seam transaction test: budget sits strictly in [min_est_160, exact_160_bytes + 8),
+                // so 96-tok prefix saves cleanly while 160-tok full enters save_session_snapshot() and fails
+                // on exact size check; diagnostic status must keep "saved_prefix" (not overwrite with "failed").
+                {
+                    const std::string seam_probe_dir = (tmp.path / "kv_snapshots_seam_probe").string();
+                    b_srv.ctx.configure_kv_snapshot_store(seam_probe_dir, true, 64ull * 1024ull * 1024ull, 8u, 64u);
+                    (void) run_completion(b_srv.ctx, p_160, 2, /*cache_prompt=*/false);
+                    sync_server_idle(b_srv.ctx);
+                    const uint64_t exact_160_bytes = b_srv.ctx.get_kv_snapshot_stats().total_bytes;
+                    const uint64_t min_est_160 = server_kv_snapshot_estimate_context_min_bytes(
+                        b_srv.ctx.get_llama_context(), 0, p_160.size(), GGML_TYPE_F16, GGML_TYPE_F16, true);
+                    REQUIRE(exact_96_budget < min_est_160 && min_est_160 + 4ULL < exact_160_bytes + 8ULL,
+                            "Scenario 12A narrow seam bounds valid for 96->160");
+
+                    // Pin resave delta = 32 so 160 - 96 = 64 >= 32 does not short-circuit on skip_resave_delta
+                    // and reaches save_session_snapshot() inside the narrow seam!
+                    struct scoped_env_seam {
+                        bool had = false;
+                        std::string prev;
+                        scoped_env_seam() {
+                            if (const char * old = std::getenv("LLAMA_KV_SNAPSHOT_RESAVE_DELTA")) { had = true; prev = old; }
+                            setenv("LLAMA_KV_SNAPSHOT_RESAVE_DELTA", "32", 1);
+                        }
+                        ~scoped_env_seam() {
+                            if (had) setenv("LLAMA_KV_SNAPSHOT_RESAVE_DELTA", prev.c_str(), 1);
+                            else unsetenv("LLAMA_KV_SNAPSHOT_RESAVE_DELTA");
+                        }
+                    } env_seam;
+
+                    const std::string seam_dir = (tmp.path / "kv_snapshots_seam").string();
+                    b_srv.ctx.configure_kv_snapshot_store(seam_dir, true, min_est_160 + 4ULL, 8u, 64u);
+                    const auto r_seam = run_completion(
+                        b_srv.ctx, p_160, 2, /*cache_prompt=*/false, false, false, TASK_RESPONSE_TYPE_NONE, /*n_before_user=*/96, 0);
+                    sync_server_idle(b_srv.ctx);
+                    CHECK_MSG(r_seam.mobi_diag.kv_snap_save_status == "saved_prefix",
+                              "Scenario 12A narrow-seam full-save failure must preserve saved_prefix (got " + r_seam.mobi_diag.kv_snap_save_status + ")");
+                    CHECK_MSG(r_seam.mobi_diag.kv_snap_saved_tokens == 96 &&
+                              b_srv.ctx.get_kv_snapshot_stats().entry_count == 1u,
+                              "Scenario 12A narrow-seam keeps 96-tok saved_prefix intact on disk");
+                }
+
                 // Zero max_bytes / zero max_entries fast-reject cleanly
                 b_srv.ctx.configure_kv_snapshot_store(tight_dir, true, /*max_bytes=*/0u, 8u, 64u);
                 const auto r_zero_b = run_completion(b_srv.ctx, p_96, 2, /*cache_prompt=*/false);
@@ -2241,8 +2350,8 @@ int main() {
             }
 
             // 12B: Heterogeneous quant config (Q8_0 K + Q4_0 V) on Standard Transformer (head_dim=64)
+            const std::string llama64_gguf = (tmp.path / "tiny-llama-hd64.gguf").string();
             {
-                const std::string llama64_gguf = (tmp.path / "tiny-llama-hd64.gguf").string();
                 {
                     gguf_context_ptr g(gguf_init_empty());
                     llama_model_saver ms(LLM_ARCH_LLAMA, g.get());
@@ -2381,8 +2490,96 @@ int main() {
                     q4_srv.stop();
                 }
 
-                // Fallback hybrid without scalar full_attention_interval (tiny-qwen4-hybrid.gguf):
-                // conservative lower bound == header+tokens -> never false-rejects, still fast-rejects < header+tokens
+                // Qwen4 Hybrid with explicit attention.recurrent_layers overriding full_attention_interval:
+                // 8 layers with full_attention_interval=4 AND recurrent_layers=[1,1,1,1,1,1,1,0] (only 1 FA layer).
+                // Estimator must honor recurrent_layers (1 FA + 1 Idx) instead of 8/4 = 2 FA layers, so
+                // min_est <= exact_bytes and exact budget saves cleanly without false reject!
+                {
+                    const std::string qwen4_override_gguf = (tmp.path / "tiny-qwen4-recr-override.gguf").string();
+                    {
+                        gguf_context_ptr gguf(gguf_init_empty());
+                        llama_model_saver ms(LLM_ARCH_QWEN4EXP, gguf.get());
+                        const uint32_t n_layer = 8, n_embd = 128, n_head = 2, n_head_kv = 2, n_hd = 64, n_ff = 64;
+                        ms.add_kv(LLM_KV_GENERAL_ARCHITECTURE,         llm_arch_name(LLM_ARCH_QWEN4EXP));
+                        ms.add_kv(LLM_KV_CONTEXT_LENGTH,               uint32_t(512));
+                        ms.add_kv(LLM_KV_EMBEDDING_LENGTH,             n_embd);
+                        ms.add_kv(LLM_KV_BLOCK_COUNT,                  n_layer);
+                        ms.add_kv(LLM_KV_FEED_FORWARD_LENGTH,          n_ff);
+                        ms.add_kv(LLM_KV_FULL_ATTENTION_INTERVAL,      uint32_t(4));
+                        ms.add_kv(LLM_KV_ATTENTION_RECURRENT_LAYERS,   std::vector<uint32_t>({1, 1, 1, 1, 1, 1, 1, 0}));
+                        ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT,         n_head);
+                        ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV,      n_head_kv);
+                        ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH,         n_hd);
+                        ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH,       n_hd);
+                        ms.add_kv(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,  1e-5f);
+                        ms.add_kv(LLM_KV_ROPE_DIMENSION_COUNT,         n_hd);
+                        ms.add_kv(LLM_KV_ROPE_DIMENSION_SECTIONS,      std::vector<uint32_t>({16, 16, 16, 16}));
+                        populate_vocab(gguf.get(), ms);
+                        ms.add_kv(LLM_KV_HYPER_CONNECTION_COUNT,       uint32_t(2));
+                        ms.add_kv(LLM_KV_HYPER_CONNECTION_LOW_RANK,    uint32_t(4));
+                        ms.add_kv(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT, uint32_t(2));
+                        ms.add_kv(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH, uint32_t(64));
+                        ms.add_kv(LLM_KV_ATTENTION_INDEXER_TOP_K,      uint32_t(8));
+                        ms.add_kv(LLM_KV_ATTENTION_COMPRESS_RATIOS,    std::vector<uint32_t>({0, 0, 0, 0, 0, 0, 0, 4}));
+                        ms.add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH,        n_ff);
+                        ms.add_kv(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, n_ff);
+                        ms.add_kv(LLM_KV_EXPERT_COUNT,                      uint32_t(2));
+                        ms.add_kv(LLM_KV_EXPERT_USED_COUNT,                 uint32_t(1));
+                        ms.add_kv(LLM_KV_SSM_CONV_KERNEL,    uint32_t(4));
+                        ms.add_kv(LLM_KV_SSM_STATE_SIZE,     uint32_t(16));
+                        ms.add_kv(LLM_KV_SSM_TIME_STEP_RANK, uint32_t(4));
+                        ms.add_kv(LLM_KV_SSM_INNER_SIZE,     uint32_t(64));
+                        ms.add_kv(LLM_KV_SSM_GROUP_COUNT,    uint32_t(2));
+                        llama_model_ptr m = init_cpu_model(gguf.get(), 1219, 0.04f);
+                        REQUIRE(m != nullptr, "Scenario 12C synthetic 8L Qwen4 recurrent_layers override init failed");
+                        llama_model_saver out_saver(m.get());
+                        out_saver.add_kv_from_model();
+                        out_saver.add_kv(LLM_KV_FULL_ATTENTION_INTERVAL, uint32_t(4));
+                        out_saver.add_tensors_from_model();
+                        out_saver.save(qwen4_override_gguf);
+                    }
+
+                    server_harness ov_srv;
+                    REQUIRE(ov_srv.start({
+                        "llama-server", "-m", qwen4_override_gguf,
+                        "-c", "512", "--parallel", "1",
+                        "-ctk", "q8_0", "-ctv", "q8_0", "--kv-paged",
+                        "-b", "128", "-ub", "128", "-fa", "on",
+                        "--no-warmup", "-ngl", "0", "-t", "1",
+                    }), "Scenario 12C 8L Qwen4 override server start failed");
+
+                    const auto p_320 = make_prompt(320, 1291);
+                    const std::string ov_dir = (tmp.path / "kv_snapshots_q4_ov").string();
+                    ov_srv.ctx.configure_kv_snapshot_store(ov_dir, true, 64ull * 1024ull * 1024ull, 8u, 64u);
+                    (void) run_completion(ov_srv.ctx, p_320, 2, /*cache_prompt=*/false);
+                    sync_server_idle(ov_srv.ctx);
+                    const uint64_t exact_ov = ov_srv.ctx.get_kv_snapshot_stats().total_bytes;
+                    const uint64_t min_ov = server_kv_snapshot_estimate_context_min_bytes(
+                        ov_srv.ctx.get_llama_context(), 0, p_320.size(), GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, true);
+                    const uint64_t base_320 = 12ULL + p_320.size() * sizeof(llama_token);
+                    CHECK_MSG(min_ov > base_320 && min_ov <= exact_ov,
+                              "Scenario 12C 8L Qwen4 recurrent_layers override min_est (" + std::to_string(min_ov) +
+                              ") must cover 1 FA+Idx layer and stay <= exact (" + std::to_string(exact_ov) + ")");
+
+                    const std::string ov_exact_dir = (tmp.path / "kv_snapshots_q4_ov_exact").string();
+                    ov_srv.ctx.configure_kv_snapshot_store(ov_exact_dir, true, exact_ov + 8ULL, 8u, 64u);
+                    const auto r_ov_ok = run_completion(ov_srv.ctx, p_320, 2, /*cache_prompt=*/false);
+                    sync_server_idle(ov_srv.ctx);
+                    CHECK_MSG(r_ov_ok.mobi_diag.kv_snap_save_status == "saved",
+                              "Scenario 12C 8L Qwen4 recurrent_layers override must save at exact budget (got " + r_ov_ok.mobi_diag.kv_snap_save_status + ")");
+
+                    const std::string ov_tight_dir = (tmp.path / "kv_snapshots_q4_ov_tight").string();
+                    ov_srv.ctx.configure_kv_snapshot_store(ov_tight_dir, true, min_ov - 1ULL, 8u, 64u);
+                    const auto r_ov_skip = run_completion(ov_srv.ctx, p_320, 2, /*cache_prompt=*/false);
+                    sync_server_idle(ov_srv.ctx);
+                    CHECK_MSG(r_ov_skip.mobi_diag.kv_snap_save_status == "skip_over_budget" &&
+                              r_ov_skip.mobi_diag.snapshot_save_ms == 0.0,
+                              "Scenario 12C 8L Qwen4 override must still fast-reject at min_est-1 (got " + r_ov_skip.mobi_diag.kv_snap_save_status + ")");
+                    ov_srv.stop();
+                }
+
+                // Qwen4 Hybrid saved via llama_model_save_to_file (no scalar full_attention_interval,
+                // recurrent_layers array only): engine hparams still resolve exact 1 FA + 1 Idx lower bound!
                 {
                     server_harness fb_srv;
                     REQUIRE(fb_srv.start({
@@ -2390,22 +2587,31 @@ int main() {
                         "-c", "512", "--parallel", "1",
                         "-b", "128", "-ub", "128", "-fa", "on",
                         "--no-warmup", "-ngl", "0", "-t", "1",
-                    }), "Scenario 12C fallback hybrid server start failed");
+                    }), "Scenario 12C array-only hybrid server start failed");
 
                     const std::string fb_dir = (tmp.path / "kv_snapshots_fb").string();
                     fb_srv.ctx.configure_kv_snapshot_store(fb_dir, true, 64ull * 1024ull * 1024ull, 8u, 64u);
                     (void) run_completion(fb_srv.ctx, p_96, 2, /*cache_prompt=*/false);
                     sync_server_idle(fb_srv.ctx);
+                    const uint64_t exact_fb = fb_srv.ctx.get_kv_snapshot_stats().total_bytes;
                     const uint64_t min_fb = server_kv_snapshot_estimate_context_min_bytes(
                         fb_srv.ctx.get_llama_context(), 0, p_96.size(), GGML_TYPE_F16, GGML_TYPE_F16, true);
-                    CHECK_MSG(min_fb == 12ULL + p_96.size() * sizeof(llama_token),
-                              "Scenario 12C fallback hybrid without full_attention_interval stays conservative");
+                    CHECK_MSG(min_fb > 12ULL + p_96.size() * sizeof(llama_token) && min_fb <= exact_fb,
+                              "Scenario 12C array-only hybrid resolves exact FA+Idx lower bound (" +
+                              std::to_string(min_fb) + " <= " + std::to_string(exact_fb) + ")");
 
-                    fb_srv.ctx.configure_kv_snapshot_store(fb_dir, true, /*max_bytes=*/64ULL, 8u, 64u);
+                    const std::string fb_tight = (tmp.path / "kv_snapshots_fb_tight").string();
+                    fb_srv.ctx.configure_kv_snapshot_store(fb_tight, true, min_fb - 1ULL, 8u, 64u);
                     const auto r_fb_skip = run_completion(fb_srv.ctx, p_96, 2, /*cache_prompt=*/false);
                     sync_server_idle(fb_srv.ctx);
                     CHECK_MSG(r_fb_skip.mobi_diag.kv_snap_save_status == "skip_over_budget",
-                              "Scenario 12C fallback hybrid still fast-rejects below header+tokens");
+                              "Scenario 12C array-only hybrid fast-rejects below min_est");
+
+                    fb_srv.ctx.configure_kv_snapshot_store(fb_tight, true, exact_fb + 8ULL, 8u, 64u);
+                    const auto r_fb_ok = run_completion(fb_srv.ctx, p_96, 2, /*cache_prompt=*/false);
+                    sync_server_idle(fb_srv.ctx);
+                    CHECK_MSG(r_fb_ok.mobi_diag.kv_snap_save_status == "saved",
+                              "Scenario 12C array-only hybrid saves cleanly at exact budget (got " + r_fb_ok.mobi_diag.kv_snap_save_status + ")");
                     fb_srv.stop();
                 }
 
@@ -2442,9 +2648,195 @@ int main() {
                               "Scenario 12D combined budget fast-reject records 0 saves");
                     td_srv.stop();
                 }
+
+                // 12E: Conservative fallback for SWA + attention-sink gaps, K-only value_length==0,
+                //      key_length==0, and evicted KV buffers (zero false reject invariants)
+                {
+                    const uint64_t base_96 = 12ULL + p_96.size() * sizeof(llama_token);
+
+                    // 12E-1: Real Gemma2 all-SWA + attention-sink (n_swa=64, n_swa_sink=4)
+                    const std::string gemma2_sink_gguf = (tmp.path / "tiny-gemma2-swa-sink.gguf").string();
+                    {
+                        gguf_context_ptr g(gguf_init_empty());
+                        llama_model_saver ms(LLM_ARCH_GEMMA2, g.get());
+                        ms.add_kv(LLM_KV_GENERAL_ARCHITECTURE,            llm_arch_name(LLM_ARCH_GEMMA2));
+                        ms.add_kv(LLM_KV_CONTEXT_LENGTH,                  uint32_t(512));
+                        ms.add_kv(LLM_KV_EMBEDDING_LENGTH,                uint32_t(64));
+                        ms.add_kv(LLM_KV_BLOCK_COUNT,                     uint32_t(2));
+                        ms.add_kv(LLM_KV_FEED_FORWARD_LENGTH,             uint32_t(64));
+                        ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT,            uint32_t(2));
+                        ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV,         uint32_t(2));
+                        ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH,            uint32_t(32));
+                        ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH,          uint32_t(32));
+                        ms.add_kv(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,     1e-5f);
+                        ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW,        uint32_t(64));
+                        ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_SINK,   uint32_t(4));
+                        ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN,uint32_t(0)); // all SWA
+                        ms.add_kv(LLM_KV_ROPE_FREQ_BASE,                  10000.0f);
+                        populate_vocab(g.get(), ms);
+                        llama_model_ptr m = init_cpu_model(g.get(), 1242);
+                        REQUIRE(m != nullptr, "Scenario 12E synthetic Gemma2 SWA-sink init failed");
+                        llama_model_save_to_file(m.get(), gemma2_sink_gguf.c_str());
+                    }
+
+                    // 12E-1a: Active SWA+sink (no --swa-full): after 160 tokens, sink 0..3 stay pinned
+                    // (pos_min=0) while middle 4..99 are evicted (pos_max=159 -> only ~64 live cells).
+                    // Estimator must conservatively return base_160 <= exact serialized size (never 160-cell overestimate)!
+                    {
+                        const uint64_t base_160 = 12ULL + p_160.size() * sizeof(llama_token);
+                        llama_model_params mparams = llama_model_default_params();
+                        mparams.n_gpu_layers = 0;
+                        llama_model_ptr m_g2(llama_model_load_from_file(gemma2_sink_gguf.c_str(), mparams));
+                        REQUIRE(m_g2 != nullptr, "Scenario 12E-1a load Gemma2 SWA-sink failed");
+                        CHECK_MSG(llama_model_n_swa(m_g2.get()) == 64 && llama_model_n_swa_sink(m_g2.get()) == 4,
+                                  "Scenario 12E-1a model loaded n_swa=64, n_swa_sink=4");
+
+                        llama_context_params cparams = llama_context_default_params();
+                        cparams.n_ctx      = 512;
+                        cparams.n_batch    = 32;
+                        cparams.n_ubatch   = 32;
+                        cparams.n_seq_max  = 1;
+                        cparams.n_threads  = 1;
+                        cparams.n_threads_batch = 1;
+                        cparams.swa_full   = false;
+                        cparams.type_k     = GGML_TYPE_F16;
+                        cparams.type_v     = GGML_TYPE_F16;
+                        llama_context_ptr ctx_g2(llama_init_from_model(m_g2.get(), cparams));
+                        REQUIRE(ctx_g2 != nullptr, "Scenario 12E-1a init Gemma2 SWA-sink ctx failed");
+
+                        // Decode 160 tokens in 32-tok chunks so SWA evicts middle cells while pinning sink [0..3]
+                        for (size_t off = 0; off < p_160.size(); off += 32u) {
+                            const int32_t chunk = (int32_t) std::min<size_t>(32u, p_160.size() - off);
+                            llama_batch batch = llama_batch_get_one(const_cast<llama_token *>(p_160.data() + off), chunk);
+                            REQUIRE(llama_decode(ctx_g2.get(), batch) == 0, "Scenario 12E-1a decode chunk failed");
+                        }
+                        const llama_pos g2_min = llama_memory_seq_pos_min(llama_get_memory(ctx_g2.get()), 0);
+                        const llama_pos g2_max = llama_memory_seq_pos_max(llama_get_memory(ctx_g2.get()), 0);
+                        const uint64_t g2_state_total = base_160 + (uint64_t) llama_state_seq_get_size(ctx_g2.get(), 0);
+                        const uint64_t g2_min_est = server_kv_snapshot_estimate_context_min_bytes(
+                            ctx_g2.get(), 0, p_160.size(), GGML_TYPE_F16, GGML_TYPE_F16, true);
+                        CHECK_MSG(g2_min == 0 && g2_max == 159,
+                                  "Scenario 12E-1a sink keeps pos_min=0..pos_max=159 despite middle eviction");
+                        CHECK_MSG(g2_min_est == base_160 && g2_min_est <= g2_state_total,
+                                  "Scenario 12E-1a SWA-sink gap must fall back to base_bytes (" +
+                                  std::to_string(g2_min_est) + " <= " + std::to_string(g2_state_total) + ")");
+                    }
+
+                    // 12E-1b: Server with --swa-full on Gemma2 SWA-sink -> conservative base_bytes, exact budget saves!
+                    {
+                        server_harness g2_srv;
+                        REQUIRE(g2_srv.start({
+                            "llama-server", "-m", gemma2_sink_gguf,
+                            "-c", "512", "--parallel", "1", "--swa-full",
+                            "-b", "128", "-ub", "128", "-fa", "on",
+                            "--no-warmup", "-ngl", "0", "-t", "1",
+                        }), "Scenario 12E-1b Gemma2 --swa-full server start failed");
+
+                        const std::string g2_dir = (tmp.path / "kv_snapshots_g2_swa").string();
+                        g2_srv.ctx.configure_kv_snapshot_store(g2_dir, true, 64ull * 1024ull * 1024ull, 8u, 64u);
+                        (void) run_completion(g2_srv.ctx, p_96, 2, /*cache_prompt=*/false);
+                        sync_server_idle(g2_srv.ctx);
+                        const uint64_t exact_g2 = g2_srv.ctx.get_kv_snapshot_stats().total_bytes;
+                        const uint64_t min_g2 = server_kv_snapshot_estimate_context_min_bytes(
+                            g2_srv.ctx.get_llama_context(), 0, p_96.size(), GGML_TYPE_F16, GGML_TYPE_F16, true);
+                        CHECK_MSG(min_g2 == base_96 && min_g2 <= exact_g2,
+                                  "Scenario 12E-1b Gemma2 --swa-full returns conservative base_bytes (" +
+                                  std::to_string(min_g2) + ")");
+
+                        const std::string g2_exact = (tmp.path / "kv_snapshots_g2_exact").string();
+                        g2_srv.ctx.configure_kv_snapshot_store(g2_exact, true, exact_g2 + 8ULL, 8u, 64u);
+                        const auto r_g2_ok = run_completion(g2_srv.ctx, p_96, 2, /*cache_prompt=*/false);
+                        sync_server_idle(g2_srv.ctx);
+                        CHECK_MSG(r_g2_ok.mobi_diag.kv_snap_save_status == "saved",
+                                  "Scenario 12E-1b Gemma2 --swa-full saves cleanly at exact budget");
+
+                        g2_srv.ctx.configure_kv_snapshot_store(g2_exact, true, base_96 - 1ULL, 8u, 64u);
+                        const auto r_g2_skip = run_completion(g2_srv.ctx, p_96, 2, /*cache_prompt=*/false);
+                        sync_server_idle(g2_srv.ctx);
+                        CHECK_MSG(r_g2_skip.mobi_diag.kv_snap_save_status == "skip_over_budget",
+                                  "Scenario 12E-1b Gemma2 --swa-full still fast-rejects below header+tokens");
+                        g2_srv.stop();
+                    }
+
+                    // 12E-2: K-only (value_length == 0), key_length == 0, and evicted KV buffer fallback
+                    {
+                        llama_model_params mparams = llama_model_default_params();
+                        mparams.n_gpu_layers = 0;
+                        llama_model_ptr m_k(llama_model_load_from_file(llama64_gguf.c_str(), mparams));
+                        REQUIRE(m_k != nullptr, "Scenario 12E-2 load llama64 failed");
+
+                        llama_context_params cparams = llama_context_default_params();
+                        cparams.n_ctx      = 512;
+                        cparams.n_batch    = 128;
+                        cparams.n_ubatch   = 128;
+                        cparams.n_seq_max  = 1;
+                        cparams.n_threads  = 1;
+                        cparams.n_threads_batch = 1;
+                        cparams.type_k     = GGML_TYPE_F16;
+                        cparams.type_v     = GGML_TYPE_F16;
+                        llama_context_ptr ctx_k(llama_init_from_model(m_k.get(), cparams));
+                        REQUIRE(ctx_k != nullptr, "Scenario 12E-2 init llama64 ctx failed");
+
+                        llama_batch batch = llama_batch_get_one(const_cast<llama_token *>(p_96.data()), (int32_t) p_96.size());
+                        REQUIRE(llama_decode(ctx_k.get(), batch) == 0, "Scenario 12E-2 decode 96 tokens failed");
+
+                        const uint64_t expected_kv = server_kv_snapshot_min_bytes_from_geometry(
+                            p_96.size(), p_96.size(), 2u, 2u, 64u, 64u, GGML_TYPE_F16, GGML_TYPE_F16, 0u, 0u);
+                        const uint64_t expected_k_only = server_kv_snapshot_min_bytes_from_geometry(
+                            p_96.size(), p_96.size(), 2u, 2u, 64u, 0u, GGML_TYPE_F16, GGML_TYPE_F16, 0u, 0u);
+
+                        const uint64_t est_kv = server_kv_snapshot_estimate_context_min_bytes(
+                            ctx_k.get(), 0, p_96.size(), GGML_TYPE_F16, GGML_TYPE_F16, true);
+                        CHECK_MSG(est_kv == expected_kv,
+                                  "Scenario 12E-2 full K+V estimate matches geometry (" + std::to_string(est_kv) + ")");
+
+                        // Simulate K-only (attention.value_length == 0): must NOT double-count V!
+                        const uint32_t saved_hd_k_full = m_k->hparams.n_embd_head_k_full;
+                        const uint32_t saved_hd_k_swa  = m_k->hparams.n_embd_head_k_swa;
+                        const uint32_t saved_hd_v_full = m_k->hparams.n_embd_head_v_full;
+                        const uint32_t saved_hd_v_swa  = m_k->hparams.n_embd_head_v_swa;
+                        const auto     saved_gguf_kv   = m_k->gguf_kv;
+
+                        m_k->hparams.n_embd_head_v_full = 0u;
+                        m_k->hparams.n_embd_head_v_swa  = 0u;
+                        m_k->gguf_kv["llama.attention.value_length"] = "0";
+                        const uint64_t est_k_only = server_kv_snapshot_estimate_context_min_bytes(
+                            ctx_k.get(), 0, p_96.size(), GGML_TYPE_F16, GGML_TYPE_F16, true);
+                        CHECK_MSG(est_k_only == expected_k_only && est_k_only < expected_kv,
+                                  "Scenario 12E-2 value_length==0 must estimate K-only (" +
+                                  std::to_string(est_k_only) + " vs expected " + std::to_string(expected_k_only) + ")");
+
+                        // Simulate key_length == 0: must fall back cleanly to base_bytes!
+                        m_k->hparams.n_embd_head_k_full = 0u;
+                        m_k->hparams.n_embd_head_k_swa  = 0u;
+                        m_k->gguf_kv["llama.attention.key_length"] = "0";
+                        const uint64_t est_k_zero = server_kv_snapshot_estimate_context_min_bytes(
+                            ctx_k.get(), 0, p_96.size(), GGML_TYPE_F16, GGML_TYPE_F16, true);
+                        CHECK_MSG(est_k_zero == base_96,
+                                  "Scenario 12E-2 key_length==0 must fall back to base_bytes (" +
+                                  std::to_string(est_k_zero) + ")");
+
+                        // Restore hparams before eviction check and teardown
+                        m_k->hparams.n_embd_head_k_full = saved_hd_k_full;
+                        m_k->hparams.n_embd_head_k_swa  = saved_hd_k_swa;
+                        m_k->hparams.n_embd_head_v_full = saved_hd_v_full;
+                        m_k->hparams.n_embd_head_v_swa  = saved_hd_v_swa;
+                        m_k->gguf_kv                    = saved_gguf_kv;
+
+                        // Real production IDLE_EVICT buffer release -> estimator must fall back to base_bytes
+                        const size_t released = llama_memory_release_buffers(llama_get_memory(ctx_k.get()));
+                        CHECK_MSG(released > 0u && llama_memory_is_evicted(llama_get_memory(ctx_k.get())),
+                                  "Scenario 12E-2 KV buffers evicted via llama_memory_release_buffers");
+                        const uint64_t est_evicted = server_kv_snapshot_estimate_context_min_bytes(
+                            ctx_k.get(), 0, p_96.size(), GGML_TYPE_F16, GGML_TYPE_F16, true);
+                        CHECK_MSG(est_evicted == base_96,
+                                  "Scenario 12E-2 evicted KV memory must fall back to base_bytes (" +
+                                  std::to_string(est_evicted) + ")");
+                    }
+                }
             }
 
-            std::printf("[Scenario 12] PASS: zero-IO pre-budget fast-reject across F16/Q8_0/Q4_0, Transformer/Qwen4-Hybrid/Fallback & Target+Draft\n");
+            std::printf("[Scenario 12] PASS: zero-IO pre-budget fast-reject across F16/Q8_0/Q4_0, Transformer/Qwen4-Hybrid/RecurrentOverride/SWA-Sink/K-only & Target+Draft\n");
         }
     } catch (const std::exception & e) {
         std::fprintf(stderr, "UNCAUGHT EXCEPTION: %s\n", e.what());
