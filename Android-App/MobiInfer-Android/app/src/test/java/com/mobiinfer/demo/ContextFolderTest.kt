@@ -1722,4 +1722,27 @@ class ContextFolderTest {
                 ContextFolder.estimateMessagesTokens(initialReq.messages),
         )
     }
+
+    @Test
+    fun validFirstEnvelopeFollowedByMalformedSecondUnclosedUntrustedTagDoesNotThrowAndTrimsSafely() {
+        val malformed = "<tool_response name=\"t\"><untrusted_data source=\"a\">ok</untrusted_data>\n" +
+            "<untrusted_data broken " + "x".repeat(12_000)
+
+        val result = ContextFolder.fold(
+            systemPrompt = "Sys",
+            history = emptyList(),
+            currentUserMessage = LocalServerChatClient.ChatMessage.User(malformed),
+            contextSize = 4096,
+            policy = ContextCompressionPolicy.DEFAULT,
+        )
+
+        assertTrue(result.stats.didFold)
+        assertTrue(
+            "Malformed multi-envelope payload must trim <= 80% of 4096 without throwing, got ${result.stats.foldedEstTokens}",
+            result.stats.foldedEstTokens <= (4096 * 0.80).toInt(),
+        )
+        val trimmed = (result.messages.last() as LocalServerChatClient.ChatMessage.User).text
+        assertTrue(trimmed.startsWith("<tool_response name=\"t\"><untrusted_data source=\"a\">ok</untrusted_data>\n"))
+        assertTrue(trimmed.contains("… [truncated to fit context]"))
+    }
 }

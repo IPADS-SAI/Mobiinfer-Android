@@ -1077,9 +1077,14 @@ object ContextFolder {
                 while (envCursor < rawText.length) {
                     val envOpenEnd = rawText.indexOf('>', envCursor + UNTRUSTED_OPEN_PREFIX.length)
                     if (envOpenEnd < 0) {
-                        val fallbackEnd = if (firstCloseTool >= 0) firstCloseTool else rawText.length
-                        spans.add(CurrentToolPayloadSpan(bodyStart, fallbackEnd))
-                        blockCloseTool = firstCloseTool
+                        if (envCursor == firstEnvOpen) {
+                            val fallbackEnd = if (firstCloseTool >= 0) firstCloseTool else rawText.length
+                            spans.add(CurrentToolPayloadSpan(bodyStart, fallbackEnd))
+                            blockCloseTool = firstCloseTool
+                        } else {
+                            spans.add(CurrentToolPayloadSpan(envCursor, rawText.length))
+                            blockCloseTool = -1
+                        }
                         break
                     }
                     val firstEnvClose = rawText.indexOf(UNTRUSTED_CLOSE_TAG, envOpenEnd + 1, ignoreCase = true)
@@ -1180,9 +1185,11 @@ object ContextFolder {
         var pos = 0
         for (i in spans.indices) {
             val span = spans[i]
-            sb.append(rawText, pos, span.innerStart)
+            val safeStart = span.innerStart.coerceIn(pos, rawText.length)
+            val safeEnd = span.innerEnd.coerceIn(safeStart, rawText.length)
+            sb.append(rawText, pos, safeStart)
             sb.append(replacements[i])
-            pos = span.innerEnd
+            pos = safeEnd
         }
         sb.append(rawText, pos, rawText.length)
         return sb.toString()
