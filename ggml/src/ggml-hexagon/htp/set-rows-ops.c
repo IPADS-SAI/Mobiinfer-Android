@@ -187,6 +187,9 @@ SET_ROWS_THREAD_DMA_FN(f16,  int64_t, { hvx_copy_f16_f32_uu((uint8_t *)dst_spad,
 SET_ROWS_THREAD_DMA_FN(q8_0, int32_t, { hvx_quantize_row_q8_0_f32(dst_spad, (const float *)src_spad, ne00); })
 SET_ROWS_THREAD_DMA_FN(q8_0, int64_t, { hvx_quantize_row_q8_0_f32(dst_spad, (const float *)src_spad, ne00); })
 
+SET_ROWS_THREAD_DMA_FN(q4_0, int32_t, { hvx_quantize_row_q4_0_f32(dst_spad, (const float *)src_spad, ne00); })
+SET_ROWS_THREAD_DMA_FN(q4_0, int64_t, { hvx_quantize_row_q4_0_f32(dst_spad, (const float *)src_spad, ne00); })
+
 // Fast bulk VTCM-DMA path for scalar-element rows (ne00 == 1, e.g. sparse attention top-k masks).
 // Replaces millions of 2B/4B DMA descriptors with 3 bulk 1D DMAs per ci02 row (works with DMA64).
 // Uses 3 dst VTCM slots and 2 src0 VTCM slots so every writeback completes before its dst slot is reused.
@@ -417,7 +420,14 @@ int op_set_rows(struct htp_ops_context * octx) {
     switch (octx->dst->type) {
         case HTP_TYPE_F32:  q_func = is_i32 ? set_rows_thread_dma_f32_int32_t  : set_rows_thread_dma_f32_int64_t;  break;
         case HTP_TYPE_F16:  q_func = is_i32 ? set_rows_thread_dma_f16_int32_t  : set_rows_thread_dma_f16_int64_t;  break;
-        case HTP_TYPE_Q8_0: q_func = is_i32 ? set_rows_thread_dma_q8_0_int32_t : set_rows_thread_dma_q8_0_int64_t; break;
+        case HTP_TYPE_Q8_0:
+            if (ne00 < 32u || (ne00 & 31u) != 0u) return HTP_STATUS_NO_SUPPORT;
+            q_func = is_i32 ? set_rows_thread_dma_q8_0_int32_t : set_rows_thread_dma_q8_0_int64_t;
+            break;
+        case HTP_TYPE_Q4_0:
+            if (ne00 < 32u || (ne00 & 31u) != 0u) return HTP_STATUS_NO_SUPPORT;
+            q_func = is_i32 ? set_rows_thread_dma_q4_0_int32_t : set_rows_thread_dma_q4_0_int64_t;
+            break;
         default:            return HTP_STATUS_NO_SUPPORT;
     }
 

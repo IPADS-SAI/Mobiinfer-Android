@@ -51,6 +51,9 @@ bool                llama_qwen4_kv_streamer::o_direct_active()         const { r
 bool                llama_qwen4_kv_streamer::interleaved_kv()          const { return false; }
 uint32_t            llama_qwen4_kv_streamer::io_threads()              const { return 0; }
 uint32_t            llama_qwen4_kv_streamer::block_tokens()            const { return 0; }
+size_t              llama_qwen4_kv_streamer::block_stride_bytes()      const { return 0; }
+uint32_t            llama_qwen4_kv_streamer::k_row_bytes()             const { return 0; }
+uint32_t            llama_qwen4_kv_streamer::v_row_bytes()             const { return 0; }
 size_t              llama_qwen4_kv_streamer::qsa_cache_bytes()         const { return 0; }
 size_t              llama_qwen4_kv_streamer::qsa_cache_capacity_bytes() const { return 0; }
 uint32_t            llama_qwen4_kv_streamer::staging_capacity_tokens() const { return 0; }
@@ -2632,6 +2635,9 @@ bool                llama_qwen4_kv_streamer::o_direct_active()         const { r
 bool                llama_qwen4_kv_streamer::interleaved_kv()          const { return impl_->interleaved_; }
 uint32_t            llama_qwen4_kv_streamer::io_threads()              const { return impl_->io_threads_; }
 uint32_t            llama_qwen4_kv_streamer::block_tokens()            const { return impl_->block_tokens_; }
+size_t              llama_qwen4_kv_streamer::block_stride_bytes()      const { return impl_->block_stride_bytes_; }
+uint32_t            llama_qwen4_kv_streamer::k_row_bytes()             const { return impl_->cfg_.k_row_bytes; }
+uint32_t            llama_qwen4_kv_streamer::v_row_bytes()             const { return impl_->cfg_.v_row_bytes; }
 size_t              llama_qwen4_kv_streamer::qsa_cache_bytes()         const { return impl_->qsa_cache_bytes(); }
 size_t              llama_qwen4_kv_streamer::qsa_cache_capacity_bytes() const { return impl_->qsa_cache_capacity_bytes(); }
 uint32_t            llama_qwen4_kv_streamer::staging_capacity_tokens() const { return impl_->staging_cap_tokens_.load(std::memory_order_acquire); }

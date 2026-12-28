@@ -2453,6 +2453,111 @@ int main() {
 #endif
     }
 
+    // Q4_0 (K4V4) and asymmetric K8V4 (K=Q8_0, V=Q4_0) UFS streamer alignment & round-trip verification
+    {
+        qwen4_hybrid_spec spec{};
+        const uint32_t k_q8_row = (uint32_t) ggml_row_size(GGML_TYPE_Q8_0, spec.n_head_kv * spec.head_dim);
+        const uint32_t v_q4_row = (uint32_t) ggml_row_size(GGML_TYPE_Q4_0, spec.n_head_kv * spec.head_dim);
+        check(k_q8_row == 544u, "Qwen4 Q8_0 row size == 544 B");
+        check(v_q4_row == 288u, "Qwen4 Q4_0 row size == 288 B");
+
+        const auto fp_q8   = qwen4_compute_footprint(spec, 131072, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
+        const auto fp_k8v4 = qwen4_compute_footprint(spec, 131072, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0);
+        const auto fp_k4v4 = qwen4_compute_footprint(spec, 131072, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0);
+        check(fp_k8v4.attn_kv_bytes() < fp_q8.attn_kv_bytes(), "K8V4 attn KV footprint < Q8_0");
+        check(fp_k4v4.attn_kv_bytes() < fp_k8v4.attn_kv_bytes(), "K4V4 attn KV footprint < K8V4");
+
+        struct mode_case {
+            const char * name;
+            uint32_t     k_row;
+            uint32_t     v_row;
+            uint32_t     block_toks;
+            size_t       exp_block_stride;
+        };
+        const mode_case cases[] = {
+            { "K8V4-64t", k_q8_row, v_q4_row, 64u, 53248u }, // 64 * (544 + 288) = 13 * 4096 (0 B pad)
+            { "K4V4-64t", v_q4_row, v_q4_row, 64u, 36864u }, // 64 * (288 + 288) =  9 * 4096 (0 B pad)
+            { "K8V4-8t",  k_q8_row, v_q4_row,  8u,  8192u }, // 8 * 832 = 6656 -> 2 * 4096
+            { "K4V4-8t",  v_q4_row, v_q4_row,  8u,  8192u }, // 8 * 576 = 4608 -> 2 * 4096
+        };
+
+        for (const auto & mc : cases) {
+            const std::string path = std::string("/tmp/test-qwen4-q4-kv-") + mc.name + "-" + std::to_string(::getpid()) + ".bin";
+            llama_qwen4_kv_streamer::config cfg{};
+            cfg.n_fa_layers           = 4;
+            cfg.n_ctx_max             = 512;
+            cfg.k_row_bytes           = mc.k_row;
+            cfg.v_row_bytes           = mc.v_row;
+            cfg.idx_row_bytes         = 0;
+            cfg.n_slots               = 2;
+            cfg.block_tokens          = mc.block_toks;
+            cfg.interleave_kv         = 1;
+            cfg.o_direct              = 0; // portable tmpfs/buffered test
+            cfg.qsa_block_cache_bytes = 256u * 1024u;
+            cfg.backing_path          = path;
+            cfg.unlink_on_open        = true;
+            cfg.unlink_on_close       = true;
+
+            llama_qwen4_kv_streamer streamer(cfg);
+            check(streamer.block_stride_bytes() == mc.exp_block_stride,
+                  (std::string(mc.name) + " exact 4 KiB block stride").c_str());
+            check((streamer.block_stride_bytes() % llama_qwen4_kv_streamer::kDirectAlign) == 0u,
+                  (std::string(mc.name) + " block stride 4 KiB aligned").c_str());
+            check(streamer.k_row_bytes() == mc.k_row && streamer.v_row_bytes() == mc.v_row,
+                  (std::string(mc.name) + " row stride getters match config").c_str());
+
+            const uint32_t n_tok = 300;
+            std::vector<uint8_t> k_ref((size_t) n_tok * mc.k_row);
+            std::vector<uint8_t> v_ref((size_t) n_tok * mc.v_row);
+            for (uint32_t t = 0; t < n_tok; ++t) {
+                for (uint32_t b = 0; b < mc.k_row; ++b) {
+                    k_ref[(size_t) t * mc.k_row + b] = (uint8_t) ((t * 31u + b * 7u + 13u) & 0xFFu);
+                }
+                for (uint32_t b = 0; b < mc.v_row; ++b) {
+                    v_ref[(size_t) t * mc.v_row + b] = (uint8_t) ((t * 53u + b * 11u + 29u) & 0xFFu);
+                }
+            }
+            // Write in two chunks (bulk + partial decode tail) to exercise dirty tail cache + full blocks
+            streamer.write_tokens(1, 0, 260, k_ref.data(), v_ref.data());
+            streamer.write_tokens(1, 260, 40, k_ref.data() + 260u * mc.k_row, v_ref.data() + 260u * mc.v_row);
+            streamer.flush_dirty_tail_blocks();
+
+            streamer.prefetch_layer_async(1, n_tok);
+            const auto dense = streamer.acquire_layer(1, n_tok);
+            check(dense.n_tokens == n_tok, (std::string(mc.name) + " dense acquire n_tokens").c_str());
+            check(std::memcmp(dense.k_data, k_ref.data(), k_ref.size()) == 0,
+                  (std::string(mc.name) + " dense K byte-exact").c_str());
+            check(std::memcmp(dense.v_data, v_ref.data(), v_ref.size()) == 0,
+                  (std::string(mc.name) + " dense V byte-exact").c_str());
+
+            // QSA block-sparse gather (r=4 blocks + tail)
+            const uint32_t blks[] = { 0u, 3u, 15u, 40u, 64u };
+            const auto sparse = streamer.gather_qsa_blocks(1, blks, 5, 4, 288, 12, 0, true);
+            check(sparse.n_tokens == 5u * 4u + 12u, (std::string(mc.name) + " QSA gather n_tokens").c_str());
+            bool qsa_ok = true;
+            for (uint32_t bi = 0; bi < 5 && qsa_ok; ++bi) {
+                for (uint32_t j = 0; j < 4; ++j) {
+                    const uint32_t src_t = blks[bi] * 4u + j;
+                    const uint32_t dst_t = bi * 4u + j;
+                    if (std::memcmp(sparse.k_data + dst_t * mc.k_row, k_ref.data() + src_t * mc.k_row, mc.k_row) != 0 ||
+                        std::memcmp(sparse.v_data + dst_t * mc.v_row, v_ref.data() + src_t * mc.v_row, mc.v_row) != 0) {
+                        qsa_ok = false;
+                        break;
+                    }
+                }
+            }
+            for (uint32_t j = 0; j < 12 && qsa_ok; ++j) {
+                const uint32_t src_t = 288u + j;
+                const uint32_t dst_t = 20u + j;
+                if (std::memcmp(sparse.k_data + dst_t * mc.k_row, k_ref.data() + src_t * mc.k_row, mc.k_row) != 0 ||
+                    std::memcmp(sparse.v_data + dst_t * mc.v_row, v_ref.data() + src_t * mc.v_row, mc.v_row) != 0) {
+                    qsa_ok = false;
+                }
+            }
+            check(qsa_ok, (std::string(mc.name) + " QSA gather K/V byte-exact").c_str());
+        }
+    }
+
     llama_backend_free();
 
     std::printf("\nSummary: %d passed, %d failed\n", g_pass, g_fail);

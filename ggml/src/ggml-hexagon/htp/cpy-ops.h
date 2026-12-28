@@ -94,7 +94,13 @@ struct htp_copy_convert_vtcm_layout {
 };
 
 static inline uint32_t htp_copy_row_size_bytes(uint32_t ne00, uint32_t type_size) {
-    return (type_size == 34u) ? ((ne00 / 32u) * 34u) : (ne00 * type_size);
+    if (type_size == 34u) {
+        return (ne00 / 32u) * 34u;
+    }
+    if (type_size == 18u) {
+        return (ne00 / 32u) * 18u;
+    }
+    return ne00 * type_size;
 }
 
 static inline void htp_copy_convert_vtcm_layout_build(

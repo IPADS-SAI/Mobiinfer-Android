@@ -2199,6 +2199,14 @@ static __attribute__((noinline)) void get_rows_head_split_dequant_q8_0_row(
     hvx_dequantize_row_flat_q8_0_f32(f32_tmp, srow, row_elems);
 }
 
+static __attribute__((noinline)) void get_rows_head_split_dequant_q4_0_row(
+    float * restrict f32_tmp,
+    const uint8_t * restrict srow,
+    uint32_t row_elems
+) {
+    hvx_dequantize_row_flat_q4_0_f32(f32_tmp, srow, row_elems);
+}
+
 static __attribute__((noinline)) void get_rows_head_split_q8_0_chunk(
     uint8_t * restrict dst_base,
     const uint8_t * restrict src_base,
@@ -2220,6 +2228,36 @@ static __attribute__((noinline)) void get_rows_head_split_q8_0_chunk(
         }
         const uint8_t * srow = src_base + (size_t) r * src_row_stride;
         get_rows_head_split_dequant_q8_0_row(f32_tmp, srow, row_elems);
+        for (uint32_t h = 0u; h < H; ++h) {
+            get_rows_head_split_f32_to_f16_row(
+                dst_base + (size_t) h * out_head_stride + (size_t) r * head_bytes,
+                (const uint8_t *) f32_tmp + (size_t) h * head_f32_bytes,
+                D);
+        }
+    }
+}
+
+static __attribute__((noinline)) void get_rows_head_split_q4_0_chunk(
+    uint8_t * restrict dst_base,
+    const uint8_t * restrict src_base,
+    const uint8_t * restrict is_dup,
+    float * restrict f32_tmp,
+    uint32_t m_cnt,
+    uint32_t D,
+    uint32_t H,
+    uint32_t head_bytes,
+    uint32_t src_row_stride,
+    uint32_t out_head_stride
+) {
+    const uint32_t row_elems      = D * H;
+    const uint32_t head_f32_bytes = D * (uint32_t) sizeof(float);
+    for (uint32_t r = 0u; r < m_cnt; ++r) {
+        if (is_dup[r]) {
+            get_rows_head_split_copy_prev_row(dst_base, r, H, head_bytes, out_head_stride);
+            continue;
+        }
+        const uint8_t * srow = src_base + (size_t) r * src_row_stride;
+        get_rows_head_split_dequant_q4_0_row(f32_tmp, srow, row_elems);
         for (uint32_t h = 0u; h < H; ++h) {
             get_rows_head_split_f32_to_f16_row(
                 dst_base + (size_t) h * out_head_stride + (size_t) r * head_bytes,
@@ -2403,7 +2441,7 @@ static void get_rows_thread_head_split_f16(const htp_thread_t * th, unsigned int
             }
 
             htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) c);
-            if (hctx->dst_type == HTP_TYPE_Q8_0) {
+            if (hctx->dst_type == HTP_TYPE_Q8_0 || hctx->dst_type == HTP_TYPE_Q4_0) {
                 get_rows_head_split_raw_chunk(
                     v_out[s], v_src[s], is_dup[s], m_cnt, H, head_bytes,
                     (uint32_t) L->src0_row_padded, (uint32_t) L->out_head_stride);
@@ -2414,6 +2452,10 @@ static void get_rows_thread_head_split_f16(const htp_thread_t * th, unsigned int
             } else if (hctx->src0_type == HTP_TYPE_F32) {
                 get_rows_head_split_f32_chunk(
                     v_out[s], v_src[s], is_dup[s], m_cnt, D, H, head_bytes,
+                    (uint32_t) L->src0_row_padded, (uint32_t) L->out_head_stride);
+            } else if (hctx->src0_type == HTP_TYPE_Q4_0) {
+                get_rows_head_split_q4_0_chunk(
+                    v_out[s], v_src[s], is_dup[s], f32_tmp, m_cnt, D, H, head_bytes,
                     (uint32_t) L->src0_row_padded, (uint32_t) L->out_head_stride);
             } else {
                 get_rows_head_split_q8_0_chunk(
@@ -2469,6 +2511,7 @@ static int op_get_rows_head_split_f16(struct htp_ops_context * octx, const struc
     const struct htp_tensor * dst  = octx->dst;
 
     const bool is_q8_out = (kparams->kernel_type == HTP_GET_ROWS_KERNEL_HEAD_SPLIT_Q8_0);
+    const bool is_q4_out = (kparams->kernel_type == HTP_GET_ROWS_KERNEL_HEAD_SPLIT_Q4_0);
     if (!src0 || !src1 || !dst) {
         return HTP_STATUS_NO_SUPPORT;
     }
@@ -2476,11 +2519,16 @@ static int op_get_rows_head_split_f16(struct htp_ops_context * octx, const struc
         if (dst->type != HTP_TYPE_Q8_0 || src0->type != HTP_TYPE_Q8_0) {
             return HTP_STATUS_NO_SUPPORT;
         }
+    } else if (is_q4_out) {
+        if (dst->type != HTP_TYPE_Q4_0 || src0->type != HTP_TYPE_Q4_0) {
+            return HTP_STATUS_NO_SUPPORT;
+        }
     } else {
         if (dst->type != HTP_TYPE_F16) {
             return HTP_STATUS_NO_SUPPORT;
         }
-        if (src0->type != HTP_TYPE_F16 && src0->type != HTP_TYPE_F32 && src0->type != HTP_TYPE_Q8_0) {
+        if (src0->type != HTP_TYPE_F16 && src0->type != HTP_TYPE_F32 &&
+            src0->type != HTP_TYPE_Q8_0 && src0->type != HTP_TYPE_Q4_0) {
             return HTP_STATUS_NO_SUPPORT;
         }
     }
@@ -2516,7 +2564,7 @@ static int op_get_rows_head_split_f16(struct htp_ops_context * octx, const struc
         return HTP_STATUS_INVAL_PARAMS;
     }
 
-    const uint32_t dst_nb0_exp   = is_q8_out ? 34u : (uint32_t) sizeof(uint16_t);
+    const uint32_t dst_nb0_exp   = is_q8_out ? 34u : (is_q4_out ? 18u : (uint32_t) sizeof(uint16_t));
     const uint32_t head_bytes    = htp_tensor_get_row_size(dst->type, D);
     const uint32_t src0_row_size = htp_tensor_get_row_size(src0->type, D * H);
     if (head_bytes == 0u || src0_row_size == 0u || src0->nb[1] < src0_row_size) {
@@ -2608,7 +2656,8 @@ int op_get_rows(struct htp_ops_context * octx) {
         return op_get_rows_transpose(octx, kparams);
     }
     if (kparams->kernel_type == HTP_GET_ROWS_KERNEL_HEAD_SPLIT_F16 ||
-        kparams->kernel_type == HTP_GET_ROWS_KERNEL_HEAD_SPLIT_Q8_0) {
+        kparams->kernel_type == HTP_GET_ROWS_KERNEL_HEAD_SPLIT_Q8_0 ||
+        kparams->kernel_type == HTP_GET_ROWS_KERNEL_HEAD_SPLIT_Q4_0) {
         return op_get_rows_head_split_f16(octx, kparams);
     }
 

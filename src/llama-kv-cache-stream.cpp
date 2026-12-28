@@ -266,9 +266,9 @@ size_t llama_kv_cache::enable_flash_streaming(const std::string & backing_path) 
     cfg.unlink_on_open     = true;
     cfg.unlink_on_close    = true;
     // Match interleaved block granularity to fine-grained QSA compression ratios (e.g. Qwen4 r=4):
-    // 64-token blocks (68 KiB) cause 16x read amplification on scattered r=4 QSA gathers and blow
-    // up the 10-layer working set (~238 MiB > 96 MiB LRU -> 0% thrashing); 8-token blocks (8.5 KiB
-    // RAM / 12 KiB aligned on disk) cut read amp 5.7x and fit ~2.2-3x inside the 96 MiB LRU!
+    // 64-token blocks (68 KiB Q8_0 / 52 KiB K8V4 / 36 KiB Q4_0, all exact 4 KiB multiples) cause
+    // 16x read amplification on scattered r=4 QSA gathers; 8-token blocks (8.5 KiB Q8_0 -> 12 KiB
+    // on disk; 6.5 KiB K8V4 or 4.5 KiB Q4_0 -> 8 KiB on disk) cut read amp and fit cleanly in LRU.
     uint32_t min_qsa_r = 0;
     for (const auto & layer : layers) {
         const uint32_t il = layer.il;
