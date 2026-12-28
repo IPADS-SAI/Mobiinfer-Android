@@ -1917,7 +1917,7 @@ class ModelManagerActivity : AppCompatActivity() {
         lifecycleScope.launch {
             if (LlamaEngine.loadedModelId == model.id && engine.state.value is LlamaState.ModelReady) {
                 withContext(Dispatchers.IO) {
-                    runCatching { engine.unloadModel() }
+                    runCatchingNonCancellation { engine.unloadModel() }
                 }
             }
             val started = withContext(Dispatchers.IO) {

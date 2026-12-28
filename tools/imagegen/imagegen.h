@@ -47,13 +47,8 @@ struct imagegen_params {
     // MOSS-Image needs several files. All are required for MOSS.
     const char * diffusion_model_path; // DiT, e.g. moss-image-sft-q4k-f16t.gguf (required)
     const char * llm_path;             // text encoder, e.g. qwen3.5-9b-q4km.gguf (required for MOSS)
-    const char * t5xxl_path;           // T5/UMT5 encoder, e.g. umt5-xxl-encoder-Q4_K_M.gguf (required for Wan)
     const char * vae_path;             // e.g. flux2-vae.safetensors (required)
-    const char * taesd_path;           // optional TAE / TAEHV lightweight decoder; sets use_tae
     const char * tokenizer;            // e.g. tokenizer.json (required)
-    // Optional vision tower (mmproj GGUF) for edit models that take reference
-    // images through a VLM encoder (Qwen-Image 2.1, Krea 2). NULL -> none.
-    const char * llm_vision_path;
 
     int n_threads;                     // <=0 -> physical cores
     const char * wtype;                // weight type string, e.g. "auto"; NULL -> auto
@@ -85,11 +80,6 @@ struct imagegen_params {
     // GGML_HEXAGON_ARCH is not mutated. NULL or "" lets the DSP auto-detect.
     const char * hexagon_arch;
 
-    // Flash attention override via flash_attn_mode: <0 leaves sdcpp's auto
-    // probe in charge, 0 forces "off", 1 forces "on". DiT edit models
-    // (Qwen-Image, Krea 2, FLUX.2/3) spend most of their time in attention.
-    int flash_attn;
-
     // Called while the weights are being loaded, so a UI can show the first
     // part of the run instead of a spinner. Same stage/step convention as
     // imagegen_step_cb, always with stage IMAGEGEN_STAGE_LOADING. Optional.
@@ -113,9 +103,6 @@ typedef enum imagegen_stage_t {
 } imagegen_stage_t;
 
 struct imagegen_gen_params {
-    // Optional LoRA adapters, applied before sampling and stacked in order.
-    const imagegen_lora * loras;
-    int lora_count;
     const char * prompt;    const char * negative_prompt;      // NULL -> empty
 
     int width;                         // <=0 -> 512
@@ -126,6 +113,28 @@ struct imagegen_gen_params {
     // uint64 (and seeds only the low 32 bits), so a 64-bit value would not be
     // reproducible; callers must pass something < 2^32.
     int64_t seed;
+
+    bool vae_tiling;                   // enable tiled VAE decode to bound peak memory
+
+    // Called once per denoising step (after the preview projection exists):
+    // step/steps describe the current sampling pass, elapsed_ms is the time of
+    // the step that just finished. Return false to cancel the generation.
+    imagegen_step_cb on_step;
+    void * on_step_user_data;
+
+    // Called once per step with a downscaled RGB preview of the current
+    // latent (PREVIEW_PROJ, no VAE). width*height*3 bytes, needs no other
+    // header. Issued right before on_step.
+    imagegen_preview_cb on_preview;
+    void * on_preview_user_data;
+
+    int vae_tile_size;                 // <=0 -> sdcpp default (256 px)
+    float vae_tile_overlap;            // <=0 -> sdcpp default (0.5f)
+
+    // Appended at end of struct to preserve C ABI field offsets for existing callers.
+    // Optional LoRA adapters, applied before sampling and stacked in order.
+    const imagegen_lora * loras;
+    int lora_count;
 
     // Optional image-to-image input. Packed RGB8, init_width * init_height * 3
     // bytes. When non-NULL the run starts from this image instead of noise and
@@ -161,24 +170,6 @@ struct imagegen_gen_params {
     // Distilled guidance (model-specific, e.g. 3.5 for FLUX.2 Klein). <=0
     // keeps sdcpp's default.
     float guidance;
-
-    bool vae_tiling;                   // enable tiled VAE decode to bound peak memory
-
-    // Called once per denoising step (after the preview projection exists):
-    // step/steps describe the current sampling pass, elapsed_ms is the time of
-    // the step that just finished. Return false to cancel the generation.
-    imagegen_step_cb on_step;
-    void * on_step_user_data;
-
-    // Called once per step with a downscaled RGB preview of the current
-    // latent (PREVIEW_PROJ, no VAE). width*height*3 bytes, needs no other
-    // header. Issued right before on_step.
-    imagegen_preview_cb on_preview;
-    void * on_preview_user_data;
-
-    // Appended at end of struct to preserve C ABI field offsets for existing callers.
-    int vae_tile_size;                 // <=0 -> sdcpp default (256 px)
-    float vae_tile_overlap;            // <=0 -> sdcpp default (0.5f)
 };
 
 // Progress callback: called once before generation starts (step negotiated by
@@ -243,6 +234,17 @@ struct imagegen_runtime_config_v1 {
     int32_t hexagon_batch_stats;    // -1=unset, 0=off, 1=on
     int32_t hexagon_w8a8;           // -1=unset, 0=off, 1=on (INT8 HMX W8A8 matmul)
     int32_t hexagon_hmx_i8only;     // -1=unset, 0=off, 1=on (disable FP16 HMX kernels)
+
+    // Appended at end of struct (struct_bytes-gated) to preserve C ABI offsets.
+    const char * t5xxl_path;        // T5/UMT5 encoder, e.g. umt5-xxl-encoder-Q4_K_M.gguf (required for Wan)
+    const char * taesd_path;        // optional TAE / TAEHV lightweight decoder; sets use_tae
+    // Optional vision tower (mmproj GGUF) for edit models that take reference
+    // images through a VLM encoder (Qwen-Image 2.1, Krea 2). NULL -> none.
+    const char * llm_vision_path;
+    // Flash attention override via flash_attn_mode: <0 leaves sdcpp's auto
+    // probe in charge, 0 forces "off", 1 forces "on". DiT edit models
+    // (Qwen-Image, Krea 2, FLUX.2/3) spend most of their time in attention.
+    int32_t flash_attn;
 };
 
 static inline void imagegen_runtime_config_v1_init(struct imagegen_runtime_config_v1 * cfg) {
@@ -263,6 +265,10 @@ static inline void imagegen_runtime_config_v1_init(struct imagegen_runtime_confi
     cfg->hexagon_batch_stats   = -1;
     cfg->hexagon_w8a8          = -1;
     cfg->hexagon_hmx_i8only    = -1;
+    cfg->t5xxl_path            = NULL;
+    cfg->taesd_path            = NULL;
+    cfg->llm_vision_path       = NULL;
+    cfg->flash_attn            = -1;
 }
 
 IMAGEGEN_API struct imagegen_ctx * imagegen_init_v2(const struct imagegen_params * params,

@@ -505,15 +505,11 @@ static jboolean init_imagegen_locked(
     imagegen_params params{};
     params.diffusion_model_path    = model.c_str();
     params.llm_path                = llm.empty() ? nullptr : llm.c_str();
-    params.llm_vision_path         = llm_vision.empty() ? nullptr : llm_vision.c_str();
-    params.t5xxl_path              = t5.empty() ? nullptr : t5.c_str();
-    params.taesd_path              = tae.empty() ? nullptr : tae.c_str();
     params.vae_path                = vae.empty() ? nullptr : vae.c_str();
     params.tokenizer               = tok.empty() ? nullptr : tok.c_str();
     params.n_threads               = nThreads;
     params.backend                 = be.empty() ? nullptr : be.c_str();
     params.hexagon_arch            = arch.empty() ? nullptr : arch.c_str();
-    params.flash_attn              = flashAttn;
     params.enable_mmap             = true;
     // The encoder is released once the prompt is encoded and reloaded for the
     // next prompt: on memory-tight devices the diffusion model cannot fit
@@ -574,7 +570,11 @@ static jboolean init_imagegen_locked(
 
     const AndroidImagegenRuntimeSelection rt_sel = resolve_android_imagegen_runtime(arch, prop_mbuf);
     const std::string & effective_mbuf = rt_sel.policy.mbuf;
-    const imagegen_runtime_config_v1 rt_cfg = build_android_runtime_config(rt_sel);
+    imagegen_runtime_config_v1 rt_cfg = build_android_runtime_config(rt_sel);
+    rt_cfg.t5xxl_path      = t5.empty() ? nullptr : t5.c_str();
+    rt_cfg.taesd_path      = tae.empty() ? nullptr : tae.c_str();
+    rt_cfg.llm_vision_path = llm_vision.empty() ? nullptr : llm_vision.c_str();
+    rt_cfg.flash_attn      = flashAttn;
 
     const bool first_backend_init = !g_backend_env_latched.load(std::memory_order_acquire);
     if (first_backend_init) {

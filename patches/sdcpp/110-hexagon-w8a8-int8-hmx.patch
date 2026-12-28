@@ -58,7 +58,7 @@ index c202d6d..89ebb55 100644
      if (const char * raw = lookup_nonempty(lookup, "SD_HEXAGON_NO_CONV2D")) {
          const int parsed = parse_bool_strict(raw);
 diff --git a/ggml/src/ggml-hexagon/ggml-hexagon.cpp b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
-index b5429bd..445c5d1 100644
+index b5429bd..8e336f0 100644
 --- a/ggml/src/ggml-hexagon/ggml-hexagon.cpp
 +++ b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
 @@ -30,6 +30,10 @@
@@ -91,30 +91,31 @@ index b5429bd..445c5d1 100644
  static size_t opt_vmem    = HTP_OP_MAX_VMEM_DEFAULT;  // max available va space for buffer mappings
  static int    opt_etm     = 0;
  static int    opt_verbose = 0;
-@@ -7298,6 +7314,35 @@ void ggml_hexagon_session::allocate(const ggml_hexagon_device_config & config) n
+@@ -7298,6 +7314,36 @@ void ggml_hexagon_session::allocate(const ggml_hexagon_device_config & config) n
          throw std::runtime_error("ggml-hex: iface start failed (see log for details)");
      }
      this->valid_iface = true;
 +
 +    if (opt_nhmx != 0) {
-+        const char * str_hmx_fp16 = getenv("GGML_HEXAGON_HMX_FP16");
-+        int32_t force = str_hmx_fp16 ? atoi(str_hmx_fp16) : -1;
-+        uint32_t fp16 = 1;
-+        err = htp_iface_hmx_probe(this->handle, force, &fp16);
 +        unsigned int q_threads = 0, q_hvx = 0, q_hmx = 0;
 +        unsigned long long q_vtcm = 0;
-+        htp_iface_hwinfo(this->handle, &q_threads, &q_hvx, &q_hmx, &q_vtcm);
-+        const bool fp16_ok = (err == 0) && (fp16 != 0);
-+        if (err != 0) {
-+            GGML_LOG_WARN("ggml-hex: %s HMX FP16 probe call failed (0x%08x)\n", this->c_name(), (unsigned) err);
-+        } else if (fp16_ok) {
-+            GGML_LOG_INFO("ggml-hex: %s HMX FP16 probe passed\n", this->c_name());
-+        } else {
-+            GGML_LOG_WARN("ggml-hex: %s HMX FP16 probe failed on this device\n", this->c_name());
++        const int hw_err = htp_iface_hwinfo(this->handle, &q_threads, &q_hvx, &q_hmx, &q_vtcm);
++        const bool hw_hmx = (hw_err == 0) && (q_hmx != 0);
++        const char * str_hmx_fp16 = getenv("GGML_HEXAGON_HMX_FP16");
++        const int32_t force = str_hmx_fp16 ? atoi(str_hmx_fp16) : -1;
++        const bool fp16_ok = force >= 0 ? (force != 0) : ((hw_err == 0) && (q_hmx == 1));
++        if (hw_err != 0) {
++            GGML_LOG_WARN("ggml-hex: %s post-start hwinfo failed (0x%08x)\n", this->c_name(), (unsigned) hw_err);
++        } else if (force < 0) {
++            if (fp16_ok) {
++                GGML_LOG_INFO("ggml-hex: %s HMX FP16 probe passed\n", this->c_name());
++            } else if (hw_hmx) {
++                GGML_LOG_WARN("ggml-hex: %s HMX FP16 probe failed on this device\n", this->c_name());
++            }
 +        }
 +        if (fp16_ok) {
-+            this->n_hmx = q_hmx ? 1 : 0;
-+        } else if (ggml_hexagon_w8a8_on() && q_hmx) {
++            this->n_hmx = hw_hmx ? 1 : 0;
++        } else if (ggml_hexagon_w8a8_on() && hw_hmx) {
 +            // fp16 HMX is wrong on this chip; keep HMX on for INT8 (W8A8) matmuls only
 +            this->n_hmx = 1;
 +            opt_hmx_i8only = 1;
@@ -127,7 +128,7 @@ index b5429bd..445c5d1 100644
      GGML_LOG_INFO("ggml-hex: %s power mode: %s\n", this->c_name(), htp_power_mode_to_str(opt_power_mode));
  
      if (opt_profile) {
-@@ -7406,7 +7451,7 @@ static bool ggml_hexagon_flash_attn_is_hmx_eligible(
+@@ -7406,7 +7452,7 @@ static bool ggml_hexagon_flash_attn_is_hmx_eligible(
      const struct ggml_tensor * v,
      const struct ggml_tensor * sinks
  ) {
@@ -136,7 +137,7 @@ index b5429bd..445c5d1 100644
          return false;
      }
  
-@@ -7720,7 +7765,7 @@ static bool ggml_hexagon_supported_gated_delta_net(const struct ggml_hexagon_ses
+@@ -7720,7 +7766,7 @@ static bool ggml_hexagon_supported_gated_delta_net(const struct ggml_hexagon_ses
      const uint32_t n_threads  = (std::min)((uint32_t) sess->n_threads, total_rows);
  
      const bool can_use_hmx = (opt_gdn_select >= 2) &&
@@ -145,7 +146,7 @@ index b5429bd..445c5d1 100644
                               (S_v % 64 == 0) &&
                               (n_tokens >= HTP_GDN_MIN_TOKENS) &&
                               (g->ne[0] == 1) &&
-@@ -8087,6 +8132,68 @@ static void ggml_hexagon_precompute_hvx_mm_params(
+@@ -8087,6 +8133,68 @@ static void ggml_hexagon_precompute_hvx_mm_params(
      }
  }
  
@@ -214,7 +215,7 @@ index b5429bd..445c5d1 100644
  static void ggml_hexagon_precompute_matmul_params_impl(
      const struct ggml_hexagon_session * sess,
      const struct ggml_tensor * src0,
-@@ -8094,7 +8201,8 @@ static void ggml_hexagon_precompute_matmul_params_impl(
+@@ -8094,7 +8202,8 @@ static void ggml_hexagon_precompute_matmul_params_impl(
      const struct ggml_tensor * dst,
      const size_t src2_row_size,
      const size_t src2_size,
@@ -224,7 +225,7 @@ index b5429bd..445c5d1 100644
  ) {
      memset(kparams, 0, sizeof(*kparams));
  
-@@ -8129,6 +8237,14 @@ static void ggml_hexagon_precompute_matmul_params_impl(
+@@ -8129,6 +8238,14 @@ static void ggml_hexagon_precompute_matmul_params_impl(
  
      // Check HMX eligibility and try precomputing HMX parameters
      bool hmx_enabled = (sess->n_hmx > 0) && (opt_mm_select >= 2);
@@ -239,7 +240,7 @@ index b5429bd..445c5d1 100644
      if (hmx_enabled && ggml_hexagon_matmul_is_hmx_eligible(src0, src1, dst, ne01_padded, is_matmul_id, is_batched)) {
          if (ggml_hexagon_precompute_hmx_mm_params(sess, src0, src1, dst, wtype, ne00_padded, ne01_tiled, ne02, ne11, ne12, ne11_padded, is_matmul_id, is_batched, f16_tiled, src2_size, vtcm_budget, kparams)) {
              goto finalize;
-@@ -9153,7 +9269,7 @@ static void ggml_hexagon_precompute_gated_delta_net_params(
+@@ -9153,7 +9270,7 @@ static void ggml_hexagon_precompute_gated_delta_net_params(
      const uint32_t n_threads  = (std::min)((uint32_t) sess->n_threads, total_rows);
  
      const bool can_use_hmx = (opt_gdn_select >= 2) &&
@@ -248,7 +249,7 @@ index b5429bd..445c5d1 100644
                               (S_v % 64 == 0) &&
                               (n_tokens >= HTP_GDN_MIN_TOKENS) &&
                               (g->ne[0] == 1) &&
-@@ -9631,7 +9747,7 @@ static void ggml_hexagon_precompute_fused_mmnx_params(
+@@ -9631,7 +9748,7 @@ static void ggml_hexagon_precompute_fused_mmnx_params(
      const size_t vtcm_budget = sess->vtcm_size;
      const bool is_batched = (ne02 * ne03 > 1 || ne12 * ne13 > 1);
  
@@ -257,7 +258,7 @@ index b5429bd..445c5d1 100644
      if (hmx_enabled && ggml_hexagon_matmul_is_hmx_eligible(src0, act, nullptr, ne01_padded, false, is_batched)) {
          if (ggml_hexagon_precompute_hmx_mm_params(sess, src0, act, nullptr, wtype, ne00_padded, ne01_tiled, ne02, ne11, ne12, ne11_padded, false, is_batched, false, 0, vtcm_budget, kparams)) {
              kparams->n_weights = n_weights;
-@@ -9713,7 +9829,7 @@ static void ggml_hexagon_precompute_fused_mmidnx_params(
+@@ -9713,7 +9830,7 @@ static void ggml_hexagon_precompute_fused_mmidnx_params(
          kparams->n_weights = n_weights;
          return;
      }
@@ -266,7 +267,7 @@ index b5429bd..445c5d1 100644
      kparams->n_weights = n_weights;
  }
  
-@@ -10834,7 +10950,7 @@ static bool ggml_hexagon_supported_conv2d(const struct ggml_hexagon_session * se
+@@ -10834,7 +10951,7 @@ static bool ggml_hexagon_supported_conv2d(const struct ggml_hexagon_session * se
      if (a->type != GGML_TYPE_F32 && a->type != GGML_TYPE_F16) {
          return false;
      }
@@ -275,7 +276,7 @@ index b5429bd..445c5d1 100644
          return false;
      }
  
-@@ -11769,7 +11885,7 @@ static inline bool op_is_compute(ggml_tensor *node)
+@@ -11769,7 +11886,7 @@ static inline bool op_is_compute(ggml_tensor *node)
  }
  
  static bool mm_is_hmx_eligible(const ggml_tensor * t) {
@@ -284,7 +285,7 @@ index b5429bd..445c5d1 100644
  
      const ggml_tensor * src0 = t->src[0];
      const ggml_tensor * src1 = t->src[1];
-@@ -11822,6 +11938,7 @@ static bool is_mergeable_mul_mat(const ggml_tensor * t) {
+@@ -11822,6 +11939,7 @@ static bool is_mergeable_mul_mat(const ggml_tensor * t) {
      const ggml_tensor * src0 = t->src[0];
      const ggml_tensor * src1 = t->src[1];
      if (src0->ne[2] != 1 || src0->ne[3] != 1) return false;
@@ -292,7 +293,7 @@ index b5429bd..445c5d1 100644
  
      if (mm_is_hmx_eligible(t)) {
          return ggml_hexagon_is_hmx_weight_type(src0->type);
-@@ -15411,16 +15528,152 @@ bool ggml_backend_is_hexagon(ggml_backend_t backend) {
+@@ -15411,16 +15529,152 @@ bool ggml_backend_is_hexagon(ggml_backend_t backend) {
  
  // device interface
  
@@ -446,7 +447,7 @@ index b5429bd..445c5d1 100644
  
      GGML_UNUSED(params);
  }
-@@ -16350,12 +16603,14 @@ void ggml_backend_hexagon_set_mbuf(const char * mbuf) {
+@@ -16350,12 +16604,14 @@ void ggml_backend_hexagon_set_mbuf(const char * mbuf) {
  
  void ggml_backend_hexagon_set_runtime_options(
          int hostbuf, int conv2d, int parallel_load,
@@ -462,7 +463,7 @@ index b5429bd..445c5d1 100644
      };
      bool warn_late = false;
      {
-@@ -16367,7 +16622,9 @@ void ggml_backend_hexagon_set_runtime_options(
+@@ -16367,7 +16623,9 @@ void ggml_backend_hexagon_set_runtime_options(
               next.parallel_load != g_applied_runtime_overrides.parallel_load ||
               next.oppoll != g_applied_runtime_overrides.oppoll ||
               next.profile != g_applied_runtime_overrides.profile ||
@@ -473,7 +474,7 @@ index b5429bd..445c5d1 100644
      }
      if (warn_late) {
          GGML_LOG_WARN("ggml-hex: ggml_backend_hexagon_set_runtime_options(hostbuf=%d, conv2d=%d, parallel_load=%d, "
-@@ -16523,6 +16780,11 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
+@@ -16523,6 +16781,11 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
      opt_nhvx              = sd_cfg.nhvx;
      opt_group_norm_scalar = sd_cfg.group_norm_scalar;
      opt_nhmx              = sd_cfg.nhmx;
@@ -4145,10 +4146,10 @@ index 1952aaa..1732786 100644
  #endif // HMX_UTILS_H
 diff --git a/ggml/src/ggml-hexagon/htp/hmx-w8a8-compat.h b/ggml/src/ggml-hexagon/htp/hmx-w8a8-compat.h
 new file mode 100644
-index 0000000..d6473b0
+index 0000000..03effd5
 --- /dev/null
 +++ b/ggml/src/ggml-hexagon/htp/hmx-w8a8-compat.h
-@@ -0,0 +1,140 @@
+@@ -0,0 +1,146 @@
 +// nightmare (dit/115): what upstream's W8A8 HMX kernels (hmx-mm-w8a8-kernels.h) need from upstream infrastructure
 +// this fork predates. Every helper below is from llama.cpp ggml/src/ggml-hexagon/htp (matmul-ops.h, matmul-internal.h,
 +// hvx-base.h, htp-tensor.h) at commit 6790357d4f, MIT License, Copyright (c) 2023-2026 The ggml authors.
@@ -4164,6 +4165,12 @@ index 0000000..d6473b0
 +
 +#ifndef dma_make_ptr
 +#define dma_make_ptr(dst, src) dma_make_data((dma_addr_t) (uintptr_t) (dst), (dma_addr_t) (uintptr_t) (src))
++#endif
++
++// Local wire enum for F8_E4M3 tiles; avoid extending shared htp-ops.h without
++// an interface ABI revision bump.
++#ifndef HTP_TYPE_F8_E4M3
++#define HTP_TYPE_F8_E4M3 37
 +#endif
 +
 +// matmul-ops.h
@@ -4498,32 +4505,20 @@ index 0000000..4a82872
 +#endif
 +
 +#endif /* HMX_W8A8_UTILS_H */
-diff --git a/ggml/src/ggml-hexagon/htp/htp-ops.h b/ggml/src/ggml-hexagon/htp/htp-ops.h
-index 9e29bf0..5aa48db 100644
---- a/ggml/src/ggml-hexagon/htp/htp-ops.h
-+++ b/ggml/src/ggml-hexagon/htp/htp-ops.h
-@@ -31,6 +31,7 @@ enum htp_data_type {
-     HTP_TYPE_I32    = 26,
-     HTP_TYPE_I64    = 27,
-     HTP_TYPE_MXFP4  = 39,
-+    HTP_TYPE_F8_E4M3 = 37,
+diff --git a/ggml/src/ggml-hexagon/htp/htp-ctx.h b/ggml/src/ggml-hexagon/htp/htp-ctx.h
+index 9a72fd0..15166d1 100644
+--- a/ggml/src/ggml-hexagon/htp/htp-ctx.h
++++ b/ggml/src/ggml-hexagon/htp/htp-ctx.h
+@@ -98,6 +98,7 @@ struct htp_context {
+     int                    thread_prio;
  
-     // types used internally for repack, dyn.quant, etc
-     HTP_TYPE_Q4_0_TILED = 200,
-diff --git a/ggml/src/ggml-hexagon/htp/htp_iface.idl b/ggml/src/ggml-hexagon/htp/htp_iface.idl
-index b73fd8f..7264722 100644
---- a/ggml/src/ggml-hexagon/htp/htp_iface.idl
-+++ b/ggml/src/ggml-hexagon/htp/htp_iface.idl
-@@ -20,6 +20,7 @@ interface htp_iface : remote_handle64 {
-     AEEResult hwinfo(rout uint32 n_threads, rout uint32 n_hvx, rout uint32 n_hmx, rout uint64 vtcm_size);
-     // Host/skel wire-ABI pairing check (appended at end so existing method IDs remain unchanged).
-     AEEResult abi_version(rout uint32 abi_version);
-+    AEEResult hmx_probe(in int32 force, rout uint32 fp16);
- };
+     bool                   hmx_enabled;
++    bool                   hmx_fp16_ok;
+     bool                   etm;
+     uint32_t               profiler;
  
- #endif /* HTP_IDL */
 diff --git a/ggml/src/ggml-hexagon/htp/main.c b/ggml/src/ggml-hexagon/htp/main.c
-index faf9b86..0f69f71 100644
+index faf9b86..e134c90 100644
 --- a/ggml/src/ggml-hexagon/htp/main.c
 +++ b/ggml/src/ggml-hexagon/htp/main.c
 @@ -23,6 +23,8 @@
@@ -4535,25 +4530,9 @@ index faf9b86..0f69f71 100644
  
  #define GGML_COMMON_DECL_C
  #include "ggml-common.h"
-@@ -624,6 +626,7 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
-         }
-     }
+@@ -447,6 +449,47 @@ static const struct htp_power_profile htp_power_profiles[HTP_POWER_MODE_COUNT] =
  
-+if (n_hmx) {
- #if __HVX_ARCH__ >= 75
-     {
-         // Power on HMX and set HMX clock
-@@ -661,6 +664,7 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
-         }
-     }
- #endif
-+}
- 
-     ctx->hmx_enabled = n_hmx;
-     ctx->hmx_queue   = NULL;
-@@ -764,6 +768,57 @@ AEEResult htp_iface_stop(remote_handle64 handle) {
-     return AEE_SUCCESS;
- }
+ #undef HTP_POWER_PROFILE_ENTRY
  
 +// HMX FP16 probe: one FP16 tile of ones times one tile of ones must give 32.0.
 +// Runs on the HMX thread (no HVX context there), so the tiles are filled with scalar stores.
@@ -4582,34 +4561,49 @@ index faf9b86..0f69f71 100644
 +    p->ok = out[0] == 0x5000 && out[511] == 0x5000 && out[1023] == 0x5000;
 +}
 +
-+AEEResult htp_iface_hmx_probe(remote_handle64 handle, int32_t force, uint32_t * fp16) {
-+    struct htp_handle * h = (struct htp_handle *) handle;
-+    if (!h || !h->ctx || !fp16) {
-+        return AEE_EBADPARM;
++static int htp_hmx_probe_fp16(struct htp_context * ctx) {
++    if (!ctx || !ctx->hmx_enabled || !ctx->hmx_queue) {
++        return 1;
 +    }
-+    struct htp_context * ctx = h->ctx;
-+
-+    int ok = force >= 0 ? (force != 0) : 1;
-+    if (force < 0 && ctx->hmx_enabled && ctx->hmx_queue) {
-+        struct htp_hmx_probe p = { ctx->vtcm_base, 0 };
-+        vtcm_acquire(ctx);
-+        hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(htp_hmx_fp16_probe_fn, &p));
-+        hmx_queue_pop(ctx->hmx_queue);
-+        hmx_queue_suspend(ctx->hmx_queue);
-+        hmx_queue_flush(ctx->hmx_queue);
-+        vtcm_release(ctx);
-+        ok = p.ok;
-+    }
-+    FARF(HIGH, "ggml-hex: HMX FP16 probe: %s (force %d), INT8 HMX may still be used", ok ? "ok" : "not supported", (int) force);
-+    // HMX stays enabled: the host decides whether to use INT8 (W8A8) HMX when fp16 is wrong.
-+    *fp16 = ok;
-+    return AEE_SUCCESS;
++    struct htp_hmx_probe p = { ctx->vtcm_base, 0 };
++    vtcm_acquire(ctx);
++    hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(htp_hmx_fp16_probe_fn, &p));
++    hmx_queue_pop(ctx->hmx_queue);
++    hmx_queue_suspend(ctx->hmx_queue);
++    hmx_queue_flush(ctx->hmx_queue);
++    vtcm_release(ctx);
++    return p.ok;
 +}
 +
- AEEResult htp_iface_abi_version(remote_handle64 handle, uint32_t * abi_version) {
-     (void)handle;
-     if (!abi_version) {
-@@ -774,7 +829,7 @@ AEEResult htp_iface_abi_version(remote_handle64 handle, uint32_t * abi_version)
+ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp_queue_id, uint32_t n_hvx, uint32_t n_hmx, uint64_t max_vmem, uint32_t power_mode) {
+     struct htp_handle * h = (struct htp_handle *) handle;
+     if (!h) {
+@@ -624,6 +667,7 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
+         }
+     }
+ 
++if (n_hmx) {
+ #if __HVX_ARCH__ >= 75
+     {
+         // Power on HMX and set HMX clock
+@@ -661,12 +705,16 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
+         }
+     }
+ #endif
++}
+ 
+     ctx->hmx_enabled = n_hmx;
++    ctx->hmx_fp16_ok = false;
+     ctx->hmx_queue   = NULL;
+     if (n_hmx) {
+         void * hmx_ptr = (void *) ((uintptr_t) block + offset_hmx);
+         ctx->hmx_queue = hmx_queue_init(hmx_ptr, HMX_QUEUE_CAPACITY, HMX_QUEUE_STACK_SIZE, ctx->vtcm_rctx, &ctx->trace[HTP_MAX_NTHREADS]);
++        ctx->hmx_fp16_ok = htp_hmx_probe_fp16(ctx) != 0;
++        FARF(HIGH, "HMX FP16 probe: %s", ctx->hmx_fp16_ok ? "ok" : "not supported");
+     }
+     FARF(HIGH, "HMX %s (n_hmx=%d)", ctx->hmx_enabled ? "enabled" : "disabled", n_hmx);
+ 
+@@ -774,7 +822,7 @@ AEEResult htp_iface_abi_version(remote_handle64 handle, uint32_t * abi_version)
  }
  
  AEEResult htp_iface_hwinfo(remote_handle64 handle, uint32_t * n_threads, uint32_t * n_hvx, uint32_t * n_hmx, uint64_t * vtcm_size) {
@@ -4618,12 +4612,20 @@ index faf9b86..0f69f71 100644
      if (!n_threads || !n_hvx || !n_hmx || !vtcm_size) {
          return AEE_EBADPARM;
      }
-@@ -794,7 +849,7 @@ AEEResult htp_iface_hwinfo(remote_handle64 handle, uint32_t * n_threads, uint32_
+@@ -794,7 +842,15 @@ AEEResult htp_iface_hwinfo(remote_handle64 handle, uint32_t * n_threads, uint32_
      // for now we force n_threads == n_hvx
      *n_threads = n_hvx_val;
      *n_hvx     = n_hvx_val;
 -    *n_hmx     = 1;
-+    *n_hmx     = (h && h->ctx) ? (h->ctx->hmx_enabled ? 1u : 0u) : 1u;
++    if (h && h->ctx) {
++        if (!h->ctx->hmx_enabled) {
++            *n_hmx = 0u;
++        } else {
++            *n_hmx = h->ctx->hmx_fp16_ok ? 1u : 2u;
++        }
++    } else {
++        *n_hmx = 1u;
++    }
  
      uint32_t vtcm_sz = 8 * 1024 * 1024; // 8MB default fallback
      HAP_compute_res_query_VTCM(0, (unsigned int *)&vtcm_sz, NULL, NULL, NULL);

@@ -690,7 +690,7 @@ class ImageEngine private constructor(
         val normalizedMoeBackend = validateMoeConfig(moeMode, moeBackend, moeManifestPath)
         require(moeBudgetMb >= 0L) { "moeBudgetMb must be non-negative: $moeBudgetMb" }
         var ditPath = diffusionModelPath
-        runCatching { DebugProps.getprop("debug.mobiinfer.dit_path") }.getOrNull()
+        runCatchingNonCancellation { DebugProps.getprop("debug.mobiinfer.dit_path") }.getOrNull()
             ?.takeIf { it.isNotBlank() }
             ?.let { p -> if (File(p).exists()) { Log.i(TAG, "dit override: $p (was $diffusionModelPath)"); ditPath = p } }
         check(File(ditPath).exists()) { "Diffusion model not found: $ditPath" }

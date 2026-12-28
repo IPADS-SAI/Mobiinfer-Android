@@ -685,6 +685,10 @@ IMAGEGEN_API struct imagegen_ctx * imagegen_init_v2(const struct imagegen_params
             }
 
             const char * hexagon_mbuf = nullptr;
+            const char * t5xxl_path = nullptr;
+            const char * taesd_path = nullptr;
+            const char * llm_vision_path = nullptr;
+            int32_t flash_attn = -1;
             sd_runtime_options_v1 sd_opts;
             sd_opts.abi_version           = SD_RUNTIME_OPTIONS_ABI_VERSION;
             sd_opts.struct_bytes          = static_cast<uint32_t>(sizeof(sd_runtime_options_v1));
@@ -750,6 +754,18 @@ IMAGEGEN_API struct imagegen_ctx * imagegen_init_v2(const struct imagegen_params
                 if (sb >= offsetof(imagegen_runtime_config_v1, hexagon_hmx_i8only) + sizeof(runtime_cfg->hexagon_hmx_i8only)) {
                     sd_opts.hexagon_hmx_i8only = runtime_cfg->hexagon_hmx_i8only;
                 }
+                if (sb >= offsetof(imagegen_runtime_config_v1, t5xxl_path) + sizeof(runtime_cfg->t5xxl_path)) {
+                    t5xxl_path = runtime_cfg->t5xxl_path;
+                }
+                if (sb >= offsetof(imagegen_runtime_config_v1, taesd_path) + sizeof(runtime_cfg->taesd_path)) {
+                    taesd_path = runtime_cfg->taesd_path;
+                }
+                if (sb >= offsetof(imagegen_runtime_config_v1, llm_vision_path) + sizeof(runtime_cfg->llm_vision_path)) {
+                    llm_vision_path = runtime_cfg->llm_vision_path;
+                }
+                if (sb >= offsetof(imagegen_runtime_config_v1, flash_attn) + sizeof(runtime_cfg->flash_attn)) {
+                    flash_attn = runtime_cfg->flash_attn;
+                }
             }
 
             // Before new_sd_ctx(): scope Hexagon arch, mbuf, and runtime options to
@@ -766,14 +782,14 @@ IMAGEGEN_API struct imagegen_ctx * imagegen_init_v2(const struct imagegen_params
             sd_ctx_params_init(&sp);
 
             sp.diffusion_model_path = params->diffusion_model_path;
-            sp.t5xxl_path           = params->t5xxl_path;
+            sp.t5xxl_path           = t5xxl_path;
             sp.llm_path             = params->llm_path;
-            sp.llm_vision_path      = params->llm_vision_path;
+            sp.llm_vision_path      = llm_vision_path;
             sp.vae_path             = params->vae_path;
-            sp.taesd_path           = params->taesd_path;
+            sp.taesd_path           = taesd_path;
             sp.tokenizer            = params->tokenizer;
-            if (params->flash_attn >= 0) {
-                sp.flash_attn_mode = params->flash_attn > 0 ? "on" : "off";
+            if (flash_attn >= 0) {
+                sp.flash_attn_mode = flash_attn > 0 ? "on" : "off";
             }
             if (moe != nullptr && moe->embeddings_connectors_path != nullptr &&
                 moe->embeddings_connectors_path[0] != '\0') {
