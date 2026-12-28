@@ -275,7 +275,10 @@ internal class LlamaSessionCoordinator(
         check(isReady()) {
             "Cannot restore conversation in ${currentState().javaClass.simpleName}"
         }
-        restoreTurnsLocked(turns)
+        // The native restore replaces its entire message list, including the system row.
+        restoreTurnsLocked(
+            LlamaEngineRuntimeHelpers.prependSystemPromptTurnIfNeeded(turns, serverFirstBridge.getSystemPrompt())
+        )
         consumePendingPressure()
     }
 
