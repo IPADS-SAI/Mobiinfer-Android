@@ -297,6 +297,66 @@ class RepoInvariantTests(unittest.TestCase):
             _make_clean_repo(root)
             self.assertEqual(guards.run_repo_invariants(root), [])
 
+    def test_hexagon_arch_upward_clamp_guard_has_positive_and_negative_cases(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_clean_repo(root)
+            good = (
+                "const int arch = 73;\n"
+                "if (arch == 73) return HexagonHtpArch::V73;\n"
+                "const int selected = is_sm8735 ? 73 : 0;\n"
+                "const int fallback = raw_arch < 73 ? 0 : raw_arch;\n"
+                "if (opt_arch < 73) { return 0; }\n"
+                "if (opt_arch == 73) return HexagonHtpArch::V73;\n"
+            )
+            _write(root, "src/hexagon-good.cpp", good)
+            self.assertEqual(guards.check_no_hexagon_arch_upward_clamp(root), [])
+            _write(root, "src/hexagon-good.kt", "val arch = 73\nif (arch == 73) return HexagonArch.V73\n")
+            self.assertEqual(guards.check_no_hexagon_arch_upward_clamp(root), [])
+            _write(root, "src/hexagon-bad.cpp", "if (arch < 73) return 73;\n")
+            hits = guards.check_no_hexagon_arch_upward_clamp(root)
+            self.assertTrue(any(hit.rule == "no_hexagon_arch_upward_clamp" for hit in hits))
+            _write(root, "src/hexagon-bad-map.cpp", "return soc == SM8450 ? V73 : V81;\n")
+            hits = guards.check_no_hexagon_arch_upward_clamp(root)
+            self.assertGreaterEqual(len([hit for hit in hits if hit.rule == "no_hexagon_arch_upward_clamp"]), 2)
+            _write(
+                root,
+                "src/hexagon-bad-quoted-map.cpp",
+                'return SocSpec("SM8450", V73);\n'
+                'if (contains_soc_token(soc_model, "SM8475")) return V73;\n',
+            )
+            hits = guards.check_no_hexagon_arch_upward_clamp(root)
+            self.assertGreaterEqual(
+                len([hit for hit in hits if hit.rule == "no_hexagon_arch_upward_clamp"]),
+                4,
+            )
+
+    def test_hexagon_guard_handles_multiline_mappings_and_patched_probe_failures(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write(root, "src/hexagon_arch.h",
+                   'if (contains_soc_token(soc, "SM8475") ||\n'
+                   '    contains_soc_token(soc, "SM8450")) {\n'
+                   '    return HexagonHtpArch::V73;\n}\n')
+            _write(root, "patches/sdcpp/legacy.patch",
+                   ' int err = htpdrv_get_arch(CDSP_DOMAIN_ID, &opt_arch);\n'
+                   ' if (err != 0) {\n'
+                   '-    opt_arch = 0;\n'
+                   '+    opt_arch = 73;\n'
+                   ' }\n')
+            _write(root, "patches/sdcpp/fixed.patch",
+                   ' if (opt_arch < 73) {\n'
+                   '-    opt_arch = 73;\n'
+                   '+    opt_ndev = 0;\n'
+                   '+    return;\n'
+                   ' }\n')
+            _write(root, "src/low.cpp", 'if (opt_arch < 73) {\n    opt_arch = 73;\n}\n')
+            _write(root, "src/legacy.kt", 'SocSpec("SM8350", HexagonArch.V73)\n')
+            hits = guards.check_no_hexagon_arch_upward_clamp(root)
+            self.assertCountEqual([hit.location for hit in hits], [
+                "src/hexagon_arch.h:3", "patches/sdcpp/legacy.patch:4", "src/low.cpp:2", "src/legacy.kt:1",
+            ])
+
     def test_build_gradle_missing_legacy_packaging_fails(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

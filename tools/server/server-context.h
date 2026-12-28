@@ -28,6 +28,17 @@ struct server_kv_snapshot_stats {
     uint64_t corrupt_removed = 0;
 };
 
+struct server_reset_conversation_result {
+    bool   ok                           = false;
+    bool   skipped_busy                 = false;
+    bool   mmproj_unloaded              = false;
+    size_t erased_tokens                = 0;
+    size_t cleared_checkpoints          = 0;
+    size_t cleared_prompt_cache_entries = 0;
+    size_t kv_trimmed_bytes             = 0;
+    size_t moe_freed_bytes              = 0;
+};
+
 struct server_context_meta {
     std::string build_info;
     std::string model_name;
@@ -86,6 +97,12 @@ struct server_deferred_mmproj_config {
     // lazy mmproj initialization succeeds, receiving the effective use_gpu flag.
     std::function<void(bool actual_use_gpu)> on_loaded;
 
+    // Optional hook invoked on the inference worker thread immediately after
+    // a deferred mmproj is unloaded back to lazy mode (e.g. during low-memory
+    // conversation reset), so embedded runtimes stay synchronized even if the
+    // reset caller timed out waiting for the reply.
+    std::function<void()> on_unloaded;
+
     // Optional custom loader override (primarily for host unit tests without a
     // real mmproj GGUF). When unset, server_context loads `path` via mtmd_init_from_file().
     struct custom_load_result {
@@ -141,6 +158,22 @@ struct server_context {
     // pending cancel tasks), drains pending idle trims, and returns bytes freed
     // (or 0 if stopped/terminated or nothing was evicted).
     size_t kv_flash_offload(bool idle_full_evict, const std::function<bool()> & should_stop = {});
+
+    // Clear all conversation-scoped state (slot KV/recurrent state, prompt
+    // checkpoints, speculative rollback buffers, RAM prompt cache, stale
+    // IDLE_EVICT flash snapshots) and immediately trim paged KV pages on the
+    // sole start_loop() owner thread while preserving model weights, HTP/DSP
+    // sessions, and MoE base windows. When reclaim_moe_low_mb > 0 and live
+    // MemAvailable is below that watermark, also reclaims excess MoE decode
+    // growth slabs (shrink-only; never grows or evicts base chunks). When
+    // unload_mmproj_low_mb > 0, deferred mmproj is configured, no HTTP thread
+    // or queued task holds the projector, and live MemAvailable is below that
+    // watermark, unloads the lazy mmproj back to deferred mode for on-demand reload.
+    server_reset_conversation_result reset_conversation(
+            int32_t                       reclaim_moe_low_mb   = 0,
+            int32_t                       unload_mmproj_low_mb = 0,
+            bool                          wait_if_busy         = true,
+            const std::function<bool()> & should_stop          = {});
 
     // get the underlying draft llama_context (if speculative draft is attached), or nullptr
     // not thread-safe, should only be used from the main thread
@@ -246,17 +279,20 @@ private:
     bool ensure_mmproj_loaded(
             const std::function<bool()> & should_stop,
             std::string & err_msg,
-            error_type & err_kind);
+            error_type & err_kind,
+            std::shared_ptr<mtmd_context> * out_mctx = nullptr);
     bool ensure_mmproj_for_chat_body(
             const json & body,
             const std::function<bool()> & should_stop,
-            std::unique_ptr<server_res_generator> & res);
+            std::unique_ptr<server_res_generator> & res,
+            std::shared_ptr<mtmd_context> * out_mctx = nullptr);
     std::unique_ptr<server_res_generator> handle_completions_impl(
             const server_http_req & req,
             server_task_type type,
             const json & data,
             const std::vector<raw_buffer> & files,
-            task_response_type res_type);
+            task_response_type res_type,
+            std::shared_ptr<mtmd_context> pinned_mctx = nullptr);
     std::unique_ptr<server_res_generator> handle_slots_save(const server_http_req & req, int id_slot);
     std::unique_ptr<server_res_generator> handle_slots_restore(const server_http_req & req, int id_slot);
     std::unique_ptr<server_res_generator> handle_slots_erase(const server_http_req &, int id_slot);

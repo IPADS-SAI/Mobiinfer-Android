@@ -345,6 +345,10 @@ int64_t llama_moe_pressure_step(llama_context * ctx, int32_t low_mb, int32_t hig
     return ctx ? ctx->moe_pressure_step(low_mb, high_mb, need_mb, cooldown_ms) : 0;
 }
 
+size_t llama_moe_reclaim_growth(llama_context * ctx, int32_t low_mb) {
+    return ctx ? ctx->moe_reclaim_growth(low_mb) : 0;
+}
+
 bool llama_moe_progressive_boot_pending(const llama_context * ctx) {
     return ctx ? ctx->moe_progressive_boot_pending() : false;
 }
@@ -391,6 +395,20 @@ bool llama_context_kv_flash_restore(llama_context * ctx) {
 
 bool llama_context_kv_ensure_resident(llama_context * ctx) {
     return ctx ? ctx->ensure_kv_resident_from_idle_offload() : false;
+}
+
+bool llama_context_kv_restore_streaming_if_unpinned(llama_context * ctx) {
+    if (!ctx) {
+        return false;
+    }
+    ctx->synchronize();
+    return ctx->kv_restore_streaming_if_unpinned(/*already_synced=*/true);
+}
+
+void llama_context_set_kv_restore_priority(llama_context * ctx, bool prioritize_over_moe) {
+    if (ctx) {
+        ctx->set_kv_restore_priority(prioritize_over_moe);
+    }
 }
 
 void llama_set_embeddings(llama_context * ctx, bool embeddings) {
@@ -776,6 +794,18 @@ size_t llama_memory_trim(llama_memory_t mem) {
     }
 
     return mem->trim();
+}
+
+size_t llama_memory_size_bytes(llama_memory_t mem) {
+    if (!mem) {
+        return 0;
+    }
+
+    size_t total = 0;
+    for (const auto & kv : mem->memory_breakdown()) {
+        total += kv.second;
+    }
+    return total;
 }
 
 bool llama_memory_reserve(llama_memory_t mem, uint32_t min_cells) {

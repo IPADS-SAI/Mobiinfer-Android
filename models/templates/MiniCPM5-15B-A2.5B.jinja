@@ -27,7 +27,7 @@
 {%- set ns = namespace(multi_step_tool=true, last_query_index=messages|length - 1) %}
 {%- for message in messages[::-1] %}
     {%- set index = (messages|length - 1) - loop.index0 %}
-    {%- if ns.multi_step_tool and message.role == "user" and message.content is string and not(message.content.startswith('<tool_response>') and message.content.endswith('</tool_response>')) %}
+    {%- if ns.multi_step_tool and message.role == "user" and message.content is string and not(message.content.lstrip().startswith('<tool_response') and '</tool_response>' in message.content) %}
         {%- set ns.multi_step_tool = false %}
         {%- set ns.last_query_index = index %}
     {%- endif %}
@@ -51,9 +51,10 @@
             {%- endif %}
         {%- endif %}
         
-        {%- if message.tool_calls %}
+        {%- set has_tool_sep = '<tool_sep>' in content %}
+        {%- if message.tool_calls and has_tool_sep %}
             {%- set content_parts = content.split('<tool_sep>') %}
-            {%- set processed_content = content_parts[0] %}
+            {%- set tc_ns = namespace(processed_content=content_parts[0]) %}
             {%- set tool_calls_count = message.tool_calls|length %}
             {%- set tool_sep_count = content_parts|length - 1 %}
             {%- set min_count = [tool_calls_count, tool_sep_count]|min %}
@@ -69,21 +70,29 @@
                         {{- '<function name="' ~ tool_call.name ~ '">' }}
                         {%- if tool_call.arguments %}
                             {%- set args_dict = tool_call.arguments %}
-                            {%- for param_name, param_value in args_dict.items() %}
-                                {{- '<param name="' ~ param_name ~ '">' }}
-                                {%- if param_value is string and ('<' in param_value or '&' in param_value or '\n' in param_value) %}
-                                    {{- '<![CDATA[' + param_value + ']]>' }}
-                                {%- else %}
-                                    {{- param_value }}
-                                {%- endif %}
-                                {{- '</param>' }}
-                            {%- endfor %}
+                            {%- if args_dict is mapping %}
+                                {%- for param_name, param_value in args_dict.items() %}
+                                    {{- '<param name="' ~ param_name ~ '">' }}
+                                    {%- if param_value is string and ('<' in param_value or '&' in param_value or '\n' in param_value) %}
+                                        {{- '<![CDATA[' + param_value + ']]>' }}
+                                    {%- elif param_value is string %}
+                                        {{- param_value }}
+                                    {%- else %}
+                                        {{- param_value | tojson(ensure_ascii=False) }}
+                                    {%- endif %}
+                                    {{- '</param>' }}
+                                {%- endfor %}
+                            {%- elif args_dict is string %}
+                                {{- args_dict }}
+                            {%- else %}
+                                {{- args_dict | tojson(ensure_ascii=False) }}
+                            {%- endif %}
                         {%- endif %}
                         {{- '</function>' }}
                     {%- endset %}
-                    {%- set processed_content = processed_content + single_tool_xml + content_parts[i] %}
+                    {%- set tc_ns.processed_content = tc_ns.processed_content + single_tool_xml + content_parts[i] %}
                 {%- else %}
-                    {%- set processed_content = processed_content + content_parts[i] %}
+                    {%- set tc_ns.processed_content = tc_ns.processed_content + content_parts[i] %}
                 {%- endif %}
             {%- endfor %}
             
@@ -97,23 +106,31 @@
                         {{- '<function name="' ~ tool_call.name ~ '">' }}
                         {%- if tool_call.arguments %}
                             {%- set args_dict = tool_call.arguments %}
-                            {%- for param_name, param_value in args_dict.items() %}
-                                {{- '<param name="' ~ param_name ~ '">' }}
-                                {%- if param_value is string and ('<' in param_value or '&' in param_value or '\n' in param_value) %}
-                                    {{- '<![CDATA[' + param_value + ']]>' }}
-                                {%- else %}
-                                    {{- param_value }}
-                                {%- endif %}
-                                {{- '</param>' }}
-                            {%- endfor %}
+                            {%- if args_dict is mapping %}
+                                {%- for param_name, param_value in args_dict.items() %}
+                                    {{- '<param name="' ~ param_name ~ '">' }}
+                                    {%- if param_value is string and ('<' in param_value or '&' in param_value or '\n' in param_value) %}
+                                        {{- '<![CDATA[' + param_value + ']]>' }}
+                                    {%- elif param_value is string %}
+                                        {{- param_value }}
+                                    {%- else %}
+                                        {{- param_value | tojson(ensure_ascii=False) }}
+                                    {%- endif %}
+                                    {{- '</param>' }}
+                                {%- endfor %}
+                            {%- elif args_dict is string %}
+                                {{- args_dict }}
+                            {%- else %}
+                                {{- args_dict | tojson(ensure_ascii=False) }}
+                            {%- endif %}
                         {%- endif %}
                         {{- '</function>' }}
                     {%- endset %}
-                    {%- set processed_content = processed_content + remaining_tool_xml %}
+                    {%- set tc_ns.processed_content = tc_ns.processed_content + remaining_tool_xml %}
                 {%- endfor %}
             {%- endif %}
             
-            {%- set content = processed_content %}
+            {%- set content = tc_ns.processed_content %}
         {%- endif %}
         
         {%- if reasoning_content %}
@@ -135,15 +152,23 @@
                 {{- '<function name="' ~ tool_call.name ~ '">' }}
                 {%- if tool_call.arguments %}
                     {%- set args_dict = tool_call.arguments %}
-                    {%- for param_name, param_value in args_dict.items() %}
-                        {{- '<param name="' ~ param_name ~ '">' }}
-                        {%- if param_value is string and ('<' in param_value or '&' in param_value or '\n' in param_value) %}
-                            {{- '<![CDATA[' + param_value + ']]>' }}
-                        {%- else %}
-                            {{- param_value }}
-                        {%- endif %}
-                        {{- '</param>' }}
-                    {%- endfor %}
+                    {%- if args_dict is mapping %}
+                        {%- for param_name, param_value in args_dict.items() %}
+                            {{- '<param name="' ~ param_name ~ '">' }}
+                            {%- if param_value is string and ('<' in param_value or '&' in param_value or '\n' in param_value) %}
+                                {{- '<![CDATA[' + param_value + ']]>' }}
+                            {%- elif param_value is string %}
+                                {{- param_value }}
+                            {%- else %}
+                                {{- param_value | tojson(ensure_ascii=False) }}
+                            {%- endif %}
+                            {{- '</param>' }}
+                        {%- endfor %}
+                    {%- elif args_dict is string %}
+                        {{- args_dict }}
+                    {%- else %}
+                        {{- args_dict | tojson(ensure_ascii=False) }}
+                    {%- endif %}
                 {%- endif %}
                 {{- '</function>' }}
             {%- endfor %}

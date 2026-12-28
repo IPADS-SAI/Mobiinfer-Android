@@ -1,18 +1,18 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- Qwen4-35B-A3B Pure-NPU 5-Stufen Zero-K-Quant Modellbeschreibungen -->
-    <string name="model_desc_qwen4_iq2_nl_g16">Pure-NPU IQ2_NL_G16 schnell: Zero-K-Quant + DFlashSpine + Vision, geringster RAM-Bedarf.</string>
-    <string name="model_desc_qwen4_mix23">Pure-NPU Mix23 Hybrid: 28 IQ2- + 12 IQ3-Expertenschichten + DFlashSpine + Vision.</string>
-    <string name="model_desc_qwen4_iq3_nl_g16">Pure-NPU IQ3_NL_G16 empfohlen: Zero-K-Quant + DFlashSpine + Vision, FP16-nahe Präzision.</string>
-    <string name="model_desc_qwen4_iq4_nl">Pure-NPU IQ4_NL hoch: Zero-K-Quant + DFlashSpine + Vision, ideal für 16 GB+ RAM.</string>
-    <string name="model_desc_qwen4_iq5_nl_g16">Pure-NPU IQ5_NL_G16 Flaggschiff: Zero-K-Quant + DFlashSpine + Vision, Max IQ für 16 GB+ RAM.</string>
+    <!-- Qwen4-35B-A3B H-Quant 5-Stufen Modellbeschreibungen -->
+    <string name="model_desc_qwen4_iq2_nl_g16">Eigenentwickelte NPU-optimierte H-Quant-2-Bit-Quantisierung + eigenes DFlashSpine-Speculative-Decoding + Vision; am schnellsten &amp; RAM-sparendsten.</string>
+    <string name="model_desc_qwen4_mix23">Eigenentwickelter NPU-optimierter H-Quant-2/3-Bit-Hybrid (28 HQ2- + 12 HQ3-Schichten) + eigenes DFlashSpine-Speculative-Decoding + Vision.</string>
+    <string name="model_desc_qwen4_iq3_nl_g16">Eigenentwickelte NPU-optimierte H-Quant-3-Bit-Quantisierung + eigenes DFlashSpine-Speculative-Decoding + Vision; FP16-nahe Präzision.</string>
+    <string name="model_desc_qwen4_iq4_nl">Eigenentwickelte NPU-optimierte H-Quant-4-Bit-Quantisierung + eigenes DFlashSpine-Speculative-Decoding + Vision; ideal für 16 GB+ RAM.</string>
+    <string name="model_desc_qwen4_iq5_nl_g16">Eigenentwickelte NPU-optimierte H-Quant-5-Bit-Quantisierung + eigenes DFlashSpine-Speculative-Decoding + Vision; Max IQ für 16 GB+ RAM.</string>
 
     <!-- Pure-NPU Quantisierungsstufen-Labels -->
-    <string name="model_tier_iq2_pure_npu">IQ2 Schnell</string>
+    <string name="model_tier_iq2_pure_npu">HQ2 Schnell</string>
     <string name="model_tier_mix23_pure_npu">Mix23 Hybrid</string>
-    <string name="model_tier_iq3_pure_npu">IQ3 Empfohlen</string>
-    <string name="model_tier_iq4_pure_npu">IQ4 Hoch</string>
-    <string name="model_tier_iq5_pure_npu">IQ5 Max IQ</string>
+    <string name="model_tier_iq3_pure_npu">HQ3 Empfohlen</string>
+    <string name="model_tier_iq4_pure_npu">HQ4 Hoch</string>
+    <string name="model_tier_iq5_pure_npu">HQ5 Max IQ</string>
 
     <!-- Veraltete Legacy-K-Quant-Labels (nur bei vorhandenen lokalen Dateien in der Qwen4-Karte sichtbar) -->
     <string name="model_tier_q2k_retired">Q2_K Veraltet</string>
@@ -22,8 +22,8 @@
     <string name="model_tier_q4k_retired">Q4_K Veraltet</string>
 
     <!-- Veraltete Legacy-K-Quant-Qwen4-Stufen (für Upgrade-Kompatibilität erhalten) -->
-    <string name="model_desc_qwen4_q2k_retired">Veraltet (durch Pure-NPU IQ2 / Mix23 ersetzt): vorhandene lokale Gewichte laufen weiterhin, oder tippe auf Löschen, um ~25,5 GB Speicher freizugeben.</string>
-    <string name="model_desc_qwen4_q3k_retired">Veraltet (durch Pure-NPU IQ3 ersetzt): vorhandene lokale Gewichte laufen weiterhin, oder tippe auf Löschen, um ~28,9 GB Speicher freizugeben.</string>
-    <string name="model_desc_qwen4_q40_retired">Veraltet (durch Pure-NPU IQ4 ersetzt): vorhandene lokale Gewichte laufen weiterhin, oder tippe auf Löschen, um ~33,2 GB Speicher freizugeben.</string>
-    <string name="model_desc_qwen4_gsq_rco_q3k_retired">Veraltet (durch Pure-NPU IQ4 / IQ5 ersetzt): vorhandene lokale Gewichte laufen weiterhin, oder tippe auf Löschen, um ~29,0 GB Speicher freizugeben.</string>
+    <string name="model_desc_qwen4_q2k_retired">Veraltet (durch Pure-NPU HQ2 / Mix23 ersetzt): vorhandene lokale Gewichte laufen weiterhin, oder tippe auf Löschen, um ~25,5 GB Speicher freizugeben.</string>
+    <string name="model_desc_qwen4_q3k_retired">Veraltet (durch Pure-NPU HQ3 ersetzt): vorhandene lokale Gewichte laufen weiterhin, oder tippe auf Löschen, um ~28,9 GB Speicher freizugeben.</string>
+    <string name="model_desc_qwen4_q40_retired">Veraltet (durch Pure-NPU HQ4 ersetzt): vorhandene lokale Gewichte laufen weiterhin, oder tippe auf Löschen, um ~33,2 GB Speicher freizugeben.</string>
+    <string name="model_desc_qwen4_gsq_rco_q3k_retired">Veraltet (durch Pure-NPU HQ4 / HQ5 ersetzt): vorhandene lokale Gewichte laufen weiterhin, oder tippe auf Löschen, um ~29,0 GB Speicher freizugeben.</string>
 </resources>

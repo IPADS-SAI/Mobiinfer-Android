@@ -121,7 +121,8 @@ internal class ImageStackLifecycleCoordinator(
             return
         }
         pendingImageRelease = false
-        val destroyed = imageEngine
+        ImageIdleReleaseController.onExplicitRelease()
+        val destroyed = imageEngine?.takeUnless { it.isDestroyed } ?: ImageEngine.getInstanceOrNull()
         imageEngine = null
         if (destroyed != null) {
             DualStackArbitrator.destroyImageEngineAsync(destroyed)
@@ -149,7 +150,9 @@ internal class ImageStackLifecycleCoordinator(
     suspend fun releaseLoadedContextForToolReload(engine: ImageEngine?) {
         try {
             val released = DualStackArbitrator.releaseIdleImageEngineIfUnowned(engine)
-            if (!released && engine?.isLoaded == true && !engine.isDestroyed) {
+            if (released) {
+                ImageIdleReleaseController.onExplicitRelease()
+            } else if (engine?.isLoaded == true && !engine.isDestroyed) {
                 CriticalLog.log("image", "skipping tool-reload image release: image stack is actively owned")
             }
         } catch (e: CancellationException) {
@@ -236,6 +239,16 @@ internal class ImageStackLifecycleCoordinator(
                     lastImagePreparationError = activity.getString(R.string.image_llm_busy_conflict)
                     return PreparedExecutionResult.PreparationFailed
                 }
+            }
+        } else if (DualStackArbitrator.isLlmActive) {
+            // An asynchronous idle image teardown transition (EVICTING_IMAGE_FOR_LLM)
+            // may still be completing even when no LLM instance exists; wait briefly
+            // rather than immediately surfacing a misleading chat-busy error.
+            val drained = DualStackArbitrator.awaitLlmIdle(timeoutMs = CHAT_DRAIN_TIMEOUT_MS)
+            if (!drained) {
+                CriticalLog.log("image", "prepareImageEngine aborted: stack transition did not settle within ${CHAT_DRAIN_TIMEOUT_MS} ms")
+                lastImagePreparationError = activity.getString(R.string.image_llm_busy_conflict)
+                return PreparedExecutionResult.PreparationFailed
             }
         }
 

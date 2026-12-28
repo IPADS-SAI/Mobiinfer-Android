@@ -554,7 +554,12 @@ object ConversationStore {
                                 imageProcessingMs = if (m.has("imgMs")) m.getLong("imgMs") else null,
                                 prefillTokensPerSecond = if (m.has("prefillTps")) m.getDouble("prefillTps") else null,
                                 decodeTokensPerSecond = if (m.has("decodeTps")) m.getDouble("decodeTps") else null,
-                                totalMs = m.optLong("totalMs")
+                                totalMs = m.optLong("totalMs"),
+                                prefillTokens = if (m.has("prefillTok")) m.getInt("prefillTok") else null,
+                                decodeTokens = if (m.has("decodeTok")) m.getInt("decodeTok") else null,
+                                contextUsedTokens = if (m.has("ctxUsed")) m.getInt("ctxUsed") else null,
+                                contextLimitTokens = if (m.has("ctxLimit")) m.getInt("ctxLimit") else null,
+                                contextFoldSavedTokens = if (m.has("foldSavedTok")) m.getInt("foldSavedTok") else null,
                             )
                         }
                         out.add(
@@ -685,6 +690,11 @@ object ConversationStore {
                                         mt.prefillTokensPerSecond?.let { put("prefillTps", it) }
                                         mt.decodeTokensPerSecond?.let { put("decodeTps", it) }
                                         put("totalMs", mt.totalMs)
+                                        mt.prefillTokens?.let { put("prefillTok", it) }
+                                        mt.decodeTokens?.let { put("decodeTok", it) }
+                                        mt.contextUsedTokens?.let { put("ctxUsed", it) }
+                                        mt.contextLimitTokens?.let { put("ctxLimit", it) }
+                                        mt.contextFoldSavedTokens?.let { put("foldSavedTok", it) }
                                     })
                                 }
                             }

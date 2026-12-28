@@ -267,7 +267,107 @@ bool parse_htp_kv_cache_type(const std::string & raw, ggml_type & out) {
         out = GGML_TYPE_Q8_0;
         return true;
     }
+    if (low == "tq4_0" || low == "tq4") {
+        out = GGML_TYPE_TQ4_0;
+        return true;
+    }
     return false;
+}
+
+bool probe_gguf_supports_tq4_kv(const std::string & model_path) {
+    if (model_path.empty()) {
+        return false;
+    }
+    struct gguf_init_params gparams = {
+        /*.no_alloc =*/ true,
+        /*.ctx      =*/ nullptr,
+    };
+    std::unique_ptr<gguf_context, decltype(&gguf_free)> gctx(
+        gguf_init_from_file(model_path.c_str(), gparams), &gguf_free);
+    if (!gctx) {
+        return false;
+    }
+    const int64_t arch_key = gguf_find_key(gctx.get(), "general.architecture");
+    if (arch_key < 0 || gguf_get_kv_type(gctx.get(), arch_key) != GGUF_TYPE_STRING) {
+        return false;
+    }
+    const char * arch_cstr = gguf_get_val_str(gctx.get(), arch_key);
+    if (!arch_cstr || arch_cstr[0] == '\0') {
+        return false;
+    }
+    const std::string arch(arch_cstr);
+
+    auto read_u32_scalar = [&](const std::string & key, uint32_t & out) -> bool {
+        const int64_t id = gguf_find_key(gctx.get(), key.c_str());
+        if (id < 0) return false;
+        const enum gguf_type t = gguf_get_kv_type(gctx.get(), id);
+        if (t == GGUF_TYPE_UINT32) {
+            out = gguf_get_val_u32(gctx.get(), id);
+            return true;
+        }
+        if (t == GGUF_TYPE_INT32) {
+            const int32_t v = gguf_get_val_i32(gctx.get(), id);
+            if (v > 0) {
+                out = static_cast<uint32_t>(v);
+                return true;
+            }
+        }
+        return false;
+    };
+
+    uint32_t embd = 0;
+    uint32_t heads = 0;
+    uint32_t fallback_dim = 0;
+    if (read_u32_scalar(arch + ".embedding_length", embd) &&
+        read_u32_scalar(arch + ".attention.head_count", heads) &&
+        heads > 0 && embd % heads == 0) {
+        fallback_dim = embd / heads;
+    }
+
+    auto dim_valid_128 = [](uint32_t d) -> bool {
+        return d >= 128u && (d % 128u) == 0u;
+    };
+
+    auto check_dim_key = [&](const std::string & key) -> bool {
+        const int64_t id = gguf_find_key(gctx.get(), key.c_str());
+        if (id < 0) {
+            return dim_valid_128(fallback_dim);
+        }
+        const enum gguf_type t = gguf_get_kv_type(gctx.get(), id);
+        if (t == GGUF_TYPE_UINT32) {
+            return dim_valid_128(gguf_get_val_u32(gctx.get(), id));
+        }
+        if (t == GGUF_TYPE_INT32) {
+            const int32_t v = gguf_get_val_i32(gctx.get(), id);
+            return v > 0 && dim_valid_128(static_cast<uint32_t>(v));
+        }
+        if (t == GGUF_TYPE_ARRAY) {
+            const enum gguf_type arr_t = gguf_get_arr_type(gctx.get(), id);
+            const size_t n = gguf_get_arr_n(gctx.get(), id);
+            if (n == 0) return false;
+            const void * data = gguf_get_arr_data(gctx.get(), id);
+            if (!data) return false;
+            bool saw_nonzero = false;
+            for (size_t i = 0; i < n; ++i) {
+                int64_t v = -1;
+                if (arr_t == GGUF_TYPE_UINT32) {
+                    v = static_cast<const uint32_t *>(data)[i];
+                } else if (arr_t == GGUF_TYPE_INT32) {
+                    v = static_cast<const int32_t *>(data)[i];
+                } else {
+                    return false;
+                }
+                if (v == 0) continue; // non-attention layer slot
+                if (v < 128 || (v % 128) != 0) return false;
+                saw_nonzero = true;
+            }
+            return saw_nonzero;
+        }
+        return false;
+    };
+
+    return check_dim_key(arch + ".attention.key_length") &&
+           check_dim_key(arch + ".attention.value_length");
 }
 
 bool split_thinking_content(const std::string & raw, std::string & reasoning, std::string & content) {

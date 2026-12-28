@@ -94,8 +94,31 @@ internal class ChatModelSessionCoordinator(
     private var hasAutoLoaded: Boolean = false
     private var activeModelSelectorPopup: ListPopupWindow? = null
 
+    internal enum class ToolPromptReloadReason {
+        NONE,
+        IMAGE_TOOL_ONLY,
+        AGENT_TOOLS,
+    }
+
     companion object {
         private const val TAG = "MainActivity"
+
+        internal fun resolveToolPromptReloadReason(
+            includeToolPromptCheck: Boolean,
+            appliedImageTool: Boolean?,
+            currentImageTool: Boolean,
+            appliedAgentFingerprint: String?,
+            currentAgentFingerprint: String,
+        ): ToolPromptReloadReason {
+            if (!includeToolPromptCheck) return ToolPromptReloadReason.NONE
+            val imageToolStale = appliedImageTool != null && appliedImageTool != currentImageTool
+            val agentPromptStale = appliedAgentFingerprint != null && appliedAgentFingerprint != currentAgentFingerprint
+            return when {
+                agentPromptStale -> ToolPromptReloadReason.AGENT_TOOLS
+                imageToolStale -> ToolPromptReloadReason.IMAGE_TOOL_ONLY
+                else -> ToolPromptReloadReason.NONE
+            }
+        }
 
         internal fun isToolPromptStale(
             includeToolPromptCheck: Boolean,
@@ -103,12 +126,13 @@ internal class ChatModelSessionCoordinator(
             currentImageTool: Boolean,
             appliedAgentFingerprint: String?,
             currentAgentFingerprint: String,
-        ): Boolean {
-            if (!includeToolPromptCheck) return false
-            val imageToolStale = appliedImageTool != null && appliedImageTool != currentImageTool
-            val agentPromptStale = appliedAgentFingerprint != null && appliedAgentFingerprint != currentAgentFingerprint
-            return imageToolStale || agentPromptStale
-        }
+        ): Boolean = resolveToolPromptReloadReason(
+            includeToolPromptCheck = includeToolPromptCheck,
+            appliedImageTool = appliedImageTool,
+            currentImageTool = currentImageTool,
+            appliedAgentFingerprint = appliedAgentFingerprint,
+            currentAgentFingerprint = currentAgentFingerprint,
+        ) != ToolPromptReloadReason.NONE
     }
 
     fun resetAppliedPromptFingerprints() {
@@ -176,9 +200,11 @@ internal class ChatModelSessionCoordinator(
     fun expectedChatSystemPrompt(): String {
         val ctx = activity.applicationContext
         val language = LocaleManager.currentLanguage(ctx)
-        val base = SystemPrompts.chatSystemMessage(
+        val activeRole = RolePresetStore.getActiveRole(ctx)
+        val base = RolePresetStore.composeBaseSystemPrompt(
+            roleSystemPrompt = activeRole?.systemPrompt,
             language = language,
-            toolEnabled = LlamaEngine.isImageToolEnabled(ctx),
+            imageToolEnabled = LlamaEngine.isImageToolEnabled(ctx),
             defaultWidth = LlamaEngine.getImageGenWidth(ctx),
             defaultHeight = LlamaEngine.getImageGenHeight(ctx),
             defaultSteps = LlamaEngine.getImageGenSteps(ctx),
@@ -191,13 +217,19 @@ internal class ChatModelSessionCoordinator(
         val ctx = activity.applicationContext
         val locale = LocaleManager.currentLanguage(ctx).tag
         val toolEnabled = LlamaEngine.isImageToolEnabled(ctx)
+        val activeRole = RolePresetStore.getActiveRole(ctx)
+        val roleTag = when {
+            activeRole == null -> "none"
+            activeRole.builtIn -> activeRole.id
+            else -> "custom"
+        }
         lastSystemPromptHadImageTool = toolEnabled
         lastAgentToolsPromptFingerprint = agentToolsCoordinator.promptFingerprint()
         val prompt = expectedChatSystemPrompt()
         DebugLogBridge.dump("system-prompt", prompt)
         CriticalLog.log(
             "chat",
-            "system prompt built: locale=$locale toolEnabled=$toolEnabled " +
+            "system prompt built: locale=$locale role=$roleTag toolEnabled=$toolEnabled " +
                 "agentTools=${agentToolsCoordinator.isAnyToolEnabled()} " +
                 "hasToolSection=${prompt.contains(ImageTool.NAME)} " +
                 "toolsJson=${agentToolsCoordinator.composeToolSchemasJson(toolEnabled) != null} " +
