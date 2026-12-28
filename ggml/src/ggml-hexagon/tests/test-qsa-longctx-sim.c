@@ -850,21 +850,32 @@ static void run_bulk4_get_rows_case(
 }
 
 int main(int argc, char ** argv) {
-    bool do_parity = true;
-    bool do_bench  = true;
-    if (argc > 1) {
-        do_parity = false;
-        do_bench  = false;
-        for (int i = 1; i < argc; ++i) {
-            if (strcmp(argv[i], "--parity") == 0) do_parity = true;
-            if (strcmp(argv[i], "--bench")  == 0) do_bench  = true;
+    bool do_parity = argc == 1;
+    bool do_bench  = argc == 1;
+    bool do_core   = true;
+    bool do_bulk4  = true;
+    for (int i = 1; i < argc; ++i) {
+        if      (strcmp(argv[i], "--parity") == 0) do_parity = true;
+        else if (strcmp(argv[i], "--bench")  == 0) do_bench  = true;
+        else if (strcmp(argv[i], "--core")   == 0) do_bulk4  = false;
+        else if (strcmp(argv[i], "--bulk4")  == 0) do_core   = false;
+        else {
+            printf("FAIL [arguments]: unknown option %s\n", argv[i]);
+            return 2;
         }
+    }
+    if ((!do_parity && !do_bench) || (!do_core && !do_bulk4)) {
+        printf("FAIL [arguments]: no test selected\n");
+        return 2;
     }
 
     if (do_parity) {
         init_ctx(4, /*use_hw_vtcm=*/true);
         printf("=== QSA Long-Context DSP Parity Suite (HVX_ARCH=v%d, HW 4MiB VTCM) ===\n", __HVX_ARCH__);
+    }
 
+    // A-C consume one RNG stream. D seeds each shape independently.
+    if (do_parity && do_core) {
         // Part A: HTP_OP_LIGHTNING_INDEXER (HVX + HMX)
         run_lid_case("HVX_QSA_maskF32_nkv128_t1",   128, 8, 128, 1, 1, HTP_LID_FLAG_UNIT_WEIGHTS | HTP_LID_FLAG_MASK_F32, HTP_LID_KERNEL_HVX);
         run_lid_case("HVX_QSA_maskF32_nkv73_t2_s2", 128, 4,  73, 2, 2, HTP_LID_FLAG_UNIT_WEIGHTS | HTP_LID_FLAG_MASK_F32, HTP_LID_KERNEL_HVX);
@@ -891,7 +902,9 @@ int main(int argc, char ** argv) {
         run_expand_add_case("ExpandAdd_F32mask_shared_73_t1",      HTP_TYPE_F32,   19,   73, 1, 1, 0);
         run_expand_add_case("ExpandAdd_F32mask_parRows_2048_t2s2", HTP_TYPE_F32,  512, 2048, 2, 2, 1);
         run_expand_add_case("ExpandAdd_F16mask_largeMu_20000_t1",  HTP_TYPE_F16, 20000, 1024, 1, 1, 0);
+    }
 
+    if (do_parity && do_bulk4) {
         // Part D: op_get_rows SAMETYPE VTCM-bulk 4B gather (block-level QSA top-k shapes)
         run_bulk4_get_rows_case("Bulk4_Shared_I32_r4_b2048_k514_s16",  HTP_TYPE_I32, HTP_TYPE_I32, 4, 2048,  1,  514, 16);
         run_bulk4_get_rows_case("Bulk4_PerRow_I32_e1_n2056_w2051_s16", HTP_TYPE_I32, HTP_TYPE_I32, 1, 2056, 16, 2051, 16);
@@ -916,16 +929,22 @@ int main(int argc, char ** argv) {
         // Timing benchmarks MUST use HW VTCM to reflect real uncached scalar VTCM vs HVX vgather cost
         init_ctx(4, /*use_hw_vtcm=*/true);
         printf("=== QSA Long-Context DSP Timing Suite (HVX_ARCH=v%d, --timing) ===\n", __HVX_ARCH__);
+    }
+    if (do_bench && do_core) {
         run_lid_case("BENCH_HVX_QSA_maskF32_nkv256_t1",        128, 8, 256, 1, 1, HTP_LID_FLAG_UNIT_WEIGHTS | HTP_LID_FLAG_MASK_F32, HTP_LID_KERNEL_HVX);
         run_mean_pool_case("BENCH_MeanPool_F32_D128_r8_b64",   HTP_TYPE_F32,  128, 512,  8, 64, 1);
         run_mean_pool_case("BENCH_MeanPool_F16_D128_r8_b64",   HTP_TYPE_F16,  128, 512,  8, 64, 1);
         run_expand_add_case("BENCH_ExpandAdd_F16mask_4096_t1", HTP_TYPE_F16, 1024, 4096, 1, 1, 0);
         run_expand_add_case("BENCH_ExpandAdd_F32mask_4096_t4", HTP_TYPE_F32, 1024, 4096, 4, 1, 1);
+    }
+    if (do_bench && do_bulk4) {
 #if __HVX_ARCH__ >= 75
         run_bulk4_get_rows_case("BENCH_Bulk4_1D_r4_b8448_k16384", HTP_TYPE_I32, HTP_TYPE_I32, 4, 8448, 1, 16384, 1);
+#else
+        run_bulk4_get_rows_case("BENCH_Bulk4_1D_r4_b4095_k16384", HTP_TYPE_I32, HTP_TYPE_I32, 4, 4095, 1, 16384, 1);
+#endif
         run_bulk4_get_rows_case("BENCH_Bulk4_PerRow_e1_n2056_w2051_s16", HTP_TYPE_I32, HTP_TYPE_I32, 1, 2056, 16, 2051, 16);
         run_bulk4_get_rows_case("BENCH_Bulk4_PerRow_e1_n8448_w514_s16", HTP_TYPE_F32, HTP_TYPE_I32, 1, 8448, 16, 514, 16);
-#endif
     }
 
     if (g_failures > 0) {
