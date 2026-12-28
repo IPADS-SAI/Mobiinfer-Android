@@ -19,6 +19,7 @@ class CrossConversationCallbackRaceTest {
         val restoredDrafts = mutableListOf<Boolean>()
         val inputStates = mutableListOf<Boolean>()
         var focusRequests = 0
+        var token = 0L
 
         val coordinator = InlineDownloadCoordinator(
             activity = allocateWithoutConstructor<AppCompatActivity>(),
@@ -33,6 +34,7 @@ class CrossConversationCallbackRaceTest {
             onRestorePendingDraft = { restoredDrafts += it },
             onDownloadCompleted = {},
             onFocusInput = { focusRequests++ },
+            currentConversationToken = { token },
         )
 
         val conversationA = ChatMessage.ModelDownloadPrompt(8L, model.displayName)
@@ -65,6 +67,19 @@ class CrossConversationCallbackRaceTest {
         assertEquals(emptyList<Boolean>(), inputStates)
         assertEquals(0, focusRequests)
         assertTrue(coordinator.hasActiveCard)
+
+        // A generation change invalidates the currently displayed card too,
+        // even before the adapter has bound any different rows or model id.
+        token++
+        for (action in ChatAdapter.DownloadAction.values()) {
+            coordinator.onAction(conversationB, action)
+        }
+        assertTrue(removed.isEmpty())
+        assertTrue(restoredDrafts.isEmpty())
+        assertTrue(inputStates.isEmpty())
+        assertEquals(0, focusRequests)
+        assertTrue(coordinator.hasActiveCard)
+        token--
 
         // The current card still has a non-empty production callback path. Its
         // cancellation must run exactly once and restore the pending draft.

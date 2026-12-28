@@ -42,6 +42,14 @@ class ChatModelChoicesTest {
     }
 
     @Test
+    fun aDifferentFileWithTheSameIdCannotInheritResidentVisionCapabilities() {
+        val old = model("local-model").copy(localRelativePath = "first.gguf", mmprojFileName = "clip.gguf")
+        val new = old.copy(localRelativePath = "second.gguf")
+        val choice = chatModelChoices(listOf(new), { true }, { false }, old, residentVision = true).single()
+        assertEquals(R.string.model_option_text, choice.modality)
+    }
+
+    @Test
     fun imageAndSpeechModelsAreDistinctAndVideoRespectsTheRuntimeGate() {
         val image = model("sd-image")
         val speech = model("speech").copy(acousticFileName = "speech.gguf")
@@ -55,7 +63,7 @@ class ChatModelChoicesTest {
         assertEquals(R.string.model_option_video_unavailable, choices[2].video)
         assertEquals(
             R.string.model_option_video,
-            chatModelChoices(listOf(video), { true }, { false }, video.id, residentVision = true, residentVideo = true)
+            chatModelChoices(listOf(video), { true }, { false }, video, residentVision = true, residentVideo = true)
                 .single().video,
         )
     }

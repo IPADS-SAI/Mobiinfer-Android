@@ -941,4 +941,13 @@
     <string name="local_import_delete">刪除 %1$s 的匯入副本？將保留原始檔案。</string>
     <string name="local_import_removed">已移除本機模型</string>
     <string name="local_import_label">本機</string>
+    <string name="model_activation_checking">正在檢查可用的推論後端…</string>
+    <string name="model_activation_temporary">此模型暫時無法使用，檔案和設定已保留。</string>
+    <string name="model_activation_disabled">此模型所需的推論後端已停用。</string>
+    <string name="model_activation_unsupported">此模型無法在目前的後端執行。</string>
+    <string name="model_activation_image_library">缺少適用於此裝置的圖片生成程式庫。</string>
+    <string name="model_activation_memory">裝置記憶體不足，無法生成圖片。</string>
+    <string name="model_activation_variant">這些權重與目前的模型或推論後端不符。</string>
+    <string name="model_activation_tiling">使用較小的圖片區塊以減少記憶體用量。</string>
+    <string name="model_activation_large_weights">裝置記憶體可能不足以執行此模型。</string>
 </resources>

@@ -286,7 +286,7 @@ internal class ModelDiagnosticsAndBenchmarkCoordinator(
             false
         }
         val selected = LlamaEngine.getSelectedModel(appCtx)
-        val activeModel = resolveActiveDiagnosticModel(
+        val activeModel = engine.loadedModelDiagnostics?.model ?: resolveActiveDiagnosticModel(
             loadedModelId = LlamaEngine.loadedModelId,
             selectedModel = selected,
             activeBackend = LlamaEngine.getActiveBackend(),
@@ -422,6 +422,7 @@ internal class ModelDiagnosticsAndBenchmarkCoordinator(
                 Toast.makeText(activity, R.string.benchmark_model_not_loaded, Toast.LENGTH_SHORT).show()
                 return
             }
+            if (!LlamaEngine.resolveLoadedOrSelectedModel(activity).checkActivation(activity)) return
             latestReport = null
             tvReport.setText(R.string.benchmark_status_preparing)
             setRunningUi(true)

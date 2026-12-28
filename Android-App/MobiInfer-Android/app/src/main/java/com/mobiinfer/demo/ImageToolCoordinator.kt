@@ -233,7 +233,7 @@ internal class ImageToolCoordinator(
         if (isHostDetached()) return null
         val selected = LlamaEngine.getSelectedModel(activity.applicationContext)
         return selected.takeIf {
-            target.matches(
+            it.currentCompatibility().selectedBackend != null && target.matches(
                 currentConversationId(), currentConversationLoadToken(), messages, it,
                 LlamaEngine.getActiveBackend(), LlamaEngine.imageActivation(),
             )
@@ -287,7 +287,7 @@ internal class ImageToolCoordinator(
     ) {
         if (!checkImageActivation()) return
         val ctx = activity.applicationContext
-        if (!model.isImage || !model.isSupportedOn(LlamaEngine.getActiveBackend())) return
+        if (!model.isImage || !model.checkActivation(activity)) return
         if (requestOverride != null) {
             if (requestOverride.model.id != model.id || model.id != LlamaEngine.getSelectedModel(ctx).id) return
             if (isReseedBusy()) return
@@ -675,6 +675,10 @@ internal class ImageToolCoordinator(
         val ctx = activity.applicationContext
         if (!checkImageActivation()) return false
         val imageModel = imageStackCoordinator.imageModelForTool()
+        if (!imageModel.checkActivation(activity)) {
+            finishUnavailableImageReply(work, aiMsgId)
+            return false
+        }
         val prompt = call.prompt
         markAssistantWaitingForImage(aiMsgId, true)
         // Picture first, the model's sentence under it: the bubble is inserted

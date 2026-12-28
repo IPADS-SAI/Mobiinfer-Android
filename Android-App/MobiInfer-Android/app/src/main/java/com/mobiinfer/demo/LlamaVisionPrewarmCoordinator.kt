@@ -34,7 +34,7 @@ internal class LlamaVisionPrewarmCoordinator(
     private val isVisionLoadedOnServer: () -> Boolean,
     private val markVisionLoadedOnServer: () -> Unit,
     private val isEngineReady: () -> Boolean,
-    private val loadedModelId: () -> String?,
+    private val prewarmTarget: () -> ModelInfo?,
     private val loopbackPort: () -> Int,
     private val loopbackToken: () -> String,
     private val withLlmLease: suspend (isTargetMoe: Boolean, exposingExternalApi: Boolean, block: suspend () -> Unit) -> Unit,
@@ -77,6 +77,7 @@ internal class LlamaVisionPrewarmCoordinator(
         isImageMode: Boolean = false,
     ) {
         if (isDestroyed() || !isNativeLoaded() || isNativeCallTimedOut()) return
+        val expected = prewarmTarget() ?: return
         if (isImageStackActiveOrResident()) {
             logDebug("Vision mmproj prewarm skipped ($reason): image stack active or resident")
             return
@@ -105,7 +106,10 @@ internal class LlamaVisionPrewarmCoordinator(
             logDebug("Vision mmproj prewarm skipped ($reason): in_flight")
             return
         }
-        val expectedModelId = loadedModelId()
+        // A lazy switch can leave the last model and server resident. Neither
+        // an old id nor a reused loopback port is enough to authorize prewarm.
+        fun stillCurrent() = isEngineReady() && prewarmTarget() === expected &&
+            loopbackPort() == port && loopbackToken() == token
         val job = scope.launch(start = CoroutineStart.LAZY) {
             val startMs = System.currentTimeMillis()
             try {
@@ -116,12 +120,15 @@ internal class LlamaVisionPrewarmCoordinator(
                     logDebug("Vision mmproj prewarm ($reason) skipped: image stack active or resident")
                     return@launch
                 }
+                if (!stillCurrent()) return@launch
                 withLlmLease(isLoadedModelMoe(), isLocalApiUserExposed()) {
+                    if (!stillCurrent()) return@withLlmLease
                     syncVisionTokenLimits()
+                    if (!stillCurrent()) return@withLlmLease
                     val result = prewarmRequest(port, token)
                     val wallMs = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
                     if (result?.isReady == true &&
-                        loadedModelId() == expectedModelId &&
+                        stillCurrent() &&
                         hasDeferredVisionOnServer()
                     ) {
                         markVisionLoadedOnServer()

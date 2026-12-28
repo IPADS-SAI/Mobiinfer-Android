@@ -177,7 +177,8 @@ class MainActivity : AppCompatActivity() {
             onRestorePendingDraft = { clearImageRequest ->
                 modelSessionCoordinator.restorePendingDraft(clearImageRequest)
             },
-            onDownloadCompleted = { modelId -> loadModelThenSend(modelId) },
+            onDownloadCompleted = { model -> modelSessionCoordinator.loadModelThenSend(model.id, downloaded = model) },
+            currentConversationToken = { conversationLoadToken },
             onFocusInput = { etInput.requestFocus() },
             selectedModelId = { LlamaEngine.getSelectedModel(applicationContext).id },
         )
@@ -222,14 +223,14 @@ class MainActivity : AppCompatActivity() {
                 val selected = LlamaEngine.getSelectedModel(applicationContext)
                 when {
                     selected.isImage || selected.isTts -> false
-                    isModelReady && loadedModelId == selected.id && ::engine.isInitialized ->
+                    isModelReady && LlamaEngine.hasLoadedWeights(selected) && ::engine.isInitialized ->
                         engine.isVisionSupported
                     else -> null
                 }
             },
             isVideoSupported = {
                 val selected = LlamaEngine.getSelectedModel(applicationContext)
-                if (isModelReady && loadedModelId == selected.id && ::engine.isInitialized) {
+                if (isModelReady && LlamaEngine.hasLoadedWeights(selected) && ::engine.isInitialized) {
                     selected.supportsVideo && engine.isVideoUnderstandingSupported
                 } else {
                     selected.supportsVideo
@@ -440,6 +441,14 @@ class MainActivity : AppCompatActivity() {
         ChatModelSessionCoordinator(
             activity = this,
             historyReplay = conversationDrawerController.historyReplay,
+            hasNewDraft = {
+                MainActivityLifecycleGuard.hasNewDraft(
+                    text = etInput.text,
+                    imageStaged = currentImageStage() !is ImageAttachmentStage.Empty,
+                    documentAttached = hasAttachedDocument(),
+                    documentExtracting = isDocumentExtracting(),
+                )
+            },
             etInput = etInput,
             messages = messages,
             chatAdapter = chatAdapter,
@@ -1703,7 +1712,7 @@ class MainActivity : AppCompatActivity() {
         if (!isModelReady || !::engine.isInitialized || isBusy() || isVideoProcessingActive() || isImageMode()) {
             return
         }
-        val selected = LlamaEngine.resolveLoadedOrSelectedModel(applicationContext)
+        val selected = LlamaEngine.visionPrewarmTarget(applicationContext) ?: return
         if (!isSelectedModelVisionAvailable(selected)) {
             return
         }
@@ -1758,7 +1767,7 @@ class MainActivity : AppCompatActivity() {
         model: ModelInfo = LlamaEngine.getSelectedModel(applicationContext)
     ): Boolean {
         if (model.isImage || model.isTts) return false
-        if (isModelReady && loadedModelId == model.id && ::engine.isInitialized) {
+        if (isModelReady && LlamaEngine.hasLoadedWeights(model) && ::engine.isInitialized) {
             return engine.isVisionSupported
         }
         return LlamaEngine.hasVisionSupport(applicationContext, model)
@@ -1934,12 +1943,14 @@ class MainActivity : AppCompatActivity() {
                 return
             }
             is ComposerSendAction.SendImageGeneration -> {
+                if (!selected.checkActivation(this)) return
                 if (!imageToolCoordinator.checkImageActivation()) return
                 clearStagedImage()
                 imageToolCoordinator.beginImageGeneration(action.prompt)
                 return
             }
             is ComposerSendAction.SendStagedImage -> {
+                if (!selected.checkActivation(this)) return
                 val consumed = imageAttachmentCoordinator.consumeForSend() ?: return
                 val effectiveDoc = currentDoc?.refitToContext(
                     LlamaEngine.getContextSize(applicationContext),
@@ -1962,6 +1973,7 @@ class MainActivity : AppCompatActivity() {
                 return
             }
             is ComposerSendAction.SendTextOrDocument -> {
+                if (!selected.checkActivation(this)) return
                 val effectiveDoc = currentDoc?.refitToContext(
                     LlamaEngine.getContextSize(applicationContext),
                     LlamaEngine.getMaxContextSize(applicationContext)
@@ -2106,8 +2118,8 @@ class MainActivity : AppCompatActivity() {
         // The generate_image toggle changes the system prompt, which is only
         // read when a model is loaded: drop the resident model so the next
         // request picks the new prompt up.
-        if (!isGenerationActive() && isModelReady && loadedModelId != null &&
-            loadedModelId == LlamaEngine.getSelectedModel(applicationContext).id
+        if (!isGenerationActive() && isModelReady &&
+            LlamaEngine.hasLoadedWeights(LlamaEngine.getSelectedModel(applicationContext))
         ) {
             val appliedTool = if (modelSessionCoordinatorDelegate.isInitialized()) {
                 modelSessionCoordinator.lastSystemPromptHadImageTool
@@ -2197,8 +2209,8 @@ class MainActivity : AppCompatActivity() {
                     }
                     if (isDestroyed || isFinishing) return@launch
                     val current = LlamaEngine.getSelectedModel(applicationContext)
-                    if (current.id != selected.id) return@launch
-                    val effectiveVision = if (isModelReady && loadedModelId == current.id && ::engine.isInitialized) {
+                    if (!RuntimeModelCompatibility.sameWeights(current, selected)) return@launch
+                    val effectiveVision = if (isModelReady && LlamaEngine.hasLoadedWeights(current) && ::engine.isInitialized) {
                         engine.isVisionSupported
                     } else {
                         hasDiskVision
