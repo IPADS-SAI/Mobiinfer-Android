@@ -341,6 +341,14 @@ static uint32_t ggml_backend_hexagon_get_int_hmx_config(ggml_backend_reg_t reg) 
     return opt_int_hmx.snapshot_id();
 }
 
+// A grouped device can have the same name as a standalone HTP. Its routed
+// projections cannot use INT HMX. Inspect the immutable registration data
+// so querying snapshot compatibility never opens a new DSP session.
+static uint32_t ggml_backend_hexagon_get_mdev_count(ggml_backend_dev_t dev) {
+    const auto * ctx = static_cast<const ggml_backend_hexagon_device_context *>(dev->context);
+    return 1u + (uint32_t) ctx->config.mdev_group.size();
+}
+
 // Extended buffer preparation is registered on all architectures, but requires
 // DMA64. Report the resolved setting, including any runtime opt-out.
 static bool ggml_backend_hexagon_has_dma64(ggml_backend_reg_t reg) {
@@ -1243,6 +1251,9 @@ void * ggml_backend_hexagon_get_proc_address(ggml_backend_reg_t reg, const char 
     }
     if (strcmp(name, "ggml_backend_hexagon_get_int_hmx_config") == 0) {
         return (void *) ggml_backend_hexagon_get_int_hmx_config;
+    }
+    if (strcmp(name, "ggml_backend_hexagon_get_mdev_count") == 0) {
+        return (void *) ggml_backend_hexagon_get_mdev_count;
     }
     if (strcmp(name, "ggml_backend_hexagon_has_dma64") == 0) {
         return (void *) ggml_backend_hexagon_has_dma64;

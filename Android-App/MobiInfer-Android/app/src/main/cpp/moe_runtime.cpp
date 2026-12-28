@@ -2344,6 +2344,13 @@ bool MoeRuntime::start() {
         summary.guarded_envs  = impl->env_guard.size();
         LOGi("%s", mobiinfer::format_android_effective_config(summary).c_str());
     }
+    // Slot snapshots may contain both contexts. Resolve their final placement
+    // after backend fallback and before the worker starts changing MoE bindings.
+    impl->kvsnap_backend_suffix = llama_kv_snapshot_store::backend_suffix(impl->server->get_llama_context());
+    const auto draft_suffix = llama_kv_snapshot_store::backend_suffix(impl->server->get_draft_context());
+    if (!draft_suffix.empty()) {
+        impl->kvsnap_backend_suffix.append("|draft").append(draft_suffix);
+    }
     impl->worker = std::thread([this] {
 #ifdef __ANDROID__
         pthread_setname_np(pthread_self(), "mobiinfer-infer");

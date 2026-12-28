@@ -254,9 +254,10 @@ The corresponding Android debug properties are `debug.mobiinfer.int_hmx`,
 before starting the app and restart the process after changing them. The
 backend reads the settings once. Disk KV snapshots created with integer
 prefill are separated by the resolved mode, expert scope, transform, batch
-size, microbatch size and placement of transformer layers on HTP. Models
-with no layers assigned to HTP keep their original snapshot keys, as do
-all models when integer prefill is disabled.
+size, microbatch size and placement of transformer layers on HTP. The key
+also accounts for grouped HTP devices and the actual quantized weights on
+HTP when using tensor overrides such as `-ot` or `--cpu-moe`. CPU-only
+models and runs with integer prefill disabled keep their original keys.
 
 The DSP expands `IQ2_NL_G16`, `IQ3_NL_G16`, `IQ4_NL`, `IQ5_NL_G16`, `Q4_0`
 and `Q8_0` tiles directly to signed bytes in VTCM. It quantizes activations

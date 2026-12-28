@@ -1,8 +1,6 @@
 #include "server-context-impl.h"
 
-#include "ggml-backend.h"
 #include "log.h"
-#include "src/llama-ext.h"
 
 #include <algorithm>
 #include <cinttypes>
@@ -67,37 +65,6 @@ bool server_context_impl::is_kv_snapshot_active() const {
     return acquire_active_kv_snapshot_store() != nullptr;
 }
 
-std::string server_context::kv_snapshot_backend_suffix(const llama_context * ctx) {
-    // Android may restore environment variables after registration. Query the
-    // immutable backend configuration that actually controls prefill.
-    auto * reg = ggml_backend_reg_by_name("HTP");
-    if (!reg || !ctx) {
-        return {};
-    }
-    using get_config_fn = uint32_t (*)(ggml_backend_reg_t);
-    auto get_config = reinterpret_cast<get_config_fn>(
-            ggml_backend_reg_get_proc_address(reg, "ggml_backend_hexagon_get_int_hmx_config"));
-    const uint32_t id = get_config ? get_config(reg) : 0;
-    if (!id) {
-        return {};
-    }
-    // Registration alone says nothing about placement. CPU-only contexts
-    // (including -ngl 0) and other backends keep their original key. Record
-    // which transformer layers can use INT so partial offloads are distinct.
-    const auto * model = llama_get_model(ctx);
-    std::string placement;
-    for (int i = 0; i < llama_model_n_layer(model); ++i) {
-        auto * dev = llama_model_get_layer_device(model, i);
-        placement += dev && ggml_backend_dev_backend_reg(dev) == reg ? '1' : '0';
-    }
-    if (placement.find('1') == std::string::npos) {
-        return {};
-    }
-    // The number of rows in a graph determines whether it crosses the INT threshold.
-    return "|int-hmx-v2=" + std::to_string(id) + "," + std::to_string(llama_n_batch(ctx)) +
-           "," + std::to_string(llama_n_ubatch(ctx)) + "," + placement;
-}
-
 llama_kv_snapshot_context_spec server_context_impl::build_kv_snapshot_spec() const {
     std::string model_id = params_base.model.path +
         (params_base.kv_paged ? "|paged=1" : "|paged=0");
@@ -114,7 +81,6 @@ llama_kv_snapshot_context_spec server_context_impl::build_kv_snapshot_spec() con
             }
         }
     }
-    model_id += server_context::kv_snapshot_backend_suffix(ctx_tgt);
     return llama_kv_snapshot_store::make_spec(
         ctx_tgt, model_id, params_base.cache_type_k, params_base.cache_type_v);
 }
@@ -132,7 +98,6 @@ llama_kv_snapshot_context_spec server_context_impl::build_kv_snapshot_draft_spec
         "|all_swa=" + std::to_string(dft_all_swa) +
         "|sink=" + std::to_string(dft_swa_sink) +
         (dft_swa_full ? "|swa_full=1" : "|swa_full=0");
-    model_id += server_context::kv_snapshot_backend_suffix(ctx_dft.get());
     return llama_kv_snapshot_store::make_spec(
         ctx_dft.get(), model_id,
         dft_type_k,

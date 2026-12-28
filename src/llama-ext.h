@@ -87,10 +87,6 @@ LLAMA_API int32_t llama_model_n_devices(const struct llama_model * model);
 
 LLAMA_API ggml_backend_dev_t llama_model_get_device(const struct llama_model * model, int i);
 
-// Device assigned to a repeating layer at load time, or nullptr if unavailable.
-// The model's list of candidate devices may include unused backends.
-LLAMA_API ggml_backend_dev_t llama_model_get_layer_device(const struct llama_model * model, int i);
-
 LLAMA_API llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * ctx);
 
 //

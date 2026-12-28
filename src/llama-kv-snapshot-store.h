@@ -104,6 +104,10 @@ public:
             ggml_type             type_k,
             ggml_type             type_v);
 
+    // Shared by make_spec for target and draft and Android's prompt lookup.
+    // An empty result keeps the original snapshot namespace.
+    static std::string backend_suffix(const llama_context * ctx);
+
     // Compute a 64-hex-char SHA-256 digest of the context compatibility spec.
     static std::string compute_spec_hash(const llama_kv_snapshot_context_spec & spec);
 
