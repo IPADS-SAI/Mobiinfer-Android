@@ -36,6 +36,15 @@ inline float clamp_fp16_range(float x) {
     return std::min(k_fp16_max_finite, std::max(-k_fp16_max_finite, x));
 }
 
+inline uint64_t hash_cell_span(const std::vector<int32_t> & cells, int32_t i0, int32_t i1) {
+    uint64_t h = 14695981039346656037ULL;
+    for (int32_t i = i0; i < i1; ++i) {
+        h ^= (uint64_t) (uint32_t) cells[(size_t) i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
 } // namespace
 
 llama_kv_block_index::llama_kv_block_index(const llama_kv_block_index_config & cfg) {
@@ -79,6 +88,7 @@ void llama_kv_block_index::reset() {
     blk_max_f32_.clear();
     blk_mean_f32_.clear();
     blk_cell0_.clear();
+    blk_cells_hash_.clear();
     blk_max_pos_.clear();
 
     open_count_   = 0;
@@ -109,6 +119,8 @@ void llama_kv_block_index::reset() {
     cached_w_loc_       = 0;
     sink_cell0_         = -1;
     sink_cell_last_     = -1;
+    sink_cells_hash_    = 0;
+    cached_has_shift_   = false;
     synced_cells_.clear();
     sink_min_.clear();
     sink_max_.clear();
@@ -129,8 +141,9 @@ size_t llama_kv_block_index::memory_bytes() const {
     bytes += blk_min_f32_.size()  * sizeof(float);
     bytes += blk_max_f32_.size()  * sizeof(float);
     bytes += blk_mean_f32_.size() * sizeof(float);
-    bytes += blk_cell0_.size()    * sizeof(int32_t);
-    bytes += blk_max_pos_.size()  * sizeof(llama_pos);
+    bytes += blk_cell0_.size()      * sizeof(int32_t);
+    bytes += blk_cells_hash_.size() * sizeof(uint64_t);
+    bytes += blk_max_pos_.size()    * sizeof(llama_pos);
     bytes += (open_min_.size() + open_max_.size() + open_sum_.size() + open_mean_.size()) * sizeof(float);
     bytes += open_tokens_k_.size() * sizeof(float);
     bytes += token_cells_.size()  * sizeof(int32_t);
@@ -443,6 +456,7 @@ void llama_kv_block_index::commit_open_block(int32_t first_cell, llama_pos max_p
     }
 
     blk_cell0_.push_back(first_cell);
+    blk_cells_hash_.push_back(0ULL);
     blk_max_pos_.push_back(max_pos);
     n_full_blocks_ += 1;
 
@@ -465,6 +479,7 @@ void llama_kv_block_index::shrink_full_blocks(int32_t new_n_full) {
         blk_mean_f32_.resize(sz);
     }
     blk_cell0_.resize((size_t) keep);
+    blk_cells_hash_.resize((size_t) keep);
     blk_max_pos_.resize((size_t) keep);
     n_full_blocks_ = keep;
 }
@@ -667,25 +682,29 @@ bool llama_kv_block_index::sync_from_kv_cache(
     last_rebuilt_blks_ = 0;
 
     const int32_t N = (int32_t) cells_in.size();
-    if (tgt_kv == nullptr || n_k_dim_ <= 0 || cfg_.block_size <= 0 ||
+    if (tgt_kv == nullptr || seq_id < 0 || n_k_dim_ <= 0 || cfg_.block_size <= 0 ||
         kv_stream_off < 0 || k_sink < 0 || w_loc < 0 || N <= k_sink + w_loc) {
+        reset();
         return false;
     }
 
     ggml_tensor * k_raw = tgt_kv->get_k_raw(tgt_lid);
     if (k_raw == nullptr || k_raw->ne[0] != n_k_dim_ || k_raw->ne[1] <= 0 || k_raw->nb[1] == 0 ||
         (k_raw->ne[2] > 1 && k_raw->nb[2] != k_raw->nb[1] * (size_t) k_raw->ne[1])) {
+        reset();
         return false;
     }
     const auto * k_traits = ggml_get_type_traits(k_raw->type);
     if (k_raw->type != GGML_TYPE_F16 && k_raw->type != GGML_TYPE_F32 &&
         (k_traits == nullptr || k_traits->to_float == nullptr)) {
+        reset();
         return false;
     }
 
     const int64_t k_raw_total_rows = k_raw->ne[1] * std::max<int64_t>(1, k_raw->ne[2]);
     for (int32_t c : cells_in) {
         if (c < 0 || (int64_t) kv_stream_off + (int64_t) c >= k_raw_total_rows) {
+            reset();
             return false;
         }
     }
@@ -693,20 +712,26 @@ bool llama_kv_block_index::sync_from_kv_cache(
     const int32_t rot_n = tgt_kv->get_attn_rot_k_n();
     cfg_.attn_rot_k_n   = is_valid_rot_n(cfg_.n_hd, rot_n) ? rot_n : 0;
 
-    const size_t   row_nb    = k_raw->nb[1];
-    const int32_t  k_blk     = cfg_.block_size;
-    const int32_t  mid_lo    = k_sink;
-    const int32_t  mid_hi    = N - w_loc;
-    const int32_t  mid_len   = mid_hi - mid_lo;
-    const int32_t  n_full    = mid_len / k_blk;
-    const int32_t  tail_len  = mid_len % k_blk;
-    const int32_t  loc_lo    = std::max<int32_t>(0, N - k_blk);
-    const uint64_t kv_gen    = tgt_kv->get_storage_gen();
-    const uint64_t clear_gen = tgt_kv->clear_generation();
+    const size_t   row_nb            = k_raw->nb[1];
+    const int32_t  k_blk             = cfg_.block_size;
+    const int32_t  mid_lo            = k_sink;
+    const int32_t  mid_hi            = N - w_loc;
+    const int32_t  mid_len           = mid_hi - mid_lo;
+    const int32_t  n_full            = mid_len / k_blk;
+    const int32_t  tail_len          = mid_len % k_blk;
+    const int32_t  loc_lo            = std::max<int32_t>(0, N - k_blk);
+    const uint64_t kv_gen            = tgt_kv->get_storage_gen();
+    const uint64_t clear_gen         = tgt_kv->clear_generation();
+    const bool     has_pending_shift = tgt_kv->get_has_shift();
+    const uint64_t cur_sink_hash     = (k_sink > 0) ? hash_cell_span(cells_in, 0, k_sink) : 0ULL;
 
     // Check warm reuse & partial-prefix retention using llama_kv_cache's edit_gen ring.
+    // Pending (or previously observed pending) K-shift forces a full rebuild because
+    // k_raw will be RoPE-shifted in-place during deferred llama_kv_cache::update().
     const bool base_match =
             synced_mode_ &&
+            !has_pending_shift &&
+            !cached_has_shift_ &&
             tgt_kv_ == tgt_kv &&
             k_type_ == k_raw->type &&
             seq_id_ == seq_id &&
@@ -716,7 +741,9 @@ bool llama_kv_block_index::sync_from_kv_cache(
             stream_off_ == kv_stream_off &&
             cached_n_sink_ == k_sink &&
             cached_w_loc_ == w_loc &&
-            (k_sink == 0 || (sink_cell0_ == cells_in[0] && sink_cell_last_ == cells_in[(size_t) (k_sink - 1)]));
+            (k_sink == 0 || (sink_cell0_ == cells_in[0] &&
+                             sink_cell_last_ == cells_in[(size_t) (k_sink - 1)] &&
+                             sink_cells_hash_ == cur_sink_hash));
 
     const bool sink_clean =
             base_match &&
@@ -735,7 +762,9 @@ bool llama_kv_block_index::sync_from_kv_cache(
             --keep_full;
         }
         for (int32_t b = 0; b < keep_full; ++b) {
-            if (cells_in[(size_t) (mid_lo + b * k_blk)] != blk_cell0_[(size_t) b]) {
+            const int32_t p0 = mid_lo + b * k_blk;
+            if (cells_in[(size_t) p0] != blk_cell0_[(size_t) b] ||
+                hash_cell_span(cells_in, p0, p0 + k_blk) != blk_cells_hash_[(size_t) b]) {
                 keep_full = b;
                 break;
             }
@@ -869,6 +898,7 @@ bool llama_kv_block_index::sync_from_kv_cache(
             blk_mean_f32_.resize(new_sz);
         }
         blk_cell0_.resize((size_t) n_full);
+        blk_cells_hash_.resize((size_t) n_full);
         blk_max_pos_.resize((size_t) n_full);
 
         for (int32_t b = b_start; b < n_full; ++b) {
@@ -888,8 +918,9 @@ bool llama_kv_block_index::sync_from_kv_cache(
                                         blk_max_f32_.data()  + base,
                                         blk_mean_f32_.data() + base);
             }
-            blk_cell0_[(size_t) b]   = cells_in[(size_t) p0];
-            blk_max_pos_[(size_t) b] = range_max_pos(p0, p0 + k_blk);
+            blk_cell0_[(size_t) b]      = cells_in[(size_t) p0];
+            blk_cells_hash_[(size_t) b] = hash_cell_span(cells_in, p0, p0 + k_blk);
+            blk_max_pos_[(size_t) b]    = range_max_pos(p0, p0 + k_blk);
             last_rebuilt_blks_ += 1;
         }
         n_full_blocks_ = n_full;
@@ -960,6 +991,8 @@ bool llama_kv_block_index::sync_from_kv_cache(
     cached_w_loc_      = w_loc;
     sink_cell0_        = (k_sink > 0) ? cells_in[0] : -1;
     sink_cell_last_    = (k_sink > 0) ? cells_in[(size_t) (k_sink - 1)] : -1;
+    sink_cells_hash_   = cur_sink_hash;
+    cached_has_shift_  = has_pending_shift;
     synced_cells_      = cells_in;
     last_warm_hit_     = warm_hit;
     return true;
@@ -1233,11 +1266,31 @@ bool llama_kv_block_index::select_top_blocks(
             return false;
         }
 
-        const int32_t n_need_sort = std::min<int32_t>(n_eval, (k_mid + k_blk - 1) / k_blk + 1);
-        std::vector<int32_t> order((size_t) n_eval);
+        // Filter candidate blocks to those with non-empty overlap with [mid_lo, mid_hi)
+        // BEFORE partial_sort so callers requesting k_sink > cached_n_sink_ or
+        // k_local > cached_w_loc_ never waste top-K slots on clipped-out blocks.
+        std::vector<int32_t> order;
+        order.reserve((size_t) n_eval);
         for (int32_t b = 0; b < n_eval; ++b) {
-            order[(size_t) b] = b;
+            const int32_t p0 = cached_n_sink_ + b * k_blk;
+            const int32_t p1 = std::min<int32_t>(N - cached_w_loc_, p0 + k_blk);
+            const int32_t s0 = std::max<int32_t>(p0, mid_lo);
+            const int32_t s1 = std::min<int32_t>(p1, mid_hi);
+            if (s1 > s0) {
+                order.push_back(b);
+            }
         }
+        if (order.empty()) {
+            out_slots.reserve((size_t) (eff_sink + eff_local));
+            out_slots.insert(out_slots.end(), cells.begin(), cells.begin() + eff_sink);
+            out_slots.insert(out_slots.end(), cells.end() - eff_local, cells.end());
+            return true;
+        }
+
+        // +2 accounts for partial boundary clipping at both mid_lo and mid_hi.
+        const int32_t n_need_sort = std::min<int32_t>(
+                (int32_t) order.size(),
+                (k_mid + k_blk - 1) / k_blk + 2);
         std::partial_sort(
                 order.begin(), order.begin() + n_need_sort, order.end(),
                 [&](int32_t a, int32_t b) {
@@ -1247,7 +1300,12 @@ bool llama_kv_block_index::select_top_blocks(
                     return a > b; // deterministic recency tie-break
                 });
 
-        std::vector<std::pair<int32_t, int32_t>> chosen;
+        struct picked_synced_span {
+            int32_t blk;
+            int32_t s0;
+            int32_t len;
+        };
+        std::vector<picked_synced_span> chosen;
         chosen.reserve((size_t) n_need_sort);
         int32_t mid_taken = 0;
         for (int32_t i = 0; i < n_need_sort && mid_taken < k_mid; ++i) {
@@ -1258,23 +1316,21 @@ bool llama_kv_block_index::select_top_blocks(
             const int32_t s1 = std::min<int32_t>(p1, mid_hi);
             const int32_t avail = std::min<int32_t>(std::max<int32_t>(0, s1 - s0), k_mid - mid_taken);
             if (avail > 0) {
-                chosen.emplace_back(b, avail);
+                chosen.push_back({ b, s0, avail });
                 mid_taken += avail;
             }
         }
         std::sort(chosen.begin(), chosen.end(),
-                  [](const std::pair<int32_t, int32_t> & a, const std::pair<int32_t, int32_t> & b) {
-                      return a.first < b.first;
+                  [](const picked_synced_span & a, const picked_synced_span & b) {
+                      return a.blk < b.blk;
                   });
 
         out_slots.reserve((size_t) (eff_sink + mid_taken + eff_local));
         out_slots.insert(out_slots.end(), cells.begin(), cells.begin() + eff_sink);
         for (const auto & item : chosen) {
-            const int32_t b  = item.first;
-            const int32_t p0 = std::max<int32_t>(cached_n_sink_ + b * k_blk, mid_lo);
-            out_slots.insert(out_slots.end(), cells.begin() + p0, cells.begin() + p0 + item.second);
+            out_slots.insert(out_slots.end(), cells.begin() + item.s0, cells.begin() + item.s0 + item.len);
             if (out_selected_blocks != nullptr) {
-                out_selected_blocks->push_back(b);
+                out_selected_blocks->push_back(item.blk);
             }
         }
         out_slots.insert(out_slots.end(), cells.end() - eff_local, cells.end());

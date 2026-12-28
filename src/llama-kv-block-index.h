@@ -270,6 +270,7 @@ private:
     std::vector<float>       blk_mean_f32_;
 
     std::vector<int32_t>     blk_cell0_;
+    std::vector<uint64_t>    blk_cells_hash_;
     std::vector<llama_pos>   blk_max_pos_;
 
     // Open/tail partial block (< block_size tokens), always F32 for exact O(1) append.
@@ -303,6 +304,8 @@ private:
     int32_t                  cached_w_loc_       = 0;
     int32_t                  sink_cell0_         = -1;
     int32_t                  sink_cell_last_     = -1;
+    uint64_t                 sink_cells_hash_    = 0;
+    bool                     cached_has_shift_   = false;
     std::vector<int32_t>     synced_cells_;      // snapshot of cells_in for select_top_blocks()
     std::vector<float>       sink_min_;
     std::vector<float>       sink_max_;

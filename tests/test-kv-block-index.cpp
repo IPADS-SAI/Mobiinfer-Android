@@ -46,7 +46,11 @@
 #include <map>
 #include <random>
 #include <string>
+#ifdef _WIN32
+#include <process.h>
+#else
 #include <unistd.h>
+#endif
 #include <utility>
 #include <vector>
 
@@ -577,7 +581,12 @@ std::string make_tmp_path(const std::string & tag) {
     if (!dir || !*dir) {
         dir = "/tmp";
     }
-    return std::string(dir) + "/test_kv_block_index_" + std::to_string((long) getpid()) + "_" + tag + ".gguf";
+#ifdef _WIN32
+    const long pid = (long) _getpid();
+#else
+    const long pid = (long) getpid();
+#endif
+    return std::string(dir) + "/test_kv_block_index_" + std::to_string(pid) + "_" + tag + ".gguf";
 }
 
 std::vector<ggml_backend_dev_t> cpu_only_devs() {
@@ -1253,7 +1262,285 @@ void test_dspine_quest_hadamard_rotated_q8_kv() {
     std::printf("[PASS] test_dspine_quest_hadamard_rotated_q8_kv\n");
 }
 
-// ── Test 6: 128K-Context Latency & Memory Footprint Microbench ───────────────
+// ── Test 6: SIMD Tail Parity for Non-Multiple-of-4/8 Head Dims ───────────────
+
+void test_simd_unaligned_head_dim_parity() {
+    const int32_t dims[] = { 1, 3, 5, 7, 13, 15, 37, 63, 129 };
+    for (int32_t n_hd : dims) {
+        const auto q    = make_rand((size_t) n_hd, (uint32_t) (9000 + n_hd), 1.3f);
+        const auto a    = make_rand((size_t) n_hd, (uint32_t) (9100 + n_hd), 1.5f);
+        const auto b    = make_rand((size_t) n_hd, (uint32_t) (9200 + n_hd), 1.5f);
+        std::vector<float>       k_min((size_t) n_hd), k_max((size_t) n_hd), k_mean((size_t) n_hd);
+        std::vector<ggml_fp16_t> k_min_h((size_t) n_hd), k_max_h((size_t) n_hd), k_mean_h((size_t) n_hd);
+        for (int32_t d = 0; d < n_hd; ++d) {
+            k_min[(size_t) d]    = std::min(a[(size_t) d], b[(size_t) d]);
+            k_max[(size_t) d]    = std::max(a[(size_t) d], b[(size_t) d]);
+            k_mean[(size_t) d]   = 0.5f * (a[(size_t) d] + b[(size_t) d]);
+            k_min_h[(size_t) d]  = llama_kv_block_index::fp32_to_fp16_floor(k_min[(size_t) d]);
+            k_max_h[(size_t) d]  = llama_kv_block_index::fp32_to_fp16_ceil(k_max[(size_t) d]);
+            k_mean_h[(size_t) d] = ggml_fp32_to_fp16(k_mean[(size_t) d]);
+        }
+
+        double ref_q_f32 = 0.0, ref_m_f32 = 0.0;
+        double ref_q_f16 = 0.0, ref_m_f16 = 0.0;
+        for (int32_t d = 0; d < n_hd; ++d) {
+            const double qd = (double) q[(size_t) d];
+            ref_q_f32 += std::max(qd * (double) k_min[(size_t) d], qd * (double) k_max[(size_t) d]);
+            ref_m_f32 += qd * (double) k_mean[(size_t) d];
+            ref_q_f16 += std::max(qd * (double) ggml_fp16_to_fp32(k_min_h[(size_t) d]),
+                                  qd * (double) ggml_fp16_to_fp32(k_max_h[(size_t) d]));
+            ref_m_f16 += qd * (double) ggml_fp16_to_fp32(k_mean_h[(size_t) d]);
+        }
+
+        const float got_q_f32 = llama_kv_block_index::score_quest_f32(q.data(), k_min.data(), k_max.data(), n_hd);
+        const float got_m_f32 = llama_kv_block_index::score_mean_f32(q.data(), k_mean.data(), n_hd);
+        const float got_q_f16 = llama_kv_block_index::score_quest_f16(q.data(), k_min_h.data(), k_max_h.data(), n_hd);
+        const float got_m_f16 = llama_kv_block_index::score_mean_f16(q.data(), k_mean_h.data(), n_hd);
+
+        CHECK(std::fabs(got_q_f32 - (float) ref_q_f32) < 1e-4f * (1.0f + std::fabs((float) ref_q_f32)));
+        CHECK(std::fabs(got_m_f32 - (float) ref_m_f32) < 1e-4f * (1.0f + std::fabs((float) ref_m_f32)));
+        CHECK(std::fabs(got_q_f16 - (float) ref_q_f16) < 1e-4f * (1.0f + std::fabs((float) ref_q_f16)));
+        CHECK(std::fabs(got_m_f16 - (float) ref_m_f16) < 1e-4f * (1.0f + std::fabs((float) ref_m_f16)));
+    }
+    std::printf("[PASS] test_simd_unaligned_head_dim_parity\n");
+}
+
+// ── Test 7: KV-Cache Shift/Copy/Keep/Clear/Overflow/Shrink/Hash & Synced Clip
+
+void test_kv_cache_edge_invalidation_and_synced_clip() {
+    const std::string tgt_path = make_tmp_path("tgt_edge_inv");
+    write_minicpm5_target_gguf(tgt_path, GGML_TYPE_F32, 9501);
+
+    auto devs = cpu_only_devs();
+    llama_model_params mp = llama_model_default_params();
+    mp.devices = devs.data();
+    llama_model * model_tgt = llama_model_load_from_file(tgt_path.c_str(), mp);
+    CHECK(model_tgt != nullptr);
+
+    // Multi-sequence non-unified KV cache (n_seq_max = 2) exercises cross-stream seq_cp -> apply_stream_copies!
+    llama_context_params cp = llama_context_default_params();
+    cp.n_ctx           = 1024;
+    cp.n_batch         = 64;
+    cp.n_seq_max       = 2;
+    cp.kv_unified      = false;
+    cp.n_threads       = 2;
+    cp.n_threads_batch = 2;
+    cp.type_k          = GGML_TYPE_F32;
+    cp.type_v          = GGML_TYPE_F32;
+    llama_context * ctx = llama_init_from_model(model_tgt, cp);
+    CHECK(ctx != nullptr);
+
+    llama_memory_t mem = llama_get_memory(ctx);
+    const auto * kv = dynamic_cast<const llama_kv_cache *>(ctx->get_memory());
+    CHECK(kv != nullptr);
+    CHECK(kv->get_can_shift());
+
+    llama_kv_block_index_config cfg;
+    cfg.block_size = 64;
+    cfg.n_head_kv  = kNHeadKv;
+    cfg.n_hd       = kNHd;
+    cfg.dtype      = LLAMA_KV_BLOCK_DTYPE_F32;
+    cfg.score_mode = LLAMA_KV_BLOCK_SCORE_QUEST;
+    cfg.agg_mode   = LLAMA_KV_BLOCK_AGG_SUM;
+    llama_kv_block_index qidx(cfg);
+
+    // 1. Decode 512 tokens: sink=64 [0..63], 6 full mid blocks [64..447], local=64 [448..511]
+    decode_tokens(ctx, 0, 512);
+    std::vector<int32_t> cells;
+    kv->get_seq_cells(0, cells);
+    CHECK(cells.size() == 512);
+
+    // Plant huge positive values in blocks 0 [64..127] and 5 [384..447], moderate in block 2 [192..255],
+    // small elsewhere, to test synced_mode_ select_top_blocks() boundary clipping (P1-2)!
+    const std::vector<float> k_huge(kNHeadKv * kNHd, 10.0f);
+    const std::vector<float> k_mid_hi(kNHeadKv * kNHd, 3.0f);
+    const std::vector<float> k_small(kNHeadKv * kNHd, 0.1f);
+    for (int32_t c = 0; c < 512; ++c) {
+        if ((c >= 64 && c < 128) || (c >= 384 && c < 448)) {
+            write_k_cell_f32(kv, 5, c, k_huge);
+        } else if (c >= 192 && c < 256) {
+            write_k_cell_f32(kv, 5, c, k_mid_hi);
+        } else {
+            write_k_cell_f32(kv, 5, c, k_small);
+        }
+    }
+
+    CHECK(qidx.sync_from_kv_cache(kv, 5, 0, 0, cells, /*k_sink=*/ 64, /*w_loc=*/ 64, 511));
+    CHECK(!qidx.last_sync_was_warm_hit());
+    CHECK(qidx.n_full_blocks() == 6);
+
+    // P1-2: Request k_sink = 140 (> cached_n_sink_ = 64) and k_local = 140 (> cached_w_loc_ = 64),
+    // which completely clip out the two highest-scoring blocks (0 and 5) and partially clip blocks 1 & 4!
+    // select_top_blocks MUST still fill the full k_mid = 128 budget without underfilling.
+    const std::vector<float> q_ones(kNHeadKv * kNHd, 1.0f);
+    std::vector<int32_t> out_slots, sel_blks;
+    CHECK(qidx.select_top_blocks(q_ones.data(), kNHeadKv, 0, /*k_sink=*/ 140, /*k_local=*/ 140, /*k_mid=*/ 128,
+                                 out_slots, /*q_already_rotated=*/ false, &sel_blks));
+    CHECK(out_slots.size() == 140u + 128u + 140u);
+    for (size_t i = 1; i < out_slots.size(); ++i) {
+        CHECK(out_slots[i] > out_slots[i - 1]);
+    }
+    // Block 2 (the highest-scoring non-clipped block) MUST be included!
+    CHECK(std::find(sel_blks.begin(), sel_blks.end(), 2) != sel_blks.end());
+    // Completely clipped-out blocks 0 and 5 MUST NOT appear!
+    CHECK(std::find(sel_blks.begin(), sel_blks.end(), 0) == sel_blks.end());
+    CHECK(std::find(sel_blks.begin(), sel_blks.end(), 5) == sel_blks.end());
+
+    // 2. P1-4: Intra-block cell substitution (same blk_cell0_[b], swapped inner cell at offset +17)
+    //    MUST invalidate via blk_cells_hash_ and rebuild from block 1 onward!
+    std::vector<int32_t> cells_swapped = cells;
+    std::swap(cells_swapped[128 + 17], cells_swapped[192 + 17]); // keep blk_cell0_ identical, swap interior!
+    CHECK(qidx.sync_from_kv_cache(kv, 5, 0, 0, cells_swapped, 64, 64, 511));
+    CHECK(qidx.last_sync_rebuilt_blocks() == 5); // block 0 kept warm, blocks 1..5 rebuilt!
+
+    // Restore normal cells and verify warm hit
+    CHECK(qidx.sync_from_kv_cache(kv, 5, 0, 0, cells, 64, 64, 511));
+    CHECK(qidx.sync_from_kv_cache(kv, 5, 0, 0, cells, 64, 64, 511));
+    CHECK(qidx.last_sync_was_warm_hit());
+    CHECK(qidx.last_sync_rebuilt_blocks() == 0);
+
+    // 3. P1-1: Deferred K-shift via seq_rm + seq_add + sync BEFORE update + llama_decode (triggers update(do_shift=true))!
+    CHECK(llama_memory_seq_rm(mem, 0, 64, 128));
+    llama_memory_seq_add(mem, 0, 128, -1, -64);
+    CHECK(kv->get_has_shift()); // shift is pending (k_raw not yet rotated in-place)
+
+    kv->get_seq_cells(0, cells);
+    CHECK(cells.size() == 448);
+    // Sync while shift is pending: MUST disable warm reuse!
+    CHECK(qidx.sync_from_kv_cache(kv, 5, 0, 0, cells, 64, 64, 447));
+    CHECK(!qidx.last_sync_was_warm_hit());
+    std::vector<float> pre_mn, pre_mx, pre_me;
+    CHECK(qidx.get_block_envelope_f32(1, pre_mn, pre_mx, pre_me));
+
+    const uint64_t edit_gen_before_update = kv->get_edit_gen();
+    // Decode 1 token: llama_decode invokes llama_kv_cache::update(do_shift=true), shifting k_raw in-place!
+    decode_tokens(ctx, 448, 1);
+    CHECK(!kv->get_has_shift());
+    CHECK(kv->get_edit_gen() > edit_gen_before_update);
+    CHECK(kv->has_edit_since(edit_gen_before_update, 0, 0));
+
+    kv->get_seq_cells(0, cells);
+    CHECK(cells.size() == 449);
+    // Next sync MUST NOT reuse pre-shift cached envelopes and MUST match freshly read shifted k_raw!
+    CHECK(qidx.sync_from_kv_cache(kv, 5, 0, 0, cells, 64, 64, 448));
+    CHECK(!qidx.last_sync_was_warm_hit());
+    std::vector<float> post_mn, post_mx, post_me;
+    CHECK(qidx.get_block_envelope_f32(1, post_mn, post_mx, post_me));
+
+    llama_kv_block_index ref_after_shift(cfg);
+    CHECK(ref_after_shift.sync_from_kv_cache(kv, 5, 0, 0, cells, 64, 64, 448));
+    std::vector<float> ref_mn, ref_mx, ref_me;
+    CHECK(ref_after_shift.get_block_envelope_f32(1, ref_mn, ref_mx, ref_me));
+    for (int32_t d = 0; d < kNHeadKv * kNHd; ++d) {
+        CHECK(std::fabs(post_mn[(size_t) d] - ref_mn[(size_t) d]) < 1e-6f);
+        CHECK(std::fabs(post_mx[(size_t) d] - ref_mx[(size_t) d]) < 1e-6f);
+        CHECK(std::fabs(post_me[(size_t) d] - ref_me[(size_t) d]) < 1e-6f);
+    }
+
+    // 4. P1-1: Cross-stream seq_cp -> deferred apply_stream_copies() on decode bumps edit_gen!
+    const uint64_t gen_before_cp = kv->get_edit_gen();
+    llama_memory_seq_cp(mem, 0, 1, -1, -1);
+    CHECK(kv->get_edit_gen() > gen_before_cp);
+    const uint64_t gen_after_cp = kv->get_edit_gen();
+    // Decode 1 token on seq 1 to flush apply_stream_copies() in llama_kv_cache::update()
+    {
+        llama_batch batch = llama_batch_init(1, 0, 1);
+        batch.n_tokens     = 1;
+        batch.token[0]     = 5;
+        batch.pos[0]       = 449;
+        batch.n_seq_id[0]  = 1;
+        batch.seq_id[0][0] = 1;
+        batch.logits[0]    = 1;
+        CHECK(llama_decode(ctx, batch) == 0);
+        llama_batch_free(batch);
+    }
+    CHECK(kv->get_edit_gen() > gen_after_cp);
+    CHECK(kv->has_edit_since(gen_after_cp, 1, 0));
+
+    // 5. seq_keep() invalidation on unified KV cache (seq 0 & seq 1 share stream 0 -> rm_any_cell == true)
+    {
+        llama_context_params cp_uni = cp;
+        cp_uni.kv_unified = true;
+        llama_context * ctx_uni = llama_init_from_model(model_tgt, cp_uni);
+        CHECK(ctx_uni != nullptr);
+        llama_memory_t mem_uni = llama_get_memory(ctx_uni);
+        const auto * kv_uni = dynamic_cast<const llama_kv_cache *>(ctx_uni->get_memory());
+        CHECK(kv_uni != nullptr);
+
+        decode_tokens(ctx_uni, 0, 256);
+        llama_memory_seq_cp(mem_uni, 0, 1, -1, -1);
+        // Add 1 token exclusively to seq 1 so seq_keep(0) frees a real cell on stream 0!
+        {
+            llama_batch batch = llama_batch_init(1, 0, 1);
+            batch.n_tokens     = 1;
+            batch.token[0]     = 7;
+            batch.pos[0]       = 256;
+            batch.n_seq_id[0]  = 1;
+            batch.seq_id[0][0] = 1;
+            batch.logits[0]    = 1;
+            CHECK(llama_decode(ctx_uni, batch) == 0);
+            llama_batch_free(batch);
+        }
+        std::vector<int32_t> uni_cells;
+        kv_uni->get_seq_cells(0, uni_cells);
+        llama_kv_block_index uni_idx(cfg);
+        CHECK(uni_idx.sync_from_kv_cache(kv_uni, 5, 0, 0, uni_cells, 64, 64, 255));
+        CHECK(uni_idx.sync_from_kv_cache(kv_uni, 5, 0, 0, uni_cells, 64, 64, 255));
+        CHECK(uni_idx.last_sync_was_warm_hit());
+
+        const uint64_t gen_before_keep = kv_uni->get_edit_gen();
+        llama_memory_seq_keep(mem_uni, 0);
+        CHECK(kv_uni->get_edit_gen() > gen_before_keep);
+        CHECK(uni_idx.sync_from_kv_cache(kv_uni, 5, 0, 0, uni_cells, 64, 64, 255));
+        CHECK(!uni_idx.last_sync_was_warm_hit());
+        llama_free(ctx_uni);
+    }
+
+    // 6. >64 edit-ring overflow conservatively forces full rebuild
+    //    First sync after Step 4's apply_stream_copies() must rebuild, then second sync is warm.
+    CHECK(qidx.sync_from_kv_cache(kv, 5, 0, 0, cells, 64, 64, 448));
+    CHECK(!qidx.last_sync_was_warm_hit());
+    CHECK(qidx.sync_from_kv_cache(kv, 5, 0, 0, cells, 64, 64, 448));
+    CHECK(qidx.last_sync_was_warm_hit());
+    for (int i = 0; i < 70; ++i) {
+        decode_tokens(ctx, 449, 1);
+        CHECK(llama_memory_seq_rm(mem, 0, 449, -1));
+    }
+    CHECK(qidx.sync_from_kv_cache(kv, 5, 0, 0, cells, 64, 64, 448));
+    CHECK(!qidx.last_sync_was_warm_hit());
+
+    // 7. P1-3: seq_id < 0, shrink to < 64 tokens, clear() / 0 tokens MUST reset stale state cleanly!
+    CHECK(qidx.n_full_blocks() > 0);
+    CHECK(!qidx.sync_from_kv_cache(kv, 5, /*seq_id=*/ -1, 0, cells, 64, 64, 448));
+    CHECK(qidx.n_full_blocks() == 0 && qidx.n_blocks() == 0 && qidx.n_tokens() == 0);
+
+    // Re-populate then shrink to 32 tokens (< k_sink + w_loc)
+    CHECK(qidx.sync_from_kv_cache(kv, 5, 0, 0, cells, 64, 64, 448));
+    CHECK(qidx.n_full_blocks() > 0);
+    CHECK(llama_memory_seq_rm(mem, 0, 32, -1));
+    kv->get_seq_cells(0, cells);
+    CHECK(cells.size() == 32);
+    CHECK(!qidx.sync_from_kv_cache(kv, 5, 0, 0, cells, 64, 64, 31));
+    CHECK(qidx.n_full_blocks() == 0 && qidx.n_blocks() == 0 && qidx.n_tokens() == 0);
+
+    // Re-populate then llama_memory_clear -> 0 tokens
+    decode_tokens(ctx, 32, 320);
+    kv->get_seq_cells(0, cells);
+    CHECK(qidx.sync_from_kv_cache(kv, 5, 0, 0, cells, 64, 64, 351));
+    CHECK(qidx.n_full_blocks() > 0);
+    llama_memory_clear(mem, true);
+    kv->get_seq_cells(0, cells);
+    CHECK(cells.empty());
+    CHECK(!qidx.sync_from_kv_cache(kv, 5, 0, 0, cells, 64, 64, 0));
+    CHECK(qidx.n_full_blocks() == 0 && qidx.n_blocks() == 0 && qidx.n_tokens() == 0);
+
+    llama_free(ctx);
+    llama_model_free(model_tgt);
+    std::remove(tgt_path.c_str());
+    std::printf("[PASS] test_kv_cache_edge_invalidation_and_synced_clip\n");
+}
+
+// ── Test 8: 128K-Context Latency & Memory Footprint Microbench ───────────────
 
 void test_latency_microbench() {
     // Qwen3.5 / Qwen4 Full-Attn layer geometry at 128K context:
@@ -1330,6 +1617,8 @@ int main() {
     test_incremental_append_and_exact_rollback();
     test_dspine_quest_mode4_mode5_and_edit_gen();
     test_dspine_quest_hadamard_rotated_q8_kv();
+    test_simd_unaligned_head_dim_parity();
+    test_kv_cache_edge_invalidation_and_synced_clip();
     test_latency_microbench();
 
     llama_backend_free();
