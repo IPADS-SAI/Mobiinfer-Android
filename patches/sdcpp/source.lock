@@ -5,7 +5,7 @@
   "base_tree": "602498e78d1b02dc6cbaf634ed1fe3e4acf9b819",
   "compat_patch_count": 5,
   "compat_tree": "55d525b7ef347ac7d739548d36bcb9c8cf25e659",
-  "source_tree": "fb60f63aee7cb95f3cdf6ea72c7c0ab14461933d",
+  "source_tree": "77b8f2c7c02ec5f6f576484419eeefd9bc7ef0f2",
   "series_file": "series",
   "series_sha256": "e26e163808b9df684d62b36394ed5d4f92f100025f2a68f95702502fa34f4710",
   "patches": [
@@ -75,7 +75,7 @@
     },
     {
       "name": "101-hexagon-unsupported-revision.patch",
-      "sha256": "4b7ca726728eb4d20e96b749e3b67d16caefd73f21e154ece95ec183dbdbd4a5"
+      "sha256": "d04eba6e6d1708e21598ee99b572bddc94d7be8f8215d85c11e4842dd7a9f4be"
     }
   ],
   "features": {
