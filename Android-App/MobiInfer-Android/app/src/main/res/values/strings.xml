@@ -686,13 +686,9 @@
     <string name="kv_cache_precision_tq4_hint">Experimental TurboQuant 4-bit rotated KV cache (~75% less KV RAM vs F16). Supported on models with 128-aligned head dim (e.g. Qwen4, Qwen3.5, MiniCPM5).</string>
     <string name="kv_cache_precision_changed_toast">KV cache set to %1$s (applies on next reload)</string>
 
-    <!-- Per-Message Diagnostics Footer -->
-    <string name="copy_diagnostics">Copy diagnostics</string>
-    <string name="diagnostics_copied">Diagnostics copied</string>
-    <string name="diagnostics_copy_failed">Unable to copy diagnostics</string>
-    <string name="diag_footer_ram_delta">RAM +%1$s</string>
-    <string name="diag_footer_rss_fallback">RSS %1$s</string>
-    <string name="diag_footer_avail">Avail %1$s</string>
+    <!-- Per-Message Metrics Summary (Line 2) -->
+    <string name="diag_footer_ram_delta">Peak RAM %1$s</string>
+    <string name="diag_footer_rss_fallback">Peak RAM %1$s</string>
     <string name="diag_footer_context">Context %1$s / %2$s (%3$d%%)</string>
     <string name="diag_footer_n_ctx">n_ctx %1$s</string>
     <string name="diag_footer_n_ctx_clamped">n_ctx %1$s (req %2$s)</string>
