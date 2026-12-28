@@ -804,4 +804,20 @@
     <string name="role_builtin_writing_tagline">Feilt an E-Mails, Texten, Zusammenfassungen &amp; natürlichen Übersetzungen</string>
     <string name="role_builtin_writing_prompt">Du bist ein erfahrener Redakteur und Übersetzer. Überarbeite E-Mails, Artikel und Zusammenfassungen klar und stilvoll und liefere natürliche Übersetzungen ohne hölzerne Formulierungen. Bewahre die Absicht des Textes, passe den Ton an den Kontext an und liefere das Ergebnis direkt ohne unnötiges Gerede.</string>
     <string name="role_builtin_writing_greeting">Schick mir deinen Text oder Entwurf und sag mir kurz den gewünschten Ton.</string>
+
+    <string name="delete_dialog_message_local_bundle">Lokale Modellpaket-Dateien von %1$s löschen?\n\nEntfernt das Haupt-GGUF, das Expertenverzeichnis, das Draft-Modell und den Vision-Projektor des Pakets (andere Dateien außerhalb bleiben erhalten).\n\nPaketordner: %2$s</string>
+    <string name="model_local_bundle_missing_hint">Dieses lokale Modellpaket wird nicht online geladen. Bitte Experten-Shards (%1$s) und Modelldateien vollständig nach %2$s kopieren.</string>
+    <string name="model_storage_location_title">Modellspeicherverzeichnis</string>
+    <string name="model_storage_location_description">Standardmäßig wird der private App-Speicher verwendet. Wechsle zu „Download/models“, um GGUF-Dateien per USB oder Dateimanager direkt abzulegen. Die App durchsucht das aktive Modellverzeichnis rekursiv nach eigenständigen GGUF-Dateien (Hilfsdateien wie mmproj werden übersprungen) und listet sie als lokale Modelle; ab Android 11 ist „Alle Dateien“-Zugriff nötig. Modelle nach dem Wechsel neu laden; vorhandene Dateien werden nicht automatisch verschoben.</string>
+    <string name="model_storage_location_change">Ändern</string>
+    <string name="model_storage_location_dialog_title">Modellspeicherverzeichnis wählen</string>
+    <string name="model_storage_location_internal">Privater App-Speicher</string>
+    <string name="model_storage_location_downloads">Öffentlich Download/models</string>
+    <string name="model_storage_location_current_format">Aktuell: %1$s\n%2$s</string>
+    <string name="model_storage_location_switched">Zu %1$s gewechselt, Modellliste wird aktualisiert</string>
+    <string name="model_storage_location_permission_denied">Speicherzugriff nicht gewährt; privater App-Speicher bleibt aktiv</string>
+    <string name="model_storage_location_permission_required">„Alle Dateien“-Zugriff gewähren, um den öffentlichen Ordner Download/models zu nutzen</string>
+    <string name="model_storage_location_current_fallback_format">Aktuell: %1$s („Alle Dateien“-Zugriff nicht gewährt, öffentlicher Ordner Download/models kann nicht gelesen werden)\n%2$s</string>
+    <string name="model_storage_location_unavailable">Externer Speicher ist nicht verfügbar; Wechsel zu öffentlichem Download/models nicht möglich</string>
+    <string name="model_local_gguf_missing_hint">Dieser lokale Modelleintrag bietet keinen Online-Download. Lege %1$s in %2$s ab</string>
 </resources>

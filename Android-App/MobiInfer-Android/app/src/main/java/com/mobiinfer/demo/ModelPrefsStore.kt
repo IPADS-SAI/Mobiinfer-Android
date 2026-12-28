@@ -50,6 +50,11 @@ object ModelPrefsStore {
     const val KEY_RESIDUAL_ADAPTER_ENABLED_PREFIX = "residual_adapter_enabled_"
     const val KEY_LOCAL_API_PORT = "local_api_port"
     const val KEY_LOCAL_API_LAN_ENABLED = "local_api_lan_enabled"
+    // Where model weights live: app-private files/models (default) or the
+    // shared public Download/models directory (opt-in; needs storage access).
+    const val KEY_MODEL_STORAGE_MODE = "model_storage_mode"
+    const val MODEL_STORAGE_MODE_INTERNAL = "internal"
+    const val MODEL_STORAGE_MODE_DOWNLOADS = "downloads"
     const val KEY_IMAGE_API_PORT = "image_api_port"
     const val KEY_IMAGE_API_LAN_ENABLED = "image_api_lan_enabled"
 
@@ -163,6 +168,29 @@ object ModelPrefsStore {
 
     internal fun prefs(context: Context): SharedPreferences =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    internal fun normalizeModelStorageMode(raw: String?): String =
+        if (raw == MODEL_STORAGE_MODE_DOWNLOADS) MODEL_STORAGE_MODE_DOWNLOADS
+        else MODEL_STORAGE_MODE_INTERNAL
+
+    internal fun getModelStorageMode(preferences: SharedPreferences): String =
+        normalizeModelStorageMode(
+            preferences.getString(KEY_MODEL_STORAGE_MODE, MODEL_STORAGE_MODE_INTERNAL)
+        )
+
+    fun getModelStorageMode(context: Context): String =
+        getModelStorageMode(prefs(context))
+
+    internal fun setModelStorageMode(preferences: SharedPreferences, mode: String) {
+        preferences.edit()
+            .putString(KEY_MODEL_STORAGE_MODE, normalizeModelStorageMode(mode))
+            .putBoolean(KEY_RUNTIME_RELOAD, true)
+            .apply()
+    }
+
+    fun setModelStorageMode(context: Context, mode: String) {
+        setModelStorageMode(prefs(context), mode)
+    }
 
     internal fun isXiaomiDevice(
         manufacturer: String = Build.MANUFACTURER.orEmpty(),

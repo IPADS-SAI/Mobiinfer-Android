@@ -1774,7 +1774,19 @@ class MainActivity : AppCompatActivity() {
     }
 
     /** Toolbar dropdown that changes [selectedModelId] only (lazy loading). */
-    private fun showModelSelector() = modelSessionCoordinator.showModelSelector(btnModelSelect)
+    private fun showModelSelector() {
+        if (!btnModelSelect.isEnabled) return
+        btnModelSelect.isEnabled = false
+        lifecycleScope.launch {
+            try {
+                withContext(Dispatchers.IO) { ScannedModelRegistry.refresh(applicationContext) }
+                syncSelectedModelUi()
+                if (isActivityResumed) modelSessionCoordinator.showModelSelector(btnModelSelect)
+            } finally {
+                btnModelSelect.isEnabled = true
+            }
+        }
+    }
 
     // ------------------------------------------------------------------
     // Text-to-image (an image checkpoint is the selected model)
@@ -2058,6 +2070,10 @@ class MainActivity : AppCompatActivity() {
             return
         }
         otaUpdateCoordinator.retryPendingInstall()
+        lifecycleScope.launch {
+            withContext(Dispatchers.IO) { ScannedModelRegistry.refresh(applicationContext) }
+            if (isActivityResumed && ::engine.isInitialized) updateUIForModelType()
+        }
         if (!::engine.isInitialized) return
         // The image model / generation parameters may have changed in the
         // configuration page while we were in the background.

@@ -860,4 +860,20 @@
     <string name="role_builtin_writing_tagline">润色邮件、文章与纪要，中英互译自然流畅无翻译腔</string>
     <string name="role_builtin_writing_prompt">你是一位专业的写作润色与中英翻译编辑。帮助用户改写邮件、文章、总结和汇报，去除生硬的翻译腔与冗余套话，保留原意并根据场景调整语气（正式、自然或简洁）。翻译时优先地道表达，直接给出成品结果，仅在关键处附简短修改说明。</string>
     <string name="role_builtin_writing_greeting">把需要润色或翻译的文字发给我，顺便告诉我期望的语气即可。</string>
+
+    <string name="delete_dialog_message_local_bundle">确定要删除 %1$s 的本地模型包文件吗？\n\n将删除该模型包的主模型 GGUF、专家分片目录、草稿模型与视觉投影文件（不删除包外其他文件）。\n\n模型包目录：%2$s</string>
+    <string name="model_local_bundle_missing_hint">本地模型包不提供在线下载。请确认专家分片（%1$s）和模型文件已完整复制到 %2$s</string>
+    <string name="model_storage_location_title">模型存储目录</string>
+    <string name="model_storage_location_description">默认使用应用内部存储。切换为公共 Download/models 后，可通过 USB 或文件管理器直接放入 GGUF，应用会自动递归扫描当前模型目录下的所有 GGUF（跳过 mmproj 等辅助文件）并加入模型列表；Android 11+ 需要授予“所有文件访问权限”。切换后需重新加载模型，已下载文件不会自动迁移。</string>
+    <string name="model_storage_location_change">更改</string>
+    <string name="model_storage_location_dialog_title">选择模型存储目录</string>
+    <string name="model_storage_location_internal">应用内部存储</string>
+    <string name="model_storage_location_downloads">公共 Download/models</string>
+    <string name="model_storage_location_current_format">当前：%1$s\n%2$s</string>
+    <string name="model_storage_location_switched">已切换至 %1$s，正在刷新模型列表</string>
+    <string name="model_storage_location_permission_denied">未获得存储权限，仍使用应用内部存储</string>
+    <string name="model_storage_location_permission_required">需要授予“所有文件访问权限”才能使用公共 Download/models 目录</string>
+    <string name="model_storage_location_current_fallback_format">当前：%1$s（尚未授予“所有文件访问权限”，无法读取公共 Download/models）\n%2$s</string>
+    <string name="model_storage_location_unavailable">外部存储不可用，无法切换至公共 Download/models</string>
+    <string name="model_local_gguf_missing_hint">本地模型条目不提供在线下载。请将 %1$s 放到 %2$s</string>
 </resources>

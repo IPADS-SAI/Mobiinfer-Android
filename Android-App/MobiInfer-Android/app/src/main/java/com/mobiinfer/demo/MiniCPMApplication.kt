@@ -16,6 +16,9 @@ class MiniCPMApplication : Application() {
         super.onCreate()
         LocaleManager.applyOnAppStart(this)
         ModelPrefsStore.seedDeviceDefaults(this)
+        // Restore the last local-GGUF scan snapshot synchronously so a selected
+        // scanned model still resolves before the first async filesystem scan.
+        ScannedModelRegistry.loadCached(this)
         DebugLogBridge.install(this)
         // Persistent pipeline trail: logcat is flooded by the DSP driver while
         // an image model runs, and process deaths must not erase the evidence.

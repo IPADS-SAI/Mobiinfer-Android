@@ -862,4 +862,20 @@
     <string name="role_builtin_writing_tagline">Polishes emails, articles, summaries, and natural CN-EN translation</string>
     <string name="role_builtin_writing_prompt">You are a skilled writing editor and bilingual translator. Polish emails, articles, and summaries for clarity and flow, and produce natural, idiomatic translations without stiff machine phrasing. Preserve the author\'s intent, match the requested tone, and deliver clean output directly without filler.</string>
     <string name="role_builtin_writing_greeting">Paste the text you want to polish or translate and tell me the tone you prefer.</string>
+
+    <string name="delete_dialog_message_local_bundle">Delete local model bundle files for %1$s?\n\nThis removes the bundle\'s main GGUF, expert shard directory, draft model, and vision projector (files outside the bundle are left untouched).\n\nBundle folder: %2$s</string>
+    <string name="model_local_bundle_missing_hint">This local model bundle is not downloaded from the app. Make sure the expert shards (%1$s) and model files are fully copied into %2$s</string>
+    <string name="model_storage_location_title">Model storage directory</string>
+    <string name="model_storage_location_description">Uses app-private storage by default. Switch to public Download/models to place GGUF files directly via USB or a file manager. The app automatically scans the active model directory recursively for all standalone GGUF files (skipping helper files such as mmproj) and lists them as local models; Android 11+ requires “All files access”. Reload models after switching; existing files are not migrated automatically.</string>
+    <string name="model_storage_location_change">Change</string>
+    <string name="model_storage_location_dialog_title">Choose model storage directory</string>
+    <string name="model_storage_location_internal">App-private storage</string>
+    <string name="model_storage_location_downloads">Public Download/models</string>
+    <string name="model_storage_location_current_format">Current: %1$s\n%2$s</string>
+    <string name="model_storage_location_switched">Switched to %1$s, refreshing model list</string>
+    <string name="model_storage_location_permission_denied">Storage access not granted; staying on app-private storage</string>
+    <string name="model_storage_location_permission_required">Grant “All files access” to use public Download/models</string>
+    <string name="model_storage_location_current_fallback_format">Current: %1$s (All files access is not granted, so the public Download/models directory cannot be read)\n%2$s</string>
+    <string name="model_storage_location_unavailable">External storage is unavailable; cannot switch to public Download/models</string>
+    <string name="model_local_gguf_missing_hint">This local model entry has no online download. Put %1$s in %2$s</string>
 </resources>
