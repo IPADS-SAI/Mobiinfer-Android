@@ -1725,9 +1725,10 @@ void test_deterministic_mode_ignores_wall_clock_and_moe_cache_jitter() {
         CHECK(st.obs_comp_cnt[3] == 1u);
     }
 
-    // 6. DSpine2 deterministic static residency gate: low-W engages AUTO cutoff, high-W / non-MoE bypasses.
+    // 6. DSpine2 deterministic static residency gate: low-W (<0.39, e.g. W<=96/256) engages
+    //    AUTO cutoff; W>=100/256 (e.g. W=108, W=128, W=192) and non-MoE bypass cleanly.
     {
-        common_speculative_dspine_conf_config ccfg{}; // AUTO, low_residency_ratio=0.55
+        common_speculative_dspine_conf_config ccfg{}; // AUTO, low_residency_ratio=0.39
         common_speculative_dspine_conf_gate_state gate{};
         CHECK(gate.set_deterministic_residency(ccfg, 0.0f));
         CHECK(gate.should_apply(ccfg));
@@ -1735,10 +1736,77 @@ void test_deterministic_mode_ignores_wall_clock_and_moe_cache_jitter() {
         CHECK(gate.should_apply(ccfg));
         CHECK(gate.set_deterministic_residency(ccfg, 64.0f / 256.0f));
         CHECK(gate.should_apply(ccfg));
+        CHECK(gate.set_deterministic_residency(ccfg, 96.0f / 256.0f));
+        CHECK(gate.should_apply(ccfg));
+        CHECK(!gate.set_deterministic_residency(ccfg, 108.0f / 256.0f));
+        CHECK(!gate.should_apply(ccfg));
+        CHECK(!gate.set_deterministic_residency(ccfg, 128.0f / 256.0f));
+        CHECK(!gate.should_apply(ccfg));
         CHECK(!gate.set_deterministic_residency(ccfg, 192.0f / 256.0f));
         CHECK(!gate.should_apply(ccfg));
         CHECK(!gate.set_deterministic_residency(ccfg, -1.0f));
         CHECK(!gate.should_apply(ccfg));
+
+        // Live high hit rate (>= 0.94) always bypasses even when static window_ratio < 0.39.
+        gate.reset();
+        CHECK(gate.update_hit_rate(ccfg, 0.88f, /*n_updates=*/1, /*window_ratio=*/96.0f / 256.0f));
+        CHECK(gate.should_apply(ccfg));
+        CHECK(!gate.update_hit_rate(ccfg, 0.95f, /*n_updates=*/2, /*window_ratio=*/96.0f / 256.0f));
+        CHECK(!gate.should_apply(ccfg));
+    }
+
+    // 7. Regression for v0.5.13 det_mode static prior & DFlashSpine 0.11f overhead:
+    //    W=100, W=108, W=128 must predict realistic >=95.8% hit rate and enable high_hit_bypass
+    //    (holding full k=6 under healthy acceptance instead of crushing to k=2), while
+    //    DFlashSpine at >=4K context with moderate prose acceptance must not collapse to k=0.
+    for (int32_t W : { 100, 108, 128 }) {
+        common_speculative_io_adaptive_config dcfg{};
+        dcfg.draft_overhead_frac = 0.11f;
+        common_speculative_io_adaptive_state st{};
+        st.reset();
+        int32_t k_last = 0;
+        for (int step = 0; step < 20; ++step) {
+            const int32_t k = st.plan_k(dcfg, /*caller=*/6, W, /*max_rows=*/8);
+            auto obs = make_step_obs(k, std::min<int32_t>(k, (step % 3 == 0) ? 4 : 5),
+                                     /*miss1=*/10.0f, /*t_miss=*/0.50f, /*t_base=*/65.0f, /*hit=*/0.97f, W, 8);
+            obs.n_expert      = 256;
+            obs.deterministic = true;
+            st.observe(dcfg, obs, 6);
+            k_last = k;
+        }
+        CHECK_MSG(1.0f - st.miss_rate_ema >= 0.955f,
+                  "Calibrated det_mode prior at W=" + std::to_string(W) +
+                  " must predict >=95.5% hit rate, got " + std::to_string(1.0f - st.miss_rate_ema));
+        CHECK_MSG(st.stats.n_high_hit_keeps > 0u && k_last == 6,
+                  "Calibrated det_mode at W=" + std::to_string(W) +
+                  " must engage high_hit_bypass and keep k=6, got k=" + std::to_string(k_last));
+    }
+    {
+        common_speculative_io_adaptive_config dcfg{};
+        dcfg.draft_overhead_frac = 0.11f;
+        common_speculative_io_adaptive_state st{};
+        st.reset();
+        int32_t zero_steps = 0;
+        int32_t k_last = 6;
+        for (int step = 0; step < 24; ++step) {
+            const int32_t k = st.plan_k(dcfg, /*caller=*/6, /*W=*/128, /*max_rows=*/8);
+            if (k == 0) {
+                ++zero_steps;
+            }
+            common_speculative_io_adaptive_observation obs{};
+            obs.k_verified      = k;
+            obs.n_accepted      = std::min<int32_t>(k, (step % 2 == 0) ? 1 : 2); // p_geo ~ 0.60
+            obs.window_width    = 128;
+            obs.window_max_rows = 8;
+            obs.n_expert        = 256;
+            obs.n_kv            = 4096 + step * 2;
+            obs.deterministic   = true;
+            st.observe(dcfg, obs, 6);
+            k_last = k;
+        }
+        CHECK_MSG(zero_steps == 0 && k_last >= 2,
+                  "DFlashSpine (draft_overhead_frac=0.11) at 4K moderate prose must not collapse to k=0/1 (zeros=" +
+                  std::to_string(zero_steps) + " k_last=" + std::to_string(k_last) + ")");
     }
 }
 
