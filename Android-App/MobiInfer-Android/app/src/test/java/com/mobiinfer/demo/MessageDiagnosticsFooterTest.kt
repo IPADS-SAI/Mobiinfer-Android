@@ -146,18 +146,18 @@ class MessageDiagnosticsFooterTest {
             effectiveContextSize = 32768,
         )
         assertEquals(
-            "RAM +7.8 GB (NPU+RSS) · Avail 5.4 GB · Context 6.4K / 32K (20%) · n_ctx 32,768 ▾",
+            "RAM +7.8 GB · Context 6.4K / 32K (20%) ▾",
             MessageDiagnosticsSnapshot.formatCollapsedSummary(full, expanded = false),
         )
         assertEquals(
-            "RAM +7.8 GB (NPU+RSS) · Avail 5.4 GB · Context 6.4K / 32K (20%) · n_ctx 32,768 ▴",
+            "RAM +7.8 GB · Context 6.4K / 32K (20%) ▴",
             MessageDiagnosticsSnapshot.formatCollapsedSummary(full, expanded = true),
         )
 
         val clamped = full.copy(requestedContextSize = 65536, effectiveContextSize = 32768)
-        assertTrue(
-            MessageDiagnosticsSnapshot.formatCollapsedSummary(clamped)
-                .contains("n_ctx 32,768 (req 65,536)"),
+        assertEquals(
+            "RAM +7.8 GB · Context 6.4K / 32K (20%) · n_ctx 32,768 (req 65,536) ▾",
+            MessageDiagnosticsSnapshot.formatCollapsedSummary(clamped),
         )
     }
 
@@ -173,12 +173,12 @@ class MessageDiagnosticsFooterTest {
             effectiveContextSize = 4096,
         )
         val summaryNoBaseline = MessageDiagnosticsSnapshot.formatCollapsedSummary(noBaseline)
-        assertTrue(summaryNoBaseline.startsWith("RSS 1.6 GB · Avail 5.4 GB"))
+        assertEquals("RSS 1.6 GB · Context 512 / 4K (13%) ▾", summaryNoBaseline)
         assertFalse("Must never show +0.0 GB", summaryNoBaseline.contains("+0"))
 
         val zeroDelta = noBaseline.copy(ramDeltaMb = 0)
         val summaryZeroDelta = MessageDiagnosticsSnapshot.formatCollapsedSummary(zeroDelta)
-        assertTrue(summaryZeroDelta.startsWith("RSS 1.6 GB · Avail 5.4 GB"))
+        assertEquals("RSS 1.6 GB · Context 512 / 4K (13%) ▾", summaryZeroDelta)
         assertFalse("Must never show +0.0 GB", summaryZeroDelta.contains("+0"))
     }
 

@@ -50,7 +50,7 @@ data class MessageDiagnosticsSnapshot(
      */
     data class SummaryLabels(
         val separator: String = " · ",
-        val formatRamDelta: (sizeText: String) -> String = { "RAM +$it (NPU+RSS)" },
+        val formatRamDelta: (sizeText: String) -> String = { "RAM +$it" },
         val formatRssFallback: (sizeText: String) -> String = { "RSS $it" },
         val formatAvail: (sizeText: String) -> String = { "Avail $it" },
         val formatContext: (usedCompact: String, capCompact: String, pct: Int) -> String =
@@ -228,13 +228,14 @@ data class MessageDiagnosticsSnapshot(
             String.format(Locale.US, "%,d", value.coerceAtLeast(0))
 
         /**
-         * Formats the collapsed 1-line summary chip shown below `tv_ai_metrics`, e.g.:
-         * `RAM +7.8 GB (NPU+RSS) · Avail 5.4 GB · Context 6.4K / 32K (20%) · n_ctx 32,768 ▾`
+         * Formats the concise collapsed 1-line summary chip shown below `tv_ai_metrics`, e.g.:
+         * `RAM +7.8 GB · Context 6.4K / 32K (20%) ▾`
          *
          * When [ramDeltaMb] is unavailable or `<= 0`, falls back gracefully to
          * `RSS X.X GB` (if [peakVmHwmMb] is available) instead of showing `+0.0 GB`.
-         * When [requestedContextSize] differs from [effectiveContextSize], shows
-         * `n_ctx 32,768 (req 65,536)`.
+         * Omits redundant `n_ctx` when it matches the displayed context capacity, and
+         * only appends `n_ctx 32,768 (req 65,536)` when the engine clamped `n_ctx`
+         * (full `Avail`, `VmHWM`, and `n_ctx` details remain in the expanded drawer).
          */
         fun formatCollapsedSummary(
             snapshot: MessageDiagnosticsSnapshot,
@@ -250,9 +251,6 @@ data class MessageDiagnosticsSnapshot(
                     parts += labels.formatRssFallback(formatMemoryMb(rss))
                 }
             }
-            snapshot.sysMemAvailableMb?.takeIf { it > 0 }?.let { avail ->
-                parts += labels.formatAvail(formatMemoryMb(avail))
-            }
             if (snapshot.kvCapacityTokens > 0) {
                 val pct = computeContextUsagePercent(snapshot.kvUsedTokens, snapshot.kvCapacityTokens)
                 parts += labels.formatContext(
@@ -261,16 +259,15 @@ data class MessageDiagnosticsSnapshot(
                     pct,
                 )
             }
-            if (snapshot.effectiveContextSize > 0) {
+            if (snapshot.effectiveContextSize > 0 &&
+                snapshot.requestedContextSize > 0 &&
+                snapshot.requestedContextSize != snapshot.effectiveContextSize
+            ) {
                 val eff = formatGroupedInt(snapshot.effectiveContextSize)
-                if (snapshot.requestedContextSize > 0 &&
-                    snapshot.requestedContextSize != snapshot.effectiveContextSize
-                ) {
-                    val req = formatGroupedInt(snapshot.requestedContextSize)
-                    parts += labels.formatNCtxClamped(eff, req)
-                } else {
-                    parts += labels.formatNCtx(eff)
-                }
+                val req = formatGroupedInt(snapshot.requestedContextSize)
+                parts += labels.formatNCtxClamped(eff, req)
+            } else if (snapshot.kvCapacityTokens <= 0 && snapshot.effectiveContextSize > 0) {
+                parts += labels.formatNCtx(formatGroupedInt(snapshot.effectiveContextSize))
             }
             val arrow = if (expanded) "▴" else "▾"
             val body = if (parts.isNotEmpty()) parts.joinToString(labels.separator) else "Diagnostics"
