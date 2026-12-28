@@ -306,6 +306,10 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-spec-draft-batch-chunking.cpp)
     set_tests_properties(test-spec-draft-batch-chunking PROPERTIES TIMEOUT 60)
     llama_build_and_test(test-sampling-248k-fast.cpp)
+    llama_build_and_test(test-dflash-fused-inject-denoise.cpp)
+    target_include_directories(test-dflash-fused-inject-denoise PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+    set_tests_properties(test-dflash-fused-inject-denoise PROPERTIES TIMEOUT 30)
     llama_build_and_test(test-greedy-argmax-gating.cpp)
     target_include_directories(test-greedy-argmax-gating PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/../src
@@ -1024,6 +1028,7 @@ if (UNIX AND LLAMA_BUILD_SERVER AND LLAMA_BUILD_TOOLS AND (NOT WIN32 OR NOT BUIL
     target_compile_features(test-server-e2e-smoke PRIVATE cxx_std_17)
     target_compile_definitions(test-server-e2e-smoke PRIVATE LLAMA_HTTP_NO_UI)
     target_include_directories(test-server-e2e-smoke PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/..
         ${CMAKE_CURRENT_SOURCE_DIR}/../tools/server
         ${CMAKE_CURRENT_SOURCE_DIR}/../vendor)
     target_link_libraries(test-server-e2e-smoke PRIVATE server-context llama llama-common cpp-httplib Threads::Threads)
@@ -1280,6 +1285,7 @@ set(MOBI_L0_CTESTS
     test-chat
     test-chunk-pager-rebalance
     test-context-runtime-config
+    test-dflash-fused-inject-denoise
     test-dflash-swa-sink
     test-dspark-shortlist
     test-dspine-attn-rot

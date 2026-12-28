@@ -45,6 +45,10 @@ struct common_speculative_impl {
 
     virtual void begin(llama_seq_id seq_id, const llama_tokens & prompt) = 0;
 
+    // Called before an idle slot can be cached or reused. Only implementations
+    // that defer accepted rows need to materialize any state here.
+    virtual bool finish(llama_seq_id /*seq_id*/) { return true; }
+
     virtual bool process(const llama_batch & batch) = 0;
 
     // Optional row-gathered variant of process(): `src_rows[0..batch.n_tokens-1]` maps each row
