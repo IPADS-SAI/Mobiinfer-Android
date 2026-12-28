@@ -320,7 +320,9 @@ SwiGLU for 2048 to 4096 tokens, K = 2048, output width 512, eight routes
 and a single K group. This requires two private intermediate buffers and
 a single contiguous expert set. The kernel packs all activations before
 writing the first output, reusing one intermediate for A8 storage when
-the batch exceeds VTCM. Split prefill keeps SwiGLU separate.
+the batch exceeds VTCM. The two projections must feed SwiGLU directly.
+Split prefill, visible intermediate views and unsupported activation strides
+keep SwiGLU separate.
 
 In automatic expert mode, a tiled HQ2 or HQ3 down projection with K = 512,
 width 2048, eight routes and 512 to 4096 tokens can pass its FP16 HMX result
@@ -339,7 +341,8 @@ Both require integer dispatch. The first also requires a successful DDR
 allocation, and the second checks that the kernel packs each expert separately.
 On a supported device, `--check-swiglu` also compares fused routed outputs
 byte for byte with two projections and a standalone SwiGLU, including
-skipped routes and overlapping input and output storage.
+skipped routes and overlapping input and output storage. It also checks
+that an exposed view of the gate stays intact and prevents fusion.
 Use `--check-down` to compare the private down projection with a visible
 F32 result, including overlapping storage and shared expert outputs.
 

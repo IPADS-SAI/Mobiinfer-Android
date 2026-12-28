@@ -1082,10 +1082,12 @@ bool htp_fusion_try_fuse_nx_swiglu(const struct ggml_hexagon_session * sess, str
 
     const ggml_tensor * gate_w = nullptr;
     const ggml_tensor * up_w   = nullptr;
-    if (htp_same_tensor_data(out0, gate) && htp_same_tensor_data(out1, up)) {
+    // Both projection results disappear. A same-address view could have other
+    // readers even when the projection itself has just one direct consumer.
+    if (out0 == gate && out1 == up) {
         gate_w = w0;
         up_w   = w1;
-    } else if (htp_same_tensor_data(out0, up) && htp_same_tensor_data(out1, gate)) {
+    } else if (out0 == up && out1 == gate) {
         gate_w = w1;
         up_w   = w0;
     } else {
@@ -1102,6 +1104,12 @@ bool htp_fusion_try_fuse_nx_swiglu(const struct ggml_hexagon_session * sess, str
 
     if (routed) {
         const ggml_tensor * ids = nx_op.inputs[3];
+        // One of the two allocations becomes A8 scratch. Use the graph's
+        // private-buffer proof even when VTCM pinning itself is disabled.
+        if (!(ggml_hexagon_tensor_get_flags(out0) & HTP_TENSOR_HOST_PINNABLE) ||
+            !(ggml_hexagon_tensor_get_flags(out1) & HTP_TENSOR_HOST_PINNABLE)) {
+            return false;
+        }
         // A 64-row IQ3 pair with one K group, eight workers and cached
         // activation scales fits in 4 MiB. Larger routes run in chunks.
         if (!ids || opt_arch < 79 || htp_session_mdev_count(sess) > 1 ||
@@ -1119,10 +1127,12 @@ bool htp_fusion_try_fuse_nx_swiglu(const struct ggml_hexagon_session * sess, str
             sw_dst->ne[0] != w0->ne[1] || sw_dst->ne[1] != ids->ne[0] || sw_dst->ne[2] != act->ne[2]) {
             return false;
         }
+        // ggml_is_contiguous ignores singleton strides. The DSP checks both even for ne[1] == 1.
+        const auto aligned = [](const ggml_tensor * t) {
+            return t->data && ((uintptr_t(t->data) | t->nb[1] | t->nb[2]) & 127) == 0;
+        };
         if (!ggml_is_contiguous(act) || !ggml_is_contiguous(sw_dst) || !ggml_is_contiguous(out0) ||
-            !ggml_is_contiguous(out1) || !ggml_are_same_shape(gate, out0) || !ggml_are_same_shape(up, out1) ||
-            !ggml_is_contiguous(gate) || !ggml_is_contiguous(up) || !act->data || !sw_dst->data ||
-            ((uintptr_t(act->data) | uintptr_t(sw_dst->data)) & 127) || htp_session_tensor_is_extended(sess, act) ||
+            !ggml_is_contiguous(out1) || !aligned(act) || !aligned(sw_dst) || htp_session_tensor_is_extended(sess, act) ||
             htp_session_tensor_is_extended(sess, ids) || htp_tensors_overlap(sw_dst, ids)) {
             return false;
         }

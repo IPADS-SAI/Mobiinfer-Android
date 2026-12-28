@@ -134,14 +134,22 @@ static bool check(ggml_backend_t htp,
     if (precision != GGML_PREC_DEFAULT) {
         ggml_mul_mat_set_prec(y, precision);
     }
-    ggml_tensor * control = nullptr;
+    ggml_tensor * control     = nullptr;
+    ggml_tensor * via_view    = nullptr;
+    ggml_tensor * public_gate = nullptr;
     if (expert_glu) {
+        // A single-use projection can still be observed via an output view.
+        // Reuse the projections to also exercise retagging across graphs.
+        public_gate = ggml_reshape_3d(gc, y, n, used, m);
+        ggml_set_output(public_gate);
+        via_view = ggml_swiglu_split(gc, public_gate, z);
         y        = ggml_swiglu_split(gc, y, z);
         z        = nullptr;
         // The graph's no-fusion marker forces two ordinary MUL_MAT_ID
         // projections and a standalone SwiGLU on exactly the same inputs.
         auto * a = ggml_set_name(project(w), "gate/q4_nf");
         auto * b = ggml_set_name(project(up), "up/q4_nf");
+        ggml_set_output(a);
         control  = ggml_set_name(ggml_swiglu_split(gc, a, b), "swiglu/q4_nf");
     } else if (glu) {
         y = ggml_swiglu_split(gc, y, ggml_mul_mat(gc, up, x));
@@ -315,6 +323,26 @@ static bool check(ggml_backend_t htp,
         }
         if (!ok) {
             std::fprintf(stderr, "Routed SwiGLU dispatch or bitwise comparison failed\n");
+        }
+    }
+    if (via_view && ok) {
+        // The control graph used separate, unfused gate and up projections.
+        ggml_backend_tensor_get(control->src[0], first.data(), 0, ggml_nbytes(public_gate));
+        auto * observed = ggml_new_graph(gc);
+        ggml_build_forward_expand(observed, via_view);
+        ggml_backend_tensor_set(x, inputs.data(), 0, ggml_nbytes(x));
+        int_hits = glu_ops = 0;
+        ok = ggml_backend_graph_compute(htp, observed) == GGML_STATUS_SUCCESS;
+        if (ok) {
+            ggml_backend_tensor_get(public_gate, got.data(), 0, ggml_nbytes(public_gate));
+            ok = int_hits == hits_per_run && glu_ops == 0 &&
+                 std::memcmp(got.data(), first.data(), ggml_nbytes(public_gate)) == 0;
+            ggml_backend_tensor_get(control, first.data(), 0, ggml_nbytes(control));
+            ggml_backend_tensor_get(via_view, got.data(), 0, ggml_nbytes(via_view));
+            ok = ok && std::memcmp(got.data(), first.data(), ggml_nbytes(via_view)) == 0;
+        }
+        if (!ok) {
+            std::fprintf(stderr, "Public gate view or routed SwiGLU output changed\n");
         }
     }
     ok = ok && (hits_per_run ? rel > 0.001 && rel < 0.04 : rel < 0.001);

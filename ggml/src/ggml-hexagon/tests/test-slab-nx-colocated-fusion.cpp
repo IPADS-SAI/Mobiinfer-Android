@@ -342,8 +342,9 @@ static void test_routed_swiglu(const ggml_hexagon_session * sess, ggml_type type
     auto w1                 = make_tensor(type, 2048, 512, 256, (void *) 0x20000000, nullptr, HTP_TENSOR_TILED);
     auto x                  = make_tensor(GGML_TYPE_F32, 2048, 1, 4096, (void *) 0x30000000, nullptr, 0);
     auto ids                = make_tensor(GGML_TYPE_I32, 8, 4096, 1, (void *) 0x40000000, nullptr, 0);
-    auto g   = make_tensor(GGML_TYPE_F32, 512, 8, 4096, (void *) 0x50000000, nullptr, HTP_TENSOR_FUSEABLE);
-    auto u   = make_tensor(GGML_TYPE_F32, 512, 8, 4096, (void *) 0x60000000, nullptr, HTP_TENSOR_FUSEABLE);
+    const auto private_flags = HTP_TENSOR_FUSEABLE | HTP_TENSOR_HOST_PINNABLE;
+    auto g   = make_tensor(GGML_TYPE_F32, 512, 8, 4096, (void *) 0x50000000, nullptr, private_flags);
+    auto u   = make_tensor(GGML_TYPE_F32, 512, 8, 4096, (void *) 0x60000000, nullptr, private_flags);
     auto y   = make_tensor(GGML_TYPE_F32, 512, 8, 4096, (void *) 0x70000000, nullptr, 0);
     y.op     = GGML_OP_GLU;
     y.src[0] = &g;
@@ -382,6 +383,31 @@ static void test_routed_swiglu(const ggml_hexagon_session * sess, ggml_type type
         }
     };
     try_glu(true, "routed SwiGLU");
+    for (int i : { 0, 1 }) {
+        auto * projection = y.src[i];
+        for (auto op : { GGML_OP_RESHAPE, GGML_OP_VIEW }) {
+            auto alias     = *projection;
+            alias.op       = op;
+            alias.src[0]   = projection;
+            alias.view_src = projection;
+            y.src[i]       = &alias;
+            sw.inputs[i]   = &alias;
+            try_glu(false, "indirect SwiGLU input");
+            alias.flags |= GGML_TENSOR_FLAG_OUTPUT;
+            try_glu(false, "public SwiGLU view");
+            y.src[i]     = projection;
+            sw.inputs[i] = projection;
+        }
+        ggml_hexagon_tensor_clear_flags(projection, HTP_TENSOR_HOST_PINNABLE);
+        try_glu(false, "non-private projection");
+        ggml_hexagon_tensor_set_flags(projection, HTP_TENSOR_HOST_PINNABLE);
+    }
+    const auto stride = x.nb[1];
+    x.nb[1]           = sizeof(float);
+    CHECK(ggml_is_contiguous(&x), "singleton view is contiguous");
+    try_glu(false, "unaligned singleton activation stride");
+    x.nb[1] = stride;
+    try_glu(true, "restored direct input");
     opt_opfusion = HTP_FUSE_MUL_MAT_ID_NX;
     try_glu(false, "SwiGLU fusion disabled");
     opt_opfusion = HTP_FUSE_SWIGLU_MUL_MAT_ID;
