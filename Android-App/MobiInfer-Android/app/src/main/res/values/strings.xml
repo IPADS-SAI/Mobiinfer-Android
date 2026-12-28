@@ -489,6 +489,8 @@
     <string name="benchmark_label_backend">Backend</string>
     <string name="benchmark_label_device">Device</string>
     <string name="benchmark_label_config">Config</string>
+    <string name="benchmark_label_requested_budget">Requested memory budget</string>
+    <string name="benchmark_label_startup_budget">Startup memory budget</string>
     <string name="benchmark_label_prefill">Prefill</string>
     <string name="benchmark_label_ttft">TTFT</string>
     <string name="benchmark_label_decode">Decode</string>

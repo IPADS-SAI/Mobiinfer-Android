@@ -461,6 +461,8 @@
 <string name="benchmark_label_backend">Backend</string>
 <string name="benchmark_label_device">Gerät</string>
 <string name="benchmark_label_config">Konfiguration</string>
+<string name="benchmark_label_requested_budget">Angefordertes Speicherbudget</string>
+<string name="benchmark_label_startup_budget">Speicherbudget beim Start</string>
 <string name="benchmark_label_prefill">Prefill</string>
 <string name="benchmark_label_ttft">TTFT</string>
 <string name="benchmark_label_decode">Dekodierung</string>

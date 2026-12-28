@@ -488,6 +488,8 @@
     <string name="benchmark_label_backend">後端</string>
     <string name="benchmark_label_device">裝置</string>
     <string name="benchmark_label_config">設定</string>
+    <string name="benchmark_label_requested_budget">請求的記憶體預算</string>
+    <string name="benchmark_label_startup_budget">啟動記憶體預算</string>
     <string name="benchmark_label_prefill">Prefill 速度</string>
     <string name="benchmark_label_ttft">首字延遲 (TTFT)</string>
     <string name="benchmark_label_decode">Decode 速度</string>

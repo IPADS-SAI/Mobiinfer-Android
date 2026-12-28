@@ -758,7 +758,7 @@ class LlamaEngine private constructor(
     @Volatile
     private var loadedKvPaged = false
     @Volatile
-    private var loadedDraftFamily: String? = null
+    private var loadedDiagnostics: LoadedModelDiagnostics? = null
     @Volatile
     private var loadedContextSize = 0
     @Volatile
@@ -1436,7 +1436,6 @@ class LlamaEngine private constructor(
                     )
                 }
                 loadedKvPaged = authoritativeKvPaged
-                loadedDraftFamily = MemoryPressureController.parseActiveDraftFamily(statsJson)
                 val actualBackend = runCatchingNonCancellation { RuntimeBackend.fromNativeCode(nativeGetActiveBackend()) }
                     .getOrDefault(getActiveBackend())
                 val rawActualDesc = runCatchingNonCancellation { nativeGetBackendDescription() }
@@ -1486,6 +1485,13 @@ class LlamaEngine private constructor(
                 setEnableThinkingNative(getEnableThinking(context))
                 setSamplingTemperatureNative(getSamplingTemperature(context))
                 lifecycleTracker.recordModelLoaded(modelInfo.id, "load_model")
+                loadedDiagnostics = LoadedModelDiagnostics(
+                    model = modelInfo,
+                    backendLabel = actualDesc.ifBlank { actualBackend.name },
+                    contextSizeTokens = authoritativeContextSize,
+                    requestedBudgetMb = effectiveBudgetMb.takeIf { loadedModelIsMoe },
+                    statsJson = statsJson,
+                )
                 _state.value = LlamaState.ModelReady
                 attachPressureOwner()
                 if (usesEmbeddedServer) {
@@ -1510,7 +1516,6 @@ class LlamaEngine private constructor(
                 loadedKvPaged = false
                 preLoadMemAvailableMb = null
                 lastPressureTier = 0
-                loadedDraftFamily = null
                 _mmprojLoaded = false
                 loadedModelIsMoe = false
                 loadedDenseUsingEmbeddedServer = false
@@ -2049,7 +2054,7 @@ class LlamaEngine private constructor(
         loadedElasticResize = false
         loadedMemoryBudgetMb = 0
         loadedKvPaged = false
-        loadedDraftFamily = null
+        loadedDiagnostics = null
         loadedContextSize = 0
         loadedRequestedContextSize = 0
         preLoadMemAvailableMb = null
@@ -2084,8 +2089,24 @@ class LlamaEngine private constructor(
     val currentLoadedContextSize: Int
         get() = loadedContextSize
 
+    // One immutable instance per successful load, even when reloading the same ID.
+    // Keep the native startup plan separate from the request used for reload checks.
+    internal class LoadedModelDiagnostics(
+        val model: ModelInfo,
+        val backendLabel: String,
+        val contextSizeTokens: Int,
+        val requestedBudgetMb: Int?,
+        statsJson: String?,
+    ) {
+        val startupBudgetMb = requestedBudgetMb?.let { MemoryPressureController.parseStartupBudgetMb(statsJson) }
+        val draftFamily = MemoryPressureController.parseActiveDraftFamily(statsJson)
+    }
+
+    internal val loadedModelDiagnostics: LoadedModelDiagnostics?
+        get() = loadedDiagnostics?.takeIf { it.model.id == loadedModelId }
+
     internal fun activeDraftFamilyFor(modelId: String): String? =
-        loadedDraftFamily.takeIf { loadedModelId == modelId }
+        loadedModelDiagnostics?.takeIf { it.model.id == modelId }?.draftFamily
 
     fun getLoadedContextSize(): Int? = loadedContextSize.takeIf { it > 0 }
     fun getLoadedRequestedContextSize(): Int? = loadedRequestedContextSize.takeIf { it > 0 }
@@ -2408,6 +2429,7 @@ class LlamaEngine private constructor(
         _cancelGeneration = true
         visionPrewarmCoordinator.shutdown()
         activeServerStreamJob.get()?.cancel()
+        loadedDiagnostics = null
         loadedModelId = null
         lastDestroyLatch.set(destroyCompleted)
         synchronized(Companion) {
@@ -2431,7 +2453,7 @@ class LlamaEngine private constructor(
                         loadedElasticResize = false
                         loadedMemoryBudgetMb = 0
                         loadedKvPaged = false
-                        loadedDraftFamily = null
+                        loadedDiagnostics = null
                         loadedContextSize = 0
                         loadedRequestedContextSize = 0
                         _readyForSystemPrompt = false

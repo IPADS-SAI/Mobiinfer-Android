@@ -44,7 +44,7 @@ object BenchmarkRunner {
 
     internal interface BenchmarkEngine {
         val isModelLoaded: Boolean
-        val currentLoadedContextSize: Int
+        val loadedModel: LlamaEngine.LoadedModelDiagnostics?
         suspend fun clearContext()
         suspend fun setEnableThinkingTransient(enable: Boolean)
         suspend fun resetPerformanceStats()
@@ -54,14 +54,8 @@ object BenchmarkRunner {
     }
 
     internal data class RunMetadata(
-        val modelName: String,
-        val modelId: String,
-        val backendLabel: String,
         val deviceLabel: String,
-        val fallbackContextSize: Int,
-        val memoryBudgetMb: Int?,
         val savedThinking: Boolean,
-        val speculativeLabel: String?,
         val readPeakRamMb: () -> Int? = { null },
         val readThermalStatus: () -> String? = { null },
         val nanoTime: () -> Long = { System.nanoTime() },
@@ -69,7 +63,7 @@ object BenchmarkRunner {
 
     private class LlamaEngineAdapter(private val engine: LlamaEngine) : BenchmarkEngine {
         override val isModelLoaded: Boolean get() = engine.isModelLoaded
-        override val currentLoadedContextSize: Int get() = engine.currentLoadedContextSize
+        override val loadedModel: LlamaEngine.LoadedModelDiagnostics? get() = engine.loadedModelDiagnostics
         override suspend fun clearContext() = engine.clearContext()
         override suspend fun setEnableThinkingTransient(enable: Boolean) =
             engine.setEnableThinkingTransient(enable)
@@ -92,29 +86,10 @@ object BenchmarkRunner {
         onProgress: (Progress) -> Unit = {},
     ): BenchmarkReport {
         val appCtx = context.applicationContext
-        val savedThinking = LlamaEngine.getEnableThinking(appCtx)
-        val loadedId = LlamaEngine.loadedModelId ?: LlamaEngine.getSelectedModel(appCtx).id
-        val modelInfo = ModelInfo.ALL_KNOWN_MODELS.firstOrNull { it.id == loadedId }
-            ?: LlamaEngine.getSelectedModel(appCtx)
-        val backendLabel = LlamaEngine.getLoadedBackendDescription()
-            .ifBlank { LlamaEngine.getActiveBackendDescription() }
-            .ifBlank { LlamaEngine.getActiveBackend().name }
         val deviceLabel = "${Build.MANUFACTURER} ${Build.MODEL} (Android ${Build.VERSION.RELEASE} / SDK ${Build.VERSION.SDK_INT})"
-        val memoryBudgetMb = if (modelInfo.expertsDirectory != null) {
-            LlamaEngine.getEffectiveMemoryBudgetMb(appCtx)
-        } else {
-            null
-        }
-        val speculativeLabel = resolveSpeculativeLabel(engine.activeDraftFamilyFor(modelInfo.id))
         val metadata = RunMetadata(
-            modelName = modelInfo.displayName,
-            modelId = modelInfo.id,
-            backendLabel = backendLabel,
             deviceLabel = deviceLabel,
-            fallbackContextSize = LlamaEngine.getContextSize(appCtx),
-            memoryBudgetMb = memoryBudgetMb,
-            savedThinking = savedThinking,
-            speculativeLabel = speculativeLabel,
+            savedThinking = LlamaEngine.getEnableThinking(appCtx),
             readPeakRamMb = { readProcessPeakRamMb(appCtx) },
             readThermalStatus = { readThermalStatusLabel(appCtx) },
         )
@@ -126,10 +101,9 @@ object BenchmarkRunner {
         metadata: RunMetadata,
         onProgress: (Progress) -> Unit = {},
     ): BenchmarkReport = withContext(Dispatchers.IO) {
-        check(engine.isModelLoaded) { "Model must be loaded and idle before running benchmark" }
-
-        val contextSize = engine.currentLoadedContextSize.takeIf { it > 0 }
-            ?: metadata.fallbackContextSize
+        val loaded = checkNotNull(engine.loadedModel?.takeIf { engine.isModelLoaded }) {
+            "Model must be loaded and idle before running benchmark"
+        }
         val thermalBefore = runSafe { metadata.readThermalStatus() }
         var peakRamMb = runSafe { metadata.readPeakRamMb() } ?: 0
 
@@ -138,7 +112,7 @@ object BenchmarkRunner {
         engine.markSettingsChatSetupPending()
         RuntimeLogBuffer.log(
             "benchmark",
-            "Starting self-test (model=${metadata.modelId}, backend=${metadata.backendLabel}, max_tokens=$TARGET_DECODE_TOKENS)"
+            "Starting self-test (model=${loaded.model.id}, backend=${loaded.backendLabel}, max_tokens=$TARGET_DECODE_TOKENS)"
         )
 
         try {
@@ -176,13 +150,17 @@ object BenchmarkRunner {
             val thermalAfter = runSafe { metadata.readThermalStatus() }
 
             val stats = engine.readPerformanceStatsSnapshot()
+            if (!engine.isModelLoaded || engine.loadedModel !== loaded) {
+                throw CancellationException("Model changed during benchmark")
+            }
             val report = BenchmarkReport.fromStats(
-                modelName = metadata.modelName,
-                modelId = metadata.modelId,
-                backendLabel = metadata.backendLabel,
+                modelName = loaded.model.displayName,
+                modelId = loaded.model.id,
+                backendLabel = loaded.backendLabel,
                 deviceLabel = metadata.deviceLabel,
-                contextSizeTokens = contextSize,
-                memoryBudgetMb = metadata.memoryBudgetMb,
+                contextSizeTokens = loaded.contextSizeTokens,
+                memoryBudgetMb = loaded.requestedBudgetMb,
+                startupBudgetMb = loaded.startupBudgetMb,
                 nativePrefillMs = stats.prefillMs,
                 nativePrefillTokens = stats.prefillTokens,
                 nativeDecodeMs = stats.decodeMs,
@@ -193,7 +171,7 @@ object BenchmarkRunner {
                 peakRamMb = peakRamMb.takeIf { it > 0 },
                 thermalBefore = thermalBefore,
                 thermalAfter = thermalAfter,
-                speculativeLabel = metadata.speculativeLabel,
+                speculativeLabel = resolveSpeculativeLabel(loaded.draftFamily),
             )
             RuntimeLogBuffer.log("benchmark", report.toLogLine())
             report
@@ -204,20 +182,21 @@ object BenchmarkRunner {
             RuntimeLogBuffer.log("benchmark", "Failed: ${e.message ?: e.javaClass.simpleName}")
             throw e
         } finally {
-            withContext(NonCancellable) {
+            withContext(NonCancellable) cleanup@{
+                if (engine.loadedModel !== loaded) return@cleanup
                 try {
                     engine.setEnableThinkingTransient(metadata.savedThinking)
                 } catch (_: Throwable) {
                     // Best-effort restore.
                 }
                 try {
-                    if (engine.isModelLoaded) {
+                    if (engine.isModelLoaded && engine.loadedModel === loaded) {
                         engine.clearContext()
                     }
                 } catch (_: Throwable) {
                     // Best-effort cleanup of benchmark KV state.
                 }
-                engine.markSettingsChatSetupPending()
+                if (engine.loadedModel === loaded) engine.markSettingsChatSetupPending()
             }
         }
     }
