@@ -1542,14 +1542,27 @@ class LlamaEngine private constructor(
      * Thread-safe, non-blocking-on-Main HTP unload used by
      * [HtpLifecycleDefenseManager] for background idle auto-unload, severe
      * background memory trim, and thermal critical pre-emptive unload.
+     *
+     * Re-checks [shouldProceed] on [llamaDispatcher] immediately before native
+     * teardown so a background unload that raced with a foreground return or a
+     * fresh post-return `loadModel()` aborts cleanly without unloading the
+     * active model.
      */
-    internal suspend fun unloadForLifecycleDefense(reason: String): Boolean {
-        if (destroyed.get() || _nativeCallTimedOut || !nativeLoaded) return false
+    internal suspend fun unloadForLifecycleDefense(
+        reason: String,
+        shouldProceed: () -> Boolean = { true },
+    ): Boolean {
+        if (destroyed.get() || _nativeCallTimedOut || !nativeLoaded || !shouldProceed()) return false
         cancelGeneration()
         RuntimeLogBuffer.log("htp-defense", "Unloading model ($reason)")
         CriticalLog.log("htp-defense", "LlamaEngine.unloadForLifecycleDefense($reason)")
-        unloadModel()
-        return _state.value is LlamaState.Initialized && loadedModelId == null
+        return withContext(NonCancellable + llamaDispatcher) {
+            if (destroyed.get() || _nativeCallTimedOut || !nativeLoaded || !shouldProceed()) {
+                return@withContext false
+            }
+            unloadModelInner()
+            _state.value is LlamaState.Initialized && loadedModelId == null
+        }
     }
 
     /** Lock-free native telemetry check for any in-flight HTTP request (external `:8080` or internal loopback). */

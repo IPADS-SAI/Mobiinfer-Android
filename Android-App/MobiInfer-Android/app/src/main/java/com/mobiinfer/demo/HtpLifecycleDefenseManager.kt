@@ -62,8 +62,8 @@ object HtpLifecycleDefenseManager {
         cancelActiveGeneration = {
             LlamaEngine.getInstanceOrNull()?.cancelGeneration()
         },
-        unloadAsync = { reason ->
-            dispatchAsyncUnload(reason)
+        unloadAsync = { reason, token ->
+            dispatchAsyncUnload(reason, token)
         },
         tearDownBounded = { reason ->
             performBoundedTaskRemovedTeardown(reason)
@@ -113,9 +113,13 @@ object HtpLifecycleDefenseManager {
 
     fun onLocaleRestartInitiated() = controller.onLocaleRestartInitiated()
 
+    fun onLocaleRestartFailed() = controller.onLocaleRestartFailed()
+
     fun onEngineLoaded() = controller.onEngineLoaded()
 
     fun onEngineUnloadedOrDestroyed() = controller.onEngineUnloadedOrDestroyed()
+
+    fun onGuardServiceDestroyed() = controller.onGuardServiceDestroyed()
 
     fun onTaskRemoved(): Boolean = controller.onTaskRemoved()
 
@@ -131,35 +135,54 @@ object HtpLifecycleDefenseManager {
         return llamaLoaded || DualStackArbitrator.isProcessImageLoaded()
     }
 
-    private fun dispatchAsyncUnload(reason: HtpLifecycleDefenseController.UnloadReason) {
+    private fun dispatchAsyncUnload(reason: HtpLifecycleDefenseController.UnloadReason, token: Long) {
         defenseScope.launch {
-            val llama = LlamaEngine.getInstanceOrNull()
-            if (llama != null && llama.isLoadedForLifecycleDefense()) {
-                try {
-                    llama.unloadForLifecycleDefense(reason.wireName)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (t: Throwable) {
-                    Log.w(TAG, "Async LlamaEngine unload failed (${reason.wireName})", t)
+            var actuallyUnloaded = false
+            try {
+                if (!controller.shouldExecuteAsyncUnload(token, reason)) {
+                    return@launch
                 }
-            }
-            if (reason == HtpLifecycleDefenseController.UnloadReason.THERMAL_CRITICAL) {
-                // Delegates to ImageIdleReleaseController so an idle image stack
-                // frees immediately while an active draw finishes without UAF.
-                ImageIdleReleaseController.onLowMemory()
-            } else {
-                val imageEngine = ImageEngine.getInstanceOrNull()
-                if (imageEngine != null && imageEngine.isLoaded && !imageEngine.isDestroyed) {
+                val llama = LlamaEngine.getInstanceOrNull()
+                if (llama != null && llama.isLoadedForLifecycleDefense()) {
                     try {
-                        DualStackArbitrator.releaseIdleImageEngineIfUnowned(imageEngine)
+                        val unloaded = llama.unloadForLifecycleDefense(
+                            reason = reason.wireName,
+                            shouldProceed = { controller.shouldExecuteAsyncUnload(token, reason) },
+                        )
+                        if (unloaded) {
+                            actuallyUnloaded = true
+                        }
                     } catch (e: CancellationException) {
                         throw e
                     } catch (t: Throwable) {
-                        Log.w(TAG, "Async idle ImageEngine release failed (${reason.wireName})", t)
+                        Log.w(TAG, "Async LlamaEngine unload failed (${reason.wireName})", t)
                     }
                 }
+                if (!controller.shouldExecuteAsyncUnload(token, reason)) {
+                    return@launch
+                }
+                if (reason == HtpLifecycleDefenseController.UnloadReason.THERMAL_CRITICAL) {
+                    // Delegates to ImageIdleReleaseController so an idle image stack
+                    // frees immediately while an active draw finishes without UAF.
+                    ImageIdleReleaseController.onLowMemory()
+                    actuallyUnloaded = true
+                } else {
+                    val imageEngine = ImageEngine.getInstanceOrNull()
+                    if (imageEngine != null && imageEngine.isLoaded && !imageEngine.isDestroyed) {
+                        try {
+                            if (DualStackArbitrator.releaseIdleImageEngineIfUnowned(imageEngine)) {
+                                actuallyUnloaded = true
+                            }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (t: Throwable) {
+                            Log.w(TAG, "Async idle ImageEngine release failed (${reason.wireName})", t)
+                        }
+                    }
+                }
+            } finally {
+                controller.onAsyncUnloadFinished(token, actuallyUnloaded)
             }
-            controller.onEngineUnloadedOrDestroyed()
         }
     }
 

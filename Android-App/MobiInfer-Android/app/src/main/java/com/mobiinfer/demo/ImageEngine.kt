@@ -229,18 +229,20 @@ class ImageEngine private constructor(
         /**
          * Bounded synchronous teardown of an idle [ImageEngine] (or awaiting
          * an already-in-flight `destroy()`) for `onTaskRemoved`. Never frees
-         * an actively generating engine to avoid native UAF.
+         * an actively loading/initializing/generating engine to avoid native
+         * UAF, and routes teardown through [DualStackArbitrator.destroyImageEngineAsync]
+         * so the FIFO teardown generation fence is preserved on timeout.
          */
         internal fun tearDownIdleForTaskRemovalBounded(timeoutMs: Long): Boolean {
             val live = getInstanceOrNull()
             val latch = if (live != null) {
-                if (live.isGenerating || DualStackArbitrator.isImageActive) {
+                if (DualStackArbitrator.isProcessImageBusy()) {
                     return false
                 }
                 if (!live.isLoaded) {
                     return true
                 }
-                live.destroy()
+                DualStackArbitrator.destroyImageEngineAsync(live)
                 live.destroyCompleted
             } else {
                 lastDestroyLatch.get() ?: return true

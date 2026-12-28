@@ -7,6 +7,7 @@ import android.content.Intent
 import android.os.Build
 import android.os.IBinder
 import android.util.Log
+import androidx.annotation.RequiresApi
 
 /**
  * Lightweight non-foreground lifecycle helper service (`stopWithTask="false"`)
@@ -52,6 +53,7 @@ class HtpLifecycleGuardService : Service() {
 
     override fun onDestroy() {
         isRunning = false
+        HtpLifecycleDefenseManager.onGuardServiceDestroyed()
         super.onDestroy()
     }
 
@@ -73,7 +75,7 @@ class HtpLifecycleGuardService : Service() {
                 appCtx.startService(intent) != null
             } catch (e: IllegalStateException) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-                    e is BackgroundServiceStartNotAllowedException
+                    Api31ExceptionHelper.isBackgroundServiceStartNotAllowed(e)
                 ) {
                     Log.w(TAG, "Skipping HtpLifecycleGuardService start: background start not allowed", e)
                 } else {
@@ -98,6 +100,12 @@ class HtpLifecycleGuardService : Service() {
             } finally {
                 isRunning = false
             }
+        }
+
+        @RequiresApi(Build.VERSION_CODES.S)
+        private object Api31ExceptionHelper {
+            fun isBackgroundServiceStartNotAllowed(e: Throwable): Boolean =
+                e is BackgroundServiceStartNotAllowedException
         }
     }
 }

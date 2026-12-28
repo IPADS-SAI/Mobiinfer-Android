@@ -15,10 +15,10 @@ import kotlinx.coroutines.launch
  *    foreground API service or active image generation is running.
  * 2. **Background idle + severe background memory trim**: cancellable 60-second
  *    idle auto-unload timer on background transitions (skipping configuration
- *    changes and locale restarts), plus immediate full unload on background
- *    `TRIM_MEMORY_BACKGROUND` / `TRIM_MEMORY_COMPLETE` / `onLowMemory()`.
- *    Foreground `onTrimMemory()` / `onLowMemory()` never force full unload so
- *    [MoeMemoryPressure] foreground dynamic shrink stays intact.
+ *    changes and bounded locale restarts), plus immediate full unload on
+ *    background `TRIM_MEMORY_BACKGROUND` / `TRIM_MEMORY_COMPLETE` /
+ *    `onLowMemory()`. Foreground `onTrimMemory()` / `onLowMemory()` never force
+ *    full unload so [MoeMemoryPressure] foreground dynamic shrink stays intact.
  * 3. **Thermal critical pre-emptive unload**: immediate generation cancel +
  *    clean HTP unload when thermal status reaches `THERMAL_STATUS_CRITICAL`
  *    (or `EMERGENCY` / `SHUTDOWN`), deduplicated per thermal episode with a
@@ -30,6 +30,7 @@ import kotlinx.coroutines.launch
  */
 internal class HtpLifecycleDefenseController(
     private val idleTimeoutMs: Long = DEFAULT_BACKGROUND_IDLE_UNLOAD_MS,
+    private val localeRestartGraceMs: Long = DEFAULT_LOCALE_RESTART_GRACE_MS,
     private val scheduler: DefenseScheduler,
     private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
     private val isLocalApiServiceActive: () -> Boolean,
@@ -37,7 +38,7 @@ internal class HtpLifecycleDefenseController(
     private val isImageGenerationActive: () -> Boolean,
     private val isEngineLoaded: () -> Boolean,
     private val cancelActiveGeneration: () -> Unit,
-    private val unloadAsync: (UnloadReason) -> Unit,
+    private val unloadAsync: (UnloadReason, Long) -> Unit,
     private val tearDownBounded: (UnloadReason) -> Unit,
     private val startGuardService: () -> Boolean,
     private val stopGuardService: () -> Unit,
@@ -92,16 +93,20 @@ internal class HtpLifecycleDefenseController(
     private val lock = Any()
     private var startedActivities = 0
     private var changingConfigurations = false
-    private var localeRestartInFlight = false
+    private var localeRestartDeadlineMs = 0L
     private var inBackground = false
     private var backgroundEnteredAtMs = 0L
     private var idleTimer: TimerHandle? = null
     private var idleTimerGeneration = 0L
     private var unloadDispatchedForResidency = false
+    private var unloadInFlightToken = 0L
+    private var unloadInFlightReason: UnloadReason? = null
+    private var nextUnloadToken = 1L
     private var thermalUnloadLatched = false
     private var pendingReturnState: ReturnFromUnloadState? = null
     private var pendingThermalNotice = false
     private var guardServiceActive = false
+    private var guardStartGeneration = 0L
 
     val isInBackground: Boolean
         get() = synchronized(lock) { inBackground }
@@ -112,15 +117,19 @@ internal class HtpLifecycleDefenseController(
     val isGuardServiceActive: Boolean
         get() = synchronized(lock) { guardServiceActive }
 
+    val isUnloadInFlight: Boolean
+        get() = synchronized(lock) { unloadInFlightToken != 0L }
+
     fun onActivityStarted() {
         var timerToCancel: TimerHandle? = null
         var shouldStartGuard = false
+        var startGuardGen = 0L
         var logMsg: String? = null
         val engineLoadedNow = isEngineLoaded()
         synchronized(lock) {
             startedActivities++
             changingConfigurations = false
-            localeRestartInFlight = false
+            localeRestartDeadlineMs = 0L
             if (inBackground || idleTimer != null) {
                 inBackground = false
                 idleTimerGeneration++
@@ -130,14 +139,18 @@ internal class HtpLifecycleDefenseController(
                     logMsg = "cancelled background idle unload timer on foreground resume"
                 }
             }
-            if (engineLoadedNow && !guardServiceActive) {
+            // Do not start the guard service while a defensive unload is still in flight;
+            // if a background unload aborts on foreground return, onAsyncUnloadFinished()
+            // will start the guard service once the in-flight marker clears.
+            if (engineLoadedNow && !guardServiceActive && unloadInFlightToken == 0L && !unloadDispatchedForResidency) {
                 shouldStartGuard = true
+                startGuardGen = guardStartGeneration
             }
         }
         timerToCancel?.cancel()
         logMsg?.let(log)
         if (shouldStartGuard) {
-            tryStartGuardService()
+            tryStartGuardService(startGuardGen)
         }
     }
 
@@ -145,16 +158,20 @@ internal class HtpLifecycleDefenseController(
         var scheduleDelayMs: Long? = null
         var scheduleGen = 0L
         var logMsg: String? = null
+        val nowMs = clockMs()
         val protectedWork = isProtectedFromBackgroundUnload()
         val engineLoadedNow = isEngineLoaded()
         synchronized(lock) {
             if (startedActivities > 0) {
                 startedActivities--
             }
-            if (isChangingConfigurations || localeRestartInFlight) {
+            if (isChangingConfigurations) {
                 if (startedActivities == 0) {
                     changingConfigurations = true
                 }
+                return
+            }
+            if (isLocaleRestartActiveLocked(nowMs)) {
                 return
             }
             if (startedActivities == 0) {
@@ -176,28 +193,56 @@ internal class HtpLifecycleDefenseController(
     }
 
     /**
-     * Marks an imminent Activity restart caused by an in-app or OS locale
-     * change so the outgoing Activity's `onStop()` is treated identically to a
-     * configuration change and never triggers a spurious background unload.
+     * Arms a short monotonic grace window for an imminent Activity restart
+     * caused by an in-app or OS locale change so the outgoing Activity's
+     * `onStop()` never triggers a spurious background unload, while expiring
+     * automatically if the restart never completes.
      */
     fun onLocaleRestartInitiated() {
+        val deadline = clockMs() + localeRestartGraceMs.coerceAtLeast(0L)
         synchronized(lock) {
-            localeRestartInFlight = true
+            localeRestartDeadlineMs = deadline
+        }
+    }
+
+    /** Clears the locale-restart grace deadline immediately if `startActivity()` fails. */
+    fun onLocaleRestartFailed() {
+        synchronized(lock) {
+            localeRestartDeadlineMs = 0L
         }
     }
 
     fun onEngineLoaded() {
         var shouldStartGuard = false
+        var startGuardGen = 0L
         var scheduleDelayMs: Long? = null
         var scheduleGen = 0L
         var logMsg: String? = null
         val protectedWork = isProtectedFromBackgroundUnload()
         synchronized(lock) {
+            // Never clear a pending/in-flight THERMAL_CRITICAL unload or its return
+            // notice when an overlapping loadModel() finishes right before the queued
+            // thermal unload drains on the native dispatcher.
+            if (unloadInFlightReason == UnloadReason.THERMAL_CRITICAL) {
+                return
+            }
+            if (unloadInFlightToken != 0L) {
+                if (inBackground) {
+                    // Still backgrounded with a background unload already in flight;
+                    // let the queued unload complete instead of cancelling it.
+                    return
+                }
+                // Returned to foreground and loaded a fresh model: invalidate the
+                // stale background unload token so it cannot unload this new model.
+                unloadInFlightToken = 0L
+                unloadInFlightReason = null
+            }
             unloadDispatchedForResidency = false
             pendingReturnState = null
             if (startedActivities > 0 && !inBackground) {
                 if (!guardServiceActive) {
                     shouldStartGuard = true
+                    startGuardGen = guardStartGeneration
                 }
             } else if (inBackground && !protectedWork && idleTimer == null) {
                 scheduleGen = ++idleTimerGeneration
@@ -207,7 +252,7 @@ internal class HtpLifecycleDefenseController(
         }
         logMsg?.let(log)
         if (shouldStartGuard) {
-            tryStartGuardService()
+            tryStartGuardService(startGuardGen)
         }
         scheduleDelayMs?.let { delayMs ->
             armIdleTimer(scheduleGen, delayMs)
@@ -223,6 +268,7 @@ internal class HtpLifecycleDefenseController(
                 idleTimerGeneration++
                 timerToCancel = idleTimer
                 idleTimer = null
+                guardStartGeneration++
                 if (guardServiceActive) {
                     guardServiceActive = false
                     shouldStopGuard = true
@@ -232,6 +278,85 @@ internal class HtpLifecycleDefenseController(
         timerToCancel?.cancel()
         if (shouldStopGuard) {
             stopGuardService()
+        }
+    }
+
+    /**
+     * Called from `HtpLifecycleGuardService.onDestroy()` so an OS-initiated
+     * service stop clears stale [guardServiceActive] state and allows the next
+     * foreground entry or model load to re-arm the guard cleanly.
+     */
+    fun onGuardServiceDestroyed() {
+        synchronized(lock) {
+            guardStartGeneration++
+            guardServiceActive = false
+        }
+    }
+
+    /**
+     * Re-validated by [HtpLifecycleDefenseManager] right before executing an
+     * async unload (and again on `LlamaEngine`'s native dispatcher): aborts
+     * background unloads if the app already returned to foreground, a protected
+     * API service / image draw started, or a fresh foreground load superseded
+     * the token.
+     */
+    fun shouldExecuteAsyncUnload(token: Long, reason: UnloadReason): Boolean {
+        val protectedWork = if (reason == UnloadReason.THERMAL_CRITICAL) {
+            false
+        } else {
+            isProtectedFromBackgroundUnload()
+        }
+        return synchronized(lock) {
+            if (token == 0L || unloadInFlightToken != token) {
+                return@synchronized false
+            }
+            if (reason == UnloadReason.THERMAL_CRITICAL) {
+                true
+            } else {
+                inBackground && !protectedWork
+            }
+        }
+    }
+
+    /**
+     * Always invoked in `finally` when an async unload coroutine completes or
+     * aborts cleanly. Clears the in-flight unload token and reconciles guard
+     * service residency.
+     */
+    fun onAsyncUnloadFinished(token: Long, actuallyUnloaded: Boolean) {
+        var shouldStartGuard = false
+        var startGuardGen = 0L
+        var shouldStopGuard = false
+        val engineLoadedNow = isEngineLoaded()
+        synchronized(lock) {
+            if (token != 0L && unloadInFlightToken == token) {
+                val finishedReason = unloadInFlightReason
+                unloadInFlightToken = 0L
+                unloadInFlightReason = null
+                if (!actuallyUnloaded) {
+                    unloadDispatchedForResidency = false
+                    if (pendingReturnState?.reason == finishedReason &&
+                        finishedReason != UnloadReason.THERMAL_CRITICAL
+                    ) {
+                        pendingReturnState = null
+                    }
+                }
+            }
+            if (engineLoadedNow && startedActivities > 0 && !inBackground &&
+                unloadInFlightToken == 0L && !unloadDispatchedForResidency && !guardServiceActive
+            ) {
+                shouldStartGuard = true
+                startGuardGen = guardStartGeneration
+            } else if (!engineLoadedNow && guardServiceActive) {
+                guardStartGeneration++
+                guardServiceActive = false
+                shouldStopGuard = true
+            }
+        }
+        if (shouldStopGuard) {
+            stopGuardService()
+        } else if (shouldStartGuard) {
+            tryStartGuardService(startGuardGen)
         }
     }
 
@@ -265,6 +390,7 @@ internal class HtpLifecycleDefenseController(
             idleTimerGeneration++
             timerToCancel = idleTimer
             idleTimer = null
+            guardStartGeneration++
             guardServiceActive = false
             if (!protectedWork) {
                 unloadDispatchedForResidency = true
@@ -298,6 +424,7 @@ internal class HtpLifecycleDefenseController(
         var timerToCancel: TimerHandle? = null
         var shouldStopGuard = false
         var notifyForegroundNow = false
+        var unloadToken = 0L
         val engineLoadedNow = isEngineLoaded()
         synchronized(lock) {
             if (thermalUnloadLatched || unloadDispatchedForResidency || !engineLoadedNow) {
@@ -305,6 +432,9 @@ internal class HtpLifecycleDefenseController(
             }
             thermalUnloadLatched = true
             unloadDispatchedForResidency = true
+            unloadToken = nextUnloadToken++
+            unloadInFlightToken = unloadToken
+            unloadInFlightReason = UnloadReason.THERMAL_CRITICAL
             idleTimerGeneration++
             timerToCancel = idleTimer
             idleTimer = null
@@ -313,6 +443,7 @@ internal class HtpLifecycleDefenseController(
                 showThermalNotice = true,
             )
             pendingThermalNotice = true
+            guardStartGeneration++
             if (guardServiceActive) {
                 guardServiceActive = false
                 shouldStopGuard = true
@@ -322,7 +453,7 @@ internal class HtpLifecycleDefenseController(
         timerToCancel?.cancel()
         log("thermal status=$status (>= CRITICAL): cancelling generation and unloading HTP")
         cancelActiveGeneration()
-        unloadAsync(UnloadReason.THERMAL_CRITICAL)
+        unloadAsync(UnloadReason.THERMAL_CRITICAL, unloadToken)
         if (shouldStopGuard) {
             stopGuardService()
         }
@@ -364,34 +495,45 @@ internal class HtpLifecycleDefenseController(
             val handle = idleTimer
             startedActivities = 0
             changingConfigurations = false
-            localeRestartInFlight = false
+            localeRestartDeadlineMs = 0L
             inBackground = false
             backgroundEnteredAtMs = 0L
             idleTimer = null
             idleTimerGeneration++
             unloadDispatchedForResidency = false
+            unloadInFlightToken = 0L
+            unloadInFlightReason = null
             thermalUnloadLatched = false
             pendingReturnState = null
             pendingThermalNotice = false
             guardServiceActive = false
+            guardStartGeneration++
             handle
         }
         timerToCancel?.cancel()
+    }
+
+    private fun isLocaleRestartActiveLocked(nowMs: Long): Boolean {
+        if (localeRestartDeadlineMs == 0L) return false
+        if (nowMs <= localeRestartDeadlineMs) return true
+        localeRestartDeadlineMs = 0L
+        return false
     }
 
     private fun handleUiHiddenTrim() {
         var scheduleDelayMs: Long? = null
         var scheduleGen = 0L
         var logMsg: String? = null
+        val nowMs = clockMs()
         val protectedWork = isProtectedFromBackgroundUnload()
         val engineLoadedNow = isEngineLoaded()
         synchronized(lock) {
-            if (startedActivities > 0 && (changingConfigurations || localeRestartInFlight)) {
+            if (startedActivities > 0 && (changingConfigurations || isLocaleRestartActiveLocked(nowMs))) {
                 return
             }
             if (startedActivities == 0) {
                 changingConfigurations = false
-                localeRestartInFlight = false
+                localeRestartDeadlineMs = 0L
             }
             val decision = enterBackgroundLocked(
                 source = "trim_ui_hidden",
@@ -411,6 +553,7 @@ internal class HtpLifecycleDefenseController(
     private fun handleBackgroundSevereMemoryPressure(source: String) {
         var timerToCancel: TimerHandle? = null
         var shouldUnload = false
+        var unloadToken = 0L
         var shouldStopGuard = false
         val protectedWork = isProtectedFromBackgroundUnload()
         val engineLoadedNow = isEngineLoaded()
@@ -419,6 +562,9 @@ internal class HtpLifecycleDefenseController(
                 return
             }
             unloadDispatchedForResidency = true
+            unloadToken = nextUnloadToken++
+            unloadInFlightToken = unloadToken
+            unloadInFlightReason = UnloadReason.BACKGROUND_MEMORY_PRESSURE
             idleTimerGeneration++
             timerToCancel = idleTimer
             idleTimer = null
@@ -426,6 +572,7 @@ internal class HtpLifecycleDefenseController(
                 reason = UnloadReason.BACKGROUND_MEMORY_PRESSURE,
                 showThermalNotice = false,
             )
+            guardStartGeneration++
             if (guardServiceActive) {
                 guardServiceActive = false
                 shouldStopGuard = true
@@ -436,7 +583,7 @@ internal class HtpLifecycleDefenseController(
         if (shouldUnload) {
             log("background severe memory pressure ($source): unloading HTP immediately")
             cancelActiveGeneration()
-            unloadAsync(UnloadReason.BACKGROUND_MEMORY_PRESSURE)
+            unloadAsync(UnloadReason.BACKGROUND_MEMORY_PRESSURE, unloadToken)
         }
         if (shouldStopGuard) {
             stopGuardService()
@@ -486,6 +633,7 @@ internal class HtpLifecycleDefenseController(
 
     private fun onIdleTimerFired(expectedGen: Long) {
         var shouldUnload = false
+        var unloadToken = 0L
         var shouldStopGuard = false
         var elapsedMs = 0L
         val protectedWork = isProtectedFromBackgroundUnload()
@@ -498,11 +646,15 @@ internal class HtpLifecycleDefenseController(
                 return
             }
             unloadDispatchedForResidency = true
+            unloadToken = nextUnloadToken++
+            unloadInFlightToken = unloadToken
+            unloadInFlightReason = UnloadReason.BACKGROUND_IDLE
             elapsedMs = (clockMs() - backgroundEnteredAtMs).coerceAtLeast(0L)
             pendingReturnState = ReturnFromUnloadState(
                 reason = UnloadReason.BACKGROUND_IDLE,
                 showThermalNotice = false,
             )
+            guardStartGeneration++
             if (guardServiceActive) {
                 guardServiceActive = false
                 shouldStopGuard = true
@@ -512,19 +664,29 @@ internal class HtpLifecycleDefenseController(
         if (shouldUnload) {
             log("background idle timer expired after ${elapsedMs}ms: unloading HTP cleanly")
             cancelActiveGeneration()
-            unloadAsync(UnloadReason.BACKGROUND_IDLE)
+            unloadAsync(UnloadReason.BACKGROUND_IDLE, unloadToken)
         }
         if (shouldStopGuard) {
             stopGuardService()
         }
     }
 
-    private fun tryStartGuardService() {
+    private fun tryStartGuardService(expectedGuardGen: Long) {
         val started = startGuardService()
-        if (started) {
-            synchronized(lock) {
-                guardServiceActive = true
-            }
+        if (!started) return
+        val engineLoadedNow = isEngineLoaded()
+        val stillValid = synchronized(lock) {
+            val valid = guardStartGeneration == expectedGuardGen &&
+                engineLoadedNow &&
+                startedActivities > 0 &&
+                !inBackground &&
+                unloadInFlightToken == 0L &&
+                !unloadDispatchedForResidency
+            guardServiceActive = valid
+            valid
+        }
+        if (!stillValid) {
+            stopGuardService()
         }
     }
 
@@ -533,6 +695,7 @@ internal class HtpLifecycleDefenseController(
 
     companion object {
         const val DEFAULT_BACKGROUND_IDLE_UNLOAD_MS = 60_000L
+        const val DEFAULT_LOCALE_RESTART_GRACE_MS = 8_000L
 
         // Mirror ComponentCallbacks2.TRIM_MEMORY_* values so pure JVM tests stay
         // independent of Android framework stubs.

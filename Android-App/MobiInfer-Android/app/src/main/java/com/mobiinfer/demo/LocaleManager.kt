@@ -387,7 +387,12 @@ object LocaleManager {
         val intent = restartIntent ?: Intent(activity, activity::class.java)
         HtpLifecycleDefenseManager.onLocaleRestartInitiated()
         activity.finish()
-        activity.startActivity(intent)
+        try {
+            activity.startActivity(intent)
+        } catch (t: Throwable) {
+            HtpLifecycleDefenseManager.onLocaleRestartFailed()
+            throw t
+        }
         @Suppress("DEPRECATION")
         activity.overridePendingTransition(0, 0)
     }
@@ -407,7 +412,12 @@ object LocaleManager {
         val intent = restartIntent ?: Intent(activity, activity::class.java)
         HtpLifecycleDefenseManager.onLocaleRestartInitiated()
         activity.finish()
-        activity.startActivity(intent)
+        try {
+            activity.startActivity(intent)
+        } catch (t: Throwable) {
+            HtpLifecycleDefenseManager.onLocaleRestartFailed()
+            throw t
+        }
         @Suppress("DEPRECATION")
         activity.overridePendingTransition(0, 0)
     }

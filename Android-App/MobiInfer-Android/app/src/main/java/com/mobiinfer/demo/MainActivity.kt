@@ -2054,7 +2054,7 @@ class MainActivity : AppCompatActivity() {
             engine.onForeground()
         }
         ImageIdleReleaseController.onForeground()
-        reconcileDefensiveUnloadOnReturn()
+        val defensiveUnloadInProgress = reconcileDefensiveUnloadOnReturn()
         if (::localApiStatusCapsule.isInitialized) {
             localApiStatusCapsule.setActivityResumed(true)
         }
@@ -2187,7 +2187,7 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
-        if (!prepareChatAfterSettingsLoad()) {
+        if (!defensiveUnloadInProgress && !prepareChatAfterSettingsLoad()) {
             restorePendingConversationIfReady()
         }
     }
@@ -2219,10 +2219,10 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun reconcileDefensiveUnloadOnReturn() {
+    private fun reconcileDefensiveUnloadOnReturn(): Boolean {
         val returnState = HtpLifecycleDefenseManager.consumePendingReturnUnload()
         val deferredThermalNotice = HtpLifecycleDefenseManager.consumePendingThermalNotice()
-        if (returnState == null && !deferredThermalNotice) return
+        if (returnState == null && !deferredThermalNotice) return false
 
         val reacquired = if (::engine.isInitialized) ensureLiveEngineInstance() else false
         val engineReady = ::engine.isInitialized && !reacquired && engine.isReady
@@ -2239,10 +2239,8 @@ class MainActivity : AppCompatActivity() {
             pendingRestore = true
         }
         if (!engineReady || defensiveUnloadHappened) {
-            if (!engineReady) {
-                isModelReady = false
-                showLoading(false)
-            }
+            isModelReady = false
+            showLoading(false)
             if (modelSessionCoordinatorDelegate.isInitialized()) {
                 modelSessionCoordinator.resetAppliedPromptFingerprints()
             }
@@ -2253,6 +2251,7 @@ class MainActivity : AppCompatActivity() {
         if (returnState?.showThermalNotice == true || deferredThermalNotice) {
             Toast.makeText(this, R.string.thermal_critical_unload_notice, Toast.LENGTH_LONG).show()
         }
+        return defensiveUnloadHappened
     }
 
     private fun prepareChatAfterSettingsLoad(): Boolean =

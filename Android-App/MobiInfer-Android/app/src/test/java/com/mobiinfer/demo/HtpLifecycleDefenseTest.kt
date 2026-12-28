@@ -70,7 +70,9 @@ class HtpLifecycleDefenseTest {
 
     private class Harness(
         val idleTimeoutMs: Long = HtpLifecycleDefenseController.DEFAULT_BACKGROUND_IDLE_UNLOAD_MS,
+        val localeRestartGraceMs: Long = HtpLifecycleDefenseController.DEFAULT_LOCALE_RESTART_GRACE_MS,
         initialLoaded: Boolean = true,
+        val autoCompleteAsyncUnload: Boolean = true,
     ) {
         val scheduler = FakeScheduler()
         var localApiActive = false
@@ -78,42 +80,57 @@ class HtpLifecycleDefenseTest {
         var imageGenActive = false
         var engineLoaded = initialLoaded
         var guardServiceStartResult = true
+        var onGuardStartSideEffect: (() -> Unit)? = null
 
         val cancelCalls = mutableListOf<Unit>()
         val asyncUnloads = mutableListOf<HtpLifecycleDefenseController.UnloadReason>()
+        val dispatchedTokens = mutableListOf<Pair<HtpLifecycleDefenseController.UnloadReason, Long>>()
         val boundedTeardowns = mutableListOf<HtpLifecycleDefenseController.UnloadReason>()
         val foregroundThermalNotices = mutableListOf<HtpLifecycleDefenseController.UnloadReason>()
         var guardStartCount = 0
         var guardStopCount = 0
 
-        val controller = HtpLifecycleDefenseController(
-            idleTimeoutMs = idleTimeoutMs,
-            scheduler = scheduler,
-            clockMs = { scheduler.nowMs },
-            isLocalApiServiceActive = { localApiActive },
-            isImageApiServiceActive = { imageApiActive },
-            isImageGenerationActive = { imageGenActive },
-            isEngineLoaded = { engineLoaded },
-            cancelActiveGeneration = { cancelCalls += Unit },
-            unloadAsync = { reason ->
-                asyncUnloads += reason
-                engineLoaded = false
-            },
-            tearDownBounded = { reason ->
-                boundedTeardowns += reason
-                engineLoaded = false
-            },
-            startGuardService = {
-                guardStartCount++
-                guardServiceStartResult
-            },
-            stopGuardService = {
-                guardStopCount++
-            },
-            onThermalNoticeTriggered = { reason ->
-                foregroundThermalNotices += reason
-            },
-        )
+        lateinit var controller: HtpLifecycleDefenseController
+
+        init {
+            controller = HtpLifecycleDefenseController(
+                idleTimeoutMs = idleTimeoutMs,
+                localeRestartGraceMs = localeRestartGraceMs,
+                scheduler = scheduler,
+                clockMs = { scheduler.nowMs },
+                isLocalApiServiceActive = { localApiActive },
+                isImageApiServiceActive = { imageApiActive },
+                isImageGenerationActive = { imageGenActive },
+                isEngineLoaded = { engineLoaded },
+                cancelActiveGeneration = { cancelCalls += Unit },
+                unloadAsync = { reason, token ->
+                    dispatchedTokens += reason to token
+                    if (autoCompleteAsyncUnload) {
+                        val proceed = controller.shouldExecuteAsyncUnload(token, reason)
+                        if (proceed) {
+                            asyncUnloads += reason
+                            engineLoaded = false
+                        }
+                        controller.onAsyncUnloadFinished(token, actuallyUnloaded = proceed)
+                    }
+                },
+                tearDownBounded = { reason ->
+                    boundedTeardowns += reason
+                    engineLoaded = false
+                },
+                startGuardService = {
+                    guardStartCount++
+                    onGuardStartSideEffect?.invoke()
+                    guardServiceStartResult
+                },
+                stopGuardService = {
+                    guardStopCount++
+                },
+                onThermalNoticeTriggered = { reason ->
+                    foregroundThermalNotices += reason
+                },
+            )
+        }
     }
 
     @Test
@@ -286,6 +303,27 @@ class HtpLifecycleDefenseTest {
     }
 
     @Test
+    fun localeRestartGraceWindowExpiresAndClearsOnStartFailure() {
+        // 1. Deadline expires automatically if replacement Activity never starts (no permanent latch).
+        val h = Harness(localeRestartGraceMs = 8_000L)
+        h.controller.onActivityStarted()
+        h.controller.onLocaleRestartInitiated()
+        h.scheduler.advanceBy(8_001L)
+        h.controller.onActivityStopped(isChangingConfigurations = false)
+        assertTrue("Expired locale restart deadline must allow background transition", h.controller.isInBackground)
+        assertTrue(h.controller.hasPendingIdleTimer)
+
+        // 2. Explicit failure cleanup clears deadline immediately.
+        val h2 = Harness(localeRestartGraceMs = 8_000L)
+        h2.controller.onActivityStarted()
+        h2.controller.onLocaleRestartInitiated()
+        h2.controller.onLocaleRestartFailed()
+        h2.controller.onActivityStopped(isChangingConfigurations = false)
+        assertTrue("onLocaleRestartFailed must clear grace window immediately", h2.controller.isInBackground)
+        assertTrue(h2.controller.hasPendingIdleTimer)
+    }
+
+    @Test
     fun backgroundSevereTrimAndLowMemoryUnloadImmediatelyWhileForegroundTrimNeverForcesFullUnload() {
         val h = Harness()
         h.controller.onActivityStarted()
@@ -333,6 +371,91 @@ class HtpLifecycleDefenseTest {
         assertFalse(h.engineLoaded)
         assertEquals(3, h.asyncUnloads.size)
         assertEquals(HtpLifecycleDefenseController.UnloadReason.BACKGROUND_MEMORY_PRESSURE, h.asyncUnloads.last())
+    }
+
+    @Test
+    fun inFlightBackgroundUnloadAbortsOnForegroundReturnAndPostReturnLoadSupersedesToken() {
+        // 1. Background idle timer fires, user returns BEFORE async coroutine runs -> abort cleanly.
+        val h = Harness(autoCompleteAsyncUnload = false)
+        h.controller.onActivityStarted()
+        assertEquals(1, h.guardStartCount)
+
+        h.controller.onActivityStopped(isChangingConfigurations = false)
+        h.scheduler.advanceBy(60_000L)
+        assertEquals(1, h.dispatchedTokens.size)
+        val (reason, token) = h.dispatchedTokens.single()
+        assertEquals(HtpLifecycleDefenseController.UnloadReason.BACKGROUND_IDLE, reason)
+        assertTrue(h.controller.isUnloadInFlight)
+        assertEquals(1, h.guardStopCount)
+        assertFalse(h.controller.isGuardServiceActive)
+
+        // Returning to foreground while unload is still in flight must NOT start guard service yet.
+        h.controller.onActivityStarted()
+        assertEquals("Must not start guard service while unload is in flight", 1, h.guardStartCount)
+        assertFalse(h.controller.isGuardServiceActive)
+
+        // Coroutine wakes up, checks shouldExecuteAsyncUnload -> false -> aborts cleanly and re-arms guard.
+        assertFalse(
+            "Background unload must abort once app returned to foreground",
+            h.controller.shouldExecuteAsyncUnload(token, reason),
+        )
+        h.controller.onAsyncUnloadFinished(token, actuallyUnloaded = false)
+        assertFalse(h.controller.isUnloadInFlight)
+        assertTrue("Engine must remain loaded after aborted background unload", h.engineLoaded)
+        assertNull("Aborted background unload must clear stale return state", h.controller.consumePendingReturnState())
+        assertEquals("Guard service should restart once aborted unload clears", 2, h.guardStartCount)
+        assertTrue(h.controller.isGuardServiceActive)
+
+        // 2. Background unload queued, user returns and finishes fresh loadModel() -> stale token invalidated.
+        val h2 = Harness(autoCompleteAsyncUnload = false)
+        h2.controller.onActivityStarted()
+        h2.controller.onActivityStopped(isChangingConfigurations = false)
+        h2.controller.onTrimMemory(HtpLifecycleDefenseController.TRIM_MEMORY_COMPLETE)
+        val (trimReason, trimToken) = h2.dispatchedTokens.single()
+        h2.controller.onActivityStarted()
+        h2.engineLoaded = true
+        h2.controller.onEngineLoaded()
+        assertFalse(
+            "Stale background unload token must never kill a freshly loaded post-return model",
+            h2.controller.shouldExecuteAsyncUnload(trimToken, trimReason),
+        )
+        assertTrue(h2.controller.isGuardServiceActive)
+        h2.controller.onAsyncUnloadFinished(trimToken, actuallyUnloaded = false)
+        assertTrue(h2.engineLoaded)
+        assertTrue(h2.controller.isGuardServiceActive)
+    }
+
+    @Test
+    fun overlappingOnEngineLoadedDoesNotClearInFlightThermalCriticalUnloadOrNotice() {
+        val h = Harness(autoCompleteAsyncUnload = false)
+        h.controller.onActivityStarted()
+        assertEquals(1, h.guardStartCount)
+
+        // Thermal critical fires while a loadModel() is in flight on the native dispatcher.
+        assertTrue(h.controller.onThermalStatusChanged(HtpLifecycleDefenseController.THERMAL_STATUS_CRITICAL))
+        val (reason, token) = h.dispatchedTokens.single()
+        assertEquals(HtpLifecycleDefenseController.UnloadReason.THERMAL_CRITICAL, reason)
+        assertTrue(h.controller.isUnloadInFlight)
+        assertFalse(h.controller.isGuardServiceActive)
+
+        // loadModel() finishes just before the queued thermal unload enters native dispatcher.
+        h.engineLoaded = true
+        h.controller.onEngineLoaded()
+        assertTrue(
+            "Thermal unload must still proceed even after overlapping loadModel() completes",
+            h.controller.shouldExecuteAsyncUnload(token, reason),
+        )
+        assertEquals("Must not restart guard service during thermal unload", 1, h.guardStartCount)
+        assertFalse(h.controller.isGuardServiceActive)
+
+        // Queued thermal unload drains and completes -> thermal return state and notice remain intact.
+        h.engineLoaded = false
+        h.controller.onAsyncUnloadFinished(token, actuallyUnloaded = true)
+        assertFalse(h.controller.isUnloadInFlight)
+        val returnState = h.controller.consumePendingReturnState()
+        assertNotNull("Thermal return state must not be wiped by overlapping onEngineLoaded()", returnState)
+        assertEquals(HtpLifecycleDefenseController.UnloadReason.THERMAL_CRITICAL, returnState!!.reason)
+        assertTrue(returnState.showThermalNotice)
     }
 
     @Test
@@ -427,7 +550,7 @@ class HtpLifecycleDefenseTest {
     }
 
     @Test
-    fun guardServiceStartsOnlyInForegroundAndStopsWhenEngineUnloads() {
+    fun guardServiceStartsOnlyInForegroundStopsOnUnloadAndHandlesOsDestroyAndToctou() {
         val h = Harness(initialLoaded = false)
         h.controller.onActivityStarted()
         assertEquals("No guard service needed before any model is loaded", 0, h.guardStartCount)
@@ -438,6 +561,13 @@ class HtpLifecycleDefenseTest {
         assertEquals(1, h.guardStartCount)
         assertTrue(h.controller.isGuardServiceActive)
 
+        // OS stops the service independently -> onGuardServiceDestroyed clears stale flag so next foreground restarts it.
+        h.controller.onGuardServiceDestroyed()
+        assertFalse(h.controller.isGuardServiceActive)
+        h.controller.onActivityStarted()
+        assertEquals(2, h.guardStartCount)
+        assertTrue(h.controller.isGuardServiceActive)
+
         // Engine unloads -> stops guard service.
         h.engineLoaded = false
         h.controller.onEngineUnloadedOrDestroyed()
@@ -446,14 +576,15 @@ class HtpLifecycleDefenseTest {
 
         // Engine finishes loading while backgrounded -> does NOT call startService in background; arms idle timer.
         h.controller.onActivityStopped(isChangingConfigurations = false)
+        h.controller.onActivityStopped(isChangingConfigurations = false)
         h.engineLoaded = true
         h.controller.onEngineLoaded()
-        assertEquals("Must never startService while backgrounded", 1, h.guardStartCount)
+        assertEquals("Must never startService while backgrounded", 2, h.guardStartCount)
         assertTrue(h.controller.hasPendingIdleTimer)
 
         // Returning to foreground cancels timer and starts guard service safely.
         h.controller.onActivityStarted()
-        assertEquals(2, h.guardStartCount)
+        assertEquals(3, h.guardStartCount)
         assertFalse(h.controller.hasPendingIdleTimer)
         assertTrue(h.controller.isGuardServiceActive)
 
@@ -463,12 +594,37 @@ class HtpLifecycleDefenseTest {
         h.guardServiceStartResult = false
         h.engineLoaded = true
         h.controller.onEngineLoaded()
-        assertEquals(3, h.guardStartCount)
+        assertEquals(4, h.guardStartCount)
         assertFalse(h.controller.isGuardServiceActive)
         h.guardServiceStartResult = true
         h.controller.onActivityStarted()
-        assertEquals(4, h.guardStartCount)
+        assertEquals(5, h.guardStartCount)
         assertTrue(h.controller.isGuardServiceActive)
+
+        // TOCTOU #1: engine unloads while startGuardService() IPC is executing -> immediately stops and stays inactive.
+        val hToctouUnload = Harness(initialLoaded = false)
+        hToctouUnload.controller.onActivityStarted()
+        hToctouUnload.engineLoaded = true
+        hToctouUnload.onGuardStartSideEffect = {
+            hToctouUnload.engineLoaded = false
+            hToctouUnload.controller.onEngineUnloadedOrDestroyed()
+        }
+        hToctouUnload.controller.onEngineLoaded()
+        assertEquals(1, hToctouUnload.guardStartCount)
+        assertEquals("Invalidated guard start must immediately call stopGuardService()", 1, hToctouUnload.guardStopCount)
+        assertFalse(hToctouUnload.controller.isGuardServiceActive)
+
+        // TOCTOU #2: app moves to background during startGuardService() -> immediately stops and stays inactive.
+        val hToctouBg = Harness(initialLoaded = false)
+        hToctouBg.controller.onActivityStarted()
+        hToctouBg.engineLoaded = true
+        hToctouBg.onGuardStartSideEffect = {
+            hToctouBg.controller.onActivityStopped(isChangingConfigurations = false)
+        }
+        hToctouBg.controller.onEngineLoaded()
+        assertEquals(1, hToctouBg.guardStartCount)
+        assertEquals(1, hToctouBg.guardStopCount)
+        assertFalse(hToctouBg.controller.isGuardServiceActive)
     }
 
     @Test
@@ -542,7 +698,7 @@ class HtpLifecycleDefenseTest {
     }
 
     @Test
-    fun imageEngineBoundedTaskRemovedTeardownReleasesIdleEngineAndSkipsColdNull() {
+    fun imageEngineBoundedTaskRemovedTeardownRespectsProcessBusyAndPreservesDualStackFence() {
         // Cold process with no engine -> returns true immediately without initializing.
         assertTrue(LlamaEngine.tearDownForTaskRemovalBounded(500L))
         assertTrue(ImageEngine.tearDownIdleForTaskRemovalBounded(500L))
@@ -562,6 +718,10 @@ class HtpLifecycleDefenseTest {
         assertEquals(1, freeCount.get())
         assertTrue(engine.isDestroyed)
         assertNull(ImageEngine.getInstanceOrNull())
+        assertTrue(
+            "Teardown must route through DualStackArbitrator.destroyImageEngineAsync to preserve FIFO fence",
+            DualStackArbitrator.leaseEngine.hasPendingImageTeardown(),
+        )
     }
 
     @Test
