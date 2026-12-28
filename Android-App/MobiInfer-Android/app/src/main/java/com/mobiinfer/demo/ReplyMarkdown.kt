@@ -9,8 +9,11 @@ internal class ReplyCompletion {
     @Volatile var confirmed = false
         private set
 
-    fun record(event: LocalServerChatClient.StreamEvent.Completed?) {
-        confirmed = event?.finishReason == "stop" && event.toolCalls.isEmpty()
+    fun record(
+        event: LocalServerChatClient.StreamEvent.Completed?,
+        formatter: ServerFirstChatBridge.StreamChunkFormatter,
+    ) {
+        confirmed = event?.finishReason == "stop" && event.toolCalls.isEmpty() && !formatter.hasReasoningAfterContent
     }
 }
 

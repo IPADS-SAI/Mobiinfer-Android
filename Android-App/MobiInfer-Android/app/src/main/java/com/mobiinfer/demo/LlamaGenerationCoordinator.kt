@@ -491,7 +491,7 @@ internal class LlamaGenerationCoordinator(
             )
             setNativeHistorySyncedWithBridge(false)
             setState(LlamaState.ModelReady)
-            completion?.record(completed)
+            completion?.record(completed, formatter)
         } catch (e: CancellationException) {
             Log.i(TAG, "Loopback SSE generation cancelled.")
             requestDiagnosticsStore.recordTurn(
