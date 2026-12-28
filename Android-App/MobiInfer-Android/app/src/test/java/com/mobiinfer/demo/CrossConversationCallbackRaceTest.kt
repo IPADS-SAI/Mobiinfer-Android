@@ -12,6 +12,7 @@ class CrossConversationCallbackRaceTest {
 
     @Test
     fun delayedDownloadCardActionsCannotCrossAReusedMessageId() {
+        val model = ModelInfo.DEFAULT_MODEL
         val messages = mutableListOf<ChatMessage>()
         val adapter = allocateWithoutConstructor<ChatAdapter>()
         val removed = mutableListOf<Long>()
@@ -23,6 +24,7 @@ class CrossConversationCallbackRaceTest {
             activity = allocateWithoutConstructor<AppCompatActivity>(),
             messages = messages,
             chatAdapter = adapter,
+            selectedModelId = { model.id },
             nextMessageId = { 8L },
             removeMessage = { removed += it },
             scrollToBottom = {},
@@ -33,9 +35,9 @@ class CrossConversationCallbackRaceTest {
             onFocusInput = { focusRequests++ },
         )
 
-        val conversationA = ChatMessage.ModelDownloadPrompt(8L, "Model A")
+        val conversationA = ChatMessage.ModelDownloadPrompt(8L, model.displayName)
         messages += conversationA
-        installActiveCard(coordinator, id = conversationA.id, modelId = "model-a")
+        installActiveCard(coordinator, id = conversationA.id, model = model)
 
         // A conversation switch or delete detaches the old card before the new
         // conversation can create its first card. Message ids intentionally
@@ -46,9 +48,9 @@ class CrossConversationCallbackRaceTest {
         inputStates.clear()
         focusRequests = 0
         messages.clear()
-        val conversationB = ChatMessage.ModelDownloadPrompt(8L, "Model A")
+        val conversationB = ChatMessage.ModelDownloadPrompt(8L, model.displayName)
         messages += conversationB
-        installActiveCard(coordinator, id = conversationB.id, modelId = "model-a")
+        installActiveCard(coordinator, id = conversationB.id, model = model)
 
         assertFalse(ChatAdapter.DiffCallback().areContentsTheSame(conversationA, conversationB))
         assertFalse(messages.any { it === conversationA })
@@ -76,6 +78,7 @@ class CrossConversationCallbackRaceTest {
 
     @Test
     fun detachedDownloadCardRejectsLateCancelAfterDeleteBeforeReplacement() {
+        val model = ModelInfo.DEFAULT_MODEL
         val messages = mutableListOf<ChatMessage>()
         val adapter = allocateWithoutConstructor<ChatAdapter>()
         var callbackCount = 0
@@ -83,6 +86,7 @@ class CrossConversationCallbackRaceTest {
             activity = allocateWithoutConstructor<AppCompatActivity>(),
             messages = messages,
             chatAdapter = adapter,
+            selectedModelId = { model.id },
             nextMessageId = { 11L },
             removeMessage = { callbackCount++ },
             scrollToBottom = {},
@@ -93,9 +97,9 @@ class CrossConversationCallbackRaceTest {
             onFocusInput = { callbackCount++ },
         )
 
-        val deleted = ChatMessage.ModelDownloadPrompt(11L, "Model A")
+        val deleted = ChatMessage.ModelDownloadPrompt(11L, model.displayName)
         messages += deleted
-        installActiveCard(coordinator, id = deleted.id, modelId = "model-a")
+        installActiveCard(coordinator, id = deleted.id, model = model)
         coordinator.detach()
         callbackCount = 0
         messages.clear()
@@ -108,13 +112,13 @@ class CrossConversationCallbackRaceTest {
         assertFalse(coordinator.hasActiveCard)
     }
 
-    private fun installActiveCard(coordinator: InlineDownloadCoordinator, id: Long, modelId: String) {
+    private fun installActiveCard(coordinator: InlineDownloadCoordinator, id: Long, model: ModelInfo) {
         val field = coordinator.javaClass.getDeclaredField("inlineDownload")
         field.isAccessible = true
         val cardClass = field.type
-        val constructor = cardClass.getDeclaredConstructor(Long::class.javaPrimitiveType, String::class.java)
+        val constructor = cardClass.getDeclaredConstructor(Long::class.javaPrimitiveType, ModelInfo::class.java)
         constructor.isAccessible = true
-        field.set(coordinator, constructor.newInstance(id, modelId))
+        field.set(coordinator, constructor.newInstance(id, model))
     }
 
     @Suppress("UNCHECKED_CAST")
