@@ -191,6 +191,7 @@
 <string name="htp_load_rejected_message">FastRPC hat das Laden der HTP-Inferenzbibliothek abgelehnt (0x80000406). Prüfe die NPU-Kompatibilität zwischen Geräte-Firmware und dieser App-Version.\n\n%1$s</string>
 <string name="home_chipset_summary">Aktueller Chip %1$s · %2$s</string>
 <string name="home_chipset_standard">GPU / CPU (eventuell langsamer)</string>
+<string name="home_chipset_temporary_fallback">Vorübergehend wird die GPU oder CPU verwendet. Ihre Modellauswahl bleibt gespeichert. Beim nächsten App-Start wird die NPU erneut geprüft.</string>
 <string name="home_chipset_htp_rejected">NPU nicht verfügbar · CPU / GPU verfügbar (eventuell langsamer)</string>
 <string name="home_chipset_checking">NPU wird geprüft</string>
 <string name="home_chipset_htp">✓ NPU unterstützt</string>

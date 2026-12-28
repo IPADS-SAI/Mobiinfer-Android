@@ -608,6 +608,7 @@ class ChatAdapter(
                 probing -> R.string.home_chipset_checking
                 htpProbeCrashed -> R.string.htp_probe_crashed_fallback
                 htpRejected -> R.string.home_chipset_htp_rejected
+                LlamaEngine.willRetryHtpProbeOnRestart() -> R.string.home_chipset_temporary_fallback
                 standard -> R.string.home_chipset_standard
                 else -> R.string.home_chipset_htp
             })

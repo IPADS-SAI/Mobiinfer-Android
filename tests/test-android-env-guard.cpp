@@ -1,3 +1,4 @@
+#include "android_backend_policy.h"
 #include "android_env_guard.h"
 #include "android_openmp.h"
 #include "android_prop_bridge.h"
@@ -151,6 +152,34 @@ static void test_hexagon_htp_arch_detection() {
           "v85 does not enable v81 prefetch profile");
     CHECK(!use_v81_16g_q2k_prefetch_profile(true, true, true, 11200, 4096, 0),
           "unknown arch does not enable v81 prefetch profile");
+}
+
+static void test_backend_probe_policy() {
+    using namespace mobiinfer;
+    ScopedEnvGuard scoped;
+    scoped.unset("GGML_DISABLE_VULKAN");
+    scoped.unset("GGML_DISABLE_HEXAGON");
+    constexpr int both = kProbeHtp | kProbeVulkan;
+    CHECK(android_allowed_backends("") == both, "automatic mode may probe both");
+    CHECK(android_allowed_backends("CpU") == 0, "explicit CPU prevents both probes");
+    CHECK(android_allowed_backends("GPU") == kProbeVulkan, "forced GPU skips HTP");
+    CHECK(android_allowed_backends("vulkan") == kProbeVulkan, "forced Vulkan skips HTP");
+    CHECK(android_allowed_backends("htp") == both, "HTP preference retains GPU fallback");
+    scoped.set("GGML_DISABLE_VULKAN", "");
+    CHECK(android_allowed_backends("") == kProbeHtp, "an empty Vulkan disable flag still applies");
+    CHECK(android_allowed_backends("GPU") == 0, "forced GPU respects a Vulkan disable flag");
+    CHECK(android_restrict_backends(both) == kProbeHtp, "a ready result cannot undo a Vulkan opt-out");
+    CHECK(env_equals("GGML_DISABLE_VULKAN", ""), "preserve original Vulkan flag");
+    scoped.set("GGML_DISABLE_HEXAGON", "0");
+    CHECK(android_restrict_backends(both) == 0, "a present Hexagon opt-out survives a ready result");
+    CHECK(env_equals("GGML_DISABLE_HEXAGON", "0"), "preserve original Hexagon flag");
+    scoped.unset("GGML_DISABLE_HEXAGON");
+    scoped.unset("GGML_DISABLE_VULKAN");
+    CHECK(android_restrict_backends(kProbeVulkan) == kProbeVulkan, "child process permits only its own backend");
+    CHECK(android_restrict_backends(both) == kProbeVulkan, "registry restrictions are monotonic");
+    CHECK(android_restrict_backends(0) == 0, "with no ready backend, only CPU remains");
+    CHECK(android_env_is_set("GGML_DISABLE_HEXAGON") && android_env_is_set("GGML_DISABLE_VULKAN"),
+          "both registries are gated before initialization");
 }
 
 static void test_idle_snapshot_precision() {
@@ -1771,6 +1800,7 @@ static void test_dspine_draft_upper_htp_pin_policy() {
 int main() {
     test_qwen4_target_sync_default();
     test_hexagon_htp_arch_detection();
+    test_backend_probe_policy();
     test_idle_snapshot_precision();
     test_set_and_restore_absent_env();
     test_overwrite_and_restore_existing_env();

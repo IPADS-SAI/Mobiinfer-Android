@@ -78,6 +78,8 @@ class LlamaEngine private constructor(
         internal fun canReuseLocalVersion(context: Context, model: ModelInfo): Boolean =
             !model.isLocal || (model.localFiles == loadedLocalFiles && modelsExist(context, model))
 
+        @Volatile private var temporaryBackendFallback = true
+        @Volatile private var retryHtpProbeOnRestart = false
         private val _activeBackend = MutableStateFlow(RuntimeBackend.CPU)
         val activeBackendFlow: StateFlow<RuntimeBackend> = _activeBackend.asStateFlow()
 
@@ -181,6 +183,18 @@ class LlamaEngine private constructor(
             loadedBackendDescription.ifBlank { activeBackendDescription }
 
         fun isBackendProbed(): Boolean = _backendProbed.value
+
+        internal fun isTemporaryBackendFallback(): Boolean = isBackendProbed() && temporaryBackendFallback
+
+        internal fun willRetryHtpProbeOnRestart(): Boolean = isBackendProbed() && retryHtpProbeOnRestart
+
+        internal fun orphanCleanupBackend(): RuntimeBackend? =
+            CapabilityProbePolicy.orphanCleanupBackend(isBackendProbed(), temporaryBackendFallback, getActiveBackend())
+
+        internal fun confirmFallbackSelection(context: Context, modelId: String): Boolean =
+            ModelPrefsStore.confirmFallbackSelection(
+                ModelPrefsStore.prefs(context), isTemporaryBackendFallback(), modelId,
+            )
 
         /** Suspends until native backend probing completes so downloads never capture the wrong repo. */
         suspend fun awaitBackendProbed() {
@@ -445,6 +459,7 @@ class LlamaEngine private constructor(
             context,
             backendProbed = _backendProbed.value,
             activeBackend = getActiveBackend(),
+            temporaryFallback = temporaryBackendFallback,
             modelsExistCheck = { model -> modelsExist(context, model) }
         )
         fun markModelSwitched(context: Context) = ModelPrefsStore.markModelSwitched(context)
@@ -1142,13 +1157,33 @@ class LlamaEngine private constructor(
                 Log.i(TAG, CpuFeatures.summary())
                 CpuFeatures.preloadBestGgmlCpu()
 
+                // Complete the isolated backend handshake before loading the main
+                // library, whose registry construction may initialize a backend.
+                val mediaTek = isMediaTekDevice()
+                val initDecision = probeLog.resolveInitDecision(mediaTek)
+                var capabilityProfile: DeviceCapabilityProfile? = null
+                try {
+                    val allowed = DeviceCapabilityProbeNative.restrictBackends(
+                        if (initDecision.allowHtp) CapabilityProbePolicy.ALL else CapabilityProbePolicy.VULKAN,
+                    )
+                    capabilityProfile = CapabilityProbeCoordinator.ensureProfile(context, allowed)
+                    for ((backend, result) in capabilityProfile.backends) {
+                        Log.i(TAG, "Isolated probe $backend: ${result.status} ${result.reasonCode}")
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    Log.w(TAG, "Capability probe unavailable, continuing with safe backend fallback", e)
+                }
+                val enabled = DeviceCapabilityProbeNative.restrictBackends(
+                    CapabilityProbePolicy.readyMask(capabilityProfile),
+                )
                 System.loadLibrary("mobiinfer")
                 runCatchingNonCancellation { nativeSetFilesDir(context.filesDir.absolutePath) }
                     .onFailure { Log.w(TAG, "Failed to register native files dir", it) }
                 runCatchingNonCancellation { nativeSetCacheDir(context.cacheDir.absolutePath) }
                     .onFailure { Log.w(TAG, "Failed to register native cache dir", it) }
 
-                val initDecision = probeLog.resolveInitDecision(isMediaTekDevice())
                 if (initDecision.crashedFallback) {
                     Log.w(
                         TAG,
@@ -1163,7 +1198,7 @@ class LlamaEngine private constructor(
                 }
                 init(
                     nativeLibDir,
-                    allowHtp = initDecision.allowHtp,
+                    allowHtp = initDecision.allowHtp && CapabilityProbePolicy.enabled(enabled, ProbeBackend.HEXAGON),
                     probePath = initDecision.probePath,
                 )
                 try {
@@ -1198,6 +1233,10 @@ class LlamaEngine private constructor(
                 activeBackendDescription = formattedDesc
                 activeLowVmem = probedLowVmem
                 _htpLoadRejected.value = consumeHtpLoadRejection() && !probedBackend.isHexagonNpu
+                temporaryBackendFallback = !mediaTek &&
+                    CapabilityProbePolicy.temporaryFallback(capabilityProfile, probedBackend)
+                retryHtpProbeOnRestart = temporaryBackendFallback && initDecision.allowHtp &&
+                    capabilityProfile?.backends?.get(ProbeBackend.HEXAGON)?.reasonCode != "hexagon_policy_disabled"
                 _activeBackend.value = probedBackend
                 _backendProbed.value = true
                 applyDefaultModelIfNeeded(context)
@@ -1221,6 +1260,8 @@ class LlamaEngine private constructor(
                 _activeBackend.value = RuntimeBackend.CPU
                 _backendProbed.value = true
                 _state.value = LlamaState.Error(wrapped)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to load native library", e)
                 RuntimeLogBuffer.log("backend", "Native init failed: ${e.javaClass.simpleName}: ${e.message}")

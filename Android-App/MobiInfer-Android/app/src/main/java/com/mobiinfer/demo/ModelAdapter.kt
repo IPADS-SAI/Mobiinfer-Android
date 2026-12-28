@@ -349,6 +349,8 @@ class ModelAdapter(
             }
             if (activeTier.id != currentSelectedId) {
                 selectTierAtPosition(clickedPos, group, activeTier)
+            } else if (LlamaEngine.isTemporaryBackendFallback()) {
+                onModelSelected(activeTier)
             }
         }
 
