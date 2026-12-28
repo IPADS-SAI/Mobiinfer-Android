@@ -118,5 +118,10 @@ data class InferenceMetrics(
     val imageProcessingMs: Long?,
     val prefillTokensPerSecond: Double?,
     val decodeTokensPerSecond: Double?,
-    val totalMs: Long
+    val totalMs: Long,
+    val prefillTokens: Int? = null,
+    val decodeTokens: Int? = null,
+    val contextUsedTokens: Int? = null,
+    val contextLimitTokens: Int? = null,
+    val contextFoldSavedTokens: Int? = null,
 )

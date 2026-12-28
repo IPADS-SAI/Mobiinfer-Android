@@ -2083,14 +2083,22 @@ class MainActivity : AppCompatActivity() {
             } else {
                 null
             }
-            if (ChatModelSessionCoordinator.isToolPromptStale(
-                    includeToolPromptCheck = true,
-                    appliedImageTool = appliedTool,
-                    currentImageTool = LlamaEngine.isImageToolEnabled(applicationContext),
-                    appliedAgentFingerprint = appliedAgentFingerprint,
-                    currentAgentFingerprint = agentToolsCoordinator.promptFingerprint(),
-                )
-            ) {
+            val reloadReason = ChatModelSessionCoordinator.resolveToolPromptReloadReason(
+                includeToolPromptCheck = true,
+                appliedImageTool = appliedTool,
+                currentImageTool = LlamaEngine.isImageToolEnabled(applicationContext),
+                appliedAgentFingerprint = appliedAgentFingerprint,
+                currentAgentFingerprint = agentToolsCoordinator.promptFingerprint(),
+            )
+            if (reloadReason != ChatModelSessionCoordinator.ToolPromptReloadReason.NONE) {
+                val toastRes = when (reloadReason) {
+                    ChatModelSessionCoordinator.ToolPromptReloadReason.IMAGE_TOOL_ONLY ->
+                        R.string.config_reload_for_prompt
+                    ChatModelSessionCoordinator.ToolPromptReloadReason.AGENT_TOOLS ->
+                        R.string.config_reload_for_tools
+                    ChatModelSessionCoordinator.ToolPromptReloadReason.NONE ->
+                        R.string.config_reload_for_tools
+                }
                 lifecycleScope.launch {
                     runCatchingNonCancellation { engine.unloadModel() }
                     isModelReady = false
@@ -2099,7 +2107,7 @@ class MainActivity : AppCompatActivity() {
                     }
                     Toast.makeText(
                         this@MainActivity,
-                        R.string.config_reload_for_prompt,
+                        toastRes,
                         Toast.LENGTH_SHORT
                     ).show()
                 }

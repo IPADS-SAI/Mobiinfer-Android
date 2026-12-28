@@ -323,8 +323,38 @@ internal class ChatPromptExecutionCoordinator(
 
                 val inferenceStartNs = System.nanoTime()
                 if (resetStatsForTextOnlyTurn) engine.resetPerformanceStats()
+                var appliedFoldStats: ContextFolder.FoldStats? = null
+                var compactBannerHoldUntilNs = 0L
+                val foldStatusJob = launch {
+                    engine.contextFoldStats.collect { fold ->
+                        if (fold != null && fold.didFold) {
+                            appliedFoldStats = fold
+                            compactBannerHoldUntilNs = System.nanoTime() + 700_000_000L
+                            chatAdapter.updatePrefillStatus(
+                                aiMsgId,
+                                activity.getString(R.string.context_folding_in_progress),
+                            )
+                            kotlinx.coroutines.delay(700L)
+                            if (engine.prefillProgress.value == null) {
+                                chatAdapter.updatePrefillStatus(
+                                    aiMsgId,
+                                    activity.getString(
+                                        R.string.context_folding_done_prefilling,
+                                        fold.savedEstTokens.coerceAtLeast(1),
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                }
                 val prefillStatusJob = launch {
                     engine.prefillProgress.collect { progress ->
+                        if (progress == null && System.nanoTime() < compactBannerHoldUntilNs) {
+                            return@collect
+                        }
+                        if (System.nanoTime() < compactBannerHoldUntilNs) {
+                            return@collect
+                        }
                         val label = progress?.formatLabel(
                             formatWithRate = { evaluated, total, rate ->
                                 activity.getString(R.string.prefill_progress_with_rate, evaluated, total, rate)
@@ -339,6 +369,7 @@ internal class ChatPromptExecutionCoordinator(
                 try {
                     engine.sendUserPrompt(promptOverride ?: userMsg).collect { token ->
                         prefillStatusJob.cancel()
+                        foldStatusJob.cancel()
                         response.append(token)
                         val visible = AgentToolsProtocol.stripToolCalls(response.toString())
                         setAiText(aiMsgId, visible)
@@ -346,16 +377,24 @@ internal class ChatPromptExecutionCoordinator(
                     }
                 } finally {
                     prefillStatusJob.cancel()
+                    foldStatusJob.cancel()
                 }
 
                 val (prefillRate, decodeRate) = engine.readPerformanceRates()
+                val statsSnapshot = engine.readPerformanceStatsSnapshot()
                 val visionEncodingMs = if (imageProcessingMs != null) engine.readVisionEncodingMs() else null
                 val inferenceMs = (System.nanoTime() - inferenceStartNs) / 1_000_000
+                val savedFoldTokens = appliedFoldStats?.takeIf { it.didFold }?.savedEstTokens?.takeIf { it > 0 }
                 metrics = InferenceMetrics(
                     imageProcessingMs = visionEncodingMs ?: imageProcessingMs,
                     prefillTokensPerSecond = prefillRate,
                     decodeTokensPerSecond = decodeRate,
                     totalMs = inferenceMs + (imageProcessingMs ?: 0),
+                    prefillTokens = statsSnapshot.prefillTokens.takeIf { it > 0 },
+                    decodeTokens = statsSnapshot.decodeTokens.takeIf { it > 0 },
+                    contextUsedTokens = statsSnapshot.contextUsedTokens.takeIf { it > 0 },
+                    contextLimitTokens = statsSnapshot.contextLimitTokens.takeIf { it > 0 },
+                    contextFoldSavedTokens = savedFoldTokens,
                 )
                 val truncation = engine.lastGenerationTruncationInfo()
                 val (truncationStatus, truncationNotice) =
@@ -374,6 +413,23 @@ internal class ChatPromptExecutionCoordinator(
                     AgentToolsProtocol.parseAgentToolCalls(response.toString()).isNotEmpty()
                 ) {
                     runAgentToolsFollowUpLoop(aiMsgId, userMsg, response.toString())
+                    val (finalPrefillRate, finalDecodeRate) = engine.readPerformanceRates()
+                    val finalStats = engine.readPerformanceStatsSnapshot()
+                    val finalFoldSaved = engine.contextFoldStats.value
+                        ?.takeIf { it.didFold }?.savedEstTokens?.takeIf { it > 0 }
+                        ?: savedFoldTokens
+                    val finalInferenceMs = (System.nanoTime() - inferenceStartNs) / 1_000_000
+                    metrics = InferenceMetrics(
+                        imageProcessingMs = visionEncodingMs ?: imageProcessingMs,
+                        prefillTokensPerSecond = finalPrefillRate ?: prefillRate,
+                        decodeTokensPerSecond = finalDecodeRate ?: decodeRate,
+                        totalMs = finalInferenceMs + (imageProcessingMs ?: 0),
+                        prefillTokens = finalStats.prefillTokens.takeIf { it > 0 } ?: statsSnapshot.prefillTokens.takeIf { it > 0 },
+                        decodeTokens = finalStats.decodeTokens.takeIf { it > 0 } ?: statsSnapshot.decodeTokens.takeIf { it > 0 },
+                        contextUsedTokens = finalStats.contextUsedTokens.takeIf { it > 0 } ?: statsSnapshot.contextUsedTokens.takeIf { it > 0 },
+                        contextLimitTokens = finalStats.contextLimitTokens.takeIf { it > 0 } ?: statsSnapshot.contextLimitTokens.takeIf { it > 0 },
+                        contextFoldSavedTokens = finalFoldSaved,
+                    )
                 }
             } catch (e: CancellationException) {
                 status = activity.getString(R.string.reply_stopped)

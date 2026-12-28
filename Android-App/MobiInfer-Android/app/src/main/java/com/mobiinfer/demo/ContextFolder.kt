@@ -149,10 +149,16 @@ object ContextFolder {
         contextSize: Int,
         policy: ContextCompressionPolicy = ContextCompressionPolicy.DEFAULT,
         summarizer: TurnSummarizer? = null,
+        toolSchemasJson: String? = null,
     ): FoldResult {
         val cleanSystem = systemPrompt?.takeIf { it.isNotBlank() }
+        val toolOverheadTokens = if (toolSchemasJson.isNullOrBlank()) {
+            0
+        } else {
+            estimateMessageTokens(LocalServerChatClient.ChatMessage.System(toolSchemasJson)) + 24
+        }
         val rawMessages = assembleMessages(cleanSystem, history, currentUserMessage)
-        val originalEstTokens = estimateMessagesTokens(rawMessages)
+        val originalEstTokens = estimateMessagesTokens(rawMessages) + toolOverheadTokens
         val triggerTokens = policy.foldTriggerTokens(contextSize)
 
         if (!policy.enabled || history.isEmpty()) {
@@ -172,7 +178,7 @@ object ContextFolder {
         // the most recent `policy.recentToolTurns` tool observations.
         val stage1 = foldOlderToolObservations(history, policy)
         val stage1Messages = assembleMessages(cleanSystem, stage1.messages, currentUserMessage)
-        val stage1EstTokens = estimateMessagesTokens(stage1Messages)
+        val stage1EstTokens = estimateMessagesTokens(stage1Messages) + toolOverheadTokens
 
         // Stage 2: When estimated prompt tokens exceed `contextSize * foldTriggerRatio`,
         // fold older middle turns into `[Earlier Conversation Summary]` while preserving
@@ -191,109 +197,156 @@ object ContextFolder {
             )
         }
 
-        val turns = groupIntoTurns(stage1.messages)
-        val recentCount = policy.recentTurns.coerceAtMost(turns.size)
-        val olderCount = (turns.size - recentCount).coerceAtLeast(0)
-        if (olderCount <= 0) {
+        val targetBudgetTokens = policy.targetBudgetTokens(contextSize)
+        // Leave >=20% headroom below n_ctx for real BPE tokenizer variance + reply tokens
+        // so Stage 2 never emits a prompt that still triggers HTTP 400 exceed_context_size_error.
+        val hardSafeBudgetTokens = (contextSize.toDouble() * 0.80).toInt().coerceAtLeast(targetBudgetTokens)
+        val ackTokens = estimateMessageTokens(LocalServerChatClient.ChatMessage.Assistant(SUMMARY_ACK))
+
+        fun buildStage2Candidate(
+            sourceHistory: List<LocalServerChatClient.ChatMessage>,
+            foldedToolsCount: Int,
+            requestedRecent: Int,
+        ): FoldResult? {
+            val turns = groupIntoTurns(sourceHistory)
+            val recentCount = requestedRecent.coerceIn(0, turns.size)
+            val olderCount = (turns.size - recentCount).coerceAtLeast(0)
+            if (olderCount <= 0) return null
+
+            val olderTurns = turns.subList(0, olderCount)
+            val recentTurns = turns.subList(olderCount, turns.size)
+
+            val foldableTurns = ArrayList<ConversationTurn>(olderTurns.size)
+            val preservedMultimodalTurns = ArrayList<ConversationTurn>()
+            for (turn in olderTurns) {
+                if (policy.preserveMultimodalTurns && turn.hasImages) {
+                    preservedMultimodalTurns.add(turn)
+                } else {
+                    foldableTurns.add(turn)
+                }
+            }
+            if (foldableTurns.isEmpty()) return null
+
+            val fixedMessages = ArrayList<LocalServerChatClient.ChatMessage>(
+                1 + preservedMultimodalTurns.sumOf { it.messages.size } + recentTurns.sumOf { it.messages.size } + 1,
+            ).apply {
+                if (cleanSystem != null) add(LocalServerChatClient.ChatMessage.System(cleanSystem))
+                for (t in preservedMultimodalTurns) addAll(t.messages)
+                for (t in recentTurns) addAll(t.messages)
+                add(currentUserMessage)
+            }
+            val fixedEstTokens = estimateMessagesTokens(fixedMessages) + toolOverheadTokens
+            val remainingSummaryTokens = (targetBudgetTokens - fixedEstTokens - ackTokens - MESSAGE_FRAMING_EST_TOKENS)
+                .coerceAtLeast(120)
+            // Conservative ~2.2 chars/token mix for bilingual ZH+EN text so summary stays inside token budget.
+            val dynamicSummaryCharCap = (remainingSummaryTokens * 2.2).toInt()
+                .coerceIn(minOf(MIN_SUMMARY_CHAR_FLOOR, policy.maxSummaryChars), policy.maxSummaryChars)
+
+            val hookBody = summarizer?.summarize(foldableTurns, dynamicSummaryCharCap)?.trim()
+                ?.takeIf { it.isNotEmpty() }
+            val usedAbstractiveHook = hookBody != null
+            val summaryText = if (hookBody != null) {
+                buildHookSummaryBlock(
+                    hookBody = hookBody,
+                    foldedTurnCount = foldableTurns.size,
+                    keptRecentCount = recentCount,
+                    maxChars = dynamicSummaryCharCap,
+                )
+            } else {
+                buildDeterministicTurnSummary(
+                    foldableTurns = foldableTurns,
+                    keptRecentCount = recentCount,
+                    maxSummaryChars = dynamicSummaryCharCap,
+                    maxCharsPerTurn = policy.maxCharsPerFoldedTurn,
+                )
+            }
+
+            val candidateMessages = ArrayList<LocalServerChatClient.ChatMessage>(fixedMessages.size + 2).apply {
+                if (cleanSystem != null) add(LocalServerChatClient.ChatMessage.System(cleanSystem))
+                add(LocalServerChatClient.ChatMessage.User(summaryText))
+                add(LocalServerChatClient.ChatMessage.Assistant(SUMMARY_ACK))
+                for (t in preservedMultimodalTurns) addAll(t.messages)
+                for (t in recentTurns) addAll(t.messages)
+                add(currentUserMessage)
+            }
+            val candidateEstTokens = estimateMessagesTokens(candidateMessages) + toolOverheadTokens
             return FoldResult(
-                messages = stage1Messages,
+                messages = candidateMessages,
                 stats = FoldStats(
-                    didFold = stage1.foldedCount > 0,
-                    foldedToolMessages = stage1.foldedCount,
+                    didFold = true,
+                    foldedToolMessages = foldedToolsCount,
+                    foldedTurns = foldableTurns.size,
                     preservedRecentTurns = recentCount,
+                    preservedMultimodalTurns = preservedMultimodalTurns.size,
                     originalEstTokens = originalEstTokens,
-                    foldedEstTokens = stage1EstTokens,
+                    foldedEstTokens = candidateEstTokens,
+                    summaryUsedAbstractiveHook = usedAbstractiveHook,
                     contextSize = contextSize,
                     triggerTokens = triggerTokens,
                 ),
             )
         }
 
-        val olderTurns = turns.subList(0, olderCount)
-        val recentTurns = turns.subList(olderCount, turns.size)
+        val initialTurns = groupIntoTurns(stage1.messages)
+        val initialRecent = policy.recentTurns.coerceAtMost(initialTurns.size)
+        var bestCandidate: FoldResult? = buildStage2Candidate(stage1.messages, stage1.foldedCount, initialRecent)
 
-        val foldableTurns = ArrayList<ConversationTurn>(olderTurns.size)
-        val preservedMultimodalTurns = ArrayList<ConversationTurn>()
-        for (turn in olderTurns) {
-            if (policy.preserveMultimodalTurns && turn.hasImages) {
-                preservedMultimodalTurns.add(turn)
+        // Progressive overflow protection: if keeping all `recentTurns` (or the last
+        // verbatim tool output) still leaves the prompt above 80% of `n_ctx` (common on
+        // 4K context with long replies or web search results), first fold all tool
+        // observations in history and then step `recentCount` down toward 0 until the
+        // prompt fits safely inside `hardSafeBudgetTokens`.
+        if (bestCandidate == null || bestCandidate.stats.foldedEstTokens > hardSafeBudgetTokens) {
+            val aggressiveStage1 = if (policy.recentToolTurns > 0) {
+                foldOlderToolObservations(history, policy.copy(recentToolTurns = 0))
             } else {
-                foldableTurns.add(turn)
+                stage1
+            }
+            val aggrTurns = groupIntoTurns(aggressiveStage1.messages)
+            val startRecent = policy.recentTurns.coerceAtMost(aggrTurns.size)
+            for (keepRecent in startRecent downTo 0) {
+                val attempt = buildStage2Candidate(
+                    sourceHistory = aggressiveStage1.messages,
+                    foldedToolsCount = aggressiveStage1.foldedCount,
+                    requestedRecent = keepRecent,
+                ) ?: continue
+                if (bestCandidate == null || attempt.stats.foldedEstTokens < bestCandidate.stats.foldedEstTokens) {
+                    bestCandidate = attempt
+                }
+                if (attempt.stats.foldedEstTokens <= hardSafeBudgetTokens) {
+                    break
+                }
+            }
+            // If even folding all tool observations alone (without Stage-2 turns) got us under budget
+            // when no Stage-2 candidate beat it, keep the aggressive tool fold.
+            if (bestCandidate == null && aggressiveStage1.foldedCount > stage1.foldedCount) {
+                val aggrMsgs = assembleMessages(cleanSystem, aggressiveStage1.messages, currentUserMessage)
+                val aggrEst = estimateMessagesTokens(aggrMsgs) + toolOverheadTokens
+                if (aggrEst < stage1EstTokens) {
+                    return FoldResult(
+                        messages = aggrMsgs,
+                        stats = FoldStats(
+                            didFold = true,
+                            foldedToolMessages = aggressiveStage1.foldedCount,
+                            preservedRecentTurns = aggrTurns.size,
+                            originalEstTokens = originalEstTokens,
+                            foldedEstTokens = aggrEst,
+                            contextSize = contextSize,
+                            triggerTokens = triggerTokens,
+                        ),
+                    )
+                }
             }
         }
 
-        if (foldableTurns.isEmpty()) {
-            return FoldResult(
-                messages = stage1Messages,
-                stats = FoldStats(
-                    didFold = stage1.foldedCount > 0,
-                    foldedToolMessages = stage1.foldedCount,
-                    preservedRecentTurns = recentCount,
-                    preservedMultimodalTurns = preservedMultimodalTurns.size,
-                    originalEstTokens = originalEstTokens,
-                    foldedEstTokens = stage1EstTokens,
-                    contextSize = contextSize,
-                    triggerTokens = triggerTokens,
-                ),
-            )
-        }
-
-        // Compute summary character budget from target token headroom + policy cap.
-        val fixedMessages = ArrayList<LocalServerChatClient.ChatMessage>(
-            1 + preservedMultimodalTurns.sumOf { it.messages.size } + recentTurns.sumOf { it.messages.size } + 1,
-        ).apply {
-            if (cleanSystem != null) add(LocalServerChatClient.ChatMessage.System(cleanSystem))
-            for (t in preservedMultimodalTurns) addAll(t.messages)
-            for (t in recentTurns) addAll(t.messages)
-            add(currentUserMessage)
-        }
-        val fixedEstTokens = estimateMessagesTokens(fixedMessages)
-        val targetBudgetTokens = policy.targetBudgetTokens(contextSize)
-        val ackTokens = estimateMessageTokens(LocalServerChatClient.ChatMessage.Assistant(SUMMARY_ACK))
-        val remainingSummaryTokens = (targetBudgetTokens - fixedEstTokens - ackTokens - MESSAGE_FRAMING_EST_TOKENS)
-            .coerceAtLeast(120)
-        // Conservative ~2.2 chars/token mix for bilingual ZH+EN text so summary stays inside token budget.
-        val dynamicSummaryCharCap = (remainingSummaryTokens * 2.2).toInt()
-            .coerceIn(minOf(MIN_SUMMARY_CHAR_FLOOR, policy.maxSummaryChars), policy.maxSummaryChars)
-
-        val hookBody = summarizer?.summarize(foldableTurns, dynamicSummaryCharCap)?.trim()
-            ?.takeIf { it.isNotEmpty() }
-        val usedAbstractiveHook = hookBody != null
-        val summaryText = if (hookBody != null) {
-            buildHookSummaryBlock(
-                hookBody = hookBody,
-                foldedTurnCount = foldableTurns.size,
-                keptRecentCount = recentCount,
-                maxChars = dynamicSummaryCharCap,
-            )
-        } else {
-            buildDeterministicTurnSummary(
-                foldableTurns = foldableTurns,
-                keptRecentCount = recentCount,
-                maxSummaryChars = dynamicSummaryCharCap,
-                maxCharsPerTurn = policy.maxCharsPerFoldedTurn,
-            )
-        }
-
-        val candidateMessages = ArrayList<LocalServerChatClient.ChatMessage>(fixedMessages.size + 2).apply {
-            if (cleanSystem != null) add(LocalServerChatClient.ChatMessage.System(cleanSystem))
-            add(LocalServerChatClient.ChatMessage.User(summaryText))
-            add(LocalServerChatClient.ChatMessage.Assistant(SUMMARY_ACK))
-            for (t in preservedMultimodalTurns) addAll(t.messages)
-            for (t in recentTurns) addAll(t.messages)
-            add(currentUserMessage)
-        }
-        val candidateEstTokens = estimateMessagesTokens(candidateMessages)
-
         // Monotonicity guard: never emit a Stage-2 fold that increases token count.
-        if (candidateEstTokens >= stage1EstTokens) {
+        if (bestCandidate == null || bestCandidate.stats.foldedEstTokens >= stage1EstTokens) {
             return FoldResult(
                 messages = stage1Messages,
                 stats = FoldStats(
                     didFold = stage1.foldedCount > 0,
                     foldedToolMessages = stage1.foldedCount,
-                    preservedRecentTurns = recentCount,
-                    preservedMultimodalTurns = preservedMultimodalTurns.size,
+                    preservedRecentTurns = initialRecent,
                     originalEstTokens = originalEstTokens,
                     foldedEstTokens = stage1EstTokens,
                     contextSize = contextSize,
@@ -302,21 +355,7 @@ object ContextFolder {
             )
         }
 
-        return FoldResult(
-            messages = candidateMessages,
-            stats = FoldStats(
-                didFold = true,
-                foldedToolMessages = stage1.foldedCount,
-                foldedTurns = foldableTurns.size,
-                preservedRecentTurns = recentCount,
-                preservedMultimodalTurns = preservedMultimodalTurns.size,
-                originalEstTokens = originalEstTokens,
-                foldedEstTokens = candidateEstTokens,
-                summaryUsedAbstractiveHook = usedAbstractiveHook,
-                contextSize = contextSize,
-                triggerTokens = triggerTokens,
-            ),
-        )
+        return bestCandidate
     }
 
     /**

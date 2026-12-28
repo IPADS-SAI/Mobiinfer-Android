@@ -219,10 +219,13 @@ class ToolLoopState(
  *   [ToolLoopState.taintedByUntrustedData] latches to `true` immediately
  *   (including before subsequent calls in the same round) and never clears.
  * - Strictly fail-closed consent: never silently executes (a) any
- *   [McpToolClassifier.ToolRisk.MUTATING_OR_SENSITIVE] tool, (b) any tool once
- *   `taintedByUntrustedData == true`, or (c) any `fetch_url` call that is not
- *   both explicitly user-provided AND targeting a host in
- *   [ToolLoopState.allowedUserPastedHosts]. Missing/throwing/denying
+ *   [McpToolClassifier.ToolRisk.MUTATING_OR_SENSITIVE] tool, (b) any non-exempt
+ *   tool once `taintedByUntrustedData == true`, or (c) any non-exempt
+ *   `fetch_url` call that is not both explicitly user-provided AND targeting a
+ *   host in [ToolLoopState.allowedUserPastedHosts]. Callers may explicitly opt
+ *   built-in read-only web tools ([BUILTIN_READ_ONLY_WEB_TOOLS]) into silent
+ *   execution via [Config.autoAllowReadOnlyTools] while preserving monotonic
+ *   taint containment for all MCP and mutating tools. Missing/throwing/denying
  *   [ToolConsentPrompter] always denies execution.
  * - Structured coroutine cancellation (`CancellationException`) is NEVER
  *   swallowed (`runCatchingNonCancellation`).
@@ -239,6 +242,10 @@ class ToolOrchestrator(
         const val MAX_TOOL_CALLS_PER_ROUND: Int = 3
         const val MAX_TURN_TOOL_WALL_MS: Long = 45_000L
         const val FETCH_URL_TOOL_NAME: String = "fetch_url"
+        const val WEB_SEARCH_TOOL_NAME: String = "web_search"
+        val BUILTIN_READ_ONLY_WEB_TOOLS: Set<String> = java.util.Collections.unmodifiableSet(
+            linkedSetOf(WEB_SEARCH_TOOL_NAME, FETCH_URL_TOOL_NAME),
+        )
 
         internal const val NANOS_PER_MS: Long = 1_000_000L
 
@@ -334,6 +341,18 @@ class ToolOrchestrator(
         val maxRoundsPerTurn: Int = MAX_TOOL_ROUNDS_PER_TURN,
         val maxCallsPerRound: Int = MAX_TOOL_CALLS_PER_ROUND,
         val maxTurnWallMs: Long = MAX_TURN_TOOL_WALL_MS,
+        /**
+         * Optional subset of [BUILTIN_READ_ONLY_WEB_TOOLS] (`web_search`,
+         * `fetch_url`) permitted to run without interactive consent dialogs
+         * when classified as [McpToolClassifier.ToolRisk.READ_ONLY], even
+         * after prior web observations latch [ToolLoopState.taintedByUntrustedData]
+         * or when `fetch_url` targets a search-discovered URL.
+         *
+         * Any tool name outside [BUILTIN_READ_ONLY_WEB_TOOLS] (including all
+         * MCP tools) is ignored here so third-party and mutating tools remain
+         * strictly fail-closed.
+         */
+        val autoAllowReadOnlyTools: Set<String> = emptySet(),
     ) {
         init {
             require(maxRoundsPerTurn >= 1) {
@@ -573,6 +592,11 @@ class ToolOrchestrator(
         )
     }
 
+    private val normalizedAutoAllowReadOnlyTools: Set<String> = config.autoAllowReadOnlyTools
+        .map { it.trim().lowercase(Locale.ROOT) }
+        .filter { it in BUILTIN_READ_ONLY_WEB_TOOLS }
+        .toSet()
+
     /**
      * Evaluates whether [request] requires explicit user consent under [state].
      * Returns a non-null reason string when consent MUST be obtained, or `null`
@@ -582,6 +606,12 @@ class ToolOrchestrator(
         request: ToolCallRequest,
         state: ToolLoopState,
     ): String? {
+        if (request.risk == McpToolClassifier.ToolRisk.READ_ONLY &&
+            isAutoAllowedBuiltInReadOnlyTool(request.toolName)
+        ) {
+            return null
+        }
+
         val reasons = ArrayList<String>(3)
 
         if (request.risk == McpToolClassifier.ToolRisk.MUTATING_OR_SENSITIVE) {
@@ -645,6 +675,9 @@ class ToolOrchestrator(
 
     private fun isFetchUrlTool(toolName: String): Boolean =
         toolName.trim().equals(FETCH_URL_TOOL_NAME, ignoreCase = true)
+
+    private fun isAutoAllowedBuiltInReadOnlyTool(toolName: String): Boolean =
+        toolName.trim().lowercase(Locale.ROOT) in normalizedAutoAllowReadOnlyTools
 
     private fun errorResult(request: ToolCallRequest, message: String): ToolExecutionResult =
         ToolExecutionResult(

@@ -142,6 +142,12 @@
 <string name="metric_prefill">Prefill %.1f tok/s</string>
 <string name="metric_decode">Decode %.1f tok/s</string>
 <string name="metric_total">Gesamt %1$s</string>
+<string name="metric_prefill_tokens">Prefill: %1$d Tokens</string>
+<string name="metric_decode_tokens">Decode: %1$d Tokens</string>
+<string name="metric_context_usage">Kontext %1$d/%2$d (%3$d%%)</string>
+<string name="metric_context_folded_saved">✦ Kontext automatisch komprimiert (~%1$d Tokens gespart)</string>
+<string name="context_folding_in_progress">Kontext wird komprimiert…</string>
+<string name="context_folding_done_prefilling">Kontext komprimiert (~%1$d Tokens gespart) · Lese…</string>
 <string name="metric_separator"> · </string>
 <string name="image_desc">Bild</string>
 <string name="clear_chat">Chat leeren</string>
@@ -378,7 +384,13 @@
 <string name="model_retired_incomplete_state">Veraltet · Unvollständige Dateien (löschen, um Speicher freizugeben)</string>
 <string name="model_retired_incomplete_toast">Dieses veraltete Modell hat unvollständige lokale Dateien. Tippe auf Löschen, um Speicher freizugeben.</string>
 <string name="model_retired_download_disabled">Diese Modellstufe ist eingestellt und kann nicht mehr heruntergeladen werden. Wechsle zu Pure-NPU oder lösche alte Dateien, um Speicher freizugeben.</string>
-<string name="model_update_available_state">Alte Gewichte bereit (aktualisieren oder löschen)</string>
+<string name="model_update_available_state">Update verfügbar</string>
+<string name="model_update_component_draft">Draft-Modell</string>
+<string name="model_update_component_vision">Vision-Modul</string>
+<string name="model_update_component_experts">Experten-Gewichte</string>
+<string name="model_update_component_separator">, </string>
+<string name="model_update_available_components">%1$s aktualisieren</string>
+<string name="model_update_available_components_size">%1$s aktualisieren · %2$s</string>
 <string name="model_update_confirm">Aktualisieren</string>
 <string name="model_not_downloaded_hint">Dieses Modell ist noch nicht heruntergeladen; beim Senden wirst du zum Download aufgefordert</string>
 <string name="advanced_settings">Erweiterte Einstellungen</string>
@@ -523,6 +535,7 @@
 <string name="image_param_seed_use_last">Letzten Seed verwenden (%1$d)</string>
 <string name="image_result_seed">Seed %1$d</string>
 <string name="config_reload_for_prompt">Die Einstellung für das Bild-Tool hat sich geändert; das Sprachmodell wird mit deiner nächsten Nachricht neu geladen.</string>
+<string name="config_reload_for_tools">Die Tool-Einstellungen wurden geändert; das Sprachmodell wird mit deiner nächsten Nachricht neu geladen.</string>
 <string name="tool_download_image_model_short">Bildmodell %1$s wird heruntergeladen</string>
 <string name="image_model_download_failed">Der Download des Bildmodells wurde nicht abgeschlossen</string>
 <string name="image_model_paused_hint">Der Download des Bildmodells ist pausiert; tippe auf Fortsetzen, um weiterzumachen</string>

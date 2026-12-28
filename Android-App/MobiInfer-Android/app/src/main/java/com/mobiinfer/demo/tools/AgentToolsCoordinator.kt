@@ -64,6 +64,10 @@ object AgentToolsRuntime {
  * - Strictly fail-closed risk classification: unknown or unannotated MCP tools
  *   ALWAYS classify as [McpToolClassifier.ToolRisk.MUTATING_OR_SENSITIVE] and
  *   require explicit user consent before execution.
+ * - Built-in read-only web tools (`web_search`, `fetch_url`) execute without
+ *   interactive confirmation dialogs once enabled by the user, while SSRF
+ *   isolation, `<untrusted_data>` wrapping, and monotonic turn tainting remain
+ *   active so any MCP or mutating tool still requires explicit user consent.
  * - Preserves [ToolOrchestrator]'s hard caps (`<= 3` rounds/turn, `<= 3`
  *   calls/round, 45 s wall-clock budget), monotonic untrusted-data taint latch,
  *   and `<untrusted_data>` wrapping end-to-end.
@@ -75,7 +79,9 @@ class AgentToolsEngine(
     private val mcpClientManager: McpClientManager = AgentToolsRuntime.mcpClientManager,
     private val httpClient: SafeHttpClient = SafeHttpClient(),
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
-    private val orchestratorConfig: ToolOrchestrator.Config = ToolOrchestrator.Config(),
+    private val orchestratorConfig: ToolOrchestrator.Config = ToolOrchestrator.Config(
+        autoAllowReadOnlyTools = ToolOrchestrator.BUILTIN_READ_ONLY_WEB_TOOLS,
+    ),
     private val blockedLocalPortsProvider: () -> Set<Int> = { AgentToolsRuntime.currentBlockedLocalPorts() },
     private val clockNanos: () -> Long = System::nanoTime,
     private val webFetchHandlerFactory: (SafeHttpClient) -> ToolHandler = { client ->

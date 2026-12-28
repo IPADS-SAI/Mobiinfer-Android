@@ -235,6 +235,7 @@ internal class ServerFirstChatBridge {
                 contextSize = contextSize,
                 policy = foldingPolicy,
                 summarizer = turnSummarizer,
+                toolSchemasJson = toolSchemasJson,
             )
             lastFoldStats = foldResult.stats
             foldResult.messages

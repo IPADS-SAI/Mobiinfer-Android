@@ -879,4 +879,94 @@ class ContextFolderTest {
         assertEquals(listOf("call_turn_7"), remainingToolCalls)
         assertEquals(listOf("call_turn_7"), remainingToolResults)
     }
+
+    @Test
+    fun stage2ProgressiveOverflowProtectionHandles4kContextWithLongRecentTurnsAndToolSchemas() {
+        val systemPrompt = "You are a helpful mobile assistant with web tools."
+        val toolSchemasJson = """[{"type":"function","function":{"name":"web_search","description":"Search the web for recent facts and documentation across multiple topics.","parameters":{"type":"object","properties":{"query":{"type":"string","description":"Search query string"},"max_results":{"type":"integer","description":"Maximum result count"}},"required":["query"]}}},{"type":"function","function":{"name":"fetch_url","description":"Fetch and extract readable content from a public web URL.","parameters":{"type":"object","properties":{"url":{"type":"string","description":"HTTP or HTTPS URL to fetch"}},"required":["url"]}}}]"""
+        val nonce1 = "1234567890abcdef1234567890abcdef"
+        val nonce2 = "abcdef1234567890abcdef1234567890"
+        val search1 = buildWebSearchPrompt("mobile-kv", nonce1, resultCount = 8)
+        val search2 = buildWebSearchPrompt("edge-moe", nonce2, resultCount = 8)
+
+        // Only 3 long turns (<= default recentTurns=3) totaling > 4096 tokens with tool schemas:
+        // without progressive overflow protection, keeping all 3 recent turns verbatim would
+        // exceed 4096 and cause HTTP 400 exceed_context_size_error on the local server.
+        val history = listOf(
+            LocalServerChatClient.ChatMessage.User("Turn 1 research mobile KV compression in detail."),
+            LocalServerChatClient.ChatMessage.Assistant("<tool_call>{\"name\":\"web_search\",\"arguments\":{\"query\":\"mobile kv\"}}</tool_call>"),
+            LocalServerChatClient.ChatMessage.User(search1),
+            LocalServerChatClient.ChatMessage.Assistant("Turn 1 long synthesis: " + "detailed mobile KV findings and latency analysis ".repeat(140)),
+            LocalServerChatClient.ChatMessage.User("Turn 2 research edge MoE streaming in detail."),
+            LocalServerChatClient.ChatMessage.Assistant("<tool_call>{\"name\":\"web_search\",\"arguments\":{\"query\":\"edge moe\"}}</tool_call>"),
+            LocalServerChatClient.ChatMessage.User(search2),
+            LocalServerChatClient.ChatMessage.Assistant("Turn 2 long synthesis: " + "expert slot caching prefetch bandwidth analysis ".repeat(140)),
+            LocalServerChatClient.ChatMessage.User("Turn 3 summarize trade-offs."),
+            LocalServerChatClient.ChatMessage.Assistant("Turn 3 long synthesis: " + "comparative memory footprint and thermal envelope ".repeat(140)),
+        )
+        val current = LocalServerChatClient.ChatMessage.User("Give a concise 3-bullet takeaway.")
+
+        val result = ContextFolder.fold(
+            systemPrompt = systemPrompt,
+            history = history,
+            currentUserMessage = current,
+            contextSize = 4096,
+            policy = ContextCompressionPolicy.DEFAULT,
+            toolSchemasJson = toolSchemasJson,
+        )
+
+        assertTrue("Expected overflow-protected Stage-2 fold on 4K context", result.stats.didFold)
+        assertTrue(
+            "Expected originalEstTokens > 4096, got ${result.stats.originalEstTokens}",
+            result.stats.originalEstTokens > 4096,
+        )
+        assertTrue(
+            "Folded tokens (${result.stats.foldedEstTokens}) must stay <= 80% of 4096 (${(4096 * 0.80).toInt()})",
+            result.stats.foldedEstTokens <= (4096 * 0.80).toInt(),
+        )
+        assertTrue(
+            "Expected progressive shrink to step recentTurns below 3, got ${result.stats.preservedRecentTurns}",
+            result.stats.preservedRecentTurns < 3,
+        )
+        assertTrue(result.stats.foldedTurns >= 1)
+        assertEquals(LocalServerChatClient.ChatMessage.System(systemPrompt), result.messages.first())
+        assertEquals(current, result.messages.last())
+    }
+
+    @Test
+    fun toolSchemasJsonCountsTowardFoldTriggerThreshold() {
+        val history = ArrayList<LocalServerChatClient.ChatMessage>()
+        for (i in 1..6) {
+            history.add(LocalServerChatClient.ChatMessage.User("Turn $i question " + "topic ".repeat(55)))
+            history.add(LocalServerChatClient.ChatMessage.Assistant("Turn $i answer " + "detail ".repeat(55)))
+        }
+        val current = LocalServerChatClient.ChatMessage.User("Next question")
+        val noTools = ContextFolder.fold(
+            systemPrompt = "Sys",
+            history = history,
+            currentUserMessage = current,
+            contextSize = 4096,
+            policy = ContextCompressionPolicy.DEFAULT,
+            toolSchemasJson = null,
+        )
+        val hugeToolsJson = "[" + (1..12).joinToString(",") {
+            """{"type":"function","function":{"name":"tool_$it","description":"Detailed schema description for tool $it with parameters and usage guidance.","parameters":{"type":"object","properties":{"input":{"type":"string","description":"Input payload for tool $it"}}}}}"""
+        } + "]"
+        val withTools = ContextFolder.fold(
+            systemPrompt = "Sys",
+            history = history,
+            currentUserMessage = current,
+            contextSize = 4096,
+            policy = ContextCompressionPolicy.DEFAULT,
+            toolSchemasJson = hugeToolsJson,
+        )
+        assertTrue(
+            "Expected toolSchemasJson to increase originalEstTokens",
+            withTools.stats.originalEstTokens > noTools.stats.originalEstTokens + 200,
+        )
+        assertTrue(
+            "Folded estimate must account for tool schema overhead and stay strictly below n_ctx",
+            withTools.stats.foldedEstTokens < 4096,
+        )
+    }
 }
