@@ -761,8 +761,7 @@ object ModelPrefsStore {
         modelId: String,
     ): Boolean {
         if (!temporaryFallback) return false
-        val stored = preferences.getString(KEY_SELECTED_MODEL, null) ?: return false
-        if (stored == modelId) return false
+        if (preferences.getString(KEY_SELECTED_MODEL, null) == modelId) return false
         setSelectedModel(preferences, modelId)
         return true
     }

@@ -263,6 +263,17 @@ class RetiredAndOrphanedModelsTest {
     }
 
     @Test
+    fun firstLaunchManualFallbackSurvivesRecoveryAfterInstall() {
+        val prefs = FakeSharedPreferences()
+        val fallback = ModelPrefsStore.getSelectedModel(prefs, RuntimeBackend.CPU)
+        ModelPrefsStore.applyDefaultModelIfNeeded(prefs, RuntimeBackend.CPU, temporaryFallback = true) { false }
+        assertNull(prefs.getString(ModelPrefsStore.KEY_SELECTED_MODEL, null))
+        assertTrue(ModelPrefsStore.confirmFallbackSelection(prefs, true, fallback.id))
+        ModelPrefsStore.applyDefaultModelIfNeeded(prefs, RuntimeBackend.NPU_HEXAGON) { it.id == fallback.id }
+        assertEquals(fallback.id, ModelPrefsStore.getSelectedModel(prefs, RuntimeBackend.NPU_HEXAGON).id)
+    }
+
+    @Test
     fun transientBackendDoesNotOfferInstalledRetiredModelsForCleanup() {
         val root = tempFolder.newFolder("temporarily-on-gpu")
         val retired = "qwen4-35b-a3b-q4k"

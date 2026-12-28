@@ -142,8 +142,11 @@ class CapabilityProbeCoordinator(
                     CapabilityProbeService.request(remote, tier0, callback)
                 },
                 release = {
-                    runCatching { linked?.unlinkToDeath(death, 0) }
-                    runCatching { context.unbindService(connection) }
+                    try {
+                        runCatchingNonCancellation { linked?.unlinkToDeath(death, 0) }
+                    } finally {
+                        runCatchingNonCancellation { context.unbindService(connection) }
+                    }
                 },
             )
         }
