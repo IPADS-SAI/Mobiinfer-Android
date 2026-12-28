@@ -695,7 +695,7 @@
     <string name="copy_diagnostics">複製診斷資訊</string>
     <string name="diagnostics_copied">已複製診斷資訊</string>
     <string name="diagnostics_copy_failed">無法複製診斷資訊</string>
-    <string name="diag_footer_ram_delta">記憶體 +%1$s (NPU+RSS)</string>
+    <string name="diag_footer_ram_delta">記憶體 +%1$s</string>
     <string name="diag_footer_rss_fallback">RSS %1$s</string>
     <string name="diag_footer_avail">可用 %1$s</string>
     <string name="diag_footer_context">上下文 %1$s / %2$s (%3$d%%)</string>

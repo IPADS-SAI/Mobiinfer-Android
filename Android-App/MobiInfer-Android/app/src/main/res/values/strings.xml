@@ -696,7 +696,7 @@
     <string name="copy_diagnostics">Copy diagnostics</string>
     <string name="diagnostics_copied">Diagnostics copied</string>
     <string name="diagnostics_copy_failed">Unable to copy diagnostics</string>
-    <string name="diag_footer_ram_delta">RAM +%1$s (NPU+RSS)</string>
+    <string name="diag_footer_ram_delta">RAM +%1$s</string>
     <string name="diag_footer_rss_fallback">RSS %1$s</string>
     <string name="diag_footer_avail">Avail %1$s</string>
     <string name="diag_footer_context">Context %1$s / %2$s (%3$d%%)</string>
