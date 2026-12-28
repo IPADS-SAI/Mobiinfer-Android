@@ -300,6 +300,7 @@ class LlamaEngine private constructor(
         const val LOCAL_API_ERR_UNSUPPORTED = -1
         const val LOCAL_API_ERR_INVALID_PORT = -2
         const val LOCAL_API_ERR_INVALID_HOST = -3
+        const val LOCAL_API_ERR_KEY_UNAVAILABLE = -4
         const val LOCAL_API_BIND_LOOPBACK = ModelPrefsStore.LOCAL_API_BIND_LOOPBACK
         const val LOCAL_API_BIND_LAN = ModelPrefsStore.LOCAL_API_BIND_LAN
 
@@ -963,7 +964,9 @@ class LlamaEngine private constructor(
 
     fun hasActiveLocalApiKey(): Boolean = localApiCoordinator.hasActiveLocalApiKey()
 
-    fun activeLocalApiKey(): String = localApiCoordinator.activeLocalApiKey()
+    internal suspend fun readLocalApiKeyForCopy(): String? = withContext(Dispatchers.IO) {
+        localApiCoordinator.readKeyForExplicitCopy()
+    }
 
     @Volatile
     var appliedSystemPrompt: String? = null
@@ -2123,9 +2126,9 @@ class LlamaEngine private constructor(
         }
     }
 
-    suspend fun startLocalApi(
+    internal suspend fun startLocalApi(
         port: Int = DEFAULT_LOCAL_API_PORT,
-        key: String = "",
+        credential: LocalApiKeyStore.Selection,
         lanEnabled: Boolean = false
     ): Int =
         withDualStackLlmLease(
@@ -2133,26 +2136,25 @@ class LlamaEngine private constructor(
             exposingExternalApi = true,
         ) {
             withContext(llamaDispatcher) {
-                localApiCoordinator.startLocalApiOnDispatcher(port = port, key = key, lanEnabled = lanEnabled)
+                localApiCoordinator.startLocalApiOnDispatcher(port, credential, lanEnabled)
             }
         }
 
     /**
      * Zero-reload listener rebind: stops only the HTTP socket and re-binds
-     * ([lanEnabled], [port], [key]) while keeping the loaded model, MoE
+     * ([lanEnabled], [port]) with the current credential while keeping the loaded model, MoE
      * weights, and KV cache untouched in RAM.
      */
     suspend fun rebindLocalApi(
         lanEnabled: Boolean,
         port: Int = localApiCoordinator.currentExposedPort().takeIf { it > 0 } ?: DEFAULT_LOCAL_API_PORT,
-        key: String = localApiCoordinator.activeLocalApiKey(),
     ): Int =
         withDualStackLlmLease(
             isTargetMoe = loadedModelIsMoe,
             exposingExternalApi = true,
         ) {
             withContext(llamaDispatcher) {
-                localApiCoordinator.rebindLocalApiOnDispatcher(lanEnabled = lanEnabled, port = port, key = key)
+                localApiCoordinator.rebindLocalApiOnDispatcher(lanEnabled, port)
             }
         }
 
