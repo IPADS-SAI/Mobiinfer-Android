@@ -176,3 +176,9 @@ if(NOT ANDROID AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test_wan_vae_conv2d.cpp" 
         "${SDCPP_SOURCE_DIR}/thirdparty")
     target_link_libraries(test-wan-vae-conv2d PRIVATE stable-diffusion ggml)
 endif()
+
+if(NOT ANDROID AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test_image_policy.cpp")
+    add_executable(test-image-policy EXCLUDE_FROM_ALL test_image_policy.cpp)
+    target_include_directories(test-image-policy PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_compile_features(test-image-policy PRIVATE cxx_std_17)
+endif()

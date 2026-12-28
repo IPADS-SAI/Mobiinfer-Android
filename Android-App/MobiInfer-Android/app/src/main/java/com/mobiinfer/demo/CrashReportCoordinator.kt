@@ -1,5 +1,7 @@
 package com.mobiinfer.demo
 
+import android.app.ActivityManager
+import android.content.Context
 import android.graphics.Typeface
 import android.widget.ScrollView
 import android.widget.TextView
@@ -10,6 +12,7 @@ import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -31,7 +34,10 @@ internal class CrashReportCoordinator(
         val appCtx = activity.applicationContext
         activity.lifecycleScope.launch {
             val pending = withContext(Dispatchers.IO) {
-                CrashReportStore.detectPendingCrashOnLaunch(appCtx)
+                val detected = CrashReportStore.detectPendingCrashOnLaunch(appCtx) ?: return@withContext null
+                runCatchingNonCancellation {
+                    enrichPendingReportWithCapabilityHeader(appCtx, detected)
+                }.getOrDefault(detected)
             } ?: return@launch
             if (activity.isFinishing || activity.isDestroyed) {
                 // Allow retry on the next Activity instance if this one finished early.
@@ -152,5 +158,94 @@ internal class CrashReportCoordinator(
 
     companion object {
         private val promptedThisProcess = AtomicBoolean(false)
+
+        /**
+         * Best-effort enrichment of a pending crash report with a sanitized
+         * capability snapshot header (cached Tier 1/Tier 0 JSON, falling back
+         * cleanly to Tier 0 static metadata). Never throws or blocks crash reporting.
+         */
+        internal fun enrichPendingReportWithCapabilityHeader(
+            context: Context,
+            report: CrashReportStore.PendingCrashReport,
+            quarantine: RuntimeBackendQuarantine = RuntimeBackendQuarantine.shared,
+        ): CrashReportStore.PendingCrashReport {
+            val totalRamBytes = try {
+                val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+                val memInfo = ActivityManager.MemoryInfo()
+                am?.getMemoryInfo(memInfo)
+                memInfo.totalMem.coerceAtLeast(0L)
+            } catch (_: Throwable) {
+                0L
+            }
+            val noBackupDir = try {
+                context.noBackupFilesDir
+            } catch (_: Throwable) {
+                null
+            }
+            val shippedSkels = try {
+                DiagnosticReportBuilder.discoverShippedSkels(context.applicationInfo?.nativeLibraryDir)
+            } catch (_: Throwable) {
+                emptyList()
+            }
+            val cpuIsa = collectSanitizedCpuIsaTokens()
+            return enrichPendingReport(
+                report = report,
+                noBackupDir = noBackupDir,
+                totalRamBytes = totalRamBytes,
+                cpuIsa = cpuIsa,
+                shippedSkels = shippedSkels,
+                quarantine = quarantine,
+            )
+        }
+
+        internal fun enrichPendingReport(
+            report: CrashReportStore.PendingCrashReport,
+            noBackupDir: File?,
+            totalRamBytes: Long = 0L,
+            cpuIsa: Collection<String> = emptyList(),
+            shippedSkels: Collection<Int> = emptyList(),
+            quarantine: RuntimeBackendQuarantine = RuntimeBackendQuarantine.shared,
+            hyperOsDmaBufCapped: Boolean = false,
+        ): CrashReportStore.PendingCrashReport {
+            return try {
+                val header = DiagnosticReportBuilder.loadCapabilitySnapshotHeaderOrTier0(
+                    noBackupDir = noBackupDir,
+                    socModel = report.socModel,
+                    sdkInt = report.sdkInt,
+                    abi = report.abi,
+                    totalRamBytes = totalRamBytes,
+                    cpuIsa = cpuIsa,
+                    shippedSkels = shippedSkels,
+                    quarantine = quarantine,
+                    hyperOsDmaBufCapped = hyperOsDmaBufCapped,
+                )
+                val updatedText = DiagnosticReportBuilder.attachCapabilitySnapshotHeader(
+                    reportText = report.reportText,
+                    header = header,
+                    maxChars = CrashReportStore.MAX_REPORT_TEXT_CHARS,
+                )
+                report.copy(reportText = updatedText)
+            } catch (_: Throwable) {
+                report
+            }
+        }
+
+        private fun collectSanitizedCpuIsaTokens(): List<String> {
+            return try {
+                buildList {
+                    if (CpuFeatures.hasCrc32) add("crc32")
+                    if (CpuFeatures.hasAtomics) add("atomics")
+                    if (CpuFeatures.hasAsimdRdm) add("asimdrdm")
+                    if (CpuFeatures.hasDotprod) add("asimddp")
+                    if (CpuFeatures.hasFphp) add("fphp")
+                    if (CpuFeatures.hasAsimdHp) add("asimdhp")
+                    if (CpuFeatures.hasI8mm) add("i8mm")
+                    if (CpuFeatures.hasBf16) add("bf16")
+                    if (CpuFeatures.hasSve2) add("sve2")
+                }
+            } catch (_: Throwable) {
+                emptyList()
+            }
+        }
     }
 }

@@ -212,6 +212,50 @@ static_assert(sizeof(imagegen_runtime_config_v1) == 56,
               "imagegen_runtime_config_v1 LP64 ABI size changed; update ABI tests if intentionally extended");
 #endif
 
+// C ABI layout freeze for imagegen_capability_config_v1 and imagegen_policy_resolution_v1.
+static_assert(std::is_standard_layout_v<imagegen_capability_config_v1>,
+              "imagegen_capability_config_v1 must remain standard-layout for C ABI");
+static_assert(std::is_trivially_copyable_v<imagegen_capability_config_v1>,
+              "imagegen_capability_config_v1 must remain trivially copyable for C ABI");
+static_assert(offsetof(imagegen_capability_config_v1, struct_size) == 0);
+static_assert(offsetof(imagegen_capability_config_v1, abi_version) == 4);
+static_assert(offsetof(imagegen_capability_config_v1, ram_tier) == 8);
+static_assert(offsetof(imagegen_capability_config_v1, vmem_tier) == 12);
+static_assert(offsetof(imagegen_capability_config_v1, hexagon_arch) == 16);
+static_assert(offsetof(imagegen_capability_config_v1, hexagon_status) == 20);
+static_assert(offsetof(imagegen_capability_config_v1, vulkan_status) == 24);
+static_assert(offsetof(imagegen_capability_config_v1, flags) == 28);
+static_assert(offsetof(imagegen_capability_config_v1, reserved) == 32);
+static_assert(sizeof(imagegen_capability_config_v1) == 64,
+              "imagegen_capability_config_v1 ABI size must stay 64 bytes with zero implicit padding");
+
+static_assert(std::is_standard_layout_v<imagegen_policy_resolution_v1>,
+              "imagegen_policy_resolution_v1 must remain standard-layout for C ABI");
+static_assert(std::is_trivially_copyable_v<imagegen_policy_resolution_v1>,
+              "imagegen_policy_resolution_v1 must remain trivially copyable for C ABI");
+static_assert(offsetof(imagegen_policy_resolution_v1, struct_size) == 0);
+static_assert(offsetof(imagegen_policy_resolution_v1, abi_version) == 4);
+static_assert(offsetof(imagegen_policy_resolution_v1, effective_vmem_tier) == 8);
+static_assert(offsetof(imagegen_policy_resolution_v1, preferred_backend) == 12);
+static_assert(offsetof(imagegen_policy_resolution_v1, recommended_htp_sessions) == 16);
+static_assert(offsetof(imagegen_policy_resolution_v1, allow_hexagon) == 20);
+static_assert(offsetof(imagegen_policy_resolution_v1, allow_vulkan) == 24);
+static_assert(offsetof(imagegen_policy_resolution_v1, force_vae_tiling) == 28);
+static_assert(offsetof(imagegen_policy_resolution_v1, recommended_tile_size) == 32);
+static_assert(offsetof(imagegen_policy_resolution_v1, capacity_margin_mb) == 36);
+static_assert(offsetof(imagegen_policy_resolution_v1, mbuf_dyn_bytes) == 40);
+static_assert(offsetof(imagegen_policy_resolution_v1, notes_flags) == 48);
+static_assert(offsetof(imagegen_policy_resolution_v1, status_code) == 52);
+static_assert(offsetof(imagegen_policy_resolution_v1, hexagon_mbuf) == 56);
+static_assert(offsetof(imagegen_policy_resolution_v1, reserved) == 88);
+static_assert(sizeof(imagegen_policy_resolution_v1) == 104,
+              "imagegen_policy_resolution_v1 ABI size must stay 104 bytes with zero implicit padding");
+
+static_assert(IMAGEGEN_VMEM_TIER_NONE == 0);
+static_assert(IMAGEGEN_VMEM_TIER_CONSTRAINED == 1);
+static_assert(IMAGEGEN_VMEM_TIER_STANDARD == 2);
+static_assert(IMAGEGEN_VMEM_TIER_HIGH == 3);
+
 using namespace imagegen_policy;
 
 // Unconditional assertion macro: never elided under -DNDEBUG.
@@ -593,6 +637,423 @@ static void test_arm64_cpu_capability_gate() {
     }
 }
 
+static void test_capability_config_validation_and_version_evolution() {
+    // 1. Default initialization zeroes reserved slots and fills exact struct sizes.
+    imagegen_capability_config_v1 cfg;
+    imagegen_capability_config_v1_init(&cfg);
+    CHECK(cfg.struct_size == sizeof(imagegen_capability_config_v1));
+    CHECK(cfg.abi_version == IMAGEGEN_CAPABILITY_CONFIG_ABI_VERSION);
+    CHECK(cfg.ram_tier == IMAGEGEN_RAM_TIER_UNKNOWN);
+    CHECK(cfg.vmem_tier == IMAGEGEN_VMEM_TIER_NONE);
+    CHECK(cfg.hexagon_arch == 0);
+    CHECK(cfg.hexagon_status == IMAGEGEN_BACKEND_STATUS_UNKNOWN);
+    CHECK(cfg.vulkan_status == IMAGEGEN_BACKEND_STATUS_UNKNOWN);
+    CHECK(cfg.flags == IMAGEGEN_CAP_FLAG_NONE);
+    for (int i = 0; i < 4; ++i) {
+        CHECK(cfg.reserved[i] == 0u);
+    }
+
+    imagegen_policy_resolution_v1 res;
+    imagegen_policy_resolution_v1_init(&res);
+    CHECK(res.struct_size == sizeof(imagegen_policy_resolution_v1));
+    CHECK(res.abi_version == IMAGEGEN_POLICY_RESOLUTION_ABI_VERSION);
+    CHECK(res.reserved[0] == 0u && res.reserved[1] == 0u);
+
+    // Null init helpers are safe no-ops.
+    imagegen_capability_config_v1_init(nullptr);
+    imagegen_policy_resolution_v1_init(nullptr);
+
+    // 2. Null pointer checks.
+    CHECK(validate_capability_config_v1(nullptr) == IMAGEGEN_POLICY_ERR_NULL_ARG);
+    CHECK(resolve_capability_policy_v1(nullptr, &res) == IMAGEGEN_POLICY_ERR_NULL_ARG);
+    CHECK(resolve_capability_policy_v1(&cfg, nullptr) == IMAGEGEN_POLICY_ERR_NULL_ARG);
+
+    // 3. Truncated struct_size rejected BEFORE touching output struct.
+    {
+        imagegen_capability_config_v1 truncated = cfg;
+        truncated.struct_size = static_cast<uint32_t>(sizeof(imagegen_capability_config_v1) - 1u);
+        imagegen_policy_resolution_v1 sentinel;
+        imagegen_policy_resolution_v1_init(&sentinel);
+        sentinel.preferred_backend = IMAGEGEN_BACKEND_VULKAN;
+        CHECK(resolve_capability_policy_v1(&truncated, &sentinel) == IMAGEGEN_POLICY_ERR_STRUCT_TOO_SMALL);
+        CHECK(sentinel.preferred_backend == IMAGEGEN_BACKEND_VULKAN);
+
+        imagegen_capability_config_v1 zero_sized = cfg;
+        zero_sized.struct_size = 0u;
+        CHECK(resolve_capability_policy_v1(&zero_sized, &sentinel) == IMAGEGEN_POLICY_ERR_STRUCT_TOO_SMALL);
+
+        // Truncated output struct_size is also rejected cleanly.
+        imagegen_policy_resolution_v1 tiny_out;
+        imagegen_policy_resolution_v1_init(&tiny_out);
+        tiny_out.struct_size = static_cast<uint32_t>(sizeof(imagegen_policy_resolution_v1) - 4u);
+        CHECK(resolve_capability_policy_v1(&cfg, &tiny_out) == IMAGEGEN_POLICY_ERR_STRUCT_TOO_SMALL);
+    }
+
+    // 4. Version 0 rejected; higher future abi_version safely downgraded to v1 prefix.
+    {
+        imagegen_capability_config_v1 bad_ver = cfg;
+        bad_ver.abi_version = 0u;
+        CHECK(resolve_capability_policy_v1(&bad_ver, &res) == IMAGEGEN_POLICY_ERR_INVALID_VERSION);
+
+        struct FutureCapabilityConfigV2 {
+            imagegen_capability_config_v1 v1;
+            uint64_t future_extra_budget_bytes;
+            uint32_t future_policy_mode;
+            uint32_t future_padding;
+        };
+        FutureCapabilityConfigV2 v2{};
+        imagegen_capability_config_v1_init(&v2.v1);
+        v2.v1.struct_size               = static_cast<uint32_t>(sizeof(FutureCapabilityConfigV2));
+        v2.v1.abi_version               = 2u;
+        v2.v1.ram_tier                  = IMAGEGEN_RAM_TIER_16G;
+        v2.v1.hexagon_arch              = 81;
+        v2.v1.hexagon_status            = IMAGEGEN_BACKEND_STATUS_READY;
+        v2.v1.flags                     = IMAGEGEN_CAP_FLAG_DUAL_HTP_SUPPORTED | (1u << 29);
+        v2.future_extra_budget_bytes    = 999999999ULL;
+        v2.future_policy_mode           = 42u;
+
+        imagegen_policy_resolution_v1_init(&res);
+        CHECK(resolve_capability_policy_v1(&v2.v1, &res) == IMAGEGEN_POLICY_OK);
+        CHECK(res.effective_vmem_tier == IMAGEGEN_VMEM_TIER_HIGH);
+        CHECK(res.preferred_backend == IMAGEGEN_BACKEND_HEXAGON);
+        CHECK(res.recommended_htp_sessions == 2u);
+        CHECK((res.notes_flags & IMAGEGEN_POLICY_NOTE_FORWARD_VERSION_DOWNGRADED) != 0u);
+        CHECK((res.notes_flags & IMAGEGEN_POLICY_NOTE_UNKNOWN_FLAGS_IGNORED) != 0u);
+
+        // Higher abi_version with truncated v1 prefix MUST still be rejected.
+        v2.v1.struct_size = 16u;
+        CHECK(resolve_capability_policy_v1(&v2.v1, &res) == IMAGEGEN_POLICY_ERR_STRUCT_TOO_SMALL);
+    }
+
+    // 5. Out-of-range enums and implausible hexagon_arch values are rejected cleanly.
+    {
+        imagegen_capability_config_v1 bad = cfg;
+        bad.ram_tier = 99u;
+        CHECK(resolve_capability_policy_v1(&bad, &res) == IMAGEGEN_POLICY_ERR_INVALID_ENUM);
+
+        bad = cfg;
+        bad.vmem_tier = 4u;
+        CHECK(resolve_capability_policy_v1(&bad, &res) == IMAGEGEN_POLICY_ERR_INVALID_ENUM);
+
+        bad = cfg;
+        bad.hexagon_status = 6u;
+        CHECK(resolve_capability_policy_v1(&bad, &res) == IMAGEGEN_POLICY_ERR_INVALID_ENUM);
+
+        bad = cfg;
+        bad.vulkan_status = 42u;
+        CHECK(resolve_capability_policy_v1(&bad, &res) == IMAGEGEN_POLICY_ERR_INVALID_ENUM);
+
+        bad = cfg;
+        bad.hexagon_arch = -1;
+        CHECK(resolve_capability_policy_v1(&bad, &res) == IMAGEGEN_POLICY_ERR_UNSUPPORTED_ARCH);
+
+        bad = cfg;
+        bad.hexagon_arch = 1001;
+        CHECK(resolve_capability_policy_v1(&bad, &res) == IMAGEGEN_POLICY_ERR_UNSUPPORTED_ARCH);
+    }
+}
+
+static void test_capability_v68_v69_rejection_and_vmem_tiers() {
+    imagegen_capability_config_v1 cfg;
+    imagegen_policy_resolution_v1 res;
+
+    // 1. v68 (SM8350) and v69 (SM8450/SM8475) MUST be rejected with zero upward clamping,
+    // even if a caller erroneously marks hexagon_status=READY and requests VMEM_TIER_HIGH.
+    for (int low_arch : {68, 69, 72}) {
+        imagegen_capability_config_v1_init(&cfg);
+        cfg.ram_tier       = IMAGEGEN_RAM_TIER_16G;
+        cfg.vmem_tier      = IMAGEGEN_VMEM_TIER_HIGH;
+        cfg.hexagon_arch   = low_arch;
+        cfg.hexagon_status = IMAGEGEN_BACKEND_STATUS_READY;
+        cfg.vulkan_status  = IMAGEGEN_BACKEND_STATUS_READY;
+
+        imagegen_policy_resolution_v1_init(&res);
+        CHECK(resolve_capability_policy_v1(&cfg, &res) == IMAGEGEN_POLICY_OK);
+        CHECK(res.allow_hexagon == 0u);
+        CHECK(res.allow_vulkan == 1u);
+        CHECK(res.preferred_backend == IMAGEGEN_BACKEND_VULKAN);
+        CHECK(res.effective_vmem_tier == IMAGEGEN_VMEM_TIER_NONE);
+        CHECK(res.recommended_htp_sessions == 0u);
+        CHECK(res.mbuf_dyn_bytes == 0);
+        CHECK(res.hexagon_mbuf[0] == '\0');
+        CHECK((res.notes_flags & IMAGEGEN_POLICY_NOTE_HEXAGON_REJECTED_LOW_ARCH) != 0u);
+        CHECK(derive_vmem_tier(low_arch, IMAGEGEN_RAM_TIER_24G_PLUS) == IMAGEGEN_VMEM_TIER_NONE);
+    }
+
+    // Without Vulkan READY, v69 falls back cleanly to CPU.
+    {
+        imagegen_capability_config_v1_init(&cfg);
+        cfg.ram_tier       = IMAGEGEN_RAM_TIER_12G;
+        cfg.hexagon_arch   = 69;
+        cfg.hexagon_status = IMAGEGEN_BACKEND_STATUS_UNSUPPORTED;
+        cfg.vulkan_status  = IMAGEGEN_BACKEND_STATUS_FAILED;
+        imagegen_policy_resolution_v1_init(&res);
+        CHECK(resolve_capability_policy_v1(&cfg, &res) == IMAGEGEN_POLICY_OK);
+        CHECK(res.allow_hexagon == 0u);
+        CHECK(res.allow_vulkan == 0u);
+        CHECK(res.preferred_backend == IMAGEGEN_BACKEND_CPU);
+        CHECK(res.effective_vmem_tier == IMAGEGEN_VMEM_TIER_NONE);
+    }
+
+    // 2. Explicit 4-tier VMEM policy matrix across RAM tiers and Hexagon arches.
+    // Tier 0 (NONE): <= 6 GB RAM even on v81.
+    {
+        imagegen_capability_config_v1_init(&cfg);
+        cfg.ram_tier       = IMAGEGEN_RAM_TIER_LE_6G;
+        cfg.hexagon_arch   = 81;
+        cfg.hexagon_status = IMAGEGEN_BACKEND_STATUS_READY;
+        imagegen_policy_resolution_v1_init(&res);
+        CHECK(resolve_capability_policy_v1(&cfg, &res) == IMAGEGEN_POLICY_OK);
+        CHECK(res.effective_vmem_tier == IMAGEGEN_VMEM_TIER_NONE);
+        CHECK(res.allow_hexagon == 0u);
+        CHECK(res.recommended_htp_sessions == 0u);
+        CHECK(res.force_vae_tiling == 1u);
+        CHECK(res.recommended_tile_size == 256);
+    }
+
+    // Tier 1 (CONSTRAINED): v73 8G/16G, v75 12G, v79 8G, v81 8G.
+    {
+        CHECK(derive_vmem_tier(73, IMAGEGEN_RAM_TIER_8G) == IMAGEGEN_VMEM_TIER_CONSTRAINED);
+        CHECK(derive_vmem_tier(73, IMAGEGEN_RAM_TIER_24G_PLUS) == IMAGEGEN_VMEM_TIER_CONSTRAINED);
+        CHECK(derive_vmem_tier(75, IMAGEGEN_RAM_TIER_12G) == IMAGEGEN_VMEM_TIER_CONSTRAINED);
+        CHECK(derive_vmem_tier(79, IMAGEGEN_RAM_TIER_8G) == IMAGEGEN_VMEM_TIER_CONSTRAINED);
+        CHECK(derive_vmem_tier(81, IMAGEGEN_RAM_TIER_8G) == IMAGEGEN_VMEM_TIER_CONSTRAINED);
+
+        imagegen_capability_config_v1_init(&cfg);
+        cfg.ram_tier       = IMAGEGEN_RAM_TIER_12G;
+        cfg.hexagon_arch   = 75;
+        cfg.hexagon_status = IMAGEGEN_BACKEND_STATUS_READY;
+        imagegen_policy_resolution_v1_init(&res);
+        CHECK(resolve_capability_policy_v1(&cfg, &res) == IMAGEGEN_POLICY_OK);
+        CHECK(res.effective_vmem_tier == IMAGEGEN_VMEM_TIER_CONSTRAINED);
+        CHECK(res.allow_hexagon == 1u);
+        CHECK(res.recommended_htp_sessions == 1u);
+        CHECK(res.force_vae_tiling == 1u);
+        CHECK(res.recommended_tile_size == 256);
+        CHECK(res.mbuf_dyn_bytes == 256LL * kMiB);
+        CHECK(res.hexagon_mbuf[0] == '\0');  // arch default
+    }
+
+    // Tier 2 (STANDARD): v75 24G+, v79 16G, v81 12G.
+    {
+        // v75 24G+ gets STANDARD with 3.2 GiB-safe MBUF ("512M,1024M,3072M").
+        imagegen_capability_config_v1_init(&cfg);
+        cfg.ram_tier       = IMAGEGEN_RAM_TIER_24G_PLUS;
+        cfg.hexagon_arch   = 75;
+        cfg.hexagon_status = IMAGEGEN_BACKEND_STATUS_READY;
+        imagegen_policy_resolution_v1_init(&res);
+        CHECK(resolve_capability_policy_v1(&cfg, &res) == IMAGEGEN_POLICY_OK);
+        CHECK(res.effective_vmem_tier == IMAGEGEN_VMEM_TIER_STANDARD);
+        CHECK(res.mbuf_dyn_bytes == 512LL * kMiB);
+        CHECK(std::strcmp(res.hexagon_mbuf, "512M,1024M,3072M") == 0);
+        CHECK(res.force_vae_tiling == 1u);
+        CHECK(res.recommended_tile_size == 384);
+
+        // v79 16G gets STANDARD (arch default 512M dyn).
+        imagegen_capability_config_v1_init(&cfg);
+        cfg.ram_tier       = IMAGEGEN_RAM_TIER_16G;
+        cfg.hexagon_arch   = 79;
+        cfg.hexagon_status = IMAGEGEN_BACKEND_STATUS_READY;
+        cfg.flags          = IMAGEGEN_CAP_FLAG_DUAL_HTP_SUPPORTED;
+        imagegen_policy_resolution_v1_init(&res);
+        CHECK(resolve_capability_policy_v1(&cfg, &res) == IMAGEGEN_POLICY_OK);
+        CHECK(res.effective_vmem_tier == IMAGEGEN_VMEM_TIER_STANDARD);
+        CHECK(res.recommended_htp_sessions == 2u);
+        CHECK(res.mbuf_dyn_bytes == 512LL * kMiB);
+        CHECK(res.hexagon_mbuf[0] == '\0');
+        CHECK(res.recommended_tile_size == 384);
+
+        // v81 12G gets STANDARD with 1536M dyn -> 576px tiled VAE.
+        imagegen_capability_config_v1_init(&cfg);
+        cfg.ram_tier       = IMAGEGEN_RAM_TIER_12G;
+        cfg.hexagon_arch   = 81;
+        cfg.hexagon_status = IMAGEGEN_BACKEND_STATUS_READY;
+        imagegen_policy_resolution_v1_init(&res);
+        CHECK(resolve_capability_policy_v1(&cfg, &res) == IMAGEGEN_POLICY_OK);
+        CHECK(res.effective_vmem_tier == IMAGEGEN_VMEM_TIER_STANDARD);
+        CHECK(std::strcmp(res.hexagon_mbuf, "1536M,1536M,5120M") == 0);
+        CHECK(res.mbuf_dyn_bytes == 1536LL * kMiB);
+        CHECK(res.force_vae_tiling == 1u);
+        CHECK(res.recommended_tile_size == 576);
+    }
+
+    // Tier 3 (HIGH): v81/v85/v87 16G/24G+ unlocks untiled VAE (3072M dyn).
+    {
+        imagegen_capability_config_v1_init(&cfg);
+        cfg.ram_tier       = IMAGEGEN_RAM_TIER_16G;
+        cfg.hexagon_arch   = 85;
+        cfg.hexagon_status = IMAGEGEN_BACKEND_STATUS_READY;
+        imagegen_policy_resolution_v1_init(&res);
+        CHECK(resolve_capability_policy_v1(&cfg, &res) == IMAGEGEN_POLICY_OK);
+        CHECK(res.effective_vmem_tier == IMAGEGEN_VMEM_TIER_HIGH);
+        CHECK(std::strcmp(res.hexagon_mbuf, "3072M,1536M,6144M") == 0);
+        CHECK(res.mbuf_dyn_bytes == 3072LL * kMiB);
+        CHECK(res.force_vae_tiling == 0u);
+        CHECK(res.recommended_tile_size == 0);
+        CHECK((res.notes_flags & IMAGEGEN_POLICY_NOTE_VMEM_AUTO_DERIVED) != 0u);
+
+        // Caller explicit downgrade (CONSTRAINED on v85 16G) is respected.
+        cfg.vmem_tier = IMAGEGEN_VMEM_TIER_CONSTRAINED;
+        imagegen_policy_resolution_v1_init(&res);
+        CHECK(resolve_capability_policy_v1(&cfg, &res) == IMAGEGEN_POLICY_OK);
+        CHECK(res.effective_vmem_tier == IMAGEGEN_VMEM_TIER_CONSTRAINED);
+        CHECK(std::strcmp(res.hexagon_mbuf, "256M,512M,4096M") == 0);
+        CHECK(res.force_vae_tiling == 1u);
+        CHECK(res.recommended_tile_size == 256);
+        CHECK((res.notes_flags & IMAGEGEN_POLICY_NOTE_VMEM_AUTO_DERIVED) == 0u);
+
+        // Caller over-request (HIGH on v73 16G) is clamped safely to CONSTRAINED.
+        imagegen_capability_config_v1_init(&cfg);
+        cfg.ram_tier       = IMAGEGEN_RAM_TIER_16G;
+        cfg.vmem_tier      = IMAGEGEN_VMEM_TIER_HIGH;
+        cfg.hexagon_arch   = 73;
+        cfg.hexagon_status = IMAGEGEN_BACKEND_STATUS_READY;
+        imagegen_policy_resolution_v1_init(&res);
+        CHECK(resolve_capability_policy_v1(&cfg, &res) == IMAGEGEN_POLICY_OK);
+        CHECK(res.effective_vmem_tier == IMAGEGEN_VMEM_TIER_CONSTRAINED);
+        CHECK((res.notes_flags & IMAGEGEN_POLICY_NOTE_VMEM_AUTO_DERIVED) != 0u);
+    }
+
+    // 3. HyperOS DMA-BUF cap clamps v81/v79 16G+ down to CONSTRAINED + 1280M total cap + single HTP.
+    {
+        imagegen_capability_config_v1_init(&cfg);
+        cfg.ram_tier       = IMAGEGEN_RAM_TIER_24G_PLUS;
+        cfg.vmem_tier      = IMAGEGEN_VMEM_TIER_HIGH;
+        cfg.hexagon_arch   = 81;
+        cfg.hexagon_status = IMAGEGEN_BACKEND_STATUS_READY;
+        cfg.flags          = IMAGEGEN_CAP_FLAG_HYPEROS_DMABUF_CAP | IMAGEGEN_CAP_FLAG_DUAL_HTP_SUPPORTED;
+        imagegen_policy_resolution_v1_init(&res);
+        CHECK(resolve_capability_policy_v1(&cfg, &res) == IMAGEGEN_POLICY_OK);
+        CHECK(res.effective_vmem_tier == IMAGEGEN_VMEM_TIER_CONSTRAINED);
+        CHECK(res.recommended_htp_sessions == 1u);
+        CHECK(std::strcmp(res.hexagon_mbuf, "256M,512M,1280M") == 0);
+        CHECK(res.mbuf_dyn_bytes == 256LL * kMiB);
+        CHECK(res.force_vae_tiling == 1u);
+        CHECK(res.recommended_tile_size == 256);
+        CHECK(res.capacity_margin_mb == kHyperOsCapacityMarginMb);
+        CHECK((res.notes_flags & IMAGEGEN_POLICY_NOTE_HYPEROS_DMABUF_CAPPED) != 0u);
+    }
+
+    // 4. Low-memory pressure steps HIGH -> STANDARD and forces tiling.
+    {
+        imagegen_capability_config_v1_init(&cfg);
+        cfg.ram_tier       = IMAGEGEN_RAM_TIER_16G;
+        cfg.hexagon_arch   = 81;
+        cfg.hexagon_status = IMAGEGEN_BACKEND_STATUS_READY;
+        cfg.flags          = IMAGEGEN_CAP_FLAG_LOW_MEMORY_PRESSURE;
+        imagegen_policy_resolution_v1_init(&res);
+        CHECK(resolve_capability_policy_v1(&cfg, &res) == IMAGEGEN_POLICY_OK);
+        CHECK(res.effective_vmem_tier == IMAGEGEN_VMEM_TIER_STANDARD);
+        CHECK(res.force_vae_tiling == 1u);
+        CHECK(res.capacity_margin_mb == kLowMemCapacityMarginMb);
+        CHECK((res.notes_flags & IMAGEGEN_POLICY_NOTE_LOW_MEMORY_CLAMPED) != 0u);
+    }
+
+    // 5. Runtime quarantine flags disable the quarantined backend without touching persistent capability.
+    {
+        imagegen_capability_config_v1_init(&cfg);
+        cfg.ram_tier       = IMAGEGEN_RAM_TIER_16G;
+        cfg.hexagon_arch   = 81;
+        cfg.hexagon_status = IMAGEGEN_BACKEND_STATUS_READY;
+        cfg.vulkan_status  = IMAGEGEN_BACKEND_STATUS_READY;
+        cfg.flags          = IMAGEGEN_CAP_FLAG_HEXAGON_QUARANTINED;
+        imagegen_policy_resolution_v1_init(&res);
+        CHECK(resolve_capability_policy_v1(&cfg, &res) == IMAGEGEN_POLICY_OK);
+        CHECK(res.allow_hexagon == 0u);
+        CHECK(res.allow_vulkan == 1u);
+        CHECK(res.preferred_backend == IMAGEGEN_BACKEND_VULKAN);
+        CHECK(res.effective_vmem_tier == IMAGEGEN_VMEM_TIER_NONE);
+        CHECK((res.notes_flags & IMAGEGEN_POLICY_NOTE_HEXAGON_QUARANTINED) != 0u);
+
+        cfg.flags |= IMAGEGEN_CAP_FLAG_VULKAN_QUARANTINED;
+        imagegen_policy_resolution_v1_init(&res);
+        CHECK(resolve_capability_policy_v1(&cfg, &res) == IMAGEGEN_POLICY_OK);
+        CHECK(res.allow_hexagon == 0u);
+        CHECK(res.allow_vulkan == 0u);
+        CHECK(res.preferred_backend == IMAGEGEN_BACKEND_CPU);
+        CHECK((res.notes_flags & IMAGEGEN_POLICY_NOTE_VULKAN_QUARANTINED) != 0u);
+    }
+}
+
+static void test_apply_capability_config_transaction_and_overrides() {
+    imagegen_capability_config_v1 cfg;
+    imagegen_capability_config_v1_init(&cfg);
+    cfg.ram_tier       = IMAGEGEN_RAM_TIER_16G;
+    cfg.hexagon_arch   = 81;
+    cfg.hexagon_status = IMAGEGEN_BACKEND_STATUS_READY;
+    cfg.flags          = IMAGEGEN_CAP_FLAG_HYPEROS_DMABUF_CAP;
+
+    // 1. Atomic apply updates unset runtime_cfg fields and populates optional resolution_out.
+    {
+        imagegen_runtime_config_v1 rt;
+        imagegen_runtime_config_v1_init(&rt);
+        imagegen_policy_resolution_v1 res;
+        imagegen_policy_resolution_v1_init(&res);
+
+        CHECK(apply_capability_config_v1(&cfg, &rt, &res) == IMAGEGEN_POLICY_OK);
+        CHECK(rt.hexagon_mbuf != nullptr);
+        CHECK(std::strcmp(rt.hexagon_mbuf, "256M,512M,1280M") == 0);
+        CHECK(rt.capacity_margin_mb == kHyperOsCapacityMarginMb);
+        CHECK(rt.hexagon_oppoll == 0);
+        CHECK(res.effective_vmem_tier == IMAGEGEN_VMEM_TIER_CONSTRAINED);
+    }
+
+    // 2. Caller explicit overrides on runtime_cfg are preserved, and resolution_out may be NULL.
+    {
+        imagegen_runtime_config_v1 rt;
+        imagegen_runtime_config_v1_init(&rt);
+        rt.hexagon_mbuf       = "768M,768M,2048M";
+        rt.capacity_margin_mb = 1024;
+        rt.hexagon_oppoll     = 1;
+
+        CHECK(apply_capability_config_v1(&cfg, &rt, nullptr) == IMAGEGEN_POLICY_OK);
+        CHECK(std::strcmp(rt.hexagon_mbuf, "768M,768M,2048M") == 0);
+        CHECK(rt.capacity_margin_mb == 1024);
+        CHECK(rt.hexagon_oppoll == 1);
+    }
+
+    // 3. Transaction atomicity: any validation failure leaves runtime_cfg byte-for-byte unchanged.
+    {
+        imagegen_runtime_config_v1 rt;
+        imagegen_runtime_config_v1_init(&rt);
+        rt.hexagon_hostbuf = 1;
+        const imagegen_runtime_config_v1 before = rt;
+
+        // Invalid enum in cfg
+        imagegen_capability_config_v1 bad_cfg = cfg;
+        bad_cfg.vmem_tier = 99u;
+        CHECK(apply_capability_config_v1(&bad_cfg, &rt, nullptr) == IMAGEGEN_POLICY_ERR_INVALID_ENUM);
+        CHECK(std::memcmp(&rt, &before, sizeof(rt)) == 0);
+
+        // Truncated resolution_out must NOT mutate runtime_cfg before failing!
+        imagegen_policy_resolution_v1 tiny_out;
+        imagegen_policy_resolution_v1_init(&tiny_out);
+        tiny_out.struct_size = 8u;
+        CHECK(apply_capability_config_v1(&cfg, &rt, &tiny_out) == IMAGEGEN_POLICY_ERR_STRUCT_TOO_SMALL);
+        CHECK(std::memcmp(&rt, &before, sizeof(rt)) == 0);
+
+        // Bad runtime_cfg abi_version / truncated struct_bytes
+        imagegen_runtime_config_v1 bad_rt = rt;
+        bad_rt.abi_version = 99u;
+        CHECK(apply_capability_config_v1(&cfg, &bad_rt, nullptr) == IMAGEGEN_POLICY_ERR_INVALID_VERSION);
+        bad_rt = rt;
+        bad_rt.struct_bytes = 4u;
+        CHECK(apply_capability_config_v1(&cfg, &bad_rt, nullptr) == IMAGEGEN_POLICY_ERR_STRUCT_TOO_SMALL);
+
+        // Null args
+        CHECK(apply_capability_config_v1(nullptr, &rt, nullptr) == IMAGEGEN_POLICY_ERR_NULL_ARG);
+        CHECK(apply_capability_config_v1(&cfg, nullptr, nullptr) == IMAGEGEN_POLICY_ERR_NULL_ARG);
+    }
+
+    // 4. Helper sanity: vmem_tier_name and ram_tier_to_imagegen_c.
+    CHECK(std::strcmp(vmem_tier_name(IMAGEGEN_VMEM_TIER_NONE), "NONE") == 0);
+    CHECK(std::strcmp(vmem_tier_name(IMAGEGEN_VMEM_TIER_CONSTRAINED), "CONSTRAINED") == 0);
+    CHECK(std::strcmp(vmem_tier_name(IMAGEGEN_VMEM_TIER_STANDARD), "STANDARD") == 0);
+    CHECK(std::strcmp(vmem_tier_name(IMAGEGEN_VMEM_TIER_HIGH), "HIGH") == 0);
+    CHECK(std::strcmp(vmem_tier_name(77u), "UNKNOWN") == 0);
+    CHECK(ram_tier_to_imagegen_c(mobiinfer::RamTier::RAM_16G) == IMAGEGEN_RAM_TIER_16G);
+}
+
 int main() {
     test_arch_parsing();
     test_size_token_parsing();
@@ -601,6 +1062,9 @@ int main() {
     test_scoped_env_restoration();
     test_runtime_config_init_defaults();
     test_arm64_cpu_capability_gate();
+    test_capability_config_validation_and_version_evolution();
+    test_capability_v68_v69_rejection_and_vmem_tiers();
+    test_apply_capability_config_transaction_and_overrides();
     std::printf("test_image_policy: ALL PASS\n");
     return 0;
 }
