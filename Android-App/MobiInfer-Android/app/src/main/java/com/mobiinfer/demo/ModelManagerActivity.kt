@@ -219,6 +219,7 @@ class ModelManagerActivity : AppCompatActivity() {
         setupSamplingTemperature()
         setupKvSnapshots()
         setupContextFolding()
+        setupKvCachePrecision()
         setupImageParameters()
         imageApiController.setup()
         setupAdvancedAccordion()
@@ -943,6 +944,54 @@ class ModelManagerActivity : AppCompatActivity() {
                     if (enabled) R.string.context_folding_enabled_toast else R.string.context_folding_disabled_toast,
                     Toast.LENGTH_SHORT
                 ).show()
+            }
+        }
+    }
+
+    private fun setupKvCachePrecision() {
+        val valueView = findViewById<TextView>(R.id.tv_kv_cache_precision_value)
+        val experimentalHint = findViewById<TextView>(R.id.tv_kv_cache_precision_experimental_hint)
+        val options: List<Pair<String, MaterialButton>> = listOf(
+            ModelPrefsStore.KV_PRECISION_AUTO to findViewById(R.id.btn_kv_auto),
+            ModelPrefsStore.KV_PRECISION_F16 to findViewById(R.id.btn_kv_f16),
+            ModelPrefsStore.KV_PRECISION_Q8_0 to findViewById(R.id.btn_kv_q8),
+            ModelPrefsStore.KV_PRECISION_TQ4_0 to findViewById(R.id.btn_kv_tq4),
+        )
+
+        fun labelResFor(mode: String): Int = when (mode) {
+            ModelPrefsStore.KV_PRECISION_F16 -> R.string.kv_cache_precision_f16
+            ModelPrefsStore.KV_PRECISION_Q8_0 -> R.string.kv_cache_precision_q8
+            ModelPrefsStore.KV_PRECISION_TQ4_0 -> R.string.kv_cache_precision_tq4_full
+            else -> R.string.kv_cache_precision_auto
+        }
+
+        fun render(selected: String) {
+            valueView.setText(labelResFor(selected))
+            experimentalHint.visibility = if (selected == ModelPrefsStore.KV_PRECISION_TQ4_0) {
+                View.VISIBLE
+            } else {
+                View.GONE
+            }
+            for ((mode, btn) in options) {
+                styleContextPresetButton(btn, mode == selected)
+            }
+        }
+
+        render(ModelPrefsStore.getKvCachePrecision(this))
+        for ((mode, btn) in options) {
+            btn.setOnClickListener {
+                val previous = ModelPrefsStore.getKvCachePrecision(this)
+                if (previous == mode) return@setOnClickListener
+                ModelPrefsStore.setKvCachePrecision(this, mode)
+                render(mode)
+                RuntimeLogBuffer.log("kv-cache", "Precision=$mode")
+                if (!isDestroyed && !isFinishing) {
+                    Toast.makeText(
+                        this,
+                        getString(R.string.kv_cache_precision_changed_toast, getString(labelResFor(mode))),
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
             }
         }
     }

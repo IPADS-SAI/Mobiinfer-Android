@@ -262,6 +262,14 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
             cfg_cache_type_k = common_props.kv_type;
             cfg_cache_type_v = common_props.kv_type;
         }
+        if (cfg_cache_type_k.empty() || cfg_cache_type_v.empty()) {
+            const std::string app_kv = mobiinfer::read_app_kv_cache_pref(
+                mobiinfer::pressure_controller().get_cache_dir());
+            if (!app_kv.empty()) {
+                if (cfg_cache_type_k.empty()) cfg_cache_type_k = app_kv;
+                if (cfg_cache_type_v.empty()) cfg_cache_type_v = app_kv;
+            }
+        }
         if (common_props.has_kvsnap) {
             impl->kvsnap_enabled = common_props.kvsnap;
         }
@@ -281,6 +289,16 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
         }
         if (!cfg_cache_type_v.empty()) {
             (void) parse_htp_kv_cache_type(cfg_cache_type_v, resolved_kv_v);
+        }
+        if (resolved_kv_k == GGML_TYPE_TQ4_0 || resolved_kv_v == GGML_TYPE_TQ4_0) {
+            const bool is_vulkan = (mobiinfer::normalize_dense_backend_code(impl->backend_code) == "vulkan");
+            const bool tq4_ok = !is_vulkan && mobiinfer::probe_gguf_supports_tq4_kv(model);
+            if (!tq4_ok) {
+                LOGw("Dense server runtime: TQ4_0 KV cache unsupported (%s); falling back to Q8_0",
+                     is_vulkan ? "Vulkan backend" : "model head_dim not multiple of 128");
+                if (resolved_kv_k == GGML_TYPE_TQ4_0) resolved_kv_k = GGML_TYPE_Q8_0;
+                if (resolved_kv_v == GGML_TYPE_TQ4_0) resolved_kv_v = GGML_TYPE_Q8_0;
+            }
         }
 
         const int resolved_ctx = cfg_ctx_size > 0
@@ -1047,8 +1065,18 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     probe.low_ram_slimming = !low_vmem && memory_budget_mb <= kLowRamSlimmingMaxBudgetMb;
 
     // Resolve target KV cache quantization (F16 for <8K on hybrid GDN models, auto Q8_0
-    // for >=8K or >=4K on all-attention MiniCPM5 on non-low-VMEM HTP). Non-SWA DSpark/DFlash
-    // draft KV follows moe_should_use_q8_draft_kv() once spec_type and draft_swa are resolved.
+    // for >=8K or >=4K on all-attention MiniCPM5 on non-low-VMEM HTP). App settings
+    // preference (`<cache_dir>/kv_cache_type.pref`) applies when neither runtime.json
+    // nor debug system properties explicitly override cache_type_k/v. Non-SWA DSpark/DFlash
+    // draft KV remains independent so DFlash stays F16.
+    if (cfg_cache_type_k.empty() || cfg_cache_type_v.empty()) {
+        const std::string app_kv = mobiinfer::read_app_kv_cache_pref(
+            mobiinfer::pressure_controller().get_cache_dir());
+        if (!app_kv.empty()) {
+            if (cfg_cache_type_k.empty()) cfg_cache_type_k = app_kv;
+            if (cfg_cache_type_v.empty()) cfg_cache_type_v = app_kv;
+        }
+    }
     const ggml_type default_kv_type = moe_should_use_q8_kv(probe.context_size, low_vmem, is_minicpm5)
         ? GGML_TYPE_Q8_0
         : GGML_TYPE_F16;
@@ -1062,15 +1090,22 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
         LOGw("MoE runtime: unsupported Hexagon cache_type_v='%s'; using %s",
              cfg_cache_type_v.c_str(), ggml_type_name(resolved_kv_v));
     }
-    probe.kv_q8_0 = (resolved_kv_k == GGML_TYPE_Q8_0 && resolved_kv_v == GGML_TYPE_Q8_0);
+    if ((resolved_kv_k == GGML_TYPE_TQ4_0 || resolved_kv_v == GGML_TYPE_TQ4_0) &&
+        !mobiinfer::probe_gguf_supports_tq4_kv(model)) {
+        LOGw("MoE runtime: TQ4_0 KV cache requires head_dim %% 128 == 0; falling back to %s",
+             ggml_type_name(GGML_TYPE_Q8_0));
+        if (resolved_kv_k == GGML_TYPE_TQ4_0) resolved_kv_k = GGML_TYPE_Q8_0;
+        if (resolved_kv_v == GGML_TYPE_TQ4_0) resolved_kv_v = GGML_TYPE_Q8_0;
+    }
+    probe.kv_q8_0 = (resolved_kv_k != GGML_TYPE_F16 && resolved_kv_v != GGML_TYPE_F16);
     // Unified paged KV policy (respects runtime.json, env, low_vmem, and >32K safety gate).
     const KvPagedPolicy kv_paged_policy = mobiinfer::resolve_runtime_kv_paged_policy(
             probe.context_size, cfg_kv_paged_opt, low_vmem, memory_budget_mb);
     if (probe.context_size > 32768 && !low_vmem) {
-        if (resolved_kv_k != GGML_TYPE_Q8_0 || resolved_kv_v != GGML_TYPE_Q8_0) {
-            LOGw("MoE runtime: forcing Q8_0 KV cache for ultra-long context (%d)", probe.context_size);
-            resolved_kv_k = GGML_TYPE_Q8_0;
-            resolved_kv_v = GGML_TYPE_Q8_0;
+        if (resolved_kv_k == GGML_TYPE_F16 || resolved_kv_v == GGML_TYPE_F16) {
+            LOGw("MoE runtime: upgrading F16 KV cache to Q8_0 for ultra-long context (%d)", probe.context_size);
+            if (resolved_kv_k == GGML_TYPE_F16) resolved_kv_k = GGML_TYPE_Q8_0;
+            if (resolved_kv_v == GGML_TYPE_F16) resolved_kv_v = GGML_TYPE_Q8_0;
             probe.kv_q8_0 = true;
         }
     }
