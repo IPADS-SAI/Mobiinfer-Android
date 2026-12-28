@@ -1560,6 +1560,19 @@ static void test_nonpaged_elastic_startup() {
     }
 }
 
+static void test_ram_tier_boundaries() {
+    CHECK(mobiinfer::ram_tier_from_bytes(0) == mobiinfer::RamTier::UNKNOWN,
+          "unknown RAM stays unknown");
+    CHECK(mobiinfer::ram_tier_from_decimal_mb(8000) == mobiinfer::RamTier::RAM_8G,
+          "8 GB RAM uses the 8 GB tier");
+    CHECK(mobiinfer::ram_tier_from_decimal_mb(16000) == mobiinfer::RamTier::RAM_16G,
+          "16 GB RAM uses the 16 GB tier");
+    CHECK(mobiinfer::ram_tier_from_decimal_mb(24000) == mobiinfer::RamTier::RAM_24G_PLUS,
+          "24 GB RAM uses the 24 GB+ tier");
+    CHECK(mobiinfer::ram_tier_from_decimal_mb(24000) >= mobiinfer::RamTier::RAM_16G,
+          "24 GB RAM retains the >=16 GB policy");
+}
+
 static void test_draft_zero_kv_and_mix23_alignment() {
     // P1-5: Zero-KV drafts (DRAFT_DSPINE / DRAFT_MTP) must NOT subtract phantom
     // 5-layer draft KV bytes (170-320 MiB at 32K) from the MoE decode pool budget.
@@ -1746,6 +1759,7 @@ static void test_qwen3_static_banks() {
 int main() {
     test_qwen3_static_banks();
     test_nonpaged_elastic_startup();
+    test_ram_tier_boundaries();
     test_16g_verified_profiles();
     test_12g_and_low_budgets();
     test_vision_stepdown_and_context_scaling();

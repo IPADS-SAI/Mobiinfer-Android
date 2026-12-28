@@ -316,9 +316,9 @@ data class MessageDiagnosticsSnapshot(
             } else {
                 "N/A"
             }
-            val tokenLine = "cached=${formatGroupedInt(snapshot.cachedTokens)} · " +
-                "prefill=${formatGroupedInt(snapshot.prefillTokens)} · " +
+            val tokenLine = "prefill=${formatGroupedInt(snapshot.prefillTokens)} · " +
                 "decode=${formatGroupedInt(snapshot.decodeTokens)} · " +
+                "cached=${formatGroupedInt(snapshot.cachedTokens)} · " +
                 "ttft=$ttftText"
 
             val truncName = snapshot.truncationReason.name.lowercase(Locale.US)

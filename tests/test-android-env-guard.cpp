@@ -833,16 +833,35 @@ static void test_local_api_status_auth_and_mobi_progress() {
 
     // 3. Fail-closed auth & active_source classification using kernel-verified remote_addr.
     const std::string user_secret = "user-configured-token-value";
+    const mobiinfer::LocalApiKeyVerifier verifier(user_secret);
+    {
+        const mobiinfer::LocalApiKeyVerifier no_auth("");
+        CHECK(no_auth.empty() && no_auth == mobiinfer::LocalApiKeyVerifier{},
+              "empty and omitted keys keep the same no-auth binding");
+        CHECK(!verifier.empty() && verifier == mobiinfer::LocalApiKeyVerifier(user_secret),
+              "the same configured key yields an idempotent rebind");
+        CHECK(!(verifier == no_auth) && !(verifier == mobiinfer::LocalApiKeyVerifier("rotated")),
+              "clearing or rotating the configured key requires a rebind");
+        CHECK(!mobiinfer::classify_http_request_auth({}, "127.0.0.1", verifier, tok1, true).authorized,
+              "missing credentials rejected when a key is set");
+
+        std::map<std::string, std::string> h = {{"Authorization", "Bearer " + user_secret}};
+        const auto user = mobiinfer::classify_http_request_auth(h, "203.0.113.42", verifier, tok1, false);
+        CHECK(user.authorized && !user.is_internal_app, "user bearer accepted only as external");
+        h["Authorization"] = "Bearer " + q4::sha256_hex(user_secret);
+        CHECK(!mobiinfer::classify_http_request_auth(h, "203.0.113.42", verifier, tok1, false).authorized,
+              "stored verifier is not a usable bearer credential");
+    }
     {
         const std::map<std::string, std::string> h = {
             {"Host", "127.0.0.1:8080"},
             {"Authorization", "Bearer " + tok1},
         };
-        const auto v4 = mobiinfer::classify_http_request_auth(h, "127.0.0.1", user_secret, tok1, /*loopback_only=*/false);
+        const auto v4 = mobiinfer::classify_http_request_auth(h, "127.0.0.1", verifier, tok1, /*loopback_only=*/false);
         CHECK(v4.authorized && v4.is_internal_app, "internal token from 127.0.0.1 allowed as app");
-        const auto v6 = mobiinfer::classify_http_request_auth(h, "::1", user_secret, tok1, /*loopback_only=*/false);
+        const auto v6 = mobiinfer::classify_http_request_auth(h, "::1", verifier, tok1, /*loopback_only=*/false);
         CHECK(v6.authorized && v6.is_internal_app, "internal token from ::1 allowed as app");
-        const auto v4m = mobiinfer::classify_http_request_auth(h, "::ffff:127.0.0.1", user_secret, tok1, /*loopback_only=*/false);
+        const auto v4m = mobiinfer::classify_http_request_auth(h, "::ffff:127.0.0.1", verifier, tok1, /*loopback_only=*/false);
         CHECK(v4m.authorized && v4m.is_internal_app, "internal token from ::ffff:127.0.0.1 allowed as app");
     }
     {
@@ -851,9 +870,9 @@ static void test_local_api_status_auth_and_mobi_progress() {
             {"Host", "127.0.0.1:8080"},
             {"Authorization", "Bearer " + tok1},
         };
-        const auto spoofed = mobiinfer::classify_http_request_auth(h, "203.0.113.42", user_secret, tok1, /*loopback_only=*/false);
+        const auto spoofed = mobiinfer::classify_http_request_auth(h, "203.0.113.42", verifier, tok1, /*loopback_only=*/false);
         CHECK(!spoofed.authorized && !spoofed.is_internal_app, "internal token from non-loopback peer with spoofed Host MUST fail closed");
-        const auto empty_peer = mobiinfer::classify_http_request_auth(h, "", user_secret, tok1, /*loopback_only=*/false);
+        const auto empty_peer = mobiinfer::classify_http_request_auth(h, "", verifier, tok1, /*loopback_only=*/false);
         CHECK(!empty_peer.authorized && !empty_peer.is_internal_app, "internal token with empty remote_addr MUST fail closed");
     }
     {
@@ -861,7 +880,7 @@ static void test_local_api_status_auth_and_mobi_progress() {
             {"Host", "203.0.113.42:8080"},
             {"Authorization", "Bearer " + tok1},
         };
-        const auto v = mobiinfer::classify_http_request_auth(h, "127.0.0.1", user_secret, tok1, /*loopback_only=*/false);
+        const auto v = mobiinfer::classify_http_request_auth(h, "127.0.0.1", verifier, tok1, /*loopback_only=*/false);
         CHECK(!v.authorized && !v.is_internal_app, "internal token on non-loopback Host MUST fail closed");
     }
     {
@@ -869,7 +888,7 @@ static void test_local_api_status_auth_and_mobi_progress() {
             {"Host", "203.0.113.42:8080"},
             {"x-api-key", user_secret},
         };
-        const auto v = mobiinfer::classify_http_request_auth(h, "203.0.113.42", user_secret, tok1, /*loopback_only=*/false);
+        const auto v = mobiinfer::classify_http_request_auth(h, "203.0.113.42", verifier, tok1, /*loopback_only=*/false);
         CHECK(v.authorized && !v.is_internal_app, "valid external key on LAN allowed as external");
     }
     {
@@ -877,7 +896,7 @@ static void test_local_api_status_auth_and_mobi_progress() {
             {"Host", "203.0.113.42:8080"},
             {"Authorization", "Bearer wrong"},
         };
-        const auto v = mobiinfer::classify_http_request_auth(h, "203.0.113.42", user_secret, tok1, /*loopback_only=*/false);
+        const auto v = mobiinfer::classify_http_request_auth(h, "203.0.113.42", verifier, tok1, /*loopback_only=*/false);
         CHECK(!v.authorized, "wrong external key rejected");
     }
     {
@@ -885,9 +904,9 @@ static void test_local_api_status_auth_and_mobi_progress() {
             {"Host", "127.0.0.1:8080"},
             {"X-MobiInfer-Client", "app"},
         };
-        const auto v_lo = mobiinfer::classify_http_request_auth(h, "127.0.0.1", "", tok1, /*loopback_only=*/true);
+        const auto v_lo = mobiinfer::classify_http_request_auth(h, "127.0.0.1", {}, tok1, /*loopback_only=*/true);
         CHECK(v_lo.authorized && v_lo.is_internal_app, "no-auth loopback from loopback peer with app header classified as app");
-        const auto v_lan = mobiinfer::classify_http_request_auth(h, "203.0.113.42", "", tok1, /*loopback_only=*/false);
+        const auto v_lan = mobiinfer::classify_http_request_auth(h, "203.0.113.42", {}, tok1, /*loopback_only=*/false);
         CHECK(v_lan.authorized && !v_lan.is_internal_app, "no-auth LAN cannot spoof app source via header alone");
 
         // Strict internal-token endpoint gate (e.g. POST /v1/internal/vision/prewarm):
@@ -1285,7 +1304,7 @@ static void test_local_api_telemetry_ring_timings_and_reset() {
             {"Host", "127.0.0.1:8080"},
         };
         const auto verdict = mobiinfer::classify_http_request_auth(
-            bad_headers, "127.0.0.1", "secret-key", "internal-tok", /*loopback_only=*/true);
+            bad_headers, "127.0.0.1", mobiinfer::LocalApiKeyVerifier("secret-key"), "internal-tok", /*loopback_only=*/true);
         CHECK(!verdict.authorized && !verdict.is_internal_app, "wrong API key rejected as external 401");
         if (!verdict.authorized) {
             mobiinfer::LocalApiRequestRecord unauth;

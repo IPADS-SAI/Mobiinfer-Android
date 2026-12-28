@@ -1117,7 +1117,8 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     const bool gsq_v81 = mobiinfer::use_gsq_v81_profile(gsq_q3k, htp_arch);
     const bool is_q2k_layer = mobiinfer::use_q2k_layer_defaults(
         probe.layer0_bytes, gsq_q3k, probe.total_expert_bytes, probe.n_active_layers);
-    const bool is_16g_device = phys_bytes >= 14LL * 1024LL * 1024LL * 1024LL;
+    const bool is_16g_device = mobiinfer::ram_tier_from_bytes(
+        static_cast<uint64_t>(std::max<int64_t>(0, phys_bytes))) >= mobiinfer::RamTier::RAM_16G;
     const bool qwen4_q2k_16g = qwen4 && !low_vmem && is_q2k_layer &&
         (memory_budget_mb >= 12000 || (is_16g_device && memory_budget_mb >= 10200));
 

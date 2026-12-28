@@ -162,6 +162,11 @@
         </service>
 
         <service
+            android:name=".HtpLifecycleGuardService"
+            android:exported="false"
+            android:stopWithTask="false" />
+
+        <service
             android:name="androidx.appcompat.app.AppLocalesMetadataHolderService"
             android:enabled="false"
             android:exported="false">

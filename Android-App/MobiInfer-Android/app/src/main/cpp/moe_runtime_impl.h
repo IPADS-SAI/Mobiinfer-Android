@@ -47,7 +47,7 @@ struct MoeRuntime::Impl {
     std::unique_ptr<server_http_context> api_http;
     std::atomic<int> api_port{0};
     std::string api_bind_host;
-    std::string api_key_active;
+    mobiinfer::LocalApiKeyVerifier active_key_verifier;
     std::string api_model_id;
     std::string api_internal_token = mobiinfer::generate_internal_token();
     mobiinfer::LocalApiTelemetry api_telemetry;
