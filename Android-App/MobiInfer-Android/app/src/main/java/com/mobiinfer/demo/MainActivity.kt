@@ -594,6 +594,11 @@ class MainActivity : AppCompatActivity() {
         }
 
         setContentView(R.layout.activity_main)
+        lifecycleScope.launch {
+            (application as MiniCPMApplication).isInBackground.collect { inBackground ->
+                if (inBackground && navigatingInternalActivity) requestGenerationStop()
+            }
+        }
         updateWindowOrientation(resources.configuration)
         findViewById<AdaptiveColumnLayout>(R.id.main_column).maxWidthDp = 640
 
@@ -1033,7 +1038,7 @@ class MainActivity : AppCompatActivity() {
     private fun persistDuringStreaming() = conversationDrawerController.persistDuringStreaming()
 
     private fun restorePendingConversationIfReady(): Boolean {
-        if (!pendingRestore || !::engine.isInitialized ||
+        if (!pendingRestore || isGenerationActive() || !::engine.isInitialized ||
             !MainActivityLifecycleGuard.shouldRunObserverContextSync(
                 engineIsReady = engine.isReady,
                 engineLoadedModelId = loadedModelId,
@@ -2081,7 +2086,7 @@ class MainActivity : AppCompatActivity() {
         // The generate_image toggle changes the system prompt, which is only
         // read when a model is loaded: drop the resident model so the next
         // request picks the new prompt up.
-        if (isModelReady && loadedModelId != null &&
+        if (!isGenerationActive() && isModelReady && loadedModelId != null &&
             loadedModelId == LlamaEngine.getSelectedModel(applicationContext).id
         ) {
             val appliedTool = if (modelSessionCoordinatorDelegate.isInitialized()) {
@@ -2130,6 +2135,7 @@ class MainActivity : AppCompatActivity() {
         // selected model. loadedModelId is read strictly from LlamaEngine so
         // handleUserInput() always detects loadedModelId != selected.id.
         val selectedOnResume = LlamaEngine.getSelectedModel(applicationContext)
+        if (returningFromInternal) syncSelectedModelUi()
         if (inlineDownloadCoordinatorDelegate.isInitialized()) {
             inlineDownloadCoordinator.onModelSelectionChanged(selectedOnResume.id)
         }
@@ -2282,8 +2288,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onStop() {
-        // The chat stream is tied to this screen: leaving it stops the answer.
-        requestGenerationStop()
+        // While Model Manager is visible, the chat job continues on this Activity.
+        // Its process-background observer handles leaving the app from that screen.
+        if ((application as MiniCPMApplication).isModelManagerVisible) navigatingInternalActivity = true
+        if (!navigatingInternalActivity) requestGenerationStop()
         // An image draw is not. It runs for a minute on the native thread and
         // cannot be interrupted; cancelling the job here would report a
         // failure while the GPU is still working. It keeps running and the

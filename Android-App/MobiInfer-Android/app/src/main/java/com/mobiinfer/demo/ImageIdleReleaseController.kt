@@ -1,9 +1,6 @@
 package com.mobiinfer.demo
 
-import android.app.Activity
-import android.app.Application
 import android.content.ComponentCallbacks2
-import android.os.Bundle
 import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
@@ -140,13 +137,6 @@ object ImageIdleReleaseController {
             }
         }
 
-        internal fun resetForTest() {
-            synchronized(lock) {
-                startedCount = 0
-                changingConfigurations = false
-                inBackground = false
-            }
-        }
     }
 
     /**
@@ -483,24 +473,6 @@ object ImageIdleReleaseController {
         },
     )
 
-    private val foregroundTracker = ProcessForegroundTracker(
-        onProcessForeground = { controller.onForeground() },
-        onProcessBackground = { controller.onBackground() },
-    )
-
-    fun install(application: Application) {
-        application.registerActivityLifecycleCallbacks(object : Application.ActivityLifecycleCallbacks {
-            override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
-            override fun onActivityStarted(activity: Activity) = foregroundTracker.onActivityStarted()
-            override fun onActivityResumed(activity: Activity) = Unit
-            override fun onActivityPaused(activity: Activity) = Unit
-            override fun onActivityStopped(activity: Activity) =
-                foregroundTracker.onActivityStopped(activity.isChangingConfigurations)
-            override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
-            override fun onActivityDestroyed(activity: Activity) = Unit
-        })
-    }
-
     fun onDrawStarted() = controller.onDrawStarted()
 
     fun onStandaloneDrawFinished() = controller.onStandaloneDrawFinished()
@@ -524,6 +496,5 @@ object ImageIdleReleaseController {
 
     internal fun resetForTest() {
         controller.resetForTest()
-        foregroundTracker.resetForTest()
     }
 }
