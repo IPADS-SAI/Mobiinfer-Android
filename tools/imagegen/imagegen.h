@@ -228,6 +228,11 @@ IMAGEGEN_API bool imagegen_generate(struct imagegen_ctx * ctx,
 // Returns the detected model version name, or "Unknown".
 IMAGEGEN_API const char * imagegen_model_version(const struct imagegen_ctx * ctx);
 
+// Returns the normalized VAE family string for the loaded model
+// ("kl", "flux", "flux2", "wan", "hunyuan", "ltxav", "minimax_h3", "mage",
+// "taesd", "fake", or "unknown"). Static string owned by the library.
+IMAGEGEN_API const char * imagegen_vae_kind(const struct imagegen_ctx * ctx);
+
 #ifdef __cplusplus
 }
 #endif

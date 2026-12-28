@@ -100,6 +100,25 @@
 > - `arch >= 81` 参数一字未改，推理时延与驻留策略零变化；
 > - `arch < 79` 将多张量分组目标降至 `128 MiB` 仅在模型加载阶段略微增加 `rpcmem_alloc` 与 `fastrpc_mmap` 调用次数（从 ~6 次增至 ~20–30 次，总计增加数毫秒级一次性开销）；推理热路径的算子内 DMA 搬运按张量行/分块粒度执行，不受外部 `rpcmem` 缓冲区切分影响。
 
+### 3.4 动态计算缓冲 VMEM 上界、按 VAE 族自适应分块与空批优雅降级
+
+在 `arch >= 81`（启用 `DMA64` 扩展寻址）设备上，静态权重通过扩展映射脱离 32-bit VA 空间，因此 `reported_total` 可设为 `4608 MiB` 或 `6144 MiB`；但**动态计算缓冲与算子中间激活仍映射在单会话 32-bit 非扩展 VMEM 窗口内**（`opt_vmem` 默认 `3200 MiB`，批处理上限 `b_vmem_max = opt_vmem - shm_size`）。当上层估算的 `mbuf_dyn` 逼近或越过 `opt_vmem`，或 3D Causal VAE（如 `wan_vae`）整图计算图被 `ggml_dyn_tallocr` 拆分为多个 `<= mbuf_dyn`、总和 `<= reported_total` 的分块时，单个横跨多块的算子会在空批检查时触发 `extra_vmem > b_vmem_max`。
+
+外挂补丁 `102-hexagon-vmem-graceful-fail-and-vae-kind.patch`、`103-hexagon-submit-recovery.patch`、`104-hexagon-mmap-concurrency-and-reuse-safety.patch` 与 `tools/imagegen/image_policy.h`、`image_jni.cpp` 协同提供多层防线（仅作用于外挂图像后端，不改变主仓库聊天引擎）：
+
+1. **后端 VMEM 硬夹紧**：`ggml_hexagon_resolve_memory_policy(..., effective_vmem)` 强制将 `mbuf_dyn` 夹紧至 `effective_vmem`（默认 `profile.default_vmem`，显式 `SD_HEXAGON_VMEM` 时取其值），并在触发夹紧时记录告警且在 `source` 中附加 `+fallback`。
+2. **按模型 VAE 族的自适应空间分块**：新增只读 C ABI `sd_get_vae_kind_name()` / `imagegen_vae_kind()`，在每次 `nativeGenerate` 时从实时 `imagegen_ctx` 查询当前模型的 VAE 族（不跨模型进程级锁存），经 `imagegen_policy::resolve_vae_tiling_policy()` 结合 `min(mbuf_dyn, effective_vmem - 256 MiB)` 安全上界与可用 RAM 决议分块档位：
+   - **2D VAE (`flux2` / `flux` / `kl`)**：沿用原有整图与分块阈值，保持既有行为不变；
+   - **3D Causal VAE (`wan` 及 `hunyuan` / `ltxav` / `minimax_h3` / `mage` 等保守 3D 族)**：采用匹配 3D 卷积峰值激活内存的分级表（默认在 1024px 上优先落入 384px/576px 安全分块区间，避免触碰 32-bit VMEM 边界）。
+3. **非终止空批超限、单次自动分块恢复与归一化前非有限值守卫**：
+   - 外挂 `ggml-hexagon.cpp` 中 `ggml_hexagon_session::enqueue_op()` 在空批检查（`ggml_hexagon_eval_batch_fit()`，依次校验 `ops -> bufs -> tens -> vmem`）失败或缓冲映射/克隆失败时，不再调用 `GGML_ABORT`，而是输出含算子名、原因与 `vmem/bufs/tens/ops` 数值的结构化 `ERROR` 日志，调用 `op_batch->reset()` 清除空批头（含 `MDEV_GROUP`）且**保持 `sess->last_error` 不被污染**；
+   - `ggml_backend_hexagon_graph_compute()` 随后调用 `sess->flush_sync()` 排空此前已下发批次，并返回 `GGML_STATUS_ALLOC_FAILED`（仅当 DSP 实际出错时返回 `GGML_STATUS_FAILED`），保证外层 `synchronize()` 不二次中止且当前 HTP 会话可直接复用；
+   - `VAE::decode()` 在收到 `output.empty() && last_compute_status() == GGML_STATUS_ALLOC_FAILED` 时，自动调用 `runner_end()` 释放超限计算工作区，并在不丢弃已去噪 latent 的前提下，**最多执行一次**更小粒度的 `256px / overlap=0.25` 空间分块重试（仅当回退块尺寸严格小于上一次尝试时触发，对非分配类 `GGML_STATUS_FAILED` 不重试）；
+   - **归一化钳位前原始 VAE 非有限值守卫**：在 `scale_tensor_to_0_1()` 将 `NaN` 钳位成纯白（`1.0`）之前，于 `VAE::validate_raw_decode_output()` 同时覆盖直出（direct）、时间分块与空间分块单块（per-tile fail-fast）路径；一旦检出任意 `NaN` / `±Inf` 原始值，立即记录非有限计数与首个索引、置 `GGML_STATUS_FAILED` 并返回失败（不触发无意义回退重试），杜绝静默输出纯白/偏色废图；合法有限近纯色图正常放行。
+4. **提交/栅栏恢复与 DSP 64 槽位映射表安全加固**：
+   - `103-hexagon-submit-recovery.patch` 抽离 `ggml-hexagon-submit.h` 统一栅栏记录/等待/规约恢复语义，并在 `wait_fence()` 校验空或过期的生产者事件指针/序号；
+   - `104-hexagon-mmap-concurrency-and-reuse-safety.patch` 修复外挂 DSP `htp/main.c` 64 槽位映射表沿用 32 位位掩码（`uint32_t m_reuse` 与 `1 << i` 在 `i >= 32` 触发未定义行为并在 32-bit VMEM 驱逐时误释放在用映射）的结构性缺陷，改用 `htp/htp-mmap.h` 统一 `uint64_t` 位图与 `qurt_mutex_t` 锁保护并校验复用 `fd` 的 `size`/`flags` 一致性；同时将 Hexagon 权重缓冲排除出 `ModelManager::params_buffer_pool_`（由 `rpcmem_pool` 唯一托管），并在 `GGMLRunner` 重分配/收缩计算工作区前执行 `cut_cache_.fence()`，消除 `SD_DEFER_CUT_SYNC=1` 下的异步拷贝悬空读。
+
 ---
 
 ## 4. 系统架构与外挂补丁分层设计
@@ -127,22 +146,28 @@
                                      | C API: imagegen_init_v2(&params, moe, &rt_cfg)
                                      v
 +-------------------------------------------------------------------------+
-| 外挂补丁增量层 (patches/sdcpp/90, 95, 96)                                |
+| 外挂补丁增量层 (patches/sdcpp/90, 95, 96, 102, 103, 104)                   |
 |                                                                         |
-|  [A] 公共 C API 透传与版本化配置                                          |
+|  [A] 公共 C API 透传与版本化配置 / VAE 族查询                             |
 |      imagegen_init_v2() -> sd_set_hexagon_mbuf() / sd_set_runtime_options()|
 |                         -> ggml_backend_hexagon_set_runtime_options()    |
+|      imagegen_vae_kind() -> sd_get_vae_kind_name()（按实时上下文查询）    |
 |      （保留 imagegen_params 与 legacy imagegen_init* 100% 二进制兼容）     |
 |                                                                         |
 |  [B] 独立纯头文件：                                                       |
-|      - ggml-hexagon-mem-policy.h（架构内存档位与 MBUF 解析）               |
+|      - ggml-hexagon-mem-policy.h（架构内存档位、VMEM 夹紧与批适配评估）    |
 |      - ggml-hexagon-sd-config.h（全量 SD_HEXAGON_* 强校验解析 +            |
 |        屏蔽所有进程全局 GGML_HEXAGON_*）                                  |
+|      - ggml-hexagon-submit.h（提交/栅栏/allreduce 恢复与过期事件校验）     |
+|      - htp/htp-mmap.h（DSP 64 槽位 uint64_t 复用位图与复用 fd 校验）      |
 |                                                                         |
-|  [C] ggml-hexagon.cpp 极薄 Hook + Host↔DSP ABI 握手                      |
-|      1. 线程安全覆盖层 + ggml_hexagon_init() 一次性决议并消除热路径 getenv |
+|  [C] ggml-hexagon.cpp / htp / VAE 极薄 Hook 与运行时安全守卫              |
+|      1. 线程安全覆盖层 + ggml_hexagon_init() 一次性决议并夹紧 mbuf_dyn     |
 |      2. htp_iface_open() 后执行 htp_iface_abi_version() 握手校验           |
-|      3. ggml_backend_hexagon_device_get_memory():                        |
+|      3. enqueue_op() 空批超限返回 false + flush_sync() -> ALLOC_FAILED   |
+|      4. VAE::decode() 归一化前非有限值守卫 + ALLOC_FAILED 单次 256px 回退 |
+|      5. DSP mmap_mutex 串行化 + Workspace 缩扩前 cut_cache_.fence()      |
+|      6. ggml_backend_hexagon_device_get_memory():                        |
 |         返回 opt_mbuf_total ? opt_mbuf_total : opt_mbuf_default_total    |
 +-------------------------------------------------------------------------+
 ```
@@ -166,7 +191,7 @@
 | 配置入口 | 类型与格式 | 作用域 | 读取时机 | 默认值 | 合法范围与非法值回退 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `imagegen_init_v2()` / `imagegen_runtime_config_v1` | 追加式版本化 C 结构体（含 `abi_version`、`struct_bytes`、`hexagon_mbuf`、三态 `hexagon_hostbuf` / `hexagon_conv2d` / `hexagon_parallel_load` / `profile_segments` / `hexagon_oppoll` / `hexagon_profile` / `hexagon_batch_stats`，以及 `capacity_margin_mb` / `te_cut_stride`） | 仅当前进程内的外挂 `libimagegen` 后端实例 | `imagegen_init_v2()` 在 `new_sd_ctx()` 之前注入 `sd_set_hexagon_mbuf()` 与 `sd_set_runtime_options()` | `imagegen_runtime_config_v1_init()` 默认全部置为未覆写 | 校验 `abi_version` 与 `struct_bytes >= 8`；`capacity_margin_mb` 限 `1..65536`、`te_cut_stride` 限 `1..256`、`hexagon_oppoll` 限 `0..10000000`、`hexagon_profile` 限 `0..3`；非法值告警并回退默认 |
-| `imagegen_init_v2()` / `sd_set_hexagon_mbuf()`（含兼容入口 `imagegen_init_with_mbuf()`） | C 字符串 `"dyn,static,total"`（支持 `B`/`K`/`M`/`G` 后缀，无后缀默认按 MiB 解析；任一字段留空表示保持架构默认；`total=0` 表示使用架构默认上报值） | 仅当前进程内的外挂 `libimagegen` 后端实例 | `ggml_hexagon_init()`（后端首次注册前须完成设置） | `NULL`（未覆写） | 非法 token、负值、非数字后缀或超出下限（`< 16 MiB`，`total=0` 除外）均记录 `WARN` 并回退至该字段的架构默认值；当 `mbuf_total > 0` 且 `mbuf_dyn` 或 `mbuf_static` 大于 `mbuf_total` 时记录 `WARN` 并裁剪至 `mbuf_total` |
+| `imagegen_init_v2()` / `sd_set_hexagon_mbuf()`（含兼容入口 `imagegen_init_with_mbuf()`） | C 字符串 `"dyn,static,total"`（支持 `B`/`K`/`M`/`G` 后缀，无后缀默认按 MiB 解析；任一字段留空表示保持架构默认；`total=0` 表示使用架构默认上报值） | 仅当前进程内的外挂 `libimagegen` 后端实例 | `ggml_hexagon_init()`（后端首次注册前须完成设置） | `NULL`（未覆写） | 非法 token、负值、非数字后缀或超出下限（`< 16 MiB`，`total=0` 除外）均记录 `WARN` 并回退至该字段的架构默认值；当 `mbuf_total > 0` 且 `mbuf_dyn` 或 `mbuf_static` 大于 `mbuf_total` 时记录 `WARN` 并裁剪至 `mbuf_total`；`mbuf_dyn` 额外夹紧至不超过当前会话 `effective_vmem`（默认架构 `default_vmem` 或有效 `SD_HEXAGON_VMEM`） |
 | `debug.mobiinfer.sd_hexagon_mbuf` | Android 系统调试属性，格式同上 | Android App 图像引擎调试覆写（由 `image_jni.cpp` 读入并转交 `imagegen_init_v2()`） | 每次 `nativeInit` / `nativeInitEx` 传入参数前 | 未设置 | 空字符串视为未设置；非法值同上由解析器回退并告警 |
 | `SD_HEXAGON_*` | 图像引擎专属进程环境变量（如 `SD_HEXAGON_MBUF`、`SD_HEXAGON_VMEM`、`SD_HEXAGON_OPPOLL`、`SD_HEXAGON_HOSTBUF`、`SD_HEXAGON_CONV2D` 等） | 仅外挂 `sdcpp` 图像后端读取（供 CLI / 离线测试或 `ScopedEnvGuard` 调试使用；主聊天引擎不读取） | `ggml_hexagon_init()` 一次性解析并缓存（热路径零 `getenv`） | 按架构与功能默认 | 所有数值均经有界解析（`SD_HEXAGON_VMEM >= 512 MiB`，拒绝负值回绕与静默归零），非法值记录 `WARN` 并保持默认 |
 | `GGML_HEXAGON_*` | 进程环境变量（主聊天引擎既有配置族） | **仅主仓库聊天引擎**；外挂图像后端**全量显式忽略** | 主引擎 `ggml-hexagon-config` | — | 图像后端不读取、不写入、不修改该变量族；初始化时若检测到进程中存在上述变量会打印一条 `INFO` 提示已忽略 |
@@ -216,6 +241,9 @@ ggml-hex: mem-policy arch=v75 dma64=0 vmem=3200M mbuf_dyn=256M mbuf_static=128M 
 2. **优先级与部分覆写**：验证 `param_override > SD_HEXAGON_MBUF > arch_default`；验证 `",256M,"`、`"512M,,3G"`、`"256M,128M,0"` 等部分字段与单位解析（`K`/`M`/`G`/纯字节/空白裁剪）。
 3. **跨引擎环境变量隔离**：在进程环境预置 `GGML_HEXAGON_MBUF=512M,1536M,4G` 且未设置 `SD_HEXAGON_MBUF` 时，验证解析器完全忽略 `GGML_HEXAGON_MBUF`，各架构仍严格命中自身默认档位。
 4. **异常输入与边界回退**：空字符串、负数、超短下限（如 `1M`）、非法字符（如 `"abc,128M,xyz"`）、溢出值均不崩溃，合法字段生效、非法字段回退架构默认并产生结构化告警。
+5. **VMEM 夹紧与批适配评估**：验证 `mbuf_dyn > effective_vmem` 触发夹紧与 `+fallback` 标记；验证 `ggml_hexagon_eval_batch_fit()` 的 `ops -> bufs -> tens -> vmem` 判定顺序及 `size_t` 饱和防溢出。
+6. **3D VAE 分块、单次故障恢复与归一化前非有限值守卫**：`tools/imagegen/test_image_policy.cpp` 验证 `Flux2Or2d` 零回归与 `Wan3d` / `Conservative3d` 在不同 RAM/`vmem` 组合下的分块选择；`tools/imagegen/test_vae_decode_fallback.cpp`（Host CMake 目标 `test-vae-decode-fallback`，10 组用例）通过故障注入验证 `VAE::decode()` 在 `GGML_STATUS_ALLOC_FAILED` 时单次自动缩块至 `256px/0.25` 恢复、已 `<= 256px` 或遇 `GGML_STATUS_FAILED` 时不重试，并覆盖直出/分块路径在 `scale_tensor_to_0_1()` 之前拦截 `NaN`/`±Inf`（含 511 尾行混合态）与放行合法有限近纯色图。
+7. **提交栅栏恢复与 DSP 64 槽位映射表安全**：`ggml/src/ggml-hexagon/tests/run-memory-policy-test.sh` 同时编译运行 `test-submit-recovery`（覆盖空/过期事件、提交失败回滚）与 `test-htp-mmap`（直接引入生产头文件 `htp/htp-mmap.h`，验证 64 槽位 `uint64_t m_reuse` 驱逐保护覆盖 `32..63`、复用 `fd` `size`/`flags` 失配剔除及 `munmap_fd` 语义）。
 
 ### 6.2 Android 构建与真机验证
 1. **补丁重放校验**：确认 `patches/sdcpp/series` 与 `patches/sdcpp/source.lock` 校验通过，Android Debug/Release 构建成功产出 `libimagegen.so`。

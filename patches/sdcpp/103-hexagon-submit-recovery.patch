@@ -1,0 +1,148 @@
+diff --git a/ggml/src/ggml-hexagon/ggml-hexagon-submit.h b/ggml/src/ggml-hexagon/ggml-hexagon-submit.h
+new file mode 100644
+index 0000000..0eee08e
+--- /dev/null
++++ b/ggml/src/ggml-hexagon/ggml-hexagon-submit.h
+@@ -0,0 +1,75 @@
++#pragma once
++
++#include <cstddef>
++#include <exception>
++
++// Backend event callbacks have no error return. Preserve the dependency on
++// the host if the DSP cannot queue a signal or a wait.
++namespace ggml_hexagon_submit {
++
++template <class Session, class Event>
++bool record_fence(Session * session, Event * event) {
++    if (session->enqueue_fence(&event->fence_tensor, event->seq, /*wait=*/false)) {
++        return true;
++    }
++    session->flush_sync();
++    event->seq = 0; // the producer has drained; nobody can signal the rejected sequence
++    return false;
++}
++
++template <class Session, class Event>
++bool wait_fence(Session * session, Event * event) {
++    if (session == nullptr || event == nullptr || event->sess == nullptr || event->seq == 0) {
++        return false;
++    }
++    if (event->fence_sess != nullptr &&
++            session->clone_buffer(event->fence_sess->fence_buf) &&
++            session->enqueue_fence(&event->fence_tensor, event->seq, /*wait=*/true)) {
++        try {
++            session->add_peer(event->sess);
++            return true;
++        } catch (const std::exception &) {
++            // The wait is already queued. Signal it before the consumer runs.
++        }
++    }
++    event->sess->flush_sync();
++    return false;
++}
++
++// An all-reduce waits for *every* rank. Keep earlier commands separate so a
++// failed enqueue can discard the staged collective without dispatching a
++// barrier whose peer will never arrive. The caller checks distinct devices.
++template <class SessionAt, class Enqueue>
++bool stage_allreduce(size_t ranks, SessionAt session_at, Enqueue enqueue) {
++    for (size_t r = 0; r < ranks; ++r) {
++        session_at(r)->flush_async();
++    }
++    auto discard = [&]() {
++        for (size_t r = 0; r < ranks; ++r) {
++            session_at(r)->op_batch->reset();
++            // flush_async above drained existing links. Any links added here
++            // are between distinct physical devices in this collective.
++            session_at(r)->phys_peers.clear();
++        }
++        return false;
++    };
++    try {
++        for (size_t r = 0; r < ranks; ++r) {
++            if (!enqueue(r)) {
++                return discard();
++            }
++        }
++        for (size_t r = 0; r < ranks; ++r) {
++            for (size_t j = 0; j < ranks; ++j) {
++                if (r != j) {
++                    session_at(r)->add_peer(session_at(j));
++                }
++            }
++        }
++    } catch (const std::exception &) {
++        return discard();
++    }
++    return true;
++}
++
++} // namespace ggml_hexagon_submit
+diff --git a/ggml/src/ggml-hexagon/ggml-hexagon.cpp b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+index 079f35f..bbfc556 100644
+--- a/ggml/src/ggml-hexagon/ggml-hexagon.cpp
++++ b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+@@ -65,6 +65,7 @@
+ #include "ggml-common.h"
+ #include "ggml-hexagon.h"
+ #include "ggml-hexagon-mem-policy.h"
++#include "ggml-hexagon-submit.h"
+ #include "ggml-hexagon-sd-config.h"
+ #ifdef __ANDROID__
+ #include "ggml-hexagon-image-skel.h"
+@@ -15357,8 +15358,8 @@ static void ggml_backend_hexagon_event_record(ggml_backend_t backend, ggml_backe
+     hex_event->sess = sess;
+     hex_event->seq  = sess->fence_seq;
+ 
+-    if (!sess->enqueue_fence(&hex_event->fence_tensor, hex_event->seq, /* wait = */ false)) {
+-        GGML_LOG_ERROR("ggml-hex: %s event-record enqueue_fence failed\n", sess->c_name());
++    if (!ggml_hexagon_submit::record_fence(sess, hex_event)) {
++        GGML_LOG_WARN("ggml-hex: %s event-record fell back to host synchronization\n", sess->c_name());
+     }
+ 
+     HEX_VERBOSE("ggml-hex: %s event-record : event %p seq 0x%x fence %p\n",
+@@ -15384,10 +15385,8 @@ static void ggml_backend_hexagon_event_wait(ggml_backend_t backend, ggml_backend
+         return;
+     }
+ 
+-    sess->clone_buffer(hex_event->fence_sess->fence_buf);
+-    sess->add_peer(hex_event->sess);
+-    if (!sess->enqueue_fence(&hex_event->fence_tensor, hex_event->seq, /* wait = */ true)) {
+-        GGML_LOG_ERROR("ggml-hex: %s event-wait enqueue_fence failed\n", sess->c_name());
++    if (!ggml_hexagon_submit::wait_fence(sess, hex_event)) {
++        GGML_LOG_WARN("ggml-hex: %s event-wait fell back to host synchronization\n", sess->c_name());
+     }
+ }
+ 
+@@ -16221,21 +16220,16 @@ static bool ggml_backend_hexagon_comm_allreduce_tensor(void * comm_ctx_v, struct
+         sync_tensors[i] = &comm_ctx->fence_tensors[i];
+     }
+ 
+-    for (size_t r = 0; r < n_backends; r++) {
+-        auto sess = static_cast<ggml_hexagon_session *>(comm_ctx->backends[r]->context);
+-        if (!sess->enqueue_allreduce(tensors[r], data_tensors, sync_tensors, (uint32_t) r, (uint32_t) n_backends, fence_seq_entry, fence_seq_exit)) {
+-            for (size_t k = 0; k <= r; k++) {
+-                static_cast<ggml_hexagon_session *>(comm_ctx->backends[k]->context)->flush_sync();
+-            }
+-            return false;
+-        }
+-        for (size_t j = 0; j < n_backends; j++) {
+-            if (r != j) {
+-                sess->add_peer(static_cast<ggml_hexagon_session *>(comm_ctx->backends[j]->context));
+-            }
+-        }
++    auto session_at = [&](size_t r) {
++        return static_cast<ggml_hexagon_session *>(comm_ctx->backends[r]->context);
++    };
++    if (!ggml_hexagon_submit::stage_allreduce(n_backends, session_at, [&](size_t r) {
++            return session_at(r)->enqueue_allreduce(tensors[r], data_tensors, sync_tensors,
++                    (uint32_t) r, (uint32_t) n_backends, fence_seq_entry, fence_seq_exit);
++        })) {
++        GGML_LOG_WARN("ggml-hex: rejected allreduce before dispatch\n");
++        return false;
+     }
+-
+     return true;
+ }
+ 

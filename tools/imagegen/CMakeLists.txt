@@ -164,6 +164,18 @@ set_target_properties(imagegen PROPERTIES
 if(ANDROID)
     add_executable(test-imagegen-conv EXCLUDE_FROM_ALL test_imagegen_conv.cpp)
     target_link_libraries(test-imagegen-conv PRIVATE ggml ggml-hexagon log)
+elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test_vae_decode_fallback.cpp")
+    add_executable(test-vae-decode-fallback EXCLUDE_FROM_ALL test_vae_decode_fallback.cpp)
+    target_include_directories(test-vae-decode-fallback PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}"
+        "${SDCPP_SOURCE_DIR}/include"
+        "${SDCPP_SOURCE_DIR}/src"
+        "${SDCPP_SOURCE_DIR}/src/core"
+        "${SDCPP_SOURCE_DIR}/thirdparty"
+        "${SDCPP_SOURCE_DIR}/ggml/include"
+        "${SDCPP_SOURCE_DIR}/ggml/src")
+    target_compile_definitions(test-vae-decode-fallback PRIVATE GGML_MAX_NAME=160)
+    target_link_libraries(test-vae-decode-fallback PRIVATE imagegen stable-diffusion)
 endif()
 
 if(NOT ANDROID AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test_wan_vae_conv2d.cpp" AND TARGET ggml)

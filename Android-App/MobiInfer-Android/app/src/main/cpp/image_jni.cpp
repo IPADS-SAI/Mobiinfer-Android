@@ -131,13 +131,15 @@ static std::string get_last_error() {
     return g_last_error;
 }
 
-// ggml_hexagon_init() in vendored libstable-diffusion.so latches MBUF/OPPOLL/
-// PROFILE once on the first successful new_sd_ctx(). Track the latched MBUF
-// dynamic cap for adaptive VAE tiling; all init-time options flow through
-// imagegen_runtime_config_v1 with zero process-env mutations.
+// ggml_hexagon_init() in vendored libstable-diffusion.so latches MBUF/VMEM/
+// OPPOLL/PROFILE once on the first successful new_sd_ctx(). Track the latched
+// MBUF dynamic cap and VMEM limit for adaptive VAE tiling; all init-time
+// options flow through imagegen_runtime_config_v1 with zero process-env
+// mutations.
 static std::mutex           g_env_scope_mutex;
 static std::atomic<bool>    g_backend_env_latched{false};
 static std::atomic<int64_t> g_latched_mbuf_dyn_bytes{0};
+static std::atomic<int64_t> g_latched_vmem_bytes{0};
 static std::atomic<bool>    g_cut_stride_latched{false};
 
 // Serializes lazy libmobiinfer.so loading, session installation, destruction,
@@ -589,10 +591,17 @@ static jboolean init_imagegen_locked(
     }
 
     if (first_backend_init) {
-        g_latched_mbuf_dyn_bytes.store(rt_sel.policy.mbuf_dyn_bytes, std::memory_order_release);
+        const std::string env_sd_vmem = mobiinfer::android_env_get_string("SD_HEXAGON_VMEM");
+        const int64_t latched_vmem = imagegen_policy::resolve_effective_vmem_bytes(arch, env_sd_vmem);
+        int64_t latched_dyn = rt_sel.policy.mbuf_dyn_bytes;
+        if (latched_vmem > 0 && latched_dyn > latched_vmem) {
+            latched_dyn = latched_vmem;
+        }
+        g_latched_mbuf_dyn_bytes.store(latched_dyn, std::memory_order_release);
+        g_latched_vmem_bytes.store(latched_vmem, std::memory_order_release);
         g_backend_env_latched.store(true, std::memory_order_release);
     }
-    LOG_I("imagegen model version: %s", imagegen_model_version(g_ctx));
+    LOG_I("imagegen model version: %s (vae=%s)", imagegen_model_version(g_ctx), imagegen_vae_kind(g_ctx));
     return JNI_TRUE;
 }
 
@@ -849,22 +858,36 @@ Java_com_mobiinfer_demo_ImageEngine_nativeGenerate(
             }
             const float overlap_override = mobiinfer::android_prop_parse_float(overlap_raw, 0.0f);
             const long long avail = memAvailableBytes();
-            const int64_t latched_dyn_bytes = g_latched_mbuf_dyn_bytes.load(std::memory_order_acquire);
+            const int64_t latched_dyn_bytes  = g_latched_mbuf_dyn_bytes.load(std::memory_order_acquire);
+            const int64_t latched_vmem_bytes = g_latched_vmem_bytes.load(std::memory_order_acquire);
+            // Query VAE kind per generation from the live g_ctx (never process-latched)
+            // so switching between MOSS-Image (flux2) and Krea 2 (wan) in one process
+            // always selects the matching VAE memory profile.
+            const char * raw_vae_kind = imagegen_vae_kind(g_ctx);
+            const std::string vae_kind_str = (raw_vae_kind != nullptr && *raw_vae_kind != '\0')
+                                                 ? std::string(raw_vae_kind)
+                                                 : std::string("unknown");
+            const imagegen_policy::VaeFamily vae_family = imagegen_policy::parse_vae_family(vae_kind_str);
 
             const auto vae_dec = imagegen_policy::resolve_vae_tiling_policy(
-                    width, height, avail, latched_dyn_bytes,
+                    width, height, avail, latched_dyn_bytes, latched_vmem_bytes, vae_family,
                     prop_tiling, env_tiling, tile_size_override, overlap_override);
             gp.vae_tiling       = vae_dec.enabled;
             gp.vae_tile_size    = vae_dec.tile_size;
             gp.vae_tile_overlap = vae_dec.tile_overlap;
 
-            crit("vae tiling: %s tile_size=%d overlap=%.2f reason=%s avail=%lldMB dyn=%lldMB",
+            crit("vae tiling: %s tile_size=%d overlap=%.2f reason=%s vae=%s(%s) avail=%lldMB dyn=%lldMB vmem=%lldMB",
                  gp.vae_tiling ? "on" : "off", gp.vae_tile_size, gp.vae_tile_overlap,
-                 vae_dec.reason, avail / 1048576LL,
-                 static_cast<long long>(latched_dyn_bytes / imagegen_policy::kMiB));
-            LOG_I("vae tiling: %s tile_size=%d overlap=%.2f reason=%s (available %lld MB)",
+                 vae_dec.reason, vae_kind_str.c_str(), imagegen_policy::vae_family_name(vae_family),
+                 avail / 1048576LL,
+                 static_cast<long long>(latched_dyn_bytes / imagegen_policy::kMiB),
+                 static_cast<long long>(latched_vmem_bytes / imagegen_policy::kMiB));
+            LOG_I("vae tiling: %s tile_size=%d overlap=%.2f reason=%s vae=%s(%s) (available %lld MB, dyn %lld MB, vmem %lld MB)",
                   gp.vae_tiling ? "on" : "off", gp.vae_tile_size, gp.vae_tile_overlap,
-                  vae_dec.reason, avail / 1048576LL);
+                  vae_dec.reason, vae_kind_str.c_str(), imagegen_policy::vae_family_name(vae_family),
+                  avail / 1048576LL,
+                  static_cast<long long>(latched_dyn_bytes / imagegen_policy::kMiB),
+                  static_cast<long long>(latched_vmem_bytes / imagegen_policy::kMiB));
         }
         gp.on_preview           = preview_trampoline;
         gp.on_preview_user_data = nullptr;

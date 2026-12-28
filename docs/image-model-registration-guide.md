@@ -12,6 +12,13 @@ No C++ changes are required.
    - Check `third_party/stable-diffusion.cpp/docs/<model>.md` (and `src/model/`).
    - Record exact filenames, remote subpaths, exact byte sizes, whether an external
      `tokenizer.json` or `connectors` file is required, and recommended `steps` / `cfg`.
+   - Check the model's `ModelDefinition::traits.vae_kind` (queried per generation via
+     `imagegen_vae_kind()` -> `sd_get_vae_kind_name()`). 2D VAEs (`kl`, `flux`, `flux2`)
+     and already-mapped 3D VAEs (`wan`, `hunyuan`, `ltxav`, `minimax_h3`, `mage`) are
+     handled automatically by `tools/imagegen/image_policy.h`; if a newly integrated
+     upstream model adds a new `ModelVAEKind` with a 3D/video VAE, add its mapping to
+     `sd_get_vae_kind_name()` and `imagegen_policy::parse_vae_family()` so adaptive VAE
+     tiling stays within the Hexagon 32-bit VMEM window.
 
 2. **Add an entry to `ModelInfo.AVAILABLE_MODELS`**
    (`Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/ModelInfo.kt`)
@@ -52,7 +59,8 @@ No C++ changes are required.
      to validate mirror URLs, `isImage`, `installedBytes > 0`, shared files, and defaults.
    - Run `:app:testDebugUnitTest --no-daemon -PskipImageGen=1` on the Android build host.
    - On a target device, verify: download succeeds -> first load & image generation ->
-     Hexagon HTP operator coverage (check for unexpected CPU fallback or OOM on a new
+     Hexagon HTP operator coverage and adaptive VAE tiling log (`vae=<kind>(<family>)`,
+     check for unexpected CPU fallback, VMEM overflow fallback, or OOM on a new
      DiT/VAE) -> visual output quality and peak PSS.
 
 ## 2. MoE models with external expert offloading
