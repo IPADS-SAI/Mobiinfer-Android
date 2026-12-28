@@ -11,9 +11,46 @@ internal class ConversationReplay(
     private val currentConversationLoadToken: () -> Long,
     private val messages: List<ChatMessage>,
     private val hiddenHistory: () -> List<ChatMessage>,
-    private val load: (String) -> List<ChatMessage>?,
+    private val load: (String, ConversationStore.DisplayLoad?) -> List<ChatMessage>?,
 ) {
     private var restoredHiddenHistory: Target? = null
+    private class Source(val owner: Target, val load: ConversationStore.DisplayLoad)
+    private var source: Source? = null
+
+    private fun ChatMessage.withoutPreview(): ChatMessage = when {
+        this is ChatMessage.UserMessage && imageBitmap != null -> copy(imageBitmap = null)
+        this is ChatMessage.ImageResult && previewBitmap != null -> copy(previewBitmap = null)
+        else -> this
+    }
+
+    // After the UI takes its own references, reuse the parser's list for at most
+    // one replay. Never keep a preview alive across a model switch.
+    fun rememberLoaded(loaded: ConversationStore.DisplayLoad) {
+        source = null
+        val owner = capture() ?: return
+        if (loaded.version == null) return
+        loaded.rows.replaceAll { it.withoutPreview() }
+        source = Source(owner, loaded)
+    }
+
+    private fun takeMatchingLoad(pendingUserId: Long?): ConversationStore.DisplayLoad? {
+        val previous = source ?: return null
+        source = null
+        if (!isCurrent(previous.owner)) return null
+        val rows = previous.load.rows
+        var index = 0
+        fun matches(current: List<ChatMessage>): Boolean {
+            for (row in current) {
+                if (row is ChatMessage.WelcomeCard || row is ChatMessage.ModelDownloadPrompt ||
+                    row is ChatMessage.AiMessage && row.isLoadingPlaceholder ||
+                    row is ChatMessage.UserMessage && row.id == pendingUserId
+                ) continue
+                if (rows.getOrNull(index++) != row.withoutPreview()) return false
+            }
+            return true
+        }
+        return previous.load.takeIf { matches(hiddenHistory()) && matches(messages) && index == rows.size }
+    }
 
     data class Target(val id: String, val loadToken: Long, val expectsHistory: Boolean)
 
@@ -36,14 +73,18 @@ internal class ConversationReplay(
         }
         checkOwner()
         restoredHiddenHistory = null
+        val loaded = takeMatchingLoad(pendingUserId)
         val turns = withContext(ConversationStore.ioDispatcher) {
-            val saved = load(target.id)
+            val saved = load(target.id, loaded)
             if (saved == null && target.expectsHistory) throw IOException("Cannot read conversation history")
             // onStop can checkpoint the pending prompt. An older identical prompt still belongs.
             val rows = saved.orEmpty()
-            ConversationStore.toHistoryTurns(
-                if (pendingUserId == null) rows else rows.filterNot { it is ChatMessage.UserMessage && it.id == pendingUserId }
-            )
+            // Matching the UI already established that the loaded rows exclude
+            // this prompt. Only a disk checkpoint can contain it.
+            val history = if (pendingUserId == null || rows === loaded?.rows) rows else {
+                rows.filterNot { it is ChatMessage.UserMessage && it.id == pendingUserId }
+            }
+            ConversationStore.toHistoryTurns(history)
         }
         checkOwner()
         withContext(Dispatchers.IO) { apply(turns) }
@@ -69,7 +110,8 @@ internal class ConversationReplay(
         ConversationStore.hasPersistableContent(hiddenHistory()) ||
             ConversationStore.hasPersistableContent(messages)
 
-    fun clear() {
+    fun clear(keepLoaded: Boolean = false) {
         restoredHiddenHistory = null
+        if (!keepLoaded) source = null
     }
 }
