@@ -26,6 +26,7 @@ internal class ConversationDrawerAndPersistenceController(
     private val recyclerConversations: RecyclerView,
     private val messages: MutableList<ChatMessage>,
     private val currentConversationId: () -> String?,
+    currentConversationLoadToken: () -> Long,
     private val isLoadingConversation: () -> Boolean,
     private val advanceMessageIdCounter: (Long) -> Unit,
     private val onOpenConversation: (id: String) -> Unit,
@@ -128,12 +129,18 @@ internal class ConversationDrawerAndPersistenceController(
     // A lazy model switch shows a welcome card but keeps the same conversation.
     // Retain the hidden rows for checkpoints without holding their bitmap previews.
     private var hiddenHistory: List<ChatMessage> = emptyList()
+    val historyReplay = ConversationReplay(
+        currentConversationId = currentConversationId,
+        currentConversationLoadToken = currentConversationLoadToken,
+        messages = messages,
+        hiddenHistory = { hiddenHistory },
+        load = { id -> ConversationStore.loadOrNull(activity.applicationContext, id) },
+    )
 
-    fun hasPersistableHistory(): Boolean =
-        ConversationStore.hasPersistableContent(hiddenHistory) ||
-            ConversationStore.hasPersistableContent(messages)
+    fun hasPersistableHistory(): Boolean = historyReplay.hasPersistableHistory()
 
     fun retainHistoryForModelSwitch() {
+        historyReplay.clear()
         if (currentConversationId() == null || isLoadingConversation()) return
         hiddenHistory = hiddenHistory + messages.mapNotNull { message ->
             when (message) {
@@ -146,6 +153,7 @@ internal class ConversationDrawerAndPersistenceController(
     }
 
     fun forgetHiddenHistory() {
+        historyReplay.clear()
         hiddenHistory = emptyList()
     }
 

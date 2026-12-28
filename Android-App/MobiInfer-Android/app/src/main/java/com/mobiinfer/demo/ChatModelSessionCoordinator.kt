@@ -32,6 +32,7 @@ import kotlin.math.roundToInt
  */
 internal class ChatModelSessionCoordinator(
     private val activity: AppCompatActivity,
+    private val historyReplay: ConversationReplay,
     private val etInput: TextInputEditText,
     private val messages: MutableList<ChatMessage>,
     private val chatAdapter: ChatAdapter,
@@ -538,6 +539,7 @@ internal class ChatModelSessionCoordinator(
 
         val token = currentConversationLoadToken()
         val sourceId = currentConversationId()
+        val replayTarget = historyReplay.capture()
         val refresh = contextRefreshJobProvider()
         val job = activity.lifecycleScope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
             val self = coroutineContext[Job]
@@ -612,9 +614,11 @@ internal class ChatModelSessionCoordinator(
                 preparePrompt()
 
                 coroutineContext.ensureActive()
-                sourceId?.let { restoreConversationHistory(it, imageMessageId ?: textMessageId, replayHistory) }
-
                 withContext(Dispatchers.Main) {
+                    if (!ownsSend()) return@withContext
+                    if (replayTarget != null) {
+                        restoreConversationHistory(replayTarget, imageMessageId ?: textMessageId, replayHistory)
+                    }
                     if (!ownsSend()) return@withContext
                     isInlineModelLoad = false
                     chatAdapter.clearActiveAiMessage()
@@ -677,7 +681,7 @@ internal class ChatModelSessionCoordinator(
                 withContext(NonCancellable + Dispatchers.Main) {
                     if (!ownsSend()) return@withContext
                     isInlineModelLoad = false
-                    if (hadPendingRestore) setPendingRestore(true)
+                    if (hadPendingRestore || replayTarget?.expectsHistory == true) setPendingRestore(true)
                     chatAdapter.clearActiveAiMessage()
                     if (placeholderId >= 0) onRemoveMessage(placeholderId)
                     imageMessageId?.let { onRemoveMessage(it) }
@@ -703,39 +707,26 @@ internal class ChatModelSessionCoordinator(
     }
 
     suspend fun restoreHistoryForCurrentConversation() {
-        currentConversationId()?.let { restoreConversationHistory(it) }
+        withContext(Dispatchers.Main.immediate) {
+            historyReplay.capture()?.let { restoreConversationHistory(it) }
+        }
     }
 
     suspend fun restoreConversationHistory(
-        id: String,
+        target: ConversationReplay.Target,
         pendingUserId: Long? = null,
         replayHistory: suspend (List<ChatHistoryTurn>) -> Unit = ::restoreHistoryTurns,
     ) {
-        try {
-            val turns = withContext(ConversationStore.ioDispatcher) {
-                val saved = ConversationStore.load(activity.applicationContext, id)
-                // onStop may have saved this user turn during loading. It will be
-                // sent separately, even when its text matches an earlier prompt.
-                if (pendingUserId != null) {
-                    saved.removeAll { it is ChatMessage.UserMessage && it.id == pendingUserId }
-                }
-                ConversationStore.toHistoryTurns(saved)
-            }
+        // Let the load owner recover the draft on read or replay failure. Continuing
+        // would send the follow-up as a fresh question with no preceding context.
+        historyReplay.restore(target, pendingUserId) { turns ->
             if (turns.isNotEmpty()) replayHistory(turns)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to replay conversation history", e)
-            CriticalLog.log("chat", "history replay failed: ${e.javaClass.simpleName}: ${e.message}")
         }
     }
 
     private suspend fun restoreHistoryTurns(turns: List<ChatHistoryTurn>) {
         val engine = engineProvider()
-        if (!engine.isReady) {
-            CriticalLog.log("chat", "history replay skipped: engine not ready")
-            return
-        }
+        check(engine.isReady) { "Cannot replay history before the model is ready" }
         engine.restoreConversation(turns)
         CriticalLog.log("chat", "history replayed: ${turns.size} turns")
     }
@@ -747,25 +738,31 @@ internal class ChatModelSessionCoordinator(
             !engineProvider().claimSettingsChatSetup()
         ) return false
 
-        val hadPendingRestore = isPendingRestore()
+        val target = historyReplay.capture()
         setPendingRestore(false)
         isInlineModelLoad = true
         activity.lifecycleScope.launch {
+            var setupFailed = false
             try {
                 contextRefreshJobProvider()?.join()
                 applyChatSystemPrompt()
-                restoreHistoryForCurrentConversation()
+                if (target != null) restoreConversationHistory(target)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to initialize chat after loading from Settings", e)
-                if (hadPendingRestore) setPendingRestore(true)
+                if (target != null && historyReplay.isCurrent(target)) {
+                    // Settings may have replaced a working engine with an empty one.
+                    // Even a previously synchronized chat now needs a replay before reuse.
+                    setupFailed = true
+                    setPendingRestore(true)
+                }
                 ChatStreamErrorFormatter.showChatModelLoadError(activity, e)
             } finally {
                 withContext(NonCancellable + Dispatchers.Main) {
                     isInlineModelLoad = false
                     val ready = isEngineInitialized() && engineProvider().isReady
-                    if (isPendingRestore() && ready) {
+                    if (!setupFailed && isPendingRestore() && ready) {
                         onRestoreCurrentConversationHistory()
                     } else if (!isBusy() && ready) {
                         onEnableInput(true)
