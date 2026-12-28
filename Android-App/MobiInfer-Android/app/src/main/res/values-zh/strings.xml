@@ -655,6 +655,13 @@
     <string name="kv_snapshot_enabled_toast">已开启长文档 KV 快照秒恢复（立即生效）</string>
     <string name="kv_snapshot_disabled_toast">已关闭长文档 KV 快照秒恢复（立即生效）</string>
 
+    <!-- Multi-turn & Tool-Output Context Folding -->
+    <string name="context_folding_title">智能长对话上下文折叠</string>
+    <string name="context_folding_toggle">启用智能长对话上下文折叠</string>
+    <string name="context_folding_description">自动压缩早期网页搜索与工具输出，并在长对话接近上下文上限时将较早轮次折叠为紧凑摘要，同时完整保留系统提示词、最近几轮对话与当前提问，降低预填充延迟并防止上下文溢出。默认开启。</string>
+    <string name="context_folding_enabled_toast">已开启智能长对话上下文折叠（下轮对话生效）</string>
+    <string name="context_folding_disabled_toast">已关闭智能长对话上下文折叠（下轮对话生效）</string>
+
     <!-- Share-sheet (ACTION_SEND) import -->
     <string name="share_text_imported_toast">已导入分享的文本内容</string>
     <string name="share_text_truncated_toast">分享的文本过长，已自动截断至安全上限</string>

@@ -49,6 +49,7 @@ internal class LlamaGenerationCoordinator(
     private val isThinkingEnabled: () -> Boolean,
     private val samplingTemperature: () -> Float,
     private val isKvSnapshotEnabled: () -> Boolean,
+    private val isContextFoldingEnabled: () -> Boolean = { true },
     private val isCancelRequested: () -> Boolean,
     private val clearCancelRequested: () -> Unit,
     private val clearReadyForSystemPrompt: () -> Unit,
@@ -264,6 +265,11 @@ internal class LlamaGenerationCoordinator(
         diagBackend: String,
         kvSnapEnabledPref: Boolean,
     ) {
+        val foldingPolicy = if (isContextFoldingEnabled()) {
+            ContextCompressionPolicy.DEFAULT
+        } else {
+            ContextCompressionPolicy.DISABLED
+        }
         val (request, userMessage) = serverFirstBridge.buildTurnRequest(
             modelId = modelId,
             userText = message,
@@ -271,7 +277,17 @@ internal class LlamaGenerationCoordinator(
             enableThinking = isThinkingEnabled(),
             temperature = samplingTemperature(),
             consumePendingImages = true,
+            contextSize = activeContextSize,
+            foldingPolicy = foldingPolicy,
         )
+        val foldStats = serverFirstBridge.lastFoldStats
+        if (foldStats.didFold) {
+            val foldSummary = "foldedTurns=${foldStats.foldedTurns}, foldedTools=${foldStats.foldedToolMessages}, " +
+                "estTokens=${foldStats.originalEstTokens}->${foldStats.foldedEstTokens} " +
+                "(saved=${foldStats.savedEstTokens}, n_ctx=$activeContextSize)"
+            Log.i(TAG, "Context folding applied: $foldSummary")
+            RuntimeLogBuffer.log("context-fold", foldSummary)
+        }
         pendingNativeImages.clear()
         val formatter = ServerFirstChatBridge.StreamChunkFormatter()
         val completedRef = AtomicReference<LocalServerChatClient.StreamEvent.Completed?>(null)

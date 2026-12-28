@@ -688,6 +688,7 @@ class LlamaEngine private constructor(
             isThinkingEnabled = { getEnableThinking(context) },
             samplingTemperature = { getSamplingTemperature(context) },
             isKvSnapshotEnabled = { isKvSnapshotEnabled(context) },
+            isContextFoldingEnabled = { ModelPrefsStore.isContextFoldingEnabled(context) },
             isCancelRequested = { _cancelGeneration },
             clearCancelRequested = { _cancelGeneration = false },
             clearReadyForSystemPrompt = { _readyForSystemPrompt = false },
