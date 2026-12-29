@@ -256,22 +256,19 @@ std::string probe_experts_bundle(const std::string & experts_dir,
 }
 
 bool parse_htp_kv_cache_type(const std::string & raw, ggml_type & out) {
-    std::string low = raw;
-    std::transform(low.begin(), low.end(), low.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    if (low == "f16" || low == "fp16") {
-        out = GGML_TYPE_F16;
-        return true;
+    MoeKvType parsed = MoeKvType::DEFAULT;
+    if (!moe_parse_kv_type_token(raw, parsed)) {
+        return false;
     }
-    if (low == "q8_0" || low == "q8") {
-        out = GGML_TYPE_Q8_0;
-        return true;
+    switch (parsed) {
+        case MoeKvType::F16:   out = GGML_TYPE_F16;   return true;
+        case MoeKvType::Q8_0:  out = GGML_TYPE_Q8_0;  return true;
+        case MoeKvType::Q4_0:  out = GGML_TYPE_Q4_0;  return true;
+        case MoeKvType::TQ4_0: out = GGML_TYPE_TQ4_0; return true;
+        case MoeKvType::TQ3_0: out = GGML_TYPE_TQ3_0; return true;
+        case MoeKvType::DEFAULT:
+        default:               return false;
     }
-    if (low == "tq4_0" || low == "tq4") {
-        out = GGML_TYPE_TQ4_0;
-        return true;
-    }
-    return false;
 }
 
 bool probe_gguf_supports_tq4_kv(const std::string & model_path) {
@@ -366,8 +363,12 @@ bool probe_gguf_supports_tq4_kv(const std::string & model_path) {
         return false;
     };
 
+    const std::string idx_key = arch + ".attention.indexer.key_length";
+    const bool idx_ok = (gguf_find_key(gctx.get(), idx_key.c_str()) < 0) || check_dim_key(idx_key);
+
     return check_dim_key(arch + ".attention.key_length") &&
-           check_dim_key(arch + ".attention.value_length");
+           check_dim_key(arch + ".attention.value_length") &&
+           idx_ok;
 }
 
 bool split_thinking_content(const std::string & raw, std::string & reasoning, std::string & content) {
