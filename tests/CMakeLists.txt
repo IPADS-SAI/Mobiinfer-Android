@@ -453,6 +453,9 @@ llama_build_and_test(test-clip-graph-cache.cpp)
 target_link_libraries(${LLAMA_TEST_NAME} PRIVATE mtmd)
 unset(LLAMA_TEST_NAME)
 
+llama_build_and_test(test-mtmd-bounds.cpp)
+target_link_libraries(test-mtmd-bounds PRIVATE mtmd)
+
 # GGUF model data fetcher library for tests that need real model metadata
 # Only compile when cpp-httplib has SSL support (CPPHTTPLIB_OPENSSL_SUPPORT)
 if (TARGET cpp-httplib)
@@ -1381,6 +1384,7 @@ set(MOBI_L0_CTESTS
     test-moe-unmap-state
     test-moe-wt3-opt
     test-mtmd-image-preproc
+    test-mtmd-bounds
     test-clip-graph-cache
     test-opbuf-mask
     test-paged-kv-cache

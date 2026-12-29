@@ -16,10 +16,206 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
 namespace {
+
+struct empty_route_mock_buffer_ctx {
+    void * ptr = nullptr;
+    size_t size = 0;
+
+    ~empty_route_mock_buffer_ctx() {
+        std::free(ptr);
+    }
+};
+
+static const char * empty_route_mock_buft_name(ggml_backend_buffer_type_t) {
+    return "EMPTY_ROUTE_MOCK";
+}
+
+static void empty_route_mock_buffer_free(ggml_backend_buffer_t buffer) {
+    delete static_cast<empty_route_mock_buffer_ctx *>(buffer->context);
+}
+
+static void * empty_route_mock_buffer_base(ggml_backend_buffer_t buffer) {
+    return static_cast<empty_route_mock_buffer_ctx *>(buffer->context)->ptr;
+}
+
+static void empty_route_mock_buffer_memset(ggml_backend_buffer_t, ggml_tensor * tensor, uint8_t value, size_t offset, size_t size) {
+    if (size > 0) {
+        std::memset(static_cast<uint8_t *>(tensor->data) + offset, value, size);
+    }
+}
+
+static void empty_route_mock_buffer_set(ggml_backend_buffer_t, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+    if (size > 0) {
+        std::memcpy(static_cast<uint8_t *>(tensor->data) + offset, data, size);
+    }
+}
+
+static void empty_route_mock_buffer_get(ggml_backend_buffer_t, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
+    if (size > 0) {
+        std::memcpy(data, static_cast<const uint8_t *>(tensor->data) + offset, size);
+    }
+}
+
+static ggml_backend_buffer_t empty_route_mock_buffer_alloc(ggml_backend_buffer_type_t buft, size_t size) {
+    auto * context = new empty_route_mock_buffer_ctx();
+    const size_t alloc_size = size > 0 ? size : 128;
+    if (posix_memalign(&context->ptr, 128, alloc_size) != 0) {
+        delete context;
+        return nullptr;
+    }
+    context->size = alloc_size;
+    std::memset(context->ptr, 0, alloc_size);
+
+    ggml_backend_buffer_i iface{};
+    iface.free_buffer   = empty_route_mock_buffer_free;
+    iface.get_base      = empty_route_mock_buffer_base;
+    iface.memset_tensor = empty_route_mock_buffer_memset;
+    iface.set_tensor    = empty_route_mock_buffer_set;
+    iface.get_tensor    = empty_route_mock_buffer_get;
+    iface.clear         = [](ggml_backend_buffer_t buffer, uint8_t value) {
+        auto * context = static_cast<empty_route_mock_buffer_ctx *>(buffer->context);
+        std::memset(context->ptr, value, context->size);
+    };
+    return ggml_backend_buffer_init(buft, iface, context, size);
+}
+
+static size_t empty_route_mock_buft_alignment(ggml_backend_buffer_type_t) {
+    return 128;
+}
+
+static bool empty_route_mock_buft_is_host(ggml_backend_buffer_type_t) {
+    return false;
+}
+
+static const char * empty_route_mock_device_name(ggml_backend_dev_t) {
+    return "EMPTY_ROUTE_MOCK0";
+}
+
+static const char * empty_route_mock_device_description(ggml_backend_dev_t) {
+    return "Mock backend for empty MUL_MAT_ID routes";
+}
+
+static void empty_route_mock_device_memory(ggml_backend_dev_t, size_t * free, size_t * total) {
+    *free = 1ULL << 30;
+    *total = 1ULL << 30;
+}
+
+static enum ggml_backend_dev_type empty_route_mock_device_type(ggml_backend_dev_t) {
+    return GGML_BACKEND_DEVICE_TYPE_ACCEL;
+}
+
+static void empty_route_mock_device_props(ggml_backend_dev_t device, ggml_backend_dev_props * props) {
+    std::memset(props, 0, sizeof(*props));
+    props->name = empty_route_mock_device_name(device);
+    props->description = empty_route_mock_device_description(device);
+    props->type = empty_route_mock_device_type(device);
+}
+
+static ggml_backend_buffer_type_t empty_route_mock_device_buft(ggml_backend_dev_t device) {
+    return static_cast<ggml_backend_buffer_type_t>(device->context);
+}
+
+static bool empty_route_mock_device_supports_op(ggml_backend_dev_t, const ggml_tensor *) {
+    return true;
+}
+
+static bool empty_route_mock_device_supports_buft(ggml_backend_dev_t device, ggml_backend_buffer_type_t buft) {
+    return buft == empty_route_mock_device_buft(device);
+}
+
+static bool empty_route_mock_device_offload_op(ggml_backend_dev_t, const ggml_tensor *) {
+    return true;
+}
+
+static const char * empty_route_mock_backend_name(ggml_backend_t) {
+    return "EMPTY_ROUTE_MOCK0";
+}
+
+static enum ggml_status empty_route_mock_graph_compute(ggml_backend_t, ggml_cgraph *) {
+    return GGML_STATUS_SUCCESS;
+}
+
+struct empty_route_mock_env {
+    ggml_backend_buffer_type buft{};
+    ggml_backend_device device{};
+    ggml_backend backend{};
+    ggml_guid guid{};
+
+    empty_route_mock_env() {
+        buft.iface.get_name      = empty_route_mock_buft_name;
+        buft.iface.alloc_buffer  = empty_route_mock_buffer_alloc;
+        buft.iface.get_alignment = empty_route_mock_buft_alignment;
+        buft.iface.is_host       = empty_route_mock_buft_is_host;
+        buft.device              = &device;
+
+        device.iface.get_name        = empty_route_mock_device_name;
+        device.iface.get_description = empty_route_mock_device_description;
+        device.iface.get_memory      = empty_route_mock_device_memory;
+        device.iface.get_type        = empty_route_mock_device_type;
+        device.iface.get_props       = empty_route_mock_device_props;
+        device.iface.get_buffer_type = empty_route_mock_device_buft;
+        device.iface.supports_op     = empty_route_mock_device_supports_op;
+        device.iface.supports_buft   = empty_route_mock_device_supports_buft;
+        device.iface.offload_op      = empty_route_mock_device_offload_op;
+        device.context               = &buft;
+
+        guid[0] = 0x45; guid[1] = 0x52; guid[2] = 0x30; guid[3] = 0x31;
+        backend.guid                = &guid;
+        backend.iface.get_name      = empty_route_mock_backend_name;
+        backend.iface.graph_compute = empty_route_mock_graph_compute;
+        backend.device              = &device;
+    }
+};
+
+static bool test_empty_mul_mat_id_route() {
+    empty_route_mock_env mock;
+    ggml_backend_t cpu = ggml_backend_cpu_init();
+    if (!cpu) {
+        return false;
+    }
+
+    ggml_init_params weights_params{ 1024 * 1024, nullptr, true };
+    ggml_context * weights_ctx = ggml_init(weights_params);
+    ggml_tensor * experts = ggml_new_tensor_3d(weights_ctx, GGML_TYPE_F32, 2, 1, 4);
+    ggml_backend_buffer_t weights_buffer = ggml_backend_alloc_ctx_tensors_from_buft(
+        weights_ctx, ggml_backend_cpu_buffer_type());
+    if (!weights_buffer) {
+        ggml_free(weights_ctx);
+        ggml_backend_free(cpu);
+        return false;
+    }
+    ggml_backend_buffer_set_usage(weights_buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+    ggml_init_params graph_params{ 1024 * 1024, nullptr, true };
+    ggml_context * graph_ctx = ggml_init(graph_params);
+    ggml_tensor * activation = ggml_new_tensor_3d(graph_ctx, GGML_TYPE_F32, 2, 1, 1);
+    ggml_tensor * ids = ggml_new_tensor_2d(graph_ctx, GGML_TYPE_I32, 0, 1);
+    ggml_set_input(activation);
+    ggml_set_input(ids);
+    ggml_tensor * output = ggml_mul_mat_id(graph_ctx, experts, activation, ids);
+    ggml_set_output(output);
+    ggml_cgraph * graph = ggml_new_graph(graph_ctx);
+    ggml_build_forward_expand(graph, output);
+
+    ggml_backend_t backends[2] = { &mock.backend, cpu };
+    ggml_backend_buffer_type_t bufts[2] = { &mock.buft, ggml_backend_cpu_buffer_type() };
+    ggml_backend_sched_t sched = ggml_backend_sched_new(backends, bufts, 2, 64, false, true);
+    const bool allocated = sched && ggml_backend_sched_alloc_graph(sched, graph);
+    const bool offloaded = allocated && ggml_backend_sched_get_tensor_backend(sched, output) == &mock.backend;
+    const bool computed = offloaded && ggml_backend_sched_graph_compute(sched, graph) == GGML_STATUS_SUCCESS;
+
+    ggml_backend_sched_free(sched);
+    ggml_free(graph_ctx);
+    ggml_backend_buffer_free(weights_buffer);
+    ggml_free(weights_ctx);
+    ggml_backend_free(cpu);
+    return computed;
+}
 
 struct tiny_graph {
     ggml_context * ctx = nullptr;
@@ -1095,6 +1291,9 @@ int main() {
         spy_cpu->iface.graph_compute = spy.orig_compute;
         ggml_backend_free(spy_cpu);
     }
+
+    assert(test_empty_mul_mat_id_route());
+    std::printf("[PASS] empty MUL_MAT_ID route does not scan past the expert bitset\n");
 
     std::printf("[PASS] test_sched_graph_cache (multi-slot swap serial & parallel, bit-exact alternating eval, global monotonic alloc_gen, cb_eval sub-view UID stability)\n");
     return 0;
