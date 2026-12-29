@@ -20,7 +20,7 @@ class ModelFamilyGroupTest {
         assertEquals(chatModels.size, flattenedIds.size)
         assertEquals(chatModels.map { it.id }.toSet(), flattenedIds.toSet())
 
-        // 15 chat models collapse into 7 family cards in catalog order.
+        // 16 chat models collapse into 8 family cards in catalog order.
         assertEquals(
             listOf(
                 "qwen4-35b-a3b",
@@ -29,6 +29,7 @@ class ModelFamilyGroupTest {
                 "minicpm-v-4.7",
                 "sage-a1.5",
                 "qwen3-30b-a3b",
+                "deepseek-v2-lite-chat-q2k",
                 "qwen3-vl-4b-instruct",
             ),
             groups.map { it.familyId }

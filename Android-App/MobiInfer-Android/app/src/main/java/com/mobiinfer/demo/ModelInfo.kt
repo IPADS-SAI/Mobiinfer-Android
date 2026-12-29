@@ -846,6 +846,24 @@ data class ModelInfo(
                 bundleManifestFile = "SHA256SUMS",
                 totalBytes = 20_331_058_440L
             ),
+            // DeepSeek-V2-Lite-Chat (deepseek2) Hexagon LES bundle: 1 dense
+            // + 26 MoE layers (64 routed experts, top-6), split from the
+            // mradermacher Q2_K GGUF by tools/moe/convert_gguf_hexagon.py.
+            // The external-MoE runtime path was added in #495; this catalog
+            // entry makes the verified bundle downloadable in Model Manager.
+            ModelInfo(
+                id = "deepseek-v2-lite-chat-q2k",
+                displayName = "DeepSeek-V2-Lite-Chat (Q2_K, NPU)",
+                descriptionResName = "model_desc_deepseek_v2_lite_q2k",
+                ggufFileName = "models/DeepSeek-V2-Lite-Chat.Q2_K-les.gguf",
+                quant = "Q2_K",
+                expertsDirectory = "experts-htp-tiled",
+                expertsLayerCount = 26,
+                expertsManifestSha256 = "a3d8bbd1226b915d7d9b9c92799a9e068b9ed30d7210adbd423e81ea320b3ea9",
+                msRepo = "fengerhu1/DeepSeek-V2-Lite-Chat-gguf-hexagon",
+                bundleManifestFile = "SHA256SUMS",
+                totalBytes = 6_430_548_461L
+            ),
             // Qwen3-VL-4B-Instruct: vision-language model served from
             // ModelScope only (Qwen/Qwen3-VL-4B-Instruct-GGUF). No HuggingFace
             // mirror is registered, so the downloader falls back to a single

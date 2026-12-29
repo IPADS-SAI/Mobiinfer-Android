@@ -32,6 +32,7 @@ enum class ModelDescriptionKey(val resName: String) {
     V47_NPU("model_desc_v47_npu"),
     SAGE_A1_5("model_desc_sage_a1_5"),
     QWEN3_30B("model_desc_qwen3_30b"),
+    DEEPSEEK_V2_LITE_Q2K("model_desc_deepseek_v2_lite_q2k"),
     QWEN3VL_4B("model_desc_qwen3vl_4b"),
     MOSS_FP16("model_desc_moss_fp16"),
     MOSS_Q4("model_desc_moss_q4"),
@@ -106,6 +107,7 @@ object ModelTextCatalog {
         ModelDescriptionKey.V47_NPU -> R.string.model_desc_v47_npu
         ModelDescriptionKey.SAGE_A1_5 -> R.string.model_desc_sage_a1_5
         ModelDescriptionKey.QWEN3_30B -> R.string.model_desc_qwen3_30b
+        ModelDescriptionKey.DEEPSEEK_V2_LITE_Q2K -> R.string.model_desc_deepseek_v2_lite_q2k
         ModelDescriptionKey.QWEN3VL_4B -> R.string.model_desc_qwen3vl_4b
         ModelDescriptionKey.MOSS_FP16 -> R.string.model_desc_moss_fp16
         ModelDescriptionKey.MOSS_Q4 -> R.string.model_desc_moss_q4

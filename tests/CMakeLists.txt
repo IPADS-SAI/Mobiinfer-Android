@@ -1395,6 +1395,7 @@ set(MOBI_L0_CTESTS
     test-residual-proj
     test-sampling
     test-sampling-248k-fast
+    test-turboquant
     test-greedy-argmax-gating
     test-sched-graph-cache
     test-server-android-config
@@ -1416,7 +1417,6 @@ set(MOBI_L0_CTESTS
     test-spec-draft-batch-chunking
     test-spec-io-adaptive
     test-spec-runtime-config
-    test-turboquant
     test-vulkan-pipeline
     test-vulkan-uma
     test-vulkan-uma-async
