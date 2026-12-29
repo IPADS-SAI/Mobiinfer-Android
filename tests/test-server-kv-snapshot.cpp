@@ -76,6 +76,16 @@ uint64_t server_kv_snapshot_estimate_context_min_bytes(
         ggml_type             type_k,
         ggml_type             type_v,
         bool                  allow_kv_payload);
+bool server_kv_snapshot_parse_moe_shrink_low_mb(const char * raw, int32_t & out_mb);
+int32_t server_kv_snapshot_compute_restore_reclaim_low_mb(
+        uint64_t restore_bytes,
+        bool     kv_needs_alloc,
+        bool     kv_streaming,
+        int32_t  base_low_mb);
+int32_t server_kv_snapshot_resolve_restore_reclaim_low_mb(
+        uint64_t restore_bytes,
+        bool     kv_needs_alloc,
+        bool     kv_streaming);
 
 namespace {
 
@@ -2891,6 +2901,691 @@ int main() {
             }
 
             std::printf("[Scenario 12] PASS: zero-IO pre-budget fast-reject across F16/Q8_0/Q4_0, Transformer/Qwen4-Hybrid/RecurrentOverride/SWA-Sink/K-only & Target+Draft\n");
+        }
+
+        // ── Scenario 13: Pre-restore MoE growth reclaim before KV snapshot load ─
+        // Verifies:
+        //   13.0: Pure watermark parser & compute/resolve matrix (12 GB 16K/32K, streaming cap,
+        //         non-paged no-op, zero-byte no-op, overflow saturation, env precedence/validation).
+        //   13A:  Real external-experts Qwen4 Hybrid + baseless MoE pool + --kv-paged:
+        //         - Abundant RAM -> zero MoE reclaim on restore HIT (bit-exact greedy).
+        //         - Miss / skip_below_min_tokens / skip_disabled under tight RAM -> zero MoE reclaim.
+        //         - Tight RAM (avail == base_low_mb < base_low_mb + restore_headroom) ->
+        //           reclaims MoE pool growth BEFORE load_session_snapshot() (log order + pool_bytes/
+        //           resident_chunks strictly decrease + bit-exact greedy continuation).
+        //         - Corrupt snapshot failure under tight RAM -> reclaim + clean invalidation +
+        //           bit-exact cold prefill fallback without corrupting subsequent turns.
+        //   13B:  Non-paged resident KV (kv_paged=false) with same MoE pool under tight RAM ->
+        //         strict no-op (zero MoE pool reclaim, bit-exact restore), whereas evicted KV
+        //         (llama_memory_release_buffers) triggers pre-restore reclaim cleanly before
+        //         ensure_kv_resident_for_server() and falls back bit-exact.
+        //   13C:  Non-MoE model (Llama) with --kv-paged under tight RAM -> clean O(1) no-op
+        //         with bit-exact restore and zero pre-restore reclaim log.
+        {
+            struct scoped_env_13 {
+                std::string k;
+                bool had = false;
+                std::string prev;
+                scoped_env_13(const char * key, const char * val) : k(key) {
+                    if (const char * old = std::getenv(key)) { had = true; prev = old; }
+                    if (val) setenv(key, val, 1); else unsetenv(key);
+                }
+                ~scoped_env_13() {
+                    if (had) setenv(k.c_str(), prev.c_str(), 1); else unsetenv(k.c_str());
+                }
+            };
+
+            // 13.0: Pure watermark parser & compute/resolve boundary matrix
+            {
+                int32_t out = 777;
+                CHECK_MSG(!server_kv_snapshot_parse_moe_shrink_low_mb(nullptr, out) && out == 777,
+                          "13.0 nullptr keeps out unchanged");
+                CHECK_MSG(!server_kv_snapshot_parse_moe_shrink_low_mb("", out) && out == 777,
+                          "13.0 empty keeps out unchanged");
+                CHECK_MSG(!server_kv_snapshot_parse_moe_shrink_low_mb("  \t ", out) && out == 777,
+                          "13.0 whitespace keeps out unchanged");
+                CHECK_MSG(!server_kv_snapshot_parse_moe_shrink_low_mb("-1", out) && out == 777,
+                          "13.0 negative rejected");
+                CHECK_MSG(!server_kv_snapshot_parse_moe_shrink_low_mb("65537", out) && out == 777,
+                          "13.0 > 65536 rejected");
+                CHECK_MSG(!server_kv_snapshot_parse_moe_shrink_low_mb("950mb", out) && out == 777,
+                          "13.0 trailing suffix rejected");
+                CHECK_MSG(!server_kv_snapshot_parse_moe_shrink_low_mb("99999999999999999999999", out) && out == 777,
+                          "13.0 overflow rejected");
+                CHECK_MSG(server_kv_snapshot_parse_moe_shrink_low_mb("0", out) && out == 0,
+                          "13.0 explicit 0 accepted");
+                CHECK_MSG(server_kv_snapshot_parse_moe_shrink_low_mb(" 950 ", out) && out == 950,
+                          "13.0 trimmed 950 accepted");
+                CHECK_MSG(server_kv_snapshot_parse_moe_shrink_low_mb("65536", out) && out == 65536,
+                          "13.0 upper bound 65536 accepted");
+
+                constexpr uint64_t kMiB = 1024ULL * 1024ULL;
+                // Non-paged / zero-byte no-op invariants
+                CHECK_MSG(server_kv_snapshot_compute_restore_reclaim_low_mb(300ULL * kMiB, false, false, 950) == 0,
+                          "13.0 non-paged resident KV returns 0");
+                CHECK_MSG(server_kv_snapshot_compute_restore_reclaim_low_mb(0ULL, true, false, 950) == 0,
+                          "13.0 zero restore_bytes returns 0");
+
+                // Sub-1 MiB snapshot rounds up to 1 MiB headroom (950 + 1 = 951)
+                CHECK_MSG(server_kv_snapshot_compute_restore_reclaim_low_mb(1ULL, true, false, 950) == 951,
+                          "13.0 1 byte rounds up to +1 MiB");
+                CHECK_MSG(server_kv_snapshot_compute_restore_reclaim_low_mb(512ULL * 1024ULL, true, false, 1000) == 1001,
+                          "13.0 512 KiB rounds up to +1 MiB");
+
+                // Realistic 12 GB Android 16K (~190 MiB) and 32K (~376 MiB) snapshots with +25% quantum margin
+                CHECK_MSG(server_kv_snapshot_compute_restore_reclaim_low_mb(190ULL * kMiB, true, false, 950) == 1187,
+                          "13.0 12 GB 16K (190 MiB) -> 950 + 190 + 47 = 1187");
+                CHECK_MSG(server_kv_snapshot_compute_restore_reclaim_low_mb(376ULL * kMiB, true, false, 950) == 1420,
+                          "13.0 12 GB 32K (376 MiB) -> 950 + 376 + 94 = 1420");
+
+                // Streaming KV caps headroom at 256 MiB even for a 2 GiB file on disk
+                CHECK_MSG(server_kv_snapshot_compute_restore_reclaim_low_mb(2048ULL * kMiB, true, true, 1600) == 1856,
+                          "13.0 streaming 2 GiB caps headroom at +256 MiB (1600+256=1856)");
+                CHECK_MSG(server_kv_snapshot_compute_restore_reclaim_low_mb(64ULL * kMiB, true, true, 1600) == 1664,
+                          "13.0 streaming 64 MiB uses exact 64 MiB headroom");
+
+                // Overflow saturation and upper clamp
+                CHECK_MSG(server_kv_snapshot_compute_restore_reclaim_low_mb(
+                              (std::numeric_limits<uint64_t>::max)(), true, false, 950) == 950 + 4096,
+                          "13.0 UINT64_MAX saturates headroom at 4096 MiB");
+                CHECK_MSG(server_kv_snapshot_compute_restore_reclaim_low_mb(
+                              (std::numeric_limits<uint64_t>::max)(), true, false, 65000) == 65536,
+                          "13.0 total low_mb clamps cleanly at 65536");
+                CHECK_MSG(server_kv_snapshot_compute_restore_reclaim_low_mb(100ULL * kMiB, true, false, -500) == 125,
+                          "13.0 negative base clamps to 0");
+
+                // Dynamic env resolution precedence: LLAMA_MOE_CHUNK_SHRINK_LOW_MB > LLAMA_MOE_AUTO_LOW_MB > 1200
+                {
+                    scoped_env_13 e_chunk("LLAMA_MOE_CHUNK_SHRINK_LOW_MB", nullptr);
+                    scoped_env_13 e_auto("LLAMA_MOE_AUTO_LOW_MB", nullptr);
+                    CHECK_MSG(server_kv_snapshot_resolve_restore_reclaim_low_mb(100ULL * kMiB, true, false) == 1325,
+                              "13.0 default base 1200 + 125 = 1325");
+                    CHECK_MSG(server_kv_snapshot_resolve_restore_reclaim_low_mb(100ULL * kMiB, false, false) == 0,
+                              "13.0 resolve returns 0 when kv_needs_alloc=false");
+                }
+                {
+                    scoped_env_13 e_chunk("LLAMA_MOE_CHUNK_SHRINK_LOW_MB", nullptr);
+                    scoped_env_13 e_auto("LLAMA_MOE_AUTO_LOW_MB", "1800");
+                    CHECK_MSG(server_kv_snapshot_resolve_restore_reclaim_low_mb(100ULL * kMiB, true, false) == 1925,
+                              "13.0 LLAMA_MOE_AUTO_LOW_MB fallback 1800 + 125 = 1925");
+                }
+                {
+                    scoped_env_13 e_chunk("LLAMA_MOE_CHUNK_SHRINK_LOW_MB", "950");
+                    scoped_env_13 e_auto("LLAMA_MOE_AUTO_LOW_MB", "1800");
+                    CHECK_MSG(server_kv_snapshot_resolve_restore_reclaim_low_mb(100ULL * kMiB, true, false) == 1075,
+                              "13.0 LLAMA_MOE_CHUNK_SHRINK_LOW_MB wins over AUTO_LOW_MB (950 + 125 = 1075)");
+                }
+                {
+                    scoped_env_13 e_chunk("LLAMA_MOE_CHUNK_SHRINK_LOW_MB", "0");
+                    scoped_env_13 e_auto("LLAMA_MOE_AUTO_LOW_MB", "1800");
+                    CHECK_MSG(server_kv_snapshot_resolve_restore_reclaim_low_mb(100ULL * kMiB, true, false) == 125,
+                              "13.0 explicit LLAMA_MOE_CHUNK_SHRINK_LOW_MB=0 respected (0 + 125 = 125)");
+                }
+                {
+                    scoped_env_13 e_chunk("LLAMA_MOE_CHUNK_SHRINK_LOW_MB", "bad_val");
+                    scoped_env_13 e_auto("LLAMA_MOE_AUTO_LOW_MB", "bad_val");
+                    CHECK_MSG(server_kv_snapshot_resolve_restore_reclaim_low_mb(100ULL * kMiB, true, false) == 1325,
+                              "13.0 invalid env falls back to default 1200 + 125 = 1325");
+                }
+            }
+
+            // Synthesize a tiny 4-layer Qwen4 Hybrid model with 16 routed experts + matching
+            // external expert pack (manifest.json + expert0..3.bin) so real llama_moe_slot_runtime
+            // baseless chunk pool executes on CPU without external model files.
+            const std::string ext_gguf    = (tmp.path / "tiny-qwen4-ext-moe.gguf").string();
+            const std::string ext_dir     = (tmp.path / "qwen4_ext_experts").string();
+            std::filesystem::create_directories(ext_dir);
+            {
+                gguf_context_ptr gguf(gguf_init_empty());
+                llama_model_saver ms(LLM_ARCH_QWEN4EXP, gguf.get());
+                const uint32_t n_layer = 4, n_embd = 64, n_head = 4, n_head_kv = 2, n_hd = 16, n_ff = 64;
+                const uint32_t n_expert = 16, n_expert_used = 2;
+                ms.add_kv(LLM_KV_GENERAL_ARCHITECTURE,         llm_arch_name(LLM_ARCH_QWEN4EXP));
+                ms.add_kv(LLM_KV_CONTEXT_LENGTH,               uint32_t(512));
+                ms.add_kv(LLM_KV_EMBEDDING_LENGTH,             n_embd);
+                ms.add_kv(LLM_KV_BLOCK_COUNT,                  n_layer);
+                ms.add_kv(LLM_KV_FEED_FORWARD_LENGTH,          n_ff);
+                ms.add_kv(LLM_KV_FULL_ATTENTION_INTERVAL,      uint32_t(4));
+                ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT,         n_head);
+                ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV,      n_head_kv);
+                ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH,         n_hd);
+                ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH,       n_hd);
+                ms.add_kv(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,  1e-5f);
+                ms.add_kv(LLM_KV_ROPE_DIMENSION_COUNT,         n_hd);
+                ms.add_kv(LLM_KV_ROPE_DIMENSION_SECTIONS,      std::vector<uint32_t>({4, 4, 4, 4}));
+                populate_vocab(gguf.get(), ms);
+                ms.add_kv(LLM_KV_HYPER_CONNECTION_COUNT,       uint32_t(2));
+                ms.add_kv(LLM_KV_HYPER_CONNECTION_LOW_RANK,    uint32_t(4));
+                ms.add_kv(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT, uint32_t(2));
+                ms.add_kv(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH, uint32_t(16));
+                ms.add_kv(LLM_KV_ATTENTION_INDEXER_TOP_K,      uint32_t(8));
+                ms.add_kv(LLM_KV_ATTENTION_COMPRESS_RATIOS,    std::vector<uint32_t>({0, 0, 0, 4}));
+                ms.add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH,        n_ff);
+                ms.add_kv(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, n_ff);
+                ms.add_kv(LLM_KV_EXPERT_COUNT,                      n_expert);
+                ms.add_kv(LLM_KV_EXPERT_USED_COUNT,                 n_expert_used);
+                ms.add_kv(LLM_KV_SSM_CONV_KERNEL,    uint32_t(4));
+                ms.add_kv(LLM_KV_SSM_STATE_SIZE,     uint32_t(16));
+                ms.add_kv(LLM_KV_SSM_TIME_STEP_RANK, uint32_t(4));
+                ms.add_kv(LLM_KV_SSM_INNER_SIZE,     uint32_t(64));
+                ms.add_kv(LLM_KV_SSM_GROUP_COUNT,    uint32_t(2));
+
+                llama_model_ptr m = init_cpu_model(gguf.get(), 1301);
+                REQUIRE(m != nullptr, "Scenario 13 synthetic Qwen4 ext-MoE init failed");
+                llama_model_save_to_file(m.get(), ext_gguf.c_str());
+
+                nlohmann::json manifest = {
+                    {"schema_version", 1},
+                    {"experts_kind", "omni_moe_gguf"},
+                    {"layout", "layer_major_expert"},
+                    {"model", {{"arch", "qwen4exp"}, {"expert_count", n_expert}, {"expert_used_count", n_expert_used}}},
+                };
+                std::vector<int> identity_order(n_expert);
+                for (uint32_t ei = 0; ei < n_expert; ++ei) {
+                    identity_order[ei] = static_cast<int>(ei);
+                }
+                manifest["expert_order"]["direction"] = "position_to_logical";
+
+                for (uint32_t il = 0; il < n_layer; ++il) {
+                    const auto & layer = m->layers[il];
+                    struct role_spec {
+                        const char    * family;
+                        ggml_tensor   * tensor;
+                    };
+                    std::vector<role_spec> roles;
+                    if (layer.ffn_gate_up_exps) {
+                        roles.push_back({ "ffn_gate_up_exps", layer.ffn_gate_up_exps });
+                    } else {
+                        roles.push_back({ "ffn_gate_exps", layer.ffn_gate_exps });
+                        roles.push_back({ "ffn_up_exps",   layer.ffn_up_exps });
+                    }
+                    roles.push_back({ "ffn_down_exps", layer.ffn_down_exps });
+
+                    size_t stride_bytes = 0;
+                    std::vector<size_t> role_bpe;
+                    std::vector<size_t> role_off;
+                    for (const auto & rs : roles) {
+                        REQUIRE(rs.tensor != nullptr, "Scenario 13 missing routed expert tensor");
+                        const size_t total = ggml_nbytes(rs.tensor);
+                        REQUIRE(total > 0 && (total % n_expert) == 0, "Scenario 13 invalid expert tensor size");
+                        role_off.push_back(stride_bytes);
+                        role_bpe.push_back(total / n_expert);
+                        stride_bytes += total / n_expert;
+                    }
+
+                    std::vector<uint8_t> shard_data(n_expert * stride_bytes, 0);
+                    const std::string shard_name = "expert" + std::to_string(il) + ".bin";
+                    for (size_t ri = 0; ri < roles.size(); ++ri) {
+                        ggml_tensor * t = roles[ri].tensor;
+                        std::vector<uint8_t> raw(ggml_nbytes(t));
+                        ggml_backend_tensor_get(t, raw.data(), 0, raw.size());
+                        for (uint32_t ei = 0; ei < n_expert; ++ei) {
+                            std::memcpy(
+                                shard_data.data() + ei * stride_bytes + role_off[ri],
+                                raw.data() + ei * role_bpe[ri],
+                                role_bpe[ri]);
+                        }
+                        const std::string qtype = (t->type == GGML_TYPE_F16) ? "F16" : "F32";
+                        manifest["entries"].push_back({
+                            {"layer", il},
+                            {"tensor_family", roles[ri].family},
+                            {"tensor_name", std::string(t->name)},
+                            {"quant_type", qtype},
+                            {"shape", {t->ne[0], t->ne[1], t->ne[2]}},
+                            {"exact_byte_length", raw.size()},
+                            {"bytes_per_expert", role_bpe[ri]},
+                            {"repacked_file", shard_name},
+                            {"repacked_offset", role_off[ri]},
+                            {"expert_stride", stride_bytes},
+                        });
+                    }
+                    manifest["expert_order"]["orders"][std::to_string(il)] = identity_order;
+                    std::ofstream sf(std::filesystem::path(ext_dir) / shard_name, std::ios::binary | std::ios::trunc);
+                    sf.write(reinterpret_cast<const char *>(shard_data.data()), (std::streamsize) shard_data.size());
+                    REQUIRE(sf.good(), "Scenario 13 failed to write expert shard");
+                }
+                std::ofstream mf(std::filesystem::path(ext_dir) / "manifest.json", std::ios::binary | std::ios::trunc);
+                mf << manifest.dump(2);
+                REQUIRE(mf.good(), "Scenario 13 failed to write manifest.json");
+            }
+
+            // Embedded baseline reference greedy tokens for doc_plus_q2 on ext_gguf
+            llama_tokens ref_ext_q2;
+            {
+                server_harness ref_ext;
+                REQUIRE(ref_ext.start({
+                    "llama-server", "-m", ext_gguf,
+                    "-c", "512", "--parallel", "1",
+                    "-b", "128", "-ub", "128", "-fa", "on",
+                    "--no-warmup", "-ngl", "0", "-t", "1",
+                }), "Scenario 13 reference server start failed");
+                ref_ext_q2 = run_completion(ref_ext.ctx, doc_plus_q2, kPredict, /*cache_prompt=*/false).tokens;
+                REQUIRE((int) ref_ext_q2.size() == kPredict, "Scenario 13 ref token count");
+                ref_ext.stop();
+            }
+
+            // Scoped MoE dynamic-window + idle fallback-pool env (100% real CPU production path
+            // matching test-moe-pressure-idle-pool configure_nonpaging -> llama_moe_reclaim_growth).
+            scoped_env_13 e_dyn("LLAMA_MOE_DYNAMIC_WINDOW", "1");
+            scoped_env_13 e_fp("LLAMA_MOE_DSP_SLOT_FASTPATH", "0");
+            scoped_env_13 e_dw("LLAMA_MOE_DECODE_WINDOW", "16");
+            scoped_env_13 e_og("LLAMA_MOE_OWNERSHIP_GROUP", "1");
+            scoped_env_13 e_se("LLAMA_MOE_SLAB_EXPERIMENT", "1");
+            scoped_env_13 e_fw("LLAMA_MOE_SLAB_FALLBACK_W", "4");
+            scoped_env_13 e_sp("LLAMA_MOE_SLAB_POOL", "1");
+            scoped_env_13 e_pt("LLAMA_MOE_SLAB_POOL_TRIM_MB", "768");
+            scoped_env_13 e_pl("LLAMA_MOE_SLAB_POOL_PRELOW_MB", "0");
+            scoped_env_13 e_rs("LLAMA_MOE_SLAB_RESTORE_STEP_MB", "1");
+            scoped_env_13 e_rg("LLAMA_MOE_SLAB_RESTORE_GAP_MS", "500");
+            scoped_env_13 e_rd("LLAMA_MOE_SLAB_RESTORE_DELAY_MS", "0");
+            scoped_env_13 e_cp("LLAMA_MOE_CHUNK_PAGING", nullptr);
+            scoped_env_13 e_bp("LLAMA_MOE_BASELESS_POOL", nullptr);
+            scoped_env_13 e_gp("LLAMA_MOE_GLOBAL_POOL", nullptr);
+            scoped_env_13 e_lo("LLAMA_MOE_CHUNK_SHRINK_LOW_MB", "1000");
+            scoped_env_13 e_hi("LLAMA_MOE_CHUNK_GROW_HIGH_MB", "2000");
+            scoped_env_13 e_la("LLAMA_MOE_LOOKAHEAD_PREFETCH", "0");
+            scoped_env_13 e_laa("LLAMA_MOE_LOOKAHEAD_ADAPTIVE", "0");
+            scoped_env_13 e_io("LLAMA_MOE_IO_THREADS", "2");
+            scoped_env_13 e_wr("LLAMA_MOE_WINDOW_MAX_ROWS", "1");
+            scoped_env_13 e_lu("LLAMA_MOE_LIVE_UNION", "0");
+            scoped_env_13 e_sd("LLAMA_MOE_SHARED_DECODE", "0");
+            scoped_env_13 e_er("LLAMA_MOE_EXPERT_READY", "0");
+            scoped_env_13 e_kf("LLAMA_KV_FIRST_PRESSURE", "0");
+            scoped_env_13 e_clk("LLAMA_MOE_TEST_CLOCK_MS", "0");
+            scoped_env_13 e_now("LLAMA_MOE_TEST_NOW_MS", "0");
+            scoped_env_13 e_mem("LLAMA_MOE_TEST_MEMAVAIL_KB", "4096000"); // 4000 MiB (abundant)
+
+            auto seed_idle_moe_pool = [](llama_context * lctx, long long & clock_ms) {
+                if (llama_moe_pool_bytes(lctx) > 0u) {
+                    return;
+                }
+                // Step 1: release one layer into an active fallback arena.
+                clock_ms += 1000;
+                std::string clk_str = std::to_string(clock_ms);
+                setenv("LLAMA_MOE_TEST_CLOCK_MS", clk_str.c_str(), 1);
+                setenv("LLAMA_MOE_TEST_NOW_MS", clk_str.c_str(), 1);
+                setenv("LLAMA_MOE_TEST_MEMAVAIL_KB", "1022976", 1); // 999 MiB < low=1000
+                const int64_t rc_rel = llama_moe_pressure_step(lctx, 1000, 2000, 200, 500);
+                REQUIRE(rc_rel > 0 && llama_moe_pool_bytes(lctx) > 0u,
+                        "Scenario 13 expected pressure_step release to allocate fallback arena");
+
+                // Step 2: restore the layer back to full window so the fallback arena moves
+                // into the idle fallback_pool (above pool_base_depth=0) without triggering trim.
+                clock_ms += 1000;
+                clk_str = std::to_string(clock_ms);
+                setenv("LLAMA_MOE_TEST_CLOCK_MS", clk_str.c_str(), 1);
+                setenv("LLAMA_MOE_TEST_NOW_MS", clk_str.c_str(), 1);
+                setenv("LLAMA_MOE_TEST_MEMAVAIL_KB", "4096000", 1); // 4000 MiB >= high+need
+                const int64_t rc_rest = llama_moe_pressure_step(lctx, 1000, 2000, 200, 500);
+                REQUIRE(rc_rest < 0 && llama_moe_pool_bytes(lctx) > 0u,
+                        "Scenario 13 expected pressure_step restore to retain idle fallback_pool slab");
+            };
+
+            // 13A: Paged KV + external MoE dynamic window & idle fallback pool
+            {
+                const std::string moe_snap_dir = (tmp.path / "kv_snapshots_moe_reclaim").string();
+                server_harness moe_srv;
+                REQUIRE(moe_srv.start({
+                    "llama-server", "-m", ext_gguf,
+                    "--moe-experts", ext_dir,
+                    "--moe-slot-bank", "16",
+                    "--no-mmap", "--no-repack",
+                    "-c", "512", "--parallel", "1",
+                    "--kv-paged",
+                    "-b", "128", "-ub", "128", "-fa", "on",
+                    "--no-warmup", "-ngl", "0", "-t", "1",
+                }), "Scenario 13A MoE paged server start failed");
+
+                std::mutex log_mtx;
+                std::vector<std::string> diag_logs;
+                moe_srv.ctx.set_kv_diag_log_cb([&](const char * line) {
+                    if (line && line[0] != '\0') {
+                        std::lock_guard<std::mutex> lk(log_mtx);
+                        diag_logs.emplace_back(line);
+                    }
+                });
+                moe_srv.ctx.configure_kv_snapshot_store(
+                    moe_snap_dir, true, 64ull * 1024ull * 1024ull, 8u, 64u);
+
+                llama_context * lctx = moe_srv.ctx.get_llama_context();
+                REQUIRE(lctx != nullptr, "Scenario 13A get_llama_context non-null");
+
+                // Turn 1: cold save doc_prefix, then seed idle MoE pool slabs
+                (void) run_completion(moe_srv.ctx, doc_prefix, 4, /*cache_prompt=*/false);
+                sync_server_idle(moe_srv.ctx);
+                CHECK_MSG(moe_srv.ctx.get_kv_snapshot_stats().entry_count == 1u,
+                          "Scenario 13A Turn 1 saved snapshot");
+                (void) run_completion(moe_srv.ctx, other_turn, 4, /*cache_prompt=*/false);
+                sync_server_idle(moe_srv.ctx);
+
+                long long clock_ms = 0;
+                seed_idle_moe_pool(lctx, clock_ms);
+                const size_t pool_abundant_before = llama_moe_pool_bytes(lctx);
+                REQUIRE(pool_abundant_before > 0u,
+                        "Scenario 13A expected idle MoE pool slabs before restore");
+
+                // 13A-1: Abundant RAM (4000 MiB >= reclaim_low_mb ~1001) -> restore HIT without reclaiming MoE pool
+                {
+                    const auto r_abund = run_completion(moe_srv.ctx, doc_plus_q2, kPredict, /*cache_prompt=*/false);
+                    sync_server_idle(moe_srv.ctx);
+                    CHECK_MSG(r_abund.mobi_diag.kv_snap_restore_status == "hit",
+                              "Scenario 13A-1 abundant RAM restore HIT");
+                    CHECK_MSG(r_abund.tokens == ref_ext_q2,
+                              "Scenario 13A-1 abundant RAM bit-exact greedy");
+                    CHECK_MSG(llama_moe_pool_bytes(lctx) == pool_abundant_before,
+                              "Scenario 13A-1 abundant RAM must not shrink MoE pool");
+                    std::lock_guard<std::mutex> lk(log_mtx);
+                    bool saw_reclaim = false;
+                    for (const auto & l : diag_logs) {
+                        if (l.find("[kv-snapshot] pre-restore reclaimed ") != std::string::npos) {
+                            saw_reclaim = true;
+                        }
+                    }
+                    CHECK_MSG(!saw_reclaim, "Scenario 13A-1 abundant RAM must not log pre-restore reclaim");
+                }
+
+                // 13A-2: Snapshot MISS / skip_below_min_tokens / skip_disabled under tight RAM -> zero pre-restore reclaim
+                {
+                    setenv("LLAMA_MOE_TEST_MEMAVAIL_KB", "1024000", 1); // 1000 MiB == base_low_mb
+                    const size_t pool_before_miss = llama_moe_pool_bytes(lctx);
+                    (void) run_completion(moe_srv.ctx, other_turn, 2, /*cache_prompt=*/false);
+                    sync_server_idle(moe_srv.ctx);
+                    CHECK_MSG(llama_moe_pool_bytes(lctx) == pool_before_miss,
+                              "Scenario 13A-2 short-prompt skip must not trigger pre-restore MoE reclaim");
+
+                    // Unmatched long prompt (>= min_tokens) -> restore status "miss", zero reclaim
+                    const auto miss_prompt = make_prompt(104, 1399);
+                    const auto r_miss = run_completion(moe_srv.ctx, miss_prompt, 2, /*cache_prompt=*/false);
+                    sync_server_idle(moe_srv.ctx);
+                    CHECK_MSG(r_miss.mobi_diag.kv_snap_restore_status == "miss",
+                              "Scenario 13A-2 unmatched long prompt reports miss (got " +
+                              r_miss.mobi_diag.kv_snap_restore_status + ")");
+                    CHECK_MSG(llama_moe_pool_bytes(lctx) == pool_before_miss,
+                              "Scenario 13A-2 snapshot miss must not trigger pre-restore MoE reclaim");
+
+                    // Disabled store -> skip_disabled, zero reclaim
+                    moe_srv.ctx.set_kv_snapshot_enabled(false);
+                    const auto r_dis = run_completion(moe_srv.ctx, doc_plus_q2, 2, /*cache_prompt=*/false);
+                    sync_server_idle(moe_srv.ctx);
+                    CHECK_MSG(r_dis.mobi_diag.kv_snap_restore_status == "skip_disabled",
+                              "Scenario 13A-2 disabled store reports skip_disabled");
+                    CHECK_MSG(llama_moe_pool_bytes(lctx) == pool_before_miss,
+                              "Scenario 13A-2 disabled store must not trigger pre-restore MoE reclaim");
+                    moe_srv.ctx.set_kv_snapshot_enabled(true);
+                }
+
+                // 13A-3: Tight RAM (avail == 1000 MiB == base_low_mb, so steady-state shrink would NOT fire,
+                //        but base_low_mb + restore_headroom >= 1001 MiB > avail!) -> MUST reclaim BEFORE restore!
+                {
+                    {
+                        std::lock_guard<std::mutex> lk(log_mtx);
+                        diag_logs.clear();
+                    }
+                    setenv("LLAMA_MOE_TEST_MEMAVAIL_KB", "1024000", 1);
+                    CHECK_MSG(llama_moe_reclaim_growth(lctx, 1000) == 0u,
+                              "Scenario 13A-3 steady-state low_mb=1000 must be no-op at avail=1000 MiB");
+
+                    const size_t pool_before = llama_moe_pool_bytes(lctx);
+                    const size_t win_before  = llama_moe_window_bytes(lctx);
+                    REQUIRE(pool_before > 0u,
+                            "Scenario 13A-3 MoE pool must be populated prior to tight-RAM restore");
+
+                    const auto r_tight = run_completion(moe_srv.ctx, doc_plus_q2, kPredict, /*cache_prompt=*/false);
+                    sync_server_idle(moe_srv.ctx);
+                    CHECK_MSG(r_tight.mobi_diag.kv_snap_restore_status == "hit",
+                              "Scenario 13A-3 tight-RAM restore must HIT");
+                    CHECK_MSG(r_tight.n_prompt_tokens_cache == (int32_t) doc_prefix.size(),
+                              "Scenario 13A-3 tight-RAM restore must skip full 96-tok prefix");
+                    CHECK_MSG(r_tight.tokens == ref_ext_q2,
+                              "Scenario 13A-3 tight-RAM restore must stay bit-exact greedy");
+
+                    // Verify pre-restore reclaim fired AND happened strictly BEFORE HIT restore
+                    int reclaim_idx = -1;
+                    int hit_idx = -1;
+                    {
+                        std::lock_guard<std::mutex> lk(log_mtx);
+                        for (int i = 0; i < (int) diag_logs.size(); ++i) {
+                            if (reclaim_idx < 0 &&
+                                diag_logs[i].find("[kv-snapshot] pre-restore reclaimed ") != std::string::npos) {
+                                reclaim_idx = i;
+                            }
+                            if (hit_idx < 0 &&
+                                diag_logs[i].find("[kv-snapshot] HIT restored ") != std::string::npos) {
+                                hit_idx = i;
+                            }
+                        }
+                    }
+                    CHECK_MSG(reclaim_idx >= 0,
+                              "Scenario 13A-3 tight-RAM restore must trigger pre-restore MoE reclaim");
+                    CHECK_MSG(reclaim_idx >= 0 && hit_idx > reclaim_idx,
+                              "Scenario 13A-3 pre-restore MoE reclaim must execute BEFORE snapshot HIT");
+                    CHECK_MSG(llama_moe_pool_bytes(lctx) == 0u &&
+                              llama_moe_window_bytes(lctx) == win_before - pool_before,
+                              "Scenario 13A-3 idle MoE pool must be reclaimed while preserving base window (" +
+                              std::to_string(pool_before) + " -> " + std::to_string(llama_moe_pool_bytes(lctx)) + ")");
+                }
+
+                // 13A-4: Corrupt snapshot under tight RAM -> pre-restore reclaim + clean invalidation + bit-exact fallback
+                {
+                    setenv("LLAMA_MOE_TEST_MEMAVAIL_KB", "4096000", 1);
+                    seed_idle_moe_pool(lctx, clock_ms);
+                    const size_t pool_before_corrupt = llama_moe_pool_bytes(lctx);
+                    REQUIRE(pool_before_corrupt > 0u, "Scenario 13A-4 expected idle MoE pool before corrupt restore");
+
+                    // Corrupt every snap_*.bin in moe_snap_dir
+                    int corrupted = 0;
+                    for (const auto & item : std::filesystem::directory_iterator(moe_snap_dir)) {
+                        const std::string fn = item.path().filename().string();
+                        if (fn.rfind("snap_", 0) == 0 &&
+                            fn.size() > 9u && fn.compare(fn.size() - 4u, 4u, ".bin") == 0) {
+                            std::ofstream ofs(item.path(), std::ios::binary | std::ios::trunc);
+                            ofs.write("BAD_MOE_SNAP", 12);
+                            ++corrupted;
+                        }
+                    }
+                    REQUIRE(corrupted >= 1, "Scenario 13A-4 expected >= 1 snapshot file to corrupt");
+
+                    {
+                        std::lock_guard<std::mutex> lk(log_mtx);
+                        diag_logs.clear();
+                    }
+                    setenv("LLAMA_MOE_TEST_MEMAVAIL_KB", "1024000", 1);
+                    const auto r_fail = run_completion(moe_srv.ctx, doc_plus_q2, kPredict, /*cache_prompt=*/false);
+                    sync_server_idle(moe_srv.ctx);
+                    CHECK_MSG(r_fail.mobi_diag.kv_snap_restore_status == "failed_invalidated",
+                              "Scenario 13A-4 corrupt snapshot reports failed_invalidated (got " +
+                              r_fail.mobi_diag.kv_snap_restore_status + ")");
+                    CHECK_MSG(r_fail.mobi_diag.slot_reset_forced &&
+                              r_fail.mobi_diag.slot_reset_reason == "restore_failed",
+                              "Scenario 13A-4 corrupt snapshot cleanly resets slot");
+                    CHECK_MSG(llama_moe_pool_bytes(lctx) == 0u,
+                              "Scenario 13A-4 pre-restore reclaim still freed idle MoE pool before failed load");
+                    {
+                        int reclaim_idx = -1;
+                        int fail_idx = -1;
+                        std::lock_guard<std::mutex> lk(log_mtx);
+                        for (int i = 0; i < (int) diag_logs.size(); ++i) {
+                            if (reclaim_idx < 0 &&
+                                diag_logs[i].find("[kv-snapshot] pre-restore reclaimed ") != std::string::npos) {
+                                reclaim_idx = i;
+                            }
+                            if (fail_idx < 0 &&
+                                diag_logs[i].find("[kv-snapshot] RESTORE FAILED ") != std::string::npos) {
+                                fail_idx = i;
+                            }
+                        }
+                        CHECK_MSG(reclaim_idx >= 0 && fail_idx > reclaim_idx,
+                                  "Scenario 13A-4 pre-restore reclaim must precede RESTORE FAILED log");
+                    }
+                    CHECK_MSG(r_fail.tokens == ref_ext_q2,
+                              "Scenario 13A-4 cold prefill fallback after reclaim + corrupt failure stays bit-exact");
+                    // Follow-up turn stays completely healthy
+                    const auto r_followup = run_completion(moe_srv.ctx, doc_plus_q2, kPredict, /*cache_prompt=*/true);
+                    sync_server_idle(moe_srv.ctx);
+                    CHECK_MSG(r_followup.tokens == ref_ext_q2,
+                              "Scenario 13A-4 follow-up turn after failed restore remains bit-exact");
+                }
+
+                moe_srv.stop();
+            }
+
+            // 13B: Non-paged KV (kv_paged=false) with same external MoE pool:
+            //      - Resident non-paged KV -> strict no-op (zero reclaim even at low avail_mb)
+            //      - Evicted non-paged KV (llama_memory_release_buffers) -> triggers pre-restore reclaim
+            //        before ensure_kv_resident_for_server() and falls back cleanly bit-exact!
+            {
+                setenv("LLAMA_MOE_TEST_CLOCK_MS", "0", 1);
+                setenv("LLAMA_MOE_TEST_NOW_MS", "0", 1);
+                setenv("LLAMA_MOE_TEST_MEMAVAIL_KB", "4096000", 1);
+                const std::string nonpaged_snap_dir = (tmp.path / "kv_snapshots_moe_nonpaged").string();
+                server_harness np_srv;
+                REQUIRE(np_srv.start({
+                    "llama-server", "-m", ext_gguf,
+                    "--moe-experts", ext_dir,
+                    "--moe-slot-bank", "16",
+                    "--no-mmap", "--no-repack",
+                    "-c", "512", "--parallel", "1",
+                    "-b", "128", "-ub", "128", "-fa", "on",
+                    "--no-warmup", "-ngl", "0", "-t", "1",
+                }), "Scenario 13B MoE non-paged server start failed");
+
+                std::mutex log_mtx;
+                std::vector<std::string> diag_logs;
+                np_srv.ctx.set_kv_diag_log_cb([&](const char * line) {
+                    if (line && line[0] != '\0') {
+                        std::lock_guard<std::mutex> lk(log_mtx);
+                        diag_logs.emplace_back(line);
+                    }
+                });
+                np_srv.ctx.configure_kv_snapshot_store(
+                    nonpaged_snap_dir, true, 64ull * 1024ull * 1024ull, 8u, 64u);
+
+                llama_context * lctx = np_srv.ctx.get_llama_context();
+                REQUIRE(lctx != nullptr, "Scenario 13B get_llama_context non-null");
+
+                (void) run_completion(np_srv.ctx, doc_prefix, 4, /*cache_prompt=*/false);
+                sync_server_idle(np_srv.ctx);
+                (void) run_completion(np_srv.ctx, other_turn, 4, /*cache_prompt=*/false);
+                sync_server_idle(np_srv.ctx);
+
+                long long clock_ms = 0;
+                seed_idle_moe_pool(lctx, clock_ms);
+                const size_t pool_before_np = llama_moe_pool_bytes(lctx);
+                REQUIRE(pool_before_np > 0u,
+                        "Scenario 13B expected idle MoE pool slabs");
+
+                // Low RAM (500 MiB << base_low_mb=1000) with resident non-paged KV -> strict no-op!
+                setenv("LLAMA_MOE_TEST_MEMAVAIL_KB", "512000", 1);
+                const auto r_np_hit = run_completion(np_srv.ctx, doc_plus_q2, kPredict, /*cache_prompt=*/false);
+                sync_server_idle(np_srv.ctx);
+                CHECK_MSG(r_np_hit.mobi_diag.kv_snap_restore_status == "hit",
+                          "Scenario 13B non-paged resident restore must HIT");
+                CHECK_MSG(r_np_hit.tokens == ref_ext_q2,
+                          "Scenario 13B non-paged resident restore bit-exact greedy");
+                CHECK_MSG(llama_moe_pool_bytes(lctx) == pool_before_np,
+                          "Scenario 13B non-paged resident KV must NOT reclaim MoE pool");
+                {
+                    std::lock_guard<std::mutex> lk(log_mtx);
+                    bool saw_reclaim = false;
+                    for (const auto & l : diag_logs) {
+                        if (l.find("[kv-snapshot] pre-restore reclaimed ") != std::string::npos) {
+                            saw_reclaim = true;
+                        }
+                    }
+                    CHECK_MSG(!saw_reclaim, "Scenario 13B non-paged resident KV must not log pre-restore reclaim");
+                }
+
+                // Evicted non-paged KV -> kv_needs_alloc=true -> MUST reclaim before ensure_kv_resident_for_server()!
+                {
+                    std::lock_guard<std::mutex> lk(log_mtx);
+                    diag_logs.clear();
+                }
+                const size_t pool_before_evict = llama_moe_pool_bytes(lctx);
+                const size_t kv_evicted_bytes = llama_memory_release_buffers(llama_get_memory(lctx));
+                REQUIRE(kv_evicted_bytes > 0u && llama_memory_is_evicted(llama_get_memory(lctx)),
+                        "Scenario 13B llama_memory_release_buffers evicted KV");
+
+                const auto r_evict = run_completion(np_srv.ctx, doc_plus_q2, kPredict, /*cache_prompt=*/false);
+                sync_server_idle(np_srv.ctx);
+                CHECK_MSG(r_evict.mobi_diag.kv_snap_restore_status == "hit",
+                          "Scenario 13B evicted KV reallocates buffers and restores snapshot HIT (got " +
+                          r_evict.mobi_diag.kv_snap_restore_status + ")");
+                CHECK_MSG(r_evict.tokens == ref_ext_q2,
+                          "Scenario 13B evicted KV restore stays bit-exact");
+                CHECK_MSG(llama_moe_pool_bytes(lctx) == 0u && pool_before_evict > 0u,
+                          "Scenario 13B evicted KV must trigger pre-restore MoE reclaim");
+                {
+                    int reclaim_idx = -1;
+                    int hit_idx = -1;
+                    std::lock_guard<std::mutex> lk(log_mtx);
+                    for (int i = 0; i < (int) diag_logs.size(); ++i) {
+                        if (reclaim_idx < 0 &&
+                            diag_logs[i].find("[kv-snapshot] pre-restore reclaimed ") != std::string::npos) {
+                            reclaim_idx = i;
+                        }
+                        if (hit_idx < 0 &&
+                            diag_logs[i].find("[kv-snapshot] HIT restored ") != std::string::npos) {
+                            hit_idx = i;
+                        }
+                    }
+                    CHECK_MSG(reclaim_idx >= 0 && hit_idx > reclaim_idx,
+                              "Scenario 13B evicted KV must reclaim MoE pool BEFORE snapshot HIT");
+                }
+
+                np_srv.stop();
+            }
+
+            // 13C: Non-MoE model (Llama) with --kv-paged under tight RAM -> clean O(1) no-op
+            {
+                const std::string nonmoe_snap_dir = (tmp.path / "kv_snapshots_nonmoe_paged").string();
+                server_harness nm_srv;
+                REQUIRE(nm_srv.start({
+                    "llama-server", "-m", draft_gguf,
+                    "-c", "512", "--parallel", "1",
+                    "--kv-paged",
+                    "-b", "128", "-ub", "128", "-fa", "on",
+                    "--no-warmup", "-ngl", "0", "-t", "1",
+                }), "Scenario 13C non-MoE paged server start failed");
+
+                std::mutex log_mtx;
+                std::vector<std::string> diag_logs;
+                nm_srv.ctx.set_kv_diag_log_cb([&](const char * line) {
+                    if (line && line[0] != '\0') {
+                        std::lock_guard<std::mutex> lk(log_mtx);
+                        diag_logs.emplace_back(line);
+                    }
+                });
+                nm_srv.ctx.configure_kv_snapshot_store(
+                    nonmoe_snap_dir, true, 64ull * 1024ull * 1024ull, 8u, 64u);
+
+                const auto r_nm_cold = run_completion(nm_srv.ctx, doc_plus_q2, kPredict, /*cache_prompt=*/false);
+                sync_server_idle(nm_srv.ctx);
+                (void) run_completion(nm_srv.ctx, doc_prefix, 4, /*cache_prompt=*/false);
+                sync_server_idle(nm_srv.ctx);
+                (void) run_completion(nm_srv.ctx, other_turn, 2, /*cache_prompt=*/false);
+                sync_server_idle(nm_srv.ctx);
+
+                setenv("LLAMA_MOE_TEST_MEMAVAIL_KB", "512000", 1);
+                const auto r_nm_hit = run_completion(nm_srv.ctx, doc_plus_q2, kPredict, /*cache_prompt=*/false);
+                sync_server_idle(nm_srv.ctx);
+                CHECK_MSG(r_nm_hit.mobi_diag.kv_snap_restore_status == "hit",
+                          "Scenario 13C non-MoE paged restore must HIT");
+                CHECK_MSG(r_nm_hit.tokens == r_nm_cold.tokens,
+                          "Scenario 13C non-MoE paged restore bit-exact greedy");
+                {
+                    std::lock_guard<std::mutex> lk(log_mtx);
+                    bool saw_reclaim = false;
+                    for (const auto & l : diag_logs) {
+                        if (l.find("[kv-snapshot] pre-restore reclaimed ") != std::string::npos) {
+                            saw_reclaim = true;
+                        }
+                    }
+                    CHECK_MSG(!saw_reclaim, "Scenario 13C non-MoE model must never reclaim");
+                }
+                nm_srv.stop();
+            }
+
+            std::printf("[Scenario 13] PASS: pre-restore MoE growth reclaim (paged/evicted HIT & failure rollback, non-paged & non-MoE no-ops)\n");
         }
     } catch (const std::exception & e) {
         std::fprintf(stderr, "UNCAUGHT EXCEPTION: %s\n", e.what());

@@ -41,13 +41,27 @@ uint64_t server_kv_snapshot_estimate_context_min_bytes(
         ggml_type             type_k,
         ggml_type             type_v,
         bool                  allow_kv_payload);
+bool server_kv_snapshot_parse_moe_shrink_low_mb(const char * raw, int32_t & out_mb);
+int32_t server_kv_snapshot_compute_restore_reclaim_low_mb(
+        uint64_t restore_bytes,
+        bool     kv_needs_alloc,
+        bool     kv_streaming,
+        int32_t  base_low_mb);
+int32_t server_kv_snapshot_resolve_restore_reclaim_low_mb(
+        uint64_t restore_bytes,
+        bool     kv_needs_alloc,
+        bool     kv_streaming);
 
 namespace {
 
-constexpr size_t   k_kv_snapshot_adaptive_divisor    = 8u;
-constexpr uint32_t k_kv_snapshot_stable_min_tokens   = 256;
-constexpr size_t   k_kv_snapshot_max_resave_override = 1048576u; // 1M tokens upper clamp
-constexpr uint64_t k_kv_snapshot_file_header_bytes   = 12ULL;    // magic(4) + version(4) + n_tokens(4)
+constexpr size_t   k_kv_snapshot_adaptive_divisor          = 8u;
+constexpr uint32_t k_kv_snapshot_stable_min_tokens         = 256;
+constexpr size_t   k_kv_snapshot_max_resave_override       = 1048576u; // 1M tokens upper clamp
+constexpr int32_t  k_kv_snapshot_default_moe_shrink_low_mb = 1200;     // matches chunk_pager default prealloc reserve
+constexpr int32_t  k_kv_snapshot_max_moe_shrink_low_mb     = 65536;    // matches LLAMA_MOE_CHUNK_SHRINK_LOW_MB upper bound
+constexpr uint64_t k_kv_snapshot_max_restore_headroom_mb   = 4096ULL;
+constexpr uint64_t k_kv_snapshot_streaming_headroom_cap_mb = 256ULL;
+constexpr uint64_t k_kv_snapshot_file_header_bytes         = 12ULL;    // magic(4) + version(4) + n_tokens(4)
 constexpr uint64_t k_kv_snapshot_min_cell_meta_bytes =
     (uint64_t) sizeof(llama_pos) + (uint64_t) sizeof(uint32_t) + (uint64_t) sizeof(llama_seq_id);
 
@@ -185,6 +199,91 @@ size_t server_kv_snapshot_resolve_resave_delta(size_t n_tokens, size_t base_delt
     const size_t override_delta = server_kv_snapshot_parse_resave_delta_override(
         common_runtime_config::raw_env("LLAMA_KV_SNAPSHOT_RESAVE_DELTA"));
     return server_kv_snapshot_effective_resave_delta(n_tokens, base_delta, override_delta);
+}
+
+bool server_kv_snapshot_parse_moe_shrink_low_mb(const char * raw, int32_t & out_mb) {
+    if (!raw || !*raw) {
+        return false;
+    }
+    const char * b = raw;
+    while (*b && std::isspace(static_cast<unsigned char>(*b))) {
+        ++b;
+    }
+    const char * e = b + std::strlen(b);
+    while (e > b && std::isspace(static_cast<unsigned char>(*(e - 1)))) {
+        --e;
+    }
+    if (b == e) {
+        return false;
+    }
+    std::string trimmed(b, static_cast<size_t>(e - b));
+    errno = 0;
+    char * end = nullptr;
+    const long long parsed = std::strtoll(trimmed.c_str(), &end, 10);
+    if (errno == ERANGE || end == trimmed.c_str() || *end != '\0') {
+        return false;
+    }
+    if (parsed < 0 || parsed > k_kv_snapshot_max_moe_shrink_low_mb) {
+        return false;
+    }
+    out_mb = static_cast<int32_t>(parsed);
+    return true;
+}
+
+int32_t server_kv_snapshot_compute_restore_reclaim_low_mb(
+        uint64_t restore_bytes,
+        bool     kv_needs_alloc,
+        bool     kv_streaming,
+        int32_t  base_low_mb) {
+    if (!kv_needs_alloc || restore_bytes == 0ULL) {
+        return 0;
+    }
+    const uint64_t clamped_base = base_low_mb <= 0
+        ? 0ULL
+        : static_cast<uint64_t>(std::min<int32_t>(base_low_mb, k_kv_snapshot_max_moe_shrink_low_mb));
+
+    constexpr uint64_t k_mib = 1024ULL * 1024ULL;
+    const uint64_t restore_mib = (restore_bytes > (std::numeric_limits<uint64_t>::max)() - (k_mib - 1ULL))
+        ? ((std::numeric_limits<uint64_t>::max)() / k_mib)
+        : ((restore_bytes + (k_mib - 1ULL)) / k_mib);
+
+    uint64_t headroom_mb = 0ULL;
+    if (kv_streaming) {
+        // Streaming KV restores directly to the backing file with bounded RAM staging.
+        headroom_mb = std::min<uint64_t>(restore_mib, k_kv_snapshot_streaming_headroom_cap_mb);
+    } else {
+        // Non-streaming paged/evicted KV allocates target (+ optional draft) payload plus
+        // up to ~25% quantized growth rounding during ensure_capacity_for_restore().
+        const uint64_t quantum_margin_mb = restore_mib / 4ULL;
+        headroom_mb = std::min<uint64_t>(
+            kv_snap_sat_add_u64(restore_mib, quantum_margin_mb),
+            k_kv_snapshot_max_restore_headroom_mb);
+    }
+
+    const uint64_t total_mb = std::min<uint64_t>(
+        kv_snap_sat_add_u64(clamped_base, headroom_mb),
+        static_cast<uint64_t>(k_kv_snapshot_max_moe_shrink_low_mb));
+    return static_cast<int32_t>(total_mb);
+}
+
+int32_t server_kv_snapshot_resolve_restore_reclaim_low_mb(
+        uint64_t restore_bytes,
+        bool     kv_needs_alloc,
+        bool     kv_streaming) {
+    if (!kv_needs_alloc || restore_bytes == 0ULL) {
+        return 0;
+    }
+    int32_t base_low_mb = k_kv_snapshot_default_moe_shrink_low_mb;
+    int32_t parsed = 0;
+    if (server_kv_snapshot_parse_moe_shrink_low_mb(
+            common_runtime_config::raw_env("LLAMA_MOE_CHUNK_SHRINK_LOW_MB"), parsed)) {
+        base_low_mb = parsed;
+    } else if (server_kv_snapshot_parse_moe_shrink_low_mb(
+            common_runtime_config::raw_env("LLAMA_MOE_AUTO_LOW_MB"), parsed)) {
+        base_low_mb = parsed;
+    }
+    return server_kv_snapshot_compute_restore_reclaim_low_mb(
+        restore_bytes, kv_needs_alloc, kv_streaming, base_low_mb);
 }
 
 uint64_t server_kv_snapshot_min_bytes_from_geometry(
@@ -772,6 +871,47 @@ bool server_context_impl::try_restore_kv_snapshot(server_slot & slot, const serv
         if (cand_key != e.key) {
             saw_key_miss = true;
             continue;
+        }
+
+        // Before expanding paged KV or reallocating idle-evicted KV buffers for a
+        // matched snapshot, shrink any excess MoE growth/fallback slabs above base
+        // when live MemAvailable sits below the low-memory floor plus restore headroom.
+        // Strictly shrink-only: preserves MoE base windows/chunks, never triggers
+        // Tier-2 Flash KV offload, and is a no-op on non-MoE / resident non-paged KV.
+        const bool will_load_dft = has_dft_ctx &&
+            e.has_draft() &&
+            e.dft_spec_hash == want_dft_spec_hash &&
+            e.dft_n_ctx     == dft_spec.n_ctx &&
+            e.dft_type_k    == dft_spec.type_k &&
+            e.dft_type_v    == dft_spec.type_v;
+        const uint64_t restore_bytes = kv_snap_sat_add_u64(
+            e.size_bytes, will_load_dft ? e.dft_size_bytes : 0ULL);
+        const llama_memory_t tgt_mem = llama_get_memory(ctx_tgt);
+        const auto tgt_pstats = llama_context_get_pressure_stats(ctx_tgt);
+        const bool kv_streaming = (tgt_pstats.kv_offload_mode == LLAMA_KV_OFFLOAD_MODE_STREAMING);
+        const bool tgt_evicted = (tgt_mem != nullptr && llama_memory_is_evicted(tgt_mem)) ||
+            (tgt_pstats.kv_offload_mode == LLAMA_KV_OFFLOAD_MODE_IDLE_EVICT);
+        const llama_memory_t dft_mem = has_dft_ctx ? llama_get_memory(ctx_dft.get()) : nullptr;
+        const bool dft_evicted = has_dft_ctx && (
+            (dft_mem != nullptr && llama_memory_is_evicted(dft_mem)) ||
+            (llama_context_get_pressure_stats(ctx_dft.get()).kv_offload_mode == LLAMA_KV_OFFLOAD_MODE_IDLE_EVICT));
+        const bool kv_needs_alloc = params_base.kv_paged || tgt_evicted || dft_evicted;
+        const int32_t reclaim_low_mb = server_kv_snapshot_resolve_restore_reclaim_low_mb(
+            restore_bytes, kv_needs_alloc, kv_streaming);
+        if (reclaim_low_mb > 0) {
+            const size_t moe_freed = llama_moe_reclaim_growth(ctx_tgt, reclaim_low_mb);
+            if (moe_freed > 0) {
+                const std::string reclaim_line = string_format(
+                    "[kv-snapshot] pre-restore reclaimed %.2f MiB of MoE growth "
+                    "(restore=%.2f MiB, low_mb=%d, paged=%d, evicted=%d)",
+                    (double) moe_freed / (1024.0 * 1024.0),
+                    (double) restore_bytes / (1024.0 * 1024.0),
+                    (int) reclaim_low_mb,
+                    params_base.kv_paged ? 1 : 0,
+                    (tgt_evicted || dft_evicted) ? 1 : 0);
+                LOG_INF("%s\n", reclaim_line.c_str());
+                emit_kv_diag_log(reclaim_line);
+            }
         }
 
         if (!ensure_kv_resident_for_server("kv_snapshot_restore")) {
