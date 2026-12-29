@@ -747,7 +747,7 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
                 constexpr int64_t kKvComparisonElements = 128;
                 const size_t kv_bytes = ggml_row_size(target_kv, kKvComparisonElements);
                 const size_t f16_bytes = ggml_row_size(GGML_TYPE_F16, kKvComparisonElements);
-                LOG_I("nativeInit: standalone Hexagon target KV K=%s V=%s n_ctx=%d (%zu bytes saved per 128 elements vs F16)",
+                LOG_I("nativeInit: standalone Hexagon KV preference K=%s V=%s n_ctx=%d (%zu bytes saved per 128 elements vs F16)",
                       ggml_type_name(p.cache_type_k), ggml_type_name(p.cache_type_v), p.n_ctx,
                       f16_bytes - kv_bytes);
 

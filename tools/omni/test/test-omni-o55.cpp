@@ -1403,6 +1403,49 @@ static llama_model_ptr make_kv_test_model(float weight) {
         }, &weight, params));
 }
 
+static int test_duplex_htp_kv_config() {
+    common_params android_params;
+    android_params.n_ctx = 4096;
+    android_params.cache_type_k = android_params.cache_type_v = GGML_TYPE_Q8_0;
+    const auto base = common_context_params_to_llama(android_params);
+    CHECK(!base.kv_paged && !base.kv_paged_explicit);
+
+    for (const char * value : {static_cast<const char *>(nullptr), "", "q8_0", "Q8_0", "f16 ", "tq4_0"}) {
+        const auto resolved = omni_duplex_htp_context_params(base, value);
+        CHECK(resolved.type_k == GGML_TYPE_Q8_0 && resolved.type_v == GGML_TYPE_Q8_0);
+        CHECK(!resolved.kv_paged && resolved.kv_paged_explicit);
+        CHECK(resolved.n_ctx == 4096 && resolved.offload_kqv && !resolved.swa_full);
+        CHECK(resolved.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO);
+    }
+
+    const auto f16 = omni_duplex_htp_context_params(base, "f16");
+    CHECK(f16.type_k == GGML_TYPE_F16 && f16.type_v == GGML_TYPE_F16);
+    CHECK(!f16.kv_paged_explicit);
+    const auto q8 = omni_duplex_htp_context_params(f16, "q8_0");
+    CHECK(q8.type_k == GGML_TYPE_Q8_0 && q8.type_v == GGML_TYPE_Q8_0);
+    CHECK(!q8.kv_paged && q8.kv_paged_explicit);
+
+    auto preference = base;
+    preference.type_k = preference.type_v = GGML_TYPE_TQ4_0;
+    const auto invalid = omni_duplex_htp_context_params(preference, "unsupported");
+    CHECK(invalid.type_k == GGML_TYPE_TQ4_0 && invalid.type_v == GGML_TYPE_TQ4_0);
+    CHECK(!invalid.kv_paged_explicit);
+
+    auto long_context = base;
+    long_context.n_ctx = 8192;
+    CHECK(!omni_duplex_htp_context_params(long_context, nullptr).kv_paged_explicit);
+
+    auto explicit_paging = base;
+    explicit_paging.kv_paged = explicit_paging.kv_paged_explicit = true;
+    explicit_paging.kv_page_size = 512;
+    const auto paged = omni_duplex_htp_context_params(explicit_paging, nullptr);
+    CHECK(paged.kv_paged && paged.kv_paged_explicit && paged.kv_page_size == 512);
+
+    const auto tts = omni_tts_context_params(base);
+    CHECK(tts.type_k == GGML_TYPE_F16 && tts.type_v == GGML_TYPE_F16 && !tts.kv_paged_explicit);
+    return 0;
+}
+
 static int test_first_tts_conditioning_kv_parity() {
     llama_backend_init();
     auto model = make_kv_test_model(0.03f);
@@ -2000,6 +2043,7 @@ int main(int argc, char ** argv) {
     if (test_prefill_and_verify_limits() != 0) return 1;
     if (test_duplex_t2w_first_window() != 0) return 1;
     if (test_t2w_nt2_cache_selection() != 0) return 1;
+    if (test_duplex_htp_kv_config() != 0) return 1;
     if (test_first_tts_conditioning_kv_parity() != 0) return 1;
     if (test_sidecar_paths() != 0) return 1;
     if (test_omni_o55_vpm() != 0) return 1;

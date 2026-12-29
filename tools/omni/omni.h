@@ -860,6 +860,8 @@ struct omni_embed * omni_audio_embed_make_with_filename(struct audition_ctx * ct
 //
 // omni main
 //
+// Resolve target KV settings for a new duplex HTP context.
+llama_context_params omni_duplex_htp_context_params(llama_context_params params, const char * kv_override);
 llama_context_params omni_tts_context_params(llama_context_params params);
 
 // Under the target lock, trim the rejected suffix before publishing the accepted cursor.

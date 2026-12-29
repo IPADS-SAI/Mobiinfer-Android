@@ -5104,6 +5104,29 @@ static struct llama_model * llama_init_tts(common_params * params, std::string m
     return model;
 }
 
+llama_context_params omni_duplex_htp_context_params(llama_context_params params, const char * kv_override) {
+    if (kv_override && *kv_override) {
+        const std::string_view value(kv_override);
+        if (value == "f16") {
+            params.type_k = params.type_v = GGML_TYPE_F16;
+        } else if (value == "q8_0") {
+            params.type_k = params.type_v = GGML_TYPE_Q8_0;
+        } else {
+            LOG_WRN("omni_init: invalid OMNI_KV_TYPE; expected f16 or q8_0, keeping configured KV types\n");
+        }
+    }
+
+    // At 4096 tokens the resident Q8_0 cache for MiniCPM-o 5.5 costs 42.5 MiB.
+    // Keep the backing stable during duplex turns unless the caller selected paging.
+    if (params.n_ctx > 0 && params.n_ctx <= 4096 &&
+            params.type_k == GGML_TYPE_Q8_0 && params.type_v == GGML_TYPE_Q8_0 &&
+            !params.kv_paged_explicit) {
+        params.kv_paged = false;
+        params.kv_paged_explicit = true;
+    }
+    return params;
+}
+
 llama_context_params omni_tts_context_params(llama_context_params params) {
     params.type_k = GGML_TYPE_F16;
     params.type_v = GGML_TYPE_F16;
@@ -5649,6 +5672,14 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
     const auto htp0 = ggml_backend_dev_by_name("HTP0");
     const auto vulkan0 = ggml_backend_dev_by_name("Vulkan0");
     const bool borrowed = existing_model && existing_ctx;
+    const bool standalone_duplex_htp = duplex_mode && !borrowed && htp0 &&
+        params->n_gpu_layers != 0 && !params->no_kv_offload &&
+        params->split_mode != LLAMA_SPLIT_MODE_TENSOR &&
+        params->devices.size() >= 2 && params->devices.front() == htp0 && params->devices.back() == nullptr &&
+        std::all_of(params->devices.begin(), params->devices.end() - 1, [&](ggml_backend_dev_t dev) {
+            return dev && ggml_backend_dev_backend_reg(dev) == ggml_backend_dev_backend_reg(htp0);
+        });
+    const auto duplex_kv_override = standalone_duplex_htp ? omni_init_env("OMNI_KV_TYPE") : std::nullopt;
     const auto model_on_htp0 = [&](const llama_model * loaded) {
         return loaded && llama_model_n_devices(loaded) == 1 && llama_model_get_device(loaded, 0) == htp0;
     };
@@ -5760,6 +5791,14 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
         if (!borrowed) {
             llama_context_params ctx_params = common_context_params_to_llama(*params);
             ctx_params.n_ctx                = params->n_ctx;
+
+            if (standalone_duplex_htp) {
+                ctx_params = omni_duplex_htp_context_params(
+                    ctx_params, duplex_kv_override ? duplex_kv_override->c_str() : nullptr);
+                LOG_INF("omni_init: standalone duplex HTP target KV K=%s V=%s n_ctx=%u paging=%s\n",
+                    ggml_type_name(ctx_params.type_k), ggml_type_name(ctx_params.type_v), ctx_params.n_ctx,
+                    ctx_params.kv_paged_explicit ? (ctx_params.kv_paged ? "on" : "off") : "runtime default");
+            }
 
             ctx_omni->ctx_llama = llama_new_context_with_model(ctx_omni->model, ctx_params);
             if (!ctx_omni->ctx_llama) {

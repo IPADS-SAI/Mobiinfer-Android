@@ -62,6 +62,17 @@ Pre-built APKs are published in the [Releases](https://github.com/IPADS-SAI/Mobi
 
 Full step-by-step (including manual sideloading, CLI usage, performance figures, and troubleshooting) is in **[../DEPLOY.md](../DEPLOY.md)**.
 
+### MiniCPM-o 5.5 duplex KV cache
+
+A standalone Hexagon duplex session uses the app's KV precision preference, with Q8_0 as the default.
+Set `OMNI_KV_TYPE=f16` or `OMNI_KV_TYPE=q8_0` in the process environment before starting a
+standalone session to override that preference. An unset or empty value uses the existing preference.
+Invalid values log a warning and use the existing preference. A reused language-model context
+keeps the precision it was loaded with.
+
+A standalone Q8_0 duplex target reserves its KV cache up front for contexts up to 4096 tokens by
+default, avoiding page growth during turns.
+
 ### Chat Local API key
 
 Enter an API key in **Local API Server** and tap **Start**. The app saves it on this device using Android Keystore encryption. The saved key is excluded from backups. Leave the field empty to reuse it after a restart. Changing LAN access keeps the same key.
