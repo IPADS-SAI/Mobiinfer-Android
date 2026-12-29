@@ -14,6 +14,7 @@
 #include <mutex>
 #include <condition_variable>
 #include <chrono>
+#include <array>
 #include <functional>
 #include <future>
 #include <atomic>
@@ -851,6 +852,10 @@ bool omni_commit_verified_prefix(
 
 // Whether the environment requests parallel init. Backend eligibility is separate.
 bool omni_parallel_init_enabled();
+
+// Runs HTP on the caller and joins Vulkan and CPU workers before returning.
+using omni_init_lane = std::function<bool()>;
+bool omni_run_parallel_init(const std::array<omni_init_lane, 3> & lanes);
 
 struct omni_context * omni_init(struct common_params * params, int media_type, bool use_tts, std::string tts_bin_dir,
                                 int tts_gpu_layers = -1, const std::string & token2wav_device = "gpu:0",

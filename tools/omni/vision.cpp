@@ -255,11 +255,24 @@ struct vision_ctx {
             LOG_WRN("%s: allow_htp_shared requested without compute_mtx; keeping HTP isolated\n", __func__);
         }
 
-        backend_cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+        ggml_backend_ptr cpu_owner(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr));
+        backend_cpu = cpu_owner.get();
         if (!backend_cpu) {
             throw std::runtime_error("failed to initialize CPU backend");
         }
-        if (ctx_params.use_gpu) {
+        if (ctx_params.init_device) {
+            std::unique_lock<std::mutex> lock;
+            if (std::strncmp(ggml_backend_dev_name(ctx_params.init_device), "HTP", 3) == 0) {
+                if (!allow_htp) {
+                    throw std::runtime_error("pinned HTP Vision device requires shared compute mutex");
+                }
+                lock = std::unique_lock<std::mutex>(*compute_mtx);
+            }
+            backend = ggml_backend_dev_init(ctx_params.init_device, nullptr);
+            if (!backend) {
+                throw std::runtime_error("failed to initialize pinned Vision device");
+            }
+        } else if (ctx_params.use_gpu) {
             auto backend_name = std::getenv("Omni_BACKEND_DEVICE");
             if (backend_name != nullptr && backend_name[0] != '\0') {
                 ggml_backend_dev_t dev = ggml_backend_dev_by_name(backend_name);
@@ -326,6 +339,7 @@ struct vision_ctx {
             }
         }
 
+        ggml_backend_ptr device_owner(backend);
         if (backend) {
             LOG_INF("%s: vision using %s backend\n", __func__, ggml_backend_name(backend));
             backend_ptrs.push_back(backend);
@@ -341,6 +355,8 @@ struct vision_ctx {
         sched.reset(
             ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), 8192, false, true)
         );
+        device_owner.release();
+        cpu_owner.release();
     }
 
     ~vision_ctx() {
@@ -1742,23 +1758,19 @@ struct vision_model_loader {
 };
 
 struct vision_ctx * vision_init(const char * fname, struct vision_context_params ctx_params) {
-    g_omni_logger_state.verbosity_thold = ctx_params.verbosity;
-    vision_ctx * ctx_vision = nullptr;
+    g_omni_logger_state.verbosity_thold.store(ctx_params.verbosity, std::memory_order_relaxed);
 
     try {
         vision_model_loader loader(fname);
-        ctx_vision = new vision_ctx(ctx_params);
+        auto ctx_vision = std::make_unique<vision_ctx>(ctx_params);
         loader.load_hparams(ctx_vision->model);
         loader.load_tensors(*ctx_vision);
         loader.alloc_compute_meta(*ctx_vision);
+        return ctx_vision.release();
     } catch (const std::exception & e) {
         LOG_ERR("%s: failed to load model '%s': %s\n", __func__, fname, e.what());
-        if (ctx_vision) {
-            delete ctx_vision;
-        }
         return nullptr;
     }
-    return ctx_vision;
 }
 
 void vision_free(vision_ctx * ctx) {

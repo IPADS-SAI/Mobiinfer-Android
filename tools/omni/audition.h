@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ggml.h"
+#include "ggml-backend.h"
 #include "gguf.h"
 
 #include <stddef.h>
@@ -151,6 +152,7 @@ struct audition_audio_f32_batch {
 struct audition_context_params {
     bool use_gpu;
     enum ggml_log_level verbosity;
+    ggml_backend_dev_t init_device = nullptr; // pinned accelerator for parallel Omni init
 };
 
 struct audition_ctx * audition_init(const char * fname, struct audition_context_params ctx_params);

@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <stdexcept>
 #include <vector>
 
 #define CHECK(expr)                                                             \
@@ -872,7 +873,52 @@ static int test_verified_prefix_and_tts_kv_isolation() {
     return 0;
 }
 
+static int test_parallel_init_coordinator() {
+    // Each run owns three partial resources. Their owners outlive the coordinator,
+    // just like the unpublished session in omni_init.
+    for (const int failed_lane : {-1, -1, 0, -1, 1, -1, 2, -1}) {
+        const auto caller = std::this_thread::get_id();
+        std::mutex mutex;
+        std::condition_variable ready;
+        int arrived = 0;
+        std::array<std::thread::id, 3> ids;
+        std::array<bool, 3> finished{};
+        std::array<std::unique_ptr<int>, 3> resources;
+        std::array<omni_init_lane, 3> lanes;
+        for (size_t lane = 0; lane < lanes.size(); ++lane) {
+            lanes[lane] = [&, lane] {
+                resources[lane] = std::make_unique<int>(static_cast<int>(lane));
+                ids[lane] = std::this_thread::get_id();
+                {
+                    std::unique_lock<std::mutex> lock(mutex);
+                    ++arrived;
+                    ready.notify_all();
+                    // A serial implementation cannot cross this barrier.
+                    if (!ready.wait_for(lock, std::chrono::seconds(5), [&] { return arrived == 3; })) {
+                        return false;
+                    }
+                }
+                finished[lane] = true;
+                if (static_cast<int>(lane) == failed_lane) {
+                    if (lane == 1) {
+                        throw std::runtime_error("injected Vulkan lane failure");
+                    }
+                    return false;
+                }
+                return true;
+            };
+        }
+        CHECK(omni_run_parallel_init(lanes) == (failed_lane < 0));
+        CHECK(ids[0] == caller && ids[1] != caller && ids[2] != caller && ids[1] != ids[2]);
+        for (size_t lane = 0; lane < lanes.size(); ++lane) {
+            CHECK(finished[lane] && resources[lane] && *resources[lane] == static_cast<int>(lane));
+        }
+    }
+    return 0;
+}
+
 int main() {
+    if (test_parallel_init_coordinator() != 0) return 1;
     if (test_verified_prefix_and_tts_kv_isolation() != 0) return 1;
     if (test_audition_pool2d_parity() != 0) return 1;
     if (test_speech_cancellation_is_session_local() != 0) return 1;

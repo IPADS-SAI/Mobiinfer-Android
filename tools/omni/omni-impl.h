@@ -5,6 +5,7 @@
 #include "vision.h"
 #include "audition.h"
 
+#include <atomic>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -156,12 +157,15 @@ static void omni_log_callback_default(enum ggml_log_level level, const char * te
 }
 
 struct omni_logger_state {
-    ggml_log_level verbosity_thold;
+    std::atomic<ggml_log_level> verbosity_thold;
     ggml_log_callback log_callback;
     void * log_callback_user_data;
 };
 
-extern struct omni_logger_state g_omni_logger_state;
+#ifndef OMNI_LOGGER_STATE
+#define OMNI_LOGGER_STATE g_omni_logger_state
+#endif
+extern struct omni_logger_state OMNI_LOGGER_STATE;
 
 static void omni_log_internal_v(enum ggml_log_level level, const char * format, va_list args) {
     if (format == NULL) {
@@ -172,12 +176,12 @@ static void omni_log_internal_v(enum ggml_log_level level, const char * format, 
     char buffer[128];
     int len = vsnprintf(buffer, 128, format, args);
     if (len < 128) {
-        g_omni_logger_state.log_callback(level, buffer, g_omni_logger_state.log_callback_user_data);
+        OMNI_LOGGER_STATE.log_callback(level, buffer, OMNI_LOGGER_STATE.log_callback_user_data);
     } else {
         char * buffer2 = (char *) calloc(len + 1, sizeof(char));
         vsnprintf(buffer2, len + 1, format, args_copy);
         buffer2[len] = 0;
-        g_omni_logger_state.log_callback(level, buffer2, g_omni_logger_state.log_callback_user_data);
+        OMNI_LOGGER_STATE.log_callback(level, buffer2, OMNI_LOGGER_STATE.log_callback_user_data);
         free(buffer2);
     }
     va_end(args_copy);
@@ -192,7 +196,7 @@ static void omni_log_internal(enum ggml_log_level level, const char * format, ..
 
 #define LOG_TMPL(level, ...) \
     do { \
-        if ((level) >= g_omni_logger_state.verbosity_thold) { \
+        if ((level) >= OMNI_LOGGER_STATE.verbosity_thold.load(std::memory_order_relaxed)) { \
             omni_log_internal((level), __VA_ARGS__); \
         } \
     } while (0)

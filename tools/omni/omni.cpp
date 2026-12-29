@@ -2438,17 +2438,16 @@ static std::mt19937* get_sampler_rng(struct common_sampler * smpl) {
 // forward(x): relu(linear1(x)) -> linear2
 // ==============================================================================
 bool projector_init(projector_model & model, const std::string & fname, bool use_cuda) {
-    struct ggml_context * ctx_meta = nullptr;
+    ggml_context * ctx_meta_raw = nullptr;
     struct gguf_init_params params = {
         /*.no_alloc = */ true,
-        /*.ctx      = */ &ctx_meta,
+        /*.ctx      = */ &ctx_meta_raw,
     };
 
-    struct gguf_context * ctx_gguf = gguf_init_from_file(fname.c_str(), params);
+    const gguf_context_ptr ctx_gguf(gguf_init_from_file(fname.c_str(), params));
+    const ggml_context_ptr ctx_meta(ctx_meta_raw);
     if (!ctx_gguf || !ctx_meta) {
         LOG_ERR("Projector: failed to open '%s'\n", fname.c_str());
-        if (ctx_gguf) gguf_free(ctx_gguf);
-        if (ctx_meta) ggml_free(ctx_meta);
         return false;
     }
 
@@ -2468,14 +2467,12 @@ bool projector_init(projector_model & model, const std::string & fname, bool use
 
     if (!model.backend) {
         LOG_ERR("Projector: failed to init backend\n");
-        ggml_free(ctx_meta);
-        gguf_free(ctx_gguf);
         return false;
     }
 
     model.buf_type = ggml_backend_get_default_buffer_type(model.backend);
 
-    const int64_t n_tensors = gguf_get_n_tensors(ctx_gguf);
+    const int64_t n_tensors = gguf_get_n_tensors(ctx_gguf.get());
 
     size_t ctx_size = ggml_tensor_overhead() * 8;
     struct ggml_init_params ctx_params = {
@@ -2495,9 +2492,9 @@ bool projector_init(projector_model & model, const std::string & fname, bool use
 
     std::vector<std::pair<int64_t, struct ggml_tensor *>> matched_tensors;
     for (int64_t i = 0; i < n_tensors; i++) {
-        const char * name = gguf_get_tensor_name(ctx_gguf, i);
-        enum ggml_type type = gguf_get_tensor_type(ctx_gguf, i);
-        struct ggml_tensor * meta_t = ggml_get_tensor(ctx_meta, name);
+        const char * name = gguf_get_tensor_name(ctx_gguf.get(), i);
+        enum ggml_type type = gguf_get_tensor_type(ctx_gguf.get(), i);
+        struct ggml_tensor * meta_t = ggml_get_tensor(ctx_meta.get(), name);
         if (!meta_t) continue;
 
         struct ggml_tensor * tensor = nullptr;
@@ -2530,8 +2527,6 @@ bool projector_init(projector_model & model, const std::string & fname, bool use
     if (!model.layer.linear1_weight || !model.layer.linear1_bias ||
         !model.layer.linear2_weight || !model.layer.linear2_bias) {
         LOG_ERR("Projector: missing required linear1/linear2 tensors in '%s'\n", fname.c_str());
-        ggml_free(ctx_meta);
-        gguf_free(ctx_gguf);
         projector_free(model);
         return false;
     }
@@ -2539,17 +2534,13 @@ bool projector_init(projector_model & model, const std::string & fname, bool use
     model.buf_w = ggml_backend_alloc_ctx_tensors(model.ctx_w, model.backend);
     if (!model.buf_w) {
         LOG_ERR("Projector: failed to allocate backend buffer\n");
-        ggml_free(ctx_meta);
-        gguf_free(ctx_gguf);
         projector_free(model);
         return false;
     }
 
-    FILE * f = fopen(fname.c_str(), "rb");
+    const std::unique_ptr<FILE, decltype(&fclose)> f(fopen(fname.c_str(), "rb"), fclose);
     if (!f) {
         LOG_ERR("Projector: failed to open file for reading\n");
-        ggml_free(ctx_meta);
-        gguf_free(ctx_gguf);
         projector_free(model);
         return false;
     }
@@ -2557,30 +2548,21 @@ bool projector_init(projector_model & model, const std::string & fname, bool use
     for (const auto & item : matched_tensors) {
         const int64_t i = item.first;
         struct ggml_tensor * tensor = item.second;
-        const char * name = gguf_get_tensor_name(ctx_gguf, i);
+        const char * name = gguf_get_tensor_name(ctx_gguf.get(), i);
 
-        size_t offset = gguf_get_data_offset(ctx_gguf) + gguf_get_tensor_offset(ctx_gguf, i);
-        fseek(f, (long) offset, SEEK_SET);
+        size_t offset = gguf_get_data_offset(ctx_gguf.get()) + gguf_get_tensor_offset(ctx_gguf.get(), i);
+        fseek(f.get(), (long) offset, SEEK_SET);
 
         size_t tensor_size = ggml_nbytes(tensor);
-        void * data = malloc(tensor_size);
-        if (!data || fread(data, 1, tensor_size, f) != tensor_size) {
+        const std::unique_ptr<void, decltype(&free)> data(malloc(tensor_size), free);
+        if (!data || fread(data.get(), 1, tensor_size, f.get()) != tensor_size) {
             LOG_ERR("Projector: failed to read tensor %s\n", name);
-            free(data);
-            fclose(f);
-            ggml_free(ctx_meta);
-            gguf_free(ctx_gguf);
             projector_free(model);
             return false;
         }
 
-        ggml_backend_tensor_set(tensor, data, 0, tensor_size);
-        free(data);
+        ggml_backend_tensor_set(tensor, data.get(), 0, tensor_size);
     }
-
-    fclose(f);
-    ggml_free(ctx_meta);
-    gguf_free(ctx_gguf);
 
     model.initialized = true;
     LOG_INF("Projector: initialized from '%s' (in_dim=%d, out_dim=%d)\n",
@@ -2697,7 +2679,8 @@ static void tts_weights_free(struct omni_context * ctx_omni) {
 }
 
 // Load TTS weights from GGUF file.
-bool load_tts_weights_from_gguf(struct omni_context * ctx_omni, const char * tts_model_path) {
+static bool load_tts_weights(
+        omni_context * ctx_omni, const char * tts_model_path, const std::shared_future<int> * target_width) {
     std::unique_ptr<FILE, decltype(&fclose)> file(ggml_fopen(tts_model_path, "rb"), fclose);
     if (!file) {
         LOG_ERR("TTS: failed to open GGUF file: %s\n", tts_model_path);
@@ -3019,7 +3002,10 @@ bool load_tts_weights_from_gguf(struct omni_context * ctx_omni, const char * tts
         }
     }
     if (proj_in_dim <= 0) {
-        proj_in_dim = (ctx_omni->llm_n_embd > 0) ? (int64_t) ctx_omni->llm_n_embd : 4096;
+        // Bundles normally supply the dimension in GGUF metadata or in the
+        // projector weights. Wait for the target only for legacy sidecars.
+        const int width = target_width ? target_width->get() : ctx_omni->llm_n_embd;
+        proj_in_dim = width > 0 ? width : 4096;
     }
 
     int64_t expected_shapes_pytorch[][2] = {
@@ -3107,6 +3093,10 @@ bool load_tts_weights_from_gguf(struct omni_context * ctx_omni, const char * tts
 
     weights.release();
     return true;
+}
+
+bool load_tts_weights_from_gguf(omni_context * ctx_omni, const char * tts_model_path) {
+    return load_tts_weights(ctx_omni, tts_model_path, nullptr);
 }
 
 bool tts_text_embedding_lookup(const struct omni_context * ctx_omni, llama_token token_id, float * embedding_out, int tts_n_embd) {
@@ -5076,147 +5066,127 @@ llama_context_params omni_tts_context_params(llama_context_params params) {
     return params;
 }
 
+static void omni_free_draft(omni_context * ctx_omni) {
+    // Free speculative decoding state and draft model BEFORE freeing target ctx_llama / model
+    if (ctx_omni->ctx_spec) {
+        common_speculative_free(ctx_omni->ctx_spec);
+        ctx_omni->ctx_spec = nullptr;
+    }
+    if (ctx_omni->owns_dft) {
+        if (ctx_omni->ctx_dft) {
+            llama_free(ctx_omni->ctx_dft);
+            ctx_omni->ctx_dft = nullptr;
+        }
+        if (ctx_omni->model_dft) {
+            llama_model_free(ctx_omni->model_dft);
+            ctx_omni->model_dft = nullptr;
+        }
+        ctx_omni->owns_dft = false;
+    }
+}
+
 bool omni_parallel_init_enabled() {
     const char * value = std::getenv("OMNI_PARALLEL_INIT");
-    return value && std::strcmp(value, "1") == 0;
+    return value == nullptr || std::strcmp(value, "1") == 0;
+}
+
+bool omni_run_parallel_init(const std::array<omni_init_lane, 3> & lanes) {
+    // The guard also joins Lane B if creating the Lane C thread fails.
+    struct workers {
+        std::thread vulkan;
+        std::thread cpu;
+
+        ~workers() {
+            if (vulkan.joinable()) {
+                vulkan.join();
+            }
+            if (cpu.joinable()) {
+                cpu.join();
+            }
+        }
+    };
+
+    std::array<bool, 3> success{};
+    const auto run = [&](size_t lane) {
+        try {
+            success[lane] = lanes[lane]();
+        } catch (const std::exception & e) {
+            LOG_ERR("omni_init: lane %zu failed: %s\n", lane, e.what());
+        } catch (...) {
+            LOG_ERR("omni_init: lane %zu failed with an unknown exception\n", lane);
+        }
+    };
+
+    try {
+        workers threads;
+        threads.vulkan = std::thread(run, 1);
+        threads.cpu = std::thread(run, 2);
+        run(0);
+    } catch (const std::system_error & e) {
+        LOG_ERR("omni_init: could not start init workers: %s\n", e.what());
+        return false;
+    }
+    return success[0] && success[1] && success[2];
+}
+
+static bool omni_has_only_device(const std::vector<ggml_backend_dev_t> & devices, ggml_backend_dev_t device) {
+    return devices.size() == 2 && devices[0] == device && devices[1] == nullptr;
+}
+
+static std::optional<std::string> omni_init_env(const char * name) {
+    if (const char * value = std::getenv(name)) {
+        return std::string(value);
+    }
+    return std::nullopt;
 }
 
 struct omni_context * omni_init(struct common_params * params, int media_type, bool use_tts, std::string tts_bin_dir,
                                 int tts_gpu_layers, const std::string & token2wav_device, bool duplex_mode,
                                 llama_model * existing_model, llama_context * existing_ctx,
-                                const std::string & base_output_dir, bool audio_use_gpu) {
+                                const std::string & base_output_dir, bool audio_use_gpu) try {
     using clock = std::chrono::steady_clock;
     const auto started = clock::now();
     const auto elapsed_ms = [](clock::time_point since) {
         return std::chrono::duration<double, std::milli>(clock::now() - since).count();
     };
 
+    // Serialize session startups, including registry changes and Vulkan fallback.
+    static std::mutex init_mtx;
+    const std::lock_guard<std::mutex> init_lock(init_mtx);
     print_with_timestamp("=== omni_init start\n");
-    if (omni_parallel_init_enabled()) {
-        LOG_WRN("OMNI_PARALLEL_INIT requested, using serial init with the current encoder loaders\n");
+    const bool want_parallel = omni_parallel_init_enabled();
+    if (use_tts) {
+        omni::flow::token2wav_load_backends();
     }
     llama_backend_init();
     llama_numa_init(params->numa);
-    const double bootstrap_ms = elapsed_ms(started);
+    // Initialize CPU tables, feature detection and KMP_BLOCKTIME through the
+    // selected CPU backend, including builds with dynamically loaded backends.
+    const ggml_backend_ptr cpu_bootstrap(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr));
+    if (!cpu_bootstrap) {
+        LOG_ERR("omni_init: CPU backend initialization failed\n");
+        return nullptr;
+    }
 
-    auto ctx_omni = new omni_context();
+    const auto vision_override = omni_init_env("Omni_BACKEND_DEVICE").value_or("");
+    const auto audition_override = omni_init_env("MTMD_BACKEND_DEVICE").value_or("");
+    const auto vision_htp = omni_init_env("OMNI_VISION_ALLOW_HTP");
+    const auto prompt_cache = omni_init_env("OMNI_T2W_PROMPT_CACHE");
+    const auto vocoder_device = omni_init_env("OMNI_VOC_DEVICE");
+    const auto python_gpu = omni_init_env("PYTHON_T2W_GPU");
+    const auto cuda_visible = omni_init_env("CUDA_VISIBLE_DEVICES");
+
+    // Each lane fills only its own resource slots. Keep them private until the
+    // join, then assemble the session. omni_free handles rollback in dependency order.
+    auto pending = std::unique_ptr<omni_context, decltype(&omni_free)>(new omni_context(), omni_free);
+    auto * ctx_omni = pending.get();
+    ctx_omni->use_tts = use_tts;
 #ifdef __ANDROID__
     std::string perf_prompt_cache = "none", perf_vocoder = "none";
     const char * perf_t2m_request = "none";
     const char * perf_vocoder_request = "none";
     int perf_nt = 0;
 #endif
-
-    ctx_omni->params = params;
-    ctx_omni->media_type = media_type;
-    ctx_omni->use_tts = use_tts;
-    ctx_omni->duplex_mode = duplex_mode;
-    ctx_omni->base_output_dir = base_output_dir;  // 🔧 [多实例支持] 设置可配置的输出目录
-    print_with_timestamp("media_type = %d, duplex_mode = %d, base_output_dir = %s\n", media_type, duplex_mode, base_output_dir.c_str());
-    // 🔧 [对齐 Python MiniCPM-o-4_5-latest] prompt 格式
-    // Python default_tts_chat_template:
-    //   {% for message in messages %}{{'<|im_start|>' + message['role'] + '\n' + message['content'] + '<|im_end|>' + '\n'}}{% endfor %}
-    //   {% if add_generation_prompt %}{{ '<|im_start|>assistant\n' + think_str + '<|tts_bos|>' }}{% endif %}
-    // 
-    // Python audio_assistant 模式的 system prompt:
-    //   vc_prompt_prefix = "模仿音频样本的音色并生成新的内容。"
-    //   vc_prompt_suffix = "你的任务是用这种声音模式来当一个助手。请认真、高质量地回复用户的问题。请用高自然度的方式和用户聊天。你是由面壁智能开发的人工智能助手：面壁小钢炮。"
-    //   sys_msgs = {"role": "system", "content": [vc_prompt_prefix, ref_audio, vc_prompt_suffix]}
-    // 
-    // 完整格式 (audio_assistant 模式):
-    //   <|im_start|>system
-    //   模仿音频样本的音色并生成新的内容。
-    //   <|audio_start|>[ref_audio_embed]<|audio_end|>你的任务是用这种声音模式来当一个助手。...
-    //   <|im_end|>
-    //   <|im_start|>user
-    //   <|audio_start|>[user_audio_embed]<|audio_end|>
-    //   <|im_end|>
-    //   <|im_start|>assistant
-    //   <think>
-    //   
-    //   </think>
-    //   
-    //   <|tts_bos|>
-    // 
-    // 注意: voice_clone_prompt 是 system prompt 的 prefix，assistant_prompt 是 system prompt 的 suffix
-    //       stream_decode 会添加实际的 assistant generation prompt
-    if (duplex_mode) {
-        // 🔧 [与 Python 对齐] Audio 双工模式：嵌入参考音频
-        // 双工模式不需要 <|im_start|>user\n，用 <unit> 标记用户输入
-        ctx_omni->audio_voice_clone_prompt = "<|im_start|>system\nStreaming Duplex Conversation! You are a helpful assistant.\n<|audio_start|>";
-        ctx_omni->audio_assistant_prompt = "<|audio_end|><|im_end|>\n";
-        
-        // 🔧 [修复] Omni 双工模式：也需要嵌入参考音频，格式与 Audio 双工相同
-        ctx_omni->omni_voice_clone_prompt = "<|im_start|>system\nStreaming Duplex Conversation! You are a helpful assistant.\n<|audio_start|>";
-        ctx_omni->omni_assistant_prompt = "<|audio_end|><|im_end|>\n";
-    } else {
-        // 🔧 [与 Python 对齐] 非双工模式 Audio 格式 (audio_assistant 模式)
-        // 格式: <|im_start|>system\n...<|im_end|>\n<|im_start|>user\n
-        // 🔧 [整合] 在 sys prompt 末尾直接添加 <|im_start|>user\n，不再在 stream_prefill 里动态添加
-        // 这样更稳妥，不依赖 Python 端的 counter 重置
-        ctx_omni->audio_voice_clone_prompt = "<|im_start|>system\n模仿音频样本的音色并生成新的内容。\n<|audio_start|>";
-        ctx_omni->audio_assistant_prompt = "<|audio_end|>你的任务是用这种声音模式来当一个助手。请认真、高质量地回复用户的问题。请用高自然度的方式和用户聊天。你是由面壁智能开发的人工智能助手：面壁小钢炮。<|im_end|>\n<|im_start|>user\n";
-        
-        // Omni 模式（非双工）：与 Audio 模式类似，末尾也添加 <|im_start|>user\n
-        ctx_omni->omni_voice_clone_prompt = "<|im_start|>system\n模仿音频样本的音色并生成新的内容。\n<|audio_start|>";
-        ctx_omni->omni_assistant_prompt = "<|audio_end|>你的任务是用这种声音模式来当一个助手。请认真、高质量地回复用户的问题。请用高自然度的方式和用户聊天。<|im_end|>\n<|im_start|>user\n";
-    }
-
-    auto stage_started = clock::now();
-    llama_model * model = nullptr;
-    llama_context * ctx_llama = nullptr;
-    
-    // 支持模型复用（单工模式常用）
-    if (existing_model != nullptr && existing_ctx != nullptr) {
-        print_with_timestamp("=== omni_init: reusing existing LLM model and context\n");
-        model = existing_model;
-        ctx_llama = existing_ctx;
-        ctx_omni->owns_model = false;  // 不拥有模型，omni_free 时不释放
-        
-        // 🔧 [模式切换修复] 清理 LLM 的 KV cache，避免位置冲突
-        // 当从一个模式切换到另一个模式时，需要清理旧的 KV cache
-        //
-        // NOTE: 这里过去用的是 llama_memory_seq_rm(mem, 0, 0, -1)。
-        // 在新版 llama.cpp (upstream sync 之后) 里, llama_kv_cache::seq_rm 加了
-        //   GGML_ASSERT(seq_id == -1 || (size_t) seq_id < seq_to_stream.size())
-        // 在 ISWA / hybrid 组合里部分内部 kv 的 seq_to_stream 尚未覆盖 seq_id=0 时会 abort，
-        // 导致 llama-server.exe 直接 crash(退出码 3)。
-        // 模式切换语义上我们只是想把 LLM KV cache 全部重置，改用官方
-        // llama_memory_clear 更安全 —— 它按 n_stream 遍历重置 cells/heads，
-        // 不依赖 seq_to_stream 的状态。
-        llama_memory_t mem = llama_get_memory(ctx_llama);
-        if (mem) {
-            llama_memory_clear(mem, /*data=*/true);
-            print_with_timestamp("=== omni_init: cleared LLM KV cache for mode switch\n");
-        }
-    } else {
-        // 加载新模型
-        print_with_timestamp("=== omni_init: loading new LLM model\n");
-        model = llama_init(params, params->model.path);
-        if (model == NULL) {
-            delete ctx_omni;
-            return NULL;
-        }
-        llama_context_params ctx_params = common_context_params_to_llama(*params);
-        ctx_params.n_ctx                = params->n_ctx;
-        
-        ctx_llama = llama_new_context_with_model(model, ctx_params);
-        if (ctx_llama == NULL) {
-            LOG_ERR("%s: error: failed to create the llama_context\n" , __func__);
-            llama_free_model(model);
-            delete ctx_omni;
-            return NULL;
-        }
-        ctx_omni->owns_model = true;  // 拥有模型，omni_free 时需要释放
-    }
-    
-    struct common_sampler * sampler = common_sampler_init(model, params->sampling);
-    ctx_omni->ctx_llama = ctx_llama;
-    ctx_omni->model = model;
-    ctx_omni->ctx_sampler = sampler;
-    ctx_omni->llm_n_embd = llama_model_n_embd(model);
-
-    double lane_htp_ms = elapsed_ms(stage_started);
 
     auto file_exists_local = [](const std::string & p) -> bool {
         if (p.empty()) return false;
@@ -5321,220 +5291,21 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
         params->tts_model = first_existing_local(tts_cands);
     }
 
-    stage_started = clock::now();
-    if (use_tts && !params->tts_model.empty()) {
-        print_with_timestamp("=== omni_init: loading TTS model\n");
-        // 使用TTS专用的模型加载函数，支持独立的GPU层数设置
-        // tts_gpu_layers 从 omni_init 参数传入，-1 表示使用与LLM相同的设置
-        print_with_timestamp("TTS model: loading with n_gpu_layers=%d\n", tts_gpu_layers);
-        llama_model * tts_model = llama_init_tts(params, params->tts_model, tts_gpu_layers);
-        if (tts_model == NULL) {
-            LOG_ERR("%s: error: failed to init TTS model from %s\n", __func__, params->tts_model.c_str());
-            if (ctx_omni->owns_model) {
-                llama_free(ctx_llama);
-                llama_free_model(model);
-            }
-            common_sampler_free(sampler);
-            delete ctx_omni;
-            return NULL;
-        }
-        
-        auto tts_ctx_params = omni_tts_context_params(common_context_params_to_llama(*params));
-        tts_ctx_params.n_ctx = params->n_ctx;
-
-        llama_context * ctx_tts_llama = llama_new_context_with_model(tts_model, tts_ctx_params);
-        if (ctx_tts_llama == NULL) {
-            LOG_ERR("%s: error: failed to create the TTS llama_context\n", __func__);
-            llama_free_model(tts_model);
-            // 清理已分配的资源
-            if (ctx_omni->owns_model) {
-                llama_free(ctx_llama);
-                llama_free_model(model);
-            }
-            common_sampler_free(sampler);
-            delete ctx_omni;
-            return NULL;
-        }
-        
-        // 创建 TTS 的采样器
-        // 🔧 TTS流式采样参数 - 与 Python ras_sampling 对齐：
-        // Python TTSSamplingParams 默认 temperature=0.8 (modeling_minicpmo.py line 75)
-        common_params_sampling tts_sampling = params->sampling;
-        tts_sampling.temp = ctx_omni->tts_temperature;  // [与 Python 对齐] TTSSamplingParams.temperature
-        tts_sampling.top_p = 0.85f;  // 🔧 [与 Python 对齐] TTSSamplingParams.top_p=0.85             // 🔧 [与 Python streaming 对齐] top_p=0.8
-        tts_sampling.top_k = 25;               // top_k = 25 (ras_sampling 参数)
-        tts_sampling.penalty_repeat = 1.05f;   // repetition_penalty = 1.05
-        tts_sampling.min_p = 0.01f;            // min_p = 0.01
-        // Python: CustomRepetitionPenaltyLogitsProcessorRepeat(repetition_penalty, num_code, 16)
-        tts_sampling.penalty_last_n = 16;      // past_window = 16 (与Python对齐)
-        struct common_sampler * tts_sampler = common_sampler_init(tts_model, tts_sampling);
-        print_with_timestamp("TTS sampler: temp=%.2f, top_p=%.2f, top_k=%d, rep_penalty=%.2f\n",
-                            tts_sampling.temp, tts_sampling.top_p, tts_sampling.top_k, tts_sampling.penalty_repeat);
-        
-        ctx_omni->model_tts = tts_model;
-        ctx_omni->ctx_tts_llama = ctx_tts_llama;
-        ctx_omni->ctx_tts_sampler = tts_sampler;
-        
-        // Load TTS weights from GGUF file
-        print_with_timestamp("TTS: loading weights from GGUF (emb_code, emb_text, projector_semantic, head_code)...\n");
-        if (!load_tts_weights_from_gguf(ctx_omni, params->tts_model.c_str())) {
-            LOG_ERR("%s: error: failed to load TTS weights from %s\n", __func__, params->tts_model.c_str());
-            llama_free(ctx_tts_llama);
-            llama_free_model(tts_model);
-            common_sampler_free(tts_sampler);
-            if (ctx_omni->owns_model) {
-                llama_free(ctx_llama);
-                llama_free_model(model);
-            }
-            common_sampler_free(sampler);
-            delete ctx_omni;
-            return NULL;
-        }
-        print_with_timestamp("TTS: weights loaded successfully\n");
-        
-        // Load Projector Semantic from GGUF file (auto-discover o5.5 -> generic -> o4.5 -> embedded in TTS GGUF)
-        std::string projector_path = first_existing_local({
-            tts_bin_dir + "/projector.gguf",
-            tts_bin_dir + "/MiniCPM-o-5-projector-F16.gguf",
-            tts_bin_dir + "/MiniCPM-o-4_5-projector-F16.gguf",
-            params->tts_model,
-        });
-        print_with_timestamp("Projector: loading from %s\n", projector_path.c_str());
-        if (projector_init(ctx_omni->projector, projector_path, true)) {
-            print_with_timestamp("Projector: loaded successfully (in_dim=%d, out_dim=%d)\n",
-                                 ctx_omni->projector.hparams.in_dim, ctx_omni->projector.hparams.out_dim);
-        } else {
-            print_with_timestamp("Projector: failed to load, will use fallback implementation\n");
-        }
-    }
-
-    const double lane_cpu_tts_ms = elapsed_ms(stage_started);
-
-    ctx_omni->omni_emb.resize((size_t)(64 + 10 + 1) * (size_t) ctx_omni->llm_n_embd);
-    ctx_omni->audio_emb.resize((size_t)(10 + 1) * (size_t) ctx_omni->llm_n_embd);
-    stage_started = clock::now();
-    print_with_timestamp("=== omni_init: loading APM model\n");
-    if (params->apm_model.empty()) {
-        LOG_ERR("%s: error: apm_model path is empty\n", __func__);
-        if (ctx_omni->use_tts) {
-            if (ctx_omni->ctx_tts_llama) llama_free(ctx_omni->ctx_tts_llama);
-            if (ctx_omni->model_tts) llama_free_model(ctx_omni->model_tts);
-            if (ctx_omni->ctx_tts_sampler) common_sampler_free(ctx_omni->ctx_tts_sampler);
-            if (ctx_omni->projector.initialized) projector_free(ctx_omni->projector);
-            tts_weights_free(ctx_omni);
-        }
-        if (ctx_omni->owns_model) {
-            llama_free(ctx_llama);
-            llama_free_model(model);
-        }
-        common_sampler_free(sampler);
-        delete ctx_omni;
-        return NULL;
-    }
-    ctx_omni->audio_use_gpu = audio_use_gpu;
-    ctx_omni->ctx_audio = audition_init(params->apm_model.c_str(), audition_context_params{audio_use_gpu, GGML_LOG_LEVEL_INFO});
-    print_with_timestamp("APM: init from %s\n", params->apm_model.c_str());
-    if (ctx_omni->ctx_audio == nullptr) {
-        LOG_ERR("%s: error: failed to init audition model from %s\n", __func__, params->apm_model.c_str());
-        // 清理 TTS 模型资源（如果已加载）
-        if (ctx_omni->use_tts) {
-            if (ctx_omni->ctx_tts_llama) llama_free(ctx_omni->ctx_tts_llama);
-            if (ctx_omni->model_tts) llama_free_model(ctx_omni->model_tts);
-            if (ctx_omni->ctx_tts_sampler) common_sampler_free(ctx_omni->ctx_tts_sampler);
-            if (ctx_omni->projector.initialized) projector_free(ctx_omni->projector);
-            tts_weights_free(ctx_omni);
-        }
-        if (ctx_omni->owns_model) {
-            llama_free(ctx_llama);
-            llama_free_model(model);
-        }
-        common_sampler_free(sampler);
-        delete ctx_omni;
-        return NULL;
-    }
-
-    double lane_vk_ms = elapsed_ms(stage_started);
-
-    ctx_omni->n_past = 0;
-    
-    if (media_type == 2) {
-        LOG_INF("init vision....");
-        const std::string & vision_path_str = ctx_omni->params->vpm_model;
-        const char * vision_path = vision_path_str.c_str();
-        std::string vision_lower = vision_path_str;
-        std::transform(vision_lower.begin(), vision_lower.end(), vision_lower.begin(),
-                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        const bool is_pad4320_gguf = (vision_lower.find("pad4320") != std::string::npos);
-        const char * htp_vision_env = std::getenv("OMNI_VISION_ALLOW_HTP");
-        const bool htp_env_disabled = (htp_vision_env != nullptr && std::strcmp(htp_vision_env, "0") == 0);
-        const bool allow_htp_shared = is_pad4320_gguf && !htp_env_disabled && (ctx_omni->ctx_llama != nullptr);
-
-        vision_context_params vparams;
-        vparams.use_gpu           = true;
-        vparams.verbosity         = GGML_LOG_LEVEL_INFO;
-        vparams.coreml_model_path = nullptr;
-        vparams.allow_htp_shared  = allow_htp_shared;
-        vparams.compute_mtx       = allow_htp_shared ? &ctx_omni->llama_mtx : nullptr;
-
-        stage_started = clock::now();
-        bool used_shared_htp = allow_htp_shared;
-        auto * ctx_vision = vision_init(vision_path, vparams);
-        (allow_htp_shared ? lane_htp_ms : lane_vk_ms) += elapsed_ms(stage_started);
-        if (ctx_vision == nullptr && allow_htp_shared) {
-            LOG_WRN("%s: shared HTP vision_init failed (tight VMEM/rpcmem); retrying on non-HTP fallback\n",
-                    __func__);
-            used_shared_htp       = false;
-            vparams.allow_htp_shared = false;
-            vparams.compute_mtx      = nullptr;
-            stage_started = clock::now();
-            ctx_vision = vision_init(vision_path, vparams);
-            lane_vk_ms += elapsed_ms(stage_started);
-        }
-        ctx_omni->ctx_vision = ctx_vision;
-        if (ctx_vision && used_shared_htp) {
-            vision_set_compute_mutex(ctx_vision, &ctx_omni->llama_mtx);
-            print_with_timestamp("Vision: loaded pad4320 projector on %s (shared_htp=%d)\n",
-                                 vision_backend_name(ctx_vision), 1);
-        }
-
-        // 🔧 [batch encode 开关] 由 common_params 控制（默认关闭）
-        if (ctx_vision) {
-            vision_set_batch_encode(ctx_vision, ctx_omni->params->vpm_batch_encode);
-        }
-
-        // Set CoreML model path if available (for vision ANE acceleration)
-        // Note: .mlmodelc is a directory, not a file, so use stat instead of ifstream
-        if (ctx_vision && !ctx_omni->params->vision_coreml_model_path.empty()) {
-            struct stat coreml_stat;
-            if (stat(ctx_omni->params->vision_coreml_model_path.c_str(), &coreml_stat) == 0) {
-                vision_set_coreml_model_path(ctx_vision, ctx_omni->params->vision_coreml_model_path.c_str());
-                LOG_INF("Vision CoreML model path set to: %s\n", ctx_omni->params->vision_coreml_model_path.c_str());
-            } else {
-                LOG_WRN("Vision CoreML model path does not exist: %s, skipping ANE\n", ctx_omni->params->vision_coreml_model_path.c_str());
-            }
-        }
-    }
-    
-    ctx_omni->llm_thread_info = new LLMThreadInfo(1000);
-    if (ctx_omni->use_tts) {
-        LOG_INF("init tts....");
-        ctx_omni->tts_thread_info = new TTSThreadInfo(1);
-        ctx_omni->omni_output = new omni_output();
-        ctx_omni->tts_bin_dir = tts_bin_dir;
-        
-        // Initialize T2W thread info
-        LOG_INF("init t2w....");
-        ctx_omni->t2w_thread_info = new T2WThreadInfo(25);  // Queue size of 10 chunks
-        
-        stage_started = clock::now();
-        // Initialize C++ Token2Wav session
-        // Try to load token2wav GGUF models from {model_dir}/token2wav-gguf/
-        // Fallback to tools/omni/token2wav-gguf if not found
-        ctx_omni->token2wav_initialized = false;
-        
-        // 🔧 如果使用 Python Token2Wav，跳过 C++ 的初始化以节省显存
-        bool skip_cpp_token2wav = ctx_omni->use_python_token2wav;
-        
+    const std::string projector_path = use_tts ? first_existing_local({
+        tts_bin_dir + "/projector.gguf",
+        tts_bin_dir + "/MiniCPM-o-5-projector-F16.gguf",
+        tts_bin_dir + "/MiniCPM-o-4_5-projector-F16.gguf",
+        params->tts_model,
+    }) : std::string();
+    std::string encoder_gguf, flow_matching_gguf, flow_extra_gguf, vocoder_gguf, prompt_cache_gguf;
+    std::string dev_t2m_lower, coreml_model_path;
+    bool all_files_exist = false;
+    const auto has_prompt_file = [](const std::string & path) {
+        if (path.empty()) return false;
+        std::ifstream stream(path, std::ios::binary);
+        return stream.good() && stream.peek() != std::char_traits<char>::eof();
+    };
+    if (use_tts) {
         // Check if token2wav model files exist
         // 优先检查 HF 模型目录下的 token2wav-gguf (tts_bin_dir 的父目录或 bundle 根目录)
         // 目录结构: {model_dir}/token2wav-gguf/
@@ -5571,8 +5342,7 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
 
         // Device configuration - 使用 omni_init 传入的 token2wav_device 参数
         // 格式: "vulkan", "gpu", "gpu:0", "gpu:1", "cpu"
-        std::string device_token2mel = token2wav_device;
-        std::string dev_t2m_lower = device_token2mel;
+        dev_t2m_lower = token2wav_device;
         for (char & ch : dev_t2m_lower) {
             if (ch >= 'A' && ch <= 'Z') {
                 ch = static_cast<char>(ch - 'A' + 'a');
@@ -5581,12 +5351,12 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
         // In live full-duplex calls, prefer Q8_0 DiT/encoder weights even on Vulkan0:
         // verified 100.4% speed parity vs F16 (861 ms vs 832 ms / 1.0s chunk, -14.7% init time)
         // while saving ~250 MiB unified GPU RAM alongside 35B MoE + HTP0 ViT + APM.
-        const bool prefer_f16_t2m = !ctx_omni->duplex_mode && (
+        const bool prefer_f16_t2m = !duplex_mode && (
             (dev_t2m_lower.find("vulkan") != std::string::npos) ||
             (dev_t2m_lower.find("gpu")    != std::string::npos));
 
         const std::string & t2w_dir = ctx_omni->token2wav_model_dir;
-        std::string encoder_gguf = prefer_f16_t2m
+        encoder_gguf = prefer_f16_t2m
             ? first_existing_local({
                   t2w_dir + "/encoder-F16.gguf",
                   t2w_dir + "/encoder-Q8_0.gguf",
@@ -5597,7 +5367,7 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
                   t2w_dir + "/encoder.gguf",
                   t2w_dir + "/encoder-F16.gguf",
               });
-        std::string flow_matching_gguf = prefer_f16_t2m
+        flow_matching_gguf = prefer_f16_t2m
             ? first_existing_local({
                   t2w_dir + "/flow_matching-F16.gguf",
                   t2w_dir + "/flow_matching-Q8_0.gguf",
@@ -5608,22 +5378,16 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
                   t2w_dir + "/flow_matching.gguf",
                   t2w_dir + "/flow_matching-F16.gguf",
               });
-        std::string flow_extra_gguf = first_existing_local({
+        flow_extra_gguf = first_existing_local({
             t2w_dir + "/flow_extra-Q8_0.gguf",
             t2w_dir + "/flow_extra.gguf",
         });
-        std::string vocoder_gguf = first_existing_local({
+        vocoder_gguf = first_existing_local({
             t2w_dir + "/causal_hift-F16.gguf",
             t2w_dir + "/causal_hift.gguf",
             t2w_dir + "/hifigan2.gguf",
         });
-        const auto has_prompt_file = [](const std::string & path) {
-            if (path.empty()) return false;
-            std::ifstream stream(path, std::ios::binary);
-            return stream.good() && stream.peek() != std::char_traits<char>::eof();
-        };
-        std::string prompt_cache_gguf;
-        const char * env_prompt_cache = getenv("OMNI_T2W_PROMPT_CACHE");
+        const char * env_prompt_cache = prompt_cache ? prompt_cache->c_str() : nullptr;
         if (env_prompt_cache && env_prompt_cache[0] != '\0') {
             const std::string req_pc(env_prompt_cache);
             std::vector<std::string> env_pc_cands = { req_pc, t2w_dir + "/" + req_pc };
@@ -5668,20 +5432,281 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
                 }
             }
         }
-        
+
         // Check if all files exist
-        bool all_files_exist = true;
+        all_files_exist = true;
         std::vector<std::string> gguf_files = {encoder_gguf, flow_matching_gguf, flow_extra_gguf, vocoder_gguf};
         for (const auto& file : gguf_files) {
             std::ifstream f(file);
             if (!f.good()) {
                 all_files_exist = false;
                 break;
-            } else {
             }
         }
-        
-        if (all_files_exist && !skip_cpp_token2wav) {
+
+        // CoreML 后端选择：通过 params->token2wav_coreml_model_path 控制。
+        // - 空字符串（默认）：纯 GPU/GGUF 路径，不启用 CoreML。
+        // - "auto"：自动在 token2wav-gguf 目录查找 CoreML 模型。
+        // - 具体路径：使用指定 CoreML 模型。
+        if (!params->token2wav_coreml_model_path.empty()) {
+            if (params->token2wav_coreml_model_path == "auto") {
+                // 与 GGUF 文件同级目录下查找
+                std::string auto_pkg = ctx_omni->token2wav_model_dir + "/coreml_minicpmo45_t2w_dit.mlpackage";
+                std::ifstream probe(auto_pkg + "/Manifest.json");
+                if (probe.good()) {
+                    coreml_model_path = auto_pkg;
+                } else {
+                    // fallback: 尝试带完整文件名
+                    auto_pkg = ctx_omni->token2wav_model_dir + "/coreml_minicpmo45_t2w_dit_f16_chunk56_cache600.mlpackage";
+                    std::ifstream probe2(auto_pkg + "/Manifest.json");
+                    if (probe2.good()) {
+                        coreml_model_path = auto_pkg;
+                    } else {
+                        print_with_timestamp("Token2Wav: CoreML auto mode, but no CoreML model found in %s\n",
+                                             ctx_omni->token2wav_model_dir.c_str());
+                    }
+                }
+            } else {
+                coreml_model_path = params->token2wav_coreml_model_path;
+            }
+        }
+        if (!coreml_model_path.empty()) {
+            print_with_timestamp("Token2Wav: CoreML model = %s\n", coreml_model_path.c_str());
+        }
+    }
+
+    std::string vision_lower = params->vpm_model;
+    std::transform(vision_lower.begin(), vision_lower.end(), vision_lower.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    const bool allow_htp_vision = media_type == 2 && vision_lower.find("pad4320") != std::string::npos &&
+                                  vision_htp != "0";
+
+    auto speculative = params->speculative;
+    auto target_sampling = params->sampling;
+    const auto htp0 = ggml_backend_dev_by_name("HTP0");
+    const auto vulkan0 = ggml_backend_dev_by_name("Vulkan0");
+    const bool borrowed = existing_model && existing_ctx;
+    const auto model_on_htp0 = [&](const llama_model * loaded) {
+        return loaded && llama_model_n_devices(loaded) == 1 && llama_model_get_device(loaded, 0) == htp0;
+    };
+    const auto no_buffer_overrides = [](const auto & overrides) {
+        return overrides.empty() || overrides.front().pattern == nullptr;
+    };
+
+    // Explicit device lists avoid llama's automatic multi-GPU discovery.
+    const bool target_htp = borrowed
+        ? llama_get_model(existing_ctx) == existing_model && model_on_htp0(existing_model)
+        : params->n_gpu_layers != 0 && params->split_mode != LLAMA_SPLIT_MODE_TENSOR &&
+          omni_has_only_device(params->devices, htp0);
+    const bool draft_htp = speculative.draft.ctx_dft
+        ? model_on_htp0(llama_get_model(speculative.draft.ctx_dft))
+        : !speculative.has_dft() ||
+          (params->split_mode != LLAMA_SPLIT_MODE_TENSOR &&
+           omni_has_only_device(speculative.draft.devices, htp0) &&
+           no_buffer_overrides(speculative.draft.tensor_buft_overrides));
+
+    int tts_layers = tts_gpu_layers;
+#ifdef __ANDROID__
+    if (tts_layers < 0) {
+        tts_layers = 0;
+    }
+#endif
+    const bool cpu_tts = use_tts && (tts_layers == 0 || (tts_layers < 0 && params->n_gpu_layers == 0));
+    const bool vulkan_t2w = dev_t2m_lower == "vulkan" || dev_t2m_lower == "vulkan:0" ||
+                            dev_t2m_lower == "vulkan0" || dev_t2m_lower == "vk" || dev_t2m_lower == "vk:0";
+#ifdef GGML_USE_CUDA
+    const bool cpu_vocoder = vocoder_device == "cpu";
+#else
+    const bool cpu_vocoder = !vocoder_device || vocoder_device == "cpu";
+#endif
+    bool parallel = want_parallel && htp0 && vulkan0 && target_htp && draft_htp &&
+                    (!speculative.draft.ctx_tgt || speculative.draft.ctx_tgt == existing_ctx) &&
+                    no_buffer_overrides(params->tensor_buft_overrides) &&
+                    (media_type != 2 || (allow_htp_vision && (vision_override.empty() || vision_override == "HTP0"))) &&
+                    audio_use_gpu && (audition_override.empty() || audition_override == "Vulkan0") &&
+                    cpu_tts && vulkan_t2w && cpu_vocoder &&
+                    !params->load_progress_callback && !params->cb_eval &&
+                    params->vision_coreml_model_path.empty() && params->token2wav_coreml_model_path.empty() &&
+                    !ctx_omni->use_python_token2wav &&
+                    !ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_ACCEL);
+#ifdef _WIN32
+    // ggml_time_init writes the Windows clock frequency during model loads.
+    parallel = false;
+#endif
+    // Opening the first HTP session can update the DSP search-path environment.
+    // Retain a reference so the target, Vision and draft reuse that session.
+    const ggml_backend_ptr htp_session(parallel ? ggml_backend_dev_init(htp0, nullptr) : nullptr);
+    parallel = parallel && htp_session != nullptr;
+    const double bootstrap_ms = elapsed_ms(started);
+
+    double lane_htp_ms = 0.0;
+    double lane_vk_ms = 0.0;
+    double lane_cpu_tts_ms = 0.0;
+    const auto timed = [&](double & total, const auto & stage) {
+        const auto began = clock::now();
+        const bool ok = stage();
+        total += elapsed_ms(began);
+        return ok;
+    };
+
+    std::promise<int> target_width;
+    const auto target_width_ready = target_width.get_future().share();
+    const auto load_target_model = [&] {
+        if (borrowed) {
+            print_with_timestamp("=== omni_init: reusing existing LLM model and context\n");
+            ctx_omni->model = existing_model;
+            ctx_omni->ctx_llama = existing_ctx;
+            ctx_omni->owns_model = false;  // 不拥有模型，omni_free 时不释放
+
+            // 🔧 [模式切换修复] 清理 LLM 的 KV cache，避免位置冲突
+            // 当从一个模式切换到另一个模式时，需要清理旧的 KV cache
+            //
+            // NOTE: 这里过去用的是 llama_memory_seq_rm(mem, 0, 0, -1)。
+            // 在新版 llama.cpp (upstream sync 之后) 里, llama_kv_cache::seq_rm 加了
+            //   GGML_ASSERT(seq_id == -1 || (size_t) seq_id < seq_to_stream.size())
+            // 在 ISWA / hybrid 组合里部分内部 kv 的 seq_to_stream 尚未覆盖 seq_id=0 时会 abort，
+            // 导致 llama-server.exe 直接 crash(退出码 3)。
+            // 模式切换语义上我们只是想把 LLM KV cache 全部重置，改用官方
+            // llama_memory_clear 更安全 —— 它按 n_stream 遍历重置 cells/heads，
+            // 不依赖 seq_to_stream 的状态。
+            llama_memory_t mem = llama_get_memory(existing_ctx);
+            if (mem) {
+                llama_memory_clear(mem, /*data=*/true);
+                print_with_timestamp("=== omni_init: cleared LLM KV cache for mode switch\n");
+            }
+        } else {
+            // 加载新模型
+            print_with_timestamp("=== omni_init: loading new LLM model\n");
+            ctx_omni->model = llama_init(params, params->model.path);
+        }
+        return ctx_omni->model ? llama_model_n_embd(ctx_omni->model) : 0;
+    };
+    const auto init_target = [&] {
+        try {
+            ctx_omni->llm_n_embd = load_target_model();
+        } catch (...) {
+            target_width.set_value(0);
+            throw;
+        }
+        target_width.set_value(ctx_omni->llm_n_embd);
+        if (!ctx_omni->model) {
+            return false;
+        }
+        if (!borrowed) {
+            llama_context_params ctx_params = common_context_params_to_llama(*params);
+            ctx_params.n_ctx                = params->n_ctx;
+
+            ctx_omni->ctx_llama = llama_new_context_with_model(ctx_omni->model, ctx_params);
+            if (!ctx_omni->ctx_llama) {
+                LOG_ERR("%s: error: failed to create the llama_context\n" , __func__);
+                return false;
+            }
+            ctx_omni->owns_model = true;  // 拥有模型，omni_free 时需要释放
+        }
+
+        ctx_omni->ctx_sampler = common_sampler_init(ctx_omni->model, target_sampling);
+        return ctx_omni->ctx_sampler != nullptr;
+    };
+    const auto init_tts = [&] {
+        if (use_tts && !params->tts_model.empty()) {
+            print_with_timestamp("=== omni_init: loading TTS model\n");
+            // 使用TTS专用的模型加载函数，支持独立的GPU层数设置
+            // tts_gpu_layers 从 omni_init 参数传入，-1 表示使用与LLM相同的设置
+            print_with_timestamp("TTS model: loading with n_gpu_layers=%d\n", tts_layers);
+            ctx_omni->model_tts = llama_init_tts(params, params->tts_model, tts_layers);
+            if (!ctx_omni->model_tts) {
+                LOG_ERR("%s: error: failed to init TTS model from %s\n", __func__, params->tts_model.c_str());
+                return false;
+            }
+
+            auto tts_ctx_params = omni_tts_context_params(common_context_params_to_llama(*params));
+            tts_ctx_params.n_ctx = params->n_ctx;
+
+            ctx_omni->ctx_tts_llama = llama_new_context_with_model(ctx_omni->model_tts, tts_ctx_params);
+            if (!ctx_omni->ctx_tts_llama) {
+                LOG_ERR("%s: error: failed to create the TTS llama_context\n", __func__);
+                return false;
+            }
+
+            // 创建 TTS 的采样器
+            // 🔧 TTS流式采样参数 - 与 Python ras_sampling 对齐：
+            // Python TTSSamplingParams 默认 temperature=0.8 (modeling_minicpmo.py line 75)
+            common_params_sampling tts_sampling = parallel ? params->sampling : target_sampling;
+            tts_sampling.temp = ctx_omni->tts_temperature;  // [与 Python 对齐] TTSSamplingParams.temperature
+            tts_sampling.top_p = 0.85f;  // 🔧 [与 Python 对齐] TTSSamplingParams.top_p=0.85             // 🔧 [与 Python streaming 对齐] top_p=0.8
+            tts_sampling.top_k = 25;               // top_k = 25 (ras_sampling 参数)
+            tts_sampling.penalty_repeat = 1.05f;   // repetition_penalty = 1.05
+            tts_sampling.min_p = 0.01f;            // min_p = 0.01
+            // Python: CustomRepetitionPenaltyLogitsProcessorRepeat(repetition_penalty, num_code, 16)
+            tts_sampling.penalty_last_n = 16;      // past_window = 16 (与Python对齐)
+            ctx_omni->ctx_tts_sampler = common_sampler_init(ctx_omni->model_tts, tts_sampling);
+            if (!ctx_omni->ctx_tts_sampler) {
+                return false;
+            }
+            print_with_timestamp("TTS sampler: temp=%.2f, top_p=%.2f, top_k=%d, rep_penalty=%.2f\n",
+                                tts_sampling.temp, tts_sampling.top_p, tts_sampling.top_k, tts_sampling.penalty_repeat);
+
+
+            // Load TTS weights from GGUF file
+            print_with_timestamp("TTS: loading weights from GGUF (emb_code, emb_text, projector_semantic, head_code)...\n");
+            if (!load_tts_weights(ctx_omni, params->tts_model.c_str(), &target_width_ready)) {
+                LOG_ERR("%s: error: failed to load TTS weights from %s\n", __func__, params->tts_model.c_str());
+                return false;
+            }
+            print_with_timestamp("TTS: weights loaded successfully\n");
+
+            // Load Projector Semantic from GGUF file (auto-discover o5.5 -> generic -> o4.5 -> embedded in TTS GGUF)
+            print_with_timestamp("Projector: loading from %s\n", projector_path.c_str());
+            if (projector_init(ctx_omni->projector, projector_path, /*use_cuda=*/!parallel)) {
+                print_with_timestamp("Projector: loaded successfully (in_dim=%d, out_dim=%d)\n",
+                                     ctx_omni->projector.hparams.in_dim, ctx_omni->projector.hparams.out_dim);
+            } else {
+                print_with_timestamp("Projector: failed to load, will use fallback implementation\n");
+            }
+        }
+        return true;
+    };
+    const auto init_audition = [&] {
+        if (params->apm_model.empty()) {
+            LOG_ERR("omni_init: apm_model path is empty\n");
+            return false;
+        }
+        ctx_omni->ctx_audio = audition_init(params->apm_model.c_str(),
+                {audio_use_gpu, GGML_LOG_LEVEL_INFO, parallel ? vulkan0 : nullptr});
+        return ctx_omni->ctx_audio != nullptr;
+    };
+
+    const auto init_vision = [&](bool shared_htp, ggml_backend_dev_t pinned) {
+        vision_context_params vparams;
+        vparams.allow_htp_shared = shared_htp;
+        vparams.compute_mtx = shared_htp ? &ctx_omni->llama_mtx : nullptr;
+        vparams.init_device = pinned;
+
+        ctx_omni->ctx_vision = vision_init(params->vpm_model.c_str(), vparams);
+        if (ctx_omni->ctx_vision && shared_htp) {
+            print_with_timestamp("Vision: loaded pad4320 projector on %s (shared_htp=1)\n",
+                                 vision_backend_name(ctx_omni->ctx_vision));
+        }
+        return ctx_omni->ctx_vision != nullptr;
+    };
+    const auto fallback_vision = [&] {
+        LOG_WRN("omni_init: shared HTP Vision init failed, retrying on non-HTP fallback\n");
+        if (init_vision(false, parallel ? vulkan0 : nullptr) || !parallel) {
+            return true;
+        }
+        vision_context_params cpu_params;
+        cpu_params.use_gpu = false;
+        ctx_omni->ctx_vision = vision_init(params->vpm_model.c_str(), cpu_params);
+        return true; // Vision is optional when neither backend can load the sidecar.
+    };
+
+    const auto init_token2wav = [&] {
+        if (!use_tts) {
+            return true;
+        }
+        const std::string device_token2mel = parallel ? "Vulkan0" : token2wav_device;
+        const std::string & t2w_dir = ctx_omni->token2wav_model_dir;
+        if (all_files_exist && !ctx_omni->use_python_token2wav) {
             print_with_timestamp("Token2Wav: all model files found (enc=%s, fm=%s, extra=%s, voc=%s), initializing session...\n",
                                  encoder_gguf.c_str(), flow_matching_gguf.c_str(),
                                  flow_extra_gguf.c_str(), vocoder_gguf.c_str());
@@ -5692,7 +5717,7 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
             //   Metal (macOS): vocoder 强制用 CPU，因为 vocoder 有大量小操作，
             //     Metal kernel dispatch 开销累积后远慢于 CPU 直接计算
             //   可通过 OMNI_VOC_DEVICE 环境变量覆盖
-            const char * voc_dev_env = getenv("OMNI_VOC_DEVICE");
+            const char * voc_dev_env = vocoder_device ? vocoder_device->c_str() : nullptr;
             std::string device_vocoder;
             if (voc_dev_env) {
                 device_vocoder = voc_dev_env;
@@ -5706,7 +5731,7 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
                 print_with_timestamp("Token2Wav: non-CUDA backend, vocoder using CPU for better performance\n");
 #endif
             }
-            
+
             const int bundle_timesteps = (vocoder_gguf.find("causal_hift") != std::string::npos) ? 10 : 5;
 
             bool init_ok = false;
@@ -5717,37 +5742,6 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
             // 优先级: prompt_cache.gguf > prompt_bundle (实时计算 fallback)
             if (!prompt_cache_gguf.empty()) {
                 print_with_timestamp("Token2Wav: using prompt_cache from %s\n", prompt_cache_gguf.c_str());
-            }
-
-            // CoreML 后端选择：通过 params->token2wav_coreml_model_path 控制。
-            // - 空字符串（默认）：纯 GPU/GGUF 路径，不启用 CoreML。
-            // - "auto"：自动在 token2wav-gguf 目录查找 CoreML 模型。
-            // - 具体路径：使用指定 CoreML 模型。
-            std::string coreml_model_path;
-            if (!ctx_omni->params->token2wav_coreml_model_path.empty()) {
-                if (ctx_omni->params->token2wav_coreml_model_path == "auto") {
-                    // 与 GGUF 文件同级目录下查找
-                    std::string auto_pkg = ctx_omni->token2wav_model_dir + "/coreml_minicpmo45_t2w_dit.mlpackage";
-                    std::ifstream probe(auto_pkg + "/Manifest.json");
-                    if (probe.good()) {
-                        coreml_model_path = auto_pkg;
-                    } else {
-                        // fallback: 尝试带完整文件名
-                        auto_pkg = ctx_omni->token2wav_model_dir + "/coreml_minicpmo45_t2w_dit_f16_chunk56_cache600.mlpackage";
-                        std::ifstream probe2(auto_pkg + "/Manifest.json");
-                        if (probe2.good()) {
-                            coreml_model_path = auto_pkg;
-                        } else {
-                            print_with_timestamp("Token2Wav: CoreML auto mode, but no CoreML model found in %s\n",
-                                                 ctx_omni->token2wav_model_dir.c_str());
-                        }
-                    }
-                } else {
-                    coreml_model_path = ctx_omni->params->token2wav_coreml_model_path;
-                }
-            }
-            if (!coreml_model_path.empty()) {
-                print_with_timestamp("Token2Wav: CoreML model = %s\n", coreml_model_path.c_str());
             }
 
             if (!prompt_cache_gguf.empty()) {
@@ -5814,7 +5808,7 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
                             vocoder_gguf, "cpu", "cpu", bundle_timesteps, 1.0f);
                 }
             }
-            
+
             if (init_ok) {
 #ifdef __ANDROID__
                 perf_prompt_cache = loaded_cache ? omni_perf_filename(prompt_cache_gguf) : "none";
@@ -5838,8 +5832,248 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
         } else {
             print_with_timestamp("Token2Wav: model files not found in %s\n", ctx_omni->token2wav_model_dir.c_str());
         }
-        
-        lane_vk_ms += elapsed_ms(stage_started);
+
+        return true;
+    };
+    bool discard_spec = false;
+    const auto init_draft = [&] {
+        const bool has_explicit_spec_type = std::any_of(
+            speculative.types.begin(), speculative.types.end(),
+            [](enum common_speculative_type t) { return t != COMMON_SPECULATIVE_TYPE_NONE; });
+        if (!has_explicit_spec_type && speculative.draft.mparams.path.empty()) {
+            return true;
+        }
+
+        llama_memory_t tgt_mem = llama_get_memory(ctx_omni->ctx_llama);
+        const uint32_t tgt_rs_seq = llama_n_rs_seq(ctx_omni->ctx_llama);
+        if (tgt_rs_seq == 0 && !(tgt_mem && llama_memory_can_seq_rm_part(tgt_mem))) {
+            print_with_timestamp(
+                "omni_init: target context lacks partial seq_rm / RS rollback; speculative decoding disabled\n");
+            return true;
+        }
+        try {
+            if (speculative.has_dft() && speculative.draft.ctx_dft == nullptr) {
+                const auto & params_spec = speculative.draft;
+                print_with_timestamp("omni_init: loading speculative draft model '%s'\n",
+                                     params_spec.mparams.path.c_str());
+
+                common_params params_dft = *params;
+                params_dft.devices               = params_spec.devices;
+                params_dft.model                 = params_spec.mparams;
+                params_dft.n_gpu_layers          = params_spec.n_gpu_layers;
+                params_dft.cache_type_k          = params_spec.cache_type_k;
+                params_dft.cache_type_v          = params_spec.cache_type_v;
+                if (params_spec.cpuparams.n_threads > 0) {
+                    params_dft.cpuparams.n_threads       = params_spec.cpuparams.n_threads;
+                    params_dft.cpuparams_batch.n_threads = params_spec.cpuparams_batch.n_threads;
+                }
+                params_dft.tensor_buft_overrides = params_spec.tensor_buft_overrides;
+                params_dft.moe_experts.clear();
+                params_dft.moe_slot_bank = 0;
+                params_dft.moe_k_prefill = 0;
+                params_dft.moe_k_decode  = 0;
+                params_dft.moe_k_decode_cycle.clear();
+                params_dft.moe_k_decode_schedule.clear();
+
+                llama_model_params mparams_dft = common_model_params_to_llama(params_dft);
+                llama_model * model_dft = llama_model_load_from_file(
+                    params_dft.model.path.c_str(), mparams_dft);
+                if (model_dft == nullptr) {
+                    throw std::runtime_error("failed to load draft GGUF: " + params_dft.model.path);
+                }
+                ctx_omni->model_dft = model_dft;
+                ctx_omni->owns_dft  = true;
+
+                common_speculative_validate_a4_models(speculative, ctx_omni->model, model_dft);
+
+                llama_context_params cparams_dft = common_context_params_to_llama(params_dft);
+                if (speculative.a4_selected()) {
+                    cparams_dft.pooling_type = LLAMA_POOLING_TYPE_NONE;
+                }
+                cparams_dft.n_seq_max = 1;
+                cparams_dft.n_rs_seq  = 0;
+                const bool is_dspine_draft = llama_model_is_dspine(model_dft);
+                const uint32_t dft_ubatch_cap = is_dspine_draft ? 32u : 128u;
+                if (cparams_dft.n_ubatch > dft_ubatch_cap) {
+                    cparams_dft.n_ubatch = dft_ubatch_cap;
+                }
+                if (cparams_dft.n_batch > dft_ubatch_cap) {
+                    cparams_dft.n_batch = dft_ubatch_cap;
+                }
+                const uint32_t dft_n_ctx_train = (uint32_t) llama_model_n_ctx_train(model_dft);
+                if (dft_n_ctx_train > 0 && cparams_dft.n_ctx > dft_n_ctx_train) {
+                    cparams_dft.n_ctx = dft_n_ctx_train;
+                }
+                const bool dft_has_swa = llama_model_n_swa(model_dft) > 0 && !cparams_dft.swa_full;
+                if (!dft_has_swa && cparams_dft.n_ctx > 32768u) {
+                    cparams_dft.n_ctx = 32768u;
+                }
+                cparams_dft.ctx_other = ctx_omni->ctx_llama;
+
+                llama_context * ctx_dft = llama_init_from_model(model_dft, cparams_dft);
+                if (ctx_dft == nullptr) {
+                    throw std::runtime_error("failed to create draft llama_context");
+                }
+                ctx_omni->ctx_dft = ctx_dft;
+                speculative.draft.ctx_tgt = ctx_omni->ctx_llama;
+                speculative.draft.ctx_dft = ctx_dft;
+            } else if (speculative.draft.ctx_tgt == nullptr) {
+                speculative.draft.ctx_tgt = ctx_omni->ctx_llama;
+            }
+
+            ctx_omni->ctx_spec = common_speculative_init(speculative, /*n_seq=*/1);
+            if (ctx_omni->ctx_spec != nullptr) {
+                if (ctx_omni->model_dft != nullptr && ctx_omni->owns_dft) {
+                    llama_model_compact_draft_vocab(ctx_omni->model_dft);
+                }
+                common_speculative_begin(ctx_omni->ctx_spec, 0, ctx_omni->spec_prompt_tokens);
+                print_with_timestamp(
+                    "omni_init: speculative decoding initialized (types=%s, draft='%s', n_max=%d, p_min=%.2f, tgt_rs_seq=%u)\n",
+                    common_speculative_type_name_str(speculative.types).c_str(),
+                    speculative.draft.mparams.path.c_str(),
+                    speculative.draft.n_max,
+                    (double) speculative.draft.p_min,
+                    tgt_rs_seq);
+            } else {
+                print_with_timestamp(
+                    "omni_init: common_speculative_init returned nullptr; falling back cleanly to 1-token target decode\n");
+            }
+        } catch (const std::exception & e) {
+            discard_spec = true;
+            print_with_timestamp(
+                "omni_init: speculative init failed (%s); falling back cleanly to nullptr\n",
+                e.what());
+        }
+        return true;
+    };
+
+    if (parallel) {
+        if (!omni_run_parallel_init({
+                [&] {
+                    return timed(lane_htp_ms, [&] {
+                        if (!init_target()) {
+                            return false;
+                        }
+                        if (allow_htp_vision) {
+                            init_vision(true, htp0);
+                        }
+                        return init_draft();
+                    });
+                },
+                [&] {
+                    return timed(lane_vk_ms, [&] {
+                        return init_audition() && init_token2wav();
+                    });
+                },
+                [&] { return timed(lane_cpu_tts_ms, init_tts); },
+            })) {
+            return nullptr;
+        }
+        if (allow_htp_vision && !ctx_omni->ctx_vision) {
+            timed(lane_vk_ms, fallback_vision);
+        }
+    } else {
+        if (!timed(lane_htp_ms, init_target) || !timed(lane_cpu_tts_ms, init_tts) ||
+            !timed(lane_vk_ms, init_audition)) {
+            return nullptr;
+        }
+        if (media_type == 2) {
+            const bool vision_ok = timed(allow_htp_vision ? lane_htp_ms : lane_vk_ms,
+                                         [&] { return init_vision(allow_htp_vision, nullptr); });
+            if (!vision_ok && allow_htp_vision) {
+                timed(lane_vk_ms, fallback_vision);
+            }
+        }
+        timed(lane_vk_ms, init_token2wav);
+        timed(lane_htp_ms, init_draft);
+    }
+
+    if (discard_spec || ctx_omni->ctx_spec == nullptr) {
+        omni_free_draft(ctx_omni);
+    }
+
+    // All lanes have joined. Assemble the session and then publish it.
+    ctx_omni->audio_use_gpu = audio_use_gpu;
+    ctx_omni->omni_emb.resize((size_t)(64 + 10 + 1) * (size_t) ctx_omni->llm_n_embd);
+    ctx_omni->audio_emb.resize((size_t)(10 + 1) * (size_t) ctx_omni->llm_n_embd);
+    if (ctx_omni->ctx_vision) {
+        vision_set_batch_encode(ctx_omni->ctx_vision, params->vpm_batch_encode);
+        if (!params->vision_coreml_model_path.empty()) {
+            struct stat coreml_stat;
+            if (stat(params->vision_coreml_model_path.c_str(), &coreml_stat) == 0) {
+                vision_set_coreml_model_path(ctx_omni->ctx_vision, params->vision_coreml_model_path.c_str());
+                LOG_INF("Vision CoreML model path set to: %s\n", params->vision_coreml_model_path.c_str());
+            } else {
+                LOG_WRN("Vision CoreML model path does not exist: %s, skipping ANE\n",
+                        params->vision_coreml_model_path.c_str());
+            }
+        }
+    }
+
+    ctx_omni->media_type = media_type;
+    ctx_omni->use_tts = use_tts;
+    ctx_omni->duplex_mode = duplex_mode;
+    ctx_omni->base_output_dir = base_output_dir;  // 🔧 [多实例支持] 设置可配置的输出目录
+    print_with_timestamp("media_type = %d, duplex_mode = %d, base_output_dir = %s\n", media_type, duplex_mode, base_output_dir.c_str());
+    // 🔧 [对齐 Python MiniCPM-o-4_5-latest] prompt 格式
+    // Python default_tts_chat_template:
+    //   {% for message in messages %}{{'<|im_start|>' + message['role'] + '\n' + message['content'] + '<|im_end|>' + '\n'}}{% endfor %}
+    //   {% if add_generation_prompt %}{{ '<|im_start|>assistant\n' + think_str + '<|tts_bos|>' }}{% endif %}
+    //
+    // Python audio_assistant 模式的 system prompt:
+    //   vc_prompt_prefix = "模仿音频样本的音色并生成新的内容。"
+    //   vc_prompt_suffix = "你的任务是用这种声音模式来当一个助手。请认真、高质量地回复用户的问题。请用高自然度的方式和用户聊天。你是由面壁智能开发的人工智能助手：面壁小钢炮。"
+    //   sys_msgs = {"role": "system", "content": [vc_prompt_prefix, ref_audio, vc_prompt_suffix]}
+    //
+    // 完整格式 (audio_assistant 模式):
+    //   <|im_start|>system
+    //   模仿音频样本的音色并生成新的内容。
+    //   <|audio_start|>[ref_audio_embed]<|audio_end|>你的任务是用这种声音模式来当一个助手。...
+    //   <|im_end|>
+    //   <|im_start|>user
+    //   <|audio_start|>[user_audio_embed]<|audio_end|>
+    //   <|im_end|>
+    //   <|im_start|>assistant
+    //   <think>
+    //
+    //   </think>
+    //
+    //   <|tts_bos|>
+    //
+    // 注意: voice_clone_prompt 是 system prompt 的 prefix，assistant_prompt 是 system prompt 的 suffix
+    //       stream_decode 会添加实际的 assistant generation prompt
+    if (duplex_mode) {
+        // 🔧 [与 Python 对齐] Audio 双工模式：嵌入参考音频
+        // 双工模式不需要 <|im_start|>user\n，用 <unit> 标记用户输入
+        ctx_omni->audio_voice_clone_prompt = "<|im_start|>system\nStreaming Duplex Conversation! You are a helpful assistant.\n<|audio_start|>";
+        ctx_omni->audio_assistant_prompt = "<|audio_end|><|im_end|>\n";
+
+        // 🔧 [修复] Omni 双工模式：也需要嵌入参考音频，格式与 Audio 双工相同
+        ctx_omni->omni_voice_clone_prompt = "<|im_start|>system\nStreaming Duplex Conversation! You are a helpful assistant.\n<|audio_start|>";
+        ctx_omni->omni_assistant_prompt = "<|audio_end|><|im_end|>\n";
+    } else {
+        // 🔧 [与 Python 对齐] 非双工模式 Audio 格式 (audio_assistant 模式)
+        // 格式: <|im_start|>system\n...<|im_end|>\n<|im_start|>user\n
+        // 🔧 [整合] 在 sys prompt 末尾直接添加 <|im_start|>user\n，不再在 stream_prefill 里动态添加
+        // 这样更稳妥，不依赖 Python 端的 counter 重置
+        ctx_omni->audio_voice_clone_prompt = "<|im_start|>system\n模仿音频样本的音色并生成新的内容。\n<|audio_start|>";
+        ctx_omni->audio_assistant_prompt = "<|audio_end|>你的任务是用这种声音模式来当一个助手。请认真、高质量地回复用户的问题。请用高自然度的方式和用户聊天。你是由面壁智能开发的人工智能助手：面壁小钢炮。<|im_end|>\n<|im_start|>user\n";
+
+        // Omni 模式（非双工）：与 Audio 模式类似，末尾也添加 <|im_start|>user\n
+        ctx_omni->omni_voice_clone_prompt = "<|im_start|>system\n模仿音频样本的音色并生成新的内容。\n<|audio_start|>";
+        ctx_omni->omni_assistant_prompt = "<|audio_end|>你的任务是用这种声音模式来当一个助手。请认真、高质量地回复用户的问题。请用高自然度的方式和用户聊天。<|im_end|>\n<|im_start|>user\n";
+    }
+
+    ctx_omni->llm_thread_info = new LLMThreadInfo(1000);
+    if (ctx_omni->use_tts) {
+        LOG_INF("init tts....");
+        ctx_omni->tts_thread_info = new TTSThreadInfo(1);
+        ctx_omni->omni_output = new omni_output();
+        ctx_omni->tts_bin_dir = tts_bin_dir;
+
+        // Initialize T2W thread info
+        LOG_INF("init t2w....");
+        ctx_omni->t2w_thread_info = new T2WThreadInfo(25);  // Queue size of 10 chunks
 
         // ==================== 初始化 Python Token2Wav ====================
         // 🔧 默认使用 Python Token2Wav（精度更高）
@@ -5847,7 +6081,7 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
         // 设置 Python T2W 脚本目录和模型目录
         // Python T2W 脚本目录：tools/omni/pyt2w/
         // Python T2W 模型目录：dependencies/token2wav/
-        
+
         // 计算 Python T2W 脚本目录（相对于 tts_bin_dir）
         // tts_bin_dir 通常是 /xxx/tools/omni/convert/gguf/token2wav-gguf
         // 我们需要 /xxx/tools/omni/pyt2w
@@ -5863,42 +6097,42 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
             t2w_script_dir = "./tools/omni/pyt2w";
         }
         ctx_omni->python_t2w_script_dir = t2w_script_dir;
-        
+
         // Python T2W 模型目录（stepaudio2 模型）
         // 默认路径：相对于 script_dir 的 token2wav 子目录
         ctx_omni->python_t2w_model_dir = t2w_script_dir + "/token2wav";
-        
+
         // 参考音频路径
         std::string ref_audio_path = "tools/omni/assets/default_ref_audio/default_ref_audio.wav";
-        
-        print_with_timestamp("Python T2W: script_dir=%s, model_dir=%s\n", 
+
+        print_with_timestamp("Python T2W: script_dir=%s, model_dir=%s\n",
                              ctx_omni->python_t2w_script_dir.c_str(),
                              ctx_omni->python_t2w_model_dir.c_str());
-        
+
         if (ctx_omni->use_python_token2wav) {
             print_with_timestamp("Python T2W: 使用 Python Token2Wav 实现\n");
-            
+
             // 🔧 Python T2W GPU 配置
             // C++ LLM+TTS 占用约 22GB，Python T2W 占用约 3.3GB
             // 单卡 24GB 放不下，需要配置独立 GPU
-            // 
+            //
             // 通过环境变量 PYTHON_T2W_GPU 配置独立 GPU
             // 例如: export PYTHON_T2W_GPU=1  # Python T2W 使用 GPU 1
-            // 
+            //
             // 优先级：PYTHON_T2W_GPU 环境变量 > 外部 CUDA_VISIBLE_DEVICES > token2wav_device
-            const char* env_python_t2w_gpu = getenv("PYTHON_T2W_GPU");
+            const char* env_python_t2w_gpu = python_gpu ? python_gpu->c_str() : nullptr;
             if (env_python_t2w_gpu && strlen(env_python_t2w_gpu) > 0) {
                 ctx_omni->python_t2w_dedicated_gpu = env_python_t2w_gpu;
             }
-            
+
             ctx_omni->python_t2w_gpu_id = "";
-            
+
             if (!ctx_omni->python_t2w_dedicated_gpu.empty()) {
                 // 使用配置的独立 GPU
                 ctx_omni->python_t2w_gpu_id = ctx_omni->python_t2w_dedicated_gpu;
                 print_with_timestamp("Python T2W: 使用独立 GPU %s (C++ 和 Python 分开)\n", ctx_omni->python_t2w_gpu_id.c_str());
             } else {
-                const char* env_cuda_visible = getenv("CUDA_VISIBLE_DEVICES");
+                const char* env_cuda_visible = cuda_visible ? cuda_visible->c_str() : nullptr;
                 if (env_cuda_visible && strlen(env_cuda_visible) > 0) {
                     // 外部已设置，Python 子进程会继承，不需要额外设置
                     print_with_timestamp("Python T2W: 继承外部 CUDA_VISIBLE_DEVICES=%s (与 C++ 共用)\n", env_cuda_visible);
@@ -5915,7 +6149,7 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
                     print_with_timestamp("Python T2W: CPU 模式\n");
                 }
             }
-            
+
             // 启动 Python 服务
             if (start_python_t2w_service(ctx_omni)) {
                 // 初始化模型
@@ -5935,7 +6169,7 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
                 print_with_timestamp("Python T2W: 启动服务失败\n");
                 ctx_omni->use_python_token2wav = false;
             }
-            
+
             // 如果 Python 初始化失败，回退到 C++ 实现
             if (!ctx_omni->use_python_token2wav) {
                 print_with_timestamp("Python T2W: 回退到 C++ 实现\n");
@@ -5945,12 +6179,12 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
         }
     }
     ctx_omni->async = true;
-    
+
     // ==================== 初始化特殊 Token ID ====================
     // 从 LLM 词表中查找并缓存特殊 token ID
     // 这些 token 用于控制双工模式下的状态切换
-    
-    const struct llama_vocab * vocab = llama_model_get_vocab(model);
+
+    const struct llama_vocab * vocab = llama_model_get_vocab(ctx_omni->model);
     if (vocab) {
         // 使用 llama_tokenize 直接将字符串转换为 token ID
         // parse_special=true 确保特殊 token 被正确解析
@@ -5974,7 +6208,7 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
             }
             return -1;
         };
-        
+
         ctx_omni->special_token_speak = find_token("<|speak|>");
         ctx_omni->special_token_listen = find_token("<|listen|>");
         ctx_omni->special_token_chunk_eos = find_token("<|chunk_eos|>");
@@ -5982,7 +6216,7 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
         ctx_omni->special_token_turn_eos = find_token("<|turn_eos|>");
         ctx_omni->special_token_tts_eos = find_token("<|tts_eos|>");
         ctx_omni->special_token_eos = llama_vocab_eos(vocab);
-        
+
         // 同时初始化 tts_bos_token_id（用于双工模式强制继续说话）
         llama_token tts_bos = find_token("<|tts_bos|>");
         if (tts_bos >= 0) {
@@ -5990,7 +6224,7 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
         }
         // 初始化 </unit> token（用于双工模式 chunk 边界标记）
         ctx_omni->special_token_unit_end = find_token("</unit>");
-        
+
         // 🔧 [双工模式] 初始化 <|tts_pad|> token（双工模式下禁止采样此 token）
         // Python: self.forbidden_token_ids = [self.tts_pad_id] + list(bad_token_ids)
         ctx_omni->special_token_tts_pad = find_token("<|tts_pad|>");
@@ -6072,151 +6306,6 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
         add_filtered(ctx_omni->special_token_eos);
     }
 
-    stage_started = clock::now();
-    // ==================== Speculative Decoding (DSpark / DFlash) Init ====================
-    if (params != nullptr) {
-        const bool has_explicit_spec_type = std::any_of(
-            params->speculative.types.begin(),
-            params->speculative.types.end(),
-            [](enum common_speculative_type t) { return t != COMMON_SPECULATIVE_TYPE_NONE; });
-        const bool want_spec = has_explicit_spec_type || !params->speculative.draft.mparams.path.empty();
-        if (want_spec) {
-            llama_memory_t tgt_mem = llama_get_memory(ctx_omni->ctx_llama);
-            const uint32_t tgt_rs_seq = llama_n_rs_seq(ctx_omni->ctx_llama);
-            const bool tgt_can_seq_rm = (tgt_rs_seq > 0) ||
-                (tgt_mem != nullptr && llama_memory_can_seq_rm_part(tgt_mem));
-            if (!tgt_can_seq_rm) {
-                print_with_timestamp(
-                    "omni_init: target context lacks partial seq_rm / RS rollback (n_rs_seq=%u); "
-                    "speculative decoding disabled cleanly (ctx_spec=nullptr)\n",
-                    tgt_rs_seq);
-            } else {
-                try {
-                    if (params->speculative.has_dft() && params->speculative.draft.ctx_dft == nullptr) {
-                        const auto & params_spec = params->speculative.draft;
-                        print_with_timestamp("omni_init: loading speculative draft model '%s'\n",
-                                             params_spec.mparams.path.c_str());
-
-                        common_params params_dft = *params;
-                        params_dft.devices               = params_spec.devices;
-                        params_dft.model                 = params_spec.mparams;
-                        params_dft.n_gpu_layers          = params_spec.n_gpu_layers;
-                        params_dft.cache_type_k          = params_spec.cache_type_k;
-                        params_dft.cache_type_v          = params_spec.cache_type_v;
-                        if (params_spec.cpuparams.n_threads > 0) {
-                            params_dft.cpuparams.n_threads       = params_spec.cpuparams.n_threads;
-                            params_dft.cpuparams_batch.n_threads = params_spec.cpuparams_batch.n_threads;
-                        }
-                        params_dft.tensor_buft_overrides = params_spec.tensor_buft_overrides;
-                        params_dft.moe_experts.clear();
-                        params_dft.moe_slot_bank = 0;
-                        params_dft.moe_k_prefill = 0;
-                        params_dft.moe_k_decode  = 0;
-                        params_dft.moe_k_decode_cycle.clear();
-                        params_dft.moe_k_decode_schedule.clear();
-
-                        llama_model_params mparams_dft = common_model_params_to_llama(params_dft);
-                        llama_model * model_dft = llama_model_load_from_file(
-                            params_dft.model.path.c_str(), mparams_dft);
-                        if (model_dft == nullptr) {
-                            throw std::runtime_error("failed to load draft GGUF: " + params_dft.model.path);
-                        }
-                        ctx_omni->model_dft = model_dft;
-                        ctx_omni->owns_dft  = true;
-
-                        common_speculative_validate_a4_models(params->speculative, model, model_dft);
-
-                        llama_context_params cparams_dft = common_context_params_to_llama(params_dft);
-                        if (params->speculative.a4_selected()) {
-                            cparams_dft.pooling_type = LLAMA_POOLING_TYPE_NONE;
-                        }
-                        cparams_dft.n_seq_max = 1;
-                        cparams_dft.n_rs_seq  = 0;
-                        const bool is_dspine_draft = llama_model_is_dspine(model_dft);
-                        const uint32_t dft_ubatch_cap = is_dspine_draft ? 32u : 128u;
-                        if (cparams_dft.n_ubatch > dft_ubatch_cap) {
-                            cparams_dft.n_ubatch = dft_ubatch_cap;
-                        }
-                        if (cparams_dft.n_batch > dft_ubatch_cap) {
-                            cparams_dft.n_batch = dft_ubatch_cap;
-                        }
-                        const uint32_t dft_n_ctx_train = (uint32_t) llama_model_n_ctx_train(model_dft);
-                        if (dft_n_ctx_train > 0 && cparams_dft.n_ctx > dft_n_ctx_train) {
-                            cparams_dft.n_ctx = dft_n_ctx_train;
-                        }
-                        const bool dft_has_swa = llama_model_n_swa(model_dft) > 0 && !cparams_dft.swa_full;
-                        if (!dft_has_swa && cparams_dft.n_ctx > 32768u) {
-                            cparams_dft.n_ctx = 32768u;
-                        }
-                        cparams_dft.ctx_other = ctx_omni->ctx_llama;
-
-                        llama_context * ctx_dft = llama_init_from_model(model_dft, cparams_dft);
-                        if (ctx_dft == nullptr) {
-                            throw std::runtime_error("failed to create draft llama_context");
-                        }
-                        ctx_omni->ctx_dft = ctx_dft;
-                        params->speculative.draft.ctx_tgt = ctx_omni->ctx_llama;
-                        params->speculative.draft.ctx_dft = ctx_dft;
-                    } else if (params->speculative.draft.ctx_tgt == nullptr) {
-                        params->speculative.draft.ctx_tgt = ctx_omni->ctx_llama;
-                    }
-
-                    ctx_omni->ctx_spec = common_speculative_init(params->speculative, /*n_seq=*/1);
-                    if (ctx_omni->ctx_spec != nullptr) {
-                        if (ctx_omni->model_dft != nullptr && ctx_omni->owns_dft) {
-                            llama_model_compact_draft_vocab(ctx_omni->model_dft);
-                        }
-                        common_speculative_begin(ctx_omni->ctx_spec, 0, ctx_omni->spec_prompt_tokens);
-                        print_with_timestamp(
-                            "omni_init: speculative decoding initialized (types=%s, draft='%s', n_max=%d, p_min=%.2f, tgt_rs_seq=%u)\n",
-                            common_speculative_type_name_str(params->speculative.types).c_str(),
-                            params->speculative.draft.mparams.path.c_str(),
-                            params->speculative.draft.n_max,
-                            (double) params->speculative.draft.p_min,
-                            tgt_rs_seq);
-                    } else {
-                        if (ctx_omni->owns_dft) {
-                            if (ctx_omni->ctx_dft) {
-                                llama_free(ctx_omni->ctx_dft);
-                                ctx_omni->ctx_dft = nullptr;
-                            }
-                            if (ctx_omni->model_dft) {
-                                llama_model_free(ctx_omni->model_dft);
-                                ctx_omni->model_dft = nullptr;
-                            }
-                            ctx_omni->owns_dft = false;
-                            params->speculative.draft.ctx_dft = nullptr;
-                        }
-                        print_with_timestamp(
-                            "omni_init: common_speculative_init returned nullptr; falling back cleanly to 1-token target decode\n");
-                    }
-                } catch (const std::exception & e) {
-                    if (ctx_omni->ctx_spec) {
-                        common_speculative_free(ctx_omni->ctx_spec);
-                        ctx_omni->ctx_spec = nullptr;
-                    }
-                    if (ctx_omni->owns_dft) {
-                        if (ctx_omni->ctx_dft) {
-                            llama_free(ctx_omni->ctx_dft);
-                            ctx_omni->ctx_dft = nullptr;
-                        }
-                        if (ctx_omni->model_dft) {
-                            llama_model_free(ctx_omni->model_dft);
-                            ctx_omni->model_dft = nullptr;
-                        }
-                        ctx_omni->owns_dft = false;
-                        params->speculative.draft.ctx_dft = nullptr;
-                    }
-                    print_with_timestamp(
-                        "omni_init: speculative init failed (%s); falling back cleanly to nullptr\n",
-                        e.what());
-                }
-            }
-        }
-    }
-        
-    lane_htp_ms += elapsed_ms(stage_started);
-
 #ifdef __ANDROID__
     const auto & spec_types = params->speculative.types;
     const bool has_dspark = ctx_omni->ctx_spec && ctx_omni->ctx_dft &&
@@ -6242,9 +6331,9 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
 
     char timing[256];
     std::snprintf(timing, sizeof(timing),
-                  "OmniInitTiming: mode=serial bootstrap_ms=%.1f lane_htp_ms=%.1f lane_vk_ms=%.1f "
+                  "OmniInitTiming: mode=%s bootstrap_ms=%.1f lane_htp_ms=%.1f lane_vk_ms=%.1f "
                   "lane_cpu_tts_ms=%.1f total_ms=%.1f",
-                  bootstrap_ms, lane_htp_ms, lane_vk_ms, lane_cpu_tts_ms, elapsed_ms(started));
+                  parallel ? "parallel" : "serial", bootstrap_ms, lane_htp_ms, lane_vk_ms, lane_cpu_tts_ms, elapsed_ms(started));
 #ifdef __ANDROID__
     if (__android_log_print) {
         __android_log_print(ANDROID_LOG_INFO, "OmniPerf", "%s", timing);
@@ -6253,7 +6342,21 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
     LOG_INF("%s\n", timing);
 #endif
     print_with_timestamp("=== omni_init success: ctx_llama = %p\n", (void*)ctx_omni->ctx_llama);
-    return ctx_omni;
+    if (ctx_omni->ctx_spec) {
+        params->speculative.draft.ctx_tgt = speculative.draft.ctx_tgt;
+        params->speculative.draft.ctx_dft = speculative.draft.ctx_dft;
+    }
+    // Sampler initialization can disable backend sampling for grammar or
+    // reasoning budgets. Publish that change once the lane readers are done.
+    params->sampling.backend_sampling = target_sampling.backend_sampling;
+    ctx_omni->params = params;
+    return pending.release();
+} catch (const std::exception & e) {
+    LOG_ERR("omni_init failed: %s\n", e.what());
+    return nullptr;
+} catch (...) {
+    LOG_ERR("omni_init failed with an unknown exception\n");
+    return nullptr;
 }
 
 //
@@ -6523,27 +6626,10 @@ void omni_free(struct omni_context * ctx_omni) {
         }
         
         // Free ggml-based projector model
-        if (ctx_omni->projector.initialized) {
-            projector_free(ctx_omni->projector);
-        }
+        projector_free(ctx_omni->projector);
     }
     
-    // Free speculative decoding state and draft model BEFORE freeing target ctx_llama / model
-    if (ctx_omni->ctx_spec) {
-        common_speculative_free(ctx_omni->ctx_spec);
-        ctx_omni->ctx_spec = nullptr;
-    }
-    if (ctx_omni->owns_dft) {
-        if (ctx_omni->ctx_dft) {
-            llama_free(ctx_omni->ctx_dft);
-            ctx_omni->ctx_dft = nullptr;
-        }
-        if (ctx_omni->model_dft) {
-            llama_model_free(ctx_omni->model_dft);
-            ctx_omni->model_dft = nullptr;
-        }
-        ctx_omni->owns_dft = false;
-    }
+    omni_free_draft(ctx_omni);
     if (ctx_omni->params) {
         ctx_omni->params->speculative.draft.ctx_dft = nullptr;
         ctx_omni->params->speculative.draft.ctx_tgt = nullptr;

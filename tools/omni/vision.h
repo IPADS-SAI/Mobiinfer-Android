@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ggml.h"
+#include "ggml-backend.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -78,6 +79,7 @@ struct vision_context_params {
     const char * coreml_model_path = nullptr; // path to CoreML model (.mlmodelc) for ANE acceleration
     bool allow_htp_shared = false;            // opt-in shared HTP* backend when serialized via compute_mtx
     std::mutex * compute_mtx = nullptr;       // shared mutex serializing HTP* compute against LLM
+    ggml_backend_dev_t init_device = nullptr; // pinned accelerator for parallel Omni init
 };
 
 

@@ -25,6 +25,10 @@ class ueUpsampleConformerEncoderV2;
 class ueUpsampleEncoderModelLoaderGGUF;
 }  // namespace upsample_encoder_v2
 namespace flow {
+
+// Complete backend registration before starting Omni init workers.
+void token2wav_load_backends();
+
 class flowCausalMaskedDiffWithXvec;
 class flowExtraModelLoaderGGUF;
 bool bind_flow_extra_weights(const flowExtraModelLoaderGGUF & loader, flowCausalMaskedDiffWithXvec & flow);

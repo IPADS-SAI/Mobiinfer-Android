@@ -1,3 +1,4 @@
+#define OMNI_LOGGER_STATE audition_g_logger_state
 #include "omni-impl.h"
 #include "audition.h"
 
@@ -250,11 +251,17 @@ struct audition_ctx {
 
     audition_ctx(audition_context_params & audition_params) {
         debug_graph = std::getenv("MTMD_DEBUG_GRAPH") != nullptr;
-        backend_cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+        ggml_backend_ptr cpu_owner(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr));
+        backend_cpu = cpu_owner.get();
         if (!backend_cpu) {
             throw std::runtime_error("failed to initialize CPU backend");
         }
-        if (audition_params.use_gpu) {
+        if (audition_params.init_device) {
+            if (std::strncmp(ggml_backend_dev_name(audition_params.init_device), "HTP", 3) == 0) {
+                throw std::runtime_error("Audition requires a non-HTP accelerator");
+            }
+            backend = ggml_backend_dev_init(audition_params.init_device, nullptr);
+        } else if (audition_params.use_gpu) {
             auto backend_name = std::getenv("MTMD_BACKEND_DEVICE");
             if (backend_name != nullptr && backend_name[0] != '\0') {
                 ggml_backend_dev_t dev = ggml_backend_dev_by_name(backend_name);
@@ -297,6 +304,7 @@ struct audition_ctx {
             }
         }
 
+        ggml_backend_ptr device_owner(backend);
         if (backend) {
             LOG_INF("%s: CLIP using %s backend\n", __func__, ggml_backend_name(backend));
             backend_ptrs.push_back(backend);
@@ -312,6 +320,8 @@ struct audition_ctx {
         sched.reset(
             ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), 8192, false, true)
         );
+        device_owner.release();
+        cpu_owner.release();
     }
 
     ~audition_ctx() {
@@ -1322,7 +1332,7 @@ struct audition_model_loader {
 };
 
 struct audition_ctx * audition_init(const char * fname, struct audition_context_params audition_params) {
-    audition_g_logger_state.verbosity_thold = audition_params.verbosity;
+    audition_g_logger_state.verbosity_thold.store(audition_params.verbosity, std::memory_order_relaxed);
     audition_ctx * ctx_audio = nullptr;
 
     LOG_INF("%s: initializing audition model from '%s'\n", __func__, fname);

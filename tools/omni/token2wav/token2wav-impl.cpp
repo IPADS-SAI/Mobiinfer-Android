@@ -155,7 +155,7 @@ static bool omni_t2w_dev_is_metal(ggml_backend_dev_t dev) {
     return omni_t2w_starts_with_ci(name, "metal") || omni_t2w_starts_with_ci(name, "mtl");
 }
 
-static void omni_t2w_ensure_backends_loaded() {
+void omni::flow::token2wav_load_backends() {
     static std::once_flag once;
     std::call_once(once, []() {
         ggml_backend_load_all();
@@ -207,7 +207,7 @@ static ggml_backend_t omni_t2w_init_backend(const std::string & device,
                                             bool                allow_vulkan,
                                             std::string &       backend_name_out,
                                             const char *        tag) {
-    omni_t2w_ensure_backends_loaded();
+    omni::flow::token2wav_load_backends();
 
     const std::string dev_lower = omni_t2w_to_lower(device);
     std::string       kind      = dev_lower;
