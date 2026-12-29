@@ -1622,7 +1622,7 @@ static __attribute__((noinline)) void hvx_sorted_insert_i32_vec(
             vr = Q6_V_vor_VV(vr, Q6_V_vror_VR(vr,  4));
             if ((uint32_t) Q6_R_vextract_VR(vr, 0) != 0u) {
                 // q_after is monotone 0..0 1..1 across lanes 0..31 because vk is sorted.
-                // Shift q_after right by 1 lane (0 in lane 0) to isolate the first 1-lane.
+                // Shift q_after right by one element, inserting zero at the start to isolate the first set bit.
                 const HVX_Vector v_after_prev = Q6_V_vlalign_VVR(v_any, v_zero, 4);
                 const HVX_VectorPred q_first  = Q6_Q_vcmp_gt_VwVw(v_any, v_after_prev);
                 const HVX_Vector sh_k = Q6_V_vlalign_VVR(vk, prev_k, 4);
