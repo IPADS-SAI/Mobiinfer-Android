@@ -374,7 +374,48 @@ static void print_rule(
 // Regex utilities
 //
 
+static bool is_regex_syntax_char(char c) {
+    switch (c) {
+        case '.': case '^': case '$': case '|':
+        case '(': case ')': case '*': case '+': case '?':
+        case '[': case ']': case '{': case '}': case '\\':
+            return true;
+        default:
+            return false;
+    }
+}
+
+static bool try_parse_escaped_literal_pattern(const std::string & pattern, std::string & out_literal) {
+    out_literal.clear();
+    out_literal.reserve(pattern.size());
+    for (size_t i = 0; i < pattern.size(); ++i) {
+        const char c = pattern[i];
+        if (c == '\\') {
+            if (i + 1 >= pattern.size()) {
+                out_literal.clear();
+                return false;
+            }
+            const char next = pattern[++i];
+            if (!is_regex_syntax_char(next)) {
+                out_literal.clear();
+                return false;
+            }
+            out_literal.push_back(next);
+        } else if (is_regex_syntax_char(c)) {
+            out_literal.clear();
+            return false;
+        } else {
+            out_literal.push_back(c);
+        }
+    }
+    return true;
+}
+
 size_t llama_grammar_trigger_pattern::find(const std::string & input) const {
+    if (is_literal) {
+        return input.find(literal);
+    }
+
     auto find_start_pos = [](const std::smatch & match) {
         // get from the first matched capturing group to the end of the string
         size_t start = std::string::npos;
@@ -1189,6 +1230,8 @@ struct llama_grammar * llama_grammar_init_impl(
         /* .trigger_buffer_positions = */ {},
         /* .trigger_tokens = */           {},
         /* .trigger_patterns = */         {},
+        /* .trigger_buffer_bounded = */   false,
+        /* .trigger_buffer_keep_tail = */ 0,
     };
 }
 
@@ -1274,12 +1317,21 @@ struct llama_grammar * llama_grammar_init_impl(
         GGML_ASSERT(trigger_tokens != nullptr);
         vec_trigger_tokens.push_back(trigger_tokens[i]);
     }
+    bool   all_triggers_literal = true;
+    size_t max_literal_len      = 0;
     for (size_t i = 0; i < num_trigger_patterns; i++) {
         GGML_ASSERT(trigger_patterns != nullptr);
         auto & trigger = vec_trigger_patterns.emplace_back();
-        trigger.pattern = trigger_patterns[i];
-        trigger.regex = std::regex(trigger.pattern);
+        trigger.pattern    = trigger_patterns[i];
+        trigger.is_literal = try_parse_escaped_literal_pattern(trigger.pattern, trigger.literal);
+        if (trigger.is_literal) {
+            max_literal_len = std::max(max_literal_len, trigger.literal.size());
+        } else {
+            all_triggers_literal = false;
+            trigger.regex        = std::regex(trigger.pattern);
+        }
     }
+    const size_t keep_tail = (all_triggers_literal && max_literal_len > 0) ? (max_literal_len - 1) : 0;
 
     // Important: vec_rules has to be moved here, not copied, because stacks contains
     // pointers to elements of vec_rules. If vec_rules were copied into llama_grammar
@@ -1295,6 +1347,8 @@ struct llama_grammar * llama_grammar_init_impl(
         /* .trigger_buffer_positions = */ {},
         std::move(vec_trigger_tokens),
         std::move(vec_trigger_patterns),
+        /* .trigger_buffer_bounded = */   all_triggers_literal,
+        /* .trigger_buffer_keep_tail = */ keep_tail,
     };
 }
 
@@ -1318,6 +1372,8 @@ struct llama_grammar * llama_grammar_clone_impl(const struct llama_grammar & gra
         grammar.trigger_buffer_positions,
         grammar.trigger_tokens,
         grammar.trigger_patterns,
+        grammar.trigger_buffer_bounded,
+        grammar.trigger_buffer_keep_tail,
     };
 
     // redirect elements in stacks to point to new rules
@@ -1388,10 +1444,16 @@ void llama_grammar_accept_impl(struct llama_grammar & grammar, llama_token token
         if (std::find(grammar.trigger_tokens.begin(), grammar.trigger_tokens.end(), token) != grammar.trigger_tokens.end()) {
             grammar.awaiting_trigger = false;
             grammar.trigger_buffer.clear();
+            grammar.trigger_buffer_positions.clear();
             llama_grammar_accept_token(grammar, token, piece);
             LLAMA_LOG_DEBUG("Grammar triggered on token %u (`%s`)", token, piece.c_str());
             return;
         } else {
+            if (grammar.trigger_patterns.empty()) {
+                LLAMA_LOG_DEBUG("Grammar still awaiting token trigger after token %d (`%s`)\n", token, piece.c_str());
+                return;
+            }
+
             auto position = std::make_pair(grammar.trigger_buffer.size(), grammar.trigger_buffer.size() + piece.size());
             grammar.trigger_buffer_positions.push_back(std::make_pair(token, position));
             grammar.trigger_buffer += piece;
@@ -1421,6 +1483,30 @@ void llama_grammar_accept_impl(struct llama_grammar & grammar, llama_token token
                     return;
                 }
             }
+
+            if (grammar.trigger_buffer_bounded) {
+                const size_t keep_tail = grammar.trigger_buffer_keep_tail;
+                const size_t trim_cap  = keep_tail + std::max<size_t>(keep_tail, 256);
+                if (grammar.trigger_buffer.size() > trim_cap) {
+                    const size_t trim_bytes = grammar.trigger_buffer.size() - keep_tail;
+                    grammar.trigger_buffer.erase(0, trim_bytes);
+
+                    size_t dst = 0;
+                    for (size_t src = 0; src < grammar.trigger_buffer_positions.size(); ++src) {
+                        auto [tok, tok_pos] = grammar.trigger_buffer_positions[src];
+                        const size_t tok_start = tok_pos.first;
+                        const size_t tok_end   = tok_pos.second;
+                        if (tok_end <= trim_bytes) {
+                            continue;
+                        }
+                        const size_t new_start = (tok_start > trim_bytes) ? (tok_start - trim_bytes) : 0;
+                        const size_t new_end   = tok_end - trim_bytes;
+                        grammar.trigger_buffer_positions[dst++] = std::make_pair(tok, std::make_pair(new_start, new_end));
+                    }
+                    grammar.trigger_buffer_positions.resize(dst);
+                }
+            }
+
             LLAMA_LOG_DEBUG("Grammar still awaiting trigger after token %d (`%s`)\n", token, piece.c_str());
             return;
         }
