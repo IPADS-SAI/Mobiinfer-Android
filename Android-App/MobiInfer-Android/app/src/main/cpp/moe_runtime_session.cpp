@@ -86,6 +86,7 @@ inline void clear_local_conversation_state(ImplT & impl, bool fresh_conversation
     impl.kvsnap_preloaded_prefix.clear();
     impl.kvsnap_preloaded_tokens   = 0;
     impl.kvsnap_preloaded_load_ms  = 0.0;
+    impl.last_error.clear();
 }
 
 template <typename ImplT>
@@ -890,7 +891,6 @@ void MoeRuntime::reset() {
             impl->vision_loaded.store(false, std::memory_order_release);
         }
         clear_local_conversation_state(*impl, /*fresh_conversation=*/true);
-        impl->last_error.clear();
         LOGi("MoE runtime: reset reclaimed tokens=%zu checkpoints=%zu prompt_cache=%zu "
              "kv_trimmed=%.2f MiB moe_freed=%.2f MiB mmproj_unloaded=%d (reclaim_low_mb=%d)",
              res.erased_tokens,
@@ -903,17 +903,17 @@ void MoeRuntime::reset() {
         return;
     }
 
-    if (impl->api_active_external_requests.load(std::memory_order_acquire) > 0) {
-        clear_local_conversation_state(*impl, /*fresh_conversation=*/false);
-        LOGi("MoE runtime: reset cleared local history (server reset preempted by external Local API request)");
-        return;
-    }
-
     if (impl->failed()) {
         mark_reset_dirty(*impl, "Conversation reset aborted: inference worker stopped");
         LOGw("MoE runtime: reset_conversation aborted because inference worker failed");
         impl->check_worker();
         throw std::runtime_error(impl->last_error);
+    }
+
+    if (impl->api_active_external_requests.load(std::memory_order_acquire) > 0) {
+        clear_local_conversation_state(*impl, /*fresh_conversation=*/false);
+        LOGi("MoE runtime: reset cleared local history (server reset preempted by external Local API request)");
+        return;
     }
 
     const std::string err = res.skipped_busy
