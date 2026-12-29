@@ -167,6 +167,7 @@ struct MoeRuntime::Impl {
     bool is_moe = true;
     std::string backend_code = "hexagon";
     std::atomic<bool> vision_htp{true};
+    bool unload_mmproj_after_encode = false;
     bool dspark = true;
     // Filled once after all load retries and before starting the server worker.
     std::string active_draft_family;

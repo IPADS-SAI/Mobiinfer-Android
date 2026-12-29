@@ -19,12 +19,81 @@ enum class VisionResolutionPreset(val maxTokens: Int) {
         const val DEFAULT_MAX_TOKENS: Int = 1024
         const val DEFAULT_MIN_TOKENS: Int = 64
         const val TIGHT_VMEM_MAX_TOKENS: Int = 1024
+        const val HYPEROS_DEFAULT_MAX_TOKENS: Int = 256
+        const val HYPEROS_DEFAULT_IMAGE_MAX_SLICE: Int = 2
+        const val HYPEROS_DMABUF_CAP_ENV: String = "MOBI_HYPEROS_DMABUF_CAP"
 
-        fun fromMaxTokens(raw: Int): VisionResolutionPreset = when (raw) {
+        fun defaultPreset(hyperOsDmaBufCapped: Boolean): VisionResolutionPreset =
+            if (hyperOsDmaBufCapped) FAST else DEFAULT
+
+        fun defaultImageMaxSliceNums(
+            hyperOsDmaBufCapped: Boolean,
+            standardDefault: Int = ModelPrefsStore.DEFAULT_IMAGE_SLICE,
+        ): Int = if (hyperOsDmaBufCapped) HYPEROS_DEFAULT_IMAGE_MAX_SLICE else standardDefault
+
+        fun fromMaxTokens(raw: Int): VisionResolutionPreset = fromMaxTokens(raw, DEFAULT)
+
+        fun fromMaxTokens(raw: Int, fallback: VisionResolutionPreset): VisionResolutionPreset = when (raw) {
             FAST.maxTokens -> FAST
             BALANCED.maxTokens -> BALANCED
             HIGH_RES.maxTokens -> HIGH_RES
-            else -> DEFAULT
+            else -> fallback
+        }
+
+        /**
+         * Resolves the active resolution preset, tightening unset or malformed
+         * preferences to [FAST] (`256`) on HyperOS DMA-BUF-capped devices while
+         * honoring any explicit user selection and keeping non-HyperOS defaults
+         * untouched.
+         */
+        fun resolveEffectivePreset(
+            hasStoredValue: Boolean,
+            storedMaxTokens: Int?,
+            hyperOsDmaBufCapped: Boolean,
+        ): VisionResolutionPreset {
+            val fallback = defaultPreset(hyperOsDmaBufCapped)
+            if (!hasStoredValue || storedMaxTokens == null) {
+                return fallback
+            }
+            return fromMaxTokens(storedMaxTokens, fallback)
+        }
+
+        /**
+         * Resolves the active multi-tile slice ceiling, tightening unset or
+         * malformed preferences to [HYPEROS_DEFAULT_IMAGE_MAX_SLICE] (`2`) on
+         * HyperOS DMA-BUF-capped devices while preserving explicit user choices
+         * and non-HyperOS defaults.
+         */
+        fun resolveEffectiveImageMaxSliceNums(
+            hasStoredValue: Boolean,
+            storedSliceNums: Int?,
+            hyperOsDmaBufCapped: Boolean,
+            minSlice: Int = ModelPrefsStore.MIN_IMAGE_SLICE,
+            maxSlice: Int = ModelPrefsStore.MAX_IMAGE_SLICE,
+            standardDefault: Int = ModelPrefsStore.DEFAULT_IMAGE_SLICE,
+        ): Int {
+            val raw = if (!hasStoredValue || storedSliceNums == null) {
+                defaultImageMaxSliceNums(hyperOsDmaBufCapped, standardDefault)
+            } else {
+                storedSliceNums
+            }
+            return raw.coerceIn(minSlice, maxSlice)
+        }
+
+        /**
+         * Resolves whether chat vision encoding defaults to Hexagon `HTP0`.
+         * Disabled by default on low-VMEM (v73/v75) and HyperOS DMA-BUF-capped
+         * devices unless an explicit override is supplied.
+         */
+        fun resolveDefaultVisionHtpEnabled(
+            isHexagonBackend: Boolean,
+            lowVmem: Boolean,
+            hyperOsDmaBufCapped: Boolean,
+            explicitOverride: Boolean? = null,
+        ): Boolean {
+            if (!isHexagonBackend) return false
+            if (explicitOverride != null) return explicitOverride
+            return !lowVmem && !hyperOsDmaBufCapped
         }
 
         /**

@@ -209,10 +209,13 @@ int DenseSession::load_mmproj(const std::string & mmproj_path, int image_max_sli
     llama_model_meta_val_str(model_, "general.architecture", architecture, sizeof(architecture));
     const RuntimeBackend active_backend = callbacks_.get_active_backend();
     const bool tight_vmem = (active_backend == RuntimeBackend::NPU_HEXAGON) && callbacks_.tight_htp_vmem();
+    const bool hyperos_cap = is_hyperos_dmabuf_capped();
     ScopedEnvGuard mtmd_env_guard;
     if (active_backend == RuntimeBackend::NPU_HEXAGON) {
         const bool htp0_available = (ggml_backend_dev_by_name("HTP0") != nullptr);
-        mparams.use_gpu = is_htp_dense_vlm_arch(architecture) && !tight_vmem && htp0_available;
+        mparams.use_gpu = is_htp_dense_vlm_arch(architecture) &&
+                          resolve_default_vision_htp(tight_vmem, hyperos_cap) &&
+                          htp0_available;
         mtmd_env_guard.set_or_unset("MTMD_BACKEND_DEVICE", mparams.use_gpu, "HTP0");
     } else if (active_backend == RuntimeBackend::GPU_VULKAN) {
         ggml_backend_dev_t vk0 = find_vulkan_gpu_device();
@@ -223,12 +226,14 @@ int DenseSession::load_mmproj(const std::string & mmproj_path, int image_max_sli
         mparams.use_gpu = false;
         mtmd_env_guard.unset("MTMD_BACKEND_DEVICE");
     }
-    LOGi("Vision backend request: architecture=%s tight_vmem=%d active=%s use_gpu=%d",
-         architecture, tight_vmem ? 1 : 0, runtime_backend_code(active_backend),
-         mparams.use_gpu ? 1 : 0);
+    LOGi("Vision backend request: architecture=%s tight_vmem=%d hyperos_cap=%d active=%s use_gpu=%d",
+         architecture, tight_vmem ? 1 : 0, hyperos_cap ? 1 : 0,
+         runtime_backend_code(active_backend), mparams.use_gpu ? 1 : 0);
     mparams.print_timings = false;
 
-    image_max_slice_nums_        = image_max_slice_nums;
+    image_max_slice_nums_        = (image_max_slice_nums > 0)
+        ? image_max_slice_nums
+        : resolve_hyperos_image_max_slice_nums(image_max_slice_nums, hyperos_cap);
     mparams.image_max_slice_nums = image_max_slice_nums_;
 
     mparams.n_threads = kNumThreads;

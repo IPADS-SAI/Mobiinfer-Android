@@ -116,6 +116,127 @@ static size_t save_slot_files(const server_slot & slot, const std::string & path
     return published ? bytes : 0;
 }
 
+bool server_context_impl::reload_mmproj_weights_worker(std::string & err_msg) {
+    if (mctx == nullptr) {
+        err_msg = "multimodal projector is not initialized";
+        return false;
+    }
+    if (mtmd_ready.load(std::memory_order_acquire) && mtmd_vision_loaded(mctx)) {
+        mmproj_unload_pending = false;
+        return true;
+    }
+    bool reloaded = false;
+    try {
+        if (deferred_mmproj_configured.load(std::memory_order_acquire) && deferred_mmproj.before_load) {
+            deferred_mmproj.before_load(ctx_tgt, !params_base.mmproj_use_gpu);
+        }
+        reloaded = mtmd_vision_reload(mctx);
+    } catch (const std::exception & e) {
+        err_msg = std::string("failed to reload multimodal projector: ") + e.what();
+        reloaded = false;
+    } catch (...) {
+        err_msg = "failed to reload multimodal projector: unknown error";
+        reloaded = false;
+    }
+    if (!reloaded) {
+        mmproj_load_failed = true;
+        if (err_msg.empty()) {
+            const std::string & path = !deferred_mmproj.path.empty() ? deferred_mmproj.path : params_base.mmproj.path;
+            err_msg = path.empty()
+                ? "failed to reload multimodal projector"
+                : ("failed to reload multimodal projector: " + path);
+        }
+        SRV_ERR("%s\n", err_msg.c_str());
+        return false;
+    }
+    const bool allow_img = mtmd_support_vision(mctx);
+    const bool allow_aud = mtmd_support_audio(mctx);
+    {
+        std::lock_guard<std::mutex> lock(mctx_mtx);
+        mmproj_load_failed = false;
+        mmproj_unload_pending = false;
+        mtmd_allow_image.store(allow_img, std::memory_order_release);
+        mtmd_allow_audio.store(allow_aud, std::memory_order_release);
+        mtmd_ready.store(true, std::memory_order_release);
+    }
+    SRV_INF("reloaded multimodal encoder weights on demand (use_gpu=%d, vision=%d, audio=%d)\n",
+            params_base.mmproj_use_gpu ? 1 : 0, allow_img ? 1 : 0, allow_aud ? 1 : 0);
+    if (deferred_mmproj_configured.load(std::memory_order_acquire) && deferred_mmproj.on_loaded) {
+        deferred_mmproj.on_loaded(params_base.mmproj_use_gpu);
+    }
+    return true;
+}
+
+void server_context_impl::try_unload_mmproj_after_encode(bool allow_generating_slots) {
+    if (!mmproj_unload_pending || !should_unload_mmproj_after_encode()) {
+        return;
+    }
+    if (!mtmd_ready.load(std::memory_order_acquire)) {
+        mmproj_unload_pending = false;
+        return;
+    }
+
+    const bool has_real_mctx = (mctx != nullptr);
+    const bool can_keep_shell_during_gen = has_real_mctx && allow_generating_slots;
+    for (const auto & slot : slots) {
+        if (slot.state == SLOT_STATE_IDLE) {
+            continue;
+        }
+        if (can_keep_shell_during_gen && slot.state == SLOT_STATE_GENERATING) {
+            continue;
+        }
+        return;
+    }
+
+    bool unloaded = false;
+    bool dropped_shell = false;
+    std::shared_ptr<mtmd_context> old_mctx;
+    {
+        std::lock_guard<std::mutex> lock(mctx_mtx);
+        if (!mtmd_ready.load(std::memory_order_acquire)) {
+            mmproj_unload_pending = false;
+            return;
+        }
+        // Check queue_tasks.has_pending_work_tasks() while holding mctx_mtx so an
+        // HTTP handler that pinned mctx_shared across rd.post_tasks() is guaranteed
+        // to be observed either via use_count() > 1 or via its queued work task.
+        if (queue_tasks.has_pending_work_tasks() ||
+            (mctx_shared && mctx_shared.use_count() > 1)) {
+            return;
+        }
+
+        if (mctx != nullptr) {
+            mtmd_ready.store(false, std::memory_order_release);
+            mtmd_vision_unload(mctx);
+            unloaded = true;
+        } else if (deferred_mmproj_configured.load(std::memory_order_acquire)) {
+            mtmd_ready.store(false, std::memory_order_release);
+            mtmd_allow_image.store(deferred_mmproj.allow_image, std::memory_order_release);
+            mtmd_allow_audio.store(deferred_mmproj.allow_audio, std::memory_order_release);
+            params_base.mmproj.path.clear();
+            old_mctx = std::move(mctx_shared);
+            mctx = nullptr;
+            mctx_atomic.store(nullptr, std::memory_order_release);
+            for (auto & slot : slots) {
+                slot.mctx                   = nullptr;
+                slot.prompt.tokens.has_mtmd = false;
+            }
+            unloaded = true;
+            dropped_shell = true;
+        }
+        mmproj_unload_pending = false;
+    }
+    old_mctx.reset();
+
+    if (unloaded) {
+        SRV_INF("unloaded multimodal encoder weights after vision encode (shell_retained=%d)\n",
+                dropped_shell ? 0 : 1);
+        if (deferred_mmproj_configured.load(std::memory_order_acquire) && deferred_mmproj.on_unloaded) {
+            deferred_mmproj.on_unloaded();
+        }
+    }
+}
+
 void server_context_impl::process_single_task(server_task && task) {
     switch (task.type) {
         case SERVER_TASK_TYPE_COMPLETION:
@@ -584,9 +705,42 @@ void server_context_impl::process_single_task(server_task && task) {
                 res->id = task.id;
 
                 if (mtmd_ready.load(std::memory_order_acquire)) {
+                    mmproj_unload_pending = false;
                     res->ok          = true;
                     res->allow_image = mtmd_allow_image.load(std::memory_order_acquire);
                     res->allow_audio = mtmd_allow_audio.load(std::memory_order_acquire);
+                    queue_results.send(std::move(res));
+                    queue_tasks.pop_deferred_task(-2);
+                    break;
+                }
+
+                if (task.prewarm_mmproj && should_unload_mmproj_after_encode()) {
+                    res->prewarm_skip_reason = "unload_after_encode";
+                    queue_results.send(std::move(res));
+                    queue_tasks.pop_deferred_task(-2);
+                    break;
+                }
+
+                // Weight-only reload path: when encoder weights were previously
+                // unloaded after encoding, reload them into the retained shell
+                // without discarding existing slot KV caches.
+                if (mctx != nullptr) {
+                    if (task.prewarm_mmproj && deferred_mmproj_configured.load(std::memory_order_acquire) &&
+                        deferred_mmproj.can_prewarm && !deferred_mmproj.can_prewarm(ctx_tgt, !params_base.mmproj_use_gpu)) {
+                        res->prewarm_skip_reason = "insufficient_headroom";
+                        queue_results.send(std::move(res));
+                        queue_tasks.pop_deferred_task(-2);
+                        break;
+                    }
+                    std::string reload_err;
+                    if (reload_mmproj_weights_worker(reload_err)) {
+                        res->ok          = true;
+                        res->allow_image = mtmd_allow_image.load(std::memory_order_acquire);
+                        res->allow_audio = mtmd_allow_audio.load(std::memory_order_acquire);
+                    } else {
+                        res->ok    = false;
+                        res->error = reload_err.empty() ? "failed to reload multimodal projector" : reload_err;
+                    }
                     queue_results.send(std::move(res));
                     queue_tasks.pop_deferred_task(-2);
                     break;
@@ -620,14 +774,14 @@ void server_context_impl::process_single_task(server_task && task) {
                 std::string load_err;
 
                 auto prepare_load = [&](bool is_cpu_fallback) {
+                    const bool use_cpu = is_cpu_fallback || !actual_use_gpu;
                     if (task.prewarm_mmproj) {
-                        const bool use_cpu = is_cpu_fallback || !actual_use_gpu;
                         if (deferred_mmproj.can_prewarm && !deferred_mmproj.can_prewarm(ctx_tgt, use_cpu)) {
                             res->prewarm_skip_reason = "insufficient_headroom";
                             return false;
                         }
                     } else if (deferred_mmproj.before_load) {
-                        deferred_mmproj.before_load(ctx_tgt, is_cpu_fallback);
+                        deferred_mmproj.before_load(ctx_tgt, use_cpu);
                     }
                     return true;
                 };
@@ -773,6 +927,7 @@ void server_context_impl::process_single_task(server_task && task) {
 
                 publish_mctx(new_mctx);
                 mmproj_load_failed = false;
+                mmproj_unload_pending = false;
                 mtmd_allow_image.store(allow_img, std::memory_order_release);
                 mtmd_allow_audio.store(allow_aud, std::memory_order_release);
                 mtmd_ready.store(true, std::memory_order_release);
@@ -968,30 +1123,35 @@ void server_context_impl::process_single_task(server_task && task) {
                     moe_freed = llama_moe_reclaim_growth(ctx_tgt, reclaim_low_mb);
                 }
 
-                // Water-level release of lazily loaded mmproj back to deferred mode:
-                // only when deferred reload is configured, no queued/HTTP reader holds
-                // mctx_shared, and live MemAvailable sits below unload_mmproj_low_mb.
+                // Release lazily loaded mmproj (or its retained shell) back to
+                // deferred mode when post-encode unload is enabled or live
+                // MemAvailable sits below unload_mmproj_low_mb.
                 bool mmproj_unloaded = false;
                 const int32_t unload_mmproj_low_mb = task.reset_conversation.unload_mmproj_low_mb;
-                if (unload_mmproj_low_mb > 0 &&
+                const bool unload_by_policy = should_unload_mmproj_after_encode();
+                if ((unload_by_policy || unload_mmproj_low_mb > 0) &&
                     !is_abandoned() &&
                     deferred_mmproj_configured.load(std::memory_order_acquire) &&
-                    mtmd_ready.load(std::memory_order_acquire)) {
-                    int32_t avail_mb = -1;
+                    (mtmd_ready.load(std::memory_order_acquire) || mctx != nullptr)) {
+                    bool should_release = unload_by_policy;
+                    if (!should_release) {
+                        int32_t avail_mb = -1;
 #if defined(__linux__)
-                    if (FILE * f = std::fopen("/proc/meminfo", "r")) {
-                        char line[128];
-                        while (std::fgets(line, sizeof(line), f)) {
-                            long kb = 0;
-                            if (std::sscanf(line, "MemAvailable: %ld kB", &kb) == 1) {
-                                avail_mb = static_cast<int32_t>(kb / 1024);
-                                break;
+                        if (FILE * f = std::fopen("/proc/meminfo", "r")) {
+                            char line[128];
+                            while (std::fgets(line, sizeof(line), f)) {
+                                long kb = 0;
+                                if (std::sscanf(line, "MemAvailable: %ld kB", &kb) == 1) {
+                                    avail_mb = static_cast<int32_t>(kb / 1024);
+                                    break;
+                                }
                             }
+                            std::fclose(f);
                         }
-                        std::fclose(f);
-                    }
 #endif
-                    if (avail_mb >= 0 && avail_mb < unload_mmproj_low_mb) {
+                        should_release = (avail_mb >= 0 && avail_mb < unload_mmproj_low_mb);
+                    }
+                    if (should_release) {
                         std::shared_ptr<mtmd_context> old_mctx;
                         {
                             std::lock_guard<std::mutex> lock(mctx_mtx);
@@ -1005,6 +1165,7 @@ void server_context_impl::process_single_task(server_task && task) {
                                 mctx = nullptr;
                                 mctx_atomic.store(nullptr, std::memory_order_release);
                                 mtmd_ready.store(false, std::memory_order_release);
+                                mmproj_unload_pending = false;
                                 mtmd_allow_image.store(deferred_mmproj.allow_image, std::memory_order_release);
                                 mtmd_allow_audio.store(deferred_mmproj.allow_audio, std::memory_order_release);
                                 params_base.mmproj.path.clear();

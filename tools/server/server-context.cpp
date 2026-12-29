@@ -90,6 +90,7 @@ void server_context_impl::update_slots() {
     if (are_all_slots_idle()) {
         SRV_INF("%s", "all slots are idle\n");
         maybe_trim_kv_memory();
+        try_unload_mmproj_after_encode(/*allow_generating_slots=*/false);
         return;
     }
 
@@ -1071,6 +1072,20 @@ void server_context_impl::update_slots() {
 
                 bool has_mtmd = false;
 
+                // Defensive on-demand reload if encoder weights were released
+                // while this slot still has unencoded media chunks remaining.
+                if (mctx != nullptr && slot.prompt.n_tokens() < slot.task->n_tokens() &&
+                    input_tokens.has_media() && !mtmd_vision_loaded(mctx)) {
+                    std::string reload_err;
+                    if (!reload_mmproj_weights_worker(reload_err)) {
+                        SLT_ERR(slot, "%s\n", reload_err.empty() ? "failed to reload multimodal projector" : reload_err.c_str());
+                        send_error(slot, reload_err.empty() ? "failed to reload multimodal projector" : reload_err, ERROR_TYPE_SERVER);
+                        slot.release();
+                        slot.prompt_clear(false);
+                        continue;
+                    }
+                }
+
                 // [路线 A] 图文混合时把整段拼成一个 embedding 批次，一次 decode。
                 // 返回 >0 表示已接管，跳过下面的「逐 chunk 解码」与「逐 token 入批」两个循环。
                 if (prefill_media_embd_batch(slot, input_tokens, n_batch, alora_scale > 0.0f) > 0) {
@@ -1222,6 +1237,11 @@ void server_context_impl::update_slots() {
                 // entire prompt has been processed
                 if (slot.prompt.n_tokens() == slot.task->n_tokens()) {
                     slot.state = SLOT_STATE_DONE_PROMPT;
+                    if (should_unload_mmproj_after_encode() &&
+                        mtmd_ready.load(std::memory_order_acquire) &&
+                        (has_mtmd || slot.task->tokens.has_media())) {
+                        mmproj_unload_pending = true;
+                    }
 
                     GGML_ASSERT(batch.n_tokens > 0);
 
@@ -2348,6 +2368,8 @@ void server_context_impl::update_slots() {
             }
         }
     }
+
+    try_unload_mmproj_after_encode(/*allow_generating_slots=*/true);
 
     SRV_DBG("%s", "run slots completed\n");
 }

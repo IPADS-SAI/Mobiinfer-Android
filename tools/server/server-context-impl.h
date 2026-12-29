@@ -311,6 +311,28 @@ public:
         return mctx_shared;
     }
 
+    // Atomically checks encoder weight residency and pins mctx_shared under
+    // mctx_mtx so HTTP threads never observe an unloaded shell for media
+    // preprocessing and the worker cannot unload while a caller holds it.
+    bool acquire_ready_mctx_shared(std::shared_ptr<mtmd_context> * out_mctx) const {
+        std::lock_guard<std::mutex> lock(mctx_mtx);
+        if (!mtmd_ready.load(std::memory_order_acquire)) {
+            if (out_mctx) {
+                out_mctx->reset();
+            }
+            return false;
+        }
+        if (out_mctx) {
+            *out_mctx = mctx_shared;
+        }
+        return true;
+    }
+
+    bool can_load_or_reload_mmproj() const {
+        return deferred_mmproj_configured.load(std::memory_order_acquire) ||
+               mctx_atomic.load(std::memory_order_acquire) != nullptr;
+    }
+
     mtmd_context * get_mctx() const {
         return mctx_atomic.load(std::memory_order_acquire);
     }
@@ -440,8 +462,14 @@ private:
 
     bool sleeping = false;
     bool kv_trim_pending = false;
+    bool mmproj_unload_pending = false;
 
     bool mmproj_load_failed = false;
+
+    bool should_unload_mmproj_after_encode() const {
+        return runtime_cfg.mmproj_unload_after_encode ||
+               (deferred_mmproj_configured.load(std::memory_order_acquire) && deferred_mmproj.unload_after_encode);
+    }
 
     struct kv_snapshot_handle_state {
         std::shared_ptr<llama_kv_snapshot_store> store;
@@ -525,6 +553,8 @@ private:
             bool has_alora_pending = false);
 
     // Task dispatch (server-context-tasks.cpp)
+    bool reload_mmproj_weights_worker(std::string & err_msg);
+    void try_unload_mmproj_after_encode(bool allow_generating_slots);
     void process_single_task(server_task && task);
 
     // Core decode & speculative slot loop (server-context.cpp)

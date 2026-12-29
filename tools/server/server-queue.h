@@ -110,6 +110,21 @@ public:
         return !queue_tasks.empty() || !queue_tasks_deferred.empty();
     }
 
+    // Returns true if any non-internal task is queued or deferred (ignoring
+    // internal SERVER_TASK_TYPE_NEXT_RESPONSE wakeups posted by update_slots()).
+    bool has_pending_work_tasks() {
+        std::unique_lock<std::mutex> lock(mutex_tasks);
+        if (!queue_tasks_deferred.empty()) {
+            return true;
+        }
+        for (const auto & task : queue_tasks) {
+            if (task.type != SERVER_TASK_TYPE_NEXT_RESPONSE) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     //
     // Functions below are not thread-safe, must only be used before start_loop() is called
     //

@@ -507,7 +507,8 @@ void MoeRuntime::submit(const std::string & text, int n_predict) {
         impl->last_submit_was_legacy_jni   = true;
         impl->last_legacy_ttft_ms          = 0.0;
     }
-    if (!impl->files.empty() && !impl->vision_loaded) {
+    // The worker can reload an existing projector shell without restarting the LLM.
+    if (!impl->files.empty() && !impl->vision_loaded && !impl->server->has_mmproj_context()) {
         if (impl->vision_path.empty()) {
             throw std::runtime_error("Image input requires an mmproj model");
         }
@@ -1094,8 +1095,7 @@ MoeWindowStats MoeRuntime::moeWindowStats() const {
         stats.startup_budget_mb = impl->memory_budget_mb;
     }
     stats.active_draft_family = impl->active_draft_family;
-    stats.mmproj_loaded = impl->vision_loaded.load(std::memory_order_acquire) ||
-                          (impl->server && impl->server->is_mmproj_loaded());
+    stats.mmproj_loaded = impl->server && impl->server->is_mmproj_loaded();
     if (stats.context_size <= 0 && impl->params.n_ctx > 0) {
         stats.context_size = impl->params.n_ctx;
     }

@@ -132,16 +132,14 @@ bool server_routes::ensure_mmproj_loaded(
         error_type & err_kind,
         std::shared_ptr<mtmd_context> * out_mctx) {
     for (int attempt = 0; attempt < 2; ++attempt) {
-        if (ctx_server.is_mtmd_ready()) {
-            auto pinned = ctx_server.get_mctx_shared();
-            if (pinned || ctx_server.is_mtmd_ready()) {
-                if (out_mctx) {
-                    *out_mctx = std::move(pinned);
-                }
-                return true;
+        std::shared_ptr<mtmd_context> pinned;
+        if (ctx_server.acquire_ready_mctx_shared(&pinned)) {
+            if (out_mctx) {
+                *out_mctx = std::move(pinned);
             }
+            return true;
         }
-        if (!ctx_server.has_deferred_mmproj()) {
+        if (!ctx_server.can_load_or_reload_mmproj()) {
             err_msg = "image input is not supported - hint: if this is unexpected, you may need to provide the mmproj";
             err_kind = ERROR_TYPE_SERVER;
             return false;
@@ -174,14 +172,13 @@ bool server_routes::ensure_mmproj_loaded(
             err_kind = ERROR_TYPE_SERVER;
             return false;
         }
-        auto pinned = ctx_server.get_mctx_shared();
-        if (pinned || ctx_server.is_mtmd_ready()) {
+        if (ctx_server.acquire_ready_mctx_shared(&pinned)) {
             if (out_mctx) {
                 *out_mctx = std::move(pinned);
             }
             return true;
         }
-        // A concurrent RESET_CONVERSATION unloaded mmproj before we pinned it; retry once.
+        // A concurrent RESET_CONVERSATION or post-encode unload ran before we pinned it; retry once.
     }
     err_msg = "multimodal projector was unloaded concurrently; please retry";
     err_kind = ERROR_TYPE_UNAVAILABLE;
@@ -196,9 +193,9 @@ bool server_routes::ensure_mmproj_for_chat_body(
     bool want_image = false;
     bool want_audio = false;
     if (!chat_body_requests_media(body, want_image, want_audio)) {
-        return true; // text-only fast path: keep deferred mmproj unloaded
+        return true; // text-only fast path: keep deferred/unloaded mmproj unloaded
     }
-    if (ctx_server.has_deferred_mmproj()) {
+    if (ctx_server.can_load_or_reload_mmproj()) {
         std::string err_msg;
         error_type err_kind = ERROR_TYPE_SERVER;
         if (!ensure_mmproj_loaded(should_stop, err_msg, err_kind, out_mctx)) {
@@ -209,7 +206,7 @@ bool server_routes::ensure_mmproj_for_chat_body(
             return false;
         }
     } else if (out_mctx) {
-        *out_mctx = ctx_server.get_mctx_shared();
+        ctx_server.acquire_ready_mctx_shared(out_mctx);
     }
     if (ctx_server.is_mtmd_ready()) {
         if (want_image && !ctx_server.allows_image()) {
@@ -248,12 +245,17 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         // TODO: this log can become very long, put it behind a flag or think about a more compact format
         //SRV_DBG("Prompt: %s\n", prompt.is_string() ? prompt.get<std::string>().c_str() : prompt.dump(2).c_str());
 
-        std::shared_ptr<mtmd_context> mctx_guard = std::move(pinned_mctx);
-        if (!mctx_guard) {
-            mctx_guard = ctx_server.get_mctx_shared();
-        }
         const bool wants_media = !files.empty() || prompt_json_requests_media(prompt);
-        if (wants_media && !mctx_guard && ctx_server.has_deferred_mmproj()) {
+        std::shared_ptr<mtmd_context> mctx_guard = std::move(pinned_mctx);
+        bool mctx_is_ready = (mctx_guard != nullptr);
+        if (!mctx_guard) {
+            if (wants_media) {
+                mctx_is_ready = ctx_server.acquire_ready_mctx_shared(&mctx_guard);
+            } else {
+                mctx_guard = ctx_server.get_mctx_shared();
+            }
+        }
+        if (wants_media && !mctx_is_ready && ctx_server.can_load_or_reload_mmproj()) {
             std::string err_msg;
             error_type err_kind = ERROR_TYPE_SERVER;
             if (!ensure_mmproj_loaded(req.should_stop, err_msg, err_kind, &mctx_guard)) {
@@ -935,7 +937,7 @@ void server_routes::init_routes() {
             return res;
         }
         std::shared_ptr<mtmd_context> pinned_mctx;
-        if (ctx_server.has_deferred_mmproj()) {
+        if (ctx_server.can_load_or_reload_mmproj()) {
             std::string err_msg;
             error_type err_kind = ERROR_TYPE_SERVER;
             if (!ensure_mmproj_loaded(req.should_stop, err_msg, err_kind, &pinned_mctx)) {
@@ -945,7 +947,7 @@ void server_routes::init_routes() {
                 return res;
             }
         } else {
-            pinned_mctx = ctx_server.get_mctx_shared();
+            ctx_server.acquire_ready_mctx_shared(&pinned_mctx);
         }
         if (!ctx_server.allows_audio()) {
             res->error(format_error_response("The current model does not support audio input.", ERROR_TYPE_NOT_SUPPORTED));
@@ -1431,8 +1433,12 @@ std::unique_ptr<server_res_generator> server_routes::handle_embeddings_impl(cons
         }
     }
 
-    std::shared_ptr<mtmd_context> mctx_guard = ctx_server.get_mctx_shared();
-    if (!mctx_guard && prompt_json_requests_media(prompt) && ctx_server.has_deferred_mmproj()) {
+    const bool wants_media = prompt_json_requests_media(prompt);
+    std::shared_ptr<mtmd_context> mctx_guard;
+    const bool mctx_is_ready = wants_media
+        ? ctx_server.acquire_ready_mctx_shared(&mctx_guard)
+        : ((mctx_guard = ctx_server.get_mctx_shared()), false);
+    if (wants_media && !mctx_is_ready && ctx_server.can_load_or_reload_mmproj()) {
         std::string err_msg;
         error_type err_kind = ERROR_TYPE_SERVER;
         if (!ensure_mmproj_loaded(req.should_stop, err_msg, err_kind, &mctx_guard)) {
