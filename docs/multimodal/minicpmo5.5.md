@@ -92,6 +92,38 @@ T2W_EXPORT_CACHE_DIR=./MiniCPM-o-5_5-gguf/token2wav-gguf \
     ./build/bin/llama-omni-cli -m ./MiniCPM-o-5_5-gguf/model.gguf --test tools/omni/assets/default_ref_audio/default_ref_audio 0
 ```
 
+### Sidecar selection and precision comparisons
+
+The C++ Omni runtime automatically prefers the available `encoder-Q8_0.gguf`,
+`flow_matching-Q8_0.gguf`, and `flow_extra-Q8_0.gguf` in the bundle's
+`token2wav-gguf/` directory, paired with `causal_hift-F16.gguf` when available.
+It can also load older bundles with unsuffixed files. Set `OMNI_T2W_PRECISION`
+in the runtime process to compare weight sets:
+
+| Value | Encoder and flow matching | Flow extra | Vocoder |
+|---|---|---|---|
+| `q8_0` | Q8_0 | Q8_0 | F16 CausalHiFT |
+| `f16` | F16 | F16 if available, otherwise F32 | F16 CausalHiFT |
+| `f32` | F32 (including the original unsuffixed files) | F32 | F32 CausalHiFT |
+
+A forced set must be present for C++ Token2Wav to initialize. Backend fallback
+to CPU reuses the selected files. Startup logs show the paths used.
+
+Android video calls and native duplex auto-discovery prefer the compact
+`MiniCPM-o-5-vision-Q8_0-pad4320.gguf` and fall back to
+`MiniCPM-o-5-vision-F16-pad4320.gguf` when Q8_0 is absent. Set
+`OMNI_VISION_PRECISION=q8_0` or `OMNI_VISION_PRECISION=f16` in the runtime
+process to select that compact file explicitly. A native caller that passes an
+explicit vision path controls its own selection.
+
+The `vision-4x` weights are intended for simplex OCR and VQA. Both projector
+variants use `clip.projector_type=minicpmv4_7` and 14-pixel patches. For a 448-pixel
+square tile, the compact scale-factor-4 projector uses the intermediate
+ViT merger and produces 64 tokens. The scale-factor-2 projector omits that
+merger and produces 256 tokens. The GGUF controls the scale. The C++ prefill
+path reads the resulting grid and token count from the vision encoder.
+For live video, `max_slice_nums=1` limits the frame to the overview tile.
+
 ### 2.3 One-Command Full Bundle Conversion (`convert_o55.sh`)
 
 `tools/omni/convert/convert_o55.sh` converts all sub-modules (LLM, Vision `mmproj`, Whisper APM, 20L Llama TTS + Semantic Projector) and stages `token2wav-gguf/` in one command:

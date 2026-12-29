@@ -2,6 +2,7 @@
 #include "vision.h"
 #include "audition.h"
 #include "omni.h"
+#include "sidecar-paths.h"
 #include "token2wav/token2wav-impl.h"
 #include "voxcpm2/voxcpm2_wav.h"
 
@@ -5254,27 +5255,32 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
         }));
     }
     if (media_type == 2 && params->vpm_model.empty()) {
-        // MiniCPM-o 5.5 downsample_mode naming:
-        // - vision-{Q8_0,F16}-pad4320.gguf    = 16x downsample (64 tok/frame, vit_merger fast duplex video head)
-        // - vision-4x-{Q8_0,F16}-pad4320.gguf = 4x downsample  (256 tok/tile, high-res simplex OCR/VQA head)
-        params->vpm_model = first_existing_local(expand_sidecar_cands(
-            duplex_mode
-                ? std::vector<std::string>{
-                      "/vision/MiniCPM-o-5-vision-Q8_0-pad4320.gguf",
-                      "/vision/MiniCPM-o-5-vision-F16-pad4320.gguf",
-                      "/vision/MiniCPM-o-5-vision-F16.gguf",
-                      "/vision/mmproj-model-f16.gguf",
-                      "/vision/MiniCPM-o-4_5-vision-F16.gguf",
-                  }
-                : std::vector<std::string>{
-                      "/vision/MiniCPM-o-5-vision-4x-Q8_0-pad4320.gguf",
-                      "/vision/MiniCPM-o-5-vision-4x-F16-pad4320.gguf",
-                      "/vision/MiniCPM-o-5-vision-Q8_0-pad4320.gguf",
-                      "/vision/MiniCPM-o-5-vision-F16-pad4320.gguf",
-                      "/vision/MiniCPM-o-5-vision-F16.gguf",
-                      "/vision/mmproj-model-f16.gguf",
-                      "/vision/MiniCPM-o-4_5-vision-F16.gguf",
-                  }));
+        if (duplex_mode) {
+            // The compact 16x head produces 64 tokens per square video frame.
+            const char * override = std::getenv("OMNI_VISION_PRECISION");
+            auto precision = omni_sidecars::parse_precision(override);
+            if (precision == omni_sidecars::precision::f32 ||
+                (override && *override && precision == omni_sidecars::precision::automatic)) {
+                LOG_WRN("Vision: invalid OMNI_VISION_PRECISION (expected f16 or q8_0); using auto\n");
+                precision = omni_sidecars::precision::automatic;
+            }
+            params->vpm_model = omni_sidecars::resolve_duplex_vision(sidecar_roots, precision);
+            if (params->vpm_model.empty()) {
+                LOG_WRN("Vision: no duplex projector found for OMNI_VISION_PRECISION=%s\n",
+                        override && *override ? override : "auto");
+            }
+        } else {
+            // The 4x head produces 256 tokens per square tile for simplex OCR/VQA.
+            params->vpm_model = first_existing_local(expand_sidecar_cands({
+                "/vision/MiniCPM-o-5-vision-4x-Q8_0-pad4320.gguf",
+                "/vision/MiniCPM-o-5-vision-4x-F16-pad4320.gguf",
+                "/vision/MiniCPM-o-5-vision-Q8_0-pad4320.gguf",
+                "/vision/MiniCPM-o-5-vision-F16-pad4320.gguf",
+                "/vision/MiniCPM-o-5-vision-F16.gguf",
+                "/vision/mmproj-model-f16.gguf",
+                "/vision/MiniCPM-o-4_5-vision-F16.gguf",
+            }));
+        }
     }
     if (use_tts && params->tts_model.empty()) {
         std::vector<std::string> tts_cands;
@@ -5302,93 +5308,14 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
     std::string encoder_gguf, flow_matching_gguf, flow_extra_gguf, vocoder_gguf, prompt_cache_gguf;
     std::string dev_t2m_lower, coreml_model_path;
     bool all_files_exist = false;
+    const char * precision_override = nullptr;
     const auto has_prompt_file = [](const std::string & path) {
         if (path.empty()) return false;
         std::ifstream stream(path, std::ios::binary);
         return stream.good() && stream.peek() != std::char_traits<char>::eof();
     };
-    if (use_tts) {
-        // Check if token2wav model files exist
-        // 优先检查 HF 模型目录下的 token2wav-gguf (tts_bin_dir 的父目录或 bundle 根目录)
-        // 目录结构: {model_dir}/token2wav-gguf/
-        std::string gguf_root_dir = parent_dir_local(tts_bin_dir);
-        if (gguf_root_dir.empty() && !params->tts_model.empty()) {
-            gguf_root_dir = parent_dir_local(parent_dir_local(params->tts_model));
-        }
-        auto has_t2w_encoder_in_dir = [&](const std::string & dir) -> bool {
-            return !dir.empty() && (
-                file_exists_local(dir + "/encoder-F16.gguf") ||
-                file_exists_local(dir + "/encoder-Q8_0.gguf") ||
-                file_exists_local(dir + "/encoder.gguf")
-            );
-        };
-        ctx_omni->token2wav_model_dir = gguf_root_dir.empty()
-            ? std::string()
-            : (gguf_root_dir + "/token2wav-gguf");
-        if (!has_t2w_encoder_in_dir(ctx_omni->token2wav_model_dir)) {
-            for (const auto & root : sidecar_roots) {
-                const std::string cand_dir = root + "/token2wav-gguf";
-                if (has_t2w_encoder_in_dir(cand_dir)) {
-                    ctx_omni->token2wav_model_dir = cand_dir;
-                    break;
-                }
-            }
-        }
-        if (!has_t2w_encoder_in_dir(ctx_omni->token2wav_model_dir)) {
-            // 尝试备用路径 (本地开发用)
-            ctx_omni->token2wav_model_dir = "tools/omni/token2wav-gguf";
-            print_with_timestamp("Token2Wav: trying fallback path %s\n", ctx_omni->token2wav_model_dir.c_str());
-        } else {
-            print_with_timestamp("Token2Wav: found models in %s\n", ctx_omni->token2wav_model_dir.c_str());
-        }
-
-        // Device configuration - 使用 omni_init 传入的 token2wav_device 参数
-        // 格式: "vulkan", "gpu", "gpu:0", "gpu:1", "cpu"
-        dev_t2m_lower = token2wav_device;
-        for (char & ch : dev_t2m_lower) {
-            if (ch >= 'A' && ch <= 'Z') {
-                ch = static_cast<char>(ch - 'A' + 'a');
-            }
-        }
-        // In live full-duplex calls, prefer Q8_0 DiT/encoder weights even on Vulkan0:
-        // verified 100.4% speed parity vs F16 (861 ms vs 832 ms / 1.0s chunk, -14.7% init time)
-        // while saving ~250 MiB unified GPU RAM alongside 35B MoE + HTP0 ViT + APM.
-        const bool prefer_f16_t2m = !duplex_mode && (
-            (dev_t2m_lower.find("vulkan") != std::string::npos) ||
-            (dev_t2m_lower.find("gpu")    != std::string::npos));
-
-        const std::string & t2w_dir = ctx_omni->token2wav_model_dir;
-        encoder_gguf = prefer_f16_t2m
-            ? first_existing_local({
-                  t2w_dir + "/encoder-F16.gguf",
-                  t2w_dir + "/encoder-Q8_0.gguf",
-                  t2w_dir + "/encoder.gguf",
-              })
-            : first_existing_local({
-                  t2w_dir + "/encoder-Q8_0.gguf",
-                  t2w_dir + "/encoder.gguf",
-                  t2w_dir + "/encoder-F16.gguf",
-              });
-        flow_matching_gguf = prefer_f16_t2m
-            ? first_existing_local({
-                  t2w_dir + "/flow_matching-F16.gguf",
-                  t2w_dir + "/flow_matching-Q8_0.gguf",
-                  t2w_dir + "/flow_matching.gguf",
-              })
-            : first_existing_local({
-                  t2w_dir + "/flow_matching-Q8_0.gguf",
-                  t2w_dir + "/flow_matching.gguf",
-                  t2w_dir + "/flow_matching-F16.gguf",
-              });
-        flow_extra_gguf = first_existing_local({
-            t2w_dir + "/flow_extra-Q8_0.gguf",
-            t2w_dir + "/flow_extra.gguf",
-        });
-        vocoder_gguf = first_existing_local({
-            t2w_dir + "/causal_hift-F16.gguf",
-            t2w_dir + "/causal_hift.gguf",
-            t2w_dir + "/hifigan2.gguf",
-        });
+    const auto find_prompt_cache = [&](const std::string & t2w_dir) {
+        std::string cache;
         const char * env_prompt_cache = prompt_cache ? prompt_cache->c_str() : nullptr;
         if (env_prompt_cache && env_prompt_cache[0] != '\0') {
             const std::string req_pc(env_prompt_cache);
@@ -5404,12 +5331,12 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
             }
             for (const auto & cand : env_pc_cands) {
                 if (has_prompt_file(cand)) {
-                    prompt_cache_gguf = cand;
+                    cache = cand;
                     break;
                 }
             }
         }
-        if (prompt_cache_gguf.empty()) {
+        if (cache.empty()) {
             const std::vector<std::string> pc_cands = duplex_mode
                 ? std::vector<std::string>{
                       t2w_dir + "/prompt_cache-nt3.gguf",
@@ -5429,23 +5356,58 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
                   };
             for (const auto & cand : pc_cands) {
                 if (has_prompt_file(cand)) {
-                    prompt_cache_gguf = cand;
+                    cache = cand;
                     break;
                 }
             }
         }
 
-        // Check if all files exist
-        all_files_exist = true;
-        std::vector<std::string> gguf_files = {encoder_gguf, flow_matching_gguf, flow_extra_gguf, vocoder_gguf};
-        for (const auto& file : gguf_files) {
-            std::ifstream f(file);
-            if (!f.good()) {
-                all_files_exist = false;
-                break;
+        return cache;
+    };
+    const auto find_prompt_bundle = [&](const std::string & t2w_dir) -> std::string {
+        for (const auto & dir : {t2w_dir, t2w_dir + "/prompt_bundle_en", t2w_dir + "/prompt_bundle_zh"}) {
+            omni::flow::Token2Mel::PromptBundle prompt;
+            if (has_prompt_file(dir + "/spk_f32.bin") &&
+                omni::flow::Token2Mel::load_prompt_bundle_dir(dir, prompt)) {
+                return dir;
             }
         }
-
+        return {};
+    };
+    std::string selected_prompt_bundle;
+    if (use_tts) {
+        precision_override = std::getenv("OMNI_T2W_PRECISION");
+        const auto precision = omni_sidecars::parse_precision(precision_override);
+        if (precision_override && *precision_override && precision == omni_sidecars::precision::automatic) {
+            LOG_WRN("Token2Wav: invalid OMNI_T2W_PRECISION (expected f16, f32 or q8_0); using auto\n");
+        }
+        std::vector<std::string> candidates;
+        const auto tts_root = parent_dir_local(tts_bin_dir.empty() ? parent_dir_local(params->tts_model) : tts_bin_dir);
+        if (!tts_root.empty()) candidates.push_back(tts_root + "/token2wav-gguf");
+        for (const auto & root : sidecar_roots) {
+            const auto candidate = root + "/token2wav-gguf";
+            if (std::find(candidates.begin(), candidates.end(), candidate) == candidates.end()) {
+                candidates.push_back(candidate);
+            }
+        }
+        candidates.push_back("tools/omni/token2wav-gguf");
+        for (const auto & dir : candidates) {
+            auto paths = omni_sidecars::resolve_token2wav(dir, precision);
+            if (!paths) continue;
+            auto cache = find_prompt_cache(dir);
+            auto bundle = cache.empty() ? find_prompt_bundle(dir) : std::string();
+            if (cache.empty() && bundle.empty()) continue;
+            ctx_omni->token2wav_model_dir = dir;
+            encoder_gguf = std::move(paths.encoder);
+            flow_matching_gguf = std::move(paths.flow_matching);
+            flow_extra_gguf = std::move(paths.flow_extra);
+            vocoder_gguf = std::move(paths.vocoder);
+            prompt_cache_gguf = std::move(cache);
+            selected_prompt_bundle = std::move(bundle);
+            all_files_exist = true;
+            break;
+        }
+        if (ctx_omni->token2wav_model_dir.empty()) ctx_omni->token2wav_model_dir = candidates.front();
         // CoreML 后端选择：通过 params->token2wav_coreml_model_path 控制。
         // - 空字符串（默认）：纯 GPU/GGUF 路径，不启用 CoreML。
         // - "auto"：自动在 token2wav-gguf 目录查找 CoreML 模型。
@@ -5707,6 +5669,9 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
             return true;
         }
         const std::string device_token2mel = parallel ? "Vulkan0" : token2wav_device;
+        dev_t2m_lower = device_token2mel;
+        std::transform(dev_t2m_lower.begin(), dev_t2m_lower.end(), dev_t2m_lower.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
         const std::string & t2w_dir = ctx_omni->token2wav_model_dir;
         if (all_files_exist && !ctx_omni->use_python_token2wav) {
             print_with_timestamp("Token2Wav: all model files found (enc=%s, fm=%s, extra=%s, voc=%s), initializing session...\n",
@@ -5754,19 +5719,11 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
                 loaded_cache = init_ok;
 #endif
             }
-            std::string prompt_bundle_dir;
-            if (!init_ok) {
-                for (const std::string & cand : {
-                         ctx_omni->token2wav_model_dir,
-                         ctx_omni->token2wav_model_dir + "/prompt_bundle_en",
-                         ctx_omni->token2wav_model_dir + "/prompt_bundle_zh",
-                         std::string("tools/omni/assets/default_ref_audio") }) {
-                    omni::flow::Token2Mel::PromptBundle prompt;
-                    if (has_prompt_file(cand + "/spk_f32.bin") &&
-                        omni::flow::Token2Mel::load_prompt_bundle_dir(cand, prompt)) {
-                        prompt_bundle_dir = cand;
-                        break;
-                    }
+            std::string prompt_bundle_dir = selected_prompt_bundle;
+            if (!init_ok && prompt_bundle_dir.empty()) {
+                prompt_bundle_dir = find_prompt_bundle(t2w_dir);
+                if (prompt_bundle_dir.empty()) {
+                    prompt_bundle_dir = find_prompt_bundle("tools/omni/assets/default_ref_audio");
                 }
             }
             if (!init_ok && !prompt_bundle_dir.empty()) {
@@ -5776,7 +5733,7 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
                         encoder_gguf, flow_matching_gguf, flow_extra_gguf, prompt_bundle_dir,
                         vocoder_gguf, device_token2mel, device_vocoder, bundle_timesteps, 1.0f);
             }
-            // Fallback to CPU (prefer Q8_0 weights on CPU when available)
+            // Retry on CPU with the same weights for precision A/B runs.
             bool t2w_used_gpu = init_ok && (
                 (dev_t2m_lower.find("vulkan") != std::string::npos) ||
                 (dev_t2m_lower.find("gpu")    != std::string::npos));
@@ -5786,19 +5743,11 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
 #ifdef __ANDROID__
                 cpu_retry = true;
 #endif
-                const std::string cpu_encoder_gguf = first_existing_local({
-                    t2w_dir + "/encoder-Q8_0.gguf",
-                    encoder_gguf,
-                });
-                const std::string cpu_flow_matching_gguf = first_existing_local({
-                    t2w_dir + "/flow_matching-Q8_0.gguf",
-                    flow_matching_gguf,
-                });
                 ctx_omni->token2wav_session.reset();
                 ctx_omni->token2wav_session = std::make_unique<omni::flow::Token2WavSession>();
                 if (!prompt_cache_gguf.empty()) {
                     init_ok = ctx_omni->token2wav_session->init_from_prompt_cache_gguf(
-                            cpu_encoder_gguf, cpu_flow_matching_gguf, flow_extra_gguf, prompt_cache_gguf,
+                            encoder_gguf, flow_matching_gguf, flow_extra_gguf, prompt_cache_gguf,
                             vocoder_gguf, "cpu", "cpu", /*n_timesteps=*/ 0, 1.0f);
 #ifdef __ANDROID__
                     loaded_cache = init_ok;
@@ -5806,7 +5755,7 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
                 }
                 if (!init_ok && !prompt_bundle_dir.empty()) {
                     init_ok = ctx_omni->token2wav_session->init_from_prompt_bundle(
-                            cpu_encoder_gguf, cpu_flow_matching_gguf, flow_extra_gguf, prompt_bundle_dir,
+                            encoder_gguf, flow_matching_gguf, flow_extra_gguf, prompt_bundle_dir,
                             vocoder_gguf, "cpu", "cpu", bundle_timesteps, 1.0f);
                 }
             }
@@ -5831,8 +5780,9 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
                 ctx_omni->token2wav_session.reset();
                 print_with_timestamp("Token2Wav: initialization failed\n");
             }
-        } else {
-            print_with_timestamp("Token2Wav: model files not found in %s\n", ctx_omni->token2wav_model_dir.c_str());
+        } else if (!ctx_omni->use_python_token2wav) {
+            print_with_timestamp("Token2Wav: no complete model set in %s for OMNI_T2W_PRECISION=%s\n",
+                                 t2w_dir.c_str(), precision_override && *precision_override ? precision_override : "auto");
         }
 
         return true;

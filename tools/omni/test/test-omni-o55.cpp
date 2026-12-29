@@ -1,4 +1,7 @@
+#include "audition.h"
 #include "omni.h"
+#include "sidecar-paths.h"
+#include "vision.h"
 #include "tts-condition-graph.h"
 #include "token2wav/token2wav.h"
 
@@ -9,6 +12,7 @@
 #include "llama-cpp.h"
 #include "../../../src/llama-ext.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -28,6 +32,153 @@
             return 1;                                                           \
         }                                                                       \
     } while (0)
+
+static int test_sidecar_paths() {
+    namespace fs = std::filesystem;
+    using namespace omni_sidecars;
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto path = fs::temp_directory_path() / ("test-omni-sidecars-" + std::to_string(stamp));
+    CHECK(fs::create_directory(path));
+    struct cleanup_dir {
+        fs::path path;
+        ~cleanup_dir() {
+            std::error_code error;
+            fs::remove_all(path, error);
+        }
+    } cleanup{path};
+    const gguf_context_ptr fixture(gguf_init_empty());
+    const auto write = [&](const char * name) {
+        return gguf_write_to_file(fixture.get(), (path / name).string().c_str(), false);
+    };
+
+    CHECK(parse_precision(nullptr) == precision::automatic);
+    CHECK(parse_precision("q8_0") == precision::q8_0);
+    CHECK(parse_precision("f16") == precision::f16);
+    CHECK(parse_precision("f32") == precision::f32);
+    CHECK(parse_precision("invalid") == precision::automatic);
+    CHECK(!resolve_token2wav(path.string(), precision::automatic));
+
+    for (const char * name : {"encoder.gguf", "flow_matching.gguf", "flow_extra.gguf", "causal_hift.gguf",
+                              "encoder-F16.gguf", "flow_matching-F16.gguf", "causal_hift-F16.gguf",
+                              "encoder-Q8_0.gguf", "flow_matching-Q8_0.gguf", "flow_extra-Q8_0.gguf"}) {
+        CHECK(write(name));
+    }
+    const auto q8 = resolve_token2wav(path.string(), precision::automatic);
+    CHECK(q8);
+    CHECK(fs::path(q8.encoder).filename() == "encoder-Q8_0.gguf");
+    CHECK(fs::path(q8.flow_matching).filename() == "flow_matching-Q8_0.gguf");
+    CHECK(fs::path(q8.flow_extra).filename() == "flow_extra-Q8_0.gguf");
+    CHECK(fs::path(q8.vocoder).filename() == "causal_hift-F16.gguf");
+    CHECK(resolve_token2wav(path.string(), precision::q8_0));
+
+    const auto f16 = resolve_token2wav(path.string(), precision::f16);
+    CHECK(f16);
+    CHECK(fs::path(f16.encoder).filename() == "encoder-F16.gguf");
+    CHECK(fs::path(f16.flow_matching).filename() == "flow_matching-F16.gguf");
+    CHECK(fs::path(f16.flow_extra).filename() == "flow_extra.gguf");
+    CHECK(f16.vocoder == q8.vocoder);
+
+    const auto f32 = resolve_token2wav(path.string(), precision::f32);
+    CHECK(f32);
+    CHECK(fs::path(f32.encoder).filename() == "encoder.gguf");
+    CHECK(fs::path(f32.flow_matching).filename() == "flow_matching.gguf");
+    CHECK(fs::path(f32.flow_extra).filename() == "flow_extra.gguf");
+    CHECK(fs::path(f32.vocoder).filename() == "causal_hift.gguf");
+    CHECK(write("encoder-F32.gguf"));
+    CHECK(fs::path(resolve_token2wav(path.string(), precision::f32).encoder).filename() == "encoder-F32.gguf");
+
+    CHECK(write("flow_matching-Q8_0.gguf.part"));
+    std::ofstream(path / "encoder-Q8_0.gguf", std::ios::trunc) << "GGUF";
+    const auto fallback = resolve_token2wav(path.string(), precision::automatic);
+    CHECK(fallback && fallback.encoder == f32.encoder && fallback.flow_matching == f32.flow_matching);
+    CHECK(!resolve_token2wav(path.string(), precision::q8_0));
+
+    CHECK(fs::create_directory(path / "vision"));
+    CHECK(write("vision/MiniCPM-o-5-vision-4x-Q8_0-pad4320.gguf"));
+    CHECK(write("vision/MiniCPM-o-5-vision-F16-pad4320.gguf"));
+    const auto vision = [&](precision requested) {
+        return fs::path(resolve_duplex_vision({path.string()}, requested)).filename().string();
+    };
+    CHECK(vision(precision::automatic) == "MiniCPM-o-5-vision-F16-pad4320.gguf");
+    CHECK(vision(precision::q8_0).empty());
+    CHECK(write("vision/MiniCPM-o-5-vision-Q8_0-pad4320.gguf"));
+    CHECK(vision(precision::automatic) == "MiniCPM-o-5-vision-Q8_0-pad4320.gguf");
+    CHECK(vision(precision::f16) == "MiniCPM-o-5-vision-F16-pad4320.gguf");
+    return 0;
+}
+
+// Optional CPU smoke test against an installed MiniCPM-o 5.5 bundle.
+static int test_installed_sidecars(const std::string & root) {
+    const auto finite = [](const std::vector<float> & data) {
+        return !data.empty() && std::all_of(data.begin(), data.end(), [](float x) { return std::isfinite(x); });
+    };
+
+    for (const int scale : {4, 2}) {
+        const std::string path = root + (scale == 4
+            ? "/vision/MiniCPM-o-5-vision-Q8_0-pad4320.gguf"
+            : "/vision/MiniCPM-o-5-vision-4x-Q8_0-pad4320.gguf");
+        vision_context_params params;
+        params.use_gpu = false;
+        std::unique_ptr<vision_ctx, decltype(&vision_free)> ctx(vision_init(path.c_str(), params), vision_free);
+        CHECK(ctx && vision_get_scale_factor(ctx.get()) == scale);
+        vision_set_max_slice_nums(ctx.get(), 1);
+        vision_image_u8 image{448, 448, std::vector<uint8_t>(448 * 448 * 3, 127)};
+        vision_image_f32_batch tiles;
+        CHECK(vision_image_preprocess(ctx.get(), &image, &tiles));
+        CHECK(tiles.entries.size() == 1);
+        const int tokens = vision_n_output_tokens_for_image(ctx.get(), tiles.entries[0].get());
+        CHECK(tokens == (scale == 4 ? 64 : 256));
+        std::vector<float> embedding(size_t(tokens) * vision_n_mmproj_embd(ctx.get()));
+        CHECK(vision_image_encode(ctx.get(), 8, tiles.entries[0].get(), embedding.data()));
+        CHECK(finite(embedding));
+        std::printf("CPU vision: %d tokens, finite embeddings (%s)\n", tokens, path.c_str());
+    }
+
+    {
+        const auto path = root + "/audio/MiniCPM-o-5-audio-Q8_0.gguf";
+        std::unique_ptr<audition_ctx, decltype(&audition_free)> ctx(
+            audition_init(path.c_str(), {false, GGML_LOG_LEVEL_INFO}), audition_free);
+        CHECK(ctx);
+        const std::vector<float> samples(WHISPER_SAMPLE_RATE, 0.01f);
+        std::vector<whisper_preprocessor::whisper_mel> mels;
+        CHECK(whisper_preprocessor::preprocess_audio(samples.data(), samples.size(), audition_get_mel_filters(ctx.get()), mels));
+        CHECK(mels.size() == 1);
+        audition_audio_f32 mel{mels[0].n_len, mels[0].n_mel, std::move(mels[0].data)};
+        const int tokens = audition_n_output_tokens(ctx.get(), &mel);
+        CHECK(tokens > 0);
+        std::vector<float> embedding(size_t(tokens) * audition_n_mmproj_embd(ctx.get()));
+        CHECK(audition_audio_encode(ctx.get(), 8, &mel, embedding.data()));
+        CHECK(finite(embedding));
+        std::printf("CPU Q8_0 audio: %d tokens, finite embeddings\n", tokens);
+    }
+
+    {
+        const auto path = root + "/tts/MiniCPM-o-5-tts-Q8_0.gguf";
+        auto params = llama_model_default_params();
+        params.n_gpu_layers = 0;
+        params.partial_load = true;
+        const llama_model_ptr model(llama_model_load_from_file(path.c_str(), params));
+        CHECK(model);
+        std::unique_ptr<omni_context, decltype(&omni_free)> ctx(new omni_context, omni_free);
+        ctx->use_tts = true;
+        CHECK(load_tts_weights_from_gguf(ctx.get(), path.c_str()));
+        std::printf("CPU Q8_0 TTS: decoder and auxiliary tensors loaded\n");
+    }
+
+    {
+        const auto dir = root + "/token2wav-gguf";
+        const auto paths = omni_sidecars::resolve_token2wav(dir, omni_sidecars::precision::q8_0);
+        CHECK(paths);
+        omni::flow::Token2WavSession session;
+        CHECK(session.init_from_prompt_cache_gguf(paths.encoder, paths.flow_matching, paths.flow_extra,
+                                                  dir + "/prompt_cache-nt3.gguf", paths.vocoder, "cpu", "cpu", 0));
+        std::vector<float> pcm;
+        CHECK(session.feed_tokens(std::vector<int32_t>(50, 1), true, pcm));
+        CHECK(finite(pcm));
+        std::printf("CPU Q8_0 Token2Wav with F16 vocoder: %zu finite PCM samples\n", pcm.size());
+    }
+    return 0;
+}
 
 static int test_audition_pool2d_parity() {
     constexpr int channels = 7;
@@ -1028,7 +1179,14 @@ static int test_audio_final_marker_retains_originating_generation() {
 
 int test_omni_o55_vpm();
 
-int main() {
+int main(int argc, char ** argv) {
+    if (argc == 3 && std::strcmp(argv[1], "--sidecars") == 0) {
+        llama_backend_init();
+        const int result = test_installed_sidecars(argv[2]);
+        llama_backend_free();
+        return result;
+    }
+    if (test_sidecar_paths() != 0) return 1;
     if (test_omni_o55_vpm() != 0) return 1;
     if (test_concurrent_backend_registration() != 0) return 1;
     if (test_audio_final_marker_retains_originating_generation() != 0) return 1;

@@ -332,6 +332,8 @@ class MiniCpmO55CatalogTest {
         val siblingVision = writeSidecar(sibling, vision)
         val sharedVision = writeSidecar(shared, vision, verified = false)
         assertEquals(siblingVision.absolutePath, OmniVoiceSession.resolveOmniVisionPath(own, hq4))
+        assertEquals(siblingVision.absolutePath, ModelStorage.resolveOmniVideoPath(own, hq4, "f16"))
+        assertNull(ModelStorage.resolveOmniVideoPath(own, hq4, "q8_0"))
         writeSidecar(shared, vision)
         val staged = File(models, "downloads/payload/$vision")
         assertFalse(ModelStorage.reuseOmniDownloadSidecar(models, hq4, hq4.ggufFileName, sha, staged) {})

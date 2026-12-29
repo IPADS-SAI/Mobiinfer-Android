@@ -250,9 +250,12 @@ class OmniEngine : AutoCloseable {
         cacheDir: File? = null,
     ): Boolean {
         val llmPath = File(modelDir, model.ggufFileName).absolutePath
-        val visionPath = model.mmprojFileName?.let { File(modelDir, it).absolutePath }.orEmpty()
-        val audioPath = model.audioFileName?.let { File(modelDir, it).absolutePath }.orEmpty()
-        val ttsPath = ModelStorage.resolveEffectiveOmniTtsPath(modelDir, model).orEmpty()
+        val visionPath = if (duplexMode) ModelStorage.resolveOmniVideoPath(modelDir, model).orEmpty()
+            else ModelStorage.resolveEffectiveMmprojPath(modelDir, model).orEmpty()
+        val audioPath = ModelStorage.resolveEffectiveOmniAudioPath(modelDir, model)
+            ?: model.audioFileName?.let { File(modelDir, it).absolutePath }.orEmpty()
+        val ttsPath = ModelStorage.resolveEffectiveOmniTtsPath(modelDir, model)
+            ?: model.ttsFileName?.let { File(modelDir, it).absolutePath }.orEmpty()
         val view = if (useTts && cacheDir != null && ttsPath.isNotEmpty()) {
             ModelStorage.prepareOmniSidecarView(cacheDir, modelDir, model, File(ttsPath))
         } else null

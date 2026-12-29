@@ -41,19 +41,24 @@ object ModelStorage {
         "encoder-F16.gguf",
         "encoder-Q8_0.gguf",
         "encoder.gguf",
+        "encoder-F32.gguf",
     )
     private val TOKEN2WAV_FLOW_MATCHING_CANDIDATES = listOf(
         "flow_matching-F16.gguf",
         "flow_matching-Q8_0.gguf",
         "flow_matching.gguf",
+        "flow_matching-F32.gguf",
     )
     private val TOKEN2WAV_FLOW_EXTRA_CANDIDATES = listOf(
         "flow_extra-Q8_0.gguf",
+        "flow_extra-F16.gguf",
         "flow_extra.gguf",
+        "flow_extra-F32.gguf",
     )
     private val TOKEN2WAV_VOCODER_CANDIDATES = listOf(
         "causal_hift-F16.gguf",
         "causal_hift.gguf",
+        "causal_hift-F32.gguf",
         "hifigan2.gguf",
     )
     private val TOKEN2WAV_PROMPT_CACHE_CANDIDATES = listOf(
@@ -248,6 +253,24 @@ object ModelStorage {
         // Only an explicitly associated projector belongs to a local package.
         if (model.isLocal || supportsSharedOmniSidecars(model)) return null
         return findSideloadedMmproj(modelRootDir, model.ggufFileName)?.absolutePath
+    }
+
+    internal fun resolveOmniVideoPath(
+        modelRootDir: File,
+        model: ModelInfo,
+        precision: String? = System.getenv("OMNI_VISION_PRECISION"),
+    ): String? {
+        if (!supportsSharedOmniSidecars(model) || !model.supportsDuplex) {
+            return resolveEffectiveMmprojPath(modelRootDir, model)
+        }
+        val catalogName = model.mmprojFileName ?: return null
+        val declared = catalogName.takeUnless { File(it).name.startsWith("MiniCPM-o-5-vision-4x-", ignoreCase = true) }
+        val candidates = when (precision) {
+            "q8_0" -> listOf(OMNI_VISION_Q8_0_PAD4320_REL)
+            "f16" -> listOf(OMNI_VISION_PAD4320_REL)
+            else -> listOfNotNull(OMNI_VISION_Q8_0_PAD4320_REL, OMNI_VISION_PAD4320_REL, declared, OMNI_VISION_F16_REL)
+        }
+        return resolveOmniSidecar(modelRootDir, model, candidates)?.absolutePath
     }
 
     /**

@@ -258,7 +258,11 @@ internal class OmniVoiceSession {
         val llmPath = ModelStorage.modelPath(context, model)
         val audioPath = resolveOmniAudioPath(directory, model)
         val ttsPath = resolveOmniTtsPath(directory, model)
-        val visionPath = if (heldTurn == null) resolveOmniVisionPath(directory, model) else ""
+        val visionPath = when {
+            heldTurn != null -> ""
+            startInDuplexWithVision -> resolveOmniVisionPath(directory, model)
+            else -> ModelStorage.resolveEffectiveMmprojPath(directory, model).orEmpty()
+        }
         val isFastQ8DuplexVision = isFastQ8DuplexVisionPath(visionPath)
         val expertsDir = model.expertsDirectory?.let { File(directory, it).absolutePath }.orEmpty()
 
@@ -2385,25 +2389,10 @@ internal class OmniVoiceSession {
         }
 
         internal fun isFastQ8DuplexVisionPath(visionPath: String): Boolean =
-            visionPath.contains("vision-Q8_0-pad4320", ignoreCase = true)
+            File(visionPath).name.equals("MiniCPM-o-5-vision-Q8_0-pad4320.gguf", ignoreCase = true)
 
-        internal fun resolveOmniVisionPath(directory: File, model: ModelInfo): String {
-            if (ModelStorage.supportsSharedOmniSidecars(model)) {
-                return ModelStorage.resolveEffectiveMmprojPath(directory, model).orEmpty()
-            }
-            // Official MiniCPM-o 5.5 §4.2: `vision-*-pad4320` is 16x downsampling = 64 tokens/frame
-            // (with 4x faster ViT layers 7..26), whereas `vision-4x-*` is 4x downsampling = 256 tokens/frame
-            // for heavy simplex OCR. Always prefer the compact 16x Q8_0 duplex head first.
-            return resolveFirstExistingSidecar(
-                directory,
-                listOfNotNull(
-                    "vision/MiniCPM-o-5-vision-Q8_0-pad4320.gguf",
-                    "vision/MiniCPM-o-5-vision-F16-pad4320.gguf",
-                    model.mmprojFileName,
-                    "vision/MiniCPM-o-5-vision-F16.gguf",
-                ),
-            ).orEmpty()
-        }
+        internal fun resolveOmniVisionPath(directory: File, model: ModelInfo): String =
+            ModelStorage.resolveOmniVideoPath(directory, model).orEmpty()
 
         private fun resolveFirstExistingSidecar(directory: File, relativeCandidates: List<String>): String? {
             for (rel in relativeCandidates) {
