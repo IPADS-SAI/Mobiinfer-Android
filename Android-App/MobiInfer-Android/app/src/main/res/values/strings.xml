@@ -627,6 +627,7 @@
     <string name="update_up_to_date">You are up to date</string>
     <string name="update_check_failed">Update check failed. Check your connection.</string>
     <string name="update_available_title">Version %1$s is available</string>
+    <string name="update_installed_notes_title">What’s new in %1$s</string>
     <string name="update_action">Update</string>
     <string name="update_later">Later</string>
     <string name="update_size">Download size: %.1f MB</string>

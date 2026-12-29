@@ -42,8 +42,18 @@ internal class OtaUpdateCoordinator(
             updateCheckStarted = true
         }
         activity.lifecycleScope.launch {
-            when (val result = UpdateChecker.check(activity, force = manual)) {
+            val installedVersion = UpdateChecker.installedVersionCode(activity)
+            @Suppress("DEPRECATION")
+            val packageInfo = activity.packageManager.getPackageInfo(activity.packageName, 0)
+            val showInstalledNotes = !manual && packageInfo.lastUpdateTime > packageInfo.firstInstallTime &&
+                updaterPrefs().getLong(KEY_LAST_NOTES_VERSION, 0L) != installedVersion
+            when (val result = UpdateChecker.check(
+                activity,
+                force = manual || showInstalledNotes,
+                includeInstalledNotes = showInstalledNotes,
+            )) {
                 is UpdateCheck.Available -> showUpdateDialog(result.info)
+                is UpdateCheck.Installed -> showInstalledNotesDialog(result.info)
                 UpdateCheck.UpToDate -> if (manual && !activity.isFinishing && !activity.isDestroyed) {
                     Toast.makeText(activity, R.string.update_up_to_date, Toast.LENGTH_SHORT).show()
                 }
@@ -93,24 +103,9 @@ internal class OtaUpdateCoordinator(
             sizeBytes = info.sizeBytes,
             formatSizeMb = { mb -> activity.getString(R.string.update_size, mb) },
         )
-        val density = activity.resources.displayMetrics.density
-        val padH = (24 * density).toInt()
-        val padTop = (14 * density).toInt()
-        val padBottom = (4 * density).toInt()
-        val notesView = TextView(activity).apply {
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-            setTextColor(ContextCompat.getColor(activity, R.color.settings_text_primary))
-            setLineSpacing(0f, 1.3f)
-            setPadding(padH, padTop, padH, padBottom)
-            movementMethod = LinkMovementMethod.getInstance()
-        }
-        Markwon.create(activity).setMarkdown(notesView, message)
-        val scrollView = ScrollView(activity).apply {
-            addView(notesView)
-        }
         val builder = AlertDialog.Builder(activity)
             .setTitle(activity.getString(R.string.update_available_title, info.versionName))
-            .setView(scrollView)
+            .setView(updateNotesView(message))
             .setPositiveButton(R.string.update_action) { _, _ -> startUpdate(info) }
         if (mandatory) {
             builder.setCancelable(false)
@@ -123,6 +118,39 @@ internal class OtaUpdateCoordinator(
         }
         updatePrompt = dialog
         dialog.show()
+    }
+
+    private fun showInstalledNotesDialog(info: UpdateInfo) {
+        if (activity.isFinishing || activity.isDestroyed || updatePrompt?.isShowing == true) return
+        val dialog = AlertDialog.Builder(activity)
+            .setTitle(activity.getString(R.string.update_installed_notes_title, info.versionName))
+            .setView(updateNotesView(info.notes))
+            .setPositiveButton(android.R.string.ok, null)
+            .create()
+        dialog.setOnDismissListener {
+            if (updatePrompt === dialog) updatePrompt = null
+        }
+        updatePrompt = dialog
+        dialog.show()
+        updaterPrefs().edit().putLong(KEY_LAST_NOTES_VERSION, info.versionCode).apply()
+    }
+
+    private fun updateNotesView(message: String): ScrollView {
+        val density = activity.resources.displayMetrics.density
+        val padH = (24 * density).toInt()
+        val padTop = (14 * density).toInt()
+        val padBottom = (4 * density).toInt()
+        val notesView = TextView(activity).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setTextColor(ContextCompat.getColor(activity, R.color.settings_text_primary))
+            setLineSpacing(0f, 1.3f)
+            setPadding(padH, padTop, padH, padBottom)
+            movementMethod = LinkMovementMethod.getInstance()
+        }
+        Markwon.create(activity).setMarkdown(notesView, message)
+        return ScrollView(activity).apply {
+            addView(notesView)
+        }
     }
 
     private fun startUpdate(info: UpdateInfo) {
@@ -232,6 +260,7 @@ internal class OtaUpdateCoordinator(
     companion object {
         private const val PREFS_NAME = "updater"
         private const val KEY_PENDING_APK = "pendingApk"
+        private const val KEY_LAST_NOTES_VERSION = "lastNotesVersion"
 
         internal fun shouldRunCheck(manual: Boolean, alreadyStarted: Boolean): Boolean =
             manual || !alreadyStarted

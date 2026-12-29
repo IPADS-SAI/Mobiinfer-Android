@@ -626,6 +626,7 @@
     <string name="update_up_to_date">已是最新版本</string>
     <string name="update_check_failed">檢查更新失敗，請檢查網路</string>
     <string name="update_available_title">發現新版本 %1$s</string>
+    <string name="update_installed_notes_title">%1$s 本次更新</string>
     <string name="update_action">更新</string>
     <string name="update_later">稍後</string>
     <string name="update_size">下載大小：%.1f MB</string>

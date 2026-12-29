@@ -9,8 +9,8 @@
 #   5. create the GitCode release and upload the APK + SHA256SUMS, and
 #      mirror the same assets + update.json to the GitHub release
 #      (enabled by default when pushing; pass --no-github to opt out)
-#   6. publish update.json (GitCode -> mirror -> GitHub) with fail-closed
-#      dual-channel mirror validation for both release and debug channels
+#   6. publish the stable update.json on GitCode's ota branch and the
+#      GitHub release, with validation for release and debug channels
 #
 # The App reads update.json from the endpoint baked into the build (see the
 # updateManifestUrl property in app/build.gradle.kts) at most once a day and
@@ -47,11 +47,9 @@
 #                          or publish update.json (implies --no-github unless
 #                          --with-github, and skips static-host mirror unless
 #                          explicitly enabled)
-#   --no-chengdu           Do not upload the APK / update.json to Chengdu
-#   --no-mirror-apk        Omit static-host APK URLs from update.json and skip
-#                          uploading APKs to the static host (still deploys
-#                          update.json when static-host deploy is active)
-#   --chengdu              Publish to Chengdu even together with --no-push
+#   --no-chengdu           Disable the optional static APK mirror (default)
+#   --no-mirror-apk        Omit static-host APK URLs and skip mirror uploads
+#   --chengdu              Enable the optional static APK mirror
 #   --allow-dirty          Tag HEAD even if the working tree has changes
 #   --allow-unpinned-cert  Skip the CERT_SHA256 signer-identity check
 #
@@ -99,7 +97,7 @@ MIN_SUPPORTED=0
 DO_BUILD=1
 DO_DEBUG_BUILD=1
 DO_PUSH=1
-DO_CHENGDU=1
+DO_CHENGDU=0
 DO_MIRROR_APK=1
 CHENGDU_EXPLICIT=0
 ALLOW_DIRTY=0
@@ -509,6 +507,11 @@ mv -f "$UPDATE_JSON_TMP" "$UPDATE_JSON"
 log "update.json"
 cat "$UPDATE_JSON"
 
+if (( DO_PUSH && ! PRERELEASE )); then
+    log "publishing update.json to GitCode's ota branch"
+    (cd "$ROOT" && bash scripts/publish-gitcode-ota.sh "$GITCODE_REMOTE" "$UPDATE_JSON")
+fi
+
 if (( DO_GITHUB && DO_PUSH )); then
     log "uploading update.json to GitHub release $TAG"
     gh release upload "$TAG" "$UPDATE_JSON" -R "$GITHUB_REPO" --clobber
@@ -516,32 +519,25 @@ fi
 
 # ---------------------------------------------------------------- Chengdu
 
-if (( DO_CHENGDU )); then
+if (( DO_CHENGDU && DO_MIRROR_APK )); then
     log "deploying to $CHENGDU_HOST"
     scp_opts=(-F "${HOME}/.ssh/config" -o BatchMode=yes)
-    if (( DO_MIRROR_APK )); then
-        ssh "${scp_opts[@]}" "$CHENGDU_HOST" "mkdir -p '$CHENGDU_WEBROOT/apk'"
-        scp "${scp_opts[@]}" "$DIST_APK" "$DIST/SHA256SUMS" \
-            "$CHENGDU_HOST:$CHENGDU_WEBROOT/apk/"
-        if (( DO_DEBUG )); then
-            scp "${scp_opts[@]}" "$DEBUG_APK" "$CHENGDU_HOST:$CHENGDU_WEBROOT/apk/"
-        fi
-    else
-        ssh "${scp_opts[@]}" "$CHENGDU_HOST" "mkdir -p '$CHENGDU_WEBROOT'"
+    ssh "${scp_opts[@]}" "$CHENGDU_HOST" "mkdir -p '$CHENGDU_WEBROOT/apk'"
+    scp "${scp_opts[@]}" "$DIST_APK" "$DIST/SHA256SUMS" \
+        "$CHENGDU_HOST:$CHENGDU_WEBROOT/apk/"
+    if (( DO_DEBUG )); then
+        scp "${scp_opts[@]}" "$DEBUG_APK" "$CHENGDU_HOST:$CHENGDU_WEBROOT/apk/"
     fi
-    scp "${scp_opts[@]}" "$UPDATE_JSON" "$CHENGDU_HOST:$CHENGDU_WEBROOT/update.json"
 
-    if (( DO_MIRROR_APK )); then
-        remote_sha=$(ssh "${scp_opts[@]}" "$CHENGDU_HOST" \
-            "sha256sum '$CHENGDU_WEBROOT/apk/$(basename "$DIST_APK")'" | cut -d' ' -f1)
-        [[ "$remote_sha" == "$sha" ]] || die "uploaded APK hash mismatch on $CHENGDU_HOST"
-        if (( DO_DEBUG )); then
-            remote_dbg_sha=$(ssh "${scp_opts[@]}" "$CHENGDU_HOST" \
-                "sha256sum '$CHENGDU_WEBROOT/apk/$(basename "$DEBUG_APK")'" | cut -d' ' -f1)
-            [[ "$remote_dbg_sha" == "$DEBUG_SHA" ]] || die "uploaded debug APK hash mismatch on $CHENGDU_HOST"
-        fi
-        log "mirror APK hash verified"
+    remote_sha=$(ssh "${scp_opts[@]}" "$CHENGDU_HOST" \
+        "sha256sum '$CHENGDU_WEBROOT/apk/$(basename "$DIST_APK")'" | cut -d' ' -f1)
+    [[ "$remote_sha" == "$sha" ]] || die "uploaded APK hash mismatch on $CHENGDU_HOST"
+    if (( DO_DEBUG )); then
+        remote_dbg_sha=$(ssh "${scp_opts[@]}" "$CHENGDU_HOST" \
+            "sha256sum '$CHENGDU_WEBROOT/apk/$(basename "$DEBUG_APK")'" | cut -d' ' -f1)
+        [[ "$remote_dbg_sha" == "$DEBUG_SHA" ]] || die "uploaded debug APK hash mismatch on $CHENGDU_HOST"
     fi
+    log "mirror APK hash verified"
 fi
 
 # ---------------------------------------------------------------- verify public URLs
@@ -579,18 +575,18 @@ if (( VERIFY )); then
             || die "GitHub update.json advertises $gh_manifest_code, expected $VERSION_CODE"
         log "ok $gh_manifest_url"
     fi
-    if (( DO_CHENGDU )); then
-        if (( DO_MIRROR_APK )); then
-            verify_sha "$CHENGDU_URL"
-            if (( DO_DEBUG )); then
-                verify_sha "$CHENGDU_DEBUG_URL" "$DEBUG_SHA"
-            fi
+    if (( DO_PUSH && ! PRERELEASE )); then
+        gc_manifest_url="https://api.gitcode.com/api/v5/repos/$GITCODE_REPO/contents/update.json?ref=ota"
+        curl -fsSL --max-time 30 -H 'Cache-Control: no-cache' "$gc_manifest_url" |
+            python3 -c 'import base64,json,sys; sys.stdout.buffer.write(base64.b64decode(json.load(sys.stdin)["content"]))' |
+            cmp - "$UPDATE_JSON" || die "GitCode manifest does not match the published manifest"
+        log "ok $gc_manifest_url"
+    fi
+    if (( DO_CHENGDU && DO_MIRROR_APK )); then
+        verify_sha "$CHENGDU_URL"
+        if (( DO_DEBUG )); then
+            verify_sha "$CHENGDU_DEBUG_URL" "$DEBUG_SHA"
         fi
-        manifest_code=$(curl -fsS --max-time 30 "$PUBLIC_BASE/update.json" \
-            | python3 -c 'import json, sys; print(json.load(sys.stdin)["versionCode"])')
-        [[ "$manifest_code" == "$VERSION_CODE" ]] \
-            || die "update.json advertises $manifest_code, expected $VERSION_CODE"
-        log "ok $PUBLIC_BASE/update.json"
     fi
 
     if [[ -n "$GITHUB_URL" ]] && (( DO_PUSH || DO_CHENGDU )) \
@@ -602,5 +598,5 @@ fi
 log "done"
 [[ -n "$GITCODE_URL" ]] && printf '  APK      %s\n' "$GITCODE_URL"
 [[ -n "$GITHUB_URL" ]]  && printf '  GitHub   %s\n' "$GITHUB_URL"
-[[ -n "$PUBLIC_BASE" ]] && printf '  manifest %s/update.json\n' "$PUBLIC_BASE"
+[[ -n "$GITCODE_REPO" ]] && printf '  manifest https://api.gitcode.com/api/v5/repos/%s/contents/update.json?ref=ota\n' "$GITCODE_REPO"
 printf '  local    %s\n' "$DIST_APK"

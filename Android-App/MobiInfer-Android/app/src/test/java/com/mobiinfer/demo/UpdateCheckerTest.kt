@@ -112,6 +112,27 @@ class UpdateCheckerTest {
     )
 
     @Test
+    fun installedNotesRequireExactVersionAndAnExplicitRequest() = runBlocking {
+        suspend fun check(installedVersion: Long, includeNotes: Boolean) =
+            UpdateChecker.checkWithCandidates(
+                prefs = FakeSharedPreferences(),
+                nowMs = 1_000_000L,
+                force = true,
+                installedVersionCode = installedVersion,
+                candidateUrls = listOf(globalUrl),
+                fetcher = { _, _ -> UpdateChecker.ManifestFetchResult.Ok("valid-json", null) },
+                parser = { sampleInfo },
+                logger = {},
+                includeInstalledNotes = includeNotes,
+            )
+
+        assertEquals(UpdateCheck.Installed(sampleInfo), check(25L, true))
+        assertEquals(UpdateCheck.UpToDate, check(25L, false))
+        assertEquals(UpdateCheck.UpToDate, check(26L, true))
+        assertEquals(UpdateCheck.Available(sampleInfo), check(24L, true))
+    }
+
+    @Test
     fun etagPrefKeyIsDeterministicAndDistinctPerUrl() {
         val k1 = UpdateChecker.etagPrefKey(primaryUrl)
         val k2 = UpdateChecker.etagPrefKey(globalUrl)
