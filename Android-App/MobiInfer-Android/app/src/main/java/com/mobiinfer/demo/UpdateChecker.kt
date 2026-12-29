@@ -492,13 +492,21 @@ object UpdateChecker {
             sha256 = sha256,
             sizeBytes = o.optLong("sizeBytes", o.optLong("size_bytes", 0L)),
             apkUrls = urls,
-            notes = pickNotes(context, o),
+            notes = pickChannelNotes(o, root, LocaleManager.currentLanguage(context)),
             minSupportedVersionCode = o.optLong("minSupportedVersionCode", 0L),
         )
     }.getOrNull()
 
-    private fun pickNotes(context: Context, o: JSONObject): String {
-        val notes = o.optJSONObject("notes") ?: return ""
+    internal fun pickChannelNotes(
+        channel: JSONObject,
+        root: JSONObject,
+        language: LocaleManager.AppLanguage,
+    ): String = pickNotes(channel, language).ifBlank {
+        if (channel === root) "" else pickNotes(root, language)
+    }
+
+    private fun pickNotes(channel: JSONObject, language: LocaleManager.AppLanguage): String {
+        val notes = channel.optJSONObject("notes") ?: return ""
         val zh = if (notes.isNull("zh")) null else notes.optString("zh")
         val en = if (notes.isNull("en")) null else notes.optString("en")
         val de = if (notes.isNull("de")) null else notes.optString("de")
@@ -506,7 +514,7 @@ object UpdateChecker {
             zhNotes = zh,
             enNotes = en,
             deNotes = de,
-            language = LocaleManager.currentLanguage(context),
+            language = language,
         )
     }
 

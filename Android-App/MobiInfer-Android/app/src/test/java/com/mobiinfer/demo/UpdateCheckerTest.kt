@@ -8,6 +8,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeout
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -110,6 +111,17 @@ class UpdateCheckerTest {
         notes = "Release notes",
         minSupportedVersionCode = 0L,
     )
+
+    @Test
+    fun debugChannelUsesSharedNotesUnlessItDefinesItsOwn() {
+        val language = LocaleManager.AppLanguage.EN
+        val root = JSONObject("""{"notes":{"en":"Shared notes"},"debug":{"versionCode":34}}""")
+        val debug = root.getJSONObject("debug")
+        assertEquals("Shared notes", UpdateChecker.pickChannelNotes(debug, root, language))
+
+        debug.put("notes", JSONObject().put("en", "Debug notes"))
+        assertEquals("Debug notes", UpdateChecker.pickChannelNotes(debug, root, language))
+    }
 
     @Test
     fun installedNotesRequireExactVersionAndAnExplicitRequest() = runBlocking {
