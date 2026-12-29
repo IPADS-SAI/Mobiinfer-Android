@@ -5,6 +5,7 @@
 #include "vision.h"
 #include "omni-impl.h"
 #include "common.h"
+#include "omni_speech_pipeline.h"
 #include "tts-condition-graph.h"
 #include "token2wav/token2wav-impl.h"
 
@@ -1247,6 +1248,124 @@ static int test_speech_cancellation_is_session_local() {
     return 0;
 }
 
+static int test_speech_stage_cancellation() {
+    using namespace std::chrono_literals;
+    using clock = std::chrono::steady_clock;
+
+    omni_context ctx;
+    TTSThreadInfo tts(1);
+    T2WThreadInfo t2w(25);
+    ctx.tts_thread_info = &tts;
+    ctx.t2w_thread_info = &t2w;
+    ctx.duplex_mode = true;
+    ctx.tts_thread_running = true;
+    ctx.t2w_thread_running = true;
+    tts.stage = std::make_shared<OmniStageQueue<LLMOut>>(2);
+    t2w.stage = std::make_unique<OmniStageQueue<T2WOut>>(2);
+
+    int under_one_ms = 0;
+    constexpr uint64_t turns = 64;
+    for (uint64_t gen = 0; gen < turns; ++gen) {
+        ctx.break_event = false;
+        CHECK(tts.stage->try_push({gen, false, std::make_unique<LLMOut>()}));
+        CHECK(t2w.stage->try_push({gen, false, std::make_unique<T2WOut>()}));
+        CHECK(t2w.stage->try_push({gen, false, std::make_unique<T2WOut>()}));
+        auto marker = std::async(std::launch::async, [&] {
+            return omni_wait_for_speech_marker(&ctx, gen % 2 == 0, 2000);
+        });
+        auto push = std::async(std::launch::async, [&] {
+            return t2w.stage->push({gen, true, std::make_unique<T2WOut>()}, clock::now() + 2s);
+        });
+        const auto deadline = clock::now() + 1s;
+        while (tts.stage->telemetry().depth != 2 || t2w.stage->telemetry().waiting_pushers != 1) {
+            CHECK(clock::now() < deadline);
+            std::this_thread::yield();
+        }
+        const auto start = clock::now();
+        CHECK(stop_speek(&ctx));
+        under_one_ms += clock::now() - start < 1ms;
+        CHECK(marker.wait_for(500ms) == std::future_status::ready && !marker.get());
+        CHECK(push.wait_for(500ms) == std::future_status::ready && !push.get());
+        CHECK(omni_tts_queues_empty(&ctx));
+        CHECK(ctx.audio_generation == gen + 1);
+        CHECK(tts.stage->generation() == gen + 1 && t2w.stage->generation() == gen + 1);
+        CHECK(!tts.stage->try_push({gen, true, std::make_unique<LLMOut>()}));
+        CHECK(!t2w.stage->try_push({gen, true, std::make_unique<T2WOut>()}));
+    }
+    std::printf("Speech barge-in under 1 ms: %d/%llu\n", under_one_ms, (unsigned long long) turns);
+    CHECK(under_one_ms >= 60); // Allow occasional host scheduling pauses.
+
+    ctx.break_event = false;
+    auto marker = std::async(std::launch::async, [&] {
+        return omni_wait_for_speech_marker(&ctx, false, 2000);
+    });
+    const auto deadline = clock::now() + 1s;
+    while (tts.stage->telemetry().depth != 1) {
+        CHECK(clock::now() < deadline);
+        std::this_thread::yield();
+    }
+    omni_stop_threads(&ctx);
+    CHECK(marker.wait_for(500ms) == std::future_status::ready && !marker.get());
+    CHECK(!tts.stage->push({turns, true, std::make_unique<LLMOut>()}));
+    CHECK(!t2w.stage->push({turns, true, std::make_unique<T2WOut>()}));
+    return 0;
+}
+
+static int test_speech_workers_reuse_and_ordered_markers() {
+    using clock = std::chrono::steady_clock;
+    struct Fixture {
+        TTSThreadInfo tts{1};
+        T2WThreadInfo t2w{25};
+        omni_context ctx;
+        std::filesystem::path output = std::filesystem::temp_directory_path() /
+            ("test-omni-speech-" + std::to_string(clock::now().time_since_epoch().count()));
+
+        Fixture() {
+            ctx.tts_thread_info = &tts;
+            ctx.t2w_thread_info = &t2w;
+            ctx.duplex_mode = true;
+            ctx.base_output_dir = output.string();
+        }
+        ~Fixture() {
+            omni_prepare_for_reuse(&ctx);
+            std::error_code ec;
+            std::filesystem::remove_all(output, ec);
+        }
+    } f;
+
+    for (int cycle = 0; cycle < 3; ++cycle) {
+        omni_start_speech_workers(&f.ctx);
+        CHECK(f.tts.stage && f.t2w.stage);
+        const auto gen = f.ctx.audio_generation.load();
+        CHECK(f.tts.stage->generation() == gen && f.t2w.stage->generation() == gen);
+        const auto queue_tail = [&] {
+            auto tail = std::make_unique<T2WOut>();
+            tail->audio_generation = gen;
+            tail->audio_tokens = {42};
+            return f.t2w.stage->push({gen, false, std::move(tail)});
+        };
+
+        // EOF must see the earlier pending tokens and fail to flush without
+        // a model. Rollover clears the pending tail before the next EOF.
+        CHECK(queue_tail());
+        CHECK(!omni_wait_for_speech_marker(&f.ctx, false, 1000));
+        CHECK(omni_wait_for_speech_marker(&f.ctx, true, 1000));
+        CHECK(omni_wait_for_speech_marker(&f.ctx, false, 1000));
+        CHECK(omni_tts_queues_empty(&f.ctx));
+        CHECK(queue_tail());
+        CHECK(stop_speek(&f.ctx));
+        f.ctx.break_event = false;
+        CHECK(omni_wait_for_speech_marker(&f.ctx, false, 1000));
+        CHECK(f.ctx.audio_generation == gen + 1);
+
+        omni_prepare_for_reuse(&f.ctx);
+        CHECK(!f.ctx.tts_thread.joinable() && !f.ctx.t2w_thread.joinable());
+        CHECK(!f.tts.stage && !f.t2w.stage);
+        CHECK(!f.ctx.session_stop_event && !f.ctx.break_event);
+    }
+    return 0;
+}
+
 static llama_model_ptr make_kv_test_model(float weight) {
     gguf_context_ptr gguf(gguf_init_empty());
     if (!gguf) {
@@ -1772,6 +1891,8 @@ int main(int argc, char ** argv) {
     if (test_voice_vision_upgrade() != 0) return 1;
     if (test_audition_pool2d_parity() != 0) return 1;
     if (test_speech_cancellation_is_session_local() != 0) return 1;
+    if (test_speech_stage_cancellation() != 0) return 1;
+    if (test_speech_workers_reuse_and_ordered_markers() != 0) return 1;
     if (test_tool_call_speech_across_ticks() != 0) return 1;
     if (test_tool_call_speech_quoted_close() != 0) return 1;
     if (test_canvas_mrope_1d() != 0) return 1;

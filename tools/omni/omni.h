@@ -16,7 +16,8 @@
 #include <chrono>
 #include <array>
 #include <functional>
-#include <future>
+
+#include "omni_async_pipeline.h"
 #include <atomic>
 #include <map>
 
@@ -184,10 +185,18 @@ private:
     bool in_flight = false;
 };
 
+struct OmniSpeechAck;
+
+struct OmniSpeechTiming {
+    std::chrono::high_resolution_clock::time_point decode_start{};
+    int wav_turn_base = 0;
+};
+
 struct T2WOut {
+    OmniSpeechTiming timing;
     uint64_t perf_turn_id = 0;
     uint64_t audio_generation = 0;
-    std::shared_ptr<std::promise<bool>> duplex_eof;
+    std::shared_ptr<OmniSpeechAck> speech_ack;
     bool reset_speech = false;
     std::vector<llama_token> audio_tokens;  // Audio token IDs (25 tokens per chunk)
     bool is_final = false;  // Whether this is the final chunk (turn end)
@@ -199,6 +208,7 @@ struct T2WOut {
 struct T2WThreadInfo {
     int MAX_QUEUE_SIZE;
     std::queue<T2WOut*> queue;
+    std::unique_ptr<OmniStageQueue<T2WOut>> stage;
     std::mutex mtx;
     std::condition_variable cv;
     std::chrono::steady_clock::time_point start;

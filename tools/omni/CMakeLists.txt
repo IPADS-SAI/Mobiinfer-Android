@@ -12,6 +12,8 @@ endif()
 add_library(omni
             omni.cpp
             omni.h
+            omni_async_pipeline.h
+            omni_speech_pipeline.h
             omni-fc-protocol.cpp
             omni-fc-protocol.h
             tts-condition-graph.cpp

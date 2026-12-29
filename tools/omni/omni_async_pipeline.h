@@ -40,17 +40,25 @@ public:
 
     class WorkScope {
     public:
-        ~WorkScope() { queue_.change_work(stage_, false); }
+        ~WorkScope() { finish(); }
+        void finish() {
+            if (queue_) {
+                queue_->change_work(stage_, false);
+                queue_ = nullptr;
+            }
+        }
         WorkScope(const WorkScope &) = delete;
         WorkScope & operator=(const WorkScope &) = delete;
 
     private:
         friend class OmniStageQueue;
-        WorkScope(OmniStageQueue & queue, Stage stage) : queue_(queue), stage_(stage) {
-            queue_.change_work(stage_, true);
+        WorkScope(OmniStageQueue * queue, Stage stage) : queue_(queue), stage_(stage) {
+            if (queue_) {
+                queue_->change_work(stage_, true);
+            }
         }
 
-        OmniStageQueue & queue_;
+        OmniStageQueue * queue_;
         Stage stage_;
     };
 
@@ -76,7 +84,7 @@ public:
         return true;
     }
 
-    bool push(Item && item) {
+    bool push(Item && item, clock::time_point deadline = clock::time_point::max()) {
         std::optional<Item> retired;
         {
             std::unique_lock<std::mutex> lock(mutex_);
@@ -86,11 +94,15 @@ public:
             if (!ready()) {
                 const auto start = clock::now();
                 ++waiting_pushers_;
-                writable_.wait(lock, ready);
+                if (deadline == clock::time_point::max()) {
+                    writable_.wait(lock, ready);
+                } else {
+                    writable_.wait_until(lock, deadline, ready);
+                }
                 --waiting_pushers_;
                 push_wait_ += clock::now() - start;
             }
-            if (closed_ || item.generation != generation_) {
+            if (closed_ || item.generation != generation_ || size_ == slots_.size()) {
                 return false;
             }
             enqueue(item, retired);
@@ -153,7 +165,11 @@ public:
 
     // Scope compute only, outside push/pop or other waits. Overlap is the
     // fraction of active wall time when both stages have an open work scope.
-    WorkScope measure_work(Stage stage) { return WorkScope(*this, stage); }
+    WorkScope measure_work(Stage stage) { return WorkScope(this, stage); }
+
+    static WorkScope measure_work(OmniStageQueue * queue, Stage stage) {
+        return WorkScope(queue, stage);
+    }
 
     // Wait totals include completed condition-variable waits, including
     // cancellation/shutdown, and exclude time acquiring the initial mutex.
