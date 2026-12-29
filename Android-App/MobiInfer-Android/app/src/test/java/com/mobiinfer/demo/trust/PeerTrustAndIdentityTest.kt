@@ -401,6 +401,32 @@ class PeerTrustAndIdentityTest {
     }
 
     @Test
+    fun bandwidthGate_retriesOnlyHistoricalCongestionAndLimitsConcurrentProbes() {
+        var now = 1_000L
+        var net = NetworkQualitySnapshot(PeerTransportKind.WIFI, false, false, 50_000, 20_000, 5L)
+        val gate = PeerBandwidthGate({ net }, clockMs = { now })
+        val chat = PeerTrafficClass.TEXT_A2A_QUERY
+        fun reserve() = gate.evaluate(chat, "peer", reserveProbe = true)
+        gate.recordTransferSample("peer", 4096, 200, 8)
+        now += 14_999
+        assertEquals(1L, (reserve() as PeerBandwidthGate.GateDecision.Deferred).retryAfterMs)
+        now++
+        net = net.copy(estimatedDownstreamKbps = 100)
+        assertTrue(reserve() is PeerBandwidthGate.GateDecision.Deferred)
+        net = net.copy(estimatedDownstreamKbps = 50_000, measuredRttMs = 800)
+        assertTrue(reserve() is PeerBandwidthGate.GateDecision.Deferred)
+        net = net.copy(measuredRttMs = 5)
+        assertTrue((gate.evaluate(chat, "peer") as PeerBandwidthGate.GateDecision.Allowed).isRecoveryProbe)
+        assertTrue((reserve() as PeerBandwidthGate.GateDecision.Allowed).isRecoveryProbe)
+        now += 15_000
+        assertTrue(reserve() is PeerBandwidthGate.GateDecision.Deferred)
+        gate.finishProbe("peer")
+        assertTrue((reserve() as PeerBandwidthGate.GateDecision.Allowed).isRecoveryProbe)
+        gate.finishProbe("peer")
+        assertTrue(reserve() is PeerBandwidthGate.GateDecision.Deferred)
+    }
+
+    @Test
     fun bandwidthGate_enforcesMeteringBandwidthRttDeviceHealthAndDynamicEwmaCongestion() {
         val netRef = AtomicReference(
             NetworkQualitySnapshot(
@@ -681,6 +707,21 @@ class PeerTrustAndIdentityTest {
             val kind = if (scope == ping) PayloadKind.STATUS else PayloadKind.REPLY
             assertTrue(send(signed(kind, scope), scope) is PeerAgentCommunicator.SendOutcome.Success)
         }
+
+        // A single slow Wi-Fi connection must not block this peer for the full EWMA lifetime.
+        now += 120_001L
+        latency = 7_199L
+        assertTrue(send(signed()) is PeerAgentCommunicator.SendOutcome.Success)
+        now += 9_999L
+        assertTrue(send(signed()) is PeerAgentCommunicator.SendOutcome.DeferredByBandwidth)
+        now++
+        assertTrue(send("unverified") is PeerAgentCommunicator.SendOutcome.Failed)
+        assertTrue(decision() is PeerBandwidthGate.GateDecision.Deferred)
+        now += 10_000L
+        latency = 8L
+        assertTrue(send(signed()) is PeerAgentCommunicator.SendOutcome.Success)
+        assertEquals(8L, (decision() as PeerBandwidthGate.GateDecision.Allowed).effectiveRttMs)
+        assertTrue(send(signed()) is PeerAgentCommunicator.SendOutcome.Success)
     }
 
     @Test

@@ -48,6 +48,7 @@ Before transmitting an outbound A2A request (or accepting an inbound inference r
 Additional automatic deferral conditions:
 - The default policy blocks offline, roaming, cellular and metered networks. Android API 24–27 checks legacy roaming status only for cellular connections. API 28 and later use `NET_CAPABILITY_NOT_ROAMING`.
 - The gate updates each peer's exponentially weighted moving averages (EWMA, α = 0.35) for throughput and RTT only after authentication and request correlation, including a matching signed `error`. Invalid or mismatched responses leave the estimates unchanged. TCP connect time estimates RTT. Throughput uses the read time of response bodies of at least 2 KiB. Both measurements exclude the wait for model generation. Transports without timing data skip sampling.
+- When peer telemetry alone blocks a request, the next eligible request can probe the link after 10 seconds for high RTT or 15 seconds for low throughput. One probe per peer may run at a time. A verified, correlated timing sample replaces the old averages. Probes use the normal consent, device and current network checks.
 - **Foreground UX & Hardware Protection**: Defers peer traffic (or responds `HTTP 503` with `Retry-After` on inbound queries) when unplugged battery `< 15%`, thermally throttled, actively generating a foreground user reply on the local NPU/GPU, or when MoE elastic paging `memoryPressureTier > 1`.
 
 ---

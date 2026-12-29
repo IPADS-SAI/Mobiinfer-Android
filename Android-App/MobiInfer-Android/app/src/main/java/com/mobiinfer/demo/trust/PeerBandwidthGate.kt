@@ -143,6 +143,7 @@ class PeerBandwidthGate(
             val effectiveUpstreamKbps: Int,
             val effectiveRttMs: Long?,
             val maxEnvelopeBytes: Int,
+            val isRecoveryProbe: Boolean = false,
         ) : GateDecision()
 
         data class Deferred(
@@ -157,9 +158,11 @@ class PeerBandwidthGate(
         val ewmaRttMs: Double,
         val sampleCount: Int,
         val updatedAtMs: Long,
+        var lastProbeMs: Long = updatedAtMs,
     )
 
     private val telemetryLock = Any()
+    private val activeProbes = mutableSetOf<String>()
     private val peerSamples = object : LinkedHashMap<String, PeerTelemetrySample>(32, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, PeerTelemetrySample>): Boolean =
             size > MAX_TRACKED_PEERS
@@ -175,6 +178,7 @@ class PeerBandwidthGate(
         bytesTransferred: Long,
         transferDurationMs: Long,
         rttMs: Long,
+        isRecoveryProbe: Boolean = false,
     ) {
         if (bytesTransferred <= 0L || transferDurationMs <= 0L || rttMs < 0L) return
         // Only update throughput EWMA from non-trivial payloads (>= 2 KB) so tiny
@@ -188,7 +192,7 @@ class PeerBandwidthGate(
         synchronized(telemetryLock) {
             val now = clockMs()
             if (now <= 0L) return
-            val prev = peerSamples[key]?.takeIf { it.isFresh(now) }
+            val prev = peerSamples[key]?.takeIf { !isRecoveryProbe && it.isFresh(now) }
             val next = if (prev == null) {
                 PeerTelemetrySample(
                     ewmaThroughputKbps = observedKbps ?: Double.NaN,
@@ -221,6 +225,12 @@ class PeerBandwidthGate(
     fun evaluate(
         trafficClass: PeerTrafficClass,
         peerDid: String? = null,
+    ): GateDecision = evaluate(trafficClass, peerDid, reserveProbe = false)
+
+    internal fun evaluate(
+        trafficClass: PeerTrafficClass,
+        peerDid: String?,
+        reserveProbe: Boolean,
     ): GateDecision {
         val net = networkSnapshotProvider()
         if (net.transport == PeerTransportKind.OFFLINE) {
@@ -293,7 +303,41 @@ class PeerBandwidthGate(
             )
         }
 
-        val freshSample = peerDid?.let { lookupFreshSample(it) }
+        val key = peerDid?.trim()?.lowercase(Locale.ROOT)
+            ?: return evaluateLink(trafficClass, net, null)
+        synchronized(telemetryLock) {
+            val now = clockMs()
+            val sample = peerSamples[key]?.takeIf { it.isFresh(now) }
+            val decision = evaluateLink(trafficClass, net, sample)
+            if (sample == null || decision !is GateDecision.Deferred) return decision
+
+            // Only historical peer telemetry may be retried. Current link limits still apply.
+            val baseline = evaluateLink(trafficClass, net, null)
+            if (baseline !is GateDecision.Allowed) return baseline
+            val elapsed = (now - sample.lastProbeMs).coerceAtLeast(0L)
+            if (elapsed < decision.retryAfterMs) {
+                return decision.copy(retryAfterMs = decision.retryAfterMs - elapsed)
+            }
+            if (key in activeProbes) return decision
+            if (reserveProbe) {
+                activeProbes.add(key)
+                sample.lastProbeMs = now
+            }
+            return baseline.copy(isRecoveryProbe = true)
+        }
+    }
+
+    internal fun finishProbe(peerDid: String) {
+        synchronized(telemetryLock) {
+            activeProbes.remove(peerDid.trim().lowercase(Locale.ROOT))
+        }
+    }
+
+    private fun evaluateLink(
+        trafficClass: PeerTrafficClass,
+        net: NetworkQualitySnapshot,
+        freshSample: PeerTelemetrySample?,
+    ): GateDecision {
         val effectiveDown = blendBandwidthKbps(net.estimatedDownstreamKbps, freshSample?.ewmaThroughputKbps)
         val effectiveUp = blendBandwidthKbps(net.estimatedUpstreamKbps, freshSample?.ewmaThroughputKbps)
         val effectiveRtt = when {
@@ -390,13 +434,6 @@ class PeerBandwidthGate(
 
     private fun PeerTelemetrySample.isFresh(now: Long): Boolean =
         updatedAtMs > 0L && now >= updatedAtMs && now - updatedAtMs <= policy.sampleStalenessMs
-
-    private fun lookupFreshSample(peerDid: String): PeerTelemetrySample? {
-        val key = peerDid.trim().lowercase(Locale.ROOT)
-        return synchronized(telemetryLock) {
-            peerSamples[key]?.takeIf { it.isFresh(clockMs()) }
-        }
-    }
 
     private fun blendBandwidthKbps(osEstimateKbps: Int, measuredEwmaKbps: Double?): Int {
         val cleanOs = osEstimateKbps.coerceAtLeast(0)

@@ -542,11 +542,11 @@ class PeerAgentCommunicator(
             return SendOutcome.Failed("Trust check failed: ${e.message}")
         }
 
-        when (val gate = bandwidthGate.evaluate(trafficClass, peer.did)) {
+        when (val gate = bandwidthGate.evaluate(trafficClass, peer.did, reserveProbe = true)) {
             is PeerBandwidthGate.GateDecision.Deferred -> {
                 return SendOutcome.DeferredByBandwidth(gate)
             }
-            is PeerBandwidthGate.GateDecision.Allowed -> {
+            is PeerBandwidthGate.GateDecision.Allowed -> try {
                 val localIdentity = localIdentityProvider()
                 val now = clockMs()
                 val requestEnvelope = PeerEnvelopeCodec.seal(
@@ -650,6 +650,7 @@ class PeerAgentCommunicator(
                             bytesTransferred = wireResp.body.toByteArray(StandardCharsets.UTF_8).size.toLong(),
                             transferDurationMs = timing.bodyReadMs,
                             rttMs = timing.connectMs,
+                            isRecoveryProbe = gate.isRecoveryProbe,
                         )
                     }
                     if (kind == PeerA2aPayload.PayloadKind.ERROR) {
@@ -669,6 +670,8 @@ class PeerAgentCommunicator(
                     )
                 }
                 return SendOutcome.Failed("Peer ${peer.did} unreachable ($lastError)")
+            } finally {
+                if (gate.isRecoveryProbe) bandwidthGate.finishProbe(peer.did)
             }
         }
     }
