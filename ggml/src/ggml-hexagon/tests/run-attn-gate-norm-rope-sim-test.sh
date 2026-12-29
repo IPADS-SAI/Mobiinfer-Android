@@ -8,6 +8,11 @@ HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 HEX_DIR=$(cd "$HERE/.." && pwd)
 GGML_DIR=$(cd "$HEX_DIR/../.." && pwd)
 
+SET_ROWS_ARGS=()
+if [[ ${1:-} == --set-rows ]]; then
+    SET_ROWS_ARGS=(-- --set-rows)
+    shift
+fi
 ARCHS="${*:-${HVX_ARCH:-v81}}"
 HEXAGON_SDK_ROOT="${HEXAGON_SDK_ROOT:-$HOME/env/hexagon/6.7.0.0}"
 HEXAGON_TOOLS_ROOT="${HEXAGON_TOOLS_ROOT:-$HEXAGON_SDK_ROOT/tools/HEXAGON_Tools/21.0.04}"
@@ -258,7 +263,7 @@ for ARCH in $ARCHS; do
         -lhexagon -lm -o "$ELF"
 
     SIM_ARGS=("-m$ARCH" "--timing")
-    "$HBIN/hexagon-sim" "${SIM_ARGS[@]}" "$ELF" 2>&1 | tee "$TMP/sim-$ARCH.out"
+    "$HBIN/hexagon-sim" "${SIM_ARGS[@]}" "$ELF" "${SET_ROWS_ARGS[@]}" 2>&1 | tee "$TMP/sim-$ARCH.out"
     if grep -q '^FAIL \[' "$TMP/sim-$ARCH.out" || ! grep -q '^ALL SIM TESTS PASSED ' "$TMP/sim-$ARCH.out"; then
         echo "ERROR: hexagon-sim ($ARCH) test failed" >&2
         exit 1

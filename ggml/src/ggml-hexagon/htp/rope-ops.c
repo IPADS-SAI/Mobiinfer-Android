@@ -739,6 +739,12 @@ static __attribute__((noinline)) void rope_set_rows_convert_f16(
 static __attribute__((noinline)) void rope_set_rows_quant_q8_0(
         uint8_t * restrict dst, const uint8_t * restrict src,
         uint32_t ne00, uint32_t ne01, size_t src_stride, size_t head_dst_bytes) {
+    // The quantizer handles four Q8_0 blocks at a time. Flatten only full groups
+    // so the per-head tail blocks keep their original rounding path.
+    if (ne00 % (4 * QK8_0) == 0 && src_stride == (size_t) ne00 * sizeof(float)) {
+        hvx_quantize_row_q8_0_f32(dst, (const float *) src, ne00 * ne01);
+        return;
+    }
     for (uint32_t h = 0; h < ne01; h++) {
         hvx_quantize_row_q8_0_f32(dst + (size_t) h * head_dst_bytes,
                                   (const float *) (src + (size_t) h * src_stride), ne00);
@@ -1004,15 +1010,18 @@ static void rope_set_rows_job_f32(const htp_thread_t * th, unsigned int nth, uns
     for (uint32_t s = 0; s < ntok && s < 2u; ++s) {
         const uint32_t   i2        = tok_start + s;
         const dma_addr_t src0_addr = src0->data + (dma_addr_t) ((uint64_t) i2 * nb02);
-        dma_queue_push(dma_q, dma_make_data(dst->data, dst_spad0 + s * dst_slot_bytes),
-                       dst_row_bytes, dst_slot_bytes, dst_row_bytes, 0);
         dma_queue_push(dma_q, dma_make_data(src_spad0 + s * src0_slot_bytes, src0_addr),
                        src0_row_size_aligned, src0_row_stride, src0_row_size, ne01);
     }
 
     for (uint32_t step = 0; step < ntok; ++step) {
         const uint32_t i2 = tok_start + step;
-        uint8_t * cur_dst = (uint8_t *) dma_queue_pop(dma_q).src;
+        // Each slot is initially free. On reuse, its previous write precedes
+        // the next input read in the queue and must complete before we pack it.
+        if (step >= 2u) {
+            dma_queue_pop(dma_q);
+        }
+        uint8_t * cur_dst = dst_spad0 + (step & 1u) * dst_slot_bytes;
         uint8_t * cur_src = (uint8_t *) dma_queue_pop(dma_q).dst;
 
         const uint8_t * idx_ptr = idx_base + (size_t) i2 * idx_stride;
