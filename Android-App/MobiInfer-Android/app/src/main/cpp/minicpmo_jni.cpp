@@ -41,6 +41,7 @@
 #include "audition.h"
 #include "common.h"
 #include "ggml-backend.h"
+#include "ggml-hexagon/ggml-hexagon-rpcmem-quarantine.h"
 #include "hexagon_arch.h"
 #include "jni_device_probe.h"
 #include "jni_guard.h"
@@ -161,6 +162,14 @@ static std::string parentDirOf(const std::string & path) {
         return {};
     }
     return path.substr(0, pos);
+}
+
+static bool omni_hexagon_reload_blocked() {
+    const auto reg = ggml_backend_reg_by_name("HTP");
+    const void * anchor = reg ? ggml_backend_reg_get_proc_address(reg, "ggml_hexagon_get_dma_pace_mode") : nullptr;
+    const auto snapshot = ggml_hexagon_query_rpcmem_quarantine_dl(
+        anchor ? anchor : static_cast<const void *>(reg), /*settle_quiescent_fatal=*/true);
+    return ggml_hexagon_rpcmem_quarantine_should_block_reload(snapshot);
 }
 
 static int64_t readProcMemAvailableMb() {
@@ -682,6 +691,10 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
                     ggml_backend_load_all();
                 }
                 const int requested_htp = mobiinfer::htp_session_count();
+                if (omni_hexagon_reload_blocked()) {
+                    LOG_E("nativeInit: Hexagon shared-memory quarantine blocks Omni admission");
+                    return 0L;
+                }
                 ggml_backend_dev_t htp0 = ggml_backend_dev_by_name("HTP0");
                 if (htp0 == nullptr) {
                     LOG_E("nativeInit: Hexagon LES experts requested (%s) but HTP0 is unavailable",
@@ -749,7 +762,6 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
                     !set_moe_env("LLAMA_MOE_EXPERT_READY", "1") ||
                     !set_moe_env("LLAMA_MOE_PREFETCH_REFRESH", "1") ||
                     !set_moe_env("LLAMA_MOE_DECODE_SPLIT_OVERLAP", "1") ||
-                    !set_moe_env("LLAMA_MOE_DSP_SLOT_MAP_STAGE2", "0") ||
                     !set_moe_env("LLAMA_MOE_IO_SUBEXPERT_SPLIT", "2") ||
                     !set_moe_env("LLAMA_MOE_IO_CHUNK_STEAL", "2") ||
                     !set_moe_env("LLAMA_MOE_PREFILL_SORT_READS", "1") ||
@@ -782,6 +794,16 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
                 if (!can_page && (soc_arch == mobiinfer::HexagonHtpArch::V85 ||
                                   soc_arch == mobiinfer::HexagonHtpArch::UNKNOWN)) {
                     LOG_E("nativeInit: Hexagon LES requires DMA64 and one HTP session on v85 or an unknown SoC");
+                    return 0L;
+                }
+                // Stage-2 miss replay resumes an already packed DSP batch. A
+                // paged expert miss can bind a new K8 backing and invalidate
+                // that batch, so restrict Omni to the single-session fixed window.
+                const bool stage2 = n_htp == 1 && !can_page &&
+                    (!mobiinfer::android_env_is_set("OMNI_DSP_SLOT_MAP_STAGE2") ||
+                      mobiinfer::android_env_is_one("OMNI_DSP_SLOT_MAP_STAGE2"));
+                if (!set_moe_env("LLAMA_MOE_DSP_STAGE2_FIXED_WINDOW", "1") ||
+                    !set_moe_env("LLAMA_MOE_DSP_SLOT_MAP_STAGE2", stage2 ? "1" : "0")) {
                     return 0L;
                 }
                 constexpr const char * decode_window = "LLAMA_MOE_DECODE_WINDOW";
@@ -1089,6 +1111,10 @@ Java_com_mobiinfer_demo_OmniEngine_nativeEnableVision(
             std::lock_guard<std::mutex> lock(h->mtx);
             if (h->stop_requested.load(std::memory_order_acquire) || !h->ctx) return JNI_FALSE;
             if (omni_vision_loaded(h->ctx)) return JNI_TRUE;
+            if (omni_hexagon_reload_blocked()) {
+                LOG_E("nativeEnableVision: Hexagon shared-memory quarantine blocks vision attachment");
+                return JNI_FALSE;
+            }
             int64_t required_mb = 0;
             if (h->borrowed_from_llama_engine) {
                 required_mb = kVideoBorrowHeadroomMb + (h->active_draft ? kDsparkHeadroomMb : 0);

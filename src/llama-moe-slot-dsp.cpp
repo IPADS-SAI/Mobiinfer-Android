@@ -131,7 +131,10 @@ void llama_moe_slot_runtime::impl::init_dsp_slot_tables() {
     stage2_n_tables = 0;
 
     const bool want_s1 = env.dsp_slot_fastpath;
-    bool       want_s2 = env.dsp_slot_map_stage2;
+    // A miss can remap a paged backing. Stage-2's packed suffix refers to
+    // the old mappings, and the Hexagon replay path rejects that change.
+    bool want_s2 = env.dsp_slot_map_stage2 &&
+        (!env.dsp_stage2_fixed_window || (!chunk_paging && !has_k8_split()));
     if ((!want_s1 && !want_s2) || decode_window <= 0 || n_expert <= 0 ||
         shared_decode_cache || direct_buft || matmul_split > 0) {
         if (had_s2) {

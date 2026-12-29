@@ -502,6 +502,14 @@ llama_moe_env_config llama_moe_env_config::from_lookup(
             "debug.mobiinfer.moe_dsp_stage2_warm_promote", "LLAMA_MOE_DSP_STAGE2_WARM_PROMOTE");
     cfg.dsp_slot_map_stage2_warm_promote = get_bool_prop_or_env(
             "debug.mobiinfer.moe_dsp_stage2_warm_promote", "LLAMA_MOE_DSP_STAGE2_WARM_PROMOTE", false);
+    cfg.dsp_stage2_fixed_window = get_flag("LLAMA_MOE_DSP_STAGE2_FIXED_WINDOW", false);
+    if (cfg.dsp_stage2_fixed_window) {
+        // The caller owns this policy, including its kill switch. Require a
+        // hit streak even when the diagnostic property requests immediate use.
+        cfg.dsp_slot_map_stage2 = get_flag("LLAMA_MOE_DSP_SLOT_MAP_STAGE2", false);
+        cfg.dsp_slot_map_stage2_streak = std::max(1, cfg.dsp_slot_map_stage2_streak);
+        cfg.dsp_slot_map_stage2_warm_promote = false;
+    }
     {
         const std::string p = get_prop("debug.mobiinfer.moe_decode_split_overlap");
         const char * raw_split = !p.empty() ? p.c_str() : get_raw("LLAMA_MOE_DECODE_SPLIT_OVERLAP");

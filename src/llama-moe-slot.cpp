@@ -450,7 +450,7 @@ llama_moe_slot_runtime::impl::impl(const llama_model & model) :
         env.dsp_slot_map_stage2              = s2_res.enabled;
         env.dsp_slot_map_stage2_streak       = s2_res.streak;
         env.dsp_slot_map_stage2_warm_promote = s2_res.warm_promote;
-        stage2_auto_max_rows                 = s2_res.max_rows;
+        stage2_auto_max_rows                 = env.dsp_stage2_fixed_window ? 1 : s2_res.max_rows;
         if (s2_res.auto_selected || s2_in.explicit_stage2) {
             moe_log("dsp-slot-stage2: policy=%s enabled=%d phys_avg=%d/%d (%.1f%%) streak=%d max_rows=%d warm_promote=%d decode_split_layers=%d",
                     s2_res.auto_selected ? "auto" : "explicit",
