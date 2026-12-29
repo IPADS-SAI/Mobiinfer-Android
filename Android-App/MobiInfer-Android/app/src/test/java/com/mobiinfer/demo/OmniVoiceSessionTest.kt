@@ -1,5 +1,6 @@
 package com.mobiinfer.demo
 
+import kotlin.math.sin
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -15,11 +16,11 @@ class OmniVoiceSessionTest {
 
     @Test
     fun heldAudioAcceptsSustainedSpeechAndBriefSpeechPeaks() {
-        val sustainedSpeech = FloatArray(4_000) { if (it % 2 == 0) 0.005f else -0.005f }
+        val sustainedSpeech = FloatArray(4_000) { (0.005 * sin(it * Math.PI / 40)).toFloat() }
         assertTrue(OmniVoiceSession.hasAudibleSpeech(sustainedSpeech))
 
         val briefSpeech = FloatArray(28_800)
-        for (i in 3_200 until 3_520) briefSpeech[i] = if (i % 2 == 0) 0.010f else -0.010f
+        for (i in 3_200 until 3_840) briefSpeech[i] = (0.010 * sin(i * Math.PI / 40)).toFloat()
         assertTrue(OmniVoiceSession.hasAudibleSpeech(briefSpeech))
     }
 

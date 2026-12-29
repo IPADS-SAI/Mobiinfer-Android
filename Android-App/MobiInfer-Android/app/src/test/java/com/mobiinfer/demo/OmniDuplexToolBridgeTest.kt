@@ -379,8 +379,6 @@ class OmniDuplexToolBridgeTest {
         assertEquals(0f, OmniVoiceSession.computeNormalizedMicLevel(rms = 0f, muted = false), 1e-6f)
         val speakingLevel = OmniVoiceSession.computeNormalizedMicLevel(rms = 0.06f, previousSmoothed = 0.2f)
         assertTrue(speakingLevel in 0.4f..1.0f)
-        assertEquals(7, OmniVoiceSession.BARGE_IN_CONSECUTIVE_FRAMES)
-        assertEquals(0.042f, OmniVoiceSession.BARGE_IN_RMS_THRESHOLD, 1e-6f)
 
         // Cumulative live text extending committed chunk avoids duplication.
         assertEquals(
@@ -543,17 +541,7 @@ class OmniDuplexToolBridgeTest {
     }
 
     @Test
-    fun audioEnergyPreRollAndPerFrameLatency_stripStaleQueueWaitAndPreservePreRoll() {
-        val quiet = FloatArray(16_000) { 0.003f }
-        val quietEnergy = OmniVoiceSession.computeAudioUnitEnergy(quiet)
-        assertFalse(quietEnergy.hasUserSpeech(micMuted = false))
-
-        val burst = FloatArray(16_000) { idx -> if (idx in 0 until 640) 0.030f else 0.001f }
-        val burstEnergy = OmniVoiceSession.computeAudioUnitEnergy(burst)
-        assertTrue(burstEnergy.peak20msRms >= OmniVoiceSession.SPEECH_PEAK_20MS_RMS_THRESHOLD)
-        assertTrue(burstEnergy.hasUserSpeech(micMuted = false))
-        assertFalse(burstEnergy.hasUserSpeech(micMuted = true))
-
+    fun preRollAndPerFrameLatency_stripStaleQueueWaitAndPreservePreRoll() {
         // Verify 3,200-sample (200 ms) circular pre-roll preserves exact chronological order across wrap-around.
         val preRoll = OmniVoiceSession.AudioPreRollRing(capacitySamples = 6)
         preRoll.write(floatArrayOf(1f, 2f, 3f, 4f))
@@ -601,42 +589,27 @@ class OmniDuplexToolBridgeTest {
                 aiSpeechActive = true,
             ),
         )
-        // Post-utterance trailing-silence ticks (when AI is not yet speaking and Token2Wav is idle)
-        // keep audioUnit so MiniCPM-o 5.5 receives the 1s silence cue to flip <|listen|> -> <|speak|>.
-        assertTrue(
-            OmniVoiceSession.resolveDuplexUnitAudioPayload(
+        // Trailing silence, greeting, and vision refresh keep the timing cue as zero PCM.
+        for ((initial, vision, aiSpeaking) in listOf(
+            Triple(false, false, false),
+            Triple(true, false, true),
+            Triple(false, true, true),
+        )) {
+            val payload = OmniVoiceSession.resolveDuplexUnitAudioPayload(
                 audioUnit = pcm,
-                wasInitialOpenUnit = false,
+                wasInitialOpenUnit = initial,
                 hasUserSpeech = false,
-                hasImageBytes = false,
-                aiSpeechActive = false,
-            ) === pcm,
-        )
-        // Initial open unit, active user speech, and vision-bearing refresh units preserve PCM.
-        assertTrue(
-            OmniVoiceSession.resolveDuplexUnitAudioPayload(
-                audioUnit = pcm,
-                wasInitialOpenUnit = true,
-                hasUserSpeech = false,
-                hasImageBytes = false,
-                aiSpeechActive = true,
-            ) === pcm,
-        )
+                hasImageBytes = vision,
+                aiSpeechActive = aiSpeaking,
+            )
+            assertTrue(payload != null && payload.size == pcm.size && payload.all { it == 0f })
+        }
         assertTrue(
             OmniVoiceSession.resolveDuplexUnitAudioPayload(
                 audioUnit = pcm,
                 wasInitialOpenUnit = false,
                 hasUserSpeech = true,
                 hasImageBytes = false,
-                aiSpeechActive = true,
-            ) === pcm,
-        )
-        assertTrue(
-            OmniVoiceSession.resolveDuplexUnitAudioPayload(
-                audioUnit = pcm,
-                wasInitialOpenUnit = false,
-                hasUserSpeech = false,
-                hasImageBytes = true,
                 aiSpeechActive = true,
             ) === pcm,
         )
