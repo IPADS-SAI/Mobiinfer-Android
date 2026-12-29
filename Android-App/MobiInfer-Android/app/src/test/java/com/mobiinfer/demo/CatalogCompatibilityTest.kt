@@ -88,14 +88,14 @@ class CatalogCompatibilityTest {
 
     @Test
     fun miniCpmO55TiersExposeOmniDuplexFieldsOnlyOnHexagonNpu() {
-        val expectedIds = listOf("minicpm-o-5_5-iq3-nl-g16", "minicpm-o-5_5-q3k", "minicpm-o-5_5-q40")
+        val expectedIds = listOf("minicpm-o-5_5-iq3-nl-g16", "minicpm-o-5_5-iq4-nl", "minicpm-o-5_5-q3k", "minicpm-o-5_5-q40")
         for (id in expectedIds) {
             val omni = npu(id)
             assertTrue(id, omni.isOmni)
             assertTrue(id, omni.supportsDuplex)
             assertTrue(id, omni.supportsVideo)
             assertFalse(id, omni.isTextOnly)
-            assertFalse(id, omni.hasRemoteSources)
+            assertEquals(id, id.startsWith("minicpm-o-5_5-iq"), omni.hasRemoteSources)
             assertFalse(id, omni.hasDirectUrls)
             assertEquals(id, "experts", omni.expertsDirectory)
             assertEquals(id, 40, omni.expertsLayerCount)

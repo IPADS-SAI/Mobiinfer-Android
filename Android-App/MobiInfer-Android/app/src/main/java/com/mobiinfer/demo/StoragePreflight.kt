@@ -126,7 +126,8 @@ object StoragePreflight {
         val update = if (installed && model.bundleManifestFile != null) {
             ModelStorage.inspectBundleUpdate(context, model)
         } else null
-        val totalToFetch = update?.estimatedDownloadBytes ?: fullDownload
+        val reusable = if (!installed && !assumeCopy) ModelDownloader.reusableOmniDownloadBytes(context, model) else 0L
+        val totalToFetch = update?.estimatedDownloadBytes ?: (fullDownload - reusable).coerceAtLeast(0L)
         val legacyPartial = if (installed) 0L else ModelStorage.ownDownloadedBytes(context, model) +
             partialUninstalledExtraBytes(context, model)
         val remaining = remainingModelDownloadBytes(
