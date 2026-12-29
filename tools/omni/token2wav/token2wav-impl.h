@@ -107,7 +107,8 @@ class flowCausalMaskedDiffWithXvec {
                                                       const flow_matching::fmCFMCache * estimator_cache_in,
                                                       int                               n_timesteps,
                                                       float                             temperature,
-                                                      flow_matching::fmCFMCache *       estimator_cache_out) const;
+                                                      flow_matching::fmCFMCache *       estimator_cache_out,
+                                                      bool                              reuse_trimmed_att_cache = false) const;
     // ANE 路径用：只 build encoder + projector + spk affine，输出 mu / spk_proj / 新 conformer cache。
     // 与 build_inference_chunk_graph 前半段语义完全一致，仅去掉 decoder/CFG/ODE 部分。
     flowEncoderOnlyOut build_inference_chunk_encoder_only_graph(
@@ -268,7 +269,8 @@ class fmCausalConditionalCFM {
                                             int                n_timesteps,
                                             float              temperature,
                                             const fmCFMCache * cache_in,
-                                            fmCFMCache *       cache_out) const;
+                                            fmCFMCache *       cache_out,
+                                            bool               reuse_trimmed_att_cache = false) const;
   private:
     std::shared_ptr<fmDiT> estimator_;
     float                  inference_cfg_rate_ = 0.7f;
@@ -395,7 +397,8 @@ class fmDiT {
                                                 const std::vector<ggml_tensor *> & prev_cnn_cache,
                                                 const std::vector<ggml_tensor *> & prev_att_cache,
                                                 std::vector<ggml_tensor *> &       new_cnn_cache,
-                                                std::vector<ggml_tensor *> &       new_att_cache) const;
+                                                std::vector<ggml_tensor *> &       new_att_cache,
+                                                bool                               build_att_cache = true) const;
     ggml_tensor * build_blocks_forward_chunk_graph(ggml_context *                     ctx,
                                                    ggml_tensor *                      x,
                                                    ggml_tensor *                      t_embed,
@@ -403,7 +406,8 @@ class fmDiT {
                                                    const std::vector<ggml_tensor *> & prev_cnn_cache,
                                                    const std::vector<ggml_tensor *> & prev_att_cache,
                                                    std::vector<ggml_tensor *> &       new_cnn_cache,
-                                                   std::vector<ggml_tensor *> &       new_att_cache) const;
+                                                   std::vector<ggml_tensor *> &       new_att_cache,
+                                                   bool                               build_att_cache = true) const;
   private:
     int   in_channels_;
     int   out_channels_;

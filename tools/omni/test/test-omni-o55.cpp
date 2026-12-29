@@ -1,3 +1,4 @@
+#include "ggml-cpu.h"
 #include "audition.h"
 #include "omni.h"
 #include "sidecar-paths.h"
@@ -5,7 +6,7 @@
 #include "omni-impl.h"
 #include "common.h"
 #include "tts-condition-graph.h"
-#include "token2wav/token2wav.h"
+#include "token2wav/token2wav-impl.h"
 
 #include "ggml.h"
 #include "ggml-backend.h"
@@ -36,6 +37,200 @@
             return 1;                                                           \
         }                                                                       \
     } while (0)
+
+static int test_token2mel_cached_estimator() {
+    using namespace omni::flow_matching;
+    constexpr int hidden = 32;
+    constexpr int channels = 8;
+    constexpr int heads = 2;
+    constexpr int head_dim = hidden / heads;
+    constexpr int depth = 2;
+    constexpr int steps = 2;
+    constexpr int chunks = 8;
+    const char * device = std::getenv("OMNI_T2M_TEST_BACKEND");
+    if (device) {
+        ggml_backend_load_all();
+    }
+    const ggml_backend_ptr backend(device ? ggml_backend_init_by_name(device, nullptr)
+                                          : ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr));
+    CHECK(backend != nullptr);
+    if (ggml_backend_is_cpu(backend.get())) {
+        ggml_backend_cpu_set_n_threads(backend.get(), 1);
+    }
+
+    const ggml_context_ptr weights(ggml_init({128 * ggml_tensor_overhead(), nullptr, true}));
+    CHECK(weights != nullptr);
+    auto weight = [&](int64_t in, int64_t out) {
+        return ggml_new_tensor_2d(weights.get(), GGML_TYPE_F32, in, out);
+    };
+    auto vector = [&](int64_t length) {
+        return ggml_new_tensor_1d(weights.get(), GGML_TYPE_F32, length);
+    };
+    auto dit = std::make_shared<fmDiT>(2 * channels, channels, 2.0f, depth, heads, head_dim, hidden);
+    dit->set_parameters(weight(2 * channels, hidden), vector(hidden));
+    dit->timestep_embedder()->set_parameters(weight(256, hidden), vector(hidden),
+                                              weight(hidden, hidden), vector(hidden));
+    for (auto * block : dit->blocks()) {
+        block->set_parameters(vector(hidden), vector(hidden), vector(hidden), vector(hidden),
+                              vector(hidden), vector(hidden), weight(hidden, 9 * hidden), vector(9 * hidden));
+        block->set_attention_parameters(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                                        vector(head_dim), vector(head_dim), vector(head_dim), vector(head_dim),
+                                        weight(hidden, hidden), vector(hidden),
+                                        weight(hidden, 3 * hidden), vector(3 * hidden));
+        block->set_conv_parameters(ggml_new_tensor_3d(weights.get(), GGML_TYPE_F32, 3, hidden, hidden), vector(hidden),
+                                   ggml_new_tensor_3d(weights.get(), GGML_TYPE_F32, 3, hidden, hidden), vector(hidden),
+                                   vector(hidden), vector(hidden));
+        block->set_mlp_parameters(weight(hidden, 2 * hidden), vector(2 * hidden),
+                                  weight(2 * hidden, hidden), vector(hidden));
+    }
+    dit->final_layer()->set_parameters(weight(hidden, 2 * hidden), vector(2 * hidden), vector(hidden), vector(hidden),
+                                       weight(hidden, channels), vector(channels));
+    const ggml_backend_buffer_ptr weight_buffer(ggml_backend_alloc_ctx_tensors(weights.get(), backend.get()));
+    CHECK(weight_buffer != nullptr);
+    auto upload = [](ggml_tensor * t, int seed) {
+        std::vector<float> values(ggml_nelements(t));
+        for (size_t i = 0; i < values.size(); ++i) {
+            values[i] = 0.07f * std::sin(float((i % 307) * 31 + seed));
+        }
+        ggml_backend_tensor_set(t, values.data(), 0, ggml_nbytes(t));
+    };
+    int seed = 0;
+    for (auto * t = ggml_get_first_tensor(weights.get()); t; t = ggml_get_next_tensor(weights.get(), t)) {
+        upload(t, seed++);
+    }
+
+    fmCausalConditionalCFM cfm(dit);
+    const char * cache_limit = std::getenv("TOKEN2WAV_FM_MAX_T_CACHE");
+    const long configured_cap = cache_limit ? std::strtol(cache_limit, nullptr, 10) : 0;
+    const long cap = configured_cap > 0 ? configured_cap : 600;
+    std::vector<long> cache_sizes{cap};
+    if (cap >= 16) {
+        cache_sizes.insert(cache_sizes.begin(), cap / 2);
+    }
+    for (const long cache_frames : cache_sizes) {
+        // Use a full and a short graph shape in the same arena, alternating
+        // between them while carrying the convolution state forward.
+        const ggml_context_ptr ctx(ggml_init({8 * 1024 * 1024, nullptr, true}));
+        CHECK(ctx != nullptr);
+        auto * allocation_graph = ggml_new_graph_custom(ctx.get(), 8192, false);
+        struct pipeline {
+            fmCFMCache state;
+            ggml_cgraph * graphs[2];
+            ggml_tensor * mel[2];
+            ggml_tensor * mu[2];
+            ggml_tensor * noise[2];
+            ggml_tensor * time[2][steps];
+        };
+        pipeline runs[2]{};
+        for (int mode = 0; mode < 2; ++mode) {
+            auto & run = runs[mode];
+            cfm.reset_stream_state();
+            run.state.cnn_cache = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, 2 * hidden, 2, depth * steps, 2);
+            run.state.att_cache = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, 2 * head_dim, cache_frames,
+                                                    heads * depth * steps, 2);
+            ggml_set_output(run.state.att_cache);
+            ggml_set_output(run.state.cnn_cache);
+            for (int shape = 0; shape < 2; ++shape) {
+                const int frames = shape == 0 ? 8 : 6;
+                run.mu[shape] = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, channels, frames);
+                fmCFMCache next;
+                run.mel[shape] = cfm.build_forward_chunk_graph(ctx.get(), run.mu[shape], nullptr, nullptr,
+                                                              steps, 1.0f, &run.state, &next, mode == 1);
+                CHECK(run.mel[shape] && next.att_cache && next.cnn_cache);
+                CHECK((next.att_cache == run.state.att_cache) == (mode == 1));
+                auto * copy_cnn = ggml_cpy(ctx.get(), next.cnn_cache, run.state.cnn_cache);
+                run.graphs[shape] = ggml_new_graph_custom(ctx.get(), 2048, false);
+                for (auto * graph : {run.graphs[shape], allocation_graph}) {
+                    ggml_build_forward_expand(graph, run.mel[shape]);
+                    ggml_build_forward_expand(graph, copy_cnn);
+                }
+                if (mode == 0) {
+                    auto * att = next.att_cache;
+                    if (att->ne[1] > cache_frames) {
+                        att = ggml_cont(ctx.get(), ggml_view_4d(ctx.get(), att, att->ne[0], cache_frames,
+                                                               att->ne[2], att->ne[3], att->nb[1], att->nb[2],
+                                                               att->nb[3], frames * att->nb[1]));
+                    }
+                    auto * copy_att = ggml_cpy(ctx.get(), att, run.state.att_cache);
+                    ggml_build_forward_expand(run.graphs[shape], copy_att);
+                    ggml_build_forward_expand(allocation_graph, copy_att);
+                }
+                char name[80];
+                std::snprintf(name, sizeof(name), "fm_cfm_noise_chunk%d", shape);
+                // The second pipeline has identical call IDs. Retrieve its inputs
+                // by naming each immediately after building its graph.
+                run.noise[shape] = ggml_get_tensor(ctx.get(), name);
+                CHECK(run.noise[shape]);
+                ggml_set_name(run.noise[shape], "test_noise");
+                for (int step = 0; step < steps; ++step) {
+                    std::snprintf(name, sizeof(name), "fm_cfm_t_in_chunk%d_step%d", shape, step);
+                    auto * t = ggml_get_tensor(ctx.get(), name);
+                    CHECK(t);
+                    ggml_set_name(t, "test_timestep");
+                    if (mode == 1) {
+                        ggml_set_input(t);
+                        ggml_set_output(t);
+                    }
+                    run.time[shape][step] = t;
+                }
+            }
+        }
+        const ggml_gallocr_ptr arena(ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend.get())));
+        CHECK(arena && ggml_gallocr_alloc_graph(arena.get(), allocation_graph));
+
+        auto upload_time = [](const pipeline & run, int shape) {
+            for (int step = 0; step < steps; ++step) {
+                const float value = 1.0f - std::cos(float(step) / steps * 0.5f * 3.14159265358979323846f);
+                const float pair[] = {value, value};
+                ggml_backend_tensor_set(run.time[shape][step], pair, 0, sizeof(pair));
+            }
+        };
+        for (int shape = 0; shape < 2; ++shape) {
+            upload_time(runs[1], shape);
+        }
+        double ms[2]{};
+        float max_abs_diff = 0.0f;
+        for (int chunk = 0; chunk < chunks; ++chunk) {
+            const int shape = chunk == chunks - 1;
+            std::vector<float> got[2];
+            for (int mode = 0; mode < 2; ++mode) {
+                const auto & run = runs[mode];
+                if (chunk == 0 || chunk == chunks / 2) {
+                    upload(run.state.cnn_cache, 101 + chunk);
+                    upload(run.state.att_cache, 102 + chunk);
+                }
+                upload(run.mu[shape], 103 + chunk);
+                upload(run.noise[shape], 104 + chunk);
+                const auto start = std::chrono::steady_clock::now();
+                if (mode == 0) {
+                    upload_time(run, shape);
+                }
+                CHECK(ggml_backend_graph_compute(backend.get(), run.graphs[shape]) == GGML_STATUS_SUCCESS);
+                const auto elapsed = std::chrono::steady_clock::now() - start;
+                if (chunk > 0 && chunk < chunks - 1) {
+                    ms[mode] += std::chrono::duration<double, std::milli>(elapsed).count();
+                }
+
+                for (auto * t : {run.mel[shape], run.state.cnn_cache, run.state.att_cache}) {
+                    const size_t offset = got[mode].size();
+                    got[mode].resize(offset + ggml_nelements(t));
+                    ggml_backend_tensor_get(t, got[mode].data() + offset, 0, ggml_nbytes(t));
+                }
+            }
+            CHECK(got[0].size() == got[1].size());
+            for (size_t i = 0; i < got[0].size(); ++i) {
+                const float diff = std::abs(got[0][i] - got[1][i]);
+                CHECK(std::isfinite(diff) && diff <= 1e-4f);
+                max_abs_diff = std::max(max_abs_diff, diff);
+            }
+        }
+        std::printf("token2mel estimator %s cache_frames=%ld max_abs_diff=%.9g nodes=%d/%d mean_ms=%.3f/%.3f (baseline/reuse)\n",
+                    ggml_backend_name(backend.get()), cache_frames, max_abs_diff,
+                    ggml_graph_n_nodes(runs[0].graphs[0]), ggml_graph_n_nodes(runs[1].graphs[0]),
+                    ms[0] / (chunks - 2), ms[1] / (chunks - 2));
+    }
+    return 0;
+}
 
 static int test_sidecar_paths() {
     namespace fs = std::filesystem;
@@ -1375,6 +1570,7 @@ int main(int argc, char ** argv) {
     if (test_omni_o55_vpm() != 0) return 1;
     if (test_concurrent_backend_registration() != 0) return 1;
     if (test_audio_final_marker_retains_originating_generation() != 0) return 1;
+    if (test_token2mel_cached_estimator() != 0) return 1;
     if (test_parallel_init_coordinator() != 0) return 1;
     if (test_verified_prefix_and_tts_kv_isolation() != 0) return 1;
     if (test_voice_vision_upgrade() != 0) return 1;
