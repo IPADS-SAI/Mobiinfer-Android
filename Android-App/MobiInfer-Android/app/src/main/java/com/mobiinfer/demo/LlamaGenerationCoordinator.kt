@@ -685,6 +685,7 @@ internal class LlamaGenerationCoordinator(
                 results = results,
                 forceFinalSynthesis = forceFinalSynthesis,
             )
+            builtToolMessages = resolvedToolMessages
             var precomputedSummary: String? = null
             var precomputedTurnCount = 0
             if (foldingPolicy.enabled) {
@@ -891,13 +892,10 @@ internal class LlamaGenerationCoordinator(
                 lifecycle = lifecycleDelta,
                 serverDiag = completedRef.get()?.diagnostics,
             )
-            if (builtToolMessages != null) {
-                serverFirstBridge.commitToolFollowUpTurn(
-                    toolMessages = builtToolMessages,
-                    assistantContent = formatter.accumulatedContent(),
-                    reasoningContent = formatter.accumulatedReasoning(),
-                )
-            }
+            serverFirstBridge.recoverToolFollowUp(
+                toolMessages = builtToolMessages.orEmpty(),
+                assistantContent = formatter.accumulatedContent(),
+            )
             setNativeHistorySyncedWithBridge(false)
             setState(LlamaState.ModelReady)
             throw e
@@ -928,6 +926,11 @@ internal class LlamaGenerationCoordinator(
             )
             if (ServerFirstChatBridge.isRecoverableClientError(e)) {
                 val status = (e as? LocalServerChatClient.LocalServerHttpException)?.statusCode ?: 400
+                serverFirstBridge.recoverToolFollowUp(
+                    toolMessages = builtToolMessages.orEmpty(),
+                    assistantContent = formatter.accumulatedContent(),
+                )
+                setNativeHistorySyncedWithBridge(false)
                 Log.w(TAG, "Recoverable loopback error on tool follow-up (HTTP $status); keeping model ready: ${e.message}")
                 setState(LlamaState.ModelReady)
             } else {

@@ -607,6 +607,27 @@ internal class ServerFirstChatBridge {
         committedTurnsPresent = history.isNotEmpty()
     }
 
+    /** Keep completed tool observations even when the server rejects synthesis. */
+    internal fun recoverToolFollowUp(
+        toolMessages: List<LocalServerChatClient.ChatMessage.Tool>,
+        assistantContent: String,
+    ) {
+        pendingCheckpoint = null
+        val parent = history.lastOrNull() as? LocalServerChatClient.ChatMessage.Assistant ?: return
+        if (parent.toolCalls.isEmpty()) return
+        val expected = parent.toolCalls.map { it.id }.toSet()
+        if (toolMessages.size == expected.size && toolMessages.map { it.toolCallId }.toSet() == expected) {
+            commitToolFollowUpTurn(toolMessages, assistantContent)
+            return
+        }
+        // An incomplete result batch cannot be sent back as native history.
+        history.removeAt(history.lastIndex)
+        if (!parent.content.isNullOrBlank()) {
+            history.add(parent.copy(toolCalls = emptyList(), reasoningContent = null))
+        }
+        committedTurnsPresent = history.isNotEmpty()
+    }
+
     /**
      * Stateful per-turn chunk formatter translating SSE deltas into the exact
      * `<think>\n...\n</think>\n` stream format produced by `MoeRuntime::next()`.
@@ -1105,13 +1126,21 @@ internal class ServerFirstChatBridge {
                     is LocalServerChatClient.ChatMessage.Assistant -> {
                         val formatted = formatAssistantTurnText(msg)
                         if (formatted.isNotEmpty()) {
-                            out.add(ChatHistoryTurn(role = "assistant", text = formatted))
+                            out.add(ChatHistoryTurn(
+                                role = "assistant",
+                                text = formatted,
+                                reasoningContent = msg.reasoningContent,
+                                structuredToolCalls = msg.toolCalls,
+                            ))
                         }
                     }
                     is LocalServerChatClient.ChatMessage.Tool -> {
-                        if (msg.content.isNotEmpty()) {
-                            out.add(ChatHistoryTurn(role = "tool", text = msg.content))
-                        }
+                        out.add(ChatHistoryTurn(
+                            role = "tool",
+                            text = msg.content,
+                            toolCallId = msg.toolCallId,
+                            toolName = msg.name,
+                        ))
                     }
                     is LocalServerChatClient.ChatMessage.System -> Unit
                 }
@@ -1137,7 +1166,7 @@ internal class ServerFirstChatBridge {
         ): List<LocalServerChatClient.ChatMessage> {
             val out = ArrayList<LocalServerChatClient.ChatMessage>(turns.size)
             var pendingAssistantCalls: List<LocalServerChatClient.ToolCall> = emptyList()
-            var pendingCallCursor = 0
+            val restoredCallIds = HashSet<String>()
 
             for (idx in turns.indices) {
                 val (turn, images) = turns[idx]
@@ -1145,7 +1174,7 @@ internal class ServerFirstChatBridge {
                     "system" -> Unit
                     "user" -> {
                         pendingAssistantCalls = emptyList()
-                        pendingCallCursor = 0
+                        restoredCallIds.clear()
                         val uris = if (preserveRawImageUris) {
                             turn.imageUris
                         } else {
@@ -1157,38 +1186,39 @@ internal class ServerFirstChatBridge {
                         val clean = stripThinkBlock(turn.text)
                         val followedByTool = (idx + 1 < turns.size) && turns[idx + 1].first.role == "tool"
                         val recoveredCalls = if (followedByTool) {
-                            parseStructuredToolCallsForRestore(clean, nextFallbackCallId)
+                            turn.structuredToolCalls ?: parseStructuredToolCallsForRestore(clean, nextFallbackCallId)
                         } else {
                             emptyList()
                         }
                         if (recoveredCalls.isNotEmpty()) {
                             val strippedContent = AgentToolsProtocol.stripToolCalls(clean).trim()
                             pendingAssistantCalls = recoveredCalls
-                            pendingCallCursor = 0
+                            restoredCallIds.clear()
                             out.add(
                                 LocalServerChatClient.ChatMessage.Assistant(
                                     content = strippedContent.ifEmpty { null },
                                     toolCalls = recoveredCalls,
+                                    reasoningContent = turn.reasoningContent,
                                 )
                             )
                         } else {
                             pendingAssistantCalls = emptyList()
-                            pendingCallCursor = 0
+                            restoredCallIds.clear()
                             out.add(LocalServerChatClient.ChatMessage.Assistant(content = clean))
                         }
                     }
                     "tool" -> {
-                        val pairedCall = pendingAssistantCalls.getOrNull(pendingCallCursor)
-                        if (pairedCall != null) {
-                            pendingCallCursor++
+                        val pairedCall = if (turn.toolCallId == null) {
+                            pendingAssistantCalls.firstOrNull { it.id !in restoredCallIds }
+                        } else {
+                            pendingAssistantCalls.firstOrNull { it.id == turn.toolCallId }
                         }
-                        val resolvedId = pairedCall?.id ?: nextFallbackCallId()
-                        val resolvedName = pairedCall?.name
+                        if (pairedCall == null || !restoredCallIds.add(pairedCall.id)) continue
                         out.add(
                             LocalServerChatClient.ChatMessage.Tool(
-                                toolCallId = resolvedId,
+                                toolCallId = pairedCall.id,
                                 content = turn.text,
-                                name = resolvedName,
+                                name = turn.toolName ?: pairedCall.name,
                             )
                         )
                     }

@@ -213,7 +213,7 @@ internal object LlamaEngineRuntimeHelpers {
         turns.forEachIndexed { index, turn ->
             if (turn.role == "tool") {
                 roles.add("user")
-                texts.add(ServerFirstChatBridge.wrapToolContentForLegacyUserTurn(null, turn.text))
+                texts.add(ServerFirstChatBridge.wrapToolContentForLegacyUserTurn(turn.toolName, turn.text))
             } else {
                 roles.add(turn.role)
                 texts.add(turn.text)

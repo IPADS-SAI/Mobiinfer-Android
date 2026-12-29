@@ -1189,6 +1189,26 @@ class ServerFirstChatBridgeTest {
     }
 
     @Test
+    fun rejectedToolSynthesisKeepsCompletedResultsAndDropsIncompleteNativeBatch() {
+        val bridge = ServerFirstChatBridge()
+        val (_, firstUser) = bridge.buildTurnRequest("qwen4", "Search A", 256, false, 0.0f)
+        val call = LocalServerChatClient.ToolCall("call_a", "web_search", """{"query":"A"}""")
+        bridge.commitTurn(firstUser, "", toolCalls = listOf(call))
+
+        val observation = LocalServerChatClient.ChatMessage.Tool("call_a", "Result A", "web_search")
+        bridge.recoverToolFollowUp(listOf(observation), "")
+        val (next, _) = bridge.buildTurnRequest("qwen4", "What did it find?", 256, false, 0.0f)
+        assertEquals(observation, next.messages.filterIsInstance<LocalServerChatClient.ChatMessage.Tool>().single())
+
+        val incomplete = ServerFirstChatBridge()
+        val (_, pendingUser) = incomplete.buildTurnRequest("qwen4", "Search A", 256, false, 0.0f)
+        incomplete.commitTurn(pendingUser, "", toolCalls = listOf(call))
+        incomplete.recoverToolFollowUp(emptyList(), "")
+        val (retry, _) = incomplete.buildTurnRequest("qwen4", "Try again", 256, false, 0.0f)
+        assertTrue(retry.messages.filterIsInstance<LocalServerChatClient.ChatMessage.Assistant>().all { it.toolCalls.isEmpty() })
+    }
+
+    @Test
     fun exportAndRestoreTurnsRoundTripsMultiToolHistoryAndLegacyNativeSyncSafely() {
         val toolSchemas = com.mobiinfer.demo.tools.AgentToolsProtocol.composeToolSchemasJson(
             imageToolEnabled = false,
@@ -1204,13 +1224,13 @@ class ServerFirstChatBridgeTest {
             LocalServerChatClient.ToolCall(id = "call_a", name = "web_search", arguments = """{"query":"A"}"""),
             LocalServerChatClient.ToolCall(id = "call_b", name = "web_search", arguments = """{"query":"B"}"""),
         )
-        bridge.commitTurn(u1, "", toolCalls = parallelCalls)
+        bridge.commitTurn(u1, "", toolCalls = parallelCalls, reasoningContent = "Search both topics")
 
         val (_, toolMsgs) = bridge.buildToolFollowUpRequest(
             modelId = "qwen4",
             results = listOf(
-                com.mobiinfer.demo.tools.ToolExecutionResult("call_a", "web_search", "<untrusted_data source=\"web_search:exa\" nonce=\"00001111222233334444555566667777\">Result A</untrusted_data>"),
                 com.mobiinfer.demo.tools.ToolExecutionResult("call_b", "web_search", "<untrusted_data source=\"web_search:exa\" nonce=\"77776666555544443333222211110000\">Result B</untrusted_data>"),
+                com.mobiinfer.demo.tools.ToolExecutionResult("call_a", "web_search", "<untrusted_data source=\"web_search:exa\" nonce=\"00001111222233334444555566667777\">Result A</untrusted_data>"),
             ),
             forceFinalSynthesis = false,
             maxTokens = 256,
@@ -1242,8 +1262,9 @@ class ServerFirstChatBridgeTest {
         assertTrue(restoredMsgs[0] is LocalServerChatClient.ChatMessage.User)
         val restoredAsstCalls = (restoredMsgs[1] as LocalServerChatClient.ChatMessage.Assistant).toolCalls
         assertEquals(listOf("call_a", "call_b"), restoredAsstCalls.map { it.id })
-        val restoredToolA = restoredMsgs[2] as LocalServerChatClient.ChatMessage.Tool
-        val restoredToolB = restoredMsgs[3] as LocalServerChatClient.ChatMessage.Tool
+        assertEquals("Search both topics", (restoredMsgs[1] as LocalServerChatClient.ChatMessage.Assistant).reasoningContent)
+        val restoredToolA = restoredMsgs[3] as LocalServerChatClient.ChatMessage.Tool
+        val restoredToolB = restoredMsgs[2] as LocalServerChatClient.ChatMessage.Tool
         assertEquals("call_a", restoredToolA.toolCallId)
         assertEquals("web_search", restoredToolA.name)
         assertEquals("call_b", restoredToolB.toolCallId)
