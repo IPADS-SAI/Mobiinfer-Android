@@ -69,9 +69,7 @@ object OmniVoicePresetRegistry {
     internal fun selectedOverride(context: Context, modelRoot: File, model: ModelInfo): String? {
         val selected = getSelectedPresetId(ModelPrefsStore.prefs(context))
         if (selected == DEFAULT_PRESET_ID) return null
-        val dir = model.token2wavDir?.let { File(modelRoot, it) } ?: return null
-        val root = runCatching { modelRoot.canonicalFile }.getOrNull() ?: return null
-        if (!isContained(root, dir)) return null
+        val dir = ModelStorage.resolveOmniToken2WavDir(modelRoot, model) ?: return null
         return discoverPresets(dir).firstOrNull { it.id == selected }?.promptCache?.canonicalPath
     }
 

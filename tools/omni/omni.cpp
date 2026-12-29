@@ -5651,6 +5651,7 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
                       t2w_dir + "/prompt_cache-nt6.gguf",
                       t2w_dir + "/prompt_cache.gguf",
                       t2w_dir + "/prompt_bundle_en/prompt_cache.gguf",
+                      t2w_dir + "/prompt_cache-nt2.gguf",
                   }
                 : std::vector<std::string>{
                       t2w_dir + "/prompt_cache-nt6.gguf",
@@ -5658,6 +5659,7 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
                       t2w_dir + "/prompt_cache-nt3.gguf",
                       t2w_dir + "/prompt_cache.gguf",
                       t2w_dir + "/prompt_bundle_en/prompt_cache.gguf",
+                      t2w_dir + "/prompt_cache-nt2.gguf",
                   };
             for (const auto & cand : pc_cands) {
                 if (has_prompt_file(cand)) {

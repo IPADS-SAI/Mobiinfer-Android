@@ -446,22 +446,33 @@ object ModelDownloader {
     internal fun pendingCopyBytes(context: Context, model: ModelInfo, assumeCopy: Boolean): Long {
         val bytes = transaction(context, model).pendingCopyBytes()
         if (bytes == 0L || assumeCopy) return bytes
-        // Android shared storage can reject hard links even on the same volume.
-        val dir = File(ModelStorage.modelDir(context))
-        return try {
-            val probe = File.createTempFile(".link-probe", null, dir)
+        return if (supportsHardLinks(File(ModelStorage.modelDir(context)))) 0L else bytes
+    }
+
+    internal fun reusableOmniDownloadBytes(context: Context, model: ModelInfo): Long {
+        if (!ModelStorage.supportsSharedOmniSidecars(model)) return 0L
+        val root = File(ModelStorage.modelDir(context))
+        if (!supportsHardLinks(root)) return 0L
+        val transaction = transaction(context, model)
+        ModelStorage.ensureDigestCacheLoaded(context)
+        return ModelStorage.reusableOmniDownloadBytes(root, model, transaction.visibleInstall, transaction.payload)
+    }
+
+    private fun supportsHardLinks(dir: File): Boolean = try {
+        // Android shared storage can reject links even on the same volume.
+        val probe = File.createTempFile(".link-probe", null, dir)
+        try {
+            val link = File(probe.path + ".link")
             try {
-                val link = File(probe.path + ".link")
-                if (tryLink(probe, link)) {
-                    link.delete()
-                    0L
-                } else bytes
+                tryLink(probe, link)
             } finally {
-                probe.delete()
+                link.delete()
             }
-        } catch (_: IOException) {
-            bytes
+        } finally {
+            probe.delete()
         }
+    } catch (_: IOException) {
+        false
     }
 
     internal fun hasStagedDownload(context: Context, model: ModelInfo): Boolean =
@@ -1313,8 +1324,18 @@ object ModelDownloader {
         val localBytes = entries.sumOf { (_, _, target) -> if (target.isFile) target.length() else 0L }
         var checkedBytes = 0L
         var reusedBytes = 0L
-        val remaining = entries.filterNot { (sha256, _, target) ->
+        val remaining = entries.filterNot { (sha256, path, target) ->
             checkCancelled()
+            if (!ModelStorage.entryExists(target)) {
+                val reusable = ModelStorage.findVerifiedOmniDownloadSidecar(
+                    File(ModelStorage.modelDir(context)), model, path, sha256, ::checkCancelled,
+                )
+                if (reusable != null && ModelStorage.linkVerifiedOmniSidecar(reusable, target, sha256, ::checkCancelled)) {
+                    reusedBytes += target.length()
+                    File(target.path + ".tmp").delete()
+                    return@filterNot true
+                }
+            }
             if (!target.isFile) return@filterNot false
             val fileBytes = target.length()
             val message = context.getString(R.string.download_verifying_existing, target.name)

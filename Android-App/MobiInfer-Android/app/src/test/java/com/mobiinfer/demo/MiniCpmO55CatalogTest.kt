@@ -1,5 +1,6 @@
 package com.mobiinfer.demo
 
+import com.mobiinfer.demo.model.definitions.miniCpmO55SharedSidecarSha256
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -39,25 +40,25 @@ class MiniCpmO55CatalogTest {
     }
 
     @Test
-    fun pureNpuIq3TierIsFirstDefaultAndStrictlyLocalOnlyWithHq4DsparkDraft() {
+    fun crownTiersUseLiveModelScopeMetadataAndHq3RemainsDefault() {
         val iq3 = requireNotNull(ModelInfo.findModelFor("minicpm-o-5_5-iq3-nl-g16", RuntimeBackend.NPU_HEXAGON))
         assertEquals("MiniCPM-o 5.5 35B-A3B (HQ3, NPU)", iq3.displayName)
-        assertEquals("model_desc_v47_npu", iq3.descriptionResName)
+        assertEquals("model_desc_minicpm_o55_hq3", iq3.descriptionResName)
         assertEquals("models/minicpm-o55-les-hexagon.gguf", iq3.ggufFileName)
         assertEquals("models/dspark-MiniCPM-o-5_5-IQ4_NL.gguf", iq3.draftFileName)
-        assertEquals("b2bf233825e05e90294f7fc409a9c495758d6f36661e5d7f0af359dc1856412c", iq3.draftSha256)
+        assertEquals("d7ee9317f5038f5575d7f9fd3b0a02aebe737b19b38a5bdc183696171c53f6b3", iq3.draftSha256)
         assertTrue(iq3.draftOptionalForInference)
         assertEquals("vision/MiniCPM-o-5-vision-F16-pad4320.gguf", iq3.mmprojFileName)
         assertEquals("IQ3_NL_G16", iq3.quant)
         assertEquals("experts", iq3.expertsDirectory)
         assertEquals(40, iq3.expertsLayerCount)
-        assertNull("minicpm-o-5_5-iq3-nl-g16 must stay 100% local-only (msRepo = null)", iq3.msRepo)
-        assertNull("minicpm-o-5_5-iq3-nl-g16 must stay 100% local-only (hfRepo = null)", iq3.hfRepo)
-        assertFalse(iq3.hasRemoteSources)
+        assertEquals("fengerhu1/MiniCPM-o-5_5-35B-A3B-gguf-hq3", iq3.msRepo)
+        assertNull(iq3.hfRepo)
+        assertTrue(iq3.hasRemoteSources)
         assertFalse(iq3.hasDirectUrls)
-        assertFalse(ModelAdapter.canRemoteDownload(iq3))
+        assertTrue(ModelAdapter.canRemoteDownload(iq3))
         assertEquals("SHA256SUMS", iq3.bundleManifestFile)
-        assertEquals(19_200_000_000L, iq3.totalBytes)
+        assertEquals(26_777_201_653L, iq3.totalBytes)
         assertEquals("audio/MiniCPM-o-5-audio-Q8_0.gguf", iq3.audioFileName)
         assertEquals("tts/MiniCPM-o-5-tts-Q8_0.gguf", iq3.ttsFileName)
         assertEquals("tts/projector.gguf", iq3.projectorFileName)
@@ -66,6 +67,20 @@ class MiniCpmO55CatalogTest {
         assertTrue(iq3.supportsVideo)
         assertTrue(iq3.isOmni)
         assertFalse(iq3.isTts)
+
+        val iq4 = requireNotNull(ModelInfo.findModelFor("minicpm-o-5_5-iq4-nl", RuntimeBackend.NPU_HEXAGON))
+        assertEquals("MiniCPM-o 5.5 35B-A3B (HQ4, NPU)", iq4.displayName)
+        assertEquals("model_desc_minicpm_o55_hq4", iq4.descriptionResName)
+        assertEquals("fengerhu1/MiniCPM-o-5_5-35B-A3B-gguf-hq4", iq4.msRepo)
+        assertEquals("IQ4_NL", iq4.quant)
+        assertEquals(30_803_732_944L, iq4.totalBytes)
+        assertEquals("f9ea396d78b0fed09bbdab157a2ecf8ad482d0b075dcb5cf49e250ec0fa33d93", iq4.expertsManifestSha256)
+        assertEquals("015ee07fe45e77bbba9d680190a9d8383fa80231f54674ba55fd1e53e2438f8d", iq3.expertsManifestSha256)
+        assertEquals(iq3.draftSha256, iq4.draftSha256)
+        assertEquals(iq3.mmprojFileName, iq4.mmprojFileName)
+        assertEquals(iq3.audioFileName, iq4.audioFileName)
+        assertEquals(iq3.ttsFileName, iq4.ttsFileName)
+        assertTrue(iq4.supportsDuplex)
 
         // Q3_K and Q4_0 Omni tiers also upgrade to DSpark IQ4_NL while keeping draftOptionalForInference = true
         for (id in listOf("minicpm-o-5_5-q3k", "minicpm-o-5_5-q40")) {
@@ -82,11 +97,11 @@ class MiniCpmO55CatalogTest {
         assertEquals("MiniCPM-o 5.5 35B-A3B", omniGroup.title)
         assertEquals("NPU", omniGroup.backendBadge)
         assertEquals(
-            listOf("minicpm-o-5_5-iq3-nl-g16", "minicpm-o-5_5-q3k", "minicpm-o-5_5-q40"),
+            listOf("minicpm-o-5_5-iq3-nl-g16", "minicpm-o-5_5-iq4-nl", "minicpm-o-5_5-q3k", "minicpm-o-5_5-q40"),
             omniGroup.tiers.map { it.id },
         )
         assertEquals(
-            listOf(ModelTierLabelKey.IQ3_PURE_NPU, ModelTierLabelKey.Q3K_FAST, ModelTierLabelKey.Q40_HIGH),
+            listOf(ModelTierLabelKey.IQ3_PURE_NPU, ModelTierLabelKey.IQ4_PURE_NPU, ModelTierLabelKey.Q3K_FAST, ModelTierLabelKey.Q40_HIGH),
             omniGroup.tiers.map { ModelFamilyGroup.tierLabelKeyFor(it) },
         )
         assertEquals(
@@ -296,5 +311,130 @@ class MiniCpmO55CatalogTest {
         if (symlinksCreated) {
             Assume.assumeTrue(true)
         }
+    }
+
+    private fun writeSidecar(root: File, path: String, verified: Boolean = true): File =
+        File(root, path).apply {
+            parentFile?.mkdirs()
+            writeText("test payload for $path")
+            if (verified) ModelStorage.recordVerifiedSha256Internal(this, miniCpmO55SharedSidecarSha256.getValue(path))
+        }
+
+    @Test
+    fun sharedAndSiblingSidecarsRequirePinnedDigestsAndPreferCompleteOwnFiles() {
+        val models = tempFolder.newFolder("models")
+        val hq4 = requireNotNull(ModelInfo.findModelFor("minicpm-o-5_5-iq4-nl", RuntimeBackend.NPU_HEXAGON))
+        val own = File(models, hq4.effectiveDirName).apply { mkdirs() }
+        val shared = File(models, "shared/minicpm-o-5_5")
+        val sibling = File(models, "minicpm-o-5_5-iq3-nl-g16")
+        val vision = requireNotNull(hq4.mmprojFileName)
+        val sha = miniCpmO55SharedSidecarSha256.getValue(vision)
+        val siblingVision = writeSidecar(sibling, vision)
+        val sharedVision = writeSidecar(shared, vision, verified = false)
+        assertEquals(siblingVision.absolutePath, OmniVoiceSession.resolveOmniVisionPath(own, hq4))
+        writeSidecar(shared, vision)
+        assertEquals(sharedVision, ModelStorage.findVerifiedOmniDownloadSidecar(models, hq4, vision, sha))
+        assertNull(ModelStorage.findVerifiedOmniDownloadSidecar(models, hq4, hq4.ggufFileName, sha))
+        assertNull(ModelStorage.findVerifiedOmniDownloadSidecar(models, hq4, vision, "0".repeat(64)))
+
+        val localVision = writeSidecar(own, vision, verified = false)
+        assertEquals(localVision.absolutePath, ModelStorage.resolveEffectiveMmprojPath(own, hq4))
+        val part = File(localVision.path + ".part").apply { createNewFile() }
+        assertEquals(sharedVision.absolutePath, ModelStorage.resolveEffectiveMmprojPath(own, hq4))
+        assertTrue(part.delete())
+        localVision.writeText("")
+        assertEquals(sharedVision.absolutePath, ModelStorage.resolveEffectiveMmprojPath(own, hq4))
+
+        assertTrue(sharedVision.delete())
+        val outside = writeSidecar(tempFolder.newFolder("outside"), vision)
+        Files.createSymbolicLink(sharedVision.toPath(), outside.toPath())
+        File(siblingVision.path + ".part").createNewFile()
+        assertNull(ModelStorage.resolveEffectiveMmprojPath(own, hq4))
+    }
+
+    @Test
+    fun nativeViewUsesVerifiedSiblingProjectorToken2WavAndDraft() {
+        val models = tempFolder.newFolder("models")
+        val cache = tempFolder.newFolder("cache")
+        val hq4 = requireNotNull(ModelInfo.findModelFor("minicpm-o-5_5-iq4-nl", RuntimeBackend.NPU_HEXAGON))
+        val own = File(models, hq4.effectiveDirName)
+        val sibling = File(models, "minicpm-o-5_5-iq3-nl-g16")
+        populateBaseMoeFiles(own, hq4)
+        assertTrue(File(own, requireNotNull(hq4.projectorFileName)).delete())
+        val tts = writeSidecar(own, requireNotNull(hq4.ttsFileName), verified = false)
+        val projector = writeSidecar(sibling, requireNotNull(hq4.projectorFileName))
+        val draft = writeSidecar(sibling, requireNotNull(hq4.draftFileName))
+        val incompleteDraft = writeSidecar(own, requireNotNull(hq4.draftFileName), verified = false)
+        File(incompleteDraft.path + ".part").createNewFile()
+        val t2wFiles = listOf(
+            "encoder-Q8_0.gguf", "flow_matching-Q8_0.gguf", "flow_extra-Q8_0.gguf",
+            "causal_hift.gguf", "prompt_cache-nt3.gguf",
+        ).map { writeSidecar(sibling, "token2wav-gguf/$it") }
+        assertEquals(projector, ModelStorage.resolveOmniProjector(own, hq4))
+        assertTrue(ModelStorage.needsIsolatedOmniDraftSearch(own, hq4))
+        val view = requireNotNull(ModelStorage.prepareOmniSidecarView(cache, own, hq4, tts, isolateLlm = true))
+        val matches = listOf(tts, projector, draft, File(own, hq4.ggufFileName)) + t2wFiles
+        for (source in matches) {
+            val root = if (source.toPath().startsWith(own.toPath())) own else sibling
+            val alias = File(view, source.relativeTo(root).path)
+            assertTrue(Files.isSameFile(source.toPath(), alias.toPath()))
+        }
+    }
+
+    @Test
+    fun stagedSidecarRejectsStaleDonorDigest() {
+        val root = tempFolder.newFolder()
+        val source = File(root, "source").apply { writeText("good") }
+        val digest = requireNotNull(ModelStorage.cachedSha256(source))
+        val timestamp = source.lastModified()
+        source.writeText("evil")
+        assertTrue(source.setLastModified(timestamp))
+        assertEquals(digest, ModelStorage.cachedSha256(source))
+        val staged = File(root, "staged")
+        assertFalse(ModelStorage.linkVerifiedOmniSidecar(source, staged, digest) {})
+        assertFalse(staged.exists())
+    }
+
+    @Test
+    fun deletingOneTierPreservesVerifiedAssetsForAnInstalledSibling() = checkDonorDelete(false)
+
+    @Test
+    fun blockedSiblingTokenPathPreservesTheWholeDirectoryAndReapsLastTier() = checkDonorDelete(true)
+
+    private fun checkDonorDelete(blockTokenPath: Boolean) {
+        val models = tempFolder.newFolder("models")
+        val hq3 = requireNotNull(ModelInfo.findModelFor("minicpm-o-5_5-iq3-nl-g16", RuntimeBackend.NPU_HEXAGON))
+        val hq4 = requireNotNull(ModelInfo.findModelFor("minicpm-o-5_5-iq4-nl", RuntimeBackend.NPU_HEXAGON))
+        val donor = File(models, hq3.effectiveDirName)
+        val sibling = File(models, hq4.effectiveDirName)
+        populateBaseMoeFiles(sibling, hq4)
+        val paths = listOf(
+            requireNotNull(hq4.mmprojFileName), requireNotNull(hq4.audioFileName), requireNotNull(hq4.ttsFileName),
+            requireNotNull(hq4.draftFileName), "token2wav-gguf/encoder-Q8_0.gguf",
+            "token2wav-gguf/flow_matching-Q8_0.gguf", "token2wav-gguf/flow_extra-Q8_0.gguf",
+            "token2wav-gguf/causal_hift.gguf", "token2wav-gguf/prompt_cache-nt3.gguf",
+        )
+        paths.forEach { writeSidecar(donor, it) }
+        assertEquals(File(donor, "token2wav-gguf"), ModelStorage.resolveOmniToken2WavDir(sibling, hq4))
+        assertEquals(File(donor, hq4.draftFileName!!), ModelStorage.resolveOmniDraftPath(sibling, hq4))
+        val audio = requireNotNull(hq4.audioFileName)
+        val reused = File(sibling, audio)
+        assertTrue(ModelStorage.linkOmniSidecar(File(donor, audio), reused))
+        assertTrue(Files.isSameFile(File(donor, audio).toPath(), reused.toPath()))
+
+        if (blockTokenPath) {
+            val part = File(sibling, "token2wav-gguf/encoder-Q8_0.gguf.part")
+            part.parentFile?.mkdirs()
+            part.writeText("unfinished")
+        }
+        assertTrue(ModelStorage.deleteCatalogDirectory(donor, hq3))
+        assertFalse(donor.exists())
+        val shared = File(models, "shared/minicpm-o-5_5")
+        val tokenRoot = if (blockTokenPath) shared else sibling
+        assertTrue(paths.all { File(if (it.startsWith("token2wav-gguf/")) tokenRoot else sibling, it).length() > 0L })
+        assertEquals(File(tokenRoot, "token2wav-gguf"), ModelStorage.resolveOmniToken2WavDir(sibling, hq4))
+        assertTrue(ModelStorage.modelsExistInDir(sibling, hq4))
+        assertTrue(ModelStorage.deleteCatalogDirectory(sibling, hq4))
+        assertFalse(shared.exists())
     }
 }

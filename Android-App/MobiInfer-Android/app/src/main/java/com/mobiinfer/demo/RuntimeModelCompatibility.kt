@@ -141,6 +141,9 @@ internal object RuntimeModelCompatibility {
         minSdkInt = if (isImage) ModelCapabilitySpec.IMAGE_GEN_MIN_SDK_INT else ModelCapabilitySpec.DEFAULT_MIN_SDK_INT,
         minVmemTier = if (isImage) CapabilityVmemTier.CONSTRAINED else CapabilityVmemTier.NONE,
         recommendedVmemTier = if (isImage) CapabilityVmemTier.STANDARD else CapabilityVmemTier.NONE,
+        recommendedRamTier = if (ModelStorage.supportsSharedOmniSidecars(this) && hasRemoteSources) {
+            RamTier.RAM_16G
+        } else RamTier.RAM_LE_6G,
         maxContextTokens = if (isImage || isTts) null else maxContextSize,
         modelSizeBytes = ggufBytes,
         quantization = weights.quant,
