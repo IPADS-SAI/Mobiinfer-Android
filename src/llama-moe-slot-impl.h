@@ -633,6 +633,7 @@ struct llama_moe_slot_runtime::impl {
         std::vector<int32_t> scratch_experts;
         std::vector<int32_t> scratch_slots;
         std::vector<uint8_t> scratch_requested;
+        std::vector<int32_t> scratch_union_ids;
 
         // Stage-1 DSP resident slot-table fast-path (non-null once initialized).
         ggml_tensor * dsp_slot_table = nullptr;

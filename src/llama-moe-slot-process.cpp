@@ -257,6 +257,15 @@ int llama_moe_slot_runtime::impl::process_build_demand_request(
         const moe_handoff_context & trace_context) {
     const auto & experts = state.scratch_experts;
     auto & requested = state.scratch_requested;
+    const bool indexed_union = managed && live_union_active && env.live_union_indexed;
+    auto & union_ids = state.scratch_union_ids;
+    if (indexed_union) {
+        union_ids.clear();
+        const size_t max_unique = std::min(experts.size(), (size_t) n_expert);
+        if (union_ids.capacity() < max_unique) {
+            union_ids.reserve(max_unique);
+        }
+    }
     int n_unique = 0;
     for (size_t i = 0; i < experts.size(); ++i) {
         if (experts[i] < 0 || experts[i] >= n_expert) {
@@ -269,6 +278,9 @@ int llama_moe_slot_runtime::impl::process_build_demand_request(
         if (handoff_trace.enabled()) handoff_trace.emit("DEMAND_ROUTE", trace_context, experts[i], -1, (int32_t) i);
         if (!requested[(size_t) experts[i]]) {
             ++n_unique;
+            if (indexed_union) {
+                union_ids.push_back(experts[i]);
+            }
             if (managed) {
                 state.requests[(size_t) experts[i]] = {};
                 resident_at_lookup += state.manager->resident_slot(experts[i]) >= 0 ? 1 : 0;

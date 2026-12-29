@@ -488,6 +488,30 @@ public:
         }
         return o;
     }
+    // The allocator partitions backed slots into free heaps, evictable heaps,
+    // writers, and protected residents. Remove this batch's distinct resident
+    // experts from their respective occupancy totals.
+    occupancy occupancy_of(const int32_t * distinct_ids, size_t count) const {
+        occupancy o;
+        o.loading = (int32_t) loading_count;
+        const size_t free = heaps[0].size() + heaps[1].size();
+        o.resident = backed_slots() - o.loading - (int32_t) free;
+        for (size_t h = 2; h < heaps.size(); ++h) {
+            o.evictable += (int32_t) heaps[h].size();
+        }
+        o.pinned = o.resident - o.evictable;
+        for (size_t i = 0; i < count; ++i) {
+            const auto & e = entries[distinct_ids[i]];
+            if (e.value.state == phase::resident) {
+                if (e.pins || e.persistent) {
+                    --o.pinned;
+                } else {
+                    --o.evictable;
+                }
+            }
+        }
+        return o;
+    }
     const int32_t * selected_ids() const { return selected.data(); }
     size_t selected_size() const { return selected_count; }
     observation lookup(int32_t expert) const { check_expert(expert); return entries[expert].value; }

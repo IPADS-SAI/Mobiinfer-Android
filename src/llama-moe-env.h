@@ -119,6 +119,7 @@ struct llama_moe_env_config {
     std::string evict_layers_raw;                 // LLAMA_MOE_EVICT_LAYERS
     std::string pf_probation_raw;                 // LLAMA_MOE_PF_PROBATION
     bool        live_union               = true;  // LLAMA_MOE_LIVE_UNION
+    bool        live_union_indexed       = true;  // LLAMA_MOE_LIVE_UNION_INDEXED
     std::string prefetch_h1_front_raw;            // LLAMA_MOE_PREFETCH_H1_FRONT
     std::string prefetch_refresh_raw;             // LLAMA_MOE_PREFETCH_REFRESH
     std::string expert_io_budget_raw;             // LLAMA_MOE_EXPERT_IO_BUDGET

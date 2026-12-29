@@ -425,6 +425,7 @@ llama_moe_env_config llama_moe_env_config::from_lookup(
     cfg.evict_layers_raw      = get_str("LLAMA_MOE_EVICT_LAYERS");
     cfg.pf_probation_raw      = get_str("LLAMA_MOE_PF_PROBATION");
     cfg.live_union            = get_flag("LLAMA_MOE_LIVE_UNION", true);
+    cfg.live_union_indexed    = get_flag("LLAMA_MOE_LIVE_UNION_INDEXED", true);
     cfg.prefetch_h1_front_raw = get_str("LLAMA_MOE_PREFETCH_H1_FRONT");
     cfg.prefetch_refresh_raw  = get_str("LLAMA_MOE_PREFETCH_REFRESH");
     cfg.expert_io_budget_raw  = get_str("LLAMA_MOE_EXPERT_IO_BUDGET");
